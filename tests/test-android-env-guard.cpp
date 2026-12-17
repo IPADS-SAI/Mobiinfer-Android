@@ -536,6 +536,106 @@ static void test_unified_runtime_json_kv_paged_and_summary() {
     }
 }
 
+static void test_single_point_android_env_helpers_and_isolation() {
+    // 1. Hermetic injectable lookup tests (zero process environment mutation)
+    const std::unordered_map<std::string, std::string> env = {
+        { "EMPTY_VAR", "" },
+        { "ZERO_VAR", "0" },
+        { "FALSE_VAR", "false" },
+        { "OFF_VAR", "off" },
+        { "ONE_VAR", "1" },
+        { "LEADING_ONE_VAR", "1x" },
+        { "TWO_VAR", "2" },
+        { "STR_VAR", "/data/cache/kvsnap" },
+        { "INT_OK", "1600" },
+        { "INT_ZERO", "0" },
+        { "INT_NEG", "-5" },
+        { "INT_BIG", "99999999999999999999999" },
+        { "INT_JUNK", "1600mb" },
+    };
+    mobiinfer::EnvLookupFn lookup = [&env](const char * name) -> const char * {
+        if (!name) return nullptr;
+        const auto it = env.find(name);
+        return it == env.end() ? nullptr : it->second.c_str();
+    };
+
+    // Presence vs non-empty distinction (matches !std::getenv vs env && *env)
+    CHECK(!mobiinfer::android_env_is_set("MISSING_VAR", lookup), "missing var is not set");
+    CHECK(mobiinfer::android_env_is_set("EMPTY_VAR", lookup), "empty var is still set");
+    CHECK(!mobiinfer::android_env_is_nonempty("MISSING_VAR", lookup), "missing var is empty");
+    CHECK(!mobiinfer::android_env_is_nonempty("EMPTY_VAR", lookup), "empty var is not nonempty");
+    CHECK(mobiinfer::android_env_is_nonempty("STR_VAR", lookup), "non-empty string var detected");
+    CHECK(mobiinfer::android_env_get_string("MISSING_VAR", lookup).empty(), "missing string returns empty");
+    CHECK(mobiinfer::android_env_get_string("STR_VAR", lookup) == "/data/cache/kvsnap", "string value returned");
+
+    // Exact "1" vs leading '1' vs leading nonzero
+    CHECK(mobiinfer::android_env_is_one("ONE_VAR", lookup), "exact 1 matches");
+    CHECK(!mobiinfer::android_env_is_one("LEADING_ONE_VAR", lookup), "1x rejected by exact 1");
+    CHECK(!mobiinfer::android_env_is_one("TWO_VAR", lookup), "2 rejected by exact 1");
+    CHECK(mobiinfer::android_env_leading_one("ONE_VAR", lookup), "1 matches leading_one");
+    CHECK(mobiinfer::android_env_leading_one("LEADING_ONE_VAR", lookup), "1x matches leading_one");
+    CHECK(!mobiinfer::android_env_leading_one("TWO_VAR", lookup), "2 fails leading_one");
+
+    CHECK(mobiinfer::android_env_leading_nonzero("MISSING_VAR", lookup) == -1, "missing -> -1");
+    CHECK(mobiinfer::android_env_leading_nonzero("EMPTY_VAR", lookup) == -1, "empty -> -1");
+    CHECK(mobiinfer::android_env_leading_nonzero("ZERO_VAR", lookup) == 0, "0 -> 0");
+    CHECK(mobiinfer::android_env_leading_nonzero("ONE_VAR", lookup) == 1, "1 -> 1");
+    CHECK(mobiinfer::android_env_leading_nonzero("TWO_VAR", lookup) == 1, "2 -> 1");
+
+    // Tribool + default-true + env_flag_enabled
+    CHECK(mobiinfer::android_env_tribool("MISSING_VAR", lookup) == -1, "tribool missing -> -1");
+    CHECK(mobiinfer::android_env_tribool("EMPTY_VAR", lookup) == -1, "tribool empty -> -1");
+    CHECK(mobiinfer::android_env_tribool("ZERO_VAR", lookup) == 0, "tribool 0 -> 0");
+    CHECK(mobiinfer::android_env_tribool("FALSE_VAR", lookup) == 0, "tribool false -> 0");
+    CHECK(mobiinfer::android_env_tribool("OFF_VAR", lookup) == 0, "tribool off -> 0");
+    CHECK(mobiinfer::android_env_tribool("ONE_VAR", lookup) == 1, "tribool 1 -> 1");
+    CHECK(mobiinfer::android_env_tribool("TWO_VAR", lookup) == 1, "tribool 2 -> 1");
+
+    CHECK(mobiinfer::android_env_flag_default_true("MISSING_VAR", lookup), "default-true missing -> true");
+    CHECK(mobiinfer::android_env_flag_default_true("EMPTY_VAR", lookup), "default-true empty -> true");
+    CHECK(!mobiinfer::android_env_flag_default_true("ZERO_VAR", lookup), "default-true 0 -> false");
+    CHECK(!mobiinfer::android_env_flag_default_true("FALSE_VAR", lookup), "default-true false -> false");
+    CHECK(!mobiinfer::android_env_flag_default_true("OFF_VAR", lookup), "default-true off -> false");
+    CHECK(mobiinfer::android_env_flag_default_true("ONE_VAR", lookup), "default-true 1 -> true");
+
+    CHECK(!mobiinfer::env_flag_enabled("MISSING_VAR", lookup), "env_flag_enabled missing -> false");
+    CHECK(!mobiinfer::env_flag_enabled("OFF_VAR", lookup), "env_flag_enabled off -> false");
+    CHECK(mobiinfer::env_flag_enabled("ONE_VAR", lookup), "env_flag_enabled 1 -> true");
+
+    // Bounded integer parsing (exact, range-checked, overflow-safe)
+    CHECK(mobiinfer::android_env_get_int_bounded("ONE_VAR", 0, 1, 2, lookup) == 1, "htp_sessions=1 accepted");
+    CHECK(mobiinfer::android_env_get_int_bounded("TWO_VAR", 0, 1, 2, lookup) == 2, "htp_sessions=2 accepted");
+    CHECK(mobiinfer::android_env_get_int_bounded("ZERO_VAR", 0, 1, 2, lookup) == 0, "htp_sessions=0 rejected");
+    CHECK(mobiinfer::android_env_get_int_bounded("INT_OK", -1, 1, 65536, lookup) == 1600, "pressure int=1600 accepted");
+    CHECK(mobiinfer::android_env_get_int_bounded("INT_ZERO", -1, 1, 65536, lookup) == -1, "pressure int=0 rejected when min=1");
+    CHECK(mobiinfer::android_env_get_int_bounded("INT_ZERO", -1, 0, 65536, lookup) == 0, "pressure int=0 accepted when min=0");
+    CHECK(mobiinfer::android_env_get_int_bounded("INT_NEG", -1, 0, 65536, lookup) == -1, "negative rejected");
+    CHECK(mobiinfer::android_env_get_int_bounded("INT_BIG", -1, 0, 65536, lookup) == -1, "ERANGE overflow rejected");
+    CHECK(mobiinfer::android_env_get_int_bounded("INT_JUNK", -1, 0, 65536, lookup) == -1, "trailing junk rejected");
+    CHECK(mobiinfer::android_env_get_int_bounded("MISSING_VAR", -1, 0, 65536, lookup) == -1, "missing returns fallback");
+
+    // 2. Dynamic re-read isolation with ScopedEnvGuard (zero static cache)
+    {
+        mobiinfer::ScopedEnvGuard guard;
+        guard.unset("MOBIINFER_HTP_SESSIONS");
+        guard.unset("LLAMA_MOE_PIN_NON_PRIME");
+        guard.unset("LLAMA_Q4_TRACE");
+        CHECK(mobiinfer::android_env_get_int_bounded("MOBIINFER_HTP_SESSIONS", 0, 1, 2) == 0, "unset sessions -> 0");
+        CHECK(mobiinfer::android_env_flag_default_true("LLAMA_MOE_PIN_NON_PRIME"), "unset pin_non_prime -> true");
+        CHECK(!mobiinfer::android_env_is_one("LLAMA_Q4_TRACE"), "unset q4_trace -> false");
+
+        guard.set("MOBIINFER_HTP_SESSIONS", "2");
+        guard.set("LLAMA_MOE_PIN_NON_PRIME", "0");
+        guard.set("LLAMA_Q4_TRACE", "1");
+        CHECK(mobiinfer::android_env_get_int_bounded("MOBIINFER_HTP_SESSIONS", 0, 1, 2) == 2, "live sessions=2 reflected");
+        CHECK(!mobiinfer::android_env_flag_default_true("LLAMA_MOE_PIN_NON_PRIME"), "live pin_non_prime=0 reflected");
+        CHECK(mobiinfer::android_env_is_one("LLAMA_Q4_TRACE"), "live q4_trace=1 reflected");
+    }
+    CHECK(mobiinfer::android_env_get_int_bounded("MOBIINFER_HTP_SESSIONS", 0, 1, 2) == 0, "restored after guard exit");
+    CHECK(mobiinfer::android_env_flag_default_true("LLAMA_MOE_PIN_NON_PRIME"), "pin_non_prime restored");
+    CHECK(!mobiinfer::android_env_is_one("LLAMA_Q4_TRACE"), "q4_trace restored");
+}
+
 int main() {
     test_set_and_restore_absent_env();
     test_overwrite_and_restore_existing_env();
@@ -548,6 +648,7 @@ int main() {
     test_prop_int_and_flag_helpers();
     test_declarative_prop_bridge_tables_and_rollback();
     test_unified_runtime_json_kv_paged_and_summary();
+    test_single_point_android_env_helpers_and_isolation();
 
     std::printf("test-android-env-guard: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

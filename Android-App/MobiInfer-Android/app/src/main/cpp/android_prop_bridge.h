@@ -268,9 +268,9 @@ inline KvPagedPolicy resolve_runtime_kv_paged_policy(
         const RuntimeKvPagedConfig & cfg,
         bool low_vmem = false,
         int budget_mb = 0,
-        const char * env_kv_paged = std::getenv("LLAMA_KV_PAGED"),
-        const char * env_kv_page_size = std::getenv("LLAMA_KV_PAGED_BLOCK_SIZE"),
-        const char * env_kv_paged_init_pages = std::getenv("LLAMA_KV_PAGED_INIT_PAGES")) {
+        const char * env_kv_paged = android_env_get("LLAMA_KV_PAGED"),
+        const char * env_kv_page_size = android_env_get("LLAMA_KV_PAGED_BLOCK_SIZE"),
+        const char * env_kv_paged_init_pages = android_env_get("LLAMA_KV_PAGED_INIT_PAGES")) {
     return moe_resolve_kv_paged_policy(
         context_size,
         cfg.has_kv_paged,

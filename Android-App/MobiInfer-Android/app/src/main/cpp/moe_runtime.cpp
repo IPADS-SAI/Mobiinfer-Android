@@ -117,8 +117,7 @@ static const NonPrimeCpuTopology & get_non_prime_topology() {
 }
 
 static bool pin_non_prime_enabled() {
-    const char * v = std::getenv("LLAMA_MOE_PIN_NON_PRIME");
-    return !v || !*v || (std::strcmp(v, "0") != 0 && std::strcmp(v, "false") != 0 && std::strcmp(v, "off") != 0);
+    return mobiinfer::android_env_flag_default_true("LLAMA_MOE_PIN_NON_PRIME");
 }
 
 static void apply_non_prime_cpumask(common_cpu_params & cp) {
@@ -353,9 +352,7 @@ struct MoeRuntime::Impl {
         }
         std::string root = kvsnap_dir_override;
         if (root.empty()) {
-            if (const char * env_dir = std::getenv("LLAMA_KVSNAP_DIR"); env_dir && *env_dir) {
-                root = env_dir;
-            }
+            root = mobiinfer::android_env_get_string("LLAMA_KVSNAP_DIR");
         }
         if (root.empty()) {
             char buf[1024];
@@ -772,10 +769,12 @@ static bool apply_planned_window_envs(mobiinfer::ScopedEnvGuard & env_guard,
         // Respect ONLY explicitly supplied overrides and stay within the planned
         // total_w budget (falling back to disabling chunk_paging if both cs and K
         // were explicitly pinned to a layout larger than the vision budget).
-        const char * env_cs = std::getenv("LLAMA_MOE_CHUNK_SLOTS");
-        const char * env_k8 = std::getenv("LLAMA_MOE_K8_BACKINGS");
-        const int cs = (explicit_chunk_slots && env_cs && *env_cs) ? std::atoi(env_cs) : 0;
-        const int k8 = (explicit_k8_backings && env_k8 && *env_k8) ? std::atoi(env_k8) : 0;
+        const int cs = explicit_chunk_slots
+            ? mobiinfer::android_env_get_int_bounded("LLAMA_MOE_CHUNK_SLOTS", 0, 1, INT32_MAX)
+            : 0;
+        const int k8 = explicit_k8_backings
+            ? mobiinfer::android_env_get_int_bounded("LLAMA_MOE_K8_BACKINGS", 0, 1, INT32_MAX)
+            : 0;
         const int budget_w = cache_slots + prefetch;
         if (explicit_chunk_slots && explicit_k8_backings) {
             if (cs >= 8 && cs <= 64 && k8 >= 2 && k8 <= 8 && cs * k8 <= budget_w) {
@@ -1194,7 +1193,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         if (cfg_chunk_paging) env.set("LLAMA_MOE_CHUNK_PAGING", "1");
         else env.unset("LLAMA_MOE_CHUNK_PAGING");
     }
-    const bool inherited_shared_pf_env = std::getenv("LLAMA_MOE_SHARED_PF_DEC_POOL") != nullptr;
+    const bool inherited_shared_pf_env = mobiinfer::android_env_is_set("LLAMA_MOE_SHARED_PF_DEC_POOL");
     if (has_cfg_shared_pf_dec_pool) {
         if (cfg_shared_pf_dec_pool) env.set("LLAMA_MOE_SHARED_PF_DEC_POOL", "1");
         else env.set("LLAMA_MOE_SHARED_PF_DEC_POOL", "0");
@@ -1494,11 +1493,9 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             dft_in.is_q2k_layer   = is_q2k_layer;
             dft_in.fallback_draft = kMoeDefaultDraft;
             const int default_n_base = mobiinfer::default_draft_n_max(dft_in);
-            const char * adapt_env = std::getenv("LLAMA_SPEC_ADAPTIVE");
-            const bool adapt_disabled = adapt_env && (std::strcmp(adapt_env, "0") == 0 ||
-                                                      std::strcmp(adapt_env, "false") == 0 ||
-                                                      std::strcmp(adapt_env, "off") == 0);
-            const bool adapt_forced = adapt_env && *adapt_env && !adapt_disabled;
+            const int adapt_tri = mobiinfer::android_env_tribool("LLAMA_SPEC_ADAPTIVE");
+            const bool adapt_disabled = (adapt_tri == 0);
+            const bool adapt_forced = (adapt_tri == 1);
             const bool auto_adapt = !adapt_disabled && cfg_draft_n_max <= 0 &&
                                     mobiinfer::default_adaptive_draft_enabled(dft_in);
             if (cfg_draft_n_max > 0) {
@@ -1811,18 +1808,18 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     if (chunk_paging_on) {
         dynamic_window = true;
         env.unset("LLAMA_MOE_SLAB_EXPERIMENT");
-        if (!std::getenv("LLAMA_MOE_OWNERSHIP_GROUP")) {
+        if (!mobiinfer::android_env_is_set("LLAMA_MOE_OWNERSHIP_GROUP")) {
             env.set("LLAMA_MOE_OWNERSHIP_GROUP", "1");
         }
-        if (!std::getenv("LLAMA_MOE_CHUNK_PREALLOC")) {
+        if (!mobiinfer::android_env_is_set("LLAMA_MOE_CHUNK_PREALLOC")) {
             env.set("LLAMA_MOE_CHUNK_PREALLOC", "1");
         }
-        if (!std::getenv("LLAMA_MOE_PROGRESSIVE_BOOT")) {
+        if (!mobiinfer::android_env_is_set("LLAMA_MOE_PROGRESSIVE_BOOT")) {
             const bool enable_pb = has_cfg_progressive_boot ? cfg_progressive_boot : true;
             env.set_bool("LLAMA_MOE_PROGRESSIVE_BOOT", enable_pb);
         }
         const int phys_avg_w = impl->cache_slots + prefetch;
-        if (!std::getenv("LLAMA_MOE_BOOT_WINDOW")) {
+        if (!mobiinfer::android_env_is_set("LLAMA_MOE_BOOT_WINDOW")) {
             if (cfg_boot_window >= 16 && cfg_boot_window <= 256) {
                 env.set_int("LLAMA_MOE_BOOT_WINDOW", cfg_boot_window);
             } else {
@@ -1833,46 +1830,44 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
                 env.set_int("LLAMA_MOE_BOOT_WINDOW", auto_boot_w);
             }
         }
-        if (cfg_boot_step_chunks >= 1 && cfg_boot_step_chunks <= 32 && !std::getenv("LLAMA_MOE_BOOT_STEP_CHUNKS")) {
+        if (cfg_boot_step_chunks >= 1 && cfg_boot_step_chunks <= 32 &&
+            !mobiinfer::android_env_is_set("LLAMA_MOE_BOOT_STEP_CHUNKS")) {
             env.set_int("LLAMA_MOE_BOOT_STEP_CHUNKS", cfg_boot_step_chunks);
         }
-        if (impl->ready && !std::getenv("LLAMA_MOE_PF_PROBATION")) {
+        if (impl->ready && !mobiinfer::android_env_is_set("LLAMA_MOE_PF_PROBATION")) {
             env.set("LLAMA_MOE_PF_PROBATION", "1");
         }
         if (probe.kv_streaming) {
             // Keep MemAvailable comfortably above OEM low-memory watchers (e.g. ColorOS
             // LOWMEM_WATCHER_EVENT ~1.3 GiB) by shrinking elastic MoE chunks proactively
             // as 256K-1M KV+indexer pages grow.
-            if (!std::getenv("LLAMA_MOE_CHUNK_SHRINK_LOW_MB")) {
+            if (!mobiinfer::android_env_is_set("LLAMA_MOE_CHUNK_SHRINK_LOW_MB")) {
                 env.set_int("LLAMA_MOE_CHUNK_SHRINK_LOW_MB", 1600);
             }
-            if (!std::getenv("LLAMA_MOE_CHUNK_GROW_HIGH_MB")) {
+            if (!mobiinfer::android_env_is_set("LLAMA_MOE_CHUNK_GROW_HIGH_MB")) {
                 env.set_int("LLAMA_MOE_CHUNK_GROW_HIGH_MB", 2400);
             }
         }
-        if (!std::getenv("LLAMA_MOE_CHUNK_EVICT_WEIGHTS")) {
+        if (!mobiinfer::android_env_is_set("LLAMA_MOE_CHUNK_EVICT_WEIGHTS")) {
             if (qwen4) {
                 env.set("LLAMA_MOE_CHUNK_EVICT_WEIGHTS", mobiinfer::kQwen4ChunkEvictWeights);
             } else if (qwen35) {
                 env.set("LLAMA_MOE_CHUNK_EVICT_WEIGHTS", mobiinfer::kQwen35ChunkEvictWeights);
             }
         }
-        const char * env_cs = std::getenv("LLAMA_MOE_CHUNK_SLOTS");
-        const char * env_k8 = std::getenv("LLAMA_MOE_K8_BACKINGS");
-        const char * env_bmb = std::getenv("LLAMA_MOE_CHUNK_BUDGET_MB");
-        const char * env_bch = std::getenv("LLAMA_MOE_CHUNK_BUDGET_CHUNKS");
-        impl->custom_chunk_slots_override = (env_cs && *env_cs);
-        impl->custom_k8_backings_override = (env_k8 && *env_k8);
-        impl->custom_budget_chunks_override = (env_bch && *env_bch);
+        impl->custom_chunk_slots_override = mobiinfer::android_env_is_nonempty("LLAMA_MOE_CHUNK_SLOTS");
+        impl->custom_k8_backings_override = mobiinfer::android_env_is_nonempty("LLAMA_MOE_K8_BACKINGS");
+        impl->custom_budget_chunks_override = mobiinfer::android_env_is_nonempty("LLAMA_MOE_CHUNK_BUDGET_CHUNKS");
         const bool any_chunk_override = impl->custom_chunk_slots_override || impl->custom_k8_backings_override;
-        const bool any_budget_override = (env_bmb && *env_bmb) || impl->custom_budget_chunks_override;
-        const char * env_ew = std::getenv("LLAMA_MOE_CHUNK_EVICT_WEIGHTS");
+        const bool any_budget_override = mobiinfer::android_env_is_nonempty("LLAMA_MOE_CHUNK_BUDGET_MB") ||
+                                         impl->custom_budget_chunks_override;
+        const bool has_evict_weights = mobiinfer::android_env_is_nonempty("LLAMA_MOE_CHUNK_EVICT_WEIGHTS");
         const int total_w = impl->cache_slots + prefetch;
         if (!any_chunk_override) {
             int nonunif_budget_chunks = 0;
             MoeChunkGeometry geom{};
             const bool allow_nonunif = (qwen4 || qwen35) && !any_budget_override &&
-                                       (env_ew && *env_ew);
+                                       has_evict_weights;
             if (allow_nonunif) {
                 geom = moe_select_nonuniform_chunk_geometry(
                     total_w, prefetch, verify_rows, probe.n_expert_used,
@@ -1906,8 +1901,8 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
                     env.unset("LLAMA_MOE_CHUNK_PAGING");
                 }
             }
-        } else if (env_cs && *env_cs && (!env_k8 || !*env_k8)) {
-            const int cs = std::atoi(env_cs);
+        } else if (impl->custom_chunk_slots_override && !impl->custom_k8_backings_override) {
+            const int cs = mobiinfer::android_env_get_int_bounded("LLAMA_MOE_CHUNK_SLOTS", 0, 8, 64);
             if (cs >= 8 && cs <= 64) {
                 int k = std::max(2, std::min(8, total_w / cs));
                 const int adj_w = k * cs;
@@ -1998,8 +1993,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     // Overrides the uniform DECODE_WINDOW above; needed to reallocate the same
     // RAM across layers (dispersed early layers need bigger windows than
     // concentrated late layers).
-    const char * env_default_lw = std::getenv("LLAMA_MOE_DEFAULT_LAYER_WINDOWS");
-    const bool allow_default_lw = (env_default_lw && *env_default_lw == '1');
+    const bool allow_default_lw = mobiinfer::android_env_leading_one("LLAMA_MOE_DEFAULT_LAYER_WINDOWS");
     impl->custom_layer_windows = layer_windows.custom();
     const std::string resolved_layer_windows = layer_windows.resolve(
             qwen4_q2k_16g, benchmark_cache_slots, config_had_prefetch,
@@ -2041,7 +2035,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     LOGi("MoE runtime: expert configuration: cache=%d prefetch=%d io_threads=%d dynamic_window=%d baseless=%d chunk_paging=%d",
          impl->cache_slots, prefetch, io_threads, dynamic_window ? 1 : 0,
          baseless_pool_on ? 1 : 0, chunk_paging_on ? 1 : 0);
-    if (const char * trace=std::getenv("LLAMA_Q4_TRACE"); trace && std::strcmp(trace,"1")==0) {
+    if (mobiinfer::android_env_is_one("LLAMA_Q4_TRACE")) {
         const auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
         nlohmann::json config={{"version",1},{"cache_slots",impl->cache_slots},{"prefetch",prefetch},
             {"io_threads",io_threads},{"ready",impl->ready},{"refresh",impl->refresh},{"configured_ms",ms},{"complete",true}};
@@ -3125,8 +3119,7 @@ MoePressureOutcome MoeRuntime::pressureStep(int32_t low_mb, int32_t high_mb,
 
 MoeWindowStats MoeRuntime::moeWindowStats() const {
     MoeWindowStats stats;
-    const char * dyn = std::getenv("LLAMA_MOE_DYNAMIC_WINDOW");
-    stats.dynamic_window_env = dyn && *dyn && *dyn != '0';
+    stats.dynamic_window_env = mobiinfer::android_env_leading_nonzero("LLAMA_MOE_DYNAMIC_WINDOW") == 1;
     if (!impl->server) return stats;
     llama_context * ctx = impl->server->get_llama_context();
     if (!ctx) return stats;
