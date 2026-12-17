@@ -162,6 +162,7 @@ size_t llama_memory_hybrid_idx::trim() {
     // otherwise reclaim only trailing empty pages (preserving all live cell indices and n_kv).
     if (mem_idx->can_compact_preserving_pos()) {
         freed = llama_memory_hybrid::trim() + mem_idx->trim();
+        blk_reset_contiguous_prefix();
     } else {
         freed = get_mem_attn()->reclaim_trailing_pages(/*min_free_pages_to_shrink=*/ 1) +
                 mem_idx->reclaim_trailing_pages(/*min_free_pages_to_shrink=*/ 1);
@@ -243,6 +244,7 @@ void llama_memory_hybrid_idx::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_i
 
     if (mem_idx) {
         mem_idx->seq_cp(seq_id_src, seq_id_dst, p0, p1);
+        blk_reset_contiguous_prefix();
     }
 }
 
@@ -600,7 +602,8 @@ bool llama_memory_hybrid_idx::blk_resize_storage(uint32_t new_kv_alloc) {
     std::map<uint32_t, uint32_t> max_valid_p1;
     for (const auto & [ratio, st] : blk_states) {
         uint32_t hi = 0;
-        for (uint32_t b = st.n_blocks_max; b > 0; --b) {
+        const uint32_t start = std::min(st.valid_max_p1, st.n_blocks_max);
+        for (uint32_t b = start; b > 0; --b) {
             if (st.valid[b - 1]) {
                 hi = b;
                 break;
@@ -699,8 +702,13 @@ bool llama_memory_hybrid_idx::blk_resize_storage(uint32_t new_kv_alloc) {
     if (new_kv_alloc < blk_kv_alloc) {
         for (auto & [ratio, st] : blk_states) {
             const uint32_t new_nb = (new_kv_alloc + ratio - 1) / ratio;
-            if (new_nb < st.n_blocks_max) {
-                std::fill(st.valid.begin() + new_nb, st.valid.end(), 0);
+            const uint32_t end    = std::min(st.valid_max_p1, st.n_blocks_max);
+            if (new_nb < end) {
+                std::fill(st.valid.begin() + new_nb, st.valid.begin() + end, 0);
+                st.valid_max_p1 = new_nb;
+            }
+            if (new_nb < st.valid_prefix_blks) {
+                st.valid_prefix_blks = new_nb;
             }
         }
     }
@@ -723,7 +731,18 @@ void llama_memory_hybrid_idx::sync_blk_cache_capacity() {
 
 void llama_memory_hybrid_idx::blk_invalidate_all() {
     for (auto & [ratio, st] : blk_states) {
-        std::fill(st.valid.begin(), st.valid.end(), 0);
+        const uint32_t end = std::min(st.valid_max_p1, st.n_blocks_max);
+        if (end > 0) {
+            std::fill(st.valid.begin(), st.valid.begin() + end, 0);
+        }
+        st.valid_max_p1      = 0;
+        st.valid_prefix_blks = 0;
+    }
+}
+
+void llama_memory_hybrid_idx::blk_reset_contiguous_prefix() {
+    for (auto & [ratio, st] : blk_states) {
+        st.valid_prefix_blks = 0;
     }
 }
 
@@ -741,34 +760,70 @@ void llama_memory_hybrid_idx::blk_invalidate_range(llama_seq_id seq_id, llama_po
             continue;
         }
         const uint32_t b0 = (uint32_t) std::min<int64_t>((int64_t) st.n_blocks_max, (int64_t) lo / (int64_t) ratio);
-        const uint32_t b1 = (p1 < 0)
-            ? (st.n_blocks_max - 1)
-            : (uint32_t) std::min<int64_t>((int64_t) st.n_blocks_max - 1, (int64_t) (p1 - 1) / (int64_t) ratio);
-        if (b0 <= b1 && b0 < st.n_blocks_max) {
-            std::fill(st.valid.begin() + b0, st.valid.begin() + b1 + 1, 0);
+        if (b0 < st.valid_prefix_blks) {
+            st.valid_prefix_blks = b0;
         }
-    }
-}
-
-void llama_memory_hybrid_idx::blk_invalidate_ubatch(const llama_ubatch & ubatch) {
-    if (blk_states.empty() || !ubatch.pos) {
-        return;
-    }
-    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
-        const llama_pos p = ubatch.pos[i];
-        if (p < 0) {
+        const uint32_t hi = std::min(st.valid_max_p1, st.n_blocks_max);
+        if (hi == 0 || b0 >= hi) {
             continue;
         }
-        for (auto & [ratio, st] : blk_states) {
-            const uint32_t b = (uint32_t) ((int64_t) p / (int64_t) ratio);
-            if (b < st.n_blocks_max) {
-                st.valid[b] = 0;
+        const uint32_t b1 = (p1 < 0)
+            ? (hi - 1u)
+            : (uint32_t) std::min<int64_t>((int64_t) hi - 1, (int64_t) (p1 - 1) / (int64_t) ratio);
+        if (b0 <= b1) {
+            std::fill(st.valid.begin() + b0, st.valid.begin() + b1 + 1, 0);
+            if (b1 + 1u == hi) {
+                st.valid_max_p1 = b0;
             }
         }
     }
 }
 
-void llama_memory_hybrid_idx::blk_mark_valid(uint32_t ratio, const std::vector<int32_t> & blocks) {
+void llama_memory_hybrid_idx::blk_invalidate_ubatch(
+        const llama_ubatch & ubatch,
+        const llama_kv_cache::slot_info * sinfo) {
+    if (blk_states.empty() || !ubatch.pos) {
+        return;
+    }
+    const bool have_cells =
+        sinfo != nullptr &&
+        sinfo->n_stream() == 1 &&
+        sinfo->idxs[0].size() == ubatch.n_tokens;
+
+    for (auto & [ratio, st] : blk_states) {
+        if (!have_cells) {
+            st.valid_prefix_blks = 0;
+        }
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            const llama_pos p = ubatch.pos[i];
+            if (p < 0) {
+                st.valid_prefix_blks = 0;
+                continue;
+            }
+            const uint32_t pb = (uint32_t) ((int64_t) p / (int64_t) ratio);
+            if (pb < st.n_blocks_max) {
+                st.valid[pb] = 0;
+            }
+            if (pb < st.valid_prefix_blks) {
+                st.valid_prefix_blks = pb;
+            }
+            if (have_cells) {
+                const uint32_t cb = sinfo->idxs[0][i] / ratio;
+                if (cb < st.valid_prefix_blks) {
+                    st.valid_prefix_blks = cb;
+                    if (cb < st.n_blocks_max) {
+                        st.valid[cb] = 0;
+                    }
+                }
+            }
+        }
+    }
+}
+
+void llama_memory_hybrid_idx::blk_mark_valid(
+        uint32_t ratio,
+        const std::vector<int32_t> & blocks,
+        uint32_t contiguous_verified_blks) {
     auto it = blk_states.find(ratio);
     if (it == blk_states.end()) {
         return;
@@ -777,9 +832,34 @@ void llama_memory_hybrid_idx::blk_mark_valid(uint32_t ratio, const std::vector<i
     for (int32_t b : blocks) {
         if (b >= 0 && (uint32_t) b < st.n_blocks_max) {
             st.valid[(size_t) b] = 1;
+            if ((uint32_t) b + 1u > st.valid_max_p1) {
+                st.valid_max_p1 = (uint32_t) b + 1u;
+            }
+        }
+    }
+    if (contiguous_verified_blks > st.valid_prefix_blks) {
+        const uint32_t lim = std::min(contiguous_verified_blks, st.n_blocks_max);
+        while (st.valid_prefix_blks < lim && st.valid[st.valid_prefix_blks] != 0) {
+            ++st.valid_prefix_blks;
         }
     }
     blk_updates_total += (uint64_t) blocks.size();
+}
+
+void llama_memory_hybrid_idx::blk_advance_contiguous_prefix(
+        uint32_t ratio,
+        uint32_t contiguous_verified_blks) {
+    auto it = blk_states.find(ratio);
+    if (it == blk_states.end()) {
+        return;
+    }
+    auto & st = it->second;
+    if (contiguous_verified_blks > st.valid_prefix_blks) {
+        const uint32_t lim = std::min(contiguous_verified_blks, st.n_blocks_max);
+        while (st.valid_prefix_blks < lim && st.valid[st.valid_prefix_blks] != 0) {
+            ++st.valid_prefix_blks;
+        }
+    }
 }
 
 bool llama_memory_hybrid_idx::blk_is_valid(uint32_t ratio, uint32_t b) const {
@@ -788,6 +868,14 @@ bool llama_memory_hybrid_idx::blk_is_valid(uint32_t ratio, uint32_t b) const {
         return false;
     }
     return it->second.valid[b] != 0;
+}
+
+llama_memory_hybrid_idx::blk_valid_view llama_memory_hybrid_idx::get_blk_valid_view(uint32_t ratio) const {
+    const auto it = blk_states.find(ratio);
+    if (it == blk_states.end()) {
+        return {};
+    }
+    return { it->second.valid.data(), it->second.n_blocks_max, it->second.valid_prefix_blks };
 }
 
 const std::vector<uint32_t> & llama_memory_hybrid_idx::get_blk_ratios() const {
@@ -958,7 +1046,8 @@ bool llama_memory_hybrid_idx_context::apply() {
     if (res && mem && ctx_idx) {
         mem->sync_blk_cache_capacity();
         if (!is_full_ctx && mem->has_blk_cache()) {
-            mem->blk_invalidate_ubatch(get_ubatch());
+            const auto & sinfo = get_idx()->get_current_sinfo();
+            mem->blk_invalidate_ubatch(get_ubatch(), &sinfo);
             prepare_qsa_step_plans();
         }
     }
@@ -980,9 +1069,14 @@ void llama_memory_hybrid_idx_context::on_compute_success() {
         return;
     }
     for (auto & [ratio, plan] : step_plans) {
-        if (plan.can_use_cache && plan.submitted && !plan.dirty_blks.empty()) {
-            mem->blk_mark_valid(ratio, plan.dirty_blks);
+        if (!plan.can_use_cache) {
+            continue;
+        }
+        if (plan.submitted && !plan.dirty_blks.empty()) {
+            mem->blk_mark_valid(ratio, plan.dirty_blks, plan.contiguous_verified_blks);
             plan.submitted = false;
+        } else if (plan.contiguous_verified_blks > 0) {
+            mem->blk_advance_contiguous_prefix(ratio, plan.contiguous_verified_blks);
         }
     }
 }
@@ -1042,15 +1136,45 @@ void llama_memory_hybrid_idx_context::prepare_qsa_step_plans() {
         const int64_t tree_b_min   = tree_active ? (ubatch.pos[0] / r) : 0;
         const int64_t tree_n_dirty = tree_active ? ((n_tps + r - 2) / r + 1) : 0;
 
-        std::vector<uint32_t> filled((size_t) n_blocks, 0);
-        std::vector<uint8_t>  slot_mask;
+        // Hoist the validity bitmap pointer & verified dense-contiguous prefix outside the loop.
+        // Every block b in [0, prefix_blks) is already valid==1 and covers cells [0, prefix_cells)
+        // with !empty && pos[j] == j, so normal decode/spec steps scan only the trailing O(ubatch) cells.
+        const auto vview = mem->get_blk_valid_view(ratio);
+        uint32_t prefix_blks = vview.valid ? std::min<uint32_t>(vview.valid_prefix_blks, (uint32_t) n_blocks) : 0u;
+        if (prefix_blks > 0) {
+            const uint32_t max_from_used = used_p1 / (uint32_t) r;
+            if (prefix_blks > max_from_used || cells.used_min() != 0 || cells.get_used() < prefix_blks * (uint32_t) r) {
+                prefix_blks = 0;
+            }
+        }
+        if (tree_active && prefix_blks > 0) {
+            if (tree_b_min <= 0) {
+                prefix_blks = 0;
+            } else {
+                prefix_blks = std::min<uint32_t>(prefix_blks, (uint32_t) tree_b_min);
+                for (int64_t tk = 0; tk < n_tps; ++tk) {
+                    const uint32_t tc_blk = tree_cells[(size_t) tk] / (uint32_t) r;
+                    if (tc_blk < prefix_blks) {
+                        prefix_blks = tc_blk;
+                    }
+                }
+            }
+        }
+
+        const uint32_t prefix_cells = prefix_blks * (uint32_t) r;
+        const size_t   tail_blocks  = (size_t) (n_blocks - (int64_t) prefix_blks);
+
+        auto & filled    = mem->scratch_qsa_plan_filled();
+        auto & slot_mask = mem->scratch_qsa_plan_slot_mask();
+        filled.assign(tail_blocks, 0);
         if (r <= 8) {
-            slot_mask.assign((size_t) n_blocks, 0);
+            slot_mask.assign(tail_blocks, 0);
         }
         std::vector<dirty_cell_entry> dirty_entries;
 
+        uint32_t dense_contig_end = prefix_cells;
         bool fallback = false;
-        for (uint32_t j = 0; j < used_p1; ++j) {
+        for (uint32_t j = prefix_cells; j < used_p1; ++j) {
             if (cells.is_empty(j)) {
                 continue;
             }
@@ -1074,28 +1198,35 @@ void llama_memory_hybrid_idx_context::prepare_qsa_step_plans() {
                 }
             }
 
-            if (b >= n_blocks) {
+            if (b < (int64_t) prefix_blks || b >= n_blocks) {
+                // b < prefix_blks means block b already has r cells in [0, prefix_cells), so cnt > r.
                 fallback = true;
                 break;
             }
 
+            if (!tree_active && j == dense_contig_end && p == (llama_pos) j) {
+                ++dense_contig_end;
+            }
+
+            const size_t  tb  = (size_t) (b - (int64_t) prefix_blks);
             const int64_t off = (int64_t) p % r;
             if (r <= 8) {
                 const uint8_t bit = (uint8_t) (1u << off);
-                if (slot_mask[(size_t) b] & bit) {
+                if (slot_mask[tb] & bit) {
                     fallback = true;
                     break;
                 }
-                slot_mask[(size_t) b] |= bit;
+                slot_mask[tb] |= bit;
             }
 
-            const uint32_t cnt = ++filled[(size_t) b];
+            const uint32_t cnt = ++filled[tb];
             if (cnt > (uint32_t) r) {
                 fallback = true;
                 break;
             }
 
-            if (!mem->blk_is_valid(ratio, (uint32_t) b)) {
+            const bool is_valid = vview.valid != nullptr && (uint32_t) b < vview.n_blocks_max && vview.valid[(size_t) b] != 0;
+            if (!is_valid) {
                 dirty_entries.push_back({ (int32_t) b, (int32_t) off, (int32_t) j });
             }
         }
@@ -1110,7 +1241,8 @@ void llama_memory_hybrid_idx_context::prepare_qsa_step_plans() {
         if (!dirty_entries.empty()) {
             size_t w = 0;
             for (size_t i = 0; i < dirty_entries.size(); ++i) {
-                if (filled[(size_t) dirty_entries[i].blk] == (uint32_t) r) {
+                const size_t tb = (size_t) (dirty_entries[i].blk - (int32_t) prefix_blks);
+                if (filled[tb] == (uint32_t) r) {
                     dirty_entries[w++] = dirty_entries[i];
                 }
             }
@@ -1161,8 +1293,9 @@ void llama_memory_hybrid_idx_context::prepare_qsa_step_plans() {
         // stays 100% invariant across decode, speculative tree verify, and prefill steps.
         const int64_t m_blk   = std::min<int64_t>(n_blocks, (n_tps + r - 1) / r + 1);
         const int64_t n_dirty = (int64_t) plan.dirty_blks.size();
-        plan.n_upd_bucket     = std::max<int64_t>(m_blk, n_dirty);
-        plan.can_use_cache    = true;
+        plan.n_upd_bucket             = std::max<int64_t>(m_blk, n_dirty);
+        plan.contiguous_verified_blks = tree_active ? prefix_blks : (dense_contig_end / (uint32_t) r);
+        plan.can_use_cache            = true;
         step_plans.emplace(ratio, std::move(plan));
     }
 }
@@ -1351,8 +1484,10 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
     }
 
     // one pass per stream: cell j is a different token in each, so no mapping is shared
-    std::vector<int32_t> blk_of(n_kv);
-    std::vector<int32_t> filled(n_blocks);
+    auto & blk_of = mem->scratch_qsa_input_blk_of();
+    auto & filled = mem->scratch_qsa_input_filled();
+    blk_of.resize((size_t) n_kv);
+    filled.resize((size_t) n_blocks);
     std::vector<int32_t> prefix_cell_at;
     if (tree_dirty) {
         prefix_cell_at.assign((size_t) (n_dirty * r), -1);
@@ -1378,7 +1513,9 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
         // every cache path keeps the position below the cell window, so this stays false
         bool oor = false;
 
-        for (int64_t j = 0; j < n_kv; ++j) {
+        const int64_t used_p1 = std::min<int64_t>(n_kv, (int64_t) cells.used_max_p1());
+        const int64_t used_lo = cells.get_used() > 0 ? std::min<int64_t>(used_p1, (int64_t) cells.used_min()) : 0;
+        for (int64_t j = used_lo; j < used_p1; ++j) {
             if (cells.is_empty(j)) {
                 continue;
             }

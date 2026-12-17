@@ -158,7 +158,7 @@ int main(void) {
         for (uint32_t k = 0; k < MAX_TILES * 32; ++k) {
             tmp[k] = -1.5f + 3.0f * ((float) (rng_u32() & 0xFFFFu) / 65536.0f);
         }
-        quantize_row_f32_q8_0_tiled(tmp, g_act[r], MAX_TILES * 32);
+        quantize_row_f32_q8_compact_tiled(tmp, g_act[r], MAX_TILES * 32);
         for (int j = 0; j < 32; ++j) {
             g_bias[r][j] = -0.5f + ((float) (rng_u32() & 0xFFFFu) / 65536.0f);
         }
@@ -210,6 +210,15 @@ int main(void) {
                                g_src, g_act[0], g_act[1], g_act[2], g_act[3], vr,
                                use_sz ? g_bias[0] : NULL, use_sz ? g_bias[1] : NULL,
                                use_sz ? g_bias[2] : NULL, use_sz ? g_bias[3] : NULL);
+            for (int r = 0; r < 4; ++r) {
+                for (uint32_t c = 0; c < vr; ++c) {
+                    if (!isfinite(g_o1[r][c]) || !isfinite(g_o2[r][c]) || !isfinite(g_o4[r][c])) {
+                        printf("FAIL: HVX Q4_0 non-finite output (vr=%lu use_sz=%d r=%d c=%lu)\n",
+                               (unsigned long) vr, use_sz, r, (unsigned long) c);
+                        fail = 1;
+                    }
+                }
+            }
             if (memcmp(g_o1, g_o2, sizeof(g_o1)) != 0 || memcmp(g_o1, g_o4, sizeof(g_o1)) != 0) {
                 printf("FAIL: HVX Q4_0 mismatch (vr=%lu use_sz=%d)\n", (unsigned long) vr, use_sz);
                 fail = 1;

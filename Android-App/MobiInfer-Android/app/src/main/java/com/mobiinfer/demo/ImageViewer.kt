@@ -12,6 +12,7 @@ import android.provider.MediaStore
 import android.util.Log
 import androidx.appcompat.app.AppCompatActivity
 import java.io.File
+import java.lang.ref.WeakReference
 import java.util.concurrent.Executors
 
 /**
@@ -61,6 +62,7 @@ object ImageViewer {
 
     private fun copyToGallery(activity: AppCompatActivity, path: String) {
         val appContext = activity.applicationContext
+        val activityRef = WeakReference(activity)
         val resolver = appContext.contentResolver
         io.execute {
             var uri: Uri? = null
@@ -88,14 +90,20 @@ object ImageViewer {
                     values.put(MediaStore.Images.Media.IS_PENDING, 0)
                     resolver.update(uri, values, null, null)
                 }
+                val savedUri = uri
                 main.post {
-                    showSaved(activity, uri!!)
+                    val host = activityRef.get()
+                    if (host != null && !host.isFinishing && !host.isDestroyed) {
+                        showSaved(host, savedUri)
+                    } else {
+                        android.widget.Toast.makeText(appContext, R.string.image_save_done, android.widget.Toast.LENGTH_SHORT).show()
+                    }
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to save image to gallery", e)
                 uri?.let { runCatching { resolver.delete(it, null, null) } }
                 main.post {
-                    android.widget.Toast.makeText(activity, R.string.image_save_failed, android.widget.Toast.LENGTH_LONG).show()
+                    android.widget.Toast.makeText(appContext, R.string.image_save_failed, android.widget.Toast.LENGTH_LONG).show()
                 }
             }
         }
@@ -110,6 +118,7 @@ object ImageViewer {
             android.widget.Toast.makeText(activity, R.string.image_save_permission_needed, android.widget.Toast.LENGTH_LONG).show()
             return
         }
+        val appContext = activity.applicationContext
         val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), ALBUM)
         io.execute {
             try {
@@ -118,15 +127,15 @@ object ImageViewer {
                 File(path).copyTo(dest)
                 // Make the file show up in the gallery app immediately.
                 android.media.MediaScannerConnection.scanFile(
-                    activity.applicationContext, arrayOf(dest.absolutePath), arrayOf("image/png"), null
+                    appContext, arrayOf(dest.absolutePath), arrayOf("image/png"), null
                 )
                 main.post {
-                    android.widget.Toast.makeText(activity, R.string.image_save_done, android.widget.Toast.LENGTH_SHORT).show()
+                    android.widget.Toast.makeText(appContext, R.string.image_save_done, android.widget.Toast.LENGTH_SHORT).show()
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to save image (legacy path)", e)
                 main.post {
-                    android.widget.Toast.makeText(activity, R.string.image_save_failed, android.widget.Toast.LENGTH_LONG).show()
+                    android.widget.Toast.makeText(appContext, R.string.image_save_failed, android.widget.Toast.LENGTH_LONG).show()
                 }
             }
         }

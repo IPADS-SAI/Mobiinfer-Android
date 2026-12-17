@@ -1,7 +1,10 @@
 package com.mobiinfer.demo
 
+import android.app.ActivityManager
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Intent
 import android.graphics.Typeface
 import android.os.Build
 import android.os.Bundle
@@ -15,6 +18,8 @@ import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.Toolbar
+import androidx.core.content.FileProvider
+import androidx.core.content.pm.PackageInfoCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -38,6 +43,9 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
@@ -64,6 +72,8 @@ class ModelManagerActivity : AppCompatActivity() {
 
     private var lastRunningModelId: String? = null
     private var pendingDownloadModelId: String? = null
+    private var downloadPreflightInProgress = false
+    private var diagnosticsExportInProgress = false
     private var refreshStatesJob: Job? = null
     private var localApiPort = 0
     private var localApiBindHost = LlamaEngine.LOCAL_API_BIND_LOOPBACK
@@ -72,6 +82,7 @@ class ModelManagerActivity : AppCompatActivity() {
     private var updatingLocalApiLanSwitch = false
     private var benchmarkJob: Job? = null
     private var benchmarkDialog: AlertDialog? = null
+    private var logViewerDialog: AlertDialog? = null
 
     // Which family the page is showing. Persisted so a return visit lands on
     // the same tab the user left.
@@ -528,6 +539,254 @@ class ModelManagerActivity : AppCompatActivity() {
         findViewById<MaterialButton>(R.id.btn_run_benchmark).setOnClickListener {
             onRunBenchmarkClicked()
         }
+        findViewById<MaterialButton>(R.id.btn_export_diagnostics).setOnClickListener {
+            exportDiagnosticsReport()
+        }
+        findViewById<MaterialButton>(R.id.btn_clean_incomplete_downloads).setOnClickListener {
+            onCleanIncompleteDownloadsClicked()
+        }
+    }
+
+    private fun onCleanIncompleteDownloadsClicked() {
+        if (isDestroyed || isFinishing) return
+        if (ModelStorage.isAnyDownloadActive()) {
+            Toast.makeText(this, R.string.clean_incomplete_downloads_busy, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val btn = findViewById<MaterialButton>(R.id.btn_clean_incomplete_downloads)
+        btn.isEnabled = false
+        lifecycleScope.launch {
+            val stats = try {
+                withContext(Dispatchers.IO) {
+                    ModelStorage.scanIncompleteDownloads(applicationContext)
+                }
+            } finally {
+                if (!isDestroyed && !isFinishing) {
+                    btn.isEnabled = true
+                }
+            }
+            if (isDestroyed || isFinishing) return@launch
+            if (!stats.hasFiles) {
+                Toast.makeText(this@ModelManagerActivity, R.string.clean_incomplete_downloads_empty, Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            AlertDialog.Builder(this@ModelManagerActivity)
+                .setTitle(R.string.clean_incomplete_downloads_confirm_title)
+                .setMessage(
+                    getString(
+                        R.string.clean_incomplete_downloads_confirm_message,
+                        stats.fileCount,
+                        StoragePreflight.formatStorageSize(stats.totalBytes)
+                    )
+                )
+                .setPositiveButton(R.string.confirm) { _, _ ->
+                    if (ModelStorage.isAnyDownloadActive()) {
+                        Toast.makeText(
+                            this@ModelManagerActivity,
+                            R.string.clean_incomplete_downloads_busy,
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        return@setPositiveButton
+                    }
+                    btn.isEnabled = false
+                    lifecycleScope.launch {
+                        val result = try {
+                            withContext(Dispatchers.IO) {
+                                ModelStorage.cleanIncompleteDownloads(
+                                    applicationContext,
+                                    isDownloadActive = ModelStorage.isAnyDownloadActive()
+                                )
+                            }
+                        } finally {
+                            if (!isDestroyed && !isFinishing) {
+                                btn.isEnabled = true
+                            }
+                        }
+                        if (isDestroyed || isFinishing) return@launch
+                        when (result) {
+                            DownloadCleanupHelper.CleanupResult.BlockedDownloadActive -> {
+                                Toast.makeText(
+                                    this@ModelManagerActivity,
+                                    R.string.clean_incomplete_downloads_busy,
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                            is DownloadCleanupHelper.CleanupResult.Cleaned -> {
+                                if (ModelDownloadController.status.value is ModelDownloadController.Status.Paused) {
+                                    ModelDownloadController.acknowledge()
+                                }
+                                refreshStates()
+                                Toast.makeText(
+                                    this@ModelManagerActivity,
+                                    getString(
+                                        R.string.clean_incomplete_downloads_done,
+                                        result.deletedFiles,
+                                        StoragePreflight.formatStorageSize(result.reclaimedBytes)
+                                    ),
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
+                    }
+                }
+                .setNegativeButton(R.string.cancel, null)
+                .show()
+        }
+    }
+
+    private fun exportDiagnosticsReport() {
+        if (isDestroyed || isFinishing || diagnosticsExportInProgress) return
+        diagnosticsExportInProgress = true
+        val btnExport = findViewById<MaterialButton>(R.id.btn_export_diagnostics)
+        btnExport.isEnabled = false
+        lifecycleScope.launch {
+            try {
+                val timestamp = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
+                val apiRunning = localApiPort > 0
+                val (report, uri) = withContext(Dispatchers.IO) {
+                    val snapshot = collectDiagnosticSnapshot(timestamp, apiRunning)
+                    val logs = RuntimeLogBuffer.collectSnapshot(includeLogcat = true, header = "")
+                    val built = DiagnosticReportBuilder.buildReport(snapshot, logs)
+                    val stagedUri = try {
+                        val exportDir = File(cacheDir, "chat_exports").apply { mkdirs() }
+                        exportDir.listFiles()?.forEach { old ->
+                            if (old.isFile && old.name.startsWith("mobiinfer-diagnostics-")) {
+                                old.delete()
+                            }
+                        }
+                        val fileName = DiagnosticReportBuilder.buildSafeDiagnosticFileName(timestamp)
+                        val target = File(exportDir, fileName)
+                        target.writeText(built, Charsets.UTF_8)
+                        FileProvider.getUriForFile(
+                            applicationContext,
+                            "${packageName}.fileprovider",
+                            target
+                        )
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed to stage diagnostic report file", e)
+                        null
+                    }
+                    built to stagedUri
+                }
+                if (isDestroyed || isFinishing) return@launch
+                if (uri == null) {
+                    copyDiagnosticsToClipboard(report)
+                    return@launch
+                }
+                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_SUBJECT, getString(R.string.diagnostics_export_subject))
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                try {
+                    startActivity(
+                        Intent.createChooser(
+                            shareIntent,
+                            getString(R.string.diagnostics_export_chooser_title)
+                        )
+                    )
+                } catch (_: ActivityNotFoundException) {
+                    copyDiagnosticsToClipboard(report)
+                } catch (_: RuntimeException) {
+                    copyDiagnosticsToClipboard(report)
+                }
+            } finally {
+                diagnosticsExportInProgress = false
+                if (!isDestroyed && !isFinishing) {
+                    btnExport.isEnabled = true
+                }
+            }
+        }
+    }
+
+    private fun collectDiagnosticSnapshot(
+        generatedAt: String,
+        localApiRunning: Boolean
+    ): DiagnosticReportBuilder.DiagnosticSnapshot {
+        val appCtx = applicationContext
+        val (versionName, versionCode) = try {
+            val info = packageManager.getPackageInfo(packageName, 0)
+            (info.versionName ?: "unknown") to PackageInfoCompat.getLongVersionCode(info)
+        } catch (_: Exception) {
+            "unknown" to 0L
+        }
+        val memInfo = ActivityManager.MemoryInfo()
+        val hasMem = try {
+            getSystemService(ActivityManager::class.java)?.getMemoryInfo(memInfo)
+            memInfo.totalMem > 0L
+        } catch (_: Exception) {
+            false
+        }
+        val selected = LlamaEngine.getSelectedModel(appCtx)
+        val loadedId = LlamaEngine.loadedModelId
+        val activeModel = loadedId?.let { id ->
+            ModelInfo.findModelFor(id, LlamaEngine.getActiveBackend())
+                ?: ModelInfo.AVAILABLE_MODELS.firstOrNull { it.id == id }
+        } ?: selected
+        val backendDesc = LlamaEngine.getLoadedBackendDescription()
+            .ifBlank { LlamaEngine.getActiveBackendDescription() }
+            .ifBlank { LlamaEngine.getActiveBackend().name }
+        val kvStats = engine.readKvSnapshotStats()
+        val socName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            Build.SOC_MODEL
+        } else {
+            Build.HARDWARE
+        }
+        val primaryAbi = Build.SUPPORTED_ABIS.firstOrNull().orEmpty().ifBlank { "unknown" }
+        return DiagnosticReportBuilder.DiagnosticSnapshot(
+            appVersionName = versionName,
+            appVersionCode = versionCode,
+            androidRelease = Build.VERSION.RELEASE ?: "unknown",
+            sdkInt = Build.VERSION.SDK_INT,
+            deviceManufacturer = Build.MANUFACTURER ?: "unknown",
+            deviceModel = Build.MODEL ?: "unknown",
+            socName = socName,
+            primaryAbi = primaryAbi,
+            totalRamBytes = if (hasMem) memInfo.totalMem else 0L,
+            availRamBytes = if (hasMem) memInfo.availMem else -1L,
+            runtimeBackend = backendDesc,
+            activeModelId = activeModel.id,
+            activeModelName = activeModel.displayName,
+            modelLoaded = engine.isModelLoaded,
+            contextSizeTokens = LlamaEngine.getContextSize(appCtx),
+            maxContextSizeTokens = LlamaEngine.getMaxContextSize(appCtx),
+            speculativeMode = BenchmarkRunner.resolveSpeculativeLabel(appCtx, activeModel),
+            elasticResizeEnabled = LlamaEngine.isElasticResizeEnabled(appCtx),
+            kvSnapshotEnabled = LlamaEngine.isKvSnapshotEnabled(appCtx),
+            kvSnapshotEntryCount = kvStats.entryCount,
+            kvSnapshotTotalBytes = kvStats.totalBytes,
+            kvSnapshotMaxBytes = kvStats.maxBytes,
+            thermalStatus = BenchmarkRunner.readThermalStatusLabel(appCtx),
+            localApiRunning = localApiRunning,
+            localApiLanEnabled = LlamaEngine.isLocalApiLanEnabled(appCtx),
+            generatedAt = generatedAt
+        )
+    }
+
+    private fun copyDiagnosticsToClipboard(report: String) {
+        if (isDestroyed || isFinishing) return
+        val clipboard = getSystemService(ClipboardManager::class.java)
+        if (clipboard == null) {
+            Toast.makeText(this, R.string.diagnostics_export_failed_toast, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val (safeText, _) = ConversationMarkdownExporter.clampForBinderClipboard(
+            markdown = report,
+            truncatedNotice = getString(R.string.export_chat_truncated_notice)
+        )
+        val copied = try {
+            clipboard.setPrimaryClip(ClipData.newPlainText("MobiInfer Diagnostics", safeText))
+            true
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "Clipboard copy failed for diagnostic report", e)
+            false
+        }
+        Toast.makeText(
+            this,
+            if (copied) R.string.diagnostics_copied_fallback_toast else R.string.diagnostics_export_failed_toast,
+            Toast.LENGTH_SHORT
+        ).show()
     }
 
     private fun onRunBenchmarkClicked() {
@@ -756,18 +1015,40 @@ class ModelManagerActivity : AppCompatActivity() {
         dialog.setOnDismissListener {
             loadJob?.cancel()
             loadJob = null
+            if (logViewerDialog === dialog) {
+                logViewerDialog = null
+            }
         }
 
+        logViewerDialog?.dismiss()
+        logViewerDialog = dialog
         dialog.show()
         dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
             reloadLogs()
         }
         dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
             val content = latestSnapshot ?: return@setOnClickListener
-            getSystemService(ClipboardManager::class.java)
-                ?.setPrimaryClip(ClipData.newPlainText("MobiInfer Runtime Logs", content))
+            val clipboard = getSystemService(ClipboardManager::class.java)
+            val (safeLogs, _) = ConversationMarkdownExporter.clampForBinderClipboard(
+                markdown = content,
+                truncatedNotice = getString(R.string.export_chat_truncated_notice)
+            )
+            val copied = if (clipboard != null) {
+                try {
+                    clipboard.setPrimaryClip(ClipData.newPlainText("MobiInfer Runtime Logs", safeLogs))
+                    true
+                } catch (_: RuntimeException) {
+                    false
+                }
+            } else {
+                false
+            }
             if (!isDestroyed && !isFinishing) {
-                Toast.makeText(this, R.string.runtime_logs_copied, Toast.LENGTH_SHORT).show()
+                Toast.makeText(
+                    this,
+                    if (copied) R.string.runtime_logs_copied else R.string.diagnostics_export_failed_toast,
+                    Toast.LENGTH_SHORT
+                ).show()
             }
         }
         reloadLogs()
@@ -1536,27 +1817,63 @@ class ModelManagerActivity : AppCompatActivity() {
             Toast.makeText(this, R.string.toast_downloading, Toast.LENGTH_SHORT).show()
             return
         }
+        if (downloadPreflightInProgress) return
+        downloadPreflightInProgress = true
         lifecycleScope.launch {
-            // Wait until native backend probing finishes so a non-Snapdragon phone
-            // never starts downloading an HTP-tiled bundle before switching to the
-            // standard GGUF repository.
-            LlamaEngine.awaitBackendProbed()
-            val resolved = ModelInfo.findModelFor(model.id, LlamaEngine.getActiveBackend())
-                ?: return@launch
-            val (exists, hasUpdate) = withContext(Dispatchers.IO) {
-                LlamaEngine.modelsExist(this@ModelManagerActivity, resolved) to
-                    LlamaEngine.hasBundleUpdate(this@ModelManagerActivity, resolved)
-            }
-            if (exists && !hasUpdate) {
-                Toast.makeText(this@ModelManagerActivity, R.string.toast_already_downloaded, Toast.LENGTH_SHORT).show()
-                return@launch
-            }
+            try {
+                // Wait until native backend probing finishes so a non-Snapdragon phone
+                // never starts downloading an HTP-tiled bundle before switching to the
+                // standard GGUF repository.
+                LlamaEngine.awaitBackendProbed()
+                val resolved = ModelInfo.findModelFor(model.id, LlamaEngine.getActiveBackend())
+                    ?: return@launch
+                val (exists, hasUpdate) = withContext(Dispatchers.IO) {
+                    LlamaEngine.modelsExist(this@ModelManagerActivity, resolved) to
+                        LlamaEngine.hasBundleUpdate(this@ModelManagerActivity, resolved)
+                }
+                if (isDestroyed || isFinishing) return@launch
+                if (exists && !hasUpdate) {
+                    Toast.makeText(this@ModelManagerActivity, R.string.toast_already_downloaded, Toast.LENGTH_SHORT).show()
+                    return@launch
+                }
 
-            if (pendingDownloadModelId == null) {
-                pendingDownloadModelId = resolved.id
-                downloadNotificationPrompt.request()
+                val spaceDecision = withContext(Dispatchers.IO) {
+                    StoragePreflight.checkModelDownloadSpace(applicationContext, resolved)
+                }
+                if (isDestroyed || isFinishing) return@launch
+                if (!spaceDecision.hasEnoughSpace) {
+                    showInsufficientStorageDialog(resolved.displayName, spaceDecision)
+                    return@launch
+                }
+
+                if (pendingDownloadModelId == null) {
+                    pendingDownloadModelId = resolved.id
+                    downloadNotificationPrompt.request()
+                }
+            } finally {
+                downloadPreflightInProgress = false
             }
         }
+    }
+
+    private fun showInsufficientStorageDialog(
+        modelName: String,
+        decision: StoragePreflight.SpaceDecision
+    ) {
+        if (isDestroyed || isFinishing) return
+        AlertDialog.Builder(this)
+            .setTitle(R.string.storage_preflight_title)
+            .setMessage(
+                getString(
+                    R.string.storage_preflight_message,
+                    modelName,
+                    StoragePreflight.formatStorageSize(decision.requiredBytesWithMargin),
+                    StoragePreflight.formatStorageSize(decision.availableBytes),
+                    StoragePreflight.formatStorageSize(decision.deficitBytes)
+                )
+            )
+            .setPositiveButton(R.string.storage_preflight_ok, null)
+            .show()
     }
 
     private fun startDownloadForModel(modelId: String, knownHasUpdate: Boolean? = null) {
@@ -1668,6 +1985,8 @@ class ModelManagerActivity : AppCompatActivity() {
         benchmarkJob = null
         benchmarkDialog?.dismiss()
         benchmarkDialog = null
+        logViewerDialog?.dismiss()
+        logViewerDialog = null
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         super.onDestroy()
     }

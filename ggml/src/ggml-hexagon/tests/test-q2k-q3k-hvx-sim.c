@@ -60,6 +60,7 @@ static uint8_t g_w_q40  [MAX_KT * 640]                               __attribute
 static float   g_act_f32[4][MAX_K]                                   __attribute__((aligned(128)));
 static uint8_t g_act_q80[4][MAX_KT * 1152]                           __attribute__((aligned(128)));
 static uint8_t g_act_s16[4][MAX_SB * HTP_MM_ACT_SB256_SIZE_Q8_1_S16] __attribute__((aligned(128)));
+static uint8_t g_act_cmp[4][(MAX_K / 128) * HTP_MM_ACT_B128_SIZE_Q8_COMPACT] __attribute__((aligned(128)));
 
 static float   g_bias   [4][32]                                      __attribute__((aligned(128)));
 static float   g_out1   [4][32]                                      __attribute__((aligned(128)));
@@ -91,6 +92,7 @@ static void init_data(void) {
         }
         quantize_row_f32_q8_0_tiled(g_act_f32[r], g_act_q80[r], MAX_K);
         quantize_row_f32_q8_1_s16_tiled(g_act_f32[r], g_act_s16[r], MAX_K);
+        quantize_row_f32_q8_compact_tiled(g_act_f32[r], g_act_cmp[r], MAX_K);
         for (int i = 0; i < 32; ++i) {
             g_bias[r][i] = rng_f32(-2.0f, 2.0f);
         }
@@ -441,11 +443,11 @@ static int verify_all(void) {
         // --- Q4_0 ---
         fill_sentinel(g_ref); fill_sentinel(g_out1); fill_sentinel(g_out2); fill_sentinel(g_out4);
         for (int r = 0; r < ref_r; r++) ref_q40_fp64(k_arg, g_ref[r], g_w_q40, g_act_q80[r], vr, use_sz ? g_bias[r] : NULL);
-        for (int r = 0; r < 4; r++) g_fn_q40_1(k_arg, g_out1[r], g_w_q40, g_act_q80[r], vr, use_sz ? g_bias[r] : NULL);
-        g_fn_q40_2(k_arg, g_out2[0], g_out2[1], g_w_q40, g_act_q80[0], g_act_q80[1], vr, sz0, sz1);
-        g_fn_q40_2(k_arg, g_out2[2], g_out2[3], g_w_q40, g_act_q80[2], g_act_q80[3], vr, sz2, sz3);
+        for (int r = 0; r < 4; r++) g_fn_q40_1(k_arg, g_out1[r], g_w_q40, g_act_cmp[r], vr, use_sz ? g_bias[r] : NULL);
+        g_fn_q40_2(k_arg, g_out2[0], g_out2[1], g_w_q40, g_act_cmp[0], g_act_cmp[1], vr, sz0, sz1);
+        g_fn_q40_2(k_arg, g_out2[2], g_out2[3], g_w_q40, g_act_cmp[2], g_act_cmp[3], vr, sz2, sz3);
         g_fn_q40_4(k_arg, g_out4[0], g_out4[1], g_out4[2], g_out4[3], g_w_q40,
-                   g_act_q80[0], g_act_q80[1], g_act_q80[2], g_act_q80[3], vr, sz0, sz1, sz2, sz3);
+                   g_act_cmp[0], g_act_cmp[1], g_act_cmp[2], g_act_cmp[3], vr, sz0, sz1, sz2, sz3);
         e = check_vs_ref("Q4_0 32x1", g_out1, g_ref, vr, ref_r, &fails); if (e > mr_q40) mr_q40 = e;
         e = check_vs_ref("Q4_0 32x2", g_out2, g_ref, vr, ref_r, &fails); if (e > mr_q40) mr_q40 = e;
         e = check_vs_ref("Q4_0 32x4", g_out4, g_ref, vr, ref_r, &fails); if (e > mr_q40) mr_q40 = e;
@@ -527,7 +529,7 @@ int main(void) {
     bench_one("Q2_K",         g_fn_q2k_1,  g_fn_q2k_2,  g_fn_q2k_4,  g_w_q2k,  g_act_s16[0], g_act_s16[1], g_act_s16[2], g_act_s16[3]);
     bench_one("Q3_K",         g_fn_q3k_1,  g_fn_q3k_2,  g_fn_q3k_4,  g_w_q3k,  g_act_q80[0], g_act_q80[1], g_act_q80[2], g_act_q80[3]);
     bench_one("Q3_K_COMPACT", g_fn_q3kc_1, g_fn_q3kc_2, g_fn_q3kc_4, g_w_q3kc, g_act_q80[0], g_act_q80[1], g_act_q80[2], g_act_q80[3]);
-    bench_one("Q4_0",         g_fn_q40_1,  g_fn_q40_2,  g_fn_q40_4,  g_w_q40,  g_act_q80[0], g_act_q80[1], g_act_q80[2], g_act_q80[3]);
+    bench_one("Q4_0",         g_fn_q40_1,  g_fn_q40_2,  g_fn_q40_4,  g_w_q40,  g_act_cmp[0], g_act_cmp[1], g_act_cmp[2], g_act_cmp[3]);
     if (fails == 0) {
         printf("PASS: ALL Q2_K/Q3_K/Q3_K_COMPACT/Q4_0 HVX SIM CHECKS PASSED\n");
         return 0;

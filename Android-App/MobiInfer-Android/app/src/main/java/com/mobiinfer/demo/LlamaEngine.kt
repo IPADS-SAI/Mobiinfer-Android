@@ -34,6 +34,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.channels.FileLock
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 sealed class LlamaState {
@@ -270,12 +271,19 @@ class LlamaEngine private constructor(
         fun setImageNegativePrompt(context: Context, prompt: String) = ModelPrefsStore.setImageNegativePrompt(context, prompt)
         fun imageOutputDir(context: Context): File = ModelPrefsStore.imageOutputDir(context)
 
+        // Single-thread dispatcher shared across LlamaEngine lifetimes so an
+        // async destroy() teardown finishes native unload()/shutdown() strictly
+        // before any newly created instance initializes the global C++ runtime.
+        @OptIn(ExperimentalCoroutinesApi::class)
+        private val nativeDispatcher = Dispatchers.IO.limitedParallelism(1)
+
         fun getInstance(context: Context): LlamaEngine =
             instance ?: synchronized(this) {
                 instance?.let { return@synchronized it }
-                val nativeLibDir = context.applicationInfo.nativeLibraryDir
+                val appContext = context.applicationContext
+                val nativeLibDir = appContext.applicationInfo.nativeLibraryDir
                 require(nativeLibDir.isNotBlank()) { "Expected a valid native library path!" }
-                LlamaEngine(context, nativeLibDir).also { instance = it }
+                LlamaEngine(appContext, nativeLibDir).also { instance = it }
             }
 
         fun getSelectedModel(context: Context): ModelInfo = ModelPrefsStore.getSelectedModel(context, getActiveBackend())
@@ -889,6 +897,12 @@ class LlamaEngine private constructor(
                 if (tmpFile.exists()) tmpFile.delete()
             }
 
+            if (tmpFile.exists() &&
+                DownloadCleanupHelper.shouldResetStaleTmpBeforeResume(tmpFile.length(), expectedBytes)
+            ) {
+                Log.w(TAG, "$fileName: stale .tmp (${tmpFile.length()} > expected $expectedBytes); resetting before resume")
+                tmpFile.delete()
+            }
             val resumeFrom = if (tmpFile.exists()) tmpFile.length() else 0L
             if (resumeFrom > 0) {
                 sink.message(context.getString(R.string.download_resuming, fileName, (resumeFrom / (1024 * 1024)).toInt()))
@@ -901,6 +915,7 @@ class LlamaEngine private constructor(
             coroutineScope {
                 val winnerSlot = CompletableDeferred<RaceWinner>()
                 val failedCount = AtomicInteger(0)
+                val saw416Reset = AtomicBoolean(false)
                 val totalSources = sources.size
                 val openConns = ConcurrentHashMap<Int, HttpURLConnection>()
 
@@ -925,21 +940,29 @@ class LlamaEngine private constructor(
 
                             // 416 == server thinks we already have everything.
                             // Treat as a valid winner with len=-1 so the body
-                            // loop short-circuits and just finalises .tmp.
+                            // loop short-circuits and just finalises .tmp; otherwise
+                            // delete stale/oversized .tmp so retries recover cleanly.
                             if (code == 416) {
                                 val totalLen = parseContentRangeTotal(conn.getHeaderField("Content-Range"))
-                                if (totalLen != null && tmpFile.length() == totalLen) {
-                                    if (winnerSlot.complete(RaceWinner(idx, src.label, conn!!, 416, -1L))) return@launch
-                                    conn.disconnect()
-                                    return@launch
+                                when (DownloadCleanupHelper.decideHttp416Action(tmpFile.length(), totalLen, expectedBytes)) {
+                                    DownloadCleanupHelper.Range416Action.COMPLETE_AS_IS -> {
+                                        if (winnerSlot.complete(RaceWinner(idx, src.label, conn!!, 416, -1L))) return@launch
+                                        conn.disconnect()
+                                        return@launch
+                                    }
+                                    DownloadCleanupHelper.Range416Action.RESET_AND_RETRY -> {
+                                        val localLen = tmpFile.length()
+                                        Log.w(TAG, "race[$idx] ${src.label}: HTTP 416 mismatch (local=$localLen server=$totalLen)")
+                                        saw416Reset.set(true)
+                                        throw RuntimeException("${src.label}: HTTP 416 mismatch (local=$localLen != server=$totalLen)")
+                                    }
                                 }
-                                throw RuntimeException("$src.label: HTTP 416 but local .tmp size ${tmpFile.length()} != server $totalLen")
                             }
 
                             if (code !in 200..206) {
                                 throw RuntimeException("${src.label}: HTTP $code")
                             }
-                            val contentLen = conn.contentLength.toLong()
+                            val contentLen = conn.contentLengthLong
                             if (contentLen <= 0L) {
                                 // Some mirrors return chunked-encoded responses
                                 // without Content-Length. Still acceptable, the
@@ -969,7 +992,20 @@ class LlamaEngine private constructor(
                     }
                 }
 
-                val winner = winnerSlot.await()
+                val winner = try {
+                    winnerSlot.await()
+                } catch (e: Throwable) {
+                    jobs.forEach { it.cancel() }
+                    openConns.values.forEach { runCatching { it.disconnect() } }
+                    if (e !is CancellationException && saw416Reset.get()) {
+                        withContext(NonCancellable) {
+                            jobs.forEach { it.join() }
+                        }
+                        Log.w(TAG, "$fileName: all sources failed with HTTP 416 mismatch; resetting stale .tmp")
+                        tmpFile.delete()
+                    }
+                    throw e
+                }
                 sink.message(context.getString(R.string.download_race_winner, winner.source, fileName))
                 Log.i(TAG, "race winner for $fileName: idx=${winner.index} source=${winner.source} code=${winner.responseCode}")
 
@@ -1121,6 +1157,12 @@ class LlamaEngine private constructor(
                 if (tmpFile.exists()) tmpFile.delete()
             }
 
+            if (tmpFile.exists() &&
+                DownloadCleanupHelper.shouldResetStaleTmpBeforeResume(tmpFile.length(), expectedBytes)
+            ) {
+                Log.w(TAG, "$fileName: stale .tmp (${tmpFile.length()} > expected $expectedBytes); resetting before resume")
+                tmpFile.delete()
+            }
             val resumeFrom = if (tmpFile.exists()) tmpFile.length() else 0L
             Log.i(TAG, "$fileName: start, tmpExists=${tmpFile.exists()} resumeFrom=$resumeFrom targetExists=${targetFile.exists()}")
             if (resumeFrom > 0) {
@@ -1150,7 +1192,9 @@ class LlamaEngine private constructor(
                 // matches Content-Range total before treating .tmp as complete.
                 if (responseCode == 416 /* RANGE_NOT_SATISFIABLE */) {
                     val totalLen = parseContentRangeTotal(conn.getHeaderField("Content-Range"))
-                    if (totalLen != null && tmpFile.length() == totalLen) {
+                    if (DownloadCleanupHelper.decideHttp416Action(tmpFile.length(), totalLen, expectedBytes) ==
+                        DownloadCleanupHelper.Range416Action.COMPLETE_AS_IS
+                    ) {
                         Log.i(TAG, "$fileName: server reports complete (HTTP 416, size=$totalLen)")
                     } else {
                         // .tmp is somehow larger than server's file (different
@@ -1176,7 +1220,7 @@ class LlamaEngine private constructor(
 
                     val effectiveStart = if (acceptedResume) resumeFrom else 0L
                     sink.resuming(effectiveStart)
-                    val remaining = conn.contentLength.toLong() // -1 if unknown
+                    val remaining = conn.contentLengthLong // -1 if unknown
                     val totalSize = if (remaining > 0) remaining + effectiveStart else -1L
 
                     conn.inputStream.use { input ->
@@ -1426,9 +1470,9 @@ class LlamaEngine private constructor(
     @Volatile
     private var _nativeCallTimedOut = false
 
-    @ExperimentalCoroutinesApi
-    private val llamaDispatcher = Dispatchers.IO.limitedParallelism(1)
+    private val llamaDispatcher = nativeDispatcher
     private val llamaScope = CoroutineScope(llamaDispatcher + SupervisorJob())
+    private val destroyed = AtomicBoolean(false)
 
     @Volatile
     private var loadedElasticResize = false
@@ -1821,6 +1865,9 @@ class LlamaEngine private constructor(
 
     suspend fun loadModel(pathToModel: String, pathToMmproj: String? = null, fromApiSettings: Boolean = false) =
         withContext(llamaDispatcher) {
+            if (destroyed.get()) {
+                throw CancellationException("LlamaEngine has been destroyed")
+            }
             check(!_nativeCallTimedOut) {
                 "A previous native call timed out. Restart the app before loading a model."
             }
@@ -2697,39 +2744,50 @@ class LlamaEngine private constructor(
     }
 
     fun destroy() {
+        if (!destroyed.compareAndSet(false, true)) return
         _cancelGeneration = true
-        if (_nativeCallTimedOut) {
-            Log.w(TAG, "Skipping native destroy after timeout; restart the app")
-            pressureController.shutdown()
-            llamaScope.cancel()
-            return
-        }
-        runBlocking(llamaDispatcher) {
-            pressureController.shutdown()
-            loadedElasticResize = false
-            loadedKvPaged = false
-            loadedContextSize = 0
-            _readyForSystemPrompt = false
-            settingsChatSetupPending = false
-            appliedSystemPrompt = null
-            _mmprojLoaded = false
-            _localApiPort.value = 0
-            if (nativeLoaded) {
-                stopLocalApiNative()
-                when (_state.value) {
-                    is LlamaState.Uninitialized -> {}
-                    is LlamaState.Initialized -> shutdown()
-                    else -> { unload(); shutdown() }
-                }
-                synchronized(dmaPaceLock) {
-                    nativeLoaded = false
+        loadedModelId = null
+        synchronized(Companion) {
+            if (_nativeCallTimedOut) {
+                Log.w(TAG, "Skipping native destroy after timeout; restart the app")
+                pressureController.shutdown()
+                llamaScope.cancel()
+                _state.value = LlamaState.Uninitialized
+            } else {
+                // Enqueue native teardown onto Companion.nativeDispatcher BEFORE
+                // clearing Companion.instance so any subsequent getInstance()
+                // queues its init strictly behind this unload()/shutdown().
+                llamaScope.launch(NonCancellable) {
+                    try {
+                        pressureController.shutdown()
+                        loadedElasticResize = false
+                        loadedKvPaged = false
+                        loadedContextSize = 0
+                        _readyForSystemPrompt = false
+                        settingsChatSetupPending = false
+                        appliedSystemPrompt = null
+                        _mmprojLoaded = false
+                        _localApiPort.value = 0
+                        if (nativeLoaded) {
+                            stopLocalApiNative()
+                            when (_state.value) {
+                                is LlamaState.Uninitialized -> {}
+                                is LlamaState.Initialized -> shutdown()
+                                else -> { unload(); shutdown() }
+                            }
+                            synchronized(dmaPaceLock) {
+                                nativeLoaded = false
+                            }
+                        }
+                    } catch (e: Throwable) {
+                        Log.w(TAG, "Native teardown failed during destroy()", e)
+                    } finally {
+                        loadedModelId = null
+                        _state.value = LlamaState.Uninitialized
+                        llamaScope.cancel()
+                    }
                 }
             }
-        }
-        loadedModelId = null
-        llamaScope.cancel()
-        _state.value = LlamaState.Uninitialized
-        synchronized(Companion) {
             if (instance === this) instance = null
         }
     }

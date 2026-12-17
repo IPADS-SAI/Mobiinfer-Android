@@ -6,6 +6,7 @@
 
 #include <cstring>
 #include <climits>
+#include <limits>
 #include <stdexcept>
 #include <cerrno>
 #include <algorithm>
@@ -15,6 +16,9 @@
         #include <unistd.h>
         #include <fcntl.h>
         #include <sys/stat.h>
+        #if defined(__linux__) && __has_include(<linux/falloc.h>)
+            #include <linux/falloc.h>
+        #endif
         #if defined(_POSIX_MAPPED_FILES)
             #include <sys/mman.h>
         #endif
@@ -83,7 +87,7 @@ struct llama_file::impl {
         return ret;
     }
 
-    impl(const char * fname, const char * mode, [[maybe_unused]] const bool use_direct_io = false) {
+    impl(const char * fname, const char * mode, [[maybe_unused]] const bool use_direct_io = false, [[maybe_unused]] const size_t buffer_size = 0) {
         fp = ggml_fopen(fname, mode);
         if (fp == NULL) {
             throw std::runtime_error(format("failed to open %s: %s", fname, strerror(errno)));
@@ -174,13 +178,27 @@ struct llama_file::impl {
         return true;
     }
 
+    void flush() const {
+        if (fp) {
+            if (std::fflush(fp) != 0) {
+                throw std::runtime_error(format("flush error: %s", strerror(errno)));
+            }
+        }
+    }
+
+    void preallocate(size_t) const {}
+    bool pread_supported() const { return false; }
+    bool pread_raw(void *, size_t, size_t) const { return false; }
+    void advise_sequential() const {}
+    void advise_dontneed() const {}
+
     ~impl() {
         if (fp && owns_fp) {
             std::fclose(fp);
         }
     }
 #else
-    impl(const char * fname, const char * mode, [[maybe_unused]] const bool use_direct_io = false) : fname(fname) {
+    impl(const char * fname, const char * mode, [[maybe_unused]] const bool use_direct_io = false, const size_t buffer_size = 0) : fname(fname) {
 #ifdef __linux__
         // Try unbuffered I/O for read only
         if (use_direct_io && std::strcmp(mode, "rb") == 0) {
@@ -191,7 +209,7 @@ struct llama_file::impl {
                            fname, strerror(errno));
         }
 #endif
-        init_fp(mode);
+        init_fp(mode, buffer_size);
     }
 
 #ifdef __linux__
@@ -215,14 +233,19 @@ struct llama_file::impl {
     }
 #endif
 
-    void init_fp(const char * mode) {
+    void init_fp(const char * mode, size_t buffer_size = 0) {
         fp = ggml_fopen(fname.c_str(), mode);
         if (fp == NULL) {
             throw std::runtime_error(format("failed to open %s: %s", fname.c_str(), strerror(errno)));
         }
+        if (buffer_size > 0) {
+            io_buf.resize(buffer_size);
+            (void) std::setvbuf(fp, io_buf.data(), _IOFBF, io_buf.size());
+        }
         seek(0, SEEK_END);
         size = tell();
         seek(0, SEEK_SET);
+        fp_pos = 0;
     }
 
     impl(FILE * file) : fname("(file*)"), owns_fp(false) {
@@ -259,6 +282,13 @@ struct llama_file::impl {
         if (ret == -1) {
             throw std::runtime_error(format("seek error: %s", strerror(errno)));
         }
+        if (fd == -1 && owns_fp) {
+            if (whence == SEEK_SET) {
+                fp_pos = offset;
+            } else {
+                fp_pos = tell();
+            }
+        }
     }
 
     void read_raw_unsafe(void * ptr, size_t len) {
@@ -267,15 +297,18 @@ struct llama_file::impl {
         }
         errno = 0;
         if (fd == -1) {
-            const size_t curr_off = tell();
-            const size_t to_read = std::min(len, size - curr_off);
+            const size_t curr_off = owns_fp ? fp_pos : tell();
+            const size_t to_read = (curr_off < size) ? std::min(len, size - curr_off) : 0;
 
-            std::size_t ret = std::fread(ptr, to_read, 1, fp);
+            std::size_t ret = to_read > 0 ? std::fread(ptr, to_read, 1, fp) : 0;
             if (ferror(fp)) {
                 throw std::runtime_error(format("read error: %s", strerror(errno)));
             }
             if (to_read > 0 && ret != 1) {
                 throw std::runtime_error("unexpectedly reached end of file");
+            }
+            if (owns_fp) {
+                fp_pos += to_read;
             }
         } else {
             size_t bytes_read = 0;
@@ -363,10 +396,97 @@ struct llama_file::impl {
         if (ret != 1) {
             throw std::runtime_error(format("write error: %s", strerror(errno)));
         }
+        if (owns_fp) {
+            fp_pos += len;
+        }
     }
 
     void write_u32(uint32_t val) const {
         write_raw(&val, sizeof(val));
+    }
+
+    int raw_fd() const {
+        if (fd != -1) {
+            return fd;
+        }
+        if (fp == nullptr) {
+            return -1;
+        }
+#if defined(fileno)
+        return fileno(fp);
+#else
+        return ::fileno(fp);
+#endif
+    }
+
+    void flush() const {
+        if (fd == -1 && fp != nullptr) {
+            if (std::fflush(fp) != 0) {
+                throw std::runtime_error(format("flush error: %s", strerror(errno)));
+            }
+        }
+    }
+
+    void preallocate(size_t bytes) const {
+#if defined(__linux__) && defined(FALLOC_FL_KEEP_SIZE) && defined(_GNU_SOURCE) && (!defined(__ANDROID__) || __ANDROID_API__ >= 21)
+        const int target_fd = raw_fd();
+        if (target_fd >= 0 && bytes > 0 && bytes <= (size_t) (std::numeric_limits<off_t>::max)()) {
+            (void) ::fallocate(target_fd, FALLOC_FL_KEEP_SIZE, 0, (off_t) bytes);
+        }
+#else
+        GGML_UNUSED(bytes);
+#endif
+    }
+
+    bool pread_supported() const {
+        return raw_fd() >= 0;
+    }
+
+    bool pread_raw(void * ptr, size_t len, size_t offset) const {
+        if (len == 0) {
+            return true;
+        }
+        const int target_fd = raw_fd();
+        if (target_fd < 0) {
+            return false;
+        }
+        const size_t max_off = (size_t) (std::numeric_limits<off_t>::max)();
+        if (offset > max_off || len > max_off - offset) {
+            return false;
+        }
+        size_t done = 0;
+        while (done < len) {
+            const ssize_t ret = ::pread(target_fd, reinterpret_cast<char *>(ptr) + done, len - done, (off_t) (offset + done));
+            if (ret < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                return false;
+            }
+            if (ret == 0) {
+                return false;
+            }
+            done += (size_t) ret;
+        }
+        return true;
+    }
+
+    void advise_sequential() const {
+#ifdef __linux__
+        const int target_fd = raw_fd();
+        if (target_fd >= 0) {
+            (void) ::posix_fadvise(target_fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+        }
+#endif
+    }
+
+    void advise_dontneed() const {
+#ifdef __linux__
+        const int target_fd = raw_fd();
+        if (target_fd >= 0) {
+            (void) ::posix_fadvise(target_fd, 0, 0, POSIX_FADV_DONTNEED);
+        }
+#endif
     }
 
     bool has_direct_io() const {
@@ -382,6 +502,8 @@ struct llama_file::impl {
     }
     int fd = -1;
     std::string fname;
+    mutable size_t fp_pos = 0;
+    std::vector<char> io_buf;
 #endif
 
     size_t read_alignment() const {
@@ -395,8 +517,8 @@ struct llama_file::impl {
     bool owns_fp = true;
 };
 
-llama_file::llama_file(const char * fname, const char * mode, const bool use_direct_io) :
-    pimpl(std::make_unique<impl>(fname, mode, use_direct_io)) {}
+llama_file::llama_file(const char * fname, const char * mode, const bool use_direct_io, const size_t buffer_size) :
+    pimpl(std::make_unique<impl>(fname, mode, use_direct_io, buffer_size)) {}
 
 llama_file::llama_file(FILE * file) : pimpl(std::make_unique<impl>(file)) {}
 
@@ -435,6 +557,13 @@ uint32_t llama_file::read_u32() { return pimpl->read_u32(); }
 
 void llama_file::write_raw(const void * ptr, size_t len) const { pimpl->write_raw(ptr, len); }
 void llama_file::write_u32(uint32_t val) const { pimpl->write_u32(val); }
+
+void llama_file::flush() const { pimpl->flush(); }
+void llama_file::preallocate(size_t bytes) const { pimpl->preallocate(bytes); }
+bool llama_file::pread_supported() const { return pimpl->pread_supported(); }
+bool llama_file::pread_raw(void * ptr, size_t len, size_t offset) const { return pimpl->pread_raw(ptr, len, offset); }
+void llama_file::advise_sequential() const { pimpl->advise_sequential(); }
+void llama_file::advise_dontneed() const { pimpl->advise_dontneed(); }
 
 // llama_mmap
 

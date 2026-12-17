@@ -91,17 +91,24 @@ struct sha256_ctx {
 
     void update(const void * data, size_t len) {
         const uint8_t * p = static_cast<const uint8_t *>(data);
-        while (len > 0) {
-            const size_t take = std::min<size_t>(len, 64u - buflen);
+        if (buflen > 0 && buflen + len >= 64u) {
+            const size_t take = 64u - buflen;
             std::memcpy(buf + buflen, p, take);
-            buflen += take;
+            transform(buf);
+            bitlen += 512u;
+            buflen  = 0;
             p      += take;
             len    -= take;
-            if (buflen == 64u) {
-                transform(buf);
-                bitlen += 512u;
-                buflen  = 0;
-            }
+        }
+        while (len >= 64u && buflen == 0) {
+            transform(p);
+            bitlen += 512u;
+            p      += 64u;
+            len    -= 64u;
+        }
+        if (len > 0) {
+            std::memcpy(buf + buflen, p, len);
+            buflen += len;
         }
     }
 
@@ -350,8 +357,14 @@ std::string llama_kv_snapshot_store::compute_key(
     h.update_str(compute_spec_hash(spec));
     h.update_u64((uint64_t) n_tokens);
     if (tokens != nullptr && n_tokens > 0) {
-        for (size_t i = 0; i < n_tokens; ++i) {
-            h.update_u32((uint32_t) tokens[i]);
+        const uint32_t endian_probe = 1u;
+        const bool is_little_endian = (*reinterpret_cast<const uint8_t *>(&endian_probe) == 1u);
+        if (is_little_endian && sizeof(llama_token) == sizeof(uint32_t)) {
+            h.update(tokens, n_tokens * sizeof(llama_token));
+        } else {
+            for (size_t i = 0; i < n_tokens; ++i) {
+                h.update_u32((uint32_t) tokens[i]);
+            }
         }
     }
     return h.finish_hex();
@@ -936,7 +949,15 @@ bool llama_kv_snapshot_store::save_session_snapshot(
 
     // Write-before-evict: serialize to staging file first so any save failure or oversize
     // payload leaves all existing cached entries 100% intact.
-    const size_t written = llama_state_seq_save_file(ctx, stage_path.c_str(), seq_id, tokens, n_tokens);
+    size_t written = 0;
+    try {
+        written = ctx->state_seq_save_file(
+                seq_id, stage_path.c_str(), tokens, n_tokens, /*flags=*/ 0,
+                (size_t) std::min<uint64_t>(est_bytes, (uint64_t) (std::numeric_limits<size_t>::max)()));
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: state_seq_save_file threw for key %s: %s\n", __func__, key.c_str(), err.what());
+        written = 0;
+    }
     if (written == 0) {
         LLAMA_LOG_ERROR("%s: llama_state_seq_save_file failed for key %s\n", __func__, key.c_str());
         cleanup_stage();
@@ -1101,6 +1122,8 @@ bool llama_kv_snapshot_store::load_session_snapshot(
         return false;
     }
 
+    std::vector<llama_token> loaded_tokens((size_t) rec.n_tokens);
+
     // Pre-validate snapshot header (magic, version, token count, and token payload) before
     // invoking llama_state_seq_load_file so on-disk corruption is removed while transient
     // runtime load failures (e.g. OOM or context-full) do not destroy healthy snapshots.
@@ -1121,10 +1144,9 @@ bool llama_kv_snapshot_store::load_session_snapshot(
                 if (magic != k_state_seq_magic || ver != k_state_seq_version || tok_cnt != rec.n_tokens) {
                     header_ok = false;
                 } else if (expected_tokens != nullptr && tok_cnt > 0) {
-                    std::vector<llama_token> hdr_toks((size_t) tok_cnt);
-                    if (!hf.read(reinterpret_cast<char *>(hdr_toks.data()),
+                    if (!hf.read(reinterpret_cast<char *>(loaded_tokens.data()),
                                  (std::streamsize) ((size_t) tok_cnt * sizeof(llama_token))) ||
-                        std::memcmp(hdr_toks.data(), expected_tokens, (size_t) tok_cnt * sizeof(llama_token)) != 0) {
+                        std::memcmp(loaded_tokens.data(), expected_tokens, (size_t) tok_cnt * sizeof(llama_token)) != 0) {
                         header_ok = false;
                     }
                 }
@@ -1139,7 +1161,6 @@ bool llama_kv_snapshot_store::load_session_snapshot(
         }
     }
 
-    std::vector<llama_token> loaded_tokens((size_t) rec.n_tokens);
     size_t loaded_n_tokens = 0;
     const size_t nread = llama_state_seq_load_file(
             ctx, snap_path.c_str(), seq_id,

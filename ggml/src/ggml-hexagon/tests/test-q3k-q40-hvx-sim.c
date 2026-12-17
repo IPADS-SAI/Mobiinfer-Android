@@ -47,6 +47,7 @@ static uint8_t g_w_q40  [MAX_KT * 640] __attribute__((aligned(128)));
 static float   g_act_f32[4][MAX_K] __attribute__((aligned(128)));
 static uint8_t g_act_q80[4][MAX_KT * 1152] __attribute__((aligned(128)));
 static uint8_t g_act_q81[4][MAX_KT * 1280] __attribute__((aligned(128)));
+static uint8_t g_act_cmp[4][(MAX_K / 128) * HTP_MM_ACT_B128_SIZE_Q8_COMPACT] __attribute__((aligned(128)));
 static float   g_bias   [4][32] __attribute__((aligned(128)));
 static float   g_out1   [4][32] __attribute__((aligned(128)));
 static float   g_out2   [4][32] __attribute__((aligned(128)));
@@ -107,6 +108,7 @@ static void init_data(void) {
         for (int i = 0; i < MAX_K; ++i) g_act_f32[r][i] = rng_f32(-3.0f, 3.0f);
         quantize_row_f32_q8_0_tiled(g_act_f32[r], g_act_q80[r], MAX_K);
         quantize_row_f32_q8_1_s16_tiled(g_act_f32[r], g_act_q81[r], MAX_K);
+        quantize_row_f32_q8_compact_tiled(g_act_f32[r], g_act_cmp[r], MAX_K);
         for (int i = 0; i < 32; ++i) g_bias[r][i] = rng_f32(-2.0f, 2.0f);
     }
     for (size_t i = 0; i < sizeof(g_w_q3k_c); ++i) g_w_q3k_c[i] = (uint8_t)rng_u32();
@@ -250,12 +252,12 @@ static int verify_parity(void) {
             // Q4_0 parity
             for (int r = 0; r < 4; ++r) {
                 ref_q40_32x1(K, g_ref[r], g_w_q40, g_act_q80[r], 32, use_bias ? g_bias[r] : NULL);
-                tiled_vec_dot_q4_0_32x1(K, g_out1[r], g_w_q40, g_act_q80[r], 32, use_bias ? g_bias[r] : NULL);
+                tiled_vec_dot_q4_0_32x1(K, g_out1[r], g_w_q40, g_act_cmp[r], 32, use_bias ? g_bias[r] : NULL);
             }
-            tiled_vec_dot_q4_0_32x2(K, g_out2[0], g_out2[1], g_w_q40, g_act_q80[0], g_act_q80[1], 32, b0, b1);
-            tiled_vec_dot_q4_0_32x2(K, g_out2[2], g_out2[3], g_w_q40, g_act_q80[2], g_act_q80[3], 32, b2, b3);
+            tiled_vec_dot_q4_0_32x2(K, g_out2[0], g_out2[1], g_w_q40, g_act_cmp[0], g_act_cmp[1], 32, b0, b1);
+            tiled_vec_dot_q4_0_32x2(K, g_out2[2], g_out2[3], g_w_q40, g_act_cmp[2], g_act_cmp[3], 32, b2, b3);
             tiled_vec_dot_q4_0_32x4(K, g_out4[0], g_out4[1], g_out4[2], g_out4[3],
-                                    g_w_q40, g_act_q80[0], g_act_q80[1], g_act_q80[2], g_act_q80[3], 32, b0, b1, b2, b3);
+                                    g_w_q40, g_act_cmp[0], g_act_cmp[1], g_act_cmp[2], g_act_cmp[3], 32, b0, b1, b2, b3);
             for (int r = 0; r < 4; ++r) {
                 if (memcmp(g_out1[r], g_out2[r], 32 * sizeof(float)) != 0 ||
                     memcmp(g_out1[r], g_out4[r], 32 * sizeof(float)) != 0) {
@@ -288,9 +290,9 @@ static void bench_k(uint32_t K) {
     tiled_vec_dot_q2_k_32x1(K, g_out1[0], g_w_q2k, g_act_q81[0], 32, NULL);
     tiled_vec_dot_q2_k_32x2(K, g_out1[0], g_out1[1], g_w_q2k, g_act_q81[0], g_act_q81[1], 32, NULL, NULL);
     tiled_vec_dot_q2_k_32x4(K, g_out1[0], g_out1[1], g_out1[2], g_out1[3], g_w_q2k, g_act_q81[0], g_act_q81[1], g_act_q81[2], g_act_q81[3], 32, NULL, NULL, NULL, NULL);
-    tiled_vec_dot_q4_0_32x1(K, g_out1[0], g_w_q40, g_act_q80[0], 32, NULL);
-    tiled_vec_dot_q4_0_32x2(K, g_out1[0], g_out1[1], g_w_q40, g_act_q80[0], g_act_q80[1], 32, NULL, NULL);
-    tiled_vec_dot_q4_0_32x4(K, g_out1[0], g_out1[1], g_out1[2], g_out1[3], g_w_q40, g_act_q80[0], g_act_q80[1], g_act_q80[2], g_act_q80[3], 32, NULL, NULL, NULL, NULL);
+    tiled_vec_dot_q4_0_32x1(K, g_out1[0], g_w_q40, g_act_cmp[0], 32, NULL);
+    tiled_vec_dot_q4_0_32x2(K, g_out1[0], g_out1[1], g_w_q40, g_act_cmp[0], g_act_cmp[1], 32, NULL, NULL);
+    tiled_vec_dot_q4_0_32x4(K, g_out1[0], g_out1[1], g_out1[2], g_out1[3], g_w_q40, g_act_cmp[0], g_act_cmp[1], g_act_cmp[2], g_act_cmp[3], 32, NULL, NULL, NULL, NULL);
 
     t0 = hexagon_sim_read_pcycles(); for (int i=0;i<ITERS;i++) tiled_vec_dot_q3_k_compact_32x1(K, g_out1[0], g_w_q3k_c, g_act_q80[0], 32, NULL); t1 = hexagon_sim_read_pcycles();
     uint64_t c3_1 = (t1 - t0) / ITERS;
@@ -306,11 +308,11 @@ static void bench_k(uint32_t K) {
     t0 = hexagon_sim_read_pcycles(); for (int i=0;i<ITERS;i++) tiled_vec_dot_q2_k_32x4(K, g_out1[0], g_out1[1], g_out1[2], g_out1[3], g_w_q2k, g_act_q81[0], g_act_q81[1], g_act_q81[2], g_act_q81[3], 32, NULL, NULL, NULL, NULL); t1 = hexagon_sim_read_pcycles();
     uint64_t c2_4 = (t1 - t0) / ITERS;
 
-    t0 = hexagon_sim_read_pcycles(); for (int i=0;i<ITERS;i++) tiled_vec_dot_q4_0_32x1(K, g_out1[0], g_w_q40, g_act_q80[0], 32, NULL); t1 = hexagon_sim_read_pcycles();
+    t0 = hexagon_sim_read_pcycles(); for (int i=0;i<ITERS;i++) tiled_vec_dot_q4_0_32x1(K, g_out1[0], g_w_q40, g_act_cmp[0], 32, NULL); t1 = hexagon_sim_read_pcycles();
     uint64_t c4_1 = (t1 - t0) / ITERS;
-    t0 = hexagon_sim_read_pcycles(); for (int i=0;i<ITERS;i++) tiled_vec_dot_q4_0_32x2(K, g_out1[0], g_out1[1], g_w_q40, g_act_q80[0], g_act_q80[1], 32, NULL, NULL); t1 = hexagon_sim_read_pcycles();
+    t0 = hexagon_sim_read_pcycles(); for (int i=0;i<ITERS;i++) tiled_vec_dot_q4_0_32x2(K, g_out1[0], g_out1[1], g_w_q40, g_act_cmp[0], g_act_cmp[1], 32, NULL, NULL); t1 = hexagon_sim_read_pcycles();
     uint64_t c4_2 = (t1 - t0) / ITERS;
-    t0 = hexagon_sim_read_pcycles(); for (int i=0;i<ITERS;i++) tiled_vec_dot_q4_0_32x4(K, g_out1[0], g_out1[1], g_out1[2], g_out1[3], g_w_q40, g_act_q80[0], g_act_q80[1], g_act_q80[2], g_act_q80[3], 32, NULL, NULL, NULL, NULL); t1 = hexagon_sim_read_pcycles();
+    t0 = hexagon_sim_read_pcycles(); for (int i=0;i<ITERS;i++) tiled_vec_dot_q4_0_32x4(K, g_out1[0], g_out1[1], g_out1[2], g_out1[3], g_w_q40, g_act_cmp[0], g_act_cmp[1], g_act_cmp[2], g_act_cmp[3], 32, NULL, NULL, NULL, NULL); t1 = hexagon_sim_read_pcycles();
     uint64_t c4_4 = (t1 - t0) / ITERS;
 
     printf("K=%4lu (%2lu tiles):\n", (unsigned long)K, (unsigned long)nt);

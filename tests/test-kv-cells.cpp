@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <bitset>
 #include <cstdint>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -298,6 +299,32 @@ static void verify_full(const llama_kv_cells & got, const ref_kv_cells & ref, co
         }
     }
     CHECK(got_toks == ref_toks);
+
+    // Verify for_each_seq_cell_in_pos_range matches brute-force scan across all seqs (including overflow >= 64)
+    auto & got_mut = const_cast<llama_kv_cells &>(got);
+    const std::pair<llama_pos, llama_pos> ranges[] = {
+        { -5, 10 },
+        { 0, std::numeric_limits<llama_pos>::max() },
+        { 5, 150 },
+        { 150, 150 },
+        { 200, 100 },
+        { 100000, std::numeric_limits<llama_pos>::max() },
+    };
+    for (llama_seq_id s : seqs) {
+        for (const auto & [rp0, rp1] : ranges) {
+            std::vector<uint32_t> got_idxs, ref_idxs;
+            got_mut.for_each_seq_cell_in_pos_range(s, rp0, rp1, [&](uint32_t i) {
+                got_idxs.push_back(i);
+            });
+            const llama_pos c_p0 = rp0 < 0 ? 0 : rp0;
+            for (uint32_t i = 0; i < ref.size(); ++i) {
+                if (ref.pos[i] >= 0 && ref.pos[i] >= c_p0 && ref.pos[i] < rp1 && ref.seq[i].count(s) != 0) {
+                    ref_idxs.push_back(i);
+                }
+            }
+            CHECK(got_idxs == ref_idxs);
+        }
+    }
 }
 
 static void test_deterministic_semantics() {
@@ -721,6 +748,68 @@ static void test_1m_memory_footprint_with_ple_ext() {
     std::printf("  PASS\n");
 }
 
+static void test_1m_seq_rm_range_perf_and_mutation() {
+    std::printf("[5/5] 1,048,576-cell for_each_seq_cell_in_pos_range mutation & latency benchmark...\n");
+
+    constexpr uint32_t N = 1048576;
+    llama_kv_cells cells;
+    cells.resize(N);
+
+    for (uint32_t i = 0; i < N; ++i) {
+        cells.pos_set(i, (llama_pos) i);
+        cells.seq_add(i, 0);
+    }
+
+    // 1. 0-rollback speculative check (p0 == N > smax): must exit in O(1)
+    uint64_t visited_zero = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    constexpr int kZeroIters = 10000;
+    for (int it = 0; it < kZeroIters; ++it) {
+        cells.for_each_seq_cell_in_pos_range(0, (llama_pos) N, std::numeric_limits<llama_pos>::max(), [&](uint32_t) {
+            ++visited_zero;
+        });
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    const double zero_ns = std::chrono::duration<double, std::nano>(t1 - t0).count() / kZeroIters;
+    CHECK(visited_zero == 0);
+
+    // 2. Repeated tail 4-token speculative rollback + re-append at 1M cells
+    constexpr int kTailIters = 500;
+    const auto t2 = std::chrono::steady_clock::now();
+    for (int it = 0; it < kTailIters; ++it) {
+        uint32_t rm_cnt = 0;
+        cells.for_each_seq_cell_in_pos_range(0, (llama_pos) (N - 4), std::numeric_limits<llama_pos>::max(), [&](uint32_t i) {
+            CHECK(cells.seq_rm(i, 0));
+            ++rm_cnt;
+        });
+        CHECK(rm_cnt == 4u);
+        for (uint32_t i = N - 4; i < N; ++i) {
+            cells.pos_set(i, (llama_pos) i);
+            cells.seq_add(i, 0);
+        }
+    }
+    const auto t3 = std::chrono::steady_clock::now();
+    const double tail_us = std::chrono::duration<double, std::micro>(t3 - t2).count() / kTailIters;
+    std::printf("  1M cells: 0-rollback=%.1f ns/call, 4-tok tail rollback+reappend=%.2f us/step\n", zero_ns, tail_us);
+    CHECK(cells.get_used() == N);
+    CHECK(cells.seq_pos_max(0) == (llama_pos) (N - 1));
+
+    // 3. Removing an entire overflow seq_id (>= 64) inside the callback must not invalidate iteration
+    for (uint32_t i = 0; i < 4096; ++i) {
+        cells.seq_add(i, 77);
+    }
+    uint32_t rm_hi = 0;
+    cells.for_each_seq_cell_in_pos_range(77, 0, std::numeric_limits<llama_pos>::max(), [&](uint32_t i) {
+        cells.seq_rm(i, 77);
+        ++rm_hi;
+    });
+    CHECK(rm_hi == 4096u);
+    CHECK(cells.seq_pos_max(77) == -1);
+
+    cells.reset();
+    std::printf("  PASS\n");
+}
+
 } // namespace
 
 int main() {
@@ -731,6 +820,7 @@ int main() {
     test_randomized_differential_fuzz();
     test_1m_memory_footprint_no_ext();
     test_1m_memory_footprint_with_ple_ext();
+    test_1m_seq_rm_range_perf_and_mutation();
 
     std::printf("ALL test-kv-cells PASSED\n");
     return 0;

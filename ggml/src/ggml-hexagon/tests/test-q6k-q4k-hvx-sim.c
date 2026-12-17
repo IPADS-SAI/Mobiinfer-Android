@@ -46,6 +46,7 @@ static uint8_t g_w_q5k  [TEST_KT * 768] __attribute__((aligned(128)));
 static float   g_act_f32[4][TEST_K]     __attribute__((aligned(128)));
 static uint8_t g_act_q80[4][TEST_KT * 1152] __attribute__((aligned(128)));
 static uint8_t g_act_q81[4][TEST_KT * 1280] __attribute__((aligned(128)));
+static uint8_t g_act_cmp[4][(TEST_K / 128) * HTP_MM_ACT_B128_SIZE_Q8_COMPACT] __attribute__((aligned(128)));
 static float   g_bias   [4][32] __attribute__((aligned(128)));
 static float   g_out1   [4][32] __attribute__((aligned(128)));
 static float   g_out2   [4][32] __attribute__((aligned(128)));
@@ -181,6 +182,44 @@ int main(void) {
         for (int i = 0; i < 32; i++)     g_bias[r][i]    = rng_f32(-1.5f, 1.5f);
         quantize_row_f32_q8_0_tiled(g_act_f32[r], g_act_q80[r], TEST_K);
         quantize_row_f32_q8_1_tiled(g_act_f32[r], g_act_q81[r], TEST_K);
+        quantize_row_f32_q8_compact_tiled(g_act_f32[r], g_act_cmp[r], TEST_K);
+    }
+
+    // Verify compact quantizer bit-exactness against legacy q8_1 & block-parallel quantizer
+    int q_fails = 0;
+    uint8_t blk_cmp[(TEST_K / 128) * HTP_MM_ACT_B128_SIZE_Q8_COMPACT] __attribute__((aligned(128)));
+    quantize_f32_q8_compact_tiled_block_kernel(
+        g_act_f32[0], blk_cmp, NULL, TEST_K, 0, TEST_K / 128,
+        TEST_K * sizeof(float), (TEST_K / 128) * HTP_MM_ACT_B128_SIZE_Q8_COMPACT, 0, 0);
+    if (memcmp(blk_cmp, g_act_cmp[0], sizeof(blk_cmp)) != 0) {
+        printf("FAIL: quantize_f32_q8_compact_tiled_block_kernel != quantize_row_f32_q8_compact_tiled\n");
+        q_fails++;
+    }
+    for (uint32_t kt = 0; kt < TEST_KT; kt++) {
+        const struct htp_q8_compact_b128 * cb = ((const struct htp_q8_compact_b128 *) g_act_cmp[0]) + (kt >> 2);
+        const uint32_t sub = kt & 3u;
+        const uint8_t * leg = g_act_q81[0] + kt * 1280;
+        for (int g = 0; g < 8; g++) {
+            if (memcmp(cb->q + sub * 32u + g * 4, leg + g * 128, 4) != 0) { q_fails++; break; }
+        }
+        uint16_t leg_d = 0, leg_s = 0;
+        memcpy(&leg_d, leg + 8 * 128, 2);
+        memcpy(&leg_s, leg + 9 * 128, 2);
+        if ((uint16_t) cb->ds_f16[sub] != leg_d || (uint16_t) (cb->ds_f16[sub] >> 16) != leg_s) {
+            q_fails++;
+        }
+        int32_t s_lo = 0, s_hi = 0;
+        for (int i = 0; i < 16; i++) {
+            s_lo += cb->q[sub * 32u + i];
+            s_hi += cb->q[sub * 32u + 16 + i];
+        }
+        if (cb->sum_lo16[sub] != s_lo || cb->sum_hi16[sub] != s_hi || cb->sum_x8[sub] != 8 * (s_lo + s_hi)) {
+            q_fails++;
+        }
+    }
+    if (q_fails) {
+        printf("FAIL: compact quantizer bit-exact check (%d diffs)\n", q_fails);
+        return 1;
     }
 
     for (uint32_t kt = 0; kt < TEST_KT; kt++) {
@@ -215,11 +254,11 @@ int main(void) {
             // --- Q6_K ---
             fill_sentinel(g_ref); fill_sentinel(g_out1); fill_sentinel(g_out2); fill_sentinel(g_out4);
             for (int r = 0; r < 4; r++) ref_q6k_32x1(k_arg, g_ref[r], g_w_q6k, g_act_q80[r], vr, use_sz ? g_bias[r] : NULL);
-            for (int r = 0; r < 4; r++) g_fn_q6k_1(k_arg, g_out1[r], g_w_q6k, g_act_q80[r], vr, use_sz ? g_bias[r] : NULL);
-            g_fn_q6k_2(k_arg, g_out2[0], g_out2[1], g_w_q6k, g_act_q80[0], g_act_q80[1], vr, sz0, sz1);
-            g_fn_q6k_2(k_arg, g_out2[2], g_out2[3], g_w_q6k, g_act_q80[2], g_act_q80[3], vr, sz2, sz3);
+            for (int r = 0; r < 4; r++) g_fn_q6k_1(k_arg, g_out1[r], g_w_q6k, g_act_cmp[r], vr, use_sz ? g_bias[r] : NULL);
+            g_fn_q6k_2(k_arg, g_out2[0], g_out2[1], g_w_q6k, g_act_cmp[0], g_act_cmp[1], vr, sz0, sz1);
+            g_fn_q6k_2(k_arg, g_out2[2], g_out2[3], g_w_q6k, g_act_cmp[2], g_act_cmp[3], vr, sz2, sz3);
             g_fn_q6k_4(k_arg, g_out4[0], g_out4[1], g_out4[2], g_out4[3], g_w_q6k,
-                       g_act_q80[0], g_act_q80[1], g_act_q80[2], g_act_q80[3], vr, sz0, sz1, sz2, sz3);
+                       g_act_cmp[0], g_act_cmp[1], g_act_cmp[2], g_act_cmp[3], vr, sz0, sz1, sz2, sz3);
             float d6_1 = check_diff("Q6_K 32x1", g_out1, g_ref, vr, &fails);
             float d6_2 = check_diff("Q6_K 32x2", g_out2, g_ref, vr, &fails);
             float d6_4 = check_diff("Q6_K 32x4", g_out4, g_ref, vr, &fails);
@@ -227,11 +266,11 @@ int main(void) {
             // --- Q4_1 / Q4_K ---
             fill_sentinel(g_ref); fill_sentinel(g_out1); fill_sentinel(g_out2); fill_sentinel(g_out4);
             for (int r = 0; r < 4; r++) ref_q41_32x1(k_arg, g_ref[r], g_w_q41, g_act_q81[r], vr, use_sz ? g_bias[r] : NULL);
-            for (int r = 0; r < 4; r++) g_fn_q41_1(k_arg, g_out1[r], g_w_q41, g_act_q81[r], vr, use_sz ? g_bias[r] : NULL);
-            g_fn_q41_2(k_arg, g_out2[0], g_out2[1], g_w_q41, g_act_q81[0], g_act_q81[1], vr, sz0, sz1);
-            g_fn_q41_2(k_arg, g_out2[2], g_out2[3], g_w_q41, g_act_q81[2], g_act_q81[3], vr, sz2, sz3);
+            for (int r = 0; r < 4; r++) g_fn_q41_1(k_arg, g_out1[r], g_w_q41, g_act_cmp[r], vr, use_sz ? g_bias[r] : NULL);
+            g_fn_q41_2(k_arg, g_out2[0], g_out2[1], g_w_q41, g_act_cmp[0], g_act_cmp[1], vr, sz0, sz1);
+            g_fn_q41_2(k_arg, g_out2[2], g_out2[3], g_w_q41, g_act_cmp[2], g_act_cmp[3], vr, sz2, sz3);
             g_fn_q41_4(k_arg, g_out4[0], g_out4[1], g_out4[2], g_out4[3], g_w_q41,
-                       g_act_q81[0], g_act_q81[1], g_act_q81[2], g_act_q81[3], vr, sz0, sz1, sz2, sz3);
+                       g_act_cmp[0], g_act_cmp[1], g_act_cmp[2], g_act_cmp[3], vr, sz0, sz1, sz2, sz3);
             float d4_1 = check_diff("Q4_1 32x1", g_out1, g_ref, vr, &fails);
             float d4_2 = check_diff("Q4_1 32x2", g_out2, g_ref, vr, &fails);
             float d4_4 = check_diff("Q4_1 32x4", g_out4, g_ref, vr, &fails);
@@ -239,11 +278,11 @@ int main(void) {
             // --- Q5_K ---
             fill_sentinel(g_ref); fill_sentinel(g_out1); fill_sentinel(g_out2); fill_sentinel(g_out4);
             for (int r = 0; r < 4; r++) ref_q5k_32x1(k_arg, g_ref[r], g_w_q5k, g_act_q81[r], vr, use_sz ? g_bias[r] : NULL);
-            for (int r = 0; r < 4; r++) g_fn_q5k_1(k_arg, g_out1[r], g_w_q5k, g_act_q81[r], vr, use_sz ? g_bias[r] : NULL);
-            g_fn_q5k_2(k_arg, g_out2[0], g_out2[1], g_w_q5k, g_act_q81[0], g_act_q81[1], vr, sz0, sz1);
-            g_fn_q5k_2(k_arg, g_out2[2], g_out2[3], g_w_q5k, g_act_q81[2], g_act_q81[3], vr, sz2, sz3);
+            for (int r = 0; r < 4; r++) g_fn_q5k_1(k_arg, g_out1[r], g_w_q5k, g_act_cmp[r], vr, use_sz ? g_bias[r] : NULL);
+            g_fn_q5k_2(k_arg, g_out2[0], g_out2[1], g_w_q5k, g_act_cmp[0], g_act_cmp[1], vr, sz0, sz1);
+            g_fn_q5k_2(k_arg, g_out2[2], g_out2[3], g_w_q5k, g_act_cmp[2], g_act_cmp[3], vr, sz2, sz3);
             g_fn_q5k_4(k_arg, g_out4[0], g_out4[1], g_out4[2], g_out4[3], g_w_q5k,
-                       g_act_q81[0], g_act_q81[1], g_act_q81[2], g_act_q81[3], vr, sz0, sz1, sz2, sz3);
+                       g_act_cmp[0], g_act_cmp[1], g_act_cmp[2], g_act_cmp[3], vr, sz0, sz1, sz2, sz3);
             float d5_1 = check_diff("Q5_K 32x1", g_out1, g_ref, vr, &fails);
             float d5_2 = check_diff("Q5_K 32x2", g_out2, g_ref, vr, &fails);
             float d5_4 = check_diff("Q5_K 32x4", g_out4, g_ref, vr, &fails);
@@ -255,26 +294,36 @@ int main(void) {
 
     // Cycle benchmarks (K=2048, warm cache)
     uint64_t t0, t1;
-    t0 = hexagon_sim_read_pcycles(); g_fn_q6k_1(k_arg, g_out1[0], g_w_q6k, g_act_q80[0], 32, NULL); t1 = hexagon_sim_read_pcycles();
+    t0 = hexagon_sim_read_pcycles(); g_fn_q6k_1(k_arg, g_out1[0], g_w_q6k, g_act_cmp[0], 32, NULL); t1 = hexagon_sim_read_pcycles();
     uint64_t c_q6_1 = t1 - t0;
-    t0 = hexagon_sim_read_pcycles(); g_fn_q6k_2(k_arg, g_out2[0], g_out2[1], g_w_q6k, g_act_q80[0], g_act_q80[1], 32, NULL, NULL); t1 = hexagon_sim_read_pcycles();
+    t0 = hexagon_sim_read_pcycles(); g_fn_q6k_2(k_arg, g_out2[0], g_out2[1], g_w_q6k, g_act_cmp[0], g_act_cmp[1], 32, NULL, NULL); t1 = hexagon_sim_read_pcycles();
     uint64_t c_q6_2 = t1 - t0;
-    t0 = hexagon_sim_read_pcycles(); g_fn_q6k_4(k_arg, g_out4[0], g_out4[1], g_out4[2], g_out4[3], g_w_q6k, g_act_q80[0], g_act_q80[1], g_act_q80[2], g_act_q80[3], 32, NULL, NULL, NULL, NULL); t1 = hexagon_sim_read_pcycles();
+    t0 = hexagon_sim_read_pcycles(); g_fn_q6k_4(k_arg, g_out4[0], g_out4[1], g_out4[2], g_out4[3], g_w_q6k, g_act_cmp[0], g_act_cmp[1], g_act_cmp[2], g_act_cmp[3], 32, NULL, NULL, NULL, NULL); t1 = hexagon_sim_read_pcycles();
     uint64_t c_q6_4 = t1 - t0;
 
-    t0 = hexagon_sim_read_pcycles(); g_fn_q41_1(k_arg, g_out1[0], g_w_q41, g_act_q81[0], 32, NULL); t1 = hexagon_sim_read_pcycles();
+    t0 = hexagon_sim_read_pcycles(); g_fn_q41_1(k_arg, g_out1[0], g_w_q41, g_act_cmp[0], 32, NULL); t1 = hexagon_sim_read_pcycles();
     uint64_t c_q4_1 = t1 - t0;
-    t0 = hexagon_sim_read_pcycles(); g_fn_q41_2(k_arg, g_out2[0], g_out2[1], g_w_q41, g_act_q81[0], g_act_q81[1], 32, NULL, NULL); t1 = hexagon_sim_read_pcycles();
+    t0 = hexagon_sim_read_pcycles(); g_fn_q41_2(k_arg, g_out2[0], g_out2[1], g_w_q41, g_act_cmp[0], g_act_cmp[1], 32, NULL, NULL); t1 = hexagon_sim_read_pcycles();
     uint64_t c_q4_2 = t1 - t0;
-    t0 = hexagon_sim_read_pcycles(); g_fn_q41_4(k_arg, g_out4[0], g_out4[1], g_out4[2], g_out4[3], g_w_q41, g_act_q81[0], g_act_q81[1], g_act_q81[2], g_act_q81[3], 32, NULL, NULL, NULL, NULL); t1 = hexagon_sim_read_pcycles();
+    t0 = hexagon_sim_read_pcycles(); g_fn_q41_4(k_arg, g_out4[0], g_out4[1], g_out4[2], g_out4[3], g_w_q41, g_act_cmp[0], g_act_cmp[1], g_act_cmp[2], g_act_cmp[3], 32, NULL, NULL, NULL, NULL); t1 = hexagon_sim_read_pcycles();
     uint64_t c_q4_4 = t1 - t0;
 
-    t0 = hexagon_sim_read_pcycles(); g_fn_q5k_1(k_arg, g_out1[0], g_w_q5k, g_act_q81[0], 32, NULL); t1 = hexagon_sim_read_pcycles();
+    t0 = hexagon_sim_read_pcycles(); g_fn_q5k_1(k_arg, g_out1[0], g_w_q5k, g_act_cmp[0], 32, NULL); t1 = hexagon_sim_read_pcycles();
     uint64_t c_q5_1 = t1 - t0;
-    t0 = hexagon_sim_read_pcycles(); g_fn_q5k_2(k_arg, g_out2[0], g_out2[1], g_w_q5k, g_act_q81[0], g_act_q81[1], 32, NULL, NULL); t1 = hexagon_sim_read_pcycles();
+    t0 = hexagon_sim_read_pcycles(); g_fn_q5k_2(k_arg, g_out2[0], g_out2[1], g_w_q5k, g_act_cmp[0], g_act_cmp[1], 32, NULL, NULL); t1 = hexagon_sim_read_pcycles();
     uint64_t c_q5_2 = t1 - t0;
-    t0 = hexagon_sim_read_pcycles(); g_fn_q5k_4(k_arg, g_out4[0], g_out4[1], g_out4[2], g_out4[3], g_w_q5k, g_act_q81[0], g_act_q81[1], g_act_q81[2], g_act_q81[3], 32, NULL, NULL, NULL, NULL); t1 = hexagon_sim_read_pcycles();
+    t0 = hexagon_sim_read_pcycles(); g_fn_q5k_4(k_arg, g_out4[0], g_out4[1], g_out4[2], g_out4[3], g_w_q5k, g_act_cmp[0], g_act_cmp[1], g_act_cmp[2], g_act_cmp[3], 32, NULL, NULL, NULL, NULL); t1 = hexagon_sim_read_pcycles();
     uint64_t c_q5_4 = t1 - t0;
+
+    quantize_row_f32_q8_1_tiled(g_act_f32[0], g_act_q81[0], TEST_K);
+    t0 = hexagon_sim_read_pcycles(); quantize_row_f32_q8_1_tiled(g_act_f32[0], g_act_q81[0], TEST_K); t1 = hexagon_sim_read_pcycles();
+    uint64_t c_quant_old = t1 - t0;
+    quantize_row_f32_q8_compact_tiled(g_act_f32[0], g_act_cmp[0], TEST_K);
+    t0 = hexagon_sim_read_pcycles(); quantize_row_f32_q8_compact_tiled(g_act_f32[0], g_act_cmp[0], TEST_K); t1 = hexagon_sim_read_pcycles();
+    uint64_t c_quant_new = t1 - t0;
+    printf("QUANT_ROW (K=%d): legacy_q8_1=%llu -> compact_b128=%llu pcyc (%.2fx)\n",
+           TEST_K, (unsigned long long)c_quant_old, (unsigned long long)c_quant_new,
+           (double)c_quant_old / (double)c_quant_new);
 
     printf("PCYCLES (K=%d): Q6_K=(%llu, %llu, %llu) Q4_1=(%llu, %llu, %llu) Q5_K=(%llu, %llu, %llu)\n",
            TEST_K,

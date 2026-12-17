@@ -590,6 +590,42 @@ int main() {
                 std::printf("[Scenario 6] PASS: set_kv_snapshot_enabled(false/true) and clear_kv_snapshots() clean\n");
             }
 
+            // Scenario 7: Cumulative multi-turn crossing of kv_snapshot_min_tokens
+            // Turn 1 (60 tok < min_tokens=80) -> not saved.
+            // Turn 2 (+30 tok -> 90 tok >= 80, cache=60 > 0, processed=30 < 2048) -> MUST save!
+            // Turn 3 (+20 tok -> 110 tok < 90 + 2048) -> MUST NOT redundantly re-save!
+            {
+                srv.ctx.clear_kv_snapshots();
+                const auto mt_t1 = make_prompt(60, 701);
+                const auto mt_t2 = concat_tokens(mt_t1, make_prompt(30, 702));
+                const auto mt_t3 = concat_tokens(mt_t2, make_prompt(20, 703));
+
+                const auto st0 = srv.ctx.get_kv_snapshot_stats();
+                (void) run_completion(srv.ctx, mt_t1, 2, /*cache_prompt=*/true);
+                sync_server_idle(srv.ctx);
+                CHECK_MSG(srv.ctx.get_kv_snapshot_stats().saves == st0.saves,
+                          "Scenario 7 Turn 1 (< min_tokens) must not save");
+
+                (void) run_completion(srv.ctx, mt_t2, 2, /*cache_prompt=*/true);
+                sync_server_idle(srv.ctx);
+                const auto st2 = srv.ctx.get_kv_snapshot_stats();
+                CHECK_MSG(st2.saves == st0.saves + 1u && st2.entry_count == 1u,
+                          "Scenario 7 Turn 2 crossing min_tokens with cache>0 & small delta must auto-SAVE");
+
+                (void) run_completion(srv.ctx, mt_t3, 2, /*cache_prompt=*/true);
+                sync_server_idle(srv.ctx);
+                CHECK_MSG(srv.ctx.get_kv_snapshot_stats().saves == st2.saves,
+                          "Scenario 7 Turn 3 small delta after save must skip redundant re-save");
+
+                // Restore doc_prefix snapshot for Scenario 4 (speculative) below
+                srv.ctx.clear_kv_snapshots();
+                (void) run_completion(srv.ctx, doc_prefix, 4, /*cache_prompt=*/false);
+                sync_server_idle(srv.ctx);
+                CHECK_MSG(srv.ctx.get_kv_snapshot_stats().entry_count == 1u,
+                          "re-save doc_prefix after Scenario 7 succeeded");
+                std::printf("[Scenario 7] PASS: cumulative multi-turn crossing of min_tokens auto-saves once and skips tiny follow-up delta\n");
+            }
+
             srv.stop();
         }
 

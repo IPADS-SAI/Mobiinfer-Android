@@ -23,6 +23,7 @@
 #include "../src/llama-kv-snapshot-store.h"
 #include "../src/llama-model-saver.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -744,6 +745,301 @@ static void test_review_regressions(llama_model * model) {
 #endif
 }
 
+static void set_env_var(const char * name, const char * val) {
+#if defined(_WIN32)
+    _putenv_s(name, val ? val : "");
+#else
+    if (val != nullptr) {
+        setenv(name, val, 1);
+    } else {
+        unsetenv(name);
+    }
+#endif
+}
+
+static int decode_chunked(llama_context * ctx, const std::vector<llama_token> & toks, int pos0, llama_seq_id seq_id = 0, size_t chunk = 256) {
+    for (size_t off = 0; off < toks.size(); off += chunk) {
+        const size_t n = std::min(chunk, toks.size() - off);
+        llama_batch batch = llama_batch_init((int32_t) n, 0, 1);
+        for (size_t i = 0; i < n; ++i) {
+            batch.token[i]     = toks[off + i];
+            batch.pos[i]       = pos0 + (llama_pos) (off + i);
+            batch.n_seq_id[i]  = 1;
+            batch.seq_id[i][0] = seq_id;
+            batch.logits[i]    = (off + i + 1 == toks.size()) ? 1 : 0;
+        }
+        batch.n_tokens = (int32_t) n;
+        const int rc = llama_decode(ctx, batch);
+        llama_batch_free(batch);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+    return 0;
+}
+
+static float max_abs_diff(const std::vector<float> & a, const float * b) {
+    float md = 0.0f;
+    for (size_t i = 0; i < a.size(); ++i) {
+        md = std::max(md, std::fabs(a[i] - b[i]));
+    }
+    return md;
+}
+
+// ---------------------------------------------------------------------------
+// Test 6: Fast-IO parallel pread parity, paged KV reuse, multi-seq, truncation
+// ---------------------------------------------------------------------------
+static void test_fast_io_parity_and_paged_reuse(llama_model * model) {
+    std::printf("[Test 6] Fast-IO parallel pread parity, paged KV reuse, multi-seq, and truncation rollback...\n");
+    temp_dir_guard dir("fast_io");
+
+    // 1. Paged KV restore parity across LLAMA_STATE_IO_THREADS=1 vs 4, cold grow,
+    //    in-place reuse (A -> B), and large-to-small restore (B -> C).
+    {
+        auto make_paged_ctx = [&](uint32_t n_ctx) {
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx           = n_ctx;
+            cp.n_batch         = 256;
+            cp.n_ubatch        = 256;
+            cp.n_seq_max       = 1;
+            cp.n_threads       = 2;
+            cp.n_threads_batch = 2;
+            cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            cp.type_k          = GGML_TYPE_F16;
+            cp.type_v          = GGML_TYPE_F16;
+            cp.kv_paged        = true;
+            return llama_context_ptr(llama_init_from_model(model, cp));
+        };
+
+        const auto pA = make_prompt(768, 11); // > 256-cell initial page -> triggers paged grow + >= 64 KiB parallel pread
+        const auto pB = make_prompt(700, 29); // similar size -> in-place paged buffer reuse
+        const auto pC = make_prompt(64,  47); // small -> restore after large
+        const auto sfx = make_prompt(8, 101);
+
+        llama_kv_snapshot_store_config cfg;
+        cfg.snapshot_dir = dir.path.string();
+        cfg.max_bytes    = 256ULL * 1024ULL * 1024ULL;
+        cfg.max_entries  = 8;
+        llama_kv_snapshot_store store(cfg);
+        CHECK(store.is_open(), "fast_io store open");
+
+        auto save_and_ref = [&](const std::vector<llama_token> & p, std::string & out_key, std::vector<float> & out_logits) {
+            auto ctx = make_paged_ctx(2048);
+            CHECK(ctx != nullptr, "init paged ref ctx");
+            if (!ctx) return;
+            CHECK(decode_chunked(ctx.get(), p, 0) == 0, "ref decode %zu tokens", p.size());
+            const auto spec = llama_kv_snapshot_store::make_spec(ctx.get(), "qwen4-paged-fastio", GGML_TYPE_F16, GGML_TYPE_F16);
+            uint64_t bytes = 0;
+            CHECK(store.save_session_snapshot(ctx.get(), 0, p.data(), p.size(), spec, &out_key, &bytes),
+                  "save paged snapshot (%zu toks)", p.size());
+            CHECK(decode_chunked(ctx.get(), sfx, (int) p.size()) == 0, "ref suffix decode");
+            const float * lg = llama_get_logits(ctx.get());
+            CHECK(lg != nullptr, "ref logits non-null");
+            if (lg) out_logits.assign(lg, lg + 64);
+        };
+
+        std::string kA, kB, kC;
+        std::vector<float> refA, refB, refC;
+        save_and_ref(pA, kA, refA);
+        save_and_ref(pB, kB, refB);
+        save_and_ref(pC, kC, refC);
+
+        // Cold paged restore with LLAMA_STATE_IO_THREADS=1
+        {
+            set_env_var("LLAMA_STATE_IO_THREADS", "1");
+            auto ctx = make_paged_ctx(2048);
+            const auto spec = llama_kv_snapshot_store::make_spec(ctx.get(), "qwen4-paged-fastio", GGML_TYPE_F16, GGML_TYPE_F16);
+            std::vector<llama_token> loaded;
+            CHECK(store.load_session_snapshot(ctx.get(), 0, kA, spec, &loaded, pA.data(), pA.size()), "load A (T=1)");
+            CHECK(loaded == pA, "tokens A match (T=1)");
+            CHECK(decode_chunked(ctx.get(), sfx, (int) pA.size()) == 0, "suffix decode A (T=1)");
+            const float diff = max_abs_diff(refA, llama_get_logits(ctx.get()));
+            CHECK(diff == 0.0f, "bit-exact A (T=1) max_diff=%g", diff);
+        }
+
+        // Cold paged restore with LLAMA_STATE_IO_THREADS=4 -> then in-place reuse B -> then small C
+        {
+            set_env_var("LLAMA_STATE_IO_THREADS", "4");
+            auto ctx = make_paged_ctx(2048);
+            const auto spec = llama_kv_snapshot_store::make_spec(ctx.get(), "qwen4-paged-fastio", GGML_TYPE_F16, GGML_TYPE_F16);
+            std::vector<llama_token> loaded;
+
+            CHECK(store.load_session_snapshot(ctx.get(), 0, kA, spec, &loaded, pA.data(), pA.size()), "load A (T=4)");
+            CHECK(decode_chunked(ctx.get(), sfx, (int) pA.size()) == 0, "suffix decode A (T=4)");
+            const float diffA = max_abs_diff(refA, llama_get_logits(ctx.get()));
+            CHECK(diffA == 0.0f, "bit-exact A (T=4) max_diff=%g", diffA);
+
+            // In-place reuse (768 -> 700 tokens without shrink/regrow thrash)
+            loaded.clear();
+            CHECK(store.load_session_snapshot(ctx.get(), 0, kB, spec, &loaded, pB.data(), pB.size()), "in-place load B (T=4)");
+            CHECK(loaded == pB, "tokens B match");
+            CHECK(decode_chunked(ctx.get(), sfx, (int) pB.size()) == 0, "suffix decode B (T=4)");
+            const float diffB = max_abs_diff(refB, llama_get_logits(ctx.get()));
+            CHECK(diffB == 0.0f, "bit-exact in-place B (T=4) max_diff=%g", diffB);
+
+            // Large -> small restore (700 -> 64 tokens)
+            loaded.clear();
+            CHECK(store.load_session_snapshot(ctx.get(), 0, kC, spec, &loaded, pC.data(), pC.size()), "large->small load C (T=4)");
+            CHECK(loaded == pC, "tokens C match");
+            CHECK(decode_chunked(ctx.get(), sfx, (int) pC.size()) == 0, "suffix decode C (T=4)");
+            const float diffC = max_abs_diff(refC, llama_get_logits(ctx.get()));
+            CHECK(diffC == 0.0f, "bit-exact large->small C (T=4) max_diff=%g", diffC);
+
+            set_env_var("LLAMA_STATE_IO_THREADS", nullptr);
+        }
+
+        // Mid-tensor truncation during deferred parallel pread must fail cleanly & roll back seq 0
+        {
+            namespace fs = std::filesystem;
+            const fs::path src_snap = dir.path / ("snap_" + kA + ".bin");
+            const fs::path trunc_snap = dir.path / "truncated_mid_tensor.bin";
+            std::error_code ec;
+            fs::copy_file(src_snap, trunc_snap, fs::copy_options::overwrite_existing, ec);
+            const uintmax_t orig_sz = fs::file_size(trunc_snap, ec);
+            CHECK(!ec && orig_sz > 64u * 1024u, "copied snap A for truncation test (%llu B)", (unsigned long long) orig_sz);
+            if (!ec && orig_sz > 64u * 1024u) {
+                fs::resize_file(trunc_snap, orig_sz - 1024u, ec);
+                CHECK(!ec, "truncated snap A by 1024 B");
+
+                set_env_var("LLAMA_STATE_IO_THREADS", "4");
+                auto ctx = make_paged_ctx(2048);
+                std::vector<llama_token> tok_buf(pA.size());
+                size_t n_tok = 0;
+                const size_t nread = llama_state_seq_load_file(
+                        ctx.get(), trunc_snap.string().c_str(), 0, tok_buf.data(), tok_buf.size(), &n_tok);
+                CHECK(nread == 0, "truncated snapshot rejected cleanly (nread=%zu)", nread);
+                CHECK(llama_memory_seq_pos_max(llama_get_memory(ctx.get()), 0) == -1,
+                      "seq 0 cleanly rolled back after mid-tensor truncation");
+                set_env_var("LLAMA_STATE_IO_THREADS", nullptr);
+                fs::remove(trunc_snap, ec);
+            }
+        }
+
+        // Shrink-to-n_pages_min (> 64 spare pages) followed by mid-restore failure must
+        // leave backing KV buffers cleanly zeroed so subsequent short decode matches reference.
+        {
+            namespace fs = std::filesystem;
+            const fs::path src_c   = dir.path / ("snap_" + kC + ".bin");
+            const fs::path trunc_c = dir.path / "truncated_shrink_min.bin";
+            std::error_code ec;
+            fs::copy_file(src_c, trunc_c, fs::copy_options::overwrite_existing, ec);
+            const uintmax_t orig_c = fs::file_size(trunc_c, ec);
+            CHECK(!ec && orig_c > 2048u, "copied snap C for shrink-fail test (%llu B)", (unsigned long long) orig_c);
+            if (!ec && orig_c > 2048u) {
+                fs::resize_file(trunc_c, orig_c - 1024u, ec);
+                CHECK(!ec, "truncated snap C by 1024 B");
+
+                auto ctx_big = make_paged_ctx(17408); // 68 pages (page_size=256, n_pages_min=1)
+                CHECK(ctx_big != nullptr, "init 68-page ctx for shrink-fail test");
+                if (ctx_big) {
+                    // Grow paged KV to >= 66 pages (> 2x + >= 64 spare pages over needed_pages=1)
+                    const auto fill = make_prompt(16896, 83);
+                    CHECK(decode_chunked(ctx_big.get(), fill, 0, /*seq_id=*/ 0, /*chunk=*/ 256) == 0,
+                          "grow paged ctx to 66 pages");
+
+                    std::vector<llama_token> tok_buf(pC.size());
+                    size_t n_tok = 0;
+                    const size_t nread = llama_state_seq_load_file(
+                            ctx_big.get(), trunc_c.string().c_str(), 0, tok_buf.data(), tok_buf.size(), &n_tok);
+                    CHECK(nread == 0, "shrink-to-min truncated restore rejected (nread=%zu)", nread);
+                    CHECK(llama_memory_seq_pos_max(llama_get_memory(ctx_big.get()), 0) == -1,
+                          "seq 0 empty after shrink-to-min failed restore");
+
+                    // Fresh 16-token decode must match clean reference context bit-for-bit
+                    const auto short_p = make_prompt(16, 137);
+                    CHECK(decode_chunked(ctx_big.get(), short_p, 0) == 0, "post-rollback short decode");
+                    const float * got_lg = llama_get_logits(ctx_big.get());
+
+                    auto ctx_clean = make_paged_ctx(17408);
+                    CHECK(ctx_clean != nullptr && decode_chunked(ctx_clean.get(), short_p, 0) == 0,
+                          "clean reference short decode");
+                    const float * ref_lg = llama_get_logits(ctx_clean.get());
+                    if (got_lg && ref_lg) {
+                        std::vector<float> ref_vec(ref_lg, ref_lg + 64);
+                        const float diff = max_abs_diff(ref_vec, got_lg);
+                        CHECK(diff == 0.0f, "post-shrink-fail zeroing parity max_diff=%g", diff);
+                    }
+                }
+                fs::remove(trunc_c, ec);
+            }
+        }
+    }
+
+    // 2. Multi-sequence (n_seq_max = 2) + non-flash-attn (v_trans = true) isolation test
+    {
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx           = 1024;
+        cp.n_batch         = 256;
+        cp.n_ubatch        = 256;
+        cp.n_seq_max       = 2;
+        cp.n_threads       = 2;
+        cp.n_threads_batch = 2;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED; // exercises v_trans = true
+        cp.type_k          = GGML_TYPE_F16;
+        cp.type_v          = GGML_TYPE_F16;
+        cp.kv_paged        = true;
+
+        auto ctx = llama_context_ptr(llama_init_from_model(model, cp));
+        CHECK(ctx != nullptr, "init multi-seq v_trans ctx");
+        if (ctx) {
+            const auto p0 = make_prompt(96, 5);
+            const auto p1 = make_prompt(80, 9);
+            const auto sfx = make_prompt(4, 77);
+            CHECK(decode_chunked(ctx.get(), p0, 0, /*seq_id=*/ 0) == 0, "decode seq 0");
+            const std::string f0 = (dir.path / "seq0_vtrans.bin").string();
+            const size_t saved = llama_state_seq_save_file(ctx.get(), f0.c_str(), 0, p0.data(), p0.size());
+            CHECK(saved > 0, "saved seq 0 v_trans snapshot");
+
+            // Reference logits for seq 0
+            std::vector<float> ref0;
+            {
+                auto ctx_r0 = llama_context_ptr(llama_init_from_model(model, cp));
+                CHECK(decode_chunked(ctx_r0.get(), p0, 0, 0) == 0, "ref0 prefill");
+                CHECK(decode_chunked(ctx_r0.get(), sfx, (int) p0.size(), 0) == 0, "ref0 suffix");
+                const float * lg = llama_get_logits(ctx_r0.get());
+                if (lg) ref0.assign(lg, lg + 64);
+            }
+
+            // Fresh multi-seq context: populate seq 1 first, then restore seq 0 into slot 0
+            auto ctx2 = llama_context_ptr(llama_init_from_model(model, cp));
+            CHECK(decode_chunked(ctx2.get(), p1, 0, /*seq_id=*/ 1) == 0, "decode seq 1");
+            std::vector<llama_token> tok_out(p0.size());
+            size_t n_tok = 0;
+            CHECK(llama_state_seq_load_file(ctx2.get(), f0.c_str(), 0, tok_out.data(), tok_out.size(), &n_tok) == saved,
+                  "restored seq 0 alongside live seq 1");
+            CHECK(llama_memory_seq_pos_max(llama_get_memory(ctx2.get()), 1) == (llama_pos) (p1.size() - 1),
+                  "seq 1 remained intact after restoring seq 0");
+            CHECK(decode_chunked(ctx2.get(), sfx, (int) p0.size(), 0) == 0, "suffix decode restored seq 0");
+            const float diff0 = max_abs_diff(ref0, llama_get_logits(ctx2.get()));
+            CHECK(diff0 == 0.0f, "bit-exact multi-seq v_trans seq 0 max_diff=%g", diff0);
+        }
+    }
+
+    // 3. SHA-256 bulk block-boundary determinism (0, 1, 15, 16, 17, 63, 64, 65, 1025 tokens)
+    {
+        llama_kv_snapshot_context_spec spec;
+        spec.model_fingerprint = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        spec.n_ctx = 4096;
+        spec.type_k = GGML_TYPE_F16;
+        spec.type_v = GGML_TYPE_F16;
+        const size_t lens[] = { 0, 1, 15, 16, 17, 63, 64, 65, 1025 };
+        std::vector<std::string> keys;
+        for (size_t n : lens) {
+            const auto p = make_prompt(n, 3);
+            const std::string k1 = llama_kv_snapshot_store::compute_key(spec, p.empty() ? nullptr : p.data(), n);
+            const std::string k2 = llama_kv_snapshot_store::compute_key(spec, p.empty() ? nullptr : p.data(), n);
+            const bool is_hex64 = k1.size() == 64u && std::all_of(k1.begin(), k1.end(), [](char c) {
+                return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+            });
+            CHECK(is_hex64 && k1 == k2, "valid deterministic key for n=%zu", n);
+            for (const auto & prev : keys) {
+                CHECK(prev != k1, "distinct key across block boundary n=%zu", n);
+            }
+            keys.push_back(k1);
+        }
+    }
+}
+
 int main() {
     llama_backend_init();
 
@@ -762,6 +1058,7 @@ int main() {
         test_fingerprint_mismatch(model.get());
         test_safety_and_recovery(model.get());
         test_review_regressions(model.get());
+        test_fast_io_parity_and_paged_reuse(model.get());
     }
 
     llama_backend_free();

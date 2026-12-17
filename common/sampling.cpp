@@ -17,6 +17,8 @@
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
+#elif defined(__AVX2__) || defined(__SSE2__)
+#include <immintrin.h>
 #endif
 
 // the ring buffer works similarly to std::deque, but with a fixed capacity
@@ -127,8 +129,19 @@ struct common_sampler {
 
     bool fast_greedy = false;
 
+    // Direct raw-logits top-k fast-path (avoids O(n_vocab) llama_token_data fill & partial_sort).
+    bool    fast_topk                 = false;
+    bool    fast_topk_has_penalties   = false;
+    int32_t fast_topk_k               = 0;
+    int32_t fast_topk_tail_start      = 0;
+    int32_t fast_topk_expected_chain  = 0;
+    ring_buffer<llama_token>             fast_pen_prev{1};
+    std::unordered_map<llama_token, int> fast_pen_count;
+
     void reset() {
         prev.clear();
+        fast_pen_prev.clear();
+        fast_pen_count.clear();
 
         llama_sampler_reset(chain);
     }
@@ -252,6 +265,204 @@ static llama_token common_sampler_fast_argmax_f32(const float * logits, int32_t 
         *out_max = best_val;
     }
     return best_id;
+}
+
+namespace {
+
+struct fast_topk_better {
+    bool operator()(const llama_token_data & a, const llama_token_data & b) const noexcept {
+        const bool na = std::isnan(a.logit);
+        const bool nb = std::isnan(b.logit);
+        if (na != nb) {
+            return !na; // finite / inf always strictly beats NaN
+        }
+        if (na) {
+            return a.id < b.id;
+        }
+        return a.logit > b.logit || (a.logit == b.logit && a.id < b.id);
+    }
+};
+
+static inline float apply_penalty_scalar(
+        float logit, int count, float penalty_repeat, float penalty_freq, float penalty_present) noexcept {
+    if (logit <= 0.0f) {
+        logit *= penalty_repeat;
+    } else {
+        logit /= penalty_repeat;
+    }
+    logit -= float(count) * penalty_freq + float(count > 0) * penalty_present;
+    return logit;
+}
+
+static bool q4_rs_rows_probe_enabled() {
+    static const bool on = [] {
+        const char * probe = std::getenv("LLAMA_Q4_RS_ROWS");
+        return probe && *probe == '1';
+    }();
+    return on;
+}
+
+} // namespace
+
+void common_sampler_fast_topk_f32(
+        const float                                * logits,
+        int32_t                                      n_vocab,
+        int32_t                                      k,
+        const std::unordered_map<llama_token, int> * penalty_counts,
+        float                                        penalty_repeat,
+        float                                        penalty_freq,
+        float                                        penalty_present,
+        std::vector<llama_token_data>              & out) {
+    GGML_ASSERT(logits != nullptr && n_vocab > 0 && k > 0);
+
+    const size_t k_lim = (size_t) std::min<int32_t>(k, n_vocab);
+    out.clear();
+    out.reserve(k_lim);
+
+    const bool pen_active = penalty_counts != nullptr && !penalty_counts->empty();
+    const fast_topk_better better{};
+
+    bool heap_built = false;
+
+    // Step 1a: fill initial k unpenalized candidates to establish the min-heap threshold.
+    int32_t i = 0;
+    while (i < n_vocab && !heap_built) {
+        if (!pen_active || penalty_counts->find(i) == penalty_counts->end()) {
+            out.push_back(llama_token_data{ i, logits[i], 0.0f });
+            if (out.size() == k_lim) {
+                std::make_heap(out.begin(), out.end(), better);
+                heap_built = true;
+            }
+        }
+        ++i;
+    }
+
+    if (heap_built) {
+        float thr_reg     = out.front().logit;
+        bool  thr_nan_reg = std::isnan(thr_reg);
+
+        // Step 1b: if the heap initially contains any NaNs, evict them with any non-NaN unpenalized
+        // token. Once thr_reg is non-NaN, no NaN can ever enter the heap in Step 1.
+        while (i < n_vocab && thr_nan_reg) {
+            const float v = logits[i];
+            if (!std::isnan(v)) {
+                if (!pen_active || penalty_counts->find(i) == penalty_counts->end()) {
+                    std::pop_heap(out.begin(), out.end(), better);
+                    out.back() = llama_token_data{ i, v, 0.0f };
+                    std::push_heap(out.begin(), out.end(), better);
+                    thr_reg     = out.front().logit;
+                    thr_nan_reg = std::isnan(thr_reg);
+                }
+            }
+            ++i;
+        }
+
+        // Step 1c: hot scan over remaining unpenalized tokens with non-NaN register-hoisted threshold.
+        // Because i increases monotonically (i > out.front().id), a candidate beats the heap root
+        // iff logits[i] > thr_reg (IEEE ordered >, so NaNs and ties are cleanly rejected).
+        if (!thr_nan_reg) {
+            auto push_hit = [&](int32_t tok, float v) {
+                if (pen_active && penalty_counts->find(tok) != penalty_counts->end()) {
+                    return;
+                }
+                std::pop_heap(out.begin(), out.end(), better);
+                out.back() = llama_token_data{ tok, v, 0.0f };
+                std::push_heap(out.begin(), out.end(), better);
+                thr_reg = out.front().logit;
+            };
+
+#if defined(__aarch64__)
+            float32x4_t vthr = vdupq_n_f32(thr_reg);
+            for (; i + 16 <= n_vocab; i += 16) {
+                float32x4_t v0  = vld1q_f32(logits + i +  0);
+                float32x4_t v1  = vld1q_f32(logits + i +  4);
+                float32x4_t v2  = vld1q_f32(logits + i +  8);
+                float32x4_t v3  = vld1q_f32(logits + i + 12);
+                uint32x4_t  g01 = vorrq_u32(vcgtq_f32(v0, vthr), vcgtq_f32(v1, vthr));
+                uint32x4_t  g23 = vorrq_u32(vcgtq_f32(v2, vthr), vcgtq_f32(v3, vthr));
+                uint32x4_t  g   = vorrq_u32(g01, g23);
+                if (vmaxvq_u32(g) != 0) {
+                    for (int32_t j = 0; j < 16; ++j) {
+                        const float v = logits[i + j];
+                        if (v > thr_reg) {
+                            push_hit(i + j, v);
+                        }
+                    }
+                    vthr = vdupq_n_f32(thr_reg);
+                }
+            }
+#elif defined(__AVX2__)
+            __m256 vthr = _mm256_set1_ps(thr_reg);
+            for (; i + 16 <= n_vocab; i += 16) {
+                __m256 c0 = _mm256_cmp_ps(_mm256_loadu_ps(logits + i + 0), vthr, _CMP_GT_OQ);
+                __m256 c1 = _mm256_cmp_ps(_mm256_loadu_ps(logits + i + 8), vthr, _CMP_GT_OQ);
+                if (_mm256_movemask_ps(_mm256_or_ps(c0, c1)) != 0) {
+                    for (int32_t j = 0; j < 16; ++j) {
+                        const float v = logits[i + j];
+                        if (v > thr_reg) {
+                            push_hit(i + j, v);
+                        }
+                    }
+                    vthr = _mm256_set1_ps(thr_reg);
+                }
+            }
+#elif defined(__SSE2__)
+            __m128 vthr = _mm_set1_ps(thr_reg);
+            for (; i + 16 <= n_vocab; i += 16) {
+                __m128 c01 = _mm_or_ps(
+                    _mm_cmpgt_ps(_mm_loadu_ps(logits + i +  0), vthr),
+                    _mm_cmpgt_ps(_mm_loadu_ps(logits + i +  4), vthr));
+                __m128 c23 = _mm_or_ps(
+                    _mm_cmpgt_ps(_mm_loadu_ps(logits + i +  8), vthr),
+                    _mm_cmpgt_ps(_mm_loadu_ps(logits + i + 12), vthr));
+                if (_mm_movemask_ps(_mm_or_ps(c01, c23)) != 0) {
+                    for (int32_t j = 0; j < 16; ++j) {
+                        const float v = logits[i + j];
+                        if (v > thr_reg) {
+                            push_hit(i + j, v);
+                        }
+                    }
+                    vthr = _mm_set1_ps(thr_reg);
+                }
+            }
+#endif
+            for (; i < n_vocab; ++i) {
+                const float v = logits[i];
+                if (v > thr_reg) {
+                    push_hit(i, v);
+                }
+            }
+        }
+    }
+
+    // Step 2: merge exact penalized logits for P = keys(penalty_counts).
+    // By top_k(U u P) == top_k(top_k(U) u P), this is exact for both demoting (> 1.0)
+    // and boosting (< 1.0 / negative freq/present) penalties, even if all raw top-k are penalized.
+    if (pen_active) {
+        for (const auto & kv : *penalty_counts) {
+            const llama_token tok = kv.first;
+            if (tok < 0 || tok >= n_vocab) {
+                continue;
+            }
+            const float plogit = apply_penalty_scalar(
+                logits[tok], kv.second, penalty_repeat, penalty_freq, penalty_present);
+            const llama_token_data cand{ tok, plogit, 0.0f };
+            if (!heap_built) {
+                out.push_back(cand);
+                if (out.size() == k_lim) {
+                    std::make_heap(out.begin(), out.end(), better);
+                    heap_built = true;
+                }
+            } else if (better(cand, out.front())) {
+                std::pop_heap(out.begin(), out.end(), better);
+                out.back() = cand;
+                std::push_heap(out.begin(), out.end(), better);
+            }
+        }
+    }
+
+    // Step 3: sort the <= k winners descending.
+    std::sort(out.begin(), out.end(), better);
 }
 
 std::string common_params_sampling::print() const {
@@ -397,9 +608,27 @@ struct common_sampler * common_sampler_init(const struct llama_model * model, st
         samplers.push_back(llama_sampler_init_logit_bias(llama_vocab_n_tokens(vocab), params.logit_bias.size(), params.logit_bias.data()));
     }
 
+    bool    fast_topk                = false;
+    bool    fast_topk_has_penalties  = false;
+    int32_t fast_topk_k              = 0;
+    int32_t fast_topk_tail_start     = 0;
+
     if (params.mirostat == 0) {
 
         bool use_adaptive_p = false; // see below
+
+        const bool base_topk_eligible =
+            grmr == nullptr &&
+            rbudget == nullptr &&
+            !params.has_logit_bias() &&
+            params.n_probs == 0 &&
+            params.dry_multiplier == 0.0f &&
+            params.top_n_sigma < 0.0f &&
+            params.top_k >= 1 &&
+            params.top_k <= 128;
+
+        bool topk_prefix_ok      = base_topk_eligible;
+        bool topk_seen_penalties = false;
 
         for (const auto & cnstr : params.samplers) {
             switch (cnstr) {
@@ -415,32 +644,59 @@ struct common_sampler * common_sampler_init(const struct llama_model * model, st
                     break;
                 case COMMON_SAMPLER_TYPE_TOP_K:
                     samplers.push_back(llama_sampler_init_top_k(params.top_k));
+                    if (topk_prefix_ok && !fast_topk) {
+                        fast_topk               = true;
+                        fast_topk_has_penalties = topk_seen_penalties;
+                        fast_topk_k             = params.top_k;
+                        fast_topk_tail_start    = (int32_t) samplers.size();
+                    }
+                    topk_prefix_ok = false;
                     break;
                 case COMMON_SAMPLER_TYPE_TOP_P:
+                    topk_prefix_ok = false;
                     samplers.push_back(llama_sampler_init_top_p(params.top_p, params.min_keep));
                     break;
                 case COMMON_SAMPLER_TYPE_TOP_N_SIGMA:
                     samplers.push_back(llama_sampler_init_top_n_sigma(params.top_n_sigma));
                     break;
                 case COMMON_SAMPLER_TYPE_MIN_P:
+                    topk_prefix_ok = false;
                     samplers.push_back(llama_sampler_init_min_p(params.min_p, params.min_keep));
                     break;
                 case COMMON_SAMPLER_TYPE_XTC:
+                    topk_prefix_ok = false;
                     samplers.push_back(llama_sampler_init_xtc(params.xtc_probability, params.xtc_threshold, params.min_keep, params.seed));
                     break;
                 case COMMON_SAMPLER_TYPE_TYPICAL_P:
+                    topk_prefix_ok = false;
                     samplers.push_back(llama_sampler_init_typical(params.typ_p, params.min_keep));
                     break;
                 case COMMON_SAMPLER_TYPE_TEMPERATURE:
+                    topk_prefix_ok = false;
                     samplers.push_back(llama_sampler_init_temp_ext(params.temp, params.dynatemp_range, params.dynatemp_exponent));
                     break;
                 case COMMON_SAMPLER_TYPE_INFILL:
+                    topk_prefix_ok = false;
                     samplers.push_back(llama_sampler_init_infill(vocab));
                     break;
                 case COMMON_SAMPLER_TYPE_PENALTIES:
                     samplers.push_back(llama_sampler_init_penalties(params.penalty_last_n, params.penalty_repeat, params.penalty_freq, params.penalty_present));
+                    if (topk_prefix_ok && !fast_topk) {
+                        const bool pen_enabled =
+                            params.penalty_last_n != 0 &&
+                            (params.penalty_repeat != 1.0f || params.penalty_freq != 0.0f || params.penalty_present != 0.0f);
+                        if (pen_enabled) {
+                            if (topk_seen_penalties || params.penalty_last_n < 0 || params.penalty_last_n > 256) {
+                                // Repeated penalties before top-k or huge window (>256): fall back cleanly.
+                                topk_prefix_ok = false;
+                            } else {
+                                topk_seen_penalties = true;
+                            }
+                        }
+                    }
                     break;
                 case COMMON_SAMPLER_TYPE_ADAPTIVE_P:
+                    topk_prefix_ok = false;
                     // the `adaptive-p` sampler is like `dist` and `mirostat` in that it selects
                     // a single token, so we will add `dist` at the end of the chain by default,
                     // unless the user specifically included `adaptive-p`. we set this flag here
@@ -484,15 +740,26 @@ struct common_sampler * common_sampler_init(const struct llama_model * model, st
         params.backend_sampling = false;
     }
 
+    const size_t pen_cap = (fast_topk && fast_topk_has_penalties)
+        ? (size_t) std::max<int32_t>(1, params.penalty_last_n)
+        : 1u;
+
     auto * result = new common_sampler {
-        /* .params      = */ params,
-        /* .grmr        = */ grmr,
-        /* .rbudget     = */ rbudget,
-        /* .chain       = */ chain,
-        /* .prev        = */ ring_buffer<llama_token>(std::max(32, params.n_prev)),
-        /* .cur         = */ {},
-        /* .cur_p       = */ {},
-        /* .fast_greedy = */ common_sampler_compute_fast_greedy(params, grmr, rbudget),
+        /* .params                   = */ params,
+        /* .grmr                     = */ grmr,
+        /* .rbudget                  = */ rbudget,
+        /* .chain                    = */ chain,
+        /* .prev                     = */ ring_buffer<llama_token>(std::max(32, params.n_prev)),
+        /* .cur                      = */ {},
+        /* .cur_p                    = */ {},
+        /* .fast_greedy              = */ common_sampler_compute_fast_greedy(params, grmr, rbudget),
+        /* .fast_topk                = */ fast_topk,
+        /* .fast_topk_has_penalties  = */ fast_topk_has_penalties,
+        /* .fast_topk_k              = */ fast_topk_k,
+        /* .fast_topk_tail_start     = */ fast_topk_tail_start,
+        /* .fast_topk_expected_chain = */ llama_sampler_chain_n(chain),
+        /* .fast_pen_prev            = */ ring_buffer<llama_token>(pen_cap),
+        /* .fast_pen_count           = */ {},
     };
 
     return result;
@@ -545,6 +812,20 @@ void common_sampler_accept(struct common_sampler * gsmpl, llama_token token, boo
 
     llama_sampler_accept(gsmpl->chain, token);
 
+    if (gsmpl->fast_topk && gsmpl->fast_topk_has_penalties && gsmpl->params.penalty_last_n > 0) {
+        gsmpl->fast_pen_count[token]++;
+        if (gsmpl->fast_pen_prev.size() >= (size_t) gsmpl->params.penalty_last_n) {
+            const llama_token old = gsmpl->fast_pen_prev.front();
+            auto it = gsmpl->fast_pen_count.find(old);
+            if (it != gsmpl->fast_pen_count.end()) {
+                if (--it->second == 0) {
+                    gsmpl->fast_pen_count.erase(it);
+                }
+            }
+        }
+        gsmpl->fast_pen_prev.push_back(token);
+    }
+
     gsmpl->prev.push_back(token);
 }
 
@@ -558,14 +839,21 @@ void common_sampler_reset(struct common_sampler * gsmpl) {
 
 struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
     auto * res = new common_sampler {
-        /* .params      = */ gsmpl->params,
-        /* .grmr        = */ llama_sampler_clone(gsmpl->grmr),
-        /* .rbudget     = */ llama_sampler_clone(gsmpl->rbudget),
-        /* .chain       = */ llama_sampler_clone(gsmpl->chain),
-        /* .prev        = */ gsmpl->prev,
-        /* .cur         = */ gsmpl->cur,
-        /* .cur_p       = */ gsmpl->cur_p,
-        /* .fast_greedy = */ gsmpl->fast_greedy,
+        /* .params                   = */ gsmpl->params,
+        /* .grmr                     = */ llama_sampler_clone(gsmpl->grmr),
+        /* .rbudget                  = */ llama_sampler_clone(gsmpl->rbudget),
+        /* .chain                    = */ llama_sampler_clone(gsmpl->chain),
+        /* .prev                     = */ gsmpl->prev,
+        /* .cur                      = */ gsmpl->cur,
+        /* .cur_p                    = */ gsmpl->cur_p,
+        /* .fast_greedy              = */ gsmpl->fast_greedy,
+        /* .fast_topk                = */ gsmpl->fast_topk,
+        /* .fast_topk_has_penalties  = */ gsmpl->fast_topk_has_penalties,
+        /* .fast_topk_k              = */ gsmpl->fast_topk_k,
+        /* .fast_topk_tail_start     = */ gsmpl->fast_topk_tail_start,
+        /* .fast_topk_expected_chain = */ gsmpl->fast_topk_expected_chain,
+        /* .fast_pen_prev            = */ gsmpl->fast_pen_prev,
+        /* .fast_pen_count           = */ gsmpl->fast_pen_count,
     };
     if (!res->cur.empty() && gsmpl->cur_p.data != nullptr) {
         const ptrdiff_t off = gsmpl->cur_p.data - gsmpl->cur.data();
@@ -644,29 +932,59 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
+    const bool q4_rs_rows_probe = q4_rs_rows_probe_enabled();
+
     if (gsmpl->fast_greedy &&
+        !q4_rs_rows_probe &&
         llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL &&
         llama_get_sampled_logits_ith(ctx, idx) == nullptr &&
         llama_get_sampled_probs_ith(ctx, idx) == nullptr) {
-        const char * probe = std::getenv("LLAMA_Q4_RS_ROWS");
-        const bool q4_rs_rows_probe = probe && *probe == '1';
-        if (!q4_rs_rows_probe) {
-            const float * logits = llama_get_logits_ith(ctx, idx);
-            GGML_ASSERT(logits != nullptr);
-            const llama_model * model = llama_get_model(ctx);
-            const llama_vocab * vocab = llama_model_get_vocab(model);
-            const int32_t n_vocab = llama_vocab_n_tokens(vocab);
-            float best_logit = 0.0f;
-            id = common_sampler_fast_argmax_f32(logits, n_vocab, &best_logit);
-            gsmpl->cur.resize(1);
-            gsmpl->cur[0] = llama_token_data{ id, best_logit, 1.0f };
-            cur_p = { gsmpl->cur.data(), 1, 0, true };
-            return id;
+        const float * logits = llama_get_logits_ith(ctx, idx);
+        GGML_ASSERT(logits != nullptr);
+        const llama_model * model = llama_get_model(ctx);
+        const llama_vocab * vocab = llama_model_get_vocab(model);
+        const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+        float best_logit = 0.0f;
+        id = common_sampler_fast_argmax_f32(logits, n_vocab, &best_logit);
+        gsmpl->cur.resize(1);
+        gsmpl->cur[0] = llama_token_data{ id, best_logit, 1.0f };
+        cur_p = { gsmpl->cur.data(), 1, 0, true };
+        return id;
+    }
+
+    if (gsmpl->fast_topk &&
+        !q4_rs_rows_probe &&
+        llama_sampler_chain_n(chain) == gsmpl->fast_topk_expected_chain &&
+        llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL &&
+        llama_get_sampled_logits_ith(ctx, idx) == nullptr &&
+        llama_get_sampled_probs_ith(ctx, idx) == nullptr) {
+        const float * logits = llama_get_logits_ith(ctx, idx);
+        GGML_ASSERT(logits != nullptr);
+        const llama_model * model = llama_get_model(ctx);
+        const llama_vocab * vocab = llama_model_get_vocab(model);
+        const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+
+        common_sampler_fast_topk_f32(
+            logits,
+            n_vocab,
+            gsmpl->fast_topk_k,
+            gsmpl->fast_topk_has_penalties ? &gsmpl->fast_pen_count : nullptr,
+            gsmpl->params.penalty_repeat,
+            gsmpl->params.penalty_freq,
+            gsmpl->params.penalty_present,
+            gsmpl->cur);
+        cur_p = { gsmpl->cur.data(), gsmpl->cur.size(), -1, true };
+
+        const int chain_n = gsmpl->fast_topk_expected_chain;
+        for (int ci = gsmpl->fast_topk_tail_start; ci < chain_n; ++ci) {
+            llama_sampler_apply(llama_sampler_chain_get(chain, ci), &cur_p);
         }
+        GGML_ASSERT(cur_p.selected >= 0 && (size_t) cur_p.selected < cur_p.size);
+        return cur_p.data[cur_p.selected].id;
     }
 
     gsmpl->set_logits(ctx, idx);
-    if (const char * probe = std::getenv("LLAMA_Q4_RS_ROWS"); probe && *probe == '1') {
+    if (q4_rs_rows_probe) {
         const llama_token_data * best = nullptr;
         for (size_t i = 0; i < cur_p.size; ++i) {
             if (!best || cur_p.data[i].logit > best->logit) {

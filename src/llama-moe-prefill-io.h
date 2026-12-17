@@ -299,6 +299,28 @@ struct htp_shadow_ema {
         scalar_ema      = 0.0;
     }
 
+    // Smoothly rescale calibrated shadow EMAs when chunk width changes between
+    // medium/wide chunks (e.g. 512 -> 387 -> 256 on the tail of a long prompt)
+    // instead of wiping calibration and falling back to an underestimated
+    // linear heuristic. Transitions involving small chunks (< 128 rows) still
+    // perform a full reset so tiny prefix/tail latencies never contaminate wide
+    // chunks (or vice versa).
+    void rescale_for_rows(int32_t prev_rows, int32_t new_rows) {
+        if (prev_rows < 128 || new_rows < 128) {
+            reset();
+            return;
+        }
+        if (prev_rows == new_rows) {
+            return;
+        }
+        const double ratio = (double) new_rows / (double) prev_rows;
+        const double scale = std::clamp(0.25 + 0.75 * ratio, 0.35, 2.0);
+        class_ema[0]    *= scale;
+        class_ema[1]    *= scale;
+        first_trans_ema *= scale;
+        scalar_ema      *= scale;
+    }
+
     void observe(int layer, int first_moe_layer, bool is_recurrent, double htp_dt_ns) {
         if (htp_dt_ns < 0.0) {
             htp_dt_ns = 0.0;
