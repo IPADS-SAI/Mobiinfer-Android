@@ -2542,8 +2542,11 @@ int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const st
         http_params.timeout_read = 60;
         http_params.timeout_write = 300;
     } else {
-        http_params.timeout_read = 5;
-        http_params.timeout_write = 5;
+        // Interactive 4K-32K prompts (including PDF pastes and multi-MB base64
+        // images) need headroom under Android GC/CPU load; keep_alive_max_count=1
+        // keeps teardown immediate on stop/rebind.
+        http_params.timeout_read = 30;
+        http_params.timeout_write = 60;
     }
     if (!api_key.empty()) {
         http_params.api_keys.push_back(api_key);

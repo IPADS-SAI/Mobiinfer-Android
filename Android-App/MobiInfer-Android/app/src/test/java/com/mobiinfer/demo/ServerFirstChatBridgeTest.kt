@@ -9,6 +9,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
 import java.net.InetSocketAddress
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.Executors
@@ -325,5 +326,97 @@ class ServerFirstChatBridgeTest {
             server.stop(0)
             executor.shutdownNow()
         }
+    }
+
+    @Test
+    fun hasBenchmarkRuntimeOverrideKeysDetectsSamplingAndBenchmarkFields() {
+        assertTrue(ServerFirstChatBridge.hasBenchmarkRuntimeOverrideKeys("""{"temp": 0.0}"""))
+        assertTrue(ServerFirstChatBridge.hasBenchmarkRuntimeOverrideKeys("""{"temperature": 0.0, "seed": 42}"""))
+        assertTrue(ServerFirstChatBridge.hasBenchmarkRuntimeOverrideKeys("""{"seed": 123}"""))
+        assertTrue(ServerFirstChatBridge.hasBenchmarkRuntimeOverrideKeys("""{"max_tokens": 128}"""))
+        assertTrue(ServerFirstChatBridge.hasBenchmarkRuntimeOverrideKeys("""{"benchmark_prompt_file": "p.txt"}"""))
+        assertTrue(ServerFirstChatBridge.hasBenchmarkRuntimeOverrideKeys("""{"benchmark_prompt_files": ["p1.txt"]}"""))
+
+        assertFalse(ServerFirstChatBridge.hasBenchmarkRuntimeOverrideKeys("{}"))
+        assertFalse(ServerFirstChatBridge.hasBenchmarkRuntimeOverrideKeys("""{"dspark": true, "label": "dev"}"""))
+        assertFalse(ServerFirstChatBridge.hasBenchmarkRuntimeOverrideKeys(""))
+        assertFalse(ServerFirstChatBridge.hasBenchmarkRuntimeOverrideKeys("{invalid json"))
+    }
+
+    @Test
+    fun recordImageToolTurnDeduplicatesPendingToolCallAndSupportsManualMode() {
+        // 1. Native tool-schema continuation: reuse pending assistant toolCall.id without duplicating Assistant.
+        val nativeToolBridge = ServerFirstChatBridge()
+        nativeToolBridge.setToolSchemas("""[{"type":"function","function":{"name":"generate_image","parameters":{"type":"object"}}}]""")
+        val (_, user1) = nativeToolBridge.buildTurnRequest("qwen4", "Draw a cat", 256, false, 0.6f)
+        nativeToolBridge.commitTurn(
+            userMessage = user1,
+            assistantContent = "",
+            toolCalls = listOf(
+                LocalServerChatClient.ToolCall(
+                    id = "call_server_99",
+                    name = ImageTool.NAME,
+                    arguments = """{"prompt":"fluffy orange cat"}""",
+                )
+            ),
+        )
+        nativeToolBridge.recordImageToolTurn("fluffy orange cat", "cat_01.png")
+        val (contReq, _) = nativeToolBridge.buildTurnRequest("qwen4", "(continue)", 160, false, 0.6f)
+        // Expected exact sequence: [User, Assistant(call_server_99), Tool(call_server_99), User("(continue)")]
+        assertEquals(4, contReq.messages.size)
+        val asst = contReq.messages[1] as LocalServerChatClient.ChatMessage.Assistant
+        val tool = contReq.messages[2] as LocalServerChatClient.ChatMessage.Tool
+        assertEquals(1, asst.toolCalls.size)
+        assertEquals("call_server_99", asst.toolCalls[0].id)
+        assertEquals("call_server_99", tool.toolCallId)
+        assertTrue(tool.content.contains("cat_01.png"))
+
+        // 2. Non-tool-schema text <tool_call> continuation: replaces trailing assistant message instead of duplicating.
+        val textToolBridge = ServerFirstChatBridge()
+        val (_, user2) = textToolBridge.buildTurnRequest("qwen4", "Draw a dog", 256, false, 0.6f)
+        textToolBridge.commitTurn(
+            userMessage = user2,
+            assistantContent = """<tool_call>{"name":"generate_image","arguments":{"prompt":"happy dog"}}</tool_call>""",
+        )
+        textToolBridge.recordImageToolTurn("happy dog", "dog_01.png")
+        val (textContReq, _) = textToolBridge.buildTurnRequest("qwen4", "(continue)", 160, false, 0.6f)
+        assertEquals(3, textContReq.messages.size) // [User, Assistant(result), User("(continue)")]
+        val replacedAsst = textContReq.messages[1] as LocalServerChatClient.ChatMessage.Assistant
+        assertTrue(replacedAsst.content.orEmpty().contains("dog_01.png"))
+
+        // 3. Manual /image command (no prior assistant tool call): appends both Assistant + Tool cleanly.
+        val manualBridge = ServerFirstChatBridge()
+        manualBridge.setToolSchemas("""[{"type":"function","function":{"name":"generate_image","parameters":{"type":"object"}}}]""")
+        manualBridge.recordImageToolTurn("starry night", "night.png")
+        val (manualNext, _) = manualBridge.buildTurnRequest("qwen4", "What did you draw?", 160, false, 0.6f)
+        assertEquals(3, manualNext.messages.size) // [Assistant(call_img_1), Tool(call_img_1), User]
+        val mAsst = manualNext.messages[0] as LocalServerChatClient.ChatMessage.Assistant
+        val mTool = manualNext.messages[1] as LocalServerChatClient.ChatMessage.Tool
+        assertEquals(mAsst.toolCalls[0].id, mTool.toolCallId)
+    }
+
+    @Test
+    fun isRecoverableClientErrorDistinguishes4xxFrom5xxAndTransportFailures() {
+        assertTrue(
+            ServerFirstChatBridge.isRecoverableClientError(
+                LocalServerChatClient.LocalServerHttpException(400, "exceed_context_size_error")
+            )
+        )
+        assertTrue(
+            ServerFirstChatBridge.isRecoverableClientError(
+                LocalServerChatClient.LocalServerHttpException(401, "Unauthorized")
+            )
+        )
+        assertFalse(
+            ServerFirstChatBridge.isRecoverableClientError(
+                LocalServerChatClient.LocalServerHttpException(500, "worker crash")
+            )
+        )
+        assertFalse(
+            ServerFirstChatBridge.isRecoverableClientError(
+                LocalServerChatClient.LocalServerHttpException(503, "")
+            )
+        )
+        assertFalse(ServerFirstChatBridge.isRecoverableClientError(IOException("broken pipe")))
     }
 }

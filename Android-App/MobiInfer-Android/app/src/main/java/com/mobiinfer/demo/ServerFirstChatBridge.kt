@@ -92,31 +92,50 @@ internal class ServerFirstChatBridge {
      * assistant text when running without structured tools.
      */
     fun recordImageToolTurn(prompt: String, fileName: String) {
-        val callId = "call_img_${nextToolCallSeq++}"
-        val argsJson = buildPromptArgumentsJson(prompt)
         val resultText = ImageTool.formatImageReply(prompt, fileName)
+        val last = history.lastOrNull()
         if (toolSchemasJson != null) {
-            history.add(
-                LocalServerChatClient.ChatMessage.Assistant(
-                    content = null,
-                    toolCalls = listOf(
-                        LocalServerChatClient.ToolCall(
-                            id = callId,
-                            name = ImageTool.NAME,
-                            arguments = argsJson,
-                        )
-                    ),
+            val pendingCall = (last as? LocalServerChatClient.ChatMessage.Assistant)
+                ?.toolCalls
+                ?.lastOrNull { it.name.equals(ImageTool.NAME, ignoreCase = true) }
+            if (pendingCall != null) {
+                history.add(
+                    LocalServerChatClient.ChatMessage.Tool(
+                        toolCallId = pendingCall.id,
+                        name = ImageTool.NAME,
+                        content = resultText,
+                    )
                 )
-            )
-            history.add(
-                LocalServerChatClient.ChatMessage.Tool(
-                    toolCallId = callId,
-                    name = ImageTool.NAME,
-                    content = resultText,
+            } else {
+                val callId = "call_img_${nextToolCallSeq++}"
+                val argsJson = buildPromptArgumentsJson(prompt)
+                history.add(
+                    LocalServerChatClient.ChatMessage.Assistant(
+                        content = null,
+                        toolCalls = listOf(
+                            LocalServerChatClient.ToolCall(
+                                id = callId,
+                                name = ImageTool.NAME,
+                                arguments = argsJson,
+                            )
+                        ),
+                    )
                 )
-            )
+                history.add(
+                    LocalServerChatClient.ChatMessage.Tool(
+                        toolCallId = callId,
+                        name = ImageTool.NAME,
+                        content = resultText,
+                    )
+                )
+            }
         } else {
-            history.add(LocalServerChatClient.ChatMessage.Assistant(content = resultText))
+            val lastAsst = last as? LocalServerChatClient.ChatMessage.Assistant
+            if (lastAsst != null && lastAsst.content?.contains(ImageTool.OPEN) == true) {
+                history[history.lastIndex] = LocalServerChatClient.ChatMessage.Assistant(content = resultText)
+            } else {
+                history.add(LocalServerChatClient.ChatMessage.Assistant(content = resultText))
+            }
         }
     }
 
@@ -280,6 +299,35 @@ internal class ServerFirstChatBridge {
         private const val THINK_CLOSE = "</think>"
         private const val BASE64_ALPHABET =
             "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+        /**
+         * Returns true when a model directory's `runtime.json` specifies benchmark or
+         * explicit sampling overrides (`benchmark_prompt_file(s)`, `max_tokens`, `temp`,
+         * `temperature`, or `seed`) so the turn routes through native `MoeRuntime::submit()`
+         * where `runtime.json` overrides and `benchmark.jsonl` recording are enforced.
+         */
+        fun hasBenchmarkRuntimeOverrideKeys(jsonText: String): Boolean {
+            if (jsonText.isBlank()) return false
+            val parsed = try {
+                LocalServerChatClient.MinimalJson.parse(jsonText)
+            } catch (_: IllegalArgumentException) {
+                return false
+            }
+            val map = parsed as? Map<*, *> ?: return false
+            return map.containsKey("benchmark_prompt_file") ||
+                map.containsKey("benchmark_prompt_files") ||
+                map.containsKey("max_tokens") ||
+                map.containsKey("temp") ||
+                map.containsKey("temperature") ||
+                map.containsKey("seed")
+        }
+
+        /**
+         * HTTP 4xx errors (e.g. `400 exceed_context_size_error`) are request-scoped and
+         * leave the loaded model healthy; reserve `LlamaState.Error` for 5xx/transport failures.
+         */
+        fun isRecoverableClientError(error: Throwable): Boolean =
+            error is LocalServerChatClient.LocalServerHttpException && error.statusCode in 400..499
 
         /**
          * Pure routing predicate determining whether the current turn should execute

@@ -2688,11 +2688,7 @@ class LlamaEngine private constructor(
             return false
         }
         return try {
-            val raw = rtFile.readText(Charsets.UTF_8)
-            val parsed = LocalServerChatClient.MinimalJson.parse(raw) as? Map<*, *> ?: return false
-            parsed.containsKey("benchmark_prompt_file") ||
-                parsed.containsKey("benchmark_prompt_files") ||
-                parsed.containsKey("max_tokens")
+            ServerFirstChatBridge.hasBenchmarkRuntimeOverrideKeys(rtFile.readText(Charsets.UTF_8))
         } catch (_: Exception) {
             false
         }
@@ -2764,10 +2760,8 @@ class LlamaEngine private constructor(
             val prevHost = _localApiBindHost.value
             val prevPort = _localApiPort.value.takeIf { isValidLocalApiPort(it) } ?: getLocalApiPort(context)
             val lanEnabled = prevHost == ModelPrefsStore.LOCAL_API_BIND_LAN
-            val rebound = rebindLocalApiOnDispatcher(lanEnabled, prevPort, activeLocalApiKey)
-            if (rebound <= 0) {
-                ensureSilentLoopbackListenerLocked()
-            }
+            // rebindLocalApiOnDispatcher() already falls back to ensureSilentLoopbackListenerLocked() on failure.
+            rebindLocalApiOnDispatcher(lanEnabled, prevPort, activeLocalApiKey)
         } else {
             ensureSilentLoopbackListenerLocked()
         }
@@ -2931,9 +2925,15 @@ class LlamaEngine private constructor(
                 _state.value = LlamaState.ModelReady
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Error during loopback SSE generation!", e)
-                CriticalLog.log("llama", "loopback generation failed (model=$loadedModelId): ${e.message}")
-                _state.value = LlamaState.Error(e)
+                if (ServerFirstChatBridge.isRecoverableClientError(e)) {
+                    val status = (e as LocalServerChatClient.LocalServerHttpException).statusCode
+                    Log.w(TAG, "Recoverable loopback HTTP $status error; keeping model ready: ${e.message}")
+                    _state.value = LlamaState.ModelReady
+                } else {
+                    Log.e(TAG, "Error during loopback SSE generation!", e)
+                    CriticalLog.log("llama", "loopback generation failed (model=$loadedModelId): ${e.message}")
+                    _state.value = LlamaState.Error(e)
+                }
                 throw e
             } finally {
                 _prefillProgress.value = null
@@ -2943,7 +2943,7 @@ class LlamaEngine private constructor(
         }
 
         // Legacy JNI path (non-NPU Vulkan/CPU, video, benchmark runtime.json, or first deferred vision turn).
-        val hadPendingImages = serverFirstBridge.hasPendingImages()
+        val needsVisionReloadRestore = hasAnyImages && !visionLoadedOnServer
         val (_, jniUserMessage) = serverFirstBridge.buildTurnRequest(
             modelId = loadedModelId ?: getSelectedModel(context).id,
             userText = message,
@@ -2999,7 +2999,7 @@ class LlamaEngine private constructor(
             serverFirstBridge.commitTurn(jniUserMessage, jniReplyBuf.toString())
             nativeHistorySyncedWithBridge = true
             _state.value = LlamaState.ModelReady
-            if (hadPendingImages && loadedModelIsMoe) {
+            if (needsVisionReloadRestore && loadedModelIsMoe) {
                 visionLoadedOnServer = true
                 restoreListenerAfterVisionReloadLocked()
             }
@@ -3009,7 +3009,7 @@ class LlamaEngine private constructor(
             serverFirstBridge.commitTurn(jniUserMessage, jniReplyBuf.toString())
             nativeHistorySyncedWithBridge = true
             _state.value = LlamaState.ModelReady
-            if (hadPendingImages && loadedModelIsMoe) {
+            if (needsVisionReloadRestore && loadedModelIsMoe) {
                 visionLoadedOnServer = true
                 restoreListenerAfterVisionReloadLocked()
             }
