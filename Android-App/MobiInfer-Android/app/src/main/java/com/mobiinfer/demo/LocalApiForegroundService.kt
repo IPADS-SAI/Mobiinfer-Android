@@ -1,0 +1,517 @@
+package com.mobiinfer.demo
+
+import android.app.ForegroundServiceStartNotAllowedException
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+
+/**
+ * Foreground keep-alive service for the embedded OpenAI-compatible Local API
+ * server. Keeps the process responsive when the screen turns off or the user
+ * switches to another app by holding:
+ *  - a `dataSync` foreground notification with a 1-tap Stop action
+ *  - a [PowerManager.PARTIAL_WAKE_LOCK] while serving
+ *  - a [WifiManager.WifiLock] (`WIFI_MODE_FULL_LOW_LATENCY` on API 29+,
+ *    `WIFI_MODE_FULL_HIGH_PERF` on API 24-28) when LAN access is enabled
+ *  - an optional best-effort mDNS (`_openai._tcp.`) advertisement via
+ *    [NsdManager] when LAN access is enabled
+ *
+ * Every resource (WakeLock, WifiLock, mDNS registration, notification) is
+ * guaranteed to be released on stop or [onDestroy].
+ */
+class LocalApiForegroundService : Service() {
+
+    private val scope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
+    private val mdnsLock = Any()
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var mdnsListener: NsdManager.RegistrationListener? = null
+    private var mdnsActivePort = 0
+    private var mdnsActiveModelId = ""
+    private var stoppingFromAction = false
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        ensureNotificationChannel(this)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (parseAction(intent?.action)) {
+            ServiceAction.STOP -> {
+                handleStopAction()
+                return START_NOT_STICKY
+            }
+            ServiceAction.START -> {
+                val port = intent?.getIntExtra(EXTRA_PORT, 0) ?: 0
+                if (!ModelPrefsStore.isValidLocalApiPort(port)) {
+                    Log.w(TAG, "Ignoring Local API start with invalid port=$port")
+                    releaseAllResources()
+                    stopForegroundCompat()
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                stoppingFromAction = false
+                val endpoint = intent?.getStringExtra(EXTRA_ENDPOINT)
+                    ?.takeIf { it.isNotBlank() }
+                    ?: LocalNetworkAddress.formatLoopbackEndpoint(port)
+                val modelId = intent?.getStringExtra(EXTRA_MODEL_ID).orEmpty()
+                val modelName = intent?.getStringExtra(EXTRA_MODEL_NAME)
+                    ?.takeIf { it.isNotBlank() }
+                    ?: modelId.ifBlank { getString(R.string.app_name) }
+                val lanEnabled = intent?.getBooleanExtra(EXTRA_LAN_ENABLED, false) == true
+
+                val config = ServiceConfig(
+                    port = port,
+                    endpoint = endpoint,
+                    modelId = modelId,
+                    modelName = modelName,
+                    lanEnabled = lanEnabled,
+                )
+
+                val notification = buildNotification(config)
+                startForegroundWithNotification(notification)
+                acquireWakeLock()
+                if (config.lanEnabled) {
+                    acquireWifiLock()
+                } else {
+                    releaseWifiLock()
+                }
+                if (shouldRegisterMdns(config)) {
+                    registerMdns(config.port, config.modelId)
+                } else {
+                    unregisterMdns()
+                }
+                return START_NOT_STICKY
+            }
+            ServiceAction.UNKNOWN -> {
+                Log.w(TAG, "Ignoring unknown action: ${intent?.action}")
+                return START_NOT_STICKY
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        releaseAllResources()
+        scope.coroutineContext[Job]?.cancel()
+        super.onDestroy()
+    }
+
+    private fun handleStopAction() {
+        if (stoppingFromAction) return
+        stoppingFromAction = true
+        Log.i(TAG, "Stop requested from Local API notification")
+        releaseAllResources()
+        stopForegroundCompat()
+        scope.launch(NonCancellable) {
+            try {
+                LlamaEngine.getInstance(applicationContext).stopLocalApi()
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to stop Local API from notification: ${e.message}")
+            } finally {
+                stopSelf()
+            }
+        }
+    }
+
+    private fun releaseAllResources() {
+        unregisterMdns()
+        releaseWifiLock()
+        releaseWakeLock()
+    }
+
+    private fun startForegroundWithNotification(notification: Notification) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (e: Exception) {
+            // Android 12+ may throw ForegroundServiceStartNotAllowedException if
+            // background-restricted; never crash the serving process.
+            Log.w(TAG, "startForeground failed for Local API: ${e.javaClass.simpleName}: ${e.message}")
+        }
+    }
+
+    private fun stopForegroundCompat() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "stopForeground failed: ${e.message}")
+        }
+    }
+
+    private fun buildNotification(config: ServiceConfig): Notification {
+        val openIntent = Intent(this, ModelManagerActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        val contentPi = PendingIntent.getActivity(
+            this,
+            REQUEST_CODE_OPEN,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val stopIntent = Intent(this, LocalApiForegroundService::class.java).apply {
+            action = ACTION_STOP
+        }
+        val stopPi = PendingIntent.getService(
+            this,
+            REQUEST_CODE_STOP,
+            stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val title = buildNotificationTitle(
+            prefix = getString(R.string.local_api_notification_title),
+            endpoint = config.endpoint,
+        )
+        val modeLabel = getString(
+            if (config.lanEnabled) {
+                R.string.local_api_notification_mode_lan
+            } else {
+                R.string.local_api_notification_mode_loopback
+            }
+        )
+        val body = buildNotificationText(config.modelName, modeLabel)
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText("$body\n${config.endpoint}"))
+            .setSmallIcon(android.R.drawable.stat_notify_sync)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setContentIntent(contentPi)
+            .addAction(
+                android.R.drawable.ic_menu_close_clear_cancel,
+                getString(R.string.local_api_stop),
+                stopPi,
+            )
+            .build()
+    }
+
+    private fun acquireWakeLock() {
+        try {
+            val existing = wakeLock
+            if (existing != null) {
+                if (!existing.isHeld) {
+                    existing.acquire(WAKE_LOCK_TIMEOUT_MS)
+                }
+                return
+            }
+            val pm = ContextCompat.getSystemService(this, PowerManager::class.java) ?: return
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG).apply {
+                setReferenceCounted(false)
+                acquire(WAKE_LOCK_TIMEOUT_MS)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "WakeLock acquire failed: ${e.message}")
+        }
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            wakeLock?.takeIf { it.isHeld }?.release()
+        } catch (e: Exception) {
+            Log.w(TAG, "WakeLock release failed: ${e.message}")
+        }
+        wakeLock = null
+    }
+
+    private fun acquireWifiLock() {
+        try {
+            val existing = wifiLock
+            if (existing != null) {
+                if (!existing.isHeld) {
+                    existing.acquire()
+                }
+                return
+            }
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                ?: return
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wm.createWifiLock(mode, WIFI_LOCK_TAG).apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "WifiLock acquire failed: ${e.message}")
+        }
+    }
+
+    private fun releaseWifiLock() {
+        try {
+            wifiLock?.takeIf { it.isHeld }?.release()
+        } catch (e: Exception) {
+            Log.w(TAG, "WifiLock release failed: ${e.message}")
+        }
+        wifiLock = null
+    }
+
+    private fun registerMdns(port: Int, modelId: String) {
+        val sanitizedModel = sanitizeMdnsTxtValue(modelId)
+        synchronized(mdnsLock) {
+            if (mdnsListener != null && mdnsActivePort == port && mdnsActiveModelId == sanitizedModel) {
+                return
+            }
+        }
+        unregisterMdns()
+        val nsd = try {
+            applicationContext.getSystemService(Context.NSD_SERVICE) as? NsdManager
+        } catch (e: Exception) {
+            Log.w(TAG, "NsdManager unavailable: ${e.message}")
+            null
+        } ?: return
+
+        val serviceInfo = NsdServiceInfo().apply {
+            serviceName = MDNS_SERVICE_NAME
+            serviceType = MDNS_SERVICE_TYPE
+            setPort(port)
+            try {
+                setAttribute("path", "/v1")
+                if (sanitizedModel.isNotEmpty()) {
+                    setAttribute("model", sanitizedModel)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "NsdServiceInfo TXT attribute skipped: ${e.message}")
+            }
+        }
+
+        val listener = object : NsdManager.RegistrationListener {
+            override fun onServiceRegistered(info: NsdServiceInfo) {
+                val stillActive = synchronized(mdnsLock) { mdnsListener === this }
+                if (!stillActive) {
+                    try {
+                        nsd.unregisterService(this)
+                    } catch (_: Exception) {
+                    }
+                    return
+                }
+                Log.i(TAG, "mDNS registered: ${info.serviceName} ($MDNS_SERVICE_TYPE) on port $port")
+            }
+
+            override fun onRegistrationFailed(info: NsdServiceInfo, errorCode: Int) {
+                Log.w(TAG, "mDNS registration failed (code=$errorCode)")
+                synchronized(mdnsLock) {
+                    if (mdnsListener === this) {
+                        mdnsListener = null
+                        mdnsActivePort = 0
+                        mdnsActiveModelId = ""
+                    }
+                }
+            }
+
+            override fun onServiceUnregistered(info: NsdServiceInfo) {
+                Log.i(TAG, "mDNS unregistered: ${info.serviceName}")
+                synchronized(mdnsLock) {
+                    if (mdnsListener === this) {
+                        mdnsListener = null
+                        mdnsActivePort = 0
+                        mdnsActiveModelId = ""
+                    }
+                }
+            }
+
+            override fun onUnregistrationFailed(info: NsdServiceInfo, errorCode: Int) {
+                Log.w(TAG, "mDNS unregistration failed (code=$errorCode)")
+            }
+        }
+
+        try {
+            synchronized(mdnsLock) {
+                mdnsListener = listener
+                mdnsActivePort = port
+                mdnsActiveModelId = sanitizedModel
+            }
+            nsd.registerService(serviceInfo, NsdManager.PROTOCOL_DNS_SD, listener)
+        } catch (e: Exception) {
+            synchronized(mdnsLock) {
+                if (mdnsListener === listener) {
+                    mdnsListener = null
+                    mdnsActivePort = 0
+                    mdnsActiveModelId = ""
+                }
+            }
+            Log.w(TAG, "mDNS registerService failed: ${e.message}")
+        }
+    }
+
+    private fun unregisterMdns() {
+        val listener = synchronized(mdnsLock) {
+            val current = mdnsListener ?: return
+            mdnsListener = null
+            mdnsActivePort = 0
+            mdnsActiveModelId = ""
+            current
+        }
+        try {
+            val nsd = applicationContext.getSystemService(Context.NSD_SERVICE) as? NsdManager
+            nsd?.unregisterService(listener)
+        } catch (e: Exception) {
+            Log.w(TAG, "mDNS unregisterService failed: ${e.message}")
+        }
+    }
+
+    internal enum class ServiceAction {
+        START,
+        STOP,
+        UNKNOWN,
+    }
+
+    internal data class ServiceConfig(
+        val port: Int,
+        val endpoint: String,
+        val modelId: String,
+        val modelName: String,
+        val lanEnabled: Boolean,
+    )
+
+    companion object {
+        private const val TAG = "LocalApiFgService"
+        internal const val CHANNEL_ID = "local_api_server"
+        internal const val NOTIFICATION_ID = 0xA9_10
+        internal const val REQUEST_CODE_OPEN = 100
+        internal const val REQUEST_CODE_STOP = 101
+
+        const val ACTION_START = "com.mobiinfer.demo.action.LOCAL_API_START"
+        const val ACTION_STOP = "com.mobiinfer.demo.action.LOCAL_API_STOP"
+        const val EXTRA_PORT = "port"
+        const val EXTRA_ENDPOINT = "endpoint"
+        const val EXTRA_MODEL_ID = "model_id"
+        const val EXTRA_MODEL_NAME = "model_name"
+        const val EXTRA_LAN_ENABLED = "lan_enabled"
+
+        internal const val WAKE_LOCK_TAG = "MobiInfer:LocalApiWakeLock"
+        internal const val WIFI_LOCK_TAG = "MobiInfer:LocalApiWifiLock"
+        internal const val MDNS_SERVICE_TYPE = "_openai._tcp."
+        internal const val MDNS_SERVICE_NAME = "MobiInfer"
+        private const val WAKE_LOCK_TIMEOUT_MS = 12L * 60 * 60 * 1000L
+
+        internal fun parseAction(action: String?): ServiceAction = when (action) {
+            null, ACTION_START -> ServiceAction.START
+            ACTION_STOP -> ServiceAction.STOP
+            else -> ServiceAction.UNKNOWN
+        }
+
+        internal fun buildNotificationTitle(prefix: String, endpoint: String): String {
+            val cleanPrefix = prefix.trim()
+            val cleanEndpoint = endpoint.trim()
+            return if (cleanEndpoint.isEmpty()) cleanPrefix else "$cleanPrefix · $cleanEndpoint"
+        }
+
+        internal fun buildNotificationText(modelName: String, modeLabel: String): String {
+            val cleanModel = modelName.trim()
+            val cleanMode = modeLabel.trim()
+            return when {
+                cleanModel.isEmpty() -> cleanMode
+                cleanMode.isEmpty() -> cleanModel
+                else -> "$cleanModel · $cleanMode"
+            }
+        }
+
+        internal fun shouldRegisterMdns(config: ServiceConfig): Boolean =
+            config.lanEnabled && ModelPrefsStore.isValidLocalApiPort(config.port)
+
+        internal fun sanitizeMdnsTxtValue(raw: String, maxBytes: Int = 64): String {
+            val cleaned = raw.trim().filter { it.code in 0x20..0x7E }
+            if (cleaned.length <= maxBytes) return cleaned
+            return cleaned.substring(0, maxBytes)
+        }
+
+        fun start(
+            context: Context,
+            port: Int,
+            endpoint: String,
+            modelId: String,
+            modelName: String,
+            lanEnabled: Boolean,
+        ) {
+            if (!ModelPrefsStore.isValidLocalApiPort(port)) return
+            val appCtx = context.applicationContext
+            ensureNotificationChannel(appCtx)
+            val intent = Intent(appCtx, LocalApiForegroundService::class.java).apply {
+                action = ACTION_START
+                putExtra(EXTRA_PORT, port)
+                putExtra(EXTRA_ENDPOINT, endpoint)
+                putExtra(EXTRA_MODEL_ID, modelId)
+                putExtra(EXTRA_MODEL_NAME, modelName)
+                putExtra(EXTRA_LAN_ENABLED, lanEnabled)
+            }
+            try {
+                ContextCompat.startForegroundService(appCtx, intent)
+            } catch (e: Exception) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                    e is ForegroundServiceStartNotAllowedException
+                ) {
+                    Log.w(TAG, "Foreground service start blocked by background restriction; continuing to serve", e)
+                } else {
+                    Log.w(TAG, "Unable to start Local API foreground service: ${e.javaClass.simpleName}: ${e.message}")
+                }
+            }
+        }
+
+        fun stop(context: Context) {
+            val appCtx = context.applicationContext
+            try {
+                appCtx.stopService(Intent(appCtx, LocalApiForegroundService::class.java))
+            } catch (e: Exception) {
+                Log.w(TAG, "Unable to stop Local API foreground service: ${e.message}")
+            }
+        }
+
+        private fun ensureNotificationChannel(context: Context) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+            val nm = ContextCompat.getSystemService(context, NotificationManager::class.java)
+                ?: return
+            if (nm.getNotificationChannel(CHANNEL_ID) != null) return
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                context.getString(R.string.local_api_notification_channel_name),
+                NotificationManager.IMPORTANCE_LOW,
+            ).apply {
+                description = context.getString(R.string.local_api_notification_channel_desc)
+                setShowBadge(false)
+            }
+            nm.createNotificationChannel(channel)
+        }
+    }
+}

@@ -83,7 +83,7 @@ class LocalNetworkAddressTest {
             LocalNetworkAddress.selectBestLanIpv4(
                 listOf(
                     NetworkCandidate("wlan0", cgnat, isUp = true, isLoopback = false),
-                    NetworkCandidate("eth0", docPublic, isUp = true, isLoopback = false),
+                    NetworkCandidate("swlan0", docPublic, isUp = true, isLoopback = false),
                 )
             )
         )
@@ -91,7 +91,7 @@ class LocalNetworkAddressTest {
             expectedIpv4(172, 20, 10, 2),
             LocalNetworkAddress.selectBestLanIpv4(
                 listOf(
-                    NetworkCandidate("eth0", docPublic, isUp = true, isLoopback = false),
+                    NetworkCandidate("swlan0", docPublic, isUp = true, isLoopback = false),
                     NetworkCandidate("wlan0", classB, isUp = true, isLoopback = false),
                 )
             )
@@ -100,7 +100,7 @@ class LocalNetworkAddressTest {
             expectedIpv4(10, 0, 0, 9),
             LocalNetworkAddress.selectBestLanIpv4(
                 listOf(
-                    NetworkCandidate("eth0", classB, isUp = true, isLoopback = false),
+                    NetworkCandidate("swlan0", classB, isUp = true, isLoopback = false),
                     NetworkCandidate("wlan0", classA, isUp = true, isLoopback = false),
                 )
             )
@@ -109,8 +109,79 @@ class LocalNetworkAddressTest {
             expectedIpv4(192, 168, 2, 8),
             LocalNetworkAddress.selectBestLanIpv4(
                 listOf(
-                    NetworkCandidate("eth0", classA, isUp = true, isLoopback = false),
+                    NetworkCandidate("swlan0", classA, isUp = true, isLoopback = false),
                     NetworkCandidate("ap0", classC, isUp = true, isLoopback = false),
+                )
+            )
+        )
+    }
+
+    @Test
+    fun ranksMultiInterfaceEndpointsWifiOverUsbOverTailscaleOverVpnOverEthernetAndIgnoresDocker() {
+        val wifiIp = ipv4(192, 168, 1, 50)
+        val usbIp = ipv4(192, 168, 42, 129)
+        val tailscaleIp = ipv4(100, 88, 12, 34)
+        val wireguardIp = ipv4(10, 200, 0, 2)
+        val ethIp = ipv4(192, 168, 5, 10)
+        val dockerIp = ipv4(172, 17, 0, 1)
+        val vethIp = ipv4(172, 18, 0, 2)
+
+        val candidates = listOf(
+            NetworkCandidate("docker0", dockerIp, isUp = true, isLoopback = false),
+            NetworkCandidate("veth9a3f", vethIp, isUp = true, isLoopback = false),
+            NetworkCandidate("eth0", ethIp, isUp = true, isLoopback = false),
+            NetworkCandidate("wg0", wireguardIp, isUp = true, isLoopback = false, isPointToPoint = true),
+            NetworkCandidate("tun0", tailscaleIp, isUp = true, isLoopback = false, isPointToPoint = true),
+            NetworkCandidate("rndis0", usbIp, isUp = true, isLoopback = false),
+            NetworkCandidate("wlan0", wifiIp, isUp = true, isLoopback = false),
+            // Duplicate host on another interface should be deduplicated keeping higher-priority Wi-Fi.
+            NetworkCandidate("eth1", wifiIp, isUp = true, isLoopback = false),
+        )
+
+        val endpoints = LocalNetworkAddress.selectAllLanEndpoints(candidates, port = 8080)
+        assertEquals(5, endpoints.size)
+
+        assertEquals(LocalNetworkAddress.InterfaceKind.WIFI, endpoints[0].kind)
+        assertEquals("Wi-Fi: http://${expectedIpv4(192, 168, 1, 50)}:8080/v1", endpoints[0].labeledUrl)
+
+        assertEquals(LocalNetworkAddress.InterfaceKind.USB_TETHER, endpoints[1].kind)
+        assertEquals("USB: http://${expectedIpv4(192, 168, 42, 129)}:8080/v1", endpoints[1].labeledUrl)
+
+        assertEquals(LocalNetworkAddress.InterfaceKind.TAILSCALE, endpoints[2].kind)
+        assertEquals("Tailscale: http://${expectedIpv4(100, 88, 12, 34)}:8080/v1", endpoints[2].labeledUrl)
+
+        assertEquals(LocalNetworkAddress.InterfaceKind.VPN, endpoints[3].kind)
+        assertEquals("VPN: http://${expectedIpv4(10, 200, 0, 2)}:8080/v1", endpoints[3].labeledUrl)
+
+        assertEquals(LocalNetworkAddress.InterfaceKind.ETHERNET, endpoints[4].kind)
+        assertEquals("Ethernet: http://${expectedIpv4(192, 168, 5, 10)}:8080/v1", endpoints[4].labeledUrl)
+
+        // Primary helper returns the top-ranked Wi-Fi host.
+        assertEquals(expectedIpv4(192, 168, 1, 50), LocalNetworkAddress.selectBestLanIpv4(candidates))
+    }
+
+    @Test
+    fun prioritizesUsbTetheringAndTailscaleWhenWifiIsAbsent() {
+        val usbIp = ipv4(192, 168, 42, 10)
+        val tailscaleIp = ipv4(100, 101, 202, 5)
+        val ethIp = ipv4(192, 168, 3, 20)
+
+        assertEquals(
+            expectedIpv4(192, 168, 42, 10),
+            LocalNetworkAddress.selectBestLanIpv4(
+                listOf(
+                    NetworkCandidate("eth0", ethIp, isUp = true, isLoopback = false),
+                    NetworkCandidate("tailscale0", tailscaleIp, isUp = true, isLoopback = false, isPointToPoint = true),
+                    NetworkCandidate("ncm0", usbIp, isUp = true, isLoopback = false),
+                )
+            )
+        )
+        assertEquals(
+            expectedIpv4(100, 101, 202, 5),
+            LocalNetworkAddress.selectBestLanIpv4(
+                listOf(
+                    NetworkCandidate("eth0", ethIp, isUp = true, isLoopback = false),
+                    NetworkCandidate("tailscale0", tailscaleIp, isUp = true, isLoopback = false, isPointToPoint = true),
                 )
             )
         )

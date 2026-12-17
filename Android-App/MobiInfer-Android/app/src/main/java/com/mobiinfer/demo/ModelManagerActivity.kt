@@ -3,11 +3,13 @@ package com.mobiinfer.demo
 import android.app.ActivityManager
 import android.content.ActivityNotFoundException
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Intent
 import android.graphics.Typeface
 import android.os.Build
 import android.os.Bundle
+import android.os.PersistableBundle
 import android.util.Log
 import android.view.View
 import android.view.WindowManager
@@ -77,7 +79,7 @@ class ModelManagerActivity : AppCompatActivity() {
     private var refreshStatesJob: Job? = null
     private var localApiPort = 0
     private var localApiBindHost = LlamaEngine.LOCAL_API_BIND_LOOPBACK
-    private var localApiLanIp: String? = null
+    private var localApiLanEndpoints: List<LocalNetworkAddress.LanEndpoint> = emptyList()
     private var localApiBusy = false
     private var updatingLocalApiLanSwitch = false
     private var updatingLocalApiThinkingSwitch = false
@@ -85,6 +87,7 @@ class ModelManagerActivity : AppCompatActivity() {
     private var benchmarkDialog: AlertDialog? = null
     private var logViewerDialog: AlertDialog? = null
     private var orphanedStorageDialog: AlertDialog? = null
+    private var localApiConfigDialog: AlertDialog? = null
     private var latestOrphanedDirs: List<ModelStorage.OrphanedModelDir> = emptyList()
     private var orphanedCleanupInProgress = false
 
@@ -213,12 +216,22 @@ class ModelManagerActivity : AppCompatActivity() {
             details.isVisible = !details.isVisible
         }
         findViewById<View>(R.id.local_api_copy_address).setOnClickListener {
-            val address = primaryLocalApiAddress(localApiPort, localApiBindHost, localApiLanIp)
+            val address = primaryLocalApiAddress(
+                localApiPort,
+                localApiBindHost,
+                localApiLanEndpoints.firstOrNull()?.host,
+            )
             if (address.isNotEmpty()) {
-                getSystemService(ClipboardManager::class.java)
-                    ?.setPrimaryClip(ClipData.newPlainText("Base URL", address))
-                Toast.makeText(this, R.string.local_api_address_copied, Toast.LENGTH_SHORT).show()
+                val copied = copyLocalApiTextToClipboard(label = "Base URL", content = address, sensitive = false)
+                Toast.makeText(
+                    this,
+                    if (copied) R.string.local_api_address_copied else R.string.local_api_config_copy_failed,
+                    Toast.LENGTH_SHORT
+                ).show()
             }
+        }
+        findViewById<View>(R.id.local_api_copy_config).setOnClickListener {
+            showLocalApiConfigCopyDialog()
         }
         findViewById<View>(R.id.local_api_action).setOnClickListener { toggleLocalApi() }
         findViewById<View>(R.id.local_api_view_logs).setOnClickListener { showRuntimeLogViewerDialog() }
@@ -234,17 +247,23 @@ class ModelManagerActivity : AppCompatActivity() {
                     port to host
                 }.collect { (port, host) ->
                     if (!localApiBusy) {
-                        val lanIp = if (port > 0 && host == LlamaEngine.LOCAL_API_BIND_LAN) {
-                            withContext(Dispatchers.IO) { LocalNetworkAddress.findLanIpv4Address() }
-                        } else {
-                            null
-                        }
-                        if (!localApiBusy) renderLocalApi(port, bindHost = host, lanIp = lanIp)
+                        val lanEndpoints = discoverLanEndpointsIfNeeded(port, host)
+                        if (!localApiBusy) renderLocalApi(port, bindHost = host, lanEndpoints = lanEndpoints)
                     }
                 }
             }
         }
     }
+
+    private suspend fun discoverLanEndpointsIfNeeded(
+        port: Int,
+        bindHost: String,
+    ): List<LocalNetworkAddress.LanEndpoint> =
+        if (port > 0 && bindHost == LlamaEngine.LOCAL_API_BIND_LAN) {
+            withContext(Dispatchers.IO) { LocalNetworkAddress.findAllLanEndpoints(port) }
+        } else {
+            emptyList()
+        }
 
     private fun primaryLocalApiAddress(port: Int, bindHost: String, lanIp: String?): String {
         if (port <= 0) return ""
@@ -255,17 +274,124 @@ class ModelManagerActivity : AppCompatActivity() {
         }
     }
 
+    private fun showLocalApiConfigCopyDialog() {
+        if (isDestroyed || isFinishing || localApiPort <= 0) return
+        val baseUrl = primaryLocalApiAddress(
+            localApiPort,
+            localApiBindHost,
+            localApiLanEndpoints.firstOrNull()?.host,
+        )
+        if (baseUrl.isEmpty()) return
+
+        val presets = listOf(
+            LocalApiSnippetBuilder.ClientPreset.OPENCODE to getString(R.string.local_api_preset_opencode),
+            LocalApiSnippetBuilder.ClientPreset.OPENAI_COMPATIBLE to getString(R.string.local_api_preset_openai_compat),
+            LocalApiSnippetBuilder.ClientPreset.CURL to getString(R.string.local_api_preset_curl),
+        )
+
+        localApiConfigDialog?.dismiss()
+        localApiConfigDialog = AlertDialog.Builder(this)
+            .setTitle(R.string.local_api_copy_config_title)
+            .setItems(presets.map { it.second }.toTypedArray()) { dialog, which ->
+                dialog.dismiss()
+                val (preset, label) = presets[which]
+                if (engine.hasActiveLocalApiKey()) {
+                    showLocalApiKeyIncludeDialog(preset, label, baseUrl)
+                } else {
+                    copyLocalApiSnippet(preset, label, baseUrl, includeRealApiKey = false)
+                }
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    private fun showLocalApiKeyIncludeDialog(
+        preset: LocalApiSnippetBuilder.ClientPreset,
+        presetLabel: String,
+        baseUrl: String,
+    ) {
+        if (isDestroyed || isFinishing) return
+        localApiConfigDialog?.dismiss()
+        localApiConfigDialog = AlertDialog.Builder(this)
+            .setTitle(R.string.local_api_copy_key_confirm_title)
+            .setMessage(R.string.local_api_copy_key_confirm_message)
+            .setPositiveButton(R.string.local_api_copy_with_placeholder) { _, _ ->
+                copyLocalApiSnippet(preset, presetLabel, baseUrl, includeRealApiKey = false)
+            }
+            .setNeutralButton(R.string.local_api_copy_with_real_key) { _, _ ->
+                copyLocalApiSnippet(preset, presetLabel, baseUrl, includeRealApiKey = true)
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    private fun copyLocalApiSnippet(
+        preset: LocalApiSnippetBuilder.ClientPreset,
+        presetLabel: String,
+        baseUrl: String,
+        includeRealApiKey: Boolean,
+    ) {
+        if (isDestroyed || isFinishing) return
+        val model = LlamaEngine.getSelectedModel(this)
+        val modelId = LlamaEngine.loadedModelId ?: model.id
+        val authEnabled = engine.hasActiveLocalApiKey()
+        val apiKey = if (includeRealApiKey && authEnabled) engine.activeLocalApiKey() else null
+        val spec = LocalApiSnippetBuilder.ConfigSpec(
+            baseUrl = baseUrl,
+            modelId = modelId,
+            modelDisplayName = model.displayName,
+            supportsThinking = model.supportsThinking && LlamaEngine.getEnableThinking(this),
+            contextLimit = LlamaEngine.getContextSize(applicationContext),
+            authEnabled = authEnabled,
+            apiKey = apiKey,
+            includeRealApiKey = includeRealApiKey,
+        )
+        val snippet = LocalApiSnippetBuilder.buildSnippet(preset, spec)
+        val copied = copyLocalApiTextToClipboard(
+            label = "MobiInfer $presetLabel",
+            content = snippet,
+            sensitive = includeRealApiKey && authEnabled,
+        )
+        Toast.makeText(
+            this,
+            if (copied) getString(R.string.local_api_config_copied, presetLabel)
+            else getString(R.string.local_api_config_copy_failed),
+            Toast.LENGTH_SHORT,
+        ).show()
+    }
+
+    private fun copyLocalApiTextToClipboard(
+        label: String,
+        content: String,
+        sensitive: Boolean,
+    ): Boolean {
+        val clipboard = getSystemService(ClipboardManager::class.java) ?: return false
+        val (safeText, _) = ConversationMarkdownExporter.clampForBinderClipboard(
+            markdown = content,
+            truncatedNotice = getString(R.string.export_chat_truncated_notice),
+        )
+        return try {
+            val clip = ClipData.newPlainText(label, safeText)
+            if (sensitive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                clip.description.extras = PersistableBundle().apply {
+                    putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                }
+            }
+            clipboard.setPrimaryClip(clip)
+            true
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "Clipboard copy failed for Local API snippet", e)
+            false
+        }
+    }
+
     private fun refreshLocalApi() {
         if (localApiBusy) return
         lifecycleScope.launch {
             val port = engine.localApiPort()
             val bindHost = engine.localApiBindHostFlow.value
-            val lanIp = if (port > 0 && bindHost == LlamaEngine.LOCAL_API_BIND_LAN) {
-                withContext(Dispatchers.IO) { LocalNetworkAddress.findLanIpv4Address() }
-            } else {
-                null
-            }
-            if (!localApiBusy) renderLocalApi(port, bindHost = bindHost, lanIp = lanIp)
+            val lanEndpoints = discoverLanEndpointsIfNeeded(port, bindHost)
+            if (!localApiBusy) renderLocalApi(port, bindHost = bindHost, lanEndpoints = lanEndpoints)
         }
     }
 
@@ -273,7 +399,7 @@ class ModelManagerActivity : AppCompatActivity() {
         if (localApiBusy) return
         LlamaEngine.setLocalApiLanEnabled(this, enabled)
         if (localApiPort <= 0) {
-            renderLocalApi(0, bindHost = LlamaEngine.localApiBindHost(enabled), lanIp = null)
+            renderLocalApi(0, bindHost = LlamaEngine.localApiBindHost(enabled), lanEndpoints = emptyList())
             return
         }
         localApiBusy = true
@@ -284,16 +410,14 @@ class ModelManagerActivity : AppCompatActivity() {
         lifecycleScope.launch {
             var port = 0
             var bindHost = LlamaEngine.localApiBindHost(enabled)
-            var lanIp: String? = null
+            var lanEndpoints: List<LocalNetworkAddress.LanEndpoint> = emptyList()
             var message: String? = null
             try {
-                renderLocalApi(0, starting = true, bindHost = bindHost, lanIp = null)
+                renderLocalApi(0, starting = true, bindHost = bindHost, lanEndpoints = emptyList())
                 port = engine.restartLocalApiForLanChange(enabled)
                 bindHost = engine.localApiBindHostFlow.value
                 if (port > 0) {
-                    if (bindHost == LlamaEngine.LOCAL_API_BIND_LAN) {
-                        lanIp = withContext(Dispatchers.IO) { LocalNetworkAddress.findLanIpv4Address() }
-                    }
+                    lanEndpoints = discoverLanEndpointsIfNeeded(port, bindHost)
                 } else {
                     message = getString(R.string.local_api_start_failed, previousPort)
                     if (port < 0) port = 0
@@ -307,7 +431,7 @@ class ModelManagerActivity : AppCompatActivity() {
             } finally {
                 localApiBusy = false
                 if (!isDestroyed && !isFinishing) {
-                    renderLocalApi(port, message, bindHost = bindHost, lanIp = lanIp)
+                    renderLocalApi(port, message, bindHost = bindHost, lanEndpoints = lanEndpoints)
                     if (port == 0) {
                         refreshKvSnapshotStats()
                     }
@@ -321,11 +445,12 @@ class ModelManagerActivity : AppCompatActivity() {
         message: String? = null,
         starting: Boolean = false,
         bindHost: String = localApiBindHost,
-        lanIp: String? = localApiLanIp,
+        lanEndpoints: List<LocalNetworkAddress.LanEndpoint> = localApiLanEndpoints,
     ) {
         localApiPort = port
         localApiBindHost = bindHost
-        localApiLanIp = lanIp
+        localApiLanEndpoints = lanEndpoints
+        val lanIp = lanEndpoints.firstOrNull()?.host
         val running = port > 0
         val lanBound = running && bindHost == LlamaEngine.LOCAL_API_BIND_LAN
         val model = LlamaEngine.getSelectedModel(this)
@@ -385,8 +510,11 @@ class ModelManagerActivity : AppCompatActivity() {
         findViewById<TextView>(R.id.local_api_address).apply {
             text = when {
                 !running -> ""
-                lanBound && !lanIp.isNullOrBlank() ->
-                    "${LocalNetworkAddress.formatLanEndpoint(lanIp, port)}\n${LocalNetworkAddress.formatLoopbackEndpoint(port)}"
+                lanBound && lanEndpoints.isNotEmpty() -> {
+                    val lines = lanEndpoints.map { it.labeledUrl } +
+                        "${getString(R.string.local_api_loopback_label)}: ${LocalNetworkAddress.formatLoopbackEndpoint(port)}"
+                    lines.joinToString("\n")
+                }
                 else -> LocalNetworkAddress.formatLoopbackEndpoint(port)
             }
             isVisible = running
@@ -406,6 +534,7 @@ class ModelManagerActivity : AppCompatActivity() {
         findViewById<View>(R.id.local_api_key_container).isVisible = !running
         findViewById<View>(R.id.local_api_connect_computer).isVisible = running
         findViewById<View>(R.id.local_api_copy_address).isVisible = running
+        findViewById<View>(R.id.local_api_copy_config).isVisible = running
         findViewById<MaterialButton>(R.id.local_api_action).apply {
             setText(if (running) R.string.local_api_stop else R.string.local_api_start)
             isEnabled = !localApiBusy
@@ -426,7 +555,7 @@ class ModelManagerActivity : AppCompatActivity() {
         lifecycleScope.launch {
             var port = localApiPort
             var bindHost = localApiBindHost
-            var lanIp: String? = localApiLanIp
+            var lanEndpoints = localApiLanEndpoints
             var message: String? = null
             var requestedPort = LlamaEngine.getLocalApiPort(this@ModelManagerActivity)
             try {
@@ -435,7 +564,7 @@ class ModelManagerActivity : AppCompatActivity() {
                     engine.stopLocalApi()
                     port = 0
                     bindHost = LlamaEngine.LOCAL_API_BIND_LOOPBACK
-                    lanIp = null
+                    lanEndpoints = emptyList()
                     return@launch
                 }
                 val parsedPort = LlamaEngine.parseValidLocalApiPort(portInput)
@@ -459,17 +588,13 @@ class ModelManagerActivity : AppCompatActivity() {
                 }
                 val lanEnabled = LlamaEngine.isLocalApiLanEnabled(this@ModelManagerActivity)
                 bindHost = LlamaEngine.localApiBindHost(lanEnabled)
-                renderLocalApi(0, starting = true, bindHost = bindHost, lanIp = null)
+                renderLocalApi(0, starting = true, bindHost = bindHost, lanEndpoints = emptyList())
                 message = getString(R.string.local_api_load_failed)
                 engine.prepareLocalApiModel(model)
                 message = getString(R.string.local_api_start_failed, requestedPort)
                 port = engine.startLocalApi(requestedPort, key, lanEnabled = lanEnabled)
                 bindHost = engine.localApiBindHostFlow.value
-                lanIp = if (port > 0 && bindHost == LlamaEngine.LOCAL_API_BIND_LAN) {
-                    withContext(Dispatchers.IO) { LocalNetworkAddress.findLanIpv4Address() }
-                } else {
-                    null
-                }
+                lanEndpoints = discoverLanEndpointsIfNeeded(port, bindHost)
                 message = when {
                     port > 0 -> null
                     port == LlamaEngine.LOCAL_API_ERR_INVALID_PORT -> getString(R.string.local_api_invalid_port)
@@ -486,7 +611,7 @@ class ModelManagerActivity : AppCompatActivity() {
             } finally {
                 localApiBusy = false
                 if (!isDestroyed && !isFinishing) {
-                    renderLocalApi(port, message, bindHost = bindHost, lanIp = lanIp)
+                    renderLocalApi(port, message, bindHost = bindHost, lanEndpoints = lanEndpoints)
                     if (port == 0) {
                         refreshKvSnapshotStats()
                     }
@@ -2206,6 +2331,8 @@ class ModelManagerActivity : AppCompatActivity() {
         logViewerDialog = null
         orphanedStorageDialog?.dismiss()
         orphanedStorageDialog = null
+        localApiConfigDialog?.dismiss()
+        localApiConfigDialog = null
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         super.onDestroy()
     }

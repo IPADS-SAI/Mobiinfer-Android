@@ -4,6 +4,10 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- WifiLock (low-latency / high-perf) and best-effort mDNS advertisement
+         when the user enables LAN access on the Local API server. -->
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
 
     <!-- Required for ModelDownloadService to keep the model download alive
          when the user puts the app in the background or locks the screen.
@@ -123,6 +127,11 @@
 
         <service
             android:name=".ModelDownloadService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
+        <service
+            android:name=".LocalApiForegroundService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 

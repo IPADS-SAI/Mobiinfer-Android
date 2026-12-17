@@ -1605,6 +1605,10 @@ class LlamaEngine private constructor(
     @Volatile
     private var activeLocalApiKey: String = ""
 
+    fun hasActiveLocalApiKey(): Boolean = activeLocalApiKey.isNotEmpty()
+
+    fun activeLocalApiKey(): String = activeLocalApiKey
+
     @Volatile
     var appliedSystemPrompt: String? = null
         private set
@@ -2553,6 +2557,7 @@ class LlamaEngine private constructor(
                 activeLocalApiKey = trimmedKey
                 _localApiBindHost.value = bindHost
                 _localApiPort.value = boundPort
+                syncLocalApiService(boundPort, bindHost)
                 RuntimeLogBuffer.log(
                     "local-api",
                     "Listening on http://$bindHost:$boundPort/v1 (lan=$lanEnabled, auth=${trimmedKey.isNotEmpty()})"
@@ -2561,6 +2566,7 @@ class LlamaEngine private constructor(
                 activeLocalApiKey = ""
                 _localApiBindHost.value = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
                 _localApiPort.value = 0
+                LocalApiForegroundService.stop(context)
                 RuntimeLogBuffer.log("local-api", "Start failed on $bindHost:$port (code=$boundPort)")
             }
             boundPort
@@ -2574,6 +2580,7 @@ class LlamaEngine private constructor(
                 activeLocalApiKey = ""
                 _localApiBindHost.value = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
                 _localApiPort.value = 0
+                LocalApiForegroundService.stop(context)
                 return@withContext 0
             }
             val bindHost = localApiBindHost(lanEnabled)
@@ -2581,6 +2588,7 @@ class LlamaEngine private constructor(
             if (boundPort > 0) {
                 _localApiBindHost.value = bindHost
                 _localApiPort.value = boundPort
+                syncLocalApiService(boundPort, bindHost)
                 RuntimeLogBuffer.log(
                     "local-api",
                     "Rebound on http://$bindHost:$boundPort/v1 (lan=$lanEnabled, auth=${activeLocalApiKey.isNotEmpty()})"
@@ -2589,10 +2597,36 @@ class LlamaEngine private constructor(
                 activeLocalApiKey = ""
                 _localApiBindHost.value = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
                 _localApiPort.value = 0
+                LocalApiForegroundService.stop(context)
                 RuntimeLogBuffer.log("local-api", "Rebind failed on $bindHost:$currentPort (code=$boundPort)")
             }
             boundPort
         }
+
+    private fun syncLocalApiService(port: Int, bindHost: String) {
+        if (port <= 0) {
+            LocalApiForegroundService.stop(context)
+            return
+        }
+        val lanEnabled = bindHost == ModelPrefsStore.LOCAL_API_BIND_LAN
+        val endpoint = if (lanEnabled) {
+            LocalNetworkAddress.findLanIpv4Address()
+                ?.let { LocalNetworkAddress.formatLanEndpoint(it, port) }
+                ?: LocalNetworkAddress.formatLoopbackEndpoint(port)
+        } else {
+            LocalNetworkAddress.formatLoopbackEndpoint(port)
+        }
+        val model = getSelectedModel(context)
+        val modelId = loadedModelId ?: model.id
+        LocalApiForegroundService.start(
+            context = context,
+            port = port,
+            endpoint = endpoint,
+            modelId = modelId,
+            modelName = model.displayName,
+            lanEnabled = lanEnabled,
+        )
+    }
 
     suspend fun localApiPort(): Int = withContext(llamaDispatcher) {
         val port = if (!nativeLoaded || _nativeCallTimedOut) 0 else localApiPortNative()
@@ -2630,6 +2664,7 @@ class LlamaEngine private constructor(
         activeLocalApiKey = ""
         _localApiBindHost.value = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
         _localApiPort.value = 0
+        LocalApiForegroundService.stop(context)
         if (wasRunning) {
             RuntimeLogBuffer.log("local-api", "Stopped")
         }
@@ -2670,6 +2705,7 @@ class LlamaEngine private constructor(
             activeLocalApiKey = ""
             _localApiBindHost.value = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
             _localApiPort.value = 0
+            LocalApiForegroundService.stop(context)
             unload()
             loadedModelId = null
             loadedBackend = null
@@ -2692,6 +2728,7 @@ class LlamaEngine private constructor(
         activeLocalApiKey = ""
         _localApiBindHost.value = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
         _localApiPort.value = 0
+        LocalApiForegroundService.stop(context)
         _cancelGeneration = false
         _state.value = when {
             _nativeCallTimedOut -> LlamaState.Error(RuntimeException(
@@ -2719,7 +2756,10 @@ class LlamaEngine private constructor(
                     _mmprojLoaded = false
                     _state.value = LlamaState.UnloadingModel
                     stopLocalApiNative()
+                    activeLocalApiKey = ""
+                    _localApiBindHost.value = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
                     _localApiPort.value = 0
+                    LocalApiForegroundService.stop(context)
                     unload()
                     loadedModelId = null
                     loadedBackend = null
@@ -2735,7 +2775,10 @@ class LlamaEngine private constructor(
                     appliedSystemPrompt = null
                     if (nativeLoaded) {
                         stopLocalApiNative()
+                        activeLocalApiKey = ""
+                        _localApiBindHost.value = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
                         _localApiPort.value = 0
+                        LocalApiForegroundService.stop(context)
                         unload()
                         _state.value = LlamaState.Initialized
                     }
@@ -2754,6 +2797,7 @@ class LlamaEngine private constructor(
         _cancelGeneration = true
         loadedModelId = null
         synchronized(Companion) {
+            LocalApiForegroundService.stop(context)
             if (_nativeCallTimedOut) {
                 Log.w(TAG, "Skipping native destroy after timeout; restart the app")
                 pressureController.shutdown()
