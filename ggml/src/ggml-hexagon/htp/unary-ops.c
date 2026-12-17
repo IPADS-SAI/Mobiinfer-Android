@@ -2927,9 +2927,194 @@ static int op_unary_gdn_gate_prep(struct htp_ops_context * octx) {
     return HTP_STATUS_OK;
 }
 
+struct htp_norm_affine_ctx {
+    dma_addr_t      src_data;
+    dma_addr_t      dst_data;
+    const uint8_t * vtcm_weight;
+    const uint8_t * vtcm_bias;
+    uint8_t       * vtcm_work;
+    size_t          src_stride;
+    size_t          row_bytes;
+    size_t          row_aligned;
+    size_t          slot_bytes;
+    size_t          hvx_stride;
+    uint32_t        ne0;
+    uint32_t        nrows;
+    uint32_t        block_rows;
+    float           epsilon;
+};
+
+static void norm_affine_thread(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+    const struct htp_norm_affine_ctx * c = (const struct htp_norm_affine_ctx *) data;
+
+    const uint32_t rows_per_hvx = (c->nrows + nth - 1u) / nth;
+    const uint32_t r0 = ith * rows_per_hvx;
+    const uint32_t r1 = MIN(r0 + rows_per_hvx, c->nrows);
+    if (r0 >= r1) {
+        return;
+    }
+
+    const uint32_t B          = c->block_rows;
+    const uint32_t my_rows    = r1 - r0;
+    const uint32_t n_steps    = (my_rows + B - 1u) / B;
+    const size_t   row_bytes  = c->row_bytes;
+    const size_t   row_al     = c->row_aligned;
+    const size_t   slot_bytes = c->slot_bytes;
+
+    uint8_t * base     = c->vtcm_work + (size_t) ith * c->hvx_stride;
+    uint8_t * v_src[2] = { base + 0u * slot_bytes, base + 1u * slot_bytes };
+    uint8_t * v_dst[2] = { base + 2u * slot_bytes, base + 3u * slot_bytes };
+
+    dma_queue * dma_q = th->dma_q;
+    struct htp_thread_trace * tr = th->trace;
+
+    for (uint32_t s = 0; s < n_steps && s < 2u; ++s) {
+        const uint32_t row = r0 + s * B;
+        const uint32_t cb  = MIN(B, r1 - row);
+        dma_queue_push(dma_q, dma_make_data(c->dst_data, v_dst[s]), row_bytes, row_al, row_bytes, 0);
+        dma_queue_push(dma_q, dma_make_data(v_src[s], c->src_data + (uint64_t) row * c->src_stride),
+                       row_al, c->src_stride, row_bytes, cb);
+    }
+
+    for (uint32_t step = 0; step < n_steps; ++step) {
+        const uint32_t s   = step & 1u;
+        const uint32_t row = r0 + step * B;
+        const uint32_t cb  = MIN(B, r1 - row);
+
+        dma_queue_pop(dma_q);
+        dma_queue_pop(dma_q);
+
+        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) row);
+        if (c->vtcm_bias) {
+            hvx_fast_norm_mul_add_f32_rows(
+                v_src[s], c->vtcm_weight, c->vtcm_bias, v_dst[s],
+                cb, row_al, row_al, (int) c->ne0, c->epsilon);
+        } else {
+            hvx_fast_norm_mul_f32_rows(
+                v_src[s], c->vtcm_weight, v_dst[s],
+                cb, row_al, row_al, (int) c->ne0, c->epsilon);
+        }
+        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) row);
+
+        dma_queue_push(dma_q, dma_make_data(c->dst_data + (uint64_t) row * row_bytes, v_dst[s]),
+                       row_bytes, row_al, row_bytes, cb);
+
+        if (step + 2u < n_steps) {
+            const uint32_t nrow = r0 + (step + 2u) * B;
+            const uint32_t ncb  = MIN(B, r1 - nrow);
+            dma_queue_push(dma_q, dma_make_data(v_src[s], c->src_data + (uint64_t) nrow * c->src_stride),
+                           row_al, c->src_stride, row_bytes, ncb);
+        }
+    }
+
+    dma_queue_flush(dma_q);
+}
+
+static int op_unary_norm_affine(struct htp_ops_context * octx) {
+    if (octx->ctx->mdev.count > 1) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+
+    const int32_t variant = octx->op_params[15];
+    if (variant != HTP_NORM_VARIANT_MUL && variant != HTP_NORM_VARIANT_MUL_ADD) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+
+    const bool has_bias = (variant == HTP_NORM_VARIANT_MUL_ADD);
+
+    const struct htp_tensor * src0   = octx->src[0];
+    const struct htp_tensor * weight = octx->src[1];
+    const struct htp_tensor * bias   = has_bias ? octx->src[2] : NULL;
+    const struct htp_tensor * dst    = octx->dst;
+
+    if (!src0 || !weight || !dst || (has_bias && !bias)) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+    if (src0->type != HTP_TYPE_F32 || weight->type != HTP_TYPE_F32 || dst->type != HTP_TYPE_F32 ||
+        (has_bias && bias->type != HTP_TYPE_F32)) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+
+    const uint32_t ne0 = src0->ne[0];
+    if (ne0 == 0) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+    if (weight->ne[0] != ne0 || weight->ne[1] != 1 || weight->ne[2] != 1 || weight->ne[3] != 1 ||
+        !htp_tensor_is_contiguous(weight, (uint32_t) sizeof(float))) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+    if (has_bias &&
+        (bias->ne[0] != ne0 || bias->ne[1] != 1 || bias->ne[2] != 1 || bias->ne[3] != 1 ||
+         !htp_tensor_is_contiguous(bias, (uint32_t) sizeof(float)))) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+    if (dst->ne[0] != src0->ne[0] || dst->ne[1] != src0->ne[1] ||
+        dst->ne[2] != src0->ne[2] || dst->ne[3] != src0->ne[3] ||
+        !htp_tensor_is_contiguous(dst, (uint32_t) sizeof(float))) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+
+    uint32_t nrows = 0;
+    size_t   src_stride = 0;
+    if (!htp_unary_gdn_extract_row_stride_f32(
+            src0->ne[0], src0->ne[1], src0->ne[2], src0->ne[3],
+            src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3],
+            &nrows, &src_stride)) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+
+    const struct htp_unary_kernel_params * kparams = (const struct htp_unary_kernel_params *) octx->kernel_params;
+    const uint32_t max_hvx = (kparams && kparams->n_hvx > 0 && kparams->n_hvx <= octx->ctx->n_hvx)
+        ? kparams->n_hvx : octx->ctx->n_hvx;
+
+    struct htp_unary_gdn_layout L;
+    if (!htp_unary_gdn_solve_layout(&L, ne0, nrows, has_bias, /*has_beta=*/false, max_hvx, octx->ctx->vtcm_size)) {
+        return HTP_STATUS_VTCM_TOO_SMALL;
+    }
+    if (!htp_ops_context_set_n_hvx(octx, L.n_hvx)) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+
+    float epsilon = 0.0f;
+    memcpy(&epsilon, &octx->op_params[0], sizeof(float));
+
+    uint8_t * vtcm_root   = (uint8_t *) octx->ctx->vtcm_base;
+    uint8_t * vtcm_weight = vtcm_root;
+    uint8_t * vtcm_bias   = has_bias ? (vtcm_root + L.row_aligned) : NULL;
+
+    dma_queue * dma0 = octx->ctx->dma[0];
+    dma_queue_push(dma0, dma_make_data(vtcm_weight, weight->data), L.row_aligned, L.row_bytes, L.row_bytes, 1);
+    if (has_bias) {
+        dma_queue_push(dma0, dma_make_data(vtcm_bias, bias->data), L.row_aligned, L.row_bytes, L.row_bytes, 1);
+    }
+    dma_queue_flush(dma0);
+
+    struct htp_norm_affine_ctx ctx;
+    ctx.src_data    = src0->data;
+    ctx.dst_data    = dst->data;
+    ctx.vtcm_weight = vtcm_weight;
+    ctx.vtcm_bias   = vtcm_bias;
+    ctx.vtcm_work   = vtcm_root + L.hdr_bytes;
+    ctx.src_stride  = src_stride;
+    ctx.row_bytes   = L.row_bytes;
+    ctx.row_aligned = L.row_aligned;
+    ctx.slot_bytes  = L.slot_bytes;
+    ctx.hvx_stride  = L.hvx_stride;
+    ctx.ne0         = ne0;
+    ctx.nrows       = nrows;
+    ctx.block_rows  = L.block_rows;
+    ctx.epsilon     = epsilon;
+
+    work_queue_run(octx->ctx->hvx_queue, norm_affine_thread, &ctx, L.n_hvx);
+    return HTP_STATUS_OK;
+}
+
 int op_unary(struct htp_ops_context * octx) {
     if (octx->op == HTP_OP_UNARY_SOFTPLUS && octx->op_params[15] != HTP_UNARY_VARIANT_NONE) {
         return op_unary_gdn_gate_prep(octx);
+    }
+    if (octx->op == HTP_OP_NORM && octx->op_params[15] != HTP_NORM_VARIANT_NONE) {
+        return op_unary_norm_affine(octx);
     }
 
     switch (octx->src[0]->type) {

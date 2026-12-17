@@ -270,6 +270,7 @@ TARGETS = [
     ("hvx_div_f16_uuu", 0, 0x400),
     ("htp_hvx_fast_softmax_f32", 0, 0x400),
     ("mrope_cache_init", 1, 0x400),
+    ("mrope_cache_init_ex", 1, 0x400),
     ("rope_cache_init", 0, 0x400),
     ("rope_cache_hvx_32", 0, 0x400),
     ("sum_rows_ne4_block_hvx", 0, 0x400),

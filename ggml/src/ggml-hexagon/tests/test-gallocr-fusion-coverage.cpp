@@ -1537,6 +1537,250 @@ int main(int argc, char ** argv) {
     std::printf("\nSafety edge cases:\n");
     failures += test_safety_edge_cases();
 
+    // ViT affine LayerNorm & broadcast-bias MUL_MAT_ADD fusion contracts
+    std::printf("\nViT fusion contracts (NORM+MUL[+ADD] & MUL_MAT_ADD):\n");
+    {
+        auto check_vit = [&](bool cond, const char * msg) {
+            if (!cond) {
+                std::printf("  FAIL vit-fusion: %s\n", msg);
+                failures++;
+            } else {
+                std::printf("  ok   vit-fusion: %s\n", msg);
+            }
+        };
+
+        auto run_fuse_graph = [](ggml_cgraph * gf, const ggml_hexagon_session & sess, std::vector<htp_opnode> & out_ops) {
+            out_ops.clear();
+            ggml_gallocr_t galloc = ggml_gallocr_new(&g_mock_buft_htp);
+            GGML_ASSERT(ggml_gallocr_reserve(galloc, gf));
+            GGML_ASSERT(ggml_gallocr_alloc_graph(galloc, gf));
+            htp_fusion_tag_graph(gf);
+
+            for (int i = 0; i < gf->n_nodes; ++i) {
+                ggml_tensor * n = gf->nodes[i];
+                if (ggml_is_empty(n) || ggml_op_is_empty(n->op)) {
+                    continue;
+                }
+                const htp_op_code opcode = htp_op_remap(n);
+                if (opcode == HTP_OP_INVALID) {
+                    continue;
+                }
+                htp_opnode op(opcode, n);
+                if (!htp_kparams_solve(&sess, op)) {
+                    continue;
+                }
+                if (!out_ops.empty() && htp_fusion_try_fuse(&sess, out_ops.back(), op)) {
+                    continue;
+                }
+                out_ops.push_back(std::move(op));
+            }
+            ggml_gallocr_free(galloc);
+        };
+
+        ggml_hexagon_session sess;
+        sess.vtcm_size = 8u * 1024u * 1024u;
+        sess.n_hvx     = 8;
+        sess.n_hmx     = 1;
+
+        // 1. Positive: NORM -> MUL(1d F32) -> ADD(1d F32) fuses to 1 op (HTP_NORM_VARIANT_MUL_ADD)
+        {
+            ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1152, 64); ggml_set_input(x);
+            ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1152);     ggml_set_input(w);
+            ggml_tensor * b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1152);     ggml_set_input(b);
+            ggml_tensor * n = ggml_norm(ctx, x, 1e-6f);
+            ggml_tensor * m = ggml_mul(ctx, n, w);
+            ggml_tensor * a = ggml_add(ctx, m, b);
+            ggml_set_output(a);
+            ggml_build_forward_expand(gf, a);
+
+            std::vector<htp_opnode> ops;
+            run_fuse_graph(gf, sess, ops);
+            check_vit(ops.size() == 1 && ops[0].opcode == HTP_OP_NORM && ops[0].params[15] == HTP_NORM_VARIANT_MUL_ADD,
+                      "NORM + MUL(1d) + ADD(1d) fuses to HTP_NORM_VARIANT_MUL_ADD");
+            ggml_free(ctx);
+        }
+
+        // 2. Positive: NORM -> MUL(1d F32) alone fuses to HTP_NORM_VARIANT_MUL
+        {
+            ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1152, 64); ggml_set_input(x);
+            ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1152);     ggml_set_input(w);
+            ggml_tensor * n = ggml_norm(ctx, x, 1e-6f);
+            ggml_tensor * m = ggml_mul(ctx, n, w);
+            ggml_set_output(m);
+            ggml_build_forward_expand(gf, m);
+
+            std::vector<htp_opnode> ops;
+            run_fuse_graph(gf, sess, ops);
+            check_vit(ops.size() == 1 && ops[0].opcode == HTP_OP_NORM && ops[0].params[15] == HTP_NORM_VARIANT_MUL,
+                      "NORM + MUL(1d) fuses to HTP_NORM_VARIANT_MUL");
+            ggml_free(ctx);
+        }
+
+        // 3. Reject intervening TRANSPOSE between NORM and MUL (direct fusion call + graph pass)
+        {
+            ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 64); ggml_set_input(x);
+            ggml_tensor * w  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 64);     ggml_set_input(w);
+            ggml_tensor * n  = ggml_norm(ctx, x, 1e-6f);
+            ggml_tensor * nt = ggml_transpose(ctx, n);
+            ggml_tensor * m  = ggml_mul(ctx, nt, w);
+            ggml_set_output(m);
+            ggml_build_forward_expand(gf, m);
+
+            ggml_gallocr_t galloc = ggml_gallocr_new(&g_mock_buft_htp);
+            GGML_ASSERT(ggml_gallocr_reserve(galloc, gf));
+            GGML_ASSERT(ggml_gallocr_alloc_graph(galloc, gf));
+            htp_fusion_tag_graph(gf);
+
+            htp_opnode op_n(HTP_OP_NORM, n);
+            htp_opnode op_m(HTP_OP_MUL,  m);
+            const bool fused = htp_fusion_try_fuse(&sess, op_n, op_m);
+            check_vit(!fused && op_n.params[15] == HTP_NORM_VARIANT_NONE && op_n.fused.empty(),
+                      "NORM -> TRANSPOSE -> MUL(1d) is REJECTED");
+            ggml_gallocr_free(galloc);
+            ggml_free(ctx);
+        }
+
+        // 4. Reject intervening zero-offset VIEW between NORM and MUL
+        {
+            ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1152, 64); ggml_set_input(x);
+            ggml_tensor * w  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1152);     ggml_set_input(w);
+            ggml_tensor * n  = ggml_norm(ctx, x, 1e-6f);
+            ggml_tensor * nv = ggml_view_2d(ctx, n, 1152, 64, n->nb[1], 0);
+            ggml_tensor * m  = ggml_mul(ctx, nv, w);
+            ggml_set_output(m);
+            ggml_build_forward_expand(gf, m);
+
+            std::vector<htp_opnode> ops;
+            run_fuse_graph(gf, sess, ops);
+            check_vit(ops.size() == 2 && ops[0].params[15] == HTP_NORM_VARIANT_NONE,
+                      "NORM -> VIEW -> MUL(1d) is REJECTED");
+            ggml_free(ctx);
+        }
+
+        // 4b. Reject intervening zero-offset VIEW between NORM_MUL and ADD
+        {
+            ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1152, 64); ggml_set_input(x);
+            ggml_tensor * w  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1152);     ggml_set_input(w);
+            ggml_tensor * b  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1152);     ggml_set_input(b);
+            ggml_tensor * n  = ggml_norm(ctx, x, 1e-6f);
+            ggml_tensor * m  = ggml_mul(ctx, n, w);
+            ggml_tensor * mv = ggml_view_2d(ctx, m, 1152, 64, m->nb[1], 0);
+            ggml_tensor * a  = ggml_add(ctx, mv, b);
+            ggml_set_output(a);
+            ggml_build_forward_expand(gf, a);
+
+            std::vector<htp_opnode> ops;
+            run_fuse_graph(gf, sess, ops);
+            check_vit(ops.size() == 2 && ops[0].opcode == HTP_OP_NORM && ops[0].params[15] == HTP_NORM_VARIANT_MUL,
+                      "NORM -> MUL(1d) -> VIEW -> ADD(1d) rejects ADD fusion");
+            ggml_free(ctx);
+        }
+
+        // 5. Reject multi-use NORM output
+        {
+            ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1152, 64); ggml_set_input(x);
+            ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1152);     ggml_set_input(w);
+            ggml_tensor * n = ggml_norm(ctx, x, 1e-6f);
+            ggml_tensor * m = ggml_mul(ctx, n, w);
+            ggml_tensor * o = ggml_add(ctx, m, n); // second consumer of n
+            ggml_set_output(o);
+            ggml_build_forward_expand(gf, o);
+
+            std::vector<htp_opnode> ops;
+            run_fuse_graph(gf, sess, ops);
+            check_vit(ops.size() >= 2 && ops[0].opcode == HTP_OP_NORM && ops[0].params[15] == HTP_NORM_VARIANT_NONE,
+                      "multi-use NORM output is REJECTED");
+            ggml_free(ctx);
+        }
+
+        // 6. Reject non-1D weight and F16 weight
+        {
+            ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1152, 64); ggml_set_input(x);
+            ggml_tensor * w2 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1152, 64); ggml_set_input(w2);
+            ggml_tensor * n  = ggml_norm(ctx, x, 1e-6f);
+            ggml_tensor * m  = ggml_mul(ctx, n, w2);
+            ggml_set_output(m);
+            ggml_build_forward_expand(gf, m);
+
+            std::vector<htp_opnode> ops;
+            run_fuse_graph(gf, sess, ops);
+            check_vit(ops.size() == 2 && ops[0].params[15] == HTP_NORM_VARIANT_NONE,
+                      "NORM + MUL(2D weight) is REJECTED");
+            ggml_free(ctx);
+        }
+        {
+            ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_tensor * x   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1152, 64); ggml_set_input(x);
+            ggml_tensor * w16 = ggml_new_tensor_1d(ctx, GGML_TYPE_F16, 1152);     ggml_set_input(w16);
+            ggml_tensor * n   = ggml_norm(ctx, x, 1e-6f);
+            ggml_tensor * m   = ggml_mul(ctx, n, w16);
+            ggml_set_output(m);
+            ggml_build_forward_expand(gf, m);
+
+            std::vector<htp_opnode> ops;
+            run_fuse_graph(gf, sess, ops);
+            check_vit(ops.size() >= 1 && ops[0].opcode == HTP_OP_NORM && ops[0].params[15] == HTP_NORM_VARIANT_NONE,
+                      "NORM + MUL(F16 weight) is REJECTED");
+            ggml_free(ctx);
+        }
+
+        // 7. MUL_MAT_ADD: ViT ffn_up 1D [4320,1,1,1] F32 bias accepted; [1,1,1,1] scalar & [144,1,1,1] sub-row rejected;
+        //    2D [4320,3888] residual still obeys strict HMX efficiency guard.
+        {
+            auto test_mm_add = [&](int64_t b_ne0, int64_t b_ne1, bool expect_fused, const char * label) {
+                ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+                ggml_context * ctx = ggml_init(ip);
+                ggml_cgraph * gf = ggml_new_graph(ctx);
+                weight_arena wa;
+                ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 1152, 4320);
+                wa.assign_weight(w, true);
+                ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1152, 3888); ggml_set_input(x);
+                ggml_tensor * b = (b_ne1 == 1)
+                    ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, b_ne0)
+                    : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, b_ne0, b_ne1);
+                ggml_set_input(b);
+                ggml_tensor * mm  = ggml_mul_mat(ctx, w, x);
+                ggml_tensor * out = ggml_add(ctx, mm, b);
+                ggml_set_output(out);
+                ggml_build_forward_expand(gf, out);
+
+                std::vector<htp_opnode> ops;
+                run_fuse_graph(gf, sess, ops);
+                const bool got_fused = (ops.size() == 1 && ops[0].opcode == HTP_OP_MUL_MAT_ADD);
+                check_vit(got_fused == expect_fused, label);
+                ggml_free(ctx);
+            };
+
+            test_mm_add(4320, 1,    true,  "MUL_MAT_ADD accepts 1D [4320,1,1,1] F32 ViT ffn_up bias");
+            test_mm_add(1,    1,    false, "MUL_MAT_ADD rejects [1,1,1,1] scalar broadcast");
+            test_mm_add(144,  1,    false, "MUL_MAT_ADD rejects [144,1,1,1] sub-row broadcast");
+            test_mm_add(4320, 3888, false, "MUL_MAT_ADD rejects 2D [4320,3888] residual when HMX efficiency shrinks");
+        }
+    }
+
     if (failures > 0) {
         std::printf("\nFAILED (%d check(s))\n", failures);
         return 1;
