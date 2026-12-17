@@ -555,6 +555,88 @@ static void test_part_a1_epilogue(bool bench_only) {
 }
 
 // ============================================================================
+// Test 1c: Part A.1c — hmx_hc_pre_epilogue_worker_fn (streaming M>32 epilogue)
+// ============================================================================
+
+static void test_part_a1c_streaming_epilogue(bool bench_only) {
+    printf("\n=== [Part A.1c] hmx_hc_pre_epilogue_worker_fn (M=15, 16; nhvx=6, 8; 4 streams) ===\n");
+    const float scale = 0.25f;
+    static dma_queue ep_dma;
+    static struct htp_thread_trace ep_trace;
+    htp_thread_t th;
+    memset(&th, 0, sizeof(th));
+    th.dma_q = &ep_dma;
+    th.trace = &ep_trace;
+
+    // VTCM layout inside g_vtcm:
+    //   acc   : 32 * 2048 * 4 = 256 KiB
+    //   x_dma : 8 * 2 * 16384 = 256 KiB
+    //   d_dma : 8 * 2 * 16384 = 256 KiB
+    float   * vtcm_acc   = (float *)   (g_vtcm + 0u);
+    uint8_t * vtcm_x_dma = (uint8_t *) (g_vtcm + 512u * 1024u);
+    uint8_t * vtcm_d_dma = (uint8_t *) (g_vtcm + 1024u * 1024u);
+
+    const uint32_t ms[] = { 15u, 16u };
+    for (size_t mi = 0; mi < sizeof(ms) / sizeof(ms[0]); ++mi) {
+        const uint32_t m = ms[mi];
+        const uint32_t n_pairs = (m + 1u) / 2u;
+        const uint32_t nhvx = (mi == 0u) ? 6u : 8u;
+
+        // Reference via single-pass baseline epilogue (identical sigmoid + F32 sum)
+        hmx_hc_pre_sp_epilogue_state_t st_ref = {
+            .vtcm_out = g_sp_out, .vtcm_hc_x = g_hc_x, .vtcm_dst = g_hc_dst_ref, .n_rows = m, .scale = scale,
+        };
+        for (unsigned int ith = 0; ith < nhvx; ++ith) {
+            baseline_hc_pre_sp_epilogue_worker(NULL, nhvx, ith, &st_ref);
+        }
+
+        memset(g_hc_dst_opt, 0, (size_t) m * 2048u * sizeof(float));
+        work_queue_func_t volatile fn_ep = hmx_hc_pre_epilogue_worker_fn;
+
+        uint64_t cyc_th0 = 0;
+        for (uint32_t s = 0; s < 4u; ++s) {
+            hmx_hc_pre_epilogue_state_t st = {
+                .vtcm_out      = g_sp_out + (size_t) s * 64u * HTP_MM_HMX_TILE_N_ELMS,
+                .hc_x_addr     = (dma_addr_t) (uintptr_t) g_hc_x,
+                .dst_addr      = (dma_addr_t) (uintptr_t) g_hc_dst_opt,
+                .vtcm_acc      = vtcm_acc,
+                .vtcm_x_dma    = vtcm_x_dma,
+                .vtcm_d_dma    = vtcm_d_dma,
+                .mr            = 0u,
+                .n_rows        = m,
+                .n_pairs_total = n_pairs,
+                .stream        = s,
+                .scale         = scale,
+            };
+            for (unsigned int ith = 0; ith < nhvx; ++ith) {
+                uint64_t t0 = hexagon_sim_read_pcycles();
+                fn_ep(&th, nhvx, ith, &st);
+                uint64_t t1 = hexagon_sim_read_pcycles();
+                if (ith == 0u) {
+                    cyc_th0 += (t1 - t0);
+                }
+            }
+        }
+
+        double max_abs = 0.0;
+        int nans = 0;
+        for (size_t i = 0; i < (size_t) m * 2048u; ++i) {
+            float v = g_hc_dst_opt[i];
+            if (isnan(v) || isinf(v)) { ++nans; continue; }
+            double e = fabs((double) v - (double) g_hc_dst_ref[i]);
+            if (e > max_abs) max_abs = e;
+        }
+        printf("  M=%2u nhvx=%u (4 streams, th0=%6llu cyc): max_err=%.2e nans=%d%s\n",
+               (unsigned) m, (unsigned) nhvx, (unsigned long long) cyc_th0, max_abs, nans,
+               bench_only ? " [bench]" : "");
+        fflush(stdout);
+        CHECK(nans == 0 && max_abs < 1e-6,
+              "Part A.1c streaming epilogue M=%u nhvx=%u: max_err=%.2e nans=%d",
+              (unsigned) m, (unsigned) nhvx, max_abs, nans);
+    }
+}
+
+// ============================================================================
 // Test 2: Part A.1b — Full hmx_mm_2d_hc_pre_f32 end-to-end (4/8/12 MiB + VTCM pin)
 // ============================================================================
 
@@ -1252,10 +1334,12 @@ int main(int argc, char ** argv) {
 
     if (do_bench) {
         test_part_a1_epilogue(true);
+        test_part_a1c_streaming_epilogue(true);
         test_bench_a2_and_b();
     }
     if (do_parity) {
         test_part_a1_epilogue(false);
+        test_part_a1c_streaming_epilogue(false);
         test_part_a1_full_hmx_hc_pre();
         test_part_a2_hvx_hc_pre();
         test_part_b_v85_stage2();
