@@ -4,6 +4,7 @@ import android.app.ActivityManager
 import android.content.Context
 import android.content.SharedPreferences
 import android.os.Build
+import android.os.Looper
 import java.io.File
 import kotlin.math.roundToInt
 
@@ -371,7 +372,19 @@ object ModelPrefsStore {
 
     fun getSelectedModel(context: Context, activeBackend: RuntimeBackend): ModelInfo =
         getSelectedModel(prefs(context), activeBackend) { retiredModel ->
-            ModelStorage.hasAnyLocalFiles(context, retiredModel)
+            val onMainThread = try {
+                Looper.getMainLooper()?.thread == Thread.currentThread()
+            } catch (_: Throwable) {
+                false
+            }
+            if (onMainThread) {
+                // Never run synchronous directory traversal on the Main thread;
+                // use the cache populated by off-main scans/deletes (defaulting
+                // to true on cold start until off-main startup verifies disk).
+                ModelStorage.cachedHasAnyLocalFiles(retiredModel.id) ?: true
+            } else {
+                ModelStorage.hasAnyLocalFiles(context, retiredModel)
+            }
         }
 
     internal fun getSelectedModel(
@@ -741,7 +754,7 @@ object ModelPrefsStore {
 
     internal fun extraOwners(context: Context, name: String): List<String> {
         val p = prefs(context)
-        return ModelInfo.AVAILABLE_MODELS
+        return ModelInfo.ALL_KNOWN_MODELS
             .filter { it.extraFiles.contains(name) && p.getBoolean(extraOwnerKey(it.id, name), false) }
             .map { it.id }
     }

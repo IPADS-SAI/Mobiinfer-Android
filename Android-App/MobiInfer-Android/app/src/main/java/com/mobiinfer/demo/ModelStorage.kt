@@ -28,6 +28,9 @@ object ModelStorage {
     // races (concurrent delete/download) never crash the caller.
     private val fileSha256Cache = ConcurrentHashMap<String, Pair<String, String>>()
     private val fileSha256Locks = ConcurrentHashMap<String, Any>()
+    // In-memory cache of whether a model directory currently has local files on disk,
+    // updated by off-main scans/deletes so Main-thread getSelectedModel() never does disk I/O.
+    private val localFilesPresenceCache = ConcurrentHashMap<String, Boolean>()
 
     fun modelDir(context: Context): String =
         File(context.filesDir, MODEL_SUBDIR).absolutePath
@@ -327,9 +330,29 @@ object ModelStorage {
     /**
      * True when [model]'s per-model directory exists on disk and contains at
      * least one regular file (bounded traversal, short-circuits on first file).
+     * Updates the in-memory presence cache for lock-free Main-thread reads.
      */
-    fun hasAnyLocalFiles(context: Context, model: ModelInfo): Boolean =
-        hasAnyLocalFiles(File(modelDirFor(context, model)))
+    fun hasAnyLocalFiles(context: Context, model: ModelInfo): Boolean {
+        val present = hasAnyLocalFiles(File(modelDirFor(context, model)))
+        localFilesPresenceCache[model.id] = present
+        return present
+    }
+
+    /** Pure in-memory lookup populated by off-main scans/deletes; null when unknown. */
+    fun cachedHasAnyLocalFiles(modelId: String): Boolean? =
+        localFilesPresenceCache[modelId]
+
+    fun markLocalFilesPresence(modelId: String, present: Boolean) {
+        localFilesPresenceCache[modelId] = present
+    }
+
+    fun invalidateLocalFilesPresence(modelId: String) {
+        localFilesPresenceCache.remove(modelId)
+    }
+
+    internal fun clearLocalFilesPresenceCache() {
+        localFilesPresenceCache.clear()
+    }
 
     internal fun hasAnyLocalFiles(modelDir: File, maxDepth: Int = 4): Boolean {
         if (!modelDir.isDirectory) return false
@@ -491,30 +514,49 @@ object ModelStorage {
         }
         if (targetCanonical != rootPrefix + dirName) return -1L
         val reclaimed = deleteDirectoryTreeSafe(target, targetCanonical, targetCanonical + File.separator, depth = 0)
+        if (!target.exists()) {
+            localFilesPresenceCache[dirName] = false
+        } else {
+            localFilesPresenceCache.remove(dirName)
+        }
         return reclaimed
     }
 
     /**
      * Deletes all orphaned directories under `files/models/`.
+     * Re-checks [isDownloadActiveProvider] before each directory so a download
+     * starting mid-cleanup halts further deletion cleanly.
      * Returns `Pair(deletedDirCount, reclaimedBytes)`, or `Pair(-1, 0L)` if
-     * a download is currently active.
+     * blocked before any directory was deleted.
      */
     fun deleteAllOrphanedModelDirs(
         context: Context,
         activeBackend: RuntimeBackend? = null,
-        isDownloadActive: Boolean = isAnyDownloadActive()
+        isDownloadActiveProvider: () -> Boolean = ::isAnyDownloadActive
+    ): Pair<Int, Long> =
+        deleteAllOrphanedModelDirs(
+            modelsRoot = File(modelDir(context)),
+            knownDirNames = ModelInfo.knownStorageDirNames(activeBackend),
+            isDownloadActiveProvider = isDownloadActiveProvider
+        )
+
+    internal fun deleteAllOrphanedModelDirs(
+        modelsRoot: File,
+        knownDirNames: Set<String>,
+        isDownloadActiveProvider: () -> Boolean = { false }
     ): Pair<Int, Long> {
-        if (isDownloadActive) return -1 to 0L
-        val root = File(modelDir(context))
-        val known = ModelInfo.knownStorageDirNames(activeBackend)
-        val orphans = findOrphanedModelDirs(root, known)
+        if (isDownloadActiveProvider()) return -1 to 0L
+        val orphans = findOrphanedModelDirs(modelsRoot, knownDirNames)
         var deletedDirs = 0
         var totalReclaimed = 0L
         for (orphan in orphans) {
+            if (isDownloadActiveProvider()) {
+                return if (deletedDirs > 0) deletedDirs to totalReclaimed else -1 to 0L
+            }
             val reclaimed = deleteOrphanedModelDir(
-                modelsRoot = root,
+                modelsRoot = modelsRoot,
                 dirName = orphan.dirName,
-                knownDirNames = known,
+                knownDirNames = knownDirNames,
                 isDownloadActive = false
             )
             if (reclaimed >= 0L) {

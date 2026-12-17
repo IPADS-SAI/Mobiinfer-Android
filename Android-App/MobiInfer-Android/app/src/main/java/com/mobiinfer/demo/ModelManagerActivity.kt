@@ -1574,7 +1574,7 @@ class ModelManagerActivity : AppCompatActivity() {
                     ModelStorage.deleteAllOrphanedModelDirs(
                         context = applicationContext,
                         activeBackend = activeBackend,
-                        isDownloadActive = ModelStorage.isAnyDownloadActive()
+                        isDownloadActiveProvider = ModelStorage::isAnyDownloadActive
                     )
                 }
             } finally {
@@ -2136,7 +2136,8 @@ class ModelManagerActivity : AppCompatActivity() {
             val deletedDir = dir.exists() && dir.deleteRecursively()
             val releasedExtras = releaseOwnedExtras(model)
             val deleted = deletedDir || releasedExtras
-            if (model.retired && !ModelStorage.hasAnyLocalFiles(applicationContext, model)) {
+            val stillPresent = ModelStorage.hasAnyLocalFiles(applicationContext, model)
+            if (model.retired && !stillPresent) {
                 val storedId = ModelPrefsStore.prefs(applicationContext)
                     .getString(ModelPrefsStore.KEY_SELECTED_MODEL, null)
                 if (storedId == model.id) {

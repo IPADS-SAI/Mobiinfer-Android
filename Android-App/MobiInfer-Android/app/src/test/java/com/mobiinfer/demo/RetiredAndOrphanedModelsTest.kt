@@ -323,4 +323,57 @@ class RetiredAndOrphanedModelsTest {
 
         assertFalse(ModelStorage.hasAnyLocalFiles(q4kDir))
     }
+
+    @Test
+    fun localFilesPresenceCacheUpdatesOnMarkInvalidateAndOrphanDelete() {
+        ModelStorage.clearLocalFilesPresenceCache()
+        assertNull(ModelStorage.cachedHasAnyLocalFiles("qwen4-35b-a3b-q4k"))
+
+        ModelStorage.markLocalFilesPresence("qwen4-35b-a3b-q4k", true)
+        assertEquals(true, ModelStorage.cachedHasAnyLocalFiles("qwen4-35b-a3b-q4k"))
+
+        val modelsRoot = tempFolder.newFolder("models")
+        File(modelsRoot, "qwen4-35b-a3b-q4k/weights.gguf").apply {
+            parentFile?.mkdirs()
+            writeBytes(ByteArray(128))
+        }
+        val knownGpu = ModelInfo.knownStorageDirNames(RuntimeBackend.GPU_VULKAN)
+        val reclaimed = ModelStorage.deleteOrphanedModelDir(modelsRoot, "qwen4-35b-a3b-q4k", knownGpu)
+        assertEquals(128L, reclaimed)
+        assertEquals(false, ModelStorage.cachedHasAnyLocalFiles("qwen4-35b-a3b-q4k"))
+
+        ModelStorage.invalidateLocalFilesPresence("qwen4-35b-a3b-q4k")
+        assertNull(ModelStorage.cachedHasAnyLocalFiles("qwen4-35b-a3b-q4k"))
+    }
+
+    @Test
+    fun deleteAllOrphanedModelDirsStopsMidLoopWhenDownloadBecomesActive() {
+        val modelsRoot = tempFolder.newFolder("models")
+        val firstDir = File(modelsRoot, "orphan-big")
+        File(firstDir, "a.gguf").apply {
+            parentFile?.mkdirs()
+            writeBytes(ByteArray(4096))
+        }
+        val secondDir = File(modelsRoot, "orphan-small")
+        File(secondDir, "b.gguf").apply {
+            parentFile?.mkdirs()
+            writeBytes(ByteArray(512))
+        }
+
+        val known = ModelInfo.knownStorageDirNames(RuntimeBackend.NPU_HEXAGON)
+        var checks = 0
+        // Checks 1 (pre-loop) and 2 (before first dir) return false; check 3 (before second dir) returns true.
+        val (deletedDirs, reclaimedBytes) = ModelStorage.deleteAllOrphanedModelDirs(
+            modelsRoot = modelsRoot,
+            knownDirNames = known,
+            isDownloadActiveProvider = {
+                checks++
+                checks >= 3
+            }
+        )
+        assertEquals(1, deletedDirs)
+        assertEquals(4096L, reclaimedBytes)
+        assertFalse(firstDir.exists())
+        assertTrue(secondDir.exists())
+    }
 }
