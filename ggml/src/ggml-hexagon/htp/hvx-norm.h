@@ -674,6 +674,217 @@ static __attribute__((noinline, unused)) void hvx_fast_norm_f32_rows(
     }
 }
 
+static inline void hvx_fast_norm_mul_add_f32(const uint8_t * restrict src,
+                                             const uint8_t * restrict weight,
+                                             const uint8_t * restrict bias,
+                                             uint8_t * restrict dst,
+                                             const int num_elems,
+                                             float     epsilon) {
+    const HVX_Vector * restrict v_src    = (const HVX_Vector *) src;
+    const HVX_Vector * restrict v_weight = (const HVX_Vector *) weight;
+    const HVX_Vector * restrict v_bias   = (const HVX_Vector *) bias;
+    HVX_Vector * restrict v_dst          = (HVX_Vector *) dst;
+
+    const int nvec = num_elems / VLEN_FP32;
+    const int nloe = num_elems % VLEN_FP32;
+
+    HVX_Vector sq_v, sx_v;
+    hvx_norm_sum_sq_x_f32(v_src, nvec, nloe, &sq_v, &sx_v);
+
+    const HVX_Vector sum_sq_v  = hvx_vec_reduce_sum_f32(sq_v);
+    const HVX_Vector sum_x_v   = hvx_vec_reduce_sum_f32(sx_v);
+    const HVX_Vector inv_n_v   = hvx_vec_splat_f32(1.0f / (float) num_elems);
+    const HVX_Vector mean_sq_v = NORM_MUL_F32(sum_sq_v, inv_n_v);
+    const HVX_Vector mean_x_v  = NORM_MUL_F32(sum_x_v,  inv_n_v);
+    const HVX_Vector var_v     = Q6_Vsf_vmax_VsfVsf(
+        NORM_SUB_F32(mean_sq_v, NORM_MUL_F32(mean_x_v, mean_x_v)), Q6_V_vzero());
+    const HVX_Vector scale_v   = hvx_vec_rsqrt_f32(NORM_ADD_F32(var_v, hvx_vec_splat_f32(epsilon)));
+
+    if (v_bias) {
+        #pragma unroll(4)
+        for (int i = 0; i < nvec; i++) {
+            const HVX_Vector v_n = NORM_MUL_F32(NORM_SUB_F32(v_src[i], mean_x_v), scale_v);
+            v_dst[i] = NORM_ADD_F32(NORM_MUL_F32(v_n, v_weight[i]), v_bias[i]);
+        }
+        if (nloe > 0) {
+            const HVX_VectorPred bmask = Q6_Q_vsetq_R(nloe * 4);
+            const HVX_Vector     v_n   = NORM_MUL_F32(
+                NORM_SUB_F32(Q6_V_vand_QV(bmask, v_src[nvec]), mean_x_v), scale_v);
+            hvx_vec_store_a(&v_dst[nvec], nloe * 4, NORM_ADD_F32(NORM_MUL_F32(v_n, v_weight[nvec]), v_bias[nvec]));
+        }
+    } else {
+        #pragma unroll(4)
+        for (int i = 0; i < nvec; i++) {
+            const HVX_Vector v_n = NORM_MUL_F32(NORM_SUB_F32(v_src[i], mean_x_v), scale_v);
+            v_dst[i] = NORM_MUL_F32(v_n, v_weight[i]);
+        }
+        if (nloe > 0) {
+            const HVX_VectorPred bmask = Q6_Q_vsetq_R(nloe * 4);
+            const HVX_Vector     v_n   = NORM_MUL_F32(
+                NORM_SUB_F32(Q6_V_vand_QV(bmask, v_src[nvec]), mean_x_v), scale_v);
+            hvx_vec_store_a(&v_dst[nvec], nloe * 4, NORM_MUL_F32(v_n, v_weight[nvec]));
+        }
+    }
+}
+
+static __attribute__((noinline, unused)) void hvx_fast_norm_mul_f32_rows(
+        const uint8_t * restrict src,
+        const uint8_t * restrict weight,
+        uint8_t * restrict dst,
+        uint32_t num_rows,
+        size_t   src_stride,
+        size_t   dst_stride,
+        int      num_elems,
+        float    epsilon) {
+    const int        nvec    = num_elems / VLEN_FP32;
+    const int        nloe    = num_elems % VLEN_FP32;
+    const HVX_Vector inv_n_v = hvx_vec_splat_f32(1.0f / (float) num_elems);
+    const HVX_Vector eps_v   = hvx_vec_splat_f32(epsilon);
+    const HVX_Vector * restrict vw = (const HVX_Vector *) weight;
+
+    uint32_t ir = 0;
+#if defined(__clang__)
+    #pragma clang loop unroll(disable)
+#endif
+    for (; ir + 3u < num_rows; ir += 4u) {
+        const HVX_Vector * restrict s0 = (const HVX_Vector *) (src + (ir + 0u) * src_stride);
+        const HVX_Vector * restrict s1 = (const HVX_Vector *) (src + (ir + 1u) * src_stride);
+        const HVX_Vector * restrict s2 = (const HVX_Vector *) (src + (ir + 2u) * src_stride);
+        const HVX_Vector * restrict s3 = (const HVX_Vector *) (src + (ir + 3u) * src_stride);
+        HVX_Vector * restrict d0       = (HVX_Vector *) (dst + (ir + 0u) * dst_stride);
+        HVX_Vector * restrict d1       = (HVX_Vector *) (dst + (ir + 1u) * dst_stride);
+        HVX_Vector * restrict d2       = (HVX_Vector *) (dst + (ir + 2u) * dst_stride);
+        HVX_Vector * restrict d3       = (HVX_Vector *) (dst + (ir + 3u) * dst_stride);
+
+        HVX_Vector_x4 sq4, sx4;
+        hvx_norm_sum_sq_x_f32(s0, nvec, nloe, &sq4.v[0], &sx4.v[0]);
+        hvx_norm_sum_sq_x_f32(s1, nvec, nloe, &sq4.v[1], &sx4.v[1]);
+        hvx_norm_sum_sq_x_f32(s2, nvec, nloe, &sq4.v[2], &sx4.v[2]);
+        hvx_norm_sum_sq_x_f32(s3, nvec, nloe, &sq4.v[3], &sx4.v[3]);
+
+        const HVX_Vector sum_sq4  = hvx_vec_reduce_sum_f32x4(sq4);
+        const HVX_Vector sum_x4   = hvx_vec_reduce_sum_f32x4(sx4);
+        const HVX_Vector mean_sq4 = NORM_MUL_F32(sum_sq4, inv_n_v);
+        const HVX_Vector mean_x4  = NORM_MUL_F32(sum_x4,  inv_n_v);
+        const HVX_Vector var4     = Q6_Vsf_vmax_VsfVsf(
+            NORM_SUB_F32(mean_sq4, NORM_MUL_F32(mean_x4, mean_x4)), Q6_V_vzero());
+        const HVX_Vector rsq4     = hvx_vec_rsqrt_f32(NORM_ADD_F32(var4, eps_v));
+
+        HVX_Vector sc0, sc1, sc2, sc3;
+        HVX_Vector mn0, mn1, mn2, mn3;
+        hvx_norm_broadcast4_f32(rsq4,    &sc0, &sc1, &sc2, &sc3);
+        hvx_norm_broadcast4_f32(mean_x4, &mn0, &mn1, &mn2, &mn3);
+
+#if defined(__clang__)
+        #pragma clang loop unroll(disable)
+#endif
+        for (int i = 0; i < nvec; i++) {
+            const HVX_Vector w = vw[i];
+            d0[i] = NORM_MUL_F32(NORM_MUL_F32(NORM_SUB_F32(s0[i], mn0), sc0), w);
+            d1[i] = NORM_MUL_F32(NORM_MUL_F32(NORM_SUB_F32(s1[i], mn1), sc1), w);
+            d2[i] = NORM_MUL_F32(NORM_MUL_F32(NORM_SUB_F32(s2[i], mn2), sc2), w);
+            d3[i] = NORM_MUL_F32(NORM_MUL_F32(NORM_SUB_F32(s3[i], mn3), sc3), w);
+        }
+        if (nloe > 0) {
+            const HVX_VectorPred bmask = Q6_Q_vsetq_R(nloe * 4);
+            const HVX_Vector     w     = vw[nvec];
+            hvx_vec_store_a(&d0[nvec], nloe * 4,
+                NORM_MUL_F32(NORM_MUL_F32(NORM_SUB_F32(Q6_V_vand_QV(bmask, s0[nvec]), mn0), sc0), w));
+            hvx_vec_store_a(&d1[nvec], nloe * 4,
+                NORM_MUL_F32(NORM_MUL_F32(NORM_SUB_F32(Q6_V_vand_QV(bmask, s1[nvec]), mn1), sc1), w));
+            hvx_vec_store_a(&d2[nvec], nloe * 4,
+                NORM_MUL_F32(NORM_MUL_F32(NORM_SUB_F32(Q6_V_vand_QV(bmask, s2[nvec]), mn2), sc2), w));
+            hvx_vec_store_a(&d3[nvec], nloe * 4,
+                NORM_MUL_F32(NORM_MUL_F32(NORM_SUB_F32(Q6_V_vand_QV(bmask, s3[nvec]), mn3), sc3), w));
+        }
+    }
+    for (; ir < num_rows; ir++) {
+        hvx_fast_norm_mul_add_f32(
+            src + ir * src_stride, weight, NULL, dst + ir * dst_stride, num_elems, epsilon);
+    }
+}
+
+static __attribute__((noinline, unused)) void hvx_fast_norm_mul_add_f32_rows(
+        const uint8_t * restrict src,
+        const uint8_t * restrict weight,
+        const uint8_t * restrict bias,
+        uint8_t * restrict dst,
+        uint32_t num_rows,
+        size_t   src_stride,
+        size_t   dst_stride,
+        int      num_elems,
+        float    epsilon) {
+    const int        nvec    = num_elems / VLEN_FP32;
+    const int        nloe    = num_elems % VLEN_FP32;
+    const HVX_Vector inv_n_v = hvx_vec_splat_f32(1.0f / (float) num_elems);
+    const HVX_Vector eps_v   = hvx_vec_splat_f32(epsilon);
+    const HVX_Vector * restrict vw = (const HVX_Vector *) weight;
+    const HVX_Vector * restrict vb = (const HVX_Vector *) bias;
+
+    uint32_t ir = 0;
+#if defined(__clang__)
+    #pragma clang loop unroll(disable)
+#endif
+    for (; ir + 3u < num_rows; ir += 4u) {
+        const HVX_Vector * restrict s0 = (const HVX_Vector *) (src + (ir + 0u) * src_stride);
+        const HVX_Vector * restrict s1 = (const HVX_Vector *) (src + (ir + 1u) * src_stride);
+        const HVX_Vector * restrict s2 = (const HVX_Vector *) (src + (ir + 2u) * src_stride);
+        const HVX_Vector * restrict s3 = (const HVX_Vector *) (src + (ir + 3u) * src_stride);
+        HVX_Vector * restrict d0       = (HVX_Vector *) (dst + (ir + 0u) * dst_stride);
+        HVX_Vector * restrict d1       = (HVX_Vector *) (dst + (ir + 1u) * dst_stride);
+        HVX_Vector * restrict d2       = (HVX_Vector *) (dst + (ir + 2u) * dst_stride);
+        HVX_Vector * restrict d3       = (HVX_Vector *) (dst + (ir + 3u) * dst_stride);
+
+        HVX_Vector_x4 sq4, sx4;
+        hvx_norm_sum_sq_x_f32(s0, nvec, nloe, &sq4.v[0], &sx4.v[0]);
+        hvx_norm_sum_sq_x_f32(s1, nvec, nloe, &sq4.v[1], &sx4.v[1]);
+        hvx_norm_sum_sq_x_f32(s2, nvec, nloe, &sq4.v[2], &sx4.v[2]);
+        hvx_norm_sum_sq_x_f32(s3, nvec, nloe, &sq4.v[3], &sx4.v[3]);
+
+        const HVX_Vector sum_sq4  = hvx_vec_reduce_sum_f32x4(sq4);
+        const HVX_Vector sum_x4   = hvx_vec_reduce_sum_f32x4(sx4);
+        const HVX_Vector mean_sq4 = NORM_MUL_F32(sum_sq4, inv_n_v);
+        const HVX_Vector mean_x4  = NORM_MUL_F32(sum_x4,  inv_n_v);
+        const HVX_Vector var4     = Q6_Vsf_vmax_VsfVsf(
+            NORM_SUB_F32(mean_sq4, NORM_MUL_F32(mean_x4, mean_x4)), Q6_V_vzero());
+        const HVX_Vector rsq4     = hvx_vec_rsqrt_f32(NORM_ADD_F32(var4, eps_v));
+
+        HVX_Vector sc0, sc1, sc2, sc3;
+        HVX_Vector mn0, mn1, mn2, mn3;
+        hvx_norm_broadcast4_f32(rsq4,    &sc0, &sc1, &sc2, &sc3);
+        hvx_norm_broadcast4_f32(mean_x4, &mn0, &mn1, &mn2, &mn3);
+
+#if defined(__clang__)
+        #pragma clang loop unroll(disable)
+#endif
+        for (int i = 0; i < nvec; i++) {
+            const HVX_Vector w = vw[i];
+            const HVX_Vector b = vb[i];
+            d0[i] = NORM_ADD_F32(NORM_MUL_F32(NORM_MUL_F32(NORM_SUB_F32(s0[i], mn0), sc0), w), b);
+            d1[i] = NORM_ADD_F32(NORM_MUL_F32(NORM_MUL_F32(NORM_SUB_F32(s1[i], mn1), sc1), w), b);
+            d2[i] = NORM_ADD_F32(NORM_MUL_F32(NORM_MUL_F32(NORM_SUB_F32(s2[i], mn2), sc2), w), b);
+            d3[i] = NORM_ADD_F32(NORM_MUL_F32(NORM_MUL_F32(NORM_SUB_F32(s3[i], mn3), sc3), w), b);
+        }
+        if (nloe > 0) {
+            const HVX_VectorPred bmask = Q6_Q_vsetq_R(nloe * 4);
+            const HVX_Vector     w     = vw[nvec];
+            const HVX_Vector     b     = vb[nvec];
+            hvx_vec_store_a(&d0[nvec], nloe * 4,
+                NORM_ADD_F32(NORM_MUL_F32(NORM_MUL_F32(NORM_SUB_F32(Q6_V_vand_QV(bmask, s0[nvec]), mn0), sc0), w), b));
+            hvx_vec_store_a(&d1[nvec], nloe * 4,
+                NORM_ADD_F32(NORM_MUL_F32(NORM_MUL_F32(NORM_SUB_F32(Q6_V_vand_QV(bmask, s1[nvec]), mn1), sc1), w), b));
+            hvx_vec_store_a(&d2[nvec], nloe * 4,
+                NORM_ADD_F32(NORM_MUL_F32(NORM_MUL_F32(NORM_SUB_F32(Q6_V_vand_QV(bmask, s2[nvec]), mn2), sc2), w), b));
+            hvx_vec_store_a(&d3[nvec], nloe * 4,
+                NORM_ADD_F32(NORM_MUL_F32(NORM_MUL_F32(NORM_SUB_F32(Q6_V_vand_QV(bmask, s3[nvec]), mn3), sc3), w), b));
+        }
+    }
+    for (; ir < num_rows; ir++) {
+        hvx_fast_norm_mul_add_f32(
+            src + ir * src_stride, weight, bias, dst + ir * dst_stride, num_elems, epsilon);
+    }
+}
+
 // Drop restrict between src and dst (matching hvx_fast_l2_norm_f32) so in-place
 // callers (src == dst) never hit restrict-aliasing UB under Full-LTO.
 static __attribute__((noinline, unused)) void hvx_fast_l2_norm_f32_rows(

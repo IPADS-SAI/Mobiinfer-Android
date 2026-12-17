@@ -343,6 +343,8 @@ typedef void (*fn_rmsmul_t)(const uint8_t *, const uint8_t *, uint8_t *, uint32_
 typedef void (*fn_rmsmul_ip_t)(uint8_t *, const uint8_t *, uint32_t, size_t, int, float, float);
 typedef void (*fn_rmsmul_add_t)(const uint8_t *, const uint8_t *, const uint8_t *, uint8_t *, uint32_t, size_t, size_t, size_t, int, float, float);
 typedef void (*fn_norm_t)(const uint8_t *, uint8_t *, uint32_t, size_t, size_t, int, float);
+typedef void (*fn_norm_mul_t)(const uint8_t *, const uint8_t *, uint8_t *, uint32_t, size_t, size_t, int, float);
+typedef void (*fn_norm_mul_add_t)(const uint8_t *, const uint8_t *, const uint8_t *, uint8_t *, uint32_t, size_t, size_t, int, float);
 typedef void (*fn_single_t)(const uint8_t *, uint8_t *, int, float);
 
 static volatile fn_rms_t        g_base_rms        = base_rms_norm_f32_rows;
@@ -353,8 +355,10 @@ static volatile fn_rmsmul_ip_t  g_base_rmsmul_ip  = base_rms_norm_mul_f32_inplac
 static volatile fn_rmsmul_ip_t  g_opt_rmsmul_ip   = hvx_fast_rms_norm_mul_f32_inplace_rows;
 static volatile fn_rmsmul_add_t g_base_rmsmul_add = base_rms_norm_mul_add_f32_rows;
 static volatile fn_rmsmul_add_t g_opt_rmsmul_add  = hvx_fast_rms_norm_mul_add_f32_rows;
-static volatile fn_norm_t       g_base_norm       = base_norm_f32_rows;
-static volatile fn_norm_t       g_opt_norm        = hvx_fast_norm_f32_rows;
+static volatile fn_norm_t         g_base_norm         = base_norm_f32_rows;
+static volatile fn_norm_t         g_opt_norm          = hvx_fast_norm_f32_rows;
+static volatile fn_norm_mul_t     g_opt_norm_mul      = hvx_fast_norm_mul_f32_rows;
+static volatile fn_norm_mul_add_t g_opt_norm_mul_add  = hvx_fast_norm_mul_add_f32_rows;
 static volatile fn_norm_t       g_base_l2         = base_l2_norm_f32_rows;
 static volatile fn_norm_t       g_opt_l2          = hvx_fast_l2_norm_f32_rows;
 static volatile fn_single_t     g_opt_l2_1        = call_l2_norm_f32_single;
@@ -518,6 +522,43 @@ static void run_accuracy_suite(void) {
         }
         g_opt_norm(g_src, g_dst, nr, STRIDE_B, STRIDE_B, ne0, eps);
         check_f32_output("layer_norm", g_dst, nr, ne0, 2e-4f);
+
+        // 5b. norm_mul_f32_rows (fused LayerNorm + broadcast weight)
+        for (uint32_t r = 0; r < nr; r++) {
+            const float * s = (const float *) (g_src + r * STRIDE_B);
+            const float * w = (const float *) g_wgt;
+            float sx = 0.0f, sq = 0.0f;
+            for (int i = 0; i < ne0; i++) { sx += s[i]; sq += s[i] * s[i]; }
+            float mean = sx / (float) ne0;
+            double var = (double) sq / (double) ne0 - (double) mean * (double) mean;
+            if (var < 0.0) var = 0.0;
+            float mult = (float) (1.0 / sqrt(var + (double) eps));
+            float * rr = &g_ref[r * MAX_NE0];
+            for (int i = 0; i < ne0; i++) rr[i] = ((s[i] - mean) * mult) * w[i];
+            float * d = (float *) (g_dst + r * STRIDE_B);
+            for (int i = ne0; i < ne0 + 8; i++) d[i] = SENTINEL_F;
+        }
+        g_opt_norm_mul(g_src, g_wgt, g_dst, nr, STRIDE_B, STRIDE_B, ne0, eps);
+        check_f32_output("layer_norm_mul", g_dst, nr, ne0, 2e-4f);
+
+        // 5c. norm_mul_add_f32_rows (fused LayerNorm + broadcast weight + broadcast bias)
+        for (uint32_t r = 0; r < nr; r++) {
+            const float * s = (const float *) (g_src + r * STRIDE_B);
+            const float * w = (const float *) g_wgt;
+            const float * b = (const float *) g_add;
+            float sx = 0.0f, sq = 0.0f;
+            for (int i = 0; i < ne0; i++) { sx += s[i]; sq += s[i] * s[i]; }
+            float mean = sx / (float) ne0;
+            double var = (double) sq / (double) ne0 - (double) mean * (double) mean;
+            if (var < 0.0) var = 0.0;
+            float mult = (float) (1.0 / sqrt(var + (double) eps));
+            float * rr = &g_ref[r * MAX_NE0];
+            for (int i = 0; i < ne0; i++) rr[i] = ((s[i] - mean) * mult) * w[i] + b[i];
+            float * d = (float *) (g_dst + r * STRIDE_B);
+            for (int i = ne0; i < ne0 + 8; i++) d[i] = SENTINEL_F;
+        }
+        g_opt_norm_mul_add(g_src, g_wgt, g_add, g_dst, nr, STRIDE_B, STRIDE_B, ne0, eps);
+        check_f32_output("layer_norm_mul_add", g_dst, nr, ne0, 2e-4f);
 
         // 6. l2_norm_f32_rows (eps = 1e-6, 1e-12, and fallback 1e-20) + in-place single-row
         const float l2_eps[3] = { 1e-6f, 1e-12f, 1e-20f };

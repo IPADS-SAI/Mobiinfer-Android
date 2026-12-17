@@ -24,6 +24,12 @@
 #define HTP_UNARY_VARIANT_GDN_GATE_PREP  2  // dst = softplus(src0 + src1_bcast) * src2_bcast
 #define HTP_UNARY_VARIANT_GDN_GATE_BETA  3  // dst0 = softplus(src0 + src1_bcast) * src2_bcast; dst1 = sigmoid(src3)
 
+// Opt-in fused affine LayerNorm variants selected via op_params[15] for HTP_OP_NORM
+// (ggml_norm only sets op_params[0] = eps and zeroes op_params[1..15]).
+#define HTP_NORM_VARIANT_NONE    0
+#define HTP_NORM_VARIANT_MUL     1  // dst = norm(src0) * src1_bcast
+#define HTP_NORM_VARIANT_MUL_ADD 2  // dst = norm(src0) * src1_bcast + src2_bcast
+
 // Op-specific struct for precomputed unary params
 struct htp_unary_kernel_params {
     uint32_t  n_hvx;

@@ -665,8 +665,8 @@ int main(void) {
 
     // 13. Pair-parallel multi-thread masked softmax (0-ULP parity across n_rows_g=128/192/70/67)
     {
-        static HVX_Vector pair_rowmax[HTP_MAX_NHVX][3] __attribute__((aligned(128)));
-        static HVX_Vector pair_rowsum[HTP_MAX_NHVX][3] __attribute__((aligned(128)));
+        static HVX_Vector pair_rowmax[HTP_MAX_NHVX][FA_SFM_PAIR_MAX_VECS] __attribute__((aligned(128)));
+        static HVX_Vector pair_rowsum[HTP_MAX_NHVX][FA_SFM_PAIR_MAX_VECS] __attribute__((aligned(128)));
         static uint16_t   ddr_pmask[192 * 256]         __attribute__((aligned(128)));
         static uint16_t   ddr_pdref[6 * 1024]          __attribute__((aligned(128)));
         static uint16_t   ddr_pdopt[6 * 1024]          __attribute__((aligned(128)));
@@ -840,6 +840,164 @@ int main(void) {
                 fails++;
             }
         }
+
+        // 13b. Unmasked pair-parallel softmax (ViT full & tail Q-blocks across 6 & 8 HVX, incl. odd rows)
+        const struct {
+            const char * name;
+            uint32_t     n_rows;
+            uint32_t     kv_rows;
+            uint32_t     Bc;
+            uint32_t     n_use;
+        } nmp_cases[] = {
+            { "nomask_pair_176", 176u, 192u, 256u, 8u },
+            { "nomask_pair_177", 177u, 192u, 256u, 8u },
+            { "nomask_pair_304", 304u, 224u, 256u, 8u },
+            { "nomask_pair_528", 528u, 192u, 256u, 6u },
+            { "nomask_pair_672", 672u, 128u, 128u, 6u },
+        };
+        static uint16_t ddr_nm_s[21 * 8 * 1024] __attribute__((aligned(128)));
+        static float nm_m_ref[704], nm_l_ref[704], nm_m_opt[704], nm_l_opt[704];
+        for (size_t ci = 0; ci < sizeof(nmp_cases) / sizeof(nmp_cases[0]); ++ci) {
+            const uint32_t n_rows_c    = nmp_cases[ci].n_rows;
+            const uint32_t kv_rows_c   = nmp_cases[ci].kv_rows;
+            const uint32_t Bc_c        = nmp_cases[ci].Bc;
+            const uint32_t n_use_c     = nmp_cases[ci].n_use;
+            const size_t   n_row_tiles = hmx_ceil_div(n_rows_c, 32);
+            const size_t   n_rvec      = (hex_align_up(n_rows_c, 2) + 63u) >> 6;
+            const size_t   p_elems     = (size_t) n_row_tiles * (Bc_c / 32) * 1024u;
+            const size_t   d_elems     = (size_t) n_row_tiles * 1024u;
+
+            // Reuse VTCM regions with non-overlapping offsets (fits inside 1 MiB mapped VTCM)
+            // Max p_elems = 17*8*1024 = 139264 fp16 = 272 KiB (at 528x256); 21*4*1024 = 168 KiB (at 672x128)
+            __fp16 *     nm_s     = (__fp16 *)     (V + 0x000000); // 288 KiB
+            __fp16 *     nm_p_ref = (__fp16 *)     (V + 0x048000); // 288 KiB
+            __fp16 *     nm_p_opt = (__fp16 *)     (V + 0x090000); // 288 KiB
+            __fp16 *     nm_d_ref = (__fp16 *)     (V + 0x0D8000); // 48 KiB
+            __fp16 *     nm_d_opt = (__fp16 *)     (V + 0x0E4000); // 48 KiB
+            HVX_Vector * nm_m     = (HVX_Vector *) (V + 0x0F0000); // 4 KiB
+            HVX_Vector * nm_l     = (HVX_Vector *) (V + 0x0F2000); // 4 KiB
+            HVX_Vector * nm_rb    = (HVX_Vector *) (V + 0x0F4000); // 8 KiB
+
+            for (size_t i = 0; i < p_elems; ++i) {
+                ddr_nm_s[i] = s_lut[(i * 7 + (i >> 5) + ci * 3) & 15];
+            }
+            hvx_copy_128(nm_s, ddr_nm_s, p_elems * sizeof(__fp16));
+
+            struct hmx_fa_context fp;
+            memset(&fp, 0, sizeof(fp));
+            fp.G               = 1u;
+            fp.div_G           = init_fastdiv_values(1u);
+            fp.n_hvx           = n_use_c;
+            fp.mask_broadcast  = false;
+            fp.row_buf_stride  = 4;
+            fp.vtcm_s_tiles[0] = nm_s;
+            fp.vtcm_m_vec      = nm_m;
+            fp.vtcm_l_vec      = nm_l;
+            fp.vtcm_row_bufs   = nm_rb;
+            fp.ddr_sfm_rowmax  = pair_rowmax;
+            fp.ddr_sfm_rowsum  = pair_rowsum;
+
+            fa_softmax_args_t sp;
+            memset(&sp, 0, sizeof(sp));
+            sp.factx            = &fp;
+            sp.buf_idx          = 0;
+            sp.kv_rows          = kv_rows_c;
+            sp.n_rows_g         = n_rows_c;
+            sp.n_col_tiles      = hmx_ceil_div(kv_rows_c, 32);
+            sp.n_tiles_per_bc   = Bc_c / 32;
+            sp.n_row_tiles      = n_row_tiles;
+            sp.n_row_tiles_g_br = n_row_tiles;
+            sp.Bc               = Bc_c;
+            sp.G                = 1u;
+            sp.mask             = NULL;
+            const uint32_t n_pairs = (uint32_t) (hex_align_up(n_rows_c, 2) >> 1);
+            sp.pairs_per_t      = (n_pairs + n_use_c - 1u) / n_use_c;
+
+            struct htp_thread_trace trp = { 0 };
+            htp_thread_t            thp = { NULL, &trp };
+
+            hvx_splat_u8_a((char *) nm_p_ref, 0x55, p_elems * 2);
+            hvx_splat_u8_a((char *) nm_p_opt, 0x55, p_elems * 2);
+            hvx_splat_u8_a((char *) nm_d_ref, 0x00, d_elems * 2);
+            hvx_splat_u8_a((char *) nm_d_opt, 0x00, d_elems * 2);
+
+            // Reference: single-threaded fa_softmax_ref (has_mask=false)
+            hvx_splat_f32_a((char *) nm_m, HTP_FA_M_INITIAL_VAL, 704);
+            hvx_splat_u8_a((char *) nm_l, 0, 704 * 4);
+            fp.vtcm_p_tiles[0] = nm_p_ref;
+            fp.vtcm_d_tiles[0] = nm_d_ref;
+            fa_softmax_ref(&thp, 1, 0, &sp, false, false, true);
+            memcpy(nm_m_ref, nm_m, n_rows_c * sizeof(float));
+            memcpy(nm_l_ref, nm_l, n_rows_c * sizeof(float));
+
+            // Pair-parallel unmasked + OR-merge + fa_sfm_update_ml_and_d
+            hvx_splat_f32_a((char *) nm_m, HTP_FA_M_INITIAL_VAL, 704);
+            hvx_splat_u8_a((char *) nm_l, 0, 704 * 4);
+            fp.vtcm_p_tiles[0] = nm_p_opt;
+            fp.vtcm_d_tiles[0] = nm_d_opt;
+            for (unsigned int tid = 0; tid < n_use_c; ++tid) {
+                fa_softmax_thread_nomask_pair(&thp, n_use_c, tid, &sp);
+            }
+            const size_t     total_even = hex_align_up(n_rows_c, 2);
+            const HVX_Vector v_neg_inf  = Q6_Vh_vsplat_R(0xfbff);
+            for (size_t v = 0; v < n_rvec; ++v) {
+                HVX_Vector merged_max = pair_rowmax[0][v];
+                HVX_Vector merged_sum = pair_rowsum[0][v];
+                for (uint32_t t = 1u; t < n_use_c; ++t) {
+                    merged_max = Q6_V_vor_VV(merged_max, pair_rowmax[t][v]);
+                    merged_sum = Q6_V_vor_VV(merged_sum, pair_rowsum[t][v]);
+                }
+                const size_t v_base  = v * 64u;
+                const size_t v_owned = (total_even > v_base) ? hex_smin(total_even - v_base, (size_t) 64u) : 0u;
+                if (v_owned < 64u) {
+                    const HVX_VectorPred q_owned = Q6_Q_vsetq2_R(v_owned * sizeof(__fp16));
+                    merged_max = Q6_V_vmux_QVV(q_owned, merged_max, v_neg_inf);
+                }
+                fa_sfm_update_ml_and_d(&fp, &sp, v, merged_max, merged_sum);
+            }
+            hvx_gather_sync(nm_d_opt);
+            memcpy(nm_m_opt, nm_m, n_rows_c * sizeof(float));
+            memcpy(nm_l_opt, nm_l, n_rows_c * sizeof(float));
+
+            int p_d = 0, m_d = 0, d_d = 0, l_b = 0;
+            float ml = 0.0f;
+            const size_t n_dt = (kv_rows_c + 63u) >> 6;
+            const uint16_t * pref16 = (const uint16_t *) nm_p_ref;
+            const uint16_t * popt16 = (const uint16_t *) nm_p_opt;
+            const uint16_t * dref16 = (const uint16_t *) nm_d_ref;
+            const uint16_t * dopt16 = (const uint16_t *) nm_d_opt;
+            for (size_t rt = 0; rt < n_row_tiles; ++rt) {
+                for (size_t dt = 0; dt < n_dt; ++dt) {
+                    const size_t base = (rt * (Bc_c / 32) + dt * 2) * 1024;
+                    for (size_t r1 = 0; r1 < 32; r1 += 2) {
+                        if (rt * 32 + r1 >= hex_align_up(n_rows_c, 2)) break;
+                        for (size_t k = 0; k < 64; ++k) {
+                            if (pref16[base + (r1 / 2) * 64 + k] != popt16[base + (r1 / 2) * 64 + k]) p_d++;
+                            if (pref16[base + (16 + r1 / 2) * 64 + k] != popt16[base + (16 + r1 / 2) * 64 + k]) p_d++;
+                        }
+                    }
+                }
+            }
+            for (uint32_t j = 0; j < n_rows_c; ++j) {
+                uint32_t ma, mb;
+                memcpy(&ma, &nm_m_ref[j], 4); memcpy(&mb, &nm_m_opt[j], 4);
+                if (ma != mb) m_d++;
+                if (isnan(nm_l_opt[j]) || isinf(nm_l_opt[j]) || isnan(nm_l_ref[j]) || isinf(nm_l_ref[j])) {
+                    l_b++;
+                    continue;
+                }
+                float ld = fabsf(nm_l_ref[j] - nm_l_opt[j]);
+                if (ld > ml) ml = ld;
+            }
+            for (size_t idx = 0; idx < d_elems; ++idx) {
+                if (dref16[idx] != dopt16[idx]) d_d++;
+            }
+            printf("  %-20s | parity | p=%d m=%d d=%d l_bad=%d max_l=%.2e\n",
+                   nmp_cases[ci].name, p_d, m_d, d_d, l_b, ml);
+            if (p_d != 0 || m_d != 0 || d_d != 0 || l_b != 0 || ml != 0.0f) {
+                fails++;
+            }
+        }
     }
 
     // 14. Block-4 sparse scan + run coalescing + VTCM mask compaction (fa_scan_compact_sparse_runs)
@@ -962,7 +1120,7 @@ int main(void) {
     }
 
     if (fails == 0) {
-        printf("test-fa-hmx-softmax-sim (arch=v%d): PASS (all 23 checks 0-ULP bit-exact!)\n", __HVX_ARCH__);
+        printf("test-fa-hmx-softmax-sim (arch=v%d): PASS (all 28 checks 0-ULP bit-exact!)\n", __HVX_ARCH__);
         return 0;
     }
     printf("test-fa-hmx-softmax-sim (arch=v%d): FAIL (%d checks failed)\n", __HVX_ARCH__, fails);

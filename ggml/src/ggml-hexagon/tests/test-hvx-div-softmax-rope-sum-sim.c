@@ -33,6 +33,17 @@ void sim_mrope_cache_init(float pos_t, float pos_h, float pos_w, float pos_e,
                      cache, theta_scale, theta_powers, theta_scale_32);
 }
 
+void sim_mrope_cache_init_ex(float pos_t, float pos_h, float pos_w, float pos_e,
+                             const int32_t sections[4], bool is_imrope, bool indep_sects,
+                             float freq_scale, const float * freq_factors, float * corr_dims,
+                             uint32_t n_cache, float ext_factor, float mscale,
+                             float * cache, float theta_scale, const float * theta_powers,
+                             float theta_scale_32, const float * vis_theta_powers) {
+    mrope_cache_init_ex(pos_t, pos_h, pos_w, pos_e, sections, is_imrope, indep_sects,
+                        freq_scale, freq_factors, corr_dims, n_cache, ext_factor, mscale,
+                        cache, theta_scale, theta_powers, theta_scale_32, vis_theta_powers);
+}
+
 void sim_rope_cache_init(float theta_base, float freq_scale, const float * freq_factors,
                          float * corr_dims, uint32_t n_cache, float ext_factor, float mscale,
                          float * cache, float theta_scale, const float * theta_powers,
@@ -351,6 +362,61 @@ static int run_parity(void) {
                 printf("FAIL [rope_std] k=%u cos=(%g,%g) sin=(%g,%g)\n", (unsigned) k, c_got, cos(th), s_got, sin(th));
                 fails++;
                 break;
+            }
+        }
+
+        // 3d. Vision M-RoPE (d_head=72 -> n_pairs=36, non-64-aligned tail k=32..35, indep_sects=true)
+        {
+            static float vis_theta_powers[128] __attribute__((aligned(128)));
+            const int32_t sections_vis[4] = { 18, 18, 18, 18 };
+            const float vis_scale = powf(10000.0f, -2.0f / 36.0f); // n_dims=72, sect_dims=36
+            const uint32_t n_pairs = 36u;
+            const uint32_t sect_dims = 72u;
+            for (uint32_t k = 0; k < 64u; ++k) {
+                if (k < n_pairs) {
+                    const uint32_t s = k % (uint32_t) sections_vis[0];
+                    vis_theta_powers[k] = powf(vis_scale, (float) s);
+                } else {
+                    vis_theta_powers[k] = 0.0f;
+                }
+            }
+            (void) sect_dims;
+            // Extern declaration via TU2 wrapper
+            extern void sim_mrope_cache_init_ex(float, float, float, float, const int32_t[4], bool, bool,
+                                                float, const float *, float *, uint32_t, float, float,
+                                                float *, float, const float *, float, const float *);
+            sim_mrope_cache_init_ex(17.0f, 43.0f, 0.0f, 0.0f, sections_vis, false, true,
+                                    1.0f, NULL, corr_dims, 72u, 0.0f, 1.0f,
+                                    cache, vis_scale, theta_powers, theta_scale_32, vis_theta_powers);
+            for (uint32_t k = 0; k < n_pairs; ++k) {
+                const double pos = (k < 18u) ? 17.0 : 43.0;
+                const uint32_t s = k % 18u;
+                const double th  = pos * pow((double) vis_scale, (double) s);
+                const uint32_t blk = k / 32u, lane = k % 32u;
+                const double c_got = cache[blk * 64u + lane];
+                const double s_got = cache[blk * 64u + 32u + lane];
+                if (isnan(c_got) || isnan(s_got) || fabs(c_got - cos(th)) > 2e-5 || fabs(s_got - sin(th)) > 2e-5) {
+                    printf("FAIL [mrope_vision_72] k=%u cos=(%g,%g) sin=(%g,%g)\n", (unsigned) k, c_got, cos(th), s_got, sin(th));
+                    fails++;
+                    break;
+                }
+            }
+        }
+
+        // 3e. Standard RoPE with non-64-aligned tail (n_cache=72 -> n_pairs=36)
+        {
+            sim_rope_cache_init(29.0f, 1.0f, NULL, corr_dims, 72u, 0.0f, 1.0f,
+                                cache, theta_scale, theta_powers, theta_scale_32);
+            for (uint32_t k = 0; k < 36u; ++k) {
+                const double th  = 29.0 * pow((double) theta_scale, (double) k);
+                const uint32_t blk = k / 32u, lane = k % 32u;
+                const double c_got = cache[blk * 64u + lane];
+                const double s_got = cache[blk * 64u + 32u + lane];
+                if (isnan(c_got) || isnan(s_got) || fabs(c_got - cos(th)) > 2e-5 || fabs(s_got - sin(th)) > 2e-5) {
+                    printf("FAIL [rope_std_72] k=%u cos=(%g,%g) sin=(%g,%g)\n", (unsigned) k, c_got, cos(th), s_got, sin(th));
+                    fails++;
+                    break;
+                }
             }
         }
     }
