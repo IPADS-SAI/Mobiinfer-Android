@@ -4275,15 +4275,17 @@ std::vector<int32_t> build_tail_prefill_pf_request(
     params.ema_ns_per_exp = self.pf_ema_ns_per_exp.load(std::memory_order_relaxed);
     params.pack_bytes     = pack_bytes;
     const int pf_cap = llama_moe::prefill_io::compute_tail_prefill_ufs_cap(ufs_cands, pf_score, params);
+    auto score_cmp = [&](int32_t a, int32_t b) {
+        if (pf_score[(size_t) a] != pf_score[(size_t) b]) {
+            return pf_score[(size_t) a] > pf_score[(size_t) b];
+        }
+        return a < b;
+    };
     if ((int) ufs_cands.size() > pf_cap) {
-        std::partial_sort(ufs_cands.begin(), ufs_cands.begin() + pf_cap, ufs_cands.end(),
-            [&](int32_t a, int32_t b) {
-                if (pf_score[(size_t) a] != pf_score[(size_t) b]) {
-                    return pf_score[(size_t) a] > pf_score[(size_t) b];
-                }
-                return a < b;
-            });
+        std::partial_sort(ufs_cands.begin(), ufs_cands.begin() + pf_cap, ufs_cands.end(), score_cmp);
         ufs_cands.resize((size_t) pf_cap);
+    } else if (ufs_cands.size() > 1) {
+        std::sort(ufs_cands.begin(), ufs_cands.end(), score_cmp);
     }
 
     req.reserve(ram_hits.size() + ufs_cands.size());
@@ -4411,6 +4413,14 @@ void llama_moe_slot_runtime::impl::process_prefill_split(
                     if ((size_t) e < bp.planned.size()) bp.planned[(size_t) e] = 1;
                     extra.push_back(e);
                 }
+            }
+            if (extra.size() > 1) {
+                std::sort(extra.begin(), extra.end(), [&](int32_t a, int32_t b) {
+                    if (req_freq[(size_t) a] != req_freq[(size_t) b]) {
+                        return req_freq[(size_t) a] > req_freq[(size_t) b];
+                    }
+                    return a < b;
+                });
             }
             n_miss = (int) extra.size();
             if (!extra.empty()) {
@@ -4567,6 +4577,20 @@ void llama_moe_slot_runtime::impl::process_prefill_chained(
     unique_sum.fetch_add(n_unique, std::memory_order_relaxed);
     bank_unique += (uint64_t) n_unique;
 
+    std::vector<uint32_t> req_freq((size_t) std::max<int32_t>(0, n_expert), 0u);
+    for (size_t i = 0; i < count; ++i) {
+        const int32_t e = experts[i];
+        if (e >= 0 && (size_t) e < req_freq.size()) {
+            ++req_freq[(size_t) e];
+        }
+    }
+    auto freq_cmp = [&](int32_t a, int32_t b) {
+        if (req_freq[(size_t) a] != req_freq[(size_t) b]) {
+            return req_freq[(size_t) a] > req_freq[(size_t) b];
+        }
+        return a < b;
+    };
+
     const int last_prefill_layer = last_moe_layer > first_moe_layer
         ? (last_moe_layer - 1) : last_moe_layer;
     int next_target = -1;
@@ -4616,6 +4640,9 @@ void llama_moe_slot_runtime::impl::process_prefill_chained(
                     bp.planned[(size_t) e] = 1;
                 }
             }
+            if (req_now.size() > 1) {
+                std::sort(req_now.begin(), req_now.end(), freq_cmp);
+            }
             n_miss = (int) req_now.size();
             if (req_now.empty() || prefill_pf_stop_flag) {
                 bp.complete = true;
@@ -4640,6 +4667,9 @@ void llama_moe_slot_runtime::impl::process_prefill_chained(
                     if ((size_t) e < bp.planned.size()) bp.planned[(size_t) e] = 1;
                     extra.push_back(e);
                 }
+            }
+            if (extra.size() > 1) {
+                std::sort(extra.begin(), extra.end(), freq_cmp);
             }
             n_miss = (int) extra.size();
             if (!extra.empty()) {
@@ -4688,6 +4718,13 @@ void llama_moe_slot_runtime::impl::process_prefill_chained(
         }
     }
     if (!fallback_missing.empty()) {
+        if (fallback_missing.size() > 1) {
+            std::sort(fallback_missing.begin(), fallback_missing.end(),
+                [&](const llama_moe_slot_runtime::impl::pending_install & a,
+                    const llama_moe_slot_runtime::impl::pending_install & b) {
+                    return freq_cmp(a.expert, b.expert);
+                });
+        }
         install_pending(state, fallback_missing, /*window_mode=*/false, &bp);
     }
 
@@ -4703,11 +4740,8 @@ void llama_moe_slot_runtime::impl::process_prefill_chained(
     }
     if (n_rows >= 256 && n_expert > 0) {
         state.pf_prev_chunk_freq.assign((size_t) n_expert, 0u);
-        for (size_t i = 0; i < count; ++i) {
-            const int32_t e = experts[i];
-            if (e >= 0 && e < n_expert && state.pf_prev_chunk_freq[(size_t) e] < 65535u) {
-                ++state.pf_prev_chunk_freq[(size_t) e];
-            }
+        for (int32_t e = 0; e < n_expert; ++e) {
+            state.pf_prev_chunk_freq[(size_t) e] = (uint16_t) std::min<uint32_t>(req_freq[(size_t) e], 65535u);
         }
     }
     safe_slots.commit(slots);
@@ -5215,10 +5249,20 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::proce
             } catch (...) { process_lock.acquire(); throw; }
             timing.wall_ns = now_ns() - begin;
         } else {
+            std::vector<uint32_t> pf_freq;
+            if (!window_mode && pf_shared_routes_active && pending.size() > 1 && n_expert > 0) {
+                pf_freq.assign((size_t) n_expert, 0u);
+                for (int32_t e : state.scratch_experts) {
+                    if (e >= 0 && (size_t) e < pf_freq.size()) {
+                        ++pf_freq[(size_t) e];
+                    }
+                }
+            }
             auto demand_guard = !pending.empty()
                 ? adaptive_lookahead.demand_gate().acquire_demand()
                 : llama_moe::demand_priority_gate::demand_scope{};
-            timing = install_pending(state, pending, window_mode);
+            timing = install_pending(state, pending, window_mode, nullptr,
+                                     pf_freq.empty() ? nullptr : &pf_freq);
         }
         loading.complete();
     }

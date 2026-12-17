@@ -2199,9 +2199,11 @@ struct llama_moe_slot_runtime::impl {
     };
     install_timing install_pending_shared_pf(
             layer_state & state, const std::vector<pending_install> & pending,
-            bank_pf_state * pf_ready_dst);
+            bank_pf_state * pf_ready_dst,
+            const std::vector<uint32_t> * expert_priority = nullptr);
     install_timing install_pending(layer_state & state, const std::vector<pending_install> & pending,
-                                   bool window_mode, bank_pf_state * pf_ready_dst = nullptr);
+                                   bool window_mode, bank_pf_state * pf_ready_dst = nullptr,
+                                   const std::vector<uint32_t> * expert_priority = nullptr);
     install_timing install_packed_wave(layer_state & state, std::vector<pending_install> & pending,
                                        bool window_mode, bank_pf_state * pf_ready_dst = nullptr);
     llama_moe::slot_manager::ticket wait_managed(layer_state & st, llama_moe::slot_manager::ticket request,
