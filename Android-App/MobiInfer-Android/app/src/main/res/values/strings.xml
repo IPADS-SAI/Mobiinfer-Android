@@ -559,4 +559,13 @@
     <string name="diagnostics_copied_fallback_toast">已将脱敏诊断报告复制到剪贴板</string>
     <string name="diagnostics_export_failed_toast">导出诊断报告失败</string>
     <string name="share_multiple_partial_toast">已导入第 1 个附件，其余 %1$d 个已忽略</string>
+
+    <!-- Download resiliency & incomplete cache cleanup -->
+    <string name="download_failed_out_of_space">设备存储空间不足，请清理空间后重试</string>
+    <string name="clean_incomplete_downloads">清理未完成下载缓存</string>
+    <string name="clean_incomplete_downloads_busy">模型正在下载中，请暂停或等待完成后再清理</string>
+    <string name="clean_incomplete_downloads_empty">当前没有未完成的下载临时文件</string>
+    <string name="clean_incomplete_downloads_confirm_title">清理未完成下载缓存</string>
+    <string name="clean_incomplete_downloads_confirm_message">检测到 %1$d 个未完成的下载临时文件（共 %2$s）。清理不会影响已完整安装的模型，确定清理吗？</string>
+    <string name="clean_incomplete_downloads_done">已清理 %1$d 个临时文件，释放 %2$s</string>
 </resources>

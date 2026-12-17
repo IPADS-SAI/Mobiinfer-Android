@@ -10,6 +10,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Locale
 
 /**
  * An update offered by the manifest served from mobiinfer.yiguzhaojin.cn.
@@ -79,13 +80,8 @@ object UpdateChecker {
 
             var conn: HttpURLConnection? = null
             try {
-                conn = (URL(manifestUrl(context)).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 8000
-                    readTimeout = 8000
-                    instanceFollowRedirects = true
-                    setRequestProperty("Accept", "application/json")
-                    prefs.getString("etag", null)?.let { setRequestProperty("If-None-Match", it) }
-                }
+                conn = openManifestConnection(manifestUrl(context), prefs.getString("etag", null))
+                    ?: return@withContext UpdateCheck.Failed
                 val code = conn.responseCode
                 if (code == HttpURLConnection.HTTP_NOT_MODIFIED) {
                     prefs.edit().putLong("lastCheck", now).apply()
@@ -126,6 +122,39 @@ object UpdateChecker {
     private fun manifestUrl(context: Context): String =
         context.getString(R.string.update_manifest_url)
 
+    private fun openManifestConnection(startUrl: String, etag: String?): HttpURLConnection? {
+        var current = startUrl
+        for (hop in 0..ApkMirrorSelector.MAX_REDIRECT_HOPS) {
+            if (!ApkMirrorSelector.isSafeHttpsUrl(current)) return null
+            val conn = (URL(current).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 8000
+                readTimeout = 8000
+                instanceFollowRedirects = false
+                setRequestProperty("Accept", "application/json")
+                etag?.let { setRequestProperty("If-None-Match", it) }
+            }
+            val code = try {
+                conn.responseCode
+            } catch (e: Throwable) {
+                conn.disconnect()
+                throw e
+            }
+            if (ApkMirrorSelector.isRedirectStatus(code)) {
+                val location = conn.getHeaderField("Location")
+                conn.disconnect()
+                val next = ApkMirrorSelector.resolveSafeRedirect(current, location, hop)
+                if (next == null) {
+                    Log.w(TAG, "blocked unsafe manifest redirect from $current")
+                    return null
+                }
+                current = next
+                continue
+            }
+            return conn
+        }
+        return null
+    }
+
     private fun readCapped(conn: HttpURLConnection, cap: Int): String? {
         if (conn.contentLengthLong > cap) {
             Log.w(TAG, "manifest larger than $cap bytes")
@@ -158,16 +187,20 @@ object UpdateChecker {
         // 30 MB that can never install.
         val debugBuild = (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
         val o = if (debugBuild) root.optJSONObject("debug") ?: root else root
-        val urls = o.optJSONArray("apkUrls")
-            ?.let { array -> List(array.length()) { array.getString(it) } }
-            ?.filter { it.startsWith("https://") }
+        val rawUrlArray = o.optJSONArray("apkUrls") ?: o.optJSONArray("apk_urls")
+        val rawUrls = rawUrlArray
+            ?.let { array -> List(array.length()) { array.optString(it) } }
             .orEmpty()
+        val singleUrl = o.optString("apkUrl").ifBlank { o.optString("apk_url") }
+        val urls = ApkMirrorSelector.normalizeMirrorUrls(rawUrls, singleUrl)
         if (urls.isEmpty()) return null
+        val sha256 = o.optString("sha256").ifBlank { o.optString("apk_sha256") }.trim().lowercase(Locale.ROOT)
+        if (!ApkMirrorSelector.isValidSha256Hex(sha256)) return null
         UpdateInfo(
             versionCode = o.getLong("versionCode"),
             versionName = o.optString("versionName"),
-            sha256 = o.getString("sha256").lowercase(),
-            sizeBytes = o.optLong("sizeBytes", 0L),
+            sha256 = sha256,
+            sizeBytes = o.optLong("sizeBytes", o.optLong("size_bytes", 0L)),
             apkUrls = urls,
             notes = pickNotes(context, o),
             minSupportedVersionCode = o.optLong("minSupportedVersionCode", 0L),
