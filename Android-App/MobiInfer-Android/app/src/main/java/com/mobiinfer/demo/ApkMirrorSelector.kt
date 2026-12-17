@@ -53,6 +53,7 @@ object ApkMirrorSelector {
             val uri = URI(trimmed)
             val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return false
             if (scheme != "https") return false
+            if (!uri.rawUserInfo.isNullOrEmpty() || uri.userInfo != null) return false
             val host = uri.host?.trim().orEmpty()
             host.isNotEmpty()
         } catch (_: Exception) {

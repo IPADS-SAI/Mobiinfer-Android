@@ -10,6 +10,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Locale
 
 /**
  * An update offered by the manifest served from mobiinfer.yiguzhaojin.cn.
@@ -193,7 +194,7 @@ object UpdateChecker {
         val singleUrl = o.optString("apkUrl").ifBlank { o.optString("apk_url") }
         val urls = ApkMirrorSelector.normalizeMirrorUrls(rawUrls, singleUrl)
         if (urls.isEmpty()) return null
-        val sha256 = o.optString("sha256").trim().lowercase()
+        val sha256 = o.optString("sha256").ifBlank { o.optString("apk_sha256") }.trim().lowercase(Locale.ROOT)
         if (!ApkMirrorSelector.isValidSha256Hex(sha256)) return null
         UpdateInfo(
             versionCode = o.getLong("versionCode"),

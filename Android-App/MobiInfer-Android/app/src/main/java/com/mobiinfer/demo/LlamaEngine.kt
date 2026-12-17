@@ -34,6 +34,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.channels.FileLock
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 sealed class LlamaState {
@@ -907,6 +908,7 @@ class LlamaEngine private constructor(
             coroutineScope {
                 val winnerSlot = CompletableDeferred<RaceWinner>()
                 val failedCount = AtomicInteger(0)
+                val saw416Reset = AtomicBoolean(false)
                 val totalSources = sources.size
                 val openConns = ConcurrentHashMap<Int, HttpURLConnection>()
 
@@ -944,9 +946,7 @@ class LlamaEngine private constructor(
                                     DownloadCleanupHelper.Range416Action.RESET_AND_RETRY -> {
                                         val localLen = tmpFile.length()
                                         Log.w(TAG, "race[$idx] ${src.label}: HTTP 416 mismatch (local=$localLen server=$totalLen)")
-                                        if (!winnerSlot.isCompleted) {
-                                            tmpFile.delete()
-                                        }
+                                        saw416Reset.set(true)
                                         throw RuntimeException("${src.label}: HTTP 416 mismatch (local=$localLen != server=$totalLen)")
                                     }
                                 }
@@ -985,7 +985,20 @@ class LlamaEngine private constructor(
                     }
                 }
 
-                val winner = winnerSlot.await()
+                val winner = try {
+                    winnerSlot.await()
+                } catch (e: Throwable) {
+                    jobs.forEach { it.cancel() }
+                    openConns.values.forEach { runCatching { it.disconnect() } }
+                    if (e !is CancellationException && saw416Reset.get()) {
+                        withContext(NonCancellable) {
+                            jobs.forEach { it.join() }
+                        }
+                        Log.w(TAG, "$fileName: all sources failed with HTTP 416 mismatch; resetting stale .tmp")
+                        tmpFile.delete()
+                    }
+                    throw e
+                }
                 sink.message(context.getString(R.string.download_race_winner, winner.source, fileName))
                 Log.i(TAG, "race winner for $fileName: idx=${winner.index} source=${winner.source} code=${winner.responseCode}")
 

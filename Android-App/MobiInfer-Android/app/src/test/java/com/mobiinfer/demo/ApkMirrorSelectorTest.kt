@@ -19,6 +19,9 @@ class ApkMirrorSelectorTest {
                 "file:///sdcard/app.apk",
                 "javascript:alert(1)",
                 "https:///missing-host.apk",
+                "https://user:pass@evil.example.com/app.apk",
+                "https://trusted.example.com@evil.example.com/app.apk",
+                "https://@evil.example.com/app.apk",
                 "https://evil.example.com/app.apk\r\nX-Injected: 1",
                 primary, // duplicate
                 fallback
@@ -95,6 +98,22 @@ class ApkMirrorSelectorTest {
             ApkMirrorSelector.resolveSafeRedirect(
                 currentUrl = start,
                 locationHeader = "https://cdn.example.net/a\r\nb.apk",
+                hopCount = 0
+            )
+        )
+
+        // Protocol-relative and absolute credential/@-spoofing redirects MUST be blocked.
+        assertNull(
+            ApkMirrorSelector.resolveSafeRedirect(
+                currentUrl = start,
+                locationHeader = "//user:pass@evil.example.com/app.apk",
+                hopCount = 0
+            )
+        )
+        assertNull(
+            ApkMirrorSelector.resolveSafeRedirect(
+                currentUrl = start,
+                locationHeader = "https://trusted.example.com@evil.example.com/app.apk",
                 hopCount = 0
             )
         )

@@ -548,7 +548,7 @@ class ModelManagerActivity : AppCompatActivity() {
 
     private fun onCleanIncompleteDownloadsClicked() {
         if (isDestroyed || isFinishing) return
-        if (ModelDownloadController.isRunning) {
+        if (ModelStorage.isAnyDownloadActive()) {
             Toast.makeText(this, R.string.clean_incomplete_downloads_busy, Toast.LENGTH_SHORT).show()
             return
         }
@@ -579,7 +579,7 @@ class ModelManagerActivity : AppCompatActivity() {
                     )
                 )
                 .setPositiveButton(R.string.confirm) { _, _ ->
-                    if (ModelDownloadController.isRunning) {
+                    if (ModelStorage.isAnyDownloadActive()) {
                         Toast.makeText(
                             this@ModelManagerActivity,
                             R.string.clean_incomplete_downloads_busy,
@@ -593,7 +593,7 @@ class ModelManagerActivity : AppCompatActivity() {
                             withContext(Dispatchers.IO) {
                                 ModelStorage.cleanIncompleteDownloads(
                                     applicationContext,
-                                    isDownloadActive = ModelDownloadController.isRunning
+                                    isDownloadActive = ModelStorage.isAnyDownloadActive()
                                 )
                             }
                         } finally {
@@ -611,6 +611,9 @@ class ModelManagerActivity : AppCompatActivity() {
                                 ).show()
                             }
                             is DownloadCleanupHelper.CleanupResult.Cleaned -> {
+                                if (ModelDownloadController.status.value is ModelDownloadController.Status.Paused) {
+                                    ModelDownloadController.acknowledge()
+                                }
                                 refreshStates()
                                 Toast.makeText(
                                     this@ModelManagerActivity,

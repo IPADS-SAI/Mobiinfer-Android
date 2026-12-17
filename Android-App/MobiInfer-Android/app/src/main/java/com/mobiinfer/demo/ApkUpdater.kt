@@ -18,6 +18,7 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Downloads an update APK from the mirror list in update.json and installs it
@@ -34,6 +35,10 @@ import java.security.MessageDigest
 object ApkUpdater {
     private const val TAG = "ApkUpdater"
     private const val BUFFER_SIZE = 64 * 1024
+    private val activeDownloads = AtomicInteger(0)
+
+    val isDownloading: Boolean
+        get() = activeDownloads.get() > 0
 
     /** Same path as the cache-path declared in res/xml/file_paths.xml. */
     fun apkFile(context: Context): File = File(context.cacheDir, "updates/update.apk")
@@ -72,43 +77,48 @@ object ApkUpdater {
         val out = apkFile(context)
         val updatesDir = out.parentFile
         updatesDir?.mkdirs()
-        cleanStaleCache(context)
+        activeDownloads.incrementAndGet()
+        try {
+            cleanStaleCache(context)
 
-        if (info.sizeBytes > 0L && updatesDir != null) {
-            val avail = try {
-                StatFs(updatesDir.absolutePath).availableBytes
-            } catch (_: Exception) {
-                -1L
-            }
-            val decision = StoragePreflight.decideDownloadSpace(
-                requiredBytes = info.sizeBytes,
-                availableBytes = avail,
-                safetyMarginBytes = ApkMirrorSelector.DEFAULT_APK_SAFETY_MARGIN_BYTES
-            )
-            if (!decision.hasEnoughSpace) {
-                Log.w(TAG, "insufficient cache space for OTA APK: need=${decision.requiredBytesWithMargin} avail=${decision.availableBytes}")
-                return@withContext null
-            }
-        }
-
-        for (url in mirrors) {
-            ensureActive()
-            try {
-                if (fetch(url, out, info, onProgress) && isInstallable(context, out)) {
-                    return@withContext out
+            if (info.sizeBytes > 0L && updatesDir != null) {
+                val avail = try {
+                    StatFs(updatesDir.absolutePath).availableBytes
+                } catch (_: Exception) {
+                    -1L
                 }
-                Log.w(TAG, "rejected $url")
-            } catch (e: CancellationException) {
-                File(out.parentFile, "update.apk.part").delete()
-                throw e
-            } catch (t: Throwable) {
-                Log.w(TAG, "failed $url: ${t.javaClass.simpleName}")
-            } finally {
-                File(out.parentFile, "update.apk.part").delete()
+                val decision = StoragePreflight.decideDownloadSpace(
+                    requiredBytes = info.sizeBytes,
+                    availableBytes = avail,
+                    safetyMarginBytes = ApkMirrorSelector.DEFAULT_APK_SAFETY_MARGIN_BYTES
+                )
+                if (!decision.hasEnoughSpace) {
+                    Log.w(TAG, "insufficient cache space for OTA APK: need=${decision.requiredBytesWithMargin} avail=${decision.availableBytes}")
+                    return@withContext null
+                }
             }
+
+            for (url in mirrors) {
+                ensureActive()
+                try {
+                    if (fetch(url, out, info, onProgress) && isInstallable(context, out)) {
+                        return@withContext out
+                    }
+                    Log.w(TAG, "rejected $url")
+                } catch (e: CancellationException) {
+                    File(out.parentFile, "update.apk.part").delete()
+                    throw e
+                } catch (t: Throwable) {
+                    Log.w(TAG, "failed $url: ${t.javaClass.simpleName}")
+                } finally {
+                    File(out.parentFile, "update.apk.part").delete()
+                }
+            }
+            out.delete()
+            null
+        } finally {
+            activeDownloads.decrementAndGet()
         }
-        out.delete()
-        null
     }
 
     private fun openHttpsFollowingSafeRedirects(startUrl: String): HttpURLConnection? {

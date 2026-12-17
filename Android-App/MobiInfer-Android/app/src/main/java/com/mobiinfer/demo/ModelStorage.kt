@@ -330,12 +330,17 @@ object ModelStorage {
         File(context.cacheDir, "updates")
     )
 
+    fun hasLiveSharedDownloads(): Boolean = liveSharedDownloads.isNotEmpty()
+
+    fun isAnyDownloadActive(): Boolean =
+        ModelDownloadController.isRunning || hasLiveSharedDownloads() || ApkUpdater.isDownloading
+
     fun scanIncompleteDownloads(context: Context): DownloadCleanupHelper.IncompleteDownloadStats =
         DownloadCleanupHelper.scanIncompleteFiles(incompleteDownloadRoots(context))
 
     fun cleanIncompleteDownloads(
         context: Context,
-        isDownloadActive: Boolean
+        isDownloadActive: Boolean = isAnyDownloadActive()
     ): DownloadCleanupHelper.CleanupResult =
         DownloadCleanupHelper.cleanIncompleteFiles(
             roots = incompleteDownloadRoots(context),
