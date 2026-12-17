@@ -300,4 +300,19 @@ static inline void hvx_scale_vec_f32_aa(uint8_t * restrict dst, const uint8_t * 
     }
 }
 
+static inline void hvx_scale_vec_f32_inplace(uint8_t * restrict dst, const uint32_t n, HVX_Vector vs) {
+    assert(((size_t) dst & 127u) == 0);
+    HVX_Vector * restrict vdst = (HVX_Vector * restrict) dst;
+    const uint32_t nvec = n / VLEN_FP32;
+    const uint32_t nloe = n % VLEN_FP32;
+    uint32_t i = 0;
+    #pragma unroll(4)
+    for (; i < nvec; ++i) {
+        vdst[i] = HVX_OP_MUL_F32(vdst[i], vs);
+    }
+    if (nloe) {
+        hvx_vec_store_a(&vdst[i], nloe * sizeof(float), HVX_OP_MUL_F32(vdst[i], vs));
+    }
+}
+
 #endif /* HVX_FA_KERNELS_H */
