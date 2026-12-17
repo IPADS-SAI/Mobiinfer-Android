@@ -359,11 +359,13 @@ llama_moe_slot_runtime::impl::impl(const llama_model & model) :
             disable_chunk_paging_after_window_loss(
                 "decode tensor binding failed: " + fail, "binding failure");
         } else if (decode_window > 0) {
+            const bool ref_pack_ok = first_moe_layer >= 0 && (size_t) first_moe_layer < layers.size() &&
+                layers[(size_t) first_moe_layer].dec_pack_ok;
             moe_log("decode-cache: %d 层绑定 decode 张量（每层 %d = cache %d + prefetch %d slot，pack %s）",
                     (int) std::count_if(layers.begin(), layers.end(),
                         [](const layer_state & st) { return !st.dec_bindings.empty(); }),
                     (int) (decode_window + prefetch_slots), (int) decode_window,
-                    (int) prefetch_slots, layers[0].dec_pack_ok ? "ok" : "off");
+                    (int) prefetch_slots, ref_pack_ok ? "ok" : "off");
         }
     }
     // chunk 分页：arena 与 dec binding 都已就绪，只保留 base chunk 的显式映射，
@@ -650,10 +652,13 @@ void llama_moe_slot_runtime::impl::resolve_decode_window() {
 
     const int32_t n_moe_layers = model.moe_experts_layer_count();
     const size_t total = (size_t) decode_window * (size_t) n_moe_layers;
+    const size_t ref_pack_bytes = (first_moe_layer >= 0 && (size_t) first_moe_layer < layers.size())
+        ? layers[(size_t) first_moe_layer].pack_bytes
+        : 0;
     moe_log("decode-cache: on cache=%d + prefetch=%d slots/layer × %d 层 = %zu slots "
             "(%.0f MiB，%s)",
             (int) decode_window, (int) prefetch_slots, (int) n_moe_layers, total,
-            (double) total * (double) layers[0].pack_bytes / 1024.0 / 1024.0,
+            (double) total * (double) ref_pack_bytes / 1024.0 / 1024.0,
             dynamic_window ? "独立 decode arena（prefill bank 常驻）"
                            : format("与 %d-slot 的 prefill 共享 bank 同处一块 base", (int) n_slots).c_str());
 }

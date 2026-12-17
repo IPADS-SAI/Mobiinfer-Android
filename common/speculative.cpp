@@ -3089,9 +3089,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 const float eff_p_min     = plan.p_min;
                 const float eff_p_min_ext = plan.p_min_ext;
                 const int32_t n_base_pos  = plan.n_base_pos;
-                const float * conf = (eff_p_min > 0.0f || eff_p_min_ext > 0.0f || adapt_len_cfg.enabled)
+                const float * raw_conf = (eff_p_min > 0.0f || eff_p_min_ext > 0.0f || adapt_len_cfg.enabled)
                     ? llama_get_embeddings_pre_norm(ctx_dft)
                     : nullptr;
+                const float * conf = (raw_conf && llama_pre_norm_valid(ctx_dft)) ? raw_conf : nullptr;
                 const int32_t lim = std::min<int32_t>(n_block_tokens, plan.n_max);
                 float cum_p = 1.0f;
                 std::vector<float> cand_probs;
