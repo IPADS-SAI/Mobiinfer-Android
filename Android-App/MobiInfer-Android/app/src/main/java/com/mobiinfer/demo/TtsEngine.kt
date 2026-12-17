@@ -4,15 +4,17 @@ import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 
 sealed class TtsState {
     object Uninitialized : TtsState()
@@ -29,17 +31,23 @@ class TtsEngine private constructor(
     companion object {
         private val TAG = TtsEngine::class.java.simpleName
 
+        // Shared single-thread dispatcher across instances so a quick re-open
+        // serializes init/load strictly after the previous instance's nativeOmniFree().
+        @OptIn(ExperimentalCoroutinesApi::class)
+        private val nativeDispatcher = Dispatchers.IO.limitedParallelism(1)
+
         @Volatile
         private var instance: TtsEngine? = null
 
         fun getInstance(context: Context): TtsEngine =
             instance ?: synchronized(this) {
-                TtsEngine(context).also { instance = it }
+                instance ?: TtsEngine(context.applicationContext).also { instance = it }
             }
     }
 
-    private val ttsDispatcher = Dispatchers.IO.limitedParallelism(1)
+    private val ttsDispatcher = nativeDispatcher
     private val ttsScope = CoroutineScope(ttsDispatcher + SupervisorJob())
+    private val destroyed = AtomicBoolean(false)
 
     private val _state = MutableStateFlow<TtsState>(TtsState.Uninitialized)
     val state: StateFlow<TtsState> = _state.asStateFlow()
@@ -149,14 +157,23 @@ class TtsEngine private constructor(
     }
 
     fun destroy() {
-        ttsScope.launch {
-            if (isLoaded) {
-                nativeOmniFree()
-                isLoaded = false
-                Log.i(TAG, "TTS engine destroyed")
+        if (!destroyed.compareAndSet(false, true)) return
+        synchronized(Companion) {
+            if (instance === this) instance = null
+        }
+        ttsScope.launch(NonCancellable) {
+            try {
+                if (isLoaded) {
+                    nativeOmniFree()
+                    isLoaded = false
+                    Log.i(TAG, "TTS engine destroyed")
+                }
+            } catch (e: Throwable) {
+                Log.w(TAG, "TTS native teardown failed", e)
+            } finally {
+                _state.value = TtsState.Uninitialized
+                ttsScope.cancel()
             }
-        }.invokeOnCompletion {
-            ttsScope.cancel()
         }
     }
 }

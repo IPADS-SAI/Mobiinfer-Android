@@ -274,6 +274,13 @@ object ConversationStore {
     }
 
     /**
+     * Generates a fresh transient conversation ID without touching disk or
+     * acquiring the store lock. The backing directory is created lazily on
+     * [save] once the conversation has content.
+     */
+    fun newDraftId(): String = UUID.randomUUID().toString()
+
+    /**
      * Creates a transient "new conversation" draft.  It is intentionally NOT
      * added to the index yet: an empty conversation should never show up in
      * the history list.  It is promoted into the index by [save] once it has
@@ -283,7 +290,7 @@ object ConversationStore {
     fun create(context: Context): ConversationMeta {
         val now = System.currentTimeMillis()
         val meta = ConversationMeta(
-            id = UUID.randomUUID().toString(),
+            id = newDraftId(),
             title = DEFAULT_TITLE,
             createdAt = now,
             updatedAt = now

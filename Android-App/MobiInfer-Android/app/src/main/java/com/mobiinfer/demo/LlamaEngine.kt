@@ -271,12 +271,19 @@ class LlamaEngine private constructor(
         fun setImageNegativePrompt(context: Context, prompt: String) = ModelPrefsStore.setImageNegativePrompt(context, prompt)
         fun imageOutputDir(context: Context): File = ModelPrefsStore.imageOutputDir(context)
 
+        // Single-thread dispatcher shared across LlamaEngine lifetimes so an
+        // async destroy() teardown finishes native unload()/shutdown() strictly
+        // before any newly created instance initializes the global C++ runtime.
+        @OptIn(ExperimentalCoroutinesApi::class)
+        private val nativeDispatcher = Dispatchers.IO.limitedParallelism(1)
+
         fun getInstance(context: Context): LlamaEngine =
             instance ?: synchronized(this) {
                 instance?.let { return@synchronized it }
-                val nativeLibDir = context.applicationInfo.nativeLibraryDir
+                val appContext = context.applicationContext
+                val nativeLibDir = appContext.applicationInfo.nativeLibraryDir
                 require(nativeLibDir.isNotBlank()) { "Expected a valid native library path!" }
-                LlamaEngine(context, nativeLibDir).also { instance = it }
+                LlamaEngine(appContext, nativeLibDir).also { instance = it }
             }
 
         fun getSelectedModel(context: Context): ModelInfo = ModelPrefsStore.getSelectedModel(context, getActiveBackend())
@@ -1463,9 +1470,9 @@ class LlamaEngine private constructor(
     @Volatile
     private var _nativeCallTimedOut = false
 
-    @ExperimentalCoroutinesApi
-    private val llamaDispatcher = Dispatchers.IO.limitedParallelism(1)
+    private val llamaDispatcher = nativeDispatcher
     private val llamaScope = CoroutineScope(llamaDispatcher + SupervisorJob())
+    private val destroyed = AtomicBoolean(false)
 
     @Volatile
     private var loadedElasticResize = false
@@ -1858,6 +1865,9 @@ class LlamaEngine private constructor(
 
     suspend fun loadModel(pathToModel: String, pathToMmproj: String? = null, fromApiSettings: Boolean = false) =
         withContext(llamaDispatcher) {
+            if (destroyed.get()) {
+                throw CancellationException("LlamaEngine has been destroyed")
+            }
             check(!_nativeCallTimedOut) {
                 "A previous native call timed out. Restart the app before loading a model."
             }
@@ -2734,40 +2744,52 @@ class LlamaEngine private constructor(
     }
 
     fun destroy() {
+        if (!destroyed.compareAndSet(false, true)) return
         _cancelGeneration = true
+        loadedModelId = null
+        synchronized(Companion) {
+            if (instance === this) instance = null
+        }
         if (_nativeCallTimedOut) {
             Log.w(TAG, "Skipping native destroy after timeout; restart the app")
             pressureController.shutdown()
             llamaScope.cancel()
+            _state.value = LlamaState.Uninitialized
             return
         }
-        runBlocking(llamaDispatcher) {
-            pressureController.shutdown()
-            loadedElasticResize = false
-            loadedKvPaged = false
-            loadedContextSize = 0
-            _readyForSystemPrompt = false
-            settingsChatSetupPending = false
-            appliedSystemPrompt = null
-            _mmprojLoaded = false
-            _localApiPort.value = 0
-            if (nativeLoaded) {
-                stopLocalApiNative()
-                when (_state.value) {
-                    is LlamaState.Uninitialized -> {}
-                    is LlamaState.Initialized -> shutdown()
-                    else -> { unload(); shutdown() }
+        // Dispatch native teardown onto the shared serial nativeDispatcher so
+        // Activity.onDestroy() never blocks the main thread (ANR), while any
+        // subsequently created LlamaEngine instance still serializes its init
+        // strictly after this unload()/shutdown() finishes.
+        llamaScope.launch(NonCancellable) {
+            try {
+                pressureController.shutdown()
+                loadedElasticResize = false
+                loadedKvPaged = false
+                loadedContextSize = 0
+                _readyForSystemPrompt = false
+                settingsChatSetupPending = false
+                appliedSystemPrompt = null
+                _mmprojLoaded = false
+                _localApiPort.value = 0
+                if (nativeLoaded) {
+                    stopLocalApiNative()
+                    when (_state.value) {
+                        is LlamaState.Uninitialized -> {}
+                        is LlamaState.Initialized -> shutdown()
+                        else -> { unload(); shutdown() }
+                    }
+                    synchronized(dmaPaceLock) {
+                        nativeLoaded = false
+                    }
                 }
-                synchronized(dmaPaceLock) {
-                    nativeLoaded = false
-                }
+            } catch (e: Throwable) {
+                Log.w(TAG, "Native teardown failed during destroy()", e)
+            } finally {
+                loadedModelId = null
+                _state.value = LlamaState.Uninitialized
+                llamaScope.cancel()
             }
-        }
-        loadedModelId = null
-        llamaScope.cancel()
-        _state.value = LlamaState.Uninitialized
-        synchronized(Companion) {
-            if (instance === this) instance = null
         }
     }
 

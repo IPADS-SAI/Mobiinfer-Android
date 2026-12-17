@@ -30,6 +30,7 @@ import com.google.android.material.color.MaterialColors
 import com.google.android.material.progressindicator.LinearProgressIndicator
 import io.noties.markwon.Markwon
 import io.noties.markwon.ext.tables.TablePlugin
+import java.util.concurrent.Executors
 
 class ChatAdapter(
     private val markwon: Markwon,
@@ -61,6 +62,9 @@ class ChatAdapter(
         // list is submitted, and re-decoding a 1-2 MB PNG on the main thread on
         // each pass would stutter while the next image streams in.
         private val bitmapCache = androidx.collection.LruCache<String, Bitmap>(6)
+        private val imageDecodeExecutor = Executors.newFixedThreadPool(2) { r ->
+            Thread(r, "chat-image-decode").apply { isDaemon = true }
+        }
 
         /**
          * The name of the selected checkpoint for a bound row, or null.
@@ -456,10 +460,22 @@ class ChatAdapter(
         if (holder is DownloadPromptViewHolder && holder == activeDownloadHolder) {
             activeDownloadHolder = null
         }
-        if (holder is ImageResultViewHolder && holder == activeImageHolder) {
-            activeImageHolder = null
-            activeImageId = -1L
+        if (holder is ImageResultViewHolder) {
+            holder.clearPendingDecode()
+            if (holder == activeImageHolder) {
+                activeImageHolder = null
+                activeImageId = -1L
+            }
         }
+    }
+
+    override fun onDetachedFromRecyclerView(recyclerView: RecyclerView) {
+        super.onDetachedFromRecyclerView(recyclerView)
+        streamRenderHandler.removeCallbacks(flushStreamRender)
+        activeAiHolder = null
+        activeDownloadHolder = null
+        activeImageHolder = null
+        activeImageId = -1L
     }
 
     inner class WelcomeViewHolder(itemView: View) : RecyclerView.ViewHolder(itemView) {
@@ -627,6 +643,31 @@ class ChatAdapter(
         private var progressItemId: Long = -1L
         private var maxProgress: Float = 0f
 
+        fun clearPendingDecode() {
+            boundPath = null
+        }
+
+        private fun applyFinishedImageUi(item: ChatMessage.ImageResult, path: String, bitmap: Bitmap?) {
+            ivResult.setImageBitmap(bitmap)
+            val available = bitmap != null
+            ivResult.visibility = if (available) View.VISIBLE else View.GONE
+            tvHint.visibility = if (available) View.VISIBLE else View.GONE
+            // Only a finished picture can be redrawn, and only for a
+            // draw the user asked for: a tool call belongs to the model
+            // turn that asked for it.
+            tvReseed.visibility =
+                if (available && !item.requestedByModel && onImageReseed != null) View.VISIBLE else View.GONE
+            tvReseed.setOnClickListener { onImageReseed?.invoke(item.id) }
+            // Tap opens the picture full screen, long-press offers to
+            // save it; both are also reachable from the viewer.
+            ivResult.setOnClickListener { if (available) onImageClick?.invoke(path) }
+            ivResult.setOnLongClickListener {
+                if (available) onImageLongClick?.invoke(path)
+                available
+            }
+            tvHint.setOnClickListener { if (available) onImageClick?.invoke(path) }
+        }
+
         fun bind(item: ChatMessage.ImageResult) {
             val ctx = itemView.context
             // A recycled view may still hold the previous draw's high-water mark;
@@ -654,6 +695,7 @@ class ChatAdapter(
 
             when {
                 item.isGenerating -> {
+                    boundPath = null
                     layoutProgress.visibility = View.VISIBLE
                     tvError.visibility = View.GONE
                     tvHint.visibility = View.GONE
@@ -676,6 +718,7 @@ class ChatAdapter(
                     }
                 }
                 item.error != null -> {
+                    boundPath = null
                     layoutProgress.visibility = View.GONE
                     ivResult.visibility = View.GONE
                     tvHint.visibility = View.GONE
@@ -693,34 +736,36 @@ class ChatAdapter(
                     tvError.visibility = View.GONE
                     val path = item.pngPath
                     if (path == null) {
+                        boundPath = null
+                        ivResult.setImageDrawable(null)
                         ivResult.visibility = View.GONE
+                        tvHint.visibility = View.GONE
+                        tvReseed.visibility = View.GONE
                         return
                     }
-                    ivResult.visibility = View.VISIBLE
-                    if (boundPath != path) {
+                    val cached = bitmapCache[path]
+                    if (cached != null) {
                         boundPath = path
-                        val bitmap = bitmapCache[path] ?: runCatching {
-                            ImageOutput.decodeForDisplay(path)
-                        }.getOrNull()?.also { bitmapCache.put(path, it) }
-                        ivResult.setImageBitmap(bitmap)
-                        ivResult.visibility = if (bitmap != null) View.VISIBLE else View.GONE
+                        applyFinishedImageUi(item, path, cached)
+                    } else if (boundPath != path) {
+                        // Decode off the main thread to avoid jank/ANR while
+                        // scrolling or opening conversations with generated PNGs.
+                        boundPath = path
+                        ivResult.setImageDrawable(null)
+                        ivResult.visibility = View.GONE
+                        tvHint.visibility = View.GONE
+                        tvReseed.visibility = View.GONE
+                        imageDecodeExecutor.execute {
+                            val decoded = runCatching {
+                                ImageOutput.decodeForDisplay(path)
+                            }.getOrNull()?.also { bitmapCache.put(path, it) }
+                            streamRenderHandler.post {
+                                if (boundPath == path) {
+                                    applyFinishedImageUi(item, path, decoded)
+                                }
+                            }
+                        }
                     }
-                    val available = ivResult.drawable != null
-                    tvHint.visibility = if (available) View.VISIBLE else View.GONE
-                    // Only a finished picture can be redrawn, and only for a
-                    // draw the user asked for: a tool call belongs to the model
-                    // turn that asked for it.
-                    tvReseed.visibility =
-                        if (available && !item.requestedByModel && onImageReseed != null) View.VISIBLE else View.GONE
-                    tvReseed.setOnClickListener { onImageReseed?.invoke(item.id) }
-                    // Tap opens the picture full screen, long-press offers to
-                    // save it; both are also reachable from the viewer.
-                    ivResult.setOnClickListener { if (available) onImageClick?.invoke(path) }
-                    ivResult.setOnLongClickListener {
-                        if (available) onImageLongClick?.invoke(path)
-                        available
-                    }
-                    tvHint.setOnClickListener { if (available) onImageClick?.invoke(path) }
                 }
             }
         }

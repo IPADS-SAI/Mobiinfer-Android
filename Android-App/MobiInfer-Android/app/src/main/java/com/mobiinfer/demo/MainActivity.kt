@@ -99,6 +99,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var conversationAdapter: ConversationAdapter
 
     private var currentConversationId: String? = null
+    private var conversationLoadJob: Job? = null
+    private var conversationListJob: Job? = null
+    private var conversationLoadToken = 0L
+    private var isLoadingConversation = false
     // Set when the UI is showing a conversation whose history still needs to be
     // pushed into the engine (cold start, model reload, or conversation switch).
     private var pendingRestore = false
@@ -176,6 +180,7 @@ class MainActivity : AppCompatActivity() {
     // the downloaded APK kept while the user grants "install unknown apps".
     private var updateCheckStarted = false
     private var updatePrompt: AlertDialog? = null
+    private var updateProgressDialog: AlertDialog? = null
     private var pendingInstall: File? = null
 
     // Returning from "install unknown apps" must resume the install even if the
@@ -249,7 +254,11 @@ class MainActivity : AppCompatActivity() {
         } else {
             // Fresh launch: always begin a new conversation.  It stays a draft
             // (not in the history list) until the user actually sends something.
-            openConversation(ConversationStore.create(applicationContext).id, restoreContext = false)
+            openConversation(
+                ConversationStore.newDraftId(),
+                restoreContext = false,
+                isFreshDraft = true
+            )
         }
 
         setupClickListeners()
@@ -279,6 +288,7 @@ class MainActivity : AppCompatActivity() {
         if (generationJob?.isActive == true ||
             isProcessingVideo ||
             isExtractingDocument ||
+            isLoadingConversation ||
             isInlineModelLoad ||
             isInlineDownloading
         ) {
@@ -549,10 +559,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshConversationList() {
-        conversationAdapter.submit(
-            ConversationStore.list(applicationContext),
-            currentConversationId
-        )
+        val appCtx = applicationContext
+        conversationListJob?.cancel()
+        conversationListJob = lifecycleScope.launch {
+            val items = withContext(Dispatchers.IO) {
+                ConversationStore.list(appCtx)
+            }
+            if (isDestroyed || isFinishing) return@launch
+            conversationAdapter.submit(items, currentConversationId)
+        }
     }
 
     /**
@@ -583,13 +598,19 @@ class MainActivity : AppCompatActivity() {
         imageGenerationToken++
     }
 
-    private fun openConversation(id: String, restoreContext: Boolean) {
+    private fun openConversation(
+        id: String,
+        restoreContext: Boolean,
+        isFreshDraft: Boolean = false
+    ) {
         // Switching conversations must abort the in-flight generation; otherwise
         // it keeps running against a cleared message list (wasted compute, and
         // the new chat's input stays disabled until it finishes). The draw goes
         // with it: its result would otherwise land in the new conversation.
         cancelActiveGeneration()
         cancelImageJob()
+        conversationLoadJob?.cancel()
+        val loadToken = ++conversationLoadToken
         // The selection is global, but leaving an image conversation for a chat
         // one leaves the multi-GB image stack resident with nothing to use it.
         // Drop it when the model that is selected now is not the loaded one.
@@ -598,32 +619,77 @@ class MainActivity : AppCompatActivity() {
         ) {
             releaseImageEngine()
         }
-        persistCurrentConversation()
+        if (!isLoadingConversation) {
+            persistCurrentConversation()
+        }
         currentConversationId = id
-        ConversationStore.setCurrentId(applicationContext, id)
+        isImagePrefilled = false
+        pendingImageProcessingMs = null
+        clearAttachedDocument()
 
-        messages.clear()
-        val loaded = ConversationStore.load(applicationContext, id)
-        val selectedModel = LlamaEngine.getSelectedModel(applicationContext)
-        if (loaded.isEmpty()) {
+        val appCtx = applicationContext
+        if (isFreshDraft) {
+            isLoadingConversation = false
+            messages.clear()
+            val selectedModel = LlamaEngine.getSelectedModel(appCtx)
             messages.add(
                 ChatMessage.WelcomeCard(
                     isTextOnly = !isSelectedModelVisionAvailable(selectedModel),
                     isImageMode = selectedModel.isImage && isImageMode()
                 )
             )
+            messageIdCounter = 1L
+            chatAdapter.submitList(messages.toList())
+            pendingRestore = false
+            if (!isBusy()) {
+                enableInput(true)
+            }
+            conversationLoadJob = lifecycleScope.launch {
+                val list = withContext(Dispatchers.IO) {
+                    ConversationStore.setCurrentId(appCtx, id)
+                    ConversationStore.list(appCtx)
+                }
+                if (loadToken != conversationLoadToken || isDestroyed || isFinishing) return@launch
+                conversationAdapter.submit(list, currentConversationId)
+            }
+            return
         }
-        messages.addAll(loaded)
-        messageIdCounter = (loaded.maxOfOrNull { it.id } ?: 0L) + 1L
-        isImagePrefilled = false
-        pendingImageProcessingMs = null
-        clearAttachedDocument()
-        chatAdapter.submitList(messages.toList())
-        refreshConversationList()
 
-        pendingRestore = restoreContext && loaded.isNotEmpty()
-        if (pendingRestore && ::engine.isInitialized && engine.state.value is LlamaState.ModelReady) {
-            restoreCurrentConversationHistory()
+        isLoadingConversation = true
+        pendingRestore = false
+        messages.clear()
+        chatAdapter.submitList(emptyList())
+        enableInput(false)
+        conversationLoadJob = lifecycleScope.launch {
+            val (loaded, list) = withContext(Dispatchers.IO) {
+                ConversationStore.setCurrentId(appCtx, id)
+                val msgs = ConversationStore.load(appCtx, id)
+                val metas = ConversationStore.list(appCtx)
+                msgs to metas
+            }
+            if (loadToken != conversationLoadToken || isDestroyed || isFinishing) return@launch
+            isLoadingConversation = false
+            messages.clear()
+            val selectedModel = LlamaEngine.getSelectedModel(appCtx)
+            if (loaded.isEmpty()) {
+                messages.add(
+                    ChatMessage.WelcomeCard(
+                        isTextOnly = !isSelectedModelVisionAvailable(selectedModel),
+                        isImageMode = selectedModel.isImage && isImageMode()
+                    )
+                )
+            }
+            messages.addAll(loaded)
+            messageIdCounter = (loaded.maxOfOrNull { it.id } ?: 0L) + 1L
+            chatAdapter.submitList(messages.toList())
+            conversationAdapter.submit(list, currentConversationId)
+
+            pendingRestore = restoreContext && loaded.isNotEmpty()
+            if (pendingRestore && ::engine.isInitialized && engine.state.value is LlamaState.ModelReady) {
+                restoreCurrentConversationHistory()
+            } else if (!isBusy()) {
+                enableInput(true)
+            }
         }
     }
 
@@ -636,7 +702,7 @@ class MainActivity : AppCompatActivity() {
      */
     private fun persistCurrentConversationThen(afterwards: () -> Unit) {
         val id = currentConversationId
-        if (id == null) {
+        if (id == null || isLoadingConversation) {
             afterwards()
             return
         }
@@ -651,6 +717,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun persistCurrentConversation() {
         val id = currentConversationId ?: return
+        if (isLoadingConversation) return
         // `messages` is only mutated on the main thread; snapshotting from an
         // IO/Default coroutine could race (ConcurrentModificationException or a
         // torn list), so marshal the snapshot to the main thread.
@@ -719,9 +786,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startNewConversation() {
-        persistCurrentConversation()
-        val meta = ConversationStore.create(applicationContext)
-        openConversation(meta.id, restoreContext = false)
+        openConversation(ConversationStore.newDraftId(), restoreContext = false, isFreshDraft = true)
         clearEngineContext()
         drawerLayout.closeDrawers()
     }
@@ -757,18 +822,57 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun confirmDeleteConversation(meta: ConversationMeta) {
+        if (isDestroyed || isFinishing) return
         AlertDialog.Builder(this)
             .setTitle(R.string.delete_conversation_title)
             .setMessage(R.string.delete_conversation_confirm)
             .setPositiveButton(R.string.delete) { _, _ ->
+                val appCtx = applicationContext
                 val deletingCurrent = meta.id == currentConversationId
-                ConversationStore.delete(applicationContext, meta.id)
-                if (deletingCurrent) {
-                    val next = ConversationStore.list(applicationContext).firstOrNull()
-                        ?: ConversationStore.create(applicationContext)
-                    openConversation(next.id, restoreContext = true)
+                val deleteToken = if (deletingCurrent) {
+                    // Detach and silence the doomed conversation immediately so
+                    // neither onStop() nor openConversation() can re-save it.
+                    cancelActiveGeneration()
+                    cancelImageJob()
+                    conversationLoadJob?.cancel()
+                    currentConversationId = null
+                    isLoadingConversation = true
+                    messages.clear()
+                    chatAdapter.submitList(emptyList())
+                    enableInput(false)
+                    ++conversationLoadToken
                 } else {
-                    refreshConversationList()
+                    -1L
+                }
+                lifecycleScope.launch {
+                    val nextId = withContext(Dispatchers.IO) {
+                        ConversationStore.delete(appCtx, meta.id)
+                        if (deletingCurrent) {
+                            ConversationStore.list(appCtx).firstOrNull()?.id
+                        } else {
+                            null
+                        }
+                    }
+                    if (isDestroyed || isFinishing) return@launch
+                    if (deletingCurrent) {
+                        if (deleteToken != conversationLoadToken) {
+                            refreshConversationList()
+                            return@launch
+                        }
+                        isLoadingConversation = false
+                        if (nextId != null) {
+                            openConversation(nextId, restoreContext = true)
+                        } else {
+                            openConversation(
+                                ConversationStore.newDraftId(),
+                                restoreContext = false,
+                                isFreshDraft = true
+                            )
+                            clearEngineContext()
+                        }
+                    } else {
+                        refreshConversationList()
+                    }
                 }
             }
             .setNegativeButton(R.string.cancel, null)
@@ -776,6 +880,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showRenameDialog(meta: ConversationMeta) {
+        if (isDestroyed || isFinishing) return
         val input = android.widget.EditText(this).apply {
             setText(meta.title)
             setHint(R.string.rename_conversation_hint)
@@ -787,8 +892,15 @@ class MainActivity : AppCompatActivity() {
             .setPositiveButton(R.string.confirm) { _, _ ->
                 val name = input.text.toString().trim()
                 if (name.isNotEmpty()) {
-                    ConversationStore.rename(applicationContext, meta.id, name)
-                    refreshConversationList()
+                    val appCtx = applicationContext
+                    lifecycleScope.launch {
+                        withContext(Dispatchers.IO) {
+                            ConversationStore.rename(appCtx, meta.id, name)
+                        }
+                        if (!isDestroyed && !isFinishing) {
+                            refreshConversationList()
+                        }
+                    }
                 }
             }
             .setNegativeButton(R.string.cancel, null)
@@ -1148,6 +1260,7 @@ class MainActivity : AppCompatActivity() {
         imageJob?.isActive == true ||
             generationJob?.isActive == true ||
             contextRefreshJob?.isActive == true ||
+            isLoadingConversation ||
             isInlineModelLoad
 
     /** Says why a send was not accepted instead of swallowing it. */
@@ -3474,27 +3587,37 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleSelectedMedia(uri: Uri) {
-        val mime = contentResolver.getType(uri).orEmpty()
-        val selected = LlamaEngine.getSelectedModel(applicationContext)
-        when {
-            mime.startsWith("video/") -> {
-                if (!selected.supportsVideo) {
-                    Toast.makeText(this, R.string.video_only_v46, Toast.LENGTH_LONG).show()
-                    return
+        lifecycleScope.launch {
+            val mime = withContext(Dispatchers.IO) {
+                try {
+                    contentResolver.getType(uri).orEmpty()
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to resolve media MIME type", e)
+                    ""
                 }
-                if (!ensureModelLoadedForMedia(uri)) return
-                if (!engine.isVideoUnderstandingSupported) {
-                    Toast.makeText(this, R.string.video_only_v46, Toast.LENGTH_LONG).show()
-                    return
+            }
+            if (isDestroyed || isFinishing) return@launch
+            val selected = LlamaEngine.getSelectedModel(applicationContext)
+            when {
+                mime.startsWith("video/") -> {
+                    if (!selected.supportsVideo) {
+                        Toast.makeText(this@MainActivity, R.string.video_only_v46, Toast.LENGTH_LONG).show()
+                        return@launch
+                    }
+                    if (!ensureModelLoadedForMedia(uri)) return@launch
+                    if (!engine.isVideoUnderstandingSupported) {
+                        Toast.makeText(this@MainActivity, R.string.video_only_v46, Toast.LENGTH_LONG).show()
+                        return@launch
+                    }
+                    handleSelectedVideo(uri)
                 }
-                handleSelectedVideo(uri)
-            }
-            mime.startsWith("image/") || mime.isEmpty() -> {
-                if (!ensureModelLoadedForMedia(uri)) return
-                handleSelectedImage(uri)
-            }
-            else -> {
-                Toast.makeText(this, getString(R.string.toast_unsupported_file, mime), Toast.LENGTH_SHORT).show()
+                mime.startsWith("image/") || mime.isEmpty() -> {
+                    if (!ensureModelLoadedForMedia(uri)) return@launch
+                    handleSelectedImage(uri)
+                }
+                else -> {
+                    Toast.makeText(this@MainActivity, getString(R.string.toast_unsupported_file, mime), Toast.LENGTH_SHORT).show()
+                }
             }
         }
     }
@@ -4637,17 +4760,28 @@ class MainActivity : AppCompatActivity() {
             .setView(bar)
             .setCancelable(false)
             .create()
+        updateProgressDialog?.dismiss()
+        updateProgressDialog = progressDialog
         progressDialog.show()
 
         lifecycleScope.launch {
             val apk = try {
                 ApkUpdater.download(this@MainActivity, info) { percent ->
-                    runOnUiThread { if (progressDialog.isShowing) bar.progress = percent }
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed && progressDialog.isShowing) {
+                            bar.progress = percent
+                        }
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
             } finally {
-                progressDialog.dismiss()
+                if (progressDialog.isShowing) {
+                    progressDialog.dismiss()
+                }
+                if (updateProgressDialog === progressDialog) {
+                    updateProgressDialog = null
+                }
             }
             if (isFinishing || isDestroyed) return@launch
             if (apk == null) {
@@ -4879,6 +5013,10 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         updateKeepScreenOn(false)
+        updatePrompt?.dismiss()
+        updatePrompt = null
+        updateProgressDialog?.dismiss()
+        updateProgressDialog = null
         // Never let the image stack go away underneath a running draw; the job
         // outlives this Activity and finishes on the native thread it owns.
         val imageBusy = imageJob?.isActive == true || imageEngine?.isGenerating == true
