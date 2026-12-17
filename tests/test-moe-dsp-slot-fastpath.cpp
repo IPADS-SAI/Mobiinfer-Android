@@ -122,24 +122,22 @@ static void test_contract_all_hit_and_miss() {
         table.data(), kExperts, expert_ids.data(), slot_ids.data(), kIds, kSlots, &res);
     CHECK(st == HTP_MOE_MAP_OOB, "slot >= n_slots must trigger OOB");
 
-    // 5. All-resident I32 helper parity
-    std::vector<int32_t> table32(kExperts);
+    // 5. All-resident I16 full-table lookup parity
     std::vector<int16_t> full_table16(kExperts);
     for (uint32_t e = 0; e < kExperts; ++e) {
-        const int32_t s = (int32_t) ((e * 73u + 19u) % kExperts);
-        table32[e] = s;
-        full_table16[e] = (int16_t) s;
+        full_table16[e] = (int16_t) ((e * 73u + 19u) % kExperts);
     }
     for (uint32_t i = 0; i < kIds; ++i) {
         expert_ids[i] = (int32_t) ((i * 29u + 7u) % kExperts);
     }
-    std::vector<int32_t> out32(kIds, -1);
+    std::vector<int32_t> expected(kIds, -1);
+    for (uint32_t i = 0; i < kIds; ++i) {
+        expected[i] = (int32_t) full_table16[(uint32_t) expert_ids[i]];
+    }
     std::vector<int32_t> out16(kIds, -1);
-    CHECK(htp_moe_map_slots_i32_all_resident(table32.data(), kExperts, expert_ids.data(), out32.data(), kIds) == HTP_MOE_MAP_OK,
-          "all_resident I32 lookup must succeed");
     CHECK(htp_moe_map_slots_i16(full_table16.data(), kExperts, expert_ids.data(), out16.data(), kIds, kExperts, nullptr) == HTP_MOE_MAP_OK,
           "full i16 lookup must succeed");
-    CHECK(out32 == out16, "I32 and I16 all-resident outputs must match bit-for-bit");
+    CHECK(expected == out16, "I16 all-resident outputs must match reference bit-for-bit");
 }
 
 static void test_ggml_get_rows_i32_graph(int64_t n_expert, int64_t n_used, int64_t n_tokens, bool non_contiguous_ids) {

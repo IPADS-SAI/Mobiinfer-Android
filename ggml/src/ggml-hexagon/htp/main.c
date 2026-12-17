@@ -1603,7 +1603,8 @@ static int op_moe_map_slots(struct htp_ops_context * octx) {
     const uint32_t ids_ne   = ids_t->ne[0] * ids_t->ne[1] * ids_t->ne[2] * ids_t->ne[3];
     const uint32_t dst_ne   = dst_t->ne[0] * dst_t->ne[1] * dst_t->ne[2] * dst_t->ne[3];
 
-    if (n_expert == 0 || n_slots == 0 || n_ids == 0 || n_ids > ids_ne || n_ids > dst_ne) {
+    if (n_expert == 0 || n_slots == 0 || n_ids == 0 ||
+        n_ids > HTP_MOE_SLOT_MAP_MAX_IDS || n_ids > ids_ne || n_ids > dst_ne) {
         return HTP_STATUS_INVAL_PARAMS;
     }
 
@@ -2526,7 +2527,7 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
             }
             // Pack batch-local op index (hi 16) + host node index (lo 16) so host
             // can zero-repack resume directly from ops[i + 1 .. n_ops - 1].
-            miss_node_idx = ((i & 0xFFFFu) << 16) | ((uint32_t) ops[i].params[1] & 0xFFFFu);
+            miss_node_idx = htp_moe_pack_miss_idx(i, (uint32_t) ops[i].params[1]);
             break;
         }
     }

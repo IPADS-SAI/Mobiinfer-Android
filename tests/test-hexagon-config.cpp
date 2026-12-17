@@ -49,7 +49,6 @@ void test_arch_defaults() {
     // v73: 3000 MiB vmem, dma64 off
     const auto c73 = ggml_hexagon_config_parse(73, lookup, false);
     CHECK(c73.arch == 73, "v73 arch");
-    CHECK(!c73.has_arch_override, "v73 no override");
     CHECK(c73.vmem == 3000ul * 1024 * 1024, "v73 default vmem is 3000 MiB");
     CHECK(!c73.dma64, "v73 default dma64 is false");
     CHECK(c73.devices.size() == 1 && c73.devices[0].name == "HTP0", "v73 default device is HTP0");
@@ -63,8 +62,6 @@ void test_arch_defaults() {
     CHECK(!c73.moe_hmx_serial, "default moe_hmx_serial is false");
     CHECK(c73.hmx_smallm_pipeline, "default hmx_smallm_pipeline is true");
     CHECK(!c73.disable_vec_dot_32x4, "default 4-row enabled");
-    CHECK(!c73.fuse_swiglu_mmid_hmx, "default swiglu mmid hmx is false");
-    CHECK(c73.q4_gdn_direct_slot, "default q4_gdn_direct_slot is true");
     CHECK(c73.warnings.empty(), "empty env produces zero warnings");
     CHECK(c73.non_default_overrides.empty(), "empty env produces zero overrides");
 
@@ -168,8 +165,7 @@ void test_valid_overrides() {
 
     const auto cfg = ggml_hexagon_config_parse(81, make_lookup(env), false);
     CHECK(cfg.warnings.empty(), "valid overrides produce zero warnings (got %zu)", cfg.warnings.size());
-    CHECK(cfg.has_arch_override && cfg.arch == 81, "arch override");
-    CHECK(cfg.libhtp_dir == "/opt/htp/lib", "libhtp_dir");
+    CHECK(cfg.arch == 81, "arch override");
     CHECK(!cfg.dma64, "dma64 disabled on v81");
     CHECK(cfg.nhvx == 6 && cfg.nhmx == 0, "nhvx/nhmx");
     CHECK(cfg.vtcm_size == 4ul * 1024 * 1024, "vtcm_size=4M");
@@ -190,7 +186,6 @@ void test_valid_overrides() {
     CHECK(cfg.disable_vec_dot_32x4, "GGML_HEXAGON_4ROW=0 disables 32x4");
     CHECK(cfg.mm_moe_hvx_first_max_nrows == 24, "moe hvx first max nrows");
     CHECK(cfg.has_mm_dense_hvx_override && cfg.mm_dense_hvx_max_rows == 16, "dense hvx max rows");
-    CHECK(cfg.fuse_swiglu_mmid_hmx, "fuse_swiglu_mmid_hmx");
     CHECK(cfg.fuse_wnorm == 0 && cfg.fuse_router == 0 && cfg.fuse_attn_rope == 0 && cfg.fuse_qsa_expand_add == 0, "fusion switches");
     CHECK(cfg.rt_repack == 0 && cfg.opfilter == "SOFT_MAX", "repack/opfilter");
     CHECK(cfg.opbufstat == 1 && cfg.verbose == 2, "opbufstat/verbose");
@@ -200,11 +195,14 @@ void test_valid_overrides() {
     CHECK(cfg.q4_dsp_boundary == 5 && cfg.q4_boundary_op_mask == 42, "q4 boundary");
     CHECK(cfg.q4_dsp_profile_path == "/tmp/q4.tsv", "q4 profile path");
     CHECK(cfg.q4_fa_numerics == 2 && cfg.q4_fa_fixed_bc == 128 && cfg.q4_indexer_numerics == 2, "q4 probes");
-    CHECK(!cfg.q4_gdn_direct_slot, "q4_gdn_direct_slot=0");
     CHECK(cfg.moe_resize_profile && cfg.test_fail_k8_map, "moe diagnostic flags");
 
     const std::string summary = ggml_hexagon_config_format_summary(cfg);
     CHECK(summary.find("overrides=none") == std::string::npos, "summary lists overrides");
+    CHECK(summary.find("GGML_HEXAGON_ARCH=v81") != std::string::npos, "summary contains ARCH override");
+    CHECK(summary.find("GGML_HEXAGON_LIBHTP_DIR=/opt/htp/lib") != std::string::npos, "summary contains LIBHTP_DIR override");
+    CHECK(summary.find("GGML_HEXAGON_FUSE_SWIGLU_MMID_HMX=1") != std::string::npos, "summary contains SWIGLU_MMID_HMX override");
+    CHECK(summary.find("LLAMA_Q4_GDN_DIRECT_SLOT=0") != std::string::npos, "summary contains Q4_GDN_DIRECT_SLOT override");
     CHECK(summary.find("GGML_HEXAGON_OPPOLL=2") != std::string::npos, "summary contains OPPOLL override");
     CHECK(summary.find("GGML_HEXAGON_DMA_PACE_MODE=2") != std::string::npos, "summary contains DMA_PACE_MODE override");
     CHECK(summary.find('\n') == std::string::npos, "overridden summary is single-line");
@@ -331,6 +329,18 @@ void test_inline_resolvers_match_config() {
     CHECK(!ggml_hexagon_cfg_resolve_fuse_swiglu_mmid_hmx(elk), "empty swiglu_mmid_hmx fallback");
     CHECK(ggml_hexagon_cfg_resolve_q4_gdn_direct_slot(elk), "empty q4_gdn_direct_slot fallback");
     CHECK(ggml_hexagon_cfg_resolve_libhtp_dir(elk) == nullptr, "empty libhtp_dir fallback");
+
+    // LLAMA_Q4_GDN_DIRECT_SLOT boolean parity with src/llama-kv-config.h
+    for (const char * off_val : { "0", "false", "FALSE", " off ", "\tNo\n" }) {
+        EnvMap e = { { "LLAMA_Q4_GDN_DIRECT_SLOT", off_val } };
+        CHECK(!ggml_hexagon_cfg_resolve_q4_gdn_direct_slot(make_lookup(e)),
+              "q4_gdn_direct_slot='%s' must resolve false", off_val);
+    }
+    for (const char * on_val : { "1", "true", "TRUE", " on ", "yes", "  " }) {
+        EnvMap e = { { "LLAMA_Q4_GDN_DIRECT_SLOT", on_val } };
+        CHECK(ggml_hexagon_cfg_resolve_q4_gdn_direct_slot(make_lookup(e)),
+              "q4_gdn_direct_slot='%s' must resolve true", on_val);
+    }
 }
 
 void test_size_and_queue_parsing_guards() {

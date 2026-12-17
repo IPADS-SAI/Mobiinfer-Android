@@ -337,20 +337,20 @@ static void test_host_mode3_hybrid_and_gpu_contender() {
     cfg.pace_mode = 3;
     bw.init(cfg);
 
-    // 1) Clean solo decode: CPU-port hw=2.6 GB/s, self_cpu=2.5 -> fg=0.1 GB/s => ZERO false triggers!
+    // 1) Clean solo decode: CPU-port hw=0.1 GB/s => ZERO false triggers!
     for (int i = 0; i < 6; ++i) {
         bw.on_batch_complete(make_stats(1500u * 1024u, 85000u, 10000u, 4000u),
-                             100000u, /*is_decode=*/true, /*hw_gbps=*/2.6, /*self_cpu=*/2.5);
+                             100000u, /*is_decode=*/true, /*hw_gbps=*/0.1);
     }
     assert(bw.ddr_level == 0);
     assert(bw.desired_pace_ap(true) == 0);
     assert(bw.ewma_fg_ddr_gbps < 2.0);
     assert(bw.ddr_yield_steps == 0);
 
-    // 2) Foreground CPU STREAM hits: hw=33.0 GB/s -> fg ~= 30.5 GB/s => ddr_level=2, pace=400!
+    // 2) Foreground CPU STREAM hits: hw=30.5 GB/s => ddr_level=2, pace=400!
     for (int i = 0; i < 4; ++i) {
         bw.on_batch_complete(make_stats(1200u * 1024u, 138000u, 10000u, 6000u),
-                             110000u, /*is_decode=*/true, /*hw_gbps=*/33.0, /*self_cpu=*/2.5);
+                             110000u, /*is_decode=*/true, /*hw_gbps=*/30.5);
     }
     assert(bw.ddr_level == 2);
     assert(bw.desired_pace_ap(true) == 400u);
@@ -360,15 +360,15 @@ static void test_host_mode3_hybrid_and_gpu_contender() {
     // 3) Foreground stops -> smoothly decays back to L0
     for (int i = 0; i < 8; ++i) {
         bw.on_batch_complete(make_stats(1500u * 1024u, 85000u, 10000u, 4000u),
-                             100000u, /*is_decode=*/true, /*hw_gbps=*/2.5, /*self_cpu=*/2.5);
+                             100000u, /*is_decode=*/true, /*hw_gbps=*/0.1);
     }
     assert(bw.ddr_level == 0);
     assert(bw.desired_pace_ap(true) == 0);
 
-    // 4) Foreground GPU/ISP contender (invisible to CPU bwmon: hw=2.5 GB/s, DSP wait spikes 1.94x!)
+    // 4) Foreground GPU/ISP contender (invisible to CPU bwmon: hw=0.1 GB/s, DSP wait spikes 1.94x!)
     for (int i = 0; i < 7; ++i) {
         bw.on_batch_complete(make_stats(1500u * 1024u, 165000u, 10000u, 7000u),
-                             100000u, /*is_decode=*/true, /*hw_gbps=*/2.5, /*self_cpu=*/2.5);
+                             100000u, /*is_decode=*/true, /*hw_gbps=*/0.1);
     }
     assert(bw.ddr_level == 2);
     assert(bw.desired_pace_ap(true) == 400u);
@@ -500,7 +500,7 @@ static void test_prefill_guard_and_lifecycle_switching() {
     bw_moe.init(cfg);
     for (int i = 0; i < 6; ++i) {
         bw_moe.on_batch_complete(make_stats(1500u * 1024u, 85000u, 10000u, 4000u),
-                                 100000u, /*is_decode=*/true, /*hw_gbps=*/7.7, /*self_cpu=*/0.0);
+                                 100000u, /*is_decode=*/true, /*hw_gbps=*/7.7);
     }
     assert(bw_moe.ddr_level == 0);
     assert(!bw_moe.should_yield_cpu_poll());
@@ -510,7 +510,7 @@ static void test_prefill_guard_and_lifecycle_switching() {
     // Pure GPU/ISP contention spike (>=1.80x wait ratio) while CPU bwmon stays at solo 7.7 GB/s
     for (int i = 0; i < 7; ++i) {
         bw_moe.on_batch_complete(make_stats(1500u * 1024u, 165000u, 10000u, 7000u),
-                                 100000u, /*is_decode=*/true, /*hw_gbps=*/7.7, /*self_cpu=*/0.0);
+                                 100000u, /*is_decode=*/true, /*hw_gbps=*/7.7);
     }
     assert(bw_moe.ddr_level == 2);
     assert(bw_moe.should_yield_cpu_poll());
@@ -525,7 +525,7 @@ static void test_prefill_guard_and_lifecycle_switching() {
     assert(bw_moe.sync_mode(3));
     for (int i = 0; i < 4; ++i) {
         bw_moe.on_batch_complete(make_stats(1500u * 1024u, 85000u, 10000u, 4000u),
-                                 100000u, /*is_decode=*/true, /*hw_gbps=*/15.0, /*self_cpu=*/0.0);
+                                 100000u, /*is_decode=*/true, /*hw_gbps=*/15.0);
     }
     assert(bw_moe.ddr_level == 1);
     assert(bw_moe.should_yield_cpu_poll());
