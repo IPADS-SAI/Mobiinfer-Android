@@ -174,6 +174,43 @@ static void hvx_fast_softmax_prep_f32(const uint8_t * restrict src,
     }
 }
 
+// Compact exp(u) for u <= 0 (softmax inputs x - max <= 0, including -INFINITY masks).
+// Clamps u to [-87.0f, 0.0f] so 2^i * 2^f stays strictly normal, using degree-5 Chebyshev
+// minimax for 2^f on [-0.5, 0.5] (< 1.8e-7 rel error, exact 1.0f at u=0 and 0.0f for u <= -87).
+static inline HVX_Vector hvx_softmax_exp_neg_f32(HVX_Vector u) {
+    const HVX_Vector v_min_u = hvx_vec_splat_f32(-87.0f);
+    const HVX_Vector v_zero  = Q6_V_vzero();
+    const HVX_Vector v_log2e = hvx_vec_splat_f32(1.4426950408889634f);
+    const HVX_Vector v_one   = hvx_vec_splat_f32(1.0f);
+    const HVX_Vector v_c5    = Q6_Vqf32_vadd_VsfVsf(hvx_vec_splat_f32(0.001340043f), v_zero);
+    const HVX_Vector v_c4    = hvx_vec_splat_f32(0.009676037f);
+    const HVX_Vector v_c3    = hvx_vec_splat_f32(0.055503272f);
+    const HVX_Vector v_c2    = hvx_vec_splat_f32(0.240221074f);
+    const HVX_Vector v_c1    = hvx_vec_splat_f32(0.693147207f);
+
+    const HVX_Vector uc = Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(u, v_min_u), v_zero);
+    const HVX_Vector g  = Q6_Vqf32_vmpy_VsfVsf(uc, v_log2e);
+#if __HVX_ARCH__ >= 79
+    const HVX_Vector v_r2n = Q6_V_vsplat_R(0x4b400000); // 1.5 * 2^23 (exact IEEE round-to-nearest-even)
+    const HVX_Vector rnd   = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(g, v_r2n));
+    const HVX_Vector iv    = Q6_Vw_vsub_VwVw(rnd, v_r2n);
+#else
+    // Since g <= 0, trunc(g - 0.5) rounds to nearest integer with f in [-0.5, 0.5].
+    const HVX_Vector v_half = hvx_vec_splat_f32(0.5f);
+    const HVX_Vector iv     = Q6_Vw_equals_Vsf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_Vqf32Vsf(g, v_half)));
+#endif
+    const HVX_Vector f = Q6_Vqf32_vsub_Vqf32Vsf(g, Q6_Vsf_equals_Vw(iv));
+
+    HVX_Vector p = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(f, v_c5), v_c4);
+    p            = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(p, f), v_c3);
+    p            = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(p, f), v_c2);
+    p            = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(p, f), v_c1);
+    p            = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(p, f), v_one);
+
+    const HVX_Vector e = Q6_Vw_vaslacc_VwVwR(Q6_Vsf_equals_Vqf32(p), iv, 23);
+    return Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(u, v_min_u), e, v_zero);
+}
+
 // Shared noinline HVX FP32 softmax row kernel (used by both op_softmax and fused MOE_ROUTER).
 // src and dst may alias (in-place mode is used by masked softmax and MOE_ROUTER), so do not mark
 // them restrict; #pragma unroll(2) avoids Hexagon LLVM 21 software-pipeliner miscompilation on
@@ -210,7 +247,7 @@ __attribute__((noinline)) void htp_hvx_fast_softmax_f32(const uint8_t * src, uin
         HVX_Vector v1 = v_src[i];
         HVX_Vector v2 = Q6_Vqf32_vsub_VsfVsf(v1, max_vec);
 
-        HVX_Vector v3 = hvx_vec_exp_f32(Q6_Vsf_equals_Vqf32(v2));
+        HVX_Vector v3 = hvx_softmax_exp_neg_f32(Q6_Vsf_equals_Vqf32(v2));
 
         sum_vec = Q6_Vqf32_vadd_VsfVsf(Q6_Vsf_equals_Vqf32(sum_vec), v3);
 
@@ -221,7 +258,7 @@ __attribute__((noinline)) void htp_hvx_fast_softmax_f32(const uint8_t * src, uin
         HVX_VectorPred q_mask = Q6_Q_vsetq_R(nloe * sizeof(float));
         HVX_Vector v1     = v_src[nvec];
         HVX_Vector v2     = Q6_Vqf32_vsub_VsfVsf(v1, max_vec);
-        HVX_Vector v3     = hvx_vec_exp_f32(Q6_Vsf_equals_Vqf32(v2));
+        HVX_Vector v3     = hvx_softmax_exp_neg_f32(Q6_Vsf_equals_Vqf32(v2));
         HVX_Vector v3_pad = Q6_V_vmux_QVV(q_mask, v3, Q6_V_vzero());
 
         sum_vec     = Q6_Vqf32_vadd_VsfVsf(Q6_Vsf_equals_Vqf32(sum_vec), v3_pad);

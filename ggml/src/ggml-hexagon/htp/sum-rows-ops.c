@@ -62,7 +62,7 @@ struct sum_rows_context {
     float           cmax;
 };
 
-static inline void sum_rows_ne4_block_hvx(
+static __attribute__((noinline)) void sum_rows_ne4_block_hvx(
         const float * restrict src_vtcm,
         float * restrict dst_vtcm,
         uint32_t cnt,
@@ -76,6 +76,7 @@ static inline void sum_rows_ne4_block_hvx(
     if (do_clamp) {
         const HVX_Vector v_cmin = hvx_vec_splat_f32(cmin);
         const HVX_Vector v_cmax = hvx_vec_splat_f32(cmax);
+        _Pragma("clang loop unroll(disable)")
         for (uint32_t j = 0; j < n_vec32; ++j) {
             const HVX_Vector v0 = vsrc[j * 4u + 0u];
             const HVX_Vector v1 = vsrc[j * 4u + 1u];
@@ -94,6 +95,7 @@ static inline void sum_rows_ne4_block_hvx(
             vdst[j] = sum;
         }
     } else {
+        _Pragma("clang loop unroll(disable)")
         for (uint32_t j = 0; j < n_vec32; ++j) {
             const HVX_Vector v0 = vsrc[j * 4u + 0u];
             const HVX_Vector v1 = vsrc[j * 4u + 1u];
@@ -111,6 +113,7 @@ static inline void sum_rows_ne4_block_hvx(
         }
     }
 
+    _Pragma("clang loop vectorize(disable)")
     for (uint32_t i = n_vec32 << 5; i < cnt; ++i) {
         const float * r = src_vtcm + (size_t) i * 4u;
         float sum = (r[0] + r[1]) + (r[2] + r[3]);
@@ -238,6 +241,7 @@ static void sum_rows_thread_f32(const htp_thread_t * th, unsigned int nth, unsig
             const float * restrict s = src_th + (size_t) base * ne00;
             float       * restrict d = dst_th + base;
             if (ne00 == 4) {
+                _Pragma("clang loop vectorize(disable)")
                 for (uint32_t i = 0; i < cnt; ++i) {
                     const float * r = s + (size_t) i * 4;
                     float sum = (r[0] + r[1]) + (r[2] + r[3]);
@@ -247,6 +251,7 @@ static void sum_rows_thread_f32(const htp_thread_t * th, unsigned int nth, unsig
                     d[i] = sum;
                 }
             } else {
+                _Pragma("clang loop vectorize(disable)")
                 for (uint32_t i = 0; i < cnt; ++i) {
                     const float * r = s + (size_t) i * ne00;
                     float sum = 0.0f;

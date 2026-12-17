@@ -137,16 +137,20 @@ static inline void rope_yarn_one(float theta, float freq_scale, float * corr_dim
 }
 
 // 32 thetas -> 32 deinterleaved pairs [cos[32] | sin[32]] at cache[i0].
-static inline void rope_cache_hvx_32(float * cache, uint32_t i0,
-                                     HVX_Vector v_theta,
-                                     const float * freq_factors,
-                                     HVX_Vector v_freq_scale,
-                                     HVX_Vector v_mscale) {
+// Kept noinline with scalar freq_scale/mscale so rope_cache_init and mrope_cache_init do not
+// duplicate hvx_vec_sincos_f32 or blow past allocframe 0xf80.
+static __attribute__((noinline)) void rope_cache_hvx_32(float * cache, uint32_t i0,
+                                                        HVX_Vector v_theta,
+                                                        const float * freq_factors,
+                                                        float freq_scale,
+                                                        float mscale) {
     if (freq_factors) {
         HVX_Vector v_ff = hvx_vmemu(freq_factors + i0 / 2);
         v_theta = hvx_vec_mul_f32_f32(v_theta, hvx_vec_inverse_f32(v_ff));
     }
 
+    const HVX_Vector v_freq_scale = hvx_vec_splat_f32(freq_scale);
+    const HVX_Vector v_mscale     = hvx_vec_splat_f32(mscale);
     HVX_Vector v_theta_final = hvx_vec_mul_f32_f32(v_theta, v_freq_scale);
     HVX_Vector vcos;
     HVX_Vector vsin;
@@ -180,17 +184,12 @@ static __attribute__((noinline)) void rope_cache_init(const float    theta_base,
         // We process 32 pairs (64 elements) per iteration.
         const uint32_t n_blocks = n_cache / 64;
 
-        HVX_Vector v_theta_powers = hvx_vmemu(theta_powers);
-        HVX_Vector v_freq_scale = hvx_vec_splat_f32(freq_scale);
-        HVX_Vector v_mscale = hvx_vec_splat_f32(mscale);
-
         float theta_block = theta_base;
 
         for (uint32_t b = 0; b < n_blocks; b++) {
             uint32_t i0 = b * 64;
-            HVX_Vector v_theta_base = hvx_vec_splat_f32(theta_block);
-            HVX_Vector v_theta = hvx_vec_mul_f32_f32(v_theta_base, v_theta_powers);
-            rope_cache_hvx_32(cache, i0, v_theta, freq_factors, v_freq_scale, v_mscale);
+            HVX_Vector v_theta = hvx_vec_mul_f32_f32(hvx_vec_splat_f32(theta_block), hvx_vmemu(theta_powers));
+            rope_cache_hvx_32(cache, i0, v_theta, freq_factors, freq_scale, mscale);
             theta_block *= theta_scale_32;
         }
 
@@ -247,8 +246,8 @@ static inline HVX_VectorPred mrope_mask_eq1(const float * m) {
 }
 
 // IMROPE without wrap: theta[k] = pos[k % 3] * scale^k
-static inline HVX_Vector mrope_thetas_imrope_mod3(float pos_t, float pos_h, float pos_w,
-                                                  uint32_t k0, HVX_Vector v_powers, float scale_block) {
+static __attribute__((noinline)) HVX_Vector mrope_thetas_imrope_mod3(float pos_t, float pos_h, float pos_w,
+                                                                     uint32_t k0, const float * theta_powers, float scale_block) {
     const int r = (int) (k0 % 3);
     const float * mt = (r == 0) ? mrope_mod3_eq0 : (r == 1) ? mrope_mod3_eq2 : mrope_mod3_eq1;
     const float * mh = (r == 0) ? mrope_mod3_eq1 : (r == 1) ? mrope_mod3_eq0 : mrope_mod3_eq2;
@@ -256,14 +255,14 @@ static inline HVX_Vector mrope_thetas_imrope_mod3(float pos_t, float pos_h, floa
     HVX_Vector v = hvx_vec_splat_f32(pos_w);
     v = Q6_V_vmux_QVV(mrope_mask_eq1(mh), hvx_vec_splat_f32(pos_h), v);
     v = Q6_V_vmux_QVV(mrope_mask_eq1(mt), hvx_vec_splat_f32(pos_t), v);
-    v = hvx_vec_mul_f32_f32(v, v_powers);
+    v = hvx_vec_mul_f32_f32(v, hvx_vmemu(theta_powers));
     return hvx_vec_mul_f32_f32(v, hvx_vec_splat_f32(scale_block));
 }
 
 // Contiguous MROPE without wrap: theta[k] = pos[section(k)] * scale^k
-static inline HVX_Vector mrope_thetas_contig(float pos_t, float pos_h, float pos_w, float pos_e,
-                                             uint32_t k0, int s0, int sec_w, int sec_e,
-                                             HVX_Vector v_powers, float scale_block) {
+static __attribute__((noinline)) HVX_Vector mrope_thetas_contig(float pos_t, float pos_h, float pos_w, float pos_e,
+                                                                uint32_t k0, int s0, int sec_w, int sec_e,
+                                                                const float * theta_powers, float scale_block) {
     HVX_Vector v_k = hvx_vec_add_f32_f32(hvx_vec_splat_f32((float) k0), hvx_vmemu(mrope_k_ramp));
     HVX_VectorPred lt_s0 = Q6_Q_vcmp_gt_VsfVsf(hvx_vec_splat_f32((float) s0), v_k);
     HVX_VectorPred lt_sw = Q6_Q_vcmp_gt_VsfVsf(hvx_vec_splat_f32((float) sec_w), v_k);
@@ -273,7 +272,7 @@ static inline HVX_Vector mrope_thetas_contig(float pos_t, float pos_h, float pos
     v = Q6_V_vmux_QVV(lt_se, hvx_vec_splat_f32(pos_w), v);
     v = Q6_V_vmux_QVV(lt_sw, hvx_vec_splat_f32(pos_h), v);
     v = Q6_V_vmux_QVV(lt_s0, hvx_vec_splat_f32(pos_t), v);
-    v = hvx_vec_mul_f32_f32(v, v_powers);
+    v = hvx_vec_mul_f32_f32(v, hvx_vmemu(theta_powers));
     return hvx_vec_mul_f32_f32(v, hvx_vec_splat_f32(scale_block));
 }
 
@@ -310,9 +309,6 @@ static __attribute__((noinline)) void mrope_cache_init(const float    pos_t,
     const bool contig = !is_imrope && !indep_sects && no_wrap;
 
     if (ext_factor == 0.0f && (imrope_mod3 || contig)) {
-        HVX_Vector v_powers     = hvx_vmemu(theta_powers);
-        HVX_Vector v_freq_scale = hvx_vec_splat_f32(freq_scale);
-        HVX_Vector v_mscale     = hvx_vec_splat_f32(mscale);
         float scale_block = 1.0f;
         const uint32_t n_blocks = n_cache / 64;
 
@@ -320,10 +316,10 @@ static __attribute__((noinline)) void mrope_cache_init(const float    pos_t,
             const uint32_t i0 = b * 64;
             const uint32_t k0 = b * 32;
             HVX_Vector v_theta = imrope_mod3
-                ? mrope_thetas_imrope_mod3(pos_t, pos_h, pos_w, k0, v_powers, scale_block)
+                ? mrope_thetas_imrope_mod3(pos_t, pos_h, pos_w, k0, theta_powers, scale_block)
                 : mrope_thetas_contig(pos_t, pos_h, pos_w, pos_e, k0, sections[0], sec_w, sec_e,
-                                      v_powers, scale_block);
-            rope_cache_hvx_32(cache, i0, v_theta, freq_factors, v_freq_scale, v_mscale);
+                                      theta_powers, scale_block);
+            rope_cache_hvx_32(cache, i0, v_theta, freq_factors, freq_scale, mscale);
             scale_block *= theta_scale_32;
         }
 
@@ -349,9 +345,6 @@ static __attribute__((noinline)) void mrope_cache_init(const float    pos_t,
     uint32_t n_thetas = 0;
     uint32_t block_i0 = 0;
 
-    HVX_Vector v_freq_scale = hvx_vec_splat_f32(freq_scale);
-    HVX_Vector v_mscale     = hvx_vec_splat_f32(mscale);
-
     for (uint32_t i0 = 0; i0 < n_cache; i0 += 2) {
         const int sector = (i0 / 2) % sect_dims;
 
@@ -372,7 +365,7 @@ static __attribute__((noinline)) void mrope_cache_init(const float    pos_t,
             }
             thetas[n_thetas++] = theta;
             if (n_thetas == 32) {
-                rope_cache_hvx_32(cache, block_i0, hvx_vmemu(thetas), freq_factors, v_freq_scale, v_mscale);
+                rope_cache_hvx_32(cache, block_i0, hvx_vmemu(thetas), freq_factors, freq_scale, mscale);
                 n_thetas = 0;
             }
         } else {
