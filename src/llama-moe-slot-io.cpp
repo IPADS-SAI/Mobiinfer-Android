@@ -1798,27 +1798,18 @@ void llama_moe_slot_runtime::impl::readv_span_direct(int fd, size_t offset, stru
                 std::exception_ptr slice_err[8];
                 const int64_t wall0 = llama_moe_io_now_ns();
                 auto slice_work = [&]() {
-                    static thread_local uint8_t * slice_scratch = nullptr;
-                    static thread_local size_t    slice_cap     = 0;
+                    static thread_local llama_moe_aligned_scratch slice_scratch;
                     for (;;) {
                         const int s = next_slice.fetch_add(1, std::memory_order_relaxed);
                         if (s >= eff) break;
                         try {
                             const size_t len = chunk_len[s];
-                            if (slice_cap < len) {
-                                void * aligned = nullptr;
-                                if (posix_memalign(&aligned, 4096, len) != 0 || aligned == nullptr) {
-                                    throw std::runtime_error("failed to allocate aligned MoE slice read buffer");
-                                }
-                                if (slice_scratch) free(slice_scratch);
-                                slice_scratch = (uint8_t *) aligned;
-                                slice_cap = len;
-                            }
+                            uint8_t * buf = slice_scratch.ensure(len, "failed to allocate aligned MoE slice read buffer");
                             llama_moe_io_span_timing sio;
                             const int64_t t0 = llama_moe_io_now_ns();
                             size_t done = 0;
                             while (done < len) {
-                                const ssize_t r = pread(fd, slice_scratch + done, len - done,
+                                const ssize_t r = pread(fd, buf + done, len - done,
                                                         (off_t) (offset + chunk_off[s] + done));
                                 ++sio.pread_calls;
                                 if (r < 0 && errno == EINTR) continue;
@@ -1830,7 +1821,7 @@ void llama_moe_slot_runtime::impl::readv_span_direct(int fd, size_t offset, stru
                             }
                             const int64_t t1 = llama_moe_io_now_ns();
                             sio.pread_ns = t1 - t0;
-                            llama_moe_scatter_slice(iov, niov, chunk_off[s], slice_scratch, len);
+                            llama_moe_scatter_slice(iov, niov, chunk_off[s], buf, len);
                             const int64_t t2 = llama_moe_io_now_ns();
                             sio.copy_ns = t2 - t1;
                             sio.copy_bytes = len;
@@ -1860,24 +1851,9 @@ void llama_moe_slot_runtime::impl::readv_span_direct(int fd, size_t offset, stru
     }
 
     if (!zerocopy_done && !split_done) {
-        static thread_local uint8_t * scratch = nullptr;
-        static thread_local size_t scratch_cap = 0;
+        static thread_local llama_moe_aligned_scratch scratch_buf;
         const size_t need = (total + 4095) & ~(size_t) 4095;
-        if (scratch_cap < need) {
-            // aligned_alloc() is API 28+ on Android (minSdk 24); posix_memalign() is available
-            // on every supported API level and gives the 4096-byte alignment O_DIRECT needs.
-            // 先分配成功再释放旧 buffer：失败时 scratch/scratch_cap 仍指向原 buffer，
-            // 不会留下悬空指针（否则同线程下一次调用会 double-free）。
-            void * aligned = nullptr;
-            if (posix_memalign(&aligned, 4096, need) != 0 || aligned == nullptr) {
-                throw std::runtime_error("failed to allocate aligned MoE read buffer");
-            }
-            if (scratch) {
-                free(scratch);
-            }
-            scratch = (uint8_t *) aligned;
-            scratch_cap = need;
-        }
+        uint8_t * scratch = scratch_buf.ensure(need, "failed to allocate aligned MoE read buffer");
         moe_handoff_span read_span(handoff_trace, "PREAD_BEGIN", "PREAD_DONE", handoff_thread.context,
                                    handoff_thread.expert, handoff_thread.slot, total);
         const auto on_pread_done = [&]() { read_span.complete(); };
@@ -3103,6 +3079,10 @@ std::vector<lookahead_expert_prefetch::read_result> llama_moe_slot_runtime::impl
                 for (int j = 0; j < u.count; ++j) {
                     finish_item(order[(size_t) (u.first + j)], true);
                 }
+            },
+            [&](const pfmerge::unit & u, const char * reason) {
+                moe_log("prefetch-merge: merged run (count=%d) threw (%s); falling back to per-expert reads",
+                        u.count, reason ? reason : "unknown");
             });
     } catch (...) {
         const auto error = std::current_exception();

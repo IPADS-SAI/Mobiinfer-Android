@@ -2888,7 +2888,7 @@ void llama_moe_slot_runtime::impl::init_dsp_slot_tables() {
 
     const int32_t n_used = std::max<int32_t>(1, (int32_t) model.hparams.n_expert_used);
     const int32_t max_rows = std::max<int32_t>(1, window_max_rows);
-    const int32_t max_ids = std::min<int32_t>(1024, n_used * max_rows);
+    const int32_t max_ids = std::min<int32_t>(k_stage2_max_hit_log_ids, n_used * max_rows);
 
     size_t n_s1 = 0;
     size_t n_s2 = 0;
@@ -3188,6 +3188,16 @@ ggml_tensor * llama_moe_slot_runtime::build_stage2_slot_ids_tensor(
         &st.stage2_desc);
     // Tag op_params[15] with our magic so ggml-hexagon identifies Stage-2 custom ops
     // without ever dereferencing arbitrary GGML_OP_CUSTOM userdata pointers.
+    // ggml_custom_4d stores { ggml_custom_op_t fun; int n_tasks; void * userdata; } at op_params[0..].
+    struct expected_ggml_custom_op_params {
+        ggml_custom_op_t fun;
+        int              n_tasks;
+        void           * userdata;
+    };
+    static_assert(sizeof(out->op_params) / sizeof(out->op_params[0]) > 15,
+                  "ggml_tensor::op_params must have at least 16 int32_t slots for Stage-2 magic");
+    static_assert(sizeof(expected_ggml_custom_op_params) <= 15 * sizeof(int32_t),
+                  "Stage-2 magic at op_params[15] would overlap ggml_custom_op_params");
     out->op_params[15] = (int32_t) GGML_HEXAGON_MOE_SLOT_MAP_MAGIC;
     return out;
 }
@@ -3284,9 +3294,10 @@ void llama_moe_slot_runtime::end_stage2_step(bool ok) {
     pimpl->release_protected_layer_locked();
 
     if (ok && n_rows > 0) {
+        constexpr size_t k_max_log_ids = (size_t) llama_moe_slot_runtime::impl::k_stage2_max_hit_log_ids;
         const size_t count = (size_t) pimpl->model.hparams.n_expert_used * (size_t) n_rows;
         const bool track_spec_rows = (n_rows > 1);
-        int32_t log_ids[1024];
+        int32_t log_ids[k_max_log_ids];
         uint8_t seen[512];
         std::vector<uint8_t> seen_heap;
         uint8_t * seen_ptr = seen;
@@ -3295,7 +3306,7 @@ void llama_moe_slot_runtime::end_stage2_step(bool ok) {
             seen_ptr = seen_heap.data();
         }
         const int32_t sentinel = -1;
-        if (count > 0 && count <= 1024) {
+        if (count > 0 && count <= k_max_log_ids && count <= (size_t) pimpl->stage2_max_ids) {
             for (size_t il = 0; il < pimpl->layers.size(); ++il) {
                 auto & st = pimpl->layers[il];
                 if (!st.enabled || !st.stage2_hit_log) {
@@ -3455,15 +3466,15 @@ void llama_moe_slot_runtime::impl::commit_step_transitions(const llama_moe::step
         adaptive_prev_pf_pub = pf_pub_now;
 
         llama_moe::adaptive_lookahead_decision dec{};
-        if (captured.prefill_rows > 0 && captured.decode_layers == 0) {
+        if (captured.telemetry.prefill_rows > 0 && captured.telemetry.decode_layers == 0) {
             dec = adaptive_lookahead.on_prefill(
-                captured.prefill_rows, captured.cleared_decode_layers);
-        } else if (captured.decode_layers > 0 && captured.unique > 0) {
+                captured.telemetry.prefill_rows, captured.telemetry.cleared_decode_layers);
+        } else if (captured.telemetry.decode_layers > 0 && captured.telemetry.unique > 0) {
             llama_moe::adaptive_lookahead_sample sample{};
-            sample.unique_experts = captured.unique;
-            sample.demand_misses  = captured.misses;
+            sample.unique_experts = captured.telemetry.unique;
+            sample.demand_misses  = captured.telemetry.misses;
             sample.pf_published   = delta_pf_pub;
-            sample.pf_used        = captured.pf_used;
+            sample.pf_used        = captured.telemetry.pf_used;
             sample.residency_num  = captured.residency_num;
             sample.residency_den  = captured.residency_den;
             dec = adaptive_lookahead.observe_decode_step(sample);
@@ -3618,19 +3629,16 @@ void llama_moe_slot_runtime::capture_step_state(llama_moe::step_runtime_state & 
     if (!pimpl) {
         return;
     }
-    out.decode_layers         = pimpl->step_telemetry.decode_layers;
-    out.unique                = pimpl->step_telemetry.unique;
-    out.misses                = pimpl->step_telemetry.misses;
-    out.pf_used               = pimpl->step_telemetry.pf_used;
-    out.prefill_rows          = pimpl->step_telemetry.prefill_rows;
-    out.cleared_decode_layers = pimpl->step_telemetry.cleared_decode_layers;
+    out.telemetry             = pimpl->step_telemetry;
     out.residency_num         = 0;
     out.residency_den         = 0;
-    if (pimpl->adaptive_lookahead.enabled() && out.decode_layers > 0 && out.unique > 0) {
+    if (pimpl->adaptive_lookahead.enabled() && out.telemetry.decode_layers > 0 && out.telemetry.unique > 0) {
         pimpl->compute_partial_residency(out.residency_num, out.residency_den);
     }
     out.pf_published_end      = pimpl->lookahead.n_pred_published.load(std::memory_order_relaxed);
-    out.touched               = out.decode_layers > 0 || out.prefill_rows > 0 || out.cleared_decode_layers > 0;
+    out.touched               = out.telemetry.decode_layers > 0 ||
+                                out.telemetry.prefill_rows > 0 ||
+                                out.telemetry.cleared_decode_layers > 0;
     pimpl->reset_step_telemetry();
     pimpl->active_step_epoch  = 0;
 
@@ -3915,7 +3923,13 @@ ggml_tensor * llama_moe_slot_runtime::build_slot_ids_tensor(
 
 llama_moe_slot_runtime::impl::safe_slot_ids_guard::~safe_slot_ids_guard() {
     if (!committed) {
-        try { owner->write_safe_slot_ids(dst); } catch (...) {}
+        try {
+            owner->write_safe_slot_ids(dst);
+        } catch (const std::exception & e) {
+            moe_log("safe_slot_ids_guard: write_safe_slot_ids failed during unwind: %s", e.what());
+        } catch (...) {
+            moe_log("safe_slot_ids_guard: write_safe_slot_ids failed during unwind: unknown exception");
+        }
     }
 }
 
@@ -4764,7 +4778,7 @@ void llama_moe_slot_runtime::impl::process_prefill_chained(
 
     if (layer == last_prefill_layer && n_rows > 8) {
         const int64_t wp = prefill_pf_wait_ns.exchange(0, std::memory_order_relaxed);
-        const auto io_tel = llama_moe::prefill_io::take_chunk_io_telemetry();
+        const auto io_tel = pf_io_telemetry.take();
         moe_log("prefill-accel-chunk: tok=%d dec_ram_hits=%llu (%.1f MiB) pf_submitted=%llu pf_hits=%llu wait_pf=%.1fms htp_ema=%.2fms npe_ema=%.3fms io_runs=%llu io_exp=%llu io_min=%.1fms io_max=%.1fms steals=%llu",
                 n_rows,
                 (unsigned long long) prefill_ram_hits.load(std::memory_order_relaxed),
@@ -6930,7 +6944,13 @@ void llama_moe_slot_runtime::process_decode_phase_b(int layer, ggml_tensor * ids
     };
     auto safe_b_guard = llama_moe::decode_split::make_unwind_guard([&]() {
         if (!ids_b_committed && ids_b) {
-            try { write_all_masked(ids_b); } catch (...) {}
+            try {
+                write_all_masked(ids_b);
+            } catch (const std::exception & e) {
+                moe_log("decode-split: write_all_masked failed during unwind: %s", e.what());
+            } catch (...) {
+                moe_log("decode-split: write_all_masked failed during unwind: unknown exception");
+            }
         }
     });
 

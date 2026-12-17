@@ -1661,34 +1661,38 @@ ggml_tensor * llm_graph_context::build_expert_lookahead(const llama_model & mode
             lookahead_next = cur_logits;
         }
     } else if (valid_source && moe_slots && moe_slots->prefill_prefetch_enabled() &&
-               ubatch.n_tokens > (uint32_t) moe_slots->lookahead_prefetch_max_rows() &&
-               il + 1 < eff_end - 1 && has_router(il + 1)) {
-        const int pf_all_rows = moe_prefill_pf_all_rows >= 0
-            ? moe_prefill_pf_all_rows
-            : moe_slots->prefill_prefetch_all_rows_for_chunk();
-        const bool use_all =
-            llama_moe_slot_runtime::should_prefill_prefetch_all((int32_t) ubatch.n_tokens, pf_all_rows);
-        const int pf_k_raw = moe_prefill_pf_topk > 0
-            ? moe_prefill_pf_topk
-            : moe_slots->prefill_prefetch_topk_for_chunk(
-                  (int32_t) ubatch.n_tokens, (int32_t) model.hparams.n_expert_used);
-        const int pf_k = std::min<int>(pf_k_raw, (int) model.hparams.n_expert);
-        if (!use_all && pf_k > 0) {
-            if (cur_gate_inp != nullptr) {
-                cur_logits = build_lora_mm(cur_gate_inp, router_input);
-                cb(cur_logits, "ffn_moe_logits", il);
-                ggml_build_forward_expand(gf, cur_logits);
+               ubatch.n_tokens > (uint32_t) moe_slots->lookahead_prefetch_max_rows()) {
+        const int32_t pf_target =
+            llama_moe::route::build_lookahead_targets(il, eff_end, 1, has_router)
+                .prefill_target(il, eff_end - 1);
+        if (pf_target >= 0) {
+            const int pf_all_rows = moe_prefill_pf_all_rows >= 0
+                ? moe_prefill_pf_all_rows
+                : moe_slots->prefill_prefetch_all_rows_for_chunk();
+            const bool use_all =
+                llama_moe_slot_runtime::should_prefill_prefetch_all((int32_t) ubatch.n_tokens, pf_all_rows);
+            const int pf_k_raw = moe_prefill_pf_topk > 0
+                ? moe_prefill_pf_topk
+                : moe_slots->prefill_prefetch_topk_for_chunk(
+                      (int32_t) ubatch.n_tokens, (int32_t) model.hparams.n_expert_used);
+            const int pf_k = std::min<int>(pf_k_raw, (int) model.hparams.n_expert);
+            if (!use_all && pf_k > 0) {
+                if (cur_gate_inp != nullptr) {
+                    cur_logits = build_lora_mm(cur_gate_inp, router_input);
+                    cb(cur_logits, "ffn_moe_logits", il);
+                    ggml_build_forward_expand(gf, cur_logits);
+                }
+                ggml_tensor * prefetch_router_logits =
+                    build_lora_mm(model.layers[(size_t) pf_target].ffn_gate_inp, router_input);
+                cb(prefetch_router_logits, "prefill_pf_logits", il);
+                ggml_build_forward_expand(gf, prefetch_router_logits);
+                ggml_tensor * top = (model.hparams.n_expert == 256 && pf_k <= 32)
+                    ? ggml_top_k(ctx0, prefetch_router_logits, pf_k)
+                    : ggml_cont(ctx0, ggml_argsort_top_k(ctx0, prefetch_router_logits, pf_k));
+                cb(top, "prefill_pf_topk", il);
+                ggml_build_forward_expand(gf, top);
+                lookahead_next = top;
             }
-            ggml_tensor * prefetch_router_logits =
-                build_lora_mm(model.layers[(size_t) (il + 1)].ffn_gate_inp, router_input);
-            cb(prefetch_router_logits, "prefill_pf_logits", il);
-            ggml_build_forward_expand(gf, prefetch_router_logits);
-            ggml_tensor * top = (model.hparams.n_expert == 256 && pf_k <= 32)
-                ? ggml_top_k(ctx0, prefetch_router_logits, pf_k)
-                : ggml_cont(ctx0, ggml_argsort_top_k(ctx0, prefetch_router_logits, pf_k));
-            cb(top, "prefill_pf_topk", il);
-            ggml_build_forward_expand(gf, top);
-            lookahead_next = top;
         }
     }
     if (moe_slots) {
@@ -1913,43 +1917,49 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         }
         return name;
     };
-    const bool split_experts = use_slots && layer_decode_window && moe_slots->matmul_split() > 0 &&
-        type_op == LLM_FFN_SILU &&
-        !weight_before_ffn && !gate_up_exps && gate_exps && up_exps && down_exps &&
-        !up_exps_b && !gate_exps_b && !down_exps_b &&
-        !up_exps_s && !gate_exps_s && !down_exps_s &&
-        !has_loras &&
-        n_expert_used > moe_slots->matmul_split();
-    const bool prefill_split_overlap = use_slots && !layer_decode_window &&
-        moe_slots->prefill_split_overlap_enabled() &&
-        n_tokens > moe_slots->lookahead_prefetch_max_rows() &&
-        type_op == LLM_FFN_SILU && !weight_before_ffn && !gate_up_exps &&
+    const bool split_layout = type_op == LLM_FFN_SILU &&
+        !weight_before_ffn && !gate_up_exps &&
         up_exps && gate_exps && down_exps &&
         !up_exps_b && !gate_exps_b && !down_exps_b &&
-        !up_exps_s && !gate_exps_s && !down_exps_s &&
-        !has_loras;
+        !up_exps_s && !gate_exps_s && !down_exps_s;
+    const bool split_experts = use_slots &&
+        llama_moe::route::can_split_experts(
+            layer_decode_window, split_layout && !has_loras,
+            moe_slots->matmul_split(), n_expert_used);
+    const bool prefill_split_overlap = use_slots &&
+        llama_moe::route::prefill_split_allowed(
+            layer_decode_window, split_layout && !has_loras,
+            moe_slots->prefill_split_overlap_enabled(),
+            n_tokens, moe_slots->lookahead_prefetch_max_rows());
+    ggml_tensor * dsp_slot_table = (use_slots && !prefill_split_overlap && layer_decode_window && !split_experts)
+        ? moe_slots->layer_dsp_slot_table(il, (int) n_tokens)
+        : nullptr;
+    const bool dsp_stage2_eligible = use_slots && !prefill_split_overlap && layer_decode_window && !split_experts &&
+        dsp_slot_table == nullptr && moe_slots->layer_dsp_stage2_eligible(il, (int) n_tokens);
+    const bool can_decode_split = llama_moe::route::decode_split_allowed(
+        layer_decode_window, split_experts, split_layout, arch == LLM_ARCH_STEP35, has_loras);
+    const bool decode_split_enabled = use_slots && !prefill_split_overlap &&
+        dsp_slot_table == nullptr && !dsp_stage2_eligible &&
+        can_decode_split && moe_slots->decode_split_overlap_enabled(il, (int) n_tokens);
+    const auto exec_path = llama_moe::route::decide_layer_exec(
+        use_slots, prefill_split_overlap, split_experts,
+        dsp_slot_table != nullptr, dsp_stage2_eligible, decode_split_enabled);
+
     ggml_tensor * selected_experts_mm = selected_experts;
     ggml_tensor * prefill_ids_a = nullptr;
     ggml_tensor * decode_ids_a = nullptr;
     bool decode_split_overlap = false;
-    if (prefill_split_overlap) {
-        prefill_ids_a = moe_slots->build_prefill_phase_a(ctx0, selected_experts, il);
-        cb(prefill_ids_a, "ffn_moe_slots_a", il);
-        // Identity slot mapping in prefill 2-bank mode: down_exps uses full selected_experts directly
-        // after Phase B has ensured every requested expert of layer `il` is resident.
-        selected_experts_mm = selected_experts;
-    } else if (use_slots) {
-        ggml_tensor * dsp_slot_table = (layer_decode_window && !split_experts)
-            ? moe_slots->layer_dsp_slot_table(il, (int) n_tokens)
-            : nullptr;
-        const bool can_decode_split = layer_decode_window && !split_experts &&
-            type_op == LLM_FFN_SILU && arch != LLM_ARCH_STEP35 &&
-            !weight_before_ffn && !gate_up_exps &&
-            up_exps && gate_exps && down_exps &&
-            !up_exps_b && !gate_exps_b && !down_exps_b &&
-            !up_exps_s && !gate_exps_s && !down_exps_s &&
-            (!loras || loras->empty());
-        if (dsp_slot_table != nullptr) {
+    switch (exec_path) {
+        case llama_moe::route::exec_path::EXEC_PATH_NONE:
+            break;
+        case llama_moe::route::exec_path::EXEC_PATH_PREFILL_SPLIT:
+            prefill_ids_a = moe_slots->build_prefill_phase_a(ctx0, selected_experts, il);
+            cb(prefill_ids_a, "ffn_moe_slots_a", il);
+            // Identity slot mapping in prefill 2-bank mode: down_exps uses full selected_experts directly
+            // after Phase B has ensured every requested expert of layer `il` is resident.
+            selected_experts_mm = selected_experts;
+            break;
+        case llama_moe::route::exec_path::EXEC_PATH_DSP_ALL_RESIDENT: {
             // Zero-CPU-split DSP fast-path for all-resident layers: translate top-k
             // expert IDs directly on HTP0 via I32->I32 GGML_OP_GET_ROWS.
             moe_slots->set_lookahead_pred(nullptr);
@@ -1959,8 +1969,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             ggml_tensor * mapped = ggml_get_rows(ctx0, dsp_slot_table, flat_ids);
             selected_experts_mm = ggml_reshape_2d(ctx0, mapped, n_expert_used, n_tokens);
             cb(selected_experts_mm, "ffn_moe_slots_dsp", il);
-        } else if (layer_decode_window && !split_experts &&
-                   moe_slots->layer_dsp_stage2_eligible(il, (int) n_tokens)) {
+            break;
+        }
+        case llama_moe::route::exec_path::EXEC_PATH_DSP_STAGE2: {
             // Stage-2 DSP slot-map for partial-resident layers (W < n_expert):
             // translate top-k expert IDs via HTP_OP_MOE_MAP_SLOTS on HTP0,
             // bailing out to CPU only on an actual expert miss and resuming
@@ -1971,14 +1982,17 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 : ggml_cont(ctx0, selected_experts);
             selected_experts_mm = moe_slots->build_stage2_slot_ids_tensor(ctx0, ids_in, il);
             cb(selected_experts_mm, "ffn_moe_slots_dsp2", il);
-        } else if (can_decode_split && moe_slots->decode_split_overlap_enabled(il, (int) n_tokens)) {
+            break;
+        }
+        case llama_moe::route::exec_path::EXEC_PATH_DECODE_SPLIT:
             decode_split_overlap = true;
             decode_ids_a = moe_slots->build_decode_phase_a(ctx0, selected_experts, il);
             cb(decode_ids_a, "ffn_moe_slots_dec_a", il);
-        } else {
+            break;
+        case llama_moe::route::exec_path::EXEC_PATH_SLOT_MAP:
             selected_experts_mm = moe_slots->build_slot_ids_tensor(ctx0, selected_experts, il, split_experts);
             cb(selected_experts_mm, "ffn_moe_slots", il);
-        }
+            break;
     }
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);

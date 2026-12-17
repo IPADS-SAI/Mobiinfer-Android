@@ -6,63 +6,6 @@
 
 using namespace llama_moe_detail;
 
-namespace {
-
-struct pf_io_telemetry_acc {
-    std::atomic<uint64_t> batches{0};
-    std::atomic<uint64_t> runs{0};
-    std::atomic<uint64_t> experts{0};
-    std::atomic<uint64_t> steals{0};
-    std::atomic<int64_t>  min_ns_sum{0};
-    std::atomic<int64_t>  max_ns_sum{0};
-};
-
-pf_io_telemetry_acc g_pf_io_telemetry;
-
-void pf_io_record_batch(size_t n_runs, size_t n_experts,
-                        const int64_t * thread_ns, int n_threads) {
-    if (n_runs == 0 || n_experts == 0) {
-        return;
-    }
-    g_pf_io_telemetry.batches.fetch_add(1, std::memory_order_relaxed);
-    g_pf_io_telemetry.runs.fetch_add((uint64_t) n_runs, std::memory_order_relaxed);
-    g_pf_io_telemetry.experts.fetch_add((uint64_t) n_experts, std::memory_order_relaxed);
-    const int lim = std::min(n_threads, 64);
-    int64_t t_min = INT64_MAX;
-    int64_t t_max = 0;
-    int valid = 0;
-    for (int i = 0; i < lim; ++i) {
-        if (thread_ns[i] > 0) {
-            t_min = std::min(t_min, thread_ns[i]);
-            t_max = std::max(t_max, thread_ns[i]);
-            ++valid;
-        }
-    }
-    if (valid > 0 && t_min <= t_max) {
-        g_pf_io_telemetry.min_ns_sum.fetch_add(t_min, std::memory_order_relaxed);
-        g_pf_io_telemetry.max_ns_sum.fetch_add(t_max, std::memory_order_relaxed);
-    }
-}
-
-} // namespace
-
-namespace llama_moe {
-namespace prefill_io {
-
-chunk_io_telemetry take_chunk_io_telemetry() {
-    chunk_io_telemetry out;
-    out.batches    = g_pf_io_telemetry.batches.exchange(0, std::memory_order_relaxed);
-    out.runs       = g_pf_io_telemetry.runs.exchange(0, std::memory_order_relaxed);
-    out.experts    = g_pf_io_telemetry.experts.exchange(0, std::memory_order_relaxed);
-    out.steals     = g_pf_io_telemetry.steals.exchange(0, std::memory_order_relaxed);
-    out.min_ns_sum = g_pf_io_telemetry.min_ns_sum.exchange(0, std::memory_order_relaxed);
-    out.max_ns_sum = g_pf_io_telemetry.max_ns_sum.exchange(0, std::memory_order_relaxed);
-    return out;
-}
-
-} // namespace prefill_io
-} // namespace llama_moe
-
 
 static evict_override effective_global_evict(
         const llama_moe_env_config & cfg,
@@ -1833,8 +1776,8 @@ struct shared_pf_installer {
 
         if (n_io_exp > 0) {
             total.wall_ns += io_wall;
-            pf_io_record_batch(io_plan.runs.size(), n_io_exp,
-                               thread_ns, thread_count.load(std::memory_order_acquire));
+            rt.pf_io_telemetry.record_batch(io_plan.runs.size(), n_io_exp,
+                                            thread_ns, thread_count.load(std::memory_order_acquire));
         }
         if (rt.env.prefill_profile) {
             const int th = std::max(1, thread_count.load(std::memory_order_acquire));
@@ -2135,7 +2078,7 @@ void run_shared_pf_with_steal(
                                 if (!nb->io_plan.runs.empty() && !nb->legacy_bank_fallback) {
                                     nb->io_start_ns.store(now_ns(), std::memory_order_release);
                                     ready_to_steal = true;
-                                    g_pf_io_telemetry.steals.fetch_add(1, std::memory_order_relaxed);
+                                    rt.pf_io_telemetry.record_steal();
                                 }
                             }
                         } catch (...) {

@@ -94,10 +94,6 @@ static void test_prefetch_merge_contract() {
         return out;
     };
 
-    EXPECT_INT(pm::parse_mode(nullptr), 0);
-    EXPECT_INT(pm::parse_mode("2"), 2);
-    EXPECT_INT(pm::parse_mode("9"), 2);
-
     const auto empty = pm::plan_batch({}, 2, 4, true);
     EXPECT_TRUE(empty.units.empty());
 
