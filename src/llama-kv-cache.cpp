@@ -1574,7 +1574,7 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
     if (!sc_info.empty()) {
         assert(n_stream > 1 && "stream copy should never happen with a single stream");
 
-        llama_synchronize(lctx);
+        lctx->sync_backends_no_perf();
 
         const size_t n_copy = sc_info.ssrc.size();
 

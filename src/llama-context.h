@@ -83,6 +83,12 @@ struct llama_context {
 
     void synchronize();
 
+    // Drain pending backend work (main scheduler, deferred GDN commit scheduler,
+    // and MoE step ledger) without flushing perf accounting counters. Use for
+    // internal mid-decode/mid-encode barriers after t_compute_start_us and
+    // n_queued_tokens have been armed for the in-flight batch.
+    bool sync_backends_no_perf();
+
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;
 
