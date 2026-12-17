@@ -6025,7 +6025,13 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
                     memory->clear(true);
                 } else {
                     memory->seq_rm(seq_id, -1, -1);
-                    if (memory->get_used_cells_max_p1() == 0) {
+                    bool any_live = memory->get_used_cells_max_p1() != 0;
+                    for (llama_seq_id s = 0; !any_live && s < (llama_seq_id) cparams.n_seq_max; ++s) {
+                        if (memory->seq_pos_max(s) >= 0) {
+                            any_live = true;
+                        }
+                    }
+                    if (!any_live) {
                         memory->clear(true);
                     }
                 }
