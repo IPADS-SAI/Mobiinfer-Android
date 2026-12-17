@@ -20,6 +20,7 @@
 #include <cstring>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace llama_moe {
@@ -361,6 +362,19 @@ inline layer_windows parse_layer_windows(const char * spec, int32_t n_layers, in
         }
     }
     return out;
+}
+
+// The user-facing layer numbers are routed ordinals. Dense blocks and MTP
+// do not consume ordinals. All runtime and allocation lookups use GGUF indices.
+inline layer_windows resolve_layer_windows(const char * spec, const std::vector<int32_t> & routed,
+                                            size_t n_layers, int32_t base, int32_t top_k) {
+    auto parsed = parse_layer_windows(spec, int32_t(routed.size()), base, top_k, 1024);
+    std::vector<int32_t> absolute(n_layers);
+    for (size_t i = 0; i < routed.size(); ++i) {
+        absolute.at((size_t) routed[i]) = parsed.widths[i];
+    }
+    parsed.widths = std::move(absolute);
+    return parsed;
 }
 
 // ── LLAMA_MOE_EVICT / LLAMA_MOE_EVICT_LAYERS ──────────────────────────────

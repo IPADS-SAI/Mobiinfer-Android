@@ -41,6 +41,12 @@ object ModelStorage {
     fun modelPath(context: Context, model: ModelInfo): String =
         File(modelDirFor(context, model), model.ggufFileName).absolutePath
 
+    fun trustedPackageFile(context: Context, model: ModelInfo): File =
+        File(File(context.filesDir, MoeProfile.TRUST_DIR), "${model.effectiveDirName}.json")
+
+    fun profileFile(context: Context, model: ModelInfo): File =
+        File(File(context.filesDir, MoeProfile.PROFILE_DIR), "${model.effectiveDirName}.json")
+
     fun mmprojPath(context: Context, model: ModelInfo): String? {
         val mmproj = model.mmprojFileName ?: return null
         return File(modelDirFor(context, model), mmproj).absolutePath
