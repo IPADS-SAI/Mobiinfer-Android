@@ -82,6 +82,7 @@ class ModelManagerActivity : AppCompatActivity() {
     private var updatingLocalApiLanSwitch = false
     private var benchmarkJob: Job? = null
     private var benchmarkDialog: AlertDialog? = null
+    private var logViewerDialog: AlertDialog? = null
 
     // Which family the page is showing. Persisted so a return visit lands on
     // the same tab the user left.
@@ -1014,8 +1015,13 @@ class ModelManagerActivity : AppCompatActivity() {
         dialog.setOnDismissListener {
             loadJob?.cancel()
             loadJob = null
+            if (logViewerDialog === dialog) {
+                logViewerDialog = null
+            }
         }
 
+        logViewerDialog?.dismiss()
+        logViewerDialog = dialog
         dialog.show()
         dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
             reloadLogs()
@@ -1979,6 +1985,8 @@ class ModelManagerActivity : AppCompatActivity() {
         benchmarkJob = null
         benchmarkDialog?.dismiss()
         benchmarkDialog = null
+        logViewerDialog?.dismiss()
+        logViewerDialog = null
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         super.onDestroy()
     }
