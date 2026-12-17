@@ -1146,6 +1146,77 @@ static void test_tail_prefill_ufs_cap() {
           "sub-128 fallback keeps score>=2");
 }
 
+static void test_htp_shadow_ema_and_prev_chunk_merge() {
+    using namespace llama_moe::prefill_io;
+
+    // 1. Per-class (GDN vs Full-Attn) + L=1 isolation in htp_shadow_ema.
+    {
+        htp_shadow_ema ema;
+        CHECK(ema.query(3, 0, /*is_recurrent=*/false, 20.0e6) == 20.0e6,
+              "empty tracker returns fallback_ns");
+
+        // Observe L=1 (anomalous 58 ms initial transition): must NOT poison GDN class_ema.
+        ema.observe(/*layer=*/1, /*first_moe_layer=*/0, /*is_recurrent=*/true, 58.0e6);
+        CHECK(ema.first_trans_ema == 58.0e6, "L=1 recorded in first_trans_ema");
+        CHECK(ema.class_ema[1] == 0.0, "L=1 does not pollute GDN class_ema");
+        CHECK(ema.query(1, 0, true, 20.0e6) == 58.0e6, "L=1 query returns 58ms");
+
+        // Observe GDN L=2 (26 ms) and Full-Attn L=3 (60 ms).
+        ema.observe(2, 0, /*is_recurrent=*/true, 26.0e6);
+        ema.observe(3, 0, /*is_recurrent=*/false, 60.0e6);
+        // Right after FA L=3, querying GDN L=4 must return 26 ms (NOT FA-inflated scalar ~46 ms!).
+        CHECK(std::abs(ema.query(4, 0, /*is_recurrent=*/true, 20.0e6) - 26.0e6) < 1.0,
+              "post-FA GDN L=4 stays at 26ms instead of FA-inflated scalar");
+
+        // Observe 3 consecutive GDN layers (25 ms each).
+        ema.observe(4, 0, true, 25.0e6);
+        ema.observe(5, 0, true, 25.0e6);
+        ema.observe(6, 0, true, 25.0e6);
+        // Right before FA L=7, querying FA must still return 60 ms (NOT GDN-depressed scalar!).
+        CHECK(std::abs(ema.query(7, 0, /*is_recurrent=*/false, 20.0e6) - 60.0e6) < 1.0,
+              "FA L=7 retains 60ms shadow after 3 GDN layers");
+        // Scalar EMA must have decayed well below FA (demonstrating why scalar under-budgeted FA).
+        CHECK(ema.scalar_ema < 35.0e6, "scalar_ema decayed below 35ms after 3 GDN layers");
+
+        // Reset on chunk width change clears all buckets cleanly.
+        ema.reset();
+        CHECK(ema.class_ema[0] == 0.0 && ema.class_ema[1] == 0.0 &&
+              ema.first_trans_ema == 0.0 && ema.scalar_ema == 0.0,
+              "reset clears all htp_shadow_ema buckets");
+        // Negative delta clamps safely to 0.
+        ema.observe(2, 0, true, -5.0e6);
+        CHECK(ema.class_ema[1] == 0.0 && ema.scalar_ema == 0.0, "negative htp_dt clamped to 0");
+    }
+
+    // 2. merge_prev_chunk_hot_scores guardrails & ranking.
+    {
+        std::vector<uint32_t> score(256, 0u);
+        score[10] = 24u; // genuine current-chunk lookahead hit (>= high_conf 16)
+        score[11] = 1u;  // single-token rank-12 noise
+        // expert 42 was missed by lookahead (score=0) but hot in prev chunk (freq=40)
+        // expert 43 was cold in prev chunk (freq=3 < min_prev_freq=4)
+        std::vector<uint16_t> prev(256, 0u);
+        prev[42] = 40u;
+        prev[43] = 3u;
+        prev[44] = 8u;
+
+        // No-op when n_rows < 256.
+        std::vector<uint32_t> score_small = score;
+        merge_prev_chunk_hot_scores(score_small, prev, /*n_rows=*/128);
+        CHECK(score_small[42] == 0u, "n_rows < 256 does not merge prev_chunk_freq");
+
+        // Active for n_rows >= 256.
+        merge_prev_chunk_hot_scores(score, prev, /*n_rows=*/512);
+        CHECK(score[43] == 0u, "cold prev_freq=3 (<4) ignored");
+        CHECK(score[44] == 4u, "prev_freq=8 adds bonus=4");
+        CHECK(score[42] == 12u, "hot prev_freq=40 capped at max_bonus=12 (< high_conf 16)");
+        CHECK(score[10] > score[42], "current-chunk consensus (24) outranks historical fallback (12)");
+        CHECK(score[42] > score[11], "historical heavy-hitter (12) outranks 1-token noise (1)");
+        CHECK(score[42] < compute_prefill_high_conf_min_score(512, 12, 8),
+              "historical fallback bonus strictly below high_conf overflow floor");
+    }
+}
+
 int main() {
     test_pool_plan_accounting();
     test_zero_evict_router_and_multi_chunk_pp3072();
@@ -1164,6 +1235,7 @@ int main() {
     test_pf_delta_prealloc_sizing_and_mem_guard();
     test_pf_delta_partial_cancel_and_incremental_topup();
     test_tail_prefill_ufs_cap();
+    test_htp_shadow_ema_and_prev_chunk_merge();
     std::printf("test-moe-shared-pf-dec-pool: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

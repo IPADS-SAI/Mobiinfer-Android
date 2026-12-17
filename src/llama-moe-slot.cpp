@@ -1450,6 +1450,8 @@ void llama_moe_slot_runtime::impl::park_expert_memory() {
         if (st.enabled) {
             std::lock_guard<std::mutex> state_lock(st.mutex);
             st.dec_warmed_once.store(false, std::memory_order_release);
+            st.dec_warmed_wide.store(false, std::memory_order_release);
+            st.pf_prev_chunk_freq.clear();
             if (st.manager) {
                 st.manager->release_selected(); st.manager->reset_binding();
                 handoff_trace.emit("BINDING_RESET", {0, graph_epoch, (int32_t) (&st - layers.data()), 0, "control", 0,
@@ -1458,6 +1460,7 @@ void llama_moe_slot_runtime::impl::park_expert_memory() {
             clear_layer_cache(st);
             st.clear_pf_exclusive_resident();
             st.dec_warmed_once.store(false, std::memory_order_release);
+            st.dec_warmed_wide.store(false, std::memory_order_release);
         }
     }
     pf_l0_last_mask.clear();
@@ -1820,6 +1823,9 @@ void llama_moe_slot_runtime::process_prefill_phase_b(int layer, ggml_tensor * id
         } else {
             pimpl->warm_from_prefill(state, layer, pbs.experts, pbs.full_slots, pbs.n_rows);
             state.dec_warmed_once.store(true, std::memory_order_release);
+            if (pbs.n_rows >= 256) {
+                state.dec_warmed_wide.store(true, std::memory_order_release);
+            }
         }
     }
     pbs.active = false;
@@ -2157,6 +2163,7 @@ void llama_moe_slot_runtime::prefetch_first_layer(int n_rows) {
             pimpl->clear_layer_cache(st);
             st.clear_pf_exclusive_resident();
             st.dec_warmed_once.store(false, std::memory_order_release);
+            st.dec_warmed_wide.store(false, std::memory_order_release);
             ++pimpl->step_telemetry.cleared_decode_layers;
         }
         if (leaving_window) {
@@ -3968,10 +3975,12 @@ void llama_moe_slot_runtime::impl::process_prepare_prefill_pf(int layer, int64_t
             // Cap single-sample HTP delta at 2s so OS suspend/preemption spikes cannot poison the EMA.
             const double htp_dt = std::min(
                 (double) std::max<int64_t>(0, t_enter_ns - pf_prev_exit_ns), 2.0e9);
-            pf_ema_htp_ns = (pf_ema_htp_ns <= 0.0)
-                ? htp_dt
-                : (0.6 * pf_ema_htp_ns + 0.4 * htp_dt);
+            const bool is_rec = layer >= 0 && (uint32_t) layer < model.hparams.n_layer &&
+                                model.hparams.is_recurrent((uint32_t) layer);
+            pf_htp_shadow.observe(layer, first_moe_layer, is_rec, htp_dt);
+            pf_ema_htp_ns = pf_htp_shadow.scalar_ema;
         } else if (pf_prev_nrows != n_rows) {
+            pf_htp_shadow.reset();
             pf_ema_htp_ns = 0.0;
         }
     } else if (!window_mode && pf_shared_routes_active && layer == first_moe_layer) {
@@ -4005,6 +4014,7 @@ bool llama_moe_slot_runtime::impl::process_prepare_layer_phase(int layer, layer_
                     state.manager->reset_binding();
                     state.clear_pf_exclusive_resident();
                     state.dec_warmed_once.store(false, std::memory_order_release);
+                    state.dec_warmed_wide.store(false, std::memory_order_release);
                     invalidate_dsp_fastpath_layer(state);
                     auto c = trace_context; c.layer = layer; c.binding = state.manager->binding_generation(); c.domain = "window";
                     handoff_trace.emit("BINDING_RESET", c);
@@ -4016,6 +4026,7 @@ bool llama_moe_slot_runtime::impl::process_prepare_layer_phase(int layer, layer_
                     std::lock_guard<std::mutex> reset(old.mutex); old.manager->reset_binding();
                     old.clear_pf_exclusive_resident();
                     old.dec_warmed_once.store(false, std::memory_order_release);
+                    old.dec_warmed_wide.store(false, std::memory_order_release);
                     invalidate_dsp_fastpath_layer(old);
                     auto c = trace_context; c.layer = (int32_t) il; c.binding = old.manager->binding_generation(); c.domain = "window";
                     handoff_trace.emit("BINDING_RESET", c);
@@ -4026,7 +4037,9 @@ bool llama_moe_slot_runtime::impl::process_prepare_layer_phase(int layer, layer_
 
     const bool need_ram_cache_warm = prefill_dec_ram_hit_eligible(state, window_mode) &&
         n_rows > 8 && prefill_warm_rows() > 0 &&
-        !state.dec_warmed_once.load(std::memory_order_acquire);
+        (!state.dec_warmed_once.load(std::memory_order_acquire) ||
+         (!pf_shared_routes_active && n_rows >= 256 &&
+          !state.dec_warmed_wide.load(std::memory_order_acquire)));
     if (!window_mode && !(direct_prefetch && lookahead_step) && (((prefill_warm_enabled || need_ram_cache_warm) && prefill_warm_rows() > 0) || phase_reuse) && lookahead.enabled) {
         // Drain before taking a layer lock: the worker also locks its target.
         lookahead.reset();
@@ -4054,6 +4067,11 @@ void llama_moe_slot_runtime::impl::process_enter_window_phase(int layer, layer_s
         if (!st.enabled) {
             continue;
         }
+        // Entering Decode: reset per-turn wide prefill warm & previous-chunk
+        // frequency history so the next prefill turn refreshes dec_ram with the
+        // new document's hot experts while preserving existing residents on Chunk 1.
+        st.dec_warmed_wide.store(false, std::memory_order_release);
+        st.pf_prev_chunk_freq.clear();
         // Under shared zero-evict prefill routes with disjoint decode arenas,
         // prefill never writes to Decode's slot_to_expert / expert_to_slot map,
         // so preserve Decode residents & cold-fills directly without clearing.
@@ -4233,7 +4251,9 @@ std::vector<int32_t> build_tail_prefill_pf_request(
     llama_moe::prefill_io::tail_pf_budget_params params;
     params.n_rows         = n_rows;
     params.budget_mult    = self.env.prefill_pf_budget_mult;
-    params.ema_htp_ns     = self.pf_ema_htp_ns;
+    const bool tgt_rec    = target >= 0 && (uint32_t) target < self.model.hparams.n_layer &&
+                            self.model.hparams.is_recurrent((uint32_t) target);
+    params.ema_htp_ns     = self.pf_htp_shadow.query(target, self.first_moe_layer, tgt_rec, 0.0);
     params.ema_ns_per_exp = self.pf_ema_ns_per_exp.load(std::memory_order_relaxed);
     params.pack_bytes     = pack_bytes;
     const int pf_cap = llama_moe::prefill_io::compute_tail_prefill_ufs_cap(ufs_cands, pf_score, params);
@@ -4461,6 +4481,12 @@ void llama_moe_slot_runtime::impl::process_prefill_split(
     if (layer == first_moe_layer && n_rows >= 192) {
         pf_l0_last_mask = requested;
     }
+    if (n_rows >= 256 && n_expert > 0) {
+        state.pf_prev_chunk_freq.assign((size_t) n_expert, 0u);
+        for (int32_t e = 0; e < n_expert; ++e) {
+            state.pf_prev_chunk_freq[(size_t) e] = (uint16_t) std::min<uint32_t>(req_freq[(size_t) e], 65535u);
+        }
+    }
     safe_slots.commit(ids_a);
 
     if (layer == last_prefill_layer && n_rows > 8) {
@@ -4657,6 +4683,15 @@ void llama_moe_slot_runtime::impl::process_prefill_chained(
     if (layer == first_moe_layer && n_rows >= 192) {
         pf_l0_last_mask = requested;
     }
+    if (n_rows >= 256 && n_expert > 0) {
+        state.pf_prev_chunk_freq.assign((size_t) n_expert, 0u);
+        for (size_t i = 0; i < count; ++i) {
+            const int32_t e = experts[i];
+            if (e >= 0 && e < n_expert && state.pf_prev_chunk_freq[(size_t) e] < 65535u) {
+                ++state.pf_prev_chunk_freq[(size_t) e];
+            }
+        }
+    }
     safe_slots.commit(slots);
 
     if (env.prefill_profile) {
@@ -4721,6 +4756,9 @@ void llama_moe_slot_runtime::impl::process_prefill_chained(
         } else {
             warm_from_prefill(state, layer, experts, slots, n_rows);
             state.dec_warmed_once.store(true, std::memory_order_release);
+            if (n_rows >= 256) {
+                state.dec_warmed_wide.store(true, std::memory_order_release);
+            }
         }
     }
     pf_prev_exit_ns = now_ns();
@@ -6070,6 +6108,9 @@ void llama_moe_slot_runtime::impl::process_publish_tail(
         } else {
             warm_from_prefill(state, layer, experts, slots, n_rows);
             state.dec_warmed_once.store(true, std::memory_order_release);
+            if (n_rows >= 256) {
+                state.dec_warmed_wide.store(true, std::memory_order_release);
+            }
         }
     }
 }

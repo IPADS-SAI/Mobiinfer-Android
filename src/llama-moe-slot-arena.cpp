@@ -838,6 +838,9 @@ void llama_moe_slot_runtime::impl::recompute_dec_overlaps_prefill() {
         if (st.prefill_hybrid_reuse) n_hybrid++;
     }
     pf_l0_last_mask.clear();
+    for (auto & st : layers) {
+        st.pf_prev_chunk_freq.clear();
+    }
     if (n_overlap > 0) {
         moe_log("decode-cache: phase-reuse overlap=%d/%d layers (%d disjoint + %d hybrid layers keep prefill-warm & RAM-hit)",
                 n_overlap, n_dec, n_dec - n_overlap, n_hybrid);
@@ -1512,6 +1515,8 @@ void llama_moe_slot_runtime::impl::drop_layer_state_locked(size_t il) {
     clear_layer_cache(st);
     st.clear_pf_exclusive_resident();
     st.dec_warmed_once.store(false, std::memory_order_release);
+    st.dec_warmed_wide.store(false, std::memory_order_release);
+    st.pf_prev_chunk_freq.clear();
     st.dec_bindings.clear();
     st.dec_pack_order.clear();
     st.dec_pack_ok = false;

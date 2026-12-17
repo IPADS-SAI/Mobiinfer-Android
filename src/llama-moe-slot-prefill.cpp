@@ -707,7 +707,7 @@ void llama_moe_slot_runtime::impl::warm_from_prefill(layer_state & st, int layer
     };
     std::vector<warm_cand> cands;
     cands.reserve((size_t) std::min(n_expert, std::max(capacity, 1)));
-    if (n_rows >= 512) {
+    if (n_rows >= 256) {
         // Wide prefill chunk: rank experts by frequency across all `rows`
         // (breaking ties by higher-rank weight, then recency) so subsequent
         // chunks maximize RAM hits and steady-state decode starts hot.
@@ -2276,6 +2276,17 @@ std::vector<int32_t> llama_moe_slot_runtime::impl::build_prefill_pf_request(
             }
         }
 
+        // Keep pure current-chunk lookahead scores for `high_conf` overflow
+        // gating BEFORE merging prior-chunk heavy-hitter frequencies, so
+        // historical experts fill available HTP-shadow budget without ever
+        // overflowing `raw_cap` onto the exposed critical path.
+        const std::vector<uint32_t> lookahead_only_score = pf_score;
+        if (n_rows >= 256 && target >= 0 && target < (int) layers.size() &&
+            !layers[(size_t) target].pf_prev_chunk_freq.empty()) {
+            llama_moe::prefill_io::merge_prev_chunk_hot_scores(
+                pf_score, layers[(size_t) target].pf_prev_chunk_freq, n_rows);
+        }
+
         // Separate predicted experts already resident in target's decode window
         // (RAM hits copied at ~25 GB/s in parallel with UFS via ram_hit_pool, costing
         // zero UFS bandwidth) from true UFS-miss candidates. Exempting RAM hits from
@@ -2317,12 +2328,14 @@ std::vector<int32_t> llama_moe_slot_runtime::impl::build_prefill_pf_request(
         const double mult = env.prefill_pf_budget_mult;
         int pf_cap = (int) ufs_cands.size();
         if (mult > 0.0) {
-            // Estimate how many UFS experts can load in the shadow of Layer L's HTP
-            // compute. Capping UFS candidates to the highest-confidence experts covering
+            // Estimate how many UFS experts can load in the shadow of target's HTP
+            // compute (using per-layer-class GDN/Full-Attn + L=1 shadow EMA).
+            // Capping UFS candidates to the highest-confidence experts covering
             // that shadow keeps HTP 100% overlapped while slashing false-positive UFS reads.
-            const double htp_ns = (pf_ema_htp_ns > 0.0)
-                ? pf_ema_htp_ns
-                : ((double) n_rows * 40000.0);
+            const bool tgt_rec = target >= 0 && (uint32_t) target < model.hparams.n_layer &&
+                                 model.hparams.is_recurrent((uint32_t) target);
+            const double htp_ns = pf_htp_shadow.query(
+                target, first_moe_layer, tgt_rec, (double) n_rows * 40000.0);
             const int64_t npe_raw = pf_ema_ns_per_exp.load(std::memory_order_relaxed);
             const double npe_ns = (npe_raw > 0)
                 ? (double) npe_raw
@@ -2335,14 +2348,14 @@ std::vector<int32_t> llama_moe_slot_runtime::impl::build_prefill_pf_request(
                 pf_cap = std::min(pf_cap, 32);
             } else {
                 // For medium/large prefill chunks (>=128 tokens), keep genuinely
-                // high-confidence UFS predictions even beyond the HTP-shadow `raw_cap`
-                // while preventing widened-topK padding false positives (weight=1)
-                // from bypassing `raw_cap` and stalling UFS on the critical path.
+                // high-confidence current-chunk UFS predictions even beyond the
+                // HTP-shadow `raw_cap` while preventing widened-topK padding
+                // false positives and historical fallbacks from overflowing `raw_cap`.
                 int high_conf = 0;
                 const uint32_t min_score =
                     llama_moe::prefill_io::compute_prefill_high_conf_min_score(n_rows, pf_k, n_used_row);
                 for (int32_t e : ufs_cands) {
-                    if (pf_score[(size_t) e] >= min_score) {
+                    if (lookahead_only_score[(size_t) e] >= min_score) {
                         ++high_conf;
                     }
                 }
@@ -2784,6 +2797,9 @@ void llama_moe_slot_runtime::impl::prefill_warm_ensure_started() {
                 try {
                     warm_from_prefill(layers[(size_t) target], target, exps, slts, nrows);
                     layers[(size_t) target].dec_warmed_once.store(true, std::memory_order_release);
+                    if (nrows >= 256) {
+                        layers[(size_t) target].dec_warmed_wide.store(true, std::memory_order_release);
+                    }
                 } catch (...) {
                 }
             }
