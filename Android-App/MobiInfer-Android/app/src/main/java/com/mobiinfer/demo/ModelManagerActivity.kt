@@ -541,6 +541,93 @@ class ModelManagerActivity : AppCompatActivity() {
         findViewById<MaterialButton>(R.id.btn_export_diagnostics).setOnClickListener {
             exportDiagnosticsReport()
         }
+        findViewById<MaterialButton>(R.id.btn_clean_incomplete_downloads).setOnClickListener {
+            onCleanIncompleteDownloadsClicked()
+        }
+    }
+
+    private fun onCleanIncompleteDownloadsClicked() {
+        if (isDestroyed || isFinishing) return
+        if (ModelDownloadController.isRunning) {
+            Toast.makeText(this, R.string.clean_incomplete_downloads_busy, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val btn = findViewById<MaterialButton>(R.id.btn_clean_incomplete_downloads)
+        btn.isEnabled = false
+        lifecycleScope.launch {
+            val stats = try {
+                withContext(Dispatchers.IO) {
+                    ModelStorage.scanIncompleteDownloads(applicationContext)
+                }
+            } finally {
+                if (!isDestroyed && !isFinishing) {
+                    btn.isEnabled = true
+                }
+            }
+            if (isDestroyed || isFinishing) return@launch
+            if (!stats.hasFiles) {
+                Toast.makeText(this@ModelManagerActivity, R.string.clean_incomplete_downloads_empty, Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            AlertDialog.Builder(this@ModelManagerActivity)
+                .setTitle(R.string.clean_incomplete_downloads_confirm_title)
+                .setMessage(
+                    getString(
+                        R.string.clean_incomplete_downloads_confirm_message,
+                        stats.fileCount,
+                        StoragePreflight.formatStorageSize(stats.totalBytes)
+                    )
+                )
+                .setPositiveButton(R.string.confirm) { _, _ ->
+                    if (ModelDownloadController.isRunning) {
+                        Toast.makeText(
+                            this@ModelManagerActivity,
+                            R.string.clean_incomplete_downloads_busy,
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        return@setPositiveButton
+                    }
+                    btn.isEnabled = false
+                    lifecycleScope.launch {
+                        val result = try {
+                            withContext(Dispatchers.IO) {
+                                ModelStorage.cleanIncompleteDownloads(
+                                    applicationContext,
+                                    isDownloadActive = ModelDownloadController.isRunning
+                                )
+                            }
+                        } finally {
+                            if (!isDestroyed && !isFinishing) {
+                                btn.isEnabled = true
+                            }
+                        }
+                        if (isDestroyed || isFinishing) return@launch
+                        when (result) {
+                            DownloadCleanupHelper.CleanupResult.BlockedDownloadActive -> {
+                                Toast.makeText(
+                                    this@ModelManagerActivity,
+                                    R.string.clean_incomplete_downloads_busy,
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                            is DownloadCleanupHelper.CleanupResult.Cleaned -> {
+                                refreshStates()
+                                Toast.makeText(
+                                    this@ModelManagerActivity,
+                                    getString(
+                                        R.string.clean_incomplete_downloads_done,
+                                        result.deletedFiles,
+                                        StoragePreflight.formatStorageSize(result.reclaimedBytes)
+                                    ),
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
+                    }
+                }
+                .setNegativeButton(R.string.cancel, null)
+                .show()
+        }
     }
 
     private fun exportDiagnosticsReport() {

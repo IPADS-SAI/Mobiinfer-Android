@@ -889,6 +889,12 @@ class LlamaEngine private constructor(
                 if (tmpFile.exists()) tmpFile.delete()
             }
 
+            if (tmpFile.exists() &&
+                DownloadCleanupHelper.shouldResetStaleTmpBeforeResume(tmpFile.length(), expectedBytes)
+            ) {
+                Log.w(TAG, "$fileName: stale .tmp (${tmpFile.length()} > expected $expectedBytes); resetting before resume")
+                tmpFile.delete()
+            }
             val resumeFrom = if (tmpFile.exists()) tmpFile.length() else 0L
             if (resumeFrom > 0) {
                 sink.message(context.getString(R.string.download_resuming, fileName, (resumeFrom / (1024 * 1024)).toInt()))
@@ -925,21 +931,31 @@ class LlamaEngine private constructor(
 
                             // 416 == server thinks we already have everything.
                             // Treat as a valid winner with len=-1 so the body
-                            // loop short-circuits and just finalises .tmp.
+                            // loop short-circuits and just finalises .tmp; otherwise
+                            // delete stale/oversized .tmp so retries recover cleanly.
                             if (code == 416) {
                                 val totalLen = parseContentRangeTotal(conn.getHeaderField("Content-Range"))
-                                if (totalLen != null && tmpFile.length() == totalLen) {
-                                    if (winnerSlot.complete(RaceWinner(idx, src.label, conn!!, 416, -1L))) return@launch
-                                    conn.disconnect()
-                                    return@launch
+                                when (DownloadCleanupHelper.decideHttp416Action(tmpFile.length(), totalLen, expectedBytes)) {
+                                    DownloadCleanupHelper.Range416Action.COMPLETE_AS_IS -> {
+                                        if (winnerSlot.complete(RaceWinner(idx, src.label, conn!!, 416, -1L))) return@launch
+                                        conn.disconnect()
+                                        return@launch
+                                    }
+                                    DownloadCleanupHelper.Range416Action.RESET_AND_RETRY -> {
+                                        val localLen = tmpFile.length()
+                                        Log.w(TAG, "race[$idx] ${src.label}: HTTP 416 mismatch (local=$localLen server=$totalLen)")
+                                        if (!winnerSlot.isCompleted) {
+                                            tmpFile.delete()
+                                        }
+                                        throw RuntimeException("${src.label}: HTTP 416 mismatch (local=$localLen != server=$totalLen)")
+                                    }
                                 }
-                                throw RuntimeException("$src.label: HTTP 416 but local .tmp size ${tmpFile.length()} != server $totalLen")
                             }
 
                             if (code !in 200..206) {
                                 throw RuntimeException("${src.label}: HTTP $code")
                             }
-                            val contentLen = conn.contentLength.toLong()
+                            val contentLen = conn.contentLengthLong
                             if (contentLen <= 0L) {
                                 // Some mirrors return chunked-encoded responses
                                 // without Content-Length. Still acceptable, the
@@ -1121,6 +1137,12 @@ class LlamaEngine private constructor(
                 if (tmpFile.exists()) tmpFile.delete()
             }
 
+            if (tmpFile.exists() &&
+                DownloadCleanupHelper.shouldResetStaleTmpBeforeResume(tmpFile.length(), expectedBytes)
+            ) {
+                Log.w(TAG, "$fileName: stale .tmp (${tmpFile.length()} > expected $expectedBytes); resetting before resume")
+                tmpFile.delete()
+            }
             val resumeFrom = if (tmpFile.exists()) tmpFile.length() else 0L
             Log.i(TAG, "$fileName: start, tmpExists=${tmpFile.exists()} resumeFrom=$resumeFrom targetExists=${targetFile.exists()}")
             if (resumeFrom > 0) {
@@ -1150,7 +1172,9 @@ class LlamaEngine private constructor(
                 // matches Content-Range total before treating .tmp as complete.
                 if (responseCode == 416 /* RANGE_NOT_SATISFIABLE */) {
                     val totalLen = parseContentRangeTotal(conn.getHeaderField("Content-Range"))
-                    if (totalLen != null && tmpFile.length() == totalLen) {
+                    if (DownloadCleanupHelper.decideHttp416Action(tmpFile.length(), totalLen, expectedBytes) ==
+                        DownloadCleanupHelper.Range416Action.COMPLETE_AS_IS
+                    ) {
                         Log.i(TAG, "$fileName: server reports complete (HTTP 416, size=$totalLen)")
                     } else {
                         // .tmp is somehow larger than server's file (different
@@ -1176,7 +1200,7 @@ class LlamaEngine private constructor(
 
                     val effectiveStart = if (acceptedResume) resumeFrom else 0L
                     sink.resuming(effectiveStart)
-                    val remaining = conn.contentLength.toLong() // -1 if unknown
+                    val remaining = conn.contentLengthLong // -1 if unknown
                     val totalSize = if (remaining > 0) remaining + effectiveStart else -1L
 
                     conn.inputStream.use { input ->

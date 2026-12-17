@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.StatFs
 import android.provider.Settings
 import android.util.Log
 import androidx.core.content.FileProvider
@@ -22,12 +23,13 @@ import java.security.MessageDigest
  * Downloads an update APK from the mirror list in update.json and installs it
  * through the system package installer.
  *
- * Two checks gate the install, in this order:
- *  1. SHA-256 must match the manifest — catches truncated or corrupted bodies.
- *  2. The APK signer must equal the installed app's signer — this is the real
- *     security boundary. Without it the system rejects the install anyway
- *     (INSTALL_FAILED_UPDATE_INCOMPATIBLE); checking first gives a clear error
- *     and makes third-party mirrors safe to use.
+ * Security & integrity gates:
+ *  1. Manifest SHA-256 must be a valid 64-hex digest and every mirror/redirect hop
+ *     must remain strictly HTTPS (no `http://` downgrade or redirect loop).
+ *  2. Preflight storage check ensures enough free cache space before downloading.
+ *  3. Downloaded bytes must match the manifest SHA-256 and declared size.
+ *  4. The APK signer must equal the installed app's signer — this is the real
+ *     security boundary that makes third-party mirrors safe to use.
  */
 object ApkUpdater {
     private const val TAG = "ApkUpdater"
@@ -36,18 +38,60 @@ object ApkUpdater {
     /** Same path as the cache-path declared in res/xml/file_paths.xml. */
     fun apkFile(context: Context): File = File(context.cacheDir, "updates/update.apk")
 
+    /** Removes stale `.apk` and `.part` files inside `cacheDir/updates`. */
+    fun cleanStaleCache(context: Context) {
+        val dir = apkFile(context).parentFile ?: return
+        if (!dir.isDirectory) return
+        dir.listFiles()?.forEach { file ->
+            if (file.isFile && (file.name.endsWith(".apk") || file.name.endsWith(".part") || file.name.endsWith(".tmp"))) {
+                file.delete()
+            }
+        }
+    }
+
     /**
-     * Tries each mirror in order. Returns the verified APK, or null when every
-     * mirror failed. [onProgress] is called from an IO thread with 0..100.
+     * Tries each validated HTTPS mirror in order. Returns the verified APK, or null
+     * when every mirror failed or storage/manifest validation rejected the download.
+     * [onProgress] is called from an IO thread with 0..100.
      */
     suspend fun download(
         context: Context,
         info: UpdateInfo,
         onProgress: (Int) -> Unit,
     ): File? = withContext(Dispatchers.IO) {
+        if (!ApkMirrorSelector.isValidSha256Hex(info.sha256)) {
+            Log.w(TAG, "rejected manifest: invalid sha256")
+            return@withContext null
+        }
+        val mirrors = ApkMirrorSelector.normalizeMirrorUrls(info.apkUrls)
+        if (mirrors.isEmpty()) {
+            Log.w(TAG, "rejected manifest: no valid HTTPS mirrors")
+            return@withContext null
+        }
+
         val out = apkFile(context)
-        out.parentFile?.mkdirs()
-        for (url in info.apkUrls) {
+        val updatesDir = out.parentFile
+        updatesDir?.mkdirs()
+        cleanStaleCache(context)
+
+        if (info.sizeBytes > 0L && updatesDir != null) {
+            val avail = try {
+                StatFs(updatesDir.absolutePath).availableBytes
+            } catch (_: Exception) {
+                -1L
+            }
+            val decision = StoragePreflight.decideDownloadSpace(
+                requiredBytes = info.sizeBytes,
+                availableBytes = avail,
+                safetyMarginBytes = ApkMirrorSelector.DEFAULT_APK_SAFETY_MARGIN_BYTES
+            )
+            if (!decision.hasEnoughSpace) {
+                Log.w(TAG, "insufficient cache space for OTA APK: need=${decision.requiredBytesWithMargin} avail=${decision.availableBytes}")
+                return@withContext null
+            }
+        }
+
+        for (url in mirrors) {
             ensureActive()
             try {
                 if (fetch(url, out, info, onProgress) && isInstallable(context, out)) {
@@ -59,22 +103,51 @@ object ApkUpdater {
                 throw e
             } catch (t: Throwable) {
                 Log.w(TAG, "failed $url: ${t.javaClass.simpleName}")
+            } finally {
+                File(out.parentFile, "update.apk.part").delete()
             }
         }
         out.delete()
         null
     }
 
+    private fun openHttpsFollowingSafeRedirects(startUrl: String): HttpURLConnection? {
+        var current = startUrl
+        for (hop in 0..ApkMirrorSelector.MAX_REDIRECT_HOPS) {
+            if (!ApkMirrorSelector.isSafeHttpsUrl(current)) return null
+            val conn = (URL(current).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 10_000
+                readTimeout = 15_000
+                instanceFollowRedirects = false
+                setRequestProperty("Accept", "application/octet-stream")
+            }
+            val code = try {
+                conn.responseCode
+            } catch (e: Throwable) {
+                conn.disconnect()
+                throw e
+            }
+            if (ApkMirrorSelector.isRedirectStatus(code)) {
+                val location = conn.getHeaderField("Location")
+                conn.disconnect()
+                val next = ApkMirrorSelector.resolveSafeRedirect(current, location, hop)
+                if (next == null) {
+                    Log.w(TAG, "blocked unsafe or excessive redirect from $current")
+                    return null
+                }
+                current = next
+                continue
+            }
+            return conn
+        }
+        return null
+    }
+
     private fun fetch(url: String, out: File, info: UpdateInfo, onProgress: (Int) -> Unit): Boolean {
         val tmp = File(out.parentFile, "update.apk.part")
         tmp.delete()
 
-        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 10_000
-            readTimeout = 15_000
-            instanceFollowRedirects = true
-            setRequestProperty("Accept", "application/octet-stream")
-        }
+        val conn = openHttpsFollowingSafeRedirects(url) ?: return false
         try {
             if (conn.responseCode != HttpURLConnection.HTTP_OK) {
                 Log.w(TAG, "HTTP ${conn.responseCode} for $url")
@@ -111,7 +184,7 @@ object ApkUpdater {
             }
 
             val sha256 = digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
-            if (!sha256.equals(info.sha256, ignoreCase = true)) {
+            if (!ApkMirrorSelector.matchesSha256(sha256, info.sha256)) {
                 Log.w(TAG, "sha256 mismatch for $url")
                 tmp.delete()
                 return false

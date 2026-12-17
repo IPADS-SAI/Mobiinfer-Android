@@ -324,6 +324,24 @@ object ModelStorage {
         return total
     }
 
+    /** Directories scanned for orphaned `.tmp`/`.part` incomplete download staging files. */
+    fun incompleteDownloadRoots(context: Context): List<File> = listOf(
+        File(modelDir(context)),
+        File(context.cacheDir, "updates")
+    )
+
+    fun scanIncompleteDownloads(context: Context): DownloadCleanupHelper.IncompleteDownloadStats =
+        DownloadCleanupHelper.scanIncompleteFiles(incompleteDownloadRoots(context))
+
+    fun cleanIncompleteDownloads(
+        context: Context,
+        isDownloadActive: Boolean
+    ): DownloadCleanupHelper.CleanupResult =
+        DownloadCleanupHelper.cleanIncompleteFiles(
+            roots = incompleteDownloadRoots(context),
+            isDownloadActive = isDownloadActive
+        )
+
     private fun partialDownloadBytes(context: Context, model: ModelInfo): Long =
         ownDownloadedBytes(context, model) + model.extraFiles.sumOf { name ->
             val file = extraFilePath(context, name)
