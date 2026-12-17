@@ -1,12 +1,9 @@
 package com.mobiinfer.demo
 
 import android.content.ClipData
-import android.content.Context
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.res.Configuration
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -40,29 +37,22 @@ import com.google.android.material.button.MaterialButton
 import com.google.android.material.progressindicator.LinearProgressIndicator
 import com.google.android.material.textfield.TextInputEditText
 import com.mobiinfer.demo.imagegen.ImageTool
-import com.mobiinfer.demo.imagegen.MemoryBudget
 import com.mobiinfer.demo.imagegen.SystemPrompts
-import io.noties.markwon.Markwon
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.filter
-import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.math.roundToInt
 
 class MainActivity : AppCompatActivity() {
 
@@ -109,9 +99,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var engine: LlamaEngine
     private var generationJob: Job? = null
 
-    // Lazily created: the image stack (libimagegen + its own ggml) is only
-    // loaded the first time the user actually generates an image.
-    private var imageEngine: ImageEngine? = null
     private var imageJob: Job? = null
     // Image work must not die with the Activity: leaving the screen (settings,
     // rotation fallback) used to cancel the job and report a failure even
@@ -123,12 +110,6 @@ class MainActivity : AppCompatActivity() {
     // Bumped for every image request so a late result from an abandoned or
     // superseded request cannot overwrite a newer one.
     private var imageGenerationToken = 0L
-    // Set when a release was asked for during a draw; see releaseImageEngine().
-    private var pendingImageRelease = false
-    // When the last draw started, so pruning can leave new files alone.
-    private var lastImageStartAt = 0L
-    private var isImageModelLoaded = false
-    private var loadedImageModelId: String? = null
     // Whether the resident chat model was loaded with the generate_image tool
     // in its system prompt; null while no model is loaded.
     private var lastSystemPromptHadImageTool: Boolean? = null
@@ -144,10 +125,7 @@ class MainActivity : AppCompatActivity() {
     private var hasAutoLoaded = false
     private var loadedModelId: String? = null
     private var pendingPrompt: String? = null
-    private var attachedDocument: DocumentTextExtractor.ExtractedDocument? = null
     private var pendingDocument: DocumentTextExtractor.ExtractedDocument? = null
-    private var documentExtractJob: Job? = null
-    private var isExtractingDocument = false
     private var downloadPromptId: Long = -1L
     private var downloadModelId: String? = null
     private var inlinePreflightInProgress = false
@@ -187,13 +165,71 @@ class MainActivity : AppCompatActivity() {
         ChatExportCoordinator(this)
     }
 
-    private data class PreparedImage(
-        val prompt: String,
-        val bytes: ByteArray,
-        val bitmap: Bitmap,
-        val info: String,
-        val preparationMs: Long
-    )
+    private val documentAttachmentCoordinator: DocumentAttachmentCoordinator by lazy {
+        DocumentAttachmentCoordinator(
+            activity = this,
+            layoutDocumentAttachment = layoutDocumentAttachment,
+            tvDocumentName = tvDocumentName,
+            tvDocumentMeta = tvDocumentMeta,
+            btnExpandDocumentContext = btnExpandDocumentContext,
+            progressDocumentExtract = progressDocumentExtract,
+        )
+    }
+
+    private val shareIntentCoordinator: ShareIntentCoordinator by lazy {
+        ShareIntentCoordinator(
+            activity = this,
+            drawerLayout = drawerLayout,
+            etInput = etInput,
+            isBusyForShare = {
+                generationJob?.isActive == true ||
+                    isProcessingVideo ||
+                    isDocumentExtracting() ||
+                    isLoadingConversation ||
+                    isInlineModelLoad ||
+                    isInlineDownloading
+            },
+            isImageMode = ::isImageMode,
+            isSelectedModelVisionAvailable = { isSelectedModelVisionAvailable() },
+            setPendingImageQuestion = { pendingImageQuestion = it },
+            onSharedDocument = { uri -> documentAttachmentCoordinator.handleSelectedDocument(uri) },
+            onSharedImage = { uri ->
+                if (ensureModelLoadedForMedia(uri, fromShare = true)) {
+                    handleSelectedImage(uri, persistUriPermission = false)
+                }
+            },
+        )
+    }
+
+    private val imageStackCoordinator: ImageStackLifecycleCoordinator by lazy {
+        ImageStackLifecycleCoordinator(
+            activity = this,
+            isImageJobActive = { imageJob?.isActive == true },
+            currentGenerationToken = { imageGenerationToken },
+            createLoadProgressUi = { statusMessageId -> createImageProgressUi(statusMessageId) },
+            updateAiStatus = ::updateAiStatus,
+            showInsufficientStorageDialog = { modelName, decision ->
+                ChatDialogs.showInsufficientStorageDialog(this, modelName, decision)
+            },
+            isDownloadNotificationBusy = { onDownloadNotificationReady != null },
+            withDownloadNotification = { onReady -> withDownloadNotification(onReady) },
+            isChatModelReady = { isModelReady },
+            onChatModelUnloadedForImage = {
+                isModelReady = false
+                loadedModelId = null
+            },
+            llamaEngineProvider = { engine },
+        )
+    }
+
+    private fun isDocumentExtracting(): Boolean =
+        ::layoutDocumentAttachment.isInitialized && documentAttachmentCoordinator.isExtractingDocument
+
+    private fun clearAttachedDocument() {
+        if (::layoutDocumentAttachment.isInitialized) {
+            documentAttachmentCoordinator.clearAttachedDocument()
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -277,136 +313,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleIncomingShareIntent(incoming: Intent?) {
-        val snapshot = ShareIntentParser.extractRawSnapshot(incoming) ?: return
-        // Consume immediately on the UI thread before any async work so screen
-        // rotation or activity recreation can never replay the shared payload.
-        ShareIntentParser.consumeShareIntent(incoming)
-        setIntent(Intent(Intent.ACTION_MAIN))
-
-        if (generationJob?.isActive == true ||
-            isProcessingVideo ||
-            isExtractingDocument ||
-            isLoadingConversation ||
-            isInlineModelLoad ||
-            isInlineDownloading
-        ) {
-            Toast.makeText(this, R.string.share_busy_toast, Toast.LENGTH_SHORT).show()
-            return
-        }
-
-        if (snapshot.needsProviderMetadataLookup) {
-            lifecycleScope.launch(Dispatchers.IO) {
-                val result = ShareIntentParser.evaluateSnapshot(
-                    snapshot = snapshot,
-                    appPackageName = packageName,
-                    resolveStreamMimeType = { uri -> contentResolver.getType(uri) },
-                    resolveDisplayName = { uri -> getFileName(uri) }
-                )
-                withContext(Dispatchers.Main) {
-                    if (!isDestroyed && !isFinishing) {
-                        applyShareResult(result)
-                    }
-                }
-            }
-        } else {
-            val result = ShareIntentParser.evaluateSnapshot(
-                snapshot = snapshot,
-                appPackageName = packageName
-            )
-            applyShareResult(result)
-        }
-    }
-
-    private fun applyShareResult(result: ShareIntentParser.ShareResult) {
-        if (result is ShareIntentParser.ShareResult.Ignored) return
-        if (drawerLayout.isDrawerOpen(GravityCompat.START)) {
-            drawerLayout.closeDrawer(GravityCompat.START)
-        }
-        when (result) {
-            is ShareIntentParser.ShareResult.Ignored -> Unit
-            is ShareIntentParser.ShareResult.Document -> {
-                if (isImageMode()) {
-                    Toast.makeText(
-                        this,
-                        R.string.share_doc_image_mode_unsupported_toast,
-                        Toast.LENGTH_LONG
-                    ).show()
-                    return
-                }
-                result.companionText?.let { companion ->
-                    val existing = etInput.text?.toString().orEmpty()
-                    val (merged, _) = ShareIntentParser.mergeSharedTextIntoDraft(existing, companion)
-                    etInput.setText(merged)
-                    etInput.setSelection(merged.length)
-                }
-                if (result.skippedCount > 0) {
-                    Toast.makeText(
-                        this,
-                        getString(R.string.share_multiple_partial_toast, result.skippedCount),
-                        Toast.LENGTH_LONG
-                    ).show()
-                }
-                RuntimeLogBuffer.log("share", "Accepted shared document (${result.mimeType ?: "ext"})")
-                handleSelectedDocument(Uri.parse(result.uriString))
-            }
-            is ShareIntentParser.ShareResult.Image -> {
-                if (!isSelectedModelVisionAvailable()) {
-                    Toast.makeText(
-                        this,
-                        R.string.share_image_vision_unsupported_toast,
-                        Toast.LENGTH_LONG
-                    ).show()
-                    return
-                }
-                result.companionText?.let { companion ->
-                    val existing = etInput.text?.toString().orEmpty()
-                    val (merged, _) = ShareIntentParser.mergeSharedTextIntoDraft(existing, companion)
-                    pendingImageQuestion = merged
-                    if (existing.isNotBlank()) {
-                        etInput.text = null
-                    }
-                }
-                if (result.skippedCount > 0) {
-                    Toast.makeText(
-                        this,
-                        getString(R.string.share_multiple_partial_toast, result.skippedCount),
-                        Toast.LENGTH_LONG
-                    ).show()
-                }
-                val uri = Uri.parse(result.uriString)
-                RuntimeLogBuffer.log("share", "Accepted shared image (${result.mimeType ?: "ext"})")
-                if (!ensureModelLoadedForMedia(uri, fromShare = true)) return
-                handleSelectedImage(uri, persistUriPermission = false)
-            }
-            is ShareIntentParser.ShareResult.PlainText -> {
-                val existing = etInput.text?.toString().orEmpty()
-                val (merged, mergedTruncated) =
-                    ShareIntentParser.mergeSharedTextIntoDraft(existing, result.text)
-                etInput.setText(merged)
-                etInput.setSelection(merged.length)
-                val toastRes = if (result.wasTruncated || mergedTruncated) {
-                    R.string.share_text_truncated_toast
-                } else {
-                    R.string.share_text_imported_toast
-                }
-                Toast.makeText(this, toastRes, Toast.LENGTH_SHORT).show()
-            }
-            is ShareIntentParser.ShareResult.Rejected -> {
-                Log.w(TAG, "Rejected incoming share intent: ${result.reason}")
-                RuntimeLogBuffer.log("share", "Rejected share: ${result.reason}")
-                val toastRes = when (result.reason) {
-                    ShareIntentParser.RejectionReason.UNSAFE_URI_SCHEME,
-                    ShareIntentParser.RejectionReason.APP_PRIVATE_URI,
-                    ShareIntentParser.RejectionReason.MALFORMED_INTENT ->
-                        R.string.share_rejected_unsafe_uri_toast
-                    ShareIntentParser.RejectionReason.UNSUPPORTED_TYPE ->
-                        R.string.share_rejected_unsupported_toast
-                    ShareIntentParser.RejectionReason.EMPTY_PAYLOAD ->
-                        R.string.share_rejected_empty_toast
-                }
-                Toast.makeText(this, toastRes, Toast.LENGTH_LONG).show()
-            }
-        }
+        shareIntentCoordinator.handleIncomingShareIntent(incoming)
     }
 
     private fun initViews() {
@@ -612,10 +519,10 @@ class MainActivity : AppCompatActivity() {
         // The selection is global, but leaving an image conversation for a chat
         // one leaves the multi-GB image stack resident with nothing to use it.
         // Drop it when the model that is selected now is not the loaded one.
-        if (loadedImageModelId != null &&
-            loadedImageModelId != LlamaEngine.getSelectedModel(applicationContext).id
+        if (imageStackCoordinator.loadedImageModelId != null &&
+            imageStackCoordinator.loadedImageModelId != LlamaEngine.getSelectedModel(applicationContext).id
         ) {
-            releaseImageEngine()
+            imageStackCoordinator.releaseImageEngine()
         }
         if (!isLoadingConversation) {
             persistCurrentConversation()
@@ -842,89 +749,46 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun confirmDeleteConversation(meta: ConversationMeta) {
-        if (isDestroyed || isFinishing) return
-        AlertDialog.Builder(this)
-            .setTitle(R.string.delete_conversation_title)
-            .setMessage(R.string.delete_conversation_confirm)
-            .setPositiveButton(R.string.delete) { _, _ ->
-                val appCtx = applicationContext
-                val deletingCurrent = meta.id == currentConversationId
-                val deleteToken = if (deletingCurrent) {
-                    // Detach and silence the doomed conversation immediately so
-                    // neither onStop() nor openConversation() can re-save it.
-                    cancelActiveGeneration()
-                    cancelImageJob()
-                    conversationLoadJob?.cancel()
-                    currentConversationId = null
-                    isLoadingConversation = true
-                    messages.clear()
-                    chatAdapter.submitList(emptyList())
-                    enableInput(false)
-                    ++conversationLoadToken
+        ChatDialogs.showDeleteConversationDialog(
+            activity = this,
+            meta = meta,
+            isCurrentConversation = { meta.id == currentConversationId },
+            prepareDetachCurrent = {
+                // Detach and silence the doomed conversation immediately so
+                // neither onStop() nor openConversation() can re-save it.
+                cancelActiveGeneration()
+                cancelImageJob()
+                conversationLoadJob?.cancel()
+                currentConversationId = null
+                isLoadingConversation = true
+                messages.clear()
+                chatAdapter.submitList(emptyList())
+                enableInput(false)
+                ++conversationLoadToken
+            },
+            onDeletedCurrent = { deleteToken, nextId ->
+                if (deleteToken != conversationLoadToken) {
+                    refreshConversationList()
+                    return@showDeleteConversationDialog
+                }
+                isLoadingConversation = false
+                if (nextId != null) {
+                    openConversation(nextId, restoreContext = true)
                 } else {
-                    -1L
+                    openConversation(
+                        ConversationStore.newDraftId(),
+                        restoreContext = false,
+                        isFreshDraft = true,
+                    )
+                    clearEngineContext()
                 }
-                lifecycleScope.launch {
-                    val nextId = withContext(ConversationStore.ioDispatcher + NonCancellable) {
-                        ConversationStore.delete(appCtx, meta.id)
-                        if (deletingCurrent) {
-                            ConversationStore.list(appCtx).firstOrNull()?.id
-                        } else {
-                            null
-                        }
-                    }
-                    if (isDestroyed || isFinishing) return@launch
-                    if (deletingCurrent) {
-                        if (deleteToken != conversationLoadToken) {
-                            refreshConversationList()
-                            return@launch
-                        }
-                        isLoadingConversation = false
-                        if (nextId != null) {
-                            openConversation(nextId, restoreContext = true)
-                        } else {
-                            openConversation(
-                                ConversationStore.newDraftId(),
-                                restoreContext = false,
-                                isFreshDraft = true
-                            )
-                            clearEngineContext()
-                        }
-                    } else {
-                        refreshConversationList()
-                    }
-                }
-            }
-            .setNegativeButton(R.string.cancel, null)
-            .show()
+            },
+            onDeletedOther = ::refreshConversationList,
+        )
     }
 
     private fun showRenameDialog(meta: ConversationMeta) {
-        if (isDestroyed || isFinishing) return
-        val input = android.widget.EditText(this).apply {
-            setText(meta.title)
-            setHint(R.string.rename_conversation_hint)
-            setSelection(text.length)
-        }
-        AlertDialog.Builder(this)
-            .setTitle(R.string.rename_conversation)
-            .setView(input)
-            .setPositiveButton(R.string.confirm) { _, _ ->
-                val name = input.text.toString().trim()
-                if (name.isNotEmpty()) {
-                    val appCtx = applicationContext
-                    lifecycleScope.launch {
-                        withContext(ConversationStore.ioDispatcher + NonCancellable) {
-                            ConversationStore.rename(appCtx, meta.id, name)
-                        }
-                        if (!isDestroyed && !isFinishing) {
-                            refreshConversationList()
-                        }
-                    }
-                }
-            }
-            .setNegativeButton(R.string.cancel, null)
-            .show()
+        ChatDialogs.showRenameConversationDialog(this, meta, onRenamed = ::refreshConversationList)
     }
 
     private fun setupClickListeners() {
@@ -938,7 +802,7 @@ class MainActivity : AppCompatActivity() {
         btnDocument.setOnClickListener {
             when {
                 isBusy() -> explainBusy()
-                isExtractingDocument ->
+                isDocumentExtracting() ->
                     Toast.makeText(this, R.string.doc_wait_extracting, Toast.LENGTH_SHORT).show()
                 else -> getDocument.launch(DocumentTextExtractor.PICKER_MIME_TYPES)
             }
@@ -1093,14 +957,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showClearChatDialog() {
-        AlertDialog.Builder(this)
-            .setTitle(R.string.clear_chat)
-            .setMessage(R.string.clear_chat_confirm)
-            .setPositiveButton(R.string.confirm) { _, _ ->
-                clearChat()
-            }
-            .setNegativeButton(R.string.cancel, null)
-            .show()
+        ChatDialogs.showClearChatDialog(this, onConfirmed = ::clearChat)
     }
 
     private fun clearChatUI() {
@@ -1117,14 +974,6 @@ class MainActivity : AppCompatActivity() {
         pendingImageProcessingMs = null
         clearAttachedDocument()
         chatAdapter.submitList(messages.toList())
-    }
-
-    private fun takePersistableReadPermission(uri: Uri) {
-        try {
-            contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        } catch (e: SecurityException) {
-            Log.w(TAG, "Provider offers no persistable grant for $uri", e)
-        }
     }
 
     private fun clearChat() {
@@ -1348,8 +1197,10 @@ class MainActivity : AppCompatActivity() {
         }
         // A model switch may cross the chat/image boundary (or pick a different
         // image checkpoint): drop the stale image engine and re-sync the UI.
-        if (loadedImageModelId != null && loadedImageModelId != model.id) {
-            releaseImageEngine()
+        if (imageStackCoordinator.loadedImageModelId != null &&
+            imageStackCoordinator.loadedImageModelId != model.id
+        ) {
+            imageStackCoordinator.releaseImageEngine()
         }
         refreshImageModeUi()
         refreshWelcomeCard(!isVision)
@@ -1440,372 +1291,12 @@ class MainActivity : AppCompatActivity() {
             btnDocument.visibility = View.VISIBLE
             btnDocument.isEnabled = etInput.isEnabled
             btnDocument.alpha = if (etInput.isEnabled) 1f else 0.38f
-            refitAttachedDocumentIfNeeded()
+            documentAttachmentCoordinator.refitAttachedDocumentIfNeeded()
             etInput.setHint(R.string.hint_input)
             etInput.contentDescription = getString(R.string.hint_input)
         }
         refreshWelcomeCard(!isSelectedModelVisionAvailable(model))
     }
-
-    /**
-     * One request to the image engine: which prompt, with what parameters, and
-     * where the result goes. Produced either by the image-mode switch
-     * ([beginImageGeneration]) or by the language model calling the
-     * generate_image tool ([runImageGenerationForTool]).
-     */
-    private data class ImageRequest(
-        val prompt: String,
-        val width: Int,
-        val height: Int,
-        val steps: Int,
-        val cfg: Float,
-        val negativePrompt: String,
-        val seed: Long,
-        val model: ModelInfo
-    )
-
-    private fun currentImageRequest(prompt: String, model: ModelInfo): ImageRequest {
-        val ctx = applicationContext
-        return ImageRequest(
-            prompt = prompt,
-            model = model,
-            width = LlamaEngine.getImageGenWidth(ctx),
-            height = LlamaEngine.getImageGenHeight(ctx),
-            steps = LlamaEngine.getImageGenSteps(ctx),
-            cfg = LlamaEngine.getImageGenCfg(ctx),
-            negativePrompt = LlamaEngine.getImageNegativePrompt(ctx),
-            seed = LlamaEngine.getImageGenSeed(ctx)
-        )
-    }
-
-    /**
-     * Drops the image stack. Refused while a draw is running: freeing the
-     * context underneath it is a use-after-free, and shutting its thread down
-     * leaves the multi-GB stack allocated. The request is remembered and the
-     * release happens when the job finishes.
-     */
-    private fun releaseImageEngine() {
-        if (imageJob?.isActive == true || imageEngine?.isGenerating == true) {
-            CriticalLog.log("image", "release deferred: a draw is still running")
-            pendingImageRelease = true
-            return
-        }
-        pendingImageRelease = false
-        val destroyed = imageEngine
-        imageEngine = null
-        isImageModelLoaded = false
-        loadedImageModelId = null
-        destroyed?.destroy()
-    }
-
-    /** Runs a release that was deferred while a draw was in flight. */
-    private fun releaseImageEngineIfPending() {
-        if (!pendingImageRelease) return
-        if (imageJob?.isActive == true || imageEngine?.isGenerating == true) return
-        CriticalLog.log("image", "running the deferred engine release")
-        releaseImageEngine()
-    }
-
-    /**
-     * Makes sure libimagegen has [imageModel] loaded, downloading it first if
-     * necessary, showing progress on the message [statusMessageId] and giving
-     * up if that message leaves the screen.
-     *
-     * The image stack is completely separate from the llama one (its own
-     * ggml), so the chat model is only unloaded when it does not fit in
-     * memory next to the image stack.
-     */
-    // Why the last prepareImageEngine() returned null, for the error card.
-    @Volatile
-    private var lastImagePreparationError: String? = null
-
-    private suspend fun prepareImageEngine(
-        imageModel: ModelInfo,
-        statusMessageId: Long
-    ): ImageEngine? {
-        lastImagePreparationError = null
-        val ctx = applicationContext
-
-        if (!LlamaEngine.modelsExist(ctx, imageModel)) {
-            updateAiStatus(
-                statusMessageId,
-                getString(R.string.tool_download_image_model, imageModel.displayName)
-            )
-            if (!downloadImageModelInline(imageModel, statusMessageId)) {
-                lastImagePreparationError = getString(R.string.image_model_download_failed)
-                return null
-            }
-            // The files can all be on disk already (text encoder/VAE/tokenizer
-            // shared with the other checkpoint) while this model has not been
-            // downloaded yet; a no-op download run would leave it unclaimed and
-            // modelsExist() would stay false. Claiming is free in that case.
-            if (!LlamaEngine.modelsExist(ctx, imageModel)) {
-                lastImagePreparationError = getString(R.string.image_model_download_failed)
-                return null
-            }
-        }
-
-        val engine = (imageEngine ?: ImageEngine.getInstance(ctx)).let {
-            if (it.isDestroyed) ImageEngine.getInstance(ctx).also { fresh -> imageEngine = fresh } else it
-        }
-        imageEngine = engine
-        // Reuse only a context that is still healthy: after a failed draw the
-        // native side may have left the model in a bad state, and reusing it
-        // made every following request in the same conversation fail too.
-        val reusable = isImageModelLoaded &&
-            loadedImageModelId == imageModel.id &&
-            engine.isLoaded &&
-            engine.state.value !is ImageState.Error
-        if (reusable) return engine
-        if (isImageModelLoaded && engine.isLoaded &&
-            loadedImageModelId == imageModel.id && engine.state.value is ImageState.Error
-        ) {
-            CriticalLog.log("image", "previous draw left the context in an error state: reloading")
-        }
-
-        // Any non-reusable engine still holding a context must be freed before
-        // loadModel() allocates a new one. The old code only did it when the
-        // bookkeeping flag was set, so a context that appeared healthy but was
-        // not (state Error, or a flag cleared elsewhere) stayed allocated and
-        // the new load ran out of memory or reused a dead handle.
-        if (engine.isLoaded) {
-            CriticalLog.log("image", "freeing the previous image context before a fresh load")
-            engine.destroyIfLoaded()
-        }
-        isImageModelLoaded = false
-        loadedImageModelId = null
-
-        if (shouldUnloadChatModelFor(imageModel)) {
-            // Silent on purpose: swapping the stacks is how the app works on a
-            // phone, and announcing it on every single draw is noise.
-            unloadChatModelForImage()
-        }
-
-        CriticalLog.log(
-            "image",
-            "loading ${imageModel.id}: native heap ${nativeHeapMb()} MB, " +
-                "free ${MemoryBudget.availableBytes(ctx) / (1024 * 1024)} MB"
-        )
-        // Weight loading reports progress from inside imagegen_init(), which
-        // runs here - the listener has to be in place before the load starts,
-        // not after it, or the bar first appears at "loading done".
-        val loadToken = imageGenerationToken
-        val loadUi = createImageProgressUi(statusMessageId).also { it.onStart() }
-        engine.setProgressListener(loadToken, loadUi)
-
-        val loadStart = SystemClock.elapsedRealtime()
-        // loadModel() throws (missing file, init timeout) and rethrows
-        // CancellationException, so the ticker has to be torn down in a finally:
-        // this instance was built without a request, and its estimate would be a
-        // defaults sum that expired immediately, leaving "99% · loading weights"
-        // on the bubble for as long as it is on screen.
-        val ok = try {
-            withContext(Dispatchers.IO) {
-                engine.loadModel(
-                    diffusionModelPath = LlamaEngine.modelPath(ctx, imageModel),
-                    llmPath = LlamaEngine.imageTextEncoderPath(ctx, imageModel),
-                    vaePath = LlamaEngine.imageVaePath(ctx, imageModel),
-                    tokenizerPath = LlamaEngine.imageTokenizerPath(ctx, imageModel),
-                    nThreads = 0,
-                    backend = "diffusion=HTP0,te=HTP0,vae=HTP0"
-                )
-            }
-        } finally {
-            engine.setProgressListener(loadToken, null)
-            // ...and its one-second tick must stop with it. Leaving it running
-            // left a second ImageProgressUi publishing into the same bubble: the
-            // load instance and the draw instance each repainted with their own
-            // phase and percentage, which is what made the label flicker between
-            // "loading weights" and the real phase for the whole draw.
-            loadUi.stop()
-        }
-        CriticalLog.log(
-            "image",
-            "load ${if (ok) "OK" else "FAILED"} in ${SystemClock.elapsedRealtime() - loadStart} ms, " +
-                "native heap ${nativeHeapMb()} MB" + (engine.lastError?.let { ", error=$it" } ?: "")
-        )
-        if (ok) {
-            isImageModelLoaded = true
-            loadedImageModelId = imageModel.id
-        } else {
-            Log.e(TAG, "Image model load failed: ${engine.lastError}")
-            lastImagePreparationError = engine.lastError ?: getString(R.string.image_load_failed)
-        }
-        return if (ok) engine else null
-    }
-
-    /**
-     * Loads [imageModel] through the regular download service and mirrors its
-     * progress into the chat until it finishes. Returns false when the user
-     * dismissed the card or the download failed.
-     */
-    private suspend fun downloadImageModelInline(imageModel: ModelInfo, statusMessageId: Long): Boolean {
-        if (ModelDownloadController.isRunning) {
-            updateAiStatus(statusMessageId, getString(R.string.toast_downloading))
-            return false
-        }
-        // The user paused this download on purpose; drawing again must not
-        // silently restart it. Resume goes through the explicit resume action.
-        val paused = ModelDownloadController.status.value as? ModelDownloadController.Status.Paused
-        if (paused?.modelId == imageModel.id) {
-            updateAiStatus(statusMessageId, getString(R.string.image_model_paused_hint))
-            return false
-        }
-        val spaceDecision = withContext(Dispatchers.IO) {
-            StoragePreflight.checkModelDownloadSpace(applicationContext, imageModel)
-        }
-        if (!spaceDecision.hasEnoughSpace) {
-            updateAiStatus(statusMessageId, getString(R.string.storage_preflight_title))
-            withContext(Dispatchers.Main) {
-                showInsufficientStorageDialog(imageModel.displayName, spaceDecision)
-            }
-            return false
-        }
-        val ready = withContext(Dispatchers.Main.immediate) {
-            if (isFinishing || isDestroyed || onDownloadNotificationReady != null) {
-                false
-            } else {
-                val decision = kotlinx.coroutines.CompletableDeferred<Boolean>(lifecycleScope.coroutineContext[kotlinx.coroutines.Job])
-                withDownloadNotification { decision.complete(it) }
-                decision.await() && !isFinishing && !isDestroyed
-            }
-        }
-        if (!ready) return false
-        ModelDownloadService.start(applicationContext, imageModel.id)
-        val outcome = try {
-            var terminal = DownloadOutcome.Progress
-            ModelDownloadController.status
-                .filter { status -> status.modelIdOrNull() == imageModel.id }
-                .takeWhile { status ->
-                    if (status is ModelDownloadController.Status.Running) {
-                        val pct = (status.fraction * 100f).toInt().coerceIn(0, 100)
-                        updateAiStatus(
-                            statusMessageId,
-                            "${getString(R.string.tool_download_image_model_short, imageModel.displayName)} $pct%"
-                        )
-                    }
-                    terminal = status.toDownloadOutcome()
-                    terminal == DownloadOutcome.Progress
-                }
-                .collect { }
-            terminal
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            cancelImageModelDownload(imageModel)
-            throw e
-        }
-        return outcome == DownloadOutcome.Done
-    }
-
-    private enum class DownloadOutcome { Progress, Done, Paused, Aborted }
-
-    private fun ModelDownloadController.Status.modelIdOrNull(): String? = when (this) {
-        is ModelDownloadController.Status.Idle -> null
-        is ModelDownloadController.Status.Running -> modelId
-        is ModelDownloadController.Status.Paused -> modelId
-        is ModelDownloadController.Status.Completed -> modelId
-        is ModelDownloadController.Status.Cancelled -> modelId
-        is ModelDownloadController.Status.Failed -> modelId
-        is ModelDownloadController.Status.Busy -> modelId
-    }
-
-    private fun ModelDownloadController.Status.toDownloadOutcome(): DownloadOutcome = when (this) {
-        is ModelDownloadController.Status.Completed -> {
-            ModelDownloadController.acknowledge()
-            DownloadOutcome.Done
-        }
-        is ModelDownloadController.Status.Failed,
-        is ModelDownloadController.Status.Cancelled -> {
-            ModelDownloadController.acknowledge()
-            DownloadOutcome.Aborted
-        }
-        // A pause is a user decision: leave the status in place so the card
-        // shows "paused" (with a resume action) instead of falling through to
-        // "aborted", which let the next draw start the download again.
-        is ModelDownloadController.Status.Paused -> DownloadOutcome.Paused
-        else -> DownloadOutcome.Progress
-    }
-
-    private fun cancelImageModelDownload(imageModel: ModelInfo) {
-        if (ModelDownloadController.runningModelId() == imageModel.id) {
-            ModelDownloadService.pause(applicationContext)
-        }
-    }
-
-    /**
-     * Decides whether the chat model has to go before the image stack loads.
-     * Uses the configured runtime budget as the chat model's share, so a
-     * large MoE on a 12 GB phone releases memory and a small model on a
-     * 24 GB phone keeps running for the follow-up question.
-     */
-    private fun shouldUnloadChatModelFor(imageModel: ModelInfo): Boolean {
-        if (!isModelReady) return false
-        val footprint = imageStackBytes(imageModel)
-        val fits = MemoryBudget.fitsAlongsideLanguageModel(applicationContext, footprint)
-        // Logged both ways on purpose: "it unloaded my model" and "it did not
-        // fit" are the two questions every memory report starts with.
-        Log.i(
-            TAG,
-            "image stack ${footprint / (1024 * 1024)} MB vs free " +
-                "${MemoryBudget.availableBytes(applicationContext) / (1024 * 1024)} MB " +
-                "-> " + if (fits) "fits, keep chat model" else "unload chat model"
-        )
-        CriticalLog.log(
-            "image",
-            "stack decision: footprint=$footprint free=${MemoryBudget.availableBytes(applicationContext)} " +
-                "size=${LlamaEngine.getImageGenWidth(applicationContext)}x" +
-                "${LlamaEngine.getImageGenHeight(applicationContext)} -> ${if (fits) "KEEP" else "UNLOAD"}"
-        )
-        return !fits
-    }
-
-    /**
-     * What the draw needs resident, for the keep-or-unload decision.
-     *
-     * This is the on-disk size of the model files. It is deliberately
-     * conservative: the weights are mmapped and touched lazily, so the resident
-     * set during a draw is smaller than the files. There is no reliable way to
-     * read the real peak from inside the app - the ~6 GB the image stack pins
-     * lives in DMA-BUF, and Debug.getNativeHeapAllocatedSize() reports only the
-     * allocator arena, so it excludes both that and the mmapped weights.
-     * Over-estimating costs a chat-model reload; under-estimating runs the draw
-     * while the device is out of headroom, which is worse.
-     */
-    private fun imageStackBytes(imageModel: ModelInfo): Long {
-        val onDisk = modelFileSize(imageModel, imageModel.ggufFileName) +
-            imageModel.extraFiles.sumOf { LlamaEngine.extraFilePath(applicationContext, it).length() }
-        val total = if (onDisk > 0) onDisk else imageModel.installedBytes
-        return total.coerceAtLeast(1L)
-    }
-
-    private fun modelFileSize(model: ModelInfo, fileName: String): Long =
-        File(LlamaEngine.modelDirFor(applicationContext, model), fileName).length()
-
-    private suspend fun unloadChatModelForImage() {
-        val before = nativeHeapMb()
-        Log.i(TAG, "Unloading the chat model for the image stack (native heap ${before} MB)")
-        CriticalLog.log("image", "unload chat model: native heap before = ${before} MB")
-        try {
-            engine.cancelGeneration()
-            engine.unloadModel()
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to unload the chat model for the image stack", e)
-            CriticalLog.log("image", "unload FAILED: ${e.javaClass.simpleName}: ${e.message}")
-        }
-        isModelReady = false
-        loadedModelId = null
-        // Give the allocator a chance to hand the freed pages back before a
-        // multi-GB image stack asks for them; the Kotlin heap is small but its
-        // native counterparts (mmap, ggml buffers) are what matters.
-        runCatching {
-            System.gc()
-            Runtime.getRuntime().gc()
-        }
-        val after = nativeHeapMb()
-        Log.i(TAG, "Chat model unloaded: native heap ${before} -> ${after} MB")
-        CriticalLog.log("image", "unload chat model: native heap after = ${after} MB")
-    }
-
-    private fun nativeHeapMb(): Long = android.os.Debug.getNativeHeapAllocatedSize() / (1024 * 1024)
 
     /** Home-screen image mode entry point (the switch is on). */
     /**
@@ -1824,24 +1315,11 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, R.string.image_generating, Toast.LENGTH_SHORT).show()
             return
         }
-        val fresh = currentImageRequest(previous.prompt, model)
-        beginImageGeneration(previous.prompt, fresh.copy(seed = newSeedDistinctFrom(previous.seedUsed)))
-    }
-
-    /**
-     * A seed different from the one that made [used].
-     *
-     * The configured seed is often pinned, so reusing it would redraw the very
-     * same picture; drawing from the clock gives a new one. The loop only guards
-     * the (unlikely) collision.
-     */
-    private fun newSeedDistinctFrom(used: Long?): Long {
-        var seed = System.nanoTime() and 0x7fffffffL
-        var guard = 0
-        while (seed == used && guard++ < 8) {
-            seed = System.nanoTime() and 0x7fffffffL
-        }
-        return seed
+        val fresh = imageStackCoordinator.currentImageRequest(previous.prompt, model)
+        beginImageGeneration(
+            previous.prompt,
+            fresh.copy(seed = ImageStackLifecycleCoordinator.newSeedDistinctFrom(previous.seedUsed)),
+        )
     }
 
     private fun beginImageGeneration(
@@ -1894,8 +1372,8 @@ class MainActivity : AppCompatActivity() {
         persistCurrentConversation()
         enableInput(false)
 
-        val request = requestOverride ?: currentImageRequest(prompt, model)
-        lastImageStartAt = SystemClock.elapsedRealtime()
+        val request = requestOverride ?: imageStackCoordinator.currentImageRequest(prompt, model)
+        imageStackCoordinator.markDrawStarted()
         val outFile = ImageOutput.newOutputFile(ctx)
         val token = ++imageGenerationToken
         imageJob = imageWorkScope.launch {
@@ -1905,8 +1383,11 @@ class MainActivity : AppCompatActivity() {
             // cancellation both used to skip the stop.
             var drawUi: ImageProgressUi? = null
             try {
-                val imageEngine = prepareImageEngine(model, resultId) ?: run {
-                    failImageResult(resultId, lastImagePreparationError ?: getString(R.string.image_generate_failed))
+                val imageEngine = imageStackCoordinator.prepareImageEngine(model, resultId) ?: run {
+                    failImageResult(
+                        resultId,
+                        imageStackCoordinator.lastImagePreparationError ?: getString(R.string.image_generate_failed),
+                    )
                     return@launch
                 }
                 if (token != imageGenerationToken) return@launch
@@ -1920,7 +1401,7 @@ class MainActivity : AppCompatActivity() {
                     it.onStart()
                 }
                 imageEngine.setProgressListener(token, drawUi)
-                CriticalLog.log("image", "generate start: native heap ${nativeHeapMb()} MB")
+                CriticalLog.log("image", "generate start: native heap ${ImageStackLifecycleCoordinator.nativeHeapMb()} MB")
                 val usedSeed = withContext(NonCancellable) {
                     imageEngine.generate(
                         prompt = request.prompt,
@@ -1933,7 +1414,7 @@ class MainActivity : AppCompatActivity() {
                         outputPath = outFile.absolutePath
                     )
                 }
-                CriticalLog.log("image", "generate end: seed=$usedSeed, native heap ${nativeHeapMb()} MB")
+                CriticalLog.log("image", "generate end: seed=$usedSeed, native heap ${ImageStackLifecycleCoordinator.nativeHeapMb()} MB")
                 if (token != imageGenerationToken) return@launch
                 if (usedSeed == null) {
                     failImageResult(resultId, imageEngine.lastError ?: getString(R.string.image_generate_failed))
@@ -1958,7 +1439,7 @@ class MainActivity : AppCompatActivity() {
                 }
             } finally {
                 drawUi?.stop()
-                imageEngine?.setProgressListener(token, null)
+                imageStackCoordinator.imageEngine?.setProgressListener(token, null)
                 if (token == imageGenerationToken) {
                     enableInput(true)
                 }
@@ -1966,7 +1447,7 @@ class MainActivity : AppCompatActivity() {
                 // draw (model switch, leaving an image conversation) had no
                 // place to run and left the stack resident for good.
                 imageJob = null
-                releaseImageEngineIfPending()
+                imageStackCoordinator.releaseImageEngineIfPending()
             }
         }
     }
@@ -2031,7 +1512,7 @@ class MainActivity : AppCompatActivity() {
         scope = lifecycleScope,
         isHostActive = { !isDestroyed && !isChangingConfigurations },
         runOnUi = { block -> runOnUiThread(block) },
-        imageEngineProvider = { imageEngine },
+        imageEngineProvider = { imageStackCoordinator.imageEngine },
         isMessageGenerating = { id ->
             (messages.firstOrNull { it.id == id } as? ChatMessage.ImageResult)?.isGenerating == true
         },
@@ -2138,7 +1619,7 @@ class MainActivity : AppCompatActivity() {
         // the history then loses the picture even though the bubble was shown.
         persistCurrentConversationThen {
             runOnUiThread { refreshConversationList() }
-            pruneUnusedImages()
+            imageStackCoordinator.pruneUnusedImages()
         }
         // Tell the native side, so the next prompt sees this turn as a real
         // generate_image call + tool result (see tool_history_append_image_turn).
@@ -2150,29 +1631,6 @@ class MainActivity : AppCompatActivity() {
                     engine.recordImageToolTurn(request.prompt, File(pngPath).name)
                 }.onFailure { Log.w(TAG, "recordImageToolTurn failed", it) }
             }
-        }
-    }
-
-    /**
-     * Drops PNGs no conversation refers to any more (deleted chats, images
-     * pruned from history). Cheap enough to run after each picture; skipped
-     * while a generation may still be writing files.
-     */
-    private fun pruneUnusedImages() {
-        // A generation in flight owns a file that is not referenced yet. The
-        // job flag alone is not enough: cancelling the job clears isActive
-        // immediately while the native call keeps running inside
-        // NonCancellable, so a prune fired right after a cancel would delete
-        // the PNG it is about to produce. The engine flag is the one that
-        // follows the native call.
-        if (imageJob?.isActive == true) return
-        if (imageEngine?.isGenerating == true) return
-        // An unfinished bubble in any conversation still references a file that
-        // is not on disk yet; treat it as in use for a while.
-        if (SystemClock.elapsedRealtime() - lastImageStartAt < PRUNE_GRACE_MS) return
-        lifecycleScope.launch(ConversationStore.ioDispatcher) {
-            val referenced = ConversationStore.allImagePaths(applicationContext)
-            ImageOutput.pruneOrphans(applicationContext, referenced, PRUNE_GRACE_MS)
         }
     }
 
@@ -2189,14 +1647,6 @@ class MainActivity : AppCompatActivity() {
     // ------------------------------------------------------------------
     // generate_image tool called by the language model
     // ------------------------------------------------------------------
-
-    /** Image checkpoint the tool uses: the selected one, else the Q4 model. */
-    private fun imageModelForTool(): ModelInfo {
-        val selected = LlamaEngine.getSelectedModel(applicationContext)
-        if (selected.isImage) return selected
-        return ModelInfo.AVAILABLE_MODELS.firstOrNull { it.id == ModelInfo.DEFAULT_IMAGE_MODEL_ID }
-            ?: ModelInfo.AVAILABLE_MODELS.first { it.isImage }
-    }
 
     /** Switches the assistant bubble between "thinking" and "drawing". */
     private fun markAssistantWaitingForImage(id: Long, waiting: Boolean) {
@@ -2223,7 +1673,7 @@ class MainActivity : AppCompatActivity() {
         call: ImageTool.Call
     ): Boolean {
         val ctx = applicationContext
-        val imageModel = imageModelForTool()
+        val imageModel = imageStackCoordinator.imageModelForTool()
         val prompt = call.prompt
         markAssistantWaitingForImage(aiMsgId, true)
         // Picture first, the model's sentence under it: the bubble is inserted
@@ -2237,8 +1687,8 @@ class MainActivity : AppCompatActivity() {
         submitMessages(scrollToEnd = true)
 
         val startNs = SystemClock.elapsedRealtime()
-        val request = currentImageRequest(prompt, imageModel)
-        lastImageStartAt = SystemClock.elapsedRealtime()
+        val request = imageStackCoordinator.currentImageRequest(prompt, imageModel)
+        imageStackCoordinator.markDrawStarted()
         val outFile = ImageOutput.newOutputFile(ctx)
         // Started before prepareImageEngine(), like the image-mode path: preparing
         // the engine unloads the chat model and loads the image stack, which takes
@@ -2260,7 +1710,7 @@ class MainActivity : AppCompatActivity() {
             // Preparation runs detached: it unloads the chat model (which may
             // take a while) and must finish even though the stream that
             // produced this call is being cancelled right above.
-            withContext(NonCancellable) { prepareImageEngine(imageModel, aiMsgId) }
+            withContext(NonCancellable) { imageStackCoordinator.prepareImageEngine(imageModel, aiMsgId) }
         } catch (e: kotlinx.coroutines.CancellationException) {
             // Nothing to do about it here, but it must not be silent: it is
             // the difference between "the user cancelled" and "the draw
@@ -2279,7 +1729,10 @@ class MainActivity : AppCompatActivity() {
             drawUi.stop()
             markAssistantWaitingForImage(aiMsgId, false)
             if (messages.any { it.id == aiMsgId }) {
-                failImageResult(resultId, lastImagePreparationError ?: getString(R.string.image_generate_failed))
+                failImageResult(
+                    resultId,
+                    imageStackCoordinator.lastImagePreparationError ?: getString(R.string.image_generate_failed),
+                )
             }
             return false
         }
@@ -2295,7 +1748,7 @@ class MainActivity : AppCompatActivity() {
         // pointing at a stopped ticker.
         imageEngine.setProgressListener(imageGenerationToken, drawUi)
         Log.i(TAG, "Image tool: drawing ${request.width}x${request.height} steps=${request.steps} cfg=${request.cfg}")
-        CriticalLog.log("image", "tool generate start: native heap ${nativeHeapMb()} MB")
+        CriticalLog.log("image", "tool generate start: native heap ${ImageStackLifecycleCoordinator.nativeHeapMb()} MB")
         CriticalLog.log("image", "calling imageEngine.generate(...)")
         // NonCancellable: the tool flow is owned by a fresh scope, but the
         // llama stream that produced the call is still being torn down around
@@ -2328,7 +1781,7 @@ class MainActivity : AppCompatActivity() {
         // takes tens of seconds during which the reply used to be invisible.
         setAiText(aiMsgId, "", isGenerating = true)
         chatAdapter.showPendingReply(aiMsgId, waiting = false)
-        CriticalLog.log("image", "tool generate end: seed=$usedSeed, native heap ${nativeHeapMb()} MB")
+        CriticalLog.log("image", "tool generate end: seed=$usedSeed, native heap ${ImageStackLifecycleCoordinator.nativeHeapMb()} MB")
         if (usedSeed == null) {
             failImageResult(resultId, imageEngine.lastError ?: getString(R.string.image_generate_failed))
             return false
@@ -2348,10 +1801,7 @@ class MainActivity : AppCompatActivity() {
             // reload, otherwise the allocator has to reclaim pages under
             // pressure and the reload crawls. The next draw reloads it, which
             // is the same cost the other direction already pays.
-            runCatching { withContext(NonCancellable) { imageEngine?.destroyIfLoaded() } }
-                .onFailure { Log.w(TAG, "Could not free the image stack before reloading", it) }
-            isImageModelLoaded = false
-            loadedImageModelId = null
+            imageStackCoordinator.releaseLoadedContextForToolReload(imageEngine)
             val reloaded = reloadChatModel()
             isQuietReload = false
             reloadStatusMessageId = null
@@ -2601,263 +2051,7 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
-            handleSelectedDocument(uri)
-        }
-    }
-
-    private fun handleSelectedDocument(uri: Uri) {
-        documentExtractJob?.cancel()
-
-        attachedDocument = null
-        isExtractingDocument = true
-        layoutDocumentAttachment.visibility = View.VISIBLE
-        tvDocumentName.text = getString(R.string.doc_extracting)
-        tvDocumentMeta.text = ""
-        btnExpandDocumentContext.visibility = View.GONE
-        progressDocumentExtract.visibility = View.VISIBLE
-
-        documentExtractJob = lifecycleScope.launch(Dispatchers.IO) {
-            val selfJob = coroutineContext[Job]
-            val displayName = getFileName(uri)
-            val rawSizeHint = getFileSize(uri)
-            val mimeType = try {
-                contentResolver.getType(uri)
-            } catch (e: SecurityException) {
-                Log.w(TAG, "Provider denied MIME lookup", e)
-                null
-            } catch (e: Exception) {
-                Log.w(TAG, "Provider MIME lookup failed", e)
-                null
-            }
-            withContext(Dispatchers.Main) {
-                if (documentExtractJob === selfJob && !isDestroyed && !isFinishing) {
-                    tvDocumentName.text = displayName
-                    tvDocumentMeta.text = getString(R.string.doc_extracting)
-                }
-            }
-            val currentContextSize = LlamaEngine.getContextSize(applicationContext)
-            val maxContextSize = LlamaEngine.getMaxContextSize(applicationContext)
-            val result = try {
-                contentResolver.openInputStream(uri)?.use { stream ->
-                    DocumentTextExtractor.extract(
-                        inputStream = stream,
-                        fileName = displayName,
-                        mimeType = mimeType,
-                        rawSizeHint = rawSizeHint,
-                        contextSizeTokens = currentContextSize,
-                        maxModelContextSize = maxContextSize
-                    )
-                } ?: DocumentTextExtractor.ExtractionResult.Failure(
-                    DocumentTextExtractor.ExtractionErrorCode.CORRUPTED_FILE,
-                    "Unable to open input stream"
-                )
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.e(TAG, "Document extraction failed for $displayName", e)
-                DocumentTextExtractor.ExtractionResult.Failure(
-                    DocumentTextExtractor.ExtractionErrorCode.CORRUPTED_FILE,
-                    e.message
-                )
-            }
-
-            withContext(Dispatchers.Main) {
-                if (documentExtractJob !== selfJob) return@withContext
-                isExtractingDocument = false
-                progressDocumentExtract.visibility = View.GONE
-                when (result) {
-                    is DocumentTextExtractor.ExtractionResult.Success -> {
-                        val doc = result.document
-                        attachedDocument = doc
-                        renderAttachedDocumentChip(doc)
-                        if (doc.wasTruncated && !isDestroyed && !isFinishing) {
-                            val recommended = doc.recommendedContextSize
-                            val toastMsg = if (recommended != null) {
-                                getString(
-                                    R.string.doc_context_recommend_toast,
-                                    DocumentTextExtractor.formatTokenCount(doc.estimatedOriginalTokens),
-                                    DocumentTextExtractor.formatContextPreset(recommended)
-                                )
-                            } else {
-                                getString(
-                                    R.string.doc_truncated_toast,
-                                    doc.originalCharCount,
-                                    DocumentTextExtractor.formatTokenCount(doc.estimatedOriginalTokens),
-                                    doc.extractedCharCount,
-                                    DocumentTextExtractor.formatTokenCount(doc.estimatedTokens)
-                                )
-                            }
-                            Toast.makeText(this@MainActivity, toastMsg, Toast.LENGTH_LONG).show()
-                        }
-                    }
-                    is DocumentTextExtractor.ExtractionResult.Failure -> {
-                        clearAttachedDocument()
-                        if (!isDestroyed && !isFinishing) {
-                            Toast.makeText(
-                                this@MainActivity,
-                                documentErrorMessage(result.code),
-                                Toast.LENGTH_LONG
-                            ).show()
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private fun documentErrorMessage(code: DocumentTextExtractor.ExtractionErrorCode): String =
-        when (code) {
-            DocumentTextExtractor.ExtractionErrorCode.UNSUPPORTED_FORMAT ->
-                getString(R.string.doc_err_unsupported)
-            DocumentTextExtractor.ExtractionErrorCode.FILE_TOO_LARGE ->
-                getString(R.string.doc_err_too_large)
-            DocumentTextExtractor.ExtractionErrorCode.ENCRYPTED_OR_PROTECTED ->
-                getString(R.string.doc_err_encrypted)
-            DocumentTextExtractor.ExtractionErrorCode.PDF_SCANNED_OR_IMAGE_ONLY ->
-                getString(R.string.doc_err_pdf_scanned)
-            DocumentTextExtractor.ExtractionErrorCode.EMPTY_CONTENT ->
-                getString(R.string.doc_err_empty)
-            DocumentTextExtractor.ExtractionErrorCode.CORRUPTED_FILE ->
-                getString(R.string.doc_err_corrupted)
-        }
-
-    private fun formatDocumentMeta(doc: DocumentTextExtractor.ExtractedDocument): String {
-        val base = if (doc.pageCount != null && doc.pageCount > 0) {
-            getString(
-                R.string.doc_meta_summary_pages,
-                doc.format.label,
-                doc.pageCount,
-                DocumentTextExtractor.formatFileSize(doc.rawBytes),
-                DocumentTextExtractor.formatTokenCount(doc.estimatedTokens)
-            )
-        } else {
-            getString(
-                R.string.doc_meta_summary,
-                doc.format.label,
-                DocumentTextExtractor.formatFileSize(doc.rawBytes),
-                DocumentTextExtractor.formatTokenCount(doc.estimatedTokens)
-            )
-        }
-        return if (doc.wasTruncated) {
-            base + "\n" + getString(
-                R.string.doc_meta_truncated,
-                DocumentTextExtractor.formatTokenCount(doc.estimatedTokens),
-                DocumentTextExtractor.formatTokenCount(doc.estimatedOriginalTokens)
-            )
-        } else {
-            base
-        }
-    }
-
-    private fun renderAttachedDocumentChip(doc: DocumentTextExtractor.ExtractedDocument) {
-        layoutDocumentAttachment.visibility = View.VISIBLE
-        progressDocumentExtract.visibility = View.GONE
-        tvDocumentName.text = doc.fileName
-        tvDocumentMeta.text = formatDocumentMeta(doc)
-        val currentCtx = LlamaEngine.getContextSize(applicationContext)
-        val maxCtx = LlamaEngine.getMaxContextSize(applicationContext)
-        val suggestion = DocumentContextFit.suggestContextFit(doc, currentCtx, maxCtx)
-        if (suggestion != null) {
-            btnExpandDocumentContext.text = getString(
-                R.string.doc_expand_context_action,
-                suggestion.targetLabel
-            )
-            btnExpandDocumentContext.visibility = View.VISIBLE
-            btnExpandDocumentContext.setOnClickListener {
-                applyDocumentContextFit(suggestion)
-            }
-        } else {
-            btnExpandDocumentContext.visibility = View.GONE
-            btnExpandDocumentContext.setOnClickListener(null)
-        }
-    }
-
-    private fun applyDocumentContextFit(suggestion: DocumentContextFit.ContextFitSuggestion) {
-        val maxCtx = LlamaEngine.getMaxContextSize(applicationContext)
-        val currentCtx = LlamaEngine.getContextSize(applicationContext)
-        val safeTarget = PrefillProgress.alignContextSize(
-            rawSize = suggestion.targetContextTokens.coerceAtMost(maxCtx),
-            minSize = ModelPrefsStore.MIN_CONTEXT_SIZE,
-            maxSize = maxCtx,
-            step = ModelPrefsStore.CONTEXT_SIZE_STEP
-        )
-        if (safeTarget <= currentCtx) {
-            refitAttachedDocumentIfNeeded()
-            return
-        }
-        LlamaEngine.setContextSize(applicationContext, safeTarget)
-        refitAttachedDocumentIfNeeded()
-        if (!isDestroyed && !isFinishing) {
-            Toast.makeText(
-                this,
-                getString(
-                    R.string.doc_expand_context_applied_toast,
-                    DocumentTextExtractor.formatContextPreset(safeTarget)
-                ),
-                Toast.LENGTH_SHORT
-            ).show()
-        }
-    }
-
-    private fun showInsufficientStorageDialog(
-        modelName: String,
-        decision: StoragePreflight.SpaceDecision
-    ) {
-        if (isDestroyed || isFinishing) return
-        AlertDialog.Builder(this)
-            .setTitle(R.string.storage_preflight_title)
-            .setMessage(
-                getString(
-                    R.string.storage_preflight_message,
-                    modelName,
-                    StoragePreflight.formatStorageSize(decision.requiredBytesWithMargin),
-                    StoragePreflight.formatStorageSize(decision.availableBytes),
-                    StoragePreflight.formatStorageSize(decision.deficitBytes)
-                )
-            )
-            .setPositiveButton(R.string.storage_preflight_ok, null)
-            .show()
-    }
-
-    private fun clearAttachedDocument() {
-        documentExtractJob?.cancel()
-        documentExtractJob = null
-        isExtractingDocument = false
-        attachedDocument = null
-        if (::layoutDocumentAttachment.isInitialized) {
-            layoutDocumentAttachment.visibility = View.GONE
-            btnExpandDocumentContext.visibility = View.GONE
-            progressDocumentExtract.visibility = View.GONE
-        }
-    }
-
-    private fun refitAttachedDocumentIfNeeded() {
-        val doc = attachedDocument ?: return
-        val currentCtx = LlamaEngine.getContextSize(applicationContext)
-        val maxCtx = LlamaEngine.getMaxContextSize(applicationContext)
-        val refitted = doc.refitToContext(currentCtx, maxCtx)
-        attachedDocument = refitted
-        renderAttachedDocumentChip(refitted)
-    }
-
-    private fun getFileSize(uri: Uri): Long {
-        return try {
-            val cursor = contentResolver.query(uri, null, null, null, null)
-            cursor?.use {
-                if (it.moveToFirst()) {
-                    val sizeIndex = it.getColumnIndex(android.provider.OpenableColumns.SIZE)
-                    if (sizeIndex >= 0 && !it.isNull(sizeIndex)) {
-                        return it.getLong(sizeIndex)
-                    }
-                }
-            }
-            -1L
-        } catch (e: SecurityException) {
-            Log.w(TAG, "Provider denied file size query", e)
-            -1L
-        } catch (e: Exception) {
-            Log.w(TAG, "Provider file size query failed", e)
-            -1L
+            documentAttachmentCoordinator.handleSelectedDocument(uri)
         }
     }
 
@@ -2873,8 +2067,8 @@ class MainActivity : AppCompatActivity() {
             }
             if (isDestroyed || isFinishing) return@launch
             val selected = LlamaEngine.getSelectedModel(applicationContext)
-            when {
-                mime.startsWith("video/") -> {
+            when (MediaAttachmentHelper.classifyMediaMime(mime)) {
+                MediaAttachmentHelper.MediaKind.VIDEO -> {
                     if (!selected.supportsVideo) {
                         Toast.makeText(this@MainActivity, R.string.video_only_v46, Toast.LENGTH_LONG).show()
                         return@launch
@@ -2886,11 +2080,11 @@ class MainActivity : AppCompatActivity() {
                     }
                     handleSelectedVideo(uri)
                 }
-                mime.startsWith("image/") || mime.isEmpty() -> {
+                MediaAttachmentHelper.MediaKind.IMAGE -> {
                     if (!ensureModelLoadedForMedia(uri)) return@launch
                     handleSelectedImage(uri)
                 }
-                else -> {
+                MediaAttachmentHelper.MediaKind.UNSUPPORTED -> {
                     Toast.makeText(this@MainActivity, getString(R.string.toast_unsupported_file, mime), Toast.LENGTH_SHORT).show()
                 }
             }
@@ -2920,66 +2114,10 @@ class MainActivity : AppCompatActivity() {
         return false
     }
 
-    private fun readBoundedImageBytes(uri: Uri): ByteArray {
-        val rawSizeHint = getFileSize(uri)
-        if (rawSizeHint > ShareIntentParser.MAX_IMAGE_BYTES) {
-            throw RuntimeException(getString(R.string.share_image_too_large_toast))
-        }
-        return contentResolver.openInputStream(uri)?.use { input ->
-            val out = ByteArrayOutputStream()
-            val buf = ByteArray(16 * 1024)
-            var total = 0L
-            while (true) {
-                val read = input.read(buf)
-                if (read <= 0) break
-                total += read
-                if (total > ShareIntentParser.MAX_IMAGE_BYTES) {
-                    throw RuntimeException(getString(R.string.share_image_too_large_toast))
-                }
-                out.write(buf, 0, read)
-            }
-            out.toByteArray()
-        } ?: throw RuntimeException(getString(R.string.error_read_image))
-    }
-
     private fun prepareImage(uri: Uri): PreparedImage {
-        val startNs = System.nanoTime()
         val prompt = pendingImageQuestion ?: getString(R.string.image_only_prompt)
         pendingImageQuestion = null
-        val rawBytes = readBoundedImageBytes(uri)
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
-        val sampleSize = ShareIntentParser.computeBoundedSampleSize(bounds.outWidth, bounds.outHeight)
-        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-        val bitmap = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts)
-            ?: throw RuntimeException(getString(R.string.error_decode_image))
-        val scaleFactor = LlamaEngine.getImageScaleFactor(applicationContext)
-        val scaledWidth = (bitmap.width * scaleFactor).roundToInt().coerceAtLeast(1)
-        val scaledHeight = (bitmap.height * scaleFactor).roundToInt().coerceAtLeast(1)
-        val modelBitmap = if (scaledWidth == bitmap.width && scaledHeight == bitmap.height) {
-            bitmap
-        } else {
-            Bitmap.createScaledBitmap(bitmap, scaledWidth, scaledHeight, true)
-        }
-        val stream = ByteArrayOutputStream()
-        modelBitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)
-        if (modelBitmap !== bitmap) modelBitmap.recycle()
-        val bytes = stream.toByteArray()
-        val imageInfo = getString(
-            R.string.image_info_scaled,
-            bitmap.width,
-            bitmap.height,
-            scaledWidth,
-            scaledHeight,
-            bytes.size / 1024
-        )
-        return PreparedImage(
-            prompt = prompt,
-            bytes = bytes,
-            bitmap = bitmap,
-            info = imageInfo,
-            preparationMs = (System.nanoTime() - startNs) / 1_000_000
-        )
+        return MediaAttachmentHelper.prepareImage(this, uri, prompt)
     }
 
     private fun addImageUserMessage(
@@ -3019,7 +2157,7 @@ class MainActivity : AppCompatActivity() {
         persistUriPermission: Boolean = true
     ) {
         if (persistUriPermission) {
-            takePersistableReadPermission(uri)
+            MediaAttachmentHelper.takePersistableReadPermission(this, uri)
         }
         lifecycleScope.launch(Dispatchers.IO) {
             var msgId = userMessageId
@@ -3080,7 +2218,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         isProcessingVideo = true
-        takePersistableReadPermission(uri)
+        MediaAttachmentHelper.takePersistableReadPermission(this, uri)
         lifecycleScope.launch(Dispatchers.IO) {
             val msgId = messageIdCounter++
             val startNs = System.nanoTime()
@@ -3153,33 +2291,13 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun getFileName(uri: Uri): String {
-        try {
-            val cursor = contentResolver.query(uri, null, null, null, null)
-            cursor?.use {
-                if (it.moveToFirst()) {
-                    val nameIndex = it.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
-                    if (nameIndex >= 0 && !it.isNull(nameIndex)) {
-                        val name = it.getString(nameIndex)
-                        if (!name.isNullOrBlank()) return name
-                    }
-                }
-            }
-        } catch (e: SecurityException) {
-            Log.w(TAG, "Provider denied file name query", e)
-        } catch (e: Exception) {
-            Log.w(TAG, "Provider file name query failed", e)
-        }
-        return "file-${System.currentTimeMillis()}"
-    }
-
     private fun handleUserInput() {
-        if (isExtractingDocument) {
+        if (isDocumentExtracting()) {
             Toast.makeText(this, R.string.doc_wait_extracting, Toast.LENGTH_SHORT).show()
             return
         }
         val rawInput = etInput.text.toString().trim()
-        val currentDoc = attachedDocument
+        val currentDoc = documentAttachmentCoordinator.attachedDocument
         if (rawInput.isEmpty() && currentDoc == null) {
             Toast.makeText(this, R.string.toast_empty_input, Toast.LENGTH_SHORT).show()
             return
@@ -3342,8 +2460,7 @@ class MainActivity : AppCompatActivity() {
         pendingPrompt?.let { etInput.setText(it) }
         pendingPrompt = null
         pendingDocument?.let { doc ->
-            attachedDocument = doc
-            renderAttachedDocumentChip(doc)
+            documentAttachmentCoordinator.restoreAttachedDocument(doc)
         }
         pendingDocument = null
         pendingImageRequest = null
@@ -3384,7 +2501,7 @@ class MainActivity : AppCompatActivity() {
                     return@launch
                 }
                 if (!spaceDecision.hasEnoughSpace) {
-                    showInsufficientStorageDialog(resolved.displayName, spaceDecision)
+                    ChatDialogs.showInsufficientStorageDialog(this@MainActivity, resolved.displayName, spaceDecision)
                     return@launch
                 }
                 if (isDestroyed || isFinishing || downloadPromptId != promptId || downloadModelId != modelId) {
@@ -3466,8 +2583,7 @@ class MainActivity : AppCompatActivity() {
                             pendingPrompt?.let { etInput.setText(it) }
                             pendingPrompt = null
                             pendingDocument?.let { doc ->
-                                attachedDocument = doc
-                                renderAttachedDocumentChip(doc)
+                                documentAttachmentCoordinator.restoreAttachedDocument(doc)
                             }
                             pendingDocument = null
                             pendingMediaUri = null
@@ -3550,7 +2666,7 @@ class MainActivity : AppCompatActivity() {
                                     id = messageIdCounter++,
                                     text = pendingText,
                                     documentName = effectivePendingDoc?.fileName,
-                                    documentMeta = effectivePendingDoc?.let { formatDocumentMeta(it) },
+                                    documentMeta = effectivePendingDoc?.let { documentAttachmentCoordinator.formatDocumentMeta(it) },
                                     promptText = pendingPromptOverride
                                 )
                             )
@@ -3651,8 +2767,7 @@ class MainActivity : AppCompatActivity() {
                     pendingPrompt?.let { etInput.setText(it) }
                     pendingPrompt = null
                     pendingDocument?.let { doc ->
-                        attachedDocument = doc
-                        renderAttachedDocumentChip(doc)
+                        documentAttachmentCoordinator.restoreAttachedDocument(doc)
                     }
                     pendingDocument = null
                     pendingMediaUri = null
@@ -3728,7 +2843,7 @@ class MainActivity : AppCompatActivity() {
                 imageBitmap = null,
                 imageInfo = null,
                 documentName = attachedDoc?.fileName,
-                documentMeta = attachedDoc?.let { formatDocumentMeta(it) },
+                documentMeta = attachedDoc?.let { documentAttachmentCoordinator.formatDocumentMeta(it) },
                 promptText = promptOverride
             )
             messages.add(userMessage)
@@ -3920,7 +3035,7 @@ class MainActivity : AppCompatActivity() {
                     Log.i(TAG, "Image tool finished: served=$ok")
                     CriticalLog.log("image", "tool flow finished: served=$ok")
                     imageJob = null
-                    releaseImageEngineIfPending()
+                    imageStackCoordinator.releaseImageEngineIfPending()
                 }.apply {
                     invokeOnCompletion { cause ->
                         // A cancellation here is routine: the streaming job
@@ -4011,10 +3126,10 @@ class MainActivity : AppCompatActivity() {
         if (!::engine.isInitialized) return
         // The image model / generation parameters may have changed in the
         // configuration page while we were in the background.
-        if (loadedImageModelId != null &&
-            loadedImageModelId != LlamaEngine.getSelectedModel(applicationContext).id
+        if (imageStackCoordinator.loadedImageModelId != null &&
+            imageStackCoordinator.loadedImageModelId != LlamaEngine.getSelectedModel(applicationContext).id
         ) {
-            releaseImageEngine()
+            imageStackCoordinator.releaseImageEngine()
         }
         refreshImageModeUi()
         // The generate_image toggle changes the system prompt, which is only
@@ -4135,11 +3250,11 @@ class MainActivity : AppCompatActivity() {
         otaUpdateCoordinator.dismissDialogs()
         // Never let the image stack go away underneath a running draw; the job
         // outlives this Activity and finishes on the native thread it owns.
-        val imageBusy = imageJob?.isActive == true || imageEngine?.isGenerating == true
+        val imageBusy = imageJob?.isActive == true || imageStackCoordinator.isGenerating
         if (imageBusy) {
             CriticalLog.log("image", "onDestroy during image generation: keeping the engine alive")
         } else {
-            releaseImageEngine()
+            imageStackCoordinator.releaseImageEngine()
         }
         if (isFinishing && !isLocaleRestart && ::engine.isInitialized) {
             engine.destroy()
@@ -4153,8 +3268,5 @@ class MainActivity : AppCompatActivity() {
         private const val STATE_CURRENT_CONVERSATION = "state_current_conversation"
         private const val KEY_IMAGE_PROMPTS = "recent_image_prompts"
         private const val MAX_IMAGE_PROMPTS = 10
-        // Files younger than this are never treated as orphans: a draw may be
-        // between writing the PNG and committing it to the conversation.
-        private const val PRUNE_GRACE_MS = 5 * 60_000L
     }
 }
