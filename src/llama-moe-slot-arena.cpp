@@ -862,21 +862,19 @@ int32_t llama_moe_slot_runtime::impl::compute_window_max_rows_for(const std::vec
         if (!layers[il].enabled || widths[il] <= 0) {
             continue;
         }
-        // Unified live-union budgets rows on the whole window minus permanent
-        // pins; split/legacy budgets on the cache region only. Preflight,
-        // staging and the resolver must use the same rule. A usable==0 layer
-        // (e.g. all experts pinned) still limits the batch to one row.
-        const int32_t pins = (live_union_active && prefetch_unified)
-                ? (int32_t) std::count(layers[il].pinned_experts.begin(), layers[il].pinned_experts.end(), (uint8_t) 1)
-                : 0;
+        // Permanent pins never evict and must always be subtracted from the usable
+        // row budget so releasing a narrower layer cannot raise window_max_rows past
+        // what a pinned layer can safely accommodate.
+        const int32_t pins = (int32_t) std::count(
+                layers[il].pinned_experts.begin(), layers[il].pinned_experts.end(), (uint8_t) 1);
         int32_t usable = (live_union_active && prefetch_unified)
                 ? std::max<int32_t>(0, widths[il] - pins)
-                : std::max<int32_t>(0, widths[il] - prefetch);
+                : std::max<int32_t>(0, widths[il] - prefetch - pins);
         if (chunk_paging && chunk_paging_base_chunks > 0 && chunk_slots > 0) {
             const int32_t backed = chunk_paging_base_chunks * chunk_slots;
             const int32_t backed_usable = (live_union_active && prefetch_unified)
                     ? std::max<int32_t>(0, backed - pins)
-                    : std::max<int32_t>(0, backed - prefetch);
+                    : std::max<int32_t>(0, backed - prefetch - pins);
             usable = std::min(usable, backed_usable);
         }
         if (!have_capacity || usable < cache_min) {
@@ -1448,13 +1446,13 @@ bool llama_moe_slot_runtime::impl::manager_budget_ok(const std::vector<char> & a
             continue;
         }
         const int32_t w = affected[il] ? target[il] : (il < layer_width.size() ? layer_width[il] : 0);
-        // Pins are permanent only in the unified live-union capacity model;
-        // in the legacy split model the per-layer check below rejects the
-        // pin+worst budget against the cache region instead.
-        const int32_t pins = (live_union_active && prefetch_unified)
-                ? (int32_t) std::count(layers[il].pinned_experts.begin(),
-                                       layers[il].pinned_experts.end(), (uint8_t) 1)
-                : 0;
+        if (w <= 0) {
+            continue;
+        }
+        // Match compute_window_max_rows_for(): permanent pins never evict and
+        // must always be subtracted from usable row capacity.
+        const int32_t pins = (int32_t) std::count(layers[il].pinned_experts.begin(),
+                                                  layers[il].pinned_experts.end(), (uint8_t) 1);
         const int32_t usable = std::max<int32_t>(0, usable_of(w) - pins);
         if (!have_capacity || usable < cache_min) {
             cache_min = usable;

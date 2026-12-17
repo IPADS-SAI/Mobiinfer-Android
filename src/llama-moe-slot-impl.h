@@ -603,6 +603,7 @@ struct lookahead_expert_prefetch {
     };
 
     bool enabled = false;
+    bool cancel_stale = true;
     int32_t depth = 8;
     /// 真正**读盘**的专家数；0 = 只算预测、不读盘（把预测用来指导淘汰）。
     /// 由 LLAMA_MOE_PREFETCH_READ 控制，默认 = depth（旧行为）。
@@ -801,6 +802,8 @@ struct lookahead_expert_prefetch {
     bool arm_managed(int32_t layer, const std::vector<int32_t> & pred, uint64_t epoch, int rows);
 
     void arm(int32_t layer_next, const std::vector<int32_t> & pred, uint64_t epoch, int rows);
+
+    void finish_task(const task & t, read_result result, bool failed, int64_t start_ns);
 
     /// MERGE_PREFETCH=0 的单专家旧路径。原样保留读顺序 / 计数 / trace，
     /// 不引入任何 batch 分配，保证默认行为（含热路径开销）不变。
@@ -2274,7 +2277,7 @@ struct llama_moe_slot_runtime::impl {
         const std::vector<uint8_t> & requested);
     void process_build_pending(
         int layer, layer_state & state, bool window_mode, bool managed,
-        bool prefill_pf_mode, llama_moe::shared_slot_cache * shared_decode,
+        bool prefill_pf_mode, bool allow_defer, llama_moe::shared_slot_cache * shared_decode,
         int32_t n_used_row, int32_t alloc_lo, int32_t alloc_hi, bool has_keep,
         bool & paging_evicted, const moe_handoff_context & trace_context);
     size_t process_prepare_install_budget(int layer, layer_state & state,
@@ -2450,6 +2453,7 @@ struct llama_moe_slot_runtime::impl {
     run_stats g_runs;   // 整进程累计；process() 只在 ith==0 上跑，单线程，无需原子
     std::vector<layer_state> layers;
     std::vector<map_userdata> userdata;
+    std::vector<map_userdata> userdata_deferred;
     std::unordered_map<std::string, int> fds;         // 按路径缓存的 fd（缓冲或 O_DIRECT，全进程一致）
     std::unordered_map<std::string, int> buffered_fds; // 非对齐 O_DIRECT 回退用的普通 fd（懒打开）
     std::unordered_map<int, std::string> fd_paths;    // fd -> 路径，回退时据此换普通 fd

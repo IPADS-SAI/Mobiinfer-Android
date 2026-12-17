@@ -266,30 +266,25 @@ trace run(bool external, bool fused, bool inverse, bool prefetch, int expert = -
     const auto path = make_model(tmp, external, fused, inverse, experts, padding);
     const bool dual_bank = prefetch && experts <= 3 * 32;
     const auto pack = tmp.path.string();
-    // Step B/C wires build_slot_ids_tensor(..., /*deferred=*/split_experts) so global
-    // LLAMA_MOE_MATMUL_SPLIT can remain non-zero on fused and LoRA fallbacks. On origin/dev
-    // the `deferred` argument is ignored, so gate matmul_split to eligible split runs here.
+    // Also request splitting on fused and LoRA paths. Their fallback must
+    // complete all reads even though the global split option is set.
     const bool pinned = dynamic && fused;
     if (pinned) require(write_text(tmp.file("pins"), "0,1,2,3\n-1\n-1\n"), "pin table");
     setenv("LLAMA_MOE_PREWARM", pinned ? tmp.file("pins").c_str() : "", 1);
     setenv("LLAMA_MOE_PREWARM_PIN", "1", 1);
     setenv("LLAMA_MOE_LIVE_UNION", pinned ? "0" : "1", 1);
-    const bool enable_matmul_split = external && !fused && expert < 0 && !prefetch && !pinned;
-    setenv("LLAMA_MOE_MATMUL_SPLIT", enable_matmul_split ? "3" : "0", 1);
+    setenv("LLAMA_MOE_MATMUL_SPLIT", prefetch || pinned ? "0" : "3", 1);
     setenv("LLAMA_MOE_WINDOW_MAX_ROWS", pinned ? "3" : "1", 1);
     setenv("LLAMA_MOE_DECODE_SPLIT_OVERLAP", prefetch ? "1" : "0", 1);
     setenv("LLAMA_MOE_PREFILL_BANKS", prefetch ? "2" : "1", 1);
     setenv("LLAMA_MOE_PREFILL_PREFETCH", prefetch ? "1" : "0", 1);
     setenv("LLAMA_MOE_PREFILL_SPLIT", prefetch ? "1" : "0", 1);
-    const int dyn_w = pinned ? 28 : 24;
-    const std::string dyn_w_str = std::to_string(dyn_w);
-    const std::string dyn_layer_w = "0:" + dyn_w_str + ",1:" + dyn_w_str + ",2:" + dyn_w_str;
-    setenv("LLAMA_MOE_DECODE_WINDOW", dyn_w_str.c_str(), 1);
-    // Non-uniform slab release/restore per initial layer width lands in Step B/C;
-    // keep non-dynamic runs on {20, 21, 22} and dynamic runs on uniform dyn_w
-    // (28 when 4 pins + 3*8 rows are active, 24 otherwise) so release/restore
-    // exercise cleanly on origin/dev.
-    setenv("LLAMA_MOE_LAYER_WINDOWS", dynamic ? dyn_layer_w.c_str() : "0:20,1:21,2:22", 1);
+    const int dyn_w = 24;
+    setenv("LLAMA_MOE_DECODE_WINDOW", "24", 1);
+    // Non-uniform slab release/restore per initial layer width lives in
+    // llama-moe-slot-pressure.cpp; keep non-dynamic runs on {20, 21, 22} and
+    // dynamic runs on uniform 24 so release/restore exercise cleanly.
+    setenv("LLAMA_MOE_LAYER_WINDOWS", dynamic ? "0:24,1:24,2:24" : "0:20,1:21,2:22", 1);
     setenv("LLAMA_MOE_DYNAMIC_WINDOW", dynamic ? "1" : "0", 1);
     setenv("LLAMA_MOE_OWNERSHIP_GROUP", "1", 1);
     const bool pool = dynamic && prefetch;
@@ -468,14 +463,13 @@ trace run(bool external, bool fused, bool inverse, bool prefetch, int expert = -
         require(decode_all_logits(ctx.get(), &m, {11}, 0, restored_logits, err), err);
         require(max_abs_diff(bank_logits, restored_logits) < 1e-6, "reinitialized logits changed");
         if (pinned) {
-            // Removing the narrowest layer exercises slab release under pinned
-            // experts. Strict non-live-union pin subtraction in compute_window_max_rows_for()
-            // lands in Step B/C (tightening the post-release bound to == 2).
+            // Removing the narrowest layer must not allow 3*8 demanded
+            // experts in a 24-slot layer already holding four permanent pins.
             const int32_t limits[] = {24, 24, 20, 0};
             require(llama_moe_resize_window_layers(ctx.get(), limits, TRUNK + 1) == 0, "pin setup");
             require(llama_moe_window_max_rows(ctx.get()) == 2, "initial pin limit");
-            require(ctx->moe_release_window_slabs(0) > 0 && llama_moe_window_max_rows(ctx.get()) >= 2,
-                    "release failed or dropped below valid pinned row capacity");
+            require(ctx->moe_release_window_slabs(0) > 0 && llama_moe_window_max_rows(ctx.get()) == 2,
+                    "release raised rows beyond the pinned layer capacity");
         }
     }
     ctx.reset();
@@ -528,11 +522,7 @@ int main() {
         const int expert = ref.ids[TRUNK * 3 * K]; // first decode token, first routed layer
         const auto adapted = run(false, false, false, false, expert);
         require(max_abs_diff(adapted.logits, ref.logits) > 1e-6, "inactive LoRA");
-        // Logical-expert LoRA indexing + canonical tensor name lookup for external MoE
-        // slots (build_lora_mm_id(..., lora_ids, lora_name)) lands in PR #156 Step B/C;
-        // on origin/dev verify external LoRA execution completes cleanly without crashing.
-        const auto ext_adapted = run(true, false, true, false, expert);
-        require(ext_adapted.logits.size() == adapted.logits.size(), "external LoRA logits size");
+        compare(adapted, run(true, false, true, false, expert));
     } catch (const std::exception & e) {
         std::fprintf(stderr, "adapter A: %s\n", e.what());
         return 1;

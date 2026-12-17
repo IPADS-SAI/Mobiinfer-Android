@@ -110,9 +110,7 @@ namespace {
 //   0 = untested, 1 = supported (e.g. non-PFNMAP host/anon buffer), 2 = unsupported (e.g. Android GKI ION/dma-heap VM_PFNMAP)
 std::atomic<int> g_o_direct_target_state{0};
 
-// Runtime behavior flags synced from llama_moe_env_config for lookahead_expert_prefetch
-// without altering llama-moe-slot-impl.h layout.
-std::atomic<bool> g_prefetch_cancel_stale{true};
+// Runtime behavior flags synced from llama_moe_env_config for I/O workers.
 std::atomic<bool> g_io_demand_priority{true};
 
 // Thread-local wave unit count hint for sub-expert split selection.
@@ -385,7 +383,7 @@ void lookahead_expert_prefetch::init(int32_t slots, int32_t experts, int32_t las
     moe_install_segv_backtrace(env.sigsegv_bt);
 #endif
     io_pool.configure(env);
-    g_prefetch_cancel_stale.store(env.prefetch_cancel_stale, std::memory_order_relaxed);
+    cancel_stale = env.prefetch_cancel_stale;
     g_io_demand_priority.store(env.io_demand_priority, std::memory_order_relaxed);
     pin_non_prime_cfg = env.pin_non_prime;
     io_nice_cfg       = env.io_nice;
@@ -524,7 +522,7 @@ void lookahead_expert_prefetch::observe_demand(int layer, uint64_t epoch, int ro
         cancel_refresh_tasks([&](const task & t) {
             return llama_moe::prefetch_schedule::due(t.epoch, t.layer, epoch, layer);
         }, true);
-    } else if (enabled && g_prefetch_cancel_stale.load(std::memory_order_relaxed) &&
+    } else if (enabled && cancel_stale &&
                queued_count.load(std::memory_order_acquire) > 0) {
         // Even when refresh=0 (default), cancel queued FIFO prefetch tasks that are
         // already due/expired once demand reaches (epoch, layer). Prevents wasted
@@ -692,7 +690,9 @@ void lookahead_expert_prefetch::take(int32_t layer, std::vector<hit> & out) {
     }
     const int32_t base = bank_base(arm_bank);
     for (int k = 0; k < arm_n; ++k) {
-        out.push_back({ arm_expert[k], base + k });
+        if (arm_expert[k] >= 0) {
+            out.push_back({ arm_expert[k], base + k });
+        }
     }
     arm_layer = -1;
     arm_n = 0;
@@ -1075,65 +1075,85 @@ void lookahead_expert_prefetch::arm(int32_t layer_next, const std::vector<int32_
 }
 
 
+void lookahead_expert_prefetch::finish_task(const task & t, read_result result, bool failed, int64_t start_ns) {
+    bool cancelled = false;
+    if ((failed || result == read_result::skipped) && t.request && cancel_fn) {
+        // A worker can skip before start_queued (stage transition or byte cap).
+        // Retire that exact queued generation so a future prediction can retry.
+        try { cancelled = cancel_fn(t.layer, t.request); } catch (...) { failed = true; }
+    }
+    if (failed) {
+        n_pred_errors.fetch_add(1, std::memory_order_relaxed);
+    } else if (result == read_result::skipped) {
+        n_pred_skipped.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        n_pred_read.fetch_add(1, std::memory_order_relaxed);
+        if (result == read_result::published) {
+            n_pred_published.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            n_pred_discarded.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    std::lock_guard<std::mutex> lk(mtx);
+    if (cancelled && refresh) {
+        refresh_schedule.refund(t.layer, t.epoch, t.expert);
+    }
+    if (timing_enabled) {
+        auto & tm = timings[(size_t) t.layer];
+        tm.read_wall_ns += now_ns() - start_ns;
+        tm.reads++;
+        tm.overlap_ns += std::max<int64_t>(0, start_ns - t.arm_ns);
+        tm.overlap_n++;
+    }
+    auto it = jobs.find(t.job);
+    if (it == jobs.end()) {
+        return;
+    }
+    auto & job = it->second;
+    if (!job.to_window && (failed || result != read_result::published)) {
+        const int k = t.slot - bank_base(job.layer & 1);
+        if (k >= 0 && k < job.n && job.expert[k] == t.expert) {
+            job.expert[k] = -1;
+        }
+    }
+    if (--job.remaining != 0) {
+        return;
+    }
+    const auto done_job = job;
+    jobs.erase(it);
+    pending_jobs--;
+    if (trace_enabled) {
+        moe_log("prefetch-job: layer=%d n=%d", done_job.layer, done_job.n);
+    }
+    if (timing_enabled) {
+        timings[(size_t) done_job.layer].jobs++;
+    }
+    arm_layer = done_job.layer;
+    arm_bank = done_job.layer & 1;
+    arm_n = done_job.n;
+    memcpy(arm_expert, done_job.expert, sizeof(arm_expert));
+    if (handoff) handoff->emit("JOB_DONE", {done_job.id, done_job.epoch, done_job.layer, done_job.rows, "prefetch", 0, done_job.to_window ? "window" : "bank"});
+    cv_done.notify_all();
+}
+
+
 void lookahead_expert_prefetch::run_single(const task & t) {
     scoped_wave_units pf_wave_hint(std::max(1, n_worker));
     const moe_handoff_context task_context = handoff_request({t.job, t.epoch, t.layer, t.rows, "prefetch", 0, t.to_window ? "window" : "bank"}, t.request);
     moe_handoff_scope task_scope(handoff, task_context, t.expert, t.slot);
     if (handoff) handoff->emit("TASK_BEGIN", task_context, t.expert, t.slot);
     const int64_t start_ns = timing_enabled ? now_ns() : 0;
+    read_result result = read_result::skipped;
+    bool failed = false;
     try {
-        const auto result = read_fn(t.layer, t.expert, t.slot, t.to_window, t.request);
+        result = read_fn(t.layer, t.expert, t.slot, t.to_window, t.request);
         if (handoff) handoff->emit("PF_RESULT", task_context, t.expert, t.slot, (int32_t) result);
-        if (result == read_result::skipped) {
-            n_pred_skipped.fetch_add(1, std::memory_order_relaxed);
-        } else {
-            n_pred_read.fetch_add(1, std::memory_order_relaxed);
-            if (result == read_result::published) {
-                n_pred_published.fetch_add(1, std::memory_order_relaxed);
-            } else {
-                n_pred_discarded.fetch_add(1, std::memory_order_relaxed);
-            }
-        }
     } catch (...) {
         if (handoff) handoff->emit("PF_ERROR", task_context, t.expert, t.slot, -1);
-        n_pred_errors.fetch_add(1, std::memory_order_relaxed);
+        failed = true;
     }
     if (handoff) handoff->emit("TASK_DONE", task_context, t.expert, t.slot);
-
-    job_meta done_job;
-    bool finished = false;
-    {
-        std::lock_guard<std::mutex> lk(mtx);
-        if (timing_enabled) {
-            auto & tm = timings[(size_t) t.layer];
-            tm.read_wall_ns += now_ns() - start_ns;
-            tm.reads++;
-            tm.overlap_ns += std::max<int64_t>(0, start_ns - t.arm_ns);
-            tm.overlap_n++;
-        }
-        auto it = jobs.find(t.job);
-        if (it != jobs.end() && --it->second.remaining == 0) {
-            done_job = it->second;
-            jobs.erase(it);
-            pending_jobs--;
-            finished = true;
-        }
-    }
-    if (finished) {
-        std::lock_guard<std::mutex> lk(mtx);
-        if (trace_enabled) {
-            moe_log("prefetch-job: layer=%d n=%d", done_job.layer, done_job.n);
-        }
-        if (timing_enabled) {
-            timings[(size_t) done_job.layer].jobs++;
-        }
-        arm_layer = done_job.layer;
-        arm_bank = done_job.layer & 1;
-        arm_n = done_job.n;
-        memcpy(arm_expert, done_job.expert, sizeof(arm_expert));
-        if (handoff) handoff->emit("JOB_DONE", {done_job.id, done_job.epoch, done_job.layer, done_job.rows, "prefetch", 0, done_job.to_window ? "window" : "bank"});
-        cv_done.notify_all();
-    }
+    finish_task(t, result, failed, start_ns);
 }
 
 
@@ -1249,8 +1269,8 @@ void lookahead_expert_prefetch::worker_loop() {
             if (handoff) handoff->emit("TASK_DONE", task_context, t.expert, t.slot);
         }
 
-        // 记账 / 结果计数。批量读失败时整批算 error（read_batch_fn 已负责
-        // 把 managed request fail 掉；这里只记诊断）。
+        // 记账 / 结果计数与 job 收尾（与 run_single 共用 finish_task，保证 skip/error
+        // 清理 queued ticket 且 bank 模式不发布失败槽位）。
         for (size_t i = 0; i < batch.size(); ++i) {
             const task & t = batch[i];
             if (batch.size() > 1) {
@@ -1260,56 +1280,7 @@ void lookahead_expert_prefetch::worker_loop() {
                     failed ? -1 : (int32_t) results[i]);
                 if (handoff) handoff->emit("TASK_DONE", task_context, t.expert, t.slot);
             }
-            if (failed) {
-                n_pred_errors.fetch_add(1, std::memory_order_relaxed);
-            } else if (results[i] == read_result::skipped) {
-                n_pred_skipped.fetch_add(1, std::memory_order_relaxed);
-            } else {
-                n_pred_read.fetch_add(1, std::memory_order_relaxed);
-                if (results[i] == read_result::published) {
-                    n_pred_published.fetch_add(1, std::memory_order_relaxed);
-                } else {
-                    n_pred_discarded.fetch_add(1, std::memory_order_relaxed);
-                }
-            }
-        }
-
-        std::vector<job_meta> done_jobs;
-        {
-            std::lock_guard<std::mutex> lk(mtx);
-            const int64_t elapsed = timing_enabled ? now_ns() - start_ns : 0;
-            for (const task & t : batch) {
-                if (timing_enabled) {
-                    auto & tm = timings[(size_t) t.layer];
-                    tm.read_wall_ns += elapsed;
-                    tm.reads++;
-                    tm.overlap_ns += std::max<int64_t>(0, start_ns - t.arm_ns);
-                    tm.overlap_n++;
-                }
-                auto it = jobs.find(t.job);
-                if (it != jobs.end() && --it->second.remaining == 0) {
-                    done_jobs.push_back(it->second);
-                    jobs.erase(it);
-                    pending_jobs--;
-                }
-            }
-        }
-        for (const auto & done_job : done_jobs) {
-            std::lock_guard<std::mutex> lk(mtx);
-            if (trace_enabled) {
-                moe_log("prefetch-job: layer=%d n=%d", done_job.layer, done_job.n);
-            }
-            if (timing_enabled) {
-                timings[(size_t) done_job.layer].jobs++;
-            }
-            arm_layer = done_job.layer;
-            arm_bank = done_job.layer & 1;
-            arm_n = done_job.n;
-            memcpy(arm_expert, done_job.expert, sizeof(arm_expert));
-            // notify 在锁内，与老实现一致：drain()/set_depth() 的等待方醒来时
-            // 已经能看到 arm_* 全部落定。
-            if (handoff) handoff->emit("JOB_DONE", {done_job.id, done_job.epoch, done_job.layer, done_job.rows, "prefetch", 0, done_job.to_window ? "window" : "bank"});
-            cv_done.notify_all();
+            finish_task(t, failed ? read_result::skipped : results[i], failed, start_ns);
         }
     }
 }

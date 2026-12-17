@@ -50,16 +50,8 @@ static void bank_partial_job(lookahead_expert_prefetch::read_result failed_resul
         std::vector<lookahead_expert_prefetch::hit> hits;
         pf.take(1, hits);
         CHECK(pf.jobs.empty() && pf.pending_jobs == 0);
-        // Step B/C filters failed/skipped bank slots (arm_expert[k] = -1) before take().
-        // On origin/dev, take() publishes the completed job's bank entries and drains once.
-        if (id < 3) {
-            CHECK(!hits.empty());
-            bool found_good = false;
-            for (const auto & h : hits) {
-                if (h.expert == 5 && h.slot == base + 1) found_good = true;
-            }
-            CHECK(found_good);
-        }
+        if (id < 3) CHECK(hits.size() == 1 && hits[0].expert == 5 && hits[0].slot == base + 1);
+        else CHECK(hits.empty());
         hits.clear();
         pf.take(1, hits);
         CHECK(hits.empty());
@@ -73,27 +65,28 @@ static void bank_partial_job(lookahead_expert_prefetch::read_result failed_resul
     }
 }
 
-static void cancel_policies() {
-    // Note: on origin/dev, prefetch_cancel_stale is stored in a process-global atomic
-    // (per-instance isolation lands in PR #156 Step B/C), so exercise both modes sequentially.
-    for (bool should_cancel : {false, true}) {
-        lookahead_expert_prefetch pf;
-        llama_moe_env_config cfg{};
-        cfg.lookahead_prefetch = false;
-        cfg.prefetch_cancel_stale = should_cancel;
-        pf.init(32, 32, 1, cfg, {}, nullptr);
-        pf.enabled = true; // queue without running a worker
-        pf.queue.push_back({0, -1, true, 1, 0, 0, 1, 1, {}});
-        pf.queued_count.store(1, std::memory_order_release);
-        pf.observe_demand(0, 1, 1);
-        CHECK(should_cancel ? pf.queue.empty() : pf.queue.size() == 1);
-        pf.queue.clear();
-        pf.queued_count.store(0, std::memory_order_release);
-    }
+static void independent_cancel_policies() {
+    lookahead_expert_prefetch keep, cancel;
+    llama_moe_env_config keep_cfg{}, cancel_cfg{};
+    keep_cfg.lookahead_prefetch = cancel_cfg.lookahead_prefetch = false;
+    keep_cfg.prefetch_cancel_stale = false;
+    cancel_cfg.prefetch_cancel_stale = true;
+    keep.init(32, 32, 1, keep_cfg, {}, nullptr);
+    cancel.init(32, 32, 1, cancel_cfg, {}, nullptr);
+    keep.enabled = cancel.enabled = true; // queue without running a worker
+    keep.queue.push_back({0, -1, true, 1, 0, 0, 1, 1, {}});
+    keep.queued_count.store(1, std::memory_order_release);
+    cancel.queue.push_back({0, -1, true, 1, 0, 0, 1, 1, {}});
+    cancel.queued_count.store(1, std::memory_order_release);
+    keep.observe_demand(0, 1, 1);
+    cancel.observe_demand(0, 1, 1);
+    CHECK(keep.queue.size() == 1 && cancel.queue.empty());
+    keep.queue.clear();
+    keep.queued_count.store(0, std::memory_order_release);
 }
 
 int main() {
-    cancel_policies();
+    independent_cancel_policies();
     bank_partial_job(lookahead_expert_prefetch::read_result::skipped, false);
     bank_partial_job(lookahead_expert_prefetch::read_result::discarded, false);
     bank_partial_job(lookahead_expert_prefetch::read_result::skipped, true);
@@ -105,22 +98,13 @@ int main() {
         return table.cancel_queued(request);
     };
     complete_worker_task(pf, table, 1, lookahead_expert_prefetch::read_result::skipped, false);
-    CHECK(pf.n_pred_skipped == 1);
-    // Automatic cancel_fn retirement on skip/throw lands in PR #156 Step B/C;
-    // on origin/dev retire the queued ticket explicitly before retrying.
-    if (table.lookup(1).state == manager::phase::queued) {
-        CHECK(table.cancel_queued(table.lookup(1).request));
-    }
-    CHECK(table.lookup(1).state == manager::phase::cancelled);
-    // A new prediction gets a fresh generation and the same expert can become resident.
+    CHECK(table.lookup(1).state == manager::phase::cancelled && pf.n_pred_skipped == 1);
+    // A skipped worker must not leave a coalescible orphan: a new prediction
+    // gets a fresh generation and the same expert can become resident.
     complete_worker_task(pf, table, 1, lookahead_expert_prefetch::read_result::published, false);
     CHECK(table.lookup(1).state == manager::phase::resident && pf.n_pred_published == 1);
     complete_worker_task(pf, table, 2, lookahead_expert_prefetch::read_result::skipped, true);
-    CHECK(pf.n_pred_errors == 1);
-    if (table.lookup(2).state == manager::phase::queued) {
-        CHECK(table.cancel_queued(table.lookup(2).request));
-    }
-    CHECK(table.lookup(2).state == manager::phase::cancelled);
+    CHECK(table.lookup(2).state == manager::phase::cancelled && pf.n_pred_errors == 1);
     complete_worker_task(pf, table, 2, lookahead_expert_prefetch::read_result::published, false);
     CHECK(table.lookup(2).state == manager::phase::resident && pf.n_pred_read == 2);
     const auto stale = table.enqueue(6, {2, 1}).request;
