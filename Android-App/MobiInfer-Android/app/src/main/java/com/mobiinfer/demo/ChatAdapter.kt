@@ -1074,7 +1074,12 @@ class ChatAdapter(
                     }
                     lastRenderedThinking = normalizedThinking
                     lastRenderedThinkingWithTables = thinkingWithTables
-                    thinkingMarkwon.setMarkdown(tvThinkingText, normalizedThinking)
+                    MarkdownTablePrewarmer.setMarkdownWithPrewarmedTables(
+                        markwon = thinkingMarkwon,
+                        textView = tvThinkingText,
+                        markdown = normalizedThinking,
+                        prewarmTables = thinkingWithTables,
+                    )
                 }
 
                 layoutThinkingHeader.setOnClickListener {
@@ -1105,7 +1110,12 @@ class ChatAdapter(
                     }
                     lastRenderedDisplay = plan.committedText
                     lastRenderedWithTables = plan.useTablePlugin
-                    responseMarkwon.setMarkdown(tvText, plan.committedText)
+                    MarkdownTablePrewarmer.setMarkdownWithPrewarmedTables(
+                        markwon = responseMarkwon,
+                        textView = tvText,
+                        markdown = plan.committedText,
+                        prewarmTables = plan.useTablePlugin,
+                    )
                 }
                 val pendingTail = plan.pendingTailText
                 if (pendingTail != null) {
