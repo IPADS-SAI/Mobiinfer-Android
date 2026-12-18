@@ -291,5 +291,6 @@ Verify on device or host with `--spec-type draft-dspark`:
 ## See Also
 
 - [`docs/speculative.md`](speculative.md) — Speculative decoding CLI flags and statistics reference.
+- [`docs/gguf-imatrix-quantization-guide.md`](gguf-imatrix-quantization-guide.md) — Multi-domain MoE `imatrix` calibration and layered mobile quantization recipes (`Qwen4-35B-A3B`, `MiniCPM5-15B-A2.5B`).
 - [`docs/gguf-hexagon-conversion-guide.md`](gguf-hexagon-conversion-guide.md) — Packing MoE GGUF target models (`Q2_K`, `Q3_K_COMPACT`, `GSQ-RCO-Q3_K`, `Q4_0`) for Qualcomm Hexagon HTP.
 - [`tools/draft_align/README.md`](../tools/draft_align/README.md) — Toolkit CLI quickstart and unit tests.
