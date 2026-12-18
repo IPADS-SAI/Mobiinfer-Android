@@ -350,8 +350,8 @@
     <string name="model_tier_q40_high">Q4_0 高精</string>
     <string name="model_tier_q4km_high">Q4_K_M 高精</string>
     <string name="model_tier_max_iq">满血高智</string>
-    <string name="model_desc_minicpm5_q3k">MiniCPM5 15B-A2.5B 轻量级端侧 MoE（Q3_K Compact 27 层专家 + DSpark Q4_0 投机草稿，约 7.2 GB，适配 8–16 GB 内存设备）。</string>
-    <string name="model_desc_minicpm5_q4km">MiniCPM5 15B-A2.5B Q4_K_M 高精度端侧 MoE（Hexagon 27 层专家 + DSpark Q4_0 投机草稿，约 10.2 GB，支持 12 GB+ 全驻留与 8 GB+ 弹性缓存）。</string>
+    <string name="model_desc_minicpm5_q3k">MiniCPM5 15B-A2.5B 轻量级端侧 MoE（Q4_K 稠密主干 + imatrix Q3_K Compact 27 层专家 + DSpark Q4_0 投机草稿，约 7.1 GB，适配 8–16 GB 内存设备）。</string>
+    <string name="model_desc_minicpm5_q40">MiniCPM5 15B-A2.5B Q4_0 高精度端侧 MoE（Q4_K 稠密主干 + imatrix Q4_0 27 层专家 + DSpark Q4_0 投机草稿，约 8.9 GB，支持 12 GB+ 全驻留与 8 GB+ 弹性缓存）。</string>
     <string name="model_desc_minicpm5_q4km_std">MiniCPM5 15B-A2.5B Q4_K_M 标准单文件 GGUF（约 9.1 GB，适配非骁龙 Vulkan GPU / CPU 文件映射推理）。</string>
     <string name="model_desc_qwen4_q4k_retired">已停用（已由 Q4_0 替代）：已下载的本地权重可继续运行，或点击删除释放约 34.7 GB 空间。</string>
     <string name="model_desc_qwen4_q2k">Qwen4 Q2_K 端侧 MoE 低内存高速档（Fast-LES-Q4_0 稠密主干 + imatrix Q2_K 40 层专家 + DFlash2 Q4_0 草稿，约 25.0 GB）。</string>

@@ -122,9 +122,9 @@ class ModelStorageTest {
     }
 
     @Test
-    fun miniCpm5Q4kmValidatesTiledOnNpuAndSingleFileOnGpu() {
-        val npuRoot = tempFolder.newFolder("minicpm5-q4km-npu")
-        val npuModel = requireNotNull(ModelInfo.findModelFor("minicpm5-15b-a2.5b-q4km", RuntimeBackend.NPU_HEXAGON))
+    fun miniCpm5Q40ValidatesTiledOnNpuAndSingleFileOnGpu() {
+        val npuRoot = tempFolder.newFolder("minicpm5-q40-npu")
+        val npuModel = requireNotNull(ModelInfo.findModelFor("minicpm5-15b-a2.5b-q40", RuntimeBackend.NPU_HEXAGON))
         assertEquals("experts-htp-tiled", npuModel.expertsDirectory)
         assertEquals(27, npuModel.expertsLayerCount)
         assertFalse(ModelStorage.modelsExistInDir(npuRoot, npuModel))
@@ -141,8 +141,8 @@ class ModelStorageTest {
         assertNull(ModelStorage.missingExpertFile(npuRoot, npuModel))
         assertTrue(ModelStorage.modelsExistInDir(npuRoot, npuModel))
 
-        val gpuRoot = tempFolder.newFolder("minicpm5-q4km-std")
-        val gpuModel = requireNotNull(ModelInfo.findModelFor("minicpm5-15b-a2.5b-q4km", RuntimeBackend.GPU_VULKAN))
+        val gpuRoot = tempFolder.newFolder("minicpm5-q40-std")
+        val gpuModel = requireNotNull(ModelInfo.findModelFor("minicpm5-15b-a2.5b-q40", RuntimeBackend.GPU_VULKAN))
         assertNull(gpuModel.expertsDirectory)
         assertFalse(ModelStorage.modelsExistInDir(gpuRoot, gpuModel))
 

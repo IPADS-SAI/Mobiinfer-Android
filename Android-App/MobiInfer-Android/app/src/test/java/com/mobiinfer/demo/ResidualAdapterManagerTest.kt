@@ -70,9 +70,9 @@ class ResidualAdapterManagerTest {
         assertFalse(ResidualAdapterManager.isApplicableModel(gsqRco, RuntimeBackend.GPU_VULKAN))
 
         val mc5Q3k = requireNotNull(ModelInfo.findModelFor("minicpm5-15b-a2.5b-q3k-compact", RuntimeBackend.NPU_HEXAGON))
-        val mc5Q4km = requireNotNull(ModelInfo.findModelFor("minicpm5-15b-a2.5b-q4km", RuntimeBackend.NPU_HEXAGON))
+        val mc5Q40 = requireNotNull(ModelInfo.findModelFor("minicpm5-15b-a2.5b-q40", RuntimeBackend.NPU_HEXAGON))
         assertFalse(ResidualAdapterManager.isApplicableModel(mc5Q3k, RuntimeBackend.NPU_HEXAGON))
-        assertFalse(ResidualAdapterManager.isApplicableModel(mc5Q4km, RuntimeBackend.NPU_HEXAGON))
+        assertFalse(ResidualAdapterManager.isApplicableModel(mc5Q40, RuntimeBackend.NPU_HEXAGON))
 
         val nonQwen4Models = ModelInfo.ALL_KNOWN_MODELS.filterNot { it.id.startsWith("qwen4-") }
         assertTrue(nonQwen4Models.isNotEmpty())
@@ -88,7 +88,7 @@ class ResidualAdapterManagerTest {
         assertFalse(ResidualAdapterManager.isApplicableModelId("qwen35-35b-a3b-q2k"))
         assertFalse(ResidualAdapterManager.isApplicableModelId("minicpm-v-4_7"))
         assertFalse(ResidualAdapterManager.isApplicableModelId("minicpm5-15b-a2.5b-q3k-compact"))
-        assertFalse(ResidualAdapterManager.isApplicableModelId("minicpm5-15b-a2.5b-q4km"))
+        assertFalse(ResidualAdapterManager.isApplicableModelId("minicpm5-15b-a2.5b-q40"))
         assertTrue(ResidualAdapterManager.isApplicableModelId("qwen4-35b-a3b-gsq-rco-q3k"))
         assertFalse(ResidualAdapterManager.isApplicableLoadedModel("qwen4-35b-a3b-q2k", RuntimeBackend.NPU_HEXAGON, isMoe = false))
         assertTrue(ResidualAdapterManager.isApplicableLoadedModel("qwen4-35b-a3b-q2k", RuntimeBackend.NPU_HEXAGON, isMoe = true))

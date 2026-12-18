@@ -82,11 +82,11 @@ data class ModelFamilyGroup(
                 tierLabelResName = "model_tier_q3k_fast",
                 fallbackTierLabel = "Q3_K Fast",
             ),
-            "minicpm5-15b-a2.5b-q4km" to FamilyMeta(
+            "minicpm5-15b-a2.5b-q40" to FamilyMeta(
                 familyId = "minicpm5-15b-a2.5b",
                 familyTitle = "MiniCPM5-15B-A2.5B",
-                tierLabelResName = "model_tier_q4km_high",
-                fallbackTierLabel = "Q4_K_M High",
+                tierLabelResName = "model_tier_q40_high",
+                fallbackTierLabel = "Q4_0 High",
             ),
             // MiniCPM-V 4.7 35B-A3B (2 tiers)
             "q2k-full" to FamilyMeta(

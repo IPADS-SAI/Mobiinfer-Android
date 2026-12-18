@@ -388,7 +388,7 @@ data class ModelInfo(
             id == "qwen35-35b-a3b-q2k" ||
             id == "qwen35-35b-a3b-q3km" ||
             id == "minicpm5-15b-a2.5b-q3k-compact" ||
-            id == "minicpm5-15b-a2.5b-q4km" ||
+            id == "minicpm5-15b-a2.5b-q40" ||
             id == "sage-a1.5" ||
             id == "qwen3-30b-a3b" ||
             id == "minicpm-v-4_7"
@@ -652,9 +652,9 @@ data class ModelInfo(
                 defaultImageScaleFactor = 1.0f,
                 totalBytes = 24_873_673_131L
             ),
-            // MiniCPM5-15B-A2.5B (Q3_K Compact, NPU): text-only MoE with dense blk.0 and
-            // 27 compact Hexagon expert layers (layer_001.bin..layer_027.bin) + DSpark Q4_0
-            // draft (~7.2 GB total). Fits 8-16 GB RAM devices.
+            // MiniCPM5-15B-A2.5B (Q3_K Compact, NPU): text-only mobile-tuned MoE with Q4_K dense
+            // backbone and 27 imatrix Q3_K Compact Hexagon expert layers (layer_001.bin..layer_027.bin)
+            // + DSpark Q4_0 draft (~7.1 GB total). Fits 8-16 GB RAM devices.
             ModelInfo(
                 id = "minicpm5-15b-a2.5b-q3k-compact",
                 displayName = "MiniCPM5-15B-A2.5B (Q3_K Compact, NPU)",
@@ -666,30 +666,30 @@ data class ModelInfo(
                 draftFileName = "models/MiniCPM5-15B-A2.5B-DSpark-Q4_0.gguf",
                 draftSha256 = "523891b73f6c4bf4f740706044e6bd881c1c9c8c3e17e55ce022a0b340970a54",
                 draftOptionalForInference = true,
-                totalBytes = 7_242_760_037L,
+                totalBytes = 7_072_318_825L,
                 expertsDirectory = "experts-htp-tiled",
                 expertsLayerCount = 27,
-                expertsManifestSha256 = "af44e7b14a4e5211d42ebbb3b0ccf779efbf560a57b4f6ff28cdd880c2ebb2ac"
+                expertsManifestSha256 = "eb5663e3e414b495edfbe570f3fff7969f4da447d4ec62403a85a8e40e22e839"
             ),
-            // MiniCPM5-15B-A2.5B (Q4_K_M, NPU): text-only MoE with dense blk.0 and
-            // 27 Hexagon tiled expert layers (layer_001.bin..layer_027.bin) + DSpark Q4_0
-            // draft (~10.2 GB total). Runs full-resident on 12 GB+ NPU or elastic on 8 GB+;
+            // MiniCPM5-15B-A2.5B (Q4_0, NPU): text-only mobile-tuned MoE with Q4_K dense
+            // backbone and 27 imatrix Q4_0 Hexagon tiled expert layers (layer_001.bin..layer_027.bin)
+            // + DSpark Q4_0 draft (~8.9 GB total). Runs full-resident on 12 GB+ NPU or elastic on 8 GB+;
             // pairs with OpenBMB standard single-file GGUF on Vulkan GPU / CPU.
             ModelInfo(
-                id = "minicpm5-15b-a2.5b-q4km",
-                displayName = "MiniCPM5-15B-A2.5B (Q4_K_M, NPU)",
-                descriptionResName = "model_desc_minicpm5_q4km",
+                id = "minicpm5-15b-a2.5b-q40",
+                displayName = "MiniCPM5-15B-A2.5B (Q4_0, NPU)",
+                descriptionResName = "model_desc_minicpm5_q40",
                 ggufFileName = "models/minicpm5-les-hexagon.gguf",
-                quant = "Q4_K_M",
-                msRepo = "fengerhu1/MiniCPM5-15B-A2.5B-gguf-hexagon-q4km",
+                quant = "Q4_0",
+                msRepo = "fengerhu1/MiniCPM5-15B-A2.5B-gguf-hexagon-q40",
                 bundleManifestFile = "SHA256SUMS",
                 draftFileName = "models/MiniCPM5-15B-A2.5B-DSpark-Q4_0.gguf",
                 draftSha256 = "ffa0c3f52030a1ce8ade3624cef06e06b2139369204cfab62c690289e2309e57",
                 draftOptionalForInference = true,
-                totalBytes = 10_194_658_325L,
+                totalBytes = 8_877_180_247L,
                 expertsDirectory = "experts-htp-tiled",
                 expertsLayerCount = 27,
-                expertsManifestSha256 = "04dffe06a5067efab276eef18c79ae2925f372e9863a4a5c20bd8ea33e9933a8",
+                expertsManifestSha256 = "5073aaf8998ee7a9a44c11df236ce092807ae04ebee9e5f7b5b6261d7e213176",
                 standardVariant = StandardWeightVariant(
                     msRepo = "OpenBMB/MiniCPM5-15B-A2.5B-GGUF",
                     ggufFileName = "MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
