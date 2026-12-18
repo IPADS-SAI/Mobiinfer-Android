@@ -1908,7 +1908,7 @@ static int execute_op_moe_router(struct htp_ops_context * octx) {
             work_queue_run(octx->ctx->hvx_queue, htp_router_batch_job, &rctx, n_workers);
         }
 
-        const uint32_t   idx_dma_stride = (nrows == 1u) ? out_row_bytes : idx_row_stride;
+        const uint32_t   idx_dma_stride = idx_contig ? out_row_bytes : idx_row_stride;
         const dma_addr_t dst_idx_addr   = dst_idx->data + (size_t) r_base * idx_dma_stride;
         const dma_addr_t dst_w_addr     = dst_w->data   + (size_t) r_base * out_row_bytes;
         dma_queue_push(dma0, dma_make_data(dst_idx_addr, vtcm_idxs),

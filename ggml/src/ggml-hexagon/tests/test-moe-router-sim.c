@@ -874,16 +874,26 @@ int main(void) {
         free(ref_idx); free(ref_w); free(f_idx);
     }
 
-    // MiniCPM5 Sigmoid + Bias + Strided-View (ARGSORT->VIEW) + Norm + Scale parity across M=1, 6, 160
+    // MiniCPM5 Sigmoid + Bias + Strided-View (ARGSORT->VIEW) + Norm + Scale parity across E={160,100}, M={1,6,160}
     {
-        const uint32_t E = 160u, k = 16u;
-        const uint32_t M_cases[] = { 1u, 6u, 160u };
+        struct {
+            uint32_t E;
+            uint32_t M;
+        } em_cases[] = {
+            { 160u,   1u },
+            { 160u,   6u },
+            { 160u, 160u },
+            { 100u,   1u },
+            { 100u,   6u },
+        };
+        const uint32_t k = 16u;
         const uint32_t mode_flags[] = {
             HTP_ROUTER_FLAG_SIGMOID    | HTP_ROUTER_FLAG_BIAS | HTP_ROUTER_FLAG_NORM | HTP_ROUTER_FLAG_SCALE,
             HTP_ROUTER_FLAG_NO_SOFTMAX | HTP_ROUTER_FLAG_BIAS | HTP_ROUTER_FLAG_NORM | HTP_ROUTER_FLAG_SCALE,
         };
-        for (size_t mi = 0; mi < sizeof(M_cases) / sizeof(M_cases[0]); ++mi) {
-            const uint32_t M = M_cases[mi];
+        for (size_t mi = 0; mi < sizeof(em_cases) / sizeof(em_cases[0]); ++mi) {
+            const uint32_t E = em_cases[mi].E;
+            const uint32_t M = em_cases[mi].M;
             for (size_t fi = 0; fi < sizeof(mode_flags) / sizeof(mode_flags[0]); ++fi) {
                 const uint32_t rflags = mode_flags[fi];
                 const bool is_sigmoid = (rflags & HTP_ROUTER_FLAG_SIGMOID) != 0u;
@@ -958,6 +968,7 @@ int main(void) {
 
                 const int rc = op_top_k(&octx);
                 int idx_diff = 0;
+                int pad_diff = 0;
                 double max_abs = 0.0;
                 int nan_cnt = 0;
 
@@ -989,6 +1000,9 @@ int main(void) {
                         w_ref[t] = probs_ref[best_i];
                         sum_w += w_ref[t];
                     }
+                    for (uint32_t t = k; t < E; ++t) {
+                        if (f_idx[(size_t) r * E + t] != (int32_t) 0x7f7f7f7f) pad_diff++;
+                    }
                     if (sum_w < (double) cmin_std) sum_w = (double) cmin_std;
                     for (uint32_t t = 0; t < k; ++t) {
                         double wr = (w_ref[t] / sum_w) * (double) w_scale;
@@ -998,13 +1012,14 @@ int main(void) {
                         if (err > max_abs) max_abs = err;
                     }
                 }
-                if (rc != HTP_STATUS_OK || idx_diff > 0 || nan_cnt > 0 || max_abs > 1e-4) {
-                    printf("FAIL: minicpm5_%s_M%u rc=%d idx_diff=%d nan=%d max_abs=%.3e\n",
-                           is_sigmoid ? "sig_bias" : "nosm_bias", (unsigned) M, rc, idx_diff, nan_cnt, max_abs);
+                if (rc != HTP_STATUS_OK || idx_diff > 0 || pad_diff > 0 || nan_cnt > 0 || max_abs > 1e-4) {
+                    printf("FAIL: minicpm5_%s_E%u_M%u rc=%d idx_diff=%d pad_diff=%d nan=%d max_abs=%.3e\n",
+                           is_sigmoid ? "sig_bias" : "nosm_bias", (unsigned) E, (unsigned) M,
+                           rc, idx_diff, pad_diff, nan_cnt, max_abs);
                     failures++;
                 } else {
-                    printf("OK   minicpm5_%s_M%-3u  E=160 M=%-3u k=16 | idx_diff=0 nan=0 max_abs=%.2e\n",
-                           is_sigmoid ? "sig_bias" : "nosm_bias", (unsigned) M, (unsigned) M, max_abs);
+                    printf("OK   minicpm5_%s_E%-3u_M%-3u k=16 | idx_diff=0 pad_diff=0 nan=0 max_abs=%.2e\n",
+                           is_sigmoid ? "sig_bias" : "nosm_bias", (unsigned) E, (unsigned) M, max_abs);
                 }
                 free(src_in); free(bias); free(f_idx); free(f_w);
             }
