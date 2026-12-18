@@ -47,52 +47,117 @@ class ResidualAdapterManagerTest {
     }
 
     @Test
-    fun applicabilityMatchesOnlyQwen4HexagonMoeModels() {
-        val qwen4Models = ModelInfo.ALL_KNOWN_MODELS.filter { it.id.startsWith("qwen4-") }
-        assertTrue("Catalog must contain Qwen4 tiers", qwen4Models.size >= 4)
-        for (model in qwen4Models) {
+    fun applicabilityMatchesSupportedHexagonMoeFamiliesOnly() {
+        val supportedFamilies = listOf(
+            "qwen4-35b-a3b-q2k",
+            "qwen4-35b-a3b",
+            "qwen4-35b-a3b-q40",
+            "qwen4-35b-a3b-gsq-rco-q3k",
+            "qwen35-35b-a3b-q2k",
+            "qwen35-35b-a3b-q3km",
+            "qwen35-35b-a3b",
+            "minicpm5-15b-a2.5b-q3k-compact",
+            "minicpm5-15b-a2.5b-q40",
+            "minicpm-v-4_7",
+            "q2k-full",
+        )
+        for (id in supportedFamilies) {
+            val model = requireNotNull(ModelInfo.findModelFor(id, RuntimeBackend.NPU_HEXAGON)) { "missing model $id" }
             assertTrue(
-                "Qwen4 NPU MoE ${model.id} should be applicable",
+                "Supported NPU MoE $id should be applicable",
                 ResidualAdapterManager.isApplicableModel(model, RuntimeBackend.NPU_HEXAGON)
             )
             assertFalse(
-                "Qwen4 on Vulkan must not apply HTP residual adapter",
+                "$id on Vulkan must not apply HTP residual adapter",
                 ResidualAdapterManager.isApplicableModel(model, RuntimeBackend.GPU_VULKAN)
             )
             assertFalse(
-                "Qwen4 on CPU must not apply HTP residual adapter",
+                "$id on CPU must not apply HTP residual adapter",
                 ResidualAdapterManager.isApplicableModel(model, RuntimeBackend.CPU)
             )
         }
 
-        val gsqRco = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b-gsq-rco-q3k", RuntimeBackend.NPU_HEXAGON))
-        assertTrue(ResidualAdapterManager.isApplicableModel(gsqRco, RuntimeBackend.NPU_HEXAGON))
-        assertFalse(ResidualAdapterManager.isApplicableModel(gsqRco, RuntimeBackend.GPU_VULKAN))
-
-        val mc5Q3k = requireNotNull(ModelInfo.findModelFor("minicpm5-15b-a2.5b-q3k-compact", RuntimeBackend.NPU_HEXAGON))
-        val mc5Q40 = requireNotNull(ModelInfo.findModelFor("minicpm5-15b-a2.5b-q40", RuntimeBackend.NPU_HEXAGON))
-        assertFalse(ResidualAdapterManager.isApplicableModel(mc5Q3k, RuntimeBackend.NPU_HEXAGON))
-        assertFalse(ResidualAdapterManager.isApplicableModel(mc5Q40, RuntimeBackend.NPU_HEXAGON))
-
-        val nonQwen4Models = ModelInfo.ALL_KNOWN_MODELS.filterNot { it.id.startsWith("qwen4-") }
-        assertTrue(nonQwen4Models.isNotEmpty())
-        for (model in nonQwen4Models) {
+        val unsupported = ModelInfo.ALL_KNOWN_MODELS.filter { model ->
+            !ResidualAdapterManager.isApplicableModelId(model.id)
+        }
+        assertTrue("Catalog should still contain models without adapters", unsupported.isNotEmpty())
+        for (model in unsupported) {
             assertFalse(
-                "Non-Qwen4 model ${model.id} must NEVER receive Qwen4 residual adapter",
+                "Unsupported model ${model.id} must NEVER receive a residual adapter",
                 ResidualAdapterManager.isApplicableModel(model, RuntimeBackend.NPU_HEXAGON)
             )
+        }
+        val unsupportedIds = listOf("sage-a1.5", "qwen3-30b-a3b", "qwen3-vl-4b-instruct")
+        for (id in unsupportedIds) {
+            assertFalse("$id has no residual adapter", ResidualAdapterManager.isApplicableModelId(id))
         }
 
         assertFalse(ResidualAdapterManager.isApplicableModelId(null))
         assertFalse(ResidualAdapterManager.isApplicableModelId(""))
-        assertFalse(ResidualAdapterManager.isApplicableModelId("qwen35-35b-a3b-q2k"))
-        assertFalse(ResidualAdapterManager.isApplicableModelId("minicpm-v-4_7"))
-        assertFalse(ResidualAdapterManager.isApplicableModelId("minicpm5-15b-a2.5b-q3k-compact"))
-        assertFalse(ResidualAdapterManager.isApplicableModelId("minicpm5-15b-a2.5b-q40"))
         assertTrue(ResidualAdapterManager.isApplicableModelId("qwen4-35b-a3b-gsq-rco-q3k"))
+        assertTrue(ResidualAdapterManager.isApplicableModelId("qwen35-35b-a3b-q2k"))
+        assertTrue(ResidualAdapterManager.isApplicableModelId("qwen35-35b-a3b"))
+        assertTrue(ResidualAdapterManager.isApplicableModelId("minicpm-v-4_7"))
+        assertTrue(ResidualAdapterManager.isApplicableModelId("q2k-full"))
+        assertTrue(ResidualAdapterManager.isApplicableModelId("minicpm5-15b-a2.5b-q3k-compact"))
+        assertTrue(ResidualAdapterManager.isApplicableModelId("minicpm5-15b-a2.5b-q40"))
         assertFalse(ResidualAdapterManager.isApplicableLoadedModel("qwen4-35b-a3b-q2k", RuntimeBackend.NPU_HEXAGON, isMoe = false))
         assertTrue(ResidualAdapterManager.isApplicableLoadedModel("qwen4-35b-a3b-q2k", RuntimeBackend.NPU_HEXAGON, isMoe = true))
         assertTrue(ResidualAdapterManager.isApplicableLoadedModel("qwen4-35b-a3b-gsq-rco-q3k", RuntimeBackend.NPU_HEXAGON, isMoe = true))
+        assertTrue(ResidualAdapterManager.isApplicableLoadedModel("qwen35-35b-a3b-q2k", RuntimeBackend.NPU_HEXAGON, isMoe = true))
+        assertTrue(ResidualAdapterManager.isApplicableLoadedModel("minicpm5-15b-a2.5b-q40", RuntimeBackend.NPU_HEXAGON, isMoe = true))
+        assertTrue(ResidualAdapterManager.isApplicableLoadedModel("minicpm-v-4_7", RuntimeBackend.NPU_HEXAGON, isMoe = true))
+        assertFalse(ResidualAdapterManager.isApplicableLoadedModel("minicpm-v-4_7", RuntimeBackend.GPU_VULKAN, isMoe = true))
+        assertFalse(ResidualAdapterManager.isApplicableLoadedModel("minicpm-v-4_7", RuntimeBackend.NPU_HEXAGON, isMoe = false))
+    }
+
+    @Test
+    fun eachSupportedFamilyHasDistinctAdapterPathMetadataAndMirrors() {
+        val filesDir = tempFolder.newFolder("shared_files")
+        val cases = listOf(
+            Triple("qwen4-35b-a3b-q2k", ResidualAdapterManager.QWEN4, 1_297_912L),
+            Triple("minicpm5-15b-a2.5b-q3k-compact", ResidualAdapterManager.MINICPM5, 453_952L),
+            Triple("minicpm5-15b-a2.5b-q40", ResidualAdapterManager.MINICPM5, 453_952L),
+            Triple("minicpm-v-4_7", ResidualAdapterManager.MINICPM_V47, 605_232L),
+            Triple("q2k-full", ResidualAdapterManager.MINICPM_V47, 605_232L),
+            Triple("qwen35-35b-a3b-q2k", ResidualAdapterManager.QWEN35, 946_148L),
+            Triple("qwen35-35b-a3b-q3km", ResidualAdapterManager.QWEN35, 946_148L),
+            Triple("qwen35-35b-a3b", ResidualAdapterManager.QWEN35, 946_148L),
+        )
+        for ((modelId, expectedSpec, expectedSize) in cases) {
+            val spec = requireNotNull(ResidualAdapterManager.adapterForModelId(modelId))
+            assertEquals(expectedSpec, spec)
+            assertEquals(expectedSize, spec.expectedSizeBytes)
+            assertTrue(spec.expectedSha256.length == 64)
+            assertTrue(spec.modelscopeUrl.endsWith("/${spec.modelscopeRepo}/resolve/master/edit.safetensors"))
+            val dest = ResidualAdapterManager.adapterFile(filesDir, spec)
+            assertEquals(ResidualAdapterManager.ADAPTER_FILE_NAME, dest.name)
+            assertEquals(filesDir, dest.parentFile!!.parentFile!!.parentFile!!.parentFile)
+        }
+        assertEquals(4, ResidualAdapterManager.ALL_SPECS.map { it.relativeDir }.toSet().size)
+        assertEquals(1.5f, ResidualAdapterManager.MINICPM_V47.defaultScale, 0.0f)
+        assertEquals(1.0f, ResidualAdapterManager.MINICPM5.defaultScale, 0.0f)
+        assertEquals(1.0f, ResidualAdapterManager.QWEN35.defaultScale, 0.0f)
+
+        // New adapters are ModelScope-only; Qwen4 keeps HF + ModelScope failover.
+        for (preferGlobal in listOf(false, true)) {
+            val msOnly = ResidualAdapterManager.buildOrderedSources(preferGlobal, ResidualAdapterManager.MINICPM5)
+            assertEquals(1, msOnly.size)
+            assertEquals(ModelDownloadMirrors.LABEL_MODELSCOPE, msOnly[0].label)
+            assertEquals(ResidualAdapterManager.MINICPM5.modelscopeUrl, msOnly[0].url)
+            val qwen35Sources = ResidualAdapterManager.buildOrderedSources(preferGlobal, ResidualAdapterManager.QWEN35)
+            assertEquals(1, qwen35Sources.size)
+            assertEquals(ResidualAdapterManager.QWEN35.modelscopeUrl, qwen35Sources[0].url)
+            val mcV47Sources = ResidualAdapterManager.buildOrderedSources(preferGlobal, ResidualAdapterManager.MINICPM_V47)
+            assertEquals(1, mcV47Sources.size)
+            assertEquals(ResidualAdapterManager.MINICPM_V47.modelscopeUrl, mcV47Sources[0].url)
+        }
+        assertTrue(ResidualAdapterManager.adapterFile(filesDir, ResidualAdapterManager.QWEN4) !=
+            ResidualAdapterManager.adapterFile(filesDir, ResidualAdapterManager.MINICPM5))
+        assertTrue(ResidualAdapterManager.adapterFile(filesDir, ResidualAdapterManager.MINICPM5) !=
+            ResidualAdapterManager.adapterFile(filesDir, ResidualAdapterManager.MINICPM_V47))
+        assertTrue(ResidualAdapterManager.adapterFile(filesDir, ResidualAdapterManager.MINICPM_V47) !=
+            ResidualAdapterManager.adapterFile(filesDir, ResidualAdapterManager.QWEN35))
     }
 
     @Test
@@ -144,6 +209,35 @@ class ResidualAdapterManagerTest {
             )
             assertEquals(first, second)
             assertEquals(1, hits.get())
+        }
+    }
+
+    @Test
+    fun downloadWritesToPerFamilyDestinationWithoutTouchingOtherAdapters() = runBlocking {
+        val payload = ByteArray(1536) { i -> ((i * 13 + 5) and 0xFF).toByte() }
+        val expectedSha = sha256Hex(payload)
+        withLoopbackServer { server ->
+            server.createContext("/edit.safetensors") { ex ->
+                ex.sendResponseHeaders(200, payload.size.toLong())
+                ex.responseBody.use { it.write(payload) }
+            }
+            val url = "http://127.0.0.1:${server.address.port}/edit.safetensors"
+            val filesDir = tempFolder.newFolder("per_family_files")
+            val dest = ResidualAdapterManager.adapterFile(filesDir, ResidualAdapterManager.MINICPM5)
+            val result = ResidualAdapterManager.ensureDownloaded(
+                filesDir = filesDir,
+                sources = listOf(RemoteMirrorSource("Test", url)),
+                expectedSizeBytes = payload.size.toLong(),
+                maxDownloadBytes = 8192L,
+                expectedSha256 = expectedSha,
+                allowLoopbackHttpForTest = true,
+                destFile = dest,
+            )
+            assertEquals(dest, result)
+            assertArrayEquals(payload, result.readBytes())
+            assertFalse(ResidualAdapterManager.adapterFile(filesDir, ResidualAdapterManager.QWEN4).exists())
+            assertFalse(ResidualAdapterManager.adapterFile(filesDir, ResidualAdapterManager.QWEN35).exists())
+            assertNull(ResidualAdapterManager.verifiedPathOrNull(filesDir))
         }
     }
 

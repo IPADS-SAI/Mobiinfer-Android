@@ -2271,9 +2271,9 @@ class LlamaEngine private constructor(
         setSamplingTemperature(context, temp)
 
     /**
-     * Applies or disables the optional Qwen4 residual projection adapter live on
-     * [llamaDispatcher] with zero model reload. Never applies Qwen4's adapter to
-     * non-Qwen4 or non-Hexagon-NPU models.
+     * Applies or disables the optional residual projection adapter for the loaded
+     * model live on [llamaDispatcher] with zero model reload. Never applies an
+     * adapter to an unsupported or non-Hexagon-NPU model.
      */
     suspend fun applyResidualAdapterLive(enabled: Boolean, verifiedPath: String?): Boolean =
         withContext(llamaDispatcher) {
@@ -2288,10 +2288,12 @@ class LlamaEngine private constructor(
                 ) {
                     return@withContext true
                 }
+                val defaultScale = ResidualAdapterManager.adapterForModelId(currentId)?.defaultScale
+                    ?: ResidualAdapterManager.DEFAULT_SCALE
                 if (enabled) {
                     val path = verifiedPath?.takeIf { it.isNotEmpty() } ?: return@withContext false
-                    val rc = setResidualProjectionNative(path, ResidualAdapterManager.DEFAULT_SCALE)
-                    Log.i(TAG, "residual_adapter live enable (model=$currentId, rc=$rc)")
+                    val rc = setResidualProjectionNative(path, defaultScale)
+                    Log.i(TAG, "residual_adapter live enable (model=$currentId, scale=$defaultScale, rc=$rc)")
                     return@withContext rc == 0
                 } else {
                     val rc = setResidualProjectionNative("", ResidualAdapterManager.DISABLED_SCALE)
@@ -2307,15 +2309,17 @@ class LlamaEngine private constructor(
 
     private fun syncResidualProjectionForModelLocked(modelInfo: ModelInfo) {
         if (!nativeLoaded || _nativeCallTimedOut) return
-        val applicable = ResidualAdapterManager.isApplicableModel(modelInfo, getActiveBackend())
+        val spec = ResidualAdapterManager.adapterForModelId(modelInfo.id)
+        val applicable = spec != null &&
+            ResidualAdapterManager.isApplicableModel(modelInfo, getActiveBackend())
         if (!applicable || !isResidualAdapterEnabled(context)) {
             setResidualProjectionNative("", ResidualAdapterManager.DISABLED_SCALE)
             return
         }
-        val verifiedPath = ResidualAdapterManager.verifiedPathOrNull(context.filesDir)
+        val verifiedPath = ResidualAdapterManager.verifiedPathOrNull(context.filesDir, spec!!)
         if (verifiedPath != null) {
-            val rc = setResidualProjectionNative(verifiedPath, ResidualAdapterManager.DEFAULT_SCALE)
-            Log.i(TAG, "residual_adapter armed for ${modelInfo.id} (rc=$rc)")
+            val rc = setResidualProjectionNative(verifiedPath, spec.defaultScale)
+            Log.i(TAG, "residual_adapter armed for ${modelInfo.id} (scale=${spec.defaultScale}, rc=$rc)")
         } else {
             Log.w(TAG, "residual_adapter enabled in prefs but verified file missing; loading stock ${modelInfo.id}")
             setResidualProjectionNative("", ResidualAdapterManager.DISABLED_SCALE)

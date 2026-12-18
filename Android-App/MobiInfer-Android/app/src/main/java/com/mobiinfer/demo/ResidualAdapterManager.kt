@@ -20,31 +20,36 @@ import java.util.TimeZone
 import kotlin.coroutines.EmptyCoroutineContext
 
 /**
- * Manages the optional 1.3 MB Qwen4 runtime residual projection adapter
- * (`edit.safetensors`):
- * - Shared across all Qwen4 NPU MoE tiers (`q2k`, `q3k-compact`, `q4_0`, `q4_k`)
- *   under `<filesDir>/models/shared/qwen4-residual-adapter/edit.safetensors`.
- * - Downloaded on demand ONLY when the user opts in via the Settings switch.
- * - Mirror ordering respects domestic vs overseas locale/timezone preference
- *   with automatic failover between ModelScope and HuggingFace.
- * - Verified by exact byte length (`1,297,912` B) and streaming `SHA-256`
- *   into a unique `.tmp` file before atomic rename (`minSdk 24` compatible).
+ * Manages optional lightweight runtime residual projection adapters
+ * (`edit.safetensors`) for supported Hexagon NPU MoE model families:
+ * - Qwen4-35B-A3B (`qwen4-*`, shared across q2k / q3k-compact / q4_0 / q4_k)
+ * - Qwen3.5-35B-A3B (`qwen35-35b-a3b*`)
+ * - MiniCPM5-15B-A2.5B (`minicpm5-15b-a2.5b-*`)
+ * - MiniCPM-V-4.7-35B-A3B (`minicpm-v-4_7`, `q2k-full`)
+ *
+ * Each adapter lives under its own `<filesDir>/models/shared/<key>-residual-adapter/edit.safetensors`,
+ * is downloaded on demand ONLY when the user opts in via the Settings switch, and is verified by
+ * exact byte length plus streaming SHA-256 before atomic rename. Mirror ordering respects
+ * domestic vs overseas locale/timezone preference with automatic failover.
  */
 object ResidualAdapterManager {
 
-    const val SHARED_RELATIVE_DIR = "models/shared/qwen4-residual-adapter"
+    data class AdapterSpec(
+        val key: String,
+        val displayName: String,
+        val relativeDir: String,
+        val expectedSizeBytes: Long,
+        val expectedSha256: String,
+        val modelscopeRepo: String,
+        val huggingFaceUrl: String? = null,
+        val defaultScale: Float = 1.0f,
+    ) {
+        val modelscopeUrl: String
+            get() = "https://modelscope.cn/models/$modelscopeRepo/resolve/master/edit.safetensors"
+    }
+
     const val ADAPTER_FILE_NAME = "edit.safetensors"
-
-    const val EXPECTED_SIZE_BYTES = 1_297_912L
     const val MAX_DOWNLOAD_BYTES = 2L * 1024L * 1024L
-    const val EXPECTED_SHA256 = "e21d8173df3f732ae308ce8fbcee6bdf97f51701817b956d5c45ad21a009ce91"
-
-    const val MODELSCOPE_URL =
-        "https://modelscope.cn/models/fengerhu1/Qwen4-35B-A3B-residual-adapter/resolve/master/edit.safetensors"
-    const val HUGGINGFACE_URL =
-        "https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored/resolve/main/edit.safetensors"
-
-    const val DEFAULT_SCALE = 1.0f
     const val DISABLED_SCALE = 0.0f
 
     private const val CONNECT_TIMEOUT_MS = 10_000
@@ -53,17 +58,84 @@ object ResidualAdapterManager {
     private const val IO_BUFFER_BYTES = 16 * 1024
     private const val USER_AGENT = "MobiInfer-Android"
 
+    // Legacy Qwen4 constants retained for existing call sites and downloaded cache.
+    const val SHARED_RELATIVE_DIR = "models/shared/qwen4-residual-adapter"
+    const val EXPECTED_SIZE_BYTES = 1_297_912L
+    const val EXPECTED_SHA256 = "e21d8173df3f732ae308ce8fbcee6bdf97f51701817b956d5c45ad21a009ce91"
+    const val MODELSCOPE_URL =
+        "https://modelscope.cn/models/fengerhu1/Qwen4-35B-A3B-residual-adapter/resolve/master/edit.safetensors"
+    const val HUGGINGFACE_URL =
+        "https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored/resolve/main/edit.safetensors"
+    const val DEFAULT_SCALE = 1.0f
+
+    val QWEN4 = AdapterSpec(
+        key = "qwen4",
+        displayName = "Qwen4-35B-A3B",
+        relativeDir = SHARED_RELATIVE_DIR,
+        expectedSizeBytes = EXPECTED_SIZE_BYTES,
+        expectedSha256 = EXPECTED_SHA256,
+        modelscopeRepo = "fengerhu1/Qwen4-35B-A3B-residual-adapter",
+        huggingFaceUrl = HUGGINGFACE_URL,
+        defaultScale = DEFAULT_SCALE,
+    )
+
+    val MINICPM5 = AdapterSpec(
+        key = "minicpm5",
+        displayName = "MiniCPM5-15B-A2.5B",
+        relativeDir = "models/shared/minicpm5-residual-adapter",
+        expectedSizeBytes = 453_952L,
+        expectedSha256 = "9c9e343af044737fd521924010a5bab314bef6942c62bff2603fb539e42a83dd",
+        modelscopeRepo = "fengerhu1/MiniCPM5-15B-A2.5B-residual-adapter",
+        huggingFaceUrl = null,
+        defaultScale = 1.0f,
+    )
+
+    val MINICPM_V47 = AdapterSpec(
+        key = "minicpm-v-4_7",
+        displayName = "MiniCPM-V-4.7-35B-A3B",
+        relativeDir = "models/shared/minicpm-v-4_7-residual-adapter",
+        expectedSizeBytes = 605_232L,
+        expectedSha256 = "466fb0efe496eb3ba1249629eca6576f9843f9363be6ee0abbdc31abead1f742",
+        modelscopeRepo = "fengerhu1/MiniCPM-V-4.7-35B-A3B-residual-adapter",
+        huggingFaceUrl = null,
+        defaultScale = 1.5f,
+    )
+
+    val QWEN35 = AdapterSpec(
+        key = "qwen35",
+        displayName = "Qwen3.5-35B-A3B",
+        relativeDir = "models/shared/qwen35-residual-adapter",
+        expectedSizeBytes = 946_148L,
+        expectedSha256 = "752e2c612509e80e9118dc1ea8372a2e07e5ad69f69261021755df04d102f4b1",
+        modelscopeRepo = "fengerhu1/Qwen3.5-35B-A3B-residual-adapter",
+        huggingFaceUrl = null,
+        defaultScale = 1.0f,
+    )
+
+    val ALL_SPECS = listOf(QWEN4, MINICPM5, MINICPM_V47, QWEN35)
+
     /**
-     * Returns `true` ONLY for Qwen4 model IDs (`qwen4-*`).
-     * Never matches MiniCPM, Qwen3.5, Qwen3-VL, Gemma, or image models.
+     * Resolves the adapter configured for a model ID, or null when the family
+     * has no residual adapter (e.g. Sage-A1.5, Qwen3-30B, Qwen3-VL, image models).
      */
-    fun isApplicableModelId(modelId: String?): Boolean {
-        if (modelId.isNullOrBlank()) return false
-        return modelId.startsWith("qwen4-", ignoreCase = false)
+    fun adapterForModelId(modelId: String?): AdapterSpec? {
+        if (modelId.isNullOrBlank()) return null
+        return when {
+            modelId.startsWith("qwen4-", ignoreCase = false) -> QWEN4
+            modelId.startsWith("minicpm5-15b-a2.5b-", ignoreCase = false) -> MINICPM5
+            modelId == "minicpm-v-4_7" || modelId == "q2k-full" -> MINICPM_V47
+            modelId.startsWith("qwen35-35b-a3b", ignoreCase = false) -> QWEN35
+            else -> null
+        }
     }
 
     /**
-     * Returns `true` ONLY for Qwen4 Hexagon NPU MoE models.
+     * Returns `true` only for model IDs that have a configured residual adapter.
+     */
+    fun isApplicableModelId(modelId: String?): Boolean = adapterForModelId(modelId) != null
+
+    /**
+     * Returns `true` only for supported Hexagon NPU MoE models.
      */
     fun isApplicableModel(model: ModelInfo?, backend: RuntimeBackend? = null): Boolean {
         if (model == null) return false
@@ -73,7 +145,7 @@ object ResidualAdapterManager {
     }
 
     /**
-     * Returns `true` ONLY when [modelId] is a Qwen4 model running on Hexagon NPU
+     * Returns `true` only when [modelId] is supported and running as a MoE model on Hexagon NPU
      * (or when [backend] is omitted for ID-only checks).
      */
     fun isApplicableLoadedModel(modelId: String?, backend: RuntimeBackend?, isMoe: Boolean): Boolean {
@@ -83,25 +155,27 @@ object ResidualAdapterManager {
     }
 
     /** Shared adapter path under the app's private files directory. */
-    fun adapterFile(filesDir: File): File =
-        File(File(filesDir, SHARED_RELATIVE_DIR), ADAPTER_FILE_NAME)
+    fun adapterFile(filesDir: File, spec: AdapterSpec = QWEN4): File =
+        File(File(filesDir, spec.relativeDir), ADAPTER_FILE_NAME)
 
     /**
-     * Builds ordered, validated HTTPS mirror candidates:
-     * - [preferGlobal] == `true`: HuggingFace first, ModelScope fallback
-     * - [preferGlobal] == `false`: ModelScope first, HuggingFace fallback
+     * Builds ordered, validated HTTPS mirror candidates for [spec]:
+     * - [preferGlobal] == `true`: HuggingFace first (if present), ModelScope fallback
+     * - [preferGlobal] == `false`: ModelScope first, HuggingFace fallback (if present)
      */
-    fun buildOrderedSources(preferGlobal: Boolean): List<RemoteMirrorSource> {
-        val raw = if (preferGlobal) {
-            listOf(
-                RemoteMirrorSource(ModelDownloadMirrors.LABEL_HUGGINGFACE, HUGGINGFACE_URL),
-                RemoteMirrorSource(ModelDownloadMirrors.LABEL_MODELSCOPE, MODELSCOPE_URL),
-            )
+    fun buildOrderedSources(
+        preferGlobal: Boolean,
+        spec: AdapterSpec = QWEN4,
+    ): List<RemoteMirrorSource> {
+        val raw = mutableListOf<RemoteMirrorSource>()
+        val ms = RemoteMirrorSource(ModelDownloadMirrors.LABEL_MODELSCOPE, spec.modelscopeUrl)
+        val hf = spec.huggingFaceUrl?.let { RemoteMirrorSource(ModelDownloadMirrors.LABEL_HUGGINGFACE, it) }
+        if (preferGlobal) {
+            if (hf != null) raw.add(hf)
+            raw.add(ms)
         } else {
-            listOf(
-                RemoteMirrorSource(ModelDownloadMirrors.LABEL_MODELSCOPE, MODELSCOPE_URL),
-                RemoteMirrorSource(ModelDownloadMirrors.LABEL_HUGGINGFACE, HUGGINGFACE_URL),
-            )
+            raw.add(ms)
+            if (hf != null) raw.add(hf)
         }
         val seen = LinkedHashSet<String>()
         return raw.filter { ApkMirrorSelector.isSafeHttpsUrl(it.url) && seen.add(it.url) }
@@ -136,25 +210,28 @@ object ResidualAdapterManager {
      * Returns the absolute path of the shared adapter file if and only if it is
      * already present and passes exact size + SHA-256 verification.
      */
-    fun verifiedPathOrNull(filesDir: File): String? {
-        val file = adapterFile(filesDir)
-        return if (isVerifiedOnDisk(file)) file.absolutePath else null
+    fun verifiedPathOrNull(filesDir: File, spec: AdapterSpec = QWEN4): String? {
+        val file = adapterFile(filesDir, spec)
+        return if (isVerifiedOnDisk(file, spec.expectedSizeBytes, spec.expectedSha256)) file.absolutePath else null
     }
 
     /**
-     * Ensures the shared Qwen4 residual adapter is downloaded and verified on
+     * Ensures the residual adapter for [modelId] is downloaded and verified on
      * disk, returning its [File]. Runs strictly on [Dispatchers.IO].
      */
-    suspend fun ensureDownloaded(context: Context): File =
-        ensureDownloaded(
+    suspend fun ensureDownloaded(context: Context, modelId: String? = null): File {
+        val spec = adapterForModelId(modelId)
+            ?: throw IOException("Residual adapter is not configured for model: ${modelId ?: "<none>"}")
+        return ensureDownloaded(
             filesDir = context.filesDir,
-            sources = buildOrderedSources(shouldPreferGlobal(context)),
+            sources = buildOrderedSources(shouldPreferGlobal(context), spec),
+            expectedSizeBytes = spec.expectedSizeBytes,
+            maxDownloadBytes = MAX_DOWNLOAD_BYTES,
+            expectedSha256 = spec.expectedSha256,
+            destFile = adapterFile(context.filesDir, spec),
         )
+    }
 
-    /**
-     * Testable download entry point supporting custom mirrors, expected
-     * size/SHA-256, and loopback HTTP test servers.
-     */
     internal suspend fun ensureDownloaded(
         filesDir: File,
         sources: List<RemoteMirrorSource>,
@@ -162,8 +239,9 @@ object ResidualAdapterManager {
         maxDownloadBytes: Long = MAX_DOWNLOAD_BYTES,
         expectedSha256: String = EXPECTED_SHA256,
         allowLoopbackHttpForTest: Boolean = false,
+        destFile: File = adapterFile(filesDir),
     ): File = withContext(Dispatchers.IO) {
-        val dest = adapterFile(filesDir)
+        val dest = destFile
         if (isVerifiedOnDisk(dest, expectedSizeBytes, expectedSha256)) {
             return@withContext dest
         }
