@@ -1,13 +1,16 @@
 package com.mobiinfer.demo
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.util.Log
 import java.io.File
 import java.io.FileInputStream
+import java.io.IOException
 import java.security.MessageDigest
 import java.util.Collections
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * On-disk model storage layout, shared accessory reference counting,
@@ -17,6 +20,38 @@ import java.util.concurrent.ConcurrentHashMap
 object ModelStorage {
     private const val TAG = "ModelStorage"
     const val MODEL_SUBDIR = "models"
+    private const val DIGEST_CACHE_PREFS_NAME = "mobiinfer_sha256_cache"
+    private const val DIGEST_BUFFER_BYTES = 256 * 1024
+    private val SHA256_HEX_REGEX = Regex("^[0-9a-f]{64}$")
+
+    internal interface DigestCachePersistence {
+        fun loadAll(): Map<String, String>
+        fun put(key: String, value: String)
+        fun removeKeys(keys: Collection<String>)
+    }
+
+    private class SharedPrefsDigestCachePersistence(
+        private val prefs: SharedPreferences
+    ) : DigestCachePersistence {
+        override fun loadAll(): Map<String, String> {
+            val out = HashMap<String, String>()
+            for ((k, v) in prefs.all) {
+                if (v is String) out[k] = v
+            }
+            return out
+        }
+
+        override fun put(key: String, value: String) {
+            prefs.edit().putString(key, value).apply()
+        }
+
+        override fun removeKeys(keys: Collection<String>) {
+            if (keys.isEmpty()) return
+            val editor = prefs.edit()
+            for (k in keys) editor.remove(k)
+            editor.apply()
+        }
+    }
 
     // Shared accessory file names an in-process download is currently writing.
     // Deletion checks this so it never unlinks a file mid-transfer.
@@ -28,6 +63,10 @@ object ModelStorage {
     // races (concurrent delete/download) never crash the caller.
     private val fileSha256Cache = ConcurrentHashMap<String, Pair<String, String>>()
     private val fileSha256Locks = ConcurrentHashMap<String, Any>()
+    private val digestCacheInitLock = Any()
+    @Volatile
+    private var digestCacheStore: DigestCachePersistence? = null
+    internal val sha256ComputeCount = AtomicInteger(0)
     // In-memory cache of whether a model directory currently has local files on disk,
     // updated by off-main scans/deletes so Main-thread getSelectedModel() never does disk I/O.
     private val localFilesPresenceCache = ConcurrentHashMap<String, Boolean>()
@@ -504,13 +543,15 @@ object ModelStorage {
         dirName: String,
         activeBackend: RuntimeBackend? = null,
         isDownloadActive: Boolean = isAnyDownloadActive()
-    ): Long =
-        deleteOrphanedModelDir(
+    ): Long {
+        ensureDigestCacheLoaded(context)
+        return deleteOrphanedModelDir(
             modelsRoot = File(modelDir(context)),
             dirName = dirName,
             knownDirNames = ModelInfo.knownStorageDirNames(activeBackend),
             isDownloadActive = isDownloadActive
         )
+    }
 
     internal fun deleteOrphanedModelDir(
         modelsRoot: File,
@@ -541,6 +582,7 @@ object ModelStorage {
         }
         if (targetCanonical != rootPrefix + dirName) return -1L
         val reclaimed = deleteDirectoryTreeSafe(target, targetCanonical, targetCanonical + File.separator, depth = 0)
+        invalidateDigestCacheUnder(target)
         if (!target.exists()) {
             localFilesPresenceCache[dirName] = false
         } else {
@@ -560,12 +602,14 @@ object ModelStorage {
         context: Context,
         activeBackend: RuntimeBackend? = null,
         isDownloadActiveProvider: () -> Boolean = ::isAnyDownloadActive
-    ): Pair<Int, Long> =
-        deleteAllOrphanedModelDirs(
+    ): Pair<Int, Long> {
+        ensureDigestCacheLoaded(context)
+        return deleteAllOrphanedModelDirs(
             modelsRoot = File(modelDir(context)),
             knownDirNames = ModelInfo.knownStorageDirNames(activeBackend),
             isDownloadActiveProvider = isDownloadActiveProvider
         )
+    }
 
     internal fun deleteAllOrphanedModelDirs(
         modelsRoot: File,
@@ -741,7 +785,7 @@ object ModelStorage {
     internal fun computeDigest(file: File, algorithm: String): String {
         val md = MessageDigest.getInstance(algorithm)
         FileInputStream(file).use { input ->
-            val buffer = ByteArray(64 * 1024)
+            val buffer = ByteArray(DIGEST_BUFFER_BYTES)
             while (true) {
                 val read = input.read(buffer)
                 if (read <= 0) break
@@ -753,42 +797,207 @@ object ModelStorage {
 
     internal fun computeMd5(file: File): String = computeDigest(file, "MD5")
 
-    private fun cachedSha256(file: File): String? {
-        val key = file.absolutePath
+    private fun digestCacheKey(file: File): String =
+        try {
+            file.canonicalPath
+        } catch (_: Throwable) {
+            file.absolutePath
+        }
+
+    internal fun encodeDigestCacheEntry(length: Long, lastModified: Long, digestHex: String): String? {
+        val normalized = digestHex.lowercase(Locale.ROOT)
+        if (length < 0L || !SHA256_HEX_REGEX.matches(normalized)) return null
+        return "$length:$lastModified:$normalized"
+    }
+
+    internal fun parseDigestCacheEntry(raw: String?): Pair<String, String>? {
+        if (raw.isNullOrEmpty()) return null
+        val firstColon = raw.indexOf(':')
+        if (firstColon <= 0) return null
+        val secondColon = raw.indexOf(':', firstColon + 1)
+        if (secondColon <= firstColon + 1 || secondColon >= raw.length - 1) return null
+        val len = raw.substring(0, firstColon).toLongOrNull() ?: return null
+        val mtime = raw.substring(firstColon + 1, secondColon).toLongOrNull() ?: return null
+        val digest = raw.substring(secondColon + 1).lowercase(Locale.ROOT)
+        if (len < 0L || !SHA256_HEX_REGEX.matches(digest)) return null
+        return "$len:$mtime" to digest
+    }
+
+    /**
+     * Loads the persisted `(length:lastModified -> sha256)` cache into memory
+     * once per process so subsequent Settings refreshes do zero disk reads.
+     */
+    fun ensureDigestCacheLoaded(context: Context) {
+        if (digestCacheStore != null) return
+        val appContext = context.applicationContext ?: context
+        val prefs = appContext.getSharedPreferences(DIGEST_CACHE_PREFS_NAME, Context.MODE_PRIVATE)
+        attachDigestCacheStore(SharedPrefsDigestCachePersistence(prefs))
+    }
+
+    internal fun attachDigestCacheStore(prefs: SharedPreferences, replaceExisting: Boolean = false) {
+        attachDigestCacheStore(SharedPrefsDigestCachePersistence(prefs), replaceExisting = replaceExisting)
+    }
+
+    internal fun attachDigestCacheStore(store: DigestCachePersistence, replaceExisting: Boolean = false) {
+        synchronized(digestCacheInitLock) {
+            if (digestCacheStore != null && !replaceExisting) return
+            val entries = try {
+                store.loadAll()
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to load persisted SHA-256 cache: ${e.message}")
+                emptyMap()
+            }
+            for ((key, raw) in entries) {
+                val parsed = parseDigestCacheEntry(raw) ?: continue
+                fileSha256Cache.putIfAbsent(key, parsed)
+            }
+            // Publish the volatile store reference LAST so lock-free fast-path
+            // readers observe every pre-loaded cache entry via happens-before.
+            digestCacheStore = store
+        }
+    }
+
+    internal fun resetDigestCacheForTest() {
+        synchronized(digestCacheInitLock) {
+            digestCacheStore = null
+            fileSha256Cache.clear()
+            fileSha256Locks.clear()
+            sha256ComputeCount.set(0)
+        }
+    }
+
+    /** Seeds both in-memory and persistent caches immediately after download verification. */
+    fun recordVerifiedSha256(context: Context, file: File, digestHex: String) {
+        ensureDigestCacheLoaded(context)
+        recordVerifiedSha256Internal(file, digestHex)
+    }
+
+    internal fun recordVerifiedSha256Internal(file: File, digestHex: String) {
+        val normalized = digestHex.lowercase(Locale.ROOT)
+        if (!SHA256_HEX_REGEX.matches(normalized)) return
+        val key = digestCacheKey(file)
+        val lock = fileSha256Locks.computeIfAbsent(key) { Any() }
+        synchronized(lock) {
+            if (!file.isFile || !file.canRead()) return
+            val len = file.length()
+            val mtime = file.lastModified()
+            val encoded = encodeDigestCacheEntry(len, mtime, normalized) ?: return
+            fileSha256Cache[key] = "$len:$mtime" to normalized
+            try {
+                digestCacheStore?.put(key, encoded)
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to persist verified SHA-256 for ${file.name}: ${e.message}")
+            }
+        }
+    }
+
+    /** Removes in-memory and persisted SHA-256 entries for [dir] and all files beneath it. */
+    fun invalidateDigestCacheUnder(context: Context, dir: File) {
+        ensureDigestCacheLoaded(context)
+        invalidateDigestCacheUnder(dir)
+    }
+
+    internal fun invalidateDigestCacheUnder(dir: File) {
+        val base = digestCacheKey(dir)
+        val prefix = if (base.endsWith(File.separator)) base else base + File.separator
+        val toRemove = LinkedHashSet<String>()
+        for (key in fileSha256Cache.keys) {
+            if (key == base || key.startsWith(prefix)) {
+                toRemove.add(key)
+            }
+        }
+        val store = digestCacheStore
+        if (store != null) {
+            val persistedKeys = try {
+                store.loadAll().keys
+            } catch (_: Exception) {
+                emptySet()
+            }
+            for (key in persistedKeys) {
+                if (key == base || key.startsWith(prefix)) {
+                    toRemove.add(key)
+                }
+            }
+        }
+        for (key in toRemove) {
+            val lock = fileSha256Locks.computeIfAbsent(key) { Any() }
+            synchronized(lock) {
+                fileSha256Cache.remove(key)
+            }
+        }
+        if (toRemove.isNotEmpty()) {
+            try {
+                store?.removeKeys(toRemove)
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to prune persisted SHA-256 entries under $base: ${e.message}")
+            }
+        }
+    }
+
+    internal fun cachedSha256(file: File): String? {
+        val key = digestCacheKey(file)
         val lock = fileSha256Locks.computeIfAbsent(key) { Any() }
         synchronized(lock) {
             if (!file.isFile || !file.canRead()) return null
-            val fingerprint = "${file.length()}:${file.lastModified()}"
+            val len = file.length()
+            val mtime = file.lastModified()
+            val fingerprint = "$len:$mtime"
             val cached = fileSha256Cache[key]
             if (cached != null && cached.first == fingerprint) {
                 return cached.second
             }
-            val digest = runCatching { computeDigest(file, "SHA-256") }.getOrNull()
-                ?: return null
+            sha256ComputeCount.incrementAndGet()
+            val digest = try {
+                computeDigest(file, "SHA-256")
+            } catch (e: IOException) {
+                Log.w(TAG, "Failed to hash ${file.name}: ${e.message}")
+                return null
+            } catch (e: SecurityException) {
+                Log.w(TAG, "Permission error hashing ${file.name}: ${e.message}")
+                return null
+            }
             fileSha256Cache[key] = fingerprint to digest
+            encodeDigestCacheEntry(len, mtime, digest)?.let { encoded ->
+                try {
+                    digestCacheStore?.put(key, encoded)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to persist SHA-256 for ${file.name}: ${e.message}")
+                }
+            }
             return digest
         }
     }
 
     fun hasExpertsManifestUpdate(context: Context, model: ModelInfo): Boolean {
+        ensureDigestCacheLoaded(context)
+        if (!modelsExist(context, model)) return false
+        return hasExpertsManifestUpdateInDir(File(modelDirFor(context, model)), model)
+    }
+
+    internal fun hasExpertsManifestUpdateInDir(modelRootDir: File, model: ModelInfo): Boolean {
         val expected = model.expertsManifestSha256 ?: return false
         val expertsDir = model.expertsDirectory ?: return false
-        if (!modelsExist(context, model)) return false
-        val manifest = File(File(modelDirFor(context, model), expertsDir), "manifest.json")
+        val manifest = File(File(modelRootDir, expertsDir), "manifest.json")
         val digest = cachedSha256(manifest) ?: return false
         return !digest.equals(expected, ignoreCase = true)
     }
 
     fun hasDraftUpdate(context: Context, model: ModelInfo): Boolean {
+        ensureDigestCacheLoaded(context)
+        if (!modelsExist(context, model)) return false
+        return hasDraftUpdateInDir(File(modelDirFor(context, model)), model)
+    }
+
+    internal fun hasDraftUpdateInDir(modelRootDir: File, model: ModelInfo): Boolean {
         val expected = model.draftSha256 ?: return false
         val draftName = model.draftFileName ?: return false
-        if (!modelsExist(context, model)) return false
-        val draft = File(modelDirFor(context, model), draftName)
+        val draft = File(modelRootDir, draftName)
         val digest = cachedSha256(draft) ?: return model.draftOptionalForInference
         return !digest.equals(expected, ignoreCase = true)
     }
 
     fun hasMmprojUpdate(context: Context, model: ModelInfo): Boolean {
+        ensureDigestCacheLoaded(context)
         if (!modelsExist(context, model)) return false
         return hasMmprojUpdateInDir(File(modelDirFor(context, model)), model)
     }
@@ -801,10 +1010,12 @@ object ModelStorage {
         return !digest.equals(expected, ignoreCase = true)
     }
 
-    fun hasBundleUpdate(context: Context, model: ModelInfo): Boolean =
-        hasExpertsManifestUpdate(context, model) ||
+    fun hasBundleUpdate(context: Context, model: ModelInfo): Boolean {
+        ensureDigestCacheLoaded(context)
+        return hasExpertsManifestUpdate(context, model) ||
             hasDraftUpdate(context, model) ||
             hasMmprojUpdate(context, model)
+    }
 
     internal fun missingExpertFile(context: Context, model: ModelInfo): File? =
         missingExpertFile(File(modelDirFor(context, model)), model)

@@ -42,6 +42,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -2160,13 +2161,14 @@ class ModelManagerActivity : AppCompatActivity() {
         val loadedId = LlamaEngine.loadedModelId
         refreshStatesJob?.cancel()
         refreshStatesJob = lifecycleScope.launch {
-            data class RefreshResult(
+            // Phase 1: fast stat-only scan (< 5 ms, ZERO SHA-256 hashing) so the
+            // list renders Downloaded / Not Downloaded states instantaneously.
+            data class FastRefreshResult(
                 val models: List<ModelInfo>,
                 val selectedId: String,
                 val states: Map<String, ModelRowUi>,
-                val orphans: List<ModelStorage.OrphanedModelDir>
             )
-            val result = withContext(Dispatchers.IO) {
+            val fast = withContext(Dispatchers.IO) {
                 val resolvedModels = if (!probed) {
                     emptyList()
                 } else {
@@ -2177,7 +2179,7 @@ class ModelManagerActivity : AppCompatActivity() {
                         }
                     ).filter { it.isImage == currentImageMode }
                 }
-                val resolvedStates = resolvedModels.associate { model ->
+                val initialStates = resolvedModels.associate { model ->
                     val ui = if (model.retired) {
                         if (LlamaEngine.modelsExist(applicationContext, model)) {
                             ModelRowUi(ModelRowState.READY)
@@ -2188,8 +2190,6 @@ class ModelManagerActivity : AppCompatActivity() {
                         when {
                             runningId == model.id ->
                                 ModelRowUi(ModelRowState.DOWNLOADING, running?.fraction ?: 0f, running?.message)
-                            LlamaEngine.hasBundleUpdate(applicationContext, model) ->
-                                ModelRowUi(ModelRowState.UPDATE_AVAILABLE)
                             LlamaEngine.modelsExist(applicationContext, model) ->
                                 ModelRowUi(ModelRowState.READY)
                             else -> {
@@ -2207,20 +2207,56 @@ class ModelManagerActivity : AppCompatActivity() {
                 }
                 val selected = LlamaEngine.getSelectedModel(applicationContext)
                 val resolvedSelectedId = if (selected.isImage == currentImageMode) selected.id else ""
+                FastRefreshResult(resolvedModels, resolvedSelectedId, initialStates)
+            }
+            coroutineContext.ensureActive()
+            if (isDestroyed || isFinishing) return@launch
+            modelAdapter.updateModelsAndStates(
+                newModels = fast.models,
+                selectedId = fast.selectedId,
+                newStates = fast.states
+            )
+
+            // Phase 2: async bundle-update digest check (backed by persistent
+            // SHA-256 fingerprint cache) + orphaned model directory scan.
+            data class DeepRefreshResult(
+                val updateAvailableIds: Set<String>,
+                val orphans: List<ModelStorage.OrphanedModelDir>,
+            )
+            val deep = withContext(Dispatchers.IO) {
+                ModelStorage.ensureDigestCacheLoaded(applicationContext)
+                val updateIds = LinkedHashSet<String>()
+                for (model in fast.models) {
+                    coroutineContext.ensureActive()
+                    if (model.retired) continue
+                    val currentUi = fast.states[model.id] ?: continue
+                    if (currentUi.state != ModelRowState.READY) continue
+                    if (LlamaEngine.hasBundleUpdate(applicationContext, model)) {
+                        updateIds.add(model.id)
+                    }
+                }
+                coroutineContext.ensureActive()
                 val resolvedOrphans = if (probed) {
                     ModelStorage.findOrphanedModelDirs(applicationContext, activeBackend)
                 } else {
                     emptyList()
                 }
-                RefreshResult(resolvedModels, resolvedSelectedId, resolvedStates, resolvedOrphans)
+                DeepRefreshResult(updateIds, resolvedOrphans)
             }
+            coroutineContext.ensureActive()
             if (isDestroyed || isFinishing) return@launch
-            modelAdapter.updateModelsAndStates(
-                newModels = result.models,
-                selectedId = result.selectedId,
-                newStates = result.states
-            )
-            renderOrphanedModelStorage(result.orphans)
+            for (id in deep.updateAvailableIds) {
+                if (modelAdapter.stateOf(id) == ModelRowState.READY) {
+                    modelAdapter.updateRow(
+                        id,
+                        ModelRowUi(
+                            state = ModelRowState.UPDATE_AVAILABLE,
+                            running = LlamaEngine.loadedModelId == id
+                        )
+                    )
+                }
+            }
+            renderOrphanedModelStorage(deep.orphans)
         }
     }
 
@@ -2419,6 +2455,7 @@ class ModelManagerActivity : AppCompatActivity() {
             // deleting a fully downloaded model left its shared-file claims
             // behind, and the last 6 GB claim could then never be released.
             val deletedDir = dir.exists() && dir.deleteRecursively()
+            ModelStorage.invalidateDigestCacheUnder(applicationContext, dir)
             val releasedExtras = releaseOwnedExtras(model)
             val deleted = deletedDir || releasedExtras
             val stillPresent = ModelStorage.hasAnyLocalFiles(applicationContext, model)
