@@ -1,4 +1,5 @@
 #include "models.h"
+#include "../llama-residual-proj.h"
 #include "llama-memory-recurrent.h"
 #include "llama-moe-experts.h"
 #include "llama-moe-slot.h"
@@ -202,6 +203,10 @@ llama_model_qwen35moe::graph::graph(const llama_model & model, const llm_graph_p
             cur = build_layer_attn(inp->get_attn(), cur, inp_pos, sections, il);
         }
 
+        if (params.residual_proj && params.residual_proj_scale != 0.0f) {
+            cur = params.residual_proj->apply_attn(ctx0, cur, il, params.residual_proj_scale);
+        }
+
         if (il == n_transformer_layers - 1 && inp_out_ids && cparams.embeddings_pre_norm_masked) {
             cur   = ggml_get_rows(ctx0, cur, inp_out_ids);
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
@@ -221,6 +226,9 @@ llama_model_qwen35moe::graph::graph(const llama_model & model, const llm_graph_p
         ggml_tensor * router_logits = build_expert_lookahead(model, attn_post_norm, il, n_layer, model.layers[il].ffn_gate_inp);
         // MOE FFN layer
         cur = build_layer_ffn(attn_post_norm, il, router_logits);
+        if (params.residual_proj && params.residual_proj_scale != 0.0f) {
+            cur = params.residual_proj->apply_ffn(ctx0, cur, il, params.residual_proj_scale);
+        }
         cb(cur, "ffn_out", il);
 
         // Residual connection for FFN - add to the tensor from before post_attention_layernorm

@@ -52,6 +52,8 @@ Two MoE architectures are wired out of the box:
 - **`src/models/qwen4exp.cpp`** (Qwen4 hybrid attention / linear attention + MoE)
 - **`src/models/minicpm5-moe.cpp`** (MiniCPM5 MoE)
 
+Runtime hooks are currently wired in `src/models/qwen4exp.cpp`, `src/models/minicpm5-moe.cpp`, and `src/models/qwen35moe.cpp` (shared by Qwen3.5-35B-A3B and MiniCPM-V-4.7-35B-A3B). Pre-extracted runtime adapters are published under `fengerhu1/*-residual-adapter` on ModelScope for Qwen4, Qwen3.5, MiniCPM5, and MiniCPM-V 4.7; the Android app resolves them per model family under `models/shared/<family>-residual-adapter/edit.safetensors`.
+
 To wire any other transformer architecture in `src/models/<arch>.cpp`, include `../llama-residual-proj.h` and add two 3-line guards right after attention `o_proj` and FFN `down_proj` (before the residual `ggml_add`):
 
 ```cpp

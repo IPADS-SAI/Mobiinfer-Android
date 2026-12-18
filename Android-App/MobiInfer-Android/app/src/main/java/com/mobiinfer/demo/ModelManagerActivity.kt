@@ -1490,9 +1490,10 @@ class ModelManagerActivity : AppCompatActivity() {
 
             if (enabled) {
                 statusView.visibility = View.VISIBLE
+                val selectedModelId = LlamaEngine.getSelectedModel(this@ModelManagerActivity).id
                 residualAdapterJob = lifecycleScope.launch {
                     try {
-                        val file = ResidualAdapterManager.ensureDownloaded(applicationContext)
+                        val file = ResidualAdapterManager.ensureDownloaded(applicationContext, selectedModelId)
                         val applied = withContext(NonCancellable) {
                             val ok = engine.applyResidualAdapterLive(
                                 enabled = true,
