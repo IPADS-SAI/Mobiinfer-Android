@@ -712,7 +712,16 @@ static size_t mock_buft_align(ggml_backend_buffer_type_t /*buft*/) { return 32; 
 static bool mock_buft_is_host(ggml_backend_buffer_type_t /*buft*/) { return false; }
 
 static ggml_backend_buffer_t mock_buft_alloc_ok(ggml_backend_buffer_type_t buft, size_t size) {
-    void * mem = size > 0 ? std::calloc(1, size) : nullptr;
+    // Match mock_buft_align() (32B): ggml_tallocr aligns the returned base pointer up to 32B.
+    void * mem = nullptr;
+    if (size > 0) {
+        const size_t alloc_size = ((size + 31) / 32) * 32;
+        if (posix_memalign(&mem, 32, alloc_size) != 0) {
+            mem = nullptr;
+        } else {
+            std::memset(mem, 0, alloc_size);
+        }
+    }
     ggml_backend_buffer_i iface = {};
     iface.free_buffer   = mock_buf_free;
     iface.get_base      = mock_buf_base;

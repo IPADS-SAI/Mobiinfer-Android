@@ -53,14 +53,18 @@ def expert_names(experts_dir: Path) -> set[str]:
     return names
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="剥掉 gguf 里的 MoE 专家张量")
     ap.add_argument("--model", required=True, help="源 gguf")
     ap.add_argument("--experts", required=True, help="experts 目录（读 manifest.json）")
     ap.add_argument("--out", required=True, help="输出 gguf")
     ap.add_argument("--keep-experts", action="store_true",
                     help="只做一次「读进来再写出去」的往返，用于验证工具本身不改变模型")
-    args = ap.parse_args()
+    ap.add_argument("--extra-ple-gguf", default=None,
+                    help="可选：从单独的 PLE/ngram GGUF 合并 per_layer_token_embd.weight 到输出单文件 LES GGUF")
+    ap.add_argument("--strip-split-meta", action="store_true",
+                    help="移除 split.no / split.count / split.tensors.count 元数据（用于将分片主文件转为单文件 LES GGUF）")
+    args = ap.parse_args(argv)
 
     src = Path(args.model)
     out = Path(args.out)
@@ -74,20 +78,39 @@ def main() -> int:
     print(f"读取 {src} ({src.stat().st_size / 2**30:.2f} GiB) ...")
     reader = GGUFReader(src)
 
+    ple_reader = None
+    ple_tensor = None
+    if args.extra_ple_gguf:
+        ple_path = Path(args.extra_ple_gguf)
+        if not ple_path.exists():
+            raise SystemExit(f"extra PLE gguf 不存在: {ple_path}")
+        ple_reader = GGUFReader(ple_path)
+        for t in ple_reader.tensors:
+            if t.name == "per_layer_token_embd.weight":
+                ple_tensor = t
+                break
+        if ple_tensor is None:
+            raise SystemExit(f"extra PLE gguf 中未找到 per_layer_token_embd.weight: {ple_path}")
+
     arch_field = reader.fields.get("general.architecture")
     if arch_field is None:
         raise SystemExit("源 gguf 缺 general.architecture")
     arch = arch_field.contents()
 
+    out.parent.mkdir(parents=True, exist_ok=True)
     writer = GGUFWriter(out, arch, use_temp_file=True)
 
     # 1) KV：逐个搬运
     #    - `general.architecture`：writer 构造函数已写，跳过避免重复
     #    - `GGUF.*`：reader 暴露的伪字段（version / tensor_count / kv_count），
     #      不是真的 KV，拷贝会写出重复项
+    split_keys = {"split.no", "split.count", "split.tensors.count"}
+    drop_split = args.strip_split_meta or (ple_tensor is not None)
     n_kv = 0
     for name, field in reader.fields.items():
         if name == "general.architecture" or name.startswith("GGUF."):
+            continue
+        if drop_split and name in split_keys:
             continue
         vtype = field.types[0]
         sub_type = field.types[-1] if vtype == GGUFValueType.ARRAY else None
@@ -98,6 +121,7 @@ def main() -> int:
     n_keep = 0
     n_drop = 0
     dropped_bytes = 0
+    seen_names: set[str] = set()
     for t in reader.tensors:
         if t.name in drop:
             n_drop += 1
@@ -109,7 +133,16 @@ def main() -> int:
         # 与 gguf-py 自带的 gguf_editor_gui.py 用法一致。
         writer.add_tensor(t.name, t.data, raw_shape=t.data.shape,
                           raw_dtype=t.tensor_type, tensor_endianess=reader.endianess)
+        seen_names.add(t.name)
         n_keep += 1
+
+    if ple_tensor is not None:
+        if ple_tensor.name in seen_names:
+            raise SystemExit(f"源 gguf 已包含 {ple_tensor.name}，无需 --extra-ple-gguf")
+        writer.add_tensor(ple_tensor.name, ple_tensor.data, raw_shape=ple_tensor.data.shape,
+                          raw_dtype=ple_tensor.tensor_type, tensor_endianess=ple_reader.endianess)
+        n_keep += 1
+        print(f"附加 PLE 张量: {ple_tensor.name} ({ple_tensor.tensor_type.name}, {ple_tensor.n_bytes / 2**30:.2f} GiB)")
 
     writer.write_header_to_file()
     writer.write_kv_data_to_file()

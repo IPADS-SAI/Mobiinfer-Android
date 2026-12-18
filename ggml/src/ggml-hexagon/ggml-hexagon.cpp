@@ -5771,7 +5771,8 @@ static ggml_backend_buffer_type_t ggml_backend_hexagon_buffer_type_alloc_only(si
 
 // Offline conversion uses the exact same layout as live expert upload.
 static size_t ggml_backend_hexagon_pack_moe_expert(void * dst, const void * src, int type, int64_t ne0, int64_t ne1) {
-    if (ne0 <= 0 || ne1 <= 0 || !htp_is_tiled_weight_type((ggml_type) type)) return 0;
+    if (ne0 <= 0 || ne1 <= 0 || !htp_is_tiled_weight_type((ggml_type) type) ||
+            ne0 % ggml_blck_size((ggml_type) type) != 0) return 0;
     const int64_t ne0_pad = hex_round_up(ne0, 32);
     const int64_t ne1_pad = hex_round_up(ne1, 32);
     const size_t bytes = htp_tiled_row_size((ggml_type) type, ne0_pad) * ne1_pad;
@@ -5779,8 +5780,11 @@ static size_t ggml_backend_hexagon_pack_moe_expert(void * dst, const void * src,
         ggml_tensor tensor = {};
         tensor.type = (ggml_type) type;
         tensor.ne[0] = ne0; tensor.ne[1] = ne1; tensor.ne[2] = tensor.ne[3] = 1;
+        tensor.nb[0] = ggml_type_size(tensor.type);
+        tensor.nb[1] = ggml_row_size(tensor.type, ne0);
+        tensor.nb[2] = tensor.nb[3] = tensor.nb[1] * (size_t) ne1;
         tensor.data = dst;
-        htp_repack_tensor_tiled(&tensor, src, ggml_row_size(tensor.type, ne0) * ne1);
+        htp_repack_tensor_tiled(&tensor, src, tensor.nb[2]);
     }
     return bytes;
 }

@@ -559,6 +559,43 @@ static void test_q3k_compact_3d_inplace_repack_roundtrip(int64_t ne0, int64_t ne
     }
 }
 
+static void test_tiled_pack_roundtrip(ggml_type type, int64_t ne0, int64_t ne1) {
+    const size_t raw_bytes = ggml_row_size(type, ne0) * (size_t) ne1;
+    const int64_t ne0_pad  = ((ne0 + 31) / 32) * 32;
+    const int64_t ne1_pad  = ((ne1 + 31) / 32) * 32;
+    const size_t tiled_bytes = htp_tiled_row_size(type, ne0_pad) * (size_t) ne1_pad;
+    CHECK(tiled_bytes >= raw_bytes, "tiled size (%zu) < raw size (%zu)", tiled_bytes, raw_bytes);
+    if (type == GGML_TYPE_Q2_0 && ne0 % 64 == 0 && ne1 % 32 == 0) {
+        CHECK(tiled_bytes == raw_bytes, "Q2_0 tiled layout must be zero-inflation (got %zu vs %zu)",
+              tiled_bytes, raw_bytes);
+    }
+
+    std::vector<uint8_t> original(raw_bytes);
+    for (size_t i = 0; i < raw_bytes; ++i) {
+        original[i] = (uint8_t) ((i * 53u + 11u) ^ (i >> 4));
+    }
+
+    std::vector<uint8_t> packed(tiled_bytes, 0xAA);
+    ggml_tensor t{};
+    t.type  = type;
+    t.ne[0] = ne0;
+    t.ne[1] = ne1;
+    t.ne[2] = 1;
+    t.ne[3] = 1;
+    t.nb[0] = ggml_type_size(type);
+    t.nb[1] = ggml_row_size(type, ne0);
+    t.nb[2] = t.nb[3] = t.nb[1] * (size_t) ne1;
+    t.data  = packed.data();
+    CHECK(ggml_nbytes(&t) == raw_bytes, "ggml_nbytes mismatch for type=%d", (int) type);
+
+    htp_repack_tensor_tiled(&t, original.data(), t.nb[2]);
+
+    std::vector<uint8_t> recovered(raw_bytes, 0);
+    htp_unpack_tensor_tiled(recovered.data(), &t, 0, raw_bytes);
+    CHECK(recovered == original, "tiled repack/unpack mismatch for type=%d [%lld, %lld]",
+          (int) type, (long long) ne0, (long long) ne1);
+}
+
 int main() {
     test_env_flag();
     test_contract_all_hit_and_miss();
@@ -573,6 +610,12 @@ int main() {
     test_q3k_compact_3d_inplace_repack_roundtrip(256, 48, 5);
     test_q3k_compact_3d_inplace_repack_roundtrip(768, 96, 5);
     test_q3k_compact_3d_inplace_repack_roundtrip(2048, 32, 3);
+    test_tiled_pack_roundtrip(GGML_TYPE_Q2_0, 256, 32);
+    test_tiled_pack_roundtrip(GGML_TYPE_Q2_0, 2048, 512);
+    test_tiled_pack_roundtrip(GGML_TYPE_Q2_0, 512, 2048);
+    test_tiled_pack_roundtrip(GGML_TYPE_Q2_K, 512, 64);
+    test_tiled_pack_roundtrip(GGML_TYPE_Q4_0, 512, 64);
+    test_tiled_pack_roundtrip(GGML_TYPE_Q8_0, 512, 64);
     std::printf("PASS: test-moe-dsp-slot-fastpath (all checks)\n");
     return 0;
 }
