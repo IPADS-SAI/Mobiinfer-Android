@@ -671,23 +671,35 @@ data class ModelInfo(
                 expertsLayerCount = 27,
                 expertsManifestSha256 = "af44e7b14a4e5211d42ebbb3b0ccf779efbf560a57b4f6ff28cdd880c2ebb2ac"
             ),
-            // MiniCPM5-15B-A2.5B (Q4_K_M, NPU): standard single-file GGUF + DSpark Q4_0
-            // draft (~9.4 GB total). Full-resident on 12 GB+ Snapdragon NPU and directly
-            // runnable on non-Snapdragon Vulkan GPU / CPU backends.
+            // MiniCPM5-15B-A2.5B (Q4_K_M, NPU): text-only MoE with dense blk.0 and
+            // 27 Hexagon tiled expert layers (layer_001.bin..layer_027.bin) + DSpark Q4_0
+            // draft (~10.2 GB total). Runs full-resident on 12 GB+ NPU or elastic on 8 GB+;
+            // pairs with OpenBMB standard single-file GGUF on Vulkan GPU / CPU.
             ModelInfo(
                 id = "minicpm5-15b-a2.5b-q4km",
                 displayName = "MiniCPM5-15B-A2.5B (Q4_K_M, NPU)",
                 descriptionResName = "model_desc_minicpm5_q4km",
-                ggufFileName = "models/MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
+                ggufFileName = "models/minicpm5-les-hexagon.gguf",
                 quant = "Q4_K_M",
                 msRepo = "fengerhu1/MiniCPM5-15B-A2.5B-gguf-hexagon-q4km",
                 bundleManifestFile = "SHA256SUMS",
                 draftFileName = "models/MiniCPM5-15B-A2.5B-DSpark-Q4_0.gguf",
                 draftSha256 = "ffa0c3f52030a1ce8ade3624cef06e06b2139369204cfab62c690289e2309e57",
                 draftOptionalForInference = true,
-                totalBytes = 9_362_209_088L,
-                expertsDirectory = null,
-                expertsLayerCount = 0
+                totalBytes = 10_194_658_325L,
+                expertsDirectory = "experts-htp-tiled",
+                expertsLayerCount = 27,
+                expertsManifestSha256 = "04dffe06a5067efab276eef18c79ae2925f372e9863a4a5c20bd8ea33e9933a8",
+                standardVariant = StandardWeightVariant(
+                    msRepo = "OpenBMB/MiniCPM5-15B-A2.5B-GGUF",
+                    ggufFileName = "MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
+                    ggufBytes = 9_115_883_936L,
+                    ggufMd5 = "488c46f0bade101980b841b1bddaeaf6",
+                    totalBytes = 9_115_883_936L,
+                    displayNameGpu = "MiniCPM5-15B-A2.5B (Q4_K_M, GPU)",
+                    displayNameCpu = "MiniCPM5-15B-A2.5B (Q4_K_M, CPU)",
+                    descriptionResName = "model_desc_minicpm5_q4km_std",
+                )
             ),
             // Full Q2_K expert pack uploaded by this project. Text-only bundle:
             // experts/ + dense/ + SHA256SUMS from fengerhu1/MiniCPM-V-4.7-35B-A3B-gguf-hexagon-q2k.

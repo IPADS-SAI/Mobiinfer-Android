@@ -136,7 +136,7 @@ class ModelInfoDualRepoTest {
         val mc5Q4km = requireNotNull(ModelInfo.findModelFor("minicpm5-15b-a2.5b-q4km", RuntimeBackend.NPU_HEXAGON))
         assertEquals("MiniCPM5-15B-A2.5B (Q4_K_M, NPU)", mc5Q4km.displayName)
         assertEquals("model_desc_minicpm5_q4km", mc5Q4km.descriptionResName)
-        assertEquals("models/MiniCPM5-15B-A2.5B-Q4_K_M.gguf", mc5Q4km.ggufFileName)
+        assertEquals("models/minicpm5-les-hexagon.gguf", mc5Q4km.ggufFileName)
         assertEquals("fengerhu1/MiniCPM5-15B-A2.5B-gguf-hexagon-q4km", mc5Q4km.msRepo)
         assertEquals("SHA256SUMS", mc5Q4km.bundleManifestFile)
         assertNull(mc5Q4km.mmprojFileName)
@@ -144,10 +144,11 @@ class ModelInfoDualRepoTest {
         assertEquals("models/MiniCPM5-15B-A2.5B-DSpark-Q4_0.gguf", mc5Q4km.draftFileName)
         assertEquals("ffa0c3f52030a1ce8ade3624cef06e06b2139369204cfab62c690289e2309e57", mc5Q4km.draftSha256)
         assertTrue(mc5Q4km.draftOptionalForInference)
-        assertEquals(9_362_209_088L, mc5Q4km.totalBytes)
+        assertEquals(10_194_658_325L, mc5Q4km.totalBytes)
         assertEquals("Q4_K_M", mc5Q4km.quant)
-        assertNull(mc5Q4km.expertsDirectory)
-        assertEquals(0, mc5Q4km.expertsLayerCount)
+        assertEquals("experts-htp-tiled", mc5Q4km.expertsDirectory)
+        assertEquals(27, mc5Q4km.expertsLayerCount)
+        assertEquals("04dffe06a5067efab276eef18c79ae2925f372e9863a4a5c20bd8ea33e9933a8", mc5Q4km.expertsManifestSha256)
         assertFalse(mc5Q4km.isHybridGdn)
         assertFalse(mc5Q4km.supportsUltraLongContext)
         assertTrue(mc5Q4km.supportsThinking)
@@ -217,14 +218,22 @@ class ModelInfoDualRepoTest {
         assertNull(ModelInfo.findModelFor("minicpm5-15b-a2.5b-q3k-compact", RuntimeBackend.CPU))
         assertNull(ModelInfo.findModelFor("qwen4-35b-a3b-q4k", RuntimeBackend.CPU))
 
-        // Single-file MiniCPM5 Q4_K_M works on GPU_VULKAN and CPU and replaces ", NPU)" cleanly.
+        // MiniCPM5 Q4_K_M resolves to OpenBMB standard single-file GGUF on GPU_VULKAN and CPU.
         val mc5Gpu = requireNotNull(ModelInfo.findModelFor("minicpm5-15b-a2.5b-q4km", RuntimeBackend.GPU_VULKAN))
         assertEquals("MiniCPM5-15B-A2.5B (Q4_K_M, GPU)", mc5Gpu.displayName)
+        assertEquals("OpenBMB/MiniCPM5-15B-A2.5B-GGUF", mc5Gpu.msRepo)
+        assertEquals("MiniCPM5-15B-A2.5B-Q4_K_M.gguf", mc5Gpu.ggufFileName)
+        assertEquals(9_115_883_936L, mc5Gpu.ggufBytes)
+        assertEquals("488c46f0bade101980b841b1bddaeaf6", mc5Gpu.ggufMd5)
+        assertEquals("minicpm5-15b-a2.5b-q4km-std", mc5Gpu.effectiveDirName)
+        assertEquals("model_desc_minicpm5_q4km_std", mc5Gpu.descriptionResName)
         assertNull(mc5Gpu.expertsDirectory)
-        assertEquals("models/MiniCPM5-15B-A2.5B-Q4_K_M.gguf", mc5Gpu.ggufFileName)
+        assertNull(mc5Gpu.bundleManifestFile)
+        assertNull(mc5Gpu.draftFileName)
 
         val mc5Cpu = requireNotNull(ModelInfo.findModelFor("minicpm5-15b-a2.5b-q4km", RuntimeBackend.CPU))
         assertEquals("MiniCPM5-15B-A2.5B (Q4_K_M, CPU)", mc5Cpu.displayName)
+        assertEquals("OpenBMB/MiniCPM5-15B-A2.5B-GGUF", mc5Cpu.msRepo)
         assertNull(mc5Cpu.expertsDirectory)
     }
 

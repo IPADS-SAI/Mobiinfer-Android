@@ -103,18 +103,36 @@ class ModelStorageTest {
     }
 
     @Test
-    fun singleFileMiniCpm5Q4kmValidatesWithoutExpertsOrDraft() {
-        val root = tempFolder.newFolder("minicpm5-q4km")
-        val model = requireNotNull(ModelInfo.findModelFor("minicpm5-15b-a2.5b-q4km", RuntimeBackend.NPU_HEXAGON))
-        assertNull(model.expertsDirectory)
-        assertFalse(ModelStorage.modelsExistInDir(root, model))
+    fun miniCpm5Q4kmValidatesTiledOnNpuAndSingleFileOnGpu() {
+        val npuRoot = tempFolder.newFolder("minicpm5-q4km-npu")
+        val npuModel = requireNotNull(ModelInfo.findModelFor("minicpm5-15b-a2.5b-q4km", RuntimeBackend.NPU_HEXAGON))
+        assertEquals("experts-htp-tiled", npuModel.expertsDirectory)
+        assertEquals(27, npuModel.expertsLayerCount)
+        assertFalse(ModelStorage.modelsExistInDir(npuRoot, npuModel))
 
-        val gguf = File(root, model.ggufFileName).apply {
+        File(npuRoot, npuModel.ggufFileName).apply {
+            parentFile?.mkdirs()
+            writeBytes(byteArrayOf(1, 2, 3, 4))
+        }
+        val expertsDir = File(npuRoot, requireNotNull(npuModel.expertsDirectory)).apply { mkdirs() }
+        File(expertsDir, "manifest.json").writeText("{}")
+        for (layer in 1..27) {
+            File(expertsDir, "layer_%03d.bin".format(Locale.ROOT, layer)).writeBytes(byteArrayOf(layer.toByte()))
+        }
+        assertNull(ModelStorage.missingExpertFile(npuRoot, npuModel))
+        assertTrue(ModelStorage.modelsExistInDir(npuRoot, npuModel))
+
+        val gpuRoot = tempFolder.newFolder("minicpm5-q4km-std")
+        val gpuModel = requireNotNull(ModelInfo.findModelFor("minicpm5-15b-a2.5b-q4km", RuntimeBackend.GPU_VULKAN))
+        assertNull(gpuModel.expertsDirectory)
+        assertFalse(ModelStorage.modelsExistInDir(gpuRoot, gpuModel))
+
+        val gguf = File(gpuRoot, gpuModel.ggufFileName).apply {
             parentFile?.mkdirs()
             writeBytes(byteArrayOf(1, 2, 3, 4))
         }
         assertNotNull(gguf)
-        assertNull(ModelStorage.missingExpertFile(root, model))
-        assertTrue(ModelStorage.modelsExistInDir(root, model))
+        assertNull(ModelStorage.missingExpertFile(gpuRoot, gpuModel))
+        assertTrue(ModelStorage.modelsExistInDir(gpuRoot, gpuModel))
     }
 }
