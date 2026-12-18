@@ -52,7 +52,8 @@ struct MoeMemoryProbe {
     int64_t mmproj_bytes = 0;            // Vision projector GGUF bytes (0 if none)
     int draft_n_max = 0;                 // Speculative draft length (0 if no draft)
     bool is_qwen4 = false;               // Qwen4 uses bounded RS ring + wider prefill ubatch on Q2_K
-    bool is_hybrid_gdn = true;           // True for 75% GDN + 25% full-attn hybrids (Qwen4/Qwen3.5/MiniCPM); false for all-attn (Qwen3-30B)
+    bool is_minicpm5 = false;            // MiniCPM5-15B-A2.5B: 28 full-attn layers (1 dense + 27 MoE), 2x128=256 KV dim, no GDN
+    bool is_hybrid_gdn = true;           // True for 75% GDN + 25% full-attn hybrids (Qwen4/Qwen3.5/MiniCPM-4.7); false for all-attn (Qwen3-30B/MiniCPM5)
     bool kv_q8_0 = false;                // True when target KV cache uses native Hexagon Q8_0 quantization
     bool kv_paged = false;               // True when on-demand paged KV cache allocation is active
     bool kv_streaming = false;           // True when upfront Flash KV streaming (3/10 FA layers resident) is active
@@ -73,7 +74,12 @@ struct MoeMemoryProbe {
         }
         const int n = !layout.layer_bytes.empty()
             ? (int) layout.layer_bytes.size()
-            : (n_active_layers > 0 ? n_active_layers : 40);
+            : (n_active_layers > 0 ? n_active_layers : (is_minicpm5 ? 27 : 40));
+        if (is_minicpm5) {
+            // MiniCPM5-15B-A2.5B has 1 leading dense attention layer (blk.0)
+            // plus n routed MoE full-attention layers (27 -> 28 total).
+            return n + 1;
+        }
         return is_hybrid_gdn ? std::max(1, n / 4) : n;
     }
 };
@@ -114,20 +120,21 @@ inline bool moe_should_use_streaming_kv(int context_size, bool is_qwen4, bool lo
 
 // Clamp requested context length to safe architecture + device-RAM ceilings:
 // - low_vmem (Hexagon v73 and older): 4K
-// - non-Qwen4/non-Qwen3.5 models: 32K
-// - Qwen3.5: 128K
+// - non-Qwen4/non-Qwen3.5/non-MiniCPM5 models: 32K
+// - Qwen3.5 & MiniCPM5-15B-A2.5B: 128K
 // - Qwen4: up to 1M (1,048,576) on >= 16 GB devices, 256K on 12 GB devices, 128K on < 12 GB devices
 inline int moe_clamp_context_size(
         int     requested_ctx,
         bool    is_qwen4,
         bool    is_qwen35,
         bool    low_vmem,
-        int64_t phys_ram_bytes = 0) {
+        int64_t phys_ram_bytes = 0,
+        bool    is_minicpm5 = false) {
     int ctx = requested_ctx > 0 ? requested_ctx : 4096;
     if (low_vmem) {
         return std::min(ctx, 4096);
     }
-    if (!is_qwen4 && !is_qwen35) {
+    if (!is_qwen4 && !is_qwen35 && !is_minicpm5) {
         return std::min(ctx, kMaxHybridLongContextSize);
     }
     if (!is_qwen4) {
@@ -231,11 +238,15 @@ inline KvPagedPolicy moe_resolve_kv_paged_policy(
 // at just 20 KiB/tok (F16) or 10.625 KiB/tok (Q8_0) for target attention.
 inline int64_t moe_kv_bytes_per_token(const MoeMemoryProbe & probe, bool target_q8_0) {
     const int n_attn_layers = probe.attention_layers();
-    // All supported MoE models use n_embd_k_gqa = n_embd_v_gqa = 512 per full-attn layer
-    // (2x256 on Qwen4/Qwen3.5/MiniCPM-4.7, 4x128 on Qwen3-30B):
+    // Qwen4/Qwen3.5/MiniCPM-4.7/Qwen3-30B use n_embd_k_gqa = n_embd_v_gqa = 512:
     //   F16:  K+V = 2 * 512 * 2 B        = 2048 B/tok/layer
     //   Q8_0: K+V = 2 * (512/32) * 34 B  = 1088 B/tok/layer
-    const int64_t attn_bpt_per_layer = target_q8_0 ? 1088LL : 2048LL;
+    // MiniCPM5-15B-A2.5B uses 2 KV heads x 128 head_dim -> n_embd_k_gqa = n_embd_v_gqa = 256:
+    //   F16:  K+V = 2 * 256 * 2 B        = 1024 B/tok/layer
+    //   Q8_0: K+V = 2 * (256/32) * 34 B  =  544 B/tok/layer
+    const int64_t attn_bpt_per_layer = probe.is_minicpm5
+        ? (target_q8_0 ? 544LL : 1024LL)
+        : (target_q8_0 ? 1088LL : 2048LL);
     int64_t bpt = (int64_t) n_attn_layers * attn_bpt_per_layer;
     // Qwen4 hybrid indexer side-cache (llama_memory_hybrid_idx): 1 head per full-attn layer
     // with idx_k (128) + idx_v (256) = 384 elems/layer -> 768 B (F16) or 408 B (Q8_0).
@@ -243,9 +254,10 @@ inline int64_t moe_kv_bytes_per_token(const MoeMemoryProbe & probe, bool target_
         const int64_t idx_bpt_per_layer = target_q8_0 ? 408LL : 768LL;
         bpt += (int64_t) n_attn_layers * idx_bpt_per_layer;
     }
-    // Speculative draft (DFlash2/DSpark, up to 5 layers x 512 elems, always F16 KV):
+    // Speculative draft (DFlash2/DSpark, up to 5 layers, always F16 KV):
+    // MiniCPM5 DSpark uses 2x128=256 KV dim (5,120 B/tok); others use 512 (10,240 B/tok).
     if (probe.draft_n_max > 0) {
-        bpt += 5LL * 2048LL; // 10,240 B/tok upper bound
+        bpt += probe.is_minicpm5 ? (5LL * 1024LL) : (5LL * 2048LL);
     }
     return bpt;
 }
@@ -297,16 +309,17 @@ inline MoeChunkGeometry moe_select_chunk_geometry(
     MoeChunkGeometry best{};
     const int eff_used = n_expert_used > 0 ? n_expert_used : 8;
     const int eff_expert = n_expert > 0 ? n_expert : 256;
+    const int min_cache = std::min(eff_expert, std::max(8, eff_used));
     const int eff_rows = std::clamp(verify_rows, 1, 8);
     const int need_base = std::min(eff_rows * eff_used, eff_expert) + std::max(0, prefetch);
     static constexpr int kCandidates[] = {4, 3, 2, 6, 5};
     for (int k : kCandidates) {
         const int cs = total_w / k;
-        if (cs < 8 || cs > 64) {
+        if (cs < min_cache || cs > 64) {
             continue;
         }
         const int adj_w = k * cs;
-        if (adj_w - prefetch < 8) {
+        if (adj_w - prefetch < min_cache) {
             continue;
         }
         const int base_c = (need_base + cs - 1) / cs;
@@ -497,13 +510,14 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
 
     // Low-VMEM (Hexagon v73 and older): 32-bit HAP_mmap ceiling dominates, not host RAM.
     if (probe.low_vmem) {
-        plan.bank = 16;
+        const int min_low_slots = std::min(n_expert, std::max(8, n_expert_used));
+        plan.bank = std::min(n_expert, std::max(16, n_expert_used));
         plan.batch = 512;
-        plan.ubatch = 2;
+        plan.ubatch = std::max(1, plan.bank / std::max(1, n_expert_used));
         plan.prefill_banks = 1;
         plan.prefetch = 0;
-        plan.cache_slots = 8;
-        plan.total_slots = 8;
+        plan.cache_slots = min_low_slots;
+        plan.total_slots = min_low_slots;
         plan.verify_rows = 1;
         plan.phase_reuse = true;
         plan.fixed_bytes = 4650000000LL;
@@ -630,7 +644,7 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
         ? ((probe.low_ram_slimming && eff_draft >= 2 && !probe.ddtree_enabled)
             ? 104857600LL
             : ((int64_t) std::max(1, eff_draft) * 48234496LL))
-        : 173015040LL;
+        : (probe.is_minicpm5 ? 0LL : 173015040LL);
     int64_t extra_ctx_bytes = 0;
     if (probe.context_size > 4096) {
         // Compute exact target KV + draft KV bytes across Qwen4 and Qwen3.5/MoE:
@@ -649,7 +663,9 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
         //   never grows beyond min(budgeted_ctx, 32768).
         const int n_attn_layers = probe.attention_layers();
         const int n_resident_attn_layers = streaming_kv ? std::min(3, n_attn_layers) : n_attn_layers;
-        const int64_t attn_bpt = probe.kv_q8_0 ? 1088LL : 2048LL;
+        const int64_t attn_bpt = probe.is_minicpm5
+            ? (probe.kv_q8_0 ? 544LL : 1024LL)
+            : (probe.kv_q8_0 ? 1088LL : 2048LL);
         int64_t target_only_bpt = (int64_t) n_resident_attn_layers * attn_bpt;
         if (probe.is_qwen4) {
             const int64_t idx_bpt = probe.kv_paged
@@ -674,7 +690,8 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
             const int64_t draft_ctx = probe.draft_swa
                 ? std::min<int64_t>(budgeted_ctx, 2048LL)
                 : std::min<int64_t>(budgeted_ctx, 32768LL);
-            target_kv += draft_ctx * (5LL * 2048LL);
+            const int64_t draft_bpt = probe.is_minicpm5 ? (5LL * 1024LL) : (5LL * 2048LL);
+            target_kv += draft_ctx * draft_bpt;
         }
         int64_t extra_kv_bytes = std::max<int64_t>(0, target_kv - base_4k_f16_kv);
         if (streaming_kv && probe.kv_paged && probe.chunk_paging) {
@@ -743,8 +760,8 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
     auto solve_window = [&](int64_t cur_fixed, int & out_total_w, int & out_prefetch, MoeChunkGeometry & out_chunk) {
         const int64_t avail_bytes = budget_bytes - cur_fixed;
         const int raw_w = int(std::clamp<int64_t>(avail_bytes / slot_bytes, min_slots, n_expert));
-        int pf = moe_prefetch_for_window(raw_w);
-        if (pf > raw_w - 8) {
+        int pf = (raw_w >= n_expert) ? 0 : moe_prefetch_for_window(raw_w);
+        if (pf > raw_w - min_slots) {
             pf = 0;
         }
         int tw = raw_w;
@@ -763,7 +780,7 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
             }
         } else if (raw_w >= 16) {
             const int aligned = (raw_w / 4) * 4;
-            if (aligned - pf >= 8) {
+            if (aligned - pf >= min_slots) {
                 tw = aligned;
             }
         }
@@ -789,6 +806,10 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
         bool converged = false;
         for (int it = 0; it < 16; ++it) {
             solve_window(moe_byte_sum(non_bank_fixed, cur_bank), total_w, prefetch, chunk);
+            if (chunk.k == 0) {
+                use_shared_pf_pool = false;
+                break;
+            }
             const int cache_w = std::max(0, total_w - prefetch);
             const int delta_s = std::max(1, n_expert - cache_w);
             const int cs = chunk.chunk_slots > 0 ? chunk.chunk_slots : delta_s;

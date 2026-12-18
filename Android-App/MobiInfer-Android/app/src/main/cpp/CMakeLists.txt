@@ -68,7 +68,7 @@ add_library(moe_server_core STATIC
         ${SERVER_CORE}/server-context.cpp
         ${SERVER_CORE}/server-http.cpp
         ${SERVER_CORE}/q4-rs-probe.cpp)
-target_compile_definitions(moe_server_core PRIVATE LLAMA_HTTP_NO_UI)
+target_compile_definitions(moe_server_core PRIVATE LLAMA_HTTP_NO_UI CPPHTTPLIB_TCP_NODELAY=1)
 set_target_properties(moe_server_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(moe_server_core PUBLIC ${SERVER_CORE}
         PRIVATE ${LLAMA_SRC} ${LLAMA_SRC}/vendor ${LLAMA_SRC}/common

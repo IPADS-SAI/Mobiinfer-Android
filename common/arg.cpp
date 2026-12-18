@@ -2338,6 +2338,26 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_SLOT_BANK"));
     add_opt(common_arg(
+        {"--residual-proj"}, "FNAME",
+        "path to low-rank residual projection .safetensors file (y' = y - s*scale * B(B^T y))",
+        [](common_params & params, const std::string & value) {
+            params.residual_proj_path = value;
+        }
+    ).set_env("LLAMA_RESIDUAL_PROJ_PATH"));
+    add_opt(common_arg(
+        {"--residual-proj-scale"}, "SCALE",
+        "runtime strength multiplier for --residual-proj (default: 1.0; 0.0 disables)",
+        [](common_params & params, const std::string & value) {
+            char * end = nullptr;
+            errno = 0;
+            const float parsed = std::strtof(value.c_str(), &end);
+            if (errno != 0 || end == value.c_str() || *end != '\0' || !std::isfinite(parsed)) {
+                throw std::invalid_argument("residual-proj-scale must be a finite number");
+            }
+            params.residual_proj_scale = parsed;
+        }
+    ).set_env("LLAMA_RESIDUAL_PROJ_SCALE"));
+    add_opt(common_arg(
         {"--moe-k-prefill"}, "N",
         "MoE top-k during prompt eval (default: model metadata). experts must still match training K",
         [](common_params & params, int value) {

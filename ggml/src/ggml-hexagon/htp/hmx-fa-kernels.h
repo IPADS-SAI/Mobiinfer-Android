@@ -63,6 +63,17 @@ static inline void hmx_fa_qk_dot_tile(
               "r"(row_tiles + 0 * HMX_FP16_TILE_N_ELMS), "r"(col_tiles + 0 * HMX_FP16_TILE_N_ELMS),
               "r"(row_tiles + 1 * HMX_FP16_TILE_N_ELMS), "r"(col_tiles + 1 * HMX_FP16_TILE_N_ELMS)
         );
+    } else if (n_dot_tiles == 3) {
+        asm volatile(
+            HMX_LOAD_MPY_F16("%1", "%2", "%0")
+            HMX_LOAD_MPY_F16("%3", "%4", "%0")
+            HMX_LOAD_MPY_F16("%5", "%6", "%0")
+            :
+            : "r"(2047),
+              "r"(row_tiles + 0 * HMX_FP16_TILE_N_ELMS), "r"(col_tiles + 0 * HMX_FP16_TILE_N_ELMS),
+              "r"(row_tiles + 1 * HMX_FP16_TILE_N_ELMS), "r"(col_tiles + 1 * HMX_FP16_TILE_N_ELMS),
+              "r"(row_tiles + 2 * HMX_FP16_TILE_N_ELMS), "r"(col_tiles + 2 * HMX_FP16_TILE_N_ELMS)
+        );
     } else if (n_dot_tiles == 4) {
         asm volatile(
             HMX_LOAD_MPY_F16("%1", "%2", "%0")
@@ -173,7 +184,24 @@ static inline void hmx_fa_o_update_tile(
               "r"(p_tile_in + 7 * HMX_FP16_TILE_N_ELMS), "r"(v_tile_in + 7 * HMX_FP16_TILE_N_ELMS)
         );
     } else {
-        for (size_t k = 0; k < n_col_tiles; ++k) {
+        size_t k = 0;
+        for (; k + 4 <= n_col_tiles; k += 4) {
+            asm volatile(
+                HMX_LOAD_MPY_F16("%1", "%2", "%0")
+                HMX_LOAD_MPY_F16("%3", "%4", "%0")
+                HMX_LOAD_MPY_F16("%5", "%6", "%0")
+                HMX_LOAD_MPY_F16("%7", "%8", "%0")
+                :
+                : "r"(2047),
+                  "r"(p_tile_in + 0 * HMX_FP16_TILE_N_ELMS), "r"(v_tile_in + 0 * HMX_FP16_TILE_N_ELMS),
+                  "r"(p_tile_in + 1 * HMX_FP16_TILE_N_ELMS), "r"(v_tile_in + 1 * HMX_FP16_TILE_N_ELMS),
+                  "r"(p_tile_in + 2 * HMX_FP16_TILE_N_ELMS), "r"(v_tile_in + 2 * HMX_FP16_TILE_N_ELMS),
+                  "r"(p_tile_in + 3 * HMX_FP16_TILE_N_ELMS), "r"(v_tile_in + 3 * HMX_FP16_TILE_N_ELMS)
+            );
+            p_tile_in += 4 * HMX_FP16_TILE_N_ELMS;
+            v_tile_in += 4 * HMX_FP16_TILE_N_ELMS;
+        }
+        for (; k < n_col_tiles; ++k) {
             asm volatile(
                 HMX_LOAD_MPY_F16("%1", "%2", "%0")
                 :
@@ -568,6 +596,7 @@ static inline void hmx_fa_q_prep_fp16_pad(__fp16 *                      vtcm_q_t
                                           const struct fastdiv_values * div_G,
                                           bool                          q_transposed) {
     const uint32_t n_out_pairs = (uint32_t) (dk_out / 64);
+    const bool     has_odd32   = ((dk_out & 32u) != 0u);
     for (size_t r = start; r < end; r += 2) {
         size_t   r0       = r / HMX_FP16_TILE_N_ROWS;
         size_t   r1       = r % HMX_FP16_TILE_N_ROWS;
@@ -580,6 +609,11 @@ static inline void hmx_fa_q_prep_fp16_pad(__fp16 *                      vtcm_q_t
                 HVX_Vector * pv_out1   = pv_out0 + 16;
                 *pv_out0               = Q6_V_vzero();
                 *pv_out1               = Q6_V_vzero();
+            }
+            if (has_odd32) {
+                __fp16 *     out_tile = out_base + n_out_pairs * HMX_FP16_TILE_N_ELMS * 2;
+                HVX_Vector * pv_out0  = ((HVX_Vector *) out_tile) + r1 / 2;
+                *pv_out0              = Q6_V_vzero();
             }
             continue;
         }
@@ -619,6 +653,25 @@ static inline void hmx_fa_q_prep_fp16_pad(__fp16 *                      vtcm_q_t
             HVX_VectorPair vp = Q6_W_vshuff_VVR(v1, v0, -2);
             *pv_out0          = Q6_V_lo_W(vp);
             *pv_out1          = Q6_V_hi_W(vp);
+        }
+        if (has_odd32) {
+            __fp16 *     out_tile   = out_base + n_out_pairs * HMX_FP16_TILE_N_ELMS * 2;
+            HVX_Vector * pv_out0    = ((HVX_Vector *) out_tile) + r1 / 2;
+            const size_t base_lane  = (size_t) n_out_pairs * 64;
+            const size_t real_lanes = (base_lane < dk_in) ? hex_smin(32, dk_in - base_lane) : 0;
+            if (real_lanes == 0) {
+                *pv_out0 = Q6_V_vzero();
+            } else {
+                HVX_Vector v0 = pv_in0[n_out_pairs];
+                HVX_Vector v1 = pv_in1 ? pv_in1[n_out_pairs] : Q6_V_vzero();
+                if (real_lanes < 32) {
+                    const HVX_VectorPred keep = Q6_Q_vsetq_R((uint32_t) (real_lanes * sizeof(__fp16)));
+                    v0                        = Q6_V_vmux_QVV(keep, v0, Q6_V_vzero());
+                    v1                        = Q6_V_vmux_QVV(keep, v1, Q6_V_vzero());
+                }
+                HVX_VectorPair vp = Q6_W_vshuff_VVR(v1, v0, -2);
+                *pv_out0          = Q6_V_lo_W(vp);
+            }
         }
     }
 }
@@ -674,7 +727,8 @@ static inline void hmx_fa_q_prep_fallback(
             const HVX_UVector * pv_in0 = q_ptr0 ? (const HVX_UVector *) q_ptr0 : NULL;
             const HVX_UVector * pv_in1 = q_ptr1 ? (const HVX_UVector *) q_ptr1 : NULL;
 
-            for (uint32_t d = 0; d < dk_out / 64; ++d) {
+            const uint32_t n_out_pairs = (uint32_t) (dk_out / 64);
+            for (uint32_t d = 0; d < n_out_pairs; ++d) {
                 __fp16 *     out_dtile = out_base + d * HMX_FP16_TILE_N_ELMS * 2;
                 HVX_Vector * pv_out0   = ((HVX_Vector *) out_dtile) + r1 / 2;
                 HVX_Vector * pv_out1   = pv_out0 + 16;
@@ -697,6 +751,25 @@ static inline void hmx_fa_q_prep_fallback(
                 HVX_VectorPair vp = Q6_W_vshuff_VVR(v1, v0, -2);
                 *pv_out0 = Q6_V_lo_W(vp);
                 *pv_out1 = Q6_V_hi_W(vp);
+            }
+            if ((dk_out & 32u) != 0u) {
+                __fp16 *     out_tile   = out_base + n_out_pairs * HMX_FP16_TILE_N_ELMS * 2;
+                HVX_Vector * pv_out0    = ((HVX_Vector *) out_tile) + r1 / 2;
+                const size_t base_lane  = (size_t) n_out_pairs * 64;
+                const size_t real_lanes = (base_lane < dk_in) ? hex_smin(32, dk_in - base_lane) : 0;
+                if (real_lanes == 0) {
+                    *pv_out0 = Q6_V_vzero();
+                } else {
+                    HVX_Vector v0 = pv_in0 ? pv_in0[n_out_pairs] : Q6_V_vzero();
+                    HVX_Vector v1 = pv_in1 ? pv_in1[n_out_pairs] : Q6_V_vzero();
+                    if (real_lanes < 32) {
+                        const HVX_VectorPred keep = Q6_Q_vsetq_R((uint32_t) (real_lanes * sizeof(__fp16)));
+                        v0 = Q6_V_vmux_QVV(keep, v0, Q6_V_vzero());
+                        v1 = Q6_V_vmux_QVV(keep, v1, Q6_V_vzero());
+                    }
+                    HVX_VectorPair vp = Q6_W_vshuff_VVR(v1, v0, -2);
+                    *pv_out0 = Q6_V_lo_W(vp);
+                }
             }
         }
     }

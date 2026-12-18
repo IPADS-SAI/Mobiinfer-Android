@@ -689,6 +689,8 @@ struct common_params {
 
     std::string moe_experts;
     int32_t moe_slot_bank = 0;
+    std::string residual_proj_path;
+    float residual_proj_scale = 1.0f;
     // 0 = hparams. Prefill/decode can differ; experts stays at training K.
     int32_t moe_k_prefill = 0;
     int32_t moe_k_decode  = 0;

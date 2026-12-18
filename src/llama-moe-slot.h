@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ggml.h"
+#include "ggml-backend.h"
 #include "llama-moe-config.h"
 #include "llama-moe-step.h"
 
@@ -64,6 +65,12 @@ public:
     int32_t layer_cached_experts(int32_t layer) const;
     uint64_t layer_generation(int32_t layer) const;
     uint64_t layer_cache_digest(int32_t layer) const;
+    /// True when ALL enabled MoE layers have all [0, n_expert) experts preloaded
+    /// in identity slots (slot[e] == e) and are neither shrunk nor parked.
+    /// While active, every batch size (prefill, decode, multi-row speculative verify)
+    /// binds per-layer `.dec` identity tensors directly with zero CPU slot-map splits.
+    bool full_resident_identity() const;
+    bool layer_full_resident_identity(int layer) const;
     /// Returns a device-resident [1, n_expert] I32 slot lookup table tensor when
     /// `layer` is eligible for zero-CPU-split DSP slot translation (all experts
     /// resident in the decode window for `n_rows`). Returns nullptr otherwise.
@@ -115,6 +122,10 @@ public:
     // Safe between llama_decode calls; in-flight prefetch is drained first.
     void set_lookahead_prefetch_depth(int depth);
     void set_lookahead_pred(ggml_tensor * pred_ids);
+    /// Per-context 2-bank state for optional trained expert predictor `_prev`
+    /// terms (e.g. minicpm5_moe). Lazily allocated in `buft` and zero-filled.
+    ggml_tensor * predictor_state(int64_t ne0, int64_t ne1, ggml_backend_buffer_type_t buft);
+    uint64_t & predictor_step();
     ggml_tensor * build_slot_ids_tensor(
         ggml_context * ctx,
         ggml_tensor * expert_ids,

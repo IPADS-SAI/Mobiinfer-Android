@@ -77,6 +77,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvTitleModel: TextView
     private lateinit var loadingOverlay: View
     private lateinit var tvLoadingText: TextView
+    private lateinit var localApiStatusCapsule: LocalApiStatusCapsule
     private lateinit var drawerLayout: DrawerLayout
     private lateinit var recyclerConversations: RecyclerView
     private lateinit var conversationAdapter: ConversationAdapter
@@ -95,6 +96,52 @@ class MainActivity : AppCompatActivity() {
     // user has not scrolled away. Scrolling up disables it until they return to
     // the bottom (or send a new message).
     private var autoFollowStreaming = true
+    private val bottomSettleAnchor = StreamingBottomAnchor()
+    private var bottomSettleListenerAttached = false
+    private var bottomSettlePinPosted = false
+    private var bottomSettleTimeoutRunnable: Runnable? = null
+
+    private val bottomSettlePinRunnable = Runnable {
+        bottomSettlePinPosted = false
+        if (bottomSettleAnchor.isArmed) {
+            pinChatToBottomNow(onlyIfFollowing = true)
+        }
+    }
+
+    private val bottomSettleLayoutListener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+        if (!bottomSettleAnchor.isArmed) {
+            detachBottomSettleObservers()
+            return@OnLayoutChangeListener
+        }
+        val adapterCount = chatAdapter.itemCount
+        val layoutManager = recyclerChat.layoutManager as? LinearLayoutManager
+        val lastItemHeight = if (layoutManager != null && adapterCount > 0) {
+            layoutManager.findViewByPosition(adapterCount - 1)
+                ?.let { measureLastItemSpan(layoutManager, it) } ?: 0
+        } else {
+            0
+        }
+        val action = bottomSettleAnchor.onLayoutChanged(
+            nowMs = SystemClock.uptimeMillis(),
+            autoFollow = autoFollowStreaming,
+            itemCount = adapterCount,
+            lastItemHeight = lastItemHeight,
+            recyclerHeight = recyclerChat.height,
+            paddingTop = recyclerChat.paddingTop,
+            paddingBottom = recyclerChat.paddingBottom,
+            canScrollDown = recyclerChat.canScrollVertically(1),
+        )
+        when (action) {
+            StreamingBottomAnchor.LayoutAction.PIN_BOTTOM -> {
+                if (!bottomSettlePinPosted) {
+                    bottomSettlePinPosted = true
+                    recyclerChat.post(bottomSettlePinRunnable)
+                }
+            }
+            StreamingBottomAnchor.LayoutAction.DISARM -> detachBottomSettleObservers()
+            StreamingBottomAnchor.LayoutAction.NONE -> Unit
+        }
+    }
 
     private lateinit var engine: LlamaEngine
     private var generationJob: Job? = null
@@ -143,6 +190,8 @@ class MainActivity : AppCompatActivity() {
     private val messages = mutableListOf<ChatMessage>()
     private var createdWithLocale: String? = null
     private var isLocaleRestart = false
+    private var engineStateObserverJob: Job? = null
+    private var localApiCapsuleObserverJob: Job? = null
     private var isActivityResumed = false
     private var isTopResumed = true
     private var navigatingInternalActivity = false
@@ -173,6 +222,24 @@ class MainActivity : AppCompatActivity() {
             tvDocumentMeta = tvDocumentMeta,
             btnExpandDocumentContext = btnExpandDocumentContext,
             progressDocumentExtract = progressDocumentExtract,
+            loadedVisionSupportOverride = {
+                val selected = LlamaEngine.getSelectedModel(applicationContext)
+                when {
+                    selected.isImage || selected.isTts -> false
+                    isModelReady && loadedModelId == selected.id && ::engine.isInitialized ->
+                        engine.isVisionSupported
+                    else -> null
+                }
+            },
+            isVideoSupported = {
+                val selected = LlamaEngine.getSelectedModel(applicationContext)
+                if (isModelReady && loadedModelId == selected.id && ::engine.isInitialized) {
+                    selected.supportsVideo && engine.isVideoUnderstandingSupported
+                } else {
+                    selected.supportsVideo
+                }
+            },
+            onRouteToMedia = ::handleSelectedMedia,
         )
     }
 
@@ -233,6 +300,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        activeInstanceCount++
         createdWithLocale = LocaleManager.currentLanguage(this).tag
 
         // Roll an outdated stored selection forward to the shipped default
@@ -340,6 +408,14 @@ class MainActivity : AppCompatActivity() {
         syncSelectedModelUi()
         loadingOverlay = findViewById(R.id.loading_overlay)
         tvLoadingText = findViewById(R.id.tv_loading_text)
+        localApiStatusCapsule = LocalApiStatusCapsule(
+            activity = this,
+            container = findViewById(R.id.layout_local_api_capsule),
+            labelView = findViewById(R.id.tv_local_api_capsule_label),
+            copyButton = findViewById(R.id.btn_local_api_capsule_copy),
+            stopButton = findViewById(R.id.btn_local_api_capsule_stop),
+            engineProvider = { if (::engine.isInitialized) engine else null },
+        )
         drawerLayout = findViewById(R.id.drawer_layout)
         recyclerConversations = findViewById(R.id.recycler_conversations)
     }
@@ -416,6 +492,13 @@ class MainActivity : AppCompatActivity() {
         (recyclerChat.itemAnimator as? androidx.recyclerview.widget.SimpleItemAnimator)?.supportsChangeAnimations = false
         recyclerChat.addOnScrollListener(object : RecyclerView.OnScrollListener() {
             override fun onScrollStateChanged(view: RecyclerView, newState: Int) {
+                if (newState == RecyclerView.SCROLL_STATE_DRAGGING ||
+                    newState == RecyclerView.SCROLL_STATE_SETTLING
+                ) {
+                    // User initiated a drag or fling: immediately cancel any
+                    // post-stream settle anchor so we never fight their touch.
+                    cancelBottomSettleAnchor()
+                }
                 if (newState == RecyclerView.SCROLL_STATE_DRAGGING) {
                     // The user grabbed the list: follow only if they are at the bottom.
                     autoFollowStreaming = isChatAtBottom()
@@ -512,6 +595,7 @@ class MainActivity : AppCompatActivity() {
         // it keeps running against a cleared message list (wasted compute, and
         // the new chat's input stays disabled until it finishes). The draw goes
         // with it: its result would otherwise land in the new conversation.
+        cancelBottomSettleAnchor()
         cancelActiveGeneration()
         cancelImageJob()
         conversationLoadJob?.cancel()
@@ -940,18 +1024,95 @@ class MainActivity : AppCompatActivity() {
         scrollToBottom(onlyIfFollowing = true)
     }
 
+    private fun measureLastItemSpan(layoutManager: LinearLayoutManager, view: View): Int {
+        val lp = view.layoutParams as? ViewGroup.MarginLayoutParams
+        val margins = if (lp != null) lp.topMargin + lp.bottomMargin else 0
+        val decorated = layoutManager.getDecoratedBottom(view) - layoutManager.getDecoratedTop(view)
+        val baseHeight = if (decorated > 0) decorated else view.height
+        return baseHeight + margins
+    }
+
+    private fun pinChatToBottomNow(onlyIfFollowing: Boolean) {
+        if (isDestroyed || isFinishing) return
+        if (onlyIfFollowing && !autoFollowStreaming) return
+        val adapterCount = chatAdapter.itemCount
+        if (adapterCount == 0) return
+        val layoutManager = recyclerChat.layoutManager as? LinearLayoutManager ?: return
+        val lastPos = adapterCount - 1
+        val lastView = layoutManager.findViewByPosition(lastPos)
+        val offset = lastView?.let {
+            StreamingBottomAnchor.computeBottomAnchorOffset(
+                recyclerHeight = recyclerChat.height,
+                paddingTop = recyclerChat.paddingTop,
+                paddingBottom = recyclerChat.paddingBottom,
+                lastItemHeight = measureLastItemSpan(layoutManager, it),
+            )
+        }
+        if (offset != null) {
+            layoutManager.scrollToPositionWithOffset(lastPos, offset)
+        } else {
+            recyclerChat.scrollToPosition(lastPos)
+        }
+    }
+
     private fun scrollToBottom(onlyIfFollowing: Boolean = false) {
         recyclerChat.post {
-            if (onlyIfFollowing && !autoFollowStreaming) return@post
-            val adapterCount = chatAdapter.itemCount
-            if (adapterCount == 0) return@post
-            val layoutManager = recyclerChat.layoutManager as? LinearLayoutManager ?: return@post
-            val lastView = layoutManager.findViewByPosition(adapterCount - 1)
-            if (lastView != null) {
-                val offset = recyclerChat.height - recyclerChat.paddingBottom - lastView.height
-                layoutManager.scrollToPositionWithOffset(adapterCount - 1, offset.coerceAtMost(0))
-            } else {
-                recyclerChat.scrollToPosition(adapterCount - 1)
+            pinChatToBottomNow(onlyIfFollowing)
+        }
+    }
+
+    private fun attachBottomSettleObservers(token: Long) {
+        if (!bottomSettleListenerAttached) {
+            recyclerChat.addOnLayoutChangeListener(bottomSettleLayoutListener)
+            bottomSettleListenerAttached = true
+        }
+        bottomSettleTimeoutRunnable?.let { recyclerChat.removeCallbacks(it) }
+        val timeout = Runnable {
+            if (bottomSettleAnchor.onTimeout(token)) {
+                detachBottomSettleObservers()
+            }
+        }
+        bottomSettleTimeoutRunnable = timeout
+        recyclerChat.postDelayed(timeout, StreamingBottomAnchor.DEFAULT_SETTLE_WINDOW_MS)
+    }
+
+    private fun detachBottomSettleObservers() {
+        if (bottomSettleListenerAttached) {
+            recyclerChat.removeOnLayoutChangeListener(bottomSettleLayoutListener)
+            bottomSettleListenerAttached = false
+        }
+        bottomSettleTimeoutRunnable?.let { recyclerChat.removeCallbacks(it) }
+        bottomSettleTimeoutRunnable = null
+        if (bottomSettlePinPosted) {
+            recyclerChat.removeCallbacks(bottomSettlePinRunnable)
+            bottomSettlePinPosted = false
+        }
+    }
+
+    private fun cancelBottomSettleAnchor() {
+        bottomSettleAnchor.cancel()
+        if (::recyclerChat.isInitialized) {
+            detachBottomSettleObservers()
+        }
+    }
+
+    /**
+     * Commits a stream-completion snapshot to [chatAdapter] and, when the user
+     * was following along at the bottom, pins the viewport after `DiffUtil`
+     * commits and keeps a bounded settle observer armed while Markwon's
+     * `TableRowsScheduler` finishes measuring any final `TableRowSpan` rows.
+     */
+    private fun submitCompletedStreamList(shouldFollowBottom: Boolean) {
+        val token = bottomSettleAnchor.beginPendingCommit(shouldFollowBottom)
+        detachBottomSettleObservers()
+        chatAdapter.submitList(messages.toList()) {
+            if (isDestroyed || isFinishing) return@submitList
+            if (bottomSettleAnchor.onCommit(token, SystemClock.uptimeMillis(), autoFollowStreaming)) {
+                attachBottomSettleObservers(token)
+                if (!bottomSettlePinPosted) {
+                    bottomSettlePinPosted = true
+                    recyclerChat.post(bottomSettlePinRunnable)
+                }
             }
         }
     }
@@ -961,6 +1122,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun clearChatUI() {
+        cancelBottomSettleAnchor()
         messages.clear()
         val selectedModel = LlamaEngine.getSelectedModel(applicationContext)
         messages.add(
@@ -1013,8 +1175,35 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun ensureLiveEngineInstance(): Boolean {
+        val currentState = if (::engine.isInitialized) engine.state.value else null
+        if (!MainActivityLifecycleGuard.needsEngineReacquisition(::engine.isInitialized, currentState)) {
+            return false
+        }
+        CriticalLog.log(
+            "chat",
+            "Re-acquiring LlamaEngine (initialized=${::engine.isInitialized}, state=${currentState?.javaClass?.simpleName})"
+        )
+        isModelReady = false
+        loadedModelId = null
+        lastSystemPromptHadImageTool = null
+        engine = LlamaEngine.getInstance(applicationContext)
+        updateDmaPaceMode(resumed = isActivityResumed)
+        observeEngineState()
+        return true
+    }
+
     private fun observeEngineState() {
-        lifecycleScope.launch {
+        localApiCapsuleObserverJob?.cancel()
+        localApiCapsuleObserverJob = lifecycleScope.launch {
+            engine.localApiRunningInfoFlow.collect { info ->
+                if (::localApiStatusCapsule.isInitialized) {
+                    localApiStatusCapsule.render(info)
+                }
+            }
+        }
+        engineStateObserverJob?.cancel()
+        engineStateObserverJob = lifecycleScope.launch {
             engine.state.collect { state ->
                 val activeInference = state is LlamaState.LoadingModel ||
                     state is LlamaState.ProcessingSystemPrompt ||
@@ -1025,6 +1214,9 @@ class MainActivity : AppCompatActivity() {
                 when (state) {
                     is LlamaState.Uninitialized,
                     is LlamaState.Initializing -> {
+                        isModelReady = false
+                        loadedModelId = null
+                        lastSystemPromptHadImageTool = null
                         enableInput(false)
                     }
                     is LlamaState.Initialized -> {
@@ -1346,6 +1538,7 @@ class MainActivity : AppCompatActivity() {
         (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
             .hideSoftInputFromWindow(etInput.windowToken, 0)
         collapseAppBar()
+        cancelBottomSettleAnchor()
         autoFollowStreaming = true
 
         // A chat stream may still be running (the user can send while the
@@ -1806,11 +1999,11 @@ class MainActivity : AppCompatActivity() {
             isQuietReload = false
             reloadStatusMessageId = null
             if (!reloaded) {
+                updateAiStatus(aiMsgId, null)
                 appendAiText(
                     aiMsgId,
                     getString(R.string.tool_image_done_no_reply)
                 )
-                updateAiStatus(aiMsgId, null)
                 return true
             }
         }
@@ -1913,7 +2106,7 @@ class MainActivity : AppCompatActivity() {
         if (isGenerating) {
             chatAdapter.updateStreamingText(id, text)
         } else {
-            chatAdapter.submitList(messages.toList())
+            submitCompletedStreamList(autoFollowStreaming)
         }
     }
 
@@ -1925,7 +2118,7 @@ class MainActivity : AppCompatActivity() {
         val text = if (current.text.isBlank()) extra else current.text.trimEnd() + "\n\n" + extra
         messages[index] = current.copy(text = text, isGenerating = isGenerating)
         chatAdapter.updateStreamingText(id, text)
-        if (!isGenerating) chatAdapter.submitList(messages.toList())
+        if (!isGenerating) submitCompletedStreamList(autoFollowStreaming)
     }
 
     /** Shows (or clears, with null) the display-only status line of a bubble. */
@@ -1978,7 +2171,8 @@ class MainActivity : AppCompatActivity() {
         val mmprojFile = mmprojPathStr?.let { File(it) }
 
         val ggufMissing = !ggufFile.exists()
-        val mmprojMissing = !model.isTextOnly && (mmprojFile == null || !mmprojFile.exists())
+        val mmprojMissing = !model.isTextOnly && !model.mmprojOptionalForInference &&
+            (mmprojFile == null || !mmprojFile.exists())
 
         // modelsExist() also validates bundle payloads (expert layers + draft),
         // so a partially-downloaded flow-through model is treated as "not
@@ -2057,17 +2251,23 @@ class MainActivity : AppCompatActivity() {
 
     private fun handleSelectedMedia(uri: Uri) {
         lifecycleScope.launch {
-            val mime = withContext(Dispatchers.IO) {
-                try {
+            val (mime, displayName) = withContext(Dispatchers.IO) {
+                val resolvedMime = try {
                     contentResolver.getType(uri).orEmpty()
                 } catch (e: Exception) {
                     Log.w(TAG, "Failed to resolve media MIME type", e)
                     ""
                 }
+                val resolvedName = if (MediaAttachmentHelper.needsDisplayNameFallback(resolvedMime)) {
+                    MediaAttachmentHelper.getFileName(this@MainActivity, uri)
+                } else {
+                    null
+                }
+                resolvedMime to resolvedName
             }
             if (isDestroyed || isFinishing) return@launch
             val selected = LlamaEngine.getSelectedModel(applicationContext)
-            when (MediaAttachmentHelper.classifyMediaMime(mime)) {
+            when (MediaAttachmentHelper.classifyMediaMime(mime, displayName)) {
                 MediaAttachmentHelper.MediaKind.VIDEO -> {
                     if (!selected.supportsVideo) {
                         Toast.makeText(this@MainActivity, R.string.video_only_v46, Toast.LENGTH_LONG).show()
@@ -2102,8 +2302,24 @@ class MainActivity : AppCompatActivity() {
             return false
         }
         val selected = LlamaEngine.getSelectedModel(applicationContext)
+        val reacquired = ensureLiveEngineInstance()
         val budgetReload = LlamaEngine.consumeRuntimeReloadPending(applicationContext)
-        if (isModelReady && loadedModelId == selected.id && !budgetReload) return true
+        val configStale = ServerFirstChatBridge.needsRuntimeConfigReload(
+            isModelReady = isModelReady,
+            loadedContextSize = engine.getLoadedContextSize(),
+            desiredContextSize = LlamaEngine.getContextSize(applicationContext),
+            loadedElasticResize = engine.getLoadedElasticResize(),
+            desiredElasticResize = LlamaEngine.isElasticResizeEnabled(applicationContext),
+            loadedMemoryBudgetMb = engine.getLoadedMemoryBudgetMb(),
+            desiredMemoryBudgetMb = LlamaEngine.getEffectiveMemoryBudgetMb(applicationContext),
+        )
+        val liveEngineReady = MainActivityLifecycleGuard.isLiveEngineReadyForSend(
+            activityModelReady = isModelReady,
+            engineInitialized = ::engine.isInitialized,
+            engineIsReady = ::engine.isInitialized && engine.isReady,
+            engineState = if (::engine.isInitialized) engine.state.value else null,
+        )
+        if (liveEngineReady && !reacquired && loadedModelId == selected.id && !budgetReload && !configStale) return true
         pendingMediaUri = uri
         pendingMediaFromShare = fromShare
         if (!LlamaEngine.modelsExist(applicationContext, selected)) {
@@ -2325,12 +2541,28 @@ class MainActivity : AppCompatActivity() {
 
         // A changed memory budget is only consumed while loading the model, so
         // force one reload on the next request instead of reusing the old one.
+        val reacquired = ensureLiveEngineInstance()
         val budgetReload = LlamaEngine.consumeRuntimeReloadPending(applicationContext)
+        val configStale = ServerFirstChatBridge.needsRuntimeConfigReload(
+            isModelReady = isModelReady,
+            loadedContextSize = engine.getLoadedContextSize(),
+            desiredContextSize = LlamaEngine.getContextSize(applicationContext),
+            loadedElasticResize = engine.getLoadedElasticResize(),
+            desiredElasticResize = LlamaEngine.isElasticResizeEnabled(applicationContext),
+            loadedMemoryBudgetMb = engine.getLoadedMemoryBudgetMb(),
+            desiredMemoryBudgetMb = LlamaEngine.getEffectiveMemoryBudgetMb(applicationContext),
+        )
+        val liveEngineReady = MainActivityLifecycleGuard.isLiveEngineReadyForSend(
+            activityModelReady = isModelReady,
+            engineInitialized = ::engine.isInitialized,
+            engineIsReady = ::engine.isInitialized && engine.isReady,
+            engineState = if (::engine.isInitialized) engine.state.value else null,
+        )
         CriticalLog.log(
             "chat",
-            "handleUserInput: isModelReady=$isModelReady loaded=$loadedModelId " +
-                "selected=${selected.id} budgetReload=$budgetReload " +
-                "expectedTool=${lastSystemPromptHadImageTool}"
+            "handleUserInput: isModelReady=$isModelReady liveReady=$liveEngineReady reacquired=$reacquired " +
+                "loaded=$loadedModelId selected=${selected.id} budgetReload=$budgetReload " +
+                "configStale=$configStale expectedTool=${lastSystemPromptHadImageTool}"
         )
         // isModelReady only says *a* model is loaded; it says nothing about
         // whether the prompt currently inside it carries the image tool. Every
@@ -2341,7 +2573,7 @@ class MainActivity : AppCompatActivity() {
         val appliedTool = lastSystemPromptHadImageTool
         val promptStaleForTool = appliedTool != null &&
             appliedTool != LlamaEngine.isImageToolEnabled(applicationContext)
-        if (isModelReady && loadedModelId == selected.id && !budgetReload && !promptStaleForTool) {
+        if (liveEngineReady && !reacquired && loadedModelId == selected.id && !budgetReload && !configStale && !promptStaleForTool) {
             clearAttachedDocument()
             sendPrompt(userMsg, attachedDoc = effectiveDoc, promptOverride = promptOverride)
             return
@@ -2626,6 +2858,7 @@ class MainActivity : AppCompatActivity() {
         val mediaFromShare = pendingMediaFromShare
         if (pendingText == null && mediaUri == null) return
         if (isInlineModelLoad) return
+        cancelBottomSettleAnchor()
         autoFollowStreaming = true
         isInlineModelLoad = true
         enableInput(false)
@@ -2825,6 +3058,7 @@ class MainActivity : AppCompatActivity() {
         attachedDoc: DocumentTextExtractor.ExtractedDocument? = null,
         promptOverride: String? = null
     ) {
+        cancelBottomSettleAnchor()
         autoFollowStreaming = true
         etInput.clearFocus()
         (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
@@ -2873,7 +3107,7 @@ class MainActivity : AppCompatActivity() {
         val pendingRefresh = contextRefreshJob
         generationJob = lifecycleScope.launch(Dispatchers.Default) {
             pendingRefresh?.join()
-            if (resetStatsForTextOnlyTurn && isFirstUserTurn) {
+            if (resetStatsForTextOnlyTurn && isFirstUserTurn && engine.isReady) {
                 val expected = expectedChatSystemPrompt()
                 if (engine.appliedSystemPrompt != expected) {
                     try {
@@ -2885,6 +3119,19 @@ class MainActivity : AppCompatActivity() {
                         Log.w(TAG, "Failed to refresh stale system prompt before send", e)
                     }
                 }
+            }
+            if (!engine.isReady || engine.state.value is LlamaState.Uninitialized) {
+                Log.w(TAG, "Aborting sendPrompt: engine is no longer ready (${engine.state.value.javaClass.simpleName})")
+                withContext(Dispatchers.Main) {
+                    chatAdapter.clearActiveAiMessage()
+                    removeMessage(aiMsgId)
+                    ensureLiveEngineInstance()
+                    isModelReady = false
+                    loadedModelId = null
+                    lastSystemPromptHadImageTool = null
+                    enableInput(true)
+                }
+                return@launch
             }
             val inferenceStartNs = System.nanoTime()
             if (resetStatsForTextOnlyTurn) engine.resetPerformanceStats()
@@ -2932,11 +3179,21 @@ class MainActivity : AppCompatActivity() {
                             decodeTokensPerSecond = decodeRate,
                             totalMs = totalMs
                         ) else null
-                        val contextTruncated = cause == null &&
-                            runCatching { engine.wasLastGenerationTruncated() }.getOrDefault(false)
+                        val truncationReason = if (cause == null) {
+                            try {
+                                engine.lastGenerationTruncationReason()
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Throwable) {
+                                TruncationReason.NONE
+                            }
+                        } else {
+                            TruncationReason.NONE
+                        }
                         withContext(Dispatchers.Main) {
                             val index = messages.indexOfFirst { it.id == aiMsgId }
                             if (index >= 0) {
+                                val shouldFollowBottom = autoFollowStreaming
                                 // Keep whatever the collector last rendered
                                 // (protocol already stripped); a cancelled or
                                 // failed stream must not paint the raw bytes.
@@ -2946,18 +3203,35 @@ class MainActivity : AppCompatActivity() {
                                     metrics = metrics,
                                     status = null
                                 )
+                                chatAdapter.setGeneratingDone(aiMsgId)
+                                chatAdapter.clearActiveAiMessage()
+                                enableInput(true)
+                                submitCompletedStreamList(shouldFollowBottom)
+                            } else {
+                                chatAdapter.setGeneratingDone(aiMsgId)
+                                if (generationJob?.isActive != true) {
+                                    chatAdapter.clearActiveAiMessage()
+                                }
+                                if (!isLoadingConversation && !isBusy()) {
+                                    enableInput(true)
+                                }
                             }
-                            chatAdapter.setGeneratingDone(aiMsgId)
-                            chatAdapter.clearActiveAiMessage()
-                            chatAdapter.submitList(messages.toList())
-                            enableInput(true)
-                            followStreamingIfAtBottom()
-                            if (contextTruncated) {
-                                Toast.makeText(
-                                    this@MainActivity,
-                                    R.string.context_limit_reached,
-                                    Toast.LENGTH_LONG
-                                ).show()
+                            when (truncationReason) {
+                                TruncationReason.CONTEXT_LIMIT -> {
+                                    Toast.makeText(
+                                        this@MainActivity,
+                                        R.string.context_limit_reached,
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                                TruncationReason.OUTPUT_TOKEN_LIMIT -> {
+                                    Toast.makeText(
+                                        this@MainActivity,
+                                        R.string.output_limit_reached,
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                                TruncationReason.NONE -> Unit
                             }
                         }
                         persistCurrentConversation()
@@ -3161,8 +3435,31 @@ class MainActivity : AppCompatActivity() {
             clearChatUI()
             updateUIForModelType()
             pendingRestore = currentConversationId != null
-        } else if (LlamaEngine.getSelectedModel(applicationContext).supportsThinking) {
-            refreshThinkButton()
+        } else {
+            val selected = LlamaEngine.getSelectedModel(applicationContext)
+            if (selected.supportsThinking) {
+                refreshThinkButton()
+            }
+            if (returningFromInternal && !selected.isImage && !selected.isTts) {
+                lifecycleScope.launch {
+                    val hasDiskVision = withContext(Dispatchers.IO) {
+                        LlamaEngine.hasVisionSupport(applicationContext, selected)
+                    }
+                    if (isDestroyed || isFinishing) return@launch
+                    val current = LlamaEngine.getSelectedModel(applicationContext)
+                    if (current.id != selected.id) return@launch
+                    val effectiveVision = if (isModelReady && loadedModelId == current.id && ::engine.isInitialized) {
+                        engine.isVisionSupported
+                    } else {
+                        hasDiskVision
+                    }
+                    tvTitle.setText(if (effectiveVision) R.string.app_title else R.string.app_title_text)
+                    val showImageBtn = effectiveVision && !isImageMode()
+                    btnImage.visibility = if (showImageBtn) View.VISIBLE else View.GONE
+                    btnImage.isEnabled = showImageBtn && etInput.isEnabled
+                    refreshWelcomeCard(!effectiveVision)
+                }
+            }
         }
         if (!prepareChatAfterSettingsLoad() && pendingRestore && engine.isReady) {
             restoreCurrentConversationHistory()
@@ -3246,8 +3543,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        cancelBottomSettleAnchor()
         updateKeepScreenOn(false)
         otaUpdateCoordinator.dismissDialogs()
+        if (::localApiStatusCapsule.isInitialized) {
+            localApiStatusCapsule.dismissDialogs()
+        }
         // Never let the image stack go away underneath a running draw; the job
         // outlives this Activity and finishes on the native thread it owns.
         val imageBusy = imageJob?.isActive == true || imageStackCoordinator.isGenerating
@@ -3256,7 +3557,15 @@ class MainActivity : AppCompatActivity() {
         } else {
             imageStackCoordinator.releaseImageEngine()
         }
-        if (isFinishing && !isLocaleRestart && ::engine.isInitialized) {
+        val remaining = (activeInstanceCount - 1).coerceAtLeast(0)
+        activeInstanceCount = remaining
+        if (MainActivityLifecycleGuard.shouldDestroySharedEngineOnMainDestroy(
+                activeInstancesAfterDecrement = remaining,
+                isFinishing = isFinishing,
+                isChangingConfigurations = isChangingConfigurations,
+                isLocaleRestart = isLocaleRestart,
+            ) && ::engine.isInitialized
+        ) {
             engine.destroy()
         }
         super.onDestroy()
@@ -3264,6 +3573,7 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private val TAG = MainActivity::class.java.simpleName
+        private var activeInstanceCount = 0
         private const val STREAM_PERSIST_INTERVAL_MS = 1000L
         private const val STATE_CURRENT_CONVERSATION = "state_current_conversation"
         private const val KEY_IMAGE_PROMPTS = "recent_image_prompts"

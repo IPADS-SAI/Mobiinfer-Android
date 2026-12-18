@@ -242,6 +242,11 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     set_tests_properties(test-spec-io-adaptive PROPERTIES TIMEOUT 60)
     llama_build_and_test(test-sampling-248k-fast.cpp)
     set_tests_properties(test-sampling-248k-fast PROPERTIES TIMEOUT 60)
+    llama_build_and_test(test-residual-proj.cpp)
+    target_include_directories(test-residual-proj PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src
+        ${CMAKE_CURRENT_SOURCE_DIR}/../vendor)
+    set_tests_properties(test-residual-proj PROPERTIES TIMEOUT 60)
 endif()
 
 llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp)
@@ -502,6 +507,7 @@ foreach(test IN ITEMS test-moe-fixture-a test-moe-fixture-b)
         ${PROJECT_SOURCE_DIR}/src
         ${PROJECT_SOURCE_DIR}/include
         ${PROJECT_SOURCE_DIR}/ggml/include
+        ${PROJECT_SOURCE_DIR}/ggml/src
         ${PROJECT_SOURCE_DIR}/vendor)
     target_link_libraries(${test} PRIVATE llama ggml)
     target_compile_features(${test} PRIVATE cxx_std_17)
@@ -579,13 +585,19 @@ target_compile_features(test-moe-crc-cache PRIVATE cxx_std_17)
 llama_test(test-moe-crc-cache)
 set_tests_properties(test-moe-crc-cache PROPERTIES TIMEOUT 30)
 
-add_executable(test-moe-dsp-slot-fastpath test-moe-dsp-slot-fastpath.cpp ../src/llama-moe-env.cpp)
+add_executable(test-moe-dsp-slot-fastpath
+    test-moe-dsp-slot-fastpath.cpp
+    ../src/llama-moe-chunk-pager.cpp
+    ../src/llama-moe-env.cpp
+    ../ggml/src/ggml-hexagon/htp-repack.cpp)
 target_include_directories(test-moe-dsp-slot-fastpath PRIVATE
     ${PROJECT_SOURCE_DIR}/src
     ${PROJECT_SOURCE_DIR}/include
     ${PROJECT_SOURCE_DIR}/ggml/include
+    ${PROJECT_SOURCE_DIR}/ggml/src
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon
     ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp)
-target_link_libraries(test-moe-dsp-slot-fastpath PRIVATE ggml)
+target_link_libraries(test-moe-dsp-slot-fastpath PRIVATE ggml Threads::Threads)
 llama_test(test-moe-dsp-slot-fastpath)
 set_tests_properties(test-moe-dsp-slot-fastpath PROPERTIES TIMEOUT 30)
 
@@ -787,6 +799,16 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/include)
     llama_test(test-spec-runtime-config)
     set_tests_properties(test-spec-runtime-config PROPERTIES TIMEOUT 30)
+
+    add_executable(test-minicpm5-moe test-minicpm5-moe.cpp)
+    target_compile_features(test-minicpm5-moe PRIVATE cxx_std_17)
+    target_include_directories(test-minicpm5-moe PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src
+        ${CMAKE_CURRENT_SOURCE_DIR}/../include
+        ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/include)
+    target_link_libraries(test-minicpm5-moe PRIVATE llama)
+    llama_test(test-minicpm5-moe)
+    set_tests_properties(test-minicpm5-moe PROPERTIES TIMEOUT 60)
 
     add_executable(test-perf-timer-mid-decode-sync test-perf-timer-mid-decode-sync.cpp)
     target_include_directories(test-perf-timer-mid-decode-sync PRIVATE

@@ -782,12 +782,150 @@ static void test_qwen4_miss_curve_convergence() {
     CHECK(late_moves <= 6);
 }
 
+// ── 6. Coarse K=4 3-chunk floor (no 180->120 musical-chairs ring) ───────────
+static void test_coarse_k4_three_chunk_floor_and_pressure_relax() {
+    SECTION("R6: coarse K=4 preserves 3-chunk floor at budget>=3*N, relaxes under pressure");
+    constexpr int32_t N_LAYERS    = 40;
+    constexpr int32_t K_CHUNKS    = 4;
+    constexpr int32_t CHUNK_SLOTS = 60;
+    constexpr int32_t BUDGET      = 128; // 32 layers @ 3 chunks (180) + 8 layers @ 4 chunks (240)
+
+    chunk_pager::config c;
+    c.n_layers            = N_LAYERS;
+    c.slots_per_layer     = K_CHUNKS * CHUNK_SLOTS;
+    c.slots_per_chunk     = CHUNK_SLOTS;
+    c.base_chunks         = 1;
+    c.max_resident_chunks = BUDGET;
+    chunk_pager pager(c);
+
+    // Provision 3 chunks/layer (120) + 8 bonus 4th chunks on L0..L7 (total 128).
+    int64_t age = 1;
+    for (int32_t g = 1; g < 3; ++g) {
+        for (int32_t l = 0; l < N_LAYERS; ++l) {
+            pager.apply_alloc(l, g, age++);
+            pager.set_live_slots(l, g, CHUNK_SLOTS);
+        }
+    }
+    for (int32_t l = 0; l < 8; ++l) {
+        pager.apply_alloc(l, 3, age++);
+        pager.set_live_slots(l, 3, CHUNK_SLOTS);
+    }
+    CHECK(pager.resident_chunks() == BUDGET);
+
+    chunk_pager::rebalance_config rcfg;
+    rcfg.enabled               = true;
+    rcfg.min_floor_chunks      = 0; // auto floor
+    rcfg.warmup_steps          = 8;
+    rcfg.cooldown_steps        = 12;
+    rcfg.global_cooldown_steps = 1;
+    pager.set_rebalance_config(rcfg);
+
+    // At resident=128 >= 3*40=120 on K=4, auto floor MUST be 3 chunks (never strip 3->2).
+    CHECK(pager.effective_rebalance_floor() == 3);
+
+    // Case A: L13 (3 chunks) has high misses, L0..L7 (4 chunks) are ALSO busy (miss=2.0),
+    // while L20..L39 (3 chunks) have 0 misses. Rebalance MUST NOT strip any 3-chunk layer to 2!
+    for (int step = 0; step < 12; ++step) {
+        for (int32_t l = 0; l < N_LAYERS; ++l) {
+            int32_t m = 0;
+            if (l < 8) m = 2;
+            else if (l == 13) m = 2;
+            pager.note_layer_access(l, 24, m);
+        }
+    }
+    CHECK(!pager.has_rebalance_candidate(age + 10));
+    CHECK(pager.next(age + 10).none());
+
+    // Case B: If a 4-chunk layer (L7) cools down to 0 misses while L13 (3 chunks) misses 3/step,
+    // L7 CAN still donate its 4th chunk (4->3) to L13 (3->4), keeping all layers >= 3 chunks!
+    for (int step = 0; step < 40; ++step) {
+        for (int32_t l = 0; l < N_LAYERS; ++l) {
+            int32_t m = 0;
+            if (l < 7) m = 2;
+            else if (l == 7) m = 0;
+            else if (l == 13) m = 3;
+            pager.note_layer_access(l, 24, m);
+        }
+    }
+    ++age;
+    CHECK(pager.has_rebalance_candidate(age));
+    const auto a_free = pager.next(age);
+    CHECK(a_free.k == chunk_pager::kind::free && a_free.why == chunk_pager::reason::rebalance_free);
+    CHECK(a_free.layer == 7 && a_free.chunk >= 1 && a_free.chunk < K_CHUNKS);
+    pager.apply_free(a_free.layer, a_free.chunk, age, a_free.why);
+    const auto a_alloc = pager.next(age);
+    CHECK(a_alloc.k == chunk_pager::kind::alloc && a_alloc.why == chunk_pager::reason::rebalance_alloc);
+    CHECK(a_alloc.layer == 13 && a_alloc.chunk == 3);
+    pager.apply_alloc(a_alloc.layer, a_alloc.chunk, age);
+    CHECK(pager.resident_chunks_in_layer(7) == 3);
+    CHECK(pager.resident_chunks_in_layer(13) == 4);
+    for (int32_t l = 0; l < N_LAYERS; ++l) {
+        CHECK(pager.resident_chunks_in_layer(l) >= 3);
+    }
+
+    // Case C: If memory pressure shrinks resident_total_ below 3*40=120 (e.g. 110 chunks),
+    // auto floor automatically relaxes back to 2 chunks so 2..3-chunk rebalancing still works.
+    pager.set_budget(110);
+    ++age;
+    while (pager.resident_chunks() > 110) {
+        const auto a = pager.next(age);
+        CHECK(a.k == chunk_pager::kind::free);
+        pager.apply_free(a.layer, a.chunk, age, a.why);
+    }
+    CHECK(pager.resident_chunks() == 110);
+    CHECK(pager.effective_rebalance_floor() == 2);
+}
+
+// ── 7. Stage-2 0-miss access reporting decays miss_ema cleanly ──────────────
+static void test_stage2_zero_miss_access_decay() {
+    SECTION("R7: reporting 0-miss Stage-2 steps decays miss_ema (prevents false rebalance)");
+    chunk_pager::config c;
+    c.n_layers            = 4;
+    c.slots_per_layer     = 96;
+    c.slots_per_chunk     = 16;
+    c.base_chunks         = 1;
+    c.max_resident_chunks = 12; // 3 chunks/layer
+    chunk_pager pager(c);
+
+    int64_t age = 1;
+    for (int32_t g = 1; g < 3; ++g) {
+        for (int32_t l = 0; l < 4; ++l) {
+            pager.apply_alloc(l, g, age++);
+            pager.set_live_slots(l, g, 16);
+        }
+    }
+    chunk_pager::rebalance_config rcfg;
+    rcfg.enabled               = true;
+    rcfg.ema_alpha             = 0.1;
+    rcfg.warmup_steps          = 8;
+    rcfg.min_floor_chunks      = 2;
+    pager.set_rebalance_config(rcfg);
+
+    // Initial cold ramp: L0 misses 3/step for 10 steps, then enters Stage-2 DSP hits
+    // where 19/20 steps have 0 misses and 1/20 misses once.
+    for (int s = 0; s < 10; ++s) {
+        pager.note_layer_access(0, 24, 3);
+        for (int32_t l = 1; l < 4; ++l) pager.note_layer_access(l, 24, 0);
+    }
+    CHECK(pager.layer_miss_ema(0) > 2.0);
+
+    // Reporting 0-miss Stage-2 hits drives miss_ema below rebalance threshold (no bogus steals).
+    for (int s = 0; s < 60; ++s) {
+        pager.note_layer_access(0, 24, (s % 20 == 19) ? 1 : 0);
+        for (int32_t l = 1; l < 4; ++l) pager.note_layer_access(l, 24, 0);
+    }
+    CHECK(pager.layer_miss_ema(0) < 0.25);
+    CHECK(!pager.has_rebalance_candidate(age + 10));
+}
+
 int main() {
     test_validation_and_guards();
     test_quant_group_isolation();
     test_skewed_zipf_40_layers();
     test_domain_shift_smooth_migration();
     test_qwen4_miss_curve_convergence();
+    test_coarse_k4_three_chunk_floor_and_pressure_relax();
+    test_stage2_zero_miss_access_decay();
 
     std::fprintf(stderr, "CHUNK-PAGER-REBALANCE %s (%d failure(s))\n",
                  g_failures == 0 ? "PASS" : "FAIL", g_failures);

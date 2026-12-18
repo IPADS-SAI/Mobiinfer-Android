@@ -1980,6 +1980,17 @@ json server_task_result_apply_lora::to_json() {
 }
 
 //
+// server_task_result_set_residual_proj
+//
+
+json server_task_result_set_residual_proj::to_json() {
+    return json {
+        { "success",       ok },
+        { "state_changed", state_changed },
+    };
+}
+
+//
 // server_prompt_cache
 //
 size_t server_prompt_cache::size() const {

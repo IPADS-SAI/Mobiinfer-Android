@@ -2367,6 +2367,16 @@ void llama_context::graph_cache_invalidate() {
     if (active_graph_slot != 0) {
         graph_cache_activate(0);
     }
+    bool need_rproj_sync = false;
+    for (const auto & entry : graph_cache) {
+        if (entry.res && entry.res->has_residual_proj()) {
+            need_rproj_sync = true;
+            break;
+        }
+    }
+    if (need_rproj_sync && sched) {
+        ggml_backend_sched_synchronize(sched.get());
+    }
     for (auto & entry : graph_cache) {
         entry.valid        = false;
         entry.layout_epoch = {};
@@ -2381,6 +2391,16 @@ void llama_context::graph_cache_clear() {
     if (!graph_cache.empty()) {
         if (active_graph_slot != 0 && sched) {
             graph_cache_activate(0);
+        }
+        bool need_rproj_sync = false;
+        for (const auto & entry : graph_cache) {
+            if (entry.res && entry.res->has_residual_proj()) {
+                need_rproj_sync = true;
+                break;
+            }
+        }
+        if (need_rproj_sync && sched) {
+            ggml_backend_sched_synchronize(sched.get());
         }
         for (auto & entry : graph_cache) {
             if (entry.sched_slot) {
@@ -2587,6 +2607,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
+        if (res->has_residual_proj() && sched) {
+            ggml_backend_sched_synchronize(sched.get());
+        }
         res->reset();
 
         ggml_backend_sched_reset(sched.get());
@@ -5042,6 +5065,8 @@ llm_graph_params llama_context::graph_params(
             const llama_memory_context_i * mctx,
                           llm_graph_type   gtype,
                           bool             reserve) const {
+    const auto rproj_snap = model.get_residual_proj_snapshot();
+
     return {
         /*.arch        =*/ model.arch,
         /*.ctx         =*/ this,
@@ -5062,9 +5087,12 @@ llm_graph_params llama_context::graph_params(
         // 两处不一致 → 张量所指的槽段与实际写入的槽段错位 → 静默读错专家权重。
         // n_tokens 本身不足以判断（单 token 的 prefill 与 decode 都是 1），
         // 所以用运行期解析出来的同一个 window_max_rows。
-        /*.moe_decode_phase =*/ moe_slots != nullptr && moe_slots->decode_window() > 0 &&
-                                (int64_t) ubatch.n_tokens <= moe_slots->window_max_rows(),
-        /*.moe_window_max_rows =*/ moe_slots != nullptr && moe_slots->decode_window() > 0
+        /*.moe_decode_phase =*/ moe_slots != nullptr &&
+                                (moe_slots->full_resident_identity() ||
+                                 (moe_slots->decode_window() > 0 &&
+                                  (int64_t) ubatch.n_tokens <= moe_slots->window_max_rows())),
+        /*.moe_window_max_rows =*/ moe_slots != nullptr && moe_slots->decode_window() > 0 &&
+                                   !moe_slots->full_resident_identity()
                                    ? moe_slots->window_max_rows() : 0,
         /*.moe_prefill_warmed =*/ moe_slots != nullptr && moe_slots->prefill_cache_warmed(),
         /*.moe_prefill_pf_all_rows =*/ moe_slots != nullptr ? moe_slots->prefill_prefetch_all_rows_for_chunk() : -1,
@@ -5073,6 +5101,9 @@ llm_graph_params llama_context::graph_params(
             : 0,
         /*.moe_window_generation =*/ moe_slots != nullptr ? moe_slots->window_generation() : 0,
         /*.moe_dsp_fastpath_generation =*/ moe_slots != nullptr ? moe_slots->dsp_fastpath_generation() : 0,
+        /*.residual_proj_generation =*/ rproj_snap.gen,
+        /*.residual_proj_scale =*/ rproj_snap.scale,
+        /*.residual_proj =*/ rproj_snap.proj,
         /*.cross       =*/ &cross,
         // draft-pool A4: aux head rows. The rows are not part of the batch; the graph only needs
         // the row count and the stable host buffer pointer. Both are part of allow_reuse(), so
@@ -6712,11 +6743,13 @@ int64_t llama_context::moe_total_miss() const {
 }
 
 int32_t llama_context::moe_window_max_rows() const {
-    return (moe_slots && moe_slots->decode_window() > 0) ? moe_slots->window_max_rows() : 0;
+    return (moe_slots && moe_slots->decode_window() > 0 && !moe_slots->full_resident_identity())
+        ? moe_slots->window_max_rows()
+        : 0;
 }
 
 bool llama_context::moe_get_io_telemetry(llama_moe_io_telemetry * out) const {
-    if (!moe_slots || !out) {
+    if (!moe_slots || !out || moe_slots->full_resident_identity()) {
         return false;
     }
     const int32_t win_w = (int32_t) moe_slots->decode_window();

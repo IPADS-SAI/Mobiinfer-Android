@@ -100,11 +100,18 @@ public:
     // or 0 on bind/start failure.
     int startLocalApi(int port, const std::string & api_key);
     int startLocalApi(int port, const std::string & api_key, const std::string & bind_host);
+    // Atomically stops only the HTTP listener (preserving server_context, MoE
+    // weights, and KV cache untouched in RAM) and re-binds the requested
+    // (bind_host, port, api_key).
+    int rebindLocalApi(const std::string & bind_host, int port, const std::string & api_key);
     int localApiPort() const;
     std::string localApiBindHost() const;
+    std::string localApiInternalToken() const;
     void stopLocalApi();
     std::string lastError() const;
     void setThinking(bool enabled);
+    void setSamplingTemperature(float temp);
+    bool setResidualProjection(const std::string & path, float scale);
     void setSystemPrompt(const std::string & text);
     void addImage(const uint8_t * data, size_t size);
     void submit(const std::string & text, int n_predict);

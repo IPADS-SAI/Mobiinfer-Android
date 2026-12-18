@@ -145,12 +145,21 @@ data class PrefillProgress(
         fun estimatedQwen35PeakKvMb(contextSize: Int): Int =
             ((contextSize.toLong() * 10_880L + (1024L * 1024L - 1L)) / (1024L * 1024L)).toInt()
 
+        /**
+         * Estimated peak MiniCPM5-15B-A2.5B Q8_0 KV footprint in MiB at full
+         * [contextSize] (28 full-attention layers * 544 B/tok = 15,232 B/tok;
+         * 2 KV heads x 128 head_dim; DSpark draft auto-suspends above 32K, so
+         * target Q8_0 KV dominates at 64K–128K: ~952 MiB @ 64K, ~1904 MiB @ 128K).
+         */
+        fun estimatedMiniCpm5PeakKvMb(contextSize: Int): Int =
+            ((contextSize.toLong() * 15_232L + (1024L * 1024L - 1L)) / (1024L * 1024L)).toInt()
+
         /** Model-aware peak Q8_0 KV footprint estimate in MiB for ultra-long context hints. */
         fun estimatedUltraLongPeakKvMb(contextSize: Int, modelId: String?): Int =
-            if (modelId?.startsWith("qwen35-") == true) {
-                estimatedQwen35PeakKvMb(contextSize)
-            } else {
-                estimatedQwen4PeakKvMb(contextSize)
+            when {
+                modelId?.startsWith("qwen35-") == true -> estimatedQwen35PeakKvMb(contextSize)
+                modelId?.startsWith("minicpm5-15b-") == true -> estimatedMiniCpm5PeakKvMb(contextSize)
+                else -> estimatedQwen4PeakKvMb(contextSize)
             }
     }
 }

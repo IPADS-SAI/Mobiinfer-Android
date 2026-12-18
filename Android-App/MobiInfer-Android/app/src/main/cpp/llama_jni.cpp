@@ -32,6 +32,7 @@
 #include "mtmd-helper.h"
 #include "q4-trace.h"
 #include "q4-diag.h"
+#include "moe_config.h"
 #include "moe_runtime.h"
 #include "moe_kvsnap.h"
 #include "moe_pressure_bridge.h"
@@ -407,11 +408,15 @@ constexpr int   TIGHT_VMEM_CONTEXT_SIZE     = 2048;
 // applied via mtmd_context_params.image_max_tokens, which rewrites
 // image_max_pixels = tokens * patch_area (clip-model.h).
 constexpr int   TIGHT_VMEM_IMAGE_MAX_TOKENS = 1024;
-// Aligned with the model's generation_config.json (do_sample=true,
-// temperature=0.7, top_k=0, top_p=1.0, repetition_penalty=1.0). top_k=0 and
-// top_p=1.0 effectively disable those filters, so sampling is pure
-// temperature-only as the model card recommends.
-constexpr float DEFAULT_SAMPLER_TEMP    = 0.7f;
+// Live in-app sampling temperature (0.0 = deterministic greedy, 0.6 = balanced
+// default). Stored atomically so UI slider changes never race with llamaDispatcher
+// owning g_moe_runtime or g_sampler; applied automatically on the next turn.
+static std::atomic<float>                 g_sampling_temperature{mobiinfer::kSamplingTempDefault};
+static float                              g_sampler_applied_temp = -1.0f;
+static mobiinfer::RuntimeSamplingOverride g_dense_sampling_override{};
+static std::mutex                         g_residual_proj_mtx;
+static std::string                        g_residual_proj_path;
+static float                              g_residual_proj_scale = 0.0f;
 
 static llama_model                      * g_model;
 static llama_context                    * g_context;
@@ -1041,6 +1046,43 @@ Java_com_mobiinfer_demo_LlamaEngine_startLocalApiWithHostNative(
 
 extern "C"
 JNIEXPORT jint JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_rebindLocalApiNative(
+        JNIEnv * env, jobject, jstring host, jint port, jstring key) {
+    if (!g_moe_runtime) return -1;
+    std::string bind_host = MoeRuntime::kLocalApiLoopbackHost;
+    if (host != nullptr) {
+        ScopedJniUtfChars host_chars(env, host);
+        if (!host_chars) return 0;
+        try {
+            bind_host = host_chars.str();
+        } catch (...) {
+            return 0;
+        }
+    }
+    if (!MoeRuntime::isValidLocalApiBindHost(bind_host)) {
+        LOGw("Rejecting unsupported local API bind host: '%s'", bind_host.c_str());
+        return -3;
+    }
+    std::string api_key;
+    if (key != nullptr) {
+        ScopedJniUtfChars key_chars(env, key);
+        if (!key_chars) return 0;
+        try {
+            api_key = key_chars.str();
+        } catch (...) {
+            return 0;
+        }
+    }
+    try {
+        return g_moe_runtime->rebindLocalApi(bind_host, static_cast<int>(port), api_key);
+    } catch (const std::exception & e) {
+        LOGe("Cannot rebind local API on %s:%d: %s", bind_host.c_str(), static_cast<int>(port), e.what());
+        return 0;
+    }
+}
+
+extern "C"
+JNIEXPORT jint JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_localApiPortNative(JNIEnv *, jobject) {
     return g_moe_runtime ? g_moe_runtime->localApiPort() : 0;
 }
@@ -1050,6 +1092,13 @@ JNIEXPORT jstring JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_localApiBindHostNative(JNIEnv * env, jobject) {
     const std::string host = g_moe_runtime ? g_moe_runtime->localApiBindHost() : "";
     return env->NewStringUTF(host.c_str());
+}
+
+extern "C"
+JNIEXPORT jstring JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_localApiInternalTokenNative(JNIEnv * env, jobject) {
+    const std::string token = g_moe_runtime ? g_moe_runtime->localApiInternalToken() : "";
+    return env->NewStringUTF(token.c_str());
 }
 
 extern "C"
@@ -1255,6 +1304,20 @@ Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_pa
                 model_path, g_experts_path, memory_budget_mb, g_requested_context_size,
                 g_image_min_tokens, g_image_max_tokens,
                 g_elastic_resize_enabled.load(std::memory_order_acquire));
+            runtime->setSamplingTemperature(
+                g_sampling_temperature.load(std::memory_order_acquire));
+            {
+                std::string rp_path;
+                float rp_scale = 0.0f;
+                {
+                    std::lock_guard<std::mutex> lock(g_residual_proj_mtx);
+                    rp_path = g_residual_proj_path;
+                    rp_scale = g_residual_proj_scale;
+                }
+                if (rp_scale > 0.0f && !rp_path.empty()) {
+                    runtime->setResidualProjection(rp_path, rp_scale);
+                }
+            }
             std::shared_ptr<llama_kv_snapshot_store> snap_store;
             std::shared_ptr<std::atomic<bool>>       snap_flag;
             {
@@ -1481,6 +1544,75 @@ Java_com_mobiinfer_demo_LlamaEngine_setEnableThinkingNative(JNIEnv * /*env*/,
 
 extern "C"
 JNIEXPORT void JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_setSamplingTemperatureNative(JNIEnv * /*env*/,
+                                                                 jobject,
+                                                                 jfloat jtemp) {
+    const float sanitized = mobiinfer::sanitize_ui_sampling_temperature((float) jtemp);
+    g_sampling_temperature.store(sanitized, std::memory_order_release);
+    LOGi("%s: sampling_temperature=%.1f", __func__, (double) sanitized);
+}
+
+extern "C"
+JNIEXPORT jint JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_setResidualProjectionNative(JNIEnv * env,
+                                                                jobject,
+                                                                jstring jpath,
+                                                                jfloat jscale) {
+    const float scale = (float) jscale;
+    if (!std::isfinite(scale) || scale < 0.0f) {
+        LOGw("%s: rejecting invalid residual projection scale", __func__);
+        return -1;
+    }
+    std::string path;
+    if (jpath != nullptr) {
+        ScopedJniUtfChars utf(env, jpath);
+        if (!utf) {
+            return -1;
+        }
+        path = utf.str();
+    }
+    if (scale > 0.0f && path.empty()) {
+        LOGw("%s: rejecting non-zero scale with empty path", __func__);
+        return -1;
+    }
+
+    std::string prev_path;
+    float prev_scale = 0.0f;
+    {
+        std::lock_guard<std::mutex> lock(g_residual_proj_mtx);
+        prev_path = g_residual_proj_path;
+        prev_scale = g_residual_proj_scale;
+        g_residual_proj_scale = scale;
+        if (scale > 0.0f || !path.empty()) {
+            g_residual_proj_path = path;
+        }
+    }
+
+    bool ok = true;
+    if (g_moe_runtime) {
+        ok = g_moe_runtime->setResidualProjection(path, scale);
+    } else if (g_model) {
+        if (scale == 0.0f) {
+            ok = (llama_model_set_residual_proj_scale(g_model, 0.0f) == 0);
+        } else {
+            ok = (llama_model_load_residual_proj(g_model, path.c_str(), scale) == 0);
+        }
+    }
+
+    if (!ok) {
+        std::lock_guard<std::mutex> lock(g_residual_proj_mtx);
+        g_residual_proj_path = prev_path;
+        g_residual_proj_scale = prev_scale;
+        LOGw("%s: failed to apply residual projection (scale=%.2f)", __func__, (double) scale);
+        return -1;
+    }
+
+    LOGi("%s: scale=%.2f has_path=%d", __func__, (double) scale, !path.empty() ? 1 : 0);
+    return 0;
+}
+
+extern "C"
+JNIEXPORT void JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_setImageTokenLimitsNative(JNIEnv * /*env*/,
                                                               jobject,
                                                               jint min_tokens,
@@ -1545,6 +1677,7 @@ static llama_context *init_context(llama_model *model, const int n_ctx = DEFAULT
         ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
     }
     mobiinfer::RuntimeKvPagedConfig kv_paged_cfg{};
+    g_dense_sampling_override = {};
     if (!g_loaded_model_path.empty()) {
         const size_t slash = g_loaded_model_path.find_last_of('/');
         const std::string model_dir = (slash == std::string::npos)
@@ -1555,6 +1688,8 @@ static llama_context *init_context(llama_model *model, const int n_ctx = DEFAULT
         if (!parse_err.empty()) {
             LOGw("%s: ignoring malformed runtime.json in %s: %s",
                  __func__, model_dir.c_str(), parse_err.c_str());
+        } else {
+            g_dense_sampling_override = mobiinfer::load_runtime_sampling_override(model_dir);
         }
     }
     const KvPagedPolicy kv_paged = mobiinfer::resolve_runtime_kv_paged_policy(
@@ -1614,15 +1749,18 @@ static llama_context *init_context(llama_model *model, const int n_ctx = DEFAULT
 }
 
 static common_sampler *new_sampler(float temp) {
-    // Match the model's generation_config defaults: pure temperature sampling
-    // with top_k / top_p disabled and no repetition penalty. Keep this in
-    // lockstep with mtmd-ios.cpp so iOS and Android produce identical
-    // distributions for a given seed.
+    const auto eff = mobiinfer::resolve_effective_sampling(temp, g_dense_sampling_override);
     common_params_sampling sparams;
-    sparams.temp = temp;
-    sparams.top_k = 0;            // disabled
-    sparams.top_p = 1.0f;         // disabled
-    sparams.penalty_repeat = 1.0f; // disabled
+    sparams.temp = eff.temp;
+    sparams.top_k = eff.top_k;
+    sparams.top_p = eff.top_p;
+    sparams.penalty_repeat = eff.penalty_repeat;
+    sparams.seed = eff.seed;
+    sparams.user_sampling_config |=
+        COMMON_PARAMS_SAMPLING_CONFIG_TEMP |
+        COMMON_PARAMS_SAMPLING_CONFIG_TOP_K |
+        COMMON_PARAMS_SAMPLING_CONFIG_TOP_P |
+        COMMON_PARAMS_SAMPLING_CONFIG_PENALTY_REPEAT;
     return common_sampler_init(g_model, sparams);
 }
 
@@ -1718,7 +1856,9 @@ Java_com_mobiinfer_demo_LlamaEngine_prepare(JNIEnv * /*env*/, jobject /*unused*/
     g_n_ctx = (int) llama_n_ctx(context);
     g_batch = llama_batch_init(g_batch_size, 0, 1);
     g_chat_templates = common_chat_templates_init(g_model, "");
-    g_sampler = new_sampler(DEFAULT_SAMPLER_TEMP);
+    const float initial_temp = g_sampling_temperature.load(std::memory_order_acquire);
+    g_sampler = new_sampler(initial_temp);
+    g_sampler_applied_temp = initial_temp;
     return 0;
 }
 
@@ -2412,7 +2552,9 @@ Java_com_mobiinfer_demo_LlamaEngine_fullReset(JNIEnv *env, jobject) {
     g_context = context;
     g_batch = llama_batch_init(g_batch_size, 0, 1);
     g_chat_templates = common_chat_templates_init(g_model, "");
-    g_sampler = new_sampler(DEFAULT_SAMPLER_TEMP);
+    const float reset_temp = g_sampling_temperature.load(std::memory_order_acquire);
+    g_sampler = new_sampler(reset_temp);
+    g_sampler_applied_temp = reset_temp;
 
     LOGi("%s: Full reset complete - context recreated, KV cache fresh, sampler reinitialized", __func__);
 }
@@ -2444,6 +2586,8 @@ Java_com_mobiinfer_demo_LlamaEngine_processUserPrompt(
         }
         const std::string prompt = text.str();
         text.release();
+        g_moe_runtime->setSamplingTemperature(
+            g_sampling_temperature.load(std::memory_order_acquire));
         try { g_moe_runtime->submit(prompt, n_predict); }
         catch (const std::exception & e) {
             env->ThrowNew(env->FindClass("java/lang/RuntimeException"), e.what());
@@ -2454,6 +2598,16 @@ Java_com_mobiinfer_demo_LlamaEngine_processUserPrompt(
     if (!g_model || !g_context || !g_chat_templates || !g_sampler) {
         env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), "Model is not ready; reload before sending a prompt");
         return 1;
+    }
+    const float desired_temp = g_sampling_temperature.load(std::memory_order_acquire);
+    if (desired_temp != g_sampler_applied_temp) {
+        common_sampler * updated = new_sampler(desired_temp);
+        if (updated) {
+            common_sampler_free(g_sampler);
+            g_sampler = updated;
+            g_sampler_applied_temp = desired_temp;
+            LOGi("%s: live-updated dense sampler temperature to %.1f", __func__, (double) desired_temp);
+        }
     }
     ScopedJniUtfChars user_prompt_utf(env, juser_prompt);
     if (!user_prompt_utf) {
@@ -3732,7 +3886,7 @@ Java_com_mobiinfer_demo_LlamaEngine_nativeConfigureKvSnapshots(
             : nullptr;
     }
     bool propagated = false;
-    {
+    if (reopened) {
         std::lock_guard<std::mutex> lock(g_moe_runtime_mtx);
         if (g_moe_runtime) {
             g_moe_runtime->setSessionKvSnapshotStore(
@@ -3926,6 +4080,11 @@ Java_com_mobiinfer_demo_LlamaEngine_nativeMoeStats(JNIEnv * env, jobject /*unuse
 }
 
 static void unload_native_state() {
+    {
+        std::lock_guard<std::mutex> lock(g_residual_proj_mtx);
+        g_residual_proj_path.clear();
+        g_residual_proj_scale = 0.0f;
+    }
     std::unique_ptr<MoeRuntime> runtime_to_destroy;
     {
         std::lock_guard<std::mutex> lock(g_moe_runtime_mtx);
@@ -3959,6 +4118,8 @@ static void unload_native_state() {
     g_context = nullptr;
     g_model = nullptr;
     g_sampler = nullptr;
+    g_sampler_applied_temp = -1.0f;
+    g_dense_sampling_override = {};
     mobiinfer::pressure_controller().set_kv_paged(false);
     g_minicpmv_version = 0;
     g_moe = false;

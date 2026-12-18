@@ -46,6 +46,8 @@ for ARCH in $ARCHS; do
                hvx_fast_rms_norm_mul_f32_inplace_rows \
                hvx_fast_rms_norm_mul_add_f32_rows \
                hvx_fast_norm_f32_rows \
+               hvx_fast_norm_mul_f32_rows \
+               hvx_fast_norm_mul_add_f32_rows \
                hvx_fast_l2_norm_f32_rows; do
         d=$("$HBIN/hexagon-llvm-objdump" -d --disassemble-symbols="$sym" "$ELF")
         pkts=$(echo "$d" | grep -c "}" || true)

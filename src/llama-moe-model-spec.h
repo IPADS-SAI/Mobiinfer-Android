@@ -232,6 +232,7 @@ struct moe_model_meta {
     uint32_t n_expert_used = 0;
     int64_t n_embd = 0;
     int64_t n_ff_exp = 0;
+    uint32_t n_layer_dense_lead = 0;
 };
 
 inline std::pair<int64_t, int64_t> moe_expert_shape(uint8_t family_bit, const moe_model_meta & meta) {
@@ -346,6 +347,20 @@ inline moe_model_registration qwen_hybrid_registration(llm_arch arch) {
     return reg;
 }
 
+inline moe_model_registration minicpm5_moe_registration(llm_arch arch) {
+    auto reg = qwen3_registration(arch);
+    auto & spec = reg.spec;
+    spec.dynamic_window = true;
+    spec.phase_reuse = true;
+    spec.shared_pf_dec_pool = true;
+    spec.chunk_paging = true;
+    spec.prefill_acceleration = true;
+    spec.expert_layouts |= MOE_MODEL_LAYOUT_BIT_FUSED;
+    reg.trunk.has_shared = true;
+    reg.trunk.allowed_layouts = spec.expert_layouts;
+    return reg;
+}
+
 inline const moe_model_registration * moe_model_registration_for(llm_arch arch) {
     switch (arch) {
 #define LLAMA_MOE_MODEL(id, cls, describe) \
@@ -360,6 +375,13 @@ inline const moe_model_registration * moe_model_registration_for(llm_arch arch) 
 inline moe_model_spec moe_model_spec_for(llm_arch arch) {
     const auto * reg = moe_model_registration_for(arch);
     return reg ? reg->spec : moe_model_spec{};
+}
+
+inline const char * moe_chunk_paging_arch_rejection(llm_arch arch) {
+    if (!moe_model_spec_for(arch).chunk_paging) {
+        return "architecture does not declare chunk_paging support in moe_model_spec";
+    }
+    return nullptr;
 }
 
 inline moe_model_declaration moe_model_build_declaration(
@@ -379,8 +401,16 @@ inline moe_model_declaration moe_model_build_declaration(
     out.spec = reg.spec;
     out.meta = meta;
     const uint32_t first_mtp = meta.n_layer - meta.nextn_predict_layers;
+    if (meta.n_layer_dense_lead > first_mtp) {
+        throw std::invalid_argument("MoE model n_layer_dense_lead exceeds trunk layers");
+    }
     out.layers.assign(first_mtp, reg.trunk);
     out.layers.resize(meta.n_layer, reg.mtp);
+    for (uint32_t il = 0; il < meta.n_layer_dense_lead; ++il) {
+        out.layers[il].ffn = moe_layer_ffn::MOE_LAYER_FFN_DENSE;
+        out.layers[il].has_shared = false;
+        out.layers[il].allowed_layouts = 0;
+    }
     for (const auto & entry : reg.overrides) {
         if (entry.first >= meta.n_layer) {
             throw std::invalid_argument("MoE layer override out of range");

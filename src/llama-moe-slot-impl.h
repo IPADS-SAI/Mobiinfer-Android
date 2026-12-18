@@ -33,6 +33,7 @@
 #include "llama-moe-pool-ledger.h"
 #include "llama-moe-reclaim-policy.h"
 #include "llama-moe-shared-pf-pool.h"
+#include "llama-moe-full-resident-policy.h"
 #include "llama-moe-prefill-io.h"
 
 #include "ggml-backend.h"
@@ -1118,6 +1119,7 @@ struct llama_moe_slot_runtime::impl {
     ggml_context_ptr dsp_slot_ctx;
     ggml_backend_buffer_ptr dsp_slot_buf;
     std::atomic<uint64_t> dsp_fastpath_gen{0};
+    std::atomic<bool>     full_resident_identity_active{false};
     llama_moe_slot_runtime * owner_runtime = nullptr;
     static constexpr int32_t k_stage2_max_hit_log_ids = 1024;
     int32_t stage2_max_ids = 0;
@@ -1433,6 +1435,7 @@ struct llama_moe_slot_runtime::impl {
         // Stage-1 DSP resident slot-table fast-path (non-null once initialized).
         ggml_tensor * dsp_slot_table = nullptr;
         std::atomic<bool> dsp_fastpath_ready{false};
+        std::atomic<bool> full_resident_identity_ready{false};
         // Stage-2 DSP int16 slot table + hit log + persistent op descriptor.
         ggml_tensor * stage2_slot_table = nullptr;
         ggml_tensor * stage2_hit_log    = nullptr;
@@ -1941,6 +1944,9 @@ struct llama_moe_slot_runtime::impl {
     void sync_pf_dsp();
     void reset_pf_delta_cursors();
     void init_dsp_slot_tables();
+    llama_moe::startup_preload_mode plan_startup_preload(std::vector<size_t> & out_eligible_layers) const;
+    bool can_full_resident_identity() const;
+    bool try_preload_full_resident_identity();
     void sync_stage2_slot_table_locked(layer_state & st);
     void mark_stage2_table_dirty(layer_state & st);
     void mark_all_stage2_tables_dirty();
@@ -2487,6 +2493,10 @@ struct llama_moe_slot_runtime::impl {
     std::vector<llama_moe::io_admission::key> io_needed_snapshot;
     lookahead_expert_prefetch lookahead;
     ggml_tensor * lookahead_pending = nullptr;
+    ggml_context_ptr pred_ctx;
+    ggml_backend_buffer_ptr pred_buf;
+    ggml_tensor * pred_state = nullptr;
+    uint64_t pred_step = 0;
 
     std::unique_ptr<const llama_model, void (*)(const llama_model *)> shared_decode_owner{
         nullptr, [](const llama_model * model) { model->release_moe_shared_bank(); }

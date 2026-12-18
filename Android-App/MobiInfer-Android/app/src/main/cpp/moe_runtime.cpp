@@ -1,4 +1,5 @@
 #include "moe_runtime.h"
+#include "local_api_status.h"
 #include "moe_kvsnap.h"
 #include "moe_pressure_bridge.h"
 #include "android_env_guard.h"
@@ -200,6 +201,9 @@ static bool split_thinking_content(const std::string & raw, std::string & reason
     return true;
 }
 
+static_assert(mobiinfer::kSamplingRandomSeed == LLAMA_DEFAULT_SEED,
+              "kSamplingRandomSeed must match LLAMA_DEFAULT_SEED");
+
 struct MoeRuntime::Impl {
     // Declared first so it is destroyed LAST (after server/worker teardown)
     // and unwinds cleanly even if the MoeRuntime constructor throws.
@@ -208,10 +212,12 @@ struct MoeRuntime::Impl {
     std::unique_ptr<server_context> server;
     std::mutex api_mutex;
     std::unique_ptr<server_routes> api_routes;
+    const server_context * api_routes_owner = nullptr;
     std::unique_ptr<server_http_context> api_http;
     std::atomic<int> api_port{0};
     std::string api_bind_host;
     std::string api_key_active;
+    std::string api_internal_token = mobiinfer::generate_internal_token();
     std::unique_ptr<server_response_reader> reader;
     std::thread worker;
     std::thread boot_pacer;
@@ -220,15 +226,17 @@ struct MoeRuntime::Impl {
     bool boot_pacer_stop = false;
     std::atomic<bool> request_active{false};
     std::atomic<int> api_active_requests{0};
+    std::atomic<int> api_active_app_requests{0};
+    std::atomic<int> api_active_external_requests{0};
     std::atomic<uint64_t> slot_external_seq{0};
     std::atomic<bool> cancel_requested{false};
     std::mutex failure_mutex;
+    std::atomic<bool> worker_failed{false};
     std::string worker_failure;
     std::string last_error;
 
-    bool failed() {
-        std::lock_guard<std::mutex> lock(failure_mutex);
-        return !worker_failure.empty();
+    bool failed() const {
+        return worker_failed.load(std::memory_order_acquire);
     }
 
     void check_worker() {
@@ -239,6 +247,7 @@ struct MoeRuntime::Impl {
     void fail_worker(const char * detail) {
         std::lock_guard<std::mutex> lock(failure_mutex);
         worker_failure = std::string("Inference stopped; reload the model. ") + detail;
+        worker_failed.store(true, std::memory_order_release);
         LOGe("MoE runtime: worker failed: %s", worker_failure.c_str());
     }
     std::vector<common_chat_msg> messages;
@@ -249,6 +258,40 @@ struct MoeRuntime::Impl {
     bool reasoning_started = false;
     bool reasoning_closed = false;
     std::atomic<bool> thinking{false};
+    std::atomic<float> sampling_temp{mobiinfer::kSamplingTempDefault};
+    mobiinfer::RuntimeSamplingOverride runtime_sampling_override{};
+    mutable std::mutex residual_proj_mtx;
+    std::string residual_proj_path;
+    float residual_proj_scale = 0.0f;
+
+    bool run_set_residual_proj_sync(const std::string & path,
+                                    float scale,
+                                    bool * out_state_changed = nullptr) {
+        if (out_state_changed) {
+            *out_state_changed = false;
+        }
+        if (!server || !worker.joinable() || is_cancelled_or_failed()) {
+            return false;
+        }
+        auto rd = server->get_response_reader();
+        server_task task(SERVER_TASK_TYPE_SET_RESIDUAL_PROJ);
+        task.id = rd.get_new_id();
+        task.residual_proj.path = path;
+        task.residual_proj.scale = scale;
+        rd.post_task(std::move(task));
+        auto res = rd.next([this] { return is_cancelled_or_failed(); });
+        if (!res || res->is_error()) {
+            return false;
+        }
+        auto * rp_res = dynamic_cast<server_task_result_set_residual_proj *>(res.get());
+        if (!rp_res) {
+            return false;
+        }
+        if (out_state_changed) {
+            *out_state_changed = rp_res->state_changed;
+        }
+        return rp_res->ok;
+    }
     bool vision_htp = true;
     bool dspark = true;
     bool cache_prompt = false;
@@ -279,7 +322,7 @@ struct MoeRuntime::Impl {
         // 2 prefill banks (2 * n_expert slots) add zero extra RAM iff every quant group
         // spans at least 2 * n_expert slots (min_quant_group_layers * total_w >= 2 * n_expert).
         if (auto_prefill_banks_eligible && !chunk_paging_active &&
-            min_quant_group_layers > 0 && memory_probe.n_expert == 256 &&
+            min_quant_group_layers > 0 && memory_probe.n_expert > 0 &&
             (int64_t) min_quant_group_layers * total_w >= 2LL * memory_probe.n_expert) {
             return std::max(base_banks, 2);
         }
@@ -309,6 +352,10 @@ struct MoeRuntime::Impl {
     std::unique_ptr<mobiinfer::KvSnapStore> kvsnap_store;
 
     // Disk-backed LRU session KV snapshot store for long-document / long-chat prefill skip.
+    // Guarded by kv_snapshot_mtx so live store reopens from JNI never race server lifecycle
+    // transitions (start/retry/vision reload/destructor) on llamaDispatcher.
+    mutable std::mutex                       kv_snapshot_mtx;
+    server_context                         * kv_snap_server = nullptr;
     std::shared_ptr<llama_kv_snapshot_store> session_kv_snapshot_store;
     std::shared_ptr<std::atomic<bool>>       session_kv_snapshot_enabled_flag;
     uint32_t                                 session_kv_snapshot_min_tokens = 4096;
@@ -321,12 +368,24 @@ struct MoeRuntime::Impl {
     std::string kvsnap_preloaded_prefix;
     uint64_t kvsnap_preloaded_ext_seq = 0;
 
+    void reset_server_safely() {
+        {
+            std::lock_guard<std::mutex> lock(kv_snapshot_mtx);
+            kv_snap_server = nullptr;
+        }
+        server.reset();
+    }
+
     bool is_sysprompt_kvsnap_enabled() const {
         if (!kvsnap_enabled) {
             return false;
         }
-        if (session_kv_snapshot_enabled_flag &&
-            !session_kv_snapshot_enabled_flag->load(std::memory_order_acquire)) {
+        std::shared_ptr<std::atomic<bool>> flag;
+        {
+            std::lock_guard<std::mutex> lock(kv_snapshot_mtx);
+            flag = session_kv_snapshot_enabled_flag;
+        }
+        if (flag && !flag->load(std::memory_order_acquire)) {
             return false;
         }
         return true;
@@ -414,6 +473,27 @@ struct MoeRuntime::Impl {
         for (const auto stype : params.speculative.types) {
             spec_sig.append(std::to_string(static_cast<int>(stype)));
             spec_sig.push_back(',');
+        }
+        {
+            const llama_model * model = llama_get_model(ctx);
+            if (model && llama_model_has_residual_proj(model)) {
+                const float rp_scale = llama_model_get_residual_proj_scale(model);
+                if (std::isfinite(rp_scale) && rp_scale > 0.0f) {
+                    char scale_buf[32];
+                    std::snprintf(scale_buf, sizeof(scale_buf), "%.4f", (double) rp_scale);
+                    std::string rp_path;
+                    {
+                        std::lock_guard<std::mutex> lock(residual_proj_mtx);
+                        rp_path = residual_proj_path;
+                    }
+                    spec_sig.append("|rproj=");
+                    spec_sig.append(scale_buf);
+                    if (!rp_path.empty()) {
+                        spec_sig.push_back(':');
+                        spec_sig.append(rp_path);
+                    }
+                }
+            }
         }
 
         mobiinfer::KvSnapFingerprint fp{};
@@ -630,6 +710,37 @@ struct MoeRuntime::Impl {
         reader.reset();
     }
 
+    void apply_effective_sampling(common_params_sampling & out) const {
+        const auto eff = mobiinfer::resolve_effective_sampling(
+            sampling_temp.load(std::memory_order_acquire),
+            runtime_sampling_override);
+        out.temp           = eff.temp;
+        out.top_k          = eff.top_k;
+        out.top_p          = eff.top_p;
+        out.penalty_repeat = eff.penalty_repeat;
+        out.seed           = eff.seed;
+        out.user_sampling_config |=
+            COMMON_PARAMS_SAMPLING_CONFIG_TEMP |
+            COMMON_PARAMS_SAMPLING_CONFIG_TOP_K |
+            COMMON_PARAMS_SAMPLING_CONFIG_TOP_P |
+            COMMON_PARAMS_SAMPLING_CONFIG_PENALTY_REPEAT;
+    }
+
+    // Keep server_context's shared baseline OpenAI-neutral so external Local API
+    // requests can freely select greedy (temp=0 -> fast_greedy) or stochastic
+    // (temp>0 -> top_k=40) without inheriting in-app top_k=1 or repeat_penalty=1.1.
+    void apply_server_baseline_sampling(common_params_sampling & out) const {
+        const auto base = mobiinfer::resolve_server_baseline_sampling(
+            sampling_temp.load(std::memory_order_acquire),
+            runtime_sampling_override);
+        out.temp           = base.temp;
+        out.top_k          = base.top_k;
+        out.top_p          = base.top_p;
+        out.penalty_repeat = base.penalty_repeat;
+        out.seed           = base.seed;
+        out.user_sampling_config |= COMMON_PARAMS_SAMPLING_CONFIG_TEMP;
+    }
+
     bool apply_vision_memory_budget(const char * reason,
                                     bool require_known_mmproj_bytes,
                                     MoeMemoryProbe & out_probe,
@@ -741,7 +852,9 @@ static bool apply_planned_window_envs(mobiinfer::ScopedEnvGuard & env_guard,
                                       bool chunk_paging_on,
                                       bool explicit_chunk_slots,
                                       bool explicit_k8_backings,
-                                      bool explicit_budget_chunks = false) {
+                                      bool explicit_budget_chunks = false,
+                                      int min_cache_slots = 8) {
+    const int min_slots = std::max(8, min_cache_slots);
     if (!explicit_budget_chunks) {
         env_guard.unset("LLAMA_MOE_CHUNK_BUDGET_CHUNKS");
     }
@@ -758,22 +871,22 @@ static bool apply_planned_window_envs(mobiinfer::ScopedEnvGuard & env_guard,
             : 0;
         const int budget_w = cache_slots + prefetch;
         if (explicit_chunk_slots && explicit_k8_backings) {
-            if (cs >= 8 && cs <= 64 && k8 >= 2 && k8 <= 8 && cs * k8 <= budget_w) {
+            if (cs >= min_slots && cs <= 64 && k8 >= 2 && k8 <= 8 && cs * k8 <= budget_w) {
                 const int adj_w = cs * k8;
-                if (adj_w - prefetch < 8) prefetch = 0;
-                cache_slots = std::max(8, adj_w - prefetch);
+                if (adj_w - prefetch < min_slots) prefetch = 0;
+                cache_slots = std::max(min_slots, adj_w - prefetch);
             } else {
                 env_guard.unset("LLAMA_MOE_CHUNK_PAGING");
                 env_guard.unset("LLAMA_MOE_K8_BACKINGS");
                 env_guard.unset("LLAMA_MOE_CHUNK_SLOTS");
                 chunk_paging_on = false;
             }
-        } else if (explicit_chunk_slots && cs >= 8 && cs <= 64) {
+        } else if (explicit_chunk_slots && cs >= min_slots && cs <= 64) {
             const int k = budget_w / cs;
-            if (k >= 2 && k <= 8 && k * cs - prefetch >= 8) {
+            if (k >= 2 && k <= 8 && k * cs - prefetch >= min_slots) {
                 cache_slots = k * cs - prefetch;
                 env_guard.set_int("LLAMA_MOE_K8_BACKINGS", k);
-            } else if (k >= 2 && k <= 8 && k * cs >= 8) {
+            } else if (k >= 2 && k <= 8 && k * cs >= min_slots) {
                 prefetch = 0;
                 cache_slots = k * cs;
                 env_guard.set_int("LLAMA_MOE_K8_BACKINGS", k);
@@ -785,10 +898,10 @@ static bool apply_planned_window_envs(mobiinfer::ScopedEnvGuard & env_guard,
             }
         } else if (explicit_k8_backings && k8 >= 2 && k8 <= 8) {
             const int adj_cs = budget_w / k8;
-            if (adj_cs >= 8 && adj_cs <= 64 && k8 * adj_cs - prefetch >= 8) {
+            if (adj_cs >= min_slots && adj_cs <= 64 && k8 * adj_cs - prefetch >= min_slots) {
                 cache_slots = k8 * adj_cs - prefetch;
                 env_guard.set_int("LLAMA_MOE_CHUNK_SLOTS", adj_cs);
-            } else if (adj_cs >= 8 && adj_cs <= 64 && k8 * adj_cs >= 8) {
+            } else if (adj_cs >= min_slots && adj_cs <= 64 && k8 * adj_cs >= min_slots) {
                 prefetch = 0;
                 cache_slots = k8 * adj_cs;
                 env_guard.set_int("LLAMA_MOE_CHUNK_SLOTS", adj_cs);
@@ -937,6 +1050,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         LOGw("MoE runtime: ignoring invalid runtime.json (%s)", runtime_json_err.c_str());
     }
     if (has_runtime_config) {
+        impl->runtime_sampling_override = mobiinfer::parse_runtime_sampling_override(config);
         impl->vision_htp = config.value("vision_htp", impl->vision_htp);
         impl->dspark = config.value("dspark", impl->dspark);
         impl->label = config.value("label", std::string());
@@ -1273,13 +1387,6 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     // Build physical memory probe from actual on-disk bundle files.
     MoeMemoryProbe probe{};
     probe.budget_mb = memory_budget_mb;
-    const int requested_ctx = cfg_ctx_size > 0 ? cfg_ctx_size : (context_size > 0 ? context_size : 4096);
-    probe.context_size = moe_clamp_context_size(requested_ctx, qwen4, qwen35, low_vmem, phys_bytes);
-    if (probe.context_size != requested_ctx) {
-        LOGw("MoE runtime: clamping context_size %d -> %d (qwen4=%d qwen35=%d low_vmem=%d ram_gb=%.1f)",
-             requested_ctx, probe.context_size, qwen4 ? 1 : 0, qwen35 ? 1 : 0, low_vmem ? 1 : 0,
-             phys_bytes / (1024.0 * 1024.0 * 1024.0));
-    }
     probe.phys_ram_bytes = phys_bytes;
     probe.is_qwen4 = qwen4;
     probe.eager_mmproj = impl->benchmark_eager_mmproj;
@@ -1330,7 +1437,19 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     }
     int min_quant_group_layers = 0;
     const std::string expert_arch = probe_experts_bundle(experts, probe, min_quant_group_layers);
-    const bool prefill_accel_arch = qwen4 || expert_arch == "qwen35moe" || expert_arch == "qwen4exp";
+    const bool is_minicpm5 = (model_filename == "minicpm5-les-hexagon.gguf") ||
+                             (expert_arch == "minicpm5_moe");
+    const int requested_ctx = cfg_ctx_size > 0 ? cfg_ctx_size : (context_size > 0 ? context_size : 4096);
+    probe.context_size = moe_clamp_context_size(
+            requested_ctx, qwen4, qwen35, low_vmem, phys_bytes, is_minicpm5);
+    if (probe.context_size != requested_ctx) {
+        LOGw("MoE runtime: clamping context_size %d -> %d (qwen4=%d qwen35=%d minicpm5=%d low_vmem=%d ram_gb=%.1f)",
+             requested_ctx, probe.context_size, qwen4 ? 1 : 0, qwen35 ? 1 : 0, is_minicpm5 ? 1 : 0,
+             low_vmem ? 1 : 0, phys_bytes / (1024.0 * 1024.0 * 1024.0));
+    }
+    probe.is_minicpm5 = is_minicpm5;
+    const bool prefill_accel_arch = qwen4 || expert_arch == "qwen35moe" ||
+                                    expert_arch == "qwen4exp" || is_minicpm5;
     if (prefill_accel_arch && !low_vmem) {
         if (!config_had_prefill_warm_rows) {
             cfg_prefill_warm_rows = 1024;
@@ -1346,11 +1465,14 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             cfg_prefill_prefetch_all_rows = 0;
         }
     }
-    // Only qwen35moe and qwen4exp support llama_model::moe_dynamic_window() and
-    // llama_model::moe_phase_reuse() (qwen3moe rejects dynamic_window and would
-    // fail context init if LLAMA_MOE_CHUNK_PAGING were left enabled).
-    const bool arch_supports_elastic =
-        expert_arch.empty() || expert_arch == "qwen35moe" || expert_arch == "qwen4exp";
+    // qwen35moe, qwen4exp, and minicpm5_moe all declare dynamic_window, phase_reuse,
+    // shared_pf_dec_pool, and chunk_paging in src/llama-moe-model-spec.h (qwen3moe
+    // does not). Keep hybrid-GDN KV geometry distinct from elastic capability so
+    // all-attention minicpm5_moe (28 full-attn layers, 2x128=256 KV dim) accounts
+    // for its real attention layer count instead of n/4.
+    const bool is_hybrid_gdn_arch =
+        (!is_minicpm5 && expert_arch.empty()) || expert_arch == "qwen35moe" || expert_arch == "qwen4exp";
+    const bool arch_supports_elastic = is_hybrid_gdn_arch || is_minicpm5;
     if (!arch_supports_elastic) {
         if (dynamic_window || chunk_paging_on) {
             LOGi("MoE runtime: disabling elastic/chunk_paging for arch=%s (unsupported)",
@@ -1397,7 +1519,11 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         chunk_paging_on, low_vmem, baseless_pool_on, arch_supports_elastic, n_htp);
     bool shared_pf_dec_pool_on = shared_pf_eligible &&
         (explicit_shared_pf ? env_flag_enabled("LLAMA_MOE_SHARED_PF_DEC_POOL") : true);
-    probe.is_hybrid_gdn = arch_supports_elastic;
+    probe.is_hybrid_gdn = is_hybrid_gdn_arch;
+    if (is_minicpm5 && probe.n_attention_layers < 0 && probe.n_active_layers > 0) {
+        // MiniCPM5-15B-A2.5B: 1 leading dense attention layer (blk.0) + n_active_layers (27) MoE layers = 28.
+        probe.n_attention_layers = probe.n_active_layers + 1;
+    }
     probe.phase_reuse = phase_reuse && !dynamic_window && !chunk_paging_on && arch_supports_elastic;
     probe.chunk_paging = chunk_paging_on;
     probe.shared_pf_dec_pool = shared_pf_dec_pool_on;
@@ -1474,6 +1600,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             dft_in.is_dspark      = (spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK);
             dft_in.qwen4          = qwen4;
             dft_in.qwen35         = qwen35;
+            dft_in.minicpm5       = is_minicpm5;
             dft_in.sage           = sage;
             dft_in.is_q2k_layer   = is_q2k_layer;
             dft_in.fallback_draft = kMoeDefaultDraft;
@@ -1507,6 +1634,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         dft_dd.is_dspark    = (spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK);
         dft_dd.qwen4        = qwen4;
         dft_dd.qwen35       = qwen35;
+        dft_dd.minicpm5     = is_minicpm5;
         dft_dd.sage         = sage;
         dft_dd.is_q2k_layer = is_q2k_layer;
         probe.ddtree_enabled = has_cfg_spec_ddtree
@@ -1515,7 +1643,26 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     }
 
     // Unified physical memory derivation across all models, quants, and RAM tiers.
-    const MoeMemoryPlan plan = moe_plan_memory(probe);
+    MoeMemoryPlan plan = moe_plan_memory(probe);
+    // For top-16 MiniCPM5 under elastic chunk paging, keep adaptive n_max_cap=6 (verify_rows=7,
+    // need_base=112 slots) gated on a full-resident K<=4 window and step down cleanly (6 -> 4 -> 3)
+    // so extreme long-context / tight budgets never lose K=4 SLAB_NX fusion.
+    if (resolved_adaptive && cfg_draft_n_max <= 0 &&
+        spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK && is_minicpm5) {
+        if (resolved_n_max > 4 &&
+            (plan.total_slots < plan.n_expert || (chunk_paging_on && (plan.chunk.k == 0 || plan.chunk.k > 4)))) {
+            resolved_n_base = std::min(resolved_n_base, 4);
+            resolved_n_max  = std::min(resolved_n_max, 4);
+            probe.draft_n_max = resolved_n_max;
+            plan = moe_plan_memory(probe);
+        }
+        if (resolved_n_max > 3 && chunk_paging_on && (plan.chunk.k == 0 || plan.chunk.k > 4)) {
+            resolved_n_base = std::min(resolved_n_base, 3);
+            resolved_n_max  = std::min(resolved_n_max, 3);
+            probe.draft_n_max = resolved_n_max;
+            plan = moe_plan_memory(probe);
+        }
+    }
     // Keep 12 GB Qwen4 Q3_K adaptive speculative expansion gated on a healthy decode cache
     // (>= 48 cache slots) so long-context / tight-window setups never over-verify on narrow windows.
     if (resolved_adaptive && cfg_draft_n_max <= 0 &&
@@ -1542,8 +1689,17 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     if (benchmark_cache_slots != -1) {
         impl->cache_slots = benchmark_cache_slots;
     }
-    if (impl->cache_slots < 8) {
-        throw std::invalid_argument("MoE cache window leaves fewer than 8 expert cache slots");
+    const int eff_expert = std::max(1, plan.n_expert);
+    const int eff_expert_used = std::max(1, plan.n_expert_used);
+    const int min_cache_slots = std::min(eff_expert, std::max(8, eff_expert_used));
+    if (impl->cache_slots < min_cache_slots) {
+        throw std::invalid_argument("MoE cache window leaves fewer than required expert cache slots");
+    }
+    if (impl->cache_slots + prefetch > eff_expert) {
+        if (benchmark_cache_slots != -1) {
+            throw std::invalid_argument("MoE cache window exceeds model expert count");
+        }
+        impl->cache_slots = std::max(min_cache_slots, eff_expert - prefetch);
     }
     impl->prefetch = prefetch;
     impl->custom_cache_override = (benchmark_cache_slots != -1);
@@ -1559,7 +1715,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     if (benchmark_ubatch < 1 || benchmark_ubatch > std::max(kMoeDefaultBatch, benchmark_batch)) {
         throw std::invalid_argument("Benchmark ubatch must be 1..batch");
     }
-    if (benchmark_bank < 256 && benchmark_ubatch > benchmark_bank / 8) {
+    if (benchmark_bank < eff_expert && benchmark_ubatch > benchmark_bank / eff_expert_used) {
         throw std::invalid_argument("MoE runtime: ubatch exceeds the expert bank capacity");
     }
     if (benchmark_batch < 0 || (benchmark_batch > 0 && benchmark_batch < benchmark_ubatch)) {
@@ -1657,9 +1813,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     if (eff_min_tokens > 0) p.image_min_tokens = eff_min_tokens;
     p.image_max_tokens = eff_max_tokens;
     p.enable_reasoning = impl->thinking.load(std::memory_order_acquire) ? -1 : 0;
-    p.sampling.temp = 0.0f;
-    p.sampling.user_sampling_config |= COMMON_PARAMS_SAMPLING_CONFIG_TEMP;
-    p.sampling.seed = 42;
+    impl->apply_server_baseline_sampling(p.sampling);
     p.sampling.no_perf = false;
 
     if (impl->dspark) {
@@ -1717,6 +1871,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
                 dft_ddtree.is_dspark    = (spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK);
                 dft_ddtree.qwen4        = qwen4;
                 dft_ddtree.qwen35       = qwen35;
+                dft_ddtree.minicpm5     = is_minicpm5;
                 dft_ddtree.sage         = sage;
                 dft_ddtree.is_q2k_layer = is_q2k_layer;
                 const bool default_ddtree = mobiinfer::default_spec_ddtree_enabled(dft_ddtree, low_vmem);
@@ -1793,13 +1948,14 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         }
         const int phys_avg_w = impl->cache_slots + prefetch;
         if (!mobiinfer::android_env_is_set("LLAMA_MOE_BOOT_WINDOW")) {
-            if (cfg_boot_window >= 16 && cfg_boot_window <= 256) {
+            if (cfg_boot_window >= 16 && cfg_boot_window <= eff_expert) {
                 env.set_int("LLAMA_MOE_BOOT_WINDOW", cfg_boot_window);
             } else {
-                // Start boot_window higher (min(phys_avg_W, 160)) for snappy out-of-the-box
+                // Start boot_window higher (min(phys_avg_W, min(n_expert, 160))) for snappy out-of-the-box
                 // R1 warm-up; try_prealloc_one()'s 1200 MiB RAM safety reserve still halts
                 // synchronously if device MemAvailable is tight.
-                const int auto_boot_w = std::clamp(std::min(phys_avg_w, 160), 16, 256);
+                const int boot_lo = std::min(eff_expert, std::max(16, min_cache_slots));
+                const int auto_boot_w = std::clamp(std::min(phys_avg_w, std::min(eff_expert, 160)), boot_lo, eff_expert);
                 env.set_int("LLAMA_MOE_BOOT_WINDOW", auto_boot_w);
             }
         }
@@ -1807,8 +1963,12 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             !mobiinfer::android_env_is_set("LLAMA_MOE_BOOT_STEP_CHUNKS")) {
             env.set_int("LLAMA_MOE_BOOT_STEP_CHUNKS", cfg_boot_step_chunks);
         }
-        if (impl->ready && !mobiinfer::android_env_is_set("LLAMA_MOE_PF_PROBATION")) {
-            env.set("LLAMA_MOE_PF_PROBATION", "1");
+        if (!mobiinfer::android_env_is_set("LLAMA_MOE_PF_PROBATION")) {
+            if (mobiinfer::should_default_enable_pf_probation(impl->ready != 0, prefetch)) {
+                env.set("LLAMA_MOE_PF_PROBATION", "1");
+            } else {
+                env.unset("LLAMA_MOE_PF_PROBATION");
+            }
         }
         if (probe.kv_streaming) {
             // Keep MemAvailable comfortably above OEM low-memory watchers (e.g. ColorOS
@@ -1847,7 +2007,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
                     probe.n_expert, probe.n_active_layers, nonunif_budget_chunks);
             }
             if (geom.k > 0 && geom.chunk_slots > 0 && nonunif_budget_chunks > 0) {
-                physical_cache_slots = std::max(8, total_w - prefetch);
+                physical_cache_slots = std::max(min_cache_slots, total_w - prefetch);
                 impl->cache_slots = geom.total_slots - prefetch;
                 env.set_int("LLAMA_MOE_K8_BACKINGS", geom.k);
                 env.set_int("LLAMA_MOE_CHUNK_SLOTS", geom.chunk_slots);
@@ -1875,11 +2035,11 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
                 }
             }
         } else if (impl->custom_chunk_slots_override && !impl->custom_k8_backings_override) {
-            const int cs = mobiinfer::android_env_get_int_bounded("LLAMA_MOE_CHUNK_SLOTS", 0, 8, 64);
-            if (cs >= 8 && cs <= 64) {
+            const int cs = mobiinfer::android_env_get_int_bounded("LLAMA_MOE_CHUNK_SLOTS", 0, min_cache_slots, 64);
+            if (cs >= min_cache_slots && cs <= 64) {
                 int k = std::max(2, std::min(8, total_w / cs));
                 const int adj_w = k * cs;
-                if (adj_w - prefetch >= 8) {
+                if (adj_w - prefetch >= min_cache_slots) {
                     impl->cache_slots = adj_w - prefetch;
                     physical_cache_slots = impl->cache_slots;
                     env.set_int("LLAMA_MOE_K8_BACKINGS", k);
@@ -1915,6 +2075,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         dft_in.is_dspark   = (spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK);
         dft_in.qwen4       = qwen4;
         dft_in.qwen35      = qwen35;
+        dft_in.minicpm5    = is_minicpm5;
         dft_in.sage        = sage;
         dft_in.is_q2k_layer = is_q2k_layer;
         dft_in.cache_slots = physical_cache_slots;
@@ -2060,7 +2221,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         !config_had_prefill_banks && !impl->custom_layer_windows &&
         prefill_accel_arch && !low_vmem &&
         phase_reuse && !dynamic_window && !chunk_paging_on && !baseless_pool_on &&
-        n_htp == 1 && probe.n_expert == 256 && min_quant_group_layers > 0;
+        n_htp == 1 && probe.n_expert > 0 && min_quant_group_layers > 0;
     const int resolved_prefill_banks =
         impl->resolve_auto_prefill_banks(cfg_prefill_banks, impl->cache_slots + prefetch);
     if (resolved_prefill_banks != cfg_prefill_banks) {
@@ -2126,7 +2287,7 @@ MoeRuntime::~MoeRuntime() {
     if (impl->server) {
         impl->server->set_moe_pressure_owner_cb(nullptr);
     }
-    impl->server.reset();
+    impl->reset_server_safely();
     impl->env_guard.restore();
 }
 
@@ -2153,10 +2314,11 @@ bool MoeRuntime::Impl::apply_vision_memory_budget(
     out_plan = moe_plan_memory(out_probe);
     int vcache = out_plan.cache_slots;
     int vpref = out_plan.prefetch;
+    const int min_vcache = std::min(std::max(1, out_plan.n_expert), std::max(8, out_plan.n_expert_used));
     chunk_paging_active = apply_planned_window_envs(
         env_guard, vcache, vpref, out_plan.chunk, chunk_paging_active,
         custom_chunk_slots_override, custom_k8_backings_override,
-        custom_budget_chunks_override);
+        custom_budget_chunks_override, min_vcache);
     if (out_plan.shared_pf_dec_pool && chunk_paging_active) {
         env_guard.set("LLAMA_MOE_SHARED_PF_DEC_POOL", "1");
     } else {
@@ -2231,14 +2393,21 @@ void MoeRuntime::setSessionKvSnapshotStore(
         std::shared_ptr<llama_kv_snapshot_store> store,
         std::shared_ptr<std::atomic<bool>>       enabled_flag,
         uint32_t                                 min_tokens) {
-    impl->session_kv_snapshot_store = std::move(store);
-    impl->session_kv_snapshot_enabled_flag = std::move(enabled_flag);
-    impl->session_kv_snapshot_min_tokens = min_tokens;
-    if (impl->server) {
-        impl->server->set_kv_snapshot_store(
-            impl->session_kv_snapshot_store,
-            impl->session_kv_snapshot_enabled_flag,
-            impl->session_kv_snapshot_min_tokens);
+    std::shared_ptr<llama_kv_snapshot_store> old_store;
+    std::shared_ptr<std::atomic<bool>>       old_flag;
+    {
+        std::lock_guard<std::mutex> lock(impl->kv_snapshot_mtx);
+        old_store = std::move(impl->session_kv_snapshot_store);
+        old_flag  = std::move(impl->session_kv_snapshot_enabled_flag);
+        impl->session_kv_snapshot_store        = std::move(store);
+        impl->session_kv_snapshot_enabled_flag = std::move(enabled_flag);
+        impl->session_kv_snapshot_min_tokens   = min_tokens;
+        if (impl->kv_snap_server) {
+            impl->kv_snap_server->set_kv_snapshot_store(
+                impl->session_kv_snapshot_store,
+                impl->session_kv_snapshot_enabled_flag,
+                impl->session_kv_snapshot_min_tokens);
+        }
     }
 }
 
@@ -2271,17 +2440,22 @@ bool MoeRuntime::start() {
         ++attempts;
         const auto attempt_tp = steady_clock::now();
         impl->server = std::make_unique<server_context>();
-        if (impl->session_kv_snapshot_store) {
-            impl->server->set_kv_snapshot_store(
-                impl->session_kv_snapshot_store,
-                impl->session_kv_snapshot_enabled_flag,
-                impl->session_kv_snapshot_min_tokens);
+        {
+            std::lock_guard<std::mutex> lock(impl->kv_snapshot_mtx);
+            impl->kv_snap_server = impl->server.get();
+            if (impl->session_kv_snapshot_store || impl->session_kv_snapshot_enabled_flag) {
+                impl->kv_snap_server->set_kv_snapshot_store(
+                    impl->session_kv_snapshot_store,
+                    impl->session_kv_snapshot_enabled_flag,
+                    impl->session_kv_snapshot_min_tokens);
+            }
         }
         const auto mmproj_retry_until = impl->vision_htp
             ? start_tp + std::chrono::milliseconds(kStartRetryBudgetMs)
             : steady_clock::time_point{};
         impl->params.enable_reasoning =
             impl->thinking.load(std::memory_order_acquire) ? -1 : 0;
+        impl->apply_server_baseline_sampling(impl->params.sampling);
         const bool ok = impl->server->load_model(impl->params, mmproj_retry_until);
         if (ok && has_mmproj) {
             impl->vision_htp = impl->params.mmproj_use_gpu;
@@ -2313,7 +2487,7 @@ bool MoeRuntime::start() {
         within_retry_budget(last_attempt_ms, "no-draft")) {
         LOGw("MoE runtime: model initialization failed with speculative decoding enabled; "
              "retrying without it (see preceding loader errors for cause)");
-        impl->server.reset();
+        impl->reset_server_safely();
         impl->dspark = false;
         impl->params.speculative.types.clear();
         impl->params.speculative.draft.mparams.path.clear();
@@ -2322,7 +2496,7 @@ bool MoeRuntime::start() {
         std::tie(loaded, last_attempt_ms) = run_attempt();
     }
     if (!loaded) {
-        impl->server.reset();
+        impl->reset_server_safely();
         const int64_t total_ms = elapsed_ms_since(start_tp);
         const char * init_vis  = !has_mmproj ? "none" : (initial_vision_htp ? "HTP" : "CPU");
         const char * final_vis = !has_mmproj ? "none" : (impl->vision_htp ? "HTP" : "CPU");
@@ -2433,6 +2607,20 @@ bool MoeRuntime::start() {
     impl->kvsnap_fresh_conversation = impl->messages.empty();
     impl->kvsnap_preloaded_key.clear();
     impl->kvsnap_preloaded_prefix.clear();
+    {
+        std::string rp_path;
+        float rp_scale = 0.0f;
+        {
+            std::lock_guard<std::mutex> lock(impl->residual_proj_mtx);
+            rp_path = impl->residual_proj_path;
+            rp_scale = impl->residual_proj_scale;
+        }
+        if (rp_scale > 0.0f && !rp_path.empty()) {
+            if (!impl->run_set_residual_proj_sync(rp_path, rp_scale)) {
+                LOGw("MoE runtime: persisted residual projection failed on start; continuing with base model");
+            }
+        }
+    }
     if (!impl->vision_loaded) {
         impl->init_kvsnap_store();
     }
@@ -2443,38 +2631,45 @@ bool MoeRuntime::start() {
 std::string MoeRuntime::lastError() const { return impl->last_error; }
 
 int MoeRuntime::startLocalApi(int port, const std::string & api_key) {
-    return startLocalApi(port, api_key, kLocalApiLoopbackHost);
+    return rebindLocalApi(kLocalApiLoopbackHost, port, api_key);
 }
 
 int MoeRuntime::startLocalApi(int port, const std::string & api_key, const std::string & bind_host) {
+    return rebindLocalApi(bind_host, port, api_key);
+}
+
+int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const std::string & api_key) {
     std::lock_guard<std::mutex> lock(impl->api_mutex);
     impl->check_worker();
     if (!impl->server || !impl->worker.joinable()) return 0;
-    if (port < kLocalApiMinPort || port > kLocalApiMaxPort) {
-        LOGw("MoE runtime: rejecting invalid local API port %d (allowed %d..%d)",
-             port, kLocalApiMinPort, kLocalApiMaxPort);
-        return -2;
-    }
     if (!isValidLocalApiBindHost(bind_host)) {
         LOGw("MoE runtime: rejecting unsupported local API bind host '%s'", bind_host.c_str());
         return -3;
     }
+    const bool ephemeral_loopback = (port == 0 && bind_host == kLocalApiLoopbackHost);
+    if (!ephemeral_loopback && (port < kLocalApiMinPort || port > kLocalApiMaxPort)) {
+        LOGw("MoE runtime: rejecting invalid local API port %d (allowed %d..%d)",
+             port, kLocalApiMinPort, kLocalApiMaxPort);
+        return -2;
+    }
     if (impl->api_http) {
-        if (impl->api_http->port == port &&
+        if ((ephemeral_loopback || impl->api_http->port == port) &&
             impl->api_bind_host == bind_host &&
             impl->api_key_active == api_key) {
             return impl->api_http->port;
         }
+        // Zero-reload listener swap: stop ONLY the HTTP server socket while
+        // keeping impl->server, MoE weights, KV cache, and api_routes intact.
         impl->api_http->stop();
         if (impl->api_http->thread.joinable()) impl->api_http->thread.join();
         impl->api_http.reset();
-        impl->api_routes.reset();
         impl->api_port.store(0, std::memory_order_release);
         impl->api_bind_host.clear();
         impl->api_key_active.clear();
     }
 
     const bool loopback_only = (bind_host == kLocalApiLoopbackHost);
+    const std::string internal_token = impl->api_internal_token;
     common_params http_params;
     http_params.hostname = bind_host;
     http_params.port = port;
@@ -2489,10 +2684,18 @@ int MoeRuntime::startLocalApi(int port, const std::string & api_key, const std::
         http_params.timeout_read = 60;
         http_params.timeout_write = 300;
     } else {
-        http_params.timeout_read = 5;
-        http_params.timeout_write = 5;
+        // Interactive 4K-32K prompts (including PDF pastes and multi-MB base64
+        // images) need headroom under Android GC/CPU load; keep_alive_max_count=1
+        // keeps teardown immediate on stop/rebind.
+        http_params.timeout_read = 30;
+        http_params.timeout_write = 60;
     }
-    if (!api_key.empty()) http_params.api_keys.push_back(api_key);
+    if (!api_key.empty()) {
+        http_params.api_keys.push_back(api_key);
+        if (!internal_token.empty()) {
+            http_params.api_keys.push_back(internal_token);
+        }
+    }
 
     const auto meta = impl->server->get_meta();
     const bool template_supports_thinking =
@@ -2500,14 +2703,50 @@ int MoeRuntime::startLocalApi(int port, const std::string & api_key, const std::
         meta.chat_params.tmpls &&
         common_chat_templates_support_enable_thinking(meta.chat_params.tmpls.get());
     const bool server_default_thinking = meta.chat_params.enable_thinking;
+    std::string status_model_id = meta.model_name;
+    if (status_model_id.empty()) {
+        status_model_id = std::filesystem::path(impl->params.model.path).filename().string();
+    }
 
-    auto routes = std::make_unique<server_routes>(impl->params, *impl->server);
-    routes->update_meta(*impl->server);
+    if (!impl->api_routes || impl->api_routes_owner != impl->server.get()) {
+        impl->api_routes = std::make_unique<server_routes>(impl->params, *impl->server);
+        impl->api_routes_owner = impl->server.get();
+    }
+    impl->api_routes->update_meta(*impl->server);
+    auto * routes_ptr = impl->api_routes.get();
     auto http = std::make_unique<server_http_context>();
-    if (!http->init(http_params, /*loopback_only=*/loopback_only, /*mobile_embedded=*/true)) return 0;
+    if (!http->init(http_params, /*loopback_only=*/loopback_only, /*mobile_embedded=*/true)) {
+        impl->api_routes.reset();
+        impl->api_routes_owner = nullptr;
+        return 0;
+    }
+    auto * http_raw = http.get();
 
-    auto wrap_handler = [this](const server_http_context::handler_t & handler) -> server_http_context::handler_t {
-        return [this, handler](const server_http_req & req) -> server_http_res_ptr {
+    auto make_unauthorized_res = []() -> server_http_res_ptr {
+        auto res = std::make_unique<server_http_res>();
+        res->status = 401;
+        res->data = safe_json_to_str(nlohmann::ordered_json {
+            {"error", {
+                {"message", "Invalid API Key"},
+                {"type", "authentication_error"},
+                {"code", 401}
+            }}
+        });
+        return res;
+    };
+
+    auto wrap_handler = [this, api_key, internal_token, loopback_only, make_unauthorized_res](
+                            const server_http_context::handler_t & handler,
+                            bool require_auth = true) -> server_http_context::handler_t {
+        return [this, handler, require_auth, api_key, internal_token, loopback_only,
+                make_unauthorized_res](const server_http_req & req) -> server_http_res_ptr {
+            if (require_auth) {
+                const auto verdict = mobiinfer::classify_http_request_auth(
+                    req.headers, req.remote_addr, api_key, internal_token, loopback_only);
+                if (!verdict.authorized) {
+                    return make_unauthorized_res();
+                }
+            }
             if (impl->failed()) {
                 auto res = std::make_unique<server_http_res>();
                 res->status = 503;
@@ -2558,56 +2797,64 @@ int MoeRuntime::startLocalApi(int port, const std::string & api_key, const std::
     };
 
     auto wrap_chat_handler = [this, wrap_handler, template_supports_thinking,
-                              server_default_thinking](
+                              server_default_thinking, api_key, internal_token,
+                              loopback_only, make_unauthorized_res](
                                  const server_http_context::handler_t & handler) -> server_http_context::handler_t {
-        auto wrapped = wrap_handler(handler);
-        return [this, wrapped, template_supports_thinking, server_default_thinking](
+        auto wrapped = wrap_handler(handler, /*require_auth=*/false);
+        return [this, wrapped, template_supports_thinking, server_default_thinking,
+                api_key, internal_token, loopback_only, make_unauthorized_res](
                    const server_http_req & req) -> server_http_res_ptr {
-            // Track active Local API requests so boot_pacer stays quiet during
-            // external inference (including the entire SSE stream), and bump
-            // slot_external_seq before & after so any preloaded UI `.kvsnap` in
-            // slot 0 is never assumed still intact.
+            const auto auth = mobiinfer::classify_http_request_auth(
+                req.headers, req.remote_addr, api_key, internal_token, loopback_only);
+            if (!auth.authorized) {
+                return make_unauthorized_res();
+            }
+
+            // Track active Local API requests (split by internal app vs external
+            // client) so /v1/status reports accurate slot ownership and boot_pacer
+            // stays quiet during inference, while bumping slot_external_seq so
+            // any preloaded UI `.kvsnap` in slot 0 is never assumed still intact.
+            std::atomic<int> * source_counter = auth.is_internal_app
+                ? &impl->api_active_app_requests
+                : &impl->api_active_external_requests;
             impl->api_active_requests.fetch_add(1, std::memory_order_acq_rel);
+            source_counter->fetch_add(1, std::memory_order_acq_rel);
             impl->slot_external_seq.fetch_add(1, std::memory_order_acq_rel);
             struct ApiSlotGuard {
                 std::atomic<int> * active;
+                std::atomic<int> * source;
                 std::atomic<uint64_t> * seq;
-                ApiSlotGuard(std::atomic<int> * a, std::atomic<uint64_t> * s) : active(a), seq(s) {}
+                ApiSlotGuard(std::atomic<int> * a, std::atomic<int> * src, std::atomic<uint64_t> * s)
+                    : active(a), source(src), seq(s) {}
                 ApiSlotGuard(const ApiSlotGuard &) = delete;
                 ApiSlotGuard & operator=(const ApiSlotGuard &) = delete;
                 ~ApiSlotGuard() {
                     seq->fetch_add(1, std::memory_order_acq_rel);
+                    source->fetch_sub(1, std::memory_order_acq_rel);
                     active->fetch_sub(1, std::memory_order_acq_rel);
                 }
             };
             auto api_guard = std::make_shared<ApiSlotGuard>(
-                &impl->api_active_requests, &impl->slot_external_seq);
+                &impl->api_active_requests, source_counter, &impl->slot_external_seq);
 
-            // Reflect live Deep Thinking UI toggles without mutating server_context's
-            // shared chat_params concurrently. Explicit per-request
-            // chat_template_kwargs.enable_thinking always takes precedence.
-            // Keep any patched server_http_req heap-allocated and tied to streaming
-            // res->next lifetime so no caller or inner handler can ever observe a
-            // dangling stack reference.
+            // Rewrite opt-in `"mobi_progress": true` -> `"return_progress": true`
+            // and reflect live Deep Thinking UI toggles without mutating
+            // server_context's shared chat_params concurrently. Standard OpenAI
+            // requests without `"mobi_progress"` and matching default thinking
+            // bypass JSON parsing completely.
             std::shared_ptr<server_http_req> patched;
             const bool want_thinking =
                 template_supports_thinking && impl->thinking.load(std::memory_order_acquire);
-            if (want_thinking != server_default_thinking && !req.body.empty()) {
-                auto body = nlohmann::ordered_json::parse(req.body, nullptr, /*allow_exceptions=*/false);
-                if (!body.is_discarded() && body.is_object()) {
-                    const auto it = body.find("chat_template_kwargs");
-                    const bool has_explicit_override =
-                        it != body.end() && !it->is_null() &&
-                        (!it->is_object() || it->contains("enable_thinking"));
-                    if (!has_explicit_override) {
-                        if (it == body.end() || it->is_null()) {
-                            body["chat_template_kwargs"] = nlohmann::ordered_json::object();
-                        }
-                        body["chat_template_kwargs"]["enable_thinking"] = want_thinking;
-                        patched = std::make_shared<server_http_req>(req);
-                        patched->body = safe_json_to_str(body);
-                    }
-                }
+            std::string patched_body;
+            bool mobi_progress = false;
+            if (mobiinfer::patch_chat_completions_body(
+                    req.body,
+                    want_thinking != server_default_thinking,
+                    want_thinking,
+                    patched_body,
+                    mobi_progress)) {
+                patched = std::make_shared<server_http_req>(req);
+                patched->body = std::move(patched_body);
             }
             auto res = patched ? wrapped(*patched) : wrapped(req);
             if (res && res->is_stream()) {
@@ -2622,14 +2869,43 @@ int MoeRuntime::startLocalApi(int port, const std::string & api_key, const std::
         };
     };
 
-    http->get("/health", wrap_handler(routes->get_health));
-    http->get("/v1/models", wrap_handler(routes->get_models));
-    http->post("/v1/chat/completions", wrap_chat_handler(routes->post_chat_completions));
+    auto status_handler = [this, bind_host, http_raw, loopback_only, status_model_id](
+                              const server_http_req &) -> server_http_res_ptr {
+        mobiinfer::LocalApiStatusSnapshot snap;
+        snap.ready = !impl->failed() && impl->server != nullptr && impl->worker.joinable();
+        snap.app_request_active = impl->request_active.load(std::memory_order_acquire);
+        snap.http_app_active = impl->api_active_app_requests.load(std::memory_order_acquire);
+        snap.http_external_active = impl->api_active_external_requests.load(std::memory_order_acquire);
+        snap.bound_host = bind_host;
+        const int active_port = impl->api_port.load(std::memory_order_acquire);
+        snap.bound_port = active_port > 0 ? active_port : http_raw->port;
+        snap.lan_enabled = !loopback_only;
+        snap.thinking = impl->thinking.load(std::memory_order_acquire);
+        snap.model_id = status_model_id;
+        const MoeWindowStats ws = moeWindowStats();
+        snap.moe_slots_cur = ws.moe_slots_cur;
+        snap.moe_slots_max = ws.moe_slots_max;
+        snap.moe_window_width = ws.width;
+        snap.pressure_tier = ws.pressure_tier;
+
+        auto res = std::make_unique<server_http_res>();
+        res->status = 200;
+        res->data = mobiinfer::build_local_api_status_json(snap);
+        return res;
+    };
+
+    http->get("/health", wrap_handler(routes_ptr->get_health, /*require_auth=*/false));
+    http->get("/v1/models", wrap_handler(routes_ptr->get_models, /*require_auth=*/true));
+    http->get("/v1/status", wrap_handler(status_handler, /*require_auth=*/true));
+    http->post("/v1/chat/completions", wrap_chat_handler(routes_ptr->post_chat_completions));
     http->is_ready.store(true);
-    if (!http->start()) return 0;
+    if (!http->start()) {
+        impl->api_routes.reset();
+        impl->api_routes_owner = nullptr;
+        return 0;
+    }
 
     const int bound_port = http->port;
-    impl->api_routes = std::move(routes);
     impl->api_http = std::move(http);
     impl->api_bind_host = bind_host;
     impl->api_key_active = api_key;
@@ -2652,9 +2928,15 @@ std::string MoeRuntime::localApiBindHost() const {
     return impl->api_http ? impl->api_bind_host : std::string();
 }
 
+std::string MoeRuntime::localApiInternalToken() const {
+    return impl->api_internal_token;
+}
+
 void MoeRuntime::stopLocalApi() {
     std::lock_guard<std::mutex> lock(impl->api_mutex);
     if (!impl->api_http) {
+        impl->api_routes.reset();
+        impl->api_routes_owner = nullptr;
         impl->api_port.store(0, std::memory_order_release);
         impl->api_bind_host.clear();
         impl->api_key_active.clear();
@@ -2666,6 +2948,7 @@ void MoeRuntime::stopLocalApi() {
     if (impl->api_http->thread.joinable()) impl->api_http->thread.join();
     impl->api_http.reset();
     impl->api_routes.reset();
+    impl->api_routes_owner = nullptr;
     impl->api_bind_host.clear();
     impl->api_key_active.clear();
     impl->api_port.store(0, std::memory_order_release);
@@ -2677,6 +2960,68 @@ void MoeRuntime::setThinking(bool enabled) {
     // and include it in the `.kvsnap` fingerprint key, so toggles naturally miss
     // any preloaded key without mutating llamaDispatcher-owned strings.
     impl->thinking.store(enabled, std::memory_order_release);
+}
+
+void MoeRuntime::setSamplingTemperature(float temp) {
+    const float sanitized = mobiinfer::sanitize_ui_sampling_temperature(temp);
+    impl->sampling_temp.store(sanitized, std::memory_order_release);
+    if (impl->runtime_sampling_override.has_temp) {
+        LOGi("MoE runtime: sampling temp updated to %.1f (overridden by runtime.json temp=%.2f)",
+             (double) sanitized, (double) impl->runtime_sampling_override.temp);
+    } else {
+        LOGi("MoE runtime: sampling temp updated to %.1f", (double) sanitized);
+    }
+}
+
+bool MoeRuntime::setResidualProjection(const std::string & path, float scale) {
+    if (!std::isfinite(scale) || scale < 0.0f) {
+        return false;
+    }
+    if (scale > 0.0f && path.empty()) {
+        return false;
+    }
+
+    if (impl->server && impl->worker.joinable()) {
+        // Dispatch through server_context's task queue onto impl->worker (strictly
+        // at an idle turn boundary; never hold residual_proj_mtx across rd.next()).
+        bool state_changed = false;
+        const bool ok = impl->run_set_residual_proj_sync(path, scale, &state_changed);
+        if (!ok) {
+            LOGw("MoE runtime: worker failed to apply residual projection (scale=%.2f)", (double) scale);
+            return false;
+        }
+        {
+            std::lock_guard<std::mutex> lock(impl->residual_proj_mtx);
+            if (scale == 0.0f) {
+                impl->residual_proj_scale = 0.0f;
+                if (!path.empty()) {
+                    impl->residual_proj_path = path;
+                }
+            } else {
+                impl->residual_proj_path = path;
+                impl->residual_proj_scale = scale;
+            }
+        }
+        if (state_changed) {
+            impl->kvsnap_preloaded_key.clear();
+            impl->kvsnap_preloaded_prefix.clear();
+        }
+        LOGi("MoE runtime: residual projection applied on worker (scale=%.2f, state_changed=%d)",
+             (double) scale, state_changed ? 1 : 0);
+        return true;
+    }
+
+    std::lock_guard<std::mutex> lock(impl->residual_proj_mtx);
+    if (scale == 0.0f) {
+        impl->residual_proj_scale = 0.0f;
+        if (!path.empty()) {
+            impl->residual_proj_path = path;
+        }
+    } else {
+        impl->residual_proj_path = path;
+        impl->residual_proj_scale = scale;
+    }
+    return true;
 }
 
 void MoeRuntime::setSystemPrompt(const std::string & text) {
@@ -2758,7 +3103,7 @@ void MoeRuntime::submit(const std::string & text, int n_predict) {
         impl->server->terminate();
         if (impl->worker.joinable()) impl->worker.join();
         impl->server->set_moe_pressure_owner_cb(nullptr);
-        impl->server.reset();
+        impl->reset_server_safely();
         impl->cache_prompt = false;
         impl->kvsnap_fresh_conversation = false;
         impl->kvsnap_preloaded_key.clear();
@@ -2916,11 +3261,13 @@ void MoeRuntime::submit(const std::string & text, int n_predict) {
     impl->cache_prompt = true;
     task.params.timings_per_token = true;
     task.params.sampling = impl->params.sampling;
+    impl->apply_effective_sampling(task.params.sampling);
     task.params.speculative = impl->params.speculative;
     task.params.chat_parser_params = common_chat_parser_params(formatted);
     if (!formatted.parser.empty()) task.params.chat_parser_params.parser.load(formatted.parser);
-    LOGi("MoE runtime: request: vision=%s dspark=%d images=%zu max_tokens=%d",
-         impl->vision_htp ? "HTP" : "CPU", impl->dspark, impl->files.size(), n_predict);
+    LOGi("MoE runtime: request: vision=%s dspark=%d images=%zu max_tokens=%d temp=%.2f",
+         impl->vision_htp ? "HTP" : "CPU", impl->dspark, impl->files.size(), n_predict,
+         (double) task.params.sampling.temp);
     impl->reader->post_task(std::move(task));
     active_guard.flag = nullptr; // Ownership transferred to active request until finish().
 }

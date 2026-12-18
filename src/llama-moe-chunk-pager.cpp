@@ -329,7 +329,20 @@ int32_t chunk_pager::effective_rebalance_floor() const {
     if (rebalance_cfg_.min_floor_chunks > 0) {
         return std::max(base_chunks_, rebalance_cfg_.min_floor_chunks);
     }
-    return std::max(base_chunks_, std::min<int32_t>(2, std::max<int32_t>(1, chunks_per_layer_ - 1)));
+    int32_t auto_floor = std::min<int32_t>(2, std::max<int32_t>(1, chunks_per_layer_ - 1));
+    // Coarse 4-chunk non-uniform geometries (e.g. K=4 x 60 slots = 240,
+    // budget >= 3 * n_layers) provision every layer with a 3-chunk floor plus
+    // bonus 4th chunks on high-entropy layers. Stripping a 3-chunk layer down
+    // to 2 chunks (-33% capacity in one step) drops it below the active working
+    // set and triggers a multi-layer musical-chairs eviction ring. Keep the
+    // donor floor at 3 chunks whenever resident_total_ >= 3 * n_layers_ (bonus
+    // 4th chunks still migrate 4->3->4), and automatically relax back to 2
+    // chunks if memory pressure shrinks resident_total_ below 3 * n_layers_.
+    if (chunks_per_layer_ == 4 && n_layers_ > 0 &&
+        (int64_t) resident_total_ >= 3LL * (int64_t) n_layers_) {
+        auto_floor = 3;
+    }
+    return std::max(base_chunks_, auto_floor);
 }
 
 void chunk_pager::note_layer_access(int32_t layer, int32_t accessed, int32_t missed) {

@@ -37,6 +37,8 @@ object ModelPrefsStore {
     const val KEY_KV_SNAPSHOT_ENABLED = "kv_snapshot_enabled"
     const val KEY_MODEL_SWITCHED = "model_switched"
     const val KEY_ENABLE_THINKING = "enable_thinking"
+    const val KEY_SAMPLING_TEMPERATURE = "sampling_temperature"
+    const val KEY_RESIDUAL_ADAPTER_ENABLED = "qwen4_residual_adapter_enabled"
     const val KEY_LOCAL_API_PORT = "local_api_port"
     const val KEY_LOCAL_API_LAN_ENABLED = "local_api_lan_enabled"
 
@@ -76,6 +78,12 @@ object ModelPrefsStore {
     const val MAX_ULTRA_LONG_CONTEXT_SIZE = 131072
     const val MAX_STREAMING_CONTEXT_SIZE = 1048576
     const val CONTEXT_SIZE_STEP = 1024
+
+    const val DEFAULT_SAMPLING_TEMPERATURE = SamplingTemperature.DEFAULT
+    const val MIN_SAMPLING_TEMPERATURE = SamplingTemperature.MIN
+    const val MAX_SAMPLING_TEMPERATURE = SamplingTemperature.MAX
+    const val SAMPLING_TEMPERATURE_STEP = SamplingTemperature.STEP
+    const val DEFAULT_RESIDUAL_ADAPTER_ENABLED = false
 
     const val MIN_IMAGE_GEN_SIDE = 256
     const val MAX_IMAGE_GEN_SIDE = 1024
@@ -222,12 +230,31 @@ object ModelPrefsStore {
         return usableMb.coerceAtLeast(MIN_MEMORY_BUDGET_MB)
     }
 
+    /**
+     * Hardware-safe virtual ceiling used when Elastic Expert Resize is active.
+     * Reserves OS headroom via [computeMaxMemoryBudgetMb] while native chunk
+     * paging (`try_prealloc_one()` + [MemoryPressureController]) dynamically
+     * bounds physical RAM on demand with no manual cap.
+     */
+    fun computeAutoElasticBudgetMb(totalMemBytes: Long): Int =
+        alignMaxMemoryBudgetMb(computeMaxMemoryBudgetMb(totalMemBytes))
+
     fun getMaxMemoryBudgetMb(context: Context): Int {
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         val info = ActivityManager.MemoryInfo()
         am.getMemoryInfo(info)
         return computeMaxMemoryBudgetMb(info.totalMem)
     }
+
+    fun getEffectiveMemoryBudgetMb(context: Context): Int =
+        getEffectiveMemoryBudgetMb(prefs(context), getMaxMemoryBudgetMb(context))
+
+    internal fun getEffectiveMemoryBudgetMb(preferences: SharedPreferences, maxMb: Int): Int =
+        if (isElasticResizeEnabled(preferences)) {
+            alignMaxMemoryBudgetMb(maxMb)
+        } else {
+            getMemoryBudgetMb(preferences, maxMb)
+        }
 
     fun getMemoryBudgetMb(context: Context): Int =
         getMemoryBudgetMb(prefs(context), getMaxMemoryBudgetMb(context))
@@ -518,6 +545,49 @@ object ModelPrefsStore {
 
     internal fun setEnableThinkingPref(preferences: SharedPreferences, enable: Boolean) {
         preferences.edit().putBoolean(KEY_ENABLE_THINKING, enable).apply()
+    }
+
+    fun getSamplingTemperature(context: Context): Float =
+        getSamplingTemperature(prefs(context))
+
+    internal fun getSamplingTemperature(preferences: SharedPreferences): Float {
+        if (!preferences.contains(KEY_SAMPLING_TEMPERATURE)) {
+            return DEFAULT_SAMPLING_TEMPERATURE
+        }
+        val stored = try {
+            preferences.getFloat(KEY_SAMPLING_TEMPERATURE, DEFAULT_SAMPLING_TEMPERATURE)
+        } catch (_: ClassCastException) {
+            DEFAULT_SAMPLING_TEMPERATURE
+        }
+        return SamplingTemperature.sanitize(stored)
+    }
+
+    /**
+     * Persists a sanitized sampling temperature (`0.0f..1.5f` on the `0.1f` grid).
+     * Never marks [KEY_RUNTIME_RELOAD] because temperature updates apply live
+     * on the next turn without reloading the model.
+     */
+    fun setSamplingTemperature(context: Context, temp: Float): Float =
+        setSamplingTemperature(prefs(context), temp)
+
+    internal fun setSamplingTemperature(preferences: SharedPreferences, temp: Float): Float {
+        val sanitized = SamplingTemperature.sanitize(temp)
+        preferences.edit().putFloat(KEY_SAMPLING_TEMPERATURE, sanitized).apply()
+        return sanitized
+    }
+
+    /** Optional Qwen4 runtime residual projection adapter (default OFF). */
+    fun isResidualAdapterEnabled(context: Context): Boolean =
+        isResidualAdapterEnabled(prefs(context))
+
+    internal fun isResidualAdapterEnabled(preferences: SharedPreferences): Boolean =
+        preferences.getBoolean(KEY_RESIDUAL_ADAPTER_ENABLED, DEFAULT_RESIDUAL_ADAPTER_ENABLED)
+
+    fun setResidualAdapterEnabled(context: Context, enabled: Boolean) =
+        setResidualAdapterEnabled(prefs(context), enabled)
+
+    internal fun setResidualAdapterEnabled(preferences: SharedPreferences, enabled: Boolean) {
+        preferences.edit().putBoolean(KEY_RESIDUAL_ADAPTER_ENABLED, enabled).apply()
     }
 
     fun getImageGenWidth(context: Context): Int =

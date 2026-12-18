@@ -38,13 +38,74 @@ internal object MediaAttachmentHelper {
         UNSUPPORTED,
     }
 
-    fun classifyMediaMime(mime: String?): MediaKind {
+    enum class DocumentPickerRoute {
+        DOCUMENT,
+        IMAGE,
+        VIDEO,
+    }
+
+    private val IMAGE_EXTENSIONS = setOf(
+        "png", "jpg", "jpeg", "webp", "bmp", "gif", "heic", "heif",
+    )
+
+    private val VIDEO_EXTENSIONS = setOf(
+        "mp4", "mov", "m4v", "webm", "mkv", "3gp", "avi",
+    )
+
+    private fun isGenericMime(normalizedMime: String): Boolean =
+        normalizedMime.isEmpty() ||
+            normalizedMime == "application/octet-stream" ||
+            normalizedMime == "*/*" ||
+            normalizedMime == "application/binary"
+
+    private fun fileExtension(displayName: String?): String {
+        val name = displayName?.trim().orEmpty()
+        val dot = name.lastIndexOf('.')
+        if (dot < 0 || dot == name.lastIndex) return ""
+        return name.substring(dot + 1).lowercase(Locale.ROOT)
+    }
+
+    fun needsDisplayNameFallback(mime: String?): Boolean =
+        isGenericMime(mime?.trim()?.lowercase(Locale.ROOT).orEmpty())
+
+    fun classifyMediaMime(mime: String?, displayName: String? = null): MediaKind {
         val normalized = mime?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        val ext = fileExtension(displayName)
         return when {
             normalized.startsWith("video/") -> MediaKind.VIDEO
-            normalized.startsWith("image/") || normalized.isEmpty() -> MediaKind.IMAGE
+            normalized == "image/svg+xml" -> MediaKind.UNSUPPORTED
+            normalized.startsWith("image/") -> MediaKind.IMAGE
+            normalized.isEmpty() ->
+                if (ext in VIDEO_EXTENSIONS) MediaKind.VIDEO else MediaKind.IMAGE
+            isGenericMime(normalized) -> when (ext) {
+                in IMAGE_EXTENSIONS -> MediaKind.IMAGE
+                in VIDEO_EXTENSIONS -> MediaKind.VIDEO
+                else -> MediaKind.UNSUPPORTED
+            }
             else -> MediaKind.UNSUPPORTED
         }
+    }
+
+    /**
+     * Classifies a file chosen from the document/paperclip picker:
+     * routes raster images and videos to the media pipeline (including when SAF
+     * returns a generic `application/octet-stream` MIME with an image/video
+     * filename extension), while sending documents, SVGs, and unknown files to
+     * [DocumentTextExtractor].
+     */
+    fun classifyDocumentPickerRoute(mime: String?, displayName: String?): DocumentPickerRoute {
+        val normalized = mime?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        if (normalized == "image/svg+xml") return DocumentPickerRoute.DOCUMENT
+        if (normalized.startsWith("image/")) return DocumentPickerRoute.IMAGE
+        if (normalized.startsWith("video/")) return DocumentPickerRoute.VIDEO
+        if (isGenericMime(normalized)) {
+            return when (fileExtension(displayName)) {
+                in IMAGE_EXTENSIONS -> DocumentPickerRoute.IMAGE
+                in VIDEO_EXTENSIONS -> DocumentPickerRoute.VIDEO
+                else -> DocumentPickerRoute.DOCUMENT
+            }
+        }
+        return DocumentPickerRoute.DOCUMENT
     }
 
     fun computeScaledDimensions(width: Int, height: Int, scaleFactor: Float): Pair<Int, Int> {

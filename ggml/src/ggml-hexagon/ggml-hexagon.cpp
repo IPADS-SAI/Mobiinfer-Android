@@ -1469,6 +1469,12 @@ static enum ggml_status ggml_backend_hexagon_buffer_init_tensor(ggml_backend_buf
             GGML_ASSERT(raw_stride && tensor->view_offs % raw_stride == 0);
             tensor->data = (uint8_t *) tensor->view_src->data + (tensor->view_offs / raw_stride) * tiled_stride;
         }
+    } else if (compact && buffer->buft == &dev_ctx->buffer_type && tensor->type == GGML_TYPE_Q3_K) {
+        // Resident single-file MoE Q3_K expert tensor: retain HTP_TENSOR_Q3K_COMPACT
+        // without HTP_TENSOR_TILED so buffer_set_tensor copies raw GGUF bytes and
+        // ggml_hexagon_tensor_repack_with_buf repacks all slices into Q3_K_COMPACT
+        // layout on first graph execution.
+        ggml_hexagon_tensor_set_flags(tensor, HTP_TENSOR_Q3K_COMPACT | HTP_TENSOR_WEIGHT);
     }
 
     return GGML_STATUS_SUCCESS;
@@ -1781,7 +1787,8 @@ static size_t ggml_backend_hexagon_buffer_type_get_alloc_size(ggml_backend_buffe
         return std::max(tiled_size, ggml_nbytes(t));
     }
     if (ggml_hexagon_tensor_is_q3k_compact(t)) {
-        return ggml_hexagon_expert_slot_size(t) * t->ne[2] * t->ne[3];
+        const size_t compact_size = ggml_hexagon_expert_slot_size(t) * t->ne[2] * t->ne[3];
+        return std::max(compact_size, ggml_nbytes(t));
     }
     if (opt_rt_repack != 0 && !ggml_backend_buft_is_host(buft) && ggml_op_is_empty(t->op) && htp_is_tiled_weight_tensor(t)) {
         int64_t ne0 = hex_round_up(t->ne[0], 32);
@@ -2054,7 +2061,8 @@ bool ggml_hexagon_tensor_extra_is_owned(const struct ggml_tensor * t) {
         return false;
     }
     auto * bt_ctx = static_cast<ggml_backend_hexagon_buffer_type_context *>(t->buffer->buft->context);
-    return bt_ctx && t->buffer->buft == &bt_ctx->dev_ctx->alloc_only_buffer_type;
+    return bt_ctx && (t->buffer->buft == &bt_ctx->dev_ctx->alloc_only_buffer_type ||
+                      t->buffer->buft == &bt_ctx->dev_ctx->buffer_type);
 }
 
 struct ggml_hexagon_opbatch {
@@ -2481,6 +2489,9 @@ struct ggml_hexagon_opbatch {
             return true;
         }
 
+        if (last_node.opcode == HTP_OP_MUL_MAT_ADD && try_fuse_residual_proj()) {
+            return true;
+        }
         if (last_node.opcode == HTP_OP_ADD && try_fuse_dflash2_conv()) {
             return true;
         }
@@ -2674,9 +2685,9 @@ struct ggml_hexagon_opbatch {
     }
 
     bool try_fuse_moe_router() {
-        if (n_ops < 4) return false;
-        uint32_t flags_buf[6];
-        const unsigned int start = n_ops > 6u ? (n_ops - 6u) : 0u;
+        if (n_ops < 3 || n_tens + 2u > n_tens_max) return false;
+        uint32_t flags_buf[8];
+        const unsigned int start = n_ops > 8u ? (n_ops - 8u) : 0u;
         const unsigned int count = n_ops - start;
         for (unsigned int i = 0; i < count; ++i) {
             flags_buf[i] = h_ops[start + i].flags;
@@ -2706,6 +2717,25 @@ struct ggml_hexagon_opbatch {
         n_ops = start + sub_n;
         sync_op_desc(n_ops - 1);
         HEX_VERBOSE("ggml-hex: %s fused topk-concat %s (N=%zu, #%u)\n",
+                    sess->c_name(), ops[n_ops - 1].name().c_str(), ops[n_ops - 1].fused.size() + 1, n_ops - 1);
+        return true;
+    }
+
+    bool try_fuse_residual_proj() {
+        if (n_ops < 3 || n_tens + 2u > n_tens_max) return false;
+        uint32_t flags_buf[4];
+        const unsigned int start = n_ops > 4u ? (n_ops - 4u) : 0u;
+        const unsigned int count = n_ops - start;
+        for (unsigned int i = 0; i < count; ++i) {
+            flags_buf[i] = h_ops[start + i].flags;
+        }
+        unsigned int sub_n = count;
+        if (!htp_fusion_try_fuse_residual_proj(sess, &ops[start], sub_n, flags_buf)) {
+            return false;
+        }
+        n_ops = start + sub_n;
+        sync_op_desc(n_ops - 1);
+        HEX_VERBOSE("ggml-hex: %s fused residual-proj %s (N=%zu, #%u)\n",
                     sess->c_name(), ops[n_ops - 1].name().c_str(), ops[n_ops - 1].fused.size() + 1, n_ops - 1);
         return true;
     }
@@ -3308,7 +3338,9 @@ void ggml_hexagon_session::enqueue_op(const htp_opnode & node) {
     } else if (opt_opfusion && pending->opcode == HTP_OP_CPY && pending->node && pending->node->op == GGML_OP_CPY) {
         op_batch->try_fuse_conv_snap();
     } else if (opt_opfusion && pending->opcode == HTP_OP_ADD) {
-        if (!op_batch->try_fuse_top_k_mask() && !op_batch->try_fuse_qsa_expand_add()) {
+        if (!op_batch->try_fuse_residual_proj() &&
+            !op_batch->try_fuse_top_k_mask() &&
+            !op_batch->try_fuse_qsa_expand_add()) {
             op_batch->try_fuse_dflash2_conv();
         }
     } else if (opt_opfusion && pending->opcode == HTP_OP_SCALE) {
@@ -4156,14 +4188,32 @@ static void ggml_hexagon_tensor_repack_with_buf(ggml_tensor * tensor, ggml_hexag
     }
     const size_t nbytes = ggml_nbytes(tensor);
     HEX_VERBOSE("ggml-hex: %s rt-repack %s|size %zu\n", sess->c_name(), htp_format_tensor(tensor, HTP_OPFMT_TENSOR).c_str(), nbytes);
-    if (raw.size() < nbytes) {
-        raw.resize(nbytes);
-    }
-    memcpy(raw.data(), tensor->data, nbytes);
-    if (single_thread) {
-        htp_repack_tensor_tiled_st(tensor, raw.data(), nbytes);
+    if (ggml_hexagon_tensor_is_q3k_compact(tensor)) {
+        const size_t raw_slice     = ggml_row_size(tensor->type, tensor->ne[0]) * (size_t) tensor->ne[1];
+        const size_t compact_slice = ggml_hexagon_expert_slot_size(tensor);
+        const int64_t n_slices     = tensor->ne[2] * tensor->ne[3];
+        GGML_ASSERT(compact_slice >= raw_slice);
+        if (raw.size() < raw_slice) {
+            raw.resize(raw_slice);
+        }
+        auto * base = static_cast<uint8_t *>(tensor->data);
+        // Repack slices back-to-front using a single-slice scratch buffer:
+        // because compact_slice >= raw_slice, slice s writes at s * compact_slice >= s * raw_slice
+        // and never overwrites any unread lower slice [0 .. s - 1].
+        for (int64_t s = n_slices - 1; s >= 0; --s) {
+            memcpy(raw.data(), base + (size_t) s * raw_slice, raw_slice);
+            htp_repack_q3k_compact(base + (size_t) s * compact_slice, raw.data(), tensor->ne[0], tensor->ne[1]);
+        }
     } else {
-        htp_repack_tensor_tiled(tensor, raw.data(), nbytes);
+        if (raw.size() < nbytes) {
+            raw.resize(nbytes);
+        }
+        memcpy(raw.data(), tensor->data, nbytes);
+        if (single_thread) {
+            htp_repack_tensor_tiled_st(tensor, raw.data(), nbytes);
+        } else {
+            htp_repack_tensor_tiled(tensor, raw.data(), nbytes);
+        }
     }
     ggml_hexagon_tensor_set_flags(tensor, HTP_TENSOR_TILED);
 }
@@ -4192,7 +4242,10 @@ static void ggml_hexagon_graph_repack(const ggml_cgraph * graph, ggml_hexagon_se
                 continue;
             }
             const size_t nbytes = ggml_nbytes(w);
-            if (nbytes <= kParallelTensorMaxBytes) {
+            const size_t scratch_bytes = ggml_hexagon_tensor_is_q3k_compact(w)
+                ? ggml_row_size(w->type, w->ne[0]) * (size_t) w->ne[1]
+                : nbytes;
+            if (scratch_bytes <= kParallelTensorMaxBytes) {
                 small_tensors.push_back(w);
                 small_total_bytes += nbytes;
             } else {
@@ -4681,7 +4734,9 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
                 } else if (opt_opfusion && node.opcode == HTP_OP_CPY && node.node && node.node->op == GGML_OP_CPY) {
                     sess->op_batch->try_fuse_conv_snap();
                 } else if (opt_opfusion && node.opcode == HTP_OP_ADD) {
-                    if (!sess->op_batch->try_fuse_top_k_mask() && !sess->op_batch->try_fuse_qsa_expand_add()) {
+                    if (!sess->op_batch->try_fuse_residual_proj() &&
+                        !sess->op_batch->try_fuse_top_k_mask() &&
+                        !sess->op_batch->try_fuse_qsa_expand_add()) {
                         sess->op_batch->try_fuse_dflash2_conv();
                     }
                 } else if (opt_opfusion && node.opcode == HTP_OP_SCALE) {
@@ -5675,7 +5730,8 @@ static ggml_backend_buffer_type_t ggml_backend_hexagon_buffer_type_alloc_only(si
 
 // Offline conversion uses the exact same layout as live expert upload.
 static size_t ggml_backend_hexagon_pack_moe_expert(void * dst, const void * src, int type, int64_t ne0, int64_t ne1) {
-    if (ne0 <= 0 || ne1 <= 0 || !htp_is_tiled_weight_type((ggml_type) type)) return 0;
+    if (ne0 <= 0 || ne1 <= 0 || !htp_is_tiled_weight_type((ggml_type) type) ||
+            ne0 % ggml_blck_size((ggml_type) type) != 0) return 0;
     const int64_t ne0_pad = hex_round_up(ne0, 32);
     const int64_t ne1_pad = hex_round_up(ne1, 32);
     const size_t bytes = htp_tiled_row_size((ggml_type) type, ne0_pad) * ne1_pad;
@@ -5683,8 +5739,11 @@ static size_t ggml_backend_hexagon_pack_moe_expert(void * dst, const void * src,
         ggml_tensor tensor = {};
         tensor.type = (ggml_type) type;
         tensor.ne[0] = ne0; tensor.ne[1] = ne1; tensor.ne[2] = tensor.ne[3] = 1;
+        tensor.nb[0] = ggml_type_size(tensor.type);
+        tensor.nb[1] = ggml_row_size(tensor.type, ne0);
+        tensor.nb[2] = tensor.nb[3] = tensor.nb[1] * (size_t) ne1;
         tensor.data = dst;
-        htp_repack_tensor_tiled(&tensor, src, ggml_row_size(tensor.type, ne0) * ne1);
+        htp_repack_tensor_tiled(&tensor, src, tensor.nb[2]);
     }
     return bytes;
 }
@@ -5715,8 +5774,22 @@ static bool ggml_backend_hexagon_mark_moe_expert_compact(ggml_backend_buffer_typ
         return false;
     }
     auto * bt_ctx = static_cast<ggml_backend_hexagon_buffer_type_context *>(buft->context);
-    if (!bt_ctx || buft != &bt_ctx->dev_ctx->alloc_only_buffer_type) {
+    if (!bt_ctx) {
         return false;
+    }
+    const bool is_alloc_only = buft == &bt_ctx->dev_ctx->alloc_only_buffer_type;
+    const bool is_resident   = buft == &bt_ctx->dev_ctx->buffer_type;
+    if (!is_alloc_only && !is_resident) {
+        return false;
+    }
+    if (is_resident) {
+        // Resident single-file MoE Q3_K tensors rely on lazy runtime repack and
+        // pipelined HMX MUL_MAT_ID admission (ne0 <= ROUTED_MAX_K, ne1 % 32 == 0).
+        if (opt_rt_repack == 0 || opt_mm_select < 1 ||
+                !ggml_hexagon_cfg_resolve_moe_hmx_pipeline(opt_moe_hmx_pipeline) ||
+                tensor->ne[0] > (int64_t) HTP_MM_HMX_ROUTED_MAX_K || tensor->ne[1] % 32 != 0) {
+            return false;
+        }
     }
     const size_t slot_size = ggml_backend_hexagon_pack_moe_expert_compact(
         nullptr, nullptr, tensor->type, tensor->ne[0], tensor->ne[1]);
@@ -5727,7 +5800,9 @@ static bool ggml_backend_hexagon_mark_moe_expert_compact(ggml_backend_buffer_typ
     if (!sess->supports_compact_q3k() ||
             std::any_of(sess->mdev.sessions.begin(), sess->mdev.sessions.end(),
                     [](const auto & peer) { return !peer->supports_compact_q3k(); })) {
-        GGML_LOG_ERROR("ggml-hex: compact Q3_K requires a compatible DSP skeleton\n");
+        if (is_alloc_only) {
+            GGML_LOG_ERROR("ggml-hex: compact Q3_K requires a compatible DSP skeleton\n");
+        }
         return false;
     }
     ggml_hexagon_tensor_mark_pending_compact(tensor);
@@ -6826,6 +6901,8 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     static_assert((unsigned int) HTP_TYPE_Q8_0 == (unsigned int) GGML_TYPE_Q8_0,
                   "please update hexagon_type to match ggml_type");
     static_assert((unsigned int) HTP_TYPE_MXFP4 == (unsigned int) GGML_TYPE_MXFP4,
+                  "please update hexagon_type to match ggml_type");
+    static_assert((unsigned int) HTP_TYPE_IQ3_XXS == (unsigned int) GGML_TYPE_IQ3_XXS,
                   "please update hexagon_type to match ggml_type");
     static_assert((unsigned int) HTP_TYPE_IQ4_NL == (unsigned int) GGML_TYPE_IQ4_NL,
                   "please update hexagon_type to match ggml_type");

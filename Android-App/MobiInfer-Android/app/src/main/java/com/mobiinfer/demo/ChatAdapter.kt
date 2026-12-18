@@ -454,8 +454,11 @@ class ChatAdapter(
     }
 
     override fun onViewRecycled(holder: RecyclerView.ViewHolder) {
-        if (holder is AiMessageViewHolder && holder == activeAiHolder) {
-            activeAiHolder = null
+        if (holder is AiMessageViewHolder) {
+            holder.onRecycled()
+            if (holder == activeAiHolder) {
+                activeAiHolder = null
+            }
         }
         if (holder is DownloadPromptViewHolder && holder == activeDownloadHolder) {
             activeDownloadHolder = null
@@ -853,6 +856,7 @@ class ChatAdapter(
     inner class AiMessageViewHolder(itemView: View) : RecyclerView.ViewHolder(itemView) {
         private val tvAiModel: TextView = itemView.findViewById(R.id.tv_ai_model)
         private val tvText: TextView = itemView.findViewById(R.id.tv_ai_text)
+        private val tvPendingTail: TextView = itemView.findViewById(R.id.tv_ai_pending_tail)
         private val tvStatus: TextView = itemView.findViewById(R.id.tv_ai_status)
         private val tvMetrics: TextView = itemView.findViewById(R.id.tv_ai_metrics)
         private val layoutActions: View = itemView.findViewById(R.id.layout_ai_actions)
@@ -871,6 +875,7 @@ class ChatAdapter(
         private var streamingMinWidth = 0
         private var lastRenderedDisplay: String? = null
         private var lastRenderedWithTables = false
+        private var lastRenderedPendingTail: String? = null
         private var lastRenderedThinking: String? = null
         private var lastRenderedThinkingWithTables = false
         private var lastCodeBlockSource: String? = null
@@ -892,6 +897,7 @@ class ChatAdapter(
                     lastRenderedThinkingWithTables = false
                 }
                 lastRenderedDisplay = null
+                clearPendingTail()
                 lastRenderedThinking = null
                 lastCodeBlockSource = null
                 lastExtractedCodeBlocks = emptyList()
@@ -970,6 +976,7 @@ class ChatAdapter(
             unscheduleTableRows(tvThinkingText)
             lastRenderedDisplay = null
             lastRenderedWithTables = false
+            clearPendingTail()
             lastRenderedThinking = null
             lastRenderedThinkingWithTables = false
             lastCodeBlockSource = null
@@ -1009,6 +1016,28 @@ class ChatAdapter(
             renderWithThinking(text, true)
         }
 
+        fun onRecycled() {
+            if (lastRenderedWithTables) {
+                unscheduleTableRows(tvText)
+            }
+            if (lastRenderedThinkingWithTables) {
+                unscheduleTableRows(tvThinkingText)
+            }
+            lastRenderedDisplay = null
+            lastRenderedWithTables = false
+            clearPendingTail()
+            lastRenderedThinking = null
+            lastRenderedThinkingWithTables = false
+        }
+
+        private fun clearPendingTail() {
+            if (lastRenderedPendingTail != null || tvPendingTail.visibility != View.GONE) {
+                tvPendingTail.visibility = View.GONE
+                tvPendingTail.text = ""
+                lastRenderedPendingTail = null
+            }
+        }
+
         fun setStopButtonVisible(visible: Boolean) {
             btnStop.visibility = if (visible) View.VISIBLE else View.GONE
             if (!visible) prefillStatus.visibility = View.GONE
@@ -1021,8 +1050,8 @@ class ChatAdapter(
                 if (isGenerating && raw.isEmpty() && tvStatus.visibility != View.VISIBLE) View.VISIBLE else View.GONE
             val parsed = parseThinkingBlock(raw, isGenerating)
 
-            val activeMarkwon = if (isGenerating) streamingMarkwon else markwon
-            val withTables = !isGenerating
+            val thinkingMarkwon = if (isGenerating) streamingMarkwon else markwon
+            val thinkingWithTables = !isGenerating
 
             if (parsed.thinkingText != null) {
                 layoutThinking.visibility = View.VISIBLE
@@ -1039,13 +1068,18 @@ class ChatAdapter(
                 dividerThinking.visibility = if (!parsed.isThinking) View.VISIBLE else View.GONE
 
                 val normalizedThinking = MarkdownEscape.normalizeResponseText(parsed.thinkingText)
-                if (normalizedThinking != lastRenderedThinking || withTables != lastRenderedThinkingWithTables) {
-                    if (lastRenderedThinkingWithTables && !withTables) {
+                if (normalizedThinking != lastRenderedThinking || thinkingWithTables != lastRenderedThinkingWithTables) {
+                    if (lastRenderedThinkingWithTables && !thinkingWithTables) {
                         unscheduleTableRows(tvThinkingText)
                     }
                     lastRenderedThinking = normalizedThinking
-                    lastRenderedThinkingWithTables = withTables
-                    activeMarkwon.setMarkdown(tvThinkingText, normalizedThinking)
+                    lastRenderedThinkingWithTables = thinkingWithTables
+                    MarkdownTablePrewarmer.setMarkdownWithPrewarmedTables(
+                        markwon = thinkingMarkwon,
+                        textView = tvThinkingText,
+                        markdown = normalizedThinking,
+                        prewarmTables = thinkingWithTables,
+                    )
                 }
 
                 layoutThinkingHeader.setOnClickListener {
@@ -1068,13 +1102,30 @@ class ChatAdapter(
                 tvText.visibility = View.VISIBLE
                 val normalizedDisplay = MarkdownEscape.normalizeResponseText(display)
                 normalizedDisplayForCopy = normalizedDisplay
-                if (normalizedDisplay != lastRenderedDisplay || withTables != lastRenderedWithTables) {
-                    if (lastRenderedWithTables && !withTables) {
+                val plan = StreamingTableMarkdown.plan(normalizedDisplay, isGenerating)
+                val responseMarkwon = if (plan.useTablePlugin) markwon else streamingMarkwon
+                if (plan.committedText != lastRenderedDisplay || plan.useTablePlugin != lastRenderedWithTables) {
+                    if (lastRenderedWithTables && !plan.useTablePlugin) {
                         unscheduleTableRows(tvText)
                     }
-                    lastRenderedDisplay = normalizedDisplay
-                    lastRenderedWithTables = withTables
-                    activeMarkwon.setMarkdown(tvText, normalizedDisplay)
+                    lastRenderedDisplay = plan.committedText
+                    lastRenderedWithTables = plan.useTablePlugin
+                    MarkdownTablePrewarmer.setMarkdownWithPrewarmedTables(
+                        markwon = responseMarkwon,
+                        textView = tvText,
+                        markdown = plan.committedText,
+                        prewarmTables = plan.useTablePlugin,
+                    )
+                }
+                val pendingTail = plan.pendingTailText
+                if (pendingTail != null) {
+                    tvPendingTail.visibility = View.VISIBLE
+                    if (pendingTail != lastRenderedPendingTail) {
+                        tvPendingTail.text = pendingTail
+                        lastRenderedPendingTail = pendingTail
+                    }
+                } else {
+                    clearPendingTail()
                 }
             } else {
                 if (lastRenderedWithTables) {
@@ -1082,6 +1133,7 @@ class ChatAdapter(
                 }
                 lastRenderedDisplay = null
                 lastRenderedWithTables = false
+                clearPendingTail()
                 tvText.visibility = View.GONE
             }
             updateCodeCopyAction(normalizedDisplayForCopy, isGenerating)

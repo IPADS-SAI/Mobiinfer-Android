@@ -11,6 +11,7 @@
 #include "hvx-utils.h"
 #include "hvx-copy.h"
 #include "hvx-reduce.h"
+#include "hvx-sigmoid.h"
 #include "dma-queue.h"
 
 #include "hex-common.h"
@@ -1607,23 +1608,57 @@ static __attribute__((noinline)) void top_k_small_e_hvx(
     }
 }
 
+static __attribute__((noinline)) void htp_router_sigmoid_f32_inplace(uint8_t * buf, uint32_t n) {
+    hvx_sigmoid_f32_aa(buf, buf, n);
+}
+
+static __attribute__((noinline)) void htp_router_add_bias_f32(
+        float * restrict dst,
+        const float * restrict src,
+        const float * restrict bias,
+        uint32_t n) {
+    const HVX_Vector * restrict vs = (const HVX_Vector *) src;
+    const HVX_Vector * restrict vb = (const HVX_Vector *) bias;
+    HVX_Vector * restrict vd       = (HVX_Vector *) dst;
+    const uint32_t n_vecs = (n + 31u) >> 5;
+    for (uint32_t v = 0; v < n_vecs; ++v) {
+#if __HVX_ARCH__ < 79
+        vd[v] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(vs[v], vb[v]));
+#else
+        vd[v] = Q6_Vsf_vadd_VsfVsf(vs[v], vb[v]);
+#endif
+    }
+}
+
 static __attribute__((noinline)) void htp_router_row_compute(
         float * restrict row_buf,
         int32_t * restrict out_idx,
         float * restrict out_w,
         uint32_t * restrict keys_scratch,
+        const float * restrict bias_buf,
+        float * restrict sel_buf,
         uint32_t ne00,
         uint32_t k,
         float cmin,
         float cmax,
         float w_scale,
         uint32_t router_flags) {
-    htp_hvx_fast_softmax_f32((const uint8_t *) row_buf, (uint8_t *) row_buf, (int) ne00);
+    if (router_flags & HTP_ROUTER_FLAG_SIGMOID) {
+        htp_router_sigmoid_f32_inplace((uint8_t *) row_buf, ne00);
+    } else if ((router_flags & HTP_ROUTER_FLAG_NO_SOFTMAX) == 0u) {
+        htp_hvx_fast_softmax_f32((const uint8_t *) row_buf, (uint8_t *) row_buf, (int) ne00);
+    }
+
+    const float * topk_src = row_buf;
+    if (router_flags & HTP_ROUTER_FLAG_BIAS) {
+        htp_router_add_bias_f32(sel_buf, row_buf, bias_buf, ne00);
+        topk_src = sel_buf;
+    }
 
     if (ne00 == 256u) {
-        top_k_small_256_hvx(row_buf, out_idx, k);
+        top_k_small_256_hvx(topk_src, out_idx, k);
     } else {
-        top_k_small_e_hvx(row_buf, out_idx, keys_scratch, ne00, k);
+        top_k_small_e_hvx(topk_src, out_idx, keys_scratch, ne00, k);
     }
 
     int32_t __attribute__((aligned(VLEN))) idx_local[32];
@@ -1664,18 +1699,20 @@ static __attribute__((noinline)) void htp_router_row_compute(
 }
 
 struct htp_router_batch_ctx {
-    float *    vtcm_vals;
-    int32_t *  vtcm_idxs;
-    float *    vtcm_w;
-    uint32_t * vtcm_keys;
-    uint32_t   row_stride_elems;
-    uint32_t   ne00;
-    uint32_t   k;
-    uint32_t   nrows;
-    float      cmin;
-    float      cmax;
-    float      w_scale;
-    uint32_t   router_flags;
+    float *       vtcm_vals;
+    int32_t *     vtcm_idxs;
+    float *       vtcm_w;
+    uint32_t *    vtcm_keys;
+    const float * vtcm_bias;
+    float *       vtcm_sel;
+    uint32_t      row_stride_elems;
+    uint32_t      ne00;
+    uint32_t      k;
+    uint32_t      nrows;
+    float         cmin;
+    float         cmax;
+    float         w_scale;
+    uint32_t      router_flags;
 };
 
 static void htp_router_batch_job(const htp_thread_t * th, unsigned int n, unsigned int ith, void * data) {
@@ -1689,6 +1726,7 @@ static void htp_router_batch_job(const htp_thread_t * th, unsigned int n, unsign
         return;
     }
     uint32_t * keys = rctx->vtcm_keys ? (rctx->vtcm_keys + (size_t) ith * rctx->row_stride_elems) : NULL;
+    float *    sel  = rctx->vtcm_sel  ? (rctx->vtcm_sel  + (size_t) ith * rctx->row_stride_elems) : NULL;
     htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) r0);
     for (uint32_t r = r0; r < r1; ++r) {
         htp_router_row_compute(
@@ -1696,6 +1734,8 @@ static void htp_router_batch_job(const htp_thread_t * th, unsigned int n, unsign
             rctx->vtcm_idxs + (size_t) r * 32u,
             rctx->vtcm_w    + (size_t) r * 32u,
             keys,
+            rctx->vtcm_bias,
+            sel,
             rctx->ne00,
             rctx->k,
             rctx->cmin,
@@ -1725,14 +1765,13 @@ static int execute_op_moe_router(struct htp_ops_context * octx) {
         return HTP_STATUS_NO_SUPPORT;
     }
     if (!htp_tensor_is_contiguous(src0, sizeof(float)) ||
-        !htp_tensor_is_contiguous(dst_idx, sizeof(int32_t)) ||
         !htp_tensor_is_contiguous(dst_w, sizeof(float))) {
         return HTP_STATUS_NO_SUPPORT;
     }
 
-    const uint32_t ne00  = src0->ne[0];
-    const uint32_t nrows = src0->ne[1] * src0->ne[2] * src0->ne[3];
-    const uint32_t k     = dst_idx->ne[0];
+    const uint32_t ne00     = src0->ne[0];
+    const uint32_t nrows    = src0->ne[1] * src0->ne[2] * src0->ne[3];
+    const uint32_t k        = dst_idx->ne[0];
     const uint32_t idx_rows = dst_idx->ne[1] * dst_idx->ne[2] * dst_idx->ne[3];
     const uint32_t w_elems  = dst_w->ne[0] * dst_w->ne[1] * dst_w->ne[2] * dst_w->ne[3];
 
@@ -1746,6 +1785,41 @@ static int execute_op_moe_router(struct htp_ops_context * octx) {
         return HTP_STATUS_INVAL_PARAMS;
     }
 
+    const bool idx_contig = htp_tensor_is_contiguous(dst_idx, sizeof(int32_t));
+    const bool idx_strided_2d = !idx_contig &&
+        dst_idx->nb[0] == sizeof(int32_t) &&
+        dst_idx->nb[1] >= (size_t) k * sizeof(int32_t) &&
+        dst_idx->ne[2] == 1u && dst_idx->ne[3] == 1u;
+    if (!idx_contig && !idx_strided_2d) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+
+    const uint32_t router_flags = (uint32_t) octx->op_params[3];
+    const uint32_t known_flags = HTP_ROUTER_FLAG_NORM | HTP_ROUTER_FLAG_SCALE |
+                                 HTP_ROUTER_FLAG_SIGMOID | HTP_ROUTER_FLAG_BIAS |
+                                 HTP_ROUTER_FLAG_NO_SOFTMAX;
+    if ((router_flags & ~known_flags) != 0u) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+    if ((router_flags & (HTP_ROUTER_FLAG_SIGMOID | HTP_ROUTER_FLAG_NO_SOFTMAX)) ==
+        (HTP_ROUTER_FLAG_SIGMOID | HTP_ROUTER_FLAG_NO_SOFTMAX)) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+
+    const bool has_bias = (router_flags & HTP_ROUTER_FLAG_BIAS) != 0u;
+    const struct htp_tensor * src_bias = has_bias ? octx->src[1] : NULL;
+    if (has_bias) {
+        if (!src_bias) {
+            return HTP_STATUS_INVAL_PARAMS;
+        }
+        if (src_bias->type != HTP_TYPE_F32 || htp_tensor_is_extended(src_bias) ||
+            !htp_tensor_is_contiguous(src_bias, sizeof(float)) ||
+            src_bias->ne[0] != ne00 || src_bias->ne[1] != 1u ||
+            src_bias->ne[2] != 1u || src_bias->ne[3] != 1u) {
+            return HTP_STATUS_NO_SUPPORT;
+        }
+    }
+
     const struct htp_sort_kernel_params * kparams = (const struct htp_sort_kernel_params *) octx->kernel_params;
     const uint32_t req_hvx = kparams->n_hvx > 0u ? kparams->n_hvx : 1u;
     if (!htp_ops_context_set_n_hvx(octx, req_hvx)) {
@@ -1753,7 +1827,7 @@ static int execute_op_moe_router(struct htp_ops_context * octx) {
     }
 
     struct htp_router_vtcm_layout layout;
-    htp_router_vtcm_layout_build(&layout, ne00, nrows, octx->n_hvx);
+    htp_router_vtcm_layout_build_ex(&layout, ne00, nrows, octx->n_hvx, has_bias);
     if (octx->ctx->vtcm_size < layout.total_bytes) {
         FARF(ERROR, "moe_router: VTCM too small. Needed %zu, have %zu", layout.total_bytes, octx->ctx->vtcm_size);
         return HTP_STATUS_VTCM_TOO_SMALL;
@@ -1763,18 +1837,24 @@ static int execute_op_moe_router(struct htp_ops_context * octx) {
     memcpy(&cmin,    &octx->op_params[0], sizeof(float));
     memcpy(&cmax,    &octx->op_params[1], sizeof(float));
     memcpy(&w_scale, &octx->op_params[2], sizeof(float));
-    const uint32_t router_flags = (uint32_t) octx->op_params[3];
 
     uint8_t *  vtcm_base = (uint8_t *) octx->ctx->vtcm_base;
     float *    vtcm_vals = VTCM_LAYOUT_PTR(float,    vtcm_base, layout.off_vals);
     int32_t *  vtcm_idxs = VTCM_LAYOUT_PTR(int32_t,  vtcm_base, layout.off_idxs);
     float *    vtcm_w    = VTCM_LAYOUT_PTR(float,    vtcm_base, layout.off_weights);
     uint32_t * vtcm_keys = VTCM_LAYOUT_PTR_OPTIONAL(uint32_t, vtcm_base, layout.off_keys, ne00 != 256u);
+    float *    vtcm_bias = VTCM_LAYOUT_PTR_OPTIONAL(float,    vtcm_base, layout.off_bias, has_bias);
+    float *    vtcm_sel  = VTCM_LAYOUT_PTR_OPTIONAL(float,    vtcm_base, layout.off_sel,  has_bias);
 
-    const uint32_t src_row_bytes = ne00 * (uint32_t) sizeof(float);
-    const uint32_t out_row_bytes = k * (uint32_t) sizeof(int32_t);
-    const bool     src_aligned   = (ne00 & 31u) == 0u;
-    dma_queue *    dma0          = octx->ctx->dma[0];
+    const uint32_t src_row_bytes  = ne00 * (uint32_t) sizeof(float);
+    const uint32_t out_row_bytes  = k * (uint32_t) sizeof(int32_t);
+    const uint32_t idx_row_stride = (uint32_t) dst_idx->nb[1];
+    const bool     src_aligned    = (ne00 & 31u) == 0u;
+    dma_queue *    dma0           = octx->ctx->dma[0];
+
+    if (has_bias) {
+        dma_sync_read(dma0, vtcm_bias, src_bias->data, src_row_bytes);
+    }
 
     for (uint32_t r_base = 0; r_base < nrows; r_base += layout.chunk_rows) {
         const uint32_t cur_rows = MIN(layout.chunk_rows, nrows - r_base);
@@ -1798,6 +1878,8 @@ static int execute_op_moe_router(struct htp_ops_context * octx) {
                     vtcm_idxs + (size_t) r * 32u,
                     vtcm_w    + (size_t) r * 32u,
                     vtcm_keys,
+                    vtcm_bias,
+                    vtcm_sel,
                     ne00,
                     k,
                     cmin,
@@ -1812,6 +1894,8 @@ static int execute_op_moe_router(struct htp_ops_context * octx) {
                 .vtcm_idxs        = vtcm_idxs,
                 .vtcm_w           = vtcm_w,
                 .vtcm_keys        = vtcm_keys,
+                .vtcm_bias        = vtcm_bias,
+                .vtcm_sel         = vtcm_sel,
                 .row_stride_elems = layout.row_stride_elems,
                 .ne00             = ne00,
                 .k                = k,
@@ -1824,10 +1908,11 @@ static int execute_op_moe_router(struct htp_ops_context * octx) {
             work_queue_run(octx->ctx->hvx_queue, htp_router_batch_job, &rctx, n_workers);
         }
 
-        const dma_addr_t dst_idx_addr = dst_idx->data + (size_t) r_base * out_row_bytes;
-        const dma_addr_t dst_w_addr   = dst_w->data   + (size_t) r_base * out_row_bytes;
+        const uint32_t   idx_dma_stride = idx_contig ? out_row_bytes : idx_row_stride;
+        const dma_addr_t dst_idx_addr   = dst_idx->data + (size_t) r_base * idx_dma_stride;
+        const dma_addr_t dst_w_addr     = dst_w->data   + (size_t) r_base * out_row_bytes;
         dma_queue_push(dma0, dma_make_data(dst_idx_addr, vtcm_idxs),
-                       out_row_bytes, 128u, out_row_bytes, cur_rows);
+                       idx_dma_stride, 128u, out_row_bytes, cur_rows);
         dma_queue_push(dma0, dma_make_data(dst_w_addr, vtcm_w),
                        out_row_bytes, 128u, out_row_bytes, cur_rows);
         dma_queue_flush(dma0);

@@ -420,16 +420,47 @@ static void test_htp_1m_solver_contracts() {
             const int rc = hmx_fa_find_chunk_size(
                 &Br, &Bc, /*G=*/8, /*DK=*/256, /*DV=*/256,
                 qo_len, /*kv_len=*/1048576u, vtcm, /*n_hvx=*/8,
-                /*is_q_fp32=*/true, /*has_sinks=*/false, /*n_heads=*/16, /*q_split=*/1);
+                /*is_q_fp32=*/true, /*has_mask=*/true, /*has_sinks=*/false, /*n_heads=*/16, /*q_split=*/1);
             CHECK(rc == 0 && Br > 0 && Bc >= 64,
                   "hmx_fa_find_chunk_size 1M vtcm=%zuM qo=%zu succeeded (rc=%d Br=%zu Bc=%zu)",
                   vtcm >> 20, qo_len, rc, Br, Bc);
             if (rc == 0) {
                 const uint32_t n_kv_blocks = (uint32_t) ((1048576u + Bc - 1u) / Bc);
-                const size_t used = hmx_fa_compute_vtcm_usage(8, 256, 256, Br, Bc, 8, n_kv_blocks >= 3, true, false, 16);
+                const size_t used = hmx_fa_compute_vtcm_usage(8, 256, 256, Br, Bc, 8, n_kv_blocks >= 3, true, true, false, 16);
                 CHECK(n_kv_blocks <= FA_MAX_KV_BLOCKS,
                       "1M HMX FA n_kv_blocks=%u <= FA_MAX_KV_BLOCKS=%u", n_kv_blocks, (uint32_t) FA_MAX_KV_BLOCKS);
                 CHECK(used <= vtcm, "1M HMX FA VTCM used=%zu <= budget=%zu", used, vtcm);
+            }
+        }
+    }
+
+    // 4a-vit. Unmasked Vision ViT HMX FA solver contracts (d_head=72 -> DK_pad=DV_pad=96, has_mask=false)
+    {
+        const size_t used_mask   = hmx_fa_compute_vtcm_usage(1, 96, 96, 448, 832, 8, true, true, /*has_mask=*/true,  false, 16);
+        const size_t used_nomask = hmx_fa_compute_vtcm_usage(1, 96, 96, 448, 832, 8, true, true, /*has_mask=*/false, false, 16);
+        CHECK(used_nomask < used_mask,
+              "ViT has_mask=false saves VTCM (%zu < %zu)", used_nomask, used_mask);
+
+        const struct { uint32_t seq; size_t vtcm; size_t n_hvx; size_t min_br; size_t min_bc; } vit_cases[] = {
+            { 1024u, 4u << 20, 6u, 256u,  320u }, // 512x512 on 4 MiB VTCM (v73/v75/v79)
+            { 1200u, 8u << 20, 8u, 512u,  384u }, // 640x480 on 8 MiB VTCM
+            { 3072u, 8u << 20, 8u, 512u,  768u }, // 1024x768 on 8 MiB VTCM
+            { 3888u, 8u << 20, 8u, 512u, 1024u }, // 1280x960 on 8 MiB VTCM (8 HVX)
+            { 3888u, 8u << 20, 6u, 512u, 1024u }, // 1280x960 on 8 MiB VTCM (6 HVX)
+        };
+        for (const auto & vc : vit_cases) {
+            size_t Br = 0, Bc = 0;
+            const int rc = hmx_fa_find_chunk_size(
+                &Br, &Bc, /*G=*/1, /*DK=*/96, /*DV=*/96,
+                vc.seq, vc.seq, vc.vtcm, vc.n_hvx,
+                /*is_q_fp32=*/true, /*has_mask=*/false, /*has_sinks=*/false, /*n_heads=*/16, /*q_split=*/1);
+            CHECK(rc == 0 && Br >= vc.min_br && Bc >= vc.min_bc,
+                  "ViT FA seq=%u vtcm=%zuM nhvx=%zu rc=%d Br=%zu(>=%zu) Bc=%zu(>=%zu)",
+                  vc.seq, vc.vtcm >> 20, vc.n_hvx, rc, Br, vc.min_br, Bc, vc.min_bc);
+            if (rc == 0) {
+                const uint32_t n_kv_blocks = (uint32_t) ((vc.seq + Bc - 1u) / Bc);
+                const size_t used = hmx_fa_compute_vtcm_usage(1, 96, 96, Br, Bc, vc.n_hvx, n_kv_blocks >= 3, true, false, false, 16);
+                CHECK(used <= vc.vtcm, "ViT FA seq=%u VTCM used=%zu <= %zu", vc.seq, used, vc.vtcm);
             }
         }
     }

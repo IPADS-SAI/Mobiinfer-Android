@@ -359,11 +359,13 @@ llama_moe_slot_runtime::impl::impl(const llama_model & model) :
             disable_chunk_paging_after_window_loss(
                 "decode tensor binding failed: " + fail, "binding failure");
         } else if (decode_window > 0) {
+            const bool ref_pack_ok = first_moe_layer >= 0 && (size_t) first_moe_layer < layers.size() &&
+                layers[(size_t) first_moe_layer].dec_pack_ok;
             moe_log("decode-cache: %d 层绑定 decode 张量（每层 %d = cache %d + prefetch %d slot，pack %s）",
                     (int) std::count_if(layers.begin(), layers.end(),
                         [](const layer_state & st) { return !st.dec_bindings.empty(); }),
                     (int) (decode_window + prefetch_slots), (int) decode_window,
-                    (int) prefetch_slots, layers[0].dec_pack_ok ? "ok" : "off");
+                    (int) prefetch_slots, ref_pack_ok ? "ok" : "off");
         }
     }
     // chunk 分页：arena 与 dec binding 都已就绪，只保留 base chunk 的显式映射，
@@ -401,6 +403,7 @@ llama_moe_slot_runtime::impl::impl(const llama_model & model) :
     }
     init_shared_pf_routes();
     init_dsp_slot_tables();
+    try_preload_full_resident_identity();
     {
         int n_ds_active = 0;
         int n_ds_enabled = 0;
@@ -546,6 +549,7 @@ void llama_moe_slot_runtime::impl::resolve_decode_window() {
         const std::vector<int32_t> per_layer_c = model.moe_layer_windows();
         layer_width.assign(layers.size(), 0);
         int32_t max_c = 0;
+        size_t moe_idx = 0;
         for (size_t il = 0; il < layers.size(); ++il) {
             if (!layers[il].enabled) {
                 layers[il].window_start = 0;
@@ -553,7 +557,8 @@ void llama_moe_slot_runtime::impl::resolve_decode_window() {
                 layer_width[il] = 0;
                 continue;
             }
-            const int32_t c_il = il < per_layer_c.size() ? per_layer_c[il] : decode_window;
+            const int32_t c_il = moe_idx < per_layer_c.size() ? per_layer_c[moe_idx] : decode_window;
+            ++moe_idx;
             max_c = std::max(max_c, c_il);
             const int32_t w = c_il + prefetch_slots;
             layers[il].window_start = 0;
@@ -648,10 +653,13 @@ void llama_moe_slot_runtime::impl::resolve_decode_window() {
 
     const int32_t n_moe_layers = model.moe_experts_layer_count();
     const size_t total = (size_t) decode_window * (size_t) n_moe_layers;
+    const size_t ref_pack_bytes = (first_moe_layer >= 0 && (size_t) first_moe_layer < layers.size())
+        ? layers[(size_t) first_moe_layer].pack_bytes
+        : 0;
     moe_log("decode-cache: on cache=%d + prefetch=%d slots/layer × %d 层 = %zu slots "
             "(%.0f MiB，%s)",
             (int) decode_window, (int) prefetch_slots, (int) n_moe_layers, total,
-            (double) total * (double) layers[0].pack_bytes / 1024.0 / 1024.0,
+            (double) total * (double) ref_pack_bytes / 1024.0 / 1024.0,
             dynamic_window ? "独立 decode arena（prefill bank 常驻）"
                            : format("与 %d-slot 的 prefill 共享 bank 同处一块 base", (int) n_slots).c_str());
 }
@@ -2128,6 +2136,9 @@ bool llama_moe_slot_runtime::prefill_cache_warmed() const {
 }
 
 void llama_moe_slot_runtime::prefetch_first_layer(int n_rows) {
+    if (pimpl && pimpl->full_resident_identity_active.load(std::memory_order_acquire)) {
+        return;
+    }
     if (n_rows <= lookahead_prefetch_max_rows() || !pimpl->prefill_pf_active()) {
         return;
     }
@@ -2222,6 +2233,9 @@ void llama_moe_slot_runtime::cancel_first_layer_prefetch() {
 }
 
 void llama_moe_slot_runtime::prealloc_pf_delta_pool_async() {
+    if (pimpl && pimpl->full_resident_identity_active.load(std::memory_order_acquire)) {
+        return;
+    }
     pimpl->prealloc_pf_delta_pool_async();
 }
 
@@ -2568,6 +2582,9 @@ bool llama_moe_slot_runtime::arm_l0_lut(
 
 void llama_moe_slot_runtime::prefetch_anchor(const int32_t * tokens, int32_t n_tokens) {
     if (!momentum_state || !pimpl || !tokens || n_tokens <= 0) {
+        return;
+    }
+    if (pimpl->full_resident_identity_active.load(std::memory_order_acquire)) {
         return;
     }
     if (pimpl->decode_active.load(std::memory_order_acquire) != 0) {
@@ -3064,6 +3081,12 @@ void llama_moe_slot_runtime::impl::release_protected_layer_locked() {
 
 void llama_moe_slot_runtime::impl::invalidate_dsp_fastpath_layer(layer_state & st) {
     bool changed = st.dsp_fastpath_ready.exchange(false, std::memory_order_acq_rel);
+    if (st.full_resident_identity_ready.exchange(false, std::memory_order_acq_rel)) {
+        changed = true;
+    }
+    if (full_resident_identity_active.exchange(false, std::memory_order_acq_rel)) {
+        changed = true;
+    }
     if (st.stage2_hot.exchange(false, std::memory_order_acq_rel)) {
         changed = true;
     }
@@ -3077,9 +3100,12 @@ void llama_moe_slot_runtime::impl::invalidate_dsp_fastpath_layer(layer_state & s
 }
 
 void llama_moe_slot_runtime::impl::invalidate_all_dsp_fastpath() {
-    bool any = false;
+    bool any = full_resident_identity_active.exchange(false, std::memory_order_acq_rel);
     for (auto & st : layers) {
         if (st.dsp_fastpath_ready.exchange(false, std::memory_order_acq_rel)) {
+            any = true;
+        }
+        if (st.full_resident_identity_ready.exchange(false, std::memory_order_acq_rel)) {
             any = true;
         }
         if (st.stage2_hot.exchange(false, std::memory_order_acq_rel)) {
@@ -3094,6 +3120,308 @@ void llama_moe_slot_runtime::impl::invalidate_all_dsp_fastpath() {
     if (any) {
         dsp_fastpath_gen.fetch_add(1, std::memory_order_release);
     }
+}
+
+llama_moe::startup_preload_mode llama_moe_slot_runtime::impl::plan_startup_preload(
+        std::vector<size_t> & out_eligible_layers) const {
+    llama_moe::full_resident_runtime_desc rt{};
+    rt.dsp_slot_fastpath        = env.dsp_slot_fastpath;
+    rt.decode_window            = decode_window;
+    rt.n_expert                 = n_expert;
+    rt.shared_decode_cache      = (shared_decode_cache != nullptr);
+    rt.direct_buft              = (direct_buft != nullptr);
+    rt.matmul_split             = matmul_split;
+    rt.chunk_paging             = chunk_paging;
+    rt.chunk_pool_shared        = chunk_pool_share_slots || chunk_paging_pool_chunks_eff > 0;
+    rt.progressive_boot_pending = progressive_boot.pending();
+    rt.phase_reuse              = model.moe_phase_reuse();
+    rt.verify_slot              = env.verify_slot;
+    rt.first_moe_layer          = first_moe_layer;
+    rt.has_k8_split             = has_k8_split();
+    rt.k8_view                  = env.k8_view;
+
+    if (!llama_moe::runtime_allows_full_resident_preload(rt) || rt.progressive_boot_pending) {
+        out_eligible_layers.clear();
+        return llama_moe::startup_preload_mode::none;
+    }
+
+    std::vector<llama_moe::full_resident_layer_desc> descs(layers.size());
+    std::unordered_set<const void *> seen_bases;
+    for (size_t il = 0; il < layers.size(); ++il) {
+        const auto & st = layers[il];
+        auto & d = descs[il];
+        d.enabled            = st.enabled;
+        d.slab_released      = st.slab_released;
+        d.is_chunk_paged     = chunk_paging && pager && chunk_paging_pl(il) >= 0;
+        d.uses_shared_chunks = st.shared_binding_base != 0;
+        d.has_dsp_slot_table = st.dsp_slot_table != nullptr;
+        d.dec_overlaps_pf    = st.dec_overlaps_prefill;
+        d.k8_missing         = st.k8_missing;
+        d.window_start       = st.window_start;
+        d.window_width       = st.window_width;
+        if (!st.enabled) {
+            continue;
+        }
+
+        bool valid = !st.dec_bindings.empty() &&
+                     st.dec_bindings.size() == st.bindings.size() &&
+                     st.slot_to_expert.size() >= (size_t) n_expert &&
+                     st.slot_age.size() >= (size_t) n_expert &&
+                     st.expert_to_slot.size() >= (size_t) n_expert;
+
+        if (valid && st.tiled.index && !st.tiled.index->materialized.empty()) {
+            if (st.tiled.index->materialized.size() < (size_t) n_expert) {
+                valid = false;
+            } else {
+                for (int32_t pos = 0; pos < n_expert; ++pos) {
+                    if (!st.tiled.index->materialized[(size_t) pos]) {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+        }
+
+        int32_t backed_slots = 0;
+        if (valid && d.is_chunk_paged) {
+            const bool arena_ok = il < window_arenas.size() && window_arenas[il] != nullptr &&
+                                  st.k8_group_width > 0 && st.k8_backings == k8_backings && k8_backings >= 2 &&
+                                  window_arenas[il]->k8_entries.size() == st.dec_bindings.size();
+            if (!arena_ok) {
+                valid = false;
+            } else {
+                const auto & k8_entries = window_arenas[il]->k8_entries;
+                int32_t min_backed = INT32_MAX;
+                for (const auto & ke : k8_entries) {
+                    if (ke.il != il || ke.peers.size() != (size_t) k8_backings) {
+                        valid = false;
+                        break;
+                    }
+                    int64_t sum_slots = 0;
+                    for (const ggml_tensor * peer : ke.peers) {
+                        if (!peer || !peer->data || !peer->buffer || peer->ne[2] != st.k8_group_width) {
+                            valid = false;
+                            break;
+                        }
+                        sum_slots += peer->ne[2];
+                    }
+                    if (!valid) {
+                        break;
+                    }
+                    min_backed = std::min<int32_t>(min_backed, (int32_t) std::min<int64_t>(sum_slots, INT32_MAX));
+                }
+                if (valid && !k8_entries.empty()) {
+                    for (const ggml_tensor * peer : k8_entries[0].peers) {
+                        if (!seen_bases.insert(peer->data).second) {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+                if (valid) {
+                    backed_slots = min_backed == INT32_MAX ? 0 : min_backed;
+                }
+            }
+        } else if (valid) {
+            int32_t min_ne2 = INT32_MAX;
+            for (const auto & b : st.dec_bindings) {
+                if (!b.tensor || !b.tensor->data || b.tensor->ne[2] < n_expert) {
+                    valid = false;
+                    break;
+                }
+                min_ne2 = std::min<int32_t>(min_ne2, (int32_t) std::min<int64_t>(b.tensor->ne[2], INT32_MAX));
+            }
+            if (valid && !seen_bases.insert(st.dec_bindings[0].tensor->data).second) {
+                valid = false;
+            }
+            if (valid) {
+                backed_slots = min_ne2 == INT32_MAX ? 0 : min_ne2;
+            }
+        }
+        d.backed_slots   = backed_slots;
+        d.bindings_valid = valid;
+    }
+
+    return llama_moe::decide_startup_preload(rt, descs, out_eligible_layers);
+}
+
+bool llama_moe_slot_runtime::impl::can_full_resident_identity() const {
+    std::vector<size_t> eligible;
+    return plan_startup_preload(eligible) == llama_moe::startup_preload_mode::full_resident_identity;
+}
+
+bool llama_moe_slot_runtime::impl::try_preload_full_resident_identity() {
+    std::vector<size_t> eligible_layers;
+    const auto mode = plan_startup_preload(eligible_layers);
+    if (mode == llama_moe::startup_preload_mode::none || eligible_layers.empty()) {
+        return false;
+    }
+    const bool enable_identity_bypass =
+        mode == llama_moe::startup_preload_mode::full_resident_identity;
+    const int64_t t0 = now_ns();
+    size_t total_bytes = 0;
+    int n_layers_loaded = 0;
+    int n_enabled_total = 0;
+    for (const auto & st : layers) {
+        if (st.enabled) {
+            ++n_enabled_total;
+        }
+    }
+
+    std::vector<int32_t> id_table((size_t) n_expert);
+    for (int32_t e = 0; e < n_expert; ++e) {
+        id_table[(size_t) e] = e;
+    }
+
+    auto rollback_all = [&]() {
+        invalidate_all_dsp_fastpath();
+        for (size_t il : eligible_layers) {
+            auto & st = layers[il];
+            if (!st.enabled) {
+                continue;
+            }
+            std::lock_guard<std::mutex> lk(st.mutex);
+            if (st.manager) {
+                st.manager->release_selected();
+                st.manager->reset_binding();
+            }
+            clear_layer_cache(st);
+            st.dec_warmed_once.store(false, std::memory_order_release);
+            st.dec_warmed_wide.store(false, std::memory_order_release);
+        }
+    };
+
+    for (size_t il : eligible_layers) {
+        auto & st = layers[il];
+        if (!st.enabled || st.dec_warmed_wide.load(std::memory_order_acquire)) {
+            continue;
+        }
+        std::vector<pending_install> pending;
+        pending.reserve((size_t) n_expert);
+        std::vector<llama_moe::slot_manager::ticket> tickets;
+
+        if (st.manager) {
+            tickets.reserve((size_t) n_expert);
+            bool acquire_ok = true;
+            {
+                std::lock_guard<std::mutex> lk(st.mutex);
+                for (int32_t e = 0; e < n_expert; ++e) {
+                    const auto r = st.manager->acquire(e, {0, 0}, llama_moe::slot_manager::origin::prewarm, false);
+                    if (!r.owner || r.request.slot != e) {
+                        if (r.owner && st.manager->lookup(r.request.expert).state == llama_moe::slot_manager::phase::loading) {
+                            const auto ctx = handoff_request({0, 0, (int32_t) il, 0, "prewarm", 0, "window"}, r.request);
+                            finish_managed(st, r.request, ctx, false, nullptr);
+                        }
+                        for (const auto & prev : tickets) {
+                            if (st.manager->lookup(prev.expert).state == llama_moe::slot_manager::phase::loading) {
+                                const auto ctx = handoff_request({0, 0, (int32_t) il, 0, "prewarm", 0, "window"}, prev);
+                                finish_managed(st, prev, ctx, false, nullptr);
+                            }
+                        }
+                        st.manager->release_selected();
+                        st.manager->reset_binding();
+                        acquire_ok = false;
+                        break;
+                    }
+                    tickets.push_back(r.request);
+                    pending.push_back({ e, e, r.request, 0 });
+                }
+            }
+            if (!acquire_ok) {
+                rollback_all();
+                return false;
+            }
+        } else {
+            for (int32_t e = 0; e < n_expert; ++e) {
+                pending.push_back({ e, e, {}, 0 });
+            }
+        }
+
+        try {
+            install_pending(st, pending, /*window_mode=*/true);
+        } catch (...) {
+            if (st.manager) {
+                const auto err = std::current_exception();
+                std::lock_guard<std::mutex> lk(st.mutex);
+                for (const auto & req : tickets) {
+                    if (st.manager->lookup(req.expert).state == llama_moe::slot_manager::phase::loading) {
+                        const auto ctx = handoff_request({0, 0, (int32_t) il, 0, "prewarm", 0, "window"}, req);
+                        finish_managed(st, req, ctx, false, err);
+                    }
+                }
+            }
+            rollback_all();
+            throw;
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(st.mutex);
+            if (st.manager) {
+                for (const auto & req : tickets) {
+                    if (st.manager->lookup(req.expert).state == llama_moe::slot_manager::phase::loading) {
+                        const auto ctx = handoff_request({0, 0, (int32_t) il, 0, "prewarm", 0, "window"}, req);
+                        finish_managed(st, req, ctx, true, nullptr);
+                    }
+                }
+            } else {
+                for (int32_t e = 0; e < n_expert; ++e) {
+                    st.expert_to_slot[(size_t) e] = e;
+                    st.slot_to_expert[(size_t) e] = e;
+                    st.slot_age[(size_t) e] = st.touch_age();
+                }
+            }
+            if (st.dsp_slot_table) {
+                ggml_backend_tensor_set(st.dsp_slot_table, id_table.data(), 0,
+                                        (size_t) n_expert * sizeof(int32_t));
+                st.dsp_fastpath_ready.store(true, std::memory_order_release);
+            }
+            if (enable_identity_bypass) {
+                st.full_resident_identity_ready.store(true, std::memory_order_release);
+            }
+            st.dec_warmed_once.store(true, std::memory_order_release);
+            st.dec_warmed_wide.store(true, std::memory_order_release);
+            mark_stage2_table_dirty(st);
+        }
+        total_bytes += layer_expert_bytes(st) * (size_t) n_expert;
+        ++n_layers_loaded;
+    }
+
+    if (n_layers_loaded == 0) {
+        return false;
+    }
+
+    if (enable_identity_bypass) {
+        full_resident_identity_active.store(true, std::memory_order_release);
+        was_window.store(true, std::memory_order_release);
+        prewarm_ready = true;
+    }
+    dsp_fastpath_gen.fetch_add(1, std::memory_order_release);
+
+    const double ms = (double) (now_ns() - t0) / 1e6;
+    const double mib = (double) total_bytes / (1024.0 * 1024.0);
+    const double bw = ms > 0.0 ? mib / (ms / 1000.0) : 0.0;
+    if (enable_identity_bypass) {
+        moe_log("full-resident-identity: preloaded %d layers x %d experts (%.1f MiB in %.0f ms, %.1f MiB/s, chunk_paging=%d) — 1-split bypass active",
+                n_layers_loaded, (int) n_expert, mib, ms, bw, chunk_paging ? 1 : 0);
+    } else {
+        moe_log("chunk-paging-preload: preloaded %d/%d full layers x %d experts (%.1f MiB in %.0f ms, %.1f MiB/s) — Stage-1 DSP fastpath active",
+                n_layers_loaded, n_enabled_total, (int) n_expert, mib, ms, bw);
+    }
+    return true;
+}
+
+bool llama_moe_slot_runtime::full_resident_identity() const {
+    return pimpl && pimpl->full_resident_identity_active.load(std::memory_order_acquire);
+}
+
+bool llama_moe_slot_runtime::layer_full_resident_identity(int layer) const {
+    if (!full_resident_identity() || layer < 0 || layer >= (int) pimpl->layers.size()) {
+        return false;
+    }
+    const auto & st = pimpl->layers[(size_t) layer];
+    return st.enabled && !st.slab_released && st.k8_missing == 0 &&
+           st.window_width >= pimpl->n_expert &&
+           st.full_resident_identity_ready.load(std::memory_order_acquire);
 }
 
 bool llama_moe_slot_runtime::impl::try_activate_dsp_fastpath_locked(layer_state & st, int layer) {
@@ -3385,6 +3713,12 @@ void llama_moe_slot_runtime::end_stage2_step(bool ok) {
                 }
                 st.stage2_miss_streak = 0;
                 ++st.stage2_hit_streak;
+                if (pimpl->chunk_paging && pimpl->pager) {
+                    const int32_t pl = pimpl->chunk_paging_pl(il);
+                    if (pl >= 0) {
+                        pimpl->pager->note_layer_access(pl, n_unique, 0);
+                    }
+                }
                 ++pimpl->step_telemetry.decode_layers;
                 pimpl->step_telemetry.unique += (uint32_t) n_unique;
                 pimpl->unique_sum.fetch_add(n_unique, std::memory_order_relaxed);
@@ -3622,6 +3956,9 @@ bool llama_moe_slot_runtime::begin_graph_step(uint64_t epoch, int n_rows) {
         return false;
     }
     pimpl->active_step_epoch = epoch;
+    if (pimpl->full_resident_identity_active.load(std::memory_order_acquire)) {
+        return false;
+    }
     return begin_stage2_step(n_rows);
 }
 
@@ -3744,7 +4081,8 @@ int32_t llama_moe_slot_runtime::dsp_fastpath_layer_count() const {
     }
     int32_t count = 0;
     for (const auto & st : pimpl->layers) {
-        if (st.dsp_fastpath_ready.load(std::memory_order_acquire) && st.dsp_slot_table) {
+        if (st.full_resident_identity_ready.load(std::memory_order_acquire) ||
+            (st.dsp_fastpath_ready.load(std::memory_order_acquire) && st.dsp_slot_table)) {
             ++count;
         }
     }
@@ -3912,6 +4250,41 @@ void llama_moe_slot_runtime::set_lookahead_prefetch_depth(int depth) {
 
 void llama_moe_slot_runtime::set_lookahead_pred(ggml_tensor * pred_ids) {
     pimpl->lookahead_pending = pred_ids;
+}
+
+ggml_tensor * llama_moe_slot_runtime::predictor_state(
+        int64_t ne0, int64_t ne1, ggml_backend_buffer_type_t buft) {
+    if (pimpl->pred_state != nullptr) {
+        GGML_ASSERT(pimpl->pred_state->ne[0] == ne0 && pimpl->pred_state->ne[1] == ne1);
+        return pimpl->pred_state;
+    }
+    if (!buft || ne0 <= 0 || ne1 <= 0) {
+        return nullptr;
+    }
+    ggml_init_params params = {
+        /*.mem_size   =*/ ggml_tensor_overhead() * 2,
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    pimpl->pred_ctx.reset(ggml_init(params));
+    if (!pimpl->pred_ctx) {
+        throw std::runtime_error("predictor_state: ggml_init failed");
+    }
+    pimpl->pred_state = ggml_new_tensor_2d(pimpl->pred_ctx.get(), GGML_TYPE_F32, ne0, ne1);
+    ggml_set_name(pimpl->pred_state, "moe_pred_prev_state");
+    pimpl->pred_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(pimpl->pred_ctx.get(), buft));
+    if (!pimpl->pred_buf) {
+        pimpl->pred_state = nullptr;
+        pimpl->pred_ctx.reset();
+        throw std::runtime_error("predictor_state: buffer allocation failed");
+    }
+    ggml_backend_buffer_clear(pimpl->pred_buf.get(), 0);
+    pimpl->pred_step = 0;
+    return pimpl->pred_state;
+}
+
+uint64_t & llama_moe_slot_runtime::predictor_step() {
+    return pimpl->pred_step;
 }
 
 ggml_tensor * llama_moe_slot_runtime::build_slot_ids_tensor(
@@ -5993,7 +6366,7 @@ void llama_moe_slot_runtime::impl::process_record_and_log_layer(
         bank_miss += (uint64_t) n_miss;
     }
 
-    if (layer == 0) {
+    if (layer == first_moe_layer) {
         if (cur.n_layers > 0) {
             flush_ubatch(cur.n_tokens <= 1 ? "decode" : "prefill",
                 cur.n_tokens <= 1 ? n_decode_step : n_prefill_ubatch);
@@ -6029,9 +6402,9 @@ void llama_moe_slot_runtime::impl::process_record_and_log_layer(
     }
 
     const uint64_t ubatch_idx = n_tokens <= 1 ? n_decode_step : n_prefill_ubatch;
-    const bool sample_layer = (layer == 0 || layer == 1 ||
+    const bool sample_layer = (layer == first_moe_layer || layer == first_moe_layer + 1 ||
         layer == last_moe_layer / 2 || layer == last_moe_layer);
-    if (ubatch_idx <= 2 && sample_layer && (n_miss > 0 || layer == 0)) {
+    if (ubatch_idx <= 2 && sample_layer && (n_miss > 0 || layer == first_moe_layer)) {
         moe_log("layer l=%d tok=%d used=%d unique=%d miss=%d hit=%d pack=%d nth=%d "
                 "pread_wall=%.1fms pread_sum=%.1fms pread_max=%.1fms bytes=%.1fMiB par=%.2f",
             layer, n_tokens, n_used, n_unique, n_miss, n_hit,

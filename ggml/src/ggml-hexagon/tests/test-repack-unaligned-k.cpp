@@ -130,6 +130,39 @@ static void test_f32_roundtrip(ggml_context * ctx, int64_t ne0, int64_t ne1) {
     check(exact_fp16, "F32 repack/unpack matches exact FP16 conversion");
 }
 
+static void test_iq3_xxs_roundtrip(ggml_context * ctx, int64_t ne0, int64_t ne1, int64_t ne2, bool single_thread, const char * label) {
+    ggml_tensor * t = (ne2 > 1)
+        ? ggml_new_tensor_3d(ctx, GGML_TYPE_IQ3_XXS, ne0, ne1, ne2)
+        : ggml_new_tensor_2d(ctx, GGML_TYPE_IQ3_XXS, ne0, ne1);
+    ggml_set_name(t, ne2 > 1 ? "blk.0.ffn_gate_exps.weight" : "blk.0.attn_q.weight");
+    check(htp_is_tiled_weight_tensor(t), label);
+    check(htp_tiled_row_size(GGML_TYPE_IQ3_XXS, ne0) == ggml_row_size(GGML_TYPE_IQ3_XXS, ne0),
+          "IQ3_XXS tiled row size has zero byte inflation");
+
+    const size_t raw_bytes   = ggml_nbytes(t);
+    const size_t alloc_bytes = tiled_alloc_bytes(t);
+    std::vector<uint8_t> src(raw_bytes);
+    uint32_t rng = (uint32_t) (0x9E3779B9u ^ (uint32_t) ne0 ^ ((uint32_t) ne1 << 8) ^ ((uint32_t) ne2 << 16));
+    for (size_t i = 0; i < raw_bytes; ++i) {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        src[i] = (uint8_t) (rng & 0xFFu);
+    }
+
+    std::vector<uint8_t> dst(alloc_bytes, 0xA5);
+    t->data = dst.data();
+    if (single_thread) {
+        htp_repack_tensor_tiled_st(t, src.data(), raw_bytes);
+    } else {
+        htp_repack_tensor_tiled(t, src.data(), raw_bytes);
+    }
+
+    std::vector<uint8_t> unpacked(raw_bytes, 0x5A);
+    htp_unpack_tensor_tiled(unpacked.data(), t, 0, raw_bytes);
+    check(unpacked == src, label);
+}
+
 int main() {
     ggml_init_params params { 16 * 1024 * 1024, nullptr, true };
     ggml_context * ctx = ggml_init(params);
@@ -173,6 +206,10 @@ int main() {
     test_f16_roundtrip(ctx, 47,   35,   false, "F16 [47, 35] MT (odd ne0 & ne1)");
     test_f16_roundtrip(ctx, 1152, 4304, false, "F16 [1152, 4304] MT (n_col_tiles=135, non-mult-of-4)");
     test_f32_roundtrip(ctx, 48,   65);
+    test_iq3_xxs_roundtrip(ctx, 256,  32,  1, false, "IQ3_XXS [256, 32] MT");
+    test_iq3_xxs_roundtrip(ctx, 512,  64,  1, true,  "IQ3_XXS [512, 64] ST");
+    test_iq3_xxs_roundtrip(ctx, 2048, 35,  1, false, "IQ3_XXS [2048, 35] MT (non-32-aligned ne1)");
+    test_iq3_xxs_roundtrip(ctx, 512,  64,  4, false, "IQ3_XXS [512, 64, 4] 3D MoE MT");
 
     ggml_free(ctx);
 

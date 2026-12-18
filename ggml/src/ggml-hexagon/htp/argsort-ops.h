@@ -12,10 +12,11 @@
 // Op variants on HTP_OP_TOP_K selected via op_params[15] (0 = plain TOP_K/ARGSORT).
 // Zero wire-ABI changes: reuses HTP_OP_TOP_K, htp_op_desc::dst[0..1], and htp_sort_kernel_params.
 #define HTP_SORT_VARIANT_NONE          0
-// Fused MoE Router 4->1 (+ optional SCALE):
-//   SOFT_MAX(logits [E, M]) -> TOP_K(probs, k) -> GET_ROWS(probs, idx) -> ROWNORM(cmin, cmax) [* w_scale]
-//   src[0]  = logits [E, M] F32
-//   dsts[0] = topk_idx [k, M] I32
+// Fused MoE Router 4->1 (+ optional SIGMOID / BIAS / SCALE):
+//   [SIGMOID/SOFTMAX](logits [E, M]) [+ ADD(bias [E])] -> TOP_K/ARGSORT(scores, k) -> GET_ROWS(probs, idx) -> ROWNORM(cmin, cmax) [* w_scale]
+//   src[0]  = logits or probs [E, M] F32
+//   src[1]  = optional exp_probs_b [E] F32 (when HTP_ROUTER_FLAG_BIAS is set)
+//   dsts[0] = topk_idx [k, M] I32 (contiguous or 2D strided nb[1] >= k*4)
 //   dsts[1] = weights  [k, M] (or [1, k, M]) F32
 //   params[0] = cmin (f32 bits), params[1] = cmax (f32 bits), params[2] = w_scale (f32 bits)
 //   params[3] = HTP_ROUTER_FLAG_* bitmask
@@ -28,6 +29,9 @@
 
 #define HTP_ROUTER_FLAG_NORM           (1u << 0)
 #define HTP_ROUTER_FLAG_SCALE          (1u << 1)
+#define HTP_ROUTER_FLAG_SIGMOID        (1u << 2)
+#define HTP_ROUTER_FLAG_BIAS           (1u << 3)
+#define HTP_ROUTER_FLAG_NO_SOFTMAX     (1u << 4)
 
 #define HTP_ROUTER_MAX_E               512u
 #define HTP_ROUTER_MAX_K               32u
@@ -42,17 +46,20 @@ struct htp_router_vtcm_layout {
     size_t   off_idxs;
     size_t   off_weights;
     size_t   off_keys;
+    size_t   off_bias;
+    size_t   off_sel;
     uint32_t row_stride_elems;
     uint32_t row_stride_bytes;
     uint32_t chunk_rows;
     uint32_t n_hvx;
 };
 
-static inline void htp_router_vtcm_layout_build(
+static inline void htp_router_vtcm_layout_build_ex(
     struct htp_router_vtcm_layout * L,
     uint32_t ne00,
     uint32_t nrows,
-    uint32_t n_hvx) {
+    uint32_t n_hvx,
+    bool has_bias) {
 
     memset(L, 0, sizeof(*L));
     const uint32_t row_stride_elems = (ne00 + 31u) & ~31u;
@@ -70,7 +77,17 @@ static inline void htp_router_vtcm_layout_build(
     VTCM_LAYOUT_ALLOC(off, off_idxs,    (size_t) chunk_rows * 128u);
     VTCM_LAYOUT_ALLOC(off, off_weights, (size_t) chunk_rows * 128u);
     VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_keys, (size_t) workers * row_stride_bytes, ne00 != 256u);
+    VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_bias, (size_t) row_stride_bytes, has_bias);
+    VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_sel,  (size_t) workers * row_stride_bytes, has_bias);
     L->total_bytes = off;
+}
+
+static inline void htp_router_vtcm_layout_build(
+    struct htp_router_vtcm_layout * L,
+    uint32_t ne00,
+    uint32_t nrows,
+    uint32_t n_hvx) {
+    htp_router_vtcm_layout_build_ex(L, ne00, nrows, n_hvx, false);
 }
 
 struct htp_topk_multi_vtcm_layout {

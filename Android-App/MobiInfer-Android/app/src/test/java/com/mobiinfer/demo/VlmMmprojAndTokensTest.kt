@@ -1,6 +1,8 @@
 package com.mobiinfer.demo
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume
@@ -9,6 +11,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.nio.file.Files
+import java.security.MessageDigest
 
 class VlmMmprojAndTokensTest {
 
@@ -16,16 +19,87 @@ class VlmMmprojAndTokensTest {
     val tempFolder = TemporaryFolder()
 
     @Test
-    fun qwen4CatalogEntriesConfigureDynamicVisionTokenRangeWithoutCatalogMmprojUrl() {
-        val qwen4Ids = listOf("qwen4-35b-a3b-q2k", "qwen4-35b-a3b", "qwen4-35b-a3b-q40")
+    fun qwen4CatalogEntriesConfigureOptionalMmprojAndDynamicVisionTokenRange() {
+        val qwen4Ids = listOf(
+            "qwen4-35b-a3b-q2k",
+            "qwen4-35b-a3b",
+            "qwen4-35b-a3b-q40",
+            "qwen4-35b-a3b-gsq-rco-q3k",
+        )
         for (id in qwen4Ids) {
             val info = ModelInfo.AVAILABLE_MODELS.first { it.id == id }
             assertEquals("$id imageMinTokens", 64, info.imageMinTokens)
             assertEquals("$id imageMaxTokens", 1024, info.imageMaxTokens)
             assertEquals("$id defaultImageScaleFactor", 1.0f, info.defaultImageScaleFactor, 1e-6f)
-            assertNull("$id must not mutate catalog mmprojFileName", info.mmprojFileName)
-            assertTrue("$id catalog entry remains text-only by default", info.isTextOnly)
+            assertEquals(
+                "$id catalog mmprojFileName",
+                "models/mmproj-Qwen4-35B-A3B-Q8_0-pad4320.gguf",
+                info.mmprojFileName,
+            )
+            assertEquals(
+                "$id catalog mmprojSha256",
+                "9fefdcf7665ecb98cb390596b375f3f4ecd32a2da25eabaa3aad08a261ecc50e",
+                info.mmprojSha256,
+            )
+            assertTrue("$id mmproj must be optional for existing text-only installs", info.mmprojOptionalForInference)
+            assertFalse("$id is no longer marked purely text-only", info.isTextOnly)
         }
+    }
+
+    @Test
+    fun qwen4OptionalMmprojAllowsTextOnlyLoadAndGatesVisionSupportByDiskPresence() {
+        val root = tempFolder.newFolder("qwen4-optional-mmproj")
+        val modelsDir = File(root, "models").apply { mkdirs() }
+        val expertsDir = File(root, "experts-htp-tiled").apply { mkdirs() }
+        val qwen4 = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b-q2k", RuntimeBackend.NPU_HEXAGON))
+
+        // Populate a pre-upgrade Qwen4 install (GGUF + draft + 40 experts, NO mmproj).
+        File(modelsDir, "qwen4-les-hexagon.gguf").writeBytes(byteArrayOf(1, 2, 3))
+        File(modelsDir, "Qwen4-35B-A3B-Dflash2-Q4_0.gguf").writeBytes(byteArrayOf(4, 5, 6))
+        File(expertsDir, "manifest.json").writeText("{}")
+        for (i in 0 until qwen4.expertsLayerCount) {
+            File(expertsDir, "layer_%03d.bin".format(i)).writeBytes(byteArrayOf(7))
+        }
+
+        // Existing install stays runnable in text-only mode and reports an optional mmproj update.
+        assertTrue(ModelStorage.modelsExistInDir(root, qwen4))
+        assertNull(qwen4.missingRequiredMmprojFile(root))
+        assertFalse(ModelStorage.hasVisionSupport(root, qwen4))
+        assertNull(ModelStorage.resolveEffectiveMmprojPath(root, qwen4))
+        assertTrue(ModelStorage.hasMmprojUpdateInDir(root, qwen4))
+
+        // Installing the catalog mmproj immediately enables vision support.
+        val mmprojBytes = byteArrayOf(10, 20, 30, 40)
+        val mmprojFile = File(root, requireNotNull(qwen4.mmprojFileName)).apply {
+            writeBytes(mmprojBytes)
+        }
+        assertTrue(ModelStorage.hasVisionSupport(root, qwen4))
+        assertEquals(mmprojFile.absolutePath, ModelStorage.resolveEffectiveMmprojPath(root, qwen4))
+        // Mismatched SHA-256 still flags update available.
+        assertTrue(ModelStorage.hasMmprojUpdateInDir(root, qwen4))
+
+        // Matching SHA-256 clears the update flag cleanly.
+        val actualSha = MessageDigest.getInstance("SHA-256")
+            .digest(mmprojBytes)
+            .joinToString("") { "%02x".format(it) }
+        val pinnedModel = qwen4.copy(mmprojSha256 = actualSha)
+        assertFalse(ModelStorage.hasMmprojUpdateInDir(root, pinnedModel))
+    }
+
+    @Test
+    fun nonOptionalMultimodalModelStillRequiresMmprojForModelsExist() {
+        val root = tempFolder.newFolder("qwen3-vl-required-mmproj")
+        val vlm = requireNotNull(ModelInfo.findModelFor("qwen3-vl-4b-instruct", RuntimeBackend.NPU_HEXAGON))
+        assertFalse(vlm.mmprojOptionalForInference)
+        File(root, vlm.ggufFileName).writeBytes(byteArrayOf(1, 2, 3))
+
+        assertFalse("Required mmproj missing must keep modelsExist false", ModelStorage.modelsExistInDir(root, vlm))
+        assertNotNull(vlm.missingRequiredMmprojFile(root))
+        assertTrue("Catalog multimodal model keeps vision capability flag", ModelStorage.hasVisionSupport(root, vlm))
+
+        File(root, requireNotNull(vlm.mmprojFileName)).writeBytes(byteArrayOf(4, 5, 6))
+        assertTrue(ModelStorage.modelsExistInDir(root, vlm))
+        assertNull(vlm.missingRequiredMmprojFile(root))
     }
 
     @Test

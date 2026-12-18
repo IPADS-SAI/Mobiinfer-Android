@@ -23,6 +23,10 @@
     <string name="local_api_preset_curl">curl Smoke Test</string>
     <string name="local_api_config_copied">Copied %1$s config</string>
     <string name="local_api_config_copy_failed">Failed to copy config</string>
+    <string name="local_api_capsule_running">Local API · %1$s</string>
+    <string name="local_api_capsule_copy">Copy Config</string>
+    <string name="local_api_capsule_stop">Stop</string>
+    <string name="local_api_capsule_stopped_toast">Local API stopped (model kept loaded)</string>
     <string name="local_api_copy_key_confirm_title">Include API Key?</string>
     <string name="local_api_copy_key_confirm_message">API key auth is enabled. Using the YOUR_API_KEY placeholder is recommended to avoid exposing your key in clipboard history.</string>
     <string name="local_api_copy_with_placeholder">Use Placeholder (Recommended)</string>
@@ -274,6 +278,8 @@
     <string name="tts_acoustic_missing">Acoustic GGUF file missing, please download</string>
     <string name="memory_budget_title">Runtime memory budget</string>
     <string name="memory_budget_description">Shared by Hexagon MoE models (Qwen4, MiniCPM-V 4.7, Qwen3.5, Sage, etc.); applies on the next model load. Supports down to 3.8 GB (lossless low-RAM slimming engages automatically at or below 7.5 GB) and defaults to 10.2 GB (capped at the device ceiling); a lower budget reduces the expert cache. Low-VMEM devices use a fixed compact cache. 1 GB = 1 billion bytes; the ceiling is based on device RAM after reserving space for Android. This is not an OS-enforced process memory limit.</string>
+    <string name="memory_budget_description_auto_elastic">Elastic resize is active: automatically scales with real-time free RAM with no manual cap. Turn off elastic resize to lock a static cap.</string>
+    <string name="memory_budget_auto_elastic">Auto (Elastic)</string>
     <string name="memory_budget_value">%1$.1f GB</string>
     <string name="memory_budget_use_max">Use device maximum</string>
     <string name="elastic_resize_title">Elastic expert cache resize</string>
@@ -289,6 +295,19 @@
     <string name="context_size_title">Context length</string>
     <string name="context_size_description">Maximum tokens per request (prompt, history, images and reply all count). Defaults to 4096; hybrid GDN models support 16K–32K, Qwen3.5 unlocks up to 128K, and Qwen4 unlocks up to 1M experimental context (paged + Q8_0 KV above 8K, streaming KV offload above 128K).</string>
     <string name="context_size_value">%1$d tokens</string>
+    <string name="sampling_temp_title">Sampling temperature</string>
+    <string name="sampling_temp_description">Controls reply randomness: 0.0 is deterministic greedy decoding, 0.6 is balanced (default), and higher values produce more creative output. Takes effect immediately on the next reply without reloading the model.</string>
+    <string name="sampling_temp_reset">Default</string>
+    <string name="sampling_temp_tier_greedy">Greedy</string>
+    <string name="sampling_temp_tier_focused">Focused</string>
+    <string name="sampling_temp_tier_balanced">Balanced (Default)</string>
+    <string name="sampling_temp_tier_creative">Creative</string>
+    <string name="residual_adapter_title">Reduced-Refusal Residual Adapter</string>
+    <string name="residual_adapter_description">Optional lightweight residual projection adapter for Qwen4-35B-A3B / Qwen3.5-35B-A3B / MiniCPM5-15B-A2.5B / MiniCPM-V-4.7-35B-A3B (NPU) models. Off by default; downloads on demand for the selected model with zero-reload toggle.</string>
+    <string name="residual_adapter_downloading">Downloading and verifying adapter…</string>
+    <string name="residual_adapter_enabled_toast">Reduced-refusal adapter enabled; takes effect on the next reply</string>
+    <string name="residual_adapter_disabled_toast">Reduced-refusal adapter disabled; stock model restored</string>
+    <string name="residual_adapter_failed_toast">Adapter download or verification failed; check network and retry</string>
     <string name="context_size_preset_4k">4K</string>
     <string name="context_size_preset_8k">8K</string>
     <string name="context_size_preset_16k">16K</string>
@@ -304,6 +323,7 @@
     <string name="prefill_progress_with_rate">Reading prompt… %1$d / %2$d (%3$d tok/s)</string>
     <string name="prefill_progress_no_rate">Reading prompt… %1$d / %2$d</string>
     <string name="context_limit_reached">Context limit reached; the reply was truncated. Increase the context length in Model Manager.</string>
+    <string name="output_limit_reached">Single-turn reply length limit reached. Send "continue" to keep generating.</string>
     <string name="model_pause">Pause</string>
     <string name="model_resume">Resume</string>
     <string name="model_delete">Delete</string>
@@ -325,6 +345,18 @@
     <string name="model_desc_qwen35_35b">Qwen3.5 35B-A3B on-device MoE; downloads main model, DSpark draft, vision projector and 40 expert layers</string>
     <string name="model_desc_qwen4">Qwen4-35B-A3B Q3_K Compact on-device MoE; downloads main model, compact 40-layer Hexagon experts and DFlash2 Q4_0 draft</string>
     <string name="model_desc_qwen4_q40">Qwen4-35B-A3B Q4_0 high-precision on-device MoE (40-layer Q4_0 Hexagon experts + DFlash2 Q4_0 draft, ~32.8 GB; recommended for 16 GB+ RAM devices)</string>
+    <string name="model_desc_qwen4_gsq_rco_q3k">Max IQ flagship tier: GSQ-RCO mixed-precision (Q8_0 dense backbone + 40-layer compact Hexagon experts + DFlash2 draft, ~29.0 GB); near-BF16 intelligence, recommended for 16 GB+ RAM devices.</string>
+    <string name="model_tier_q2k_fast">Q2_K Fast</string>
+    <string name="model_tier_q3k_fast">Q3_K Fast</string>
+    <string name="model_tier_q3k_balanced">Q3_K Balanced</string>
+    <string name="model_tier_q3km_balanced">Q3_K_M Balanced</string>
+    <string name="model_tier_q3_high">Q3 High</string>
+    <string name="model_tier_q40_high">Q4_0 High</string>
+    <string name="model_tier_q4km_high">Q4_K_M High</string>
+    <string name="model_tier_max_iq">Max IQ</string>
+    <string name="model_desc_minicpm5_q3k">MiniCPM5-15B-A2.5B lightweight on-device MoE (Q4_K dense backbone + imatrix Q3_K Compact 27-layer Hexagon experts + DSpark Q4_0 draft, ~7.1 GB; fits 8–16 GB RAM devices)</string>
+    <string name="model_desc_minicpm5_q40">MiniCPM5-15B-A2.5B Q4_0 high-precision on-device MoE (Q4_K dense backbone + imatrix Q4_0 27-layer Hexagon experts + DSpark Q4_0 draft, ~8.9 GB; full-resident on 12 GB+ or elastic cache on 8 GB+ RAM)</string>
+    <string name="model_desc_minicpm5_q4km_std">MiniCPM5-15B-A2.5B Q4_K_M standard single-file GGUF (~9.1 GB, for non-Snapdragon Vulkan GPU / CPU mmap inference)</string>
     <string name="model_desc_qwen4_q4k_retired">Deprecated (replaced by Q4_0): existing local weights can still run, or tap Delete to reclaim ~34.7 GB of storage.</string>
     <string name="model_desc_qwen4_q2k">Qwen4-35B-A3B Q2_K fast/compact tier (Fast-LES-Q4_0 dense + imatrix Q2_K 40-layer experts + DFlash2 Q4_0 draft, ~25.0 GB)</string>
     <string name="model_desc_qwen4_q2k_std">Qwen4-35B-A3B Q2_K standard single-file GGUF (~23.8 GB, for non-Snapdragon Vulkan GPU / CPU mmap inference)</string>
@@ -520,6 +552,7 @@
     <string name="doc_context_recommend_toast">Document is ~%1$s tokens and was truncated to fit; consider raising Context Length to %2$s in Settings</string>
     <string name="doc_truncated_toast">Document has %1$d chars (~%2$s tokens); truncated to %3$d chars (~%4$s tokens) to fit current context</string>
     <string name="doc_err_unsupported">Unsupported file format. Please pick a PDF, DOCX, TXT, Markdown, or source code file.</string>
+    <string name="doc_image_vision_unavailable_toast">The current model does not have vision weights installed. Switch to a vision model or update to download the vision projector.</string>
     <string name="doc_err_too_large">File is too large (20 MB limit). Please split it before importing.</string>
     <string name="doc_err_encrypted">This document is encrypted or password-protected and cannot be parsed.</string>
     <string name="doc_err_pdf_scanned">This PDF appears to be scanned/image-only with no extractable text. Try a vision model with a screenshot, or convert to TXT/DOCX.</string>

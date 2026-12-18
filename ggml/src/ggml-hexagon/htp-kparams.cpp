@@ -451,10 +451,11 @@ static bool htp_kparams_solve_flash_attn(
     kparams->m1 = std::pow(2.0f, -(max_bias / 2.0f) / kparams->n_head_log2);
 
     if (htp_flash_attn_is_hmx_eligible(sess, q, k, v, sinks)) {
-        const uint32_t DK_pad = hex_round_up(DK, 64);
-        const uint32_t DV_pad = hex_round_up(DV, 64);
+        const uint32_t DK_pad = hex_round_up(DK, 32);
+        const uint32_t DV_pad = hex_round_up(DV, 32);
+        const bool has_mask = (mask != nullptr);
         size_t Br = 0, Bc = 0;
-        int ret = hmx_fa_find_chunk_size(&Br, &Bc, G, DK_pad, DV_pad, neq1, nek1, vtcm_size, n_hvx, (q->type == GGML_TYPE_F32), sinks != nullptr, n_head, fa_team_size);
+        int ret = hmx_fa_find_chunk_size(&Br, &Bc, G, DK_pad, DV_pad, neq1, nek1, vtcm_size, n_hvx, (q->type == GGML_TYPE_F32), has_mask, sinks != nullptr, n_head, fa_team_size);
         if (ret == 0) {
             if (opt_q4_fa_fixed_bc == 128 &&
                 std::strncmp(q->name, "Qcur-", 5) == 0 && DK == 256 && DV == 256 &&
@@ -462,7 +463,7 @@ static bool htp_kparams_solve_flash_attn(
                 const size_t fixed = 128;
                 const bool pipeline = (nek1 + fixed - 1) / fixed >= 3 && n_hvx >= 2;
                 if (hmx_fa_compute_vtcm_usage(G, DK_pad, DV_pad, Br, fixed, n_hvx,
-                        pipeline, q->type == GGML_TYPE_F32, sinks != nullptr, n_head) <= vtcm_size) {
+                        pipeline, q->type == GGML_TYPE_F32, has_mask, sinks != nullptr, n_head) <= vtcm_size) {
                     Bc = fixed;
                 }
             }
@@ -482,7 +483,7 @@ static bool htp_kparams_solve_flash_attn(
                 kparams->n_hvx               = (kparams->n_kv_blocks >= 3 && n_hvx >= 2) ? n_hvx : 1;
                 kparams->u.hmx.g_br          = hex_align_up(G * Br, 32);
                 kparams->u.hmx.pipeline      = (kparams->n_kv_blocks >= 3 && n_hvx >= 2) ? 1 : 0;
-                kparams->vtcm_size           = hmx_fa_compute_vtcm_usage(G, DK_pad, DV_pad, Br, Bc, kparams->n_hvx, kparams->u.hmx.pipeline != 0, (q->type == GGML_TYPE_F32), sinks != nullptr, n_head);
+                kparams->vtcm_size           = hmx_fa_compute_vtcm_usage(G, DK_pad, DV_pad, Br, Bc, kparams->n_hvx, kparams->u.hmx.pipeline != 0, (q->type == GGML_TYPE_F32), has_mask, sinks != nullptr, n_head);
                 kparams->u.hmx.mask_broadcast = (mask != nullptr && mask->ne[2] == 1) ? 1 : 0;
                 kparams->u.hmx.div_G         = init_fastdiv_values(G);
                 if (mask) {
@@ -1207,6 +1208,7 @@ static bool htp_matmul_check_types(
             case GGML_TYPE_Q4_0:
             case GGML_TYPE_Q4_1:
             case GGML_TYPE_Q8_0:
+            case GGML_TYPE_IQ3_XXS:
             case GGML_TYPE_IQ4_NL:
             case GGML_TYPE_MXFP4:
             case GGML_TYPE_Q4_K:
@@ -1256,6 +1258,7 @@ static bool htp_matmul_check_types(
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q8_0:
+        case GGML_TYPE_IQ3_XXS:
         case GGML_TYPE_IQ4_NL:
         case GGML_TYPE_MXFP4:
         case GGML_TYPE_Q4_K:

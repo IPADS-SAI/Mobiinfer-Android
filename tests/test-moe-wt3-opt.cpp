@@ -984,6 +984,28 @@ static void test_adaptive_speculative_controller() {
         assert(!default_adaptive_draft_enabled(mc));
         assert(default_adaptive_draft_n_max_cap(mc, 10200) == 3);
 
+        // MiniCPM5-15B-A2.5B DSpark calibrated defaults: n_max=5, p_min=0.30, adaptive ON,
+        // n_base/n_max_cap tiered (5/6 >= 10GB, 4/4 8-9.9GB, 3/3 < 8GB), p_min_ext=0.45, DDTree OFF.
+        DraftDefaultsInput mc5{};
+        mc5.is_dspark = true; mc5.minicpm5 = true;
+        assert(default_draft_n_max(mc5) == 5);
+        assert(default_draft_p_min(mc5) == 0.30f);
+        assert(default_adaptive_draft_enabled(mc5));
+        assert(default_adaptive_draft_n_base(mc5, 12400) == 5);
+        assert(default_adaptive_draft_n_max_cap(mc5, 12400) == 6);
+        assert(default_adaptive_draft_n_base(mc5, 10000) == 5);
+        assert(default_adaptive_draft_n_max_cap(mc5, 10000) == 6);
+        assert(default_adaptive_draft_n_base(mc5, 8900) == 4);
+        assert(default_adaptive_draft_n_max_cap(mc5, 8900) == 4);
+        assert(default_adaptive_draft_n_base(mc5, 8000) == 4);
+        assert(default_adaptive_draft_n_max_cap(mc5, 8000) == 4);
+        assert(default_adaptive_draft_n_base(mc5, 7000) == 3);
+        assert(default_adaptive_draft_n_max_cap(mc5, 7000) == 3);
+        assert(default_adaptive_draft_n_base(mc5, 5200) == 3);
+        assert(default_adaptive_draft_n_max_cap(mc5, 5200) == 3);
+        assert(default_adaptive_draft_p_min_ext(mc5) == 0.45f);
+        assert(!default_spec_ddtree_enabled(mc5, /*low_vmem=*/false));
+
         // Shared Prefill/Decode pool eligibility gate (Design A+)
         assert(supports_shared_pf_dec_pool(/*chunk_paging=*/true, /*low_vmem=*/false,
                                            /*baseless_pool=*/false, /*arch_elastic=*/true, /*n_htp=*/1));

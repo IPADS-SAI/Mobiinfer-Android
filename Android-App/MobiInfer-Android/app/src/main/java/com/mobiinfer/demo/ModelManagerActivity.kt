@@ -41,6 +41,8 @@ import com.google.android.material.slider.Slider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -83,6 +85,8 @@ class ModelManagerActivity : AppCompatActivity() {
     private var localApiBusy = false
     private var updatingLocalApiLanSwitch = false
     private var updatingLocalApiThinkingSwitch = false
+    private var updatingResidualAdapterSwitch = false
+    private var residualAdapterJob: Job? = null
     private var benchmarkJob: Job? = null
     private var benchmarkDialog: AlertDialog? = null
     private var logViewerDialog: AlertDialog? = null
@@ -161,6 +165,8 @@ class ModelManagerActivity : AppCompatActivity() {
         setupElasticResize()
         setupDmaPacing()
         setupContextSize()
+        setupSamplingTemperature()
+        setupResidualAdapter()
         setupKvSnapshots()
         setupImageParameters()
         setupRuntimeLogs()
@@ -1257,9 +1263,6 @@ class ModelManagerActivity : AppCompatActivity() {
         val slider = findViewById<Slider>(R.id.slider_memory_budget)
         val valueView = findViewById<TextView>(R.id.tv_memory_budget_value)
         val maxButton = findViewById<MaterialButton>(R.id.btn_memory_budget_max)
-        fun showValue(mb: Int) {
-            valueView.text = getString(R.string.memory_budget_value, mb / 1000f)
-        }
         val maxMb = LlamaEngine.getMaxMemoryBudgetMb(this)
         val budget = LlamaEngine.getMemoryBudgetMb(this)
         val spec = ModelPrefsStore.computeMemoryBudgetSliderSpec(maxMb, budget)
@@ -1267,27 +1270,52 @@ class ModelManagerActivity : AppCompatActivity() {
         slider.valueFrom = spec.valueFromGb
         slider.valueTo = spec.valueToGb
         slider.value = spec.valueGb
-        slider.isEnabled = spec.enabled
-        showValue(spec.displayBudgetMb)
         slider.addOnChangeListener { _, value, fromUser ->
-            if (!spec.enabled) return@addOnChangeListener
+            if (!spec.enabled || LlamaEngine.isElasticResizeEnabled(this)) return@addOnChangeListener
             val mb = ModelPrefsStore.alignMemoryBudgetMb(
                 (value * 10).roundToInt() * 100,
                 spec.maxBudgetMb
             )
-            showValue(mb)
+            valueView.text = getString(R.string.memory_budget_value, mb / 1000f)
             if (fromUser) LlamaEngine.setMemoryBudgetMb(this, mb)
         }
-        maxButton.isEnabled = spec.enabled
-        maxButton.visibility = if (spec.enabled) View.VISIBLE else View.GONE
         maxButton.setOnClickListener {
-            if (!spec.enabled) return@setOnClickListener
+            if (!spec.enabled || LlamaEngine.isElasticResizeEnabled(this)) return@setOnClickListener
             // Programmatic slider changes have fromUser=false.
             LlamaEngine.setMemoryBudgetMb(this, spec.maxBudgetMb)
             slider.value = spec.maxBudgetMb / 1000f
-            showValue(spec.maxBudgetMb)
+            valueView.text = getString(R.string.memory_budget_value, spec.maxBudgetMb / 1000f)
         }
+        refreshMemoryBudgetUi()
         updateMemoryBudgetVisibility()
+    }
+
+    private fun refreshMemoryBudgetUi() {
+        val slider = findViewById<Slider>(R.id.slider_memory_budget)
+        val valueView = findViewById<TextView>(R.id.tv_memory_budget_value)
+        val descView = findViewById<TextView>(R.id.tv_memory_budget_description)
+        val maxButton = findViewById<MaterialButton>(R.id.btn_memory_budget_max)
+        val elasticOn = LlamaEngine.isElasticResizeEnabled(this)
+        val spec = ModelPrefsStore.computeMemoryBudgetSliderSpec(
+            LlamaEngine.getMaxMemoryBudgetMb(this),
+            LlamaEngine.getMemoryBudgetMb(this)
+        )
+        if (elasticOn) {
+            slider.isEnabled = false
+            slider.alpha = 0.45f
+            maxButton.isEnabled = false
+            maxButton.visibility = View.GONE
+            valueView.setText(R.string.memory_budget_auto_elastic)
+            descView.setText(R.string.memory_budget_description_auto_elastic)
+        } else {
+            slider.isEnabled = spec.enabled
+            slider.alpha = 1.0f
+            slider.value = spec.valueGb
+            maxButton.isEnabled = spec.enabled
+            maxButton.visibility = if (spec.enabled) View.VISIBLE else View.GONE
+            valueView.text = getString(R.string.memory_budget_value, spec.displayBudgetMb / 1000f)
+            descView.setText(R.string.memory_budget_description)
+        }
     }
 
     private fun contextPresetButtons(): List<Pair<Int, MaterialButton>> = listOf(
@@ -1405,6 +1433,140 @@ class ModelManagerActivity : AppCompatActivity() {
         findViewById<TextView>(R.id.tv_context_size_value).text =
             getString(R.string.context_size_value, currentSize)
         updateContextHintView(findViewById(R.id.tv_context_size_kv_hint), currentSize)
+    }
+
+    private fun setupSamplingTemperature() {
+        val slider = findViewById<Slider>(R.id.slider_sampling_temp)
+        val valueView = findViewById<TextView>(R.id.tv_sampling_temp_value)
+        val resetButton = findViewById<MaterialButton>(R.id.btn_sampling_temp_reset)
+
+        fun showTemp(temp: Float) {
+            val clean = SamplingTemperature.sanitize(temp)
+            valueView.text = SamplingTemperature.formatLabel(this, clean)
+            resetButton.visibility = if (SamplingTemperature.isDefault(clean)) View.GONE else View.VISIBLE
+        }
+
+        val initialTemp = SamplingTemperature.sanitize(LlamaEngine.getSamplingTemperature(this))
+        slider.valueFrom = LlamaEngine.MIN_SAMPLING_TEMPERATURE
+        slider.valueTo = LlamaEngine.MAX_SAMPLING_TEMPERATURE
+        slider.stepSize = LlamaEngine.SAMPLING_TEMPERATURE_STEP
+        slider.value = initialTemp
+        slider.setLabelFormatter { value -> SamplingTemperature.formatValue(value) }
+        showTemp(initialTemp)
+
+        slider.addOnChangeListener { _, value, fromUser ->
+            val sanitized = SamplingTemperature.sanitize(value)
+            showTemp(sanitized)
+            if (fromUser) {
+                LlamaEngine.setSamplingTemperature(this, sanitized)
+            }
+        }
+        resetButton.setOnClickListener {
+            val defaultTemp = LlamaEngine.DEFAULT_SAMPLING_TEMPERATURE
+            LlamaEngine.setSamplingTemperature(this, defaultTemp)
+            slider.value = defaultTemp
+            showTemp(defaultTemp)
+        }
+    }
+
+    private fun setResidualAdapterCheckedProgrammatically(checked: Boolean) {
+        val toggle = findViewById<MaterialSwitch>(R.id.switch_residual_adapter)
+        updatingResidualAdapterSwitch = true
+        toggle.isChecked = checked
+        updatingResidualAdapterSwitch = false
+    }
+
+    private fun setupResidualAdapter() {
+        val toggle = findViewById<MaterialSwitch>(R.id.switch_residual_adapter)
+        val statusView = findViewById<TextView>(R.id.tv_residual_adapter_status)
+
+        setResidualAdapterCheckedProgrammatically(LlamaEngine.isResidualAdapterEnabled(this))
+        statusView.visibility = View.GONE
+
+        toggle.setOnCheckedChangeListener { _, enabled ->
+            if (updatingResidualAdapterSwitch) return@setOnCheckedChangeListener
+            residualAdapterJob?.cancel()
+            toggle.isEnabled = false
+
+            if (enabled) {
+                statusView.visibility = View.VISIBLE
+                val selectedModelId = LlamaEngine.getSelectedModel(this@ModelManagerActivity).id
+                residualAdapterJob = lifecycleScope.launch {
+                    try {
+                        val file = ResidualAdapterManager.ensureDownloaded(applicationContext, selectedModelId)
+                        val applied = withContext(NonCancellable) {
+                            val ok = engine.applyResidualAdapterLive(
+                                enabled = true,
+                                verifiedPath = file.absolutePath,
+                            )
+                            if (ok) {
+                                LlamaEngine.setResidualAdapterEnabledPref(applicationContext, true)
+                            }
+                            ok
+                        }
+                        if (applied) {
+                            if (!isDestroyed && !isFinishing) {
+                                Toast.makeText(
+                                    this@ModelManagerActivity,
+                                    R.string.residual_adapter_enabled_toast,
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        } else {
+                            LlamaEngine.setResidualAdapterEnabledPref(applicationContext, false)
+                            if (!isDestroyed && !isFinishing) {
+                                setResidualAdapterCheckedProgrammatically(false)
+                                Toast.makeText(
+                                    this@ModelManagerActivity,
+                                    R.string.residual_adapter_failed_toast,
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        LlamaEngine.setResidualAdapterEnabledPref(applicationContext, false)
+                        if (!isDestroyed && !isFinishing) {
+                            setResidualAdapterCheckedProgrammatically(false)
+                            Toast.makeText(
+                                this@ModelManagerActivity,
+                                R.string.residual_adapter_failed_toast,
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    } finally {
+                        if (!isDestroyed && !isFinishing) {
+                            statusView.visibility = View.GONE
+                            toggle.isEnabled = true
+                        }
+                    }
+                }
+            } else {
+                statusView.visibility = View.GONE
+                residualAdapterJob = lifecycleScope.launch {
+                    try {
+                        withContext(NonCancellable) {
+                            LlamaEngine.setResidualAdapterEnabledPref(applicationContext, false)
+                            engine.applyResidualAdapterLive(enabled = false, verifiedPath = null)
+                        }
+                        if (!isDestroyed && !isFinishing) {
+                            Toast.makeText(
+                                this@ModelManagerActivity,
+                                R.string.residual_adapter_disabled_toast,
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } finally {
+                        if (!isDestroyed && !isFinishing) {
+                            toggle.isEnabled = true
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private fun setupElasticResize() {
@@ -1549,13 +1711,18 @@ class ModelManagerActivity : AppCompatActivity() {
     private fun updateMemoryBudgetVisibility() {
         val isHexagonNpu = LlamaEngine.isBackendProbed() &&
             LlamaEngine.getActiveBackend().isHexagonNpu
+        val selectedModel = LlamaEngine.getSelectedModel(this)
         val isMoe = isHexagonNpu &&
-            LlamaEngine.getSelectedModel(this).expertsDirectory != null
-        val elasticOn = LlamaEngine.isElasticResizeEnabled(this)
+            selectedModel.expertsDirectory != null
+        val showResidualAdapter = isHexagonNpu &&
+            ResidualAdapterManager.isApplicableModel(selectedModel, LlamaEngine.getActiveBackend())
+        findViewById<View>(R.id.card_residual_adapter).visibility =
+            if (showResidualAdapter) View.VISIBLE else View.GONE
         findViewById<View>(R.id.card_elastic_resize).visibility =
             if (isMoe) View.VISIBLE else View.GONE
         findViewById<View>(R.id.card_memory_budget).visibility =
-            if (isMoe && !elasticOn) View.VISIBLE else View.GONE
+            if (isMoe) View.VISIBLE else View.GONE
+        refreshMemoryBudgetUi()
         findViewById<View>(R.id.card_dma_pacing).visibility =
             if (isHexagonNpu) View.VISIBLE else View.GONE
         findViewById<View>(R.id.card_kv_snapshot).visibility =
@@ -1593,6 +1760,13 @@ class ModelManagerActivity : AppCompatActivity() {
         }
         if (model.id != previous.id) {
             LlamaEngine.setSelectedModel(this, model.id)
+            if (!ResidualAdapterManager.isApplicableModel(model, LlamaEngine.getActiveBackend())) {
+                residualAdapterJob?.cancel()
+                residualAdapterJob = null
+                findViewById<View>(R.id.tv_residual_adapter_status).visibility = View.GONE
+                findViewById<MaterialSwitch>(R.id.switch_residual_adapter).isEnabled = true
+                setResidualAdapterCheckedProgrammatically(LlamaEngine.isResidualAdapterEnabled(this))
+            }
             lifecycleScope.launch {
                 engine.stopLocalApi()
                 refreshLocalApi()
@@ -1603,7 +1777,7 @@ class ModelManagerActivity : AppCompatActivity() {
         val notice = if (modelAdapter.stateOf(model.id) == ModelRowState.READY ||
             modelAdapter.stateOf(model.id) == ModelRowState.UPDATE_AVAILABLE
         ) {
-            getString(R.string.model_switched_lazy, model.displayName)
+            getString(R.string.model_switched_lazy, ModelFamilyGroup.localizedDisplayName(this, model))
         } else {
             getString(R.string.model_not_downloaded_hint)
         }
@@ -2010,13 +2184,14 @@ class ModelManagerActivity : AppCompatActivity() {
         val loadedId = LlamaEngine.loadedModelId
         refreshStatesJob?.cancel()
         refreshStatesJob = lifecycleScope.launch {
-            data class RefreshResult(
+            // Phase 1: fast stat-only scan (< 5 ms, ZERO SHA-256 hashing) so the
+            // list renders Downloaded / Not Downloaded states instantaneously.
+            data class FastRefreshResult(
                 val models: List<ModelInfo>,
                 val selectedId: String,
                 val states: Map<String, ModelRowUi>,
-                val orphans: List<ModelStorage.OrphanedModelDir>
             )
-            val result = withContext(Dispatchers.IO) {
+            val fast = withContext(Dispatchers.IO) {
                 val resolvedModels = if (!probed) {
                     emptyList()
                 } else {
@@ -2027,7 +2202,7 @@ class ModelManagerActivity : AppCompatActivity() {
                         }
                     ).filter { it.isImage == currentImageMode }
                 }
-                val resolvedStates = resolvedModels.associate { model ->
+                val initialStates = resolvedModels.associate { model ->
                     val ui = if (model.retired) {
                         if (LlamaEngine.modelsExist(applicationContext, model)) {
                             ModelRowUi(ModelRowState.READY)
@@ -2038,8 +2213,6 @@ class ModelManagerActivity : AppCompatActivity() {
                         when {
                             runningId == model.id ->
                                 ModelRowUi(ModelRowState.DOWNLOADING, running?.fraction ?: 0f, running?.message)
-                            LlamaEngine.hasBundleUpdate(applicationContext, model) ->
-                                ModelRowUi(ModelRowState.UPDATE_AVAILABLE)
                             LlamaEngine.modelsExist(applicationContext, model) ->
                                 ModelRowUi(ModelRowState.READY)
                             else -> {
@@ -2057,20 +2230,56 @@ class ModelManagerActivity : AppCompatActivity() {
                 }
                 val selected = LlamaEngine.getSelectedModel(applicationContext)
                 val resolvedSelectedId = if (selected.isImage == currentImageMode) selected.id else ""
+                FastRefreshResult(resolvedModels, resolvedSelectedId, initialStates)
+            }
+            coroutineContext.ensureActive()
+            if (isDestroyed || isFinishing) return@launch
+            modelAdapter.updateModelsAndStates(
+                newModels = fast.models,
+                selectedId = fast.selectedId,
+                newStates = fast.states
+            )
+
+            // Phase 2: async bundle-update digest check (backed by persistent
+            // SHA-256 fingerprint cache) + orphaned model directory scan.
+            data class DeepRefreshResult(
+                val updateAvailableIds: Set<String>,
+                val orphans: List<ModelStorage.OrphanedModelDir>,
+            )
+            val deep = withContext(Dispatchers.IO) {
+                ModelStorage.ensureDigestCacheLoaded(applicationContext)
+                val updateIds = LinkedHashSet<String>()
+                for (model in fast.models) {
+                    coroutineContext.ensureActive()
+                    if (model.retired) continue
+                    val currentUi = fast.states[model.id] ?: continue
+                    if (currentUi.state != ModelRowState.READY) continue
+                    if (LlamaEngine.hasBundleUpdate(applicationContext, model)) {
+                        updateIds.add(model.id)
+                    }
+                }
+                coroutineContext.ensureActive()
                 val resolvedOrphans = if (probed) {
                     ModelStorage.findOrphanedModelDirs(applicationContext, activeBackend)
                 } else {
                     emptyList()
                 }
-                RefreshResult(resolvedModels, resolvedSelectedId, resolvedStates, resolvedOrphans)
+                DeepRefreshResult(updateIds, resolvedOrphans)
             }
+            coroutineContext.ensureActive()
             if (isDestroyed || isFinishing) return@launch
-            modelAdapter.updateModelsAndStates(
-                newModels = result.models,
-                selectedId = result.selectedId,
-                newStates = result.states
-            )
-            renderOrphanedModelStorage(result.orphans)
+            for (id in deep.updateAvailableIds) {
+                if (modelAdapter.stateOf(id) == ModelRowState.READY) {
+                    modelAdapter.updateRow(
+                        id,
+                        ModelRowUi(
+                            state = ModelRowState.UPDATE_AVAILABLE,
+                            running = LlamaEngine.loadedModelId == id
+                        )
+                    )
+                }
+            }
+            renderOrphanedModelStorage(deep.orphans)
         }
     }
 
@@ -2269,6 +2478,7 @@ class ModelManagerActivity : AppCompatActivity() {
             // deleting a fully downloaded model left its shared-file claims
             // behind, and the last 6 GB claim could then never be released.
             val deletedDir = dir.exists() && dir.deleteRecursively()
+            ModelStorage.invalidateDigestCacheUnder(applicationContext, dir)
             val releasedExtras = releaseOwnedExtras(model)
             val deleted = deletedDir || releasedExtras
             val stillPresent = ModelStorage.hasAnyLocalFiles(applicationContext, model)
@@ -2312,6 +2522,11 @@ class ModelManagerActivity : AppCompatActivity() {
         // Selection may have changed on the home page.
         modelAdapter.updateSelection(selectedModelForMode()?.id ?: "")
         updateMemoryBudgetVisibility()
+        if (residualAdapterJob?.isActive != true) {
+            findViewById<View>(R.id.tv_residual_adapter_status).visibility = View.GONE
+            findViewById<MaterialSwitch>(R.id.switch_residual_adapter).isEnabled = true
+            setResidualAdapterCheckedProgrammatically(LlamaEngine.isResidualAdapterEnabled(this))
+        }
         refreshKvSnapshotStats()
         if (findViewById<View>(R.id.settings_local_api_panel).isVisible || localApiPort > 0) {
             refreshLocalApi()
@@ -2330,6 +2545,8 @@ class ModelManagerActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        residualAdapterJob?.cancel()
+        residualAdapterJob = null
         if (benchmarkJob?.isActive == true) {
             engine.cancelGeneration()
             benchmarkJob?.cancel()
