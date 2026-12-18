@@ -1,6 +1,6 @@
 // Hexagon simulator (hexagon-sim -mv81) verification for:
 //   1. op_get_rows() scalar I32 L1/L2 fast-path in ggml/src/ggml-hexagon/htp/get-rows-ops.c
-//   2. htp_moe_map_slots_i16() / htp_moe_map_slots_i32_all_resident() in htp-moe-slot-map.h
+//   2. htp_moe_map_slots_i16() in htp-moe-slot-map.h
 // Verifies bit-exact parity, OOB handling, DMA fallback parity, and measures v81 pcycles.
 
 #include <stdint.h>

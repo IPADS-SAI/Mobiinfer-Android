@@ -4,6 +4,7 @@
 #include "ggml-hexagon-config.h"
 #include "htp-caps.h"
 #include "ggml-hexagon-elastic.h"
+#include "htp/htp-moe-slot-map.h"
 #include "htp-mm-dispatch.h"
 #include "htp-opnode.h"
 #include "ggml-impl.h"
@@ -6098,7 +6099,7 @@ bool htp_kparams_solve(
                 !ggml_is_contiguous(op)      ||
                 table_t->ne[2] != 1 || table_t->ne[3] != 1 ||
                 table_t->ne[0] * table_t->ne[1] <= 0 ||
-                n_ids <= 0 || n_ids > 1024 ||
+                n_ids <= 0 || n_ids > (int64_t) HTP_MOE_SLOT_MAP_MAX_IDS ||
                 ggml_nelements(ids_t) != n_ids) {
                 return false;
             }

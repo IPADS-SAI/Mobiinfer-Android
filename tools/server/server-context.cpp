@@ -45,16 +45,6 @@
 
 using json = nlohmann::ordered_json;
 
-// P3 A2: app-registered MoE pressure callback, consumed on the decode-owner
-// thread at the top of update_slots().
-using llama_server_moe_pressure_owner_cb_t = void (*)(llama_context * ctx);
-
-static std::atomic<llama_server_moe_pressure_owner_cb_t> g_moe_pressure_owner_cb{nullptr};
-
-extern "C" void llama_server_set_moe_pressure_owner_cb(llama_server_moe_pressure_owner_cb_t cb) {
-    g_moe_pressure_owner_cb.store(cb, std::memory_order_release);
-}
-
 constexpr int HTTP_POLLING_SECONDS = 1;
 
 // state diagram: https://github.com/ggml-org/llama.cpp/pull/9283
@@ -740,17 +730,8 @@ private:
 
     llama_context * ctx_tgt = nullptr;
 
-    // Opt-in auto window policy (runs only at update_slots() boundaries).
-    bool    auto_window_enabled = false;
-    int32_t auto_low_mb         = 2000;
-    int32_t auto_high_mb        = 3500;
-    int32_t auto_need_mb        = 5400;
-    int32_t auto_cooldown_ms    = 5000;
-    int32_t auto_check_ms       = 500;
-    int32_t auto_target_width   = 0;
-    int64_t auto_next_shrink_ms = 0;
-    int64_t auto_next_grow_ms   = 0;
-    int64_t auto_last_check_ms  = 0;
+    // Per-instance decode-owner MoE pressure callback invoked at the top of update_slots().
+    std::atomic<server_context::moe_pressure_owner_cb_t> moe_pressure_owner_cb{nullptr};
 
     llama_batch batch {};
 
@@ -763,17 +744,36 @@ private:
     common_speculative_ptr spec;
 
     // Optional disk-backed LRU session KV snapshot store for long-document / long-chat prefill skip.
+    // Guarded by kv_snapshot_mtx so live reconfiguration from host/JNI threads never races
+    // shared_ptr reads on the server worker loop.
+    mutable std::mutex                       kv_snapshot_mtx;
     std::shared_ptr<llama_kv_snapshot_store> kv_snapshot_store;
     std::shared_ptr<std::atomic<bool>>       kv_snapshot_enabled_flag = std::make_shared<std::atomic<bool>>(false);
     uint32_t                                 kv_snapshot_min_tokens   = 4096;
     static constexpr int32_t                 k_kv_snapshot_min_new_tokens_resave = 2048;
     std::string                              loaded_residual_proj_path;
 
+    std::shared_ptr<llama_kv_snapshot_store> acquire_active_kv_snapshot_store(uint32_t * out_min_tokens = nullptr) const {
+        std::shared_ptr<llama_kv_snapshot_store> store;
+        std::shared_ptr<std::atomic<bool>>       flag;
+        uint32_t                                 min_tok = 4096;
+        {
+            std::lock_guard<std::mutex> lock(kv_snapshot_mtx);
+            store   = kv_snapshot_store;
+            flag    = kv_snapshot_enabled_flag;
+            min_tok = kv_snapshot_min_tokens;
+        }
+        if (out_min_tokens) {
+            *out_min_tokens = min_tok;
+        }
+        if (!flag || !flag->load(std::memory_order_acquire) || !store || !store->is_open()) {
+            return nullptr;
+        }
+        return store;
+    }
+
     bool is_kv_snapshot_active() const {
-        return kv_snapshot_enabled_flag &&
-               kv_snapshot_enabled_flag->load(std::memory_order_acquire) &&
-               kv_snapshot_store &&
-               kv_snapshot_store->is_open();
+        return acquire_active_kv_snapshot_store() != nullptr;
     }
 
     llama_kv_snapshot_context_spec build_kv_snapshot_spec() const {
@@ -858,7 +858,9 @@ private:
     }
 
     bool try_restore_kv_snapshot(server_slot & slot, const server_tokens & input_tokens) {
-        if (!is_kv_snapshot_active() || !ctx_tgt || !slot.task) {
+        uint32_t min_tokens = 4096;
+        auto snap_store = acquire_active_kv_snapshot_store(&min_tokens);
+        if (!snap_store || !ctx_tgt || !slot.task) {
             return false;
         }
         if (slot.task->type != SERVER_TASK_TYPE_COMPLETION ||
@@ -868,7 +870,7 @@ private:
         }
         const llama_tokens raw_prompt = input_tokens.get_text_tokens();
         if (raw_prompt.size() != input_tokens.size() ||
-            raw_prompt.size() < kv_snapshot_min_tokens) {
+            raw_prompt.size() < min_tokens) {
             return false;
         }
 
@@ -882,7 +884,7 @@ private:
 
         const auto spec = build_kv_snapshot_spec();
         const std::string want_spec_hash = llama_kv_snapshot_store::compute_spec_hash(spec);
-        auto entries = kv_snapshot_store->list_entries();
+        auto entries = snap_store->list_entries();
         if (entries.empty()) {
             return false;
         }
@@ -905,7 +907,7 @@ private:
                 e.type_v    != spec.type_v) {
                 continue;
             }
-            if (e.n_tokens < kv_snapshot_min_tokens || e.n_tokens <= in_ram_prefix) {
+            if (e.n_tokens < min_tokens || e.n_tokens <= in_ram_prefix) {
                 continue;
             }
             if (require_strict_prefix ? (e.n_tokens >= raw_prompt.size()) : (e.n_tokens > raw_prompt.size())) {
@@ -932,7 +934,7 @@ private:
 
             const int64_t t0 = ggml_time_us();
             std::vector<llama_token> loaded_tokens;
-            if (kv_snapshot_store->load_session_snapshot(
+            if (snap_store->load_session_snapshot(
                     ctx_tgt, slot.id, e.key, spec, &loaded_tokens, raw_prompt.data(), e.n_tokens)) {
                 slot.prompt.tokens.clear();
                 slot.prompt.checkpoints.clear();
@@ -1015,12 +1017,14 @@ private:
 
     void try_save_kv_snapshot_prefix(server_slot & slot, int32_t n_prefix) {
         slot.kv_snapshot_prefix_pending = false;
-        if (!is_kv_snapshot_active() || !ctx_tgt || !slot.task || n_prefix <= 0) {
+        uint32_t min_tokens = 4096;
+        auto snap_store = acquire_active_kv_snapshot_store(&min_tokens);
+        if (!snap_store || !ctx_tgt || !slot.task || n_prefix <= 0) {
             return;
         }
         if (slot.task->type != SERVER_TASK_TYPE_COMPLETION ||
             slot.task->tokens.has_media() || slot.prompt.tokens.has_media() ||
-            n_swa != 0 || (uint32_t) n_prefix < kv_snapshot_min_tokens) {
+            n_swa != 0 || (uint32_t) n_prefix < min_tokens) {
             return;
         }
         const llama_tokens raw_prompt = slot.prompt.tokens.get_text_tokens();
@@ -1030,7 +1034,7 @@ private:
         }
         const auto spec = build_kv_snapshot_spec();
         const std::string key = llama_kv_snapshot_store::compute_key(spec, raw_prompt.data(), (size_t) n_prefix);
-        if (kv_snapshot_store->has_snapshot(key, spec)) {
+        if (snap_store->has_snapshot(key, spec)) {
             slot.kv_snapshot_saved_tokens = std::max(slot.kv_snapshot_saved_tokens, (size_t) n_prefix);
             return;
         }
@@ -1038,7 +1042,7 @@ private:
         const int64_t t0 = ggml_time_us();
         std::string saved_key;
         uint64_t saved_bytes = 0;
-        const bool ok = kv_snapshot_store->save_session_snapshot(
+        const bool ok = snap_store->save_session_snapshot(
             ctx_tgt, slot.id, raw_prompt.data(), (size_t) n_prefix, spec, &saved_key, &saved_bytes);
         const int64_t save_us = ggml_time_us() - t0;
         if (ok) {
@@ -1052,7 +1056,9 @@ private:
     }
 
     void try_save_kv_snapshot_after_prefill(server_slot & slot) {
-        if (!is_kv_snapshot_active() || !ctx_tgt || !slot.task) {
+        uint32_t min_tokens = 4096;
+        auto snap_store = acquire_active_kv_snapshot_store(&min_tokens);
+        if (!snap_store || !ctx_tgt || !slot.task) {
             return;
         }
         if (slot.task->type != SERVER_TASK_TYPE_COMPLETION ||
@@ -1062,14 +1068,14 @@ private:
         }
         const llama_tokens raw_prompt = slot.prompt.tokens.get_text_tokens();
         if (raw_prompt.size() != slot.prompt.tokens.size() ||
-            raw_prompt.size() < kv_snapshot_min_tokens) {
+            raw_prompt.size() < min_tokens) {
             return;
         }
         // Reset tracked watermark if the active prefix diverged/shrank before the last saved snapshot.
         if (slot.kv_snapshot_saved_tokens > (size_t) std::max<int32_t>(0, slot.n_prompt_tokens_cache)) {
             slot.kv_snapshot_saved_tokens = 0;
         }
-        // Save immediately the first time a conversation crosses kv_snapshot_min_tokens (even if built
+        // Save immediately the first time a conversation crosses min_tokens (even if built
         // across multiple smaller turns), then refresh whenever cumulative new tokens reach the threshold.
         if (slot.kv_snapshot_saved_tokens > 0 &&
             raw_prompt.size() < slot.kv_snapshot_saved_tokens + k_kv_snapshot_min_new_tokens_resave) {
@@ -1078,7 +1084,7 @@ private:
 
         const auto spec = build_kv_snapshot_spec();
         const std::string key = llama_kv_snapshot_store::compute_key(spec, raw_prompt.data(), raw_prompt.size());
-        if (kv_snapshot_store->has_snapshot(key, spec)) {
+        if (snap_store->has_snapshot(key, spec)) {
             slot.kv_snapshot_saved_tokens = raw_prompt.size();
             return;
         }
@@ -1086,7 +1092,7 @@ private:
         const int64_t t0 = ggml_time_us();
         std::string saved_key;
         uint64_t saved_bytes = 0;
-        const bool ok = kv_snapshot_store->save_session_snapshot(
+        const bool ok = snap_store->save_session_snapshot(
             ctx_tgt, slot.id, raw_prompt.data(), raw_prompt.size(), spec, &saved_key, &saved_bytes);
         const int64_t save_us = ggml_time_us() - t0;
         if (slot.t_start_generation > 0 && save_us > 0) {
@@ -1173,73 +1179,6 @@ private:
                     (double) (freed_tgt + freed_dft) / (1024.0 * 1024.0),
                     (double) freed_tgt / (1024.0 * 1024.0),
                     (double) freed_dft / (1024.0 * 1024.0));
-        }
-    }
-
-    static int64_t steady_ms() {
-        return std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count();
-    }
-
-    static int32_t read_memavailable_mb() {
-        std::ifstream f("/proc/meminfo");
-        if (!f) return -1;
-        std::string key;
-        long kb = 0;
-        while (f >> key >> kb) {
-            if (key == "MemAvailable:") return (int32_t) (kb / 1024);
-            std::string rest;
-            std::getline(f, rest);
-        }
-        return -1;
-    }
-
-    void init_auto_window() {
-        auto_window_enabled = runtime_cfg.moe_auto_window;
-        if (!auto_window_enabled) return;
-        if (!runtime_cfg.moe_dynamic_window) {
-            auto_window_enabled = false;
-            SRV_WRN("%s", "auto-window: disabled because LLAMA_MOE_DYNAMIC_WINDOW is off\n");
-            return;
-        }
-        auto_low_mb       = runtime_cfg.moe_auto_low_mb;
-        auto_high_mb      = runtime_cfg.moe_auto_high_mb;
-        auto_need_mb      = runtime_cfg.moe_auto_need_mb;
-        auto_cooldown_ms  = runtime_cfg.moe_auto_cooldown_ms;
-        auto_check_ms     = runtime_cfg.moe_auto_check_ms;
-        auto_target_width = llama_moe_window_width(ctx_tgt);
-        if (auto_target_width <= 0) {
-            auto_target_width = runtime_cfg.moe_auto_target;
-        }
-        SRV_INF("auto-window: enabled low=%d high=%d need=%d cooldown=%dms target=%d\n",
-                auto_low_mb, auto_high_mb, auto_need_mb, auto_cooldown_ms, auto_target_width);
-    }
-
-    void maybe_auto_resize_window() {
-        if (!auto_window_enabled || !ctx_tgt) return;
-        const int64_t now = steady_ms();
-        if (now - auto_last_check_ms < auto_check_ms) return;
-        auto_last_check_ms = now;
-
-        const int32_t avail = read_memavailable_mb();
-        if (avail < 0) return;
-        const int32_t width = llama_moe_window_width(ctx_tgt);
-
-        if (width > 0 && avail < auto_low_mb && now >= auto_next_shrink_ms) {
-            const int rc = llama_moe_resize_window(ctx_tgt, 0);
-            SRV_INF("auto-window: shrink W%d -> W0 (MemAvailable=%d MiB, rc=%d)\n",
-                    width, avail, rc);
-            auto_next_shrink_ms = now + auto_cooldown_ms;
-            auto_next_grow_ms   = now + auto_cooldown_ms;
-            return;
-        }
-        if (width == 0 && auto_target_width > 0 &&
-                avail - auto_need_mb >= auto_high_mb && now >= auto_next_grow_ms) {
-            const int rc = llama_moe_resize_window(ctx_tgt, auto_target_width);
-            SRV_INF("auto-window: grow W0 -> W%d (MemAvailable=%d MiB, rc=%d)\n",
-                    auto_target_width, avail, rc);
-            auto_next_grow_ms   = now + auto_cooldown_ms;
-            auto_next_shrink_ms = now + auto_cooldown_ms;
         }
     }
 
@@ -1570,8 +1509,6 @@ private:
         vocab = llama_model_get_vocab(model_tgt);
 
         n_ctx = llama_n_ctx(ctx_tgt);
-
-        init_auto_window();
 
         add_bos_token = llama_vocab_get_add_bos(vocab);
 
@@ -3470,14 +3407,13 @@ private:
     }
 
     void update_slots() {
-        const auto pressure_cb = g_moe_pressure_owner_cb.load(std::memory_order_acquire);
+        const auto pressure_cb = moe_pressure_owner_cb.load(std::memory_order_acquire);
         if (pressure_cb && ctx_tgt) {
             pressure_cb(ctx_tgt);
         }
         if (ctx_tgt && llama_moe_progressive_boot_pending(ctx_tgt)) {
             llama_moe_progressive_boot_step(ctx_tgt, /*max_chunks=*/0, /*max_ms=*/25);
         }
-        maybe_auto_resize_window();
 
         // check if all slots are idle
         if (are_all_slots_idle()) {
@@ -4187,10 +4123,12 @@ private:
                         // Arm a one-shot [system + tools] prefix disk snapshot at n_before_user
                         // so subsequent independent coding-agent sessions reuse the shared prefix.
                         slot.kv_snapshot_prefix_pending = false;
-                        if (is_kv_snapshot_active() && n_swa == 0 &&
+                        uint32_t snap_min_tokens = 4096;
+                        if (auto snap_store = acquire_active_kv_snapshot_store(&snap_min_tokens);
+                            snap_store && n_swa == 0 &&
                             slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
                             !input_tokens.has_media() && !slot.prompt.tokens.has_media() &&
-                            slot.task->params.n_before_user >= (int32_t) kv_snapshot_min_tokens &&
+                            slot.task->params.n_before_user >= (int32_t) snap_min_tokens &&
                             slot.task->params.n_before_user < slot.task->n_tokens() &&
                             n_past <= slot.task->params.n_before_user) {
                             const llama_tokens raw_in = input_tokens.get_text_tokens();
@@ -4199,7 +4137,7 @@ private:
                                 const auto spec = build_kv_snapshot_spec();
                                 const std::string pkey = llama_kv_snapshot_store::compute_key(
                                     spec, raw_in.data(), (size_t) slot.task->params.n_before_user);
-                                slot.kv_snapshot_prefix_pending = !kv_snapshot_store->has_snapshot(pkey, spec);
+                                slot.kv_snapshot_prefix_pending = !snap_store->has_snapshot(pkey, spec);
                             }
                         }
 
@@ -5530,50 +5468,77 @@ void server_context::on_sleeping_changed(std::function<void(bool)> callback) {
     impl->queue_tasks.on_sleeping_state(std::move(callback));
 }
 
+void server_context::set_moe_pressure_owner_cb(moe_pressure_owner_cb_t cb) {
+    impl->moe_pressure_owner_cb.store(cb, std::memory_order_release);
+}
+
 void server_context::configure_kv_snapshot_store(
         const std::string & snapshot_dir,
         bool                enabled,
         uint64_t            max_bytes,
         size_t              max_entries,
         uint32_t            min_tokens) {
-    impl->kv_snapshot_min_tokens = min_tokens;
-    if (!impl->kv_snapshot_enabled_flag) {
-        impl->kv_snapshot_enabled_flag = std::make_shared<std::atomic<bool>>(enabled);
-    } else {
-        impl->kv_snapshot_enabled_flag->store(enabled, std::memory_order_release);
+    std::shared_ptr<llama_kv_snapshot_store> new_store;
+    if (!snapshot_dir.empty()) {
+        llama_kv_snapshot_store_config cfg{};
+        cfg.snapshot_dir = snapshot_dir;
+        cfg.max_bytes    = max_bytes;
+        cfg.max_entries  = max_entries;
+        new_store = std::make_shared<llama_kv_snapshot_store>(cfg);
     }
-    if (snapshot_dir.empty()) {
-        impl->kv_snapshot_store.reset();
-        return;
+    std::shared_ptr<llama_kv_snapshot_store> old_store;
+    {
+        std::lock_guard<std::mutex> lock(impl->kv_snapshot_mtx);
+        impl->kv_snapshot_min_tokens = min_tokens;
+        if (!impl->kv_snapshot_enabled_flag) {
+            impl->kv_snapshot_enabled_flag = std::make_shared<std::atomic<bool>>(enabled);
+        } else {
+            impl->kv_snapshot_enabled_flag->store(enabled, std::memory_order_release);
+        }
+        old_store = std::move(impl->kv_snapshot_store);
+        impl->kv_snapshot_store = std::move(new_store);
     }
-    llama_kv_snapshot_store_config cfg{};
-    cfg.snapshot_dir = snapshot_dir;
-    cfg.max_bytes    = max_bytes;
-    cfg.max_entries  = max_entries;
-    impl->kv_snapshot_store = std::make_shared<llama_kv_snapshot_store>(cfg);
 }
 
 void server_context::set_kv_snapshot_store(
         std::shared_ptr<llama_kv_snapshot_store> store,
         std::shared_ptr<std::atomic<bool>>       enabled_flag,
         uint32_t                                 min_tokens) {
-    impl->kv_snapshot_store = std::move(store);
-    impl->kv_snapshot_enabled_flag = enabled_flag
+    auto next_flag = enabled_flag
         ? std::move(enabled_flag)
         : std::make_shared<std::atomic<bool>>(false);
-    impl->kv_snapshot_min_tokens = min_tokens;
+    std::shared_ptr<llama_kv_snapshot_store> old_store;
+    std::shared_ptr<std::atomic<bool>>       old_flag;
+    {
+        std::lock_guard<std::mutex> lock(impl->kv_snapshot_mtx);
+        old_store = std::move(impl->kv_snapshot_store);
+        old_flag  = std::move(impl->kv_snapshot_enabled_flag);
+        impl->kv_snapshot_store        = std::move(store);
+        impl->kv_snapshot_enabled_flag = std::move(next_flag);
+        impl->kv_snapshot_min_tokens   = min_tokens;
+    }
 }
 
 void server_context::set_kv_snapshot_enabled(bool enabled) {
-    if (impl->kv_snapshot_enabled_flag) {
-        impl->kv_snapshot_enabled_flag->store(enabled, std::memory_order_release);
+    std::shared_ptr<std::atomic<bool>> flag;
+    {
+        std::lock_guard<std::mutex> lock(impl->kv_snapshot_mtx);
+        flag = impl->kv_snapshot_enabled_flag;
+    }
+    if (flag) {
+        flag->store(enabled, std::memory_order_release);
     }
 }
 
 server_kv_snapshot_stats server_context::get_kv_snapshot_stats() const {
+    std::shared_ptr<llama_kv_snapshot_store> store;
+    {
+        std::lock_guard<std::mutex> lock(impl->kv_snapshot_mtx);
+        store = impl->kv_snapshot_store;
+    }
     server_kv_snapshot_stats out{};
-    if (impl->kv_snapshot_store && impl->kv_snapshot_store->is_open()) {
-        const auto st = impl->kv_snapshot_store->stats();
+    if (store && store->is_open()) {
+        const auto st = store->stats();
         out.total_bytes = st.total_bytes;
         out.max_bytes   = st.max_bytes;
         out.entry_count = st.entry_count;
@@ -5587,8 +5552,13 @@ server_kv_snapshot_stats server_context::get_kv_snapshot_stats() const {
 }
 
 void server_context::clear_kv_snapshots() {
-    if (impl->kv_snapshot_store && impl->kv_snapshot_store->is_open()) {
-        impl->kv_snapshot_store->clear_all();
+    std::shared_ptr<llama_kv_snapshot_store> store;
+    {
+        std::lock_guard<std::mutex> lock(impl->kv_snapshot_mtx);
+        store = impl->kv_snapshot_store;
+    }
+    if (store && store->is_open()) {
+        store->clear_all();
     }
 }
 

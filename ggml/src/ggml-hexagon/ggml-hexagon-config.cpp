@@ -384,14 +384,12 @@ ggml_hexagon_config ggml_hexagon_config_parse(
         bool arch_valid = false;
         (void) ggml_hexagon_config_parse_arch_override(lookup, &arch_valid, &cfg.warnings);
         if (arch_valid) {
-            cfg.has_arch_override = true;
             note_override(cfg, "GGML_HEXAGON_ARCH", "v" + std::to_string(cfg.arch));
         }
     }
 
     if (const char * lib_dir = ggml_hexagon_cfg_resolve_libhtp_dir(lookup)) {
-        cfg.libhtp_dir = lib_dir;
-        note_override(cfg, "GGML_HEXAGON_LIBHTP_DIR", cfg.libhtp_dir);
+        note_override(cfg, "GGML_HEXAGON_LIBHTP_DIR", lib_dir);
     }
 
     // Arch-dependent defaults.
@@ -528,8 +526,7 @@ ggml_hexagon_config ggml_hexagon_config_parse(
         cfg.fuse_qsa_expand_add = std::atoi(v);
         if (cfg.fuse_qsa_expand_add != 1) note_override(cfg, "GGML_HEXAGON_FUSE_QSA_EXPAND_ADD", std::to_string(cfg.fuse_qsa_expand_add));
     }
-    cfg.fuse_swiglu_mmid_hmx = ggml_hexagon_cfg_resolve_fuse_swiglu_mmid_hmx(lookup);
-    if (cfg.fuse_swiglu_mmid_hmx) {
+    if (ggml_hexagon_cfg_resolve_fuse_swiglu_mmid_hmx(lookup)) {
         note_override(cfg, "GGML_HEXAGON_FUSE_SWIGLU_MMID_HMX", "1");
     }
 
@@ -750,8 +747,7 @@ ggml_hexagon_config ggml_hexagon_config_parse(
         cfg.q4_indexer_numerics = std::atoi(p);
         if (cfg.q4_indexer_numerics != 0) note_override(cfg, "LLAMA_Q4_INDEXER_NUMERICS", std::to_string(cfg.q4_indexer_numerics));
     }
-    cfg.q4_gdn_direct_slot = ggml_hexagon_cfg_resolve_q4_gdn_direct_slot(lookup);
-    if (!cfg.q4_gdn_direct_slot) {
+    if (!ggml_hexagon_cfg_resolve_q4_gdn_direct_slot(lookup)) {
         note_override(cfg, "LLAMA_Q4_GDN_DIRECT_SLOT", "0");
     }
 

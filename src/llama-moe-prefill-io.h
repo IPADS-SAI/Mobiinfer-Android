@@ -15,6 +15,8 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
+#include <climits>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -425,7 +427,56 @@ struct chunk_io_telemetry {
     int64_t  max_ns_sum = 0;
 };
 
-chunk_io_telemetry take_chunk_io_telemetry();
+// Per-runtime-instance prefill I/O telemetry accumulator (replaces legacy process-global state
+// so multiple llama_context instances never stomp on each other's counters).
+struct chunk_io_telemetry_acc {
+    std::atomic<uint64_t> batches{0};
+    std::atomic<uint64_t> runs{0};
+    std::atomic<uint64_t> experts{0};
+    std::atomic<uint64_t> steals{0};
+    std::atomic<int64_t>  min_ns_sum{0};
+    std::atomic<int64_t>  max_ns_sum{0};
+
+    void record_batch(size_t n_runs, size_t n_experts,
+                      const int64_t * thread_ns, int n_threads) noexcept {
+        if (n_runs == 0 || n_experts == 0) {
+            return;
+        }
+        batches.fetch_add(1, std::memory_order_relaxed);
+        runs.fetch_add((uint64_t) n_runs, std::memory_order_relaxed);
+        experts.fetch_add((uint64_t) n_experts, std::memory_order_relaxed);
+        const int lim = std::min(n_threads, 64);
+        int64_t t_min = INT64_MAX;
+        int64_t t_max = 0;
+        int valid = 0;
+        for (int i = 0; i < lim; ++i) {
+            if (thread_ns[i] > 0) {
+                t_min = std::min(t_min, thread_ns[i]);
+                t_max = std::max(t_max, thread_ns[i]);
+                ++valid;
+            }
+        }
+        if (valid > 0 && t_min <= t_max) {
+            min_ns_sum.fetch_add(t_min, std::memory_order_relaxed);
+            max_ns_sum.fetch_add(t_max, std::memory_order_relaxed);
+        }
+    }
+
+    void record_steal() noexcept {
+        steals.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    chunk_io_telemetry take() noexcept {
+        chunk_io_telemetry out;
+        out.batches    = batches.exchange(0, std::memory_order_relaxed);
+        out.runs       = runs.exchange(0, std::memory_order_relaxed);
+        out.experts    = experts.exchange(0, std::memory_order_relaxed);
+        out.steals     = steals.exchange(0, std::memory_order_relaxed);
+        out.min_ns_sum = min_ns_sum.exchange(0, std::memory_order_relaxed);
+        out.max_ns_sum = max_ns_sum.exchange(0, std::memory_order_relaxed);
+        return out;
+    }
+};
 
 } // namespace prefill_io
 } // namespace llama_moe

@@ -464,7 +464,6 @@ public:
         // 高于预算时执行的回收次数（压力路径：set_budget 收紧后逐个 free）。
         uint64_t frees_while_over_budget = 0;
         // Online miss-rate-driven rebalance statistics.
-        uint64_t rebalance_frees = 0;
         uint64_t rebalance_moves = 0;
     };
     const stats & counters() const { return stats_; }

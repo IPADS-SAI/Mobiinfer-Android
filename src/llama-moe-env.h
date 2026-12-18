@@ -35,6 +35,9 @@ bool nonempty(const char * name);
 // Raw string value (empty string if unset).
 std::string str(const char * name, const char * default_val = "");
 
+// Single Android system-property lookup point for MoE runtime and lookahead config.
+std::string read_android_prop(const char * prop_name);
+
 // Flexible boolean flag:
 //   unset / empty -> default_val
 //   "0" / "false" / "off" (case-insensitive) -> false
