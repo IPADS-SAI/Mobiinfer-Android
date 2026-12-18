@@ -5060,9 +5060,12 @@ llm_graph_params llama_context::graph_params(
         // 两处不一致 → 张量所指的槽段与实际写入的槽段错位 → 静默读错专家权重。
         // n_tokens 本身不足以判断（单 token 的 prefill 与 decode 都是 1），
         // 所以用运行期解析出来的同一个 window_max_rows。
-        /*.moe_decode_phase =*/ moe_slots != nullptr && moe_slots->decode_window() > 0 &&
-                                (int64_t) ubatch.n_tokens <= moe_slots->window_max_rows(),
-        /*.moe_window_max_rows =*/ moe_slots != nullptr && moe_slots->decode_window() > 0
+        /*.moe_decode_phase =*/ moe_slots != nullptr &&
+                                (moe_slots->full_resident_identity() ||
+                                 (moe_slots->decode_window() > 0 &&
+                                  (int64_t) ubatch.n_tokens <= moe_slots->window_max_rows())),
+        /*.moe_window_max_rows =*/ moe_slots != nullptr && moe_slots->decode_window() > 0 &&
+                                   !moe_slots->full_resident_identity()
                                    ? moe_slots->window_max_rows() : 0,
         /*.moe_prefill_warmed =*/ moe_slots != nullptr && moe_slots->prefill_cache_warmed(),
         /*.moe_prefill_pf_all_rows =*/ moe_slots != nullptr ? moe_slots->prefill_prefetch_all_rows_for_chunk() : -1,
@@ -6706,11 +6709,13 @@ int64_t llama_context::moe_total_miss() const {
 }
 
 int32_t llama_context::moe_window_max_rows() const {
-    return (moe_slots && moe_slots->decode_window() > 0) ? moe_slots->window_max_rows() : 0;
+    return (moe_slots && moe_slots->decode_window() > 0 && !moe_slots->full_resident_identity())
+        ? moe_slots->window_max_rows()
+        : 0;
 }
 
 bool llama_context::moe_get_io_telemetry(llama_moe_io_telemetry * out) const {
-    if (!moe_slots || !out) {
+    if (!moe_slots || !out || moe_slots->full_resident_identity()) {
         return false;
     }
     const int32_t win_w = (int32_t) moe_slots->decode_window();

@@ -86,10 +86,10 @@ static inline bool ggml_hexagon_tensor_is_tiled(const struct ggml_tensor * t) {
 }
 
 // `extra` is shared with every other ggml backend. Only interpret it as Hexagon
-// flags when the tensor's storage is owned by this backend's alloc-only buffer
-// type. Tensors that are not allocated yet can only carry a marker written by
-// ggml_backend_mark_moe_expert_compact(); the marker is converted to real flags
-// in buffer_init_tensor().
+// flags when the tensor's storage is owned by this backend's device or
+// alloc-only buffer type. Tensors that are not allocated yet can only carry a
+// marker written by ggml_backend_mark_moe_expert_compact(); the marker is
+// converted to real flags in buffer_init_tensor().
 bool ggml_hexagon_tensor_extra_is_owned(const struct ggml_tensor * t);
 bool ggml_hexagon_tensor_is_pending_compact(const struct ggml_tensor * t);
 void ggml_hexagon_tensor_mark_pending_compact(struct ggml_tensor * t);
@@ -113,7 +113,8 @@ static inline bool ggml_hexagon_tensor_is_q3k_compact(const struct ggml_tensor *
     }
     const uintptr_t flags = (uintptr_t) bank->extra;
     constexpr uintptr_t allowed = HTP_TENSOR_WEIGHT | HTP_TENSOR_TILED | HTP_TENSOR_FENCE |
-                                  HTP_TENSOR_FUSEABLE | HTP_TENSOR_Q3K_COMPACT;
+                                  HTP_TENSOR_FUSEABLE | HTP_TENSOR_Q3K_COMPACT |
+                                  HTP_TENSOR_HOST_PINNABLE;
     if ((flags & HTP_TENSOR_Q3K_COMPACT) == 0) {
         return false;
     }
