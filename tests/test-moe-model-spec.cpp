@@ -51,11 +51,13 @@ static void test_capabilities() {
     EXPECT_TRUE(!moe_model_supports_layout(q3, moe_expert_family_fused));
     EXPECT_TRUE(!moe_model_supports_layout(q3, moe_expert_family_no_gate));
     EXPECT_TRUE(!q3.dynamic_window && !q3.phase_reuse && !q3.shared_pf_dec_pool && !q3.chunk_paging);
+    EXPECT_TRUE(moe_chunk_paging_arch_rejection(LLM_ARCH_QWEN3MOE) != nullptr);
 
     for (const llm_arch arch : { LLM_ARCH_QWEN35MOE, LLM_ARCH_QWEN4EXP }) {
         const auto spec = moe_model_spec_for(arch);
         EXPECT_TRUE(spec.external_experts && spec.hybrid_gdn && spec.prefill_acceleration);
         EXPECT_TRUE(spec.dynamic_window && spec.phase_reuse && spec.shared_pf_dec_pool && spec.chunk_paging);
+        EXPECT_TRUE(moe_chunk_paging_arch_rejection(arch) == nullptr);
         EXPECT_TRUE(spec.mtp);
         EXPECT_TRUE(moe_model_supports_layout(spec, moe_expert_family_split));
         EXPECT_TRUE(moe_model_supports_layout(spec, moe_expert_family_fused));
@@ -66,6 +68,7 @@ static void test_capabilities() {
         const auto m5 = moe_model_spec_for(LLM_ARCH_MINICPM5_MOE);
         EXPECT_TRUE(m5.external_experts && !m5.hybrid_gdn && m5.prefill_acceleration);
         EXPECT_TRUE(m5.dynamic_window && m5.phase_reuse && m5.shared_pf_dec_pool && m5.chunk_paging);
+        EXPECT_TRUE(moe_chunk_paging_arch_rejection(LLM_ARCH_MINICPM5_MOE) == nullptr);
         EXPECT_TRUE(!m5.mtp);
         EXPECT_TRUE(moe_model_supports_layout(m5, moe_expert_family_split));
         EXPECT_TRUE(moe_model_supports_layout(m5, moe_expert_family_fused));
@@ -92,6 +95,7 @@ static void test_capabilities() {
         const auto spec = moe_model_spec_for(arch);
         EXPECT_TRUE(!spec.external_experts && !spec.dynamic_window && !spec.phase_reuse &&
                     !spec.shared_pf_dec_pool && !spec.chunk_paging && spec.expert_layouts == 0);
+        EXPECT_TRUE(moe_chunk_paging_arch_rejection(arch) != nullptr);
         EXPECT_TRUE(!spec.mtp);
         EXPECT_TRUE(!moe_model_supports_layout(spec, moe_expert_family_split));
         EXPECT_TRUE(!moe_model_supports_layout(spec, moe_expert_family_fused));

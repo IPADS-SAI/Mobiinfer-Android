@@ -74,7 +74,7 @@ struct MoeMemoryProbe {
         }
         const int n = !layout.layer_bytes.empty()
             ? (int) layout.layer_bytes.size()
-            : (n_active_layers > 0 ? n_active_layers : 40);
+            : (n_active_layers > 0 ? n_active_layers : (is_minicpm5 ? 27 : 40));
         if (is_minicpm5) {
             // MiniCPM5-15B-A2.5B has 1 leading dense attention layer (blk.0)
             // plus n routed MoE full-attention layers (27 -> 28 total).
@@ -806,6 +806,10 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
         bool converged = false;
         for (int it = 0; it < 16; ++it) {
             solve_window(moe_byte_sum(non_bank_fixed, cur_bank), total_w, prefetch, chunk);
+            if (chunk.k == 0) {
+                use_shared_pf_pool = false;
+                break;
+            }
             const int cache_w = std::max(0, total_w - prefetch);
             const int delta_s = std::max(1, n_expert - cache_w);
             const int cs = chunk.chunk_slots > 0 ? chunk.chunk_slots : delta_s;

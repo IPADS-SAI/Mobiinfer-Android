@@ -1106,6 +1106,12 @@ static void test_minicpm5_15b_moe() {
         p.draft_n_max = 0;
         CHECK(moe_kv_bytes_per_token(p, /*target_q8_0=*/true) == 15232LL,
               "MiniCPM5 target-only Q8_0 bpt=%lld (expected 15232)", (long long) moe_kv_bytes_per_token(p, true));
+        auto p_fallback_layers = p;
+        p_fallback_layers.n_active_layers = 0;
+        p_fallback_layers.n_attention_layers = -1;
+        CHECK(p_fallback_layers.attention_layers() == 28,
+              "MiniCPM5 attention_layers with unset n_active_layers=%d (expected 28)",
+              p_fallback_layers.attention_layers());
     }
 
     // 2. Context clamping: MiniCPM5 unlocks 128K on non-low_vmem, never 256K/1M, and caps at 4K on low_vmem.
@@ -1174,6 +1180,11 @@ static void test_minicpm5_15b_moe() {
         CHECK(tight.cache_slots >= 16 && (tight.chunk.k == 0 || tight.chunk.chunk_slots >= 16),
               "MiniCPM5 tight 5.2GB respects top-16 floor (cache=%d K=%d cs=%d)",
               tight.cache_slots, tight.chunk.k, tight.chunk.chunk_slots);
+        if (tight.chunk.k == 0) {
+            CHECK(!tight.shared_pf_dec_pool && tight.prefill_delta_bytes == 0,
+                  "chunk.k==0 disables shared_pf_dec_pool (shared=%d delta=%lld)",
+                  tight.shared_pf_dec_pool ? 1 : 0, (long long) tight.prefill_delta_bytes);
+        }
 
         auto lv = make_mc5(8500, 12, 216268800LL, /*elastic=*/false, 4096);
         lv.low_vmem = true;

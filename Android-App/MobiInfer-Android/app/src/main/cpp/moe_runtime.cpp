@@ -1471,7 +1471,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     // all-attention minicpm5_moe (28 full-attn layers, 2x128=256 KV dim) accounts
     // for its real attention layer count instead of n/4.
     const bool is_hybrid_gdn_arch =
-        expert_arch.empty() || expert_arch == "qwen35moe" || expert_arch == "qwen4exp";
+        (!is_minicpm5 && expert_arch.empty()) || expert_arch == "qwen35moe" || expert_arch == "qwen4exp";
     const bool arch_supports_elastic = is_hybrid_gdn_arch || is_minicpm5;
     if (!arch_supports_elastic) {
         if (dynamic_window || chunk_paging_on) {
@@ -1520,7 +1520,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     bool shared_pf_dec_pool_on = shared_pf_eligible &&
         (explicit_shared_pf ? env_flag_enabled("LLAMA_MOE_SHARED_PF_DEC_POOL") : true);
     probe.is_hybrid_gdn = is_hybrid_gdn_arch;
-    if (is_minicpm5 && probe.n_attention_layers < 0) {
+    if (is_minicpm5 && probe.n_attention_layers < 0 && probe.n_active_layers > 0) {
         // MiniCPM5-15B-A2.5B: 1 leading dense attention layer (blk.0) + n_active_layers (27) MoE layers = 28.
         probe.n_attention_layers = probe.n_active_layers + 1;
     }
