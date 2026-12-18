@@ -1193,6 +1193,58 @@ static void test_minicpm5_15b_moe() {
               "MiniCPM5 low_vmem top-16 legal (bank=%d ubatch=%d cache=%d pf=%d)",
               plan_lv.bank, plan_lv.ubatch, plan_lv.cache_slots, plan_lv.prefetch);
     }
+
+    // 7. Calibrated adaptive DSpark n_max_cap across all RAM tiers (16 GB: 6, 12 GB: 4, 8 GB / 5.2 GB: 3):
+    //    verify base_chunks < K and K=4 fused SLAB_NX holds across Q3_K and Q4_0 (including 128K on 16 GB).
+    {
+        struct TierCase {
+            int budget_mb;
+            int64_t ram_gb;
+            int64_t layer_bytes;
+            int ctx;
+            int draft_n_max;
+            int expect_k;
+            bool expect_full;
+        };
+        const TierCase cases[] = {
+            // 16 GB Q3_K & Q4_0 (4K and 128K) with adaptive n_max_cap=6 (verify_rows=7, base=3 < K=4)
+            {12400, 16, 216268800LL,   4096, 6, 4, true},
+            {12400, 16, 283115520LL,   4096, 6, 4, true},
+            {10000, 16, 216268800LL,   4096, 6, 4, true},
+            {10000, 16, 283115520LL,   4096, 6, 4, true},
+            {12400, 16, 216268800LL, 131072, 6, 4, true},
+            {12400, 16, 283115520LL, 131072, 6, 4, true},
+            // 12 GB Q3_K & Q4_0 with adaptive n_max_cap=4 (verify_rows=5, base <= 3 < K=4)
+            { 8900, 12, 216268800LL,   4096, 4, 4, true},
+            { 8900, 12, 283115520LL,   4096, 4, 4, false},
+            { 8000, 12, 216268800LL,   4096, 4, 4, false},
+            { 8000, 12, 283115520LL,   4096, 4, 4, false},
+            // 8 GB (7,000 MB) and 5.2 GB (5,200 MB) with adaptive n_max_cap=3 (verify_rows=4)
+            { 7000,  8, 216268800LL,   4096, 3, 4, false},
+            { 7000,  8, 283115520LL,   4096, 3, 4, false},
+            { 5200,  8, 216268800LL,   4096, 3, 4, false},
+        };
+        for (const auto & tc : cases) {
+            auto p = make_mc5(tc.budget_mb, tc.ram_gb, tc.layer_bytes, /*elastic=*/true, tc.ctx);
+            p.draft_n_max = tc.draft_n_max;
+            const auto plan = moe_plan_memory(p);
+            CHECK(plan.chunk.k == tc.expect_k,
+                  "MiniCPM5 adaptive tier %dMB ctx=%d draft=%d: expected K=%d, got K=%d (W=%d cs=%d base=%d)",
+                  tc.budget_mb, tc.ctx, tc.draft_n_max, tc.expect_k,
+                  plan.chunk.k, plan.total_slots, plan.chunk.chunk_slots, plan.chunk.base_chunks);
+            CHECK(plan.chunk.base_chunks > 0 && plan.chunk.base_chunks < plan.chunk.k,
+                  "MiniCPM5 adaptive tier %dMB ctx=%d draft=%d: invalid base_chunks=%d >= K=%d",
+                  tc.budget_mb, tc.ctx, tc.draft_n_max, plan.chunk.base_chunks, plan.chunk.k);
+            if (tc.expect_full) {
+                CHECK(plan.total_slots == 160 && plan.cache_slots == 160 && plan.prefetch == 0,
+                      "MiniCPM5 adaptive tier %dMB ctx=%d expected full W=160 (got W=%d cache=%d pf=%d)",
+                      tc.budget_mb, tc.ctx, plan.total_slots, plan.cache_slots, plan.prefetch);
+            }
+            CHECK(plan.estimated_bytes <= (int64_t) tc.budget_mb * kDecMB,
+                  "MiniCPM5 adaptive tier %dMB ctx=%d exceeded budget (est=%.2fGB)",
+                  tc.budget_mb, tc.ctx, plan.estimated_bytes / 1e9);
+        }
+    }
 }
 
 int main() {

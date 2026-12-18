@@ -130,12 +130,17 @@ inline void reset_vision_layer_windows(bool custom) {
 //   - Qwen3.5 DSpark (qwen35-les-hexagon.gguf): n_max=5 + p_min=0.35 beats n_max=3 on both
 //     full window (27.63 vs 26.68 t/s) and W=48 shrunk window (+21.8% vs old DFlash).
 //   - Sage-A1.5 DSpark (sage-a1.5-les-hexagon.gguf): n_max=5, p_min=0.0.
+//   - MiniCPM5-15B-A2.5B DSpark (minicpm5-les-hexagon.gguf): n_max=5, p_min=0.30 with adaptive
+//     speculative decoding enabled (n_base=5, n_max_cap=6, p_min_ext=0.45 on >= 10 GB full-resident
+//     budgets; n_base=4, n_max_cap=4 on 8-9.9 GB budgets; n_base=3, n_max_cap=3 below 8 GB so
+//     top-16 chunk paging always keeps base_chunks < K with K=4 fused SLAB_NX).
 //   - MiniCPM-V-4.7 (also arch=qwen35moe): stays on fallback_draft (3) and p_min=0.0.
 struct DraftDefaultsInput {
     bool is_dflash = false;
     bool is_dspark = false;
     bool qwen4 = false;
     bool qwen35 = false;
+    bool minicpm5 = false;
     bool sage = false;
     bool is_q2k_layer = false;
     int  cache_slots = 0;
@@ -146,7 +151,7 @@ inline int default_draft_n_max(const DraftDefaultsInput & in) {
     if (in.is_dflash) {
         return in.qwen4 ? (in.is_q2k_layer ? 5 : 3) : 5;
     }
-    if (in.is_dspark && (in.sage || in.qwen35)) {
+    if (in.is_dspark && (in.sage || in.qwen35 || in.minicpm5)) {
         return 5;
     }
     return in.fallback_draft;
@@ -155,6 +160,9 @@ inline int default_draft_n_max(const DraftDefaultsInput & in) {
 inline float default_draft_p_min(const DraftDefaultsInput & in) {
     if (in.is_dspark && in.qwen35) {
         return 0.35f;
+    }
+    if (in.is_dspark && in.minicpm5) {
+        return 0.30f;
     }
     if (in.is_dflash && in.qwen4 && in.cache_slots > 0) {
         if (!in.is_q2k_layer && in.cache_slots <= 140) {
@@ -186,11 +194,21 @@ inline float resolve_draft_p_min(float cfg_draft_p_min, float auto_p_min) {
 //     so adaptive length stays opt-in via LLAMA_SPEC_ADAPTIVE=1 while keeping fused/deferred process
 //     and multi-slot graph caching enabled.
 inline bool default_adaptive_draft_enabled(const DraftDefaultsInput & in) {
-    return (in.is_dflash && in.qwen4 && !in.is_q2k_layer) || (in.is_dspark && in.qwen35);
+    return (in.is_dflash && in.qwen4 && !in.is_q2k_layer) ||
+           (in.is_dspark && (in.qwen35 || in.minicpm5));
 }
 
 inline int default_adaptive_draft_n_base(const DraftDefaultsInput & in, int budget_mb) {
     const int base = default_draft_n_max(in);
+    if (in.is_dspark && in.minicpm5) {
+        if (budget_mb >= 10000) {
+            return 5;
+        }
+        if (budget_mb >= 8000) {
+            return 4;
+        }
+        return 3;
+    }
     if (budget_mb >= 7000 && in.is_dflash && in.qwen4 && !in.is_q2k_layer) {
         // On 12 GB+ Q3_K (where p_min=0.30 already prunes uncertain tails per step),
         // starting at n_base=5 lets code/JSON/tables hit n=5..6 immediately while prose contracts to 3.
@@ -201,6 +219,18 @@ inline int default_adaptive_draft_n_base(const DraftDefaultsInput & in, int budg
 
 inline int default_adaptive_draft_n_max_cap(const DraftDefaultsInput & in, int budget_mb) {
     const int base = default_draft_n_max(in);
+    if (in.is_dspark && in.minicpm5) {
+        // Top-16 MoE requires base_chunks = ceil((n_max_cap + 1) * 16 / chunk_slots) < K.
+        // >= 10 GB yields full-resident W=160 (K=4 x 40, base=3 < 4 at n_max_cap=6);
+        // 8-9.9 GB fits K=4 with base <= 3 at n_max_cap=4; < 8 GB stays at n_max_cap=3.
+        if (budget_mb >= 10000) {
+            return 6;
+        }
+        if (budget_mb >= 8000) {
+            return 4;
+        }
+        return 3;
+    }
     if (budget_mb >= 7000 && in.is_dflash && in.qwen4 && !in.is_q2k_layer) {
         return std::max(base, 6);
     }
@@ -220,7 +250,7 @@ inline float default_adaptive_draft_p_min_ext(const DraftDefaultsInput & in) {
     if (in.is_dflash && in.qwen4) {
         return in.is_q2k_layer ? 0.55f : 0.25f;
     }
-    if (in.is_dspark && in.qwen35) {
+    if (in.is_dspark && (in.qwen35 || in.minicpm5)) {
         return 0.45f;
     }
     return -1.0f;
