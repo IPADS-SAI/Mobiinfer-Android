@@ -71,7 +71,7 @@ cmake -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON
 cmake --build build-cuda --target llama-imatrix llama-quantize llama-perplexity -j$(nproc)
 ```
 
-Run calibration and inspect per-tensor statistics:
+Run calibration to generate `model-f16-imatrix.gguf`:
 
 ```sh
 ./build-cuda/bin/llama-imatrix \
@@ -82,14 +82,20 @@ Run calibration and inspect per-tensor statistics:
     --chunks 200 \
     -c 512 -b 512 -ngl 99 -fa on \
     --no-ppl \
-    --output-frequency 50 \
+    --output-frequency 50
+```
+
+Then inspect per-tensor statistics from the saved imatrix file (note: `--show-statistics` inspects `--in-file` and exits before running calibration, so run it as a separate step):
+
+```sh
+./build-cuda/bin/llama-imatrix \
+    --in-file ./model-f16-imatrix.gguf \
     --show-statistics
 ```
 
 **Verify expert coverage before quantizing**:
-- Pass `--show-statistics` (or inspect saved `imatrix.gguf` offline via `llama-imatrix --in-file model-f16-imatrix.gguf --show-statistics`).
-- Look for `there are no activations for tensor ...` warnings and check `active` / `zd` (zero-data percentage) across `blk.*.ffn_*_exps.weight`:
-  - **Target**: `>= 99%` active expert coverage across every MoE layer (zero completely dead tensors).
+- Inspect the calibration log for `there are no activations for tensor ...` or `all counts are zero for tensor ...` cold-expert warnings, and check `% Active` (active channel coverage, `|v| > 1e-5`) and `ZD` (z-score `> 1σ` outlier fraction) across `blk.*.ffn_*_exps.weight` in the `--show-statistics` table:
+  - **Target**: `>= 99%` active channel coverage across every MoE layer (zero completely dead tensors).
   - If coverage is `< 98%`, increase `--chunks` to `300` or diversify the corpus (e.g., add more Chinese + code chunks), or merge multiple domain passes with `--in-file imatrix-en.gguf --in-file imatrix-zh-code.gguf`.
 
 ---
@@ -104,14 +110,14 @@ All three production tiers below share two critical mobile Hexagon HTP rules:
 
 ### 3.1 Tier 1 — `Q2_K` (`Fast-LES-Q4_0` Dense + `Q6_K` `lm_head` + `imatrix Q2_K` Experts)
 
-Best for **8–12 GB phones** or maximizing active expert cache slots (`W`) on 16 GB phones. Keeping the dense backbone (`hc_*`, attention/GDN, `ffn_*_shexp`) at `Q4_0` and `output.weight` at `Q6_K` eliminates the severe degradation of uniform `Q2_K` while keeping routed experts at just `264.2 MB/layer` (`10.57 GiB` across 40 layers):
+Best for **8–12 GB phones** or maximizing active expert cache slots (`W`) on 16 GB phones. Keeping the dense backbone (`hc_*`, attention/GDN, `ffn_*_shexp`) at `Q4_0` and `output.weight` at `Q6_K` eliminates the severe degradation of uniform `Q2_K` while keeping routed experts at just `252.0 MiB/layer` (`9.84 GiB` across 40 layers):
 
 ```sh
 ./build-cuda/bin/llama-quantize \
     --imatrix ./qwen4-f16-imatrix.gguf \
     --output-tensor-type Q6_K \
     --tensor-type '^per_layer_token_embd\.weight$=q4_0' \
-    --tensor-type '^blk\.[0-9]+\.ffn_(gate|up|down)_exps\.weight$=q2_k' \
+    --tensor-type '^blk\.[0-9]+\.ffn_(gate|up|gate_up|down)_exps\.weight$=q2_k' \
     /path/to/Qwen4-35B-A3B-f16.gguf \
     ./Qwen4-35B-A3B-fastq40-expq2k-imatrix.gguf \
     Q4_0 32
@@ -130,7 +136,7 @@ Best **quality-per-byte daily driver** for **12–16 GB phones**. Upgrading the 
 ./build-cuda/bin/llama-quantize \
     --imatrix ./qwen4-f16-imatrix.gguf \
     --tensor-type '^per_layer_token_embd\.weight$=q4_0' \
-    --tensor-type '^blk\.[0-9]+\.ffn_(gate|up|down)_exps\.weight$=q3_k' \
+    --tensor-type '^blk\.[0-9]+\.ffn_(gate|up|gate_up|down)_exps\.weight$=q3_k' \
     /path/to/Qwen4-35B-A3B-f16.gguf \
     ./Qwen4-35B-A3B-expert-Q3_K-imatrix.gguf \
     Q4_K_M 32
@@ -151,7 +157,7 @@ Best **high-precision 4-bit tier** for **16–24 GB phones** where uniform `Q4_0
 ./build-cuda/bin/llama-quantize \
     --imatrix ./qwen4-f16-imatrix.gguf \
     --tensor-type '^per_layer_token_embd\.weight$=q4_0' \
-    --tensor-type '^blk\.[0-9]+\.ffn_(gate|up|down)_exps\.weight$=q4_0' \
+    --tensor-type '^blk\.[0-9]+\.ffn_(gate|up|gate_up|down)_exps\.weight$=q4_0' \
     /path/to/Qwen4-35B-A3B-f16.gguf \
     ./Qwen4-35B-A3B-expert-Q4_0-imatrix.gguf \
     Q4_K_M 32
@@ -170,6 +176,8 @@ Best **high-precision 4-bit tier** for **16–24 GB phones** where uniform `Q4_0
 | **`Q3_K Compact v2`** | `Q4_K_M` + `Q4_0` PLE | `imatrix Q3_K` (`COMPACT`) | **`7.90`** | **`6.46`** | **`5.58`** | **`+2.41%`** |
 | **`Q4_0` (Fast 4-Bit HTP)** | `Q4_K_M` + `Q4_0` PLE | `imatrix Q4_0` | **`7.83`** | **`6.38`** | **`5.61`** | **`+1.58%`** |
 | **`Q4_K` Reference** | `Q4_K_M` + `Q4_0` PLE | `imatrix Q4_K` | `7.78` | `6.36` | `5.59` | `+0.95%` |
+
+*(Note: `Delta vs. F16 (c512)` percentages are computed against the unrounded F16 baseline PPL of `7.714`.)*
 
 ---
 
@@ -204,7 +212,7 @@ First calibrate `minicpm5-f16-imatrix.gguf` from `MiniCPM5-15B-A2.5B-F16.gguf` o
 ./build-cuda/bin/llama-quantize \
     --imatrix ./minicpm5-f16-imatrix.gguf \
     --output-tensor-type Q6_K \
-    --tensor-type '^blk\.[0-9]+\.ffn_(gate|up|down)_exps\.weight$=q3_k' \
+    --tensor-type '^blk\.[0-9]+\.ffn_(gate|up|gate_up|down)_exps\.weight$=q3_k' \
     /path/to/MiniCPM5-15B-A2.5B-F16.gguf \
     ./MiniCPM5-15B-A2.5B-mobile-Q3_K-imatrix.gguf \
     Q4_0 32
@@ -215,7 +223,7 @@ First calibrate `minicpm5-f16-imatrix.gguf` from `MiniCPM5-15B-A2.5B-F16.gguf` o
 ./build-cuda/bin/llama-quantize \
     --imatrix ./minicpm5-f16-imatrix.gguf \
     --output-tensor-type Q6_K \
-    --tensor-type '^blk\.[0-9]+\.ffn_(gate|up|down)_exps\.weight$=q4_0' \
+    --tensor-type '^blk\.[0-9]+\.ffn_(gate|up|gate_up|down)_exps\.weight$=q4_0' \
     /path/to/MiniCPM5-15B-A2.5B-F16.gguf \
     ./MiniCPM5-15B-A2.5B-mobile-Q4_0-imatrix.gguf \
     Q4_0 32
@@ -228,14 +236,14 @@ In SwiGLU MoE blocks, `ffn_down_exps` multiplies the high-dynamic-range `SiLU(ga
 ./build-cuda/bin/llama-quantize \
     --imatrix ./minicpm5-f16-imatrix.gguf \
     --output-tensor-type Q6_K \
-    --tensor-type '^blk\.[0-9]+\.ffn_(gate|up)_exps\.weight$=q2_k' \
+    --tensor-type '^blk\.[0-9]+\.ffn_(gate|up|gate_up)_exps\.weight$=q2_k' \
     --tensor-type '^blk\.[0-9]+\.ffn_down_exps\.weight$=q3_k' \
     /path/to/MiniCPM5-15B-A2.5B-F16.gguf \
     ./MiniCPM5-15B-A2.5B-mobile-Q2K-downQ3K-imatrix.gguf \
     Q4_0 32
 ```
 
-*(Note: Because `llama-quantize` uses `Q4_0` as the base quant type, `blk.0` dense FFN and all `attn_*` / `ffn_*_shexp` tensors become `Q4_0`, `output.weight` becomes `Q6_K`, norms/biases/routers automatically stay `F32`, and only `blk.*.ffn_*_exps.weight` receive the routed expert overrides.)*
+*(Note: Because `llama-quantize` uses `Q4_0` as the base quant type, `blk.0` dense FFN and all `attn_*` / `ffn_*_shexp` tensors become `Q4_0` — with `--imatrix`, `llama-quantize` also automatically promotes early `ffn_down` layers (`n_layer / 8`) to HTP-native `Q4_1` at `20 B/32` — `output.weight` becomes `Q6_K`, norms/biases/routers automatically stay `F32`, and only `blk.*.ffn_*_exps.weight` receive the routed expert overrides.)*
 
 ---
 
