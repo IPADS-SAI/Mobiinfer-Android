@@ -874,6 +874,143 @@ int main(void) {
         free(ref_idx); free(ref_w); free(f_idx);
     }
 
+    // MiniCPM5 Sigmoid + Bias + Strided-View (ARGSORT->VIEW) + Norm + Scale parity across M=1, 6, 160
+    {
+        const uint32_t E = 160u, k = 16u;
+        const uint32_t M_cases[] = { 1u, 6u, 160u };
+        const uint32_t mode_flags[] = {
+            HTP_ROUTER_FLAG_SIGMOID    | HTP_ROUTER_FLAG_BIAS | HTP_ROUTER_FLAG_NORM | HTP_ROUTER_FLAG_SCALE,
+            HTP_ROUTER_FLAG_NO_SOFTMAX | HTP_ROUTER_FLAG_BIAS | HTP_ROUTER_FLAG_NORM | HTP_ROUTER_FLAG_SCALE,
+        };
+        for (size_t mi = 0; mi < sizeof(M_cases) / sizeof(M_cases[0]); ++mi) {
+            const uint32_t M = M_cases[mi];
+            for (size_t fi = 0; fi < sizeof(mode_flags) / sizeof(mode_flags[0]); ++fi) {
+                const uint32_t rflags = mode_flags[fi];
+                const bool is_sigmoid = (rflags & HTP_ROUTER_FLAG_SIGMOID) != 0u;
+                const float w_scale = 2.5f;
+
+                float   * src_in = (float *)   aligned_alloc(128, hex_round_up((size_t) M * E * sizeof(float), 128));
+                float   * bias   = (float *)   aligned_alloc(128, hex_round_up((size_t) E * sizeof(float), 128));
+                int32_t * f_idx  = (int32_t *) aligned_alloc(128, hex_round_up((size_t) M * E * sizeof(int32_t), 128)); // strided nb1 = E*4
+                float   * f_w    = (float *)   aligned_alloc(128, hex_round_up((size_t) M * k * sizeof(float), 128));
+                memset(f_idx, 0x7f, hex_round_up((size_t) M * E * sizeof(int32_t), 128));
+
+                for (uint32_t i = 0; i < E; ++i) {
+                    bias[i] = rand_uniform(-0.25f, 0.25f);
+                }
+                for (uint32_t r = 0; r < M; ++r) {
+                    for (uint32_t i = 0; i < E; ++i) {
+                        float v = rand_uniform(-4.0f, 4.0f);
+                        src_in[(size_t) r * E + i] = is_sigmoid ? v : (1.0f / (1.0f + expf(-v)));
+                    }
+                }
+
+                struct htp_tensor t_src = {0}, t_bias = {0}, t_di = {0}, t_dw = {0};
+                t_src.data = (uint64_t) (uintptr_t) src_in;
+                t_src.type = HTP_TYPE_F32;
+                t_src.ne[0] = E; t_src.ne[1] = M; t_src.ne[2] = 1; t_src.ne[3] = 1;
+                t_src.nb[0] = 4; t_src.nb[1] = E * 4; t_src.nb[2] = M * E * 4; t_src.nb[3] = M * E * 4;
+                t_src.size = M * E * 4;
+
+                t_bias.data = (uint64_t) (uintptr_t) bias;
+                t_bias.type = HTP_TYPE_F32;
+                t_bias.ne[0] = E; t_bias.ne[1] = 1; t_bias.ne[2] = 1; t_bias.ne[3] = 1;
+                t_bias.nb[0] = 4; t_bias.nb[1] = E * 4; t_bias.nb[2] = E * 4; t_bias.nb[3] = E * 4;
+                t_bias.size = E * 4;
+
+                t_di.data = (uint64_t) (uintptr_t) f_idx;
+                t_di.type = HTP_TYPE_I32;
+                t_di.ne[0] = k; t_di.ne[1] = M; t_di.ne[2] = 1; t_di.ne[3] = 1;
+                t_di.nb[0] = 4; t_di.nb[1] = E * 4; t_di.nb[2] = M * E * 4; t_di.nb[3] = M * E * 4;
+                t_di.size = M * E * 4;
+
+                t_dw.data = (uint64_t) (uintptr_t) f_w;
+                t_dw.type = HTP_TYPE_F32;
+                t_dw.ne[0] = k; t_dw.ne[1] = M; t_dw.ne[2] = 1; t_dw.ne[3] = 1;
+                t_dw.nb[0] = 4; t_dw.nb[1] = k * 4; t_dw.nb[2] = M * k * 4; t_dw.nb[3] = M * k * 4;
+                t_dw.size = M * k * 4;
+
+                const uint32_t n_hvx = (M <= 1u) ? 1u : MIN(M, 4u);
+                struct htp_router_vtcm_layout rl;
+                htp_router_vtcm_layout_build_ex(&rl, E, M, n_hvx, true);
+                struct htp_sort_kernel_params kp = {0};
+                kp.n_hvx       = n_hvx;
+                kp.order       = GGML_SORT_ORDER_DESC;
+                kp.is_top_k    = 1u;
+                kp.chunk_elems = rl.row_stride_elems;
+                kp.n_chunks    = 1u;
+                kp.vtcm_size   = (uint32_t) rl.total_bytes;
+                kp.n_slots     = rl.chunk_rows;
+
+                struct htp_ops_context octx = {0};
+                octx.ctx     = &ctx;
+                octx.src[0]  = &t_src;
+                octx.src[1]  = &t_bias;
+                octx.dsts[0] = &t_di;
+                octx.dsts[1] = &t_dw;
+                const float cmax_inf = INFINITY;
+                memcpy(&octx.op_params[0], &cmin_std, sizeof(float));
+                memcpy(&octx.op_params[1], &cmax_inf, sizeof(float));
+                memcpy(&octx.op_params[2], &w_scale,  sizeof(float));
+                octx.op_params[3]  = (int32_t) rflags;
+                octx.op_params[15] = HTP_SORT_VARIANT_MOE_ROUTER;
+                memcpy(octx.kernel_params, &kp, sizeof(kp));
+
+                const int rc = op_top_k(&octx);
+                int idx_diff = 0;
+                double max_abs = 0.0;
+                int nan_cnt = 0;
+
+                for (uint32_t r = 0; r < M; ++r) {
+                    double probs_ref[HTP_ROUTER_MAX_E];
+                    double sel_ref[HTP_ROUTER_MAX_E];
+                    bool   used_ref[HTP_ROUTER_MAX_E];
+                    for (uint32_t i = 0; i < E; ++i) {
+                        double x = (double) src_in[(size_t) r * E + i];
+                        double p = is_sigmoid ? (1.0 / (1.0 + exp(-x))) : x;
+                        probs_ref[i] = p;
+                        sel_ref[i]   = p + (double) bias[i];
+                        used_ref[i]  = false;
+                    }
+                    double w_ref[HTP_ROUTER_MAX_K];
+                    double sum_w = 0.0;
+                    for (uint32_t t = 0; t < k; ++t) {
+                        int32_t best_i = -1;
+                        double  best_v = -INFINITY;
+                        for (uint32_t i = 0; i < E; ++i) {
+                            if (used_ref[i]) continue;
+                            if (best_i < 0 || sel_ref[i] > best_v) {
+                                best_v = sel_ref[i];
+                                best_i = (int32_t) i;
+                            }
+                        }
+                        used_ref[best_i] = true;
+                        if (f_idx[(size_t) r * E + t] != best_i) idx_diff++;
+                        w_ref[t] = probs_ref[best_i];
+                        sum_w += w_ref[t];
+                    }
+                    if (sum_w < (double) cmin_std) sum_w = (double) cmin_std;
+                    for (uint32_t t = 0; t < k; ++t) {
+                        double wr = (w_ref[t] / sum_w) * (double) w_scale;
+                        float  wf = f_w[(size_t) r * k + t];
+                        if (isnan(wf) || isinf(wf)) nan_cnt++;
+                        double err = fabs((double) wf - wr);
+                        if (err > max_abs) max_abs = err;
+                    }
+                }
+                if (rc != HTP_STATUS_OK || idx_diff > 0 || nan_cnt > 0 || max_abs > 1e-4) {
+                    printf("FAIL: minicpm5_%s_M%u rc=%d idx_diff=%d nan=%d max_abs=%.3e\n",
+                           is_sigmoid ? "sig_bias" : "nosm_bias", (unsigned) M, rc, idx_diff, nan_cnt, max_abs);
+                    failures++;
+                } else {
+                    printf("OK   minicpm5_%s_M%-3u  E=160 M=%-3u k=16 | idx_diff=0 nan=0 max_abs=%.2e\n",
+                           is_sigmoid ? "sig_bias" : "nosm_bias", (unsigned) M, (unsigned) M, max_abs);
+                }
+                free(src_in); free(bias); free(f_idx); free(f_w);
+            }
+        }
+    }
+
     // Parity + timing for top_k_hvx_threshold_desc (QSA long-context TOP_K 3-bit search + bitmask emission)
     {
         struct {
