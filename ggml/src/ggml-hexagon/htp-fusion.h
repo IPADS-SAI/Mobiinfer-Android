@@ -35,6 +35,7 @@ enum htp_fusion_flags : uint64_t {
     HTP_FUSE_SWIGLU_MUL_MAT_ID    = (1ULL << 29), // 536870912
     HTP_FUSE_DFLASH2_CONV         = (1ULL << 30), // 1073741824
     HTP_FUSE_QSA_LONGCTX          = (1ULL << 31), // 2147483648 - Qwen4 QSA mean-pool, lightning-indexer, expand+add, top_k+cont
+    HTP_FUSE_RESIDUAL_PROJ        = (1ULL << 32), // 4294967296 - fused low-rank residual projection (MUL_MAT+SCALE+MUL_MAT+ADD)
 };
 
 static inline bool htp_fusion_enabled(uint64_t flag) {
@@ -82,5 +83,6 @@ bool htp_fusion_try_fuse_qsa_lightning_indexer(const struct ggml_hexagon_session
 bool htp_fusion_try_fuse_qsa_expand_add(const struct ggml_hexagon_session * sess, struct htp_opnode * ops, unsigned int & n_ops, const uint32_t * op_flags);
 bool htp_fusion_try_fuse_moe_router(const struct ggml_hexagon_session * sess, struct htp_opnode * ops, unsigned int & n_ops, const uint32_t * op_flags);
 bool htp_fusion_try_fuse_topk_concat(const struct ggml_hexagon_session * sess, struct htp_opnode * ops, unsigned int & n_ops, const uint32_t * op_flags);
+bool htp_fusion_try_fuse_residual_proj(const struct ggml_hexagon_session * sess, struct htp_opnode * ops, unsigned int & n_ops, const uint32_t * op_flags);
 
 #endif // HTP_FUSION_H

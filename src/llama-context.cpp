@@ -5071,6 +5071,8 @@ llm_graph_params llama_context::graph_params(
             : 0,
         /*.moe_window_generation =*/ moe_slots != nullptr ? moe_slots->window_generation() : 0,
         /*.moe_dsp_fastpath_generation =*/ moe_slots != nullptr ? moe_slots->dsp_fastpath_generation() : 0,
+        /*.residual_proj_generation =*/ model.residual_proj_generation(),
+        /*.residual_proj =*/ model.get_residual_proj(),
         /*.cross       =*/ &cross,
         // draft-pool A4: aux head rows. The rows are not part of the batch; the graph only needs
         // the row count and the stable host buffer pointer. Both are part of allow_reuse(), so

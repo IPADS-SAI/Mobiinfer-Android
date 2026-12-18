@@ -6723,6 +6723,172 @@ bool htp_fusion_try_fuse_topk_concat(
     return true;
 }
 
+// Fused low-rank residual projection:
+//   proj   = MUL_MAT(B, cur)         [r, T]
+//   scaled = SCALE(proj, alpha)      [r, T]
+//   delta  = MUL_MAT(B_t, scaled)    [D, T]
+//   out    = ADD(cur, delta)         [D, T]
+// (or 3-op form when T == 1 and fuse_mul_mat_add already fused MUL_MAT(B_t, scaled) + ADD(cur, delta)
+// into HTP_OP_MUL_MAT_ADD).
+// Collapses into 1 HTP_OP_ADD (HTP_BINARY_VARIANT_RESIDUAL_PROJ) with inputs {cur, B}.
+bool htp_fusion_try_fuse_residual_proj(
+        const struct ggml_hexagon_session * sess,
+        struct htp_opnode *                 ops,
+        unsigned int &                      n_ops,
+        const uint32_t *                    op_flags) {
+    if (!opt_opfusion || !htp_fusion_enabled(HTP_FUSE_RESIDUAL_PROJ)) return false;
+    if (!htp_session_has_capability(sess, HTP_CAP_RESIDUAL_PROJ)) return false;
+    if (n_ops < 3u) return false;
+
+    const htp_opnode & last = ops[n_ops - 1u];
+    bool is_3op = false;
+    if (last.opcode == HTP_OP_MUL_MAT_ADD && last.fused.size() == 1u &&
+        last.node && last.node->op == GGML_OP_MUL_MAT &&
+        last.fused[0] && last.fused[0]->op == GGML_OP_ADD) {
+        is_3op = true;
+    } else if (last.opcode == HTP_OP_ADD && last.params[15] == HTP_BINARY_VARIANT_NONE &&
+               last.fused.empty() && last.node && last.node->op == GGML_OP_ADD) {
+        if (n_ops < 4u) return false;
+        is_3op = false;
+    } else {
+        return false;
+    }
+
+    const unsigned int chain_len = is_3op ? 3u : 4u;
+    const unsigned int base      = n_ops - chain_len;
+
+    for (unsigned int i = base; i < n_ops; ++i) {
+        if (op_flags[i] != 0u) return false;
+        if (ops[i].node && strstr(ops[i].node->name, "/q4_nf") != nullptr) return false;
+    }
+
+    const htp_opnode & op_mm0   = ops[base + 0u];
+    const htp_opnode & op_scale = ops[base + 1u];
+    if (op_mm0.opcode != HTP_OP_MUL_MAT || !op_mm0.fused.empty() || !op_mm0.node || op_mm0.node->op != GGML_OP_MUL_MAT) {
+        return false;
+    }
+    if (op_scale.opcode != HTP_OP_SCALE || !op_scale.fused.empty() || !op_scale.node || op_scale.node->op != GGML_OP_SCALE) {
+        return false;
+    }
+
+    const ggml_tensor * mm1_node = nullptr;
+    const ggml_tensor * add_node = nullptr;
+    if (is_3op) {
+        mm1_node = last.node;
+        add_node = last.fused[0];
+    } else {
+        const htp_opnode & op_mm1 = ops[base + 2u];
+        if (op_mm1.opcode != HTP_OP_MUL_MAT || !op_mm1.fused.empty() || !op_mm1.node || op_mm1.node->op != GGML_OP_MUL_MAT) {
+            return false;
+        }
+        mm1_node = op_mm1.node;
+        add_node = last.node;
+    }
+
+    const ggml_tensor * B      = op_mm0.node->src[0];
+    const ggml_tensor * cur    = op_mm0.node->src[1];
+    const ggml_tensor * proj   = op_mm0.node;
+    const ggml_tensor * scaled = op_scale.node;
+    const ggml_tensor * B_t    = mm1_node->src[0];
+    const ggml_tensor * delta  = mm1_node;
+    const ggml_tensor * out    = add_node;
+
+    if (!B || !cur || !proj || !scaled || !B_t || !delta || !out) return false;
+    if (op_scale.node->src[0] != proj) return false;
+    if (mm1_node->src[1] != scaled) return false;
+
+    const bool add_ok = (add_node->src[0] == cur   && add_node->src[1] == delta) ||
+                        (add_node->src[0] == delta && add_node->src[1] == cur);
+    if (!add_ok) return false;
+
+    // Single-use intermediates only so eliding proj/scaled/delta is airtight.
+    if (!ggml_hexagon_tensor_is_fuseable(proj) ||
+        !ggml_hexagon_tensor_is_fuseable(scaled) ||
+        !ggml_hexagon_tensor_is_fuseable(delta)) {
+        return false;
+    }
+
+    // Verify B and B_t are a matched untiled rproj.<layer>.<tag>.{B,B_t} transpose pair.
+    if (strncmp(B->name, "rproj.", 6) != 0 || strncmp(B_t->name, "rproj.", 6) != 0) return false;
+    const size_t len_B  = strlen(B->name);
+    const size_t len_Bt = strlen(B_t->name);
+    if (len_B <= 2u || len_Bt <= 4u || len_B - 2u != len_Bt - 4u) return false;
+    if (strcmp(B->name + len_B - 2u, ".B") != 0 || strcmp(B_t->name + len_Bt - 4u, ".B_t") != 0) return false;
+    if (memcmp(B->name, B_t->name, len_B - 2u) != 0) return false;
+
+    if (B->type != GGML_TYPE_F32 || B_t->type != GGML_TYPE_F32 ||
+        cur->type != GGML_TYPE_F32 || out->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (ggml_hexagon_tensor_will_tile(B) || ggml_hexagon_tensor_will_tile(B_t)) return false;
+    if (!ggml_is_contiguous(B) || !ggml_is_contiguous(B_t) ||
+        !ggml_is_contiguous(cur) || !ggml_is_contiguous(out)) {
+        return false;
+    }
+    if (B->ne[2] != 1 || B->ne[3] != 1 || B_t->ne[2] != 1 || B_t->ne[3] != 1 ||
+        cur->ne[2] != 1 || cur->ne[3] != 1 || out->ne[2] != 1 || out->ne[3] != 1) {
+        return false;
+    }
+
+    const int64_t D = cur->ne[0];
+    const int64_t T = cur->ne[1];
+    const int64_t r = B->ne[1];
+    if (D <= 0 || D > 16352 || T <= 0 || r <= 0 || r > HTP_RESIDUAL_PROJ_MAX_RANK) return false;
+    if (B->ne[0] != D || B_t->ne[0] != r || B_t->ne[1] != D) return false;
+    if (out->ne[0] != D || out->ne[1] != T) return false;
+    if (htp_tensors_overlap(out, B)) return false;
+    if (out->data != cur->data && htp_tensors_overlap(out, cur)) return false;
+
+    float alpha = 0.0f;
+    float bias  = 0.0f;
+    memcpy(&alpha, (const float *) op_scale.node->op_params + 0, sizeof(float));
+    memcpy(&bias,  (const float *) op_scale.node->op_params + 1, sizeof(float));
+    if (!std::isfinite(alpha) || bias != 0.0f) return false;
+
+    const size_t   vtcm_budget = htp_session_vtcm_size(sess);
+    const uint32_t max_hvx     = htp_session_n_hvx(sess) > 0u ? htp_session_n_hvx(sess) : 1u;
+    uint32_t       n_hvx       = ((uint32_t) T < max_hvx) ? (uint32_t) T : max_hvx;
+    uint32_t       batch_toks  = 1u;
+    if (((uint32_t) D & 31u) == 0u && (uint32_t) T > n_hvx) {
+        const uint32_t per_thr = ((uint32_t) T + n_hvx - 1u) / n_hvx;
+        const uint32_t want    = per_thr >= 8u ? 4u : (per_thr >= 4u ? 2u : 1u);
+        for (uint32_t cand = want; cand >= 1u; cand >>= 1) {
+            if (htp_residual_proj_vtcm_bytes((uint32_t) D, (uint32_t) r, n_hvx, cand) <= vtcm_budget) {
+                batch_toks = cand;
+                break;
+            }
+        }
+    }
+    while (n_hvx > 1u && htp_residual_proj_vtcm_bytes((uint32_t) D, (uint32_t) r, n_hvx, batch_toks) > vtcm_budget) {
+        n_hvx--;
+    }
+    const size_t vtcm_needed = htp_residual_proj_vtcm_bytes((uint32_t) D, (uint32_t) r, n_hvx, batch_toks);
+    if (vtcm_needed > vtcm_budget) return false;
+
+    struct htp_binary_kernel_params kp;
+    memset(&kp, 0, sizeof(kp));
+    kp.vtcm_size = (uint32_t) vtcm_needed;
+
+    htp_opnode & dst_op = ops[base];
+    dst_op.dummy.clear();
+    dst_op.opcode  = HTP_OP_ADD;
+    dst_op.inputs  = { cur, B };
+    dst_op.outputs = { out };
+    dst_op.node    = out;
+    memset(dst_op.params, 0, sizeof(dst_op.params));
+    memcpy(&dst_op.params[0], &alpha, sizeof(float));
+    dst_op.params[15] = HTP_BINARY_VARIANT_RESIDUAL_PROJ;
+    dst_op.set_kparams(kp);
+
+    dst_op.fused.clear();
+    dst_op.fused.push_back(proj);
+    dst_op.fused.push_back(scaled);
+    dst_op.fused.push_back(delta);
+
+    n_ops = base + 1u;
+    return true;
+}
+
 bool htp_fusion_try_fuse(const struct ggml_hexagon_session * sess, struct htp_opnode & prev, const struct htp_opnode & cur) {
     if (!opt_opfusion) return false;
     if ((prev.node && strstr(prev.node->name, "/q4_nf") != nullptr) ||

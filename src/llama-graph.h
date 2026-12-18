@@ -25,6 +25,7 @@ struct llama_moe_routed_views;
 
 struct llama_memory_context_i;
 class llama_moe_slot_runtime;
+class llama_residual_proj;
 
 class llama_kv_cache_context;
 class llama_kv_cache_dsa_context;
@@ -671,6 +672,8 @@ struct llm_graph_params {
     int  moe_prefill_pf_topk     = 0;
     uint64_t moe_window_generation = 0;
     uint64_t moe_dsp_fastpath_generation = 0;
+    uint64_t residual_proj_generation = 0;
+    std::shared_ptr<const llama_residual_proj> residual_proj;
     const llama_cross            * cross;
 
     // target aux LM-head rows (see llm_graph_input_aux): extra rows concatenated to the verify
@@ -810,6 +813,7 @@ struct llm_graph_params {
             moe_prefill_pf_topk == other.moe_prefill_pf_topk &&
             moe_window_generation == other.moe_window_generation &&
             moe_dsp_fastpath_generation == other.moe_dsp_fastpath_generation &&
+            residual_proj_generation == other.residual_proj_generation &&
             aux_rows == other.aux_rows &&
             aux_hidden == other.aux_hidden &&
             aux_n_seq_max == other.aux_n_seq_max &&

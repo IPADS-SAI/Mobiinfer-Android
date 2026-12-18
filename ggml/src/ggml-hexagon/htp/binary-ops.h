@@ -19,7 +19,17 @@
 #define HTP_BINARY_VARIANT_WEIGHTED_SUM_SHEXP 5  // dst[D,T] = sum_k src0[D,K,T]*src1[1,K,T] + src2[D,T]*src3[1,T] (+ optional src4[D,T])
 #define HTP_BINARY_VARIANT_DFLASH2_CONV       6  // dst[H,T] = sum_{tap<K} x[p-tap]*(base[tap] + dyn[g,tap,t])
 #define HTP_BINARY_VARIANT_DFLASH2_CONV_ADD   7  // dst[H,T] = sum_{tap<K} x[p-tap]*(base[tap] + dyn[g,tap,t]) + res[H,T]
+#define HTP_BINARY_VARIANT_RESIDUAL_PROJ      8  // dst[D,T] = src0[D,T] + alpha * B @ (B^T @ src0); B=src1[D,r], alpha=params[0]
 #define HTP_DFLASH2_CONV_MAX_KERNEL           8
+#define HTP_RESIDUAL_PROJ_MAX_RANK            8
+
+static inline size_t htp_residual_proj_vtcm_bytes(uint32_t D, uint32_t r, uint32_t n_hvx, uint32_t batch_toks) {
+    const size_t row_aligned = ((size_t) D * sizeof(float) + 127u) & ~127u;
+    const size_t b_bytes     = ((size_t) r * row_aligned + 255u) & ~255u;
+    const size_t slot_bytes  = ((size_t) batch_toks * row_aligned + 255u) & ~255u;
+    const size_t hvx_stride  = 4u * slot_bytes; // 2 in + 2 out double-buffered slots per HVX thread
+    return b_bytes + (size_t) n_hvx * hvx_stride;
+}
 
 struct htp_dflash2_conv_vtcm_layout {
     size_t off_base;
