@@ -284,6 +284,52 @@ struct MoeRuntime::Impl {
     std::atomic<bool> thinking{false};
     std::atomic<float> sampling_temp{mobiinfer::kSamplingTempDefault};
     mobiinfer::RuntimeSamplingOverride runtime_sampling_override{};
+    std::mutex residual_proj_mtx;
+    std::string residual_proj_path;
+    float residual_proj_scale = 0.0f;
+    const llama_model * loaded_residual_proj_model = nullptr;
+    std::string loaded_residual_proj_path;
+
+    bool apply_residual_projection_locked(llama_model * model,
+                                          const std::string & path,
+                                          float scale) {
+        if (!model || !std::isfinite(scale) || scale < 0.0f) {
+            return false;
+        }
+        if (scale == 0.0f) {
+            const int32_t rc = llama_model_set_residual_proj_scale(model, 0.0f);
+            if (rc == 0) {
+                LOGi("MoE runtime: residual projection disabled (scale=0.0)");
+            } else {
+                LOGw("MoE runtime: failed to disable residual projection (rc=%d)", (int) rc);
+            }
+            return rc == 0;
+        }
+        if (path.empty()) {
+            return false;
+        }
+        if (loaded_residual_proj_model == model &&
+            loaded_residual_proj_path == path &&
+            llama_model_has_residual_proj(model)) {
+            const int32_t rc = llama_model_set_residual_proj_scale(model, scale);
+            if (rc == 0) {
+                LOGi("MoE runtime: residual projection scale updated live (scale=%.2f)", (double) scale);
+            } else {
+                LOGw("MoE runtime: failed to update residual projection scale=%.2f (rc=%d)",
+                     (double) scale, (int) rc);
+            }
+            return rc == 0;
+        }
+        const int32_t rc = llama_model_load_residual_proj(model, path.c_str(), scale);
+        if (rc == 0) {
+            loaded_residual_proj_model = model;
+            loaded_residual_proj_path = path;
+            LOGi("MoE runtime: residual projection loaded live (scale=%.2f)", (double) scale);
+        } else {
+            LOGw("MoE runtime: failed to load residual projection (rc=%d)", (int) rc);
+        }
+        return rc == 0;
+    }
     bool vision_htp = true;
     bool dspark = true;
     bool cache_prompt = false;
@@ -2176,6 +2222,11 @@ MoeRuntime::~MoeRuntime() {
     if (impl->server) impl->server->terminate();
     if (impl->worker.joinable()) impl->worker.join();
     llama_server_set_moe_pressure_owner_cb(nullptr);
+    {
+        std::lock_guard<std::mutex> lock(impl->residual_proj_mtx);
+        impl->loaded_residual_proj_model = nullptr;
+        impl->loaded_residual_proj_path.clear();
+    }
     impl->server.reset();
     impl->env_guard.restore();
 }
@@ -2399,6 +2450,20 @@ bool MoeRuntime::start() {
     }
     impl->vision_loaded = !impl->params.mmproj.path.empty();
     llama_context * loaded_ctx = impl->server->get_llama_context();
+    {
+        std::lock_guard<std::mutex> lock(impl->residual_proj_mtx);
+        impl->loaded_residual_proj_model = nullptr;
+        impl->loaded_residual_proj_path.clear();
+        if (loaded_ctx && impl->residual_proj_scale > 0.0f && !impl->residual_proj_path.empty()) {
+            // server_context owns a non-const llama_model; llama_model_load_residual_proj
+            // mutates only the mutex-guarded residual projection state on that model.
+            auto * model = const_cast<llama_model *>(llama_get_model(loaded_ctx));
+            if (model && !impl->apply_residual_projection_locked(
+                    model, impl->residual_proj_path, impl->residual_proj_scale)) {
+                LOGw("MoE runtime: persisted residual projection failed on load; continuing with base model");
+            }
+        }
+    }
     mobiinfer_apply_kv_offload_dir(loaded_ctx);
     if (impl->kv_streaming_upfront && loaded_ctx) {
         const size_t saved = llama_context_kv_flash_offload(loaded_ctx, /*idle_full_evict=*/false);
@@ -2831,6 +2896,42 @@ void MoeRuntime::setSamplingTemperature(float temp) {
     }
 }
 
+bool MoeRuntime::setResidualProjection(const std::string & path, float scale) {
+    if (!std::isfinite(scale) || scale < 0.0f) {
+        return false;
+    }
+    if (scale > 0.0f && path.empty()) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(impl->residual_proj_mtx);
+    const std::string prev_path = impl->residual_proj_path;
+    const float prev_scale = impl->residual_proj_scale;
+
+    if (scale == 0.0f) {
+        impl->residual_proj_scale = 0.0f;
+        if (!path.empty()) {
+            impl->residual_proj_path = path;
+        }
+    } else {
+        impl->residual_proj_path = path;
+        impl->residual_proj_scale = scale;
+    }
+
+    if (impl->server) {
+        llama_context * ctx = impl->server->get_llama_context();
+        if (ctx) {
+            auto * model = const_cast<llama_model *>(llama_get_model(ctx));
+            if (model && !impl->apply_residual_projection_locked(
+                    model, impl->residual_proj_path, impl->residual_proj_scale)) {
+                impl->residual_proj_path = prev_path;
+                impl->residual_proj_scale = prev_scale;
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 void MoeRuntime::setSystemPrompt(const std::string & text) {
     impl->cancel_requested.store(false, std::memory_order_release);
     common_chat_msg msg;
@@ -2909,6 +3010,11 @@ void MoeRuntime::submit(const std::string & text, int n_predict) {
         impl->server->terminate();
         if (impl->worker.joinable()) impl->worker.join();
         llama_server_set_moe_pressure_owner_cb(nullptr);
+        {
+            std::lock_guard<std::mutex> lock(impl->residual_proj_mtx);
+            impl->loaded_residual_proj_model = nullptr;
+            impl->loaded_residual_proj_path.clear();
+        }
         impl->server.reset();
         impl->cache_prompt = false;
         impl->kvsnap_fresh_conversation = false;

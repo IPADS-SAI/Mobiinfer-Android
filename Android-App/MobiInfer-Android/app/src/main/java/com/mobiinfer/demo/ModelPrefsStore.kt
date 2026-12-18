@@ -38,6 +38,7 @@ object ModelPrefsStore {
     const val KEY_MODEL_SWITCHED = "model_switched"
     const val KEY_ENABLE_THINKING = "enable_thinking"
     const val KEY_SAMPLING_TEMPERATURE = "sampling_temperature"
+    const val KEY_RESIDUAL_ADAPTER_ENABLED = "qwen4_residual_adapter_enabled"
     const val KEY_LOCAL_API_PORT = "local_api_port"
     const val KEY_LOCAL_API_LAN_ENABLED = "local_api_lan_enabled"
 
@@ -82,6 +83,7 @@ object ModelPrefsStore {
     const val MIN_SAMPLING_TEMPERATURE = SamplingTemperature.MIN
     const val MAX_SAMPLING_TEMPERATURE = SamplingTemperature.MAX
     const val SAMPLING_TEMPERATURE_STEP = SamplingTemperature.STEP
+    const val DEFAULT_RESIDUAL_ADAPTER_ENABLED = false
 
     const val MIN_IMAGE_GEN_SIDE = 256
     const val MAX_IMAGE_GEN_SIDE = 1024
@@ -553,6 +555,20 @@ object ModelPrefsStore {
         val sanitized = SamplingTemperature.sanitize(temp)
         preferences.edit().putFloat(KEY_SAMPLING_TEMPERATURE, sanitized).apply()
         return sanitized
+    }
+
+    /** Optional Qwen4 runtime residual projection adapter (default OFF). */
+    fun isResidualAdapterEnabled(context: Context): Boolean =
+        isResidualAdapterEnabled(prefs(context))
+
+    internal fun isResidualAdapterEnabled(preferences: SharedPreferences): Boolean =
+        preferences.getBoolean(KEY_RESIDUAL_ADAPTER_ENABLED, DEFAULT_RESIDUAL_ADAPTER_ENABLED)
+
+    fun setResidualAdapterEnabled(context: Context, enabled: Boolean) =
+        setResidualAdapterEnabled(prefs(context), enabled)
+
+    internal fun setResidualAdapterEnabled(preferences: SharedPreferences, enabled: Boolean) {
+        preferences.edit().putBoolean(KEY_RESIDUAL_ADAPTER_ENABLED, enabled).apply()
     }
 
     fun getImageGenWidth(context: Context): Int =

@@ -411,6 +411,9 @@ constexpr int   TIGHT_VMEM_IMAGE_MAX_TOKENS = 1024;
 static std::atomic<float>                 g_sampling_temperature{mobiinfer::kSamplingTempDefault};
 static float                              g_sampler_applied_temp = -1.0f;
 static mobiinfer::RuntimeSamplingOverride g_dense_sampling_override{};
+static std::mutex                         g_residual_proj_mtx;
+static std::string                        g_residual_proj_path;
+static float                              g_residual_proj_scale = 0.0f;
 
 static llama_model                      * g_model;
 static llama_context                    * g_context;
@@ -1297,6 +1300,18 @@ Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_pa
                 g_elastic_resize_enabled.load(std::memory_order_acquire));
             g_moe_runtime->setSamplingTemperature(
                 g_sampling_temperature.load(std::memory_order_acquire));
+            {
+                std::string rp_path;
+                float rp_scale = 0.0f;
+                {
+                    std::lock_guard<std::mutex> lock(g_residual_proj_mtx);
+                    rp_path = g_residual_proj_path;
+                    rp_scale = g_residual_proj_scale;
+                }
+                if (rp_scale > 0.0f && !rp_path.empty()) {
+                    g_moe_runtime->setResidualProjection(rp_path, rp_scale);
+                }
+            }
             std::shared_ptr<llama_kv_snapshot_store> snap_store;
             std::shared_ptr<std::atomic<bool>>       snap_flag;
             {
@@ -1525,6 +1540,65 @@ Java_com_mobiinfer_demo_LlamaEngine_setSamplingTemperatureNative(JNIEnv * /*env*
     const float sanitized = mobiinfer::sanitize_ui_sampling_temperature((float) jtemp);
     g_sampling_temperature.store(sanitized, std::memory_order_release);
     LOGi("%s: sampling_temperature=%.1f", __func__, (double) sanitized);
+}
+
+extern "C"
+JNIEXPORT jint JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_setResidualProjectionNative(JNIEnv * env,
+                                                                jobject,
+                                                                jstring jpath,
+                                                                jfloat jscale) {
+    const float scale = (float) jscale;
+    if (!std::isfinite(scale) || scale < 0.0f) {
+        LOGw("%s: rejecting invalid residual projection scale", __func__);
+        return -1;
+    }
+    std::string path;
+    if (jpath != nullptr) {
+        ScopedJniUtfChars utf(env, jpath);
+        if (!utf) {
+            return -1;
+        }
+        path = utf.str();
+    }
+    if (scale > 0.0f && path.empty()) {
+        LOGw("%s: rejecting non-zero scale with empty path", __func__);
+        return -1;
+    }
+
+    std::string prev_path;
+    float prev_scale = 0.0f;
+    {
+        std::lock_guard<std::mutex> lock(g_residual_proj_mtx);
+        prev_path = g_residual_proj_path;
+        prev_scale = g_residual_proj_scale;
+        g_residual_proj_scale = scale;
+        if (scale > 0.0f || !path.empty()) {
+            g_residual_proj_path = path;
+        }
+    }
+
+    bool ok = true;
+    if (g_moe_runtime) {
+        ok = g_moe_runtime->setResidualProjection(path, scale);
+    } else if (g_model) {
+        if (scale == 0.0f) {
+            ok = (llama_model_set_residual_proj_scale(g_model, 0.0f) == 0);
+        } else {
+            ok = (llama_model_load_residual_proj(g_model, path.c_str(), scale) == 0);
+        }
+    }
+
+    if (!ok) {
+        std::lock_guard<std::mutex> lock(g_residual_proj_mtx);
+        g_residual_proj_path = prev_path;
+        g_residual_proj_scale = prev_scale;
+        LOGw("%s: failed to apply residual projection (scale=%.2f)", __func__, (double) scale);
+        return -1;
+    }
+
+    LOGi("%s: scale=%.2f has_path=%d", __func__, (double) scale, !path.empty() ? 1 : 0);
+    return 0;
 }
 
 extern "C"
@@ -3958,6 +4032,11 @@ Java_com_mobiinfer_demo_LlamaEngine_nativeMoeStats(JNIEnv * env, jobject /*unuse
 }
 
 static void unload_native_state() {
+    {
+        std::lock_guard<std::mutex> lock(g_residual_proj_mtx);
+        g_residual_proj_path.clear();
+        g_residual_proj_scale = 0.0f;
+    }
     if (g_moe_runtime) {
         g_moe_runtime.reset();
         mobiinfer_pressure_set_kv_paged(0);

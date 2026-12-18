@@ -83,6 +83,8 @@ class ModelManagerActivity : AppCompatActivity() {
     private var localApiBusy = false
     private var updatingLocalApiLanSwitch = false
     private var updatingLocalApiThinkingSwitch = false
+    private var updatingResidualAdapterSwitch = false
+    private var residualAdapterJob: Job? = null
     private var benchmarkJob: Job? = null
     private var benchmarkDialog: AlertDialog? = null
     private var logViewerDialog: AlertDialog? = null
@@ -162,6 +164,7 @@ class ModelManagerActivity : AppCompatActivity() {
         setupDmaPacing()
         setupContextSize()
         setupSamplingTemperature()
+        setupResidualAdapter()
         setupKvSnapshots()
         setupImageParameters()
         setupRuntimeLogs()
@@ -1442,6 +1445,93 @@ class ModelManagerActivity : AppCompatActivity() {
         }
     }
 
+    private fun setupResidualAdapter() {
+        val toggle = findViewById<MaterialSwitch>(R.id.switch_residual_adapter)
+        val statusView = findViewById<TextView>(R.id.tv_residual_adapter_status)
+
+        fun setCheckedProgrammatically(checked: Boolean) {
+            updatingResidualAdapterSwitch = true
+            toggle.isChecked = checked
+            updatingResidualAdapterSwitch = false
+        }
+
+        setCheckedProgrammatically(LlamaEngine.isResidualAdapterEnabled(this))
+        statusView.visibility = View.GONE
+
+        toggle.setOnCheckedChangeListener { _, enabled ->
+            if (updatingResidualAdapterSwitch) return@setOnCheckedChangeListener
+            residualAdapterJob?.cancel()
+            toggle.isEnabled = false
+
+            if (enabled) {
+                statusView.visibility = View.VISIBLE
+                residualAdapterJob = lifecycleScope.launch {
+                    try {
+                        val file = ResidualAdapterManager.ensureDownloaded(applicationContext)
+                        val applied = engine.applyResidualAdapterLive(
+                            enabled = true,
+                            verifiedPath = file.absolutePath,
+                        )
+                        if (applied) {
+                            LlamaEngine.setResidualAdapterEnabledPref(this@ModelManagerActivity, true)
+                            if (!isDestroyed && !isFinishing) {
+                                Toast.makeText(
+                                    this@ModelManagerActivity,
+                                    R.string.residual_adapter_enabled_toast,
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        } else {
+                            LlamaEngine.setResidualAdapterEnabledPref(this@ModelManagerActivity, false)
+                            setCheckedProgrammatically(false)
+                            if (!isDestroyed && !isFinishing) {
+                                Toast.makeText(
+                                    this@ModelManagerActivity,
+                                    R.string.residual_adapter_failed_toast,
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        LlamaEngine.setResidualAdapterEnabledPref(this@ModelManagerActivity, false)
+                        setCheckedProgrammatically(false)
+                        if (!isDestroyed && !isFinishing) {
+                            Toast.makeText(
+                                this@ModelManagerActivity,
+                                R.string.residual_adapter_failed_toast,
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    } finally {
+                        statusView.visibility = View.GONE
+                        toggle.isEnabled = true
+                    }
+                }
+            } else {
+                statusView.visibility = View.GONE
+                residualAdapterJob = lifecycleScope.launch {
+                    try {
+                        LlamaEngine.setResidualAdapterEnabledPref(this@ModelManagerActivity, false)
+                        engine.applyResidualAdapterLive(enabled = false, verifiedPath = null)
+                        if (!isDestroyed && !isFinishing) {
+                            Toast.makeText(
+                                this@ModelManagerActivity,
+                                R.string.residual_adapter_disabled_toast,
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } finally {
+                        toggle.isEnabled = true
+                    }
+                }
+            }
+        }
+    }
+
     private fun setupElasticResize() {
         val toggle = findViewById<MaterialSwitch>(R.id.switch_elastic_resize)
         toggle.isChecked = LlamaEngine.isElasticResizeEnabled(this)
@@ -1584,9 +1674,14 @@ class ModelManagerActivity : AppCompatActivity() {
     private fun updateMemoryBudgetVisibility() {
         val isHexagonNpu = LlamaEngine.isBackendProbed() &&
             LlamaEngine.getActiveBackend().isHexagonNpu
+        val selectedModel = LlamaEngine.getSelectedModel(this)
         val isMoe = isHexagonNpu &&
-            LlamaEngine.getSelectedModel(this).expertsDirectory != null
+            selectedModel.expertsDirectory != null
         val elasticOn = LlamaEngine.isElasticResizeEnabled(this)
+        val showResidualAdapter = isHexagonNpu &&
+            ResidualAdapterManager.isApplicableModel(selectedModel, LlamaEngine.getActiveBackend())
+        findViewById<View>(R.id.card_residual_adapter).visibility =
+            if (showResidualAdapter) View.VISIBLE else View.GONE
         findViewById<View>(R.id.card_elastic_resize).visibility =
             if (isMoe) View.VISIBLE else View.GONE
         findViewById<View>(R.id.card_memory_budget).visibility =
@@ -2365,6 +2460,8 @@ class ModelManagerActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        residualAdapterJob?.cancel()
+        residualAdapterJob = null
         if (benchmarkJob?.isActive == true) {
             engine.cancelGeneration()
             benchmarkJob?.cancel()
