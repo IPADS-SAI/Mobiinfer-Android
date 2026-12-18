@@ -518,4 +518,12 @@ inline EffectiveSamplingParams resolve_server_baseline_sampling(
     return out;
 }
 
+// Enable LLAMA_MOE_PF_PROBATION by default only when managed slots (EXPERT_READY=1)
+// AND active lookahead prefetch (prefetch > 0) are both enabled. At prefetch == 0
+// there are no background prefetch producers, so probation should stay unset unless
+// explicitly overridden by env or auto-enabled for non-LRU eviction policies.
+inline bool should_default_enable_pf_probation(bool expert_ready, int prefetch_slots) {
+    return expert_ready && prefetch_slots > 0;
+}
+
 } // namespace mobiinfer

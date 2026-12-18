@@ -3713,6 +3713,12 @@ void llama_moe_slot_runtime::end_stage2_step(bool ok) {
                 }
                 st.stage2_miss_streak = 0;
                 ++st.stage2_hit_streak;
+                if (pimpl->chunk_paging && pimpl->pager) {
+                    const int32_t pl = pimpl->chunk_paging_pl(il);
+                    if (pl >= 0) {
+                        pimpl->pager->note_layer_access(pl, n_unique, 0);
+                    }
+                }
                 ++pimpl->step_telemetry.decode_layers;
                 pimpl->step_telemetry.unique += (uint32_t) n_unique;
                 pimpl->unique_sum.fetch_add(n_unique, std::memory_order_relaxed);
