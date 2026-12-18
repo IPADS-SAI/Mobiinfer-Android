@@ -5779,8 +5779,11 @@ static size_t ggml_backend_hexagon_pack_moe_expert(void * dst, const void * src,
         ggml_tensor tensor = {};
         tensor.type = (ggml_type) type;
         tensor.ne[0] = ne0; tensor.ne[1] = ne1; tensor.ne[2] = tensor.ne[3] = 1;
+        tensor.nb[0] = ggml_type_size(tensor.type);
+        tensor.nb[1] = ggml_row_size(tensor.type, ne0);
+        tensor.nb[2] = tensor.nb[3] = tensor.nb[1] * (size_t) ne1;
         tensor.data = dst;
-        htp_repack_tensor_tiled(&tensor, src, ggml_row_size(tensor.type, ne0) * ne1);
+        htp_repack_tensor_tiled(&tensor, src, tensor.nb[2]);
     }
     return bytes;
 }

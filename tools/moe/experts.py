@@ -56,8 +56,10 @@ def scalar(reader: GGUFReader, key: str, default: Any = None) -> Any:
     return field.contents() if field is not None else default
 
 
-def resolve_model_paths(model: Path) -> list[Path]:
+def resolve_model_paths(model: Path, single_shard: bool = False) -> list[Path]:
     model = model.expanduser().resolve()
+    if single_shard:
+        return [model]
     reader = GGUFReader(str(model), "r")
     split_count = int(scalar(reader, "split.count", 1))
     if split_count == 1:
@@ -223,7 +225,7 @@ def copy_range(source: Any, output: Any, offset: int, size: int, label: str) -> 
 
 
 def extract(args: argparse.Namespace) -> int:
-    model_paths = resolve_model_paths(args.model)
+    model_paths = resolve_model_paths(args.model, single_shard=getattr(args, "single_shard", False))
     out_dir = args.out_dir.expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     if not args.force and any(out_dir.iterdir()):
@@ -293,7 +295,7 @@ def extract(args: argparse.Namespace) -> int:
 
 
 def verify(args: argparse.Namespace) -> int:
-    model_paths = resolve_model_paths(args.model)
+    model_paths = resolve_model_paths(args.model, single_shard=getattr(args, "single_shard", False))
     manifest_path = args.experts.expanduser().resolve()
     if manifest_path.is_dir():
         manifest_path = manifest_path / "manifest.json"
@@ -346,7 +348,7 @@ def verify(args: argparse.Namespace) -> int:
     return 0
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Extract expert-major GGUF experts for Omni MoE experiments.")
     commands = parser.add_subparsers(dest="command", required=True)
 
@@ -355,6 +357,8 @@ def main() -> int:
     extract_parser.add_argument("--out-dir", required=True, type=Path)
     extract_parser.add_argument("--layers")
     extract_parser.add_argument("--force", action="store_true")
+    extract_parser.add_argument("--single-shard", action="store_true",
+                                help="read only --model without requiring companion split shards")
     extract_parser.add_argument("--expert-order", type=Path,
                                 help="optional dpsk-pack-order-v1 JSON; orders[layer] is position -> logical")
     extract_parser.set_defaults(func=extract)
@@ -364,9 +368,11 @@ def main() -> int:
     verify_parser.add_argument("--experts", required=True, type=Path)
     verify_parser.add_argument("--layers")
     verify_parser.add_argument("--metadata-only", action="store_true")
+    verify_parser.add_argument("--single-shard", action="store_true",
+                               help="verify against --model only without requiring companion split shards")
     verify_parser.set_defaults(func=verify)
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     return args.func(args)
 
 
