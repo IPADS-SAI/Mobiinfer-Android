@@ -222,3 +222,11 @@ For **full-resident 1-split identity mode** (when `W == n_expert`, e.g., `MiniCP
 | `compact Q3_K experts require a checksum index` | `manifest.json` is missing `hexagon_conversion.expert_checksums`. Re-pack using the current `tools/moe/pack_hexagon.py --compact-q3k`. |
 | `routed expert tensors use unsupported Hexagon pack quant type(s)` | Model uses `IQ*` routed expert quantizations. Use a K-quant / scalar build (e.g., `Q2_K`, `Q3_K`, `Q4_K`, `Q4_0`, `GSQ-RCO-Q3_K`). |
 | `split.count > 1` error | Pass `--extra-ple-gguf <ngram.gguf>` for Qwen4/GSQ-RCO PLE shards, or merge shards first with `llama-gguf-split --merge`. |
+
+---
+
+## See Also
+
+- [`docs/gguf-imatrix-quantization-guide.md`](gguf-imatrix-quantization-guide.md) — Multi-domain MoE `imatrix` calibration and mobile-tuned layered quantization recipes (`Qwen4-35B-A3B`, `MiniCPM5-15B-A2.5B`).
+- [`docs/draft-quant-drift-alignment-guide.md`](draft-quant-drift-alignment-guide.md) — Aligning `DFlash2` / `DSpark` speculative drafts to quantized target GGUFs.
+- [`docs/residual-projection-extraction-guide.md`](residual-projection-extraction-guide.md) — Extracting zero-reload runtime residual projection adapters (`--residual-proj`).
