@@ -2144,12 +2144,16 @@ class MainActivity : AppCompatActivity() {
         }
         val selected = LlamaEngine.getSelectedModel(applicationContext)
         val budgetReload = LlamaEngine.consumeRuntimeReloadPending(applicationContext)
-        val contextStale = ServerFirstChatBridge.needsContextSizeReload(
+        val configStale = ServerFirstChatBridge.needsRuntimeConfigReload(
             isModelReady = isModelReady,
             loadedContextSize = engine.getLoadedContextSize(),
             desiredContextSize = LlamaEngine.getContextSize(applicationContext),
+            loadedElasticResize = engine.getLoadedElasticResize(),
+            desiredElasticResize = LlamaEngine.isElasticResizeEnabled(applicationContext),
+            loadedMemoryBudgetMb = engine.getLoadedMemoryBudgetMb(),
+            desiredMemoryBudgetMb = LlamaEngine.getEffectiveMemoryBudgetMb(applicationContext),
         )
-        if (isModelReady && loadedModelId == selected.id && !budgetReload && !contextStale) return true
+        if (isModelReady && loadedModelId == selected.id && !budgetReload && !configStale) return true
         pendingMediaUri = uri
         pendingMediaFromShare = fromShare
         if (!LlamaEngine.modelsExist(applicationContext, selected)) {
@@ -2372,15 +2376,19 @@ class MainActivity : AppCompatActivity() {
         // A changed memory budget is only consumed while loading the model, so
         // force one reload on the next request instead of reusing the old one.
         val budgetReload = LlamaEngine.consumeRuntimeReloadPending(applicationContext)
-        val contextStale = ServerFirstChatBridge.needsContextSizeReload(
+        val configStale = ServerFirstChatBridge.needsRuntimeConfigReload(
             isModelReady = isModelReady,
             loadedContextSize = engine.getLoadedContextSize(),
             desiredContextSize = LlamaEngine.getContextSize(applicationContext),
+            loadedElasticResize = engine.getLoadedElasticResize(),
+            desiredElasticResize = LlamaEngine.isElasticResizeEnabled(applicationContext),
+            loadedMemoryBudgetMb = engine.getLoadedMemoryBudgetMb(),
+            desiredMemoryBudgetMb = LlamaEngine.getEffectiveMemoryBudgetMb(applicationContext),
         )
         CriticalLog.log(
             "chat",
             "handleUserInput: isModelReady=$isModelReady loaded=$loadedModelId " +
-                "selected=${selected.id} budgetReload=$budgetReload contextStale=$contextStale " +
+                "selected=${selected.id} budgetReload=$budgetReload configStale=$configStale " +
                 "expectedTool=${lastSystemPromptHadImageTool}"
         )
         // isModelReady only says *a* model is loaded; it says nothing about
@@ -2392,7 +2400,7 @@ class MainActivity : AppCompatActivity() {
         val appliedTool = lastSystemPromptHadImageTool
         val promptStaleForTool = appliedTool != null &&
             appliedTool != LlamaEngine.isImageToolEnabled(applicationContext)
-        if (isModelReady && loadedModelId == selected.id && !budgetReload && !contextStale && !promptStaleForTool) {
+        if (isModelReady && loadedModelId == selected.id && !budgetReload && !configStale && !promptStaleForTool) {
             clearAttachedDocument()
             sendPrompt(userMsg, attachedDoc = effectiveDoc, promptOverride = promptOverride)
             return

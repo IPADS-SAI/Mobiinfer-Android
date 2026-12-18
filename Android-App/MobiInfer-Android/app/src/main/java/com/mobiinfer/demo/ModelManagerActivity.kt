@@ -1263,9 +1263,6 @@ class ModelManagerActivity : AppCompatActivity() {
         val slider = findViewById<Slider>(R.id.slider_memory_budget)
         val valueView = findViewById<TextView>(R.id.tv_memory_budget_value)
         val maxButton = findViewById<MaterialButton>(R.id.btn_memory_budget_max)
-        fun showValue(mb: Int) {
-            valueView.text = getString(R.string.memory_budget_value, mb / 1000f)
-        }
         val maxMb = LlamaEngine.getMaxMemoryBudgetMb(this)
         val budget = LlamaEngine.getMemoryBudgetMb(this)
         val spec = ModelPrefsStore.computeMemoryBudgetSliderSpec(maxMb, budget)
@@ -1273,27 +1270,52 @@ class ModelManagerActivity : AppCompatActivity() {
         slider.valueFrom = spec.valueFromGb
         slider.valueTo = spec.valueToGb
         slider.value = spec.valueGb
-        slider.isEnabled = spec.enabled
-        showValue(spec.displayBudgetMb)
         slider.addOnChangeListener { _, value, fromUser ->
-            if (!spec.enabled) return@addOnChangeListener
+            if (!spec.enabled || LlamaEngine.isElasticResizeEnabled(this)) return@addOnChangeListener
             val mb = ModelPrefsStore.alignMemoryBudgetMb(
                 (value * 10).roundToInt() * 100,
                 spec.maxBudgetMb
             )
-            showValue(mb)
+            valueView.text = getString(R.string.memory_budget_value, mb / 1000f)
             if (fromUser) LlamaEngine.setMemoryBudgetMb(this, mb)
         }
-        maxButton.isEnabled = spec.enabled
-        maxButton.visibility = if (spec.enabled) View.VISIBLE else View.GONE
         maxButton.setOnClickListener {
-            if (!spec.enabled) return@setOnClickListener
+            if (!spec.enabled || LlamaEngine.isElasticResizeEnabled(this)) return@setOnClickListener
             // Programmatic slider changes have fromUser=false.
             LlamaEngine.setMemoryBudgetMb(this, spec.maxBudgetMb)
             slider.value = spec.maxBudgetMb / 1000f
-            showValue(spec.maxBudgetMb)
+            valueView.text = getString(R.string.memory_budget_value, spec.maxBudgetMb / 1000f)
         }
+        refreshMemoryBudgetUi()
         updateMemoryBudgetVisibility()
+    }
+
+    private fun refreshMemoryBudgetUi() {
+        val slider = findViewById<Slider>(R.id.slider_memory_budget)
+        val valueView = findViewById<TextView>(R.id.tv_memory_budget_value)
+        val descView = findViewById<TextView>(R.id.tv_memory_budget_description)
+        val maxButton = findViewById<MaterialButton>(R.id.btn_memory_budget_max)
+        val elasticOn = LlamaEngine.isElasticResizeEnabled(this)
+        val spec = ModelPrefsStore.computeMemoryBudgetSliderSpec(
+            LlamaEngine.getMaxMemoryBudgetMb(this),
+            LlamaEngine.getMemoryBudgetMb(this)
+        )
+        if (elasticOn) {
+            slider.isEnabled = false
+            slider.alpha = 0.45f
+            maxButton.isEnabled = false
+            maxButton.visibility = View.GONE
+            valueView.setText(R.string.memory_budget_auto_elastic)
+            descView.setText(R.string.memory_budget_description_auto_elastic)
+        } else {
+            slider.isEnabled = spec.enabled
+            slider.alpha = 1.0f
+            slider.value = spec.valueGb
+            maxButton.isEnabled = spec.enabled
+            maxButton.visibility = if (spec.enabled) View.VISIBLE else View.GONE
+            valueView.text = getString(R.string.memory_budget_value, spec.displayBudgetMb / 1000f)
+            descView.setText(R.string.memory_budget_description)
+        }
     }
 
     private fun contextPresetButtons(): List<Pair<Int, MaterialButton>> = listOf(
@@ -1691,7 +1713,6 @@ class ModelManagerActivity : AppCompatActivity() {
         val selectedModel = LlamaEngine.getSelectedModel(this)
         val isMoe = isHexagonNpu &&
             selectedModel.expertsDirectory != null
-        val elasticOn = LlamaEngine.isElasticResizeEnabled(this)
         val showResidualAdapter = isHexagonNpu &&
             ResidualAdapterManager.isApplicableModel(selectedModel, LlamaEngine.getActiveBackend())
         findViewById<View>(R.id.card_residual_adapter).visibility =
@@ -1699,7 +1720,8 @@ class ModelManagerActivity : AppCompatActivity() {
         findViewById<View>(R.id.card_elastic_resize).visibility =
             if (isMoe) View.VISIBLE else View.GONE
         findViewById<View>(R.id.card_memory_budget).visibility =
-            if (isMoe && !elasticOn) View.VISIBLE else View.GONE
+            if (isMoe) View.VISIBLE else View.GONE
+        refreshMemoryBudgetUi()
         findViewById<View>(R.id.card_dma_pacing).visibility =
             if (isHexagonNpu) View.VISIBLE else View.GONE
         findViewById<View>(R.id.card_kv_snapshot).visibility =

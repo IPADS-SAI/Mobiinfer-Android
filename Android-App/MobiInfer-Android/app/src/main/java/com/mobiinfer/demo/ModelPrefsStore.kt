@@ -230,12 +230,31 @@ object ModelPrefsStore {
         return usableMb.coerceAtLeast(MIN_MEMORY_BUDGET_MB)
     }
 
+    /**
+     * Hardware-safe virtual ceiling used when Elastic Expert Resize is active.
+     * Reserves OS headroom via [computeMaxMemoryBudgetMb] while native chunk
+     * paging (`try_prealloc_one()` + [MemoryPressureController]) dynamically
+     * bounds physical RAM on demand with no manual cap.
+     */
+    fun computeAutoElasticBudgetMb(totalMemBytes: Long): Int =
+        alignMaxMemoryBudgetMb(computeMaxMemoryBudgetMb(totalMemBytes))
+
     fun getMaxMemoryBudgetMb(context: Context): Int {
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         val info = ActivityManager.MemoryInfo()
         am.getMemoryInfo(info)
         return computeMaxMemoryBudgetMb(info.totalMem)
     }
+
+    fun getEffectiveMemoryBudgetMb(context: Context): Int =
+        getEffectiveMemoryBudgetMb(prefs(context), getMaxMemoryBudgetMb(context))
+
+    internal fun getEffectiveMemoryBudgetMb(preferences: SharedPreferences, maxMb: Int): Int =
+        if (isElasticResizeEnabled(preferences)) {
+            alignMaxMemoryBudgetMb(maxMb)
+        } else {
+            getMemoryBudgetMb(preferences, maxMb)
+        }
 
     fun getMemoryBudgetMb(context: Context): Int =
         getMemoryBudgetMb(prefs(context), getMaxMemoryBudgetMb(context))
