@@ -567,10 +567,10 @@ data class ModelInfo(
                 draftFileName = "models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf",
                 draftSha256 = "ba43e1c6c960162b23119a2f2d05908bac73a9893eaf15af233469685d2a7fe3",
                 draftOptionalForInference = true,
-                totalBytes = 28_986_894_154L,
+                totalBytes = 28_986_894_129L,
                 expertsDirectory = "experts-htp-tiled",
                 expertsLayerCount = 40,
-                expertsManifestSha256 = "ba71866ed4485f05baf613c28deeebdbfa99649d577bcdb55c8662ccd7cafac3",
+                expertsManifestSha256 = "87f21ea81a30d8ddf9c0798882c480d25fcb5c6b9a85956e83ffb9faa2731be7",
                 imageMinTokens = 64,
                 imageMaxTokens = 1024,
                 defaultImageScaleFactor = 1.0f
