@@ -938,6 +938,22 @@ static void test_sampling_temperature_policy_and_runtime_override() {
     }
 }
 
+static void test_pf_probation_default_gating() {
+    // PF_PROBATION is default-enabled only when BOTH EXPERT_READY=1 and prefetch > 0.
+    CHECK(!mobiinfer::should_default_enable_pf_probation(false, 0),
+          "pf_probation off when ready=0, prefetch=0");
+    CHECK(!mobiinfer::should_default_enable_pf_probation(false, 16),
+          "pf_probation off when ready=0, prefetch=16");
+    CHECK(!mobiinfer::should_default_enable_pf_probation(true, 0),
+          "pf_probation off by default when ready=1, prefetch=0");
+    CHECK(!mobiinfer::should_default_enable_pf_probation(true, -1),
+          "pf_probation off by default when ready=1, prefetch<0");
+    CHECK(mobiinfer::should_default_enable_pf_probation(true, 8),
+          "pf_probation on by default when ready=1, prefetch=8");
+    CHECK(mobiinfer::should_default_enable_pf_probation(true, 16),
+          "pf_probation on by default when ready=1, prefetch=16");
+}
+
 int main() {
     test_set_and_restore_absent_env();
     test_overwrite_and_restore_existing_env();
@@ -953,6 +969,7 @@ int main() {
     test_single_point_android_env_helpers_and_isolation();
     test_local_api_status_auth_and_mobi_progress();
     test_sampling_temperature_policy_and_runtime_override();
+    test_pf_probation_default_gating();
 
     std::printf("test-android-env-guard: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

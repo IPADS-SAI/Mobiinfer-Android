@@ -722,7 +722,14 @@ void llama_moe_slot_runtime::impl::warm_from_prefill(layer_state & st, int layer
             llama_moe::slot_manager::result managed;
             auto warm_context = handoff_thread.context; warm_context.source = "prewarm"; warm_context.domain = "window";
             if (st.manager) {
-                managed = st.manager->acquire(expert, {graph_epoch, 0}, llama_moe::slot_manager::origin::prewarm, true);
+                // Once this layer's decode window has been warmed (Turn 2+ or
+                // subsequent prefill chunks), preserve hot decode residents by
+                // filling ONLY genuinely free backed cache slots (zero-evict),
+                // matching SHARED_PF_DEC_POOL's non-evicting cold-fill policy.
+                const bool preserve_warm = st.dec_warmed_once.load(std::memory_order_acquire);
+                managed = preserve_warm
+                    ? st.manager->acquire_free_no_evict(expert, {graph_epoch, 0}, llama_moe::slot_manager::origin::prewarm, true)
+                    : st.manager->acquire(expert, {graph_epoch, 0}, llama_moe::slot_manager::origin::prewarm, true);
                 if (!managed.request) continue;
                 dst_slot = managed.request.slot;
                 if (!managed.owner) { placed.push_back({layer, expert, dst_slot}); continue; }
@@ -840,7 +847,7 @@ void llama_moe_slot_runtime::impl::warm_from_prefill(layer_state & st, int layer
             }
         }
     }
-    if (!placed.empty()) {
+    if (!jobs.empty() || (!st.manager && !placed.empty())) {
         mark_stage2_table_dirty(st);
     }
     if (!st.dec_overlaps_prefill) {

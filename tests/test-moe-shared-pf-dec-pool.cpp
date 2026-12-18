@@ -1437,6 +1437,55 @@ static void test_cold_dec_fill_freq_ranking_and_ufs_coalesce() {
           "nullptr expert_priority preserves legacy arrival order");
 }
 
+static void test_warm_from_prefill_zero_evict_preserves_decode_residents() {
+    // Regression test for Turn-2+ warm_from_prefill() on SHARED_PF_DEC_POOL=0:
+    // Once a layer has been warmed (dec_warmed_once == true), warm_from_prefill()
+    // must use acquire_free_no_evict() so Turn-1 hot decode residents are NEVER
+    // evicted by subsequent prefill chunks, while still filling newly-backed empty slots.
+    using llama_moe::slot_manager;
+    std::mutex mtx;
+    constexpr int32_t E = 64, W = 16, C = 16;
+    slot_manager mgr(mtx, E, W, C, /*unified=*/true, /*pf_limit=*/0, /*pf_probation=*/false);
+
+    // Simulate chunk 1 initially unbacked (slots [8, 16) absent) during Turn 1.
+    mgr.set_slot_backed_range(8, 16, false);
+
+    // Turn 1 cold warm + decode populates slots [0, 8) with hot decode experts 0..7.
+    for (int32_t e = 0; e < 8; ++e) {
+        const auto r = mgr.acquire(e, {1, 0}, slot_manager::origin::demand, /*cache_only=*/true);
+        CHECK(r.owner && !r.victim, "cold decode install expert %d has no victim", e);
+        CHECK(mgr.complete(r.request), "complete decode expert %d", e);
+    }
+
+    // Turn 2 prefill sees new experts 20..35 while window is full (0 free backed slots):
+    // preserve_warm=true -> acquire_free_no_evict() must reject without evicting 0..7!
+    for (int32_t e = 20; e < 36; ++e) {
+        const auto r = mgr.acquire_free_no_evict(e, {2, 0}, slot_manager::origin::prewarm, /*cache_only=*/true);
+        CHECK(!r.request && !r.owner && !r.victim,
+              "warm layer prefill expert %d must not evict hot decode residents", e);
+    }
+    for (int32_t e = 0; e < 8; ++e) {
+        CHECK(mgr.resident_slot(e) >= 0, "hot decode expert %d preserved after warm prefill", e);
+    }
+
+    // If a growth chunk is backed (slots [8, 16) become available), acquire_free_no_evict()
+    // fills ONLY those 8 empty slots and still preserves all 8 hot decode experts!
+    mgr.set_slot_backed_range(8, 16, true);
+    int32_t filled = 0;
+    for (int32_t e = 20; e < 36; ++e) {
+        const auto r = mgr.acquire_free_no_evict(e, {3, 0}, slot_manager::origin::prewarm, /*cache_only=*/true);
+        if (r.owner) {
+            CHECK(!r.victim && r.request.slot >= 8, "new cold fill %d lands in free growth slot", e);
+            CHECK(mgr.complete(r.request), "complete growth fill %d", e);
+            ++filled;
+        }
+    }
+    CHECK(filled == 8, "warm prefill filled exactly 8 free growth slots (got %d)", filled);
+    for (int32_t e = 0; e < 8; ++e) {
+        CHECK(mgr.resident_slot(e) >= 0, "hot decode expert %d still resident after growth fill", e);
+    }
+}
+
 int main() {
     test_zero_evict_router_and_multi_chunk_pp3072();
     test_slot_manager_acquire_free_no_evict();
@@ -1457,6 +1506,7 @@ int main() {
     test_htp_shadow_ema_and_prev_chunk_merge();
     test_dec_ram_hit_pfcap_starvation_after_decode();
     test_cold_dec_fill_freq_ranking_and_ufs_coalesce();
+    test_warm_from_prefill_zero_evict_preserves_decode_residents();
     std::printf("test-moe-shared-pf-dec-pool: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

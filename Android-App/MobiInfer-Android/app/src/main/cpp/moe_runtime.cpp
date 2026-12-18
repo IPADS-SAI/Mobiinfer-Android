@@ -1963,8 +1963,12 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             !mobiinfer::android_env_is_set("LLAMA_MOE_BOOT_STEP_CHUNKS")) {
             env.set_int("LLAMA_MOE_BOOT_STEP_CHUNKS", cfg_boot_step_chunks);
         }
-        if (impl->ready && !mobiinfer::android_env_is_set("LLAMA_MOE_PF_PROBATION")) {
-            env.set("LLAMA_MOE_PF_PROBATION", "1");
+        if (!mobiinfer::android_env_is_set("LLAMA_MOE_PF_PROBATION")) {
+            if (mobiinfer::should_default_enable_pf_probation(impl->ready != 0, prefetch)) {
+                env.set("LLAMA_MOE_PF_PROBATION", "1");
+            } else {
+                env.unset("LLAMA_MOE_PF_PROBATION");
+            }
         }
         if (probe.kv_streaming) {
             // Keep MemAvailable comfortably above OEM low-memory watchers (e.g. ColorOS
