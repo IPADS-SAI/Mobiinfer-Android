@@ -122,7 +122,7 @@ class ModelInfoDualRepoTest {
         assertNull(mc5Q3k.mmprojFileName)
         assertTrue(mc5Q3k.isTextOnly)
         assertEquals("models/MiniCPM5-15B-A2.5B-DSpark-Q4_0.gguf", mc5Q3k.draftFileName)
-        assertEquals("523891b73f6c4bf4f740706044e6bd881c1c9c8c3e17e55ce022a0b340970a54", mc5Q3k.draftSha256)
+        assertEquals("d47cd770da04163df462b7df816a8104bd594ac6e896ef05c8755a7650a15b9d", mc5Q3k.draftSha256)
         assertTrue(mc5Q3k.draftOptionalForInference)
         assertEquals(7_072_318_825L, mc5Q3k.totalBytes)
         assertEquals("Q3_K", mc5Q3k.quant)

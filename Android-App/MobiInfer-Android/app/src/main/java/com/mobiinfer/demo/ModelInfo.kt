@@ -666,7 +666,7 @@ data class ModelInfo(
                 msRepo = "fengerhu1/MiniCPM5-15B-A2.5B-gguf-hexagon-q3k-compact",
                 bundleManifestFile = "SHA256SUMS",
                 draftFileName = "models/MiniCPM5-15B-A2.5B-DSpark-Q4_0.gguf",
-                draftSha256 = "523891b73f6c4bf4f740706044e6bd881c1c9c8c3e17e55ce022a0b340970a54",
+                draftSha256 = "d47cd770da04163df462b7df816a8104bd594ac6e896ef05c8755a7650a15b9d",
                 draftOptionalForInference = true,
                 totalBytes = 7_072_318_825L,
                 expertsDirectory = "experts-htp-tiled",
