@@ -2613,9 +2613,9 @@ struct ggml_hexagon_opbatch {
     }
 
     bool try_fuse_moe_router() {
-        if (n_ops < 4) return false;
-        uint32_t flags_buf[6];
-        const unsigned int start = n_ops > 6u ? (n_ops - 6u) : 0u;
+        if (n_ops < 3 || n_tens + 2u > n_tens_max) return false;
+        uint32_t flags_buf[8];
+        const unsigned int start = n_ops > 8u ? (n_ops - 8u) : 0u;
         const unsigned int count = n_ops - start;
         for (unsigned int i = 0; i < count; ++i) {
             flags_buf[i] = h_ops[start + i].flags;

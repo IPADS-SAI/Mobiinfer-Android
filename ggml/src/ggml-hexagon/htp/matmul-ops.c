@@ -9690,6 +9690,8 @@ static __attribute__((noinline)) uint32_t scan_expert_ids(
 
     if (ids_nb0 == 4) {
         switch (n_ids) {
+            case 16: return scan_expert_ids_n(ids, 16,    n_as, counts, matrix_rows, mapping_stride);
+            case 10: return scan_expert_ids_n(ids, 10,    n_as, counts, matrix_rows, mapping_stride);
             case 8:  return scan_expert_ids_n(ids, 8,     n_as, counts, matrix_rows, mapping_stride);
             case 4:  return scan_expert_ids_n(ids, 4,     n_as, counts, matrix_rows, mapping_stride);
             case 2:  return scan_expert_ids_n(ids, 2,     n_as, counts, matrix_rows, mapping_stride);

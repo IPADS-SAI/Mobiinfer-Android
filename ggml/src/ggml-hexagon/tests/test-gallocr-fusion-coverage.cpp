@@ -1781,6 +1781,419 @@ int main(int argc, char ** argv) {
         }
     }
 
+    // MiniCPM5 MoE router fusion contracts (SIGMOID + ADD(bias) + ARGSORT->VIEW + GET_ROWS + ROWNORM + SCALE)
+    std::printf("\nMiniCPM5 MoE router fusion contracts:\n");
+    {
+        auto check_mcpm5 = [&](bool cond, const char * msg) {
+            if (!cond) {
+                std::printf("  FAIL minicpm5-router: %s\n", msg);
+                failures++;
+            } else {
+                std::printf("  ok   minicpm5-router: %s\n", msg);
+            }
+        };
+
+        auto run_router_fuse = [](ggml_cgraph * gf, const ggml_hexagon_session & sess, std::vector<htp_opnode> & out_ops) {
+            out_ops.clear();
+            std::vector<uint32_t> out_flags;
+            ggml_gallocr_t galloc = ggml_gallocr_new(&g_mock_buft_htp);
+            GGML_ASSERT(ggml_gallocr_reserve(galloc, gf));
+            GGML_ASSERT(ggml_gallocr_alloc_graph(galloc, gf));
+            htp_fusion_tag_graph(gf);
+
+            auto try_router = [&]() {
+                if (out_ops.size() < 3) return;
+                const unsigned int start = out_ops.size() > 8u ? (unsigned int) (out_ops.size() - 8u) : 0u;
+                unsigned int sub_n = (unsigned int) out_ops.size() - start;
+                if (htp_fusion_try_fuse_moe_router(&sess, &out_ops[start], sub_n, &out_flags[start])) {
+                    out_ops.resize(start + sub_n);
+                    out_flags.resize(start + sub_n);
+                }
+            };
+
+            for (int i = 0; i < gf->n_nodes; ++i) {
+                ggml_tensor * n = gf->nodes[i];
+                if (ggml_is_empty(n) || ggml_op_is_empty(n->op)) {
+                    continue;
+                }
+                const htp_op_code opcode = htp_op_remap(n);
+                if (opcode == HTP_OP_INVALID) {
+                    continue;
+                }
+                htp_opnode op(opcode, n);
+                if (opcode != HTP_OP_CLAMP && opcode != HTP_OP_DIV) {
+                    if (!htp_kparams_solve(&sess, op)) {
+                        continue;
+                    }
+                }
+                if (!out_ops.empty() && htp_fusion_try_fuse(&sess, out_ops.back(), op)) {
+                    if (out_ops.back().opcode == HTP_OP_DIV) {
+                        try_router();
+                    }
+                    continue;
+                }
+                out_ops.push_back(std::move(op));
+                out_flags.push_back(0u);
+                if (out_ops.back().opcode == HTP_OP_DIV) {
+                    try_router();
+                }
+            }
+            ggml_gallocr_free(galloc);
+        };
+
+        ggml_hexagon_session sess;
+        sess.vtcm_size = 8u * 1024u * 1024u;
+        sess.n_hvx     = 8;
+        sess.n_hmx     = 1;
+
+        // 1. Positive: full MiniCPM5 prefill/verify chain (E=160, k=16, M=6 and M=512):
+        //    MUL_MAT(HMX) -> SIGMOID -> ADD(bias) -> ARGSORT->VIEW -> GET_ROWS -> SUM_ROWS+CLAMP+DIV -> SCALE
+        for (int64_t M : { int64_t(6), int64_t(512) }) {
+            ggml_init_params ip { 8u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            weight_arena wa;
+            ggml_tensor * w_inp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 160);
+            wa.assign_weight(w_inp, false);
+            ggml_tensor * cur   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, M); ggml_set_input(cur);
+            ggml_tensor * bias  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 160);
+            wa.assign_weight(bias, false);
+            ggml_tensor * logits = ggml_mul_mat(ctx, w_inp, cur);
+            ggml_tensor * probs  = ggml_sigmoid(ctx, logits);
+            ggml_tensor * sel_p  = ggml_add(ctx, probs, bias);
+            ggml_tensor * sel    = ggml_argsort_top_k(ctx, sel_p, 16);
+            ggml_tensor * w_raw  = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, 160, M), sel);
+            ggml_tensor * w_2d   = ggml_reshape_2d(ctx, w_raw, 16, M);
+            ggml_tensor * w_sum  = ggml_clamp(ctx, ggml_sum_rows(ctx, w_2d), 6.103515625e-5f, INFINITY);
+            ggml_tensor * w_norm = ggml_div(ctx, w_2d, w_sum);
+            ggml_tensor * w_out  = ggml_scale(ctx, ggml_reshape_3d(ctx, w_norm, 1, 16, M), 2.5f);
+            ggml_set_output(w_out);
+            ggml_build_forward_expand(gf, w_out);
+
+            std::vector<htp_opnode> ops;
+            run_router_fuse(gf, sess, ops);
+            const uint32_t exp_flags = HTP_ROUTER_FLAG_SIGMOID | HTP_ROUTER_FLAG_BIAS |
+                                       HTP_ROUTER_FLAG_NORM | HTP_ROUTER_FLAG_SCALE;
+            check_mcpm5(ops.size() == 2 &&
+                        ops[0].opcode == HTP_OP_MUL_MAT && ops[0].params[15] == HTP_MM_VARIANT_NONE &&
+                        ops[1].opcode == HTP_OP_TOP_K && ops[1].params[15] == HTP_SORT_VARIANT_MOE_ROUTER &&
+                        (uint32_t) ops[1].params[3] == exp_flags &&
+                        ops[1].inputs.size() == 2 && ops[1].outputs.size() == 2 &&
+                        ops[1].outputs[0] == sel && ops[1].outputs[1] == w_out,
+                        M == 6 ? "MiniCPM5 M=6 HMX router fuses to MUL_MAT + MOE_ROUTER[SIGMOID|BIAS|NORM|SCALE]"
+                               : "MiniCPM5 M=512 prefill router fuses to MUL_MAT + MOE_ROUTER[SIGMOID|BIAS|NORM|SCALE]");
+            ggml_free(ctx);
+        }
+
+        // 2. Positive: decode M=1 F32 gate_inp (HVX MUL_MAT[SIGMOID] + MOE_ROUTER[NO_SOFTMAX|BIAS|NORM|SCALE] -> 2 HTP ops),
+        //    M=1 pre-computed logits (CPU MUL_MAT -> 1 HTP op MOE_ROUTER[SIGMOID|BIAS|NORM|SCALE]),
+        //    AND Q8_0 tiled gate_inp (HVX MUL_MAT[SIGMOID] + MOE_ROUTER[NO_SOFTMAX|BIAS|NORM|SCALE] -> 2 HTP ops)
+        {
+            ggml_init_params ip { 8u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            weight_arena wa;
+            ggml_tensor * w_inp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 160);
+            wa.assign_weight(w_inp, false);
+            ggml_tensor * cur   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 1); ggml_set_input(cur);
+            ggml_tensor * bias  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 160);
+            wa.assign_weight(bias, false);
+            ggml_tensor * logits = ggml_mul_mat(ctx, w_inp, cur);
+            ggml_tensor * probs  = ggml_sigmoid(ctx, logits);
+            ggml_tensor * sel_p  = ggml_add(ctx, probs, bias);
+            ggml_tensor * sel    = ggml_argsort_top_k(ctx, sel_p, 16);
+            ggml_tensor * w_raw  = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, 160, 1), sel);
+            ggml_tensor * w_2d   = ggml_reshape_2d(ctx, w_raw, 16, 1);
+            ggml_tensor * w_sum  = ggml_clamp(ctx, ggml_sum_rows(ctx, w_2d), 6.103515625e-5f, INFINITY);
+            ggml_tensor * w_norm = ggml_div(ctx, w_2d, w_sum);
+            ggml_tensor * w_out  = ggml_scale(ctx, ggml_reshape_3d(ctx, w_norm, 1, 16, 1), 2.5f);
+            ggml_set_output(w_out);
+            ggml_build_forward_expand(gf, w_out);
+
+            std::vector<htp_opnode> ops;
+            run_router_fuse(gf, sess, ops);
+            const uint32_t exp_flags = HTP_ROUTER_FLAG_NO_SOFTMAX | HTP_ROUTER_FLAG_BIAS |
+                                       HTP_ROUTER_FLAG_NORM | HTP_ROUTER_FLAG_SCALE;
+            check_mcpm5(ops.size() == 2 &&
+                        ops[0].opcode == HTP_OP_MUL_MAT && ops[0].params[15] == HTP_MM_VARIANT_SIGMOID &&
+                        ops[1].opcode == HTP_OP_TOP_K && ops[1].params[15] == HTP_SORT_VARIANT_MOE_ROUTER &&
+                        (uint32_t) ops[1].params[3] == exp_flags &&
+                        ops[1].inputs.size() == 2 && ops[1].inputs[0] == probs && ops[1].inputs[1] == bias &&
+                        ops[1].outputs[0] == sel && ops[1].outputs[1] == w_out,
+                        "MiniCPM5 M=1 F32-gate_inp decode fuses to MUL_MAT[SIGMOID] + MOE_ROUTER[NO_SOFTMAX|BIAS|NORM|SCALE]");
+            ggml_free(ctx);
+        }
+        {
+            ggml_init_params ip { 8u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            weight_arena wa;
+            ggml_tensor * logits = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 160, 1); ggml_set_input(logits);
+            ggml_tensor * bias   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 160);
+            wa.assign_weight(bias, false);
+            ggml_tensor * probs  = ggml_sigmoid(ctx, logits);
+            ggml_tensor * sel_p  = ggml_add(ctx, probs, bias);
+            ggml_tensor * sel    = ggml_argsort_top_k(ctx, sel_p, 16);
+            ggml_tensor * w_raw  = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, 160, 1), sel);
+            ggml_tensor * w_2d   = ggml_reshape_2d(ctx, w_raw, 16, 1);
+            ggml_tensor * w_sum  = ggml_clamp(ctx, ggml_sum_rows(ctx, w_2d), 6.103515625e-5f, INFINITY);
+            ggml_tensor * w_norm = ggml_div(ctx, w_2d, w_sum);
+            ggml_tensor * w_out  = ggml_scale(ctx, ggml_reshape_3d(ctx, w_norm, 1, 16, 1), 2.5f);
+            ggml_set_output(w_out);
+            ggml_build_forward_expand(gf, w_out);
+
+            std::vector<htp_opnode> ops;
+            run_router_fuse(gf, sess, ops);
+            const uint32_t exp_flags = HTP_ROUTER_FLAG_SIGMOID | HTP_ROUTER_FLAG_BIAS |
+                                       HTP_ROUTER_FLAG_NORM | HTP_ROUTER_FLAG_SCALE;
+            check_mcpm5(ops.size() == 1 &&
+                        ops[0].opcode == HTP_OP_TOP_K && ops[0].params[15] == HTP_SORT_VARIANT_MOE_ROUTER &&
+                        (uint32_t) ops[0].params[3] == exp_flags &&
+                        ops[0].inputs.size() == 2 && ops[0].inputs[0] == logits && ops[0].inputs[1] == bias &&
+                        ops[0].outputs[0] == sel && ops[0].outputs[1] == w_out,
+                        "MiniCPM5 M=1 input-logits decode fuses to 1 MOE_ROUTER[SIGMOID|BIAS|NORM|SCALE]");
+            ggml_free(ctx);
+        }
+        {
+            ggml_init_params ip { 8u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            weight_arena wa;
+            ggml_tensor * w_inp = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 2048, 160);
+            wa.assign_weight(w_inp, true);
+            ggml_tensor * cur   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 1); ggml_set_input(cur);
+            ggml_tensor * bias  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 160);
+            wa.assign_weight(bias, false);
+            ggml_tensor * logits = ggml_mul_mat(ctx, w_inp, cur);
+            ggml_tensor * probs  = ggml_sigmoid(ctx, logits);
+            ggml_tensor * sel_p  = ggml_add(ctx, probs, bias);
+            ggml_tensor * sel    = ggml_argsort_top_k(ctx, sel_p, 16);
+            ggml_tensor * w_raw  = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, 160, 1), sel);
+            ggml_tensor * w_2d   = ggml_reshape_2d(ctx, w_raw, 16, 1);
+            ggml_tensor * w_sum  = ggml_clamp(ctx, ggml_sum_rows(ctx, w_2d), 6.103515625e-5f, INFINITY);
+            ggml_tensor * w_norm = ggml_div(ctx, w_2d, w_sum);
+            ggml_tensor * w_out  = ggml_scale(ctx, ggml_reshape_3d(ctx, w_norm, 1, 16, 1), 2.5f);
+            ggml_set_output(w_out);
+            ggml_build_forward_expand(gf, w_out);
+
+            std::vector<htp_opnode> ops;
+            run_router_fuse(gf, sess, ops);
+            const uint32_t exp_flags = HTP_ROUTER_FLAG_NO_SOFTMAX | HTP_ROUTER_FLAG_BIAS |
+                                       HTP_ROUTER_FLAG_NORM | HTP_ROUTER_FLAG_SCALE;
+            check_mcpm5(ops.size() == 2 &&
+                        ops[0].opcode == HTP_OP_MUL_MAT && ops[0].params[15] == HTP_MM_VARIANT_SIGMOID &&
+                        ops[1].opcode == HTP_OP_TOP_K && ops[1].params[15] == HTP_SORT_VARIANT_MOE_ROUTER &&
+                        (uint32_t) ops[1].params[3] == exp_flags &&
+                        ops[1].inputs.size() == 2 && ops[1].inputs[0] == probs && ops[1].inputs[1] == bias &&
+                        ops[1].outputs[0] == sel && ops[1].outputs[1] == w_out,
+                        "MiniCPM5 M=1 Q8_0 decode fuses to MUL_MAT[SIGMOID] + MOE_ROUTER[NO_SOFTMAX|BIAS|NORM|SCALE]");
+            ggml_free(ctx);
+        }
+
+        // 3. Negative: intervening VIEW between ADD and ARGSORT is REJECTED
+        {
+            ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_tensor * logits = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 160, 6); ggml_set_input(logits);
+            ggml_tensor * bias   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 160);    ggml_set_input(bias);
+            ggml_tensor * probs  = ggml_sigmoid(ctx, logits);
+            ggml_tensor * sel_p  = ggml_add(ctx, probs, bias);
+            ggml_tensor * sel_pv = ggml_view_2d(ctx, sel_p, 160, 6, sel_p->nb[1], 0);
+            ggml_tensor * sel    = ggml_argsort_top_k(ctx, sel_pv, 16);
+            ggml_tensor * w_raw  = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, 160, 6), sel);
+            ggml_tensor * w_2d   = ggml_reshape_2d(ctx, w_raw, 16, 6);
+            ggml_tensor * w_sum  = ggml_clamp(ctx, ggml_sum_rows(ctx, w_2d), 6.103515625e-5f, INFINITY);
+            ggml_tensor * w_norm = ggml_div(ctx, w_2d, w_sum);
+            ggml_set_output(w_norm);
+            ggml_build_forward_expand(gf, w_norm);
+
+            std::vector<htp_opnode> ops;
+            run_router_fuse(gf, sess, ops);
+            bool any_router = false;
+            for (const auto & o : ops) {
+                if (o.opcode == HTP_OP_TOP_K && o.params[15] == HTP_SORT_VARIANT_MOE_ROUTER) any_router = true;
+            }
+            check_mcpm5(!any_router && ops.size() >= 4,
+                        "MiniCPM5 intervening VIEW between ADD and ARGSORT is REJECTED");
+            ggml_free(ctx);
+        }
+
+        // 4. Negative: multi-use probs (3rd consumer) is REJECTED
+        {
+            ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_tensor * logits = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 160, 6); ggml_set_input(logits);
+            ggml_tensor * bias   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 160);    ggml_set_input(bias);
+            ggml_tensor * probs  = ggml_sigmoid(ctx, logits);
+            ggml_tensor * sel_p  = ggml_add(ctx, probs, bias);
+            ggml_tensor * sel    = ggml_argsort_top_k(ctx, sel_p, 16);
+            ggml_tensor * w_raw  = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, 160, 6), sel);
+            ggml_tensor * w_2d   = ggml_reshape_2d(ctx, w_raw, 16, 6);
+            ggml_tensor * w_sum  = ggml_clamp(ctx, ggml_sum_rows(ctx, w_2d), 6.103515625e-5f, INFINITY);
+            ggml_tensor * w_norm = ggml_div(ctx, w_2d, w_sum);
+            ggml_tensor * extra  = ggml_scale(ctx, probs, 1.5f);
+            ggml_set_output(w_norm);
+            ggml_set_output(extra);
+            ggml_build_forward_expand(gf, w_norm);
+            ggml_build_forward_expand(gf, extra);
+
+            std::vector<htp_opnode> ops;
+            run_router_fuse(gf, sess, ops);
+            bool any_router = false;
+            for (const auto & o : ops) {
+                if (o.opcode == HTP_OP_TOP_K && o.params[15] == HTP_SORT_VARIANT_MOE_ROUTER) any_router = true;
+            }
+            check_mcpm5(!any_router,
+                        "MiniCPM5 multi-use probs (3rd consumer) is REJECTED");
+            ggml_free(ctx);
+        }
+
+        // 5. Negative: wrong 2D bias shape is REJECTED
+        {
+            ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_tensor * logits = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 160, 6); ggml_set_input(logits);
+            ggml_tensor * bias2d = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 160, 6); ggml_set_input(bias2d);
+            ggml_tensor * probs  = ggml_sigmoid(ctx, logits);
+            ggml_tensor * sel_p  = ggml_add(ctx, probs, bias2d);
+            ggml_tensor * sel    = ggml_argsort_top_k(ctx, sel_p, 16);
+            ggml_tensor * w_raw  = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, 160, 6), sel);
+            ggml_tensor * w_2d   = ggml_reshape_2d(ctx, w_raw, 16, 6);
+            ggml_tensor * w_sum  = ggml_clamp(ctx, ggml_sum_rows(ctx, w_2d), 6.103515625e-5f, INFINITY);
+            ggml_tensor * w_norm = ggml_div(ctx, w_2d, w_sum);
+            ggml_set_output(w_norm);
+            ggml_build_forward_expand(gf, w_norm);
+
+            std::vector<htp_opnode> ops;
+            run_router_fuse(gf, sess, ops);
+            bool any_router = false;
+            for (const auto & o : ops) {
+                if (o.opcode == HTP_OP_TOP_K && o.params[15] == HTP_SORT_VARIANT_MOE_ROUTER) any_router = true;
+            }
+            check_mcpm5(!any_router,
+                        "MiniCPM5 2D bias shape is REJECTED");
+            ggml_free(ctx);
+        }
+
+        // 6. Negative: non-zero view_offs on ARGSORT view is REJECTED
+        {
+            ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_tensor * logits = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 160, 6); ggml_set_input(logits);
+            ggml_tensor * bias   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 160);    ggml_set_input(bias);
+            ggml_tensor * probs  = ggml_sigmoid(ctx, logits);
+            ggml_tensor * sel_p  = ggml_add(ctx, probs, bias);
+            ggml_tensor * as_out = ggml_argsort(ctx, sel_p, GGML_SORT_ORDER_DESC);
+            ggml_tensor * sel    = ggml_view_2d(ctx, as_out, 16, 6, as_out->nb[1], 16 * sizeof(int32_t));
+            ggml_tensor * w_raw  = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, 160, 6), sel);
+            ggml_tensor * w_2d   = ggml_reshape_2d(ctx, w_raw, 16, 6);
+            ggml_tensor * w_sum  = ggml_clamp(ctx, ggml_sum_rows(ctx, w_2d), 6.103515625e-5f, INFINITY);
+            ggml_tensor * w_norm = ggml_div(ctx, w_2d, w_sum);
+            ggml_set_output(w_norm);
+            ggml_build_forward_expand(gf, w_norm);
+
+            std::vector<htp_opnode> ops;
+            run_router_fuse(gf, sess, ops);
+            bool any_router = false;
+            for (const auto & o : ops) {
+                if (o.opcode == HTP_OP_TOP_K && o.params[15] == HTP_SORT_VARIANT_MOE_ROUTER) any_router = true;
+            }
+            check_mcpm5(!any_router,
+                        "MiniCPM5 non-zero view_offs on ARGSORT view is REJECTED");
+            ggml_free(ctx);
+        }
+
+        // 7. Negative: contiguous ARGSORT view with nb[1] == k * 4 (!= E * 4) is REJECTED
+        {
+            ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_tensor * logits = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 160, 6); ggml_set_input(logits);
+            ggml_tensor * bias   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 160);    ggml_set_input(bias);
+            ggml_tensor * probs  = ggml_sigmoid(ctx, logits);
+            ggml_tensor * sel_p  = ggml_add(ctx, probs, bias);
+            ggml_tensor * as_out = ggml_argsort(ctx, sel_p, GGML_SORT_ORDER_DESC);
+            ggml_tensor * sel    = ggml_view_2d(ctx, as_out, 16, 6, 16 * sizeof(int32_t), 0);
+            ggml_tensor * w_raw  = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, 160, 6), sel);
+            ggml_tensor * w_2d   = ggml_reshape_2d(ctx, w_raw, 16, 6);
+            ggml_tensor * w_sum  = ggml_clamp(ctx, ggml_sum_rows(ctx, w_2d), 6.103515625e-5f, INFINITY);
+            ggml_tensor * w_norm = ggml_div(ctx, w_2d, w_sum);
+            ggml_set_output(w_norm);
+            ggml_build_forward_expand(gf, w_norm);
+
+            std::vector<htp_opnode> ops;
+            run_router_fuse(gf, sess, ops);
+            bool any_router = false;
+            for (const auto & o : ops) {
+                if (o.opcode == HTP_OP_TOP_K && o.params[15] == HTP_SORT_VARIANT_MOE_ROUTER) any_router = true;
+            }
+            check_mcpm5(!any_router,
+                        "MiniCPM5 contiguous ARGSORT view (nb[1]=k*4 != E*4) is REJECTED");
+            ggml_free(ctx);
+        }
+
+        // 8. Negative: mismatched ARGSORT view stride nb[1] != E * 4 is REJECTED
+        {
+            ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_tensor * logits = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 160, 6); ggml_set_input(logits);
+            ggml_tensor * bias   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 160);    ggml_set_input(bias);
+            ggml_tensor * probs  = ggml_sigmoid(ctx, logits);
+            ggml_tensor * sel_p  = ggml_add(ctx, probs, bias);
+            ggml_tensor * as_out = ggml_argsort(ctx, sel_p, GGML_SORT_ORDER_DESC);
+            ggml_tensor * sel    = ggml_view_2d(ctx, as_out, 16, 6, 64 * sizeof(int32_t), 0);
+            ggml_tensor * w_raw  = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, 160, 6), sel);
+            ggml_tensor * w_2d   = ggml_reshape_2d(ctx, w_raw, 16, 6);
+            ggml_tensor * w_sum  = ggml_clamp(ctx, ggml_sum_rows(ctx, w_2d), 6.103515625e-5f, INFINITY);
+            ggml_tensor * w_norm = ggml_div(ctx, w_2d, w_sum);
+            ggml_set_output(w_norm);
+            ggml_build_forward_expand(gf, w_norm);
+
+            std::vector<htp_opnode> ops;
+            run_router_fuse(gf, sess, ops);
+            bool any_router = false;
+            for (const auto & o : ops) {
+                if (o.opcode == HTP_OP_TOP_K && o.params[15] == HTP_SORT_VARIANT_MOE_ROUTER) any_router = true;
+            }
+            check_mcpm5(!any_router,
+                        "MiniCPM5 mismatched ARGSORT view stride (nb[1]=64*4 != E*4) is REJECTED");
+            ggml_free(ctx);
+        }
+
+        // 9. Negative: in-place ggml_sigmoid_inplace (view_src != nullptr) is REJECTED
+        {
+            ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_tensor * logits = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 160, 6); ggml_set_input(logits);
+            ggml_tensor * bias   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 160);    ggml_set_input(bias);
+            ggml_tensor * probs  = ggml_sigmoid_inplace(ctx, logits);
+            ggml_tensor * sel_p  = ggml_add(ctx, probs, bias);
+            ggml_tensor * sel    = ggml_argsort_top_k(ctx, sel_p, 16);
+            ggml_tensor * w_raw  = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, 160, 6), sel);
+            ggml_tensor * w_2d   = ggml_reshape_2d(ctx, w_raw, 16, 6);
+            ggml_tensor * w_sum  = ggml_clamp(ctx, ggml_sum_rows(ctx, w_2d), 6.103515625e-5f, INFINITY);
+            ggml_tensor * w_norm = ggml_div(ctx, w_2d, w_sum);
+            ggml_set_output(w_norm);
+            ggml_build_forward_expand(gf, w_norm);
+
+            std::vector<htp_opnode> ops;
+            run_router_fuse(gf, sess, ops);
+            bool any_router = false;
+            for (const auto & o : ops) {
+                if (o.opcode == HTP_OP_TOP_K && o.params[15] == HTP_SORT_VARIANT_MOE_ROUTER) any_router = true;
+            }
+            check_mcpm5(!any_router,
+                        "MiniCPM5 in-place ggml_sigmoid_inplace (view_src != nullptr) is REJECTED");
+            ggml_free(ctx);
+        }
+    }
+
     if (failures > 0) {
         std::printf("\nFAILED (%d check(s))\n", failures);
         return 1;
