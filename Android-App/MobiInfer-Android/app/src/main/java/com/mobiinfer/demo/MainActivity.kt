@@ -127,6 +127,7 @@ class MainActivity : AppCompatActivity() {
             itemCount = adapterCount,
             lastItemHeight = lastItemHeight,
             recyclerHeight = recyclerChat.height,
+            paddingTop = recyclerChat.paddingTop,
             paddingBottom = recyclerChat.paddingBottom,
             canScrollDown = recyclerChat.canScrollVertically(1),
         )
@@ -1998,11 +1999,11 @@ class MainActivity : AppCompatActivity() {
             isQuietReload = false
             reloadStatusMessageId = null
             if (!reloaded) {
+                updateAiStatus(aiMsgId, null)
                 appendAiText(
                     aiMsgId,
                     getString(R.string.tool_image_done_no_reply)
                 )
-                updateAiStatus(aiMsgId, null)
                 return true
             }
         }
@@ -3190,9 +3191,9 @@ class MainActivity : AppCompatActivity() {
                             TruncationReason.NONE
                         }
                         withContext(Dispatchers.Main) {
-                            val shouldFollowBottom = autoFollowStreaming
                             val index = messages.indexOfFirst { it.id == aiMsgId }
                             if (index >= 0) {
+                                val shouldFollowBottom = autoFollowStreaming
                                 // Keep whatever the collector last rendered
                                 // (protocol already stripped); a cancelled or
                                 // failed stream must not paint the raw bytes.
@@ -3202,11 +3203,19 @@ class MainActivity : AppCompatActivity() {
                                     metrics = metrics,
                                     status = null
                                 )
+                                chatAdapter.setGeneratingDone(aiMsgId)
+                                chatAdapter.clearActiveAiMessage()
+                                enableInput(true)
+                                submitCompletedStreamList(shouldFollowBottom)
+                            } else {
+                                chatAdapter.setGeneratingDone(aiMsgId)
+                                if (generationJob?.isActive != true) {
+                                    chatAdapter.clearActiveAiMessage()
+                                }
+                                if (!isLoadingConversation && !isBusy()) {
+                                    enableInput(true)
+                                }
                             }
-                            chatAdapter.setGeneratingDone(aiMsgId)
-                            chatAdapter.clearActiveAiMessage()
-                            enableInput(true)
-                            submitCompletedStreamList(shouldFollowBottom)
                             when (truncationReason) {
                                 TruncationReason.CONTEXT_LIMIT -> {
                                     Toast.makeText(

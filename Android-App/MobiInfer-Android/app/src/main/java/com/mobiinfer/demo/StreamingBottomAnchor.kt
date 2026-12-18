@@ -29,6 +29,7 @@ internal class StreamingBottomAnchor(
     private var lastObservedItemCount: Int = -1
     private var lastObservedLastItemHeight: Int = -1
     private var lastObservedRecyclerHeight: Int = -1
+    private var lastObservedPaddingTop: Int = -1
     private var lastObservedPaddingBottom: Int = -1
 
     val isArmed: Boolean
@@ -85,6 +86,7 @@ internal class StreamingBottomAnchor(
         itemCount: Int,
         lastItemHeight: Int,
         recyclerHeight: Int,
+        paddingTop: Int,
         paddingBottom: Int,
         canScrollDown: Boolean,
     ): LayoutAction {
@@ -96,10 +98,12 @@ internal class StreamingBottomAnchor(
         val geometryChanged = itemCount != lastObservedItemCount ||
             lastItemHeight != lastObservedLastItemHeight ||
             recyclerHeight != lastObservedRecyclerHeight ||
+            paddingTop != lastObservedPaddingTop ||
             paddingBottom != lastObservedPaddingBottom
         lastObservedItemCount = itemCount
         lastObservedLastItemHeight = lastItemHeight
         lastObservedRecyclerHeight = recyclerHeight
+        lastObservedPaddingTop = paddingTop
         lastObservedPaddingBottom = paddingBottom
 
         if (!canScrollDown && !geometryChanged) {
@@ -147,6 +151,7 @@ internal class StreamingBottomAnchor(
         lastObservedItemCount = -1
         lastObservedLastItemHeight = -1
         lastObservedRecyclerHeight = -1
+        lastObservedPaddingTop = -1
         lastObservedPaddingBottom = -1
     }
 

@@ -72,6 +72,7 @@ class StreamingBottomAnchorTest {
                 itemCount = 6,
                 lastItemHeight = 600,
                 recyclerHeight = 2000,
+                paddingTop = 20,
                 paddingBottom = 140,
                 canScrollDown = false,
             )
@@ -86,6 +87,7 @@ class StreamingBottomAnchorTest {
                 itemCount = 6,
                 lastItemHeight = 600,
                 recyclerHeight = 2000,
+                paddingTop = 20,
                 paddingBottom = 140,
                 canScrollDown = false,
             )
@@ -100,6 +102,7 @@ class StreamingBottomAnchorTest {
                 itemCount = 6,
                 lastItemHeight = 1560,
                 recyclerHeight = 2000,
+                paddingTop = 20,
                 paddingBottom = 140,
                 canScrollDown = true,
             )
@@ -114,12 +117,13 @@ class StreamingBottomAnchorTest {
                 itemCount = 6,
                 lastItemHeight = 1560,
                 recyclerHeight = 2000,
+                paddingTop = 20,
                 paddingBottom = 140,
                 canScrollDown = false,
             )
         )
 
-        // Input bar padding settles after enableInput(true) -> re-pin once.
+        // Input bar paddingBottom settles after enableInput(true) -> re-pin once.
         assertEquals(
             StreamingBottomAnchor.LayoutAction.PIN_BOTTOM,
             anchor.onLayoutChanged(
@@ -128,8 +132,24 @@ class StreamingBottomAnchorTest {
                 itemCount = 6,
                 lastItemHeight = 1560,
                 recyclerHeight = 2000,
+                paddingTop = 20,
                 paddingBottom = 156,
                 canScrollDown = true,
+            )
+        )
+
+        // Top inset/paddingTop change (e.g. AppBar/status inset settle) -> re-pin once.
+        assertEquals(
+            StreamingBottomAnchor.LayoutAction.PIN_BOTTOM,
+            anchor.onLayoutChanged(
+                nowMs = 1096L,
+                autoFollow = true,
+                itemCount = 6,
+                lastItemHeight = 1560,
+                recyclerHeight = 2000,
+                paddingTop = 36,
+                paddingBottom = 156,
+                canScrollDown = false,
             )
         )
 
@@ -168,6 +188,7 @@ class StreamingBottomAnchorTest {
                 itemCount = 4,
                 lastItemHeight = 1400,
                 recyclerHeight = 2000,
+                paddingTop = 20,
                 paddingBottom = 140,
                 canScrollDown = true,
             )
@@ -185,6 +206,7 @@ class StreamingBottomAnchorTest {
                 itemCount = 4,
                 lastItemHeight = 1400,
                 recyclerHeight = 2000,
+                paddingTop = 20,
                 paddingBottom = 140,
                 canScrollDown = true,
             )
@@ -207,6 +229,7 @@ class StreamingBottomAnchorTest {
                 itemCount = 3,
                 lastItemHeight = 800,
                 recyclerHeight = 2000,
+                paddingTop = 20,
                 paddingBottom = 140,
                 canScrollDown = true,
             )
@@ -218,15 +241,15 @@ class StreamingBottomAnchorTest {
         assertTrue(anchor.onCommit(token2, nowMs = 2000L, autoFollow = true))
         assertEquals(
             StreamingBottomAnchor.LayoutAction.PIN_BOTTOM,
-            anchor.onLayoutChanged(2010L, true, 3, 800, 2000, 140, canScrollDown = true)
+            anchor.onLayoutChanged(2010L, true, 3, 800, 2000, 20, 140, canScrollDown = true)
         )
         assertEquals(
             StreamingBottomAnchor.LayoutAction.PIN_BOTTOM,
-            anchor.onLayoutChanged(2020L, true, 3, 800, 2000, 140, canScrollDown = true)
+            anchor.onLayoutChanged(2020L, true, 3, 800, 2000, 20, 140, canScrollDown = true)
         )
         assertEquals(
             StreamingBottomAnchor.LayoutAction.DISARM,
-            anchor.onLayoutChanged(2030L, true, 3, 800, 2000, 140, canScrollDown = true)
+            anchor.onLayoutChanged(2030L, true, 3, 800, 2000, 20, 140, canScrollDown = true)
         )
         assertFalse(anchor.isArmed)
 
@@ -244,7 +267,7 @@ class StreamingBottomAnchorTest {
         assertTrue(anchor.onCommit(token4, nowMs = 4000L, autoFollow = true))
         assertEquals(
             StreamingBottomAnchor.LayoutAction.DISARM,
-            anchor.onLayoutChanged(4010L, true, 0, 0, 2000, 140, canScrollDown = false)
+            anchor.onLayoutChanged(4010L, true, 0, 0, 2000, 20, 140, canScrollDown = false)
         )
         assertFalse(anchor.isArmed)
     }
