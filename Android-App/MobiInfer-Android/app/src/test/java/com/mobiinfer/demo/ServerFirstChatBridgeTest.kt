@@ -521,4 +521,67 @@ class ServerFirstChatBridgeTest {
         assertTrue(ServerFirstChatBridge.needsContextSizeReload(true, 4096, 1_048_576))
         assertTrue(ServerFirstChatBridge.needsContextSizeReload(true, 131_072, 16_384))
     }
+
+    @Test
+    fun needsRuntimeConfigReloadDetectsElasticAndBudgetDivergence() {
+        // Model not ready or unloaded metadata -> false.
+        assertFalse(
+            ServerFirstChatBridge.needsRuntimeConfigReload(
+                isModelReady = false,
+                loadedContextSize = 4096,
+                desiredContextSize = 8192,
+                loadedElasticResize = true,
+                desiredElasticResize = false,
+                loadedMemoryBudgetMb = 12400,
+                desiredMemoryBudgetMb = 8000,
+            )
+        )
+        assertFalse(
+            ServerFirstChatBridge.needsRuntimeConfigReload(
+                isModelReady = true,
+                loadedContextSize = null,
+                desiredContextSize = 4096,
+                loadedElasticResize = null,
+                desiredElasticResize = true,
+                loadedMemoryBudgetMb = null,
+                desiredMemoryBudgetMb = 12400,
+            )
+        )
+        // Exact match -> no reload.
+        assertFalse(
+            ServerFirstChatBridge.needsRuntimeConfigReload(
+                isModelReady = true,
+                loadedContextSize = 4096,
+                desiredContextSize = 4096,
+                loadedElasticResize = true,
+                desiredElasticResize = true,
+                loadedMemoryBudgetMb = 12400,
+                desiredMemoryBudgetMb = 12400,
+            )
+        )
+        // Toggling elastic resize triggers reload even if budget happened to match (e.g. 12 GB device).
+        assertTrue(
+            ServerFirstChatBridge.needsRuntimeConfigReload(
+                isModelReady = true,
+                loadedContextSize = 4096,
+                desiredContextSize = 4096,
+                loadedElasticResize = true,
+                desiredElasticResize = false,
+                loadedMemoryBudgetMb = 8900,
+                desiredMemoryBudgetMb = 8900,
+            )
+        )
+        // Changing static memory budget triggers reload.
+        assertTrue(
+            ServerFirstChatBridge.needsRuntimeConfigReload(
+                isModelReady = true,
+                loadedContextSize = 4096,
+                desiredContextSize = 4096,
+                loadedElasticResize = false,
+                desiredElasticResize = false,
+                loadedMemoryBudgetMb = 10200,
+                desiredMemoryBudgetMb = 6000,
+            )
+        )
+    }
 }

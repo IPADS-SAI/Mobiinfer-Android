@@ -357,6 +357,29 @@ internal class ServerFirstChatBridge {
                 loadedContextSize != desiredContextSize
 
         /**
+         * Belt-and-suspenders check ensuring any change in load-time runtime settings
+         * (context length, elastic expert resize mode, or effective memory budget)
+         * triggers a clean model reload even if `KEY_RUNTIME_RELOAD` was already consumed.
+         */
+        fun needsRuntimeConfigReload(
+            isModelReady: Boolean,
+            loadedContextSize: Int?,
+            desiredContextSize: Int,
+            loadedElasticResize: Boolean?,
+            desiredElasticResize: Boolean,
+            loadedMemoryBudgetMb: Int?,
+            desiredMemoryBudgetMb: Int,
+        ): Boolean {
+            if (!isModelReady) return false
+            if (needsContextSizeReload(true, loadedContextSize, desiredContextSize)) return true
+            if (loadedElasticResize != null && loadedElasticResize != desiredElasticResize) return true
+            if (loadedMemoryBudgetMb != null && loadedMemoryBudgetMb > 0 &&
+                loadedMemoryBudgetMb != desiredMemoryBudgetMb
+            ) return true
+            return false
+        }
+
+        /**
          * Distinguishes true context-window exhaustion from hitting the per-turn
          * `max_tokens` output cap when the server returns `finish_reason = "length"`.
          */

@@ -101,7 +101,7 @@ object BenchmarkRunner {
             .ifBlank { LlamaEngine.getActiveBackend().name }
         val deviceLabel = "${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE} / SDK ${Build.VERSION.SDK_INT})"
         val memoryBudgetMb = if (modelInfo.expertsDirectory != null) {
-            LlamaEngine.getMemoryBudgetMb(appCtx)
+            LlamaEngine.getEffectiveMemoryBudgetMb(appCtx)
         } else {
             null
         }

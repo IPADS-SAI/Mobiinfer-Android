@@ -246,6 +246,7 @@ class LlamaEngine private constructor(
         // Preferences delegating facade (backed by ModelPrefsStore).
         fun getMaxMemoryBudgetMb(context: Context): Int = ModelPrefsStore.getMaxMemoryBudgetMb(context)
         fun getMemoryBudgetMb(context: Context): Int = ModelPrefsStore.getMemoryBudgetMb(context)
+        fun getEffectiveMemoryBudgetMb(context: Context): Int = ModelPrefsStore.getEffectiveMemoryBudgetMb(context)
         fun setMemoryBudgetMb(context: Context, value: Int) = ModelPrefsStore.setMemoryBudgetMb(context, value)
 
         fun getMaxContextSize(context: Context): Int = ModelPrefsStore.getMaxContextSize(context, getActiveBackend())
@@ -1586,6 +1587,8 @@ class LlamaEngine private constructor(
     @Volatile
     private var loadedElasticResize = false
     @Volatile
+    private var loadedMemoryBudgetMb = 0
+    @Volatile
     private var loadedKvPaged = false
     @Volatile
     private var loadedContextSize = 0
@@ -2091,12 +2094,14 @@ class LlamaEngine private constructor(
                     }
                 }
                 val elasticEnabled = isElasticResizeEnabled(context)
+                val effectiveBudgetMb = getEffectiveMemoryBudgetMb(context)
                 val requestedContextSize = getContextSize(context)
                 RuntimeLogBuffer.log(
                     "model",
-                    "Loading ${modelInfo.id} (ctx=$requestedContextSize, budget=${getMemoryBudgetMb(context)}MB, elastic=$elasticEnabled)"
+                    "Loading ${modelInfo.id} (ctx=$requestedContextSize, budget=${effectiveBudgetMb}MB, elastic=$elasticEnabled)"
                 )
                 loadedElasticResize = elasticEnabled
+                loadedMemoryBudgetMb = effectiveBudgetMb
                 loadedContextSize = requestedContextSize
                 loadedKvPaged = requestedContextSize > DEFAULT_CONTEXT_SIZE
                 setImageTokenLimitsNative(modelInfo.imageMinTokens, modelInfo.imageMaxTokens)
@@ -2105,7 +2110,7 @@ class LlamaEngine private constructor(
                 setSamplingTemperatureNative(getSamplingTemperature(context))
                 syncResidualProjectionForModelLocked(modelInfo)
                 withNativeTimeout("load model", LOAD_TIMEOUT_SECONDS) {
-                    load(pathToModel, expertsPath, getMemoryBudgetMb(context), requestedContextSize)
+                    load(pathToModel, expertsPath, effectiveBudgetMb, requestedContextSize)
                 }.let {
                     if (it != 0) throw modelLoadFailure("Failed to load model (code: $it)${nativeErrorSuffix()}")
                 }
@@ -2211,6 +2216,7 @@ class LlamaEngine private constructor(
                 loadedBackend = null
                 loadedBackendDescription = ""
                 loadedContextSize = 0
+                loadedMemoryBudgetMb = 0
                 loadedKvPaged = false
                 _mmprojLoaded = false
                 _state.value = LlamaState.Error(e)
@@ -2762,6 +2768,7 @@ class LlamaEngine private constructor(
     private fun detachPressureOwner() {
         pressureController.detach()
         loadedElasticResize = false
+        loadedMemoryBudgetMb = 0
         loadedKvPaged = false
         loadedContextSize = 0
     }
@@ -3144,6 +3151,8 @@ class LlamaEngine private constructor(
         get() = loadedContextSize
 
     fun getLoadedContextSize(): Int? = loadedContextSize.takeIf { it > 0 }
+    fun getLoadedElasticResize(): Boolean? = if (loadedMemoryBudgetMb > 0) loadedElasticResize else null
+    fun getLoadedMemoryBudgetMb(): Int? = loadedMemoryBudgetMb.takeIf { it > 0 }
 
     /** Signals MainActivity to re-apply system prompt and restore chat history on return. */
     fun markSettingsChatSetupPending() {
@@ -3159,12 +3168,16 @@ class LlamaEngine private constructor(
     suspend fun prepareLocalApiModel(model: ModelInfo) = withContext(llamaDispatcher) {
         check(getSelectedModel(context).id == model.id)
         val reloadPending = consumeRuntimeReloadPending(context)
-        val contextStale = ServerFirstChatBridge.needsContextSizeReload(
+        val configStale = ServerFirstChatBridge.needsRuntimeConfigReload(
             isModelReady = isReady,
             loadedContextSize = getLoadedContextSize(),
             desiredContextSize = getContextSize(context),
+            loadedElasticResize = getLoadedElasticResize(),
+            desiredElasticResize = isElasticResizeEnabled(context),
+            loadedMemoryBudgetMb = getLoadedMemoryBudgetMb(),
+            desiredMemoryBudgetMb = getEffectiveMemoryBudgetMb(context),
         )
-        if (isReady && loadedModelId == model.id && !reloadPending && !contextStale) return@withContext
+        if (isReady && loadedModelId == model.id && !reloadPending && !configStale) return@withContext
         if (isReady || _state.value is LlamaState.Error) unloadModelInner()
         val mmproj = resolveEffectiveMmprojPath(context, model)
         loadModel(modelPath(context), mmproj, fromApiSettings = true)
@@ -3564,6 +3577,7 @@ class LlamaEngine private constructor(
                     try {
                         pressureController.shutdown()
                         loadedElasticResize = false
+                        loadedMemoryBudgetMb = 0
                         loadedKvPaged = false
                         loadedContextSize = 0
                         _readyForSystemPrompt = false

@@ -342,6 +342,42 @@ class ModelPrefsStoreTest {
     }
 
     @Test
+    fun effectiveMemoryBudgetUsesAutoElasticCeilingWhenEnabledAndPreservesManualCap() {
+        // Auto-elastic ceiling matches computeMaxMemoryBudgetMb across RAM tiers.
+        val gib = 1024L * 1024L * 1024L
+        assertEquals(3800, ModelPrefsStore.computeAutoElasticBudgetMb(6L * gib))
+        assertEquals(4900, ModelPrefsStore.computeAutoElasticBudgetMb(8_000_000_000L))
+        assertEquals(8900, ModelPrefsStore.computeAutoElasticBudgetMb(12_000_000_000L))
+        assertEquals(12400, ModelPrefsStore.computeAutoElasticBudgetMb(15_600_000_000L))
+        assertEquals(18800, ModelPrefsStore.computeAutoElasticBudgetMb(23_600_000_000L))
+
+        val prefs = FakeSharedPreferences()
+        // Default elastic=true: ignores DEFAULT_MEMORY_BUDGET_MB (10200) and uses full device ceiling (12400).
+        assertTrue(ModelPrefsStore.isElasticResizeEnabled(prefs))
+        assertEquals(12400, ModelPrefsStore.getEffectiveMemoryBudgetMb(prefs, maxMb = 12400))
+        // Does not silently persist or mutate KEY_MEMORY_BUDGET_MB while elastic is enabled.
+        assertFalse(prefs.contains(ModelPrefsStore.KEY_MEMORY_BUDGET_MB))
+
+        // Even with a lower stored manual cap (e.g. 6000 MB), elastic=true still unlocks the full ceiling.
+        ModelPrefsStore.setMemoryBudgetMb(prefs, maxMb = 12400, value = 6000)
+        assertTrue(ModelPrefsStore.consumeRuntimeReloadPending(prefs))
+        assertEquals(12400, ModelPrefsStore.getEffectiveMemoryBudgetMb(prefs, maxMb = 12400))
+        assertEquals(12400, ModelPrefsStore.getEffectiveMemoryBudgetMb(prefs, maxMb = 12450))
+
+        // Toggling elastic OFF marks reload pending and immediately falls back to the preserved manual cap.
+        ModelPrefsStore.setElasticResizeEnabled(prefs, false)
+        assertTrue(ModelPrefsStore.consumeRuntimeReloadPending(prefs))
+        assertEquals(6000, ModelPrefsStore.getEffectiveMemoryBudgetMb(prefs, maxMb = 12400))
+        assertEquals(6000, ModelPrefsStore.getMemoryBudgetMb(prefs, maxMb = 12400))
+
+        // Toggling elastic back ON marks reload pending again without clobbering the saved manual cap.
+        ModelPrefsStore.setElasticResizeEnabled(prefs, true)
+        assertTrue(ModelPrefsStore.consumeRuntimeReloadPending(prefs))
+        assertEquals(12400, ModelPrefsStore.getEffectiveMemoryBudgetMb(prefs, maxMb = 12400))
+        assertEquals(6000, ModelPrefsStore.getMemoryBudgetMb(prefs, maxMb = 12400))
+    }
+
+    @Test
     fun imageGenPrefsClampAndPersistTimingAndModelOverrides() {
         val prefs = FakeSharedPreferences()
         ModelPrefsStore.setImageGenWidth(prefs, 4096)

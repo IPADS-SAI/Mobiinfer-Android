@@ -278,6 +278,8 @@
     <string name="tts_acoustic_missing">Acoustic GGUF file missing, please download</string>
     <string name="memory_budget_title">Runtime memory budget</string>
     <string name="memory_budget_description">Shared by Hexagon MoE models (Qwen4, MiniCPM-V 4.7, Qwen3.5, Sage, etc.); applies on the next model load. Supports down to 3.8 GB (lossless low-RAM slimming engages automatically at or below 7.5 GB) and defaults to 10.2 GB (capped at the device ceiling); a lower budget reduces the expert cache. Low-VMEM devices use a fixed compact cache. 1 GB = 1 billion bytes; the ceiling is based on device RAM after reserving space for Android. This is not an OS-enforced process memory limit.</string>
+    <string name="memory_budget_description_auto_elastic">Elastic resize is active: automatically scales with real-time free RAM with no manual cap. Turn off elastic resize to lock a static cap.</string>
+    <string name="memory_budget_auto_elastic">Auto (Elastic)</string>
     <string name="memory_budget_value">%1$.1f GB</string>
     <string name="memory_budget_use_max">Use device maximum</string>
     <string name="elastic_resize_title">Elastic expert cache resize</string>
