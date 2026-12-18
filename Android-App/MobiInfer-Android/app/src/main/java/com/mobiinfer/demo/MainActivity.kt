@@ -144,6 +144,8 @@ class MainActivity : AppCompatActivity() {
     private val messages = mutableListOf<ChatMessage>()
     private var createdWithLocale: String? = null
     private var isLocaleRestart = false
+    private var engineStateObserverJob: Job? = null
+    private var localApiCapsuleObserverJob: Job? = null
     private var isActivityResumed = false
     private var isTopResumed = true
     private var navigatingInternalActivity = false
@@ -252,6 +254,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        activeInstanceCount++
         createdWithLocale = LocaleManager.currentLanguage(this).tag
 
         // Roll an outdated stored selection forward to the shipped default
@@ -1040,15 +1043,35 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun ensureLiveEngineInstance(): Boolean {
+        val currentState = if (::engine.isInitialized) engine.state.value else null
+        if (!MainActivityLifecycleGuard.needsEngineReacquisition(::engine.isInitialized, currentState)) {
+            return false
+        }
+        CriticalLog.log(
+            "chat",
+            "Re-acquiring LlamaEngine (initialized=${::engine.isInitialized}, state=${currentState?.javaClass?.simpleName})"
+        )
+        isModelReady = false
+        loadedModelId = null
+        lastSystemPromptHadImageTool = null
+        engine = LlamaEngine.getInstance(applicationContext)
+        updateDmaPaceMode(resumed = isActivityResumed)
+        observeEngineState()
+        return true
+    }
+
     private fun observeEngineState() {
-        lifecycleScope.launch {
+        localApiCapsuleObserverJob?.cancel()
+        localApiCapsuleObserverJob = lifecycleScope.launch {
             engine.localApiRunningInfoFlow.collect { info ->
                 if (::localApiStatusCapsule.isInitialized) {
                     localApiStatusCapsule.render(info)
                 }
             }
         }
-        lifecycleScope.launch {
+        engineStateObserverJob?.cancel()
+        engineStateObserverJob = lifecycleScope.launch {
             engine.state.collect { state ->
                 val activeInference = state is LlamaState.LoadingModel ||
                     state is LlamaState.ProcessingSystemPrompt ||
@@ -1059,6 +1082,9 @@ class MainActivity : AppCompatActivity() {
                 when (state) {
                     is LlamaState.Uninitialized,
                     is LlamaState.Initializing -> {
+                        isModelReady = false
+                        loadedModelId = null
+                        lastSystemPromptHadImageTool = null
                         enableInput(false)
                     }
                     is LlamaState.Initialized -> {
@@ -2143,6 +2169,7 @@ class MainActivity : AppCompatActivity() {
             return false
         }
         val selected = LlamaEngine.getSelectedModel(applicationContext)
+        val reacquired = ensureLiveEngineInstance()
         val budgetReload = LlamaEngine.consumeRuntimeReloadPending(applicationContext)
         val configStale = ServerFirstChatBridge.needsRuntimeConfigReload(
             isModelReady = isModelReady,
@@ -2153,7 +2180,13 @@ class MainActivity : AppCompatActivity() {
             loadedMemoryBudgetMb = engine.getLoadedMemoryBudgetMb(),
             desiredMemoryBudgetMb = LlamaEngine.getEffectiveMemoryBudgetMb(applicationContext),
         )
-        if (isModelReady && loadedModelId == selected.id && !budgetReload && !configStale) return true
+        val liveEngineReady = MainActivityLifecycleGuard.isLiveEngineReadyForSend(
+            activityModelReady = isModelReady,
+            engineInitialized = ::engine.isInitialized,
+            engineIsReady = ::engine.isInitialized && engine.isReady,
+            engineState = if (::engine.isInitialized) engine.state.value else null,
+        )
+        if (liveEngineReady && !reacquired && loadedModelId == selected.id && !budgetReload && !configStale) return true
         pendingMediaUri = uri
         pendingMediaFromShare = fromShare
         if (!LlamaEngine.modelsExist(applicationContext, selected)) {
@@ -2375,6 +2408,7 @@ class MainActivity : AppCompatActivity() {
 
         // A changed memory budget is only consumed while loading the model, so
         // force one reload on the next request instead of reusing the old one.
+        val reacquired = ensureLiveEngineInstance()
         val budgetReload = LlamaEngine.consumeRuntimeReloadPending(applicationContext)
         val configStale = ServerFirstChatBridge.needsRuntimeConfigReload(
             isModelReady = isModelReady,
@@ -2385,11 +2419,17 @@ class MainActivity : AppCompatActivity() {
             loadedMemoryBudgetMb = engine.getLoadedMemoryBudgetMb(),
             desiredMemoryBudgetMb = LlamaEngine.getEffectiveMemoryBudgetMb(applicationContext),
         )
+        val liveEngineReady = MainActivityLifecycleGuard.isLiveEngineReadyForSend(
+            activityModelReady = isModelReady,
+            engineInitialized = ::engine.isInitialized,
+            engineIsReady = ::engine.isInitialized && engine.isReady,
+            engineState = if (::engine.isInitialized) engine.state.value else null,
+        )
         CriticalLog.log(
             "chat",
-            "handleUserInput: isModelReady=$isModelReady loaded=$loadedModelId " +
-                "selected=${selected.id} budgetReload=$budgetReload configStale=$configStale " +
-                "expectedTool=${lastSystemPromptHadImageTool}"
+            "handleUserInput: isModelReady=$isModelReady liveReady=$liveEngineReady reacquired=$reacquired " +
+                "loaded=$loadedModelId selected=${selected.id} budgetReload=$budgetReload " +
+                "configStale=$configStale expectedTool=${lastSystemPromptHadImageTool}"
         )
         // isModelReady only says *a* model is loaded; it says nothing about
         // whether the prompt currently inside it carries the image tool. Every
@@ -2400,7 +2440,7 @@ class MainActivity : AppCompatActivity() {
         val appliedTool = lastSystemPromptHadImageTool
         val promptStaleForTool = appliedTool != null &&
             appliedTool != LlamaEngine.isImageToolEnabled(applicationContext)
-        if (isModelReady && loadedModelId == selected.id && !budgetReload && !configStale && !promptStaleForTool) {
+        if (liveEngineReady && !reacquired && loadedModelId == selected.id && !budgetReload && !configStale && !promptStaleForTool) {
             clearAttachedDocument()
             sendPrompt(userMsg, attachedDoc = effectiveDoc, promptOverride = promptOverride)
             return
@@ -2932,7 +2972,7 @@ class MainActivity : AppCompatActivity() {
         val pendingRefresh = contextRefreshJob
         generationJob = lifecycleScope.launch(Dispatchers.Default) {
             pendingRefresh?.join()
-            if (resetStatsForTextOnlyTurn && isFirstUserTurn) {
+            if (resetStatsForTextOnlyTurn && isFirstUserTurn && engine.isReady) {
                 val expected = expectedChatSystemPrompt()
                 if (engine.appliedSystemPrompt != expected) {
                     try {
@@ -2944,6 +2984,19 @@ class MainActivity : AppCompatActivity() {
                         Log.w(TAG, "Failed to refresh stale system prompt before send", e)
                     }
                 }
+            }
+            if (!engine.isReady || engine.state.value is LlamaState.Uninitialized) {
+                Log.w(TAG, "Aborting sendPrompt: engine is no longer ready (${engine.state.value.javaClass.simpleName})")
+                withContext(Dispatchers.Main) {
+                    chatAdapter.clearActiveAiMessage()
+                    removeMessage(aiMsgId)
+                    ensureLiveEngineInstance()
+                    isModelReady = false
+                    loadedModelId = null
+                    lastSystemPromptHadImageTool = null
+                    enableInput(true)
+                }
+                return@launch
             }
             val inferenceStartNs = System.nanoTime()
             if (resetStatsForTextOnlyTurn) engine.resetPerformanceStats()
@@ -3360,7 +3413,15 @@ class MainActivity : AppCompatActivity() {
         } else {
             imageStackCoordinator.releaseImageEngine()
         }
-        if (isFinishing && !isLocaleRestart && ::engine.isInitialized) {
+        val remaining = (activeInstanceCount - 1).coerceAtLeast(0)
+        activeInstanceCount = remaining
+        if (MainActivityLifecycleGuard.shouldDestroySharedEngineOnMainDestroy(
+                activeInstancesAfterDecrement = remaining,
+                isFinishing = isFinishing,
+                isChangingConfigurations = isChangingConfigurations,
+                isLocaleRestart = isLocaleRestart,
+            ) && ::engine.isInitialized
+        ) {
             engine.destroy()
         }
         super.onDestroy()
@@ -3368,6 +3429,7 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private val TAG = MainActivity::class.java.simpleName
+        private var activeInstanceCount = 0
         private const val STREAM_PERSIST_INTERVAL_MS = 1000L
         private const val STATE_CURRENT_CONVERSATION = "state_current_conversation"
         private const val KEY_IMAGE_PROMPTS = "recent_image_prompts"
