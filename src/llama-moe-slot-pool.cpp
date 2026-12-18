@@ -139,8 +139,8 @@ void validate_paging_mode(const paging_mode_constraints & c, const llama_moe_env
     if (const char * bad_slab = env.first_incompatible_slab_env()) {
         reject_chunk_paging(std::string("incompatible with ") + bad_slab);
     }
-    if (c.arch != LLM_ARCH_QWEN35MOE && c.arch != LLM_ARCH_QWEN4EXP) {
-        reject_chunk_paging("requires the qwen35moe/qwen4exp decode layout (3 split families)");
+    if (const char * arch_err = llama_moe::moe_chunk_paging_arch_rejection(c.arch)) {
+        reject_chunk_paging(arch_err);
     }
 }
 

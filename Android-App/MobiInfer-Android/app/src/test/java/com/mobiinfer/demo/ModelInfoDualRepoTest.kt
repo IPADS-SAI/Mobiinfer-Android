@@ -130,7 +130,9 @@ class ModelInfoDualRepoTest {
         assertEquals(27, mc5Q3k.expertsLayerCount)
         assertEquals("eb5663e3e414b495edfbe570f3fff7969f4da447d4ec62403a85a8e40e22e839", mc5Q3k.expertsManifestSha256)
         assertFalse(mc5Q3k.isHybridGdn)
-        assertFalse(mc5Q3k.supportsUltraLongContext)
+        assertTrue(mc5Q3k.supportsUltraLongContext)
+        assertEquals(131072, mc5Q3k.maxContextSize)
+        assertFalse(ModelPrefsStore.supportsStreamingMillionContext(mc5Q3k))
         assertTrue(mc5Q3k.supportsThinking)
 
         val mc5Q40 = requireNotNull(ModelInfo.findModelFor("minicpm5-15b-a2.5b-q40", RuntimeBackend.NPU_HEXAGON))
@@ -150,7 +152,9 @@ class ModelInfoDualRepoTest {
         assertEquals(27, mc5Q40.expertsLayerCount)
         assertEquals("5073aaf8998ee7a9a44c11df236ce092807ae04ebee9e5f7b5b6261d7e213176", mc5Q40.expertsManifestSha256)
         assertFalse(mc5Q40.isHybridGdn)
-        assertFalse(mc5Q40.supportsUltraLongContext)
+        assertTrue(mc5Q40.supportsUltraLongContext)
+        assertEquals(131072, mc5Q40.maxContextSize)
+        assertFalse(ModelPrefsStore.supportsStreamingMillionContext(mc5Q40))
         assertTrue(mc5Q40.supportsThinking)
 
         // Retired Q4_K tier (replaced by Q4_0) returns null so upgrading users fall back to default.

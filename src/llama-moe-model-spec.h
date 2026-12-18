@@ -377,6 +377,13 @@ inline moe_model_spec moe_model_spec_for(llm_arch arch) {
     return reg ? reg->spec : moe_model_spec{};
 }
 
+inline const char * moe_chunk_paging_arch_rejection(llm_arch arch) {
+    if (!moe_model_spec_for(arch).chunk_paging) {
+        return "architecture does not declare chunk_paging support in moe_model_spec";
+    }
+    return nullptr;
+}
+
 inline moe_model_declaration moe_model_build_declaration(
         const moe_model_registration & reg, const moe_model_meta & meta) {
     if (meta.n_layer == 0) {
