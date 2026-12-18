@@ -5,6 +5,7 @@
 
 #include "llama-model.h"
 #include "llama-model-config.h"
+#include "llama-residual-proj.h"
 
 #include "llama-arch.h"
 #include "llama-ext.h"
@@ -1877,6 +1878,20 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    if (!hparams.vocab_only && !hparams.no_alloc && hparams.n_layer > 0 && hparams.n_embd > 0) {
+        auto loaded = llama_residual_proj::from_params_or_env(
+                params.residual_proj_path,
+                params.residual_proj_scale,
+                (int32_t) hparams.n_layer,
+                (int32_t) hparams.n_embd,
+                [this](int32_t il) { return this->select_buft(il); });
+        if (loaded) {
+            std::lock_guard<std::mutex> lock(residual_proj_mtx);
+            residual_proj = std::shared_ptr<llama_residual_proj>(std::move(loaded));
+            residual_proj_gen.fetch_add(1, std::memory_order_acq_rel);
+        }
+    }
+
     if (const std::string model_cfg_summary = llama_model_config::from_env().format_summary(); !model_cfg_summary.empty()) {
         LLAMA_LOG_INFO("[model-cfg] %s\n", model_cfg_summary.c_str());
     }
@@ -2815,6 +2830,8 @@ llama_model_params llama_model_default_params() {
         /*.kv_overrides                =*/ nullptr,
         /*.moe_experts_path            =*/ nullptr,
         /*.moe_slot_bank               =*/ 0,
+        /*.residual_proj_path          =*/ nullptr,
+        /*.residual_proj_scale         =*/ 1.0f,
         /*.vocab_only                  =*/ false,
         /*.use_mmap                    =*/ true,
         /*.use_direct_io               =*/ false,
@@ -3272,11 +3289,106 @@ bool llama_model_has_encoder(const llama_model * model) {
     }
 }
 
+llama_model::residual_proj_snapshot llama_model::get_residual_proj_snapshot() const {
+    std::lock_guard<std::mutex> lock(residual_proj_mtx);
+    residual_proj_snapshot snap;
+    snap.proj  = residual_proj;
+    snap.scale = residual_proj ? residual_proj->scale() : 0.0f;
+    snap.gen   = residual_proj_gen.load(std::memory_order_acquire);
+    return snap;
+}
+
+int32_t llama_model::load_residual_proj(const char * path, float scale) {
+    if (!std::isfinite(scale)) {
+        LLAMA_LOG_ERROR("%s: residual projection scale must be finite\n", __func__);
+        return -1;
+    }
+    if (!path || path[0] == '\0') {
+        std::lock_guard<std::mutex> lock(residual_proj_mtx);
+        if (residual_proj) {
+            residual_proj.reset();
+            residual_proj_gen.fetch_add(1, std::memory_order_acq_rel);
+            LLAMA_LOG_INFO("[residual-proj] unloaded\n");
+        }
+        return 0;
+    }
+    if (hparams.vocab_only || hparams.no_alloc || hparams.n_layer == 0 || hparams.n_embd == 0) {
+        LLAMA_LOG_ERROR("%s: model has no active layers/tensors for residual projection\n", __func__);
+        return -1;
+    }
+    try {
+        auto next = std::make_shared<llama_residual_proj>();
+        next->load_safetensors(
+                path,
+                (int32_t) hparams.n_layer,
+                (int32_t) hparams.n_embd,
+                scale,
+                [this](int32_t il) { return this->select_buft(il); });
+        std::lock_guard<std::mutex> lock(residual_proj_mtx);
+        residual_proj = std::move(next);
+        residual_proj_gen.fetch_add(1, std::memory_order_acq_rel);
+        return 0;
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, err.what());
+        return -1;
+    }
+}
+
+int32_t llama_model::set_residual_proj_scale(float scale) {
+    if (!std::isfinite(scale)) {
+        LLAMA_LOG_ERROR("%s: residual projection scale must be finite\n", __func__);
+        return -1;
+    }
+    std::lock_guard<std::mutex> lock(residual_proj_mtx);
+    if (!residual_proj) {
+        return scale == 0.0f ? 0 : -1;
+    }
+    const float prev = residual_proj->scale();
+    residual_proj->set_scale(scale);
+    if (prev != scale) {
+        residual_proj_gen.fetch_add(1, std::memory_order_acq_rel);
+        LLAMA_LOG_INFO("[residual-proj] scale %.3f -> %.3f\n", (double) prev, (double) scale);
+    }
+    return 0;
+}
+
+bool llama_model::has_residual_proj() const {
+    std::lock_guard<std::mutex> lock(residual_proj_mtx);
+    return residual_proj != nullptr;
+}
+
+float llama_model::get_residual_proj_scale() const {
+    std::lock_guard<std::mutex> lock(residual_proj_mtx);
+    return residual_proj ? residual_proj->scale() : 0.0f;
+}
+
 bool llama_model_has_decoder(const llama_model * model) {
     switch (model->arch) {
         case LLM_ARCH_T5ENCODER: return false;
         default:                 return true;
     }
+}
+
+int32_t llama_model_load_residual_proj(struct llama_model * model, const char * path, float scale) {
+    if (!model) {
+        return -1;
+    }
+    return model->load_residual_proj(path, scale);
+}
+
+int32_t llama_model_set_residual_proj_scale(struct llama_model * model, float scale) {
+    if (!model) {
+        return -1;
+    }
+    return model->set_residual_proj_scale(scale);
+}
+
+bool llama_model_has_residual_proj(const struct llama_model * model) {
+    return model ? model->has_residual_proj() : false;
+}
+
+float llama_model_get_residual_proj_scale(const struct llama_model * model) {
+    return model ? model->get_residual_proj_scale() : 0.0f;
 }
 
 llama_token llama_model_decoder_start_token(const llama_model * model) {

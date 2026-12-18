@@ -8,8 +8,10 @@
 #include "llama-moe-plan.h"
 #include "llama-vocab.h"
 
+#include <atomic>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -19,6 +21,7 @@ struct llama_cparams;
 struct llama_ubatch;
 struct llama_model_loader;
 struct llama_moe_experts_entry;
+class  llama_residual_proj;
 
 // available models
 enum llm_type {
@@ -658,6 +661,24 @@ struct llama_model {
 
     // for keeping track of associated LoRA adapters
     std::unordered_set<llama_adapter_lora *> loras;
+
+    // optional runtime low-rank residual projection (thread-safe zero-reload handle)
+    struct residual_proj_snapshot {
+        std::shared_ptr<const llama_residual_proj> proj;
+        float                                      scale = 0.0f;
+        uint64_t                                   gen   = 0;
+    };
+
+    mutable std::mutex                   residual_proj_mtx;
+    std::shared_ptr<llama_residual_proj> residual_proj;
+    std::atomic<uint64_t>                residual_proj_gen { 0 };
+
+    residual_proj_snapshot get_residual_proj_snapshot() const;
+
+    int32_t load_residual_proj(const char * path, float scale);
+    int32_t set_residual_proj_scale(float scale);
+    bool    has_residual_proj() const;
+    float   get_residual_proj_scale() const;
 
     // statically allocated context for assigning
     struct llama_meta_device_get_split_state_userdata get_split_state_ud;

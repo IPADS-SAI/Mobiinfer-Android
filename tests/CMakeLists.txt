@@ -242,6 +242,11 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     set_tests_properties(test-spec-io-adaptive PROPERTIES TIMEOUT 60)
     llama_build_and_test(test-sampling-248k-fast.cpp)
     set_tests_properties(test-sampling-248k-fast PROPERTIES TIMEOUT 60)
+    llama_build_and_test(test-residual-proj.cpp)
+    target_include_directories(test-residual-proj PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src
+        ${CMAKE_CURRENT_SOURCE_DIR}/../vendor)
+    set_tests_properties(test-residual-proj PROPERTIES TIMEOUT 60)
 endif()
 
 llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp)

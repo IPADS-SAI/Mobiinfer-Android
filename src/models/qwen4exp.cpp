@@ -1,4 +1,5 @@
 #include "models.h"
+#include "../llama-residual-proj.h"
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
@@ -498,6 +499,9 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
         } else {
             cur = build_layer_attn(inp->get_attn(), mctx_hyb, cur, inp_pos, sections, il);
         }
+        if (params.residual_proj && params.residual_proj_scale != 0.0f) {
+            cur = params.residual_proj->apply_attn(ctx0, cur, il, params.residual_proj_scale);
+        }
 
         const bool need_all_h = cparams.embeddings_pre_norm && !cparams.embeddings_pre_norm_masked;
         if (il == n_main - 1 && inp_out_ids && !need_all_h) {
@@ -521,6 +525,9 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
 
         ggml_tensor * router_logits = build_expert_lookahead(model, cur, il, n_main, model.layers[il].ffn_gate_inp);
         cur = build_layer_ffn(cur, il, router_logits);
+        if (params.residual_proj && params.residual_proj_scale != 0.0f) {
+            cur = params.residual_proj->apply_ffn(ctx0, cur, il, params.residual_proj_scale);
+        }
         cb(cur, "ffn_out", il);
 
         res_hc = build_hc_combine(res_hc, cur, inject, il);

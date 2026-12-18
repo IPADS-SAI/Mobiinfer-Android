@@ -62,6 +62,8 @@ add_library(llama
             llama-quant.cpp
             llama-qwen4-kv-streamer.cpp
             llama-qwen4-kv-streamer.h
+            llama-residual-proj.cpp
+            llama-residual-proj.h
             llama-sampler.cpp
             llama-thread-affinity.h
             llama-vocab.cpp

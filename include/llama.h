@@ -333,6 +333,10 @@ extern "C" {
         const char * moe_experts_path;
         int32_t moe_slot_bank;
 
+        // Optional runtime low-rank residual projection (.safetensors) and scale (0.0 = disabled).
+        const char * residual_proj_path;
+        float residual_proj_scale;
+
         // Keep the booleans together to avoid misalignment during copy-by-value.
         bool vocab_only;      // only load the vocabulary, no weights
         bool use_mmap;        // use mmap if possible
@@ -661,6 +665,26 @@ extern "C" {
 
     // Returns true if the model contains a decoder that requires llama_decode() call
     LLAMA_API bool llama_model_has_decoder(const struct llama_model * model);
+
+    // Load (or replace) a runtime low-rank residual projection (.safetensors) on an already-loaded model.
+    // Pass path == NULL or "" to unload. Automatically invalidates cached compute graphs.
+    // Returns 0 on success, non-zero on error.
+    LLAMA_API int32_t llama_model_load_residual_proj(
+            struct llama_model * model,
+            const char * path,
+            float scale);
+
+    // Update the runtime scale of the loaded residual projection (0.0 disables with zero graph ops).
+    // Automatically invalidates cached compute graphs. Returns 0 on success, non-zero on invalid args.
+    LLAMA_API int32_t llama_model_set_residual_proj_scale(
+            struct llama_model * model,
+            float scale);
+
+    // Query whether a residual projection is currently loaded on the model.
+    LLAMA_API bool llama_model_has_residual_proj(const struct llama_model * model);
+
+    // Query the current runtime residual projection scale (0.0 if none loaded).
+    LLAMA_API float llama_model_get_residual_proj_scale(const struct llama_model * model);
 
     // For encoder-decoder models, this function returns id of the token that must be provided
     // to the decoder to start generating output sequence. For other models, it returns -1.

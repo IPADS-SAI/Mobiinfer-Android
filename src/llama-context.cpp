@@ -2365,6 +2365,16 @@ void llama_context::graph_cache_invalidate() {
     if (active_graph_slot != 0) {
         graph_cache_activate(0);
     }
+    bool need_rproj_sync = false;
+    for (const auto & entry : graph_cache) {
+        if (entry.res && entry.res->has_residual_proj()) {
+            need_rproj_sync = true;
+            break;
+        }
+    }
+    if (need_rproj_sync && sched) {
+        ggml_backend_sched_synchronize(sched.get());
+    }
     for (auto & entry : graph_cache) {
         entry.valid        = false;
         entry.layout_epoch = {};
@@ -2379,6 +2389,16 @@ void llama_context::graph_cache_clear() {
     if (!graph_cache.empty()) {
         if (active_graph_slot != 0 && sched) {
             graph_cache_activate(0);
+        }
+        bool need_rproj_sync = false;
+        for (const auto & entry : graph_cache) {
+            if (entry.res && entry.res->has_residual_proj()) {
+                need_rproj_sync = true;
+                break;
+            }
+        }
+        if (need_rproj_sync && sched) {
+            ggml_backend_sched_synchronize(sched.get());
         }
         for (auto & entry : graph_cache) {
             if (entry.sched_slot) {
@@ -2585,6 +2605,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
+        if (res->has_residual_proj() && sched) {
+            ggml_backend_sched_synchronize(sched.get());
+        }
         res->reset();
 
         ggml_backend_sched_reset(sched.get());
@@ -5040,6 +5063,8 @@ llm_graph_params llama_context::graph_params(
             const llama_memory_context_i * mctx,
                           llm_graph_type   gtype,
                           bool             reserve) const {
+    const auto rproj_snap = model.get_residual_proj_snapshot();
+
     return {
         /*.arch        =*/ model.arch,
         /*.ctx         =*/ this,
@@ -5074,6 +5099,9 @@ llm_graph_params llama_context::graph_params(
             : 0,
         /*.moe_window_generation =*/ moe_slots != nullptr ? moe_slots->window_generation() : 0,
         /*.moe_dsp_fastpath_generation =*/ moe_slots != nullptr ? moe_slots->dsp_fastpath_generation() : 0,
+        /*.residual_proj_generation =*/ rproj_snap.gen,
+        /*.residual_proj_scale =*/ rproj_snap.scale,
+        /*.residual_proj =*/ rproj_snap.proj,
         /*.cross       =*/ &cross,
         // draft-pool A4: aux head rows. The rows are not part of the batch; the graph only needs
         // the row count and the stable host buffer pointer. Both are part of allow_reuse(), so

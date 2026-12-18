@@ -1,4 +1,5 @@
 #include "models.h"
+#include "../llama-residual-proj.h"
 #include "llama-moe-slot.h"
 
 #include <cmath>
@@ -272,6 +273,9 @@ llama_model_minicpm5_moe::graph::graph(const llama_model & model, const llm_grap
             cb(cur, "attn_out_gated", il);
 
             cur = build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s);
+            if (params.residual_proj && params.residual_proj_scale != 0.0f) {
+                cur = params.residual_proj->apply_attn(ctx0, cur, il, params.residual_proj_scale);
+            }
             cb(cur, "attn_o_proj", il);
         }
 
@@ -349,6 +353,10 @@ llama_model_minicpm5_moe::graph::graph(const llama_model & model, const llm_grap
             }
 
             cur = moe_out;
+        }
+
+        if (params.residual_proj && params.residual_proj_scale != 0.0f) {
+            cur = params.residual_proj->apply_ffn(ctx0, cur, il, params.residual_proj_scale);
         }
 
         cur = ggml_add(ctx0, cur, ffn_inp);
