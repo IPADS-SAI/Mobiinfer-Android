@@ -205,37 +205,42 @@ internal object MediaAttachmentHelper {
     fun prepareImage(context: Context, uri: Uri, prompt: String): PreparedImage {
         val startNs = System.nanoTime()
         val rawBytes = readBoundedImageBytes(context, uri)
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
-        val sampleSize = ShareIntentParser.computeBoundedSampleSize(bounds.outWidth, bounds.outHeight)
-        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-        val bitmap = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts)
-            ?: throw RuntimeException(context.getString(R.string.error_decode_image))
-        val scaleFactor = LlamaEngine.getImageScaleFactor(context.applicationContext)
-        val (scaledWidth, scaledHeight) = computeScaledDimensions(bitmap.width, bitmap.height, scaleFactor)
-        val modelBitmap = if (scaledWidth == bitmap.width && scaledHeight == bitmap.height) {
-            bitmap
-        } else {
-            Bitmap.createScaledBitmap(bitmap, scaledWidth, scaledHeight, true)
+        try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
+            val sampleSize = ShareIntentParser.computeBoundedSampleSize(bounds.outWidth, bounds.outHeight)
+            val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+            val bitmap = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts)
+                ?: throw RuntimeException(context.getString(R.string.error_decode_image))
+            val scaleFactor = LlamaEngine.getImageScaleFactor(context.applicationContext)
+            val (scaledWidth, scaledHeight) = computeScaledDimensions(bitmap.width, bitmap.height, scaleFactor)
+            val modelBitmap = if (scaledWidth == bitmap.width && scaledHeight == bitmap.height) {
+                bitmap
+            } else {
+                Bitmap.createScaledBitmap(bitmap, scaledWidth, scaledHeight, true)
+            }
+            val stream = ByteArrayOutputStream()
+            modelBitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)
+            if (modelBitmap !== bitmap) modelBitmap.recycle()
+            val bytes = stream.toByteArray()
+            val imageInfo = context.getString(
+                R.string.image_info_scaled,
+                bitmap.width,
+                bitmap.height,
+                scaledWidth,
+                scaledHeight,
+                bytes.size / 1024,
+            )
+            return PreparedImage(
+                prompt = prompt,
+                bytes = bytes,
+                bitmap = bitmap,
+                info = imageInfo,
+                preparationMs = (System.nanoTime() - startNs) / 1_000_000,
+            )
+        } catch (e: OutOfMemoryError) {
+            Log.w(TAG, "Out of memory preparing image from $uri", e)
+            throw RuntimeException(context.getString(R.string.error_decode_image), e)
         }
-        val stream = ByteArrayOutputStream()
-        modelBitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)
-        if (modelBitmap !== bitmap) modelBitmap.recycle()
-        val bytes = stream.toByteArray()
-        val imageInfo = context.getString(
-            R.string.image_info_scaled,
-            bitmap.width,
-            bitmap.height,
-            scaledWidth,
-            scaledHeight,
-            bytes.size / 1024,
-        )
-        return PreparedImage(
-            prompt = prompt,
-            bytes = bytes,
-            bitmap = bitmap,
-            info = imageInfo,
-            preparationMs = (System.nanoTime() - startNs) / 1_000_000,
-        )
     }
 }

@@ -98,7 +98,9 @@ class ModelDownloadService : Service() {
         // One download at a time. Same model -> re-attach; different -> ignore.
         if (downloadJob?.isActive == true) {
             if (currentModelId == modelId) {
-                startForegroundWithNotification(buildNotification(getString(R.string.status_downloading)))
+                if (!startForegroundWithNotification(buildNotification(getString(R.string.status_downloading)))) {
+                    stopSelf(startId)
+                }
             } else {
                 // Tell the user instead of dropping the request silently: the
                 // UI would otherwise show "not downloaded" as if the tap did
@@ -120,7 +122,13 @@ class ModelDownloadService : Service() {
         currentModelId = modelId
         activeStartId = startId
         lastProgress = LlamaEngine.Companion.DownloadProgress("", 0L, 0L)
-        startForegroundWithNotification(buildNotification(getString(R.string.download_preparing)))
+        if (!startForegroundWithNotification(buildNotification(getString(R.string.download_preparing)))) {
+            activeStartId = null
+            currentModelId = null
+            ModelDownloadController.markFailed(modelId, getString(R.string.download_service_unavailable))
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
         acquireWakeLock()
         ModelDownloadController.markStarted(modelId)
 
@@ -168,6 +176,23 @@ class ModelDownloadService : Service() {
         return START_NOT_STICKY
     }
 
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        Log.w(TAG, "Foreground download service timeout reached (startId=$startId, type=$fgsType)")
+        val modelId = currentModelId
+        if (modelId != null) LlamaEngine.flagDownloadStop(modelId)
+        activeStartId = null
+        currentModelId = null
+        downloadJob?.cancel()
+        releaseWakeLock()
+        stopForegroundCompat()
+        if (modelId != null) {
+            runCatching {
+                ModelDownloadController.markFailed(modelId, getString(R.string.download_timeout))
+            }
+        }
+        stopSelf(startId)
+    }
+
     override fun onDestroy() {
         activeStartId = null
         downloadJob?.cancel()
@@ -176,15 +201,21 @@ class ModelDownloadService : Service() {
         super.onDestroy()
     }
 
-    private fun startForegroundWithNotification(notification: Notification) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+    private fun startForegroundWithNotification(notification: Notification): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "startForeground failed for download: ${e.javaClass.simpleName}: ${e.message}")
+            false
         }
     }
 
@@ -288,14 +319,26 @@ class ModelDownloadService : Service() {
                 action = ACTION_START
                 putExtra(EXTRA_MODEL_ID, modelId)
             }
-            ContextCompat.startForegroundService(context, intent)
+            try {
+                ContextCompat.startForegroundService(context, intent)
+            } catch (e: Exception) {
+                Log.w(TAG, "Unable to start download service: ${e.javaClass.simpleName}: ${e.message}")
+                ModelDownloadController.markFailed(
+                    modelId,
+                    context.getString(R.string.download_failed, e.message ?: e.javaClass.simpleName)
+                )
+            }
         }
 
         fun pause(context: Context) {
             val intent = Intent(context, ModelDownloadService::class.java).apply {
                 action = ACTION_PAUSE
             }
-            context.startService(intent)
+            try {
+                context.startService(intent)
+            } catch (e: Exception) {
+                Log.w(TAG, "Unable to pause download service: ${e.javaClass.simpleName}: ${e.message}")
+            }
         }
 
         fun cancel(context: Context) {
@@ -304,7 +347,11 @@ class ModelDownloadService : Service() {
             }
             // Use startService instead of startForegroundService for the
             // cancel signal to avoid a stray foreground transition.
-            context.startService(intent)
+            try {
+                context.startService(intent)
+            } catch (e: Exception) {
+                Log.w(TAG, "Unable to cancel download service: ${e.javaClass.simpleName}: ${e.message}")
+            }
         }
 
         private fun ensureNotificationChannel(context: Context) {

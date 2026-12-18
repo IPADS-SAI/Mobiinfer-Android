@@ -90,6 +90,7 @@ class ChatAdapter(
     private var onImageLongClick: ((String) -> Unit)? = null
     private var onImageErrorClick: ((String) -> Unit)? = null
     private var onImageReseed: ((Long) -> Unit)? = null
+    private var onImageCancel: ((Long) -> Unit)? = null
 
     private var activeAiHolder: AiMessageViewHolder? = null
     private var activeAiId: Long = -1L
@@ -163,6 +164,11 @@ class ChatAdapter(
     /** Draw the same prompt again under a fresh seed, as a new row. */
     fun setOnImageReseed(listener: (Long) -> Unit) {
         onImageReseed = listener
+    }
+
+    /** Cancel an in-flight image generation row. */
+    fun setOnImageCancel(listener: (Long) -> Unit) {
+        onImageCancel = listener
     }
 
     fun setActiveAiMessage(id: Long) {
@@ -593,7 +599,9 @@ class ChatAdapter(
                 tvStatus.visibility = View.GONE
             }
             btnConfirm.visibility = if (!item.downloading) View.VISIBLE else View.GONE
-            btnCancel.visibility = if (!item.downloading || item.paused) View.VISIBLE else View.GONE
+            // Cancel stays reachable while a download is running; requiring a
+            // pause first hid the escape hatch for a long download.
+            btnCancel.visibility = View.VISIBLE
             btnPause.visibility = if (item.downloading && !item.paused) View.VISIBLE else View.GONE
             btnResume.visibility = if (item.downloading && item.paused) View.VISIBLE else View.GONE
 
@@ -630,6 +638,7 @@ class ChatAdapter(
         private val tvParams: TextView = itemView.findViewById(R.id.tv_image_params)
         private val tvHint: TextView = itemView.findViewById(R.id.tv_image_hint)
         private val tvReseed: TextView = itemView.findViewById(R.id.tv_image_reseed)
+        private val btnCancel: MaterialButton = itemView.findViewById(R.id.btn_image_cancel)
         private val progressBar: LinearProgressIndicator = itemView.findViewById(R.id.progress_image_gen)
         // The model that drew this picture is recorded on the message itself
         // (the selection may have changed since), but ImageResult carries no
@@ -658,6 +667,7 @@ class ChatAdapter(
             tvReseed.visibility =
                 if (available && !item.requestedByModel && onImageReseed != null) View.VISIBLE else View.GONE
             tvReseed.setOnClickListener { onImageReseed?.invoke(item.id) }
+            btnCancel.visibility = View.GONE
             // Tap opens the picture full screen, long-press offers to
             // save it; both are also reachable from the viewer.
             ivResult.setOnClickListener { if (available) onImageClick?.invoke(path) }
@@ -700,6 +710,8 @@ class ChatAdapter(
                     tvError.visibility = View.GONE
                     tvHint.visibility = View.GONE
                     tvReseed.visibility = View.GONE
+                    btnCancel.visibility = if (onImageCancel != null) View.VISIBLE else View.GONE
+                    btnCancel.setOnClickListener { onImageCancel?.invoke(item.id) }
                     updateProgress(item.id, item.progress, item.stage)
                     val preview = item.previewBitmap
                     if (preview != null) {
@@ -723,6 +735,7 @@ class ChatAdapter(
                     ivResult.visibility = View.GONE
                     tvHint.visibility = View.GONE
                     tvReseed.visibility = View.GONE
+                    btnCancel.visibility = View.GONE
                     tvError.visibility = View.VISIBLE
                     // Show the engine's own words: "image generation failed"
                     // alone gives the user (and us) nothing to act on. Tap
@@ -734,6 +747,7 @@ class ChatAdapter(
                 else -> {
                     layoutProgress.visibility = View.GONE
                     tvError.visibility = View.GONE
+                    btnCancel.visibility = View.GONE
                     val path = item.pngPath
                     if (path == null) {
                         boundPath = null
@@ -741,6 +755,7 @@ class ChatAdapter(
                         ivResult.visibility = View.GONE
                         tvHint.visibility = View.GONE
                         tvReseed.visibility = View.GONE
+                        btnCancel.visibility = View.GONE
                         return
                     }
                     val cached = bitmapCache[path]
@@ -900,7 +915,7 @@ class ChatAdapter(
                 btnCopyCode.setOnClickListener(null)
                 return
             }
-            tvAiModel.text = modelNameOrNull(itemView).orEmpty()
+            tvAiModel.text = item.modelName ?: modelNameOrNull(itemView).orEmpty()
             val showStatusInPrefillSpinner = item.isGenerating &&
                 item.text.isEmpty() &&
                 !item.isLoadingPlaceholder &&
@@ -1129,7 +1144,15 @@ class ChatAdapter(
 
         private fun copyCodeBlock(ctx: Context, block: MarkdownCodeBlockExtractor.CodeBlock) {
             val clipboard = ctx.getSystemService(ClipboardManager::class.java)
-            clipboard?.setPrimaryClip(ClipData.newPlainText("Code", block.code))
+            val copied = try {
+                clipboard?.setPrimaryClip(ClipData.newPlainText("Code", block.code)) != null
+            } catch (e: RuntimeException) {
+                false
+            }
+            if (!copied) {
+                Toast.makeText(ctx, R.string.code_copy_failed, Toast.LENGTH_SHORT).show()
+                return
+            }
             val toastText = if (block.language.isNotBlank()) {
                 ctx.getString(R.string.code_copied_with_lang, block.language)
             } else {

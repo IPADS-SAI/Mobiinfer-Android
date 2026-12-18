@@ -36,6 +36,8 @@ class TtsActivity : AppCompatActivity() {
 
     companion object {
         private val TAG = TtsActivity::class.java.simpleName
+        private const val TTS_MAX_CHARS = 500
+        private const val MAX_WAV_PCM_BYTES = 256L * 1024L * 1024L
     }
 
     private lateinit var etText: TextInputEditText
@@ -61,30 +63,42 @@ class TtsActivity : AppCompatActivity() {
     private lateinit var engine: TtsEngine
     private var referenceWavFile: File? = null
     private var isGenerating = false
+    private var isCancelling = false
     private var generationJob: Job? = null
     private var createdWithLocale: String? = null
+    private var loadedTtsModelId: String? = null
 
     // Playback
     private var audioTrack: AudioTrack? = null
     private var isPlaying = false
+    private var isPlaybackPaused = false
+    private var playbackFramesTotal = 0
+    private var playbackSampleRate = 48000
     private var generatedWavPath: String? = null
     private var playbackHandler = Handler(Looper.getMainLooper())
-    private var playbackRunnable: Runnable? = null
+    private var playbackTicker: Runnable? = null
+    private var playbackLoadJob: Job? = null
     private var generatedDurationMs = 0
+    private var playbackLoadToken = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         createdWithLocale = LocaleManager.currentLanguage(this).tag
         setContentView(R.layout.activity_tts)
 
-        WindowCompat.setDecorFitsSystemWindows(window, true)
+        // targetSdk 35+ enforces edge-to-edge on Android 15+; handle both the
+        // system bars and the IME explicitly instead of relying on the no-op
+        // decorFitsSystemWindows(true).
+        WindowCompat.setDecorFitsSystemWindows(window, false)
         val root = findViewById<View>(android.R.id.content)
         ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
             val sysBars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
             val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
             v.updatePadding(
-                left = 0, top = 0,
-                right = 0, bottom = ime.bottom
+                left = sysBars.left,
+                top = sysBars.top,
+                right = sysBars.right,
+                bottom = maxOf(sysBars.bottom, ime.bottom)
             )
             insets
         }
@@ -96,6 +110,7 @@ class TtsActivity : AppCompatActivity() {
 
     private fun initViews() {
         etText = findViewById(R.id.et_tts_text)
+        etText.filters = arrayOf(android.text.InputFilter.LengthFilter(TTS_MAX_CHARS))
         btnPlayRef = findViewById(R.id.btn_play_ref)
         btnClearRef = findViewById(R.id.btn_clear_ref)
         btnPresetFemale = findViewById(R.id.btn_preset_female)
@@ -162,16 +177,9 @@ class TtsActivity : AppCompatActivity() {
             if (isPlaying) pausePlayback() else resumeOrStartPlayback()
         }
 
-        sliderPlayback.addOnChangeListener { _, value, _ ->
-            if (generatedDurationMs > 0) {
-                val seekMs = (value / 100f * generatedDurationMs).toInt()
-                // Seek not implemented for simplicity; just update time display
-                val min = seekMs / 60000
-                val sec = (seekMs % 60000) / 1000
-                tvPlayTime.text = String.format("%d:%02d / %d:%02d",
-                    min, sec,
-                    generatedDurationMs / 60000,
-                    (generatedDurationMs % 60000) / 1000)
+        sliderPlayback.addOnChangeListener { _, value, fromUser ->
+            if (fromUser && generatedDurationMs > 0) {
+                seekPlaybackTo(value / 100f)
             }
         }
     }
@@ -215,6 +223,7 @@ class TtsActivity : AppCompatActivity() {
                 }
 
                 // Load model on IO thread
+                loadedTtsModelId = model.id
                 withContext(Dispatchers.Default) {
                     val ok = engine.loadModel()
                     withContext(Dispatchers.Main) {
@@ -268,6 +277,7 @@ class TtsActivity : AppCompatActivity() {
                     }
                     is TtsState.Ready -> {
                         isGenerating = false
+                        isCancelling = false
                         btnGenerate.isEnabled = true
                         btnGenerate.setText(R.string.tts_generate)
                         progressGenerate.visibility = View.GONE
@@ -275,14 +285,15 @@ class TtsActivity : AppCompatActivity() {
                     }
                     is TtsState.Generating -> {
                         isGenerating = true
-                        btnGenerate.isEnabled = true
-                        btnGenerate.setText(R.string.tts_cancel)
+                        btnGenerate.isEnabled = !isCancelling
+                        btnGenerate.setText(if (isCancelling) R.string.tts_cancelling else R.string.tts_cancel)
                         progressGenerate.visibility = View.VISIBLE
                         tvStatus.visibility = View.VISIBLE
-                        tvStatus.setText(R.string.tts_generating)
+                        tvStatus.setText(if (isCancelling) R.string.tts_cancelling else R.string.tts_generating)
                     }
                     is TtsState.Error -> {
                         isGenerating = false
+                        isCancelling = false
                         btnGenerate.isEnabled = true
                         btnGenerate.setText(R.string.tts_generate)
                         progressGenerate.visibility = View.GONE
@@ -301,22 +312,23 @@ class TtsActivity : AppCompatActivity() {
 
     private fun importReferenceAudio(uri: Uri) {
         lifecycleScope.launch {
-            val destination = File.createTempFile("ref_audio_", ".wav", cacheDir)
+            var destination: File? = null
             try {
                 val durationMs = withContext(Dispatchers.IO) {
+                    destination = File.createTempFile("ref_audio_", ".wav", cacheDir)
                     val input = checkNotNull(contentResolver.openInputStream(uri))
                     input.use { source ->
-                        destination.outputStream().use { target -> source.copyTo(target) }
+                        destination!!.outputStream().use { target -> source.copyTo(target) }
                     }
-                    getWavDurationMs(destination).also { require(it > 0) }
+                    getWavDurationMs(destination!!).also { require(it > 0) }
                 }
                 referenceWavFile?.delete()
                 referenceWavFile = destination
                 btnPresetMale.isChecked = false
                 btnPresetFemale.isChecked = false
-                showReferenceAudio(destination, durationMs)
+                showReferenceAudio(destination!!, durationMs)
             } catch (e: Exception) {
-                destination.delete()
+                runCatching { destination?.delete() }
                 if (e is kotlinx.coroutines.CancellationException) throw e
                 Log.w(TAG, "Could not import reference WAV", e)
                 Toast.makeText(this@TtsActivity, R.string.tts_import_ref_failed, Toast.LENGTH_LONG).show()
@@ -331,7 +343,7 @@ class TtsActivity : AppCompatActivity() {
     }
 
     private fun updateRefAudioUI() {
-        val hasRef = referenceWavFile != null && referenceWavFile!!.exists()
+        val hasRef = referenceWavFile?.exists() == true
         btnClearRef.visibility = if (hasRef) View.VISIBLE else View.GONE
         btnPlayRef.visibility = if (hasRef) View.VISIBLE else View.GONE
         if (!hasRef) {
@@ -376,12 +388,18 @@ class TtsActivity : AppCompatActivity() {
     }
 
     private fun doGenerate() {
+        if (isGenerating) return
+        if (isCancelling) {
+            Toast.makeText(this, R.string.tts_cancelling, Toast.LENGTH_SHORT).show()
+            return
+        }
         val text = etText.text.toString().trim()
         if (text.isEmpty()) {
             Toast.makeText(this, R.string.tts_text_empty, Toast.LENGTH_SHORT).show()
             return
         }
 
+        stopPlayback()
         val outputDir = File(cacheDir, "tts_output")
         outputDir.mkdirs()
         val outputFile = File(outputDir, "tts_${System.currentTimeMillis()}.wav")
@@ -390,36 +408,63 @@ class TtsActivity : AppCompatActivity() {
         val cfg = sliderCfg.value
         val steps = sliderTimesteps.value.toInt()
         val refPath = referenceWavFile?.absolutePath
+        isCancelling = false
 
         generationJob = lifecycleScope.launch(Dispatchers.Default) {
             try {
                 val ok = engine.generate(text, cfg, steps, refPath, outputFile.absolutePath)
                 withContext(Dispatchers.Main) {
-                    onGenerationComplete(ok, outputFile)
+                    if (engine.wasLastGenerationCancelled()) {
+                        engine.clearGenerationCancelled()
+                        isCancelling = false
+                        isGenerating = false
+                        generationJob = null
+                        btnGenerate.isEnabled = true
+                        btnGenerate.setText(R.string.tts_generate)
+                        progressGenerate.visibility = View.GONE
+                        tvStatus.setText(R.string.tts_cancelled)
+                    } else {
+                        onGenerationComplete(ok, outputFile)
+                    }
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
-                // User cancelled; engine state will be reset by cancelGeneration
+                // Screen left while generating; do not touch UI from here.
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "TTS generation threw", e)
                 withContext(Dispatchers.Main) {
+                    isCancelling = false
+                    isGenerating = false
+                    generationJob = null
+                    btnGenerate.isEnabled = true
+                    btnGenerate.setText(R.string.tts_generate)
                     progressGenerate.visibility = View.GONE
-                    tvStatus.setText(R.string.tts_cancelled)
+                    tvStatus.setText(R.string.tts_generate_failed)
+                    Toast.makeText(this@TtsActivity, R.string.tts_generate_failed, Toast.LENGTH_LONG).show()
                 }
             }
         }
     }
 
     private fun cancelGeneration() {
-        generationJob?.cancel()
-        generationJob = null
-        isGenerating = false
-        btnGenerate.setText(R.string.tts_generate)
-        progressGenerate.visibility = View.GONE
-        tvStatus.text = getString(R.string.tts_cancelled)
+        // The native call is blocking and cannot be interrupted; mark it as
+        // cancelled and keep the button disabled until the engine returns so a
+        // second tap cannot race a non-Ready engine state.
+        engine.cancelGeneration()
+        isCancelling = true
+        btnGenerate.isEnabled = false
+        btnGenerate.setText(R.string.tts_cancelling)
+        tvStatus.visibility = View.VISIBLE
+        tvStatus.setText(R.string.tts_cancelling)
+        progressGenerate.visibility = View.VISIBLE
         Toast.makeText(this, R.string.tts_cancelled, Toast.LENGTH_SHORT).show()
     }
 
     private fun onGenerationComplete(ok: Boolean, outputFile: File) {
         generationJob = null
         isGenerating = false
+        isCancelling = false
+        btnGenerate.isEnabled = true
         btnGenerate.setText(R.string.tts_generate)
         progressGenerate.visibility = View.GONE
         if (ok && outputFile.exists() && outputFile.length() > 0) {
@@ -427,11 +472,10 @@ class TtsActivity : AppCompatActivity() {
             cardPlayback.visibility = View.VISIBLE
             generatedDurationMs = getWavDurationMs(outputFile)
             sliderPlayback.value = 0f
-            tvPlayTime.text = String.format("0:00 / %d:%02d",
-                generatedDurationMs / 60000,
-                (generatedDurationMs % 60000) / 1000)
+            updatePlaybackTime(0)
             Toast.makeText(this, R.string.tts_generate_done, Toast.LENGTH_SHORT).show()
         } else {
+            tvStatus.visibility = View.VISIBLE
             tvStatus.setText(R.string.tts_generate_failed)
             Toast.makeText(this, R.string.tts_generate_failed, Toast.LENGTH_LONG).show()
         }
@@ -439,146 +483,173 @@ class TtsActivity : AppCompatActivity() {
 
     private fun resumeOrStartPlayback() {
         if (isPlaying) return
+        val track = audioTrack
+        if (track != null) {
+            try {
+                if (!isPlaybackPaused || track.playbackHeadPosition >= playbackFramesTotal) {
+                    if (track.playbackHeadPosition >= playbackFramesTotal) {
+                        track.pause()
+                        track.setPlaybackHeadPosition(0)
+                    }
+                }
+                track.play()
+                isPlaying = true
+                isPlaybackPaused = false
+                btnPlayPause.setIconResource(R.drawable.ic_pause)
+                startPlaybackTicker()
+            } catch (e: Exception) {
+                Log.w(TAG, "resumePlayback error", e)
+                playWavFile(generatedWavPath ?: return)
+            }
+            return
+        }
         generatedWavPath?.let { playWavFile(it) }
     }
 
     private fun playWavFile(path: String) {
         stopPlayback()
-
-        lifecycleScope.launch(Dispatchers.IO) {
+        val token = ++playbackLoadToken
+        playbackLoadJob = lifecycleScope.launch {
+            val wav = withContext(Dispatchers.IO) {
+                try {
+                    parseWavForPlayback(File(path))
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "Could not parse WAV: $path", e)
+                    null
+                }
+            }
+            if (token != playbackLoadToken) return@launch
+            if (wav == null) {
+                Toast.makeText(this@TtsActivity, R.string.tts_play_failed, Toast.LENGTH_SHORT).show()
+                return@launch
+            }
             try {
-                val file = File(path)
-                val raf = java.io.RandomAccessFile(file, "r")
-
-                // Parse WAV header
-                val header = ByteArray(44)
-                raf.readFully(header)
-                val sampleRate = ((header[27].toInt() and 0xFF) shl 24) or
-                                 ((header[26].toInt() and 0xFF) shl 16) or
-                                 ((header[25].toInt() and 0xFF) shl 8) or
-                                 (header[24].toInt() and 0xFF)
-                val numChannels = ((header[23].toInt() and 0xFF) shl 8) or
-                                  (header[22].toInt() and 0xFF)
-                val bitsPerSample = ((header[35].toInt() and 0xFF) shl 8) or
-                                    (header[34].toInt() and 0xFF)
-
-                // Find "data" chunk — read more of the file header if needed
-                val headerSize = minOf(file.length(), 4096).toInt()
-                val headerBuf = ByteArray(headerSize)
-                raf.seek(0)
-                raf.readFully(headerBuf)
-                var dataOffset = 36
-                var found = false
-                while (dataOffset + 8 <= headerSize) {
-                    val chunkId = String(headerBuf, dataOffset, 4)
-                    val chunkSize = ((headerBuf[dataOffset + 7].toInt() and 0xFF) shl 24) or
-                                    ((headerBuf[dataOffset + 6].toInt() and 0xFF) shl 16) or
-                                    ((headerBuf[dataOffset + 5].toInt() and 0xFF) shl 8) or
-                                    (headerBuf[dataOffset + 4].toInt() and 0xFF)
-                    if (chunkId == "data") {
-                        dataOffset += 8
-                        found = true
-                        break
-                    }
-                    dataOffset += 8 + chunkSize
-                    if (dataOffset < 0 || dataOffset >= headerSize) break
-                }
-                if (!found) {
-                    Log.e(TAG, "No data chunk found in WAV: $path")
-                    raf.close()
-                    return@launch
-                }
-
-                val dataSize = (file.length() - dataOffset).toInt()
-                if (dataSize <= 0) { raf.close(); return@launch }
-                raf.seek(dataOffset.toLong())
-
-                val channelMask = if (numChannels == 1)
+                val channelMask = if (wav.channels == 1)
                     AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
-
-                val audioEncoding = if (bitsPerSample == 16)
+                val audioEncoding = if (wav.bitsPerSample == 16)
                     AudioFormat.ENCODING_PCM_16BIT else AudioFormat.ENCODING_PCM_8BIT
-
-                val bufferSize = AudioTrack.getMinBufferSize(
-                    sampleRate, channelMask, audioEncoding
-                )
-                val playBufferSize = maxOf(bufferSize, 4096)
-
-                audioTrack = AudioTrack(
+                val minBuf = AudioTrack.getMinBufferSize(wav.sampleRate, channelMask, audioEncoding)
+                val bufferSize = maxOf(if (minBuf > 0) minBuf else 0, wav.pcm.size)
+                val track = AudioTrack(
                     AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_MEDIA)
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                         .build(),
                     AudioFormat.Builder()
-                        .setSampleRate(sampleRate)
+                        .setSampleRate(wav.sampleRate)
                         .setChannelMask(channelMask)
                         .setEncoding(audioEncoding)
                         .build(),
-                    playBufferSize,
-                    AudioTrack.MODE_STREAM,
+                    bufferSize,
+                    AudioTrack.MODE_STATIC,
                     0
                 )
-
-                if (audioTrack?.state != AudioTrack.STATE_INITIALIZED) {
-                    Log.e(TAG, "AudioTrack init failed: sr=$sampleRate ch=$numChannels bits=$bitsPerSample")
-                    stopPlayback()
-                    raf.close()
+                if (track.state != AudioTrack.STATE_INITIALIZED) {
+                    track.release()
+                    Toast.makeText(this@TtsActivity, R.string.tts_play_failed, Toast.LENGTH_SHORT).show()
                     return@launch
                 }
-
-                val bytesPerSample = bitsPerSample / 8
-                val bytesPerSecond = sampleRate * numChannels * bytesPerSample
-                val durationMs = if (bytesPerSecond > 0) (dataSize.toLong() * 1000 / bytesPerSecond).toInt() else 0
-                generatedDurationMs = durationMs
-
-                withContext(Dispatchers.Main) {
-                    isPlaying = true
-                    btnPlayPause.setIconResource(R.drawable.ic_pause)
-                    sliderPlayback.value = 0f
-                    val dmin = durationMs / 60000
-                    val dsec = (durationMs % 60000) / 1000
-                    tvPlayTime.text = String.format("0:00 / %d:%02d", dmin, dsec)
+                track.write(wav.pcm, 0, wav.pcm.size)
+                if (token != playbackLoadToken) {
+                    track.release()
+                    return@launch
                 }
-
-                audioTrack?.play()
-
-                // Write data in chunks (MODE_STREAM)
-                val chunk = ByteArray(playBufferSize)
-                var totalWritten = 0
-                val startMs = System.currentTimeMillis()
-                var bytesRead: Int
-                while (raf.read(chunk).also { bytesRead = it } > 0) {
-                    audioTrack?.write(chunk, 0, bytesRead)
-                    totalWritten += bytesRead
-                    // Update progress every ~200ms
-                    if (totalWritten % (playBufferSize * 2) == 0 || totalWritten >= dataSize) {
-                        val elapsedMs = (System.currentTimeMillis() - startMs).toInt()
-                        val progress = if (durationMs > 0)
-                            (elapsedMs.toFloat() / durationMs * 100f).coerceAtMost(100f)
-                        else 0f
-                        withContext(Dispatchers.Main) {
-                            sliderPlayback.value = progress
-                            val emin = elapsedMs / 60000
-                            val esec = (elapsedMs % 60000) / 1000
-                            val dmin = durationMs / 60000
-                            val dsec = (durationMs % 60000) / 1000
-                            tvPlayTime.text = String.format("%d:%02d / %d:%02d", emin, esec, dmin, dsec)
-                        }
-                    }
-                }
-                raf.close()
-
-                // Wait for playback to finish
-                val totalDuration = durationMs.toLong()
-                playbackHandler.postDelayed({
-                    stopPlayback()
-                }, maxOf(totalDuration, 500))
+                audioTrack = track
+                playbackSampleRate = wav.sampleRate
+                val bytesPerFrame = (wav.bitsPerSample / 8) * wav.channels
+                playbackFramesTotal = if (bytesPerFrame > 0) wav.pcm.size / bytesPerFrame else 0
+                generatedDurationMs = if (wav.sampleRate > 0) {
+                    (playbackFramesTotal.toLong() * 1000L / wav.sampleRate).toInt()
+                } else 0
+                isPlaying = true
+                isPlaybackPaused = false
+                btnPlayPause.setIconResource(R.drawable.ic_pause)
+                sliderPlayback.value = 0f
+                updatePlaybackTime(0)
+                track.play()
+                startPlaybackTicker()
             } catch (e: Exception) {
                 Log.e(TAG, "playWavFile failed", e)
-                withContext(Dispatchers.Main) {
-                    Toast.makeText(this@TtsActivity, getString(R.string.tts_play_failed, e.message), Toast.LENGTH_SHORT).show()
+                stopPlayback()
+                Toast.makeText(this@TtsActivity, getString(R.string.tts_play_failed, e.message), Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun startPlaybackTicker() {
+        stopPlaybackTicker()
+        val ticker = object : Runnable {
+            override fun run() {
+                val track = audioTrack ?: return
+                if (!isPlaying) return
+                val frames = try {
+                    track.playbackHeadPosition
+                } catch (e: Exception) {
+                    Log.w(TAG, "playbackHeadPosition failed", e)
+                    return
+                }
+                updatePlaybackTime(frames)
+                if (frames >= playbackFramesTotal) {
+                    stopPlayback()
+                } else {
+                    playbackHandler.postDelayed(this, 120L)
                 }
             }
+        }
+        playbackTicker = ticker
+        playbackHandler.post(ticker)
+    }
+
+    private fun stopPlaybackTicker() {
+        playbackTicker?.let { playbackHandler.removeCallbacks(it) }
+        playbackTicker = null
+    }
+
+    private fun updatePlaybackTime(frames: Int) {
+        val elapsedMs = if (playbackSampleRate > 0) {
+            frames.toLong() * 1000L / playbackSampleRate
+        } else 0L
+        val duration = generatedDurationMs.coerceAtLeast(0)
+        val percent = if (duration > 0) {
+            (elapsedMs.toFloat() / duration * 100f).coerceIn(0f, 100f)
+        } else 0f
+        if (sliderPlayback.value != percent) sliderPlayback.value = percent
+        val emin = elapsedMs / 60000
+        val esec = (elapsedMs % 60000) / 1000
+        val dmin = duration / 60000
+        val dsec = (duration % 60000) / 1000
+        tvPlayTime.text = String.format("%d:%02d / %d:%02d", emin, esec, dmin, dsec)
+    }
+
+    private fun seekPlaybackTo(fraction: Float) {
+        val track = audioTrack ?: return
+        val target = (fraction.coerceIn(0f, 1f) * playbackFramesTotal).toInt()
+            .coerceIn(0, playbackFramesTotal)
+        try {
+            val wasPlaying = isPlaying
+            track.pause()
+            var status = track.setPlaybackHeadPosition(target)
+            if (status != AudioTrack.SUCCESS) {
+                // Static tracks need a stop + reload before the head can move.
+                track.stop()
+                track.reloadStaticData()
+                status = track.setPlaybackHeadPosition(target)
+            }
+            if (status != AudioTrack.SUCCESS) {
+                Log.w(TAG, "setPlaybackHeadPosition rejected target=$target status=$status")
+            }
+            updatePlaybackTime(target)
+            if (wasPlaying) {
+                track.play()
+            } else {
+                isPlaybackPaused = true
+                isPlaying = false
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "seekPlaybackTo error", e)
+            updatePlaybackTime(target)
         }
     }
 
@@ -591,14 +662,19 @@ class TtsActivity : AppCompatActivity() {
             Log.w(TAG, "pausePlayback error", e)
         }
         isPlaying = false
-        playbackRunnable?.let { playbackHandler.removeCallbacks(it) }
+        isPlaybackPaused = audioTrack != null
+        stopPlaybackTicker()
         btnPlayPause.setIconResource(R.drawable.ic_play_arrow)
     }
 
     private fun stopPlayback() {
+        playbackLoadToken++
+        playbackLoadJob?.cancel()
+        playbackLoadJob = null
+        stopPlaybackTicker()
         try {
             audioTrack?.let {
-                if (it.state != AudioTrack.STATE_UNINITIALIZED) {
+                if (it.state == AudioTrack.STATE_INITIALIZED) {
                     it.pause()
                     it.flush()
                 }
@@ -609,8 +685,75 @@ class TtsActivity : AppCompatActivity() {
         } finally {
             audioTrack = null
             isPlaying = false
-            playbackRunnable?.let { playbackHandler.removeCallbacks(it) }
+            isPlaybackPaused = false
             btnPlayPause.setIconResource(R.drawable.ic_play_arrow)
+        }
+    }
+
+    private data class WavPlayback(
+        val sampleRate: Int,
+        val channels: Int,
+        val bitsPerSample: Int,
+        val pcm: ByteArray,
+    )
+
+    private fun parseWavForPlayback(file: File): WavPlayback? {
+        if (!file.exists() || file.length() <= 44) return null
+        java.io.RandomAccessFile(file, "r").use { raf ->
+            val headerSize = minOf(file.length(), 65536L).toInt()
+            val header = ByteArray(headerSize)
+            raf.readFully(header)
+            if (String(header, 0, 4, Charsets.US_ASCII) != "RIFF" ||
+                String(header, 8, 4, Charsets.US_ASCII) != "WAVE") return null
+            var pos = 12
+            var audioFormat = 0
+            var channels = 0
+            var sampleRate = 0
+            var bits = 0
+            var dataOffset = -1
+            var dataSize = 0L
+            while (pos + 8 <= headerSize) {
+                val id = String(header, pos, 4, Charsets.US_ASCII)
+                val size = (header[pos + 4].toLong() and 0xFF) or
+                    ((header[pos + 5].toLong() and 0xFF) shl 8) or
+                    ((header[pos + 6].toLong() and 0xFF) shl 16) or
+                    ((header[pos + 7].toLong() and 0xFF) shl 24)
+                if (id == "fmt " && pos + 24 <= headerSize) {
+                    audioFormat = (header[pos + 8].toInt() and 0xFF) or
+                        ((header[pos + 9].toInt() and 0xFF) shl 8)
+                    channels = (header[pos + 10].toInt() and 0xFF) or
+                        ((header[pos + 11].toInt() and 0xFF) shl 8)
+                    sampleRate = (header[pos + 12].toInt() and 0xFF) or
+                        ((header[pos + 13].toInt() and 0xFF) shl 8) or
+                        ((header[pos + 14].toInt() and 0xFF) shl 16) or
+                        ((header[pos + 15].toInt() and 0xFF) shl 24)
+                    bits = (header[pos + 22].toInt() and 0xFF) or
+                        ((header[pos + 23].toInt() and 0xFF) shl 8)
+                } else if (id == "data") {
+                    dataOffset = pos + 8
+                    dataSize = size
+                    break
+                }
+                if (size < 0) break
+                val padded = 8 + size + (size and 1L)
+                if (padded <= 8 || pos + padded > headerSize) break
+                pos += padded.toInt()
+            }
+            if (audioFormat != 1 || channels !in 1..2 || sampleRate <= 0 ||
+                bits !in listOf(8, 16) || dataOffset < 0) {
+                Log.e(TAG, "Unsupported WAV format: fmt=$audioFormat ch=$channels sr=$sampleRate bits=$bits")
+                return null
+            }
+            val available = file.length() - dataOffset
+            val bytesToRead = if (dataSize > 0) minOf(dataSize, available) else available
+            if (bytesToRead <= 0 || bytesToRead > MAX_WAV_PCM_BYTES) {
+                Log.e(TAG, "WAV data size unusable: $bytesToRead")
+                return null
+            }
+            val pcm = ByteArray(bytesToRead.toInt())
+            raf.seek(dataOffset.toLong())
+            raf.readFully(pcm)
+            return WavPlayback(sampleRate, channels, bits, pcm)
         }
     }
 
@@ -647,11 +790,22 @@ class TtsActivity : AppCompatActivity() {
         }
         // If user switched to a non-TTS model from ModelManagerActivity,
         // redirect back to MainActivity.
-        if (!LlamaEngine.getSelectedModel(applicationContext).isTts) {
+        val selected = LlamaEngine.getSelectedModel(applicationContext)
+        if (!selected.isTts) {
             val intent = Intent(this, MainActivity::class.java)
             intent.flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
             startActivity(intent)
             finish()
+            return
+        }
+        // A different TTS checkpoint was selected in Model Manager: restart
+        // the screen so the engine is torn down and the new checkpoint loads.
+        val loadedId = loadedTtsModelId
+        if (loadedId != null && loadedId != selected.id) {
+            finish()
+            startActivity(Intent(this, TtsActivity::class.java))
+            @Suppress("DEPRECATION")
+            overridePendingTransition(0, 0)
         }
     }
 

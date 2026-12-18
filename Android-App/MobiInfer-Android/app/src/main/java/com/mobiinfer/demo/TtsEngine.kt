@@ -48,6 +48,10 @@ class TtsEngine private constructor(
     private val ttsDispatcher = nativeDispatcher
     private val ttsScope = CoroutineScope(ttsDispatcher + SupervisorJob())
     private val destroyed = AtomicBoolean(false)
+    @Volatile
+    private var cancelRequested = false
+    @Volatile
+    private var lastGenerationCancelled = false
 
     private val _state = MutableStateFlow<TtsState>(TtsState.Uninitialized)
     val state: StateFlow<TtsState> = _state.asStateFlow()
@@ -80,7 +84,6 @@ class TtsEngine private constructor(
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to load native library", e)
                 _state.value = TtsState.Error(e)
-                throw e
             }
         }
     }
@@ -95,10 +98,13 @@ class TtsEngine private constructor(
             return@withContext false
         }
 
-        check(File(baseLmPath).exists()) { "BaseLM GGUF not found: $baseLmPath" }
-        check(File(acousticPath).exists()) { "Acoustic GGUF not found: $acousticPath" }
-
         try {
+            if (!File(baseLmPath).exists()) {
+                throw IllegalStateException("BaseLM GGUF not found: $baseLmPath")
+            }
+            if (!File(acousticPath).exists()) {
+                throw IllegalStateException("Acoustic GGUF not found: $acousticPath")
+            }
             _state.value = TtsState.LoadingModel
             Log.i(TAG, "Initializing VoxCPM2 runtime: baseLm=$baseLmPath acoustic=$acousticPath")
             val ok = nativeInitOmni(baseLmPath, acousticPath)
@@ -127,11 +133,28 @@ class TtsEngine private constructor(
         outputPath: String
     ): Boolean = withContext(ttsDispatcher) {
         if (destroyed.get()) return@withContext false
-        check(isLoaded) { "TTS engine not loaded" }
-        check(text.isNotBlank()) { "Text must not be empty" }
-        check(_state.value is TtsState.Ready) { "Engine not ready: ${_state.value}" }
-
+        cancelRequested = false
+        lastGenerationCancelled = false
         try {
+            if (!isLoaded) {
+                val e = IllegalStateException("TTS engine not loaded")
+                _state.value = TtsState.Error(e)
+                return@withContext false
+            }
+            if (text.isBlank()) {
+                val e = IllegalArgumentException("Text must not be empty")
+                _state.value = TtsState.Error(e)
+                return@withContext false
+            }
+            if (_state.value !is TtsState.Ready) {
+                // A previous generation can still be finishing on the native
+                // thread after the UI clicked "Cancel"; report it instead of
+                // crashing the process from an uncaught check() failure.
+                val e = IllegalStateException("Engine not ready: ${_state.value}")
+                _state.value = TtsState.Error(e)
+                return@withContext false
+            }
+
             _state.value = TtsState.Generating
             Log.i(TAG, "Generating speech: len=${text.length} cfg=$cfgValue steps=$timesteps refAudio=${referenceWavPath != null}")
 
@@ -143,6 +166,12 @@ class TtsEngine private constructor(
                 outputPath
             )
 
+            if (cancelRequested) {
+                lastGenerationCancelled = true
+                Log.i(TAG, "TTS generation cancelled by user")
+                _state.value = TtsState.Ready
+                return@withContext false
+            }
             if (!ok) {
                 val e = RuntimeException("TTS generation failed")
                 _state.value = TtsState.Error(e)
@@ -157,6 +186,18 @@ class TtsEngine private constructor(
             _state.value = TtsState.Error(e)
             return@withContext false
         }
+    }
+
+    /** Best-effort cancel: the blocking native call cannot be interrupted, but
+     * its result is ignored and the UI is told it was cancelled. */
+    fun cancelGeneration() {
+        cancelRequested = true
+    }
+
+    fun wasLastGenerationCancelled(): Boolean = lastGenerationCancelled
+
+    fun clearGenerationCancelled() {
+        lastGenerationCancelled = false
     }
 
     fun destroy() {

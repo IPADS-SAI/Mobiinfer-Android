@@ -116,11 +116,12 @@ class ModelManagerActivity : AppCompatActivity() {
         val rootContent = findViewById<View>(android.R.id.content)
         ViewCompat.setOnApplyWindowInsetsListener(rootContent) { view, insets ->
             val systemBars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
             view.updatePadding(
                 left = systemBars.left,
                 top = systemBars.top,
                 right = systemBars.right,
-                bottom = systemBars.bottom
+                bottom = maxOf(systemBars.bottom, ime.bottom)
             )
             insets
         }
@@ -2004,8 +2005,8 @@ class ModelManagerActivity : AppCompatActivity() {
         cfg.valueFrom = 1.0f
         cfg.valueTo = 10.0f
         cfg.stepSize = 0.1f
-        cfg.value = LlamaEngine.getImageGenCfg(this)
-        cfgLabel.text = formatCfg(LlamaEngine.getImageGenCfg(this))
+        cfg.value = LlamaEngine.getImageGenCfg(this).coerceIn(1.0f, 10.0f)
+        cfgLabel.text = formatCfg(LlamaEngine.getImageGenCfg(this).coerceIn(1.0f, 10.0f))
         cfg.addOnChangeListener { _, value, fromUser ->
             cfgLabel.text = formatCfg(value)
             if (fromUser) LlamaEngine.setImageGenCfg(this, value)
@@ -2106,15 +2107,18 @@ class ModelManagerActivity : AppCompatActivity() {
     }
 
     private fun refreshImageParameters() {
-        val w = LlamaEngine.getImageGenWidth(this)
-        val h = LlamaEngine.getImageGenHeight(this)
+        // Slider values must sit exactly on valueFrom + n*stepSize and within
+        // valueFrom..valueTo, otherwise Material Slider throws on assignment.
+        val w = snapSide(LlamaEngine.getImageGenWidth(this).toFloat())
+        val h = snapSide(LlamaEngine.getImageGenHeight(this).toFloat())
         sliderImageWidth?.value = w.toFloat()
         sliderImageHeight?.value = h.toFloat()
-        findViewById<TextView>(R.id.tv_image_steps_value).text =
-            LlamaEngine.getImageGenSteps(this).toString()
-        val cfg = LlamaEngine.getImageGenCfg(this)
+        val steps = LlamaEngine.getImageGenSteps(this)
+            .coerceIn(LlamaEngine.MIN_IMAGE_GEN_STEPS, LlamaEngine.MAX_IMAGE_GEN_STEPS)
+        findViewById<TextView>(R.id.tv_image_steps_value).text = steps.toString()
+        val cfg = (LlamaEngine.getImageGenCfg(this).coerceIn(1.0f, 10.0f) * 10f).roundToInt() / 10f
         findViewById<TextView>(R.id.tv_image_cfg_value).text = formatCfg(cfg)
-        findViewById<Slider>(R.id.slider_image_steps).value = LlamaEngine.getImageGenSteps(this).toFloat()
+        findViewById<Slider>(R.id.slider_image_steps).value = steps.toFloat()
         findViewById<Slider>(R.id.slider_image_cfg).value = cfg
         // Only rewrite the field when it would actually change, so refreshing
         // (e.g. after a reset) does not jump the caret around.
@@ -2132,8 +2136,10 @@ class ModelManagerActivity : AppCompatActivity() {
     }
 
     private fun updateImageSizeLabel() {
-        val w = sliderImageWidth?.value?.let { snapSide(it) } ?: LlamaEngine.getImageGenWidth(this)
-        val h = sliderImageHeight?.value?.let { snapSide(it) } ?: LlamaEngine.getImageGenHeight(this)
+        val w = sliderImageWidth?.value?.let { snapSide(it) }
+            ?: snapSide(LlamaEngine.getImageGenWidth(this).toFloat())
+        val h = sliderImageHeight?.value?.let { snapSide(it) }
+            ?: snapSide(LlamaEngine.getImageGenHeight(this).toFloat())
         findViewById<TextView>(R.id.tv_image_size_value).text =
             getString(R.string.image_param_size_value, w, h)
         findViewById<TextView>(R.id.tv_image_width_value).text = w.toString()

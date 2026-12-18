@@ -54,8 +54,8 @@
 
                         <ImageButton
                             android:id="@+id/btn_menu"
-                            android:layout_width="40dp"
-                            android:layout_height="40dp"
+                            android:layout_width="48dp"
+                            android:layout_height="48dp"
                             android:layout_marginStart="8dp"
                             android:background="?attr/selectableItemBackgroundBorderless"
                             android:src="@drawable/ic_menu"
@@ -122,8 +122,8 @@
 
                             <ImageButton
                                 android:id="@+id/btn_model_select"
-                                android:layout_width="40dp"
-                                android:layout_height="40dp"
+                                android:layout_width="48dp"
+                                android:layout_height="48dp"
                                 android:background="?attr/selectableItemBackgroundBorderless"
                                 android:contentDescription="@string/select_model"
                                 android:src="@drawable/ic_expand_more"
@@ -131,19 +131,19 @@
 
                             <TextView
                                 android:id="@+id/btn_language"
-                                android:layout_width="40dp"
-                                android:layout_height="40dp"
+                                android:layout_width="48dp"
+                                android:layout_height="48dp"
                                 android:gravity="center"
                                 android:text="中/EN"
-                                android:textSize="11sp"
+                                android:textSize="12sp"
                                 android:textColor="?attr/colorOnSurfaceVariant"
                                 android:background="?attr/selectableItemBackgroundBorderless"
                                 android:contentDescription="@string/settings_language" />
 
                             <ImageButton
                                 android:id="@+id/btn_model_manager"
-                                android:layout_width="40dp"
-                                android:layout_height="40dp"
+                                android:layout_width="48dp"
+                                android:layout_height="48dp"
                                 android:layout_marginEnd="4dp"
                                 android:background="?attr/selectableItemBackgroundBorderless"
                                 android:src="@drawable/ic_settings"
@@ -264,17 +264,17 @@
                 android:id="@+id/btn_think"
                 style="@style/Widget.Material3.Button.OutlinedButton"
                 android:layout_width="wrap_content"
-                android:layout_height="28dp"
+                android:layout_height="wrap_content"
                 android:layout_gravity="center_vertical"
                 android:minWidth="0dp"
-                android:minHeight="0dp"
+                android:minHeight="48dp"
                 android:insetTop="0dp"
                 android:insetBottom="0dp"
-                android:paddingHorizontal="9dp"
+                android:paddingHorizontal="12dp"
                 android:stateListAnimator="@null"
                 android:text="@string/think_toggle"
                 android:textColor="@color/think_toggle_text"
-                android:textSize="11sp"
+                android:textSize="12sp"
                 android:visibility="gone"
                 android:checkable="true"
                 android:checked="false"
@@ -340,12 +340,12 @@
                     android:id="@+id/btn_expand_document_context"
                     style="@style/Widget.Material3.Button.TonalButton"
                     android:layout_width="wrap_content"
-                    android:layout_height="30dp"
+                    android:layout_height="wrap_content"
                     android:layout_marginTop="6dp"
                     android:insetTop="0dp"
                     android:insetBottom="0dp"
                     android:minWidth="0dp"
-                    android:minHeight="0dp"
+                    android:minHeight="48dp"
                     android:paddingStart="10dp"
                     android:paddingTop="0dp"
                     android:paddingEnd="10dp"
@@ -368,8 +368,8 @@
 
             <ImageButton
                 android:id="@+id/btn_remove_document"
-                android:layout_width="32dp"
-                android:layout_height="32dp"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
                 android:layout_marginStart="4dp"
                 android:background="?attr/selectableItemBackgroundBorderless"
                 android:contentDescription="@string/doc_remove"
@@ -403,8 +403,8 @@
 
             <ImageButton
                 android:id="@+id/btn_document"
-                android:layout_width="40dp"
-                android:layout_height="40dp"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
                 android:layout_marginEnd="2dp"
                 android:background="?attr/selectableItemBackgroundBorderless"
                 android:src="@drawable/ic_document"
@@ -414,8 +414,8 @@
 
             <ImageButton
                 android:id="@+id/btn_image"
-                android:layout_width="40dp"
-                android:layout_height="40dp"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
                 android:layout_marginEnd="4dp"
                 android:background="?attr/selectableItemBackgroundBorderless"
                 android:src="@drawable/ic_image"
@@ -425,8 +425,8 @@
 
             <ImageButton
                 android:id="@+id/btn_send"
-                android:layout_width="40dp"
-                android:layout_height="40dp"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
                 android:background="?attr/selectableItemBackgroundBorderless"
                 android:src="@drawable/ic_send"
                 android:contentDescription="@string/send"
@@ -542,6 +542,40 @@
                 android:layout_marginStart="16dp"
                 android:layout_weight="1"
                 android:text="@string/export_chat_markdown"
+                android:textColor="?attr/colorOnSurface"
+                android:textSize="14sp" />
+        </LinearLayout>
+
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:background="?attr/colorOutlineVariant" />
+
+        <LinearLayout
+            android:id="@+id/btn_clear_chat"
+            android:layout_width="match_parent"
+            android:layout_height="52dp"
+            android:background="?attr/selectableItemBackground"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingStart="20dp"
+            android:paddingEnd="20dp">
+
+            <ImageView
+                android:layout_width="22dp"
+                android:layout_height="22dp"
+                android:importantForAccessibility="no"
+                android:src="@drawable/ic_delete"
+                app:tint="?attr/colorOnSurfaceVariant" />
+
+            <TextView
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="16dp"
+                android:layout_weight="1"
+                android:text="@string/clear_chat"
                 android:textColor="?attr/colorOnSurface"
                 android:textSize="14sp" />
         </LinearLayout>
