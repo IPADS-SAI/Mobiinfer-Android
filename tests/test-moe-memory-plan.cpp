@@ -1069,6 +1069,121 @@ static void test_physical_layout_grouping() {
           plan_fixture.cache_slots, (long long) plan_fixture.bank_bytes);
 }
 
+static void test_minicpm5_15b_moe() {
+    auto make_mc5 = [](int budget_mb, int64_t ram_gb, int64_t layer_bytes, bool elastic, int ctx = 4096) {
+        MoeMemoryProbe p{};
+        p.budget_mb = budget_mb;
+        p.context_size = ctx;
+        p.phys_ram_bytes = ram_gb * kGiB;
+        p.n_active_layers = 27;
+        p.n_expert = 160;
+        p.n_expert_used = 16;
+        p.layer0_bytes = layer_bytes;
+        p.total_expert_bytes = 27LL * layer_bytes;
+        p.dense_bytes = 986587680LL;   // Q4_K mobile dense GGUF (~941 MiB)
+        p.draft_bytes = 246325152LL;   // DSpark Q4_0 (~235 MiB)
+        p.draft_n_max = 3;
+        p.is_qwen4 = false;
+        p.is_minicpm5 = true;
+        p.is_hybrid_gdn = false;
+        p.kv_q8_0 = moe_should_use_q8_kv(ctx, /*low_vmem=*/false);
+        p.kv_paged = moe_should_use_paged_kv(ctx, /*low_vmem=*/false, budget_mb);
+        p.phase_reuse = !elastic;
+        p.chunk_paging = elastic;
+        p.shared_pf_dec_pool = elastic;
+        return p;
+    };
+
+    // 1. Attention layer count (1 leading dense + 27 MoE = 28) and exact 2x128=256 KV bytes/tok.
+    {
+        auto p = make_mc5(12400, 16, 216268800LL, /*elastic=*/true, 4096);
+        CHECK(p.attention_layers() == 28, "MiniCPM5 attention_layers=%d (expected 28)", p.attention_layers());
+        // Target 28*1024 + DSpark 5*1024 = 33,792 B/tok (F16); 28*544 + 5*1024 = 20,352 B/tok (Q8_0).
+        CHECK(moe_kv_bytes_per_token(p, /*target_q8_0=*/false) == 33792LL,
+              "MiniCPM5+DSpark F16 bpt=%lld (expected 33792)", (long long) moe_kv_bytes_per_token(p, false));
+        CHECK(moe_kv_bytes_per_token(p, /*target_q8_0=*/true) == 20352LL,
+              "MiniCPM5+DSpark Q8_0 bpt=%lld (expected 20352)", (long long) moe_kv_bytes_per_token(p, true));
+        p.draft_n_max = 0;
+        CHECK(moe_kv_bytes_per_token(p, /*target_q8_0=*/true) == 15232LL,
+              "MiniCPM5 target-only Q8_0 bpt=%lld (expected 15232)", (long long) moe_kv_bytes_per_token(p, true));
+    }
+
+    // 2. Context clamping: MiniCPM5 unlocks 128K on non-low_vmem, never 256K/1M, and caps at 4K on low_vmem.
+    {
+        CHECK(moe_clamp_context_size(131072, false, false, false, 16LL * kGiB, /*is_minicpm5=*/true) == 131072,
+              "MiniCPM5 16GB unlocks 128K");
+        CHECK(moe_clamp_context_size(131072, false, false, false, 12LL * kGiB, /*is_minicpm5=*/true) == 131072,
+              "MiniCPM5 12GB unlocks 128K");
+        CHECK(moe_clamp_context_size(262144, false, false, false, 16LL * kGiB, /*is_minicpm5=*/true) == 131072,
+              "MiniCPM5 caps at 128K (no 256K/1M streaming)");
+        CHECK(moe_clamp_context_size(131072, false, false, true,  16LL * kGiB, /*is_minicpm5=*/true) == 4096,
+              "MiniCPM5 low_vmem caps at 4K");
+    }
+
+    // 3. Q3_K Compact (216 MB/layer) on 16 GB (12,400 MB) and 12 GB (8,900 MB): full-resident W=160,
+    //    prefetch=0 (100% cache hit), K=4x40, base=2 (2 chunks shrinkable), bank=160, ubatch=256.
+    for (const auto & [budget_mb, ram_gb] : std::vector<std::pair<int, int64_t>>{{12400, 16}, {8900, 12}}) {
+        const auto plan = moe_plan_memory(make_mc5(budget_mb, ram_gb, 216268800LL, /*elastic=*/true, 4096));
+        CHECK(plan.n_expert == 160 && plan.n_expert_used == 16 && plan.n_active_layers == 27,
+              "MiniCPM5 Q3_K %dMB dims (%d/%d/%d)", budget_mb, plan.n_expert, plan.n_expert_used, plan.n_active_layers);
+        CHECK(plan.bank == 160 && plan.ubatch == 256,
+              "MiniCPM5 Q3_K %dMB bank=%d ubatch=%d", budget_mb, plan.bank, plan.ubatch);
+        CHECK(plan.total_slots == 160 && plan.cache_slots == 160 && plan.prefetch == 0,
+              "MiniCPM5 Q3_K %dMB full-resident W=%d cache=%d pf=%d",
+              budget_mb, plan.total_slots, plan.cache_slots, plan.prefetch);
+        CHECK(plan.chunk.k == 4 && plan.chunk.chunk_slots == 40 && plan.chunk.base_chunks == 2,
+              "MiniCPM5 Q3_K %dMB chunk K=%d cs=%d base=%d",
+              budget_mb, plan.chunk.k, plan.chunk.chunk_slots, plan.chunk.base_chunks);
+        CHECK(plan.estimated_bytes <= (int64_t) budget_mb * kDecMB,
+              "MiniCPM5 Q3_K %dMB fits budget (est=%.2fGB)", budget_mb, plan.estimated_bytes / 1e9);
+    }
+
+    // 4. Q4_0 (283 MB/layer): full-resident W=160 on 16 GB (12,400 MB), elastic partial window on 12 GB (8,900 MB).
+    {
+        const auto p16 = moe_plan_memory(make_mc5(12400, 16, 283115520LL, /*elastic=*/true, 4096));
+        CHECK(p16.total_slots == 160 && p16.cache_slots == 160 && p16.prefetch == 0 &&
+              p16.chunk.k == 4 && p16.chunk.chunk_slots == 40 && p16.estimated_bytes <= 12400LL * kDecMB,
+              "MiniCPM5 Q4_0 16G full-resident W=%d cache=%d pf=%d K=%d cs=%d est=%.2fGB",
+              p16.total_slots, p16.cache_slots, p16.prefetch, p16.chunk.k, p16.chunk.chunk_slots,
+              p16.estimated_bytes / 1e9);
+
+        const auto p12 = moe_plan_memory(make_mc5(8900, 12, 283115520LL, /*elastic=*/true, 4096));
+        CHECK(p12.total_slots < 160 && p12.cache_slots >= 16 && p12.chunk.k == 4 &&
+              p12.chunk.chunk_slots >= 16 && p12.estimated_bytes <= 8900LL * kDecMB,
+              "MiniCPM5 Q4_0 12G elastic partial W=%d cache=%d pf=%d K=%d cs=%d est=%.2fGB",
+              p12.total_slots, p12.cache_slots, p12.prefetch, p12.chunk.k, p12.chunk.chunk_slots,
+              p12.estimated_bytes / 1e9);
+    }
+
+    // 5. 128K Paged Q8_0 KV on 16 GB: stays full-resident W=160 with elastic chunk_paging for both Q3_K and Q4_0.
+    for (int64_t layer_b : {216268800LL, 283115520LL}) {
+        const auto p128k = moe_plan_memory(make_mc5(12400, 16, layer_b, /*elastic=*/true, 131072));
+        CHECK(p128k.kv_q8_0 && !p128k.kv_streaming,
+              "MiniCPM5 128K uses Q8_0 paged KV without 1M streamer");
+        CHECK(p128k.total_slots == 160 && p128k.cache_slots == 160 && p128k.prefetch == 0 &&
+              p128k.chunk.k == 4 && p128k.chunk.base_chunks == 2,
+              "MiniCPM5 128K (layer=%lld) W=%d cache=%d K=%d base=%d",
+              (long long) layer_b, p128k.total_slots, p128k.cache_slots, p128k.chunk.k, p128k.chunk.base_chunks);
+        CHECK(p128k.estimated_bytes <= 12400LL * kDecMB,
+              "MiniCPM5 128K fits 12.4 GB budget (est=%.2fGB)", p128k.estimated_bytes / 1e9);
+    }
+
+    // 6. Tight budget (5,200 MB) and low_vmem respect top-16 minimum cache slot floor (cache_slots >= 16).
+    {
+        const auto tight = moe_plan_memory(make_mc5(5200, 8, 283115520LL, /*elastic=*/true, 4096));
+        CHECK(tight.cache_slots >= 16 && (tight.chunk.k == 0 || tight.chunk.chunk_slots >= 16),
+              "MiniCPM5 tight 5.2GB respects top-16 floor (cache=%d K=%d cs=%d)",
+              tight.cache_slots, tight.chunk.k, tight.chunk.chunk_slots);
+
+        auto lv = make_mc5(8500, 12, 216268800LL, /*elastic=*/false, 4096);
+        lv.low_vmem = true;
+        const auto plan_lv = moe_plan_memory(lv);
+        CHECK(plan_lv.bank == 16 && plan_lv.ubatch == 1 && plan_lv.cache_slots == 16 && plan_lv.prefetch == 0,
+              "MiniCPM5 low_vmem top-16 legal (bank=%d ubatch=%d cache=%d pf=%d)",
+              plan_lv.bank, plan_lv.ubatch, plan_lv.cache_slots, plan_lv.prefetch);
+    }
+}
+
 int main() {
     test_16g_verified_profiles();
     test_12g_and_low_budgets();
@@ -1080,6 +1195,7 @@ int main() {
     test_low_ram_base_slimming();
     test_qwen4_1m_streaming_kv();
     test_physical_layout_grouping();
+    test_minicpm5_15b_moe();
     std::printf("test-moe-memory-plan: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

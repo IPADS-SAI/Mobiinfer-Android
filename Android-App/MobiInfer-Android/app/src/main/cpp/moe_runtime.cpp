@@ -322,7 +322,7 @@ struct MoeRuntime::Impl {
         // 2 prefill banks (2 * n_expert slots) add zero extra RAM iff every quant group
         // spans at least 2 * n_expert slots (min_quant_group_layers * total_w >= 2 * n_expert).
         if (auto_prefill_banks_eligible && !chunk_paging_active &&
-            min_quant_group_layers > 0 && memory_probe.n_expert == 256 &&
+            min_quant_group_layers > 0 && memory_probe.n_expert > 0 &&
             (int64_t) min_quant_group_layers * total_w >= 2LL * memory_probe.n_expert) {
             return std::max(base_banks, 2);
         }
@@ -852,7 +852,9 @@ static bool apply_planned_window_envs(mobiinfer::ScopedEnvGuard & env_guard,
                                       bool chunk_paging_on,
                                       bool explicit_chunk_slots,
                                       bool explicit_k8_backings,
-                                      bool explicit_budget_chunks = false) {
+                                      bool explicit_budget_chunks = false,
+                                      int min_cache_slots = 8) {
+    const int min_slots = std::max(8, min_cache_slots);
     if (!explicit_budget_chunks) {
         env_guard.unset("LLAMA_MOE_CHUNK_BUDGET_CHUNKS");
     }
@@ -869,22 +871,22 @@ static bool apply_planned_window_envs(mobiinfer::ScopedEnvGuard & env_guard,
             : 0;
         const int budget_w = cache_slots + prefetch;
         if (explicit_chunk_slots && explicit_k8_backings) {
-            if (cs >= 8 && cs <= 64 && k8 >= 2 && k8 <= 8 && cs * k8 <= budget_w) {
+            if (cs >= min_slots && cs <= 64 && k8 >= 2 && k8 <= 8 && cs * k8 <= budget_w) {
                 const int adj_w = cs * k8;
-                if (adj_w - prefetch < 8) prefetch = 0;
-                cache_slots = std::max(8, adj_w - prefetch);
+                if (adj_w - prefetch < min_slots) prefetch = 0;
+                cache_slots = std::max(min_slots, adj_w - prefetch);
             } else {
                 env_guard.unset("LLAMA_MOE_CHUNK_PAGING");
                 env_guard.unset("LLAMA_MOE_K8_BACKINGS");
                 env_guard.unset("LLAMA_MOE_CHUNK_SLOTS");
                 chunk_paging_on = false;
             }
-        } else if (explicit_chunk_slots && cs >= 8 && cs <= 64) {
+        } else if (explicit_chunk_slots && cs >= min_slots && cs <= 64) {
             const int k = budget_w / cs;
-            if (k >= 2 && k <= 8 && k * cs - prefetch >= 8) {
+            if (k >= 2 && k <= 8 && k * cs - prefetch >= min_slots) {
                 cache_slots = k * cs - prefetch;
                 env_guard.set_int("LLAMA_MOE_K8_BACKINGS", k);
-            } else if (k >= 2 && k <= 8 && k * cs >= 8) {
+            } else if (k >= 2 && k <= 8 && k * cs >= min_slots) {
                 prefetch = 0;
                 cache_slots = k * cs;
                 env_guard.set_int("LLAMA_MOE_K8_BACKINGS", k);
@@ -896,10 +898,10 @@ static bool apply_planned_window_envs(mobiinfer::ScopedEnvGuard & env_guard,
             }
         } else if (explicit_k8_backings && k8 >= 2 && k8 <= 8) {
             const int adj_cs = budget_w / k8;
-            if (adj_cs >= 8 && adj_cs <= 64 && k8 * adj_cs - prefetch >= 8) {
+            if (adj_cs >= min_slots && adj_cs <= 64 && k8 * adj_cs - prefetch >= min_slots) {
                 cache_slots = k8 * adj_cs - prefetch;
                 env_guard.set_int("LLAMA_MOE_CHUNK_SLOTS", adj_cs);
-            } else if (adj_cs >= 8 && adj_cs <= 64 && k8 * adj_cs >= 8) {
+            } else if (adj_cs >= min_slots && adj_cs <= 64 && k8 * adj_cs >= min_slots) {
                 prefetch = 0;
                 cache_slots = k8 * adj_cs;
                 env_guard.set_int("LLAMA_MOE_CHUNK_SLOTS", adj_cs);
@@ -1385,13 +1387,6 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     // Build physical memory probe from actual on-disk bundle files.
     MoeMemoryProbe probe{};
     probe.budget_mb = memory_budget_mb;
-    const int requested_ctx = cfg_ctx_size > 0 ? cfg_ctx_size : (context_size > 0 ? context_size : 4096);
-    probe.context_size = moe_clamp_context_size(requested_ctx, qwen4, qwen35, low_vmem, phys_bytes);
-    if (probe.context_size != requested_ctx) {
-        LOGw("MoE runtime: clamping context_size %d -> %d (qwen4=%d qwen35=%d low_vmem=%d ram_gb=%.1f)",
-             requested_ctx, probe.context_size, qwen4 ? 1 : 0, qwen35 ? 1 : 0, low_vmem ? 1 : 0,
-             phys_bytes / (1024.0 * 1024.0 * 1024.0));
-    }
     probe.phys_ram_bytes = phys_bytes;
     probe.is_qwen4 = qwen4;
     probe.eager_mmproj = impl->benchmark_eager_mmproj;
@@ -1442,7 +1437,19 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     }
     int min_quant_group_layers = 0;
     const std::string expert_arch = probe_experts_bundle(experts, probe, min_quant_group_layers);
-    const bool prefill_accel_arch = qwen4 || expert_arch == "qwen35moe" || expert_arch == "qwen4exp";
+    const bool is_minicpm5 = (model_filename == "minicpm5-les-hexagon.gguf") ||
+                             (expert_arch == "minicpm5_moe");
+    const int requested_ctx = cfg_ctx_size > 0 ? cfg_ctx_size : (context_size > 0 ? context_size : 4096);
+    probe.context_size = moe_clamp_context_size(
+            requested_ctx, qwen4, qwen35, low_vmem, phys_bytes, is_minicpm5);
+    if (probe.context_size != requested_ctx) {
+        LOGw("MoE runtime: clamping context_size %d -> %d (qwen4=%d qwen35=%d minicpm5=%d low_vmem=%d ram_gb=%.1f)",
+             requested_ctx, probe.context_size, qwen4 ? 1 : 0, qwen35 ? 1 : 0, is_minicpm5 ? 1 : 0,
+             low_vmem ? 1 : 0, phys_bytes / (1024.0 * 1024.0 * 1024.0));
+    }
+    probe.is_minicpm5 = is_minicpm5;
+    const bool prefill_accel_arch = qwen4 || expert_arch == "qwen35moe" ||
+                                    expert_arch == "qwen4exp" || is_minicpm5;
     if (prefill_accel_arch && !low_vmem) {
         if (!config_had_prefill_warm_rows) {
             cfg_prefill_warm_rows = 1024;
@@ -1458,11 +1465,14 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             cfg_prefill_prefetch_all_rows = 0;
         }
     }
-    // Only qwen35moe and qwen4exp support llama_model::moe_dynamic_window() and
-    // llama_model::moe_phase_reuse() (qwen3moe rejects dynamic_window and would
-    // fail context init if LLAMA_MOE_CHUNK_PAGING were left enabled).
-    const bool arch_supports_elastic =
+    // qwen35moe, qwen4exp, and minicpm5_moe all declare dynamic_window, phase_reuse,
+    // shared_pf_dec_pool, and chunk_paging in src/llama-moe-model-spec.h (qwen3moe
+    // does not). Keep hybrid-GDN KV geometry distinct from elastic capability so
+    // all-attention minicpm5_moe (28 full-attn layers, 2x128=256 KV dim) accounts
+    // for its real attention layer count instead of n/4.
+    const bool is_hybrid_gdn_arch =
         expert_arch.empty() || expert_arch == "qwen35moe" || expert_arch == "qwen4exp";
+    const bool arch_supports_elastic = is_hybrid_gdn_arch || is_minicpm5;
     if (!arch_supports_elastic) {
         if (dynamic_window || chunk_paging_on) {
             LOGi("MoE runtime: disabling elastic/chunk_paging for arch=%s (unsupported)",
@@ -1509,7 +1519,11 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         chunk_paging_on, low_vmem, baseless_pool_on, arch_supports_elastic, n_htp);
     bool shared_pf_dec_pool_on = shared_pf_eligible &&
         (explicit_shared_pf ? env_flag_enabled("LLAMA_MOE_SHARED_PF_DEC_POOL") : true);
-    probe.is_hybrid_gdn = arch_supports_elastic;
+    probe.is_hybrid_gdn = is_hybrid_gdn_arch;
+    if (is_minicpm5 && probe.n_attention_layers < 0) {
+        // MiniCPM5-15B-A2.5B: 1 leading dense attention layer (blk.0) + n_active_layers (27) MoE layers = 28.
+        probe.n_attention_layers = probe.n_active_layers + 1;
+    }
     probe.phase_reuse = phase_reuse && !dynamic_window && !chunk_paging_on && arch_supports_elastic;
     probe.chunk_paging = chunk_paging_on;
     probe.shared_pf_dec_pool = shared_pf_dec_pool_on;
@@ -1654,8 +1668,17 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     if (benchmark_cache_slots != -1) {
         impl->cache_slots = benchmark_cache_slots;
     }
-    if (impl->cache_slots < 8) {
-        throw std::invalid_argument("MoE cache window leaves fewer than 8 expert cache slots");
+    const int eff_expert = std::max(1, plan.n_expert);
+    const int eff_expert_used = std::max(1, plan.n_expert_used);
+    const int min_cache_slots = std::min(eff_expert, std::max(8, eff_expert_used));
+    if (impl->cache_slots < min_cache_slots) {
+        throw std::invalid_argument("MoE cache window leaves fewer than required expert cache slots");
+    }
+    if (impl->cache_slots + prefetch > eff_expert) {
+        if (benchmark_cache_slots != -1) {
+            throw std::invalid_argument("MoE cache window exceeds model expert count");
+        }
+        impl->cache_slots = std::max(min_cache_slots, eff_expert - prefetch);
     }
     impl->prefetch = prefetch;
     impl->custom_cache_override = (benchmark_cache_slots != -1);
@@ -1671,7 +1694,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     if (benchmark_ubatch < 1 || benchmark_ubatch > std::max(kMoeDefaultBatch, benchmark_batch)) {
         throw std::invalid_argument("Benchmark ubatch must be 1..batch");
     }
-    if (benchmark_bank < 256 && benchmark_ubatch > benchmark_bank / 8) {
+    if (benchmark_bank < eff_expert && benchmark_ubatch > benchmark_bank / eff_expert_used) {
         throw std::invalid_argument("MoE runtime: ubatch exceeds the expert bank capacity");
     }
     if (benchmark_batch < 0 || (benchmark_batch > 0 && benchmark_batch < benchmark_ubatch)) {
@@ -1903,13 +1926,14 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         }
         const int phys_avg_w = impl->cache_slots + prefetch;
         if (!mobiinfer::android_env_is_set("LLAMA_MOE_BOOT_WINDOW")) {
-            if (cfg_boot_window >= 16 && cfg_boot_window <= 256) {
+            if (cfg_boot_window >= 16 && cfg_boot_window <= eff_expert) {
                 env.set_int("LLAMA_MOE_BOOT_WINDOW", cfg_boot_window);
             } else {
-                // Start boot_window higher (min(phys_avg_W, 160)) for snappy out-of-the-box
+                // Start boot_window higher (min(phys_avg_W, min(n_expert, 160))) for snappy out-of-the-box
                 // R1 warm-up; try_prealloc_one()'s 1200 MiB RAM safety reserve still halts
                 // synchronously if device MemAvailable is tight.
-                const int auto_boot_w = std::clamp(std::min(phys_avg_w, 160), 16, 256);
+                const int boot_lo = std::min(eff_expert, std::max(16, min_cache_slots));
+                const int auto_boot_w = std::clamp(std::min(phys_avg_w, std::min(eff_expert, 160)), boot_lo, eff_expert);
                 env.set_int("LLAMA_MOE_BOOT_WINDOW", auto_boot_w);
             }
         }
@@ -1957,7 +1981,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
                     probe.n_expert, probe.n_active_layers, nonunif_budget_chunks);
             }
             if (geom.k > 0 && geom.chunk_slots > 0 && nonunif_budget_chunks > 0) {
-                physical_cache_slots = std::max(8, total_w - prefetch);
+                physical_cache_slots = std::max(min_cache_slots, total_w - prefetch);
                 impl->cache_slots = geom.total_slots - prefetch;
                 env.set_int("LLAMA_MOE_K8_BACKINGS", geom.k);
                 env.set_int("LLAMA_MOE_CHUNK_SLOTS", geom.chunk_slots);
@@ -1985,11 +2009,11 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
                 }
             }
         } else if (impl->custom_chunk_slots_override && !impl->custom_k8_backings_override) {
-            const int cs = mobiinfer::android_env_get_int_bounded("LLAMA_MOE_CHUNK_SLOTS", 0, 8, 64);
-            if (cs >= 8 && cs <= 64) {
+            const int cs = mobiinfer::android_env_get_int_bounded("LLAMA_MOE_CHUNK_SLOTS", 0, min_cache_slots, 64);
+            if (cs >= min_cache_slots && cs <= 64) {
                 int k = std::max(2, std::min(8, total_w / cs));
                 const int adj_w = k * cs;
-                if (adj_w - prefetch >= 8) {
+                if (adj_w - prefetch >= min_cache_slots) {
                     impl->cache_slots = adj_w - prefetch;
                     physical_cache_slots = impl->cache_slots;
                     env.set_int("LLAMA_MOE_K8_BACKINGS", k);
@@ -2170,7 +2194,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         !config_had_prefill_banks && !impl->custom_layer_windows &&
         prefill_accel_arch && !low_vmem &&
         phase_reuse && !dynamic_window && !chunk_paging_on && !baseless_pool_on &&
-        n_htp == 1 && probe.n_expert == 256 && min_quant_group_layers > 0;
+        n_htp == 1 && probe.n_expert > 0 && min_quant_group_layers > 0;
     const int resolved_prefill_banks =
         impl->resolve_auto_prefill_banks(cfg_prefill_banks, impl->cache_slots + prefetch);
     if (resolved_prefill_banks != cfg_prefill_banks) {
@@ -2263,10 +2287,11 @@ bool MoeRuntime::Impl::apply_vision_memory_budget(
     out_plan = moe_plan_memory(out_probe);
     int vcache = out_plan.cache_slots;
     int vpref = out_plan.prefetch;
+    const int min_vcache = std::min(std::max(1, out_plan.n_expert), std::max(8, out_plan.n_expert_used));
     chunk_paging_active = apply_planned_window_envs(
         env_guard, vcache, vpref, out_plan.chunk, chunk_paging_active,
         custom_chunk_slots_override, custom_k8_backings_override,
-        custom_budget_chunks_override);
+        custom_budget_chunks_override, min_vcache);
     if (out_plan.shared_pf_dec_pool && chunk_paging_active) {
         env_guard.set("LLAMA_MOE_SHARED_PF_DEC_POOL", "1");
     } else {

@@ -31,6 +31,21 @@ class PrefillProgressAndLongContextTest {
             )
         }
 
+        val mc5UltraLongIds = listOf(
+            "minicpm5-15b-a2.5b-q3k-compact",
+            "minicpm5-15b-a2.5b-q40"
+        )
+        for (id in mc5UltraLongIds) {
+            val m = requireNotNull(modelsById[id]) { "Missing model $id" }
+            assertFalse("$id is all-attention, not hybrid GDN", m.isHybridGdn)
+            assertTrue("$id should unlock ultra-long 128K context", m.supportsUltraLongContext)
+            assertEquals("$id should support 128K context", 131072, m.maxContextSize)
+            assertEquals(
+                listOf(4096, 8192, 16384, 32768, 65536, 131072),
+                PrefillProgress.contextPresetsFor(m.maxContextSize)
+            )
+        }
+
         val hybrid32kIds = listOf(
             "sage-a1.5",
             "q2k-full"
@@ -120,6 +135,13 @@ class PrefillProgressAndLongContextTest {
         assertEquals(kv64k, PrefillProgress.estimatedUltraLongPeakKvMb(65536, "qwen4-35b-a3b-q2k"))
         assertEquals(kv128k, PrefillProgress.estimatedUltraLongPeakKvMb(131072, "qwen4-35b-a3b"))
         assertEquals(kv128k, PrefillProgress.estimatedUltraLongPeakKvMb(131072, "qwen4-35b-a3b-q40"))
+
+        // MiniCPM5-15B-A2.5B peak KV estimate (28 full-attn layers * 544 B/tok = 15,232 B/tok):
+        // ~952 MiB @ 64K, ~1904 MiB @ 128K
+        assertEquals(952, PrefillProgress.estimatedMiniCpm5PeakKvMb(65536))
+        assertEquals(1904, PrefillProgress.estimatedMiniCpm5PeakKvMb(131072))
+        assertEquals(952, PrefillProgress.estimatedUltraLongPeakKvMb(65536, "minicpm5-15b-a2.5b-q3k-compact"))
+        assertEquals(1904, PrefillProgress.estimatedUltraLongPeakKvMb(131072, "minicpm5-15b-a2.5b-q40"))
     }
 
     @Test
@@ -154,6 +176,8 @@ class PrefillProgressAndLongContextTest {
             "qwen35-35b-a3b",
             "qwen35-35b-a3b-q2k",
             "qwen35-35b-a3b-q3km",
+            "minicpm5-15b-a2.5b-q3k-compact",
+            "minicpm5-15b-a2.5b-q40",
             "sage-a1.5",
             "q2k-full",
             "minicpm-v-4_7",
