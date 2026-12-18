@@ -3,6 +3,15 @@ package com.mobiinfer.demo
 import com.mobiinfer.demo.imagegen.ImageTool
 
 /**
+ * Reason the last completed generation stopped before emitting an EOS token.
+ */
+enum class TruncationReason {
+    NONE,
+    CONTEXT_LIMIT,
+    OUTPUT_TOKEN_LIMIT,
+}
+
+/**
  * Pure, JVM-testable bridge that maps MobiInfer-Android's in-app chat lifecycle
  * onto [LocalServerChatClient] (Issue #292 Phase 1b).
  *
@@ -285,8 +294,14 @@ internal class ServerFirstChatBridge {
         val decodeMs: Double,
         val decodeTokens: Int,
         val visionEncodeMs: Double?,
-        val truncated: Boolean,
+        val truncationReason: TruncationReason = TruncationReason.NONE,
     ) {
+        val truncated: Boolean
+            get() = truncationReason != TruncationReason.NONE
+
+        val contextTruncated: Boolean
+            get() = truncationReason == TruncationReason.CONTEXT_LIMIT
+
         val prefillRate: Double?
             get() = if (prefillMs > 0.0 && prefillTokens > 0) prefillTokens * 1000.0 / prefillMs else null
 
@@ -299,6 +314,70 @@ internal class ServerFirstChatBridge {
         private const val THINK_CLOSE = "</think>"
         private const val BASE64_ALPHABET =
             "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        internal const val CONTEXT_LIMIT_HEADROOM_TOKENS = 32
+        internal const val MIN_AUTO_CHAT_MAX_TOKENS = 512
+        internal const val MAX_AUTO_CHAT_MAX_TOKENS = 16_384
+        private const val MIN_EFFECTIVE_CONTEXT_CAP = 256
+
+        /**
+         * Resolves the per-turn output token budget for a chat request.
+         *
+         * Callers with an explicit cap (e.g., benchmarks or title generation) keep
+         * their exact budget. Interactive chat turns scale with the active context
+         * length (`4K -> 2K`, `8K -> 4K`, `16K -> 8K`, `32K..1M -> 16K`) so long
+         * answers are not prematurely clipped at 1024 tokens while runaway loops
+         * stay bounded.
+         */
+        fun resolveChatMaxTokens(
+            contextSize: Int,
+            explicitPredictLength: Int? = null,
+        ): Int {
+            if (explicitPredictLength != null && explicitPredictLength > 0) {
+                return explicitPredictLength
+            }
+            if (contextSize <= 0) {
+                return LlamaEngine.DEFAULT_PREDICT_LENGTH
+            }
+            val scaled = (contextSize / 2).coerceIn(MIN_AUTO_CHAT_MAX_TOKENS, MAX_AUTO_CHAT_MAX_TOKENS)
+            return scaled.coerceAtMost(contextSize.coerceAtLeast(MIN_EFFECTIVE_CONTEXT_CAP))
+        }
+
+        /**
+         * Belt-and-suspenders guard: returns true when a loaded model's context size
+         * diverges from the user's current context-size preference and must reload.
+         */
+        fun needsContextSizeReload(
+            isModelReady: Boolean,
+            loadedContextSize: Int?,
+            desiredContextSize: Int,
+        ): Boolean =
+            isModelReady &&
+                loadedContextSize != null &&
+                loadedContextSize > 0 &&
+                loadedContextSize != desiredContextSize
+
+        /**
+         * Distinguishes true context-window exhaustion from hitting the per-turn
+         * `max_tokens` output cap when the server returns `finish_reason = "length"`.
+         */
+        fun classifyTruncationReason(
+            finishReason: String?,
+            prefillTokens: Int,
+            decodeTokens: Int,
+            usageTotalTokens: Int = 0,
+            requestedMaxTokens: Int? = null,
+            contextLimit: Int = 0,
+        ): TruncationReason {
+            if (finishReason != "length") return TruncationReason.NONE
+            val totalTokens = maxOf(usageTotalTokens, prefillTokens + decodeTokens)
+            if (contextLimit > 0 && totalTokens >= (contextLimit - CONTEXT_LIMIT_HEADROOM_TOKENS).coerceAtLeast(1)) {
+                return TruncationReason.CONTEXT_LIMIT
+            }
+            if (requestedMaxTokens != null && requestedMaxTokens > 0 && decodeTokens >= requestedMaxTokens) {
+                return TruncationReason.OUTPUT_TOKEN_LIMIT
+            }
+            return TruncationReason.CONTEXT_LIMIT
+        }
 
         /**
          * Returns true when a model directory's `runtime.json` specifies benchmark or
@@ -390,7 +469,11 @@ internal class ServerFirstChatBridge {
             return "${ImageTool.OPEN}{\"name\":${LocalApiSnippetBuilder.jsonString(tc.name)},\"arguments\":$argsFragment}${ImageTool.CLOSE}"
         }
 
-        fun toPerformanceMetrics(completed: LocalServerChatClient.StreamEvent.Completed): TurnPerformanceMetrics {
+        fun toPerformanceMetrics(
+            completed: LocalServerChatClient.StreamEvent.Completed,
+            requestedMaxTokens: Int? = null,
+            contextLimit: Int = 0,
+        ): TurnPerformanceMetrics {
             val timings = completed.timings
             val prefillTokens = timings?.promptN?.takeIf { it > 0 }
                 ?: completed.usage?.promptTokens ?: 0
@@ -399,13 +482,21 @@ internal class ServerFirstChatBridge {
             val prefillMs = timings?.promptMs?.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
             val decodeMs = timings?.predictedMs?.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
             val visionMs = timings?.visionEncodeMs?.takeIf { it.isFinite() && it > 0.0 }
+            val truncationReason = classifyTruncationReason(
+                finishReason = completed.finishReason,
+                prefillTokens = prefillTokens,
+                decodeTokens = decodeTokens,
+                usageTotalTokens = completed.usage?.totalTokens ?: 0,
+                requestedMaxTokens = requestedMaxTokens,
+                contextLimit = contextLimit,
+            )
             return TurnPerformanceMetrics(
                 prefillMs = prefillMs,
                 prefillTokens = prefillTokens,
                 decodeMs = decodeMs,
                 decodeTokens = decodeTokens,
                 visionEncodeMs = visionMs,
-                truncated = completed.finishReason == "length",
+                truncationReason = truncationReason,
             )
         }
 

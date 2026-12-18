@@ -137,6 +137,7 @@ class LlamaEngine private constructor(
         // buffer plus shift_context() in llama_jni.cpp still keeps multi-turn
         // chats stable.
         const val DEFAULT_PREDICT_LENGTH = 1024
+        const val AUTO_PREDICT_LENGTH = -1
 
         const val MODEL_SUBDIR = ModelStorage.MODEL_SUBDIR
 
@@ -2209,6 +2210,8 @@ class LlamaEngine private constructor(
                 loadedModelId = null
                 loadedBackend = null
                 loadedBackendDescription = ""
+                loadedContextSize = 0
+                loadedKvPaged = false
                 _mmprojLoaded = false
                 _state.value = LlamaState.Error(e)
                 throw e
@@ -2484,11 +2487,15 @@ class LlamaEngine private constructor(
         prefillRate to decodeRate
     }
 
-    /** True when the last completed request hit the context limit. */
-    suspend fun wasLastGenerationTruncated(): Boolean = withContext(llamaDispatcher) {
-        lastServerTurnMetrics?.let { return@withContext it.truncated }
-        wasContextTruncatedNative()
+    /** Exact reason the last completed generation stopped early, if any. */
+    suspend fun lastGenerationTruncationReason(): TruncationReason = withContext(llamaDispatcher) {
+        lastServerTurnMetrics?.let { return@withContext it.truncationReason }
+        if (wasContextTruncatedNative()) TruncationReason.CONTEXT_LIMIT else TruncationReason.NONE
     }
+
+    /** True when the last completed request hit the context limit. */
+    suspend fun wasLastGenerationTruncated(): Boolean =
+        lastGenerationTruncationReason() == TruncationReason.CONTEXT_LIMIT
 
     /**
      * True iff the currently loaded mmproj advertises a MiniCPM-V-4.6
@@ -2936,12 +2943,18 @@ class LlamaEngine private constructor(
 
     fun sendUserPrompt(
         message: String,
-        predictLength: Int = DEFAULT_PREDICT_LENGTH
+        predictLength: Int = AUTO_PREDICT_LENGTH
     ): Flow<String> = flow {
         require(message.isNotEmpty()) { "User prompt must not be empty!" }
         check(_state.value is LlamaState.ModelReady) {
             "User prompt discarded due to: ${_state.value.javaClass.simpleName}"
         }
+
+        val activeContextSize = loadedContextSize.takeIf { it > 0 } ?: getContextSize(context)
+        val effectivePredictLength = ServerFirstChatBridge.resolveChatMaxTokens(
+            contextSize = activeContextSize,
+            explicitPredictLength = predictLength.takeIf { it > 0 },
+        )
 
         val hasAnyImages = serverFirstBridge.hasAnyImagesInConversation()
         val useServerFirst = ServerFirstChatBridge.shouldUseServerFirst(
@@ -2961,7 +2974,7 @@ class LlamaEngine private constructor(
             val (request, userMessage) = serverFirstBridge.buildTurnRequest(
                 modelId = modelId,
                 userText = message,
-                maxTokens = predictLength,
+                maxTokens = effectivePredictLength,
                 enableThinking = getEnableThinking(context),
                 temperature = getSamplingTemperature(context),
                 consumePendingImages = true,
@@ -2991,7 +3004,11 @@ class LlamaEngine private constructor(
 
                 val completed = completedRef.get()
                 if (completed != null) {
-                    lastServerTurnMetrics = ServerFirstChatBridge.toPerformanceMetrics(completed)
+                    lastServerTurnMetrics = ServerFirstChatBridge.toPerformanceMetrics(
+                        completed = completed,
+                        requestedMaxTokens = effectivePredictLength,
+                        contextLimit = activeContextSize,
+                    )
                 }
                 serverFirstBridge.commitTurn(
                     userMessage = userMessage,
@@ -3032,7 +3049,7 @@ class LlamaEngine private constructor(
         val (_, jniUserMessage) = serverFirstBridge.buildTurnRequest(
             modelId = loadedModelId ?: getSelectedModel(context).id,
             userText = message,
-            maxTokens = predictLength,
+            maxTokens = effectivePredictLength,
             enableThinking = getEnableThinking(context),
             temperature = getSamplingTemperature(context),
             consumePendingImages = true,
@@ -3055,7 +3072,7 @@ class LlamaEngine private constructor(
             }
             pendingNativeImages.clear()
 
-            processUserPrompt(message, predictLength).let { result ->
+            processUserPrompt(message, effectivePredictLength).let { result ->
                 if (result != 0) {
                     Log.e(TAG, "Failed to process user prompt: $result")
                     throw IllegalStateException("Failed to process user prompt (code: $result)")
@@ -3126,6 +3143,8 @@ class LlamaEngine private constructor(
     val currentLoadedContextSize: Int
         get() = loadedContextSize
 
+    fun getLoadedContextSize(): Int? = loadedContextSize.takeIf { it > 0 }
+
     /** Signals MainActivity to re-apply system prompt and restore chat history on return. */
     fun markSettingsChatSetupPending() {
         settingsChatSetupPending = true
@@ -3140,7 +3159,12 @@ class LlamaEngine private constructor(
     suspend fun prepareLocalApiModel(model: ModelInfo) = withContext(llamaDispatcher) {
         check(getSelectedModel(context).id == model.id)
         val reloadPending = consumeRuntimeReloadPending(context)
-        if (isReady && loadedModelId == model.id && !reloadPending) return@withContext
+        val contextStale = ServerFirstChatBridge.needsContextSizeReload(
+            isModelReady = isReady,
+            loadedContextSize = getLoadedContextSize(),
+            desiredContextSize = getContextSize(context),
+        )
+        if (isReady && loadedModelId == model.id && !reloadPending && !contextStale) return@withContext
         if (isReady || _state.value is LlamaState.Error) unloadModelInner()
         val mmproj = resolveEffectiveMmprojPath(context, model)
         loadModel(modelPath(context), mmproj, fromApiSettings = true)
