@@ -14,23 +14,33 @@ object StreamingTableMarkdown {
         val useTablePlugin: Boolean,
     )
 
+    // Zero-width space prefixed to a detached pending line after a blank line
+    // so CommonMark/Markwon always parses it as plain paragraph text rather
+    // than a table row, thematic break (`---`), setext heading, list, or
+    // blockquote until `\n` commits the line.
+    internal const val PENDING_LINE_GUARD = "\u200B"
+
     /**
      * Computes the Markdown text and renderer selection for [normalizedText].
      *
      * - When [isGenerating] is `false`, always returns the full [normalizedText]
      *   with `useTablePlugin = true` so completed or cancelled messages never
-     *   drop trailing characters.
+     *   drop trailing characters or leave preview guards behind.
      * - While [isGenerating] is `true`:
      *   1. Ignores pipe characters inside fenced code blocks (`` ``` `` / `~~~`).
      *   2. Keeps `useTablePlugin = false` until at least one complete GFM table
      *      header + matching delimiter row is committed by `\n`.
      *   3. Once a committed table exists, enables `useTablePlugin = true`. If
-     *      the active trailing line is still mid-row inside a table (or a
-     *      partial delimiter line of a subsequent table) without a terminating
-     *      `\n`, holds `renderText` at the last `\n` so the adapter deduplicates
-     *      updates until the row finishes. Once the table closes (e.g., blank
-     *      line + trailing prose), full [normalizedText] streams live while the
-     *      rendered table stays intact above it.
+     *      the active trailing non-blank line is still mid-row inside a table
+     *      (or a partial delimiter line of a subsequent table) without a
+     *      terminating `\n`, keeps the committed table(s) up to the last `\n`
+     *      intact and appends the live trailing line after a blank line with a
+     *      [PENDING_LINE_GUARD] prefix. Every character streams visibly as
+     *      plain text right below the table without mid-row column twitching or
+     *      swallowing text, and snaps into the rendered table the instant `\n`
+     *      arrives. Once the table closes (e.g., blank line + trailing prose),
+     *      full [normalizedText] streams live while the rendered table stays
+     *      intact above it.
      */
     fun plan(normalizedText: String, isGenerating: Boolean): RenderPlan {
         if (!isGenerating) {
@@ -118,13 +128,18 @@ object StreamingTableMarkdown {
         }
 
         val trailing = normalizedText.substring(lastNewline + 1)
-        val shouldHoldAtNewline =
+        if (trailing.isBlank()) {
+            return RenderPlan(renderText = normalizedText, useTablePlugin = true)
+        }
+
+        val shouldDetachPendingLine =
             (!inFence && inTable) ||
                 (!inFence && prevHeaderCols > 0 && isPotentialDelimiterPrefix(trailing))
 
-        return if (shouldHoldAtNewline) {
+        return if (shouldDetachPendingLine) {
+            val prefix = normalizedText.substring(0, lastNewline + 1)
             RenderPlan(
-                renderText = normalizedText.substring(0, lastNewline + 1),
+                renderText = "$prefix\n$PENDING_LINE_GUARD$trailing",
                 useTablePlugin = true,
             )
         } else {
