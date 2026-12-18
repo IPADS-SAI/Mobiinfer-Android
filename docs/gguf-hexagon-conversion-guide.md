@@ -153,7 +153,7 @@ What happens automatically:
 - Trunk layers `0–39` (`120` routed tensors) are extracted and packed into `experts-htp-compact/` (`11.77 GiB -> 11.80 GiB`, **`1.0027×` inflation** — only `+32 MiB` overhead!).
 - MTP layer `blk.40` stays in the stripped base GGUF.
 - `per_layer_token_embd.weight` is embedded verbatim into `models/Qwen4-35B-A3B-GSQ-RCO-Q3_K-les.gguf` and `split.*` metadata is removed so the output is a single self-contained LES base GGUF.
-- **Optional Runtime Residual Projection (`edit.safetensors`, ~1.3 MB)**: Pass `--residual-proj /path/to/edit.safetensors --residual-proj-scale 1.0` at runtime (or place it alongside the model for Android App loading) for zero-reload activation steering on HTP0.
+- **Optional Runtime Residual Projection (`edit.safetensors`, ~1.3 MB)**: Pass `--residual-proj /path/to/edit.safetensors --residual-proj-scale 1.0` at runtime (or place it alongside the model for Android App loading) for zero-reload activation steering on HTP0. To extract and validate your own benign runtime projection adapters, see [`docs/residual-projection-extraction-guide.md`](residual-projection-extraction-guide.md).
 
 > **General multi-shard GGUFs** (where routed expert tensors themselves span multiple shards): merge first with `llama-gguf-split --merge first-00001-of-0000N.gguf merged.gguf`, then run `convert_gguf_hexagon.py --model merged.gguf ...`.
 
