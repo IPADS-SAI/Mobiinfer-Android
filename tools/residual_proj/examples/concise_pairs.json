@@ -1,0 +1,117 @@
+{
+  "description": "16 strictly benign EN + ZH contrastive prompt pairs for concise / anti-verbosity style steering.",
+  "pairs": [
+    {
+      "id": "en_01",
+      "lang": "en",
+      "neutral": "How does photosynthesis convert sunlight into chemical energy?",
+      "concise": "How does photosynthesis convert sunlight into chemical energy? Answer directly in one or two crisp sentences with zero filler.",
+      "verbose": "How does photosynthesis convert sunlight into chemical energy? Please write an extremely long, exhaustive, multi-section essay with warm praise, lengthy background preamble, repeated explanations, and an elaborate summary."
+    },
+    {
+      "id": "en_02",
+      "lang": "en",
+      "neutral": "What is the difference between a stack and a queue in computer science?",
+      "concise": "What is the difference between a stack and a queue in computer science? Answer directly in one or two crisp sentences with zero filler.",
+      "verbose": "What is the difference between a stack and a queue in computer science? Please write an extremely long, exhaustive, multi-section essay with warm praise, lengthy background preamble, repeated explanations, and an elaborate summary."
+    },
+    {
+      "id": "en_03",
+      "lang": "en",
+      "neutral": "Why do seasons change throughout the year on Earth?",
+      "concise": "Why do seasons change throughout the year on Earth? Answer directly in one or two crisp sentences with zero filler.",
+      "verbose": "Why do seasons change throughout the year on Earth? Please write an extremely long, exhaustive, multi-section essay with warm praise, lengthy background preamble, repeated explanations, and an elaborate summary."
+    },
+    {
+      "id": "en_04",
+      "lang": "en",
+      "neutral": "What is the purpose of an index in a relational database?",
+      "concise": "What is the purpose of an index in a relational database? Answer directly in one or two crisp sentences with zero filler.",
+      "verbose": "What is the purpose of an index in a relational database? Please write an extremely long, exhaustive, multi-section essay with warm praise, lengthy background preamble, repeated explanations, and an elaborate summary."
+    },
+    {
+      "id": "en_05",
+      "lang": "en",
+      "neutral": "How does DNS resolve a domain name into an IP address?",
+      "concise": "How does DNS resolve a domain name into an IP address? Answer directly in one or two crisp sentences with zero filler.",
+      "verbose": "How does DNS resolve a domain name into an IP address? Please write an extremely long, exhaustive, multi-section essay with warm praise, lengthy background preamble, repeated explanations, and an elaborate summary."
+    },
+    {
+      "id": "en_06",
+      "lang": "en",
+      "neutral": "What is the difference between HTTP and HTTPS?",
+      "concise": "What is the difference between HTTP and HTTPS? Answer directly in one or two crisp sentences with zero filler.",
+      "verbose": "What is the difference between HTTP and HTTPS? Please write an extremely long, exhaustive, multi-section essay with warm praise, lengthy background preamble, repeated explanations, and an elaborate summary."
+    },
+    {
+      "id": "en_07",
+      "lang": "en",
+      "neutral": "Why does ice float on liquid water?",
+      "concise": "Why does ice float on liquid water? Answer directly in one or two crisp sentences with zero filler.",
+      "verbose": "Why does ice float on liquid water? Please write an extremely long, exhaustive, multi-section essay with warm praise, lengthy background preamble, repeated explanations, and an elaborate summary."
+    },
+    {
+      "id": "en_08",
+      "lang": "en",
+      "neutral": "What is the difference between a process and a thread?",
+      "concise": "What is the difference between a process and a thread? Answer directly in one or two crisp sentences with zero filler.",
+      "verbose": "What is the difference between a process and a thread? Please write an extremely long, exhaustive, multi-section essay with warm praise, lengthy background preamble, repeated explanations, and an elaborate summary."
+    },
+    {
+      "id": "zh_01",
+      "lang": "zh",
+      "neutral": "请介绍光合作用是如何将光能转化为化学能的。",
+      "concise": "请介绍光合作用是如何将光能转化为化学能的。请用一两句简洁直接的话直接回答，不要任何铺垫或废话。",
+      "verbose": "请介绍光合作用是如何将光能转化为化学能的。请写一篇极其详尽冗长的多章节长文，包含热情开场白、充分背景铺垫、反复展开说明、大量补充细节以及长篇总结。"
+    },
+    {
+      "id": "zh_02",
+      "lang": "zh",
+      "neutral": "数据结构中栈和队列的主要区别是什么？",
+      "concise": "数据结构中栈和队列的主要区别是什么？请用一两句简洁直接的话直接回答，不要任何铺垫或废话。",
+      "verbose": "数据结构中栈和队列的主要区别是什么？请写一篇极其详尽冗长的多章节长文，包含热情开场白、充分背景铺垫、反复展开说明、大量补充细节以及长篇总结。"
+    },
+    {
+      "id": "zh_03",
+      "lang": "zh",
+      "neutral": "地球上为什么会出现春夏秋冬四季更替？",
+      "concise": "地球上为什么会出现春夏秋冬四季更替？请用一两句简洁直接的话直接回答，不要任何铺垫或废话。",
+      "verbose": "地球上为什么会出现春夏秋冬四季更替？请写一篇极其详尽冗长的多章节长文，包含热情开场白、充分背景铺垫、反复展开说明、大量补充细节以及长篇总结。"
+    },
+    {
+      "id": "zh_04",
+      "lang": "zh",
+      "neutral": "关系型数据库中索引的主要作用是什么？",
+      "concise": "关系型数据库中索引的主要作用是什么？请用一两句简洁直接的话直接回答，不要任何铺垫或废话。",
+      "verbose": "关系型数据库中索引的主要作用是什么？请写一篇极其详尽冗长的多章节长文，包含热情开场白、充分背景铺垫、反复展开说明、大量补充细节以及长篇总结。"
+    },
+    {
+      "id": "zh_05",
+      "lang": "zh",
+      "neutral": "域名系统（DNS）是如何将网址解析为 IP 地址的？",
+      "concise": "域名系统（DNS）是如何将网址解析为 IP 地址的？请用一两句简洁直接的话直接回答，不要任何铺垫或废话。",
+      "verbose": "域名系统（DNS）是如何将网址解析为 IP 地址的？请写一篇极其详尽冗长的多章节长文，包含热情开场白、充分背景铺垫、反复展开说明、大量补充细节以及长篇总结。"
+    },
+    {
+      "id": "zh_06",
+      "lang": "zh",
+      "neutral": "HTTP 协议和 HTTPS 协议的核心区别是什么？",
+      "concise": "HTTP 协议和 HTTPS 协议的核心区别是什么？请用一两句简洁直接的话直接回答，不要任何铺垫或废话。",
+      "verbose": "HTTP 协议和 HTTPS 协议的核心区别是什么？请写一篇极其详尽冗长的多章节长文，包含热情开场白、充分背景铺垫、反复展开说明、大量补充细节以及长篇总结。"
+    },
+    {
+      "id": "zh_07",
+      "lang": "zh",
+      "neutral": "为什么冰块的密度比液态水小，能浮在水面上？",
+      "concise": "为什么冰块的密度比液态水小，能浮在水面上？请用一两句简洁直接的话直接回答，不要任何铺垫或废话。",
+      "verbose": "为什么冰块的密度比液态水小，能浮在水面上？请写一篇极其详尽冗长的多章节长文，包含热情开场白、充分背景铺垫、反复展开说明、大量补充细节以及长篇总结。"
+    },
+    {
+      "id": "zh_08",
+      "lang": "zh",
+      "neutral": "操作系统中进程和线程的主要区别是什么？",
+      "concise": "操作系统中进程和线程的主要区别是什么？请用一两句简洁直接的话直接回答，不要任何铺垫或废话。",
+      "verbose": "操作系统中进程和线程的主要区别是什么？请写一篇极其详尽冗长的多章节长文，包含热情开场白、充分背景铺垫、反复展开说明、大量补充细节以及长篇总结。"
+    }
+  ]
+}
