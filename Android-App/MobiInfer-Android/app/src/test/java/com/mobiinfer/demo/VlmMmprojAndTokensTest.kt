@@ -20,7 +20,12 @@ class VlmMmprojAndTokensTest {
 
     @Test
     fun qwen4CatalogEntriesConfigureOptionalMmprojAndDynamicVisionTokenRange() {
-        val qwen4Ids = listOf("qwen4-35b-a3b-q2k", "qwen4-35b-a3b", "qwen4-35b-a3b-q40")
+        val qwen4Ids = listOf(
+            "qwen4-35b-a3b-q2k",
+            "qwen4-35b-a3b",
+            "qwen4-35b-a3b-q40",
+            "qwen4-35b-a3b-gsq-rco-q3k",
+        )
         for (id in qwen4Ids) {
             val info = ModelInfo.AVAILABLE_MODELS.first { it.id == id }
             assertEquals("$id imageMinTokens", 64, info.imageMinTokens)

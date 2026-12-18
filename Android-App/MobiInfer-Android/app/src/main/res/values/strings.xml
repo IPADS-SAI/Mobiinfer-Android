@@ -338,6 +338,9 @@
     <string name="model_desc_qwen35_35b">Qwen3.5 35B-A3B 端侧 MoE 模型；一键下载主模型、DSpark 投机草稿、视觉投影和 40 层专家</string>
     <string name="model_desc_qwen4">Qwen4 Q3_K Compact 文本模型，包含 Hexagon 紧凑分层专家和 DFlash2 Q4_0 草稿模型。</string>
     <string name="model_desc_qwen4_q40">Qwen4 Q4_0 高精度高速端侧 MoE（40 层 Q4_0 Hexagon 专家 + DFlash2 Q4_0 草稿，约 32.8 GB，推荐 16 GB+ 内存设备）。</string>
+    <string name="model_desc_qwen4_gsq_rco_q3k">Qwen4 GSQ-RCO Q3_K 高精度端侧 MoE（Q8_0 稠密主干 + 40 层混合精度紧凑专家 + DFlash2 Q4_0 草稿，约 29.0 GB，推荐 16 GB+ 内存设备）。</string>
+    <string name="model_desc_minicpm5_q3k">MiniCPM5 15B-A2.5B 轻量级端侧 MoE（Q3_K Compact 27 层专家 + DSpark Q4_0 投机草稿，约 7.2 GB，适配 8–16 GB 内存设备）。</string>
+    <string name="model_desc_minicpm5_q4km">MiniCPM5 15B-A2.5B Q4_K_M 标准单文件 MoE（主模型 + DSpark Q4_0 草稿，约 9.4 GB，支持 12 GB+ NPU 全驻留及 Vulkan GPU / CPU 推理）。</string>
     <string name="model_desc_qwen4_q4k_retired">已停用（已由 Q4_0 替代）：已下载的本地权重可继续运行，或点击删除释放约 34.7 GB 空间。</string>
     <string name="model_desc_qwen4_q2k">Qwen4 Q2_K 端侧 MoE 低内存高速档（Fast-LES-Q4_0 稠密主干 + imatrix Q2_K 40 层专家 + DFlash2 Q4_0 草稿，约 25.0 GB）。</string>
     <string name="model_desc_qwen4_q2k_std">Qwen4 35B-A3B Q2_K 标准单文件 GGUF（约 23.8 GB，适配非骁龙 Vulkan GPU / CPU 文件映射推理）。</string>

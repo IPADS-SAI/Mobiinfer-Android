@@ -813,9 +813,40 @@ object ModelStorage {
         model.missingRequiredDraftFile(modelRootDir)?.let { return it }
         val name = model.expertsDirectory ?: return null
         val dir = File(modelRootDir, name)
-        return (listOf(File(dir, "manifest.json")) + (0 until model.expertsLayerCount).map {
-            File(dir, "layer_%03d.bin".format(Locale.ROOT, it))
-        }).firstOrNull { !it.isFile || !it.canRead() || it.length() == 0L }
+        val manifest = File(dir, "manifest.json")
+        if (!manifest.isFile || !manifest.canRead() || manifest.length() == 0L) {
+            return manifest
+        }
+        // Prefer the authoritative shard list from manifest.json so both 0-based
+        // (layer_000..layer_039) and 1-based (layer_001..layer_027 for models with
+        // a dense leading block such as MiniCPM5) bundles validate cleanly.
+        val manifestShards = MoePackageVerify.extractExpertShardPathsFromDisk(modelRootDir, name)
+        if (manifestShards != null) {
+            MoePackageVerify.findMissingPackageFile(modelRootDir, manifestShards)?.let { return it }
+            val declaredShardCount = manifestShards.size - 1 // exclude manifest.json itself
+            if (model.expertsLayerCount > 0 && declaredShardCount < model.expertsLayerCount) {
+                return manifest
+            }
+            return null
+        }
+        // Fallback for minimal/legacy manifests without an `entries` array:
+        // accept either 0-based (0 until N) or 1-based (1..N) contiguous shards.
+        val count = model.expertsLayerCount
+        if (count <= 0) return null
+        val zeroBased = (0 until count).map { File(dir, "layer_%03d.bin".format(Locale.ROOT, it)) }
+        val firstMissingZero = zeroBased.firstOrNull { !it.isFile || !it.canRead() || it.length() == 0L }
+            ?: return null
+        val oneBased = (1..count).map { File(dir, "layer_%03d.bin".format(Locale.ROOT, it)) }
+        val firstMissingOne = oneBased.firstOrNull { !it.isFile || !it.canRead() || it.length() == 0L }
+            ?: return null
+        val zeroHead = zeroBased.first()
+        val oneHead = oneBased.first()
+        val oneTail = oneBased.last()
+        return if (!zeroHead.exists() && (oneHead.exists() || oneTail.exists())) {
+            firstMissingOne
+        } else {
+            firstMissingZero
+        }
     }
 
     private val LEGACY_FILE_RENAMES: Map<String, List<Pair<String, String>>> = mapOf(

@@ -289,10 +289,10 @@ data class ModelInfo(
         }
         if (expertsDirectory == null && !isImage) {
             val tag = if (backend == RuntimeBackend.GPU_VULKAN) "GPU" else "CPU"
-            val labeledName = if (displayName.endsWith(")")) {
-                displayName.dropLast(1) + ", $tag)"
-            } else {
-                "$displayName ($tag)"
+            val labeledName = when {
+                displayName.endsWith(", NPU)") -> displayName.removeSuffix(", NPU)") + ", $tag)"
+                displayName.endsWith(")") -> displayName.dropLast(1) + ", $tag)"
+                else -> "$displayName ($tag)"
             }
             return copy(displayName = labeledName)
         }
@@ -342,6 +342,7 @@ data class ModelInfo(
         get() = id == "qwen4-35b-a3b-q2k" ||
             id == "qwen4-35b-a3b" ||
             id == "qwen4-35b-a3b-q40" ||
+            id == "qwen4-35b-a3b-gsq-rco-q3k" ||
             id == "qwen4-35b-a3b-q4k" ||
             id == "qwen35-35b-a3b" ||
             id == "qwen35-35b-a3b-q2k" ||
@@ -358,6 +359,7 @@ data class ModelInfo(
         get() = id == "qwen4-35b-a3b-q2k" ||
             id == "qwen4-35b-a3b" ||
             id == "qwen4-35b-a3b-q40" ||
+            id == "qwen4-35b-a3b-gsq-rco-q3k" ||
             id == "qwen4-35b-a3b-q4k" ||
             id == "qwen35-35b-a3b" ||
             id == "qwen35-35b-a3b-q2k" ||
@@ -380,10 +382,13 @@ data class ModelInfo(
         get() = id == "qwen4-35b-a3b-q2k" ||
             id == "qwen4-35b-a3b" ||
             id == "qwen4-35b-a3b-q40" ||
+            id == "qwen4-35b-a3b-gsq-rco-q3k" ||
             id == "qwen4-35b-a3b-q4k" ||
             id == "qwen35-35b-a3b" ||
             id == "qwen35-35b-a3b-q2k" ||
             id == "qwen35-35b-a3b-q3km" ||
+            id == "minicpm5-15b-a2.5b-q3k-compact" ||
+            id == "minicpm5-15b-a2.5b-q4km" ||
             id == "sage-a1.5" ||
             id == "qwen3-30b-a3b" ||
             id == "minicpm-v-4_7"
@@ -545,6 +550,31 @@ data class ModelInfo(
                 imageMaxTokens = 1024,
                 defaultImageScaleFactor = 1.0f
             ),
+            // Qwen4-35B-A3B GSQ-RCO Q3_K tier (Q8_0 dense backbone + 40-layer mixed-precision
+            // compact Hexagon experts + DFlash2 Q4_0 draft + optional padded Q8_0 vision
+            // projector, ~29.0 GB; near-BF16 accuracy in a Q3_K-class footprint).
+            ModelInfo(
+                id = "qwen4-35b-a3b-gsq-rco-q3k",
+                displayName = "Qwen4-35B-A3B (GSQ-RCO Q3_K, NPU)",
+                descriptionResName = "model_desc_qwen4_gsq_rco_q3k",
+                ggufFileName = "models/qwen4-les-hexagon.gguf",
+                mmprojFileName = "models/mmproj-Qwen4-35B-A3B-Q8_0-pad4320.gguf",
+                mmprojSha256 = "9fefdcf7665ecb98cb390596b375f3f4ecd32a2da25eabaa3aad08a261ecc50e",
+                mmprojOptionalForInference = true,
+                quant = "Q3_K",
+                msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-gsq-rco-q3k",
+                bundleManifestFile = "SHA256SUMS",
+                draftFileName = "models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf",
+                draftSha256 = "ba43e1c6c960162b23119a2f2d05908bac73a9893eaf15af233469685d2a7fe3",
+                draftOptionalForInference = true,
+                totalBytes = 28_986_894_129L,
+                expertsDirectory = "experts-htp-tiled",
+                expertsLayerCount = 40,
+                expertsManifestSha256 = "87f21ea81a30d8ddf9c0798882c480d25fcb5c6b9a85956e83ffb9faa2731be7",
+                imageMinTokens = 64,
+                imageMaxTokens = 1024,
+                defaultImageScaleFactor = 1.0f
+            ),
             // Qwen3.5-35B-A3B Hexagon bundle at the low-memory tier: Q2_K
             // dense weights and Q2_K/Q3_K experts, imatrix-weighted, paired with
             // the fine-tuned Q4_0 DSpark draft. 41 tiled layers (40 + MTP).
@@ -621,6 +651,43 @@ data class ModelInfo(
                 imageMaxTokens = 1024,
                 defaultImageScaleFactor = 1.0f,
                 totalBytes = 24_873_673_131L
+            ),
+            // MiniCPM5-15B-A2.5B (Q3_K Compact, NPU): text-only MoE with dense blk.0 and
+            // 27 compact Hexagon expert layers (layer_001.bin..layer_027.bin) + DSpark Q4_0
+            // draft (~7.2 GB total). Fits 8-16 GB RAM devices.
+            ModelInfo(
+                id = "minicpm5-15b-a2.5b-q3k-compact",
+                displayName = "MiniCPM5-15B-A2.5B (Q3_K Compact, NPU)",
+                descriptionResName = "model_desc_minicpm5_q3k",
+                ggufFileName = "models/minicpm5-les-hexagon.gguf",
+                quant = "Q3_K",
+                msRepo = "fengerhu1/MiniCPM5-15B-A2.5B-gguf-hexagon-q3k-compact",
+                bundleManifestFile = "SHA256SUMS",
+                draftFileName = "models/MiniCPM5-15B-A2.5B-DSpark-Q4_0.gguf",
+                draftSha256 = "ffa0c3f52030a1ce8ade3624cef06e06b2139369204cfab62c690289e2309e57",
+                draftOptionalForInference = true,
+                totalBytes = 7_242_760_037L,
+                expertsDirectory = "experts-htp-tiled",
+                expertsLayerCount = 27,
+                expertsManifestSha256 = "af44e7b14a4e5211d42ebbb3b0ccf779efbf560a57b4f6ff28cdd880c2ebb2ac"
+            ),
+            // MiniCPM5-15B-A2.5B (Q4_K_M, NPU): standard single-file GGUF + DSpark Q4_0
+            // draft (~9.4 GB total). Full-resident on 12 GB+ Snapdragon NPU and directly
+            // runnable on non-Snapdragon Vulkan GPU / CPU backends.
+            ModelInfo(
+                id = "minicpm5-15b-a2.5b-q4km",
+                displayName = "MiniCPM5-15B-A2.5B (Q4_K_M, NPU)",
+                descriptionResName = "model_desc_minicpm5_q4km",
+                ggufFileName = "models/MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
+                quant = "Q4_K_M",
+                msRepo = "fengerhu1/MiniCPM5-15B-A2.5B-gguf-hexagon-q4km",
+                bundleManifestFile = "SHA256SUMS",
+                draftFileName = "models/MiniCPM5-15B-A2.5B-DSpark-Q4_0.gguf",
+                draftSha256 = "ffa0c3f52030a1ce8ade3624cef06e06b2139369204cfab62c690289e2309e57",
+                draftOptionalForInference = true,
+                totalBytes = 9_362_209_088L,
+                expertsDirectory = null,
+                expertsLayerCount = 0
             ),
             // Full Q2_K expert pack uploaded by this project. Text-only bundle:
             // experts/ + dense/ + SHA256SUMS from fengerhu1/MiniCPM-V-4.7-35B-A3B-gguf-hexagon-q2k.
