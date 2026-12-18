@@ -63,11 +63,11 @@ All optimizations in `tools/draft_align/` are mathematically equivalent to the u
 
 ## 3. Step 1 — Build the Target Engine & Fast Dumper
 
-Build `llama`, `llama-server`, and `llama-quantize` from this repository (CUDA strongly recommended for fast rollout & dumping):
+Build `llama`, `llama-cli`, `llama-server`, and `llama-quantize` from this repository (CUDA strongly recommended for fast rollout & dumping):
 
 ```sh
 cmake -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON
-cmake --build build-cuda --target llama llama-server llama-quantize -j$(nproc)
+cmake --build build-cuda --target llama llama-cli llama-server llama-quantize -j$(nproc)
 ```
 
 Compile `dump_dflash_data_fast` against `build-cuda/bin/libllama.so`:
@@ -123,7 +123,9 @@ Notes:
 
 ---
 
-## 5. Step 3 — Fast `Q4_0` STE QAT Alignment Training
+## 5. Step 3 — Fast `Q4_0` STE QAT Alignment Training (DFlash2)
+
+> **Toolkit Scope**: Steps 1–2 (`dump_dflash_data_fast`, `rollout_and_dump_fast.py`), the `Q4_0`/`Q8_0` STE QAT kernels (`triton_q4_0.py`), and Step 4 (`llama-quantize` + E2E verification) are shared across **both DFlash2 and DSpark**. The bundled trainer (`train_dflash2_fast.py` / `dflash2_fast_pt.py`) specifically implements **Qwen4 DFlash2** (5-layer GQA + shortlist selector) training; for **DSpark**, reuse the same Stage 1–2 dumped shards and `triton_q4_0.py` QAT helpers with your DSpark Markov + `conf_proj` training loop (see Section 7.2).
 
 ### 5.1 Objective Summary
 
@@ -243,7 +245,8 @@ Typical observed improvement on held-out multi-domain prompts:
 | Setting | Recommended Value | Notes |
 |---|---|---|
 | Speculative type | `--spec-type draft-dspark` | Automatically activates `markov_w1/w2` + `conf_proj` path |
-| Target tap layers | Match `dflash.target_layer_ids` from the base DSpark GGUF metadata | Pass via `--layers <csv>` to `rollout_and_dump_fast.py` |
+| Target tap layers | Match `dflash.target_layers` from the base DSpark GGUF metadata | Pass via `--layers <csv>` to `rollout_and_dump_fast.py` |
+| Training loop | DSpark Markov (`markov_w1/w2`) + `conf_proj` BCE/CE/KL trainer | Reuses the exact Stage 1–2 `.htap.f16` / `.topk_*` shards from `rollout_and_dump_fast.py` and `triton_q4_0.py` STE QAT helpers |
 | Quantization rule (**Critical**) | Preserve `conf_proj` in FP16/FP32! | Quantizing `conf_proj.weight` (`[n_embd + markov_rank, 1]`) to 4-bit severely degrades confidence calibration |
 | Recommended `llama-quantize` command | `--tensor-type "conf_proj\.weight=f16" --tensor-type "markov_w1\.weight=q8_0"` | Keeps `DSpark` draft at `~235 MiB` (`Q4_0`) with intact confidence calibration |
 
@@ -278,7 +281,7 @@ Verify on device or host with `--spec-type draft-dspark`:
 |---|---|
 | `VERIFY first 5 seqs top-1 match < 98%` | Stage 1 rollout and Stage 2 dump used different target GGUFs, different `--n-ctx`, or non-greedy sampling. Re-run both stages with the exact same quantized GGUF. |
 | High training loss / NaN in QAT | Verify all linear weight inner dimensions are multiples of `32` (`QK4_0=32`), and keep norm weights (`attn_norm`, `ffn_norm`, `enc.output_norm`, `output_norm`) in FP32. |
-| Strong validation score but lower E2E speedup | Check that `--export-causal` matches the runtime mode (`dflash.causal`), and verify `eval_qat` was enabled so checkpoint selection reflects quantized `Q4_0` weights rather than unquantized BF16 weights. |
+| Strong validation score but lower E2E speedup | Check that `--export-causal` matches the runtime mode (`dflash.attention.causal`), and verify `eval_qat` was enabled so checkpoint selection reflects quantized `Q4_0` weights rather than unquantized BF16 weights. |
 | `train_oos > 1%` (shortlist out-of-shortlist rate) | Ensure `--sl-ids-npy` is strictly sorted, covers the target tokenizer's high-frequency tokens, and includes all special/control tokens (`--ctrl-id-range`). |
 | OOM during GPU preloading | Pass `--preload-gpu off` to stream `.htap.f16` from memory-mapped host storage instead of preloading into VRAM, or reduce `--micro-batch` to `2` (effective batch size `--eff-batch 4` is preserved automatically via gradient accumulation). |
 | `DSpark` drafts stop at 1 token after quantization | `conf_proj.weight` was quantized to `Q4_0`. Re-quantize with `--tensor-type "conf_proj\.weight=f16"`. |

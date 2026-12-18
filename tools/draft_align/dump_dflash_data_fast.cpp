@@ -37,7 +37,7 @@ static void print_usage(const char * prog) {
         "  --in-bin <path>        Input packed token sequence binary (required)\n"
         "  --out-prefix <path>    Output file prefix (required)\n"
         "  --layers <csv>         Comma-separated 0-based tap layer IDs (default: 20,24,28,32,36)\n"
-        "  --topk <int>           Number of top target logits per token, 0 to disable (default: 16)\n"
+        "  --topk <int>           Number of top target logits per token, 0..64 (0 disables, default: 16)\n"
         "  --n-ctx <int>          Context window size (default: 4096)\n"
         "  --n-batch <int>        Batch / ubatch size (default: 1024)\n"
         "  --n-gpu-layers <int>   Number of GPU layers to offload (default: 99)\n"
@@ -119,8 +119,13 @@ int main(int argc, char ** argv) {
         std::fprintf(stderr, "Invalid --layers value: %s\n", layers_csv.c_str());
         return 1;
     }
-    if (topk < 0) {
-        std::fprintf(stderr, "Invalid --topk value: %d\n", topk);
+    if (topk < 0 || topk > 64) {
+        std::fprintf(stderr, "Invalid --topk value: %d (must be in 0..64)\n", topk);
+        return 1;
+    }
+    if (n_ctx <= 0 || n_batch <= 0 || n_threads <= 0) {
+        std::fprintf(stderr, "Invalid positive integer option: n_ctx=%d n_batch=%d threads=%d\n",
+                     n_ctx, n_batch, n_threads);
         return 1;
     }
 
@@ -179,6 +184,13 @@ int main(int argc, char ** argv) {
     const int n_layer = llama_model_n_layer(model);
     const int n_tap = static_cast<int>(tap_layers.size());
     const int n_enc = n_embd * n_tap;
+
+    if (n_vocab <= 0 || n_embd <= 0 || n_layer <= 0) {
+        std::fprintf(stderr, "Invalid model dimensions: n_vocab=%d n_embd=%d n_layer=%d\n",
+                     n_vocab, n_embd, n_layer);
+        llama_model_free(model);
+        return 1;
+    }
 
     for (uint32_t lid : tap_layers) {
         if (static_cast<int>(lid) >= n_layer) {
@@ -264,6 +276,17 @@ int main(int argc, char ** argv) {
     for (int32_t s = 0; s < n_seqs; s++) {
         const auto & toks = seqs[s];
         const int L = static_cast<int>(toks.size());
+        if (L > n_ctx) {
+            wait_writer();
+            std::fprintf(stderr, "Sequence %d length %d exceeds --n-ctx %d\n", s, L, n_ctx);
+            llama_batch_free(batch);
+            std::fclose(f_htap);
+            if (f_tkid) std::fclose(f_tkid);
+            if (f_tklg) std::fclose(f_tklg);
+            llama_free(ctx);
+            llama_model_free(model);
+            return 1;
+        }
         seq_offsets[s] = done_tokens;
 
         llama_memory_clear(llama_get_memory(ctx), true);
@@ -439,9 +462,9 @@ int main(int argc, char ** argv) {
     }
 
     wait_writer();
-    std::fclose(f_htap);
-    if (f_tkid) std::fclose(f_tkid);
-    if (f_tklg) std::fclose(f_tklg);
+    if (std::fclose(f_htap) != 0) io_error = true;
+    if (f_tkid && std::fclose(f_tkid) != 0) io_error = true;
+    if (f_tklg && std::fclose(f_tklg) != 0) io_error = true;
 
     if (io_error) {
         std::fprintf(stderr, "I/O write error occurred while dumping files under %s\n", out_prefix.c_str());
@@ -478,7 +501,14 @@ int main(int argc, char ** argv) {
         std::fprintf(fm, "%s%zu", s ? "," : "", seqs[s].size());
     }
     std::fprintf(fm, "]}\n");
-    std::fclose(fm);
+    const bool meta_err = std::ferror(fm) != 0;
+    if (std::fclose(fm) != 0 || meta_err) {
+        std::fprintf(stderr, "Failed to flush/close metadata file: %s\n", meta_path.c_str());
+        llama_batch_free(batch);
+        llama_free(ctx);
+        llama_model_free(model);
+        return 1;
+    }
 
     llama_batch_free(batch);
     llama_free(ctx);

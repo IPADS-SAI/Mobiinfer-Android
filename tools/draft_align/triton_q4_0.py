@@ -1,11 +1,12 @@
 """Fused Triton GGML Q4_0 / Q8_0 fake quantization with pure-PyTorch fallback.
 
-Matches GGML quantize_row_q4_0_ref and quantize_row_q8_0_ref bit-for-bit
-(including IEEE-754 half-precision scale rounding and signed max-abs convention).
+Implements the GGML Q4_0 (QK4_0=32, FP16 scale, signed max-abs convention) and
+Q8_0 (QK8_0=32, FP16 scale, round-to-nearest-even) block quantization schemes.
+The fused Triton kernels match the PyTorch reference implementations bit-for-bit.
 
 When Triton and CUDA are available, executes in a single fused GPU kernel
 (~90x faster than Python reshape/argmax loops). On CPU-only hosts or systems
-without Triton, transparently falls back to bit-exact PyTorch reference kernels.
+without Triton, transparently falls back to the PyTorch reference kernels.
 """
 
 import torch

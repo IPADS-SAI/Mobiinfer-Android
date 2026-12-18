@@ -129,7 +129,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--agent-mult", type=int, default=1, help="Upsampling multiplier for 'agent' bucket")
     ap.add_argument("--seed", type=int, default=1061)
     ap.add_argument("--eval-causal", action="store_true", help="Evaluate using causal intra-block attention")
-    ap.add_argument("--export-causal", action="store_true", help="Write dflash.causal=1 when exporting GGUF")
+    ap.add_argument("--export-causal", action="store_true", help="Write dflash.attention.causal=1 when exporting GGUF")
     ap.add_argument("--eval-b1", type=int, default=6, help="First validation block size (default: 6 -> n_draft=5)")
     ap.add_argument("--eval-b2", type=int, default=7, help="Second validation block size (default: 7 -> n_draft=6)")
     ap.add_argument("--eff-batch", type=int, default=4, help="Effective sequences per optimizer step (default: 4)")
@@ -469,14 +469,14 @@ def main() -> int:
         T = block_size - 1
         js_s = torch.zeros(T, dtype=torch.long, device=device)
         nb = 0
-        valid_items = [(sn, si, sm) for (sn, si, sm) in items if sm["len"] - sm["pref_len"] >= 10]
+        valid_items = [(sn, si, sm) for (sn, si, sm) in items if sm["len"] - sm["pref_len"] >= max(10, block_size + 2)]
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
             for st in range(0, len(valid_items), eval_bs):
                 grp = valid_items[st : st + eval_bs]
                 ancs, lens, kept = [], [], []
                 for sn, si, sm in grp:
                     off, L, pref = sm["offset"], sm["len"], sm["pref_len"]
-                    a = torch.arange(pref, L - 8, 4, device=device)[:40]
+                    a = torch.arange(pref, L - block_size, 4, device=device)[:40]
                     if a.numel() == 0:
                         continue
                     ancs.append(a)
@@ -1004,7 +1004,19 @@ def main() -> int:
                 f"ss_now={ss_now:.2f} train_oos={oos_pct:.3f}%]",
                 flush=True,
             )
-        eval_and_save(f"ep{ep}")
+        if not val_buckets:
+            if is_main:
+                best_tag = f"ep{ep}_final_ema" if ema_params is not None else f"ep{ep}_final_raw"
+                if ema_params is not None:
+                    best_state = {k: ema_params[k].detach().cpu().clone() if k in ema_params else v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                    best_head = ema_head.detach().cpu().clone() if args.train_head else None
+                else:
+                    best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                    best_head = lm_head_param.detach().cpu().clone() if args.train_head else None
+            if is_ddp:
+                dist.barrier()
+        else:
+            eval_and_save(f"ep{ep}")
 
     if is_main:
         model.load_state_dict(best_state)

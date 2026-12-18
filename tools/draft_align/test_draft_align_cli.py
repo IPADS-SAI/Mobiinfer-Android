@@ -63,6 +63,51 @@ class DraftAlignCLITest(unittest.TestCase):
         with self.assertRaises(ValueError):
             rollout_mod.parse_gpu_ids("  ")
 
+    def test_start_servers_cleans_up_on_health_failure(self):
+        from unittest import mock
+
+        ap = rollout_mod.build_arg_parser()
+        with tempfile.TemporaryDirectory() as td:
+            args = ap.parse_args([
+                "--tgt-model", "model.gguf",
+                "--src-prompt-dir", td,
+                "--out-dir", td,
+                "--gpus", "0,1",
+            ])
+            fake_procs = []
+
+            class FakeProc:
+                def __init__(self):
+                    self.terminated = False
+                    self.waited = False
+
+                def poll(self):
+                    return None if not self.terminated else 0
+
+                def send_signal(self, sig):
+                    self.terminated = True
+
+                def wait(self, timeout=None):
+                    self.waited = True
+                    return 0
+
+            def fake_popen(cmd, **kwargs):
+                self.assertIn("--no-ui", cmd)
+                self.assertNotIn("--no-webui", cmd)
+                p = FakeProc()
+                fake_procs.append(p)
+                return p
+
+            with mock.patch.object(rollout_mod.subprocess, "Popen", side_effect=fake_popen), \
+                 mock.patch.object(rollout_mod, "_wait_health", side_effect=[True, False]):
+                with self.assertRaises(RuntimeError):
+                    rollout_mod._start_servers(None, args, [0, 1])
+
+            self.assertEqual(len(fake_procs), 2)
+            for p in fake_procs:
+                self.assertTrue(p.terminated)
+                self.assertTrue(p.waited)
+
     def test_discover_and_load_prompt_shards(self):
         with tempfile.TemporaryDirectory() as td:
             # 1. JSONL shard

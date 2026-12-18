@@ -126,7 +126,10 @@ class DFlash2LayerFast(nn.Module):
         p = f"blk.{idx}."
 
         def P(name, fp32=False):
-            arr = np.array(tensors[p + name].data, dtype=np.float32)
+            t = tensors[p + name]
+            if t.tensor_type.name not in ("F16", "F32"):
+                raise ValueError(f"--init-f16 tensor {t.name} must be F16/F32, got {t.tensor_type.name}")
+            arr = np.array(t.data, dtype=np.float32)
             return nn.Parameter(torch.from_numpy(arr) if fp32 else torch.from_numpy(arr).to(torch.bfloat16))
 
         self.in_norm = P("attn_norm.weight", fp32=True)
@@ -175,7 +178,10 @@ class DFlash2FullModelFast(nn.Module):
         tensors = {t.name: t for t in reader.tensors}
 
         def P(name, fp32=False):
-            arr = np.array(tensors[name].data, dtype=np.float32)
+            t = tensors[name]
+            if t.tensor_type.name not in ("F16", "F32"):
+                raise ValueError(f"--init-f16 tensor {t.name} must be F16/F32, got {t.tensor_type.name}")
+            arr = np.array(t.data, dtype=np.float32)
             return nn.Parameter(torch.from_numpy(arr) if fp32 else torch.from_numpy(arr).to(torch.bfloat16))
 
         self.fc = P("fc.weight")
@@ -238,6 +244,12 @@ class DFlash2FullModelFast(nn.Module):
             self._rope_cache[dev] = cached
         return cached
 
+    def _get_pos_arange(self, min_len: int) -> torch.Tensor:
+        if self.pos_arange.numel() < min_len:
+            sz = max(8192, ((min_len + 511) // 512) * 512)
+            self.pos_arange = torch.arange(sz, device=self.pos_arange.device, dtype=torch.long)
+        return self.pos_arange
+
     def _build_split_mask(self, anc_pad: torch.Tensor, L: int, B: int, causal: bool) -> torch.Tensor:
         """Build [M, 1, K_blk*B, L + K_blk*B] boolean attention mask for SDPA."""
         M, K_blk = anc_pad.shape
@@ -245,7 +257,7 @@ class DFlash2FullModelFast(nn.Module):
         KB = K_blk * B
 
         # Context half: token (m, k, b) attends to context j < anc_pad[m, k]
-        j_ctx = self.pos_arange[:L].view(1, 1, L)                     # [1, 1, L]
+        j_ctx = self._get_pos_arange(L)[:L].view(1, 1, L)             # [1, 1, L]
         ctx_ok = j_ctx < anc_pad.unsqueeze(-1)                        # [M, K_blk, L]
         ctx_mask = ctx_ok.unsqueeze(2).expand(M, K_blk, B, L).reshape(M, KB, L)
 
@@ -290,7 +302,7 @@ class DFlash2FullModelFast(nn.Module):
         cos_tbl, sin_tbl = self._get_rope_table(max_pos)
         cos_ctx = cos_tbl[:L].unsqueeze(1)                      # [L, 1, 32]
         sin_ctx = sin_tbl[:L].unsqueeze(1)
-        pos_blk = anc_pad.unsqueeze(-1) + self.pos_arange[:B].view(1, 1, B)  # [M, K_blk, B]
+        pos_blk = anc_pad.unsqueeze(-1) + self._get_pos_arange(B)[:B].view(1, 1, B)  # [M, K_blk, B]
         cos_blk = cos_tbl[pos_blk].unsqueeze(-2)                # [M, K_blk, B, 1, 32]
         sin_blk = sin_tbl[pos_blk].unsqueeze(-2)
 
@@ -355,10 +367,16 @@ class DFlash2FullModelFast(nn.Module):
                 write_t(p + "ffn_gate.weight", layer.w_gate)
                 write_t(p + "ffn_up.weight", layer.w_up)
                 write_t(p + "ffn_down.weight", layer.w_down)
-            # Patch dflash.causal metadata flag in-place when present
-            if "dflash.causal" in reader.fields:
-                fld = reader.fields["dflash.causal"]
-                base_addr = reader.data.__array_interface__["data"][0]
-                val_addr = fld.parts[fld.data[0]].__array_interface__["data"][0]
-                f.seek(val_addr - base_addr)
-                f.write(struct.pack("<B", 1 if causal else 0))
+            # Patch dflash.attention.causal (or legacy dflash.causal) BOOL flag in-place when present
+            for causal_key in ("dflash.attention.causal", "dflash.causal"):
+                if causal_key in reader.fields:
+                    fld = reader.fields[causal_key]
+                    if fld.types != [gguf.GGUFValueType.BOOL]:
+                        raise ValueError(
+                            f"Expected GGUF BOOL for {causal_key!r}, got {fld.types!r}"
+                        )
+                    base_addr = reader.data.__array_interface__["data"][0]
+                    val_addr = fld.parts[fld.data[0]].__array_interface__["data"][0]
+                    f.seek(val_addr - base_addr)
+                    f.write(struct.pack("<B", 1 if causal else 0))
+                    break

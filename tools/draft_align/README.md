@@ -1,8 +1,11 @@
 # `tools/draft_align` — Accelerated Draft Quant-Drift Alignment Toolkit
 
-Self-contained toolkit for aligning speculative decoding draft models (**DFlash2** / **DSpark**) to a quantized target GGUF (`Q2_K`, `Q3_K_COMPACT`, `GSQ-RCO-Q3_K`, `Q4_0`, `Q4_K_M`, etc.) via on-policy rollouts, bit-exact hidden-state / top-K logit dumping, and fused `Q4_0`/`Q8_0` STE quantization-aware training (QAT).
+Self-contained toolkit for aligning speculative decoding draft models to a quantized target GGUF (`Q2_K`, `Q3_K_COMPACT`, `GSQ-RCO-Q3_K`, `Q4_0`, `Q4_K_M`, etc.) via on-policy rollouts, bit-exact hidden-state / top-K logit dumping, and fused `Q4_0`/`Q8_0` STE quantization-aware training (QAT).
 
-See the full methodology, loss formulations, and model-specific recipes in [`docs/draft-quant-drift-alignment-guide.md`](../../docs/draft-quant-drift-alignment-guide.md).
+- **Shared across DFlash2 & DSpark**: `dump_dflash_data_fast.cpp`, `build_dump_tool.sh`, `rollout_and_dump_fast.py`, and `triton_q4_0.py`.
+- **DFlash2-specific trainer**: `dflash2_fast_pt.py` and `train_dflash2_fast.py` (Qwen4 5-layer GQA + shortlist selector).
+
+See the full methodology, loss formulations, and model-specific recipes (including MiniCPM5 `DSpark` `conf_proj` quantization rules) in [`docs/draft-quant-drift-alignment-guide.md`](../../docs/draft-quant-drift-alignment-guide.md).
 
 ---
 
@@ -22,10 +25,10 @@ See the full methodology, loss formulations, and model-specific recipes in [`doc
 
 ## Prerequisites
 
-- **C++ build** of this repository (`llama`, `llama-server`, `llama-quantize`), e.g. with CUDA (`-DGGML_CUDA=ON`) or CPU:
+- **C++ build** of this repository (`llama`, `llama-cli`, `llama-server`, `llama-quantize`), e.g. with CUDA (`-DGGML_CUDA=ON`) or CPU:
   ```sh
   cmake -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON
-  cmake --build build-cuda --target llama llama-server llama-quantize -j$(nproc)
+  cmake --build build-cuda --target llama llama-cli llama-server llama-quantize -j$(nproc)
   ```
 - **Python 3.10+**:
   ```sh

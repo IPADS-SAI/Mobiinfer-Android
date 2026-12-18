@@ -154,41 +154,45 @@ def _wait_health(requests_mod, port: int, timeout: int = 240) -> bool:
 def _start_servers(requests_mod, args, gpus: List[int]) -> Tuple[List[Tuple[int, int, subprocess.Popen]], List]:
     procs = []
     log_files = []
-    for idx, g in enumerate(gpus):
-        port = args.base_port + idx
-        env = os.environ.copy()
-        env["CUDA_VISIBLE_DEVICES"] = str(g)
-        cmd = [
-            args.llama_server,
-            "-m", args.tgt_model,
-            "-ngl", str(args.n_gpu_layers),
-            "-fa", "on",
-            "-c", str(args.ctx_size),
-            "-np", str(args.slots),
-            "--host", "127.0.0.1",
-            "--port", str(port),
-            "-t", "8",
-            "--no-webui",
-        ]
-        if args.draft_gguf:
-            cmd += [
-                "--spec-type", args.spec_type,
-                "-md", args.draft_gguf,
-                "-ngld", str(args.n_gpu_layers),
-                "--spec-draft-n-max", str(args.spec_n_max),
+    try:
+        for idx, g in enumerate(gpus):
+            port = args.base_port + idx
+            env = os.environ.copy()
+            env["CUDA_VISIBLE_DEVICES"] = str(g)
+            cmd = [
+                args.llama_server,
+                "-m", args.tgt_model,
+                "-ngl", str(args.n_gpu_layers),
+                "-fa", "on",
+                "-c", str(args.ctx_size),
+                "-np", str(args.slots),
+                "--host", "127.0.0.1",
+                "--port", str(port),
+                "-t", "8",
+                "--no-ui",
             ]
-        log_path = os.path.join(args.out_dir, f"srv_g{g}.log")
-        lf = open(log_path, "w", encoding="utf-8")
-        log_files.append(lf)
-        p = subprocess.Popen(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT)
-        procs.append((g, port, p))
+            if args.draft_gguf:
+                cmd += [
+                    "--spec-type", args.spec_type,
+                    "-md", args.draft_gguf,
+                    "-ngld", str(args.n_gpu_layers),
+                    "--spec-draft-n-max", str(args.spec_n_max),
+                ]
+            log_path = os.path.join(args.out_dir, f"srv_g{g}.log")
+            lf = open(log_path, "w", encoding="utf-8")
+            log_files.append(lf)
+            p = subprocess.Popen(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT)
+            procs.append((g, port, p))
 
-    print(f"Waiting for {len(procs)} llama-server instances on GPUs {gpus}...", flush=True)
-    for g, port, p in procs:
-        if not _wait_health(requests_mod, port, timeout=300):
-            raise RuntimeError(f"Server on GPU {g} (port {port}) failed to become healthy; check srv_g{g}.log")
-    print("All servers healthy!", flush=True)
-    return procs, log_files
+        print(f"Waiting for {len(procs)} llama-server instances on GPUs {gpus}...", flush=True)
+        for g, port, p in procs:
+            if not _wait_health(requests_mod, port, timeout=300):
+                raise RuntimeError(f"Server on GPU {g} (port {port}) failed to become healthy; check srv_g{g}.log")
+        print("All servers healthy!", flush=True)
+        return procs, log_files
+    except Exception:
+        _stop_servers(procs, log_files)
+        raise
 
 
 def _stop_servers(procs: List[Tuple[int, int, subprocess.Popen]], log_files: List):
