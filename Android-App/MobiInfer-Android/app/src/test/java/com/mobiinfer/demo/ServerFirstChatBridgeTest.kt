@@ -419,4 +419,106 @@ class ServerFirstChatBridgeTest {
         )
         assertFalse(ServerFirstChatBridge.isRecoverableClientError(IOException("broken pipe")))
     }
+
+    @Test
+    fun resolveChatMaxTokensPreservesExplicitOverridesAndScalesWithContext() {
+        // Explicit callers (benchmarks, title generation) keep their exact cap.
+        assertEquals(128, ServerFirstChatBridge.resolveChatMaxTokens(1_048_576, explicitPredictLength = 128))
+        assertEquals(160, ServerFirstChatBridge.resolveChatMaxTokens(4_096, explicitPredictLength = 160))
+        assertEquals(512, ServerFirstChatBridge.resolveChatMaxTokens(131_072, explicitPredictLength = 512))
+
+        // Auto scaling for interactive chat (explicitPredictLength = null or <= 0).
+        assertEquals(256, ServerFirstChatBridge.resolveChatMaxTokens(256))
+        assertEquals(512, ServerFirstChatBridge.resolveChatMaxTokens(1_024))
+        assertEquals(1_024, ServerFirstChatBridge.resolveChatMaxTokens(2_048))
+        assertEquals(2_048, ServerFirstChatBridge.resolveChatMaxTokens(4_096))
+        assertEquals(4_096, ServerFirstChatBridge.resolveChatMaxTokens(8_192))
+        assertEquals(8_192, ServerFirstChatBridge.resolveChatMaxTokens(16_384))
+        assertEquals(16_384, ServerFirstChatBridge.resolveChatMaxTokens(32_768))
+        assertEquals(16_384, ServerFirstChatBridge.resolveChatMaxTokens(131_072))
+        assertEquals(16_384, ServerFirstChatBridge.resolveChatMaxTokens(1_048_576))
+        assertEquals(16_384, ServerFirstChatBridge.resolveChatMaxTokens(1_048_576, explicitPredictLength = -1))
+        assertEquals(LlamaEngine.DEFAULT_PREDICT_LENGTH, ServerFirstChatBridge.resolveChatMaxTokens(0))
+    }
+
+    @Test
+    fun toPerformanceMetricsDistinguishesOutputTokenLimitFromContextLimit() {
+        // 1. Normal EOS stop -> NONE.
+        val stopped = LocalServerChatClient.StreamEvent.Completed(
+            finishReason = "stop",
+            timings = LocalServerChatClient.ServerTimings(promptN = 128, promptMs = 50.0, predictedN = 256, predictedMs = 4000.0),
+            usage = LocalServerChatClient.ServerUsage(promptTokens = 128, completionTokens = 256, totalTokens = 384),
+        )
+        val stoppedMetrics = ServerFirstChatBridge.toPerformanceMetrics(stopped, requestedMaxTokens = 16_384, contextLimit = 1_048_576)
+        assertEquals(TruncationReason.NONE, stoppedMetrics.truncationReason)
+        assertFalse(stoppedMetrics.truncated)
+        assertFalse(stoppedMetrics.contextTruncated)
+
+        // 2. Hit per-turn max_tokens (1024/1024) on 1M context -> OUTPUT_TOKEN_LIMIT, NOT CONTEXT_LIMIT!
+        val outputCap1024 = LocalServerChatClient.StreamEvent.Completed(
+            finishReason = "length",
+            timings = LocalServerChatClient.ServerTimings(promptN = 80, promptMs = 30.0, predictedN = 1024, predictedMs = 25_000.0),
+            usage = LocalServerChatClient.ServerUsage(promptTokens = 80, completionTokens = 1024, totalTokens = 1104),
+        )
+        val outputCapMetrics = ServerFirstChatBridge.toPerformanceMetrics(
+            outputCap1024,
+            requestedMaxTokens = 1024,
+            contextLimit = 1_048_576,
+        )
+        assertEquals(TruncationReason.OUTPUT_TOKEN_LIMIT, outputCapMetrics.truncationReason)
+        assertTrue(outputCapMetrics.truncated)
+        assertFalse(outputCapMetrics.contextTruncated)
+
+        // 3. Hit scaled 16384 per-turn cap on 1M context -> OUTPUT_TOKEN_LIMIT.
+        val outputCap16k = LocalServerChatClient.StreamEvent.Completed(
+            finishReason = "length",
+            timings = LocalServerChatClient.ServerTimings(promptN = 500, promptMs = 100.0, predictedN = 16_384, predictedMs = 400_000.0),
+            usage = LocalServerChatClient.ServerUsage(promptTokens = 500, completionTokens = 16_384, totalTokens = 16_884),
+        )
+        val outputCap16kMetrics = ServerFirstChatBridge.toPerformanceMetrics(
+            outputCap16k,
+            requestedMaxTokens = 16_384,
+            contextLimit = 1_048_576,
+        )
+        assertEquals(TruncationReason.OUTPUT_TOKEN_LIMIT, outputCap16kMetrics.truncationReason)
+        assertFalse(outputCap16kMetrics.contextTruncated)
+
+        // 4. Multi-turn cached prompt filling context window (usage.totalTokens >= ctx - 32) -> CONTEXT_LIMIT.
+        val trueCtxHit = LocalServerChatClient.StreamEvent.Completed(
+            finishReason = "length",
+            timings = LocalServerChatClient.ServerTimings(promptN = 40, promptMs = 20.0, predictedN = 250, predictedMs = 6000.0),
+            usage = LocalServerChatClient.ServerUsage(promptTokens = 3820, completionTokens = 250, totalTokens = 4070),
+        )
+        val trueCtxMetrics = ServerFirstChatBridge.toPerformanceMetrics(
+            trueCtxHit,
+            requestedMaxTokens = 2048,
+            contextLimit = 4096,
+        )
+        assertEquals(TruncationReason.CONTEXT_LIMIT, trueCtxMetrics.truncationReason)
+        assertTrue(trueCtxMetrics.truncated)
+        assertTrue(trueCtxMetrics.contextTruncated)
+
+        // 5. finish_reason="length" stopping well below requestedMaxTokens -> conservative CONTEXT_LIMIT fallback.
+        val earlyCtxStop = LocalServerChatClient.StreamEvent.Completed(
+            finishReason = "length",
+            timings = LocalServerChatClient.ServerTimings(promptN = 100, promptMs = 40.0, predictedN = 200, predictedMs = 5000.0),
+        )
+        val earlyCtxMetrics = ServerFirstChatBridge.toPerformanceMetrics(
+            earlyCtxStop,
+            requestedMaxTokens = 16_384,
+            contextLimit = 131_072,
+        )
+        assertEquals(TruncationReason.CONTEXT_LIMIT, earlyCtxMetrics.truncationReason)
+        assertTrue(earlyCtxMetrics.contextTruncated)
+    }
+
+    @Test
+    fun needsContextSizeReloadDetectsDivergentLoadedContext() {
+        assertFalse(ServerFirstChatBridge.needsContextSizeReload(false, 4096, 1_048_576))
+        assertFalse(ServerFirstChatBridge.needsContextSizeReload(true, null, 1_048_576))
+        assertFalse(ServerFirstChatBridge.needsContextSizeReload(true, 0, 1_048_576))
+        assertFalse(ServerFirstChatBridge.needsContextSizeReload(true, 1_048_576, 1_048_576))
+        assertTrue(ServerFirstChatBridge.needsContextSizeReload(true, 4096, 1_048_576))
+        assertTrue(ServerFirstChatBridge.needsContextSizeReload(true, 131_072, 16_384))
+    }
 }

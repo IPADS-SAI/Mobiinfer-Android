@@ -321,6 +321,7 @@
     <string name="prefill_progress_with_rate">Reading prompt… %1$d / %2$d (%3$d tok/s)</string>
     <string name="prefill_progress_no_rate">Reading prompt… %1$d / %2$d</string>
     <string name="context_limit_reached">Context limit reached; the reply was truncated. Increase the context length in Model Manager.</string>
+    <string name="output_limit_reached">Single-turn reply length limit reached. Send "continue" to keep generating.</string>
     <string name="model_pause">Pause</string>
     <string name="model_resume">Resume</string>
     <string name="model_delete">Delete</string>

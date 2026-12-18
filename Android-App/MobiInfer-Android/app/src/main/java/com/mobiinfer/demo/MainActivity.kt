@@ -2144,7 +2144,12 @@ class MainActivity : AppCompatActivity() {
         }
         val selected = LlamaEngine.getSelectedModel(applicationContext)
         val budgetReload = LlamaEngine.consumeRuntimeReloadPending(applicationContext)
-        if (isModelReady && loadedModelId == selected.id && !budgetReload) return true
+        val contextStale = ServerFirstChatBridge.needsContextSizeReload(
+            isModelReady = isModelReady,
+            loadedContextSize = engine.getLoadedContextSize(),
+            desiredContextSize = LlamaEngine.getContextSize(applicationContext),
+        )
+        if (isModelReady && loadedModelId == selected.id && !budgetReload && !contextStale) return true
         pendingMediaUri = uri
         pendingMediaFromShare = fromShare
         if (!LlamaEngine.modelsExist(applicationContext, selected)) {
@@ -2367,10 +2372,15 @@ class MainActivity : AppCompatActivity() {
         // A changed memory budget is only consumed while loading the model, so
         // force one reload on the next request instead of reusing the old one.
         val budgetReload = LlamaEngine.consumeRuntimeReloadPending(applicationContext)
+        val contextStale = ServerFirstChatBridge.needsContextSizeReload(
+            isModelReady = isModelReady,
+            loadedContextSize = engine.getLoadedContextSize(),
+            desiredContextSize = LlamaEngine.getContextSize(applicationContext),
+        )
         CriticalLog.log(
             "chat",
             "handleUserInput: isModelReady=$isModelReady loaded=$loadedModelId " +
-                "selected=${selected.id} budgetReload=$budgetReload " +
+                "selected=${selected.id} budgetReload=$budgetReload contextStale=$contextStale " +
                 "expectedTool=${lastSystemPromptHadImageTool}"
         )
         // isModelReady only says *a* model is loaded; it says nothing about
@@ -2382,7 +2392,7 @@ class MainActivity : AppCompatActivity() {
         val appliedTool = lastSystemPromptHadImageTool
         val promptStaleForTool = appliedTool != null &&
             appliedTool != LlamaEngine.isImageToolEnabled(applicationContext)
-        if (isModelReady && loadedModelId == selected.id && !budgetReload && !promptStaleForTool) {
+        if (isModelReady && loadedModelId == selected.id && !budgetReload && !contextStale && !promptStaleForTool) {
             clearAttachedDocument()
             sendPrompt(userMsg, attachedDoc = effectiveDoc, promptOverride = promptOverride)
             return
@@ -2973,8 +2983,17 @@ class MainActivity : AppCompatActivity() {
                             decodeTokensPerSecond = decodeRate,
                             totalMs = totalMs
                         ) else null
-                        val contextTruncated = cause == null &&
-                            runCatching { engine.wasLastGenerationTruncated() }.getOrDefault(false)
+                        val truncationReason = if (cause == null) {
+                            try {
+                                engine.lastGenerationTruncationReason()
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Throwable) {
+                                TruncationReason.NONE
+                            }
+                        } else {
+                            TruncationReason.NONE
+                        }
                         withContext(Dispatchers.Main) {
                             val index = messages.indexOfFirst { it.id == aiMsgId }
                             if (index >= 0) {
@@ -2993,12 +3012,22 @@ class MainActivity : AppCompatActivity() {
                             chatAdapter.submitList(messages.toList())
                             enableInput(true)
                             followStreamingIfAtBottom()
-                            if (contextTruncated) {
-                                Toast.makeText(
-                                    this@MainActivity,
-                                    R.string.context_limit_reached,
-                                    Toast.LENGTH_LONG
-                                ).show()
+                            when (truncationReason) {
+                                TruncationReason.CONTEXT_LIMIT -> {
+                                    Toast.makeText(
+                                        this@MainActivity,
+                                        R.string.context_limit_reached,
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                                TruncationReason.OUTPUT_TOKEN_LIMIT -> {
+                                    Toast.makeText(
+                                        this@MainActivity,
+                                        R.string.output_limit_reached,
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                                TruncationReason.NONE -> Unit
                             }
                         }
                         persistCurrentConversation()
