@@ -1776,7 +1776,7 @@ class ModelManagerActivity : AppCompatActivity() {
         val notice = if (modelAdapter.stateOf(model.id) == ModelRowState.READY ||
             modelAdapter.stateOf(model.id) == ModelRowState.UPDATE_AVAILABLE
         ) {
-            getString(R.string.model_switched_lazy, model.displayName)
+            getString(R.string.model_switched_lazy, ModelFamilyGroup.localizedDisplayName(this, model))
         } else {
             getString(R.string.model_not_downloaded_hint)
         }

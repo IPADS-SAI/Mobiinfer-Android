@@ -345,7 +345,15 @@
     <string name="model_desc_qwen35_35b">Qwen3.5 35B-A3B on-device MoE; downloads main model, DSpark draft, vision projector and 40 expert layers</string>
     <string name="model_desc_qwen4">Qwen4-35B-A3B Q3_K Compact on-device MoE; downloads main model, compact 40-layer Hexagon experts and DFlash2 Q4_0 draft</string>
     <string name="model_desc_qwen4_q40">Qwen4-35B-A3B Q4_0 high-precision on-device MoE (40-layer Q4_0 Hexagon experts + DFlash2 Q4_0 draft, ~32.8 GB; recommended for 16 GB+ RAM devices)</string>
-    <string name="model_desc_qwen4_gsq_rco_q3k">Qwen4-35B-A3B GSQ-RCO Q3_K high-accuracy on-device MoE (Q8_0 dense + 40-layer mixed-precision compact Hexagon experts + DFlash2 Q4_0 draft, ~29.0 GB; recommended for 16 GB+ RAM devices)</string>
+    <string name="model_desc_qwen4_gsq_rco_q3k">Max IQ flagship tier: GSQ-RCO mixed-precision (Q8_0 dense backbone + 40-layer compact Hexagon experts + DFlash2 draft, ~29.0 GB); near-BF16 intelligence, recommended for 16 GB+ RAM devices.</string>
+    <string name="model_tier_q2k_fast">Q2_K Fast</string>
+    <string name="model_tier_q3k_fast">Q3_K Fast</string>
+    <string name="model_tier_q3k_balanced">Q3_K Balanced</string>
+    <string name="model_tier_q3km_balanced">Q3_K_M Balanced</string>
+    <string name="model_tier_q3_high">Q3 High</string>
+    <string name="model_tier_q40_high">Q4_0 High</string>
+    <string name="model_tier_q4km_high">Q4_K_M High</string>
+    <string name="model_tier_max_iq">Max IQ</string>
     <string name="model_desc_minicpm5_q3k">MiniCPM5-15B-A2.5B lightweight on-device MoE (27-layer Q3_K Compact Hexagon experts + DSpark Q4_0 draft, ~7.2 GB; fits 8–16 GB RAM devices)</string>
     <string name="model_desc_minicpm5_q4km">MiniCPM5-15B-A2.5B Q4_K_M high-precision on-device MoE (27-layer Hexagon tiled experts + DSpark Q4_0 draft, ~10.2 GB; full-resident on 12 GB+ or elastic cache on 8 GB+ RAM)</string>
     <string name="model_desc_minicpm5_q4km_std">MiniCPM5-15B-A2.5B Q4_K_M standard single-file GGUF (~9.1 GB, for non-Snapdragon Vulkan GPU / CPU mmap inference)</string>

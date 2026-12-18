@@ -555,7 +555,7 @@ data class ModelInfo(
             // projector, ~29.0 GB; near-BF16 accuracy in a Q3_K-class footprint).
             ModelInfo(
                 id = "qwen4-35b-a3b-gsq-rco-q3k",
-                displayName = "Qwen4-35B-A3B (GSQ-RCO Q3_K, NPU)",
+                displayName = "Qwen4-35B-A3B (Max IQ · GSQ-RCO, NPU)",
                 descriptionResName = "model_desc_qwen4_gsq_rco_q3k",
                 ggufFileName = "models/qwen4-les-hexagon.gguf",
                 mmprojFileName = "models/mmproj-Qwen4-35B-A3B-Q8_0-pad4320.gguf",
