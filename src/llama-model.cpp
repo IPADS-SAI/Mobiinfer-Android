@@ -3467,6 +3467,7 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
         return it == group_slots.end() ? prefill_alloc_cap : it->second;
     };
 
+    int n_compact_resident = 0;
     auto create_routed_tensor = [&](const LLM_TN_IMPL & tensor_name,
                                     const std::initializer_list<int64_t> & dims,
                                     int flags) {
@@ -3499,6 +3500,9 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
             return tensor;
         }
         if (!moe_slot_bank_enabled()) {
+            if (ml.try_mark_resident_expert_compact(tensor)) {
+                ++n_compact_resident;
+            }
             return tensor;
         }
         if (!entry) {
@@ -3558,6 +3562,11 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
         layer.ffn_down_exps = create_routed_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il),
                 { n_ff_exp_il, n_embd, n_expert }, flags);
         create_routed_gate_up(layer, il, n_ff_exp_il, flags);
+    }
+
+    if (!moe_slot_bank_enabled() && n_compact_resident > 0 && !ml.no_alloc) {
+        LLAMA_LOG_INFO("%s: auto-marked %d resident Q3_K routed expert tensor(s) as Q3_K_COMPACT\n",
+            __func__, n_compact_resident);
     }
 
     // 每组一个物理 base，组内后层是它的 view（RAM = base，而不是每组一个 base × 组内层数）。

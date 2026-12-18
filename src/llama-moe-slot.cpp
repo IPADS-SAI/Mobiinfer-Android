@@ -403,6 +403,7 @@ llama_moe_slot_runtime::impl::impl(const llama_model & model) :
     }
     init_shared_pf_routes();
     init_dsp_slot_tables();
+    try_preload_full_resident_identity();
     {
         int n_ds_active = 0;
         int n_ds_enabled = 0;
@@ -2135,6 +2136,9 @@ bool llama_moe_slot_runtime::prefill_cache_warmed() const {
 }
 
 void llama_moe_slot_runtime::prefetch_first_layer(int n_rows) {
+    if (pimpl && pimpl->full_resident_identity_active.load(std::memory_order_acquire)) {
+        return;
+    }
     if (n_rows <= lookahead_prefetch_max_rows() || !pimpl->prefill_pf_active()) {
         return;
     }
@@ -2229,6 +2233,9 @@ void llama_moe_slot_runtime::cancel_first_layer_prefetch() {
 }
 
 void llama_moe_slot_runtime::prealloc_pf_delta_pool_async() {
+    if (pimpl && pimpl->full_resident_identity_active.load(std::memory_order_acquire)) {
+        return;
+    }
     pimpl->prealloc_pf_delta_pool_async();
 }
 
@@ -2575,6 +2582,9 @@ bool llama_moe_slot_runtime::arm_l0_lut(
 
 void llama_moe_slot_runtime::prefetch_anchor(const int32_t * tokens, int32_t n_tokens) {
     if (!momentum_state || !pimpl || !tokens || n_tokens <= 0) {
+        return;
+    }
+    if (pimpl->full_resident_identity_active.load(std::memory_order_acquire)) {
         return;
     }
     if (pimpl->decode_active.load(std::memory_order_acquire) != 0) {
@@ -3071,6 +3081,12 @@ void llama_moe_slot_runtime::impl::release_protected_layer_locked() {
 
 void llama_moe_slot_runtime::impl::invalidate_dsp_fastpath_layer(layer_state & st) {
     bool changed = st.dsp_fastpath_ready.exchange(false, std::memory_order_acq_rel);
+    if (st.full_resident_identity_ready.exchange(false, std::memory_order_acq_rel)) {
+        changed = true;
+    }
+    if (full_resident_identity_active.exchange(false, std::memory_order_acq_rel)) {
+        changed = true;
+    }
     if (st.stage2_hot.exchange(false, std::memory_order_acq_rel)) {
         changed = true;
     }
@@ -3084,9 +3100,12 @@ void llama_moe_slot_runtime::impl::invalidate_dsp_fastpath_layer(layer_state & s
 }
 
 void llama_moe_slot_runtime::impl::invalidate_all_dsp_fastpath() {
-    bool any = false;
+    bool any = full_resident_identity_active.exchange(false, std::memory_order_acq_rel);
     for (auto & st : layers) {
         if (st.dsp_fastpath_ready.exchange(false, std::memory_order_acq_rel)) {
+            any = true;
+        }
+        if (st.full_resident_identity_ready.exchange(false, std::memory_order_acq_rel)) {
             any = true;
         }
         if (st.stage2_hot.exchange(false, std::memory_order_acq_rel)) {
@@ -3101,6 +3120,180 @@ void llama_moe_slot_runtime::impl::invalidate_all_dsp_fastpath() {
     if (any) {
         dsp_fastpath_gen.fetch_add(1, std::memory_order_release);
     }
+}
+
+bool llama_moe_slot_runtime::impl::can_full_resident_identity() const {
+    if (!env.dsp_slot_fastpath || decode_window <= 0 || n_expert <= 0 ||
+        shared_decode_cache || direct_buft || matmul_split > 0 ||
+        chunk_paging || env.verify_slot || first_moe_layer < 0) {
+        return false;
+    }
+    int n_enabled = 0;
+    std::unordered_set<const void *> seen_bases;
+    for (const auto & st : layers) {
+        if (!st.enabled) {
+            continue;
+        }
+        ++n_enabled;
+        if (st.slab_released || st.k8_missing != 0 || st.window_width < n_expert ||
+            st.dec_bindings.empty()) {
+            return false;
+        }
+        if (st.tiled.index && !st.tiled.index->materialized.empty()) {
+            if (st.tiled.index->materialized.size() < (size_t) n_expert) {
+                return false;
+            }
+            for (int32_t pos = 0; pos < n_expert; ++pos) {
+                if (!st.tiled.index->materialized[(size_t) pos]) {
+                    return false;
+                }
+            }
+        }
+        for (const auto & b : st.dec_bindings) {
+            if (!b.tensor || !b.tensor->data || b.tensor->ne[2] < n_expert) {
+                return false;
+            }
+        }
+        if (!seen_bases.insert(st.dec_bindings[0].tensor->data).second) {
+            return false;
+        }
+    }
+    return n_enabled > 0;
+}
+
+bool llama_moe_slot_runtime::impl::try_preload_full_resident_identity() {
+    if (!can_full_resident_identity()) {
+        return false;
+    }
+    const int64_t t0 = now_ns();
+    size_t total_bytes = 0;
+    int n_layers_loaded = 0;
+
+    std::vector<int32_t> id_table((size_t) n_expert);
+    for (int32_t e = 0; e < n_expert; ++e) {
+        id_table[(size_t) e] = e;
+    }
+
+    auto rollback_all = [&]() {
+        invalidate_all_dsp_fastpath();
+        for (auto & st : layers) {
+            if (!st.enabled) {
+                continue;
+            }
+            std::lock_guard<std::mutex> lk(st.mutex);
+            if (st.manager) {
+                st.manager->release_selected();
+                st.manager->reset_binding();
+            }
+            clear_layer_cache(st);
+            st.dec_warmed_once.store(false, std::memory_order_release);
+            st.dec_warmed_wide.store(false, std::memory_order_release);
+        }
+    };
+
+    for (size_t il = 0; il < layers.size(); ++il) {
+        auto & st = layers[il];
+        if (!st.enabled) {
+            continue;
+        }
+        std::vector<pending_install> pending;
+        pending.reserve((size_t) n_expert);
+        std::vector<llama_moe::slot_manager::ticket> tickets;
+
+        if (st.manager) {
+            tickets.reserve((size_t) n_expert);
+            bool acquire_ok = true;
+            {
+                std::lock_guard<std::mutex> lk(st.mutex);
+                for (int32_t e = 0; e < n_expert; ++e) {
+                    const auto r = st.manager->acquire(e, {0, 0}, llama_moe::slot_manager::origin::prewarm, true);
+                    if (!r.owner || r.request.slot != e) {
+                        st.manager->release_selected();
+                        st.manager->reset_binding();
+                        acquire_ok = false;
+                        break;
+                    }
+                    tickets.push_back(r.request);
+                    pending.push_back({ e, e, r.request, 0 });
+                }
+            }
+            if (!acquire_ok) {
+                rollback_all();
+                return false;
+            }
+        } else {
+            for (int32_t e = 0; e < n_expert; ++e) {
+                pending.push_back({ e, e, {}, 0 });
+            }
+        }
+
+        try {
+            install_pending(st, pending, /*window_mode=*/true);
+        } catch (...) {
+            if (st.manager) {
+                const auto err = std::current_exception();
+                std::lock_guard<std::mutex> lk(st.mutex);
+                for (const auto & req : tickets) {
+                    const auto ctx = handoff_request({0, 0, (int32_t) il, 0, "prewarm", 0, "window"}, req);
+                    finish_managed(st, req, ctx, false, err);
+                }
+            }
+            rollback_all();
+            throw;
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(st.mutex);
+            if (st.manager) {
+                for (const auto & req : tickets) {
+                    const auto ctx = handoff_request({0, 0, (int32_t) il, 0, "prewarm", 0, "window"}, req);
+                    finish_managed(st, req, ctx, true, nullptr);
+                }
+            } else {
+                for (int32_t e = 0; e < n_expert; ++e) {
+                    st.expert_to_slot[(size_t) e] = e;
+                    st.slot_to_expert[(size_t) e] = e;
+                    st.slot_age[(size_t) e] = st.touch_age();
+                }
+            }
+            if (st.dsp_slot_table) {
+                ggml_backend_tensor_set(st.dsp_slot_table, id_table.data(), 0,
+                                        (size_t) n_expert * sizeof(int32_t));
+            }
+            st.dsp_fastpath_ready.store(true, std::memory_order_release);
+            st.full_resident_identity_ready.store(true, std::memory_order_release);
+            st.dec_warmed_once.store(true, std::memory_order_release);
+            st.dec_warmed_wide.store(true, std::memory_order_release);
+        }
+        total_bytes += layer_expert_bytes(st) * (size_t) n_expert;
+        ++n_layers_loaded;
+    }
+
+    full_resident_identity_active.store(true, std::memory_order_release);
+    was_window.store(true, std::memory_order_release);
+    prewarm_ready = true;
+    dsp_fastpath_gen.fetch_add(1, std::memory_order_release);
+
+    const double ms = (double) (now_ns() - t0) / 1e6;
+    const double mib = (double) total_bytes / (1024.0 * 1024.0);
+    const double bw = ms > 0.0 ? mib / (ms / 1000.0) : 0.0;
+    moe_log("full-resident-identity: preloaded %d layers x %d experts (%.1f MiB in %.0f ms, %.1f MiB/s) — 1-split bypass active",
+            n_layers_loaded, (int) n_expert, mib, ms, bw);
+    return true;
+}
+
+bool llama_moe_slot_runtime::full_resident_identity() const {
+    return pimpl && pimpl->full_resident_identity_active.load(std::memory_order_acquire);
+}
+
+bool llama_moe_slot_runtime::layer_full_resident_identity(int layer) const {
+    if (!full_resident_identity() || layer < 0 || layer >= (int) pimpl->layers.size()) {
+        return false;
+    }
+    const auto & st = pimpl->layers[(size_t) layer];
+    return st.enabled && !st.slab_released && st.k8_missing == 0 &&
+           st.window_width >= pimpl->n_expert &&
+           st.full_resident_identity_ready.load(std::memory_order_acquire);
 }
 
 bool llama_moe_slot_runtime::impl::try_activate_dsp_fastpath_locked(layer_state & st, int layer) {
@@ -3618,6 +3811,9 @@ bool llama_moe_slot_runtime::begin_graph_step(uint64_t epoch, int n_rows) {
         return false;
     }
     pimpl->active_step_epoch = epoch;
+    if (pimpl->full_resident_identity_active.load(std::memory_order_acquire)) {
+        return false;
+    }
     return begin_stage2_step(n_rows);
 }
 
@@ -3743,7 +3939,8 @@ int32_t llama_moe_slot_runtime::dsp_fastpath_layer_count() const {
     }
     int32_t count = 0;
     for (const auto & st : pimpl->layers) {
-        if (st.dsp_fastpath_ready.load(std::memory_order_acquire) && st.dsp_slot_table) {
+        if (st.full_resident_identity_ready.load(std::memory_order_acquire) ||
+            (st.dsp_fastpath_ready.load(std::memory_order_acquire) && st.dsp_slot_table)) {
             ++count;
         }
     }

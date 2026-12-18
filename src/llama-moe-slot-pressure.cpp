@@ -1124,6 +1124,7 @@ size_t llama_moe_slot_runtime::impl::current_pressure_target() const {
 /// zero window_width also makes prefill_warm_rows() compute a negative cache
 /// capacity and silently disables prompt-tail warming.
 void llama_moe_slot_runtime::impl::restore_layer_window_layout() {
+    invalidate_all_dsp_fastpath();
     for (size_t il = 0; il < layers.size(); ++il) {
         auto & st = layers[il];
         if (!st.enabled || il >= layer_width.size()) {

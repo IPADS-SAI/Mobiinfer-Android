@@ -1127,6 +1127,7 @@ struct llama_moe_slot_runtime::impl {
     ggml_context_ptr dsp_slot_ctx;
     ggml_backend_buffer_ptr dsp_slot_buf;
     std::atomic<uint64_t> dsp_fastpath_gen{0};
+    std::atomic<bool>     full_resident_identity_active{false};
     llama_moe_slot_runtime * owner_runtime = nullptr;
     int32_t stage2_max_ids = 0;
     int32_t stage2_n_tables = 0;
@@ -1441,6 +1442,7 @@ struct llama_moe_slot_runtime::impl {
         // Stage-1 DSP resident slot-table fast-path (non-null once initialized).
         ggml_tensor * dsp_slot_table = nullptr;
         std::atomic<bool> dsp_fastpath_ready{false};
+        std::atomic<bool> full_resident_identity_ready{false};
         // Stage-2 DSP int16 slot table + hit log + persistent op descriptor.
         ggml_tensor * stage2_slot_table = nullptr;
         ggml_tensor * stage2_hit_log    = nullptr;
@@ -1949,6 +1951,8 @@ struct llama_moe_slot_runtime::impl {
     void sync_pf_dsp();
     void reset_pf_delta_cursors();
     void init_dsp_slot_tables();
+    bool can_full_resident_identity() const;
+    bool try_preload_full_resident_identity();
     void sync_stage2_slot_table_locked(layer_state & st);
     void mark_stage2_table_dirty(layer_state & st);
     void mark_all_stage2_tables_dirty();

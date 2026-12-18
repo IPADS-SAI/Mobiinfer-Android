@@ -123,6 +123,10 @@ struct llama_model_loader {
     };
 
     std::map<ggml_backend_buffer_type_t, ggml_context_ptr, ggml_backend_buft_comparator> ctx_map;
+    // Tensors marked pending compact Q3_K before buffer allocation; any still
+    // unallocated when the loader is destroyed (e.g., no_alloc fit or error)
+    // are unmarked to avoid leaking pending tokens in the backend registry.
+    std::vector<std::pair<ggml_backend_buffer_type_t, struct ggml_tensor *>> pending_compact_tensors;
 
     // track tensors that had to be moved for debugging:
     size_t n_tensors_moved = 0;
@@ -145,6 +149,7 @@ struct llama_model_loader {
         const llama_model_kv_override * param_overrides_p,
         const llama_model_tensor_buft_override * param_tensor_buft_overrides_p,
         bool partial_load = false);
+    ~llama_model_loader();
 
     template<typename T>
     typename std::enable_if<std::is_integral<T>::value, bool>::type
@@ -218,6 +223,11 @@ struct llama_model_loader {
         enum ggml_type experts_type,
         size_t bytes_per_expert,
         bool compact_q3k);
+
+    // Best-effort auto-compact marking for resident single-file 3D MoE Q3_K
+    // routed expert tensors (used exclusively by GGML_OP_MUL_MAT_ID).
+    // Returns true if the backend accepted compact Q3_K layout.
+    bool try_mark_resident_expert_compact(struct ggml_tensor * tensor);
 
     // Make dst a view of src so later backend alloc only pays for src.
     // dst may be a smaller / different quant of the same expert geometry.

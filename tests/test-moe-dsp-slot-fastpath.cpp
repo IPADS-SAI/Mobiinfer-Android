@@ -6,6 +6,7 @@
 #include "ggml-cpu.h"
 #include "ggml-hexagon.h"
 #include "htp-moe-slot-map.h"
+#include "htp-repack.h"
 #include "llama-moe-env.h"
 
 #include <algorithm>
@@ -507,6 +508,57 @@ static void test_stage2_donor_steal_and_prewarm_invalidation() {
     CHECK(donor.dirty.load(), "dirty mark arriving during/after scan must not be lost");
 }
 
+static void test_q3k_compact_3d_inplace_repack_roundtrip(int64_t ne0, int64_t ne1, int64_t ne2) {
+    const size_t raw_slice = ggml_row_size(GGML_TYPE_Q3_K, ne0) * (size_t) ne1;
+    const size_t slab_size = htp_q3k_compact_slab_size((uint32_t) ne0);
+    const size_t compact_slice = (size_t) ((ne1 + 31) / 32) * slab_size;
+    CHECK(compact_slice >= raw_slice, "compact slice (%zu) must be >= raw slice (%zu)", compact_slice, raw_slice);
+
+    const size_t raw_total = raw_slice * (size_t) ne2;
+    const size_t alloc_total = std::max(compact_slice * (size_t) ne2, raw_total);
+    std::vector<uint8_t> original(raw_total);
+    for (size_t i = 0; i < raw_total; ++i) {
+        original[i] = (uint8_t) ((i * 73u + 19u) ^ (i >> 5));
+    }
+
+    // Simulate ggml_hexagon_tensor_repack_with_buf back-to-front single-slice in-place repack.
+    std::vector<uint8_t> buf(alloc_total, 0xCC);
+    std::memcpy(buf.data(), original.data(), raw_total);
+    std::vector<uint8_t> scratch(raw_slice);
+    for (int64_t s = ne2 - 1; s >= 0; --s) {
+        std::memcpy(scratch.data(), buf.data() + (size_t) s * raw_slice, raw_slice);
+        htp_repack_q3k_compact(buf.data() + (size_t) s * compact_slice, scratch.data(), ne0, ne1);
+    }
+
+    // Verify full 3D tensor bit-exact unpack via htp_unpack_q3k_compact.
+    ggml_tensor t{};
+    t.type  = GGML_TYPE_Q3_K;
+    t.ne[0] = ne0;
+    t.ne[1] = ne1;
+    t.ne[2] = ne2;
+    t.ne[3] = 1;
+    t.nb[0] = ggml_type_size(GGML_TYPE_Q3_K);
+    t.nb[1] = ggml_row_size(GGML_TYPE_Q3_K, ne0);
+    t.nb[2] = t.nb[1] * ne1;
+    t.nb[3] = t.nb[2] * ne2;
+    t.data  = buf.data();
+
+    std::vector<uint8_t> recovered(raw_total, 0);
+    htp_unpack_q3k_compact(recovered.data(), &t, 0, raw_total);
+    CHECK(recovered == original,
+          "3D Q3_K_COMPACT in-place repack/unpack mismatch for [%lld, %lld, %lld]",
+          (long long) ne0, (long long) ne1, (long long) ne2);
+
+    // Also verify partial mid-slice unpack at slice 2.
+    if (ne2 > 2) {
+        std::vector<uint8_t> slice2(raw_slice, 0);
+        htp_unpack_q3k_compact(slice2.data(), &t, 2 * raw_slice, raw_slice);
+        CHECK(std::memcmp(slice2.data(), original.data() + 2 * raw_slice, raw_slice) == 0,
+              "partial slice-2 Q3_K_COMPACT unpack mismatch for [%lld, %lld, %lld]",
+              (long long) ne0, (long long) ne1, (long long) ne2);
+    }
+}
+
 int main() {
     test_env_flag();
     test_contract_all_hit_and_miss();
@@ -517,6 +569,9 @@ int main() {
     test_ggml_get_rows_i32_graph(256, 8, 6, false);
     test_ggml_get_rows_i32_graph(256, 8, 6, true);
     test_ggml_get_rows_i32_graph(128, 8, 8, false);
+    test_q3k_compact_3d_inplace_repack_roundtrip(512, 64, 5);
+    test_q3k_compact_3d_inplace_repack_roundtrip(256, 48, 5);
+    test_q3k_compact_3d_inplace_repack_roundtrip(2048, 32, 3);
     std::printf("PASS: test-moe-dsp-slot-fastpath (all checks)\n");
     return 0;
 }

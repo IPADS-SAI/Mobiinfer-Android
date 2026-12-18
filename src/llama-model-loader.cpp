@@ -1387,6 +1387,7 @@ void llama_model_loader::virtualize_expert_tensor(        ggml_tensor * tensor,
         if (!mark || !mark(it->first, tensor)) {
             throw std::runtime_error(format("backend cannot allocate compact Q3_K expert tensor '%s'", name.c_str()));
         }
+        pending_compact_tensors.emplace_back(it->first, tensor);
     }
     // 把张量从 weights_map 摘掉，这样 load_all_data 不会去 gguf 里找它 —— 专家的
     // 内容来自 experts，由 preadv 运行时写入。
@@ -1398,6 +1399,53 @@ void llama_model_loader::virtualize_expert_tensor(        ggml_tensor * tensor,
     LLAMA_LOG_INFO("%s: virtualized %s from %lld experts to %lld slots (%.2f MiB)\n",
         __func__, name.c_str(), (long long) n_expert, (long long) n_slots,
         ggml_nbytes(tensor) / 1024.0 / 1024.0);
+}
+
+llama_model_loader::~llama_model_loader() {
+    using unmark_fn = void (*)(ggml_backend_buffer_type_t, ggml_tensor *);
+    for (const auto & item : pending_compact_tensors) {
+        ggml_backend_buffer_type_t buft = item.first;
+        ggml_tensor * tensor = item.second;
+        if (!buft || !tensor || tensor->buffer != nullptr) {
+            continue;
+        }
+        auto * dev = ggml_backend_buft_get_device(buft);
+        auto * reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        auto unmark = reg ? (unmark_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_unmark_moe_expert_compact") : nullptr;
+        if (unmark) {
+            unmark(buft, tensor);
+        }
+    }
+}
+
+bool llama_model_loader::try_mark_resident_expert_compact(struct ggml_tensor * tensor) {
+    if (!tensor || tensor->type != GGML_TYPE_Q3_K || tensor->buffer || tensor->view_src ||
+            tensor->ne[2] <= 0 || tensor->ne[3] != 1) {
+        return false;
+    }
+    const char * name = ggml_get_name(tensor);
+    if (!name || !name[0]) {
+        return false;
+    }
+    ggml_backend_buffer_type_t buft = nullptr;
+    for (const auto & item : ctx_map) {
+        if (item.second && ggml_get_tensor(item.second.get(), name) == tensor) {
+            buft = item.first;
+            break;
+        }
+    }
+    if (!buft) {
+        return false;
+    }
+    auto * dev = ggml_backend_buft_get_device(buft);
+    auto * reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    using mark_fn = bool (*)(ggml_backend_buffer_type_t, ggml_tensor *);
+    auto mark = reg ? (mark_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_mark_moe_expert_compact") : nullptr;
+    if (!mark || !mark(buft, tensor)) {
+        return false;
+    }
+    pending_compact_tensors.emplace_back(buft, tensor);
+    return true;
 }
 
 void llama_model_loader::alias_expert_slot_tensor(ggml_tensor * dst, ggml_tensor * src, size_t byte_offs) {

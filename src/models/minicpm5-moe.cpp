@@ -302,7 +302,8 @@ llama_model_minicpm5_moe::graph::graph(const llama_model & model, const llm_grap
         } else {
             ggml_tensor * router_logits = nullptr;
             const bool cur_layer_dsp_fastpath = moe_slots &&
-                (moe_slots->layer_dsp_slot_table(il, (int) ubatch.n_tokens) != nullptr ||
+                (moe_slots->layer_full_resident_identity(il) ||
+                 moe_slots->layer_dsp_slot_table(il, (int) ubatch.n_tokens) != nullptr ||
                  moe_slots->layer_dsp_stage2_eligible(il, (int) ubatch.n_tokens));
             const bool use_trained = lookahead && has_trained_pred && !cur_layer_dsp_fastpath &&
                 ubatch.n_tokens <= (uint32_t) moe_slots->lookahead_prefetch_max_rows() &&

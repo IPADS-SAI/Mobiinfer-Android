@@ -489,6 +489,143 @@ void reject_invalid_raw_packs() {
         require(rejected, "invalid raw pack accepted");
     }
 }
+void test_full_resident_identity_and_shrink() {
+    const int experts = 64;
+    const auto ref = run(false, false, false, false, -1, experts);
+
+    auto run_identity_case = [&](bool dynamic, bool managed, bool disable_fastpath, bool do_shrink, bool do_park) {
+        TempDir tmp("moe-full-res-id");
+        const std::string path = make_model(tmp, true, false, /*inverse_order=*/true, experts);
+        const std::string & pack = tmp.path;
+        unsetenv("LLAMA_MOE_PREWARM");
+        unsetenv("LLAMA_MOE_PREWARM_PIN");
+        unsetenv("LLAMA_MOE_LAYER_WINDOWS");
+        setenv("LLAMA_MOE_MATMUL_SPLIT", "0", 1);
+        setenv("LLAMA_MOE_WINDOW_MAX_ROWS", "1", 1);
+        setenv("LLAMA_MOE_DECODE_SPLIT_OVERLAP", "0", 1);
+        setenv("LLAMA_MOE_PREFILL_BANKS", "1", 1);
+        setenv("LLAMA_MOE_PREFILL_PREFETCH", "0", 1);
+        setenv("LLAMA_MOE_PREFILL_SPLIT", "0", 1);
+        setenv("LLAMA_MOE_DECODE_WINDOW", std::to_string(experts).c_str(), 1);
+        setenv("LLAMA_MOE_DYNAMIC_WINDOW", dynamic ? "1" : "0", 1);
+        setenv("LLAMA_MOE_OWNERSHIP_GROUP", "1", 1);
+        setenv("LLAMA_MOE_EXPERT_READY", managed ? "1" : "0", 1);
+        setenv("LLAMA_MOE_SLAB_EXPERIMENT", "0", 1);
+        setenv("LLAMA_MOE_SLAB_POOL", "0", 1);
+        setenv("LLAMA_MOE_SLAB_FALLBACK_W", "0", 1);
+        setenv("LLAMA_MOE_LOOKAHEAD_PREFETCH", "0", 1);
+        setenv("LLAMA_MOE_IO_THREADS", "2", 1);
+        setenv("LLAMA_MOE_DSP_SLOT_FASTPATH", disable_fastpath ? "0" : "1", 1);
+        setenv("LLAMA_MOE_PARK_WINDOW", do_park ? "1" : "0", 1);
+
+        auto mp = llama_model_default_params();
+        mp.n_gpu_layers = 0;
+        mp.use_mmap = mp.use_extra_bufts = false;
+        mp.load_mode = LLAMA_LOAD_MODE_NONE;
+        mp.moe_experts_path = pack.c_str();
+        mp.moe_slot_bank = experts;
+
+        std::vector<std::string> splits;
+        llama_model_loader loader(nullptr, nullptr, nullptr, path, splits, nullptr, false, false, false, false, nullptr, nullptr);
+        synthetic_moe m(mp);
+        m.load_hparams(loader);
+        m.load_vocab(loader);
+        m.load_stats(loader);
+        require(m.load_tensors(loader), "full-resident tensor load");
+
+        struct obs_ctx {
+            trace tr;
+            int slot_op_count = 0;
+            static bool cb(ggml_tensor * t, bool ask, void * ud) {
+                auto * self = static_cast<obs_ctx *>(ud);
+                if (ask && t && (std::strncmp(t->name, "ffn_moe_slots", 13) == 0)) {
+                    ++self->slot_op_count;
+                }
+                return trace::observe(t, ask, &self->tr);
+            }
+        } obs;
+
+        auto cp = llama_context_default_params();
+        cp.n_ctx = 32;
+        cp.n_batch = cp.n_ubatch = 8;
+        cp.n_threads = cp.n_threads_batch = 2;
+        cp.offload_kqv = cp.op_offload = false;
+        cp.cb_eval = obs_ctx::cb;
+        cp.cb_eval_user_data = &obs;
+
+        llama_context_ptr ctx(llama_init_from_model(&m, cp));
+        require(ctx != nullptr, "full-resident context init");
+
+        llama_moe_io_telemetry telem{};
+        const bool io_active_init = llama_moe_get_io_telemetry(ctx.get(), &telem);
+        if (disable_fastpath) {
+            require(io_active_init, "DSP_SLOT_FASTPATH=0 must keep full-resident identity off");
+            return;
+        }
+        require(!io_active_init, "W == n_expert must activate full-resident identity bypass");
+        require(llama_moe_window_max_rows(ctx.get()) == 0, "full-resident identity must lift window_max_rows cap");
+        require(llama_moe_window_width(ctx.get()) == experts, "full-resident window width mismatch");
+
+        // Run exact same prefill(3) + decode(1) + decode(1) sequence as run()
+        auto run_seq = [&]() {
+            int pos = 0;
+            for (const std::vector<llama_token> & batch : { std::vector<llama_token>{3, 19, 7}, {2}, {4} }) {
+                std::string err;
+                std::vector<float> logits;
+                require(decode_all_logits(ctx.get(), &m, batch, pos, logits, err), err);
+                obs.tr.logits.insert(obs.tr.logits.end(), logits.begin(), logits.end());
+                pos += (int) batch.size();
+            }
+            // Also verify a 2-row speculative verify batch runs cleanly with 0 slot ops
+            // when full-resident identity is active (and matches post-shrink/post-park).
+            std::string err;
+            std::vector<float> verify_logits;
+            require(decode_all_logits(ctx.get(), &m, {5, 6}, pos, verify_logits, err), err);
+        };
+        run_seq();
+
+        require(obs.slot_op_count == 0, "full-resident identity must emit zero ffn_moe_slots ops");
+        require(obs.tr.ids.size() >= ref.ids.size() &&
+                std::equal(ref.ids.begin(), ref.ids.end(), obs.tr.ids.begin()),
+                "full-resident expert IDs mismatch");
+        obs.tr.weights.resize(ref.weights.size());
+        obs.tr.routed.resize(ref.routed.size());
+        require(max_abs_diff(obs.tr.weights, ref.weights) < 1e-6, "full-resident router weights mismatch");
+        require(max_abs_diff(obs.tr.routed, ref.routed) < 1e-6, "full-resident routed outputs mismatch");
+        require(max_abs_diff(obs.tr.logits, ref.logits) < 1e-6, "full-resident logits mismatch");
+
+        if (do_shrink) {
+            require(llama_moe_resize_window(ctx.get(), 24) == 0, "elastic shrink 64 -> 24 failed");
+            require(llama_moe_window_width(ctx.get()) == 24, "shrunk window width mismatch");
+            require(llama_moe_get_io_telemetry(ctx.get(), &telem), "shrink below n_expert must exit full-resident identity");
+            llama_memory_clear(llama_get_memory(ctx.get()), true);
+            obs.tr = {};
+            obs.slot_op_count = 0;
+            run_seq();
+            require(obs.slot_op_count > 0, "shrunk mode must re-attach ffn_moe_slots ops");
+            require(max_abs_diff(obs.tr.logits, ref.logits) < 1e-6, "post-shrink logits mismatch");
+        }
+        if (do_park) {
+            llama_moe_park_expert_memory(ctx.get());
+            require(llama_moe_get_io_telemetry(ctx.get(), &telem), "park must exit full-resident identity");
+            llama_memory_clear(llama_get_memory(ctx.get()), true);
+            obs.tr = {};
+            obs.slot_op_count = 0;
+            run_seq();
+            require(obs.slot_op_count > 0, "post-park mode must re-attach ffn_moe_slots ops");
+            require(max_abs_diff(obs.tr.logits, ref.logits) < 1e-6, "post-park logits mismatch");
+        }
+    };
+
+    // Static bank + inverse expert_order + park recovery
+    run_identity_case(/*dynamic=*/false, /*managed=*/false, /*disable_fastpath=*/false, /*do_shrink=*/false, /*do_park=*/true);
+    // Dynamic window + managed slot_manager + elastic shrink 64 -> 24
+    run_identity_case(/*dynamic=*/true,  /*managed=*/true,  /*disable_fastpath=*/false, /*do_shrink=*/true,  /*do_park=*/false);
+    // Kill switch LLAMA_MOE_DSP_SLOT_FASTPATH=0
+    run_identity_case(/*dynamic=*/false, /*managed=*/false, /*disable_fastpath=*/true,  /*do_shrink=*/false, /*do_park=*/false);
+    unsetenv("LLAMA_MOE_DSP_SLOT_FASTPATH");
+    unsetenv("LLAMA_MOE_PARK_WINDOW");
+}
 } // namespace
 
 int main() {
@@ -513,6 +650,7 @@ int main() {
         // A full prefill bank is legal for 64 experts under the 32 slots
         // per routed layer limit. The 256-expert variant must fall back.
         compare(run(false, false, false, false, -1, 64), run(true, false, false, true, -1, 64));
+        test_full_resident_identity_and_shrink();
         const int expert = ref.ids[TRUNK * 3 * K]; // first decode token, first routed layer
         const auto adapted = run(false, false, false, false, expert);
         require(max_abs_diff(adapted.logits, ref.logits) > 1e-6, "inactive LoRA");
@@ -522,5 +660,5 @@ int main() {
         return 1;
     }
     llama_backend_free();
-    std::puts("ok   MoE fixture A: split, inverse order, fused, dynamic slabs, LoRA and cancellation");
+    std::puts("ok   MoE fixture A: split, inverse order, fused, dynamic slabs, LoRA, full-resident identity and cancellation");
 }
