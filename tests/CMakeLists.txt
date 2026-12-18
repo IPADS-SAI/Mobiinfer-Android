@@ -412,13 +412,6 @@ target_link_libraries(test-moe-ready PRIVATE Threads::Threads)
 llama_test(test-moe-ready)
 set_tests_properties(test-moe-ready PROPERTIES TIMEOUT 30)
 
-# LLAMA_MOE_EVICT / LLAMA_MOE_EVICT_LAYERS parsing; no model or backend needed.
-add_executable(test-moe-evict test-moe-evict.cpp)
-target_compile_features(test-moe-evict PRIVATE cxx_std_17)
-target_link_libraries(test-moe-evict PRIVATE Threads::Threads)
-llama_test(test-moe-evict)
-set_tests_properties(test-moe-evict PROPERTIES TIMEOUT 30)
-
 # Shared expert IO budget and exact-ticket priority inheritance; no model needed.
 add_executable(test-moe-io-admission test-moe-io-admission.cpp)
 target_link_libraries(test-moe-io-admission PRIVATE Threads::Threads)
@@ -669,21 +662,11 @@ llama_build(test-htp-indirect.cpp)
 llama_build(test-htp-fixedva-slab.cpp)
 llama_build(test-htp-hap-va.cpp)
 
-# Dynamic MoE pool / paging / slot state / cache / ledger / plan unit tests (host-only).
-add_executable(test-moe-slot-state test-moe-slot-state.cpp ../src/llama-moe-slot-state.cpp)
-target_include_directories(test-moe-slot-state PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
-llama_test(test-moe-slot-state)
-set_tests_properties(test-moe-slot-state PROPERTIES TIMEOUT 30)
-
+# Dynamic MoE pool / paging / ledger / plan unit tests (host-only).
 add_executable(test-moe-unmap-state test-moe-unmap-state.cpp)
 target_include_directories(test-moe-unmap-state PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 llama_test(test-moe-unmap-state)
 set_tests_properties(test-moe-unmap-state PROPERTIES TIMEOUT 30)
-
-add_executable(test-moe-slot-cache test-moe-slot-cache.cpp ../src/llama-moe-slot-state.cpp ../src/llama-moe-slot-cache.cpp)
-target_include_directories(test-moe-slot-cache PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
-llama_test(test-moe-slot-cache)
-set_tests_properties(test-moe-slot-cache PROPERTIES TIMEOUT 30)
 
 add_executable(test-moe-global-slot-pool test-moe-global-slot-pool.cpp)
 llama_test(test-moe-global-slot-pool)
@@ -766,11 +749,6 @@ add_executable(test-moe-reclaim-policy test-moe-reclaim-policy.cpp)
 target_include_directories(test-moe-reclaim-policy PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 llama_test(test-moe-reclaim-policy)
 set_tests_properties(test-moe-reclaim-policy PROPERTIES TIMEOUT 10)
-
-add_executable(test-moe-release-compaction test-moe-release-compaction.cpp)
-target_include_directories(test-moe-release-compaction PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
-llama_test(test-moe-release-compaction)
-set_tests_properties(test-moe-release-compaction PROPERTIES TIMEOUT 10)
 
 add_executable(test-moe-shared-pf-dec-pool test-moe-shared-pf-dec-pool.cpp)
 target_include_directories(test-moe-shared-pf-dec-pool PRIVATE

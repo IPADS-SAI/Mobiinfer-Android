@@ -40,7 +40,6 @@ add_library(llama
             llama-moe-expert-roles.inc
             llama-moe-experts.cpp
             llama-moe-experts.h
-            llama-moe-evict.h
             llama-moe-layout.h
             llama-moe-model-spec.h
             llama-moe-plan.h

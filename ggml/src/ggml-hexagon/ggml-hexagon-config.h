@@ -6,6 +6,7 @@
 #include "htp-bw-controller.h"
 #include "htp/htp-ops.h"
 
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -37,8 +38,6 @@ struct ggml_hexagon_device_config {
 struct ggml_hexagon_config {
     // ---- Architecture & device topology ----
     int         arch              = 0;     // resolved Hexagon arch (e.g. 73/75/79/81/85)
-    bool        has_arch_override = false; // true when GGML_HEXAGON_ARCH was explicitly set
-    std::string libhtp_dir;                // GGML_HEXAGON_LIBHTP_DIR
 
     std::vector<ggml_hexagon_device_config> devices; // GGML_HEXAGON_DEVICES / GGML_HEXAGON_NDEV
 
@@ -75,7 +74,6 @@ struct ggml_hexagon_config {
     int      fuse_router                = 1;     // GGML_HEXAGON_FUSE_ROUTER
     int      fuse_attn_rope             = 1;     // GGML_HEXAGON_FUSE_ATTN_ROPE
     int      fuse_qsa_expand_add        = 1;     // GGML_HEXAGON_FUSE_QSA_EXPAND_ADD
-    bool     fuse_swiglu_mmid_hmx       = false; // GGML_HEXAGON_FUSE_SWIGLU_MMID_HMX
     int      rt_repack                  = 1;     // GGML_HEXAGON_RT_REPACK
     std::string opfilter;                        // GGML_HEXAGON_OPFILTER
 
@@ -107,7 +105,6 @@ struct ggml_hexagon_config {
     int         q4_fa_numerics      = 0;    // LLAMA_Q4_FA_NUMERICS
     int         q4_fa_fixed_bc      = 0;    // LLAMA_Q4_FA_FIXED_BC
     int         q4_indexer_numerics = 0;    // LLAMA_Q4_INDEXER_NUMERICS
-    bool        q4_gdn_direct_slot  = true; // LLAMA_Q4_GDN_DIRECT_SLOT
 
     // ---- Parse diagnostics ----
     std::vector<std::string> warnings;
@@ -193,8 +190,34 @@ static inline bool ggml_hexagon_cfg_resolve_fuse_swiglu_mmid_hmx(
 static inline bool ggml_hexagon_cfg_resolve_q4_gdn_direct_slot(
         const ggml_hexagon_env_lookup_fn & lookup = nullptr) {
     const char * raw = ggml_hexagon_cfg_lookup_raw("LLAMA_Q4_GDN_DIRECT_SLOT", lookup);
-    if (raw && raw[0] == '0' && raw[1] == '\0') {
+    if (!raw) {
+        return true;
+    }
+    const char * b = raw;
+    while (*b && std::isspace((unsigned char) *b)) {
+        ++b;
+    }
+    const char * e = b + std::strlen(b);
+    while (e > b && std::isspace((unsigned char) e[-1])) {
+        --e;
+    }
+    if (b == e) {
+        return true;
+    }
+    std::string s(b, (size_t) (e - b));
+    for (char & c : s) {
+        c = (char) std::tolower((unsigned char) c);
+    }
+    if (s == "0" || s == "false" || s == "off" || s == "no") {
         return false;
+    }
+    if (s == "1" || s == "true" || s == "on" || s == "yes") {
+        return true;
+    }
+    char * end = nullptr;
+    const long long n = std::strtoll(s.c_str(), &end, 10);
+    if (end != s.c_str() && *end == '\0') {
+        return n != 0;
     }
     return true;
 }

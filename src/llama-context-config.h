@@ -218,7 +218,7 @@ struct llama_context_runtime_config {
         // LLAMA_MOE_CHUNK_PAGING (for diagnostic warning when !moe_slots)
         if (const char * v = get("LLAMA_MOE_CHUNK_PAGING"); v && *v) {
             cfg.moe_chunk_paging_raw       = v;
-            cfg.moe_chunk_paging_requested = (std::strcmp(v, "0") != 0);
+            cfg.moe_chunk_paging_requested = llama_ctx_env::parse_bool(v, false);
         }
 
         // LLAMA_QWEN4_RS

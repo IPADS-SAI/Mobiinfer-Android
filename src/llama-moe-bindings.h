@@ -39,45 +39,6 @@ inline llama_moe_routed_views expert_views(
     return views;
 }
 
-// RAII lease for model-level dynamic window / shared bank exclusive claims.
-// Ready for Phase 2 context-owned dynamic view binding.
-class moe_context_lease {
-public:
-    explicit moe_context_lease(const llama_model & model) : model(model) {}
-    moe_context_lease(const moe_context_lease &) = delete;
-    moe_context_lease & operator=(const moe_context_lease &) = delete;
-
-    ~moe_context_lease() {
-        if (shared_bank) {
-            model.release_moe_shared_bank();
-        }
-        if (dynamic) {
-            model.moe_release_dynamic_context();
-        }
-    }
-
-    bool acquire_dynamic() {
-        if (dynamic) {
-            return false;
-        }
-        dynamic = model.moe_claim_dynamic_context();
-        return dynamic;
-    }
-
-    bool acquire_shared_bank() {
-        if (shared_bank) {
-            return false;
-        }
-        shared_bank = model.acquire_moe_shared_bank();
-        return shared_bank;
-    }
-
-private:
-    const llama_model & model;
-    bool dynamic = false;
-    bool shared_bank = false;
-};
-
 // Context-owned graph views (Phase 2 seam). Publish all four families together
 // at a quiescent graph boundary, after their arena has been fully allocated.
 class moe_dynamic_dec_bindings {

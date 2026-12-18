@@ -24,7 +24,6 @@
 #include "llama-moe-merge-gate.h"
 #include "llama-moe-io-timing.h"
 #include "llama-moe-unmap-state.h"
-#include "llama-moe-evict.h"
 #include "llama-moe-chunk-pager.h"
 #include "llama-moe-progressive-boot.h"
 #include "llama-moe-packed-directory.h"
@@ -33,7 +32,6 @@
 #include "llama-moe-pool-plan.h"
 #include "llama-moe-pool-ledger.h"
 #include "llama-moe-reclaim-policy.h"
-#include "llama-moe-release-compaction.h"
 #include "llama-moe-shared-pf-pool.h"
 #include "llama-moe-prefill-io.h"
 
@@ -950,7 +948,6 @@ struct llama_moe_slot_runtime::impl {
     int32_t chunk_paging_boot_window = 64;
     int32_t chunk_paging_boot_step_chunks = 8;
     llama_moe::progressive_boot_state progressive_boot;
-    bool chunk_paging_watermarks_explicit = false;
     bool chunk_paging_shrink_low_explicit = false;
     bool chunk_paging_grow_high_explicit = false;
     /// 连续 alloc 失败次数；达到阈值后暂停增长（frees 仍可做），避免每 token 重试。
@@ -989,14 +986,9 @@ struct llama_moe_slot_runtime::impl {
     uint64_t chunk_paging_global_steals = 0;   // 成功跨层 re-own 次数
     std::recursive_mutex chunk_pool_mutex;      // free/owner/pager 事务串行化
     bool    chunk_paging_pool_debug = false;   // 池调试日志
-    bool    chunk_paging_release_compact_plan = false;
-    int     chunk_paging_release_compact_budget = 4;
-    uint64_t chunk_paging_release_compact_hot_age = 64;
     bool chunk_pool_share_slots = false;
     int32_t global_spare_target = 0;
     bool advance_spare = false;
-    std::string reclaim_experiment;
-    bool reclaim_finished = false;
     bool global_pressure = false;
     // Both modes share the directory. Direct chunks are mapped for DSP consumption.
     std::unique_ptr<llama_moe::global_slot_pool> global_slots;
@@ -1051,7 +1043,6 @@ struct llama_moe_slot_runtime::impl {
     size_t suspended_base_bytes = 0;
     size_t paging_quarantined_bytes = 0;
     int pressure_restore_chunks = 0;
-    std::vector<uint8_t> reclaim_classes;
     bool audit_spare = false;
     bool in_shared_tick = false;
     std::atomic<uint64_t> global_access_age{0};
@@ -1129,6 +1120,7 @@ struct llama_moe_slot_runtime::impl {
     std::atomic<uint64_t> dsp_fastpath_gen{0};
     std::atomic<bool>     full_resident_identity_active{false};
     llama_moe_slot_runtime * owner_runtime = nullptr;
+    static constexpr int32_t k_stage2_max_hit_log_ids = 1024;
     int32_t stage2_max_ids = 0;
     int32_t stage2_n_tables = 0;
     bool    stage2_step_active = false;
@@ -1849,7 +1841,7 @@ struct llama_moe_slot_runtime::impl {
     size_t pool_budget_bytes = 0;
     size_t release_with_fallback(size_t target_bytes);
     size_t restore_from_fallback(size_t target_bytes = 0);
-    int64_t reclaim_growth_pages(int count, bool experimental);
+    int64_t reclaim_growth_pages(int count);
     size_t current_pressure_target() const;
     void restore_layer_window_layout();
     void init_global_slot_pool();
@@ -2629,6 +2621,7 @@ struct llama_moe_slot_runtime::impl {
             io_th_sum.store(0, std::memory_order_relaxed);
         }
     } pf_prof;
+    llama_moe::prefill_io::chunk_io_telemetry_acc pf_io_telemetry;
     int64_t               pf_prev_exit_ns = 0;
     int                   pf_prev_layer = -1;
     int                   pf_prev_nrows = 0;

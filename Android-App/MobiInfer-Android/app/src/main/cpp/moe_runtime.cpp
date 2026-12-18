@@ -1,6 +1,7 @@
 #include "moe_runtime.h"
 #include "local_api_status.h"
 #include "moe_kvsnap.h"
+#include "moe_pressure_bridge.h"
 #include "android_env_guard.h"
 #include "android_prop_bridge.h"
 #include "src/llama-thread-affinity.h"
@@ -174,33 +175,8 @@ static bool parse_htp_kv_cache_type(const std::string & raw, ggml_type & out) {
     return false;
 }
 
-// Defined in llama_jni.cpp: number of HTP sessions the device exposes
-// (1 on single-NSP SoCs, 2 where a second NSP is available).
-extern "C" int mobiinfer_htp_session_count();
-
-// Defined in llama_jni.cpp: non-zero when the device's HTP needs a reduced
-// memory layout (Hexagon v73 and older with a 32-bit HTP mapping window).
-extern "C" int mobiinfer_low_vmem_required();
-
-// Decode-owner pressure pump (defined in llama_jni.cpp) and the worker-safe-point
-// hook registration (defined in tools/server/server-context.cpp).
-extern "C" void mobiinfer_pressure_set_elastic(int active);
-extern "C" void mobiinfer_pressure_set_kv_paged(int active);
-extern "C" void mobiinfer_pressure_set_kv_streaming_pinned(int pinned);
-extern "C" void mobiinfer_apply_kv_offload_dir(llama_context * ctx);
-extern "C" size_t mobiinfer_get_cache_dir(char * buf, size_t cap);
-extern "C" void mobiinfer_progressive_boot_kick();
-extern "C" int mobiinfer_pressure_worker_step(llama_context * ctx);
-extern "C" uint64_t mobiinfer_pressure_submit_sync(int32_t low_mb, int32_t high_mb,
-                                                   int32_t need_mb, int32_t cooldown_ms,
-                                                   int64_t requested_at_ms);
-extern "C" int mobiinfer_pressure_wait_sync(uint64_t seq, int32_t timeout_ms,
-                                            int64_t * out_delta_bytes,
-                                            MoeWindowStats * out_stats);
-extern "C" void llama_server_set_moe_pressure_owner_cb(void (*cb)(llama_context *));
-
 static void mobiinfer_pressure_owner_cb(llama_context * ctx) {
-    mobiinfer_pressure_worker_step(ctx);
+    mobiinfer::pressure_controller().worker_step(ctx);
 }
 
 static const std::string kThinkOpen = "\x3Cthink\x3E";
@@ -388,6 +364,17 @@ struct MoeRuntime::Impl {
     std::string kvsnap_preloaded_prefix;
     uint64_t kvsnap_preloaded_ext_seq = 0;
 
+    bool is_sysprompt_kvsnap_enabled() const {
+        if (!kvsnap_enabled) {
+            return false;
+        }
+        if (session_kv_snapshot_enabled_flag &&
+            !session_kv_snapshot_enabled_flag->load(std::memory_order_acquire)) {
+            return false;
+        }
+        return true;
+    }
+
     bool init_kvsnap_store() {
         if (!kvsnap_enabled) {
             kvsnap_store.reset();
@@ -395,13 +382,7 @@ struct MoeRuntime::Impl {
         }
         std::string root = kvsnap_dir_override;
         if (root.empty()) {
-            root = mobiinfer::android_env_get_string("LLAMA_KVSNAP_DIR");
-        }
-        if (root.empty()) {
-            char buf[1024];
-            if (mobiinfer_get_cache_dir(buf, sizeof(buf)) > 0) {
-                root = std::string(buf) + "/kvsnap";
-            }
+            root = mobiinfer::pressure_controller().resolve_sysprompt_kvsnap_dir();
         }
         if (root.empty()) {
             kvsnap_store.reset();
@@ -690,7 +671,7 @@ struct MoeRuntime::Impl {
                 }
                 if (!request_active.load(std::memory_order_acquire) &&
                     api_active_requests.load(std::memory_order_acquire) == 0) {
-                    mobiinfer_progressive_boot_kick();
+                    mobiinfer::pressure_controller().kick_progressive_boot();
                     server->wakeup();
                 }
             }
@@ -945,7 +926,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     // Hexagon v73 and older (8 Gen 2 / 8 Gen 1) map the DSP session through a
     // 32-bit window; the normal layout does not fit. Pick the low-VMEM defaults
     // first, then let runtime.json override them explicitly.
-    const bool low_vmem = mobiinfer_low_vmem_required() != 0;
+    const bool low_vmem = mobiinfer::low_vmem_required();
     if (low_vmem) {
         impl->vision_htp = false;
         impl->dspark = false;
@@ -1044,9 +1025,13 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
 
     // Optional local benchmark overrides. Normal use defaults to HTP + DSpark/DFlash
     // with deferred mmproj (loads only when an image is attached).
-    std::ifstream config_file(dir + "/runtime.json");
-    if (config_file) {
-        const auto config = nlohmann::json::parse(config_file);
+    nlohmann::json config;
+    std::string runtime_json_err;
+    const bool has_runtime_config = mobiinfer::load_runtime_json_file(dir, config, &runtime_json_err);
+    if (!runtime_json_err.empty()) {
+        LOGw("MoE runtime: ignoring invalid runtime.json (%s)", runtime_json_err.c_str());
+    }
+    if (has_runtime_config) {
         impl->runtime_sampling_override = mobiinfer::parse_runtime_sampling_override(config);
         impl->vision_htp = config.value("vision_htp", impl->vision_htp);
         impl->dspark = config.value("dspark", impl->dspark);
@@ -1475,7 +1460,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         env.unset("LLAMA_MOE_OWNERSHIP_GROUP");
         env.unset("LLAMA_MOE_SLAB_EXPERIMENT");
     }
-    const int requested_htp = mobiinfer_htp_session_count();
+    const int requested_htp = mobiinfer::htp_session_count();
     ggml_backend_dev_t htp0 = ggml_backend_dev_by_name("HTP0");
     ggml_backend_dev_t htp1 = requested_htp > 1 ? ggml_backend_dev_by_name("HTP1") : nullptr;
     if (!htp0) {
@@ -1880,18 +1865,6 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             apply_non_prime_cpumask(p.speculative.draft.cpuparams);
             apply_non_prime_cpumask(p.speculative.draft.cpuparams_batch);
 #endif
-            const auto eff_ddtree = common_speculative_resolve_ddtree_config(p.speculative.draft);
-            LOGi("MoE runtime: draft = %s (n_max=%d p_min=%.2f ddtree=%d rows=%d temp=%.2f top_k=%d)",
-                 resolved_draft_path.c_str(), p.speculative.draft.n_max, p.speculative.draft.p_min,
-                 eff_ddtree.enabled ? 1 : 0, eff_ddtree.effective_max_rows(),
-                 (double) eff_ddtree.effective_temp(), eff_ddtree.effective_top_k());
-            if (eff_ddtree.enabled && qwen4 &&
-                eff_ddtree.effective_max_rows() - 1 > p.speculative.draft.n_max) {
-                LOGw("MoE runtime: DDTree max_rows=%d exceeds draft n_max+1=%d (RS ring depth); "
-                     "DDTree will fall back to linear verification unless LLAMA_QWEN4_RS >= %d",
-                     eff_ddtree.effective_max_rows(), p.speculative.draft.n_max + 1,
-                     eff_ddtree.effective_max_rows() - 1);
-            }
         }
     }
 
@@ -2046,6 +2019,18 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             LOGi("MoE runtime: auto draft_p_min=%.2f (cache_slots=%d)",
                  p.speculative.draft.p_min, physical_cache_slots);
         }
+        const auto eff_ddtree = common_speculative_resolve_ddtree_config(p.speculative.draft);
+        LOGi("MoE runtime: draft = %s (n_max=%d p_min=%.2f ddtree=%d rows=%d temp=%.2f top_k=%d)",
+             resolved_draft_path.c_str(), p.speculative.draft.n_max, p.speculative.draft.p_min,
+             eff_ddtree.enabled ? 1 : 0, eff_ddtree.effective_max_rows(),
+             (double) eff_ddtree.effective_temp(), eff_ddtree.effective_top_k());
+        if (eff_ddtree.enabled && qwen4 &&
+            eff_ddtree.effective_max_rows() - 1 > p.speculative.draft.n_max) {
+            LOGw("MoE runtime: DDTree max_rows=%d exceeds draft n_max+1=%d (RS ring depth); "
+                 "DDTree will fall back to linear verification unless LLAMA_QWEN4_RS >= %d",
+                 eff_ddtree.effective_max_rows(), p.speculative.draft.n_max + 1,
+                 eff_ddtree.effective_max_rows() - 1);
+        }
     }
     if (baseless_pool_on) {
         // READY/REFRESH slot-manager is incompatible with baseless direct pool;
@@ -2133,7 +2118,8 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         const auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
         nlohmann::json config={{"version",1},{"cache_slots",impl->cache_slots},{"prefetch",prefetch},
             {"io_threads",io_threads},{"ready",impl->ready},{"refresh",impl->refresh},{"configured_ms",ms},{"complete",true}};
-        std::ofstream config_file("/data/user/0/com.mobiinfer.demo/files/q4-expert-config.json",std::ios::trunc);
+        const std::string trace_cfg_path = mobiinfer::pressure_controller().get_files_dir() + "/q4-expert-config.json";
+        std::ofstream config_file(trace_cfg_path, std::ios::trunc);
         config_file << config.dump() << "\n";config_file.close();
         if (!config_file)throw std::runtime_error("failed to persist traced expert configuration");
     }
@@ -2222,13 +2208,18 @@ MoeRuntime::~MoeRuntime() {
     impl->stop_boot_pacer();
     // Disarm pressure first (waking any waiter) and stop the decode owner
     // before unregistering the callback or restoring runtime-managed env vars.
-    mobiinfer_pressure_set_elastic(0);
-    mobiinfer_pressure_set_kv_paged(0);
-    mobiinfer_pressure_set_kv_streaming_pinned(0);
+    auto & pressure = mobiinfer::pressure_controller();
+    pressure.set_elastic(false);
+    pressure.set_kv_paged(false);
+    pressure.set_kv_streaming_pinned(false);
     impl->reader.reset();
-    if (impl->server) impl->server->terminate();
+    if (impl->server) {
+        impl->server->terminate();
+    }
     if (impl->worker.joinable()) impl->worker.join();
-    llama_server_set_moe_pressure_owner_cb(nullptr);
+    if (impl->server) {
+        impl->server->set_moe_pressure_owner_cb(nullptr);
+    }
     impl->server.reset();
     impl->env_guard.restore();
 }
@@ -2337,12 +2328,16 @@ void MoeRuntime::setSessionKvSnapshotStore(
     impl->session_kv_snapshot_store = std::move(store);
     impl->session_kv_snapshot_enabled_flag = std::move(enabled_flag);
     impl->session_kv_snapshot_min_tokens = min_tokens;
-    if (impl->server && impl->session_kv_snapshot_store) {
+    if (impl->server) {
         impl->server->set_kv_snapshot_store(
             impl->session_kv_snapshot_store,
             impl->session_kv_snapshot_enabled_flag,
             impl->session_kv_snapshot_min_tokens);
     }
+}
+
+void MoeRuntime::invalidateKvSnapPreload() {
+    impl->slot_external_seq.fetch_add(1, std::memory_order_acq_rel);
 }
 
 bool MoeRuntime::start() {
@@ -2452,7 +2447,8 @@ bool MoeRuntime::start() {
     }
     impl->vision_loaded = !impl->params.mmproj.path.empty();
     llama_context * loaded_ctx = impl->server->get_llama_context();
-    mobiinfer_apply_kv_offload_dir(loaded_ctx);
+    auto & pressure = mobiinfer::pressure_controller();
+    pressure.apply_kv_offload_dir(loaded_ctx);
     if (impl->kv_streaming_upfront && loaded_ctx) {
         const size_t saved = llama_context_kv_flash_offload(loaded_ctx, /*idle_full_evict=*/false);
         const llama_pressure_stats ps = llama_context_get_pressure_stats(loaded_ctx);
@@ -2462,10 +2458,10 @@ bool MoeRuntime::start() {
     }
     // Register the worker-thread pressure hook when elastic resize or paged KV
     // is active; default-off (4K non-elastic) has strictly zero callback overhead.
-    mobiinfer_pressure_set_elastic(impl->elastic_active ? 1 : 0);
-    mobiinfer_pressure_set_kv_paged(impl->kv_paged_active ? 1 : 0);
-    mobiinfer_pressure_set_kv_streaming_pinned(impl->kv_streaming_upfront ? 1 : 0);
-    llama_server_set_moe_pressure_owner_cb(
+    pressure.set_elastic(impl->elastic_active);
+    pressure.set_kv_paged(impl->kv_paged_active);
+    pressure.set_kv_streaming_pinned(impl->kv_streaming_upfront);
+    impl->server->set_moe_pressure_owner_cb(
             (impl->elastic_active || impl->kv_paged_active) ? &mobiinfer_pressure_owner_cb : nullptr);
     {
         const auto window = moeWindowStats();
@@ -2960,7 +2956,7 @@ void MoeRuntime::setSystemPrompt(const std::string & text) {
     // system prompt (before the user even finishes typing) so submit() pays
     // 0 ms disk I/O. On cache miss, do NOT block here — Turn 1 submit() will
     // prefill and persist atomically.
-    if (impl->kvsnap_enabled && impl->kvsnap_store && impl->kvsnap_fresh_conversation &&
+    if (impl->is_sysprompt_kvsnap_enabled() && impl->kvsnap_store && impl->kvsnap_fresh_conversation &&
         impl->messages.size() == 1 && !text.empty() && !impl->vision_loaded &&
         !impl->reader && impl->server && impl->worker.joinable() && !impl->failed()) {
         const bool enable_thinking = impl->thinking.load(std::memory_order_acquire);
@@ -3022,11 +3018,12 @@ void MoeRuntime::submit(const std::string & text, int n_predict) {
         LOGi("MoE runtime: first image: switching to vision runtime; preserving chat history");
         stopLocalApi();
         impl->stop_boot_pacer();
-        mobiinfer_pressure_set_elastic(0);
-        mobiinfer_pressure_set_kv_paged(0);
+        auto & pressure = mobiinfer::pressure_controller();
+        pressure.set_elastic(false);
+        pressure.set_kv_paged(false);
         impl->server->terminate();
         if (impl->worker.joinable()) impl->worker.join();
-        llama_server_set_moe_pressure_owner_cb(nullptr);
+        impl->server->set_moe_pressure_owner_cb(nullptr);
         impl->server.reset();
         impl->cache_prompt = false;
         impl->kvsnap_fresh_conversation = false;
@@ -3113,7 +3110,7 @@ void MoeRuntime::submit(const std::string & text, int n_predict) {
     // `<cache_dir>/kvsnap/<sha256>.kvsnap`, and immediately reuse it for this turn.
     if (impl->kvsnap_fresh_conversation) {
         const bool eligible =
-            impl->kvsnap_enabled && impl->kvsnap_store &&
+            impl->is_sysprompt_kvsnap_enabled() && impl->kvsnap_store &&
             !impl->vision_loaded && impl->files.empty() &&
             impl->messages.size() == 2 &&
             impl->messages[0].role == "system" &&
@@ -3368,12 +3365,13 @@ MoePressureOutcome MoeRuntime::pressureStep(int32_t low_mb, int32_t high_mb,
     // Route exclusively to the sole context owner (impl->worker): never call
     // llama_moe_pressure_step(ctx_tgt) directly from llamaDispatcher, because
     // impl->worker may still be draining an async cancel or final response.
-    const uint64_t seq = mobiinfer_pressure_submit_sync(
+    auto & pressure = mobiinfer::pressure_controller();
+    const uint64_t seq = pressure.submit_sync(
             low_mb, high_mb, need_mb, cooldown_ms, requested_at_ms);
     impl->server->wakeup();
     int64_t delta = 0;
     MoeWindowStats stats{};
-    if (mobiinfer_pressure_wait_sync(seq, /*timeout_ms=*/1500, &delta, &stats)) {
+    if (pressure.wait_sync(seq, /*timeout_ms=*/1500, &delta, &stats)) {
         out.executed = true;
         out.delta_bytes = delta;
         out.stats = stats;
@@ -3386,68 +3384,16 @@ MoePressureOutcome MoeRuntime::pressureStep(int32_t low_mb, int32_t high_mb,
 }
 
 MoeWindowStats MoeRuntime::moeWindowStats() const {
-    MoeWindowStats stats;
-    stats.dynamic_window_env = mobiinfer::android_env_leading_nonzero("LLAMA_MOE_DYNAMIC_WINDOW") == 1;
-    if (!impl->server) return stats;
+    if (!impl->server) {
+        return mobiinfer::populate_moe_window_stats(nullptr, {});
+    }
     llama_context * ctx = impl->server->get_llama_context();
-    if (!ctx) return stats;
-    stats.has_context = true;
-    stats.width = llama_moe_window_width(ctx);
-    const size_t mapped = llama_moe_chunk_paging_mapped_bytes(ctx);
-    stats.window_bytes = mapped > 0 ? mapped : llama_moe_window_bytes(ctx);
-    stats.full_bytes = llama_moe_pressure_full_bytes(ctx);
-    stats.pool_bytes = llama_moe_pool_bytes(ctx);
-    stats.generation = llama_moe_window_generation(ctx);
-    stats.unique_experts = llama_moe_total_unique(ctx);
-    stats.miss_experts = llama_moe_total_miss(ctx);
-    const llama_pressure_stats ps = llama_context_get_pressure_stats(ctx);
-    stats.pressure_tier            = ps.pressure_tier;
-    stats.kv_offload_mode          = ps.kv_offload_mode;
-    stats.kv_trimmed_bytes         = ps.kv_trimmed_bytes;
-    stats.kv_offloaded_bytes       = ps.kv_offloaded_bytes;
-    stats.last_kv_trimmed_bytes    = ps.last_kv_trimmed_bytes;
-    stats.last_kv_offloaded_bytes  = ps.last_kv_offloaded_bytes;
-    stats.last_moe_freed_bytes     = ps.last_moe_freed_bytes;
-    stats.last_step_us             = ps.last_step_us;
-    stats.moe_slots_cur            = ps.moe_window_slots_cur;
-    stats.moe_slots_max            = ps.moe_window_slots_max;
-    stats.streamer_prefetch_io_us    = ps.streamer_prefetch_io_us;
-    stats.streamer_acquire_stall_us  = ps.streamer_acquire_stall_us;
-    stats.streamer_qsa_gather_us     = ps.streamer_qsa_gather_us;
-    stats.streamer_bytes_read        = ps.streamer_bytes_read;
-    stats.streamer_prefetch_reqs     = ps.streamer_prefetch_reqs;
-    stats.streamer_qsa_gather_calls  = ps.streamer_qsa_gather_calls;
-    return stats;
+    if (!ctx) {
+        return mobiinfer::populate_moe_window_stats(nullptr, {});
+    }
+    return mobiinfer::populate_moe_window_stats(ctx, llama_context_get_pressure_stats(ctx));
 }
 
 std::string MoeRuntime::moeWindowStatsJson() const {
-    const MoeWindowStats stats = moeWindowStats();
-    std::ostringstream out;
-    out << "{\"ready\":" << (stats.has_context ? "true" : "false")
-        << ",\"dynamic_env\":" << (stats.dynamic_window_env ? "true" : "false")
-        << ",\"width\":" << stats.width
-        << ",\"window_bytes\":" << stats.window_bytes
-        << ",\"full_bytes\":" << stats.full_bytes
-        << ",\"pool_bytes\":" << stats.pool_bytes
-        << ",\"generation\":" << stats.generation
-        << ",\"unique\":" << stats.unique_experts
-        << ",\"miss\":" << stats.miss_experts
-        << ",\"pressure_tier\":" << stats.pressure_tier
-        << ",\"kv_offload_mode\":" << stats.kv_offload_mode
-        << ",\"kv_trimmed_bytes\":" << stats.kv_trimmed_bytes
-        << ",\"kv_offloaded_bytes\":" << stats.kv_offloaded_bytes
-        << ",\"last_kv_trimmed_bytes\":" << stats.last_kv_trimmed_bytes
-        << ",\"last_kv_offloaded_bytes\":" << stats.last_kv_offloaded_bytes
-        << ",\"last_moe_freed_bytes\":" << stats.last_moe_freed_bytes
-        << ",\"last_step_us\":" << stats.last_step_us
-        << ",\"moe_window_slots_cur\":" << stats.moe_slots_cur
-        << ",\"moe_window_slots_max\":" << stats.moe_slots_max
-        << ",\"streamer_prefetch_io_us\":" << stats.streamer_prefetch_io_us
-        << ",\"streamer_acquire_stall_us\":" << stats.streamer_acquire_stall_us
-        << ",\"streamer_qsa_gather_us\":" << stats.streamer_qsa_gather_us
-        << ",\"streamer_bytes_read\":" << stats.streamer_bytes_read
-        << ",\"streamer_prefetch_reqs\":" << stats.streamer_prefetch_reqs
-        << ",\"streamer_qsa_gather_calls\":" << stats.streamer_qsa_gather_calls
-        << "}";
-    return out.str();
+    return mobiinfer::moe_window_stats_to_json(moeWindowStats()).dump();
 }

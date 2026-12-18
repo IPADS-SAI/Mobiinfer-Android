@@ -2211,12 +2211,6 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
         result = std::max(std::min(cap, std::max(n_min, GGML_PAD(cells.used_max_p1(), n_pad_cur))), result);
     }
 
-    if (model.arch == LLM_ARCH_QWEN4EXP && kv_cfg.q4_rs_rows_probe && sinfo.n_stream() == 1) {
-        const uint32_t used = v_cells[sinfo.strm[0]].used_max_p1();
-        if (used >= 506 && used <= 520) {
-            LLAMA_LOG_INFO("Q4KVWIDTH used=%u width=%u floor=%u\n", used, result, n_min);
-        }
-    }
     return result;
 }
 

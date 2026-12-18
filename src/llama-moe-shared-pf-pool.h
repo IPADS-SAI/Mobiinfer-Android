@@ -25,63 +25,6 @@
 
 namespace llama_moe {
 
-struct shared_pf_pool_plan {
-    int32_t n_expert                    = 0;
-    int32_t cache_slots                 = 0;
-    int32_t base_slots                  = 0;
-    int32_t chunk_slots                 = 0;
-    int32_t prefill_banks               = 1;
-    int32_t steady_delta_slots          = 0;  // worst-case misses per layer at full cache_slots
-    int32_t shrink_delta_slots          = 0;  // worst-case misses per layer when shrunk to base_slots
-    int32_t steady_delta_chunks_per_bank = 0;
-    int64_t stub_bytes                  = 0;  // permanent descriptor stub (1 slot/bank)
-    int64_t steady_delta_bytes          = 0;  // temporary delta chunks active ONLY during Prefill
-    int64_t legacy_bank_bytes           = 0;  // old dedicated full 256-slot bank(s)
-    int64_t decode_ram_saved_bytes      = 0;  // RAM freed during Decode (legacy - stub)
-    int64_t peak_ram_saved_bytes        = 0;  // peak Prefill RAM saved (legacy - (stub + steady_delta))
-    int32_t extra_decode_slots_peak     = 0;  // additional per-layer slots gained under strict peak budget
-    int32_t extra_decode_slots_decode   = 0;  // additional per-layer slots equivalent to freed Decode RAM
-};
-
-inline shared_pf_pool_plan plan_shared_pf_pool(
-        int32_t n_expert,
-        int32_t cache_slots,
-        int32_t base_slots,
-        int32_t chunk_slots,
-        int32_t prefill_banks,
-        int64_t expert_bytes,
-        int32_t n_layers) {
-    shared_pf_pool_plan p{};
-    if (n_expert <= 0 || expert_bytes <= 0 || n_layers <= 0) {
-        return p;
-    }
-    const int32_t eff_banks = std::max<int32_t>(1, prefill_banks);
-    const int32_t eff_cache = std::clamp<int32_t>(cache_slots, 0, n_expert);
-    const int32_t eff_base  = std::clamp<int32_t>(base_slots, 0, eff_cache);
-    const int32_t steady_d  = std::max<int32_t>(1, n_expert - eff_cache);
-    const int32_t shrink_d  = std::max<int32_t>(1, n_expert - eff_base);
-    const int32_t cs        = (chunk_slots > 0) ? chunk_slots : steady_d;
-    const int32_t chunks_pb = (steady_d + cs - 1) / cs;
-
-    p.n_expert                     = n_expert;
-    p.cache_slots                  = eff_cache;
-    p.base_slots                   = eff_base;
-    p.chunk_slots                  = cs;
-    p.prefill_banks                = eff_banks;
-    p.steady_delta_slots           = steady_d;
-    p.shrink_delta_slots           = shrink_d;
-    p.steady_delta_chunks_per_bank = chunks_pb;
-    p.stub_bytes                   = (int64_t) eff_banks * expert_bytes;
-    p.steady_delta_bytes           = (int64_t) chunks_pb * (int64_t) cs * expert_bytes * (int64_t) eff_banks;
-    p.legacy_bank_bytes            = (int64_t) n_expert * expert_bytes * (int64_t) eff_banks;
-    p.decode_ram_saved_bytes       = std::max<int64_t>(0, p.legacy_bank_bytes - p.stub_bytes);
-    p.peak_ram_saved_bytes         = std::max<int64_t>(0, p.legacy_bank_bytes - (p.stub_bytes + p.steady_delta_bytes));
-    const int64_t all_layer_slot   = (int64_t) n_layers * expert_bytes;
-    p.extra_decode_slots_peak      = (int32_t) (p.peak_ram_saved_bytes / all_layer_slot);
-    p.extra_decode_slots_decode    = (int32_t) (p.decode_ram_saved_bytes / all_layer_slot);
-    return p;
-}
-
 // Single routed expert placement produced by plan_shared_prefill_layer().
 struct shared_pf_placement {
     int32_t expert      = -1;

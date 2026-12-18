@@ -81,7 +81,6 @@ struct paging_pressure_input {
     int32_t shortage_sum = 0;
     bool can_grow = false;
     int8_t last_dir = 0;
-    bool watermarks_explicit = false;
     bool shrink_low_explicit = false;
     bool grow_high_explicit = false;
     bool prealloc = false;
@@ -295,7 +294,7 @@ int64_t execute_global_pressure_low(Impl & self,
     if (now < self.pressure_next_release_us || self.chunk_pool_alive <= self.chunk_pool_floor) return 0;
     self.pressure_next_release_us = now + cooldown_us;
     const auto freed = self.chunk_pool_ledger.free.empty()
-            ? self.reclaim_growth_pages(1, false) : self.trim_chunk_pool_one();
+            ? self.reclaim_growth_pages(1) : self.trim_chunk_pool_one();
     self.chunk_pool_target = self.chunk_pool_alive;
     self.sync_pool_group_targets_to_alive();
     self.sync_pool_pager_budget();
@@ -992,16 +991,18 @@ size_t llama_moe_slot_runtime::impl::restore_from_fallback(size_t target_bytes) 
 /// P3 控制器：应用层（Android onTrimMemory）每次回调调用一次。
 /// low/high/need 单位 MB；返回 >0 = 释放字节，<0 = 新分配字节（取负），0 = 无动作。
 /// 内部有 cooldown 与 hysteresis；失败/无需动作返回 0。
-// Test-only: identical physical reduction at a synchronized pressure callback.
-int64_t llama_moe_slot_runtime::impl::reclaim_growth_pages(int count, bool experimental) {
+/// Reclaim up to `count` physical growth backings under global memory pressure.
+/// Picks the coldest eligible backings (fewest live experts, oldest access age),
+/// unbinds their layer chunks, and physically trims each freed backing.
+/// Never throws on unexpected pool state; returns total bytes freed.
+int64_t llama_moe_slot_runtime::impl::reclaim_growth_pages(int count) {
     lookahead.drain();
     drain_prefill_workers(true);
     release_pf_delta_pool();
     chunk_paging_refresh();
     const int before = chunk_pool_alive;
-    if (experimental && before != 24) throw std::runtime_error("expected 24 growth backings before pressure");
     struct page {
-        int idx, hot = 0, warm = 0, live = 0;
+        int idx, live = 0;
         uint64_t age = 0;
         bool eligible = true;
         std::vector<std::pair<int,int>> bindings;
@@ -1010,7 +1011,7 @@ int64_t llama_moe_slot_runtime::impl::reclaim_growth_pages(int count, bool exper
     for (size_t i = 0; i < chunk_pool.size(); ++i) {
         auto & pc = chunk_pool[i];
         if (!pc.buf || !pc.slots || !pc.slots->bindings) continue;
-        page v{(int)i, 0, 0, 0, 0, true, {}};
+        page v{(int)i, 0, 0, true, {}};
         for (int il : chunk_paging_layers) {
             auto & st = layers[(size_t)il];
             for (int g = pager->base_chunks(); g < pager->chunks_per_layer(); ++g) {
@@ -1021,88 +1022,59 @@ int64_t llama_moe_slot_runtime::impl::reclaim_growth_pages(int count, bool exper
                     const int slot = g*st.k8_group_width+off, e = st.slot_to_expert[(size_t)slot];
                     if (e < 0) { if (e == kSlotPending) v.eligible = false; continue; }
                     if (st.pinned_experts[(size_t)e]) v.eligible = false;
-                    const int c = reclaim_classes.empty() ? 0 : reclaim_classes[(size_t)il*n_expert+e];
-                    ++v.live; v.hot += c == 2; v.warm += c == 1; v.age += st.slot_age[(size_t)slot];
+                    ++v.live;
+                    v.age += st.slot_age[(size_t)slot];
                 }
             }
         }
         if (v.eligible && !v.bindings.empty()) pages.push_back(std::move(v));
     }
     std::sort(pages.begin(),pages.end(),[](const page & a,const page & b) {
-        return std::tie(a.hot,a.warm,a.live,a.age,a.idx)<std::tie(b.hot,b.warm,b.live,b.age,b.idx);
+        return std::tie(a.live,a.age,a.idx)<std::tie(b.live,b.age,b.idx);
     });
-    if (experimental && pages.size() < (size_t)count) throw std::runtime_error("too few eligible physical growth backings");
-    int moved=0, dropped=0, hot=0, warm=0;
-    size_t freed=0;
-    for (int i=0;i<count && (size_t)i<pages.size();++i) {
-        auto & v=pages[(size_t)i];
-        hot+=v.hot; warm+=v.warm;
+    int dropped = 0;
+    size_t freed = 0;
+    bool stopped = false;
+    for (int i = 0; i < count && (size_t)i < pages.size() && !stopped; ++i) {
+        auto & v = pages[(size_t)i];
         for (auto binding : v.bindings) {
-            int il=binding.first, g=binding.second;
-            auto & st=layers[(size_t)il];
+            const int il = binding.first, g = binding.second;
+            auto & st = layers[(size_t)il];
             std::lock_guard<std::mutex> lock(st.mutex);
-            for (int off=0;off<st.k8_group_width;++off) {
-                int src=g*st.k8_group_width+off, e=st.slot_to_expert[(size_t)src];
-                if (e<0) continue;
-                if (reclaim_experiment!="mixed-keep" || !reclaim_classes[(size_t)il*n_expert+e]) {++dropped; continue;}
-                // Use only base peers, so subsequent victim releases cannot undo the move.
-                int dst=-1;
-                for (int s=0;s<pager->base_slots();++s) {
-                    const int r=st.slot_to_expert[(size_t)s];
-                    if (r==kSlotFree && st.claim_physical_slot(s)) {dst=s; break;}
-                    if (r>=0 && !st.pinned_experts[(size_t)r] && !st.protected_experts[(size_t)r] &&
-                        !reclaim_classes[(size_t)il*n_expert+r] &&
-                        (dst<0 || st.slot_age[(size_t)s]<st.slot_age[(size_t)dst])) dst=s;
+            for (int off = 0; off < st.k8_group_width; ++off) {
+                const int src = g * st.k8_group_width + off;
+                if (st.slot_to_expert[(size_t)src] >= 0) {
+                    ++dropped;
                 }
-                if (dst<0) {++dropped; continue;}
-                int old=st.slot_to_expert[(size_t)dst];
-                clear_legacy_pf_fresh(st, dst, old >= 0);
-                if (old>=0) {st.expert_to_slot[(size_t)old]=kSlotFree; ++dropped;}
-                auto & ents=window_arenas[(size_t)il]->k8_entries;
-                const auto & rgrp = chunk_pool_groups[(size_t) pool_group_of((size_t) il)];
-                for (size_t f=0;f<ents.size();++f) {
-                    const auto stride=rgrp.slot_bytes[f];
-                    memcpy((char*)ents[f].peers[(size_t)(dst/st.k8_group_width)]->data+(dst%st.k8_group_width)*stride,
-                           (char*)ents[f].peers[(size_t)g]->data+off*stride,stride);
-                }
-                prewarm_placed.erase(std::remove_if(prewarm_placed.begin(),prewarm_placed.end(),
-                    [&](const prewarm_place & p){return p.layer==il && p.slot==dst;}),prewarm_placed.end());
-                const bool src_fresh = (size_t) src < st.slot_pf_fresh.size() && st.slot_pf_fresh[(size_t) src] != 0;
-                clear_legacy_pf_fresh(st, src, false);
-                if (src_fresh) {
-                    if (st.slot_pf_fresh.size() < st.slot_to_expert.size()) {
-                        st.slot_pf_fresh.resize(st.slot_to_expert.size(), 0);
-                    }
-                    st.slot_pf_fresh[(size_t) dst] = 1;
-                }
-                st.slot_to_expert[(size_t)dst]=e; st.expert_to_slot[(size_t)e]=dst;
-                st.slot_age[(size_t)dst]=st.slot_age[(size_t)src]; st.slot_to_expert[(size_t)src]=kSlotFree;
-                ++moved;
             }
-            if (!k8_release_pool_chunk(il,g)) {
-                if (experimental) throw std::runtime_error("experimental unbind failed");
-                return freed;
+            if (!k8_release_pool_chunk(il, g)) {
+                stopped = true;
+                break;
             }
         }
-        if (chunk_pool_ledger.free.empty() || chunk_pool_ledger.free.back()!=v.idx)
-            throw std::runtime_error("wrong free backing");
-        const size_t n=trim_chunk_pool_one(v.idx);
+        if (stopped) {
+            break;
+        }
+        if (chunk_pool_ledger.free.empty() || chunk_pool_ledger.free.back() != v.idx) {
+            moe_log("chunk-pool: reclaim_growth_pages expected freed backing idx=%d (free=%zu), stopping trim",
+                    v.idx, chunk_pool_ledger.free.size());
+            break;
+        }
+        const size_t n = trim_chunk_pool_one(v.idx);
         if (!n) {
-            if (experimental) throw std::runtime_error("experimental physical trim failed");
-            return freed;
+            break;
         }
-        freed+=n;
+        freed += n;
     }
-    if (moved > 0 || dropped > 0 || freed > 0) {
+    if (dropped > 0 || freed > 0) {
         mark_all_stage2_tables_dirty();
     }
-    chunk_pool_target=chunk_pool_alive;
+    chunk_pool_target = chunk_pool_alive;
     sync_pool_group_targets_to_alive();
     sync_pool_pager_budget();
-    reclaim_finished=experimental;
-    moe_log("reclaim-experiment mode=%s before=%d after=%d bytes=%zu moved=%d dropped=%d hot=%d warm=%d",
-            reclaim_experiment.c_str(),before,chunk_pool_alive,freed,moved,dropped,hot,warm);
-    return (int64_t)freed;
+    moe_log("chunk-pool: reclaim_growth_pages before=%d after=%d bytes=%zu dropped=%d",
+            before, chunk_pool_alive, freed, dropped);
+    return (int64_t) freed;
 }
 
 
@@ -1645,15 +1617,6 @@ int64_t llama_moe_slot_runtime::impl::pressure_step(int32_t low_mb, int32_t high
     if (chunk_pool_share_slots && !was_window) return 0;
     if (pressure_full_bytes == 0) pressure_full_bytes = current_pressure_target();
     const long avail_mb = avail_kb / 1024;
-    if (!reclaim_experiment.empty()) {
-        if (reclaim_finished || avail_mb >= low_mb) return 0;
-        if (was_window) {
-            lookahead.drain();
-            drain_prefill_workers(true);
-            release_pf_delta_pool();
-        }
-        return was_window ? reclaim_growth_pages(4, true) : 0;
-    }
     const int64_t cooldown_us = (int64_t) std::max(0, cooldown_ms) * 1000;
     // Quiesce in-flight lookahead, prefill workers, and async delta prealloc
     // before pressure/restore inspects chunk_pool_ledger; under low memory,
@@ -1701,7 +1664,6 @@ int64_t llama_moe_slot_runtime::impl::pressure_step(int32_t low_mb, int32_t high
         }
         in.can_grow = pager->has_absent_any() && !chunk_paging_alloc_blocked;
         in.last_dir = chunk_paging_last_dir;
-        in.watermarks_explicit = chunk_paging_watermarks_explicit;
         in.shrink_low_explicit = chunk_paging_shrink_low_explicit;
         in.grow_high_explicit  = chunk_paging_grow_high_explicit;
         in.prealloc = chunk_paging_prealloc;
