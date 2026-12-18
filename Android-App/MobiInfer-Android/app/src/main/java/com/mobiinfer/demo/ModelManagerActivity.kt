@@ -2220,20 +2220,19 @@ class ModelManagerActivity : AppCompatActivity() {
             // Phase 2: async bundle-update digest check (backed by persistent
             // SHA-256 fingerprint cache) + orphaned model directory scan.
             data class DeepRefreshResult(
-                val updatedStates: Map<String, ModelRowUi>?,
+                val updateAvailableIds: Set<String>,
                 val orphans: List<ModelStorage.OrphanedModelDir>,
             )
             val deep = withContext(Dispatchers.IO) {
                 ModelStorage.ensureDigestCacheLoaded(applicationContext)
-                var refinedStates: MutableMap<String, ModelRowUi>? = null
+                val updateIds = LinkedHashSet<String>()
                 for (model in fast.models) {
                     coroutineContext.ensureActive()
                     if (model.retired) continue
                     val currentUi = fast.states[model.id] ?: continue
                     if (currentUi.state != ModelRowState.READY) continue
                     if (LlamaEngine.hasBundleUpdate(applicationContext, model)) {
-                        val target = refinedStates ?: fast.states.toMutableMap().also { refinedStates = it }
-                        target[model.id] = currentUi.copy(state = ModelRowState.UPDATE_AVAILABLE)
+                        updateIds.add(model.id)
                     }
                 }
                 coroutineContext.ensureActive()
@@ -2242,16 +2241,20 @@ class ModelManagerActivity : AppCompatActivity() {
                 } else {
                     emptyList()
                 }
-                DeepRefreshResult(refinedStates, resolvedOrphans)
+                DeepRefreshResult(updateIds, resolvedOrphans)
             }
             coroutineContext.ensureActive()
             if (isDestroyed || isFinishing) return@launch
-            if (deep.updatedStates != null) {
-                modelAdapter.updateModelsAndStates(
-                    newModels = fast.models,
-                    selectedId = fast.selectedId,
-                    newStates = deep.updatedStates
-                )
+            for (id in deep.updateAvailableIds) {
+                if (modelAdapter.stateOf(id) == ModelRowState.READY) {
+                    modelAdapter.updateRow(
+                        id,
+                        ModelRowUi(
+                            state = ModelRowState.UPDATE_AVAILABLE,
+                            running = LlamaEngine.loadedModelId == id
+                        )
+                    )
+                }
             }
             renderOrphanedModelStorage(deep.orphans)
         }

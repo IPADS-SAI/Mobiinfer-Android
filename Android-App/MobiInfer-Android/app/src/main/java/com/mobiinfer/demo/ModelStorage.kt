@@ -543,13 +543,15 @@ object ModelStorage {
         dirName: String,
         activeBackend: RuntimeBackend? = null,
         isDownloadActive: Boolean = isAnyDownloadActive()
-    ): Long =
-        deleteOrphanedModelDir(
+    ): Long {
+        ensureDigestCacheLoaded(context)
+        return deleteOrphanedModelDir(
             modelsRoot = File(modelDir(context)),
             dirName = dirName,
             knownDirNames = ModelInfo.knownStorageDirNames(activeBackend),
             isDownloadActive = isDownloadActive
         )
+    }
 
     internal fun deleteOrphanedModelDir(
         modelsRoot: File,
@@ -600,12 +602,14 @@ object ModelStorage {
         context: Context,
         activeBackend: RuntimeBackend? = null,
         isDownloadActiveProvider: () -> Boolean = ::isAnyDownloadActive
-    ): Pair<Int, Long> =
-        deleteAllOrphanedModelDirs(
+    ): Pair<Int, Long> {
+        ensureDigestCacheLoaded(context)
+        return deleteAllOrphanedModelDirs(
             modelsRoot = File(modelDir(context)),
             knownDirNames = ModelInfo.knownStorageDirNames(activeBackend),
             isDownloadActiveProvider = isDownloadActiveProvider
         )
+    }
 
     internal fun deleteAllOrphanedModelDirs(
         modelsRoot: File,
@@ -837,7 +841,6 @@ object ModelStorage {
     internal fun attachDigestCacheStore(store: DigestCachePersistence, replaceExisting: Boolean = false) {
         synchronized(digestCacheInitLock) {
             if (digestCacheStore != null && !replaceExisting) return
-            digestCacheStore = store
             val entries = try {
                 store.loadAll()
             } catch (e: Exception) {
@@ -848,6 +851,9 @@ object ModelStorage {
                 val parsed = parseDigestCacheEntry(raw) ?: continue
                 fileSha256Cache.putIfAbsent(key, parsed)
             }
+            // Publish the volatile store reference LAST so lock-free fast-path
+            // readers observe every pre-loaded cache entry via happens-before.
+            digestCacheStore = store
         }
     }
 

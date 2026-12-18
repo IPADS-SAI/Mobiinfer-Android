@@ -289,4 +289,42 @@ class ModelStorageTest {
         assertEquals(shaDraftA, ModelStorage.cachedSha256(draftA))
         assertEquals(1, ModelStorage.sha256ComputeCount.get())
     }
+
+    @Test
+    fun deleteOrphanedModelDirPrunesPersistedDigestEntries() {
+        val store = FakeDigestPersistence()
+        ModelStorage.resetDigestCacheForTest()
+        ModelStorage.attachDigestCacheStore(store, replaceExisting = true)
+
+        val modelsRoot = tempFolder.newFolder("models-orphan")
+        val orphanDir = File(modelsRoot, "stale-old-bundle").apply { mkdirs() }
+        val activeDir = File(modelsRoot, "qwen4-35b-a3b-q2k").apply { mkdirs() }
+
+        val orphanFile = File(orphanDir, "models/draft.gguf").apply {
+            parentFile?.mkdirs()
+            writeBytes(byteArrayOf(1, 2, 3, 4))
+        }
+        val activeFile = File(activeDir, "models/draft.gguf").apply {
+            parentFile?.mkdirs()
+            writeBytes(byteArrayOf(5, 6, 7, 8))
+        }
+        val orphanKey = orphanFile.canonicalPath
+        val activeKey = activeFile.canonicalPath
+
+        ModelStorage.recordVerifiedSha256Internal(orphanFile, ModelStorage.computeDigest(orphanFile, "SHA-256"))
+        ModelStorage.recordVerifiedSha256Internal(activeFile, ModelStorage.computeDigest(activeFile, "SHA-256"))
+        assertTrue(store.entries.containsKey(orphanKey))
+        assertTrue(store.entries.containsKey(activeKey))
+
+        val reclaimed = ModelStorage.deleteOrphanedModelDir(
+            modelsRoot = modelsRoot,
+            dirName = "stale-old-bundle",
+            knownDirNames = setOf("qwen4-35b-a3b-q2k"),
+            isDownloadActive = false,
+        )
+        assertTrue(reclaimed >= 4L)
+        assertFalse(orphanDir.exists())
+        assertFalse("Orphan digest entry must be pruned on deletion", store.entries.containsKey(orphanKey))
+        assertTrue("Active model digest entry must remain intact", store.entries.containsKey(activeKey))
+    }
 }
