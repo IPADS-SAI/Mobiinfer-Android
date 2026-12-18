@@ -105,11 +105,11 @@ object ResidualAdapterManager {
         key = "qwen35",
         displayName = "Qwen3.5-35B-A3B",
         relativeDir = "models/shared/qwen35-residual-adapter",
-        expectedSizeBytes = 946_148L,
-        expectedSha256 = "752e2c612509e80e9118dc1ea8372a2e07e5ad69f69261021755df04d102f4b1",
+        expectedSizeBytes = 605_224L,
+        expectedSha256 = "998406535865b98ef6734d498c588886455bf9ac6fd57a2ab50b7f0b4d490409",
         modelscopeRepo = "fengerhu1/Qwen3.5-35B-A3B-residual-adapter",
         huggingFaceUrl = null,
-        defaultScale = 1.0f,
+        defaultScale = 1.5f,
     )
 
     val ALL_SPECS = listOf(QWEN4, MINICPM5, MINICPM_V47, QWEN35)
