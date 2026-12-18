@@ -36,6 +36,7 @@ class TtsActivity : AppCompatActivity() {
 
     companion object {
         private val TAG = TtsActivity::class.java.simpleName
+        private var activeInstanceCount = 0
     }
 
     private lateinit var etText: TextInputEditText
@@ -63,6 +64,7 @@ class TtsActivity : AppCompatActivity() {
     private var isGenerating = false
     private var generationJob: Job? = null
     private var createdWithLocale: String? = null
+    private var isLocaleRestart = false
 
     // Playback
     private var audioTrack: AudioTrack? = null
@@ -74,6 +76,7 @@ class TtsActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        activeInstanceCount++
         createdWithLocale = LocaleManager.currentLanguage(this).tag
         setContentView(R.layout.activity_tts)
 
@@ -642,6 +645,7 @@ class TtsActivity : AppCompatActivity() {
         // If user switched language in ModelManagerActivity, restart seamlessly.
         val currentTag = LocaleManager.currentLanguage(this).tag
         if (createdWithLocale != null && createdWithLocale != currentTag) {
+            isLocaleRestart = true
             LocaleManager.recreateSeamlessly(this)
             return
         }
@@ -657,7 +661,15 @@ class TtsActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         stopPlayback()
-        if (isFinishing && ::engine.isInitialized) {
+        val remaining = (activeInstanceCount - 1).coerceAtLeast(0)
+        activeInstanceCount = remaining
+        if (MainActivityLifecycleGuard.shouldDestroySharedEngineOnMainDestroy(
+                activeInstancesAfterDecrement = remaining,
+                isFinishing = isFinishing,
+                isChangingConfigurations = isChangingConfigurations,
+                isLocaleRestart = isLocaleRestart,
+            ) && ::engine.isInitialized
+        ) {
             engine.destroy()
         }
         super.onDestroy()
