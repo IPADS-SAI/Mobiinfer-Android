@@ -27,7 +27,7 @@ class ModelInfoDualRepoTest {
             "qwen4-35b-a3b-q40",
             "qwen4-35b-a3b-gsq-rco-q3k",
             "minicpm5-15b-a2.5b-q3k-compact",
-            "minicpm5-15b-a2.5b-q4km",
+            "minicpm5-15b-a2.5b-q40",
         )) {
             val model = requireNotNull(ModelInfo.findModelFor(id, RuntimeBackend.NPU_HEXAGON))
             assertFalse(root.resolve(requireNotNull(model.draftFileName)).exists())
@@ -124,34 +124,34 @@ class ModelInfoDualRepoTest {
         assertEquals("models/MiniCPM5-15B-A2.5B-DSpark-Q4_0.gguf", mc5Q3k.draftFileName)
         assertEquals("523891b73f6c4bf4f740706044e6bd881c1c9c8c3e17e55ce022a0b340970a54", mc5Q3k.draftSha256)
         assertTrue(mc5Q3k.draftOptionalForInference)
-        assertEquals(7_242_760_037L, mc5Q3k.totalBytes)
+        assertEquals(7_072_318_825L, mc5Q3k.totalBytes)
         assertEquals("Q3_K", mc5Q3k.quant)
         assertEquals("experts-htp-tiled", mc5Q3k.expertsDirectory)
         assertEquals(27, mc5Q3k.expertsLayerCount)
-        assertEquals("af44e7b14a4e5211d42ebbb3b0ccf779efbf560a57b4f6ff28cdd880c2ebb2ac", mc5Q3k.expertsManifestSha256)
+        assertEquals("eb5663e3e414b495edfbe570f3fff7969f4da447d4ec62403a85a8e40e22e839", mc5Q3k.expertsManifestSha256)
         assertFalse(mc5Q3k.isHybridGdn)
         assertFalse(mc5Q3k.supportsUltraLongContext)
         assertTrue(mc5Q3k.supportsThinking)
 
-        val mc5Q4km = requireNotNull(ModelInfo.findModelFor("minicpm5-15b-a2.5b-q4km", RuntimeBackend.NPU_HEXAGON))
-        assertEquals("MiniCPM5-15B-A2.5B (Q4_K_M, NPU)", mc5Q4km.displayName)
-        assertEquals("model_desc_minicpm5_q4km", mc5Q4km.descriptionResName)
-        assertEquals("models/minicpm5-les-hexagon.gguf", mc5Q4km.ggufFileName)
-        assertEquals("fengerhu1/MiniCPM5-15B-A2.5B-gguf-hexagon-q4km", mc5Q4km.msRepo)
-        assertEquals("SHA256SUMS", mc5Q4km.bundleManifestFile)
-        assertNull(mc5Q4km.mmprojFileName)
-        assertTrue(mc5Q4km.isTextOnly)
-        assertEquals("models/MiniCPM5-15B-A2.5B-DSpark-Q4_0.gguf", mc5Q4km.draftFileName)
-        assertEquals("ffa0c3f52030a1ce8ade3624cef06e06b2139369204cfab62c690289e2309e57", mc5Q4km.draftSha256)
-        assertTrue(mc5Q4km.draftOptionalForInference)
-        assertEquals(10_194_658_325L, mc5Q4km.totalBytes)
-        assertEquals("Q4_K_M", mc5Q4km.quant)
-        assertEquals("experts-htp-tiled", mc5Q4km.expertsDirectory)
-        assertEquals(27, mc5Q4km.expertsLayerCount)
-        assertEquals("04dffe06a5067efab276eef18c79ae2925f372e9863a4a5c20bd8ea33e9933a8", mc5Q4km.expertsManifestSha256)
-        assertFalse(mc5Q4km.isHybridGdn)
-        assertFalse(mc5Q4km.supportsUltraLongContext)
-        assertTrue(mc5Q4km.supportsThinking)
+        val mc5Q40 = requireNotNull(ModelInfo.findModelFor("minicpm5-15b-a2.5b-q40", RuntimeBackend.NPU_HEXAGON))
+        assertEquals("MiniCPM5-15B-A2.5B (Q4_0, NPU)", mc5Q40.displayName)
+        assertEquals("model_desc_minicpm5_q40", mc5Q40.descriptionResName)
+        assertEquals("models/minicpm5-les-hexagon.gguf", mc5Q40.ggufFileName)
+        assertEquals("fengerhu1/MiniCPM5-15B-A2.5B-gguf-hexagon-q40", mc5Q40.msRepo)
+        assertEquals("SHA256SUMS", mc5Q40.bundleManifestFile)
+        assertNull(mc5Q40.mmprojFileName)
+        assertTrue(mc5Q40.isTextOnly)
+        assertEquals("models/MiniCPM5-15B-A2.5B-DSpark-Q4_0.gguf", mc5Q40.draftFileName)
+        assertEquals("ffa0c3f52030a1ce8ade3624cef06e06b2139369204cfab62c690289e2309e57", mc5Q40.draftSha256)
+        assertTrue(mc5Q40.draftOptionalForInference)
+        assertEquals(8_877_180_247L, mc5Q40.totalBytes)
+        assertEquals("Q4_0", mc5Q40.quant)
+        assertEquals("experts-htp-tiled", mc5Q40.expertsDirectory)
+        assertEquals(27, mc5Q40.expertsLayerCount)
+        assertEquals("5073aaf8998ee7a9a44c11df236ce092807ae04ebee9e5f7b5b6261d7e213176", mc5Q40.expertsManifestSha256)
+        assertFalse(mc5Q40.isHybridGdn)
+        assertFalse(mc5Q40.supportsUltraLongContext)
+        assertTrue(mc5Q40.supportsThinking)
 
         // Retired Q4_K tier (replaced by Q4_0) returns null so upgrading users fall back to default.
         assertNull(ModelInfo.findModelFor("qwen4-35b-a3b-q4k", RuntimeBackend.NPU_HEXAGON))
@@ -218,20 +218,20 @@ class ModelInfoDualRepoTest {
         assertNull(ModelInfo.findModelFor("minicpm5-15b-a2.5b-q3k-compact", RuntimeBackend.CPU))
         assertNull(ModelInfo.findModelFor("qwen4-35b-a3b-q4k", RuntimeBackend.CPU))
 
-        // MiniCPM5 Q4_K_M resolves to OpenBMB standard single-file GGUF on GPU_VULKAN and CPU.
-        val mc5Gpu = requireNotNull(ModelInfo.findModelFor("minicpm5-15b-a2.5b-q4km", RuntimeBackend.GPU_VULKAN))
+        // MiniCPM5 Q4_0 resolves to OpenBMB standard single-file Q4_K_M GGUF on GPU_VULKAN and CPU.
+        val mc5Gpu = requireNotNull(ModelInfo.findModelFor("minicpm5-15b-a2.5b-q40", RuntimeBackend.GPU_VULKAN))
         assertEquals("MiniCPM5-15B-A2.5B (Q4_K_M, GPU)", mc5Gpu.displayName)
         assertEquals("OpenBMB/MiniCPM5-15B-A2.5B-GGUF", mc5Gpu.msRepo)
         assertEquals("MiniCPM5-15B-A2.5B-Q4_K_M.gguf", mc5Gpu.ggufFileName)
         assertEquals(9_115_883_936L, mc5Gpu.ggufBytes)
         assertEquals("488c46f0bade101980b841b1bddaeaf6", mc5Gpu.ggufMd5)
-        assertEquals("minicpm5-15b-a2.5b-q4km-std", mc5Gpu.effectiveDirName)
+        assertEquals("minicpm5-15b-a2.5b-q40-std", mc5Gpu.effectiveDirName)
         assertEquals("model_desc_minicpm5_q4km_std", mc5Gpu.descriptionResName)
         assertNull(mc5Gpu.expertsDirectory)
         assertNull(mc5Gpu.bundleManifestFile)
         assertNull(mc5Gpu.draftFileName)
 
-        val mc5Cpu = requireNotNull(ModelInfo.findModelFor("minicpm5-15b-a2.5b-q4km", RuntimeBackend.CPU))
+        val mc5Cpu = requireNotNull(ModelInfo.findModelFor("minicpm5-15b-a2.5b-q40", RuntimeBackend.CPU))
         assertEquals("MiniCPM5-15B-A2.5B (Q4_K_M, CPU)", mc5Cpu.displayName)
         assertEquals("OpenBMB/MiniCPM5-15B-A2.5B-GGUF", mc5Cpu.msRepo)
         assertNull(mc5Cpu.expertsDirectory)
@@ -281,7 +281,7 @@ class ModelInfoDualRepoTest {
                 "qwen35-35b-a3b-q3km",
                 "qwen35-35b-a3b",
                 "minicpm5-15b-a2.5b-q3k-compact",
-                "minicpm5-15b-a2.5b-q4km",
+                "minicpm5-15b-a2.5b-q40",
                 "q2k-full",
                 "minicpm-v-4_7",
                 "sage-a1.5",

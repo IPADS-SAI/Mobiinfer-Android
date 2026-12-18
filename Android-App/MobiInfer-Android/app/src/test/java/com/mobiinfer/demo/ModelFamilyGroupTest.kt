@@ -57,7 +57,7 @@ class ModelFamilyGroupTest {
         assertEquals("NPU", minicpm5.backendBadge)
         assertTrue(minicpm5.isMultiTier)
         assertEquals(
-            listOf("minicpm5-15b-a2.5b-q3k-compact", "minicpm5-15b-a2.5b-q4km"),
+            listOf("minicpm5-15b-a2.5b-q3k-compact", "minicpm5-15b-a2.5b-q40"),
             minicpm5.tiers.map { it.id }
         )
 
@@ -129,6 +129,12 @@ class ModelFamilyGroupTest {
 
         val q40 = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b-q40", RuntimeBackend.NPU_HEXAGON))
         assertEquals("model_tier_q40_high", ModelFamilyGroup.tierLabelResNameFor(q40))
+
+        val mc5Q3k = requireNotNull(ModelInfo.findModelFor("minicpm5-15b-a2.5b-q3k-compact", RuntimeBackend.NPU_HEXAGON))
+        assertEquals("model_tier_q3k_fast", ModelFamilyGroup.tierLabelResNameFor(mc5Q3k))
+
+        val mc5Q40 = requireNotNull(ModelInfo.findModelFor("minicpm5-15b-a2.5b-q40", RuntimeBackend.NPU_HEXAGON))
+        assertEquals("model_tier_q40_high", ModelFamilyGroup.tierLabelResNameFor(mc5Q40))
     }
 
     @Test

@@ -354,8 +354,8 @@
     <string name="model_tier_q40_high">Q4_0 High</string>
     <string name="model_tier_q4km_high">Q4_K_M High</string>
     <string name="model_tier_max_iq">Max IQ</string>
-    <string name="model_desc_minicpm5_q3k">MiniCPM5-15B-A2.5B lightweight on-device MoE (27-layer Q3_K Compact Hexagon experts + DSpark Q4_0 draft, ~7.2 GB; fits 8–16 GB RAM devices)</string>
-    <string name="model_desc_minicpm5_q4km">MiniCPM5-15B-A2.5B Q4_K_M high-precision on-device MoE (27-layer Hexagon tiled experts + DSpark Q4_0 draft, ~10.2 GB; full-resident on 12 GB+ or elastic cache on 8 GB+ RAM)</string>
+    <string name="model_desc_minicpm5_q3k">MiniCPM5-15B-A2.5B lightweight on-device MoE (Q4_K dense backbone + imatrix Q3_K Compact 27-layer Hexagon experts + DSpark Q4_0 draft, ~7.1 GB; fits 8–16 GB RAM devices)</string>
+    <string name="model_desc_minicpm5_q40">MiniCPM5-15B-A2.5B Q4_0 high-precision on-device MoE (Q4_K dense backbone + imatrix Q4_0 27-layer Hexagon experts + DSpark Q4_0 draft, ~8.9 GB; full-resident on 12 GB+ or elastic cache on 8 GB+ RAM)</string>
     <string name="model_desc_minicpm5_q4km_std">MiniCPM5-15B-A2.5B Q4_K_M standard single-file GGUF (~9.1 GB, for non-Snapdragon Vulkan GPU / CPU mmap inference)</string>
     <string name="model_desc_qwen4_q4k_retired">Deprecated (replaced by Q4_0): existing local weights can still run, or tap Delete to reclaim ~34.7 GB of storage.</string>
     <string name="model_desc_qwen4_q2k">Qwen4-35B-A3B Q2_K fast/compact tier (Fast-LES-Q4_0 dense + imatrix Q2_K 40-layer experts + DFlash2 Q4_0 draft, ~25.0 GB)</string>
