@@ -767,6 +767,7 @@ private:
     std::shared_ptr<std::atomic<bool>>       kv_snapshot_enabled_flag = std::make_shared<std::atomic<bool>>(false);
     uint32_t                                 kv_snapshot_min_tokens   = 4096;
     static constexpr int32_t                 k_kv_snapshot_min_new_tokens_resave = 2048;
+    std::string                              loaded_residual_proj_path;
 
     bool is_kv_snapshot_active() const {
         return kv_snapshot_enabled_flag &&
@@ -776,8 +777,21 @@ private:
     }
 
     llama_kv_snapshot_context_spec build_kv_snapshot_spec() const {
-        const std::string model_id = params_base.model.path +
+        std::string model_id = params_base.model.path +
             (params_base.kv_paged ? "|paged=1" : "|paged=0");
+        if (model_tgt && llama_model_has_residual_proj(model_tgt)) {
+            const float rp_scale = llama_model_get_residual_proj_scale(model_tgt);
+            if (std::isfinite(rp_scale) && rp_scale > 0.0f) {
+                char scale_buf[32];
+                std::snprintf(scale_buf, sizeof(scale_buf), "%.4f", (double) rp_scale);
+                model_id += "|rproj=";
+                model_id += scale_buf;
+                if (!loaded_residual_proj_path.empty()) {
+                    model_id += ":";
+                    model_id += loaded_residual_proj_path;
+                }
+            }
+        }
         return llama_kv_snapshot_store::make_spec(
             ctx_tgt, model_id, params_base.cache_type_k, params_base.cache_type_v);
     }
@@ -1538,6 +1552,11 @@ private:
         if (model_tgt == nullptr) {
             SRV_ERR("failed to load model, '%s'\n", params_base.model.path.c_str());
             return false;
+        }
+        if (llama_model_has_residual_proj(model_tgt) && !params_base.residual_proj_path.empty()) {
+            loaded_residual_proj_path = params_base.residual_proj_path;
+        } else {
+            loaded_residual_proj_path.clear();
         }
 
         // A model can load while its first context still fails (e.g. an MoE slot-bank
@@ -3196,6 +3215,71 @@ private:
                     params_base.lora_adapters = new_loras;
                     auto res = std::make_unique<server_task_result_apply_lora>();
                     res->id = task.id;
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_SET_RESIDUAL_PROJ:
+                {
+                    // Serialize HTP0/backend buffer allocation and scale mutations strictly at
+                    // a turn boundary when all slots are idle (never concurrent with llama_decode).
+                    if (!are_all_slots_idle()) {
+                        SRV_DBG("slots busy, deferring SET_RESIDUAL_PROJ task, id_task = %d\n", task.id);
+                        queue_tasks.defer(std::move(task));
+                        break;
+                    }
+                    const std::string & path  = task.residual_proj.path;
+                    const float         scale = task.residual_proj.scale;
+
+                    const bool prev_active = model_tgt != nullptr &&
+                        llama_model_has_residual_proj(model_tgt) &&
+                        llama_model_get_residual_proj_scale(model_tgt) > 0.0f;
+                    const float prev_scale = model_tgt ? llama_model_get_residual_proj_scale(model_tgt) : 0.0f;
+                    const std::string prev_path = loaded_residual_proj_path;
+
+                    bool ok = false;
+                    if (model_tgt && std::isfinite(scale) && scale >= 0.0f) {
+                        if (scale == 0.0f) {
+                            ok = (llama_model_set_residual_proj_scale(model_tgt, 0.0f) == 0);
+                        } else if (!path.empty()) {
+                            if (loaded_residual_proj_path == path && llama_model_has_residual_proj(model_tgt)) {
+                                ok = (llama_model_set_residual_proj_scale(model_tgt, scale) == 0);
+                            } else {
+                                ok = (llama_model_load_residual_proj(model_tgt, path.c_str(), scale) == 0);
+                                if (ok) {
+                                    loaded_residual_proj_path = path;
+                                }
+                            }
+                        }
+                    }
+
+                    const bool next_active = model_tgt != nullptr &&
+                        llama_model_has_residual_proj(model_tgt) &&
+                        llama_model_get_residual_proj_scale(model_tgt) > 0.0f;
+                    const float next_scale = model_tgt ? llama_model_get_residual_proj_scale(model_tgt) : 0.0f;
+                    const bool state_changed = ok && (
+                        prev_active != next_active ||
+                        (next_active && (prev_scale != next_scale || prev_path != loaded_residual_proj_path)));
+
+                    if (state_changed) {
+                        // Erase all slots' RAM KV/GDN caches so stock and adapted prefixes never mix.
+                        for (auto & slot : slots) {
+                            slot.prompt_clear(false);
+                        }
+                        if (ctx_tgt) {
+                            (void) llama_context_kv_ensure_resident(ctx_tgt);
+                        }
+                        if (ctx_dft) {
+                            (void) llama_context_kv_ensure_resident(ctx_dft.get());
+                        }
+                        kv_trim_pending = true;
+                        maybe_trim_kv_memory();
+                        SRV_INF("residual projection state changed (active=%d, scale=%.2f); cleared slot KV caches\n",
+                                next_active ? 1 : 0, (double) next_scale);
+                    }
+
+                    auto res = std::make_unique<server_task_result_set_residual_proj>();
+                    res->id            = task.id;
+                    res->ok            = ok;
+                    res->state_changed = state_changed;
                     queue_results.send(std::move(res));
                 } break;
         }

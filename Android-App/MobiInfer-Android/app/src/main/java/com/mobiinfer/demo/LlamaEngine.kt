@@ -347,6 +347,15 @@ class LlamaEngine private constructor(
             getInstanceOrNull()?.applySamplingTemperatureLive(sanitized)
             return sanitized
         }
+
+        fun isResidualAdapterEnabled(context: Context): Boolean =
+            ModelPrefsStore.isResidualAdapterEnabled(context)
+
+        fun setResidualAdapterEnabledPref(context: Context, enabled: Boolean) =
+            ModelPrefsStore.setResidualAdapterEnabled(context, enabled)
+
+        fun isResidualAdapterApplicable(model: ModelInfo?, backend: RuntimeBackend? = null): Boolean =
+            ResidualAdapterManager.isApplicableModel(model, backend)
         fun isValidLocalApiPort(port: Int): Boolean = ModelPrefsStore.isValidLocalApiPort(port)
         fun parseValidLocalApiPort(raw: String): Int? = ModelPrefsStore.parseValidLocalApiPort(raw)
         fun getLocalApiPort(context: Context): Int = ModelPrefsStore.getLocalApiPort(context)
@@ -1801,6 +1810,7 @@ class LlamaEngine private constructor(
     // MiniCPM5 / V-4.6 thinking toggle. Default off.
     private external fun setEnableThinkingNative(enable: Boolean)
     private external fun setSamplingTemperatureNative(temp: Float)
+    private external fun setResidualProjectionNative(path: String, scale: Float): Int
     // 0 if no mmproj is loaded.  46 / 460 / 461 = MiniCPM-V-4.6 family.
     // Used by [isVideoUnderstandingSupported] to gate the video path.
     private external fun getMinicpmvVersionNative(): Int
@@ -2070,6 +2080,7 @@ class LlamaEngine private constructor(
                 setElasticResizeEnabledNative(elasticEnabled)
                 setEnableThinkingNative(getEnableThinking(context))
                 setSamplingTemperatureNative(getSamplingTemperature(context))
+                syncResidualProjectionForModelLocked(modelInfo)
                 withNativeTimeout("load model", LOAD_TIMEOUT_SECONDS) {
                     load(pathToModel, expertsPath, getMemoryBudgetMb(context), requestedContextSize)
                 }.let {
@@ -2219,6 +2230,58 @@ class LlamaEngine private constructor(
 
     fun setSamplingTemperature(temp: Float): Float =
         setSamplingTemperature(context, temp)
+
+    /**
+     * Applies or disables the optional Qwen4 residual projection adapter live on
+     * [llamaDispatcher] with zero model reload. Never applies Qwen4's adapter to
+     * non-Qwen4 or non-Hexagon-NPU models.
+     */
+    suspend fun applyResidualAdapterLive(enabled: Boolean, verifiedPath: String?): Boolean =
+        withContext(llamaDispatcher) {
+            if (!nativeLoaded || _nativeCallTimedOut) {
+                return@withContext true
+            }
+            val currentId = loadedModelId
+            if (currentId != null) {
+                if (!ResidualAdapterManager.isApplicableLoadedModel(
+                        currentId, getLoadedBackend(), loadedModelIsMoe
+                    )
+                ) {
+                    return@withContext true
+                }
+                if (enabled) {
+                    val path = verifiedPath?.takeIf { it.isNotEmpty() } ?: return@withContext false
+                    val rc = setResidualProjectionNative(path, ResidualAdapterManager.DEFAULT_SCALE)
+                    Log.i(TAG, "residual_adapter live enable (model=$currentId, rc=$rc)")
+                    return@withContext rc == 0
+                } else {
+                    val rc = setResidualProjectionNative("", ResidualAdapterManager.DISABLED_SCALE)
+                    Log.i(TAG, "residual_adapter live disable (model=$currentId, rc=$rc)")
+                    return@withContext rc == 0
+                }
+            }
+            if (!enabled) {
+                setResidualProjectionNative("", ResidualAdapterManager.DISABLED_SCALE)
+            }
+            true
+        }
+
+    private fun syncResidualProjectionForModelLocked(modelInfo: ModelInfo) {
+        if (!nativeLoaded || _nativeCallTimedOut) return
+        val applicable = ResidualAdapterManager.isApplicableModel(modelInfo, getActiveBackend())
+        if (!applicable || !isResidualAdapterEnabled(context)) {
+            setResidualProjectionNative("", ResidualAdapterManager.DISABLED_SCALE)
+            return
+        }
+        val verifiedPath = ResidualAdapterManager.verifiedPathOrNull(context.filesDir)
+        if (verifiedPath != null) {
+            val rc = setResidualProjectionNative(verifiedPath, ResidualAdapterManager.DEFAULT_SCALE)
+            Log.i(TAG, "residual_adapter armed for ${modelInfo.id} (rc=$rc)")
+        } else {
+            Log.w(TAG, "residual_adapter enabled in prefs but verified file missing; loading stock ${modelInfo.id}")
+            setResidualProjectionNative("", ResidualAdapterManager.DISABLED_SCALE)
+        }
+    }
 
     /** Updates native thinking mode without mutating persisted SharedPreferences. */
     suspend fun setEnableThinkingTransient(enable: Boolean) = withContext(llamaDispatcher) {

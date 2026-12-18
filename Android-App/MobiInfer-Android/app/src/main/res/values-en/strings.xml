@@ -300,6 +300,12 @@
     <string name="sampling_temp_tier_focused">Focused</string>
     <string name="sampling_temp_tier_balanced">Balanced (Default)</string>
     <string name="sampling_temp_tier_creative">Creative</string>
+    <string name="residual_adapter_title">Reduced-Refusal Adapter (1.3 MB)</string>
+    <string name="residual_adapter_description">Optional lightweight residual projection adapter. Off by default; downloads on demand with zero-reload toggle.</string>
+    <string name="residual_adapter_downloading">Downloading and verifying adapter (1.3 MB)…</string>
+    <string name="residual_adapter_enabled_toast">Reduced-refusal adapter enabled; takes effect on the next reply</string>
+    <string name="residual_adapter_disabled_toast">Reduced-refusal adapter disabled; stock model restored</string>
+    <string name="residual_adapter_failed_toast">Adapter download or verification failed; check network and retry</string>
     <string name="context_size_preset_4k">4K</string>
     <string name="context_size_preset_8k">8K</string>
     <string name="context_size_preset_16k">16K</string>

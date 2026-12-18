@@ -284,6 +284,38 @@ struct MoeRuntime::Impl {
     std::atomic<bool> thinking{false};
     std::atomic<float> sampling_temp{mobiinfer::kSamplingTempDefault};
     mobiinfer::RuntimeSamplingOverride runtime_sampling_override{};
+    mutable std::mutex residual_proj_mtx;
+    std::string residual_proj_path;
+    float residual_proj_scale = 0.0f;
+
+    bool run_set_residual_proj_sync(const std::string & path,
+                                    float scale,
+                                    bool * out_state_changed = nullptr) {
+        if (out_state_changed) {
+            *out_state_changed = false;
+        }
+        if (!server || !worker.joinable() || is_cancelled_or_failed()) {
+            return false;
+        }
+        auto rd = server->get_response_reader();
+        server_task task(SERVER_TASK_TYPE_SET_RESIDUAL_PROJ);
+        task.id = rd.get_new_id();
+        task.residual_proj.path = path;
+        task.residual_proj.scale = scale;
+        rd.post_task(std::move(task));
+        auto res = rd.next([this] { return is_cancelled_or_failed(); });
+        if (!res || res->is_error()) {
+            return false;
+        }
+        auto * rp_res = dynamic_cast<server_task_result_set_residual_proj *>(res.get());
+        if (!rp_res) {
+            return false;
+        }
+        if (out_state_changed) {
+            *out_state_changed = rp_res->state_changed;
+        }
+        return rp_res->ok;
+    }
     bool vision_htp = true;
     bool dspark = true;
     bool cache_prompt = false;
@@ -444,6 +476,27 @@ struct MoeRuntime::Impl {
         for (const auto stype : params.speculative.types) {
             spec_sig.append(std::to_string(static_cast<int>(stype)));
             spec_sig.push_back(',');
+        }
+        {
+            const llama_model * model = llama_get_model(ctx);
+            if (model && llama_model_has_residual_proj(model)) {
+                const float rp_scale = llama_model_get_residual_proj_scale(model);
+                if (std::isfinite(rp_scale) && rp_scale > 0.0f) {
+                    char scale_buf[32];
+                    std::snprintf(scale_buf, sizeof(scale_buf), "%.4f", (double) rp_scale);
+                    std::string rp_path;
+                    {
+                        std::lock_guard<std::mutex> lock(residual_proj_mtx);
+                        rp_path = residual_proj_path;
+                    }
+                    spec_sig.append("|rproj=");
+                    spec_sig.append(scale_buf);
+                    if (!rp_path.empty()) {
+                        spec_sig.push_back(':');
+                        spec_sig.append(rp_path);
+                    }
+                }
+            }
         }
 
         mobiinfer::KvSnapFingerprint fp{};
@@ -2479,6 +2532,20 @@ bool MoeRuntime::start() {
     impl->kvsnap_fresh_conversation = impl->messages.empty();
     impl->kvsnap_preloaded_key.clear();
     impl->kvsnap_preloaded_prefix.clear();
+    {
+        std::string rp_path;
+        float rp_scale = 0.0f;
+        {
+            std::lock_guard<std::mutex> lock(impl->residual_proj_mtx);
+            rp_path = impl->residual_proj_path;
+            rp_scale = impl->residual_proj_scale;
+        }
+        if (rp_scale > 0.0f && !rp_path.empty()) {
+            if (!impl->run_set_residual_proj_sync(rp_path, rp_scale)) {
+                LOGw("MoE runtime: persisted residual projection failed on start; continuing with base model");
+            }
+        }
+    }
     if (!impl->vision_loaded) {
         impl->init_kvsnap_store();
     }
@@ -2829,6 +2896,57 @@ void MoeRuntime::setSamplingTemperature(float temp) {
     } else {
         LOGi("MoE runtime: sampling temp updated to %.1f", (double) sanitized);
     }
+}
+
+bool MoeRuntime::setResidualProjection(const std::string & path, float scale) {
+    if (!std::isfinite(scale) || scale < 0.0f) {
+        return false;
+    }
+    if (scale > 0.0f && path.empty()) {
+        return false;
+    }
+
+    if (impl->server && impl->worker.joinable()) {
+        // Dispatch through server_context's task queue onto impl->worker (strictly
+        // at an idle turn boundary; never hold residual_proj_mtx across rd.next()).
+        bool state_changed = false;
+        const bool ok = impl->run_set_residual_proj_sync(path, scale, &state_changed);
+        if (!ok) {
+            LOGw("MoE runtime: worker failed to apply residual projection (scale=%.2f)", (double) scale);
+            return false;
+        }
+        {
+            std::lock_guard<std::mutex> lock(impl->residual_proj_mtx);
+            if (scale == 0.0f) {
+                impl->residual_proj_scale = 0.0f;
+                if (!path.empty()) {
+                    impl->residual_proj_path = path;
+                }
+            } else {
+                impl->residual_proj_path = path;
+                impl->residual_proj_scale = scale;
+            }
+        }
+        if (state_changed) {
+            impl->kvsnap_preloaded_key.clear();
+            impl->kvsnap_preloaded_prefix.clear();
+        }
+        LOGi("MoE runtime: residual projection applied on worker (scale=%.2f, state_changed=%d)",
+             (double) scale, state_changed ? 1 : 0);
+        return true;
+    }
+
+    std::lock_guard<std::mutex> lock(impl->residual_proj_mtx);
+    if (scale == 0.0f) {
+        impl->residual_proj_scale = 0.0f;
+        if (!path.empty()) {
+            impl->residual_proj_path = path;
+        }
+    } else {
+        impl->residual_proj_path = path;
+        impl->residual_proj_scale = scale;
+    }
+    return true;
 }
 
 void MoeRuntime::setSystemPrompt(const std::string & text) {
