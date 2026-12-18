@@ -37,18 +37,37 @@ class StreamingTableMarkdownTest {
     }
 
     @Test
-    fun midRowPartialTextIsHeldAtLastNewlineAndSnapsInOnNewline() {
+    fun midRowPartialTextStreamsLiveBelowCommittedTableAndSnapsInOnNewline() {
         val committed = "| 日期 | 时间 | 商户 |\n|---|---|---|\n| 05-09 | 12:10 | 咖啡 |\n"
-        val midRow = committed + "| 05-10 | 08:25 | 星巴"
+        val pending = "| 05-10 | 08:25 | 星巴"
+        val midRow = committed + pending
 
-        val held = StreamingTableMarkdown.plan(midRow, isGenerating = true)
-        assertTrue(held.useTablePlugin)
-        assertEquals(committed, held.renderText)
+        val preview = StreamingTableMarkdown.plan(midRow, isGenerating = true)
+        assertTrue(preview.useTablePlugin)
+        assertEquals("$committed\n${StreamingTableMarkdown.PENDING_LINE_GUARD}$pending", preview.renderText)
+        assertTrue(preview.renderText.contains(pending))
 
         val completedRow = committed + "| 05-10 | 08:25 | 星巴克 |\n"
         val rendered = StreamingTableMarkdown.plan(completedRow, isGenerating = true)
         assertTrue(rendered.useTablePlugin)
         assertEquals(completedRow, rendered.renderText)
+        assertFalse(rendered.renderText.contains(StreamingTableMarkdown.PENDING_LINE_GUARD))
+    }
+
+    @Test
+    fun trailingWhitespaceAfterCommittedTableDoesNotAppendGuard() {
+        val committed = "| 日期 | 商户 |\n|---|---|\n| 05-09 | 咖啡 |\n"
+        val trailingSpaces = committed + "   "
+        val planSpaces = StreamingTableMarkdown.plan(trailingSpaces, isGenerating = true)
+        assertTrue(planSpaces.useTablePlugin)
+        assertEquals(trailingSpaces, planSpaces.renderText)
+        assertFalse(planSpaces.renderText.contains(StreamingTableMarkdown.PENDING_LINE_GUARD))
+
+        val trailingCr = committed + "\r"
+        val planCr = StreamingTableMarkdown.plan(trailingCr, isGenerating = true)
+        assertTrue(planCr.useTablePlugin)
+        assertEquals(trailingCr, planCr.renderText)
+        assertFalse(planCr.renderText.contains(StreamingTableMarkdown.PENDING_LINE_GUARD))
     }
 
     @Test
@@ -78,43 +97,74 @@ class StreamingTableMarkdownTest {
         val plan = StreamingTableMarkdown.plan(cancelledMidRow, isGenerating = false)
         assertTrue(plan.useTablePlugin)
         assertEquals(cancelledMidRow, plan.renderText)
+        assertFalse(plan.renderText.contains(StreamingTableMarkdown.PENDING_LINE_GUARD))
 
         val plainFinished = "Just plain prose"
         val plainPlan = StreamingTableMarkdown.plan(plainFinished, isGenerating = false)
         assertTrue(plainPlan.useTablePlugin)
         assertEquals(plainFinished, plainPlan.renderText)
+        assertFalse(plainPlan.renderText.contains(StreamingTableMarkdown.PENDING_LINE_GUARD))
     }
 
     @Test
-    fun multipleTablesInOneMessageHoldSecondTableMidRowAndPartialDelimiter() {
+    fun multipleTablesInOneMessagePreviewSecondTablePartialDelimiterAndMidRow() {
         val table1 = "| A | B |\n|---|---|\n| 1 | 2 |\n\nSummary.\n\n"
         val table2Header = "| X | Y |\n"
 
-        // Second table delimiter mid-stream: hold at last newline so it doesn't flash 1-col table.
-        val pDelim = StreamingTableMarkdown.plan(table1 + table2Header + "|---|--", isGenerating = true)
+        // Second table delimiter mid-stream: render live below header with guard so it never flashes a broken table.
+        val partialDelim = "|---|--"
+        val pDelim = StreamingTableMarkdown.plan(table1 + table2Header + partialDelim, isGenerating = true)
         assertTrue(pDelim.useTablePlugin)
-        assertEquals(table1 + table2Header, pDelim.renderText)
+        assertEquals(
+            "$table1$table2Header\n${StreamingTableMarkdown.PENDING_LINE_GUARD}$partialDelim",
+            pDelim.renderText,
+        )
 
-        // Second table committed header + partial row: hold at last newline, keeping table 1 + table 2 header.
+        // Non-leading-pipe partial delimiter (e.g. `---` / `--- | ---`) must also be guarded against <hr> / Setext H2.
+        val nonPipeHeader = "X | Y\n"
+        val pThematic = StreamingTableMarkdown.plan(table1 + nonPipeHeader + "--- | ---", isGenerating = true)
+        assertTrue(pThematic.useTablePlugin)
+        assertEquals(
+            "$table1$nonPipeHeader\n${StreamingTableMarkdown.PENDING_LINE_GUARD}--- | ---",
+            pThematic.renderText,
+        )
+
+        val pDashesOnly = StreamingTableMarkdown.plan(table1 + nonPipeHeader + "---", isGenerating = true)
+        assertTrue(pDashesOnly.useTablePlugin)
+        assertEquals(
+            "$table1$nonPipeHeader\n${StreamingTableMarkdown.PENDING_LINE_GUARD}---",
+            pDashesOnly.renderText,
+        )
+
+        // Second table committed header + partial row: keep table 1 + table 2 header and preview pending row live.
         val table2Committed = table1 + table2Header + "|---|---|\n"
-        val pMidRow = StreamingTableMarkdown.plan(table2Committed + "| foo | ba", isGenerating = true)
+        val pendingRow = "| foo | ba"
+        val pMidRow = StreamingTableMarkdown.plan(table2Committed + pendingRow, isGenerating = true)
         assertTrue(pMidRow.useTablePlugin)
-        assertEquals(table2Committed, pMidRow.renderText)
+        assertEquals(
+            "$table2Committed\n${StreamingTableMarkdown.PENDING_LINE_GUARD}$pendingRow",
+            pMidRow.renderText,
+        )
 
-        // Second table row committed by newline: renders full message.
+        // Second table row committed by newline: guard disappears and row snaps into rendered table.
         val table2RowDone = table2Committed + "| foo | bar |\n"
         val pRowDone = StreamingTableMarkdown.plan(table2RowDone, isGenerating = true)
         assertTrue(pRowDone.useTablePlugin)
         assertEquals(table2RowDone, pRowDone.renderText)
+        assertFalse(pRowDone.renderText.contains(StreamingTableMarkdown.PENDING_LINE_GUARD))
     }
 
     @Test
     fun handlesNonLeadingPipesEscapedPipesCrlfAndColumnMismatch() {
-        // Non-leading-pipe GFM table with CRLF
-        val crlfTable = "Col1 | Col2\r\n:--- | ---: \r\nval1 | val2\r\nval3"
+        // Non-leading-pipe GFM table with CRLF detaches trailing pending row cleanly
+        val crlfCommitted = "Col1 | Col2\r\n:--- | ---: \r\nval1 | val2\r\n"
+        val crlfTable = crlfCommitted + "val3"
         val pCrlf = StreamingTableMarkdown.plan(crlfTable, isGenerating = true)
         assertTrue(pCrlf.useTablePlugin)
-        assertEquals("Col1 | Col2\r\n:--- | ---: \r\nval1 | val2\r\n", pCrlf.renderText)
+        assertEquals(
+            "$crlfCommitted\n${StreamingTableMarkdown.PENDING_LINE_GUARD}val3",
+            pCrlf.renderText,
+        )
 
         // Escaped pipe inside header cell must still match 2-column delimiter
         val escapedHeader = "| A \\| B | C |\n|---|---|\n| 1 | 2 |\n"
