@@ -1600,6 +1600,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             dft_in.is_dspark      = (spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK);
             dft_in.qwen4          = qwen4;
             dft_in.qwen35         = qwen35;
+            dft_in.minicpm5       = is_minicpm5;
             dft_in.sage           = sage;
             dft_in.is_q2k_layer   = is_q2k_layer;
             dft_in.fallback_draft = kMoeDefaultDraft;
@@ -1633,6 +1634,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         dft_dd.is_dspark    = (spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK);
         dft_dd.qwen4        = qwen4;
         dft_dd.qwen35       = qwen35;
+        dft_dd.minicpm5     = is_minicpm5;
         dft_dd.sage         = sage;
         dft_dd.is_q2k_layer = is_q2k_layer;
         probe.ddtree_enabled = has_cfg_spec_ddtree
@@ -1641,7 +1643,26 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     }
 
     // Unified physical memory derivation across all models, quants, and RAM tiers.
-    const MoeMemoryPlan plan = moe_plan_memory(probe);
+    MoeMemoryPlan plan = moe_plan_memory(probe);
+    // For top-16 MiniCPM5 under elastic chunk paging, keep adaptive n_max_cap=6 (verify_rows=7,
+    // need_base=112 slots) gated on a full-resident K<=4 window and step down cleanly (6 -> 4 -> 3)
+    // so extreme long-context / tight budgets never lose K=4 SLAB_NX fusion.
+    if (resolved_adaptive && cfg_draft_n_max <= 0 &&
+        spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK && is_minicpm5) {
+        if (resolved_n_max > 4 &&
+            (plan.total_slots < plan.n_expert || (chunk_paging_on && (plan.chunk.k == 0 || plan.chunk.k > 4)))) {
+            resolved_n_base = std::min(resolved_n_base, 4);
+            resolved_n_max  = std::min(resolved_n_max, 4);
+            probe.draft_n_max = resolved_n_max;
+            plan = moe_plan_memory(probe);
+        }
+        if (resolved_n_max > 3 && chunk_paging_on && (plan.chunk.k == 0 || plan.chunk.k > 4)) {
+            resolved_n_base = std::min(resolved_n_base, 3);
+            resolved_n_max  = std::min(resolved_n_max, 3);
+            probe.draft_n_max = resolved_n_max;
+            plan = moe_plan_memory(probe);
+        }
+    }
     // Keep 12 GB Qwen4 Q3_K adaptive speculative expansion gated on a healthy decode cache
     // (>= 48 cache slots) so long-context / tight-window setups never over-verify on narrow windows.
     if (resolved_adaptive && cfg_draft_n_max <= 0 &&
@@ -1850,6 +1871,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
                 dft_ddtree.is_dspark    = (spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK);
                 dft_ddtree.qwen4        = qwen4;
                 dft_ddtree.qwen35       = qwen35;
+                dft_ddtree.minicpm5     = is_minicpm5;
                 dft_ddtree.sage         = sage;
                 dft_ddtree.is_q2k_layer = is_q2k_layer;
                 const bool default_ddtree = mobiinfer::default_spec_ddtree_enabled(dft_ddtree, low_vmem);
@@ -2049,6 +2071,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         dft_in.is_dspark   = (spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK);
         dft_in.qwen4       = qwen4;
         dft_in.qwen35      = qwen35;
+        dft_in.minicpm5    = is_minicpm5;
         dft_in.sage        = sage;
         dft_in.is_q2k_layer = is_q2k_layer;
         dft_in.cache_slots = physical_cache_slots;

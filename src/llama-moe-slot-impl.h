@@ -33,6 +33,7 @@
 #include "llama-moe-pool-ledger.h"
 #include "llama-moe-reclaim-policy.h"
 #include "llama-moe-shared-pf-pool.h"
+#include "llama-moe-full-resident-policy.h"
 #include "llama-moe-prefill-io.h"
 
 #include "ggml-backend.h"
@@ -1943,6 +1944,7 @@ struct llama_moe_slot_runtime::impl {
     void sync_pf_dsp();
     void reset_pf_delta_cursors();
     void init_dsp_slot_tables();
+    llama_moe::startup_preload_mode plan_startup_preload(std::vector<size_t> & out_eligible_layers) const;
     bool can_full_resident_identity() const;
     bool try_preload_full_resident_identity();
     void sync_stage2_slot_table_locked(layer_state & st);

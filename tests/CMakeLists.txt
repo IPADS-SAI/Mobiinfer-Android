@@ -587,6 +587,7 @@ set_tests_properties(test-moe-crc-cache PROPERTIES TIMEOUT 30)
 
 add_executable(test-moe-dsp-slot-fastpath
     test-moe-dsp-slot-fastpath.cpp
+    ../src/llama-moe-chunk-pager.cpp
     ../src/llama-moe-env.cpp
     ../ggml/src/ggml-hexagon/htp-repack.cpp)
 target_include_directories(test-moe-dsp-slot-fastpath PRIVATE
@@ -596,7 +597,7 @@ target_include_directories(test-moe-dsp-slot-fastpath PRIVATE
     ${PROJECT_SOURCE_DIR}/ggml/src
     ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon
     ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp)
-target_link_libraries(test-moe-dsp-slot-fastpath PRIVATE ggml)
+target_link_libraries(test-moe-dsp-slot-fastpath PRIVATE ggml Threads::Threads)
 llama_test(test-moe-dsp-slot-fastpath)
 set_tests_properties(test-moe-dsp-slot-fastpath PROPERTIES TIMEOUT 30)
 
