@@ -454,8 +454,11 @@ class ChatAdapter(
     }
 
     override fun onViewRecycled(holder: RecyclerView.ViewHolder) {
-        if (holder is AiMessageViewHolder && holder == activeAiHolder) {
-            activeAiHolder = null
+        if (holder is AiMessageViewHolder) {
+            holder.onRecycled()
+            if (holder == activeAiHolder) {
+                activeAiHolder = null
+            }
         }
         if (holder is DownloadPromptViewHolder && holder == activeDownloadHolder) {
             activeDownloadHolder = null
@@ -1009,6 +1012,19 @@ class ChatAdapter(
             renderWithThinking(text, true)
         }
 
+        fun onRecycled() {
+            if (lastRenderedWithTables) {
+                unscheduleTableRows(tvText)
+            }
+            if (lastRenderedThinkingWithTables) {
+                unscheduleTableRows(tvThinkingText)
+            }
+            lastRenderedDisplay = null
+            lastRenderedWithTables = false
+            lastRenderedThinking = null
+            lastRenderedThinkingWithTables = false
+        }
+
         fun setStopButtonVisible(visible: Boolean) {
             btnStop.visibility = if (visible) View.VISIBLE else View.GONE
             if (!visible) prefillStatus.visibility = View.GONE
@@ -1021,8 +1037,8 @@ class ChatAdapter(
                 if (isGenerating && raw.isEmpty() && tvStatus.visibility != View.VISIBLE) View.VISIBLE else View.GONE
             val parsed = parseThinkingBlock(raw, isGenerating)
 
-            val activeMarkwon = if (isGenerating) streamingMarkwon else markwon
-            val withTables = !isGenerating
+            val thinkingMarkwon = if (isGenerating) streamingMarkwon else markwon
+            val thinkingWithTables = !isGenerating
 
             if (parsed.thinkingText != null) {
                 layoutThinking.visibility = View.VISIBLE
@@ -1039,13 +1055,13 @@ class ChatAdapter(
                 dividerThinking.visibility = if (!parsed.isThinking) View.VISIBLE else View.GONE
 
                 val normalizedThinking = MarkdownEscape.normalizeResponseText(parsed.thinkingText)
-                if (normalizedThinking != lastRenderedThinking || withTables != lastRenderedThinkingWithTables) {
-                    if (lastRenderedThinkingWithTables && !withTables) {
+                if (normalizedThinking != lastRenderedThinking || thinkingWithTables != lastRenderedThinkingWithTables) {
+                    if (lastRenderedThinkingWithTables && !thinkingWithTables) {
                         unscheduleTableRows(tvThinkingText)
                     }
                     lastRenderedThinking = normalizedThinking
-                    lastRenderedThinkingWithTables = withTables
-                    activeMarkwon.setMarkdown(tvThinkingText, normalizedThinking)
+                    lastRenderedThinkingWithTables = thinkingWithTables
+                    thinkingMarkwon.setMarkdown(tvThinkingText, normalizedThinking)
                 }
 
                 layoutThinkingHeader.setOnClickListener {
@@ -1068,13 +1084,15 @@ class ChatAdapter(
                 tvText.visibility = View.VISIBLE
                 val normalizedDisplay = MarkdownEscape.normalizeResponseText(display)
                 normalizedDisplayForCopy = normalizedDisplay
-                if (normalizedDisplay != lastRenderedDisplay || withTables != lastRenderedWithTables) {
-                    if (lastRenderedWithTables && !withTables) {
+                val plan = StreamingTableMarkdown.plan(normalizedDisplay, isGenerating)
+                val responseMarkwon = if (plan.useTablePlugin) markwon else streamingMarkwon
+                if (plan.renderText != lastRenderedDisplay || plan.useTablePlugin != lastRenderedWithTables) {
+                    if (lastRenderedWithTables && !plan.useTablePlugin) {
                         unscheduleTableRows(tvText)
                     }
-                    lastRenderedDisplay = normalizedDisplay
-                    lastRenderedWithTables = withTables
-                    activeMarkwon.setMarkdown(tvText, normalizedDisplay)
+                    lastRenderedDisplay = plan.renderText
+                    lastRenderedWithTables = plan.useTablePlugin
+                    responseMarkwon.setMarkdown(tvText, plan.renderText)
                 }
             } else {
                 if (lastRenderedWithTables) {
