@@ -120,9 +120,9 @@ class ResidualAdapterManagerTest {
             Triple("minicpm5-15b-a2.5b-q40", ResidualAdapterManager.MINICPM5, 453_952L),
             Triple("minicpm-v-4_7", ResidualAdapterManager.MINICPM_V47, 605_232L),
             Triple("q2k-full", ResidualAdapterManager.MINICPM_V47, 605_232L),
-            Triple("qwen35-35b-a3b-q2k", ResidualAdapterManager.QWEN35, 946_148L),
-            Triple("qwen35-35b-a3b-q3km", ResidualAdapterManager.QWEN35, 946_148L),
-            Triple("qwen35-35b-a3b", ResidualAdapterManager.QWEN35, 946_148L),
+            Triple("qwen35-35b-a3b-q2k", ResidualAdapterManager.QWEN35, 605_224L),
+            Triple("qwen35-35b-a3b-q3km", ResidualAdapterManager.QWEN35, 605_224L),
+            Triple("qwen35-35b-a3b", ResidualAdapterManager.QWEN35, 605_224L),
         )
         for ((modelId, expectedSpec, expectedSize) in cases) {
             val spec = requireNotNull(ResidualAdapterManager.adapterForModelId(modelId))
@@ -137,7 +137,7 @@ class ResidualAdapterManagerTest {
         assertEquals(4, ResidualAdapterManager.ALL_SPECS.map { it.relativeDir }.toSet().size)
         assertEquals(1.5f, ResidualAdapterManager.MINICPM_V47.defaultScale, 0.0f)
         assertEquals(1.0f, ResidualAdapterManager.MINICPM5.defaultScale, 0.0f)
-        assertEquals(1.0f, ResidualAdapterManager.QWEN35.defaultScale, 0.0f)
+        assertEquals(1.5f, ResidualAdapterManager.QWEN35.defaultScale, 0.0f)
 
         // New adapters are ModelScope-only; Qwen4 keeps HF + ModelScope failover.
         for (preferGlobal in listOf(false, true)) {
