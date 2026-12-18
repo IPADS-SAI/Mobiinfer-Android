@@ -129,7 +129,7 @@ object ResidualAdapterManager {
         } catch (_: IOException) {
             return false
         }
-        return actual.equals(expectedSha256, ignoreCase = true)
+        return ApkMirrorSelector.matchesSha256(actual, expectedSha256)
     }
 
     /**
@@ -184,7 +184,7 @@ object ResidualAdapterManager {
                 lastError = IOException("Rejected unsafe adapter URL (${source.label})")
                 continue
             }
-            val tmp = File(parentDir, "$ADAPTER_FILE_NAME.tmp.${System.nanoTime()}")
+            val tmp = File(parentDir, "$ADAPTER_FILE_NAME.${System.nanoTime()}.tmp")
             var moved = false
             try {
                 downloadAndVerifyToTemp(
@@ -269,7 +269,7 @@ object ResidualAdapterManager {
                 }
 
                 val code = nextConn.responseCode
-                if (code in 301..308 && code != 304) {
+                if (ApkMirrorSelector.isRedirectStatus(code)) {
                     if (hop >= MAX_REDIRECT_HOPS) {
                         throw IOException("Too many redirects (>$MAX_REDIRECT_HOPS)")
                     }
@@ -323,7 +323,7 @@ object ResidualAdapterManager {
                     throw IOException("Downloaded size $totalRead != expected $expectedSizeBytes")
                 }
                 val actualSha256 = toHexLower(digest.digest())
-                if (!actualSha256.equals(expectedSha256, ignoreCase = true)) {
+                if (!ApkMirrorSelector.matchesSha256(actualSha256, expectedSha256)) {
                     throw IOException("SHA-256 mismatch (got $actualSha256)")
                 }
                 return

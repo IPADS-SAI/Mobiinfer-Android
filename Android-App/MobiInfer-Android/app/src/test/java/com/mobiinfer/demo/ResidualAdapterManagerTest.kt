@@ -111,7 +111,13 @@ class ResidualAdapterManagerTest {
             assertEquals(1, hits.get())
             assertEquals(
                 emptyList<String>(),
-                first.parentFile!!.list()?.filter { it.contains(".tmp.") }.orEmpty()
+                first.parentFile!!.list()?.filter { it.endsWith(".tmp") }.orEmpty()
+            )
+            assertTrue(
+                "Residual adapter temp files must be recognized by DownloadCleanupHelper",
+                DownloadCleanupHelper.isIncompleteDownloadFile(
+                    File("${ResidualAdapterManager.ADAPTER_FILE_NAME}.12345.tmp")
+                )
             )
 
             // Second call must hit verified cache with zero network requests.
@@ -163,7 +169,7 @@ class ResidualAdapterManagerTest {
                 allowLoopbackHttpForTest = true,
             )
             assertArrayEquals(validPayload, result.readBytes())
-            val leftovers = result.parentFile!!.list()?.filter { it.contains(".tmp.") }.orEmpty()
+            val leftovers = result.parentFile!!.list()?.filter { it.endsWith(".tmp") }.orEmpty()
             assertTrue("No .tmp files should remain, found: $leftovers", leftovers.isEmpty())
         }
     }
@@ -206,7 +212,7 @@ class ResidualAdapterManagerTest {
             val dest = ResidualAdapterManager.adapterFile(filesDir)
             assertFalse("Destination must not exist after failed downloads", dest.exists())
             assertNull(ResidualAdapterManager.verifiedPathOrNull(filesDir))
-            val leftovers = dest.parentFile?.list()?.filter { it.contains(".tmp.") }.orEmpty()
+            val leftovers = dest.parentFile?.list()?.filter { it.endsWith(".tmp") }.orEmpty()
             assertTrue("No .tmp files should remain after error, found: $leftovers", leftovers.isEmpty())
         }
     }
@@ -259,7 +265,7 @@ class ResidualAdapterManagerTest {
             }
             val dest = ResidualAdapterManager.adapterFile(filesDir)
             assertFalse(dest.exists())
-            val leftovers = dest.parentFile?.list()?.filter { it.contains(".tmp.") }.orEmpty()
+            val leftovers = dest.parentFile?.list()?.filter { it.endsWith(".tmp") }.orEmpty()
             assertTrue("Temp file must be removed on cancel, found: $leftovers", leftovers.isEmpty())
         }
     }

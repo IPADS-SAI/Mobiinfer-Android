@@ -41,6 +41,7 @@ import com.google.android.material.slider.Slider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -1445,17 +1446,18 @@ class ModelManagerActivity : AppCompatActivity() {
         }
     }
 
+    private fun setResidualAdapterCheckedProgrammatically(checked: Boolean) {
+        val toggle = findViewById<MaterialSwitch>(R.id.switch_residual_adapter)
+        updatingResidualAdapterSwitch = true
+        toggle.isChecked = checked
+        updatingResidualAdapterSwitch = false
+    }
+
     private fun setupResidualAdapter() {
         val toggle = findViewById<MaterialSwitch>(R.id.switch_residual_adapter)
         val statusView = findViewById<TextView>(R.id.tv_residual_adapter_status)
 
-        fun setCheckedProgrammatically(checked: Boolean) {
-            updatingResidualAdapterSwitch = true
-            toggle.isChecked = checked
-            updatingResidualAdapterSwitch = false
-        }
-
-        setCheckedProgrammatically(LlamaEngine.isResidualAdapterEnabled(this))
+        setResidualAdapterCheckedProgrammatically(LlamaEngine.isResidualAdapterEnabled(this))
         statusView.visibility = View.GONE
 
         toggle.setOnCheckedChangeListener { _, enabled ->
@@ -1468,12 +1470,17 @@ class ModelManagerActivity : AppCompatActivity() {
                 residualAdapterJob = lifecycleScope.launch {
                     try {
                         val file = ResidualAdapterManager.ensureDownloaded(applicationContext)
-                        val applied = engine.applyResidualAdapterLive(
-                            enabled = true,
-                            verifiedPath = file.absolutePath,
-                        )
+                        val applied = withContext(NonCancellable) {
+                            val ok = engine.applyResidualAdapterLive(
+                                enabled = true,
+                                verifiedPath = file.absolutePath,
+                            )
+                            if (ok) {
+                                LlamaEngine.setResidualAdapterEnabledPref(applicationContext, true)
+                            }
+                            ok
+                        }
                         if (applied) {
-                            LlamaEngine.setResidualAdapterEnabledPref(this@ModelManagerActivity, true)
                             if (!isDestroyed && !isFinishing) {
                                 Toast.makeText(
                                     this@ModelManagerActivity,
@@ -1482,9 +1489,9 @@ class ModelManagerActivity : AppCompatActivity() {
                                 ).show()
                             }
                         } else {
-                            LlamaEngine.setResidualAdapterEnabledPref(this@ModelManagerActivity, false)
-                            setCheckedProgrammatically(false)
+                            LlamaEngine.setResidualAdapterEnabledPref(applicationContext, false)
                             if (!isDestroyed && !isFinishing) {
+                                setResidualAdapterCheckedProgrammatically(false)
                                 Toast.makeText(
                                     this@ModelManagerActivity,
                                     R.string.residual_adapter_failed_toast,
@@ -1495,9 +1502,9 @@ class ModelManagerActivity : AppCompatActivity() {
                     } catch (e: CancellationException) {
                         throw e
                     } catch (_: Exception) {
-                        LlamaEngine.setResidualAdapterEnabledPref(this@ModelManagerActivity, false)
-                        setCheckedProgrammatically(false)
+                        LlamaEngine.setResidualAdapterEnabledPref(applicationContext, false)
                         if (!isDestroyed && !isFinishing) {
+                            setResidualAdapterCheckedProgrammatically(false)
                             Toast.makeText(
                                 this@ModelManagerActivity,
                                 R.string.residual_adapter_failed_toast,
@@ -1505,16 +1512,20 @@ class ModelManagerActivity : AppCompatActivity() {
                             ).show()
                         }
                     } finally {
-                        statusView.visibility = View.GONE
-                        toggle.isEnabled = true
+                        if (!isDestroyed && !isFinishing) {
+                            statusView.visibility = View.GONE
+                            toggle.isEnabled = true
+                        }
                     }
                 }
             } else {
                 statusView.visibility = View.GONE
                 residualAdapterJob = lifecycleScope.launch {
                     try {
-                        LlamaEngine.setResidualAdapterEnabledPref(this@ModelManagerActivity, false)
-                        engine.applyResidualAdapterLive(enabled = false, verifiedPath = null)
+                        withContext(NonCancellable) {
+                            LlamaEngine.setResidualAdapterEnabledPref(applicationContext, false)
+                            engine.applyResidualAdapterLive(enabled = false, verifiedPath = null)
+                        }
                         if (!isDestroyed && !isFinishing) {
                             Toast.makeText(
                                 this@ModelManagerActivity,
@@ -1525,7 +1536,9 @@ class ModelManagerActivity : AppCompatActivity() {
                     } catch (e: CancellationException) {
                         throw e
                     } finally {
-                        toggle.isEnabled = true
+                        if (!isDestroyed && !isFinishing) {
+                            toggle.isEnabled = true
+                        }
                     }
                 }
             }
@@ -1723,6 +1736,13 @@ class ModelManagerActivity : AppCompatActivity() {
         }
         if (model.id != previous.id) {
             LlamaEngine.setSelectedModel(this, model.id)
+            if (!ResidualAdapterManager.isApplicableModel(model, LlamaEngine.getActiveBackend())) {
+                residualAdapterJob?.cancel()
+                residualAdapterJob = null
+                findViewById<View>(R.id.tv_residual_adapter_status).visibility = View.GONE
+                findViewById<MaterialSwitch>(R.id.switch_residual_adapter).isEnabled = true
+                setResidualAdapterCheckedProgrammatically(LlamaEngine.isResidualAdapterEnabled(this))
+            }
             lifecycleScope.launch {
                 engine.stopLocalApi()
                 refreshLocalApi()
@@ -2442,6 +2462,11 @@ class ModelManagerActivity : AppCompatActivity() {
         // Selection may have changed on the home page.
         modelAdapter.updateSelection(selectedModelForMode()?.id ?: "")
         updateMemoryBudgetVisibility()
+        if (residualAdapterJob?.isActive != true) {
+            findViewById<View>(R.id.tv_residual_adapter_status).visibility = View.GONE
+            findViewById<MaterialSwitch>(R.id.switch_residual_adapter).isEnabled = true
+            setResidualAdapterCheckedProgrammatically(LlamaEngine.isResidualAdapterEnabled(this))
+        }
         refreshKvSnapshotStats()
         if (findViewById<View>(R.id.settings_local_api_panel).isVisible || localApiPort > 0) {
             refreshLocalApi()
