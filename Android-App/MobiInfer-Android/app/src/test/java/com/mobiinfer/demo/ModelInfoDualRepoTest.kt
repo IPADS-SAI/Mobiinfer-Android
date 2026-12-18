@@ -87,7 +87,7 @@ class ModelInfoDualRepoTest {
         assertTrue(q40.supportsThinking)
 
         val gsq = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b-gsq-rco-q3k", RuntimeBackend.NPU_HEXAGON))
-        assertEquals("Qwen4-35B-A3B (GSQ-RCO Q3_K, NPU)", gsq.displayName)
+        assertEquals("Qwen4-35B-A3B (Max IQ · GSQ-RCO, NPU)", gsq.displayName)
         assertEquals("model_desc_qwen4_gsq_rco_q3k", gsq.descriptionResName)
         assertEquals("models/qwen4-les-hexagon.gguf", gsq.ggufFileName)
         assertEquals("fengerhu1/Qwen4-35B-A3B-gguf-hexagon-gsq-rco-q3k", gsq.msRepo)

@@ -341,7 +341,15 @@
     <string name="model_desc_qwen35_35b">Qwen3.5 35B-A3B 端侧 MoE 模型；一键下载主模型、DSpark 投机草稿、视觉投影和 40 层专家</string>
     <string name="model_desc_qwen4">Qwen4 Q3_K Compact 文本模型，包含 Hexagon 紧凑分层专家和 DFlash2 Q4_0 草稿模型。</string>
     <string name="model_desc_qwen4_q40">Qwen4 Q4_0 高精度高速端侧 MoE（40 层 Q4_0 Hexagon 专家 + DFlash2 Q4_0 草稿，约 32.8 GB，推荐 16 GB+ 内存设备）。</string>
-    <string name="model_desc_qwen4_gsq_rco_q3k">Qwen4 GSQ-RCO Q3_K 高精度端侧 MoE（Q8_0 稠密主干 + 40 层混合精度紧凑专家 + DFlash2 Q4_0 草稿，约 29.0 GB，推荐 16 GB+ 内存设备）。</string>
+    <string name="model_desc_qwen4_gsq_rco_q3k">满血高智旗舰档：GSQ-RCO 混合高精度（Q8_0 骨干 + 40 层紧凑专家 + DFlash2 草稿，约 29.0 GB），逼近原版满血 BF16 智力，推荐 16 GB+ 内存设备。</string>
+    <string name="model_tier_q2k_fast">Q2_K 极速</string>
+    <string name="model_tier_q3k_fast">Q3_K 极速</string>
+    <string name="model_tier_q3k_balanced">Q3_K 均衡</string>
+    <string name="model_tier_q3km_balanced">Q3_K_M 均衡</string>
+    <string name="model_tier_q3_high">Q3 高精</string>
+    <string name="model_tier_q40_high">Q4_0 高精</string>
+    <string name="model_tier_q4km_high">Q4_K_M 高精</string>
+    <string name="model_tier_max_iq">满血高智</string>
     <string name="model_desc_minicpm5_q3k">MiniCPM5 15B-A2.5B 轻量级端侧 MoE（Q3_K Compact 27 层专家 + DSpark Q4_0 投机草稿，约 7.2 GB，适配 8–16 GB 内存设备）。</string>
     <string name="model_desc_minicpm5_q4km">MiniCPM5 15B-A2.5B Q4_K_M 高精度端侧 MoE（Hexagon 27 层专家 + DSpark Q4_0 投机草稿，约 10.2 GB，支持 12 GB+ 全驻留与 8 GB+ 弹性缓存）。</string>
     <string name="model_desc_minicpm5_q4km_std">MiniCPM5 15B-A2.5B Q4_K_M 标准单文件 GGUF（约 9.1 GB，适配非骁龙 Vulkan GPU / CPU 文件映射推理）。</string>
