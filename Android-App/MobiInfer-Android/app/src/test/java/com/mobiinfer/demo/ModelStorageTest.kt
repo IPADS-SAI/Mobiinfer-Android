@@ -1,7 +1,9 @@
 package com.mobiinfer.demo
 
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -10,10 +12,27 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 class ModelStorageTest {
     @get:Rule
     val tempFolder = TemporaryFolder()
+
+    @After
+    fun tearDown() {
+        ModelStorage.resetDigestCacheForTest()
+    }
+
+    private class FakeDigestPersistence : ModelStorage.DigestCachePersistence {
+        val entries = ConcurrentHashMap<String, String>()
+        override fun loadAll(): Map<String, String> = HashMap(entries)
+        override fun put(key: String, value: String) {
+            entries[key] = value
+        }
+        override fun removeKeys(keys: Collection<String>) {
+            for (k in keys) entries.remove(k)
+        }
+    }
 
     @Test
     fun oneBasedExpertLayersValidateWithoutLayer000ForMiniCpm5Q3kCompact() {
@@ -134,5 +153,140 @@ class ModelStorageTest {
         assertNotNull(gguf)
         assertNull(ModelStorage.missingExpertFile(gpuRoot, gpuModel))
         assertTrue(ModelStorage.modelsExistInDir(gpuRoot, gpuModel))
+    }
+
+    @Test
+    fun persistentSha256CacheSurvivesProcessRestartWithZeroRehash() {
+        val store = FakeDigestPersistence()
+        ModelStorage.resetDigestCacheForTest()
+        ModelStorage.attachDigestCacheStore(store, replaceExisting = true)
+
+        val dir = tempFolder.newFolder("qwen4-restart")
+        val draft = File(dir, "draft.gguf").apply { writeBytes(ByteArray(4096) { (it * 7).toByte() }) }
+
+        val first = requireNotNull(ModelStorage.cachedSha256(draft))
+        assertEquals(1, ModelStorage.sha256ComputeCount.get())
+        assertEquals(1, store.entries.size)
+
+        // Second lookup in same process hits memory cache (0 re-hash).
+        assertEquals(first, ModelStorage.cachedSha256(draft))
+        assertEquals(1, ModelStorage.sha256ComputeCount.get())
+
+        // Simulate cold process restart: wipe in-memory cache + counter, keep persisted store.
+        ModelStorage.resetDigestCacheForTest()
+        ModelStorage.attachDigestCacheStore(store, replaceExisting = true)
+        assertEquals(0, ModelStorage.sha256ComputeCount.get())
+
+        val afterRestart = requireNotNull(ModelStorage.cachedSha256(draft))
+        assertEquals(first, afterRestart)
+        assertEquals("Persisted fingerprint match must perform ZERO re-hashing", 0, ModelStorage.sha256ComputeCount.get())
+    }
+
+    @Test
+    fun persistentSha256CacheInvalidatesOnLengthOrMtimeChange() {
+        val store = FakeDigestPersistence()
+        ModelStorage.resetDigestCacheForTest()
+        ModelStorage.attachDigestCacheStore(store, replaceExisting = true)
+
+        val dir = tempFolder.newFolder("qwen4-mutate")
+        val file = File(dir, "mmproj.gguf").apply {
+            writeBytes(byteArrayOf(1, 2, 3, 4))
+            setLastModified(1_700_000_000_000L)
+        }
+        val hash1 = requireNotNull(ModelStorage.cachedSha256(file))
+        assertEquals(1, ModelStorage.sha256ComputeCount.get())
+
+        // 1. Mutate length -> must recompute and update persisted entry.
+        file.writeBytes(byteArrayOf(1, 2, 3, 4, 5, 6))
+        file.setLastModified(1_700_000_000_000L)
+        val hash2 = requireNotNull(ModelStorage.cachedSha256(file))
+        assertNotEquals(hash1, hash2)
+        assertEquals(2, ModelStorage.sha256ComputeCount.get())
+
+        // 2. Same length, different content + new mtime -> must recompute.
+        file.writeBytes(byteArrayOf(9, 8, 7, 6, 5, 4))
+        file.setLastModified(1_700_000_010_000L)
+        val hash3 = requireNotNull(ModelStorage.cachedSha256(file))
+        assertNotEquals(hash2, hash3)
+        assertEquals(3, ModelStorage.sha256ComputeCount.get())
+
+        // Persisted store now carries hash3 and survives restart with 0 re-hash.
+        ModelStorage.resetDigestCacheForTest()
+        ModelStorage.attachDigestCacheStore(store, replaceExisting = true)
+        assertEquals(hash3, ModelStorage.cachedSha256(file))
+        assertEquals(0, ModelStorage.sha256ComputeCount.get())
+    }
+
+    @Test
+    fun corruptPersistedEntriesAreIgnoredAndRecomputedSafely() {
+        val dir = tempFolder.newFolder("qwen4-corrupt")
+        val file = File(dir, "manifest.json").apply { writeText("{\"entries\":[]}") }
+        val expected = ModelStorage.computeDigest(file, "SHA-256")
+
+        assertNull(ModelStorage.parseDigestCacheEntry(null))
+        assertNull(ModelStorage.parseDigestCacheEntry(""))
+        assertNull(ModelStorage.parseDigestCacheEntry("not-a-valid-entry"))
+        assertNull(ModelStorage.parseDigestCacheEntry("-1:100:" + "a".repeat(64)))
+        assertNull(ModelStorage.parseDigestCacheEntry("10:100:short"))
+        assertNull(ModelStorage.parseDigestCacheEntry("10:100:" + "z".repeat(64)))
+
+        val store = FakeDigestPersistence()
+        store.entries[file.canonicalPath] = "${file.length()}:${file.lastModified()}:corrupt_not_64_hex"
+        ModelStorage.resetDigestCacheForTest()
+        ModelStorage.attachDigestCacheStore(store, replaceExisting = true)
+
+        assertEquals(expected, ModelStorage.cachedSha256(file))
+        assertEquals(1, ModelStorage.sha256ComputeCount.get())
+        assertEquals("${file.length()}:${file.lastModified()}:$expected", store.entries[file.canonicalPath])
+    }
+
+    @Test
+    fun recordVerifiedSha256SeedsCacheAndInvalidatePrunesOnlyTargetModelDir() {
+        val store = FakeDigestPersistence()
+        ModelStorage.resetDigestCacheForTest()
+        ModelStorage.attachDigestCacheStore(store, replaceExisting = true)
+
+        val modelsRoot = tempFolder.newFolder("models")
+        val modelADir = File(modelsRoot, "qwen4-a").apply { mkdirs() }
+        val modelASiblingDir = File(modelsRoot, "qwen4-a-extra").apply { mkdirs() }
+
+        val draftA = File(modelADir, "models/draft.gguf").apply {
+            parentFile?.mkdirs()
+            writeBytes(byteArrayOf(10, 20, 30))
+        }
+        val mmprojA = File(modelADir, "models/mmproj.gguf").apply {
+            writeBytes(byteArrayOf(40, 50, 60))
+        }
+        val draftSibling = File(modelASiblingDir, "models/draft.gguf").apply {
+            parentFile?.mkdirs()
+            writeBytes(byteArrayOf(70, 80, 90))
+        }
+
+        val shaDraftA = ModelStorage.computeDigest(draftA, "SHA-256")
+        val shaMmprojA = ModelStorage.computeDigest(mmprojA, "SHA-256")
+        val shaSibling = ModelStorage.computeDigest(draftSibling, "SHA-256")
+
+        // Seed via download verification hook -> 0 re-hash on subsequent reads.
+        ModelStorage.recordVerifiedSha256Internal(draftA, shaDraftA.uppercase(Locale.ROOT))
+        ModelStorage.recordVerifiedSha256Internal(mmprojA, shaMmprojA)
+        ModelStorage.recordVerifiedSha256Internal(draftSibling, shaSibling)
+
+        assertEquals(shaDraftA, ModelStorage.cachedSha256(draftA))
+        assertEquals(shaMmprojA, ModelStorage.cachedSha256(mmprojA))
+        assertEquals(shaSibling, ModelStorage.cachedSha256(draftSibling))
+        assertEquals(0, ModelStorage.sha256ComputeCount.get())
+        assertEquals(3, store.entries.size)
+
+        // Deleting/invalidating qwen4-a must prune BOTH files under qwen4-a but NOT qwen4-a-extra.
+        ModelStorage.invalidateDigestCacheUnder(modelADir)
+        assertFalse(store.entries.containsKey(draftA.canonicalPath))
+        assertFalse(store.entries.containsKey(mmprojA.canonicalPath))
+        assertTrue(store.entries.containsKey(draftSibling.canonicalPath))
+
+        // Sibling still hits cache with 0 re-hash; pruned file recomputes cleanly.
+        assertEquals(shaSibling, ModelStorage.cachedSha256(draftSibling))
+        assertEquals(0, ModelStorage.sha256ComputeCount.get())
+        assertEquals(shaDraftA, ModelStorage.cachedSha256(draftA))
+        assertEquals(1, ModelStorage.sha256ComputeCount.get())
     }
 }

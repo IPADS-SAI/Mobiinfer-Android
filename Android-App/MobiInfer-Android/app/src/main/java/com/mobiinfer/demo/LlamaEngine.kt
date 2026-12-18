@@ -965,7 +965,7 @@ class LlamaEngine private constructor(
                 (expectedMd5 != null || expectedSha256 != null || expectedBytes != null)
             ) {
                 sink.message(context.getString(R.string.download_verifying_existing, fileName))
-                if (matchesExpectation(targetFile, expectedMd5, expectedSha256, expectedBytes)) {
+                if (matchesExpectation(context, targetFile, expectedMd5, expectedSha256, expectedBytes)) {
                     sink.fileSkipped(targetFile.length())
                     sink.message(context.getString(R.string.download_file_ready, fileName))
                     Log.i(TAG, "$fileName already present and matches expectation, skipping download")
@@ -1222,7 +1222,7 @@ class LlamaEngine private constructor(
                 (expectedMd5 != null || expectedSha256 != null || expectedBytes != null)
             ) {
                 sink.message(context.getString(R.string.download_verifying_existing_src, source, fileName))
-                if (matchesExpectation(targetFile, expectedMd5, expectedSha256, expectedBytes)) {
+                if (matchesExpectation(context, targetFile, expectedMd5, expectedSha256, expectedBytes)) {
                     sink.fileSkipped(targetFile.length())
                     sink.message(context.getString(R.string.download_file_ready, fileName))
                     Log.i(TAG, "$fileName already present and matches expectation, skipping download")
@@ -1398,12 +1398,18 @@ class LlamaEngine private constructor(
         // invoke this with at least one expectation set. Hash beats size:
         // SHA-256 > MD5 > exact byte length.
         private fun matchesExpectation(
+            context: Context,
             file: File,
             expectedMd5: String?,
             expectedSha256: String?,
             expectedBytes: Long?,
         ): Boolean = when {
-            expectedSha256 != null -> ModelStorage.computeDigest(file, "SHA-256").equals(expectedSha256, ignoreCase = true)
+            expectedSha256 != null -> {
+                val actual = ModelStorage.computeDigest(file, "SHA-256")
+                val ok = actual.equals(expectedSha256, ignoreCase = true)
+                if (ok) ModelStorage.recordVerifiedSha256(context, file, actual)
+                ok
+            }
             expectedMd5 != null -> ModelStorage.computeMd5(file).equals(expectedMd5, ignoreCase = true)
             expectedBytes != null -> file.length() == expectedBytes
             else -> true
@@ -1433,6 +1439,7 @@ class LlamaEngine private constructor(
                             context.getString(R.string.download_sha256_failed, file.name, expectedSha256, actual)
                         )
                     }
+                    ModelStorage.recordVerifiedSha256(context, file, actual)
                     Log.i(TAG, "${file.name} SHA-256 OK ($actual)")
                 }
                 expectedMd5 != null -> {
@@ -1501,6 +1508,7 @@ class LlamaEngine private constructor(
             if (clearLegacyManifest && deferManifestPath != null) {
                 val oldManifest = File(dir, deferManifestPath)
                 if (oldManifest.exists() && oldManifest.delete()) {
+                    ModelStorage.invalidateDigestCacheUnder(context, oldManifest)
                     Log.i(TAG, "Cleared legacy $deferManifestPath before in-place bundle update")
                 }
             }
