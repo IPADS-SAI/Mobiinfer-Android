@@ -24,7 +24,7 @@ import re
 import struct
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -106,20 +106,40 @@ def write_safetensors(
     return 8 + len(header_bytes) + offset
 
 
-def read_safetensors(path: str | Path) -> Tuple[Dict[str, np.ndarray], Dict[str, str], Dict[str, str]]:
-    """Read a .safetensors file into float32 NumPy arrays plus dtype map and metadata."""
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _read_safetensors_internal(
+    path: str | Path,
+    key_filter: Optional[Callable[[str], bool]] = None,
+) -> Tuple[Dict[str, np.ndarray], Dict[str, str], Dict[str, str], int, str, List[str]]:
+    """Read a .safetensors file with pre-read size cap, strict JSON validation, and single-read SHA-256."""
     p = Path(path)
-    data = p.read_bytes()
-    if len(data) < 8:
-        raise ValueError(f"File too small ({len(data)} bytes) to be safetensors: {p}")
-    if len(data) > MAX_SAFETENSORS_BYTES:
+    if not p.is_file():
+        raise ValueError(f"Safetensors file not found: {p}")
+    file_size = p.stat().st_size
+    if file_size < 8:
+        raise ValueError(f"File too small ({file_size} bytes) to be safetensors: {p}")
+    if file_size > MAX_SAFETENSORS_BYTES:
         raise ValueError(f"File exceeds maximum size ({MAX_SAFETENSORS_BYTES} bytes): {p}")
+
+    data = p.read_bytes()
+    if len(data) != file_size:
+        file_size = len(data)
+        if file_size < 8 or file_size > MAX_SAFETENSORS_BYTES:
+            raise ValueError(f"Invalid safetensors file size ({file_size} bytes): {p}")
+
+    sha256 = hashlib.sha256(data).hexdigest()
 
     header_len = struct.unpack("<Q", data[:8])[0]
     if header_len == 0 or header_len > MAX_HEADER_BYTES or 8 + header_len > len(data):
         raise ValueError(f"Invalid safetensors header length {header_len} for {p}")
 
-    header = json.loads(data[8 : 8 + header_len].decode("utf-8"))
+    try:
+        header = json.loads(data[8 : 8 + header_len].decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Invalid safetensors JSON header in {p}: {exc}") from exc
     if not isinstance(header, dict):
         raise ValueError("Safetensors header must be a JSON object")
 
@@ -129,23 +149,45 @@ def read_safetensors(path: str | Path) -> Tuple[Dict[str, np.ndarray], Dict[str,
     metadata: Dict[str, str] = {}
     tensors: Dict[str, np.ndarray] = {}
     dtypes: Dict[str, str] = {}
+    skipped_keys: List[str] = []
 
     for key, val in header.items():
         if key == "__metadata__":
-            if isinstance(val, dict):
-                metadata = {str(k): str(v) for k, v in val.items()}
+            if not isinstance(val, dict):
+                raise ValueError("Safetensors '__metadata__' entry must be a JSON object")
+            metadata = {str(k): str(v) for k, v in val.items()}
             continue
-        dtype = str(val["dtype"])
-        shape = [int(d) for d in val["shape"]]
-        offs = val["data_offsets"]
-        if len(offs) != 2 or offs[0] < 0 or offs[1] < offs[0] or offs[1] > blob_len:
-            raise ValueError(f"Invalid data_offsets {offs} for '{key}'")
 
+        if key_filter is not None and not key_filter(key):
+            skipped_keys.append(key)
+            continue
+
+        if not isinstance(val, dict):
+            raise ValueError(f"Header entry for '{key}' must be a JSON object")
+
+        dtype = val.get("dtype")
+        raw_shape = val.get("shape")
+        offs = val.get("data_offsets")
+
+        if not isinstance(dtype, str):
+            raise ValueError(f"Header entry '{key}' missing valid string 'dtype'")
+        if not isinstance(raw_shape, list) or not all(_is_strict_int(d) and d >= 0 for d in raw_shape):
+            raise ValueError(f"Header entry '{key}' has invalid 'shape': {raw_shape!r}")
+        if (
+            not isinstance(offs, list)
+            or len(offs) != 2
+            or not _is_strict_int(offs[0])
+            or not _is_strict_int(offs[1])
+            or offs[0] < 0
+            or offs[1] < offs[0]
+            or offs[1] > blob_len
+        ):
+            raise ValueError(f"Invalid data_offsets {offs!r} for '{key}'")
+
+        shape = list(raw_shape)
         raw = bytes(blob[offs[0] : offs[1]])
         n_elems = 1
         for d in shape:
-            if d < 0:
-                raise ValueError(f"Negative dimension in shape {shape} for '{key}'")
             n_elems *= d
 
         if dtype == "F32":
@@ -169,6 +211,15 @@ def read_safetensors(path: str | Path) -> Tuple[Dict[str, np.ndarray], Dict[str,
         tensors[key] = arr
         dtypes[key] = dtype
 
+    return tensors, dtypes, metadata, file_size, sha256, skipped_keys
+
+
+def read_safetensors(
+    path: str | Path,
+    key_filter: Optional[Callable[[str], bool]] = None,
+) -> Tuple[Dict[str, np.ndarray], Dict[str, str], Dict[str, str]]:
+    """Read a .safetensors file into float32 NumPy arrays plus dtype map and metadata."""
+    tensors, dtypes, metadata, _, _, _ = _read_safetensors_internal(path, key_filter=key_filter)
     return tensors, dtypes, metadata
 
 
@@ -474,18 +525,54 @@ def load_hidden_states_dir(hidden_dir: str | Path) -> Tuple[Dict[int, Dict[str, 
     if htap_files:
         htap_file = htap_files[0]
         prefix = str(htap_file)[: -len(".htap.f16")]
-        meta = json.loads(Path(prefix + ".meta.json").read_text(encoding="utf-8"))
-        grp_info = json.loads(Path(prefix + ".groups.json").read_text(encoding="utf-8"))
-        tap_layers: List[int] = [int(x) for x in grp_info["tap_layers"]]
-        seq_lengths: List[int] = [int(x) for x in grp_info["seq_lengths"]]
-        seq_groups: List[str] = [str(x) for x in grp_info["groups"]]
-        # Optional shift when tap_layers are `t_layer_inp[L+1]` (= post-layer L)
-        layer_offset = int(grp_info.get("layer_offset", 0))
+        meta_path = Path(prefix + ".meta.json")
+        grp_path = Path(prefix + ".groups.json")
+        if not meta_path.is_file() or not grp_path.is_file():
+            raise ValueError(f"Missing companion .meta.json or .groups.json for {htap_file}")
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        grp_info = json.loads(grp_path.read_text(encoding="utf-8"))
+        if not isinstance(meta, dict) or not isinstance(grp_info, dict):
+            raise ValueError("htap .meta.json and .groups.json must be JSON objects")
 
-        n_embd = int(meta["n_embd"])
-        total_tokens = int(meta["total_tokens"])
-        if total_tokens != sum(seq_lengths):
-            raise ValueError(f"Token count mismatch: meta={total_tokens} vs sum(seq_lengths)={sum(seq_lengths)}")
+        raw_tap_layers = grp_info.get("tap_layers")
+        raw_seq_lengths = grp_info.get("seq_lengths")
+        raw_seq_groups = grp_info.get("groups")
+        layer_offset = grp_info.get("layer_offset", 0)
+        n_embd = meta.get("n_embd")
+        total_tokens = meta.get("total_tokens")
+
+        if not isinstance(raw_tap_layers, list) or len(raw_tap_layers) == 0 or not all(_is_strict_int(x) for x in raw_tap_layers):
+            raise ValueError("htap groups.json 'tap_layers' must be a non-empty list of integers")
+        if not _is_strict_int(layer_offset):
+            raise ValueError(f"htap groups.json 'layer_offset' must be an integer, got {layer_offset!r}")
+        if not all(x + layer_offset >= 0 for x in raw_tap_layers):
+            raise ValueError("htap layer index (tap_layer + layer_offset) must be >= 0")
+        if not _is_strict_int(n_embd) or n_embd <= 0:
+            raise ValueError(f"htap meta.json 'n_embd' must be a positive integer, got {n_embd!r}")
+        if (
+            not isinstance(raw_seq_lengths, list)
+            or len(raw_seq_lengths) == 0
+            or not all(_is_strict_int(s) and s > 0 for s in raw_seq_lengths)
+        ):
+            raise ValueError("htap groups.json 'seq_lengths' must be a non-empty list of positive integers")
+        if not isinstance(raw_seq_groups, list) or len(raw_seq_groups) != len(raw_seq_lengths):
+            raise ValueError(
+                f"htap groups.json length mismatch: len(groups)={len(raw_seq_groups) if isinstance(raw_seq_groups, list) else None} "
+                f"!= len(seq_lengths)={len(raw_seq_lengths)}"
+            )
+        if not _is_strict_int(total_tokens) or total_tokens != sum(raw_seq_lengths):
+            raise ValueError(f"Token count mismatch: meta={total_tokens!r} vs sum(seq_lengths)={sum(raw_seq_lengths)}")
+
+        tap_layers: List[int] = list(raw_tap_layers)
+        seq_lengths: List[int] = list(raw_seq_lengths)
+        seq_groups: List[str] = [str(x) for x in raw_seq_groups]
+
+        expected_bytes = total_tokens * len(tap_layers) * n_embd * 2
+        actual_bytes = htap_file.stat().st_size
+        if actual_bytes != expected_bytes:
+            raise ValueError(
+                f"htap file size mismatch for {htap_file}: got {actual_bytes} bytes, expected {expected_bytes}"
+            )
 
         mm = np.memmap(htap_file, dtype=np.float16, mode="r", shape=(total_tokens, len(tap_layers), n_embd))
         last = np.empty((len(seq_lengths), len(tap_layers), n_embd), dtype=np.float32)
@@ -585,17 +672,25 @@ def extract_hidden_states_hf(
     )
     model.eval()
 
-    # Locate decoder layer module list (Llama / Qwen / MiniCPM / Mistral / Gemma)
+    # Locate decoder layer module list (Llama / Qwen / Qwen-VL / MiniCPM / Mistral / Gemma)
     layers_mod = None
     if hasattr(model, "model") and hasattr(model.model, "layers"):
         layers_mod = model.model.layers
+    elif hasattr(model, "model") and hasattr(model.model, "language_model") and hasattr(model.model.language_model, "layers"):
+        layers_mod = model.model.language_model.layers
+    elif hasattr(model, "language_model") and hasattr(model.language_model, "layers"):
+        layers_mod = model.language_model.layers
     elif hasattr(model, "layers"):
         layers_mod = model.layers
     if layers_mod is None:
-        raise RuntimeError("Could not locate decoder layers (expected model.model.layers or model.layers)")
+        raise RuntimeError(
+            "Could not locate decoder layers (expected model.model.layers, "
+            "model.model.language_model.layers, or model.layers)"
+        )
 
     n_layers = len(layers_mod)
-    hidden_size = int(getattr(model.config, "hidden_size"))
+    text_cfg = getattr(model.config, "text_config", model.config)
+    hidden_size = int(getattr(text_cfg, "hidden_size"))
 
     captured: Dict[int, np.ndarray] = {}
     handles = []
@@ -603,8 +698,9 @@ def extract_hidden_states_hf(
     def _make_hook(layer_idx: int):
         def _hook(_module, _inp, output):
             h = output[0] if isinstance(output, tuple) else output
-            # Capture last token [D] in float32
-            captured[layer_idx] = h[0, -1, :].detach().to(torch.float32).cpu().numpy()
+            # Capture last token [D] in float32 (handle both 3D [B, T, D] and 2D [T, D])
+            last_tok = h[-1, :] if h.ndim == 2 else h[0, -1, :]
+            captured[layer_idx] = last_tok.detach().to(torch.float32).cpu().numpy()
 
         return _hook
 
@@ -635,6 +731,7 @@ def extract_hidden_states_hf(
 
     collected: Dict[str, List[np.ndarray]] = {g: [] for g in group_keys}
 
+    warned_think_noop = False
     try:
         model_device = next(model.parameters()).device
         with torch.no_grad():
@@ -652,6 +749,14 @@ def extract_hidden_states_hf(
                     if with_thinking:
                         think_g = f"{base_g}_think"
                         text_t = _render_chat(str(item[base_g]), enable_thinking=True)
+                        if text_t == text and not warned_think_noop:
+                            print(
+                                "Warning: --with-thinking was requested, but tokenizer chat_template produced "
+                                "identical prompts for enable_thinking=True and False; thinking-on states will match "
+                                "thinking-off states.",
+                                file=sys.stderr,
+                            )
+                            warned_think_noop = True
                         inputs_t = tokenizer(text_t, return_tensors="pt").to(model_device)
                         captured.clear()
                         model(**inputs_t, use_cache=False)
@@ -731,11 +836,13 @@ def export_residual_proj_safetensors(
 def inspect_safetensors(path: str | Path) -> Dict[str, Any]:
     """Validate and summarize an existing residual-projection .safetensors file."""
     p = Path(path)
-    tensors, dtypes, metadata = read_safetensors(p)
+    tensors, dtypes, metadata, file_bytes, sha256, unrecognized = _read_safetensors_internal(
+        p,
+        key_filter=lambda k: parse_residual_proj_key(k) is not None,
+    )
 
     # Group by (layer, sublayer_kind)
     by_layer: Dict[int, Dict[str, Dict[str, Any]]] = {}
-    unrecognized: List[str] = []
     for key, arr in tensors.items():
         parsed = parse_residual_proj_key(key)
         if parsed is None:
@@ -744,7 +851,12 @@ def inspect_safetensors(path: str | Path) -> Dict[str, Any]:
         lid, kind, suffix = parsed
         entry = by_layer.setdefault(lid, {}).setdefault(kind, {"strength": 1.0})
         if suffix == "B":
-            if arr.ndim != 2 or arr.shape[1] <= 0 or arr.shape[1] > MAX_ALLOWED_RANK:
+            if (
+                arr.ndim != 2
+                or arr.shape[0] <= 0
+                or arr.shape[1] <= 0
+                or arr.shape[1] > min(arr.shape[0], MAX_ALLOWED_RANK)
+            ):
                 raise ValueError(f"Invalid B shape {arr.shape} for '{key}'")
             entry["B"] = arr
             entry["dtype"] = dtypes[key]
@@ -812,8 +924,6 @@ def inspect_safetensors(path: str | Path) -> Dict[str, Any]:
             f"Basis columns are not orthonormal: max |B^T B - I| = {max_orth_err:.3e} >= {orth_limit:.1e}"
         )
 
-    file_bytes = p.stat().st_size
-    sha256 = hashlib.sha256(p.read_bytes()).hexdigest()
     active_layers = sorted(by_layer.keys())
     return {
         "path": str(p),
@@ -971,7 +1081,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "inspect": verify_info,
             "layers": diagnostics,
         }
-        Path(args.report_json).write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+        rep_path = Path(args.report_json)
+        rep_path.parent.mkdir(parents=True, exist_ok=True)
+        rep_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
 
     return 0
 

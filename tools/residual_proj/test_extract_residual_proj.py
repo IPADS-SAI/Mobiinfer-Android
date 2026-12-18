@@ -351,6 +351,154 @@ class TestResidualProjExtraction(unittest.TestCase):
             with self.assertRaises(ValueError):
                 erp.main(["--hidden-npz", str(npz_path), "--rank", "1", "--layer-start", "5", "--layer-end", "2", "--out", str(Path(td) / "o.safetensors")])
 
+    def test_p1_safetensors_header_guards_and_unrecognized_i64_skip(self):
+        rng = np.random.default_rng(77)
+        dim = 16
+        groups = _make_synthetic_groups(rng, n=8, dim=dim)
+        B, _ = erp.compute_layer_basis(groups, mode="concise_orth", rank=2)
+
+        def _write_raw(path: Path, hdr: dict, payload: bytes) -> None:
+            hb = json.dumps(hdr).encode("utf-8")
+            path.write_bytes(struct.pack("<Q", len(hb)) + hb + payload)
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+
+            # 1) Malformed / bool JSON headers must raise ValueError (not TypeError/KeyError)
+            bad_headers = [
+                {"model.layers.0.self_attn.o_proj.B": "not_a_dict"},
+                {"model.layers.0.self_attn.o_proj.B": {"dtype": "F32", "data_offsets": [0, 4]}},
+                {"model.layers.0.self_attn.o_proj.B": {"dtype": "F32", "shape": [True, 2], "data_offsets": [0, 8]}},
+                {"model.layers.0.self_attn.o_proj.B": {"dtype": "F32", "shape": [1, 1], "data_offsets": [False, 4]}},
+                {"model.layers.0.self_attn.o_proj.B": {"dtype": 123, "shape": [1, 1], "data_offsets": [0, 4]}},
+            ]
+            for i, hdr in enumerate(bad_headers):
+                p = tdp / f"bad_hdr_{i}.safetensors"
+                _write_raw(p, hdr, b"\x00" * 16)
+                with self.assertRaises(ValueError):
+                    erp.inspect_safetensors(p)
+
+            # 2) r > D rejected (matching src/llama-residual-proj.cpp:300-302)
+            b_wide = np.eye(2, 4, dtype=np.float32)  # D=2, r=4 > D
+            s_one = np.array([0.5], dtype=np.float32)
+            p_wide = tdp / "r_gt_d.safetensors"
+            erp.write_safetensors(
+                p_wide,
+                {
+                    "model.layers.0.self_attn.o_proj.B": b_wide,
+                    "model.layers.0.self_attn.o_proj.s": s_one,
+                },
+            )
+            with self.assertRaises(ValueError):
+                erp.inspect_safetensors(p_wide)
+
+            # 3) Unrecognized non-float (I64) tensor skipped cleanly during --inspect
+            b_bytes = np.ascontiguousarray(B, dtype="<f4").tobytes()
+            s_bytes = np.ascontiguousarray(s_one, dtype="<f4").tobytes()
+            i64_bytes = np.array([1, 2, 3], dtype="<i8").tobytes()
+            off0 = 0
+            off1 = off0 + len(b_bytes)
+            off2 = off1 + len(s_bytes)
+            off3 = off2 + len(i64_bytes)
+            p_mixed = tdp / "mixed_with_i64.safetensors"
+            _write_raw(
+                p_mixed,
+                {
+                    "model.layers.5.self_attn.o_proj.B": {"dtype": "F32", "shape": [dim, 2], "data_offsets": [off0, off1]},
+                    "model.layers.5.self_attn.o_proj.s": {"dtype": "F32", "shape": [1], "data_offsets": [off1, off2]},
+                    "custom.meta.step_ids": {"dtype": "I64", "shape": [3], "data_offsets": [off2, off3]},
+                },
+                b_bytes + s_bytes + i64_bytes,
+            )
+            info = erp.inspect_safetensors(p_mixed)
+            self.assertEqual(info["active_layers"], [5])
+            self.assertEqual(info["unrecognized_keys"], ["custom.meta.step_ids"])
+
+    def test_p1_htap_bounds_validation_and_nested_report_dir(self):
+        rng = np.random.default_rng(88)
+        dim = 16
+        groups = _make_synthetic_groups(rng, n=6, dim=dim)
+
+        def _make_htap_case(base_dir: Path, meta: dict, grp: dict, n_bytes: int):
+            base_dir.mkdir(parents=True, exist_ok=True)
+            (base_dir / "dump.htap.f16").write_bytes(b"\x00" * n_bytes)
+            (base_dir / "dump.meta.json").write_text(json.dumps(meta), encoding="utf-8")
+            (base_dir / "dump.groups.json").write_text(json.dumps(grp), encoding="utf-8")
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            # Mismatched groups vs seq_lengths
+            _make_htap_case(
+                tdp / "c1",
+                {"total_tokens": 4, "n_embd": dim},
+                {"tap_layers": [1], "seq_lengths": [2, 2], "groups": ["concise"]},
+                4 * 1 * dim * 2,
+            )
+            with self.assertRaises(ValueError):
+                erp.load_hidden_states_dir(tdp / "c1")
+
+            # Non-positive seq_length
+            _make_htap_case(
+                tdp / "c2",
+                {"total_tokens": 2, "n_embd": dim},
+                {"tap_layers": [1], "seq_lengths": [2, 0], "groups": ["concise", "neutral"]},
+                2 * 1 * dim * 2,
+            )
+            with self.assertRaises(ValueError):
+                erp.load_hidden_states_dir(tdp / "c2")
+
+            # Bool in seq_lengths
+            _make_htap_case(
+                tdp / "c3",
+                {"total_tokens": 2, "n_embd": dim},
+                {"tap_layers": [1], "seq_lengths": [True, 1], "groups": ["concise", "neutral"]},
+                2 * 1 * dim * 2,
+            )
+            with self.assertRaises(ValueError):
+                erp.load_hidden_states_dir(tdp / "c3")
+
+            # Negative effective layer index via layer_offset
+            _make_htap_case(
+                tdp / "c4",
+                {"total_tokens": 2, "n_embd": dim},
+                {"tap_layers": [0], "layer_offset": -1, "seq_lengths": [2], "groups": ["concise"]},
+                2 * 1 * dim * 2,
+            )
+            with self.assertRaises(ValueError):
+                erp.load_hidden_states_dir(tdp / "c4")
+
+            # Truncated .htap.f16 file
+            _make_htap_case(
+                tdp / "c5",
+                {"total_tokens": 4, "n_embd": dim},
+                {"tap_layers": [1, 2], "seq_lengths": [2, 2], "groups": ["concise", "neutral"]},
+                4 * 2 * dim * 2 - 4,
+            )
+            with self.assertRaises(ValueError):
+                erp.load_hidden_states_dir(tdp / "c5")
+
+            # Nested --report-json parent directory auto-creation
+            npz_path = tdp / "states.npz"
+            np.savez(
+                str(npz_path),
+                concise=groups["concise"][:, None, :],
+                neutral=groups["neutral"][:, None, :],
+                verbose=groups["verbose"][:, None, :],
+            )
+            nested_report = tdp / "nested" / "deep" / "report.json"
+            rc = erp.main([
+                "--hidden-npz", str(npz_path),
+                "--rank", "1",
+                "--layer-start", "0",
+                "--layer-end", "0",
+                "--out", str(tdp / "out.safetensors"),
+                "--report-json", str(nested_report),
+            ])
+            self.assertEqual(rc, 0)
+            self.assertTrue(nested_report.is_file())
+            rep = json.loads(nested_report.read_text(encoding="utf-8"))
+            self.assertEqual(rep["inspect"]["active_layers"], [0])
+
     def test_key_parser_matches_cpp_rules(self):
         self.assertEqual(erp.parse_residual_proj_key("model.layers.6.self_attn.o_proj.B"), (6, "attn", "B"))
         self.assertEqual(erp.parse_residual_proj_key("model.layers.6.linear_attn.out_proj.weight.s"), (6, "attn", "s"))
