@@ -66,15 +66,23 @@ public:
     //   proj  = ggml_scale(ctx0, proj, -entry.strength * s)  -> [k, T]
     //   delta = ggml_mul_mat(ctx0, entry.B_t, proj)          -> [n_embd, T]
     //   cur   = ggml_add(ctx0, cur, delta)                   -> [n_embd, T]
-    // Returns cur unchanged when inactive or layer/sublayer has no entry.
-    struct ggml_tensor * apply_attn(struct ggml_context * ctx0, struct ggml_tensor * cur, int32_t il) const;
-    struct ggml_tensor * apply_ffn(struct ggml_context * ctx0, struct ggml_tensor * cur, int32_t il) const;
+    // Returns cur unchanged when inactive, scale == 0.0, or layer/sublayer has no entry.
+    struct ggml_tensor * apply_attn(struct ggml_context * ctx0, struct ggml_tensor * cur, int32_t il, float scale) const;
+    struct ggml_tensor * apply_ffn(struct ggml_context * ctx0, struct ggml_tensor * cur, int32_t il, float scale) const;
     struct ggml_tensor * apply_entry(
             struct ggml_context * ctx0,
             struct ggml_tensor * cur,
             const llama_residual_proj_entry & entry,
             int32_t il,
-            const char * tag) const;
+            const char * tag,
+            float scale) const;
+
+    struct ggml_tensor * apply_attn(struct ggml_context * ctx0, struct ggml_tensor * cur, int32_t il) const {
+        return apply_attn(ctx0, cur, il, scale());
+    }
+    struct ggml_tensor * apply_ffn(struct ggml_context * ctx0, struct ggml_tensor * cur, int32_t il) const {
+        return apply_ffn(ctx0, cur, il, scale());
+    }
 
     // Resolve from model params (params.residual_proj_path / scale) if provided,
     // otherwise fall back to LLAMA_RESIDUAL_PROJ_PATH / LLAMA_RESIDUAL_PROJ_SCALE (default 1.0).
@@ -94,6 +102,8 @@ public:
             const std::function<ggml_backend_buffer_type_t(int32_t)> & select_buft);
 
 private:
+    void clear();
+
     bool               active_          = false;
     std::atomic<float> scale_           { 1.0f };
     int32_t n_embd_          = 0;

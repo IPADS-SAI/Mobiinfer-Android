@@ -673,6 +673,7 @@ struct llm_graph_params {
     uint64_t moe_window_generation = 0;
     uint64_t moe_dsp_fastpath_generation = 0;
     uint64_t residual_proj_generation = 0;
+    float    residual_proj_scale = 0.0f;
     std::shared_ptr<const llama_residual_proj> residual_proj;
     const llama_cross            * cross;
 
@@ -814,6 +815,7 @@ struct llm_graph_params {
             moe_window_generation == other.moe_window_generation &&
             moe_dsp_fastpath_generation == other.moe_dsp_fastpath_generation &&
             residual_proj_generation == other.residual_proj_generation &&
+            residual_proj_scale == other.residual_proj_scale &&
             aux_rows == other.aux_rows &&
             aux_hidden == other.aux_hidden &&
             aux_n_seq_max == other.aux_n_seq_max &&
@@ -867,6 +869,7 @@ public:
     int64_t get_max_nodes() const;
 
     void reset();
+    bool has_residual_proj() const { return params.residual_proj != nullptr; }
 
     void set_inputs(const llama_ubatch * ubatch);
     void set_outputs(const llm_graph_params & params);

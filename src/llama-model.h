@@ -663,18 +663,17 @@ struct llama_model {
     std::unordered_set<llama_adapter_lora *> loras;
 
     // optional runtime low-rank residual projection (thread-safe zero-reload handle)
+    struct residual_proj_snapshot {
+        std::shared_ptr<const llama_residual_proj> proj;
+        float                                      scale = 0.0f;
+        uint64_t                                   gen   = 0;
+    };
+
     mutable std::mutex                   residual_proj_mtx;
     std::shared_ptr<llama_residual_proj> residual_proj;
     std::atomic<uint64_t>                residual_proj_gen { 0 };
 
-    std::shared_ptr<const llama_residual_proj> get_residual_proj() const {
-        std::lock_guard<std::mutex> lock(residual_proj_mtx);
-        return residual_proj;
-    }
-
-    uint64_t residual_proj_generation() const {
-        return residual_proj_gen.load(std::memory_order_acquire);
-    }
+    residual_proj_snapshot get_residual_proj_snapshot() const;
 
     int32_t load_residual_proj(const char * path, float scale);
     int32_t set_residual_proj_scale(float scale);

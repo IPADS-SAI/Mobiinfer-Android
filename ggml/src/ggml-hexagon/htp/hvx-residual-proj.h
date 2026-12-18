@@ -23,6 +23,9 @@ static inline void hvx_residual_proj_row_f32(
         uint32_t      r,
         uint32_t      b_row_stride_f32,
         float         alpha) {
+    if (D == 0u || r == 0u || r > 8u) {
+        return;
+    }
     const uint32_t n_vecs = D / 32u;
     const uint32_t tail0  = n_vecs * 32u;
 

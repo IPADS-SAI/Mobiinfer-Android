@@ -3303,6 +3303,9 @@ static int op_binary_residual_proj(struct htp_ops_context * octx) {
         return HTP_STATUS_OK;
     }
 
+    if (D > (uint32_t) (DMA_MAX_2D_ROW_SIZE / sizeof(float))) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
     const size_t   row_bytes   = (size_t) D * sizeof(float);
     const size_t   row_aligned = (row_bytes + 127u) & ~127u;
     if (row_aligned > DMA_MAX_2D_ROW_SIZE || src1->nb[1] > DMA_MAX_2D_STRIDE) {

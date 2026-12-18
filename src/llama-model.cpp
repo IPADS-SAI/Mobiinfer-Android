@@ -3260,6 +3260,15 @@ bool llama_model_has_encoder(const llama_model * model) {
     }
 }
 
+llama_model::residual_proj_snapshot llama_model::get_residual_proj_snapshot() const {
+    std::lock_guard<std::mutex> lock(residual_proj_mtx);
+    residual_proj_snapshot snap;
+    snap.proj  = residual_proj;
+    snap.scale = residual_proj ? residual_proj->scale() : 0.0f;
+    snap.gen   = residual_proj_gen.load(std::memory_order_acquire);
+    return snap;
+}
+
 int32_t llama_model::load_residual_proj(const char * path, float scale) {
     if (!std::isfinite(scale)) {
         LLAMA_LOG_ERROR("%s: residual projection scale must be finite\n", __func__);

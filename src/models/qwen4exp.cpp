@@ -499,9 +499,8 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
         } else {
             cur = build_layer_attn(inp->get_attn(), mctx_hyb, cur, inp_pos, sections, il);
         }
-        const auto rproj = params.residual_proj ? params.residual_proj : model.get_residual_proj();
-        if (rproj) {
-            cur = rproj->apply_attn(ctx0, cur, il);
+        if (params.residual_proj && params.residual_proj_scale != 0.0f) {
+            cur = params.residual_proj->apply_attn(ctx0, cur, il, params.residual_proj_scale);
         }
 
         const bool need_all_h = cparams.embeddings_pre_norm && !cparams.embeddings_pre_norm_masked;
@@ -526,9 +525,8 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
 
         ggml_tensor * router_logits = build_expert_lookahead(model, cur, il, n_main, model.layers[il].ffn_gate_inp);
         cur = build_layer_ffn(cur, il, router_logits);
-        const auto rproj_ffn = params.residual_proj ? params.residual_proj : model.get_residual_proj();
-        if (rproj_ffn) {
-            cur = rproj_ffn->apply_ffn(ctx0, cur, il);
+        if (params.residual_proj && params.residual_proj_scale != 0.0f) {
+            cur = params.residual_proj->apply_ffn(ctx0, cur, il, params.residual_proj_scale);
         }
         cb(cur, "ffn_out", il);
 

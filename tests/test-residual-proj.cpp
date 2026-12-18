@@ -71,6 +71,15 @@ static std::vector<uint8_t> f16_bytes(const std::vector<float> & v) {
     return out;
 }
 
+static std::vector<uint8_t> bf16_bytes(const std::vector<float> & v) {
+    std::vector<uint8_t> out(v.size() * sizeof(ggml_bf16_t));
+    for (size_t i = 0; i < v.size(); ++i) {
+        const ggml_bf16_t b = ggml_fp32_to_bf16(v[i]);
+        std::memcpy(out.data() + i * sizeof(ggml_bf16_t), &b, sizeof(ggml_bf16_t));
+    }
+    return out;
+}
+
 // Gram-Schmidt orthonormalize [D, K] row-major matrix
 static std::vector<float> make_orthonormal_basis(int D, int K, uint32_t seed) {
     std::mt19937 rng(seed);
@@ -413,7 +422,127 @@ static void test_error_handling_and_c_api() {
     check(mp.residual_proj_path == nullptr, "default residual_proj_path must be nullptr");
     check(mp.residual_proj_scale == 1.0f,   "default residual_proj_scale must be 1.0");
 
-    std::printf("[PASS] error handling, NaN/malformed guards, and public C API checks\n");
+    // 7. P0-3: Overflowing .B rank (> min(n_embd, 1024)) and negative/zero .s dims must throw
+    {
+        const std::string p_rank = "/tmp/test_residual_proj_bigrank.safetensors";
+        write_safetensors(p_rank, {
+            {"model.layers.0.self_attn.o_proj.weight.B", "F32", {64, 1025}, f32_bytes({0.0f})},
+        });
+        bool threw = false;
+        try {
+            llama_residual_proj p;
+            p.load_safetensors(p_rank, 4, 64, 1.0f, cpu_buft);
+        } catch (const std::exception &) {
+            threw = true;
+        }
+        std::remove(p_rank.c_str());
+        check(threw, "excessive .B rank must throw");
+    }
+    {
+        const std::string p_sneg = "/tmp/test_residual_proj_sneg.safetensors";
+        std::vector<float> B(64 * 2, 0.0f);
+        write_safetensors(p_sneg, {
+            {"model.layers.0.self_attn.o_proj.weight.B", "F32", {64, 2},   f32_bytes(B)},
+            {"model.layers.0.self_attn.o_proj.weight.s", "F32", {-1, -1},  f32_bytes({1.5f})},
+        });
+        bool threw = false;
+        try {
+            llama_residual_proj p;
+            p.load_safetensors(p_sneg, 4, 64, 1.0f, cpu_buft);
+        } catch (const std::exception &) {
+            threw = true;
+        }
+        std::remove(p_sneg.c_str());
+        check(threw, "negative .s dimensions must throw");
+    }
+
+    // 8. P1-2: Distinct ffn_moe and ffn_shexp bases in the same layer must be rejected
+    {
+        const std::string p_dist = "/tmp/test_residual_proj_distinct_ffn.safetensors";
+        const auto B1 = make_orthonormal_basis(64, 2, 11);
+        const auto B2 = make_orthonormal_basis(64, 2, 22);
+        write_safetensors(p_dist, {
+            {"model.language_model.layers.1.mlp.experts.down_proj.B",              "F32", {64, 2}, f32_bytes(B1)},
+            {"model.language_model.layers.1.mlp.experts.down_proj.s",              "F32", {1},     f32_bytes({1.5f})},
+            {"model.language_model.layers.1.mlp.shared_expert.down_proj.weight.B", "F32", {64, 2}, f32_bytes(B2)},
+            {"model.language_model.layers.1.mlp.shared_expert.down_proj.weight.s", "F32", {1},     f32_bytes({1.5f})},
+        });
+        bool threw = false;
+        try {
+            llama_residual_proj p;
+            p.load_safetensors(p_dist, 4, 64, 1.0f, cpu_buft);
+        } catch (const std::exception &) {
+            threw = true;
+        }
+        std::remove(p_dist.c_str());
+        check(threw, "distinct ffn_moe and ffn_shexp bases must throw");
+    }
+
+    // 9. P1-3: .s-only safetensors (no .B tensors) must throw
+    {
+        const std::string p_sonly = "/tmp/test_residual_proj_sonly.safetensors";
+        write_safetensors(p_sonly, {
+            {"model.layers.0.self_attn.o_proj.weight.s", "F32", {1}, f32_bytes({1.5f})},
+        });
+        bool threw = false;
+        try {
+            llama_residual_proj p;
+            p.load_safetensors(p_sonly, 4, 64, 1.0f, cpu_buft);
+        } catch (const std::exception &) {
+            threw = true;
+        }
+        std::remove(p_sonly.c_str());
+        check(threw, ".s-only file without .B must throw");
+    }
+
+    // 10. P1-4: Huge layer index (> 9 digits) must be safely ignored without std::out_of_range
+    {
+        const std::string p_huge = "/tmp/test_residual_proj_hugelayer.safetensors";
+        const auto B1 = make_orthonormal_basis(64, 2, 33);
+        write_safetensors(p_huge, {
+            {"model.layers.99999999999999999999.self_attn.o_proj.weight.B", "BF16", {64, 2}, bf16_bytes(B1)},
+            {"model.layers.0.self_attn.o_proj.weight.B",                    "BF16", {64, 2}, bf16_bytes(B1)},
+            {"model.layers.0.self_attn.o_proj.weight.s",                    "F32",  {1},     f32_bytes({1.0f})},
+        });
+        llama_residual_proj p;
+        check(p.load_safetensors(p_huge, 4, 64, 1.0f, cpu_buft), "BF16 + ignored huge-layer key should succeed");
+        check(p.n_layers_active() == 1, "only layer 0 should be active");
+        // P2-4: Re-loading on the same instance cleanly releases prior state
+        check(p.load_safetensors(p_huge, 4, 64, 0.5f, cpu_buft), "re-load on same instance should succeed");
+        check(std::fabs(p.scale() - 0.5f) < 1e-6f, "re-loaded scale must be 0.5");
+        std::remove(p_huge.c_str());
+    }
+
+    // 11. P2-2: Negative data_offsets must throw
+    {
+        const std::string p_neg = "/tmp/test_residual_proj_negoffs.safetensors";
+        const nlohmann::json hdr = {
+            {"model.layers.0.self_attn.o_proj.weight.B", {
+                {"dtype", "F32"},
+                {"shape", {64, 2}},
+                {"data_offsets", {-4, 512}},
+            }},
+        };
+        const std::string hdr_str = hdr.dump();
+        const uint64_t hdr_len = hdr_str.size();
+        std::ofstream f(p_neg, std::ios::binary | std::ios::trunc);
+        f.write(reinterpret_cast<const char *>(&hdr_len), sizeof(hdr_len));
+        f.write(hdr_str.data(), (std::streamsize) hdr_str.size());
+        std::vector<uint8_t> pad(512, 0);
+        f.write(reinterpret_cast<const char *>(pad.data()), (std::streamsize) pad.size());
+        f.close();
+        bool threw = false;
+        try {
+            llama_residual_proj p;
+            p.load_safetensors(p_neg, 4, 64, 1.0f, cpu_buft);
+        } catch (const std::exception &) {
+            threw = true;
+        }
+        std::remove(p_neg.c_str());
+        check(threw, "negative data_offsets must throw");
+    }
+
+    std::printf("[PASS] error handling, overflow/NaN/distinct-FFN/s-only/huge-layer guards, BF16, reload & C API checks\n");
 }
 
 static void test_real_edit_safetensors(const std::string & path) {

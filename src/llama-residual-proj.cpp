@@ -7,10 +7,12 @@
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -61,12 +63,17 @@ static bool parse_safetensors_key(const std::string & key, parsed_key & out) {
         return false;
     }
     const std::string num_str = base.substr(num_start, dot_after - num_start);
+    if (num_str.size() > 9u) {
+        return false;
+    }
+    int64_t layer_val = 0;
     for (char c : num_str) {
         if (c < '0' || c > '9') {
             return false;
         }
+        layer_val = layer_val * 10 + (c - '0');
     }
-    out.layer = std::stoi(num_str);
+    out.layer = (int32_t) layer_val;
 
     std::string rest = base.substr(dot_after + 1);
     if (rest.size() > 7 && rest.compare(rest.size() - 7, 7, ".weight") == 0) {
@@ -94,25 +101,29 @@ static void decode_to_f32(
         std::vector<float> & dst) {
     dst.resize(n_elems);
     if (dtype == "F32") {
-        if (raw_bytes != n_elems * sizeof(float)) {
+        if (raw_bytes % sizeof(float) != 0 || raw_bytes / sizeof(float) != n_elems) {
             throw std::runtime_error("residual-proj: F32 byte size mismatch");
         }
-        std::memcpy(dst.data(), raw, raw_bytes);
+        if (raw_bytes > 0) {
+            std::memcpy(dst.data(), raw, raw_bytes);
+        }
     } else if (dtype == "F16") {
-        if (raw_bytes != n_elems * sizeof(ggml_fp16_t)) {
+        if (raw_bytes % sizeof(ggml_fp16_t) != 0 || raw_bytes / sizeof(ggml_fp16_t) != n_elems) {
             throw std::runtime_error("residual-proj: F16 byte size mismatch");
         }
-        const auto * src = reinterpret_cast<const ggml_fp16_t *>(raw);
         for (size_t i = 0; i < n_elems; ++i) {
-            dst[i] = ggml_fp16_to_fp32(src[i]);
+            ggml_fp16_t h = 0;
+            std::memcpy(&h, raw + i * sizeof(ggml_fp16_t), sizeof(ggml_fp16_t));
+            dst[i] = ggml_fp16_to_fp32(h);
         }
     } else if (dtype == "BF16") {
-        if (raw_bytes != n_elems * sizeof(ggml_bf16_t)) {
+        if (raw_bytes % sizeof(ggml_bf16_t) != 0 || raw_bytes / sizeof(ggml_bf16_t) != n_elems) {
             throw std::runtime_error("residual-proj: BF16 byte size mismatch");
         }
-        const auto * src = reinterpret_cast<const ggml_bf16_t *>(raw);
         for (size_t i = 0; i < n_elems; ++i) {
-            dst[i] = ggml_bf16_to_fp32(src[i]);
+            ggml_bf16_t b = {};
+            std::memcpy(&b, raw + i * sizeof(ggml_bf16_t), sizeof(ggml_bf16_t));
+            dst[i] = ggml_bf16_to_fp32(b);
         }
     } else {
         throw std::runtime_error("residual-proj: unsupported dtype '" + dtype + "'");
@@ -157,17 +168,31 @@ struct unique_pair_spec {
 
 llama_residual_proj::llama_residual_proj() = default;
 
-llama_residual_proj::~llama_residual_proj() {
+void llama_residual_proj::clear() {
     for (auto * buf : bufs_) {
         if (buf) {
             ggml_backend_buffer_free(buf);
         }
     }
+    bufs_.clear();
     for (auto * ctx : ctxs_) {
         if (ctx) {
             ggml_free(ctx);
         }
     }
+    ctxs_.clear();
+    layers_.clear();
+    active_          = false;
+    scale_.store(0.0f, std::memory_order_release);
+    n_embd_          = 0;
+    n_layers_active_ = 0;
+    max_rank_        = 0;
+    n_unique_pairs_  = 0;
+    total_bytes_     = 0;
+}
+
+llama_residual_proj::~llama_residual_proj() {
+    clear();
 }
 
 bool llama_residual_proj::load_safetensors(
@@ -176,12 +201,16 @@ bool llama_residual_proj::load_safetensors(
         int32_t             n_embd,
         float               scale,
         const std::function<ggml_backend_buffer_type_t(int32_t)> & select_buft) {
+    clear();
+
     if (n_layer <= 0 || n_embd <= 0) {
         throw std::runtime_error("residual-proj: invalid model dimensions");
     }
     if (!std::isfinite(scale)) {
         throw std::runtime_error("residual-proj: scale must be finite");
     }
+
+    constexpr size_t k_max_safetensors_bytes = 256u * 1024u * 1024u;
 
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f.is_open()) {
@@ -190,6 +219,11 @@ bool llama_residual_proj::load_safetensors(
     const std::streamoff file_size_off = f.tellg();
     if (file_size_off < 8) {
         throw std::runtime_error("residual-proj: file too small '" + path + "'");
+    }
+    if ((uint64_t) file_size_off > (uint64_t) k_max_safetensors_bytes) {
+        throw std::runtime_error(format(
+                "residual-proj: file '%s' exceeds maximum size (%zu MiB)",
+                path.c_str(), k_max_safetensors_bytes / (1024u * 1024u)));
     }
     const size_t file_size = (size_t) file_size_off;
     f.seekg(0, std::ios::beg);
@@ -246,12 +280,12 @@ bool llama_residual_proj::load_safetensors(
         const auto & meta = it.value();
         const std::string dtype = meta.at("dtype").get<std::string>();
         const auto shape = meta.at("shape").get<std::vector<int64_t>>();
-        const auto offs  = meta.at("data_offsets").get<std::vector<size_t>>();
-        if (offs.size() != 2 || offs[0] > offs[1] || offs[1] > data_bytes) {
+        const auto offs  = meta.at("data_offsets").get<std::vector<int64_t>>();
+        if (offs.size() != 2 || offs[0] < 0 || offs[1] < offs[0] || (uint64_t) offs[1] > (uint64_t) data_bytes) {
             throw std::runtime_error("residual-proj: invalid data_offsets for '" + it.key() + "'");
         }
-        const uint8_t * raw   = data_blob.data() + offs[0];
-        const size_t    nbyte = offs[1] - offs[0];
+        const uint8_t * raw   = data_blob.data() + (size_t) offs[0];
+        const size_t    nbyte = (size_t) (offs[1] - offs[0]);
 
         layer_host & lh = per_layer[(size_t) pk.layer];
         host_entry * dst = nullptr;
@@ -263,24 +297,25 @@ bool llama_residual_proj::load_safetensors(
         }
 
         if (pk.is_B) {
-            if (shape.size() != 2 || shape[0] != n_embd || shape[1] <= 0) {
+            const int64_t max_allowed_rank = std::min<int64_t>(n_embd, 1024);
+            if (shape.size() != 2 || shape[0] != n_embd ||
+                shape[1] <= 0 || shape[1] > max_allowed_rank ||
+                (size_t) shape[1] > std::numeric_limits<size_t>::max() / (size_t) n_embd) {
                 throw std::runtime_error(format(
-                        "residual-proj: tensor '%s' expected shape [%d, k], got [%lld, %lld]",
-                        it.key().c_str(), n_embd,
+                        "residual-proj: tensor '%s' expected shape [%d, k] with 1 <= k <= %lld, got [%lld, %lld]",
+                        it.key().c_str(), n_embd, (long long) max_allowed_rank,
                         shape.size() > 0 ? (long long) shape[0] : -1LL,
                         shape.size() > 1 ? (long long) shape[1] : -1LL));
             }
             dst->rank = (int32_t) shape[1];
-            decode_to_f32(raw, nbyte, dtype, (size_t) shape[0] * (size_t) shape[1], dst->B_pt);
+            decode_to_f32(raw, nbyte, dtype, (size_t) n_embd * (size_t) shape[1], dst->B_pt);
             dst->has_B = true;
             n_tensors_parsed++;
         } else if (pk.is_s) {
-            size_t n_elem = 1;
             for (int64_t d : shape) {
-                n_elem *= (size_t) d;
-            }
-            if (n_elem != 1) {
-                throw std::runtime_error("residual-proj: strength tensor '" + it.key() + "' must have 1 element");
+                if (d != 1) {
+                    throw std::runtime_error("residual-proj: strength tensor '" + it.key() + "' must have 1 element");
+                }
             }
             std::vector<float> sval;
             decode_to_f32(raw, nbyte, dtype, 1, sval);
@@ -338,6 +373,12 @@ bool llama_residual_proj::load_safetensors(
     int32_t max_rank        = 0;
     for (int32_t il = 0; il < n_layer; ++il) {
         const layer_host & lh = per_layer[(size_t) il];
+        if (lh.ffn_moe.has_B && lh.ffn_shexp.has_B && !host_entries_identical(lh.ffn_moe, lh.ffn_shexp)) {
+            throw std::runtime_error(format(
+                    "residual-proj: layer %d has distinct ffn_moe and ffn_shexp bases; only shared FFN basis is supported",
+                    il));
+        }
+
         std::vector<std::pair<const host_entry *, int32_t>> existing;
 
         const int32_t i_attn = add_or_reuse(il, lh.attn, "attn", existing);
@@ -365,6 +406,10 @@ bool llama_residual_proj::load_safetensors(
             if (i_moe  >= 0) max_rank = std::max(max_rank, specs[(size_t) i_moe].rank);
             if (i_sh   >= 0) max_rank = std::max(max_rank, specs[(size_t) i_sh].rank);
         }
+    }
+
+    if (specs.empty()) {
+        throw std::runtime_error("residual-proj: no projection basis (.B) tensors found in '" + path + "'");
     }
 
     // Group specs by backend buffer type so each unique buft gets one ggml_context + buffer
@@ -463,12 +508,12 @@ struct ggml_tensor * llama_residual_proj::apply_entry(
         struct ggml_tensor *              cur,
         const llama_residual_proj_entry & entry,
         int32_t                           il,
-        const char *                      tag) const {
-    const float s = scale_.load(std::memory_order_acquire);
-    if (!active_ || s == 0.0f || !cur || !entry.B || !entry.B_t) {
+        const char *                      tag,
+        float                             scale) const {
+    if (!active_ || scale == 0.0f || !std::isfinite(scale) || !cur || !entry.B || !entry.B_t) {
         return cur;
     }
-    const float alpha = -entry.strength * s;
+    const float alpha = -entry.strength * scale;
     if (alpha == 0.0f) {
         return cur;
     }
@@ -489,24 +534,26 @@ struct ggml_tensor * llama_residual_proj::apply_entry(
 struct ggml_tensor * llama_residual_proj::apply_attn(
         struct ggml_context * ctx0,
         struct ggml_tensor *  cur,
-        int32_t               il) const {
+        int32_t               il,
+        float                 scale) const {
     const auto * lp = layer(il);
     if (!lp) {
         return cur;
     }
-    return apply_entry(ctx0, cur, lp->attn, il, "attn");
+    return apply_entry(ctx0, cur, lp->attn, il, "attn", scale);
 }
 
 struct ggml_tensor * llama_residual_proj::apply_ffn(
         struct ggml_context * ctx0,
         struct ggml_tensor *  cur,
-        int32_t               il) const {
+        int32_t               il,
+        float                 scale) const {
     const auto * lp = layer(il);
     if (!lp) {
         return cur;
     }
     const auto & e = lp->ffn_moe.B ? lp->ffn_moe : lp->ffn_shexp;
-    return apply_entry(ctx0, cur, e, il, "ffn");
+    return apply_entry(ctx0, cur, e, il, "ffn", scale);
 }
 
 std::unique_ptr<llama_residual_proj> llama_residual_proj::from_params_or_env(
