@@ -2,57 +2,59 @@ package com.mobiinfer.demo
 
 /**
  * Decides how to render streaming assistant Markdown when GFM tables appear so
- * tables render progressively row-by-row on every committed newline (`\n`)
- * without mid-row column-width twitching.
+ * committed table rows stay completely steady in the Markwon `TablePlugin`
+ * view while unfinished lines stream live in a separate plain `TextView`.
  *
  * Pure Kotlin (no Android framework dependencies) for direct JVM unit testing.
  */
 object StreamingTableMarkdown {
 
     data class RenderPlan(
-        val renderText: String,
+        val committedText: String,
+        val pendingTailText: String?,
         val useTablePlugin: Boolean,
     )
 
-    // Zero-width space prefixed to a detached pending line after a blank line
-    // so CommonMark/Markwon always parses it as plain paragraph text rather
-    // than a table row, thematic break (`---`), setext heading, list, or
-    // blockquote until `\n` commits the line.
-    internal const val PENDING_LINE_GUARD = "\u200B"
-
     /**
-     * Computes the Markdown text and renderer selection for [normalizedText].
+     * Computes the Markdown text split and renderer selection for [normalizedText].
      *
-     * - When [isGenerating] is `false`, always returns the full [normalizedText]
-     *   with `useTablePlugin = true` so completed or cancelled messages never
-     *   drop trailing characters or leave preview guards behind.
+     * - When [isGenerating] is `false`, always returns `committedText = normalizedText`,
+     *   `pendingTailText = null`, and `useTablePlugin = true` so completed or
+     *   cancelled messages render completely in a single view.
      * - While [isGenerating] is `true`:
      *   1. Ignores pipe characters inside fenced code blocks (`` ``` `` / `~~~`).
-     *   2. Keeps `useTablePlugin = false` until at least one complete GFM table
-     *      header + matching delimiter row is committed by `\n`.
-     *   3. Once a committed table exists, enables `useTablePlugin = true`. If
-     *      the active trailing non-blank line is still mid-row inside a table
-     *      (or a partial delimiter line of a subsequent table) without a
-     *      terminating `\n`, keeps the committed table(s) up to the last `\n`
-     *      intact and appends the live trailing line after a blank line with a
-     *      [PENDING_LINE_GUARD] prefix. Every character streams visibly as
-     *      plain text right below the table without mid-row column twitching or
-     *      swallowing text, and snaps into the rendered table the instant `\n`
-     *      arrives. Once the table closes (e.g., blank line + trailing prose),
-     *      full [normalizedText] streams live while the rendered table stays
-     *      intact above it.
+     *   2. Keeps `useTablePlugin = false` and `pendingTailText = null` until at
+     *      least one complete GFM table header + matching delimiter row is
+     *      committed by `\n`.
+     *   3. Once a committed table exists, enables `useTablePlugin = true` and
+     *      splits at the last `\n`:
+     *      - `committedText` holds all completed lines up to the last `\n`
+     *        (trimmed of trailing `\r`/`\n`), remaining strictly invariant
+     *        while tokens stream mid-line so Markwon's `TablePlugin` only
+     *        re-renders once per newline (eliminating mid-line table twitching).
+     *      - `pendingTailText` holds the non-blank unfinished line after the
+     *        last `\n` so every token displays live in a sibling plain
+     *        `TextView` with zero swallowed characters and snaps into
+     *        `committedText` the instant `\n` arrives.
      */
     fun plan(normalizedText: String, isGenerating: Boolean): RenderPlan {
         if (!isGenerating) {
-            return RenderPlan(renderText = normalizedText, useTablePlugin = true)
+            return RenderPlan(
+                committedText = normalizedText,
+                pendingTailText = null,
+                useTablePlugin = true,
+            )
         }
         val lastNewline = normalizedText.lastIndexOf('\n')
         if (lastNewline < 0) {
-            return RenderPlan(renderText = normalizedText, useTablePlugin = false)
+            return RenderPlan(
+                committedText = normalizedText,
+                pendingTailText = null,
+                useTablePlugin = false,
+            )
         }
 
         var hasCommittedTable = false
-        var inTable = false
         var prevHeaderCols = 0
 
         var inFence = false
@@ -73,7 +75,6 @@ object StreamingTableMarkdown {
                     fenceChar = '\u0000'
                     fenceLen = 0
                 }
-                inTable = false
                 prevHeaderCols = 0
                 continue
             }
@@ -83,25 +84,13 @@ object StreamingTableMarkdown {
                 inFence = true
                 fenceChar = opener.first
                 fenceLen = opener.second
-                inTable = false
                 prevHeaderCols = 0
                 continue
             }
 
             val trimmed = line.trim()
             if (trimmed.isEmpty()) {
-                inTable = false
                 prevHeaderCols = 0
-                continue
-            }
-
-            if (inTable) {
-                if (isBlockInterruptingLine(trimmed) || !containsUnescapedPipe(trimmed)) {
-                    inTable = false
-                    prevHeaderCols = candidateHeaderColumns(trimmed)
-                } else {
-                    prevHeaderCols = 0
-                }
                 continue
             }
 
@@ -109,9 +98,7 @@ object StreamingTableMarkdown {
                 val delimCols = parseGfmDelimiterColumns(trimmed)
                 if (delimCols > 0 && delimCols == prevHeaderCols) {
                     hasCommittedTable = true
-                    inTable = true
-                    prevHeaderCols = 0
-                    continue
+                    break
                 }
             }
 
@@ -119,32 +106,20 @@ object StreamingTableMarkdown {
         }
 
         if (!hasCommittedTable) {
-            return RenderPlan(renderText = normalizedText, useTablePlugin = false)
-        }
-
-        val hasTrailingPartial = lastNewline < normalizedText.length - 1
-        if (!hasTrailingPartial) {
-            return RenderPlan(renderText = normalizedText, useTablePlugin = true)
-        }
-
-        val trailing = normalizedText.substring(lastNewline + 1)
-        if (trailing.isBlank()) {
-            return RenderPlan(renderText = normalizedText, useTablePlugin = true)
-        }
-
-        val shouldDetachPendingLine =
-            (!inFence && inTable) ||
-                (!inFence && prevHeaderCols > 0 && isPotentialDelimiterPrefix(trailing))
-
-        return if (shouldDetachPendingLine) {
-            val prefix = normalizedText.substring(0, lastNewline + 1)
-            RenderPlan(
-                renderText = "$prefix\n$PENDING_LINE_GUARD$trailing",
-                useTablePlugin = true,
+            return RenderPlan(
+                committedText = normalizedText,
+                pendingTailText = null,
+                useTablePlugin = false,
             )
-        } else {
-            RenderPlan(renderText = normalizedText, useTablePlugin = true)
         }
+
+        val committed = normalizedText.substring(0, lastNewline + 1).trimEnd('\r', '\n')
+        val tail = normalizedText.substring(lastNewline + 1)
+        return RenderPlan(
+            committedText = committed,
+            pendingTailText = tail.takeIf { it.isNotBlank() },
+            useTablePlugin = true,
+        )
     }
 
     private fun parseOpeningFence(line: String): Pair<Char, Int>? {
@@ -303,17 +278,5 @@ object StreamingTableMarkdown {
             i--
         }
         return (backslashes and 1) == 1
-    }
-
-    private fun isPotentialDelimiterPrefix(trailing: String): Boolean {
-        val trimmed = trailing.trim()
-        if (trimmed.isEmpty()) return false
-        for (i in 0 until trimmed.length) {
-            val ch = trimmed[i]
-            if (ch != '|' && ch != '-' && ch != ':' && ch != ' ' && ch != '\t') {
-                return false
-            }
-        }
-        return true
     }
 }
