@@ -1875,13 +1875,17 @@ class LlamaEngine private constructor(
     fun setKvSnapshotEnabledLive(enabled: Boolean) {
         RuntimeLogBuffer.log("kv-snapshot", "Enabled=$enabled")
         if (!nativeLoaded) return
-        runCatching {
+        try {
             nativeConfigureKvSnapshots(
                 kvSnapshotDir(context).absolutePath,
                 enabled,
                 ModelPrefsStore.DEFAULT_KV_SNAPSHOT_MAX_BYTES
             )
-        }.onFailure { Log.w(TAG, "Failed to update live KV snapshot toggle", it) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            Log.w(TAG, "Failed to update live KV snapshot toggle", e)
+        }
     }
 
     fun readKvSnapshotStats(): ModelPrefsStore.KvSnapshotStats {

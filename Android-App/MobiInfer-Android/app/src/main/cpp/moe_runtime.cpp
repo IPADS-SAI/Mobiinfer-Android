@@ -352,6 +352,10 @@ struct MoeRuntime::Impl {
     std::unique_ptr<mobiinfer::KvSnapStore> kvsnap_store;
 
     // Disk-backed LRU session KV snapshot store for long-document / long-chat prefill skip.
+    // Guarded by kv_snapshot_mtx so live store reopens from JNI never race server lifecycle
+    // transitions (start/retry/vision reload/destructor) on llamaDispatcher.
+    mutable std::mutex                       kv_snapshot_mtx;
+    server_context                         * kv_snap_server = nullptr;
     std::shared_ptr<llama_kv_snapshot_store> session_kv_snapshot_store;
     std::shared_ptr<std::atomic<bool>>       session_kv_snapshot_enabled_flag;
     uint32_t                                 session_kv_snapshot_min_tokens = 4096;
@@ -364,12 +368,24 @@ struct MoeRuntime::Impl {
     std::string kvsnap_preloaded_prefix;
     uint64_t kvsnap_preloaded_ext_seq = 0;
 
+    void reset_server_safely() {
+        {
+            std::lock_guard<std::mutex> lock(kv_snapshot_mtx);
+            kv_snap_server = nullptr;
+        }
+        server.reset();
+    }
+
     bool is_sysprompt_kvsnap_enabled() const {
         if (!kvsnap_enabled) {
             return false;
         }
-        if (session_kv_snapshot_enabled_flag &&
-            !session_kv_snapshot_enabled_flag->load(std::memory_order_acquire)) {
+        std::shared_ptr<std::atomic<bool>> flag;
+        {
+            std::lock_guard<std::mutex> lock(kv_snapshot_mtx);
+            flag = session_kv_snapshot_enabled_flag;
+        }
+        if (flag && !flag->load(std::memory_order_acquire)) {
             return false;
         }
         return true;
@@ -2220,7 +2236,7 @@ MoeRuntime::~MoeRuntime() {
     if (impl->server) {
         impl->server->set_moe_pressure_owner_cb(nullptr);
     }
-    impl->server.reset();
+    impl->reset_server_safely();
     impl->env_guard.restore();
 }
 
@@ -2325,14 +2341,21 @@ void MoeRuntime::setSessionKvSnapshotStore(
         std::shared_ptr<llama_kv_snapshot_store> store,
         std::shared_ptr<std::atomic<bool>>       enabled_flag,
         uint32_t                                 min_tokens) {
-    impl->session_kv_snapshot_store = std::move(store);
-    impl->session_kv_snapshot_enabled_flag = std::move(enabled_flag);
-    impl->session_kv_snapshot_min_tokens = min_tokens;
-    if (impl->server) {
-        impl->server->set_kv_snapshot_store(
-            impl->session_kv_snapshot_store,
-            impl->session_kv_snapshot_enabled_flag,
-            impl->session_kv_snapshot_min_tokens);
+    std::shared_ptr<llama_kv_snapshot_store> old_store;
+    std::shared_ptr<std::atomic<bool>>       old_flag;
+    {
+        std::lock_guard<std::mutex> lock(impl->kv_snapshot_mtx);
+        old_store = std::move(impl->session_kv_snapshot_store);
+        old_flag  = std::move(impl->session_kv_snapshot_enabled_flag);
+        impl->session_kv_snapshot_store        = std::move(store);
+        impl->session_kv_snapshot_enabled_flag = std::move(enabled_flag);
+        impl->session_kv_snapshot_min_tokens   = min_tokens;
+        if (impl->kv_snap_server) {
+            impl->kv_snap_server->set_kv_snapshot_store(
+                impl->session_kv_snapshot_store,
+                impl->session_kv_snapshot_enabled_flag,
+                impl->session_kv_snapshot_min_tokens);
+        }
     }
 }
 
@@ -2365,11 +2388,15 @@ bool MoeRuntime::start() {
         ++attempts;
         const auto attempt_tp = steady_clock::now();
         impl->server = std::make_unique<server_context>();
-        if (impl->session_kv_snapshot_store) {
-            impl->server->set_kv_snapshot_store(
-                impl->session_kv_snapshot_store,
-                impl->session_kv_snapshot_enabled_flag,
-                impl->session_kv_snapshot_min_tokens);
+        {
+            std::lock_guard<std::mutex> lock(impl->kv_snapshot_mtx);
+            impl->kv_snap_server = impl->server.get();
+            if (impl->session_kv_snapshot_store || impl->session_kv_snapshot_enabled_flag) {
+                impl->kv_snap_server->set_kv_snapshot_store(
+                    impl->session_kv_snapshot_store,
+                    impl->session_kv_snapshot_enabled_flag,
+                    impl->session_kv_snapshot_min_tokens);
+            }
         }
         const auto mmproj_retry_until = impl->vision_htp
             ? start_tp + std::chrono::milliseconds(kStartRetryBudgetMs)
@@ -2408,7 +2435,7 @@ bool MoeRuntime::start() {
         within_retry_budget(last_attempt_ms, "no-draft")) {
         LOGw("MoE runtime: model initialization failed with speculative decoding enabled; "
              "retrying without it (see preceding loader errors for cause)");
-        impl->server.reset();
+        impl->reset_server_safely();
         impl->dspark = false;
         impl->params.speculative.types.clear();
         impl->params.speculative.draft.mparams.path.clear();
@@ -2417,7 +2444,7 @@ bool MoeRuntime::start() {
         std::tie(loaded, last_attempt_ms) = run_attempt();
     }
     if (!loaded) {
-        impl->server.reset();
+        impl->reset_server_safely();
         const int64_t total_ms = elapsed_ms_since(start_tp);
         const char * init_vis  = !has_mmproj ? "none" : (initial_vision_htp ? "HTP" : "CPU");
         const char * final_vis = !has_mmproj ? "none" : (impl->vision_htp ? "HTP" : "CPU");
@@ -3024,7 +3051,7 @@ void MoeRuntime::submit(const std::string & text, int n_predict) {
         impl->server->terminate();
         if (impl->worker.joinable()) impl->worker.join();
         impl->server->set_moe_pressure_owner_cb(nullptr);
-        impl->server.reset();
+        impl->reset_server_safely();
         impl->cache_prompt = false;
         impl->kvsnap_fresh_conversation = false;
         impl->kvsnap_preloaded_key.clear();

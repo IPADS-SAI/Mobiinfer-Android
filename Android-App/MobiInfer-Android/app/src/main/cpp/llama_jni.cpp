@@ -3886,7 +3886,7 @@ Java_com_mobiinfer_demo_LlamaEngine_nativeConfigureKvSnapshots(
             : nullptr;
     }
     bool propagated = false;
-    {
+    if (reopened) {
         std::lock_guard<std::mutex> lock(g_moe_runtime_mtx);
         if (g_moe_runtime) {
             g_moe_runtime->setSessionKvSnapshotStore(
