@@ -23,13 +23,13 @@ Hexagon HTP LES packing (`--compact-q3k`) supports **both uniform and per-layer 
 
 | Routed Expert Type | Packed Layout (`--compact-q3k`) | Disk Inflation vs Raw GGUF | Notes |
 |---|---|---:|---|
-| **`Q3_K`** | `hexagon-tiled-q3k-compact-v1` | **`1.000×`** (zero bloat!) | Saves ~31% disk & HTP0 RAM vs legacy `hexagon-tiled-v1` (`1.455×`). Requires `ne[0] % 256 == 0`. |
+| **`Q3_K`** | `hexagon-tiled-q3k-compact-v1` | **`1.000×`** (zero bloat!) | Saves ~14% disk & HTP0 RAM vs legacy `hexagon-tiled-v1` (`1.164×`). Requires `ne[0] % 256 == 0`. |
 | **`Q2_0`** | `hexagon-tiled-v1` (native `HTP_TYPE_Q2_0`) | **`1.000×`** | Used in GSQ-RCO-Q3_K (`blk.0/1/37`). Requires `ne[0] % 64 == 0`. |
 | **`Q2_K`** | `hexagon-tiled-v1` | **`1.000×`** | Native HMX + HVX kernels. |
 | **`Q4_0` / `Q8_0`** | `hexagon-tiled-v1` | **`1.000×`** | Native HMX + HVX kernels. |
-| **`Q4_K`** | `hexagon-tiled-v1` | `1.143×` | Native HMX + HVX kernels. |
+| **`Q4_K`** | `hexagon-tiled-v1` | `1.111×` | Native HMX + HVX kernels. |
 | **`Q5_K`** | `hexagon-tiled-v1` | `1.091×` | Native HMX + HVX kernels. |
-| **`Q6_K`** | `hexagon-tiled-v1` | `1.095×` | Native HMX + HVX kernels. |
+| **`Q6_K`** | `hexagon-tiled-v1` | `1.067×` | Native HMX + HVX kernels. |
 | **`IQ*` (`IQ2_S`, `IQ3_S`, `IQ4_XS`, ...)** | Not supported for LES packing | — | Use scalar/K-quant builds (e.g., `GSQ-RCO-Q3_K` instead of `GSQ-RCO-IQ3_S`). |
 
 > **Per-expert integrity**: `pack_hexagon.py` writes per-expert IEEE CRC32 checksums (`hexagon_conversion.expert_checksums`) and per-file SHA-256 hashes into `manifest.json`. The Android runtime verifies CRC32 on every loaded expert before executing DSP kernels.
@@ -41,9 +41,9 @@ Hexagon HTP LES packing (`--compact-q3k`) supports **both uniform and per-layer 
 Conversion runs on any Linux/x86_64 host (no Android device or Qualcomm Hexagon SDK required).
 
 ### 3.1 Python Environment
-- Python **3.10+** with `numpy` (and `gguf-py` from this repository):
+- Python **3.10+** with `numpy` and `gguf-py` from this repository:
   ```sh
-  pip install -r gguf-py/requirements.txt
+  pip install -e ./gguf-py
   ```
 
 ### 3.2 Build `libggml-base.so` + Host `libggml-hexagon.so` Shim
@@ -200,7 +200,7 @@ export GGML_HEXAGON_DMA64=1
 export LLAMA_MOE_HTP_PACKED_DIR=/path/to/bundle/experts-htp-compact
 export LLAMA_MOE_DECODE_WINDOW=64
 export LLAMA_MOE_SHARED_PF_DEC_POOL=1
-export LLAMA_MOE_EXPERT_DIRECT_IO=1
+export LLAMA_MOE_O_DIRECT=1
 
 ./llama-cli \
     -m /path/to/bundle/models/Qwen4-35B-A3B-GSQ-RCO-Q3_K-les.gguf \

@@ -56,6 +56,7 @@ def _write_synthetic_moe_gguf(
     expert_count: int = 4,
     include_mtp_layer: bool = False,
     split_count: int = 1,
+    split_no: int = 0,
 ) -> None:
     arch = "qwen4exp"
     n_main = 2
@@ -67,7 +68,7 @@ def _write_synthetic_moe_gguf(
     if include_mtp_layer:
         w.add_uint32(f"{arch}.nextn_predict_layers", 1)
     if split_count > 1:
-        w.add_uint16("split.no", 0)
+        w.add_uint16("split.no", split_no)
         w.add_uint16("split.count", split_count)
         w.add_int32("split.tensors.count", 10)
 
@@ -250,6 +251,51 @@ class PackHexagonTests(unittest.TestCase):
             manifest = json.loads((out_dir / "experts-htp-compact" / "manifest.json").read_text())
             self.assertEqual(manifest["backend_layout"], "hexagon-tiled-q3k-compact-v1")
             self.assertEqual(sorted({e["layer"] for e in manifest["entries"]}), [0, 1])
+
+    def test_convert_rejects_multi_shard_bad_split_no_and_path_traversal(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ple_file = root / "ngram-q4_0.gguf"
+            _write_synthetic_ple_gguf(ple_file)
+
+            # 1. split.count == 3 must be rejected even with --extra-ple-gguf
+            shard3 = root / "model-00001-of-00003.gguf"
+            _write_synthetic_moe_gguf(shard3, expert_count=4, split_count=3, split_no=0)
+            with self.assertRaises(SystemExit) as cm3:
+                convert_gguf_hexagon.main([
+                    "--model", str(shard3),
+                    "--out-dir", str(root / "out3"),
+                    "--lib-dir", str(self.lib_dir),
+                    "--extra-ple-gguf", str(ple_file),
+                    "--compact-q3k",
+                ])
+            self.assertIn("llama-gguf-split --merge", str(cm3.exception))
+
+            # 2. split.count == 2 with split.no == 1 must be rejected
+            shard2_nonprimary = root / "model-00002-of-00002.gguf"
+            _write_synthetic_moe_gguf(shard2_nonprimary, expert_count=4, split_count=2, split_no=1)
+            with self.assertRaises(SystemExit) as cm_no:
+                convert_gguf_hexagon.main([
+                    "--model", str(shard2_nonprimary),
+                    "--out-dir", str(root / "out_no"),
+                    "--lib-dir", str(self.lib_dir),
+                    "--extra-ple-gguf", str(ple_file),
+                    "--compact-q3k",
+                ])
+            self.assertIn("split.no=1", str(cm_no.exception))
+
+            # 3. --out-gguf-name with path traversal must be rejected
+            single = root / "single.gguf"
+            _write_synthetic_moe_gguf(single, expert_count=4, split_count=1)
+            for bad_name in ("../escape.gguf", "sub/file.gguf", "..", "a\\b.gguf"):
+                with self.assertRaises(SystemExit):
+                    convert_gguf_hexagon.main([
+                        "--model", str(single),
+                        "--out-dir", str(root / "out_badname"),
+                        "--lib-dir", str(self.lib_dir),
+                        "--out-gguf-name", bad_name,
+                        "--compact-q3k",
+                    ])
 
 
 if __name__ == "__main__":

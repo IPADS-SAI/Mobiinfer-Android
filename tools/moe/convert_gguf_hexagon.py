@@ -40,6 +40,7 @@ def _inspect_model(model_path: Path, extra_ple_gguf: Path | None) -> dict:
     reader = GGUFReader(str(model_path), "r")
     arch = str(_scalar(reader, "general.architecture", "unknown"))
     split_count = int(_scalar(reader, "split.count", 1))
+    split_no = int(_scalar(reader, "split.no", 0))
     block_count = int(_scalar(reader, f"{arch}.block_count", 0))
     nextn = int(_scalar(reader, f"{arch}.nextn_predict_layers", 0))
     expert_count = int(_scalar(reader, f"{arch}.expert_count", 0))
@@ -61,14 +62,28 @@ def _inspect_model(model_path: Path, extra_ple_gguf: Path | None) -> dict:
         if qtype not in pack_tool.QUANT_TYPES:
             unsupported_types.add(qtype)
 
-    if split_count > 1 and extra_ple_gguf is None:
+    if split_count > 2:
         raise SystemExit(
-            f"error: '{model_path.name}' is a split GGUF (split.count={split_count}).\n"
-            "  - For Qwen4 / GSQ-RCO models where shard 2 is a standalone PLE/n-gram table:\n"
-            "      pass --extra-ple-gguf /path/to/ngram.gguf\n"
-            "  - For general multi-shard GGUFs:\n"
-            "      merge shards first with: llama-gguf-split --merge <first-shard.gguf> <merged.gguf>"
+            f"error: '{model_path.name}' is a {split_count}-shard split GGUF (split.count={split_count}).\n"
+            "  --extra-ple-gguf only supports 2-shard models where shard 1 holds all model weights "
+            "and shard 2 is a standalone PLE/n-gram table.\n"
+            "  Merge multi-shard GGUFs first with:\n"
+            "    llama-gguf-split --merge <first-shard.gguf> <merged.gguf>"
         )
+    if split_count == 2:
+        if extra_ple_gguf is None:
+            raise SystemExit(
+                f"error: '{model_path.name}' is a split GGUF (split.count=2).\n"
+                "  - For Qwen4 / GSQ-RCO models where shard 2 is a standalone PLE/n-gram table:\n"
+                "      pass --extra-ple-gguf /path/to/ngram.gguf\n"
+                "  - For general multi-shard GGUFs:\n"
+                "      merge shards first with: llama-gguf-split --merge <first-shard.gguf> <merged.gguf>"
+            )
+        if split_no != 0:
+            raise SystemExit(
+                f"error: '{model_path.name}' has split.no={split_no} (expected primary shard split.no=0 "
+                "when using --extra-ple-gguf)"
+            )
 
     if expert_count <= 0 or not routed_layers:
         raise SystemExit(f"error: '{model_path}' does not contain routed MoE expert tensors")
@@ -157,6 +172,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     models_dir = out_dir / "models"
     if args.out_gguf_name:
         les_name = args.out_gguf_name
+        if (not les_name or les_name in (".", "..") or "/" in les_name or "\\" in les_name or
+                Path(les_name).name != les_name):
+            raise SystemExit(
+                f"error: --out-gguf-name must be a plain filename without path separators: {les_name!r}"
+            )
     else:
         stem = model_path.stem
         for suffix in ("-00001-of-00002", "-00001-of-00003", "-00001-of-00004"):
@@ -239,7 +259,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"  Total bundle  : {(les_bytes + packed_bytes) / 2**30:.3f} GiB\n"
         "\nRun on Android (example):\n"
         f"  LLAMA_MOE_HTP_PACKED_DIR={packed_dir_name} LLAMA_MOE_DECODE_WINDOW=64 \\\n"
-        f"  LLAMA_MOE_SHARED_PF_DEC_POOL=1 LLAMA_MOE_EXPERT_DIRECT_IO=1 \\\n"
+        f"  LLAMA_MOE_SHARED_PF_DEC_POOL=1 LLAMA_MOE_O_DIRECT=1 \\\n"
         f"  ./llama-cli -m models/{les_name} --moe-experts {packed_dir_name} "
         f"--moe-slot-bank {info['expert_count']} -ngl 99 -t 4 -c 8192 -b 512 -ub 512",
         flush=True,
