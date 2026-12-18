@@ -229,6 +229,11 @@ struct llama_model_loader {
     // Returns true if the backend accepted compact Q3_K layout.
     bool try_mark_resident_expert_compact(struct ggml_tensor * tensor);
 
+    // Detach and return all pending compact Q3_K entries associated with `buft`
+    // (called when ownership of `ctx_map[buft]` transfers to `llama_model`).
+    std::vector<std::pair<ggml_backend_buffer_type_t, struct ggml_tensor *>>
+    take_pending_compact_tensors(ggml_backend_buffer_type_t buft);
+
     // Make dst a view of src so later backend alloc only pays for src.
     // dst may be a smaller / different quant of the same expert geometry.
     void alias_expert_slot_tensor(struct ggml_tensor * dst, struct ggml_tensor * src, size_t byte_offs = 0);
@@ -270,3 +275,6 @@ struct llama_model_loader {
 
     void print_info() const;
 };
+
+// Best-effort idempotent cleanup of a pending compact Q3_K tensor marker on `buft`.
+void llama_unmark_pending_compact_tensor(ggml_backend_buffer_type_t buft, struct ggml_tensor * tensor);

@@ -11,6 +11,7 @@
 #include "llama-context.h"
 #include "llama-adapter.h"
 #include "ggml-alloc.h"
+#include "ggml-backend-impl.h"
 #include "ggml-cpp.h"
 #include "llama-moe-slot.h"
 #include "llama-moe-env.h"
@@ -626,6 +627,248 @@ void test_full_resident_identity_and_shrink() {
     unsetenv("LLAMA_MOE_DSP_SLOT_FASTPATH");
     unsetenv("LLAMA_MOE_PARK_WINDOW");
 }
+
+struct mock_compact_state {
+    std::unordered_set<ggml_tensor *> pending;
+    std::unordered_set<ggml_tensor *> freed;
+    int mark_calls = 0;
+    int unmark_calls = 0;
+    int uaf_hits = 0;
+};
+
+static mock_compact_state * g_mock_compact = nullptr;
+
+static bool mock_compact_mark(ggml_backend_buffer_type_t /*buft*/, ggml_tensor * t) {
+    if (!g_mock_compact || !t) {
+        return false;
+    }
+    ++g_mock_compact->mark_calls;
+    g_mock_compact->pending.insert(t);
+    return true;
+}
+
+static void mock_compact_unmark(ggml_backend_buffer_type_t /*buft*/, ggml_tensor * t) {
+    if (!g_mock_compact || !t) {
+        return;
+    }
+    ++g_mock_compact->unmark_calls;
+    if (g_mock_compact->freed.count(t)) {
+        ++g_mock_compact->uaf_hits;
+        return;
+    }
+    g_mock_compact->pending.erase(t);
+}
+
+static void * mock_compact_get_proc_address(ggml_backend_reg_t /*reg*/, const char * name) {
+    if (std::strcmp(name, "ggml_backend_mark_moe_expert_compact") == 0) {
+        return (void *) &mock_compact_mark;
+    }
+    if (std::strcmp(name, "ggml_backend_unmark_moe_expert_compact") == 0) {
+        return (void *) &mock_compact_unmark;
+    }
+    return nullptr;
+}
+
+static const char * mock_compact_reg_name(ggml_backend_reg_t /*reg*/) { return "MOCK_COMPACT"; }
+static size_t mock_compact_reg_dev_count(ggml_backend_reg_t /*reg*/) { return 0; }
+static ggml_backend_dev_t mock_compact_reg_dev(ggml_backend_reg_t /*reg*/, size_t /*i*/) { return nullptr; }
+
+static const char * mock_compact_dev_name(ggml_backend_dev_t /*dev*/) { return "MOCK_DEV"; }
+static const char * mock_compact_dev_desc(ggml_backend_dev_t /*dev*/) { return "Mock compact device"; }
+static void mock_compact_dev_mem(ggml_backend_dev_t /*dev*/, size_t * f, size_t * t) { *f = 0; *t = 0; }
+static enum ggml_backend_dev_type mock_compact_dev_type(ggml_backend_dev_t /*dev*/) { return GGML_BACKEND_DEVICE_TYPE_GPU; }
+static void mock_compact_dev_props(ggml_backend_dev_t /*dev*/, ggml_backend_dev_props * p) {
+    *p = {};
+    p->name = "MOCK_DEV";
+    p->description = "Mock compact device";
+    p->type = GGML_BACKEND_DEVICE_TYPE_GPU;
+}
+static ggml_backend_buffer_type_t mock_compact_dev_buft(ggml_backend_dev_t dev) {
+    return (ggml_backend_buffer_type_t) dev->context;
+}
+
+static void mock_buf_free(ggml_backend_buffer_t buf) {
+    std::free(buf->context);
+}
+static void * mock_buf_base(ggml_backend_buffer_t buf) {
+    return buf->context;
+}
+static void mock_buf_memset(ggml_backend_buffer_t, ggml_tensor *, uint8_t, size_t, size_t) {}
+static void mock_buf_set(ggml_backend_buffer_t, ggml_tensor *, const void *, size_t, size_t) {}
+static void mock_buf_get(ggml_backend_buffer_t, const ggml_tensor *, void *, size_t, size_t) {}
+static void mock_buf_clear(ggml_backend_buffer_t, uint8_t) {}
+static enum ggml_status mock_buf_init_tensor(ggml_backend_buffer_t, ggml_tensor * t) {
+    if (g_mock_compact && t) {
+        // Real backend consumes pending marker in buffer_init_tensor().
+        g_mock_compact->pending.erase(t);
+    }
+    return GGML_STATUS_SUCCESS;
+}
+
+static const char * mock_buft_name(ggml_backend_buffer_type_t buft) {
+    return (const char *) buft->context;
+}
+static size_t mock_buft_align(ggml_backend_buffer_type_t /*buft*/) { return 32; }
+static bool mock_buft_is_host(ggml_backend_buffer_type_t /*buft*/) { return false; }
+
+static ggml_backend_buffer_t mock_buft_alloc_ok(ggml_backend_buffer_type_t buft, size_t size) {
+    void * mem = size > 0 ? std::calloc(1, size) : nullptr;
+    ggml_backend_buffer_i iface = {};
+    iface.free_buffer   = mock_buf_free;
+    iface.get_base      = mock_buf_base;
+    iface.init_tensor   = mock_buf_init_tensor;
+    iface.memset_tensor = mock_buf_memset;
+    iface.set_tensor    = mock_buf_set;
+    iface.get_tensor    = mock_buf_get;
+    iface.clear         = mock_buf_clear;
+    return ggml_backend_buffer_init(buft, iface, mem, size);
+}
+
+static ggml_backend_buffer_t mock_buft_alloc_fail(ggml_backend_buffer_type_t /*buft*/, size_t /*size*/) {
+    return nullptr;
+}
+
+struct compact_probe_model : synthetic_moe {
+    ggml_backend_buffer_type_t buft_ok   = nullptr;
+    ggml_backend_buffer_type_t buft_fail = nullptr;
+    ggml_tensor * marked_ok   = nullptr;
+    ggml_tensor * marked_fail = nullptr;
+
+    compact_probe_model(const llama_model_params & p,
+                        ggml_backend_buffer_type_t ok,
+                        ggml_backend_buffer_type_t fail)
+        : synthetic_moe(p), buft_ok(ok), buft_fail(fail) {}
+
+    void load_arch_tensors(llama_model_loader & loader) override {
+        synthetic_moe::load_arch_tensors(loader);
+        auto add_probe = [&](ggml_backend_buffer_type_t buft, const char * name) -> ggml_tensor * {
+            if (!buft) return nullptr;
+            ggml_init_params ip = { 4 * ggml_tensor_overhead(), nullptr, true };
+            ggml_context_ptr ctx(ggml_init(ip));
+            ggml_tensor * t = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_Q3_K, 256, 32, 4);
+            ggml_set_name(t, name);
+            loader.ctx_map.emplace(buft, std::move(ctx));
+            require(loader.try_mark_resident_expert_compact(t), "mock compact mark failed");
+            return t;
+        };
+        marked_ok   = add_probe(buft_ok,   "mock.compact.ok");
+        marked_fail = add_probe(buft_fail, "mock.compact.fail");
+    }
+};
+
+void test_pending_compact_no_alloc_and_unwind() {
+    TempDir tmp("moe-fixture-a-compact-life");
+    const std::string path = make_model(tmp, false, false, false, 16);
+
+    ggml_backend_reg reg = {};
+    reg.api_version = GGML_BACKEND_API_VERSION;
+    reg.iface.get_name         = mock_compact_reg_name;
+    reg.iface.get_device_count = mock_compact_reg_dev_count;
+    reg.iface.get_device       = mock_compact_reg_dev;
+    reg.iface.get_proc_address = mock_compact_get_proc_address;
+
+    static char kNameOk[]   = "MOCK_COMPACT_0_OK";
+    static char kNameFail[] = "MOCK_COMPACT_1_FAIL";
+
+    ggml_backend_buffer_type buft_ok = {};
+    buft_ok.iface.get_name      = mock_buft_name;
+    buft_ok.iface.alloc_buffer  = mock_buft_alloc_ok;
+    buft_ok.iface.get_alignment = mock_buft_align;
+    buft_ok.iface.is_host       = mock_buft_is_host;
+    buft_ok.context             = kNameOk;
+
+    ggml_backend_buffer_type buft_fail = {};
+    buft_fail.iface.get_name      = mock_buft_name;
+    buft_fail.iface.alloc_buffer  = mock_buft_alloc_fail;
+    buft_fail.iface.get_alignment = mock_buft_align;
+    buft_fail.iface.is_host       = mock_buft_is_host;
+    buft_fail.context             = kNameFail;
+
+    ggml_backend_device dev = {};
+    dev.iface.get_name        = mock_compact_dev_name;
+    dev.iface.get_description = mock_compact_dev_desc;
+    dev.iface.get_memory      = mock_compact_dev_mem;
+    dev.iface.get_type        = mock_compact_dev_type;
+    dev.iface.get_props       = mock_compact_dev_props;
+    dev.iface.get_buffer_type = mock_compact_dev_buft;
+    dev.reg                   = &reg;
+    dev.context               = &buft_ok;
+
+    buft_ok.device   = &dev;
+    buft_fail.device = &dev;
+
+    // 1. no_alloc == true (llama_params_fit path): pending stays live while model is alive,
+    //    is unmarked on ~llama_model() even though tensor->buffer == dummy_buf != nullptr,
+    //    and ~llama_model_loader() never dereferences freed tensor metadata (zero UAF).
+    {
+        mock_compact_state st;
+        g_mock_compact = &st;
+        llama_model_params mp = llama_model_default_params();
+        mp.use_mmap = false;
+        mp.no_alloc = true;
+
+        {
+            std::vector<std::string> splits;
+            llama_model_loader ml(nullptr, nullptr, nullptr, path, splits, nullptr, false, false, false, false, nullptr, nullptr);
+            ml.no_alloc = true;
+            ggml_tensor * moved_t = nullptr;
+            {
+                auto model = std::make_unique<compact_probe_model>(mp, &buft_ok, nullptr);
+                model->load_hparams(ml);
+                model->load_vocab(ml);
+                model->load_tensors(ml);
+                moved_t = model->marked_ok;
+                require(moved_t != nullptr && moved_t->buffer != nullptr, "no_alloc dummy buffer must be assigned");
+                require(st.pending.size() == 1 && st.pending.count(moved_t) == 1,
+                        "no_alloc pending marker must stay live until ~llama_model()");
+            } // model destroyed BEFORE ml (matching llama_model_load() stack order)
+            st.freed.insert(moved_t);
+            require(st.pending.empty(), "no_alloc pending marker leaked across ~llama_model()");
+            require(st.unmark_calls == 1 && st.uaf_hits == 0, "expected single clean unmark in ~llama_model()");
+        } // ~llama_model_loader() runs here: must not touch moved_t
+        require(st.pending.empty() && st.unmark_calls == 1 && st.uaf_hits == 0,
+                "~llama_model_loader() touched freed moved tensor under no_alloc");
+        g_mock_compact = nullptr;
+    }
+    g_mock_compact = nullptr;
+
+    // 2. Mid-load allocation failure after buft_ok moved to model while buft_fail remains in ml.ctx_map:
+    //    destroying model BEFORE ml must cause zero UAF and leave zero leaked pending markers.
+    {
+        mock_compact_state st;
+        g_mock_compact = &st;
+        llama_model_params mp = llama_model_default_params();
+        mp.use_mmap = false;
+        mp.no_alloc = false;
+
+        ggml_tensor * moved_t = nullptr;
+        ggml_tensor * unmoved_t = nullptr;
+        {
+            std::vector<std::string> splits;
+            llama_model_loader ml(nullptr, nullptr, nullptr, path, splits, nullptr, false, false, false, false, nullptr, nullptr);
+            {
+                auto model = std::make_unique<compact_probe_model>(mp, &buft_ok, &buft_fail);
+                model->load_hparams(ml);
+                model->load_vocab(ml);
+                bool threw = false;
+                try {
+                    model->load_tensors(ml);
+                } catch (const std::runtime_error &) {
+                    threw = true;
+                }
+                require(threw, "expected mid-load allocation failure on buft_fail");
+                moved_t   = model->marked_ok;
+                unmoved_t = model->marked_fail;
+                require(st.pending.count(moved_t) == 0, "buft_ok pending marker must already be consumed");
+                require(st.pending.count(unmoved_t) == 1, "buft_fail pending marker must await ~llama_model_loader()");
+            } // model destroyed BEFORE ml
+            st.freed.insert(moved_t);
+        } // ~llama_model_loader() runs here: must unmark unmoved_t and never touch moved_t
+        require(st.pending.empty(), "mid-load unwind leaked pending marker");
+        require(st.uaf_hits == 0, "UAF detected in ~llama_model_loader()");
+        g_mock_compact = nullptr;
+    }
+}
 } // namespace
 
 int main() {
@@ -651,6 +894,7 @@ int main() {
         // per routed layer limit. The 256-expert variant must fall back.
         compare(run(false, false, false, false, -1, 64), run(true, false, false, true, -1, 64));
         test_full_resident_identity_and_shrink();
+        test_pending_compact_no_alloc_and_unwind();
         const int expert = ref.ids[TRUNK * 3 * K]; // first decode token, first routed layer
         const auto adapted = run(false, false, false, false, expert);
         require(max_abs_diff(adapted.logits, ref.logits) > 1e-6, "inactive LoRA");

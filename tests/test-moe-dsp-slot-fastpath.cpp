@@ -571,6 +571,7 @@ int main() {
     test_ggml_get_rows_i32_graph(128, 8, 8, false);
     test_q3k_compact_3d_inplace_repack_roundtrip(512, 64, 5);
     test_q3k_compact_3d_inplace_repack_roundtrip(256, 48, 5);
+    test_q3k_compact_3d_inplace_repack_roundtrip(768, 96, 5);
     test_q3k_compact_3d_inplace_repack_roundtrip(2048, 32, 3);
     std::printf("PASS: test-moe-dsp-slot-fastpath (all checks)\n");
     return 0;

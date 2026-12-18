@@ -1021,7 +1021,12 @@ static bool llama_moe_env_flag(const char * name, bool def) {
 
 struct llama_model::impl {
     impl() = default;
-    ~impl() = default;
+    ~impl() {
+        for (const auto & item : pending_compact_tensors) {
+            llama_unmark_pending_compact_tensor(item.first, item.second);
+        }
+        pending_compact_tensors.clear();
+    }
 
     uint64_t n_elements = 0;
 
@@ -1037,6 +1042,11 @@ struct llama_model::impl {
 
     // Members are destroyed in reverse order. Unlock before releasing the backing buffers.
     llama_mlocks mlock_bufs;
+
+    // Pending compact Q3_K markers transferred from `llama_model_loader` under
+    // `no_alloc` (e.g., `llama_params_fit`). Declared after `ctxs_bufs` and
+    // explicitly unmarked before `ctxs_bufs` frees tensor metadata.
+    std::vector<std::pair<ggml_backend_buffer_type_t, struct ggml_tensor *>> pending_compact_tensors;
 
     buft_list_t cpu_buft_list;
     std::map<ggml_backend_dev_t, buft_list_t> gpu_buft_list;
@@ -1082,6 +1092,12 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
 }
 
 llama_model::~llama_model() {
+    if (pimpl) {
+        for (const auto & item : pimpl->pending_compact_tensors) {
+            llama_unmark_pending_compact_tensor(item.first, item.second);
+        }
+        pimpl->pending_compact_tensors.clear();
+    }
     for (auto * lora : loras) {
         delete lora;
     }
@@ -1738,6 +1754,19 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             // indicate that this buffer contains weights
             // this is used by ggml_backend_sched to improve op scheduling: ops that use a weight are preferably scheduled to the backend that contains the weight
             ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        }
+
+        auto buft_pending = ml.take_pending_compact_tensors(buft);
+        if (ml.no_alloc) {
+            if (!buft_pending.empty()) {
+                pimpl->pending_compact_tensors.insert(
+                    pimpl->pending_compact_tensors.end(),
+                    buft_pending.begin(), buft_pending.end());
+            }
+        } else {
+            for (const auto & item : buft_pending) {
+                llama_unmark_pending_compact_tensor(item.first, item.second);
+            }
         }
 
         pimpl->ctxs_bufs.emplace_back(std::move(ctx_ptr), std::move(bufs));

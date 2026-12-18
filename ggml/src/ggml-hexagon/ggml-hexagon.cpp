@@ -5796,9 +5796,9 @@ static bool ggml_backend_hexagon_mark_moe_expert_compact(ggml_backend_buffer_typ
     if (is_resident) {
         // Resident single-file MoE Q3_K tensors rely on lazy runtime repack and
         // pipelined HMX MUL_MAT_ID admission (ne0 <= ROUTED_MAX_K, ne1 % 32 == 0).
-        constexpr int64_t kRoutedMaxK = INT32_MAX / (32 * 32 * 2);
-        if (opt_rt_repack == 0 || opt_mm_select < 1 || !opt_moe_hmx_pipeline ||
-                tensor->ne[0] > kRoutedMaxK || tensor->ne[1] % 32 != 0) {
+        if (opt_rt_repack == 0 || opt_mm_select < 1 ||
+                !ggml_hexagon_cfg_resolve_moe_hmx_pipeline(opt_moe_hmx_pipeline) ||
+                tensor->ne[0] > (int64_t) HTP_MM_HMX_ROUTED_MAX_K || tensor->ne[1] % 32 != 0) {
             return false;
         }
     }

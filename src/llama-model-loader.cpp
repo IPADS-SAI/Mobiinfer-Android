@@ -1401,21 +1401,52 @@ void llama_model_loader::virtualize_expert_tensor(        ggml_tensor * tensor,
         ggml_nbytes(tensor) / 1024.0 / 1024.0);
 }
 
-llama_model_loader::~llama_model_loader() {
+void llama_unmark_pending_compact_tensor(ggml_backend_buffer_type_t buft, ggml_tensor * tensor) {
+    if (!buft || !tensor) {
+        return;
+    }
     using unmark_fn = void (*)(ggml_backend_buffer_type_t, ggml_tensor *);
+    auto * dev = ggml_backend_buft_get_device(buft);
+    auto * reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    auto unmark = reg ? (unmark_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_unmark_moe_expert_compact") : nullptr;
+    if (unmark) {
+        unmark(buft, tensor);
+    }
+}
+
+llama_model_loader::~llama_model_loader() {
     for (const auto & item : pending_compact_tensors) {
         ggml_backend_buffer_type_t buft = item.first;
         ggml_tensor * tensor = item.second;
-        if (!buft || !tensor || tensor->buffer != nullptr) {
+        if (!buft || !tensor) {
             continue;
         }
-        auto * dev = ggml_backend_buft_get_device(buft);
-        auto * reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
-        auto unmark = reg ? (unmark_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_unmark_moe_expert_compact") : nullptr;
-        if (unmark) {
-            unmark(buft, tensor);
+        // Only touch `tensor` if this loader still owns the ggml_context for `buft`.
+        auto it = ctx_map.find(buft);
+        if (it == ctx_map.end() || !it->second) {
+            continue;
+        }
+        llama_unmark_pending_compact_tensor(buft, tensor);
+    }
+}
+
+std::vector<std::pair<ggml_backend_buffer_type_t, ggml_tensor *>>
+llama_model_loader::take_pending_compact_tensors(ggml_backend_buffer_type_t buft) {
+    std::vector<std::pair<ggml_backend_buffer_type_t, ggml_tensor *>> taken;
+    if (!buft || pending_compact_tensors.empty()) {
+        return taken;
+    }
+    std::vector<std::pair<ggml_backend_buffer_type_t, ggml_tensor *>> remaining;
+    remaining.reserve(pending_compact_tensors.size());
+    for (const auto & item : pending_compact_tensors) {
+        if (item.first == buft) {
+            taken.push_back(item);
+        } else {
+            remaining.push_back(item);
         }
     }
+    pending_compact_tensors.swap(remaining);
+    return taken;
 }
 
 bool llama_model_loader::try_mark_resident_expert_compact(struct ggml_tensor * tensor) {

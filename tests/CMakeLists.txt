@@ -509,6 +509,7 @@ foreach(test IN ITEMS test-moe-fixture-a test-moe-fixture-b)
         ${PROJECT_SOURCE_DIR}/src
         ${PROJECT_SOURCE_DIR}/include
         ${PROJECT_SOURCE_DIR}/ggml/include
+        ${PROJECT_SOURCE_DIR}/ggml/src
         ${PROJECT_SOURCE_DIR}/vendor)
     target_link_libraries(${test} PRIVATE llama ggml)
     target_compile_features(${test} PRIVATE cxx_std_17)

@@ -1158,6 +1158,9 @@ void llama_moe_slot_runtime::impl::publish_prewarm_placed(int cur_layer) {
 /// 公开入口（`llama_moe_prewarm_experts`）：把静态表读进各层 decode 窗口并登记映射。
 /// 在 prefill 之前、空闲期调用（App：mmproj 卸载后）。调用期间不得有 decode 在飞。
 void llama_moe_slot_runtime::impl::prewarm_experts() {
+    if (full_resident_identity_active.load(std::memory_order_acquire)) {
+        return;
+    }
     // Prefill will overwrite the overlapped storage. Static warming, if
     // requested, is deferred until window entry after prefill has completed.
     if (model.moe_phase_reuse()) return;

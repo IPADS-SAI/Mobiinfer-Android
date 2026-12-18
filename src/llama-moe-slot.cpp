@@ -3125,7 +3125,8 @@ void llama_moe_slot_runtime::impl::invalidate_all_dsp_fastpath() {
 bool llama_moe_slot_runtime::impl::can_full_resident_identity() const {
     if (!env.dsp_slot_fastpath || decode_window <= 0 || n_expert <= 0 ||
         shared_decode_cache || direct_buft || matmul_split > 0 ||
-        chunk_paging || env.verify_slot || first_moe_layer < 0) {
+        chunk_paging || env.verify_slot || first_moe_layer < 0 ||
+        has_k8_split() || env.k8_view) {
         return false;
     }
     int n_enabled = 0;
@@ -3135,8 +3136,12 @@ bool llama_moe_slot_runtime::impl::can_full_resident_identity() const {
             continue;
         }
         ++n_enabled;
-        if (st.slab_released || st.k8_missing != 0 || st.window_width < n_expert ||
-            st.dec_bindings.empty()) {
+        if (st.slab_released || st.k8_missing != 0 || st.window_start != 0 ||
+            st.window_width < n_expert || st.dec_bindings.empty() ||
+            st.dec_bindings.size() != st.bindings.size() ||
+            st.slot_to_expert.size() < (size_t) n_expert ||
+            st.slot_age.size() < (size_t) n_expert ||
+            st.expert_to_slot.size() < (size_t) n_expert) {
             return false;
         }
         if (st.tiled.index && !st.tiled.index->materialized.empty()) {
