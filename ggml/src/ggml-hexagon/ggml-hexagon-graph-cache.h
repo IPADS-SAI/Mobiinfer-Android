@@ -30,7 +30,7 @@
 // solving on every step.
 //
 // This cache holds up to N (uid -> T) entries with LRU eviction AND a bounded
-// total node budget (`max_total_nodes`, default 32768 nodes ~21.5 MiB inline
+// total node budget (`max_total_nodes`, default 65536 nodes ~43 MiB inline
 // ceiling for `htp_opnode`). It is header-only and dependency-free so it can be
 // unit-tested on the host without the Hexagon SDK (see
 // ggml/src/ggml-hexagon/tests/test-graph-cache.cpp). T must provide `.size()`

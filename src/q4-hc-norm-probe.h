@@ -1,6 +1,7 @@
 #pragma once
 #include "ggml-backend.h"
 #include "llama-impl.h"
+#include "llama-model-config.h"
 #include <cstdint>
 #include <chrono>
 #include <cstdio>
@@ -52,8 +53,7 @@ inline bool callback(ggml_tensor * t,bool ask,void *) {
         std::chrono::system_clock::now().time_since_epoch()).count();
     float eps;std::memcpy(&eps,rms->op_params,sizeof(eps));
     const uint64_t input_hash=blob(x,"x.bin"),gamma_hash=blob(w,"gamma.bin"),output_hash=blob(t,"dst.bin");
-    const char * env=std::getenv("LLAMA_Q4_HC_GROUP_NORM");
-    int mode=env && std::strcmp(env,"1")==0 ? 1 : env && std::strcmp(env,"2")==0 ? 2 : 0;
+    const int mode = llama_model_config::from_env().q4_hc_group_norm;
     char path[1024];path_for(path,sizeof(path),"meta.json");FILE * f=std::fopen(path,"w");
     if(!f)throw std::runtime_error("HC norm metadata open failed");
     int n=std::fprintf(f,"{\"version\":2,\"complete\":true,\"mode\":%d,\"D\":2048,\"hc\":4,\"T\":4,\"epsilon\":%.9g,\"input_bytes\":131072,\"gamma_bytes\":32768,\"output_bytes\":131072,\"dst\":\"%s\",\"captured_ms\":%lld,\"input_hash\":\"%016llx\",\"gamma_hash\":\"%016llx\",\"output_hash\":\"%016llx\"}\n",

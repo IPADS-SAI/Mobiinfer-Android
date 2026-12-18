@@ -369,7 +369,6 @@ void chunk_pager::note_rebalance_free(int32_t donor_layer, int64_t age) {
     rebalance_pending_active_ = true;
     rebalance_pending_donor_  = donor_layer;
     rebalance_pending_group_  = layer_group(donor_layer);
-    ++stats_.rebalance_frees;
 }
 
 double chunk_pager::layer_miss_ema(int32_t layer) const {

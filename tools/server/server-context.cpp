@@ -45,16 +45,6 @@
 
 using json = nlohmann::ordered_json;
 
-// P3 A2: app-registered MoE pressure callback, consumed on the decode-owner
-// thread at the top of update_slots().
-using llama_server_moe_pressure_owner_cb_t = void (*)(llama_context * ctx);
-
-static std::atomic<llama_server_moe_pressure_owner_cb_t> g_moe_pressure_owner_cb{nullptr};
-
-extern "C" void llama_server_set_moe_pressure_owner_cb(llama_server_moe_pressure_owner_cb_t cb) {
-    g_moe_pressure_owner_cb.store(cb, std::memory_order_release);
-}
-
 constexpr int HTTP_POLLING_SECONDS = 1;
 
 // state diagram: https://github.com/ggml-org/llama.cpp/pull/9283
@@ -740,17 +730,8 @@ private:
 
     llama_context * ctx_tgt = nullptr;
 
-    // Opt-in auto window policy (runs only at update_slots() boundaries).
-    bool    auto_window_enabled = false;
-    int32_t auto_low_mb         = 2000;
-    int32_t auto_high_mb        = 3500;
-    int32_t auto_need_mb        = 5400;
-    int32_t auto_cooldown_ms    = 5000;
-    int32_t auto_check_ms       = 500;
-    int32_t auto_target_width   = 0;
-    int64_t auto_next_shrink_ms = 0;
-    int64_t auto_next_grow_ms   = 0;
-    int64_t auto_last_check_ms  = 0;
+    // Per-instance decode-owner MoE pressure callback invoked at the top of update_slots().
+    std::atomic<server_context::moe_pressure_owner_cb_t> moe_pressure_owner_cb{nullptr};
 
     llama_batch batch {};
 
@@ -1162,73 +1143,6 @@ private:
         }
     }
 
-    static int64_t steady_ms() {
-        return std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count();
-    }
-
-    static int32_t read_memavailable_mb() {
-        std::ifstream f("/proc/meminfo");
-        if (!f) return -1;
-        std::string key;
-        long kb = 0;
-        while (f >> key >> kb) {
-            if (key == "MemAvailable:") return (int32_t) (kb / 1024);
-            std::string rest;
-            std::getline(f, rest);
-        }
-        return -1;
-    }
-
-    void init_auto_window() {
-        auto_window_enabled = runtime_cfg.moe_auto_window;
-        if (!auto_window_enabled) return;
-        if (!runtime_cfg.moe_dynamic_window) {
-            auto_window_enabled = false;
-            SRV_WRN("%s", "auto-window: disabled because LLAMA_MOE_DYNAMIC_WINDOW is off\n");
-            return;
-        }
-        auto_low_mb       = runtime_cfg.moe_auto_low_mb;
-        auto_high_mb      = runtime_cfg.moe_auto_high_mb;
-        auto_need_mb      = runtime_cfg.moe_auto_need_mb;
-        auto_cooldown_ms  = runtime_cfg.moe_auto_cooldown_ms;
-        auto_check_ms     = runtime_cfg.moe_auto_check_ms;
-        auto_target_width = llama_moe_window_width(ctx_tgt);
-        if (auto_target_width <= 0) {
-            auto_target_width = runtime_cfg.moe_auto_target;
-        }
-        SRV_INF("auto-window: enabled low=%d high=%d need=%d cooldown=%dms target=%d\n",
-                auto_low_mb, auto_high_mb, auto_need_mb, auto_cooldown_ms, auto_target_width);
-    }
-
-    void maybe_auto_resize_window() {
-        if (!auto_window_enabled || !ctx_tgt) return;
-        const int64_t now = steady_ms();
-        if (now - auto_last_check_ms < auto_check_ms) return;
-        auto_last_check_ms = now;
-
-        const int32_t avail = read_memavailable_mb();
-        if (avail < 0) return;
-        const int32_t width = llama_moe_window_width(ctx_tgt);
-
-        if (width > 0 && avail < auto_low_mb && now >= auto_next_shrink_ms) {
-            const int rc = llama_moe_resize_window(ctx_tgt, 0);
-            SRV_INF("auto-window: shrink W%d -> W0 (MemAvailable=%d MiB, rc=%d)\n",
-                    width, avail, rc);
-            auto_next_shrink_ms = now + auto_cooldown_ms;
-            auto_next_grow_ms   = now + auto_cooldown_ms;
-            return;
-        }
-        if (width == 0 && auto_target_width > 0 &&
-                avail - auto_need_mb >= auto_high_mb && now >= auto_next_grow_ms) {
-            const int rc = llama_moe_resize_window(ctx_tgt, auto_target_width);
-            SRV_INF("auto-window: grow W0 -> W%d (MemAvailable=%d MiB, rc=%d)\n",
-                    auto_target_width, avail, rc);
-            auto_next_grow_ms   = now + auto_cooldown_ms;
-            auto_next_shrink_ms = now + auto_cooldown_ms;
-        }
-    }
-
     void destroy() {
         spec.reset();
         ctx_dft.reset();
@@ -1551,8 +1465,6 @@ private:
         vocab = llama_model_get_vocab(model_tgt);
 
         n_ctx = llama_n_ctx(ctx_tgt);
-
-        init_auto_window();
 
         add_bos_token = llama_vocab_get_add_bos(vocab);
 
@@ -3386,14 +3298,13 @@ private:
     }
 
     void update_slots() {
-        const auto pressure_cb = g_moe_pressure_owner_cb.load(std::memory_order_acquire);
+        const auto pressure_cb = moe_pressure_owner_cb.load(std::memory_order_acquire);
         if (pressure_cb && ctx_tgt) {
             pressure_cb(ctx_tgt);
         }
         if (ctx_tgt && llama_moe_progressive_boot_pending(ctx_tgt)) {
             llama_moe_progressive_boot_step(ctx_tgt, /*max_chunks=*/0, /*max_ms=*/25);
         }
-        maybe_auto_resize_window();
 
         // check if all slots are idle
         if (are_all_slots_idle()) {
@@ -5444,6 +5355,10 @@ struct server_res_generator : server_http_res {
 
 void server_context::on_sleeping_changed(std::function<void(bool)> callback) {
     impl->queue_tasks.on_sleeping_state(std::move(callback));
+}
+
+void server_context::set_moe_pressure_owner_cb(moe_pressure_owner_cb_t cb) {
+    impl->moe_pressure_owner_cb.store(cb, std::memory_order_release);
 }
 
 void server_context::configure_kv_snapshot_store(

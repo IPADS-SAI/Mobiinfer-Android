@@ -161,7 +161,7 @@ void test_valid_overrides_and_clamping() {
     CHECK(cfg.q4_rs_replacement_step);
     CHECK(cfg.draft_max_ctx == 65536u);
     CHECK(cfg.media_embd_batch);
-    CHECK(cfg.moe_prefill_warm_rows == 256);   // clamped to 256
+    CHECK(cfg.moe_prefill_warm_rows == 512);   // within [0, 1024]
     CHECK(cfg.decode_checkpoint_step == 8);    // clamped up from 4 -> 8
     CHECK(std::fabs(cfg.moe_shrunk_draft_pmin - 0.75f) < 1e-6f);
     CHECK(cfg.moe_shrunk_draft_nmax == 3);
@@ -202,7 +202,7 @@ void test_valid_overrides_and_clamping() {
     CHECK(s1.find("profile_target=1") != std::string::npos);
     CHECK(s1.find("draft_max_ctx=65536") != std::string::npos);
     CHECK(s1.find("media_embd_batch=1") != std::string::npos);
-    CHECK(s1.find("moe_prefill_warm_rows=256") != std::string::npos);
+    CHECK(s1.find("moe_prefill_warm_rows=512") != std::string::npos);
     CHECK(s1.find("decode_checkpoint_step=8") != std::string::npos);
     CHECK(s1.find("dflash_swa_skip=0") != std::string::npos);
     CHECK(s1.find("moe_auto_window=1") != std::string::npos);

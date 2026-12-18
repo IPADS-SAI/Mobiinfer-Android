@@ -2587,17 +2587,18 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             const bool have_io_telem = io_adapt_cfg.enabled &&
                     llama_moe_get_io_telemetry(params.ctx_tgt, &io_snap);
             const bool use_io_adapt = have_io_telem && n_seq == 1;
-            // When the principled MoE I/O-aware controller owns n_max (single-seq), bypass legacy
-            // adapt_state's hardcoded eff_window_slots <= 64 -> 2 clamp so they don't conflict.
-            // Multi-sequence batches retain legacy adapt_state low-window guards.
-            auto plan = adapt_state[seq_id].plan_step(
-                    adapt_cfg, dp.n_max, dp.p_min,
-                    use_io_adapt ? -1 : dp.eff_window_slots,
-                    use_io_adapt ? false : dp.window_pressure_shrunk);
+            // When the principled MoE I/O-aware controller owns n_max (single-seq), it is the
+            // sole authoritative owner of plan.n_max and receives the caller's unshrunk cap
+            // directly, while preserving adapt_cfg's p_min/p_min_ext confidence policy.
+            // Multi-sequence batches and non-MoE models retain legacy adapt_state length control.
+            common_speculative_step_plan plan{};
             if (use_io_adapt) {
-                const int32_t caller_cap = plan.n_max;
-                plan.n_max = io_adapt_state[seq_id].plan_k(
-                        io_adapt_cfg, caller_cap, io_snap.window_width, io_snap.window_max_rows);
+                int32_t caller_cap = 0;
+                plan = common_speculative_plan_step_io_adaptive(
+                        adapt_cfg, io_adapt_cfg, io_adapt_state[seq_id],
+                        dp.n_max, dp.p_min,
+                        io_snap.window_width, io_snap.window_max_rows,
+                        &caller_cap);
                 io_step_start_us[seq_id]   = ggml_time_us();
                 io_step_snap[seq_id]       = io_snap;
                 io_step_caller_cap[seq_id] = caller_cap;
@@ -2609,6 +2610,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     continue;
                 }
             } else {
+                plan = adapt_state[seq_id].plan_step(
+                        adapt_cfg, dp.n_max, dp.p_min,
+                        dp.eff_window_slots, dp.window_pressure_shrunk);
                 io_step_active[seq_id] = 0;
             }
             // For multi-sequence batches, keep the draft block size uniform across sequences so
@@ -3195,11 +3199,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
         if (ngram_last_step[seq_id]) {
             ngram_state[seq_id].on_verified((int32_t) n_verified);
+        } else if (io_step_active[seq_id]) {
+            io_last_verified[seq_id] = (int32_t) n_verified;
         } else {
             adapt_state[seq_id].on_verified((int32_t) n_verified);
-            if (io_step_active[seq_id]) {
-                io_last_verified[seq_id] = (int32_t) n_verified;
-            }
         }
         if (!a4_armed) {
             return;
@@ -3250,30 +3253,29 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             if (ngram_last_step[seq_id]) {
                 ngram_state[seq_id].on_accept(ngram_cfg, (int32_t) n_accepted);
                 ngram_last_step[seq_id] = 0;
+            } else if (io_adapt_cfg.enabled && io_step_active[seq_id]) {
+                llama_moe_io_telemetry io_after{};
+                if (llama_moe_get_io_telemetry(params.ctx_tgt, &io_after)) {
+                    const int64_t now_us = ggml_time_us();
+                    common_speculative_io_adaptive_observation obs{};
+                    obs.k_verified      = io_last_verified[seq_id];
+                    obs.n_accepted      = (int32_t) n_accepted;
+                    obs.step_ms         = (now_us > io_step_start_us[seq_id])
+                            ? (float) (now_us - io_step_start_us[seq_id]) / 1000.0f
+                            : 0.0f;
+                    obs.d_unique        = std::max<int64_t>(0, io_after.total_unique - io_step_snap[seq_id].total_unique);
+                    obs.d_miss          = std::max<int64_t>(0, io_after.total_miss   - io_step_snap[seq_id].total_miss);
+                    obs.d_io_ms         = (io_after.total_wait_ns > io_step_snap[seq_id].total_wait_ns)
+                            ? (float) (io_after.total_wait_ns - io_step_snap[seq_id].total_wait_ns) / 1e6f
+                            : 0.0f;
+                    obs.window_width    = io_after.window_width;
+                    obs.window_max_rows = io_after.window_max_rows;
+                    io_adapt_state[seq_id].observe(io_adapt_cfg, obs, io_step_caller_cap[seq_id]);
+                }
+                io_step_active[seq_id]   = 0;
+                io_last_verified[seq_id] = 0;
             } else {
                 adapt_state[seq_id].on_accept(adapt_cfg, 0, (int32_t) n_accepted);
-                if (io_adapt_cfg.enabled && io_step_active[seq_id]) {
-                    llama_moe_io_telemetry io_after{};
-                    if (llama_moe_get_io_telemetry(params.ctx_tgt, &io_after)) {
-                        const int64_t now_us = ggml_time_us();
-                        common_speculative_io_adaptive_observation obs{};
-                        obs.k_verified      = io_last_verified[seq_id];
-                        obs.n_accepted      = (int32_t) n_accepted;
-                        obs.step_ms         = (now_us > io_step_start_us[seq_id])
-                                ? (float) (now_us - io_step_start_us[seq_id]) / 1000.0f
-                                : 0.0f;
-                        obs.d_unique        = std::max<int64_t>(0, io_after.total_unique - io_step_snap[seq_id].total_unique);
-                        obs.d_miss          = std::max<int64_t>(0, io_after.total_miss   - io_step_snap[seq_id].total_miss);
-                        obs.d_io_ms         = (io_after.total_wait_ns > io_step_snap[seq_id].total_wait_ns)
-                                ? (float) (io_after.total_wait_ns - io_step_snap[seq_id].total_wait_ns) / 1e6f
-                                : 0.0f;
-                        obs.window_width    = io_after.window_width;
-                        obs.window_max_rows = io_after.window_max_rows;
-                        io_adapt_state[seq_id].observe(io_adapt_cfg, obs, io_step_caller_cap[seq_id]);
-                    }
-                    io_step_active[seq_id]   = 0;
-                    io_last_verified[seq_id] = 0;
-                }
             }
         }
         if (!a4_armed) {

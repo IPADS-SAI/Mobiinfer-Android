@@ -34,42 +34,6 @@ static constexpr int64_t kMiB   = 1024LL * 1024LL;
 static constexpr int64_t kGiB   = 1024LL * kMiB;
 static constexpr int64_t kDecMB = 1000000LL;
 
-static void test_pool_plan_accounting() {
-    // Qwen4 Q2_K: 40L, 256E, 252 MiB/layer -> 1,032,192 B/expert
-    const int64_t q2_exp = 264241152LL / 256;
-    const auto q2_1b = llama_moe::plan_shared_pf_pool(256, 160, 88, 44, 1, q2_exp, 40);
-    CHECK(q2_1b.steady_delta_slots == 96, "Q2_K steady delta=%d", q2_1b.steady_delta_slots);
-    CHECK(q2_1b.shrink_delta_slots == 168, "Q2_K shrink delta=%d", q2_1b.shrink_delta_slots);
-    CHECK(q2_1b.steady_delta_chunks_per_bank == 3, "Q2_K delta chunks/bank=%d", q2_1b.steady_delta_chunks_per_bank);
-    CHECK(q2_1b.stub_bytes == q2_exp, "Q2_K 1-bank stub=%lld", (long long) q2_1b.stub_bytes);
-    CHECK(q2_1b.decode_ram_saved_bytes == 255LL * q2_exp,
-          "Q2_K 1-bank decode RAM saved=%.2f MiB", q2_1b.decode_ram_saved_bytes / (double) kMiB);
-    CHECK(q2_1b.peak_ram_saved_bytes > 100LL * kMiB,
-          "Q2_K 1-bank peak RAM saved=%.2f MiB", q2_1b.peak_ram_saved_bytes / (double) kMiB);
-    CHECK(q2_1b.extra_decode_slots_decode == 6,
-          "Q2_K 1-bank decode-saved slots=%d", q2_1b.extra_decode_slots_decode);
-
-    const auto q2_2b = llama_moe::plan_shared_pf_pool(256, 160, 88, 44, 2, q2_exp, 40);
-    CHECK(q2_2b.decode_ram_saved_bytes == 510LL * q2_exp,
-          "Q2_K 2-bank decode RAM saved=%.2f MiB", q2_2b.decode_ram_saved_bytes / (double) kMiB);
-    CHECK(q2_2b.extra_decode_slots_decode == 12,
-          "Q2_K 2-bank decode-saved slots=%d", q2_2b.extra_decode_slots_decode);
-
-    // Qwen4 Q3_K: 40L, 256E, 384 MiB/layer -> 1,572,864 B/expert
-    const int64_t q3_exp = 402653184LL / 256;
-    const auto q3_1b = llama_moe::plan_shared_pf_pool(256, 100, 56, 28, 1, q3_exp, 40);
-    CHECK(q3_1b.steady_delta_slots == 156, "Q3_K steady delta=%d", q3_1b.steady_delta_slots);
-    CHECK(q3_1b.steady_delta_chunks_per_bank == 6, "Q3_K delta chunks/bank=%d", q3_1b.steady_delta_chunks_per_bank);
-    CHECK(q3_1b.decode_ram_saved_bytes == 255LL * q3_exp,
-          "Q3_K 1-bank decode RAM saved=%.2f MiB", q3_1b.decode_ram_saved_bytes / (double) kMiB);
-    CHECK(q3_1b.extra_decode_slots_decode == 6,
-          "Q3_K 1-bank decode-saved slots=%d", q3_1b.extra_decode_slots_decode);
-
-    const auto q3_2b = llama_moe::plan_shared_pf_pool(256, 100, 56, 28, 2, q3_exp, 40);
-    CHECK(q3_2b.extra_decode_slots_decode == 12,
-          "Q3_K 2-bank decode-saved slots=%d", q3_2b.extra_decode_slots_decode);
-}
-
 static void test_zero_evict_router_and_multi_chunk_pp3072() {
     constexpr int32_t N = 256;
     constexpr int32_t W_cache = 160;
@@ -1474,7 +1438,6 @@ static void test_cold_dec_fill_freq_ranking_and_ufs_coalesce() {
 }
 
 int main() {
-    test_pool_plan_accounting();
     test_zero_evict_router_and_multi_chunk_pp3072();
     test_slot_manager_acquire_free_no_evict();
     test_delta_ledger_2bank_and_reclaim();

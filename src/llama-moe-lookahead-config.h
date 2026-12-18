@@ -1,16 +1,13 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
 #include <string>
-
-#if defined(__ANDROID__)
-#include <sys/system_properties.h>
-#endif
 
 namespace llama_moe {
 
@@ -37,18 +34,20 @@ inline const char * default_env_lookup(const char * name) {
     return (name && *name) ? std::getenv(name) : nullptr;
 }
 
+using prop_lookup_raw_fn = std::string (*)(const char *);
+
+inline std::atomic<prop_lookup_raw_fn> & default_prop_lookup_slot() {
+    static std::atomic<prop_lookup_raw_fn> slot{nullptr};
+    return slot;
+}
+
+inline void register_default_prop_lookup(prop_lookup_raw_fn fn) {
+    default_prop_lookup_slot().store(fn, std::memory_order_release);
+}
+
 inline std::string default_prop_lookup(const char * android_prop) {
-#if defined(__ANDROID__)
-    if (android_prop && *android_prop) {
-        char buf[PROP_VALUE_MAX] = {};
-        if (__system_property_get(android_prop, buf) > 0 && buf[0] != '\0') {
-            return std::string(buf);
-        }
-    }
-#else
-    (void) android_prop;
-#endif
-    return std::string();
+    const auto fn = default_prop_lookup_slot().load(std::memory_order_acquire);
+    return (fn && android_prop && *android_prop) ? fn(android_prop) : std::string();
 }
 
 template <typename EnvLookup, typename PropLookup>
@@ -84,19 +83,10 @@ inline float parse_env_float_with_lookup(
 
 inline bool parse_env_bool_default(const char * name, const char * android_prop, bool default_val) {
     return parse_env_bool_with_lookup(
-        name, android_prop, default_val, default_env_lookup, default_prop_lookup);
-}
-
-inline float parse_env_float_clamped(const char * name, float default_val, float lo, float hi) {
-    return parse_env_float_with_lookup(name, default_val, lo, hi, default_env_lookup);
+        name, android_prop, default_val, &default_env_lookup, &default_prop_lookup);
 }
 
 } // namespace detail
-
-inline bool lookahead_momentum_env_enabled() {
-    return detail::parse_env_bool_default(
-        "LLAMA_MOE_LOOKAHEAD_MOMENTUM", "debug.mobiinfer.lookahead_momentum", true);
-}
 
 inline bool l0_lut_prefetch_env_enabled() {
     return detail::parse_env_bool_default(

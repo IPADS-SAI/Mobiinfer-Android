@@ -104,6 +104,10 @@ public:
     // Removes all leftover `*.tmp*` staging files (safe at startup when idle).
     void sweep_temp_files();
 
+    // Removes all snapshot, draft sidecar, metadata, and temporary files in `root_dir_`.
+    // Returns the number of files deleted.
+    size_t clear_all();
+
     // Returns current valid entry count and byte total.
     KvSnapStats stats() const;
 

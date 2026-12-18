@@ -1,54 +1,27 @@
 #pragma once
 
+#include "src/llama-moe-profile.h"
+
 #include <nlohmann/json.hpp>
 
-#include <cstddef>
-#include <cstdint>
 #include <limits>
-#include <optional>
 #include <string>
 #include <utility>
 
 namespace mobiinfer {
 
-struct MoeProfileSettings {
-    std::optional<int> prefetch;
-    std::optional<int> lookahead_horizon;
-    std::optional<int> cache_slots;
-    std::optional<int> io_threads;
-    std::optional<int> draft_n_max;
-    std::optional<bool> spec_io_adaptive;
-};
-
-struct MoeProfileResult {
-    bool matched = false;
-    std::string profile_id;
-    std::string reason;
-    MoeProfileSettings settings;
-};
+// Reuse canonical MoE profile schema types and validators from src/llama-moe-profile.h
+// instead of maintaining a duplicate parser/settings implementation.
+using MoeProfileSettings = llama_moe::moe_profile_settings;
+using MoeProfileResult   = llama_moe::moe_profile_result;
 
 namespace moe_profile_detail {
 
-constexpr const char * kStringMatchKeys[] = {
-    "device", "soc", "backend", "model_id",
-    "quant", "package_revision", "runtime_compat", "mode",
-};
-constexpr const char * kIntMatchKeys[] = {
-    "ram_tier_gib", "htp_sessions", "context_size", "budget_mb",
-};
-constexpr std::size_t kMatchFieldCount =
-    sizeof(kStringMatchKeys) / sizeof(kStringMatchKeys[0]) +
-    sizeof(kIntMatchKeys) / sizeof(kIntMatchKeys[0]);
-
-inline bool integer_in(const nlohmann::json & value, int64_t lo, int64_t hi) {
-    if (!value.is_number_integer()) return false;
-    if (value.is_number_unsigned() && value.get<uint64_t>() > uint64_t(hi)) return false;
-    const auto v = value.get<int64_t>();
-    return lo <= v && v <= hi;
-}
-
-// Validate before comparing: JSON equality alone would allow e.g. 1.0 == 1.
+// Validate target structure before comparing so JSON numeric coercion (e.g. 1.0 == 1)
+// or unexpected fields cannot pass silently. Keeps relaxed non-empty package_revision
+// matching compatible with existing Android envelope tests alongside canonical SHA-256 IDs.
 inline const char * invalid_target(const nlohmann::json & target) {
+    using namespace llama_moe::moe_profile_detail;
     if (!target.is_object()) return "target";
     for (const char * key : kStringMatchKeys) {
         const auto it = target.find(key);
@@ -65,33 +38,11 @@ inline const char * invalid_target(const nlohmann::json & target) {
     return nullptr;
 }
 
-inline bool read_settings(const nlohmann::json & object, MoeProfileSettings & out) {
-    if (!object.is_object() || object.empty()) return false;
-    size_t seen = 0;
-    const auto read = [&](const char * key, int lo, int hi, std::optional<int> & dst) {
-        const auto it = object.find(key);
-        if (it == object.end()) return true;
-        if (!integer_in(*it, lo, hi)) return false;
-        dst = it->get<int>();
-        ++seen;
-        return true;
-    };
-    if (const auto it = object.find("spec_io_adaptive"); it != object.end()) {
-        if (!it->is_boolean()) return false;
-        out.spec_io_adaptive = it->get<bool>();
-        ++seen;
-    }
-    return read("prefetch", 0, 16, out.prefetch) &&
-           read("lookahead_horizon", 1, 4, out.lookahead_horizon) &&
-           read("cache_slots", 8, 256, out.cache_slots) &&
-           read("io_threads", 1, 32, out.io_threads) &&
-           read("draft_n_max", 1, 15, out.draft_n_max) && seen == object.size();
-}
-
 } // namespace moe_profile_detail
 
 inline MoeProfileResult parse_moe_profile(const nlohmann::json & document, const nlohmann::json & actual) {
-    using namespace moe_profile_detail;
+    using llama_moe::moe_profile_detail::integer_in;
+    using llama_moe::moe_profile_detail::read_settings;
     std::string id;
     const auto reject = [&](const std::string & reason) { return MoeProfileResult{false, id, reason, {}}; };
     if (!document.is_object()) return reject("invalid moe_profile document");
@@ -99,14 +50,16 @@ inline MoeProfileResult parse_moe_profile(const nlohmann::json & document, const
     if (it == document.end() || !it->is_object() || it->size() != 4 ||
         !it->contains("version") || !it->contains("profile_id") ||
         !it->contains("match") || !it->contains("settings")) return reject("invalid moe_profile fields");
-    if (!integer_in(it->at("version"), 1, 1)) return reject("unsupported moe_profile version");
+    if (!integer_in(it->at("version"), llama_moe::kMoeProfileVersion, llama_moe::kMoeProfileVersion)) {
+        return reject("unsupported moe_profile version");
+    }
     if (!it->at("profile_id").is_string()) return reject("invalid profile_id");
     id = it->at("profile_id").get<std::string>();
     if (id.empty()) return reject("empty profile_id");
 
     const auto & expected = it->at("match");
-    if (auto key = invalid_target(expected)) return reject(std::string("invalid match: ") + key);
-    if (auto key = invalid_target(actual)) return reject(std::string("invalid actual target: ") + key);
+    if (auto key = moe_profile_detail::invalid_target(expected)) return reject(std::string("invalid match: ") + key);
+    if (auto key = moe_profile_detail::invalid_target(actual)) return reject(std::string("invalid actual target: ") + key);
     for (const auto & item : expected.items()) {
         if (item.value() != actual.at(item.key())) return reject("match mismatch: " + item.key());
     }

@@ -598,9 +598,6 @@ void llama_moe_slot_runtime::impl::chunk_paging_init_config() {
         reject_chunk_paging("LLAMA_MOE_GLOBAL_POOL=1 requires LLAMA_MOE_CHUNK_POOL_CHUNKS>0");
     }
     chunk_paging_pool_debug = env.chunk_pool_debug;
-    chunk_paging_release_compact_plan = env.chunk_pool_release_compact_plan;
-    chunk_paging_release_compact_budget = env.chunk_pool_release_compact_budget;
-    chunk_paging_release_compact_hot_age = env.chunk_pool_release_compact_hot_age;
     chunk_paging_pool_trim = env.chunk_pool_trim ||
             (default_global && chunk_pool_share_slots && !env.chunk_pool_trim_present);
     chunk_paging_pool_unmap_only = env.chunk_pool_unmap_only;
@@ -616,7 +613,6 @@ void llama_moe_slot_runtime::impl::chunk_paging_init_config() {
     {
         chunk_paging_shrink_low_explicit = !env.chunk_shrink_low_mb_raw.empty();
         chunk_paging_grow_high_explicit  = !env.chunk_grow_high_mb_raw.empty();
-        chunk_paging_watermarks_explicit = chunk_paging_shrink_low_explicit || chunk_paging_grow_high_explicit;
         chunk_paging_prealloc = env.chunk_prealloc;
         chunk_paging_progressive_boot = env.chunk_progressive_boot;
         chunk_paging_boot_window = env.chunk_boot_window();
@@ -1191,18 +1187,6 @@ void llama_moe_slot_runtime::impl::init_chunk_pool(int64_t pressure_reserve_kib)
     chunk_pool_ledger.free.reserve((size_t) total_target);
     global_pressure = chunk_pool_share_slots && chunk_paging_pool_trim &&
                       (env.global_pressure_present ? env.global_pressure : default_global);
-    if (env.test_reclaim_mode_present) {
-        reclaim_experiment = env.test_reclaim_mode;
-        if (!chunk_pool_share_slots || (reclaim_experiment != "mixed-drop" &&
-            reclaim_experiment != "mixed-keep" && reclaim_experiment != "temperature-drop"))
-            throw std::runtime_error("invalid reclaim experiment configuration");
-        FILE * f = !env.test_classes_path.empty() ? fopen(env.test_classes_path.c_str(), "rb") : nullptr;
-        reclaim_classes.resize(layers.size() * (size_t)n_expert);
-        if (!f) throw std::runtime_error("missing expert temperature classes");
-        const bool ok = fread(reclaim_classes.data(), 1, reclaim_classes.size(), f) == reclaim_classes.size() && fgetc(f) == EOF;
-        fclose(f);
-        if (!ok) throw std::runtime_error("incorrect expert class file size");
-    }
     if (chunk_pool_share_slots) {
         for (int32_t il : chunk_paging_layers) {
             auto & st = layers[(size_t) il];
@@ -1218,7 +1202,6 @@ void llama_moe_slot_runtime::impl::init_chunk_pool(int64_t pressure_reserve_kib)
                 if (entry == entries.end()) throw std::runtime_error("chunk-pool: missing packed family");
                 st.shared_pack_order[i] = (size_t) (entry - entries.begin());
             }
-            if (reclaim_experiment == "temperature-drop") st.placement_classes = &reclaim_classes[(size_t)il*n_expert];
             // Preserve the worst simultaneous decode union (plus pending
             // prefetch capacity when live_union is inactive) while lending holes from any base group.
             const int64_t floor = llama_moe::chunk_required_base_slots(
@@ -2483,28 +2466,6 @@ size_t llama_moe_slot_runtime::impl::k8_release_pool_chunk(size_t il, int32_t ch
         if (e == kSlotPending || (e >= 0 && st.pinned_experts[(size_t) e])) {
             return 0;
         }
-    }
-    if (chunk_paging_release_compact_plan) {
-        std::vector<uint8_t> hot((size_t) n_expert, 0);
-        for (int32_t s = chunk * per; s < hi; ++s) {
-            const int32_t e = st.slot_to_expert[(size_t) s];
-            if (e >= 0 && e < n_expert) {
-                hot[(size_t) e] = (chunk_paging_age - st.slot_age[(size_t) s]
-                                   <= chunk_paging_release_compact_hot_age) ? 1 : 0;
-            }
-        }
-        const auto moves = llama_moe::plan_release_moves(
-                st.slot_to_expert.data(), hot.data(), st.slot_age.data(),
-                (int32_t) st.slot_to_expert.size(), chunk * per, per,
-                chunk_paging_release_compact_budget);
-        int hot_n = 0;
-        for (int32_t s = chunk * per; s < hi; ++s) {
-            const int32_t e = st.slot_to_expert[(size_t) s];
-            if (e >= 0 && e < n_expert && hot[(size_t) e]) ++hot_n;
-        }
-        moe_log("chunk-pool: RELEASE-COMPACT-PLAN layer=%zu chunk=%d hot=%d moves=%d budget=%d",
-                il, (int) chunk, hot_n, (int) moves.size(),
-                chunk_paging_release_compact_budget);
     }
     if (!k8_change_peers(arena, (size_t) chunk, {})) {
         return 0;

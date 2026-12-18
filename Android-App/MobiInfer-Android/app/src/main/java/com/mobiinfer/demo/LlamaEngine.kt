@@ -1833,16 +1833,33 @@ class LlamaEngine private constructor(
             }
         }
         val dir = File(context.filesDir, "kv_snapshots")
-        if (!dir.exists()) return true
+        val sysDir = File(context.cacheDir, "kvsnap")
+        if (!dir.exists() && !sysDir.exists()) return true
         return runCatching {
-            dir.listFiles()?.forEach { child ->
-                if (child.isFile && (child.name == "index.bin" || child.name.endsWith(".bin") || child.name.endsWith(".tmp"))) {
-                    child.delete()
+            if (dir.exists()) {
+                dir.listFiles()?.forEach { child ->
+                    if (child.isFile && (child.name == "index.bin" || child.name.endsWith(".bin") || child.name.endsWith(".tmp"))) {
+                        child.delete()
+                    }
+                }
+            }
+            if (sysDir.exists()) {
+                sysDir.listFiles()?.forEach { child ->
+                    if (child.isFile && (
+                            child.name.endsWith(".kvsnap") ||
+                            child.name.endsWith(".kvsnap.dft") ||
+                            child.name.endsWith(".meta") ||
+                            child.name.contains(".tmp")
+                        )
+                    ) {
+                        child.delete()
+                    }
                 }
             }
             RuntimeLogBuffer.log("kv-snapshot", "Cleared snapshots (fallback)")
             true
-        }.getOrDefault(false)
+        }.onFailure { Log.w(TAG, "Failed to clear KV snapshots (fallback)", it) }
+            .getOrDefault(false)
     }
 
     private fun nativeErrorSuffix(): String {
@@ -1873,8 +1890,9 @@ class LlamaEngine private constructor(
                 }
 
                 System.loadLibrary("mobiinfer")
-                init(nativeLibDir, allowHtp = !isMediaTekDevice())
                 runCatching { nativeSetCacheDir(context.cacheDir.absolutePath) }
+                    .onFailure { Log.w(TAG, "Failed to register native cache dir", it) }
+                init(nativeLibDir, allowHtp = !isMediaTekDevice())
                 try {
                     nativeConfigureKvSnapshots(
                         kvSnapshotDir(context).absolutePath,
