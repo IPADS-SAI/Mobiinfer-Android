@@ -49,7 +49,7 @@ class ResidualAdapterManagerTest {
     @Test
     fun applicabilityMatchesOnlyQwen4HexagonMoeModels() {
         val qwen4Models = ModelInfo.ALL_KNOWN_MODELS.filter { it.id.startsWith("qwen4-") }
-        assertTrue("Catalog must contain Qwen4 tiers", qwen4Models.size >= 3)
+        assertTrue("Catalog must contain Qwen4 tiers", qwen4Models.size >= 4)
         for (model in qwen4Models) {
             assertTrue(
                 "Qwen4 NPU MoE ${model.id} should be applicable",
@@ -65,6 +65,15 @@ class ResidualAdapterManagerTest {
             )
         }
 
+        val gsqRco = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b-gsq-rco-q3k", RuntimeBackend.NPU_HEXAGON))
+        assertTrue(ResidualAdapterManager.isApplicableModel(gsqRco, RuntimeBackend.NPU_HEXAGON))
+        assertFalse(ResidualAdapterManager.isApplicableModel(gsqRco, RuntimeBackend.GPU_VULKAN))
+
+        val mc5Q3k = requireNotNull(ModelInfo.findModelFor("minicpm5-15b-a2.5b-q3k-compact", RuntimeBackend.NPU_HEXAGON))
+        val mc5Q4km = requireNotNull(ModelInfo.findModelFor("minicpm5-15b-a2.5b-q4km", RuntimeBackend.NPU_HEXAGON))
+        assertFalse(ResidualAdapterManager.isApplicableModel(mc5Q3k, RuntimeBackend.NPU_HEXAGON))
+        assertFalse(ResidualAdapterManager.isApplicableModel(mc5Q4km, RuntimeBackend.NPU_HEXAGON))
+
         val nonQwen4Models = ModelInfo.ALL_KNOWN_MODELS.filterNot { it.id.startsWith("qwen4-") }
         assertTrue(nonQwen4Models.isNotEmpty())
         for (model in nonQwen4Models) {
@@ -78,8 +87,12 @@ class ResidualAdapterManagerTest {
         assertFalse(ResidualAdapterManager.isApplicableModelId(""))
         assertFalse(ResidualAdapterManager.isApplicableModelId("qwen35-35b-a3b-q2k"))
         assertFalse(ResidualAdapterManager.isApplicableModelId("minicpm-v-4_7"))
+        assertFalse(ResidualAdapterManager.isApplicableModelId("minicpm5-15b-a2.5b-q3k-compact"))
+        assertFalse(ResidualAdapterManager.isApplicableModelId("minicpm5-15b-a2.5b-q4km"))
+        assertTrue(ResidualAdapterManager.isApplicableModelId("qwen4-35b-a3b-gsq-rco-q3k"))
         assertFalse(ResidualAdapterManager.isApplicableLoadedModel("qwen4-35b-a3b-q2k", RuntimeBackend.NPU_HEXAGON, isMoe = false))
         assertTrue(ResidualAdapterManager.isApplicableLoadedModel("qwen4-35b-a3b-q2k", RuntimeBackend.NPU_HEXAGON, isMoe = true))
+        assertTrue(ResidualAdapterManager.isApplicableLoadedModel("qwen4-35b-a3b-gsq-rco-q3k", RuntimeBackend.NPU_HEXAGON, isMoe = true))
     }
 
     @Test

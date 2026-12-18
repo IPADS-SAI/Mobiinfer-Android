@@ -18,7 +18,17 @@ class ModelInfoDualRepoTest {
         val legacyDraft = root.resolve("models/Qwen3.5-35B-A3B-DFlash-Q8_0.gguf")
         legacyDraft.parentFile?.mkdirs()
         legacyDraft.writeText("legacy draft")
-        for (id in listOf("sage-a1.5", "qwen35-35b-a3b", "qwen35-35b-a3b-q2k", "qwen35-35b-a3b-q3km", "qwen4-35b-a3b", "qwen4-35b-a3b-q40")) {
+        for (id in listOf(
+            "sage-a1.5",
+            "qwen35-35b-a3b",
+            "qwen35-35b-a3b-q2k",
+            "qwen35-35b-a3b-q3km",
+            "qwen4-35b-a3b",
+            "qwen4-35b-a3b-q40",
+            "qwen4-35b-a3b-gsq-rco-q3k",
+            "minicpm5-15b-a2.5b-q3k-compact",
+            "minicpm5-15b-a2.5b-q4km",
+        )) {
             val model = requireNotNull(ModelInfo.findModelFor(id, RuntimeBackend.NPU_HEXAGON))
             assertFalse(root.resolve(requireNotNull(model.draftFileName)).exists())
             assertNull(model.missingRequiredDraftFile(root))
@@ -76,11 +86,80 @@ class ModelInfoDualRepoTest {
         assertTrue(q40.supportsUltraLongContext)
         assertTrue(q40.supportsThinking)
 
+        val gsq = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b-gsq-rco-q3k", RuntimeBackend.NPU_HEXAGON))
+        assertEquals("Qwen4-35B-A3B (GSQ-RCO Q3_K, NPU)", gsq.displayName)
+        assertEquals("model_desc_qwen4_gsq_rco_q3k", gsq.descriptionResName)
+        assertEquals("models/qwen4-les-hexagon.gguf", gsq.ggufFileName)
+        assertEquals("fengerhu1/Qwen4-35B-A3B-gguf-hexagon-gsq-rco-q3k", gsq.msRepo)
+        assertEquals("SHA256SUMS", gsq.bundleManifestFile)
+        assertEquals("models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf", gsq.draftFileName)
+        assertEquals("ba43e1c6c960162b23119a2f2d05908bac73a9893eaf15af233469685d2a7fe3", gsq.draftSha256)
+        assertTrue(gsq.draftOptionalForInference)
+        assertEquals(28_986_894_154L, gsq.totalBytes)
+        assertEquals("Q3_K", gsq.quant)
+        assertEquals("experts-htp-tiled", gsq.expertsDirectory)
+        assertEquals(40, gsq.expertsLayerCount)
+        assertEquals("ba71866ed4485f05baf613c28deeebdbfa99649d577bcdb55c8662ccd7cafac3", gsq.expertsManifestSha256)
+        assertEquals("qwen4-35b-a3b-gsq-rco-q3k", gsq.effectiveDirName)
+        assertEquals("models/mmproj-Qwen4-35B-A3B-Q8_0-pad4320.gguf", gsq.mmprojFileName)
+        assertEquals("9fefdcf7665ecb98cb390596b375f3f4ecd32a2da25eabaa3aad08a261ecc50e", gsq.mmprojSha256)
+        assertTrue(gsq.mmprojOptionalForInference)
+        assertEquals(64, gsq.imageMinTokens)
+        assertEquals(1024, gsq.imageMaxTokens)
+        assertEquals(1.0f, gsq.defaultImageScaleFactor, 1e-6f)
+        assertFalse(gsq.isTextOnly)
+        assertTrue(gsq.isHybridGdn)
+        assertTrue(gsq.supportsUltraLongContext)
+        assertTrue(gsq.supportsThinking)
+        assertTrue(ModelPrefsStore.supportsStreamingMillionContext(gsq))
+
+        val mc5Q3k = requireNotNull(ModelInfo.findModelFor("minicpm5-15b-a2.5b-q3k-compact", RuntimeBackend.NPU_HEXAGON))
+        assertEquals("MiniCPM5-15B-A2.5B (Q3_K Compact, NPU)", mc5Q3k.displayName)
+        assertEquals("model_desc_minicpm5_q3k", mc5Q3k.descriptionResName)
+        assertEquals("models/minicpm5-les-hexagon.gguf", mc5Q3k.ggufFileName)
+        assertEquals("fengerhu1/MiniCPM5-15B-A2.5B-gguf-hexagon-q3k-compact", mc5Q3k.msRepo)
+        assertEquals("SHA256SUMS", mc5Q3k.bundleManifestFile)
+        assertNull(mc5Q3k.mmprojFileName)
+        assertTrue(mc5Q3k.isTextOnly)
+        assertEquals("models/MiniCPM5-15B-A2.5B-DSpark-Q4_0.gguf", mc5Q3k.draftFileName)
+        assertEquals("ffa0c3f52030a1ce8ade3624cef06e06b2139369204cfab62c690289e2309e57", mc5Q3k.draftSha256)
+        assertTrue(mc5Q3k.draftOptionalForInference)
+        assertEquals(7_242_760_037L, mc5Q3k.totalBytes)
+        assertEquals("Q3_K", mc5Q3k.quant)
+        assertEquals("experts-htp-tiled", mc5Q3k.expertsDirectory)
+        assertEquals(27, mc5Q3k.expertsLayerCount)
+        assertEquals("af44e7b14a4e5211d42ebbb3b0ccf779efbf560a57b4f6ff28cdd880c2ebb2ac", mc5Q3k.expertsManifestSha256)
+        assertFalse(mc5Q3k.isHybridGdn)
+        assertFalse(mc5Q3k.supportsUltraLongContext)
+        assertTrue(mc5Q3k.supportsThinking)
+
+        val mc5Q4km = requireNotNull(ModelInfo.findModelFor("minicpm5-15b-a2.5b-q4km", RuntimeBackend.NPU_HEXAGON))
+        assertEquals("MiniCPM5-15B-A2.5B (Q4_K_M, NPU)", mc5Q4km.displayName)
+        assertEquals("model_desc_minicpm5_q4km", mc5Q4km.descriptionResName)
+        assertEquals("models/MiniCPM5-15B-A2.5B-Q4_K_M.gguf", mc5Q4km.ggufFileName)
+        assertEquals("fengerhu1/MiniCPM5-15B-A2.5B-gguf-hexagon-q4km", mc5Q4km.msRepo)
+        assertEquals("SHA256SUMS", mc5Q4km.bundleManifestFile)
+        assertNull(mc5Q4km.mmprojFileName)
+        assertTrue(mc5Q4km.isTextOnly)
+        assertEquals("models/MiniCPM5-15B-A2.5B-DSpark-Q4_0.gguf", mc5Q4km.draftFileName)
+        assertEquals("ffa0c3f52030a1ce8ade3624cef06e06b2139369204cfab62c690289e2309e57", mc5Q4km.draftSha256)
+        assertTrue(mc5Q4km.draftOptionalForInference)
+        assertEquals(9_362_209_088L, mc5Q4km.totalBytes)
+        assertEquals("Q4_K_M", mc5Q4km.quant)
+        assertNull(mc5Q4km.expertsDirectory)
+        assertEquals(0, mc5Q4km.expertsLayerCount)
+        assertFalse(mc5Q4km.isHybridGdn)
+        assertFalse(mc5Q4km.supportsUltraLongContext)
+        assertTrue(mc5Q4km.supportsThinking)
+
         // Retired Q4_K tier (replaced by Q4_0) returns null so upgrading users fall back to default.
         assertNull(ModelInfo.findModelFor("qwen4-35b-a3b-q4k", RuntimeBackend.NPU_HEXAGON))
 
         val npuIds = ModelInfo.availableModelsFor(RuntimeBackend.NPU_HEXAGON).map { it.id }
-        assertEquals(listOf("qwen4-35b-a3b-q2k", "qwen4-35b-a3b", "qwen4-35b-a3b-q40"), npuIds.take(3))
+        assertEquals(
+            listOf("qwen4-35b-a3b-q2k", "qwen4-35b-a3b", "qwen4-35b-a3b-q40", "qwen4-35b-a3b-gsq-rco-q3k"),
+            npuIds.take(4)
+        )
     }
 
     @Test
@@ -129,10 +208,24 @@ class ModelInfoDualRepoTest {
         assertFalse(models.any { it.expertsDirectory != null })
         assertFalse(models.any { it.isImage })
         assertNull(ModelInfo.findModelFor("qwen4-35b-a3b-q40", RuntimeBackend.GPU_VULKAN))
+        assertNull(ModelInfo.findModelFor("qwen4-35b-a3b-gsq-rco-q3k", RuntimeBackend.GPU_VULKAN))
+        assertNull(ModelInfo.findModelFor("minicpm5-15b-a2.5b-q3k-compact", RuntimeBackend.GPU_VULKAN))
         assertNull(ModelInfo.findModelFor("qwen4-35b-a3b-q4k", RuntimeBackend.GPU_VULKAN))
         assertNull(ModelInfo.findModelFor("sage-a1.5", RuntimeBackend.CPU))
         assertNull(ModelInfo.findModelFor("qwen4-35b-a3b-q40", RuntimeBackend.CPU))
+        assertNull(ModelInfo.findModelFor("qwen4-35b-a3b-gsq-rco-q3k", RuntimeBackend.CPU))
+        assertNull(ModelInfo.findModelFor("minicpm5-15b-a2.5b-q3k-compact", RuntimeBackend.CPU))
         assertNull(ModelInfo.findModelFor("qwen4-35b-a3b-q4k", RuntimeBackend.CPU))
+
+        // Single-file MiniCPM5 Q4_K_M works on GPU_VULKAN and CPU and replaces ", NPU)" cleanly.
+        val mc5Gpu = requireNotNull(ModelInfo.findModelFor("minicpm5-15b-a2.5b-q4km", RuntimeBackend.GPU_VULKAN))
+        assertEquals("MiniCPM5-15B-A2.5B (Q4_K_M, GPU)", mc5Gpu.displayName)
+        assertNull(mc5Gpu.expertsDirectory)
+        assertEquals("models/MiniCPM5-15B-A2.5B-Q4_K_M.gguf", mc5Gpu.ggufFileName)
+
+        val mc5Cpu = requireNotNull(ModelInfo.findModelFor("minicpm5-15b-a2.5b-q4km", RuntimeBackend.CPU))
+        assertEquals("MiniCPM5-15B-A2.5B (Q4_K_M, CPU)", mc5Cpu.displayName)
+        assertNull(mc5Cpu.expertsDirectory)
     }
 
     @Test
@@ -174,9 +267,12 @@ class ModelInfoDualRepoTest {
                 "qwen4-35b-a3b-q2k",
                 "qwen4-35b-a3b",
                 "qwen4-35b-a3b-q40",
+                "qwen4-35b-a3b-gsq-rco-q3k",
                 "qwen35-35b-a3b-q2k",
                 "qwen35-35b-a3b-q3km",
                 "qwen35-35b-a3b",
+                "minicpm5-15b-a2.5b-q3k-compact",
+                "minicpm5-15b-a2.5b-q4km",
                 "q2k-full",
                 "minicpm-v-4_7",
                 "sage-a1.5",
