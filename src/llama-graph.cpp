@@ -1609,7 +1609,8 @@ ggml_tensor * llm_graph_context::build_expert_lookahead(const llama_model & mode
                 !moe_slots->layer_dsp_stage2_eligible(target, (int) ubatch.n_tokens)) {
                 all_targets_fastpath = false;
             }
-            pf_weights.push_back(model.layers[(size_t) target].ffn_gate_inp);
+            const int index = use_momentum && ubatch.n_tokens <= 16 ? model.spec_projection_index(il, target, horizon) : -1;
+            pf_weights.push_back(index >= 0 ? model.spec_pf[2 * index] : model.layers[(size_t) target].ffn_gate_inp);
         }
         if (all_targets_fastpath) {
             pf_weights.clear();
@@ -1629,6 +1630,14 @@ ggml_tensor * llm_graph_context::build_expert_lookahead(const llama_model & mode
                 ggml_tensor * prefetch_router_logits = build_lora_mm(w, router_input);
                 if (hparams.expert_router_f32) {
                     ggml_mul_mat_set_prec(prefetch_router_logits, GGML_PREC_F32);
+                }
+                const int target = targets.layers[pf_logits.size()];
+                const int index = use_momentum && ubatch.n_tokens <= 16 ? model.spec_projection_index(il, target, horizon) : -1;
+                if (index >= 0) {
+                    auto * normalized = ggml_rms_norm(ctx0, router_input, 1e-12f);
+                    auto * delta = ggml_mul_mat(ctx0, model.spec_pf[2 * index + 1], normalized);
+                    ggml_mul_mat_set_prec(delta, GGML_PREC_F32);
+                    prefetch_router_logits = ggml_add(ctx0, prefetch_router_logits, delta);
                 }
                 cb(prefetch_router_logits, "prefetch_router_logits", il);
                 ggml_build_forward_expand(gf, prefetch_router_logits);

@@ -1,3 +1,6 @@
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include "llama-moe-lookahead-momentum.h"
 #include "llama-moe-prefetch-schedule.h"
 
@@ -205,6 +208,20 @@ void test_momentum_linearity_and_gamma_tiers() {
     const auto expected_full = reference_topk(matvec(h_adj_full), K);
     assert(mom.predict_topk(2, 0, /*epoch=*/2, z_pred_cur.data(), 1, K, out_ids.data(), K, K));
     assert(out_ids == expected_full);
+
+    // Both projections must use their own previous residual. Only expose the
+    // corrected logits to the prefetch scorer, never to the true router.
+    std::vector<float> adjusted(E), scores(E);
+    const auto untouched = z_pred_cur;
+    const bool found = mom.predict_topk(2, 0, 2, z_pred_cur.data(), 1, K,
+                                        out_ids.data(), K, K, adjusted.data());
+    assert(found);
+    for (int i = 0; i < E; ++i) {
+        scores[i] = z_pred_cur[i] + 0.35f * (z_true_prev[i] - z_pred_prev[i]);
+        assert(std::abs(adjusted[i] - scores[i]) < 1e-5f);
+    }
+    assert(untouched == z_pred_cur);
+    assert(out_ids == reference_topk(scores, K));
 }
 
 void test_speculative_partial_accept_rollback_and_horizons() {
@@ -266,6 +283,23 @@ void test_speculative_partial_accept_rollback_and_horizons() {
     std::vector<int32_t> ids_step2(6 * 2 * K, -1);
     assert(mom.predict_topk(2, /*kb=*/0, /*epoch=*/11, z_probe.data(), 6, K, ids_step2.data(), 2 * K, K));
     assert(mom.predict_topk(2, /*kb=*/1, /*epoch=*/11, z_probe.data(), 6, K, ids_step2.data(), 2 * K, K));
+
+    // The Android scorer reuses its raw projection buffer in place. Check
+    // both horizons after rollback, including all rows and unaffected IDs.
+    for (int kb = 0; kb < 2; ++kb) {
+        auto adjusted = z_probe;
+        std::fill(ids_tmp.begin(), ids_tmp.end(), -1);
+        const bool hit = mom.predict_topk(2, kb, 11, adjusted.data(), 6, K, ids_tmp.data(),
+                                          2 * K, K, adjusted.data());
+        assert(hit);
+        for (int row = 0; row < 6; ++row) {
+            const int e = kb ? 9 : 2;
+            assert(std::fabs(adjusted[row * E + e] - 3.5 * std::pow(0.75, row)) < 1e-5);
+            assert(adjusted[row * E + (kb ? 2 : 9)] == 0.0f);
+            assert(ids_tmp[row * 2 * K + kb * K + 1] == e);
+            assert(ids_tmp[row * 2 * K + (1-kb) * K] == -1);
+        }
+    }
 
     // Verify kb=0 picked residual from pos=101 (expert 2) with exact row decay!
     assert(ids_step2[0 * (2 * K) + 0] == 2); // r=0: 7.50 > 5.0

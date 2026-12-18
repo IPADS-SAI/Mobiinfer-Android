@@ -575,6 +575,24 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
 
 struct llama_model {
     llm_type type = LLM_TYPE_UNKNOWN;
+    // Optional lookahead only. Each pair stores raw and RMS-normalized projections.
+    std::vector<ggml_tensor *> spec_pf;
+    std::vector<float> spec_bias;
+    static constexpr int spec_targets[] = {2, 9, 16, 22, 29, 38};
+    int spec_projection_index(int source, int target, int horizon) const {
+        const int distance = target - source;
+        if (spec_pf.empty() || horizon != 2 || distance < 1 || distance > 2) {
+            return -1;
+        }
+        int index = 0;
+        for (int layer : spec_targets) {
+            if (target == layer) {
+                return index + distance - 1;
+            }
+            index += 2;
+        }
+        return -1;
+    }
     llm_arch arch = LLM_ARCH_UNKNOWN;
 
     std::string name = "n/a";

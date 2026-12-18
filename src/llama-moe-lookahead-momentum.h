@@ -350,7 +350,8 @@ public:
             int32_t topk_k,
             int32_t * all_ids,
             int32_t ranks_total,
-            int32_t block_stride) {
+            int32_t block_stride,
+            float * adjusted = nullptr) {
         if (!z_pred || !all_ids || n_rows <= 0 || topk_k <= 0 ||
             ranks_total <= 0 || block_stride <= 0 || n_expert_ <= 0) {
             return false;
@@ -395,7 +396,14 @@ public:
             int32_t * out_row = all_ids + (size_t) r * (size_t) ranks_total + (size_t) kb * (size_t) block_stride;
             const float decay = (r < kMaxRows) ? row_decay_pow_[(size_t) r] : 0.0f;
             const float gamma_r = (dz && gamma_base > 0.0f) ? (gamma_base * decay) : 0.0f;
-            extract_topk_fused_f32(z_row, dz, gamma_r, n_expert_, eff_k, out_row);
+            if (adjusted) {
+                for (int e = 0; e < n_expert_; ++e) {
+                    adjusted[r * n_expert_ + e] = z_row[e] + (dz ? 0.35f * decay * dz[e] : 0.0f);
+                }
+                extract_topk_fused_f32(adjusted + r * n_expert_, nullptr, 0, n_expert_, eff_k, out_row);
+            } else {
+                extract_topk_fused_f32(z_row, dz, gamma_r, n_expert_, eff_k, out_row);
+            }
             for (int32_t i = eff_k; i < block_stride; ++i) {
                 out_row[i] = -1;
             }

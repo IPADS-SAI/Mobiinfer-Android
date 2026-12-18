@@ -1,5 +1,7 @@
 # MOE 读账本工具
 
+[Qwen4Exp 线性预取预测器训练与导出](LINEAR_LOOKAHEAD.md)
+
 ## `analyze_moe_reads.py`
 
 离线解析 `[moe-ssd]` 读账本日志（Python 3 stdlib only，不访问手机/A100/网络）。
