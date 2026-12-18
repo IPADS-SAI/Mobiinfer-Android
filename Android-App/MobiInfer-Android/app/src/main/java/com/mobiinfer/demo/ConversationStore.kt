@@ -33,7 +33,9 @@ data class ConversationMeta(
     val id: String,
     val title: String,
     val createdAt: Long,
-    val updatedAt: Long
+    val updatedAt: Long,
+    // True once the user renamed this chat, so autoTitle() never overwrites it.
+    val customTitle: Boolean = false
 )
 
 /**
@@ -111,7 +113,8 @@ object ConversationStore {
                             id = o.getString("id"),
                             title = o.optString("title", DEFAULT_TITLE),
                             createdAt = o.optLong("createdAt"),
-                            updatedAt = o.optLong("updatedAt")
+                            updatedAt = o.optLong("updatedAt"),
+                            customTitle = o.optBoolean("customTitle", false)
                         )
                     )
                 }
@@ -223,6 +226,7 @@ object ConversationStore {
                     put("title", meta.title)
                     put("createdAt", meta.createdAt)
                     put("updatedAt", meta.updatedAt)
+                    if (meta.customTitle) put("customTitle", true)
                 }
             )
         }
@@ -324,7 +328,7 @@ object ConversationStore {
         val i = index.conversations.indexOfFirst { it.id == id }
         if (i < 0) return
         val old = index.conversations[i]
-        index.conversations[i] = old.copy(title = title)
+        index.conversations[i] = old.copy(title = title, customTitle = true)
         saveIndex(context, index)
     }
 
@@ -408,7 +412,8 @@ object ConversationStore {
                             ChatMessage.AiMessage(
                                 id = o.getLong("id"),
                                 text = o.optString("text", ""),
-                                metrics = metrics
+                                metrics = metrics,
+                                modelName = o.optString("modelName", "").takeIf { it.isNotBlank() }
                             )
                         )
                     }
@@ -423,7 +428,10 @@ object ConversationStore {
                                     prompt = o.optString("prompt", ""),
                                     pngPath = pngPath,
                                     paramsText = o.optString("params", "").takeIf { it.isNotBlank() },
-                                    elapsedMs = if (o.has("elapsedMs")) o.getLong("elapsedMs") else null
+                                    elapsedMs = if (o.has("elapsedMs")) o.getLong("elapsedMs") else null,
+                                    requestedByModel = o.optBoolean("requestedByModel", false),
+                                    seedUsed = if (o.has("seedUsed")) o.getLong("seedUsed") else null,
+                                    imageModelName = o.optString("imageModelName", "").takeIf { it.isNotBlank() }
                                 )
                             )
                         }
@@ -465,6 +473,7 @@ object ConversationStore {
                                 put("type", "ai")
                                 put("id", m.id)
                                 put("text", m.text)
+                                m.modelName?.let { put("modelName", it) }
                                 m.metrics?.let { mt ->
                                     put("metrics", JSONObject().apply {
                                         mt.imageProcessingMs?.let { put("imgMs", it) }
@@ -489,6 +498,9 @@ object ConversationStore {
                                 put("pngPath", m.pngPath)
                                 m.paramsText?.let { put("params", it) }
                                 m.elapsedMs?.let { put("elapsedMs", it) }
+                                if (m.requestedByModel) put("requestedByModel", true)
+                                m.seedUsed?.let { put("seedUsed", it) }
+                                m.imageModelName?.let { put("imageModelName", it) }
                             }
                         )
                     }
@@ -519,10 +531,15 @@ object ConversationStore {
         if (previous == newJson && i >= 0) return
         file.writeText(newJson)
 
-        val title = autoTitle(messages) ?: index.conversations.getOrNull(i)?.title ?: DEFAULT_TITLE
+        val existing = index.conversations.getOrNull(i)
+        val title = if (existing?.customTitle == true) {
+            existing.title
+        } else {
+            autoTitle(messages) ?: existing?.title ?: DEFAULT_TITLE
+        }
         val now = System.currentTimeMillis()
-        if (i >= 0) {
-            index.conversations[i] = index.conversations[i].copy(title = title, updatedAt = now)
+        if (existing != null) {
+            index.conversations[i] = existing.copy(title = title, updatedAt = now)
         } else {
             index.conversations.add(
                 ConversationMeta(id = id, title = title, createdAt = now, updatedAt = now)

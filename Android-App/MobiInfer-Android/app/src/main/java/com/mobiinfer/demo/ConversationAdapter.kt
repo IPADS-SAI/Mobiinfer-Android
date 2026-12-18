@@ -42,15 +42,24 @@ class ConversationAdapter(
     inner class VH(v: View) : RecyclerView.ViewHolder(v) {
         private val title: TextView = v.findViewById(R.id.tv_conv_title)
         private val time: TextView = v.findViewById(R.id.tv_conv_time)
+        private val rename: ImageButton = v.findViewById(R.id.btn_conv_rename)
         private val delete: ImageButton = v.findViewById(R.id.btn_conv_delete)
 
         fun bind(meta: ConversationMeta) {
             title.text = meta.title
-            time.text = fmt.format(Date(meta.updatedAt))
+            val year = java.util.Calendar.getInstance().apply { timeInMillis = meta.updatedAt }
+                .get(java.util.Calendar.YEAR)
+            val currentYear = java.util.Calendar.getInstance().get(java.util.Calendar.YEAR)
+            time.text = if (year == currentYear) {
+                fmt.format(Date(meta.updatedAt))
+            } else {
+                java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(meta.updatedAt))
+            }
             val selected = meta.id == selectedId
             title.setTypeface(null, if (selected) Typeface.BOLD else Typeface.NORMAL)
             itemView.setOnClickListener { onOpen(meta) }
             itemView.setOnLongClickListener { onRename(meta); true }
+            rename.setOnClickListener { onRename(meta) }
             delete.setOnClickListener { onDelete(meta) }
         }
     }

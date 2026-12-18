@@ -68,11 +68,30 @@ internal object ChatDialogs {
                 if (name != null) {
                     val appCtx = activity.applicationContext
                     activity.lifecycleScope.launch {
-                        withContext(ConversationStore.ioDispatcher + NonCancellable) {
-                            ConversationStore.rename(appCtx, meta.id, name)
+                        val renamed = try {
+                            withContext(ConversationStore.ioDispatcher + NonCancellable) {
+                                try {
+                                    ConversationStore.rename(appCtx, meta.id, name)
+                                    true
+                                } catch (e: kotlinx.coroutines.CancellationException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    false
+                                }
+                            }
+                        } catch (e: Exception) {
+                            false
                         }
                         if (!activity.isDestroyed && !activity.isFinishing) {
-                            onRenamed()
+                            if (renamed) {
+                                onRenamed()
+                            } else {
+                                android.widget.Toast.makeText(
+                                    activity,
+                                    R.string.rename_conversation_failed,
+                                    android.widget.Toast.LENGTH_LONG
+                                ).show()
+                            }
                         }
                     }
                 }

@@ -47,7 +47,9 @@ sealed class ChatMessage {
         val waitingForImage: Boolean = false,
         // Display-only status line (e.g. "generating image: …"). It is never
         // part of the text sent back to the model.
-        val status: String? = null
+        val status: String? = null,
+        // Model selected when this reply was generated; null on legacy rows.
+        val modelName: String? = null
     ) : ChatMessage()
 
     /**

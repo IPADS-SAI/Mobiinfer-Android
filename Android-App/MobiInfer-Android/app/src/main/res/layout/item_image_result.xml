@@ -64,6 +64,17 @@
                     android:textColor="?attr/colorOnSurfaceVariant"
                     android:textSize="13sp"
                     android:accessibilityLiveRegion="polite" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btn_image_cancel"
+                    style="@style/Widget.Material3.Button.TextButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:minHeight="48dp"
+                    android:text="@string/image_cancel_generation"
+                    android:textSize="13sp"
+                    android:visibility="gone" />
             </LinearLayout>
 
             <ImageView
@@ -83,11 +94,13 @@
                 android:layout_height="wrap_content"
                 android:layout_gravity="end"
                 android:layout_marginTop="4dp"
+                android:minHeight="48dp"
+                android:gravity="center_vertical"
                 android:paddingVertical="4dp"
                 android:paddingHorizontal="6dp"
                 android:text="@string/image_result_hint"
                 android:textColor="?attr/colorPrimary"
-                android:textSize="11sp"
+                android:textSize="12sp"
                 android:visibility="gone" />
 
             <!-- Draws the same prompt again with a fresh seed, as its own row:
@@ -97,6 +110,8 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_gravity="end"
+                android:minHeight="48dp"
+                android:gravity="center_vertical"
                 android:paddingVertical="8dp"
                 android:paddingHorizontal="6dp"
                 android:background="?attr/selectableItemBackground"

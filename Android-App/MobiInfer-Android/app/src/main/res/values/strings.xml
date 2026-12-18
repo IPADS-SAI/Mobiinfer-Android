@@ -78,7 +78,8 @@
     <string name="download">下载模型</string>
     <string name="load_model">加载模型</string>
     <string name="hint_input">发消息</string>
-    <string name="add_image">添加图片</string>
+    <string name="add_image">添加图片或视频</string>
+    <string name="add_img_or_video_desc">添加图片或视频</string>
     <string name="think_toggle">深度思考</string>
     <string name="send">发送</string>
     <string name="stop_generating">终止生成</string>
@@ -619,4 +620,15 @@
     <string name="orphaned_models_confirm_message">将永久删除以下 %1$d 个旧版/未收录目录（共约 %2$s）：\n%3$s\n\n当前目录中已安装的模型不受影响，确认清理吗？</string>
     <string name="orphaned_models_clean_done">已清理 %1$d 个残留目录，释放 %2$s</string>
     <string name="orphaned_models_clean_empty">未发现旧版残留模型目录</string>
+    <string name="tts_cancelling">正在取消…</string>
+    <string name="rename_conversation_failed">重命名失败，请检查存储空间后重试</string>
+    <string name="image_cancel_generation">取消生成</string>
+    <string name="image_cancelled">已取消生成</string>
+    <string name="image_share_failed">无法分享图片</string>
+    <string name="code_copy_failed">复制代码失败</string>
+    <string name="language_switch_confirm_title">切换语言</string>
+    <string name="language_switch_confirm_message">切换语言会重启界面，正在生成的回答或未发送的草稿会丢失。确定切换吗？</string>
+    <string name="toast_media_processing">正在处理媒体，请稍候再发送</string>
+    <string name="download_timeout">后台下载超时，系统已停止下载任务</string>
+    <string name="download_service_unavailable">无法启动后台下载服务</string>
 </resources>
