@@ -1866,17 +1866,52 @@ size_t llama_moe_slot_runtime::impl::restore_window_slabs(size_t target_bytes) {
         drain_prefill_workers(true);
         release_pf_delta_pool();
         size_t allocated = 0;
+        const bool non_pool = (chunk_paging_pool_chunks_eff == 0 && pager != nullptr);
+        const int32_t prev_budget = non_pool ? pager->budget() : 0;
+        const int32_t full_budget = non_pool
+                ? (chunk_paging_full_budget_chunks > 0
+                        ? chunk_paging_full_budget_chunks
+                        : pager->n_layers() * pager->chunks_per_layer())
+                : 0;
+        const int64_t repay_reserve_kb = non_pool
+                ? std::max<int64_t>(
+                        chunk_paging_grow_floor_kb,
+                        llama_moe::chunk_pager::resolve_repay_reserve_kib(
+                                chunk_paging_grow_high_explicit, chunk_paging_watermarks.grow_high_kb,
+                                chunk_paging_shrink_low_explicit, chunk_paging_watermarks.shrink_low_kb))
+                : 0;
+        const int64_t chunk_kb = (int64_t) ((chunk_paging_chunk_bytes + 1023) / 1024);
+        if (non_pool && target_bytes > 0) {
+            const int32_t repay_budget = llama_moe::chunk_pager::resolve_repay_budget(
+                    prev_budget, full_budget, pager->resident_chunks(),
+                    target_bytes, chunk_paging_chunk_bytes);
+            if (repay_budget > prev_budget) {
+                pager->set_budget(repay_budget);
+            }
+        }
         for (;;) {
             size_t one = 0;
             if (chunk_paging_pool_chunks_eff > 0) {
                 // 池模式：恢复的物理内存 = 重新 map 的池 chunk 字节。
                 one = restore_chunk_pool_one();
             } else {
+                if (repay_reserve_kb > 0) {
+                    const long avail_kb = pressure_read_avail_kb();
+                    if (avail_kb >= 0 && avail_kb - chunk_kb < repay_reserve_kb) {
+                        break;
+                    }
+                }
                 one = chunk_paging_alloc_next();
             }
             if (one == 0) break;
             allocated += one;
             if (target_bytes == 0 || allocated >= target_bytes) break;
+        }
+        if (non_pool && prev_budget > 0) {
+            const int32_t final_budget = std::max<int32_t>(
+                    prev_budget, std::min<int32_t>(full_budget, pager->resident_chunks()));
+            chunk_paging_budget_chunks = final_budget;
+            pager->set_budget(final_budget);
         }
         if (allocated > 0 && !full_resident_identity_active.load(std::memory_order_acquire)) {
             try_reenter_full_resident_identity();
