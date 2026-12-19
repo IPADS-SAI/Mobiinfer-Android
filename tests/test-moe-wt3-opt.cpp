@@ -1014,6 +1014,23 @@ static void test_adaptive_speculative_controller() {
         assert(!supports_shared_pf_dec_pool(true, false, /*baseless_pool=*/true, true, 1));
         assert(!supports_shared_pf_dec_pool(true, false, false, /*arch_elastic=*/false, 1));
         assert(!supports_shared_pf_dec_pool(true, false, false, true, /*n_htp=*/2));
+
+        // RAM-tiered default chunk_paging watermarks (ZRAM swap-storm & lmkd protection)
+        constexpr int64_t kGiB = 1024LL * 1024LL * 1024LL;
+        const auto wm16 = resolve_default_chunk_watermarks(15LL * kGiB, /*kv_streaming=*/false);
+        assert(wm16.shrink_low_mb == 1200 && wm16.grow_high_mb == 1800 && wm16.shrink_low_mb < wm16.grow_high_mb);
+        const auto wm16_stream = resolve_default_chunk_watermarks(15LL * kGiB, /*kv_streaming=*/true);
+        assert(wm16_stream.shrink_low_mb == 1600 && wm16_stream.grow_high_mb == 2400);
+
+        const auto wm12 = resolve_default_chunk_watermarks(11LL * kGiB, /*kv_streaming=*/false);
+        assert(wm12.shrink_low_mb == 950 && wm12.grow_high_mb == 1450 && wm12.shrink_low_mb < wm12.grow_high_mb);
+        const auto wm12_stream = resolve_default_chunk_watermarks(11LL * kGiB, /*kv_streaming=*/true);
+        assert(wm12_stream.shrink_low_mb == 1600 && wm12_stream.grow_high_mb == 2400);
+
+        const auto wm8 = resolve_default_chunk_watermarks(8LL * kGiB, /*kv_streaming=*/false);
+        assert(wm8.shrink_low_mb == 600 && wm8.grow_high_mb == 1000 && wm8.shrink_low_mb < wm8.grow_high_mb);
+        const auto wm8_stream = resolve_default_chunk_watermarks(8LL * kGiB, /*kv_streaming=*/true);
+        assert(wm8_stream.shrink_low_mb == 1600 && wm8_stream.grow_high_mb == 2400);
     }
 
     std::printf("[PASS] test_adaptive_speculative_controller (expansion, contraction, shrunk W<=96, p_min_ext)\n");

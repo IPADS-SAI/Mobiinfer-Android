@@ -677,6 +677,54 @@ class MemoryPressureControllerTest {
     }
 
     @Test
+    fun standaloneAttachTriggersPostLoadShrinkWhenMemAvailableLowAndMultiStepShrinkCompletes() = runBlocking {
+        // 1. Healthy post-load RAM (>= PRESSURE_POST_LOAD_CHECK_MB) stays silent on standalone attach.
+        val healthyCalls = AtomicInteger(0)
+        val healthyCtrl = newController(
+            elasticEnabled = { true },
+            kvPagedActive = { true },
+            availMb = { 4096 },
+            onStep = { _, _, _, _, _ ->
+                healthyCalls.incrementAndGet()
+                longArrayOf(1L, 0L, 0L, 256L, 256L, 256L, 1L, 0L, 0L, 0L)
+            },
+        )
+        healthyCtrl.attach()
+        delay(80L)
+        assertEquals("healthy standalone attach must not invoke nativePressureStep", 0, healthyCalls.get())
+        healthyCtrl.detach()
+
+        // 2. Low post-load RAM (< PRESSURE_POST_LOAD_CHECK_MB, e.g. 493 MB) triggers standalone
+        //    post_load check and runs bounded multi-step shrink while delta_bytes > 0.
+        val shrinkSteps = AtomicInteger(0)
+        val settledLatch = CountDownLatch(1)
+        val lowCtrl = newController(
+            elasticEnabled = { true },
+            kvPagedActive = { true },
+            availMb = { 493 },
+            stepCooldownMs = 15,
+            retryExtraDelayMs = 5L,
+            onStep = { _, _, _, _, _ ->
+                val n = shrinkSteps.incrementAndGet()
+                if (n <= 2) {
+                    // Active shrink (positive delta_bytes), even when window == full on KV-first step.
+                    longArrayOf(1L, 0L, 128L * 1024 * 1024, 256L, 256L, 256L, n.toLong(), 0L, 0L, 3L)
+                } else {
+                    settledLatch.countDown()
+                    longArrayOf(1L, 0L, 0L, 256L, 256L, 256L, n.toLong(), 0L, 0L, 0L)
+                }
+            },
+        )
+        lowCtrl.attach()
+        assertTrue(
+            "low-RAM standalone attach should trigger multi-step shrink until equilibrium",
+            settledLatch.await(1500, TimeUnit.MILLISECONDS)
+        )
+        assertTrue("expected >= 3 steps (2 active shrinks + equilibrium check), got ${shrinkSteps.get()}", shrinkSteps.get() >= 3)
+        lowCtrl.detach()
+    }
+
+    @Test
     fun llamaEngineJniExternalContractRemainsBackwardCompatible() {
         val nativeMethods = LlamaEngine::class.java.declaredMethods
             .filter { Modifier.isNative(it.modifiers) }

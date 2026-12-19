@@ -287,6 +287,26 @@ public:
     // 预算满**不会**单独导致 free：腾位置只在内存真的低于下限（规则 3）才做。
     static decision decide(const decide_input & in, const watermarks & wm);
 
+    // Unified RAM safety reserve (KiB) for init_chunk_paging(), try_prealloc_one(),
+    // and progressive_boot_step(). Honors explicit LLAMA_MOE_CHUNK_GROW_HIGH_MB /
+    // LLAMA_MOE_CHUNK_SHRINK_LOW_MB watermarks so startup prealloc and post-load
+    // pressure recovery share one consistent floor, while preserving the legacy
+    // 1200 MiB default when neither watermark env var is explicitly configured.
+    static int64_t resolve_prealloc_reserve_kib(
+            bool    grow_high_explicit,
+            int64_t grow_high_kb,
+            bool    shrink_low_explicit,
+            int64_t shrink_low_kb) {
+        constexpr int64_t kDefaultReserveKiB = 1200LL * 1024;
+        if (grow_high_explicit && grow_high_kb > 0) {
+            return std::max<int64_t>(grow_high_kb, shrink_low_explicit ? shrink_low_kb : 0);
+        }
+        if (shrink_low_explicit && shrink_low_kb > 0) {
+            return std::max<int64_t>(kDefaultReserveKiB, shrink_low_kb);
+        }
+        return kDefaultReserveKiB;
+    }
+
     // 构造即初始化：每层 base_chunks 个 chunk 直接标记为常驻（warm）。
     // 非法几何（width 不整除、base 越界、预算越界）抛 std::invalid_argument。
     explicit chunk_pager(const config & cfg);
