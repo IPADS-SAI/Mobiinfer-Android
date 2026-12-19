@@ -2218,6 +2218,20 @@ int main() {
         CHECK(p192.resident_chunks() == 120);
     }
 
+    {
+        SECTION("Unified prealloc/boot RAM reserve resolution");
+        // Neither env var explicit -> preserves legacy 1200 MiB default even when unset watermark defaults to 3072 MiB.
+        CHECK(chunk_pager::resolve_prealloc_reserve_kib(false, 3072LL * 1024, false, 1536LL * 1024) == 1200LL * 1024);
+        // Explicit grow_high from RAM-tiered defaults (16 GB: 1800, 12 GB: 1450, 8 GB: 1000, streaming: 2400).
+        CHECK(chunk_pager::resolve_prealloc_reserve_kib(true, 1800LL * 1024, true, 1200LL * 1024) == 1800LL * 1024);
+        CHECK(chunk_pager::resolve_prealloc_reserve_kib(true, 1450LL * 1024, true,  950LL * 1024) == 1450LL * 1024);
+        CHECK(chunk_pager::resolve_prealloc_reserve_kib(true, 1000LL * 1024, true,  600LL * 1024) == 1000LL * 1024);
+        CHECK(chunk_pager::resolve_prealloc_reserve_kib(true, 2400LL * 1024, true, 1600LL * 1024) == 2400LL * 1024);
+        // Explicit shrink_low only -> reserve at least max(1200 MiB, shrink_low).
+        CHECK(chunk_pager::resolve_prealloc_reserve_kib(false, 3072LL * 1024, true, 1600LL * 1024) == 1600LL * 1024);
+        CHECK(chunk_pager::resolve_prealloc_reserve_kib(false, 3072LL * 1024, true,  800LL * 1024) == 1200LL * 1024);
+    }
+
     std::fprintf(stderr, "MOE-CHUNK-PAGER %s (%d failure(s))\n",
                  g_failures == 0 ? "PASS" : "FAIL", g_failures);
     return g_failures == 0 ? 0 : 1;

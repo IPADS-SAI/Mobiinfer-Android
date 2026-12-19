@@ -191,6 +191,7 @@ class LlamaEngine private constructor(
         const val PRESSURE_STANDALONE_HIGH_MB = 480
         const val PRESSURE_NEED_MB = 400
         const val PRESSURE_STANDALONE_NEED_MB = 70
+        const val PRESSURE_POST_LOAD_CHECK_MB = 1600
         const val PRESSURE_COOLDOWN_MS = 500
         // Sentinel thresholds instructing nativePressureStep() to run Tier 1+2
         // background idle KV Flash offload ONLY (strictly zero MoE slot shrink).

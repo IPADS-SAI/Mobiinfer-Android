@@ -1632,13 +1632,15 @@ void llama_moe_slot_runtime::impl::init_chunk_paging(bool restoring_at_boundary)
     const int32_t max_total_chunks = n_pl * chunks;
     chunk_paging_full_budget_chunks = pager->budget() > 0 ? pager->budget() : max_total_chunks;
     int32_t prealloc_cap_chunks = chunk_paging_full_budget_chunks;
+    const int64_t prealloc_reserve_kb = llama_moe::chunk_pager::resolve_prealloc_reserve_kib(
+            chunk_paging_grow_high_explicit, chunk_paging_watermarks.grow_high_kb,
+            chunk_paging_shrink_low_explicit, chunk_paging_watermarks.shrink_low_kb);
     if (chunk_paging_budget_mb == 0 && chunk_paging_pool_chunks_eff == 0 && !restoring_at_boundary) {
         const long avail_kb = pressure_read_avail_kb();
         if (avail_kb >= 0) {
-            static constexpr int64_t kRamSafetyReserveKiB = 1200ll * 1024;
             const int64_t base_total = (int64_t) n_pl * (int64_t) base_n;
             const int64_t total = (int64_t) max_total_chunks;
-            const int64_t usable_bytes = std::max<int64_t>(0, (avail_kb - kRamSafetyReserveKiB) * 1024);
+            const int64_t usable_bytes = std::max<int64_t>(0, (avail_kb - prealloc_reserve_kb) * 1024);
             const int64_t chunk_bytes = (int64_t) std::max<size_t>(1, chunk_bytes_one);
             int64_t ram_cap = base_total + usable_bytes / chunk_bytes;
             ram_cap = std::max<int64_t>(base_total, std::min<int64_t>(total, ram_cap));
@@ -1646,8 +1648,9 @@ void llama_moe_slot_runtime::impl::init_chunk_paging(bool restoring_at_boundary)
                 prealloc_cap_chunks = (int32_t) ram_cap;
                 pager->set_budget(prealloc_cap_chunks);
                 chunk_paging_budget_chunks = prealloc_cap_chunks;
-                moe_log("chunk-paging: physical RAM init cap %d chunks (full %d, avail=%.1f MiB, reserve=1200 MiB)",
-                        (int) prealloc_cap_chunks, (int) chunk_paging_full_budget_chunks, avail_kb / 1024.0);
+                moe_log("chunk-paging: physical RAM init cap %d chunks (full %d, avail=%.1f MiB, reserve=%.0f MiB)",
+                        (int) prealloc_cap_chunks, (int) chunk_paging_full_budget_chunks,
+                        avail_kb / 1024.0, prealloc_reserve_kb / 1024.0);
             }
         }
     }
@@ -1664,19 +1667,16 @@ void llama_moe_slot_runtime::impl::init_chunk_paging(bool restoring_at_boundary)
         int32_t pre_count = 0;
         size_t pre_bytes = 0;
         const int64_t chunk_kb = (int64_t) ((chunk_bytes_one + 1023) / 1024);
-        static constexpr int64_t kPreallocSafetyReserveKiB = 1200ll * 1024;
         bool ram_stopped = false;
         auto try_prealloc_one = [&](int32_t pl, int32_t g) -> bool {
             if (pager->resident_chunks() >= prealloc_cap_chunks) {
                 ram_stopped = true;
                 return false;
             }
-            if ((pre_count & 1) == 0) {
-                const long avail_kb = pressure_read_avail_kb();
-                if (avail_kb >= 0 && avail_kb - chunk_kb < kPreallocSafetyReserveKiB) {
-                    ram_stopped = true;
-                    return false;
-                }
+            const long avail_kb = pressure_read_avail_kb();
+            if (avail_kb >= 0 && avail_kb - chunk_kb < prealloc_reserve_kb) {
+                ram_stopped = true;
+                return false;
             }
             const size_t b = k8_alloc_chunk((size_t) chunk_paging_layers[(size_t) pl], g, "prealloc");
             if (b == 0) {
@@ -3202,7 +3202,9 @@ int64_t llama_moe_slot_runtime::impl::progressive_boot_step(int32_t max_chunks, 
     }
     const int32_t limit = max_chunks > 0 ? max_chunks : chunk_paging_boot_step_chunks;
     const int64_t chunk_kb = (int64_t) ((chunk_paging_chunk_bytes + 1023) / 1024);
-    static constexpr int64_t kBootSafetyReserveKiB = 1200ll * 1024;
+    const int64_t boot_reserve_kb = llama_moe::chunk_pager::resolve_prealloc_reserve_kib(
+            chunk_paging_grow_high_explicit, chunk_paging_watermarks.grow_high_kb,
+            chunk_paging_shrink_low_explicit, chunk_paging_watermarks.shrink_low_kb);
     int32_t target_cap = progressive_boot.target_chunks();
     const int32_t live_budget = pager->budget();
     if (live_budget > 0) {
@@ -3212,7 +3214,6 @@ int64_t llama_moe_slot_runtime::impl::progressive_boot_step(int32_t max_chunks, 
         progressive_boot.cancel();
         return 0;
     }
-    int32_t step_checked = 0;
 
     const auto res = progressive_boot.run_step(
             limit, max_ms,
@@ -3226,11 +3227,9 @@ int64_t llama_moe_slot_runtime::impl::progressive_boot_step(int32_t max_chunks, 
                 if (target_cap > 0 && pager->resident_chunks() >= target_cap) {
                     return false;
                 }
-                if ((step_checked++ & 1) == 0) {
-                    const long avail_kb = pressure_read_avail_kb();
-                    if (avail_kb >= 0 && avail_kb - chunk_kb < kBootSafetyReserveKiB) {
-                        return false;
-                    }
+                const long avail_kb = pressure_read_avail_kb();
+                if (avail_kb >= 0 && avail_kb - chunk_kb < boot_reserve_kb) {
+                    return false;
                 }
                 return true;
             },

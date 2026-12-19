@@ -293,6 +293,35 @@ inline bool supports_chunk_paging(bool arch_supports_elastic, int n_htp) {
     return arch_supports_elastic && n_htp <= 1;
 }
 
+struct ChunkWatermarks {
+    int32_t shrink_low_mb = 0;
+    int32_t grow_high_mb  = 0;
+};
+
+// RAM-tiered default chunk_paging memory-pressure watermarks (MiB of host MemAvailable).
+// Keeps MemAvailable safely above Android OEM lmkd & ZRAM swap-storm floors across all
+// context lengths (4K / 13K / 128K / 256K-1M), while preserving full-resident headroom
+// for 15B MoE (~7.2 GiB) and fast 35B Q2_K (~9.5-10.0 GiB) on 16 GB devices.
+inline ChunkWatermarks resolve_default_chunk_watermarks(int64_t phys_ram_bytes, bool kv_streaming) {
+    constexpr int64_t kGiB = 1024LL * 1024LL * 1024LL;
+    ChunkWatermarks wm{};
+    if (phys_ram_bytes >= 14LL * kGiB) {
+        wm.shrink_low_mb = 1200;
+        wm.grow_high_mb  = 1800;
+    } else if (phys_ram_bytes >= 10LL * kGiB) {
+        wm.shrink_low_mb = 950;
+        wm.grow_high_mb  = 1450;
+    } else {
+        wm.shrink_low_mb = 600;
+        wm.grow_high_mb  = 1000;
+    }
+    if (kv_streaming) {
+        wm.shrink_low_mb = std::max<int32_t>(wm.shrink_low_mb, 1600);
+        wm.grow_high_mb  = std::max<int32_t>(wm.grow_high_mb,  2400);
+    }
+    return wm;
+}
+
 // Shared zero-evict Prefill/Decode expert pool (Design A+, LLAMA_MOE_SHARED_PF_DEC_POOL=1)
 // requires active single-HTP chunk_paging on a non-low-VMEM, non-baseless elastic arch.
 inline bool supports_shared_pf_dec_pool(
