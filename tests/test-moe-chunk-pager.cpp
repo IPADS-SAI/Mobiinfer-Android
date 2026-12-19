@@ -2219,17 +2219,43 @@ int main() {
     }
 
     {
-        SECTION("Unified prealloc/boot RAM reserve resolution");
+        SECTION("Decoupled prealloc/boot & elastic_compute repay RAM reserve resolution");
         // Neither env var explicit -> preserves legacy 1200 MiB default even when unset watermark defaults to 3072 MiB.
         CHECK(chunk_pager::resolve_prealloc_reserve_kib(false, 3072LL * 1024, false, 1536LL * 1024) == 1200LL * 1024);
-        // Explicit grow_high from RAM-tiered defaults (16 GB: 1800, 12 GB: 1450, 8 GB: 1000, streaming: 2400).
-        CHECK(chunk_pager::resolve_prealloc_reserve_kib(true, 1800LL * 1024, true, 1200LL * 1024) == 1800LL * 1024);
-        CHECK(chunk_pager::resolve_prealloc_reserve_kib(true, 1450LL * 1024, true,  950LL * 1024) == 1450LL * 1024);
-        CHECK(chunk_pager::resolve_prealloc_reserve_kib(true, 1000LL * 1024, true,  600LL * 1024) == 1000LL * 1024);
-        CHECK(chunk_pager::resolve_prealloc_reserve_kib(true, 2400LL * 1024, true, 1600LL * 1024) == 2400LL * 1024);
-        // Explicit shrink_low only -> reserve at least max(1200 MiB, shrink_low).
-        CHECK(chunk_pager::resolve_prealloc_reserve_kib(false, 3072LL * 1024, true, 1600LL * 1024) == 1600LL * 1024);
-        CHECK(chunk_pager::resolve_prealloc_reserve_kib(false, 3072LL * 1024, true,  800LL * 1024) == 1200LL * 1024);
+        CHECK(chunk_pager::resolve_repay_reserve_kib(false, 3072LL * 1024, false, 1536LL * 1024) == 0);
+        // Both watermarks explicit (RAM-tiered defaults): decoupled from grow_high (shrink_low + 150 MiB prealloc, +128 MiB repay).
+        CHECK(chunk_pager::resolve_prealloc_reserve_kib(true, 1550LL * 1024, true, 1200LL * 1024) == 1350LL * 1024);
+        CHECK(chunk_pager::resolve_prealloc_reserve_kib(true, 1450LL * 1024, true,  950LL * 1024) == 1100LL * 1024);
+        CHECK(chunk_pager::resolve_prealloc_reserve_kib(true, 1000LL * 1024, true,  600LL * 1024) ==  750LL * 1024);
+        CHECK(chunk_pager::resolve_prealloc_reserve_kib(true, 2400LL * 1024, true, 1600LL * 1024) == 1750LL * 1024);
+        CHECK(chunk_pager::resolve_repay_reserve_kib(true, 1550LL * 1024, true, 1200LL * 1024) == 1328LL * 1024);
+        CHECK(chunk_pager::resolve_repay_reserve_kib(true, 1450LL * 1024, true,  950LL * 1024) == 1078LL * 1024);
+        CHECK(chunk_pager::resolve_repay_reserve_kib(true, 1000LL * 1024, true,  600LL * 1024) ==  728LL * 1024);
+        CHECK(chunk_pager::resolve_repay_reserve_kib(true, 2400LL * 1024, true, 1600LL * 1024) == 1728LL * 1024);
+        // Tight / inverted grow_high clamping: stays within [shrink_low, max(shrink_low, grow_high)].
+        CHECK(chunk_pager::resolve_prealloc_reserve_kib(true, 1300LL * 1024, true, 1200LL * 1024) == 1300LL * 1024);
+        CHECK(chunk_pager::resolve_repay_reserve_kib(true, 1280LL * 1024, true, 1200LL * 1024) == 1280LL * 1024);
+        CHECK(chunk_pager::resolve_prealloc_reserve_kib(true, 1100LL * 1024, true, 1200LL * 1024) == 1200LL * 1024);
+        CHECK(chunk_pager::resolve_repay_reserve_kib(true, 1100LL * 1024, true, 1200LL * 1024) == 1200LL * 1024);
+        // Single-sided explicit overrides: shrink_low only -> shrink_low + buffer; grow_high only -> grow_high.
+        CHECK(chunk_pager::resolve_prealloc_reserve_kib(false, 3072LL * 1024, true, 1600LL * 1024) == 1750LL * 1024);
+        CHECK(chunk_pager::resolve_prealloc_reserve_kib(false, 3072LL * 1024, true,  800LL * 1024) ==  950LL * 1024);
+        CHECK(chunk_pager::resolve_repay_reserve_kib(false, 3072LL * 1024, true, 1200LL * 1024) == 1328LL * 1024);
+        CHECK(chunk_pager::resolve_prealloc_reserve_kib(true, 2000LL * 1024, false, 1536LL * 1024) == 2000LL * 1024);
+        CHECK(chunk_pager::resolve_repay_reserve_kib(true, 2000LL * 1024, false, 1536LL * 1024) == 2000LL * 1024);
+
+        // Elastic-compute repayment temporary budget helper.
+        const size_t chunk_b = 60u * 1024u * 1024u;
+        // Tightened budget (prev=104 < full=132) with resident=103 repaying 2 chunks (120 MiB) -> budget 105.
+        CHECK(chunk_pager::resolve_repay_budget(104, 132, 103, 2u * chunk_b, chunk_b) == 105);
+        // Never exceeds full_budget even if target_bytes is larger.
+        CHECK(chunk_pager::resolve_repay_budget(130, 132, 130, 5u * chunk_b, chunk_b) == 132);
+        // Unlimited budget (prev=0), target_bytes=0, or already at full_budget -> unchanged.
+        CHECK(chunk_pager::resolve_repay_budget(0, 132, 103, 2u * chunk_b, chunk_b) == 0);
+        CHECK(chunk_pager::resolve_repay_budget(104, 132, 103, 0, chunk_b) == 104);
+        CHECK(chunk_pager::resolve_repay_budget(132, 132, 130, 2u * chunk_b, chunk_b) == 132);
+        // Never shrinks below prev_budget if resident + need_chunks < prev_budget.
+        CHECK(chunk_pager::resolve_repay_budget(110, 132, 103, 2u * chunk_b, chunk_b) == 110);
     }
 
     std::fprintf(stderr, "MOE-CHUNK-PAGER %s (%d failure(s))\n",

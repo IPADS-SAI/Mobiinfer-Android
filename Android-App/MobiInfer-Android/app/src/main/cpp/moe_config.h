@@ -300,14 +300,15 @@ struct ChunkWatermarks {
 
 // RAM-tiered default chunk_paging memory-pressure watermarks (MiB of host MemAvailable).
 // Keeps MemAvailable safely above Android OEM lmkd & ZRAM swap-storm floors across all
-// context lengths (4K / 13K / 128K / 256K-1M), while preserving full-resident headroom
-// for 15B MoE (~7.2 GiB) and fast 35B Q2_K (~9.5-10.0 GiB) on 16 GB devices.
+// context lengths (4K / 13K / 128K / 256K-1M), while giving 16 GB devices a tighter
+// 350 MiB hysteresis band (1200 / 1550 MiB) so larger quants (e.g. Q4_0 16K) keep a
+// wider resident decode window without sacrificing ZRAM protection.
 inline ChunkWatermarks resolve_default_chunk_watermarks(int64_t phys_ram_bytes, bool kv_streaming) {
     constexpr int64_t kGiB = 1024LL * 1024LL * 1024LL;
     ChunkWatermarks wm{};
     if (phys_ram_bytes >= 14LL * kGiB) {
         wm.shrink_low_mb = 1200;
-        wm.grow_high_mb  = 1800;
+        wm.grow_high_mb  = 1550;
     } else if (phys_ram_bytes >= 10LL * kGiB) {
         wm.shrink_low_mb = 950;
         wm.grow_high_mb  = 1450;
