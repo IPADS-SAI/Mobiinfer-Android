@@ -1194,7 +1194,7 @@ static void test_minicpm5_15b_moe() {
               plan_lv.bank, plan_lv.ubatch, plan_lv.cache_slots, plan_lv.prefetch);
     }
 
-    // 7. Calibrated adaptive DSpark n_max_cap across all RAM tiers (16 GB: 6, 12 GB: 4, 8 GB / 5.2 GB: 3):
+    // 7. Calibrated adaptive DSpark n_max_cap across all RAM tiers (16 GB: 7, 12 GB: 4, 8 GB / 5.2 GB: 3):
     //    verify base_chunks < K and K=4 fused SLAB_NX holds across Q3_K and Q4_0 (including 128K on 16 GB).
     {
         struct TierCase {
@@ -1207,13 +1207,16 @@ static void test_minicpm5_15b_moe() {
             bool expect_full;
         };
         const TierCase cases[] = {
-            // 16 GB Q3_K & Q4_0 (4K and 128K) with adaptive n_max_cap=6 (verify_rows=7, base=3 < K=4)
+            // 16 GB Q3_K & Q4_0 (4K and 128K) with adaptive n_max_cap=7 (8-row FRID verify, base=3 < K=4)
+            {12400, 16, 216268800LL,   4096, 7, 4, true},
+            {12400, 16, 283115520LL,   4096, 7, 4, true},
+            {10000, 16, 216268800LL,   4096, 7, 4, true},
+            {10000, 16, 283115520LL,   4096, 7, 4, true},
+            {12400, 16, 216268800LL, 131072, 7, 4, true},
+            {12400, 16, 283115520LL, 131072, 7, 4, true},
+            // Legacy n_max=6 also remains K=4, base=3 < 4
             {12400, 16, 216268800LL,   4096, 6, 4, true},
             {12400, 16, 283115520LL,   4096, 6, 4, true},
-            {10000, 16, 216268800LL,   4096, 6, 4, true},
-            {10000, 16, 283115520LL,   4096, 6, 4, true},
-            {12400, 16, 216268800LL, 131072, 6, 4, true},
-            {12400, 16, 283115520LL, 131072, 6, 4, true},
             // 12 GB Q3_K & Q4_0 with adaptive n_max_cap=4 (verify_rows=5, base <= 3 < K=4)
             { 8900, 12, 216268800LL,   4096, 4, 4, true},
             { 8900, 12, 283115520LL,   4096, 4, 4, false},

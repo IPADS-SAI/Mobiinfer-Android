@@ -2471,6 +2471,7 @@ size_t llama_moe_slot_runtime::impl::k8_release_pool_chunk(size_t il, int32_t ch
         return 0;
     }
     st.k8_missing |= (uint8_t) (1u << chunk);
+    st.dec_warmed_wide.store(false, std::memory_order_release);
     invalidate_dsp_fastpath_layer(st);
     pool_clear_chunk_slots(st, il, chunk);
     chunk_pool_ledger.owner[il][(size_t) chunk] = -1;
@@ -2732,6 +2733,7 @@ size_t llama_moe_slot_runtime::impl::k8_release_chunk(size_t il, int32_t chunk) 
         arena.bytes -= bytes;
     }
     st.k8_missing |= (uint8_t) (1u << chunk);
+    st.dec_warmed_wide.store(false, std::memory_order_release);
     invalidate_dsp_fastpath_layer(st);
     if (st.manager) {
         st.manager->set_slot_backed_range(chunk * per, hi, false);
@@ -2832,6 +2834,12 @@ bool llama_moe_slot_runtime::impl::chunk_paging_needs_tick() const {
     }
     if (pager->budget() != 0 && pager->resident_chunks() > pager->budget()) {
         return true;
+    }
+    if (llama_moe::chunk_paging_frid_can_skip_tick(
+            full_resident_identity_active.load(std::memory_order_acquire),
+            chunk_paging_trace, chunk_pool_share_slots, global_spare_target,
+            chunk_paging_test_force_shortage, pager->budget(), pager->resident_chunks())) {
+        return false;
     }
     if (!chunk_paging_alloc_blocked && !chunk_paging_test_no_tick_grow) {
         const bool budget_full = pager->budget() != 0 &&
@@ -3095,6 +3103,9 @@ int64_t llama_moe_slot_runtime::impl::chunk_paging_tick(int64_t sync_us) {
     if (ops > 0) {
         mark_all_stage2_tables_dirty();
     }
+    if (alloc_bytes > 0 && !full_resident_identity_active.load(std::memory_order_acquire)) {
+        try_reenter_full_resident_identity();
+    }
     const int64_t elapsed_us = (now_ns() - t_begin) / 1000;
     // 慢 tick 看门狗：单个边界远超时间预算时明确报出来（设备卡死排查用）。
     if (ops > 0 && chunk_paging_tick_ms > 0 &&
@@ -3249,6 +3260,11 @@ int64_t llama_moe_slot_runtime::impl::progressive_boot_step(int32_t max_chunks, 
                 (int) pager->resident_chunks(), (int) chunk_paging_full_budget_chunks,
                 chunk_paging_mapped_bytes / 1024.0 / 1024.0,
                 res.ram_stopped ? 1 : 0);
+        if (llama_moe::should_try_frid_reentry_after_progressive_boot(
+                res.completed_now, res.ram_stopped, in_shared_tick,
+                full_resident_identity_active.load(std::memory_order_acquire))) {
+            try_reenter_full_resident_identity();
+        }
         if (prewarm_enabled && !prewarm_ready && !model.moe_phase_reuse() && !in_shared_tick) {
             prewarm_windows(-1);
         }

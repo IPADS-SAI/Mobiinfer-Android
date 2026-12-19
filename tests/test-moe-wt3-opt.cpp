@@ -985,16 +985,16 @@ static void test_adaptive_speculative_controller() {
         assert(default_adaptive_draft_n_max_cap(mc, 10200) == 3);
 
         // MiniCPM5-15B-A2.5B DSpark calibrated defaults: n_max=5, p_min=0.30, adaptive ON,
-        // n_base/n_max_cap tiered (5/6 >= 10GB, 4/4 8-9.9GB, 3/3 < 8GB), p_min_ext=0.45, DDTree OFF.
+        // n_base/n_max_cap tiered (5/7 >= 10GB, 4/4 8-9.9GB, 3/3 < 8GB), p_min_ext=0.45, DDTree OFF.
         DraftDefaultsInput mc5{};
         mc5.is_dspark = true; mc5.minicpm5 = true;
         assert(default_draft_n_max(mc5) == 5);
         assert(default_draft_p_min(mc5) == 0.30f);
         assert(default_adaptive_draft_enabled(mc5));
         assert(default_adaptive_draft_n_base(mc5, 12400) == 5);
-        assert(default_adaptive_draft_n_max_cap(mc5, 12400) == 6);
+        assert(default_adaptive_draft_n_max_cap(mc5, 12400) == 7);
         assert(default_adaptive_draft_n_base(mc5, 10000) == 5);
-        assert(default_adaptive_draft_n_max_cap(mc5, 10000) == 6);
+        assert(default_adaptive_draft_n_max_cap(mc5, 10000) == 7);
         assert(default_adaptive_draft_n_base(mc5, 8900) == 4);
         assert(default_adaptive_draft_n_max_cap(mc5, 8900) == 4);
         assert(default_adaptive_draft_n_base(mc5, 8000) == 4);
