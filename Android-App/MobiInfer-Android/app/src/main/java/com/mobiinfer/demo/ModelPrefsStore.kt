@@ -39,6 +39,7 @@ object ModelPrefsStore {
     const val KEY_ENABLE_THINKING = "enable_thinking"
     const val KEY_SAMPLING_TEMPERATURE = "sampling_temperature"
     const val KEY_RESIDUAL_ADAPTER_ENABLED = "qwen4_residual_adapter_enabled"
+    const val KEY_RESIDUAL_ADAPTER_ENABLED_PREFIX = "residual_adapter_enabled_"
     const val KEY_LOCAL_API_PORT = "local_api_port"
     const val KEY_LOCAL_API_LAN_ENABLED = "local_api_lan_enabled"
 
@@ -576,13 +577,50 @@ object ModelPrefsStore {
         return sanitized
     }
 
-    /** Optional Qwen4 runtime residual projection adapter (default OFF). */
+    /**
+     * SharedPreferences key storing the residual-adapter toggle for [spec].
+     * Qwen4 retains the legacy `qwen4_residual_adapter_enabled` key for seamless upgrades;
+     * every other family uses its own isolated `residual_adapter_enabled_<family>` key.
+     */
+    fun residualAdapterPrefKey(spec: ResidualAdapterManager.AdapterSpec): String =
+        if (spec.key == ResidualAdapterManager.QWEN4.key) {
+            KEY_RESIDUAL_ADAPTER_ENABLED
+        } else {
+            "$KEY_RESIDUAL_ADAPTER_ENABLED_PREFIX${spec.key}"
+        }
+
+    fun residualAdapterPrefKeyForModel(modelId: String?): String? =
+        ResidualAdapterManager.adapterForModelId(modelId)?.let { residualAdapterPrefKey(it) }
+
+    /** Optional per-family runtime residual projection adapter (default OFF). */
+    fun isResidualAdapterEnabled(context: Context, modelId: String?): Boolean =
+        isResidualAdapterEnabled(prefs(context), modelId)
+
+    internal fun isResidualAdapterEnabled(preferences: SharedPreferences, modelId: String?): Boolean {
+        val key = residualAdapterPrefKeyForModel(modelId) ?: return false
+        return preferences.getBoolean(key, DEFAULT_RESIDUAL_ADAPTER_ENABLED)
+    }
+
+    fun setResidualAdapterEnabled(context: Context, modelId: String?, enabled: Boolean) =
+        setResidualAdapterEnabled(prefs(context), modelId, enabled)
+
+    internal fun setResidualAdapterEnabled(
+        preferences: SharedPreferences,
+        modelId: String?,
+        enabled: Boolean,
+    ) {
+        val key = residualAdapterPrefKeyForModel(modelId) ?: return
+        preferences.edit().putBoolean(key, enabled).apply()
+    }
+
+    /** Legacy Qwen4-default overload retained for backwards compatibility. */
     fun isResidualAdapterEnabled(context: Context): Boolean =
         isResidualAdapterEnabled(prefs(context))
 
     internal fun isResidualAdapterEnabled(preferences: SharedPreferences): Boolean =
         preferences.getBoolean(KEY_RESIDUAL_ADAPTER_ENABLED, DEFAULT_RESIDUAL_ADAPTER_ENABLED)
 
+    /** Legacy Qwen4-default overload retained for backwards compatibility. */
     fun setResidualAdapterEnabled(context: Context, enabled: Boolean) =
         setResidualAdapterEnabled(prefs(context), enabled)
 

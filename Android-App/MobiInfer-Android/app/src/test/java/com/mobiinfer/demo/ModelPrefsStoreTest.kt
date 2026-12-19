@@ -591,4 +591,41 @@ class ModelPrefsStoreTest {
         assertEquals(empty, freshEmpty)
         assertFalse(shouldPromptEmpty)
     }
+
+    @Test
+    fun residualAdapterPrefKeysArePerFamilyWithLegacyQwen4Compatibility() {
+        assertEquals(
+            "qwen4_residual_adapter_enabled",
+            ModelPrefsStore.residualAdapterPrefKey(ResidualAdapterManager.QWEN4)
+        )
+        assertEquals(
+            "residual_adapter_enabled_minicpm5",
+            ModelPrefsStore.residualAdapterPrefKey(ResidualAdapterManager.MINICPM5)
+        )
+        assertEquals(
+            "residual_adapter_enabled_minicpm-v-4_7",
+            ModelPrefsStore.residualAdapterPrefKey(ResidualAdapterManager.MINICPM_V47)
+        )
+        assertEquals(
+            "residual_adapter_enabled_qwen35",
+            ModelPrefsStore.residualAdapterPrefKey(ResidualAdapterManager.QWEN35)
+        )
+        assertEquals(
+            null,
+            ModelPrefsStore.residualAdapterPrefKeyForModel("sage-a1.5")
+        )
+
+        val prefs = FakeSharedPreferences()
+        // Pre-existing Qwen4 upgrade state migrates seamlessly without affecting other families.
+        prefs.data[ModelPrefsStore.KEY_RESIDUAL_ADAPTER_ENABLED] = true
+        assertTrue(ModelPrefsStore.isResidualAdapterEnabled(prefs, "qwen4-35b-a3b-q2k"))
+        assertFalse(ModelPrefsStore.isResidualAdapterEnabled(prefs, "minicpm5-15b-a2.5b-q3k-compact"))
+        assertFalse(ModelPrefsStore.isResidualAdapterEnabled(prefs, "minicpm-v-4_7"))
+        assertFalse(ModelPrefsStore.isResidualAdapterEnabled(prefs, "qwen35-35b-a3b-q2k"))
+
+        ModelPrefsStore.setResidualAdapterEnabled(prefs, "minicpm-v-4_7", true)
+        assertEquals(true, prefs.data["residual_adapter_enabled_minicpm-v-4_7"])
+        assertTrue(ModelPrefsStore.isResidualAdapterEnabled(prefs, "q2k-full"))
+        assertFalse(ModelPrefsStore.isResidualAdapterEnabled(prefs, "minicpm5-15b-a2.5b-q40"))
+    }
 }

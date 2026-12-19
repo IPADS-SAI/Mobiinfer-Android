@@ -154,6 +154,50 @@ object ResidualAdapterManager {
         return isApplicableModelId(modelId)
     }
 
+    /**
+     * Returns `true` only when a live native residual-projection update for [targetModelId]
+     * should be pushed to the currently loaded model [loadedModelId]: both must resolve to
+     * the same adapter family and the loaded model must be an applicable Hexagon NPU MoE model.
+     */
+    fun shouldApplyLiveToLoadedModel(
+        targetModelId: String?,
+        loadedModelId: String?,
+        loadedBackend: RuntimeBackend?,
+        loadedIsMoe: Boolean,
+    ): Boolean {
+        val targetSpec = adapterForModelId(targetModelId) ?: return false
+        val loadedSpec = adapterForModelId(loadedModelId) ?: return false
+        if (loadedSpec.key != targetSpec.key) return false
+        return isApplicableLoadedModel(loadedModelId, loadedBackend, loadedIsMoe)
+    }
+
+    /**
+     * Returns `true` iff [modelId] belongs to a supported residual adapter family,
+     * [prefEnabled] is enabled for that family, AND its verified `edit.safetensors`
+     * file is present on disk under [filesDir].
+     */
+    fun isEffectiveUiSwitchChecked(
+        filesDir: File,
+        modelId: String?,
+        prefEnabled: Boolean,
+    ): Boolean {
+        if (!prefEnabled) return false
+        val spec = adapterForModelId(modelId) ?: return false
+        return isEffectiveUiSwitchChecked(
+            file = adapterFile(filesDir, spec),
+            expectedSizeBytes = spec.expectedSizeBytes,
+            expectedSha256 = spec.expectedSha256,
+            prefEnabled = true,
+        )
+    }
+
+    internal fun isEffectiveUiSwitchChecked(
+        file: File,
+        expectedSizeBytes: Long,
+        expectedSha256: String,
+        prefEnabled: Boolean,
+    ): Boolean = prefEnabled && isVerifiedOnDisk(file, expectedSizeBytes, expectedSha256)
+
     /** Shared adapter path under the app's private files directory. */
     fun adapterFile(filesDir: File, spec: AdapterSpec = QWEN4): File =
         File(File(filesDir, spec.relativeDir), ADAPTER_FILE_NAME)
