@@ -387,6 +387,186 @@ class ResidualAdapterManagerTest {
         assertFalse(ModelPrefsStore.isResidualAdapterEnabled(prefs))
     }
 
+    @Test
+    fun perFamilyPrefsAreIsolatedAndPreserveLegacyQwen4Key() {
+        val prefs = InMemorySharedPreferences()
+
+        // Enabling legacy Qwen4 key turns on all Qwen4 tiers ONLY — never bleeds into other families.
+        ModelPrefsStore.setResidualAdapterEnabled(prefs, true)
+        assertTrue(ModelPrefsStore.isResidualAdapterEnabled(prefs, "qwen4-35b-a3b-q2k"))
+        assertTrue(ModelPrefsStore.isResidualAdapterEnabled(prefs, "qwen4-35b-a3b-q40"))
+        assertTrue(ModelPrefsStore.isResidualAdapterEnabled(prefs, "qwen4-35b-a3b-gsq-rco-q3k"))
+        assertFalse(ModelPrefsStore.isResidualAdapterEnabled(prefs, "minicpm5-15b-a2.5b-q3k-compact"))
+        assertFalse(ModelPrefsStore.isResidualAdapterEnabled(prefs, "minicpm5-15b-a2.5b-q40"))
+        assertFalse(ModelPrefsStore.isResidualAdapterEnabled(prefs, "minicpm-v-4_7"))
+        assertFalse(ModelPrefsStore.isResidualAdapterEnabled(prefs, "q2k-full"))
+        assertFalse(ModelPrefsStore.isResidualAdapterEnabled(prefs, "qwen35-35b-a3b-q2k"))
+
+        // Enabling MiniCPM5 shares across MiniCPM5 tiers only and uses its own key.
+        ModelPrefsStore.setResidualAdapterEnabled(prefs, "minicpm5-15b-a2.5b-q3k-compact", true)
+        assertTrue(ModelPrefsStore.isResidualAdapterEnabled(prefs, "minicpm5-15b-a2.5b-q3k-compact"))
+        assertTrue(ModelPrefsStore.isResidualAdapterEnabled(prefs, "minicpm5-15b-a2.5b-q40"))
+        assertFalse(ModelPrefsStore.isResidualAdapterEnabled(prefs, "minicpm-v-4_7"))
+        assertFalse(ModelPrefsStore.isResidualAdapterEnabled(prefs, "qwen35-35b-a3b"))
+
+        // Disabling Qwen4 via per-model overload leaves MiniCPM5 enabled and updates legacy key.
+        ModelPrefsStore.setResidualAdapterEnabled(prefs, "qwen4-35b-a3b-q40", false)
+        assertFalse(ModelPrefsStore.isResidualAdapterEnabled(prefs))
+        assertFalse(ModelPrefsStore.isResidualAdapterEnabled(prefs, "qwen4-35b-a3b-q2k"))
+        assertTrue(ModelPrefsStore.isResidualAdapterEnabled(prefs, "minicpm5-15b-a2.5b-q40"))
+
+        // Unsupported model IDs never persist and always read false.
+        ModelPrefsStore.setResidualAdapterEnabled(prefs, "sage-a1.5", true)
+        assertFalse(ModelPrefsStore.isResidualAdapterEnabled(prefs, "sage-a1.5"))
+        assertFalse(ModelPrefsStore.isResidualAdapterEnabled(prefs, null))
+    }
+
+    @Test
+    fun liveApplyGateAllowsSameFamilyOnlyAndBlocksCrossFamilyMismatch() {
+        // Same family (even different quant tier) -> apply live with zero reload.
+        assertTrue(
+            ResidualAdapterManager.shouldApplyLiveToLoadedModel(
+                targetModelId = "qwen4-35b-a3b-q40",
+                loadedModelId = "qwen4-35b-a3b-q2k",
+                loadedBackend = RuntimeBackend.NPU_HEXAGON,
+                loadedIsMoe = true,
+            )
+        )
+        assertTrue(
+            ResidualAdapterManager.shouldApplyLiveToLoadedModel(
+                targetModelId = "minicpm5-15b-a2.5b-q40",
+                loadedModelId = "minicpm5-15b-a2.5b-q3k-compact",
+                loadedBackend = RuntimeBackend.NPU_HEXAGON,
+                loadedIsMoe = true,
+            )
+        )
+        assertTrue(
+            ResidualAdapterManager.shouldApplyLiveToLoadedModel(
+                targetModelId = "q2k-full",
+                loadedModelId = "minicpm-v-4_7",
+                loadedBackend = RuntimeBackend.NPU_HEXAGON,
+                loadedIsMoe = true,
+            )
+        )
+
+        // Cross-family mismatch -> MUST NOT push target adapter onto loaded other-family model!
+        assertFalse(
+            ResidualAdapterManager.shouldApplyLiveToLoadedModel(
+                targetModelId = "minicpm5-15b-a2.5b-q3k-compact",
+                loadedModelId = "qwen4-35b-a3b-q2k",
+                loadedBackend = RuntimeBackend.NPU_HEXAGON,
+                loadedIsMoe = true,
+            )
+        )
+        assertFalse(
+            ResidualAdapterManager.shouldApplyLiveToLoadedModel(
+                targetModelId = "qwen35-35b-a3b-q2k",
+                loadedModelId = "minicpm-v-4_7",
+                loadedBackend = RuntimeBackend.NPU_HEXAGON,
+                loadedIsMoe = true,
+            )
+        )
+
+        // No loaded model, non-NPU backend, non-MoE, or unsupported model -> do not push live.
+        assertFalse(
+            ResidualAdapterManager.shouldApplyLiveToLoadedModel(
+                targetModelId = "qwen4-35b-a3b-q2k",
+                loadedModelId = null,
+                loadedBackend = RuntimeBackend.NPU_HEXAGON,
+                loadedIsMoe = false,
+            )
+        )
+        assertFalse(
+            ResidualAdapterManager.shouldApplyLiveToLoadedModel(
+                targetModelId = "qwen4-35b-a3b-q2k",
+                loadedModelId = "qwen4-35b-a3b-q2k",
+                loadedBackend = RuntimeBackend.GPU_VULKAN,
+                loadedIsMoe = true,
+            )
+        )
+        assertFalse(
+            ResidualAdapterManager.shouldApplyLiveToLoadedModel(
+                targetModelId = "qwen4-35b-a3b-q2k",
+                loadedModelId = "qwen4-35b-a3b-q2k",
+                loadedBackend = RuntimeBackend.NPU_HEXAGON,
+                loadedIsMoe = false,
+            )
+        )
+        assertFalse(
+            ResidualAdapterManager.shouldApplyLiveToLoadedModel(
+                targetModelId = "sage-a1.5",
+                loadedModelId = "qwen4-35b-a3b-q2k",
+                loadedBackend = RuntimeBackend.NPU_HEXAGON,
+                loadedIsMoe = true,
+            )
+        )
+    }
+
+    @Test
+    fun effectiveUiSwitchCheckedRequiresBothPrefAndVerifiedFileOnDisk() {
+        val filesDir = tempFolder.newFolder("ui_checked_files")
+
+        // Pref true but file missing -> MUST show unchecked (never false-positive green toggle).
+        assertFalse(
+            ResidualAdapterManager.isEffectiveUiSwitchChecked(
+                filesDir = filesDir,
+                modelId = "minicpm5-15b-a2.5b-q3k-compact",
+                prefEnabled = true,
+            )
+        )
+        // Corrupt / wrong-size file at the expected location -> still unchecked.
+        val mcFile = ResidualAdapterManager.adapterFile(filesDir, ResidualAdapterManager.MINICPM5)
+        mcFile.parentFile!!.mkdirs()
+        mcFile.writeBytes(ByteArray(128) { 0x42 })
+        assertFalse(
+            ResidualAdapterManager.isEffectiveUiSwitchChecked(
+                filesDir = filesDir,
+                modelId = "minicpm5-15b-a2.5b-q3k-compact",
+                prefEnabled = true,
+            )
+        )
+        // Unsupported model -> always unchecked.
+        assertFalse(
+            ResidualAdapterManager.isEffectiveUiSwitchChecked(
+                filesDir = filesDir,
+                modelId = "sage-a1.5",
+                prefEnabled = true,
+            )
+        )
+
+        // Exact verified payload on disk: checked iff prefEnabled == true.
+        val validPayload = ByteArray(1024) { i -> ((i * 29 + 11) and 0xFF).toByte() }
+        val validSha = sha256Hex(validPayload)
+        val verifiedFile = File(filesDir, "verified_edit.safetensors").apply { writeBytes(validPayload) }
+        assertTrue(
+            ResidualAdapterManager.isEffectiveUiSwitchChecked(
+                file = verifiedFile,
+                expectedSizeBytes = validPayload.size.toLong(),
+                expectedSha256 = validSha,
+                prefEnabled = true,
+            )
+        )
+        assertFalse(
+            ResidualAdapterManager.isEffectiveUiSwitchChecked(
+                file = verifiedFile,
+                expectedSizeBytes = validPayload.size.toLong(),
+                expectedSha256 = validSha,
+                prefEnabled = false,
+            )
+        )
+        // Flipping 1 byte corrupts SHA-256 -> drops back to unchecked.
+        val corrupted = validPayload.copyOf().also { it[0] = (it[0].toInt() xor 0x01).toByte() }
+        verifiedFile.writeBytes(corrupted)
+        assertFalse(
+            ResidualAdapterManager.isEffectiveUiSwitchChecked(
+                file = verifiedFile,
+                expectedSizeBytes = validPayload.size.toLong(),
+                expectedSha256 = validSha,
+                prefEnabled = true,
+            )
+        )
+    }
+
     private suspend fun withLoopbackServer(block: suspend (HttpServer) -> Unit) {
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         server.start()

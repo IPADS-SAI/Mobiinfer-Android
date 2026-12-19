@@ -353,8 +353,14 @@ class LlamaEngine private constructor(
         fun isResidualAdapterEnabled(context: Context): Boolean =
             ModelPrefsStore.isResidualAdapterEnabled(context)
 
+        fun isResidualAdapterEnabled(context: Context, modelId: String?): Boolean =
+            ModelPrefsStore.isResidualAdapterEnabled(context, modelId)
+
         fun setResidualAdapterEnabledPref(context: Context, enabled: Boolean) =
             ModelPrefsStore.setResidualAdapterEnabled(context, enabled)
+
+        fun setResidualAdapterEnabledPref(context: Context, modelId: String?, enabled: Boolean) =
+            ModelPrefsStore.setResidualAdapterEnabled(context, modelId, enabled)
 
         fun isResidualAdapterApplicable(model: ModelInfo?, backend: RuntimeBackend? = null): Boolean =
             ResidualAdapterManager.isApplicableModel(model, backend)
@@ -2271,38 +2277,56 @@ class LlamaEngine private constructor(
         setSamplingTemperature(context, temp)
 
     /**
-     * Applies or disables the optional residual projection adapter for the loaded
-     * model live on [llamaDispatcher] with zero model reload. Never applies an
-     * adapter to an unsupported or non-Hexagon-NPU model.
+     * Applies or disables the optional residual projection adapter for [targetModelId]
+     * live on [llamaDispatcher] with zero model reload when the currently loaded model
+     * belongs to the same adapter family. When no model is loaded or a different model
+     * family is loaded, leaves the loaded runtime untouched and returns `true` so the
+     * caller can persist [targetModelId]'s per-family preference for its next load.
      */
-    suspend fun applyResidualAdapterLive(enabled: Boolean, verifiedPath: String?): Boolean =
+    suspend fun applyResidualAdapterLive(
+        targetModelId: String,
+        enabled: Boolean,
+        verifiedPath: String?,
+    ): Boolean =
         withContext(llamaDispatcher) {
+            val targetSpec = ResidualAdapterManager.adapterForModelId(targetModelId)
+                ?: return@withContext !enabled
+            if (enabled && verifiedPath.isNullOrEmpty()) {
+                return@withContext false
+            }
             if (!nativeLoaded || _nativeCallTimedOut) {
                 return@withContext true
             }
             val currentId = loadedModelId
-            if (currentId != null) {
-                if (!ResidualAdapterManager.isApplicableLoadedModel(
-                        currentId, getLoadedBackend(), loadedModelIsMoe
-                    )
-                ) {
-                    return@withContext true
-                }
-                val defaultScale = ResidualAdapterManager.adapterForModelId(currentId)?.defaultScale
-                    ?: ResidualAdapterManager.DEFAULT_SCALE
+            if (ResidualAdapterManager.shouldApplyLiveToLoadedModel(
+                    targetModelId = targetModelId,
+                    loadedModelId = currentId,
+                    loadedBackend = getLoadedBackend(),
+                    loadedIsMoe = loadedModelIsMoe,
+                )
+            ) {
                 if (enabled) {
-                    val path = verifiedPath?.takeIf { it.isNotEmpty() } ?: return@withContext false
-                    val rc = setResidualProjectionNative(path, defaultScale)
-                    Log.i(TAG, "residual_adapter live enable (model=$currentId, scale=$defaultScale, rc=$rc)")
+                    val path = verifiedPath!!
+                    val rc = setResidualProjectionNative(path, targetSpec.defaultScale)
+                    Log.i(
+                        TAG,
+                        "residual_adapter live enable (target=$targetModelId, loaded=$currentId, family=${targetSpec.key}, scale=${targetSpec.defaultScale}, rc=$rc)"
+                    )
                     return@withContext rc == 0
                 } else {
                     val rc = setResidualProjectionNative("", ResidualAdapterManager.DISABLED_SCALE)
-                    Log.i(TAG, "residual_adapter live disable (model=$currentId, rc=$rc)")
+                    Log.i(
+                        TAG,
+                        "residual_adapter live disable (target=$targetModelId, loaded=$currentId, family=${targetSpec.key}, rc=$rc)"
+                    )
                     return@withContext rc == 0
                 }
             }
-            if (!enabled) {
-                setResidualProjectionNative("", ResidualAdapterManager.DISABLED_SCALE)
+            if (currentId != null) {
+                Log.i(
+                    TAG,
+                    "residual_adapter deferred (target=$targetModelId, family=${targetSpec.key}, loaded=$currentId, enabled=$enabled)"
+                )
             }
             true
         }
@@ -2312,7 +2336,7 @@ class LlamaEngine private constructor(
         val spec = ResidualAdapterManager.adapterForModelId(modelInfo.id)
         val applicable = spec != null &&
             ResidualAdapterManager.isApplicableModel(modelInfo, getActiveBackend())
-        if (!applicable || !isResidualAdapterEnabled(context)) {
+        if (!applicable || !isResidualAdapterEnabled(context, modelInfo.id)) {
             setResidualProjectionNative("", ResidualAdapterManager.DISABLED_SCALE)
             return
         }

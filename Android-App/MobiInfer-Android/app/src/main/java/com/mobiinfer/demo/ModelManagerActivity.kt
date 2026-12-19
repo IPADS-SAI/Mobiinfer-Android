@@ -87,6 +87,8 @@ class ModelManagerActivity : AppCompatActivity() {
     private var updatingLocalApiThinkingSwitch = false
     private var updatingResidualAdapterSwitch = false
     private var residualAdapterJob: Job? = null
+    private var residualAdapterRefreshJob: Job? = null
+    private var lastDisplayedResidualAdapterFamily: String? = null
     private var benchmarkJob: Job? = null
     private var benchmarkDialog: AlertDialog? = null
     private var logViewerDialog: AlertDialog? = null
@@ -1476,36 +1478,85 @@ class ModelManagerActivity : AppCompatActivity() {
         updatingResidualAdapterSwitch = false
     }
 
+    /**
+     * Synchronizes the residual adapter switch to the effective state of [modelId]:
+     * unchecked immediately when the family pref is OFF (zero disk I/O), and verified
+     * off-main via SHA-256 when the family pref is ON so a missing or corrupted file
+     * never presents as a false-positive enabled switch.
+     */
+    private fun refreshResidualAdapterUi(modelId: String) {
+        residualAdapterRefreshJob?.cancel()
+        residualAdapterRefreshJob = null
+        val targetFamily = ResidualAdapterManager.adapterForModelId(modelId)?.key
+        val familyChanged = targetFamily != lastDisplayedResidualAdapterFamily
+        lastDisplayedResidualAdapterFamily = targetFamily
+
+        val prefEnabled = LlamaEngine.isResidualAdapterEnabled(this, modelId)
+        if (!prefEnabled || targetFamily == null) {
+            setResidualAdapterCheckedProgrammatically(false)
+            return
+        }
+        if (familyChanged) {
+            setResidualAdapterCheckedProgrammatically(false)
+        }
+        val filesDir = applicationContext.filesDir
+        residualAdapterRefreshJob = lifecycleScope.launch {
+            val checked = withContext(Dispatchers.IO) {
+                ResidualAdapterManager.isEffectiveUiSwitchChecked(
+                    filesDir = filesDir,
+                    modelId = modelId,
+                    prefEnabled = true,
+                )
+            }
+            if (!isDestroyed && !isFinishing &&
+                residualAdapterJob?.isActive != true &&
+                LlamaEngine.getSelectedModel(this@ModelManagerActivity).id == modelId
+            ) {
+                setResidualAdapterCheckedProgrammatically(checked)
+            }
+        }
+    }
+
     private fun setupResidualAdapter() {
         val toggle = findViewById<MaterialSwitch>(R.id.switch_residual_adapter)
         val statusView = findViewById<TextView>(R.id.tv_residual_adapter_status)
 
-        setResidualAdapterCheckedProgrammatically(LlamaEngine.isResidualAdapterEnabled(this))
         statusView.visibility = View.GONE
+        refreshResidualAdapterUi(LlamaEngine.getSelectedModel(this).id)
 
         toggle.setOnCheckedChangeListener { _, enabled ->
             if (updatingResidualAdapterSwitch) return@setOnCheckedChangeListener
+            residualAdapterRefreshJob?.cancel()
+            residualAdapterRefreshJob = null
             residualAdapterJob?.cancel()
             toggle.isEnabled = false
+            val selectedModelId = LlamaEngine.getSelectedModel(this@ModelManagerActivity).id
 
             if (enabled) {
                 statusView.visibility = View.VISIBLE
-                val selectedModelId = LlamaEngine.getSelectedModel(this@ModelManagerActivity).id
                 residualAdapterJob = lifecycleScope.launch {
+                    val currentJob = coroutineContext[Job]
                     try {
                         val file = ResidualAdapterManager.ensureDownloaded(applicationContext, selectedModelId)
                         val applied = withContext(NonCancellable) {
                             val ok = engine.applyResidualAdapterLive(
+                                targetModelId = selectedModelId,
                                 enabled = true,
                                 verifiedPath = file.absolutePath,
                             )
                             if (ok) {
-                                LlamaEngine.setResidualAdapterEnabledPref(applicationContext, true)
+                                LlamaEngine.setResidualAdapterEnabledPref(
+                                    applicationContext,
+                                    selectedModelId,
+                                    true,
+                                )
                             }
                             ok
                         }
+                        val stillSelected = !isDestroyed && !isFinishing &&
+                            LlamaEngine.getSelectedModel(this@ModelManagerActivity).id == selectedModelId
                         if (applied) {
-                            if (!isDestroyed && !isFinishing) {
+                            if (stillSelected) {
                                 Toast.makeText(
                                     this@ModelManagerActivity,
                                     R.string.residual_adapter_enabled_toast,
@@ -1513,8 +1564,12 @@ class ModelManagerActivity : AppCompatActivity() {
                                 ).show()
                             }
                         } else {
-                            LlamaEngine.setResidualAdapterEnabledPref(applicationContext, false)
-                            if (!isDestroyed && !isFinishing) {
+                            LlamaEngine.setResidualAdapterEnabledPref(
+                                applicationContext,
+                                selectedModelId,
+                                false,
+                            )
+                            if (stillSelected) {
                                 setResidualAdapterCheckedProgrammatically(false)
                                 Toast.makeText(
                                     this@ModelManagerActivity,
@@ -1526,8 +1581,14 @@ class ModelManagerActivity : AppCompatActivity() {
                     } catch (e: CancellationException) {
                         throw e
                     } catch (_: Exception) {
-                        LlamaEngine.setResidualAdapterEnabledPref(applicationContext, false)
-                        if (!isDestroyed && !isFinishing) {
+                        LlamaEngine.setResidualAdapterEnabledPref(
+                            applicationContext,
+                            selectedModelId,
+                            false,
+                        )
+                        if (!isDestroyed && !isFinishing &&
+                            LlamaEngine.getSelectedModel(this@ModelManagerActivity).id == selectedModelId
+                        ) {
                             setResidualAdapterCheckedProgrammatically(false)
                             Toast.makeText(
                                 this@ModelManagerActivity,
@@ -1536,7 +1597,7 @@ class ModelManagerActivity : AppCompatActivity() {
                             ).show()
                         }
                     } finally {
-                        if (!isDestroyed && !isFinishing) {
+                        if (!isDestroyed && !isFinishing && residualAdapterJob === currentJob) {
                             statusView.visibility = View.GONE
                             toggle.isEnabled = true
                         }
@@ -1545,12 +1606,23 @@ class ModelManagerActivity : AppCompatActivity() {
             } else {
                 statusView.visibility = View.GONE
                 residualAdapterJob = lifecycleScope.launch {
+                    val currentJob = coroutineContext[Job]
                     try {
                         withContext(NonCancellable) {
-                            LlamaEngine.setResidualAdapterEnabledPref(applicationContext, false)
-                            engine.applyResidualAdapterLive(enabled = false, verifiedPath = null)
+                            LlamaEngine.setResidualAdapterEnabledPref(
+                                applicationContext,
+                                selectedModelId,
+                                false,
+                            )
+                            engine.applyResidualAdapterLive(
+                                targetModelId = selectedModelId,
+                                enabled = false,
+                                verifiedPath = null,
+                            )
                         }
-                        if (!isDestroyed && !isFinishing) {
+                        if (!isDestroyed && !isFinishing &&
+                            LlamaEngine.getSelectedModel(this@ModelManagerActivity).id == selectedModelId
+                        ) {
                             Toast.makeText(
                                 this@ModelManagerActivity,
                                 R.string.residual_adapter_disabled_toast,
@@ -1560,7 +1632,7 @@ class ModelManagerActivity : AppCompatActivity() {
                     } catch (e: CancellationException) {
                         throw e
                     } finally {
-                        if (!isDestroyed && !isFinishing) {
+                        if (!isDestroyed && !isFinishing && residualAdapterJob === currentJob) {
                             toggle.isEnabled = true
                         }
                     }
@@ -1760,13 +1832,11 @@ class ModelManagerActivity : AppCompatActivity() {
         }
         if (model.id != previous.id) {
             LlamaEngine.setSelectedModel(this, model.id)
-            if (!ResidualAdapterManager.isApplicableModel(model, LlamaEngine.getActiveBackend())) {
-                residualAdapterJob?.cancel()
-                residualAdapterJob = null
-                findViewById<View>(R.id.tv_residual_adapter_status).visibility = View.GONE
-                findViewById<MaterialSwitch>(R.id.switch_residual_adapter).isEnabled = true
-                setResidualAdapterCheckedProgrammatically(LlamaEngine.isResidualAdapterEnabled(this))
-            }
+            residualAdapterJob?.cancel()
+            residualAdapterJob = null
+            findViewById<View>(R.id.tv_residual_adapter_status).visibility = View.GONE
+            findViewById<MaterialSwitch>(R.id.switch_residual_adapter).isEnabled = true
+            refreshResidualAdapterUi(model.id)
             lifecycleScope.launch {
                 engine.stopLocalApi()
                 refreshLocalApi()
@@ -2525,7 +2595,7 @@ class ModelManagerActivity : AppCompatActivity() {
         if (residualAdapterJob?.isActive != true) {
             findViewById<View>(R.id.tv_residual_adapter_status).visibility = View.GONE
             findViewById<MaterialSwitch>(R.id.switch_residual_adapter).isEnabled = true
-            setResidualAdapterCheckedProgrammatically(LlamaEngine.isResidualAdapterEnabled(this))
+            refreshResidualAdapterUi(LlamaEngine.getSelectedModel(this).id)
         }
         refreshKvSnapshotStats()
         if (findViewById<View>(R.id.settings_local_api_panel).isVisible || localApiPort > 0) {
@@ -2547,6 +2617,8 @@ class ModelManagerActivity : AppCompatActivity() {
     override fun onDestroy() {
         residualAdapterJob?.cancel()
         residualAdapterJob = null
+        residualAdapterRefreshJob?.cancel()
+        residualAdapterRefreshJob = null
         if (benchmarkJob?.isActive == true) {
             engine.cancelGeneration()
             benchmarkJob?.cancel()
