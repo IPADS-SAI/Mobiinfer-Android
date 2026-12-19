@@ -482,6 +482,12 @@ int64_t execute_paging_restore(Impl & self,
         }
     }
     if (alloc > 0) {
+        if (llama_moe::should_try_frid_reentry_after_pressure_restore(
+                alloc, plan.pool_mode,
+                self.full_resident_identity_active.load(std::memory_order_acquire),
+                self.pager->resident_chunks(), plan.full_budget)) {
+            self.try_reenter_full_resident_identity();
+        }
         self.pressure_high_since_us = 0;
         const int64_t gap_us = (target > 0 ? (int64_t) self.restore_gap_ms
                                            : (int64_t) cooldown_ms) * 1000;

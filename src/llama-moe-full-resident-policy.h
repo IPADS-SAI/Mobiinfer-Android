@@ -151,9 +151,34 @@ inline bool should_lend_chunks_for_elastic_compute(
     if (mem_avail_kib < 0) {
         return true;
     }
-    const int64_t extra_kib = (int64_t) ((extra_bytes + 1023u) / 1024u);
+    const uint64_t extra_kib = (uint64_t) (extra_bytes / 1024u) + (extra_bytes % 1024u != 0u ? 1u : 0u);
     const int64_t floor_kib = reserve_kib > 0 ? reserve_kib : (int64_t) 1536 * 1024;
-    return mem_avail_kib < floor_kib + extra_kib;
+    if (mem_avail_kib < floor_kib) {
+        return true;
+    }
+    return (uint64_t) (mem_avail_kib - floor_kib) < extra_kib;
+}
+
+// Whether pressure-recovery restore (`execute_paging_restore`) should attempt
+// FRID re-entry once non-pool chunk_paging finishes refilling to `full_budget`.
+inline bool should_try_frid_reentry_after_pressure_restore(
+        size_t  alloc_bytes,
+        bool    pool_mode,
+        bool    full_resident_identity,
+        int32_t resident_chunks,
+        int32_t full_budget) {
+    return alloc_bytes > 0 && !pool_mode && !full_resident_identity &&
+           full_budget > 0 && resident_chunks >= full_budget;
+}
+
+// Whether idle `progressive_boot_step()` completion (`!in_shared_tick`) should
+// attempt FRID re-entry (in-tick completion is handled by `chunk_paging_tick`).
+inline bool should_try_frid_reentry_after_progressive_boot(
+        bool completed_now,
+        bool ram_stopped,
+        bool in_shared_tick,
+        bool full_resident_identity) {
+    return completed_now && !ram_stopped && !in_shared_tick && !full_resident_identity;
 }
 
 // O(1) decode-boundary tick bypass while full_resident_identity is active under

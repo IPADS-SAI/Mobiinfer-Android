@@ -833,6 +833,39 @@ static void test_frid_elastic_compute_tick_and_reentry() {
               "FRID with unknown MemAvailable (< 0) must fail-safe to lending");
         CHECK(should_lend_chunks_for_elastic_compute(true, kExtra50MiB, 2000LL * 1024, 2048LL * 1024),
               "explicit higher reserve floor must be respected");
+        CHECK(should_lend_chunks_for_elastic_compute(true, SIZE_MAX, 8000LL * 1024, kReserve1536MiB),
+              "SIZE_MAX extra_bytes must not wrap to 0 and skip lending");
+        CHECK(should_lend_chunks_for_elastic_compute(true, 200u * 1024u, INT64_MAX - 50, INT64_MAX - 100),
+              "large reserve_kib + extra_kib must not overflow int64_t and skip lending");
+        CHECK(!should_lend_chunks_for_elastic_compute(true, 1024u, INT64_MAX, kReserve1536MiB),
+              "small extra_bytes with huge MemAvailable must keep FRID");
+    }
+
+    // 2b. Pressure-restore & idle progressive-boot FRID re-entry triggers.
+    {
+        CHECK(should_try_frid_reentry_after_pressure_restore(52u << 20, false, false, 108, 108),
+              "full pressure restore in non-pool mode must trigger FRID re-entry");
+        CHECK(!should_try_frid_reentry_after_pressure_restore(0, false, false, 108, 108),
+              "zero-byte pressure restore must not trigger FRID re-entry");
+        CHECK(!should_try_frid_reentry_after_pressure_restore(52u << 20, true, false, 108, 108),
+              "pool-mode pressure restore must not trigger FRID re-entry");
+        CHECK(!should_try_frid_reentry_after_pressure_restore(52u << 20, false, true, 108, 108),
+              "already-active FRID must not re-trigger on pressure restore");
+        CHECK(!should_try_frid_reentry_after_pressure_restore(52u << 20, false, false, 104, 108),
+              "partial pressure restore (< full_budget) must wait until full residency");
+        CHECK(!should_try_frid_reentry_after_pressure_restore(52u << 20, false, false, 108, 0),
+              "non-positive full_budget must not trigger FRID re-entry");
+
+        CHECK(should_try_frid_reentry_after_progressive_boot(true, false, false, false),
+              "idle progressive-boot completion without ram_stopped must trigger FRID re-entry");
+        CHECK(!should_try_frid_reentry_after_progressive_boot(false, false, false, false),
+              "incomplete progressive boot must not trigger FRID re-entry");
+        CHECK(!should_try_frid_reentry_after_progressive_boot(true, true, false, false),
+              "ram_stopped progressive boot must not trigger FRID re-entry");
+        CHECK(!should_try_frid_reentry_after_progressive_boot(true, false, true, false),
+              "in_shared_tick progressive boot delegates FRID re-entry to chunk_paging_tick");
+        CHECK(!should_try_frid_reentry_after_progressive_boot(true, false, false, true),
+              "already-active FRID must not re-trigger on progressive boot completion");
     }
 
     // 3. O(1) decode-boundary tick bypass while FRID is active.

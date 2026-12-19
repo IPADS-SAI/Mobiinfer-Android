@@ -3260,6 +3260,11 @@ int64_t llama_moe_slot_runtime::impl::progressive_boot_step(int32_t max_chunks, 
                 (int) pager->resident_chunks(), (int) chunk_paging_full_budget_chunks,
                 chunk_paging_mapped_bytes / 1024.0 / 1024.0,
                 res.ram_stopped ? 1 : 0);
+        if (llama_moe::should_try_frid_reentry_after_progressive_boot(
+                res.completed_now, res.ram_stopped, in_shared_tick,
+                full_resident_identity_active.load(std::memory_order_acquire))) {
+            try_reenter_full_resident_identity();
+        }
         if (prewarm_enabled && !prewarm_ready && !model.moe_phase_reuse() && !in_shared_tick) {
             prewarm_windows(-1);
         }
