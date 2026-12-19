@@ -2080,7 +2080,12 @@ class LlamaEngine private constructor(
             check(_state.value is LlamaState.Initialized) {
                 "Cannot load model in ${_state.value.javaClass.simpleName}!"
             }
-            val modelInfo = getSelectedModel(context)
+            val modelInfo = MainActivityLifecycleGuard.resolveModelForPath(
+                pathToModel = pathToModel,
+                selectedModel = getSelectedModel(context),
+                candidates = ModelInfo.ALL_KNOWN_MODELS,
+                modelPathFor = { modelPath(context, it) },
+            )
             try {
                 Log.i(TAG, "Checking access to model file... \n$pathToModel")
                 File(pathToModel).let {
@@ -2161,7 +2166,7 @@ class LlamaEngine private constructor(
                             // n_ctx to V46_CONTEXT_SIZE on prepare() and (b) pick the right
                             // assistant-turn prefix.  Mirrors iOS opt-r1, which routes the
                             // same hint through the MBMtmd bridge / MTMDParams.
-                            val mv = inferMinicpmvVersion(getSelectedModel(context))
+                            val mv = inferMinicpmvVersion(modelInfo)
                             setMinicpmvVersionNative(mv)
                             Log.i(TAG, "mmproj loaded successfully! minicpmv_version=$mv")
                         }
@@ -3509,11 +3514,11 @@ class LlamaEngine private constructor(
             appliedSystemPrompt = null
             _mmprojLoaded = false
             resetServerFirstStateLocked()
+            loadedModelId = null
             _state.value = LlamaState.UnloadingModel
             stopLocalApiNative()
             resetLocalApiState(stopService = true)
             unload()
-            loadedModelId = null
             loadedBackend = null
             loadedBackendDescription = ""
             _state.value = LlamaState.Initialized
@@ -3561,11 +3566,11 @@ class LlamaEngine private constructor(
                     appliedSystemPrompt = null
                     _mmprojLoaded = false
                     resetServerFirstStateLocked()
+                    loadedModelId = null
                     _state.value = LlamaState.UnloadingModel
                     stopLocalApiNative()
                     resetLocalApiState(stopService = true)
                     unload()
-                    loadedModelId = null
                     loadedBackend = null
                     loadedBackendDescription = ""
                     _state.value = LlamaState.Initialized

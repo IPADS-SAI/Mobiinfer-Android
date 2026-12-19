@@ -170,7 +170,9 @@ class MainActivity : AppCompatActivity() {
     private var pendingMediaFromShare = false
     private var isProcessingVideo = false
     private var hasAutoLoaded = false
-    private var loadedModelId: String? = null
+    /** Single source of truth for the model currently resident in [LlamaEngine]. */
+    private val loadedModelId: String?
+        get() = LlamaEngine.loadedModelId
     private var pendingPrompt: String? = null
     private var pendingDocument: DocumentTextExtractor.ExtractedDocument? = null
     private var downloadPromptId: Long = -1L
@@ -283,7 +285,6 @@ class MainActivity : AppCompatActivity() {
             isChatModelReady = { isModelReady },
             onChatModelUnloadedForImage = {
                 isModelReady = false
-                loadedModelId = null
             },
             llamaEngineProvider = { engine },
         )
@@ -674,7 +675,15 @@ class MainActivity : AppCompatActivity() {
             conversationAdapter.submit(list, currentConversationId)
 
             pendingRestore = restoreContext && loaded.isNotEmpty()
-            if (pendingRestore && ::engine.isInitialized && engine.state.value is LlamaState.ModelReady) {
+            if (pendingRestore &&
+                ::engine.isInitialized &&
+                engine.state.value is LlamaState.ModelReady &&
+                MainActivityLifecycleGuard.shouldSyncLoadedModelContext(
+                    engineIsReady = engine.isReady,
+                    engineLoadedModelId = loadedModelId,
+                    selectedModelId = selectedModel.id,
+                )
+            ) {
                 restoreCurrentConversationHistory()
             } else if (!isBusy()) {
                 enableInput(true)
@@ -1185,7 +1194,6 @@ class MainActivity : AppCompatActivity() {
             "Re-acquiring LlamaEngine (initialized=${::engine.isInitialized}, state=${currentState?.javaClass?.simpleName})"
         )
         isModelReady = false
-        loadedModelId = null
         lastSystemPromptHadImageTool = null
         engine = LlamaEngine.getInstance(applicationContext)
         updateDmaPaceMode(resumed = isActivityResumed)
@@ -1215,13 +1223,11 @@ class MainActivity : AppCompatActivity() {
                     is LlamaState.Uninitialized,
                     is LlamaState.Initializing -> {
                         isModelReady = false
-                        loadedModelId = null
                         lastSystemPromptHadImageTool = null
                         enableInput(false)
                     }
                     is LlamaState.Initialized -> {
                         isModelReady = false
-                        loadedModelId = null
                         showLoading(false)
                         syncSelectedModelUi()
                         updateUIForModelType()
@@ -1237,13 +1243,18 @@ class MainActivity : AppCompatActivity() {
                     }
                     is LlamaState.ModelReady -> {
                         isModelReady = true
-                        loadedModelId = LlamaEngine.getSelectedModel(applicationContext).id
                         showLoading(false)
                         if (generationJob?.isActive != true && contextRefreshJob?.isActive != true) {
                             enableInput(true)
                         }
                         updateUIForModelType()
-                        if (!prepareChatAfterSettingsLoad()) {
+                        val selectedId = LlamaEngine.getSelectedModel(applicationContext).id
+                        val loadedMatchesSelected = MainActivityLifecycleGuard.shouldSyncLoadedModelContext(
+                            engineIsReady = engine.isReady,
+                            engineLoadedModelId = loadedModelId,
+                            selectedModelId = selectedId,
+                        )
+                        if (!prepareChatAfterSettingsLoad() && loadedMatchesSelected) {
                             if (pendingRestore && !navigatingInternalActivity) {
                                 restoreCurrentConversationHistory()
                             } else if (!pendingRestore) {
@@ -1282,7 +1293,6 @@ class MainActivity : AppCompatActivity() {
                     }
                     is LlamaState.UnloadingModel -> {
                         isModelReady = false
-                        loadedModelId = null
                         enableInput(false)
                     }
                     is LlamaState.Error -> {
@@ -2040,7 +2050,7 @@ class MainActivity : AppCompatActivity() {
         if (!LlamaEngine.modelsExist(ctx, model)) return false
         return try {
             val mmproj = LlamaEngine.resolveEffectiveMmprojPath(ctx, model)
-            engine.loadModel(LlamaEngine.modelPath(ctx), mmproj)
+            engine.loadModel(LlamaEngine.modelPath(ctx, model), mmproj)
             applyChatSystemPrompt()
             // The lazy reload starts from an empty context: replay the
             // conversation (minus the turn being answered) so follow-ups and
@@ -2050,12 +2060,10 @@ class MainActivity : AppCompatActivity() {
             setImageReloadStatus(getString(R.string.tool_restoring_context))
             restoreHistoryForCurrentConversation()
             isModelReady = true
-            loadedModelId = model.id
             true
         } catch (e: Exception) {
             Log.e(TAG, "Failed to reload the chat model after image generation", e)
             isModelReady = false
-            loadedModelId = null
             false
         }
     }
@@ -2166,8 +2174,8 @@ class MainActivity : AppCompatActivity() {
     private fun loadDefaultModel() {
         val ctx = applicationContext
         val model = LlamaEngine.getSelectedModel(ctx)
-        val ggufFile = File(LlamaEngine.modelPath(ctx))
-        val mmprojPathStr = LlamaEngine.mmprojPath(ctx)
+        val ggufFile = File(LlamaEngine.modelPath(ctx, model))
+        val mmprojPathStr = ModelStorage.mmprojPath(ctx, model)
         val mmprojFile = mmprojPathStr?.let { File(it) }
 
         val ggufMissing = !ggufFile.exists()
@@ -2192,7 +2200,6 @@ class MainActivity : AppCompatActivity() {
                 val mmprojArg = LlamaEngine.resolveEffectiveMmprojPath(ctx, model)
                 engine.loadModel(ggufFile.absolutePath, mmprojArg)
                 applyChatSystemPrompt()
-                loadedModelId = model.id
             } catch (e: Exception) {
                 Log.e(TAG, "Error loading model", e)
                 runCatching { engine.unloadModel() }
@@ -2313,13 +2320,18 @@ class MainActivity : AppCompatActivity() {
             loadedMemoryBudgetMb = engine.getLoadedMemoryBudgetMb(),
             desiredMemoryBudgetMb = LlamaEngine.getEffectiveMemoryBudgetMb(applicationContext),
         )
-        val liveEngineReady = MainActivityLifecycleGuard.isLiveEngineReadyForSend(
-            activityModelReady = isModelReady,
-            engineInitialized = ::engine.isInitialized,
-            engineIsReady = ::engine.isInitialized && engine.isReady,
-            engineState = if (::engine.isInitialized) engine.state.value else null,
-        )
-        if (liveEngineReady && !reacquired && loadedModelId == selected.id && !budgetReload && !configStale) return true
+        if (MainActivityLifecycleGuard.shouldReuseLoadedModel(
+                activityModelReady = isModelReady,
+                engineInitialized = ::engine.isInitialized,
+                engineIsReady = ::engine.isInitialized && engine.isReady,
+                engineState = if (::engine.isInitialized) engine.state.value else null,
+                reacquired = reacquired,
+                engineLoadedModelId = loadedModelId,
+                selectedModelId = selected.id,
+                budgetReloadPending = budgetReload,
+                configStale = configStale,
+            )
+        ) return true
         pendingMediaUri = uri
         pendingMediaFromShare = fromShare
         if (!LlamaEngine.modelsExist(applicationContext, selected)) {
@@ -2573,7 +2585,19 @@ class MainActivity : AppCompatActivity() {
         val appliedTool = lastSystemPromptHadImageTool
         val promptStaleForTool = appliedTool != null &&
             appliedTool != LlamaEngine.isImageToolEnabled(applicationContext)
-        if (liveEngineReady && !reacquired && loadedModelId == selected.id && !budgetReload && !configStale && !promptStaleForTool) {
+        val canReuseLoadedModel = MainActivityLifecycleGuard.shouldReuseLoadedModel(
+            activityModelReady = isModelReady,
+            engineInitialized = ::engine.isInitialized,
+            engineIsReady = ::engine.isInitialized && engine.isReady,
+            engineState = if (::engine.isInitialized) engine.state.value else null,
+            reacquired = reacquired,
+            engineLoadedModelId = loadedModelId,
+            selectedModelId = selected.id,
+            budgetReloadPending = budgetReload,
+            configStale = configStale,
+            promptStaleForTool = promptStaleForTool,
+        )
+        if (canReuseLoadedModel) {
             clearAttachedDocument()
             sendPrompt(userMsg, attachedDoc = effectiveDoc, promptOverride = promptOverride)
             return
@@ -2865,8 +2889,8 @@ class MainActivity : AppCompatActivity() {
         (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
             .hideSoftInputFromWindow(etInput.windowToken, 0)
 
-        val ggufFile = File(LlamaEngine.modelPath(applicationContext))
         val selectedForLoad = LlamaEngine.getSelectedModel(applicationContext)
+        val ggufFile = File(LlamaEngine.modelPath(applicationContext, selectedForLoad))
         val mmprojFile = LlamaEngine.resolveEffectiveMmprojPath(applicationContext, selectedForLoad)?.let { File(it) }
         val effectivePendingDoc = pendingDoc?.refitToContext(
             LlamaEngine.getContextSize(applicationContext),
@@ -2936,7 +2960,6 @@ class MainActivity : AppCompatActivity() {
                 ) {
                     runCatching { engine.unloadModel() }
                     isModelReady = false
-                    loadedModelId = null
                 }
                 val mmprojArg = mmprojFile?.takeIf { it.exists() }?.absolutePath
                 engine.loadModel(ggufFile.absolutePath, mmprojArg)
@@ -2955,7 +2978,6 @@ class MainActivity : AppCompatActivity() {
                     chatAdapter.clearActiveAiMessage()
                     if (placeholderId >= 0) removeMessage(placeholderId)
                     isModelReady = true
-                    loadedModelId = LlamaEngine.getSelectedModel(applicationContext).id
                     updateUIForModelType()
                     pendingPrompt = null
                     pendingDocument = null
@@ -3127,7 +3149,6 @@ class MainActivity : AppCompatActivity() {
                     removeMessage(aiMsgId)
                     ensureLiveEngineInstance()
                     isModelReady = false
-                    loadedModelId = null
                     lastSystemPromptHadImageTool = null
                     enableInput(true)
                 }
@@ -3417,7 +3438,6 @@ class MainActivity : AppCompatActivity() {
                 lifecycleScope.launch {
                     runCatching { engine.unloadModel() }
                     isModelReady = false
-                    loadedModelId = null
                     Toast.makeText(
                         this@MainActivity,
                         R.string.config_reload_for_prompt,
@@ -3427,16 +3447,39 @@ class MainActivity : AppCompatActivity() {
             }
         }
         // Selection is lazy: a model switch (here or on the model manager page)
-        // only updates the title/selection.  The engine keeps whatever model it
+        // only updates the title/selection. The engine keeps whatever model it
         // currently has until the next request, which then unloads + loads the
-        // selected model.
+        // selected model. loadedModelId is read strictly from LlamaEngine so
+        // handleUserInput() always detects loadedModelId != selected.id.
+        val selectedOnResume = LlamaEngine.getSelectedModel(applicationContext)
         if (LlamaEngine.consumeModelSwitched(applicationContext)) {
-            loadedModelId = LlamaEngine.getSelectedModel(applicationContext).id
-            clearChatUI()
-            updateUIForModelType()
-            pendingRestore = currentConversationId != null
+            val hasVisibleTurns = messages.any {
+                it is ChatMessage.UserMessage || it is ChatMessage.AiMessage
+            }
+            when (
+                MainActivityLifecycleGuard.resolvePostModelSwitchAction(
+                    engineIsReady = engine.isReady,
+                    engineLoadedModelId = loadedModelId,
+                    selectedModelId = selectedOnResume.id,
+                    hasVisibleTurns = hasVisibleTurns,
+                )
+            ) {
+                MainActivityLifecycleGuard.PostModelSwitchAction.CLEAR_CHAT_FOR_NEW_MODEL -> {
+                    clearChatUI()
+                    updateUIForModelType()
+                    pendingRestore = currentConversationId != null
+                }
+                MainActivityLifecycleGuard.PostModelSwitchAction.KEEP_RESIDENT_CHAT -> {
+                    updateUIForModelType()
+                }
+                MainActivityLifecycleGuard.PostModelSwitchAction.RESET_RESIDENT_CONTEXT -> {
+                    updateUIForModelType()
+                    pendingRestore = false
+                    clearEngineContext()
+                }
+            }
         } else {
-            val selected = LlamaEngine.getSelectedModel(applicationContext)
+            val selected = selectedOnResume
             if (selected.supportsThinking) {
                 refreshThinkButton()
             }
@@ -3461,7 +3504,14 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
-        if (!prepareChatAfterSettingsLoad() && pendingRestore && engine.isReady) {
+        if (!prepareChatAfterSettingsLoad() &&
+            pendingRestore &&
+            MainActivityLifecycleGuard.shouldSyncLoadedModelContext(
+                engineIsReady = engine.isReady,
+                engineLoadedModelId = loadedModelId,
+                selectedModelId = selectedOnResume.id,
+            )
+        ) {
             restoreCurrentConversationHistory()
         }
     }
