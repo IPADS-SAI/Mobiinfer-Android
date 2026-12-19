@@ -3139,6 +3139,7 @@ llama_moe::startup_preload_mode llama_moe_slot_runtime::impl::plan_startup_prelo
     rt.first_moe_layer          = first_moe_layer;
     rt.has_k8_split             = has_k8_split();
     rt.k8_view                  = env.k8_view;
+    rt.no_alloc                 = model.hparams.no_alloc;
 
     if (!llama_moe::runtime_allows_full_resident_preload(rt) || rt.progressive_boot_pending) {
         out_eligible_layers.clear();
@@ -3422,6 +3423,241 @@ bool llama_moe_slot_runtime::layer_full_resident_identity(int layer) const {
     return st.enabled && !st.slab_released && st.k8_missing == 0 &&
            st.window_width >= pimpl->n_expert &&
            st.full_resident_identity_ready.load(std::memory_order_acquire);
+}
+
+bool llama_moe_slot_runtime::impl::should_lend_for_elastic_compute(size_t extra_bytes) const {
+    if (!chunk_paging || extra_bytes == 0) {
+        return false;
+    }
+    const bool frid = full_resident_identity_active.load(std::memory_order_acquire);
+    if (!frid) {
+        return true;
+    }
+    const long avail_kb = moe_read_proc_value("/proc/meminfo", "MemAvailable");
+    const int64_t reserve_kb = std::max<int64_t>(chunk_paging_grow_floor_kb, (int64_t) 1536 * 1024);
+    return llama_moe::should_lend_chunks_for_elastic_compute(frid, extra_bytes, avail_kb, reserve_kb);
+}
+
+bool llama_moe_slot_runtime::should_lend_for_elastic_compute(size_t extra_bytes) const {
+    return pimpl && pimpl->should_lend_for_elastic_compute(extra_bytes);
+}
+
+bool llama_moe_slot_runtime::impl::try_reenter_full_resident_identity() {
+    if (full_resident_identity_active.load(std::memory_order_acquire) ||
+        decode_active.load(std::memory_order_relaxed) != 0) {
+        return false;
+    }
+    std::vector<size_t> eligible_layers;
+    const auto mode = plan_startup_preload(eligible_layers);
+    if (mode != llama_moe::startup_preload_mode::full_resident_identity || eligible_layers.empty()) {
+        return false;
+    }
+
+    struct layer_reentry_plan {
+        size_t il = 0;
+        llama_moe::frid_layer_reentry_action action = llama_moe::frid_layer_reentry_action::already_identity;
+        std::vector<int32_t> missing_experts;
+    };
+
+    std::vector<layer_reentry_plan> plans;
+    plans.reserve(eligible_layers.size());
+    std::vector<int32_t> slot_snapshot((size_t) n_expert, -1);
+
+    for (size_t il : eligible_layers) {
+        auto & st = layers[il];
+        std::lock_guard<std::mutex> lk(st.mutex);
+        if (!st.enabled || st.slab_released || st.k8_missing != 0 || st.window_width < n_expert) {
+            return false;
+        }
+        if (st.manager) {
+            if (st.manager->writers() != 0 || st.manager->pins() != 0 ||
+                st.manager->backed_slots() < n_expert) {
+                return false;
+            }
+            for (int32_t e = 0; e < n_expert; ++e) {
+                slot_snapshot[(size_t) e] = st.manager->resident_slot(e);
+            }
+        } else {
+            for (int32_t s = 0; s < n_expert; ++s) {
+                if (st.slot_to_expert[(size_t) s] == kSlotPending) {
+                    return false;
+                }
+            }
+            for (int32_t e = 0; e < n_expert; ++e) {
+                slot_snapshot[(size_t) e] = st.expert_to_slot[(size_t) e];
+            }
+        }
+        layer_reentry_plan lp;
+        lp.il = il;
+        lp.action = llama_moe::plan_frid_layer_reentry(n_expert, slot_snapshot.data(), lp.missing_experts);
+        if (!st.manager && lp.action == llama_moe::frid_layer_reentry_action::reset_and_reload) {
+            for (int32_t e = 0; e < n_expert; ++e) {
+                if (st.pinned_experts[(size_t) e] != 0) {
+                    return false;
+                }
+            }
+        }
+        plans.push_back(std::move(lp));
+    }
+
+    const int64_t t0 = now_ns();
+    size_t reloaded_layers = 0;
+    size_t reloaded_experts = 0;
+    size_t total_bytes = 0;
+
+    for (auto & lp : plans) {
+        if (lp.action == llama_moe::frid_layer_reentry_action::already_identity) {
+            continue;
+        }
+        auto & st = layers[lp.il];
+        std::vector<pending_install> pending;
+        std::vector<llama_moe::slot_manager::ticket> tickets;
+
+        auto acquire_list_locked = [&](const std::vector<int32_t> & targets, bool reset_first) -> bool {
+            pending.clear();
+            tickets.clear();
+            if (reset_first) {
+                if (st.manager) {
+                    st.manager->release_selected();
+                    st.manager->reset_binding();
+                }
+                clear_layer_cache(st);
+                st.dec_warmed_once.store(false, std::memory_order_release);
+                st.dec_warmed_wide.store(false, std::memory_order_release);
+            }
+            pending.reserve(targets.size());
+            if (!st.manager) {
+                for (int32_t e : targets) {
+                    pending.push_back({ e, e, {}, 0 });
+                }
+                return true;
+            }
+            tickets.reserve(targets.size());
+            for (int32_t e : targets) {
+                const auto r = st.manager->acquire(e, {0, 0}, llama_moe::slot_manager::origin::prewarm, false);
+                if (!r.owner || r.request.slot != e) {
+                    if (r.owner && st.manager->lookup(r.request.expert).state == llama_moe::slot_manager::phase::loading) {
+                        const auto ctx = handoff_request({0, 0, (int32_t) lp.il, 0, "prewarm", 0, "window"}, r.request);
+                        finish_managed(st, r.request, ctx, false, nullptr);
+                    }
+                    for (const auto & prev : tickets) {
+                        if (st.manager->lookup(prev.expert).state == llama_moe::slot_manager::phase::loading) {
+                            const auto ctx = handoff_request({0, 0, (int32_t) lp.il, 0, "prewarm", 0, "window"}, prev);
+                            finish_managed(st, prev, ctx, false, nullptr);
+                        }
+                    }
+                    tickets.clear();
+                    pending.clear();
+                    return false;
+                }
+                tickets.push_back(r.request);
+                pending.push_back({ e, e, r.request, 0 });
+            }
+            return true;
+        };
+
+        bool acquire_ok = false;
+        {
+            std::lock_guard<std::mutex> lk(st.mutex);
+            if (lp.action == llama_moe::frid_layer_reentry_action::fill_missing_identity) {
+                acquire_ok = acquire_list_locked(lp.missing_experts, /*reset_first=*/false);
+            }
+            if (!acquire_ok) {
+                std::vector<int32_t> all_experts((size_t) n_expert);
+                for (int32_t e = 0; e < n_expert; ++e) {
+                    all_experts[(size_t) e] = e;
+                }
+                acquire_ok = acquire_list_locked(all_experts, /*reset_first=*/true);
+            }
+        }
+        if (!acquire_ok) {
+            invalidate_all_dsp_fastpath();
+            moe_log("full-resident-identity: re-entry aborted at layer %zu (slot acquire mismatch); staying non-FRID", lp.il);
+            return false;
+        }
+
+        try {
+            install_pending(st, pending, /*window_mode=*/true);
+        } catch (const std::exception & ex) {
+            if (st.manager) {
+                const auto err = std::current_exception();
+                std::lock_guard<std::mutex> lk(st.mutex);
+                for (const auto & req : tickets) {
+                    if (st.manager->lookup(req.expert).state == llama_moe::slot_manager::phase::loading) {
+                        const auto ctx = handoff_request({0, 0, (int32_t) lp.il, 0, "prewarm", 0, "window"}, req);
+                        finish_managed(st, req, ctx, false, err);
+                    }
+                }
+            }
+            invalidate_all_dsp_fastpath();
+            moe_log("full-resident-identity: re-entry I/O error at layer %zu (%s); staying non-FRID", lp.il, ex.what());
+            return false;
+        } catch (...) {
+            if (st.manager) {
+                const auto err = std::current_exception();
+                std::lock_guard<std::mutex> lk(st.mutex);
+                for (const auto & req : tickets) {
+                    if (st.manager->lookup(req.expert).state == llama_moe::slot_manager::phase::loading) {
+                        const auto ctx = handoff_request({0, 0, (int32_t) lp.il, 0, "prewarm", 0, "window"}, req);
+                        finish_managed(st, req, ctx, false, err);
+                    }
+                }
+            }
+            invalidate_all_dsp_fastpath();
+            moe_log("full-resident-identity: re-entry unknown I/O error at layer %zu; staying non-FRID", lp.il);
+            return false;
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(st.mutex);
+            if (st.manager) {
+                for (const auto & req : tickets) {
+                    if (st.manager->lookup(req.expert).state == llama_moe::slot_manager::phase::loading) {
+                        const auto ctx = handoff_request({0, 0, (int32_t) lp.il, 0, "prewarm", 0, "window"}, req);
+                        finish_managed(st, req, ctx, true, nullptr);
+                    }
+                }
+            } else {
+                for (const auto & item : pending) {
+                    st.expert_to_slot[(size_t) item.expert] = item.slot;
+                    st.slot_to_expert[(size_t) item.slot] = item.expert;
+                    st.slot_age[(size_t) item.slot] = st.touch_age();
+                }
+            }
+        }
+        ++reloaded_layers;
+        reloaded_experts += pending.size();
+        total_bytes += layer_expert_bytes(st) * pending.size();
+    }
+
+    std::vector<int32_t> id_table((size_t) n_expert);
+    for (int32_t e = 0; e < n_expert; ++e) {
+        id_table[(size_t) e] = e;
+    }
+    for (size_t il : eligible_layers) {
+        auto & st = layers[il];
+        std::lock_guard<std::mutex> lk(st.mutex);
+        if (st.dsp_slot_table) {
+            ggml_backend_tensor_set(st.dsp_slot_table, id_table.data(), 0,
+                                    (size_t) n_expert * sizeof(int32_t));
+            st.dsp_fastpath_ready.store(true, std::memory_order_release);
+        }
+        st.full_resident_identity_ready.store(true, std::memory_order_release);
+        st.dec_warmed_once.store(true, std::memory_order_release);
+        st.dec_warmed_wide.store(true, std::memory_order_release);
+        mark_stage2_table_dirty(st);
+    }
+
+    full_resident_identity_active.store(true, std::memory_order_release);
+    was_window.store(true, std::memory_order_release);
+    prewarm_ready = true;
+    dsp_fastpath_gen.fetch_add(1, std::memory_order_release);
+
+    const double ms = (double) (now_ns() - t0) / 1e6;
+    const double mib = (double) total_bytes / (1024.0 * 1024.0);
+    moe_log("full-resident-identity: re-entered across %zu layers (reloaded %zu layers, %zu experts, %.1f MiB in %.1f ms) — 1-split bypass active",
+            eligible_layers.size(), reloaded_layers, reloaded_experts, mib, ms);
+    return true;
 }
 
 bool llama_moe_slot_runtime::impl::try_activate_dsp_fastpath_locked(layer_state & st, int layer) {

@@ -2489,7 +2489,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 const size_t extra_bytes = (eff_tok > ec_cap)
                     ? (size_t) (eff_tok - ec_cap) * bytes_per_tok
                     : 0;
-                elastic_compute_lent_bytes = extra_bytes > 0
+                elastic_compute_lent_bytes = (extra_bytes > 0 && moe_slots->should_lend_for_elastic_compute(extra_bytes))
                     ? moe_slots->release_window_slabs(extra_bytes)
                     : 0;
             } else {

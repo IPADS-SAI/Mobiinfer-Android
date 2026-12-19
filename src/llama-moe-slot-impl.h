@@ -1947,6 +1947,8 @@ struct llama_moe_slot_runtime::impl {
     llama_moe::startup_preload_mode plan_startup_preload(std::vector<size_t> & out_eligible_layers) const;
     bool can_full_resident_identity() const;
     bool try_preload_full_resident_identity();
+    bool try_reenter_full_resident_identity();
+    bool should_lend_for_elastic_compute(size_t extra_bytes) const;
     void sync_stage2_slot_table_locked(layer_state & st);
     void mark_stage2_table_dirty(layer_state & st);
     void mark_all_stage2_tables_dirty();

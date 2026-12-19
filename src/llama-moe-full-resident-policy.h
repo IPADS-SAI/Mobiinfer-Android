@@ -26,6 +26,7 @@ struct full_resident_runtime_desc {
     int32_t first_moe_layer          = -1;
     bool    has_k8_split             = false;
     bool    k8_view                  = false;
+    bool    no_alloc                 = false;
 };
 
 struct full_resident_layer_desc {
@@ -52,7 +53,7 @@ inline bool runtime_allows_full_resident_preload(const full_resident_runtime_des
     if (!rt.dsp_slot_fastpath || rt.decode_window <= 0 || rt.n_expert <= 0 ||
         rt.shared_decode_cache || rt.direct_buft || rt.matmul_split > 0 ||
         rt.verify_slot || rt.first_moe_layer < 0 ||
-        rt.has_k8_split || rt.k8_view) {
+        rt.has_k8_split || rt.k8_view || rt.no_alloc) {
         return false;
     }
     if (rt.chunk_paging && rt.chunk_pool_shared) {
@@ -125,6 +126,92 @@ inline startup_preload_mode decide_startup_preload(
     return out_eligible_layers.empty()
         ? startup_preload_mode::none
         : startup_preload_mode::partial_chunk_fastpath;
+}
+
+// Whether elastic_compute_grow should borrow (evict) chunk_paging slabs before
+// allocating a temporary wide-prefill compute buffer of `extra_bytes`.
+//
+// - Non-FRID (partial-resident chunk_paging): always lend (preserves tight-RAM
+//   coexistence behavior on 8-12 GB devices).
+// - FRID active (`full_resident_identity == true`): preserve 1-split identity
+//   residency when host MemAvailable has safe headroom above `reserve_kib + extra_bytes`
+//   (avoids unnecessary chunk unmap/remap/reload churn and FRID exit on normal turns),
+//   while still lending immediately when MemAvailable is unknown (< 0) or under RAM pressure.
+inline bool should_lend_chunks_for_elastic_compute(
+        bool    full_resident_identity,
+        size_t  extra_bytes,
+        int64_t mem_avail_kib,
+        int64_t reserve_kib) {
+    if (extra_bytes == 0) {
+        return false;
+    }
+    if (!full_resident_identity) {
+        return true;
+    }
+    if (mem_avail_kib < 0) {
+        return true;
+    }
+    const int64_t extra_kib = (int64_t) ((extra_bytes + 1023u) / 1024u);
+    const int64_t floor_kib = reserve_kib > 0 ? reserve_kib : (int64_t) 1536 * 1024;
+    return mem_avail_kib < floor_kib + extra_kib;
+}
+
+// O(1) decode-boundary tick bypass while full_resident_identity is active under
+// chunk_paging=1: all chunks are already resident across every layer, so no
+// rebalance or shortage growth can run unless tracing, shared-slot pool, global
+// spare refill, forced test shortage, or an active budget shrink applies.
+inline bool chunk_paging_frid_can_skip_tick(
+        bool    full_resident_identity,
+        bool    trace,
+        bool    share_slots,
+        int32_t global_spare_target,
+        bool    test_force_shortage,
+        int32_t budget,
+        int32_t resident_chunks) {
+    if (!full_resident_identity) {
+        return false;
+    }
+    if (trace || share_slots || global_spare_target > 0 || test_force_shortage) {
+        return false;
+    }
+    if (budget != 0 && resident_chunks > budget) {
+        return false;
+    }
+    return true;
+}
+
+enum class frid_layer_reentry_action : uint8_t {
+    already_identity      = 0, // Every expert e in [0, n_expert) is already resident at slot == e (0 I/O)
+    fill_missing_identity = 1, // All currently resident experts sit at slot == e; load only missing experts
+    reset_and_reload      = 2, // At least one resident expert moved to slot != e; reset layer and reload 0..n_expert-1
+};
+
+// Classify what I/O work a fully-backed layer needs to restore exact identity
+// placement (`slot[e] == e` for all `e in [0, n_expert)`) after chunk regrow.
+inline frid_layer_reentry_action plan_frid_layer_reentry(
+        int32_t n_expert,
+        const int32_t * expert_to_slot,
+        std::vector<int32_t> & out_missing_experts) {
+    out_missing_experts.clear();
+    if (n_expert <= 0 || !expert_to_slot) {
+        return frid_layer_reentry_action::reset_and_reload;
+    }
+    out_missing_experts.reserve((size_t) n_expert);
+    for (int32_t e = 0; e < n_expert; ++e) {
+        const int32_t s = expert_to_slot[e];
+        if (s < 0) {
+            out_missing_experts.push_back(e);
+        } else if (s != e) {
+            out_missing_experts.resize((size_t) n_expert);
+            for (int32_t i = 0; i < n_expert; ++i) {
+                out_missing_experts[(size_t) i] = i;
+            }
+            return frid_layer_reentry_action::reset_and_reload;
+        }
+    }
+    return out_missing_experts.empty()
+        ? frid_layer_reentry_action::already_identity
+        : frid_layer_reentry_action::fill_missing_identity;
 }
 
 } // namespace llama_moe

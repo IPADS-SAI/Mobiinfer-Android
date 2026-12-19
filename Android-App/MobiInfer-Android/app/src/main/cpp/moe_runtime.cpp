@@ -1644,9 +1644,9 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
 
     // Unified physical memory derivation across all models, quants, and RAM tiers.
     MoeMemoryPlan plan = moe_plan_memory(probe);
-    // For top-16 MiniCPM5 under elastic chunk paging, keep adaptive n_max_cap=6 (verify_rows=7,
-    // need_base=112 slots) gated on a full-resident K<=4 window and step down cleanly (6 -> 4 -> 3)
-    // so extreme long-context / tight budgets never lose K=4 SLAB_NX fusion.
+    // For top-16 MiniCPM5 under elastic chunk paging, keep adaptive n_max_cap=7 (8-row FRID
+    // verify on full-resident K=4x40, base=3) gated on a full-resident K<=4 window and step
+    // down cleanly (7 -> 4 -> 3) so extreme long-context / tight budgets never lose K=4 SLAB_NX fusion.
     if (resolved_adaptive && cfg_draft_n_max <= 0 &&
         spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK && is_minicpm5) {
         if (resolved_n_max > 4 &&

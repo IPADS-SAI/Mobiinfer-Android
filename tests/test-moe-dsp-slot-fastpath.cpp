@@ -800,6 +800,152 @@ static void test_elastic_chunk_paging_startup_preload_and_eviction() {
     }
 }
 
+static void test_frid_elastic_compute_tick_and_reentry() {
+    using namespace llama_moe;
+
+    // 1. no_alloc dry-run contexts (e.g. common_params_fit) must never preload full-resident experts.
+    {
+        full_resident_runtime_desc rt{};
+        rt.dsp_slot_fastpath = true;
+        rt.decode_window     = 160;
+        rt.n_expert          = 160;
+        rt.chunk_paging      = true;
+        rt.first_moe_layer   = 1;
+        CHECK(runtime_allows_full_resident_preload(rt), "normal chunk_paging FRID must be allowed");
+        rt.no_alloc = true;
+        CHECK(!runtime_allows_full_resident_preload(rt), "no_alloc dry-run context must skip FRID preload");
+    }
+
+    // 2. Elastic compute lending policy: preserve FRID when MemAvailable has headroom,
+    //    always lend when non-FRID, unknown MemAvailable (< 0), or under RAM pressure.
+    {
+        constexpr size_t kExtra50MiB = 50u * 1024u * 1024u;
+        constexpr int64_t kReserve1536MiB = 1536LL * 1024LL;
+        CHECK(!should_lend_chunks_for_elastic_compute(true, 0, 8000LL * 1024, kReserve1536MiB),
+              "zero extra_bytes must never lend");
+        CHECK(should_lend_chunks_for_elastic_compute(false, kExtra50MiB, 8000LL * 1024, kReserve1536MiB),
+              "non-FRID partial chunk_paging must continue lending to elastic compute");
+        CHECK(!should_lend_chunks_for_elastic_compute(true, kExtra50MiB, 6000LL * 1024, kReserve1536MiB),
+              "FRID with 6 GiB MemAvailable must keep residency instead of churning chunks");
+        CHECK(should_lend_chunks_for_elastic_compute(true, kExtra50MiB, 1500LL * 1024, kReserve1536MiB),
+              "FRID under RAM pressure (< reserve + extra) must still lend chunks");
+        CHECK(should_lend_chunks_for_elastic_compute(true, kExtra50MiB, -1, kReserve1536MiB),
+              "FRID with unknown MemAvailable (< 0) must fail-safe to lending");
+        CHECK(should_lend_chunks_for_elastic_compute(true, kExtra50MiB, 2000LL * 1024, 2048LL * 1024),
+              "explicit higher reserve floor must be respected");
+    }
+
+    // 3. O(1) decode-boundary tick bypass while FRID is active.
+    {
+        CHECK(chunk_paging_frid_can_skip_tick(true, false, false, 0, false, 0, 108),
+              "steady-state FRID (budget=0) must skip decode tick");
+        CHECK(chunk_paging_frid_can_skip_tick(true, false, false, 0, false, 108, 108),
+              "steady-state FRID (resident == budget) must skip decode tick");
+        CHECK(!chunk_paging_frid_can_skip_tick(false, false, false, 0, false, 0, 108),
+              "non-FRID must not skip decode tick");
+        CHECK(!chunk_paging_frid_can_skip_tick(true, true, false, 0, false, 0, 108),
+              "trace=1 must not skip decode tick");
+        CHECK(!chunk_paging_frid_can_skip_tick(true, false, true, 0, false, 0, 108),
+              "share_slots=1 must not skip decode tick");
+        CHECK(!chunk_paging_frid_can_skip_tick(true, false, false, 40, false, 0, 108),
+              "global_spare_target>0 must not skip decode tick");
+        CHECK(!chunk_paging_frid_can_skip_tick(true, false, false, 0, true, 0, 108),
+              "test_force_shortage=1 must not skip decode tick");
+        CHECK(!chunk_paging_frid_can_skip_tick(true, false, false, 0, false, 100, 108),
+              "over-budget FRID (resident > budget) must NOT skip tick so shrink runs");
+    }
+
+    // 4. FRID -> Shrink -> Non-FRID Decode (intact + LRU-shuffled) -> Regrow -> FRID Re-entry.
+    {
+        constexpr int32_t kExperts = 160;
+        constexpr int32_t kChunkSlots = 40;
+        std::vector<int32_t> e2s(kExperts);
+        std::vector<int32_t> missing;
+
+        // 4a. Already identity -> 0 I/O
+        for (int32_t e = 0; e < kExperts; ++e) e2s[e] = e;
+        CHECK(plan_frid_layer_reentry(kExperts, e2s.data(), missing) == frid_layer_reentry_action::already_identity &&
+              missing.empty(), "full identity layer must require 0 reloads");
+
+        // 4b. Partial missing (chunk 3 evicted and restored without shuffling 0..119) -> fill_missing_identity
+        for (int32_t e = 120; e < kExperts; ++e) e2s[e] = -1;
+        CHECK(plan_frid_layer_reentry(kExperts, e2s.data(), missing) == frid_layer_reentry_action::fill_missing_identity &&
+              missing.size() == 40 && missing.front() == 120 && missing.back() == 159,
+              "intact 0..119 + empty 120..159 must plan fill_missing_identity for 120..159 only");
+
+        // 4c. LRU-shuffled during shrunk non-FRID decode -> reset_and_reload
+        e2s[5] = -1;
+        e2s[135] = 5;
+        CHECK(plan_frid_layer_reentry(kExperts, e2s.data(), missing) == frid_layer_reentry_action::reset_and_reload &&
+              missing.size() == (size_t) kExperts,
+              "shuffled slot (expert 135 at slot 5) must plan reset_and_reload");
+
+        // 4d. End-to-end slot_manager shrink -> LRU shuffle -> regrow -> identity re-entry
+        std::mutex mtx;
+        slot_manager mgr(mtx, kExperts, kExperts, kExperts, /*unified=*/true);
+        uint64_t fastpath_gen = 1;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            for (int32_t e = 0; e < kExperts; ++e) {
+                const auto r = mgr.acquire(e, {0, 0}, slot_manager::origin::prewarm, false);
+                CHECK(r.owner && r.request.slot == e, "initial identity preload slot mismatch");
+                CHECK(mgr.complete(r.request), "initial complete failed");
+            }
+            // Shrink chunk 3 (slots 120..159) -> exit FRID
+            mgr.set_slot_backed_range(120, 160, false);
+            ++fastpath_gen;
+            CHECK(mgr.backed_slots() == 120, "expected 120 backed slots after shrink");
+
+            // Non-FRID decode pulls expert 135 into a base slot (< 120), breaking identity
+            const auto r_shuf = mgr.acquire(135, {1, 0}, slot_manager::origin::demand, false);
+            CHECK(r_shuf.owner && r_shuf.request.slot >= 0 && r_shuf.request.slot < 120,
+                  "non-FRID demand must land in surviving backed slots [0,120)");
+            CHECK(mgr.complete(r_shuf.request), "non-FRID demand complete failed");
+
+            // Regrow chunk 3 (slots 120..159)
+            mgr.set_slot_backed_range(120, 160, true);
+            CHECK(mgr.backed_slots() == kExperts, "expected 160 backed slots after regrow");
+
+            std::vector<int32_t> snap(kExperts);
+            for (int32_t e = 0; e < kExperts; ++e) snap[e] = mgr.resident_slot(e);
+            const auto act = plan_frid_layer_reentry(kExperts, snap.data(), missing);
+            CHECK(act == frid_layer_reentry_action::reset_and_reload,
+                  "shuffled layer after regrow must request reset_and_reload");
+
+            // Execute reset_and_reload -> verify exact identity [0..159] and monotonic gen
+            mgr.release_selected();
+            mgr.reset_binding();
+            for (int32_t e : missing) {
+                const auto r = mgr.acquire(e, {2, 0}, slot_manager::origin::prewarm, false);
+                CHECK(r.owner && r.request.slot == e, "re-entry identity slot mismatch for %d", e);
+                CHECK(mgr.complete(r.request), "re-entry complete failed for %d", e);
+            }
+            ++fastpath_gen;
+            CHECK(fastpath_gen == 3 && mgr.writers() == 0 && mgr.pins() == 0,
+                  "re-entry must leave clean slot_manager and monotonic fastpath_gen");
+            for (int32_t e = 0; e < kExperts; ++e) {
+                CHECK(mgr.resident_slot(e) == e, "expert %d not at identity slot after re-entry", e);
+            }
+
+            // Second shrink (chunk 3) WITHOUT shuffling -> fill_missing_identity (only 40 loads!)
+            mgr.set_slot_backed_range(120, 160, false);
+            mgr.set_slot_backed_range(120, 160, true);
+            for (int32_t e = 0; e < kExperts; ++e) snap[e] = mgr.resident_slot(e);
+            const auto act2 = plan_frid_layer_reentry(kExperts, snap.data(), missing);
+            CHECK(act2 == frid_layer_reentry_action::fill_missing_identity && missing.size() == (size_t) kChunkSlots,
+                  "unshuffled shrink+regrow must only reload 40 missing experts");
+            for (int32_t e : missing) {
+                const auto r = mgr.acquire(e, {3, 0}, slot_manager::origin::prewarm, false);
+                CHECK(r.owner && r.request.slot == e, "fill_missing_identity slot mismatch for %d (got %d)", e, r.request.slot);
+                CHECK(mgr.complete(r.request), "fill_missing_identity complete failed for %d", e);
+            }
+            for (int32_t e = 0; e < kExperts; ++e) {
+                CHECK(mgr.resident_slot(e) == e, "expert %d not at identity slot after partial fill", e);
+            }
+        }
+    }
+}
+
 int main() {
     test_env_flag();
     test_contract_all_hit_and_miss();
@@ -807,6 +953,7 @@ int main() {
     test_stage2_env_and_contract();
     test_stage2_donor_steal_and_prewarm_invalidation();
     test_elastic_chunk_paging_startup_preload_and_eviction();
+    test_frid_elastic_compute_tick_and_reentry();
     test_ggml_get_rows_i32_graph(256, 8, 1, false);
     test_ggml_get_rows_i32_graph(256, 8, 6, false);
     test_ggml_get_rows_i32_graph(256, 8, 6, true);

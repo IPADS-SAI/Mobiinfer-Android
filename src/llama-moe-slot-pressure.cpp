@@ -1872,6 +1872,9 @@ size_t llama_moe_slot_runtime::impl::restore_window_slabs(size_t target_bytes) {
             allocated += one;
             if (target_bytes == 0 || allocated >= target_bytes) break;
         }
+        if (allocated > 0 && !full_resident_identity_active.load(std::memory_order_acquire)) {
+            try_reenter_full_resident_identity();
+        }
         return allocated;
     }
     if (!k8_reclaim_layers.empty()) return k8_restore_one();
