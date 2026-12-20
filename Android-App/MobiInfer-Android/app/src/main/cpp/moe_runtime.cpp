@@ -15,6 +15,7 @@
 #include "q4-diag.h"
 #include "chat.h"
 #include "log.h"
+#include "gguf.h"
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <atomic>
@@ -41,6 +42,54 @@
 #include <pthread.h>
 #include <sched.h>
 #endif
+
+static int64_t probe_gguf_resident_dense_bytes(const std::string & model_path, bool has_external_experts) {
+    if (model_path.empty()) {
+        return 0;
+    }
+    struct gguf_init_params gparams = {
+        /*.no_alloc =*/ true,
+        /*.ctx      =*/ nullptr,
+    };
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> gctx(
+        gguf_init_from_file(model_path.c_str(), gparams), &gguf_free);
+    if (!gctx) {
+        return 0;
+    }
+    int effective_layers = -1;
+    const int64_t arch_key = gguf_find_key(gctx.get(), "general.architecture");
+    if (arch_key >= 0 && gguf_get_kv_type(gctx.get(), arch_key) == GGUF_TYPE_STRING) {
+        const char * arch = gguf_get_val_str(gctx.get(), arch_key);
+        if (arch && arch[0] != '\0') {
+            const std::string blk_key_name = std::string(arch) + ".block_count";
+            const std::string nextn_key_name = std::string(arch) + ".nextn_predict_layers";
+            const int64_t blk_key = gguf_find_key(gctx.get(), blk_key_name.c_str());
+            const int64_t nextn_key = gguf_find_key(gctx.get(), nextn_key_name.c_str());
+            if (blk_key >= 0 && gguf_get_kv_type(gctx.get(), blk_key) == GGUF_TYPE_UINT32 &&
+                nextn_key >= 0 && gguf_get_kv_type(gctx.get(), nextn_key) == GGUF_TYPE_UINT32) {
+                const uint32_t blk_cnt = gguf_get_val_u32(gctx.get(), blk_key);
+                const uint32_t nextn_cnt = gguf_get_val_u32(gctx.get(), nextn_key);
+                if (nextn_cnt > 0 && blk_cnt > nextn_cnt && blk_cnt <= 4096u) {
+                    effective_layers = (int) (blk_cnt - nextn_cnt);
+                }
+            }
+        }
+    }
+    int64_t total = 0;
+    const int64_t n_tensors = gguf_get_n_tensors(gctx.get());
+    for (int64_t i = 0; i < n_tensors; ++i) {
+        const char * name = gguf_get_tensor_name(gctx.get(), i);
+        if (!moe_should_count_resident_dense_tensor(name, has_external_experts, effective_layers)) {
+            continue;
+        }
+        const size_t sz = gguf_get_tensor_size(gctx.get(), i);
+        if (sz > (size_t) (std::numeric_limits<int64_t>::max() - total)) {
+            return 0;
+        }
+        total += (int64_t) sz;
+    }
+    return total;
+}
 
 static void log_debug_env_override(const char * prop,
                                    const char * env,
@@ -1408,6 +1457,10 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
                 impl->model_file_size = static_cast<uint64_t>(m_sz);
             }
         }
+        const int64_t probed_dense = probe_gguf_resident_dense_bytes(model, !experts.empty());
+        if (probed_dense > 0) {
+            probe.resident_dense_bytes = probed_dense;
+        }
         if (impl->dspark && !resolved_draft_path.empty()) {
             struct stat dst{};
             if (stat(resolved_draft_path.c_str(), &dst) == 0 && dst.st_size > 0) {
@@ -1734,7 +1787,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     if (!impl->ready && impl->refresh) {
         impl->refresh = 0;
     }
-    LOGi("MoE memory plan: budget=%dMB ctx=%d kv=%s/%s kv_paged=%d(%u/%u) kv_stream=%d extra_ctx=%.1fMiB layers=%d n_expert=%d slot=%.1fMiB fixed=%.2fGiB "
+    LOGi("MoE memory plan: budget=%dMB ctx=%d kv=%s/%s kv_paged=%d(%u/%u) kv_stream=%d extra_ctx=%.1fMiB layers=%d n_expert=%d slot=%.1fMiB dense=%.2fGiB fixed=%.2fGiB "
          "pool=%.2fGiB est=%.2fGiB dec_est=%.2fGiB shared_pf=%d -> W=%d (cache=%d + prefetch=%d) ubatch=%d batch=%d banks=%d",
          plan.budget_mb, probe.context_size, ggml_type_name(resolved_kv_k), ggml_type_name(resolved_kv_v),
          kv_paged_policy.enabled ? 1 : 0, kv_paged_policy.page_size, kv_paged_policy.init_pages,
@@ -1742,6 +1795,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
          plan.extra_ctx_bytes / (1024.0 * 1024.0),
          plan.n_active_layers, plan.n_expert,
          plan.slot_bytes / (1024.0 * 1024.0),
+         (probe.resident_dense_bytes > 0 ? probe.resident_dense_bytes : probe.dense_bytes) / (1024.0 * 1024.0 * 1024.0),
          plan.fixed_bytes / (1024.0 * 1024.0 * 1024.0),
          plan.pool_bytes / (1024.0 * 1024.0 * 1024.0),
          plan.estimated_bytes / (1024.0 * 1024.0 * 1024.0),
