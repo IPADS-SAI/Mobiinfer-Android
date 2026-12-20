@@ -1,8 +1,10 @@
 #define _USE_MATH_DEFINES
 
 #include "htp-kparams.h"
+#include "ggml-hexagon-config.h"
 #include "htp-caps.h"
 #include "ggml-hexagon-elastic.h"
+#include "htp/htp-moe-slot-map.h"
 #include "htp-mm-dispatch.h"
 #include "htp-opnode.h"
 #include "ggml-impl.h"
@@ -15,6 +17,12 @@
 #ifndef M_LOG2E
 #    define M_LOG2E 1.44269504088896340736
 #endif
+
+bool opt_hmx_smallm_pipeline  = true;
+bool opt_disable_vec_dot_32x4 = false;
+int  opt_q4_fa_numerics       = 0;
+int  opt_q4_fa_fixed_bc       = 0;
+int  opt_q4_indexer_numerics  = 0;
 
 htp_op_code htp_op_remap(const struct ggml_tensor * t) {
     switch (t->op) {
@@ -292,8 +300,7 @@ static bool htp_flash_attn_is_hmx_eligible(
 ) {
     // Diagnostic: preserve prefill and all other shapes for byte-identical
     // inputs at the first target layer-3 four-row attention capture.
-    const char * fa_num = std::getenv("LLAMA_Q4_FA_NUMERICS");
-    if (fa_num && std::strcmp(fa_num, "2") == 0 &&
+    if (opt_q4_fa_numerics == 2 &&
         std::strncmp(q->name, "Qcur-3 (", 8) == 0 &&
         q->ne[0] == 256 && q->ne[1] == 4 && q->ne[2] == 16 && q->ne[3] == 1 &&
         k->ne[0] == 256 && k->ne[1] == 512 && k->ne[2] == 2 && k->ne[3] == 1) {
@@ -444,19 +451,19 @@ static bool htp_kparams_solve_flash_attn(
     kparams->m1 = std::pow(2.0f, -(max_bias / 2.0f) / kparams->n_head_log2);
 
     if (htp_flash_attn_is_hmx_eligible(sess, q, k, v, sinks)) {
-        const uint32_t DK_pad = hex_round_up(DK, 64);
-        const uint32_t DV_pad = hex_round_up(DV, 64);
+        const uint32_t DK_pad = hex_round_up(DK, 32);
+        const uint32_t DV_pad = hex_round_up(DV, 32);
+        const bool has_mask = (mask != nullptr);
         size_t Br = 0, Bc = 0;
-        int ret = hmx_fa_find_chunk_size(&Br, &Bc, G, DK_pad, DV_pad, neq1, nek1, vtcm_size, n_hvx, (q->type == GGML_TYPE_F32), sinks != nullptr, n_head, fa_team_size);
+        int ret = hmx_fa_find_chunk_size(&Br, &Bc, G, DK_pad, DV_pad, neq1, nek1, vtcm_size, n_hvx, (q->type == GGML_TYPE_F32), has_mask, sinks != nullptr, n_head, fa_team_size);
         if (ret == 0) {
-            const char * fixed_bc = std::getenv("LLAMA_Q4_FA_FIXED_BC");
-            if (fixed_bc && std::strcmp(fixed_bc, "128") == 0 &&
+            if (opt_q4_fa_fixed_bc == 128 &&
                 std::strncmp(q->name, "Qcur-", 5) == 0 && DK == 256 && DV == 256 &&
                 neq1 > 0 && neq1 <= 4 && q->ne[2] == 16 && k->ne[2] == 2 && nek1 >= 256) {
                 const size_t fixed = 128;
                 const bool pipeline = (nek1 + fixed - 1) / fixed >= 3 && n_hvx >= 2;
                 if (hmx_fa_compute_vtcm_usage(G, DK_pad, DV_pad, Br, fixed, n_hvx,
-                        pipeline, q->type == GGML_TYPE_F32, sinks != nullptr, n_head) <= vtcm_size) {
+                        pipeline, q->type == GGML_TYPE_F32, has_mask, sinks != nullptr, n_head) <= vtcm_size) {
                     Bc = fixed;
                 }
             }
@@ -476,7 +483,7 @@ static bool htp_kparams_solve_flash_attn(
                 kparams->n_hvx               = (kparams->n_kv_blocks >= 3 && n_hvx >= 2) ? n_hvx : 1;
                 kparams->u.hmx.g_br          = hex_align_up(G * Br, 32);
                 kparams->u.hmx.pipeline      = (kparams->n_kv_blocks >= 3 && n_hvx >= 2) ? 1 : 0;
-                kparams->vtcm_size           = hmx_fa_compute_vtcm_usage(G, DK_pad, DV_pad, Br, Bc, kparams->n_hvx, kparams->u.hmx.pipeline != 0, (q->type == GGML_TYPE_F32), sinks != nullptr, n_head);
+                kparams->vtcm_size           = hmx_fa_compute_vtcm_usage(G, DK_pad, DV_pad, Br, Bc, kparams->n_hvx, kparams->u.hmx.pipeline != 0, (q->type == GGML_TYPE_F32), has_mask, sinks != nullptr, n_head);
                 kparams->u.hmx.mask_broadcast = (mask != nullptr && mask->ne[2] == 1) ? 1 : 0;
                 kparams->u.hmx.div_G         = init_fastdiv_values(G);
                 if (mask) {
@@ -697,8 +704,7 @@ static bool htp_kparams_solve_gated_delta_net(
 }
 
 static int htp_matmul_dense_hvx_override() {
-    const char * env_dense_hvx = getenv("GGML_HEXAGON_MM_DENSE_HVX_MAX_ROWS");
-    return (env_dense_hvx && *env_dense_hvx) ? atoi(env_dense_hvx) : opt_mm_dense_hvx_max_rows;
+    return ggml_hexagon_cfg_resolve_mm_dense_hvx_max_rows(opt_mm_dense_hvx_max_rows);
 }
 
 static bool htp_matmul_is_hmx_eligible(
@@ -743,11 +749,7 @@ static bool htp_matmul_is_hmx_eligible(
 
     // Default-off numerical probe: only the first attention layer's T4
     // indexer score shape. Wide prefill and warmup T2 retain their dispatch.
-    static const bool q4_indexer_hvx = [] {
-        const char * p = std::getenv("LLAMA_Q4_INDEXER_NUMERICS");
-        return p && std::strcmp(p, "2") == 0;
-    }();
-    if (q4_indexer_hvx && !is_matmul_id && std::strcmp(src0->name, "indexer_k-3") == 0 &&
+    if (opt_q4_indexer_numerics == 2 && !is_matmul_id && std::strcmp(src0->name, "indexer_k-3") == 0 &&
             std::strncmp(src1->name, "indexer_q-3", 11) == 0 && ne00 == 128 && ne11 == 16) {
         return false;
     }
@@ -843,8 +845,7 @@ static bool htp_kparams_solve_hmx_mm(
         // Enable double-buffered DMA/dequant/HMX/store pipelining for small-M dense HMX (T=5..32)
         // when it fits VTCM, with automatic fallback to serial HMX if VTCM is insufficient.
         if (!is_matmul_id && !pipeline) {
-            const char * env_smallm_pipe = getenv("GGML_HEXAGON_HMX_SMALLM_PIPELINE");
-            if (!env_smallm_pipe || !*env_smallm_pipe || atoi(env_smallm_pipe) != 0) {
+            if (opt_hmx_smallm_pipeline) {
                 pipeline = true;
             }
         }
@@ -889,8 +890,7 @@ static bool htp_kparams_solve_hmx_mm(
     }
 
     kparams->n_hmx              = 1;
-    const char * env_moe_pipe   = getenv("GGML_HEXAGON_MOE_HMX_PIPELINE");
-    const bool moe_hmx_pipe     = (env_moe_pipe && *env_moe_pipe) ? (atoi(env_moe_pipe) != 0) : opt_moe_hmx_pipeline;
+    const bool moe_hmx_pipe     = ggml_hexagon_cfg_resolve_moe_hmx_pipeline(opt_moe_hmx_pipeline);
     kparams->pipeline           = pipeline || (is_matmul_id && moe_hmx_pipe);
     // Opt-in only, default off: lets the DSP fall back to the legacy serial HMX
     // skeleton for compact Q3_K experts (GGML_HEXAGON_MOE_HMX_SERIAL=1).
@@ -1062,26 +1062,15 @@ static void htp_kparams_solve_hvx_mm(
 // solver below and the session-open log in ggml-hexagon.cpp, so a device log always shows
 // the window the solver actually uses.
 int htp_moe_hvx_first_window(uint32_t n_hvx) {
-    if (const char * env = getenv("GGML_HEXAGON_MOE_HVX_FIRST_MAX_NROWS"); env && *env) {
-        char * end = nullptr;
-        long v = strtol(env, &end, 10);
-        if (end && *end == '\0' && v >= 4 && v <= 4096) {
-            return (int) v;
-        }
-    }
-    if (opt_mm_moe_hvx_first_max_nrows > 0) {
-        return opt_mm_moe_hvx_first_max_nrows;
+    const int override_nrows = ggml_hexagon_cfg_resolve_moe_hvx_first_max_nrows(opt_mm_moe_hvx_first_max_nrows);
+    if (override_nrows > 0) {
+        return override_nrows;
     }
     return n_hvx >= HTP_MOE_HVX_WINDOW_NHVX_PLATEAU ? HTP_MOE_HVX_WINDOW_PLATEAU : HTP_MM_MOE_HMX_MIN_NROWS;
 }
 
 static inline uint8_t htp_mm_disable_vec_dot_32x4() {
-    const char * env = getenv("GGML_HEXAGON_4ROW");
-    if (env && *env) {
-        return atoi(env) == 0 ? 1 : 0;
-    }
-    env = getenv("GGML_HEXAGON_Q2K_4ROW");
-    return (env && *env && atoi(env) == 0) ? 1 : 0;
+    return opt_disable_vec_dot_32x4 ? 1 : 0;
 }
 
 static bool htp_kparams_solve_matmul_impl(
@@ -1219,6 +1208,7 @@ static bool htp_matmul_check_types(
             case GGML_TYPE_Q4_0:
             case GGML_TYPE_Q4_1:
             case GGML_TYPE_Q8_0:
+            case GGML_TYPE_IQ3_XXS:
             case GGML_TYPE_IQ4_NL:
             case GGML_TYPE_MXFP4:
             case GGML_TYPE_Q4_K:
@@ -1268,6 +1258,7 @@ static bool htp_matmul_check_types(
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q8_0:
+        case GGML_TYPE_IQ3_XXS:
         case GGML_TYPE_IQ4_NL:
         case GGML_TYPE_MXFP4:
         case GGML_TYPE_Q4_K:
@@ -2571,6 +2562,9 @@ static bool htp_kparams_solve_sort(
     if (!htp_sort_solve_layout(&layout, ne00, total_rows, k, n_hvx_max, vtcm_budget, is_top_k)) {
         return false;
     }
+    if (layout.tiled_mode && (src0->nb[0] != sizeof(float) || dst->nb[0] != sizeof(int32_t))) {
+        return false;
+    }
 
     kparams->n_hvx         = layout.n_hvx;
     kparams->order         = (uint32_t) order;
@@ -2582,6 +2576,7 @@ static bool htp_kparams_solve_sort(
     kparams->n_slots       = layout.n_slots;
     kparams->div_ne01      = init_fastdiv_values((uint32_t) src0->ne[1]);
     kparams->div_ne01_ne02 = init_fastdiv_values((uint32_t) (src0->ne[1] * src0->ne[2]));
+    kparams->tiled_mode    = layout.tiled_mode;
 
     return true;
 }
@@ -3825,7 +3820,8 @@ bool htp_kparams_solve_top_k_mask(
 
     // PICKS for one row with a resident mask when its single row tile fits, ROWS otherwise
     const uint32_t sess_threads = (std::max)(1u, htp_session_n_hvx(sess));
-    const size_t   vtcm_size    = htp_session_vtcm_size(sess);
+    const uint64_t u16_max      = (uint64_t) UINT16_MAX * HTP_TOP_K_MASK_UNIT;
+    const size_t   vtcm_size    = (std::min)(htp_session_vtcm_size(sess), (size_t) u16_max);
 
     uint32_t kernel_type = HTP_TOP_K_MASK_KERNEL_ROWS;
     uint32_t n_hvx       = sess_threads;
@@ -3852,7 +3848,6 @@ bool htp_kparams_solve_top_k_mask(
     // compact kernel_params fields: sizes and offsets in HTP_TOP_K_MASK_UNIT bytes as u16, all multiples of the unit
     const uint64_t off_extra = htp_top_k_mask_rowin_off_extra(S.n_top);
     const uint64_t off_score = htp_top_k_mask_rowin_off_score(S.n_top, S.n_extra);
-    const uint64_t u16_max   = (uint64_t) UINT16_MAX * HTP_TOP_K_MASK_UNIT;
     if (L.rowin_bytes > u16_max || L.tile_bytes > u16_max || off_extra > u16_max || off_score > u16_max || L.off_scratch > u16_max) {
         return false;
     }
@@ -6104,7 +6099,7 @@ bool htp_kparams_solve(
                 !ggml_is_contiguous(op)      ||
                 table_t->ne[2] != 1 || table_t->ne[3] != 1 ||
                 table_t->ne[0] * table_t->ne[1] <= 0 ||
-                n_ids <= 0 || n_ids > 1024 ||
+                n_ids <= 0 || n_ids > (int64_t) HTP_MOE_SLOT_MAP_MAX_IDS ||
                 ggml_nelements(ids_t) != n_ids) {
                 return false;
             }

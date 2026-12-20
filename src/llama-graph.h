@@ -20,9 +20,12 @@ struct ggml_tensor;
 
 struct llama_cparams;
 struct llama_layer;
+struct llama_model;
+struct llama_moe_routed_views;
 
 struct llama_memory_context_i;
 class llama_moe_slot_runtime;
+class llama_residual_proj;
 
 class llama_kv_cache_context;
 class llama_kv_cache_dsa_context;
@@ -665,8 +668,13 @@ struct llm_graph_params {
     bool moe_decode_phase = false;
     int  moe_window_max_rows = 0;
     bool moe_prefill_warmed = false;
+    int  moe_prefill_pf_all_rows = -1;
+    int  moe_prefill_pf_topk     = 0;
     uint64_t moe_window_generation = 0;
     uint64_t moe_dsp_fastpath_generation = 0;
+    uint64_t residual_proj_generation = 0;
+    float    residual_proj_scale = 0.0f;
+    std::shared_ptr<const llama_residual_proj> residual_proj;
     const llama_cross            * cross;
 
     // target aux LM-head rows (see llm_graph_input_aux): extra rows concatenated to the verify
@@ -698,6 +706,9 @@ struct llm_graph_params {
     // Fused DFlash feature encode (fc + output_norm_enc) + KV cache injection inside
     // decoder embd batches; participates in allow_reuse() so legacy embd batches stay distinct.
     bool    dflash_fused_inject = false;
+
+    // Skip building & extracting target embeddings_layer_inp tensors (e.g., lossless SWA-masked prefix).
+    bool    embeddings_layer_inp_skip = false;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
@@ -799,8 +810,12 @@ struct llm_graph_params {
             moe_decode_phase == other.moe_decode_phase &&
             moe_window_max_rows == other.moe_window_max_rows &&
             moe_prefill_warmed == other.moe_prefill_warmed &&
+            moe_prefill_pf_all_rows == other.moe_prefill_pf_all_rows &&
+            moe_prefill_pf_topk == other.moe_prefill_pf_topk &&
             moe_window_generation == other.moe_window_generation &&
             moe_dsp_fastpath_generation == other.moe_dsp_fastpath_generation &&
+            residual_proj_generation == other.residual_proj_generation &&
+            residual_proj_scale == other.residual_proj_scale &&
             aux_rows == other.aux_rows &&
             aux_hidden == other.aux_hidden &&
             aux_n_seq_max == other.aux_n_seq_max &&
@@ -816,6 +831,7 @@ struct llm_graph_params {
             a4_aux_rows == other.a4_aux_rows &&
             a4_block_rows == other.a4_block_rows &&
             dflash_fused_inject == other.dflash_fused_inject &&
+            embeddings_layer_inp_skip == other.embeddings_layer_inp_skip &&
             cross == other.cross;
     }
 };
@@ -853,6 +869,7 @@ public:
     int64_t get_max_nodes() const;
 
     void reset();
+    bool has_residual_proj() const { return params.residual_proj != nullptr; }
 
     void set_inputs(const llama_ubatch * ubatch);
     void set_outputs(const llm_graph_params & params);
@@ -991,6 +1008,8 @@ struct llm_graph_context {
     const llama_memory_context_i * mctx;
     llama_moe_slot_runtime       * moe_slots;
     bool                           moe_decode_phase;
+    int                            moe_prefill_pf_all_rows;
+    int                            moe_prefill_pf_topk;
     const llama_cross            * cross;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
@@ -1013,6 +1032,10 @@ struct llm_graph_context {
     // must check cur->ne[1] rather than ubatch.n_tokens.
     bool use_moe_decode_window(const ggml_tensor * cur) const;
 
+    // Resolve routed expert views for `il`: prefers context-owned dynamic decode
+    // bindings when `use_dec_window` is true, falling back to model static/prefill views.
+    llama_moe_routed_views moe_routed_views(const llama_model & model, int il, bool use_dec_window) const;
+
     //
     // common
     //
@@ -1027,11 +1050,15 @@ struct llm_graph_context {
               ggml_tensor * cur,
               ggml_tensor * w_s = nullptr) const;
 
-    // do mat_mul_id, while optionally apply lora
+    // do mat_mul_id, while optionally apply lora.
+    // ids index the main matrix view; lora_ids index LoRA A/B and default to ids;
+    // lora_name overrides w->name lookup when w is a renamed decode-window view.
     ggml_tensor * build_lora_mm_id(
               ggml_tensor * w,   // ggml_tensor * as
               ggml_tensor * cur, // ggml_tensor * b
-              ggml_tensor * ids) const;
+              ggml_tensor * ids,
+              ggml_tensor * lora_ids = nullptr,
+              const char  * lora_name = nullptr) const;
 
     ggml_tensor * build_norm(
              ggml_tensor * cur,

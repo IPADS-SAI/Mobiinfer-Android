@@ -10,6 +10,7 @@
 
 #include "dma-queue.h"
 #include "hvx-reduce.h"
+#include "hvx-residual-proj.h"
 #include "hvx-utils.h"
 
 #define GGML_COMMON_DECL_C
@@ -2874,6 +2875,79 @@ static __attribute__((noinline)) void hvx_dflash2_conv_tok_t0_g16(
     }
 }
 
+static __attribute__((noinline)) void hvx_dflash2_conv_tok_multi_aligned(
+        HVX_Vector * restrict vd,
+        const uint8_t * vtcm_x,
+        const uint8_t * vtcm_base,
+        size_t row_bytes,
+        uint32_t tok,
+        uint32_t active_taps,
+        const float * dyn_tok,
+        uint32_t n_groups,
+        uint32_t vecs_per_group,
+        uint32_t nvec,
+        const HVX_Vector * restrict vres) {
+    const HVX_Vector * vx0 = (const HVX_Vector *) (vtcm_x + (size_t) tok * row_bytes);
+    const HVX_Vector * vb0 = (const HVX_Vector *) vtcm_base;
+    hvx_dflash2_conv_tok_t0_aligned(vd, vx0, vb0, dyn_tok, n_groups, vecs_per_group, NULL);
+    for (uint32_t tap = 1u; tap < active_taps; ++tap) {
+        const HVX_Vector * vxt = (const HVX_Vector *) (vtcm_x + (size_t) (tok - tap) * row_bytes);
+        const HVX_Vector * vbt = (const HVX_Vector *) (vtcm_base + (size_t) tap * row_bytes);
+        const float * dynt     = dyn_tok + (size_t) tap * n_groups;
+        for (uint32_t g = 0; g < n_groups; ++g) {
+            const uint32_t v0   = g * vecs_per_group;
+            const HVX_Vector ct = hvx_vec_splat_f32(dynt[g]);
+            const HVX_Vector * xt = vxt + v0;
+            const HVX_Vector * bt = vbt + v0;
+            HVX_Vector * out      = vd  + v0;
+            for (uint32_t j = 0; j < vecs_per_group; ++j) {
+                HVX_Vector pb = dflash2_hvx_mul_f32(xt[j], bt[j]);
+                HVX_Vector pd = dflash2_hvx_mul_f32(xt[j], ct);
+                HVX_Vector tm = dflash2_hvx_add_f32(pb, pd);
+                out[j]        = dflash2_hvx_add_f32(out[j], tm);
+            }
+        }
+    }
+    if (vres) {
+        for (uint32_t v = 0; v < nvec; ++v) {
+            vd[v] = dflash2_hvx_add_f32(vd[v], vres[v]);
+        }
+    }
+}
+
+static __attribute__((noinline)) void hvx_dflash2_conv_tok_general(
+        HVX_Vector * restrict vd,
+        const uint8_t * vtcm_x,
+        const uint8_t * vtcm_base,
+        size_t row_bytes,
+        uint32_t tok,
+        uint32_t active_taps,
+        const float * dyn_tok,
+        uint32_t n_groups,
+        uint32_t group_size,
+        uint32_t nvec,
+        const HVX_Vector * restrict vres) {
+    const HVX_Vector * vx0 = (const HVX_Vector *) (vtcm_x + (size_t) tok * row_bytes);
+    const HVX_Vector * vb0 = (const HVX_Vector *) vtcm_base;
+    for (uint32_t v = 0; v < nvec; ++v) {
+        const uint32_t elem = v * 32u;
+        HVX_Vector c0  = dflash2_pack_group_coeff(dyn_tok, elem, group_size);
+        HVX_Vector p0b = dflash2_hvx_mul_f32(vx0[v], vb0[v]);
+        HVX_Vector p0d = dflash2_hvx_mul_f32(vx0[v], c0);
+        HVX_Vector acc = dflash2_hvx_add_f32(p0b, p0d);
+        for (uint32_t tap = 1u; tap < active_taps; ++tap) {
+            const HVX_Vector * vxt = (const HVX_Vector *) (vtcm_x + (size_t) (tok - tap) * row_bytes);
+            const HVX_Vector * vbt = (const HVX_Vector *) (vtcm_base + (size_t) tap * row_bytes);
+            HVX_Vector ct = dflash2_pack_group_coeff(dyn_tok + (size_t) tap * n_groups, elem, group_size);
+            HVX_Vector pb = dflash2_hvx_mul_f32(vxt[v], vbt[v]);
+            HVX_Vector pd = dflash2_hvx_mul_f32(vxt[v], ct);
+            HVX_Vector tm = dflash2_hvx_add_f32(pb, pd);
+            acc           = dflash2_hvx_add_f32(acc, tm);
+        }
+        vd[v] = vres ? dflash2_hvx_add_f32(acc, vres[v]) : acc;
+    }
+}
+
 static void binop_dflash2_conv_thread(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
     const struct binop_dflash2_conv_ctx * c = (const struct binop_dflash2_conv_ctx *) data;
     struct htp_ops_context * octx = c->octx;
@@ -2946,50 +3020,13 @@ static void binop_dflash2_conv_thread(const htp_thread_t * th, unsigned int nth,
                 const HVX_Vector * vx1 = (const HVX_Vector *) (c->vtcm_x + (size_t) (tok - 1u) * row_bytes);
                 hvx_dflash2_conv_tok_k2_aligned(vd, vx0, vx1, vb0, vb1, dyn_tok, dyn_tok + n_groups, n_groups, vecs_per_group, vres);
             } else {
-                hvx_dflash2_conv_tok_t0_aligned(vd, vx0, vb0, dyn_tok, n_groups, vecs_per_group, NULL);
-                for (uint32_t tap = 1u; tap < active_taps; ++tap) {
-                    const HVX_Vector * vxt = (const HVX_Vector *) (c->vtcm_x + (size_t) (tok - tap) * row_bytes);
-                    const HVX_Vector * vbt = (const HVX_Vector *) (c->vtcm_base + (size_t) tap * row_bytes);
-                    const float * dynt     = dyn_tok + (size_t) tap * n_groups;
-                    for (uint32_t g = 0; g < n_groups; ++g) {
-                        const uint32_t v0   = g * vecs_per_group;
-                        const HVX_Vector ct = hvx_vec_splat_f32(dynt[g]);
-                        const HVX_Vector * xt = vxt + v0;
-                        const HVX_Vector * bt = vbt + v0;
-                        HVX_Vector * out      = vd  + v0;
-                        for (uint32_t j = 0; j < vecs_per_group; ++j) {
-                            HVX_Vector pb = dflash2_hvx_mul_f32(xt[j], bt[j]);
-                            HVX_Vector pd = dflash2_hvx_mul_f32(xt[j], ct);
-                            HVX_Vector tm = dflash2_hvx_add_f32(pb, pd);
-                            out[j]        = dflash2_hvx_add_f32(out[j], tm);
-                        }
-                    }
-                }
-                if (vres) {
-                    for (uint32_t v = 0; v < nvec; ++v) {
-                        vd[v] = dflash2_hvx_add_f32(vd[v], vres[v]);
-                    }
-                }
+                hvx_dflash2_conv_tok_multi_aligned(vd, c->vtcm_x, c->vtcm_base, row_bytes, tok, active_taps,
+                                                   dyn_tok, n_groups, vecs_per_group, nvec, vres);
             }
         } else {
             // General path for group_size not divisible by 32 (e.g., 1, 2, 4, 8, or g16 with K > 2) with (H & 31) == 0.
-            for (uint32_t v = 0; v < nvec; ++v) {
-                const uint32_t elem = v * 32u;
-                HVX_Vector c0  = dflash2_pack_group_coeff(dyn_tok, elem, group_size);
-                HVX_Vector p0b = dflash2_hvx_mul_f32(vx0[v], vb0[v]);
-                HVX_Vector p0d = dflash2_hvx_mul_f32(vx0[v], c0);
-                HVX_Vector acc = dflash2_hvx_add_f32(p0b, p0d);
-                for (uint32_t tap = 1u; tap < active_taps; ++tap) {
-                    const HVX_Vector * vxt = (const HVX_Vector *) (c->vtcm_x + (size_t) (tok - tap) * row_bytes);
-                    const HVX_Vector * vbt = (const HVX_Vector *) (c->vtcm_base + (size_t) tap * row_bytes);
-                    HVX_Vector ct = dflash2_pack_group_coeff(dyn_tok + (size_t) tap * n_groups, elem, group_size);
-                    HVX_Vector pb = dflash2_hvx_mul_f32(vxt[v], vbt[v]);
-                    HVX_Vector pd = dflash2_hvx_mul_f32(vxt[v], ct);
-                    HVX_Vector tm = dflash2_hvx_add_f32(pb, pd);
-                    acc           = dflash2_hvx_add_f32(acc, tm);
-                }
-                vd[v] = vres ? dflash2_hvx_add_f32(acc, vres[v]) : acc;
-            }
+            hvx_dflash2_conv_tok_general(vd, c->vtcm_x, c->vtcm_base, row_bytes, tok, active_taps,
+                                         dyn_tok, n_groups, group_size, nvec, vres);
         }
 
         if (++p == block_size) {
@@ -3125,7 +3162,217 @@ static int op_binary_dflash2_conv(struct htp_ops_context * octx, bool has_residu
     return HTP_STATUS_OK;
 }
 
+// --- Fused low-rank residual projection: dst[D, T] = src0[D, T] + alpha * B @ (B^T @ src0) ---
+// Collapses MUL_MAT(B, cur) + SCALE(alpha) + MUL_MAT(B_t, proj) + ADD(cur, delta) into a single
+// VTCM-resident HVX pass (B stays pinned in VTCM, cur/dst double-buffered via DMA).
+// op_params[15] == HTP_BINARY_VARIANT_RESIDUAL_PROJ; op_params[0] = float alpha.
+
+struct binop_residual_proj_ctx {
+    struct htp_ops_context * octx;
+    const float            * vtcm_B;
+    uint8_t                * vtcm_work;
+    float                    alpha;
+    uint32_t                 D;
+    uint32_t                 r;
+    uint32_t                 tok_start;
+    uint32_t                 n_tokens;
+    uint32_t                 batch_toks;
+    uint32_t                 b_row_stride_f32;
+    size_t                   row_bytes;
+    size_t                   slot_bytes;
+    size_t                   hvx_stride_bytes;
+};
+
+static void binop_residual_proj_thread(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+    const struct binop_residual_proj_ctx * c    = (const struct binop_residual_proj_ctx *) data;
+    const struct htp_tensor              * src0 = c->octx->src[0];
+    const struct htp_tensor              * dst  = c->octx->dst;
+
+    const uint32_t D         = c->D;
+    const uint32_t r         = c->r;
+    const uint32_t B_toks    = c->batch_toks;
+    const size_t   row_bytes = c->row_bytes;
+
+    const uint32_t per = (c->n_tokens + nth - 1u) / nth;
+    const uint32_t t0  = c->tok_start + ith * per;
+    const uint32_t t1  = MIN(t0 + per, c->tok_start + c->n_tokens);
+    if (t0 >= t1) {
+        return;
+    }
+
+    const uint32_t nt      = t1 - t0;
+    const uint32_t n_steps = (nt + B_toks - 1u) / B_toks;
+
+    uint8_t * hbase    = c->vtcm_work + (size_t) ith * c->hvx_stride_bytes;
+    uint8_t * v_in[2]  = { hbase,                       hbase + c->slot_bytes };
+    uint8_t * v_out[2] = { hbase + 2u * c->slot_bytes,  hbase + 3u * c->slot_bytes };
+
+    dma_queue               * dma_q = th->dma_q;
+    struct htp_thread_trace * tr    = th->trace;
+
+    for (uint32_t s = 0; s < n_steps && s < 2u; ++s) {
+        const uint32_t tok = t0 + s * B_toks;
+        const uint32_t cb  = MIN(B_toks, t1 - tok);
+        const size_t   nb  = (size_t) cb * row_bytes;
+        dma_queue_push(dma_q, dma_make_data(dst->data, v_out[s]), (uint32_t) nb, (uint32_t) c->slot_bytes, (uint32_t) nb, 0);
+        dma_queue_push(dma_q, dma_make_data(v_in[s], src0->data + (size_t) tok * row_bytes),
+                       (uint32_t) c->slot_bytes, (uint32_t) nb, (uint32_t) nb, 1);
+    }
+
+    for (uint32_t step = 0; step < n_steps; ++step) {
+        const uint32_t s   = step & 1u;
+        const uint32_t tok = t0 + step * B_toks;
+        const uint32_t cb  = MIN(B_toks, t1 - tok);
+
+        dma_queue_pop(dma_q); /* prev writeback of v_out[s] */
+        dma_queue_pop(dma_q); /* read of v_in[s] */
+
+        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) tok);
+        for (uint32_t b = 0; b < cb; ++b) {
+            const float * in_ptr  = (const float *) (v_in[s]  + (size_t) b * row_bytes);
+            float       * out_ptr = (float *)       (v_out[s] + (size_t) b * row_bytes);
+            hvx_residual_proj_row_f32(out_ptr, in_ptr, c->vtcm_B, D, r, c->b_row_stride_f32, c->alpha);
+        }
+        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) tok);
+
+        const size_t nb = (size_t) cb * row_bytes;
+        dma_queue_push(dma_q, dma_make_data(dst->data + (size_t) tok * row_bytes, v_out[s]),
+                       (uint32_t) nb, (uint32_t) c->slot_bytes, (uint32_t) nb, 1);
+
+        if (step + 2u < n_steps) {
+            const uint32_t ntok = t0 + (step + 2u) * B_toks;
+            const uint32_t ncb  = MIN(B_toks, t1 - ntok);
+            const size_t   nnb  = (size_t) ncb * row_bytes;
+            dma_queue_push(dma_q, dma_make_data(v_in[s], src0->data + (size_t) ntok * row_bytes),
+                           (uint32_t) c->slot_bytes, (uint32_t) nnb, (uint32_t) nnb, 1);
+        }
+    }
+
+    dma_queue_flush(dma_q);
+}
+
+static int op_binary_residual_proj(struct htp_ops_context * octx) {
+    const struct htp_tensor * src0 = octx->src[0];
+    const struct htp_tensor * src1 = octx->src[1];
+    const struct htp_tensor * dst  = octx->dst;
+
+    if (octx->op != HTP_OP_ADD || !src0 || !src1 || !dst) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+    if (src0->type != HTP_TYPE_F32 || src1->type != HTP_TYPE_F32 || dst->type != HTP_TYPE_F32) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+    if (src0->ne[2] != 1u || src0->ne[3] != 1u ||
+        src1->ne[2] != 1u || src1->ne[3] != 1u ||
+        dst->ne[2]  != 1u || dst->ne[3]  != 1u) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+
+    const uint32_t D = src0->ne[0];
+    const uint32_t T = src0->ne[1];
+    const uint32_t r = src1->ne[1];
+    if (D == 0u || T == 0u || r == 0u || r > HTP_RESIDUAL_PROJ_MAX_RANK) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+    if (src1->ne[0] != D || dst->ne[0] != D || dst->ne[1] != T) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+    if (!htp_tensor_is_contiguous(src0, (uint32_t) sizeof(float)) ||
+        !htp_tensor_is_contiguous(src1, (uint32_t) sizeof(float)) ||
+        !htp_tensor_is_contiguous(dst,  (uint32_t) sizeof(float))) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+
+    float alpha = 0.0f;
+    memcpy(&alpha, &octx->op_params[0], sizeof(float));
+    if (!isfinite(alpha)) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+
+    uint32_t tok_start = 0u;
+    uint32_t n_tokens  = T;
+    if (octx->ctx->mdev.count > 1u) {
+        uint32_t rows_per_chunk = 0u;
+        htp_tensor_mdev_rows_per_chunk(dst, sizeof(float), (size_t) D * sizeof(float), &rows_per_chunk);
+        const struct htp_tensor_mdev_range range = htp_tensor_mdev_partition(
+                T, rows_per_chunk, octx->ctx->mdev.idx, octx->ctx->mdev.count, &octx->ctx->mdev.count_div);
+        tok_start = range.start;
+        n_tokens  = range.count;
+    }
+    if (n_tokens == 0u) {
+        return HTP_STATUS_OK;
+    }
+
+    if (D > (uint32_t) (DMA_MAX_2D_ROW_SIZE / sizeof(float))) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+    const size_t   row_bytes   = (size_t) D * sizeof(float);
+    const size_t   row_aligned = (row_bytes + 127u) & ~127u;
+    if (row_aligned > DMA_MAX_2D_ROW_SIZE || src1->nb[1] > DMA_MAX_2D_STRIDE) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+    const size_t   b_bytes     = ((size_t) r * row_aligned + 255u) & ~255u;
+    const uint32_t max_hvx     = octx->ctx->n_hvx > 0u ? octx->ctx->n_hvx : 1u;
+    uint32_t       n_hvx       = n_tokens < max_hvx ? n_tokens : max_hvx;
+
+    uint32_t batch_toks = 1u;
+    if ((D & 31u) == 0u && n_tokens > n_hvx) {
+        const uint32_t per_thr = (n_tokens + n_hvx - 1u) / n_hvx;
+        const uint32_t want    = per_thr >= 8u ? 4u : (per_thr >= 4u ? 2u : 1u);
+        for (uint32_t cand = want; cand >= 1u; cand >>= 1) {
+            if (htp_residual_proj_vtcm_bytes(D, r, n_hvx, cand) <= octx->ctx->vtcm_size) {
+                batch_toks = cand;
+                break;
+            }
+        }
+    }
+
+    while (n_hvx > 1u && htp_residual_proj_vtcm_bytes(D, r, n_hvx, batch_toks) > octx->ctx->vtcm_size) {
+        n_hvx--;
+    }
+    if (htp_residual_proj_vtcm_bytes(D, r, n_hvx, batch_toks) > octx->ctx->vtcm_size) {
+        return HTP_STATUS_VTCM_TOO_SMALL;
+    }
+
+    if (!htp_ops_context_set_n_hvx(octx, n_hvx)) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+
+    uint8_t * vtcm_B    = (uint8_t *) octx->ctx->vtcm_base;
+    uint8_t * vtcm_work = vtcm_B + b_bytes;
+
+    // DMA all r rows of basis B into VTCM once (128-byte aligned per row).
+    dma_queue * dma0 = octx->ctx->dma[0];
+    dma_queue_push(dma0, dma_make_data(vtcm_B, src1->data),
+                   (uint32_t) row_aligned, src1->nb[1], (uint32_t) row_bytes, r);
+    dma_queue_flush(dma0);
+
+    const size_t slot_bytes = ((size_t) batch_toks * row_aligned + 255u) & ~255u;
+
+    struct binop_residual_proj_ctx cctx;
+    cctx.octx             = octx;
+    cctx.vtcm_B           = (const float *) vtcm_B;
+    cctx.vtcm_work        = vtcm_work;
+    cctx.alpha            = alpha;
+    cctx.D                = D;
+    cctx.r                = r;
+    cctx.tok_start        = tok_start;
+    cctx.n_tokens         = n_tokens;
+    cctx.batch_toks       = batch_toks;
+    cctx.b_row_stride_f32 = (uint32_t) (row_aligned / sizeof(float));
+    cctx.row_bytes        = row_bytes;
+    cctx.slot_bytes       = slot_bytes;
+    cctx.hvx_stride_bytes = 4u * slot_bytes;
+
+    work_queue_run(octx->ctx->hvx_queue, binop_residual_proj_thread, &cctx, n_hvx);
+    return HTP_STATUS_OK;
+}
+
 int op_binary(struct htp_ops_context * octx) {
+    // fused low-rank residual projection (MUL_MAT + SCALE + MUL_MAT + ADD) - see htp-fusion.cpp
+    if (octx->op_params[15] == HTP_BINARY_VARIANT_RESIDUAL_PROJ) {
+        return op_binary_residual_proj(octx);
+    }
     // fused MoE weight normalisation (SUM_ROWS + CLAMP + DIV) - see htp-fusion.cpp
     if (octx->op_params[15] == HTP_BINARY_VARIANT_ROWNORM) {
         return op_binary_rows_norm(octx);

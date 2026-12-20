@@ -10,6 +10,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
@@ -18,6 +19,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
@@ -33,8 +35,11 @@ import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.channels.FileLock
+import java.util.TimeZone
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 sealed class LlamaState {
     object Uninitialized : LlamaState()
@@ -132,6 +137,7 @@ class LlamaEngine private constructor(
         // buffer plus shift_context() in llama_jni.cpp still keeps multi-turn
         // chats stable.
         const val DEFAULT_PREDICT_LENGTH = 1024
+        const val AUTO_PREDICT_LENGTH = -1
 
         const val MODEL_SUBDIR = ModelStorage.MODEL_SUBDIR
 
@@ -151,6 +157,19 @@ class LlamaEngine private constructor(
         const val MAX_ULTRA_LONG_CONTEXT_SIZE = ModelPrefsStore.MAX_ULTRA_LONG_CONTEXT_SIZE
         const val CONTEXT_SIZE_STEP = ModelPrefsStore.CONTEXT_SIZE_STEP
 
+        const val DEFAULT_SAMPLING_TEMPERATURE = ModelPrefsStore.DEFAULT_SAMPLING_TEMPERATURE
+        const val MIN_SAMPLING_TEMPERATURE = ModelPrefsStore.MIN_SAMPLING_TEMPERATURE
+        const val MAX_SAMPLING_TEMPERATURE = ModelPrefsStore.MAX_SAMPLING_TEMPERATURE
+        const val SAMPLING_TEMPERATURE_STEP = ModelPrefsStore.SAMPLING_TEMPERATURE_STEP
+
+        /**
+         * Reversible feature flag for Issue #292 Server-First Phase 1b: routes NPU MoE
+         * in-app chat turns through the embedded loopback `127.0.0.1` OpenAI server via
+         * [LocalServerChatClient], with automatic fallback to the legacy JNI path.
+         */
+        @Volatile
+        var serverFirstChatEnabled: Boolean = true
+
         // Adaptive DMA transfer pacing modes (P1-I.1):
         //   0 = off (foreground active chat, zero overhead)
         //   1 = host vddrbw sysfs + AP DSP slack
@@ -162,13 +181,17 @@ class LlamaEngine private constructor(
         const val DMA_PACE_MODE_HYBRID = 3
 
         // MoE memory pressure thresholds (MB / ms); overridable via
-        // `adb shell setprop debug.mobiinfer.pressure_*` at runtime.
+        // `adb shell setprop debug.mobiinfer.pressure_*` or
+        // `LLAMA_MOE_CHUNK_SHRINK_LOW_MB` / `LLAMA_MOE_CHUNK_GROW_HIGH_MB`.
         const val PRESSURE_LOW_MB = 1000
         const val PRESSURE_HIGH_MB = 2200
+        const val PRESSURE_CO_RESIDENT_LOW_MB = 750
+        const val PRESSURE_CO_RESIDENT_HIGH_MB = 1350
         const val PRESSURE_STANDALONE_LOW_MB = 350
         const val PRESSURE_STANDALONE_HIGH_MB = 480
         const val PRESSURE_NEED_MB = 400
         const val PRESSURE_STANDALONE_NEED_MB = 70
+        const val PRESSURE_POST_LOAD_CHECK_MB = 1600
         const val PRESSURE_COOLDOWN_MS = 500
         // Sentinel thresholds instructing nativePressureStep() to run Tier 1+2
         // background idle KV Flash offload ONLY (strictly zero MoE slot shrink).
@@ -198,6 +221,9 @@ class LlamaEngine private constructor(
         const val DEFAULT_LOCAL_API_PORT = ModelPrefsStore.DEFAULT_LOCAL_API_PORT
         const val LOCAL_API_ERR_UNSUPPORTED = -1
         const val LOCAL_API_ERR_INVALID_PORT = -2
+        const val LOCAL_API_ERR_INVALID_HOST = -3
+        const val LOCAL_API_BIND_LOOPBACK = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
+        const val LOCAL_API_BIND_LAN = ModelPrefsStore.LOCAL_API_BIND_LAN
 
         fun randomImageSeed(): Long = java.util.Random().nextInt(10_000).toLong()
 
@@ -221,6 +247,7 @@ class LlamaEngine private constructor(
         // Preferences delegating facade (backed by ModelPrefsStore).
         fun getMaxMemoryBudgetMb(context: Context): Int = ModelPrefsStore.getMaxMemoryBudgetMb(context)
         fun getMemoryBudgetMb(context: Context): Int = ModelPrefsStore.getMemoryBudgetMb(context)
+        fun getEffectiveMemoryBudgetMb(context: Context): Int = ModelPrefsStore.getEffectiveMemoryBudgetMb(context)
         fun setMemoryBudgetMb(context: Context, value: Int) = ModelPrefsStore.setMemoryBudgetMb(context, value)
 
         fun getMaxContextSize(context: Context): Int = ModelPrefsStore.getMaxContextSize(context, getActiveBackend())
@@ -232,6 +259,10 @@ class LlamaEngine private constructor(
 
         fun isForegroundDmaPacingEnabled(context: Context): Boolean = ModelPrefsStore.isForegroundDmaPacingEnabled(context)
         fun setForegroundDmaPacingEnabled(context: Context, enabled: Boolean) = ModelPrefsStore.setForegroundDmaPacingEnabled(context, enabled)
+
+        fun isKvSnapshotEnabled(context: Context): Boolean = ModelPrefsStore.isKvSnapshotEnabled(context)
+        fun setKvSnapshotEnabled(context: Context, enabled: Boolean) = ModelPrefsStore.setKvSnapshotEnabled(context, enabled)
+        fun kvSnapshotDir(context: Context): File = File(context.filesDir, "kv_snapshots").apply { mkdirs() }
 
         fun consumeRuntimeReloadPending(context: Context): Boolean = ModelPrefsStore.consumeRuntimeReloadPending(context)
 
@@ -260,13 +291,37 @@ class LlamaEngine private constructor(
         fun setImageNegativePrompt(context: Context, prompt: String) = ModelPrefsStore.setImageNegativePrompt(context, prompt)
         fun imageOutputDir(context: Context): File = ModelPrefsStore.imageOutputDir(context)
 
+        // Single-thread dispatcher shared across LlamaEngine lifetimes so an
+        // async destroy() teardown finishes native unload()/shutdown() strictly
+        // before any newly created instance initializes the global C++ runtime.
+        @OptIn(ExperimentalCoroutinesApi::class)
+        private val nativeDispatcher = Dispatchers.IO.limitedParallelism(1)
+
         fun getInstance(context: Context): LlamaEngine =
             instance ?: synchronized(this) {
                 instance?.let { return@synchronized it }
-                val nativeLibDir = context.applicationInfo.nativeLibraryDir
+                val appContext = context.applicationContext
+                val nativeLibDir = appContext.applicationInfo.nativeLibraryDir
                 require(nativeLibDir.isNotBlank()) { "Expected a valid native library path!" }
-                LlamaEngine(context, nativeLibDir).also { instance = it }
+                LlamaEngine(appContext, nativeLibDir).also { instance = it }
             }
+
+        /** Returns the live [LlamaEngine] singleton if already initialized, without triggering cold init. */
+        fun getInstanceOrNull(): LlamaEngine? = synchronized(this) { instance }
+
+        /**
+         * Resolves the currently loaded model (including retired weights) if one is
+         * active in native memory, falling back to the user's selected model.
+         */
+        fun resolveLoadedOrSelectedModel(context: Context): ModelInfo {
+            val id = loadedModelId
+            if (!id.isNullOrBlank()) {
+                val resolved = ModelInfo.findModelFor(id, getActiveBackend(), includeRetired = true)
+                    ?: ModelInfo.ALL_KNOWN_MODELS.firstOrNull { it.id == id }
+                if (resolved != null) return resolved
+            }
+            return getSelectedModel(context)
+        }
 
         fun getSelectedModel(context: Context): ModelInfo = ModelPrefsStore.getSelectedModel(context, getActiveBackend())
         fun setSelectedModel(context: Context, modelId: String) = ModelPrefsStore.setSelectedModel(context, modelId)
@@ -284,10 +339,39 @@ class LlamaEngine private constructor(
         fun setImageScaleFactorPref(context: Context, factor: Float) = ModelPrefsStore.setImageScaleFactorPref(context, factor)
         fun getEnableThinking(context: Context): Boolean = ModelPrefsStore.getEnableThinking(context)
         fun setEnableThinkingPref(context: Context, enable: Boolean) = ModelPrefsStore.setEnableThinkingPref(context, enable)
+        fun getSamplingTemperature(context: Context): Float = ModelPrefsStore.getSamplingTemperature(context)
+
+        /**
+         * Persists the user's sampling temperature (`0.0..1.5`, step `0.1`) and pushes
+         * it live to the native runtime without triggering any model reload.
+         */
+        fun setSamplingTemperature(context: Context, temp: Float): Float {
+            val sanitized = ModelPrefsStore.setSamplingTemperature(context, temp)
+            getInstanceOrNull()?.applySamplingTemperatureLive(sanitized)
+            return sanitized
+        }
+
+        fun isResidualAdapterEnabled(context: Context): Boolean =
+            ModelPrefsStore.isResidualAdapterEnabled(context)
+
+        fun isResidualAdapterEnabled(context: Context, modelId: String?): Boolean =
+            ModelPrefsStore.isResidualAdapterEnabled(context, modelId)
+
+        fun setResidualAdapterEnabledPref(context: Context, enabled: Boolean) =
+            ModelPrefsStore.setResidualAdapterEnabled(context, enabled)
+
+        fun setResidualAdapterEnabledPref(context: Context, modelId: String?, enabled: Boolean) =
+            ModelPrefsStore.setResidualAdapterEnabled(context, modelId, enabled)
+
+        fun isResidualAdapterApplicable(model: ModelInfo?, backend: RuntimeBackend? = null): Boolean =
+            ResidualAdapterManager.isApplicableModel(model, backend)
         fun isValidLocalApiPort(port: Int): Boolean = ModelPrefsStore.isValidLocalApiPort(port)
         fun parseValidLocalApiPort(raw: String): Int? = ModelPrefsStore.parseValidLocalApiPort(raw)
         fun getLocalApiPort(context: Context): Int = ModelPrefsStore.getLocalApiPort(context)
         fun setLocalApiPort(context: Context, port: Int): Boolean = ModelPrefsStore.setLocalApiPort(context, port)
+        fun isLocalApiLanEnabled(context: Context): Boolean = ModelPrefsStore.isLocalApiLanEnabled(context)
+        fun setLocalApiLanEnabled(context: Context, enabled: Boolean) = ModelPrefsStore.setLocalApiLanEnabled(context, enabled)
+        fun localApiBindHost(lanEnabled: Boolean): String = ModelPrefsStore.localApiBindHost(lanEnabled)
 
         // Storage & integrity delegating facade (backed by ModelStorage).
         fun modelDir(context: Context): String = ModelStorage.modelDir(context)
@@ -295,6 +379,10 @@ class LlamaEngine private constructor(
         fun modelPath(context: Context): String = ModelStorage.modelPath(context, getSelectedModel(context))
         fun modelPath(context: Context, model: ModelInfo): String = ModelStorage.modelPath(context, model)
         fun mmprojPath(context: Context): String? = ModelStorage.mmprojPath(context, getSelectedModel(context))
+        fun resolveEffectiveMmprojPath(context: Context, model: ModelInfo = getSelectedModel(context)): String? =
+            ModelStorage.resolveEffectiveMmprojPath(context, model)
+        fun hasVisionSupport(context: Context, model: ModelInfo = getSelectedModel(context)): Boolean =
+            ModelStorage.hasVisionSupport(context, model)
         fun acousticPath(context: Context): String? = ModelStorage.acousticPath(context, getSelectedModel(context))
         fun imageTextEncoderPath(context: Context): String? = ModelStorage.imageTextEncoderPath(context, getSelectedModel(context))
         fun imageVaePath(context: Context): String? = ModelStorage.imageVaePath(context, getSelectedModel(context))
@@ -316,6 +404,7 @@ class LlamaEngine private constructor(
         fun pausedDownloadProgress(context: Context, bytes: Long, totalBytes: Long): DownloadProgress = ModelStorage.pausedDownloadProgress(context, bytes, totalBytes)
         fun hasExpertsManifestUpdate(context: Context, model: ModelInfo): Boolean = ModelStorage.hasExpertsManifestUpdate(context, model)
         fun hasDraftUpdate(context: Context, model: ModelInfo): Boolean = ModelStorage.hasDraftUpdate(context, model)
+        fun hasMmprojUpdate(context: Context, model: ModelInfo): Boolean = ModelStorage.hasMmprojUpdate(context, model)
         fun hasBundleUpdate(context: Context, model: ModelInfo): Boolean = ModelStorage.hasBundleUpdate(context, model)
         fun migrateLegacyLayoutIfNeeded(context: Context) = ModelStorage.migrateLegacyLayoutIfNeeded(context)
         fun inferMinicpmvVersion(model: ModelInfo): Int = ModelStorage.inferMinicpmvVersion(model)
@@ -509,6 +598,9 @@ class LlamaEngine private constructor(
             model: ModelInfo,
             onProgress: (DownloadProgress) -> Unit
         ) = withContext(Dispatchers.IO) {
+            if (model.retired) {
+                throw IllegalStateException("Retired model '${model.id}' cannot be downloaded")
+            }
             try {
                 downloadModelsInner(context, model, onProgress)
             } catch (e: DownloadInterruptedException) {
@@ -564,30 +656,47 @@ class LlamaEngine private constructor(
             }
             try {
 
-            // Bundle models (e.g. the 4.7 Hexagon package) are more than a
-            // single gguf/mmproj pair: a ModelScope-hosted checksum manifest
-            // enumerates every payload file. Handle them on their own path and
-            // skip the racing single-file logic below.
+            val preferGlobalMirrors = ModelDownloadMirrors.shouldPreferGlobal(
+                languageTag = LocaleManager.currentLanguage(context).tag,
+                timeZoneId = TimeZone.getDefault().id,
+            )
+
+            // Bundle models (e.g. the 4.7 / Qwen4 Hexagon packages) are more than
+            // a single gguf/mmproj pair: a hosted checksum manifest enumerates
+            // every payload file. Supports ModelScope-only, HuggingFace-only, or
+            // dual-source (HF + ModelScope raced via downloadFileMultiSource).
             val bundleManifest = model.bundleManifestFile
             if (bundleManifest != null) {
-                val msBase = model.msRepo?.takeIf { it.isNotBlank() }
-                    ?.let { "https://www.modelscope.cn/models/$it/resolve/${model.msBranch}" }
-                    ?: throw RuntimeException("Model ${model.id} has no ModelScope repo for its bundle manifest")
+                val manifestSources = ModelDownloadMirrors.buildModelFileSources(
+                    model = model,
+                    relativePath = bundleManifest,
+                    preferGlobal = preferGlobalMirrors,
+                )
+                if (manifestSources.isEmpty()) {
+                    throw RuntimeException("Model ${model.id} has no remote repo for its bundle manifest")
+                }
                 val manifestRelativePath = model.expertsDirectory?.let { "$it/manifest.json" }
                 val clearingLegacyManifest = hasExpertsManifestUpdate(context, model)
                 downloadBundle(
-                    context, dir, msBase, bundleManifest, sink,
+                    context, dir, model, bundleManifest, preferGlobalMirrors, sink,
                     deferManifestPath = manifestRelativePath,
                     clearLegacyManifest = clearingLegacyManifest,
                 )
                 model.supplementalDraftSha256?.let { checksum ->
-                    val draft = File(dir, requireNotNull(model.draftFileName))
+                    val draftRelPath = requireNotNull(model.draftFileName)
+                    val draft = File(dir, draftRelPath)
                     val parent = requireNotNull(draft.parentFile)
                     parent.mkdirs()
+                    val draftSources = ModelDownloadMirrors.buildModelFileSources(
+                        model = model,
+                        relativePath = draftRelPath,
+                        preferGlobal = preferGlobalMirrors,
+                    ).map { FileSource(it.label, URL(it.url)) }
+                    if (draftSources.isEmpty()) {
+                        throw RuntimeException("Model ${model.id} has no remote repo for draft $draftRelPath")
+                    }
                     sink.message(draft.name)
-                    downloadFileMultiSource(context, parent, draft.name,
-                        listOf(FileSource("ModelScope", URL("$msBase/${model.draftFileName}"))), null, sink,
-                        checksum)
+                    downloadFileMultiSource(context, parent, draft.name, draftSources, null, sink, checksum)
                 }
                 sink.message(context.getString(R.string.download_all_complete))
                 return@withContext
@@ -616,14 +725,12 @@ class LlamaEngine private constructor(
                 // served by just one of them (e.g. Qwen3-VL is ModelScope-only).
                 // A single source is passed to downloadFileMultiSource, which
                 // bypasses the race plumbing and streams directly.
-                val hfBase = model.hfRepo?.takeIf { it.isNotBlank() }
-                    ?.let { "https://huggingface.co/$it/resolve/${model.hfBranch}" }
-                val msBase = model.msRepo?.takeIf { it.isNotBlank() }
-                    ?.let { "https://www.modelscope.cn/models/$it/resolve/${model.msBranch}" }
-
                 fun addRemoteSources(target: MutableList<FileSource>, remotePath: String) {
-                    hfBase?.let { target.add(FileSource("HuggingFace", URL("$it/$remotePath"))) }
-                    msBase?.let { target.add(FileSource("ModelScope", URL("$it/$remotePath"))) }
+                    ModelDownloadMirrors.buildModelFileSources(
+                        model = model,
+                        relativePath = remotePath,
+                        preferGlobal = preferGlobalMirrors,
+                    ).forEach { target.add(FileSource(it.label, URL(it.url))) }
                 }
 
                 addRemoteSources(ggufSources, model.ggufRemotePath)
@@ -663,19 +770,17 @@ class LlamaEngine private constructor(
                 files.add(FileSpec(model.mmprojFileName, mmprojSources, model.mmprojMd5, model.mmprojBytes))
             }
             // Extra accessory files (e.g. MOSS-Image TE / VAE / tokenizer),
-            // fetched from the ModelScope repo only. They are identical across
-            // checkpoints of the same family, so they go to `<models>/shared/`
-            // and are fetched once: a file already installed by any model is
-            // skipped here, and one left in this model's own directory by an
-            // older build is adopted instead of downloaded again.
+            // fetched across all configured remote repos (HF + ModelScope raced
+            // when both exist, or single-repo fallback otherwise). They are
+            // identical across checkpoints of the same family, so they go to
+            // `<models>/shared/` and are fetched once: a file already installed
+            // by any model is skipped here, and one left in this model's own
+            // directory by an older build is adopted instead of downloaded again.
             //
             // Deferred to the end of [files]: the DiT is what the user is
             // actually waiting for, so it goes first instead of sitting behind
             // a 6 GB text encoder.
             if (model.extraFiles.isNotEmpty()) {
-                val msBase = model.msRepo?.takeIf { it.isNotBlank() }
-                    ?.let { "https://www.modelscope.cn/models/$it/resolve/${model.msBranch}" }
-                    ?: throw RuntimeException("Model ${model.id} has extraFiles but no ModelScope repo")
                 for (name in model.extraFiles) {
                     if (hasExtraFile(context, name)) {
                         ModelPrefsStore.claimExtraFile(context, model, name)
@@ -690,10 +795,18 @@ class LlamaEngine private constructor(
                         sink.message(context.getString(R.string.download_file_ready, name))
                         continue
                     }
+                    val extraSources = ModelDownloadMirrors.buildModelFileSources(
+                        model = model,
+                        relativePath = name,
+                        preferGlobal = preferGlobalMirrors,
+                    ).map { FileSource(it.label, URL(it.url)) }
+                    if (extraSources.isEmpty()) {
+                        throw RuntimeException("Model ${model.id} has extraFile $name but no valid remote repo")
+                    }
                     files.add(
                         FileSpec(
                             name,
-                            listOf(FileSource("ModelScope", URL("$msBase/$name"))),
+                            extraSources,
                             null,
                             model.extraFileBytes[name],
                             shared = true,
@@ -860,7 +973,7 @@ class LlamaEngine private constructor(
                 (expectedMd5 != null || expectedSha256 != null || expectedBytes != null)
             ) {
                 sink.message(context.getString(R.string.download_verifying_existing, fileName))
-                if (matchesExpectation(targetFile, expectedMd5, expectedSha256, expectedBytes)) {
+                if (matchesExpectation(context, targetFile, expectedMd5, expectedSha256, expectedBytes)) {
                     sink.fileSkipped(targetFile.length())
                     sink.message(context.getString(R.string.download_file_ready, fileName))
                     Log.i(TAG, "$fileName already present and matches expectation, skipping download")
@@ -872,6 +985,12 @@ class LlamaEngine private constructor(
                 if (tmpFile.exists()) tmpFile.delete()
             }
 
+            if (tmpFile.exists() &&
+                DownloadCleanupHelper.shouldResetStaleTmpBeforeResume(tmpFile.length(), expectedBytes)
+            ) {
+                Log.w(TAG, "$fileName: stale .tmp (${tmpFile.length()} > expected $expectedBytes); resetting before resume")
+                tmpFile.delete()
+            }
             val resumeFrom = if (tmpFile.exists()) tmpFile.length() else 0L
             if (resumeFrom > 0) {
                 sink.message(context.getString(R.string.download_resuming, fileName, (resumeFrom / (1024 * 1024)).toInt()))
@@ -884,6 +1003,7 @@ class LlamaEngine private constructor(
             coroutineScope {
                 val winnerSlot = CompletableDeferred<RaceWinner>()
                 val failedCount = AtomicInteger(0)
+                val saw416Reset = AtomicBoolean(false)
                 val totalSources = sources.size
                 val openConns = ConcurrentHashMap<Int, HttpURLConnection>()
 
@@ -908,21 +1028,29 @@ class LlamaEngine private constructor(
 
                             // 416 == server thinks we already have everything.
                             // Treat as a valid winner with len=-1 so the body
-                            // loop short-circuits and just finalises .tmp.
+                            // loop short-circuits and just finalises .tmp; otherwise
+                            // delete stale/oversized .tmp so retries recover cleanly.
                             if (code == 416) {
                                 val totalLen = parseContentRangeTotal(conn.getHeaderField("Content-Range"))
-                                if (totalLen != null && tmpFile.length() == totalLen) {
-                                    if (winnerSlot.complete(RaceWinner(idx, src.label, conn!!, 416, -1L))) return@launch
-                                    conn.disconnect()
-                                    return@launch
+                                when (DownloadCleanupHelper.decideHttp416Action(tmpFile.length(), totalLen, expectedBytes)) {
+                                    DownloadCleanupHelper.Range416Action.COMPLETE_AS_IS -> {
+                                        if (winnerSlot.complete(RaceWinner(idx, src.label, conn!!, 416, -1L))) return@launch
+                                        conn.disconnect()
+                                        return@launch
+                                    }
+                                    DownloadCleanupHelper.Range416Action.RESET_AND_RETRY -> {
+                                        val localLen = tmpFile.length()
+                                        Log.w(TAG, "race[$idx] ${src.label}: HTTP 416 mismatch (local=$localLen server=$totalLen)")
+                                        saw416Reset.set(true)
+                                        throw RuntimeException("${src.label}: HTTP 416 mismatch (local=$localLen != server=$totalLen)")
+                                    }
                                 }
-                                throw RuntimeException("$src.label: HTTP 416 but local .tmp size ${tmpFile.length()} != server $totalLen")
                             }
 
                             if (code !in 200..206) {
                                 throw RuntimeException("${src.label}: HTTP $code")
                             }
-                            val contentLen = conn.contentLength.toLong()
+                            val contentLen = conn.contentLengthLong
                             if (contentLen <= 0L) {
                                 // Some mirrors return chunked-encoded responses
                                 // without Content-Length. Still acceptable, the
@@ -952,7 +1080,20 @@ class LlamaEngine private constructor(
                     }
                 }
 
-                val winner = winnerSlot.await()
+                val winner = try {
+                    winnerSlot.await()
+                } catch (e: Throwable) {
+                    jobs.forEach { it.cancel() }
+                    openConns.values.forEach { runCatching { it.disconnect() } }
+                    if (e !is CancellationException && saw416Reset.get()) {
+                        withContext(NonCancellable) {
+                            jobs.forEach { it.join() }
+                        }
+                        Log.w(TAG, "$fileName: all sources failed with HTTP 416 mismatch; resetting stale .tmp")
+                        tmpFile.delete()
+                    }
+                    throw e
+                }
                 sink.message(context.getString(R.string.download_race_winner, winner.source, fileName))
                 Log.i(TAG, "race winner for $fileName: idx=${winner.index} source=${winner.source} code=${winner.responseCode}")
 
@@ -1089,7 +1230,7 @@ class LlamaEngine private constructor(
                 (expectedMd5 != null || expectedSha256 != null || expectedBytes != null)
             ) {
                 sink.message(context.getString(R.string.download_verifying_existing_src, source, fileName))
-                if (matchesExpectation(targetFile, expectedMd5, expectedSha256, expectedBytes)) {
+                if (matchesExpectation(context, targetFile, expectedMd5, expectedSha256, expectedBytes)) {
                     sink.fileSkipped(targetFile.length())
                     sink.message(context.getString(R.string.download_file_ready, fileName))
                     Log.i(TAG, "$fileName already present and matches expectation, skipping download")
@@ -1104,6 +1245,12 @@ class LlamaEngine private constructor(
                 if (tmpFile.exists()) tmpFile.delete()
             }
 
+            if (tmpFile.exists() &&
+                DownloadCleanupHelper.shouldResetStaleTmpBeforeResume(tmpFile.length(), expectedBytes)
+            ) {
+                Log.w(TAG, "$fileName: stale .tmp (${tmpFile.length()} > expected $expectedBytes); resetting before resume")
+                tmpFile.delete()
+            }
             val resumeFrom = if (tmpFile.exists()) tmpFile.length() else 0L
             Log.i(TAG, "$fileName: start, tmpExists=${tmpFile.exists()} resumeFrom=$resumeFrom targetExists=${targetFile.exists()}")
             if (resumeFrom > 0) {
@@ -1133,7 +1280,9 @@ class LlamaEngine private constructor(
                 // matches Content-Range total before treating .tmp as complete.
                 if (responseCode == 416 /* RANGE_NOT_SATISFIABLE */) {
                     val totalLen = parseContentRangeTotal(conn.getHeaderField("Content-Range"))
-                    if (totalLen != null && tmpFile.length() == totalLen) {
+                    if (DownloadCleanupHelper.decideHttp416Action(tmpFile.length(), totalLen, expectedBytes) ==
+                        DownloadCleanupHelper.Range416Action.COMPLETE_AS_IS
+                    ) {
                         Log.i(TAG, "$fileName: server reports complete (HTTP 416, size=$totalLen)")
                     } else {
                         // .tmp is somehow larger than server's file (different
@@ -1159,7 +1308,7 @@ class LlamaEngine private constructor(
 
                     val effectiveStart = if (acceptedResume) resumeFrom else 0L
                     sink.resuming(effectiveStart)
-                    val remaining = conn.contentLength.toLong() // -1 if unknown
+                    val remaining = conn.contentLengthLong // -1 if unknown
                     val totalSize = if (remaining > 0) remaining + effectiveStart else -1L
 
                     conn.inputStream.use { input ->
@@ -1257,12 +1406,18 @@ class LlamaEngine private constructor(
         // invoke this with at least one expectation set. Hash beats size:
         // SHA-256 > MD5 > exact byte length.
         private fun matchesExpectation(
+            context: Context,
             file: File,
             expectedMd5: String?,
             expectedSha256: String?,
             expectedBytes: Long?,
         ): Boolean = when {
-            expectedSha256 != null -> ModelStorage.computeDigest(file, "SHA-256").equals(expectedSha256, ignoreCase = true)
+            expectedSha256 != null -> {
+                val actual = ModelStorage.computeDigest(file, "SHA-256")
+                val ok = actual.equals(expectedSha256, ignoreCase = true)
+                if (ok) ModelStorage.recordVerifiedSha256(context, file, actual)
+                ok
+            }
             expectedMd5 != null -> ModelStorage.computeMd5(file).equals(expectedMd5, ignoreCase = true)
             expectedBytes != null -> file.length() == expectedBytes
             else -> true
@@ -1292,6 +1447,7 @@ class LlamaEngine private constructor(
                             context.getString(R.string.download_sha256_failed, file.name, expectedSha256, actual)
                         )
                     }
+                    ModelStorage.recordVerifiedSha256(context, file, actual)
                     Log.i(TAG, "${file.name} SHA-256 OK ($actual)")
                 }
                 expectedMd5 != null -> {
@@ -1311,22 +1467,41 @@ class LlamaEngine private constructor(
         }
 
         // Downloads every file listed by a `sha256  <relative-path>` manifest
-        // served from a ModelScope repo into the model directory, verifying
-        // each entry. Used for multi-file bundles (see
-        // [ModelInfo.bundleManifestFile]).
+        // Fetches a checksum manifest across configured remote repos (with
+        // failover) and downloads every entry into the model directory via
+        // multi-source racing, verifying each SHA-256. Used for multi-file
+        // bundles (see [ModelInfo.bundleManifestFile]).
         private suspend fun downloadBundle(
             context: Context,
             dir: File,
-            msBase: String,
+            model: ModelInfo,
             manifestName: String,
+            preferGlobalMirrors: Boolean,
             sink: ProgressSink,
             deferManifestPath: String? = null,
             clearLegacyManifest: Boolean = false,
         ) {
-            val manifestUrl = URL("$msBase/$manifestName")
-            Log.i(TAG, "Fetching bundle manifest: $manifestUrl")
-            val rawEntries = fetchChecksumManifest(manifestUrl)
-            if (rawEntries.isEmpty()) throw RuntimeException("Empty bundle manifest: $manifestName")
+            val manifestSources = ModelDownloadMirrors.buildModelFileSources(
+                model = model,
+                relativePath = manifestName,
+                preferGlobal = preferGlobalMirrors,
+            )
+            if (manifestSources.isEmpty()) {
+                throw RuntimeException("Model ${model.id} has no remote repo for bundle manifest $manifestName")
+            }
+            val (winningSource, rawEntries) = ModelDownloadMirrors.fetchWithFailover(
+                sources = manifestSources,
+                fetcher = { source ->
+                    sink.checkCancelled()
+                    if (stopRequested(model.id)) throw DownloadStoppedException(model.id)
+                    Log.i(TAG, "Fetching bundle manifest [${source.label}]: ${source.url}")
+                    fetchChecksumManifest(URL(source.url))
+                },
+                onMirrorFailure = { source, err ->
+                    Log.w(TAG, "Bundle manifest mirror ${source.label} failed (${err.javaClass.simpleName}): ${err.message}")
+                },
+            )
+            Log.i(TAG, "Loaded bundle manifest (${rawEntries.size} entries) from ${winningSource.label}")
             // Always commit `<expertsDir>/manifest.json` last so a paused
             // mid-update download never leaves a mixed expert directory marked
             // ready. Delete the legacy manifest only after the remote manifest
@@ -1341,22 +1516,33 @@ class LlamaEngine private constructor(
             if (clearLegacyManifest && deferManifestPath != null) {
                 val oldManifest = File(dir, deferManifestPath)
                 if (oldManifest.exists() && oldManifest.delete()) {
+                    ModelStorage.invalidateDigestCacheUnder(context, oldManifest)
                     Log.i(TAG, "Cleared legacy $deferManifestPath before in-place bundle update")
                 }
             }
             sink.message(context.getString(R.string.download_bundle_start, entries.size, manifestName))
             entries.forEachIndexed { index, (sha256, relativePath) ->
+                sink.checkCancelled()
+                if (stopRequested(model.id)) throw DownloadStoppedException(model.id)
                 val target = File(dir, relativePath)
                 require(target.canonicalPath.startsWith(dir.canonicalPath + File.separator)) {
                     "Invalid bundle path: $relativePath"
                 }
                 target.parentFile?.let { if (!it.exists()) it.mkdirs() }
+                val entrySources = ModelDownloadMirrors.buildModelFileSources(
+                    model = model,
+                    relativePath = relativePath,
+                    preferGlobal = preferGlobalMirrors,
+                ).map { FileSource(it.label, URL(it.url)) }
+                if (entrySources.isEmpty()) {
+                    throw RuntimeException("Invalid or unresolvable bundle entry path: $relativePath")
+                }
                 sink.message(context.getString(R.string.download_bundle_progress, index + 1, entries.size, relativePath))
                 downloadFileMultiSource(
                     context,
                     target.parentFile ?: dir,
                     target.name,
-                    listOf(FileSource("ModelScope", URL("$msBase/$relativePath"))),
+                    entrySources,
                     null,
                     sink,
                     sha256,
@@ -1409,12 +1595,14 @@ class LlamaEngine private constructor(
     @Volatile
     private var _nativeCallTimedOut = false
 
-    @ExperimentalCoroutinesApi
-    private val llamaDispatcher = Dispatchers.IO.limitedParallelism(1)
+    private val llamaDispatcher = nativeDispatcher
     private val llamaScope = CoroutineScope(llamaDispatcher + SupervisorJob())
+    private val destroyed = AtomicBoolean(false)
 
     @Volatile
     private var loadedElasticResize = false
+    @Volatile
+    private var loadedMemoryBudgetMb = 0
     @Volatile
     private var loadedKvPaged = false
     @Volatile
@@ -1530,8 +1718,59 @@ class LlamaEngine private constructor(
     @Volatile
     private var settingsChatSetupPending = false
 
+    data class LocalApiRunningInfo(
+        val port: Int = 0,
+        val bindHost: String = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK,
+        val lanEnabled: Boolean = false,
+        val displayUrl: String = "",
+        val exposed: Boolean = true,
+        val externalBusy: Boolean = false,
+    ) {
+        val isRunning: Boolean
+            get() = port > 0 && exposed
+
+        val shouldShowCapsule: Boolean
+            get() = port > 0 && (exposed || externalBusy)
+    }
+
     private val _localApiPort = MutableStateFlow(0)
     val localApiPortFlow: StateFlow<Int> = _localApiPort.asStateFlow()
+
+    private val _localApiBindHost = MutableStateFlow(ModelPrefsStore.LOCAL_API_BIND_LOOPBACK)
+    val localApiBindHostFlow: StateFlow<String> = _localApiBindHost.asStateFlow()
+
+    private val _localApiRunningInfo = MutableStateFlow(LocalApiRunningInfo())
+    val localApiRunningInfoFlow: StateFlow<LocalApiRunningInfo> = _localApiRunningInfo.asStateFlow()
+
+    // Kept strictly in memory (never persisted to SharedPreferences) so toggling
+    // LAN access while the API is running preserves the session's active API key.
+    @Volatile
+    private var activeLocalApiKey: String = ""
+
+    // Server-First Phase 1b state (owned by llamaDispatcher; volatiles read for fast checks).
+    private val serverFirstBridge = ServerFirstChatBridge()
+    private val activeServerStreamJob = AtomicReference<Job?>(null)
+    private val pendingNativeImages = mutableListOf<ByteArray>()
+    @Volatile
+    private var internalLoopbackPort: Int = 0
+    @Volatile
+    private var internalLoopbackToken: String = ""
+    @Volatile
+    private var localApiUserExposed: Boolean = false
+    @Volatile
+    private var loadedModelIsMoe: Boolean = false
+    @Volatile
+    private var visionLoadedOnServer: Boolean = false
+    @Volatile
+    private var hasBenchmarkRuntimeOverride: Boolean = false
+    @Volatile
+    private var nativeHistorySyncedWithBridge: Boolean = true
+    @Volatile
+    private var lastServerTurnMetrics: ServerFirstChatBridge.TurnPerformanceMetrics? = null
+
+    fun hasActiveLocalApiKey(): Boolean = activeLocalApiKey.isNotEmpty()
+
+    fun activeLocalApiKey(): String = activeLocalApiKey
 
     @Volatile
     var appliedSystemPrompt: String? = null
@@ -1589,6 +1828,8 @@ class LlamaEngine private constructor(
     private external fun setMinicpmvVersionNative(version: Int)
     // MiniCPM5 / V-4.6 thinking toggle. Default off.
     private external fun setEnableThinkingNative(enable: Boolean)
+    private external fun setSamplingTemperatureNative(temp: Float)
+    private external fun setResidualProjectionNative(path: String, scale: Float): Int
     // 0 if no mmproj is loaded.  46 / 460 / 461 = MiniCPM-V-4.6 family.
     // Used by [isVideoUnderstandingSupported] to gate the video path.
     private external fun getMinicpmvVersionNative(): Int
@@ -1621,7 +1862,11 @@ class LlamaEngine private constructor(
     ): Int
     private external fun resetPerformanceStatsNative()
     private external fun startLocalApiNative(port: Int, key: String): Int
+    private external fun startLocalApiWithHostNative(host: String, port: Int, key: String): Int
+    private external fun rebindLocalApiNative(host: String, port: Int, key: String): Int
     private external fun localApiPortNative(): Int
+    private external fun localApiBindHostNative(): String
+    private external fun localApiInternalTokenNative(): String
     private external fun stopLocalApiNative()
     private external fun readPerformanceStatsNative(): DoubleArray
     private external fun wasContextTruncatedNative(): Boolean
@@ -1642,6 +1887,83 @@ class LlamaEngine private constructor(
     private external fun nativePressureCancel()
     private external fun nativeMoeStats(): String
     private external fun nativeSetCacheDir(cacheDir: String)
+    private external fun nativeConfigureKvSnapshots(snapshotDir: String, enabled: Boolean, maxBytes: Long)
+    private external fun nativeGetKvSnapshotStats(): LongArray
+    private external fun nativeClearKvSnapshots(): Boolean
+
+    fun setKvSnapshotEnabledLive(enabled: Boolean) {
+        RuntimeLogBuffer.log("kv-snapshot", "Enabled=$enabled")
+        if (!nativeLoaded) return
+        try {
+            nativeConfigureKvSnapshots(
+                kvSnapshotDir(context).absolutePath,
+                enabled,
+                ModelPrefsStore.DEFAULT_KV_SNAPSHOT_MAX_BYTES
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            Log.w(TAG, "Failed to update live KV snapshot toggle", e)
+        }
+    }
+
+    fun readKvSnapshotStats(): ModelPrefsStore.KvSnapshotStats {
+        if (nativeLoaded) {
+            val raw = runCatching { nativeGetKvSnapshotStats() }.getOrNull()
+            if (raw != null && raw.size >= 4) {
+                return ModelPrefsStore.KvSnapshotStats(
+                    totalBytes = raw[0].coerceAtLeast(0L),
+                    maxBytes = raw[1].coerceAtLeast(1L),
+                    entryCount = raw[2].coerceAtLeast(0L).toInt(),
+                    maxEntries = raw[3].coerceAtLeast(1L).toInt()
+                )
+            }
+        }
+        return ModelPrefsStore.KvSnapshotStats(
+            totalBytes = 0L,
+            maxBytes = ModelPrefsStore.DEFAULT_KV_SNAPSHOT_MAX_BYTES,
+            entryCount = 0,
+            maxEntries = ModelPrefsStore.DEFAULT_KV_SNAPSHOT_MAX_ENTRIES
+        )
+    }
+
+    fun clearKvSnapshots(): Boolean {
+        if (nativeLoaded) {
+            val cleared = runCatching { nativeClearKvSnapshots() }.getOrDefault(false)
+            if (cleared) {
+                RuntimeLogBuffer.log("kv-snapshot", "Cleared snapshots (native)")
+                return true
+            }
+        }
+        val dir = File(context.filesDir, "kv_snapshots")
+        val sysDir = File(context.cacheDir, "kvsnap")
+        if (!dir.exists() && !sysDir.exists()) return true
+        return runCatching {
+            if (dir.exists()) {
+                dir.listFiles()?.forEach { child ->
+                    if (child.isFile && (child.name == "index.bin" || child.name.endsWith(".bin") || child.name.endsWith(".tmp"))) {
+                        child.delete()
+                    }
+                }
+            }
+            if (sysDir.exists()) {
+                sysDir.listFiles()?.forEach { child ->
+                    if (child.isFile && (
+                            child.name.endsWith(".kvsnap") ||
+                            child.name.endsWith(".kvsnap.dft") ||
+                            child.name.endsWith(".meta") ||
+                            child.name.contains(".tmp")
+                        )
+                    ) {
+                        child.delete()
+                    }
+                }
+            }
+            RuntimeLogBuffer.log("kv-snapshot", "Cleared snapshots (fallback)")
+            true
+        }.onFailure { Log.w(TAG, "Failed to clear KV snapshots (fallback)", it) }
+            .getOrDefault(false)
+    }
 
     private fun nativeErrorSuffix(): String {
         if (!nativeLoaded) return ""
@@ -1671,8 +1993,20 @@ class LlamaEngine private constructor(
                 }
 
                 System.loadLibrary("mobiinfer")
-                init(nativeLibDir, allowHtp = !isMediaTekDevice())
                 runCatching { nativeSetCacheDir(context.cacheDir.absolutePath) }
+                    .onFailure { Log.w(TAG, "Failed to register native cache dir", it) }
+                init(nativeLibDir, allowHtp = !isMediaTekDevice())
+                try {
+                    nativeConfigureKvSnapshots(
+                        kvSnapshotDir(context).absolutePath,
+                        isKvSnapshotEnabled(context),
+                        ModelPrefsStore.DEFAULT_KV_SNAPSHOT_MAX_BYTES
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    Log.w(TAG, "Failed to initialize KV snapshot store", e)
+                }
                 val probedBackend = runCatching { RuntimeBackend.fromNativeCode(nativeGetActiveBackend()) }
                     .getOrDefault(RuntimeBackend.CPU)
                 val probedDesc = runCatching { nativeGetBackendDescription() }.getOrDefault("")
@@ -1683,6 +2017,7 @@ class LlamaEngine private constructor(
                 _backendProbed.value = true
                 applyDefaultModelIfNeeded(context)
                 Log.i(TAG, "Probed runtime backend: $probedBackend ($probedDesc)")
+                RuntimeLogBuffer.log("backend", "Probed $probedBackend ($probedDesc)")
                 DebugLogBridge.dump("backend", "init: backend=$probedBackend desc=$probedDesc")
                 synchronized(dmaPaceLock) {
                     nativeLoaded = true
@@ -1693,6 +2028,7 @@ class LlamaEngine private constructor(
                 Log.i(TAG, "Native library loaded! System info: \n${systemInfo()}")
             } catch (e: LinkageError) {
                 Log.e(TAG, "Native library is incompatible with this device", e)
+                RuntimeLogBuffer.log("backend", "Native init LinkageError: ${e.message}")
                 CriticalLog.log("llama", "native init LinkageError: ${e.message}")
                 val wrapped = RuntimeException("无法加载本地推理库，请检查安装包与设备兼容性。", e)
                 backendInitError = wrapped
@@ -1701,6 +2037,7 @@ class LlamaEngine private constructor(
                 _state.value = LlamaState.Error(wrapped)
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to load native library", e)
+                RuntimeLogBuffer.log("backend", "Native init failed: ${e.javaClass.simpleName}: ${e.message}")
                 CriticalLog.log("llama", "native init failed: ${e.javaClass.simpleName}: ${e.message}")
                 backendInitError = e
                 _activeBackend.value = RuntimeBackend.CPU
@@ -1724,6 +2061,9 @@ class LlamaEngine private constructor(
 
     suspend fun loadModel(pathToModel: String, pathToMmproj: String? = null, fromApiSettings: Boolean = false) =
         withContext(llamaDispatcher) {
+            if (destroyed.get()) {
+                throw CancellationException("LlamaEngine has been destroyed")
+            }
             check(!_nativeCallTimedOut) {
                 "A previous native call timed out. Restart the app before loading a model."
             }
@@ -1740,7 +2080,12 @@ class LlamaEngine private constructor(
             check(_state.value is LlamaState.Initialized) {
                 "Cannot load model in ${_state.value.javaClass.simpleName}!"
             }
-            val modelInfo = getSelectedModel(context)
+            val modelInfo = MainActivityLifecycleGuard.resolveModelForPath(
+                pathToModel = pathToModel,
+                selectedModel = getSelectedModel(context),
+                candidates = ModelInfo.ALL_KNOWN_MODELS,
+                modelPathFor = { modelPath(context, it) },
+            )
             try {
                 Log.i(TAG, "Checking access to model file... \n$pathToModel")
                 File(pathToModel).let {
@@ -1769,14 +2114,23 @@ class LlamaEngine private constructor(
                     }
                 }
                 val elasticEnabled = isElasticResizeEnabled(context)
+                val effectiveBudgetMb = getEffectiveMemoryBudgetMb(context)
                 val requestedContextSize = getContextSize(context)
+                RuntimeLogBuffer.log(
+                    "model",
+                    "Loading ${modelInfo.id} (ctx=$requestedContextSize, budget=${effectiveBudgetMb}MB, elastic=$elasticEnabled)"
+                )
                 loadedElasticResize = elasticEnabled
+                loadedMemoryBudgetMb = effectiveBudgetMb
                 loadedContextSize = requestedContextSize
                 loadedKvPaged = requestedContextSize > DEFAULT_CONTEXT_SIZE
                 setImageTokenLimitsNative(modelInfo.imageMinTokens, modelInfo.imageMaxTokens)
                 setElasticResizeEnabledNative(elasticEnabled)
+                setEnableThinkingNative(getEnableThinking(context))
+                setSamplingTemperatureNative(getSamplingTemperature(context))
+                syncResidualProjectionForModelLocked(modelInfo)
                 withNativeTimeout("load model", LOAD_TIMEOUT_SECONDS) {
-                    load(pathToModel, expertsPath, getMemoryBudgetMb(context), requestedContextSize)
+                    load(pathToModel, expertsPath, effectiveBudgetMb, requestedContextSize)
                 }.let {
                     if (it != 0) throw modelLoadFailure("Failed to load model (code: $it)${nativeErrorSuffix()}")
                 }
@@ -1791,6 +2145,12 @@ class LlamaEngine private constructor(
 
                     val sliceCap = getImageMaxSliceNums(context)
                     Log.i(TAG, "Loading mmproj (image_max_slice_nums=$sliceCap)... \n$pathToMmproj")
+                    if (modelInfo.mmprojFileName == null) {
+                        RuntimeLogBuffer.log(
+                            "vision",
+                            "Loading sideloaded mmproj: ${File(pathToMmproj).name} (image_tokens=${modelInfo.imageMinTokens}..${modelInfo.imageMaxTokens})"
+                        )
+                    }
                     withNativeTimeout("load mmproj", LOAD_TIMEOUT_SECONDS) {
                         loadMmproj(pathToMmproj, sliceCap)
                     }.let {
@@ -1806,7 +2166,7 @@ class LlamaEngine private constructor(
                             // n_ctx to V46_CONTEXT_SIZE on prepare() and (b) pick the right
                             // assistant-turn prefix.  Mirrors iOS opt-r1, which routes the
                             // same hint through the MBMtmd bridge / MTMDParams.
-                            val mv = inferMinicpmvVersion(getSelectedModel(context))
+                            val mv = inferMinicpmvVersion(modelInfo)
                             setMinicpmvVersionNative(mv)
                             Log.i(TAG, "mmproj loaded successfully! minicpmv_version=$mv")
                         }
@@ -1836,20 +2196,36 @@ class LlamaEngine private constructor(
                 loadedBackendDescription = actualDesc
                 if (actualBackend.isHexagonNpu) _htpLoadRejected.value = false
                 Log.i(TAG, "Model loaded on $actualBackend ($actualDesc)!")
+                RuntimeLogBuffer.log(
+                    "model",
+                    "Ready: ${modelInfo.id} on $actualBackend ($actualDesc), ctx=$loadedContextSize, kv_paged=$loadedKvPaged"
+                )
                 CriticalLog.log("llama", "model ready: ${modelInfo.id} ($actualBackend)")
                 DebugLogBridge.dump(
                     "backend",
                     "loaded: model=${modelInfo.id} probed=${getActiveBackend()} actual=$actualBackend ($actualDesc) repo=${modelInfo.msRepo ?: modelInfo.hfRepo ?: "local"} path=$pathToModel"
                 )
                 loadedModelId = modelInfo.id
+                loadedModelIsMoe = (modelInfo.expertsDirectory != null && actualBackend.isHexagonNpu)
+                visionLoadedOnServer = false
+                hasBenchmarkRuntimeOverride = hasBenchmarkRuntimeJson(pathToModel)
+                serverFirstBridge.reset(clearSystemPrompt = true, clearToolSchemas = true)
+                pendingNativeImages.clear()
+                lastServerTurnMetrics = null
+                nativeHistorySyncedWithBridge = true
                 _readyForSystemPrompt = true
                 settingsChatSetupPending = fromApiSettings
                 _cancelGeneration = false
                 setEnableThinkingNative(getEnableThinking(context))
+                setSamplingTemperatureNative(getSamplingTemperature(context))
                 _state.value = LlamaState.ModelReady
                 attachPressureOwner()
+                if (loadedModelIsMoe) {
+                    ensureSilentLoopbackListenerLocked()
+                }
             } catch (e: Exception) {
                 Log.e(TAG, (e.message ?: "Error loading model") + "\n" + pathToModel, e)
+                RuntimeLogBuffer.log("model", "Load failed (${modelInfo.id}): ${e.message}")
                 CriticalLog.log("llama", "loadModel failed (${modelInfo.id}): ${e.message}")
                 detachPressureOwner()
                 if (e !is NativeCallTimeoutException && nativeLoaded) {
@@ -1859,6 +2235,9 @@ class LlamaEngine private constructor(
                 loadedModelId = null
                 loadedBackend = null
                 loadedBackendDescription = ""
+                loadedContextSize = 0
+                loadedMemoryBudgetMb = 0
+                loadedKvPaged = false
                 _mmprojLoaded = false
                 _state.value = LlamaState.Error(e)
                 throw e
@@ -1886,8 +2265,102 @@ class LlamaEngine private constructor(
 
     fun setEnableThinking(enable: Boolean) {
         setEnableThinkingPref(context, enable)
-        setEnableThinkingNative(enable)
+        if (nativeLoaded) {
+            setEnableThinkingNative(enable)
+        }
         Log.i(TAG, "enable_thinking=$enable")
+    }
+
+    internal fun applySamplingTemperatureLive(temp: Float) {
+        val sanitized = SamplingTemperature.sanitize(temp)
+        if (nativeLoaded) {
+            setSamplingTemperatureNative(sanitized)
+        }
+        Log.i(TAG, "sampling_temperature=$sanitized")
+    }
+
+    fun setSamplingTemperature(temp: Float): Float =
+        setSamplingTemperature(context, temp)
+
+    /**
+     * Applies or disables the optional residual projection adapter for [targetModelId]
+     * live on [llamaDispatcher] with zero model reload when the currently loaded model
+     * belongs to the same adapter family. When no model is loaded or a different model
+     * family is loaded, leaves the loaded runtime untouched and returns `true` so the
+     * caller can persist [targetModelId]'s per-family preference for its next load.
+     */
+    suspend fun applyResidualAdapterLive(
+        targetModelId: String,
+        enabled: Boolean,
+        verifiedPath: String?,
+    ): Boolean =
+        withContext(llamaDispatcher) {
+            val targetSpec = ResidualAdapterManager.adapterForModelId(targetModelId)
+                ?: return@withContext !enabled
+            if (enabled && verifiedPath.isNullOrEmpty()) {
+                return@withContext false
+            }
+            if (!nativeLoaded || _nativeCallTimedOut) {
+                return@withContext true
+            }
+            val currentId = loadedModelId
+            if (ResidualAdapterManager.shouldApplyLiveToLoadedModel(
+                    targetModelId = targetModelId,
+                    loadedModelId = currentId,
+                    loadedBackend = getLoadedBackend(),
+                    loadedIsMoe = loadedModelIsMoe,
+                )
+            ) {
+                if (enabled) {
+                    val path = verifiedPath!!
+                    val rc = setResidualProjectionNative(path, targetSpec.defaultScale)
+                    Log.i(
+                        TAG,
+                        "residual_adapter live enable (target=$targetModelId, loaded=$currentId, family=${targetSpec.key}, scale=${targetSpec.defaultScale}, rc=$rc)"
+                    )
+                    return@withContext rc == 0
+                } else {
+                    val rc = setResidualProjectionNative("", ResidualAdapterManager.DISABLED_SCALE)
+                    Log.i(
+                        TAG,
+                        "residual_adapter live disable (target=$targetModelId, loaded=$currentId, family=${targetSpec.key}, rc=$rc)"
+                    )
+                    return@withContext rc == 0
+                }
+            }
+            if (currentId != null) {
+                Log.i(
+                    TAG,
+                    "residual_adapter deferred (target=$targetModelId, family=${targetSpec.key}, loaded=$currentId, enabled=$enabled)"
+                )
+            }
+            true
+        }
+
+    private fun syncResidualProjectionForModelLocked(modelInfo: ModelInfo) {
+        if (!nativeLoaded || _nativeCallTimedOut) return
+        val spec = ResidualAdapterManager.adapterForModelId(modelInfo.id)
+        val applicable = spec != null &&
+            ResidualAdapterManager.isApplicableModel(modelInfo, getActiveBackend())
+        if (!applicable || !isResidualAdapterEnabled(context, modelInfo.id)) {
+            setResidualProjectionNative("", ResidualAdapterManager.DISABLED_SCALE)
+            return
+        }
+        val verifiedPath = ResidualAdapterManager.verifiedPathOrNull(context.filesDir, spec!!)
+        if (verifiedPath != null) {
+            val rc = setResidualProjectionNative(verifiedPath, spec.defaultScale)
+            Log.i(TAG, "residual_adapter armed for ${modelInfo.id} (scale=${spec.defaultScale}, rc=$rc)")
+        } else {
+            Log.w(TAG, "residual_adapter enabled in prefs but verified file missing; loading stock ${modelInfo.id}")
+            setResidualProjectionNative("", ResidualAdapterManager.DISABLED_SCALE)
+        }
+    }
+
+    /** Updates native thinking mode without mutating persisted SharedPreferences. */
+    suspend fun setEnableThinkingTransient(enable: Boolean) = withContext(llamaDispatcher) {
+        if (nativeLoaded && !_nativeCallTimedOut) {
+            setEnableThinkingNative(enable)
+        }
     }
 
     /**
@@ -1896,14 +2369,26 @@ class LlamaEngine private constructor(
      * that sees them.
      */
     suspend fun setToolSchemas(schemasJson: String?) = withContext(llamaDispatcher) {
-        runCatching { setToolSchemasNative(schemasJson) }
-            .onFailure { Log.w(TAG, "setToolSchemas failed", it) }
+        serverFirstBridge.setToolSchemas(schemasJson)
+        try {
+            setToolSchemasNative(schemasJson)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "setToolSchemas failed", e)
+        }
     }
 
     /** Records a generated picture as a generate_image tool turn. */
     suspend fun recordImageToolTurn(prompt: String, fileName: String) = withContext(llamaDispatcher) {
-        runCatching { recordImageToolTurnNative(prompt, fileName) }
-            .onFailure { Log.w(TAG, "recordImageToolTurn failed", it) }
+        serverFirstBridge.recordImageToolTurn(prompt, fileName)
+        try {
+            recordImageToolTurnNative(prompt, fileName)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "recordImageToolTurn failed", e)
+        }
     }
 
     /** The model's chat template source, or null when it has none. */
@@ -1927,6 +2412,7 @@ class LlamaEngine private constructor(
                 if (result != 0) throw RuntimeException("Failed to apply system prompt: $result")
             }
             appliedSystemPrompt = prompt
+            serverFirstBridge.setSystemPrompt(prompt)
         } finally {
             if (state is LlamaState.ModelReady) _state.value = LlamaState.ModelReady
         }
@@ -1953,6 +2439,7 @@ class LlamaEngine private constructor(
                 }
             }
             appliedSystemPrompt = prompt
+            serverFirstBridge.setSystemPrompt(prompt)
             Log.i(TAG, "System prompt processed! Awaiting user prompt...")
             _state.value = LlamaState.ModelReady
             consumePendingPressure()
@@ -1967,10 +2454,27 @@ class LlamaEngine private constructor(
 
             Log.i(TAG, "Prefilling image...")
             _state.value = LlamaState.PrefillingImage
-            val result = prefillImage(imageData, imageData.size)
-            if (result != 0) {
-                _state.value = LlamaState.ModelReady
-                throw RuntimeException("Failed to prefill image (code: $result)")
+            serverFirstBridge.addPendingImage(imageData)
+            val skipNativePrefill = ServerFirstChatBridge.shouldUseServerFirst(
+                flagEnabled = serverFirstChatEnabled,
+                isHexagonNpuMoe = loadedModelIsMoe && getLoadedBackend()?.isHexagonNpu == true,
+                loopbackPort = internalLoopbackPort,
+                internalToken = internalLoopbackToken,
+                hasBenchmarkRuntimeOverride = hasBenchmarkRuntimeOverride,
+                hasPendingOrHistoryImages = true,
+                visionLoadedOnServer = visionLoadedOnServer,
+            )
+            if (!skipNativePrefill) {
+                if (loadedModelIsMoe) {
+                    pendingNativeImages.add(imageData)
+                }
+                val result = prefillImage(imageData, imageData.size)
+                if (result != 0) {
+                    serverFirstBridge.clearPendingImages()
+                    pendingNativeImages.clear()
+                    _state.value = LlamaState.ModelReady
+                    throw RuntimeException("Failed to prefill image (code: $result)")
+                }
             }
             Log.i(TAG, "Image prefilled!")
             _state.value = LlamaState.ModelReady
@@ -1978,15 +2482,48 @@ class LlamaEngine private constructor(
         }
 
     suspend fun resetPerformanceStats() = withContext(llamaDispatcher) {
+        lastServerTurnMetrics = null
         resetPerformanceStatsNative()
     }
 
     suspend fun readVisionEncodingMs(): Long? = withContext(llamaDispatcher) {
+        lastServerTurnMetrics?.let { return@withContext it.visionEncodeMs?.toLong() }
         val values = readPerformanceStatsNative()
         values.getOrNull(4)?.takeIf { it.isFinite() && it >= 0.0 }?.toLong()
     }
 
+    data class NativePerformanceStats(
+        val prefillMs: Double,
+        val prefillTokens: Int,
+        val decodeMs: Double,
+        val decodeTokens: Int,
+    )
+
+    suspend fun readPerformanceStatsSnapshot(): NativePerformanceStats = withContext(llamaDispatcher) {
+        lastServerTurnMetrics?.let { m ->
+            return@withContext NativePerformanceStats(
+                prefillMs = m.prefillMs,
+                prefillTokens = m.prefillTokens,
+                decodeMs = m.decodeMs,
+                decodeTokens = m.decodeTokens,
+            )
+        }
+        val values = readPerformanceStatsNative()
+        if (values.size < 4) {
+            return@withContext NativePerformanceStats(0.0, 0, 0.0, 0)
+        }
+        NativePerformanceStats(
+            prefillMs = values[0].takeIf { it.isFinite() && it >= 0.0 } ?: 0.0,
+            prefillTokens = values[1].takeIf { it.isFinite() && it >= 0.0 }?.toInt() ?: 0,
+            decodeMs = values[2].takeIf { it.isFinite() && it >= 0.0 } ?: 0.0,
+            decodeTokens = values[3].takeIf { it.isFinite() && it >= 0.0 }?.toInt() ?: 0,
+        )
+    }
+
     suspend fun readPerformanceRates(): Pair<Double?, Double?> = withContext(llamaDispatcher) {
+        lastServerTurnMetrics?.let { m ->
+            return@withContext m.prefillRate to m.decodeRate
+        }
         val values = readPerformanceStatsNative()
         if (values.size < 4) return@withContext null to null
         val prefillMs = values[0]
@@ -1998,10 +2535,15 @@ class LlamaEngine private constructor(
         prefillRate to decodeRate
     }
 
-    /** True when the last completed request hit the context limit. */
-    suspend fun wasLastGenerationTruncated(): Boolean = withContext(llamaDispatcher) {
-        wasContextTruncatedNative()
+    /** Exact reason the last completed generation stopped early, if any. */
+    suspend fun lastGenerationTruncationReason(): TruncationReason = withContext(llamaDispatcher) {
+        lastServerTurnMetrics?.let { return@withContext it.truncationReason }
+        if (wasContextTruncatedNative()) TruncationReason.CONTEXT_LIMIT else TruncationReason.NONE
     }
+
+    /** True when the last completed request hit the context limit. */
+    suspend fun wasLastGenerationTruncated(): Boolean =
+        lastGenerationTruncationReason() == TruncationReason.CONTEXT_LIMIT
 
     /**
      * True iff the currently loaded mmproj advertises a MiniCPM-V-4.6
@@ -2101,6 +2643,10 @@ class LlamaEngine private constructor(
                 throw e
             }
             appliedSystemPrompt = null
+            serverFirstBridge.reset(clearSystemPrompt = true, clearToolSchemas = false)
+            pendingNativeImages.clear()
+            lastServerTurnMetrics = null
+            nativeHistorySyncedWithBridge = true
             _readyForSystemPrompt = true
             Log.i(TAG, "Context fully reset - context recreated, ready for new conversation")
             consumePendingPressure()
@@ -2122,20 +2668,35 @@ class LlamaEngine private constructor(
             try {
                 fullReset()
                 appliedSystemPrompt = null
-                val template = runCatching { chatTemplateNative() }.getOrNull()?.takeIf { it.isNotBlank() }
+                serverFirstBridge.reset(clearSystemPrompt = true, clearToolSchemas = true)
+                pendingNativeImages.clear()
+                lastServerTurnMetrics = null
+                nativeHistorySyncedWithBridge = true
+                val template = try {
+                    chatTemplateNative()?.takeIf { it.isNotBlank() }
+                } catch (_: Exception) {
+                    null
+                }
                 val schemasJson = if (SystemPrompts.templateSupportsTools(template)) {
                     SystemPrompts.toolSchemasJson(toolEnabled)
                 } else {
                     null
                 }
-                runCatching { setToolSchemasNative(schemasJson) }
-                    .onFailure { Log.w(TAG, "setToolSchemas failed", it) }
+                serverFirstBridge.setToolSchemas(schemasJson)
+                try {
+                    setToolSchemasNative(schemasJson)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "setToolSchemas failed", e)
+                }
                 processSystemPrompt(prompt).let { result ->
                     if (result != 0) {
                         throw RuntimeException("Failed to process system prompt: $result")
                     }
                 }
                 appliedSystemPrompt = prompt
+                serverFirstBridge.setSystemPrompt(prompt)
                 _state.value = LlamaState.ModelReady
                 Log.i(TAG, "Context reset and system prompt applied")
             } catch (e: Exception) {
@@ -2193,20 +2754,24 @@ class LlamaEngine private constructor(
         val texts = ArrayList<String>(turns.size)
         val counts = IntArray(turns.size)
         val images = ArrayList<ByteArray>()
+        val bridgeRestore = ArrayList<Pair<ChatHistoryTurn, List<ByteArray>>>(turns.size)
         turns.forEachIndexed { index, turn ->
             roles.add(turn.role)
             texts.add(turn.text)
+            val turnImages = ArrayList<ByteArray>()
             var attached = 0
             for (uriString in turn.imageUris) {
                 val bytes = readUriBytes(uriString)
                 if (bytes != null) {
                     images.add(bytes)
+                    turnImages.add(bytes)
                     attached++
                 } else {
                     Log.w(TAG, "restoreConversation: image URI no longer readable, skipping: $uriString")
                 }
             }
             counts[index] = attached
+            bridgeRestore.add(turn to turnImages)
         }
         val result = restoreHistory(
             roles.toTypedArray(),
@@ -2217,6 +2782,10 @@ class LlamaEngine private constructor(
         if (result != 0) {
             throw IllegalStateException("Failed to restore conversation (code: $result)")
         }
+        serverFirstBridge.restoreTurns(bridgeRestore)
+        pendingNativeImages.clear()
+        lastServerTurnMetrics = null
+        nativeHistorySyncedWithBridge = true
         Log.i(TAG, "Restored conversation: ${turns.size} turns, ${images.size} images")
     }
 
@@ -2241,6 +2810,7 @@ class LlamaEngine private constructor(
     private fun detachPressureOwner() {
         pressureController.detach()
         loadedElasticResize = false
+        loadedMemoryBudgetMb = 0
         loadedKvPaged = false
         loadedContextSize = 0
     }
@@ -2252,24 +2822,306 @@ class LlamaEngine private constructor(
         null
     }
 
+    private fun hasBenchmarkRuntimeJson(modelPath: String): Boolean {
+        val modelDir = File(modelPath).parentFile ?: return false
+        val rtFile = File(modelDir, "runtime.json")
+        if (!rtFile.isFile || !rtFile.canRead() || rtFile.length() > 256L * 1024L) {
+            return false
+        }
+        return try {
+            ServerFirstChatBridge.hasBenchmarkRuntimeOverrideKeys(rtFile.readText(Charsets.UTF_8))
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun ensureSilentLoopbackListenerLocked(): Int {
+        if (!nativeLoaded || _nativeCallTimedOut || !loadedModelIsMoe || getLoadedBackend()?.isHexagonNpu != true) {
+            return 0
+        }
+        val token = try {
+            localApiInternalTokenNative().trim()
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to fetch internal loopback token", e)
+            ""
+        }
+        if (token.isEmpty()) return 0
+        internalLoopbackToken = token
+
+        if (localApiUserExposed) {
+            val existingPort = try { localApiPortNative() } catch (_: Exception) { 0 }
+            if (existingPort > 0) {
+                internalLoopbackPort = existingPort
+                return existingPort
+            }
+        }
+
+        val preferredPort = getLocalApiPort(context).takeIf { isValidLocalApiPort(it) } ?: DEFAULT_LOCAL_API_PORT
+        var boundPort = try {
+            rebindLocalApiNative(ModelPrefsStore.LOCAL_API_BIND_LOOPBACK, preferredPort, token)
+        } catch (e: Exception) {
+            Log.w(TAG, "Silent loopback bind failed on preferred port $preferredPort", e)
+            0
+        }
+        if (boundPort <= 0) {
+            boundPort = try {
+                rebindLocalApiNative(ModelPrefsStore.LOCAL_API_BIND_LOOPBACK, 0, token)
+            } catch (e: Exception) {
+                Log.w(TAG, "Silent loopback bind failed on ephemeral port 0", e)
+                0
+            }
+        }
+        if (boundPort > 0) {
+            internalLoopbackPort = boundPort
+            localApiUserExposed = false
+            activeLocalApiKey = ""
+            _localApiPort.value = 0
+            _localApiBindHost.value = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
+            _localApiRunningInfo.value = LocalApiRunningInfo(
+                port = boundPort,
+                bindHost = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK,
+                lanEnabled = false,
+                displayUrl = "",
+                exposed = false,
+                externalBusy = false,
+            )
+            Log.i(TAG, "Silent loopback listener ready on http://127.0.0.1:$boundPort/v1 (internal-only)")
+            RuntimeLogBuffer.log("local-api", "Internal loopback ready on 127.0.0.1:$boundPort (silent)")
+        } else {
+            internalLoopbackPort = 0
+        }
+        return boundPort
+    }
+
+    private fun restoreListenerAfterVisionReloadLocked() {
+        if (!nativeLoaded || _nativeCallTimedOut || !loadedModelIsMoe || getLoadedBackend()?.isHexagonNpu != true) {
+            return
+        }
+        if (localApiUserExposed) {
+            val prevHost = _localApiBindHost.value
+            val prevPort = _localApiPort.value.takeIf { isValidLocalApiPort(it) } ?: getLocalApiPort(context)
+            val lanEnabled = prevHost == ModelPrefsStore.LOCAL_API_BIND_LAN
+            // rebindLocalApiOnDispatcher() already falls back to ensureSilentLoopbackListenerLocked() on failure.
+            rebindLocalApiOnDispatcher(lanEnabled, prevPort, activeLocalApiKey)
+        } else {
+            ensureSilentLoopbackListenerLocked()
+        }
+    }
+
+    private fun syncBridgeHistoryToNativeLocked() {
+        val textTurns = serverFirstBridge.snapshotTextTurnsForNativeSync()
+        if (textTurns.isEmpty()) {
+            nativeHistorySyncedWithBridge = true
+            return
+        }
+        val roles = Array(textTurns.size) { textTurns[it].first }
+        val texts = Array(textTurns.size) { textTurns[it].second }
+        val counts = IntArray(textTurns.size) { 0 }
+        val rc = restoreHistory(roles, texts, counts, emptyArray())
+        if (rc != 0) {
+            Log.w(TAG, "Failed to sync bridge text history back to native (code=$rc)")
+        } else {
+            nativeHistorySyncedWithBridge = true
+        }
+    }
+
+    /**
+     * Streams a turn over the embedded loopback `127.0.0.1` OpenAI server via
+     * [LocalServerChatClient] using [channelFlow] so socket I/O stays on
+     * [Dispatchers.IO] without violating Kotlin Flow's context invariant.
+     */
+    private fun generateViaLocalServer(
+        port: Int,
+        token: String,
+        request: LocalServerChatClient.ChatCompletionRequest,
+        formatter: ServerFirstChatBridge.StreamChunkFormatter,
+        completedOut: AtomicReference<LocalServerChatClient.StreamEvent.Completed?>,
+    ): Flow<String> = channelFlow {
+        val streamJob = currentCoroutineContext()[Job]
+        activeServerStreamJob.set(streamJob)
+        try {
+            val completed = LocalServerChatClient.streamChatCompletion(
+                port = port,
+                internalToken = token,
+                request = request,
+                ioDispatcher = Dispatchers.IO,
+            ) { ev ->
+                when (ev) {
+                    is LocalServerChatClient.StreamEvent.PrefillProgress -> {
+                        if (ev.total > 0) {
+                            _prefillProgress.value = PrefillProgress(
+                                processed = ev.processed,
+                                total = ev.total,
+                                cached = ev.cache,
+                                elapsedMs = ev.timeMs,
+                            )
+                        }
+                    }
+                    is LocalServerChatClient.StreamEvent.ReasoningDelta -> {
+                        val chunk = formatter.onReasoningDelta(ev.text)
+                        if (chunk.isNotEmpty()) {
+                            if (_prefillProgress.value != null) _prefillProgress.value = null
+                            send(chunk)
+                        }
+                    }
+                    is LocalServerChatClient.StreamEvent.ContentDelta -> {
+                        val chunk = formatter.onContentDelta(ev.text)
+                        if (chunk.isNotEmpty()) {
+                            if (_prefillProgress.value != null) _prefillProgress.value = null
+                            send(chunk)
+                        }
+                    }
+                    is LocalServerChatClient.StreamEvent.ToolCallDelta -> {
+                        // Accumulated into Completed.toolCalls and emitted cleanly at turn end.
+                    }
+                    is LocalServerChatClient.StreamEvent.Completed -> {
+                        completedOut.set(ev)
+                        val tail = formatter.onCompleted(ev.toolCalls)
+                        if (tail.isNotEmpty()) {
+                            if (_prefillProgress.value != null) _prefillProgress.value = null
+                            send(tail)
+                        }
+                    }
+                }
+            }
+            completedOut.compareAndSet(null, completed)
+        } finally {
+            activeServerStreamJob.compareAndSet(streamJob, null)
+        }
+    }
+
     fun sendUserPrompt(
         message: String,
-        predictLength: Int = DEFAULT_PREDICT_LENGTH
+        predictLength: Int = AUTO_PREDICT_LENGTH
     ): Flow<String> = flow {
         require(message.isNotEmpty()) { "User prompt must not be empty!" }
         check(_state.value is LlamaState.ModelReady) {
             "User prompt discarded due to: ${_state.value.javaClass.simpleName}"
         }
 
+        val activeContextSize = loadedContextSize.takeIf { it > 0 } ?: getContextSize(context)
+        val effectivePredictLength = ServerFirstChatBridge.resolveChatMaxTokens(
+            contextSize = activeContextSize,
+            explicitPredictLength = predictLength.takeIf { it > 0 },
+        )
+
+        val hasAnyImages = serverFirstBridge.hasAnyImagesInConversation()
+        val useServerFirst = ServerFirstChatBridge.shouldUseServerFirst(
+            flagEnabled = serverFirstChatEnabled,
+            isHexagonNpuMoe = loadedModelIsMoe && getLoadedBackend()?.isHexagonNpu == true,
+            loopbackPort = internalLoopbackPort,
+            internalToken = internalLoopbackToken,
+            hasBenchmarkRuntimeOverride = hasBenchmarkRuntimeOverride,
+            hasPendingOrHistoryImages = hasAnyImages,
+            visionLoadedOnServer = visionLoadedOnServer,
+        )
+
+        if (useServerFirst) {
+            val port = internalLoopbackPort
+            val token = internalLoopbackToken
+            val modelId = loadedModelId ?: getSelectedModel(context).id
+            val (request, userMessage) = serverFirstBridge.buildTurnRequest(
+                modelId = modelId,
+                userText = message,
+                maxTokens = effectivePredictLength,
+                enableThinking = getEnableThinking(context),
+                temperature = getSamplingTemperature(context),
+                consumePendingImages = true,
+            )
+            pendingNativeImages.clear()
+            val formatter = ServerFirstChatBridge.StreamChunkFormatter()
+            val completedRef = AtomicReference<LocalServerChatClient.StreamEvent.Completed?>(null)
+            try {
+                pressureController.onInferenceStarted()
+                _cancelGeneration = false
+                _prefillProgress.value = null
+                _readyForSystemPrompt = false
+                lastServerTurnMetrics = null
+                _state.value = LlamaState.Generating
+                Log.i(TAG, "Streaming user prompt via loopback LocalServerChatClient (127.0.0.1:$port)")
+
+                generateViaLocalServer(port, token, request, formatter, completedRef).collect { chunk ->
+                    if (_cancelGeneration) {
+                        throw CancellationException("Generation cancelled")
+                    }
+                    emit(chunk)
+                }
+
+                if (_cancelGeneration) {
+                    throw CancellationException("Generation cancelled")
+                }
+
+                val completed = completedRef.get()
+                if (completed != null) {
+                    lastServerTurnMetrics = ServerFirstChatBridge.toPerformanceMetrics(
+                        completed = completed,
+                        requestedMaxTokens = effectivePredictLength,
+                        contextLimit = activeContextSize,
+                    )
+                }
+                serverFirstBridge.commitTurn(
+                    userMessage = userMessage,
+                    assistantContent = formatter.accumulatedContent(),
+                    toolCalls = completed?.toolCalls.orEmpty(),
+                )
+                nativeHistorySyncedWithBridge = false
+                _state.value = LlamaState.ModelReady
+            } catch (e: CancellationException) {
+                Log.i(TAG, "Loopback SSE generation cancelled.")
+                serverFirstBridge.commitTurn(
+                    userMessage = userMessage,
+                    assistantContent = formatter.accumulatedContent(),
+                )
+                nativeHistorySyncedWithBridge = false
+                _state.value = LlamaState.ModelReady
+                throw e
+            } catch (e: Exception) {
+                if (ServerFirstChatBridge.isRecoverableClientError(e)) {
+                    val status = (e as LocalServerChatClient.LocalServerHttpException).statusCode
+                    Log.w(TAG, "Recoverable loopback HTTP $status error; keeping model ready: ${e.message}")
+                    _state.value = LlamaState.ModelReady
+                } else {
+                    Log.e(TAG, "Error during loopback SSE generation!", e)
+                    CriticalLog.log("llama", "loopback generation failed (model=$loadedModelId): ${e.message}")
+                    _state.value = LlamaState.Error(e)
+                }
+                throw e
+            } finally {
+                _prefillProgress.value = null
+                pressureController.onInferenceFinished()
+            }
+            return@flow
+        }
+
+        // Legacy JNI path (non-NPU Vulkan/CPU, video, benchmark runtime.json, or first deferred vision turn).
+        val needsVisionReloadRestore = hasAnyImages && !visionLoadedOnServer
+        val (_, jniUserMessage) = serverFirstBridge.buildTurnRequest(
+            modelId = loadedModelId ?: getSelectedModel(context).id,
+            userText = message,
+            maxTokens = effectivePredictLength,
+            enableThinking = getEnableThinking(context),
+            temperature = getSamplingTemperature(context),
+            consumePendingImages = true,
+        )
+        val jniReplyBuf = StringBuilder()
         try {
             pressureController.onInferenceStarted()
             _cancelGeneration = false
             _prefillProgress.value = null
+            lastServerTurnMetrics = null
             Log.i(TAG, "Sending user prompt...")
             _readyForSystemPrompt = false
             _state.value = LlamaState.ProcessingUserPrompt
 
-            processUserPrompt(message, predictLength).let { result ->
+            if (loadedModelIsMoe && !nativeHistorySyncedWithBridge && serverFirstBridge.hasCommittedTurns()) {
+                syncBridgeHistoryToNativeLocked()
+                for (imgBytes in pendingNativeImages) {
+                    prefillImage(imgBytes, imgBytes.size)
+                }
+            }
+            pendingNativeImages.clear()
+
+            processUserPrompt(message, effectivePredictLength).let { result ->
                 if (result != 0) {
                     Log.e(TAG, "Failed to process user prompt: $result")
                     throw IllegalStateException("Failed to process user prompt (code: $result)")
@@ -2284,6 +3136,7 @@ class LlamaEngine private constructor(
                         if (_prefillProgress.value != null) {
                             _prefillProgress.value = null
                         }
+                        jniReplyBuf.append(utf8token)
                         emit(utf8token)
                     }
                 } ?: break
@@ -2294,16 +3147,31 @@ class LlamaEngine private constructor(
             } else {
                 Log.i(TAG, "Assistant generation complete. Awaiting user prompt...")
             }
+            serverFirstBridge.commitTurn(jniUserMessage, jniReplyBuf.toString())
+            nativeHistorySyncedWithBridge = true
             _state.value = LlamaState.ModelReady
+            if (needsVisionReloadRestore && loadedModelIsMoe) {
+                visionLoadedOnServer = true
+                restoreListenerAfterVisionReloadLocked()
+            }
         } catch (e: CancellationException) {
             Log.i(TAG, "Assistant generation's flow collection cancelled.")
             nativeCancelGeneration()
+            serverFirstBridge.commitTurn(jniUserMessage, jniReplyBuf.toString())
+            nativeHistorySyncedWithBridge = true
             _state.value = LlamaState.ModelReady
+            if (needsVisionReloadRestore && loadedModelIsMoe) {
+                visionLoadedOnServer = true
+                restoreListenerAfterVisionReloadLocked()
+            }
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Error during generation!", e)
             CriticalLog.log("llama", "generation failed (model=$loadedModelId): ${e.message}")
-            runCatching { nativeCancelGeneration() }
+            try {
+                nativeCancelGeneration()
+            } catch (_: Throwable) {
+            }
             _state.value = LlamaState.Error(e)
             throw e
         } finally {
@@ -2314,11 +3182,24 @@ class LlamaEngine private constructor(
 
     fun cancelGeneration() {
         _cancelGeneration = true
+        activeServerStreamJob.get()?.cancel()
     }
 
     /** True while a model is resident in memory (loading/generating excluded). */
     val isModelLoaded: Boolean
         get() = _state.value is LlamaState.ModelReady
+
+    val currentLoadedContextSize: Int
+        get() = loadedContextSize
+
+    fun getLoadedContextSize(): Int? = loadedContextSize.takeIf { it > 0 }
+    fun getLoadedElasticResize(): Boolean? = if (loadedMemoryBudgetMb > 0) loadedElasticResize else null
+    fun getLoadedMemoryBudgetMb(): Int? = loadedMemoryBudgetMb.takeIf { it > 0 }
+
+    /** Signals MainActivity to re-apply system prompt and restore chat history on return. */
+    fun markSettingsChatSetupPending() {
+        settingsChatSetupPending = true
+    }
 
     fun claimSettingsChatSetup(): Boolean {
         if (!settingsChatSetupPending || !isReady || loadedModelId != getSelectedModel(context).id) return false
@@ -2329,35 +3210,267 @@ class LlamaEngine private constructor(
     suspend fun prepareLocalApiModel(model: ModelInfo) = withContext(llamaDispatcher) {
         check(getSelectedModel(context).id == model.id)
         val reloadPending = consumeRuntimeReloadPending(context)
-        if (isReady && loadedModelId == model.id && !reloadPending) return@withContext
+        val configStale = ServerFirstChatBridge.needsRuntimeConfigReload(
+            isModelReady = isReady,
+            loadedContextSize = getLoadedContextSize(),
+            desiredContextSize = getContextSize(context),
+            loadedElasticResize = getLoadedElasticResize(),
+            desiredElasticResize = isElasticResizeEnabled(context),
+            loadedMemoryBudgetMb = getLoadedMemoryBudgetMb(),
+            desiredMemoryBudgetMb = getEffectiveMemoryBudgetMb(context),
+        )
+        if (isReady && loadedModelId == model.id && !reloadPending && !configStale) return@withContext
         if (isReady || _state.value is LlamaState.Error) unloadModelInner()
-        val mmproj = if (!model.isTextOnly) mmprojPath(context)?.takeIf { File(it).exists() } else null
+        val mmproj = resolveEffectiveMmprojPath(context, model)
         loadModel(modelPath(context), mmproj, fromApiSettings = true)
     }
 
-    suspend fun startLocalApi(port: Int = DEFAULT_LOCAL_API_PORT, key: String = ""): Int =
+    suspend fun startLocalApi(
+        port: Int = DEFAULT_LOCAL_API_PORT,
+        key: String = "",
+        lanEnabled: Boolean = false
+    ): Int =
         withContext(llamaDispatcher) {
             if (!isValidLocalApiPort(port)) return@withContext LOCAL_API_ERR_INVALID_PORT
             check(isReady && !_nativeCallTimedOut)
             if (loadedModelId != getSelectedModel(context).id || getLoadedBackend()?.isHexagonNpu != true) {
                 return@withContext LOCAL_API_ERR_UNSUPPORTED
             }
-            val boundPort = startLocalApiNative(port, key.trim())
-            _localApiPort.value = if (boundPort > 0) boundPort else 0
+            val trimmedKey = key.trim()
+            val bindHost = localApiBindHost(lanEnabled)
+            // Zero-reload listener upgrade from silent internal 127.0.0.1 to user-exposed endpoint.
+            val boundPort = rebindLocalApiNative(bindHost, port, trimmedKey)
+            if (boundPort > 0) {
+                localApiUserExposed = true
+                activeLocalApiKey = trimmedKey
+                internalLoopbackPort = boundPort
+                internalLoopbackToken = try { localApiInternalTokenNative().trim() } catch (_: Exception) { internalLoopbackToken }
+                publishLocalApiRunningState(boundPort, bindHost)
+                RuntimeLogBuffer.log(
+                    "local-api",
+                    "Listening on http://$bindHost:$boundPort/v1 (lan=$lanEnabled, auth=${trimmedKey.isNotEmpty()})"
+                )
+            } else {
+                localApiUserExposed = false
+                resetLocalApiState(stopService = true)
+                if (loadedModelIsMoe) {
+                    ensureSilentLoopbackListenerLocked()
+                }
+                RuntimeLogBuffer.log("local-api", "Start failed on $bindHost:$port (code=$boundPort)")
+            }
             boundPort
         }
 
-    suspend fun localApiPort(): Int = withContext(llamaDispatcher) {
-        val port = if (!nativeLoaded || _nativeCallTimedOut) 0 else localApiPortNative()
+    /**
+     * Zero-reload listener rebind: stops only the HTTP socket and re-binds
+     * ([lanEnabled], [port], [key]) while keeping the loaded model, MoE
+     * weights, and KV cache untouched in RAM.
+     */
+    suspend fun rebindLocalApi(
+        lanEnabled: Boolean,
+        port: Int = _localApiPort.value.takeIf { it > 0 } ?: DEFAULT_LOCAL_API_PORT,
+        key: String = activeLocalApiKey,
+    ): Int =
+        withContext(llamaDispatcher) {
+            rebindLocalApiOnDispatcher(lanEnabled = lanEnabled, port = port, key = key)
+        }
+
+    private fun rebindLocalApiOnDispatcher(
+        lanEnabled: Boolean,
+        port: Int,
+        key: String,
+    ): Int {
+        if (!isValidLocalApiPort(port)) return LOCAL_API_ERR_INVALID_PORT
+        if (!nativeLoaded || _nativeCallTimedOut || !isReady) return 0
+        if (loadedModelId != getSelectedModel(context).id || getLoadedBackend()?.isHexagonNpu != true) {
+            return LOCAL_API_ERR_UNSUPPORTED
+        }
+        val trimmedKey = key.trim()
+        val bindHost = localApiBindHost(lanEnabled)
+        val boundPort = rebindLocalApiNative(bindHost, port, trimmedKey)
+        if (boundPort > 0) {
+            localApiUserExposed = true
+            activeLocalApiKey = trimmedKey
+            internalLoopbackPort = boundPort
+            internalLoopbackToken = try { localApiInternalTokenNative().trim() } catch (_: Exception) { internalLoopbackToken }
+            publishLocalApiRunningState(boundPort, bindHost)
+            RuntimeLogBuffer.log(
+                "local-api",
+                "Rebound on http://$bindHost:$boundPort/v1 (lan=$lanEnabled, auth=${trimmedKey.isNotEmpty()})"
+            )
+        } else {
+            localApiUserExposed = false
+            resetLocalApiState(stopService = true)
+            if (loadedModelIsMoe) {
+                ensureSilentLoopbackListenerLocked()
+            }
+            RuntimeLogBuffer.log("local-api", "Rebind failed on $bindHost:$port (code=$boundPort)")
+        }
+        return boundPort
+    }
+
+    suspend fun restartLocalApiForLanChange(lanEnabled: Boolean): Int =
+        withContext(llamaDispatcher) {
+            if (!nativeLoaded || _nativeCallTimedOut || !localApiUserExposed) return@withContext 0
+            val currentPort = localApiPortNative()
+            if (currentPort <= 0) {
+                localApiUserExposed = false
+                resetLocalApiState(stopService = true)
+                return@withContext 0
+            }
+            rebindLocalApiOnDispatcher(
+                lanEnabled = lanEnabled,
+                port = currentPort,
+                key = activeLocalApiKey,
+            )
+        }
+
+    suspend fun localApiInternalToken(): String = withContext(llamaDispatcher) {
+        if (!nativeLoaded || _nativeCallTimedOut) "" else localApiInternalTokenNative()
+    }
+
+    private fun computeDisplayUrl(port: Int, bindHost: String): String {
+        if (port <= 0) return ""
+        val lanEnabled = bindHost == ModelPrefsStore.LOCAL_API_BIND_LAN
+        return if (lanEnabled) {
+            LocalNetworkAddress.findLanIpv4Address()
+                ?.let { LocalNetworkAddress.formatLanEndpoint(it, port) }
+                ?: LocalNetworkAddress.formatLoopbackEndpoint(port)
+        } else {
+            LocalNetworkAddress.formatLoopbackEndpoint(port)
+        }
+    }
+
+    private fun publishLocalApiRunningState(port: Int, bindHost: String) {
+        val normalizedHost = if (bindHost == ModelPrefsStore.LOCAL_API_BIND_LAN) {
+            ModelPrefsStore.LOCAL_API_BIND_LAN
+        } else {
+            ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
+        }
+        val lanEnabled = normalizedHost == ModelPrefsStore.LOCAL_API_BIND_LAN
+        val endpoint = computeDisplayUrl(port, normalizedHost)
+        _localApiBindHost.value = normalizedHost
         _localApiPort.value = port
+        _localApiRunningInfo.value = LocalApiRunningInfo(
+            port = port,
+            bindHost = normalizedHost,
+            lanEnabled = lanEnabled,
+            displayUrl = endpoint,
+            exposed = true,
+            externalBusy = false,
+        )
+        syncLocalApiService(port, normalizedHost, endpoint)
+    }
+
+    private fun resetLocalApiState(stopService: Boolean) {
+        activeLocalApiKey = ""
+        localApiUserExposed = false
+        internalLoopbackPort = 0
+        internalLoopbackToken = ""
+        _localApiBindHost.value = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
+        _localApiPort.value = 0
+        _localApiRunningInfo.value = LocalApiRunningInfo()
+        if (stopService) {
+            LocalApiForegroundService.stop(context)
+        }
+    }
+
+    private fun syncLocalApiService(
+        port: Int,
+        bindHost: String,
+        endpointOverride: String? = null,
+    ) {
+        if (port <= 0) {
+            LocalApiForegroundService.stop(context)
+            return
+        }
+        val lanEnabled = bindHost == ModelPrefsStore.LOCAL_API_BIND_LAN
+        val endpoint = endpointOverride ?: computeDisplayUrl(port, bindHost)
+        val model = resolveLoadedOrSelectedModel(context)
+        val modelId = loadedModelId ?: model.id
+        LocalApiForegroundService.start(
+            context = context,
+            port = port,
+            endpoint = endpoint,
+            modelId = modelId,
+            modelName = model.displayName,
+            lanEnabled = lanEnabled,
+        )
+    }
+
+    suspend fun localApiPort(): Int = withContext(llamaDispatcher) {
+        if (!localApiUserExposed) {
+            return@withContext 0
+        }
+        val port = if (!nativeLoaded || _nativeCallTimedOut) 0 else localApiPortNative()
+        if (port <= 0) {
+            resetLocalApiState(stopService = false)
+        } else {
+            val host = localApiBindHostNative()
+            val normalized = if (host == ModelPrefsStore.LOCAL_API_BIND_LAN) {
+                ModelPrefsStore.LOCAL_API_BIND_LAN
+            } else {
+                ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
+            }
+            val lanEnabled = normalized == ModelPrefsStore.LOCAL_API_BIND_LAN
+            _localApiBindHost.value = normalized
+            _localApiPort.value = port
+            _localApiRunningInfo.value = LocalApiRunningInfo(
+                port = port,
+                bindHost = normalized,
+                lanEnabled = lanEnabled,
+                displayUrl = computeDisplayUrl(port, normalized),
+                exposed = true,
+                externalBusy = false,
+            )
+        }
         port
     }
 
-    suspend fun stopLocalApi() = withContext(NonCancellable + llamaDispatcher) {
-        if (nativeLoaded && !_nativeCallTimedOut) {
-            stopLocalApiNative()
+    suspend fun localApiBindHost(): String = withContext(llamaDispatcher) {
+        if (!localApiUserExposed) {
+            return@withContext ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
         }
+        val host = if (!nativeLoaded || _nativeCallTimedOut) "" else localApiBindHostNative()
+        val normalized = if (host == ModelPrefsStore.LOCAL_API_BIND_LAN) {
+            ModelPrefsStore.LOCAL_API_BIND_LAN
+        } else {
+            ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
+        }
+        _localApiBindHost.value = normalized
+        normalized
+    }
+
+    suspend fun stopLocalApi() = withContext(NonCancellable + llamaDispatcher) {
+        val wasExposed = localApiUserExposed || _localApiPort.value > 0
+        localApiUserExposed = false
+        activeLocalApiKey = ""
         _localApiPort.value = 0
+        _localApiBindHost.value = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
+        LocalApiForegroundService.stop(context)
+
+        val keepSilentLoopback = nativeLoaded &&
+            !_nativeCallTimedOut &&
+            isReady &&
+            loadedModelIsMoe &&
+            getLoadedBackend()?.isHexagonNpu == true
+        if (keepSilentLoopback) {
+            // Zero-reload downgrade back to silent fail-closed 127.0.0.1 so
+            // external/LAN access stops immediately while in-app chat keeps working.
+            val silentPort = ensureSilentLoopbackListenerLocked()
+            if (silentPort <= 0) {
+                stopLocalApiNative()
+                resetLocalApiState(stopService = false)
+            }
+        } else {
+            if (nativeLoaded && !_nativeCallTimedOut) {
+                stopLocalApiNative()
+            }
+            resetLocalApiState(stopService = false)
+        }
+        if (wasExposed) {
+            RuntimeLogBuffer.log("local-api", "Stopped external Local API")
+        }
     }
 
     /**
@@ -2372,6 +3485,16 @@ class LlamaEngine private constructor(
         // happens to be a coroutine that is being cancelled; the explicit
         // dispatcher keeps it serialised with every other native call.
         withContext(NonCancellable + llamaDispatcher) { unloadModelInner() }
+    }
+
+    private fun resetServerFirstStateLocked() {
+        loadedModelIsMoe = false
+        visionLoadedOnServer = false
+        hasBenchmarkRuntimeOverride = false
+        serverFirstBridge.reset(clearSystemPrompt = true, clearToolSchemas = true)
+        pendingNativeImages.clear()
+        lastServerTurnMetrics = null
+        nativeHistorySyncedWithBridge = true
     }
 
     private suspend fun unloadModelInner() {
@@ -2390,14 +3513,16 @@ class LlamaEngine private constructor(
             settingsChatSetupPending = false
             appliedSystemPrompt = null
             _mmprojLoaded = false
+            resetServerFirstStateLocked()
+            loadedModelId = null
             _state.value = LlamaState.UnloadingModel
             stopLocalApiNative()
-            _localApiPort.value = 0
+            resetLocalApiState(stopService = true)
             unload()
-            loadedModelId = null
             loadedBackend = null
             loadedBackendDescription = ""
             _state.value = LlamaState.Initialized
+            RuntimeLogBuffer.log("model", "Unloaded model")
             Log.i(TAG, "Model unloaded")
         }
     }
@@ -2408,11 +3533,13 @@ class LlamaEngine private constructor(
         loadedBackend = null
         loadedBackendDescription = ""
         _mmprojLoaded = false
+        resetServerFirstStateLocked()
         _readyForSystemPrompt = false
         settingsChatSetupPending = false
         appliedSystemPrompt = null
-        _localApiPort.value = 0
+        resetLocalApiState(stopService = true)
         _cancelGeneration = false
+        activeServerStreamJob.get()?.cancel()
         _state.value = when {
             _nativeCallTimedOut -> LlamaState.Error(RuntimeException(
                 "A native call timed out. Restart the app before loading a model."))
@@ -2424,6 +3551,7 @@ class LlamaEngine private constructor(
 
     fun cleanUp() {
         _cancelGeneration = true
+        activeServerStreamJob.get()?.cancel()
         if (_nativeCallTimedOut) {
             Log.w(TAG, "Skipping native cleanup after timeout; restart the app")
             return
@@ -2437,11 +3565,12 @@ class LlamaEngine private constructor(
                     settingsChatSetupPending = false
                     appliedSystemPrompt = null
                     _mmprojLoaded = false
+                    resetServerFirstStateLocked()
+                    loadedModelId = null
                     _state.value = LlamaState.UnloadingModel
                     stopLocalApiNative()
-                    _localApiPort.value = 0
+                    resetLocalApiState(stopService = true)
                     unload()
-                    loadedModelId = null
                     loadedBackend = null
                     loadedBackendDescription = ""
                     _state.value = LlamaState.Initialized
@@ -2453,9 +3582,10 @@ class LlamaEngine private constructor(
                     _readyForSystemPrompt = false
                     settingsChatSetupPending = false
                     appliedSystemPrompt = null
+                    resetServerFirstStateLocked()
                     if (nativeLoaded) {
                         stopLocalApiNative()
-                        _localApiPort.value = 0
+                        resetLocalApiState(stopService = true)
                         unload()
                         _state.value = LlamaState.Initialized
                     }
@@ -2470,39 +3600,54 @@ class LlamaEngine private constructor(
     }
 
     fun destroy() {
+        if (!destroyed.compareAndSet(false, true)) return
         _cancelGeneration = true
-        if (_nativeCallTimedOut) {
-            Log.w(TAG, "Skipping native destroy after timeout; restart the app")
-            pressureController.shutdown()
-            llamaScope.cancel()
-            return
-        }
-        runBlocking(llamaDispatcher) {
-            pressureController.shutdown()
-            loadedElasticResize = false
-            loadedKvPaged = false
-            loadedContextSize = 0
-            _readyForSystemPrompt = false
-            settingsChatSetupPending = false
-            appliedSystemPrompt = null
-            _mmprojLoaded = false
-            _localApiPort.value = 0
-            if (nativeLoaded) {
-                stopLocalApiNative()
-                when (_state.value) {
-                    is LlamaState.Uninitialized -> {}
-                    is LlamaState.Initialized -> shutdown()
-                    else -> { unload(); shutdown() }
-                }
-                synchronized(dmaPaceLock) {
-                    nativeLoaded = false
+        activeServerStreamJob.get()?.cancel()
+        loadedModelId = null
+        synchronized(Companion) {
+            LocalApiForegroundService.stop(context)
+            if (_nativeCallTimedOut) {
+                Log.w(TAG, "Skipping native destroy after timeout; restart the app")
+                pressureController.shutdown()
+                llamaScope.cancel()
+                _state.value = LlamaState.Uninitialized
+            } else {
+                // Enqueue native teardown onto Companion.nativeDispatcher BEFORE
+                // clearing Companion.instance so any subsequent getInstance()
+                // queues its init strictly behind this unload()/shutdown().
+                llamaScope.launch(NonCancellable) {
+                    try {
+                        pressureController.shutdown()
+                        loadedElasticResize = false
+                        loadedMemoryBudgetMb = 0
+                        loadedKvPaged = false
+                        loadedContextSize = 0
+                        _readyForSystemPrompt = false
+                        settingsChatSetupPending = false
+                        appliedSystemPrompt = null
+                        _mmprojLoaded = false
+                        resetServerFirstStateLocked()
+                        resetLocalApiState(stopService = false)
+                        if (nativeLoaded) {
+                            stopLocalApiNative()
+                            when (_state.value) {
+                                is LlamaState.Uninitialized -> {}
+                                is LlamaState.Initialized -> shutdown()
+                                else -> { unload(); shutdown() }
+                            }
+                            synchronized(dmaPaceLock) {
+                                nativeLoaded = false
+                            }
+                        }
+                    } catch (e: Throwable) {
+                        Log.w(TAG, "Native teardown failed during destroy()", e)
+                    } finally {
+                        loadedModelId = null
+                        _state.value = LlamaState.Uninitialized
+                        llamaScope.cancel()
+                    }
                 }
             }
-        }
-        loadedModelId = null
-        llamaScope.cancel()
-        _state.value = LlamaState.Uninitialized
-        synchronized(Companion) {
             if (instance === this) instance = null
         }
     }

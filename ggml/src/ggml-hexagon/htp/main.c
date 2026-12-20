@@ -63,8 +63,31 @@ struct htp_handle {
 
 #define HTP_MMAP_LOG_INTERVAL 256
 
-static void htp_mmap_stats_log(const struct htp_context * ctx, const char * ev) {
-    const struct htp_mmap_stats * s = &ctx->mmap_stats;
+static inline void mmap_slot_lock(struct htp_context * ctx) {
+    while (__sync_lock_test_and_set(&ctx->mmap_slot_lock, 1)) {
+        hex_pause();
+    }
+}
+
+static inline void mmap_slot_unlock(struct htp_context * ctx) {
+    __sync_lock_release(&ctx->mmap_slot_lock);
+}
+
+static inline void mmap_slot_clear_locked(struct htp_mmap * m) {
+    m->base  = 0;
+    m->fd    = -1;
+    m->flags = 0;
+    m->size  = 0;
+    htp_vmem_evict_meta_clear(&m->evict);
+}
+
+static void htp_mmap_stats_log(struct htp_context * ctx, const char * ev) {
+    struct htp_mmap_stats snap;
+    mmap_slot_lock(ctx);
+    snap = ctx->mmap_stats;
+    mmap_slot_unlock(ctx);
+
+    const struct htp_mmap_stats * s = &snap;
     char occupancy[256];
     char lifecycle[256];
 
@@ -111,23 +134,6 @@ static void htp_mmap_trace_init(void) {
     FARF(RUNTIME_HIGH, "dsp-mmap: ev=trace-init file=%s", HTP_MMAP_TRACE);
 }
 #endif
-
-static inline void mmap_slot_lock(struct htp_context * ctx) {
-    while (__sync_lock_test_and_set(&ctx->mmap_slot_lock, 1)) { }
-}
-
-static inline void mmap_slot_unlock(struct htp_context * ctx) {
-    __sync_lock_release(&ctx->mmap_slot_lock);
-}
-
-static inline void mmap_slot_clear(struct htp_context * ctx, struct htp_mmap * m) {
-    mmap_slot_lock(ctx);
-    m->base  = 0;
-    m->fd    = -1;
-    m->flags = 0;
-    m->size  = 0;
-    mmap_slot_unlock(ctx);
-}
 
 static inline uint64_t htp_mmap(uint32_t fd, uint64_t size, uint32_t flags, uint64_t fixed_va, uint64_t * leak_va, uint64_t * leak_size) {
 #if __HVX_ARCH__ <= 79
@@ -221,12 +227,12 @@ static inline int htp_munmap(uint64_t va, uint64_t size, uint32_t flags) {
 #endif
 }
 
-// ---- fd -> mmap slot hash (open addressing + tombstone) ----
+// ---- fd -> mmap slot hash (open addressing + tombstone; caller MUST hold mmap_slot_lock) ----
 static inline uint32_t mmap_hash_pos(uint32_t fd) {
     return (fd * 2654435761u) % (uint32_t) HTP_MMAP_HASH_SIZE;
 }
 
-static int32_t mmap_hash_find(const struct htp_context * ctx, uint32_t fd) {
+static int32_t mmap_hash_find_locked(const struct htp_context * ctx, uint32_t fd) {
     uint32_t h = mmap_hash_pos(fd);
     for (uint32_t n = 0; n < HTP_MMAP_HASH_SIZE; ++n) {
         const uint16_t v = ctx->mmap_hash[h];
@@ -241,7 +247,7 @@ static int32_t mmap_hash_find(const struct htp_context * ctx, uint32_t fd) {
 
 static uint64_t chunk_range_locked(struct htp_context * ctx, uint32_t fd, uint32_t offset, uint32_t bytes) {
     uint64_t address = 0;
-    const int32_t idx = mmap_hash_find(ctx, fd);
+    const int32_t idx = mmap_hash_find_locked(ctx, fd);
     if (idx >= 0) {
         const struct htp_mmap * m = &ctx->mmap[idx];
         if (m->flags == HTP_BUF_EXTENDED && m->base && bytes && offset <= m->size &&
@@ -296,12 +302,15 @@ int htp_fill_chunk_routes(struct htp_context * ctx, uint32_t family, const struc
     return status;
 }
 
-static void mmap_hash_rebuild(struct htp_context * ctx) {
+static void mmap_hash_rebuild_locked(struct htp_context * ctx) {
     memset(ctx->mmap_hash, 0, sizeof(ctx->mmap_hash));
     ctx->mmap_hash_tombs = 0;
     for (uint32_t i = 0; i < HTP_MAX_MMAPS; ++i) {
         const struct htp_mmap * m = &ctx->mmap[i];
-        if (!m->size || (uint32_t) m->fd == (uint32_t) -1 || (m->flags & HTP_BUF_RESERVED)) continue;
+        // Keep in-flight unmap slots (fd >= 0 with HTP_BUF_RESERVED) indexed so
+        // concurrent callers wait for unmap completion; exclude free slots,
+        // untracked/leaked slots (fd == -1), and new-map reservations (fd == -2).
+        if (!m->size || (uint32_t) m->fd == (uint32_t) -1 || (uint32_t) m->fd == (uint32_t) -2) continue;
         uint32_t h = mmap_hash_pos((uint32_t) m->fd);
         while (ctx->mmap_hash[h] != 0 && ctx->mmap_hash[h] != HTP_MMAP_HASH_TOMB) {
             h = (h + 1) % (uint32_t) HTP_MMAP_HASH_SIZE;
@@ -310,16 +319,20 @@ static void mmap_hash_rebuild(struct htp_context * ctx) {
     }
 }
 
-static inline bool mmap_fd_present(const struct htp_context * ctx, uint32_t fd) {
-    return mmap_hash_find(ctx, fd) >= 0;
+static inline bool mmap_fd_present(struct htp_context * ctx, uint32_t fd) {
+    mmap_slot_lock(ctx);
+    const int32_t hit = mmap_hash_find_locked(ctx, fd);
+    const bool present = hit >= 0 && ctx->mmap[hit].size && !(ctx->mmap[hit].flags & HTP_BUF_RESERVED);
+    mmap_slot_unlock(ctx);
+    return present;
 }
 
-static void mmap_hash_insert(struct htp_context * ctx, uint32_t fd, uint32_t idx) {
+static void mmap_hash_insert_locked(struct htp_context * ctx, uint32_t fd, uint32_t idx) {
     if (fd == (uint32_t) -1) return;
     if (ctx->mmap_hash_tombs > (uint32_t) HTP_MMAP_HASH_SIZE / 4) {
-        mmap_hash_rebuild(ctx);
+        mmap_hash_rebuild_locked(ctx);
     }
-    if (mmap_hash_find(ctx, fd) >= 0) return;
+    if (mmap_hash_find_locked(ctx, fd) >= 0) return;
     uint32_t h = mmap_hash_pos(fd);
     while (ctx->mmap_hash[h] != 0 && ctx->mmap_hash[h] != HTP_MMAP_HASH_TOMB) {
         h = (h + 1) % (uint32_t) HTP_MMAP_HASH_SIZE;
@@ -328,7 +341,7 @@ static void mmap_hash_insert(struct htp_context * ctx, uint32_t fd, uint32_t idx
     ctx->mmap_hash[h] = (uint16_t) (idx + 1);
 }
 
-static void mmap_hash_remove(struct htp_context * ctx, uint32_t fd) {
+static void mmap_hash_remove_locked(struct htp_context * ctx, uint32_t fd) {
     uint32_t h = mmap_hash_pos(fd);
     for (uint32_t n = 0; n < HTP_MMAP_HASH_SIZE; ++n) {
         const uint16_t v = ctx->mmap_hash[h];
@@ -423,23 +436,41 @@ AEEResult htp_iface_close(remote_handle64 handle) {
         // release the mmaps (if any); on an unconfirmed unmap keep the context
         // so the host can quarantine the backing instead of freeing a buffer
         // the DSP may still reference.
-        for (uint32_t i=0; i<HTP_MAX_MMAPS; i++) {
-            if (ctx->mmap[i].size && !(ctx->mmap[i].flags & HTP_BUF_RESERVED)) {
-                const uint64_t size = ctx->mmap[i].size;
-                const uint64_t t0   = htp_mmap_timer_start();
-                const int mun_err = htp_munmap(ctx->mmap[i].base, ctx->mmap[i].size, ctx->mmap[i].flags);
-                htp_mmap_stats_on_unmap_us(&ctx->mmap_stats, htp_mmap_timer_stop_us(t0));
-                if (mun_err != 0) {
-                    FARF(ERROR, "close: DSP munmap failed fd %u size %llu err %d; leaking ctx",
-                         ctx->mmap[i].fd, (unsigned long long) size, mun_err);
-                    return AEE_EFAILED;
-                }
-                if ((uint32_t) ctx->mmap[i].fd != (uint32_t) -1) {
-                    mmap_hash_remove(ctx, (uint32_t) ctx->mmap[i].fd);
-                }
-                htp_mmap_stats_on_unmap(&ctx->mmap_stats, size);
-                mmap_slot_clear(ctx, &ctx->mmap[i]);
+        for (uint32_t i = 0; i < HTP_MAX_MMAPS; i++) {
+            uint64_t base  = 0;
+            uint64_t size  = 0;
+            uint32_t flags = 0;
+            uint32_t fd    = (uint32_t) -1;
+            mmap_slot_lock(ctx);
+            struct htp_mmap * m = &ctx->mmap[i];
+            if (m->size && !(m->flags & HTP_BUF_RESERVED)) {
+                base     = m->base;
+                size     = m->size;
+                flags    = m->flags;
+                fd       = (uint32_t) m->fd;
+                m->flags = flags | HTP_BUF_RESERVED;
             }
+            mmap_slot_unlock(ctx);
+            if (!size) continue;
+
+            const uint64_t t0       = htp_mmap_timer_start();
+            const int      mun_err  = htp_munmap(base, size, flags);
+            const uint64_t unmap_us = htp_mmap_timer_stop_us(t0);
+            mmap_slot_lock(ctx);
+            htp_mmap_stats_on_unmap_us(&ctx->mmap_stats, unmap_us);
+            if (mun_err != 0) {
+                m->flags = flags;
+                mmap_slot_unlock(ctx);
+                FARF(ERROR, "close: DSP munmap failed fd %u size %llu err %d; leaking ctx",
+                     fd, (unsigned long long) size, mun_err);
+                return AEE_EFAILED;
+            }
+            if (fd != (uint32_t) -1) {
+                mmap_hash_remove_locked(ctx, fd);
+            }
+            htp_mmap_stats_on_unmap(&ctx->mmap_stats, size);
+            mmap_slot_clear_locked(m);
+            mmap_slot_unlock(ctx);
         }
         htp_mmap_stats_log(ctx, "close");
 
@@ -467,60 +498,112 @@ static AEEResult htp_iface_mmap_impl(remote_handle64 handle, uint32_t fd, uint64
     }
     struct htp_context * ctx = h->ctx;
 
-    // See if we already have this mapping
-    {
-        const int32_t hit = mmap_hash_find(ctx, fd);
+    int32_t slot_idx = -1;
+    for (;;) {
+        mmap_slot_lock(ctx);
+        // See if we already have this mapping (or an in-flight unmap for this fd)
+        const int32_t hit = mmap_hash_find_locked(ctx, fd);
         if (hit >= 0) {
-            struct htp_mmap *m = &ctx->mmap[hit];
-            return m->size == size && m->flags == flags ? AEE_SUCCESS : AEE_EBADPARM;
-        }
-    }
-
-    // Add new mapping
-    mmap_slot_lock(ctx);
-    for (uint32_t i=0; i<HTP_MAX_MMAPS; i++) {
-        struct htp_mmap *m = &ctx->mmap[i];
-        if (!m->size) {
-            m->base  = 0;
-            m->fd    = -2;
-            m->size  = 1;
-            m->flags = HTP_BUF_RESERVED;
-            mmap_slot_unlock(ctx);
-            FARF(HIGH, "mmap : fd %u size %llu", fd, (unsigned long long) size);
-            uint64_t leak_va = 0, leak_size = 0;
-            const uint64_t t0 = htp_mmap_timer_start();
-            uint64_t va = htp_mmap(fd, size, flags, 0, &leak_va, &leak_size);
-            htp_mmap_stats_on_map_us(&ctx->mmap_stats, htp_mmap_timer_stop_us(t0));
-            if (va == 0) {
-                if (leak_va) {
-                    m->base  = leak_va;
-                    m->fd    = fd;
-                    m->size  = leak_size ? leak_size : size;
-                    m->flags = flags | HTP_BUF_LEAKED;
-                    mmap_hash_insert(ctx, fd, i);
-                    FARF(ERROR, "legacy mmap leaked fixed VA 0x%llx tracked for retry", (unsigned long long) m->base);
-                    return AEE_EFAILED;
-                }
-                mmap_slot_clear(ctx, m);
-                FARF(ERROR, "mmap failed : fd %u size %llu", fd, (unsigned long long) size);
-                htp_mmap_stats_on_fail(&ctx->mmap_stats);
-                return AEE_EFAILED;
+            const struct htp_mmap * m = &ctx->mmap[hit];
+            if (m->flags & HTP_BUF_RESERVED) {
+                mmap_slot_unlock(ctx);
+                hex_pause();
+                continue;
             }
-
-            m->base   = va;
-            m->fd     = fd;
-            m->size   = size;
-            m->flags  = flags;
-            mmap_hash_insert(ctx, fd, i);
-            htp_mmap_stats_on_map(&ctx->mmap_stats, size);
-
-            return AEE_SUCCESS;
+            const AEEResult res = (m->size == size && m->flags == flags) ? AEE_SUCCESS : AEE_EBADPARM;
+            mmap_slot_unlock(ctx);
+            return res;
         }
+
+        // Reserve a free slot while keeping htp_mmap() outside the spinlock
+        for (uint32_t i = 0; i < HTP_MAX_MMAPS; i++) {
+            struct htp_mmap * m = &ctx->mmap[i];
+            if (!m->size) {
+                m->base  = 0;
+                m->fd    = (uint32_t) -2;
+                m->size  = 1;
+                m->flags = HTP_BUF_RESERVED;
+                slot_idx = (int32_t) i;
+                break;
+            }
+        }
+        if (slot_idx < 0) {
+            htp_mmap_stats_on_full(&ctx->mmap_stats);
+            mmap_slot_unlock(ctx);
+            return AEE_ENOMEMORY;
+        }
+        mmap_slot_unlock(ctx);
+        break;
     }
 
+    FARF(HIGH, "mmap : fd %u size %llu", fd, (unsigned long long) size);
+    uint64_t leak_va = 0, leak_size = 0;
+    const uint64_t t0     = htp_mmap_timer_start();
+    const uint64_t va     = htp_mmap(fd, size, flags, 0, &leak_va, &leak_size);
+    const uint64_t map_us = htp_mmap_timer_stop_us(t0);
+
+    struct htp_mmap * m = &ctx->mmap[slot_idx];
+    mmap_slot_lock(ctx);
+    htp_mmap_stats_on_map_us(&ctx->mmap_stats, map_us);
+    if (va == 0) {
+        if (leak_va) {
+            m->base  = leak_va;
+            m->size  = leak_size ? leak_size : size;
+            m->flags = flags | HTP_BUF_LEAKED;
+            if (mmap_hash_find_locked(ctx, fd) >= 0) {
+                m->fd = (uint32_t) -1;
+            } else {
+                m->fd = fd;
+                mmap_hash_insert_locked(ctx, fd, (uint32_t) slot_idx);
+            }
+            mmap_slot_unlock(ctx);
+            FARF(ERROR, "legacy mmap leaked fixed VA 0x%llx tracked for retry", (unsigned long long) leak_va);
+            return AEE_EFAILED;
+        }
+        mmap_slot_clear_locked(m);
+        htp_mmap_stats_on_fail(&ctx->mmap_stats);
+        mmap_slot_unlock(ctx);
+        FARF(ERROR, "mmap failed : fd %u size %llu", fd, (unsigned long long) size);
+        return AEE_EFAILED;
+    }
+
+    // Wait for any in-flight unmap on the same fd to settle before duplicate check
+    int32_t dup = mmap_hash_find_locked(ctx, fd);
+    while (dup >= 0 && (ctx->mmap[dup].flags & HTP_BUF_RESERVED)) {
+        mmap_slot_unlock(ctx);
+        hex_pause();
+        mmap_slot_lock(ctx);
+        dup = mmap_hash_find_locked(ctx, fd);
+    }
+    if (dup >= 0) {
+        const struct htp_mmap * dm = &ctx->mmap[dup];
+        const AEEResult res = (dm->size == size && dm->flags == flags) ? AEE_SUCCESS : AEE_EBADPARM;
+        mmap_slot_unlock(ctx);
+        const int uerr = htp_munmap(va, size, flags);
+        mmap_slot_lock(ctx);
+        if (uerr == 0) {
+            mmap_slot_clear_locked(m);
+        } else {
+            m->base  = va;
+            m->fd    = (uint32_t) -1;
+            m->size  = size;
+            m->flags = flags | HTP_BUF_LEAKED;
+            htp_mmap_stats_on_map(&ctx->mmap_stats, size);
+        }
+        mmap_slot_unlock(ctx);
+        return res;
+    }
+
+    m->base  = va;
+    m->fd    = fd;
+    m->size  = size;
+    m->flags = flags;
+    htp_vmem_evict_meta_init(&m->evict, ctx->mmap_access_seq);
+    mmap_hash_insert_locked(ctx, fd, (uint32_t) slot_idx);
+    htp_mmap_stats_on_map(&ctx->mmap_stats, size);
     mmap_slot_unlock(ctx);
-    htp_mmap_stats_on_full(&ctx->mmap_stats);
-    return AEE_ENOMEMORY;
+
+    return AEE_SUCCESS;
 }
 
 AEEResult htp_iface_mmap(remote_handle64 handle, uint32_t fd, uint64_t size) {
@@ -538,19 +621,55 @@ AEEResult htp_iface_munmap(remote_handle64 handle, uint32 fd) {
     }
     struct htp_context * ctx = h->ctx;
 
-    const int32_t hit = mmap_hash_find(ctx, fd);
-    if (hit >= 0) {
-        struct htp_mmap *m = &ctx->mmap[hit];
-        const uint64_t size = m->size;
-        FARF(HIGH, "unmmap : base 0x%llx fd %u size %llu", (unsigned long long) m->base, m->fd, (unsigned long long) m->size);
-        const uint64_t t0 = htp_mmap_timer_start();
-        const int err = htp_munmap(m->base, m->size, m->flags);
-        htp_mmap_stats_on_unmap_us(&ctx->mmap_stats, htp_mmap_timer_stop_us(t0));
-        if (err) return AEE_EFAILED;
-        mmap_hash_remove(ctx, fd);
-        mmap_slot_clear(ctx, m);
-        htp_mmap_stats_on_unmap(&ctx->mmap_stats, size);
+    int32_t  hit   = -1;
+    uint64_t base  = 0;
+    uint64_t size  = 0;
+    uint32_t flags = 0;
+
+    for (;;) {
+        mmap_slot_lock(ctx);
+        hit = mmap_hash_find_locked(ctx, fd);
+        if (hit < 0) {
+            mmap_slot_unlock(ctx);
+            return AEE_SUCCESS;
+        }
+        struct htp_mmap * m = &ctx->mmap[hit];
+        if (!m->size) {
+            mmap_slot_unlock(ctx);
+            return AEE_SUCCESS;
+        }
+        if (m->flags & HTP_BUF_RESERVED) {
+            // Another thread is currently unmapping this fd; wait until it
+            // completes before returning so host never frees ION prematurely.
+            mmap_slot_unlock(ctx);
+            hex_pause();
+            continue;
+        }
+        base     = m->base;
+        size     = m->size;
+        flags    = m->flags;
+        m->flags = flags | HTP_BUF_RESERVED; // keep in mmap_hash across htp_munmap
+        mmap_slot_unlock(ctx);
+        break;
     }
+
+    FARF(HIGH, "unmmap : base 0x%llx fd %u size %llu", (unsigned long long) base, fd, (unsigned long long) size);
+    const uint64_t t0       = htp_mmap_timer_start();
+    const int      err      = htp_munmap(base, size, flags);
+    const uint64_t unmap_us = htp_mmap_timer_stop_us(t0);
+
+    struct htp_mmap * m = &ctx->mmap[hit];
+    mmap_slot_lock(ctx);
+    htp_mmap_stats_on_unmap_us(&ctx->mmap_stats, unmap_us);
+    if (err) {
+        m->flags = flags;
+        mmap_slot_unlock(ctx);
+        return AEE_EFAILED;
+    }
+    mmap_hash_remove_locked(ctx, fd);
+    mmap_slot_clear_locked(m);
+    htp_mmap_stats_on_unmap(&ctx->mmap_stats, size);
+    mmap_slot_unlock(ctx);
 
     return AEE_SUCCESS;
 }
@@ -835,7 +954,27 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
     h->ctx = (struct htp_context *) block;
     struct htp_context * ctx = h->ctx;
     ctx->footprint = footprint;
+
+    // L1D/L2-cached scratchpad for compact Q2_K Q8_1_S16 activations.
+    // Allocated separately from the unified context block so hex_l2fetch_block(ctx, ctx->footprint)
+    // never pollutes L2 with up to 2 MiB on every graph launch; 2 MiB covers MoE Down up to m=256
+    // (8 * 256 * 768 B = 1.5 MiB) and Gate/Up (256 * 3072 B = 768 KiB) without falling back to
+    // uncached VTCM scalar loads during short/medium prefill.
+    {
+        size_t q2k_act_size = 2u * 1024u * 1024u;
+        void * q2k_act_buf  = memalign(4096, q2k_act_size);
+        if (!q2k_act_buf) {
+            q2k_act_size = 256u * 1024u;
+            q2k_act_buf  = memalign(4096, q2k_act_size);
+        }
+        if (q2k_act_buf) {
+            memset(q2k_act_buf, 0, q2k_act_size);
+            ctx->q2k_act_cache      = (uint8_t *) q2k_act_buf;
+            ctx->q2k_act_cache_size = q2k_act_size;
+        }
+    }
     htp_mmap_stats_init(&ctx->mmap_stats, HTP_MAX_MMAPS);
+    ctx->mmap_access_seq = 0;
 
     ctx->thread_id   = fastrpc_tid;
     ctx->thread_prio = main_prio;
@@ -1145,19 +1284,44 @@ AEEResult htp_iface_stop(remote_handle64 handle) {
         ctx->ddr_spad_size = 0;
     }
 
+    if (ctx->q2k_act_cache) {
+        free(ctx->q2k_act_cache);
+        ctx->q2k_act_cache      = NULL;
+        ctx->q2k_act_cache_size = 0;
+    }
+
     for (uint32_t i = 0; i < HTP_MAX_MMAPS; i++) {
+        uint64_t base  = 0;
+        uint64_t size  = 0;
+        uint32_t flags = 0;
+        uint32_t fd    = (uint32_t) -1;
+        mmap_slot_lock(ctx);
         struct htp_mmap * m = &ctx->mmap[i];
-        if (!m->size || (m->flags & HTP_BUF_RESERVED)) continue;
-        const int mun_err = htp_munmap(m->base, m->size, m->flags);
+        if (m->size && !(m->flags & HTP_BUF_RESERVED)) {
+            base     = m->base;
+            size     = m->size;
+            flags    = m->flags;
+            fd       = (uint32_t) m->fd;
+            m->flags = flags | HTP_BUF_RESERVED;
+        }
+        mmap_slot_unlock(ctx);
+        if (!size) continue;
+
+        const int mun_err = htp_munmap(base, size, flags);
+        mmap_slot_lock(ctx);
         if (mun_err != 0) {
+            m->flags = flags;
+            mmap_slot_unlock(ctx);
             FARF(ERROR, "stop: DSP munmap failed fd %u size %llu err %d; keeping ctx for close retry",
-                 m->fd, (unsigned long long) m->size, mun_err);
+                 fd, (unsigned long long) size, mun_err);
             return HTP_ERR_UNMAP_UNCONFIRMED;
         }
-        if ((uint32_t) m->fd != (uint32_t) -1) mmap_hash_remove(ctx, (uint32_t) m->fd);
-        const uint64_t size = m->size;
-        mmap_slot_clear(ctx, m);
+        if (fd != (uint32_t) -1) {
+            mmap_hash_remove_locked(ctx, fd);
+        }
+        mmap_slot_clear_locked(m);
         htp_mmap_stats_on_unmap(&ctx->mmap_stats, size);
+        mmap_slot_unlock(ctx);
     }
 
     htp_mmap_stats_log(ctx, "session-stop");
@@ -1206,7 +1370,7 @@ AEEResult htp_iface_capabilities(remote_handle64 handle, uint32_t * flags) {
         return AEE_EBADPARM;
     }
 
-    *flags = HTP_CAP_BIT_Q3K_COMPACT | HTP_CAP_ROWNORM | HTP_CAP_Q4_DSP_BOUNDARY | HTP_CAP_Q4_BOUNDARY_STEPS | HTP_CAP_MOE_MAP_SLOTS;
+    *flags = HTP_CAP_BIT_Q3K_COMPACT | HTP_CAP_ROWNORM | HTP_CAP_Q4_DSP_BOUNDARY | HTP_CAP_Q4_BOUNDARY_STEPS | HTP_CAP_MOE_MAP_SLOTS | HTP_CAP_RESIDUAL_PROJ;
     return AEE_SUCCESS;
 }
 
@@ -1223,7 +1387,12 @@ AEEResult htp_iface_mmap_stats(remote_handle64 handle, htp_iface_mmap_counters *
     if (!h || !h->ctx || !stats) {
         return AEE_EBADPARM;
     }
-    const struct htp_mmap_stats * s = &h->ctx->mmap_stats;
+    struct htp_mmap_stats snap;
+    mmap_slot_lock(h->ctx);
+    snap = h->ctx->mmap_stats;
+    mmap_slot_unlock(h->ctx);
+
+    const struct htp_mmap_stats * s = &snap;
 
     memset(stats, 0, sizeof(*stats));
     stats->live_mmaps   = s->live;
@@ -1434,7 +1603,8 @@ static int op_moe_map_slots(struct htp_ops_context * octx) {
     const uint32_t ids_ne   = ids_t->ne[0] * ids_t->ne[1] * ids_t->ne[2] * ids_t->ne[3];
     const uint32_t dst_ne   = dst_t->ne[0] * dst_t->ne[1] * dst_t->ne[2] * dst_t->ne[3];
 
-    if (n_expert == 0 || n_slots == 0 || n_ids == 0 || n_ids > ids_ne || n_ids > dst_ne) {
+    if (n_expert == 0 || n_slots == 0 || n_ids == 0 ||
+        n_ids > HTP_MOE_SLOT_MAP_MAX_IDS || n_ids > ids_ne || n_ids > dst_ne) {
         return HTP_STATUS_INVAL_PARAMS;
     }
 
@@ -1676,18 +1846,20 @@ static int execute_op(struct htp_ops_context * octx) {
     return HTP_STATUS_NO_SUPPORT;
 }
 
-static inline bool reuse_buf(struct htp_context *ctx, uint64_t m_reuse[HTP_MMAP_MASK_WORDS], struct htp_buf_desc *b, struct htp_opbuf_stats *st) {
+static inline bool reuse_buf_locked(struct htp_context * ctx, uint64_t m_reuse[HTP_MMAP_MASK_WORDS], struct htp_buf_desc * b, struct htp_opbuf_stats * st, uint64_t cur_seq) {
     b->base = NULL;
 
     _Static_assert(HTP_MAX_MMAPS <= HTP_MMAP_MASK_BITS, "m_reuse bitmap must be widened");
 
     const uint32_t want_flags = b->flags | (b->fixed_va ? HTP_BUF_EXTENDED : 0);
-    const int32_t hit = mmap_hash_find(ctx, (uint32_t) b->fd);
+    const int32_t hit = mmap_hash_find_locked(ctx, (uint32_t) b->fd);
     htp_opbuf_stats_scan(st, 1);
     if (hit >= 0) {
-        struct htp_mmap *m = ctx->mmap + hit;
-        if (m->size && !(m->flags & HTP_BUF_LEAKED) && m->fd == b->fd && m->flags == want_flags) {
-            b->base   = m->base;
+        struct htp_mmap * m = ctx->mmap + hit;
+        if (m->size && !(m->flags & (HTP_BUF_LEAKED | HTP_BUF_RESERVED)) &&
+                m->fd == b->fd && m->flags == want_flags) {
+            b->base = m->base;
+            htp_vmem_evict_note_reuse(&m->evict, cur_seq);
             htp_mmap_mask_set(m_reuse, (uint32_t) hit);
             htp_mmap_stats_on_reuse(&ctx->mmap_stats);
             htp_opbuf_stats_reuse(st);
@@ -1698,106 +1870,237 @@ static inline bool reuse_buf(struct htp_context *ctx, uint64_t m_reuse[HTP_MMAP_
     return false;
 }
 
-static inline bool drop_mmap(struct htp_context *ctx, struct htp_mmap *m, struct htp_opbuf_stats *st) {
-    if (!m->size) return true;
-    if (m->flags & HTP_BUF_RESERVED) {
-        return true;
+static inline int32_t pick_32bit_evict_victim_locked(
+        const struct htp_context * ctx, const uint64_t m_skip[HTP_MMAP_MASK_WORDS], uint64_t cur_seq) {
+    int32_t best_idx = -1;
+    struct htp_vmem_evict_key best_key = { 0, 0, 0, 0 };
+
+    for (uint32_t i = 0; i < HTP_MAX_MMAPS; i++) {
+        if (htp_mmap_mask_test(m_skip, i)) {
+            continue;
+        }
+        const struct htp_mmap * m = &ctx->mmap[i];
+        if (!m->size || (m->flags & (HTP_BUF_EXTENDED | HTP_BUF_RESERVED | HTP_BUF_LEAKED))) {
+            continue;
+        }
+        const struct htp_vmem_evict_key key = htp_vmem_evict_make_key(m->size, &m->evict, cur_seq);
+        if (best_idx < 0 || htp_vmem_evict_key_better(key, best_key)) {
+            best_idx = (int32_t) i;
+            best_key = key;
+        }
     }
-    const uint64_t size = m->size;
-    const uint64_t t0 = htp_mmap_timer_start();
-    const int mun_err = htp_munmap(m->base, size, m->flags);
-    htp_mmap_stats_on_unmap_us(&ctx->mmap_stats, htp_mmap_timer_stop_us(t0));
-    if (mun_err != 0) {
-        FARF(ERROR, "drop: DSP munmap failed fd %u size %llu err %d; keeping mapping",
-             m->fd, (unsigned long long) size, mun_err);
+    return best_idx;
+}
+
+static inline bool drop_32bit_mmap(struct htp_context * ctx, uint32_t idx, struct htp_opbuf_stats * st, uint64_t * dropped_size) {
+    if (dropped_size) *dropped_size = 0;
+
+    uint64_t base  = 0;
+    uint64_t size  = 0;
+    uint32_t flags = 0;
+    uint32_t fd    = (uint32_t) -1;
+
+    mmap_slot_lock(ctx);
+    struct htp_mmap * m = &ctx->mmap[idx];
+    if (!m->size || (m->flags & (HTP_BUF_EXTENDED | HTP_BUF_RESERVED | HTP_BUF_LEAKED))) {
+        mmap_slot_unlock(ctx);
         return false;
     }
-    const uint32_t fd = (uint32_t) m->fd;
-    const uint64_t base = m->base;
-    if (fd != (uint32_t) -1) {
-        mmap_hash_remove(ctx, fd);
+    base     = m->base;
+    size     = m->size;
+    flags    = m->flags;
+    fd       = (uint32_t) m->fd;
+    m->flags = flags | HTP_BUF_RESERVED; // keep in mmap_hash across htp_munmap
+    mmap_slot_unlock(ctx);
+
+    const uint64_t t0       = htp_mmap_timer_start();
+    const int      mun_err  = htp_munmap(base, size, flags);
+    const uint64_t unmap_us = htp_mmap_timer_stop_us(t0);
+
+    mmap_slot_lock(ctx);
+    htp_mmap_stats_on_unmap_us(&ctx->mmap_stats, unmap_us);
+    if (mun_err != 0) {
+        m->flags = flags;
+        mmap_slot_unlock(ctx);
+        FARF(ERROR, "drop: DSP munmap failed fd %u size %llu err %d; keeping mapping",
+             fd, (unsigned long long) size, mun_err);
+        return false;
     }
-    mmap_slot_clear(ctx, m);
+    if (fd != (uint32_t) -1) {
+        mmap_hash_remove_locked(ctx, fd);
+    }
+    mmap_slot_clear_locked(m);
     htp_mmap_stats_on_unmap(&ctx->mmap_stats, size);
     htp_mmap_stats_on_drop(&ctx->mmap_stats);
+    const uint32_t live = ctx->mmap_stats.live;
+    mmap_slot_unlock(ctx);
+
     htp_opbuf_stats_drop(st, size);
     FARF(ALWAYS, "unmap : fd %u base 0x%llx size %llu dsp_live_mmaps=%u", fd, (unsigned long long) base,
-         (unsigned long long) size, (unsigned) ctx->mmap_stats.live);
+         (unsigned long long) size, (unsigned) live);
+    if (dropped_size) *dropped_size = size;
     return true;
 }
 
-static inline bool mmap_buf(struct htp_context *ctx, struct htp_buf_desc *b, struct htp_opbuf_stats *st) {
+static inline bool mmap_buf(struct htp_context * ctx, struct htp_buf_desc * b, struct htp_opbuf_stats * st) {
     if (b->base) return true; // already mapped
-    const int32_t prior = mmap_hash_find(ctx, b->fd);
-    if (prior >= 0) {
-        struct htp_mmap * pm = &ctx->mmap[prior];
-        if (pm->flags & HTP_BUF_LEAKED) {
-            const uint64_t psize = pm->size;
-            const int uerr = htp_munmap(pm->base, pm->size, pm->flags);
-            if (uerr != 0) {
-                FARF(ERROR, "mmap_buf: leaked fd %u cleanup unmap failed %d", b->fd, uerr);
-                return false;
+
+    const uint32_t eff_flags = b->flags | (b->fixed_va ? HTP_BUF_EXTENDED : 0);
+    int32_t slot_idx = -1;
+
+    for (;;) {
+        mmap_slot_lock(ctx);
+        const int32_t prior = mmap_hash_find_locked(ctx, (uint32_t) b->fd);
+        if (prior >= 0) {
+            struct htp_mmap * pm = &ctx->mmap[prior];
+            if (pm->flags & HTP_BUF_RESERVED) {
+                mmap_slot_unlock(ctx);
+                hex_pause();
+                continue;
             }
-            mmap_hash_remove(ctx, (uint32_t) b->fd);
-            mmap_slot_clear(ctx, pm);
-            htp_mmap_stats_on_unmap(&ctx->mmap_stats, psize);
-        } else {
+            if (pm->flags & HTP_BUF_LEAKED) {
+                const uint64_t pbase  = pm->base;
+                const uint64_t psize  = pm->size;
+                const uint32_t pflags = pm->flags;
+                pm->flags = pflags | HTP_BUF_RESERVED; // keep in mmap_hash across htp_munmap
+                mmap_slot_unlock(ctx);
+
+                const int uerr = htp_munmap(pbase, psize, pflags);
+                mmap_slot_lock(ctx);
+                if (uerr != 0) {
+                    pm->flags = pflags;
+                    mmap_slot_unlock(ctx);
+                    FARF(ERROR, "mmap_buf: leaked fd %u cleanup unmap failed %d", b->fd, uerr);
+                    return false;
+                }
+                mmap_hash_remove_locked(ctx, (uint32_t) b->fd);
+                mmap_slot_clear_locked(pm);
+                htp_mmap_stats_on_unmap(&ctx->mmap_stats, psize);
+                mmap_slot_unlock(ctx);
+                continue;
+            }
+            if (pm->size == b->size && pm->flags == eff_flags) {
+                b->base = pm->base;
+                htp_vmem_evict_note_reuse(&pm->evict, ctx->mmap_access_seq);
+                htp_mmap_stats_on_reuse(&ctx->mmap_stats);
+                htp_opbuf_stats_reuse(st);
+                mmap_slot_unlock(ctx);
+                return true;
+            }
+            mmap_slot_unlock(ctx);
             FARF(ERROR, "mmap_buf: fd %u already has a tracked mapping; refusing duplicate", b->fd);
             return false;
         }
+
+        // Reserve an unused slot while holding mmap_slot_lock
+        for (uint32_t i = 0; i < HTP_MAX_MMAPS; i++) {
+            struct htp_mmap * m = &ctx->mmap[i];
+            htp_opbuf_stats_scan(st, 1);
+            if (!m->size) {
+                m->base  = 0;
+                m->fd    = (uint32_t) -2;
+                m->size  = 1;
+                m->flags = HTP_BUF_RESERVED;
+                slot_idx = (int32_t) i;
+                break;
+            }
+        }
+        if (slot_idx < 0) {
+            htp_mmap_stats_on_full(&ctx->mmap_stats);
+            mmap_slot_unlock(ctx);
+            FARF(ERROR, "mmap failed : exceeded mapping capacity limit of %u", HTP_MAX_MMAPS);
+            return false;
+        }
+        mmap_slot_unlock(ctx);
+        break;
     }
 
-    // find unused mapping
+    uint64_t leak_va = 0, leak_size = 0;
+    const uint64_t t0     = htp_mmap_timer_start();
+    const uint64_t va     = htp_mmap(b->fd, b->size, b->flags, b->fixed_va, &leak_va, &leak_size);
+    const uint64_t map_us = htp_mmap_timer_stop_us(t0);
+
+    struct htp_mmap * m = &ctx->mmap[slot_idx];
     mmap_slot_lock(ctx);
-    for (uint32_t i=0; i < HTP_MAX_MMAPS; i++) {
-        struct htp_mmap *m = &ctx->mmap[i];
-        htp_opbuf_stats_scan(st, 1);
-        if (!m->size) {
-            m->base  = 0;
-            m->fd    = -2;
-            m->size  = 1;
-            m->flags = HTP_BUF_RESERVED;
-            mmap_slot_unlock(ctx);
-            uint64_t leak_va = 0, leak_size = 0;
-            const uint64_t t0 = htp_mmap_timer_start();
-            uint64_t va = htp_mmap(b->fd, b->size, b->flags, b->fixed_va, &leak_va, &leak_size);
-            htp_mmap_stats_on_map_us(&ctx->mmap_stats, htp_mmap_timer_stop_us(t0));
-            if (va == 0) {
-                if (leak_va) {
-                    m->base  = leak_va;
-                    m->fd    = b->fd;
-                    m->size  = leak_size ? leak_size : b->size;
-                    m->flags = b->flags | HTP_BUF_LEAKED | (b->fixed_va ? HTP_BUF_EXTENDED : 0);
-                    mmap_hash_insert(ctx, (uint32_t) b->fd, i);
-                    htp_mmap_stats_on_map(&ctx->mmap_stats, m->size);
-                    FARF(ERROR, "mmap leaked fixed VA 0x%llx tracked for retry", (unsigned long long) m->base);
-                    return false;
-                }
-                mmap_slot_clear(ctx, m);
-                FARF(HIGH, "mmap failed (will attempt defrag) : fd %u size %llu", b->fd, (unsigned long long) b->size);
-                htp_mmap_stats_on_fail(&ctx->mmap_stats);
-                return false;
+    htp_mmap_stats_on_map_us(&ctx->mmap_stats, map_us);
+    if (va == 0) {
+        if (leak_va) {
+            const uint64_t tracked_size = leak_size ? leak_size : b->size;
+            m->base  = leak_va;
+            m->size  = tracked_size;
+            m->flags = eff_flags | HTP_BUF_LEAKED;
+            if (mmap_hash_find_locked(ctx, (uint32_t) b->fd) >= 0) {
+                m->fd = (uint32_t) -1;
+            } else {
+                m->fd = b->fd;
+                mmap_hash_insert_locked(ctx, (uint32_t) b->fd, (uint32_t) slot_idx);
             }
+            htp_mmap_stats_on_map(&ctx->mmap_stats, tracked_size);
+            mmap_slot_unlock(ctx);
+            FARF(ERROR, "mmap leaked fixed VA 0x%llx tracked for retry", (unsigned long long) leak_va);
+            return false;
+        }
+        mmap_slot_clear_locked(m);
+        htp_mmap_stats_on_fail(&ctx->mmap_stats);
+        mmap_slot_unlock(ctx);
+        FARF(HIGH, "mmap failed (will attempt defrag) : fd %u size %llu", b->fd, (unsigned long long) b->size);
+        return false;
+    }
 
-            m->base   = b->base = va;
-            m->fd     = b->fd;
-            m->size   = b->size;
-            m->flags  = b->flags | (b->fixed_va ? HTP_BUF_EXTENDED : 0);
-            mmap_hash_insert(ctx, (uint32_t) b->fd, i);
+    // Wait for any in-flight unmap on the same fd to settle before duplicate check
+    int32_t dup = mmap_hash_find_locked(ctx, (uint32_t) b->fd);
+    while (dup >= 0 && (ctx->mmap[dup].flags & HTP_BUF_RESERVED)) {
+        mmap_slot_unlock(ctx);
+        hex_pause();
+        mmap_slot_lock(ctx);
+        dup = mmap_hash_find_locked(ctx, (uint32_t) b->fd);
+    }
+    if (dup >= 0) {
+        struct htp_mmap * dm = &ctx->mmap[dup];
+        const bool compat = !(dm->flags & (HTP_BUF_LEAKED | HTP_BUF_RESERVED)) &&
+                            dm->size == b->size && dm->flags == eff_flags;
+        const uint64_t dup_base = dm->base;
+        if (compat) {
+            htp_vmem_evict_note_reuse(&dm->evict, ctx->mmap_access_seq);
+            htp_mmap_stats_on_reuse(&ctx->mmap_stats);
+        }
+        mmap_slot_unlock(ctx);
+        const int uerr = htp_munmap(va, b->size, eff_flags);
+        mmap_slot_lock(ctx);
+        if (uerr == 0) {
+            mmap_slot_clear_locked(m);
+        } else {
+            m->base  = va;
+            m->fd    = (uint32_t) -1;
+            m->size  = b->size;
+            m->flags = eff_flags | HTP_BUF_LEAKED;
             htp_mmap_stats_on_map(&ctx->mmap_stats, b->size);
-            htp_opbuf_stats_map(st, b->size);
-
-            FARF(ALWAYS, "mmap : fd %u base 0x%llx size %llu flags 0x%x dsp_live_mmaps=%u",
-                 m->fd, (unsigned long long) m->base, (unsigned long long) m->size, m->flags,
-                 (unsigned) ctx->mmap_stats.live);
+        }
+        mmap_slot_unlock(ctx);
+        if (compat) {
+            b->base = dup_base;
+            htp_opbuf_stats_reuse(st);
             return true;
         }
+        FARF(ERROR, "mmap_buf: fd %u raced with incompatible mapping", b->fd);
+        return false;
     }
 
+    m->base  = b->base = va;
+    m->fd    = b->fd;
+    m->size  = b->size;
+    m->flags = eff_flags;
+    htp_vmem_evict_meta_init(&m->evict, ctx->mmap_access_seq);
+    mmap_hash_insert_locked(ctx, (uint32_t) b->fd, (uint32_t) slot_idx);
+    htp_mmap_stats_on_map(&ctx->mmap_stats, b->size);
+    const uint32_t live = ctx->mmap_stats.live;
     mmap_slot_unlock(ctx);
-    FARF(ERROR, "mmap failed : exceeded mapping capacity limit of %u", HTP_MAX_MMAPS);
-    htp_mmap_stats_on_full(&ctx->mmap_stats);
-    return false;
+
+    htp_opbuf_stats_map(st, b->size);
+    FARF(ALWAYS, "mmap : fd %u base 0x%llx size %llu flags 0x%x dsp_live_mmaps=%u",
+         b->fd, (unsigned long long) va, (unsigned long long) b->size, eff_flags,
+         (unsigned) live);
+    return true;
 }
 
 static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uint32_t n_bufs, struct htp_opbuf_stats *st) {
@@ -1810,45 +2113,56 @@ static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
 
     htp_opbuf_stats_init(st, n_bufs, ctx->max_vmem);
 
-    // See what we can reuse
-    for (uint32_t i=0; i < n_bufs; i++) {
-        struct htp_buf_desc *b = bufs + i;
-        if (reuse_buf(ctx, m_reuse, b, st)) {
+    // See what we can reuse (single lock acquire over the fast hash-lookup pass)
+    mmap_slot_lock(ctx);
+    const uint64_t cur_seq = ++ctx->mmap_access_seq;
+    for (uint32_t i = 0; i < n_bufs; i++) {
+        struct htp_buf_desc * b = bufs + i;
+        if (reuse_buf_locked(ctx, m_reuse, b, st, cur_seq)) {
             b_reuse++;
         } else if (!(b->flags & HTP_BUF_EXTENDED)) {
             e_vmem += b->size;
         }
-        FARF(HIGH, "prep-buf #%u : pass0 fd %u base 0x%llx size %llu flags 0x%x", i, b->fd, (unsigned long long) b->base, (unsigned long long) b->size, b->flags);
     }
+    mmap_slot_unlock(ctx);
     st->e_vmem = e_vmem;
 
     if (b_reuse == n_bufs) return; // all bufs reuse existing mappings
 
     // See how much vmem we have mmaped right now
-    for (uint32_t i=0; i<HTP_MAX_MMAPS; i++) {
+    mmap_slot_lock(ctx);
+    for (uint32_t i = 0; i < HTP_MAX_MMAPS; i++) {
         if (!(ctx->mmap[i].flags & HTP_BUF_EXTENDED) && !(ctx->mmap[i].flags & HTP_BUF_RESERVED)) {
             m_vmem += ctx->mmap[i].size;
         }
     }
+    mmap_slot_unlock(ctx);
     st->m_vmem = m_vmem;
 
     FARF(HIGH, "prep-bufs : pass1 mmap-vmem %zu extra-vmem %zu max-vmem %zu : n-bufs %u b-reuse %u",
             (size_t) m_vmem, (size_t) e_vmem, (size_t) ctx->max_vmem, n_bufs, b_reuse);
 
     if ((m_vmem + e_vmem) > ctx->max_vmem) {
-        // Drop unused mappings
-        const uint64_t drops_before = ctx->mmap_stats.n_drop;
-        for (uint32_t i=0; i < HTP_MAX_MMAPS; i++) {
-            bool used = htp_mmap_mask_test(m_reuse, i);
-            if (!used && !(ctx->mmap[i].flags & HTP_BUF_EXTENDED) && !(ctx->mmap[i].flags & HTP_BUF_RESERVED) && !(ctx->mmap[i].flags & HTP_BUF_LEAKED)) {
-                const uint64_t size = ctx->mmap[i].size;
-                if (drop_mmap(ctx, ctx->mmap + i, st)) {
-                    m_vmem -= size;
-                    if (m_vmem + e_vmem <= ctx->max_vmem) break;
-                }
+        // Evict unused 32-bit mappings using 5-tier stale/probation/cyclic-MRU policy
+        // (avoids Slot-0 LIFO ping-pong and Belady cyclic thrash on 40-layer passes).
+        uint64_t m_skip[HTP_MMAP_MASK_WORDS];
+        memcpy(m_skip, m_reuse, sizeof(m_skip));
+        bool any_dropped = false;
+        while ((m_vmem + e_vmem) > ctx->max_vmem) {
+            mmap_slot_lock(ctx);
+            const int32_t victim = pick_32bit_evict_victim_locked(ctx, m_skip, cur_seq);
+            mmap_slot_unlock(ctx);
+            if (victim < 0) {
+                break;
+            }
+            htp_mmap_mask_set(m_skip, (uint32_t) victim);
+            uint64_t dropped = 0;
+            if (drop_32bit_mmap(ctx, (uint32_t) victim, st, &dropped)) {
+                any_dropped = true;
+                m_vmem = dropped <= m_vmem ? m_vmem - dropped : 0;
             }
         }
-        if (ctx->mmap_stats.n_drop > drops_before) {
+        if (any_dropped) {
             htp_mmap_stats_log(ctx, "vmem-drop");
         }
     }
@@ -1866,14 +2180,14 @@ static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
 
     if (!mmap_ok) {
         // Attempt defragmentation: drop 32-bit mappings and remap (pass 2)
+        mmap_slot_lock(ctx);
         htp_mmap_stats_on_defrag(&ctx->mmap_stats);
+        mmap_slot_unlock(ctx);
         htp_mmap_stats_log(ctx, "defrag");
         htp_opbuf_stats_defrag(st);
         FARF(HIGH, "prep-bufs : dropping 32-bit mappings to defragment address space");
-        for (uint32_t i=0; i < HTP_MAX_MMAPS; i++) {
-            if (!(ctx->mmap[i].flags & HTP_BUF_EXTENDED) && !(ctx->mmap[i].flags & HTP_BUF_RESERVED) && !(ctx->mmap[i].flags & HTP_BUF_LEAKED)) {
-                drop_mmap(ctx, ctx->mmap + i, st);
-            }
+        for (uint32_t i = 0; i < HTP_MAX_MMAPS; i++) {
+            drop_32bit_mmap(ctx, i, st, NULL);
         }
 
         for (uint32_t i=0; i < n_bufs; i++) {
@@ -2108,8 +2422,11 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
     prep_op_bufs(ctx, bufs, n_bufs, &opbuf_stats);
     htp_trace_event_stop(&ctx->trace[0], HTP_TRACE_EVT_BUFF, 0);
 
+    mmap_slot_lock(ctx);
     htp_mmap_stats_on_batch(&ctx->mmap_stats);
-    if (ctx->mmap_stats.n_batches % HTP_MMAP_LOG_INTERVAL == 0) {
+    const bool log_periodic = (ctx->mmap_stats.n_batches % HTP_MMAP_LOG_INTERVAL == 0);
+    mmap_slot_unlock(ctx);
+    if (log_periodic) {
         htp_mmap_stats_log(ctx, "periodic");
     }
 
@@ -2210,7 +2527,7 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
             }
             // Pack batch-local op index (hi 16) + host node index (lo 16) so host
             // can zero-repack resume directly from ops[i + 1 .. n_ops - 1].
-            miss_node_idx = ((i & 0xFFFFu) << 16) | ((uint32_t) ops[i].params[1] & 0xFFFFu);
+            miss_node_idx = htp_moe_pack_miss_idx(i, (uint32_t) ops[i].params[1]);
             break;
         }
     }

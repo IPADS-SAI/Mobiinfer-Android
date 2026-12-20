@@ -75,6 +75,10 @@ struct llama_memory_context_i {
     // generation counter for underlying physical memory buffers; increments on reallocation
     // so cached compute graphs are invalidated whenever KV tensor pointers change
     virtual uint64_t get_storage_gen() const { return 0; }
+
+    // invoked after graph_compute succeeds for the current ubatch so caches that track
+    // derived tensor validity (e.g., QSA pooled block keys) only commit after execution
+    virtual void on_compute_success() {}
 };
 
 using llama_memory_context_ptr = std::unique_ptr<llama_memory_context_i>;

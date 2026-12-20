@@ -1,17 +1,45 @@
 <resources>
-    <string name="local_api_title">本地 API 服务</string>
+    <string name="local_api_title">本地 API 服务（实验性质）</string>
     <string name="local_api_port_hint">端口（1024–65535，默认 8080）</string>
     <string name="local_api_key_optional">API 密钥（可选）</string>
     <string name="local_api_stopped">已停止</string>
     <string name="local_api_starting">正在启动…</string>
     <string name="local_api_running">运行中</string>
     <string name="local_api_scope">仅本机可连接（127.0.0.1）</string>
+    <string name="local_api_scope_lan">已开启局域网访问（0.0.0.0），仅建议在可信 Wi-Fi 下使用</string>
+    <string name="local_api_scope_lan_no_ip">已开启局域网访问（0.0.0.0），当前未检测到 Wi-Fi 局域网 IP</string>
+    <string name="local_api_thinking_title">思考模式</string>
+    <string name="local_api_thinking_subtitle">控制本地 API 与聊天默认的深度思考（请求显式指定时以请求为准）</string>
+    <string name="local_api_lan_title">允许局域网访问</string>
+    <string name="local_api_lan_warning">仅建议在可信 Wi-Fi 下开启（无鉴权），开启后同局域网设备可直接调用</string>
     <string name="local_api_start">启动</string>
     <string name="local_api_stop">停止</string>
     <string name="local_api_copy_address">复制地址</string>
     <string name="local_api_address_copied">已复制 API 地址</string>
+    <string name="local_api_copy_config">复制接入配置</string>
+    <string name="local_api_copy_config_title">选择客户端配置</string>
+    <string name="local_api_preset_opencode">opencode.json</string>
+    <string name="local_api_preset_openai_compat">Goose / Cline / Cursor</string>
+    <string name="local_api_preset_curl">curl 测试命令</string>
+    <string name="local_api_config_copied">已复制 %1$s 配置</string>
+    <string name="local_api_config_copy_failed">复制配置失败</string>
+    <string name="local_api_capsule_running">本地 API 运行中 · %1$s</string>
+    <string name="local_api_capsule_copy">复制配置</string>
+    <string name="local_api_capsule_stop">停止</string>
+    <string name="local_api_capsule_stopped_toast">已停止本地 API（模型保持加载）</string>
+    <string name="local_api_copy_key_confirm_title">包含 API 密钥？</string>
+    <string name="local_api_copy_key_confirm_message">当前本地 API 已启用密钥鉴权。建议使用占位符 YOUR_API_KEY，避免剪贴板泄露真实密钥。</string>
+    <string name="local_api_copy_with_placeholder">使用占位符（推荐）</string>
+    <string name="local_api_copy_with_real_key">包含真实密钥</string>
+    <string name="local_api_loopback_label">本机</string>
+    <string name="local_api_notification_channel_name">本地 API 服务</string>
+    <string name="local_api_notification_channel_desc">在息屏或后台运行时保持本地 API 服务活跃，并提供一键停止入口</string>
+    <string name="local_api_notification_title">MobiInfer 本地 API</string>
+    <string name="local_api_notification_mode_lan">局域网</string>
+    <string name="local_api_notification_mode_loopback">仅本机</string>
     <string name="local_api_connect_computer">连接电脑</string>
     <string name="local_api_connect_details">用 USB 连接电脑并开启 USB 调试。在电脑终端运行：adb forward tcp:%1$d tcp:%1$d</string>
+    <string name="local_api_connect_details_lan">同一 Wi-Fi 下的电脑可直接访问 http://%1$s:%2$d/v1（或使用 USB 调试：adb forward tcp:%2$d tcp:%2$d）</string>
     <string name="local_api_model_missing">请先下载当前模型。</string>
     <string name="local_api_unsupported">请选择支持本地 API 的 NPU 聊天模型。</string>
     <string name="local_api_invalid_port">端口必须在 1024–65535 之间。</string>
@@ -25,11 +53,12 @@
     <string name="welcome_title_text">你好，我是 MobiInfer</string>
     <string name="welcome_desc">让我协助你了解知识、获得灵感、提升效率，我可以进行多轮对话互动、根据图片给出信息并进一步解读。</string>
     <string name="welcome_desc_text">让我协助你了解知识、获得灵感、提升效率，我可以进行多轮对话互动，回答你的各种问题。</string>
-    <string name="suggestion_1">python写斐波那契数列</string>
-    <string name="suggestion_1_prompt">请编写一个 Python 函数，返回斐波那契数列的前 n 项。请包含清晰的注释，并给出一个调用示例。</string>
+    <string name="suggestion_1">消费短信\n本地隐私记账</string>
+    <string name="suggestion_1_prompt">请把下面8条消费短信离线整理为 Markdown 消费明细表（表头：| 日期 | 时间 | 商户 | 分类 | 金额(元) |），分类仅从 餐饮/交通/购物/医疗/生活 中选，字段直接沿用原文，最后用一句话列出总笔数，不要额外解释：\n1. 05-10 08:25 支付宝 星巴克静安寺店 38.00元\n2. 05-10 12:18 微信支付 老乡鸡徐家汇店 42.50元\n3. 05-11 09:05 滴滴出行 快车行程 29.80元\n4. 05-11 19:40 盒马鲜生 长宁来福士店 126.40元\n5. 05-12 10:15 仁济医院 门诊挂号费 50.00元\n6. 05-12 14:30 国网电力 5月电费 186.20元\n7. 05-13 18:10 喜茶 环球港店 19.00元\n8. 05-14 08:50 地铁出行 2号线车费 5.00元</string>
     <string name="suggestion_2">这张图片里有什么</string>
     <string name="image_only_prompt">请详细描述这张图片，并指出其中的关键信息。</string>
-    <string name="suggestion_1_text">人工智能是什么？</string>
+    <string name="suggestion_1_text">工作群聊\n转待办看板</string>
+    <string name="suggestion_text_prompt">请把下面这段工作群消息整理为清晰的 Markdown 行动清单（包含 `### 核心决定` 列表和 `### 待办分工` 表格，表头：| 序号 | 负责人 | 待办事项 | 截止时间 |），直接沿用原文人名与时间，不要多余废话：\n张伟：下周三发布 v2.0 版本，所有接口周五下班前必须冻结。\n李敏：我负责把首页改版设计稿在周四 18:00 前发到群里确认。\n王浩：安卓端崩溃修复和回归测试我来跟进，周五 16:00 前出测试报告。\n陈静：应用商店更新文案和宣传截图我周六上午 12:00 前准备好。\n赵磊：服务器灰度发布脚本我周一 10:00 前部署完毕，发版当天全程值班。\n张伟：好的，周一 14:00 在 3 楼会议室开上线前最终确认会，全员参加。</string>
     <string name="suggestion_2_text">写一首春天主题的小诗。</string>
     <string name="model_management">模型管理</string>
     <string name="image_scale_title">图片缩放系数</string>
@@ -157,6 +186,12 @@
     <string name="thinking_in_progress">思考中…</string>
     <string name="model_loading_in_progress">加载模型中…</string>
     <string name="thinking_process">思考过程</string>
+    <string name="copy_code">复制代码</string>
+    <string name="copy_code_count">复制代码 (%1$d)</string>
+    <string name="copy_code_picker_title">选择要复制的代码块</string>
+    <string name="copy_code_generic_label">代码</string>
+    <string name="code_copied">已复制代码</string>
+    <string name="code_copied_with_lang">已复制 %1$s 代码</string>
 
     <!-- ModelInfo descriptions -->
     <string name="model_desc_v4">轻量级多模态模型，支持图文理解 (4.1B)</string>
@@ -238,12 +273,14 @@
     <string name="tts_baselm_missing">BaseLM GGUF 文件不存在，请下载模型</string>
     <string name="tts_acoustic_missing">Acoustic GGUF 文件不存在，请下载模型</string>
     <string name="memory_budget_title">运行内存预算</string>
-    <string name="memory_budget_description">Hexagon MoE 模型（Qwen4 / MiniCPM-V 4.7 / Qwen3.5 / Sage 等）通用，修改后会在下次发送消息时自动重新加载模型。默认预算为 10.2 GB，调低预算会减少专家缓存；低 VMEM 设备使用固定紧凑缓存。1 GB = 10 亿字节，上限随设备物理内存预留系统空间后自动确定；并非系统强制内存上限。</string>
+    <string name="memory_budget_description">Hexagon MoE 模型（Qwen4 / MiniCPM-V 4.7 / Qwen3.5 / Sage 等）通用，修改后会在下次发送消息时自动重新加载模型。支持最低 3.8 GB（7.5 GB 及以下自动启用无损低内存瘦身），默认 10.2 GB（不超过设备上限），调低预算会减少专家缓存；低 VMEM 设备使用固定紧凑缓存。1 GB = 10 亿字节，上限随设备物理内存预留系统空间后自动确定；并非系统强制内存上限。</string>
+    <string name="memory_budget_description_auto_elastic">已开启弹性扩缩容：按系统实时可用内存自动扩缩容，无需手动设定上限；关闭弹性扩缩容后可手动锁定静态内存上限。</string>
+    <string name="memory_budget_auto_elastic">自动（弹性管理）</string>
     <string name="memory_budget_value">%1$.1f GB</string>
     <string name="memory_budget_use_max">使用设备最大</string>
     <string name="elastic_resize_title">弹性专家缓存扩缩容</string>
     <string name="elastic_resize_toggle">启用弹性专家缓存扩缩容</string>
-    <string name="elastic_resize_description">MoE 模型专用，修改后会在下次发送消息时自动重新加载模型。开启后按层管理专家缓存，当系统内存紧张时可在约 10 ms 内自动释放数 GB 专家权重防止被杀后台，内存恢复后自动重新扩容。默认关闭。</string>
+    <string name="elastic_resize_description">MoE 模型专用，修改后会在下次发送消息时自动重新加载模型。开启后按层管理专家缓存，当系统内存紧张时可在约 10 ms 内自动释放数 GB 专家权重防止被杀后台，内存恢复后自动重新扩容。默认开启。</string>
     <string name="elastic_resize_enabled_toast">已开启弹性扩缩容，将在下次加载模型时生效</string>
     <string name="elastic_resize_disabled_toast">已关闭弹性扩缩容，将在下次加载模型时生效</string>
     <string name="dma_pacing_title">流畅防掉帧（自适应 DMA 限流）</string>
@@ -252,24 +289,54 @@
     <string name="dma_pacing_enabled_toast">已开启流畅防掉帧模式（前台立即生效）</string>
     <string name="dma_pacing_disabled_toast">已切换为前台极速模式</string>
     <string name="context_size_title">上下文长度</string>
-    <string name="context_size_description">单次请求可用的最大 token 数（提示词、历史、图片和回复都算在内）。默认 4096；混合线性注意力模型支持 16K–32K，Qwen4 / Qwen3.5 支持最高 64K–128K 超长上下文（超过 8K 自动启用按需分页 + Q8_0 KV）。</string>
+    <string name="context_size_description">单次请求可用的最大 token 数（提示词、历史、图片和回复都算在内）。默认 4096；混合线性注意力模型支持 16K–32K，Qwen3.5 支持最高 128K，Qwen4 支持最高 1M 实验性超长上下文（超过 8K 自动启用按需分页 + Q8_0 KV，超过 128K 自动启用流式 KV 卸载）。</string>
     <string name="context_size_value">%1$d tokens</string>
+    <string name="sampling_temp_title">采样温度 (Temperature)</string>
+    <string name="sampling_temp_description">控制回复的随机性与创造力：0.0 为确定性贪心输出，默认 0.6 兼顾自然流畅与准确度，数值越高越有创意。调节后立即对下一轮回复生效，无需重新加载模型。</string>
+    <string name="sampling_temp_reset">默认</string>
+    <string name="sampling_temp_tier_greedy">贪心确定</string>
+    <string name="sampling_temp_tier_focused">偏严谨</string>
+    <string name="sampling_temp_tier_balanced">推荐均衡</string>
+    <string name="sampling_temp_tier_creative">更有创意</string>
+    <string name="residual_adapter_title">低拒答残差适配插件</string>
+    <string name="residual_adapter_description">适用于 Qwen4-35B-A3B / Qwen3.5-35B-A3B / MiniCPM5-15B-A2.5B / MiniCPM-V-4.7-35B-A3B（NPU）的可选轻量残差投影插件；默认关闭，开启时按当前模型按需下载并零重载生效。</string>
+    <string name="residual_adapter_downloading">正在下载并校验适配插件…</string>
+    <string name="residual_adapter_enabled_toast">低拒答方向适配已开启，下一轮回复立即生效</string>
+    <string name="residual_adapter_disabled_toast">低拒答方向适配已关闭，已恢复原版模型</string>
+    <string name="residual_adapter_failed_toast">适配插件下载或校验失败，请检查网络后重试</string>
+    <string name="model_uncensored_label">无限制</string>
+    <string name="model_uncensored_loading">启用中…</string>
+    <string name="model_uncensored_state_on">已开启</string>
+    <string name="model_uncensored_state_off">已关闭</string>
+    <string name="model_uncensored_download_first_toast">下载模型后即可开启</string>
+    <string name="model_uncensored_enabled_toast">无限制模式已开启，下一轮回复立即生效</string>
+    <string name="model_uncensored_disabled_toast">无限制模式已关闭，已恢复原版</string>
+    <string name="model_uncensored_failed_toast">无限制适配下载或校验失败，请检查网络后重试</string>
     <string name="context_size_preset_4k">4K</string>
     <string name="context_size_preset_8k">8K</string>
     <string name="context_size_preset_16k">16K</string>
     <string name="context_size_preset_32k">32K</string>
     <string name="context_size_preset_64k">64K</string>
     <string name="context_size_preset_128k">128K</string>
+    <string name="context_size_preset_256k">256K</string>
+    <string name="context_size_preset_512k">512K</string>
+    <string name="context_size_preset_1m">1M</string>
     <string name="context_size_kv_q8_hint">已自动启用按需分页 + 原生 Q8_0 KV（&gt;8K），冷启动仅占约 4 MiB</string>
     <string name="context_size_ultra_long_hint">超长上下文：已强制启用按需分页 + Q8_0 KV（启动仅约 4 MiB，满载 KV 峰值约 %1$.2f GiB）；超长输入预填充耗时较长，请保持电量与散热。</string>
+    <string name="context_size_streaming_experimental_hint">提示：256K–1M 超长上下文为实验性功能，当前可能不稳定，将自动启用流式 KV 卸载（建议 16 GB+ 设备）。</string>
     <string name="prefill_progress_with_rate">正在读取提示词… %1$d / %2$d (%3$d tok/s)</string>
     <string name="prefill_progress_no_rate">正在读取提示词… %1$d / %2$d</string>
     <string name="context_limit_reached">已达到上下文上限，回复被截断。可在“模型管理”里调大上下文长度。</string>
+    <string name="output_limit_reached">已达到单次回复长度上限，可发送“继续”接着生成。</string>
     <string name="model_pause">暂停</string>
     <string name="model_resume">继续</string>
     <string name="model_delete">删除</string>
     <string name="model_paused_progress">已暂停 · %1$d%%</string>
     <string name="model_ready_state">已下载</string>
+    <string name="model_retired_ready_state">已停用 · 建议改用 Q4_0</string>
+    <string name="model_retired_incomplete_state">已停用 · 文件不完整（仅可删除释放空间）</string>
+    <string name="model_retired_incomplete_toast">该旧版模型已停用且本地文件不完整，请点击删除以释放空间</string>
+    <string name="model_retired_download_disabled">该模型档位已停用，不再提供下载；请改用 Q4_0 或删除旧文件释放空间</string>
     <string name="model_update_available_state">旧版权重可用（可更新或删除）</string>
     <string name="model_update_confirm">更新</string>
     <string name="model_not_downloaded_hint">该模型尚未下载，发送消息时会提示下载</string>
@@ -280,10 +347,23 @@
     <string name="model_running">运行中</string>
     <string name="eta_unknown">计算中…</string>
     <string name="model_desc_qwen35_35b">Qwen3.5 35B-A3B 端侧 MoE 模型；一键下载主模型、DSpark 投机草稿、视觉投影和 40 层专家</string>
-    <string name="model_desc_qwen4">千问四 Q3_K Compact 文本模型，包含 Hexagon 紧凑分层专家和 DFlash2 m2v15 Q4_0 草稿模型。</string>
-    <string name="model_desc_qwen4_q4k">千问四 Q4_K 高精度端侧 MoE（imatrix Q4_K 近 F16 精度 40 层 Hexagon 专家 + DFlash2 m2v15 Q4_0 草稿，约 34.7 GB，推荐 16 GB+ 内存设备）。</string>
-    <string name="model_desc_qwen4_q2k">千问四 Q2_K 端侧 MoE 低内存高速档（Fast-LES-Q4_0 稠密主干 + imatrix Q2_K 40 层专家 + DFlash2 SL80K_v22 草稿，约 25.0 GB）。</string>
-    <string name="model_desc_qwen4_q2k_std">千问四 35B-A3B Q2_K 标准单文件 GGUF（约 23.8 GB，适配非骁龙 Vulkan GPU / CPU 文件映射推理）。</string>
+    <string name="model_desc_qwen4">Qwen4 Q3_K Compact 文本模型，包含 Hexagon 紧凑分层专家和 DFlash2 Q4_0 草稿模型。</string>
+    <string name="model_desc_qwen4_q40">Qwen4 Q4_0 高精度高速端侧 MoE（40 层 Q4_0 Hexagon 专家 + DFlash2 Q4_0 草稿，约 32.8 GB，推荐 16 GB+ 内存设备）。</string>
+    <string name="model_desc_qwen4_gsq_rco_q3k">满血高智旗舰档：GSQ-RCO 混合高精度（Q8_0 骨干 + 40 层紧凑专家 + DFlash2 草稿，约 29.0 GB），逼近原版满血 BF16 智力，推荐 16 GB+ 内存设备。</string>
+    <string name="model_tier_q2k_fast">Q2_K 极速</string>
+    <string name="model_tier_q3k_fast">Q3_K 极速</string>
+    <string name="model_tier_q3k_balanced">Q3_K 均衡</string>
+    <string name="model_tier_q3km_balanced">Q3_K_M 均衡</string>
+    <string name="model_tier_q3_high">Q3 高精</string>
+    <string name="model_tier_q40_high">Q4_0 高精</string>
+    <string name="model_tier_q4km_high">Q4_K_M 高精</string>
+    <string name="model_tier_max_iq">满血高智</string>
+    <string name="model_desc_minicpm5_q3k">MiniCPM5 15B-A2.5B 轻量级端侧 MoE（Q4_K 稠密主干 + imatrix Q3_K Compact 27 层专家 + DSpark Q4_0 投机草稿，约 7.1 GB，适配 8–16 GB 内存设备）。</string>
+    <string name="model_desc_minicpm5_q40">MiniCPM5 15B-A2.5B Q4_0 高精度端侧 MoE（Q4_K 稠密主干 + imatrix Q4_0 27 层专家 + DSpark Q4_0 投机草稿，约 8.9 GB，支持 12 GB+ 全驻留与 8 GB+ 弹性缓存）。</string>
+    <string name="model_desc_minicpm5_q4km_std">MiniCPM5 15B-A2.5B Q4_K_M 标准单文件 GGUF（约 9.1 GB，适配非骁龙 Vulkan GPU / CPU 文件映射推理）。</string>
+    <string name="model_desc_qwen4_q4k_retired">已停用（已由 Q4_0 替代）：已下载的本地权重可继续运行，或点击删除释放约 34.7 GB 空间。</string>
+    <string name="model_desc_qwen4_q2k">Qwen4 Q2_K 端侧 MoE 低内存高速档（Fast-LES-Q4_0 稠密主干 + imatrix Q2_K 40 层专家 + DFlash2 Q4_0 草稿，约 25.0 GB）。</string>
+    <string name="model_desc_qwen4_q2k_std">Qwen4 35B-A3B Q2_K 标准单文件 GGUF（约 23.8 GB，适配非骁龙 Vulkan GPU / CPU 文件映射推理）。</string>
     <string name="model_desc_qwen35_35b_q2k">Qwen3.5 35B-A3B 端侧 MoE 低内存档；主模型与专家为 Q2_K，一键下载主模型、视觉投影、DSpark 草稿和 41 层专家</string>
     <string name="model_desc_qwen35_35b_q2k_std">Qwen3.5 35B-A3B Q2_K 标准单文件 GGUF（约 13.2 GB，适配非骁龙 Vulkan GPU / CPU 文件映射推理）。</string>
     <string name="model_desc_qwen35_35b_q3km">Qwen3.5 35B-A3B 端侧 MoE 中档精度；主模型与专家为 Q3_K_M（imatrix 加权），体积比 Q2_K 大约 33%，一键下载主模型、视觉投影、DSpark 草稿和 41 层专家</string>
@@ -292,6 +372,42 @@
     <string name="eta_hours_minutes">%1$d小时%2$d分钟</string>
     <string name="eta_minutes_seconds">%1$d分%2$d秒</string>
     <string name="eta_seconds">%1$d秒</string>
+    <string name="runtime_logs_title">运行日志</string>
+    <string name="runtime_logs_description">查看模型加载、NPU 后端、KV 快照、内存调度与本地 API 的近期运行日志（自动脱敏密钥），便于排查与反馈问题。</string>
+    <string name="runtime_logs_view">查看运行日志</string>
+    <string name="runtime_logs_loading">正在读取运行日志…</string>
+    <string name="runtime_logs_refresh">刷新</string>
+    <string name="runtime_logs_copy">复制日志</string>
+    <string name="runtime_logs_copied">已复制运行日志</string>
+    <string name="runtime_logs_close">关闭</string>
+
+    <string name="benchmark_run">性能自测</string>
+    <string name="benchmark_title">端侧性能自测</string>
+    <string name="benchmark_model_not_loaded">请先加载一个文本/多模态模型后再运行性能自测</string>
+    <string name="benchmark_engine_busy">模型正在运行中，请等待当前任务完成后再测</string>
+    <string name="benchmark_status_preparing">正在准备干净的测试上下文…</string>
+    <string name="benchmark_status_prefilling">预热与 Prefill 计算中…</string>
+    <string name="benchmark_status_decoding">生成中 %1$d / %2$d（首字延迟 %3$d ms）…</string>
+    <string name="benchmark_failed">性能自测失败：%1$s</string>
+    <string name="benchmark_cancelled">性能自测已停止。</string>
+    <string name="benchmark_copy_report">复制报告</string>
+    <string name="benchmark_report_copied">已复制 Markdown 性能报告</string>
+    <string name="benchmark_rerun">重新测试</string>
+    <string name="benchmark_stop">停止</string>
+    <string name="benchmark_close">关闭</string>
+    <string name="benchmark_label_model">模型</string>
+    <string name="benchmark_label_backend">后端</string>
+    <string name="benchmark_label_device">设备</string>
+    <string name="benchmark_label_config">配置</string>
+    <string name="benchmark_label_prefill">Prefill 速度</string>
+    <string name="benchmark_label_ttft">首字延迟 (TTFT)</string>
+    <string name="benchmark_label_decode">Decode 速度</string>
+    <string name="benchmark_label_tokens">Token 统计</string>
+    <string name="benchmark_label_total_time">总耗时</string>
+    <string name="benchmark_label_peak_ram">峰值内存</string>
+    <string name="benchmark_label_thermal">温控状态</string>
+    <string name="benchmark_unavailable">无数据</string>
+
     <string name="debug_logs_title">调试日志</string>
     <string name="debug_logs_toggle">启用调试日志</string>
     <string name="debug_logs_description">仅 Debug 版本提供。开启后会持续保存应用日志和上次异常退出信息，重启后仍可查看；最多保留约 512 KB。默认关闭。</string>
@@ -326,6 +442,15 @@
     <string name="config_section_downloadable">可下载模型</string>
     <string name="config_section_settings">配置</string>
     <string name="config_section_parameters">生成参数</string>
+    <string name="config_section_models">模型</string>
+    <string name="config_section_generation">推理与上下文</string>
+    <string name="config_section_runtime">运行与连接</string>
+    <string name="config_section_advanced">高级与诊断</string>
+    <string name="config_section_advanced_summary">DMA 节流 · 日志 · 基准测试 · 诊断</string>
+    <string name="config_section_image_canvas">画布与采样</string>
+    <string name="config_section_image_prompt">提示词与集成</string>
+    <string name="drawer_brand_tagline">本地离线推理</string>
+    <string name="drawer_section_recent">最近会话</string>
     <string name="image_param_size">尺寸</string>
     <string name="image_param_size_value">%1$d × %2$d</string>
     <string name="image_param_steps">步数</string>
@@ -428,4 +553,102 @@
     <string name="download_notification_enable">开启通知</string>
     <string name="download_notification_skip">继续下载</string>
     <string name="model_paused_size">已暂停 · 已下载 %1$s</string>
+
+    <!-- Local document / PDF import Q&A -->
+    <string name="add_document">导入本地文档（TXT / Markdown / DOCX / PDF）</string>
+    <string name="doc_remove">移除已附加文档</string>
+    <string name="doc_extracting">正在解析文档…</string>
+    <string name="doc_default_question">请总结这份文档的核心内容</string>
+    <string name="doc_meta_summary">%1$s · %2$s · 约 %3$s tokens</string>
+    <string name="doc_meta_summary_pages">%1$s · %2$d 页 · %3$s · 约 %4$s tokens</string>
+    <string name="doc_meta_truncated">已截断至当前上下文窗口（%1$s / %2$s tokens）</string>
+    <string name="doc_context_recommend_toast">文档约 %1$s tokens，已截断至当前上下文窗口；建议在设置中将上下文调至 %2$s</string>
+    <string name="doc_truncated_toast">文档共 %1$d 字（约 %2$s tokens），已截断至当前上下文窗口（%3$d 字 / 约 %4$s tokens）</string>
+    <string name="doc_err_unsupported">暂不支持该文件格式，请选择 PDF、DOCX、TXT、Markdown 或常见代码文件</string>
+    <string name="doc_image_vision_unavailable_toast">当前模型暂不支持识图，请切换到视觉模型或更新下载视觉权重</string>
+    <string name="doc_err_too_large">文件过大（上限 20 MB），请拆分后再导入</string>
+    <string name="doc_err_encrypted">该文档已加密或受密码保护，无法直接解析</string>
+    <string name="doc_err_pdf_scanned">该 PDF 为扫描图片版或未包含可提取文字，建议使用视觉模型截图提问，或转为 TXT/DOCX 后导入</string>
+    <string name="doc_err_empty">未能从文档中提取到有效文字内容</string>
+    <string name="doc_err_corrupted">文档解析失败，文件可能已损坏或格式异常</string>
+    <string name="doc_wait_extracting">正在解析文档，请稍候</string>
+
+    <!-- Long-Document KV Snapshot Cache -->
+    <string name="kv_snapshot_title">长文档 KV 快照秒恢复</string>
+    <string name="kv_snapshot_toggle">启用长文档 KV 快照秒恢复</string>
+    <string name="kv_snapshot_description">自动将 4K+ 长文档与长对话的 KV 状态持久化至本地磁盘（LRU 上限 2.5 GB，最多 8 篇会话），切换会话或重开应用时可秒级恢复，跳过重复预填充。默认开启。</string>
+    <string name="kv_snapshot_usage">已占用 %1$s / %2$s（%3$d 篇会话）</string>
+    <string name="kv_snapshot_clear">清理 KV 快照</string>
+    <string name="kv_snapshot_clear_confirm_title">清理 KV 快照缓存</string>
+    <string name="kv_snapshot_clear_confirm_message">确定要清空全部 %1$d 篇已缓存的 KV 快照（共 %2$s）吗？清理后不影响聊天记录，下次打开长文档会重新预填充。</string>
+    <string name="kv_snapshot_cleared_toast">已清理全部 KV 快照缓存</string>
+    <string name="kv_snapshot_empty_toast">当前没有可清理的 KV 快照</string>
+    <string name="kv_snapshot_enabled_toast">已开启长文档 KV 快照秒恢复（立即生效）</string>
+    <string name="kv_snapshot_disabled_toast">已关闭长文档 KV 快照秒恢复（立即生效）</string>
+
+    <!-- Share-sheet (ACTION_SEND) import -->
+    <string name="share_text_imported_toast">已导入分享的文本内容</string>
+    <string name="share_text_truncated_toast">分享的文本过长，已自动截断至安全上限</string>
+    <string name="share_image_vision_unsupported_toast">当前模型不支持图片理解，请切换至多模态模型后再分享图片</string>
+    <string name="share_doc_image_mode_unsupported_toast">当前为生图模式，请切换回对话模型后再分享文档</string>
+    <string name="share_tts_mode_unsupported_toast">当前选中语音模型，请先切换为对话模型后再分享内容</string>
+    <string name="share_busy_toast">正在生成回复，请等待当前任务完成后再分享</string>
+    <string name="share_rejected_unsafe_uri_toast">为保障安全，仅支持从系统分享读取安全内容</string>
+    <string name="share_rejected_unsupported_toast">暂不支持分享此类型文件（支持 PDF / DOCX / 文本 / 图片）</string>
+    <string name="share_rejected_empty_toast">未检测到可导入的分享内容</string>
+    <string name="share_image_too_large_toast">图片过大（上限 20 MB），请压缩后再试</string>
+
+    <!-- Download storage preflight -->
+    <string name="storage_preflight_title">存储空间不足</string>
+    <string name="storage_preflight_message">下载「%1$s」还需约 %2$s（含 256 MB 安全预留），当前设备仅剩 %3$s（缺少约 %4$s）。请先清理存储空间或删除未使用的模型后再试。</string>
+    <string name="storage_preflight_ok">知道了</string>
+
+    <!-- Document 1-tap context fit -->
+    <string name="doc_expand_context_action">扩大上下文至 %1$s</string>
+    <string name="doc_expand_context_applied_toast">已将上下文调整至 %1$s，发送消息时自动生效</string>
+
+    <!-- Conversation Markdown export -->
+    <string name="export_chat_markdown">导出对话 (Markdown)</string>
+    <string name="export_chat_chooser_title">导出对话为 Markdown</string>
+    <string name="export_chat_empty_toast">当前对话为空，暂无可导出内容</string>
+    <string name="export_chat_copied_fallback_toast">已将 Markdown 对话复制到剪贴板</string>
+    <string name="export_chat_copied_too_large_toast">对话内容较长，已将 Markdown 复制到剪贴板</string>
+    <string name="export_chat_copy_failed_toast">导出失败，无法复制到剪贴板</string>
+    <string name="export_chat_default_title">MobiInfer 对话记录</string>
+    <string name="export_chat_label_model">模型</string>
+    <string name="export_chat_label_exported_at">导出时间</string>
+    <string name="export_chat_label_user">用户</string>
+    <string name="export_chat_label_assistant">助手</string>
+    <string name="export_chat_label_thinking">思考过程</string>
+    <string name="export_chat_label_document">文档附件</string>
+    <string name="export_chat_label_image">已附图片</string>
+    <string name="export_chat_label_video">已附视频</string>
+    <string name="export_chat_label_generated_image">生成图片</string>
+    <string name="export_chat_truncated_notice">…（对话过长，导出内容已截断至安全上限）</string>
+
+    <!-- Diagnostic report export & multi-share -->
+    <string name="diagnostics_export">导出诊断报告</string>
+    <string name="diagnostics_export_subject">MobiInfer 诊断报告</string>
+    <string name="diagnostics_export_chooser_title">分享诊断报告</string>
+    <string name="diagnostics_copied_fallback_toast">已将脱敏诊断报告复制到剪贴板</string>
+    <string name="diagnostics_export_failed_toast">导出诊断报告失败</string>
+    <string name="share_multiple_partial_toast">已导入第 1 个附件，其余 %1$d 个已忽略</string>
+
+    <!-- Download resiliency & incomplete cache cleanup -->
+    <string name="download_failed_out_of_space">设备存储空间不足，请清理空间后重试</string>
+    <string name="clean_incomplete_downloads">清理未完成下载缓存</string>
+    <string name="clean_incomplete_downloads_busy">模型正在下载中，请暂停或等待完成后再清理</string>
+    <string name="clean_incomplete_downloads_empty">当前没有未完成的下载临时文件</string>
+    <string name="clean_incomplete_downloads_confirm_title">清理未完成下载缓存</string>
+    <string name="clean_incomplete_downloads_confirm_message">检测到 %1$d 个未完成的下载临时文件（共 %2$s）。清理不会影响已完整安装的模型，确定清理吗？</string>
+    <string name="clean_incomplete_downloads_done">已清理 %1$d 个临时文件，释放 %2$s</string>
+
+    <!-- Orphaned / legacy model storage cleanup -->
+    <string name="orphaned_models_title">发现旧版残留模型文件（%1$s）</string>
+    <string name="orphaned_models_subtitle">检测到 %1$d 个已停用或未收录的模型目录（%2$s），可安全清理以释放存储空间。</string>
+    <string name="orphaned_models_clean_action">清理释放空间</string>
+    <string name="orphaned_models_confirm_title">清理旧版残留模型文件</string>
+    <string name="orphaned_models_confirm_message">将永久删除以下 %1$d 个旧版/未收录目录（共约 %2$s）：\n%3$s\n\n当前目录中已安装的模型不受影响，确认清理吗？</string>
+    <string name="orphaned_models_clean_done">已清理 %1$d 个残留目录，释放 %2$s</string>
+    <string name="orphaned_models_clean_empty">未发现旧版残留模型目录</string>
 </resources>

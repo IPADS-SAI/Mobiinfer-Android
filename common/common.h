@@ -3,6 +3,7 @@
 #pragma once
 
 #include "llama-cpp.h"
+#include "common-runtime-config.h"
 
 #include "ggml-opt.h"
 #include "ggml.h"
@@ -530,7 +531,7 @@ struct common_params_speculative {
         // parsed strictly and may only increase the depth (a shorter ring would make the
         // all-rejected rollback fail at runtime instead of here).
         constexpr uint32_t A4_RS_SEQ_MAX = 64;
-        const char * n_rs_override = std::getenv("LLAMA_A4_RS_SEQ");
+        const char * n_rs_override = common_runtime_config::raw_env("LLAMA_A4_RS_SEQ");
         if (n_rs_override != nullptr && *n_rs_override != '\0') {
             for (const char * p = n_rs_override; *p != '\0'; ++p) {
                 if (*p < '0' || *p > '9') {
@@ -688,6 +689,8 @@ struct common_params {
 
     std::string moe_experts;
     int32_t moe_slot_bank = 0;
+    std::string residual_proj_path;
+    float residual_proj_scale = 1.0f;
     // 0 = hparams. Prefill/decode can differ; experts stays at training K.
     int32_t moe_k_prefill = 0;
     int32_t moe_k_decode  = 0;
@@ -1274,6 +1277,7 @@ struct common_prompt_checkpoint {
 
     std::vector<uint8_t> data_tgt;
     std::vector<uint8_t> data_dft;
+    bool has_dft = false;
 
     size_t size() const;
 

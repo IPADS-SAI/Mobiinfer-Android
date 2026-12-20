@@ -19,16 +19,29 @@
 #endif
 
 static inline HVX_Vector hvx_vec_rsqrt_f32(HVX_Vector in_vec) {
-    //Algorithm :
-    //  x2 = input*0.5
-    //  y  = * (long *) &input
-    //  y  = 0x5f3759df - (y>>1)
-    //  y  = y*(threehalfs - x2*y*y)
+    // Algorithm:
+    //   x2 = input * 0.5
+    //   y  = *(long *) &input
+    //   y  = 0x5f3759df - (y >> 1)
+    //   y  = y * (1.5 - x2 * y * y)  (3 Newton-Raphson iterations -> full FP32 precision)
 
     HVX_Vector rsqrtconst = Q6_V_vsplat_R(RSQRT_CONST);
     HVX_Vector onehalf    = Q6_V_vsplat_R(RSQRT_ONE_HALF);
     HVX_Vector threehalfs = Q6_V_vsplat_R(RSQRT_THREE_HALVES);
 
+#if __HVX_ARCH__ >= 79
+    HVX_Vector x2 = Q6_Vsf_vmpy_VsfVsf(in_vec, onehalf);
+    HVX_Vector y  = Q6_Vw_vsub_VwVw(rsqrtconst, Q6_Vw_vasr_VwR(in_vec, 1));
+
+    #pragma unroll
+    for (int it = 0; it < 3; it++) {
+        HVX_Vector y2 = Q6_Vsf_vmpy_VsfVsf(y, y);
+        HVX_Vector t  = Q6_Vsf_vsub_VsfVsf(threehalfs, Q6_Vsf_vmpy_VsfVsf(x2, y2));
+        y             = Q6_Vsf_vmpy_VsfVsf(y, t);
+    }
+
+    return y;
+#else
     HVX_Vector x2, y, ypower2, temp;
 
     x2 = Q6_Vqf32_vmpy_VsfVsf(in_vec, onehalf);
@@ -61,6 +74,7 @@ static inline HVX_Vector hvx_vec_rsqrt_f32(HVX_Vector in_vec) {
     temp    = Q6_Vqf32_vmpy_Vqf32Vqf32(y, temp);
 
     return Q6_Vsf_equals_Vqf32(temp);
+#endif
 }
 
 // Compute sqrt(x) as x*inv_sqrt(x)

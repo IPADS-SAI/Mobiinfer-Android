@@ -176,6 +176,21 @@ static inline HVX_Vector hvx_vec_reduce_max_f32(HVX_Vector in) {
     return _max;
 }
 
+static inline HVX_Vector hvx_vec_reduce_max_f32x4(HVX_Vector_x4 in) {
+    HVX_VectorPair max_p01 = Q6_W_vshuff_VVR(in.v[1], in.v[0], 4);
+    HVX_VectorPair max_p23 = Q6_W_vshuff_VVR(in.v[3], in.v[2], 4);
+    HVX_Vector     max_sf01 = Q6_Vsf_vmax_VsfVsf(Q6_V_lo_W(max_p01), Q6_V_hi_W(max_p01));
+    HVX_Vector     max_sf23 = Q6_Vsf_vmax_VsfVsf(Q6_V_lo_W(max_p23), Q6_V_hi_W(max_p23));
+
+    HVX_VectorPair max_p0123 = Q6_W_vshuff_VVR(max_sf23, max_sf01, 8);
+    HVX_Vector     max_sf    = Q6_Vsf_vmax_VsfVsf(Q6_V_lo_W(max_p0123), Q6_V_hi_W(max_p0123));
+
+    max_sf = Q6_Vsf_vmax_VsfVsf(max_sf, Q6_V_vror_VR(max_sf, VLEN / 2));
+    max_sf = Q6_Vsf_vmax_VsfVsf(max_sf, Q6_V_vror_VR(max_sf, VLEN / 4));
+    max_sf = Q6_Vsf_vmax_VsfVsf(max_sf, Q6_V_vror_VR(max_sf, VLEN / 8));
+    return max_sf;
+}
+
 static inline HVX_Vector hvx_vec_reduce_max2_f32(HVX_Vector in, HVX_Vector _max) {
     unsigned total = 128;  // total vec nbytes
     unsigned width = 4;    // fp32 nbytes

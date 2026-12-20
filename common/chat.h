@@ -196,6 +196,7 @@ struct common_chat_templates_inputs {
     // Parameters below only supported when use_jinja is true
     std::vector<common_chat_tool>         tools;
     common_chat_tool_choice               tool_choice         = COMMON_CHAT_TOOL_CHOICE_AUTO;
+    std::string                           tool_choice_name;   // optional specific function name for {"type":"function","function":{"name":...}}
     bool                                  parallel_tool_calls = false;
     common_reasoning_format               reasoning_format    = COMMON_REASONING_FORMAT_NONE; // TODO: refactor this to "bool enable_thinking"
     bool                                  enable_thinking     = true;
@@ -213,6 +214,7 @@ struct common_chat_params {
     bool                                grammar_lazy         = false;
     std::string                         generation_prompt;
     bool                                supports_thinking    = false;
+    bool                                thinking_stripped_in_history = false;
     std::string                         thinking_start_tag;  // e.g., "<think>"
     std::string                         thinking_end_tag;    // e.g., "</think>"
     std::vector<common_grammar_trigger> grammar_triggers;

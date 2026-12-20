@@ -73,6 +73,8 @@ endif()
 set(TARGET_NAME ggml-hexagon)
 ggml_add_backend_library(${TARGET_NAME}
     ggml-hexagon.cpp
+    ggml-hexagon-config.cpp
+    ggml-hexagon-config.h
     ggml-hexagon-graph-cache.h
     htp-bw-controller.h
     ggml-hexagon-elastic.h
@@ -92,6 +94,12 @@ ggml_add_backend_library(${TARGET_NAME}
 
 target_link_libraries(${TARGET_NAME} PRIVATE htp_iface)
 target_include_directories(${TARGET_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/htp ${CMAKE_CURRENT_BINARY_DIR})
+
+option(GGML_HEXAGON_ENABLE_TEST_PROCS
+    "ggml-hexagon: expose test-only backend procs (raw fastrpc_mmap/slab/fixedva probes)" OFF)
+if (LLAMA_BUILD_TESTS OR GGML_HEXAGON_ENABLE_TEST_PROCS)
+    target_compile_definitions(${TARGET_NAME} PRIVATE GGML_HEXAGON_ENABLE_TEST_PROCS=1)
+endif()
 
 # Build HTP skels
 set(HTP_SKELS)

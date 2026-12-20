@@ -30,7 +30,10 @@
 #include <cstring>
 #include <iterator>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
+#include <system_error>
+#include <thread>
 #include <unistd.h>
 
 #if defined(__aarch64__)
@@ -65,21 +68,23 @@ llama_context::llama_context(
     //     may need to be backend-dependent
     LLAMA_LOG_INFO("%s: constructing llama_context\n", __func__);
 
+    runtime_cfg = llama_context_runtime_config::from_env();
+    if (const std::string overrides = runtime_cfg.format_overrides(); !overrides.empty()) {
+        LLAMA_LOG_INFO("[ctx-cfg] %s\n", overrides.c_str());
+    }
+
     t_start_us = model.t_start_us;
     t_load_us  = model.t_load_us;
 
     const auto & hparams = model.hparams;
 
-    if (!moe_slots) {
-        const char * paging = std::getenv("LLAMA_MOE_CHUNK_PAGING");
-        if (paging && *paging && std::strcmp(paging, "0") != 0) {
-            LLAMA_LOG_WARN("%s: LLAMA_MOE_CHUNK_PAGING=%s ignored: model has no MoE slot runtime (%s)\n",
-                    __func__, paging,
-                    hparams.n_expert == 0
-                        ? "dense model (n_expert == 0)"
-                        : "MoE experts runtime not enabled; paging requires the qwen35moe/qwen4exp "
-                          "decode layout with a dynamic per-layer window");
-        }
+    if (!moe_slots && runtime_cfg.moe_chunk_paging_requested) {
+        LLAMA_LOG_WARN("%s: LLAMA_MOE_CHUNK_PAGING=%s ignored: model has no MoE slot runtime (%s)\n",
+                __func__, runtime_cfg.moe_chunk_paging_raw.c_str(),
+                hparams.n_expert == 0
+                    ? "dense model (n_expert == 0)"
+                    : "MoE experts runtime not enabled; paging requires the qwen35moe/qwen4exp "
+                      "decode layout with a dynamic per-layer window");
     }
 
     cparams.n_seq_max = std::max(1u, params.n_seq_max);
@@ -96,11 +101,11 @@ llama_context::llama_context(
     // unset, empty, zero or negative value keeps the normal FULL-checkpoint
     // path.  LLAMA_QWEN4_RS=3 selects the bounded per-token ring.
     if (model.arch == LLM_ARCH_QWEN4EXP && params.ctx_type != LLAMA_CONTEXT_TYPE_MTP) {
-        const char * q4_rs = getenv("LLAMA_QWEN4_RS");
-        const int    n     = q4_rs != nullptr ? atoi(q4_rs) : 0;
-        cparams.n_rs_seq   = n > 0 ? (uint32_t) n : 0;
+        cparams.n_rs_seq = runtime_cfg.qwen4_rs;
         LLAMA_LOG_INFO("%s: Qwen4 RS switch: LLAMA_QWEN4_RS=%s -> n_rs_seq=%u\n",
-                       __func__, q4_rs != nullptr ? q4_rs : "(unset)", cparams.n_rs_seq);
+                       __func__,
+                       runtime_cfg.qwen4_rs_set ? runtime_cfg.qwen4_rs_raw.c_str() : "(unset)",
+                       cparams.n_rs_seq);
     }
 
     if (cparams.n_rs_seq > 0 && !llm_arch_supports_rs_rollback(model.arch)) {
@@ -153,7 +158,9 @@ llama_context::llama_context(
     if (!cparams.cb_eval && hparams.dflash_selector_rank && std::any_of(model.devices.begin(), model.devices.end(), [](const auto & dev) {
             return strncmp(ggml_backend_dev_name(dev.dev), "HTP", 3) == 0;
         })) {
-        const char * scope = getenv("LLAMA_Q4_DFLASH_SYNC_SCOPE");
+        const char * scope = runtime_cfg.q4_dflash_sync_scope.empty()
+            ? nullptr
+            : runtime_cfg.q4_dflash_sync_scope.c_str();
         const bool whole_graph = scope && (strcmp(scope, "7") == 0 || strcmp(scope, "none") == 0 || strcmp(scope, "off") == 0);
         const bool body_batched = scope && scope[0] >= '1' && scope[0] <= '6' && scope[1] == '\0';
         if (whole_graph) {
@@ -335,19 +342,11 @@ llama_context::llama_context(
     cparams.pipeline_parallel = false;
 
     {
-        const char * LLAMA_GRAPH_REUSE_DISABLE = getenv("LLAMA_GRAPH_REUSE_DISABLE");
-        graph_reuse_disable = LLAMA_GRAPH_REUSE_DISABLE ? (atoi(LLAMA_GRAPH_REUSE_DISABLE) != 0) : graph_reuse_disable;
+        graph_reuse_disable = runtime_cfg.graph_reuse_disable;
+        graph_cache_cap     = runtime_cfg.graph_cache_cap;
 
         if (graph_reuse_disable) {
             LLAMA_LOG_WARN("%s: graph reuse disabled\n", __func__);
-        }
-
-        const char * LLAMA_GRAPH_CACHE_SIZE = getenv("LLAMA_GRAPH_CACHE_SIZE");
-        if (LLAMA_GRAPH_CACHE_SIZE && *LLAMA_GRAPH_CACHE_SIZE) {
-            graph_cache_cap = std::clamp(atoi(LLAMA_GRAPH_CACHE_SIZE), 1, 16);
-        }
-        if (graph_reuse_disable) {
-            graph_cache_cap = 1;
         }
     }
 
@@ -469,6 +468,7 @@ llama_context::llama_context(
                     ggml_backend_sched_synchronize(sched.get());
                 }
             });
+            maybe_auto_enable_kv_streaming();
         }
     }
 
@@ -553,9 +553,16 @@ llama_context::llama_context(
             sampling.token_ids_full_vocab[i] = i;
         }
     }
+
+    // Overlap Cold Chunk 0 ION delta-bank allocation + FastRPC mapping with post-load
+    // startup / tokenization (safe after sched_reserve(); released on Decode Step 1).
+    if (moe_slots) {
+        moe_slots->prealloc_pf_delta_pool_async();
+    }
 }
 
 llama_context::~llama_context() {
+    reset_gdn_commit_cache();
     if (!kv_pressure.idle_file_path.empty()) {
         std::remove(kv_pressure.idle_file_path.c_str());
         kv_pressure.idle_file_path.clear();
@@ -597,11 +604,7 @@ uint32_t llama_context::elastic_compute_cap() const {
     if (model.arch == LLM_ARCH_DFLASH || cparams.n_ubatch <= 16) {
         return 0;
     }
-    const char * env = std::getenv("LLAMA_ELASTIC_COMPUTE_UBATCH");
-    if (!env || !*env) {
-        return 0;
-    }
-    const int val = std::atoi(env);
+    const int32_t val = runtime_cfg.elastic_compute_ubatch;
     if (val <= 0 || (uint32_t) val >= cparams.n_ubatch) {
         return 0;
     }
@@ -610,31 +613,67 @@ uint32_t llama_context::elastic_compute_cap() const {
 
 uint32_t llama_context::effective_ubatch_for_n_kv(uint32_t n_kv) const {
     const uint32_t base = cparams.n_ubatch;
-    if (!cparams.causal_attn || model.arch == LLM_ARCH_DFLASH || base <= 64u || n_kv <= 16384u) {
+    if (!cparams.causal_attn || model.arch == LLM_ARCH_DFLASH || base <= 32u || n_kv <= 16384u) {
         return base;
     }
-    const char * env = std::getenv("LLAMA_LONG_CTX_UBATCH_CAP");
-    if (env && *env && std::strcmp(env, "0") == 0) {
+    if (!runtime_cfg.long_ctx_ubatch_cap) {
         return base;
     }
     const bool has_qsa = (model.arch == LLM_ARCH_QWEN4EXP) || (model.hparams.indexer_head_size > 0);
+    // Single-sequence causal Qwen4 uses delta-scattered sliced QSA + sliced FlashAttention inside
+    // qwen4exp.cpp (eliminating monolithic [n_kv, ubatch] masks/biases and keeping dynamic compute
+    // scratch <= 320 MiB even at 1M context). Keep global n_ubatch wide so the 30 GDN + 40 MoE
+    // layers avoid 2x-8x redundant UFS expert sweeps while capping per-layer graph slices <= 8:
+    //   <=128K: u1024 | 256K: u512 | 512K: u256 | 1M: u128 | >1M: u64.
+    const bool qwen4_sliced_qsa = (model.arch == LLM_ARCH_QWEN4EXP) &&
+                                  (cparams.n_seq_max <= 1u) &&
+                                  !model.hparams.use_alibi &&
+                                  (model.hparams.swa_type == LLAMA_SWA_TYPE_NONE);
     uint32_t cap = base;
-    if (has_qsa) {
-        // Bound Qwen4 QSA [n_kv, ubatch] F32 intermediate tensors to <= 64 MiB each
-        // (n_kv * ubatch <= 16M pairs), keeping total compute buffer safely below
-        // Hexagon's 512 MiB opt_mbuf_dyn ceiling across 32K / 64K / 128K+.
-        if (n_kv > 131072u) {
+    if (qwen4_sliced_qsa) {
+        if (n_kv > 1048576u) {
             cap = 64u;
-        } else if (n_kv > 65536u) {
+        } else if (n_kv > 524288u) {
             cap = 128u;
-        } else if (n_kv > 32768u) {
+        } else if (n_kv > 262144u) {
             cap = 256u;
-        } else {
+        } else if (n_kv > 131072u) {
             cap = 512u;
+        } else {
+            cap = 1024u;
+        }
+    } else if (has_qsa) {
+        // Multi-seq Qwen4 or other QSA/DSA models without delta-scattered mask slicing:
+        // keep monolithic [n_kv, ubatch] <= 32M pairs (<= 64 MiB F16 mask) safely below
+        // Hexagon's 512 MiB opt_mbuf_dyn ceiling all the way through 1M context.
+        if (n_kv > 1048576u) {
+            cap = 16u;
+        } else if (n_kv > 524288u) {
+            cap = 32u;
+        } else if (n_kv > 262144u) {
+            cap = 64u;
+        } else if (n_kv > 131072u) {
+            cap = 128u;
+        } else if (n_kv > 65536u) {
+            cap = 256u;
+        } else if (n_kv > 32768u) {
+            cap = 512u;
+        } else {
+            cap = 1024u;
         }
     } else if (n_kv > 65536u) {
-        // Non-QSA models at >64K: keep F16 KQ mask <= 64 MiB.
-        cap = 256u;
+        // Non-QSA models at >64K: keep F16 KQ mask <= 64 MiB (<= 32M pairs) through 1M.
+        if (n_kv > 1048576u) {
+            cap = 16u;
+        } else if (n_kv > 524288u) {
+            cap = 32u;
+        } else if (n_kv > 262144u) {
+            cap = 64u;
+        } else if (n_kv > 131072u) {
+            cap = 128u;
+        } else {
+            cap = 256u;
+        }
     }
     const uint32_t floor_u = std::max<uint32_t>(1u, cparams.n_seq_max);
     return std::min(base, std::max(floor_u, cap));
@@ -695,11 +734,13 @@ uint32_t llama_context::estimate_upcoming_n_kv(const llama_batch & batch_inp, ui
     return std::min(kv_cap, padded);
 }
 
-size_t llama_context::shrink_elastic_compute(const char * reason, bool restore_chunks) {
+size_t llama_context::shrink_elastic_compute(const char * reason, bool restore_chunks, bool already_synced) {
     if (!elastic_compute_grown && elastic_compute_lent_bytes == 0) {
         return 0;
     }
-    synchronize();
+    if (!already_synced) {
+        sync_backends_no_perf();
+    }
     size_t compute_before = 0;
     if (sched) {
         for (ggml_backend_t backend : backend_ptrs) {
@@ -749,7 +790,7 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
 
-    synchronize();
+    sync_backends_no_perf();
 
     const int64_t t_start_us = ggml_time_us();
 
@@ -774,7 +815,7 @@ void llama_context::sched_reserve() {
         if (memory->is_evicted() && !memory->ensure_buffers()) {
             throw std::runtime_error("failed to reallocate evicted memory buffers during sched_reserve");
         }
-        mem_buf_gen_prev = memory->buffer_generation();
+        last_layout_epoch = current_layout_epoch();
         LLAMA_LOG_DEBUG("%s: reserving full memory module\n", __func__);
         mctx = memory->init_full();
         if (!mctx) {
@@ -1020,13 +1061,27 @@ void llama_context::sched_reserve() {
             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
 }
 
-void llama_context::synchronize() {
+bool llama_context::sync_backends_no_perf() {
+    if (gdn_commit_sched) {
+        ggml_backend_sched_synchronize(gdn_commit_sched.get());
+    }
     if (!sched) {
-        return;
+        return false;
     }
 
     ggml_backend_sched_synchronize(sched.get());
     dspark_sl.async_pending = false;
+    if (moe_slots) {
+        settle_moe_steps(true);
+    }
+
+    return true;
+}
+
+void llama_context::synchronize() {
+    if (!sync_backends_no_perf()) {
+        return;
+    }
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -1847,8 +1902,8 @@ void llama_context::park_moe_expert_memory() {
     if (!moe_slots) {
         return;
     }
-    shrink_elastic_compute("park_moe_expert_memory", /*restore_chunks=*/false);
     synchronize();
+    shrink_elastic_compute("park_moe_expert_memory", /*restore_chunks=*/false, /*already_synced=*/true);
     moe_slots->park_expert_memory();
 }
 
@@ -2073,15 +2128,26 @@ struct fw_probe_guard {
 };
 } // namespace
 
+llama_graph_layout_epoch llama_context::current_layout_epoch() const {
+    const llama_kv_cache * stream_kv = get_attn_kv_cache();
+    return llama_graph_layout_epoch {
+        /* .alloc_gen              = */ sched     ? ggml_backend_sched_get_alloc_gen(sched.get()) : 0,
+        /* .mem_storage_gen        = */ memory    ? memory->buffer_generation()                   : 0,
+        /* .moe_window_gen         = */ moe_slots ? moe_slots->window_generation()                : 0,
+        /* .kv_flash_active        = */ stream_kv && stream_kv->is_flash_streaming(),
+        /* .elastic_compute_active = */ elastic_compute_grown,
+    };
+}
+
 void llama_context::graph_cache_init(size_t max_nodes) {
     graph_cache_clear();
     graph_cache_max_nodes = max_nodes;
     graph_cache.resize(1);
     graph_cache[0].res.reset(new llm_graph_result(max_nodes));
-    graph_cache[0].sched_slot = nullptr;
-    graph_cache[0].alloc_gen  = 0;
-    graph_cache[0].last_used  = 0;
-    graph_cache[0].valid      = false;
+    graph_cache[0].sched_slot   = nullptr;
+    graph_cache[0].layout_epoch = {};
+    graph_cache[0].last_used    = 0;
+    graph_cache[0].valid        = false;
     active_graph_slot = 0;
 }
 
@@ -2092,6 +2158,9 @@ void llama_context::graph_cache_activate(int idx) {
     }
     if (sched) {
         ggml_backend_sched_synchronize(sched.get());
+        if (moe_slots) {
+            settle_moe_steps(true);
+        }
         ggml_backend_sched_graph_slot_t slot = graph_cache[idx].sched_slot;
         GGML_ASSERT(slot != nullptr);
         ggml_backend_sched_slot_swap(sched.get(), slot);
@@ -2101,15 +2170,216 @@ void llama_context::graph_cache_activate(int idx) {
     active_graph_slot = idx;
 }
 
+llama_memory_recurrent * llama_context::get_memory_recurrent() const {
+    if (!memory) {
+        return nullptr;
+    }
+    if (auto * hyb = dynamic_cast<llama_memory_hybrid *>(memory.get())) {
+        return hyb->get_mem_recr();
+    }
+    return dynamic_cast<llama_memory_recurrent *>(memory.get());
+}
+
+bool llama_context::is_deferred_gdn_commit() const {
+    auto * mem_recr = get_memory_recurrent();
+    return mem_recr != nullptr && mem_recr->is_deferred_gdn_commit();
+}
+
+void llama_context::reset_gdn_commit_cache() {
+    if (gdn_commit_sched) {
+        ggml_backend_sched_synchronize(gdn_commit_sched.get());
+    }
+    gdn_commit_graphs.clear();
+    gdn_commit_sched.reset();
+    gdn_commit_buf_gen = 0;
+    gdn_commit_last_n  = 0;
+}
+
+bool llama_context::flush_pending_gdn_commit(bool sync_after) {
+    GGML_UNUSED(sync_after);
+    auto * mem_recr = get_memory_recurrent();
+    if (!mem_recr || !mem_recr->has_pending_gdn_commit()) {
+        return true;
+    }
+
+    if (sched) {
+        ggml_backend_sched_synchronize(sched.get());
+    }
+
+    const uint32_t n_commit = mem_recr->get_pending_gdn_commit_tokens();
+    const uint32_t max_commit = mem_recr->n_rs_seq + 1u;
+    if (n_commit == 0 || n_commit > max_commit) {
+        LLAMA_LOG_ERROR("%s: invalid pending GDN commit token count %u (max=%u)\n",
+                __func__, n_commit, max_commit);
+        mem_recr->clear_pending_gdn_commit();
+        return false;
+    }
+
+    const auto & hparams = model.hparams;
+    const int64_t head_k_dim  = hparams.ssm_d_state;
+    const int64_t head_v_dim  = hparams.ssm_d_state;
+    const int64_t num_k_heads = hparams.ssm_n_group;
+    const int64_t num_v_heads = hparams.ssm_dt_rank;
+    const int64_t D           = head_v_dim * head_v_dim * num_v_heads;
+
+    // Rebuild the lightweight commit graph cleanly whenever n_commit changes so
+    // ggml_backend_sched_reset + alloc_graph never sees stale compute node->buffer pointers.
+    auto build_commit_entry = [&](uint32_t n_tok) -> std::unique_ptr<gdn_commit_graph_entry> {
+        size_t n_recr_layers = 0;
+        for (const auto * s : mem_recr->s_l) {
+            if (s != nullptr) {
+                ++n_recr_layers;
+            }
+        }
+        if (n_recr_layers == 0) {
+            return nullptr;
+        }
+
+        const size_t max_nodes = std::max<size_t>(512, n_recr_layers * 16 + 64);
+        auto entry = std::make_unique<gdn_commit_graph_entry>();
+        entry->meta.resize(ggml_tensor_overhead() * (n_recr_layers * 20 + 32) + ggml_graph_overhead_custom(max_nodes, false));
+
+        ggml_init_params init_params = {
+            /*.mem_size   =*/ entry->meta.size(),
+            /*.mem_buffer =*/ entry->meta.data(),
+            /*.no_alloc   =*/ true,
+        };
+        entry->ctx.reset(ggml_init(init_params));
+        if (!entry->ctx) {
+            return nullptr;
+        }
+
+        ggml_context * ctx0 = entry->ctx.get();
+        entry->gf = ggml_new_graph_custom(ctx0, max_nodes, false);
+
+        const size_t attn_bytes = (size_t) head_v_dim * (size_t) num_v_heads * (size_t) n_tok * sizeof(float);
+        const bool need_repeat = (num_k_heads != num_v_heads) && (!cparams.fused_gdn_ar || !cparams.fused_gdn_ch);
+
+        for (size_t il = 0; il < mem_recr->s_l.size(); ++il) {
+            ggml_tensor * sl = mem_recr->s_l[il];
+            if (sl == nullptr) {
+                continue;
+            }
+            ggml_tensor * tk = mem_recr->s_tape_k_l[il];
+            ggml_tensor * tv = mem_recr->s_tape_v_l[il];
+            ggml_tensor * tg = mem_recr->s_tape_g_l[il];
+            ggml_tensor * tb = mem_recr->s_tape_b_l[il];
+            if (!tk || !tv || !tg || !tb) {
+                return nullptr;
+            }
+
+            ggml_tensor * k_raw = ggml_view_4d(ctx0, tk, head_k_dim, num_k_heads, n_tok, 1,
+                    tk->nb[1], tk->nb[2], tk->nb[3], 0);
+            // Emit distinct Q/K L2_NORM nodes (both from k_raw) so HTP fuse_l2_gdn fuses
+            // identically to verify (Q only affects discarded attn_out; state S depends only on K,V,G,B).
+            ggml_tensor * q_norm = ggml_l2_norm(ctx0, k_raw, hparams.f_norm_rms_eps);
+            ggml_tensor * k_norm = ggml_l2_norm(ctx0, k_raw, hparams.f_norm_rms_eps);
+            if (need_repeat) {
+                q_norm = ggml_repeat_4d(ctx0, q_norm, head_k_dim, num_v_heads, n_tok, 1);
+                k_norm = ggml_repeat_4d(ctx0, k_norm, head_k_dim, num_v_heads, n_tok, 1);
+            }
+
+            ggml_tensor * v_sl = ggml_view_4d(ctx0, tv, head_v_dim, num_v_heads, n_tok, 1,
+                    tv->nb[1], tv->nb[2], tv->nb[3], 0);
+            ggml_tensor * g_sl = ggml_view_4d(ctx0, tg, 1, num_v_heads, n_tok, 1,
+                    tg->nb[1], tg->nb[2], tg->nb[3], 0);
+            ggml_tensor * b_sl = ggml_view_4d(ctx0, tb, 1, num_v_heads, n_tok, 1,
+                    tb->nb[1], tb->nb[2], tb->nb[3], 0);
+
+            ggml_tensor * s_in = ggml_reshape_4d(ctx0, sl, head_v_dim, head_v_dim, num_v_heads, 1);
+            ggml_tensor * gdn_out = ggml_gated_delta_net(ctx0, q_norm, k_norm, v_sl, g_sl, b_sl, s_in, /*K=*/1);
+
+            ggml_tensor * new_s = ggml_view_2d(ctx0, gdn_out, D, 1,
+                    ggml_row_size(gdn_out->type, D), attn_bytes);
+            ggml_tensor * dst_s = ggml_view_2d(ctx0, sl, D, 1, sl->nb[1], 0);
+            ggml_build_forward_expand(entry->gf, ggml_cpy(ctx0, new_s, dst_s));
+        }
+
+        return entry;
+    };
+
+    const uint64_t cur_buf_gen = mem_recr->buffer_generation();
+    if (!gdn_commit_sched || gdn_commit_buf_gen != cur_buf_gen) {
+        reset_gdn_commit_cache();
+        gdn_commit_sched.reset(ggml_backend_sched_new(
+                backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
+                1024, /*parallel=*/ false, /*op_offload=*/ false));
+        if (!gdn_commit_sched) {
+            LLAMA_LOG_ERROR("%s: failed to create gdn_commit_sched\n", __func__);
+            return false;
+        }
+        gdn_commit_buf_gen = cur_buf_gen;
+        auto max_entry = build_commit_entry(max_commit);
+        if (!max_entry || !ggml_backend_sched_reserve(gdn_commit_sched.get(), max_entry->gf)) {
+            LLAMA_LOG_ERROR("%s: failed to reserve gdn_commit_sched (max_commit=%u)\n", __func__, max_commit);
+            reset_gdn_commit_cache();
+            return false;
+        }
+    }
+
+    if (gdn_commit_last_n != n_commit || gdn_commit_graphs.find(n_commit) == gdn_commit_graphs.end()) {
+        auto built = build_commit_entry(n_commit);
+        if (!built) {
+            LLAMA_LOG_ERROR("%s: failed to build GDN commit graph (n_commit=%u)\n", __func__, n_commit);
+            return false;
+        }
+        ggml_backend_sched_reset(gdn_commit_sched.get());
+        if (!ggml_backend_sched_alloc_graph(gdn_commit_sched.get(), built->gf)) {
+            LLAMA_LOG_ERROR("%s: failed to allocate GDN commit graph (n_commit=%u)\n", __func__, n_commit);
+            gdn_commit_last_n = 0;
+            return false;
+        }
+        gdn_commit_graphs.clear();
+        gdn_commit_graphs.emplace(n_commit, std::move(*built));
+        gdn_commit_last_n = n_commit;
+    }
+    auto * entry = &gdn_commit_graphs.at(n_commit);
+
+    const int n_threads = n_commit > 1 ? cparams.n_threads_batch : cparams.n_threads;
+    ggml_threadpool_t tp = n_commit > 1 ? threadpool_batch : threadpool;
+    if (backend_cpu != nullptr) {
+        auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu));
+        auto * set_threadpool_fn = (decltype(ggml_backend_cpu_set_threadpool) *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_set_threadpool");
+        if (set_threadpool_fn) {
+            set_threadpool_fn(backend_cpu, tp);
+        }
+    }
+    for (const auto & set_n_threads_fn : set_n_threads_fns) {
+        set_n_threads_fn.second(set_n_threads_fn.first, n_threads);
+    }
+
+    const ggml_status status = ggml_backend_sched_graph_compute_async(gdn_commit_sched.get(), entry->gf);
+    ggml_backend_sched_synchronize(gdn_commit_sched.get());
+    if (status != GGML_STATUS_SUCCESS) {
+        LLAMA_LOG_ERROR("%s: GDN commit graph failed with status %d (n_commit=%u)\n", __func__, status, n_commit);
+        return false;
+    }
+
+    mem_recr->clear_pending_gdn_commit();
+    return true;
+}
+
 void llama_context::graph_cache_invalidate() {
+    reset_gdn_commit_cache();
     if (graph_cache.empty()) {
         return;
     }
     if (active_graph_slot != 0) {
         graph_cache_activate(0);
     }
+    bool need_rproj_sync = false;
+    for (const auto & entry : graph_cache) {
+        if (entry.res && entry.res->has_residual_proj()) {
+            need_rproj_sync = true;
+            break;
+        }
+    }
+    if (need_rproj_sync && sched) {
+        ggml_backend_sched_synchronize(sched.get());
+    }
     for (auto & entry : graph_cache) {
-        entry.valid = false;
+        entry.valid        = false;
+        entry.layout_epoch = {};
         if (entry.res) {
             entry.res->reset();
         }
@@ -2117,9 +2387,20 @@ void llama_context::graph_cache_invalidate() {
 }
 
 void llama_context::graph_cache_clear() {
+    reset_gdn_commit_cache();
     if (!graph_cache.empty()) {
         if (active_graph_slot != 0 && sched) {
             graph_cache_activate(0);
+        }
+        bool need_rproj_sync = false;
+        for (const auto & entry : graph_cache) {
+            if (entry.res && entry.res->has_residual_proj()) {
+                need_rproj_sync = true;
+                break;
+            }
+        }
+        if (need_rproj_sync && sched) {
+            ggml_backend_sched_synchronize(sched.get());
         }
         for (auto & entry : graph_cache) {
             if (entry.sched_slot) {
@@ -2133,9 +2414,33 @@ void llama_context::graph_cache_clear() {
     active_graph_slot = 0;
 }
 
+void llama_context::settle_moe_steps(bool drained) {
+    if (!moe_slots) {
+        return;
+    }
+    bool any_failed = false;
+    moe_step_ledger.settle_ready(drained, [&](llama_moe::step_result & step) {
+        const bool committed = step.committed;
+        moe_slots->finish_graph_step(step.epoch, committed, step.runtime);
+        if (!committed) {
+            any_failed = true;
+        }
+    });
+    if (any_failed) {
+        // A failed or cancelled step must not leave stale reusable graph state;
+        // rebuild cleanly on the next submission.
+        graph_cache_invalidate();
+    }
+}
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     if (moe_slots) {
         moe_slots->ensure_unparked();
+        if (moe_step_ledger.size() == moe_step_ledger.capacity()) {
+            // Drain only the backend scheduler + FIFO step ledger here; calling
+            // this->synchronize() mid-decode would flush n_queued_tokens / t_p_eval_us.
+            sync_backends_no_perf();
+        }
     }
     if (memory) {
         if (memory->is_evicted() && !memory->ensure_buffers()) {
@@ -2143,22 +2448,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
         }
-        const uint64_t mem_gen = memory->buffer_generation();
-        if (mem_gen != mem_buf_gen_prev) {
-            graph_cache_invalidate();
-            mem_buf_gen_prev = mem_gen;
-        }
     }
     // 前向探针：见上面 fw_probe_guard 的说明。默认关闭，零开销。
-    static const bool fw_probe = [] {
-        const char * p = std::getenv("LLAMA_FW_PROBE");
-        return p && *p && *p != '0';
-    }();
-    static const bool fw_probe_sync = [] {
-        const char * p = std::getenv("LLAMA_FW_PROBE_SYNC");
-        return p && *p && *p != '0';
-    }();
-    fw_probe_guard fw_guard(fw_probe, fw_probe_sync, moe_slots.get(), &sched,
+    fw_probe_guard fw_guard(runtime_cfg.fw_probe, runtime_cfg.fw_probe_sync, moe_slots.get(), &sched,
                             (int) ubatch.n_tokens, (int) gtype);
 
     llama_kv_cache * stream_kv = get_attn_kv_cache();
@@ -2168,18 +2460,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     if (mctx) {
         if (cparams.pipeline_parallel) {
             ggml_backend_sched_synchronize(sched.get());
+            if (moe_slots) {
+                settle_moe_steps(true);
+            }
         }
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
             ret = GGML_STATUS_FAILED;
             return nullptr;
-        }
-        if (memory) {
-            const uint64_t mem_gen_after = memory->buffer_generation();
-            if (mem_gen_after != mem_buf_gen_prev) {
-                graph_cache_invalidate();
-                mem_buf_gen_prev = mem_gen_after;
-            }
         }
     }
 
@@ -2192,25 +2480,37 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         const uint32_t cur_n_kv = memory ? memory->get_n_kv_alloc() : cparams.n_ctx_seq;
         const bool wide_compute = is_wide_elastic_compute(ubatch.n_tokens, cur_n_kv);
         if (wide_compute && !elastic_compute_grown) {
-            synchronize();
+            sync_backends_no_perf();
             // Lend growth chunks from chunk_paging so wide prefill bursts stay within budget
             // without permanently bloating the decode HTP compute buffer.
             if (moe_slots && moe_slots->chunk_paging_enabled()) {
-                const uint64_t bytes_per_tok = cparams.n_ubatch > 256 ? 650000ULL : 980000ULL;
-                const size_t extra_bytes = (size_t) (cparams.n_ubatch - ec_cap) * bytes_per_tok;
-                elastic_compute_lent_bytes = moe_slots->release_window_slabs(extra_bytes);
+                const uint32_t eff_tok = std::max(ubatch.n_tokens, ec_cap);
+                const uint64_t bytes_per_tok = eff_tok > 256 ? 650000ULL : 980000ULL;
+                const size_t extra_bytes = (eff_tok > ec_cap)
+                    ? (size_t) (eff_tok - ec_cap) * bytes_per_tok
+                    : 0;
+                elastic_compute_lent_bytes = (extra_bytes > 0 && moe_slots->should_lend_for_elastic_compute(extra_bytes))
+                    ? moe_slots->release_window_slabs(extra_bytes)
+                    : 0;
             } else {
                 elastic_compute_lent_bytes = 0;
             }
             elastic_compute_grown = true;
             LLAMA_LOG_INFO("%s: elastic compute grow for n_tokens=%u n_kv=%u (cap=%u, lent %.1f MiB from chunk_paging)\n",
                     __func__, ubatch.n_tokens, cur_n_kv, ec_cap, elastic_compute_lent_bytes / (1024.0 * 1024.0));
-        } else if (elastic_compute_grown && !wide_compute) {
+        } else if (elastic_compute_grown && !wide_compute && ubatch.n_tokens < 64u) {
             shrink_elastic_compute("decode/short", /*restore_chunks=*/true);
         }
     }
 
-    const uint64_t cur_alloc_gen = ggml_backend_sched_get_alloc_gen(sched.get());
+    // Single unified layout-epoch guard: catches any scheduler reallocation, KV/RS
+    // buffer resize/eviction, MoE window change, Flash KV mode switch, or elastic
+    // compute grow/shrink even if no manual invalidation ran at the transition site.
+    const llama_graph_layout_epoch cur_epoch = current_layout_epoch();
+    if (cur_epoch != last_layout_epoch) {
+        graph_cache_invalidate();
+        last_layout_epoch = cur_epoch;
+    }
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
@@ -2219,7 +2519,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     int hit_idx = -1;
     if (!graph_reuse_disable) {
         if (graph_cache[active_graph_slot].valid &&
-            graph_cache[active_graph_slot].alloc_gen == cur_alloc_gen &&
+            graph_cache[active_graph_slot].layout_epoch == cur_epoch &&
             graph_cache[active_graph_slot].res->can_reuse(gparams_probe)) {
             hit_idx = active_graph_slot;
         } else if (graph_cache.size() > 1) {
@@ -2228,7 +2528,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                     continue;
                 }
                 auto & e = graph_cache[i];
-                if (e.valid && e.alloc_gen == cur_alloc_gen && e.res->can_reuse(gparams_probe)) {
+                if (e.valid && e.layout_epoch == cur_epoch && e.res->can_reuse(gparams_probe)) {
                     hit_idx = i;
                     break;
                 }
@@ -2237,6 +2537,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
 
     llm_graph_result * res = nullptr;
+    bool cache_miss_kicked_l0 = false;
     if (hit_idx >= 0) {
         //LLAMA_LOG_DEBUG("%s: reusing cached graph slot %d\n", __func__, hit_idx);
         if (hit_idx != active_graph_slot) {
@@ -2246,6 +2547,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             // on the GPU. we must synchronize before set_inputs to avoid overwriting input tensors
             // that the previous compute is still reading.
             ggml_backend_sched_synchronize(sched.get());
+            if (moe_slots) {
+                settle_moe_steps(true);
+            }
         }
         res = graph_cache[hit_idx].res.get();
         graph_cache[hit_idx].last_used = ++graph_cache_tick;
@@ -2265,7 +2569,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             uint64_t lru_tick = UINT64_MAX;
             for (int i = 1; i < (int) graph_cache.size(); ++i) {
                 auto & e = graph_cache[i];
-                if (!e.valid || e.alloc_gen != cur_alloc_gen) {
+                if (!e.valid || e.layout_epoch != cur_epoch) {
                     empty_idx = i;
                     break;
                 }
@@ -2283,10 +2587,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 if (new_slot != nullptr) {
                     graph_cache_entry entry;
                     entry.res.reset(new llm_graph_result(graph_cache_max_nodes));
-                    entry.sched_slot = new_slot;
-                    entry.alloc_gen  = 0;
-                    entry.last_used  = 0;
-                    entry.valid      = false;
+                    entry.sched_slot   = new_slot;
+                    entry.layout_epoch = {};
+                    entry.last_used    = 0;
+                    entry.valid        = false;
                     target_idx = (int) graph_cache.size();
                     graph_cache.push_back(std::move(entry));
                 } else {
@@ -2303,6 +2607,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
+        if (res->has_residual_proj() && sched) {
+            ggml_backend_sched_synchronize(sched.get());
+        }
         res->reset();
 
         ggml_backend_sched_reset(sched.get());
@@ -2328,23 +2635,30 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
-        if (backend_cpu != nullptr && model.hparams.dflash_selector_rank > 0) {
-            const char * env = std::getenv("LLAMA_Q4_DFLASH_SEL_CPU");
-            if (env && *env && *env != '0') {
-                const int n_nodes = ggml_graph_n_nodes(gf);
-                for (int i = 0; i < n_nodes; ++i) {
-                    ggml_tensor * node = ggml_graph_node(gf, i);
-                    if (node->view_src == nullptr &&
-                        strncmp(node->name, "q4_sel_cpu/", 11) == 0 &&
-                        ggml_backend_supports_op(backend_cpu, node)) {
-                        ggml_backend_sched_set_tensor_backend(sched.get(), node, backend_cpu);
-                    }
+        if (backend_cpu != nullptr && model.hparams.dflash_selector_rank > 0 && runtime_cfg.q4_dflash_sel_cpu) {
+            const int n_nodes = ggml_graph_n_nodes(gf);
+            for (int i = 0; i < n_nodes; ++i) {
+                ggml_tensor * node = ggml_graph_node(gf, i);
+                if (node->view_src == nullptr &&
+                    strncmp(node->name, "q4_sel_cpu/", 11) == 0 &&
+                    ggml_backend_supports_op(backend_cpu, node)) {
+                    ggml_backend_sched_set_tensor_backend(sched.get(), node, backend_cpu);
                 }
             }
         }
 
+        if (moe_slots && moe_slots->prefill_adaptive_io_enabled() && ubatch.n_tokens >= 192) {
+            // Overlap Layer 0 delta-chunk allocation + UFS prefetch with sched_alloc_graph
+            // and input upload (safe because model.build_graph already finished).
+            moe_slots->prefetch_first_layer((int) ubatch.n_tokens);
+            cache_miss_kicked_l0 = true;
+        }
+
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
+            if (cache_miss_kicked_l0 && moe_slots) {
+                moe_slots->cancel_first_layer_prefetch();
+            }
             if (elastic_compute_grown) {
                 shrink_elastic_compute("alloc_graph_failed", /*restore_chunks=*/true);
             }
@@ -2352,27 +2666,37 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
-        const uint64_t post_alloc_gen = ggml_backend_sched_get_alloc_gen(sched.get());
-        if (post_alloc_gen != cur_alloc_gen) {
-            // Underlying galloc buffer was reallocated or reset; invalidate all other cached slots.
+        const llama_graph_layout_epoch post_epoch = current_layout_epoch();
+        if (post_epoch != cur_epoch) {
+            // Underlying galloc buffer or layout epoch changed; invalidate all other cached slots.
             for (int i = 0; i < (int) graph_cache.size(); ++i) {
                 if (i != target_idx) {
-                    graph_cache[i].valid = false;
+                    graph_cache[i].valid        = false;
+                    graph_cache[i].layout_epoch = {};
                 }
             }
         }
-        graph_cache[target_idx].alloc_gen = post_alloc_gen;
-        graph_cache[target_idx].last_used = ++graph_cache_tick;
-        graph_cache[target_idx].valid     = true;
+        graph_cache[target_idx].layout_epoch = post_epoch;
+        graph_cache[target_idx].last_used    = ++graph_cache_tick;
+        graph_cache[target_idx].valid        = true;
+        last_layout_epoch                    = post_epoch;
     }
 
     // set the input data for the input tensors
     {
-        // Early-kick Layer 0 MoE prefill prefetch before PLE/input upload & Layer 0 attention.
-        // Only for large chunks (>=512) where Layer 0 activates most experts; smaller chunks
-        // (e.g. ubatch=128) only need ~50% of experts so prefetching all 256 wastes UFS bandwidth.
-        if (moe_slots && ubatch.n_tokens >= 512) {
+        // Early-kick Layer 0 MoE prefill prefetch before PLE/input upload & Layer 0 attention
+        // (covers graph-cache hits; cache misses already kicked before sched_alloc_graph when adaptive).
+        // At >=192 tokens (192*8 = 1536 activations across 256 experts -> >99% coverage),
+        // prefetching Layer 0 immediately overlaps UFS reads with PLE + Layer 0 attention.
+        if (moe_slots && !cache_miss_kicked_l0 && ubatch.n_tokens >= 192) {
             moe_slots->prefetch_first_layer((int) ubatch.n_tokens);
+        }
+        if (moe_slots) {
+            static_assert(sizeof(llama_token) == sizeof(int32_t) && sizeof(llama_pos) == sizeof(int32_t),
+                          "llama_token and llama_pos must match int32_t");
+            const bool single_seq = (ubatch.n_seqs == 1 && ubatch.n_seqs_unq == 1);
+            const int32_t seq_id  = (single_seq && ubatch.seq_id_unq) ? (int32_t) ubatch.seq_id_unq[0] : -1;
+            moe_slots->begin_ubatch(ubatch.token, ubatch.pos, (int32_t) ubatch.n_tokens, single_seq, seq_id);
         }
         //const auto t_start_us = ggml_time_us();
 
@@ -2390,15 +2714,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     ggml_backend_sched_eval_callback active_cb = cparams.cb_eval;
     void * active_cb_ud = cparams.cb_eval_user_data;
 
+    bool q4_fence_override = false;
     if (model.arch == LLM_ARCH_QWEN4EXP && cparams.cb_eval == q4_target_split_fence) {
-        const char * scope = std::getenv("LLAMA_Q4_TARGET_SYNC_SCOPE");
-        const int mode = scope && std::strcmp(scope, "3") == 0 ? 3 :
-                         scope && std::strcmp(scope, "2") == 0 ? 2 :
-                         scope && std::strcmp(scope, "1") == 0 ? 1 : 0;
-        const char * ple_hoist = std::getenv("LLAMA_QWEN4_PLE_HOIST");
-        const int ple_mode = (!ple_hoist || !*ple_hoist) ? 1 :
-                             (ple_hoist[0] == '0') ? 0 :
-                             (ple_hoist[0] == '2') ? 2 : 1;
+        const int mode     = runtime_cfg.q4_target_sync_scope;
+        const int ple_mode = runtime_cfg.qwen4_ple_hoist;
         const int64_t ple_rows_total = (int64_t) model.hparams.ple_n_heads * ubatch.n_tokens;
         const bool ple_hoisted = (ple_mode == 2) || (ple_mode == 1 && ple_rows_total <= 256);
         // Unguarded narrow decode assumes PLE GET_ROWS is hoisted into Split 0;
@@ -2409,8 +2728,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         // Set this for every graph, including reuse and transitions back to
         // wide prefill. Keep cparams (and all non-automatic callbacks) intact.
         active_cb = guarded ? cparams.cb_eval : nullptr;
-        ggml_backend_sched_set_eval_callback(sched.get(), active_cb, active_cb_ud);
-        if (const char * dir = std::getenv("LLAMA_Q4_TARGET_SYNC_DIR"); dir && *dir) {
+        q4_fence_override = true;
+        if (!runtime_cfg.q4_target_sync_dir.empty()) {
+            const char * dir = runtime_cfg.q4_target_sync_dir.c_str();
             char path[1024];const int n = std::snprintf(path,sizeof(path),"%s/q4-target-sync.jsonl",dir);
             if (n < 0 || size_t(n) >= sizeof(path)) throw std::runtime_error("target sync trace path too long");
             FILE * f = std::fopen(path,"a");
@@ -2426,6 +2746,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         llama_kv_cache *                 kv      = nullptr;
         ggml_backend_sched_eval_callback prev_cb = nullptr;
         void *                           prev_ud = nullptr;
+        llama_moe::step_result *         step    = nullptr;
     };
     struct kv_stream_hook_guard {
         ggml_backend_sched_t             sched   = nullptr;
@@ -2475,8 +2796,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return true;
         };
         auto * ctx = static_cast<kv_stream_cb_ctx *>(ud);
+        auto finish_answer = [&](bool result, bool kv_failure = false) {
+            if (!ctx || !ctx->step) {
+                return result;
+            }
+            return ctx->step->note_eval(ask, result, kv_failure ||
+                    (!result && ctx->kv && ctx->kv->stream_has_io_error()));
+        };
         if (ctx && ctx->kv && ctx->kv->stream_has_io_error()) {
-            return false;
+            return finish_answer(false, true);
         }
         if (t && ctx && ctx->kv) {
             int32_t il = -1;
@@ -2486,12 +2814,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                         return true;
                     }
                     if (!ctx->kv->stream_on_pre_attn(il)) {
-                        return false;
+                        return finish_answer(false, true);
                     }
                     if (ctx->prev_cb && ctx->prev_cb(t, true, ctx->prev_ud)) {
-                        return ctx->prev_cb(t, false, ctx->prev_ud);
+                        return finish_answer(ctx->prev_cb(t, false, ctx->prev_ud));
                     }
-                    return true;
+                    return finish_answer(true);
                 }
             } else if (std::strncmp(t->name, "indexer_top_k-", 14) == 0 && parse_layer_suffix(t->name + 14, il)) {
                 if (ctx->kv->stream_is_b2_layer(il)) {
@@ -2499,12 +2827,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                         return true;
                     }
                     if (!ctx->kv->stream_on_qsa_topk(il, t)) {
-                        return false;
+                        return finish_answer(false, true);
                     }
                     if (ctx->prev_cb && ctx->prev_cb(t, true, ctx->prev_ud)) {
-                        return ctx->prev_cb(t, false, ctx->prev_ud);
+                        return finish_answer(ctx->prev_cb(t, false, ctx->prev_ud));
                     }
-                    return true;
+                    return finish_answer(true);
                 }
             } else if ((std::strncmp(t->name, "kqv_out-", 8) == 0 && parse_layer_suffix(t->name + 8, il)) ||
                        (std::strncmp(t->name, "attn_pregate-", 13) == 0 && parse_layer_suffix(t->name + 13, il))) {
@@ -2513,20 +2841,19 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                         return true;
                     }
                     if (!ctx->kv->stream_on_post_attn(il)) {
-                        return false;
+                        return finish_answer(false, true);
                     }
                     if (ctx->prev_cb && ctx->prev_cb(t, true, ctx->prev_ud)) {
-                        return ctx->prev_cb(t, false, ctx->prev_ud);
+                        return finish_answer(ctx->prev_cb(t, false, ctx->prev_ud));
                     }
-                    return true;
+                    return finish_answer(true);
                 }
             }
         }
-        return ctx && ctx->prev_cb ? ctx->prev_cb(t, ask, ctx->prev_ud) : false;
+        return finish_answer(ctx && ctx->prev_cb ? ctx->prev_cb(t, ask, ctx->prev_ud) : false);
     };
 
-    kv_stream_cb_ctx stream_cb_ctx{ stream_kv, active_cb, active_cb_ud };
-    kv_stream_hook_guard stream_guard;
+    bool streaming = false;
     if (kv_streaming_now && mctx) {
         const llama_kv_cache::slot_info * sinfo_ptr = nullptr;
         if (auto * mhyb = dynamic_cast<llama_memory_hybrid_context *>(mctx)) {
@@ -2537,13 +2864,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             sinfo_ptr = &mkv->get_current_sinfo();
         }
         if (sinfo_ptr) {
-            uint32_t qsa_min_tokens = 16384u;
-            if (const char * env_qsa = std::getenv("LLAMA_KV_OFFLOAD_QSA_MIN_TOKENS"); env_qsa && *env_qsa) {
-                const long v = std::strtol(env_qsa, nullptr, 10);
-                if (v > 0) {
-                    qsa_min_tokens = (uint32_t) v;
-                }
-            }
+            const uint32_t qsa_min_tokens = runtime_cfg.kv_offload_qsa_min_tokens;
             stream_kv->stream_begin_ubatch(*sinfo_ptr, stream_n_live_before, res->get_gf(),
                     ubatch.n_tokens, qsa_min_tokens, model.hparams);
             if (stream_kv->stream_has_io_error()) {
@@ -2555,21 +2876,103 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 ret = GGML_STATUS_FAILED;
                 return nullptr;
             }
-            stream_guard.install(sched.get(), stream_kv, kv_stream_eval_cb, &stream_cb_ctx, active_cb, active_cb_ud);
+            streaming = true;
         }
     }
 
-    const bool moe_stage2_step = moe_slots && moe_slots->begin_stage2_step((int) ubatch.n_tokens);
-    const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
-    if (moe_stage2_step) {
+    // Retain the native asynchronous path when neither streaming nor an eval
+    // callback is active (wrapping an absent callback would force ggml to sync).
+    auto * step = moe_slots ? moe_step_ledger.begin() : nullptr;
+    GGML_ASSERT(!moe_slots || step != nullptr);
+    kv_stream_cb_ctx stream_cb_ctx{ streaming ? stream_kv : nullptr, active_cb, active_cb_ud, step };
+    kv_stream_hook_guard stream_guard;
+    if (streaming || (step && active_cb)) {
+        stream_guard.install(sched.get(), stream_cb_ctx.kv, kv_stream_eval_cb, &stream_cb_ctx, active_cb, active_cb_ud);
+    } else if (q4_fence_override) {
+        ggml_backend_sched_set_eval_callback(sched.get(), active_cb, active_cb_ud);
+    }
+
+    // RAII unwind guard: if begin_graph_step() or graph_compute() throws,
+    // drain the scheduler, release Stage-2 decode_active, discard deferred
+    // split-worker state, and settle the step as failed so nothing leaks.
+    struct moe_step_unwind_guard {
+        llama_context *          ctx    = nullptr;
+        llama_moe::step_result * step   = nullptr;
+        kv_stream_hook_guard *   guard  = nullptr;
+        bool                     stage2 = false;
+        bool                     active = false;
+
+        ~moe_step_unwind_guard() noexcept {
+            if (!active || !ctx || !step) {
+                return;
+            }
+            try {
+                if (guard) {
+                    guard->release();
+                }
+                if (ctx->sched) {
+                    ggml_backend_sched_synchronize(ctx->sched.get());
+                }
+                if (ctx->moe_slots) {
+                    ctx->moe_slots->discard_deferred();
+                    if (stage2) {
+                        ctx->moe_slots->end_stage2_step(false);
+                    }
+                    ctx->moe_slots->capture_step_state(step->runtime);
+                }
+                step->fail(llama_moe::step_failure::STEP_FAILURE_REQUIRED_IO);
+                step->note_completed();
+                ctx->settle_moe_steps(true);
+            } catch (...) {
+                // Never throw from a destructor during stack unwinding.
+            }
+        }
+    };
+    moe_step_unwind_guard step_unwind{ this, step, &stream_guard, false, step != nullptr };
+
+    const bool moe_stage2_step = step && moe_slots->begin_graph_step(step->epoch, (int) ubatch.n_tokens);
+    step_unwind.stage2 = moe_stage2_step;
+    auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    bool drained = status != GGML_STATUS_SUCCESS;
+    if (moe_stage2_step && !drained) {
         ggml_backend_sched_synchronize(sched.get());
-        moe_slots->end_stage2_step(status == GGML_STATUS_SUCCESS);
+        drained = true;
     }
-    if (moe_slots && status == GGML_STATUS_SUCCESS) {
-        moe_slots->commit_stage2_transitions();
-    }
-    const bool stream_err = stream_guard.active && stream_kv->stream_has_io_error();
+    const bool callback_sync = stream_guard.active;
     stream_guard.release();
+    const bool stream_err = streaming && stream_kv->stream_has_io_error();
+    if (step) {
+        step->note_submitted(status);
+        if (stream_err) {
+            step->fail(llama_moe::step_failure::STEP_FAILURE_KV_STREAM);
+        }
+        if (status == GGML_STATUS_SUCCESS) {
+            if (step->failed()) {
+                status = GGML_STATUS_FAILED;
+            } else if (step->cancelled()) {
+                status = GGML_STATUS_ABORTED;
+            }
+        }
+        if (status != GGML_STATUS_SUCCESS) {
+            if (!drained) {
+                ggml_backend_sched_synchronize(sched.get());
+                drained = true;
+            }
+            // Also discard deferred split-worker state when eval callback cancel
+            // or KV stream failure flipped status after graph_compute returned SUCCESS.
+            moe_slots->discard_deferred();
+        }
+        if (moe_stage2_step) {
+            moe_slots->end_stage2_step(status == GGML_STATUS_SUCCESS);
+            step_unwind.stage2 = false;
+        }
+        moe_slots->capture_step_state(step->runtime);
+        if (drained || callback_sync || (backends.size() == 1 && backends.front().get() == backend_cpu)) {
+            step->note_completed();
+            settle_moe_steps(drained);
+        }
+        step_unwind.active = false;
+    }
     if (status != GGML_STATUS_SUCCESS || stream_err) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d (stream_err=%d)\n",
                 __func__, status, stream_err ? 1 : 0);
@@ -2580,15 +2983,25 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
+    if (mctx) {
+        mctx->on_compute_success();
+    }
+
     // Optional rollback snapshot readback (LLAMA_Q4_RS_DUMP=1).  The graph is
     // submitted asynchronously, so sync before reading the cache planes back.
     if (q4rsdump::enabled()) {
         ggml_backend_sched_synchronize(sched.get());
+        if (moe_slots) {
+            settle_moe_steps(true);
+        }
         q4rsdump::after_compute();
     }
 
     if (q4gdnstate::needs_readback(this)) {
         ggml_backend_sched_synchronize(sched.get());
+        if (moe_slots) {
+            settle_moe_steps(true);
+        }
         q4gdnstate::after_compute(this, ubatch.n_tokens, ubatch.pos ? ubatch.pos[0] : -1);
     }
 
@@ -3001,6 +3414,11 @@ int llama_context::decode_apply_tree_verify(const decode_tree_verify & armed, co
         return -1;
     }
     if ((llama_model_is_recurrent(&model) || llama_model_is_hybrid(&model)) &&
+            is_deferred_gdn_commit()) {
+        LLAMA_LOG_ERROR("decode: tree verify is incompatible with LLAMA_GDN_DEFERRED_COMMIT=1\n");
+        return -1;
+    }
+    if ((llama_model_is_recurrent(&model) || llama_model_is_hybrid(&model)) &&
             (uint32_t) armed_tree_n > cparams.n_rs_seq + 1u) {
         LLAMA_LOG_ERROR("decode: hybrid/recurrent tree verify armed for %u nodes exceeds n_rs_seq+1=%u\n",
                 (unsigned) armed_tree_n, cparams.n_rs_seq + 1u);
@@ -3121,8 +3539,10 @@ int llama_context::decode_prepare_memory(const llama_batch & batch_inp, uint32_t
             return -2;
         }
         graph_cache_invalidate();
-        mem_buf_gen_prev = memory->buffer_generation();
+        last_layout_epoch = current_layout_epoch();
     }
+
+    maybe_auto_enable_kv_streaming();
 
     sched_reserve();
 
@@ -3231,6 +3651,9 @@ int llama_context::decode_run_ubatches(llama_memory_context_i * mctx, const deco
     int64_t n_tokens_prev  = 0;
 
     do {
+        if (!flush_pending_gdn_commit()) {
+            return -3;
+        }
         const auto & ubatch = mctx->get_ubatch();
 
         // count the outputs in this ubatch
@@ -3253,15 +3676,12 @@ int llama_context::decode_run_ubatches(llama_memory_context_i * mctx, const deco
 
         if (moe_slots) {
             const bool is_final_chunk = (n_tokens_prev + ubatch.n_tokens == n_tokens_all);
-            const bool is_first_multi_chunk = (n_tokens_prev == 0 && !is_final_chunk && ubatch.n_tokens > 8);
-            const bool want_warm = (is_final_chunk && moe_prefill_final) || is_first_multi_chunk;
-            if (want_warm) {
-                synchronize();
-                moe_slots->set_prefill_warm_enabled(true);
-            } else if (!is_final_chunk && ubatch.n_tokens > 8) {
-                // Middle chunks of a long prompt: dec_bindings is already warmed by chunk 0;
-                // skip redundant warm_from_prefill while keeping dec_ram_hit active!
-                moe_slots->set_prefill_warm_enabled(false);
+            const bool cache_warmed   = moe_slots->prefill_cache_warmed();
+            const bool want_warm      = llama_moe::config::should_enable_prefill_warm(
+                is_final_chunk, moe_prefill_final, cache_warmed, (int32_t) ubatch.n_tokens);
+            if (want_warm != moe_slots->prefill_warm_enabled()) {
+                sync_backends_no_perf();
+                moe_slots->set_prefill_warm_enabled(want_warm);
             }
         }
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx, status);
@@ -3284,6 +3704,9 @@ int llama_context::decode_run_ubatches(llama_memory_context_i * mctx, const deco
 }
 
 int llama_context::decode_rollback_ubatch(const llama_ubatch & ubatch, ggml_status status) {
+    if (auto * mem_recr = get_memory_recurrent()) {
+        mem_recr->clear_pending_gdn_commit();
+    }
     // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
     llama_pos pos_min[LLAMA_MAX_SEQ];
     for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
@@ -3326,14 +3749,8 @@ int llama_context::decode_extract_outputs(const llm_graph_result * res, const ll
     auto * t_embd = cparams.embeddings ? res->get_embd() : nullptr;
     // [诊断] MB_DUMP_INP_EMBD=1 时把**输入** embedding 当作输出返回：
     // 用来给 llama_model_token_embd() 的结果取真值做逐位比对。默认关闭。
-    {
-        static const bool dump_inp_embd = [] {
-            const char * e = std::getenv("MB_DUMP_INP_EMBD");
-            return e && *e && *e != '0';
-        }();
-        if (dump_inp_embd && res->get_inp_embd() != nullptr) {
-            t_embd = res->get_inp_embd();
-        }
+    if (runtime_cfg.dump_inp_embd && res->get_inp_embd() != nullptr) {
+        t_embd = res->get_inp_embd();
     }
     auto * t_h_pre_norm = cparams.embeddings_pre_norm ? res->get_h_pre_norm() : nullptr;
 
@@ -3658,7 +4075,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
             // This doesn't happen often, but may be annoying in some cases (like the HellaSwag benchmark)
             LLAMA_LOG_DEBUG("%s: reallocating output buffer from size %.02f MiB to %.02f MiB\n", __func__, prev_size / 1024.0 / 1024.0, new_size / 1024.0 / 1024.0);
 #endif
-            synchronize();
+            sync_backends_no_perf();
 
             // TODO: not needed?
             buf_output = nullptr;
@@ -3766,6 +4183,9 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 }
 
 void llama_context::extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens) {
+    if (embeddings_layer_inp_skip) {
+        return;
+    }
     for (uint32_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
         if (!cparams.embeddings_layer_inp[il]) {
             continue;
@@ -4556,8 +4976,11 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
     if (model.arch == LLM_ARCH_QWEN3NEXT || model.arch == LLM_ARCH_KIMI_LINEAR || model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP) {
         if (cparams.fused_gdn_ar && cparams.fused_gdn_ch) {
             // Fused GDN uses a single op per layer regardless of n_tokens (~5.4K nodes on 40L Qwen4);
-            // 10 * n_tensors (~10.2K) keeps ~1.9x headroom while cutting sched/graph_cache RSS >3x.
-            return std::max<uint32_t>(8192u, 10u * model.n_tensors());
+            // 10 * n_tensors (~10.2K) keeps ~1.9x headroom at <=32K while cutting sched/graph_cache RSS >3x.
+            // Above 32K on Qwen4, compact sliced QSA+FA (up to 16-32 slices/layer x 10 FA layers up to 1M)
+            // adds ~6-9K graph nodes; reserve 20 * n_tensors (~20.4K) so 64K-1M never overflows ctx0.
+            const uint32_t mult = (model.arch == LLM_ARCH_QWEN4EXP && cparams.n_ctx > 32768u) ? 20u : 10u;
+            return std::max<uint32_t>(8192u, mult * model.n_tensors());
         }
         return std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors());
     }
@@ -4642,6 +5065,8 @@ llm_graph_params llama_context::graph_params(
             const llama_memory_context_i * mctx,
                           llm_graph_type   gtype,
                           bool             reserve) const {
+    const auto rproj_snap = model.get_residual_proj_snapshot();
+
     return {
         /*.arch        =*/ model.arch,
         /*.ctx         =*/ this,
@@ -4662,13 +5087,23 @@ llm_graph_params llama_context::graph_params(
         // 两处不一致 → 张量所指的槽段与实际写入的槽段错位 → 静默读错专家权重。
         // n_tokens 本身不足以判断（单 token 的 prefill 与 decode 都是 1），
         // 所以用运行期解析出来的同一个 window_max_rows。
-        /*.moe_decode_phase =*/ moe_slots != nullptr && moe_slots->decode_window() > 0 &&
-                                (int64_t) ubatch.n_tokens <= moe_slots->window_max_rows(),
-        /*.moe_window_max_rows =*/ moe_slots != nullptr && moe_slots->decode_window() > 0
+        /*.moe_decode_phase =*/ moe_slots != nullptr &&
+                                (moe_slots->full_resident_identity() ||
+                                 (moe_slots->decode_window() > 0 &&
+                                  (int64_t) ubatch.n_tokens <= moe_slots->window_max_rows())),
+        /*.moe_window_max_rows =*/ moe_slots != nullptr && moe_slots->decode_window() > 0 &&
+                                   !moe_slots->full_resident_identity()
                                    ? moe_slots->window_max_rows() : 0,
         /*.moe_prefill_warmed =*/ moe_slots != nullptr && moe_slots->prefill_cache_warmed(),
+        /*.moe_prefill_pf_all_rows =*/ moe_slots != nullptr ? moe_slots->prefill_prefetch_all_rows_for_chunk() : -1,
+        /*.moe_prefill_pf_topk =*/ moe_slots != nullptr
+            ? moe_slots->prefill_prefetch_topk_for_chunk((int32_t) ubatch.n_tokens, (int32_t) model.hparams.n_expert_used)
+            : 0,
         /*.moe_window_generation =*/ moe_slots != nullptr ? moe_slots->window_generation() : 0,
         /*.moe_dsp_fastpath_generation =*/ moe_slots != nullptr ? moe_slots->dsp_fastpath_generation() : 0,
+        /*.residual_proj_generation =*/ rproj_snap.gen,
+        /*.residual_proj_scale =*/ rproj_snap.scale,
+        /*.residual_proj =*/ rproj_snap.proj,
         /*.cross       =*/ &cross,
         // draft-pool A4: aux head rows. The rows are not part of the batch; the graph only needs
         // the row count and the stable host buffer pointer. Both are part of allow_reuse(), so
@@ -4691,6 +5126,7 @@ llm_graph_params llama_context::graph_params(
         /*.a4_aux_rows  =*/ dflash_a4_state.aux_rows,
         /*.a4_block_rows=*/ dflash_a4_state.block_rows,
         /*.dflash_fused_inject =*/ !reserve && dflash_fused_inject,
+        /*.embeddings_layer_inp_skip =*/ !reserve && embeddings_layer_inp_skip,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
@@ -4892,6 +5328,26 @@ private:
     std::vector<read_info> rinfos;
 };
 
+static inline bool tensor_supports_direct_host_io(const ggml_tensor * tensor) {
+    return tensor != nullptr &&
+           tensor->buffer != nullptr &&
+           tensor->data != nullptr &&
+           ggml_backend_buffer_is_host_addressable(tensor->buffer) &&
+           ggml_backend_buffer_get_usage(tensor->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+}
+
+static size_t state_io_thread_count(size_t n_slices, size_t total_bytes, int32_t configured_threads) {
+    if (n_slices <= 1u || total_bytes < 4u * 1024u * 1024u) {
+        return 1u;
+    }
+    if (configured_threads >= 1) {
+        return std::min<size_t>(n_slices, (size_t) std::min<int32_t>(configured_threads, 16));
+    }
+    const size_t hw = (size_t) std::max(1u, std::thread::hardware_concurrency());
+    const size_t cap = (hw >= 6u) ? std::min<size_t>(hw - 2u, 6u) : hw;
+    return std::min<size_t>({ n_slices, cap, 6u });
+}
+
 class llama_io_write_file : public llama_io_write_i {
 public:
     llama_io_write_file(llama_file * f) : file(f) {}
@@ -4905,8 +5361,9 @@ public:
         if (size == 0) {
             return;
         }
-        // Fast zero-copy path for host-backed tensors (CPU / HTP-HOST): write directly without extra heap copy.
-        if (tensor->buffer != nullptr && ggml_backend_buffer_is_host(tensor->buffer) && tensor->data != nullptr) {
+        // Fast zero-copy path for host-addressable non-weight tensors (CPU / Hexagon rpcmem / Metal shared).
+        // Callers synchronize backends before state serialization so tensor->data is coherent.
+        if (tensor_supports_direct_host_io(tensor)) {
             write((const uint8_t *) tensor->data + offset, size);
             return;
         }
@@ -4937,31 +5394,90 @@ private:
 
 class llama_io_read_file : public llama_io_read_i {
 public:
-    explicit llama_io_read_file(llama_file * f) : file(f) {
-        const size_t pos = file->tell();
-        if (pos > file->size()) {
+    explicit llama_io_read_file(llama_file * f, int32_t io_threads = 0) : file(f), configured_io_threads(io_threads) {
+        cursor = file->tell();
+        if (cursor > file->size()) {
             throw std::runtime_error("state data starts past end of file");
         }
-        remaining = file->size() - pos;
+        remaining = file->size() - cursor;
+        use_pread = file->pread_supported() && !file->has_direct_io();
+        if (use_pread) {
+            file->advise_sequential();
+        }
     }
 
     void read(void * dst, size_t size) override {
+        if (size == 0) {
+            return;
+        }
         // Tensor reads require exact lengths, even when the file backend permits a short read.
         if (size > remaining) {
             throw std::runtime_error("unexpected end of state file");
         }
-        file->read_raw(dst, size);
-        remaining -= size;
-        size_read += size;
+        if (!use_pread) {
+            file->read_raw(dst, size);
+            cursor    += size;
+            remaining -= size;
+            size_read += size;
+            return;
+        }
+
+        uint8_t * out = reinterpret_cast<uint8_t *>(dst);
+        while (size > 0) {
+            if (cursor >= meta_off && cursor < meta_off + meta_len) {
+                const size_t avail = std::min(size, (meta_off + meta_len) - cursor);
+                std::memcpy(out, meta_buf.data() + (cursor - meta_off), avail);
+                out       += avail;
+                cursor    += avail;
+                remaining -= avail;
+                size_read += avail;
+                size      -= avail;
+                continue;
+            }
+            constexpr size_t kDirectThreshold = 32u * 1024u;
+            if (size >= kDirectThreshold) {
+                if (!file->pread_raw(out, size, cursor)) {
+                    throw std::runtime_error("unexpected end of state file");
+                }
+                cursor    += size;
+                remaining -= size;
+                size_read += size;
+                size       = 0;
+                break;
+            }
+            const size_t want = std::min(remaining, std::max(size, meta_window));
+            meta_buf.resize(want);
+            if (!file->pread_raw(meta_buf.data(), want, cursor)) {
+                throw std::runtime_error("unexpected end of state file");
+            }
+            meta_off    = cursor;
+            meta_len    = want;
+            meta_window = std::min<size_t>(meta_window * 2u, 64u * 1024u);
+        }
     }
 
     void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
         if (size == 0) {
             return;
         }
-        // Fast zero-copy path for host-backed tensors (CPU / HTP-HOST): read directly without extra heap copy.
-        if (tensor->buffer != nullptr && ggml_backend_buffer_is_host(tensor->buffer) && tensor->data != nullptr) {
-            read((uint8_t *) tensor->data + offset, size);
+        if (size > remaining) {
+            throw std::runtime_error("unexpected end of state file");
+        }
+        // Fast zero-copy path for host-addressable non-weight tensors (CPU / Hexagon rpcmem / Metal shared).
+        if (tensor_supports_direct_host_io(tensor)) {
+            constexpr size_t kMinDeferBytes = 64u * 1024u;
+            if (use_pread && size >= kMinDeferBytes) {
+                pending_reads.push_back({ cursor, reinterpret_cast<uint8_t *>(tensor->data) + offset, size });
+                pending_bytes += size;
+                cursor        += size;
+                remaining     -= size;
+                size_read     += size;
+                // Keep inter-tensor metadata probes compact (1 page) instead of reading ahead 64 KiB.
+                meta_len       = 0;
+                meta_window    = 4096u;
+                return;
+            }
+            read(reinterpret_cast<uint8_t *>(tensor->data) + offset, size);
             return;
         }
         // Bounded chunk streaming (<= 4 MiB) to avoid large transient heap spikes on restore.
@@ -4979,15 +5495,96 @@ public:
         }
     }
 
+    void flush() override {
+        if (pending_reads.empty()) {
+            return;
+        }
+        constexpr size_t kSliceBytes = 2u * 1024u * 1024u;
+        std::vector<pending_read> slices;
+        slices.reserve(pending_reads.size() + pending_bytes / kSliceBytes + 1u);
+        for (const auto & pr : pending_reads) {
+            size_t off = 0;
+            while (off < pr.size) {
+                const size_t cur = std::min(kSliceBytes, pr.size - off);
+                slices.push_back({ pr.file_off + off, pr.dst + off, cur });
+                off += cur;
+            }
+        }
+        const size_t n_threads = state_io_thread_count(slices.size(), pending_bytes, configured_io_threads);
+        pending_reads.clear();
+        pending_bytes = 0;
+
+        std::atomic<size_t> next_idx{ 0 };
+        std::atomic<bool>   failed{ false };
+        auto worker = [&]() {
+            while (!failed.load(std::memory_order_relaxed)) {
+                const size_t i = next_idx.fetch_add(1u, std::memory_order_relaxed);
+                if (i >= slices.size()) {
+                    break;
+                }
+                const auto & s = slices[i];
+                if (!file->pread_raw(s.dst, s.size, s.file_off)) {
+                    failed.store(true, std::memory_order_release);
+                    break;
+                }
+            }
+        };
+
+        if (n_threads <= 1u) {
+            worker();
+        } else {
+            std::vector<std::thread> workers;
+            workers.reserve(n_threads - 1u);
+            for (size_t t = 1u; t < n_threads; ++t) {
+                try {
+                    workers.emplace_back(worker);
+                } catch (const std::system_error &) {
+                    break;
+                }
+            }
+            worker();
+            for (auto & th : workers) {
+                th.join();
+            }
+        }
+
+        if (failed.load(std::memory_order_acquire)) {
+            throw std::runtime_error("parallel pread failed while restoring state tensors");
+        }
+    }
+
+    void finish() {
+        flush();
+        if (use_pread) {
+            file->seek(cursor, SEEK_SET);
+        }
+    }
+
     size_t n_bytes() override {
         return size_read;
     }
 
 private:
+    struct pending_read {
+        size_t    file_off;
+        uint8_t * dst;
+        size_t    size;
+    };
+
     llama_file * file;
-    size_t remaining;
-    size_t size_read = 0;
-    std::vector<uint8_t> temp_buffer;
+    int32_t configured_io_threads = 0;
+    size_t cursor      = 0;
+    size_t remaining   = 0;
+    size_t size_read   = 0;
+    bool   use_pread   = false;
+
+    std::vector<uint8_t>      meta_buf;
+    size_t                    meta_off    = 0;
+    size_t                    meta_len    = 0;
+    size_t                    meta_window = 4096u;
+    std::vector<pending_read> pending_reads;
+    size_t                    pending_bytes = 0;
+    std::vector<uint8_t>      temp_buffer;
 };
 
 class llama_io_write_device : public llama_io_write_i {
@@ -5343,10 +5940,19 @@ bool llama_context::state_load_file(const char * filepath, llama_token * tokens_
 
     // restore the context state
     {
+        synchronize();
         const size_t n_state_size_cur = file.size() - file.tell();
 
-        llama_io_read_file io( &file);
+        llama_io_read_file io(&file, runtime_cfg.state_io_threads);
         const size_t n_read = state_read_data(io);
+        try {
+            io.finish();
+        } catch (...) {
+            if (memory) {
+                memory->clear(true);
+            }
+            throw;
+        }
 
         if (n_read != n_state_size_cur) {
             LLAMA_LOG_ERROR("%s: did not read all of the session file data! size %zu, got %zu\n", __func__, n_state_size_cur, n_read);
@@ -5358,7 +5964,8 @@ bool llama_context::state_load_file(const char * filepath, llama_token * tokens_
 }
 
 bool llama_context::state_save_file(const char * filepath, const llama_token * tokens, size_t n_token_count) {
-    llama_file file(filepath, "wb");
+    synchronize();
+    llama_file file(filepath, "wb", /*use_direct_io=*/ false, /*buffer_size=*/ 2u * 1024u * 1024u);
 
     file.write_u32(LLAMA_SESSION_MAGIC);
     file.write_u32(LLAMA_SESSION_VERSION);
@@ -5370,11 +5977,12 @@ bool llama_context::state_save_file(const char * filepath, const llama_token * t
     // save the context state using stream saving
     llama_io_write_file io(&file);
     state_write_data(io);
+    file.flush();
 
     return true;
 }
 
-size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out, llama_state_seq_flags flags) {
+size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out, llama_state_seq_flags flags, bool already_synced) {
     llama_file file(filepath, "rb");
 
     // version checks
@@ -5409,12 +6017,36 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
 
     // restore the context state
     {
+        if (!already_synced) {
+            sync_backends_no_perf();
+        }
         const size_t state_size = file.size() - file.tell();
-        llama_io_read_file io(&file);
+        llama_io_read_file io(&file, runtime_cfg.state_io_threads);
         const size_t nread = state_seq_read_data(io, seq_id, flags);
         if (!nread) {
             LLAMA_LOG_ERROR("%s: failed to restore sequence state\n", __func__);
             return 0;
+        }
+        try {
+            io.finish();
+        } catch (...) {
+            if (memory) {
+                if (seq_id < 0) {
+                    memory->clear(true);
+                } else {
+                    memory->seq_rm(seq_id, -1, -1);
+                    bool any_live = memory->get_used_cells_max_p1() != 0;
+                    for (llama_seq_id s = 0; !any_live && s < (llama_seq_id) cparams.n_seq_max; ++s) {
+                        if (memory->seq_pos_max(s) >= 0) {
+                            any_live = true;
+                        }
+                    }
+                    if (!any_live) {
+                        memory->clear(true);
+                    }
+                }
+            }
+            throw;
         }
         GGML_ASSERT(nread <= state_size);
         const size_t expected_toks = n_token_count_out ? *n_token_count_out : 0;
@@ -5423,16 +6055,28 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
         }
     }
 
-    return file.tell();
+    const size_t pos_end = file.tell();
+    if (runtime_cfg.state_io_drop_cache && file.size() >= 32u * 1024u * 1024u) {
+        file.advise_dontneed();
+    }
+
+    return pos_end;
 }
 
-size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * filepath, const llama_token * tokens, size_t n_token_count, llama_state_seq_flags flags) {
-    const std::string tmp_path = std::string(filepath) + ".tmp";
+size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * filepath, const llama_token * tokens, size_t n_token_count, llama_state_seq_flags flags, size_t prealloc_bytes, bool atomic_rename, bool already_synced) {
+    const std::string write_path = atomic_rename ? (std::string(filepath) + ".tmp") : std::string(filepath);
     size_t res = 0;
+
+    if (!already_synced) {
+        synchronize();
+    }
 
     try {
         {
-            llama_file file(tmp_path.c_str(), "wb");
+            llama_file file(write_path.c_str(), "wb", /*use_direct_io=*/ false, /*buffer_size=*/ 2u * 1024u * 1024u);
+            if (prealloc_bytes > 0) {
+                file.preallocate(prealloc_bytes);
+            }
 
             file.write_u32(LLAMA_STATE_SEQ_MAGIC);
             file.write_u32(LLAMA_STATE_SEQ_VERSION);
@@ -5446,24 +6090,25 @@ size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * file
             // save the context state using stream saving
             llama_io_write_file io(&file);
             state_seq_write_data(io, seq_id, flags);
+            file.flush();
 
             res = file.tell();
             GGML_ASSERT(res == sizeof(uint32_t) * 3 + sizeof(llama_token) * n_token_count + io.n_bytes());
         }
 
-        if (std::rename(tmp_path.c_str(), filepath) != 0) {
-            std::remove(tmp_path.c_str());
-            throw std::runtime_error(format("failed to atomically rename '%s' to '%s'", tmp_path.c_str(), filepath));
+        if (atomic_rename && std::rename(write_path.c_str(), filepath) != 0) {
+            std::remove(write_path.c_str());
+            throw std::runtime_error(format("failed to atomically rename '%s' to '%s'", write_path.c_str(), filepath));
         }
     } catch (...) {
-        std::remove(tmp_path.c_str());
+        std::remove(write_path.c_str());
         throw;
     }
 
     if ((flags & LLAMA_STATE_SEQ_FLAGS_RELEASE_BUFFERS) != 0 && memory != nullptr) {
         memory->release_buffers();
         graph_cache_invalidate();
-        mem_buf_gen_prev = memory->buffer_generation();
+        last_layout_epoch = current_layout_epoch();
     }
 
     return res;
@@ -5484,6 +6129,9 @@ size_t llama_context::state_write_data(llama_io_write_i & io) {
     if (memory != nullptr) {
         if (!ensure_kv_resident_from_idle_offload()) {
             throw std::runtime_error("failed to restore idle-offloaded KV state before state_write");
+        }
+        if (!flush_pending_gdn_commit(/*sync_after=*/ true)) {
+            throw std::runtime_error("failed to flush deferred GDN state before state_write");
         }
         LLAMA_LOG_DEBUG("%s: - writing memory module\n", __func__);
         memory->state_write(io);
@@ -5515,7 +6163,7 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
                 throw std::runtime_error("failed to reallocate memory buffers before state_read");
             }
             graph_cache_invalidate();
-            mem_buf_gen_prev = memory->buffer_generation();
+            last_layout_epoch = current_layout_epoch();
         }
         LLAMA_LOG_DEBUG("%s: - reading memory module\n", __func__);
 
@@ -5531,6 +6179,9 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
     if (memory) {
         if (!ensure_kv_resident_from_idle_offload()) {
             throw std::runtime_error("failed to restore idle-offloaded KV state before state_seq_write");
+        }
+        if (!flush_pending_gdn_commit(/*sync_after=*/ true)) {
+            throw std::runtime_error("failed to flush deferred GDN state before state_seq_write");
         }
         memory->state_write(io, seq_id, flags);
     }
@@ -5550,7 +6201,7 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
                 throw std::runtime_error("failed to reallocate memory buffers before state_seq_read");
             }
             graph_cache_invalidate();
-            mem_buf_gen_prev = memory->buffer_generation();
+            last_layout_epoch = current_layout_epoch();
         }
         memory->state_read(io, seq_id, flags);
     }
@@ -6002,6 +6653,10 @@ uint32_t llama_n_rs_seq(const llama_context * ctx) {
     return ctx->get_cparams().n_rs_seq;
 }
 
+bool llama_memory_is_deferred_gdn_commit(const llama_context * ctx) {
+    return ctx != nullptr && ctx->is_deferred_gdn_commit();
+}
+
 const llama_model * llama_get_model(const llama_context * ctx) {
     return &ctx->get_model();
 }
@@ -6087,6 +6742,26 @@ int64_t llama_context::moe_total_miss() const {
     return moe_slots ? moe_slots->total_miss() : 0;
 }
 
+int32_t llama_context::moe_window_max_rows() const {
+    return (moe_slots && moe_slots->decode_window() > 0 && !moe_slots->full_resident_identity())
+        ? moe_slots->window_max_rows()
+        : 0;
+}
+
+bool llama_context::moe_get_io_telemetry(llama_moe_io_telemetry * out) const {
+    if (!moe_slots || !out || moe_slots->full_resident_identity()) {
+        return false;
+    }
+    const int32_t win_w = (int32_t) moe_slots->decode_window();
+    out->total_unique      = moe_slots->total_unique();
+    out->total_miss        = moe_slots->total_demand_miss();
+    out->total_wait_ns     = moe_slots->total_wait_ns();
+    out->total_pread_bytes = moe_slots->total_pread_bytes();
+    out->window_width      = win_w;
+    out->window_max_rows   = win_w > 0 ? (int32_t) moe_slots->window_max_rows() : 0;
+    return true;
+}
+
 size_t llama_context::moe_pool_bytes() const {
     return moe_slots ? moe_slots->pool_bytes() : 0;
 }
@@ -6100,12 +6775,21 @@ size_t llama_context::moe_window_bytes() const {
 }
 
 bool llama_context::moe_resize_window(int32_t width) {
-    return moe_slots && moe_slots->resize_decode_window((int) width);
+    if (!moe_slots) {
+        return false;
+    }
+    if (!moe_step_ledger.empty()) {
+        synchronize();
+    }
+    return moe_slots->resize_decode_window((int) width);
 }
 
 bool llama_context::moe_resize_window_layers(const int32_t * widths, int32_t n_widths) {
     if (!moe_slots || !widths || n_widths <= 0) {
         return false;
+    }
+    if (!moe_step_ledger.empty()) {
+        synchronize();
     }
     return moe_slots->resize_decode_window_layers(
         std::vector<int32_t>(widths, widths + n_widths));
@@ -6132,41 +6816,21 @@ size_t llama_context::moe_restore_window_slabs(size_t target_bytes) {
 }
 
 namespace {
-static bool kv_pressure_env_flag(const char * name, bool default_val) {
-    const char * v = std::getenv(name);
-    if (!v || !*v) {
-        return default_val;
-    }
-    if (std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 || std::strcmp(v, "TRUE") == 0 ||
-        std::strcmp(v, "yes") == 0 || std::strcmp(v, "on") == 0) {
-        return true;
-    }
-    if (std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 || std::strcmp(v, "FALSE") == 0 ||
-        std::strcmp(v, "no") == 0 || std::strcmp(v, "off") == 0) {
-        return false;
-    }
-    return std::atoi(v) != 0;
-}
-
 static int64_t kv_pressure_now_us() {
-    if (const char * v = std::getenv("LLAMA_MOE_TEST_NOW_MS"); v && *v) {
-        char * end = nullptr;
-        const long long ms = std::strtoll(v, &end, 10);
-        if (end && !*end) {
-            return (int64_t) ms * 1000;
-        }
+    // Dynamic per-step test-clock hook (mutated mid-lifetime by pressure-ladder tests).
+    int64_t ms = 0;
+    if (llama_ctx_env::try_parse_int64_exact(std::getenv("LLAMA_MOE_TEST_NOW_MS"), ms)) {
+        return ms * 1000;
     }
     return (int64_t) std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
 static long kv_pressure_read_avail_kb() {
-    if (const char * v = std::getenv("LLAMA_MOE_TEST_MEMAVAIL_KB"); v && *v) {
-        char * end = nullptr;
-        const long n = std::strtol(v, &end, 10);
-        if (end && !*end) {
-            return n;
-        }
+    // Dynamic per-step test-meminfo hook (mutated mid-lifetime by pressure-ladder tests).
+    int64_t kb_override = 0;
+    if (llama_ctx_env::try_parse_int64_exact(std::getenv("LLAMA_MOE_TEST_MEMAVAIL_KB"), kb_override)) {
+        return (long) kb_override;
     }
     FILE * f = std::fopen("/proc/meminfo", "r");
     if (!f) {
@@ -6216,18 +6880,68 @@ std::string llama_context::resolve_kv_offload_dir() const {
             return kv_pressure.offload_dir;
         }
     }
-    if (const char * env_dir = std::getenv("LLAMA_KV_OFFLOAD_DIR"); env_dir && *env_dir) {
-        return std::string(env_dir);
+    if (!runtime_cfg.kv_offload_dir.empty()) {
+        return runtime_cfg.kv_offload_dir;
     }
-    if (const char * tmp = std::getenv("TMPDIR"); tmp && *tmp) {
-        return std::string(tmp);
+    if (!runtime_cfg.tmpdir.empty()) {
+        return runtime_cfg.tmpdir;
     }
     return "/tmp";
 }
 
 void llama_context::set_kv_offload_dir(const char * dir) {
-    std::lock_guard<std::mutex> lk(pressure_stats_mu);
-    kv_pressure.offload_dir = (dir && *dir) ? std::string(dir) : std::string();
+    {
+        std::lock_guard<std::mutex> lk(pressure_stats_mu);
+        kv_pressure.offload_dir = (dir && *dir) ? std::string(dir) : std::string();
+    }
+    maybe_auto_enable_kv_streaming();
+}
+
+bool llama_context::should_auto_enable_kv_streaming() const {
+    if (runtime_cfg.kv_streaming == 0) {
+        return false;
+    }
+    if (runtime_cfg.kv_streaming == 1) {
+        return true;
+    }
+    const bool arch_eligible = (model.arch == LLM_ARCH_QWEN4EXP) ||
+            (model.arch == LLM_ARCH_QWEN35MOE) ||
+            (model.arch == LLM_ARCH_QWEN35) ||
+            runtime_cfg.kv_offload_all_arch;
+    return arch_eligible && cparams.n_ctx > 131072u;
+}
+
+bool llama_context::maybe_auto_enable_kv_streaming() {
+    if (!memory || memory->is_evicted() || !should_auto_enable_kv_streaming()) {
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(pressure_stats_mu);
+        if (kv_pressure.mode != LLAMA_KV_OFFLOAD_MODE_NONE) {
+            return false;
+        }
+    }
+    llama_kv_cache * attn_kv = get_attn_kv_cache();
+    if (!attn_kv || !attn_kv->can_enable_flash_streaming()) {
+        return false;
+    }
+    const std::string dir = resolve_kv_offload_dir();
+    if (dir.empty()) {
+        return false;
+    }
+#if !defined(_WIN32)
+    if (::access(dir.c_str(), W_OK) != 0) {
+        // Defer quietly (e.g. Android before set_kv_offload_dir provides app cache dir).
+        return false;
+    }
+#endif
+    const size_t saved = kv_flash_offload(/*idle_full_evict=*/false);
+    if (saved > 0) {
+        LLAMA_LOG_INFO("%s: auto-activated Flash KV streaming for n_ctx=%u (saved=%.2f MiB, dir=%s)\n",
+                __func__, cparams.n_ctx, saved / (1024.0 * 1024.0), dir.c_str());
+        return true;
+    }
+    return false;
 }
 
 void llama_context::set_pressure_idle(bool idle) {
@@ -6352,11 +7066,13 @@ bool llama_context::ensure_kv_resident_from_idle_offload() {
     return kv_flash_restore();
 }
 
-size_t llama_context::kv_flash_offload(bool idle_full_evict) {
+size_t llama_context::kv_flash_offload(bool idle_full_evict, bool already_synced) {
     if (!memory) {
         return 0;
     }
-    synchronize();
+    if (!already_synced) {
+        sync_backends_no_perf();
+    }
     const size_t live_prev_offloaded = sync_live_kv_offload_state();
 
     const std::string dir = resolve_kv_offload_dir();
@@ -6381,13 +7097,14 @@ size_t llama_context::kv_flash_offload(bool idle_full_evict) {
         }
         const std::string path = dir + sep + "llama_kv_idle_" + std::to_string((long long) getpid()) +
                 "_" + std::to_string((unsigned long long) seq) + ".bin";
-        const bool compact_recr = kv_pressure_env_flag("LLAMA_KV_OFFLOAD_IDLE_COMPACT", true);
+        const bool compact_recr = runtime_cfg.kv_offload_idle_compact;
         const llama_state_seq_flags flags =
                 LLAMA_STATE_SEQ_FLAGS_RELEASE_BUFFERS |
                 (compact_recr ? LLAMA_STATE_SEQ_FLAGS_COMPACT_RECURRENT : 0u);
         size_t written = 0;
         try {
-            written = state_seq_save_file(/*seq_id=*/ -1, path.c_str(), nullptr, 0, flags);
+            written = state_seq_save_file(/*seq_id=*/ -1, path.c_str(), nullptr, 0, flags,
+                    /*prealloc_bytes=*/ 0, /*atomic_rename=*/ true, /*already_synced=*/ true);
         } catch (const std::exception & e) {
             LLAMA_LOG_WARN("%s: Tier 2 idle Flash KV offload failed at '%s': %s\n",
                     __func__, path.c_str(), e.what());
@@ -6414,7 +7131,7 @@ size_t llama_context::kv_flash_offload(bool idle_full_evict) {
             std::remove(old_idle_path.c_str());
         }
         graph_cache_invalidate();
-        mem_buf_gen_prev = memory->buffer_generation();
+        last_layout_epoch = current_layout_epoch();
         LLAMA_LOG_INFO("%s: Tier 2 idle Flash KV offload succeeded (freed=%.2f MiB, total_offloaded=%.2f MiB, "
                        "file=%.2f MiB, compact=%d, path=%s)\n",
                        __func__, live_before / (1024.0 * 1024.0),
@@ -6443,11 +7160,11 @@ size_t llama_context::kv_flash_offload(bool idle_full_evict) {
         kv_pressure.offloaded_bytes = saved;
     }
     graph_cache_invalidate();
-    mem_buf_gen_prev = memory->buffer_generation();
+    last_layout_epoch = current_layout_epoch();
     return saved;
 }
 
-bool llama_context::kv_flash_restore() {
+bool llama_context::kv_flash_restore(bool already_synced) {
     (void) sync_live_kv_offload_state();
     llama_kv_offload_mode cur_mode = LLAMA_KV_OFFLOAD_MODE_NONE;
     std::string idle_path;
@@ -6462,7 +7179,9 @@ bool llama_context::kv_flash_restore() {
     if (!memory) {
         return false;
     }
-    synchronize();
+    if (!already_synced) {
+        sync_backends_no_perf();
+    }
 
     if (cur_mode == LLAMA_KV_OFFLOAD_MODE_STREAMING) {
         llama_kv_cache * attn_kv = get_attn_kv_cache();
@@ -6481,7 +7200,7 @@ bool llama_context::kv_flash_restore() {
             }
         }
         graph_cache_invalidate();
-        mem_buf_gen_prev = memory->buffer_generation();
+        last_layout_epoch = current_layout_epoch();
         return true;
     }
 
@@ -6495,7 +7214,7 @@ bool llama_context::kv_flash_restore() {
         bool load_failed = false;
         try {
             n_read = state_seq_load_file(/*seq_id=*/ -1, idle_path.c_str(),
-                    nullptr, 0, &n_tok_dummy, /*flags=*/ 0);
+                    nullptr, 0, &n_tok_dummy, /*flags=*/ 0, /*already_synced=*/ true);
         } catch (const std::exception & e) {
             LLAMA_LOG_ERROR("%s: failed to reload idle Flash KV state from '%s': %s\n",
                     __func__, idle_path.c_str(), e.what());
@@ -6511,7 +7230,7 @@ bool llama_context::kv_flash_restore() {
                 // Wipe any partially populated KV/RS cells so callers never observe half-corrupt state.
                 memory->clear(false);
                 graph_cache_invalidate();
-                mem_buf_gen_prev = memory->buffer_generation();
+                last_layout_epoch = current_layout_epoch();
                 std::remove(idle_path.c_str());
                 {
                     std::lock_guard<std::mutex> lk(pressure_stats_mu);
@@ -6541,7 +7260,7 @@ bool llama_context::kv_flash_restore() {
             }
         }
         graph_cache_invalidate();
-        mem_buf_gen_prev = memory->buffer_generation();
+        last_layout_epoch = current_layout_epoch();
         return true;
     }
 
@@ -6629,15 +7348,15 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
     }
 
     const auto wall_t0 = std::chrono::steady_clock::now();
-    const bool kv_first = kv_pressure_env_flag("LLAMA_KV_FIRST_PRESSURE", true);
+    const bool kv_first = runtime_cfg.kv_first_pressure;
     if (!kv_first) {
         if (!has_tier3) {
             return 0;
         }
-        if (elastic_compute_grown) {
-            shrink_elastic_compute("pressure_step", /*restore_chunks=*/false);
-        }
         synchronize();
+        if (elastic_compute_grown) {
+            shrink_elastic_compute("pressure_step", /*restore_chunks=*/false, /*already_synced=*/true);
+        }
         const int64_t rc = run_tier3_moe_step(low_mb, high_mb, need_mb, cooldown_ms);
         const bool shrunk_now = is_tier3_moe_shrunk();
         {
@@ -6696,11 +7415,16 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
         return delta;
     };
 
+    auto reset_kv_restore_timer = [&]() {
+        std::lock_guard<std::mutex> lk(pressure_stats_mu);
+        kv_pressure.kv_restore_high_since_us = 0;
+    };
+
     // ------------------------------------------------------------------
     // SHRINK PATH (avail_mb < low_mb): Strict Tier 1 -> Tier 2 -> Tier 3
     // ------------------------------------------------------------------
     if (avail_mb < low_mb) {
-        kv_pressure.kv_restore_high_since_us = 0;
+        reset_kv_restore_timer();
         synchronize();
 
         const size_t deficit_bytes = (size_t) ((int64_t) low_mb * 1024 - avail_kb) * 1024ULL;
@@ -6708,7 +7432,7 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
         // Tier 1: Lossless zero-slowdown reclaim (elastic compute buffer + unused paged KV pages)
         size_t tier1_compute_freed = 0;
         if (elastic_compute_grown) {
-            tier1_compute_freed = shrink_elastic_compute("pressure_step_tier1", /*restore_chunks=*/false);
+            tier1_compute_freed = shrink_elastic_compute("pressure_step_tier1", /*restore_chunks=*/false, /*already_synced=*/true);
         }
         size_t tier1_kv_freed = 0;
         if (memory && !memory->is_evicted()) {
@@ -6736,12 +7460,10 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
                 std::lock_guard<std::mutex> lk(pressure_stats_mu);
                 want_idle_now = kv_pressure.pressure_idle;
             }
-            if (const char * fm = std::getenv("LLAMA_KV_OFFLOAD_FORCE_MODE"); fm && *fm) {
-                if (std::strcmp(fm, "idle") == 0) {
-                    want_idle_now = true;
-                } else if (std::strcmp(fm, "streaming") == 0) {
-                    want_idle_now = false;
-                }
+            if (runtime_cfg.kv_offload_force_mode == llama_kv_offload_force_mode::idle) {
+                want_idle_now = true;
+            } else if (runtime_cfg.kv_offload_force_mode == llama_kv_offload_force_mode::streaming) {
+                want_idle_now = false;
             }
             if (!want_idle_now) {
                 tier2_qsa_cache_freed = attn_kv->release_flash_qsa_cache();
@@ -6761,7 +7483,7 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
         const bool arch_eligible = (model.arch == LLM_ARCH_QWEN4EXP) ||
                 (model.arch == LLM_ARCH_QWEN35MOE) ||
                 (model.arch == LLM_ARCH_QWEN35) ||
-                kv_pressure_env_flag("LLAMA_KV_OFFLOAD_ALL_ARCH", false);
+                runtime_cfg.kv_offload_all_arch;
         if (arch_eligible && memory && !memory->is_evicted()) {
             bool want_idle_evict = false;
             llama_kv_offload_mode mode_cur = LLAMA_KV_OFFLOAD_MODE_NONE;
@@ -6770,12 +7492,10 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
                 want_idle_evict = kv_pressure.pressure_idle;
                 mode_cur        = kv_pressure.mode;
             }
-            if (const char * fm = std::getenv("LLAMA_KV_OFFLOAD_FORCE_MODE"); fm && *fm) {
-                if (std::strcmp(fm, "idle") == 0) {
-                    want_idle_evict = true;
-                } else if (std::strcmp(fm, "streaming") == 0) {
-                    want_idle_evict = false;
-                }
+            if (runtime_cfg.kv_offload_force_mode == llama_kv_offload_force_mode::idle) {
+                want_idle_evict = true;
+            } else if (runtime_cfg.kv_offload_force_mode == llama_kv_offload_force_mode::streaming) {
+                want_idle_evict = false;
             }
 
             const bool can_try_tier2 = want_idle_evict
@@ -6783,19 +7503,8 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
                 : (mode_cur == LLAMA_KV_OFFLOAD_MODE_NONE);
 
             if (can_try_tier2) {
-                size_t min_bytes = 32ULL * 1024ULL * 1024ULL; // default 32 MiB
-                if (const char * eb = std::getenv("LLAMA_KV_OFFLOAD_MIN_BYTES"); eb && *eb) {
-                    const long long v = std::strtoll(eb, nullptr, 10);
-                    if (v >= 0) min_bytes = (size_t) v;
-                } else if (const char * em = std::getenv("LLAMA_KV_OFFLOAD_MIN_MB"); em && *em) {
-                    const long long v = std::strtoll(em, nullptr, 10);
-                    if (v >= 0) min_bytes = (size_t) v * 1024ULL * 1024ULL;
-                }
-                uint32_t min_tokens = 2048u;
-                if (const char * et = std::getenv("LLAMA_KV_OFFLOAD_MIN_TOKENS"); et && *et) {
-                    const long v = std::strtol(et, nullptr, 10);
-                    if (v >= 0) min_tokens = (uint32_t) v;
-                }
+                const size_t   min_bytes  = runtime_cfg.kv_offload_min_bytes;
+                const uint32_t min_tokens = runtime_cfg.kv_offload_min_tokens;
 
                 llama_kv_cache * attn_kv = get_attn_kv_cache();
                 const uint32_t n_kv_live = attn_kv ? attn_kv->get_used_cells_max_p1() : 0;
@@ -6807,7 +7516,7 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
                         (reclaimable >= min_bytes || n_kv_live >= min_tokens);
 
                 if (meets_threshold) {
-                    const size_t tier2_freed = kv_flash_offload(want_idle_evict);
+                    const size_t tier2_freed = kv_flash_offload(want_idle_evict, /*already_synced=*/true);
                     if (tier2_freed > 0) {
                         {
                             std::lock_guard<std::mutex> lk(pressure_stats_mu);
@@ -6851,17 +7560,24 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
     // Strict reverse order: MoE expert slots FIRST, Flash KV SECOND!
     // ------------------------------------------------------------------
     if (avail_mb >= restore_high_mb) {
-        synchronize();
+        bool synced = false;
+        auto ensure_synced = [&]() {
+            if (!synced) {
+                synchronize();
+                synced = true;
+            }
+        };
 
         // Step R1: Restore MoE expert slots FIRST (largest decode tok/s recovery)
         const bool moe_shrunk_before = is_tier3_moe_shrunk();
         if (has_tier3) {
+            ensure_synced();
             const int64_t moe_rc = run_tier3_moe_step(low_mb, high_mb, need_mb, cooldown_ms);
             if (moe_rc < 0) {
-                kv_pressure.kv_restore_high_since_us = 0;
                 const bool shrunk_after = is_tier3_moe_shrunk();
                 {
                     std::lock_guard<std::mutex> lk(pressure_stats_mu);
+                    kv_pressure.kv_restore_high_since_us = 0;
                     if (shrunk_after) {
                         kv_pressure.last_tier = LLAMA_PRESSURE_TIER_MOE_EXPERT_SHRINK;
                     } else if (kv_pressure.mode != LLAMA_KV_OFFLOAD_MODE_NONE) {
@@ -6874,44 +7590,57 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
             }
             if (moe_shrunk_before || is_tier3_moe_shrunk()) {
                 // MoE is still below full capacity (e.g., waiting for cooldown): do NOT restore KV ahead of MoE!
-                kv_pressure.kv_restore_high_since_us = 0;
+                reset_kv_restore_timer();
                 return finish(0);
             }
         }
 
-        // Step R2: MoE slots are at 100% full capacity — now restore Flash KV back into RAM if headroom allows
+        // Step R2: MoE slots are at 100% full capacity — now restore Flash KV back into RAM if headroom allows.
+        // Keep streaming pinned when auto-enabled for ultra-long contexts (>128K) or LLAMA_KV_STREAMING=1
+        // so background pressure polls never pull a multi-GB 1M KV cache back into RAM.
         llama_kv_offload_mode mode_cur = LLAMA_KV_OFFLOAD_MODE_NONE;
         {
             std::lock_guard<std::mutex> lk(pressure_stats_mu);
             mode_cur = kv_pressure.mode;
         }
-        if (mode_cur != LLAMA_KV_OFFLOAD_MODE_NONE) {
+        const bool streaming_pinned =
+            (mode_cur == LLAMA_KV_OFFLOAD_MODE_STREAMING) && should_auto_enable_kv_streaming();
+        if (mode_cur != LLAMA_KV_OFFLOAD_MODE_NONE && !streaming_pinned) {
             const size_t restore_bytes = live_offloaded;
             const int64_t reserve_kb = restore_high_mb * 1024;
             const int64_t need_kv_kb = (int64_t) ((restore_bytes + 1023) / 1024);
             if (avail_kb < reserve_kb + need_kv_kb) {
-                kv_pressure.kv_restore_high_since_us = 0;
+                reset_kv_restore_timer();
                 return finish(0);
             }
             const int64_t cooldown_us = (int64_t) std::max(0, cooldown_ms) * 1000;
             if (cooldown_us > 0) {
-                if (kv_pressure.kv_restore_high_since_us == 0) {
-                    kv_pressure.kv_restore_high_since_us = now_us;
-                    return finish(0);
-                }
-                if (now_us - kv_pressure.kv_restore_high_since_us < cooldown_us) {
-                    return finish(0);
-                }
-            }
-            if (kv_flash_restore()) {
-                kv_pressure.kv_restore_high_since_us = 0;
+                bool cooldown_pending = false;
                 {
                     std::lock_guard<std::mutex> lk(pressure_stats_mu);
+                    if (kv_pressure.kv_restore_high_since_us == 0) {
+                        kv_pressure.kv_restore_high_since_us = now_us;
+                        cooldown_pending = true;
+                    } else if (now_us - kv_pressure.kv_restore_high_since_us < cooldown_us) {
+                        cooldown_pending = true;
+                    }
+                }
+                if (cooldown_pending) {
+                    return finish(0);
+                }
+            }
+            ensure_synced();
+            const bool restored = kv_flash_restore(/*already_synced=*/true);
+            {
+                std::lock_guard<std::mutex> lk(pressure_stats_mu);
+                kv_pressure.kv_restore_high_since_us = 0;
+                if (restored) {
                     kv_pressure.last_tier = LLAMA_PRESSURE_TIER_NONE;
                 }
+            }
+            if (restored) {
                 return finish(-(int64_t) restore_bytes);
             }
-            kv_pressure.kv_restore_high_since_us = 0;
             return finish(0);
         }
 
@@ -6923,7 +7652,7 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
     }
 
     // Hysteresis band (low_mb <= avail_mb < high_mb + need_mb): preserve existing pool pre-grow / idle pool trim
-    kv_pressure.kv_restore_high_since_us = 0;
+    reset_kv_restore_timer();
     if (moe_slots) {
         synchronize();
         return finish(moe_slots->pressure_step(low_mb, high_mb, need_mb, cooldown_ms));
@@ -6977,6 +7706,14 @@ int64_t llama_moe_total_unique(const llama_context * ctx) {
 
 int64_t llama_moe_total_miss(const llama_context * ctx) {
     return ctx ? ctx->moe_total_miss() : 0;
+}
+
+int32_t llama_moe_window_max_rows(const llama_context * ctx) {
+    return ctx ? ctx->moe_window_max_rows() : 0;
+}
+
+bool llama_moe_get_io_telemetry(const llama_context * ctx, struct llama_moe_io_telemetry * out) {
+    return ctx ? ctx->moe_get_io_telemetry(out) : false;
 }
 
 size_t llama_moe_pool_bytes(const llama_context * ctx) {
@@ -7066,11 +7803,19 @@ llama_pressure_stats llama_context_get_pressure_stats(const llama_context * ctx)
 }
 
 size_t llama_context_kv_flash_offload(llama_context * ctx, bool idle_full_evict) {
-    return ctx ? ctx->kv_flash_offload(idle_full_evict) : 0;
+    if (!ctx) {
+        return 0;
+    }
+    ctx->synchronize();
+    return ctx->kv_flash_offload(idle_full_evict, /*already_synced=*/true);
 }
 
 bool llama_context_kv_flash_restore(llama_context * ctx) {
-    return ctx ? ctx->kv_flash_restore() : false;
+    if (!ctx) {
+        return false;
+    }
+    ctx->synchronize();
+    return ctx->kv_flash_restore(/*already_synced=*/true);
 }
 
 bool llama_context_kv_ensure_resident(llama_context * ctx) {
@@ -7165,6 +7910,12 @@ void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool valu
     ctx->set_embeddings_layer_inp(lid, value);
 }
 
+void llama_set_embeddings_layer_inp_skip(llama_context * ctx, bool skip) {
+    if (ctx) {
+        ctx->set_embeddings_layer_inp_skip(skip);
+    }
+}
+
 void llama_sched_reserve(llama_context * ctx) {
     ctx->sched_reserve();
 }
@@ -7216,6 +7967,18 @@ void llama_context::moe_spec_feedback(int32_t n_accepted) {
 void llama_moe_spec_feedback(struct llama_context * ctx, int32_t n_accepted) {
     if (ctx) {
         ctx->moe_spec_feedback(n_accepted);
+    }
+}
+
+void llama_context::moe_prefetch_anchor(const llama_token * tokens, int32_t n_tokens) {
+    if (moe_slots && tokens && n_tokens > 0) {
+        moe_slots->prefetch_anchor(tokens, n_tokens);
+    }
+}
+
+void llama_moe_prefetch_anchor(struct llama_context * ctx, const llama_token * tokens, int32_t n_tokens) {
+    if (ctx) {
+        ctx->moe_prefetch_anchor(tokens, n_tokens);
     }
 }
 

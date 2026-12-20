@@ -1,4 +1,5 @@
 #include "models.h"
+#include "../llama-residual-proj.h"
 #include "llama-memory-recurrent.h"
 #include "llama-moe-experts.h"
 #include "llama-moe-slot.h"
@@ -202,6 +203,10 @@ llama_model_qwen35moe::graph::graph(const llama_model & model, const llm_graph_p
             cur = build_layer_attn(inp->get_attn(), cur, inp_pos, sections, il);
         }
 
+        if (params.residual_proj && params.residual_proj_scale != 0.0f) {
+            cur = params.residual_proj->apply_attn(ctx0, cur, il, params.residual_proj_scale);
+        }
+
         if (il == n_transformer_layers - 1 && inp_out_ids && cparams.embeddings_pre_norm_masked) {
             cur   = ggml_get_rows(ctx0, cur, inp_out_ids);
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
@@ -221,6 +226,9 @@ llama_model_qwen35moe::graph::graph(const llama_model & model, const llm_graph_p
         ggml_tensor * router_logits = build_expert_lookahead(model, attn_post_norm, il, n_layer, model.layers[il].ffn_gate_inp);
         // MOE FFN layer
         cur = build_layer_ffn(attn_post_norm, il, router_logits);
+        if (params.residual_proj && params.residual_proj_scale != 0.0f) {
+            cur = params.residual_proj->apply_ffn(ctx0, cur, il, params.residual_proj_scale);
+        }
         cb(cur, "ffn_out", il);
 
         // Residual connection for FFN - add to the tensor from before post_attention_layernorm
@@ -587,12 +595,12 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn(ggml_tensor * cur, c
 
     // MoE-SSD 阶段选张量：decode 用每层独立的窗口张量（base 上的 view），
     // prefill 用共享窗口。两者 ne[2] 不同，所以必须由阶段决定，不能共用。
-    const auto & L = model.layers[il];
     const bool use_dec_window = use_moe_decode_window(cur);
-    ggml_tensor * p_up   = use_dec_window && L.ffn_up_exps_dec      ? L.ffn_up_exps_dec      : L.ffn_up_exps;
-    ggml_tensor * p_gate = use_dec_window && L.ffn_gate_exps_dec    ? L.ffn_gate_exps_dec    : L.ffn_gate_exps;
-    ggml_tensor * p_down = use_dec_window && L.ffn_down_exps_dec    ? L.ffn_down_exps_dec    : L.ffn_down_exps;
-    ggml_tensor * p_gu   = use_dec_window && L.ffn_gate_up_exps_dec ? L.ffn_gate_up_exps_dec : L.ffn_gate_up_exps;
+    const auto views = moe_routed_views(model, il, use_dec_window);
+    ggml_tensor * p_up   = views.up;
+    ggml_tensor * p_gate = views.gate;
+    ggml_tensor * p_down = views.down;
+    ggml_tensor * p_gu   = views.gate_up;
 
     // Schedule shared expert before build_moe_ffn (matching qwen4exp) so its compute
     // overlaps with Layer L MoE prefill prefetch AND its gate+add sits right after

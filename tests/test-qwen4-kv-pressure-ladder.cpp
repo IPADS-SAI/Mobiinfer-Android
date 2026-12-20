@@ -871,8 +871,10 @@ static void test_streaming_speculative_verify_rollback(const std::string & tmp_d
     std::printf("  [SpecVerify] B1 prefetch_reqs=%llu B2 qsa_gather_calls=%llu max_diff=%.3e\n",
             (unsigned long long) st.streamer_prefetch_reqs,
             (unsigned long long) st.streamer_qsa_gather_calls, dmax);
-    check(st.streamer_prefetch_reqs > 0, "Test 7 exercised B1 dense path on multi-row verify");
-    check(st.streamer_qsa_gather_calls > 0, "Test 7 exercised B2 QSA path on 1-token decode");
+    check(st.streamer_prefetch_reqs == 0,
+          "Test 7 multi-row verify above QSA threshold uses B2 sparse gather instead of dense B1 sweeps");
+    check(st.streamer_qsa_gather_calls >= 40,
+          "Test 7 exercised B2 QSA path across multi-row speculative verify + post-rollback 1-tok decode");
 
     check(llama_context_kv_flash_restore(ctx.get()), "Test 7 restore back to RAM ok");
 }
@@ -1546,6 +1548,130 @@ static void test_b2_qsa_hot_block_cache_e2e_and_pressure_release(const std::stri
     check(count_files_in_dir(tmp_dir) == 0, "Test 14 zero leaked backing files");
 }
 
+// ---------------------------------------------------------------------------
+// Test 15: Upfront Auto-Activation (>128K / 1M + LLAMA_KV_STREAMING), Step R2 Pin,
+//          Mode B2 QSA Block-Sparse Prefill + Paged Growth & Zero Flash-File Leak
+// ---------------------------------------------------------------------------
+static void test_upfront_auto_streaming_1m_and_b2_prefill(const std::string & tmp_dir) {
+    std::printf("\n=== Test 15: Upfront Auto-Streaming (1M / LLAMA_KV_STREAMING) + B2 Prefill + Zero Leak ===\n");
+    reset_pressure_env();
+    setenv("LLAMA_KV_OFFLOAD_QSA_MIN_TOKENS", "24", 1);
+
+    // 15A: Auto-activation on Qwen4 hybrid when n_ctx > 131072 (full 1,048,576 = 1M!)
+    {
+        auto gguf_1m = build_qwen4_gguf(/*n_layer=*/16, /*n_ctx=*/1048576);
+        auto model_1m = init_cpu_model(gguf_1m.get(), 1515);
+        check(model_1m != nullptr, "Test 15A 1M synthetic Qwen4 model init ok");
+
+        // Deferred dir path (simulates Android App where /tmp is absent/unwritable before set_kv_offload_dir):
+        setenv("LLAMA_KV_OFFLOAD_DIR", "/nonexistent_android_tmp_dir_test_15", 1);
+        auto cparams = make_qwen4_cparams(1048576, GGML_TYPE_Q8_0, /*paged=*/true, /*page_size=*/256);
+        cparams.kv_paged_init_pages = 2;
+        llama_context_ptr ctx_1m(llama_init_from_model(model_1m.get(), cparams));
+        check(ctx_1m != nullptr, "Test 15A 1M context init ok");
+        check(llama_context_get_pressure_stats(ctx_1m.get()).kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_NONE,
+              "Test 15A defers cleanly when initial offload dir is unwritable");
+
+        // Providing writable app cache dir immediately auto-activates streaming upfront!
+        unsetenv("LLAMA_KV_OFFLOAD_DIR");
+        llama_context_set_kv_offload_dir(ctx_1m.get(), tmp_dir.c_str());
+        const auto st0 = llama_context_get_pressure_stats(ctx_1m.get());
+        check(st0.kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_STREAMING && st0.kv_offloaded_bytes > 0,
+              "Test 15A set_kv_offload_dir auto-activates Flash KV streaming upfront at n_ctx=1M");
+        check(count_files_in_dir(tmp_dir) == 0,
+              "Test 15A unlink_on_open leaves 0 visible .bin files even while 1M streaming is active");
+
+        // Step R2 pin: pressure poll with huge MemAvailable MUST NOT disable 1M streaming!
+        setenv("LLAMA_KV_PRESSURE_TEST_AVAIL_MB", "12000", 1);
+        const int64_t r2_rc = llama_moe_pressure_step(ctx_1m.get(), 600, 1200, 256, 0);
+        check(r2_rc == 0 && llama_context_get_pressure_stats(ctx_1m.get()).kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_STREAMING,
+              "Test 15A Step R2 keeps 1M auto-streaming pinned under abundant MemAvailable");
+        unsetenv("LLAMA_KV_PRESSURE_TEST_AVAIL_MB");
+
+        // Opt-out via LLAMA_KV_STREAMING=0 keeps 1M resident if explicitly requested
+        setenv("LLAMA_KV_OFFLOAD_DIR", tmp_dir.c_str(), 1);
+        setenv("LLAMA_KV_STREAMING", "0", 1);
+        llama_context_ptr ctx_optout(llama_init_from_model(model_1m.get(), cparams));
+        check(ctx_optout != nullptr &&
+              llama_context_get_pressure_stats(ctx_optout.get()).kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_NONE,
+              "Test 15A LLAMA_KV_STREAMING=0 cleanly opts out of 1M auto-activation");
+        unsetenv("LLAMA_KV_STREAMING");
+        unsetenv("LLAMA_KV_OFFLOAD_DIR");
+    }
+
+    // 15B: Explicit LLAMA_KV_STREAMING=1 upfront + Mode B2 QSA multi-chunk prefill + paged growth + clear()
+    {
+        auto gguf = build_qwen4_gguf(/*n_layer=*/16, /*n_ctx=*/1024);
+        auto model = init_cpu_model(gguf.get(), 1516);
+        check(model != nullptr, "Test 15B model init ok");
+
+        auto cparams = make_qwen4_cparams(1024, GGML_TYPE_Q8_0, /*paged=*/true, /*page_size=*/64);
+        cparams.kv_paged_init_pages = 1; // start at 64 cells, force multiple paged growths under streaming!
+
+        unsetenv("LLAMA_KV_STREAMING");
+        llama_context_ptr ctx_ref(llama_init_from_model(model.get(), cparams));
+
+        setenv("LLAMA_KV_OFFLOAD_DIR", tmp_dir.c_str(), 1);
+        setenv("LLAMA_KV_STREAMING", "1", 1);
+        llama_context_ptr ctx_str(llama_init_from_model(model.get(), cparams));
+        unsetenv("LLAMA_KV_STREAMING");
+        unsetenv("LLAMA_KV_OFFLOAD_DIR");
+
+        check(ctx_ref && ctx_str, "Test 15B contexts initialized");
+        check(llama_context_get_pressure_stats(ctx_str.get()).kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_STREAMING,
+              "Test 15B LLAMA_KV_STREAMING=1 activates streaming upfront during context init");
+
+        // Multi-chunk prefill (40 + 48 + 48 + 48 = 184 tokens, growing paged KV 64 -> 128 -> 192 -> 256!)
+        // Chunks 2..4 all have n_live_before > 24 -> exercises Mode B2 QSA block-sparse prefill!
+        llama_pos pos = 0;
+        const int chunk_sizes[] = { 40, 48, 48, 48 };
+        std::vector<float> last_ref, last_str;
+        for (int ci = 0; ci < 4; ++ci) {
+            std::vector<llama_token> chunk(chunk_sizes[ci]);
+            for (int i = 0; i < chunk_sizes[ci]; ++i) {
+                chunk[i] = (llama_token) (((pos + i) * 19 + 11) % 126 + 1);
+            }
+            last_ref = decode_tokens_and_get_last_logits(ctx_ref.get(), model.get(), chunk, pos);
+            last_str = decode_tokens_and_get_last_logits(ctx_str.get(), model.get(), chunk, pos);
+            float dmax = 0.0f; double drms = 0.0;
+            compare_logits(last_ref, last_str, dmax, drms);
+            check(dmax == 0.0f, "Test 15B B2 QSA prefill chunk + paged growth logits 0.000e+00");
+            pos += chunk_sizes[ci];
+        }
+
+        const auto st_pf = llama_context_get_pressure_stats(ctx_str.get());
+        std::printf("  [Upfront B2 Prefill] qsa_gather_calls=%llu prefetch_reqs=%llu bytes_read=%llu saved=%zu\n",
+                (unsigned long long) st_pf.streamer_qsa_gather_calls,
+                (unsigned long long) st_pf.streamer_prefetch_reqs,
+                (unsigned long long) st_pf.streamer_bytes_read,
+                (size_t) st_pf.kv_offloaded_bytes);
+        check(st_pf.streamer_qsa_gather_calls >= 12,
+              "Test 15B B2 QSA prefill exercised all 4 FA layers across chunks 2..4");
+        check(st_pf.streamer_prefetch_reqs == 0,
+              "Test 15B upfront streaming avoided dense B1 prefill sweeps above qsa_min_tokens");
+
+        // Continue 6 greedy decode steps
+        auto [rt, rl] = greedy_continue(ctx_ref.get(), model.get(), argmax_token(last_ref), pos, 6);
+        auto [st_toks, sl] = greedy_continue(ctx_str.get(), model.get(), argmax_token(last_str), pos, 6);
+        float dmax_dec = 0.0f; double drms_dec = 0.0;
+        compare_logits(rl, sl, dmax_dec, drms_dec);
+        check(dmax_dec == 0.0f && st_toks == rt, "Test 15B post-B2-prefill decode 0.000e+00 bit-exact");
+
+        // Clear (New Chat) -> reset_backing_storage() -> fresh decode still 0.000e+00!
+        llama_memory_clear(llama_get_memory(ctx_ref.get()), true);
+        llama_memory_clear(llama_get_memory(ctx_str.get()), true);
+        std::vector<llama_token> chat2 = { 5, 17, 29, 41, 53, 65, 77, 89 };
+        auto r2 = decode_tokens_and_get_last_logits(ctx_ref.get(), model.get(), chat2, 0);
+        auto s2 = decode_tokens_and_get_last_logits(ctx_str.get(), model.get(), chat2, 0);
+        float dmax_c2 = 0.0f; double drms_c2 = 0.0;
+        compare_logits(r2, s2, dmax_c2, drms_c2);
+        check(dmax_c2 == 0.0f, "Test 15B post-clear() New Chat under streaming 0.000e+00 bit-exact");
+    }
+
+    reset_pressure_env();
+    check(count_files_in_dir(tmp_dir) == 0, "Test 15 zero leaked backing files");
+}
+
 int main() {
     llama_backend_init();
     llama_log_set([](ggml_log_level level, const char * text, void *) {
@@ -1574,6 +1700,7 @@ int main() {
         test_chunked_flash_streaming_transfer_lossless(tmp_dir);
         test_idle_evict_ensure_resident_and_failure_recovery(tmp_dir);
         test_b2_qsa_hot_block_cache_e2e_and_pressure_release(tmp_dir);
+        test_upfront_auto_streaming_1m_and_b2_prefill(tmp_dir);
     } catch (const std::exception & e) {
         std::fprintf(stderr, "UNHANDLED EXCEPTION: %s\n", e.what());
         ++g_fail;

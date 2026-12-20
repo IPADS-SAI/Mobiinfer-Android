@@ -1,12 +1,19 @@
 #pragma once
 
 #include "ggml.h"
+#include "ggml-backend.h"
 #include "llama-moe-config.h"
+#include "llama-moe-step.h"
 
 #include <memory>
 #include <vector>
 
 struct llama_model;
+struct llama_moe_routed_views;
+
+namespace llama_moe {
+struct lookahead_momentum_state;
+}
 
 class llama_moe_slot_runtime {
 public:
@@ -21,10 +28,17 @@ public:
 
     bool uses_layer(int layer) const;
     bool lookahead_prefetch_enabled() const;
+    bool lookahead_momentum_enabled() const;
     bool prefill_prefetch_enabled() const;
     bool prefill_split_overlap_enabled() const;
+    bool decode_split_overlap_enabled(int layer, int n_rows) const;
     bool prefill_cache_warmed() const;
     void prefetch_first_layer(int n_rows);
+    void cancel_first_layer_prefetch();
+    void prealloc_pf_delta_pool_async();
+    void begin_ubatch(const int32_t * tokens, const int32_t * pos, int32_t n_tokens,
+                      bool single_seq = true, int32_t seq_id = 0);
+    void prefetch_anchor(const int32_t * tokens, int32_t n_tokens);
     int  lookahead_prefetch_depth() const;
     /// 提前**几层**提交 gate 预测（跨层流水的 horizon）。1 = 只预测下一层（旧行为）。
     /// 建图时按它插 horizon 个 gate，process() 时按它逐个 arm 目标层。
@@ -51,6 +65,15 @@ public:
     int32_t layer_cached_experts(int32_t layer) const;
     uint64_t layer_generation(int32_t layer) const;
     uint64_t layer_cache_digest(int32_t layer) const;
+    /// True when ALL enabled MoE layers have all [0, n_expert) experts preloaded
+    /// in identity slots (slot[e] == e) and are neither shrunk nor parked.
+    /// While active, every batch size (prefill, decode, multi-row speculative verify)
+    /// binds per-layer `.dec` identity tensors directly with zero CPU slot-map splits.
+    bool full_resident_identity() const;
+    bool layer_full_resident_identity(int layer) const;
+    /// True when elastic_compute_grow should borrow chunk_paging slabs before
+    /// growing the temporary wide-prefill compute buffer by `extra_bytes`.
+    bool should_lend_for_elastic_compute(size_t extra_bytes) const;
     /// Returns a device-resident [1, n_expert] I32 slot lookup table tensor when
     /// `layer` is eligible for zero-CPU-split DSP slot translation (all experts
     /// resident in the decode window for `n_rows`). Returns nullptr otherwise.
@@ -62,6 +85,14 @@ public:
         ggml_context * ctx,
         ggml_tensor * expert_ids,
         int layer);
+    /// Context-owned dynamic Decode views for `layer`, or nullptr when static/bank-only.
+    const llama_moe_routed_views * dec_views(int layer) const;
+
+    /// Per-submission graph step lifecycle for FIFO delayed settlement in llama_context.
+    bool begin_graph_step(uint64_t epoch, int n_rows);
+    void capture_step_state(llama_moe::step_runtime_state & out);
+    bool finish_graph_step(uint64_t epoch, bool committed, llama_moe::step_runtime_state & captured);
+
     /// Stage-2 decode-step lifecycle hooks around graph compute.
     bool begin_stage2_step(int n_rows);
     void end_stage2_step(bool ok);
@@ -84,6 +115,9 @@ public:
     size_t pool_bytes() const;
     int64_t total_unique() const;
     int64_t total_miss() const;
+    int64_t total_demand_miss() const;
+    int64_t total_wait_ns() const;
+    int64_t total_pread_bytes() const;
     size_t pressure_full_bytes() const;
     static void map_custom_deferred(ggml_tensor * dst, const ggml_tensor * a, const ggml_tensor * b,
                                     int ith, int nth, void * userdata);
@@ -91,13 +125,15 @@ public:
     // Safe between llama_decode calls; in-flight prefetch is drained first.
     void set_lookahead_prefetch_depth(int depth);
     void set_lookahead_pred(ggml_tensor * pred_ids);
+    /// Per-context 2-bank state for optional trained expert predictor `_prev`
+    /// terms (e.g. minicpm5_moe). Lazily allocated in `buft` and zero-filled.
+    ggml_tensor * predictor_state(int64_t ne0, int64_t ne1, ggml_backend_buffer_type_t buft);
+    uint64_t & predictor_step();
     ggml_tensor * build_slot_ids_tensor(
         ggml_context * ctx,
         ggml_tensor * expert_ids,
         int layer, bool deferred);
-    // Backward-compatible overloads used by the pre-A2 call sites. The merged
-    // tree keeps the branch's deferred list implementation; `deferred` is
-    // accepted for API compatibility and ignored here.
+    // Non-deferred overload for callers that do not emit a matmul_split Phase B trigger.
     ggml_tensor * build_slot_ids_tensor(
         ggml_context * ctx,
         ggml_tensor * expert_ids,
@@ -143,6 +179,12 @@ public:
     ggml_tensor * build_prefill_phase_b(ggml_context * ctx, ggml_tensor * ids_a,
                                         ggml_tensor * dep, int layer);
     void process_prefill_phase_b(int layer, ggml_tensor * ids_b);
+    ggml_tensor * build_decode_phase_a(ggml_context * ctx, ggml_tensor * expert_ids, int layer);
+    ggml_tensor * build_decode_phase_b(ggml_context * ctx, ggml_tensor * ids_a,
+                                       ggml_tensor * dep, int layer);
+    void process_decode_phase_a(int layer, const ggml_tensor * expert_ids, ggml_tensor * ids_a,
+                                const ggml_tensor * lookahead_pred = nullptr);
+    void process_decode_phase_b(int layer, ggml_tensor * ids_b);
     /// 末尾保留多少个位置用于「延后读取」。0 = 关闭 A2。
     int  matmul_split() const;
 
@@ -156,6 +198,7 @@ public:
     /// 调用期间不得有 decode 在飞（App：mmproj 卸载后、prefill 前）。
     void prewarm_experts();
     int32_t prefill_warm_rows() const;
+    bool prefill_warm_enabled() const;
     void set_prefill_warm_enabled(bool enabled);
     // Post-verify feedback: demote newly-missed experts loaded solely for rejected speculative rows (> n_accepted).
     void spec_feedback(int32_t n_accepted);
@@ -171,6 +214,9 @@ public:
     static bool should_prefill_prefetch_all(int32_t n_rows, int threshold) {
         return llama_moe::config::should_prefill_prefetch_all(n_rows, threshold);
     }
+    int  prefill_prefetch_all_rows_for_chunk() const;
+    int  prefill_prefetch_topk_for_chunk(int32_t n_rows, int32_t n_expert_used) const;
+    bool prefill_adaptive_io_enabled() const;
 
 private:
     static void map_custom_slab(
@@ -213,7 +259,33 @@ private:
         int ith,
         int nth,
         void * userdata);
+    static void map_custom_decode_a(
+        ggml_tensor * dst,
+        const ggml_tensor * src,
+        int ith,
+        int nth,
+        void * userdata);
+    static void map_custom_decode_a_lookahead(
+        ggml_tensor * dst,
+        const ggml_tensor * a,
+        const ggml_tensor * b,
+        int ith,
+        int nth,
+        void * userdata);
+    static void map_custom_decode_b(
+        ggml_tensor * dst,
+        const ggml_tensor * a,
+        const ggml_tensor * b,
+        int ith,
+        int nth,
+        void * userdata);
+
+    void observe_l0_experts(const int32_t * expert_ids, int32_t n_rows, int32_t stride);
+    bool arm_l0_lut(const int32_t * tokens, int32_t n_tokens, int32_t max_reads_cap);
+    bool arm_l0_lookahead(int32_t layer, const std::vector<int32_t> & pred, uint64_t epoch, int32_t rows);
 
     struct impl;
+    // Destroy pimpl (and its worker threads) before momentum_state.
+    std::unique_ptr<llama_moe::lookahead_momentum_state> momentum_state;
     std::unique_ptr<impl> pimpl;
 };

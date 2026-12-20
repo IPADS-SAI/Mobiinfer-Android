@@ -4,11 +4,16 @@
 
 #include "llama-moe-adaptive-prefetch.h"
 #include "llama-moe-config.h"
+#include "llama-moe-prefetch-schedule.h"
 #include "llama-moe-slot-manager.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <stdexcept>
+#include <thread>
 
 static int g_failures = 0;
 
@@ -367,6 +372,230 @@ static void test_step_telemetry_keep_cleared() {
     EXPECT_EQ(tel.cleared_decode_layers, 0);
 }
 
+static void test_precision_consensus_filter_far_and_near() {
+    // 6 verify rows x ranks_total=16 (horizon=2, block_stride=8, active_width=8)
+    // Layout: [ranks_total=16, rows=6], block kb=0 = cols 0..7 (near), kb=1 = cols 8..15 (far).
+    std::vector<int32_t> ids(6 * 16, -1);
+    auto set_row = [&](int row, int kb, const std::vector<int32_t> & vals) {
+        for (size_t r = 0; r < vals.size(); ++r) {
+            ids[(size_t) row * 16 + (size_t) kb * 8 + r] = vals[r];
+        }
+    };
+
+    // Expert 42: 4-token consensus at ranks 2,2,3,2 -> score = 9+9+7+9 + 3*8 = 58 (#1!)
+    // Expert 10: 2-token consensus at ranks 0,1     -> score = 16+12   + 1*8 = 36 (#2!)
+    // Expert 20: single-token rank 0 (row 0)        -> score = 16            (#3!)
+    // Expert 30: single-token rank 1 (row 1)        -> score = 12            (#4!)
+    // Expert 50: single-token rank 2 (row 2)        -> score = 9  (kept near, dropped far!)
+    // Expert 60: single-token rank 5 (row 3)        -> score = 4  (dropped both near & far!)
+    // Expert 70: 2-token consensus at rank 6,7      -> dropped far (rank>=6), kept near!
+    set_row(0, 1, { 20, 10, 42, 61, 62, 63, 70, 71 });
+    set_row(1, 1, { 10, 30, 42, 64, 65, 66, 72, 70 });
+    set_row(2, 1, { 21, 31, 50, 42, 67, 68, 73, 74 });
+    set_row(3, 1, { 22, 32, 42, 69, 75, 60, 76, 77 });
+    set_row(4, 1, { 23, 33, 78, 79, 80, 81, 82, 83 });
+    set_row(5, 1, { 24, 34, 84, 85, 86, 87, 88, 89 });
+
+    std::vector<int32_t> pred;
+    // Far horizon (k=2): consensus 42 (#1), consensus 10 (#2), then rank-0/1 singles;
+    // single-token rank>=2 (50, 60) and out-of-scan rank>=6 consensus (70) MUST be excluded!
+    llama_moe::precision_filter_predicted_experts(
+        ids.data(), /*rows=*/6, /*ranks_total=*/16, /*kb=*/1,
+        /*block_stride=*/8, /*active_width=*/8, /*n_expert=*/256,
+        /*far_horizon=*/true, pred);
+    EXPECT_TRUE(pred.size() >= 4);
+    EXPECT_EQ(pred[0], 42);
+    EXPECT_EQ(pred[1], 10);
+    EXPECT_EQ(pred[2], 20);
+    EXPECT_TRUE(std::find(pred.begin(), pred.end(), 30) != pred.end());
+    EXPECT_TRUE(std::find(pred.begin(), pred.end(), 50) == pred.end());
+    EXPECT_TRUE(std::find(pred.begin(), pred.end(), 60) == pred.end());
+    EXPECT_TRUE(std::find(pred.begin(), pred.end(), 70) == pred.end());
+
+    // Near horizon (k=1) on same matrix: 50 (single rank 2) and 70 (2-vote rank 6,7) admitted;
+    // single-token rank>=4 (60) rejected!
+    llama_moe::precision_filter_predicted_experts(
+        ids.data(), 6, 16, /*kb=*/1, 8, 8, 256,
+        /*far_horizon=*/false, pred);
+    EXPECT_EQ(pred[0], 42);
+    EXPECT_EQ(pred[1], 10);
+    EXPECT_TRUE(std::find(pred.begin(), pred.end(), 50) != pred.end());
+    EXPECT_TRUE(std::find(pred.begin(), pred.end(), 70) != pred.end());
+    EXPECT_TRUE(std::find(pred.begin(), pred.end(), 60) == pred.end());
+
+    // Hard candidate cap respected.
+    llama_moe::precision_filter_predicted_experts(
+        ids.data(), 6, 16, /*kb=*/1, 8, 8, 256,
+        /*far_horizon=*/false, pred, /*max_candidates=*/3);
+    EXPECT_EQ(pred.size(), 3);
+    EXPECT_EQ(pred[0], 42);
+    EXPECT_EQ(pred[1], 10);
+    EXPECT_EQ(pred[2], 20);
+}
+
+static void test_high_byte_pack_waste_aware_uncached_cap() {
+    // Q4_K (~1.79 MiB/expert): base uncached cap 4 (far=2), tightens to 3/1 and 2/1 under waste.
+    llama_moe::adaptive_lookahead_controller q4;
+    llama_moe::adaptive_lookahead_config cfg;
+    q4.configure(16, cfg);
+    q4.set_pack_bytes(1871872u); // ~1.79 MiB
+    EXPECT_EQ(q4.effective_uncached_cap(/*far=*/false), 4);
+    EXPECT_EQ(q4.effective_uncached_cap(/*far=*/true), 2);
+
+    // 2 steps at 45% pf_hit (<52%) -> tightens to 3/1 without stepping depth down
+    q4.observe_decode_step(make_sample(1200, 144, 100, 45, /*res_slots=*/96, 256));
+    q4.observe_decode_step(make_sample(1200, 144, 100, 45, /*res_slots=*/96, 256));
+    EXPECT_EQ(q4.effective_uncached_cap(false), 3);
+    EXPECT_EQ(q4.effective_uncached_cap(true), 1);
+
+    // 4 steps at 32% pf_hit (<38% severe waste on Q4_K) -> tightens to 2/1 AND steps depth 16->4!
+    llama_moe::adaptive_lookahead_decision dec{};
+    for (int i = 0; i < 4; ++i) {
+        dec = q4.observe_decode_step(make_sample(1200, 144, 100, 32, /*res_slots=*/96, 256));
+    }
+    EXPECT_EQ(q4.effective_depth(), 4);
+
+    // Good utility (>=52% pf_hit) restores cap to 4/2
+    for (int i = 0; i < 2; ++i) {
+        q4.observe_decode_step(make_sample(1200, 144, 80, 56, /*res_slots=*/96, 256));
+    }
+    EXPECT_EQ(q4.effective_uncached_cap(false), 4);
+    EXPECT_EQ(q4.effective_uncached_cap(true), 2);
+
+    // Q2_K (~1.01 MiB/expert) at W=192 (75% residency): generous 8/4 base cap so W=192 has zero regression
+    llama_moe::adaptive_lookahead_controller q2;
+    q2.configure(16, cfg);
+    q2.set_pack_profile(1064960u, 75.0);
+    EXPECT_EQ(q2.effective_uncached_cap(false), 8);
+    EXPECT_EQ(q2.effective_uncached_cap(true), 4);
+
+    // Q2_K extreme low-RAM W=32 (12.5% residency): tight 3/1 base cap, 2/1 on waste, 4/2 on >=62% pf_hit
+    llama_moe::adaptive_lookahead_controller q2_w32;
+    q2_w32.configure(16, cfg);
+    q2_w32.set_pack_profile(1064960u, 12.5);
+    EXPECT_EQ(q2_w32.effective_uncached_cap(false), 3);
+    EXPECT_EQ(q2_w32.effective_uncached_cap(true), 1);
+    q2_w32.observe_decode_step(make_sample(1200, 500, 80, 28, /*res_slots=*/32, 256));
+    q2_w32.observe_decode_step(make_sample(1200, 500, 80, 28, /*res_slots=*/32, 256));
+    EXPECT_EQ(q2_w32.effective_uncached_cap(false), 2);
+    EXPECT_EQ(q2_w32.effective_uncached_cap(true), 1);
+
+    // Q2_K low-RAM W=64 (25.0% residency): 4/2 base cap, tightens to 2/1 under waste
+    // WITHOUT oscillating 16 <-> 4 when hit_pct=80% (< 88% hysteresis floor).
+    llama_moe::adaptive_lookahead_controller q2_w64;
+    q2_w64.configure(16, cfg);
+    q2_w64.set_pack_profile(1064960u, 25.0);
+    EXPECT_EQ(q2_w64.effective_uncached_cap(false), 4);
+    EXPECT_EQ(q2_w64.effective_uncached_cap(true), 2);
+    for (int i = 0; i < 8; ++i) {
+        const auto d = q2_w64.observe_decode_step(make_sample(1200, 240, 100, 34, /*res_slots=*/64, 256));
+        EXPECT_TRUE(!d.changed);
+    }
+    EXPECT_EQ(q2_w64.effective_depth(), 16);
+    EXPECT_EQ(q2_w64.effective_uncached_cap(false), 2);
+    EXPECT_EQ(q2_w64.effective_uncached_cap(true), 1);
+
+    // Q2_K W=192 warm self-sufficient (98% self_hit, pf_share < 1.5%) MUST still step
+    // 16 -> 4 -> 0 even when precision-gated pf_hit is high (70% > 42%)!
+    llama_moe::adaptive_lookahead_controller q2_warm;
+    q2_warm.configure(16, cfg);
+    q2_warm.set_pack_profile(1064960u, 75.0);
+    for (int i = 0; i < 4; ++i) {
+        q2_warm.observe_decode_step(make_sample(1200, 18, 10, 7, /*res_slots=*/192, 256));
+    }
+    EXPECT_EQ(q2_warm.effective_depth(), 4);
+    for (int i = 0; i < 4; ++i) {
+        q2_warm.observe_decode_step(make_sample(1200, 18, 6, 4, /*res_slots=*/192, 256));
+    }
+    EXPECT_EQ(q2_warm.effective_depth(), 0);
+}
+
+static void test_configure_initial_residency_and_zero_pub_guard() {
+    llama_moe::adaptive_lookahead_config cfg{};
+    cfg.enabled = true;
+    cfg.pack_bytes_per_expert = 1064960u;
+    cfg.initial_residency_pct = 15.0; // <= 20% -> tight cap (3/1) immediately from configure()!
+    cfg.severe_waste_min_pub  = 0;    // edge case: must NOT divide by zero when r_pub == 0!
+
+    llama_moe::adaptive_lookahead_controller ctrl;
+    ctrl.configure(16, cfg);
+    EXPECT_EQ(ctrl.effective_uncached_cap(false), 3);
+    EXPECT_EQ(ctrl.effective_uncached_cap(true), 1);
+
+    // 2 decode steps with pf_published == 0 must not divide by zero or corrupt caps.
+    ctrl.observe_decode_step(make_sample(1200, 400, 0, 0, /*res_slots=*/32, 256));
+    ctrl.observe_decode_step(make_sample(1200, 400, 0, 0, /*res_slots=*/32, 256));
+    EXPECT_EQ(ctrl.effective_uncached_cap(false), 3);
+    EXPECT_EQ(ctrl.effective_uncached_cap(true), 1);
+
+    // Re-configuring with fresh config resets last_residency_pct_ cleanly.
+    cfg.initial_residency_pct = 75.0;
+    ctrl.configure(16, cfg);
+    EXPECT_EQ(ctrl.effective_uncached_cap(false), 8);
+    EXPECT_EQ(ctrl.effective_uncached_cap(true), 4);
+}
+
+static void test_phase_b_demand_gate_concurrency_and_unwind() {
+    llama_moe::demand_priority_gate gate;
+
+    // 1. Scoped before wait_managed(): background prefetch blocks during Phase-B
+    //    install_pending(), then wakes immediately when scope exits so a subsequent
+    //    wait_managed() on that prefetch completes with zero deadlock.
+    std::atomic<bool> pf_started{false};
+    std::atomic<bool> pf_passed{false};
+    std::atomic<bool> install_done{false};
+    std::atomic<bool> joined_ready{false};
+
+    std::thread phase_b([&]() {
+        {
+            auto demand_guard = gate.acquire_demand();
+            // Wait briefly for prefetch thread to observe active demand.
+            while (!pf_started.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            EXPECT_TRUE(!pf_passed.load(std::memory_order_acquire));
+            install_done.store(true, std::memory_order_release);
+        } // demand_guard released BEFORE wait_managed()!
+        while (!joined_ready.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+    });
+
+    std::thread prefetch_worker([&]() {
+        pf_started.store(true, std::memory_order_release);
+        const bool ok = gate.wait_if_demand_active();
+        EXPECT_TRUE(ok);
+        EXPECT_TRUE(install_done.load(std::memory_order_acquire));
+        pf_passed.store(true, std::memory_order_release);
+        joined_ready.store(true, std::memory_order_release);
+    });
+
+    phase_b.join();
+    prefetch_worker.join();
+    EXPECT_TRUE(pf_passed.load());
+
+    // 2. Exception unwind inside Phase-B releases demand_guard cleanly.
+    try {
+        auto demand_guard = gate.acquire_demand();
+        throw std::runtime_error("simulated Phase-B UFS error");
+    } catch (const std::runtime_error &) {
+    }
+    EXPECT_TRUE(gate.wait_if_demand_active());
+
+    // 3. Shutdown close() wakes a blocked prefetch worker immediately.
+    auto hold = gate.acquire_demand();
+    std::atomic<bool> woke_false{false};
+    std::thread blocked_pf([&]() {
+        const bool ok = gate.wait_if_demand_active();
+        woke_false.store(!ok, std::memory_order_release);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    gate.close();
+    blocked_pf.join();
+    EXPECT_TRUE(woke_false.load());
+}
+
 int main() {
     test_cold_stays_deep();
     test_warm_high_residency_steps_16_to_4_to_0();
@@ -378,6 +607,10 @@ int main() {
     test_slot_manager_pf_fresh_tracking();
     test_clear_legacy_pf_fresh_slot();
     test_step_telemetry_keep_cleared();
+    test_precision_consensus_filter_far_and_near();
+    test_high_byte_pack_waste_aware_uncached_cap();
+    test_configure_initial_residency_and_zero_pub_guard();
+    test_phase_b_demand_gate_concurrency_and_unwind();
 
     if (g_failures == 0) {
         std::printf("ALL test-moe-adaptive-prefetch checks PASSED\n");

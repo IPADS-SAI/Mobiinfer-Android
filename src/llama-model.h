@@ -5,10 +5,13 @@
 #include "llama-graph.h"
 #include "llama-hparams.h"
 #include "llama-memory.h"
+#include "llama-moe-plan.h"
 #include "llama-vocab.h"
 
+#include <atomic>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -18,6 +21,7 @@ struct llama_cparams;
 struct llama_ubatch;
 struct llama_model_loader;
 struct llama_moe_experts_entry;
+class  llama_residual_proj;
 
 // available models
 enum llm_type {
@@ -296,27 +300,21 @@ struct llama_layer {
     struct ggml_tensor * ffn_up_enc   = nullptr;
 
     // ff MoE
-    struct ggml_tensor * ffn_gate_inp      = nullptr;
-    struct ggml_tensor * ffn_gate_inp_s    = nullptr; // gemma4
-    struct ggml_tensor * ffn_gate_exps     = nullptr;
+    struct ggml_tensor * ffn_gate_inp           = nullptr;
+    struct ggml_tensor * ffn_gate_inp_s         = nullptr; // gemma4
+    struct ggml_tensor * ffn_gate_inp_pred      = nullptr; // optional trained lookahead predictor
+    struct ggml_tensor * ffn_gate_inp_pred_prev = nullptr; // optional previous-token predictor term
+    struct ggml_tensor * ffn_gate_exps          = nullptr;
     struct ggml_tensor * ffn_down_exps     = nullptr;
     struct ggml_tensor * ffn_up_exps       = nullptr;
     struct ggml_tensor * ffn_gate_up_exps  = nullptr;
 
-    // MoE-SSD decode 专用 slot 张量。指向**同一块 buffer 上本层自己的偏移**
-    // （`view_offs = il * c * bytes_per_expert`），ne[2] = 每层窗口宽度 c，
-    // 所以层间不共用 slot，decode 缓存能跨 token 保留。
-    //
-    // 为什么不复用上面那几个：上面那份是 40 层 alias 到偏移 0 的共享张量，
-    // 它的 ne[2] = bank（最大 1000）——而 Metal 的 `mul_mat_id` 要求 ne[2] <= 1024
-    // （threadgroup 维度），所以共享张量把每层窗口卡在 25。拆成每层张量后
-    // 每层 ne[2] = c（小），c 的上限就只剩 RAM。
-    //
-    // 为空表示没启用（未开 experts，或窗口宽度为 0）。
-    mutable struct ggml_tensor * ffn_gate_exps_dec    = nullptr;
-    mutable struct ggml_tensor * ffn_down_exps_dec    = nullptr;
-    mutable struct ggml_tensor * ffn_up_exps_dec      = nullptr;
-    mutable struct ggml_tensor * ffn_gate_up_exps_dec = nullptr;
+    // Load-time Decode views for static windows. Dynamic decode arenas belong to
+    // the owning context's slot runtime and never mutate these model views.
+    struct ggml_tensor * ffn_gate_exps_dec    = nullptr;
+    struct ggml_tensor * ffn_down_exps_dec    = nullptr;
+    struct ggml_tensor * ffn_up_exps_dec      = nullptr;
+    struct ggml_tensor * ffn_gate_up_exps_dec = nullptr;
     struct ggml_tensor * ffn_gate_inp_b    = nullptr;
     struct ggml_tensor * ffn_gate_exps_b   = nullptr;
     struct ggml_tensor * ffn_down_exps_b   = nullptr;
@@ -555,6 +553,13 @@ struct llama_layer {
     struct llama_layer_nextn nextn;
 };
 
+struct llama_moe_routed_views {
+    struct ggml_tensor * up = nullptr;
+    struct ggml_tensor * gate = nullptr;
+    struct ggml_tensor * down = nullptr;
+    struct ggml_tensor * gate_up = nullptr;
+};
+
 struct llama_device {
     bool is_meta;
 
@@ -657,6 +662,24 @@ struct llama_model {
     // for keeping track of associated LoRA adapters
     std::unordered_set<llama_adapter_lora *> loras;
 
+    // optional runtime low-rank residual projection (thread-safe zero-reload handle)
+    struct residual_proj_snapshot {
+        std::shared_ptr<const llama_residual_proj> proj;
+        float                                      scale = 0.0f;
+        uint64_t                                   gen   = 0;
+    };
+
+    mutable std::mutex                   residual_proj_mtx;
+    std::shared_ptr<llama_residual_proj> residual_proj;
+    std::atomic<uint64_t>                residual_proj_gen { 0 };
+
+    residual_proj_snapshot get_residual_proj_snapshot() const;
+
+    int32_t load_residual_proj(const char * path, float scale);
+    int32_t set_residual_proj_scale(float scale);
+    bool    has_residual_proj() const;
+    float   get_residual_proj_scale() const;
+
     // statically allocated context for assigning
     struct llama_meta_device_get_split_state_userdata get_split_state_ud;
 
@@ -694,6 +717,10 @@ struct llama_model {
     bool has_tensor_overrides() const;
 
     const struct ggml_tensor * get_tensor(const char * name) const;
+
+    llama_moe::moe_model_spec moe_model_spec() const;
+    llama_moe::moe_model_declaration moe_model_declaration() const;
+    llama_moe_routed_views moe_routed_views(const llama_layer & layer, bool use_dec_window) const;
 
     bool moe_slot_bank_enabled() const;
     int32_t moe_slot_bank_size() const;
@@ -804,7 +831,7 @@ struct llama_model_base : public llama_model {
     /// 理由与 create_tensor_own_alloc 相同。
     ggml_tensor * create_expert_tensor_from_manifest(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, enum ggml_type type);
 
-    void load_routed_expert_tensors(llama_model_loader & ml, int n_layers, int n_main, int trunk_flags);
+    void load_routed_expert_tensors(llama_model_loader & ml, int n_layers, int n_main, int trunk_flags, int il_start = 0);
 
     // helper: try merged gate_up_exps first, fall back to separate gate and up
     void create_tensor_gate_up_exps(llama_layer & layer, int bid, int64_t n_embd_,

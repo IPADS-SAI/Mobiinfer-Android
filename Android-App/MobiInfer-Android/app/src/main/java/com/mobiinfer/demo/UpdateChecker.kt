@@ -1,18 +1,24 @@
 package com.mobiinfer.demo
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.content.pm.ApplicationInfo
 import android.os.Build
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
+import java.util.Locale
+import java.util.TimeZone
 
 /**
- * An update offered by the manifest served from mobiinfer.yiguzhaojin.cn.
+ * An update offered by the OTA manifest.
  *
  * [apkUrls] is ordered: the first reachable mirror whose bytes match [sha256]
  * and whose signature matches the installed app wins.
@@ -35,20 +41,32 @@ sealed interface UpdateCheck {
 }
 
 /**
- * Fetches the update manifest and compares its versionCode with ours.
+ * Fetches the update manifest with dual-source failover (primary manifest URL
+ * plus the global GitHub Releases fallback) and compares its versionCode with ours.
  *
- * The manifest is a small JSON file hosted next to the landing page:
- * https://mobiinfer.yiguzhaojin.cn/update.json
- *
- * Checks are throttled to once a day. The response is cached with ETag, so a
- * repeat check costs one 304. Every failure (offline, 404, malformed JSON) is
- * reported as [UpdateCheck.Failed] and never interrupts the user.
+ * Checks are throttled to once a day. Responses are cached with per-URL ETags,
+ * so a repeat check against the matched source costs one 304 and an ETag from
+ * one origin is never sent to a different failover origin. Every failure
+ * (offline, 404, malformed JSON, SPA HTML) transparently fails over to the next
+ * validated HTTPS manifest URL and returns [UpdateCheck.Failed] only if every
+ * source fails.
  */
 object UpdateChecker {
     private const val TAG = "UpdateChecker"
     private const val PREFS = "updater"
-    private const val CHECK_INTERVAL_MS = 24L * 60 * 60 * 1000
+    private const val KEY_LAST_CHECK = "lastCheck"
+    private const val KEY_LEGACY_ETAG = "etag"
+    internal const val CHECK_INTERVAL_MS = 24L * 60 * 60 * 1000
     private const val MAX_MANIFEST_BYTES = 64 * 1024
+    private const val MANIFEST_CONNECT_TIMEOUT_MS = 6_000
+    private const val MANIFEST_READ_TIMEOUT_MS = 6_000
+
+    internal sealed interface ManifestFetchResult {
+        data object NotModified : ManifestFetchResult
+        data class Ok(val body: String, val etag: String?) : ManifestFetchResult
+        data class HttpError(val code: Int) : ManifestFetchResult
+        data object Invalid : ManifestFetchResult
+    }
 
     /** versionCode of the installed package; 0 if the lookup fails. */
     fun installedVersionCode(context: Context): Long = runCatching {
@@ -72,59 +90,178 @@ object UpdateChecker {
         withContext(Dispatchers.IO) {
             val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             val now = System.currentTimeMillis()
-            if (!force && now - prefs.getLong("lastCheck", 0L) < CHECK_INTERVAL_MS) {
-                // Throttled: report "up to date" so the caller stays silent.
-                return@withContext UpdateCheck.UpToDate
+            val preferGlobal = !ApkMirrorSelector.isLikelyChinaLocaleOrTimezone(
+                languageTag = LocaleManager.currentLanguage(context).tag,
+                timeZoneId = TimeZone.getDefault().id,
+            )
+            val candidates = ApkMirrorSelector.orderManifestUrls(
+                primaryUrl = manifestUrl(context),
+                fallbackUrls = listOf(ApkMirrorSelector.GLOBAL_MANIFEST_URL),
+                preferGlobal = preferGlobal,
+            )
+            checkWithCandidates(
+                prefs = prefs,
+                nowMs = now,
+                force = force,
+                installedVersionCode = installedVersionCode(context),
+                candidateUrls = candidates,
+                fetcher = { url, etag -> fetchManifest(url, etag) },
+                parser = { body -> parse(context, body) },
+            )
+        }
+
+    internal suspend fun checkWithCandidates(
+        prefs: SharedPreferences,
+        nowMs: Long,
+        force: Boolean,
+        installedVersionCode: Long,
+        candidateUrls: List<String>,
+        fetcher: suspend (url: String, etag: String?) -> ManifestFetchResult,
+        parser: (body: String) -> UpdateInfo?,
+        logger: (String) -> Unit = { Log.w(TAG, it) },
+    ): UpdateCheck {
+        if (!force && nowMs - prefs.getLong(KEY_LAST_CHECK, 0L) < CHECK_INTERVAL_MS) {
+            // Throttled: report "up to date" so the caller stays silent.
+            return UpdateCheck.UpToDate
+        }
+        val validatedUrls = ApkMirrorSelector.normalizeMirrorUrls(candidateUrls)
+        if (validatedUrls.isEmpty()) {
+            return UpdateCheck.Failed
+        }
+
+        for (url in validatedUrls) {
+            currentCoroutineContext().ensureActive()
+            val etagKey = etagPrefKey(url)
+            // Skip If-None-Match on manual force checks so a user who previously
+            // dismissed an available update ("Later") is not falsely told "Up to date"
+            // by a cached 304 Not Modified response.
+            val savedEtag = if (force) {
+                null
+            } else {
+                prefs.getString(etagKey, null)?.takeIf { it.isNotBlank() }
             }
-
-            var conn: HttpURLConnection? = null
-            try {
-                conn = (URL(manifestUrl(context)).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 8000
-                    readTimeout = 8000
-                    instanceFollowRedirects = true
-                    setRequestProperty("Accept", "application/json")
-                    prefs.getString("etag", null)?.let { setRequestProperty("If-None-Match", it) }
-                }
-                val code = conn.responseCode
-                if (code == HttpURLConnection.HTTP_NOT_MODIFIED) {
-                    prefs.edit().putLong("lastCheck", now).apply()
-                    return@withContext UpdateCheck.UpToDate
-                }
-                if (code != HttpURLConnection.HTTP_OK) {
-                    Log.w(TAG, "manifest returned HTTP $code")
-                    return@withContext UpdateCheck.Failed
-                }
-
-                // Do not let a misconfigured or hostile host stream the whole
-                // disk into memory before the JSON parser rejects it.
-                val body = readCapped(conn, MAX_MANIFEST_BYTES)
-                    ?: return@withContext UpdateCheck.Failed
-                val info = parse(context, body) ?: return@withContext UpdateCheck.Failed
-
-                prefs.edit()
-                    .putLong("lastCheck", now)
-                    .putString("etag", conn.getHeaderField("ETag"))
-                    .apply()
-                if (info.versionCode <= installedVersionCode(context)) {
-                    UpdateCheck.UpToDate
-                } else {
-                    UpdateCheck.Available(info)
-                }
+            val result = try {
+                fetcher(url, savedEtag)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                // Offline, DNS failure, TLS error, truncated body: all silent.
-                Log.w(TAG, "check failed: ${e.javaClass.simpleName}")
-                UpdateCheck.Failed
-            } finally {
-                conn?.disconnect()
+                // Offline, DNS failure, TLS error, truncated body: try next source.
+                logger("check failed for $url: ${e.javaClass.simpleName}")
+                continue
+            }
+
+            when (result) {
+                ManifestFetchResult.NotModified -> {
+                    prefs.edit().putLong(KEY_LAST_CHECK, nowMs).apply()
+                    return UpdateCheck.UpToDate
+                }
+                is ManifestFetchResult.Ok -> {
+                    val info = parser(result.body)
+                    if (info == null) {
+                        logger("manifest parse failed for $url")
+                        continue
+                    }
+                    prefs.edit().apply {
+                        putLong(KEY_LAST_CHECK, nowMs)
+                        remove(KEY_LEGACY_ETAG)
+                        val nextEtag = result.etag?.takeIf { it.isNotBlank() }
+                        if (nextEtag != null) {
+                            putString(etagKey, nextEtag)
+                        } else {
+                            remove(etagKey)
+                        }
+                    }.apply()
+                    return if (info.versionCode <= installedVersionCode) {
+                        UpdateCheck.UpToDate
+                    } else {
+                        UpdateCheck.Available(info)
+                    }
+                }
+                is ManifestFetchResult.HttpError -> {
+                    logger("manifest returned HTTP ${result.code} for $url")
+                }
+                ManifestFetchResult.Invalid -> {
+                    logger("manifest response invalid for $url")
+                }
             }
         }
+        return UpdateCheck.Failed
+    }
+
+    /**
+     * Scopes cached ETag storage to the exact manifest URL so an ETag from one
+     * origin is never sent to a different failover host.
+     */
+    internal fun etagPrefKey(url: String): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(url.trim().toByteArray(Charsets.UTF_8))
+        val prefix = digest.take(12).joinToString("") { "%02x".format(it.toInt() and 0xff) }
+        return "etag_$prefix"
+    }
 
     /** Configured in app/build.gradle.kts via the `updateManifestUrl` property. */
     private fun manifestUrl(context: Context): String =
         context.getString(R.string.update_manifest_url)
+
+    private fun fetchManifest(url: String, etag: String?): ManifestFetchResult {
+        val conn = openManifestConnection(url, etag) ?: return ManifestFetchResult.Invalid
+        try {
+            val code = conn.responseCode
+            if (code == HttpURLConnection.HTTP_NOT_MODIFIED) {
+                return if (!etag.isNullOrBlank()) {
+                    ManifestFetchResult.NotModified
+                } else {
+                    ManifestFetchResult.HttpError(code)
+                }
+            }
+            if (code != HttpURLConnection.HTTP_OK) {
+                return ManifestFetchResult.HttpError(code)
+            }
+            // Do not let a misconfigured or hostile host stream the whole
+            // disk into memory before the JSON parser rejects it.
+            val body = readCapped(conn, MAX_MANIFEST_BYTES)
+                ?: return ManifestFetchResult.Invalid
+            return ManifestFetchResult.Ok(
+                body = body,
+                etag = conn.getHeaderField("ETag"),
+            )
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun openManifestConnection(startUrl: String, etag: String?): HttpURLConnection? {
+        var current = startUrl
+        for (hop in 0..ApkMirrorSelector.MAX_REDIRECT_HOPS) {
+            if (!ApkMirrorSelector.isSafeHttpsUrl(current)) return null
+            val conn = (URL(current).openConnection() as HttpURLConnection).apply {
+                connectTimeout = MANIFEST_CONNECT_TIMEOUT_MS
+                readTimeout = MANIFEST_READ_TIMEOUT_MS
+                instanceFollowRedirects = false
+                setRequestProperty("Accept", "application/json")
+                etag?.let { setRequestProperty("If-None-Match", it) }
+            }
+            val code = try {
+                conn.responseCode
+            } catch (e: Throwable) {
+                conn.disconnect()
+                throw e
+            }
+            if (ApkMirrorSelector.isRedirectStatus(code)) {
+                val location = conn.getHeaderField("Location")
+                conn.disconnect()
+                val next = ApkMirrorSelector.resolveSafeRedirect(current, location, hop)
+                if (next == null) {
+                    Log.w(TAG, "blocked unsafe manifest redirect from $current")
+                    return null
+                }
+                current = next
+                continue
+            }
+            return conn
+        }
+        return null
+    }
 
     private fun readCapped(conn: HttpURLConnection, cap: Int): String? {
         if (conn.contentLengthLong > cap) {
@@ -158,16 +295,20 @@ object UpdateChecker {
         // 30 MB that can never install.
         val debugBuild = (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
         val o = if (debugBuild) root.optJSONObject("debug") ?: root else root
-        val urls = o.optJSONArray("apkUrls")
-            ?.let { array -> List(array.length()) { array.getString(it) } }
-            ?.filter { it.startsWith("https://") }
+        val rawUrlArray = o.optJSONArray("apkUrls") ?: o.optJSONArray("apk_urls")
+        val rawUrls = rawUrlArray
+            ?.let { array -> List(array.length()) { array.optString(it) } }
             .orEmpty()
+        val singleUrl = o.optString("apkUrl").ifBlank { o.optString("apk_url") }
+        val urls = ApkMirrorSelector.normalizeMirrorUrls(rawUrls, singleUrl)
         if (urls.isEmpty()) return null
+        val sha256 = o.optString("sha256").ifBlank { o.optString("apk_sha256") }.trim().lowercase(Locale.ROOT)
+        if (!ApkMirrorSelector.isValidSha256Hex(sha256)) return null
         UpdateInfo(
             versionCode = o.getLong("versionCode"),
             versionName = o.optString("versionName"),
-            sha256 = o.getString("sha256").lowercase(),
-            sizeBytes = o.optLong("sizeBytes", 0L),
+            sha256 = sha256,
+            sizeBytes = o.optLong("sizeBytes", o.optLong("size_bytes", 0L)),
             apkUrls = urls,
             notes = pickNotes(context, o),
             minSupportedVersionCode = o.optLong("minSupportedVersionCode", 0L),
@@ -176,7 +317,25 @@ object UpdateChecker {
 
     private fun pickNotes(context: Context, o: JSONObject): String {
         val notes = o.optJSONObject("notes") ?: return ""
-        val chinese = LocaleManager.currentLanguage(context) == LocaleManager.AppLanguage.ZH
-        return notes.optString(if (chinese) "zh" else "en").ifBlank { notes.optString("zh") }
+        val zh = if (notes.isNull("zh")) null else notes.optString("zh")
+        val en = if (notes.isNull("en")) null else notes.optString("en")
+        return pickNotesText(
+            zhNotes = zh,
+            enNotes = en,
+            language = LocaleManager.currentLanguage(context),
+        )
+    }
+
+    internal fun pickNotesText(
+        zhNotes: String?,
+        enNotes: String?,
+        language: LocaleManager.AppLanguage,
+    ): String {
+        val zh = zhNotes?.trim().orEmpty()
+        val en = enNotes?.trim().orEmpty()
+        return when (language) {
+            LocaleManager.AppLanguage.ZH -> zh.ifEmpty { en }
+            LocaleManager.AppLanguage.EN -> en.ifEmpty { zh }
+        }
     }
 }

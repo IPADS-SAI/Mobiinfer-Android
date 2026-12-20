@@ -4,7 +4,7 @@
 #undef NDEBUG
 #endif
 
-#include "minicpm47_moe_config.h"
+#include "moe_config.h"
 #include "../common/speculative-adaptive.h"
 #include "../src/llama-moe-config.h"
 #include "../src/llama-moe-slot-manager.h"
@@ -43,7 +43,7 @@ static void test_nonuniform_windows_and_phase_reuse_geometry() {
     constexpr int32_t kWindowMaxRows = 8;
 
     const auto parsed = llama_moe::config::parse_layer_windows(
-            minicpm47::kQwen4Q2k16gDefaultLayerWindows, kLayers, kUniformBase, kTopK, 1024);
+            mobiinfer::kQwen4Q2k16gDefaultLayerWindows, kLayers, kUniformBase, kTopK, 1024);
     assert(parsed.ignored.empty());
     assert((int32_t) parsed.widths.size() == kLayers);
 
@@ -312,7 +312,7 @@ static void run_step_scratch(
 
 static void test_scratch_reuse_and_slot_manager() {
     const auto parsed = llama_moe::config::parse_layer_windows(
-            minicpm47::kQwen4Q2k16gDefaultLayerWindows, 40, 172, 8, 1024);
+            mobiinfer::kQwen4Q2k16gDefaultLayerWindows, 40, 172, 8, 1024);
     constexpr int kLayers = 40;
     constexpr int kExperts = 256;
     constexpr int kPrefetch = 16;
@@ -482,8 +482,8 @@ static void test_warm_threads_policy() {
 }
 
 static void test_model_config_isolation() {
-    using minicpm47::LayerWindows;
-    using minicpm47::prefill_prefetch_all_rows;
+    using mobiinfer::LayerWindows;
+    using mobiinfer::prefill_prefetch_all_rows;
     using nlohmann::json;
 
     const json defaults = json::object();
@@ -511,8 +511,8 @@ static void test_model_config_isolation() {
     auto load = [](const json & config, bool qwen4, bool paging = false) {
         const auto windows = LayerWindows::from_config(config);
         const auto widths = windows.resolve(qwen4, -1, false, 172, 16, 1, true);
-        minicpm47::apply_layer_windows(widths, paging);
-        minicpm47::apply_prefetch_all_rows(prefill_prefetch_all_rows(config));
+        mobiinfer::apply_layer_windows(widths, paging);
+        mobiinfer::apply_prefetch_all_rows(prefill_prefetch_all_rows(config));
         return windows.custom();
     };
     auto expect = [](const char * rows, const char * widths) {
@@ -525,12 +525,12 @@ static void test_model_config_isolation() {
     const bool builtin_is_custom = load(defaults, true);
     assert(!builtin_is_custom);
     expect("512", kExpectedQwen4LayerWindows);
-    minicpm47::reset_vision_layer_windows(builtin_is_custom);
+    mobiinfer::reset_vision_layer_windows(builtin_is_custom);
     expect("512", nullptr);
     const bool overridden = load(custom, true);
     assert(overridden);
     expect("256", "0:180,39:140");
-    minicpm47::reset_vision_layer_windows(overridden);
+    mobiinfer::reset_vision_layer_windows(overridden);
     expect("256", "0:180,39:140");
     const bool explicit_uniform = load(uniform, true);
     assert(!explicit_uniform);
@@ -552,7 +552,7 @@ static void test_prefill_prefetch_all_rows_policy() {
     using llama_moe::config::prefill_prefetch_all_rows_threshold;
     using llama_moe::config::should_prefill_prefetch_all;
 
-    static_assert(minicpm47::default_prefill_prefetch_all_rows == default_prefill_prefetch_all_rows,
+    static_assert(mobiinfer::default_prefill_prefetch_all_rows == default_prefill_prefetch_all_rows,
                   "app and runtime prefill_prefetch_all_rows defaults must stay in sync");
 
     assert(parse_prefill_prefetch_all_rows(nullptr) == 512);
@@ -577,14 +577,14 @@ static void test_prefill_prefetch_all_rows_policy() {
     // Round-trip through the Android runtime env setter.
     unsetenv("LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS");
     assert(prefill_prefetch_all_rows_threshold() == 512);
-    minicpm47::apply_prefetch_all_rows(256);
+    mobiinfer::apply_prefetch_all_rows(256);
     assert(prefill_prefetch_all_rows_threshold() == 256);
     assert(!should_prefill_prefetch_all(255, prefill_prefetch_all_rows_threshold()));
     assert(should_prefill_prefetch_all(256, prefill_prefetch_all_rows_threshold()));
-    minicpm47::apply_prefetch_all_rows(0);
+    mobiinfer::apply_prefetch_all_rows(0);
     assert(prefill_prefetch_all_rows_threshold() == 0);
     assert(!should_prefill_prefetch_all(512, prefill_prefetch_all_rows_threshold()));
-    minicpm47::apply_prefetch_all_rows(512);
+    mobiinfer::apply_prefetch_all_rows(512);
     assert(prefill_prefetch_all_rows_threshold() == 512);
 
     std::printf("[PASS] test_prefill_prefetch_all_rows_policy (511/512/513 & disable boundaries)\n");
@@ -690,10 +690,10 @@ static void test_layer_resize_validation_b09() {
 }
 
 static void test_speculative_defaults_policy() {
-    using minicpm47::DraftDefaultsInput;
-    using minicpm47::default_draft_n_max;
-    using minicpm47::default_draft_p_min;
-    using minicpm47::resolve_draft_p_min;
+    using mobiinfer::DraftDefaultsInput;
+    using mobiinfer::default_draft_n_max;
+    using mobiinfer::default_draft_p_min;
+    using mobiinfer::resolve_draft_p_min;
 
     // Qwen4 DFlash2: Q2_K -> n_max=5 (narrow window 1..64 enables cum_p_sel 0.20);
     // Q3_K/Q4_K -> n_max=3 (partial cache 1..140 enables cum_p_sel 0.30).
@@ -791,7 +791,7 @@ static void test_speculative_defaults_policy() {
 }
 
 static void test_chunk_paging_htp_policy() {
-    using minicpm47::supports_chunk_paging;
+    using mobiinfer::supports_chunk_paging;
 
     assert(supports_chunk_paging(true, 1));
     assert(supports_chunk_paging(true, 0));
@@ -803,7 +803,7 @@ static void test_chunk_paging_htp_policy() {
 }
 
 static void test_select_preferred_draft_policy() {
-    using minicpm47::select_preferred_draft;
+    using mobiinfer::select_preferred_draft;
 
     // Empty / non-draft files return empty
     assert(select_preferred_draft({}).empty());
@@ -951,9 +951,9 @@ static void test_adaptive_speculative_controller() {
         assert(ext_p.p_min_ext == 0.40f);
     }
 
-    // 4. Adaptive defaults policy helper in minicpm47_moe_config.h
+    // 4. Adaptive defaults policy helper in moe_config.h
     {
-        using namespace minicpm47;
+        using namespace mobiinfer;
         DraftDefaultsInput q4q2{};
         q4q2.is_dflash = true; q4q2.qwen4 = true; q4q2.is_q2k_layer = true;
         assert(!default_adaptive_draft_enabled(q4q2));
@@ -965,9 +965,11 @@ static void test_adaptive_speculative_controller() {
         q4q3.is_dflash = true; q4q3.qwen4 = true; q4q3.is_q2k_layer = false;
         assert(default_adaptive_draft_enabled(q4q3));
         assert(default_adaptive_draft_n_base(q4q3, 10200) == 5);
-        assert(default_adaptive_draft_n_base(q4q3, 7200) == 3);
+        assert(default_adaptive_draft_n_base(q4q3, 7200) == 5);
+        assert(default_adaptive_draft_n_base(q4q3, 6500) == 3);
         assert(default_adaptive_draft_n_max_cap(q4q3, 10200) == 6);
-        assert(default_adaptive_draft_n_max_cap(q4q3, 7200) == 3);
+        assert(default_adaptive_draft_n_max_cap(q4q3, 7200) == 6);
+        assert(default_adaptive_draft_n_max_cap(q4q3, 6500) == 3);
         assert(default_adaptive_draft_p_min_ext(q4q3) == 0.25f);
 
         DraftDefaultsInput q35{};
@@ -982,6 +984,28 @@ static void test_adaptive_speculative_controller() {
         assert(!default_adaptive_draft_enabled(mc));
         assert(default_adaptive_draft_n_max_cap(mc, 10200) == 3);
 
+        // MiniCPM5-15B-A2.5B DSpark calibrated defaults: n_max=5, p_min=0.30, adaptive ON,
+        // n_base/n_max_cap tiered (5/7 >= 10GB, 4/4 8-9.9GB, 3/3 < 8GB), p_min_ext=0.45, DDTree OFF.
+        DraftDefaultsInput mc5{};
+        mc5.is_dspark = true; mc5.minicpm5 = true;
+        assert(default_draft_n_max(mc5) == 5);
+        assert(default_draft_p_min(mc5) == 0.30f);
+        assert(default_adaptive_draft_enabled(mc5));
+        assert(default_adaptive_draft_n_base(mc5, 12400) == 5);
+        assert(default_adaptive_draft_n_max_cap(mc5, 12400) == 7);
+        assert(default_adaptive_draft_n_base(mc5, 10000) == 5);
+        assert(default_adaptive_draft_n_max_cap(mc5, 10000) == 7);
+        assert(default_adaptive_draft_n_base(mc5, 8900) == 4);
+        assert(default_adaptive_draft_n_max_cap(mc5, 8900) == 4);
+        assert(default_adaptive_draft_n_base(mc5, 8000) == 4);
+        assert(default_adaptive_draft_n_max_cap(mc5, 8000) == 4);
+        assert(default_adaptive_draft_n_base(mc5, 7000) == 3);
+        assert(default_adaptive_draft_n_max_cap(mc5, 7000) == 3);
+        assert(default_adaptive_draft_n_base(mc5, 5200) == 3);
+        assert(default_adaptive_draft_n_max_cap(mc5, 5200) == 3);
+        assert(default_adaptive_draft_p_min_ext(mc5) == 0.45f);
+        assert(!default_spec_ddtree_enabled(mc5, /*low_vmem=*/false));
+
         // Shared Prefill/Decode pool eligibility gate (Design A+)
         assert(supports_shared_pf_dec_pool(/*chunk_paging=*/true, /*low_vmem=*/false,
                                            /*baseless_pool=*/false, /*arch_elastic=*/true, /*n_htp=*/1));
@@ -990,6 +1014,23 @@ static void test_adaptive_speculative_controller() {
         assert(!supports_shared_pf_dec_pool(true, false, /*baseless_pool=*/true, true, 1));
         assert(!supports_shared_pf_dec_pool(true, false, false, /*arch_elastic=*/false, 1));
         assert(!supports_shared_pf_dec_pool(true, false, false, true, /*n_htp=*/2));
+
+        // RAM-tiered default chunk_paging watermarks (ZRAM swap-storm & lmkd protection)
+        constexpr int64_t kGiB = 1024LL * 1024LL * 1024LL;
+        const auto wm16 = resolve_default_chunk_watermarks(15LL * kGiB, /*kv_streaming=*/false);
+        assert(wm16.shrink_low_mb == 1200 && wm16.grow_high_mb == 1550 && wm16.shrink_low_mb < wm16.grow_high_mb);
+        const auto wm16_stream = resolve_default_chunk_watermarks(15LL * kGiB, /*kv_streaming=*/true);
+        assert(wm16_stream.shrink_low_mb == 1600 && wm16_stream.grow_high_mb == 2400);
+
+        const auto wm12 = resolve_default_chunk_watermarks(11LL * kGiB, /*kv_streaming=*/false);
+        assert(wm12.shrink_low_mb == 950 && wm12.grow_high_mb == 1450 && wm12.shrink_low_mb < wm12.grow_high_mb);
+        const auto wm12_stream = resolve_default_chunk_watermarks(11LL * kGiB, /*kv_streaming=*/true);
+        assert(wm12_stream.shrink_low_mb == 1600 && wm12_stream.grow_high_mb == 2400);
+
+        const auto wm8 = resolve_default_chunk_watermarks(8LL * kGiB, /*kv_streaming=*/false);
+        assert(wm8.shrink_low_mb == 600 && wm8.grow_high_mb == 1000 && wm8.shrink_low_mb < wm8.grow_high_mb);
+        const auto wm8_stream = resolve_default_chunk_watermarks(8LL * kGiB, /*kv_streaming=*/true);
+        assert(wm8_stream.shrink_low_mb == 1600 && wm8_stream.grow_high_mb == 2400);
     }
 
     std::printf("[PASS] test_adaptive_speculative_controller (expansion, contraction, shrunk W<=96, p_min_ext)\n");
@@ -1248,6 +1289,206 @@ static void test_prefill_dec_ram_hit_unmanaged_p0() {
     std::printf("[PASS] test_prefill_dec_ram_hit_unmanaged_p0 (unmanaged=0 hits, managed=100%% hits, chunk-unback/reset safe)\n");
 }
 
+static void test_hybrid_prefill_reuse_and_warm_gating() {
+    using llama_moe::binding_buffer_range;
+    using llama_moe::classify_layer_prefill_reuse;
+    using llama_moe::config::should_enable_prefill_warm;
+
+    // 1. Prefill-warm gating: cold chunk warms once; warmed middle/non-final
+    //    chunks never re-warm; final prompt chunk refreshes once; decode never warms.
+    assert(!should_enable_prefill_warm(false, false, false, 1));
+    assert(!should_enable_prefill_warm(true,  true,  false, 8));
+    assert( should_enable_prefill_warm(false, false, false, 512));
+    assert( should_enable_prefill_warm(true,  false, false, 495));
+    assert(!should_enable_prefill_warm(false, false, true,  512));
+    assert(!should_enable_prefill_warm(true,  false, true,  512)); // regression: ubatch 1 of non-final n_batch=1024
+    assert(!should_enable_prefill_warm(false, true,  true,  512)); // ubatch 0 of final n_batch=1024
+    assert( should_enable_prefill_warm(true,  true,  true,  213)); // final ubatch of final prompt batch
+
+    // 2. Mixed-quant 2-bank phase_reuse=1 geometry (mirrors Qwen4-35B-A3B Q3_K_M):
+    //    - gate / up (Q3_K): 40 layers sharing one buffer; pf banks sit at tail [2048..2560)
+    //    - down (Q5_K): ONLY L0 (bank 0 [0..256)) & L1 (bank 1 [256..512)); dec [0..64), [64..128)
+    //    - down (Q4_K): L2..L39 sharing one buffer; pf banks at tail [1920..2432)
+    const void * buf_gate   = reinterpret_cast<const void *>(0x1000);
+    const void * buf_up     = reinterpret_cast<const void *>(0x2000);
+    const void * buf_down_q5 = reinterpret_cast<const void *>(0x3000);
+    const void * buf_down_q4 = reinterpret_cast<const void *>(0x4000);
+    constexpr uintptr_t S = 1024; // 1 unit per slot
+
+    // L0 under 2-bank phase_reuse: gate/up disjoint, down exclusive Bank 0.
+    const std::vector<binding_buffer_range> l0_pf = {
+        { buf_gate,    2048 * S, 2304 * S },
+        { buf_up,      2048 * S, 2304 * S },
+        { buf_down_q5,    0 * S,  256 * S },
+    };
+    const std::vector<binding_buffer_range> l0_dec = {
+        { buf_gate,       0 * S,   64 * S },
+        { buf_up,         0 * S,   64 * S },
+        { buf_down_q5,    0 * S,   64 * S },
+    };
+    const std::vector<binding_buffer_range> l1_pf = {
+        { buf_gate,    2304 * S, 2560 * S },
+        { buf_up,      2304 * S, 2560 * S },
+        { buf_down_q5,  256 * S,  512 * S },
+    };
+    const std::vector<binding_buffer_range> l2_pf = {
+        { buf_gate,    2048 * S, 2304 * S },
+        { buf_up,      2048 * S, 2304 * S },
+        { buf_down_q4, 1920 * S, 2176 * S },
+    };
+    std::vector<binding_buffer_range> other_for_l0 = l1_pf;
+    other_for_l0.insert(other_for_l0.end(), l2_pf.begin(), l2_pf.end());
+
+    const auto p_l0 = classify_layer_prefill_reuse(l0_pf, l0_dec, other_for_l0, /*identity_bank_slots=*/true);
+    assert(p_l0.dec_overlaps_prefill);
+    assert(p_l0.hybrid_prefill_reuse);
+    assert(p_l0.binding_dec_disjoint.size() == 3);
+    assert(p_l0.binding_dec_disjoint[0] == 1 && p_l0.binding_dec_disjoint[1] == 1 && p_l0.binding_dec_disjoint[2] == 0);
+    assert(p_l0.binding_pf_bank_exclusive[0] == 0 && p_l0.binding_pf_bank_exclusive[1] == 0 && p_l0.binding_pf_bank_exclusive[2] == 1);
+
+    // Non-identity bank mapping must reject hybrid reuse even when bank is exclusive.
+    const auto p_l0_nonid = classify_layer_prefill_reuse(l0_pf, l0_dec, other_for_l0, /*identity_bank_slots=*/false);
+    assert(p_l0_nonid.dec_overlaps_prefill);
+    assert(!p_l0_nonid.hybrid_prefill_reuse);
+
+    // 1-bank mode: L1 shares Q5_K bank [0..256) with L0 -> NOT exclusive -> rejected!
+    std::vector<binding_buffer_range> other_1bank = {
+        { buf_gate,    2048 * S, 2304 * S },
+        { buf_up,      2048 * S, 2304 * S },
+        { buf_down_q5,    0 * S,  256 * S },
+    };
+    const auto p_l0_1bank = classify_layer_prefill_reuse(l0_pf, l0_dec, other_1bank, /*identity_bank_slots=*/true);
+    assert(p_l0_1bank.dec_overlaps_prefill);
+    assert(!p_l0_1bank.hybrid_prefill_reuse);
+    assert(p_l0_1bank.binding_pf_bank_exclusive[2] == 0);
+
+    // P0 regression: {L0, L_last} sharing the elevated-quant down buffer under
+    // 2-bank phase_reuse=1. L_last's 1-row prefill_tail_output_layer writes into
+    // L_last_dec mid-prefill; if L_last_dec overlaps L0_pf[down], L0 MUST reject
+    // exclusivity & hybrid_prefill_reuse!
+    const std::vector<binding_buffer_range> l_last_dec_overlap = {
+        { buf_gate,    2496 * S, 2560 * S },
+        { buf_up,      2496 * S, 2560 * S },
+        { buf_down_q5,   64 * S,  128 * S }, // overlaps L0's bank 0 [0..256)
+    };
+    const auto p_l0_last_overlap = classify_layer_prefill_reuse(
+        l0_pf, l0_dec, other_for_l0, /*identity_bank_slots=*/true, l_last_dec_overlap);
+    assert(p_l0_last_overlap.dec_overlaps_prefill);
+    assert(!p_l0_last_overlap.hybrid_prefill_reuse);
+    assert(p_l0_last_overlap.binding_pf_bank_exclusive[2] == 0);
+
+    // Contrast: when L_last_dec lives in a disjoint quant buffer (e.g. Q4_K down),
+    // L0's Q5_K bank 0 remains exclusive and hybrid_prefill_reuse stays enabled.
+    const std::vector<binding_buffer_range> l_last_dec_disjoint = {
+        { buf_gate,    2496 * S, 2560 * S },
+        { buf_up,      2496 * S, 2560 * S },
+        { buf_down_q4, 2368 * S, 2432 * S },
+    };
+    const auto p_l0_last_disjoint = classify_layer_prefill_reuse(
+        l0_pf, l0_dec, other_for_l0, /*identity_bank_slots=*/true, l_last_dec_disjoint);
+    assert(p_l0_last_disjoint.dec_overlaps_prefill);
+    assert(p_l0_last_disjoint.hybrid_prefill_reuse);
+    assert(p_l0_last_disjoint.binding_pf_bank_exclusive[2] == 1);
+
+    // Disjoint middle layer (L2): full disjoint reuse, NOT hybrid.
+    const std::vector<binding_buffer_range> l2_dec = {
+        { buf_gate,     128 * S,  192 * S },
+        { buf_up,       128 * S,  192 * S },
+        { buf_down_q4,    0 * S,   64 * S },
+    };
+    const auto p_l2 = classify_layer_prefill_reuse(l2_pf, l2_dec, l0_pf, /*identity_bank_slots=*/true);
+    assert(!p_l2.dec_overlaps_prefill);
+    assert(!p_l2.hybrid_prefill_reuse);
+
+    // Tail overlapped layer (L32): all 3 families overlap shared pf bank -> rejected!
+    const std::vector<binding_buffer_range> l32_dec = {
+        { buf_gate,    2048 * S, 2112 * S },
+        { buf_up,      2048 * S, 2112 * S },
+        { buf_down_q4, 1920 * S, 1984 * S },
+    };
+    const auto p_l32 = classify_layer_prefill_reuse(l2_pf, l32_dec, l0_pf, /*identity_bank_slots=*/true);
+    assert(p_l32.dec_overlaps_prefill);
+    assert(!p_l32.hybrid_prefill_reuse);
+
+    // 3. Verify prefill_dec_ram_hit_eligible + end-to-end hybrid chunk1->chunk2->decode-reset data integrity.
+    std::mutex mtx;
+    constexpr int32_t kExperts = 32;
+    constexpr int32_t kWindow  = 8;
+    constexpr size_t  kFamBytes = 16;
+    llama_moe::slot_manager mgr(mtx, kExperts, kWindow, kWindow, true, 0);
+
+    llama_moe::prefill_dec_ram_hit_context ctx;
+    ctx.enabled              = true;
+    ctx.window_mode          = false;
+    ctx.dec_overlaps_prefill = true;
+    ctx.hybrid_prefill_reuse = false;
+    ctx.has_dec_bindings     = true;
+    ctx.bindings_match       = true;
+    ctx.feature_enabled      = true;
+    ctx.manager              = &mgr;
+    assert(!llama_moe::prefill_dec_ram_hit_eligible(ctx));
+    ctx.hybrid_prefill_reuse = true;
+    assert(llama_moe::prefill_dec_ram_hit_eligible(ctx));
+
+    // Simulate 3 families: gate/up disjoint (dec_buf), down exclusive (pf_down overlaps dec_down).
+    std::vector<uint8_t> ssd_gate((size_t) kExperts * kFamBytes), ssd_up((size_t) kExperts * kFamBytes), ssd_down((size_t) kExperts * kFamBytes);
+    for (int32_t e = 0; e < kExperts; ++e) {
+        std::memset(ssd_gate.data() + (size_t) e * kFamBytes, (uint8_t) (0x10 + e), kFamBytes);
+        std::memset(ssd_up.data()   + (size_t) e * kFamBytes, (uint8_t) (0x50 + e), kFamBytes);
+        std::memset(ssd_down.data() + (size_t) e * kFamBytes, (uint8_t) (0x90 + e), kFamBytes);
+    }
+    std::vector<uint8_t> pf_gate((size_t) kExperts * kFamBytes, 0), pf_up((size_t) kExperts * kFamBytes, 0), pf_down((size_t) kExperts * kFamBytes, 0);
+    std::vector<uint8_t> dec_gate((size_t) kWindow * kFamBytes, 0), dec_up((size_t) kWindow * kFamBytes, 0);
+    std::vector<uint8_t> pf_excl_res((size_t) kExperts, 0);
+
+    // Chunk 1: read experts {3, 7, 12} from SSD into identity prefill bank, warm ONLY gate/up into dec.
+    for (int32_t e : {3, 7, 12}) {
+        std::memcpy(pf_gate.data() + (size_t) e * kFamBytes, ssd_gate.data() + (size_t) e * kFamBytes, kFamBytes);
+        std::memcpy(pf_up.data()   + (size_t) e * kFamBytes, ssd_up.data()   + (size_t) e * kFamBytes, kFamBytes);
+        std::memcpy(pf_down.data() + (size_t) e * kFamBytes, ssd_down.data() + (size_t) e * kFamBytes, kFamBytes);
+        pf_excl_res[(size_t) e] = 1;
+        auto r = mgr.acquire(e, {1, 0}, llama_moe::slot_manager::origin::prewarm, true);
+        assert(r.owner);
+        std::memcpy(dec_gate.data() + (size_t) r.request.slot * kFamBytes, pf_gate.data() + (size_t) e * kFamBytes, kFamBytes);
+        std::memcpy(dec_up.data()   + (size_t) r.request.slot * kFamBytes, pf_up.data()   + (size_t) e * kFamBytes, kFamBytes);
+        assert(mgr.complete(r.request));
+    }
+    // Other layers overwrite shared pf_gate / pf_up between Chunk 1 and Chunk 2, while exclusive pf_down survives!
+    std::fill(pf_gate.begin(), pf_gate.end(), 0xCC);
+    std::fill(pf_up.begin(),   pf_up.end(),   0xDD);
+
+    // Chunk 2: request {3, 7, 15} -> 3 & 7 hit RAM (copy gate/up, keep down in-place), 15 misses SSD.
+    int n_hits = 0, n_misses = 0;
+    for (int32_t e : {3, 7, 15}) {
+        const int32_t src = pf_excl_res[(size_t) e]
+            ? llama_moe::resolve_prefill_dec_ram_hit_slot(ctx, e, [](int32_t) { return true; })
+            : -1;
+        if (src >= 0) {
+            ++n_hits;
+            std::memcpy(pf_gate.data() + (size_t) e * kFamBytes, dec_gate.data() + (size_t) src * kFamBytes, kFamBytes);
+            std::memcpy(pf_up.data()   + (size_t) e * kFamBytes, dec_up.data()   + (size_t) src * kFamBytes, kFamBytes);
+            // pf_down untouched!
+        } else {
+            ++n_misses;
+            std::memcpy(pf_gate.data() + (size_t) e * kFamBytes, ssd_gate.data() + (size_t) e * kFamBytes, kFamBytes);
+            std::memcpy(pf_up.data()   + (size_t) e * kFamBytes, ssd_up.data()   + (size_t) e * kFamBytes, kFamBytes);
+            std::memcpy(pf_down.data() + (size_t) e * kFamBytes, ssd_down.data() + (size_t) e * kFamBytes, kFamBytes);
+            pf_excl_res[(size_t) e] = 1;
+        }
+        assert(std::memcmp(pf_gate.data() + (size_t) e * kFamBytes, ssd_gate.data() + (size_t) e * kFamBytes, kFamBytes) == 0);
+        assert(std::memcmp(pf_up.data()   + (size_t) e * kFamBytes, ssd_up.data()   + (size_t) e * kFamBytes, kFamBytes) == 0);
+        assert(std::memcmp(pf_down.data() + (size_t) e * kFamBytes, ssd_down.data() + (size_t) e * kFamBytes, kFamBytes) == 0);
+    }
+    assert(n_hits == 2 && n_misses == 1);
+
+    // Entering Decode resets both manager and pf_excl_res -> Turn 2 starts 100% clean.
+    mgr.reset_binding();
+    std::fill(pf_excl_res.begin(), pf_excl_res.end(), 0);
+    assert(llama_moe::resolve_prefill_dec_ram_hit_slot(ctx, 3, [](int32_t) { return true; }) == -1);
+
+    std::printf("[PASS] test_hybrid_prefill_reuse_and_warm_gating (2-bank hybrid L0/L1, 1-bank guard, warm gating, 0-corruption)\n");
+}
+
 } // namespace
 
 int main() {
@@ -1264,6 +1505,7 @@ int main() {
     test_adaptive_speculative_controller();
     test_slot_manager_spec_demote();
     test_prefill_dec_ram_hit_unmanaged_p0();
+    test_hybrid_prefill_reuse_and_warm_gating();
     std::printf("ALL WT-3 HOST TESTS PASSED!\n");
     return 0;
 }

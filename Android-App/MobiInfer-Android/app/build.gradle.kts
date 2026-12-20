@@ -80,8 +80,8 @@ android {
         // to the WebP icons in mipmap-{m,h,xh,xxh,xxxh}dpi/.
         minSdk = 24
         targetSdk = 36
-        versionCode = 21
-        versionName = "0.5.3"
+        versionCode = 27
+        versionName = "0.5.9"
 
         // Where UpdateChecker looks for the update manifest. Kept out of the
         // Kotlin source so the endpoint can move without editing code:
@@ -102,6 +102,7 @@ android {
         externalNativeBuild {
             cmake {
                 arguments += "-DCMAKE_BUILD_TYPE=Release"
+                arguments += "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON"
                 arguments += "-DCMAKE_JOB_POOLS=compile=$nativeBuildJobs;link=1"
                 arguments += "-DCMAKE_JOB_POOL_COMPILE=compile"
                 arguments += "-DCMAKE_JOB_POOL_LINK=link"
@@ -303,8 +304,9 @@ dependencies {
     implementation("androidx.coordinatorlayout:coordinatorlayout:1.2.0")
     implementation("androidx.recyclerview:recyclerview:1.3.2")
 
-    // Markdown rendering for AI streaming responses (headings, bold, lists, code, etc.)
+    // Markdown rendering for AI streaming responses (headings, bold, lists, code, tables, etc.)
     implementation("io.noties.markwon:core:4.6.2")
+    implementation("io.noties.markwon:ext-tables:4.6.2")
     implementation("io.noties.markwon:syntax-highlight:4.6.2") {
         // Kotlin already supplies these annotations under the newer artifact.
         exclude(group = "org.jetbrains", module = "annotations-java5")
@@ -338,6 +340,7 @@ tasks.register("buildGgmlCpu_v86") {
     description = "Build libggml-cpu optimised for armv8.6-a+i8mm+bf16"
 
     val destSo = file("src/main/jniLibs/arm64-v8a/libggml-cpu-v86.so")
+    inputs.property("flexiblePageSizes", true)
     outputs.file(destSo)
 
     doLast {
@@ -351,6 +354,7 @@ tasks.register("buildGgmlCpu_v86") {
             "-DCMAKE_TOOLCHAIN_FILE=$toolchain",
             "-DANDROID_ABI=arm64-v8a",
             "-DANDROID_PLATFORM=android-24",
+            "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON",
             "-DCMAKE_BUILD_TYPE=Release",
             "-DBUILD_SHARED_LIBS=ON",
             "-DLLAMA_BUILD_COMMON=ON",
@@ -552,6 +556,7 @@ val buildImageGen = tasks.register("buildImageGen") {
     inputs.property("hexagonSdk", File(hexagonSdk).canonicalPath)
     inputs.property("hexagonTools", File(hexagonTools).canonicalPath)
     inputs.property("ndkToolchain", "$sdkRoot/ndk/27.0.12077973")
+    inputs.property("flexiblePageSizes", true)
     outputs.files(
         listOf(destDir.resolve("libimagegen.so"), destDir.resolve("libstable-diffusion.so")) +
             imageGenSkels.map { destDir.resolve("libggml-htp-img-$it.so") }
@@ -577,6 +582,7 @@ val buildImageGen = tasks.register("buildImageGen") {
             "-DCMAKE_TOOLCHAIN_FILE=$toolchain",
             "-DANDROID_ABI=arm64-v8a",
             "-DANDROID_PLATFORM=android-29",
+            "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON",
             "-DCMAKE_BUILD_TYPE=Release",
             "-DSDCPP_SOURCE_DIR=${sdSrcDir.absolutePath}",
             "-DHEXAGON_SDK_ROOT=$hexagonSdk",

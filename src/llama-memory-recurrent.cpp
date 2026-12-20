@@ -3,6 +3,7 @@
 #include "ggml-backend.h"
 #include "llama-impl.h"
 #include "llama-io.h"
+#include "llama-kv-config.h"
 #include "llama-batch.h"
 #include "llama-model.h"
 #include "q4-rs-dump.h"
@@ -13,61 +14,33 @@
 #include <cstring>
 #include <limits>
 #include <map>
-#include <regex>
 #include <stdexcept>
 
-// task-22 / A4 P0 instrumentation: log the GDN (recurrent) snapshot "generation" bookkeeping so the
-// a_k=0 (rollback=3) vs a_k=1 (rollback=2) paths can be compared. Env gated, no behaviour change.
-//   LLAMA_A4_GDN_DBG=1 ->  GDNROLL (on partial rollback) / GDNSC (per state copy source generation)
-static bool a4_gdn_dbg() {
-    static const bool on = [] {
-        const char * v = std::getenv("LLAMA_A4_GDN_DBG");
-        return v && *v && *v != '0';
-    }();
-    return on;
-}
-
-static bool env_is_zero(const char * name) {
-    const char * v = std::getenv(name);
-    return v != nullptr && v[0] == '0' && v[1] == '\0';
-}
-
-// Mirrors htp_fusion_enabled(HTP_FUSE_GDN_CPY) in ggml/src/ggml-hexagon/htp-fusion.h:
-// unset -> default 1 (all enabled); <=0 -> off; 1 -> all; otherwise bit (1ULL << 6).
-static bool htp_opfusion_gdn_cpy_enabled() {
-    const char * v = std::getenv("GGML_HEXAGON_OPFUSION");
-    if (v == nullptr || *v == '\0') {
-        return true;
-    }
-    const char * p = v;
-    while (*p == ' ' || *p == '\t') {
-        ++p;
-    }
-    if (*p == '-' || *p == '\0') {
+static bool llama_gdn_deferred_commit_requested(
+        const llama_kv_runtime_config & kv_cfg,
+        const llama_model & model,
+                ggml_type   type_s,
+                 uint32_t   mem_size,
+                 uint32_t   n_seq_max,
+                 uint32_t   n_rs_seq) {
+    if (!kv_cfg.gdn_deferred_commit) {
         return false;
     }
-    const uint64_t val = std::strtoull(p, nullptr, 0);
-    if (val == 0) {
+    if (type_s != GGML_TYPE_F32 || mem_size != 1 || n_seq_max != 1 || n_rs_seq == 0 || q4rsdump::enabled()) {
         return false;
     }
-    return val == 1 || (val & (1ULL << 6)) != 0;
-}
-
-// Mirrors opt_opfilter in ggml/src/ggml-hexagon/ggml-hexagon.cpp (icase regex of ops to NOT claim).
-static bool htp_opfilter_excludes_gdn() {
-    const char * v = std::getenv("GGML_HEXAGON_OPFILTER");
-    if (v == nullptr || *v == '\0') {
+    if (model.arch != LLM_ARCH_QWEN4EXP) {
         return false;
     }
-    try {
-        std::regex re(v, std::regex_constants::icase);
-        return std::regex_match("GATED_DELTA_NET", re) || std::regex_match("CPY", re);
-    } catch (...) {
-        return true;
+    const auto & hp = model.hparams;
+    if (hp.ssm_d_state == 0 || hp.ssm_n_group == 0 || hp.ssm_dt_rank == 0) {
+        return false;
     }
+    return hp.n_embd_s() == (uint64_t) hp.ssm_d_state * hp.ssm_d_state * hp.ssm_dt_rank;
 }
 
 static bool llama_gdn_fp16_snap_requested(
+        const llama_kv_runtime_config & kv_cfg,
         const llama_model & model,
                 ggml_type   type_s,
                  uint32_t   mem_size,
@@ -76,11 +49,11 @@ static bool llama_gdn_fp16_snap_requested(
     if (!offload || type_s != GGML_TYPE_F32 || n_rs_seq == 0 || mem_size != 1) {
         return false;
     }
-    if (env_is_zero("LLAMA_Q4_GDN_FP16_SNAP") ||
-        env_is_zero("LLAMA_Q4_GDN_DIRECT_SLOT") ||
-        !htp_opfusion_gdn_cpy_enabled() ||
-        env_is_zero("GGML_HEXAGON_GDN_SELECT") ||
-        htp_opfilter_excludes_gdn() ||
+    if (!kv_cfg.q4_gdn_fp16_snap ||
+        !kv_cfg.q4_gdn_direct_slot ||
+        !kv_cfg.htp_opfusion_gdn_cpy ||
+        !kv_cfg.htp_gdn_select ||
+        kv_cfg.htp_opfilter_excludes_gdn() ||
         q4rsdump::enabled()) {
         return false;
     }
@@ -88,8 +61,7 @@ static bool llama_gdn_fp16_snap_requested(
         case LLM_ARCH_QWEN4EXP: {
             // q4_fused_verify in delta-net-base.cpp requires n_seq_tokens < 8 (i.e. K <= 7 -> n_rs_seq < 7)
             // and LLAMA_Q4_FUSED_RS_VERIFY=2 so q4_side_snapshots can never run against 1-row s_l[i].
-            const char * fused = std::getenv("LLAMA_Q4_FUSED_RS_VERIFY");
-            return n_rs_seq < 7 && fused != nullptr && fused[0] == '2' && fused[1] == '\0';
+            return n_rs_seq < 7 && kv_cfg.q4_fused_rs_verify == 2;
         }
         case LLM_ARCH_QWEN35:
         case LLM_ARCH_QWEN35MOE:
@@ -130,6 +102,10 @@ llama_memory_recurrent::llama_memory_recurrent(
     cells.clear();
     cells.resize(mem_size);
 
+    const llama_kv_runtime_config kv_cfg = llama_kv_runtime_config::from_env();
+    this->a4_gdn_dbg_enabled  = kv_cfg.a4_gdn_dbg;
+    this->deferred_gdn_commit = llama_gdn_deferred_commit_requested(kv_cfg, model, type_s, mem_size, n_seq_max, n_rs_seq);
+
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
     struct ggml_backend_buft_comparator {
         bool operator()(const ggml_backend_buffer_type_t & lhs, const ggml_backend_buffer_type_t & rhs) const {
@@ -142,9 +118,11 @@ llama_memory_recurrent::llama_memory_recurrent(
     auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
         auto it = ctx_map.find(buft);
         if (it == ctx_map.end()) {
+            const uint32_t tensors_per_layer =
+                (hparams.ple_conv_state() > 0 ? 4u : 3u) + (deferred_gdn_commit ? 4u : 0u);
             ggml_init_params params = {
-                // r, s, and optional s_snap per layer, plus the separate PLE conv row where the model has one
-                /*.mem_size   =*/ size_t((hparams.ple_conv_state() > 0 ? 4u : 3u)*n_layer*ggml_tensor_overhead()),
+                // r, s, optional s_snap or deferred replay tapes (k, v, g, b) per layer, plus optional PLE conv row
+                /*.mem_size   =*/ size_t(tensors_per_layer * n_layer * ggml_tensor_overhead()),
                 /*.mem_buffer =*/ NULL,
                 /*.no_alloc   =*/ true,
             };
@@ -165,9 +143,13 @@ llama_memory_recurrent::llama_memory_recurrent(
     r_l.resize(n_layer);
     s_l.resize(n_layer);
     s_snap_l.resize(n_layer);
+    s_tape_k_l.resize(n_layer);
+    s_tape_v_l.resize(n_layer);
+    s_tape_g_l.resize(n_layer);
+    s_tape_b_l.resize(n_layer);
     p_l.resize(n_layer);
 
-    const bool fp16_snap_req = llama_gdn_fp16_snap_requested(model, type_s, mem_size, n_rs_seq, offload);
+    const bool fp16_snap_req = !deferred_gdn_commit && llama_gdn_fp16_snap_requested(kv_cfg, model, type_s, mem_size, n_rs_seq, offload);
     uint32_t n_fp16_snap_layers = 0;
 
     for (int i = 0; i < n_layer; i++) {
@@ -187,9 +169,8 @@ llama_memory_recurrent::llama_memory_recurrent(
             // Diagnostic: raw recurrent state is never a tiled model weight.
             // The Hexagon HOST type uses the same DSP-accessible shared allocator
             // while avoiding speculative weight-layout allocation padding.
-            const char * raw_state = std::getenv("LLAMA_Q4_RS_HOST_BUFFER");
             if (model.arch == LLM_ARCH_QWEN4EXP &&
-                    raw_state && std::strcmp(raw_state, "1") == 0 &&
+                    kv_cfg.q4_rs_host_buffer &&
                     std::strncmp(ggml_backend_dev_name(dev), "HTP", 3) == 0) {
                 auto host_buft = ggml_backend_dev_host_buffer_type(dev);
                 if (!host_buft || !ggml_backend_dev_supports_buft(dev, host_buft)) {
@@ -223,7 +204,27 @@ llama_memory_recurrent::llama_memory_recurrent(
         r_l[i] = r;
 
         const bool layer_fp16_snap = fp16_snap_req && offload && std::strncmp(dev_name, "HTP", 3) == 0;
-        if (layer_fp16_snap) {
+        if (deferred_gdn_commit) {
+            // Single FP32 live row in s_l[i] plus tiny per-token (k, v, g, b) replay tapes;
+            // eliminates all n_rs_seq rollback snapshot planes (e.g. -146 MiB ION on 30-layer GDN).
+            const uint32_t max_tape_tokens = n_rs_seq + 1u;
+            ggml_tensor * s = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hparams.n_embd_s(), mem_size);
+            ggml_tensor * tk = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hparams.ssm_d_state, hparams.ssm_n_group, max_tape_tokens, 1);
+            ggml_tensor * tv = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hparams.ssm_d_state, hparams.ssm_dt_rank, max_tape_tokens, 1);
+            ggml_tensor * tg = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1,                   hparams.ssm_dt_rank, max_tape_tokens, 1);
+            ggml_tensor * tb = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1,                   hparams.ssm_dt_rank, max_tape_tokens, 1);
+            ggml_format_name(s,  "cache_s_l%d",        i);
+            ggml_format_name(tk, "cache_s_tape_k_l%d", i);
+            ggml_format_name(tv, "cache_s_tape_v_l%d", i);
+            ggml_format_name(tg, "cache_s_tape_g_l%d", i);
+            ggml_format_name(tb, "cache_s_tape_b_l%d", i);
+            s_l[i]        = s;
+            s_snap_l[i]   = nullptr;
+            s_tape_k_l[i] = tk;
+            s_tape_v_l[i] = tv;
+            s_tape_g_l[i] = tg;
+            s_tape_b_l[i] = tb;
+        } else if (layer_fp16_snap) {
             // Slot 0 stays 100% FP32 in s_l[i]; rollback snapshot planes 1..n_rs_seq live in FP16 s_snap_l[i].
             const uint32_t n_snap_rows = (uint32_t) ((uint64_t) mem_size * n_rs_seq);
             ggml_tensor * s      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hparams.n_embd_s(), mem_size);
@@ -264,7 +265,9 @@ llama_memory_recurrent::llama_memory_recurrent(
         const size_t memory_size_s = size_s_bytes();
         const size_t memory_size_p = size_p_bytes();
 
-        const char * s_type_str = n_fp16_snap_layers > 0 ? "f32+f16_snap" : ggml_type_name(type_s);
+        const char * s_type_str = deferred_gdn_commit
+            ? "f32+deferred_tape"
+            : (n_fp16_snap_layers > 0 ? "f32+f16_snap" : ggml_type_name(type_s));
         LLAMA_LOG_INFO("%s: size = %7.2f MiB (%6u cells, %3d layers, %2u seqs %2u rs_seq), R (%s): %7.2f MiB, S (%s): %7.2f MiB, P (%s): %7.2f MiB\n", __func__,
                 (float)(memory_size_r + memory_size_s + memory_size_p) / (1024.0f * 1024.0f), mem_size, n_layer, n_seq_max, n_rs_seq,
                 ggml_type_name(type_r), (float)memory_size_r / (1024.0f * 1024.0f),
@@ -295,6 +298,7 @@ void llama_memory_recurrent::clear(bool data) {
     }
 
     std::fill(rs_idx.begin(), rs_idx.end(), 0);
+    clear_pending_gdn_commit();
     ++clear_gen;
 }
 
@@ -325,6 +329,7 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
         } else {
             std::fill(rs_idx.begin(), rs_idx.end(), 0);
         }
+        clear_pending_gdn_commit();
         ++clear_gen;
     } else if (rm_all) {
         if (seq_id >= 0) {
@@ -333,6 +338,7 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
             std::fill(rs_idx.begin(), rs_idx.end(), 0);
             ++clear_gen;
         }
+        clear_pending_gdn_commit();
     }
 
     // models like Mamba or RWKV can't have a state partially erased at the end
@@ -359,7 +365,7 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                 const llama_pos rollback = cell.pos - (p0 - 1);
                 const bool bounded = rollback >= 1 && rollback <= (llama_pos) n_rs_seq;
                 const bool valid   = !cell.tree_snapshots && bounded && (uint32_t) rollback < cell.n_snapshots;
-                if (a4_gdn_dbg()) {
+                if (a4_gdn_dbg_enabled) {
                     LLAMA_LOG_INFO("%s: GDNROLL seq=%d rollback=%d n_rs_seq=%u n_snapshots=%u rs_idx_before=%u pos_before=%d pos_after=%d ok=%d\n",
                             __func__, (int) seq_id, (int) rollback, n_rs_seq,
                             cell.n_snapshots,
@@ -415,6 +421,12 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                                 (int) p_il,
                                 (double) first_plane(dump_p, nan),
                                 (size_t) rollback * size + (size_t) tail_id);
+                    }
+                    if (deferred_gdn_commit && pending_gdn_commit) {
+                        if ((uint32_t) rollback >= pending_gdn_total_tokens) {
+                            return false;
+                        }
+                        pending_gdn_commit_tokens = pending_gdn_total_tokens - (uint32_t) rollback;
                     }
                     set_rs_idx(seq_id, (uint32_t) rollback);
                     if (q4rsdump::enabled() && rollback == 3) {
@@ -475,6 +487,7 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                 cells[i].src = -1;
                 cells[i].n_snapshots = 0;
                 cells[i].tree_snapshots = false;
+                clear_pending_gdn_commit();
                 if (new_head == size) {
                     new_head = i;
                 }
@@ -494,7 +507,7 @@ bool llama_memory_recurrent::can_commit_tree(
         llama_seq_id seq_id,
         const int32_t * path_nodes,
         int32_t path_len) const {
-    if (evicted || path_nodes == nullptr || path_len <= 0 || seq_id < 0 || (uint32_t) seq_id >= size) {
+    if (deferred_gdn_commit || evicted || path_nodes == nullptr || path_len <= 0 || seq_id < 0 || (uint32_t) seq_id >= size) {
         return false;
     }
     const int32_t win_node = path_nodes[path_len - 1];
@@ -518,7 +531,7 @@ bool llama_memory_recurrent::can_commit_tree(
 }
 
 bool llama_memory_recurrent::seq_select_snapshot(llama_seq_id seq_id, uint32_t node_idx, llama_pos new_pos) {
-    if (evicted || seq_id < 0 || (uint32_t) seq_id >= size) {
+    if (deferred_gdn_commit || evicted || seq_id < 0 || (uint32_t) seq_id >= size) {
         return false;
     }
     const int32_t tail_id = cells[seq_id].tail;
@@ -867,6 +880,9 @@ bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches)
     auto org_cells = cells;
     auto org_used = used;
     auto org_head = head;
+    const bool     org_pending        = pending_gdn_commit;
+    const uint32_t org_pending_total  = pending_gdn_total_tokens;
+    const uint32_t org_pending_commit = pending_gdn_commit_tokens;
 
     bool success = true;
 
@@ -881,6 +897,9 @@ bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches)
     cells = std::move(org_cells);
     used = org_used;
     head = org_head;
+    pending_gdn_commit        = org_pending;
+    pending_gdn_total_tokens  = org_pending_total;
+    pending_gdn_commit_tokens = org_pending_commit;
 
     return success;
 }
@@ -1109,6 +1128,17 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
     used = std::count_if(cells.begin(), cells.end(),
         [](const mem_cell & cell){ return !cell.is_empty(); });
 
+    if (deferred_gdn_commit) {
+        if (n_seqs == 1 && ubatch.n_tree_nodes == 0 &&
+                n_seq_tokens >= 2 && n_seq_tokens <= n_rs_seq + 1) {
+            pending_gdn_commit        = true;
+            pending_gdn_total_tokens  = n_seq_tokens;
+            pending_gdn_commit_tokens = n_seq_tokens;
+        } else {
+            clear_pending_gdn_commit();
+        }
+    }
+
     // sanity check
     return n >= n_seqs;
 }
@@ -1159,6 +1189,10 @@ size_t llama_memory_recurrent::size_s_bytes() const {
             size_s_bytes += ggml_nbytes(s_snap);
         }
     }
+    for (const auto & t : s_tape_k_l) { if (t != nullptr) size_s_bytes += ggml_nbytes(t); }
+    for (const auto & t : s_tape_v_l) { if (t != nullptr) size_s_bytes += ggml_nbytes(t); }
+    for (const auto & t : s_tape_g_l) { if (t != nullptr) size_s_bytes += ggml_nbytes(t); }
+    for (const auto & t : s_tape_b_l) { if (t != nullptr) size_s_bytes += ggml_nbytes(t); }
 
     return size_s_bytes;
 }
@@ -1273,6 +1307,7 @@ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_i
         throw std::runtime_error("failed to restore kv cache");
     }
 
+    clear_pending_gdn_commit();
     if (n_rs_seq != 0) {
         if (seq_id == -1) {
             std::fill(rs_idx.begin(), rs_idx.end(), 0);
@@ -1394,6 +1429,7 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
                             const uint32_t snap_row = row - size;
                             io.write_tensor(s_snap_l[il], (size_t) snap_row * snap_row_bytes, snap_row_bytes);
                         } else {
+                            const uint32_t s_row = deferred_gdn_commit ? (row % size) : row;
                             // Quantize FP32 state row to clamped FP16 in bounded chunks.
                             size_t elem_off = 0;
                             while (elem_off < n_embd_s) {
@@ -1401,7 +1437,7 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
                                 tmp_f32.resize(n_cur);
                                 tmp_f16.resize(n_cur);
                                 ggml_backend_tensor_get(s_l[il], tmp_f32.data(),
-                                        (size_t) row * s_size_row_live + elem_off * sizeof(float),
+                                        (size_t) s_row * s_size_row_live + elem_off * sizeof(float),
                                         n_cur * sizeof(float));
                                 for (size_t j = 0; j < n_cur; ++j) {
                                     const float v = std::clamp(tmp_f32[j], -65504.0f, 65504.0f);
@@ -1437,6 +1473,13 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
                                 elem_off += n_cur;
                             }
                         }
+                    }
+                } else if (deferred_gdn_commit && range.second > size) {
+                    // Live GDN state always resides in row (row % size) of single-row s_l[il]
+                    // after flush_pending_gdn_commit(), even while conv states use rs_idx > 0.
+                    for (uint32_t row = range.first; row < range.second; ++row) {
+                        const uint32_t s_row = row % size;
+                        io.write_tensor(s_l[il], (size_t) s_row * s_size_row_live, s_size_row_live);
                     }
                 } else {
                     const size_t range_size = range.second - range.first;
@@ -1824,8 +1867,28 @@ ggml_tensor * llama_memory_recurrent_context::get_s_snap_l(int32_t il) const {
     return mem->s_snap_l[il];
 }
 
+ggml_tensor * llama_memory_recurrent_context::get_s_tape_k_l(int32_t il) const {
+    return mem->s_tape_k_l[il];
+}
+
+ggml_tensor * llama_memory_recurrent_context::get_s_tape_v_l(int32_t il) const {
+    return mem->s_tape_v_l[il];
+}
+
+ggml_tensor * llama_memory_recurrent_context::get_s_tape_g_l(int32_t il) const {
+    return mem->s_tape_g_l[il];
+}
+
+ggml_tensor * llama_memory_recurrent_context::get_s_tape_b_l(int32_t il) const {
+    return mem->s_tape_b_l[il];
+}
+
 ggml_tensor * llama_memory_recurrent_context::get_p_l(int32_t il) const {
     return mem->p_l[il];
+}
+
+bool llama_memory_recurrent_context::is_deferred_gdn_commit() const {
+    return mem->is_deferred_gdn_commit();
 }
 
 int32_t llama_memory_recurrent_context::s_copy(int i) const {
@@ -1841,7 +1904,7 @@ int32_t llama_memory_recurrent_context::s_copy(int i) const {
         const llama_seq_id seq = *mem->cells[cell_idx].seq_id.begin();
         if (seq >= 0 && (size_t) seq < mem->rs_idx.size()) {
             idx = mem->rs_idx[seq];
-            if (a4_gdn_dbg()) {
+            if (mem->a4_gdn_dbg_enabled) {
                 LLAMA_LOG_INFO("%s: GDNSC cell=%u seq=%d src0=%d gen=%u n_rs_seq=%u size=%u src_row=%d head=%d rs_z=%d\n",
                         __func__, i, (int) seq, src0, idx, mem->n_rs_seq, mem->size,
                         (int) ((int32_t)(idx * mem->size) + src0), (int) mem->head, (int) mem->rs_z);

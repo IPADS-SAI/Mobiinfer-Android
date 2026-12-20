@@ -94,10 +94,6 @@ static void test_prefetch_merge_contract() {
         return out;
     };
 
-    EXPECT_INT(pm::parse_mode(nullptr), 0);
-    EXPECT_INT(pm::parse_mode("2"), 2);
-    EXPECT_INT(pm::parse_mode("9"), 2);
-
     const auto empty = pm::plan_batch({}, 2, 4, true);
     EXPECT_TRUE(empty.units.empty());
 
@@ -471,6 +467,52 @@ static void test_opbuf_stats_contract() {
     }
 }
 
+static void test_adaptive_prefill_io_contract() {
+    constexpr size_t kQ2kBytes = 1032192; // ~0.984 MiB / expert
+    constexpr size_t kQ3kBytes = 1351680; // ~1.289 MiB / expert
+    constexpr size_t kQ40Bytes = 1769472; // ~1.688 MiB / expert
+
+    // Invalid/zero inputs fall back safely to default_prefill_prefetch_all_rows (512).
+    EXPECT_INT(config::resolve_adaptive_prefill_all_rows(0, 160, kQ2kBytes),
+               config::default_prefill_prefetch_all_rows);
+    EXPECT_INT(config::resolve_adaptive_prefill_all_rows(256, 160, 0),
+               config::default_prefill_prefetch_all_rows);
+
+    // Q2_K W=160 -> 96 uncached * 1.032 MB = 99.1 MB/L <= 125 MB/L -> threshold 576
+    EXPECT_INT(config::resolve_adaptive_prefill_all_rows(256, 160, kQ2kBytes), 576);
+    // Q2_K W=144 -> 112 * 1.032 = 115.6 MB/L <= 125 -> 576
+    EXPECT_INT(config::resolve_adaptive_prefill_all_rows(256, 144, kQ2kBytes), 576);
+    // Q2_K low-W (W=96) -> 160 * 1.032 = 165.2 MB/L > 125 -> 768
+    EXPECT_INT(config::resolve_adaptive_prefill_all_rows(256, 96, kQ2kBytes), 768);
+    // Q3_K W=128 -> 128 * 1.352 = 173.0 MB/L > 125 -> 768
+    EXPECT_INT(config::resolve_adaptive_prefill_all_rows(256, 128, kQ3kBytes), 768);
+    // Q4_0 W=96  -> 160 * 1.769 = 283.1 MB/L > 125 -> 768
+    EXPECT_INT(config::resolve_adaptive_prefill_all_rows(256, 96, kQ40Bytes), 768);
+
+    // Exact boundary: 125.0 MB/L -> 576, 125.1 MB/L -> 768
+    EXPECT_INT(config::resolve_adaptive_prefill_all_rows(256, 156, 1250000), 576);
+    EXPECT_INT(config::resolve_adaptive_prefill_all_rows(256, 156, 1251000), 768);
+
+    // Adaptive lookahead top-K:
+    // - Compute-balanced Q2_K W=160 at ub=512 (>=384) -> 2 * 8 = 16
+    EXPECT_INT(config::resolve_adaptive_prefill_topk(256, 8, 160, kQ2kBytes, 512), 16);
+    EXPECT_INT(config::resolve_adaptive_prefill_topk(256, 8, 160, kQ2kBytes, 384), 16);
+    // - Small ubatch (<384, e.g. ub=256/128) -> tight top-8 even on Q2_K W=160
+    EXPECT_INT(config::resolve_adaptive_prefill_topk(256, 8, 160, kQ2kBytes, 383), 8);
+    EXPECT_INT(config::resolve_adaptive_prefill_topk(256, 8, 160, kQ2kBytes, 256), 8);
+    // - IO-bound Q3_K W=128 / Q4_0 W=96 / low-W Q2_K / cold progressive-boot:
+    //   * ub >= 512 uses 1.5*K = 12 to slash ~1,000+ synchronous Wave-2 extra misses
+    //   * 384 <= ub < 512 keeps tight top-8
+    EXPECT_INT(config::resolve_adaptive_prefill_topk(256, 8, 128, kQ3kBytes, 512), 12);
+    EXPECT_INT(config::resolve_adaptive_prefill_topk(256, 8, 96,  kQ40Bytes, 512), 12);
+    EXPECT_INT(config::resolve_adaptive_prefill_topk(256, 8, 96,  kQ2kBytes, 512), 12);
+    EXPECT_INT(config::resolve_adaptive_prefill_topk(256, 8, 0,   kQ2kBytes, 512), 12);
+    EXPECT_INT(config::resolve_adaptive_prefill_topk(256, 8, 128, kQ3kBytes, 384), 8);
+    EXPECT_INT(config::resolve_adaptive_prefill_topk(256, 8, 96,  kQ40Bytes, 511), 8);
+    // - Clamped to n_expert on small-expert models
+    EXPECT_INT(config::resolve_adaptive_prefill_topk(12, 8, 4, 500000, 512), 12);
+}
+
 int main() {
     // ── 1. normalize_prefetch_depth：负 depth / 上限 / BANK 太小 ──────────────
     // bank >= 2*depth + 8 才保留 depth；否则归一化成 0（预取静默关闭）。
@@ -598,6 +640,24 @@ int main() {
     EXPECT_INT(evict_bad_decay.decay, 0);                        // 旧行为：解析失败 = 0
     EXPECT_TRUE(!evict_bad_decay.warning.empty());               // 但不再静默
 
+    const auto evict_lrfu = config::parse_evict_spec("lrfu", "LLAMA_MOE_EVICT");
+    EXPECT_TRUE(evict_lrfu.error.empty());
+    EXPECT_TRUE(evict_lrfu.warning.empty());
+    EXPECT_INT((int) evict_lrfu.policy, (int) config::evict_policy::lrfu);
+    EXPECT_INT(evict_lrfu.decay, config::kDefaultLrfuHalfLife);
+
+    const auto evict_lrfu32 = config::parse_evict_spec("lrfu32", "LLAMA_MOE_EVICT");
+    EXPECT_TRUE(evict_lrfu32.error.empty());
+    EXPECT_TRUE(evict_lrfu32.warning.empty());
+    EXPECT_INT((int) evict_lrfu32.policy, (int) config::evict_policy::lrfu);
+    EXPECT_INT(evict_lrfu32.decay, 32);
+
+    const auto evict_lrfu_bad = config::parse_evict_spec("lrfu0", "LLAMA_MOE_EVICT");
+    EXPECT_TRUE(evict_lrfu_bad.error.empty());
+    EXPECT_TRUE(!evict_lrfu_bad.warning.empty());
+    EXPECT_INT((int) evict_lrfu_bad.policy, (int) config::evict_policy::lrfu);
+    EXPECT_INT(evict_lrfu_bad.decay, config::kDefaultLrfuHalfLife);
+
     // ── 7. LLAMA_MOE_EVICT_LAYERS：空 / 合法 / 重复 / 非法 ───────────────────
     const auto layers_none = config::parse_evict_layers(nullptr);
     EXPECT_TRUE(layers_none.error.empty());
@@ -708,6 +768,7 @@ int main() {
 
     test_prefetch_merge_contract();
     test_opbuf_stats_contract();
+    test_adaptive_prefill_io_contract();
 
     if (failures) {
         std::printf("%d check(s) FAILED\n", failures);

@@ -83,6 +83,21 @@ public:
     // number of recurrent-state snapshots per seq for rollback; tensors are widened to (1 + n_rs_seq) groups
     uint32_t n_rs_seq = 0;
 
+    // Single-slot deferred-commit GDN mode: s_l holds only 1 FP32 live row (no s_snap_l ring),
+    // while multi-token verify steps record tiny (k, v, g, b) replay tapes and defer advancing s_l
+    // until the exact accepted token count is known.
+    bool deferred_gdn_commit = false;
+    bool a4_gdn_dbg_enabled  = false;
+
+    bool is_deferred_gdn_commit() const { return deferred_gdn_commit; }
+    bool has_pending_gdn_commit() const { return deferred_gdn_commit && pending_gdn_commit && pending_gdn_commit_tokens > 0; }
+    uint32_t get_pending_gdn_commit_tokens() const { return pending_gdn_commit_tokens; }
+    void clear_pending_gdn_commit() {
+        pending_gdn_commit        = false;
+        pending_gdn_total_tokens  = 0;
+        pending_gdn_commit_tokens = 0;
+    }
+
     // QWEN4EXP writes rollback snapshots only on verify-sized graphs (T <= K)
     // and keeps the K=1 main path on prefill.  For those archs a prefill graph
     // leaves only slot 0 valid; seq_rm must refuse a rollback instead of
@@ -139,10 +154,18 @@ public:
     std::vector<ggml_tensor *> s_l;
     // optional FP16 rollback snapshot planes (1..n_rs_seq) when slot 0 stays FP32 in s_l
     std::vector<ggml_tensor *> s_snap_l;
+    // optional deferred-commit replay tape tensors per GDN layer (allocated only when deferred_gdn_commit is active)
+    std::vector<ggml_tensor *> s_tape_k_l;
+    std::vector<ggml_tensor *> s_tape_v_l;
+    std::vector<ggml_tensor *> s_tape_g_l;
+    std::vector<ggml_tensor *> s_tape_b_l;
     // a second conv history that must stay replicated across devices, so it cannot share the r row
     std::vector<ggml_tensor *> p_l;
 
 private:
+    bool     pending_gdn_commit        = false;
+    uint32_t pending_gdn_total_tokens  = 0;
+    uint32_t pending_gdn_commit_tokens = 0;
     //const llama_model & model;
     const llama_hparams & hparams;
 
@@ -211,7 +234,12 @@ public:
     ggml_tensor * get_r_l(int32_t il) const;
     ggml_tensor * get_s_l(int32_t il) const;
     ggml_tensor * get_s_snap_l(int32_t il) const;
+    ggml_tensor * get_s_tape_k_l(int32_t il) const;
+    ggml_tensor * get_s_tape_v_l(int32_t il) const;
+    ggml_tensor * get_s_tape_g_l(int32_t il) const;
+    ggml_tensor * get_s_tape_b_l(int32_t il) const;
     ggml_tensor * get_p_l(int32_t il) const;
+    bool          is_deferred_gdn_commit() const;
 
     int32_t s_copy(int i) const;
 

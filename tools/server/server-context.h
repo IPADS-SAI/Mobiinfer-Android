@@ -6,12 +6,26 @@
 
 #include <nlohmann/json_fwd.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <set>
 
 struct server_context_impl; // private implementation
+class llama_kv_snapshot_store;
+
+struct server_kv_snapshot_stats {
+    uint64_t total_bytes = 0;
+    uint64_t max_bytes   = 0;
+    size_t   entry_count = 0;
+    size_t   max_entries = 0;
+    uint64_t hits        = 0;
+    uint64_t misses      = 0;
+    uint64_t saves       = 0;
+    uint64_t evictions   = 0;
+};
 
 struct server_context_meta {
     std::string build_info;
@@ -88,6 +102,29 @@ struct server_context {
     // register a callback to be called when sleeping state changes
     // must be set before load_model() is called
     void on_sleeping_changed(std::function<void(bool)> callback);
+
+    // Per-instance decode-owner MoE pressure callback, consumed on the worker
+    // thread at the top of update_slots(). Pass nullptr to unregister.
+    using moe_pressure_owner_cb_t = void (*)(llama_context * ctx);
+    void set_moe_pressure_owner_cb(moe_pressure_owner_cb_t cb);
+
+    // Configure disk-backed LRU session KV snapshot persistence for long prompts.
+    void configure_kv_snapshot_store(
+            const std::string & snapshot_dir,
+            bool                enabled,
+            uint64_t            max_bytes   = 2560ULL * 1024ULL * 1024ULL,
+            size_t              max_entries = 8,
+            uint32_t            min_tokens  = 4096);
+
+    // Attach an externally owned, thread-safe llama_kv_snapshot_store + live enable flag.
+    void set_kv_snapshot_store(
+            std::shared_ptr<llama_kv_snapshot_store> store,
+            std::shared_ptr<std::atomic<bool>>       enabled_flag,
+            uint32_t                                 min_tokens = 4096);
+
+    void set_kv_snapshot_enabled(bool enabled);
+    server_kv_snapshot_stats get_kv_snapshot_stats() const;
+    void clear_kv_snapshots();
 };
 
 

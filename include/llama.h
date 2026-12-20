@@ -333,6 +333,10 @@ extern "C" {
         const char * moe_experts_path;
         int32_t moe_slot_bank;
 
+        // Optional runtime low-rank residual projection (.safetensors) and scale (0.0 = disabled).
+        const char * residual_proj_path;
+        float residual_proj_scale;
+
         // Keep the booleans together to avoid misalignment during copy-by-value.
         bool vocab_only;      // only load the vocabulary, no weights
         bool use_mmap;        // use mmap if possible
@@ -569,6 +573,7 @@ extern "C" {
     LLAMA_API uint32_t llama_n_ubatch   (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_seq_max  (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_rs_seq   (const struct llama_context * ctx);
+    LLAMA_API bool     llama_memory_is_deferred_gdn_commit(const struct llama_context * ctx);
 
     DEPRECATED(LLAMA_API int32_t llama_n_ctx_train(const struct llama_model * model), "use llama_model_n_ctx_train instead");
     DEPRECATED(LLAMA_API int32_t llama_n_embd     (const struct llama_model * model), "use llama_model_n_embd instead");
@@ -660,6 +665,26 @@ extern "C" {
 
     // Returns true if the model contains a decoder that requires llama_decode() call
     LLAMA_API bool llama_model_has_decoder(const struct llama_model * model);
+
+    // Load (or replace) a runtime low-rank residual projection (.safetensors) on an already-loaded model.
+    // Pass path == NULL or "" to unload. Automatically invalidates cached compute graphs.
+    // Returns 0 on success, non-zero on error.
+    LLAMA_API int32_t llama_model_load_residual_proj(
+            struct llama_model * model,
+            const char * path,
+            float scale);
+
+    // Update the runtime scale of the loaded residual projection (0.0 disables with zero graph ops).
+    // Automatically invalidates cached compute graphs. Returns 0 on success, non-zero on invalid args.
+    LLAMA_API int32_t llama_model_set_residual_proj_scale(
+            struct llama_model * model,
+            float scale);
+
+    // Query whether a residual projection is currently loaded on the model.
+    LLAMA_API bool llama_model_has_residual_proj(const struct llama_model * model);
+
+    // Query the current runtime residual projection scale (0.0 if none loaded).
+    LLAMA_API float llama_model_get_residual_proj_scale(const struct llama_model * model);
 
     // For encoder-decoder models, this function returns id of the token that must be provided
     // to the decoder to start generating output sequence. For other models, it returns -1.
@@ -1121,10 +1146,26 @@ extern "C" {
                                                       int32_t max_chunks, int32_t max_ms);
     LLAMA_API int64_t llama_moe_total_unique(const struct llama_context * ctx);
     LLAMA_API int64_t llama_moe_total_miss(const struct llama_context * ctx);
+    LLAMA_API int32_t llama_moe_window_max_rows(const struct llama_context * ctx);
+    struct llama_moe_io_telemetry {
+        int64_t total_unique;
+        int64_t total_miss;
+        int64_t total_wait_ns;
+        int64_t total_pread_bytes;
+        int32_t window_width;
+        int32_t window_max_rows;
+    };
+    LLAMA_API bool llama_moe_get_io_telemetry(
+            const struct llama_context * ctx,
+            struct llama_moe_io_telemetry * out);
     LLAMA_API size_t llama_moe_pool_bytes(const struct llama_context * ctx);
     LLAMA_API size_t llama_moe_pressure_full_bytes(const struct llama_context * ctx);
     LLAMA_API uint64_t llama_moe_window_generation(const struct llama_context * ctx);
     LLAMA_API void llama_moe_spec_feedback(struct llama_context * ctx, int32_t n_accepted);
+    LLAMA_API void llama_moe_prefetch_anchor(
+            struct llama_context * ctx,
+            const llama_token    * tokens,
+            int32_t                n_tokens);
 
     // Three-tier KV-First memory pressure ladder (Tier 1: lossless KV trim / elastic compute shrink;
     // Tier 2: Qwen4 Flash KV offload [active 3:1/QSA streaming or idle full-evict];

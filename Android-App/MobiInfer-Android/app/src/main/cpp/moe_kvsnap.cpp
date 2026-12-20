@@ -628,6 +628,33 @@ void KvSnapStore::sweep_temp_files() {
     }
 }
 
+size_t KvSnapStore::clear_all() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::error_code ec;
+    if (!std::filesystem::is_directory(root_dir_, ec)) {
+        return 0;
+    }
+    size_t removed = 0;
+    for (const auto & item : std::filesystem::directory_iterator(root_dir_, ec)) {
+        if (ec) break;
+        std::error_code f_ec;
+        if (!item.is_regular_file(f_ec)) {
+            continue;
+        }
+        const std::string name = item.path().filename().string();
+        if (has_suffix(name, ".kvsnap") ||
+            has_suffix(name, ".kvsnap.dft") ||
+            has_suffix(name, ".meta") ||
+            name.find(".tmp") != std::string::npos) {
+            std::error_code rm_ec;
+            if (std::filesystem::remove(item.path(), rm_ec)) {
+                ++removed;
+            }
+        }
+    }
+    return removed;
+}
+
 size_t KvSnapStore::evict_to_quota(const std::string & protect_key) {
     std::lock_guard<std::mutex> lock(mutex_);
     return evict_to_quota_locked(protect_key);

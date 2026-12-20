@@ -160,6 +160,31 @@ def build_followup_prompt(n_sections_turn1: int) -> str:
     )
 
 
+def build_bench_runtime_cfg(
+    *,
+    max_tokens: int,
+    label: str,
+    kv_type: str,
+    prompt_file: Optional[str] = None,
+    prompt_files: Optional[Sequence[str]] = None,
+    temperature: float = 0.0,
+    seed: int = 42,
+) -> Dict[str, Any]:
+    cfg: Dict[str, Any] = {
+        "max_tokens": max_tokens,
+        "label": label,
+        "cache_type_k": kv_type,
+        "cache_type_v": kv_type,
+        "temperature": temperature,
+        "seed": seed,
+    }
+    if prompt_files is not None:
+        cfg["benchmark_prompt_files"] = list(prompt_files)
+    elif prompt_file is not None:
+        cfg["benchmark_prompt_file"] = prompt_file
+    return cfg
+
+
 def build_model_prefs_xml(
     model_id: str,
     budget_mb: int,
@@ -513,9 +538,24 @@ def parse_telemetry_from_logs(log_text: str, timings: Optional[Dict[str, Any]] =
     offload_save_ms = last_float_field(r"(?:kv_offload_save_ms|state_save_ms|path_a_save_ms)[=:\s]+([\d.]+)")
     if offload_save_ms is None and idle_offload_step_ms_vals:
         offload_save_ms = round(idle_offload_step_ms_vals[-1], 2)
+    if offload_save_ms is None:
+        kvsnap_save_ms = last_float_field(
+            r"\[kv-snapshot\]\s+SAVED\b[^(\n]*\([\d.]+\s*MiB\s+in\s+([\d.]+)\s*ms"
+        )
+        if kvsnap_save_ms is not None:
+            offload_save_ms = round(kvsnap_save_ms, 2)
     offload_reload_ms = last_float_field(r"(?:kv_offload_reload_ms|state_load_ms|path_a_reload_ms)[=:\s]+([\d.]+)")
     if offload_reload_ms is None and restored_elapsed_ms is not None:
         offload_reload_ms = round(restored_elapsed_ms, 2)
+    if offload_reload_ms is None:
+        kvsnap_reload_matches = re.findall(
+            r"(?:\[kv-snapshot\]\s+(?:HIT\s+restored|RESTORED)\b[^\n]*?\bin\s+([\d.]+)\s*ms"
+            r"|kvsnap\s+HIT\b[^\n]*?\bload_ms=([\d.]+))",
+            log_text,
+        )
+        kvsnap_reload_vals = [float(a or b) for a, b in kvsnap_reload_matches if (a or b)]
+        if kvsnap_reload_vals:
+            offload_reload_ms = round(kvsnap_reload_vals[-1], 2)
 
     # Parse actual KV cache allocation reported by llama_kv_cache (last size/initial value, never double-summing)
     llama_kv_mib: Optional[float] = None
@@ -895,9 +935,13 @@ class DeviceHarness:
         time.sleep(3.0)
 
     def tap_prompt_chip(self) -> None:
-        pos = self.find_ui_center(text_any=("斐波那契", "Fibonacci"), attempts=35, sleep_s=0.5)
+        # Prefer stable resource-id (locale- and copy-independent across v0.5.7+),
+        # with fallback to legacy chip text matching.
+        pos = self.find_ui_center(resource_id=f"{PKG}:id/btn_suggestion_1", attempts=25, sleep_s=0.5)
         if not pos:
-            raise RuntimeError("Could not find prompt chip (斐波那契/Fibonacci)")
+            pos = self.find_ui_center(text_any=("消费短信", "斐波那契", "Fibonacci"), attempts=15, sleep_s=0.5)
+        if not pos:
+            raise RuntimeError("Could not find prompt chip (btn_suggestion_1 / 消费短信 / 斐波那契 / Fibonacci)")
         self.adb("shell", f"input tap {pos[0]} {pos[1]}")
 
     def send_followup_ui(self, placeholder_text: str = "continue") -> None:
@@ -1121,13 +1165,12 @@ def run_single_turn_app(
     prompt_rel = f"{mdir}/prompt_kv_first_s.txt"
     runtime_rel = f"{mdir}/runtime.json"
 
-    runtime_cfg = {
-        "benchmark_prompt_file": "prompt_kv_first_s.txt",
-        "max_tokens": max_tokens,
-        "label": label,
-        "cache_type_k": kv_type,
-        "cache_type_v": kv_type,
-    }
+    runtime_cfg = build_bench_runtime_cfg(
+        prompt_file="prompt_kv_first_s.txt",
+        max_tokens=max_tokens,
+        label=label,
+        kv_type=kv_type,
+    )
     prefs_xml = build_model_prefs_xml(model_id=model_id, budget_mb=budget_mb, context_size=context_size)
 
     t_before = dev.wait_cool(temp_limit)
@@ -1473,13 +1516,12 @@ def _run_two_turn_s3(
     p2_rel = f"{mdir}/prompt_kv_first_s3_t2.txt"
     runtime_rel = f"{mdir}/runtime.json"
 
-    runtime_cfg = {
-        "benchmark_prompt_files": ["prompt_kv_first_s3_t1.txt", "prompt_kv_first_s3_t2.txt"],
-        "max_tokens": args.s3_max_tokens,
-        "label": label_prefix,
-        "cache_type_k": args.kv_type,
-        "cache_type_v": args.kv_type,
-    }
+    runtime_cfg = build_bench_runtime_cfg(
+        prompt_files=["prompt_kv_first_s3_t1.txt", "prompt_kv_first_s3_t2.txt"],
+        max_tokens=args.s3_max_tokens,
+        label=label_prefix,
+        kv_type=args.kv_type,
+    )
     prefs_xml = build_model_prefs_xml(model_id=args.model, budget_mb=args.budget, context_size=args.s3_ctx)
 
     t_before = dev.wait_cool(args.temp_limit)
@@ -1683,19 +1725,18 @@ def run_scenario_4(dev: DeviceHarness, args: argparse.Namespace) -> Dict[str, An
     #   Turn 2: Round 5 CRITICAL probe
     #   Turn 3: Round 10 CRITICAL probe
     #   Turn 4: Post-oscillation NORMAL recovery verification
-    runtime_cfg = {
-        "benchmark_prompt_files": [
+    runtime_cfg = build_bench_runtime_cfg(
+        prompt_files=[
             "prompt_kv_first_s4_init.txt",
             "prompt_kv_first_s4_probe.txt",
             "prompt_kv_first_s4_probe.txt",
             "prompt_kv_first_s4_probe.txt",
             "prompt_kv_first_s4_probe.txt",
         ],
-        "max_tokens": args.s4_max_tokens,
-        "label": f"{args.arm}_s4_osc_10x",
-        "cache_type_k": args.kv_type,
-        "cache_type_v": args.kv_type,
-    }
+        max_tokens=args.s4_max_tokens,
+        label=f"{args.arm}_s4_osc_10x",
+        kv_type=args.kv_type,
+    )
     prefs_xml = build_model_prefs_xml(model_id=args.model, budget_mb=args.budget, context_size=args.s4_ctx)
 
     t_before = dev.wait_cool(args.temp_limit)

@@ -87,21 +87,34 @@ static void registry_mmap_release_reservation(struct htp_context * ctx, int32_t 
 
 static int registry_mmap_commit(struct htp_context * ctx, int32_t idx, int32_t fd, uint64_t size, uint64_t base) {
     if (!ctx || idx < 0 || (uint32_t) idx >= HTP_MAX_MMAPS || size == 0) return -1;
-    if (ctx->mmap[idx].flags != HTP_BUF_RESERVED) return -1;
+    registry_slot_lock(ctx);
+    if (ctx->mmap[idx].flags != HTP_BUF_RESERVED) {
+        registry_slot_unlock(ctx);
+        return -1;
+    }
     ctx->mmap[idx].base  = base;
     ctx->mmap[idx].fd    = -1;   // R1：只按 base+size 管理
     ctx->mmap[idx].size  = size;
     ctx->mmap[idx].flags = HTP_BUF_EXTENDED;
     htp_mmap_stats_on_map(&ctx->mmap_stats, size);
+    registry_slot_unlock(ctx);
     (void) fd;
     return (int) idx;
 }
 
 static void registry_mmap_untrack(struct htp_context * ctx, int32_t idx, uint64_t base, uint64_t size) {
     if (!ctx || idx < 0 || (uint32_t) idx >= HTP_MAX_MMAPS) return;
-    if (ctx->mmap[idx].base != base) return;   // R1：槽已被复用/清掉则不再动
-    registry_slot_clear(ctx, (uint32_t) idx);
+    registry_slot_lock(ctx);
+    if (ctx->mmap[idx].base != base) {   // R1：槽已被复用/清掉则不再动
+        registry_slot_unlock(ctx);
+        return;
+    }
+    ctx->mmap[idx].base  = 0;
+    ctx->mmap[idx].fd    = -1;
+    ctx->mmap[idx].flags = 0;
+    ctx->mmap[idx].size  = 0;
     if (size) htp_mmap_stats_on_unmap(&ctx->mmap_stats, size);
+    registry_slot_unlock(ctx);
 }
 
 static struct htp_slab_registry * find_registry(struct htp_context * ctx, uint32_t id) {
@@ -150,11 +163,13 @@ int htp_registry_register(struct htp_context * ctx, uint32_t id, int32_t family,
     // 槽已由本函数占用，commit 只写字段：失败即不可恢复，直接写入并视为成功。
     const int mslot = reserved;
     if (registry_mmap_commit(ctx, reserved, fd, size, base) < 0) {
+        registry_slot_lock(ctx);
         ctx->mmap[reserved].base  = base;
         ctx->mmap[reserved].fd    = -1;
         ctx->mmap[reserved].size  = size;
         ctx->mmap[reserved].flags = HTP_BUF_EXTENDED;
         htp_mmap_stats_on_map(&ctx->mmap_stats, size);
+        registry_slot_unlock(ctx);
     }
     for (uint32_t i = 0; i < r->n_entries; ++i) {
         if (r->entries[i].family == family && r->entries[i].slot == slot) {

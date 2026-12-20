@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama.h"
+#include "common-runtime-config.h"
 
 #include <algorithm>
 #include <cmath>
@@ -69,75 +70,47 @@ struct common_speculative_ddtree_config {
 };
 
 inline bool common_speculative_ddtree_parse_bool_env(const char * val, bool fallback) {
-    if (val == nullptr || *val == '\0') {
-        return fallback;
-    }
-    if (std::strcmp(val, "0") == 0 || std::strcmp(val, "false") == 0 ||
-        std::strcmp(val, "FALSE") == 0 || std::strcmp(val, "off") == 0 ||
-        std::strcmp(val, "OFF") == 0) {
-        return false;
-    }
-    if (std::strcmp(val, "1") == 0 || std::strcmp(val, "true") == 0 ||
-        std::strcmp(val, "TRUE") == 0 || std::strcmp(val, "on") == 0 ||
-        std::strcmp(val, "ON") == 0) {
-        return true;
-    }
-    return fallback;
+    return common_runtime_config::parse_bool_env(val, fallback);
 }
 
 inline bool common_speculative_ddtree_parse_i32_env(const char * val, int32_t & out) {
-    if (val == nullptr || *val == '\0') {
-        return false;
-    }
-    char * end = nullptr;
-    const long parsed = std::strtol(val, &end, 10);
-    if (end == val || *end != '\0') {
-        return false;
-    }
-    if (parsed < std::numeric_limits<int32_t>::min() || parsed > std::numeric_limits<int32_t>::max()) {
-        return false;
-    }
-    out = static_cast<int32_t>(parsed);
-    return true;
+    return common_runtime_config::parse_i32_env(val, out);
 }
 
 inline bool common_speculative_ddtree_parse_f32_env(const char * val, float & out) {
-    if (val == nullptr || *val == '\0') {
-        return false;
-    }
-    char * end = nullptr;
-    const float parsed = std::strtof(val, &end);
-    if (end == val || *end != '\0' || !std::isfinite(parsed)) {
-        return false;
-    }
-    out = parsed;
-    return true;
+    return common_runtime_config::parse_f32_env(val, out);
 }
 
 // Overlay optional environment overrides (LLAMA_SPEC_DDTREE*) onto a base config.
-inline common_speculative_ddtree_config common_speculative_ddtree_apply_env(
-        common_speculative_ddtree_config cfg) {
-    if (const char * v = std::getenv("LLAMA_SPEC_DDTREE"); v != nullptr && *v != '\0') {
-        cfg.enabled = common_speculative_ddtree_parse_bool_env(v, cfg.enabled);
+template <typename Lookup>
+inline common_speculative_ddtree_config common_speculative_ddtree_apply_lookup(
+        common_speculative_ddtree_config cfg, const Lookup & lookup) {
+    if (const char * v = lookup("LLAMA_SPEC_DDTREE"); v != nullptr && *v != '\0') {
+        cfg.enabled = common_runtime_config::parse_bool_env(v, cfg.enabled);
     }
     int32_t iv = 0;
-    if (common_speculative_ddtree_parse_i32_env(std::getenv("LLAMA_SPEC_DDTREE_ROWS"), iv) && iv >= 2) {
+    if (common_runtime_config::parse_i32_env(lookup("LLAMA_SPEC_DDTREE_ROWS"), iv) && iv >= 2) {
         cfg.max_rows = std::clamp<int32_t>(iv, 2, COMMON_SPEC_DDTREE_MAX_ROWS_CAP);
     }
-    if (common_speculative_ddtree_parse_i32_env(std::getenv("LLAMA_SPEC_DDTREE_TOPK"), iv) && iv >= 1) {
+    if (common_runtime_config::parse_i32_env(lookup("LLAMA_SPEC_DDTREE_TOPK"), iv) && iv >= 1) {
         cfg.top_k = std::clamp<int32_t>(iv, 1, COMMON_SPEC_DDTREE_MAX_ROWS_CAP);
     }
-    if (common_speculative_ddtree_parse_i32_env(std::getenv("LLAMA_SPEC_DDTREE_MAX_DEPTH"), iv) && iv >= 1) {
+    if (common_runtime_config::parse_i32_env(lookup("LLAMA_SPEC_DDTREE_MAX_DEPTH"), iv) && iv >= 1) {
         cfg.max_depth = std::clamp<int32_t>(iv, 1, COMMON_SPEC_DDTREE_MAX_ROWS_CAP - 1);
     }
     float fv = 0.0f;
-    if (common_speculative_ddtree_parse_f32_env(std::getenv("LLAMA_SPEC_DDTREE_TEMP"), fv) && fv > 1e-4f) {
+    if (common_runtime_config::parse_f32_env(lookup("LLAMA_SPEC_DDTREE_TEMP"), fv) && fv > 1e-4f) {
         cfg.temp = fv;
     }
-    if (common_speculative_ddtree_parse_f32_env(std::getenv("LLAMA_SPEC_DDTREE_MIN_PROB"), fv) && fv >= 0.0f && fv <= 1.0f) {
+    if (common_runtime_config::parse_f32_env(lookup("LLAMA_SPEC_DDTREE_MIN_PROB"), fv) && fv >= 0.0f && fv <= 1.0f) {
         cfg.min_cum_prob = fv;
     }
     return cfg;
+}
+
+inline common_speculative_ddtree_config common_speculative_ddtree_apply_env(
+        common_speculative_ddtree_config cfg) {
+    return common_speculative_ddtree_apply_lookup(cfg, common_runtime_config::raw_env);
 }
 
 struct common_speculative_ddtree_cand {
@@ -730,6 +703,9 @@ public:
             return false;
         }
         if (llama_model_is_recurrent(model) || llama_model_is_hybrid(model)) {
+            if (llama_memory_is_deferred_gdn_commit(ctx)) {
+                return false;
+            }
             const uint32_t needed_rs = static_cast<uint32_t>(std::max<int32_t>(1, clamped_rows - 1));
             return llama_n_rs_seq(ctx) >= needed_rs;
         }

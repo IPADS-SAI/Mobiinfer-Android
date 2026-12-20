@@ -65,7 +65,7 @@ data class PrefillProgress(
         const val MIN_RATE_ELAPSED_MS = 100L
 
         /** Context length presets exposed in Model Configuration. */
-        val CONTEXT_PRESETS = listOf(4096, 8192, 16384, 32768, 65536, 131072)
+        val CONTEXT_PRESETS = listOf(4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576)
 
         /** Presets valid for a model's [maxContextSize]. */
         fun contextPresetsFor(maxContextSize: Int): List<Int> =
@@ -77,8 +77,14 @@ data class PrefillProgress(
         /** Matches native `moe_should_use_paged_kv`: on-demand paged KV above 4K (~4-6 MiB init). */
         fun usesPagedKvCache(contextSize: Int): Boolean = contextSize > 4096
 
-        /** True when context exceeds the 32K long-context tier (64K–128K ultra-long tier). */
+        /** True when context exceeds the 32K long-context tier (64K–1M ultra-long tier). */
         fun isUltraLongContext(contextSize: Int): Boolean = contextSize > 32768
+
+        /**
+         * Matches native `moe_should_use_streaming_kv`: experimental >128K (256K–1M)
+         * context tier that engages upfront Flash KV streaming offload.
+         */
+        fun usesStreamingKvOffload(contextSize: Int): Boolean = contextSize > 131072
 
         /**
          * Snaps a raw persisted context size onto `[minSize, maxSize]` on the [step] grid
@@ -102,14 +108,16 @@ data class PrefillProgress(
 
         /**
          * RAM-tier safety gate for ultra-long contexts (>32K):
-         * - >= 11 GB physical RAM (12 GB / 16 GB devices): unlocks up to 128K for Qwen4 / Qwen3.5
+         * - >= 14 GB physical RAM (16 GB+ devices): unlocks up to 1M (experimental streaming KV) for Qwen4 (128K for Qwen3.5)
+         * - >= 11 GB physical RAM (12 GB devices): unlocks up to 256K for Qwen4 (128K for Qwen3.5)
          * - >= 9 GB physical RAM: caps at 64K
          * - < 9 GB physical RAM (8 GB devices): caps at 32K to prevent OOM
          */
         fun effectiveMaxContextSize(modelMaxContextSize: Int, totalRamMb: Long): Int {
             if (modelMaxContextSize <= 32768) return modelMaxContextSize
             val ramCap = when {
-                totalRamMb >= 11_000L -> 131072
+                totalRamMb >= 14_000L -> 1_048_576
+                totalRamMb >= 11_000L -> 262_144
                 totalRamMb >= 9_000L -> 65536
                 else -> 32768
             }
@@ -117,11 +125,16 @@ data class PrefillProgress(
         }
 
         /**
-         * Estimated peak Qwen4 Q8_0 KV + indexer-K footprint in MiB at full [contextSize]
-         * (10 full-attention layers * (1088 B KV + 136 B indexer-K) = 12,240 B/tok).
+         * Estimated peak Qwen4 Q8_0 KV + indexer-K footprint in MiB at full [contextSize].
+         * - <= 128K: all 10 full-attention layers resident (10 * (1088 B KV + 136 B indexer-K) = 12,240 B/tok)
+         * - > 128K (streaming KV offload active): 3 of 10 full-attention layers resident (1 backend +
+         *   2 host staging = 3 * 1088 B) + 100% resident indexer-K (10 * 136 B) = 4,624 B/tok
+         *   (~1.13 GiB @ 256K, ~2.26 GiB @ 512K, ~4.52 GiB @ 1M).
          */
-        fun estimatedQwen4PeakKvMb(contextSize: Int): Int =
-            ((contextSize.toLong() * 12_240L + (1024L * 1024L - 1L)) / (1024L * 1024L)).toInt()
+        fun estimatedQwen4PeakKvMb(contextSize: Int): Int {
+            val bytesPerToken = if (usesStreamingKvOffload(contextSize)) 4_624L else 12_240L
+            return ((contextSize.toLong() * bytesPerToken + (1024L * 1024L - 1L)) / (1024L * 1024L)).toInt()
+        }
 
         /**
          * Estimated peak Qwen3.5 Q8_0 KV footprint in MiB at full [contextSize]
@@ -132,12 +145,21 @@ data class PrefillProgress(
         fun estimatedQwen35PeakKvMb(contextSize: Int): Int =
             ((contextSize.toLong() * 10_880L + (1024L * 1024L - 1L)) / (1024L * 1024L)).toInt()
 
+        /**
+         * Estimated peak MiniCPM5-15B-A2.5B Q8_0 KV footprint in MiB at full
+         * [contextSize] (28 full-attention layers * 544 B/tok = 15,232 B/tok;
+         * 2 KV heads x 128 head_dim; DSpark draft auto-suspends above 32K, so
+         * target Q8_0 KV dominates at 64K–128K: ~952 MiB @ 64K, ~1904 MiB @ 128K).
+         */
+        fun estimatedMiniCpm5PeakKvMb(contextSize: Int): Int =
+            ((contextSize.toLong() * 15_232L + (1024L * 1024L - 1L)) / (1024L * 1024L)).toInt()
+
         /** Model-aware peak Q8_0 KV footprint estimate in MiB for ultra-long context hints. */
         fun estimatedUltraLongPeakKvMb(contextSize: Int, modelId: String?): Int =
-            if (modelId?.startsWith("qwen35-") == true) {
-                estimatedQwen35PeakKvMb(contextSize)
-            } else {
-                estimatedQwen4PeakKvMb(contextSize)
+            when {
+                modelId?.startsWith("qwen35-") == true -> estimatedQwen35PeakKvMb(contextSize)
+                modelId?.startsWith("minicpm5-15b-") == true -> estimatedMiniCpm5PeakKvMb(contextSize)
+                else -> estimatedQwen4PeakKvMb(contextSize)
             }
     }
 }

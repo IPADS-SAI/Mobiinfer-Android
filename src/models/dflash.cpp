@@ -4,6 +4,7 @@
 #include "llama-kv-cache-iswa.h"
 #include "llama-context.h" // context-owned DFlash A4 state (llama_dflash_a4_state)
 #include "llama-ext.h" // T10 aux head channel: llama_set_aux_head / llama_get_aux_logits (C++ linkage)
+#include "llama-model-config.h"
 
 #include <algorithm>
 #include <cmath>
@@ -353,7 +354,11 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
 
         dspark_markov_w2 = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_W2, "weight"), { dspark_markov_rank, n_w2_vocab }, 0);
 
-        dspark_conf_proj   = create_tensor(tn(LLM_TENSOR_DSPARK_CONF_PROJ, "weight"), { n_embd + dspark_markov_rank, 1 }, 0);
+        const auto it_has_conf = gguf_kv.find("dflash.has_confidence_head");
+        const bool conf_optional = (it_has_conf != gguf_kv.end() &&
+                (it_has_conf->second == "false" || it_has_conf->second == "0"));
+        dspark_conf_proj   = create_tensor(tn(LLM_TENSOR_DSPARK_CONF_PROJ, "weight"),
+                { n_embd + dspark_markov_rank, 1 }, conf_optional ? TENSOR_NOT_REQUIRED : 0);
         dspark_conf_proj_b = create_tensor(tn(LLM_TENSOR_DSPARK_CONF_PROJ, "bias"),   { 1 },             TENSOR_NOT_REQUIRED);
 
         LLAMA_LOG_INFO("%s: DFlash with DSpark markov head (rank = %lld, w2_vocab = %lld)\n", __func__,
@@ -486,9 +491,9 @@ llama_model_dflash::graph<true>::graph(const llama_model & model, const llm_grap
     res->t_h_pre_norm = cur;
 
     ggml_build_forward_expand(gf, cur);
-    const char * scope = getenv("LLAMA_Q4_DFLASH_SYNC_SCOPE");
-    if (scope && scope[1] == '\0' && (scope[0] == '2' || (scope[0] >= '4' && scope[0] <= '6'))) q4_dflash_tag_graph(gf, "q4_enc/");
-    if (scope && scope[1] == '\0' && scope[0] >= '3' && scope[0] <= '6') q4_dflash_tag_graph(gf, "q4_nf/");
+    const llama_model_config mcfg = llama_model_config::from_env();
+    if (mcfg.dflash_tag_enc()) q4_dflash_tag_graph(gf, "q4_enc/");
+    if (mcfg.dflash_tag_nf())  q4_dflash_tag_graph(gf, "q4_nf/");
 }
 
 // DSpark (DFlash + Markov & Confidence head): Markov bias on the draft logits, chained per block position
@@ -509,7 +514,8 @@ static void build_dspark_markov_head(
     ggml_tensor * w2     = model.dspark_markov_w2;
     ggml_tensor * sl_ids = model.dflash_shortlist_ids;
     const bool use_shortlist = sl_ids != nullptr;
-    GGML_ASSERT(w1 && w2 && model.dspark_conf_proj && "DSpark markov/confidence weights not loaded");
+    GGML_ASSERT(w1 && w2 && "DSpark markov weights not loaded");
+    const bool emit_conf = conf_channel && model.dspark_conf_proj != nullptr;
 
     ggml_tensor * base = base_logits; // [n_head_vocab, n_tokens]
     GGML_ASSERT(base != nullptr);
@@ -578,7 +584,7 @@ static void build_dspark_markov_head(
         ggml_tensor * bias    = ggml_mul_mat(ctx0, w2, w1_prev); // [n_head_vocab, n_blocks]
         ggml_tensor * col     = ggml_add(ctx0, base_i, bias);
 
-        if (conf_channel) {
+        if (emit_conf) {
             // conf(i) = sigmoid(conf_proj . [conf_inp(i); markov_w1[prev(i)]] + b)  -- [1, n_blocks]
             ggml_tensor * conf_inp_i = ggml_view_2d(ctx0, conf_inp, conf_inp->ne[0], n_blocks,
                                                     (size_t) block_drafts * conf_inp->nb[1], i*conf_inp->nb[1]);
@@ -618,7 +624,7 @@ static void build_dspark_markov_head(
         }
     }
 
-    if (conf_channel) {
+    if (emit_conf) {
         GGML_ASSERT(cat_conf != nullptr);
         ggml_tensor * conf = ggml_reshape_3d(ctx0, cat_conf, 1, n_blocks, block_drafts);
         conf = ggml_cont(ctx0, ggml_permute(ctx0, conf, 0, 2, 1, 3));
@@ -913,6 +919,7 @@ private:
 static void build_dflash2_selector(
         llm_graph_context & g,
         const llama_model & model,
+        const llama_model_config & mcfg,
         ggml_tensor * tokens,
         ggml_tensor * logits_in,
         ggml_tensor * embd_in,
@@ -931,8 +938,7 @@ static void build_dflash2_selector(
     const int64_t n_blocks = g.ubatch.n_seqs_unq;
     GGML_ASSERT(n_blocks > 0 && n_tokens % n_blocks == 0);
 
-    const char * sel_cpu_env = std::getenv("LLAMA_Q4_DFLASH_SEL_CPU");
-    const bool sel_cpu = sel_cpu_env && *sel_cpu_env && *sel_cpu_env != '0';
+    const bool sel_cpu = mcfg.dflash_sel_cpu;
     const bool host_chain_ok = sel_cpu &&
             dflash_host_table_ok(model.dflash_selector_prev) &&
             dflash_host_table_ok(model.dflash_selector_next) &&
@@ -942,8 +948,7 @@ static void build_dflash2_selector(
     }
 
     const int selector_begin = ggml_graph_n_nodes(g.gf);
-    const char * sync_scope = getenv("LLAMA_Q4_DFLASH_SYNC_SCOPE");
-    const bool tag_selector = sync_scope && sync_scope[0] >= '1' && sync_scope[0] <= '6' && sync_scope[1] == '\0';
+    const bool tag_selector = mcfg.dflash_tag_selector();
 
     const int64_t tokens_per_block = n_tokens / n_blocks;
     const int64_t block_size = std::min<int64_t>(tokens_per_block, hparams.dflash_block_size);
@@ -1121,6 +1126,8 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
                     ext_factor, attn_factor, beta_fast, beta_slow);
     };
 
+    const llama_model_config mcfg = llama_model_config::from_env();
+
     // KV cache injection (either pre-encoded inp_g or fused raw concatenated target features)
     if (ubatch.embd) {
         ggml_tensor * inp_g = nullptr;
@@ -1183,9 +1190,8 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
         res->t_embd = inp_g;
 
         ggml_build_forward_expand(gf, inp_g);
-        const char * scope = getenv("LLAMA_Q4_DFLASH_SYNC_SCOPE");
-        if (scope && scope[1] == '\0' && (scope[0] == '2' || (scope[0] >= '4' && scope[0] <= '6'))) q4_dflash_tag_graph(gf, "q4_enc/");
-        if (scope && scope[1] == '\0' && scope[0] >= '3' && scope[0] <= '6') q4_dflash_tag_graph(gf, "q4_nf/");
+        if (mcfg.dflash_tag_enc()) q4_dflash_tag_graph(gf, "q4_enc/");
+        if (mcfg.dflash_tag_nf())  q4_dflash_tag_graph(gf, "q4_nf/");
         return;
     }
 
@@ -1199,8 +1205,7 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
         tok_embd = model_other->tok_embd;
     }
 
-    const char * sel_cpu_env = std::getenv("LLAMA_Q4_DFLASH_SEL_CPU");
-    const bool sel_cpu = sel_cpu_env && *sel_cpu_env && *sel_cpu_env != '0';
+    const bool sel_cpu = mcfg.dflash_sel_cpu;
     const bool dflash_use_host_embd =
             ubatch.token != nullptr &&
             ubatch.embd == nullptr &&
@@ -1416,11 +1421,7 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
         // on the FULL arm. If the full arm then starts to drift like the pool arm, that op has a side
         // effect on the target's weight/device buffers; if it stays lossless, the pool arm's other ops
         // (3x MUL_MAT / pad / concat) or the extra graph shape are to blame.
-        static const bool fake_gather = [] {
-            const char * v = std::getenv("LLAMA_A4_FAKEGATHER");
-            return v && *v && *v != '0';
-        }();
-        if (fake_gather) {
+        if (mcfg.a4_fake_gather) {
             inp_a4->ids_first  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, params.a4_n_pool);
             inp_a4->ids_shared = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, params.a4_n_pool);
             ggml_set_input(inp_a4->ids_first);
@@ -1437,8 +1438,7 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
         }
     } else {
         // Default-ON kill switch (set LLAMA_Q4_DFLASH_SLICE_OPT=0 to disable for A/B bisection).
-        const char * slice_opt_env = std::getenv("LLAMA_Q4_DFLASH_SLICE_OPT");
-        const bool dflash2_slice_opt = !(slice_opt_env && slice_opt_env[0] == '0' && slice_opt_env[1] == '\0');
+        const bool dflash2_slice_opt = mcfg.dflash_slice_opt;
         const int64_t n_blocks = ubatch.n_seqs_unq;
         const int64_t tokens_per_block = (n_blocks > 0 && n_tokens % n_blocks == 0) ? (n_tokens / n_blocks) : 0;
         const int64_t dflash2_block_size = std::min<int64_t>(tokens_per_block, (int64_t) hparams.dflash_block_size);
@@ -1533,9 +1533,8 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
     }
 
     if (model.dflash_selector_hidden) {
-        const char * scope = getenv("LLAMA_Q4_DFLASH_SYNC_SCOPE");
-        if (scope && scope[1] == '\0' && scope[0] >= '3' && scope[0] <= '6') q4_dflash_tag_graph(gf, "q4_nf/");
-        build_dflash2_selector(*this, model, inp_tokens,
+        if (mcfg.dflash_tag_nf()) q4_dflash_tag_graph(gf, "q4_nf/");
+        build_dflash2_selector(*this, model, mcfg, inp_tokens,
                 selector_logits ? selector_logits : res->t_logits,
                 selector_embd, selector_pos_offset, selector_deferred_scale, selector_gate);
     }

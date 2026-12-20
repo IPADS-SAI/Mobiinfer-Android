@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama-model.h"
+#include "llama-model-config.h"
 #include "llama-graph.h"
 #include "llama-model-loader.h"
 
@@ -105,6 +106,8 @@ struct llm_build_delta_net_base : public llm_graph_context {
     std::map<uint64_t, ggml_tensor *> tree_conv_idx_cache;
     // Shared per-graph input that refreshes tree_parent op_params on reused tree graphs
     llm_graph_input_i * tree_op_params_inp = nullptr;
+    // Per-graph snapshot of LLAMA_Q4_FUSED_RS_VERIFY (read once per graph build, not per layer)
+    int q4_fused_rs_verify = llama_model_config::q4_fused_rs_verify_from_env();
 
     // run delta-net attention and write the new recurrent state(s) back to ssm_states_all
     // s: (head_v_dim, head_v_dim, num_v_heads, n_seqs); returns output: (head_v_dim, num_v_heads, n_seq_tokens, n_seqs)
@@ -117,7 +120,8 @@ struct llm_build_delta_net_base : public llm_graph_context {
             ggml_tensor *        g,
             ggml_tensor *        b,
             ggml_tensor *        s,
-            int                  il);
+            int                  il,
+            ggml_tensor *        k_raw = nullptr);
 };
 
 struct llm_build_rwkv6_base : public llm_graph_context {
@@ -1420,6 +1424,19 @@ struct llama_model_minicpm : public llama_model_base {
 };
 
 
+struct llama_model_minicpm5_moe : public llama_model_base {
+    llama_model_minicpm5_moe(const struct llama_model_params & params) : llama_model_base(params) {}
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+
+    struct graph : public llm_graph_context {
+        graph(const llama_model & model, const llm_graph_params & params);
+    };
+
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};
+
+
 struct llama_model_granite_hybrid : public llama_model_base {
     llama_model_granite_hybrid(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
@@ -1967,6 +1984,7 @@ struct llama_model_qwen4exp : public llama_model_base {
                             int   il);
 
         const llama_model & model;
+        llama_model_config  mcfg = llama_model_config::from_env();
     };
 
     struct graph_mtp : public graph {

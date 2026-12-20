@@ -135,7 +135,9 @@ static inline size_t htp_vtcm_pin_op_vtcm_need(const struct htp_op_desc * op) {
             // floor is exported in kp->vtcm_size and whose dynamic batch_toks fits octx->ctx->vtcm_size).
             // Other dynamic-layout fused binary variants conservatively decline pinning.
             const bool allow_variant = (op->params[15] == HTP_BINARY_VARIANT_NONE) ||
-                                       (op->opcode == HTP_OP_ADD && op->params[15] == HTP_BINARY_VARIANT_WEIGHTED_SUM_SHEXP);
+                                       (op->opcode == HTP_OP_ADD &&
+                                        (op->params[15] == HTP_BINARY_VARIANT_WEIGHTED_SUM_SHEXP ||
+                                         op->params[15] == HTP_BINARY_VARIANT_RESIDUAL_PROJ));
             if (!allow_variant) {
                 return SIZE_MAX;
             }

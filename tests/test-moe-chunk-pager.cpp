@@ -2120,6 +2120,144 @@ int main() {
     test_p2_headroom_respects_budget();
     test_evict_priority();
 
+    // ── live_union under chunk_paging (omits static +prefetch_slots reserve) ─
+    {
+        // W=32 total (4x8), rows=3, top-8, pf=8: rejected without live_union, valid with live_union.
+        chunk_pager::config c32 = cfg(4, 32, 8);
+        c32.rows = 3;
+        c32.n_expert_used = 8;
+        c32.n_expert = 256;
+        c32.prefetch_slots = 8;
+        c32.base_chunks = 0;
+        c32.live_union = false;
+        CHECK_THROWS(chunk_pager{c32});
+        c32.live_union = true;
+        chunk_pager p32(c32);
+        CHECK(p32.base_chunks() == 3);
+        CHECK(p32.base_slots() == 24);
+        CHECK(p32.resident_chunks() == 12);
+        // Grow chunk 3 on layer 0 then shrink back to base floor (never frees base chunks 0..2).
+        p32.note_shortage(0);
+        auto a = p32.next(1);
+        CHECK(a.k == chunk_pager::kind::alloc && a.layer == 0 && a.chunk == 3);
+        p32.apply_alloc(a.layer, a.chunk, 1);
+        CHECK(p32.resident_chunks() == 13);
+        p32.set_budget(12);
+        auto f = p32.next(2);
+        CHECK(f.k == chunk_pager::kind::free && f.layer == 0 && f.chunk == 3);
+        p32.apply_free(f.layer, f.chunk, 2);
+        CHECK(p32.resident_chunks() == 12);
+        CHECK(p32.next(3).none());
+
+        // W=48 total (4x12), rows=4, top-8, pf=8 -> base_chunks=3 (36 slots) with live_union.
+        chunk_pager::config c48 = cfg(2, 48, 12);
+        c48.rows = 4;
+        c48.n_expert_used = 8;
+        c48.n_expert = 256;
+        c48.prefetch_slots = 8;
+        c48.base_chunks = 0;
+        c48.live_union = true;
+        chunk_pager p48(c48);
+        CHECK(p48.base_chunks() == 3);
+        CHECK(p48.base_slots() == 36);
+
+        // W=64 total (4x16), rows=6, top-8, pf=8 -> base_chunks=3 (48 slots) with live_union.
+        chunk_pager::config c64 = cfg(2, 64, 16);
+        c64.rows = 6;
+        c64.n_expert_used = 8;
+        c64.n_expert = 256;
+        c64.prefetch_slots = 8;
+        c64.base_chunks = 0;
+        c64.live_union = true;
+        chunk_pager p64(c64);
+        CHECK(p64.base_chunks() == 3);
+        CHECK(p64.base_slots() == 48);
+
+        // Explicit base_chunks too small for rows*top_k still throws even with live_union=true.
+        chunk_pager::config bad = c48;
+        bad.base_chunks = 2; // 24 slots < 4*8=32
+        CHECK_THROWS(chunk_pager{bad});
+
+        // MAX_MAPS resident-capacity preservation under live_union:
+        // W=192 (40L, 8 chunks x 24 slots, rows=6, top-8, pf=8): lu_base=2, pf_base=3.
+        // Under MAX_MAPS=200 reserve=8 (152 growth maps): lu_eff=232 < 320, so keep pf_base=3 (272 chunks).
+        CHECK(llama_moe::chunk_live_union_should_keep_pf_base(
+                /*n_layers=*/40, /*chunks_per_layer=*/8, /*lu_base=*/2, /*pf_base=*/3,
+                /*max_maps=*/200, /*map_reserve=*/8, /*pool_chunks=*/0, /*budget_mb=*/0, /*budget_chunks=*/0));
+        // W=96 (40L, 8 chunks x 12 slots, rows=6, top-8, pf=8): lu_base=4, pf_base=5.
+        // lu_eff=160+152=312 < 320, so keep pf_base=5 (full 320 chunks).
+        CHECK(llama_moe::chunk_live_union_should_keep_pf_base(
+                40, 8, 4, 5, 200, 8, 0, 0, 0));
+        // W=32/48/64 (4 chunks, lu_base=3, pf_base=4): pf_base > chunks-1 -> keep lu_base=3!
+        CHECK(!llama_moe::chunk_live_union_should_keep_pf_base(
+                40, 4, 3, 4, 200, 8, 0, 0, 0));
+        // Respect explicit budgets / global pool / unlimited maps / sufficient map budget:
+        CHECK(!llama_moe::chunk_live_union_should_keep_pf_base(
+                40, 8, 2, 3, /*max_maps=*/0, 8, 0, 0, 0));
+        CHECK(!llama_moe::chunk_live_union_should_keep_pf_base(
+                40, 8, 2, 3, 200, 8, /*pool_chunks=*/64, 0, 0));
+        CHECK(!llama_moe::chunk_live_union_should_keep_pf_base(
+                40, 8, 2, 3, 200, 8, 0, /*budget_mb=*/1024, 0));
+        CHECK(!llama_moe::chunk_live_union_should_keep_pf_base(
+                40, 8, 2, 3, 200, 8, 0, 0, /*budget_chunks=*/200));
+        CHECK(!llama_moe::chunk_live_union_should_keep_pf_base(
+                40, 8, 2, 3, /*max_maps=*/400, 8, 0, 0, 0));
+
+        // Explicit pf_base=3 with live_union=true in chunk_pager succeeds and matches base_chunks=3.
+        chunk_pager::config c192 = cfg(40, 192, 24);
+        c192.rows = 6;
+        c192.n_expert_used = 8;
+        c192.n_expert = 256;
+        c192.prefetch_slots = 8;
+        c192.live_union = true;
+        c192.base_chunks = 3;
+        c192.max_resident_chunks = 272;
+        chunk_pager p192(c192);
+        CHECK(p192.base_chunks() == 3);
+        CHECK(p192.base_slots() == 72);
+        CHECK(p192.resident_chunks() == 120);
+    }
+
+    {
+        SECTION("Decoupled prealloc/boot & elastic_compute repay RAM reserve resolution");
+        // Neither env var explicit -> preserves legacy 1200 MiB default even when unset watermark defaults to 3072 MiB.
+        CHECK(chunk_pager::resolve_prealloc_reserve_kib(false, 3072LL * 1024, false, 1536LL * 1024) == 1200LL * 1024);
+        CHECK(chunk_pager::resolve_repay_reserve_kib(false, 3072LL * 1024, false, 1536LL * 1024) == 0);
+        // Both watermarks explicit (RAM-tiered defaults): decoupled from grow_high (shrink_low + 150 MiB prealloc, +128 MiB repay).
+        CHECK(chunk_pager::resolve_prealloc_reserve_kib(true, 1550LL * 1024, true, 1200LL * 1024) == 1350LL * 1024);
+        CHECK(chunk_pager::resolve_prealloc_reserve_kib(true, 1450LL * 1024, true,  950LL * 1024) == 1100LL * 1024);
+        CHECK(chunk_pager::resolve_prealloc_reserve_kib(true, 1000LL * 1024, true,  600LL * 1024) ==  750LL * 1024);
+        CHECK(chunk_pager::resolve_prealloc_reserve_kib(true, 2400LL * 1024, true, 1600LL * 1024) == 1750LL * 1024);
+        CHECK(chunk_pager::resolve_repay_reserve_kib(true, 1550LL * 1024, true, 1200LL * 1024) == 1328LL * 1024);
+        CHECK(chunk_pager::resolve_repay_reserve_kib(true, 1450LL * 1024, true,  950LL * 1024) == 1078LL * 1024);
+        CHECK(chunk_pager::resolve_repay_reserve_kib(true, 1000LL * 1024, true,  600LL * 1024) ==  728LL * 1024);
+        CHECK(chunk_pager::resolve_repay_reserve_kib(true, 2400LL * 1024, true, 1600LL * 1024) == 1728LL * 1024);
+        // Tight / inverted grow_high clamping: stays within [shrink_low, max(shrink_low, grow_high)].
+        CHECK(chunk_pager::resolve_prealloc_reserve_kib(true, 1300LL * 1024, true, 1200LL * 1024) == 1300LL * 1024);
+        CHECK(chunk_pager::resolve_repay_reserve_kib(true, 1280LL * 1024, true, 1200LL * 1024) == 1280LL * 1024);
+        CHECK(chunk_pager::resolve_prealloc_reserve_kib(true, 1100LL * 1024, true, 1200LL * 1024) == 1200LL * 1024);
+        CHECK(chunk_pager::resolve_repay_reserve_kib(true, 1100LL * 1024, true, 1200LL * 1024) == 1200LL * 1024);
+        // Single-sided explicit overrides: shrink_low only -> shrink_low + buffer; grow_high only -> grow_high.
+        CHECK(chunk_pager::resolve_prealloc_reserve_kib(false, 3072LL * 1024, true, 1600LL * 1024) == 1750LL * 1024);
+        CHECK(chunk_pager::resolve_prealloc_reserve_kib(false, 3072LL * 1024, true,  800LL * 1024) ==  950LL * 1024);
+        CHECK(chunk_pager::resolve_repay_reserve_kib(false, 3072LL * 1024, true, 1200LL * 1024) == 1328LL * 1024);
+        CHECK(chunk_pager::resolve_prealloc_reserve_kib(true, 2000LL * 1024, false, 1536LL * 1024) == 2000LL * 1024);
+        CHECK(chunk_pager::resolve_repay_reserve_kib(true, 2000LL * 1024, false, 1536LL * 1024) == 2000LL * 1024);
+
+        // Elastic-compute repayment temporary budget helper.
+        const size_t chunk_b = 60u * 1024u * 1024u;
+        // Tightened budget (prev=104 < full=132) with resident=103 repaying 2 chunks (120 MiB) -> budget 105.
+        CHECK(chunk_pager::resolve_repay_budget(104, 132, 103, 2u * chunk_b, chunk_b) == 105);
+        // Never exceeds full_budget even if target_bytes is larger.
+        CHECK(chunk_pager::resolve_repay_budget(130, 132, 130, 5u * chunk_b, chunk_b) == 132);
+        // Unlimited budget (prev=0), target_bytes=0, or already at full_budget -> unchanged.
+        CHECK(chunk_pager::resolve_repay_budget(0, 132, 103, 2u * chunk_b, chunk_b) == 0);
+        CHECK(chunk_pager::resolve_repay_budget(104, 132, 103, 0, chunk_b) == 104);
+        CHECK(chunk_pager::resolve_repay_budget(132, 132, 130, 2u * chunk_b, chunk_b) == 132);
+        // Never shrinks below prev_budget if resident + need_chunks < prev_budget.
+        CHECK(chunk_pager::resolve_repay_budget(110, 132, 103, 2u * chunk_b, chunk_b) == 110);
+    }
+
     std::fprintf(stderr, "MOE-CHUNK-PAGER %s (%d failure(s))\n",
                  g_failures == 0 ? "PASS" : "FAIL", g_failures);
     return g_failures == 0 ? 0 : 1;

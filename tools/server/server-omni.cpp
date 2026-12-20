@@ -6,6 +6,7 @@
 #include "common.h"
 #include "log.h"
 #include "arg.h"
+#include "server-listener.h"
 #include "sampling.h"
 #include "session.h"
 #include "ws_handler.h"
@@ -103,6 +104,11 @@ int main(int argc, char ** argv) {
         params.n_parallel = 1;
     }
 
+    auto svr_ptr = create_http_server(params);
+    if (!svr_ptr) {
+        return 1;
+    }
+
     llama_backend_init();
     llama_numa_init(params.numa);
 
@@ -113,12 +119,7 @@ int main(int argc, char ** argv) {
         LOG_INF("Using explicit omni model paths from args\n");
     }
 
-    // HTTP server setup
-#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
-    httplib::SSLServer svr(params.ssl_file_cert.c_str(), params.ssl_file_key.c_str());
-#else
-    httplib::Server svr;
-#endif
+    auto & svr = *svr_ptr;
 
     omni_server_state state;
 
@@ -288,7 +289,7 @@ int main(int argc, char ** argv) {
 
         // SSE streaming
         res.set_chunked_content_provider("text/event-stream",
-            [&](size_t, httplib::DataSink & sink) -> bool {
+            [&state, debug_dir, round_idx](size_t, httplib::DataSink & sink) -> bool {
                 // reset state
                 {
                     std::lock_guard<std::mutex> lock(state.octx->text_mtx);
@@ -338,7 +339,11 @@ int main(int argc, char ** argv) {
 
                 // send done
                 static const std::string ev_done = "data: [DONE]\n\n";
-                sink.write(ev_done.data(), ev_done.size());
+                if (!sink.write(ev_done.data(), ev_done.size())) {
+                    return false;
+                }
+                // A chunked provider is called again until it finishes the response.
+                sink.done();
                 return true;
             });
     });
@@ -411,7 +416,10 @@ int main(int argc, char ** argv) {
     });
 
     // start server
-    svr.listen("0.0.0.0", params.port);
+    const bool listen_ok = svr.listen(params.hostname, params.port);
+    if (!listen_ok) {
+        LOG_ERR("Failed to listen on %s:%d\n", params.hostname.c_str(), params.port);
+    }
 
     // cleanup
     {
@@ -423,5 +431,5 @@ int main(int argc, char ** argv) {
     }
     llama_backend_free();
 
-    return 0;
+    return listen_ok ? 0 : 1;
 }

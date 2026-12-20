@@ -4,12 +4,15 @@
 #endif
 
 #include "llama-model.h"
+#include "llama-model-config.h"
+#include "llama-residual-proj.h"
 
 #include "llama-arch.h"
 #include "llama-ext.h"
 #include "llama-hparams.h"
 #include "llama-impl.h"
 #include "llama-mmap.h"
+#include "llama-moe-bindings.h"
 #include "llama-moe-env.h"
 #include "llama-moe-experts.h"
 #include "llama-moe-slot.h"
@@ -47,6 +50,9 @@
 
 static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params & params) {
     switch (arch) {
+#define LLAMA_MOE_MODEL(id, cls, describe) case id: return new cls(params);
+#include "models/moe-registry.inc"
+#undef LLAMA_MOE_MODEL
         case LLM_ARCH_LLAMA:
             return new llama_model_llama(params);
         case LLM_ARCH_LLAMA4:
@@ -109,8 +115,6 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_qwen2moe(params);
         case LLM_ARCH_QWEN3:
             return new llama_model_qwen3(params);
-        case LLM_ARCH_QWEN3MOE:
-            return new llama_model_qwen3moe(params);
         case LLM_ARCH_QWEN3VL:
             return new llama_model_qwen3vl(params);
         case LLM_ARCH_QWEN3VLMOE:
@@ -290,10 +294,6 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_qwen3next(params);
         case LLM_ARCH_QWEN35:
             return new llama_model_qwen35(params);
-        case LLM_ARCH_QWEN35MOE:
-            return new llama_model_qwen35moe(params);
-        case LLM_ARCH_QWEN4EXP:
-            return new llama_model_qwen4exp(params);
         case LLM_ARCH_MISTRAL3:
             return new llama_model_mistral3(params);
         case LLM_ARCH_DFLASH:
@@ -1006,23 +1006,28 @@ static buft_list_t make_gpu_buft_list(ggml_backend_dev_t dev, llama_split_mode s
 // LLAMA_MOE_* 布尔开关的统一解析：0/false/off = 关，1/true/on = 开，未设 = def，
 // 其它非空值按开并告警一次（每进程每变量一条）。
 static bool llama_moe_env_flag(const char * name, bool def) {
-    const char * v = std::getenv(name);
-    if (!v || !*v) {
+    const std::string v = llama_moe::env::str(name);
+    if (v.empty()) {
         return def;
     }
-    if (std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 || std::strcmp(v, "off") == 0) {
+    if (v == "0" || v == "false" || v == "off") {
         return false;
     }
-    if (std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 || std::strcmp(v, "on") == 0) {
+    if (v == "1" || v == "true" || v == "on") {
         return true;
     }
-    LLAMA_LOG_WARN("%s: %s=%s is not one of 0/1/true/false/on/off; treating it as enabled\n", "llama-model", name, v);
+    LLAMA_LOG_WARN("%s: %s=%s is not one of 0/1/true/false/on/off; treating it as enabled\n", "llama-model", name, v.c_str());
     return true;
 }
 
 struct llama_model::impl {
     impl() = default;
-    ~impl() = default;
+    ~impl() {
+        for (const auto & item : pending_compact_tensors) {
+            llama_unmark_pending_compact_tensor(item.first, item.second);
+        }
+        pending_compact_tensors.clear();
+    }
 
     uint64_t n_elements = 0;
 
@@ -1038,6 +1043,11 @@ struct llama_model::impl {
 
     // Members are destroyed in reverse order. Unlock before releasing the backing buffers.
     llama_mlocks mlock_bufs;
+
+    // Pending compact Q3_K markers transferred from `llama_model_loader` under
+    // `no_alloc` (e.g., `llama_params_fit`). Declared after `ctxs_bufs` and
+    // explicitly unmarked before `ctxs_bufs` frees tensor metadata.
+    std::vector<std::pair<ggml_backend_buffer_type_t, struct ggml_tensor *>> pending_compact_tensors;
 
     buft_list_t cpu_buft_list;
     std::map<ggml_backend_dev_t, buft_list_t> gpu_buft_list;
@@ -1083,6 +1093,12 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
 }
 
 llama_model::~llama_model() {
+    if (pimpl) {
+        for (const auto & item : pimpl->pending_compact_tensors) {
+            llama_unmark_pending_compact_tensor(item.first, item.second);
+        }
+        pimpl->pending_compact_tensors.clear();
+    }
     for (auto * lora : loras) {
         delete lora;
     }
@@ -1270,8 +1286,8 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     load_arch_hparams(ml);
 
     if (pimpl->moe_experts) {
-        if (arch != LLM_ARCH_QWEN35MOE && arch != LLM_ARCH_QWEN3MOE && arch != LLM_ARCH_QWEN4EXP) {
-            throw std::runtime_error("MoE experts currently supports qwen35moe, qwen3moe and qwen4exp");
+        if (!llama_moe::moe_model_spec_for(arch).external_experts) {
+            throw std::runtime_error("MoE experts currently supports qwen35moe, qwen3moe, qwen4exp and minicpm5_moe");
         }
         if (pimpl->moe_experts->expert_count() != (int32_t) hparams.n_expert ||
             pimpl->moe_experts->expert_used_count() != (int32_t) hparams.n_expert_used) {
@@ -1741,6 +1757,19 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
         }
 
+        auto buft_pending = ml.take_pending_compact_tensors(buft);
+        if (ml.no_alloc) {
+            if (!buft_pending.empty()) {
+                pimpl->pending_compact_tensors.insert(
+                    pimpl->pending_compact_tensors.end(),
+                    buft_pending.begin(), buft_pending.end());
+            }
+        } else {
+            for (const auto & item : buft_pending) {
+                llama_unmark_pending_compact_tensor(item.first, item.second);
+            }
+        }
+
         pimpl->ctxs_bufs.emplace_back(std::move(ctx_ptr), std::move(bufs));
         if (mlock_buf) {
             pimpl->mlock_bufs.emplace_back(std::move(mlock_buf));
@@ -1849,6 +1878,24 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    if (!hparams.vocab_only && !hparams.no_alloc && hparams.n_layer > 0 && hparams.n_embd > 0) {
+        auto loaded = llama_residual_proj::from_params_or_env(
+                params.residual_proj_path,
+                params.residual_proj_scale,
+                (int32_t) hparams.n_layer,
+                (int32_t) hparams.n_embd,
+                [this](int32_t il) { return this->select_buft(il); });
+        if (loaded) {
+            std::lock_guard<std::mutex> lock(residual_proj_mtx);
+            residual_proj = std::shared_ptr<llama_residual_proj>(std::move(loaded));
+            residual_proj_gen.fetch_add(1, std::memory_order_acq_rel);
+        }
+    }
+
+    if (const std::string model_cfg_summary = llama_model_config::from_env().format_summary(); !model_cfg_summary.empty()) {
+        LLAMA_LOG_INFO("[model-cfg] %s\n", model_cfg_summary.c_str());
+    }
+
     return true;
 }
 
@@ -1858,8 +1905,7 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
     if (tn.tensor == LLM_TENSOR_DFLASH_SHORTLIST_IDS && dspark_markov_w1 == nullptr) {
         buft_list_out = &pimpl->cpu_buft_list;
     } else if (tn.tensor == LLM_TENSOR_DFLASH_SELECTOR_PREV || tn.tensor == LLM_TENSOR_DFLASH_SELECTOR_NEXT) {
-        const char * env = std::getenv("LLAMA_Q4_DFLASH_SEL_CPU");
-        if (env && *env && *env != '0') {
+        if (llama_model_config::dflash_sel_cpu_from_env()) {
             buft_list_out = &pimpl->cpu_buft_list;
         }
     }
@@ -2147,6 +2193,16 @@ void llama_model::print_info() const {
             LLAMA_LOG_INFO("%s: n_ff_shexp            = %d\n", __func__, hparams.n_ff_shexp);
         }
 
+        if (arch == LLM_ARCH_MINICPM5_MOE) {
+            LLAMA_LOG_INFO("%s: n_layer_dense_lead    = %d\n",     __func__, hparams.n_layer_dense_lead);
+            LLAMA_LOG_INFO("%s: n_ff_exp              = %d\n",     __func__, hparams.n_ff_exp);
+            LLAMA_LOG_INFO("%s: n_ff_shexp            = %d\n",     __func__, hparams.n_ff_shexp);
+            LLAMA_LOG_INFO("%s: n_expert_shared       = %d\n",     __func__, hparams.n_expert_shared);
+            LLAMA_LOG_INFO("%s: expert_weights_scale  = %.2f\n",   __func__, hparams.expert_weights_scale);
+            LLAMA_LOG_INFO("%s: expert_weights_norm   = %d\n",     __func__, hparams.expert_weights_norm);
+            LLAMA_LOG_INFO("%s: expert_gating_func    = %s\n",     __func__, llama_expert_gating_func_name((llama_expert_gating_func_type) hparams.expert_gating_func));
+        }
+
         if (arch == LLM_ARCH_BAILINGMOE) {
             LLAMA_LOG_INFO("%s: n_layer_dense_lead    = %d\n",     __func__, hparams.n_layer_dense_lead);
             LLAMA_LOG_INFO("%s: n_ff_exp              = %d\n",     __func__, hparams.n_ff_exp);
@@ -2256,6 +2312,26 @@ const ggml_tensor * llama_model::get_tensor(const char * name) const {
     return it->second;
 }
 
+llama_moe::moe_model_spec llama_model::moe_model_spec() const {
+    return llama_moe::moe_model_spec_for(arch);
+}
+
+llama_moe::moe_model_declaration llama_model::moe_model_declaration() const {
+    llama_moe::moe_model_meta meta;
+    meta.n_layer = hparams.n_layer;
+    meta.n_layer_dense_lead = hparams.n_layer_dense_lead;
+    meta.nextn_predict_layers = hparams.nextn_predict_layers;
+    meta.n_expert = hparams.n_expert;
+    meta.n_expert_used = hparams.n_expert_used;
+    meta.n_embd = hparams.n_embd;
+    meta.n_ff_exp = hparams.n_ff_exp;
+    return llama_moe::moe_model_declare(arch, meta);
+}
+
+llama_moe_routed_views llama_model::moe_routed_views(const llama_layer & layer, bool use_dec_window) const {
+    return llama_moe_detail::expert_views(layer, use_dec_window, /*fallback_to_prefill=*/true);
+}
+
 bool llama_model::moe_slot_bank_enabled() const {
     return pimpl->moe_experts != nullptr;
 }
@@ -2288,12 +2364,13 @@ bool llama_model::moe_phase_reuse() const {
     if (moe_dynamic_window()) {
         return false;
     }
-    return (arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP) &&
+    return llama_moe::moe_model_spec_for(arch).phase_reuse &&
            llama_moe::env::flag("LLAMA_MOE_PHASE_REUSE", false);
 }
 
 bool llama_model::moe_shared_pf_dec_pool() const {
-    if (!moe_dynamic_window() || moe_decode_window() <= 0 ||
+    if (!llama_moe::moe_model_spec_for(arch).shared_pf_dec_pool ||
+        !moe_dynamic_window() || moe_decode_window() <= 0 ||
         moe_slot_bank_size() != (int32_t) hparams.n_expert ||
         hparams.n_expert <= 0 || hparams.n_expert > 256) {
         return false;
@@ -2302,7 +2379,7 @@ bool llama_model::moe_shared_pf_dec_pool() const {
 }
 
 bool llama_model::moe_dynamic_window() const {
-    if (!pimpl->moe_experts || (arch != LLM_ARCH_QWEN35MOE && arch != LLM_ARCH_QWEN4EXP)) {
+    if (!pimpl->moe_experts || !llama_moe::moe_model_spec_for(arch).dynamic_window) {
         return false;
     }
     return llama_moe::env::flag("LLAMA_MOE_DYNAMIC_WINDOW", false);
@@ -2318,7 +2395,12 @@ void llama_model::moe_release_dynamic_context() const {
 }
 
 int32_t llama_model::moe_prefill_banks() const {
-    const int v = llama_moe::env::int_clamped("LLAMA_MOE_PREFILL_BANKS", 1, 1, 2);
+    // Under Design A+ shared prefill/decode pool (LLAMA_MOE_SHARED_PF_DEC_POOL=1),
+    // Bank 1 uses a 2 MiB stub plus temporary reclaimable delta chunks freed on decode
+    // (0 MiB steady decode RAM overhead), so default to 2 banks when unset to unlock
+    // double-buffered prefill overlap. Explicit LLAMA_MOE_PREFILL_BANKS always wins.
+    const int def_banks = moe_shared_pf_dec_pool() ? 2 : 1;
+    const int v = llama_moe::env::int_clamped("LLAMA_MOE_PREFILL_BANKS", def_banks, 1, 2);
     if (v >= 2 && moe_slot_bank_size() == (int32_t) hparams.n_expert) {
         return 2;
     }
@@ -2748,6 +2830,8 @@ llama_model_params llama_model_default_params() {
         /*.kv_overrides                =*/ nullptr,
         /*.moe_experts_path            =*/ nullptr,
         /*.moe_slot_bank               =*/ 0,
+        /*.residual_proj_path          =*/ nullptr,
+        /*.residual_proj_scale         =*/ 1.0f,
         /*.vocab_only                  =*/ false,
         /*.use_mmap                    =*/ true,
         /*.use_direct_io               =*/ false,
@@ -2825,7 +2909,8 @@ int32_t llama_model_token_embd(
                         __func__, n_embd_inp, n_embd);
         return -1;
     }
-    if (getenv("MB_TOKEN_EMBD_DEBUG")) {
+    const bool token_embd_debug = llama_model_config::mb_token_embd_debug_from_env();
+    if (token_embd_debug) {
         LLAMA_LOG_INFO("%s: type=%s ne=[%lld,%lld] nb=[%zu,%zu]\n", __func__,
                        ggml_type_name(t->type), (long long) t->ne[0], (long long) t->ne[1],
                        t->nb[0], t->nb[1]);
@@ -2847,7 +2932,7 @@ int32_t llama_model_token_embd(
     const size_t row_bytes = t->nb[1];
     const int64_t n_vocab  = t->ne[1];
 
-    if (getenv("MB_TOKEN_EMBD_DEBUG")) {
+    if (token_embd_debug) {
         LLAMA_LOG_INFO("%s: type=%s ne=[%lld,%lld] nb=[%zu,%zu] view_offs=%zu data=%p n_vocab=%lld\n",
                        __func__, ggml_type_name(t->type),
                        (long long) t->ne[0], (long long) t->ne[1],
@@ -2890,6 +2975,19 @@ int32_t llama_model_n_head_kv(const llama_model * model) {
 
 int32_t llama_model_n_swa(const llama_model * model) {
     return model->hparams.n_swa;
+}
+
+bool llama_model_is_all_swa(const llama_model * model) {
+    if (!model || model->hparams.n_swa == 0 || model->hparams.swa_type != LLAMA_SWA_TYPE_STANDARD ||
+        model->hparams.n_layer == 0) {
+        return false;
+    }
+    for (uint32_t il = 0; il < model->hparams.n_layer; ++il) {
+        if (!model->hparams.is_swa(il)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 
@@ -3034,6 +3132,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_EXAONE_MOE:
         case LLM_ARCH_MINICPM3:
         case LLM_ARCH_MINICPM4:
+        case LLM_ARCH_MINICPM5_MOE:
         case LLM_ARCH_BAILINGMOE2:
         case LLM_ARCH_DOTS1:
         case LLM_ARCH_HUNYUAN_MOE:
@@ -3190,11 +3289,106 @@ bool llama_model_has_encoder(const llama_model * model) {
     }
 }
 
+llama_model::residual_proj_snapshot llama_model::get_residual_proj_snapshot() const {
+    std::lock_guard<std::mutex> lock(residual_proj_mtx);
+    residual_proj_snapshot snap;
+    snap.proj  = residual_proj;
+    snap.scale = residual_proj ? residual_proj->scale() : 0.0f;
+    snap.gen   = residual_proj_gen.load(std::memory_order_acquire);
+    return snap;
+}
+
+int32_t llama_model::load_residual_proj(const char * path, float scale) {
+    if (!std::isfinite(scale)) {
+        LLAMA_LOG_ERROR("%s: residual projection scale must be finite\n", __func__);
+        return -1;
+    }
+    if (!path || path[0] == '\0') {
+        std::lock_guard<std::mutex> lock(residual_proj_mtx);
+        if (residual_proj) {
+            residual_proj.reset();
+            residual_proj_gen.fetch_add(1, std::memory_order_acq_rel);
+            LLAMA_LOG_INFO("[residual-proj] unloaded\n");
+        }
+        return 0;
+    }
+    if (hparams.vocab_only || hparams.no_alloc || hparams.n_layer == 0 || hparams.n_embd == 0) {
+        LLAMA_LOG_ERROR("%s: model has no active layers/tensors for residual projection\n", __func__);
+        return -1;
+    }
+    try {
+        auto next = std::make_shared<llama_residual_proj>();
+        next->load_safetensors(
+                path,
+                (int32_t) hparams.n_layer,
+                (int32_t) hparams.n_embd,
+                scale,
+                [this](int32_t il) { return this->select_buft(il); });
+        std::lock_guard<std::mutex> lock(residual_proj_mtx);
+        residual_proj = std::move(next);
+        residual_proj_gen.fetch_add(1, std::memory_order_acq_rel);
+        return 0;
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, err.what());
+        return -1;
+    }
+}
+
+int32_t llama_model::set_residual_proj_scale(float scale) {
+    if (!std::isfinite(scale)) {
+        LLAMA_LOG_ERROR("%s: residual projection scale must be finite\n", __func__);
+        return -1;
+    }
+    std::lock_guard<std::mutex> lock(residual_proj_mtx);
+    if (!residual_proj) {
+        return scale == 0.0f ? 0 : -1;
+    }
+    const float prev = residual_proj->scale();
+    residual_proj->set_scale(scale);
+    if (prev != scale) {
+        residual_proj_gen.fetch_add(1, std::memory_order_acq_rel);
+        LLAMA_LOG_INFO("[residual-proj] scale %.3f -> %.3f\n", (double) prev, (double) scale);
+    }
+    return 0;
+}
+
+bool llama_model::has_residual_proj() const {
+    std::lock_guard<std::mutex> lock(residual_proj_mtx);
+    return residual_proj != nullptr;
+}
+
+float llama_model::get_residual_proj_scale() const {
+    std::lock_guard<std::mutex> lock(residual_proj_mtx);
+    return residual_proj ? residual_proj->scale() : 0.0f;
+}
+
 bool llama_model_has_decoder(const llama_model * model) {
     switch (model->arch) {
         case LLM_ARCH_T5ENCODER: return false;
         default:                 return true;
     }
+}
+
+int32_t llama_model_load_residual_proj(struct llama_model * model, const char * path, float scale) {
+    if (!model) {
+        return -1;
+    }
+    return model->load_residual_proj(path, scale);
+}
+
+int32_t llama_model_set_residual_proj_scale(struct llama_model * model, float scale) {
+    if (!model) {
+        return -1;
+    }
+    return model->set_residual_proj_scale(scale);
+}
+
+bool llama_model_has_residual_proj(const struct llama_model * model) {
+    return model ? model->has_residual_proj() : false;
+}
+
+float llama_model_get_residual_proj_scale(const struct llama_model * model) {
+    return model ? model->get_residual_proj_scale() : 0.0f;
 }
 
 llama_token llama_model_decoder_start_token(const llama_model * model) {
@@ -3264,8 +3458,11 @@ ggml_tensor * llama_model_base::create_tensor(const LLM_TN_IMPL & tn, const std:
     return create_tensor(*ml, tn, ne, flags);
 }
 
-void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n_layers, int n_main, int trunk_flags) {
+void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n_layers, int n_main, int trunk_flags, int il_start) {
     LLAMA_LOAD_LOCALS;
+    if (il_start < 0 || il_start > n_layers) {
+        throw std::runtime_error(format("invalid routed expert start layer %d (n_layers=%d)", il_start, n_layers));
+    }
     // ── decode 窗口的物理布局：按 (family, 量化档位) 分组，每组一个 base ──────
     //
     // 为什么必须按档位分组：**每个张量的 slot 步长必须等于该层自己的
@@ -3297,8 +3494,9 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
     const int64_t k_pf = moe_prefetch_slots();
     const std::vector<int32_t> layer_c = moe_layer_windows();   // 下标 = MoE 层序号
     const bool dec_enabled = dec_c > 0 && !layer_c.empty();
-    // 某个 MoE 层序号对应的总宽度（c_il + K）
-    auto width_of = [&](int moe_idx) -> int64_t {
+    // 某个模型层号 il 对应的 MoE 窗口总宽度（c_il + K），按 MoE 层序号 (il - il_start) 索引。
+    auto width_of = [&](int il) -> int64_t {
+        const int moe_idx = il - il_start;
         if (!dec_enabled || moe_idx < 0 || moe_idx >= (int) layer_c.size()) {
             return 0;
         }
@@ -3309,17 +3507,14 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
     const bool dynamic_window = moe_dynamic_window();
     const int64_t n_pf_banks = moe_prefill_banks();
 
-    const llm_tensor fam_ids[4] = {
-        LLM_TENSOR_FFN_GATE_UP_EXPS, LLM_TENSOR_FFN_GATE_EXPS,
-        LLM_TENSOR_FFN_UP_EXPS,      LLM_TENSOR_FFN_DOWN_EXPS,
-    };
+    constexpr size_t n_fam = llama_moe::expert_families.size();
     // family -> (bytes_per_expert -> 层号升序)
     // A bank belongs to one device; cross-device views cannot share allocation contexts.
     using bank_key = std::tuple<size_t, ggml_type, ggml_backend_dev_t>;
-    std::map<bank_key, std::vector<int>> groups[4];
-    for (int il = 0; il < n_layers; ++il) {
-        for (int fi = 0; fi < 4; ++fi) {
-            const auto * e = moe_experts_entry(tn(fam_ids[fi], "weight", il).str().c_str());
+    std::map<bank_key, std::vector<int>> groups[n_fam];
+    for (int il = il_start; il < n_layers; ++il) {
+        for (size_t fi = 0; fi < n_fam; ++fi) {
+            const auto * e = moe_experts_entry(tn(llama_moe::expert_families[fi].tensor, "weight", il).str().c_str());
             if (e) {
                 groups[fi][{e->bytes_per_expert, e->type, dev_layer(il)}].push_back(il);
             }
@@ -3352,7 +3547,7 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
 
         bool all_wide_supported = (reject_reason == nullptr);
         bool saw_group = false;
-        for (int fi = 0; fi < 4 && all_wide_supported; ++fi) {
+        for (size_t fi = 0; fi < n_fam && all_wide_supported; ++fi) {
             for (const auto & kv : groups[fi]) {
                 saw_group = true;
                 if (std::get<0>(kv.first) == 0) {
@@ -3393,7 +3588,7 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
     // 组长（真正分配内存的那一层）-> 分配的 slot 数。非组长按 prefill 容量建，
     // 稍后统一改写成 base 上的 view。
     std::map<std::string, int64_t> group_slots;
-    for (int fi = 0; fi < 4; ++fi) {
+    for (size_t fi = 0; fi < n_fam; ++fi) {
         for (const auto & kv : groups[fi]) {
             // 组内各层的宽度可能不同（按层分配），所以要**逐个累加**，不能用
             // n_members * 单层宽度。
@@ -3401,7 +3596,7 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
             for (int il : kv.second) {
                 group_total += width_of(il);
             }
-            group_slots[tn(fam_ids[fi], "weight", kv.second.front()).str()] =
+            group_slots[tn(llama_moe::expert_families[fi].tensor, "weight", kv.second.front()).str()] =
                 (dec_enabled && !dynamic_window)
                     ? (phase_reuse ? std::max(prefill_total, group_total)
                                    : prefill_total + group_total)
@@ -3413,6 +3608,7 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
         return it == group_slots.end() ? prefill_alloc_cap : it->second;
     };
 
+    int n_compact_resident = 0;
     auto create_routed_tensor = [&](const LLM_TN_IMPL & tensor_name,
                                     const std::initializer_list<int64_t> & dims,
                                     int flags) {
@@ -3445,6 +3641,9 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
             return tensor;
         }
         if (!moe_slot_bank_enabled()) {
+            if (ml.try_mark_resident_expert_compact(tensor)) {
+                ++n_compact_resident;
+            }
             return tensor;
         }
         if (!entry) {
@@ -3472,11 +3671,16 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
         return tensor;
     };
 
+    const bool allow_fused_gate_up =
+        (llama_moe::moe_model_spec_for(arch).expert_layouts & llama_moe::MOE_MODEL_LAYOUT_BIT_FUSED) != 0;
+
     auto create_routed_gate_up = [&](llama_layer & layer, int il, int64_t n_ff_exp, int flags) {
-        layer.ffn_gate_up_exps = create_routed_tensor(
-            tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "weight", il),
-            { n_embd, n_ff_exp * 2, n_expert },
-            TENSOR_NOT_REQUIRED | flags);
+        if (allow_fused_gate_up) {
+            layer.ffn_gate_up_exps = create_routed_tensor(
+                tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "weight", il),
+                { n_embd, n_ff_exp * 2, n_expert },
+                TENSOR_NOT_REQUIRED | flags);
+        }
         if (!layer.ffn_gate_up_exps) {
             layer.ffn_gate_exps = create_routed_tensor(
                 tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", il),
@@ -3489,13 +3693,21 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
         }
     };
 
-    const int64_t n_ff_exp = hparams.n_ff_exp ? hparams.n_ff_exp : n_ff / n_expert_used;
-    for (int il = 0; il < n_layers; ++il) {
+    const int64_t n_ff_exp_default = hparams.n_ff_exp ? hparams.n_ff_exp : n_ff / n_expert_used;
+    for (int il = il_start; il < n_layers; ++il) {
         const int flags = il < n_main ? trunk_flags : 0;
+        const int64_t n_ff_exp_il = ((size_t) il < hparams.n_ff_exp_arr.size() && hparams.n_ff_exp_arr[(size_t) il] > 0)
+            ? (int64_t) hparams.n_ff_exp_arr[(size_t) il]
+            : n_ff_exp_default;
         auto & layer = layers[il];
         layer.ffn_down_exps = create_routed_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il),
-                { n_ff_exp, n_embd, n_expert }, flags);
-        create_routed_gate_up(layer, il, n_ff_exp, flags);
+                { n_ff_exp_il, n_embd, n_expert }, flags);
+        create_routed_gate_up(layer, il, n_ff_exp_il, flags);
+    }
+
+    if (!moe_slot_bank_enabled() && n_compact_resident > 0 && !ml.no_alloc) {
+        LLAMA_LOG_INFO("%s: auto-marked %d resident Q3_K routed expert tensor(s) as Q3_K_COMPACT\n",
+            __func__, n_compact_resident);
     }
 
     // 每组一个物理 base，组内后层是它的 view（RAM = base，而不是每组一个 base × 组内层数）。
@@ -3503,29 +3715,20 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
     // 名字很关键：运行时 `bind()` 按张量名查 experts，所以 prefill 视图必须沿用
     // 原始 GGUF 名；decode 视图加 `.dec` 后缀，由 `moe_experts_entry()` 剥掉再查。
     if (moe_slot_bank_enabled()) {
-        struct fam_t {
-            ggml_tensor * llama_layer::* pf;
-            ggml_tensor * llama_layer::* pf_dec;
-        };
-        const fam_t fams[4] = {
-            { &llama_layer::ffn_gate_up_exps, &llama_layer::ffn_gate_up_exps_dec },
-            { &llama_layer::ffn_gate_exps,    &llama_layer::ffn_gate_exps_dec    },
-            { &llama_layer::ffn_up_exps,      &llama_layer::ffn_up_exps_dec      },
-            { &llama_layer::ffn_down_exps,    &llama_layer::ffn_down_exps_dec    },
-        };
+        const auto & fams = llama_moe_detail::expert_members;
 
         size_t resident = 0;
         int n_win = 0;
         int n_grp = 0;
 
-        for (int fi = 0; fi < 4; ++fi) {
+        for (size_t fi = 0; fi < n_fam; ++fi) {
             for (const auto & kv : groups[fi]) {
                 const std::vector<int> & members = kv.second;
                 if (members.empty()) {
                     continue;
                 }
                 const int first = members.front();
-                ggml_tensor * base = layers[first].*fams[fi].pf;
+                ggml_tensor * base = layers[first].*fams[fi].prefill;
                 if (!base) {
                     continue;
                 }
@@ -3558,7 +3761,7 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
                 // RAM 会变成「每组 base + 组内层数 × prefill 容量」。
                 // n_pf_banks==2 时按层号奇偶分别指到 Bank 0 / Bank 1（相对 pf_base_slot）。
                 for (size_t j = 1; j < members.size(); ++j) {
-                    ggml_tensor * t = layers[members[j]].*fams[fi].pf;
+                    ggml_tensor * t = layers[members[j]].*fams[fi].prefill;
                     if (t) {
                         const int64_t bank_id = (n_pf_banks > 1) ? (members[j] % n_pf_banks) : 0;
                         ml.alias_expert_slot_tensor(
@@ -3574,12 +3777,12 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
                         const std::string orig = ggml_get_name(base);
                         ggml_set_name(base, (orig + ".base").c_str());
                         const int64_t bank_id = (n_pf_banks > 1) ? (members[j] % n_pf_banks) : 0;
-                        L.*fams[fi].pf = ml.window_expert_slot_tensor(
+                        L.*fams[fi].prefill = ml.window_expert_slot_tensor(
                             orig.c_str(), base, pf_base_slot + bank_id * prefill_alloc_cap, prefill_alloc_cap, e->bytes_per_expert);
                     }
                     n_win++;
                     if (dec_enabled && !dynamic_window) {
-                        const std::string n2 = format("%s.dec", ggml_get_name(L.*fams[fi].pf));
+                        const std::string n2 = format("%s.dec", ggml_get_name(L.*fams[fi].prefill));
                         // 偏移 = prefill 段之后（非复用时）或 0（复用时，prefill 段在尾部）
                         // + 组内**前面各层**宽度之和（各层宽度可能不同）。
                         int64_t off = phase_reuse ? 0 : prefill_total;
@@ -3587,7 +3790,7 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
                             off += width_of(members[k2]);
                         }
                         const int64_t wj = width_of(members[j]);
-                        L.*fams[fi].pf_dec = ml.window_expert_slot_tensor(
+                        L.*fams[fi].decode = ml.window_expert_slot_tensor(
                             n2.c_str(), base, off, wj, e->bytes_per_expert);
                     }
                 }

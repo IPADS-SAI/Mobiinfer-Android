@@ -26,6 +26,7 @@
 #include <exception>
 #include <string>
 
+#include "android_env_guard.h"
 #include "imagegen.h"
 
 #define TAG "image_jni"
@@ -292,7 +293,7 @@ Java_com_mobiinfer_demo_ImageEngine_nativeGenerate(
     //
     // IMAGEGEN_VAE_TILING forces one or the other when it is set.
     {
-        const char * on = getenv("IMAGEGEN_VAE_TILING");
+        const char * on = mobiinfer::android_env_get("IMAGEGEN_VAE_TILING");
         if (on != nullptr) {
             gp.vae_tiling = on[0] == '1';
         } else {

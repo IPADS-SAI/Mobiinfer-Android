@@ -110,19 +110,15 @@ fixedva_procs lookup_fixedva_procs(ggml_backend_buffer_t buf) {
 
 namespace llama_moe_detail {
 
-void moe_window_arena::publish_dec_pointers(const llama_model & model) const {
-    struct fam_t {
-        ggml_tensor * llama_layer::* dec;
-    };
-    static const fam_t fams[4] = {
-        { &llama_layer::ffn_gate_up_exps_dec },
-        { &llama_layer::ffn_gate_exps_dec    },
-        { &llama_layer::ffn_up_exps_dec      },
-        { &llama_layer::ffn_down_exps_dec    },
-    };
+void moe_window_arena::publish_dec_bindings(llama_moe_detail::moe_dynamic_dec_bindings & bindings) const {
+    std::map<size_t, llama_moe_routed_views> by_layer;
     for (const auto & e : entries) {
-        auto & L = const_cast<llama_layer &>(model.layers[e.il]);
-        L.*fams[e.fam].dec = e.t;
+        if (e.fam >= 0 && (size_t) e.fam < llama_moe::expert_families.size()) {
+            llama_moe_detail::expert_view(by_layer[e.il], e.fam) = e.t;
+        }
+    }
+    for (const auto & kv : by_layer) {
+        bindings.publish(kv.first, kv.second);
     }
 }
 
@@ -192,20 +188,12 @@ std::unique_ptr<moe_window_arena> moe_window_arena::create(
         return p;
     };
 
-    struct fam_t {
-        ggml_tensor * llama_layer::* pf;
-        ggml_tensor * llama_layer::* dec;
-    };
     // P1：paging 模式下每层常驻的 base chunk 数（rows==1 → 1，rows=4 → 4）。
     // 由调用方传入（create() 是静态成员函数，拿不到 runtime impl 的成员）；
     // 调用方用 chunk_paging_base_chunks，与 pager 的 base_chunks 同一个值。
     const int n_base = chunk_paging && chunk_slots > 0 ? std::max(1, paging_base_chunks) : 1;
-    const fam_t fams[4] = {
-        { &llama_layer::ffn_gate_up_exps, &llama_layer::ffn_gate_up_exps_dec },
-        { &llama_layer::ffn_gate_exps,    &llama_layer::ffn_gate_exps_dec    },
-        { &llama_layer::ffn_up_exps,      &llama_layer::ffn_up_exps_dec      },
-        { &llama_layer::ffn_down_exps,    &llama_layer::ffn_down_exps_dec    },
-    };
+    (void) publish; // Publishing is always performed explicitly into context-owned dec_bindings.
+    const auto & fams = llama_moe_detail::expert_members;
 
     const bool k8_view = env.k8_view;
     std::vector<char> k8_view_layers(model.layers.size(), 0);
@@ -243,7 +231,7 @@ std::unique_ptr<moe_window_arena> moe_window_arena::create(
         if (w_il <= 0) {
             continue;
         }
-        auto & L = const_cast<llama_layer &>(model.layers[il]);
+        const auto & L = model.layers[il];
         // task-47 split：目标层每 group 一个独立 part（1 backing = 3 family 张量），
         // 8 group -> 8 mappings/layer。其它层仍是共享 part。
         const bool k8_view_this = k8_view && k8_view_layers[(size_t) il] && (w_il % k8_k) == 0;
@@ -275,8 +263,8 @@ std::unique_ptr<moe_window_arena> moe_window_arena::create(
             }
         }
         for (int fi = 0; fi < 4; ++fi) {
-            const auto & fam = fams[fi];
-            ggml_tensor * prefill = L.*fam.pf;
+            const auto & fam = fams[(size_t) fi];
+            ggml_tensor * prefill = L.*fam.prefill;
             if (!prefill || !prefill->buffer) {
                 continue;
             }
@@ -378,9 +366,6 @@ std::unique_ptr<moe_window_arena> moe_window_arena::create(
                 dec_t = t;
             }
             arena->entries.push_back({ il, fi, dec_t });
-            if (publish) {
-                L.*fam.dec = dec_t;
-            }
         }
         if (paging_this) {
             // 预建 chunk 槽位：只有 chunk 0 有 buffer，1..n-1 是空 part 占位，
@@ -461,10 +446,6 @@ std::unique_ptr<moe_window_arena> moe_window_arena::create(
         for (auto & ke : arena->k8_entries) {
             if (!ke.base || !ke.base->buffer) continue;
             if (!ke.peers.empty()) continue;
-            auto & L2 = const_cast<llama_layer &>(model.layers[ke.il]);
-            ggml_tensor ** fam_dec = ke.fam == 0 ? &L2.ffn_gate_up_exps_dec :
-                ke.fam == 1 ? &L2.ffn_gate_exps_dec :
-                ke.fam == 2 ? &L2.ffn_up_exps_dec : &L2.ffn_down_exps_dec;
             ggml_context * cctx = nullptr;
             for (auto & p : arena->parts) if (!p.tensors.empty() && p.buf == ke.base->buffer) cctx = p.ctx;
             if (!cctx) throw std::runtime_error("K8 view: base part ctx missing");
@@ -518,7 +499,6 @@ std::unique_ptr<moe_window_arena> moe_window_arena::create(
             }
             ke.view = ke.peers[0];
             for (auto & e : arena->entries) if (e.il == ke.il && e.fam == ke.fam) e.t = ke.view;
-            if (publish) *fam_dec = ke.view;
             moe_log("K8-VIEW il=%zu fam=%d type=%d ne0=%lld ne1=%lld base_ne2=%lld nb2=%zu per=%d view0=%p data=%p",
                     ke.il, ke.fam, (int) ke.base->type, (long long) ke.base->ne[0], (long long) ke.base->ne[1],
                     (long long) ke.base->ne[2], (size_t) ke.base->nb[2], per,
@@ -623,47 +603,118 @@ std::vector<ggml_tensor *> * llama_moe_slot_runtime::impl::k8_peers_live(size_t 
 
 
 
-bool llama_moe_slot_runtime::impl::bind_decode_layer_from(size_t il, ggml_tensor * const ts[4], int32_t expect_width,
-                            std::string & fail) {
-    auto & state = layers[il];
-    k8_bind_active = false;
-    for (auto & a : window_arenas) if (a) for (auto & ke : a->k8_entries) if (ke.il == il) k8_bind_active = true;
-    struct k8_guard { bool & f; ~k8_guard() { f = false; } } k8g{k8_bind_active};
-    state.dec_bindings.clear();
-    state.dec_pack_order.clear();
-    state.dec_bind_fams.clear();
-    state.dec_pack_ok = false;
-    state.dec_pack_base = 0;
-    state.dec_pack_stride = 0;
-    state.dec_pack_path.clear();
+void llama_moe_slot_runtime::impl::staged_layer::prepare(size_t capacity, size_t experts) {
+    staged_slots.assign(capacity, kSlotFree);
+    staged_age.assign(capacity, 0);
+    requests.resize(experts);
+}
+
+
+
+void llama_moe_slot_runtime::impl::staged_layer::publish(layer_state & state) noexcept {
+    state.dec_bindings    = std::move(bindings);
+    state.dec_bind_fams   = std::move(bind_fams);
+    state.dec_pack_order  = std::move(pack_order);
+    state.dec_pack_ok     = pack_ok;
+    state.dec_pack_base   = pack_base;
+    state.dec_pack_stride = pack_stride;
+    state.dec_pack_path   = std::move(pack_path);
+    state.slot_to_expert  = std::move(staged_slots);
+    state.slot_age        = std::move(staged_age);
+    state.requests        = std::move(requests);
+    if (manager) {
+        state.manager = std::move(manager);
+    }
+    state.slab_released = false;
+}
+
+
+
+llama_moe_slot_runtime::impl::staged_layers llama_moe_slot_runtime::impl::stage_window_layers(
+        const arena_set & arenas, const std::vector<int32_t> & widths,
+        int32_t prefetch, resize_phase_acc * profile) {
+    if (llama_moe::env::live_test_fail_bind()) {
+        throw std::runtime_error("LLAMA_MOE_TEST_FAIL_BIND injected failure");
+    }
+    const int64_t t_bind = profile ? now_ns() : 0;
+    staged_layers staged;
+    for (const auto & kv : arenas) {
+        const int32_t g = kv.first;
+        const auto & arena = kv.second;
+        if (!arena) continue;
+        for (size_t il = group_begin(g); il < group_end(g); ++il) {
+            if (layers[il].enabled && widths[il] > 0) {
+                staged.try_emplace(il);
+            }
+        }
+        for (const auto & e : arena->entries) {
+            if (e.fam < 0 || e.fam >= 4 || !e.t) {
+                throw std::runtime_error("invalid staged decode entry");
+            }
+            auto & slot_view = llama_moe_detail::expert_view(staged.at(e.il).views, e.fam);
+            if (slot_view) {
+                throw std::runtime_error("duplicate decode family");
+            }
+            slot_view = e.t;
+        }
+    }
     static const char * fam_names[4] = { "gate_up", "gate", "up", "down" };
-    for (int k = 0; k < 4 && fail.empty(); ++k) {
-        if (!ts[k]) {
-            continue;
+    for (auto & kv : staged) {
+        const size_t il = kv.first;
+        auto & sc = kv.second;
+        auto & state = layers[il];
+        k8_bind_active = false;
+        for (auto & a : window_arenas) {
+            if (a) {
+                for (auto & ke : a->k8_entries) {
+                    if (ke.il == il) k8_bind_active = true;
+                }
+            }
         }
-        if (k8_bind_active) {
-            if (k == 0 && !k8_view_live(il)) continue;   // split 时 gate_up 无 8 backing；view 可绑定
-            auto * vp = k8_peers_live(il, k);
-            if (!vp || vp->size() != (size_t) k8_backings) continue;
+        struct k8_guard { bool & f; ~k8_guard() { f = false; } } k8g{k8_bind_active};
+        for (int k = 0; k < 4; ++k) {
+            ggml_tensor * tensor = llama_moe_detail::expert_view(sc.views, k);
+            if (!tensor) continue;
+            if (k8_bind_active) {
+                if (k == 0 && !k8_view_live(il)) continue;
+                auto * vp = k8_peers_live(il, k);
+                if (!vp || vp->size() != (size_t) k8_backings) continue;
+            }
+            try {
+                bind(state, tensor, widths[il], &sc.bindings);
+                sc.bind_fams.push_back(k);
+            } catch (const std::exception & e) {
+                if (profile) profile->bind_ns = now_ns() - t_bind;
+                throw std::runtime_error(format("layer %zu family %s: name=%s ne2=%lld nbytes=%zu win=%d :: %s",
+                        il, fam_names[k], ggml_get_name(tensor),
+                        (long long) tensor->ne[2], ggml_nbytes(tensor),
+                        (int) widths[il], e.what()));
+            }
         }
-        try {
-            bind(state, ts[k], expect_width, &state.dec_bindings);
-            state.dec_bind_fams.push_back(k);
-        } catch (const std::exception & e) {
-            fail = format("layer %zu family %s: name=%s ne2=%lld nbytes=%zu win=%d :: %s",
-                          il, fam_names[k], ggml_get_name(ts[k]),
-                          (long long) ts[k]->ne[2], ggml_nbytes(ts[k]),
-                          (int) expect_width, e.what());
+        if (sc.bindings.empty()) {
+            if (profile) profile->bind_ns = now_ns() - t_bind;
+            throw std::runtime_error(format("layer %zu has no decode tensors", il));
+        }
+        finalize_pack(sc.bindings, sc.pack_order, sc.pack_ok, sc.pack_base, sc.pack_stride, sc.pack_path);
+        sc.prepare((size_t) std::max(n_slots, widths[il]), (size_t) n_expert);
+    }
+    const int64_t t_mgr = profile ? now_ns() : 0;
+    if (profile) profile->bind_ns = t_mgr - t_bind;
+    if (slot_manager_enabled() && decode_window > 0 && matmul_split == 0) {
+        const int32_t rows_new = compute_window_max_rows_for(widths, prefetch);
+        std::string why;
+        for (auto & kv : staged) {
+            const size_t il = kv.first;
+            auto m = make_slot_manager(il, widths[il], prefetch, rows_new, why);
+            if (!m) {
+                if (profile) profile->manager_ns = now_ns() - t_mgr;
+                throw std::runtime_error(why);
+            }
+            kv.second.manager = std::move(m);
         }
     }
-    if (fail.empty() && state.dec_bindings.empty()) {
-        fail = format("layer %zu has no decode tensors", il);
-    }
-    if (fail.empty()) {
-        finalize_pack(state.dec_bindings, state.dec_pack_order, state.dec_pack_ok,
-                      state.dec_pack_base, state.dec_pack_stride, state.dec_pack_path);
-    }
-    return fail.empty();
+    if (profile) profile->manager_ns = now_ns() - t_mgr;
+    return staged;
 }
 
 
@@ -692,14 +743,17 @@ bool llama_moe_slot_runtime::impl::bind_decode_tensors(std::string & fail, const
         state.dec_bind_fams.clear();
         state.dec_pack_ok = false;
         state.dec_tiled_fd.store(-1, std::memory_order_release);
+        crc_verified.clear_layer((int32_t) il);
         k8_bind_active = false;
         for (auto & a : window_arenas) if (a) for (auto & ke : a->k8_entries) if (ke.il == il) k8_bind_active = true;
-        const auto & layer = model.layers[il];
+        const llama_moe_routed_views views = dec_bindings.get(il)
+            ? *dec_bindings.get(il)
+            : llama_moe_detail::expert_views(model.layers[il], /*decode=*/true);
         const std::pair<ggml_tensor *, const char *> fam[4] = {
-            { layer.ffn_gate_up_exps_dec, "gate_up" },
-            { layer.ffn_gate_exps_dec,    "gate"    },
-            { layer.ffn_up_exps_dec,      "up"      },
-            { layer.ffn_down_exps_dec,    "down"    },
+            { views.gate_up, "gate_up" },
+            { views.gate,    "gate"    },
+            { views.up,      "up"      },
+            { views.down,    "down"    },
         };
         for (int k = 0; k < 4 && fail.empty(); ++k) {
             if (!fam[k].first) {
@@ -767,59 +821,107 @@ bool llama_moe_slot_runtime::impl::bind_decode_tensors(std::string & fail, const
 /// Compute exact per-layer physical overlap between decode windows and
 /// prefill bank(s) in the same base buffer. Store per-tensor intervals
 /// (never merge across gaps between distinct families or quant groups
-/// sharing one ggml_backend_buffer_t).
+/// sharing one ggml_backend_buffer_t). Also classify hybrid-reusable layers
+/// whose only overlapping family(ies) live in an exclusive prefill bank.
 void llama_moe_slot_runtime::impl::recompute_dec_overlaps_prefill() {
-    std::unordered_map<ggml_backend_buffer_t, std::vector<std::pair<uintptr_t, uintptr_t>>> pf_ranges;
-    for (const auto & st : layers) {
+    auto range_of = [](const binding & b) -> llama_moe::binding_buffer_range {
+        if (!b.tensor || !b.tensor->buffer || !b.tensor->data) {
+            return {};
+        }
+        const uintptr_t lo = (uintptr_t) b.tensor->data;
+        const uintptr_t hi = lo + ggml_nbytes(b.tensor);
+        return { b.tensor->buffer, lo, hi };
+    };
+
+    const bool identity_bank_slots = (n_slots == n_expert && n_expert > 0 && n_expert <= 512);
+
+    std::vector<std::vector<llama_moe::binding_buffer_range>> per_layer_pf(layers.size());
+    for (size_t il = 0; il < layers.size(); ++il) {
+        const auto & st = layers[il];
         if (!st.enabled) continue;
+        per_layer_pf[il].reserve(st.bindings.size());
         for (const auto & b : st.bindings) {
-            if (!b.tensor || !b.tensor->buffer || !b.tensor->data) continue;
-            const uintptr_t lo = (uintptr_t) b.tensor->data;
-            const uintptr_t hi = lo + ggml_nbytes(b.tensor);
-            auto & vec = pf_ranges[b.tensor->buffer];
-            if (std::find(vec.begin(), vec.end(), std::make_pair(lo, hi)) == vec.end()) {
-                vec.emplace_back(lo, hi);
+            per_layer_pf[il].push_back(range_of(b));
+        }
+    }
+
+    // `last_moe_layer` can run a 1-row window slice (`prefill_tail_output_layer`)
+    // mid-prefill without resetting other layers; collect its decode ranges so
+    // any earlier layer whose prefill bank overlaps them rejects exclusivity.
+    std::vector<llama_moe::binding_buffer_range> last_layer_dec_ranges;
+    if (last_moe_layer >= 0 && last_moe_layer > first_moe_layer &&
+        (size_t) last_moe_layer < layers.size() && layers[(size_t) last_moe_layer].enabled) {
+        const auto & last_st = layers[(size_t) last_moe_layer];
+        last_layer_dec_ranges.reserve(last_st.dec_bindings.size());
+        for (const auto & db : last_st.dec_bindings) {
+            const auto r = range_of(db);
+            if (r.valid()) {
+                last_layer_dec_ranges.push_back(r);
             }
         }
     }
+    const std::vector<llama_moe::binding_buffer_range> empty_ranges;
+
     int n_dec = 0;
     int n_overlap = 0;
-    for (auto & st : layers) {
+    int n_hybrid = 0;
+    for (size_t il = 0; il < layers.size(); ++il) {
+        auto & st = layers[il];
         if (!st.enabled) continue;
         if (!st.dec_bindings.empty()) n_dec++;
-        st.dec_overlaps_prefill = false;
-        for (const auto & db : st.dec_bindings) {
-            if (!db.tensor || !db.tensor->buffer || !db.tensor->data) continue;
-            auto it = pf_ranges.find(db.tensor->buffer);
-            if (it == pf_ranges.end()) continue;
-            const uintptr_t lo = (uintptr_t) db.tensor->data;
-            const uintptr_t hi = lo + ggml_nbytes(db.tensor);
-            for (const auto & iv : it->second) {
-                if (lo < iv.second && hi > iv.first) {
-                    st.dec_overlaps_prefill = true;
-                    break;
+
+        std::vector<llama_moe::binding_buffer_range> matched_dec;
+        if (st.bindings.size() == st.dec_bindings.size()) {
+            matched_dec.reserve(st.bindings.size());
+            for (const auto & pf_b : st.bindings) {
+                auto it = std::find_if(st.dec_bindings.begin(), st.dec_bindings.end(),
+                    [&](const binding & db) { return db.entry == pf_b.entry; });
+                matched_dec.push_back(it != st.dec_bindings.end() ? range_of(*it) : llama_moe::binding_buffer_range{});
+            }
+        } else {
+            matched_dec.reserve(st.dec_bindings.size());
+            for (const auto & db : st.dec_bindings) {
+                matched_dec.push_back(range_of(db));
+            }
+        }
+
+        std::vector<llama_moe::binding_buffer_range> other_pf;
+        for (size_t other = 0; other < layers.size(); ++other) {
+            if (other == il || !layers[other].enabled) continue;
+            for (const auto & r : per_layer_pf[other]) {
+                if (r.valid()) {
+                    other_pf.push_back(r);
                 }
             }
-            if (st.dec_overlaps_prefill) break;
         }
+
+        const auto & mid_pf_writes = (last_moe_layer >= 0 && il != (size_t) last_moe_layer)
+            ? last_layer_dec_ranges : empty_ranges;
+        const auto plan = llama_moe::classify_layer_prefill_reuse(
+            per_layer_pf[il], matched_dec, other_pf, identity_bank_slots, mid_pf_writes);
+        st.dec_overlaps_prefill      = plan.dec_overlaps_prefill;
+        st.prefill_hybrid_reuse      = plan.hybrid_prefill_reuse;
+        st.binding_dec_disjoint      = plan.binding_dec_disjoint;
+        st.binding_pf_bank_exclusive = plan.binding_pf_bank_exclusive;
+        st.clear_pf_exclusive_resident();
+
         if (st.dec_overlaps_prefill) n_overlap++;
+        if (st.prefill_hybrid_reuse) n_hybrid++;
+    }
+    pf_l0_last_mask.clear();
+    for (auto & st : layers) {
+        st.pf_prev_chunk_freq.clear();
     }
     if (n_overlap > 0) {
-        moe_log("decode-cache: phase-reuse overlap=%d/%d layers (%d disjoint layers keep prefill-warm & RAM-hit)",
-                n_overlap, n_dec, n_dec - n_overlap);
+        moe_log("decode-cache: phase-reuse overlap=%d/%d layers (%d disjoint + %d hybrid layers keep prefill-warm & RAM-hit)",
+                n_overlap, n_dec, n_dec - n_overlap, n_hybrid);
     }
 }
 
 
 
-void llama_moe_slot_runtime::impl::clear_model_dec_pointers() {
-    for (size_t il = 0; il < model.layers.size(); ++il) {
-        auto & L = const_cast<llama_layer &>(model.layers[il]);
-        L.ffn_gate_up_exps_dec = nullptr;
-        L.ffn_gate_exps_dec    = nullptr;
-        L.ffn_up_exps_dec      = nullptr;
-        L.ffn_down_exps_dec    = nullptr;
-    }
+void llama_moe_slot_runtime::impl::clear_dec_bindings() {
+    dec_bindings.clear_all();
 }
 
 
@@ -831,14 +933,21 @@ int32_t llama_moe_slot_runtime::impl::compute_window_max_rows_for(const std::vec
         if (!layers[il].enabled || widths[il] <= 0) {
             continue;
         }
-        // Unified live-union budgets rows on the whole window minus permanent
-        // pins; split/legacy budgets on the cache region only. Preflight,
-        // staging and the resolver must use the same rule. A usable==0 layer
-        // (e.g. all experts pinned) still limits the batch to one row.
-        const int32_t usable = (live_union_active && prefetch_unified)
-                ? std::max<int32_t>(0, widths[il] - (int32_t) std::count(
-                        layers[il].pinned_experts.begin(), layers[il].pinned_experts.end(), (uint8_t) 1))
-                : std::max<int32_t>(0, widths[il] - prefetch);
+        // Permanent pins never evict and must always be subtracted from the usable
+        // row budget so releasing a narrower layer cannot raise window_max_rows past
+        // what a pinned layer can safely accommodate.
+        const int32_t pins = (int32_t) std::count(
+                layers[il].pinned_experts.begin(), layers[il].pinned_experts.end(), (uint8_t) 1);
+        int32_t usable = (live_union_active && prefetch_unified)
+                ? std::max<int32_t>(0, widths[il] - pins)
+                : std::max<int32_t>(0, widths[il] - prefetch - pins);
+        if (chunk_paging && chunk_paging_base_chunks > 0 && chunk_slots > 0) {
+            const int32_t backed = chunk_paging_base_chunks * chunk_slots;
+            const int32_t backed_usable = (live_union_active && prefetch_unified)
+                    ? std::max<int32_t>(0, backed - pins)
+                    : std::max<int32_t>(0, backed - prefetch - pins);
+            usable = std::min(usable, backed_usable);
+        }
         if (!have_capacity || usable < cache_min) {
             cache_min = usable;
             have_capacity = true;
@@ -1234,6 +1343,7 @@ void llama_moe_slot_runtime::impl::build_arenas() {
                 continue;
             }
             fixedva_apply_group(*window_arenas[(size_t) g], g, "init");
+            window_arenas[(size_t) g]->publish_dec_bindings(dec_bindings);
             window_bytes += window_arenas[(size_t) g]->bytes;
             for (size_t il = group_begin(g); il < group_end(g); ++il) {
                 if (layers[il].enabled && layer_width[il] > 0) {
@@ -1391,7 +1501,14 @@ bool llama_moe_slot_runtime::impl::manager_budget_ok(const std::vector<char> & a
     // Same capacity rule as the staging/init gates: unified live-union may use
     // the whole staged window (c+K), split/legacy only the cache region.
     auto usable_of = [&](int32_t w) {
-        return (live_union_active && prefetch_unified) ? w : std::max<int32_t>(0, w - staged_prefetch);
+        int32_t u = (live_union_active && prefetch_unified) ? w : std::max<int32_t>(0, w - staged_prefetch);
+        if (chunk_paging && chunk_paging_base_chunks > 0 && chunk_slots > 0) {
+            const int32_t backed = chunk_paging_base_chunks * chunk_slots;
+            u = std::min(u, (live_union_active && prefetch_unified)
+                    ? backed
+                    : std::max<int32_t>(0, backed - staged_prefetch));
+        }
+        return u;
     };
     int32_t cache_min = 0;
     bool have_capacity = false;
@@ -1400,13 +1517,13 @@ bool llama_moe_slot_runtime::impl::manager_budget_ok(const std::vector<char> & a
             continue;
         }
         const int32_t w = affected[il] ? target[il] : (il < layer_width.size() ? layer_width[il] : 0);
-        // Pins are permanent only in the unified live-union capacity model;
-        // in the legacy split model the per-layer check below rejects the
-        // pin+worst budget against the cache region instead.
-        const int32_t pins = (live_union_active && prefetch_unified)
-                ? (int32_t) std::count(layers[il].pinned_experts.begin(),
-                                       layers[il].pinned_experts.end(), (uint8_t) 1)
-                : 0;
+        if (w <= 0) {
+            continue;
+        }
+        // Match compute_window_max_rows_for(): permanent pins never evict and
+        // must always be subtracted from usable row capacity.
+        const int32_t pins = (int32_t) std::count(layers[il].pinned_experts.begin(),
+                                                  layers[il].pinned_experts.end(), (uint8_t) 1);
         const int32_t usable = std::max<int32_t>(0, usable_of(w) - pins);
         if (!have_capacity || usable < cache_min) {
             cache_min = usable;
@@ -1465,10 +1582,15 @@ void llama_moe_slot_runtime::impl::drop_layer_state_locked(size_t il) {
         st.manager.reset();
     }
     clear_layer_cache(st);
+    st.clear_pf_exclusive_resident();
+    st.dec_warmed_once.store(false, std::memory_order_release);
+    st.dec_warmed_wide.store(false, std::memory_order_release);
+    st.pf_prev_chunk_freq.clear();
     st.dec_bindings.clear();
     st.dec_pack_order.clear();
     st.dec_pack_ok = false;
     st.dec_tiled_fd.store(-1, std::memory_order_release);
+    crc_verified.clear_layer((int32_t) (&st - layers.data()));
     st.dec_pack_base = 0;
     st.dec_pack_stride = 0;
     st.dec_pack_path.clear();
@@ -1495,11 +1617,7 @@ void llama_moe_slot_runtime::impl::drop_layer_state_locked(size_t il) {
 
 
 void llama_moe_slot_runtime::impl::clear_layer_dec_pointers(size_t il) {
-    auto & L = const_cast<llama_layer &>(model.layers[il]);
-    L.ffn_gate_up_exps_dec = nullptr;
-    L.ffn_gate_exps_dec    = nullptr;
-    L.ffn_up_exps_dec      = nullptr;
-    L.ffn_down_exps_dec    = nullptr;
+    dec_bindings.clear_layer(il);
 }
 
 
@@ -1534,7 +1652,7 @@ void llama_moe_slot_runtime::impl::drop_decode_window_locked(resize_phase_acc * 
             ++layer_generation[il];
         }
     }
-    clear_model_dec_pointers();
+    clear_dec_bindings();
     if (prof) {
         prof->drop_state_ns = now_ns() - t_phase;
         t_phase = now_ns();
@@ -1884,146 +2002,37 @@ bool llama_moe_slot_runtime::impl::resize_decode_window_layers(const std::vector
     }
 
     // 1.5) 局部事务：在释放旧组之前完成「新张量绑定」和「slot_manager 构造」，
-    //      任何一步失败都恢复旧绑定字段/指针并保留旧窗口（bind/manager 也不
-    //      再是发布后的不可回滚点）。
-    struct staged_layer {
-        std::vector<binding> bindings;
-        std::vector<size_t> pack_order;
-        bool pack_ok = false;
-        size_t pack_base = 0, pack_stride = 0;
-        std::string pack_path;
-        std::unique_ptr<llama_moe::slot_manager> manager;
-        int32_t width = 0;
-        std::vector<int32_t> slot_to_expert;
-        std::vector<uint64_t> slot_age;
-        std::vector<llama_moe::slot_manager::result> requests;
-    };
-    struct saved_layer {
-        std::vector<binding> bindings;
-        std::vector<size_t> pack_order;
-        bool pack_ok = false;
-        size_t pack_base = 0, pack_stride = 0;
-        std::string pack_path;
-        std::vector<int> dec_bind_fams;
-    };
-    std::map<size_t, staged_layer> staged;
-    std::map<size_t, saved_layer> saved_old;
-    int64_t stage_bind_ns = -1, stage_mgr_ns = -1;
+    //      所有 staging 写入临时对象，失败时旧窗口的绑定与缓存原样不动。
+    staged_layers staged;
     bool staged_ok = false;
     if (allow_atomic) {
-        // 无分配回滚：catch 里必须先恢复旧 binding 字段，再做任何可能抛异常的诊断
-        // 字符串/日志（bad_alloc 时恢复本身不能再分配）。
-        bool restored = false;
-        auto restore_saved = [&]() noexcept {
-            if (restored) {
-                return;
-            }
-            restored = true;
-            for (auto & kv : saved_old) {
-                try {
-                    auto & st = layers[kv.first];
-                    st.dec_bindings = std::move(kv.second.bindings);
-                    st.dec_bind_fams = std::move(kv.second.dec_bind_fams);
-                    st.dec_pack_order = std::move(kv.second.pack_order);
-                    st.dec_pack_ok = kv.second.pack_ok;
-                    st.dec_pack_base = kv.second.pack_base;
-                    st.dec_pack_stride = kv.second.pack_stride;
-                    st.dec_pack_path = std::move(kv.second.pack_path);
-                } catch (...) {
-                    // move 到已有对象不应分配；真抛也只能放弃该层恢复。
-                }
-            }
-        };
-        std::string why;
-        bool ok = true;
-        const int64_t t_bind = prof_on ? now_ns() : 0;
         try {
-        std::map<size_t, std::array<ggml_tensor *, 4>> new_ts;
-        for (const auto & kv : new_arenas) {
-            if (!kv.second) {
-                continue;
-            }
-            for (const auto & e : kv.second->entries) {
-                new_ts[e.il][(size_t) e.fam] = e.t;
-            }
-        }
-        const int32_t rows_new = compute_window_max_rows_for(new_widths, K);
-        for (size_t il = 0; il < layers.size() && ok; ++il) {
-            if (!layers[il].enabled || !affected[il]) {
-                continue;
-            }
-            auto & st = layers[il];
-            saved_old[il] = saved_layer{ st.dec_bindings, st.dec_pack_order, st.dec_pack_ok,
-                                         st.dec_pack_base, st.dec_pack_stride, st.dec_pack_path , st.dec_bind_fams};
-            if (!bind_decode_layer_from(il, new_ts[il].data(), target[il], why)) {
-                ok = false;
-                break;
-            }
-            auto & sc = staged[il];
-            sc.bindings = st.dec_bindings;
-            sc.pack_order = st.dec_pack_order;
-            sc.pack_ok = st.dec_pack_ok;
-            sc.pack_base = st.dec_pack_base;
-            sc.pack_stride = st.dec_pack_stride;
-            sc.pack_path = st.dec_pack_path;
-            sc.width = target[il];
-            const size_t capacity = (size_t) std::max(n_slots, target[il]);
-            sc.slot_to_expert.assign(capacity, kSlotFree);
-            sc.slot_age.assign(capacity, 0);
-            st.requests.resize((size_t) n_expert);
-            sc.requests = st.requests;
-        }
-        stage_bind_ns = prof_on ? now_ns() - t_bind : -1;
-        const int64_t t_mgr = prof_on ? now_ns() : 0;
-        if (ok && slot_manager_enabled() && decode_window > 0 && matmul_split == 0) {
-            for (size_t il = 0; il < layers.size() && ok; ++il) {
-                if (!layers[il].enabled || !affected[il]) {
-                    continue;
-                }
-                auto m = make_slot_manager(il, target[il], K, rows_new, why);
-                if (!m) {
-                    ok = false;
-                    break;
-                }
-                staged[il].manager = std::move(m);
-            }
-        }
-        stage_mgr_ns = prof_on ? now_ns() - t_mgr : -1;
-        } catch (const std::bad_alloc &) {
-            ok = false;
-            restore_saved();
-            why = "staging bad_alloc";
+            staged = stage_window_layers(new_arenas, new_widths, K, prof_on ? &prof : nullptr);
+            staged_ok = true;
         } catch (const std::exception & e) {
-            ok = false;
-            restore_saved();
-            try { why = format("staging exception: %s", e.what()); } catch (...) { why = "staging exception"; }
-        } catch (...) {
-            ok = false;
-            restore_saved();
-            why = "staging exception (unknown)";
-        }
-        if (!ok) {
-            restore_saved();
-            moe_log("decode-cache: staged resize failed: %s; keeping old window", why.c_str());
+            moe_log("decode-cache: staged resize failed: %s; keeping old window", e.what());
             if (prof_on) {
-                prof.bind_ns = stage_bind_ns;
-                prof.manager_ns = stage_mgr_ns;
+                prof.to_w = decode_window;
+                prof.total_ns = now_ns() - prof.begin_ns;
+                log_resize_profile("resize", "staged-failed-keep-old", prof);
+            }
+            return false;
+        } catch (...) {
+            moe_log("decode-cache: staged resize failed: staging exception (unknown); keeping old window");
+            if (prof_on) {
                 prof.to_w = decode_window;
                 prof.total_ns = now_ns() - prof.begin_ns;
                 log_resize_profile("resize", "staged-failed-keep-old", prof);
             }
             return false;
         }
-        staged_ok = true;
     }
 
-    // 2) 发布：局部路径先切换 model->.dec 到新张量（两阶段），再释放旧组；
+    // 2) 发布：统一把新 arena 视图发布到 context 持有的 dec_bindings，再释放旧组；
     //    未受影响的层/组完全不动。
-    if (allow_atomic) {
-        for (const auto & kv : new_arenas) {
-            if (kv.second) {
-                kv.second->publish_dec_pointers(model);
-            }
+    for (const auto & kv : new_arenas) {
+        if (kv.second) {
+            kv.second->publish_dec_bindings(dec_bindings);
         }
     }
     decode_window = max_w;
@@ -2038,25 +2047,10 @@ bool llama_moe_slot_runtime::impl::resize_decode_window_layers(const std::vector
                 if (!affected[il]) {
                     continue;
                 }
-                // 只清 runtime 状态；model->.dec 已由新 arena 的 create() 指向新张量。
                 drop_layer_state_locked(il);
                 auto it = staged.find(il);
                 if (it != staged.end()) {
-                    auto & sc = it->second;
-                    auto & st2 = layers[il];
-                    st2.dec_bindings = std::move(sc.bindings);
-                    st2.dec_pack_order = std::move(sc.pack_order);
-                    st2.dec_pack_ok = sc.pack_ok;
-                    st2.dec_pack_base = sc.pack_base;
-                    st2.dec_pack_stride = sc.pack_stride;
-                    st2.dec_pack_path = std::move(sc.pack_path);
-                    // commit 只做 noexcept move：requests/slot 数组已在 staging 预分配。
-                    st2.slot_to_expert = std::move(sc.slot_to_expert);
-                    st2.slot_age = std::move(sc.slot_age);
-                    st2.requests = std::move(sc.requests);
-                    if (sc.manager) {
-                        st2.manager = std::move(sc.manager);
-                    }
+                    it->second.publish(layers[il]);
                 }
             }
             if ((size_t) g < window_arenas.size() && window_arenas[(size_t) g]) {
@@ -2123,8 +2117,6 @@ bool llama_moe_slot_runtime::impl::resize_decode_window_layers(const std::vector
     //    原子路径已在发布前完成绑定/manager（staged_ok），这里只处理非原子路径。
     if (staged_ok) {
         if (prof_on) {
-            prof.bind_ns = stage_bind_ns;
-            prof.manager_ns = stage_mgr_ns;
             t_phase = now_ns();
         }
         lookahead.window_mode = prefetch_slots > 0;
@@ -2551,7 +2543,8 @@ llama_moe_slot_runtime::impl::k8_victim llama_moe_slot_runtime::impl::k8_pick_vi
     int live = 0;
     for (int g = 0; g < k8_backings; ++g) live += st.window_slot_backed(g * per);
     const int pins = (int) std::count(st.pinned_experts.begin(), st.pinned_experts.end(), (uint8_t) 1);
-    const int floor = prefetch_slots + pins + std::min(n_expert - pins,
+    const int pf_reserve = (live_union_active && prefetch_unified) ? 0 : prefetch_slots;
+    const int floor = pf_reserve + pins + std::min(n_expert - pins,
             window_max_rows * (int) model.hparams.n_expert_used);
     if ((live - 1) * per < floor) return {};
     int victim = -1;

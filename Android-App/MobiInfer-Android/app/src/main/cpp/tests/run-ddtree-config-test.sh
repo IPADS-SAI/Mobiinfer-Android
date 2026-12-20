@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Host-only unit test runner for minicpm47_moe_config.h DDTree policy helpers.
+# Host-only unit test runner for moe_config.h DDTree policy helpers.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)

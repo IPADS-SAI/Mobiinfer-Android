@@ -69,14 +69,19 @@ void moe_install_segv_backtrace(bool enabled) {
 
 namespace llama_moe_detail {
 
+static llama_moe::slot_manager::evict_policy map_evict_policy(llama_moe::config::evict_policy p) {
+    switch (p) {
+        case llama_moe::config::evict_policy::lfu:  return llama_moe::slot_manager::evict_policy::lfu;
+        case llama_moe::config::evict_policy::lrfu: return llama_moe::slot_manager::evict_policy::lrfu;
+        default:                                    return llama_moe::slot_manager::evict_policy::lru;
+    }
+}
+
 evict_override parse_evict_spec(const char * v, const char * what) {
     const auto parsed = llama_moe::config::parse_evict_spec(v, what);
     if (!parsed.error.empty()) throw std::runtime_error(parsed.error);
     if (!parsed.warning.empty()) moe_log("%s: %s", what, parsed.warning.c_str());
-    const auto policy = parsed.policy == llama_moe::config::evict_policy::lfu
-        ? llama_moe::slot_manager::evict_policy::lfu
-        : llama_moe::slot_manager::evict_policy::lru;
-    return {policy, parsed.decay};
+    return {map_evict_policy(parsed.policy), parsed.decay};
 }
 
 evict_override evict_policy_from_cfg(const llama_moe_env_config & cfg) {
@@ -92,10 +97,7 @@ std::unordered_map<int32_t, evict_override> evict_layers_from_cfg(const llama_mo
         moe_log("LLAMA_MOE_EVICT_LAYERS: %s", warning.c_str());
     }
     for (const auto & kv : parsed.layers) {
-        const auto policy = kv.second.policy == llama_moe::config::evict_policy::lfu
-            ? llama_moe::slot_manager::evict_policy::lfu
-            : llama_moe::slot_manager::evict_policy::lru;
-        out[kv.first] = {policy, kv.second.decay};
+        out[kv.first] = {map_evict_policy(kv.second.policy), kv.second.decay};
     }
     return out;
 }
@@ -108,9 +110,7 @@ namespace {
 //   0 = untested, 1 = supported (e.g. non-PFNMAP host/anon buffer), 2 = unsupported (e.g. Android GKI ION/dma-heap VM_PFNMAP)
 std::atomic<int> g_o_direct_target_state{0};
 
-// Runtime behavior flags synced from llama_moe_env_config for lookahead_expert_prefetch
-// without altering llama-moe-slot-impl.h layout.
-std::atomic<bool> g_prefetch_cancel_stale{true};
+// Runtime behavior flags synced from llama_moe_env_config for I/O workers.
 std::atomic<bool> g_io_demand_priority{true};
 
 // Thread-local wave unit count hint for sub-expert split selection.
@@ -192,13 +192,18 @@ void pin_demand_to_non_prime_perf_if_heterogeneous() {
 // foreground UI / render threads never get preempted by background flash reads.
 // Urgent DSP-blocking demand workers (`moe-io`) run at nice=0 and prefer homogeneous
 // non-Prime Performance cores (avoiding Little-core stragglers on 3-tier SoCs), while
-// speculative background prefetch workers (`moe-prefetch`) stay at nice=+4 on Android.
+// speculative background prefetch workers (`moe-prefetch`) follow LLAMA_MOE_IO_NICE (default 0).
+void moe_set_io_demand_priority(bool enabled) {
+    g_io_demand_priority.store(enabled, std::memory_order_relaxed);
+}
+
 void moe_configure_io_worker_thread(const char * thread_name, bool pin_non_prime, int io_nice) {
     const bool is_demand = thread_name && std::strcmp(thread_name, "moe-io") == 0;
-    const int effective_nice = (is_demand && g_io_demand_priority.load(std::memory_order_relaxed)) ? 0 : io_nice;
+    const bool demand_prio = is_demand && g_io_demand_priority.load(std::memory_order_relaxed);
+    const int effective_nice = demand_prio ? 0 : io_nice;
     (void) llama_configure_worker_thread_explicit(thread_name, pin_non_prime, effective_nice);
 #if defined(__linux__)
-    if (is_demand && pin_non_prime) {
+    if (demand_prio && pin_non_prime) {
         pin_demand_to_non_prime_perf_if_heterogeneous();
     }
 #endif
@@ -378,10 +383,11 @@ void lookahead_expert_prefetch::init(int32_t slots, int32_t experts, int32_t las
     moe_install_segv_backtrace(env.sigsegv_bt);
 #endif
     io_pool.configure(env);
-    g_prefetch_cancel_stale.store(env.prefetch_cancel_stale, std::memory_order_relaxed);
+    cancel_stale = env.prefetch_cancel_stale;
     g_io_demand_priority.store(env.io_demand_priority, std::memory_order_relaxed);
-    pin_non_prime_cfg = env.pin_non_prime;
-    io_nice_cfg       = env.io_nice;
+    pin_non_prime_cfg   = env.pin_non_prime;
+    io_nice_cfg         = env.io_nice;
+    merge_prefetch_mode = env.merge_prefetch;
     handoff = trace_sink;
     n_slots = slots;
     n_expert = experts;
@@ -517,7 +523,8 @@ void lookahead_expert_prefetch::observe_demand(int layer, uint64_t epoch, int ro
         cancel_refresh_tasks([&](const task & t) {
             return llama_moe::prefetch_schedule::due(t.epoch, t.layer, epoch, layer);
         }, true);
-    } else if (enabled && g_prefetch_cancel_stale.load(std::memory_order_relaxed)) {
+    } else if (enabled && cancel_stale &&
+               queued_count.load(std::memory_order_acquire) > 0) {
         // Even when refresh=0 (default), cancel queued FIFO prefetch tasks that are
         // already due/expired once demand reaches (epoch, layer). Prevents wasted
         // UFS reads and st.mutex contention for layers that have already arrived.
@@ -575,6 +582,7 @@ void lookahead_expert_prefetch::observe_demand(int layer, uint64_t epoch, int ro
                         }
                     }
                 }
+                sync_queued_count_locked();
             }
         }
         if (!removed_managed.empty()) {
@@ -683,7 +691,9 @@ void lookahead_expert_prefetch::take(int32_t layer, std::vector<hit> & out) {
     }
     const int32_t base = bank_base(arm_bank);
     for (int k = 0; k < arm_n; ++k) {
-        out.push_back({ arm_expert[k], base + k });
+        if (arm_expert[k] >= 0) {
+            out.push_back({ arm_expert[k], base + k });
+        }
     }
     arm_layer = -1;
     arm_n = 0;
@@ -713,28 +723,50 @@ void lookahead_expert_prefetch::refreshed_predictions_into(int32_t layer, uint64
 }
 
 
-bool lookahead_expert_prefetch::arm_refreshed(int32_t layer, const std::vector<int32_t> & pred, uint64_t epoch, int rows, bool near) {
+bool lookahead_expert_prefetch::arm_refreshed(int32_t layer, const std::vector<int32_t> & pred, uint64_t epoch, int rows, bool near,
+                                              std::vector<int32_t> * out_armed) {
     auto context = moe_handoff_context{0, epoch, layer, rows, "prefetch", 0, "window"};
     moe_handoff_arm_span arm_span(handoff, context);
-    {
-        std::lock_guard<std::mutex> lock(mtx);
-        if (near) {
-            if (!refresh_schedule.refine(layer, epoch)) return false;
-            ++refresh_near_updates;
+    auto fill_out_armed_locked = [&]() {
+        if (!out_armed) return;
+        const auto * p = refresh_schedule.find(layer, epoch);
+        if (p) {
+            out_armed->assign(p->experts.begin(), p->experts.begin() + p->spent);
         } else {
-            if (!refresh_schedule.begin(layer, epoch, read_n)) return false;
-            ++refresh_plans;
+            out_armed->clear();
         }
-        if (handoff) handoff->emit(near ? "REFRESH_NEAR" : "REFRESH_PLAN", context, -1, -1,
-            refresh_schedule.allowance(layer, epoch, near));
-    }
-    if (near) cancel_refresh_tasks([&](const task & t) {
-        return t.epoch == epoch && t.layer == layer && std::find(pred.begin(), pred.end(), t.expert) == pred.end();
-    }, false);
-
+    };
     std::unique_lock<std::mutex> lock(mtx);
+    if (near) {
+        if (!refresh_schedule.refine(layer, epoch)) return false;
+        ++refresh_near_updates;
+    } else {
+        if (!refresh_schedule.begin(layer, epoch, read_n)) return false;
+        ++refresh_plans;
+    }
+    if (handoff) handoff->emit(near ? "REFRESH_NEAR" : "REFRESH_PLAN", context, -1, -1,
+        refresh_schedule.allowance(layer, epoch, near));
+    if (near && !queue.empty()) {
+        // Check under the existing lock whether any queued task for (layer, epoch) is obsolete;
+        // only drop mtx and run cancel_refresh_tasks when an actual cancellation is needed.
+        const bool need_cancel = std::any_of(queue.begin(), queue.end(), [&](const task & t) {
+            return t.request && t.epoch == epoch && t.layer == layer &&
+                   std::find(pred.begin(), pred.end(), t.expert) == pred.end();
+        });
+        if (need_cancel) {
+            lock.unlock();
+            cancel_refresh_tasks([&](const task & t) {
+                return t.epoch == epoch && t.layer == layer && std::find(pred.begin(), pred.end(), t.expert) == pred.end();
+            }, false);
+            lock.lock();
+        }
+    }
+
     const int32_t limit = refresh_schedule.allowance(layer, epoch, near);
-    if (!enabled || quit || !limit || pred.empty()) return true;
+    if (!enabled || quit || !limit || pred.empty()) {
+        fill_out_armed_locked();
+        return true;
+    }
     if (handoff) handoff->emit("ARM_ATTEMPT", context);
     auto existing = std::find_if(jobs.begin(), jobs.end(), [&](const auto & entry) {
         return entry.second.to_window && entry.second.layer == layer && entry.second.epoch == epoch;
@@ -743,6 +775,7 @@ bool lookahead_expert_prefetch::arm_refreshed(int32_t layer, const std::vector<i
     if (new_job && pending_jobs >= std::max(1, queue_cap)) {
         ++n_arm_skipped;
         if (handoff) handoff->emit("ARM_SKIP", context, -1, -1, pending_jobs);
+        fill_out_armed_locked();
         return true;
     }
     const uint64_t id = new_job ? next_job++ : existing->first;
@@ -811,8 +844,10 @@ bool lookahead_expert_prefetch::arm_refreshed(int32_t layer, const std::vector<i
             }
         } catch (...) {
             while (pushed) { queue.pop_back(); --pushed; }
+            sync_queued_count_locked();
             throw;
         }
+        sync_queued_count_locked();
         for (int i = 0; i < count; ++i) {
             const auto & t = tasks[(size_t) i];
             refresh_schedule.created(layer, epoch, t.expert);
@@ -825,7 +860,13 @@ bool lookahead_expert_prefetch::arm_refreshed(int32_t layer, const std::vector<i
         if (timing_enabled) { timings[(size_t) layer].epoch = epoch; timings[(size_t) layer].arm_ns = submitted_ns; }
         ++n_armed;
         finish_refresh_task_locked(task{layer, -1, true, -1, id, submitted_ns, epoch, rows, {}});
-        lock.unlock(); cv_go.notify_all();
+        fill_out_armed_locked();
+        lock.unlock();
+        if (count == 1) {
+            cv_go.notify_one();
+        } else if (count > 1) {
+            cv_go.notify_all();
+        }
     } catch (...) {
         const auto error = std::current_exception();
         if (lock.owns_lock()) lock.unlock();
@@ -916,8 +957,10 @@ bool lookahead_expert_prefetch::arm_managed(int32_t layer, const std::vector<int
             }
         } catch (...) {
             while (pushed) { queue.pop_back(); --pushed; }
+            sync_queued_count_locked();
             throw;
         }
+        sync_queued_count_locked();
         jobs.at(id).remaining = count;
         if (!count) {
             jobs.erase(id); --pending_jobs;
@@ -926,7 +969,12 @@ bool lookahead_expert_prefetch::arm_managed(int32_t layer, const std::vector<int
         }
         if (timing_enabled) { timings[(size_t) layer].epoch = epoch; timings[(size_t) layer].arm_ns = job.arm_ns; }
         ++n_armed;
-        lock.unlock(); cv_go.notify_all();
+        lock.unlock();
+        if (count == 1) {
+            cv_go.notify_one();
+        } else if (count > 1) {
+            cv_go.notify_all();
+        }
     } catch (...) {
         if (lock.owns_lock()) lock.unlock();
         for (int i = 0; i < count; ++i) cancel_fn(layer, tasks[(size_t) i].request);
@@ -1012,6 +1060,7 @@ void lookahead_expert_prefetch::arm(int32_t layer_next, const std::vector<int32_
             handoff->emit("QUEUE_ENQUEUE", qctx, job.expert[k], -1, (int32_t) queue.size());
         }
     }
+    sync_queued_count_locked();
     if (timing_enabled) {
         auto & t = timings[(size_t) layer_next];
         t.epoch = epoch;
@@ -1019,7 +1068,73 @@ void lookahead_expert_prefetch::arm(int32_t layer_next, const std::vector<int32_
     }
     n_armed.fetch_add(1, std::memory_order_relaxed);
     lk.unlock();
-    cv_go.notify_all();
+    if (job.n == 1) {
+        cv_go.notify_one();
+    } else if (job.n > 1) {
+        cv_go.notify_all();
+    }
+}
+
+
+void lookahead_expert_prefetch::finish_task(const task & t, read_result result, bool failed, int64_t start_ns) {
+    bool cancelled = false;
+    if ((failed || result == read_result::skipped) && t.request && cancel_fn) {
+        // A worker can skip before start_queued (stage transition or byte cap).
+        // Retire that exact queued generation so a future prediction can retry.
+        try { cancelled = cancel_fn(t.layer, t.request); } catch (...) { failed = true; }
+    }
+    if (failed) {
+        n_pred_errors.fetch_add(1, std::memory_order_relaxed);
+    } else if (result == read_result::skipped) {
+        n_pred_skipped.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        n_pred_read.fetch_add(1, std::memory_order_relaxed);
+        if (result == read_result::published) {
+            n_pred_published.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            n_pred_discarded.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    std::lock_guard<std::mutex> lk(mtx);
+    if (cancelled && refresh) {
+        refresh_schedule.refund(t.layer, t.epoch, t.expert);
+    }
+    if (timing_enabled) {
+        auto & tm = timings[(size_t) t.layer];
+        tm.read_wall_ns += now_ns() - start_ns;
+        tm.reads++;
+        tm.overlap_ns += std::max<int64_t>(0, start_ns - t.arm_ns);
+        tm.overlap_n++;
+    }
+    auto it = jobs.find(t.job);
+    if (it == jobs.end()) {
+        return;
+    }
+    auto & job = it->second;
+    if (!job.to_window && (failed || result != read_result::published)) {
+        const int k = t.slot - bank_base(job.layer & 1);
+        if (k >= 0 && k < job.n && job.expert[k] == t.expert) {
+            job.expert[k] = -1;
+        }
+    }
+    if (--job.remaining != 0) {
+        return;
+    }
+    const auto done_job = job;
+    jobs.erase(it);
+    pending_jobs--;
+    if (trace_enabled) {
+        moe_log("prefetch-job: layer=%d n=%d", done_job.layer, done_job.n);
+    }
+    if (timing_enabled) {
+        timings[(size_t) done_job.layer].jobs++;
+    }
+    arm_layer = done_job.layer;
+    arm_bank = done_job.layer & 1;
+    arm_n = done_job.n;
+    memcpy(arm_expert, done_job.expert, sizeof(arm_expert));
+    if (handoff) handoff->emit("JOB_DONE", {done_job.id, done_job.epoch, done_job.layer, done_job.rows, "prefetch", 0, done_job.to_window ? "window" : "bank"});
+    cv_done.notify_all();
 }
 
 
@@ -1029,66 +1144,24 @@ void lookahead_expert_prefetch::run_single(const task & t) {
     moe_handoff_scope task_scope(handoff, task_context, t.expert, t.slot);
     if (handoff) handoff->emit("TASK_BEGIN", task_context, t.expert, t.slot);
     const int64_t start_ns = timing_enabled ? now_ns() : 0;
+    read_result result = read_result::skipped;
+    bool failed = false;
     try {
-        const auto result = read_fn(t.layer, t.expert, t.slot, t.to_window, t.request);
+        result = read_fn(t.layer, t.expert, t.slot, t.to_window, t.request);
         if (handoff) handoff->emit("PF_RESULT", task_context, t.expert, t.slot, (int32_t) result);
-        if (result == read_result::skipped) {
-            n_pred_skipped.fetch_add(1, std::memory_order_relaxed);
-        } else {
-            n_pred_read.fetch_add(1, std::memory_order_relaxed);
-            if (result == read_result::published) {
-                n_pred_published.fetch_add(1, std::memory_order_relaxed);
-            } else {
-                n_pred_discarded.fetch_add(1, std::memory_order_relaxed);
-            }
-        }
     } catch (...) {
         if (handoff) handoff->emit("PF_ERROR", task_context, t.expert, t.slot, -1);
-        n_pred_errors.fetch_add(1, std::memory_order_relaxed);
+        failed = true;
     }
     if (handoff) handoff->emit("TASK_DONE", task_context, t.expert, t.slot);
-
-    job_meta done_job;
-    bool finished = false;
-    {
-        std::lock_guard<std::mutex> lk(mtx);
-        if (timing_enabled) {
-            auto & tm = timings[(size_t) t.layer];
-            tm.read_wall_ns += now_ns() - start_ns;
-            tm.reads++;
-            tm.overlap_ns += std::max<int64_t>(0, start_ns - t.arm_ns);
-            tm.overlap_n++;
-        }
-        auto it = jobs.find(t.job);
-        if (it != jobs.end() && --it->second.remaining == 0) {
-            done_job = it->second;
-            jobs.erase(it);
-            pending_jobs--;
-            finished = true;
-        }
-    }
-    if (finished) {
-        std::lock_guard<std::mutex> lk(mtx);
-        if (trace_enabled) {
-            moe_log("prefetch-job: layer=%d n=%d", done_job.layer, done_job.n);
-        }
-        if (timing_enabled) {
-            timings[(size_t) done_job.layer].jobs++;
-        }
-        arm_layer = done_job.layer;
-        arm_bank = done_job.layer & 1;
-        arm_n = done_job.n;
-        memcpy(arm_expert, done_job.expert, sizeof(arm_expert));
-        if (handoff) handoff->emit("JOB_DONE", {done_job.id, done_job.epoch, done_job.layer, done_job.rows, "prefetch", 0, done_job.to_window ? "window" : "bank"});
-        cv_done.notify_all();
-    }
+    finish_task(t, result, failed, start_ns);
 }
 
 
 void lookahead_expert_prefetch::worker_loop() {
     for (;;) {
         // 默认开关（MERGE_PREFETCH=0）：完全走旧单专家路径，不建 batch。
-        if (llama_moe::prefetch_merge::env_mode() == 0 || !read_batch_fn) {
+        if (merge_prefetch_mode == 0 || !read_batch_fn) {
             task t;
             {
                 std::unique_lock<std::mutex> lk(mtx);
@@ -1118,6 +1191,7 @@ void lookahead_expert_prefetch::worker_loop() {
                 } else {
                     t = queue.front(); queue.pop_front();
                 }
+                sync_queued_count_locked();
             }
             run_single(t);
             continue;
@@ -1165,6 +1239,7 @@ void lookahead_expert_prefetch::worker_loop() {
                     }
                 }
             }
+            sync_queued_count_locked();
         }
 
         const int64_t start_ns = timing_enabled ? now_ns() : 0;
@@ -1195,8 +1270,8 @@ void lookahead_expert_prefetch::worker_loop() {
             if (handoff) handoff->emit("TASK_DONE", task_context, t.expert, t.slot);
         }
 
-        // 记账 / 结果计数。批量读失败时整批算 error（read_batch_fn 已负责
-        // 把 managed request fail 掉；这里只记诊断）。
+        // 记账 / 结果计数与 job 收尾（与 run_single 共用 finish_task，保证 skip/error
+        // 清理 queued ticket 且 bank 模式不发布失败槽位）。
         for (size_t i = 0; i < batch.size(); ++i) {
             const task & t = batch[i];
             if (batch.size() > 1) {
@@ -1206,56 +1281,7 @@ void lookahead_expert_prefetch::worker_loop() {
                     failed ? -1 : (int32_t) results[i]);
                 if (handoff) handoff->emit("TASK_DONE", task_context, t.expert, t.slot);
             }
-            if (failed) {
-                n_pred_errors.fetch_add(1, std::memory_order_relaxed);
-            } else if (results[i] == read_result::skipped) {
-                n_pred_skipped.fetch_add(1, std::memory_order_relaxed);
-            } else {
-                n_pred_read.fetch_add(1, std::memory_order_relaxed);
-                if (results[i] == read_result::published) {
-                    n_pred_published.fetch_add(1, std::memory_order_relaxed);
-                } else {
-                    n_pred_discarded.fetch_add(1, std::memory_order_relaxed);
-                }
-            }
-        }
-
-        std::vector<job_meta> done_jobs;
-        {
-            std::lock_guard<std::mutex> lk(mtx);
-            const int64_t elapsed = timing_enabled ? now_ns() - start_ns : 0;
-            for (const task & t : batch) {
-                if (timing_enabled) {
-                    auto & tm = timings[(size_t) t.layer];
-                    tm.read_wall_ns += elapsed;
-                    tm.reads++;
-                    tm.overlap_ns += std::max<int64_t>(0, start_ns - t.arm_ns);
-                    tm.overlap_n++;
-                }
-                auto it = jobs.find(t.job);
-                if (it != jobs.end() && --it->second.remaining == 0) {
-                    done_jobs.push_back(it->second);
-                    jobs.erase(it);
-                    pending_jobs--;
-                }
-            }
-        }
-        for (const auto & done_job : done_jobs) {
-            std::lock_guard<std::mutex> lk(mtx);
-            if (trace_enabled) {
-                moe_log("prefetch-job: layer=%d n=%d", done_job.layer, done_job.n);
-            }
-            if (timing_enabled) {
-                timings[(size_t) done_job.layer].jobs++;
-            }
-            arm_layer = done_job.layer;
-            arm_bank = done_job.layer & 1;
-            arm_n = done_job.n;
-            memcpy(arm_expert, done_job.expert, sizeof(arm_expert));
-            // notify 在锁内，与老实现一致：drain()/set_depth() 的等待方醒来时
-            // 已经能看到 arm_* 全部落定。
-            if (handoff) handoff->emit("JOB_DONE", {done_job.id, done_job.epoch, done_job.layer, done_job.rows, "prefetch", 0, done_job.to_window ? "window" : "bank"});
-            cv_done.notify_all();
+            finish_task(t, failed ? read_result::skipped : results[i], failed, start_ns);
         }
     }
 }
@@ -1745,8 +1771,7 @@ void llama_moe_slot_runtime::impl::readv_span_direct(int fd, size_t offset, stru
             }
             zerocopy_done = true;
         } else {
-            int expected = 0;
-            if (g_o_direct_target_state.compare_exchange_strong(expected, 2, std::memory_order_relaxed)) {
+            if (g_o_direct_target_state.exchange(2, std::memory_order_relaxed) != 2) {
                 moe_log("O_DIRECT direct-to-target: off (errno=%d %s, e.g. VM_PFNMAP/ION); using aligned scratch bounce",
                         fb_errno, fb_errno ? std::strerror(fb_errno) : "unsupported");
             }
@@ -1773,27 +1798,18 @@ void llama_moe_slot_runtime::impl::readv_span_direct(int fd, size_t offset, stru
                 std::exception_ptr slice_err[8];
                 const int64_t wall0 = llama_moe_io_now_ns();
                 auto slice_work = [&]() {
-                    static thread_local uint8_t * slice_scratch = nullptr;
-                    static thread_local size_t    slice_cap     = 0;
+                    static thread_local llama_moe_aligned_scratch slice_scratch;
                     for (;;) {
                         const int s = next_slice.fetch_add(1, std::memory_order_relaxed);
                         if (s >= eff) break;
                         try {
                             const size_t len = chunk_len[s];
-                            if (slice_cap < len) {
-                                void * aligned = nullptr;
-                                if (posix_memalign(&aligned, 4096, len) != 0 || aligned == nullptr) {
-                                    throw std::runtime_error("failed to allocate aligned MoE slice read buffer");
-                                }
-                                if (slice_scratch) free(slice_scratch);
-                                slice_scratch = (uint8_t *) aligned;
-                                slice_cap = len;
-                            }
+                            uint8_t * buf = slice_scratch.ensure(len, "failed to allocate aligned MoE slice read buffer");
                             llama_moe_io_span_timing sio;
                             const int64_t t0 = llama_moe_io_now_ns();
                             size_t done = 0;
                             while (done < len) {
-                                const ssize_t r = pread(fd, slice_scratch + done, len - done,
+                                const ssize_t r = pread(fd, buf + done, len - done,
                                                         (off_t) (offset + chunk_off[s] + done));
                                 ++sio.pread_calls;
                                 if (r < 0 && errno == EINTR) continue;
@@ -1805,7 +1821,7 @@ void llama_moe_slot_runtime::impl::readv_span_direct(int fd, size_t offset, stru
                             }
                             const int64_t t1 = llama_moe_io_now_ns();
                             sio.pread_ns = t1 - t0;
-                            llama_moe_scatter_slice(iov, niov, chunk_off[s], slice_scratch, len);
+                            llama_moe_scatter_slice(iov, niov, chunk_off[s], buf, len);
                             const int64_t t2 = llama_moe_io_now_ns();
                             sio.copy_ns = t2 - t1;
                             sio.copy_bytes = len;
@@ -1835,24 +1851,9 @@ void llama_moe_slot_runtime::impl::readv_span_direct(int fd, size_t offset, stru
     }
 
     if (!zerocopy_done && !split_done) {
-        static thread_local uint8_t * scratch = nullptr;
-        static thread_local size_t scratch_cap = 0;
+        static thread_local llama_moe_aligned_scratch scratch_buf;
         const size_t need = (total + 4095) & ~(size_t) 4095;
-        if (scratch_cap < need) {
-            // aligned_alloc() is API 28+ on Android (minSdk 24); posix_memalign() is available
-            // on every supported API level and gives the 4096-byte alignment O_DIRECT needs.
-            // 先分配成功再释放旧 buffer：失败时 scratch/scratch_cap 仍指向原 buffer，
-            // 不会留下悬空指针（否则同线程下一次调用会 double-free）。
-            void * aligned = nullptr;
-            if (posix_memalign(&aligned, 4096, need) != 0 || aligned == nullptr) {
-                throw std::runtime_error("failed to allocate aligned MoE read buffer");
-            }
-            if (scratch) {
-                free(scratch);
-            }
-            scratch = (uint8_t *) aligned;
-            scratch_cap = need;
-        }
+        uint8_t * scratch = scratch_buf.ensure(need, "failed to allocate aligned MoE read buffer");
         moe_handoff_span read_span(handoff_trace, "PREAD_BEGIN", "PREAD_DONE", handoff_thread.context,
                                    handoff_thread.expert, handoff_thread.slot, total);
         const auto on_pread_done = [&]() { read_span.complete(); };
@@ -2152,15 +2153,20 @@ int64_t llama_moe_slot_runtime::impl::read_expert_directv(const layer_state & st
         const int64_t read_ns = now_ns() - read_start;
         stats.pread_ns.fetch_add(read_ns, std::memory_order_relaxed);
         if (!cached && tiled.index && verify_crc_enabled()) {
-            const int64_t crc_start = now_ns();
-            uint32_t checksum = 0;
-            for (size_t i = 0; i < order.size(); ++i) {
-                checksum = llama_moe_expert_crc32(checksum, packed_iov[i].iov_base, packed_iov[i].iov_len);
-            }
-            stats.crc_ns.fetch_add(now_ns() - crc_start, std::memory_order_relaxed);
-            stats.crc_reads.fetch_add(1, std::memory_order_relaxed);
-            if (checksum != tiled.index->checksums.at((size_t) expert_pos)) {
-                throw std::runtime_error(format("MoE expert CRC mismatch: %s, expert %d", tiled.path.c_str(), expert));
+            if (need_crc_verify(state_idx, expert)) {
+                const int64_t crc_start = now_ns();
+                uint32_t checksum = 0;
+                for (size_t i = 0; i < order.size(); ++i) {
+                    checksum = llama_moe_expert_crc32(checksum, packed_iov[i].iov_base, packed_iov[i].iov_len);
+                }
+                stats.crc_ns.fetch_add(now_ns() - crc_start, std::memory_order_relaxed);
+                stats.crc_reads.fetch_add(1, std::memory_order_relaxed);
+                if (checksum != tiled.index->checksums.at((size_t) expert_pos)) {
+                    throw std::runtime_error(format("MoE expert CRC mismatch: %s, expert %d", tiled.path.c_str(), expert));
+                }
+                note_crc_verified(state_idx, expert);
+            } else {
+                stats.crc_skipped.fetch_add(1, std::memory_order_relaxed);
             }
         }
         if (verify_slot_enabled() &&
@@ -2450,20 +2456,38 @@ bool llama_moe_slot_runtime::impl::read_run_directv(const layer_state & state, c
         const int packed_fd = tiled_fd_for(*this, layout);
         readv_span(packed_fd, offset, iov.data(), (int) iov.size(), &io);
         if (tiled.index && verify_crc_enabled()) {
-            const int64_t crc_start = now_ns();
+            uint64_t verified = 0;
+            uint64_t skipped  = 0;
+            int64_t  crc_ns_local = 0;
             for (int e = 0; e < k; ++e) {
+                if (!need_crc_verify(trace_layer, items[e].expert)) {
+                    ++skipped;
+                    continue;
+                }
+                const int64_t crc_start = now_ns();
                 uint32_t checksum = 0;
                 for (int f = 0; f < n_fam; ++f) {
                     const auto & seg = iov[(size_t) e * (size_t) n_fam + (size_t) f];
                     checksum = llama_moe_expert_crc32(checksum, seg.iov_base, seg.iov_len);
                 }
+                crc_ns_local += now_ns() - crc_start;
                 if (checksum != tiled.index->checksums.at((size_t) (pos0 + e))) {
+                    stats.crc_ns.fetch_add(crc_ns_local, std::memory_order_relaxed);
+                    stats.crc_reads.fetch_add(verified + 1, std::memory_order_relaxed);
+                    if (skipped) stats.crc_skipped.fetch_add(skipped, std::memory_order_relaxed);
                     throw std::runtime_error(format("MoE expert CRC mismatch: %s, expert %d",
                                                     tiled.path.c_str(), items[e].expert));
                 }
+                note_crc_verified(trace_layer, items[e].expert);
+                ++verified;
             }
-            stats.crc_ns.fetch_add(now_ns() - crc_start, std::memory_order_relaxed);
-            stats.crc_reads.fetch_add((uint64_t) k, std::memory_order_relaxed);
+            if (verified) {
+                stats.crc_ns.fetch_add(crc_ns_local, std::memory_order_relaxed);
+                stats.crc_reads.fetch_add(verified, std::memory_order_relaxed);
+            }
+            if (skipped) {
+                stats.crc_skipped.fetch_add(skipped, std::memory_order_relaxed);
+            }
         }
 #if defined(__linux__)
         if (window_mode && env.drop_cached_expert_pages) {
@@ -2720,21 +2744,39 @@ bool llama_moe_slot_runtime::impl::read_prefetch_run_directv(const layer_state &
         }
         readv_span(packed_fd, offset, iov.data(), (int) iov.size(), &io);
         if (tiled.index && verify_crc_enabled()) {
-            const int64_t crc_start = now_ns();
+            uint64_t verified = 0;
+            uint64_t skipped  = 0;
+            int64_t  crc_ns_local = 0;
             for (int j = 0; j < u.count; ++j) {
+                const auto & it = items[(size_t) order[(size_t) (u.first + j)]];
+                if (!need_crc_verify(trace_layer, it.expert)) {
+                    ++skipped;
+                    continue;
+                }
+                const int64_t crc_start = now_ns();
                 uint32_t checksum = 0;
                 for (int f = 0; f < n_fam; ++f) {
                     const auto & seg = iov[(size_t) j * (size_t) n_fam + (size_t) f];
                     checksum = llama_moe_expert_crc32(checksum, seg.iov_base, seg.iov_len);
                 }
+                crc_ns_local += now_ns() - crc_start;
                 if (checksum != tiled.index->checksums.at((size_t) (pos0 + j))) {
-                    const auto & it = items[(size_t) order[(size_t) (u.first + j)]];
+                    stats.crc_ns.fetch_add(crc_ns_local, std::memory_order_relaxed);
+                    stats.crc_reads.fetch_add(verified + 1, std::memory_order_relaxed);
+                    if (skipped) stats.crc_skipped.fetch_add(skipped, std::memory_order_relaxed);
                     throw std::runtime_error(format("MoE expert CRC mismatch (prefetch merged): %s, expert %d",
                                                     tiled.path.c_str(), it.expert));
                 }
+                note_crc_verified(trace_layer, it.expert);
+                ++verified;
             }
-            stats.crc_ns.fetch_add(now_ns() - crc_start, std::memory_order_relaxed);
-            stats.crc_reads.fetch_add((uint64_t) u.count, std::memory_order_relaxed);
+            if (verified) {
+                stats.crc_ns.fetch_add(crc_ns_local, std::memory_order_relaxed);
+                stats.crc_reads.fetch_add(verified, std::memory_order_relaxed);
+            }
+            if (skipped) {
+                stats.crc_skipped.fetch_add(skipped, std::memory_order_relaxed);
+            }
         }
 #if defined(__linux__)
         if (window_mode && env.drop_cached_expert_pages) {
@@ -3037,6 +3079,10 @@ std::vector<lookahead_expert_prefetch::read_result> llama_moe_slot_runtime::impl
                 for (int j = 0; j < u.count; ++j) {
                     finish_item(order[(size_t) (u.first + j)], true);
                 }
+            },
+            [&](const pfmerge::unit & u, const char * reason) {
+                moe_log("prefetch-merge: merged run (count=%d) threw (%s); falling back to per-expert reads",
+                        u.count, reason ? reason : "unknown");
             });
     } catch (...) {
         const auto error = std::current_exception();
@@ -3257,7 +3303,8 @@ void llama_moe_slot_runtime::impl::add_runs(run_stats & dst, const run_stats & s
 
 
 llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::install_pending(layer_state & state, const std::vector<pending_install> & pending,
-                               bool window_mode, bank_pf_state * pf_ready_dst) {
+                               bool window_mode, bank_pf_state * pf_ready_dst,
+                               const std::vector<uint32_t> * expert_priority) {
     install_timing total;
     const int n = (int) pending.size();
     if (n <= 0) {
@@ -3265,7 +3312,7 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
     }
 
     if (!window_mode && pf_shared_routes_active) {
-        return install_pending_shared_pf(state, pending, pf_ready_dst);
+        return install_pending_shared_pf(state, pending, pf_ready_dst, expert_priority);
     }
 
     // Prefill RAM-hit path: when decode windows are physically separate (!phase_reuse),
@@ -3287,9 +3334,10 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
     std::vector<ram_hit> hits;
     std::vector<fam_pair> fams;
     std::atomic<size_t> ram_hit_next{0};
+    std::atomic<size_t> ram_hit_copied{0};
     bool ram_hit_overlapped = false;
     int64_t ram_hit_t0 = 0;
-    size_t ram_hit_bytes_local = 0;
+    size_t ram_hit_per_exp_bytes = 0;
     struct ram_hit_join_guard {
         moe_io_pool & pool;
         bool & active;
@@ -3305,13 +3353,24 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
     if (llama_moe::prefill_dec_ram_hit_eligible(ram_hit_ctx)) {
         hits.reserve((size_t) n);
         ssd_misses.reserve((size_t) n);
-        for (const auto & item : pending) {
-            const int32_t src_slot = llama_moe::resolve_prefill_dec_ram_hit_slot(
-                ram_hit_ctx, item.expert, [&](int32_t slot) { return state.window_slot_backed(slot); });
-            if (src_slot >= 0) {
-                hits.push_back({ src_slot, item.slot });
-            } else {
-                ssd_misses.push_back(item);
+        {
+            std::unique_lock<std::mutex> lk(state.mutex, std::defer_lock);
+            if (pf_ready_dst != nullptr) {
+                lk.lock();
+            }
+            for (const auto & item : pending) {
+                const bool excl_ok = !state.prefill_hybrid_reuse ||
+                    (item.slot == item.expert && item.expert >= 0 && item.expert < 512 &&
+                     state.pf_exclusive_resident[(size_t) item.expert].load(std::memory_order_acquire) != 0);
+                const int32_t src_slot = excl_ok
+                    ? llama_moe::resolve_prefill_dec_ram_hit_slot(
+                          ram_hit_ctx, item.expert, [&](int32_t slot) { return state.window_slot_backed(slot); })
+                    : -1;
+                if (src_slot >= 0) {
+                    hits.push_back({ src_slot, item.slot });
+                } else {
+                    ssd_misses.push_back(item);
+                }
             }
         }
         if (!hits.empty()) {
@@ -3319,7 +3378,15 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
             bool ok = true;
             const size_t il_idx = (size_t) (&state - layers.data());
             const bool paging_layer = chunk_paging && pager && chunk_paging_pl(il_idx) >= 0;
-            for (const auto & dst : state.bindings) {
+            for (size_t bi = 0; bi < state.bindings.size(); ++bi) {
+                if (state.prefill_hybrid_reuse &&
+                    bi < state.binding_pf_bank_exclusive.size() &&
+                    state.binding_pf_bank_exclusive[bi] &&
+                    !(bi < state.binding_dec_disjoint.size() && state.binding_dec_disjoint[bi])) {
+                    // Exclusive prefill-bank family is already resident in-place at dst_slot == expert.
+                    continue;
+                }
+                const auto & dst = state.bindings[bi];
                 auto src = std::find_if(state.dec_bindings.begin(), state.dec_bindings.end(),
                     [&](const binding & b) { return b.entry == dst.entry; });
                 if (src == state.dec_bindings.end() || !dst.entry || !src->tensor || !dst.tensor ||
@@ -3383,15 +3450,20 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
                                  groups,
                                  per });
             }
-            if (ok) {
+            if (ok && (!fams.empty() || state.prefill_hybrid_reuse)) {
                 ram_hit_t0 = now_ns();
                 const size_t nh = hits.size();
-                for (const auto & fp : fams) ram_hit_bytes_local += nh * fp.bytes;
+                for (const auto & fp : fams) ram_hit_per_exp_bytes += fp.bytes;
                 auto work = [&]() {
                     for (;;) {
                         const size_t idx = ram_hit_next.fetch_add(1, std::memory_order_relaxed);
                         if (idx >= nh) break;
                         const auto h = hits[idx];
+                        if (pf_ready_dst && pf_ready_dst->demand_known.load(std::memory_order_acquire) &&
+                            h.dst_slot >= 0 && h.dst_slot < 512 &&
+                            !pf_ready_dst->demand[(size_t) h.dst_slot].load(std::memory_order_relaxed)) {
+                            continue;
+                        }
                         for (const auto & fp : fams) {
                             const uint8_t * src_ptr = fp.groups && fp.per > 0
                                     ? (const uint8_t *) (*fp.groups)[(size_t) (h.src_slot / fp.per)]->data +
@@ -3401,6 +3473,7 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
                                         src_ptr,
                                         fp.bytes);
                         }
+                        ram_hit_copied.fetch_add(1, std::memory_order_relaxed);
                         if (pf_ready_dst && h.dst_slot >= 0 && h.dst_slot < 512) {
                             pf_ready_dst->ready[(size_t) h.dst_slot].store(1, std::memory_order_release);
                             const int c = pf_ready_dst->ready_cnt.fetch_add(1, std::memory_order_release) + 1;
@@ -3429,12 +3502,14 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
                         work();
                     }
                     const int64_t dt = now_ns() - ram_hit_t0;
+                    const size_t copied_hits = ram_hit_copied.load(std::memory_order_relaxed);
+                    const size_t copied_bytes = copied_hits * ram_hit_per_exp_bytes;
                     total.wall_ns += dt;
-                    total.n += (int) nh;
-                    total.bytes += ram_hit_bytes_local;
-                    total.copy_bytes += ram_hit_bytes_local;
-                    prefill_ram_hits.fetch_add((uint64_t) nh, std::memory_order_relaxed);
-                    prefill_ram_bytes.fetch_add((uint64_t) ram_hit_bytes_local, std::memory_order_relaxed);
+                    total.n += (int) copied_hits;
+                    total.bytes += copied_bytes;
+                    total.copy_bytes += copied_bytes;
+                    prefill_ram_hits.fetch_add((uint64_t) copied_hits, std::memory_order_relaxed);
+                    prefill_ram_bytes.fetch_add((uint64_t) copied_bytes, std::memory_order_relaxed);
                 }
                 ssd_list = &ssd_misses;
             }
@@ -3442,6 +3517,7 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
     }
 
     const int n_ssd = (int) ssd_list->size();
+    int n_ssd_actual = 0;
     int64_t ssd_wall_ns = 0;
     for (int offset = 0; offset < n_ssd; offset += kMoeSsdIoChunk) {
         const int n_wave = std::min(kMoeSsdIoChunk, n_ssd - offset);
@@ -3449,6 +3525,7 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
             ssd_list->begin() + offset, ssd_list->begin() + offset + n_wave);
         const install_timing t = install_packed_wave(state, wave, window_mode, pf_ready_dst);
         ssd_wall_ns += t.wall_ns;
+        n_ssd_actual += t.n;
         total.n += t.n;
         total.n_th = std::max(total.n_th, t.n_th);
         total.pack = true;
@@ -3470,8 +3547,8 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
         total.direct_fallback += t.direct_fallback;
         total.units += t.units;
     }
-    if (!window_mode && pf_ready_dst != nullptr && n_ssd >= 8 && ssd_wall_ns > 0) {
-        const int64_t cur_npe = ssd_wall_ns / n_ssd;
+    if (!window_mode && pf_ready_dst != nullptr && n_ssd_actual >= 8 && ssd_wall_ns > 0) {
+        const int64_t cur_npe = ssd_wall_ns / n_ssd_actual;
         const int64_t prev = pf_ema_ns_per_exp.load(std::memory_order_relaxed);
         const int64_t next = (prev <= 0) ? cur_npe : (int64_t) (0.65 * (double) prev + 0.35 * (double) cur_npe);
         pf_ema_ns_per_exp.store(next, std::memory_order_relaxed);
@@ -3480,12 +3557,14 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
         ram_hit_pool.wait();
         ram_hit_overlapped = false;
         const int64_t dt_all = now_ns() - ram_hit_t0;
+        const size_t copied_hits = ram_hit_copied.load(std::memory_order_relaxed);
+        const size_t copied_bytes = copied_hits * ram_hit_per_exp_bytes;
         if (dt_all > total.wall_ns) total.wall_ns = dt_all;
-        total.n += (int) hits.size();
-        total.bytes += ram_hit_bytes_local;
-        total.copy_bytes += ram_hit_bytes_local;
-        prefill_ram_hits.fetch_add((uint64_t) hits.size(), std::memory_order_relaxed);
-        prefill_ram_bytes.fetch_add((uint64_t) ram_hit_bytes_local, std::memory_order_relaxed);
+        total.n += (int) copied_hits;
+        total.bytes += copied_bytes;
+        total.copy_bytes += copied_bytes;
+        prefill_ram_hits.fetch_add((uint64_t) copied_hits, std::memory_order_relaxed);
+        prefill_ram_bytes.fetch_add((uint64_t) copied_bytes, std::memory_order_relaxed);
     }
     return total;
 }
@@ -3520,8 +3599,13 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
     }
     // 门控只在这里算一次：sort_demand 决定是否排序/切 run，merge_demand 决定
     // read_run_directv 是否真的发 preadv。两者都来自纯函数，日志与测试共用同一套语义。
+    // During prefill with LLAMA_MOE_PREFILL_SORT_READS=1 (and no explicit
+    // LLAMA_MOE_MERGE_READS override), coalesce contiguous LBA runs on the static
+    // prefill bank just like the shared-pool prefill installer does.
+    const int eff_merge_reads = (!window_mode && env.prefill_sort_reads && !env.merge_reads_present)
+        ? 2 : merge_reads_mode();
     const llama_moe::merge_gate::decision gate = llama_moe::merge_gate::decide({
-        merge_reads_mode(), merge_prefetch_mode(), io_budget ? 1 : 0, read_mode(),
+        eff_merge_reads, merge_prefetch_mode(), io_budget ? 1 : 0, read_mode(),
         n, any_managed, all_managed});
     record_merge_gate_demand(gate, n, any_managed, all_managed);
     // managed（slot_manager / READY=1）路径也合并：读完后逐个补 finish_managed。
@@ -3567,6 +3651,7 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
     std::vector<uint8_t> merged(n_units, 0);
     std::vector<uint8_t> scattered(n_units, 0);
     std::vector<llama_moe_io_span_timing> unit_io(n_units);
+    std::atomic<int> skipped_experts{0};
     // Snapshot on the submitting thread, before the pool starts. Readers
     // must never load the caller's mutable graph_epoch themselves.
     const moe_handoff_context trace_context = {0, graph_epoch, (int32_t) (&state - layers.data()),
@@ -3578,18 +3663,41 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
         auto request_context = handoff_request(trace_context, head.request);
         request_context.io_id = head.io_id;
         moe_handoff_scope trace_scope(handoff_trace.enabled() ? &handoff_trace : nullptr, request_context);
+        // 本 unit 是否含 managed（READY=1 / slot_manager）request。合并失败时
+        // managed 保持 fail-all（ownership 语义）；非 managed 才逐专家重读。
+        bool unit_managed = false;
+        for (int j = 0; j < count; ++j) {
+            unit_managed = unit_managed || (bool) pending[(size_t) (first + j)].request;
+        }
+
+        // Demand-aware early skip for background prefill prefetch: once the layer's
+        // router finishes and publishes `demand[]`, skip queued false-positive
+        // speculative experts immediately instead of wasting UFS I/O on them.
+        bool partial_demand_skip = false;
+        if (!window_mode && pf_ready_dst && !unit_managed &&
+            pf_ready_dst->demand_known.load(std::memory_order_acquire)) {
+            int n_needed = 0;
+            for (int j = 0; j < count; ++j) {
+                const int32_t s = pending[(size_t) (first + j)].slot;
+                if (s < 0 || s >= 512 || pf_ready_dst->demand[(size_t) s].load(std::memory_order_relaxed)) {
+                    ++n_needed;
+                }
+            }
+            if (n_needed == 0) {
+                skipped_experts.fetch_add(count, std::memory_order_relaxed);
+                return;
+            }
+            if (count > 1 && n_needed < count) {
+                partial_demand_skip = true;
+            }
+        }
+
         for (int j = 0; j < count; ++j) {
             const auto & item = pending[(size_t) (first + j)];
             auto c = handoff_request(trace_context, item.request);
             c.io_id = item.io_id;
             handoff_trace.emit("IO_OWNER", c, item.expert, item.slot,
                 (int32_t) llama_moe::slot_manager::origin::demand);
-        }
-        // 本 unit 是否含 managed（READY=1 / slot_manager）request。合并失败时
-        // managed 保持 fail-all（ownership 语义）；非 managed 才逐专家重读。
-        bool unit_managed = false;
-        for (int j = 0; j < count; ++j) {
-            unit_managed = unit_managed || (bool) pending[(size_t) (first + j)].request;
         }
 
         // 逐专家读 + 发布。read_demand_unit() 在合并失败时会对本 unit 的每个
@@ -3608,6 +3716,10 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
                 if (!finish_managed(state, item.request, c, true)) {
                     throw std::runtime_error("demand expert request lost its slot ownership");
                 }
+            }
+            if (!window_mode && state.prefill_hybrid_reuse &&
+                item.slot == item.expert && item.expert >= 0 && item.expert < 512) {
+                state.pf_exclusive_resident[(size_t) item.expert].store(1, std::memory_order_release);
             }
             handoff_trace.emit("DEMAND_READY", c, item.expert, item.slot);
             if (pf_ready_dst && item.slot >= 0 && item.slot < 512) {
@@ -3635,6 +3747,10 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
                         throw std::runtime_error("demand expert request lost its slot ownership");
                     }
                 }
+                if (!window_mode && state.prefill_hybrid_reuse &&
+                    item.slot == item.expert && item.expert >= 0 && item.expert < 512) {
+                    state.pf_exclusive_resident[(size_t) item.expert].store(1, std::memory_order_release);
+                }
                 handoff_trace.emit("DEMAND_READY", c, item.expert, item.slot);
                 if (pf_ready_dst && item.slot >= 0 && item.slot < 512) {
                     pf_ready_dst->ready[(size_t) item.slot].store(1, std::memory_order_release);
@@ -3648,35 +3764,46 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
         };
 
         try {
-            (void) llama_moe::merge_read_hardening::read_demand_unit(
-                count, unit_managed,
-                [&]() -> bool {
-                    if (count <= 1) {
-                        return false;
+            if (partial_demand_skip) {
+                for (int j = 0; j < count; ++j) {
+                    const int32_t s = pending[(size_t) (first + j)].slot;
+                    if (s < 0 || s >= 512 || pf_ready_dst->demand[(size_t) s].load(std::memory_order_relaxed)) {
+                        read_one(j);
+                    } else {
+                        skipped_experts.fetch_add(1, std::memory_order_relaxed);
                     }
-                    run_io_outcome out;
-                    if (!read_run_directv(state, pending.data() + first, count, window_mode,
-                                          gate.merge_demand, out)) {
-                        return false;
-                    }
-                    dts[u] = out.ns;
-                    unit_io[u].add(out.io);
-                    merged[u] = 1;
-                    scattered[u] = out.scatter ? 1 : 0;
-                    return true;
-                },
-                read_one,
-                on_merged,
-                [&](const char * reason) {
-                    // 非 managed：整 run 回退、逐专家重读（与 prefetch 的
-                    // pfmerge::execute_plan 同语义）。每个专家只在 read_one 里读一次。
-                    n_merge_fallback_runs.fetch_add(1, std::memory_order_relaxed);
-                    moe_log("merge-demand-fallback: unmanaged run read failed (%s); "
-                            "re-reading %d experts one by one", reason, count);
-                },
-                [&](const char *) {
-                    // 原因由下面的 catch 统一打印（此时 unit 范围已知）。
-                });
+                }
+            } else {
+                (void) llama_moe::merge_read_hardening::read_demand_unit(
+                    count, unit_managed,
+                    [&]() -> bool {
+                        if (count <= 1) {
+                            return false;
+                        }
+                        run_io_outcome out;
+                        if (!read_run_directv(state, pending.data() + first, count, window_mode,
+                                              gate.merge_demand, out)) {
+                            return false;
+                        }
+                        dts[u] = out.ns;
+                        unit_io[u].add(out.io);
+                        merged[u] = 1;
+                        scattered[u] = out.scatter ? 1 : 0;
+                        return true;
+                    },
+                    read_one,
+                    on_merged,
+                    [&](const char * reason) {
+                        // 非 managed：整 run 回退、逐专家重读（与 prefetch 的
+                        // pfmerge::execute_plan 同语义）。每个专家只在 read_one 里读一次。
+                        n_merge_fallback_runs.fetch_add(1, std::memory_order_relaxed);
+                        moe_log("merge-demand-fallback: unmanaged run read failed (%s); "
+                                "re-reading %d experts one by one", reason, count);
+                    },
+                    [&](const char *) {
+                        // 原因由下面的 catch 统一打印（此时 unit 范围已知）。
+                    });
+            }
         } catch (...) {
             errs[u] = std::current_exception();
             if (unit_managed) {
@@ -3703,12 +3830,470 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
         }
     };
 
+    const bool demand_pauses_prefetch =
+        window_mode && adaptive_lookahead.demand_gate().inflight() > 0;
+    const bool bg_prefetch_active = llama_moe_bg_prefetch_active(
+        window_mode, lookahead.enabled, demand_pauses_prefetch, env.prefill_prefetch);
+
     t.n_th = std::max(1, std::min(env.io_threads, (int) n_units));
     const int64_t wall0 = now_ns();
     handoff_trace.emit("DEMAND_WAVE_SUBMIT", trace_context, -1, -1, n, t.bytes);
-    if (t.n_th == 1) {
+
+    bool chunk_steal_done = false;
+#ifndef _WIN32
+    const bool chunk_steal_policy =
+        env.io_chunk_steal > 0 &&
+        window_mode &&
+        !merge_active &&
+        env.io_threads >= 2 &&
+        io_pool.pool_enabled() &&
+        moe_o_direct() &&
+        read_mode() == 0 &&
+        read_delay_us() == 0 &&
+        !(direct_buft && direct_small) &&
+        (!io_budget || n_units == 1) &&
+        (env.io_chunk_steal >= 2 || !bg_prefetch_active);
+
+    if (chunk_steal_policy) {
+        const auto layout = select_io_layout(state, window_mode);
+        const std::vector<binding> & bindings = *layout.bindings;
+        const std::vector<size_t>  & order    = *layout.order;
+        const tiled_span           & tiled    = *layout.tiled;
+        const int32_t state_idx = (int32_t) (&state - layers.data());
+        const int n_fam = (int) order.size();
+        const int zc_state = env.io_zerocopy_direct
+            ? g_o_direct_target_state.load(std::memory_order_relaxed) : 2;
+        const int target_splits =
+            (tiled.stride > 0 && n_fam > 0 && n_fam <= 8 &&
+             !k8_view_live((size_t) state_idx) && zc_state != 1)
+                ? llama_moe_compute_chunk_steal_splits(env.io_threads, n_units, tiled.stride)
+                : 1;
+
+        bool layout_ok = (target_splits >= 2);
+        if (layout_ok) {
+            size_t packed_stride = 0;
+            for (int f = 0; f < n_fam; ++f) {
+                const binding & b = bindings[order[(size_t) f]];
+                if (!b.tiled_bytes) {
+                    layout_ok = false;
+                    break;
+                }
+                packed_stride += b.tiled_bytes;
+            }
+            if (packed_stride != tiled.stride) {
+                layout_ok = false;
+            }
+        }
+        const bool shared = window_mode && state.shared_binding_base != 0;
+        if (layout_ok && shared) {
+            if (state.k8_group_width <= 0 ||
+                (size_t) state_idx >= window_arenas.size() || !window_arenas[(size_t) state_idx] ||
+                state.shared_pack_order.size() < (size_t) n_fam) {
+                layout_ok = false;
+            }
+        }
+
+        struct steal_unit_ctx {
+            size_t       wave_unit   = 0;
+            int32_t      expert      = -1;
+            int32_t      expert_pos  = -1;
+            int32_t      slot        = -1;
+            size_t       file_offset = 0;
+            struct iovec iov[8]      = {};
+            bool         has_permit  = false;
+            int64_t      done_ns     = 0;
+        };
+
+        std::vector<steal_unit_ctx> planned;
+        if (layout_ok) {
+            // Order experts by ascending file position for flash spatial locality.
+            std::vector<size_t> steal_order(n_units);
+            std::iota(steal_order.begin(), steal_order.end(), (size_t) 0);
+            if (n_units > 1) {
+                std::stable_sort(steal_order.begin(), steal_order.end(),
+                    [&](size_t a, size_t b) {
+                        const int32_t ea = pending[(size_t) unit_first[a]].expert;
+                        const int32_t eb = pending[(size_t) unit_first[b]].expert;
+                        const int32_t pa = (ea >= 0 && (size_t) ea < state.expert_to_pos.size())
+                            ? state.expert_to_pos[(size_t) ea] : -1;
+                        const int32_t pb = (eb >= 0 && (size_t) eb < state.expert_to_pos.size())
+                            ? state.expert_to_pos[(size_t) eb] : -1;
+                        return pa < pb;
+                    });
+            }
+
+            planned.reserve(n_units);
+            for (size_t idx = 0; idx < n_units && layout_ok; ++idx) {
+                const size_t u = steal_order[idx];
+                if (unit_count[u] != 1) {
+                    layout_ok = false;
+                    break;
+                }
+                const auto & item = pending[(size_t) unit_first[u]];
+                if (item.expert < 0 || (size_t) item.expert >= state.expert_to_pos.size() || item.slot < 0) {
+                    layout_ok = false;
+                    break;
+                }
+                const int32_t expert_pos = state.expert_to_pos[(size_t) item.expert];
+                if (expert_pos < 0 ||
+                    (tiled.index && verify_crc_enabled() &&
+                     (size_t) expert_pos >= tiled.index->checksums.size())) {
+                    layout_ok = false;
+                    break;
+                }
+                const size_t packed_offset = (size_t) expert_pos * tiled.stride;
+                if ((packed_offset & 4095u) != 0) {
+                    layout_ok = false;
+                    break;
+                }
+
+                steal_unit_ctx ctx;
+                ctx.wave_unit   = u;
+                ctx.expert      = item.expert;
+                ctx.expert_pos  = expert_pos;
+                ctx.slot        = item.slot;
+                ctx.file_offset = packed_offset;
+
+                for (int f = 0; f < n_fam; ++f) {
+                    const binding & b = bindings[order[(size_t) f]];
+                    ggml_tensor * target = b.tensor;
+                    int32_t local_slot = item.slot;
+                    int fam0 = (order[(size_t) f] < state.dec_bind_fams.size())
+                        ? state.dec_bind_fams[order[(size_t) f]] : (int) order[(size_t) f];
+                    int k8_g = 0, k8_per = 0;
+                    bool is_k8_peer = false;
+                    if (shared) {
+                        const size_t entry_idx = state.shared_pack_order[(size_t) f];
+                        const auto & k8_entries = window_arenas[(size_t) state_idx]->k8_entries;
+                        const int32_t group = item.slot / state.k8_group_width;
+                        if (entry_idx >= k8_entries.size() ||
+                            group < 0 || (size_t) group >= k8_entries[entry_idx].peers.size()) {
+                            layout_ok = false;
+                            break;
+                        }
+                        target = k8_entries[entry_idx].peers[(size_t) group];
+                        local_slot = item.slot % state.k8_group_width;
+                    } else {
+                        auto * vp = (fam0 >= 0 && fam0 < 4) ? k8_peers_live((size_t) state_idx, fam0) : nullptr;
+                        if (vp && vp->size() == (size_t) this->k8_backings && (*vp)[0] && (*vp)[0]->ne[2] > 0) {
+                            k8_per = (int) (*vp)[0]->ne[2];
+                            k8_g   = item.slot / k8_per;
+                            if (k8_g < 0 || k8_g >= this->k8_backings ||
+                                !(*vp)[(size_t) k8_g] || !(*vp)[(size_t) k8_g]->buffer) {
+                                layout_ok = false;
+                                break;
+                            }
+                            target     = (*vp)[(size_t) k8_g];
+                            local_slot = item.slot % k8_per;
+                            is_k8_peer = true;
+                        } else {
+                            auto kit = k8_base.find(target);
+                            if (kit != k8_base.end()) {
+                                target = kit->second;
+                            }
+                        }
+                    }
+                    if (!target || !target->data || local_slot < 0 || local_slot >= target->ne[2]) {
+                        layout_ok = false;
+                        break;
+                    }
+                    uint8_t * ptr = (uint8_t *) target->data + (size_t) local_slot * b.tiled_bytes;
+                    if (is_k8_peer && target->buffer && ggml_backend_buffer_is_host_addressable(target->buffer)) {
+                        const uintptr_t buf_base = (uintptr_t) ggml_backend_buffer_get_base(target->buffer);
+                        const size_t sz = ggml_backend_buffer_get_size(target->buffer);
+                        const uintptr_t a = (uintptr_t) ptr;
+                        if (a < buf_base || a + b.tiled_bytes > buf_base + sz) {
+                            layout_ok = false;
+                            break;
+                        }
+                    }
+                    ctx.iov[f] = { ptr, b.tiled_bytes };
+#if defined(__linux__)
+                    if (is_k8_peer && !shared && !state.dec_bind_fams.empty() && k8_backtrace_enabled()) {
+                        k8_io_note((int) state_idx, item.expert, item.slot, item.slot,
+                                   fam0, k8_g, local_slot, k8_per, ptr, b.tiled_bytes, target);
+                    }
+#endif
+                }
+                if (layout_ok) {
+                    planned.push_back(ctx);
+                }
+            }
+            // If zero-copy O_DIRECT has not yet been probed on this process and the
+            // first unit is 4 KiB-aligned, let one wave run through readv_span_direct
+            // so g_o_direct_target_state latches (1=RAM zerocopy, 2=ION bounce).
+            if (layout_ok && zc_state == 0 && !planned.empty() &&
+                llama_moe_iov_direct_aligned(planned[0].iov, n_fam, 4096u)) {
+                layout_ok = false;
+            }
+        }
+
+        if (layout_ok && !planned.empty()) {
+            std::vector<uint8_t> managed_done(n_units, 0);
+            std::vector<steal_unit_ctx> active;
+            active.reserve(planned.size());
+            std::vector<llama_moe_chunk_unit_desc> active_descs;
+            active_descs.reserve(planned.size());
+            llama_moe::io_admission::permit single_permit;
+
+            try {
+                const int packed_fd = tiled_fd_for(*this, layout);
+                for (auto & ctx : planned) {
+                    const size_t u = ctx.wave_unit;
+                    const auto & item = pending[(size_t) unit_first[u]];
+                    auto c = handoff_request(trace_context, item.request);
+                    c.io_id = item.io_id;
+                    handoff_trace.emit("IO_OWNER", c, item.expert, item.slot,
+                        (int32_t) llama_moe::slot_manager::origin::demand);
+                    if (item.request) {
+                        ++manager_reads;
+                        ++manager_demand_reads;
+                        if (item.retry) ++manager_retry_reads;
+                        if (io_budget && n_units == 1) {
+                            const io_trace_payload payload{c, item.slot, 0};
+                            single_permit = io_budget->acquire(
+                                {state_idx, item.request.expert, item.request.binding, item.request.generation},
+                                llama_moe::io_admission::origin::demand, &payload);
+                            ctx.has_permit = true;
+                        }
+                    }
+
+                    const int64_t check_start = now_ns();
+                    const bool cached = global_slots &&
+                        packed_slot_copy(state_idx, item.expert, item.slot, ctx.iov, (size_t) n_fam, false);
+                    if (cached) {
+                        const int64_t elapsed = now_ns() - check_start;
+                        stats.pread_ns.fetch_add(elapsed, std::memory_order_relaxed);
+                        dts[u] = elapsed;
+                        unit_io[u].unit_total_ns = elapsed;
+                        if (ctx.has_permit) {
+                            single_permit.reset();
+                            ctx.has_permit = false;
+                        }
+                        if (item.request) {
+                            std::lock_guard<std::mutex> lock(state.mutex);
+                            if (!finish_managed(state, item.request, c, true)) {
+                                throw std::runtime_error("demand expert request lost its slot ownership");
+                            }
+                            managed_done[u] = 1;
+                        }
+                        handoff_trace.emit("DEMAND_READY", c, item.expert, item.slot);
+                        if (pf_ready_dst && item.slot >= 0 && item.slot < 512) {
+                            pf_ready_dst->ready[(size_t) item.slot].store(1, std::memory_order_release);
+                            const int rc = pf_ready_dst->ready_cnt.fetch_add(1, std::memory_order_release) + 1;
+                            if ((rc & 15) == 0) {
+                                std::lock_guard<std::mutex> lk(prefill_pf_mtx);
+                                prefill_pf_cv.notify_all();
+                            }
+                        }
+                        continue;
+                    }
+
+                    io_bytes_all.fetch_add(tiled.stride, std::memory_order_relaxed);
+                    io_calls_all.fetch_add(1, std::memory_order_relaxed);
+                    active.push_back(ctx);
+                }
+
+                if (active.empty()) {
+                    chunk_steal_done = true;
+                } else {
+                    for (const auto & act : active) {
+                        active_descs.push_back({
+                            packed_fd, act.file_offset, tiled.stride, act.iov, n_fam
+                        });
+                    }
+                    std::vector<llama_moe_chunk_task> chunk_tasks;
+                    std::vector<int> unit_chunks;
+                    const size_t total_chunks = llama_moe_build_chunk_tasks(
+                        active_descs.data(), active_descs.size(), target_splits, chunk_tasks, unit_chunks);
+
+                    if (total_chunks > 0) {
+                        std::vector<llama_moe_io_span_timing> chunk_io;
+                        std::vector<std::exception_ptr> active_errs;
+
+                        auto launch_workers = [&](int n_workers, const auto & worker_fn) -> bool {
+                            const bool ran = io_pool.run(n_workers, [&]() {
+                                try {
+                                    worker_fn();
+                                } catch (...) {
+                                }
+                            });
+                            if (ran) {
+                                return true;
+                            }
+                            std::vector<std::thread> threads;
+                            threads.reserve((size_t) n_workers);
+                            try {
+                                for (int th = 0; th < n_workers; ++th) {
+                                    threads.emplace_back([&]() {
+                                        try {
+                                            worker_fn();
+                                        } catch (...) {
+                                        }
+                                    });
+                                }
+                            } catch (...) {
+                                for (auto & th : threads) th.join();
+                                worker_fn();
+                                return true;
+                            }
+                            for (auto & th : threads) th.join();
+                            return true;
+                        };
+
+                        auto on_pread_err = [&](size_t at, ssize_t result, int err) {
+                            throw std::runtime_error(format(
+                                "failed to read MoE experts (O_DIRECT) at offset %zu: %s",
+                                at, result < 0 ? std::strerror(err) : "short read"));
+                        };
+
+                        auto on_unit_complete = [&](size_t a) {
+                            auto & act = active[a];
+                            const size_t u = act.wave_unit;
+                            const auto & item = pending[(size_t) unit_first[u]];
+                            auto c = handoff_request(trace_context, item.request);
+                            c.io_id = item.io_id;
+
+                            if (tiled.index && verify_crc_enabled()) {
+                                if (need_crc_verify(state_idx, act.expert)) {
+                                    const int64_t crc_start = now_ns();
+                                    uint32_t checksum = 0;
+                                    for (int f = 0; f < n_fam; ++f) {
+                                        checksum = llama_moe_expert_crc32(
+                                            checksum, act.iov[f].iov_base, act.iov[f].iov_len);
+                                    }
+                                    stats.crc_ns.fetch_add(now_ns() - crc_start, std::memory_order_relaxed);
+                                    stats.crc_reads.fetch_add(1, std::memory_order_relaxed);
+                                    if (checksum != tiled.index->checksums.at((size_t) act.expert_pos)) {
+                                        throw std::runtime_error(format(
+                                            "MoE expert CRC mismatch: %s, expert %d",
+                                            tiled.path.c_str(), act.expert));
+                                    }
+                                    note_crc_verified(state_idx, act.expert);
+                                } else {
+                                    stats.crc_skipped.fetch_add(1, std::memory_order_relaxed);
+                                }
+                            }
+                            if (verify_slot_enabled() &&
+                                !verify_slot_bytes(tiled.path, act.file_offset, act.iov, n_fam)) {
+                                throw std::runtime_error("offline tiled expert slot verification failed");
+                            }
+#if defined(__linux__)
+                            if (packed_fd >= 0 && window_mode && env.drop_cached_expert_pages) {
+                                const int advice_error = posix_fadvise(
+                                    packed_fd, act.file_offset, tiled.stride, POSIX_FADV_DONTNEED);
+                                if (advice_error) {
+                                    moe_log("expert page-cache advice failed: %s", std::strerror(advice_error));
+                                }
+                            }
+#endif
+                            if (global_slots) {
+                                packed_slot_copy(state_idx, act.expert, act.slot, act.iov, (size_t) n_fam, true);
+                            }
+                            stats.n_bytes.fetch_add(tiled.stride, std::memory_order_relaxed);
+                            stats.n_miss.fetch_add(1, std::memory_order_relaxed);
+                            if (act.has_permit) {
+                                single_permit.reset();
+                                act.has_permit = false;
+                            }
+                            if (item.request) {
+                                std::lock_guard<std::mutex> lock(state.mutex);
+                                if (!finish_managed(state, item.request, c, true)) {
+                                    throw std::runtime_error("demand expert request lost its slot ownership");
+                                }
+                                managed_done[u] = 1;
+                            }
+                            handoff_trace.emit("DEMAND_READY", c, act.expert, act.slot);
+                            if (pf_ready_dst && act.slot >= 0 && act.slot < 512) {
+                                pf_ready_dst->ready[(size_t) act.slot].store(1, std::memory_order_release);
+                                const int rc = pf_ready_dst->ready_cnt.fetch_add(1, std::memory_order_release) + 1;
+                                if ((rc & 15) == 0) {
+                                    std::lock_guard<std::mutex> lk(prefill_pf_mtx);
+                                    prefill_pf_cv.notify_all();
+                                }
+                            }
+                            act.done_ns = now_ns();
+                        };
+
+                        auto on_unit_error = [&](size_t a, std::exception_ptr eptr) {
+                            auto & act = active[a];
+                            const size_t u = act.wave_unit;
+                            const auto & item = pending[(size_t) unit_first[u]];
+                            if (act.has_permit) {
+                                single_permit.reset();
+                                act.has_permit = false;
+                            }
+                            if (item.request && !managed_done[u]) {
+                                std::lock_guard<std::mutex> lock(state.mutex);
+                                finish_managed(state, item.request,
+                                    handoff_request(trace_context, item.request), false, eptr);
+                                managed_done[u] = 1;
+                            }
+                        };
+
+                        const bool ran_steal = llama_moe_run_chunk_steal(
+                            active_descs.data(), active_descs.size(),
+                            chunk_tasks, unit_chunks, env.io_threads,
+                            launch_workers, on_pread_err, on_unit_complete, on_unit_error,
+                            chunk_io, active_errs);
+
+                        if (ran_steal) {
+                            for (size_t c = 0; c < total_chunks; ++c) {
+                                const size_t u = active[chunk_tasks[c].unit_idx].wave_unit;
+                                unit_io[u].pread_ns    += chunk_io[c].pread_ns;
+                                unit_io[u].copy_ns     += chunk_io[c].copy_ns;
+                                unit_io[u].pread_calls += chunk_io[c].pread_calls;
+                                unit_io[u].pread_bytes += chunk_io[c].pread_bytes;
+                                unit_io[u].copy_bytes  += chunk_io[c].copy_bytes;
+                            }
+                            for (size_t a = 0; a < active.size(); ++a) {
+                                const size_t u = active[a].wave_unit;
+                                if (active_errs[a]) {
+                                    errs[u] = active_errs[a];
+                                } else {
+                                    unit_io[u].direct_ok = 1;
+                                    const int64_t thread_read_ns = unit_io[u].pread_ns + unit_io[u].copy_ns;
+                                    unit_io[u].unit_total_ns = std::max<int64_t>(0, active[a].done_ns - wall0);
+                                    dts[u] = thread_read_ns;
+                                    stats.pread_ns.fetch_add(thread_read_ns, std::memory_order_relaxed);
+                                    if (env.q4_io_timing) {
+                                        io_direct.pread_calls.fetch_add(unit_io[u].pread_calls, std::memory_order_relaxed);
+                                        io_direct.pread_bytes.fetch_add(unit_io[u].pread_bytes, std::memory_order_relaxed);
+                                        io_direct.copy_bytes.fetch_add(unit_io[u].copy_bytes, std::memory_order_relaxed);
+                                        io_direct.direct_ok.fetch_add(1, std::memory_order_relaxed);
+                                        io_direct.pread_ns.fetch_add(unit_io[u].pread_ns, std::memory_order_relaxed);
+                                        io_direct.copy_ns.fetch_add(unit_io[u].copy_ns, std::memory_order_relaxed);
+                                    }
+                                }
+                            }
+                            t.n_th = std::max(1, std::min(env.io_threads, (int) total_chunks));
+                            chunk_steal_done = true;
+                        }
+                    }
+                }
+            } catch (...) {
+                const std::exception_ptr eptr = std::current_exception();
+                single_permit.reset();
+                for (size_t u = 0; u < n_units; ++u) {
+                    const auto & item = pending[(size_t) unit_first[u]];
+                    if (item.request && !managed_done[u]) {
+                        std::lock_guard<std::mutex> lock(state.mutex);
+                        finish_managed(state, item.request,
+                            handoff_request(trace_context, item.request), false, eptr);
+                        managed_done[u] = 1;
+                    }
+                }
+                errs[0] = eptr;
+                chunk_steal_done = true;
+            }
+        }
+    }
+#endif // !defined(_WIN32)
+
+    if (chunk_steal_done) {
+        // Handled by flat 256-512 KiB sub-expert chunk work-stealing above.
+    } else if (t.n_th == 1) {
         scoped_wave_units wave_hint((int) n_units);
-        const bool bg_prefetch_active = window_mode ? lookahead.enabled : env.prefill_prefetch;
         const bool allow_split = env.io_threads >= 2 &&
             (env.io_subexpert_split >= 2 || (env.io_subexpert_split == 1 && !bg_prefetch_active));
         scoped_pool_split pool_split(allow_split);
@@ -3767,6 +4352,11 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
                 n_merge_zerocopy.fetch_add(1, std::memory_order_relaxed);
             }
         }
+    }
+    const int n_skipped = skipped_experts.load(std::memory_order_relaxed);
+    if (n_skipped > 0) {
+        t.n = std::max(0, t.n - n_skipped);
+        t.bytes = (size_t) t.n * state.pack_bytes;
     }
 
     // 每层一行，字段固定且带 schema/apk_sha。只统计本层 demand 读；

@@ -1,17 +1,30 @@
 package com.mobiinfer.demo
 
+import android.app.ActivityManager
+import android.content.ActivityNotFoundException
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
+import android.content.Intent
+import android.content.res.ColorStateList
+import android.graphics.Color
+import android.graphics.Typeface
 import android.os.Build
 import android.os.Bundle
+import android.os.PersistableBundle
 import android.util.Log
 import android.view.View
+import android.view.WindowManager
 import android.widget.EditText
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.Toolbar
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import androidx.core.content.pm.PackageInfoCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -22,6 +35,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import androidx.recyclerview.widget.SimpleItemAnimator
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.button.MaterialButtonToggleGroup
 import com.google.android.material.color.MaterialColors
@@ -29,11 +43,18 @@ import com.google.android.material.textfield.TextInputEditText
 import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.slider.Slider
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
@@ -60,9 +81,24 @@ class ModelManagerActivity : AppCompatActivity() {
 
     private var lastRunningModelId: String? = null
     private var pendingDownloadModelId: String? = null
+    private var downloadPreflightInProgress = false
+    private var diagnosticsExportInProgress = false
     private var refreshStatesJob: Job? = null
     private var localApiPort = 0
+    private var localApiBindHost = LlamaEngine.LOCAL_API_BIND_LOOPBACK
+    private var localApiLanEndpoints: List<LocalNetworkAddress.LanEndpoint> = emptyList()
     private var localApiBusy = false
+    private var updatingLocalApiLanSwitch = false
+    private var updatingLocalApiThinkingSwitch = false
+    private val residualAdapterJobs = HashMap<String, Job>()
+    private val residualAdapterStates = HashMap<String, ResidualAdapterFamilyUi>()
+    private var benchmarkJob: Job? = null
+    private var benchmarkDialog: AlertDialog? = null
+    private var logViewerDialog: AlertDialog? = null
+    private var orphanedStorageDialog: AlertDialog? = null
+    private var localApiConfigDialog: AlertDialog? = null
+    private var latestOrphanedDirs: List<ModelStorage.OrphanedModelDir> = emptyList()
+    private var orphanedCleanupInProgress = false
 
     // Which family the page is showing. Persisted so a return visit lands on
     // the same tab the user left.
@@ -83,6 +119,12 @@ class ModelManagerActivity : AppCompatActivity() {
         pendingDownloadModelId = savedInstanceState?.getString(KEY_PENDING_DOWNLOAD_MODEL_ID)
         setContentView(R.layout.activity_model_manager)
         WindowCompat.setDecorFitsSystemWindows(window, false)
+        @Suppress("DEPRECATION")
+        run {
+            val canvasColor = getColor(R.color.settings_canvas)
+            window.statusBarColor = canvasColor
+            window.navigationBarColor = canvasColor
+        }
         val rootContent = findViewById<View>(android.R.id.content)
         ViewCompat.setOnApplyWindowInsetsListener(rootContent) { view, insets ->
             val systemBars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
@@ -128,20 +170,27 @@ class ModelManagerActivity : AppCompatActivity() {
 
         setupLocalApiSettings()
         setupModelList()
+        setupOrphanedModelStorage()
         setupImageScale()
         setupMemoryBudget()
         setupElasticResize()
         setupDmaPacing()
         setupContextSize()
+        setupSamplingTemperature()
+        setupKvSnapshots()
         setupImageParameters()
+        setupAdvancedAccordion()
+        setupRuntimeLogs()
         setupDebugLogs()
 
         val probed = LlamaEngine.isBackendProbed()
         val npuSupported = probed && LlamaEngine.getActiveBackend().isHexagonNpu
         imageMode = npuSupported && readStoredMode()
         restoredStoredImageMode = probed
+        findViewById<View>(R.id.container_config_mode).visibility = if (npuSupported) View.VISIBLE else View.GONE
         toggle.visibility = if (npuSupported) View.VISIBLE else View.GONE
         toggle.check(if (imageMode) R.id.btn_mode_image else R.id.btn_mode_llm)
+        updateModeToggleStyles(imageMode)
         applyMode(persist = false)
         refreshImageToolSwitch()
         observeDownloads()
@@ -152,23 +201,59 @@ class ModelManagerActivity : AppCompatActivity() {
         val panel = findViewById<View>(R.id.settings_local_api_panel)
         val details = findViewById<View>(R.id.local_api_connect_details)
         val portField = findViewById<EditText>(R.id.local_api_port)
+        val lanSwitch = findViewById<MaterialSwitch>(R.id.local_api_lan_switch)
+        val thinkingSwitch = findViewById<MaterialSwitch>(R.id.local_api_thinking_switch)
         portField.setText(LlamaEngine.getLocalApiPort(this).toString())
+        updatingLocalApiLanSwitch = true
+        lanSwitch.isChecked = LlamaEngine.isLocalApiLanEnabled(this)
+        updatingLocalApiLanSwitch = false
+        lanSwitch.setOnCheckedChangeListener { _, enabled ->
+            if (!updatingLocalApiLanSwitch) {
+                onLocalApiLanToggled(enabled)
+            }
+        }
+        updatingLocalApiThinkingSwitch = true
+        thinkingSwitch.isChecked = LlamaEngine.getEnableThinking(this)
+        updatingLocalApiThinkingSwitch = false
+        thinkingSwitch.setOnCheckedChangeListener { _, enabled ->
+            if (!updatingLocalApiThinkingSwitch) {
+                engine.setEnableThinking(enabled)
+                RuntimeLogBuffer.log("local-api", "Thinking mode set to $enabled")
+            }
+        }
 
         findViewById<View>(R.id.settings_local_api).setOnClickListener {
             panel.isVisible = !panel.isVisible
             findViewById<View>(R.id.settings_local_api_arrow).rotation = if (panel.isVisible) 180f else 0f
-            if (panel.isVisible) refreshLocalApi()
+            if (panel.isVisible) {
+                refreshLocalApi()
+            } else {
+                refreshKvSnapshotStats()
+            }
         }
         findViewById<View>(R.id.local_api_connect_computer).setOnClickListener {
             details.isVisible = !details.isVisible
         }
         findViewById<View>(R.id.local_api_copy_address).setOnClickListener {
-            val address = findViewById<TextView>(R.id.local_api_address).text
-            getSystemService(ClipboardManager::class.java)
-                ?.setPrimaryClip(ClipData.newPlainText("Base URL", address))
-            Toast.makeText(this, R.string.local_api_address_copied, Toast.LENGTH_SHORT).show()
+            val address = primaryLocalApiAddress(
+                localApiPort,
+                localApiBindHost,
+                localApiLanEndpoints.firstOrNull()?.host,
+            )
+            if (address.isNotEmpty()) {
+                val copied = copyLocalApiTextToClipboard(label = "Base URL", content = address, sensitive = false)
+                Toast.makeText(
+                    this,
+                    if (copied) R.string.local_api_address_copied else R.string.local_api_config_copy_failed,
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+        findViewById<View>(R.id.local_api_copy_config).setOnClickListener {
+            showLocalApiConfigCopyDialog()
         }
         findViewById<View>(R.id.local_api_action).setOnClickListener { toggleLocalApi() }
+        findViewById<View>(R.id.local_api_view_logs).setOnClickListener { showRuntimeLogViewerDialog() }
 
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -177,10 +262,155 @@ class ModelManagerActivity : AppCompatActivity() {
         }
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                engine.localApiPortFlow.collect { port ->
-                    if (!localApiBusy) renderLocalApi(port)
+                combine(engine.localApiPortFlow, engine.localApiBindHostFlow) { port, host ->
+                    port to host
+                }.collect { (port, host) ->
+                    if (!localApiBusy) {
+                        val lanEndpoints = discoverLanEndpointsIfNeeded(port, host)
+                        if (!localApiBusy) renderLocalApi(port, bindHost = host, lanEndpoints = lanEndpoints)
+                    }
                 }
             }
+        }
+    }
+
+    private suspend fun discoverLanEndpointsIfNeeded(
+        port: Int,
+        bindHost: String,
+    ): List<LocalNetworkAddress.LanEndpoint> =
+        if (port > 0 && bindHost == LlamaEngine.LOCAL_API_BIND_LAN) {
+            withContext(Dispatchers.IO) { LocalNetworkAddress.findAllLanEndpoints(port) }
+        } else {
+            emptyList()
+        }
+
+    private fun primaryLocalApiAddress(port: Int, bindHost: String, lanIp: String?): String {
+        if (port <= 0) return ""
+        return if (bindHost == LlamaEngine.LOCAL_API_BIND_LAN && !lanIp.isNullOrBlank()) {
+            LocalNetworkAddress.formatLanEndpoint(lanIp, port)
+        } else {
+            LocalNetworkAddress.formatLoopbackEndpoint(port)
+        }
+    }
+
+    private fun showLocalApiConfigCopyDialog() {
+        if (isDestroyed || isFinishing || localApiPort <= 0) return
+        val baseUrl = primaryLocalApiAddress(
+            localApiPort,
+            localApiBindHost,
+            localApiLanEndpoints.firstOrNull()?.host,
+        )
+        if (baseUrl.isEmpty()) return
+
+        val presets = listOf(
+            LocalApiSnippetBuilder.ClientPreset.OPENCODE to getString(R.string.local_api_preset_opencode),
+            LocalApiSnippetBuilder.ClientPreset.OPENAI_COMPATIBLE to getString(R.string.local_api_preset_openai_compat),
+            LocalApiSnippetBuilder.ClientPreset.CURL to getString(R.string.local_api_preset_curl),
+        )
+
+        localApiConfigDialog?.dismiss()
+        val pickerDialog = AlertDialog.Builder(this)
+            .setTitle(R.string.local_api_copy_config_title)
+            .setItems(presets.map { it.second }.toTypedArray()) { dialog, which ->
+                dialog.dismiss()
+                val (preset, label) = presets[which]
+                if (engine.hasActiveLocalApiKey()) {
+                    showLocalApiKeyIncludeDialog(preset, label, baseUrl)
+                } else {
+                    copyLocalApiSnippet(preset, label, baseUrl, includeRealApiKey = false)
+                }
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .create()
+        pickerDialog.setOnDismissListener {
+            if (localApiConfigDialog === pickerDialog) localApiConfigDialog = null
+        }
+        localApiConfigDialog = pickerDialog
+        pickerDialog.show()
+    }
+
+    private fun showLocalApiKeyIncludeDialog(
+        preset: LocalApiSnippetBuilder.ClientPreset,
+        presetLabel: String,
+        baseUrl: String,
+    ) {
+        if (isDestroyed || isFinishing) return
+        localApiConfigDialog?.dismiss()
+        val confirmDialog = AlertDialog.Builder(this)
+            .setTitle(R.string.local_api_copy_key_confirm_title)
+            .setMessage(R.string.local_api_copy_key_confirm_message)
+            .setPositiveButton(R.string.local_api_copy_with_placeholder) { _, _ ->
+                copyLocalApiSnippet(preset, presetLabel, baseUrl, includeRealApiKey = false)
+            }
+            .setNeutralButton(R.string.local_api_copy_with_real_key) { _, _ ->
+                copyLocalApiSnippet(preset, presetLabel, baseUrl, includeRealApiKey = true)
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .create()
+        confirmDialog.setOnDismissListener {
+            if (localApiConfigDialog === confirmDialog) localApiConfigDialog = null
+        }
+        localApiConfigDialog = confirmDialog
+        confirmDialog.show()
+    }
+
+    private fun copyLocalApiSnippet(
+        preset: LocalApiSnippetBuilder.ClientPreset,
+        presetLabel: String,
+        baseUrl: String,
+        includeRealApiKey: Boolean,
+    ) {
+        if (isDestroyed || isFinishing) return
+        val model = LlamaEngine.resolveLoadedOrSelectedModel(this)
+        val modelId = LlamaEngine.loadedModelId ?: model.id
+        val authEnabled = engine.hasActiveLocalApiKey()
+        val apiKey = if (includeRealApiKey && authEnabled) engine.activeLocalApiKey() else null
+        val spec = LocalApiSnippetBuilder.ConfigSpec(
+            baseUrl = baseUrl,
+            modelId = modelId,
+            modelDisplayName = model.displayName,
+            supportsThinking = model.supportsThinking && LlamaEngine.getEnableThinking(this),
+            contextLimit = LlamaEngine.getContextSize(applicationContext),
+            authEnabled = authEnabled,
+            apiKey = apiKey,
+            includeRealApiKey = includeRealApiKey,
+        )
+        val snippet = LocalApiSnippetBuilder.buildSnippet(preset, spec)
+        val copied = copyLocalApiTextToClipboard(
+            label = "MobiInfer $presetLabel",
+            content = snippet,
+            sensitive = includeRealApiKey && authEnabled,
+        )
+        Toast.makeText(
+            this,
+            if (copied) getString(R.string.local_api_config_copied, presetLabel)
+            else getString(R.string.local_api_config_copy_failed),
+            Toast.LENGTH_SHORT,
+        ).show()
+    }
+
+    private fun copyLocalApiTextToClipboard(
+        label: String,
+        content: String,
+        sensitive: Boolean,
+    ): Boolean {
+        val clipboard = getSystemService(ClipboardManager::class.java) ?: return false
+        val (safeText, _) = ConversationMarkdownExporter.clampForBinderClipboard(
+            markdown = content,
+            truncatedNotice = getString(R.string.export_chat_truncated_notice),
+        )
+        return try {
+            val clip = ClipData.newPlainText(label, safeText)
+            if (sensitive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                clip.description.extras = PersistableBundle().apply {
+                    putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                }
+            }
+            clipboard.setPrimaryClip(clip)
+            true
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "Clipboard copy failed for Local API snippet", e)
+            false
         }
     }
 
@@ -188,15 +418,99 @@ class ModelManagerActivity : AppCompatActivity() {
         if (localApiBusy) return
         lifecycleScope.launch {
             val port = engine.localApiPort()
-            if (!localApiBusy) renderLocalApi(port)
+            val bindHost = engine.localApiBindHostFlow.value
+            val lanEndpoints = discoverLanEndpointsIfNeeded(port, bindHost)
+            if (!localApiBusy) renderLocalApi(port, bindHost = bindHost, lanEndpoints = lanEndpoints)
         }
     }
 
-    private fun renderLocalApi(port: Int, message: String? = null, starting: Boolean = false) {
+    private fun onLocalApiLanToggled(enabled: Boolean) {
+        if (localApiBusy) return
+        LlamaEngine.setLocalApiLanEnabled(this, enabled)
+        if (localApiPort <= 0) {
+            renderLocalApi(0, bindHost = LlamaEngine.localApiBindHost(enabled), lanEndpoints = emptyList())
+            return
+        }
+        localApiBusy = true
+        findViewById<View>(R.id.local_api_action).isEnabled = false
+        findViewById<MaterialSwitch>(R.id.local_api_lan_switch).isEnabled = false
+        findViewById<MaterialSwitch>(R.id.local_api_thinking_switch).isEnabled = false
+        val previousPort = localApiPort
+        lifecycleScope.launch {
+            var port = 0
+            var bindHost = LlamaEngine.localApiBindHost(enabled)
+            var lanEndpoints: List<LocalNetworkAddress.LanEndpoint> = emptyList()
+            var message: String? = null
+            try {
+                renderLocalApi(0, starting = true, bindHost = bindHost, lanEndpoints = emptyList())
+                port = engine.restartLocalApiForLanChange(enabled)
+                bindHost = engine.localApiBindHostFlow.value
+                if (port > 0) {
+                    lanEndpoints = discoverLanEndpointsIfNeeded(port, bindHost)
+                } else {
+                    message = getString(R.string.local_api_start_failed, previousPort)
+                    if (port < 0) port = 0
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to restart local API after LAN toggle", e)
+                message = getString(R.string.local_api_start_failed, previousPort)
+                port = 0
+            } finally {
+                localApiBusy = false
+                if (!isDestroyed && !isFinishing) {
+                    renderLocalApi(port, message, bindHost = bindHost, lanEndpoints = lanEndpoints)
+                    if (port == 0) {
+                        refreshKvSnapshotStats()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun renderLocalApi(
+        port: Int,
+        message: String? = null,
+        starting: Boolean = false,
+        bindHost: String = localApiBindHost,
+        lanEndpoints: List<LocalNetworkAddress.LanEndpoint> = localApiLanEndpoints,
+    ) {
         localApiPort = port
+        localApiBindHost = bindHost
+        localApiLanEndpoints = lanEndpoints
+        val lanIp = lanEndpoints.firstOrNull()?.host
         val running = port > 0
+        val lanBound = running && bindHost == LlamaEngine.LOCAL_API_BIND_LAN
         val model = LlamaEngine.getSelectedModel(this)
         findViewById<TextView>(R.id.local_api_model).text = model.displayName
+        findViewById<View>(R.id.local_api_thinking_row).isVisible = model.supportsThinking
+        findViewById<MaterialSwitch>(R.id.local_api_thinking_switch).apply {
+            val persistedThinking = LlamaEngine.getEnableThinking(this@ModelManagerActivity)
+            if (isChecked != persistedThinking) {
+                updatingLocalApiThinkingSwitch = true
+                isChecked = persistedThinking
+                updatingLocalApiThinkingSwitch = false
+            }
+            isEnabled = !localApiBusy
+        }
+        findViewById<MaterialSwitch>(R.id.local_api_lan_switch).apply {
+            val persistedLan = LlamaEngine.isLocalApiLanEnabled(this@ModelManagerActivity)
+            if (isChecked != persistedLan) {
+                updatingLocalApiLanSwitch = true
+                isChecked = persistedLan
+                updatingLocalApiLanSwitch = false
+            }
+            isEnabled = !localApiBusy
+        }
+        findViewById<View>(R.id.settings_local_api_dot)?.let { dot ->
+            val dotColor = when {
+                running -> getColor(R.color.welcome_chipset_supported)
+                starting -> getColor(R.color.primary)
+                else -> getColor(R.color.settings_dot_inactive)
+            }
+            ViewCompat.setBackgroundTintList(dot, ColorStateList.valueOf(dotColor))
+        }
         findViewById<TextView>(R.id.settings_local_api_state).apply {
             setText(
                 when {
@@ -216,22 +530,39 @@ class ModelManagerActivity : AppCompatActivity() {
             val error = if (starting) null else message
             isVisible = error != null || running
             if (isVisible) {
-                text = error ?: getString(R.string.local_api_scope)
+                text = when {
+                    error != null -> error
+                    lanBound && !lanIp.isNullOrBlank() -> getString(R.string.local_api_scope_lan)
+                    lanBound -> getString(R.string.local_api_scope_lan_no_ip)
+                    else -> getString(R.string.local_api_scope)
+                }
             }
-            val colorAttr = if (error == null) {
-                com.google.android.material.R.attr.colorOnSurfaceVariant
-            } else {
-                com.google.android.material.R.attr.colorError
+            val color = when {
+                error != null -> MaterialColors.getColor(this, com.google.android.material.R.attr.colorError)
+                lanBound -> getColor(R.color.local_api_lan_warning)
+                else -> MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnSurfaceVariant)
             }
-            setTextColor(MaterialColors.getColor(this, colorAttr))
+            setTextColor(color)
         }
         findViewById<TextView>(R.id.local_api_address).apply {
-            text = if (running) "http://127.0.0.1:$port/v1" else ""
+            text = when {
+                !running -> ""
+                lanBound && lanEndpoints.isNotEmpty() -> {
+                    val lines = lanEndpoints.map { it.labeledUrl } +
+                        "${getString(R.string.local_api_loopback_label)}: ${LocalNetworkAddress.formatLoopbackEndpoint(port)}"
+                    lines.joinToString("\n")
+                }
+                else -> LocalNetworkAddress.formatLoopbackEndpoint(port)
+            }
             isVisible = running
         }
         findViewById<TextView>(R.id.local_api_connect_details).apply {
             if (running) {
-                text = getString(R.string.local_api_connect_details, port)
+                text = if (lanBound && !lanIp.isNullOrBlank()) {
+                    getString(R.string.local_api_connect_details_lan, lanIp, port)
+                } else {
+                    getString(R.string.local_api_connect_details, port)
+                }
             } else {
                 isVisible = false
             }
@@ -240,6 +571,7 @@ class ModelManagerActivity : AppCompatActivity() {
         findViewById<View>(R.id.local_api_key_container).isVisible = !running
         findViewById<View>(R.id.local_api_connect_computer).isVisible = running
         findViewById<View>(R.id.local_api_copy_address).isVisible = running
+        findViewById<View>(R.id.local_api_copy_config).isVisible = running
         findViewById<MaterialButton>(R.id.local_api_action).apply {
             setText(if (running) R.string.local_api_stop else R.string.local_api_start)
             isEnabled = !localApiBusy
@@ -255,8 +587,12 @@ class ModelManagerActivity : AppCompatActivity() {
         val key = keyField.text.toString()
         ViewCompat.getWindowInsetsController(keyField)?.hide(WindowInsetsCompat.Type.ime())
         findViewById<View>(R.id.local_api_action).isEnabled = false
+        findViewById<MaterialSwitch>(R.id.local_api_lan_switch).isEnabled = false
+        findViewById<MaterialSwitch>(R.id.local_api_thinking_switch).isEnabled = false
         lifecycleScope.launch {
             var port = localApiPort
+            var bindHost = localApiBindHost
+            var lanEndpoints = localApiLanEndpoints
             var message: String? = null
             var requestedPort = LlamaEngine.getLocalApiPort(this@ModelManagerActivity)
             try {
@@ -264,6 +600,8 @@ class ModelManagerActivity : AppCompatActivity() {
                 if (port > 0) {
                     engine.stopLocalApi()
                     port = 0
+                    bindHost = LlamaEngine.LOCAL_API_BIND_LOOPBACK
+                    lanEndpoints = emptyList()
                     return@launch
                 }
                 val parsedPort = LlamaEngine.parseValidLocalApiPort(portInput)
@@ -285,11 +623,15 @@ class ModelManagerActivity : AppCompatActivity() {
                     message = getString(R.string.local_api_model_missing)
                     return@launch
                 }
-                renderLocalApi(0, starting = true)
+                val lanEnabled = LlamaEngine.isLocalApiLanEnabled(this@ModelManagerActivity)
+                bindHost = LlamaEngine.localApiBindHost(lanEnabled)
+                renderLocalApi(0, starting = true, bindHost = bindHost, lanEndpoints = emptyList())
                 message = getString(R.string.local_api_load_failed)
                 engine.prepareLocalApiModel(model)
                 message = getString(R.string.local_api_start_failed, requestedPort)
-                port = engine.startLocalApi(requestedPort, key)
+                port = engine.startLocalApi(requestedPort, key, lanEnabled = lanEnabled)
+                bindHost = engine.localApiBindHostFlow.value
+                lanEndpoints = discoverLanEndpointsIfNeeded(port, bindHost)
                 message = when {
                     port > 0 -> null
                     port == LlamaEngine.LOCAL_API_ERR_INVALID_PORT -> getString(R.string.local_api_invalid_port)
@@ -305,7 +647,12 @@ class ModelManagerActivity : AppCompatActivity() {
                 if (port < 0) port = 0
             } finally {
                 localApiBusy = false
-                renderLocalApi(port, message)
+                if (!isDestroyed && !isFinishing) {
+                    renderLocalApi(port, message, bindHost = bindHost, lanEndpoints = lanEndpoints)
+                    if (port == 0) {
+                        refreshKvSnapshotStats()
+                    }
+                }
             }
         }
     }
@@ -332,6 +679,7 @@ class ModelManagerActivity : AppCompatActivity() {
         val probed = LlamaEngine.isBackendProbed()
         val npuSupported = probed && LlamaEngine.getActiveBackend().isHexagonNpu
         val toggle = findViewById<MaterialButtonToggleGroup>(R.id.toggle_config_mode)
+        findViewById<View>(R.id.container_config_mode).visibility = if (npuSupported) View.VISIBLE else View.GONE
         toggle.visibility = if (npuSupported) View.VISIBLE else View.GONE
         if (probed && !restoredStoredImageMode) {
             restoredStoredImageMode = true
@@ -346,6 +694,7 @@ class ModelManagerActivity : AppCompatActivity() {
             toggle.check(R.id.btn_mode_llm)
             applyMode(persist = probed)
         }
+        updateModeToggleStyles(imageMode)
         refreshImageToolSwitch()
     }
 
@@ -374,14 +723,539 @@ class ModelManagerActivity : AppCompatActivity() {
         }
     }
 
+    private fun setupRuntimeLogs() {
+        findViewById<MaterialButton>(R.id.btn_view_runtime_logs).setOnClickListener {
+            showRuntimeLogViewerDialog()
+        }
+        findViewById<MaterialButton>(R.id.btn_run_benchmark).setOnClickListener {
+            onRunBenchmarkClicked()
+        }
+        findViewById<MaterialButton>(R.id.btn_export_diagnostics).setOnClickListener {
+            exportDiagnosticsReport()
+        }
+        findViewById<MaterialButton>(R.id.btn_clean_incomplete_downloads).setOnClickListener {
+            onCleanIncompleteDownloadsClicked()
+        }
+    }
+
+    private fun onCleanIncompleteDownloadsClicked() {
+        if (isDestroyed || isFinishing) return
+        if (ModelStorage.isAnyDownloadActive()) {
+            Toast.makeText(this, R.string.clean_incomplete_downloads_busy, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val btn = findViewById<MaterialButton>(R.id.btn_clean_incomplete_downloads)
+        btn.isEnabled = false
+        lifecycleScope.launch {
+            val stats = try {
+                withContext(Dispatchers.IO) {
+                    ModelStorage.scanIncompleteDownloads(applicationContext)
+                }
+            } finally {
+                if (!isDestroyed && !isFinishing) {
+                    btn.isEnabled = true
+                }
+            }
+            if (isDestroyed || isFinishing) return@launch
+            if (!stats.hasFiles) {
+                Toast.makeText(this@ModelManagerActivity, R.string.clean_incomplete_downloads_empty, Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            AlertDialog.Builder(this@ModelManagerActivity)
+                .setTitle(R.string.clean_incomplete_downloads_confirm_title)
+                .setMessage(
+                    getString(
+                        R.string.clean_incomplete_downloads_confirm_message,
+                        stats.fileCount,
+                        StoragePreflight.formatStorageSize(stats.totalBytes)
+                    )
+                )
+                .setPositiveButton(R.string.confirm) { _, _ ->
+                    if (ModelStorage.isAnyDownloadActive()) {
+                        Toast.makeText(
+                            this@ModelManagerActivity,
+                            R.string.clean_incomplete_downloads_busy,
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        return@setPositiveButton
+                    }
+                    btn.isEnabled = false
+                    lifecycleScope.launch {
+                        val result = try {
+                            withContext(Dispatchers.IO) {
+                                ModelStorage.cleanIncompleteDownloads(
+                                    applicationContext,
+                                    isDownloadActive = ModelStorage.isAnyDownloadActive()
+                                )
+                            }
+                        } finally {
+                            if (!isDestroyed && !isFinishing) {
+                                btn.isEnabled = true
+                            }
+                        }
+                        if (isDestroyed || isFinishing) return@launch
+                        when (result) {
+                            DownloadCleanupHelper.CleanupResult.BlockedDownloadActive -> {
+                                Toast.makeText(
+                                    this@ModelManagerActivity,
+                                    R.string.clean_incomplete_downloads_busy,
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                            is DownloadCleanupHelper.CleanupResult.Cleaned -> {
+                                if (ModelDownloadController.status.value is ModelDownloadController.Status.Paused) {
+                                    ModelDownloadController.acknowledge()
+                                }
+                                refreshStates()
+                                Toast.makeText(
+                                    this@ModelManagerActivity,
+                                    getString(
+                                        R.string.clean_incomplete_downloads_done,
+                                        result.deletedFiles,
+                                        StoragePreflight.formatStorageSize(result.reclaimedBytes)
+                                    ),
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
+                    }
+                }
+                .setNegativeButton(R.string.cancel, null)
+                .show()
+        }
+    }
+
+    private fun exportDiagnosticsReport() {
+        if (isDestroyed || isFinishing || diagnosticsExportInProgress) return
+        diagnosticsExportInProgress = true
+        val btnExport = findViewById<MaterialButton>(R.id.btn_export_diagnostics)
+        btnExport.isEnabled = false
+        lifecycleScope.launch {
+            try {
+                val timestamp = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
+                val apiRunning = localApiPort > 0
+                val (report, uri) = withContext(Dispatchers.IO) {
+                    val snapshot = collectDiagnosticSnapshot(timestamp, apiRunning)
+                    val logs = RuntimeLogBuffer.collectSnapshot(includeLogcat = true, header = "")
+                    val built = DiagnosticReportBuilder.buildReport(snapshot, logs)
+                    val stagedUri = try {
+                        val exportDir = File(cacheDir, "chat_exports").apply { mkdirs() }
+                        exportDir.listFiles()?.forEach { old ->
+                            if (old.isFile && old.name.startsWith("mobiinfer-diagnostics-")) {
+                                old.delete()
+                            }
+                        }
+                        val fileName = DiagnosticReportBuilder.buildSafeDiagnosticFileName(timestamp)
+                        val target = File(exportDir, fileName)
+                        target.writeText(built, Charsets.UTF_8)
+                        FileProvider.getUriForFile(
+                            applicationContext,
+                            "${packageName}.fileprovider",
+                            target
+                        )
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed to stage diagnostic report file", e)
+                        null
+                    }
+                    built to stagedUri
+                }
+                if (isDestroyed || isFinishing) return@launch
+                if (uri == null) {
+                    copyDiagnosticsToClipboard(report)
+                    return@launch
+                }
+                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_SUBJECT, getString(R.string.diagnostics_export_subject))
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                try {
+                    startActivity(
+                        Intent.createChooser(
+                            shareIntent,
+                            getString(R.string.diagnostics_export_chooser_title)
+                        )
+                    )
+                } catch (_: ActivityNotFoundException) {
+                    copyDiagnosticsToClipboard(report)
+                } catch (_: RuntimeException) {
+                    copyDiagnosticsToClipboard(report)
+                }
+            } finally {
+                diagnosticsExportInProgress = false
+                if (!isDestroyed && !isFinishing) {
+                    btnExport.isEnabled = true
+                }
+            }
+        }
+    }
+
+    private fun collectDiagnosticSnapshot(
+        generatedAt: String,
+        localApiRunning: Boolean
+    ): DiagnosticReportBuilder.DiagnosticSnapshot {
+        val appCtx = applicationContext
+        val (versionName, versionCode) = try {
+            val info = packageManager.getPackageInfo(packageName, 0)
+            (info.versionName ?: "unknown") to PackageInfoCompat.getLongVersionCode(info)
+        } catch (_: Exception) {
+            "unknown" to 0L
+        }
+        val memInfo = ActivityManager.MemoryInfo()
+        val hasMem = try {
+            getSystemService(ActivityManager::class.java)?.getMemoryInfo(memInfo)
+            memInfo.totalMem > 0L
+        } catch (_: Exception) {
+            false
+        }
+        val selected = LlamaEngine.getSelectedModel(appCtx)
+        val loadedId = LlamaEngine.loadedModelId
+        val activeModel = loadedId?.let { id ->
+            ModelInfo.findModelFor(id, LlamaEngine.getActiveBackend(), includeRetired = true)
+                ?: ModelInfo.ALL_KNOWN_MODELS.firstOrNull { it.id == id }
+        } ?: selected
+        val backendDesc = LlamaEngine.getLoadedBackendDescription()
+            .ifBlank { LlamaEngine.getActiveBackendDescription() }
+            .ifBlank { LlamaEngine.getActiveBackend().name }
+        val kvStats = engine.readKvSnapshotStats()
+        val socName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            Build.SOC_MODEL
+        } else {
+            Build.HARDWARE
+        }
+        val primaryAbi = Build.SUPPORTED_ABIS.firstOrNull().orEmpty().ifBlank { "unknown" }
+        return DiagnosticReportBuilder.DiagnosticSnapshot(
+            appVersionName = versionName,
+            appVersionCode = versionCode,
+            androidRelease = Build.VERSION.RELEASE ?: "unknown",
+            sdkInt = Build.VERSION.SDK_INT,
+            deviceManufacturer = Build.MANUFACTURER ?: "unknown",
+            deviceModel = Build.MODEL ?: "unknown",
+            socName = socName,
+            primaryAbi = primaryAbi,
+            totalRamBytes = if (hasMem) memInfo.totalMem else 0L,
+            availRamBytes = if (hasMem) memInfo.availMem else -1L,
+            runtimeBackend = backendDesc,
+            activeModelId = activeModel.id,
+            activeModelName = activeModel.displayName,
+            modelLoaded = engine.isModelLoaded,
+            contextSizeTokens = LlamaEngine.getContextSize(appCtx),
+            maxContextSizeTokens = LlamaEngine.getMaxContextSize(appCtx),
+            speculativeMode = BenchmarkRunner.resolveSpeculativeLabel(appCtx, activeModel),
+            elasticResizeEnabled = LlamaEngine.isElasticResizeEnabled(appCtx),
+            kvSnapshotEnabled = LlamaEngine.isKvSnapshotEnabled(appCtx),
+            kvSnapshotEntryCount = kvStats.entryCount,
+            kvSnapshotTotalBytes = kvStats.totalBytes,
+            kvSnapshotMaxBytes = kvStats.maxBytes,
+            thermalStatus = BenchmarkRunner.readThermalStatusLabel(appCtx),
+            localApiRunning = localApiRunning,
+            localApiLanEnabled = LlamaEngine.isLocalApiLanEnabled(appCtx),
+            generatedAt = generatedAt
+        )
+    }
+
+    private fun copyDiagnosticsToClipboard(report: String) {
+        if (isDestroyed || isFinishing) return
+        val clipboard = getSystemService(ClipboardManager::class.java)
+        if (clipboard == null) {
+            Toast.makeText(this, R.string.diagnostics_export_failed_toast, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val (safeText, _) = ConversationMarkdownExporter.clampForBinderClipboard(
+            markdown = report,
+            truncatedNotice = getString(R.string.export_chat_truncated_notice)
+        )
+        val copied = try {
+            clipboard.setPrimaryClip(ClipData.newPlainText("MobiInfer Diagnostics", safeText))
+            true
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "Clipboard copy failed for diagnostic report", e)
+            false
+        }
+        Toast.makeText(
+            this,
+            if (copied) R.string.diagnostics_copied_fallback_toast else R.string.diagnostics_export_failed_toast,
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    private fun onRunBenchmarkClicked() {
+        if (isDestroyed || isFinishing) return
+        if (benchmarkJob?.isActive == true || localApiBusy) {
+            Toast.makeText(this, R.string.benchmark_engine_busy, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val state = engine.state.value
+        val isBusy = state is LlamaState.Generating ||
+            state is LlamaState.ProcessingUserPrompt ||
+            state is LlamaState.ProcessingSystemPrompt ||
+            state is LlamaState.LoadingModel ||
+            state is LlamaState.UnloadingModel
+        if (isBusy) {
+            Toast.makeText(this, R.string.benchmark_engine_busy, Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (!engine.isModelLoaded) {
+            Toast.makeText(this, R.string.benchmark_model_not_loaded, Toast.LENGTH_SHORT).show()
+            return
+        }
+        showBenchmarkDialog()
+    }
+
+    private fun showBenchmarkDialog() {
+        if (isDestroyed || isFinishing) return
+        val dp = resources.displayMetrics.density
+        val padH = (16 * dp).roundToInt()
+        val padV = (12 * dp).roundToInt()
+
+        val tvReport = TextView(this).apply {
+            typeface = Typeface.MONOSPACE
+            textSize = 12f
+            setTextIsSelectable(true)
+            setText(R.string.benchmark_status_preparing)
+            setPaddingRelative(padH, padV, padH, padV)
+        }
+        val scrollView = ScrollView(this).apply {
+            addView(tvReport)
+        }
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.benchmark_title)
+            .setView(scrollView)
+            .setPositiveButton(R.string.benchmark_copy_report, null)
+            .setNeutralButton(R.string.benchmark_rerun, null)
+            .setNegativeButton(R.string.benchmark_stop, null)
+            .create()
+        benchmarkDialog = dialog
+
+        var latestReport: BenchmarkReport? = null
+        val displayLabels = BenchmarkReport.DisplayLabels(
+            model = getString(R.string.benchmark_label_model),
+            backend = getString(R.string.benchmark_label_backend),
+            device = getString(R.string.benchmark_label_device),
+            config = getString(R.string.benchmark_label_config),
+            prefill = getString(R.string.benchmark_label_prefill),
+            ttft = getString(R.string.benchmark_label_ttft),
+            decode = getString(R.string.benchmark_label_decode),
+            tokens = getString(R.string.benchmark_label_tokens),
+            totalTime = getString(R.string.benchmark_label_total_time),
+            unavailable = getString(R.string.benchmark_unavailable),
+            peakRam = getString(R.string.benchmark_label_peak_ram),
+            thermal = getString(R.string.benchmark_label_thermal),
+        )
+
+        fun setRunningUi(running: Boolean) {
+            if (isDestroyed || isFinishing || !dialog.isShowing) return
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.isEnabled = !running && latestReport != null
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.isEnabled = !running
+            dialog.getButton(AlertDialog.BUTTON_NEGATIVE)?.setText(
+                if (running) R.string.benchmark_stop else R.string.benchmark_close
+            )
+        }
+
+        fun startRun() {
+            if (isDestroyed || isFinishing || !dialog.isShowing) return
+            if (!engine.isModelLoaded) {
+                Toast.makeText(this, R.string.benchmark_model_not_loaded, Toast.LENGTH_SHORT).show()
+                return
+            }
+            latestReport = null
+            tvReport.setText(R.string.benchmark_status_preparing)
+            setRunningUi(true)
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+            benchmarkJob?.cancel()
+            benchmarkJob = lifecycleScope.launch {
+                try {
+                    val report = BenchmarkRunner.run(applicationContext, engine) { progress ->
+                        runOnUiThread {
+                            if (isDestroyed || isFinishing || !dialog.isShowing) return@runOnUiThread
+                            tvReport.text = when (progress) {
+                                BenchmarkRunner.Progress.Preparing ->
+                                    getString(R.string.benchmark_status_preparing)
+                                BenchmarkRunner.Progress.Prefilling ->
+                                    getString(R.string.benchmark_status_prefilling)
+                                is BenchmarkRunner.Progress.Decoding ->
+                                    getString(
+                                        R.string.benchmark_status_decoding,
+                                        progress.emittedChunks,
+                                        progress.targetTokens,
+                                        progress.ttftMs
+                                    )
+                            }
+                        }
+                    }
+                    latestReport = report
+                    if (!isDestroyed && !isFinishing && dialog.isShowing) {
+                        tvReport.text = report.toDisplayText(displayLabels)
+                    }
+                } catch (e: CancellationException) {
+                    if (!isDestroyed && !isFinishing && dialog.isShowing) {
+                        tvReport.setText(R.string.benchmark_cancelled)
+                    }
+                    throw e
+                } catch (e: Exception) {
+                    Log.e(TAG, "In-app benchmark failed", e)
+                    if (!isDestroyed && !isFinishing && dialog.isShowing) {
+                        tvReport.text = getString(
+                            R.string.benchmark_failed,
+                            e.message ?: e.javaClass.simpleName
+                        )
+                    }
+                } finally {
+                    if (!isDestroyed && !isFinishing) {
+                        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    }
+                    setRunningUi(false)
+                }
+            }
+        }
+
+        dialog.setOnDismissListener {
+            if (benchmarkJob?.isActive == true) {
+                engine.cancelGeneration()
+                benchmarkJob?.cancel()
+            }
+            benchmarkJob = null
+            if (!isDestroyed && !isFinishing) {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+            if (benchmarkDialog === dialog) {
+                benchmarkDialog = null
+            }
+        }
+
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
+            val report = latestReport ?: return@setOnClickListener
+            getSystemService(ClipboardManager::class.java)
+                ?.setPrimaryClip(ClipData.newPlainText("MobiInfer Benchmark", report.toMarkdownReport()))
+            if (!isDestroyed && !isFinishing) {
+                Toast.makeText(this, R.string.benchmark_report_copied, Toast.LENGTH_SHORT).show()
+            }
+        }
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
+            startRun()
+        }
+        dialog.getButton(AlertDialog.BUTTON_NEGATIVE)?.setOnClickListener {
+            if (benchmarkJob?.isActive == true) {
+                engine.cancelGeneration()
+                benchmarkJob?.cancel()
+            } else {
+                dialog.dismiss()
+            }
+        }
+        startRun()
+    }
+
+    private fun showRuntimeLogViewerDialog() {
+        if (isDestroyed || isFinishing) return
+        val dp = resources.displayMetrics.density
+        val padH = (16 * dp).roundToInt()
+        val padV = (12 * dp).roundToInt()
+
+        val tvLogs = TextView(this).apply {
+            typeface = Typeface.MONOSPACE
+            textSize = 11f
+            setTextIsSelectable(true)
+            setText(R.string.runtime_logs_loading)
+            setPaddingRelative(padH, padV, padH, padV)
+        }
+        val scrollView = ScrollView(this).apply {
+            addView(tvLogs)
+        }
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.runtime_logs_title)
+            .setView(scrollView)
+            .setPositiveButton(R.string.runtime_logs_copy, null)
+            .setNeutralButton(R.string.runtime_logs_refresh, null)
+            .setNegativeButton(R.string.runtime_logs_close, null)
+            .create()
+
+        var latestSnapshot: String? = null
+        var loadJob: Job? = null
+
+        fun reloadLogs() {
+            loadJob?.cancel()
+            latestSnapshot = null
+            tvLogs.setText(R.string.runtime_logs_loading)
+            val backendDesc = LlamaEngine.getLoadedBackendDescription()
+                .ifBlank { LlamaEngine.getActiveBackendDescription() }
+                .ifBlank { LlamaEngine.getActiveBackend().name }
+            val modelId = LlamaEngine.loadedModelId ?: LlamaEngine.getSelectedModel(this).id
+            val apiInfo = if (localApiPort > 0) "$localApiBindHost:$localApiPort" else "stopped"
+            val header = "device=${Build.MANUFACTURER} ${Build.MODEL} (SDK ${Build.VERSION.SDK_INT})\n" +
+                "backend=$backendDesc | model=$modelId | local_api=$apiInfo"
+            loadJob = lifecycleScope.launch {
+                val snapshot = withContext(Dispatchers.IO) {
+                    RuntimeLogBuffer.collectSnapshot(includeLogcat = true, header = header)
+                }
+                if (isDestroyed || isFinishing || !dialog.isShowing) return@launch
+                latestSnapshot = snapshot
+                tvLogs.text = snapshot
+                scrollView.post {
+                    if (!isDestroyed && !isFinishing && dialog.isShowing) {
+                        scrollView.fullScroll(View.FOCUS_DOWN)
+                    }
+                }
+            }
+        }
+
+        dialog.setOnDismissListener {
+            loadJob?.cancel()
+            loadJob = null
+            if (logViewerDialog === dialog) {
+                logViewerDialog = null
+            }
+        }
+
+        logViewerDialog?.dismiss()
+        logViewerDialog = dialog
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
+            reloadLogs()
+        }
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
+            val content = latestSnapshot ?: return@setOnClickListener
+            val clipboard = getSystemService(ClipboardManager::class.java)
+            val (safeLogs, _) = ConversationMarkdownExporter.clampForBinderClipboard(
+                markdown = content,
+                truncatedNotice = getString(R.string.export_chat_truncated_notice)
+            )
+            val copied = if (clipboard != null) {
+                try {
+                    clipboard.setPrimaryClip(ClipData.newPlainText("MobiInfer Runtime Logs", safeLogs))
+                    true
+                } catch (_: RuntimeException) {
+                    false
+                }
+            } else {
+                false
+            }
+            if (!isDestroyed && !isFinishing) {
+                Toast.makeText(
+                    this,
+                    if (copied) R.string.runtime_logs_copied else R.string.diagnostics_export_failed_toast,
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+        reloadLogs()
+    }
+
     private fun setupDebugLogs() {
         val card = findViewById<View>(R.id.card_debug_logs)
+        val divider = findViewById<View>(R.id.div_debug_logs)
         if (!DebugLogBridge.isAvailable()) {
             card.visibility = View.GONE
+            divider.visibility = View.GONE
             return
         }
 
         card.visibility = View.VISIBLE
+        divider.visibility = View.VISIBLE
         val toggle = findViewById<MaterialSwitch>(R.id.switch_debug_logs)
         toggle.isChecked = DebugLogBridge.isEnabled(this)
         toggle.setOnCheckedChangeListener { _, enabled ->
@@ -414,26 +1288,60 @@ class ModelManagerActivity : AppCompatActivity() {
     private fun setupMemoryBudget() {
         val slider = findViewById<Slider>(R.id.slider_memory_budget)
         val valueView = findViewById<TextView>(R.id.tv_memory_budget_value)
-        fun showValue(mb: Int) {
-            valueView.text = getString(R.string.memory_budget_value, mb / 1000f)
-        }
+        val maxButton = findViewById<MaterialButton>(R.id.btn_memory_budget_max)
         val maxMb = LlamaEngine.getMaxMemoryBudgetMb(this)
-        slider.valueFrom = LlamaEngine.MIN_MEMORY_BUDGET_MB / 1000f
-        slider.valueTo = maxMb / 1000f
-        val budget = LlamaEngine.getMemoryBudgetMb(this).coerceIn(LlamaEngine.MIN_MEMORY_BUDGET_MB, maxMb)
-        slider.value = budget / 1000f
-        showValue(budget)
+        val budget = LlamaEngine.getMemoryBudgetMb(this)
+        val spec = ModelPrefsStore.computeMemoryBudgetSliderSpec(maxMb, budget)
+        slider.stepSize = spec.stepSizeGb
+        slider.valueFrom = spec.valueFromGb
+        slider.valueTo = spec.valueToGb
+        slider.value = spec.valueGb
         slider.addOnChangeListener { _, value, fromUser ->
-            val mb = (value * 10).roundToInt() * 100
-            showValue(mb)
+            if (!spec.enabled || LlamaEngine.isElasticResizeEnabled(this)) return@addOnChangeListener
+            val mb = ModelPrefsStore.alignMemoryBudgetMb(
+                (value * 10).roundToInt() * 100,
+                spec.maxBudgetMb
+            )
+            valueView.text = getString(R.string.memory_budget_value, mb / 1000f)
             if (fromUser) LlamaEngine.setMemoryBudgetMb(this, mb)
         }
-        findViewById<MaterialButton>(R.id.btn_memory_budget_max).setOnClickListener {
+        maxButton.setOnClickListener {
+            if (!spec.enabled || LlamaEngine.isElasticResizeEnabled(this)) return@setOnClickListener
             // Programmatic slider changes have fromUser=false.
-            LlamaEngine.setMemoryBudgetMb(this, maxMb)
-            slider.value = slider.valueTo
+            LlamaEngine.setMemoryBudgetMb(this, spec.maxBudgetMb)
+            slider.value = spec.maxBudgetMb / 1000f
+            valueView.text = getString(R.string.memory_budget_value, spec.maxBudgetMb / 1000f)
         }
+        refreshMemoryBudgetUi()
         updateMemoryBudgetVisibility()
+    }
+
+    private fun refreshMemoryBudgetUi() {
+        val slider = findViewById<Slider>(R.id.slider_memory_budget)
+        val valueView = findViewById<TextView>(R.id.tv_memory_budget_value)
+        val descView = findViewById<TextView>(R.id.tv_memory_budget_description)
+        val maxButton = findViewById<MaterialButton>(R.id.btn_memory_budget_max)
+        val elasticOn = LlamaEngine.isElasticResizeEnabled(this)
+        val spec = ModelPrefsStore.computeMemoryBudgetSliderSpec(
+            LlamaEngine.getMaxMemoryBudgetMb(this),
+            LlamaEngine.getMemoryBudgetMb(this)
+        )
+        if (elasticOn) {
+            slider.isEnabled = false
+            slider.alpha = 0.45f
+            maxButton.isEnabled = false
+            maxButton.visibility = View.GONE
+            valueView.setText(R.string.memory_budget_auto_elastic)
+            descView.setText(R.string.memory_budget_description_auto_elastic)
+        } else {
+            slider.isEnabled = spec.enabled
+            slider.alpha = 1.0f
+            slider.value = spec.valueGb
+            maxButton.isEnabled = spec.enabled
+            maxButton.visibility = if (spec.enabled) View.VISIBLE else View.GONE
+            valueView.text = getString(R.string.memory_budget_value, spec.displayBudgetMb / 1000f)
+            descView.setText(R.string.memory_budget_description)
+        }
     }
 
     private fun contextPresetButtons(): List<Pair<Int, MaterialButton>> = listOf(
@@ -442,24 +1350,48 @@ class ModelManagerActivity : AppCompatActivity() {
         16384 to findViewById(R.id.btn_ctx_16k),
         32768 to findViewById(R.id.btn_ctx_32k),
         65536 to findViewById(R.id.btn_ctx_64k),
-        131072 to findViewById(R.id.btn_ctx_128k)
+        131072 to findViewById(R.id.btn_ctx_128k),
+        262144 to findViewById(R.id.btn_ctx_256k),
+        524288 to findViewById(R.id.btn_ctx_512k),
+        1048576 to findViewById(R.id.btn_ctx_1m)
     )
 
     private fun updateContextHintView(kvHintView: TextView, tokens: Int) {
         when {
+            PrefillProgress.usesStreamingKvOffload(tokens) -> {
+                kvHintView.setText(R.string.context_size_streaming_experimental_hint)
+                kvHintView.setTextColor(getColor(R.color.welcome_chipset_standard))
+                kvHintView.visibility = View.VISIBLE
+            }
             PrefillProgress.isUltraLongContext(tokens) -> {
                 val modelId = LlamaEngine.getSelectedModel(this).id
                 val peakGb = PrefillProgress.estimatedUltraLongPeakKvMb(tokens, modelId) / 1024.0
                 kvHintView.text = getString(R.string.context_size_ultra_long_hint, peakGb)
+                kvHintView.setTextColor(getColor(R.color.primary))
                 kvHintView.visibility = View.VISIBLE
             }
             PrefillProgress.usesQ8KvCache(tokens) -> {
                 kvHintView.setText(R.string.context_size_kv_q8_hint)
+                kvHintView.setTextColor(getColor(R.color.primary))
                 kvHintView.visibility = View.VISIBLE
             }
             else -> {
                 kvHintView.visibility = View.GONE
             }
+        }
+    }
+
+    private fun styleContextPresetButton(button: MaterialButton, active: Boolean) {
+        button.isSelected = active
+        button.alpha = 1f
+        if (active) {
+            button.backgroundTintList = ColorStateList.valueOf(getColor(R.color.primary))
+            button.setTextColor(getColor(R.color.on_primary))
+            button.setTypeface(null, Typeface.BOLD)
+        } else {
+            button.backgroundTintList = ColorStateList.valueOf(getColor(R.color.settings_pill_bg))
+            button.setTextColor(getColor(R.color.settings_text_secondary))
+            button.setTypeface(null, Typeface.NORMAL)
         }
     }
 
@@ -472,9 +1404,7 @@ class ModelManagerActivity : AppCompatActivity() {
             valueView.text = getString(R.string.context_size_value, tokens)
             updateContextHintView(kvHintView, tokens)
             for ((preset, button) in presetButtons) {
-                val active = tokens == preset
-                button.isSelected = active
-                button.alpha = if (active) 1f else 0.72f
+                styleContextPresetButton(button, tokens == preset)
             }
         }
         val maxSize = LlamaEngine.getMaxContextSize(this)
@@ -525,16 +1455,197 @@ class ModelManagerActivity : AppCompatActivity() {
         val currentSize = LlamaEngine.getContextSize(this)
         syncContextSlider(findViewById(R.id.slider_context_size), maxSize, currentSize)
         val presetButtons = contextPresetButtons()
+        var hasStreamingPreset = false
         for ((preset, button) in presetButtons) {
             val supported = preset <= maxSize
+            if (supported && PrefillProgress.usesStreamingKvOffload(preset)) {
+                hasStreamingPreset = true
+            }
             button.visibility = if (supported) View.VISIBLE else View.GONE
-            val active = currentSize == preset
-            button.isSelected = active
-            button.alpha = if (active) 1f else 0.72f
+            styleContextPresetButton(button, currentSize == preset)
         }
+        findViewById<View>(R.id.layout_context_presets_streaming).visibility =
+            if (hasStreamingPreset) View.VISIBLE else View.GONE
         findViewById<TextView>(R.id.tv_context_size_value).text =
             getString(R.string.context_size_value, currentSize)
         updateContextHintView(findViewById(R.id.tv_context_size_kv_hint), currentSize)
+    }
+
+    private fun setupSamplingTemperature() {
+        val slider = findViewById<Slider>(R.id.slider_sampling_temp)
+        val valueView = findViewById<TextView>(R.id.tv_sampling_temp_value)
+        val resetButton = findViewById<MaterialButton>(R.id.btn_sampling_temp_reset)
+
+        fun showTemp(temp: Float) {
+            val clean = SamplingTemperature.sanitize(temp)
+            valueView.text = SamplingTemperature.formatLabel(this, clean)
+            resetButton.visibility = if (SamplingTemperature.isDefault(clean)) View.GONE else View.VISIBLE
+        }
+
+        val initialTemp = SamplingTemperature.sanitize(LlamaEngine.getSamplingTemperature(this))
+        slider.valueFrom = LlamaEngine.MIN_SAMPLING_TEMPERATURE
+        slider.valueTo = LlamaEngine.MAX_SAMPLING_TEMPERATURE
+        slider.stepSize = LlamaEngine.SAMPLING_TEMPERATURE_STEP
+        slider.value = initialTemp
+        slider.setLabelFormatter { value -> SamplingTemperature.formatValue(value) }
+        showTemp(initialTemp)
+
+        slider.addOnChangeListener { _, value, fromUser ->
+            val sanitized = SamplingTemperature.sanitize(value)
+            showTemp(sanitized)
+            if (fromUser) {
+                LlamaEngine.setSamplingTemperature(this, sanitized)
+            }
+        }
+        resetButton.setOnClickListener {
+            val defaultTemp = LlamaEngine.DEFAULT_SAMPLING_TEMPERATURE
+            LlamaEngine.setSamplingTemperature(this, defaultTemp)
+            slider.value = defaultTemp
+            showTemp(defaultTemp)
+        }
+    }
+
+    private fun updateModeToggleStyles(isImage: Boolean) {
+        val btnLlm = findViewById<MaterialButton>(R.id.btn_mode_llm)
+        val btnImage = findViewById<MaterialButton>(R.id.btn_mode_image)
+        val density = resources.displayMetrics.density
+        val activeBg = ColorStateList.valueOf(getColor(R.color.settings_card_surface))
+        val activeStroke = ColorStateList.valueOf(getColor(R.color.settings_card_stroke))
+        val activeText = getColor(R.color.primary)
+        val inactiveBg = ColorStateList.valueOf(Color.TRANSPARENT)
+        val inactiveText = getColor(R.color.settings_text_secondary)
+
+        fun style(btn: MaterialButton, active: Boolean) {
+            if (active) {
+                btn.backgroundTintList = activeBg
+                btn.strokeColor = activeStroke
+                btn.strokeWidth = (1f * density).toInt().coerceAtLeast(1)
+                btn.setTextColor(activeText)
+                btn.setTypeface(null, Typeface.BOLD)
+            } else {
+                btn.backgroundTintList = inactiveBg
+                btn.strokeWidth = 0
+                btn.setTextColor(inactiveText)
+                btn.setTypeface(null, Typeface.NORMAL)
+            }
+        }
+        style(btnLlm, !isImage)
+        style(btnImage, isImage)
+    }
+
+    private fun setupAdvancedAccordion() {
+        val header = findViewById<View>(R.id.row_advanced_header)
+        val panel = findViewById<View>(R.id.panel_advanced_diagnostics)
+        val arrow = findViewById<View>(R.id.iv_advanced_arrow)
+        panel.visibility = View.GONE
+        arrow.rotation = 0f
+        header.setOnClickListener {
+            val expand = !panel.isVisible
+            panel.isVisible = expand
+            arrow.animate().rotation(if (expand) 180f else 0f).setDuration(180L).start()
+        }
+    }
+
+    private fun onToggleModelUncensored(model: ModelInfo, enable: Boolean) {
+        val spec = ResidualAdapterManager.adapterForModelId(model.id) ?: return
+        val familyKey = spec.key
+        if (residualAdapterJobs[familyKey]?.isActive == true) return
+
+        val previousEnabled = residualAdapterStates[familyKey]?.enabled ?: !enable
+        val busyUi = ResidualAdapterFamilyUi(enabled = previousEnabled, busy = true)
+        residualAdapterStates[familyKey] = busyUi
+        modelAdapter.updateResidualAdapterFamilyState(familyKey, busyUi)
+
+        val job = lifecycleScope.launch(start = CoroutineStart.LAZY) {
+            val currentJob = coroutineContext[Job]
+            try {
+                if (enable) {
+                    val file = ResidualAdapterManager.ensureDownloaded(applicationContext, model.id)
+                    val applied = withContext(NonCancellable) {
+                        val ok = engine.applyResidualAdapterLive(
+                            targetModelId = model.id,
+                            enabled = true,
+                            verifiedPath = file.absolutePath,
+                        )
+                        if (ok) {
+                            LlamaEngine.setResidualAdapterEnabledPref(applicationContext, model.id, true)
+                        }
+                        ok
+                    }
+                    if (applied) {
+                        val onUi = ResidualAdapterFamilyUi(enabled = true, busy = false)
+                        residualAdapterStates[familyKey] = onUi
+                        if (!isDestroyed && !isFinishing) {
+                            modelAdapter.updateResidualAdapterFamilyState(familyKey, onUi)
+                            Toast.makeText(
+                                this@ModelManagerActivity,
+                                R.string.model_uncensored_enabled_toast,
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    } else {
+                        LlamaEngine.setResidualAdapterEnabledPref(applicationContext, model.id, false)
+                        val offUi = ResidualAdapterFamilyUi(enabled = false, busy = false)
+                        residualAdapterStates[familyKey] = offUi
+                        if (!isDestroyed && !isFinishing) {
+                            modelAdapter.updateResidualAdapterFamilyState(familyKey, offUi)
+                            Toast.makeText(
+                                this@ModelManagerActivity,
+                                R.string.model_uncensored_failed_toast,
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
+                } else {
+                    withContext(NonCancellable) {
+                        LlamaEngine.setResidualAdapterEnabledPref(applicationContext, model.id, false)
+                        engine.applyResidualAdapterLive(
+                            targetModelId = model.id,
+                            enabled = false,
+                            verifiedPath = null,
+                        )
+                    }
+                    val offUi = ResidualAdapterFamilyUi(enabled = false, busy = false)
+                    residualAdapterStates[familyKey] = offUi
+                    if (!isDestroyed && !isFinishing) {
+                        modelAdapter.updateResidualAdapterFamilyState(familyKey, offUi)
+                        Toast.makeText(
+                            this@ModelManagerActivity,
+                            R.string.model_uncensored_disabled_toast,
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                LlamaEngine.setResidualAdapterEnabledPref(applicationContext, model.id, false)
+                val offUi = ResidualAdapterFamilyUi(enabled = false, busy = false)
+                residualAdapterStates[familyKey] = offUi
+                if (!isDestroyed && !isFinishing) {
+                    modelAdapter.updateResidualAdapterFamilyState(familyKey, offUi)
+                    Toast.makeText(
+                        this@ModelManagerActivity,
+                        R.string.model_uncensored_failed_toast,
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            } finally {
+                if (residualAdapterJobs[familyKey] === currentJob) {
+                    residualAdapterJobs.remove(familyKey)
+                    val cur = residualAdapterStates[familyKey]
+                    if (cur != null && cur.busy) {
+                        val settled = cur.copy(busy = false)
+                        residualAdapterStates[familyKey] = settled
+                        if (!isDestroyed && !isFinishing) {
+                            modelAdapter.updateResidualAdapterFamilyState(familyKey, settled)
+                        }
+                    }
+                }
+            }
+        }
+        residualAdapterJobs[familyKey] = job
+        job.start()
     }
 
     private fun setupElasticResize() {
@@ -569,18 +1680,142 @@ class ModelManagerActivity : AppCompatActivity() {
         }
     }
 
+    private var latestKvSnapshotStats = ModelPrefsStore.KvSnapshotStats(
+        totalBytes = 0L,
+        maxBytes = ModelPrefsStore.DEFAULT_KV_SNAPSHOT_MAX_BYTES,
+        entryCount = 0,
+        maxEntries = ModelPrefsStore.DEFAULT_KV_SNAPSHOT_MAX_ENTRIES
+    )
+
+    private fun setupKvSnapshots() {
+        val toggle = findViewById<MaterialSwitch>(R.id.switch_kv_snapshot)
+        toggle.isChecked = LlamaEngine.isKvSnapshotEnabled(this)
+        toggle.setOnCheckedChangeListener { _, enabled ->
+            LlamaEngine.setKvSnapshotEnabled(this, enabled)
+            lifecycleScope.launch(Dispatchers.IO) {
+                engine.setKvSnapshotEnabledLive(enabled)
+            }
+            if (!isDestroyed && !isFinishing) {
+                Toast.makeText(
+                    this,
+                    if (enabled) R.string.kv_snapshot_enabled_toast else R.string.kv_snapshot_disabled_toast,
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+        val btnClear = findViewById<MaterialButton>(R.id.btn_clear_kv_snapshots)
+        btnClear.setOnClickListener {
+            btnClear.isEnabled = false
+            lifecycleScope.launch {
+                val (stats, shouldPrompt) = try {
+                    withContext(Dispatchers.IO) {
+                        resolveFreshKvSnapshotClearDecision { engine.readKvSnapshotStats() }
+                    }
+                } finally {
+                    if (!isDestroyed && !isFinishing) {
+                        btnClear.isEnabled = true
+                    }
+                }
+                if (isDestroyed || isFinishing) return@launch
+                renderKvSnapshotStats(stats)
+                if (!shouldPrompt) {
+                    Toast.makeText(
+                        this@ModelManagerActivity,
+                        R.string.kv_snapshot_empty_toast,
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    return@launch
+                }
+                AlertDialog.Builder(this@ModelManagerActivity)
+                    .setTitle(R.string.kv_snapshot_clear_confirm_title)
+                    .setMessage(
+                        getString(
+                            R.string.kv_snapshot_clear_confirm_message,
+                            stats.entryCount,
+                            ModelPrefsStore.formatKvSnapshotBytes(stats.totalBytes)
+                        )
+                    )
+                    .setPositiveButton(R.string.confirm) { _, _ ->
+                        btnClear.isEnabled = false
+                        lifecycleScope.launch {
+                            val updated = try {
+                                withContext(Dispatchers.IO) {
+                                    engine.clearKvSnapshots()
+                                    engine.readKvSnapshotStats()
+                                }
+                            } finally {
+                                if (!isDestroyed && !isFinishing) {
+                                    btnClear.isEnabled = true
+                                }
+                            }
+                            if (isDestroyed || isFinishing) return@launch
+                            renderKvSnapshotStats(updated)
+                            Toast.makeText(
+                                this@ModelManagerActivity,
+                                R.string.kv_snapshot_cleared_toast,
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
+                    .setNegativeButton(R.string.cancel, null)
+                    .show()
+            }
+        }
+        renderKvSnapshotStats(latestKvSnapshotStats)
+        refreshKvSnapshotStats()
+    }
+
+    private fun refreshKvSnapshotStats() {
+        lifecycleScope.launch(Dispatchers.IO) {
+            val stats = engine.readKvSnapshotStats()
+            withContext(Dispatchers.Main) {
+                if (!isDestroyed && !isFinishing) {
+                    renderKvSnapshotStats(stats)
+                }
+            }
+        }
+    }
+
+    private fun renderKvSnapshotStats(stats: ModelPrefsStore.KvSnapshotStats) {
+        latestKvSnapshotStats = stats
+        findViewById<TextView>(R.id.tv_kv_snapshot_usage).text = getString(
+            R.string.kv_snapshot_usage,
+            ModelPrefsStore.formatKvSnapshotBytes(stats.totalBytes),
+            ModelPrefsStore.formatKvSnapshotBytes(stats.maxBytes),
+            stats.entryCount
+        )
+        updateMemoryBudgetVisibility()
+    }
+
     private fun updateMemoryBudgetVisibility() {
         val isHexagonNpu = LlamaEngine.isBackendProbed() &&
             LlamaEngine.getActiveBackend().isHexagonNpu
+        val selectedModel = LlamaEngine.getSelectedModel(this)
         val isMoe = isHexagonNpu &&
-            LlamaEngine.getSelectedModel(this).expertsDirectory != null
+            selectedModel.expertsDirectory != null
         val elasticOn = LlamaEngine.isElasticResizeEnabled(this)
-        findViewById<View>(R.id.card_elastic_resize).visibility =
-            if (isMoe) View.VISIBLE else View.GONE
-        findViewById<View>(R.id.card_memory_budget).visibility =
-            if (isMoe && !elasticOn) View.VISIBLE else View.GONE
-        findViewById<View>(R.id.card_dma_pacing).visibility =
-            if (isHexagonNpu) View.VISIBLE else View.GONE
+
+        val elasticVisibility = if (isMoe) View.VISIBLE else View.GONE
+        findViewById<View>(R.id.card_elastic_resize).visibility = elasticVisibility
+        findViewById<View>(R.id.div_elastic_resize).visibility = elasticVisibility
+
+        // Collapse manual memory budget completely when Elastic Memory Resize is ON.
+        val budgetVisibility = if (isMoe && !elasticOn) View.VISIBLE else View.GONE
+        findViewById<View>(R.id.card_memory_budget).visibility = budgetVisibility
+        findViewById<View>(R.id.div_memory_budget).visibility = budgetVisibility
+        refreshMemoryBudgetUi()
+
+        val dmaVisibility = if (isHexagonNpu) View.VISIBLE else View.GONE
+        findViewById<View>(R.id.card_dma_pacing).visibility = dmaVisibility
+        findViewById<View>(R.id.div_dma_pacing).visibility = dmaVisibility
+
+        val kvVisibility = if (isMoe || latestKvSnapshotStats.totalBytes > 0L || latestKvSnapshotStats.entryCount > 0) {
+            View.VISIBLE
+        } else {
+            View.GONE
+        }
+        findViewById<View>(R.id.card_kv_snapshot).visibility = kvVisibility
+        findViewById<View>(R.id.div_kv_snapshot).visibility = kvVisibility
         refreshContextPresets()
     }
 
@@ -598,9 +1833,14 @@ class ModelManagerActivity : AppCompatActivity() {
 
     private fun selectModel(model: ModelInfo) {
         val previous = LlamaEngine.getSelectedModel(this)
-        if (localApiBusy) {
+        if (localApiBusy || benchmarkJob?.isActive == true) {
             modelAdapter.updateSelection(previous.id)
             Toast.makeText(this, R.string.toast_please_wait_model, Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (model.retired && modelAdapter.stateOf(model.id) != ModelRowState.READY) {
+            modelAdapter.updateSelection(previous.id)
+            Toast.makeText(this, R.string.model_retired_incomplete_toast, Toast.LENGTH_SHORT).show()
             return
         }
         if (model.id != previous.id) {
@@ -612,12 +1852,140 @@ class ModelManagerActivity : AppCompatActivity() {
         }
         updateMemoryBudgetVisibility()
         refreshImageParameters()
-        val notice = if (LlamaEngine.modelsExist(this, model)) {
-            getString(R.string.model_switched_lazy, model.displayName)
+        val notice = if (modelAdapter.stateOf(model.id) == ModelRowState.READY ||
+            modelAdapter.stateOf(model.id) == ModelRowState.UPDATE_AVAILABLE
+        ) {
+            getString(R.string.model_switched_lazy, ModelFamilyGroup.localizedDisplayName(this, model))
         } else {
             getString(R.string.model_not_downloaded_hint)
         }
         Toast.makeText(this, notice, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun setupOrphanedModelStorage() {
+        findViewById<MaterialButton>(R.id.btn_clean_orphaned_models).setOnClickListener {
+            confirmCleanOrphanedModelStorage()
+        }
+    }
+
+    private fun renderOrphanedModelStorage(orphans: List<ModelStorage.OrphanedModelDir>) {
+        latestOrphanedDirs = orphans
+        val card = findViewById<View>(R.id.card_orphaned_model_storage)
+        if (orphans.isEmpty()) {
+            card.visibility = View.GONE
+            return
+        }
+        val totalBytes = orphans.sumOf { it.sizeBytes }
+        val namesPreview = orphans.take(3).joinToString(", ") { it.dirName } +
+            if (orphans.size > 3) "…" else ""
+        findViewById<TextView>(R.id.tv_orphaned_models_title).text = getString(
+            R.string.orphaned_models_title,
+            StoragePreflight.formatStorageSize(totalBytes)
+        )
+        findViewById<TextView>(R.id.tv_orphaned_models_subtitle).text = getString(
+            R.string.orphaned_models_subtitle,
+            orphans.size,
+            namesPreview
+        )
+        findViewById<MaterialButton>(R.id.btn_clean_orphaned_models).isEnabled = !orphanedCleanupInProgress
+        card.visibility = View.VISIBLE
+    }
+
+    private fun confirmCleanOrphanedModelStorage() {
+        if (isDestroyed || isFinishing || orphanedCleanupInProgress) return
+        if (ModelStorage.isAnyDownloadActive()) {
+            Toast.makeText(this, R.string.clean_incomplete_downloads_busy, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val btn = findViewById<MaterialButton>(R.id.btn_clean_orphaned_models)
+        btn.isEnabled = false
+        lifecycleScope.launch {
+            val activeBackend = if (LlamaEngine.isBackendProbed()) LlamaEngine.getActiveBackend() else null
+            val orphans = try {
+                withContext(Dispatchers.IO) {
+                    ModelStorage.findOrphanedModelDirs(applicationContext, activeBackend)
+                }
+            } finally {
+                if (!isDestroyed && !isFinishing && !orphanedCleanupInProgress) {
+                    btn.isEnabled = true
+                }
+            }
+            if (isDestroyed || isFinishing) return@launch
+            renderOrphanedModelStorage(orphans)
+            if (orphans.isEmpty()) {
+                Toast.makeText(this@ModelManagerActivity, R.string.orphaned_models_clean_empty, Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            val totalBytes = orphans.sumOf { it.sizeBytes }
+            val details = orphans.joinToString("\n") { dir ->
+                "• ${dir.dirName} (${StoragePreflight.formatStorageSize(dir.sizeBytes)})"
+            }
+            orphanedStorageDialog?.dismiss()
+            val dialog = AlertDialog.Builder(this@ModelManagerActivity)
+                .setTitle(R.string.orphaned_models_confirm_title)
+                .setMessage(
+                    getString(
+                        R.string.orphaned_models_confirm_message,
+                        orphans.size,
+                        StoragePreflight.formatStorageSize(totalBytes),
+                        details
+                    )
+                )
+                .setPositiveButton(R.string.delete) { _, _ ->
+                    executeCleanOrphanedModelStorage(activeBackend)
+                }
+                .setNegativeButton(R.string.cancel, null)
+                .create()
+            dialog.setOnDismissListener {
+                if (orphanedStorageDialog === dialog) {
+                    orphanedStorageDialog = null
+                }
+            }
+            orphanedStorageDialog = dialog
+            dialog.show()
+        }
+    }
+
+    private fun executeCleanOrphanedModelStorage(activeBackend: RuntimeBackend?) {
+        if (isDestroyed || isFinishing || orphanedCleanupInProgress) return
+        if (ModelStorage.isAnyDownloadActive()) {
+            Toast.makeText(this, R.string.clean_incomplete_downloads_busy, Toast.LENGTH_SHORT).show()
+            return
+        }
+        orphanedCleanupInProgress = true
+        val btn = findViewById<MaterialButton>(R.id.btn_clean_orphaned_models)
+        btn.isEnabled = false
+        lifecycleScope.launch {
+            val (deletedCount, reclaimedBytes) = try {
+                withContext(Dispatchers.IO) {
+                    ModelStorage.deleteAllOrphanedModelDirs(
+                        context = applicationContext,
+                        activeBackend = activeBackend,
+                        isDownloadActiveProvider = ModelStorage::isAnyDownloadActive
+                    )
+                }
+            } finally {
+                orphanedCleanupInProgress = false
+                if (!isDestroyed && !isFinishing) {
+                    btn.isEnabled = true
+                }
+            }
+            if (isDestroyed || isFinishing) return@launch
+            if (deletedCount < 0) {
+                Toast.makeText(this@ModelManagerActivity, R.string.clean_incomplete_downloads_busy, Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            refreshStates()
+            Toast.makeText(
+                this@ModelManagerActivity,
+                getString(
+                    R.string.orphaned_models_clean_done,
+                    deletedCount,
+                    StoragePreflight.formatStorageSize(reclaimedBytes)
+                ),
+                Toast.LENGTH_SHORT
+            ).show()
+        }
     }
 
     private fun setupModelList() {
@@ -628,23 +1996,28 @@ class ModelManagerActivity : AppCompatActivity() {
             onDownload = { model -> requestDownload(model) },
             onPause = { ModelDownloadService.pause(this) },
             onResume = { model -> requestDownload(model) },
-            onDelete = { model -> confirmDelete(model) }
+            onDelete = { model -> confirmDelete(model) },
+            onToggleUncensored = ::onToggleModelUncensored,
         )
+        modelAdapter.setActiveBackend(if (LlamaEngine.isBackendProbed()) LlamaEngine.getActiveBackend() else null)
+        modelAdapter.setResidualAdapterStates(residualAdapterStates)
 
-        recyclerModels.layoutManager = LinearLayoutManager(this)
+        // ExpandedRecyclerView measures every model card inside the outer ScrollView
+        // (plain wrap_content RecyclerView clips at one viewport height). Disable
+        // internal vertical scrolling so the outer ScrollView owns all scroll gestures.
+        recyclerModels.layoutManager = object : LinearLayoutManager(this) {
+            override fun canScrollVertically(): Boolean = false
+        }
         recyclerModels.adapter = modelAdapter
-        // The list lives inside a ScrollView; a wrap_content RecyclerView there
-        // measures against the viewport height and clips the last row(s). A
-        // small unaveraged adapter keeps that from happening in the first
-        // place, so the explicit height freeze is enough.
+        (recyclerModels.itemAnimator as? SimpleItemAnimator)?.supportsChangeAnimations = false
         recyclerModels.isNestedScrollingEnabled = false
+        recyclerModels.overScrollMode = View.OVER_SCROLL_NEVER
         recyclerModels.setHasFixedSize(false)
         modelAdapter.setProgressTarget(ModelDownloadController.runningModelId())
     }
 
     /** Swap the list content when the language/image switch changes. */
     private fun rebuildModelList() {
-        val selected = LlamaEngine.getSelectedModel(this)
         modelAdapter = ModelAdapter(
             models = modelsForMode(),
             selectedModelId = selectedModelForMode()?.id ?: "",
@@ -652,8 +2025,11 @@ class ModelManagerActivity : AppCompatActivity() {
             onDownload = { model -> requestDownload(model) },
             onPause = { ModelDownloadService.pause(this) },
             onResume = { model -> requestDownload(model) },
-            onDelete = { model -> confirmDelete(model) }
+            onDelete = { model -> confirmDelete(model) },
+            onToggleUncensored = ::onToggleModelUncensored,
         )
+        modelAdapter.setActiveBackend(if (LlamaEngine.isBackendProbed()) LlamaEngine.getActiveBackend() else null)
+        modelAdapter.setResidualAdapterStates(residualAdapterStates)
         recyclerModels.adapter = modelAdapter
         // The running id may belong to the other family.
         modelAdapter.setProgressTarget(ModelDownloadController.runningModelId())
@@ -677,8 +2053,12 @@ class ModelManagerActivity : AppCompatActivity() {
             if (imageMode) View.GONE else View.VISIBLE
         findViewById<View>(R.id.group_image_settings).visibility =
             if (imageMode) View.VISIBLE else View.GONE
+        updateModeToggleStyles(imageMode)
         rebuildModelList()
         refreshImageParameters()
+        if (!imageMode) {
+            refreshKvSnapshotStats()
+        }
     }
 
     // ------------------------------------------------------------------
@@ -883,33 +2263,138 @@ class ModelManagerActivity : AppCompatActivity() {
         val status = ModelDownloadController.status.value
         val running = status as? ModelDownloadController.Status.Running
         val paused = status as? ModelDownloadController.Status.Paused
-        val models = modelsForMode()
+        val probed = LlamaEngine.isBackendProbed()
+        val activeBackend = LlamaEngine.getActiveBackend()
+        val currentImageMode = imageMode
         val loadedId = LlamaEngine.loadedModelId
         refreshStatesJob?.cancel()
         refreshStatesJob = lifecycleScope.launch {
-            val states = withContext(Dispatchers.IO) {
-                models.associate { model ->
-                    val ui = when {
-                        runningId == model.id ->
-                            ModelRowUi(ModelRowState.DOWNLOADING, running?.fraction ?: 0f, running?.message)
-                        LlamaEngine.hasBundleUpdate(this@ModelManagerActivity, model) ->
-                            ModelRowUi(ModelRowState.UPDATE_AVAILABLE)
-                        LlamaEngine.modelsExist(this@ModelManagerActivity, model) ->
+            // Phase 1: fast stat-only scan (< 5 ms, ZERO SHA-256 hashing) so the
+            // list renders Downloaded / Not Downloaded states instantaneously.
+            data class FastRefreshResult(
+                val models: List<ModelInfo>,
+                val selectedId: String,
+                val states: Map<String, ModelRowUi>,
+            )
+            val fast = withContext(Dispatchers.IO) {
+                val resolvedModels = if (!probed) {
+                    emptyList()
+                } else {
+                    ModelInfo.availableModelsFor(
+                        backend = activeBackend,
+                        includeInstalledRetired = { retiredModel ->
+                            ModelStorage.hasAnyLocalFiles(applicationContext, retiredModel)
+                        }
+                    ).filter { it.isImage == currentImageMode }
+                }
+                val initialStates = resolvedModels.associate { model ->
+                    val ui = if (model.retired) {
+                        if (LlamaEngine.modelsExist(applicationContext, model)) {
                             ModelRowUi(ModelRowState.READY)
-                        else -> {
-                            val progress = LlamaEngine.partialDownloadProgress(this@ModelManagerActivity, model)
-                                ?: paused?.takeIf { it.modelId == model.id }?.progress
-                            if (progress != null) {
-                                ModelRowUi(ModelRowState.PAUSED, progress.fraction, progress.message)
-                            } else {
-                                ModelRowUi(ModelRowState.NOT_DOWNLOADED)
+                        } else {
+                            ModelRowUi(ModelRowState.PAUSED)
+                        }
+                    } else {
+                        when {
+                            runningId == model.id ->
+                                ModelRowUi(ModelRowState.DOWNLOADING, running?.fraction ?: 0f, running?.message)
+                            LlamaEngine.modelsExist(applicationContext, model) ->
+                                ModelRowUi(ModelRowState.READY)
+                            else -> {
+                                val progress = LlamaEngine.partialDownloadProgress(applicationContext, model)
+                                    ?: paused?.takeIf { it.modelId == model.id }?.progress
+                                if (progress != null) {
+                                    ModelRowUi(ModelRowState.PAUSED, progress.fraction, progress.message)
+                                } else {
+                                    ModelRowUi(ModelRowState.NOT_DOWNLOADED)
+                                }
                             }
                         }
                     }.copy(running = loadedId == model.id)
                     model.id to ui
                 }
+                val selected = LlamaEngine.getSelectedModel(applicationContext)
+                val resolvedSelectedId = if (selected.isImage == currentImageMode) selected.id else ""
+                FastRefreshResult(resolvedModels, resolvedSelectedId, initialStates)
             }
-            modelAdapter.setStates(states)
+            coroutineContext.ensureActive()
+            if (isDestroyed || isFinishing) return@launch
+            modelAdapter.setActiveBackend(if (probed) activeBackend else null)
+            modelAdapter.updateModelsAndStates(
+                newModels = fast.models,
+                selectedId = fast.selectedId,
+                newStates = fast.states
+            )
+
+            // Phase 2: async bundle-update digest check (backed by persistent
+            // SHA-256 fingerprint cache), per-family residual adapter verification,
+            // and orphaned model directory scan.
+            data class DeepRefreshResult(
+                val updateAvailableIds: Set<String>,
+                val verifiedResidualByFamily: Map<String, Boolean>,
+                val orphans: List<ModelStorage.OrphanedModelDir>,
+            )
+            val deep = withContext(Dispatchers.IO) {
+                ModelStorage.ensureDigestCacheLoaded(applicationContext)
+                val updateIds = LinkedHashSet<String>()
+                for (model in fast.models) {
+                    coroutineContext.ensureActive()
+                    if (model.retired) continue
+                    val currentUi = fast.states[model.id] ?: continue
+                    if (currentUi.state != ModelRowState.READY) continue
+                    if (LlamaEngine.hasBundleUpdate(applicationContext, model)) {
+                        updateIds.add(model.id)
+                    }
+                }
+                val verifiedResidual = LinkedHashMap<String, Boolean>()
+                if (probed && activeBackend.isHexagonNpu && !currentImageMode) {
+                    val filesDir = applicationContext.filesDir
+                    val seenFamilies = HashSet<String>()
+                    for (model in fast.models) {
+                        coroutineContext.ensureActive()
+                        val spec = ResidualAdapterManager.adapterForModelId(model.id) ?: continue
+                        if (!seenFamilies.add(spec.key)) continue
+                        val prefEnabled = LlamaEngine.isResidualAdapterEnabled(applicationContext, model.id)
+                        verifiedResidual[spec.key] = ResidualAdapterManager.isEffectiveUiSwitchChecked(
+                            filesDir = filesDir,
+                            modelId = model.id,
+                            prefEnabled = prefEnabled,
+                        )
+                    }
+                }
+                coroutineContext.ensureActive()
+                val resolvedOrphans = if (probed) {
+                    ModelStorage.findOrphanedModelDirs(applicationContext, activeBackend)
+                } else {
+                    emptyList()
+                }
+                DeepRefreshResult(updateIds, verifiedResidual, resolvedOrphans)
+            }
+            coroutineContext.ensureActive()
+            if (isDestroyed || isFinishing) return@launch
+            for (id in deep.updateAvailableIds) {
+                if (modelAdapter.stateOf(id) == ModelRowState.READY) {
+                    modelAdapter.updateRow(
+                        id,
+                        ModelRowUi(
+                            state = ModelRowState.UPDATE_AVAILABLE,
+                            running = LlamaEngine.loadedModelId == id
+                        )
+                    )
+                }
+            }
+            val activeBusy = residualAdapterJobs.entries
+                .filter { it.value.isActive }
+                .mapTo(HashSet()) { it.key }
+            val mergedResidual = ModelCardUncensoredState.mergeVerifiedStates(
+                verifiedByFamily = deep.verifiedResidualByFamily,
+                activeBusyFamilies = activeBusy,
+                previousStates = residualAdapterStates,
+            )
+            residualAdapterStates.clear()
+            residualAdapterStates.putAll(mergedResidual)
+            modelAdapter.setResidualAdapterStates(residualAdapterStates)
+            renderOrphanedModelStorage(deep.orphans)
         }
     }
 
@@ -971,8 +2456,8 @@ class ModelManagerActivity : AppCompatActivity() {
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 ModelDownloadController.busyEvents.collect { busy ->
-                    val running = ModelInfo.findModelFor(busy.runningModelId, LlamaEngine.getActiveBackend())
-                        ?: ModelInfo.AVAILABLE_MODELS.firstOrNull { it.id == busy.runningModelId }
+                    val running = ModelInfo.findModelFor(busy.runningModelId, LlamaEngine.getActiveBackend(), includeRetired = true)
+                        ?: ModelInfo.ALL_KNOWN_MODELS.firstOrNull { it.id == busy.runningModelId }
                     Toast.makeText(
                         this@ModelManagerActivity,
                         getString(
@@ -987,31 +2472,71 @@ class ModelManagerActivity : AppCompatActivity() {
     }
 
     private fun requestDownload(model: ModelInfo) {
+        if (model.retired) {
+            Toast.makeText(this, R.string.model_retired_download_disabled, Toast.LENGTH_SHORT).show()
+            return
+        }
         if (ModelDownloadController.isRunning) {
             Toast.makeText(this, R.string.toast_downloading, Toast.LENGTH_SHORT).show()
             return
         }
+        if (downloadPreflightInProgress) return
+        downloadPreflightInProgress = true
         lifecycleScope.launch {
-            // Wait until native backend probing finishes so a non-Snapdragon phone
-            // never starts downloading an HTP-tiled bundle before switching to the
-            // standard GGUF repository.
-            LlamaEngine.awaitBackendProbed()
-            val resolved = ModelInfo.findModelFor(model.id, LlamaEngine.getActiveBackend())
-                ?: return@launch
-            val (exists, hasUpdate) = withContext(Dispatchers.IO) {
-                LlamaEngine.modelsExist(this@ModelManagerActivity, resolved) to
-                    LlamaEngine.hasBundleUpdate(this@ModelManagerActivity, resolved)
-            }
-            if (exists && !hasUpdate) {
-                Toast.makeText(this@ModelManagerActivity, R.string.toast_already_downloaded, Toast.LENGTH_SHORT).show()
-                return@launch
-            }
+            try {
+                // Wait until native backend probing finishes so a non-Snapdragon phone
+                // never starts downloading an HTP-tiled bundle before switching to the
+                // standard GGUF repository.
+                LlamaEngine.awaitBackendProbed()
+                val resolved = ModelInfo.findModelFor(model.id, LlamaEngine.getActiveBackend())
+                    ?: return@launch
+                val (exists, hasUpdate) = withContext(Dispatchers.IO) {
+                    LlamaEngine.modelsExist(this@ModelManagerActivity, resolved) to
+                        LlamaEngine.hasBundleUpdate(this@ModelManagerActivity, resolved)
+                }
+                if (isDestroyed || isFinishing) return@launch
+                if (exists && !hasUpdate) {
+                    Toast.makeText(this@ModelManagerActivity, R.string.toast_already_downloaded, Toast.LENGTH_SHORT).show()
+                    return@launch
+                }
 
-            if (pendingDownloadModelId == null) {
-                pendingDownloadModelId = resolved.id
-                downloadNotificationPrompt.request()
+                val spaceDecision = withContext(Dispatchers.IO) {
+                    StoragePreflight.checkModelDownloadSpace(applicationContext, resolved)
+                }
+                if (isDestroyed || isFinishing) return@launch
+                if (!spaceDecision.hasEnoughSpace) {
+                    showInsufficientStorageDialog(resolved.displayName, spaceDecision)
+                    return@launch
+                }
+
+                if (pendingDownloadModelId == null) {
+                    pendingDownloadModelId = resolved.id
+                    downloadNotificationPrompt.request()
+                }
+            } finally {
+                downloadPreflightInProgress = false
             }
         }
+    }
+
+    private fun showInsufficientStorageDialog(
+        modelName: String,
+        decision: StoragePreflight.SpaceDecision
+    ) {
+        if (isDestroyed || isFinishing) return
+        AlertDialog.Builder(this)
+            .setTitle(R.string.storage_preflight_title)
+            .setMessage(
+                getString(
+                    R.string.storage_preflight_message,
+                    modelName,
+                    StoragePreflight.formatStorageSize(decision.requiredBytesWithMargin),
+                    StoragePreflight.formatStorageSize(decision.availableBytes),
+                    StoragePreflight.formatStorageSize(decision.deficitBytes)
+                )
+            )
+            .setPositiveButton(R.string.storage_preflight_ok, null)
+            .show()
     }
 
     private fun startDownloadForModel(modelId: String, knownHasUpdate: Boolean? = null) {
@@ -1035,6 +2560,10 @@ class ModelManagerActivity : AppCompatActivity() {
     }
 
     private fun confirmDelete(model: ModelInfo) {
+        if (benchmarkJob?.isActive == true) {
+            Toast.makeText(this, R.string.toast_please_wait_model, Toast.LENGTH_SHORT).show()
+            return
+        }
         AlertDialog.Builder(this)
             .setTitle(R.string.delete_dialog_title)
             .setMessage(getString(R.string.delete_dialog_message, model.displayName, model.ggufFileName))
@@ -1064,11 +2593,25 @@ class ModelManagerActivity : AppCompatActivity() {
             // deleting a fully downloaded model left its shared-file claims
             // behind, and the last 6 GB claim could then never be released.
             val deletedDir = dir.exists() && dir.deleteRecursively()
+            ModelStorage.invalidateDigestCacheUnder(applicationContext, dir)
             val releasedExtras = releaseOwnedExtras(model)
             val deleted = deletedDir || releasedExtras
+            val stillPresent = ModelStorage.hasAnyLocalFiles(applicationContext, model)
+            if (model.retired && !stillPresent) {
+                val storedId = ModelPrefsStore.prefs(applicationContext)
+                    .getString(ModelPrefsStore.KEY_SELECTED_MODEL, null)
+                if (storedId == model.id) {
+                    val fallback = ModelInfo.defaultModelFor(LlamaEngine.getActiveBackend())
+                    LlamaEngine.setSelectedModel(applicationContext, fallback.id)
+                    LlamaEngine.markModelSwitched(applicationContext)
+                }
+            }
             withContext(Dispatchers.Main) {
+                if (isDestroyed || isFinishing) return@withContext
                 val paused = ModelDownloadController.status.value as? ModelDownloadController.Status.Paused
                 if (paused?.modelId == model.id) ModelDownloadController.acknowledge()
+                updateMemoryBudgetVisibility()
+                refreshLocalApi()
                 refreshStates()
                 val messageRes = if (deleted) R.string.model_files_deleted else R.string.toast_no_files_to_delete
                 Toast.makeText(this@ModelManagerActivity, messageRes, Toast.LENGTH_SHORT).show()
@@ -1094,6 +2637,10 @@ class ModelManagerActivity : AppCompatActivity() {
         // Selection may have changed on the home page.
         modelAdapter.updateSelection(selectedModelForMode()?.id ?: "")
         updateMemoryBudgetVisibility()
+        refreshKvSnapshotStats()
+        if (findViewById<View>(R.id.settings_local_api_panel).isVisible || localApiPort > 0) {
+            refreshLocalApi()
+        }
         refreshStates()
     }
 
@@ -1107,6 +2654,28 @@ class ModelManagerActivity : AppCompatActivity() {
         }
     }
 
+    override fun onDestroy() {
+        for (job in residualAdapterJobs.values) {
+            job.cancel()
+        }
+        residualAdapterJobs.clear()
+        if (benchmarkJob?.isActive == true) {
+            engine.cancelGeneration()
+            benchmarkJob?.cancel()
+        }
+        benchmarkJob = null
+        benchmarkDialog?.dismiss()
+        benchmarkDialog = null
+        logViewerDialog?.dismiss()
+        logViewerDialog = null
+        orphanedStorageDialog?.dismiss()
+        orphanedStorageDialog = null
+        localApiConfigDialog?.dismiss()
+        localApiConfigDialog = null
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        super.onDestroy()
+    }
+
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         if (downloadNotificationPrompt.awaitingSystemResult) {
@@ -1115,6 +2684,12 @@ class ModelManagerActivity : AppCompatActivity() {
     }
 
     companion object {
+        internal fun resolveFreshKvSnapshotClearDecision(
+            readFresh: () -> ModelPrefsStore.KvSnapshotStats,
+        ): Pair<ModelPrefsStore.KvSnapshotStats, Boolean> {
+            val fresh = readFresh()
+            return fresh to fresh.hasCachedSnapshots
+        }
         private val TAG = ModelManagerActivity::class.java.simpleName
         private const val KEY_CONFIG_MODE_IMAGE = "config_mode_image"
         private const val KEY_PENDING_DOWNLOAD_MODEL_ID = "pending_download_model_id"

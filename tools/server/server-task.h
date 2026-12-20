@@ -26,6 +26,7 @@ enum server_task_type {
     SERVER_TASK_TYPE_SLOT_ERASE,
     SERVER_TASK_TYPE_GET_LORA,
     SERVER_TASK_TYPE_SET_LORA,
+    SERVER_TASK_TYPE_SET_RESIDUAL_PROJ,
 };
 
 // TODO: change this to more generic "response_format" to replace the "format_response_*" in server-common
@@ -63,6 +64,7 @@ struct task_params {
 
     // number of prompt tokens before the latest user message
     int32_t n_before_user = -1;
+    int32_t n_before_gen_think = -1;
 
     int64_t t_max_prompt_ms  = -1; // TODO: implement
     int64_t t_max_predict_ms = -1; // if positive, limit the generation phase to this time limit
@@ -166,6 +168,13 @@ struct server_task {
 
     // used by SERVER_TASK_TYPE_SET_LORA
     std::map<int, float> set_lora; // mapping adapter ID -> scale
+
+    // used by SERVER_TASK_TYPE_SET_RESIDUAL_PROJ
+    struct residual_proj_action {
+        std::string path;
+        float scale = 0.0f;
+    };
+    residual_proj_action residual_proj;
 
     server_task() = default;
 
@@ -562,6 +571,13 @@ struct server_task_result_get_lora : server_task_result {
 };
 
 struct server_task_result_apply_lora : server_task_result {
+    virtual json to_json() override;
+};
+
+struct server_task_result_set_residual_proj : server_task_result {
+    bool ok            = false;
+    bool state_changed = false;
+
     virtual json to_json() override;
 };
 

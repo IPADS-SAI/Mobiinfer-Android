@@ -1,0 +1,559 @@
+package com.mobiinfer.demo
+
+import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Test
+import java.io.BufferedReader
+import java.io.IOException
+import java.io.StringReader
+import java.net.InetSocketAddress
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+
+class LocalServerChatClientTest {
+
+    private fun withLoopbackServer(
+        configure: (HttpServer) -> Unit,
+        block: suspend CoroutineScope.(port: Int) -> Unit,
+    ) {
+        val executor = Executors.newCachedThreadPool { r ->
+            Thread(r, "test-loopback-http").apply { isDaemon = true }
+        }
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.executor = executor
+        configure(server)
+        server.start()
+        try {
+            runBlocking {
+                block(server.address.port)
+            }
+        } finally {
+            server.stop(0)
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun buildLoopbackUrlStrictlyEnforcesLoopbackHostAndValidPort() {
+        val valid = LocalServerChatClient.buildLoopbackUrl("127.0.0.1", 8080, "/v1/chat/completions")
+        assertEquals("http://127.0.0.1:8080/v1/chat/completions", valid.toString())
+
+        val rejectedHosts = listOf(
+            "0.0.0.0",
+            "localhost",
+            "203.0.113.10",
+            "example.com",
+            "[::1]",
+            "127.0.0.1@example.com",
+            "",
+        )
+        for (badHost in rejectedHosts) {
+            try {
+                LocalServerChatClient.buildLoopbackUrl(badHost, 8080, "/v1/status")
+                fail("Expected IllegalArgumentException for non-loopback host '$badHost'")
+            } catch (_: IllegalArgumentException) {
+                // expected fail-closed rejection
+            }
+        }
+
+        for (badPort in listOf(0, 80, 1023, 65536, -1)) {
+            try {
+                LocalServerChatClient.buildLoopbackUrl("127.0.0.1", badPort, "/v1/status")
+                fail("Expected IllegalArgumentException for port $badPort")
+            } catch (_: IllegalArgumentException) {
+                // expected
+            }
+        }
+    }
+
+    @Test
+    fun serializeChatRequestIsDeterministicAcrossTurnsAndSupportsMultimodalToolsAndSampling() {
+        val toolSchema = """[{"type":"function","function":{"name":"generate_image","parameters":{"type":"object","properties":{"prompt":{"type":"string"}}}}}]"""
+        val turn1Messages = listOf(
+            LocalServerChatClient.ChatMessage.System("You are concise."),
+            LocalServerChatClient.ChatMessage.User(
+                text = "Describe this picture",
+                imageDataUris = listOf("data:image/jpeg;base64,/9j/4AAQSkZJRg=="),
+            ),
+        )
+        val req1 = LocalServerChatClient.ChatCompletionRequest(
+            model = "qwen4-35b-a3b-q2k",
+            messages = turn1Messages,
+            maxTokens = 512,
+            enableThinking = true,
+            toolsRawJson = toolSchema,
+            sampling = LocalServerChatClient.SamplingOptions(
+                temperature = 0.0f,
+                topK = 1,
+                topP = 1.0f,
+                repeatPenalty = 1.0f,
+                seed = 42L,
+            ),
+        )
+        val json1a = LocalServerChatClient.serializeChatRequest(req1)
+        val json1b = LocalServerChatClient.serializeChatRequest(req1)
+        assertEquals("Serialization must be 100% deterministic", json1a, json1b)
+
+        // Verify Turn 2 preserves the exact Turn 1 prefix inside messages[] for KV reuse.
+        val req2 = req1.copy(
+            messages = turn1Messages + listOf(
+                LocalServerChatClient.ChatMessage.Assistant(
+                    content = null,
+                    toolCalls = listOf(
+                        LocalServerChatClient.ToolCall(
+                            id = "call_0",
+                            name = "generate_image",
+                            arguments = """{"prompt":"sunset"}""",
+                        )
+                    ),
+                ),
+                LocalServerChatClient.ChatMessage.Tool(
+                    toolCallId = "call_0",
+                    name = "generate_image",
+                    content = """{"status":"ok"}""",
+                ),
+                LocalServerChatClient.ChatMessage.User("Now summarize in one sentence."),
+            ),
+            sampling = LocalServerChatClient.SamplingOptions(
+                temperature = 0.6f,
+                topK = 40,
+                topP = 0.95f,
+                repeatPenalty = 1.1f,
+            ),
+        )
+        val json2 = LocalServerChatClient.serializeChatRequest(req2)
+
+        val msgPrefix1 = json1a.substringAfter("\"messages\":[").substringBefore("],\"max_tokens\"")
+        val msgPrefix2 = json2.substringAfter("\"messages\":[").substringBefore("],\"max_tokens\"")
+        assertTrue("Turn 2 messages must start with byte-identical Turn 1 prefix", msgPrefix2.startsWith(msgPrefix1))
+
+        // Verify parsed structure for both greedy (0.0) and interactive (0.6).
+        val parsed1 = LocalServerChatClient.MinimalJson.parse(json1a) as Map<*, *>
+        assertEquals(true, parsed1["stream"])
+        assertEquals(true, parsed1["mobi_progress"])
+        assertEquals(0.0, (parsed1["temperature"] as Number).toDouble(), 1e-6)
+        assertEquals(1L, parsed1["top_k"])
+        assertEquals(42L, parsed1["seed"])
+        val kwargs1 = parsed1["chat_template_kwargs"] as Map<*, *>
+        assertEquals(true, kwargs1["enable_thinking"])
+        val msgs1 = parsed1["messages"] as List<*>
+        val user1 = msgs1[1] as Map<*, *>
+        val parts1 = user1["content"] as List<*>
+        assertEquals("image_url", (parts1[0] as Map<*, *>)["type"])
+        assertEquals("text", (parts1[1] as Map<*, *>)["type"])
+
+        val parsed2 = LocalServerChatClient.MinimalJson.parse(json2) as Map<*, *>
+        assertEquals(0.6, (parsed2["temperature"] as Number).toDouble(), 1e-6)
+        assertEquals(40L, parsed2["top_k"])
+        assertEquals(0.95, (parsed2["top_p"] as Number).toDouble(), 1e-6)
+        assertEquals(1.1, (parsed2["repeat_penalty"] as Number).toDouble(), 1e-6)
+        assertNull(parsed2["seed"])
+    }
+
+    @Test
+    fun streamChatCompletionSendsAuthHeadersAndParsesProgressReasoningContentToolCallsUtf8AndTimings() {
+        val capturedAuth = AtomicReference<String?>()
+        val capturedClient = AtomicReference<String?>()
+        val capturedBody = AtomicReference<String?>()
+        val token = "loopback-internal-session-token-9f8e7d"
+
+        withLoopbackServer(
+            configure = { server ->
+                server.createContext("/v1/chat/completions") { exchange ->
+                    capturedAuth.set(exchange.requestHeaders.getFirst("Authorization"))
+                    capturedClient.set(exchange.requestHeaders.getFirst("X-MobiInfer-Client"))
+                    capturedBody.set(exchange.requestBody.readBytes().toString(StandardCharsets.UTF_8))
+
+                    exchange.responseHeaders.add("Content-Type", "text/event-stream; charset=utf-8")
+                    exchange.sendResponseHeaders(200, 0)
+                    exchange.responseBody.use { out ->
+                        val chunks = listOf(
+                            ": keepalive\n\n",
+                            "data: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":null}}],\"prompt_progress\":{\"total\":256,\"cache\":64,\"processed\":128,\"time_ms\":42}}\n\n",
+                            "data: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":null}}],\"prompt_progress\":{\"total\":256,\"cache\":64,\"processed\":256,\"time_ms\":85}}\n\n",
+                            "data: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"reasoning_content\":\"Let me think... \"}}]}\n\n",
+                            "data: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"reasoning_content\":\"done.\"}}]}\n\n",
+                            // Multi-byte UTF-8 CJK + escaped emoji surrogate pair across chunks.
+                            "data: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"content\":\"你好，世界\"}}]}\n\n",
+                            "data: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"content\":\" \\uD83D\\uDE80!\"}}]}\n\n",
+                            "data: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_img_1\",\"type\":\"function\",\"function\":{\"name\":\"generate_image\",\"arguments\":\"{\\\"prompt\\\":\"}}]}}]}\n\n",
+                            "data: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"cat\\\"}\"}}]}}]}\n\n",
+                            "data: {\"choices\":[{\"finish_reason\":\"tool_calls\",\"index\":0,\"delta\":{}}]}\n\n",
+                            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":256,\"completion_tokens\":32,\"total_tokens\":288,\"prompt_tokens_details\":{\"cached_tokens\":64}},\"timings\":{\"cache_n\":64,\"prompt_n\":192,\"prompt_ms\":85.5,\"prompt_per_second\":2245.6,\"predicted_n\":32,\"predicted_ms\":1020.0,\"predicted_per_second\":31.37,\"draft_n\":28,\"draft_n_accepted\":21,\"vision_encode_ms\":140.2}}\n\n",
+                            "data: [DONE]\n\n",
+                        )
+                        for (chunk in chunks) {
+                            out.write(chunk.toByteArray(StandardCharsets.UTF_8))
+                            out.flush()
+                        }
+                    }
+                }
+            }
+        ) { port ->
+            val events = mutableListOf<LocalServerChatClient.StreamEvent>()
+            val completed = LocalServerChatClient.streamChatCompletion(
+                port = port,
+                internalToken = token,
+                request = LocalServerChatClient.ChatCompletionRequest(
+                    model = "qwen4-35b-a3b-q2k",
+                    messages = listOf(LocalServerChatClient.ChatMessage.User("Draw a cat")),
+                    sampling = LocalServerChatClient.SamplingOptions(temperature = 0.6f),
+                ),
+            ) { ev ->
+                events += ev
+            }
+
+            assertEquals("Bearer $token", capturedAuth.get())
+            assertEquals("app", capturedClient.get())
+            val reqJson = LocalServerChatClient.MinimalJson.parse(capturedBody.get()!!) as Map<*, *>
+            assertEquals(true, reqJson["mobi_progress"])
+            assertEquals(true, reqJson["stream"])
+
+            val progresses = events.filterIsInstance<LocalServerChatClient.StreamEvent.PrefillProgress>()
+            assertEquals(2, progresses.size)
+            assertEquals(128, progresses[0].processed)
+            assertEquals(256, progresses[0].total)
+            assertEquals(64, progresses[0].cache)
+            assertEquals(42L, progresses[0].timeMs)
+            assertEquals(256, progresses[1].processed)
+
+            val reasoning = events.filterIsInstance<LocalServerChatClient.StreamEvent.ReasoningDelta>()
+                .joinToString("") { it.text }
+            assertEquals("Let me think... done.", reasoning)
+
+            val content = events.filterIsInstance<LocalServerChatClient.StreamEvent.ContentDelta>()
+                .joinToString("") { it.text }
+            assertEquals("你好，世界 \uD83D\uDE80!", content)
+
+            assertEquals("tool_calls", completed.finishReason)
+            assertEquals(1, completed.toolCalls.size)
+            assertEquals("call_img_1", completed.toolCalls[0].id)
+            assertEquals("generate_image", completed.toolCalls[0].name)
+            assertEquals("""{"prompt":"cat"}""", completed.toolCalls[0].arguments)
+
+            val timings = completed.timings
+            assertNotNull(timings)
+            assertEquals(192, timings!!.promptN)
+            assertEquals(32, timings.predictedN)
+            assertEquals(31.37, timings.predictedPerSecond, 1e-3)
+            assertEquals(21, timings.draftNAccepted)
+            assertEquals(140.2, timings.visionEncodeMs, 1e-3)
+
+            val usage = completed.usage
+            assertNotNull(usage)
+            assertEquals(256, usage!!.promptTokens)
+            assertEquals(32, usage.completionTokens)
+            assertEquals(288, usage.totalTokens)
+            assertEquals(64, usage.cachedTokens)
+
+            // Final event emitted to callback must be Completed.
+            assertEquals(completed, events.last())
+        }
+    }
+
+    @Test
+    fun streamChatCompletionMidStreamCancellationClosesSocketPromptly() {
+        val firstTokenDelivered = CountDownLatch(1)
+        val serverSawDisconnect = CountDownLatch(1)
+        val serverLoopExited = AtomicBoolean(false)
+
+        withLoopbackServer(
+            configure = { server ->
+                server.createContext("/v1/chat/completions") { exchange ->
+                    exchange.requestBody.readBytes()
+                    exchange.responseHeaders.add("Content-Type", "text/event-stream; charset=utf-8")
+                    exchange.sendResponseHeaders(200, 0)
+                    try {
+                        exchange.responseBody.use { out ->
+                            val first = "data: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"content\":\"first\"}}]}\n\n"
+                            out.write(first.toByteArray(StandardCharsets.UTF_8))
+                            out.flush()
+                            // Keep dripping bytes until peer closes the TCP connection.
+                            val pad = ": ping\n\n".toByteArray(StandardCharsets.UTF_8)
+                            for (i in 0 until 200) {
+                                Thread.sleep(25)
+                                out.write(pad)
+                                out.flush()
+                            }
+                        }
+                    } catch (_: Throwable) {
+                        serverSawDisconnect.countDown()
+                    } finally {
+                        serverLoopExited.set(true)
+                        serverSawDisconnect.countDown()
+                    }
+                }
+            }
+        ) { port ->
+            val cancelled = AtomicBoolean(false)
+            val job = launch(Dispatchers.Default) {
+                try {
+                    LocalServerChatClient.streamChatCompletion(
+                        port = port,
+                        internalToken = "tok-cancel-test",
+                        request = LocalServerChatClient.ChatCompletionRequest(
+                            model = "qwen4-35b-a3b-q2k",
+                            messages = listOf(LocalServerChatClient.ChatMessage.User("Stream forever")),
+                        ),
+                        readTimeoutMs = 15_000,
+                    ) { ev ->
+                        if (ev is LocalServerChatClient.StreamEvent.ContentDelta) {
+                            firstTokenDelivered.countDown()
+                        }
+                    }
+                } catch (_: CancellationException) {
+                    cancelled.set(true)
+                    throw CancellationException("propagated")
+                }
+            }
+
+            assertTrue("first token should arrive promptly", firstTokenDelivered.await(3, TimeUnit.SECONDS))
+            val cancelStartMs = System.nanoTime() / 1_000_000L
+            job.cancel()
+            job.join()
+            val cancelElapsedMs = (System.nanoTime() / 1_000_000L) - cancelStartMs
+
+            assertTrue("coroutine must observe CancellationException", cancelled.get())
+            assertTrue("cancellation must unblock rapidly (<1500 ms, was ${cancelElapsedMs} ms)", cancelElapsedMs < 1_500L)
+            assertTrue("server must observe closed client socket", serverSawDisconnect.await(3, TimeUnit.SECONDS))
+            assertTrue(serverLoopExited.get())
+        }
+    }
+
+    @Test
+    fun fetchStatusParsesExternalBusySnapshotAndFailsSoftOnErrorsOrTimeout() {
+        val capturedAuth = AtomicReference<String?>()
+        val token = "tok-status-check"
+
+        withLoopbackServer(
+            configure = { server ->
+                server.createContext("/v1/status") { exchange ->
+                    capturedAuth.set(exchange.requestHeaders.getFirst("Authorization"))
+                    val body = """
+                        {
+                          "ready": true,
+                          "state": "busy",
+                          "active_source": "external",
+                          "bound_host": "0.0.0.0",
+                          "bound_port": 8080,
+                          "lan_enabled": true,
+                          "thinking": true,
+                          "model_id": "qwen4-35b-a3b-q2k",
+                          "moe_slots": {"cur": 120, "max": 172, "width": 172, "pressure_tier": 1}
+                        }
+                    """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+                    exchange.responseHeaders.add("Content-Type", "application/json")
+                    exchange.sendResponseHeaders(200, body.size.toLong())
+                    exchange.responseBody.use { it.write(body) }
+                }
+            }
+        ) { port ->
+            val snap = LocalServerChatClient.fetchStatus(port, token)
+            assertNotNull(snap)
+            assertEquals("Bearer $token", capturedAuth.get())
+            assertTrue(snap!!.ready)
+            assertEquals("busy", snap.state)
+            assertEquals("external", snap.activeSource)
+            assertTrue(snap.isBusy)
+            assertTrue(snap.isExternalBusy)
+            assertTrue(snap.lanEnabled)
+            assertTrue(snap.thinking)
+            assertEquals("qwen4-35b-a3b-q2k", snap.modelId)
+            assertEquals(120, snap.moeSlotsCur)
+            assertEquals(172, snap.moeSlotsMax)
+            assertEquals(1, snap.pressureTier)
+        }
+
+        // Slow server exceeding timeout must fail-soft to null quickly.
+        withLoopbackServer(
+            configure = { server ->
+                server.createContext("/v1/status") { exchange ->
+                    try {
+                        Thread.sleep(1_500)
+                    } catch (_: InterruptedException) {
+                    }
+                    exchange.sendResponseHeaders(200, -1)
+                    exchange.close()
+                }
+            }
+        ) { port ->
+            val snap = LocalServerChatClient.fetchStatus(port, token, timeoutMs = 150)
+            assertNull("timed-out status fetch must fail-soft to null", snap)
+        }
+
+        // Non-loopback host must still fail-closed (throw IllegalArgumentException).
+        runBlocking {
+            try {
+                LocalServerChatClient.fetchStatus(8080, token, host = "203.0.113.55")
+                fail("Expected IllegalArgumentException for non-loopback host")
+            } catch (_: IllegalArgumentException) {
+                // expected
+            }
+        }
+    }
+
+    @Test
+    fun streamChatCompletionThrowsTypedHttpExceptionOnNon200() {
+        withLoopbackServer(
+            configure = { server ->
+                server.createContext("/v1/chat/completions") { exchange ->
+                    exchange.requestBody.readBytes()
+                    val err = """{"error":{"message":"Unauthorized","code":401}}""".toByteArray(StandardCharsets.UTF_8)
+                    exchange.sendResponseHeaders(401, err.size.toLong())
+                    exchange.responseBody.use { it.write(err) }
+                }
+            }
+        ) { port ->
+            try {
+                LocalServerChatClient.streamChatCompletion(
+                    port = port,
+                    internalToken = "wrong-token",
+                    request = LocalServerChatClient.ChatCompletionRequest(
+                        model = "qwen4-35b-a3b-q2k",
+                        messages = listOf(LocalServerChatClient.ChatMessage.User("hi")),
+                    ),
+                ) {}
+                fail("Expected LocalServerHttpException on HTTP 401")
+            } catch (e: LocalServerChatClient.LocalServerHttpException) {
+                assertEquals(401, e.statusCode)
+                assertTrue(e.errorBody.contains("Unauthorized"))
+            }
+        }
+
+        // Empty-body HTTP 503 must cleanly produce LocalServerHttpException(503, "") without failing on inputStream.
+        withLoopbackServer(
+            configure = { server ->
+                server.createContext("/v1/chat/completions") { exchange ->
+                    exchange.requestBody.readBytes()
+                    exchange.sendResponseHeaders(503, -1)
+                    exchange.close()
+                }
+            }
+        ) { port ->
+            try {
+                LocalServerChatClient.streamChatCompletion(
+                    port = port,
+                    internalToken = "tok-503",
+                    request = LocalServerChatClient.ChatCompletionRequest(
+                        model = "qwen4-35b-a3b-q2k",
+                        messages = listOf(LocalServerChatClient.ChatMessage.User("hi")),
+                    ),
+                ) {}
+                fail("Expected LocalServerHttpException on empty-body HTTP 503")
+            } catch (e: LocalServerChatClient.LocalServerHttpException) {
+                assertEquals(503, e.statusCode)
+                assertEquals("", e.errorBody)
+            }
+        }
+    }
+
+    @Test
+    fun streamChatCompletionThrowsOnMidStreamSseErrors() {
+        // 1. llama-server style `event: error` with flat code/message/type payload.
+        withLoopbackServer(
+            configure = { server ->
+                server.createContext("/v1/chat/completions") { exchange ->
+                    exchange.requestBody.readBytes()
+                    exchange.responseHeaders.add("Content-Type", "text/event-stream; charset=utf-8")
+                    exchange.sendResponseHeaders(200, 0)
+                    exchange.responseBody.use { out ->
+                        val sse = "event: error\ndata: {\"code\":400,\"message\":\"request exceeds context size\",\"type\":\"exceed_context_size_error\"}\n\n"
+                        out.write(sse.toByteArray(StandardCharsets.UTF_8))
+                        out.flush()
+                    }
+                }
+            }
+        ) { port ->
+            try {
+                LocalServerChatClient.streamChatCompletion(
+                    port = port,
+                    internalToken = "tok-err-1",
+                    request = LocalServerChatClient.ChatCompletionRequest(
+                        model = "qwen4-35b-a3b-q2k",
+                        messages = listOf(LocalServerChatClient.ChatMessage.User("too long")),
+                    ),
+                ) {}
+                fail("Expected LocalServerHttpException on mid-stream event: error")
+            } catch (e: LocalServerChatClient.LocalServerHttpException) {
+                assertEquals(400, e.statusCode)
+                assertTrue(e.errorBody.contains("exceed_context_size_error"))
+            }
+        }
+
+        // 2. OpenAI-style mid-stream `{"error":{"code":500,"message":"..."}}` after partial delta.
+        withLoopbackServer(
+            configure = { server ->
+                server.createContext("/v1/chat/completions") { exchange ->
+                    exchange.requestBody.readBytes()
+                    exchange.responseHeaders.add("Content-Type", "text/event-stream; charset=utf-8")
+                    exchange.sendResponseHeaders(200, 0)
+                    exchange.responseBody.use { out ->
+                        val sse = "data: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n" +
+                            "data: {\"error\":{\"code\":500,\"message\":\"inference worker failed\"}}\n\n"
+                        out.write(sse.toByteArray(StandardCharsets.UTF_8))
+                        out.flush()
+                    }
+                }
+            }
+        ) { port ->
+            val seen = mutableListOf<LocalServerChatClient.StreamEvent>()
+            try {
+                LocalServerChatClient.streamChatCompletion(
+                    port = port,
+                    internalToken = "tok-err-2",
+                    request = LocalServerChatClient.ChatCompletionRequest(
+                        model = "qwen4-35b-a3b-q2k",
+                        messages = listOf(LocalServerChatClient.ChatMessage.User("hi")),
+                    ),
+                ) { seen += it }
+                fail("Expected LocalServerHttpException on OpenAI-style mid-stream error")
+            } catch (e: LocalServerChatClient.LocalServerHttpException) {
+                assertEquals(500, e.statusCode)
+                assertTrue(e.errorBody.contains("inference worker failed"))
+                assertEquals(1, seen.filterIsInstance<LocalServerChatClient.StreamEvent.ContentDelta>().size)
+                assertTrue(seen.none { it is LocalServerChatClient.StreamEvent.Completed })
+            }
+        }
+    }
+
+    @Test
+    fun minimalJsonRejectsNonFiniteOverflowAndSseEnforcesEventSizeCap() {
+        for (badNum in listOf("1e9999", "-1e9999", "1E309")) {
+            try {
+                LocalServerChatClient.MinimalJson.parse(badNum)
+                fail("Expected IllegalArgumentException for non-finite overflow number '$badNum'")
+            } catch (_: IllegalArgumentException) {
+                // expected
+            }
+        }
+
+        // Oversized single SSE event (> 4 MiB) must fail fast with IOException.
+        val oversized = StringBuilder(4 * 1024 * 1024 + 128)
+        oversized.append("data: ")
+        val chunk = "a".repeat(65_536)
+        repeat(65) { oversized.append(chunk) }
+        oversized.append("\n\n")
+        runBlocking {
+            try {
+                LocalServerChatClient.parseSseStream(BufferedReader(StringReader(oversized.toString()))) {}
+                fail("Expected IOException for oversized SSE event")
+            } catch (e: IOException) {
+                assertTrue(e.message.orEmpty().contains("exceeds"))
+            }
+        }
+    }
+}

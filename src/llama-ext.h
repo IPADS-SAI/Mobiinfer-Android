@@ -120,6 +120,13 @@ LLAMA_API bool    llama_pre_norm_valid             (const struct llama_context *
 // Set whether the context outputs the input embeddings of a specific layer
 LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid, bool value);
 
+// Temporarily skip building & extracting embeddings_layer_inp tensors for a decode batch
+// without freeing the pre-allocated output buffers (used for lossless SWA-masked prompt prefixes).
+LLAMA_API void llama_set_embeddings_layer_inp_skip(struct llama_context * ctx, bool skip);
+
+// True iff every layer of the model uses standard sliding-window attention (n_swa > 0).
+LLAMA_API bool llama_model_is_all_swa(const struct llama_model * model);
+
 // Flush any pending scheduler buffer reservation (e.g. after configuring layer_inp during init)
 LLAMA_API void llama_sched_reserve(struct llama_context * ctx);
 
@@ -273,6 +280,13 @@ LLAMA_API void llama_dflash_set_fused_inject(struct llama_context * ctx, bool en
 // only requested by rejected speculative rows (> n_accepted) so they are evicted before
 // genuinely hot experts. Safe no-op on non-MoE contexts.
 LLAMA_API void llama_moe_spec_feedback(struct llama_context * ctx, int32_t n_accepted);
+
+// Asynchronous early-layer MoE anchor-token prefetch (e.g. during speculative draft
+// execution while flash I/O is idle). Safe no-op on non-MoE contexts.
+LLAMA_API void llama_moe_prefetch_anchor(
+        struct llama_context * ctx,
+        const llama_token    * tokens,
+        int32_t                n_tokens);
 
 // returns pointer to the target-model layer indices
 LLAMA_API const int32_t * llama_model_target_layer_ids  (const struct llama_model * model);

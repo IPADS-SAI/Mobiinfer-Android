@@ -15,6 +15,7 @@
 #include "llama-moe-slot-manager.h"
 #include "llama-moe-shared-cache.h"
 #include "llama-moe-live-union.h"
+#include "llama-moe-crc-cache.h"
 #include "llama-moe-io-admission.h"
 #include "llama-moe-prefetch-schedule.h"
 #include "llama-moe-adaptive-prefetch.h"
@@ -23,7 +24,6 @@
 #include "llama-moe-merge-gate.h"
 #include "llama-moe-io-timing.h"
 #include "llama-moe-unmap-state.h"
-#include "llama-moe-evict.h"
 #include "llama-moe-chunk-pager.h"
 #include "llama-moe-progressive-boot.h"
 #include "llama-moe-packed-directory.h"
@@ -32,12 +32,14 @@
 #include "llama-moe-pool-plan.h"
 #include "llama-moe-pool-ledger.h"
 #include "llama-moe-reclaim-policy.h"
-#include "llama-moe-release-compaction.h"
 #include "llama-moe-shared-pf-pool.h"
+#include "llama-moe-full-resident-policy.h"
+#include "llama-moe-prefill-io.h"
 
 #include "ggml-backend.h"
 #include "llama-impl.h"
 #include "llama-model.h"
+#include "llama-moe-bindings.h"
 #include "llama-moe-experts.h"
 
 #include <algorithm>
@@ -114,6 +116,7 @@ std::unordered_map<int32_t, evict_override> evict_layers_from_cfg(const llama_mo
 
 extern std::atomic<bool> g_o_direct_ok;
 
+void moe_set_io_demand_priority(bool enabled);
 void moe_configure_io_worker_thread(const char * thread_name, bool pin_non_prime, int io_nice);
 
 // Optional persistent helpers avoid pthread creation for every MoE layer.
@@ -599,6 +602,7 @@ struct lookahead_expert_prefetch {
     };
 
     bool enabled = false;
+    bool cancel_stale = true;
     int32_t depth = 8;
     /// 真正**读盘**的专家数；0 = 只算预测、不读盘（把预测用来指导淘汰）。
     /// 由 LLAMA_MOE_PREFETCH_READ 控制，默认 = depth（旧行为）。
@@ -706,6 +710,7 @@ struct lookahead_expert_prefetch {
     moe_io_pool io_pool;
     bool pin_non_prime_cfg = false;
     int  io_nice_cfg = 0;
+    int  merge_prefetch_mode = 0;
 
     ~lookahead_expert_prefetch() { stop(); }
 
@@ -737,13 +742,20 @@ struct lookahead_expert_prefetch {
     // Queue bookkeeping never calls the layer authority while mtx is held.
     // A removed task remains in remaining until its exact queued ticket has
     // been cancelled, just as a popped worker remains counted until return.
+    std::atomic<size_t> queued_count{0};
+    void sync_queued_count_locked() {
+        queued_count.store(queue.size(), std::memory_order_release);
+    }
     void finish_refresh_task_locked(const task & t);
 
     template<class Predicate> void cancel_refresh_tasks(Predicate obsolete, bool expired) {
+        if (queued_count.load(std::memory_order_acquire) == 0) {
+            return;
+        }
         std::vector<task> removed;
         {
             std::lock_guard<std::mutex> lock(mtx);
-            if (std::none_of(queue.begin(), queue.end(), [&](const task & t) { return t.request && obsolete(t); })) return;
+            if (queue.empty() || std::none_of(queue.begin(), queue.end(), [&](const task & t) { return t.request && obsolete(t); })) return;
             // Reserve before the first erase: allocation failure must not leave
             // an unowned removed task contributing to job.remaining forever.
             removed.reserve(queue.size());
@@ -751,6 +763,7 @@ struct lookahead_expert_prefetch {
                 if (!it->request || !obsolete(*it)) { ++it; continue; }
                 removed.push_back(*it); it = queue.erase(it);
             }
+            sync_queued_count_locked();
         }
         std::exception_ptr error;
         for (const auto & t : removed) {
@@ -783,11 +796,14 @@ struct lookahead_expert_prefetch {
 
     void refreshed_predictions_into(int32_t layer, uint64_t epoch, std::vector<int32_t> & out);
 
-    bool arm_refreshed(int32_t layer, const std::vector<int32_t> & pred, uint64_t epoch, int rows, bool near);
+    bool arm_refreshed(int32_t layer, const std::vector<int32_t> & pred, uint64_t epoch, int rows, bool near,
+                       std::vector<int32_t> * out_armed = nullptr);
 
     bool arm_managed(int32_t layer, const std::vector<int32_t> & pred, uint64_t epoch, int rows);
 
     void arm(int32_t layer_next, const std::vector<int32_t> & pred, uint64_t epoch, int rows);
+
+    void finish_task(const task & t, read_result result, bool failed, int64_t start_ns);
 
     /// MERGE_PREFETCH=0 的单专家旧路径。原样保留读顺序 / 计数 / trace，
     /// 不引入任何 batch 分配，保证默认行为（含热路径开销）不变。
@@ -831,8 +847,8 @@ struct moe_window_arena {
     int    width = 0;
     int    prefetch = 0;
 
-    /// P1b: 两阶段发布用。create(publish=false) 只建张量/分配 buffer，不改
-    /// model->.dec；全部成功后调用 publish_dec_pointers() 才切换，保证局部
+    /// P1b: 两阶段发布用。create() 只建张量/分配 buffer，不改 context 的
+    /// dec_bindings；全部成功后调用 publish_dec_bindings() 才切换，保证局部
     /// resize 分配失败时旧窗口的指针/缓存原样保留。
     struct dec_entry {
         size_t        il = 0;
@@ -852,7 +868,7 @@ struct moe_window_arena {
     std::vector<k8_entry> k8_entries;
     bool k8_view = false;
 
-    void publish_dec_pointers(const llama_model & model) const;
+    void publish_dec_bindings(llama_moe_detail::moe_dynamic_dec_bindings & bindings) const;
 
     moe_window_arena() = default;
     moe_window_arena(const moe_window_arena &) = delete;
@@ -933,7 +949,8 @@ struct llama_moe_slot_runtime::impl {
     int32_t chunk_paging_boot_window = 64;
     int32_t chunk_paging_boot_step_chunks = 8;
     llama_moe::progressive_boot_state progressive_boot;
-    bool chunk_paging_watermarks_explicit = false;
+    bool chunk_paging_shrink_low_explicit = false;
+    bool chunk_paging_grow_high_explicit = false;
     /// 连续 alloc 失败次数；达到阈值后暂停增长（frees 仍可做），避免每 token 重试。
     int32_t chunk_paging_alloc_failures = 0;
     bool chunk_paging_alloc_blocked = false;
@@ -970,14 +987,9 @@ struct llama_moe_slot_runtime::impl {
     uint64_t chunk_paging_global_steals = 0;   // 成功跨层 re-own 次数
     std::recursive_mutex chunk_pool_mutex;      // free/owner/pager 事务串行化
     bool    chunk_paging_pool_debug = false;   // 池调试日志
-    bool    chunk_paging_release_compact_plan = false;
-    int     chunk_paging_release_compact_budget = 4;
-    uint64_t chunk_paging_release_compact_hot_age = 64;
     bool chunk_pool_share_slots = false;
     int32_t global_spare_target = 0;
     bool advance_spare = false;
-    std::string reclaim_experiment;
-    bool reclaim_finished = false;
     bool global_pressure = false;
     // Both modes share the directory. Direct chunks are mapped for DSP consumption.
     std::unique_ptr<llama_moe::global_slot_pool> global_slots;
@@ -1032,7 +1044,6 @@ struct llama_moe_slot_runtime::impl {
     size_t suspended_base_bytes = 0;
     size_t paging_quarantined_bytes = 0;
     int pressure_restore_chunks = 0;
-    std::vector<uint8_t> reclaim_classes;
     bool audit_spare = false;
     bool in_shared_tick = false;
     std::atomic<uint64_t> global_access_age{0};
@@ -1108,7 +1119,9 @@ struct llama_moe_slot_runtime::impl {
     ggml_context_ptr dsp_slot_ctx;
     ggml_backend_buffer_ptr dsp_slot_buf;
     std::atomic<uint64_t> dsp_fastpath_gen{0};
+    std::atomic<bool>     full_resident_identity_active{false};
     llama_moe_slot_runtime * owner_runtime = nullptr;
+    static constexpr int32_t k_stage2_max_hit_log_ids = 1024;
     int32_t stage2_max_ids = 0;
     int32_t stage2_n_tables = 0;
     bool    stage2_step_active = false;
@@ -1171,7 +1184,12 @@ struct llama_moe_slot_runtime::impl {
         int32_t               group_id = 0;
         bool                  quarantined = false;
     };
+    std::mutex pf_delta_alloc_mtx;
     std::mutex pf_delta_mutex;
+    std::mutex pf_delta_prealloc_mtx;
+    std::thread pf_delta_prealloc_thread;
+    std::atomic<bool> pf_delta_prealloc_cancel{false};
+    std::atomic<bool> pf_delta_prealloc_active{false};
     std::vector<pf_delta_group> pf_delta_groups;
     std::vector<int32_t>        pf_delta_layer_group; // [il] -> index in pf_delta_groups (-1 if none)
     std::vector<pf_delta_chunk> pf_delta_owned;
@@ -1349,12 +1367,37 @@ struct llama_moe_slot_runtime::impl {
         /// `LLAMA_MOE_PREWARM_PIN=0`). Unlike `protected_experts` (cleared every
         /// step), these are never evicted, so the resident hot set stays put.
         std::vector<uint8_t> pinned_experts;
-        bool dec_warmed_once = false;
+        std::atomic<bool> dec_warmed_once{false};
+        /// True once a wide prefill chunk (>= 256 rows) has frequency-warmed
+        /// this layer's decode RAM cache in the current prefill phase. Reset
+        /// when entering Decode so a subsequent turn refreshes with the new
+        /// document's hot experts while preserving existing RAM hits on Chunk 1.
+        std::atomic<bool> dec_warmed_wide{false};
+        /// Per-expert activation counts from the previous wide prefill chunk
+        /// (>= 256 rows) on this layer; cleared on entering Decode / park.
+        std::vector<uint16_t> pf_prev_chunk_freq;
         /// True when this layer's decode window physically overlaps the shared
-        /// prefill bank(s) in the same base buffer (only early layers under
-        /// phase_reuse=1). Non-overlapping layers retain prefill-warm and
-        /// prefill RAM-hit acceleration even when phase_reuse=1.
+        /// prefill bank(s) in the same base buffer (e.g. tail layers or small
+        /// mixed-quant groups under phase_reuse=1). Non-overlapping layers
+        /// retain prefill-warm and prefill RAM-hit acceleration even when
+        /// phase_reuse=1.
         bool dec_overlaps_prefill = false;
+        /// True when `dec_overlaps_prefill` is true ONLY because of one or more
+        /// exclusive prefill-bank families while all remaining families have
+        /// physically disjoint decode windows (e.g. L0/L1 Q5_K down + Q3_K
+        /// gate/up under phase_reuse=1 with 2 banks).
+        bool prefill_hybrid_reuse = false;
+        std::vector<uint8_t> binding_dec_disjoint;
+        std::vector<uint8_t> binding_pf_bank_exclusive;
+        /// Per-expert residency mask for exclusive prefill-bank families across
+        /// consecutive prefill chunks (identity slot == expert). Cleared on any
+        /// transition into/out of decode (`clear_layer_cache`), park, or rebind.
+        std::array<std::atomic<uint8_t>, 512> pf_exclusive_resident{};
+        void clear_pf_exclusive_resident() {
+            for (auto & f : pf_exclusive_resident) {
+                f.store(0, std::memory_order_relaxed);
+            }
+        }
         uint64_t age = 0;
         std::atomic<uint64_t> * global_clock = nullptr;
         uint64_t touch_age() {
@@ -1363,6 +1406,25 @@ struct llama_moe_slot_runtime::impl {
         std::mutex mutex;
         std::unique_ptr<llama_moe::slot_manager> manager;
         std::vector<llama_moe::slot_manager::result> requests;
+        llama_moe::slot_manager::evict_policy unmanaged_evict_policy = llama_moe::slot_manager::evict_policy::lru;
+        llama_moe::lrfu_tracker unmanaged_lrfu;
+        bool unmanaged_evict_better(int32_t cand, int32_t cur_best) const {
+            if (cur_best < 0) return true;
+            const bool c_dem = (slot_age[(size_t) cand] == 0);
+            const bool b_dem = (slot_age[(size_t) cur_best] == 0);
+            if (c_dem != b_dem) return c_dem;
+            if (unmanaged_evict_policy == llama_moe::slot_manager::evict_policy::lrfu) {
+                const int32_t ec = slot_to_expert[(size_t) cand];
+                const int32_t eb = slot_to_expert[(size_t) cur_best];
+                const double lc = unmanaged_lrfu.score(ec);
+                const double lb = unmanaged_lrfu.score(eb);
+                if (lc != lb) return lc < lb;
+            }
+            if (slot_age[(size_t) cand] != slot_age[(size_t) cur_best]) {
+                return slot_age[(size_t) cand] < slot_age[(size_t) cur_best];
+            }
+            return cand < cur_best;
+        }
 
         // Reusable per-layer scratch buffers for process() (main graph thread only)
         // to eliminate per-layer heap alloc/free churn across 40 layers every decode step.
@@ -1373,6 +1435,7 @@ struct llama_moe_slot_runtime::impl {
         // Stage-1 DSP resident slot-table fast-path (non-null once initialized).
         ggml_tensor * dsp_slot_table = nullptr;
         std::atomic<bool> dsp_fastpath_ready{false};
+        std::atomic<bool> full_resident_identity_ready{false};
         // Stage-2 DSP int16 slot table + hit log + persistent op descriptor.
         ggml_tensor * stage2_slot_table = nullptr;
         ggml_tensor * stage2_hit_log    = nullptr;
@@ -1391,6 +1454,12 @@ struct llama_moe_slot_runtime::impl {
         std::vector<int32_t> scratch_need_read;
         std::vector<int32_t> scratch_armed;
         std::vector<int32_t> scratch_used;
+        std::vector<uint8_t> scratch_is_miss;
+        std::vector<int32_t> scratch_joined_experts;
+        std::vector<int32_t> scratch_ids_a;
+        std::vector<int32_t> scratch_ids_b;
+        std::vector<int32_t> scratch_pf_ids;
+        std::vector<uint32_t> scratch_pf_freq;
     };
     struct map_userdata {
         llama_moe_slot_runtime * runtime = nullptr;
@@ -1401,6 +1470,7 @@ struct llama_moe_slot_runtime::impl {
     moe_io_pool io_pool;
     moe_io_pool warm_pool{4};
     moe_io_pool ram_hit_pool{4};
+    moe_io_pool decode_split_driver{1};
 
     struct install_timing {
         int n = 0;
@@ -1468,7 +1538,9 @@ struct llama_moe_slot_runtime::impl {
         std::atomic<int64_t>  pread_ns{0};
         std::atomic<int64_t>  crc_ns{0};
         std::atomic<uint64_t> crc_reads{0};
+        std::atomic<uint64_t> crc_skipped{0};
     };
+    llama_moe::verified_crc_bitmap crc_verified;
 
     /// Q4 I/O 计时全局累计：只在 q4_io_timing_enabled() 时更新，每读单元一次。
     struct io_direct_stats {
@@ -1555,6 +1627,7 @@ struct llama_moe_slot_runtime::impl {
     // 诊断：各层「用到的专家并集」大小之和（= 图里真正要做的 (行,专家) matvec 次数）。
     // 用来区分 ε 是「按并集大小（kernel 次数）」还是「按字节」增长。
     std::atomic<int64_t> unique_sum{0};
+    std::atomic<uint64_t> demand_miss_sum{0};
     // 诊断：逐层 miss 累计（只统计 decode 步）。用来判断「每层均匀 1.x 个」还是
     // 「少数层很多」—— 前者意味着 40 次串行等待，后者只需解决几层。
     std::vector<uint64_t> miss_per_layer;
@@ -1600,11 +1673,34 @@ struct llama_moe_slot_runtime::impl {
     void map_k8_bases(moe_window_arena & arena);
     bool k8_view_live(size_t il);
     std::vector<ggml_tensor *> * k8_peers_live(size_t il, int fam);
-    bool bind_decode_layer_from(size_t il, ggml_tensor * const ts[4], int32_t expect_width,
-                                std::string & fail);
+    struct staged_layer {
+        llama_moe_routed_views views;
+        std::vector<binding> bindings;
+        std::vector<int> bind_fams;
+        std::vector<size_t> pack_order;
+        bool pack_ok = false;
+        size_t pack_base = 0;
+        size_t pack_stride = 0;
+        std::string pack_path;
+        std::unique_ptr<llama_moe::slot_manager> manager;
+        std::vector<int32_t> staged_slots;
+        std::vector<uint64_t> staged_age;
+        std::vector<llama_moe::slot_manager::result> requests;
+
+        void prepare(size_t capacity, size_t experts);
+        void publish(layer_state & state) noexcept;
+    };
+    using arena_set = std::map<int32_t, std::unique_ptr<moe_window_arena>>;
+    using staged_layers = std::map<size_t, staged_layer>;
+    staged_layers stage_window_layers(const arena_set & arenas,
+                                      const std::vector<int32_t> & widths,
+                                      int32_t prefetch,
+                                      resize_phase_acc * profile = nullptr);
     bool bind_decode_tensors(std::string & fail, const std::vector<char> * only = nullptr);
     void recompute_dec_overlaps_prefill();
-    void clear_model_dec_pointers();
+    void clear_dec_bindings();
+    void commit_step_transitions(const llama_moe::step_runtime_state & captured);
+    void compute_partial_residency(uint32_t & res_num, uint32_t & res_den) const;
     int32_t compute_window_max_rows_for(const std::vector<int32_t> & widths, int32_t prefetch) const;
     void compute_window_max_rows();
     void cache_snapshot(std::string & occupied, std::string & widths) const;
@@ -1736,17 +1832,17 @@ struct llama_moe_slot_runtime::impl {
     int32_t fallback_width_profile = 0;
     int32_t fallback_width_env() const;
     bool pool_enabled() const;
-    static void arena_family_tensors(const moe_window_arena & a, ggml_tensor * ts[4]);
-    void set_layer_dec_pointers(size_t il, const moe_window_arena & a);
-    void rename_arena_for_layer(moe_window_arena & a, size_t il);
+    bool compatible_fallback(const moe_window_arena & arena, size_t il) const;
+    void sort_cold_windows(std::vector<int32_t> & candidates, bool groups);
+    void publish_pressure_layers(staged_layers & staged, arena_set & arenas,
+                                 const std::vector<int32_t> & widths, bool to_pool);
     size_t release_pool(size_t target_bytes);
     size_t restore_pool(size_t target_bytes = 0);
     size_t grow_pool_to(int32_t target);
-    void prealloc_pool_budget(int32_t budget_mb);
-    void prealloc_pool_generic(int32_t count);
+    size_t pool_budget_bytes = 0;
     size_t release_with_fallback(size_t target_bytes);
     size_t restore_from_fallback(size_t target_bytes = 0);
-    int64_t reclaim_growth_pages(int count, bool experimental);
+    int64_t reclaim_growth_pages(int count);
     size_t current_pressure_target() const;
     void restore_layer_window_layout();
     void init_global_slot_pool();
@@ -1837,11 +1933,22 @@ struct llama_moe_slot_runtime::impl {
     bool publish_slot_in_window(layer_state & st, int32_t expert, int32_t slot, bool mark_pf_fresh = true);
 
     int prefill_warm_rows() const {
-        return env.prefill_warm_rows_present ? env.prefill_warm_rows_val : (default_global ? 8 : 0);
+        if (env.prefill_warm_rows_present) {
+            return env.prefill_warm_rows_val;
+        }
+        if (default_global || (decode_window > 0 && shared_bank && !pf_shared_routes_active)) {
+            return 512;
+        }
+        return 0;
     }
     void sync_pf_dsp();
     void reset_pf_delta_cursors();
     void init_dsp_slot_tables();
+    llama_moe::startup_preload_mode plan_startup_preload(std::vector<size_t> & out_eligible_layers) const;
+    bool can_full_resident_identity() const;
+    bool try_preload_full_resident_identity();
+    bool try_reenter_full_resident_identity();
+    bool should_lend_for_elastic_compute(size_t extra_bytes) const;
     void sync_stage2_slot_table_locked(layer_state & st);
     void mark_stage2_table_dirty(layer_state & st);
     void mark_all_stage2_tables_dirty();
@@ -1853,7 +1960,13 @@ struct llama_moe_slot_runtime::impl {
     void release_pf_delta_pool();
     void teardown_shared_pf_routes();
     bool publish_pf_route_to_decode(layer_state & st, size_t il, int32_t logical_slot, int32_t dec_slot);
+    bool ensure_pf_delta_one_chunk(int32_t dgid, int bank_id, int32_t target_chunks,
+                                   int64_t safety_floor_kb, bool allow_borrow,
+                                   const std::atomic<bool> * cancel_flag = nullptr,
+                                   bool * allocated_new = nullptr, bool * mem_stopped = nullptr);
     bool ensure_pf_delta_chunks(int32_t dgid, int bank_id, int32_t need_slots);
+    void prealloc_pf_delta_pool_async();
+    void join_pf_delta_prealloc(bool cancel);
     bool resolve_pf_delta_slot_locked(
             const layer_state & st, size_t il, int32_t dgid, int bank_id, int32_t delta_slot,
             struct iovec * iov_out, int32_t * fd_out, int32_t * off_out, ggml_tensor ** routes_out);
@@ -1890,6 +2003,20 @@ struct llama_moe_slot_runtime::impl {
 
     bool verify_crc_enabled() const {
         return env.verify_crc;
+    }
+
+    bool verify_crc_once_enabled() const {
+        return env.verify_crc_once;
+    }
+
+    bool need_crc_verify(int32_t layer, int32_t expert) const noexcept {
+        return !(env.verify_crc_once && crc_verified.is_verified(layer, expert));
+    }
+
+    void note_crc_verified(int32_t layer, int32_t expert) noexcept {
+        if (env.verify_crc_once) {
+            crc_verified.mark_verified(layer, expert);
+        }
     }
     bool verify_slot_bytes(const std::string & path, size_t offset,
                            const struct iovec * iov, int niov);
@@ -2016,6 +2143,8 @@ struct llama_moe_slot_runtime::impl {
     bool prefill_dec_ram_hit_eligible(const layer_state & st, bool window_mode = false) const;
     bool prefill_pf_active() const;
     bool prefill_split_active() const;
+    int  prefill_prefetch_all_rows_effective() const;
+    int  prefill_prefetch_topk_effective(int32_t n_rows, int32_t n_expert_used) const;
 
     struct bank_pf_state {
         int layer = -1;
@@ -2023,18 +2152,31 @@ struct llama_moe_slot_runtime::impl {
         std::array<std::atomic<uint8_t>, 512> ready{};
         std::atomic<int> ready_cnt{0};
         std::vector<uint8_t> planned;
+        std::atomic<bool> demand_known{false};
+        std::array<std::atomic<uint8_t>, 512> demand{};
 
         void reset_for_layer(int l, int n_exp) {
             layer = l;
             complete = false;
             ready_cnt.store(0, std::memory_order_relaxed);
+            demand_known.store(false, std::memory_order_relaxed);
             const int lim = std::min(n_exp, 512);
             for (int i = 0; i < lim; ++i) {
                 ready[(size_t) i].store(0, std::memory_order_relaxed);
+                demand[(size_t) i].store(0, std::memory_order_relaxed);
             }
             planned.assign((size_t) n_exp, 0);
         }
     };
+    /// Active expert mask observed on `first_moe_layer` during the previous wide
+    /// prefill chunk (>= 192 tokens), used to focus `prefetch_first_layer()` on
+    /// hot L0 experts instead of blindly reading all 256 experts on Chunk 2+.
+    std::vector<uint8_t> pf_l0_last_mask;
+    /// Token count of the currently executing ubatch (set by begin_ubatch()).
+    /// Used to distinguish a final-layer output slice (`L=last`, `n_rows=1..W`
+    /// inside a multi-token prefill ubatch) from a true Decode step so L39's
+    /// 1-row output slice does not falsely reset hybrid L0/L1 prefill caches.
+    int32_t cur_ubatch_tokens = 0;
 
     struct prefill_phase_b_state {
         bool active = false;
@@ -2045,11 +2187,48 @@ struct llama_moe_slot_runtime::impl {
         std::vector<int32_t> experts;
         std::vector<int32_t> full_slots;
     };
+
+    struct decode_phase_b_state {
+        bool active = false;
+        bool has_b = false;
+        bool async_launched = false;
+        bool managed = false;
+        bool paging_evicted = false;
+        bool has_exp_min_row = false;
+        int32_t n_rows = 0;
+        int32_t n_used = 0;
+        int32_t n_unique = 0;
+        int32_t resident_at_lookup = 0;
+        int32_t alloc_lo = 0;
+        int32_t alloc_hi = 0;
+        int32_t eff_pf_depth = 0;
+        size_t  io_needed_count = 0;
+        int64_t io_begin_ns = 0;
+        int64_t io_done_ns = 0;
+        std::array<uint8_t, 512> exp_min_row{};
+        moe_handoff_context trace_context{};
+        io_trace_payload needed_trace{};
+        std::vector<llama_moe::io_admission::key> io_needed_copy;
+        std::vector<pending_install> pending;
+        std::vector<int32_t> joined_experts;
+        std::vector<uint8_t> is_miss;
+        std::vector<int32_t> ids_b;
+        bool has_lookahead_pred = false;
+        ggml_type lookahead_type = GGML_TYPE_F32;
+        int64_t lookahead_ne0 = 0;
+        int64_t lookahead_ne1 = 0;
+        std::vector<float> lookahead_f32;
+        std::vector<int32_t> lookahead_i32;
+        install_timing timing{};
+        std::exception_ptr io_err;
+    };
     install_timing install_pending_shared_pf(
             layer_state & state, const std::vector<pending_install> & pending,
-            bank_pf_state * pf_ready_dst);
+            bank_pf_state * pf_ready_dst,
+            const std::vector<uint32_t> * expert_priority = nullptr);
     install_timing install_pending(layer_state & state, const std::vector<pending_install> & pending,
-                                   bool window_mode, bank_pf_state * pf_ready_dst = nullptr);
+                                   bool window_mode, bank_pf_state * pf_ready_dst = nullptr,
+                                   const std::vector<uint32_t> * expert_priority = nullptr);
     install_timing install_packed_wave(layer_state & state, std::vector<pending_install> & pending,
                                        bool window_mode, bank_pf_state * pf_ready_dst = nullptr);
     llama_moe::slot_manager::ticket wait_managed(layer_state & st, llama_moe::slot_manager::ticket request,
@@ -2085,9 +2264,10 @@ struct llama_moe_slot_runtime::impl {
     void process_prepare_prefill_pf(int layer, int64_t t_enter_ns, int32_t n_rows,
                                     bool window_mode, bool phase_window, bool prefill_pf_mode,
                                     bool prefill_split_mode, bool prefill_pf_chained);
-    bool process_prepare_layer_phase(layer_state & state, int32_t n_rows,
+    bool process_prepare_layer_phase(int layer, layer_state & state, int32_t n_rows,
                                      bool phase_window, bool phase_reuse, bool window_mode,
-                                     bool lookahead_step, const moe_handoff_context & trace_context);
+                                     bool lookahead_step, bool prefill_tail_output_layer,
+                                     const moe_handoff_context & trace_context);
     void process_enter_window_phase(int layer, layer_state & state);
     void process_clear_shared_decode(layer_state & state, int32_t n_rows);
     inline void process_record_window_miss(layer_state & state);
@@ -2114,9 +2294,12 @@ struct llama_moe_slot_runtime::impl {
     inline std::pair<int32_t, int32_t> process_compute_alloc_range(
         const layer_state & state, bool window_mode, bool lookahead_step);
     bool process_prepare_keep_hints(int layer, layer_state & state, bool managed);
+    bool process_record_recall_and_prepare_keep_hints(
+        int layer, layer_state & state, bool managed, bool do_recall, bool do_keep,
+        const std::vector<uint8_t> & requested);
     void process_build_pending(
         int layer, layer_state & state, bool window_mode, bool managed,
-        bool prefill_pf_mode, llama_moe::shared_slot_cache * shared_decode,
+        bool prefill_pf_mode, bool allow_defer, llama_moe::shared_slot_cache * shared_decode,
         int32_t n_used_row, int32_t alloc_lo, int32_t alloc_hi, bool has_keep,
         bool & paging_evicted, const moe_handoff_context & trace_context);
     size_t process_prepare_install_budget(int layer, layer_state & state,
@@ -2131,13 +2314,22 @@ struct llama_moe_slot_runtime::impl {
         int32_t alloc_hi, bool managed, bool paging_evicted);
     void process_finish_window_layer(
         int layer, layer_state & state, bool window_mode, bool managed,
-        const std::array<uint8_t, 512> * exp_min_row, int n_unique, bool shared_decode,
-        int32_t eff_pf_depth, size_t io_needed_count,
+        const std::array<uint8_t, 512> * exp_min_row, int n_unique, int32_t n_rows, int32_t n_used,
+        bool shared_decode, int32_t eff_pf_depth, size_t io_needed_count,
         const moe_handoff_context & trace_context, moe_handoff_lock_scope & process_lock);
     inline void process_accumulate_pending_runs(const layer_state & state);
     void process_lookahead_predictions(int layer, layer_state & state,
                                        const ggml_tensor * lookahead_pred, int32_t eff_pf_depth,
                                        int32_t n_rows, const moe_handoff_context & trace_context);
+    void snapshot_lookahead_pred_for_phase_b(const ggml_tensor * lookahead_pred,
+                                             decode_phase_b_state & ds);
+    void process_lookahead_predictions_from_snapshot(int layer, layer_state & state,
+                                                     decode_phase_b_state & ds);
+    void process_lookahead_predictions_core(int layer, layer_state & state,
+                                            int32_t eff_pf_depth, int32_t n_rows,
+                                            const moe_handoff_context & trace_context,
+                                            const ggml_tensor * lookahead_pred,
+                                            const decode_phase_b_state * snap);
     void process_record_and_log_layer(
         int layer, layer_state & state, const ggml_tensor * expert_ids, int n_unique,
         int32_t resident_at_lookup, bool window_mode, bool managed, const install_timing & timing);
@@ -2239,6 +2431,9 @@ struct llama_moe_slot_runtime::impl {
     std::mutex resize_mutex;
     /// 每层窗口的总宽度（c_il + K），下标 = layer index。见 layer_state::window_width。
     std::vector<int32_t> layer_width;
+    // Preserve the actual per-layer plan while pressure temporarily shrinks
+    // or releases groups.
+    std::vector<int32_t> slab_widths;
     /// 统一 LRU：预读与主路径共用**整个窗口**（不分区）。**默认开启**。
     ///
     /// 为什么分区反而慢（实测，每 24 步）：
@@ -2283,6 +2478,7 @@ struct llama_moe_slot_runtime::impl {
     run_stats g_runs;   // 整进程累计；process() 只在 ith==0 上跑，单线程，无需原子
     std::vector<layer_state> layers;
     std::vector<map_userdata> userdata;
+    std::vector<map_userdata> userdata_deferred;
     std::unordered_map<std::string, int> fds;         // 按路径缓存的 fd（缓冲或 O_DIRECT，全进程一致）
     std::unordered_map<std::string, int> buffered_fds; // 非对齐 O_DIRECT 回退用的普通 fd（懒打开）
     std::unordered_map<int, std::string> fd_paths;    // fd -> 路径，回退时据此换普通 fd
@@ -2299,6 +2495,10 @@ struct llama_moe_slot_runtime::impl {
     std::vector<llama_moe::io_admission::key> io_needed_snapshot;
     lookahead_expert_prefetch lookahead;
     ggml_tensor * lookahead_pending = nullptr;
+    ggml_context_ptr pred_ctx;
+    ggml_backend_buffer_ptr pred_buf;
+    ggml_tensor * pred_state = nullptr;
+    uint64_t pred_step = 0;
 
     std::unique_ptr<const llama_model, void (*)(const llama_model *)> shared_decode_owner{
         nullptr, [](const llama_model * model) { model->release_moe_shared_bank(); }
@@ -2348,6 +2548,36 @@ struct llama_moe_slot_runtime::impl {
     std::vector<uint8_t> prefill_pf_done_mask;
     bank_pf_state bank_pf[2];
     std::vector<prefill_phase_b_state> phase_b_states;
+    std::vector<decode_phase_b_state> decode_split_states;
+    int active_decode_split_layer = -1;
+    bool any_decode_split_active = false;
+    struct decode_split_prof_acc {
+        uint64_t layers          = 0;
+        uint64_t split_layers    = 0;
+        int64_t  a_pre_lock_ns   = 0;
+        int64_t  a_lock_wait_ns  = 0;
+        int64_t  a_plan_ns       = 0;
+        int64_t  a_launch_ns     = 0;
+        int64_t  a_lookahead_ns  = 0;
+        int64_t  a_commit_ns     = 0;
+        int64_t  b_lookahead_ns  = 0;
+        int64_t  b_wait_ns       = 0;
+        int64_t  b_finish_ns     = 0;
+        int64_t  b_write_ns      = 0;
+    } decode_split_prof;
+    std::atomic<uint64_t> decode_split_layers_total{0};
+    std::atomic<uint64_t> decode_split_layers_split{0};
+    std::atomic<uint64_t> decode_split_layers_all_hit{0};
+    std::atomic<uint64_t> decode_split_layers_all_miss{0};
+    std::atomic<uint64_t> decode_split_phase_a_slots{0};
+    std::atomic<uint64_t> decode_split_phase_b_slots{0};
+    std::atomic<int64_t>  decode_split_io_ns{0};
+    std::atomic<int64_t>  decode_split_wait_b_ns{0};
+    std::atomic<int64_t>  decode_split_hidden_ns{0};
+    bool decode_split_layer_enabled(int layer, int n_rows) const;
+    size_t layer_expert_bytes(const layer_state & st) const;
+    void abort_decode_split_layer(int layer);
+    void abort_all_decode_split();
     std::atomic<uint64_t> prefill_ram_hits{0};
     std::atomic<uint64_t> prefill_ram_bytes{0};
     std::atomic<uint64_t> prefill_pf_submitted{0};
@@ -2357,10 +2587,50 @@ struct llama_moe_slot_runtime::impl {
     std::atomic<int64_t>  prefill_split_wait_a_ns{0};
     std::atomic<int64_t>  prefill_split_wait_b_ns{0};
     std::atomic<int64_t>  prefill_pf_wait_ns{0};
+    struct pf_prof_chunk_acc {
+        int64_t  chunk_idx       = 0;
+        int64_t  chunk_start_ns  = 0;
+        int64_t  l0_wait_ns      = 0;
+        int64_t  htp_gap_ns_sum  = 0;
+        uint64_t extra_miss_sum  = 0;
+        bool     chunk_reset_by_l0 = false;
+        std::atomic<int64_t>  io_wall_ns_sum{0};
+        std::atomic<int64_t>  prep_ns_sum{0};
+        std::atomic<int64_t>  commit_ns_sum{0};
+        std::atomic<int64_t>  pread_ns_sum{0};
+        std::atomic<int64_t>  copy_ns_sum{0};
+        std::atomic<int64_t>  crc_ns_sum{0};
+        std::atomic<uint64_t> ufs_bytes_sum{0};
+        std::atomic<uint64_t> ram_hits_sum{0};
+        std::atomic<uint64_t> cold_fills_sum{0};
+        std::atomic<uint64_t> delta_misses_sum{0};
+        std::atomic<uint64_t> io_runs_sum{0};
+        std::atomic<uint64_t> io_th_sum{0};
+        void reset_chunk() {
+            chunk_start_ns = 0;
+            l0_wait_ns     = 0;
+            htp_gap_ns_sum = 0;
+            extra_miss_sum = 0;
+            io_wall_ns_sum.store(0, std::memory_order_relaxed);
+            prep_ns_sum.store(0, std::memory_order_relaxed);
+            commit_ns_sum.store(0, std::memory_order_relaxed);
+            pread_ns_sum.store(0, std::memory_order_relaxed);
+            copy_ns_sum.store(0, std::memory_order_relaxed);
+            crc_ns_sum.store(0, std::memory_order_relaxed);
+            ufs_bytes_sum.store(0, std::memory_order_relaxed);
+            ram_hits_sum.store(0, std::memory_order_relaxed);
+            cold_fills_sum.store(0, std::memory_order_relaxed);
+            delta_misses_sum.store(0, std::memory_order_relaxed);
+            io_runs_sum.store(0, std::memory_order_relaxed);
+            io_th_sum.store(0, std::memory_order_relaxed);
+        }
+    } pf_prof;
+    llama_moe::prefill_io::chunk_io_telemetry_acc pf_io_telemetry;
     int64_t               pf_prev_exit_ns = 0;
     int                   pf_prev_layer = -1;
     int                   pf_prev_nrows = 0;
     double                pf_ema_htp_ns = 0.0;
+    llama_moe::prefill_io::htp_shadow_ema pf_htp_shadow;
     std::atomic<int64_t>  pf_ema_ns_per_exp{0};
     bool                  prefill_pf_first_layer_primed = false;
     void drain_prefill_workers(bool invalidate_pf = true);
@@ -2409,5 +2679,8 @@ struct llama_moe_slot_runtime::impl {
     std::vector<ggml_backend_buffer_t> expert_buffers() const;
     void park_expert_memory();
     void ensure_unparked();
+
+    llama_moe_detail::moe_dynamic_dec_bindings dec_bindings;
+    uint64_t active_step_epoch = 0;
 };
 

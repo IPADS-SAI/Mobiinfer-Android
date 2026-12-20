@@ -3,8 +3,11 @@
 #include <cctype>
 #include <cerrno>
 #include <climits>
+#include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -15,6 +18,92 @@
 #endif
 
 namespace mobiinfer {
+
+using EnvLookupFn = std::function<const char *(const char *)>;
+
+// Single-point raw process environment reader for Android-App/cpp/.
+// All Android JNI/runtime env queries route through this helper (or an
+// injected EnvLookupFn in host unit tests) with zero process-wide caching.
+inline const char * android_env_get(const char * name) {
+    if (!name || *name == '\0') {
+        return nullptr;
+    }
+    return std::getenv(name);
+}
+
+inline bool android_env_is_set(const char * name, const EnvLookupFn & lookup = android_env_get) {
+    return (lookup && name && *name != '\0') ? (lookup(name) != nullptr) : false;
+}
+
+inline bool android_env_is_nonempty(const char * name, const EnvLookupFn & lookup = android_env_get) {
+    const char * v = (lookup && name && *name != '\0') ? lookup(name) : nullptr;
+    return v != nullptr && *v != '\0';
+}
+
+inline std::string android_env_get_string(const char * name, const EnvLookupFn & lookup = android_env_get) {
+    const char * v = (lookup && name && *name != '\0') ? lookup(name) : nullptr;
+    return (v != nullptr) ? std::string(v) : std::string();
+}
+
+// True iff env var is exact "1".
+inline bool android_env_is_one(const char * name, const EnvLookupFn & lookup = android_env_get) {
+    const char * v = (lookup && name && *name != '\0') ? lookup(name) : nullptr;
+    return v != nullptr && std::strcmp(v, "1") == 0;
+}
+
+// True iff env var starts with '1' (matches historical `v && *v == '1'`).
+inline bool android_env_leading_one(const char * name, const EnvLookupFn & lookup = android_env_get) {
+    const char * v = (lookup && name && *name != '\0') ? lookup(name) : nullptr;
+    return v != nullptr && v[0] == '1';
+}
+
+// Tri-state leading-nonzero flag (matches historical `v && *v` -> `*v != '0'`).
+// Returns -1 when unset/empty, 0 when leading '0', 1 otherwise.
+inline int android_env_leading_nonzero(const char * name, const EnvLookupFn & lookup = android_env_get) {
+    const char * v = (lookup && name && *name != '\0') ? lookup(name) : nullptr;
+    if (!v || !*v) {
+        return -1;
+    }
+    return v[0] != '0' ? 1 : 0;
+}
+
+// Tri-state boolean: -1 = unset/empty, 0 = explicit off ("0"/"false"/"off"), 1 = explicit on.
+inline int android_env_tribool(const char * name, const EnvLookupFn & lookup = android_env_get) {
+    const char * v = (lookup && name && *name != '\0') ? lookup(name) : nullptr;
+    if (!v || !*v) {
+        return -1;
+    }
+    if (std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 || std::strcmp(v, "off") == 0) {
+        return 0;
+    }
+    return 1;
+}
+
+// Default-true boolean flag: true when unset/empty, false only for "0"/"false"/"off".
+inline bool android_env_flag_default_true(const char * name, const EnvLookupFn & lookup = android_env_get) {
+    return android_env_tribool(name, lookup) != 0;
+}
+
+// Exact bounded integer parser: accepts base-10 integer in [min_val, max_val]
+// with no trailing garbage, returning fallback on unset/invalid/out-of-range.
+inline int32_t android_env_get_int_bounded(const char * name,
+                                           int32_t fallback,
+                                           int32_t min_val,
+                                           int32_t max_val,
+                                           const EnvLookupFn & lookup = android_env_get) {
+    const char * raw = (lookup && name && *name != '\0') ? lookup(name) : nullptr;
+    if (!raw || !*raw) {
+        return fallback;
+    }
+    errno = 0;
+    char * end = nullptr;
+    const long v = std::strtol(raw, &end, 10);
+    if (errno == ERANGE || end == raw || (end && *end != '\0') ||
+        v < static_cast<long>(min_val) || v > static_cast<long>(max_val)) {
+        return fallback;
+    }
+    return static_cast<int32_t>(v);
+}
 
 // RAII environment variable guard / registry for scoped runtime configuration.
 //
@@ -62,7 +151,7 @@ public:
         }
         SavedEntry entry;
         entry.name = key;
-        if (const char * cur = std::getenv(name)) {
+        if (const char * cur = android_env_get(name)) {
             entry.existed = true;
             entry.value = cur;
         } else {
@@ -99,7 +188,7 @@ public:
         if (!name || *name == '\0') {
             return false;
         }
-        const char * cur = std::getenv(name);
+        const char * cur = android_env_get(name);
         if (cur != nullptr && *cur != '\0') {
             return false;
         }
@@ -116,6 +205,13 @@ public:
         }
         track(name);
         return ::unsetenv(name) == 0;
+    }
+
+    bool set_or_unset(const char * name, bool enabled, const char * value) {
+        if (enabled && value && *value != '\0') {
+            return set(name, value);
+        }
+        return unset(name);
     }
 
     // Apply a property/override string: empty is a no-op, literal "unset"
@@ -171,15 +267,8 @@ private:
 
 using ManagedEnvRegistry = ScopedEnvGuard;
 
-inline bool env_flag_enabled(const char * name) {
-    if (!name || *name == '\0') {
-        return false;
-    }
-    const char * v = std::getenv(name);
-    return v && *v &&
-           std::strcmp(v, "0") != 0 &&
-           std::strcmp(v, "false") != 0 &&
-           std::strcmp(v, "off") != 0;
+inline bool env_flag_enabled(const char * name, const EnvLookupFn & lookup = android_env_get) {
+    return android_env_tribool(name, lookup) == 1;
 }
 
 // Single shared Android system property reader used by both llama_jni.cpp and
@@ -226,6 +315,25 @@ inline int android_prop_get_int(const char * prop, int fallback, bool allow_zero
     return android_prop_parse_int(android_prop_get(prop), fallback, allow_zero);
 }
 
+inline float android_prop_parse_float(const std::string & raw, float fallback) {
+    if (raw.empty()) {
+        return fallback;
+    }
+    errno = 0;
+    char * endptr = nullptr;
+    const float parsed = std::strtof(raw.c_str(), &endptr);
+    if (errno == ERANGE || endptr == nullptr || endptr == raw.c_str() || !std::isfinite(parsed)) {
+        return fallback;
+    }
+    while (*endptr != '\0' && std::isspace(static_cast<unsigned char>(*endptr))) {
+        ++endptr;
+    }
+    if (*endptr != '\0') {
+        return fallback;
+    }
+    return parsed;
+}
+
 // Apply a pre-read property value to `env_name` through `guard`.
 // Empty value is a no-op; "unset" unsets; any other value sets `env_name`.
 inline bool android_apply_prop_override_value(ScopedEnvGuard & guard,
@@ -251,19 +359,31 @@ inline bool android_apply_prop_override(ScopedEnvGuard & guard,
     return android_apply_prop_override_value(guard, env_name, val);
 }
 
+// One-time process-init helper: set `env_name` to `value` when `enabled` and
+// `value` is non-empty, otherwise unset `env_name`.
+inline void android_set_or_unset_env(const char * env_name, bool enabled, const char * value) {
+    if (!env_name || *env_name == '\0') {
+        return;
+    }
+    if (enabled && value && *value != '\0') {
+        ::setenv(env_name, value, 1);
+    } else {
+        ::unsetenv(env_name);
+    }
+}
+
+// One-time process-init bridge: mirror a pre-read property string into a
+// process environment variable (setting it when non-empty, unsetting otherwise).
+inline std::string android_bridge_prop_value_to_env(const char * env_name, const std::string & val) {
+    android_set_or_unset_env(env_name, !val.empty(), val.c_str());
+    return val;
+}
+
 // One-time process-init bridge: mirror an Android system property into a
 // process environment variable (setting it when non-empty, unsetting otherwise)
 // and return the raw property string.
 inline std::string android_bridge_prop_to_env(const char * prop, const char * env_name) {
-    const std::string val = android_prop_get(prop);
-    if (env_name && *env_name != '\0') {
-        if (!val.empty()) {
-            ::setenv(env_name, val.c_str(), 1);
-        } else {
-            ::unsetenv(env_name);
-        }
-    }
-    return val;
+    return android_bridge_prop_value_to_env(env_name, android_prop_get(prop));
 }
 
 } // namespace mobiinfer

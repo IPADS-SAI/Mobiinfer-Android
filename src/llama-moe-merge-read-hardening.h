@@ -36,9 +36,13 @@
 namespace llama_moe {
 namespace merge_read_hardening {
 
-// Linux / Android 上 O_DIRECT 的偏移、长度、用户缓冲区都要求这个对齐。
-// 这里只判 offset/total；用户缓冲区由调用方负责（直接路径用 4096 对齐 scratch）。
-static const size_t k_o_direct_align = 512;
+// Minimum Linux/Android block-sector alignment for O_DIRECT fallback gating
+// (offset/total below 512B will always fail O_DIRECT with EINVAL; verified by
+// test-moe-merge-read-hardening). Page/UFS-block fast paths (zero-copy DMA,
+// sub-expert 4K slicing, scratch bounce, prefill coalescing) require the
+// stricter 4 KiB alignment (`k_o_direct_page_align`, matching Android UFS 4K blocks).
+static const size_t k_o_direct_align      = 512;
+static const size_t k_o_direct_page_align = 4096;
 
 /// 纯判据：O_DIRECT 下这次 span 读是否必须走缓冲路径。
 ///

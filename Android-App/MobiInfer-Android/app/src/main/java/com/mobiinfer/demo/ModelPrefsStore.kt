@@ -3,6 +3,8 @@ package com.mobiinfer.demo
 import android.app.ActivityManager
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Build
+import android.os.Looper
 import java.io.File
 import kotlin.math.roundToInt
 
@@ -24,15 +26,22 @@ object ModelPrefsStore {
     const val KEY_DEFAULT_MODEL_APPLIED = "default_model_applied_id"
     const val KEY_IMAGE_MAX_SLICE = "image_max_slice_nums"
     const val KEY_IMAGE_SCALE_FACTOR = "image_scale_factor"
+    // Persisted SharedPreferences keys intentionally keep their legacy "minicpm47_*"
+    // prefix so upgrading users never lose their saved memory budget setting.
     const val KEY_MEMORY_BUDGET_MB = "minicpm47_memory_budget_v3_mb"
     const val KEY_MEMORY_BUDGET_V2_MB = "minicpm47_memory_budget_v2_mb"
     const val KEY_RUNTIME_RELOAD = "minicpm47_memory_budget_reload_pending"
     const val KEY_CONTEXT_SIZE = "context_size_tokens"
     const val KEY_ELASTIC_RESIZE = "moe_elastic_resize_enabled"
     const val KEY_DMA_PACING = "htp_dma_pacing_foreground_enabled"
+    const val KEY_KV_SNAPSHOT_ENABLED = "kv_snapshot_enabled"
     const val KEY_MODEL_SWITCHED = "model_switched"
     const val KEY_ENABLE_THINKING = "enable_thinking"
+    const val KEY_SAMPLING_TEMPERATURE = "sampling_temperature"
+    const val KEY_RESIDUAL_ADAPTER_ENABLED = "qwen4_residual_adapter_enabled"
+    const val KEY_RESIDUAL_ADAPTER_ENABLED_PREFIX = "residual_adapter_enabled_"
     const val KEY_LOCAL_API_PORT = "local_api_port"
+    const val KEY_LOCAL_API_LAN_ENABLED = "local_api_lan_enabled"
 
     // Text-to-image generation defaults. Kept in prefs (not per-model) so a
     // MOSS fp16 <-> q4 switch keeps the user's size/step choices; the step
@@ -58,8 +67,9 @@ object ModelPrefsStore {
     // Per (model id, file name) ownership of a shared accessory file.
     const val KEY_SHARED_EXTRA = "image_extra_owner"
 
-    const val MIN_MEMORY_BUDGET_MB = 5200
+    const val MIN_MEMORY_BUDGET_MB = 3800
     const val DEFAULT_MEMORY_BUDGET_MB = 10200
+    const val MEMORY_BUDGET_STEP_MB = 100
     private const val MEMORY_RESERVE_MB = 3072
 
     const val MIN_CONTEXT_SIZE = 1024
@@ -67,7 +77,14 @@ object ModelPrefsStore {
     const val MAX_CONTEXT_SIZE = 16384
     const val MAX_LONG_CONTEXT_SIZE = 32768
     const val MAX_ULTRA_LONG_CONTEXT_SIZE = 131072
+    const val MAX_STREAMING_CONTEXT_SIZE = 1048576
     const val CONTEXT_SIZE_STEP = 1024
+
+    const val DEFAULT_SAMPLING_TEMPERATURE = SamplingTemperature.DEFAULT
+    const val MIN_SAMPLING_TEMPERATURE = SamplingTemperature.MIN
+    const val MAX_SAMPLING_TEMPERATURE = SamplingTemperature.MAX
+    const val SAMPLING_TEMPERATURE_STEP = SamplingTemperature.STEP
+    const val DEFAULT_RESIDUAL_ADAPTER_ENABLED = false
 
     const val MIN_IMAGE_GEN_SIDE = 256
     const val MAX_IMAGE_GEN_SIDE = 1024
@@ -92,16 +109,136 @@ object ModelPrefsStore {
     const val MIN_LOCAL_API_PORT = 1024
     const val MAX_LOCAL_API_PORT = 65535
     const val DEFAULT_LOCAL_API_PORT = 8080
+    const val LOCAL_API_BIND_LOOPBACK = "127.0.0.1"
+    const val LOCAL_API_BIND_LAN = "0.0.0.0"
+
+    const val DEFAULT_KV_SNAPSHOT_MAX_BYTES = 2560L * 1024L * 1024L // 2.5 GiB
+    const val DEFAULT_KV_SNAPSHOT_MAX_ENTRIES = 8
+
+    data class KvSnapshotStats(
+        val totalBytes: Long,
+        val maxBytes: Long,
+        val entryCount: Int,
+        val maxEntries: Int
+    ) {
+        val hasCachedSnapshots: Boolean
+            get() = entryCount > 0 || totalBytes > 0L
+    }
+
+    fun formatKvSnapshotBytes(bytes: Long): String {
+        val safe = bytes.coerceAtLeast(0L)
+        val gib = 1024.0 * 1024.0 * 1024.0
+        val mib = 1024.0 * 1024.0
+        return when {
+            safe >= (1024L * 1024L * 1024L) -> String.format(java.util.Locale.US, "%.1f GB", safe / gib)
+            safe == 0L -> "0 MB"
+            safe < (1024L * 1024L) -> "<1 MB"
+            else -> String.format(java.util.Locale.US, "%.0f MB", safe / mib)
+        }
+    }
 
     internal fun prefs(context: Context): SharedPreferences =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
+    internal fun seedDeviceDefaults(context: Context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        val prefs = prefs(context)
+        if (prefs.all.isNotEmpty()) return
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        val info = ActivityManager.MemoryInfo()
+        am.getMemoryInfo(info)
+        seedDeviceDefaults(prefs, Build.SOC_MODEL, info.totalMem)
+    }
+
+    // Match the native 16 GB tier. Android reports usable RAM after hardware reservations.
+    internal fun seedDeviceDefaults(prefs: SharedPreferences, soc: String, totalBytes: Long) {
+        if (prefs.all.isNotEmpty() || !soc.startsWith("SM8850", ignoreCase = true) ||
+            totalBytes < 14L * 1024 * 1024 * 1024
+        ) return
+        prefs.edit()
+            .putInt(KEY_MEMORY_BUDGET_MB, minOf(11200, computeMaxMemoryBudgetMb(totalBytes)))
+            .putBoolean(KEY_ELASTIC_RESIZE, true)
+            .apply()
+    }
+
+    /**
+     * Pre-validated bounds for [com.google.android.material.slider.Slider].
+     *
+     * Material Slider throws [IllegalStateException] unless `valueFrom < valueTo`,
+     * `(valueTo - valueFrom)` is a multiple of `stepSize`, and `value` lands on a
+     * step within `[valueFrom, valueTo]`. When a low-RAM device's ceiling equals
+     * [MIN_MEMORY_BUDGET_MB], [enabled] is false and [valueToGb] uses a safe
+     * one-step synthetic ceiling while [displayBudgetMb] and [maxBudgetMb] stay
+     * pinned at [MIN_MEMORY_BUDGET_MB].
+     */
+    data class MemoryBudgetSliderSpec(
+        val valueFromGb: Float,
+        val valueToGb: Float,
+        val stepSizeGb: Float,
+        val valueGb: Float,
+        val displayBudgetMb: Int,
+        val maxBudgetMb: Int,
+        val enabled: Boolean,
+    )
+
+    internal fun alignMaxMemoryBudgetMb(maxMb: Int): Int {
+        if (maxMb <= MIN_MEMORY_BUDGET_MB) return MIN_MEMORY_BUDGET_MB
+        val steps = (maxMb - MIN_MEMORY_BUDGET_MB) / MEMORY_BUDGET_STEP_MB
+        return MIN_MEMORY_BUDGET_MB + steps * MEMORY_BUDGET_STEP_MB
+    }
+
+    internal fun alignMemoryBudgetMb(rawMb: Int, maxMb: Int): Int {
+        val effectiveMax = alignMaxMemoryBudgetMb(maxMb)
+        val clamped = rawMb.coerceIn(MIN_MEMORY_BUDGET_MB, effectiveMax)
+        val offset = clamped - MIN_MEMORY_BUDGET_MB
+        val roundedOffset = ((offset + MEMORY_BUDGET_STEP_MB / 2) / MEMORY_BUDGET_STEP_MB) * MEMORY_BUDGET_STEP_MB
+        return (MIN_MEMORY_BUDGET_MB + roundedOffset).coerceIn(MIN_MEMORY_BUDGET_MB, effectiveMax)
+    }
+
+    fun computeMemoryBudgetSliderSpec(maxMb: Int, currentBudgetMb: Int): MemoryBudgetSliderSpec {
+        val effectiveMaxMb = alignMaxMemoryBudgetMb(maxMb)
+        val alignedBudgetMb = alignMemoryBudgetMb(currentBudgetMb, effectiveMaxMb)
+        val stepGb = MEMORY_BUDGET_STEP_MB / 1000f
+        val valueFromGb = MIN_MEMORY_BUDGET_MB / 1000f
+        return if (effectiveMaxMb > MIN_MEMORY_BUDGET_MB) {
+            MemoryBudgetSliderSpec(
+                valueFromGb = valueFromGb,
+                valueToGb = effectiveMaxMb / 1000f,
+                stepSizeGb = stepGb,
+                valueGb = alignedBudgetMb / 1000f,
+                displayBudgetMb = alignedBudgetMb,
+                maxBudgetMb = effectiveMaxMb,
+                enabled = true,
+            )
+        } else {
+            MemoryBudgetSliderSpec(
+                valueFromGb = valueFromGb,
+                valueToGb = (MIN_MEMORY_BUDGET_MB + MEMORY_BUDGET_STEP_MB) / 1000f,
+                stepSizeGb = stepGb,
+                valueGb = valueFromGb,
+                displayBudgetMb = MIN_MEMORY_BUDGET_MB,
+                maxBudgetMb = MIN_MEMORY_BUDGET_MB,
+                enabled = false,
+            )
+        }
+    }
+
     fun computeMaxMemoryBudgetMb(totalMemBytes: Long): Int {
-        val totalMb = (totalMemBytes / 1_000_000L).toInt()
+        if (totalMemBytes <= 0L) return MIN_MEMORY_BUDGET_MB
+        val totalMb = (totalMemBytes / 1_000_000L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
         val reserveMb = maxOf(MEMORY_RESERVE_MB, totalMb / 5)
-        val usableMb = ((totalMb - reserveMb) / 100) * 100
+        val usableMb = ((totalMb - reserveMb) / MEMORY_BUDGET_STEP_MB) * MEMORY_BUDGET_STEP_MB
         return usableMb.coerceAtLeast(MIN_MEMORY_BUDGET_MB)
     }
+
+    /**
+     * Hardware-safe virtual ceiling used when Elastic Expert Resize is active.
+     * Reserves OS headroom via [computeMaxMemoryBudgetMb] while native chunk
+     * paging (`try_prealloc_one()` + [MemoryPressureController]) dynamically
+     * bounds physical RAM on demand with no manual cap.
+     */
+    fun computeAutoElasticBudgetMb(totalMemBytes: Long): Int =
+        alignMaxMemoryBudgetMb(computeMaxMemoryBudgetMb(totalMemBytes))
 
     fun getMaxMemoryBudgetMb(context: Context): Int {
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
@@ -110,10 +247,21 @@ object ModelPrefsStore {
         return computeMaxMemoryBudgetMb(info.totalMem)
     }
 
+    fun getEffectiveMemoryBudgetMb(context: Context): Int =
+        getEffectiveMemoryBudgetMb(prefs(context), getMaxMemoryBudgetMb(context))
+
+    internal fun getEffectiveMemoryBudgetMb(preferences: SharedPreferences, maxMb: Int): Int =
+        if (isElasticResizeEnabled(preferences)) {
+            alignMaxMemoryBudgetMb(maxMb)
+        } else {
+            getMemoryBudgetMb(preferences, maxMb)
+        }
+
     fun getMemoryBudgetMb(context: Context): Int =
         getMemoryBudgetMb(prefs(context), getMaxMemoryBudgetMb(context))
 
     internal fun getMemoryBudgetMb(preferences: SharedPreferences, maxMb: Int): Int {
+        val effectiveMax = alignMaxMemoryBudgetMb(maxMb)
         val stored = when {
             // v3 changed the default (8000 -> 10200, which is what unlocks
             // W80/P8). Keep an explicit v2 choice (users may have lowered it
@@ -125,7 +273,7 @@ object ModelPrefsStore {
                 preferences.getInt(KEY_MEMORY_BUDGET_V2_MB, DEFAULT_MEMORY_BUDGET_MB)
             else -> DEFAULT_MEMORY_BUDGET_MB
         }
-        val bounded = stored.coerceIn(MIN_MEMORY_BUDGET_MB, maxMb)
+        val bounded = alignMemoryBudgetMb(stored, effectiveMax)
         if (!preferences.contains(KEY_MEMORY_BUDGET_MB) || stored != bounded) {
             preferences.edit().putInt(KEY_MEMORY_BUDGET_MB, bounded)
                 .putBoolean(KEY_RUNTIME_RELOAD, true).apply()
@@ -137,7 +285,8 @@ object ModelPrefsStore {
         setMemoryBudgetMb(prefs(context), getMaxMemoryBudgetMb(context), value)
 
     internal fun setMemoryBudgetMb(preferences: SharedPreferences, maxMb: Int, value: Int) {
-        require(value in MIN_MEMORY_BUDGET_MB..maxMb && value % 100 == 0)
+        val effectiveMax = alignMaxMemoryBudgetMb(maxMb)
+        require(value in MIN_MEMORY_BUDGET_MB..effectiveMax && value % MEMORY_BUDGET_STEP_MB == 0)
         val current = preferences.getInt(KEY_MEMORY_BUDGET_MB, DEFAULT_MEMORY_BUDGET_MB)
         val editor = preferences.edit().putInt(KEY_MEMORY_BUDGET_MB, value)
         // The budget is consumed by the native load path, so the model has
@@ -146,8 +295,27 @@ object ModelPrefsStore {
         editor.apply()
     }
 
+    /**
+     * True for Qwen4-35B-A3B variants that unlock the experimental 256K–1M
+     * streaming Flash KV context tier on high-RAM devices (Qwen3.5 stays at 128K).
+     */
+    fun supportsStreamingMillionContext(model: ModelInfo): Boolean =
+        model.supportsUltraLongContext && model.id.startsWith("qwen4-")
+
+    /** Uncapped model-level maximum context size (1M for Qwen4, 128K for Qwen3.5, etc.). */
+    fun modelMaxContextSize(model: ModelInfo): Int =
+        if (supportsStreamingMillionContext(model)) MAX_STREAMING_CONTEXT_SIZE else model.maxContextSize
+
+    /** Effective maximum context size for [model] on a device with [totalRamMb] decimal MB RAM. */
+    fun effectiveMaxContextSizeFor(model: ModelInfo, totalRamMb: Long): Int {
+        val modelMax = modelMaxContextSize(model)
+        if (modelMax <= MAX_LONG_CONTEXT_SIZE) return modelMax
+        return PrefillProgress.effectiveMaxContextSize(modelMax, totalRamMb)
+    }
+
     fun getMaxContextSize(context: Context, activeBackend: RuntimeBackend): Int {
-        val modelMax = getSelectedModel(context, activeBackend).maxContextSize
+        val model = getSelectedModel(context, activeBackend)
+        val modelMax = modelMaxContextSize(model)
         if (modelMax <= MAX_LONG_CONTEXT_SIZE) return modelMax
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         val info = ActivityManager.MemoryInfo()
@@ -182,7 +350,7 @@ object ModelPrefsStore {
         isElasticResizeEnabled(prefs(context))
 
     internal fun isElasticResizeEnabled(preferences: SharedPreferences): Boolean =
-        preferences.getBoolean(KEY_ELASTIC_RESIZE, false)
+        preferences.getBoolean(KEY_ELASTIC_RESIZE, true)
 
     fun setElasticResizeEnabled(context: Context, enabled: Boolean) =
         setElasticResizeEnabled(prefs(context), enabled)
@@ -207,6 +375,19 @@ object ModelPrefsStore {
         preferences.edit().putBoolean(KEY_DMA_PACING, enabled).apply()
     }
 
+    fun isKvSnapshotEnabled(context: Context): Boolean =
+        isKvSnapshotEnabled(prefs(context))
+
+    internal fun isKvSnapshotEnabled(preferences: SharedPreferences): Boolean =
+        preferences.getBoolean(KEY_KV_SNAPSHOT_ENABLED, true)
+
+    fun setKvSnapshotEnabled(context: Context, enabled: Boolean) =
+        setKvSnapshotEnabled(prefs(context), enabled)
+
+    internal fun setKvSnapshotEnabled(preferences: SharedPreferences, enabled: Boolean) {
+        preferences.edit().putBoolean(KEY_KV_SNAPSHOT_ENABLED, enabled).apply()
+    }
+
     /** Returns true once after a load-time setting changed. */
     fun consumeRuntimeReloadPending(context: Context): Boolean =
         consumeRuntimeReloadPending(prefs(context))
@@ -218,12 +399,35 @@ object ModelPrefsStore {
     }
 
     fun getSelectedModel(context: Context, activeBackend: RuntimeBackend): ModelInfo =
-        getSelectedModel(prefs(context), activeBackend)
+        getSelectedModel(prefs(context), activeBackend) { retiredModel ->
+            val onMainThread = try {
+                Looper.getMainLooper()?.thread == Thread.currentThread()
+            } catch (_: Throwable) {
+                false
+            }
+            if (onMainThread) {
+                // Never run synchronous directory traversal on the Main thread;
+                // use the cache populated by off-main scans/deletes (defaulting
+                // to true on cold start until off-main startup verifies disk).
+                ModelStorage.cachedHasAnyLocalFiles(retiredModel.id) ?: true
+            } else {
+                ModelStorage.hasAnyLocalFiles(context, retiredModel)
+            }
+        }
 
-    internal fun getSelectedModel(preferences: SharedPreferences, activeBackend: RuntimeBackend): ModelInfo {
+    internal fun getSelectedModel(
+        preferences: SharedPreferences,
+        activeBackend: RuntimeBackend,
+        hasLocalFilesCheck: (ModelInfo) -> Boolean = { false }
+    ): ModelInfo {
         val defaultModel = ModelInfo.defaultModelFor(activeBackend)
         val modelId = preferences.getString(KEY_SELECTED_MODEL, defaultModel.id) ?: defaultModel.id
-        return ModelInfo.findModelFor(modelId, activeBackend) ?: defaultModel
+        val resolved = ModelInfo.findModelFor(modelId, activeBackend, includeRetired = true)
+            ?: return defaultModel
+        if (resolved.retired && !hasLocalFilesCheck(resolved)) {
+            return defaultModel
+        }
+        return resolved
     }
 
     fun setSelectedModel(context: Context, modelId: String) =
@@ -254,10 +458,15 @@ object ModelPrefsStore {
     ) {
         val targetDefault = ModelInfo.defaultModelFor(activeBackend)
         val current = preferences.getString(KEY_SELECTED_MODEL, null)
-        val currentSupported = ModelInfo.findModelFor(current, activeBackend)
+        val currentResolved = ModelInfo.findModelFor(current, activeBackend, includeRetired = true)
+        val currentSupported = when {
+            currentResolved == null -> null
+            currentResolved.retired && !modelsExistCheck(currentResolved) -> null
+            else -> currentResolved
+        }
         if (current != null && currentSupported == null) {
-            // Stored selection is NPU-only and unsupported on this device;
-            // fall back cleanly to the GPU/CPU default.
+            // Stored selection is unsupported on this device or a retired model
+            // without complete local weights; fall back cleanly to default.
             preferences.edit()
                 .putString(KEY_SELECTED_MODEL, targetDefault.id)
                 .putString(KEY_DEFAULT_MODEL_APPLIED, targetDefault.id)
@@ -337,6 +546,86 @@ object ModelPrefsStore {
 
     internal fun setEnableThinkingPref(preferences: SharedPreferences, enable: Boolean) {
         preferences.edit().putBoolean(KEY_ENABLE_THINKING, enable).apply()
+    }
+
+    fun getSamplingTemperature(context: Context): Float =
+        getSamplingTemperature(prefs(context))
+
+    internal fun getSamplingTemperature(preferences: SharedPreferences): Float {
+        if (!preferences.contains(KEY_SAMPLING_TEMPERATURE)) {
+            return DEFAULT_SAMPLING_TEMPERATURE
+        }
+        val stored = try {
+            preferences.getFloat(KEY_SAMPLING_TEMPERATURE, DEFAULT_SAMPLING_TEMPERATURE)
+        } catch (_: ClassCastException) {
+            DEFAULT_SAMPLING_TEMPERATURE
+        }
+        return SamplingTemperature.sanitize(stored)
+    }
+
+    /**
+     * Persists a sanitized sampling temperature (`0.0f..1.5f` on the `0.1f` grid).
+     * Never marks [KEY_RUNTIME_RELOAD] because temperature updates apply live
+     * on the next turn without reloading the model.
+     */
+    fun setSamplingTemperature(context: Context, temp: Float): Float =
+        setSamplingTemperature(prefs(context), temp)
+
+    internal fun setSamplingTemperature(preferences: SharedPreferences, temp: Float): Float {
+        val sanitized = SamplingTemperature.sanitize(temp)
+        preferences.edit().putFloat(KEY_SAMPLING_TEMPERATURE, sanitized).apply()
+        return sanitized
+    }
+
+    /**
+     * SharedPreferences key storing the residual-adapter toggle for [spec].
+     * Qwen4 retains the legacy `qwen4_residual_adapter_enabled` key for seamless upgrades;
+     * every other family uses its own isolated `residual_adapter_enabled_<family>` key.
+     */
+    fun residualAdapterPrefKey(spec: ResidualAdapterManager.AdapterSpec): String =
+        if (spec.key == ResidualAdapterManager.QWEN4.key) {
+            KEY_RESIDUAL_ADAPTER_ENABLED
+        } else {
+            "$KEY_RESIDUAL_ADAPTER_ENABLED_PREFIX${spec.key}"
+        }
+
+    fun residualAdapterPrefKeyForModel(modelId: String?): String? =
+        ResidualAdapterManager.adapterForModelId(modelId)?.let { residualAdapterPrefKey(it) }
+
+    /** Optional per-family runtime residual projection adapter (default OFF). */
+    fun isResidualAdapterEnabled(context: Context, modelId: String?): Boolean =
+        isResidualAdapterEnabled(prefs(context), modelId)
+
+    internal fun isResidualAdapterEnabled(preferences: SharedPreferences, modelId: String?): Boolean {
+        val key = residualAdapterPrefKeyForModel(modelId) ?: return false
+        return preferences.getBoolean(key, DEFAULT_RESIDUAL_ADAPTER_ENABLED)
+    }
+
+    fun setResidualAdapterEnabled(context: Context, modelId: String?, enabled: Boolean) =
+        setResidualAdapterEnabled(prefs(context), modelId, enabled)
+
+    internal fun setResidualAdapterEnabled(
+        preferences: SharedPreferences,
+        modelId: String?,
+        enabled: Boolean,
+    ) {
+        val key = residualAdapterPrefKeyForModel(modelId) ?: return
+        preferences.edit().putBoolean(key, enabled).apply()
+    }
+
+    /** Legacy Qwen4-default overload retained for backwards compatibility. */
+    fun isResidualAdapterEnabled(context: Context): Boolean =
+        isResidualAdapterEnabled(prefs(context))
+
+    internal fun isResidualAdapterEnabled(preferences: SharedPreferences): Boolean =
+        preferences.getBoolean(KEY_RESIDUAL_ADAPTER_ENABLED, DEFAULT_RESIDUAL_ADAPTER_ENABLED)
+
+    /** Legacy Qwen4-default overload retained for backwards compatibility. */
+    fun setResidualAdapterEnabled(context: Context, enabled: Boolean) =
+        setResidualAdapterEnabled(prefs(context), enabled)
+
+    internal fun setResidualAdapterEnabled(preferences: SharedPreferences, enabled: Boolean) {
+        preferences.edit().putBoolean(KEY_RESIDUAL_ADAPTER_ENABLED, enabled).apply()
     }
 
     fun getImageGenWidth(context: Context): Int =
@@ -573,7 +862,7 @@ object ModelPrefsStore {
 
     internal fun extraOwners(context: Context, name: String): List<String> {
         val p = prefs(context)
-        return ModelInfo.AVAILABLE_MODELS
+        return ModelInfo.ALL_KNOWN_MODELS
             .filter { it.extraFiles.contains(name) && p.getBoolean(extraOwnerKey(it.id, name), false) }
             .map { it.id }
     }
@@ -607,4 +896,20 @@ object ModelPrefsStore {
         preferences.edit().putInt(KEY_LOCAL_API_PORT, port).apply()
         return true
     }
+
+    /** Opt-in LAN binding for the Local API server. Strictly defaults to false (127.0.0.1 only). */
+    fun isLocalApiLanEnabled(context: Context): Boolean = isLocalApiLanEnabled(prefs(context))
+
+    internal fun isLocalApiLanEnabled(preferences: SharedPreferences): Boolean =
+        preferences.getBoolean(KEY_LOCAL_API_LAN_ENABLED, false)
+
+    fun setLocalApiLanEnabled(context: Context, enabled: Boolean) =
+        setLocalApiLanEnabled(prefs(context), enabled)
+
+    internal fun setLocalApiLanEnabled(preferences: SharedPreferences, enabled: Boolean) {
+        preferences.edit().putBoolean(KEY_LOCAL_API_LAN_ENABLED, enabled).apply()
+    }
+
+    fun localApiBindHost(lanEnabled: Boolean): String =
+        if (lanEnabled) LOCAL_API_BIND_LAN else LOCAL_API_BIND_LOOPBACK
 }

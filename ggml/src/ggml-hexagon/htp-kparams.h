@@ -37,6 +37,13 @@
 #include <type_traits>
 #include <utility>
 
+// Init-time kernel solver options populated from ggml_hexagon_config at backend init.
+extern bool opt_hmx_smallm_pipeline;
+extern bool opt_disable_vec_dot_32x4;
+extern int  opt_q4_fa_numerics;
+extern int  opt_q4_fa_fixed_bc;
+extern int  opt_q4_indexer_numerics;
+
 bool        htp_rows_stride(const int64_t * ne, const size_t * nb, size_t * stride);
 bool        htp_matmul_can_collapse(const struct ggml_tensor * src0, const struct ggml_tensor * src1, const struct ggml_tensor * dst);
 bool        htp_matmul_add_can_collapse(const struct ggml_tensor * src0, const struct ggml_tensor * src1, const struct ggml_tensor * src2, const struct ggml_tensor * dst);

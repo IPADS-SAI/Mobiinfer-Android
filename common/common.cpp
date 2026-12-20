@@ -1305,7 +1305,7 @@ common_sampler * common_init_result::sampler(llama_seq_id seq_id) {
 
 void common_init_result::reset_samplers() {
     for (int i = 0; i < (int) pimpl->samplers.size(); ++i) {
-        llama_sampler_reset(common_sampler_get(pimpl->samplers[i].get()));
+        common_sampler_reset(pimpl->samplers[i].get());
     }
 }
 
@@ -1557,8 +1557,10 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.check_tensors   = params.check_tensors;
     mparams.use_extra_bufts = !params.no_extra_bufts;
     mparams.no_host         = params.no_host;
-    mparams.moe_experts_path = params.moe_experts.empty() ? nullptr : params.moe_experts.c_str();
-    mparams.moe_slot_bank    = params.moe_slot_bank;
+    mparams.moe_experts_path    = params.moe_experts.empty() ? nullptr : params.moe_experts.c_str();
+    mparams.moe_slot_bank       = params.moe_slot_bank;
+    mparams.residual_proj_path  = params.residual_proj_path.empty() ? nullptr : params.residual_proj_path.c_str();
+    mparams.residual_proj_scale = params.residual_proj_scale;
 
     if (params.kv_overrides.empty()) {
         mparams.kv_overrides = NULL;
@@ -2078,6 +2080,7 @@ void common_prompt_checkpoint::clear() {
 
     data_tgt.clear();
     data_dft.clear();
+    has_dft = false;
 }
 
 void common_prompt_checkpoint::update_pos(
@@ -2128,6 +2131,7 @@ void common_prompt_checkpoint::update_dft(
     if (n != ckpt_size) {
         GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", ckpt_size, n);
     }
+    has_dft = true;
 }
 
 void common_prompt_checkpoint::load_tgt(
@@ -2184,4 +2188,5 @@ void common_prompt_checkpoint::clear_tgt() {
 
 void common_prompt_checkpoint::clear_dft() {
     data_dft.clear();
+    has_dft = false;
 }

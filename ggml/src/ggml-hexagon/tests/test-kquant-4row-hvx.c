@@ -84,6 +84,7 @@ static uint8_t g_w_q3_k[MAX_KTILES * 512]  __attribute__((aligned(128)));
 static float   g_act_f32[4][MAX_K]         __attribute__((aligned(128)));
 static uint8_t g_act_q8_0[4][MAX_KTILES * 1152] __attribute__((aligned(128)));
 static uint8_t g_act_q8_1[4][MAX_KTILES * 1280] __attribute__((aligned(128)));
+static uint8_t g_act_cmp [4][(MAX_K / 128) * HTP_MM_ACT_B128_SIZE_Q8_COMPACT] __attribute__((aligned(128)));
 
 static float   g_bias[4][32]               __attribute__((aligned(128)));
 
@@ -157,6 +158,7 @@ static void fill_weights_and_acts(uint32_t K, int mode) {
         }
         quantize_row_f32_q8_0_tiled(g_act_f32[r], g_act_q8_0[r], K);
         quantize_row_f32_q8_1_tiled(g_act_f32[r], g_act_q8_1[r], K);
+        quantize_row_f32_q8_compact_tiled(g_act_f32[r], g_act_cmp[r], K);
 
         if (mode == 2) {
             // Also force exact -128 / +127 bytes into several tiles to test signed byte extremes
@@ -174,6 +176,17 @@ static void fill_weights_and_acts(uint32_t K, int mode) {
                     s8_1[j] = sc;
                     m8_1[j] = sm;
                 }
+                struct htp_q8_compact_b128 * cb = ((struct htp_q8_compact_b128 *) g_act_cmp[r]) + (kt >> 2);
+                const uint32_t sub = kt & 3u;
+                memset(cb->q + sub * 32u, val, 32);
+                uint16_t sc_u16 = 0, sm_u16 = 0;
+                memcpy(&sc_u16, &sc, 2);
+                memcpy(&sm_u16, &sm, 2);
+                cb->ds_f16[sub]   = ((uint32_t) sm_u16 << 16) | (uint32_t) sc_u16;
+                const int32_t s16 = 16 * (int32_t) (int8_t) val;
+                cb->sum_lo16[sub] = s16;
+                cb->sum_hi16[sub] = s16;
+                cb->sum_x8[sub]   = 8 * (2 * s16);
             }
         }
 
@@ -306,6 +319,12 @@ static int verify_one_quant_case(
                     uint32_t b2 = f32_bits(g_out_2[r][j]);
                     uint32_t b4 = f32_bits(g_out_4[r][j]);
                     if (j >= off && j < off + vr) {
+                        if (!isfinite(g_out_1[r][j]) || !isfinite(g_out_2[r][j]) || !isfinite(g_out_4[r][j])) {
+                            CHECK(0, "%s K=%u mode=%d vr=%u mask=0x%x row=%d col=%u: non-finite output (1=%g 2=%g 4=%g)",
+                                  name, (unsigned) K, mode, (unsigned) vr, (unsigned) mask, r, (unsigned) (j - off),
+                                  g_out_1[r][j], g_out_2[r][j], g_out_4[r][j]);
+                            return cases;
+                        }
                         if (b4 != b1 || b4 != b2) {
                             CHECK(0, "%s K=%u mode=%d vr=%u mask=0x%x row=%d col=%u: 32x4=0x%08x (%.6g) vs 32x2=0x%08x (%.6g) vs 32x1=0x%08x (%.6g)",
                                   name, (unsigned) K, mode, (unsigned) vr, (unsigned) mask, r, (unsigned) (j - off),
@@ -328,30 +347,30 @@ static int verify_one_quant_case(
 }
 
 static void verify_all_parity(void) {
-    // Include K=32 (single tile: tests pipelined prolog/epilog with 0 loop iters!) and K=256/512/2048
-    const uint32_t Ks[4] = { 32, 256, 512, 2048 };
+    // Include K=32, 96, 160 (non-128/256 multiples + partial compact b128 tail!) and K=256/512/2048
+    const uint32_t Ks[6] = { 32, 96, 160, 256, 512, 2048 };
     int c_q3k = 0, c_q4k = 0, c_q5k = 0, c_q40 = 0;
 
-    for (int ki = 0; ki < 4; ki++) {
+    for (int ki = 0; ki < 6; ki++) {
         const uint32_t K = Ks[ki];
-        const int n_modes = (K == 32) ? 1 : 3;
+        const int n_modes = (K < 256) ? 1 : 3;
         for (int mode = 0; mode < n_modes; mode++) {
             fill_weights_and_acts(K, mode);
             c_q3k += verify_one_quant_case("Q3_K", K, mode, call_q3_k_32x1, call_q3_k_32x2, call_q3_k_32x4,
-                                           g_w_q3_k, g_act_q8_0, sizeof(g_act_q8_0[0]));
+                                           g_w_q3_k, g_act_cmp, sizeof(g_act_cmp[0]));
             c_q4k += verify_one_quant_case("Q4_K", K, mode, call_q4_1_32x1, call_q4_1_32x2, call_q4_1_32x4,
-                                           g_w_q4_1, g_act_q8_1, sizeof(g_act_q8_1[0]));
+                                           g_w_q4_1, g_act_cmp, sizeof(g_act_cmp[0]));
             c_q5k += verify_one_quant_case("Q5_K", K, mode, call_q5_k_32x1, call_q5_k_32x2, call_q5_k_32x4,
-                                           g_w_q5_k, g_act_q8_1, sizeof(g_act_q8_1[0]));
+                                           g_w_q5_k, g_act_cmp, sizeof(g_act_cmp[0]));
             c_q40 += verify_one_quant_case("Q4_0", K, mode, call_q4_0_32x1, call_q4_0_32x2, call_q4_0_32x4,
-                                           g_w_q4_0, g_act_q8_0, sizeof(g_act_q8_0[0]));
+                                           g_w_q4_0, g_act_cmp, sizeof(g_act_cmp[0]));
         }
     }
 
-    printf("[PARITY] Q3_K  : %d cases (K=32/256/512/2048, mode=0/1/2, vr=1..32, sz=NULL/non-NULL/mixed) -> 0-ULP BIT-EXACT PASS\n", c_q3k);
-    printf("[PARITY] Q4_K  : %d cases (K=32/256/512/2048, mode=0/1/2, vr=1..32, sz=NULL/non-NULL/mixed) -> 0-ULP BIT-EXACT PASS\n", c_q4k);
-    printf("[PARITY] Q5_K  : %d cases (K=32/256/512/2048, mode=0/1/2, vr=1..32, sz=NULL/non-NULL/mixed) -> 0-ULP BIT-EXACT PASS\n", c_q5k);
-    printf("[PARITY] Q4_0  : %d cases (K=32/256/512/2048, mode=0/1/2, vr=1..32, sz=NULL/non-NULL/mixed) -> 0-ULP BIT-EXACT PASS\n", c_q40);
+    printf("[PARITY] Q3_K  : %d cases (K=32/96/160/256/512/2048, mode=0/1/2, vr=1..32, sz=NULL/non-NULL/mixed) -> 0-ULP BIT-EXACT PASS\n", c_q3k);
+    printf("[PARITY] Q4_K  : %d cases (K=32/96/160/256/512/2048, mode=0/1/2, vr=1..32, sz=NULL/non-NULL/mixed) -> 0-ULP BIT-EXACT PASS\n", c_q4k);
+    printf("[PARITY] Q5_K  : %d cases (K=32/96/160/256/512/2048, mode=0/1/2, vr=1..32, sz=NULL/non-NULL/mixed) -> 0-ULP BIT-EXACT PASS\n", c_q5k);
+    printf("[PARITY] Q4_0  : %d cases (K=32/96/160/256/512/2048, mode=0/1/2, vr=1..32, sz=NULL/non-NULL/mixed) -> 0-ULP BIT-EXACT PASS\n", c_q40);
 }
 
 static void bench_quant_cycles(
@@ -419,23 +438,23 @@ int main(void) {
     fill_weights_and_acts(2048, 0);
     printf("--- L1D-warm (VTCM proxy, K=128) ---\n");
     bench_quant_cycles("Q3_K", 128, 16, call_q3_k_32x1, call_q3_k_32x2, call_q3_k_32x4,
-                       g_w_q3_k, g_act_q8_0[0], g_act_q8_0[1], g_act_q8_0[2], g_act_q8_0[3]);
+                       g_w_q3_k, g_act_cmp[0], g_act_cmp[1], g_act_cmp[2], g_act_cmp[3]);
     bench_quant_cycles("Q4_K", 128, 16, call_q4_1_32x1, call_q4_1_32x2, call_q4_1_32x4,
-                       g_w_q4_1, g_act_q8_1[0], g_act_q8_1[1], g_act_q8_1[2], g_act_q8_1[3]);
+                       g_w_q4_1, g_act_cmp[0], g_act_cmp[1], g_act_cmp[2], g_act_cmp[3]);
     bench_quant_cycles("Q5_K", 128, 16, call_q5_k_32x1, call_q5_k_32x2, call_q5_k_32x4,
-                       g_w_q5_k, g_act_q8_1[0], g_act_q8_1[1], g_act_q8_1[2], g_act_q8_1[3]);
+                       g_w_q5_k, g_act_cmp[0], g_act_cmp[1], g_act_cmp[2], g_act_cmp[3]);
     bench_quant_cycles("Q4_0", 128, 16, call_q4_0_32x1, call_q4_0_32x2, call_q4_0_32x4,
-                       g_w_q4_0, g_act_q8_0[0], g_act_q8_0[1], g_act_q8_0[2], g_act_q8_0[3]);
+                       g_w_q4_0, g_act_cmp[0], g_act_cmp[1], g_act_cmp[2], g_act_cmp[3]);
 
     printf("--- Full hidden dim (K=2048) ---\n");
     bench_quant_cycles("Q3_K", 2048, 4, call_q3_k_32x1, call_q3_k_32x2, call_q3_k_32x4,
-                       g_w_q3_k, g_act_q8_0[0], g_act_q8_0[1], g_act_q8_0[2], g_act_q8_0[3]);
+                       g_w_q3_k, g_act_cmp[0], g_act_cmp[1], g_act_cmp[2], g_act_cmp[3]);
     bench_quant_cycles("Q4_K", 2048, 4, call_q4_1_32x1, call_q4_1_32x2, call_q4_1_32x4,
-                       g_w_q4_1, g_act_q8_1[0], g_act_q8_1[1], g_act_q8_1[2], g_act_q8_1[3]);
+                       g_w_q4_1, g_act_cmp[0], g_act_cmp[1], g_act_cmp[2], g_act_cmp[3]);
     bench_quant_cycles("Q5_K", 2048, 4, call_q5_k_32x1, call_q5_k_32x2, call_q5_k_32x4,
-                       g_w_q5_k, g_act_q8_1[0], g_act_q8_1[1], g_act_q8_1[2], g_act_q8_1[3]);
+                       g_w_q5_k, g_act_cmp[0], g_act_cmp[1], g_act_cmp[2], g_act_cmp[3]);
     bench_quant_cycles("Q4_0", 2048, 4, call_q4_0_32x1, call_q4_0_32x2, call_q4_0_32x4,
-                       g_w_q4_0, g_act_q8_0[0], g_act_q8_0[1], g_act_q8_0[2], g_act_q8_0[3]);
+                       g_w_q4_0, g_act_cmp[0], g_act_cmp[1], g_act_cmp[2], g_act_cmp[3]);
 
     if (g_failures > 0) {
         printf("\nFAILED (%d failure(s))\n", g_failures);

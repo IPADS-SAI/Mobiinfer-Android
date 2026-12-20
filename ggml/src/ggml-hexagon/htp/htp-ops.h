@@ -30,6 +30,7 @@ enum htp_data_type {
     HTP_TYPE_Q4_K   = 12,
     HTP_TYPE_Q5_K   = 13,
     HTP_TYPE_Q6_K   = 14,
+    HTP_TYPE_IQ3_XXS = 18,
     HTP_TYPE_IQ4_NL = 20,
     HTP_TYPE_I16    = 25,
     HTP_TYPE_I32    = 26,
@@ -357,7 +358,7 @@ struct htp_opbatch_rsp {
     // reading a shorter legacy response.  Host and skels must be rebuilt
     // together whenever this layout changes.
     uint32_t abi_magic;      // HTP_OPBATCH_ABI_MAGIC
-    uint32_t miss_node_idx;  // HTP_STATUS_MOE_MISS: host node index of missed HTP_OP_MOE_MAP_SLOTS (0 otherwise)
+    uint32_t miss_node_idx;  // HTP_STATUS_MOE_MISS: packed (batch_rel_op << 16) | (host_node_idx & 0xFFFF); 0 otherwise
     struct htp_opbuf_stats opbuf;
     struct htp_dma_stats   dma_stats;
     // struct htp_prof_desc profs[];  -- dspqueue buf 0
@@ -378,6 +379,20 @@ static inline int htp_opbatch_rsp_size_ok(uint32_t rsp_size, uint32_t n_dbufs) {
 
 static inline int htp_opbatch_rsp_magic_ok(uint32_t abi_magic) {
     return abi_magic == HTP_OPBATCH_ABI_MAGIC;
+}
+
+// Stage-2 HTP_STATUS_MOE_MISS packed response payload helpers:
+// high 16 bits = batch-local op index, low 16 bits = host node index.
+static inline uint32_t htp_moe_pack_miss_idx(uint32_t rel_op, uint32_t node_idx) {
+    return ((rel_op & 0xFFFFu) << 16) | (node_idx & 0xFFFFu);
+}
+
+static inline uint32_t htp_moe_unpack_miss_rel_op(uint32_t packed) {
+    return (packed >> 16) & 0xFFFFu;
+}
+
+static inline uint32_t htp_moe_unpack_miss_node_idx(uint32_t packed) {
+    return packed & 0xFFFFu;
 }
 
 #endif /* HTP_OPS_H */

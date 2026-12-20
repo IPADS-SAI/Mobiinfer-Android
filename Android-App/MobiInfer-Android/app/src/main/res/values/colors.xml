@@ -24,4 +24,36 @@
     <color name="ic_launcher_background">#FFFFFFFF</color>
     <color name="welcome_chipset_standard">#8A5700</color>
     <color name="welcome_chipset_supported">#187038</color>
+    <color name="local_api_lan_warning">#8A5700</color>
+
+    <!-- Scoped Settings & Model Manager editorial tokens (harmonized with @color/primary). -->
+    <color name="settings_canvas">#FFF7F7FA</color>
+    <color name="settings_card_surface">#FFFFFFFF</color>
+    <color name="settings_card_selected_surface">#FFFAF8FF</color>
+    <color name="settings_card_stroke">#FFE9EAF0</color>
+    <color name="settings_divider">#FFEFF0F5</color>
+    <color name="settings_pill_bg">#FFF1F2F7</color>
+    <color name="settings_chip_stroke">#FFE2E4EE</color>
+    <color name="settings_text_primary">#FF151A28</color>
+    <color name="settings_text_secondary">#FF6B7280</color>
+    <color name="settings_section_header">#FF64748B</color>
+    <color name="settings_uncensored_off_bg">#FFFFFFFF</color>
+    <color name="settings_uncensored_off_stroke">#FFDCDCE6</color>
+    <color name="settings_uncensored_off_text">#FF5B6270</color>
+    <color name="settings_uncensored_loading_bg">#FFF4F2FF</color>
+    <color name="settings_uncensored_on_bg">#FFF0ECFF</color>
+    <color name="settings_uncensored_on_stroke">#FF7B59FB</color>
+    <color name="settings_uncensored_on_text">#FF4A33A8</color>
+    <color name="settings_running_bg">#FFEAF6EE</color>
+    <color name="settings_running_text">#FF187038</color>
+    <color name="settings_warning_surface">#FFFDF6EC</color>
+    <color name="settings_warning_stroke">#FFF0D8B5</color>
+    <color name="settings_dot_inactive">#FFB8BDC9</color>
+    <color name="settings_backend_badge_bg">#FFF5F3FF</color>
+    <color name="settings_backend_badge_text">#FF4A33A8</color>
+    <color name="settings_mini_switch_track_off">#FFD5D8E2</color>
+    <color name="settings_mini_switch_track_loading">#FFB9A7FD</color>
+    <color name="settings_mini_switch_thumb_stroke">#14000000</color>
+    <color name="settings_drawer_new_stroke">#FFDFD6FF</color>
+    <color name="settings_conv_time">#FF8A92A6</color>
 </resources>

@@ -140,6 +140,158 @@ static void get_rows_thread_sametype(const htp_thread_t * th, unsigned int nth, 
     dma_queue_flush(dma_q);
 }
 
+#ifndef DMA_MAX_2D_ROW_SIZE
+#define DMA_MAX_2D_ROW_SIZE DMA_MAX_2D_STRIDE
+#endif
+
+struct get_rows_bulk4_context {
+    struct htp_ops_context * octx;
+    uint8_t * vtcm_table;    // non-NULL iff shared table (ne02 == 1)
+    uint8_t * vtcm_threads;
+    uint32_t  ne00;
+    uint32_t  ne01;
+    uint32_t  ne10;
+    uint32_t  ne11;
+    uint32_t  s0_row_bytes;
+    uint32_t  s1_row_bytes;
+    uint32_t  dst_row_bytes;
+    size_t    s0_slot_bytes;
+    size_t    s1_slot_bytes;
+    size_t    dst_slot_bytes;
+    size_t    hvx_stride_bytes;
+    bool      is_i64;
+    atomic_uint oob_flag;
+};
+
+static void get_rows_thread_bulk4(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+    struct get_rows_bulk4_context * bctx = (struct get_rows_bulk4_context *) data;
+    struct htp_ops_context        * octx = bctx->octx;
+
+    const uint32_t ne00 = bctx->ne00;
+    const uint32_t ne01 = bctx->ne01;
+    const uint32_t ne10 = bctx->ne10;
+    const uint32_t ne11 = bctx->ne11;
+
+    const uint32_t r_per_hvx = (ne11 + nth - 1u) / nth;
+    const uint32_t r0 = r_per_hvx * ith;
+    if (r0 >= ne11) {
+        return;
+    }
+    const uint32_t r1 = MIN(r0 + r_per_hvx, ne11);
+    const uint32_t nrows = r1 - r0;
+
+    dma_queue * dma_q = th->dma_q;
+    const bool shared = (bctx->vtcm_table != NULL);
+    const bool is_i64 = bctx->is_i64;
+
+    uint8_t * hbase = bctx->vtcm_threads + (size_t) ith * bctx->hvx_stride_bytes;
+    uint8_t * v_s1[2]  = { hbase, hbase + bctx->s1_slot_bytes };
+    uint8_t * v_dst[2] = {
+        hbase + 2 * bctx->s1_slot_bytes,
+        hbase + 2 * bctx->s1_slot_bytes + bctx->dst_slot_bytes
+    };
+    uint8_t * v_s0[2] = {
+        shared ? NULL : (hbase + 2 * bctx->s1_slot_bytes + 2 * bctx->dst_slot_bytes),
+        shared ? NULL : (hbase + 2 * bctx->s1_slot_bytes + 2 * bctx->dst_slot_bytes + bctx->s0_slot_bytes)
+    };
+
+    const dma_addr_t src0_base = octx->src[0]->data;
+    const dma_addr_t src1_base = octx->src[1]->data;
+    const dma_addr_t dst_base  = octx->dst->data;
+
+    // Prologue: prefetch up to 2 rows (FIFO order: [s0,] s1 per row)
+    for (uint32_t p = 0; p < nrows && p < 2u; ++p) {
+        const uint32_t r = r0 + p;
+        if (!shared) {
+            dma_queue_push(dma_q, dma_make_data(v_s0[p], src0_base + (uint64_t) r * bctx->s0_row_bytes),
+                           bctx->s0_slot_bytes, bctx->s0_row_bytes, bctx->s0_row_bytes, 1);
+        }
+        dma_queue_push(dma_q, dma_make_data(v_s1[p], src1_base + (uint64_t) r * bctx->s1_row_bytes),
+                       bctx->s1_slot_bytes, bctx->s1_row_bytes, bctx->s1_row_bytes, 1);
+    }
+
+    for (uint32_t k = 0; k < nrows; ++k) {
+        const uint32_t s = k & 1u;
+        const uint32_t r = r0 + k;
+
+        if (k >= 2u) {
+            dma_queue_pop(dma_q); // drain W_{k-2}, freeing v_dst[s]
+        }
+        if (!shared) {
+            dma_queue_pop(dma_q); // v_s0[s]
+        }
+        dma_queue_pop(dma_q);     // v_s1[s]
+
+        const uint32_t * restrict src_u = (const uint32_t *) (shared ? bctx->vtcm_table : v_s0[s]);
+        uint32_t * restrict       dst_u = (uint32_t *) v_dst[s];
+        const uint8_t * restrict  idx_b = v_s1[s];
+        bool oob = false;
+
+        if (!is_i64) {
+            const uint32_t * restrict idx_u = (const uint32_t *) idx_b;
+            if (ne00 == 1u) {
+                for (uint32_t i = 0; i < ne10; ++i) {
+                    const uint32_t row = idx_u[i];
+                    if (__builtin_expect(row >= ne01, 0)) { oob = true; break; }
+                    dst_u[i] = src_u[row];
+                }
+            } else if (ne00 == 4u) {
+                for (uint32_t i = 0; i < ne10; ++i) {
+                    const uint32_t row = idx_u[i];
+                    if (__builtin_expect(row >= ne01, 0)) { oob = true; break; }
+                    const uint32_t * restrict sp = src_u + (size_t) row * 4u;
+                    uint32_t * restrict       dp = dst_u + (size_t) i * 4u;
+                    dp[0] = sp[0];
+                    dp[1] = sp[1];
+                    dp[2] = sp[2];
+                    dp[3] = sp[3];
+                }
+            } else {
+                for (uint32_t i = 0; i < ne10; ++i) {
+                    const uint32_t row = idx_u[i];
+                    if (__builtin_expect(row >= ne01, 0)) { oob = true; break; }
+                    const uint32_t * restrict sp = src_u + (size_t) row * ne00;
+                    uint32_t * restrict       dp = dst_u + (size_t) i * ne00;
+                    for (uint32_t e = 0; e < ne00; ++e) {
+                        dp[e] = sp[e];
+                    }
+                }
+            }
+        } else {
+            const uint64_t * restrict idx_u = (const uint64_t *) idx_b;
+            for (uint32_t i = 0; i < ne10; ++i) {
+                const uint64_t row = idx_u[i];
+                if (__builtin_expect(row >= (uint64_t) ne01, 0)) { oob = true; break; }
+                const uint32_t * restrict sp = src_u + (size_t) row * ne00;
+                uint32_t * restrict       dp = dst_u + (size_t) i * ne00;
+                for (uint32_t e = 0; e < ne00; ++e) {
+                    dp[e] = sp[e];
+                }
+            }
+        }
+
+        if (__builtin_expect(oob, 0)) {
+            atomic_store_explicit(&bctx->oob_flag, 1u, memory_order_relaxed);
+            break;
+        }
+
+        dma_queue_push(dma_q, dma_make_data(dst_base + (uint64_t) r * bctx->dst_row_bytes, v_dst[s]),
+                       bctx->dst_row_bytes, bctx->dst_slot_bytes, bctx->dst_row_bytes, 1);
+
+        if (k + 2u < nrows) {
+            const uint32_t pr = r0 + k + 2u;
+            if (!shared) {
+                dma_queue_push(dma_q, dma_make_data(v_s0[s], src0_base + (uint64_t) pr * bctx->s0_row_bytes),
+                               bctx->s0_slot_bytes, bctx->s0_row_bytes, bctx->s0_row_bytes, 1);
+            }
+            dma_queue_push(dma_q, dma_make_data(v_s1[s], src1_base + (uint64_t) pr * bctx->s1_row_bytes),
+                           bctx->s1_slot_bytes, bctx->s1_row_bytes, bctx->s1_row_bytes, 1);
+        }
+    }
+
+    dma_queue_flush(dma_q);
+}
+
 
 
 struct get_rows_flat_task {
@@ -1456,6 +1608,82 @@ int op_get_rows(struct htp_ops_context * octx) {
                 dma_queue_push(dma0, dma_make_data(octx->dst->data, vtcm_dst), dst_bytes, dst_bytes, dst_bytes, 1);
                 dma_queue_flush(dma0);
                 return HTP_STATUS_OK;
+            }
+        }
+
+        // Multi-threaded VTCM-bulk 4-byte gather fast path for SAMETYPE I32/F32 with 1 <= ne00 <= 8
+        // (e.g. block-level QSA top-k cell expansion & pick_idx gather: ne02 == 1 shared table or
+        // ne02 == ne11 per-row table). Replaces up to millions of 4B/16B per-element DMA descriptors
+        // with bulk 1D VTCM DMAs (DMA64-safe, 0-ULP bit-exact).
+        if (kparams->kernel_type == HTP_GET_ROWS_KERNEL_SAMETYPE &&
+            octx->ctx->mdev.count <= 1 &&
+            (octx->src[0]->type == HTP_TYPE_I32 || octx->src[0]->type == HTP_TYPE_F32) &&
+            octx->dst->type == octx->src[0]->type &&
+            ne00 >= 1u && ne00 <= 8u &&
+            ne01 > 0u && (ne02 == 1u || ne02 == ne11) && ne03 == 1u &&
+            ne10 > 0u && ne11 > 0u && ne12 == 1u && ne13 == 1u &&
+            total_tasks == ne10 * ne11 &&
+            octx->src[0]->nb[0] == 4u &&
+            octx->src[0]->nb[1] == ne00 * 4u &&
+            (ne02 == 1u || octx->src[0]->nb[2] == (uint64_t) ne01 * ne00 * 4u) &&
+            octx->dst->nb[0] == 4u &&
+            octx->dst->nb[1] == ne00 * 4u &&
+            (ne11 == 1u || octx->dst->nb[2] == (uint64_t) ne10 * ne00 * 4u) &&
+            htp_tensor_is_contiguous(octx->src[1], elem_size)) {
+            const uint64_t s0_row_bytes64  = (uint64_t) ne01 * ne00 * 4u;
+            const uint64_t s1_row_bytes64  = (uint64_t) ne10 * elem_size;
+            const uint64_t dst_row_bytes64 = (uint64_t) ne10 * ne00 * 4u;
+            if (s0_row_bytes64 <= DMA_MAX_2D_ROW_SIZE &&
+                s1_row_bytes64 <= DMA_MAX_2D_ROW_SIZE &&
+                dst_row_bytes64 <= DMA_MAX_2D_ROW_SIZE) {
+                const bool   shared         = (ne02 == 1u);
+                const size_t table_al       = shared ? hex_round_up((size_t) s0_row_bytes64, 256u) : 0u;
+                const size_t s0_slot_bytes  = shared ? 0u : hex_round_up((size_t) s0_row_bytes64, 256u);
+                const size_t s1_slot_bytes  = hex_round_up((size_t) s1_row_bytes64, 256u);
+                const size_t dst_slot_bytes = hex_round_up((size_t) dst_row_bytes64, 256u);
+                const size_t hvx_stride     = 2u * s1_slot_bytes + 2u * dst_slot_bytes + 2u * s0_slot_bytes;
+
+                uint32_t bulk_n_hvx = (ne11 < n_hvx) ? ne11 : n_hvx;
+                while (bulk_n_hvx > 1u &&
+                       table_al + (size_t) bulk_n_hvx * hvx_stride > octx->ctx->vtcm_size) {
+                    bulk_n_hvx--;
+                }
+
+                if (bulk_n_hvx >= 1u &&
+                    table_al + (size_t) bulk_n_hvx * hvx_stride <= octx->ctx->vtcm_size) {
+                    struct get_rows_bulk4_context bctx;
+                    bctx.octx             = octx;
+                    bctx.vtcm_table       = shared ? grctx.vtcm_base : NULL;
+                    bctx.vtcm_threads     = grctx.vtcm_base + table_al;
+                    bctx.ne00             = ne00;
+                    bctx.ne01             = ne01;
+                    bctx.ne10             = ne10;
+                    bctx.ne11             = ne11;
+                    bctx.s0_row_bytes     = (uint32_t) s0_row_bytes64;
+                    bctx.s1_row_bytes     = (uint32_t) s1_row_bytes64;
+                    bctx.dst_row_bytes    = (uint32_t) dst_row_bytes64;
+                    bctx.s0_slot_bytes    = s0_slot_bytes;
+                    bctx.s1_slot_bytes    = s1_slot_bytes;
+                    bctx.dst_slot_bytes   = dst_slot_bytes;
+                    bctx.hvx_stride_bytes = hvx_stride;
+                    bctx.is_i64           = (grctx.idx_type == HTP_TYPE_I64);
+                    atomic_init(&bctx.oob_flag, 0u);
+
+                    if (shared) {
+                        dma_queue * dma0 = octx->ctx->dma[0];
+                        dma_queue_push(dma0, dma_make_data(bctx.vtcm_table, octx->src[0]->data),
+                                       bctx.s0_row_bytes, bctx.s0_row_bytes, bctx.s0_row_bytes, 1);
+                        dma_queue_pop(dma0);
+                    }
+
+                    work_queue_run(octx->ctx->hvx_queue, get_rows_thread_bulk4, &bctx, bulk_n_hvx);
+                    if (__builtin_expect(atomic_load_explicit(&bctx.oob_flag, memory_order_relaxed) != 0u, 0)) {
+                        FARF(ERROR, "get-rows: out-of-bounds row index (ne01=%u, total_tasks=%u)\n",
+                             octx->src[0]->ne[1], total_tasks);
+                        return HTP_STATUS_INVAL_PARAMS;
+                    }
+                    return HTP_STATUS_OK;
+                }
             }
         }
     }

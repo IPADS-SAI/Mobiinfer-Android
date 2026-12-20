@@ -3,6 +3,7 @@
 #include "llama-batch.h"
 #include "llama-graph.h"
 #include "llama-kv-cells.h"
+#include "llama-kv-config.h"
 #include "llama-memory.h"
 #include "llama-qwen4-kv-streamer.h"
 
@@ -179,6 +180,7 @@ public:
     uint32_t get_n_stream() const;
     uint32_t get_used_cells_max_p1() const override;
     uint32_t get_n_kv_alloc() const override { return paged_enabled ? (n_pages_alloc * page_size) : get_size(); }
+    size_t   get_storage_group_count() const { return storage_groups.size(); }
     const std::vector<uint32_t> & get_last_tree_cells() const { return last_tree_cells; }
 
     //
@@ -192,6 +194,7 @@ public:
     size_t flash_streaming_saved_bytes() const { return stream_saved_bytes.load(std::memory_order_acquire); }
     size_t flash_streaming_host_bytes() const;
     size_t flash_streaming_qsa_cache_bytes() const;
+    uint32_t flash_streaming_staging_cap_tokens() const;
     size_t release_flash_qsa_cache();
     llama_qwen4_kv_streamer::stats flash_streaming_stats() const;
 
@@ -219,6 +222,7 @@ public:
     uint64_t get_storage_gen() const;
 
     bool ensure_capacity_for_cells(uint32_t required_cells);
+    bool ensure_capacity_for_restore(uint32_t cell_count);
     bool ensure_capacity_for_sinfo(const slot_info & sinfo);
     bool ensure_capacity_for_sinfos(const slot_info_vec_t & sinfos);
 
@@ -316,6 +320,7 @@ public:
 private:
     const llama_model & model;
     const llama_hparams & hparams;
+    llama_kv_runtime_config kv_cfg;
 
     struct kv_layer {
         // layer index in the model
@@ -414,14 +419,18 @@ private:
     uint64_t buf_gen   = 0;
     uint64_t clear_gen = 0;
 
-    // Active Flash KV Streaming state (1 shared backend staging layer + 2-slot async disk streamer)
+    // Active Flash KV Streaming state (1 shared backend staging layer split into K + V buffers
+    // so each stays <= 544 MiB at 1M Q8_0 below Hexagon's 1 GiB static mbuf ceiling,
+    // plus 2-slot async disk streamer)
     mutable std::mutex                       flash_streamer_mu;
     std::atomic<bool>                        flash_streaming{ false };
     std::unique_ptr<llama_qwen4_kv_streamer> flash_streamer;
     std::string                              flash_backing_path;
     ggml_backend_buffer_type_t               stream_buft        = nullptr;
-    ggml_context_ptr                         stream_ctx;
-    ggml_backend_buffer_ptr                  stream_buf;
+    ggml_context_ptr                         stream_ctx_k;
+    ggml_backend_buffer_ptr                  stream_buf_k;
+    ggml_context_ptr                         stream_ctx_v;
+    ggml_backend_buffer_ptr                  stream_buf_v;
     ggml_tensor *                            stream_k           = nullptr;
     ggml_tensor *                            stream_v           = nullptr;
     ggml_tensor *                            stream_k_view      = nullptr;
@@ -455,13 +464,17 @@ private:
     std::vector<uint8_t>         stream_wb_k;
     std::vector<uint8_t>         stream_wb_v;
     std::vector<int32_t>         stream_topk_buf;
+    std::vector<uint64_t>        stream_hist_bitset;
     bool                         stream_io_error = false;
 
+    size_t stream_backend_bytes() const;
     bool allocate_stream_staging(
             uint32_t                   alloc_cells,
             ggml_backend_buffer_type_t buft,
-            ggml_context_ptr         & out_ctx,
-            ggml_backend_buffer_ptr  & out_buf,
+            ggml_context_ptr         & out_ctx_k,
+            ggml_backend_buffer_ptr  & out_buf_k,
+            ggml_context_ptr         & out_ctx_v,
+            ggml_backend_buffer_ptr  & out_buf_v,
             ggml_tensor             *& out_k,
             ggml_tensor             *& out_v,
             ggml_tensor             *& out_k_view,
@@ -495,8 +508,8 @@ private:
 
     bool   seq_rm_cells(llama_seq_id seq_id, llama_pos p0, llama_pos p1, bool allow_reclaim);
 
-    bool   resize_storage(uint32_t new_n_pages);
-    bool   resize_storage_group(kv_storage_group & group, uint32_t old_alloc_cells, uint32_t new_alloc_cells, uint32_t copy_cells, std::vector<uint8_t> & staging);
+    bool   resize_storage(uint32_t new_n_pages, uint32_t skip_zero_cells = 0);
+    bool   resize_storage_group(kv_storage_group & group, uint32_t old_alloc_cells, uint32_t new_alloc_cells, uint32_t copy_cells, uint32_t skip_zero_cells, std::vector<uint8_t> & staging);
     bool   rollback_storage_group(kv_storage_group & group, uint32_t cur_alloc_cells, uint32_t target_alloc_cells, uint32_t copy_cells, std::vector<uint8_t> & staging);
     size_t compact_pages();
 

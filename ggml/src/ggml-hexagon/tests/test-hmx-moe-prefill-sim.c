@@ -153,6 +153,7 @@ static __attribute__((noinline)) void dequant_q2k_baseline(
 static float   g_gate[MAX_TOK * N_USED * K_DOWN] __attribute__((aligned(128)));
 static float   g_up[MAX_TOK * N_USED * K_DOWN]   __attribute__((aligned(128)));
 static float   g_act_up[MAX_TOK * K_UP]          __attribute__((aligned(128)));
+static __fp16  g_act_up_f16[MAX_TOK * K_UP]      __attribute__((aligned(128)));
 static float   g_dst_down[MAX_TOK * N_USED * N_DOWN] __attribute__((aligned(128)));
 
 static __fp16  g_vtcm_act[MAX_M * K_UP]          __attribute__((aligned(2048)));
@@ -234,6 +235,11 @@ static void test_gather_and_swiglu_parity(void) {
         for (uint32_t k = 0; k < K_UP; ++k) {
             g_act_up[uoff + k] = ((float) (((tok * 71u + k * 19u) % 2001u)) - 1000.0f) * 0.01f;
         }
+        const HVX_Vector * vf = (const HVX_Vector *) (g_act_up + uoff);
+        HVX_Vector * vh = (HVX_Vector *) (g_act_up_f16 + uoff);
+        for (uint32_t k = 0; k < K_UP / 64u; ++k) {
+            vh[k] = hvx_vec_f32_to_f16(vf[2u * k], vf[2u * k + 1u]);
+        }
     }
 
     const struct fastdiv_values div8 = init_fastdiv_values(N_USED);
@@ -298,6 +304,34 @@ static void test_gather_and_swiglu_parity(void) {
                 uint16_t b = (r < cne1) ? fp16_bits(g_act_up[(size_t) g_rows[r].i2 * K_UP + k]) : 0u;
                 if (a != b) {
                     CHECK(0, "gather_flat mismatch cne1=%u r=%u k=%u got=0x%04x exp=0x%04x",
+                          (unsigned) cne1, (unsigned) r, (unsigned) k, (unsigned) a, (unsigned) b);
+                    return;
+                }
+            }
+        }
+
+        // 2b-mixed. Mixed partial-VTCM-cache + DDR-F32 gather (gate+up: K=2048, ne11=1, ~65% cached)
+        const uint32_t partial_cache_tok = (MAX_TOK * 2u) / 3u;
+        memset(g_vtcm_act, 0xA5, m_padded * K_UP * sizeof(__fp16));
+        for (uint32_t i = 0; i < actual_hvx; ++i) {
+            uint32_t vstart = 0, max_r = 0;
+            test_pair_slice(i, pairs_base, pairs_rem, &vstart, &max_r);
+            uint32_t rem = cne1 - vstart;
+            uint32_t nr  = (rem < max_r) ? rem : max_r;
+            uint32_t wr  = (i + 1u == actual_hvx) ? (m_padded - vstart) : nr;
+            transfer_activation_chunk_fp16_mixed_gathered_flat(
+                g_vtcm_act, g_act_up_f16, partial_cache_tok, g_act_up, vstart, vstart, nr, wr, K_UP,
+                g_rows, 0, MAX_M, K_UP * 4u, K_UP);
+        }
+        for (uint32_t r = 0; r < m_padded; ++r) {
+            for (uint32_t k = 0; k < K_UP; k += 17) {
+                uint16_t a = read_act_tile_bits(g_vtcm_act, K_UP / 32u, r, k);
+                uint16_t b = 0u;
+                if (r < cne1) {
+                    memcpy(&b, &g_act_up_f16[(size_t) g_rows[r].i2 * K_UP + k], 2);
+                }
+                if (a != b) {
+                    CHECK(0, "gather_mixed mismatch cne1=%u r=%u k=%u got=0x%04x exp=0x%04x",
                           (unsigned) cne1, (unsigned) r, (unsigned) k, (unsigned) a, (unsigned) b);
                     return;
                 }
@@ -369,11 +403,21 @@ static void test_gather_and_swiglu_parity(void) {
             K_DOWN * 4u, N_USED * K_DOWN * 4u, K_DOWN * 4u, N_USED * K_DOWN * 4u, K_DOWN);
     }
     uint64_t t3 = hexagon_sim_read_pcycles();
+    const uint32_t bench_cache_tok = (MAX_TOK * 2u) / 3u;
+    for (int rep = 0; rep < reps; ++rep) {
+        transfer_activation_chunk_fp16_mixed_gathered_flat(
+            g_vtcm_act, g_act_up_f16, bench_cache_tok, g_act_up, 0, 0, 4, 4, K_UP,
+            g_rows, 0, MAX_M, K_UP * 4u, K_UP);
+    }
+    uint64_t t4 = hexagon_sim_read_pcycles();
 
     printf("[2] gather_unfused (down K=512, 4r):  %llu cyc | 0 FP16 diffs across 15 cne1 shapes\n",
            (unsigned long long) ((t1 - t0) / reps));
     printf("[3] gather_flat    (up   K=2048, 4r): %llu cyc | 0 FP16 diffs across 15 cne1 shapes\n",
            (unsigned long long) ((t2 - t1) / reps));
+    printf("[3b] gather_mixed  (up   K=2048, 4r, 66%% cached): %llu cyc (%.2fx vs flat) | 0 FP16 diffs across 15 cne1 shapes\n",
+           (unsigned long long) ((t4 - t3) / reps),
+           (double) (t2 - t1) / (double) (t4 - t3));
     printf("[4] gather_swiglu  (down K=512, 4r):  %llu cyc (vs ~4319 base) | max_ulp=%d max_rel=%.3e\n",
            (unsigned long long) ((t3 - t2) / reps), max_swiglu_ulp, max_swiglu_rel);
 }

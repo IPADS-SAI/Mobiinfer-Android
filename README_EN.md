@@ -8,7 +8,7 @@
 
 **Running a 35B-class MoE locally on a phone**
 
-[![Release](https://img.shields.io/badge/release-v0.4.9-blue)](https://github.com/IPADS-SAI/Mobiinfer-Android/releases)
+[![Release](https://img.shields.io/badge/release-v0.5.7-blue)](https://github.com/IPADS-SAI/Mobiinfer-Android/releases)
 [![Platform](https://img.shields.io/badge/platform-Android%20%7C%20Snapdragon%20%26%20Universal-3DDC84)](#)
 [![Backend](https://img.shields.io/badge/backend-Hexagon%20NPU%20%7C%20Vulkan%20GPU%20%7C%20CPU-blue)](#)
 [![Base](https://img.shields.io/badge/built%20on-llama.cpp--omni-orange)](#)
@@ -22,6 +22,16 @@
 
 ## News
 
+- [2026.12.17] 🚀 Released **MobiInfer-Android v0.5.7**:
+  - **Verified Qwen4-35B-A3B Hexagon NPU speedups (`O_DIRECT=1`)**:
+    - **Snapdragon 8 Elite Gen 6 (16 GB, Hexagon v85)**: `Q2_K` (`W=192`) prefill up to **767.8 tok/s** (`pp4096`) / greedy spec **61.2 tok/s**; `Q3_K Compact` (`W=140`) prefill **606.0 tok/s** / interactive spec **58.1 tok/s** (greedy **54.2 tok/s**); `Q4_0` (`W=104`) prefill **417.7 tok/s** / interactive spec **43.3 tok/s** (greedy **39.0 tok/s**); 128K `Q8_0` KV `pp8192 = 626.2 tok/s` / `pp16384 = 570.6 tok/s`
+    - **Snapdragon 8 Elite Gen 5 (16 GB, Hexagon v81)**: `Q2_K` (`W=192`) interactive spec **76.7 tok/s** / coding **58.3 tok/s** / `pp4096 = 509.3 tok/s`; `Q3_K Compact` (`W=128`) interactive spec **52.6 tok/s** / `pp4096 = 381.1 tok/s`; `Q4_0` (`W=96`) interactive spec **38.6 tok/s** / greedy spec **35.8 tok/s**; 128K `Q8_0` KV `pp8192 = 511.5 tok/s` (`9.0 GiB` free RAM)
+  - **2.5 GiB Disk KV Snapshot & Multi-Turn Cache Reuse**: **3.5×–10.5×** faster long-context session restore plus **100% prefix cache reuse** across multi-turn `<think>`-stripped conversations
+  - **Local API, Storage & Global UX Hardening**: fixed streaming crash when Thinking Mode is enabled on the Local API server and added a server-side Thinking Mode toggle; added retired-model (`Q4_K`) visibility/reclaim and generic orphaned model storage cleanup; added automatic system-language detection (ZH/EN), global multi-mirror OTA failover with concurrent fastest-mirror probing, and 1-tap Markdown conversation & redacted diagnostic report export
+- [2026.12.16] 🚀 **Qwen4-35B-A3B Speed Breakthrough, Q4_0 Tier & Split-Screen UX**:
+  - High-accuracy **Qwen4-35B-A3B Q2_K (`Fast-LES-Q4_0`) + universal re-aligned DFlash2 Q4_0 draft** reaches **65.1–71.2 tok/s** decode on everyday structured tasks and **570–597 tok/s** on 1K–10K long-context prefill (`+71%–95%`)
+  - Unlocked **32K–128K** Sliced QSA ultra-long context (on-demand paged + native Q8_0 KV) and 0-spill HVX `Q2_K` / `Q3_K` / `Q4_0` kernels saturating LPDDR5X bandwidth
+  - Published the **[Qwen4-35B-A3B Q4_0 Hexagon](https://www.modelscope.cn/models/fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q4_0)** tier (~32.8 GB) on ModelScope; enabled **Elastic Expert Cache by default**, added **zero-twitch native Markdown tables**, and sustained **45.4 tok/s** in 16 GB split-screen coexistence alongside Genshin Impact with **0% game jank**
 - [2026.12.11] 🌍 **`main` branch (upcoming release) — Universal Android Backend & Qwen4 DFlash2 `m2v13` Upgrade**:
   - Added automatic **Vulkan Mobile GPU / ARM KleidiAI CPU fallback** (`Hexagon NPU → Vulkan GPU → ARM CPU`, Android 7.0+ `arm64-v8a`); non-Snapdragon phones automatically switch to un-tiled standard GGUF ModelScope repos (`Qwen4` / `Qwen3.5` / `Qwen3-VL-4B`), using file-backed `mmap` for large models that exceed physical-RAM thresholds to avoid full anonymous weight copies
   - Upgraded the default **Qwen4-35B-A3B (Q2_K)** DFlash2 draft to **`m2v13-selQ8-Q4_0`** (6.1K bilingual on-policy Q2_K corpus + `Q4_0` STE QAT joint 81/81 training): **+5.37 pp micro / +6.23 pp macro** acceptance and **+13.0%** multi-domain decode speedup over `m2v10` on vivo Snapdragon 8 Elite Gen 5 (up to **79.2%** acceptance on C++ coding), delivered as an in-place 284 MB draft update (packaged APK coming in the next release)
@@ -94,7 +104,7 @@ The repo provides the [Android APK](https://github.com/IPADS-SAI/Mobiinfer-Andro
 
 | Model | Scale | Weight size | Notes |
 |---|---|---|---|
-| **[Qwen4-35B-A3B](https://www.modelscope.cn/models/fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q2k)** ([Standard GGUF](https://www.modelscope.cn/models/fengerhu1/Qwen4-35B-A3B-gguf-q2k)) | 35B total / 3B active | ~24.9G / ~28.3G (std ~23.8G) | Default Snapdragon mainline model, text, Q2_K (default, DFlash2 `m2v13`) / Q3_K Compact (DFlash2 Q8_0), 40 tiled expert layers + LES; auto-switches to Q2_K standard GGUF off-Snapdragon |
+| **[Qwen4-35B-A3B](https://www.modelscope.cn/models/fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q2k)** ([Q3_K Compact](https://www.modelscope.cn/models/fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q3k-compact) / [Q4_0](https://www.modelscope.cn/models/fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q4_0) / [Standard GGUF](https://www.modelscope.cn/models/fengerhu1/Qwen4-35B-A3B-gguf-q2k)) | 35B total / 3B active | ~25.0G / ~28.4G / ~32.8G (std ~23.8G) | Default Snapdragon mainline model, Q2_K (default `Fast-LES-Q4_0`) / Q3_K Compact / Q4_0, 40 tiled expert layers + universal re-aligned DFlash2 Q4_0 draft + LES, up to 128K context; auto-switches to Q2_K standard GGUF off-Snapdragon |
 | **[Qwen3.5-35B-A3B](https://www.modelscope.cn/models/fengerhu1/Qwen3.5-35B-A3B-gguf-hexagon-q2k)** ([Standard GGUF](https://www.modelscope.cn/models/fengerhu1/Qwen3.5-35B-A3B-gguf-q2k)) | 35B total / 3B active | ~14.9G / ~20.2G / ~24.9G (std ~13.2G) | Vision + text, Q2_K / Q3_K_M / Q4_K_M (imatrix), LES + DSpark (Q4_0); auto-switches to standard GGUF off-Snapdragon |
 | **[MiniCPM-V 4.7 35B-A3B](https://www.modelscope.cn/models/fengerhu1/MiniCPM-V-4.7-35B-A3B-gguf-hexagon)** | 35B total / 3B active | ~12.1G / ~19.3G | Multimodal (vision + text), Q2_K (text) / Q3, LES + DSpark |
 | **[Qwen3-30B-A3B](https://www.modelscope.cn/models/fengerhu1/Qwen3-30B-A3B-gguf-hexagon)** | 30B total / 3B active | ~20.3G | Text, LES + external experts |
@@ -110,22 +120,28 @@ Architecture coverage includes `qwen4`, `qwen35moe`, `qwen3`/`qwen3moe`/`qwen3ne
 
 ## Performance
 
-> 📱 **Snapdragon 8 Elite Gen 5 (Hexagon v81)**: Qwen4-35B-A3B (Q2_K + DFlash2 Q4_0) and Qwen3.5-35B-A3B (Q2_K imatrix + DFlash) measured on a 16 GB vivo device (stock app defaults, single HTP0, text-only); MiniCPM-V 4.7 measured on iQOO 15 Ultra / vivo device.
-> 📱 **Snapdragon 8 Elite (Hexagon v79)**: measured on OnePlus 13 (HTP0 + HTP1), text-only, 128-token output.
+> 📱 **Snapdragon 8 Elite Gen 6 (Hexagon v85)** · **Snapdragon 8 Elite Gen 5 (Hexagon v81)** · **Snapdragon 8 Elite (Hexagon v79)** (all Qwen4 numbers verified with `O_DIRECT=1`, 0 SSR).
 
-| Model | Configuration | SoC | Prompt length | Prefill (token/s) | Decode (token/s) |
+| Model | Configuration | SoC | Workload / Context | Prefill (token/s) | Decode (token/s) |
 |---|---|---|---|---:|---:|
-| **Qwen4-35B-A3B** | Q2_K tiled, LES + DFlash2 (`m2v10`, v0.4.9) | 8 Elite Gen5 (NPU) | 77 | 60.1 | **34.1** |
-| **Qwen4-35B-A3B** | as above, with Elastic Expert Cache (Dynamic Window + Slab) | 8 Elite Gen5 (NPU) | 77 | — | **33.3–34.5** |
-| **Qwen4-35B-A3B** | Q2_K tiled, HMX chunked prefill (1.2K / 3.3K context) | 8 Elite Gen5 (NPU) | 1224 / 3340 | **253.1 / 462.9–509.0** | — |
-| **Qwen3.5-35B-A3B** | Q2_K tiled (imatrix), LES + DFlash | 8 Elite Gen5 (NPU) | — | — | **29.8** |
-| **Qwen3.5-35B-A3B** | Q2_K standard GGUF (12.3 GiB, file-backed `mmap` fallback, `main`) | 16 GB phone (CPU) | — | 3.9 | **0.68–1.51** |
-| MiniCPM-V 4.7 35B-A3B | Q2_K tiled, LES + DSpark | 8 Elite Gen5 (NPU) | 41 | 24.57 | **31.1–31.2** |
-| MiniCPM-V 4.7 35B-A3B | Q3 tiled, LES + DSpark | 8 Elite (NPU) | 41 | 22.02 | 17.98 |
-| Qwen3-VL-4B-Instruct | Q4_K_M (Hexagon NPU / Vulkan GPU / ARM CPU, `main`) | 8 Elite Gen5 | — | 355.3 / — / 42.9 | **22.57** / **19.4–22.4** / **8.41** |
-| Qwen3-VL-4B-Instruct | Q4_K_M | 8 Elite (NPU) | 512 | 1013.74 | 18.13 |
+| **Qwen4-35B-A3B** | Q2_K (`Fast-LES-Q4_0` + DFlash2 Q4_0, `W=192`) | 8 Elite Gen 6 (NPU) | `pp4096` / greedy spec | **767.8** | **61.2** |
+| **Qwen4-35B-A3B** | Q3_K Compact + DFlash2 Q4_0 (`W=140`) | 8 Elite Gen 6 (NPU) | Interactive / greedy spec | **606.0** | **58.1** / 54.2 |
+| **Qwen4-35B-A3B** | Q4_0 + DFlash2 Q4_0 (`W=104`) | 8 Elite Gen 6 (NPU) | Interactive / greedy spec | **417.7** | **43.3** / 39.0 |
+| **Qwen4-35B-A3B** | Q2_K (128K `Q8_0` KV) | 8 Elite Gen 6 (NPU) | `pp8192` / `pp16384` | **626.2** / **570.6** | — |
+| **Qwen4-35B-A3B** | Q2_K (`Fast-LES-Q4_0` + DFlash2 Q4_0, `W=192`) | 8 Elite Gen 5 (NPU) | Interactive / coding spec | **509.3** | **76.7** / 58.3 |
+| **Qwen4-35B-A3B** | Q3_K Compact + DFlash2 Q4_0 (`W=128`) | 8 Elite Gen 5 (NPU) | `pp4096` / interactive spec | **381.1** | **52.6** |
+| **Qwen4-35B-A3B** | Q4_0 + DFlash2 Q4_0 (`W=96`) | 8 Elite Gen 5 (NPU) | Interactive / greedy spec | — | **38.6** / 35.8 |
+| **Qwen4-35B-A3B** | Q2_K (128K `Q8_0` KV, 9.0 GiB free RAM) | 8 Elite Gen 5 (NPU) | `pp8192` | **511.5** | — |
+| **Qwen4-35B-A3B** | Q2_K, 4 GB low-RAM tier (lossless slimming) | 8 Elite Gen 5 (NPU) | 4 GB budget | — | **24.3** |
+| **Qwen4-35B-A3B** | Q2_K, 16 GB Genshin Impact split-screen (Elastic Cache + DMA pacing) | 8 Elite Gen 5 (NPU) | Coexistence (0% game jank) | — | **45.4** |
+| **Qwen3.5-35B-A3B** | Q2_K tiled (imatrix), LES + DFlash | 8 Elite Gen 5 (NPU) | General inference | — | **29.8** |
+| **Qwen3.5-35B-A3B** | Q2_K standard GGUF (12.3 GiB, file-backed `mmap` fallback) | 16 GB phone (CPU) | General inference | 3.9 | **0.68–1.51** |
+| MiniCPM-V 4.7 35B-A3B | Q2_K tiled, LES + DSpark | 8 Elite Gen 5 (NPU) | 41 tok | 24.57 | **31.1–31.2** |
+| MiniCPM-V 4.7 35B-A3B | Q3 tiled, LES + DSpark | 8 Elite (NPU) | 41 tok | 22.02 | 17.98 |
+| Qwen3-VL-4B-Instruct | Q4_K_M (Hexagon NPU / Vulkan GPU / ARM CPU) | 8 Elite Gen 5 | General inference | 355.3 / — / 42.9 | **22.57** / **19.4–22.4** / **8.41** |
+| Qwen3-VL-4B-Instruct | Q4_K_M | 8 Elite (NPU) | 512 tok | 1013.74 | 18.13 |
 
-> Notes: On vivo Snapdragon 8 Elite Gen 5 head-to-head multi-domain benchmarks, the `m2v13-selQ8-Q4_0` draft improves acceptance by **+5.37 pp micro / +6.23 pp macro** over `m2v10` (peaking at **79.2%** on C++ coding) for a **+13.0%** decode speedup; Qwen4 Elastic Expert Cache reclaims **1.85–5.60 GiB** in ~**10 ms** under OS memory pressure with 100% bit-exact output; MiniCPM-V 4.7 (Q2_K) sustains **29.2 tok/s** alongside foreground apps.
+> Notes: Zero-spill HVX kernels combined with 2.5 GiB disk KV snapshots (**3.5×–10.5×** faster restore) and **100% prefix cache reuse** after multi-turn `<think>` stripping significantly accelerate long-document and multi-turn chat; Qwen4 Elastic Expert Cache reclaims **1.85–5.60 GiB** in ~**10 ms** under OS memory pressure with 100% bit-exact output; 16 GB split-screen coexistence alongside Genshin Impact sustains **45.4 tok/s** with **0% game jank**.
 
 ---
 
@@ -142,7 +158,7 @@ Architecture coverage includes `qwen4`, `qwen35moe`, `qwen3`/`qwen3moe`/`qwen3ne
 
 ## Quick Start
 
-Three steps: **install the app → download the model → run.** The app ships with optimal Hexagon NPU defaults (auto-sized expert window per device RAM + DFlash2 / DSpark speculative decoding) — no extra setup. You can also toggle **Elastic Expert Cache** and **Adaptive DMA Pacing** in Settings.
+Three steps: **install the app → download the model → run.** The app ships with optimal Hexagon NPU defaults (auto-sized expert window per device RAM + DFlash2 / DSpark speculative decoding + **Elastic Expert Cache enabled by default**) — no extra setup. You can also adjust memory budget, context length (up to 128K), and **Adaptive DMA Pacing** in Settings.
 
 ### 1. Install the app
 

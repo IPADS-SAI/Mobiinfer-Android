@@ -7,6 +7,10 @@ import android.net.Uri
 import android.util.Log
 import com.mobiinfer.demo.imagegen.ImagePromptMarker
 import com.mobiinfer.demo.imagegen.ImageTool
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -48,6 +52,21 @@ object ConversationStore {
     private const val DEFAULT_TITLE = "新对话"
     private const val TITLE_MAX = 24
     private const val DECODE_MAX_DIM = 1024
+
+    /**
+     * Single-lane FIFO dispatcher serializing all disk reads and writes on the
+     * conversation store so an earlier save() can never overtake a subsequent
+     * delete() or open() on multi-threaded Dispatchers.IO.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val ioDispatcher = Dispatchers.IO.limitedParallelism(1)
+
+    /**
+     * Process-lived scope bound to [ioDispatcher] for fire-and-forget writes
+     * (such as onStop() checkpoints) so immediate Activity destruction never
+     * cancels an in-flight save mid-write.
+     */
+    val writeScope = CoroutineScope(SupervisorJob() + ioDispatcher)
 
     private fun root(context: Context): File = File(context.filesDir, DIR).apply { mkdirs() }
 
@@ -274,6 +293,13 @@ object ConversationStore {
     }
 
     /**
+     * Generates a fresh transient conversation ID without touching disk or
+     * acquiring the store lock. The backing directory is created lazily on
+     * [save] once the conversation has content.
+     */
+    fun newDraftId(): String = UUID.randomUUID().toString()
+
+    /**
      * Creates a transient "new conversation" draft.  It is intentionally NOT
      * added to the index yet: an empty conversation should never show up in
      * the history list.  It is promoted into the index by [save] once it has
@@ -283,7 +309,7 @@ object ConversationStore {
     fun create(context: Context): ConversationMeta {
         val now = System.currentTimeMillis()
         val meta = ConversationMeta(
-            id = UUID.randomUUID().toString(),
+            id = newDraftId(),
             title = DEFAULT_TITLE,
             createdAt = now,
             updatedAt = now
@@ -362,7 +388,10 @@ object ConversationStore {
                                 imageInfo = o.optString("imageInfo", null),
                                 isVideo = o.optBoolean("isVideo", false),
                                 imageUri = uri,
-                                isImagePrompt = o.optBoolean("isImagePrompt", false)
+                                isImagePrompt = o.optBoolean("isImagePrompt", false),
+                                documentName = o.optString("documentName", "").takeIf { it.isNotBlank() },
+                                documentMeta = o.optString("documentMeta", "").takeIf { it.isNotBlank() },
+                                promptText = o.optString("promptText", "").takeIf { it.isNotBlank() }
                             )
                         )
                     }
@@ -422,6 +451,9 @@ object ConversationStore {
                         put("isVideo", m.isVideo)
                         m.imageUri?.let { put("imageUri", it) }
                         if (m.isImagePrompt) put("isImagePrompt", true)
+                        m.documentName?.let { put("documentName", it) }
+                        m.documentMeta?.let { put("documentMeta", it) }
+                        m.promptText?.let { put("promptText", it) }
                     }
                 )
                 is ChatMessage.AiMessage -> {
@@ -468,7 +500,7 @@ object ConversationStore {
         // content (a user turn or a real assistant reply).  Empty "new chat"
         // entries must never appear in the history list.
         val hasContent = messages.any { m ->
-            (m is ChatMessage.UserMessage && (m.text.isNotBlank() || m.imageUri != null)) ||
+            (m is ChatMessage.UserMessage && (m.text.isNotBlank() || m.imageUri != null || m.documentName != null)) ||
             (m is ChatMessage.AiMessage && !m.isLoadingPlaceholder && m.text.isNotBlank()) ||
             (m is ChatMessage.ImageResult && !m.isGenerating && m.pngPath != null) ||
             (m is ChatMessage.UserMessage && m.isImagePrompt)
@@ -502,9 +534,11 @@ object ConversationStore {
 
     /** First user line, trimmed - used as the drawer label. Null if none yet. */
     fun autoTitle(messages: List<ChatMessage>): String? {
-        val first = messages.firstOrNull { it is ChatMessage.UserMessage && it.text.isNotBlank() }
-            as? ChatMessage.UserMessage ?: return null
-        val clean = first.text.replace('\n', ' ').trim()
+        val first = messages.firstOrNull {
+            it is ChatMessage.UserMessage && (it.text.isNotBlank() || !it.documentName.isNullOrBlank())
+        } as? ChatMessage.UserMessage ?: return null
+        val raw = first.text.ifBlank { first.documentName.orEmpty() }
+        val clean = raw.replace('\n', ' ').trim()
         return if (clean.length <= TITLE_MAX) clean else clean.substring(0, TITLE_MAX) + "…"
     }
 
@@ -541,7 +575,9 @@ object ConversationStore {
                 is ChatMessage.UserMessage -> {
                     // A user bubble may be a pure image turn (empty text); the
                     // model still needs a non-empty content string there.
-                    val text = m.text.ifBlank { if (m.imageUri != null) "" else "" }
+                    // Document turns keep their compact question in `text` and
+                    // store the full XML-wrapped payload in `promptText`.
+                    val text = m.promptText ?: m.text.ifBlank { if (m.imageUri != null) "" else "" }
                     turns.add(
                         ChatHistoryTurn(
                             role = "user",

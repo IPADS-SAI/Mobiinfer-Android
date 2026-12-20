@@ -65,15 +65,20 @@ inline bool chunk_geometry_matches_k8(int32_t window_width, int32_t slots_per_ch
 }
 
 // Worst-case slots a layer must keep resident for one batch: the union of
-// rows × top_k experts (capped by the expert count) plus the prefetch reserve.
+// rows × top_k experts (capped by the expert count) plus the prefetch reserve
+// (omitted when live_union is active, because runtime live_union_admit yields
+// in-flight prefetch before demand allocation whenever |U| > avail + evictable).
 // Auto-selection and the runtime hard validation both use this function so they
 // cannot disagree about whether a base fits.
 inline int64_t chunk_required_base_slots(int32_t rows, int32_t n_expert_used,
-                                         int32_t n_expert, int32_t prefetch_slots) {
+                                         int32_t n_expert, int32_t prefetch_slots,
+                                         bool live_union = false) {
     const int64_t r = (int64_t) std::max(1, rows);
     int64_t need = r * (int64_t) std::max(0, n_expert_used);
     if (n_expert > 0) need = std::min<int64_t>(need, n_expert);
-    need += (int64_t) std::max(0, prefetch_slots);
+    if (!live_union) {
+        need += (int64_t) std::max(0, prefetch_slots);
+    }
     return need;
 }
 
@@ -83,10 +88,31 @@ inline int64_t chunk_required_base_slots(int32_t rows, int32_t n_expert_used,
 // diagnostic.
 inline int32_t chunk_base_chunks_for(int32_t slots_per_chunk, int32_t rows,
                                      int32_t n_expert_used, int32_t n_expert,
-                                     int32_t prefetch_slots) {
+                                     int32_t prefetch_slots, bool live_union = false) {
     if (slots_per_chunk <= 0) return 1;
-    const int64_t need = chunk_required_base_slots(rows, n_expert_used, n_expert, prefetch_slots);
+    const int64_t need = chunk_required_base_slots(rows, n_expert_used, n_expert, prefetch_slots, live_union);
     return (int32_t) std::max<int64_t>(1, (need + slots_per_chunk - 1) / slots_per_chunk);
+}
+
+// Preserve resident capacity under MAX_MAPS when live_union lowers base_chunks:
+// all base chunks of a layer share a single permanent DMA mapping, whereas each
+// growth chunk consumes its own mapping. Shrinking base_chunks while MAX_MAPS is
+// the binding ceiling (no tighter pool or byte/chunk budget) therefore reduces
+// total resident chunks (base_total + growth_maps) without saving any maps.
+inline bool chunk_live_union_should_keep_pf_base(int32_t n_layers, int32_t chunks_per_layer,
+                                                 int32_t lu_base_chunks, int32_t pf_base_chunks,
+                                                 int32_t max_maps, int32_t map_reserve,
+                                                 int32_t pool_chunks, int32_t budget_mb,
+                                                 int32_t budget_chunks_cfg) {
+    if (n_layers <= 0 || chunks_per_layer < 2) return false;
+    if (pf_base_chunks <= lu_base_chunks) return false;
+    if (pf_base_chunks > chunks_per_layer - 1) return false;
+    if (max_maps <= 0 || pool_chunks > 0 || budget_mb > 0 || budget_chunks_cfg > 0) return false;
+    const int64_t map_budget  = (int64_t) max_maps - map_reserve;
+    const int64_t growth_maps = std::max<int64_t>(0, map_budget - n_layers);
+    const int64_t lu_eff      = (int64_t) n_layers * lu_base_chunks + growth_maps;
+    const int64_t total       = (int64_t) n_layers * chunks_per_layer;
+    return lu_eff < total;
 }
 
 // Complete auto-selection predicate: K8 geometry *and* enough capacity to keep
@@ -97,11 +123,11 @@ inline int32_t chunk_base_chunks_for(int32_t slots_per_chunk, int32_t rows,
 inline bool chunk_geometry_has_growth_page(int32_t window_width, int32_t slots_per_chunk,
                                            int32_t k8_backings, int32_t rows,
                                            int32_t n_expert_used, int32_t n_expert,
-                                           int32_t prefetch_slots) {
+                                           int32_t prefetch_slots, bool live_union = false) {
     if (!chunk_geometry_matches_k8(window_width, slots_per_chunk, k8_backings)) return false;
     const int32_t chunks = window_width / slots_per_chunk;
     return chunk_base_chunks_for(slots_per_chunk, rows, n_expert_used, n_expert,
-                                 prefetch_slots) < chunks;
+                                 prefetch_slots, live_union) < chunks;
 }
 
 class chunk_pager {
@@ -145,6 +171,9 @@ public:
         // "requires more than N unique experts in one graph"（2026-12-02 真机复现）。
         // runtime 通常显式传 base_chunks；本字段保证**自动推导**路径与之一致。
         int32_t prefetch_slots = 0;
+        // When live_union is active, runtime live_union_admit yields in-flight
+        // prefetch on demand pressure, so static +prefetch_slots base reserve is omitted.
+        bool    live_union     = false;
         // 每个 shortage 信号允许连续 apply_alloc 的 chunk 数（1 = 旧行为）。
         // 目的：增长期容量爬坡太慢（每 token 只长 1 chunk）；runtime 通过
         // LLAMA_MOE_CHUNK_GROW_BURST 设置，host 测试用显式值验证语义。
@@ -257,6 +286,83 @@ public:
     //   5) 其余（滞回带 / 预算满 / 无增长目标）→ hold_hysteresis，方向沿用 last_dir。
     // 预算满**不会**单独导致 free：腾位置只在内存真的低于下限（规则 3）才做。
     static decision decide(const decide_input & in, const watermarks & wm);
+
+    // Startup preallocation & progressive-boot RAM safety reserve (KiB) for
+    // init_chunk_paging(), try_prealloc_one(), and progressive_boot_step().
+    // Leaves a cushion above shrink_low (shrink_low + 150 MiB, clamped to
+    // grow_high when both watermarks are explicit) instead of pinning startup
+    // prealloc all the way up at grow_high, while preserving the legacy
+    // 1200 MiB default when neither watermark env var is explicitly configured.
+    static int64_t resolve_prealloc_reserve_kib(
+            bool    grow_high_explicit,
+            int64_t grow_high_kb,
+            bool    shrink_low_explicit,
+            int64_t shrink_low_kb) {
+        constexpr int64_t kDefaultReserveKiB = 1200LL * 1024;
+        constexpr int64_t kPreallocBufferAboveShrinkKiB = 150LL * 1024;
+        if (shrink_low_explicit && shrink_low_kb > 0) {
+            const int64_t target = shrink_low_kb <= INT64_MAX - kPreallocBufferAboveShrinkKiB
+                    ? shrink_low_kb + kPreallocBufferAboveShrinkKiB
+                    : INT64_MAX;
+            if (grow_high_explicit && grow_high_kb > 0) {
+                return std::min<int64_t>(std::max<int64_t>(shrink_low_kb, grow_high_kb), target);
+            }
+            return target;
+        }
+        if (grow_high_explicit && grow_high_kb > 0) {
+            return grow_high_kb;
+        }
+        return kDefaultReserveKiB;
+    }
+
+    // Safety reserve (KiB) for elastic_compute chunk repayment in
+    // restore_window_slabs(). Allows reclaiming temporarily lent chunks after
+    // shrink_elastic_compute() frees the burst compute buffer back to the OS,
+    // as long as MemAvailable stays >= shrink_low + 128 MiB (clamped to
+    // grow_high if lower), without being blocked by the higher grow_high
+    // threshold. Returns 0 when neither watermark is explicitly configured.
+    static int64_t resolve_repay_reserve_kib(
+            bool    grow_high_explicit,
+            int64_t grow_high_kb,
+            bool    shrink_low_explicit,
+            int64_t shrink_low_kb) {
+        constexpr int64_t kRepayBufferAboveShrinkKiB = 128LL * 1024;
+        if (shrink_low_explicit && shrink_low_kb > 0) {
+            const int64_t target = shrink_low_kb <= INT64_MAX - kRepayBufferAboveShrinkKiB
+                    ? shrink_low_kb + kRepayBufferAboveShrinkKiB
+                    : INT64_MAX;
+            if (grow_high_explicit && grow_high_kb > 0) {
+                return std::min<int64_t>(std::max<int64_t>(shrink_low_kb, grow_high_kb), target);
+            }
+            return target;
+        }
+        if (grow_high_explicit && grow_high_kb > 0) {
+            return grow_high_kb;
+        }
+        return 0;
+    }
+
+    // Temporary pager budget cap for restore_window_slabs(target_bytes) when
+    // repaying chunks temporarily lent to elastic_compute. Prevents permanent
+    // chunk leaks if pager->budget() was tightened while the burst compute
+    // buffer was active, without exceeding full_budget.
+    static int32_t resolve_repay_budget(
+            int32_t prev_budget,
+            int32_t full_budget,
+            int32_t resident_chunks,
+            size_t  target_bytes,
+            size_t  chunk_bytes) {
+        if (prev_budget <= 0 || target_bytes == 0 || full_budget <= prev_budget) {
+            return prev_budget;
+        }
+        const size_t denom = std::max<size_t>(1, chunk_bytes);
+        const size_t need_chunks = (target_bytes / denom) + ((target_bytes % denom) ? 1u : 0u);
+        const int64_t capped_need = need_chunks > (size_t) INT32_MAX
+                ? (int64_t) INT32_MAX
+                : (int64_t) need_chunks;
+        const int64_t want = std::max<int64_t>(prev_budget, (int64_t) resident_chunks + capped_need);
+        return (int32_t) std::min<int64_t>(full_budget, want);
+    }
 
     // 构造即初始化：每层 base_chunks 个 chunk 直接标记为常驻（warm）。
     // 非法几何（width 不整除、base 越界、预算越界）抛 std::invalid_argument。
@@ -435,7 +541,6 @@ public:
         // 高于预算时执行的回收次数（压力路径：set_budget 收紧后逐个 free）。
         uint64_t frees_while_over_budget = 0;
         // Online miss-rate-driven rebalance statistics.
-        uint64_t rebalance_frees = 0;
         uint64_t rebalance_moves = 0;
     };
     const stats & counters() const { return stats_; }

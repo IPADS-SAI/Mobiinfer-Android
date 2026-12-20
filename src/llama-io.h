@@ -31,5 +31,8 @@ public:
     // bytes read so far
     virtual size_t n_bytes() = 0;
 
+    // Complete any deferred tensor reads (e.g., before a memory buffer resize).
+    virtual void flush() {}
+
     void read_string(std::string & str);
 };

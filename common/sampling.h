@@ -5,6 +5,7 @@
 #include "common.h"
 
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 // common_sampler extends llama_sampler with additional functionality:
@@ -96,6 +97,19 @@ void* common_sampler_get_rng(struct common_sampler * gsmpl);
 // if do_sort == true, the candidates are guaranteed to be sorted afterwards (in descending order of probability)
 // the .sorted flag of the result indicates whether the returned candidates are sorted
 llama_token_data_array * common_sampler_get_candidates(struct common_sampler * gsmpl, bool do_sort);
+
+// Direct raw-logits top-k selection (with optional exact penalties overlay) that avoids
+// materializing an O(n_vocab) llama_token_data array. Output is sorted descending by logit
+// (ascending token id on ties, NaNs placed last with strict weak ordering).
+void common_sampler_fast_topk_f32(
+        const float                                * logits,
+        int32_t                                      n_vocab,
+        int32_t                                      k,
+        const std::unordered_map<llama_token, int> * penalty_counts,
+        float                                        penalty_repeat,
+        float                                        penalty_freq,
+        float                                        penalty_present,
+        std::vector<llama_token_data>              & out);
 
 // get the last accepted token
 llama_token common_sampler_last(const struct common_sampler * gsmpl);
