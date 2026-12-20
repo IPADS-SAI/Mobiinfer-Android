@@ -27,6 +27,7 @@ enum server_task_type {
     SERVER_TASK_TYPE_GET_LORA,
     SERVER_TASK_TYPE_SET_LORA,
     SERVER_TASK_TYPE_SET_RESIDUAL_PROJ,
+    SERVER_TASK_TYPE_ENSURE_MMPROJ,
 };
 
 // TODO: change this to more generic "response_format" to replace the "format_response_*" in server-common
@@ -577,6 +578,15 @@ struct server_task_result_apply_lora : server_task_result {
 struct server_task_result_set_residual_proj : server_task_result {
     bool ok            = false;
     bool state_changed = false;
+
+    virtual json to_json() override;
+};
+
+struct server_task_result_ensure_mmproj : server_task_result {
+    bool        ok          = false;
+    bool        allow_image = false;
+    bool        allow_audio = false;
+    std::string error;
 
     virtual json to_json() override;
 };

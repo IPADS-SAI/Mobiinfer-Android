@@ -67,6 +67,34 @@ struct server_context_meta {
     uint64_t model_size;
 };
 
+struct server_deferred_mmproj_config {
+    std::string path;
+    bool        use_gpu          = true;
+    bool        allow_image      = true;
+    bool        allow_audio      = false;
+    int         image_min_tokens = -1;
+    int         image_max_tokens = -1;
+    int64_t     retry_timeout_ms = 60000;
+
+    // Optional hook invoked on the inference worker thread (when all slots are
+    // idle) right before mtmd_init_from_file(), e.g. to free elastic MoE headroom.
+    std::function<void(llama_context * ctx, bool is_cpu_fallback)> before_load;
+
+    // Optional hook invoked on the inference worker thread immediately after
+    // lazy mmproj initialization succeeds, receiving the effective use_gpu flag.
+    std::function<void(bool actual_use_gpu)> on_loaded;
+
+    // Optional custom loader override (primarily for host unit tests without a
+    // real mmproj GGUF). When unset, server_context loads `path` via mtmd_init_from_file().
+    struct custom_load_result {
+        bool        ok          = false;
+        bool        allow_image = false;
+        bool        allow_audio = false;
+        std::string error;
+    };
+    std::function<custom_load_result(llama_context * ctx, const std::string & path, bool use_gpu)> custom_loader;
+};
+
 struct server_context {
     std::unique_ptr<server_context_impl> impl;
 
@@ -78,6 +106,15 @@ struct server_context {
     // Embedded callers can allow a projector-only CPU retry until this deadline.
     bool load_model(common_params & params, std::chrono::steady_clock::time_point mmproj_retry_until = {});
     bool mmproj_load_failed() const;
+
+    // Register a deferred multimodal projector that stays unloaded during
+    // text-only startup while advertising multimodal capabilities in /v1/models
+    // and /props, loading on demand on the worker thread when the first
+    // multimodal request arrives. Call after load_model() and before
+    // server_routes::update_meta() / start_loop().
+    void set_deferred_mmproj(server_deferred_mmproj_config config);
+    bool has_deferred_mmproj() const;
+    bool is_mmproj_loaded() const;
 
     // this function will block main thread until termination
     void start_loop();
@@ -171,6 +208,14 @@ struct server_routes {
     json get_model_info() const;
 
 private:
+    bool ensure_mmproj_loaded(
+            const std::function<bool()> & should_stop,
+            std::string & err_msg,
+            error_type & err_kind);
+    bool ensure_mmproj_for_chat_body(
+            const json & body,
+            const std::function<bool()> & should_stop,
+            std::unique_ptr<server_res_generator> & res);
     std::unique_ptr<server_res_generator> handle_completions_impl(
             const server_http_req & req,
             server_task_type type,

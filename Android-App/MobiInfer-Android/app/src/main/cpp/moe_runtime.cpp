@@ -292,14 +292,14 @@ struct MoeRuntime::Impl {
         }
         return rp_res->ok;
     }
-    bool vision_htp = true;
+    std::atomic<bool> vision_htp{true};
     bool dspark = true;
     bool cache_prompt = false;
     int64_t request_start = 0;
     int64_t first_token = 0;
     std::string directory;
     std::string vision_path;
-    bool vision_loaded = false;
+    std::atomic<bool> vision_loaded{false};
     bool elastic_active = false;
     bool kv_paged_active = false;
     bool kv_streaming_upfront = false;
@@ -946,7 +946,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     // first, then let runtime.json override them explicitly.
     const bool low_vmem = mobiinfer::low_vmem_required();
     if (low_vmem) {
-        impl->vision_htp = false;
+        impl->vision_htp.store(false, std::memory_order_release);
         impl->dspark = false;
     }
 
@@ -1051,7 +1051,9 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     }
     if (has_runtime_config) {
         impl->runtime_sampling_override = mobiinfer::parse_runtime_sampling_override(config);
-        impl->vision_htp = config.value("vision_htp", impl->vision_htp);
+        impl->vision_htp.store(
+            config.value("vision_htp", impl->vision_htp.load(std::memory_order_acquire)),
+            std::memory_order_release);
         impl->dspark = config.value("dspark", impl->dspark);
         impl->label = config.value("label", std::string());
         impl->benchmark_max_tokens = config.value("max_tokens", 0);
@@ -1798,8 +1800,9 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     apply_non_prime_cpumask(p.cpuparams);
     apply_non_prime_cpumask(p.cpuparams_batch);
 #endif
-    p.mmproj_use_gpu = impl->vision_htp;
-    if (impl->vision_htp) {
+    const bool use_vision_htp = impl->vision_htp.load(std::memory_order_acquire);
+    p.mmproj_use_gpu = use_vision_htp;
+    if (use_vision_htp) {
         // Pin vision explicitly to HTP0 so a co-registered Vulkan GPU never steals
         // vision offloading away from Hexagon on Snapdragon devices.
         env.set("MTMD_BACKEND_DEVICE", "HTP0");
@@ -2449,7 +2452,7 @@ bool MoeRuntime::start() {
     };
 
     const bool initial_dspark = impl->dspark;
-    const bool initial_vision_htp = impl->vision_htp;
+    const bool initial_vision_htp = impl->vision_htp.load(std::memory_order_acquire);
     const bool has_mmproj = !impl->params.mmproj.path.empty();
     int attempts = 0;
     bool retry_budget_exceeded = false;
@@ -2469,7 +2472,7 @@ bool MoeRuntime::start() {
                     impl->session_kv_snapshot_min_tokens);
             }
         }
-        const auto mmproj_retry_until = impl->vision_htp
+        const auto mmproj_retry_until = impl->vision_htp.load(std::memory_order_acquire)
             ? start_tp + std::chrono::milliseconds(kStartRetryBudgetMs)
             : steady_clock::time_point{};
         impl->params.enable_reasoning =
@@ -2477,7 +2480,7 @@ bool MoeRuntime::start() {
         impl->apply_server_baseline_sampling(impl->params.sampling);
         const bool ok = impl->server->load_model(impl->params, mmproj_retry_until);
         if (ok && has_mmproj) {
-            impl->vision_htp = impl->params.mmproj_use_gpu;
+            impl->vision_htp.store(impl->params.mmproj_use_gpu, std::memory_order_release);
         }
         return { ok, elapsed_ms_since(attempt_tp) };
     };
@@ -2497,7 +2500,7 @@ bool MoeRuntime::start() {
 
     LOGi("MoE runtime: mmproj: %s", has_mmproj ? "loading" : "deferred until image input");
     LOGi("MoE runtime: vision=%s dspark=%d bank=%d batch=%d ubatch=%d n_max=%d budget=%dMB cache=%d image_tokens=%d..%d temp=0 seed=42",
-         impl->vision_htp ? "HTP" : "CPU", impl->dspark, impl->params.moe_slot_bank,
+         impl->vision_htp.load(std::memory_order_acquire) ? "HTP" : "CPU", impl->dspark, impl->params.moe_slot_bank,
          impl->params.n_batch, impl->params.n_ubatch, impl->params.speculative.draft.n_max,
          impl->memory_budget_mb, impl->cache_slots, impl->params.image_min_tokens,
          impl->params.image_max_tokens);
@@ -2518,7 +2521,7 @@ bool MoeRuntime::start() {
         impl->reset_server_safely();
         const int64_t total_ms = elapsed_ms_since(start_tp);
         const char * init_vis  = !has_mmproj ? "none" : (initial_vision_htp ? "HTP" : "CPU");
-        const char * final_vis = !has_mmproj ? "none" : (impl->vision_htp ? "HTP" : "CPU");
+        const char * final_vis = !has_mmproj ? "none" : (impl->vision_htp.load(std::memory_order_acquire) ? "HTP" : "CPU");
         std::ostringstream oss;
         oss << "server_context::load_model failed (model="
             << std::filesystem::path(impl->params.model.path).filename().string()
@@ -2543,7 +2546,61 @@ bool MoeRuntime::start() {
         impl->env_guard.restore();
         return false;
     }
-    impl->vision_loaded = !impl->params.mmproj.path.empty();
+    impl->vision_loaded.store(!impl->params.mmproj.path.empty(), std::memory_order_release);
+    if (!impl->vision_loaded.load(std::memory_order_acquire) && !impl->vision_path.empty()) {
+        std::error_code ec;
+        const bool readable_file =
+            std::filesystem::is_regular_file(impl->vision_path, ec) && !ec &&
+            std::filesystem::file_size(impl->vision_path, ec) > 0 && !ec &&
+            std::ifstream(impl->vision_path, std::ios::binary).good();
+        if (readable_file) {
+            server_deferred_mmproj_config deferred{};
+            deferred.path             = impl->vision_path;
+            deferred.use_gpu          = impl->vision_htp.load(std::memory_order_acquire);
+            deferred.allow_image      = true;
+            deferred.allow_audio      = false;
+            deferred.image_min_tokens = impl->params.image_min_tokens;
+            deferred.image_max_tokens = impl->params.image_max_tokens;
+            deferred.retry_timeout_ms = kStartRetryBudgetMs;
+            deferred.before_load = [impl_ptr = impl.get()](llama_context * ctx, bool is_cpu_fallback) {
+                if (!ctx || (!impl_ptr->elastic_active && !impl_ptr->kv_paged_active && !impl_ptr->chunk_paging_active)) {
+                    return;
+                }
+                int64_t mm_bytes = impl_ptr->memory_probe.mmproj_bytes;
+                if (mm_bytes <= 0 && !impl_ptr->vision_path.empty()) {
+                    std::error_code sz_ec;
+                    const auto sz = std::filesystem::file_size(impl_ptr->vision_path, sz_ec);
+                    if (!sz_ec && sz > 0) {
+                        mm_bytes = (int64_t) sz;
+                    }
+                }
+                const int32_t mm_mb = static_cast<int32_t>(std::clamp<int64_t>(
+                    (mm_bytes + (1024 * 1024 - 1)) / (1024 * 1024), 256, 2048));
+                const int32_t low_mb  = is_cpu_fallback
+                    ? std::max<int32_t>(2048, mm_mb * 2 + 1024)
+                    : std::max<int32_t>(1024, mm_mb + 768);
+                const int32_t high_mb = low_mb + 512;
+                const int32_t need_mb = mm_mb + (is_cpu_fallback ? 512 : 256);
+                const int64_t delta = llama_moe_pressure_step(ctx, low_mb, high_mb, need_mb, /*cooldown_ms=*/0);
+                if (delta > 0) {
+                    LOGi("MoE runtime: lazy mmproj pre-load reclaimed %.1f MiB (cpu_fallback=%d)",
+                         delta / (1024.0 * 1024.0), is_cpu_fallback ? 1 : 0);
+                }
+            };
+            deferred.on_loaded = [impl_ptr = impl.get()](bool actual_use_gpu) {
+                impl_ptr->vision_htp.store(actual_use_gpu, std::memory_order_release);
+                impl_ptr->vision_loaded.store(true, std::memory_order_release);
+                impl_ptr->slot_external_seq.fetch_add(1, std::memory_order_acq_rel);
+                LOGi("MoE runtime: lazy mmproj ready on demand (vision=%s)",
+                     actual_use_gpu ? "HTP" : "CPU");
+            };
+            impl->server->set_deferred_mmproj(std::move(deferred));
+            LOGi("MoE runtime: registered deferred mmproj for Local API (%s)", impl->vision_path.c_str());
+        } else {
+            LOGw("MoE runtime: deferred mmproj path unreadable, keeping text-only capabilities: %s",
+                 impl->vision_path.c_str());
+        }
+    }
     llama_context * loaded_ctx = impl->server->get_llama_context();
     auto & pressure = mobiinfer::pressure_controller();
     pressure.apply_kv_offload_dir(loaded_ctx);
@@ -3285,7 +3342,7 @@ void MoeRuntime::submit(const std::string & text, int n_predict) {
     task.params.chat_parser_params = common_chat_parser_params(formatted);
     if (!formatted.parser.empty()) task.params.chat_parser_params.parser.load(formatted.parser);
     LOGi("MoE runtime: request: vision=%s dspark=%d images=%zu max_tokens=%d temp=%.2f",
-         impl->vision_htp ? "HTP" : "CPU", impl->dspark, impl->files.size(), n_predict,
+         impl->vision_htp.load(std::memory_order_acquire) ? "HTP" : "CPU", impl->dspark, impl->files.size(), n_predict,
          (double) task.params.sampling.temp);
     impl->reader->post_task(std::move(task));
     active_guard.flag = nullptr; // Ownership transferred to active request until finish().
@@ -3352,7 +3409,7 @@ std::string MoeRuntime::next(bool & done, const PrefillProgressCallback & on_pro
             const int64_t wall = ggml_time_ms() - impl->request_start;
             const int64_t ttft = impl->first_token ? impl->first_token - impl->request_start : -1;
             json record = {
-                {"vision_htp", impl->vision_htp}, {"dspark", impl->dspark},
+                {"vision_htp", impl->vision_htp.load(std::memory_order_acquire)}, {"dspark", impl->dspark},
                 {"label", impl->label}, {"images", impl->files.size()},
                 {"wall_ms", wall}, {"ttft_ms", ttft},
                 {"timings", final->timings.to_json()}, {"response", impl->response}
@@ -3360,7 +3417,7 @@ std::string MoeRuntime::next(bool & done, const PrefillProgressCallback & on_pro
             std::ofstream(impl->directory + "/benchmark.jsonl", std::ios::app) << record.dump() << '\n';
             common_log_flush(common_log_main());
             LOGi("MoE runtime: BENCH vision=%s dspark=%d wall_ms=%lld ttft_ms=%lld timings=%s",
-                 impl->vision_htp ? "HTP" : "CPU", impl->dspark,
+                 impl->vision_htp.load(std::memory_order_acquire) ? "HTP" : "CPU", impl->dspark,
                  (long long)(ggml_time_ms() - impl->request_start),
                  (long long)(impl->first_token ? impl->first_token - impl->request_start : -1),
                  final->timings.to_json().dump().c_str());
