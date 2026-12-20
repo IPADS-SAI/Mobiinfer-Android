@@ -9,12 +9,13 @@
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
 
-    <!-- Required for ModelDownloadService to keep the model download alive
-         when the user puts the app in the background or locks the screen.
-         FOREGROUND_SERVICE_DATA_SYNC is the Android 14+ specific subtype
-         (declared in the service tag below as foregroundServiceType). -->
+    <!-- Required for ModelDownloadService (dataSync) and LocalApiForegroundService
+         (specialUse) to keep downloads and the user-enabled Local API alive when
+         the app is backgrounded or screen-locked on Android 14+ (preventing the
+         cached-apps freezer from suspending the embedded HTTP server). -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <!-- Without this the screen-off CPU goes idle and HttpURLConnection's
          socket eventually times out mid-transfer. PARTIAL_WAKE_LOCK is held
          only while a download is actually in flight. -->
@@ -133,7 +134,11 @@
         <service
             android:name=".LocalApiForegroundService"
             android:exported="false"
-            android:foregroundServiceType="dataSync" />
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Local OpenAI-compatible on-device LLM HTTP API server" />
+        </service>
 
         <service
             android:name="androidx.appcompat.app.AppLocalesMetadataHolderService"

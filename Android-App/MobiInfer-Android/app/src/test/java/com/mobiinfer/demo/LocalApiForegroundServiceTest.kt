@@ -100,6 +100,8 @@ class LocalApiForegroundServiceTest {
         }
         assertTrue(permissions.contains("android.permission.FOREGROUND_SERVICE"))
         assertTrue(permissions.contains("android.permission.FOREGROUND_SERVICE_DATA_SYNC"))
+        assertTrue(permissions.contains("android.permission.FOREGROUND_SERVICE_SPECIAL_USE"))
+        assertTrue(permissions.contains("android.permission.POST_NOTIFICATIONS"))
         assertTrue(permissions.contains("android.permission.WAKE_LOCK"))
         assertTrue(permissions.contains("android.permission.ACCESS_WIFI_STATE"))
         assertTrue(permissions.contains("android.permission.CHANGE_WIFI_MULTICAST_STATE"))
@@ -115,18 +117,32 @@ class LocalApiForegroundServiceTest {
         }
         assertTrue("Expected .LocalApiForegroundService in AndroidManifest.xml", foundService != null)
         assertEquals("false", foundService!!.getAttributeNS(androidNs, "exported"))
-        assertEquals("dataSync", foundService.getAttributeNS(androidNs, "foregroundServiceType"))
+        assertEquals("specialUse", foundService.getAttributeNS(androidNs, "foregroundServiceType"))
+
+        val properties = foundService.getElementsByTagName("property")
+        var specialUseSubtype: String? = null
+        for (i in 0 until properties.length) {
+            val prop = properties.item(i) as Element
+            if (prop.getAttributeNS(androidNs, "name") == "android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE") {
+                specialUseSubtype = prop.getAttributeNS(androidNs, "value")
+                break
+            }
+        }
+        assertTrue(
+            "Expected non-empty PROPERTY_SPECIAL_USE_FGS_SUBTYPE on .LocalApiForegroundService",
+            !specialUseSubtype.isNullOrBlank(),
+        )
     }
 
     @Test
-    fun overridesAndroid15OnTimeoutAndAlignsWakeLockToSixHourCap() {
+    fun overridesOnTimeoutDefensivelyAndUsesSpecialUseWakeLockCap() {
         val method = LocalApiForegroundService::class.java.getDeclaredMethod(
             "onTimeout",
             Int::class.javaPrimitiveType,
             Int::class.javaPrimitiveType,
         )
         assertEquals(LocalApiForegroundService::class.java, method.declaringClass)
-        assertEquals(6L * 60 * 60 * 1000L, LocalApiForegroundService.WAKE_LOCK_TIMEOUT_MS)
+        assertEquals(24L * 60 * 60 * 1000L, LocalApiForegroundService.WAKE_LOCK_TIMEOUT_MS)
         // Cold JVM test process has no initialized LlamaEngine; getInstanceOrNull must not cold-init.
         assertEquals(null, LlamaEngine.getInstanceOrNull())
     }
