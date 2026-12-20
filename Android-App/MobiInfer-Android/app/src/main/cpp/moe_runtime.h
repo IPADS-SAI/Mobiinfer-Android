@@ -107,6 +107,8 @@ public:
     int localApiPort() const;
     std::string localApiBindHost() const;
     std::string localApiInternalToken() const;
+    std::string localApiTelemetryJson(int64_t mem_available_mb = -1) const;
+    void resetLocalApiTelemetry();
     void stopLocalApi();
     std::string lastError() const;
     void setThinking(bool enabled);

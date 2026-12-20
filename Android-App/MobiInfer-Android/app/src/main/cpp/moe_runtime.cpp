@@ -1,5 +1,6 @@
 #include "moe_runtime.h"
 #include "local_api_status.h"
+#include "local_api_telemetry.h"
 #include "moe_kvsnap.h"
 #include "moe_pressure_bridge.h"
 #include "android_env_guard.h"
@@ -266,7 +267,9 @@ struct MoeRuntime::Impl {
     std::atomic<int> api_port{0};
     std::string api_bind_host;
     std::string api_key_active;
+    std::string api_model_id;
     std::string api_internal_token = mobiinfer::generate_internal_token();
+    mobiinfer::LocalApiTelemetry api_telemetry;
     std::unique_ptr<server_response_reader> reader;
     std::thread worker;
     std::thread boot_pacer;
@@ -2867,17 +2870,42 @@ int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const st
 
     auto wrap_handler = [this, api_key, internal_token, loopback_only, make_unauthorized_res](
                             const server_http_context::handler_t & handler,
-                            bool require_auth = true) -> server_http_context::handler_t {
-        return [this, handler, require_auth, api_key, internal_token, loopback_only,
+                            const char * method,
+                            const char * route_path,
+                            bool require_auth = true,
+                            bool track_telemetry = false) -> server_http_context::handler_t {
+        const std::string method_str = method ? method : "GET";
+        const std::string fallback_path = route_path ? route_path : "/";
+        return [this, handler, method_str, fallback_path, require_auth, track_telemetry,
+                api_key, internal_token, loopback_only,
                 make_unauthorized_res](const server_http_req & req) -> server_http_res_ptr {
+            const std::string req_path = req.path.empty() ? fallback_path : req.path;
+            bool record_external = false;
             if (require_auth) {
                 const auto verdict = mobiinfer::classify_http_request_auth(
                     req.headers, req.remote_addr, api_key, internal_token, loopback_only);
                 if (!verdict.authorized) {
+                    if (track_telemetry) {
+                        mobiinfer::LocalApiRequestRecord rec;
+                        rec.method = method_str;
+                        rec.path = req_path;
+                        rec.remote_addr = req.remote_addr;
+                        rec.status_code = 401;
+                        impl->api_telemetry.record_request(rec);
+                    }
                     return make_unauthorized_res();
                 }
+                record_external = track_telemetry && !verdict.is_internal_app;
             }
             if (impl->failed()) {
+                if (record_external) {
+                    mobiinfer::LocalApiRequestRecord rec;
+                    rec.method = method_str;
+                    rec.path = req_path;
+                    rec.remote_addr = req.remote_addr;
+                    rec.status_code = 503;
+                    impl->api_telemetry.record_request(rec);
+                }
                 auto res = std::make_unique<server_http_res>();
                 res->status = 503;
                 res->data = safe_json_to_str(nlohmann::ordered_json {
@@ -2885,43 +2913,78 @@ int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const st
                 });
                 return res;
             }
+            const int64_t start_ms = record_external ? mobiinfer::LocalApiTelemetry::now_steady_ms() : 0;
+            struct ExternalSimpleGuard {
+                mobiinfer::LocalApiTelemetry * telemetry = nullptr;
+                int64_t start_ms = 0;
+                std::string method;
+                std::string path;
+                std::string remote_addr;
+                int status_code = 500;
+                ~ExternalSimpleGuard() {
+                    if (!telemetry) return;
+                    mobiinfer::LocalApiRequestRecord rec;
+                    rec.method = std::move(method);
+                    rec.path = std::move(path);
+                    rec.remote_addr = std::move(remote_addr);
+                    rec.status_code = status_code;
+                    rec.duration_ms = std::max<int64_t>(0, mobiinfer::LocalApiTelemetry::now_steady_ms() - start_ms);
+                    telemetry->record_request(rec);
+                    telemetry->on_external_request_end();
+                }
+            };
+            ExternalSimpleGuard ext_guard;
+            if (record_external) {
+                impl->api_telemetry.on_external_request_begin();
+                ext_guard.telemetry = &impl->api_telemetry;
+                ext_guard.start_ms = start_ms;
+                ext_guard.method = method_str;
+                ext_guard.path = req_path;
+                ext_guard.remote_addr = req.remote_addr;
+            }
+            auto finish = [&](server_http_res_ptr res) -> server_http_res_ptr {
+                if (record_external) {
+                    ext_guard.status_code = res ? res->status : 500;
+                }
+                return res;
+            };
             try {
-                return handler(req);
+                return finish(handler(req));
             } catch (const nlohmann::json::exception & e) {
                 auto res = std::make_unique<server_http_res>();
                 res->status = 400;
                 res->data = safe_json_to_str(nlohmann::ordered_json {
                     {"error", format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST)}
                 });
-                return res;
+                return finish(std::move(res));
             } catch (const std::invalid_argument & e) {
                 auto res = std::make_unique<server_http_res>();
                 res->status = 400;
                 res->data = safe_json_to_str(nlohmann::ordered_json {
                     {"error", format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST)}
                 });
-                return res;
+                return finish(std::move(res));
             } catch (const std::out_of_range & e) {
                 auto res = std::make_unique<server_http_res>();
                 res->status = 400;
                 res->data = safe_json_to_str(nlohmann::ordered_json {
                     {"error", format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST)}
                 });
-                return res;
+                return finish(std::move(res));
             } catch (const std::exception & e) {
                 auto res = std::make_unique<server_http_res>();
                 res->status = 500;
                 res->data = safe_json_to_str(nlohmann::ordered_json {
                     {"error", format_error_response(e.what(), ERROR_TYPE_SERVER)}
                 });
-                return res;
+                return finish(std::move(res));
             } catch (...) {
                 auto res = std::make_unique<server_http_res>();
                 res->status = 500;
                 res->data = safe_json_to_str(nlohmann::ordered_json {
                     {"error", format_error_response("Internal server error", ERROR_TYPE_SERVER)}
                 });
-                return res;
+                return finish(std::move(res));
             }
         };
     };
@@ -2929,14 +2992,23 @@ int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const st
     auto wrap_chat_handler = [this, wrap_handler, template_supports_thinking,
                               server_default_thinking, api_key, internal_token,
                               loopback_only, make_unauthorized_res](
-                                 const server_http_context::handler_t & handler) -> server_http_context::handler_t {
-        auto wrapped = wrap_handler(handler, /*require_auth=*/false);
-        return [this, wrapped, template_supports_thinking, server_default_thinking,
+                                 const server_http_context::handler_t & handler,
+                                 const char * route_path) -> server_http_context::handler_t {
+        const std::string fallback_path = route_path ? route_path : "/v1/chat/completions";
+        auto wrapped = wrap_handler(handler, "POST", fallback_path.c_str(), /*require_auth=*/false, /*track_telemetry=*/false);
+        return [this, wrapped, fallback_path, template_supports_thinking, server_default_thinking,
                 api_key, internal_token, loopback_only, make_unauthorized_res](
                    const server_http_req & req) -> server_http_res_ptr {
+            const std::string req_path = req.path.empty() ? fallback_path : req.path;
             const auto auth = mobiinfer::classify_http_request_auth(
                 req.headers, req.remote_addr, api_key, internal_token, loopback_only);
             if (!auth.authorized) {
+                mobiinfer::LocalApiRequestRecord rec;
+                rec.method = "POST";
+                rec.path = req_path;
+                rec.remote_addr = req.remote_addr;
+                rec.status_code = 401;
+                impl->api_telemetry.record_request(rec);
                 return make_unauthorized_res();
             }
 
@@ -2967,6 +3039,46 @@ int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const st
             auto api_guard = std::make_shared<ApiSlotGuard>(
                 &impl->api_active_requests, source_counter, &impl->slot_external_seq);
 
+            struct ExternalChatTelemetryGuard {
+                mobiinfer::LocalApiTelemetry * telemetry = nullptr;
+                int64_t start_ms = 0;
+                std::string path;
+                std::string remote_addr;
+                int status_code = 500;
+                mobiinfer::LocalApiTimings timings{};
+                ExternalChatTelemetryGuard(mobiinfer::LocalApiTelemetry * t, std::string p, std::string ip)
+                    : telemetry(t),
+                      start_ms(mobiinfer::LocalApiTelemetry::now_steady_ms()),
+                      path(std::move(p)),
+                      remote_addr(std::move(ip)) {
+                    if (telemetry) {
+                        telemetry->on_external_request_begin();
+                    }
+                }
+                ~ExternalChatTelemetryGuard() {
+                    if (!telemetry) return;
+                    mobiinfer::LocalApiRequestRecord rec;
+                    rec.method = "POST";
+                    rec.path = std::move(path);
+                    rec.remote_addr = std::move(remote_addr);
+                    rec.status_code = status_code;
+                    rec.duration_ms = std::max<int64_t>(0, mobiinfer::LocalApiTelemetry::now_steady_ms() - start_ms);
+                    if (timings.present) {
+                        rec.prompt_tokens = timings.prompt_tokens;
+                        rec.gen_tokens = timings.gen_tokens;
+                        rec.prefill_tps = timings.prefill_tps;
+                        rec.decode_tps = timings.decode_tps;
+                    }
+                    telemetry->record_request(rec);
+                    telemetry->on_external_request_end();
+                }
+            };
+            std::shared_ptr<ExternalChatTelemetryGuard> ext_telemetry;
+            if (!auth.is_internal_app) {
+                ext_telemetry = std::make_shared<ExternalChatTelemetryGuard>(
+                    &impl->api_telemetry, req_path, req.remote_addr);
+            }
+
             // Rewrite opt-in `"mobi_progress": true` -> `"return_progress": true`
             // and reflect live Deep Thinking UI toggles without mutating
             // server_context's shared chat_params concurrently. Standard OpenAI
@@ -2987,12 +3099,24 @@ int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const st
                 patched->body = std::move(patched_body);
             }
             auto res = patched ? wrapped(*patched) : wrapped(req);
+            if (ext_telemetry) {
+                ext_telemetry->status_code = res ? res->status : 500;
+                if (res && !res->is_stream()) {
+                    mobiinfer::extract_timings_from_json_payload(res->data, ext_telemetry->timings);
+                }
+            }
             if (res && res->is_stream()) {
                 auto inner_next = std::move(res->next);
                 res->next = [inner_next = std::move(inner_next),
                              patched = std::move(patched),
-                             api_guard = std::move(api_guard)](std::string & output) mutable -> bool {
-                    return inner_next(output);
+                             api_guard = std::move(api_guard),
+                             ext_telemetry = std::move(ext_telemetry)](std::string & output) mutable -> bool {
+                    const bool has_more = inner_next(output);
+                    if (ext_telemetry && !output.empty() &&
+                        output.find("\"timings\"") != std::string::npos) {
+                        mobiinfer::extract_timings_from_json_payload(output, ext_telemetry->timings);
+                    }
+                    return has_more;
                 };
             }
             return res;
@@ -3017,6 +3141,12 @@ int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const st
         snap.moe_slots_max = ws.moe_slots_max;
         snap.moe_window_width = ws.width;
         snap.pressure_tier = ws.pressure_tier;
+        const auto tel = impl->api_telemetry.read_summary_atomics();
+        snap.total_external_requests = tel.total_requests;
+        snap.total_external_errors = tel.total_errors;
+        snap.last_status_code = tel.last_status_code;
+        snap.last_decode_tps = tel.last_decode_tps;
+        snap.uptime_sec = tel.uptime_sec;
 
         auto res = std::make_unique<server_http_res>();
         res->status = 200;
@@ -3024,10 +3154,10 @@ int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const st
         return res;
     };
 
-    http->get("/health", wrap_handler(routes_ptr->get_health, /*require_auth=*/false));
-    http->get("/v1/models", wrap_handler(routes_ptr->get_models, /*require_auth=*/true));
-    http->get("/v1/status", wrap_handler(status_handler, /*require_auth=*/true));
-    http->post("/v1/chat/completions", wrap_chat_handler(routes_ptr->post_chat_completions));
+    http->get("/health", wrap_handler(routes_ptr->get_health, "GET", "/health", /*require_auth=*/false, /*track_telemetry=*/false));
+    http->get("/v1/models", wrap_handler(routes_ptr->get_models, "GET", "/v1/models", /*require_auth=*/true, /*track_telemetry=*/true));
+    http->get("/v1/status", wrap_handler(status_handler, "GET", "/v1/status", /*require_auth=*/true, /*track_telemetry=*/false));
+    http->post("/v1/chat/completions", wrap_chat_handler(routes_ptr->post_chat_completions, "/v1/chat/completions"));
     http->is_ready.store(true);
     if (!http->start()) {
         impl->api_routes.reset();
@@ -3036,9 +3166,17 @@ int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const st
     }
 
     const int bound_port = http->port;
+    const bool is_silent_internal_loopback =
+        loopback_only && !internal_token.empty() && mobiinfer::constant_time_equals(api_key, internal_token);
+    if (is_silent_internal_loopback) {
+        impl->api_telemetry.mark_stopped();
+    } else {
+        impl->api_telemetry.mark_started();
+    }
     impl->api_http = std::move(http);
     impl->api_bind_host = bind_host;
     impl->api_key_active = api_key;
+    impl->api_model_id = status_model_id;
     impl->api_port.store(bound_port, std::memory_order_release);
     LOGi("MoE runtime: local OpenAI API listening on http://%s:%d/v1 (lan=%d, auth=%d, thinking=%d)",
          bind_host.c_str(),
@@ -3062,14 +3200,48 @@ std::string MoeRuntime::localApiInternalToken() const {
     return impl->api_internal_token;
 }
 
+std::string MoeRuntime::localApiTelemetryJson(int64_t mem_available_mb) const {
+    mobiinfer::LocalApiTelemetryContext ctx;
+    ctx.mem_available_mb = mem_available_mb;
+    ctx.app_request_active = impl->request_active.load(std::memory_order_acquire);
+    ctx.http_app_active = impl->api_active_app_requests.load(std::memory_order_acquire);
+    ctx.http_external_active = impl->api_active_external_requests.load(std::memory_order_acquire);
+    {
+        std::lock_guard<std::mutex> lock(impl->api_mutex);
+        const bool listener_live = impl->api_http != nullptr;
+        ctx.ready = listener_live && !impl->failed() && impl->server != nullptr && impl->worker.joinable();
+        if (listener_live) {
+            const int active_port = impl->api_port.load(std::memory_order_acquire);
+            const std::string host = impl->api_bind_host.empty()
+                ? std::string(kLocalApiLoopbackHost)
+                : impl->api_bind_host;
+            ctx.lan_enabled = (host == kLocalApiLanHost);
+            if (active_port > 0) {
+                ctx.endpoint = "http://" + host + ":" + std::to_string(active_port) + "/v1";
+            }
+            ctx.model_id = impl->api_model_id;
+            const MoeWindowStats ws = moeWindowStats();
+            ctx.moe_slots_cur = ws.moe_slots_cur;
+            ctx.moe_slots_max = ws.moe_slots_max;
+        }
+    }
+    return impl->api_telemetry.to_json(ctx);
+}
+
+void MoeRuntime::resetLocalApiTelemetry() {
+    impl->api_telemetry.reset();
+}
+
 void MoeRuntime::stopLocalApi() {
     std::lock_guard<std::mutex> lock(impl->api_mutex);
+    impl->api_telemetry.mark_stopped();
     if (!impl->api_http) {
         impl->api_routes.reset();
         impl->api_routes_owner = nullptr;
         impl->api_port.store(0, std::memory_order_release);
         impl->api_bind_host.clear();
         impl->api_key_active.clear();
+        impl->api_model_id.clear();
         return;
     }
     LOGi("MoE runtime: stopping local OpenAI API on %s:%d",
@@ -3081,6 +3253,7 @@ void MoeRuntime::stopLocalApi() {
     impl->api_routes_owner = nullptr;
     impl->api_bind_host.clear();
     impl->api_key_active.clear();
+    impl->api_model_id.clear();
     impl->api_port.store(0, std::memory_order_release);
 }
 

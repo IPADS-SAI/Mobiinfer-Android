@@ -1868,6 +1868,8 @@ class LlamaEngine private constructor(
     private external fun localApiBindHostNative(): String
     private external fun localApiInternalTokenNative(): String
     private external fun stopLocalApiNative()
+    private external fun getLocalApiTelemetryJsonNative(): String
+    private external fun resetLocalApiTelemetryNative()
     private external fun readPerformanceStatsNative(): DoubleArray
     private external fun wasContextTruncatedNative(): Boolean
     private external fun fullReset()
@@ -3331,6 +3333,35 @@ class LlamaEngine private constructor(
 
     suspend fun localApiInternalToken(): String = withContext(llamaDispatcher) {
         if (!nativeLoaded || _nativeCallTimedOut) "" else localApiInternalTokenNative()
+    }
+
+    /**
+     * Reads a lightweight atomic/ring-buffer telemetry snapshot from native C++
+     * on [Dispatchers.IO] without touching [llamaDispatcher] or inference locks.
+     */
+    suspend fun getLocalApiTelemetry(): LocalApiTelemetrySnapshot = withContext(Dispatchers.IO) {
+        if (!nativeLoaded || _nativeCallTimedOut) {
+            return@withContext LocalApiTelemetrySnapshot.EMPTY
+        }
+        try {
+            LocalApiTelemetry.parseJson(getLocalApiTelemetryJsonNative())
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to read Local API telemetry: ${e.message}")
+            LocalApiTelemetrySnapshot.EMPTY
+        }
+    }
+
+    /**
+     * Clears cumulative Local API telemetry counters and the 16-entry in-memory
+     * request history without interrupting active requests or server uptime.
+     */
+    suspend fun resetLocalApiTelemetry() = withContext(Dispatchers.IO) {
+        if (!nativeLoaded || _nativeCallTimedOut) return@withContext
+        try {
+            resetLocalApiTelemetryNative()
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to reset Local API telemetry: ${e.message}")
+        }
     }
 
     private fun computeDisplayUrl(port: Int, bindHost: String): String {

@@ -1,0 +1,358 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:background="@drawable/bg_monitor_sheet"
+    android:orientation="vertical"
+    android:paddingHorizontal="18dp"
+    android:paddingTop="10dp"
+    android:paddingBottom="18dp">
+
+    <!-- Drag handle -->
+    <View
+        android:layout_width="36dp"
+        android:layout_height="4dp"
+        android:layout_gravity="center_horizontal"
+        android:layout_marginBottom="14dp"
+        android:background="@drawable/bg_monitor_handle"
+        android:importantForAccessibility="no" />
+
+    <!-- Header: status dot + title + active model & endpoint -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <View
+            android:id="@+id/view_monitor_dot"
+            android:layout_width="9dp"
+            android:layout_height="9dp"
+            android:layout_marginEnd="9dp"
+            android:background="@drawable/bg_status_dot"
+            android:importantForAccessibility="no" />
+
+        <TextView
+            android:id="@+id/tv_monitor_title"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:fontFamily="sans-serif-medium"
+            android:text="@string/local_api_monitor_title"
+            android:textColor="@color/settings_text_primary"
+            android:textSize="17sp" />
+
+        <TextView
+            android:id="@+id/tv_monitor_endpoint"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:background="@drawable/bg_version_pill"
+            android:fontFeatureSettings="tnum"
+            android:paddingHorizontal="8dp"
+            android:paddingVertical="3dp"
+            android:textColor="@color/settings_text_secondary"
+            android:textSize="11.5sp"
+            tools:text="127.0.0.1:8080" />
+    </LinearLayout>
+
+    <TextView
+        android:id="@+id/tv_monitor_model"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="4dp"
+        android:ellipsize="end"
+        android:maxLines="1"
+        android:textColor="@color/settings_text_secondary"
+        android:textSize="12.5sp"
+        tools:text="MiniCPM5-15B-A2.5B (Q3_K, NPU)" />
+
+    <!-- 2x2 Metric Grid -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="14dp"
+        android:orientation="horizontal">
+
+        <!-- Tile 1: Status & Uptime -->
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginEnd="5dp"
+            android:layout_weight="1"
+            android:background="@drawable/bg_monitor_metric_card"
+            android:orientation="vertical"
+            android:paddingHorizontal="12dp"
+            android:paddingVertical="10dp">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/local_api_monitor_metric_status"
+                android:textColor="@color/settings_text_secondary"
+                android:textSize="11sp" />
+
+            <TextView
+                android:id="@+id/tv_metric_status"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:ellipsize="end"
+                android:fontFamily="sans-serif-medium"
+                android:fontFeatureSettings="tnum"
+                android:maxLines="1"
+                android:textColor="@color/settings_text_primary"
+                android:textSize="14sp"
+                tools:text="空闲就绪" />
+
+            <TextView
+                android:id="@+id/tv_metric_uptime"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:fontFeatureSettings="tnum"
+                android:maxLines="1"
+                android:textColor="@color/settings_text_secondary"
+                android:textSize="11.5sp"
+                tools:text="12m 34s" />
+        </LinearLayout>
+
+        <!-- Tile 2: Total Requests & Errors -->
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="5dp"
+            android:layout_weight="1"
+            android:background="@drawable/bg_monitor_metric_card"
+            android:orientation="vertical"
+            android:paddingHorizontal="12dp"
+            android:paddingVertical="10dp">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/local_api_monitor_metric_requests"
+                android:textColor="@color/settings_text_secondary"
+                android:textSize="11sp" />
+
+            <TextView
+                android:id="@+id/tv_metric_requests"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:ellipsize="end"
+                android:fontFamily="sans-serif-medium"
+                android:fontFeatureSettings="tnum"
+                android:maxLines="1"
+                android:textColor="@color/settings_text_primary"
+                android:textSize="14sp"
+                tools:text="12 次 · 1 错" />
+
+            <TextView
+                android:id="@+id/tv_metric_last_status"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:fontFeatureSettings="tnum"
+                android:maxLines="1"
+                android:textColor="@color/settings_text_secondary"
+                android:textSize="11.5sp"
+                tools:text="HTTP 200 · 1.82 s" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
+        android:orientation="horizontal">
+
+        <!-- Tile 3: Last Speed -->
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginEnd="5dp"
+            android:layout_weight="1"
+            android:background="@drawable/bg_monitor_metric_card"
+            android:orientation="vertical"
+            android:paddingHorizontal="12dp"
+            android:paddingVertical="10dp">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/local_api_monitor_metric_speed"
+                android:textColor="@color/settings_text_secondary"
+                android:textSize="11sp" />
+
+            <TextView
+                android:id="@+id/tv_metric_speed"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:ellipsize="end"
+                android:fontFamily="sans-serif-medium"
+                android:fontFeatureSettings="tnum"
+                android:maxLines="1"
+                android:textColor="@color/settings_text_primary"
+                android:textSize="13.5sp"
+                tools:text="P 312.4 / D 64.9 tok/s" />
+
+            <TextView
+                android:id="@+id/tv_metric_tokens"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:fontFeatureSettings="tnum"
+                android:maxLines="1"
+                android:textColor="@color/settings_text_secondary"
+                android:textSize="11.5sp"
+                tools:text="256 → 118 tok" />
+        </LinearLayout>
+
+        <!-- Tile 4: Expert Slots & Free RAM -->
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="5dp"
+            android:layout_weight="1"
+            android:background="@drawable/bg_monitor_metric_card"
+            android:orientation="vertical"
+            android:paddingHorizontal="12dp"
+            android:paddingVertical="10dp">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/local_api_monitor_metric_resources"
+                android:textColor="@color/settings_text_secondary"
+                android:textSize="11sp" />
+
+            <TextView
+                android:id="@+id/tv_metric_slots"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:ellipsize="end"
+                android:fontFamily="sans-serif-medium"
+                android:fontFeatureSettings="tnum"
+                android:maxLines="1"
+                android:textColor="@color/settings_text_primary"
+                android:textSize="14sp"
+                tools:text="160/160 槽" />
+
+            <TextView
+                android:id="@+id/tv_metric_mem"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:fontFeatureSettings="tnum"
+                android:maxLines="1"
+                android:textColor="@color/settings_text_secondary"
+                android:textSize="11.5sp"
+                tools:text="RAM 4.1 GB" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <!-- Recent Requests Section -->
+    <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="16dp"
+        android:layout_marginBottom="8dp"
+        android:fontFamily="sans-serif-medium"
+        android:text="@string/local_api_monitor_recent_title"
+        android:textColor="@color/settings_section_header"
+        android:textSize="12sp" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="@drawable/bg_monitor_metric_card"
+        android:orientation="vertical">
+
+        <TextView
+            android:id="@+id/tv_monitor_empty"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center"
+            android:paddingVertical="22dp"
+            android:text="@string/local_api_monitor_empty"
+            android:textColor="@color/settings_text_secondary"
+            android:textSize="12.5sp" />
+
+        <androidx.core.widget.NestedScrollView
+            android:id="@+id/scroll_monitor_requests"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:overScrollMode="never"
+            android:visibility="gone">
+
+            <LinearLayout
+                android:id="@+id/container_monitor_requests"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:paddingVertical="4dp" />
+        </androidx.core.widget.NestedScrollView>
+    </LinearLayout>
+
+    <!-- Bottom Action Bar -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="14dp"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btn_monitor_copy_config"
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="0dp"
+            android:layout_height="40dp"
+            android:layout_marginEnd="6dp"
+            android:layout_weight="1"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:letterSpacing="0"
+            android:minHeight="0dp"
+            android:paddingHorizontal="10dp"
+            android:text="@string/local_api_capsule_copy"
+            android:textSize="12.5sp"
+            app:cornerRadius="10dp" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btn_monitor_clear"
+            style="@style/Widget.Material3.Button.OutlinedButton"
+            android:layout_width="wrap_content"
+            android:layout_height="40dp"
+            android:layout_marginEnd="6dp"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:letterSpacing="0"
+            android:minWidth="0dp"
+            android:minHeight="0dp"
+            android:paddingHorizontal="12dp"
+            android:text="@string/local_api_monitor_clear"
+            android:textColor="@color/settings_text_secondary"
+            android:textSize="12.5sp"
+            app:cornerRadius="10dp"
+            app:strokeColor="@color/settings_card_stroke" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btn_monitor_stop"
+            style="@style/Widget.Material3.Button.TextButton"
+            android:layout_width="wrap_content"
+            android:layout_height="40dp"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:letterSpacing="0"
+            android:minWidth="0dp"
+            android:minHeight="0dp"
+            android:paddingHorizontal="10dp"
+            android:text="@string/local_api_monitor_stop_server"
+            android:textColor="?attr/colorError"
+            android:textSize="12.5sp" />
+    </LinearLayout>
+</LinearLayout>

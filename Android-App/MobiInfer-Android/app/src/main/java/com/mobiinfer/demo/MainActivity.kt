@@ -412,6 +412,8 @@ class MainActivity : AppCompatActivity() {
         localApiStatusCapsule = LocalApiStatusCapsule(
             activity = this,
             container = findViewById(R.id.layout_local_api_capsule),
+            triggerView = findViewById(R.id.layout_local_api_capsule_trigger),
+            dotView = findViewById(R.id.view_local_api_capsule_dot),
             labelView = findViewById(R.id.tv_local_api_capsule_label),
             copyButton = findViewById(R.id.btn_local_api_capsule_copy),
             stopButton = findViewById(R.id.btn_local_api_capsule_stop),
@@ -3403,6 +3405,9 @@ class MainActivity : AppCompatActivity() {
         if (::engine.isInitialized) {
             engine.onForeground()
         }
+        if (::localApiStatusCapsule.isInitialized) {
+            localApiStatusCapsule.setActivityResumed(true)
+        }
         updateDmaPaceMode(resumed = true)
         val currentTag = LocaleManager.currentLanguage(this).tag
         if (createdWithLocale != null && createdWithLocale != currentTag) {
@@ -3566,6 +3571,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         isActivityResumed = false
+        if (::localApiStatusCapsule.isInitialized) {
+            localApiStatusCapsule.setActivityResumed(false)
+        }
         updateDmaPaceMode(resumed = false)
         super.onPause()
     }

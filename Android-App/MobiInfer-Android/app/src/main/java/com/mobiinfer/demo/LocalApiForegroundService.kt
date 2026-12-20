@@ -18,11 +18,14 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
@@ -53,6 +56,10 @@ class LocalApiForegroundService : Service() {
     private var mdnsActiveModelId = ""
     private var stoppingFromAction = false
     private var pendingStopStartId = 0
+    private var activeConfig: ServiceConfig? = null
+    private var telemetryPollJob: Job? = null
+    private var lastNotificationSyncKey: LocalApiTelemetry.NotificationSyncKey? = null
+    private var lastNotificationUpdateMs: Long = 0L
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -71,6 +78,8 @@ class LocalApiForegroundService : Service() {
                 val port = intent?.getIntExtra(EXTRA_PORT, 0) ?: 0
                 if (!ModelPrefsStore.isValidLocalApiPort(port)) {
                     Log.w(TAG, "Ignoring Local API start with invalid port=$port")
+                    stopTelemetryPolling()
+                    activeConfig = null
                     releaseAllResources()
                     stopForegroundCompat()
                     stopSelf(startId)
@@ -93,13 +102,19 @@ class LocalApiForegroundService : Service() {
                     modelName = modelName,
                     lanEnabled = lanEnabled,
                 )
+                activeConfig = config
+                lastNotificationSyncKey = null
 
-                val notification = buildNotification(config)
+                val notification = buildNotification(config, telemetry = null)
                 if (!startForegroundWithNotification(notification)) {
+                    stopTelemetryPolling()
+                    activeConfig = null
                     releaseAllResources()
                     stopSelf(startId)
                     return START_NOT_STICKY
                 }
+                lastNotificationUpdateMs = android.os.SystemClock.elapsedRealtime()
+                startTelemetryPolling()
                 acquireWakeLock()
                 if (config.lanEnabled) {
                     acquireWifiLock()
@@ -127,6 +142,8 @@ class LocalApiForegroundService : Service() {
         )
         // Defensive fallback in case the OS ever signals an FGS timeout: tear
         // down FGS state synchronously within Android's short grace window.
+        stopTelemetryPolling()
+        activeConfig = null
         releaseAllResources()
         stopForegroundCompat()
         stopSelf(startId)
@@ -143,6 +160,8 @@ class LocalApiForegroundService : Service() {
 
     override fun onDestroy() {
         isForegroundActive = false
+        stopTelemetryPolling()
+        activeConfig = null
         releaseAllResources()
         scope.coroutineContext[Job]?.cancel()
         super.onDestroy()
@@ -153,6 +172,8 @@ class LocalApiForegroundService : Service() {
         if (stoppingFromAction) return
         stoppingFromAction = true
         Log.i(TAG, "Stop requested from Local API notification (startId=$startId)")
+        stopTelemetryPolling()
+        activeConfig = null
         releaseAllResources()
         stopForegroundCompat()
         scope.launch(NonCancellable) {
@@ -208,7 +229,51 @@ class LocalApiForegroundService : Service() {
         }
     }
 
-    private fun buildNotification(config: ServiceConfig): Notification {
+    private fun startTelemetryPolling() {
+        if (telemetryPollJob?.isActive == true) return
+        telemetryPollJob = scope.launch {
+            while (isActive) {
+                delay(TELEMETRY_POLL_INTERVAL_MS)
+                val cfg = activeConfig ?: break
+                if (stoppingFromAction || !isForegroundActive) break
+                val engine = LlamaEngine.getInstanceOrNull() ?: continue
+                val snapshot = try {
+                    engine.getLocalApiTelemetry()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    continue
+                }
+                val nextKey = LocalApiTelemetry.notificationSyncKey(snapshot)
+                val nowMs = android.os.SystemClock.elapsedRealtime()
+                val elapsedMs = nowMs - lastNotificationUpdateMs
+                if (nextKey != lastNotificationSyncKey && elapsedMs >= NOTIFICATION_UPDATE_MIN_INTERVAL_MS) {
+                    lastNotificationSyncKey = nextKey
+                    lastNotificationUpdateMs = nowMs
+                    try {
+                        val nm = ContextCompat.getSystemService(
+                            this@LocalApiForegroundService,
+                            NotificationManager::class.java,
+                        )
+                        nm?.notify(NOTIFICATION_ID, buildNotification(cfg, snapshot))
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed to update Local API notification telemetry: ${e.message}")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun stopTelemetryPolling() {
+        telemetryPollJob?.cancel()
+        telemetryPollJob = null
+        lastNotificationSyncKey = null
+    }
+
+    private fun buildNotification(
+        config: ServiceConfig,
+        telemetry: LocalApiTelemetrySnapshot? = null,
+    ): Notification {
         val openIntent = Intent(this, ModelManagerActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
         }
@@ -240,12 +305,27 @@ class LocalApiForegroundService : Service() {
                 R.string.local_api_notification_mode_loopback
             }
         )
-        val body = buildNotificationText(config.modelName, modeLabel)
+        val baseBody = buildNotificationText(config.modelName, modeLabel)
+        val telemetryLine = LocalApiTelemetry.formatNotificationSummary(
+            snapshot = telemetry,
+            templates = LocalApiTelemetry.NotificationFormatTemplates(
+                serving = { active, total -> getString(R.string.local_api_notif_serving, active, total) },
+                idleWithCount = { total -> getString(R.string.local_api_notif_idle_count, total) },
+                idleWithSpeed = { total, speed -> getString(R.string.local_api_notif_idle_speed, total, speed) },
+                idleWithError = { total, code -> getString(R.string.local_api_notif_idle_error, total, code) },
+            ),
+        )
+        val summaryText = telemetryLine.ifBlank { baseBody }
+        val bigText = if (telemetryLine.isNotBlank()) {
+            "$telemetryLine\n$baseBody · ${config.endpoint}"
+        } else {
+            "$baseBody\n${config.endpoint}"
+        }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(title)
-            .setContentText(body)
-            .setStyle(NotificationCompat.BigTextStyle().bigText("$body\n${config.endpoint}"))
+            .setContentText(summaryText)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(bigText))
             .setSmallIcon(android.R.drawable.stat_notify_sync)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -463,6 +543,8 @@ class LocalApiForegroundService : Service() {
         // Safety cap for PARTIAL_WAKE_LOCK while serving under specialUse FGS
         // (renewed on every ACTION_START / rebind and always released on stop).
         internal const val WAKE_LOCK_TIMEOUT_MS = 24L * 60 * 60 * 1000L
+        internal const val TELEMETRY_POLL_INTERVAL_MS = 2500L
+        internal const val NOTIFICATION_UPDATE_MIN_INTERVAL_MS = 2000L
 
         @Volatile
         internal var isForegroundActive: Boolean = false
