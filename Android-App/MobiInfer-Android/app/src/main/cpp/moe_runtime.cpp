@@ -2823,12 +2823,13 @@ int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const st
         http_params.timeout_read = 30;
         http_params.timeout_write = 60;
     }
-    if (!api_key.empty()) {
-        http_params.api_keys.push_back(api_key);
-        if (!internal_token.empty()) {
-            http_params.api_keys.push_back(internal_token);
-        }
-    }
+    // Do NOT populate http_params.api_keys here: server_http_context's
+    // pre-route middleware rejects invalid keys with 401 before route handlers
+    // execute, bypassing our constant-time, remote_addr-verified
+    // classify_http_request_auth() checks and hiding external 401 failures from
+    // api_telemetry. Every non-/health route registered below (/v1/models,
+    // /v1/status, /v1/chat/completions) enforces auth via wrap_handler /
+    // wrap_chat_handler and records external 401 rejections accurately.
 
     const auto meta = impl->server->get_meta();
     const bool template_supports_thinking =

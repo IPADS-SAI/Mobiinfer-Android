@@ -40,7 +40,7 @@
     <string name="local_api_monitor_state_idle">空闲就绪</string>
     <string name="local_api_monitor_state_serving">推理中 (%1$d)</string>
     <string name="local_api_monitor_requests_summary">%1$d 次 · %2$d 错</string>
-    <string name="local_api_monitor_speed_summary">P %1$s / D %2$s tok/s</string>
+    <string name="local_api_monitor_speed_summary">P %1$s / D %2$s t/s</string>
     <string name="local_api_monitor_slots_summary">%1$d/%2$d 槽</string>
     <string name="local_api_monitor_recent_title">最近外部请求</string>
     <string name="local_api_monitor_empty">等待外部请求…</string>

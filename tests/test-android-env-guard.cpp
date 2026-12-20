@@ -1062,6 +1062,57 @@ static void test_local_api_telemetry_ring_timings_and_reset() {
         tel.on_external_request_end(); // extra end clamps safely at 0
         CHECK(tel.read_summary_atomics(1'050'000).active_external == 0, "active_external clamps at 0");
     }
+
+    // 4. End-to-end external 401 auth rejection flow preserves last decode_tps
+    //    and records an error row in recent history (regression for wrong-key diagnostics).
+    {
+        mobiinfer::LocalApiTelemetry auth_tel;
+        auth_tel.mark_started(2'000'000);
+
+        mobiinfer::LocalApiRequestRecord ok_chat;
+        ok_chat.timestamp_ms = 2'001'000;
+        ok_chat.method = "POST";
+        ok_chat.path = "/v1/chat/completions";
+        ok_chat.remote_addr = "127.0.0.1";
+        ok_chat.status_code = 200;
+        ok_chat.duration_ms = 1200;
+        ok_chat.prompt_tokens = 128;
+        ok_chat.gen_tokens = 64;
+        ok_chat.prefill_tps = 210.5;
+        ok_chat.decode_tps = 55.2;
+        auth_tel.record_request(ok_chat);
+
+        const std::map<std::string, std::string> bad_headers = {
+            {"Authorization", "Bearer wrong-key"},
+            {"Host", "127.0.0.1:8080"},
+        };
+        const auto verdict = mobiinfer::classify_http_request_auth(
+            bad_headers, "127.0.0.1", "secret-key", "internal-tok", /*loopback_only=*/true);
+        CHECK(!verdict.authorized && !verdict.is_internal_app, "wrong API key rejected as external 401");
+        if (!verdict.authorized) {
+            mobiinfer::LocalApiRequestRecord unauth;
+            unauth.timestamp_ms = 2'002'000;
+            unauth.method = "POST";
+            unauth.path = "/v1/chat/completions";
+            unauth.remote_addr = "127.0.0.1";
+            unauth.status_code = 401;
+            unauth.duration_ms = 0;
+            auth_tel.record_request(unauth);
+        }
+
+        mobiinfer::LocalApiTelemetryContext ctx;
+        ctx.ready = true;
+        const auto parsed = nlohmann::json::parse(auth_tel.to_json(ctx, 2'005'000));
+        CHECK(parsed.at("total_requests") == 2, "401 rejection increments total_requests");
+        CHECK(parsed.at("total_errors") == 1, "401 rejection increments total_errors");
+        CHECK(parsed.at("last_status_code") == 401, "401 becomes last_status_code");
+        CHECK(std::fabs(parsed.at("last_decode_tps").get<double>() - 55.2) < 1e-6,
+            "401 rejection preserves prior decode_tps");
+        CHECK(parsed.at("recent").size() == 2, "recent contains both 401 and prior 200");
+        CHECK(parsed.at("recent").at(0).at("status") == 401 &&
+              parsed.at("recent").at(0).at("path") == "/v1/chat/completions",
+            "newest recent entry is the 401 rejection");
+    }
 }
 
 int main() {

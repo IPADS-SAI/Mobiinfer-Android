@@ -414,6 +414,7 @@ class MainActivity : AppCompatActivity() {
             container = findViewById(R.id.layout_local_api_capsule),
             triggerView = findViewById(R.id.layout_local_api_capsule_trigger),
             dotView = findViewById(R.id.view_local_api_capsule_dot),
+            workingProgress = findViewById(R.id.pb_local_api_capsule_working),
             labelView = findViewById(R.id.tv_local_api_capsule_label),
             copyButton = findViewById(R.id.btn_local_api_capsule_copy),
             stopButton = findViewById(R.id.btn_local_api_capsule_stop),

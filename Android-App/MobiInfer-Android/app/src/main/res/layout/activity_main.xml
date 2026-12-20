@@ -196,6 +196,18 @@
                         android:background="@drawable/bg_status_dot"
                         android:importantForAccessibility="no" />
 
+                    <com.google.android.material.progressindicator.CircularProgressIndicator
+                        android:id="@+id/pb_local_api_capsule_working"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginEnd="7dp"
+                        android:indeterminate="true"
+                        android:visibility="gone"
+                        app:indicatorColor="@color/primary"
+                        app:indicatorInset="0dp"
+                        app:indicatorSize="14dp"
+                        app:trackThickness="2dp" />
+
                     <TextView
                         android:id="@+id/tv_local_api_capsule_label"
                         android:layout_width="0dp"

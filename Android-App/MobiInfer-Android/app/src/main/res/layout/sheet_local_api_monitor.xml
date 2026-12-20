@@ -15,11 +15,24 @@
         android:layout_width="36dp"
         android:layout_height="4dp"
         android:layout_gravity="center_horizontal"
-        android:layout_marginBottom="14dp"
+        android:layout_marginBottom="10dp"
         android:background="@drawable/bg_monitor_handle"
         android:importantForAccessibility="no" />
 
-    <!-- Header: status dot + title + active model & endpoint -->
+    <!-- Slim indeterminate working progress bar (INVISIBLE when idle so layout height never jumps) -->
+    <com.google.android.material.progressindicator.LinearProgressIndicator
+        android:id="@+id/pb_monitor_working"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginBottom="10dp"
+        android:indeterminate="true"
+        android:visibility="invisible"
+        app:indicatorColor="@color/primary"
+        app:trackColor="@color/primary_container"
+        app:trackCornerRadius="2dp"
+        app:trackThickness="2.5dp" />
+
+    <!-- Header: status dot / working spinner + title + active model & endpoint -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
@@ -33,6 +46,18 @@
             android:layout_marginEnd="9dp"
             android:background="@drawable/bg_status_dot"
             android:importantForAccessibility="no" />
+
+        <com.google.android.material.progressindicator.CircularProgressIndicator
+            android:id="@+id/pb_monitor_header_working"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginEnd="8dp"
+            android:indeterminate="true"
+            android:visibility="gone"
+            app:indicatorColor="@color/primary"
+            app:indicatorInset="0dp"
+            app:indicatorSize="14dp"
+            app:trackThickness="2dp" />
 
         <TextView
             android:id="@+id/tv_monitor_title"
@@ -93,17 +118,22 @@
                 android:textColor="@color/settings_text_secondary"
                 android:textSize="11sp" />
 
-            <TextView
+            <androidx.appcompat.widget.AppCompatTextView
                 android:id="@+id/tv_metric_status"
                 android:layout_width="match_parent"
-                android:layout_height="wrap_content"
+                android:layout_height="20dp"
                 android:layout_marginTop="4dp"
                 android:ellipsize="end"
                 android:fontFamily="sans-serif-medium"
                 android:fontFeatureSettings="tnum"
+                android:gravity="center_vertical"
                 android:maxLines="1"
                 android:textColor="@color/settings_text_primary"
                 android:textSize="14sp"
+                app:autoSizeMaxTextSize="14sp"
+                app:autoSizeMinTextSize="11sp"
+                app:autoSizeStepGranularity="0.5sp"
+                app:autoSizeTextType="uniform"
                 tools:text="空闲就绪" />
 
             <TextView
@@ -136,17 +166,22 @@
                 android:textColor="@color/settings_text_secondary"
                 android:textSize="11sp" />
 
-            <TextView
+            <androidx.appcompat.widget.AppCompatTextView
                 android:id="@+id/tv_metric_requests"
                 android:layout_width="match_parent"
-                android:layout_height="wrap_content"
+                android:layout_height="20dp"
                 android:layout_marginTop="4dp"
                 android:ellipsize="end"
                 android:fontFamily="sans-serif-medium"
                 android:fontFeatureSettings="tnum"
+                android:gravity="center_vertical"
                 android:maxLines="1"
                 android:textColor="@color/settings_text_primary"
                 android:textSize="14sp"
+                app:autoSizeMaxTextSize="14sp"
+                app:autoSizeMinTextSize="11sp"
+                app:autoSizeStepGranularity="0.5sp"
+                app:autoSizeTextType="uniform"
                 tools:text="12 次 · 1 错" />
 
             <TextView
@@ -186,18 +221,23 @@
                 android:textColor="@color/settings_text_secondary"
                 android:textSize="11sp" />
 
-            <TextView
+            <androidx.appcompat.widget.AppCompatTextView
                 android:id="@+id/tv_metric_speed"
                 android:layout_width="match_parent"
-                android:layout_height="wrap_content"
+                android:layout_height="20dp"
                 android:layout_marginTop="4dp"
                 android:ellipsize="end"
                 android:fontFamily="sans-serif-medium"
                 android:fontFeatureSettings="tnum"
+                android:gravity="center_vertical"
                 android:maxLines="1"
                 android:textColor="@color/settings_text_primary"
-                android:textSize="13.5sp"
-                tools:text="P 312.4 / D 64.9 tok/s" />
+                android:textSize="14sp"
+                app:autoSizeMaxTextSize="14sp"
+                app:autoSizeMinTextSize="10.5sp"
+                app:autoSizeStepGranularity="0.5sp"
+                app:autoSizeTextType="uniform"
+                tools:text="P 312.4 / D 64.9 t/s" />
 
             <TextView
                 android:id="@+id/tv_metric_tokens"
@@ -229,17 +269,22 @@
                 android:textColor="@color/settings_text_secondary"
                 android:textSize="11sp" />
 
-            <TextView
+            <androidx.appcompat.widget.AppCompatTextView
                 android:id="@+id/tv_metric_slots"
                 android:layout_width="match_parent"
-                android:layout_height="wrap_content"
+                android:layout_height="20dp"
                 android:layout_marginTop="4dp"
                 android:ellipsize="end"
                 android:fontFamily="sans-serif-medium"
                 android:fontFeatureSettings="tnum"
+                android:gravity="center_vertical"
                 android:maxLines="1"
                 android:textColor="@color/settings_text_primary"
                 android:textSize="14sp"
+                app:autoSizeMaxTextSize="14sp"
+                app:autoSizeMinTextSize="11sp"
+                app:autoSizeStepGranularity="0.5sp"
+                app:autoSizeTextType="uniform"
                 tools:text="160/160 槽" />
 
             <TextView

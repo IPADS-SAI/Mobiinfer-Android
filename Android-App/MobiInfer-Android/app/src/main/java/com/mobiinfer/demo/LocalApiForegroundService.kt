@@ -113,6 +113,11 @@ class LocalApiForegroundService : Service() {
                     stopSelf(startId)
                     return START_NOT_STICKY
                 }
+                lastNotificationSyncKey = LocalApiTelemetry.NotificationSyncKey(
+                    activeExternal = 0,
+                    totalRequests = 0L,
+                    lastStatusCode = 0,
+                )
                 lastNotificationUpdateMs = android.os.SystemClock.elapsedRealtime()
                 startTelemetryPolling()
                 acquireWakeLock()
@@ -234,8 +239,7 @@ class LocalApiForegroundService : Service() {
         telemetryPollJob = scope.launch {
             while (isActive) {
                 delay(TELEMETRY_POLL_INTERVAL_MS)
-                val cfg = activeConfig ?: break
-                if (stoppingFromAction || !isForegroundActive) break
+                if (activeConfig == null || stoppingFromAction || !isForegroundActive) break
                 val engine = LlamaEngine.getInstanceOrNull() ?: continue
                 val snapshot = try {
                     engine.getLocalApiTelemetry()
@@ -244,6 +248,8 @@ class LocalApiForegroundService : Service() {
                 } catch (_: Exception) {
                     continue
                 }
+                val latestCfg = activeConfig ?: break
+                if (stoppingFromAction || !isForegroundActive) break
                 val nextKey = LocalApiTelemetry.notificationSyncKey(snapshot)
                 val nowMs = android.os.SystemClock.elapsedRealtime()
                 val elapsedMs = nowMs - lastNotificationUpdateMs
@@ -255,7 +261,7 @@ class LocalApiForegroundService : Service() {
                             this@LocalApiForegroundService,
                             NotificationManager::class.java,
                         )
-                        nm?.notify(NOTIFICATION_ID, buildNotification(cfg, snapshot))
+                        nm?.notify(NOTIFICATION_ID, buildNotification(latestCfg, snapshot))
                     } catch (e: Exception) {
                         Log.w(TAG, "Failed to update Local API notification telemetry: ${e.message}")
                     }

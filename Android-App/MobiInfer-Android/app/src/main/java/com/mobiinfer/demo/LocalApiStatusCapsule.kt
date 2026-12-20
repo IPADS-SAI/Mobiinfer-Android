@@ -1,7 +1,5 @@
 package com.mobiinfer.demo
 
-import android.animation.ObjectAnimator
-import android.animation.ValueAnimator
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
@@ -35,6 +33,7 @@ internal class LocalApiStatusCapsule(
     private val container: View,
     private val triggerView: View,
     private val dotView: View,
+    private val workingProgress: View,
     private val labelView: TextView,
     private val copyButton: View,
     private val stopButton: View,
@@ -45,7 +44,6 @@ internal class LocalApiStatusCapsule(
     private var activityResumed = false
     private var activeDialog: AlertDialog? = null
     private var pollJob: Job? = null
-    private var dotPulseAnimator: ObjectAnimator? = null
     private var stopping = false
 
     private val monitorSheet = LocalApiMonitorSheet(
@@ -58,12 +56,17 @@ internal class LocalApiStatusCapsule(
             latestSnapshot = snapshot
             applyLiveSummary(buildUiState(currentInfo), snapshot)
         },
+        onDismissed = { syncPolling() },
     )
 
     init {
         triggerView.setOnClickListener {
             if (currentInfo.shouldShowCapsule) {
                 monitorSheet.show(latestSnapshot)
+                // BottomSheet polls at 1000ms and feeds onSnapshotUpdated; pause duplicate capsule poll.
+                if (monitorSheet.isShowing) {
+                    stopPolling()
+                }
             }
         }
         copyButton.setOnClickListener { showCopyConfigPicker() }
@@ -74,10 +77,13 @@ internal class LocalApiStatusCapsule(
         activityResumed = resumed
         monitorSheet.setHostResumed(resumed)
         if (resumed) {
+            if (currentInfo.shouldShowCapsule) {
+                applyLiveSummary(buildUiState(currentInfo), latestSnapshot)
+            }
             syncPolling()
         } else {
             stopPolling()
-            stopDotPulse()
+            stopWorkingAnimation()
         }
     }
 
@@ -87,7 +93,7 @@ internal class LocalApiStatusCapsule(
         if (!uiState.visible) {
             latestSnapshot = null
             stopPolling()
-            stopDotPulse()
+            stopWorkingAnimation()
             dismissDialogs()
             container.visibility = View.GONE
             stopping = false
@@ -102,21 +108,31 @@ internal class LocalApiStatusCapsule(
 
     fun dismissDialogs() {
         stopPolling()
-        stopDotPulse()
+        stopWorkingAnimation()
         monitorSheet.dismiss()
         activeDialog?.dismiss()
         activeDialog = null
     }
 
     private fun syncPolling() {
-        if (!activityResumed || !currentInfo.shouldShowCapsule || activity.isDestroyed || activity.isFinishing) {
+        if (!activityResumed ||
+            !currentInfo.shouldShowCapsule ||
+            monitorSheet.isShowing ||
+            activity.isDestroyed ||
+            activity.isFinishing
+        ) {
             stopPolling()
             return
         }
         if (pollJob?.isActive == true) return
         pollJob = activity.lifecycleScope.launch {
             while (isActive) {
-                if (!activityResumed || !currentInfo.shouldShowCapsule || activity.isDestroyed || activity.isFinishing) {
+                if (!activityResumed ||
+                    !currentInfo.shouldShowCapsule ||
+                    monitorSheet.isShowing ||
+                    activity.isDestroyed ||
+                    activity.isFinishing
+                ) {
                     break
                 }
                 val engine = engineProvider()
@@ -170,26 +186,21 @@ internal class LocalApiStatusCapsule(
             ColorStateList.valueOf(ContextCompat.getColor(activity, dotColorRes)),
         )
         if (dotState == LocalApiTelemetry.CapsuleDotState.SERVING && activityResumed) {
-            startDotPulse()
+            dotView.visibility = View.GONE
+            workingProgress.visibility = View.VISIBLE
+            ViewCompat.setBackgroundTintList(
+                container,
+                ColorStateList.valueOf(ContextCompat.getColor(activity, R.color.primary_container)),
+            )
         } else {
-            stopDotPulse()
+            stopWorkingAnimation()
         }
     }
 
-    private fun startDotPulse() {
-        if (dotPulseAnimator?.isRunning == true) return
-        dotPulseAnimator = ObjectAnimator.ofFloat(dotView, View.ALPHA, 1f, 0.35f).apply {
-            duration = 650L
-            repeatMode = ValueAnimator.REVERSE
-            repeatCount = ValueAnimator.INFINITE
-            start()
-        }
-    }
-
-    private fun stopDotPulse() {
-        dotPulseAnimator?.cancel()
-        dotPulseAnimator = null
-        dotView.alpha = 1f
+    private fun stopWorkingAnimation() {
+        workingProgress.visibility = View.GONE
+        dotView.visibility = View.VISIBLE
+        ViewCompat.setBackgroundTintList(container, null)
     }
 
     private fun showCopyConfigPicker() {

@@ -40,7 +40,7 @@
     <string name="local_api_monitor_state_idle">Idle</string>
     <string name="local_api_monitor_state_serving">Serving (%1$d)</string>
     <string name="local_api_monitor_requests_summary">%1$d reqs · %2$d err</string>
-    <string name="local_api_monitor_speed_summary">P %1$s / D %2$s tok/s</string>
+    <string name="local_api_monitor_speed_summary">P %1$s / D %2$s t/s</string>
     <string name="local_api_monitor_slots_summary">%1$d/%2$d slots</string>
     <string name="local_api_monitor_recent_title">Recent External Requests</string>
     <string name="local_api_monitor_empty">Waiting for external requests…</string>

@@ -1,6 +1,7 @@
 package com.mobiinfer.demo
 
 import android.content.res.ColorStateList
+import android.graphics.Typeface
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -32,11 +33,17 @@ internal class LocalApiMonitorSheet(
     private val onCopyConfig: () -> Unit,
     private val onStopServer: () -> Unit,
     private val onSnapshotUpdated: (LocalApiTelemetrySnapshot) -> Unit = {},
+    private val onDismissed: () -> Unit = {},
 ) {
     private var dialog: BottomSheetDialog? = null
     private var pollJob: Job? = null
     private var hostResumed: Boolean = true
 
+    val isShowing: Boolean
+        get() = dialog?.isShowing == true
+
+    private var pbWorking: View? = null
+    private var pbHeaderWorking: View? = null
     private var viewDot: View? = null
     private var tvEndpoint: TextView? = null
     private var tvModel: TextView? = null
@@ -67,6 +74,8 @@ internal class LocalApiMonitorSheet(
         sheetDialog.findViewById<View>(com.google.android.material.R.id.design_bottom_sheet)
             ?.setBackgroundColor(android.graphics.Color.TRANSPARENT)
 
+        pbWorking = contentView.findViewById(R.id.pb_monitor_working)
+        pbHeaderWorking = contentView.findViewById(R.id.pb_monitor_header_working)
         viewDot = contentView.findViewById(R.id.view_monitor_dot)
         tvEndpoint = contentView.findViewById(R.id.tv_monitor_endpoint)
         tvModel = contentView.findViewById(R.id.tv_monitor_model)
@@ -99,6 +108,7 @@ internal class LocalApiMonitorSheet(
             if (dialog === sheetDialog) {
                 dialog = null
             }
+            onDismissed()
         }
 
         dialog = sheetDialog
@@ -113,6 +123,9 @@ internal class LocalApiMonitorSheet(
             startPolling()
         } else if (!resumed) {
             stopPolling()
+            pbWorking?.visibility = View.INVISIBLE
+            pbHeaderWorking?.visibility = View.GONE
+            viewDot?.visibility = View.VISIBLE
         }
     }
 
@@ -199,6 +212,7 @@ internal class LocalApiMonitorSheet(
         )
         val model = LlamaEngine.resolveLoadedOrSelectedModel(activity.applicationContext)
         val dotState = LocalApiTelemetry.resolveDotState(snapshot)
+        val isServing = snapshot.activeExternal > 0
 
         val dotColorRes = when (dotState) {
             LocalApiTelemetry.CapsuleDotState.SERVING -> R.color.monitor_dot_serving
@@ -211,14 +225,24 @@ internal class LocalApiMonitorSheet(
                 ColorStateList.valueOf(ContextCompat.getColor(activity, dotColorRes)),
             )
         }
+        val showWorkingAnim = isServing && hostResumed
+        pbWorking?.visibility = if (showWorkingAnim) View.VISIBLE else View.INVISIBLE
+        pbHeaderWorking?.visibility = if (showWorkingAnim) View.VISIBLE else View.GONE
+        viewDot?.visibility = if (showWorkingAnim) View.GONE else View.VISIBLE
 
         tvEndpoint?.text = compactEndpoint.ifBlank { "—" }
         tvModel?.text = model.displayName
 
-        tvStatus?.text = if (snapshot.activeExternal > 0) {
-            activity.getString(R.string.local_api_monitor_state_serving, snapshot.activeExternal)
-        } else {
-            activity.getString(R.string.local_api_monitor_state_idle)
+        tvStatus?.let { statusTv ->
+            if (isServing) {
+                statusTv.text = activity.getString(R.string.local_api_monitor_state_serving, snapshot.activeExternal)
+                statusTv.setTextColor(ContextCompat.getColor(activity, R.color.primary))
+                statusTv.setTypeface(statusTv.typeface, Typeface.BOLD)
+            } else {
+                statusTv.text = activity.getString(R.string.local_api_monitor_state_idle)
+                statusTv.setTextColor(ContextCompat.getColor(activity, R.color.settings_text_primary))
+                statusTv.setTypeface(null, Typeface.NORMAL)
+            }
         }
         tvUptime?.text = LocalApiTelemetry.formatUptime(snapshot.uptimeSec)
 
@@ -338,6 +362,8 @@ internal class LocalApiMonitorSheet(
     }
 
     private fun clearViewRefs() {
+        pbWorking = null
+        pbHeaderWorking = null
         viewDot = null
         tvEndpoint = null
         tvModel = null
