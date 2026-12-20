@@ -2798,8 +2798,10 @@ class LlamaEngine private constructor(
     private suspend fun consumePendingPressure() =
         pressureController.consumePendingPressure()
 
-    fun onForeground() =
+    fun onForeground() {
         pressureController.onForeground()
+        refreshLocalApiForegroundService(force = false)
+    }
 
     fun updateElasticCoResidency(coResident: Boolean) =
         pressureController.updateElasticCoResidency(coResident)
@@ -3375,27 +3377,74 @@ class LlamaEngine private constructor(
         }
     }
 
+    /**
+     * Re-asserts [LocalApiForegroundService] from the UI/main thread if the
+     * user-facing Local API is currently exposed (for example, after granting
+     * `POST_NOTIFICATIONS` on Android 13+ or returning to foreground after a
+     * background-restricted start). Never starts the service for silent
+     * internal loopback listeners.
+     */
+    fun refreshLocalApiForegroundService(force: Boolean = true) {
+        if (!force && LocalApiForegroundService.isForegroundActive) return
+        val info = _localApiRunningInfo.value
+        val model = resolveLoadedOrSelectedModel(context)
+        val modelId = loadedModelId ?: model.id
+        val transition = LocalApiForegroundPolicy.resolveTransition(
+            LocalApiForegroundPolicy.Snapshot(
+                userExposed = info.exposed,
+                port = info.port,
+                bindHost = info.bindHost,
+                endpoint = info.displayUrl,
+                modelId = modelId,
+                modelName = model.displayName,
+            )
+        )
+        if (transition is LocalApiForegroundPolicy.Transition.StartOrUpdate) {
+            LocalApiForegroundService.start(
+                context = context,
+                port = transition.port,
+                endpoint = transition.endpoint,
+                modelId = transition.modelId,
+                modelName = transition.modelName,
+                lanEnabled = transition.lanEnabled,
+            )
+        }
+    }
+
     private fun syncLocalApiService(
         port: Int,
         bindHost: String,
         endpointOverride: String? = null,
     ) {
-        if (port <= 0) {
-            LocalApiForegroundService.stop(context)
-            return
-        }
-        val lanEnabled = bindHost == ModelPrefsStore.LOCAL_API_BIND_LAN
         val endpoint = endpointOverride ?: computeDisplayUrl(port, bindHost)
         val model = resolveLoadedOrSelectedModel(context)
         val modelId = loadedModelId ?: model.id
-        LocalApiForegroundService.start(
-            context = context,
-            port = port,
-            endpoint = endpoint,
-            modelId = modelId,
-            modelName = model.displayName,
-            lanEnabled = lanEnabled,
-        )
+        when (
+            val transition = LocalApiForegroundPolicy.resolveTransition(
+                LocalApiForegroundPolicy.Snapshot(
+                    userExposed = localApiUserExposed,
+                    port = port,
+                    bindHost = bindHost,
+                    endpoint = endpoint,
+                    modelId = modelId,
+                    modelName = model.displayName,
+                )
+            )
+        ) {
+            is LocalApiForegroundPolicy.Transition.Stop -> {
+                LocalApiForegroundService.stop(context)
+            }
+            is LocalApiForegroundPolicy.Transition.StartOrUpdate -> {
+                LocalApiForegroundService.start(
+                    context = context,
+                    port = transition.port,
+                    endpoint = transition.endpoint,
+                    modelId = transition.modelId,
+                    modelName = transition.modelName,
+                    lanEnabled = transition.lanEnabled,
+                )
+            }
+        }
     }
 
     suspend fun localApiPort(): Int = withContext(llamaDispatcher) {
@@ -3447,6 +3496,7 @@ class LlamaEngine private constructor(
         activeLocalApiKey = ""
         _localApiPort.value = 0
         _localApiBindHost.value = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
+        _localApiRunningInfo.value = LocalApiRunningInfo()
         LocalApiForegroundService.stop(context)
 
         val keepSilentLoopback = nativeLoaded &&

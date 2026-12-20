@@ -1,11 +1,13 @@
 package com.mobiinfer.demo
 
+import android.Manifest
 import android.app.ActivityManager
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
@@ -19,6 +21,7 @@ import android.widget.EditText
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.Toolbar
@@ -113,6 +116,14 @@ class ModelManagerActivity : AppCompatActivity() {
         pendingDownloadModelId = null
         if (proceed) modelId?.let { startDownloadForModel(it) }
     }
+
+    private var localApiNotificationPrompted = false
+    private val localApiNotificationPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (granted && ::engine.isInitialized) {
+                engine.refreshLocalApiForegroundService(force = true)
+            }
+        }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -632,6 +643,9 @@ class ModelManagerActivity : AppCompatActivity() {
                 port = engine.startLocalApi(requestedPort, key, lanEnabled = lanEnabled)
                 bindHost = engine.localApiBindHostFlow.value
                 lanEndpoints = discoverLanEndpointsIfNeeded(port, bindHost)
+                if (port > 0 && !isDestroyed && !isFinishing) {
+                    maybeRequestLocalApiNotificationPermission()
+                }
                 message = when {
                     port > 0 -> null
                     port == LlamaEngine.LOCAL_API_ERR_INVALID_PORT -> getString(R.string.local_api_invalid_port)
@@ -654,6 +668,26 @@ class ModelManagerActivity : AppCompatActivity() {
                     }
                 }
             }
+        }
+    }
+
+    private fun maybeRequestLocalApiNotificationPermission() {
+        val granted = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
+                PackageManager.PERMISSION_GRANTED
+        if (!LocalApiForegroundPolicy.shouldRequestNotificationPermission(
+                sdkInt = Build.VERSION.SDK_INT,
+                alreadyGranted = granted,
+                alreadyPromptedThisSession = localApiNotificationPrompted,
+            )
+        ) {
+            return
+        }
+        localApiNotificationPrompted = true
+        try {
+            localApiNotificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } catch (e: Exception) {
+            Log.w(TAG, "Unable to request POST_NOTIFICATIONS for Local API: ${e.message}")
         }
     }
 
@@ -2634,6 +2668,7 @@ class ModelManagerActivity : AppCompatActivity() {
         // foregrounded in full-screen, or co-resident when in split/multi-window.
         val multiWindow = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInMultiWindowMode
         engine.updateElasticCoResidency(multiWindow)
+        engine.refreshLocalApiForegroundService(force = false)
         // Selection may have changed on the home page.
         modelAdapter.updateSelection(selectedModelForMode()?.id ?: "")
         updateMemoryBudgetVisibility()
