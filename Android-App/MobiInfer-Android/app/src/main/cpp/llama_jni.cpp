@@ -34,6 +34,7 @@
 #include "q4-diag.h"
 #include "moe_config.h"
 #include "moe_runtime.h"
+#include "local_api_telemetry.h"
 #include "moe_kvsnap.h"
 #include "moe_pressure_bridge.h"
 #include "src/llama-kv-snapshot-store.h"
@@ -1105,6 +1106,40 @@ extern "C"
 JNIEXPORT void JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_stopLocalApiNative(JNIEnv *, jobject) {
     if (g_moe_runtime) g_moe_runtime->stopLocalApi();
+}
+
+extern "C"
+JNIEXPORT jstring JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_getLocalApiTelemetryJsonNative(JNIEnv * env, jobject) {
+    // Read /proc/meminfo outside g_moe_runtime_mtx so the mutex is held only
+    // for the sub-5us atomic/ring-buffer snapshot copy.
+    const int64_t mem_avail_mb = mobiinfer::read_proc_mem_available_mb();
+    std::string json;
+    {
+        std::lock_guard<std::mutex> lock(g_moe_runtime_mtx);
+        if (g_moe_runtime) {
+            json = g_moe_runtime->localApiTelemetryJson(mem_avail_mb);
+        } else {
+            mobiinfer::LocalApiTelemetryContext empty_ctx;
+            empty_ctx.mem_available_mb = mem_avail_mb;
+            mobiinfer::LocalApiTelemetry empty_tel;
+            json = empty_tel.to_json(empty_ctx);
+        }
+    }
+    const std::vector<uint16_t> u16 = jni_utf8::utf8_to_utf16(json);
+    static const jchar kEmpty = 0;
+    return env->NewString(
+        u16.empty() ? &kEmpty : reinterpret_cast<const jchar *>(u16.data()),
+        static_cast<jsize>(u16.size()));
+}
+
+extern "C"
+JNIEXPORT void JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_resetLocalApiTelemetryNative(JNIEnv *, jobject) {
+    std::lock_guard<std::mutex> lock(g_moe_runtime_mtx);
+    if (g_moe_runtime) {
+        g_moe_runtime->resetLocalApiTelemetry();
+    }
 }
 
 extern "C"

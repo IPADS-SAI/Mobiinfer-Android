@@ -1,6 +1,7 @@
 #include "android_env_guard.h"
 #include "android_prop_bridge.h"
 #include "local_api_status.h"
+#include "local_api_telemetry.h"
 #include "moe_config.h"
 
 #include <cmath>
@@ -746,6 +747,11 @@ static void test_local_api_status_auth_and_mobi_progress() {
         snap.moe_slots_max = 64;
         snap.moe_window_width = 64;
         snap.pressure_tier = 1;
+        snap.total_external_requests = 12;
+        snap.total_external_errors = 1;
+        snap.last_status_code = 200;
+        snap.last_decode_tps = 64.9;
+        snap.uptime_sec = 320;
 
         const auto parsed = nlohmann::json::parse(mobiinfer::build_local_api_status_json(snap));
         CHECK(parsed.at("ready") == true, "status ready=true");
@@ -760,6 +766,11 @@ static void test_local_api_status_auth_and_mobi_progress() {
         CHECK(parsed.at("moe_slots").at("max") == 64, "status moe_slots.max");
         CHECK(parsed.at("moe_slots").at("width") == 64, "status moe_slots.width");
         CHECK(parsed.at("moe_slots").at("pressure_tier") == 1, "status moe_slots.pressure_tier");
+        CHECK(parsed.at("total_external_requests") == 12, "status total_external_requests");
+        CHECK(parsed.at("total_external_errors") == 1, "status total_external_errors");
+        CHECK(parsed.at("last_status_code") == 200, "status last_status_code");
+        CHECK(std::fabs(parsed.at("last_decode_tps").get<double>() - 64.9) < 1e-6, "status last_decode_tps");
+        CHECK(parsed.at("uptime_sec") == 320, "status uptime_sec");
 
         snap.app_request_active = true;
         const auto app_busy = nlohmann::json::parse(mobiinfer::build_local_api_status_json(snap));
@@ -954,6 +965,156 @@ static void test_pf_probation_default_gating() {
           "pf_probation on by default when ready=1, prefetch=16");
 }
 
+static void test_local_api_telemetry_ring_timings_and_reset() {
+    mobiinfer::LocalApiTelemetry tel;
+    tel.mark_started(1'000'000);
+
+    // 1. Fast-path timings extraction (skips normal chunks, extracts non-stream & SSE final chunk).
+    {
+        mobiinfer::LocalApiTimings t;
+        CHECK(!mobiinfer::extract_timings_from_json_payload(
+            R"(data: {"choices":[{"delta":{"content":"hello"}}]})" "\n\n", t),
+            "normal SSE token chunk bypasses timings parse");
+        CHECK(!t.present, "timings not set on token chunk");
+
+        CHECK(mobiinfer::extract_timings_from_json_payload(
+            R"({"id":"cmpl-1","timings":{"prompt_n":128,"predicted_n":64,"prompt_per_second":312.45,"predicted_per_second":64.92}})", t),
+            "non-stream JSON timings extracted");
+        CHECK(t.present && t.prompt_tokens == 128 && t.gen_tokens == 64, "non-stream token counts");
+        CHECK(std::fabs(t.prefill_tps - 312.45) < 1e-6 && std::fabs(t.decode_tps - 64.92) < 1e-6, "non-stream rates");
+
+        mobiinfer::LocalApiTimings sse_t;
+        const std::string sse_chunk =
+            "data: {\"choices\":[],\"timings\":{\"prompt_n\":512,\"predicted_n\":200,"
+            "\"prompt_per_second\":410.0,\"predicted_per_second\":72.34}}\n\n"
+            "data: [DONE]\n\n";
+        CHECK(mobiinfer::extract_timings_from_json_payload(sse_chunk, sse_t), "SSE final chunk timings extracted");
+        CHECK(sse_t.present && sse_t.prompt_tokens == 512 && sse_t.gen_tokens == 200, "SSE token counts");
+        CHECK(std::fabs(sse_t.decode_tps - 72.34) < 1e-6, "SSE decode_tps");
+    }
+
+    // 2. 401 tracking + ring buffer wrap-around beyond 16 entries (newest-first).
+    {
+        mobiinfer::LocalApiRequestRecord unauth;
+        unauth.timestamp_ms = 1'001'000;
+        unauth.method = "POST";
+        unauth.path = "/v1/chat/completions";
+        unauth.remote_addr = "192.0.2.50";
+        unauth.status_code = 401;
+        unauth.duration_ms = 1;
+        tel.record_request(unauth);
+
+        for (int i = 1; i <= 18; ++i) {
+            mobiinfer::LocalApiRequestRecord rec;
+            rec.timestamp_ms = 1'001'000 + i * 1000;
+            rec.method = (i == 18) ? "GET" : "POST";
+            rec.path = (i == 18) ? "/v1/models" : "/v1/chat/completions";
+            rec.remote_addr = "127.0.0.1";
+            rec.status_code = 200;
+            rec.duration_ms = 500 + i;
+            if (i != 18) {
+                rec.prompt_tokens = 100 + i;
+                rec.gen_tokens = 50 + i;
+                rec.prefill_tps = 300.0 + i;
+                rec.decode_tps = 60.0 + i * 0.5;
+            }
+            tel.record_request(rec);
+        }
+
+        mobiinfer::LocalApiTelemetryContext ctx;
+        ctx.ready = true;
+        ctx.moe_slots_cur = 160;
+        ctx.moe_slots_max = 160;
+        ctx.mem_available_mb = 4096;
+        ctx.model_id = "minicpm5-15b";
+        ctx.endpoint = "http://127.0.0.1:8080/v1";
+        ctx.lan_enabled = false;
+
+        const auto parsed = nlohmann::json::parse(tel.to_json(ctx, 1'045'000));
+        CHECK(parsed.at("total_requests") == 19, "total_requests counts all 19 external requests");
+        CHECK(parsed.at("total_errors") == 1, "total_errors counts 401 rejection");
+        CHECK(parsed.at("uptime_sec") == 45, "uptime_sec computed from started_epoch_ms");
+        CHECK(parsed.at("last_status_code") == 200, "last_status_code from latest request");
+        // Latest request #18 was GET /v1/models (0 tokens): last decode_tps must preserve #17 (68.5 tok/s).
+        CHECK(std::fabs(parsed.at("last_decode_tps").get<double>() - 68.5) < 1e-6,
+            "metadata poll preserves last inference decode_tps");
+        CHECK(parsed.at("moe_slots_cur") == 160 && parsed.at("moe_slots_max") == 160, "moe slots serialized");
+        CHECK(parsed.at("mem_available_mb") == 4096, "mem_available_mb serialized");
+        const auto & recent = parsed.at("recent");
+        CHECK(recent.size() == mobiinfer::LocalApiTelemetry::kMaxRecentRecords, "ring buffer capped at 16 entries");
+        CHECK(recent.at(0).at("path") == "/v1/models", "ring newest-first index 0 is #18");
+        CHECK(recent.at(1).at("path") == "/v1/chat/completions" && recent.at(1).at("gen_tokens") == 67,
+            "ring newest-first index 1 is #17");
+        CHECK(recent.at(15).at("duration_ms") == 503, "oldest retained entry is #3 after 19 total");
+    }
+
+    // 3. Reset clears counters & ring buffer while keeping active_external_requests & uptime intact.
+    {
+        tel.on_external_request_begin();
+        tel.reset();
+        const auto sum_during = tel.read_summary_atomics(1'050'000);
+        CHECK(sum_during.active_external == 1, "reset preserves live active_external");
+        CHECK(sum_during.total_requests == 0 && sum_during.total_errors == 0, "reset clears totals");
+        CHECK(sum_during.last_status_code == 0 && sum_during.uptime_sec == 50, "reset clears last status, keeps uptime");
+        CHECK(tel.recent_records_newest_first().empty(), "reset clears ring buffer");
+
+        tel.on_external_request_end();
+        tel.on_external_request_end(); // extra end clamps safely at 0
+        CHECK(tel.read_summary_atomics(1'050'000).active_external == 0, "active_external clamps at 0");
+    }
+
+    // 4. End-to-end external 401 auth rejection flow preserves last decode_tps
+    //    and records an error row in recent history (regression for wrong-key diagnostics).
+    {
+        mobiinfer::LocalApiTelemetry auth_tel;
+        auth_tel.mark_started(2'000'000);
+
+        mobiinfer::LocalApiRequestRecord ok_chat;
+        ok_chat.timestamp_ms = 2'001'000;
+        ok_chat.method = "POST";
+        ok_chat.path = "/v1/chat/completions";
+        ok_chat.remote_addr = "127.0.0.1";
+        ok_chat.status_code = 200;
+        ok_chat.duration_ms = 1200;
+        ok_chat.prompt_tokens = 128;
+        ok_chat.gen_tokens = 64;
+        ok_chat.prefill_tps = 210.5;
+        ok_chat.decode_tps = 55.2;
+        auth_tel.record_request(ok_chat);
+
+        const std::map<std::string, std::string> bad_headers = {
+            {"Authorization", "Bearer wrong-key"},
+            {"Host", "127.0.0.1:8080"},
+        };
+        const auto verdict = mobiinfer::classify_http_request_auth(
+            bad_headers, "127.0.0.1", "secret-key", "internal-tok", /*loopback_only=*/true);
+        CHECK(!verdict.authorized && !verdict.is_internal_app, "wrong API key rejected as external 401");
+        if (!verdict.authorized) {
+            mobiinfer::LocalApiRequestRecord unauth;
+            unauth.timestamp_ms = 2'002'000;
+            unauth.method = "POST";
+            unauth.path = "/v1/chat/completions";
+            unauth.remote_addr = "127.0.0.1";
+            unauth.status_code = 401;
+            unauth.duration_ms = 0;
+            auth_tel.record_request(unauth);
+        }
+
+        mobiinfer::LocalApiTelemetryContext ctx;
+        ctx.ready = true;
+        const auto parsed = nlohmann::json::parse(auth_tel.to_json(ctx, 2'005'000));
+        CHECK(parsed.at("total_requests") == 2, "401 rejection increments total_requests");
+        CHECK(parsed.at("total_errors") == 1, "401 rejection increments total_errors");
+        CHECK(parsed.at("last_status_code") == 401, "401 becomes last_status_code");
+        CHECK(std::fabs(parsed.at("last_decode_tps").get<double>() - 55.2) < 1e-6,
+            "401 rejection preserves prior decode_tps");
+        CHECK(parsed.at("recent").size() == 2, "recent contains both 401 and prior 200");
+        CHECK(parsed.at("recent").at(0).at("status") == 401 &&
+              parsed.at("recent").at(0).at("path") == "/v1/chat/completions",
+            "newest recent entry is the 401 rejection");
+    }
+}
+
 int main() {
     test_set_and_restore_absent_env();
     test_overwrite_and_restore_existing_env();
@@ -968,6 +1129,7 @@ int main() {
     test_unified_runtime_json_kv_paged_and_summary();
     test_single_point_android_env_helpers_and_isolation();
     test_local_api_status_auth_and_mobi_progress();
+    test_local_api_telemetry_ring_timings_and_reset();
     test_sampling_temperature_policy_and_runtime_override();
     test_pf_probation_default_gating();
 

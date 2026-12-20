@@ -167,29 +167,59 @@
                 android:background="@drawable/bg_document_chip"
                 android:gravity="center_vertical"
                 android:orientation="horizontal"
-                android:paddingStart="10dp"
-                android:paddingTop="4dp"
+                android:paddingStart="4dp"
+                android:paddingTop="2dp"
                 android:paddingEnd="6dp"
-                android:paddingBottom="4dp"
+                android:paddingBottom="2dp"
                 android:visibility="gone">
 
-                <View
-                    android:layout_width="8dp"
-                    android:layout_height="8dp"
-                    android:layout_marginEnd="8dp"
-                    android:background="@drawable/bg_status_dot"
-                    android:importantForAccessibility="no" />
-
-                <TextView
-                    android:id="@+id/tv_local_api_capsule_label"
+                <LinearLayout
+                    android:id="@+id/layout_local_api_capsule_trigger"
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:ellipsize="end"
-                    android:maxLines="1"
-                    android:textColor="?attr/colorOnSecondaryContainer"
-                    android:textSize="12sp"
-                    android:textStyle="bold" />
+                    android:background="?attr/selectableItemBackground"
+                    android:clickable="true"
+                    android:contentDescription="@string/local_api_monitor_title"
+                    android:focusable="true"
+                    android:gravity="center_vertical"
+                    android:minHeight="36dp"
+                    android:orientation="horizontal"
+                    android:paddingStart="6dp"
+                    android:paddingEnd="6dp">
+
+                    <View
+                        android:id="@+id/view_local_api_capsule_dot"
+                        android:layout_width="8dp"
+                        android:layout_height="8dp"
+                        android:layout_marginEnd="8dp"
+                        android:background="@drawable/bg_status_dot"
+                        android:importantForAccessibility="no" />
+
+                    <com.google.android.material.progressindicator.CircularProgressIndicator
+                        android:id="@+id/pb_local_api_capsule_working"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginEnd="7dp"
+                        android:indeterminate="true"
+                        android:visibility="gone"
+                        app:indicatorColor="@color/primary"
+                        app:indicatorInset="0dp"
+                        app:indicatorSize="14dp"
+                        app:trackThickness="2dp" />
+
+                    <TextView
+                        android:id="@+id/tv_local_api_capsule_label"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:ellipsize="end"
+                        android:fontFeatureSettings="tnum"
+                        android:maxLines="1"
+                        android:textColor="?attr/colorOnSecondaryContainer"
+                        android:textSize="12sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
 
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/btn_local_api_capsule_copy"
