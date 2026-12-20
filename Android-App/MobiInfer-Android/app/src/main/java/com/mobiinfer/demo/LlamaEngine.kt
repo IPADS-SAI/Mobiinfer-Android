@@ -2108,7 +2108,7 @@ class LlamaEngine private constructor(
                 val expertsPath = modelInfo.expertsDirectory?.let {
                     File(modelDirFor(context, modelInfo), it).absolutePath
                 }
-                if (modelInfo.mmprojFileName != null) {
+                if (modelInfo.mmprojFileName != null && !modelInfo.mmprojOptionalForInference) {
                     require(pathToMmproj != null && File(pathToMmproj).canRead()) {
                         "${modelInfo.displayName} vision weights are missing or unreadable"
                     }
@@ -2155,7 +2155,9 @@ class LlamaEngine private constructor(
                         loadMmproj(pathToMmproj, sliceCap)
                     }.let {
                         if (it != 0) {
-                            if (modelInfo.mmprojFileName != null) throw RuntimeException("Failed to load ${modelInfo.displayName} vision weights (code: $it)${nativeErrorSuffix()}")
+                            if (modelInfo.mmprojFileName != null && !modelInfo.mmprojOptionalForInference) {
+                                throw RuntimeException("Failed to load ${modelInfo.displayName} vision weights (code: $it)${nativeErrorSuffix()}")
+                            }
                             Log.w(TAG, "Failed to load mmproj (code: $it)${nativeErrorSuffix()}, continuing without vision support")
                         } else {
                             _mmprojLoaded = true
