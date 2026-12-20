@@ -5,22 +5,24 @@
     android:layout_height="wrap_content"
     android:orientation="vertical"
     android:paddingHorizontal="16dp"
-    android:paddingBottom="12dp">
+    android:paddingTop="4dp"
+    android:paddingBottom="14dp">
 
     <TextView
         android:id="@+id/local_api_model"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:textAppearance="?attr/textAppearanceBodyMedium"
-        android:textColor="?attr/colorOnSurfaceVariant" />
+        android:fontFamily="sans-serif-medium"
+        android:textColor="@color/settings_text_secondary"
+        android:textSize="12.5sp" />
 
     <TextView
         android:id="@+id/local_api_status"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="6dp"
+        android:layout_marginTop="4dp"
         android:accessibilityLiveRegion="polite"
-        android:textAppearance="?attr/textAppearanceBodyMedium"
+        android:textSize="12.5sp"
         android:visibility="gone" />
 
     <com.google.android.material.textfield.TextInputLayout
@@ -29,17 +31,25 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="12dp"
-        android:hint="@string/local_api_port_hint">
+        android:hint="@string/local_api_port_hint"
+        app:boxCornerRadiusBottomEnd="10dp"
+        app:boxCornerRadiusBottomStart="10dp"
+        app:boxCornerRadiusTopEnd="10dp"
+        app:boxCornerRadiusTopStart="10dp"
+        app:boxStrokeColor="@color/settings_card_stroke">
 
         <com.google.android.material.textfield.TextInputEditText
             android:id="@+id/local_api_port"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:fontFeatureSettings="tnum"
             android:importantForAutofill="no"
             android:inputType="number"
             android:maxLength="5"
             android:maxLines="1"
-            android:minHeight="48dp" />
+            android:minHeight="48dp"
+            android:textColor="@color/settings_text_primary"
+            android:textSize="14sp" />
 
     </com.google.android.material.textfield.TextInputLayout>
 
@@ -49,7 +59,12 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="8dp"
-        android:hint="@string/local_api_key_optional">
+        android:hint="@string/local_api_key_optional"
+        app:boxCornerRadiusBottomEnd="10dp"
+        app:boxCornerRadiusBottomStart="10dp"
+        app:boxCornerRadiusTopEnd="10dp"
+        app:boxCornerRadiusTopStart="10dp"
+        app:boxStrokeColor="@color/settings_card_stroke">
 
         <com.google.android.material.textfield.TextInputEditText
             android:id="@+id/local_api_key"
@@ -59,7 +74,9 @@
             android:inputType="textPassword"
             android:maxLines="1"
             android:minHeight="48dp"
-            android:saveEnabled="false" />
+            android:saveEnabled="false"
+            android:textColor="@color/settings_text_primary"
+            android:textSize="14sp" />
 
     </com.google.android.material.textfield.TextInputLayout>
 
@@ -70,8 +87,7 @@
         android:layout_marginTop="10dp"
         android:gravity="center_vertical"
         android:orientation="horizontal"
-        android:paddingTop="4dp"
-        android:paddingBottom="4dp"
+        android:paddingVertical="4dp"
         android:visibility="gone">
 
         <LinearLayout
@@ -85,9 +101,10 @@
                 android:id="@+id/local_api_thinking_title"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
+                android:fontFamily="sans-serif-medium"
                 android:text="@string/local_api_thinking_title"
-                android:textAppearance="?attr/textAppearanceBodyMedium"
-                android:textColor="?attr/colorOnSurface" />
+                android:textColor="@color/settings_text_primary"
+                android:textSize="13.5sp" />
 
             <TextView
                 android:id="@+id/local_api_thinking_subtitle"
@@ -95,8 +112,8 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="2dp"
                 android:text="@string/local_api_thinking_subtitle"
-                android:textAppearance="?attr/textAppearanceBodySmall"
-                android:textColor="?attr/colorOnSurfaceVariant" />
+                android:textColor="@color/settings_text_secondary"
+                android:textSize="12sp" />
 
         </LinearLayout>
 
@@ -112,11 +129,10 @@
         android:id="@+id/local_api_lan_row"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="10dp"
+        android:layout_marginTop="8dp"
         android:gravity="center_vertical"
         android:orientation="horizontal"
-        android:paddingTop="4dp"
-        android:paddingBottom="4dp">
+        android:paddingVertical="4dp">
 
         <LinearLayout
             android:layout_width="0dp"
@@ -129,9 +145,10 @@
                 android:id="@+id/local_api_lan_title"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
+                android:fontFamily="sans-serif-medium"
                 android:text="@string/local_api_lan_title"
-                android:textAppearance="?attr/textAppearanceBodyMedium"
-                android:textColor="?attr/colorOnSurface" />
+                android:textColor="@color/settings_text_primary"
+                android:textSize="13.5sp" />
 
             <TextView
                 android:id="@+id/local_api_lan_warning"
@@ -139,8 +156,8 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="2dp"
                 android:text="@string/local_api_lan_warning"
-                android:textAppearance="?attr/textAppearanceBodySmall"
-                android:textColor="@color/local_api_lan_warning" />
+                android:textColor="@color/local_api_lan_warning"
+                android:textSize="12sp" />
 
         </LinearLayout>
 
@@ -156,20 +173,20 @@
         android:id="@+id/local_api_address"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="8dp"
-        android:background="?attr/colorSurfaceVariant"
+        android:layout_marginTop="10dp"
+        android:background="@drawable/bg_settings_code_surface"
         android:fontFamily="monospace"
         android:paddingHorizontal="12dp"
         android:paddingVertical="10dp"
-        android:textAppearance="?attr/textAppearanceBodyMedium"
-        android:textColor="?attr/colorOnSurface"
+        android:textColor="@color/settings_text_primary"
         android:textIsSelectable="true"
+        android:textSize="12.5sp"
         android:visibility="gone" />
 
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="8dp"
+        android:layout_marginTop="10dp"
         android:gravity="start|center_vertical"
         android:orientation="horizontal">
 
@@ -177,20 +194,28 @@
             android:id="@+id/local_api_action"
             style="@style/Widget.Material3.Button.TonalButton"
             android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:minHeight="48dp"
+            android:layout_height="40dp"
+            android:fontFamily="sans-serif-medium"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:minHeight="40dp"
+            android:paddingHorizontal="16dp"
             android:text="@string/local_api_start"
+            android:textSize="13sp"
             app:cornerRadius="10dp" />
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/local_api_copy_address"
             style="@style/Widget.Material3.Button.TextButton"
             android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
+            android:layout_height="40dp"
             android:layout_marginStart="8dp"
-            android:minHeight="48dp"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:minHeight="40dp"
             android:text="@string/local_api_copy_address"
-            android:textColor="?attr/colorOnSurfaceVariant"
+            android:textColor="@color/settings_text_secondary"
+            android:textSize="12.5sp"
             android:visibility="gone" />
 
     </LinearLayout>
@@ -199,44 +224,58 @@
         android:id="@+id/local_api_copy_config"
         style="@style/Widget.Material3.Button.OutlinedButton"
         android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="6dp"
-        android:minHeight="48dp"
+        android:layout_height="40dp"
+        android:layout_marginTop="8dp"
+        android:insetTop="0dp"
+        android:insetBottom="0dp"
+        android:minHeight="40dp"
         android:text="@string/local_api_copy_config"
+        android:textSize="12.5sp"
         android:visibility="gone"
-        app:cornerRadius="10dp" />
+        app:cornerRadius="10dp"
+        app:strokeColor="@color/settings_card_stroke" />
 
     <com.google.android.material.button.MaterialButton
         android:id="@+id/local_api_connect_computer"
         style="@style/Widget.Material3.Button.TextButton"
         android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="8dp"
-        android:minHeight="48dp"
+        android:layout_height="40dp"
+        android:layout_marginTop="6dp"
+        android:insetTop="0dp"
+        android:insetBottom="0dp"
+        android:minHeight="40dp"
         android:paddingStart="0dp"
         android:text="@string/local_api_connect_computer"
-        android:textColor="?attr/colorOnSurfaceVariant"
+        android:textColor="@color/settings_text_secondary"
+        android:textSize="12.5sp"
         android:visibility="gone" />
 
     <TextView
         android:id="@+id/local_api_connect_details"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:textAppearance="?attr/textAppearanceBodySmall"
-        android:textColor="?attr/colorOnSurface"
+        android:layout_marginTop="4dp"
+        android:background="@drawable/bg_settings_code_surface"
+        android:paddingHorizontal="12dp"
+        android:paddingVertical="10dp"
+        android:textColor="@color/settings_text_primary"
         android:textIsSelectable="true"
+        android:textSize="12sp"
         android:visibility="gone" />
 
     <com.google.android.material.button.MaterialButton
         android:id="@+id/local_api_view_logs"
         style="@style/Widget.Material3.Button.TextButton"
         android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
+        android:layout_height="38dp"
         android:layout_marginTop="4dp"
-        android:minHeight="44dp"
+        android:insetTop="0dp"
+        android:insetBottom="0dp"
+        android:minHeight="38dp"
         android:paddingStart="0dp"
         android:paddingEnd="8dp"
         android:text="@string/runtime_logs_view"
-        android:textColor="?attr/colorPrimary" />
+        android:textColor="?attr/colorPrimary"
+        android:textSize="12.5sp" />
 
 </LinearLayout>
