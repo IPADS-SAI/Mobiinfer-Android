@@ -71,6 +71,9 @@ public:
     /// binds per-layer `.dec` identity tensors directly with zero CPU slot-map splits.
     bool full_resident_identity() const;
     bool layer_full_resident_identity(int layer) const;
+    /// True when elastic_compute_grow should borrow chunk_paging slabs before
+    /// growing the temporary wide-prefill compute buffer by `extra_bytes`.
+    bool should_lend_for_elastic_compute(size_t extra_bytes) const;
     /// Returns a device-resident [1, n_expert] I32 slot lookup table tensor when
     /// `layer` is eligible for zero-CPU-split DSP slot translation (all experts
     /// resident in the decode window for `n_rows`). Returns nullptr otherwise.

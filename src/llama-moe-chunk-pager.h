@@ -287,6 +287,83 @@ public:
     // 预算满**不会**单独导致 free：腾位置只在内存真的低于下限（规则 3）才做。
     static decision decide(const decide_input & in, const watermarks & wm);
 
+    // Startup preallocation & progressive-boot RAM safety reserve (KiB) for
+    // init_chunk_paging(), try_prealloc_one(), and progressive_boot_step().
+    // Leaves a cushion above shrink_low (shrink_low + 150 MiB, clamped to
+    // grow_high when both watermarks are explicit) instead of pinning startup
+    // prealloc all the way up at grow_high, while preserving the legacy
+    // 1200 MiB default when neither watermark env var is explicitly configured.
+    static int64_t resolve_prealloc_reserve_kib(
+            bool    grow_high_explicit,
+            int64_t grow_high_kb,
+            bool    shrink_low_explicit,
+            int64_t shrink_low_kb) {
+        constexpr int64_t kDefaultReserveKiB = 1200LL * 1024;
+        constexpr int64_t kPreallocBufferAboveShrinkKiB = 150LL * 1024;
+        if (shrink_low_explicit && shrink_low_kb > 0) {
+            const int64_t target = shrink_low_kb <= INT64_MAX - kPreallocBufferAboveShrinkKiB
+                    ? shrink_low_kb + kPreallocBufferAboveShrinkKiB
+                    : INT64_MAX;
+            if (grow_high_explicit && grow_high_kb > 0) {
+                return std::min<int64_t>(std::max<int64_t>(shrink_low_kb, grow_high_kb), target);
+            }
+            return target;
+        }
+        if (grow_high_explicit && grow_high_kb > 0) {
+            return grow_high_kb;
+        }
+        return kDefaultReserveKiB;
+    }
+
+    // Safety reserve (KiB) for elastic_compute chunk repayment in
+    // restore_window_slabs(). Allows reclaiming temporarily lent chunks after
+    // shrink_elastic_compute() frees the burst compute buffer back to the OS,
+    // as long as MemAvailable stays >= shrink_low + 128 MiB (clamped to
+    // grow_high if lower), without being blocked by the higher grow_high
+    // threshold. Returns 0 when neither watermark is explicitly configured.
+    static int64_t resolve_repay_reserve_kib(
+            bool    grow_high_explicit,
+            int64_t grow_high_kb,
+            bool    shrink_low_explicit,
+            int64_t shrink_low_kb) {
+        constexpr int64_t kRepayBufferAboveShrinkKiB = 128LL * 1024;
+        if (shrink_low_explicit && shrink_low_kb > 0) {
+            const int64_t target = shrink_low_kb <= INT64_MAX - kRepayBufferAboveShrinkKiB
+                    ? shrink_low_kb + kRepayBufferAboveShrinkKiB
+                    : INT64_MAX;
+            if (grow_high_explicit && grow_high_kb > 0) {
+                return std::min<int64_t>(std::max<int64_t>(shrink_low_kb, grow_high_kb), target);
+            }
+            return target;
+        }
+        if (grow_high_explicit && grow_high_kb > 0) {
+            return grow_high_kb;
+        }
+        return 0;
+    }
+
+    // Temporary pager budget cap for restore_window_slabs(target_bytes) when
+    // repaying chunks temporarily lent to elastic_compute. Prevents permanent
+    // chunk leaks if pager->budget() was tightened while the burst compute
+    // buffer was active, without exceeding full_budget.
+    static int32_t resolve_repay_budget(
+            int32_t prev_budget,
+            int32_t full_budget,
+            int32_t resident_chunks,
+            size_t  target_bytes,
+            size_t  chunk_bytes) {
+        if (prev_budget <= 0 || target_bytes == 0 || full_budget <= prev_budget) {
+            return prev_budget;
+        }
+        const size_t denom = std::max<size_t>(1, chunk_bytes);
+        const size_t need_chunks = (target_bytes / denom) + ((target_bytes % denom) ? 1u : 0u);
+        const int64_t capped_need = need_chunks > (size_t) INT32_MAX
+                ? (int64_t) INT32_MAX
+                : (int64_t) need_chunks;
+        const int64_t want = std::max<int64_t>(prev_budget, (int64_t) resident_chunks + capped_need);
+        return (int32_t) std::min<int64_t>(full_budget, want);
+    }
+
     // 构造即初始化：每层 base_chunks 个 chunk 直接标记为常驻（warm）。
     // 非法几何（width 不整除、base 越界、预算越界）抛 std::invalid_argument。
     explicit chunk_pager(const config & cfg);

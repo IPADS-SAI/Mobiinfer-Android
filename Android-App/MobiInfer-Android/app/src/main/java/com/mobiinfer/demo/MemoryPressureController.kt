@@ -678,17 +678,19 @@ internal class MemoryPressureController(
             }
         }
         logResult(result)
-        // On foreground resume / post-generate, multi-stage reverse restore
-        // (MoE chunks first, then Flash KV back to RAM) needs bounded follow-up
-        // steps separated by stepCooldownMs so standalone regrow completes
-        // fully while idle instead of stopping halfway.
+        // On foreground resume / post-generate / post-load, multi-stage reverse
+        // restore (MoE chunks first, then Flash KV back to RAM) AND multi-step
+        // standalone shrink (when MemAvailable sits below the native watermark
+        // after a heavy load or prefill) need bounded follow-up steps separated
+        // by stepCooldownMs so equilibrium is reached cleanly while idle.
         if (!coResident && result.size >= 7) {
             var zeroDeltaStreak = if (result[2] == 0L) 1 else 0
             val maxSteps = 8
             for (step in 1..maxSteps) {
                 val moeShrunk = result[5] > 0L && result[3] < result[5]
                 val hasOffloadedKv = result.size >= 10 && result[8] > 0L
-                if (!moeShrunk && !hasOffloadedKv) {
+                val activelyShrinking = result[2] > 0L
+                if (!moeShrunk && !hasOffloadedKv && !activelyShrinking) {
                     break
                 }
                 if (zeroDeltaStreak >= 2) {
@@ -718,8 +720,15 @@ internal class MemoryPressureController(
         logInfo("MoE pressure owner attached epoch=$pressureEpoch coResident=$elasticCoResident")
         logMoeStats("MoE window stats after load")
         startOrStopCoResidentWatcher()
-        if (elasticCoResident && isPressureMonitoringEnabled()) {
-            triggerElasticCheck(true, "post_load_co_resident")
+        if (isPressureMonitoringEnabled()) {
+            if (elasticCoResident) {
+                triggerElasticCheck(true, "post_load_co_resident")
+            } else if (isElasticResizeEnabled()) {
+                val availMb = readMemAvailableMb()
+                if (availMb in 0 until LlamaEngine.PRESSURE_POST_LOAD_CHECK_MB) {
+                    triggerElasticCheck(false, "post_load_standalone")
+                }
+            }
         }
     }
 

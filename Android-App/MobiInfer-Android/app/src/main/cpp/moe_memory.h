@@ -312,8 +312,46 @@ inline MoeChunkGeometry moe_select_chunk_geometry(
     const int min_cache = std::min(eff_expert, std::max(8, eff_used));
     const int eff_rows = std::clamp(verify_rows, 1, 8);
     const int need_base = std::min(eff_rows * eff_used, eff_expert) + std::max(0, prefetch);
-    static constexpr int kCandidates[] = {4, 3, 2, 6, 5};
-    for (int k : kCandidates) {
+    static constexpr int kFusedCandidates[] = {4, 3, 2};
+    for (int k : kFusedCandidates) {
+        const int cs = total_w / k;
+        if (cs < min_cache || cs > 64) {
+            continue;
+        }
+        const int adj_w = k * cs;
+        if (adj_w - prefetch < min_cache) {
+            continue;
+        }
+        const int base_c = (need_base + cs - 1) / cs;
+        if (base_c < k) {
+            best.k = k;
+            best.chunk_slots = cs;
+            best.base_chunks = base_c;
+            best.total_slots = adj_w;
+            return best;
+        }
+    }
+    // Full-resident window (total_w >= eff_expert, prefetch == 0): when all chunks are
+    // resident, full_resident_identity bypasses per-row window capacity completely; prefer
+    // K <= 4 fused SLAB_NX with base_chunks = k - 1 (leaving 1 shrinkable growth chunk, and
+    // letting resolve_live_union_rows clamp shrunk non-FRID fallback) over dropping to K > 4.
+    if (total_w >= eff_expert && prefetch <= 0) {
+        for (int k : kFusedCandidates) {
+            const int cs = total_w / k;
+            if (cs < min_cache || cs > 64 || k * cs != total_w) {
+                continue;
+            }
+            if ((k - 1) * cs >= min_cache) {
+                best.k = k;
+                best.chunk_slots = cs;
+                best.base_chunks = k - 1;
+                best.total_slots = total_w;
+                return best;
+            }
+        }
+    }
+    static constexpr int kFallbackCandidates[] = {6, 5};
+    for (int k : kFallbackCandidates) {
         const int cs = total_w / k;
         if (cs < min_cache || cs > 64) {
             continue;

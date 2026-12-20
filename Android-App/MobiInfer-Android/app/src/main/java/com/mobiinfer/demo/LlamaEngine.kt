@@ -191,6 +191,7 @@ class LlamaEngine private constructor(
         const val PRESSURE_STANDALONE_HIGH_MB = 480
         const val PRESSURE_NEED_MB = 400
         const val PRESSURE_STANDALONE_NEED_MB = 70
+        const val PRESSURE_POST_LOAD_CHECK_MB = 1600
         const val PRESSURE_COOLDOWN_MS = 500
         // Sentinel thresholds instructing nativePressureStep() to run Tier 1+2
         // background idle KV Flash offload ONLY (strictly zero MoE slot shrink).
@@ -353,8 +354,14 @@ class LlamaEngine private constructor(
         fun isResidualAdapterEnabled(context: Context): Boolean =
             ModelPrefsStore.isResidualAdapterEnabled(context)
 
+        fun isResidualAdapterEnabled(context: Context, modelId: String?): Boolean =
+            ModelPrefsStore.isResidualAdapterEnabled(context, modelId)
+
         fun setResidualAdapterEnabledPref(context: Context, enabled: Boolean) =
             ModelPrefsStore.setResidualAdapterEnabled(context, enabled)
+
+        fun setResidualAdapterEnabledPref(context: Context, modelId: String?, enabled: Boolean) =
+            ModelPrefsStore.setResidualAdapterEnabled(context, modelId, enabled)
 
         fun isResidualAdapterApplicable(model: ModelInfo?, backend: RuntimeBackend? = null): Boolean =
             ResidualAdapterManager.isApplicableModel(model, backend)
@@ -2073,7 +2080,12 @@ class LlamaEngine private constructor(
             check(_state.value is LlamaState.Initialized) {
                 "Cannot load model in ${_state.value.javaClass.simpleName}!"
             }
-            val modelInfo = getSelectedModel(context)
+            val modelInfo = MainActivityLifecycleGuard.resolveModelForPath(
+                pathToModel = pathToModel,
+                selectedModel = getSelectedModel(context),
+                candidates = ModelInfo.ALL_KNOWN_MODELS,
+                modelPathFor = { modelPath(context, it) },
+            )
             try {
                 Log.i(TAG, "Checking access to model file... \n$pathToModel")
                 File(pathToModel).let {
@@ -2154,7 +2166,7 @@ class LlamaEngine private constructor(
                             // n_ctx to V46_CONTEXT_SIZE on prepare() and (b) pick the right
                             // assistant-turn prefix.  Mirrors iOS opt-r1, which routes the
                             // same hint through the MBMtmd bridge / MTMDParams.
-                            val mv = inferMinicpmvVersion(getSelectedModel(context))
+                            val mv = inferMinicpmvVersion(modelInfo)
                             setMinicpmvVersionNative(mv)
                             Log.i(TAG, "mmproj loaded successfully! minicpmv_version=$mv")
                         }
@@ -2271,38 +2283,56 @@ class LlamaEngine private constructor(
         setSamplingTemperature(context, temp)
 
     /**
-     * Applies or disables the optional residual projection adapter for the loaded
-     * model live on [llamaDispatcher] with zero model reload. Never applies an
-     * adapter to an unsupported or non-Hexagon-NPU model.
+     * Applies or disables the optional residual projection adapter for [targetModelId]
+     * live on [llamaDispatcher] with zero model reload when the currently loaded model
+     * belongs to the same adapter family. When no model is loaded or a different model
+     * family is loaded, leaves the loaded runtime untouched and returns `true` so the
+     * caller can persist [targetModelId]'s per-family preference for its next load.
      */
-    suspend fun applyResidualAdapterLive(enabled: Boolean, verifiedPath: String?): Boolean =
+    suspend fun applyResidualAdapterLive(
+        targetModelId: String,
+        enabled: Boolean,
+        verifiedPath: String?,
+    ): Boolean =
         withContext(llamaDispatcher) {
+            val targetSpec = ResidualAdapterManager.adapterForModelId(targetModelId)
+                ?: return@withContext !enabled
+            if (enabled && verifiedPath.isNullOrEmpty()) {
+                return@withContext false
+            }
             if (!nativeLoaded || _nativeCallTimedOut) {
                 return@withContext true
             }
             val currentId = loadedModelId
-            if (currentId != null) {
-                if (!ResidualAdapterManager.isApplicableLoadedModel(
-                        currentId, getLoadedBackend(), loadedModelIsMoe
-                    )
-                ) {
-                    return@withContext true
-                }
-                val defaultScale = ResidualAdapterManager.adapterForModelId(currentId)?.defaultScale
-                    ?: ResidualAdapterManager.DEFAULT_SCALE
+            if (ResidualAdapterManager.shouldApplyLiveToLoadedModel(
+                    targetModelId = targetModelId,
+                    loadedModelId = currentId,
+                    loadedBackend = getLoadedBackend(),
+                    loadedIsMoe = loadedModelIsMoe,
+                )
+            ) {
                 if (enabled) {
-                    val path = verifiedPath?.takeIf { it.isNotEmpty() } ?: return@withContext false
-                    val rc = setResidualProjectionNative(path, defaultScale)
-                    Log.i(TAG, "residual_adapter live enable (model=$currentId, scale=$defaultScale, rc=$rc)")
+                    val path = verifiedPath!!
+                    val rc = setResidualProjectionNative(path, targetSpec.defaultScale)
+                    Log.i(
+                        TAG,
+                        "residual_adapter live enable (target=$targetModelId, loaded=$currentId, family=${targetSpec.key}, scale=${targetSpec.defaultScale}, rc=$rc)"
+                    )
                     return@withContext rc == 0
                 } else {
                     val rc = setResidualProjectionNative("", ResidualAdapterManager.DISABLED_SCALE)
-                    Log.i(TAG, "residual_adapter live disable (model=$currentId, rc=$rc)")
+                    Log.i(
+                        TAG,
+                        "residual_adapter live disable (target=$targetModelId, loaded=$currentId, family=${targetSpec.key}, rc=$rc)"
+                    )
                     return@withContext rc == 0
                 }
             }
-            if (!enabled) {
-                setResidualProjectionNative("", ResidualAdapterManager.DISABLED_SCALE)
+            if (currentId != null) {
+                Log.i(
+                    TAG,
+                    "residual_adapter deferred (target=$targetModelId, family=${targetSpec.key}, loaded=$currentId, enabled=$enabled)"
+                )
             }
             true
         }
@@ -2312,7 +2342,7 @@ class LlamaEngine private constructor(
         val spec = ResidualAdapterManager.adapterForModelId(modelInfo.id)
         val applicable = spec != null &&
             ResidualAdapterManager.isApplicableModel(modelInfo, getActiveBackend())
-        if (!applicable || !isResidualAdapterEnabled(context)) {
+        if (!applicable || !isResidualAdapterEnabled(context, modelInfo.id)) {
             setResidualProjectionNative("", ResidualAdapterManager.DISABLED_SCALE)
             return
         }
@@ -3484,11 +3514,11 @@ class LlamaEngine private constructor(
             appliedSystemPrompt = null
             _mmprojLoaded = false
             resetServerFirstStateLocked()
+            loadedModelId = null
             _state.value = LlamaState.UnloadingModel
             stopLocalApiNative()
             resetLocalApiState(stopService = true)
             unload()
-            loadedModelId = null
             loadedBackend = null
             loadedBackendDescription = ""
             _state.value = LlamaState.Initialized
@@ -3536,11 +3566,11 @@ class LlamaEngine private constructor(
                     appliedSystemPrompt = null
                     _mmprojLoaded = false
                     resetServerFirstStateLocked()
+                    loadedModelId = null
                     _state.value = LlamaState.UnloadingModel
                     stopLocalApiNative()
                     resetLocalApiState(stopService = true)
                     unload()
-                    loadedModelId = null
                     loadedBackend = null
                     loadedBackendDescription = ""
                     _state.value = LlamaState.Initialized

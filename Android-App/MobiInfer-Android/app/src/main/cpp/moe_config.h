@@ -131,9 +131,10 @@ inline void reset_vision_layer_windows(bool custom) {
 //     full window (27.63 vs 26.68 t/s) and W=48 shrunk window (+21.8% vs old DFlash).
 //   - Sage-A1.5 DSpark (sage-a1.5-les-hexagon.gguf): n_max=5, p_min=0.0.
 //   - MiniCPM5-15B-A2.5B DSpark (minicpm5-les-hexagon.gguf): n_max=5, p_min=0.30 with adaptive
-//     speculative decoding enabled (n_base=5, n_max_cap=6, p_min_ext=0.45 on >= 10 GB full-resident
-//     budgets; n_base=4, n_max_cap=4 on 8-9.9 GB budgets; n_base=3, n_max_cap=3 below 8 GB so
-//     top-16 chunk paging always keeps base_chunks < K with K=4 fused SLAB_NX).
+//     speculative decoding enabled (n_base=5, n_max_cap=7, p_min_ext=0.45 on >= 10 GB full-resident
+//     budgets where FRID runs 8-row verify at 1-split with K=4x40 base=3; n_base=4, n_max_cap=4
+//     on 8-9.9 GB budgets; n_base=3, n_max_cap=3 below 8 GB so top-16 chunk paging always keeps
+//     base_chunks < K with K=4 fused SLAB_NX).
 //   - MiniCPM-V-4.7 (also arch=qwen35moe): stays on fallback_draft (3) and p_min=0.0.
 struct DraftDefaultsInput {
     bool is_dflash = false;
@@ -220,11 +221,13 @@ inline int default_adaptive_draft_n_base(const DraftDefaultsInput & in, int budg
 inline int default_adaptive_draft_n_max_cap(const DraftDefaultsInput & in, int budget_mb) {
     const int base = default_draft_n_max(in);
     if (in.is_dspark && in.minicpm5) {
-        // Top-16 MoE requires base_chunks = ceil((n_max_cap + 1) * 16 / chunk_slots) < K.
-        // >= 10 GB yields full-resident W=160 (K=4 x 40, base=3 < 4 at n_max_cap=6);
+        // Top-16 MoE requires base_chunks < K with K=4 fused SLAB_NX:
+        // >= 10 GB yields full-resident W=160 (K=4 x 40, base=3 < 4), where FRID executes
+        // 8-row verify (n_max_cap=7, matching DSpark's trained block_size=7) in 1-split bypass
+        // while keeping 1 shrinkable chunk and clamping shrunk non-FRID fallback to 7 rows;
         // 8-9.9 GB fits K=4 with base <= 3 at n_max_cap=4; < 8 GB stays at n_max_cap=3.
         if (budget_mb >= 10000) {
-            return 6;
+            return 7;
         }
         if (budget_mb >= 8000) {
             return 4;
@@ -288,6 +291,36 @@ inline int resolve_spec_ddtree_max_rows(int cfg_rows, int draft_n_max) {
 // splits layers across two buffer types and must fall back to standard dynamic window.
 inline bool supports_chunk_paging(bool arch_supports_elastic, int n_htp) {
     return arch_supports_elastic && n_htp <= 1;
+}
+
+struct ChunkWatermarks {
+    int32_t shrink_low_mb = 0;
+    int32_t grow_high_mb  = 0;
+};
+
+// RAM-tiered default chunk_paging memory-pressure watermarks (MiB of host MemAvailable).
+// Keeps MemAvailable safely above Android OEM lmkd & ZRAM swap-storm floors across all
+// context lengths (4K / 13K / 128K / 256K-1M), while giving 16 GB devices a tighter
+// 350 MiB hysteresis band (1200 / 1550 MiB) so larger quants (e.g. Q4_0 16K) keep a
+// wider resident decode window without sacrificing ZRAM protection.
+inline ChunkWatermarks resolve_default_chunk_watermarks(int64_t phys_ram_bytes, bool kv_streaming) {
+    constexpr int64_t kGiB = 1024LL * 1024LL * 1024LL;
+    ChunkWatermarks wm{};
+    if (phys_ram_bytes >= 14LL * kGiB) {
+        wm.shrink_low_mb = 1200;
+        wm.grow_high_mb  = 1550;
+    } else if (phys_ram_bytes >= 10LL * kGiB) {
+        wm.shrink_low_mb = 950;
+        wm.grow_high_mb  = 1450;
+    } else {
+        wm.shrink_low_mb = 600;
+        wm.grow_high_mb  = 1000;
+    }
+    if (kv_streaming) {
+        wm.shrink_low_mb = std::max<int32_t>(wm.shrink_low_mb, 1600);
+        wm.grow_high_mb  = std::max<int32_t>(wm.grow_high_mb,  2400);
+    }
+    return wm;
 }
 
 // Shared zero-evict Prefill/Decode expert pool (Design A+, LLAMA_MOE_SHARED_PF_DEC_POOL=1)

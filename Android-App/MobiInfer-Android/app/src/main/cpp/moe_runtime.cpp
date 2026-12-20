@@ -1644,9 +1644,9 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
 
     // Unified physical memory derivation across all models, quants, and RAM tiers.
     MoeMemoryPlan plan = moe_plan_memory(probe);
-    // For top-16 MiniCPM5 under elastic chunk paging, keep adaptive n_max_cap=6 (verify_rows=7,
-    // need_base=112 slots) gated on a full-resident K<=4 window and step down cleanly (6 -> 4 -> 3)
-    // so extreme long-context / tight budgets never lose K=4 SLAB_NX fusion.
+    // For top-16 MiniCPM5 under elastic chunk paging, keep adaptive n_max_cap=7 (8-row FRID
+    // verify on full-resident K=4x40, base=3) gated on a full-resident K<=4 window and step
+    // down cleanly (7 -> 4 -> 3) so extreme long-context / tight budgets never lose K=4 SLAB_NX fusion.
     if (resolved_adaptive && cfg_draft_n_max <= 0 &&
         spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK && is_minicpm5) {
         if (resolved_n_max > 4 &&
@@ -1970,17 +1970,6 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
                 env.unset("LLAMA_MOE_PF_PROBATION");
             }
         }
-        if (probe.kv_streaming) {
-            // Keep MemAvailable comfortably above OEM low-memory watchers (e.g. ColorOS
-            // LOWMEM_WATCHER_EVENT ~1.3 GiB) by shrinking elastic MoE chunks proactively
-            // as 256K-1M KV+indexer pages grow.
-            if (!mobiinfer::android_env_is_set("LLAMA_MOE_CHUNK_SHRINK_LOW_MB")) {
-                env.set_int("LLAMA_MOE_CHUNK_SHRINK_LOW_MB", 1600);
-            }
-            if (!mobiinfer::android_env_is_set("LLAMA_MOE_CHUNK_GROW_HIGH_MB")) {
-                env.set_int("LLAMA_MOE_CHUNK_GROW_HIGH_MB", 2400);
-            }
-        }
         if (!mobiinfer::android_env_is_set("LLAMA_MOE_CHUNK_EVICT_WEIGHTS")) {
             if (qwen4) {
                 env.set("LLAMA_MOE_CHUNK_EVICT_WEIGHTS", mobiinfer::kQwen4ChunkEvictWeights);
@@ -2051,7 +2040,37 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     }
     impl->chunk_paging_active = chunk_paging_on;
     impl->memory_probe.chunk_paging = chunk_paging_on;
-    if (!chunk_paging_on) {
+    if (chunk_paging_on) {
+        // Apply RAM-tiered default watermarks across all chunk_paging models (4K/13K/128K/1M)
+        // so init prealloc, progressive boot, and post-load/post-generate pressure recovery
+        // share one ZRAM-safe floor above OEM lmkd thresholds. Explicit user/prop overrides win
+        // while preserving strict shrink_low < grow_high hysteresis on partial overrides.
+        const auto wm = mobiinfer::resolve_default_chunk_watermarks(phys_bytes, probe.kv_streaming);
+        const bool has_low  = mobiinfer::android_env_is_set("LLAMA_MOE_CHUNK_SHRINK_LOW_MB");
+        const bool has_high = mobiinfer::android_env_is_set("LLAMA_MOE_CHUNK_GROW_HIGH_MB");
+        int32_t eff_low  = wm.shrink_low_mb;
+        int32_t eff_high = wm.grow_high_mb;
+        if (!has_low && !has_high) {
+            env.set_int("LLAMA_MOE_CHUNK_SHRINK_LOW_MB", eff_low);
+            env.set_int("LLAMA_MOE_CHUNK_GROW_HIGH_MB",  eff_high);
+        } else if (!has_low && has_high) {
+            eff_high = mobiinfer::android_env_get_int_bounded("LLAMA_MOE_CHUNK_GROW_HIGH_MB", wm.grow_high_mb, 1, 65536);
+            eff_low  = std::min<int32_t>(wm.shrink_low_mb, std::max<int32_t>(1, eff_high - 256));
+            if (eff_low < eff_high) {
+                env.set_int("LLAMA_MOE_CHUNK_SHRINK_LOW_MB", eff_low);
+            }
+        } else if (has_low && !has_high) {
+            eff_low  = mobiinfer::android_env_get_int_bounded("LLAMA_MOE_CHUNK_SHRINK_LOW_MB", wm.shrink_low_mb, 1, 65536);
+            eff_high = std::max<int32_t>(wm.grow_high_mb, std::min<int32_t>(65536, eff_low + 256));
+            env.set_int("LLAMA_MOE_CHUNK_GROW_HIGH_MB", eff_high);
+        } else {
+            eff_low  = mobiinfer::android_env_get_int_bounded("LLAMA_MOE_CHUNK_SHRINK_LOW_MB", wm.shrink_low_mb, 1, 65536);
+            eff_high = mobiinfer::android_env_get_int_bounded("LLAMA_MOE_CHUNK_GROW_HIGH_MB",  wm.grow_high_mb,  1, 65536);
+        }
+        LOGi("MoE runtime: chunk_paging watermarks: shrink_low=%dMB grow_high=%dMB (ram_gb=%.1f kv_streaming=%d)",
+             (int) eff_low, (int) eff_high, phys_bytes / (1024.0 * 1024.0 * 1024.0),
+             probe.kv_streaming ? 1 : 0);
+    } else {
         shared_pf_dec_pool_on = false;
     }
     impl->memory_probe.shared_pf_dec_pool = shared_pf_dec_pool_on;
