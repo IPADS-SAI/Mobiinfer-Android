@@ -1250,6 +1250,57 @@ static void test_minicpm5_15b_moe() {
     }
 }
 
+static void test_heavy_dense_mixed_quant_accounting() {
+    // Tensor filter excludes demand-paged PLE, externalized *_exps.weight, and unused nextn layers.
+    CHECK(moe_should_count_resident_dense_tensor("token_embd.weight", true, 40),
+          "token_embd counted as resident dense");
+    CHECK(moe_should_count_resident_dense_tensor("output.weight", true, 40),
+          "output.weight counted as resident dense");
+    CHECK(moe_should_count_resident_dense_tensor("blk.0.attn_q.weight", true, 40),
+          "blk.0 dense attn counted");
+    CHECK(moe_should_count_resident_dense_tensor("blk.39.ffn_gate_shexp.weight", true, 40),
+          "blk.39 shared expert counted");
+    CHECK(!moe_should_count_resident_dense_tensor("per_layer_token_embd.weight", true, 40),
+          "PLE mmap table excluded from resident dense");
+    CHECK(!moe_should_count_resident_dense_tensor("blk.12.ffn_gate_exps.weight", true, 40),
+          "virtualized external expert tensor excluded when external experts attached");
+    CHECK(moe_should_count_resident_dense_tensor("blk.12.ffn_gate_exps.weight", false, 40),
+          "expert tensor counted when no external experts attached");
+    CHECK(!moe_should_count_resident_dense_tensor("blk.40.attn_q.weight", true, 40),
+          "unused nextn layer blk.40 excluded when effective_layers=40");
+    CHECK(moe_should_count_resident_dense_tensor("blk.40.attn_q.weight", true, -1),
+          "blk.40 counted when effective_layers unspecified");
+
+    // Heavy-dense mixed-precision Qwen4 (e.g. Q8_0/BF16 dense = 3.24 GiB inside a 14.4 GB PLE GGUF):
+    // exact resident_dense_bytes prevents the >= 4 GB heuristic from under-estimating dense RAM
+    // by > 2 GiB and over-planning W=192 on 16 GB devices.
+    auto p_legacy = make_qwen4_q3k(12600, 16, /*elastic=*/true);
+    p_legacy.context_size = 16384;
+    p_legacy.kv_q8_0 = true;
+    p_legacy.kv_paged = true;
+    p_legacy.draft_swa = true;
+    p_legacy.shared_pf_dec_pool = true;
+    p_legacy.dense_bytes = 15499644480LL; // 14.44 GB GGUF on disk
+    p_legacy.total_expert_bytes = 12650000000LL;
+    p_legacy.layer0_bytes = 316250000LL;
+
+    auto p_probed = p_legacy;
+    p_probed.resident_dense_bytes = 3481600000LL; // 3,320.3 MiB actual Q8_0/BF16 resident dense
+
+    const auto plan_legacy = moe_plan_memory(p_legacy);
+    const auto plan_probed = moe_plan_memory(p_probed);
+    CHECK(plan_probed.fixed_bytes >= plan_legacy.fixed_bytes + 1800000000LL,
+          "probed heavy dense adds >= 1.8 GB to fixed_bytes (probed=%.2f GiB vs legacy=%.2f GiB)",
+          plan_probed.fixed_bytes / (double) (1024LL * 1024LL * 1024LL),
+          plan_legacy.fixed_bytes / (double) (1024LL * 1024LL * 1024LL));
+    CHECK(plan_probed.total_slots < plan_legacy.total_slots,
+          "probed heavy dense shrinks planned window W=%d < legacy W=%d",
+          plan_probed.total_slots, plan_legacy.total_slots);
+    CHECK(plan_probed.chunk.k == 4 && plan_probed.estimated_bytes <= 12600LL * kDecMB,
+          "probed heavy dense keeps valid K=%d W=%d est=%.2f GB <= 12.60 GB",
+          plan_probed.chunk.k, plan_probed.total_slots, plan_probed.estimated_bytes / 1e9);
+}
+
 int main() {
     test_16g_verified_profiles();
     test_12g_and_low_budgets();
@@ -1262,6 +1313,7 @@ int main() {
     test_qwen4_1m_streaming_kv();
     test_physical_layout_grouping();
     test_minicpm5_15b_moe();
+    test_heavy_dense_mixed_quant_accounting();
     std::printf("test-moe-memory-plan: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

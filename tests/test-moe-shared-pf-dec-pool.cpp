@@ -1486,6 +1486,75 @@ static void test_warm_from_prefill_zero_evict_preserves_decode_residents() {
     }
 }
 
+static void test_mixed_quant_shared_delta_group_and_safety_floor() {
+    // Safety floor honors both grow_floor_kb and shrink_low_kb (>= 512 MiB minimum).
+    CHECK(llama_moe::pf_delta_prealloc_safety_floor_kb(0, 0) == 512LL * 1024,
+          "default safety floor is 512 MiB when watermarks unset");
+    CHECK(llama_moe::pf_delta_prealloc_safety_floor_kb(0, 1200LL * 1024) == 1200LL * 1024,
+          "16 GB shrink_low=1200 MiB raises prealloc safety floor to 1200 MiB");
+    CHECK(llama_moe::pf_delta_prealloc_safety_floor_kb(1400LL * 1024, 1200LL * 1024) == 1400LL * 1024,
+          "explicit grow_floor > shrink_low wins");
+    CHECK(!llama_moe::pf_delta_prealloc_mem_allows(1250LL * 1024,
+              llama_moe::pf_delta_prealloc_safety_floor_kb(0, 1200LL * 1024), 80LL * 1024),
+          "speculative delta prealloc stops before crossing 1200 MiB shrink_low");
+
+    // Uniform 40-layer model keeps pool_gid >= 0 (Decode chunk_pool borrowing stays enabled).
+    {
+        int32_t pool_gid = 0;
+        size_t max_stride = 1040384;
+        const int types[3] = { 11, 11, 11 };
+        const size_t bytes[3] = { 346794, 346794, 346796 };
+        for (int il = 1; il < 40; ++il) {
+            llama_moe::pf_delta_group_merge_layer(
+                pool_gid, max_stride, 3, types, bytes,
+                0, 1040384, 3, types, bytes);
+        }
+        CHECK(pool_gid == 0 && max_stride == 1040384,
+              "uniform quant model preserves pool_gid=0 and exact stride");
+    }
+
+    // Mixed-quant model (e.g. Q2_0 / Q2_K / Q3_K / Q5_K on one HTP0 buft):
+    // merges into ONE shared untyped delta group sized by max_expert_stride,
+    // clearing pool_gid to -1 so typed Decode chunk_pool borrowing is disabled.
+    {
+        int32_t pool_gid = 0;
+        size_t max_stride = 933888; // Q2_K layer
+        const int t_q2k[3]   = { 10, 10, 10 };
+        const size_t b_q2k[3] = { 311296, 311296, 311296 };
+        const int t_q3k[3]   = { 11, 11, 11 };
+        const size_t b_q3k[3] = { 450560, 450560, 450560 };
+        const int t_q5k[3]   = { 13, 13, 13 };
+        const size_t b_q5k[3] = { 595968, 595968, 595968 };
+
+        llama_moe::pf_delta_group_merge_layer(
+            pool_gid, max_stride, 3, t_q2k, b_q2k,
+            1, 1351680, 3, t_q3k, b_q3k);
+        CHECK(pool_gid == -1 && max_stride == 1351680,
+              "mixed Q2_K+Q3_K clears pool_gid=-1 and promotes max_stride=%zu", max_stride);
+
+        llama_moe::pf_delta_group_merge_layer(
+            pool_gid, max_stride, 3, t_q2k, b_q2k,
+            2, 1787904, 3, t_q5k, b_q5k);
+        CHECK(pool_gid == -1 && max_stride == 1787904,
+              "adding Q5_K promotes max_stride=%zu while keeping pool_gid=-1", max_stride);
+
+        // Merging a smaller layer back in must keep pool_gid=-1 and preserve max_stride.
+        llama_moe::pf_delta_group_merge_layer(
+            pool_gid, max_stride, 3, t_q2k, b_q2k,
+            0, 933888, 3, t_q2k, b_q2k);
+        CHECK(pool_gid == -1 && max_stride == 1787904,
+              "subsequent smaller layer keeps pool_gid=-1 and max_stride=%zu", max_stride);
+
+        // Verify all slots of a smaller layer fit cleanly inside a chunk sized to max_stride.
+        constexpr int32_t kChunkSlots = 48;
+        const size_t chunk_bytes = (size_t) kChunkSlots * max_stride;
+        const size_t last_slot_end = (size_t) (kChunkSlots - 1) * 933888 + 933888;
+        CHECK(last_slot_end <= chunk_bytes,
+              "smaller mixed-quant layer packs within shared max_stride chunk (%zu <= %zu)",
+              last_slot_end, chunk_bytes);
+    }
+}
+
 int main() {
     test_zero_evict_router_and_multi_chunk_pp3072();
     test_slot_manager_acquire_free_no_evict();
@@ -1507,6 +1576,7 @@ int main() {
     test_dec_ram_hit_pfcap_starvation_after_decode();
     test_cold_dec_fill_freq_ranking_and_ufs_coalesce();
     test_warm_from_prefill_zero_evict_preserves_decode_residents();
+    test_mixed_quant_shared_delta_group_and_safety_floor();
     std::printf("test-moe-shared-pf-dec-pool: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

@@ -47,7 +47,8 @@ struct MoeMemoryProbe {
     int64_t total_expert_bytes = 0;      // Sum of active layer_NNN.bin bytes (0 = fallback)
     int64_t layer0_bytes = 0;            // Single expert layer file size (0 = derive/fallback)
     llama_moe::expert_layout layout;     // Optional per-(family, device, quant) physical bank grouping
-    int64_t dense_bytes = 0;             // Main GGUF bytes (if >= 4 GB, experts are embedded and skipped)
+    int64_t dense_bytes = 0;             // Main GGUF bytes (if >= 4 GB, experts/PLE are embedded and skipped)
+    int64_t resident_dense_bytes = 0;    // Exact resident non-PLE, non-external-expert GGUF tensor bytes (0 = use dense_bytes heuristic)
     int64_t draft_bytes = 0;             // Speculative draft GGUF bytes (0 if none)
     int64_t mmproj_bytes = 0;            // Vision projector GGUF bytes (0 if none)
     int draft_n_max = 0;                 // Speculative draft length (0 if no draft)
@@ -488,6 +489,41 @@ inline MoeChunkGeometry plan_moe_chunks(
 }
 } // namespace mobiinfer
 
+// Decide whether a GGUF tensor contributes to resident host/NPU dense weight memory
+// when an external MoE expert bundle is attached:
+//   - `per_layer_token_embd` is demand-paged via mmap on disk (not resident).
+//   - `*_exps.weight` tensors are virtualized to 1-2 stub slots when external experts exist.
+//   - Trailing `blk.<L>.*` layers with `L >= effective_layers` (e.g. MTP nextn layers)
+//     are ignored during model loading.
+inline bool moe_should_count_resident_dense_tensor(
+        const char * name, bool has_external_experts, int effective_layers = -1) {
+    if (!name || name[0] == '\0') {
+        return false;
+    }
+    if (std::strstr(name, "per_layer_token_embd") != nullptr) {
+        return false;
+    }
+    if (has_external_experts && std::strstr(name, "_exps.weight") != nullptr) {
+        return false;
+    }
+    if (effective_layers > 0 && std::strncmp(name, "blk.", 4) == 0) {
+        const char * p = name + 4;
+        if (*p >= '0' && *p <= '9') {
+            int layer = 0;
+            while (*p >= '0' && *p <= '9') {
+                if (layer < 100000) {
+                    layer = layer * 10 + (*p - '0');
+                }
+                ++p;
+            }
+            if (*p == '.' && layer >= effective_layers) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 inline int moe_prefetch_for_window(int total_w) {
     if (total_w >= 172) return 16;
     if (total_w >= 120) return 12;
@@ -566,12 +602,15 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
         return plan;
     }
 
-    // Resident dense target weights: LES-stripped GGUFs (< 4 GB) are mapped directly;
-    // unstripped GGUFs (>= 4 GB, e.g. qwen4-les-hexagon.gguf where experts live in the
-    // file on disk but are skipped when moe_experts is provided) scale with quant density.
-    const int64_t dense_bytes = (probe.dense_bytes > 0 && probe.dense_bytes < 4000000000LL)
-        ? probe.dense_bytes
-        : std::clamp<int64_t>((layer0_bytes * 43LL) / 10LL, 1300000000LL, 1850000000LL);
+    // Resident dense target weights: prefer exact GGUF-probed resident dense bytes
+    // (excluding demand-paged PLE, virtualized external experts, and unused nextn layers)
+    // so heavy-dense mixed-precision bundles (e.g. Q8_0/BF16 dense backbones inside a
+    // >= 4 GB PLE GGUF) do not under-estimate fixed RAM by >1.5 GiB.
+    const int64_t dense_bytes = probe.resident_dense_bytes > 0
+        ? probe.resident_dense_bytes
+        : ((probe.dense_bytes > 0 && probe.dense_bytes < 4000000000LL)
+            ? probe.dense_bytes
+            : std::clamp<int64_t>((layer0_bytes * 43LL) / 10LL, 1300000000LL, 1850000000LL));
 
     const bool is_16g_device = probe.phys_ram_bytes >= 14LL * kGiB;
     const bool streaming_kv = !probe.low_vmem && probe.kv_paged &&
