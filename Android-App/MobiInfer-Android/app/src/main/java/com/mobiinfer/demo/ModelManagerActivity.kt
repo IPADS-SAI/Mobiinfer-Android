@@ -35,6 +35,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import androidx.recyclerview.widget.SimpleItemAnimator
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.button.MaterialButtonToggleGroup
 import com.google.android.material.color.MaterialColors
@@ -42,6 +43,7 @@ import com.google.android.material.textfield.TextInputEditText
 import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.slider.Slider
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -1554,7 +1556,7 @@ class ModelManagerActivity : AppCompatActivity() {
         residualAdapterStates[familyKey] = busyUi
         modelAdapter.updateResidualAdapterFamilyState(familyKey, busyUi)
 
-        val job = lifecycleScope.launch {
+        val job = lifecycleScope.launch(start = CoroutineStart.LAZY) {
             val currentJob = coroutineContext[Job]
             try {
                 if (enable) {
@@ -1643,6 +1645,7 @@ class ModelManagerActivity : AppCompatActivity() {
             }
         }
         residualAdapterJobs[familyKey] = job
+        job.start()
     }
 
     private fun setupElasticResize() {
@@ -2006,6 +2009,7 @@ class ModelManagerActivity : AppCompatActivity() {
             override fun canScrollVertically(): Boolean = false
         }
         recyclerModels.adapter = modelAdapter
+        (recyclerModels.itemAnimator as? SimpleItemAnimator)?.supportsChangeAnimations = false
         recyclerModels.isNestedScrollingEnabled = false
         recyclerModels.overScrollMode = View.OVER_SCROLL_NEVER
         recyclerModels.setHasFixedSize(false)

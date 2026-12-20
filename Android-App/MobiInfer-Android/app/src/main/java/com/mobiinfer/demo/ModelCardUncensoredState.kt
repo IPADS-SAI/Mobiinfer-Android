@@ -5,6 +5,7 @@ package com.mobiinfer.demo
  */
 enum class UncensoredPillVisualState {
     HIDDEN,
+    DISABLED_NOT_DOWNLOADED,
     OFF,
     LOADING,
     ON,
@@ -29,9 +30,12 @@ object ModelCardUncensoredState {
     /**
      * Resolves the pill state for a model card's currently displayed [model] tier.
      *
-     * Visible ONLY on installed (`READY` or `UPDATE_AVAILABLE`), non-retired,
-     * non-image, non-TTS Hexagon NPU MoE models with a configured
-     * [ResidualAdapterManager.AdapterSpec].
+     * Visible on non-retired, non-image, non-TTS Hexagon NPU MoE models with a
+     * configured [ResidualAdapterManager.AdapterSpec]:
+     * - Interactive (`OFF` / `LOADING` / `ON`) when the active tier is installed
+     *   (`READY` or `UPDATE_AVAILABLE`).
+     * - Muted (`DISABLED_NOT_DOWNLOADED`) when the active tier is not yet
+     *   installed on disk so users can see the capability and get a hint toast.
      */
     fun resolveVisualState(
         model: ModelInfo?,
@@ -45,14 +49,14 @@ object ModelCardUncensoredState {
         if (backend?.isHexagonNpu != true) {
             return UncensoredPillVisualState.HIDDEN
         }
-        if (rowState != ModelRowState.READY && rowState != ModelRowState.UPDATE_AVAILABLE) {
-            return UncensoredPillVisualState.HIDDEN
-        }
         if (!ResidualAdapterManager.isApplicableModel(model, backend)) {
             return UncensoredPillVisualState.HIDDEN
         }
         val spec = ResidualAdapterManager.adapterForModelId(model.id)
             ?: return UncensoredPillVisualState.HIDDEN
+        if (rowState != ModelRowState.READY && rowState != ModelRowState.UPDATE_AVAILABLE) {
+            return UncensoredPillVisualState.DISABLED_NOT_DOWNLOADED
+        }
         val familyUi = familyStates[spec.key] ?: ResidualAdapterFamilyUi()
         return when {
             familyUi.busy -> UncensoredPillVisualState.LOADING
@@ -60,6 +64,17 @@ object ModelCardUncensoredState {
             else -> UncensoredPillVisualState.OFF
         }
     }
+
+    /**
+     * Returns true when Row 3 (`chip_group_tiers`) should be shown: either the
+     * family has multiple quantization tiers to pick from, or the inline
+     * `无限制` / `Uncensored` mini toggle switch is visible for this card
+     * (including single-tier supported NPU models such as MiniCPM-V-4.7).
+     */
+    fun shouldShowTierChipGroup(
+        isMultiTier: Boolean,
+        pillState: UncensoredPillVisualState,
+    ): Boolean = isMultiTier || pillState != UncensoredPillVisualState.HIDDEN
 
     /**
      * Merges freshly disk-verified per-family states from `refreshStates()` with
