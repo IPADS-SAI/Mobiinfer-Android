@@ -6,6 +6,8 @@ import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Intent
+import android.content.res.ColorStateList
+import android.graphics.Color
 import android.graphics.Typeface
 import android.os.Build
 import android.os.Bundle
@@ -20,6 +22,7 @@ import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.Toolbar
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.content.pm.PackageInfoCompat
 import androidx.core.view.ViewCompat
@@ -85,10 +88,8 @@ class ModelManagerActivity : AppCompatActivity() {
     private var localApiBusy = false
     private var updatingLocalApiLanSwitch = false
     private var updatingLocalApiThinkingSwitch = false
-    private var updatingResidualAdapterSwitch = false
-    private var residualAdapterJob: Job? = null
-    private var residualAdapterRefreshJob: Job? = null
-    private var lastDisplayedResidualAdapterFamily: String? = null
+    private val residualAdapterJobs = HashMap<String, Job>()
+    private val residualAdapterStates = HashMap<String, ResidualAdapterFamilyUi>()
     private var benchmarkJob: Job? = null
     private var benchmarkDialog: AlertDialog? = null
     private var logViewerDialog: AlertDialog? = null
@@ -116,6 +117,12 @@ class ModelManagerActivity : AppCompatActivity() {
         pendingDownloadModelId = savedInstanceState?.getString(KEY_PENDING_DOWNLOAD_MODEL_ID)
         setContentView(R.layout.activity_model_manager)
         WindowCompat.setDecorFitsSystemWindows(window, false)
+        @Suppress("DEPRECATION")
+        run {
+            val canvasColor = getColor(R.color.settings_canvas)
+            window.statusBarColor = canvasColor
+            window.navigationBarColor = canvasColor
+        }
         val rootContent = findViewById<View>(android.R.id.content)
         ViewCompat.setOnApplyWindowInsetsListener(rootContent) { view, insets ->
             val systemBars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
@@ -168,9 +175,9 @@ class ModelManagerActivity : AppCompatActivity() {
         setupDmaPacing()
         setupContextSize()
         setupSamplingTemperature()
-        setupResidualAdapter()
         setupKvSnapshots()
         setupImageParameters()
+        setupAdvancedAccordion()
         setupRuntimeLogs()
         setupDebugLogs()
 
@@ -178,8 +185,10 @@ class ModelManagerActivity : AppCompatActivity() {
         val npuSupported = probed && LlamaEngine.getActiveBackend().isHexagonNpu
         imageMode = npuSupported && readStoredMode()
         restoredStoredImageMode = probed
+        findViewById<View>(R.id.container_config_mode).visibility = if (npuSupported) View.VISIBLE else View.GONE
         toggle.visibility = if (npuSupported) View.VISIBLE else View.GONE
         toggle.check(if (imageMode) R.id.btn_mode_image else R.id.btn_mode_llm)
+        updateModeToggleStyles(imageMode)
         applyMode(persist = false)
         refreshImageToolSwitch()
         observeDownloads()
@@ -492,6 +501,14 @@ class ModelManagerActivity : AppCompatActivity() {
             }
             isEnabled = !localApiBusy
         }
+        findViewById<View>(R.id.settings_local_api_dot)?.let { dot ->
+            val dotColor = when {
+                running -> getColor(R.color.welcome_chipset_supported)
+                starting -> getColor(R.color.primary)
+                else -> getColor(R.color.settings_dot_inactive)
+            }
+            ViewCompat.setBackgroundTintList(dot, ColorStateList.valueOf(dotColor))
+        }
         findViewById<TextView>(R.id.settings_local_api_state).apply {
             setText(
                 when {
@@ -660,6 +677,7 @@ class ModelManagerActivity : AppCompatActivity() {
         val probed = LlamaEngine.isBackendProbed()
         val npuSupported = probed && LlamaEngine.getActiveBackend().isHexagonNpu
         val toggle = findViewById<MaterialButtonToggleGroup>(R.id.toggle_config_mode)
+        findViewById<View>(R.id.container_config_mode).visibility = if (npuSupported) View.VISIBLE else View.GONE
         toggle.visibility = if (npuSupported) View.VISIBLE else View.GONE
         if (probed && !restoredStoredImageMode) {
             restoredStoredImageMode = true
@@ -674,6 +692,7 @@ class ModelManagerActivity : AppCompatActivity() {
             toggle.check(R.id.btn_mode_llm)
             applyMode(persist = probed)
         }
+        updateModeToggleStyles(imageMode)
         refreshImageToolSwitch()
     }
 
@@ -1226,12 +1245,15 @@ class ModelManagerActivity : AppCompatActivity() {
 
     private fun setupDebugLogs() {
         val card = findViewById<View>(R.id.card_debug_logs)
+        val divider = findViewById<View>(R.id.div_debug_logs)
         if (!DebugLogBridge.isAvailable()) {
             card.visibility = View.GONE
+            divider.visibility = View.GONE
             return
         }
 
         card.visibility = View.VISIBLE
+        divider.visibility = View.VISIBLE
         val toggle = findViewById<MaterialSwitch>(R.id.switch_debug_logs)
         toggle.isChecked = DebugLogBridge.isEnabled(this)
         toggle.setOnCheckedChangeListener { _, enabled ->
@@ -1357,6 +1379,20 @@ class ModelManagerActivity : AppCompatActivity() {
         }
     }
 
+    private fun styleContextPresetButton(button: MaterialButton, active: Boolean) {
+        button.isSelected = active
+        button.alpha = 1f
+        if (active) {
+            button.backgroundTintList = ColorStateList.valueOf(getColor(R.color.primary))
+            button.setTextColor(getColor(R.color.on_primary))
+            button.setTypeface(null, Typeface.BOLD)
+        } else {
+            button.backgroundTintList = ColorStateList.valueOf(getColor(R.color.settings_pill_bg))
+            button.setTextColor(getColor(R.color.settings_text_secondary))
+            button.setTypeface(null, Typeface.NORMAL)
+        }
+    }
+
     private fun setupContextSize() {
         val slider = findViewById<Slider>(R.id.slider_context_size)
         val valueView = findViewById<TextView>(R.id.tv_context_size_value)
@@ -1366,9 +1402,7 @@ class ModelManagerActivity : AppCompatActivity() {
             valueView.text = getString(R.string.context_size_value, tokens)
             updateContextHintView(kvHintView, tokens)
             for ((preset, button) in presetButtons) {
-                val active = tokens == preset
-                button.isSelected = active
-                button.alpha = if (active) 1f else 0.72f
+                styleContextPresetButton(button, tokens == preset)
             }
         }
         val maxSize = LlamaEngine.getMaxContextSize(this)
@@ -1426,9 +1460,7 @@ class ModelManagerActivity : AppCompatActivity() {
                 hasStreamingPreset = true
             }
             button.visibility = if (supported) View.VISIBLE else View.GONE
-            val active = currentSize == preset
-            button.isSelected = active
-            button.alpha = if (active) 1f else 0.72f
+            styleContextPresetButton(button, currentSize == preset)
         }
         findViewById<View>(R.id.layout_context_presets_streaming).visibility =
             if (hasStreamingPreset) View.VISIBLE else View.GONE
@@ -1471,174 +1503,146 @@ class ModelManagerActivity : AppCompatActivity() {
         }
     }
 
-    private fun setResidualAdapterCheckedProgrammatically(checked: Boolean) {
-        val toggle = findViewById<MaterialSwitch>(R.id.switch_residual_adapter)
-        updatingResidualAdapterSwitch = true
-        toggle.isChecked = checked
-        updatingResidualAdapterSwitch = false
-    }
+    private fun updateModeToggleStyles(isImage: Boolean) {
+        val btnLlm = findViewById<MaterialButton>(R.id.btn_mode_llm)
+        val btnImage = findViewById<MaterialButton>(R.id.btn_mode_image)
+        val density = resources.displayMetrics.density
+        val activeBg = ColorStateList.valueOf(getColor(R.color.settings_card_surface))
+        val activeStroke = ColorStateList.valueOf(getColor(R.color.settings_card_stroke))
+        val activeText = getColor(R.color.primary)
+        val inactiveBg = ColorStateList.valueOf(Color.TRANSPARENT)
+        val inactiveText = getColor(R.color.settings_text_secondary)
 
-    /**
-     * Synchronizes the residual adapter switch to the effective state of [modelId]:
-     * unchecked immediately when the family pref is OFF (zero disk I/O), and verified
-     * off-main via SHA-256 when the family pref is ON so a missing or corrupted file
-     * never presents as a false-positive enabled switch.
-     */
-    private fun refreshResidualAdapterUi(modelId: String) {
-        residualAdapterRefreshJob?.cancel()
-        residualAdapterRefreshJob = null
-        val targetFamily = ResidualAdapterManager.adapterForModelId(modelId)?.key
-        val familyChanged = targetFamily != lastDisplayedResidualAdapterFamily
-        lastDisplayedResidualAdapterFamily = targetFamily
-
-        val prefEnabled = LlamaEngine.isResidualAdapterEnabled(this, modelId)
-        if (!prefEnabled || targetFamily == null) {
-            setResidualAdapterCheckedProgrammatically(false)
-            return
-        }
-        if (familyChanged) {
-            setResidualAdapterCheckedProgrammatically(false)
-        }
-        val filesDir = applicationContext.filesDir
-        residualAdapterRefreshJob = lifecycleScope.launch {
-            val checked = withContext(Dispatchers.IO) {
-                ResidualAdapterManager.isEffectiveUiSwitchChecked(
-                    filesDir = filesDir,
-                    modelId = modelId,
-                    prefEnabled = true,
-                )
-            }
-            if (!isDestroyed && !isFinishing &&
-                residualAdapterJob?.isActive != true &&
-                LlamaEngine.getSelectedModel(this@ModelManagerActivity).id == modelId
-            ) {
-                setResidualAdapterCheckedProgrammatically(checked)
-            }
-        }
-    }
-
-    private fun setupResidualAdapter() {
-        val toggle = findViewById<MaterialSwitch>(R.id.switch_residual_adapter)
-        val statusView = findViewById<TextView>(R.id.tv_residual_adapter_status)
-
-        statusView.visibility = View.GONE
-        refreshResidualAdapterUi(LlamaEngine.getSelectedModel(this).id)
-
-        toggle.setOnCheckedChangeListener { _, enabled ->
-            if (updatingResidualAdapterSwitch) return@setOnCheckedChangeListener
-            residualAdapterRefreshJob?.cancel()
-            residualAdapterRefreshJob = null
-            residualAdapterJob?.cancel()
-            toggle.isEnabled = false
-            val selectedModelId = LlamaEngine.getSelectedModel(this@ModelManagerActivity).id
-
-            if (enabled) {
-                statusView.visibility = View.VISIBLE
-                residualAdapterJob = lifecycleScope.launch {
-                    val currentJob = coroutineContext[Job]
-                    try {
-                        val file = ResidualAdapterManager.ensureDownloaded(applicationContext, selectedModelId)
-                        val applied = withContext(NonCancellable) {
-                            val ok = engine.applyResidualAdapterLive(
-                                targetModelId = selectedModelId,
-                                enabled = true,
-                                verifiedPath = file.absolutePath,
-                            )
-                            if (ok) {
-                                LlamaEngine.setResidualAdapterEnabledPref(
-                                    applicationContext,
-                                    selectedModelId,
-                                    true,
-                                )
-                            }
-                            ok
-                        }
-                        val stillSelected = !isDestroyed && !isFinishing &&
-                            LlamaEngine.getSelectedModel(this@ModelManagerActivity).id == selectedModelId
-                        if (applied) {
-                            if (stillSelected) {
-                                Toast.makeText(
-                                    this@ModelManagerActivity,
-                                    R.string.residual_adapter_enabled_toast,
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                            }
-                        } else {
-                            LlamaEngine.setResidualAdapterEnabledPref(
-                                applicationContext,
-                                selectedModelId,
-                                false,
-                            )
-                            if (stillSelected) {
-                                setResidualAdapterCheckedProgrammatically(false)
-                                Toast.makeText(
-                                    this@ModelManagerActivity,
-                                    R.string.residual_adapter_failed_toast,
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                            }
-                        }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (_: Exception) {
-                        LlamaEngine.setResidualAdapterEnabledPref(
-                            applicationContext,
-                            selectedModelId,
-                            false,
-                        )
-                        if (!isDestroyed && !isFinishing &&
-                            LlamaEngine.getSelectedModel(this@ModelManagerActivity).id == selectedModelId
-                        ) {
-                            setResidualAdapterCheckedProgrammatically(false)
-                            Toast.makeText(
-                                this@ModelManagerActivity,
-                                R.string.residual_adapter_failed_toast,
-                                Toast.LENGTH_SHORT
-                            ).show()
-                        }
-                    } finally {
-                        if (!isDestroyed && !isFinishing && residualAdapterJob === currentJob) {
-                            statusView.visibility = View.GONE
-                            toggle.isEnabled = true
-                        }
-                    }
-                }
+        fun style(btn: MaterialButton, active: Boolean) {
+            if (active) {
+                btn.backgroundTintList = activeBg
+                btn.strokeColor = activeStroke
+                btn.strokeWidth = (1f * density).toInt().coerceAtLeast(1)
+                btn.setTextColor(activeText)
+                btn.setTypeface(null, Typeface.BOLD)
             } else {
-                statusView.visibility = View.GONE
-                residualAdapterJob = lifecycleScope.launch {
-                    val currentJob = coroutineContext[Job]
-                    try {
-                        withContext(NonCancellable) {
-                            LlamaEngine.setResidualAdapterEnabledPref(
-                                applicationContext,
-                                selectedModelId,
-                                false,
-                            )
-                            engine.applyResidualAdapterLive(
-                                targetModelId = selectedModelId,
-                                enabled = false,
-                                verifiedPath = null,
-                            )
+                btn.backgroundTintList = inactiveBg
+                btn.strokeWidth = 0
+                btn.setTextColor(inactiveText)
+                btn.setTypeface(null, Typeface.NORMAL)
+            }
+        }
+        style(btnLlm, !isImage)
+        style(btnImage, isImage)
+    }
+
+    private fun setupAdvancedAccordion() {
+        val header = findViewById<View>(R.id.row_advanced_header)
+        val panel = findViewById<View>(R.id.panel_advanced_diagnostics)
+        val arrow = findViewById<View>(R.id.iv_advanced_arrow)
+        panel.visibility = View.GONE
+        arrow.rotation = 0f
+        header.setOnClickListener {
+            val expand = !panel.isVisible
+            panel.isVisible = expand
+            arrow.animate().rotation(if (expand) 180f else 0f).setDuration(180L).start()
+        }
+    }
+
+    private fun onToggleModelUncensored(model: ModelInfo, enable: Boolean) {
+        val spec = ResidualAdapterManager.adapterForModelId(model.id) ?: return
+        val familyKey = spec.key
+        if (residualAdapterJobs[familyKey]?.isActive == true) return
+
+        val previousEnabled = residualAdapterStates[familyKey]?.enabled ?: !enable
+        val busyUi = ResidualAdapterFamilyUi(enabled = previousEnabled, busy = true)
+        residualAdapterStates[familyKey] = busyUi
+        modelAdapter.updateResidualAdapterFamilyState(familyKey, busyUi)
+
+        val job = lifecycleScope.launch {
+            val currentJob = coroutineContext[Job]
+            try {
+                if (enable) {
+                    val file = ResidualAdapterManager.ensureDownloaded(applicationContext, model.id)
+                    val applied = withContext(NonCancellable) {
+                        val ok = engine.applyResidualAdapterLive(
+                            targetModelId = model.id,
+                            enabled = true,
+                            verifiedPath = file.absolutePath,
+                        )
+                        if (ok) {
+                            LlamaEngine.setResidualAdapterEnabledPref(applicationContext, model.id, true)
                         }
-                        if (!isDestroyed && !isFinishing &&
-                            LlamaEngine.getSelectedModel(this@ModelManagerActivity).id == selectedModelId
-                        ) {
+                        ok
+                    }
+                    if (applied) {
+                        val onUi = ResidualAdapterFamilyUi(enabled = true, busy = false)
+                        residualAdapterStates[familyKey] = onUi
+                        if (!isDestroyed && !isFinishing) {
+                            modelAdapter.updateResidualAdapterFamilyState(familyKey, onUi)
                             Toast.makeText(
                                 this@ModelManagerActivity,
-                                R.string.residual_adapter_disabled_toast,
+                                R.string.model_uncensored_enabled_toast,
                                 Toast.LENGTH_SHORT
                             ).show()
                         }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } finally {
-                        if (!isDestroyed && !isFinishing && residualAdapterJob === currentJob) {
-                            toggle.isEnabled = true
+                    } else {
+                        LlamaEngine.setResidualAdapterEnabledPref(applicationContext, model.id, false)
+                        val offUi = ResidualAdapterFamilyUi(enabled = false, busy = false)
+                        residualAdapterStates[familyKey] = offUi
+                        if (!isDestroyed && !isFinishing) {
+                            modelAdapter.updateResidualAdapterFamilyState(familyKey, offUi)
+                            Toast.makeText(
+                                this@ModelManagerActivity,
+                                R.string.model_uncensored_failed_toast,
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
+                } else {
+                    withContext(NonCancellable) {
+                        LlamaEngine.setResidualAdapterEnabledPref(applicationContext, model.id, false)
+                        engine.applyResidualAdapterLive(
+                            targetModelId = model.id,
+                            enabled = false,
+                            verifiedPath = null,
+                        )
+                    }
+                    val offUi = ResidualAdapterFamilyUi(enabled = false, busy = false)
+                    residualAdapterStates[familyKey] = offUi
+                    if (!isDestroyed && !isFinishing) {
+                        modelAdapter.updateResidualAdapterFamilyState(familyKey, offUi)
+                        Toast.makeText(
+                            this@ModelManagerActivity,
+                            R.string.model_uncensored_disabled_toast,
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                LlamaEngine.setResidualAdapterEnabledPref(applicationContext, model.id, false)
+                val offUi = ResidualAdapterFamilyUi(enabled = false, busy = false)
+                residualAdapterStates[familyKey] = offUi
+                if (!isDestroyed && !isFinishing) {
+                    modelAdapter.updateResidualAdapterFamilyState(familyKey, offUi)
+                    Toast.makeText(
+                        this@ModelManagerActivity,
+                        R.string.model_uncensored_failed_toast,
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            } finally {
+                if (residualAdapterJobs[familyKey] === currentJob) {
+                    residualAdapterJobs.remove(familyKey)
+                    val cur = residualAdapterStates[familyKey]
+                    if (cur != null && cur.busy) {
+                        val settled = cur.copy(busy = false)
+                        residualAdapterStates[familyKey] = settled
+                        if (!isDestroyed && !isFinishing) {
+                            modelAdapter.updateResidualAdapterFamilyState(familyKey, settled)
                         }
                     }
                 }
             }
         }
+        residualAdapterJobs[familyKey] = job
     }
 
     private fun setupElasticResize() {
@@ -1786,23 +1790,29 @@ class ModelManagerActivity : AppCompatActivity() {
         val selectedModel = LlamaEngine.getSelectedModel(this)
         val isMoe = isHexagonNpu &&
             selectedModel.expertsDirectory != null
-        val showResidualAdapter = isHexagonNpu &&
-            ResidualAdapterManager.isApplicableModel(selectedModel, LlamaEngine.getActiveBackend())
-        findViewById<View>(R.id.card_residual_adapter).visibility =
-            if (showResidualAdapter) View.VISIBLE else View.GONE
-        findViewById<View>(R.id.card_elastic_resize).visibility =
-            if (isMoe) View.VISIBLE else View.GONE
-        findViewById<View>(R.id.card_memory_budget).visibility =
-            if (isMoe) View.VISIBLE else View.GONE
+        val elasticOn = LlamaEngine.isElasticResizeEnabled(this)
+
+        val elasticVisibility = if (isMoe) View.VISIBLE else View.GONE
+        findViewById<View>(R.id.card_elastic_resize).visibility = elasticVisibility
+        findViewById<View>(R.id.div_elastic_resize).visibility = elasticVisibility
+
+        // Collapse manual memory budget completely when Elastic Memory Resize is ON.
+        val budgetVisibility = if (isMoe && !elasticOn) View.VISIBLE else View.GONE
+        findViewById<View>(R.id.card_memory_budget).visibility = budgetVisibility
+        findViewById<View>(R.id.div_memory_budget).visibility = budgetVisibility
         refreshMemoryBudgetUi()
-        findViewById<View>(R.id.card_dma_pacing).visibility =
-            if (isHexagonNpu) View.VISIBLE else View.GONE
-        findViewById<View>(R.id.card_kv_snapshot).visibility =
-            if (isMoe || latestKvSnapshotStats.totalBytes > 0L || latestKvSnapshotStats.entryCount > 0) {
-                View.VISIBLE
-            } else {
-                View.GONE
-            }
+
+        val dmaVisibility = if (isHexagonNpu) View.VISIBLE else View.GONE
+        findViewById<View>(R.id.card_dma_pacing).visibility = dmaVisibility
+        findViewById<View>(R.id.div_dma_pacing).visibility = dmaVisibility
+
+        val kvVisibility = if (isMoe || latestKvSnapshotStats.totalBytes > 0L || latestKvSnapshotStats.entryCount > 0) {
+            View.VISIBLE
+        } else {
+            View.GONE
+        }
+        findViewById<View>(R.id.card_kv_snapshot).visibility = kvVisibility
+        findViewById<View>(R.id.div_kv_snapshot).visibility = kvVisibility
         refreshContextPresets()
     }
 
@@ -1832,11 +1842,6 @@ class ModelManagerActivity : AppCompatActivity() {
         }
         if (model.id != previous.id) {
             LlamaEngine.setSelectedModel(this, model.id)
-            residualAdapterJob?.cancel()
-            residualAdapterJob = null
-            findViewById<View>(R.id.tv_residual_adapter_status).visibility = View.GONE
-            findViewById<MaterialSwitch>(R.id.switch_residual_adapter).isEnabled = true
-            refreshResidualAdapterUi(model.id)
             lifecycleScope.launch {
                 engine.stopLocalApi()
                 refreshLocalApi()
@@ -1988,8 +1993,11 @@ class ModelManagerActivity : AppCompatActivity() {
             onDownload = { model -> requestDownload(model) },
             onPause = { ModelDownloadService.pause(this) },
             onResume = { model -> requestDownload(model) },
-            onDelete = { model -> confirmDelete(model) }
+            onDelete = { model -> confirmDelete(model) },
+            onToggleUncensored = ::onToggleModelUncensored,
         )
+        modelAdapter.setActiveBackend(if (LlamaEngine.isBackendProbed()) LlamaEngine.getActiveBackend() else null)
+        modelAdapter.setResidualAdapterStates(residualAdapterStates)
 
         // ExpandedRecyclerView measures every model card inside the outer ScrollView
         // (plain wrap_content RecyclerView clips at one viewport height). Disable
@@ -2006,7 +2014,6 @@ class ModelManagerActivity : AppCompatActivity() {
 
     /** Swap the list content when the language/image switch changes. */
     private fun rebuildModelList() {
-        val selected = LlamaEngine.getSelectedModel(this)
         modelAdapter = ModelAdapter(
             models = modelsForMode(),
             selectedModelId = selectedModelForMode()?.id ?: "",
@@ -2014,8 +2021,11 @@ class ModelManagerActivity : AppCompatActivity() {
             onDownload = { model -> requestDownload(model) },
             onPause = { ModelDownloadService.pause(this) },
             onResume = { model -> requestDownload(model) },
-            onDelete = { model -> confirmDelete(model) }
+            onDelete = { model -> confirmDelete(model) },
+            onToggleUncensored = ::onToggleModelUncensored,
         )
+        modelAdapter.setActiveBackend(if (LlamaEngine.isBackendProbed()) LlamaEngine.getActiveBackend() else null)
+        modelAdapter.setResidualAdapterStates(residualAdapterStates)
         recyclerModels.adapter = modelAdapter
         // The running id may belong to the other family.
         modelAdapter.setProgressTarget(ModelDownloadController.runningModelId())
@@ -2039,6 +2049,7 @@ class ModelManagerActivity : AppCompatActivity() {
             if (imageMode) View.GONE else View.VISIBLE
         findViewById<View>(R.id.group_image_settings).visibility =
             if (imageMode) View.VISIBLE else View.GONE
+        updateModeToggleStyles(imageMode)
         rebuildModelList()
         refreshImageParameters()
         if (!imageMode) {
@@ -2304,6 +2315,7 @@ class ModelManagerActivity : AppCompatActivity() {
             }
             coroutineContext.ensureActive()
             if (isDestroyed || isFinishing) return@launch
+            modelAdapter.setActiveBackend(if (probed) activeBackend else null)
             modelAdapter.updateModelsAndStates(
                 newModels = fast.models,
                 selectedId = fast.selectedId,
@@ -2311,9 +2323,11 @@ class ModelManagerActivity : AppCompatActivity() {
             )
 
             // Phase 2: async bundle-update digest check (backed by persistent
-            // SHA-256 fingerprint cache) + orphaned model directory scan.
+            // SHA-256 fingerprint cache), per-family residual adapter verification,
+            // and orphaned model directory scan.
             data class DeepRefreshResult(
                 val updateAvailableIds: Set<String>,
+                val verifiedResidualByFamily: Map<String, Boolean>,
                 val orphans: List<ModelStorage.OrphanedModelDir>,
             )
             val deep = withContext(Dispatchers.IO) {
@@ -2328,13 +2342,29 @@ class ModelManagerActivity : AppCompatActivity() {
                         updateIds.add(model.id)
                     }
                 }
+                val verifiedResidual = LinkedHashMap<String, Boolean>()
+                if (probed && activeBackend.isHexagonNpu && !currentImageMode) {
+                    val filesDir = applicationContext.filesDir
+                    val seenFamilies = HashSet<String>()
+                    for (model in fast.models) {
+                        coroutineContext.ensureActive()
+                        val spec = ResidualAdapterManager.adapterForModelId(model.id) ?: continue
+                        if (!seenFamilies.add(spec.key)) continue
+                        val prefEnabled = LlamaEngine.isResidualAdapterEnabled(applicationContext, model.id)
+                        verifiedResidual[spec.key] = ResidualAdapterManager.isEffectiveUiSwitchChecked(
+                            filesDir = filesDir,
+                            modelId = model.id,
+                            prefEnabled = prefEnabled,
+                        )
+                    }
+                }
                 coroutineContext.ensureActive()
                 val resolvedOrphans = if (probed) {
                     ModelStorage.findOrphanedModelDirs(applicationContext, activeBackend)
                 } else {
                     emptyList()
                 }
-                DeepRefreshResult(updateIds, resolvedOrphans)
+                DeepRefreshResult(updateIds, verifiedResidual, resolvedOrphans)
             }
             coroutineContext.ensureActive()
             if (isDestroyed || isFinishing) return@launch
@@ -2349,6 +2379,17 @@ class ModelManagerActivity : AppCompatActivity() {
                     )
                 }
             }
+            val activeBusy = residualAdapterJobs.entries
+                .filter { it.value.isActive }
+                .mapTo(HashSet()) { it.key }
+            val mergedResidual = ModelCardUncensoredState.mergeVerifiedStates(
+                verifiedByFamily = deep.verifiedResidualByFamily,
+                activeBusyFamilies = activeBusy,
+                previousStates = residualAdapterStates,
+            )
+            residualAdapterStates.clear()
+            residualAdapterStates.putAll(mergedResidual)
+            modelAdapter.setResidualAdapterStates(residualAdapterStates)
             renderOrphanedModelStorage(deep.orphans)
         }
     }
@@ -2592,11 +2633,6 @@ class ModelManagerActivity : AppCompatActivity() {
         // Selection may have changed on the home page.
         modelAdapter.updateSelection(selectedModelForMode()?.id ?: "")
         updateMemoryBudgetVisibility()
-        if (residualAdapterJob?.isActive != true) {
-            findViewById<View>(R.id.tv_residual_adapter_status).visibility = View.GONE
-            findViewById<MaterialSwitch>(R.id.switch_residual_adapter).isEnabled = true
-            refreshResidualAdapterUi(LlamaEngine.getSelectedModel(this).id)
-        }
         refreshKvSnapshotStats()
         if (findViewById<View>(R.id.settings_local_api_panel).isVisible || localApiPort > 0) {
             refreshLocalApi()
@@ -2615,10 +2651,10 @@ class ModelManagerActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        residualAdapterJob?.cancel()
-        residualAdapterJob = null
-        residualAdapterRefreshJob?.cancel()
-        residualAdapterRefreshJob = null
+        for (job in residualAdapterJobs.values) {
+            job.cancel()
+        }
+        residualAdapterJobs.clear()
         if (benchmarkJob?.isActive == true) {
             engine.cancelGeneration()
             benchmarkJob?.cancel()

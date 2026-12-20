@@ -8,6 +8,7 @@ import android.view.ViewGroup
 import android.widget.ImageView
 import android.widget.TextView
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
@@ -32,7 +33,8 @@ class ModelAdapter(
     private val onDownload: (ModelInfo) -> Unit,
     private val onPause: (ModelInfo) -> Unit,
     private val onResume: (ModelInfo) -> Unit,
-    private val onDelete: (ModelInfo) -> Unit
+    private val onDelete: (ModelInfo) -> Unit,
+    private val onToggleUncensored: (ModelInfo, Boolean) -> Unit = { _, _ -> },
 ) : RecyclerView.Adapter<ModelAdapter.ViewHolder>() {
 
     private var families: List<ModelFamilyGroup> = emptyList()
@@ -40,6 +42,8 @@ class ModelAdapter(
     private val userPinnedTierByFamily = HashMap<String, String>()
     private var currentSelectedId = selectedModelId
     private val states = mutableMapOf<String, ModelRowUi>()
+    private var activeBackend: RuntimeBackend? = null
+    private val residualAdapterStates = HashMap<String, ResidualAdapterFamilyUi>()
     private var progressHolder: ViewHolder? = null
     private var progressModelId: String? = null
 
@@ -57,6 +61,7 @@ class ModelAdapter(
         val tvRunning: TextView = itemView.findViewById(R.id.tv_running)
         val tvSize: TextView = itemView.findViewById(R.id.tv_model_size)
         val progress: LinearProgressIndicator = itemView.findViewById(R.id.progress_model)
+        val btnUncensored: MaterialButton = itemView.findViewById(R.id.btn_model_uncensored)
         val btnDownload: MaterialButton = itemView.findViewById(R.id.btn_model_download)
         val btnPause: MaterialButton = itemView.findViewById(R.id.btn_model_pause)
         val btnResume: MaterialButton = itemView.findViewById(R.id.btn_model_resume)
@@ -80,6 +85,7 @@ class ModelAdapter(
         )
         val ui = states[activeTier.id] ?: ModelRowUi()
         val ctx = holder.itemView.context
+        val density = ctx.resources.displayMetrics.density
 
         holder.boundModelId = activeTier.id
         holder.tvName.text = group.title
@@ -96,8 +102,17 @@ class ModelAdapter(
 
         val isSelected = activeTier.id == currentSelectedId
         holder.card.isSelected = isSelected
-        val background = if (isSelected) R.color.primary_container else R.color.surface
-        holder.card.setCardBackgroundColor(ContextCompat.getColor(ctx, background))
+        val bgColor = ContextCompat.getColor(
+            ctx,
+            if (isSelected) R.color.settings_card_selected_surface else R.color.settings_card_surface,
+        )
+        val strokeColor = ContextCompat.getColor(
+            ctx,
+            if (isSelected) R.color.primary else R.color.settings_card_stroke,
+        )
+        holder.card.setCardBackgroundColor(bgColor)
+        holder.card.strokeColor = strokeColor
+        holder.card.strokeWidth = ((if (isSelected) 1.5f else 1f) * density).toInt().coerceAtLeast(1)
         holder.ivSelected.setImageResource(
             if (isSelected) R.drawable.ic_radio_on else R.drawable.ic_radio_off
         )
@@ -182,6 +197,8 @@ class ModelAdapter(
             holder.tvState.text = ctx.getString(R.string.status_downloading)
         }
 
+        bindUncensoredPill(holder, group, activeTier, ui)
+
         holder.itemView.setOnClickListener {
             val clickedPos = holder.bindingAdapterPosition
             if (clickedPos == RecyclerView.NO_POSITION) return@setOnClickListener
@@ -213,6 +230,82 @@ class ModelAdapter(
         }
     }
 
+    private fun bindUncensoredPill(
+        holder: ViewHolder,
+        group: ModelFamilyGroup,
+        activeTier: ModelInfo,
+        ui: ModelRowUi,
+    ) {
+        val btn = holder.btnUncensored
+        val ctx = holder.itemView.context
+        val pillState = ModelCardUncensoredState.resolveVisualState(
+            model = activeTier,
+            backend = activeBackend,
+            rowState = ui.state,
+            familyStates = residualAdapterStates,
+        )
+        if (pillState == UncensoredPillVisualState.HIDDEN) {
+            btn.visibility = View.GONE
+            btn.setOnClickListener(null)
+            return
+        }
+
+        btn.visibility = View.VISIBLE
+        btn.contentDescription = "${group.title} ${ctx.getString(R.string.model_uncensored_label)}"
+        when (pillState) {
+            UncensoredPillVisualState.OFF -> {
+                btn.isEnabled = true
+                btn.alpha = 1f
+                btn.setText(R.string.model_uncensored_label)
+                btn.icon = null
+                btn.backgroundTintList = ColorStateList.valueOf(
+                    ContextCompat.getColor(ctx, R.color.settings_uncensored_off_bg)
+                )
+                btn.strokeColor = ColorStateList.valueOf(
+                    ContextCompat.getColor(ctx, R.color.settings_uncensored_off_stroke)
+                )
+                btn.setTextColor(ContextCompat.getColor(ctx, R.color.settings_uncensored_off_text))
+                btn.setTypeface(null, Typeface.NORMAL)
+                ViewCompat.setStateDescription(btn, ctx.getString(R.string.model_uncensored_state_off))
+                btn.setOnClickListener { onToggleUncensored(activeTier, true) }
+            }
+            UncensoredPillVisualState.LOADING -> {
+                btn.isEnabled = false
+                btn.alpha = 0.88f
+                btn.setText(R.string.model_uncensored_loading)
+                btn.icon = null
+                btn.backgroundTintList = ColorStateList.valueOf(
+                    ContextCompat.getColor(ctx, R.color.settings_uncensored_loading_bg)
+                )
+                btn.strokeColor = ColorStateList.valueOf(
+                    ContextCompat.getColor(ctx, R.color.settings_uncensored_off_stroke)
+                )
+                btn.setTextColor(ContextCompat.getColor(ctx, R.color.settings_text_secondary))
+                btn.setTypeface(null, Typeface.NORMAL)
+                ViewCompat.setStateDescription(btn, ctx.getString(R.string.model_uncensored_loading))
+                btn.setOnClickListener(null)
+            }
+            UncensoredPillVisualState.ON -> {
+                btn.isEnabled = true
+                btn.alpha = 1f
+                btn.setText(R.string.model_uncensored_label)
+                btn.setIconResource(R.drawable.ic_check)
+                btn.iconTint = ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.primary))
+                btn.backgroundTintList = ColorStateList.valueOf(
+                    ContextCompat.getColor(ctx, R.color.settings_uncensored_on_bg)
+                )
+                btn.strokeColor = ColorStateList.valueOf(
+                    ContextCompat.getColor(ctx, R.color.settings_uncensored_on_stroke)
+                )
+                btn.setTextColor(ContextCompat.getColor(ctx, R.color.settings_uncensored_on_text))
+                btn.setTypeface(null, Typeface.BOLD)
+                ViewCompat.setStateDescription(btn, ctx.getString(R.string.model_uncensored_state_on))
+                btn.setOnClickListener { onToggleUncensored(activeTier, false) }
+            }
+            UncensoredPillVisualState.HIDDEN -> Unit
+        }
+    }
+
     private fun bindTierChips(
         holder: ViewHolder,
         group: ModelFamilyGroup,
@@ -228,11 +321,12 @@ class ModelAdapter(
 
         val ctx = holder.itemView.context
         val density = ctx.resources.displayMetrics.density
-        val activeBg = ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.primary))
-        val activeText = ContextCompat.getColor(ctx, R.color.on_primary)
-        val inactiveBg = ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.surface_variant))
-        val inactiveText = ContextCompat.getColor(ctx, R.color.on_surface)
-        val inactiveStroke = ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.outline))
+        val activeBg = ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.primary_container))
+        val activeText = ContextCompat.getColor(ctx, R.color.on_primary_container)
+        val activeStroke = ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.primary))
+        val inactiveBg = ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.settings_pill_bg))
+        val inactiveText = ContextCompat.getColor(ctx, R.color.settings_text_secondary)
+        val inactiveStroke = ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.settings_chip_stroke))
 
         for (tier in group.tiers) {
             val tierState = states[tier.id]?.state ?: ModelRowState.NOT_DOWNLOADED
@@ -247,22 +341,23 @@ class ModelAdapter(
                 setEnsureMinTouchTargetSize(false)
                 chipMinHeight = 30f * density
                 shapeAppearanceModel = shapeAppearanceModel.toBuilder()
-                    .setAllCornerSizes(8f * density)
+                    .setAllCornerSizes(9f * density)
                     .build()
-                chipStartPadding = 8f * density
-                chipEndPadding = 8f * density
+                chipStartPadding = 9f * density
+                chipEndPadding = 9f * density
                 textStartPadding = 2f * density
                 textEndPadding = 2f * density
                 if (isActive) {
                     chipBackgroundColor = activeBg
                     setTextColor(activeText)
-                    chipStrokeWidth = 0f
+                    chipStrokeColor = activeStroke
+                    chipStrokeWidth = 1f * density
                     setTypeface(typeface, Typeface.BOLD)
                 } else {
                     chipBackgroundColor = inactiveBg
                     setTextColor(inactiveText)
                     chipStrokeColor = inactiveStroke
-                    chipStrokeWidth = 0.8f * density
+                    chipStrokeWidth = 0.75f * density
                     setTypeface(null, Typeface.NORMAL)
                 }
                 setOnClickListener {
@@ -295,6 +390,28 @@ class ModelAdapter(
     }
 
     override fun getItemCount(): Int = families.size
+
+    fun setActiveBackend(backend: RuntimeBackend?) {
+        if (activeBackend == backend) return
+        activeBackend = backend
+        notifyDataSetChanged()
+    }
+
+    fun setResidualAdapterStates(statesByFamily: Map<String, ResidualAdapterFamilyUi>) {
+        if (residualAdapterStates == statesByFamily) return
+        residualAdapterStates.clear()
+        residualAdapterStates.putAll(statesByFamily)
+        notifyDataSetChanged()
+    }
+
+    fun updateResidualAdapterFamilyState(familyKey: String, ui: ResidualAdapterFamilyUi) {
+        residualAdapterStates[familyKey] = ui
+        families.forEachIndexed { index, group ->
+            if (group.tiers.any { ResidualAdapterManager.adapterForModelId(it.id)?.key == familyKey }) {
+                notifyItemChanged(index)
+            }
+        }
+    }
 
     fun updateSelection(modelId: String) {
         val oldFamilyIdx = familyIndexOf(currentSelectedId)

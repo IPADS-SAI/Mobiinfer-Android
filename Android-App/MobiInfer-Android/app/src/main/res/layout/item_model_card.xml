@@ -1,24 +1,27 @@
 <?xml version="1.0" encoding="utf-8"?>
 <com.google.android.material.card.MaterialCardView xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
+    xmlns:tools="http://schemas.android.com/tools"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
-    android:layout_marginBottom="6dp"
+    android:layout_marginBottom="8dp"
     android:clickable="true"
     android:focusable="true"
     android:foreground="?attr/selectableItemBackground"
-    app:cardBackgroundColor="@color/surface"
-    app:cardCornerRadius="10dp"
+    app:cardBackgroundColor="@color/settings_card_surface"
+    app:cardCornerRadius="14dp"
     app:cardElevation="0dp"
-    app:strokeWidth="0dp">
+    app:strokeColor="@color/settings_card_stroke"
+    app:strokeWidth="1dp">
 
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="vertical"
-        android:paddingHorizontal="12dp"
-        android:paddingVertical="8dp">
+        android:paddingHorizontal="16dp"
+        android:paddingVertical="14dp">
 
+        <!-- Row 1: Radio + Model Title + NPU Badge | Running Badge + Size -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -27,9 +30,9 @@
 
             <ImageView
                 android:id="@+id/iv_selected"
-                android:layout_width="16dp"
-                android:layout_height="16dp"
-                android:layout_marginEnd="8dp"
+                android:layout_width="18dp"
+                android:layout_height="18dp"
+                android:layout_marginEnd="10dp"
                 android:contentDescription="@null"
                 android:src="@drawable/ic_radio_off" />
 
@@ -37,131 +40,179 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:orientation="vertical">
-
-                <LinearLayout
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:gravity="center_vertical"
-                    android:orientation="horizontal">
-
-                    <TextView
-                        android:id="@+id/tv_model_name"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:ellipsize="end"
-                        android:maxLines="1"
-                        android:textColor="?attr/colorOnSurface"
-                        android:textSize="14sp"
-                        android:textStyle="bold" />
-
-                    <TextView
-                        android:id="@+id/tv_backend_badge"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginStart="6dp"
-                        android:background="@drawable/bg_backend_badge"
-                        android:paddingHorizontal="5dp"
-                        android:paddingVertical="1dp"
-                        android:textColor="@color/on_secondary_container"
-                        android:textSize="10sp"
-                        android:textStyle="bold"
-                        android:visibility="gone" />
-                </LinearLayout>
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
 
                 <TextView
-                    android:id="@+id/tv_model_desc"
+                    android:id="@+id/tv_model_name"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="2dp"
+                    android:layout_weight="0"
                     android:ellipsize="end"
-                    android:maxLines="2"
-                    android:textColor="?android:attr/textColorSecondary"
-                    android:textSize="12sp" />
+                    android:fontFamily="sans-serif-medium"
+                    android:maxLines="1"
+                    android:textColor="@color/settings_text_primary"
+                    android:textSize="15sp"
+                    tools:text="Qwen4-35B-A3B" />
+
+                <TextView
+                    android:id="@+id/tv_backend_badge"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="6dp"
+                    android:background="@drawable/bg_backend_badge"
+                    android:fontFamily="sans-serif-medium"
+                    android:paddingHorizontal="6dp"
+                    android:paddingVertical="2dp"
+                    android:textColor="@color/settings_backend_badge_text"
+                    android:textSize="10sp"
+                    android:visibility="gone"
+                    tools:text="NPU"
+                    tools:visibility="visible" />
             </LinearLayout>
 
             <LinearLayout
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginStart="8dp"
-                android:gravity="end"
-                android:orientation="vertical">
+                android:gravity="end|center_vertical"
+                android:orientation="horizontal">
 
                 <TextView
                     android:id="@+id/tv_running"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_marginBottom="2dp"
+                    android:layout_marginEnd="6dp"
                     android:background="@drawable/bg_running_badge"
-                    android:paddingHorizontal="6dp"
+                    android:fontFamily="sans-serif-medium"
+                    android:paddingHorizontal="7dp"
                     android:paddingVertical="2dp"
                     android:text="@string/model_running"
-                    android:textColor="@color/primary"
-                    android:textSize="10sp"
-                    android:visibility="gone" />
+                    android:textColor="@color/settings_running_text"
+                    android:textSize="10.5sp"
+                    android:visibility="gone"
+                    tools:visibility="visible" />
 
                 <TextView
                     android:id="@+id/tv_model_size"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:textColor="?android:attr/textColorSecondary"
-                    android:textSize="11sp"
-                    android:visibility="gone" />
+                    android:fontFeatureSettings="tnum"
+                    android:textColor="@color/settings_text_secondary"
+                    android:textSize="11.5sp"
+                    android:visibility="gone"
+                    tools:text="14.2 GB"
+                    tools:visibility="visible" />
             </LinearLayout>
-
         </LinearLayout>
 
+        <!-- Row 2: Description (flush left for clean alignment) -->
+        <TextView
+            android:id="@+id/tv_model_desc"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="5dp"
+            android:ellipsize="end"
+            android:lineSpacingExtra="2dp"
+            android:maxLines="2"
+            android:textColor="@color/settings_text_secondary"
+            android:textSize="12.5sp"
+            tools:text="35B MoE旗舰模型，支持深度推理与多模态识图" />
+
+        <!-- Row 3: Quantization selector chips (flush left) -->
         <com.google.android.material.chip.ChipGroup
             android:id="@+id/chip_group_tiers"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginStart="24dp"
-            android:layout_marginTop="6dp"
+            android:layout_marginTop="9dp"
             android:visibility="gone"
             app:chipSpacingHorizontal="6dp"
-            app:chipSpacingVertical="4dp"
+            app:chipSpacingVertical="6dp"
             app:singleLine="false"
             app:singleSelection="false" />
 
+        <!-- Download progress bar (visible only while downloading / paused) -->
         <com.google.android.material.progressindicator.LinearProgressIndicator
             android:id="@+id/progress_model"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="2dp"
+            android:layout_marginTop="10dp"
             android:max="100"
             android:visibility="gone"
+            app:trackCornerRadius="2dp"
             app:trackThickness="3dp" />
 
+        <!-- Subtle footer hairline -->
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:layout_marginTop="10dp"
+            android:background="@color/settings_divider" />
+
+        <!-- Row 4: Footer bar (Left: Uncensored Pill + Status | Right: Actions) -->
         <LinearLayout
             android:layout_width="match_parent"
-            android:layout_height="32dp"
-            android:layout_marginTop="2dp"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
             android:baselineAligned="false"
             android:gravity="center_vertical"
+            android:minHeight="36dp"
             android:orientation="horizontal">
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btn_model_uncensored"
+                style="@style/Widget.Material3.Button.OutlinedButton"
+                android:layout_width="wrap_content"
+                android:layout_height="36dp"
+                android:layout_marginEnd="8dp"
+                android:fontFamily="sans-serif-medium"
+                android:insetTop="4dp"
+                android:insetBottom="4dp"
+                android:letterSpacing="0"
+                android:maxLines="1"
+                android:minHeight="36dp"
+                android:minWidth="0dp"
+                android:paddingStart="10dp"
+                android:paddingEnd="11dp"
+                android:text="@string/model_uncensored_label"
+                android:textColor="@color/settings_uncensored_off_text"
+                android:textSize="11.5sp"
+                android:visibility="gone"
+                app:backgroundTint="@color/settings_uncensored_off_bg"
+                app:cornerRadius="14dp"
+                app:iconGravity="textStart"
+                app:iconPadding="4dp"
+                app:iconSize="12dp"
+                app:strokeColor="@color/settings_uncensored_off_stroke"
+                app:strokeWidth="1dp"
+                tools:visibility="visible" />
 
             <TextView
                 android:id="@+id/tv_model_state"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
-                android:layout_marginEnd="8dp"
+                android:layout_marginEnd="6dp"
                 android:layout_weight="1"
                 android:ellipsize="end"
+                android:fontFeatureSettings="tnum"
                 android:maxLines="1"
-                android:textColor="?android:attr/textColorSecondary"
-                android:textSize="11sp"
-                android:visibility="gone" />
+                android:textColor="@color/settings_text_secondary"
+                android:textSize="11.5sp"
+                android:visibility="gone"
+                tools:text="已就绪"
+                tools:visibility="visible" />
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btn_model_delete"
                 style="@style/Widget.Material3.Button.TextButton"
                 android:layout_width="wrap_content"
-                android:layout_height="32dp"
+                android:layout_height="34dp"
                 android:insetTop="0dp"
                 android:insetBottom="0dp"
+                android:letterSpacing="0"
                 android:minHeight="0dp"
                 android:minWidth="0dp"
-                android:paddingHorizontal="10dp"
+                android:paddingHorizontal="8dp"
                 android:text="@string/model_delete"
                 android:textColor="?attr/colorError"
                 android:textSize="12sp"
@@ -171,12 +222,13 @@
                 android:id="@+id/btn_model_resume"
                 style="@style/Widget.Material3.Button.TextButton"
                 android:layout_width="wrap_content"
-                android:layout_height="32dp"
+                android:layout_height="34dp"
                 android:insetTop="0dp"
                 android:insetBottom="0dp"
+                android:letterSpacing="0"
                 android:minHeight="0dp"
                 android:minWidth="0dp"
-                android:paddingHorizontal="10dp"
+                android:paddingHorizontal="8dp"
                 android:text="@string/model_resume"
                 android:textSize="12sp"
                 android:visibility="gone" />
@@ -185,12 +237,13 @@
                 android:id="@+id/btn_model_pause"
                 style="@style/Widget.Material3.Button.TextButton"
                 android:layout_width="wrap_content"
-                android:layout_height="32dp"
+                android:layout_height="34dp"
                 android:insetTop="0dp"
                 android:insetBottom="0dp"
+                android:letterSpacing="0"
                 android:minHeight="0dp"
                 android:minWidth="0dp"
-                android:paddingHorizontal="10dp"
+                android:paddingHorizontal="8dp"
                 android:text="@string/model_pause"
                 android:textSize="12sp"
                 android:visibility="gone" />
@@ -200,15 +253,18 @@
                 style="@style/Widget.Material3.Button"
                 android:layout_width="wrap_content"
                 android:layout_height="32dp"
+                android:layout_marginStart="6dp"
+                android:fontFamily="sans-serif-medium"
                 android:insetTop="0dp"
                 android:insetBottom="0dp"
-                android:layout_marginStart="8dp"
+                android:letterSpacing="0"
                 android:minHeight="0dp"
                 android:minWidth="0dp"
-                android:paddingHorizontal="12dp"
+                android:paddingHorizontal="14dp"
                 android:text="@string/model_download_confirm"
                 android:textSize="12sp"
-                android:visibility="gone" />
+                android:visibility="gone"
+                app:cornerRadius="16dp" />
         </LinearLayout>
     </LinearLayout>
 </com.google.android.material.card.MaterialCardView>
