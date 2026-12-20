@@ -39,18 +39,20 @@ class ModelCardUncensoredStateTest {
             )
         }
 
-        // Not downloaded / downloading / paused -> HIDDEN.
-        for (state in listOf(ModelRowState.NOT_DOWNLOADED, ModelRowState.DOWNLOADING, ModelRowState.PAUSED)) {
-            assertEquals(
-                "state=$state must hide pill",
-                UncensoredPillVisualState.HIDDEN,
-                ModelCardUncensoredState.resolveVisualState(
-                    model = qwen4Q2k,
-                    backend = RuntimeBackend.NPU_HEXAGON,
-                    rowState = state,
-                    familyStates = mapOf(ResidualAdapterManager.QWEN4.key to ResidualAdapterFamilyUi(enabled = true)),
+        // Not downloaded / downloading / paused on supported NPU models -> muted DISABLED_NOT_DOWNLOADED.
+        for (model in listOf(qwen4Q2k, minicpm5, qwen35, minicpmV47)) {
+            for (state in listOf(ModelRowState.NOT_DOWNLOADED, ModelRowState.DOWNLOADING, ModelRowState.PAUSED)) {
+                assertEquals(
+                    "${model.id} state=$state must show muted DISABLED_NOT_DOWNLOADED switch",
+                    UncensoredPillVisualState.DISABLED_NOT_DOWNLOADED,
+                    ModelCardUncensoredState.resolveVisualState(
+                        model = model,
+                        backend = RuntimeBackend.NPU_HEXAGON,
+                        rowState = state,
+                        familyStates = mapOf(ResidualAdapterManager.QWEN4.key to ResidualAdapterFamilyUi(enabled = true)),
+                    )
                 )
-            )
+            }
         }
 
         // Non-NPU backend -> HIDDEN.
@@ -129,10 +131,18 @@ class ModelCardUncensoredStateTest {
             ModelCardUncensoredState.resolveVisualState(qwen35, RuntimeBackend.NPU_HEXAGON, ModelRowState.READY, familyStates)
         )
 
-        // Switching to a NOT_DOWNLOADED sibling tier on Qwen4 hides the pill without touching family state.
+        // Switching to a NOT_DOWNLOADED sibling tier on Qwen4 shows muted DISABLED_NOT_DOWNLOADED without touching family state.
         assertEquals(
-            UncensoredPillVisualState.HIDDEN,
+            UncensoredPillVisualState.DISABLED_NOT_DOWNLOADED,
             ModelCardUncensoredState.resolveVisualState(qwen4Q40, RuntimeBackend.NPU_HEXAGON, ModelRowState.NOT_DOWNLOADED, familyStates)
+        )
+        assertEquals(
+            UncensoredPillVisualState.DISABLED_NOT_DOWNLOADED,
+            ModelCardUncensoredState.resolveVisualState(minicpm5Q40, RuntimeBackend.NPU_HEXAGON, ModelRowState.DOWNLOADING, familyStates)
+        )
+        assertEquals(
+            UncensoredPillVisualState.DISABLED_NOT_DOWNLOADED,
+            ModelCardUncensoredState.resolveVisualState(qwen35, RuntimeBackend.NPU_HEXAGON, ModelRowState.PAUSED, familyStates)
         )
     }
 
@@ -160,5 +170,43 @@ class ModelCardUncensoredStateTest {
         // Idle families update cleanly to freshly verified disk truth.
         assertEquals(ResidualAdapterFamilyUi(enabled = false, busy = false), merged[ResidualAdapterManager.MINICPM5.key])
         assertEquals(ResidualAdapterFamilyUi(enabled = true, busy = false), merged[ResidualAdapterManager.QWEN35.key])
+    }
+
+    @Test
+    fun tierChipGroupShowsForMultiTierOrVisibleInlineUncensoredSwitch() {
+        // Multi-tier family always shows the tier row, even when the switch is hidden.
+        assertTrue(
+            ModelCardUncensoredState.shouldShowTierChipGroup(
+                isMultiTier = true,
+                pillState = UncensoredPillVisualState.HIDDEN,
+            )
+        )
+        // Single-tier family hides the tier row when the switch is hidden.
+        assertFalse(
+            ModelCardUncensoredState.shouldShowTierChipGroup(
+                isMultiTier = false,
+                pillState = UncensoredPillVisualState.HIDDEN,
+            )
+        )
+        // Single-tier supported NPU model (e.g. MiniCPM-V-4.7) shows the row for both active and muted switch states.
+        for (visibleState in listOf(
+            UncensoredPillVisualState.DISABLED_NOT_DOWNLOADED,
+            UncensoredPillVisualState.OFF,
+            UncensoredPillVisualState.LOADING,
+            UncensoredPillVisualState.ON,
+        )) {
+            assertTrue(
+                ModelCardUncensoredState.shouldShowTierChipGroup(
+                    isMultiTier = false,
+                    pillState = visibleState,
+                )
+            )
+            assertTrue(
+                ModelCardUncensoredState.shouldShowTierChipGroup(
+                    isMultiTier = true,
+                    pillState = visibleState,
+                )
+            )
+        }
     }
 }

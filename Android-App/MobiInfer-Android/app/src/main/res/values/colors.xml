@@ -49,6 +49,11 @@
     <color name="settings_warning_surface">#FFFDF6EC</color>
     <color name="settings_warning_stroke">#FFF0D8B5</color>
     <color name="settings_dot_inactive">#FFB8BDC9</color>
-    <color name="settings_backend_badge_bg">#FFF1F2F7</color>
-    <color name="settings_backend_badge_text">#FF4B5563</color>
+    <color name="settings_backend_badge_bg">#FFF5F3FF</color>
+    <color name="settings_backend_badge_text">#FF4A33A8</color>
+    <color name="settings_mini_switch_track_off">#FFD5D8E2</color>
+    <color name="settings_mini_switch_track_loading">#FFB9A7FD</color>
+    <color name="settings_mini_switch_thumb_stroke">#14000000</color>
+    <color name="settings_drawer_new_stroke">#FFDFD6FF</color>
+    <color name="settings_conv_time">#FF8A92A6</color>
 </resources>
