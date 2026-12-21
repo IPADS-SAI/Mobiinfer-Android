@@ -857,6 +857,51 @@ private:
         return cur.pos_min < pos_min_thold || cur.pos_min == 0;
     }
 
+    // Compute the lossless all-SWA DFlash2 prompt-prefix skip plan for `slot` when active.
+    // Returns an empty plan (`!has_skip_gap()`) when `dflash_swa_skip` is disabled, multiple
+    // slots are active, the draft is not all-SWA DFlash non-A4, or the prompt fits in `dft_all_swa`.
+    server_dflash_swa_plan compute_slot_dflash_swa_plan(const server_slot & slot) const {
+        server_dflash_swa_plan plan;
+        if (!runtime_cfg.dflash_swa_skip || dft_all_swa <= 0 || !dft_is_dflash_non_a4 ||
+            !spec || !ctx_dft) {
+            return plan;
+        }
+        int n_non_idle = 0;
+        for (const auto & s : slots) {
+            if (s.state != SLOT_STATE_IDLE) {
+                ++n_non_idle;
+            }
+        }
+        if (n_non_idle != 1 ||
+            (slot.state != SLOT_STATE_PROCESSING_PROMPT && slot.state != SLOT_STATE_DONE_PROMPT) ||
+            slot.task == nullptr ||
+            slot.task->type != SERVER_TASK_TYPE_COMPLETION ||
+            slot.prompt.tokens.has_mtmd ||
+            slot.task->tokens.has_mtmd ||
+            (int32_t) slot.task->n_tokens() <= dft_all_swa) {
+            return plan;
+        }
+
+        llama_pos earliest_query_pos = (llama_pos) slot.task->n_tokens();
+        llama_pos extra_margin = 0;
+        if (params_base.n_ctx_checkpoints > 0) {
+            const int32_t batch_tgt  = (int32_t) llama_n_batch(ctx_tgt);
+            const int32_t ubatch_tgt = (int32_t) llama_n_ubatch(ctx_tgt);
+            const bool has_penultimate_ckpt =
+                params_base.moe_experts.empty() || params_base.n_ctx_checkpoints > 1;
+            const llama_pos tail_margin = (llama_pos) (batch_tgt + (has_penultimate_ckpt ? ubatch_tgt : 0));
+            earliest_query_pos = std::max<llama_pos>(0, earliest_query_pos - tail_margin);
+            extra_margin = 1;
+            if (slot.task->params.cache_prompt &&
+                slot.task->params.n_before_user > 0 &&
+                (params_base.n_ctx_checkpoints > 1 || n_swa > 0)) {
+                earliest_query_pos = std::min<llama_pos>(
+                    earliest_query_pos, (llama_pos) slot.task->params.n_before_user);
+            }
+        }
+        return server_dflash_swa_make_plan(earliest_query_pos, dft_all_swa, dft_swa_sink, extra_margin);
+    }
+
     // Compute how many prefix tokens of input_tokens can actually be reused from
     // live RAM state (including rollback checkpoints) on hybrid/recurrent/SWA models.
     size_t effective_ram_prefix_tokens(
@@ -4454,15 +4499,21 @@ private:
 
                     common_context_seq_rm(ctx_tgt, slot.id, p0, -1);
                     if (ctx_dft) {
+                        const llama_pos dft_max_before = (dft_swa_sink > 0 && p0 > 0)
+                            ? llama_memory_seq_pos_max(llama_get_memory(ctx_dft.get()), slot.id)
+                            : -1;
                         common_context_seq_rm(ctx_dft.get(), slot.id, p0, -1);
                         if (dft_swa_sink > 0 && p0 > 0) {
-                            const llama_pos dft_max = llama_memory_seq_pos_max(llama_get_memory(ctx_dft.get()), slot.id);
-                            if (dft_max >= 0 && dft_max < p0 - 1) {
+                            const llama_pos dft_max_after = llama_memory_seq_pos_max(llama_get_memory(ctx_dft.get()), slot.id);
+                            const server_dflash_swa_plan active_plan = compute_slot_dflash_swa_plan(slot);
+                            if (server_dflash_swa_should_clear_after_seq_rm(
+                                    dft_swa_sink, p0, dft_max_before, dft_max_after, active_plan)) {
                                 // Rollback dropped into an evicted/skipped SWA-sink middle gap
-                                // [n_swa_sink, local_min) (leaving only sink tokens 0..n_swa_sink-1).
+                                // [n_swa_sink, local_min), or an aborted mid-prefill left a gap
+                                // not covered by the current prompt's active dflash_swa_skip plan.
                                 // Clear draft KV cleanly rather than leaving an inconsistent gap.
-                                SLT_WRN(slot, "draft SWA-sink rollback at pos %d landed in evicted gap (dft_pos_max = %d, n_swa_sink = %d); clearing draft KV\n",
-                                        (int) p0, (int) dft_max, dft_swa_sink);
+                                SLT_WRN(slot, "draft SWA-sink gap at pos %d (dft_pos_max_before = %d, dft_pos_max_after = %d, n_swa_sink = %d, plan_keep_from = %d); clearing draft KV\n",
+                                        (int) p0, (int) dft_max_before, (int) dft_max_after, dft_swa_sink, (int) active_plan.keep_from);
                                 common_context_seq_rm(ctx_dft.get(), slot.id, -1, -1);
                             }
                         }
@@ -4853,10 +4904,9 @@ private:
             // prefix [0, S) and local tail [keep_from, prompt_end), skip target hc_stream_mean +
             // D2H layer-input extraction and draft KV injection for fully-skipped middle chunks,
             // and filter straddling chunks (including split chunk 0!) to kept rows only.
-            const bool dflash_swa_skip_enabled = runtime_cfg.dflash_swa_skip;
             server_dflash_swa_plan dflash_swa_plan;
             server_dflash_swa_chunk_action dflash_swa_action = SERVER_DFLASH_SWA_CHUNK_KEEP_ALL;
-            if (dflash_swa_skip_enabled && dft_all_swa > 0 && dft_is_dflash_non_a4 &&
+            if (runtime_cfg.dflash_swa_skip && dft_all_swa > 0 && dft_is_dflash_non_a4 &&
                 spec && ctx_dft && !batch_is_embd && tree_verify_slot == nullptr &&
                 batch_view.n_tokens > 0 && batch_view.pos != nullptr) {
                 const server_slot * swa_slot = nullptr;
@@ -4867,13 +4917,7 @@ private:
                         swa_slot = &s;
                     }
                 }
-                if (n_non_idle == 1 && swa_slot != nullptr &&
-                    (swa_slot->state == SLOT_STATE_PROCESSING_PROMPT || swa_slot->state == SLOT_STATE_DONE_PROMPT) &&
-                    swa_slot->task != nullptr &&
-                    swa_slot->task->type == SERVER_TASK_TYPE_COMPLETION &&
-                    !swa_slot->prompt.tokens.has_mtmd &&
-                    !swa_slot->task->tokens.has_mtmd &&
-                    (int32_t) swa_slot->task->n_tokens() > dft_all_swa) {
+                if (n_non_idle == 1 && swa_slot != nullptr) {
                     bool single_slot_batch = true;
                     for (int32_t r = 0; r < batch_view.n_tokens; ++r) {
                         if (batch_view.n_seq_id[r] != 1 || batch_view.seq_id[r][0] != swa_slot->id) {
@@ -4882,24 +4926,7 @@ private:
                         }
                     }
                     if (single_slot_batch) {
-                        llama_pos earliest_query_pos = (llama_pos) swa_slot->task->n_tokens();
-                        llama_pos extra_margin = 0;
-                        if (params_base.n_ctx_checkpoints > 0) {
-                            const int32_t ubatch_tgt = (int32_t) llama_n_ubatch(ctx_tgt);
-                            const bool has_penultimate_ckpt =
-                                params_base.moe_experts.empty() || params_base.n_ctx_checkpoints > 1;
-                            const llama_pos tail_margin = (llama_pos) (n_batch + (has_penultimate_ckpt ? ubatch_tgt : 0));
-                            earliest_query_pos = std::max<llama_pos>(0, earliest_query_pos - tail_margin);
-                            extra_margin = 1;
-                            if (swa_slot->task->params.cache_prompt &&
-                                swa_slot->task->params.n_before_user > 0 &&
-                                (params_base.n_ctx_checkpoints > 1 || n_swa > 0)) {
-                                earliest_query_pos = std::min<llama_pos>(
-                                    earliest_query_pos, (llama_pos) swa_slot->task->params.n_before_user);
-                            }
-                        }
-                        dflash_swa_plan = server_dflash_swa_make_plan(
-                            earliest_query_pos, dft_all_swa, dft_swa_sink, extra_margin);
+                        dflash_swa_plan = compute_slot_dflash_swa_plan(*swa_slot);
                         dflash_swa_action = server_dflash_swa_classify_chunk(
                             dflash_swa_plan, batch_view.pos, batch_view.n_tokens);
                     }
