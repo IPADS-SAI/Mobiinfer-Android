@@ -956,6 +956,99 @@ void test_ngram_prematch_unit() {
         CHECK(cfg.neural_hi_n_min == 7);
         CHECK(cfg.neural_hi_ambig_min == 9);
     }
+
+    // 2l. Censored-geometric p_geo_ema vs linear acc_rate_ema on partial accepts:
+    //     4/6 partial accepts -> linear acc_rate_ema = 0.667, censored-geometric p_geo_ema = 4/5 = 0.80.
+    //     At 0 ms draft cost, a 6-gram with p_geo_ema=0.80 must beat a p_geo=0.75 neural drafter (d_frac=0.12).
+    {
+        common_speculative_ngram_config cfg{};
+        cfg.enabled          = true;
+        cfg.cooldown_steps   = 0;
+        cfg.reject_ttl_steps = 0;
+
+        std::vector<llama_token> p6 = {
+            600, 60, 61, 62, 63, 64, 65, 105, 106, 107, 108, 109, 110,
+            900, 60, 61, 62, 63, 64,
+        };
+        common_speculative_ngram_state st{};
+        st.reset(cfg, p6);
+
+        std::vector<llama_token> out;
+        common_speculative_ngram_context warm_ctx{};
+        warm_ctx.n_kv = 512;
+        for (int i = 0; i < 4; ++i) {
+            CHECK(st.try_draft(cfg, p6, /*id_last=*/65, /*caller_n_max=*/6, out, warm_ctx));
+            CHECK(out.size() == 6);
+            st.on_accept(cfg, /*n_accepted=*/4);
+        }
+        CHECK(std::fabs(st.acc_rate_ema - (4.0f / 6.0f)) < 1e-4f);
+        CHECK(std::fabs(st.p_geo_ema - 0.80f) < 1e-4f);
+
+        // Against a hot neural drafter (p_geo=0.75, k=6, d_frac=0.12, c_row=0.05):
+        //   RelTPS_neural(6) = 3.466 / 1.42 = 2.441
+        //   With p_geo_ema=0.80 (p_est = 0.25*0.70 + 0.75*0.80 = 0.775): RelTPS_ng(6) = 3.698 / 1.30 = 2.845 > 2.441 -> HIT!
+        //   (Linear acc_rate_ema=0.667 would yield p_est=0.675 -> RelTPS_ng(6)=2.216 <= 2.441 and wrongly skip.)
+        common_speculative_ngram_context hot_ctx{};
+        hot_ctx.n_kv                 = 2048;
+        hot_ctx.verify_row_cost_frac = 0.05f;
+        hot_ctx.neural_p_geo         = 0.75f;
+        hot_ctx.neural_draft_frac    = 0.12f;
+        hot_ctx.neural_k_cur         = 6;
+        CHECK(st.try_draft(cfg, p6, /*id_last=*/65, /*caller_n_max=*/6, out, hot_ctx));
+        CHECK(out.size() == 6 && out[0] == 105);
+    }
+
+    // 2m. Window-shrink neural_k_cur clamp + cold step-0 n_kv_hint verify slope prior.
+    {
+        common_speculative_io_adaptive_config io_cfg{};
+        common_speculative_io_adaptive_state  io_st{};
+        io_st.reset();
+
+        // Cold step-0 (last_n_kv == 0) at 16K uses n_kv_hint -> 0.20 instead of short-context 0.05.
+        CHECK(std::fabs(io_st.estimate_verify_row_cost_frac(io_cfg, /*n_kv_hint=*/16384) - 0.20f) < 1e-4f);
+        CHECK(std::fabs(io_st.estimate_verify_row_cost_frac(io_cfg, /*n_kv_hint=*/0) - 0.05f) < 1e-5f);
+
+        // Window shrinks from W=160 (k_cur=6) to W=32, window_max_rows=4 -> k_win_cap = 3.
+        io_st.k_cur = 6;
+        const int32_t k_win_cap = common_speculative_io_adaptive_state::compute_win_cap(
+                io_cfg, /*caller_n_max=*/6, /*window_width=*/32, /*window_max_rows=*/4);
+        CHECK(k_win_cap == 3);
+        const int32_t clamped_neural_k = std::min(io_st.k_cur, k_win_cap);
+        CHECK(clamped_neural_k == 3);
+
+        common_speculative_ngram_config cfg{};
+        cfg.enabled          = true;
+        cfg.cooldown_steps   = 0;
+        cfg.reject_ttl_steps = 0;
+        std::vector<llama_token> p6 = {
+            600, 60, 61, 62, 63, 64, 65, 105, 106, 107, 108, 109, 110,
+            900, 60, 61, 62, 63, 64,
+        };
+        common_speculative_ngram_state st{};
+        st.reset(cfg, p6);
+        std::vector<llama_token> out;
+        for (int i = 0; i < 4; ++i) {
+            CHECK(st.try_draft(cfg, p6, 65, 6, out));
+            st.on_accept(cfg, 4); // p_geo_ema = 0.80
+        }
+
+        // Under shrunk k_win_cap=3: both RelTPS_ng and RelTPS_neural are evaluated at k <= 3.
+        //   p_est=0.775 -> RelTPS_ng(3) = 2.841 / 1.15 = 2.470 > RelTPS_neural(3) = 2.952 / 1.27 = 2.324 -> HIT!
+        //   (An unclamped neural_k_cur=6 would compute RelTPS_neural(6)=2.783 and wrongly block N-gram.)
+        common_speculative_ngram_context shrunk_ctx{};
+        shrunk_ctx.n_kv                 = 2048;
+        shrunk_ctx.verify_row_cost_frac = 0.05f;
+        shrunk_ctx.neural_p_geo         = 0.80f;
+        shrunk_ctx.neural_draft_frac    = 0.12f;
+        shrunk_ctx.neural_k_cur         = clamped_neural_k;
+        CHECK(st.try_draft(cfg, p6, 65, k_win_cap, out, shrunk_ctx));
+        CHECK(out.size() == 3 && out[0] == 105);
+
+        // Even if a caller passes raw neural_k_cur=6 alongside caller_n_max=3, try_draft clamps kn <= caller_n_max.
+        shrunk_ctx.neural_k_cur = 6;
+        CHECK(st.try_draft(cfg, p6, 65, k_win_cap, out, shrunk_ctx));
+        CHECK(out.size() == 3 && out[0] == 105);
+    }
 }
 
 // -----------------------------------------------------------------------------

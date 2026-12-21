@@ -355,7 +355,7 @@
     <string name="context_size_preset_256k">256K</string>
     <string name="context_size_preset_512k">512K</string>
     <string name="context_size_preset_1m">1M</string>
-    <string name="context_size_kv_q8_hint">On-demand paged + native Q8_0 KV active (&gt;8K) · ~4 MiB cold start</string>
+    <string name="context_size_kv_q8_hint">On-demand paged + native Q8_0 KV active (≥8K) · ~4 MiB cold start</string>
     <string name="context_size_ultra_long_hint">Ultra-long context: on-demand paged + Q8_0 KV enforced (~4 MiB startup, up to ~%1$.2f GiB KV at full capacity); very long prompts take longer to prefill.</string>
     <string name="context_size_streaming_experimental_hint">Note: 256K–1M ultra-long context is experimental and may be unstable; streaming KV offload will be enabled automatically (16 GB+ RAM recommended).</string>
     <string name="context_size_low_vmem_hint">This chipset uses a 32-bit NPU mapping window (contiguous F16 KV); context is safely capped at %1$s to prevent OOM.</string>

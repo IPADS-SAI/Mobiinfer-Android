@@ -287,6 +287,7 @@ struct common_speculative_ngram_state {
     int32_t      cooldown_remaining  = 0;
     int32_t      consecutive_rejects = 0;
     float        acc_rate_ema        = 0.75f;
+    float        p_geo_ema           = 0.75f;
     uint32_t     acc_ema_samples     = 0;
     bool         pending_verify      = false;
     int32_t      pending_draft_len   = 0;
@@ -327,6 +328,7 @@ struct common_speculative_ngram_state {
         cooldown_remaining  = 0;
         consecutive_rejects = 0;
         acc_rate_ema        = 0.75f;
+        p_geo_ema           = 0.75f;
         acc_ema_samples     = 0;
         pending_verify      = false;
         pending_draft_len   = 0;
@@ -605,7 +607,7 @@ struct common_speculative_ngram_state {
         }
 
         int32_t k_cap = eff_max;
-        const bool proven_high_acc = (acc_ema_samples >= 2u && acc_rate_ema >= 0.70f);
+        const bool proven_high_acc = (acc_ema_samples >= 2u && p_geo_ema >= 0.70f);
         if (ctx.compute_inflated && best_len < req_n_ambig_min && !proven_high_acc && cfg.inflated_max_draft > 0) {
             k_cap = std::min<int32_t>(k_cap, cfg.inflated_max_draft);
         }
@@ -639,7 +641,7 @@ struct common_speculative_ngram_state {
                 : (strong_unique
                     ? std::min<float>(0.35f, 0.15f * static_cast<float>(acc_ema_samples))
                     : std::min<float>(0.75f, 0.25f * static_cast<float>(acc_ema_samples)));
-            const float p_est = std::clamp<float>((1.0f - emp_w) * p_len + emp_w * acc_rate_ema, 0.05f, 0.98f);
+            const float p_est = std::clamp<float>((1.0f - emp_w) * p_len + emp_w * p_geo_ema, 0.05f, 0.98f);
 
             int32_t best_k       = min_out;
             float   best_rel_tps = -1.0f;
@@ -662,7 +664,7 @@ struct common_speculative_ngram_state {
                 const float d_frac = (std::isfinite(ctx.neural_draft_frac) && ctx.neural_draft_frac > 0.0f)
                     ? std::clamp<float>(ctx.neural_draft_frac, 0.0f, 0.50f)
                     : 0.12f;
-                const int32_t kn = std::clamp<int32_t>(ctx.neural_k_cur, 1, 16);
+                const int32_t kn = std::clamp<int32_t>(ctx.neural_k_cur, 1, std::min<int32_t>(16, caller_n_max));
                 float n_surv = 1.0f;
                 float n_eal  = 1.0f;
                 for (int32_t j = 1; j <= kn; ++j) {
@@ -741,11 +743,15 @@ struct common_speculative_ngram_state {
         stats.n_accepted_tokens += static_cast<uint64_t>(accepted);
 
         if (pending_draft_len > 0) {
-            const float step_acc = static_cast<float>(accepted) / static_cast<float>(pending_draft_len);
+            const float   step_acc   = static_cast<float>(accepted) / static_cast<float>(pending_draft_len);
+            const int32_t trials     = std::min<int32_t>(accepted + 1, pending_draft_len);
+            const float   step_p_geo = static_cast<float>(accepted) / static_cast<float>(trials);
             if (acc_ema_samples == 0) {
                 acc_rate_ema = step_acc;
+                p_geo_ema    = step_p_geo;
             } else {
                 acc_rate_ema = 0.70f * acc_rate_ema + 0.30f * step_acc;
+                p_geo_ema    = 0.70f * p_geo_ema    + 0.30f * step_p_geo;
             }
             ++acc_ema_samples;
         }

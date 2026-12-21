@@ -71,10 +71,10 @@ data class PrefillProgress(
         fun contextPresetsFor(maxContextSize: Int): List<Int> =
             CONTEXT_PRESETS.filter { it <= maxContextSize }
 
-        /** Matches native `moe_should_use_q8_kv`: auto Q8_0 KV cache above 8K on non-low-VMEM devices. */
+        /** Matches native `moe_should_use_q8_kv`: auto Q8_0 KV cache at >= 8K on non-low-VMEM devices. */
         @JvmOverloads
         fun usesQ8KvCache(contextSize: Int, lowVmem: Boolean = false): Boolean =
-            !lowVmem && contextSize > 8192
+            !lowVmem && contextSize >= 8192
 
         /** Matches native `moe_should_use_paged_kv`: on-demand paged KV above 4K (~4-6 MiB init) on non-low-VMEM devices. */
         @JvmOverloads
