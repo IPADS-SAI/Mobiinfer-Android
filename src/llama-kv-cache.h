@@ -119,7 +119,8 @@ public:
         // a model can hold more than one cache, so the tensor names have to stay unique
                  const char *   name_tag = "",
         llama_kv_paged_params   paged = {},
-                         bool   allow_attn_rot = true);
+                         bool   allow_attn_rot = true,
+                     uint32_t   n_swa_sink = 0);
 
     ~llama_kv_cache();
 
@@ -137,6 +138,7 @@ public:
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
     bool get_can_shift() const override;
+    bool get_allow_pos_gap() const override { return n_swa_sink > 0; }
 
     void clear(bool data) override;
 
@@ -387,7 +389,8 @@ private:
     const uint32_t n_pad = 1;
 
     // SWA
-    const uint32_t n_swa = 0;
+    const uint32_t n_swa      = 0;
+    const uint32_t n_swa_sink = 0;
 
     // env: LLAMA_ATTN_ROT_DISABLE
     bool attn_rot_k = false;

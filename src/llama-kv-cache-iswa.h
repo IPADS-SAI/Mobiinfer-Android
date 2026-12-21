@@ -45,6 +45,7 @@ public:
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
     bool get_can_shift() const override;
+    bool get_allow_pos_gap() const override { return kv_swa && kv_swa->get_allow_pos_gap(); }
 
     void clear(bool data) override;
     size_t trim() override;
