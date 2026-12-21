@@ -85,13 +85,20 @@ struct MoeMemoryProbe {
     }
 };
 
-// Auto-enable native Hexagon Q8_0 target KV quantization above 8K context (16K-32K).
-// Hexagon HTP FLASH_ATTN_EXT (both HMX & HVX), SET_ROWS, GET_ROWS, and HADAMARD
-// natively accelerate Q8_0 KV (-46.9% KV RAM and ~2x lower KV read bandwidth vs F16).
-// 4K-8K stays F16 for bit-identical latency/quality on short/medium prompts;
-// draft KV always remains F16 (DFlash KV-injection does not apply Hadamard rotation).
-inline bool moe_should_use_q8_kv(int context_size, bool low_vmem) {
-    return !low_vmem && context_size > 8192;
+// Auto-enable native Hexagon Q8_0 target KV quantization above 8K context (16K-1M),
+// and at >= 4K for MiniCPM5 (28 full-attention layers with no GDN, where 4K-8K F16 KV
+// is 112-224 MiB vs 59.5-119 MiB Q8_0).
+// Hexagon HTP FLASH_ATTN_EXT (both HMX & HVX for DK=DV=128), SET_ROWS, GET_ROWS, and
+// HADAMARD natively accelerate Q8_0 KV (-46.9% KV RAM and ~2x lower KV read bandwidth).
+// Draft KV always remains F16 because DFlash/DSpark KV injection skips Hadamard rotation.
+inline bool moe_should_use_q8_kv(int context_size, bool low_vmem, bool is_minicpm5 = false) {
+    if (low_vmem) {
+        return false;
+    }
+    if (is_minicpm5 && context_size >= 4096) {
+        return true;
+    }
+    return context_size > 8192;
 }
 
 // Auto-enable on-demand paged KV cache above 4K context (8K / 16K / 32K / 64K / 128K / 256K / 512K / 1M) on

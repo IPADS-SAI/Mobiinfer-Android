@@ -750,6 +750,117 @@ static void test_multiseq_and_duplicate_pos_fallback(llama_model * model) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Test 5: Incremental QSA identity-prefix fast-path vs brute-force full-scan
+//         equivalence across n_kv = 2K..16K + seq_rm rollback (block_topk=1)
+// ---------------------------------------------------------------------------
+static void test_qsa_block_topk_incremental_vs_bruteforce_longctx(llama_model * model) {
+    std::printf("[Test 5] Incremental QSA block-topk fast-path vs brute-force full-scan (2K..16K + seq_rm)...\n");
+
+    scoped_env e_btk("LLAMA_QSA_BLOCK_TOPK", "1");
+    topk_capture cap_fast, cap_bf;
+    auto ctx_fast = make_ctx(model, 16384, 512, /*kv_paged=*/true, /*page_size=*/512, "1", "f16", &cap_fast);
+    auto ctx_bf   = make_ctx(model, 16384, 512, /*kv_paged=*/true, /*page_size=*/512, "1", "f16", &cap_bf);
+    CHECK(ctx_fast && ctx_bf, "init 16K fast & brute-force contexts");
+    if (!ctx_fast || !ctx_bf) return;
+
+    auto * hmem_fast = dynamic_cast<llama_memory_hybrid_idx *>(ctx_fast->get_memory());
+    auto * hmem_bf   = dynamic_cast<llama_memory_hybrid_idx *>(ctx_bf->get_memory());
+    CHECK(hmem_fast && hmem_bf, "hybrid_idx memory handles valid");
+
+    auto verify_exact_eq = [&](const char * label) {
+        auto lf = get_logits_vec(ctx_fast.get());
+        auto lb = get_logits_vec(ctx_bf.get());
+        uint32_t af = 0, ab = 0;
+        const float d = max_abs_diff(lf, lb, af, ab);
+        CHECK(d == 0.0f && af == ab,
+              "%s: incremental vs brute-force mismatch (diff=%.3e arg %u/%u)", label, d, af, ab);
+        CHECK(compare_topk_sets(cap_fast, cap_bf), "%s: indexer_top_k mismatch", label);
+    };
+
+    const int checkpoints[] = { 2048, 4096, 8192, 15872 };
+    int cur_pos = 0;
+    for (int target_pos : checkpoints) {
+        while (cur_pos < target_pos) {
+            const int chunk_len = std::min(512, target_pos - cur_pos);
+            std::vector<llama_token> chunk((size_t) chunk_len);
+            for (int i = 0; i < chunk_len; ++i) {
+                chunk[(size_t) i] = (llama_token) (((cur_pos + i) * 17 + 3) % 64);
+            }
+            CHECK(decode_tokens(ctx_fast.get(), chunk, cur_pos) == 0, "fast prefill @ %d", cur_pos);
+            CHECK(decode_tokens(ctx_bf.get(),   chunk, cur_pos) == 0, "bf prefill @ %d", cur_pos);
+            cur_pos += chunk_len;
+        }
+
+        CHECK(hmem_fast->get_qsa_identity_prefix_cells(0) == (uint32_t) cur_pos,
+              "identity prefix == %d at checkpoint (got %u)",
+              cur_pos, hmem_fast->get_qsa_identity_prefix_cells(0));
+
+        // 5 single-token decode steps (covers tail_rem = 1, 2, 3, 0, 1) with brute-force reset before each!
+        for (int s = 0; s < 5; ++s) {
+            std::vector<llama_token> tok = { (llama_token) (((cur_pos + s) * 13 + 7) % 64) };
+            hmem_bf->qsa_id_prefix_reset();
+            cap_fast.clear();
+            cap_bf.clear();
+            CHECK(decode_tokens(ctx_fast.get(), tok, cur_pos) == 0, "fast u1 @ %d", cur_pos);
+            CHECK(decode_tokens(ctx_bf.get(),   tok, cur_pos) == 0, "bf u1 @ %d", cur_pos);
+            char lbl[64];
+            std::snprintf(lbl, sizeof(lbl), "u1 @ pos=%d", cur_pos);
+            verify_exact_eq(lbl);
+            ++cur_pos;
+            CHECK(hmem_fast->get_qsa_identity_prefix_cells(0) == (uint32_t) cur_pos,
+                  "identity prefix advanced to %d (got %u)",
+                  cur_pos, hmem_fast->get_qsa_identity_prefix_cells(0));
+        }
+
+        // Speculative verify u6 + seq_rm rollback + diverged u6 re-verify!
+        std::vector<llama_token> spec6 = { 5, 11, 19, 29, 37, 43 };
+        hmem_bf->qsa_id_prefix_reset();
+        cap_fast.clear();
+        cap_bf.clear();
+        CHECK(decode_tokens(ctx_fast.get(), spec6, cur_pos) == 0, "fast spec6 @ %d", cur_pos);
+        CHECK(decode_tokens(ctx_bf.get(),   spec6, cur_pos) == 0, "bf spec6 @ %d", cur_pos);
+        {
+            char lbl[64];
+            std::snprintf(lbl, sizeof(lbl), "spec6 @ pos=%d", cur_pos);
+            verify_exact_eq(lbl);
+        }
+        cur_pos += 6;
+        CHECK(hmem_fast->get_qsa_identity_prefix_cells(0) == (uint32_t) cur_pos,
+              "identity prefix == %d after spec6 (got %u)",
+              cur_pos, hmem_fast->get_qsa_identity_prefix_cells(0));
+
+        // Rollback 4 tokens via seq_rm -> identity prefix must clamp cleanly to cur_pos - 4
+        const int rb_pos = cur_pos - 4;
+        CHECK(llama_memory_seq_rm(llama_get_memory(ctx_fast.get()), 0, rb_pos, -1), "fast seq_rm @ %d", rb_pos);
+        CHECK(llama_memory_seq_rm(llama_get_memory(ctx_bf.get()),   0, rb_pos, -1), "bf seq_rm @ %d", rb_pos);
+        CHECK(hmem_fast->get_qsa_identity_prefix_cells(0) == (uint32_t) rb_pos,
+              "seq_rm rollback clamps identity prefix to %d (got %u)",
+              rb_pos, hmem_fast->get_qsa_identity_prefix_cells(0));
+
+        std::vector<llama_token> div6 = { 61, 53, 47, 31, 23, 17 };
+        hmem_bf->qsa_id_prefix_reset();
+        cap_fast.clear();
+        cap_bf.clear();
+        CHECK(decode_tokens(ctx_fast.get(), div6, rb_pos) == 0, "fast diverged u6 @ %d", rb_pos);
+        CHECK(decode_tokens(ctx_bf.get(),   div6, rb_pos) == 0, "bf diverged u6 @ %d", rb_pos);
+        {
+            char lbl[64];
+            std::snprintf(lbl, sizeof(lbl), "post-rollback diverged u6 @ pos=%d", rb_pos);
+            verify_exact_eq(lbl);
+        }
+        cur_pos = rb_pos + 6;
+        CHECK(hmem_fast->get_qsa_identity_prefix_cells(0) == (uint32_t) cur_pos,
+              "identity prefix re-advanced to %d after rollback (got %u)",
+              cur_pos, hmem_fast->get_qsa_identity_prefix_cells(0));
+    }
+
+    // Clear resets identity prefix to 0
+    llama_memory_clear(llama_get_memory(ctx_fast.get()), true);
+    CHECK(hmem_fast->get_qsa_identity_prefix_cells(0) == 0u, "clear() resets identity prefix to 0");
+    std::printf("  2K..16K incremental vs brute-force equivalence + rollback: BIT-EXACT PASS\n");
+}
+
 int main() {
     llama_backend_init();
 
@@ -768,6 +879,7 @@ int main() {
         test_paged_lazy_growth_and_trim(model.get());
         test_idle_evict_and_state_restore(model.get());
         test_multiseq_and_duplicate_pos_fallback(model.get());
+        test_qsa_block_topk_incremental_vs_bruteforce_longctx(model.get());
     }
 
     llama_backend_free();

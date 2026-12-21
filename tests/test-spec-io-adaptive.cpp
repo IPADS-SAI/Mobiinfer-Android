@@ -244,29 +244,148 @@ void test_high_w_zero_regression() {
     common_speculative_io_adaptive_state  st{};
     st.reset();
 
-    // W=192, ~97.5% hit rate, tiny I/O wait (~4-8ms out of 80ms) -> even on prose, keep full n_max=6!
-    const int32_t prose_acc[] = {1, 0, 2, 1, 1, 0};
+    // W=192, ~97.5% hit rate, tiny I/O wait (~4-8ms out of 80ms) + healthy acceptance (p_geo ~ 0.80):
+    // must hold full n_max=6 with zero short-context regression!
+    const int32_t hi_acc[] = {5, 4, 6, 4, 5, 3};
     for (int step = 0; step < 30; ++step) {
         const int32_t k = st.plan_k(cfg, /*caller=*/6, /*W=*/192, /*max_rows=*/8);
-        CHECK_MSG(k == 6, "W=192 high-hit must hold k=6, got " + std::to_string(k));
-        const auto obs = make_step_obs(k, std::min(k, prose_acc[step % 6]), 3.5f, 0.55f, 72.0f, 0.975f, 192, 8);
+        CHECK_MSG(k == 6, "W=192 high-hit high-acc must hold k=6, got " + std::to_string(k));
+        const auto obs = make_step_obs(k, std::min(k, hi_acc[step % 6]), 3.5f, 0.55f, 72.0f, 0.975f, 192, 8);
         st.observe(cfg, obs, 6);
     }
     CHECK(st.stats.n_contractions == 0);
     CHECK(st.stats.n_high_hit_keeps >= 25);
 
-    // W=128 mid/high window with healthy 90% hit rate & moderate I/O wait (~18%):
+    // W=128 mid/high window with healthy 90% hit rate & healthy acceptance (p_geo ~ 0.80):
     // must keep full n_max=6 (tok=7) instead of contracting during cold R1 / split-screen.
     st.reset();
     for (int step = 0; step < 24; ++step) {
         const int32_t k = st.plan_k(cfg, /*caller=*/6, /*W=*/128, /*max_rows=*/6);
-        CHECK_MSG(k == 6, "W=128 healthy hit must hold k=6, got " + std::to_string(k));
-        const auto obs = make_step_obs(k, std::min(k, prose_acc[step % 6]), 6.0f, 0.55f, 75.0f, 0.90f, 128, 6);
+        CHECK_MSG(k == 6, "W=128 healthy hit+acc must hold k=6, got " + std::to_string(k));
+        const auto obs = make_step_obs(k, std::min(k, hi_acc[step % 6]), 6.0f, 0.55f, 75.0f, 0.90f, 128, 6);
         st.observe(cfg, obs, 6);
     }
     CHECK(st.stats.n_contractions == 0);
     CHECK(st.stats.n_win_clamps == 0);
     CHECK(st.stats.n_high_hit_keeps >= 20);
+}
+
+void test_high_hit_low_acceptance_contracts() {
+    common_speculative_io_adaptive_config cfg{};
+    common_speculative_io_adaptive_state  st{};
+    st.reset();
+
+    // High-hit-rate DRAM-resident window (W=168, ~97% hit, tiny I/O) with low acceptance
+    // (~30%, e.g. Qwen4 3K prose where n_max=5 would force M=6 -> 2x HMX Q-blocks):
+    // must NOT stay pinned at k_eff_max=5; must contract k down!
+    const int32_t low_acc[] = {0, 1, 0, 0, 1, 0, 1, 0, 0, 1}; // ~30% per-trial p_geo
+    int32_t k_last = 5;
+    for (int step = 0; step < 28; ++step) {
+        const int32_t k = st.plan_k(cfg, /*caller=*/5, /*W=*/168, /*max_rows=*/8);
+        auto obs = make_step_obs(k, std::min(k, low_acc[step % 10]), 2.5f, 0.45f, 70.0f, 0.97f, 168, 8);
+        obs.draft_ms = 11.0f;
+        obs.n_kv     = 3072;
+        st.observe(cfg, obs, 5);
+        k_last = k;
+    }
+    CHECK_MSG(st.p_geo() < 0.40f, "Expected p_geo < 0.40, got " + std::to_string(st.p_geo()));
+    CHECK_MSG(k_last < 5, "High-hit low-acceptance must contract below k=5, got k=" + std::to_string(k_last));
+    CHECK(st.stats.n_contractions >= 1);
+    CHECK(st.stats.n_high_hit_keeps == 0);
+}
+
+void test_high_hit_16k_attention_contracts_to_zero_and_recovers() {
+    common_speculative_io_adaptive_config cfg{}; // default min_draft=1; auto-bypass to k=0 engages at 16K!
+    common_speculative_io_adaptive_state  st{};
+    st.reset();
+
+    // Phase 1: MiniCPM5 FRID W=160 (100% MoE hit, d_miss=0, d_io_ms=0) at n_kv=16384 where
+    // multi-row attention verify + draft (t_nospec=45ms, t_draft=22ms, t_verify(k)=45+10*k)
+    // makes spec slower than nospec at low/moderate acceptance (~35%).
+    const int32_t low_acc[] = {1, 0, 1, 0, 0, 1, 0, 1};
+    for (int step = 0; step < 24; ++step) {
+        const int32_t k = st.plan_k(cfg, /*caller=*/5, /*W=*/160, /*max_rows=*/8);
+        common_speculative_io_adaptive_observation obs{};
+        obs.k_verified      = k;
+        obs.n_accepted      = (k > 0) ? std::min(k, low_acc[step % 8]) : 0;
+        obs.d_unique        = 432; // 27 MoE layers * 16 experts
+        obs.d_miss          = 0;   // 100% FRID hit rate
+        obs.d_io_ms         = 0.0f;
+        obs.window_width    = 160;
+        obs.window_max_rows = 8;
+        obs.n_kv            = 16384;
+        obs.draft_ms        = (k > 0) ? 22.0f : 0.0f;
+        obs.step_ms         = 45.0f + 10.0f * static_cast<float>(k) + obs.draft_ms;
+        st.observe(cfg, obs, 5);
+    }
+    CHECK_MSG(st.k_cur == 0,
+              "16K FRID high-attention-cost must contract all the way to k=0 (nospec), got k=" +
+              std::to_string(st.k_cur));
+    CHECK_MSG(st.t_draft_cnt > 0 && std::fabs(st.t_draft_ms_ema - 22.0f) < 1.0f,
+              "Expected real t_draft_ms_ema ~ 22ms, got " + std::to_string(st.t_draft_ms_ema));
+
+    // Phase 2: Acceptance rises sharply (code/table block, 100% accept on k=1 probes and beyond).
+    // Periodic zero_probe_interval=16 probes must fire and recover k_cur cleanly back above 0!
+    int n_probes = 0;
+    for (int step = 0; step < 96; ++step) {
+        const int32_t k = st.plan_k(cfg, /*caller=*/5, /*W=*/160, /*max_rows=*/8);
+        common_speculative_io_adaptive_observation obs{};
+        obs.k_verified      = k;
+        obs.n_accepted      = k; // full acceptance in code/table regime
+        obs.d_unique        = 432;
+        obs.d_miss          = 0;
+        obs.d_io_ms         = 0.0f;
+        obs.window_width    = 160;
+        obs.window_max_rows = 8;
+        obs.n_kv            = 16384;
+        obs.draft_ms        = (k > 0) ? 22.0f : 0.0f;
+        obs.step_ms         = 45.0f + 10.0f * static_cast<float>(k) + obs.draft_ms;
+        if (k > 0) {
+            ++n_probes;
+        }
+        st.observe(cfg, obs, 5);
+    }
+    CHECK_MSG(n_probes >= 3, "Expected periodic k=1 probes at 16K to fire, got " + std::to_string(n_probes));
+    CHECK_MSG(st.k_cur >= 3, "Expected clean recovery out of k=0 when acceptance rises, got k=" + std::to_string(st.k_cur));
+}
+
+void test_io_adaptive_p_min_low_pruning() {
+    common_speculative_adaptive_config    adapt_cfg{};
+    adapt_cfg.enabled     = true;
+    adapt_cfg.n_base      = 5;
+    adapt_cfg.n_min_adapt = 3;
+    adapt_cfg.n_max_cap   = 6;
+    adapt_cfg.p_min_base  = 0.0f;
+    adapt_cfg.p_min_low   = 0.25f;
+    adapt_cfg.p_min_ext   = 0.40f;
+
+    common_speculative_io_adaptive_config io_cfg{};
+    common_speculative_io_adaptive_state  st{};
+    st.reset();
+
+    // Cold start (n_updates < 2): p_min_low must NOT trigger prematurely.
+    auto p0 = common_speculative_plan_step_io_adaptive(adapt_cfg, io_cfg, st, 5, -1.0f, 168, 8);
+    CHECK(std::fabs(p0.p_min - 0.0f) < 1e-6f);
+
+    // Feed low-acceptance observations (p_geo < 0.45): p_min_low (0.25) must engage!
+    for (int step = 0; step < 6; ++step) {
+        const auto obs = make_step_obs(5, (step % 3 == 0) ? 1 : 0, 2.0f, 0.5f, 70.0f, 0.97f, 168, 8);
+        st.observe(io_cfg, obs, 5);
+    }
+    CHECK(st.p_geo() < 0.45f);
+    auto p_low = common_speculative_plan_step_io_adaptive(adapt_cfg, io_cfg, st, 5, -1.0f, 168, 8);
+    CHECK_MSG(std::fabs(p_low.p_min - 0.25f) < 1e-6f,
+              "Expected p_min_low=0.25 when p_geo < 0.45, got " + std::to_string(p_low.p_min));
+
+    // Recover to high acceptance (p_geo >= 0.45): p_min must return to p_min_base (0.0).
+    for (int step = 0; step < 12; ++step) {
+        const auto obs = make_step_obs(5, 5, 2.0f, 0.5f, 70.0f, 0.97f, 168, 8);
+        st.observe(io_cfg, obs, 5);
+    }
+    CHECK(st.p_geo() >= 0.45f);
+    auto p_hi = common_speculative_plan_step_io_adaptive(adapt_cfg, io_cfg, st, 5, -1.0f, 168, 8);
+    CHECK_MSG(std::fabs(p_hi.p_min - 0.0f) < 1e-6f,
+              "Expected p_min=0.0 when p_geo >= 0.45, got " + std::to_string(p_hi.p_min));
 }
 
 void test_hysteresis_and_sanitization() {
@@ -501,6 +620,9 @@ int main() {
     test_low_w_code_preserves_depth();
     test_regime_switch_prose_to_code_and_back();
     test_high_w_zero_regression();
+    test_high_hit_low_acceptance_contracts();
+    test_high_hit_16k_attention_contracts_to_zero_and_recovers();
+    test_io_adaptive_p_min_low_pruning();
     test_hysteresis_and_sanitization();
     test_non_monotonic_kernel_valley_escape();
     test_min_draft_zero_periodic_probe_recovery();

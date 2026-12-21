@@ -866,8 +866,19 @@ static bool qsa_can_use_block_topk(
     }
 
     const uint8_t full_mask = (uint8_t) ((1u << r) - 1u);
-    std::vector<uint8_t> slot_mask((size_t) n_blocks, 0u);
-    for (int64_t j = 0; j < n_kv; ++j) {
+    // Fast-path: blocks [0, prefix_blks) are already verified dense-identity across both
+    // attn_cells and idx_cells for seq0 (pos_attn(j) == pos_idx(j) == j, !empty, sole seq0),
+    // so steady-state decode only scans the trailing O(ubatch) cells in [prefix_cells, used_p1).
+    const int64_t prefix_blks  = std::min<int64_t>(
+            n_blocks, mctx_hyb->get_qsa_identity_prefix_blks(seq0, (uint32_t) r, n_kv));
+    const int64_t prefix_cells = prefix_blks * r;
+    const int64_t tail_blocks  = n_blocks - prefix_blks;
+    const int64_t used_p1      = std::min<int64_t>(
+            n_kv, (int64_t) std::max(attn_cells.used_max_p1(), idx_cells.used_max_p1()));
+
+    auto & tail_slot_mask = mctx_hyb->scratch_qsa_topk_slot_mask();
+    tail_slot_mask.assign((size_t) tail_blocks, 0u);
+    for (int64_t j = prefix_cells; j < used_p1; ++j) {
         const bool a_empty = attn_cells.is_empty(j);
         const bool i_empty = idx_cells.is_empty(j);
         if (a_empty != i_empty) {
@@ -885,20 +896,22 @@ static bool qsa_can_use_block_topk(
             return false;
         }
         const int64_t b = (int64_t) pa / r;
-        if (b >= n_blocks) {
+        if (b < prefix_blks || b >= n_blocks) {
+            // b < prefix_blks collides with an already-full identity prefix block.
             return false;
         }
+        const size_t  tb  = (size_t) (b - prefix_blks);
         const uint8_t bit = (uint8_t) (1u << ((int64_t) pa % r));
-        if (slot_mask[(size_t) b] & bit) {
+        if (tail_slot_mask[tb] & bit) {
             return false;
         }
-        slot_mask[(size_t) b] |= bit;
+        tail_slot_mask[tb] |= bit;
     }
 
-    int64_t n_complete_before_bmin = 0;
     const int64_t b_min_clamped = std::min<int64_t>(b_min, n_blocks);
-    for (int64_t b = 0; b < b_min_clamped; ++b) {
-        if (slot_mask[(size_t) b] == full_mask) {
+    int64_t n_complete_before_bmin = std::min<int64_t>(b_min_clamped, prefix_blks);
+    for (int64_t b = prefix_blks; b < b_min_clamped; ++b) {
+        if (tail_slot_mask[(size_t) (b - prefix_blks)] == full_mask) {
             ++n_complete_before_bmin;
         }
     }
@@ -914,9 +927,11 @@ static bool qsa_can_use_block_topk(
             if (b_tail >= n_blocks) {
                 return false;
             }
-            const uint8_t need_mask = (uint8_t) ((1u << t_rem) - 1u);
-            if ((slot_mask[(size_t) b_tail] & need_mask) != need_mask) {
-                return false;
+            if (b_tail >= prefix_blks) {
+                const uint8_t need_mask = (uint8_t) ((1u << t_rem) - 1u);
+                if ((tail_slot_mask[(size_t) (b_tail - prefix_blks)] & need_mask) != need_mask) {
+                    return false;
+                }
             }
         }
     }
@@ -979,24 +994,64 @@ public:
             }
 
             const auto & idx_cells = mctx->get_idx()->get_kv()->get_cells(seq0);
-            std::vector<int32_t> filled((size_t) n_blocks, 0);
-            std::fill(dst_blk_cells, dst_blk_cells + r * n_blocks, 0);
+            const int64_t idx_used_p1 = std::min<int64_t>(n_kv, (int64_t) idx_cells.used_max_p1());
+            int64_t prefix_blks = std::min<int64_t>(
+                    n_blocks, mctx->get_qsa_identity_prefix_blks(seq0, ratio, n_kv));
+            auto & tail_filled = mctx->scratch_qsa_input_filled();
 
             bool oor = false;
-            for (int64_t j = 0; j < n_kv; ++j) {
-                if (idx_cells.is_empty(j)) {
-                    continue;
+            bool need_full_scan = (prefix_blks == 0);
+            if (!need_full_scan) {
+                const int64_t prefix_cells = prefix_blks * r;
+                std::memcpy(dst_blk_cells, mctx->get_qsa_identity_iota((uint32_t) prefix_cells),
+                        (size_t) prefix_cells * sizeof(int32_t));
+                if (r * n_blocks > prefix_cells) {
+                    std::memset(dst_blk_cells + prefix_cells, 0,
+                            (size_t) (r * n_blocks - prefix_cells) * sizeof(int32_t));
                 }
-                const llama_pos p = idx_cells.pos_get(j);
-                const int64_t   b = (int64_t) p / r;
-                if (b >= n_blocks) {
-                    oor = true;
-                    continue;
+                tail_filled.assign((size_t) (n_blocks - prefix_blks), 0);
+                for (int64_t j = prefix_cells; j < idx_used_p1; ++j) {
+                    if (idx_cells.is_empty(j)) {
+                        continue;
+                    }
+                    const llama_pos p = idx_cells.pos_get(j);
+                    const int64_t   b = (int64_t) p / r;
+                    if (b >= n_blocks) {
+                        oor = true;
+                        continue;
+                    }
+                    if (b < prefix_blks) {
+                        need_full_scan = true;
+                        break;
+                    }
+                    dst_blk_cells[b * r + ((int64_t) p % r)] = (int32_t) j;
+                    tail_filled[(size_t) (b - prefix_blks)]++;
                 }
-                dst_blk_cells[b * r + ((int64_t) p % r)] = (int32_t) j;
-                filled[(size_t) b]++;
+            }
+            if (need_full_scan) {
+                prefix_blks = 0;
+                oor = false;
+                tail_filled.assign((size_t) n_blocks, 0);
+                std::memset(dst_blk_cells, 0, (size_t) (r * n_blocks) * sizeof(int32_t));
+                for (int64_t j = 0; j < idx_used_p1; ++j) {
+                    if (idx_cells.is_empty(j)) {
+                        continue;
+                    }
+                    const llama_pos p = idx_cells.pos_get(j);
+                    const int64_t   b = (int64_t) p / r;
+                    if (b >= n_blocks) {
+                        oor = true;
+                        continue;
+                    }
+                    dst_blk_cells[b * r + ((int64_t) p % r)] = (int32_t) j;
+                    tail_filled[(size_t) b]++;
+                }
             }
             GGML_ASSERT(!oor && "qsa: cell position runs past the cell window");
+
+            auto blk_is_complete = [&](int64_t b) -> bool {
+                return b < prefix_blks || tail_filled[(size_t) (b - prefix_blks)] == r;
+            };
 
             if (use_blk_cache && upd_n_blocks > 0) {
                 mctx->set_input_qsa_upd(upd_blk_cells, upd_blk_pos, upd_blk_idxs, ratio);
@@ -1028,9 +1083,13 @@ public:
                     const int64_t b_tail = ((int64_t) ubatch->pos[i] + 1) / r;
                     const int64_t t_rem  = ((int64_t) ubatch->pos[i] + 1) % r;
                     float * brow = dst_bias + i * n_blocks;
-                    const int64_t b_lim = std::min<int64_t>(b_tail, n_blocks);
-                    for (int64_t b = 0; b < b_lim; ++b) {
-                        brow[b] = filled[(size_t) b] == r ? 0.0f : -INFINITY;
+                    const int64_t b_lim  = std::min<int64_t>(b_tail, n_blocks);
+                    const int64_t b_zero = std::min<int64_t>(b_lim, prefix_blks);
+                    if (b_zero > 0) {
+                        std::memset(brow, 0, (size_t) b_zero * sizeof(float));
+                    }
+                    for (int64_t b = b_zero; b < b_lim; ++b) {
+                        brow[b] = blk_is_complete(b) ? 0.0f : -INFINITY;
                     }
                     if (b_tail < n_blocks) {
                         brow[b_tail] = t_rem > 0 ? 1e9f : -INFINITY;
@@ -1060,8 +1119,12 @@ public:
 
             const int64_t b_min      = ((int64_t) p_min + 1) / r;
             const int64_t b_end_excl = std::min<int64_t>(((int64_t) p_max + 1) / r + 1, n_blocks);
-            for (int64_t b = 0; b < n_blocks; ++b) {
-                dst_base_blk_bias[b] = (b < b_min && filled[(size_t) b] == r) ? 0.0f : -INFINITY;
+            const int64_t b_zero     = std::min<int64_t>({ b_min, prefix_blks, n_blocks });
+            if (b_zero > 0) {
+                std::memset(dst_base_blk_bias, 0, (size_t) b_zero * sizeof(float));
+            }
+            for (int64_t b = b_zero; b < n_blocks; ++b) {
+                dst_base_blk_bias[b] = (b < b_min && blk_is_complete(b)) ? 0.0f : -INFINITY;
             }
 
             const int64_t n_delta_blk = std::max<int64_t>(0, b_end_excl - b_min);
@@ -1088,7 +1151,7 @@ public:
                     for (int64_t d = 0; d < m_blk; ++d) {
                         const int64_t b = dst_u_blk_idxs[d];
                         if (b < b_tail) {
-                            row[d] = filled[(size_t) b] == r ? 0.0f : -INFINITY;
+                            row[d] = blk_is_complete(b) ? 0.0f : -INFINITY;
                         } else if (b == b_tail && t_rem > 0) {
                             row[d] = 1e9f;
                         } else {
