@@ -847,15 +847,15 @@ private:
         if (!ctx_dft) {
             return {};
         }
-        const llama_model * dft_model = llama_get_model(ctx_dft.get());
-        const int32_t dft_n_swa = dft_model ? llama_model_n_swa(dft_model) : 0;
         std::string model_id = (!params_base.speculative.draft.mparams.path.empty()
                 ? params_base.speculative.draft.mparams.path
                 : params_base.model.path) +
             (params_base.kv_paged ? "|paged=1" : "|paged=0") +
-            "|swa=" + std::to_string(dft_n_swa) +
+            "|ctx_type=" + std::to_string((int) dft_ctx_type) +
+            "|swa=" + std::to_string(dft_n_swa_active) +
+            "|all_swa=" + std::to_string(dft_all_swa) +
             "|sink=" + std::to_string(dft_swa_sink) +
-            (params_base.swa_full ? "|swa_full=1" : "|swa_full=0");
+            (dft_swa_full ? "|swa_full=1" : "|swa_full=0");
         return llama_kv_snapshot_store::make_spec(
             ctx_dft.get(), model_id,
             params_base.speculative.draft.cache_type_k,
@@ -905,24 +905,32 @@ private:
         if (dft_pos_min < 0 || dft_pos_max < 0) {
             return false;
         }
-        if (draft_requires_kv_snapshot(n_tokens)) {
-            if (dft_all_swa == 0 && dft_pos_min != 0) {
-                return false;
-            }
-            const bool is_eagle3 = std::any_of(
-                params_base.speculative.types.begin(),
-                params_base.speculative.types.end(),
-                [](common_speculative_type t) {
-                    return t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3;
-                });
-            if (is_eagle3) {
-                return dft_pos_max + 1 == (llama_pos) n_tokens ||
-                       (n_tokens >= 2u && dft_pos_max + 2 == (llama_pos) n_tokens);
-            }
-            // DFlash/DSpark/MTP inject target hidden states for every prompt position [0..n_tokens-1].
-            return dft_pos_max + 1 == (llama_pos) n_tokens;
+        const bool is_eagle3 = std::any_of(
+            params_base.speculative.types.begin(),
+            params_base.speculative.types.end(),
+            [](common_speculative_type t) {
+                return t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3;
+            });
+        // Always verify both upper and lower KV bounds (even for draft-simple) so holey or
+        // partially-filled draft caches are never persisted as valid paired snapshots.
+        const bool pos_max_ok = is_eagle3
+            ? (dft_pos_max + 1 == (llama_pos) n_tokens ||
+               (n_tokens >= 2u && dft_pos_max + 2 == (llama_pos) n_tokens))
+            : (dft_pos_max + 1 == (llama_pos) n_tokens);
+        if (!pos_max_ok) {
+            return false;
         }
-        return true;
+        if (dft_n_swa_active == 0) {
+            return dft_pos_min == 0;
+        }
+        // Active SWA draft (all-SWA or interleaved):
+        // - With attention sinks, sink positions [0..dft_swa_sink-1] stay pinned so pos_min == 0.
+        // - Without sinks, the active SWA window must cover [max(0, pos_max + 1 - dft_n_swa_active)..pos_max].
+        if (dft_swa_sink > 0) {
+            return dft_pos_min == 0;
+        }
+        const llama_pos max_allowed_pos_min = std::max<llama_pos>(0, (dft_pos_max + 1) - dft_n_swa_active);
+        return dft_pos_min <= max_allowed_pos_min;
     }
 
     bool is_checkpoint_usable(
@@ -1084,6 +1092,7 @@ private:
             });
 
         const bool require_strict_prefix = (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART);
+        const bool require_dft = draft_requires_kv_snapshot(raw_prompt.size());
 
         for (const auto & e : entries) {
             if (e.spec_hash != want_spec_hash ||
@@ -1098,7 +1107,6 @@ private:
             if (require_strict_prefix ? (e.n_tokens >= raw_prompt.size()) : (e.n_tokens > raw_prompt.size())) {
                 continue;
             }
-            const bool require_dft = draft_requires_kv_snapshot(e.n_tokens);
             if (require_dft &&
                 (!e.has_draft() ||
                  e.dft_spec_hash != want_dft_spec_hash ||
@@ -1339,13 +1347,19 @@ private:
     int32_t n_swa = 0;
     int32_t n_swa_sink = 0;
 
+    // Non-zero when the draft model has active SWA (all-SWA or interleaved) and draft swa_full is off.
+    int32_t dft_n_swa_active = 0;
     // Non-zero when the draft model is pure standard-SWA across all layers (e.g. DFlash2 SWA=2048)
     // and swa_full is off, enabling 100%-lossless SWA-masked prefix skip during prompt prefill.
     int32_t dft_all_swa = 0;
     // Non-zero whenever the draft model uses standard SWA attention sinks (all-SWA or interleaved)
     // and swa_full is off, protecting sink positions during context shift, cache reuse, and rollback.
     int32_t dft_swa_sink = 0;
-    bool    dft_is_dflash_non_a4 = false;
+    // Effective swa_full and ctx_type captured at draft context init (before params_base.swa_full
+    // may be cleared for non-SWA target models).
+    bool               dft_swa_full = false;
+    llama_context_type dft_ctx_type = LLAMA_CONTEXT_TYPE_DEFAULT;
+    bool               dft_is_dflash_non_a4 = false;
 
     // slots / clients
     std::vector<server_slot> slots;
@@ -1412,6 +1426,12 @@ private:
         spec.reset();
         ctx_dft.reset();
         model_dft.reset();
+        dft_n_swa_active = 0;
+        dft_all_swa = 0;
+        dft_swa_sink = 0;
+        dft_swa_full = false;
+        dft_ctx_type = LLAMA_CONTEXT_TYPE_DEFAULT;
+        dft_is_dflash_non_a4 = false;
 
         llama_init.reset();
 
@@ -1857,7 +1877,10 @@ private:
 
             ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft.get());
             dft_is_dflash_non_a4 = is_dflash_non_a4;
+            dft_swa_full = cparams.swa_full;
+            dft_ctx_type = cparams.ctx_type;
             const int32_t dft_n_swa = !cparams.swa_full ? llama_model_n_swa(model_dft.get()) : 0;
+            dft_n_swa_active = dft_n_swa;
             dft_all_swa = (dft_n_swa > 0 && llama_model_is_all_swa(model_dft.get()))
                 ? dft_n_swa
                 : 0;
@@ -1889,6 +1912,9 @@ private:
 
             ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft.get());
             dft_is_dflash_non_a4 = false;
+            dft_swa_full = cparams_mtp.swa_full;
+            dft_ctx_type = cparams_mtp.ctx_type;
+            dft_n_swa_active = 0;
             dft_all_swa = 0;
             dft_swa_sink = 0;
 
@@ -2040,6 +2066,12 @@ private:
             }
         } else {
             ctx_dft.reset();
+            dft_n_swa_active = 0;
+            dft_all_swa = 0;
+            dft_swa_sink = 0;
+            dft_swa_full = false;
+            dft_ctx_type = LLAMA_CONTEXT_TYPE_DEFAULT;
+            dft_is_dflash_non_a4 = false;
         }
 
         for (int i = 0; i < params_base.n_parallel; i++) {

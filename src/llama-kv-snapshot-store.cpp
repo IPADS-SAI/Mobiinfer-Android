@@ -1480,9 +1480,13 @@ bool llama_kv_snapshot_store::load_session_snapshot(
                            __func__, key.c_str(), dft_nread, dft_loaded_n_tokens, rec.n_tokens);
             llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
             if (dft_nread > 0) {
-                // Corrupt token payload mismatch after load -> remove corrupt entry
+                // Corrupt/mismatched draft token payload after load: roll back restored target
+                // state, remove the corrupt entry, and return immediately (never use erased `it`).
+                llama_memory_seq_rm(llama_get_memory(ctx), seq_id, -1, -1);
                 remove_entry_and_file_locked(key, /*count_as_corrupt=*/true);
                 persist_index_locked();
+                misses_++;
+                return false;
             }
             if (require_draft) {
                 llama_memory_seq_rm(llama_get_memory(ctx), seq_id, -1, -1);
