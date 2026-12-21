@@ -176,7 +176,8 @@ bool htp_kparams_solve_top_k_mask(
     const struct ggml_tensor * blocks,
     const struct ggml_tensor * extra,
     const struct ggml_tensor * dst,
-    struct htp_top_k_mask_kernel_params * kparams
+    struct htp_top_k_mask_kernel_params * kparams,
+    bool block_pick = false
 );
 
 bool htp_kparams_solve_lightning_indexer_ex(

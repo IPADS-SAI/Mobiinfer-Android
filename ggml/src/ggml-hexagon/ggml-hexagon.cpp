@@ -2613,12 +2613,14 @@ struct ggml_hexagon_opbatch {
 
     bool try_fuse_top_k_mask() {
         if (n_ops < 4 || n_tens + 2u > n_tens_max) return false;
-        uint32_t flags_buf[4];
-        const unsigned int start = n_ops - 4u;
-        for (unsigned int i = 0; i < 4u; ++i) {
+        const unsigned int max_win = (n_tens + 6u <= n_tens_max) ? 12u : 4u;
+        uint32_t flags_buf[12];
+        const unsigned int start = n_ops > max_win ? (n_ops - max_win) : 0u;
+        const unsigned int count = n_ops - start;
+        for (unsigned int i = 0; i < count; ++i) {
             flags_buf[i] = h_ops[start + i].flags;
         }
-        unsigned int sub_n = 4u;
+        unsigned int sub_n = count;
         if (!htp_fusion_try_fuse_top_k_mask(sess, &ops[start], sub_n, flags_buf)) {
             return false;
         }

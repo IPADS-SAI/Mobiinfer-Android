@@ -3767,7 +3767,8 @@ bool htp_kparams_solve_top_k_mask(
     const struct ggml_tensor * blocks,
     const struct ggml_tensor * extra,
     const struct ggml_tensor * dst,
-    struct htp_top_k_mask_kernel_params * kparams
+    struct htp_top_k_mask_kernel_params * kparams,
+    bool block_pick
 ) {
     memset(kparams, 0, sizeof(*kparams));
 
@@ -3812,10 +3813,23 @@ bool htp_kparams_solve_top_k_mask(
     S.has_score     = score  ? 1 : 0;
     S.has_blocks    = blocks ? 1 : 0;
     S.mask_resident = ggml_nrows(mask) == 1 ? 1 : 0;
+    S.block_pick    = block_pick ? 1 : 0;
 
     // empty inputs would give out-of-range gathers and zero-length DMA rows: leave them to the CPU
     if (S.n_kv == 0 || total_rows == 0 || S.n_pick == 0 || S.n_top == 0 || (blocks && S.n_blk == 0) || (extra && S.n_extra == 0)) {
         return false;
+    }
+    if (block_pick) {
+        if (!score || !blocks || !extra) {
+            return false;
+        }
+        if ((uint32_t) score->ne[0] != S.n_pick || S.n_blk < 2u || S.n_blk > 8u || S.n_extra < S.n_blk) {
+            return false;
+        }
+        const uint32_t expect_k_blk = (S.n_extra + S.n_blk - 1u) / S.n_blk + 1u;
+        if (S.n_top != expect_k_blk || S.n_top < 3u) {
+            return false;
+        }
     }
 
     // PICKS for one row with a resident mask when its single row tile fits, ROWS otherwise
@@ -3846,8 +3860,9 @@ bool htp_kparams_solve_top_k_mask(
     }
 
     // compact kernel_params fields: sizes and offsets in HTP_TOP_K_MASK_UNIT bytes as u16, all multiples of the unit
-    const uint64_t off_extra = htp_top_k_mask_rowin_off_extra(S.n_top);
-    const uint64_t off_score = htp_top_k_mask_rowin_off_score(S.n_top, S.n_extra);
+    const uint32_t extra_vtcm = block_pick ? 32u : S.n_extra;
+    const uint64_t off_extra  = htp_top_k_mask_rowin_off_extra(S.n_top);
+    const uint64_t off_score  = htp_top_k_mask_rowin_off_score(S.n_top, extra_vtcm);
     if (L.rowin_bytes > u16_max || L.tile_bytes > u16_max || off_extra > u16_max || off_score > u16_max || L.off_scratch > u16_max) {
         return false;
     }
@@ -3858,8 +3873,9 @@ bool htp_kparams_solve_top_k_mask(
     kparams->flags        = (dst->type == GGML_TYPE_F16 ? HTP_TOP_K_MASK_F16 : 0) |
                             (score  ? HTP_TOP_K_MASK_HAS_SCORE  : 0) |
                             (blocks ? HTP_TOP_K_MASK_HAS_BLOCKS : 0) |
-                            (extra  ? HTP_TOP_K_MASK_HAS_EXTRA  : 0) |
-                            (S.mask_resident ? HTP_TOP_K_MASK_MASK_RESIDENT : 0);
+                            ((extra && !block_pick) ? HTP_TOP_K_MASK_HAS_EXTRA : 0) |
+                            (S.mask_resident ? HTP_TOP_K_MASK_MASK_RESIDENT : 0) |
+                            (block_pick ? HTP_TOP_K_MASK_BLOCK_PICK : 0);
     kparams->elem_size    = (uint8_t) elem_size;
     kparams->vtcm_size    = (uint32_t) L.total_bytes;
     kparams->n_kv         = S.n_kv;
@@ -3890,7 +3906,7 @@ bool htp_kparams_solve_top_k_mask(
         kparams->u.picks.picks_per_hvx    = (uint32_t) hex_round_up((S.n_top + n_hvx - 1) / n_hvx, 32);
         kparams->u.picks.blocks_slice_u   = slice(L.blocks_bytes);
         kparams->u.picks.top_slice_u      = slice((uint64_t) S.n_top * 4);
-        kparams->u.picks.extra_slice_u    = slice((uint64_t) S.n_extra * 4);
+        kparams->u.picks.extra_slice_u    = slice((uint64_t) (block_pick ? S.n_blk : S.n_extra) * 4);
         kparams->u.picks.score_slice_u    = slice(kparams->score_bytes);
         kparams->u.picks.flags_slice_u    = slice(L.tile_bytes);
     } else {
@@ -5954,7 +5970,8 @@ bool htp_kparams_solve(
         const ggml_tensor * src2 = node.inputs.size() > 2 ? node.inputs[2] : nullptr;
         const ggml_tensor * src3 = node.inputs.size() > 3 ? node.inputs[3] : nullptr;
         const ggml_tensor * src4 = node.inputs.size() > 4 ? node.inputs[4] : nullptr;
-        return htp_kparams_solve_top_k_mask(sess, src0, src1, src2, src3, src4, dst, node.kparams<htp_top_k_mask_kernel_params>());
+        const bool block_pick    = (node.params[0] != 0);
+        return htp_kparams_solve_top_k_mask(sess, src0, src1, src2, src3, src4, dst, node.kparams<htp_top_k_mask_kernel_params>(), block_pick);
     }
 
     return htp_kparams_solve(sess, node.node, node.kernel_params);
