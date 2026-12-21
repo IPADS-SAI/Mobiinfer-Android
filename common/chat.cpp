@@ -2129,9 +2129,15 @@ static common_chat_params common_chat_params_init_minicpm5(const common_chat_tem
         }
 
         if (has_response_format) {
+            auto thinking_for_rf = (!extract_reasoning && inputs.enable_thinking)
+                ? p.optional(p.content(
+                      p.optspace(THINK_START + "\n") +
+                      p.until(THINK_END) +
+                      p.optspace("\n" + THINK_END + "\n\n")))
+                : reasoning;
             auto response_format = p.rule("response-format",
                 p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)));
-            return gen_prefix + reasoning + p.space() + p.choice({
+            return gen_prefix + thinking_for_rf + p.space() + p.choice({
                 p.literal("```json") + p.space() + response_format + p.space() + p.literal("```"),
                 response_format,
             }) + p.space() + end;
@@ -2160,25 +2166,23 @@ static common_chat_params common_chat_params_init_minicpm5(const common_chat_tem
                 for (const auto & [param_name, param_schema] : props.items()) {
                     const bool is_string = schema_info.resolves_to_string(param_schema);
 
-                    auto arg_val = is_string
-                        ? p.choice({
-                              p.space() + p.literal(CDATA_START) +
-                                  p.tool_arg_string_value(until_cdata_end) +
-                                  p.literal(CDATA_END) + p.space(),
-                              p.tool_arg_string_value(until_param_end),
-                          })
-                        : p.choice({
-                              p.space() + p.literal(CDATA_START) + p.space() +
-                                  p.tool_arg_json_value(p.schema(p.json(),
-                                                                 "tool-" + name + "-arg-" + param_name + "-schema",
-                                                                 param_schema, false)) +
-                                  p.space() + p.literal(CDATA_END) + p.space(),
-                              p.space() +
-                                  p.tool_arg_json_value(p.schema(p.json(),
-                                                                 "tool-" + name + "-arg-" + param_name + "-schema",
-                                                                 param_schema, false)) +
-                                  p.space(),
-                          });
+                    auto arg_val = [&]() {
+                        if (is_string) {
+                            return p.choice({
+                                p.space() + p.literal(CDATA_START) +
+                                    p.tool_arg_string_value(until_cdata_end) +
+                                    p.literal(CDATA_END) + p.space(),
+                                p.tool_arg_string_value(until_param_end),
+                            });
+                        }
+                        auto json_val = p.tool_arg_json_value(p.schema(
+                            p.json(), "tool-" + name + "-arg-" + param_name + "-schema", param_schema, false));
+                        return p.choice({
+                            p.space() + p.literal(CDATA_START) + p.space() + json_val +
+                                p.space() + p.literal(CDATA_END) + p.space(),
+                            p.space() + json_val + p.space(),
+                        });
+                    }();
 
                     auto arg = p.tool_arg(
                         p.tool_arg_open(p.literal(PARAM_START) +
@@ -2203,15 +2207,15 @@ static common_chat_params common_chat_params_init_minicpm5(const common_chat_tem
         const bool require_tools = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
 
         common_peg_parser tool_calls = inputs.parallel_tool_calls
-            ? p.trigger_rule("tool-call", tool_choice + p.zero_or_more(p.space() + tool_choice))
-            : p.trigger_rule("tool-call", tool_choice);
+            ? p.trigger_rule("tool-call", tool_choice + p.zero_or_more(p.space() + tool_choice) + p.space())
+            : p.trigger_rule("tool-call", tool_choice + p.space());
 
         if (!require_tools) {
             tool_calls = p.optional(tool_calls);
         }
 
         auto content_before_tools = p.content(p.until(FUNC_START));
-        return gen_prefix + reasoning + content_before_tools + tool_calls + p.space() + end;
+        return gen_prefix + reasoning + content_before_tools + tool_calls + end;
     });
 
     data.parser = parser.save();

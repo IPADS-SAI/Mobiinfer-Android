@@ -890,6 +890,43 @@ const func_builtins & value_bool_t::get_builtins() const {
     throw not_implemented_exception("Array unique builtin not implemented");
 }
 
+static value array_extrema(const func_args & args, const char * name, value_compare_op op) {
+    args.ensure_count(1, 3);
+    if (!is_val<value_array>(args.get_pos(0))) {
+        throw raised_exception(std::string(name) + ": first argument must be an array");
+    }
+    const auto & arr = args.get_pos(0)->as_array();
+    if (arr.empty()) {
+        return mk_val<value_undefined>();
+    }
+    value attribute = args.get_kwarg_or_pos("attribute", 2);
+    const bool has_attr = !attribute->is_undefined() && !attribute->is_none();
+    const bool attr_is_int = has_attr && is_val<value_int>(attribute);
+    const int64_t attr_int = attr_is_int ? attribute->as_int() : 0;
+    auto get_key = [&](const value & item) -> value {
+        if (!has_attr) {
+            return item;
+        }
+        if (attr_is_int && is_val<value_array>(item)) {
+            return item->at(attr_int);
+        }
+        if (!attr_is_int && is_val<value_object>(item)) {
+            return item->at(attribute);
+        }
+        throw raised_exception(std::string(name) + ": unsupported object attribute lookup on " + item->type());
+    };
+    size_t best_idx = 0;
+    value best_key = get_key(arr[0]);
+    for (size_t i = 1; i < arr.size(); ++i) {
+        value cur_key = get_key(arr[i]);
+        if (value_compare(cur_key, best_key, op)) {
+            best_idx = i;
+            best_key = std::move(cur_key);
+        }
+    }
+    return arr[best_idx];
+}
+
 const func_builtins & value_array_t::get_builtins() const {
     static const func_builtins builtins = {
         {"default", default_value},
@@ -1090,76 +1127,10 @@ const func_builtins & value_array_t::get_builtins() const {
             return is_val<value_tuple>(val) ? mk_val<value_tuple>(std::move(arr)) : mk_val<value_array>(std::move(arr));
         }},
         {"min", [](const func_args & args) -> value {
-            args.ensure_count(1, 3);
-            if (!is_val<value_array>(args.get_pos(0))) {
-                throw raised_exception("min: first argument must be an array");
-            }
-            const auto & arr = args.get_pos(0)->as_array();
-            if (arr.empty()) {
-                return mk_val<value_undefined>();
-            }
-            value attribute = args.get_kwarg_or_pos("attribute", 2);
-            const bool has_attr = !attribute->is_undefined();
-            const bool attr_is_int = has_attr && is_val<value_int>(attribute);
-            const int64_t attr_int = attr_is_int ? attribute->as_int() : 0;
-            auto get_key = [&](const value & item) -> value {
-                if (!has_attr) {
-                    return item;
-                }
-                if (attr_is_int && is_val<value_array>(item)) {
-                    return item->at(attr_int);
-                }
-                if (!attr_is_int && is_val<value_object>(item)) {
-                    return item->at(attribute);
-                }
-                throw raised_exception("min: unsupported object attribute lookup on " + item->type());
-            };
-            size_t best_idx = 0;
-            value best_key = get_key(arr[0]);
-            for (size_t i = 1; i < arr.size(); ++i) {
-                value cur_key = get_key(arr[i]);
-                if (value_compare(cur_key, best_key, value_compare_op::lt)) {
-                    best_idx = i;
-                    best_key = std::move(cur_key);
-                }
-            }
-            return arr[best_idx];
+            return array_extrema(args, "min", value_compare_op::lt);
         }},
         {"max", [](const func_args & args) -> value {
-            args.ensure_count(1, 3);
-            if (!is_val<value_array>(args.get_pos(0))) {
-                throw raised_exception("max: first argument must be an array");
-            }
-            const auto & arr = args.get_pos(0)->as_array();
-            if (arr.empty()) {
-                return mk_val<value_undefined>();
-            }
-            value attribute = args.get_kwarg_or_pos("attribute", 2);
-            const bool has_attr = !attribute->is_undefined();
-            const bool attr_is_int = has_attr && is_val<value_int>(attribute);
-            const int64_t attr_int = attr_is_int ? attribute->as_int() : 0;
-            auto get_key = [&](const value & item) -> value {
-                if (!has_attr) {
-                    return item;
-                }
-                if (attr_is_int && is_val<value_array>(item)) {
-                    return item->at(attr_int);
-                }
-                if (!attr_is_int && is_val<value_object>(item)) {
-                    return item->at(attribute);
-                }
-                throw raised_exception("max: unsupported object attribute lookup on " + item->type());
-            };
-            size_t best_idx = 0;
-            value best_key = get_key(arr[0]);
-            for (size_t i = 1; i < arr.size(); ++i) {
-                value cur_key = get_key(arr[i]);
-                if (value_compare(cur_key, best_key, value_compare_op::gt)) {
-                    best_idx = i;
-                    best_key = std::move(cur_key);
-                }
-            }
-            return arr[best_idx];
+            return array_extrema(args, "max", value_compare_op::gt);
         }},
         {"unique", array_unique_not_implemented},
     };

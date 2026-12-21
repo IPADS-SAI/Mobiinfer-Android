@@ -3694,13 +3694,71 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             })
             .run();
 
-        // Tool call with array parameter (JSON-formatted)
-        tst.test("<function name=\"todo_list\"><param name=\"todos\">[\"buy milk\",\"walk dog\"]</param></function>")
+        // Tool call with array parameter (JSON-formatted) and trailing newline (lazy GBNF trailing space)
+        tst.test("<function name=\"todo_list\"><param name=\"todos\">[\"buy milk\",\"walk dog\"]</param></function>\n")
             .enable_thinking(false)
             .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
             .tools({ todo_list })
             .expect_tool_calls({
                 { "todo_list", R"({"todos": ["buy milk", "walk dog"]})", {} },
+            })
+            .run();
+
+        // tool_choice == REQUIRED (non-lazy GBNF)
+        tst.test("<function name=\"get_time\"><param name=\"city\">London</param></function>\n")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .tool_choice(COMMON_CHAT_TOOL_CHOICE_REQUIRED)
+            .tools({ get_time_tool })
+            .expect_tool_calls({
+                { "get_time", R"({"city": "London"})", {} },
+            })
+            .run();
+
+        // tool_choice == NONE with tools declared treats output as plain content
+        tst.test("<function name=\"get_time\"><param name=\"city\">London</param></function>")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .tool_choice(COMMON_CHAT_TOOL_CHOICE_NONE)
+            .tools({ get_time_tool })
+            .expect_content("<function name=\"get_time\"><param name=\"city\">London</param></function>")
+            .run();
+
+        // response_format + reasoning_format == NONE + enable_thinking == true
+        tst.test("Planning JSON\n</think>\n\n{\"name\": \"Alice\", \"age\": 30}")
+            .enable_thinking(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_NONE)
+            .json_schema(R"({"type": "object", "properties": {"name": {"type": "string"}, "age": {"type": "integer"}}, "required": ["name", "age"]})")
+            .expect_content("<think>\nPlanning JSON\n</think>\n\n{\"name\": \"Alice\", \"age\": 30}")
+            .run();
+
+        // CDATA containing literal '</param>'
+        tst.test("<function name=\"python\"><param name=\"code\"><![CDATA[s = \"</param>\"]]></param></function>")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .tools({ python_tool })
+            .expect_tool_calls({
+                { "python", R"({"code": "s = \"</param>\""})", {} },
+            })
+            .run();
+
+        // Non-CDATA string param containing literal ']]>'
+        tst.test("<function name=\"get_time\"><param name=\"city\">a]]>b</param></function>")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .tools({ get_time_tool })
+            .expect_tool_calls({
+                { "get_time", R"({"city": "a]]>b"})", {} },
+            })
+            .run();
+
+        // Empty string parameter <param name="city"></param>
+        tst.test("<function name=\"get_time\"><param name=\"city\"></param></function>")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .tools({ get_time_tool })
+            .expect_tool_calls({
+                { "get_time", R"({"city": ""})", {} },
             })
             .run();
 
