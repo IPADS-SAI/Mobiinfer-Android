@@ -73,7 +73,7 @@ object ModelPrefsStore {
     private const val MEMORY_RESERVE_MB = 3072
 
     const val MIN_CONTEXT_SIZE = 1024
-    const val DEFAULT_CONTEXT_SIZE = 4096
+    const val DEFAULT_CONTEXT_SIZE = 16_384
     const val MAX_CONTEXT_SIZE = 16384
     const val MAX_LONG_CONTEXT_SIZE = 32768
     const val MAX_ULTRA_LONG_CONTEXT_SIZE = 131072

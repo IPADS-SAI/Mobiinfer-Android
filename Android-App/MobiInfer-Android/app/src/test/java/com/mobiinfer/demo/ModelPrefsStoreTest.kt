@@ -112,7 +112,7 @@ class ModelPrefsStoreTest {
             ModelPrefsStore.seedDeviceDefaults(prefs, "SM8850", ram)
             assertEquals(11200, ModelPrefsStore.getMemoryBudgetMb(prefs, 12800))
             assertTrue(ModelPrefsStore.isElasticResizeEnabled(prefs))
-            assertEquals(4096, ModelPrefsStore.getContextSize(prefs, 16384))
+            assertEquals(16384, ModelPrefsStore.getContextSize(prefs, 16384))
         }
         for ((soc, ram) in listOf("SM8850" to 12 * gib, "SM8750" to 16 * gib, "" to 24 * gib)) {
             val prefs = FakeSharedPreferences()
@@ -313,12 +313,13 @@ class ModelPrefsStoreTest {
     @Test
     fun contextSizeElasticResizeAndDmaPacingRoundTrip() {
         val prefs = FakeSharedPreferences()
-        assertEquals(ModelPrefsStore.DEFAULT_CONTEXT_SIZE, ModelPrefsStore.getContextSize(prefs, 32768))
+        assertEquals(16384, ModelPrefsStore.getContextSize(prefs, 32768))
+        assertEquals(4096, ModelPrefsStore.getContextSize(prefs, 4096))
         assertTrue(ModelPrefsStore.isElasticResizeEnabled(prefs))
         assertFalse(ModelPrefsStore.isForegroundDmaPacingEnabled(prefs))
 
-        ModelPrefsStore.setContextSize(prefs, 32768, 16384)
-        assertEquals(16384, ModelPrefsStore.getContextSize(prefs, 32768))
+        ModelPrefsStore.setContextSize(prefs, 32768, 4096)
+        assertEquals(4096, ModelPrefsStore.getContextSize(prefs, 32768))
         assertTrue(ModelPrefsStore.consumeRuntimeReloadPending(prefs))
 
         // 1M streaming context round-trip and clean downsizing clamp when switching to 128K model

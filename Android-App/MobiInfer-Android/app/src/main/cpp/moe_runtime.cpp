@@ -1497,9 +1497,9 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     const std::string expert_arch = probe_experts_bundle(experts, probe, min_quant_group_layers);
     const bool is_minicpm5 = (model_filename == "minicpm5-les-hexagon.gguf") ||
                              (expert_arch == "minicpm5_moe");
-    const int requested_ctx = cfg_ctx_size > 0 ? cfg_ctx_size : (context_size > 0 ? context_size : 4096);
+    const int requested_ctx = cfg_ctx_size > 0 ? cfg_ctx_size : context_size;
     probe.context_size = moe_clamp_context_size(
-            requested_ctx, qwen4, qwen35, low_vmem, phys_bytes, is_minicpm5);
+            requested_ctx, qwen4, qwen35, phys_bytes, is_minicpm5);
     if (probe.context_size != requested_ctx) {
         LOGw("MoE runtime: clamping context_size %d -> %d (qwen4=%d qwen35=%d minicpm5=%d low_vmem=%d ram_gb=%.1f)",
              requested_ctx, probe.context_size, qwen4 ? 1 : 0, qwen35 ? 1 : 0, is_minicpm5 ? 1 : 0,

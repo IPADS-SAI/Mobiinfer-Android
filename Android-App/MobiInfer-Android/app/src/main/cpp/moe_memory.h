@@ -120,7 +120,6 @@ inline bool moe_should_use_streaming_kv(int context_size, bool is_qwen4, bool lo
 }
 
 // Clamp requested context length to safe architecture + device-RAM ceilings:
-// - low_vmem (Hexagon v73 and older): 4K
 // - non-Qwen4/non-Qwen3.5/non-MiniCPM5 models: 32K
 // - Qwen3.5 & MiniCPM5-15B-A2.5B: 128K
 // - Qwen4: up to 1M (1,048,576) on >= 16 GB devices, 256K on 12 GB devices, 128K on < 12 GB devices
@@ -128,13 +127,9 @@ inline int moe_clamp_context_size(
         int     requested_ctx,
         bool    is_qwen4,
         bool    is_qwen35,
-        bool    low_vmem,
-        int64_t phys_ram_bytes = 0,
+        int64_t phys_ram_bytes,
         bool    is_minicpm5 = false) {
-    int ctx = requested_ctx > 0 ? requested_ctx : 4096;
-    if (low_vmem) {
-        return std::min(ctx, 4096);
-    }
+    const int ctx = requested_ctx > 0 ? requested_ctx : 16384;
     if (!is_qwen4 && !is_qwen35 && !is_minicpm5) {
         return std::min(ctx, kMaxHybridLongContextSize);
     }
@@ -594,7 +589,15 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
         plan.total_slots = min_low_slots;
         plan.verify_rows = 1;
         plan.phase_reuse = true;
-        plan.fixed_bytes = 4650000000LL;
+        // The fixed baseline includes 4K. Non-paged KV grows with the full
+        // requested context, except for the fixed-window draft.
+        const int64_t extra_tokens = std::max<int64_t>(0, int64_t(probe.context_size) - 4096);
+        auto kv_probe = probe;
+        if (probe.draft_swa) {
+            kv_probe.draft_n_max = 0;
+        }
+        plan.extra_ctx_bytes = moe_byte_product(extra_tokens, moe_kv_bytes_per_token(kv_probe, probe.kv_q8_0));
+        plan.fixed_bytes = moe_byte_sum(4650000000LL, plan.extra_ctx_bytes);
         plan.pool_bytes = moe_byte_product(plan.total_slots, slot_bytes);
         plan.estimated_bytes = moe_byte_sum(plan.fixed_bytes, plan.pool_bytes);
         plan.decode_estimated_bytes = plan.estimated_bytes;

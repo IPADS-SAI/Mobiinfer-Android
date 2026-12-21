@@ -2125,7 +2125,7 @@ class LlamaEngine private constructor(
                 loadedElasticResize = elasticEnabled
                 loadedMemoryBudgetMb = effectiveBudgetMb
                 loadedContextSize = requestedContextSize
-                loadedKvPaged = requestedContextSize > DEFAULT_CONTEXT_SIZE
+                loadedKvPaged = PrefillProgress.usesPagedKvCache(requestedContextSize)
                 setImageTokenLimitsNative(modelInfo.imageMinTokens, modelInfo.imageMaxTokens)
                 setElasticResizeEnabledNative(elasticEnabled)
                 setEnableThinkingNative(getEnableThinking(context))
@@ -2182,7 +2182,7 @@ class LlamaEngine private constructor(
                 }
                 val authoritativeKvPaged = MemoryPressureController.parseKvPagedActiveFromStats(
                     statsJson = runCatching { nativeMoeStats() }.getOrNull(),
-                    fallback = requestedContextSize > DEFAULT_CONTEXT_SIZE,
+                    fallback = PrefillProgress.usesPagedKvCache(requestedContextSize),
                 )
                 if (authoritativeKvPaged != loadedKvPaged) {
                     Log.i(
