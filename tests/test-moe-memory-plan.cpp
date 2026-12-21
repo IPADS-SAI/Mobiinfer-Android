@@ -353,6 +353,10 @@ static void test_vision_stepdown_and_context_scaling() {
         CHECK(moe_should_use_q8_kv(16384, false),  "16k uses Q8_0 KV");
         CHECK(moe_should_use_q8_kv(32768, false),  "32k uses Q8_0 KV");
         CHECK(!moe_should_use_q8_kv(16384, true),  "low_vmem never enables Q8_0 KV");
+        CHECK(!moe_should_use_q8_kv(2048, false, /*is_minicpm5=*/true), "MiniCPM5 2k stays F16");
+        CHECK(moe_should_use_q8_kv(4096, false, /*is_minicpm5=*/true),  "MiniCPM5 4k uses Q8_0 KV");
+        CHECK(moe_should_use_q8_kv(8192, false, /*is_minicpm5=*/true),  "MiniCPM5 8k uses Q8_0 KV");
+        CHECK(!moe_should_use_q8_kv(4096, true, /*is_minicpm5=*/true),  "MiniCPM5 low_vmem 4k stays F16");
 
         // Auto on-demand paged KV policy (>4K auto-enabled with page=256, init=2; overridable via runtime.json & env)
         CHECK(!moe_should_use_paged_kv(2048),  "2k disables auto paged KV");
@@ -1103,7 +1107,7 @@ static void test_minicpm5_15b_moe() {
         p.is_qwen4 = false;
         p.is_minicpm5 = true;
         p.is_hybrid_gdn = false;
-        p.kv_q8_0 = moe_should_use_q8_kv(ctx, /*low_vmem=*/false);
+        p.kv_q8_0 = moe_should_use_q8_kv(ctx, /*low_vmem=*/false, /*is_minicpm5=*/true);
         p.kv_paged = moe_should_use_paged_kv(ctx, /*low_vmem=*/false, budget_mb);
         p.phase_reuse = !elastic;
         p.chunk_paging = elastic;

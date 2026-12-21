@@ -131,6 +131,20 @@ public:
     std::vector<uint8_t>  & scratch_qsa_plan_slot_mask() const { return qsa_plan_slot_mask; }
     std::vector<int32_t>  & scratch_qsa_input_blk_of() const   { return qsa_input_blk_of; }
     std::vector<int32_t>  & scratch_qsa_input_filled() const   { return qsa_input_filled; }
+    std::vector<uint8_t>  & scratch_qsa_topk_slot_mask() const { return qsa_topk_slot_mask; }
+
+    // Incremental dense-identity prefix [0, n_cells) verified across BOTH mem_attn and mem_idx
+    // for a single sequence (every j in [0, n_cells) has !empty, sole seq==seq_id, pos_attn==pos_idx==j).
+    // Lets qsa_can_use_block_topk() and llm_graph_input_qsa::set_input() scan only O(ubatch) tail cells.
+    void     qsa_id_prefix_reset();
+    void     qsa_id_prefix_invalidate_range(llama_seq_id seq_id, llama_pos p0, llama_pos p1);
+    void     update_qsa_identity_prefix(
+            const llama_ubatch & ubatch,
+            const llama_kv_cache::slot_info & sinfo_attn,
+            const llama_kv_cache::slot_info & sinfo_idx,
+            uint32_t n_stream);
+    uint32_t get_qsa_identity_prefix_cells(llama_seq_id seq_id) const;
+    const int32_t * get_qsa_identity_iota(uint32_t n_cells) const;
 
 private:
     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
@@ -189,10 +203,18 @@ private:
     std::map<uint32_t, blk_ratio_state>  blk_states;
     std::vector<uint32_t>                blk_ratios;
 
+    struct qsa_identity_prefix_state {
+        llama_seq_id seq_id  = -1;
+        uint32_t     n_cells = 0;
+    };
+    qsa_identity_prefix_state            qsa_id_prefix;
+
     mutable std::vector<uint32_t>        qsa_plan_filled;
     mutable std::vector<uint8_t>         qsa_plan_slot_mask;
     mutable std::vector<int32_t>         qsa_input_blk_of;
     mutable std::vector<int32_t>         qsa_input_filled;
+    mutable std::vector<uint8_t>         qsa_topk_slot_mask;
+    mutable std::vector<int32_t>         qsa_identity_iota;
 };
 
 class llama_memory_hybrid_idx_context : public llama_memory_hybrid_context {
@@ -243,6 +265,13 @@ public:
     bool can_use_blk_cache(int32_t il, uint32_t ratio, int64_t n_kv, int64_t n_stream, bool tree_dirty) const;
     bool can_use_blk_cache_for_ratio(uint32_t ratio, int64_t n_kv, int64_t n_stream, bool tree_dirty) const;
     int64_t get_qsa_upd_bucket(uint32_t ratio, int64_t n_tps, int64_t n_blocks) const;
+
+    // Verified dense-identity prefix blocks [0, prefix_blks) where every cell j in [0, prefix_blks * ratio)
+    // is non-empty in both attn & idx, belongs solely to seq_id, and satisfies pos_attn(j) == pos_idx(j) == j.
+    int64_t get_qsa_identity_prefix_blks(llama_seq_id seq_id, uint32_t ratio, int64_t n_kv) const;
+    const int32_t * get_qsa_identity_iota(uint32_t n_cells) const;
+    std::vector<uint8_t> & scratch_qsa_topk_slot_mask() const;
+    std::vector<int32_t> & scratch_qsa_input_filled() const;
 
     ggml_tensor * cpy_blk_k(ggml_context * ctx, ggml_tensor * k_blk_cur, ggml_tensor * blk_idxs, int32_t il) const;
     ggml_tensor * get_blk_k(ggml_context * ctx, int32_t il, uint32_t n_blocks) const;
