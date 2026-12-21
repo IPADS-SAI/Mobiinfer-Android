@@ -493,12 +493,14 @@ static inline bool fa_append_sparse_run(
 }
 
 // Two-pass block-4 sparse mask scanner and pure-HVX compactor:
-//   Pass 1: Pure HVX scan of mask stripes into block-4 runs (with <= 1 block-4 interior gap
-//           bridging) — ZERO VTCM mask copies, immediate O(1) bailout on dense blocks!
+//   Pass 1: Pure HVX scan of mask stripes into block-4 runs (with configurable inactive
+//           block-4 gap bridging) — ZERO mask copies, immediate O(1) bailout on dense blocks!
 //   Pass 2: Only when Pass 1 succeeds within budget, compacts active mask columns into
-//           vtcm_mask_dst across all HVX threads using L1-staged 128-byte HVX VTCM accesses
-//           (zero scalar VTCM loads or stores).
-// Returns n_chunks (>= 1) on success, or 0 to fall back to the dense macro-block path.
+//           vtcm_mask_dst (fast path when n_chunks fits in VTCM mask slots) or falls back
+//           to L2-cached ddr_mask_dst (when n_chunks exceeds VTCM slots, e.g. speculative
+//           verify M >= 4 with 5..64 chunks) using L1-staged 128-byte HVX accesses.
+// Returns n_chunks (>= 1) on success (and stores chosen mask base in *out_mask_base),
+// or 0 to fall back to the dense macro-block path.
 static __attribute__((noinline)) uint32_t fa_scan_compact_sparse_runs(
         work_queue_t              hvx_queue,
         uint32_t                  n_hvx,
@@ -516,22 +518,31 @@ static __attribute__((noinline)) uint32_t fa_scan_compact_sparse_runs(
         size_t                    stripe_scratch_bytes,
         __fp16 *                  vtcm_mask_dst,
         size_t                    mask_dst_total_bytes,
+        __fp16 *                  ddr_mask_dst,
+        size_t                    ddr_mask_total_bytes,
         size_t                    mask_row_stride,
         fa_kv_run_t *             runs,
         uint16_t *                chunk_run_begin,
         uint16_t *                chunk_kv_rows,
-        size_t *                  out_chunk_mask_elems) {
+        size_t *                  out_chunk_mask_elems,
+        __fp16 **                 out_mask_base) {
     if (!mask || n_rows_q == 0 || Bc == 0 || nek1 == 0 || max_runs_per_chk == 0) {
         return 0u;
     }
 
     const size_t chunk_mask_elems = (size_t) n_rows_q * mask_row_stride;
     const size_t chunk_mask_bytes = chunk_mask_elems * sizeof(__fp16);
-    if (chunk_mask_bytes == 0 || chunk_mask_bytes > mask_dst_total_bytes) {
+    if (chunk_mask_bytes == 0) {
         return 0u;
     }
+    const uint32_t vtcm_max_chunks = (vtcm_mask_dst && chunk_mask_bytes <= mask_dst_total_bytes)
+        ? (uint32_t) (mask_dst_total_bytes / chunk_mask_bytes)
+        : 0u;
+    const uint32_t ddr_max_chunks = (ddr_mask_dst && chunk_mask_bytes <= ddr_mask_total_bytes)
+        ? (uint32_t) (ddr_mask_total_bytes / chunk_mask_bytes)
+        : 0u;
     const uint32_t max_chunks = MIN((uint32_t) FA_SPARSE_MAX_CHUNKS,
-                                    (uint32_t) (mask_dst_total_bytes / chunk_mask_bytes));
+                                    MAX(vtcm_max_chunks, ddr_max_chunks));
     if (max_chunks == 0u) {
         return 0u;
     }
@@ -641,16 +652,20 @@ static __attribute__((noinline)) uint32_t fa_scan_compact_sparse_runs(
 
     if (tot_runs == 0u) {
         // All-(-inf) sub-block: emit 1 dummy run with -inf mask via HVX vector store.
-        const uint32_t   dummy_len = MIN(4u, nek1);
-        const HVX_Vector v_ninf    = Q6_Vh_vsplat_R(0xfc00);
-        runs[0].start              = 0u;
-        runs[0].len                = (uint16_t) dummy_len;
-        runs[0].pad                = 0u;
-        chunk_run_begin[0]         = 0u;
-        chunk_run_begin[1]         = 1u;
-        chunk_kv_rows[0]           = (uint16_t) dummy_len;
+        __fp16 * const   active_mask_dst = (1u <= vtcm_max_chunks) ? vtcm_mask_dst : ddr_mask_dst;
+        const uint32_t   dummy_len       = MIN(4u, nek1);
+        const HVX_Vector v_ninf          = Q6_Vh_vsplat_R(0xfc00);
+        runs[0].start                    = 0u;
+        runs[0].len                      = (uint16_t) dummy_len;
+        runs[0].pad                      = 0u;
+        chunk_run_begin[0]               = 0u;
+        chunk_run_begin[1]               = 1u;
+        chunk_kv_rows[0]                 = (uint16_t) dummy_len;
         for (uint32_t r = 0u; r < n_rows_q; ++r) {
-            *(HVX_Vector *) (vtcm_mask_dst + (size_t) r * mask_row_stride) = v_ninf;
+            *(HVX_Vector *) (active_mask_dst + (size_t) r * mask_row_stride) = v_ninf;
+        }
+        if (out_mask_base) {
+            *out_mask_base = active_mask_dst;
         }
         return 1u;
     }
@@ -658,6 +673,11 @@ static __attribute__((noinline)) uint32_t fa_scan_compact_sparse_runs(
     chunk_kv_rows[cur_chunk]   = (uint16_t) cur_chunk_cols;
     cur_chunk++;
     chunk_run_begin[cur_chunk] = (uint16_t) tot_runs;
+
+    __fp16 * const active_mask_dst = (cur_chunk <= vtcm_max_chunks) ? vtcm_mask_dst : ddr_mask_dst;
+    if (out_mask_base) {
+        *out_mask_base = active_mask_dst;
+    }
 
     // ---- Pass 2: pure-HVX L1-staged mask compaction (zero scalar VTCM accesses) ----
     const uint32_t n_compact_threads = (hvx_queue != NULL && n_hvx > 1u && n_rows_q >= 4u)
@@ -669,7 +689,7 @@ static __attribute__((noinline)) uint32_t fa_scan_compact_sparse_runs(
         // last_stripe_buf still holds the full mask in VTCM — zero extra DMAs!
         fa_compact_mask_args_t cargs = {
             last_stripe_buf, last_stripe_stride, last_col_base, last_col_base + last_stripe_cols,
-            n_rows_q, vtcm_mask_dst, mask_row_stride, chunk_mask_elems, cur_chunk, runs, chunk_run_begin
+            n_rows_q, active_mask_dst, mask_row_stride, chunk_mask_elems, cur_chunk, runs, chunk_run_begin
         };
         if (n_compact_threads > 1u) {
             work_queue_run(hvx_queue, fa_compact_mask_stripe_thread, &cargs, n_compact_threads);
@@ -696,7 +716,7 @@ static __attribute__((noinline)) uint32_t fa_scan_compact_sparse_runs(
 
             fa_compact_mask_args_t cargs = {
                 stripe_buf, stripe_stride, col_base, col_end,
-                n_rows_q, vtcm_mask_dst, mask_row_stride, chunk_mask_elems, cur_chunk, runs, chunk_run_begin
+                n_rows_q, active_mask_dst, mask_row_stride, chunk_mask_elems, cur_chunk, runs, chunk_run_begin
             };
             if (n_compact_threads > 1u) {
                 work_queue_run(hvx_queue, fa_compact_mask_stripe_thread, &cargs, n_compact_threads);
@@ -3405,7 +3425,8 @@ static inline void fa_pop_n(dma_queue * dma_q, uint32_t count) {
 }
 
 // Double-buffered HMX flash-attention pipeline over compacted block-4 sparse KV chunks.
-// Masks for all n_chunks are already compacted in factx->vtcm_mask_buf (zero mask DMAs in loop).
+// Masks for all n_chunks are already compacted in sparse_mask_base (VTCM or L2-cached DDR spad;
+// zero mask DMAs in loop).
 static __attribute__((noinline)) void fa_hmx_run_sparse_subblock(
         struct hmx_fa_context *             factx,
         struct hmx_fa_ddr_spad *            ddr,
@@ -3423,6 +3444,7 @@ static __attribute__((noinline)) void fa_hmx_run_sparse_subblock(
         uint32_t                            kv_head_max,
         uint32_t                            n_chunks,
         size_t                              chunk_mask_elems,
+        const __fp16 *                      sparse_mask_base,
         size_t                              size_k_row,
         size_t                              size_k_row_padded,
         size_t                              size_v_row,
@@ -3588,7 +3610,7 @@ static __attribute__((noinline)) void fa_hmx_run_sparse_subblock(
             sargs.ib3                  = ib3;
             sargs.has_alibi            = false;
             sargs.mask                 = mask;
-            sargs.mask_vtcm            = factx->vtcm_mask_buf + (size_t) step * chunk_mask_elems;
+            sargs.mask_vtcm            = sparse_mask_base + (size_t) step * chunk_mask_elems;
             sargs.mask_vtcm_row_stride = factx->mask_buf_row_stride;
             sargs.slopes               = factx->vtcm_slopes;
 
@@ -3940,7 +3962,17 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
     hmx_fa_o_update_job_t ou_job;
     hmx_fa_o_norm_job_t   on_job;
 
-    // Sparse block-4 QSA compaction setup (100% lossless, zero extra VTCM)
+    // Sparse block-4 QSA compaction setup (100% lossless, zero extra VTCM).
+    // When compacted masks exceed the 4-slot VTCM mask buffer (e.g. speculative verify
+    // M >= 4 with 5..64 chunks), overflow compacted masks into the unused 128B-aligned
+    // tail of ctx->ddr_spad_base (stays hot in L2 cache across all KV heads, zero extra DMA).
+    const size_t   ddr_used_bytes          = hex_round_up(sizeof(struct hmx_fa_ddr_spad) + (size_t) factx.g_br * sizeof(__fp16), 128);
+    __fp16 * const ddr_mask_buf            = (ctx->ddr_spad_size > ddr_used_bytes)
+        ? (__fp16 *) ((uint8_t *) ddr + ddr_used_bytes)
+        : NULL;
+    const size_t   ddr_mask_buf_bytes      = (ctx->ddr_spad_size > ddr_used_bytes)
+        ? ((ctx->ddr_spad_size - ddr_used_bytes) & ~(size_t) 127u)
+        : 0u;
     const size_t   scan_scratch_bytes      = factx.k_tile_bytes * (factx.pipeline ? 2 : 1);
     const size_t   mask_buf_total_bytes    = L.m_buf_slot_bytes * HMX_FA_DMA_CACHE_SIZE;
     const uint32_t dma_cap                 = dma_queue_capacity(dma_q);
@@ -3950,7 +3982,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
     const bool can_sparse_compact =
         mask != NULL && factx.mask_broadcast && factx.pipeline &&
         factx.max_bias == 0.0f && !factx.has_softcap &&
-        nek1 >= 4096u && factx.n_kv_blocks >= 3u &&
+        nek1 >= 2560u && factx.n_kv_blocks >= 3u &&
         sparse_max_runs_per_chk >= 8u &&
         (size_k_row | k->nb[1] | size_k_row_padded) <= DMA_MAX_2D_ROW_SIZE &&
         (size_v_row | v->nb[1] | size_v_row_padded) <= DMA_MAX_2D_ROW_SIZE;
@@ -3962,15 +3994,20 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
         for (uint32_t q_macro = q_start_min; q_macro < q_start_max; q_macro += Br) {
             const uint32_t macro_n_rows_q = hex_smin(Br, neq1 - q_macro);
             // Sub-split wide prefill macro-blocks into <= 128/G tokens (16 tokens for G=8) so QSA
-            // sparsity stays low (<25% at 32K, <8% at 128K) while fitting up to 11-12 compacted
-            // chunks inside existing vtcm_mask_buf. Decode & small-batch verify (n_sub == 1, <= 16
-            // tokens for G=8) incur zero K/V amplification and activate from nek1 >= 4096; wide
-            // prefill (n_sub > 1) activates only at >= 24K with a tight active budget so 4K-23K
-            // dense/moderate-sparsity prefill stays 100% regression-free.
+            // sparsity stays low (<25% at 32K, <8% at 128K). Decode & small-batch verify
+            // (n_sub == 1, <= 16 tokens for G=8) incur zero K/V amplification and activate from
+            // nek1 >= 2560; wide prefill (n_sub > 1) activates only at >= 24K with a tight active
+            // budget so 4K-23K dense/moderate-sparsity prefill stays 100% regression-free.
             const uint32_t target_sub_br     = hex_smin(macro_n_rows_q, hex_smax(4u, 128u / G));
             const uint32_t n_sub             = (macro_n_rows_q + target_sub_br - 1u) / target_sub_br;
             const uint32_t budget_pct        = (n_sub <= 1u) ? 75u : ((n_sub == 2u) ? 45u : 35u);
-            const uint32_t gap_bridge_blk4   = FA_SPARSE_GAP_BRIDGE_BLK4;
+            // Decode/verify gap bridging (100% lossless; bridged -inf mask entries stay -inf):
+            // - 2.5K..4K (nek1 < 4096): 0 so 2048-token QSA masks (~67% active) never bloat past 75%.
+            // - 4K..8K: 1 block-4 (4 tokens).
+            // - >= 8K: 2 block-4s (8 tokens) to coalesce scattered QSA runs into longer LPDDR5X bursts.
+            const uint32_t gap_bridge_blk4   = (n_sub <= 1u)
+                ? ((nek1 < 4096u) ? 0u : ((nek1 >= 8192u) ? 2u : FA_SPARSE_GAP_BRIDGE_BLK4))
+                : FA_SPARSE_GAP_BRIDGE_BLK4;
             const uint32_t max_active_budget = (uint32_t) (((uint64_t) nek1 * budget_pct) / 100u);
             const bool     try_sparse_macro  = can_sparse_compact && (n_sub == 1u || nek1 >= 24576u);
 
@@ -3979,19 +4016,24 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                 if (try_sparse_macro) {
                     const uint32_t sub_rows_q       = hex_smin(target_sub_br, n_rows_q);
                     size_t         chunk_mask_elems = 0;
+                    __fp16 *       sparse_mask_base = NULL;
                     const uint32_t n_chunks         = fa_scan_compact_sparse_runs(
                         ctx->hvx_queue, n_hvx, dma_q, mask, q_start, sub_rows_q, im3, nek1, Bc,
                         sparse_max_runs_per_chk, max_active_budget, gap_bridge_blk4,
                         factx.vtcm_k_tiles[0], scan_scratch_bytes,
-                        factx.vtcm_mask_buf, mask_buf_total_bytes, factx.mask_buf_row_stride,
+                        factx.vtcm_mask_buf, mask_buf_total_bytes,
+                        ddr_mask_buf, ddr_mask_buf_bytes,
+                        factx.mask_buf_row_stride,
                         ddr->sparse_runs, ddr->sparse_chunk_run_begin, ddr->sparse_chunk_kv_rows,
-                        &chunk_mask_elems);
+                        &chunk_mask_elems, &sparse_mask_base);
                     if (n_chunks > 0u) {
-                        mask_buf_dirty = true;
+                        if (sparse_mask_base == factx.vtcm_mask_buf) {
+                            mask_buf_dirty = true;
+                        }
                         fa_hmx_run_sparse_subblock(
                             &factx, ddr, dma_q, q, k, v, mask, dst, kparams,
                             ib3, q_start, sub_rows_q, kv_head_min, kv_head_max,
-                            n_chunks, chunk_mask_elems,
+                            n_chunks, chunk_mask_elems, sparse_mask_base,
                             size_k_row, size_k_row_padded, size_v_row, size_v_row_padded,
                             q_transposed, q_src_stride, q_row_bytes_untransposed, q_row_bytes_trans_factor);
                         q_start += sub_rows_q;
