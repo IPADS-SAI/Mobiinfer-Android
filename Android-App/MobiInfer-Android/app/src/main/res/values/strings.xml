@@ -680,4 +680,16 @@
     <string name="orphaned_models_confirm_message">将永久删除以下 %1$d 个旧版/未收录目录（共约 %2$s）：\n%3$s\n\n当前目录中已安装的模型不受影响，确认清理吗？</string>
     <string name="orphaned_models_clean_done">已清理 %1$d 个残留目录，释放 %2$s</string>
     <string name="orphaned_models_clean_empty">未发现旧版残留模型目录</string>
+
+    <!-- Opt-in crash & diagnostic log upload prompt on restart -->
+    <string name="crash_upload_prompt_title">检测到上次运行异常退出</string>
+    <string name="crash_upload_prompt_message">上次运行疑似发生闪退或异常退出：\n%1$s\n\n是否允许将本次脱敏崩溃与诊断日志上传至 %2$s，以协助定位修复？\n\n仅包含设备型号、系统/应用版本与崩溃堆栈，绝不包含聊天记录或个人文件。</string>
+    <string name="crash_upload_action_upload">同意并上传</string>
+    <string name="crash_upload_action_preview">查看日志</string>
+    <string name="crash_upload_action_dismiss">不上传</string>
+    <string name="crash_upload_preview_title">待上传崩溃日志预览（已脱敏）</string>
+    <string name="crash_upload_preview_back">返回</string>
+    <string name="crash_upload_in_progress">正在上传崩溃日志…</string>
+    <string name="crash_upload_success_toast">日志已上传（编号 #%1$s），感谢反馈！</string>
+    <string name="crash_upload_failed_toast">日志上传失败：%1$s（下次启动可重试）</string>
 </resources>

@@ -684,4 +684,16 @@
     <string name="orphaned_models_confirm_message">Permanently delete %1$d legacy/unrecognized directory/directories (~%2$s total):\n%3$s\n\nActive installed models will not be affected. Proceed?</string>
     <string name="orphaned_models_clean_done">Cleaned %1$d legacy directory/directories, freed %2$s</string>
     <string name="orphaned_models_clean_empty">No legacy unused model directories found</string>
+
+    <!-- Opt-in crash & diagnostic log upload prompt on restart -->
+    <string name="crash_upload_prompt_title">Previous crash detected</string>
+    <string name="crash_upload_prompt_message">MobiInfer exited unexpectedly on the previous run:\n%1$s\n\nMay we upload the sanitized crash and diagnostic log to %2$s to help diagnose and fix the issue?\n\nOnly device/OS/app info and crash traces are included — never your chat messages or personal files.</string>
+    <string name="crash_upload_action_upload">Upload log</string>
+    <string name="crash_upload_action_preview">Preview log</string>
+    <string name="crash_upload_action_dismiss">Dismiss</string>
+    <string name="crash_upload_preview_title">Sanitized Crash Log Preview</string>
+    <string name="crash_upload_preview_back">Back</string>
+    <string name="crash_upload_in_progress">Uploading crash log…</string>
+    <string name="crash_upload_success_toast">Crash log uploaded (#%1$s). Thank you!</string>
+    <string name="crash_upload_failed_toast">Upload failed: %1$s (you can retry on next launch)</string>
 </resources>
