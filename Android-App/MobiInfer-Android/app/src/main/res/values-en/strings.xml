@@ -108,6 +108,11 @@
     <string name="load_model">Load Model</string>
     <string name="hint_input">Message</string>
     <string name="add_image">Add Image</string>
+    <string name="image_attachment_remove">Remove attached image</string>
+    <string name="image_attachment_loading">Loading image preview…</string>
+    <string name="image_attachment_loading_wait">Loading image, please wait…</string>
+    <string name="image_attachment_hint">Type a question to send, or leave empty for default description</string>
+    <string name="image_attachment_meta_with_dims">%1$s · %2$s</string>
     <string name="think_toggle">Deep Thinking</string>
     <string name="send">Send</string>
     <string name="stop_generating">Stop</string>

@@ -24,6 +24,17 @@ internal data class PreparedImage(
 )
 
 /**
+ * Lightweight decoded preview and metadata for an image staged in the composer.
+ */
+internal data class StagedImagePreview(
+    val uri: Uri,
+    val displayName: String,
+    val originalWidth: Int,
+    val originalHeight: Int,
+    val thumbnail: Bitmap,
+)
+
+/**
  * SAF URI metadata, persistable-permission, MIME classification, and bounded
  * image decoding utilities extracted from [MainActivity].
  */
@@ -113,6 +124,22 @@ internal object MediaAttachmentHelper {
         val scaledWidth = (width * safeScale).roundToInt().coerceAtLeast(1)
         val scaledHeight = (height * safeScale).roundToInt().coerceAtLeast(1)
         return scaledWidth to scaledHeight
+    }
+
+    /**
+     * Computes a power-of-two [BitmapFactory.Options.inSampleSize] suitable for
+     * decoding a lightweight square preview thumbnail, always respecting
+     * [ShareIntentParser.computeBoundedSampleSize] so huge images cannot OOM.
+     */
+    fun computeThumbnailSampleSize(width: Int, height: Int, targetMaxPx: Int): Int {
+        if (width <= 0 || height <= 0 || targetMaxPx <= 0) return 1
+        val safeFloor = ShareIntentParser.computeBoundedSampleSize(width, height)
+        var sample = 1
+        val minDim = minOf(width, height)
+        while ((minDim / (sample * 2)) >= targetMaxPx && sample < 1024) {
+            sample *= 2
+        }
+        return maxOf(sample, safeFloor)
     }
 
     /**
@@ -236,6 +263,51 @@ internal object MediaAttachmentHelper {
             bitmap = bitmap,
             info = imageInfo,
             preparationMs = (System.nanoTime() - startNs) / 1_000_000,
+        )
+    }
+
+    /**
+     * Decodes a lightweight preview thumbnail plus original dimensions off the
+     * main thread for staging in the composer attachment bar.
+     */
+    fun decodeStagedImagePreview(
+        context: Context,
+        uri: Uri,
+        targetMaxPx: Int = 144,
+    ): StagedImagePreview {
+        val displayName = getFileName(context, uri)
+        val rawBytes = readBoundedImageBytes(context, uri)
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
+        val origWidth = bounds.outWidth
+        val origHeight = bounds.outHeight
+        if (origWidth <= 0 || origHeight <= 0) {
+            throw RuntimeException(context.getString(R.string.error_decode_image))
+        }
+        val sampleSize = computeThumbnailSampleSize(origWidth, origHeight, targetMaxPx)
+        val decodeOpts = BitmapFactory.Options().apply {
+            inSampleSize = sampleSize
+            inPreferredConfig = Bitmap.Config.RGB_565
+        }
+        val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts)
+            ?: throw RuntimeException(context.getString(R.string.error_decode_image))
+        val maxSide = maxOf(decoded.width, decoded.height)
+        val capPx = (targetMaxPx * 2).coerceAtLeast(96)
+        val thumbnail = if (maxSide > capPx) {
+            val scale = capPx.toFloat() / maxSide.toFloat()
+            val (tw, th) = computeScaledDimensions(decoded.width, decoded.height, scale)
+            Bitmap.createScaledBitmap(decoded, tw, th, true).also {
+                if (it !== decoded) decoded.recycle()
+            }
+        } else {
+            decoded
+        }
+        return StagedImagePreview(
+            uri = uri,
+            displayName = displayName,
+            originalWidth = origWidth,
+            originalHeight = origHeight,
+            thumbnail = thumbnail,
         )
     }
 }
