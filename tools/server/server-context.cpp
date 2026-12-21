@@ -1652,11 +1652,12 @@ private:
             }
             // Protect draft context at ultra-long target contexts (64K-128K):
             // - Never exceed the draft model's native n_ctx_train.
-            // - Non-SWA drafts (e.g. DSpark / simple draft) keep F16 KV, which would
-            //   consume 640-1280 MiB at 64K-128K; cap their per-slot context at 32K
-            //   (or LLAMA_DRAFT_MAX_CTX) so speculative decoding smoothly falls back to
-            //   lossless target decoding past the safe ceiling. SWA drafts (e.g. Qwen4
-            //   DFlash2 with n_swa=2048) keep a constant ~11 MiB KV cache and stay full.
+            // - Non-SWA drafts (e.g. DSpark / simple draft) scale linearly with context
+            //   (at 32K: 85 MiB Q8_0 / 160 MiB F16 for 5L MiniCPM5 DSpark, or 170/320 MiB
+            //   for 512-dim); cap their per-slot context at 32K (or LLAMA_DRAFT_MAX_CTX)
+            //   so speculative decoding smoothly falls back to lossless target decoding
+            //   past the safe ceiling. SWA drafts (e.g. Qwen4 DFlash2 with n_swa=2048)
+            //   keep a constant ~11 MiB KV cache and stay full.
             {
                 const uint32_t dft_n_ctx_train = (uint32_t) llama_model_n_ctx_train(model_dft.get());
                 const bool dft_has_swa = llama_model_n_swa(model_dft.get()) > 0 && !cparams.swa_full;

@@ -358,6 +358,28 @@ static void test_vision_stepdown_and_context_scaling() {
         CHECK(moe_should_use_q8_kv(8192, false, /*is_minicpm5=*/true),  "MiniCPM5 8k uses Q8_0 KV");
         CHECK(!moe_should_use_q8_kv(4096, true, /*is_minicpm5=*/true),  "MiniCPM5 low_vmem 4k stays F16");
 
+        // Auto Q8_0 draft KV policy: ONLY non-SWA drafts at >=4K when target uses Q8_0 on !low_vmem
+        CHECK(!moe_should_use_q8_draft_kv(2048,  /*draft_swa=*/false, /*low_vmem=*/false, /*target_kv_q8_0=*/true),
+              "non-SWA draft <4k stays F16 even if target Q8_0");
+        CHECK(!moe_should_use_q8_draft_kv(4096,  /*draft_swa=*/false, /*low_vmem=*/false, /*target_kv_q8_0=*/false),
+              "non-SWA draft stays F16 when target is F16");
+        CHECK( moe_should_use_q8_draft_kv(4096,  /*draft_swa=*/false, /*low_vmem=*/false, /*target_kv_q8_0=*/true),
+              "MiniCPM5 non-SWA DSpark 4k enables Q8_0 draft KV");
+        CHECK( moe_should_use_q8_draft_kv(8192,  /*draft_swa=*/false, /*low_vmem=*/false, /*target_kv_q8_0=*/true),
+              "MiniCPM5 non-SWA DSpark 8k enables Q8_0 draft KV");
+        CHECK( moe_should_use_q8_draft_kv(16384, /*draft_swa=*/false, /*low_vmem=*/false, /*target_kv_q8_0=*/true),
+              "non-SWA DSpark 16k enables Q8_0 draft KV");
+        CHECK( moe_should_use_q8_draft_kv(32768, /*draft_swa=*/false, /*low_vmem=*/false, /*target_kv_q8_0=*/true),
+              "non-SWA DSpark 32k enables Q8_0 draft KV");
+        CHECK(!moe_should_use_q8_draft_kv(16384, /*draft_swa=*/false, /*low_vmem=*/true,  /*target_kv_q8_0=*/true),
+              "low_vmem never enables Q8_0 draft KV");
+        CHECK(!moe_should_use_q8_draft_kv(4096,  /*draft_swa=*/true,  /*low_vmem=*/false, /*target_kv_q8_0=*/true),
+              "Qwen4 DFlash2 SWA 4k stays F16");
+        CHECK(!moe_should_use_q8_draft_kv(16384, /*draft_swa=*/true,  /*low_vmem=*/false, /*target_kv_q8_0=*/true),
+              "Qwen4 DFlash2 SWA 16k stays F16");
+        CHECK(!moe_should_use_q8_draft_kv(32768, /*draft_swa=*/true,  /*low_vmem=*/false, /*target_kv_q8_0=*/true),
+              "Qwen4 DFlash2 SWA 32k stays F16");
+
         // Auto on-demand paged KV policy (>4K auto-enabled with page=256, init=2; overridable via runtime.json & env)
         CHECK(!moe_should_use_paged_kv(2048),  "2k disables auto paged KV");
         CHECK(!moe_should_use_paged_kv(4096),  "4k disables auto paged KV");
@@ -406,6 +428,8 @@ static void test_vision_stepdown_and_context_scaling() {
               "Qwen3.5+DSpark F16 bpt=%lld (expected 30720)", (long long) moe_kv_bytes_per_token(q35, false));
         CHECK(moe_kv_bytes_per_token(q35, true) == 21120LL,
               "Qwen3.5+DSpark Q8_0 bpt=%lld (expected 21120)", (long long) moe_kv_bytes_per_token(q35, true));
+        CHECK(moe_kv_bytes_per_token(q35, true, true) == 16320LL,
+              "Qwen3.5+DSpark Q8_0+Q8_0 draft bpt=%lld (expected 16320)", (long long) moe_kv_bytes_per_token(q35, true, true));
 
         // Qwen4 + DFlash2 (10 attn + 10 idx + 5 draft)
         const auto q4 = make_qwen4_q2k(10200, 16, true);
@@ -1108,6 +1132,7 @@ static void test_minicpm5_15b_moe() {
         p.is_minicpm5 = true;
         p.is_hybrid_gdn = false;
         p.kv_q8_0 = moe_should_use_q8_kv(ctx, /*low_vmem=*/false, /*is_minicpm5=*/true);
+        p.draft_kv_q8_0 = moe_should_use_q8_draft_kv(ctx, /*draft_swa=*/false, /*low_vmem=*/false, p.kv_q8_0);
         p.kv_paged = moe_should_use_paged_kv(ctx, /*low_vmem=*/false, budget_mb);
         p.phase_reuse = !elastic;
         p.chunk_paging = elastic;
@@ -1119,11 +1144,14 @@ static void test_minicpm5_15b_moe() {
     {
         auto p = make_mc5(12400, 16, 216268800LL, /*elastic=*/true, 4096);
         CHECK(p.attention_layers() == 28, "MiniCPM5 attention_layers=%d (expected 28)", p.attention_layers());
-        // Target 28*1024 + DSpark 5*1024 = 33,792 B/tok (F16); 28*544 + 5*1024 = 20,352 B/tok (Q8_0).
+        // Target 28*1024 + DSpark 5*1024 = 33,792 B/tok (F16); 28*544 + 5*1024 = 20,352 B/tok (Q8_0 target);
+        // 28*544 + 5*544 = 17,952 B/tok (Q8_0 target + Q8_0 DSpark draft, saving 2,400 B/tok = -46.9% draft KV).
         CHECK(moe_kv_bytes_per_token(p, /*target_q8_0=*/false) == 33792LL,
               "MiniCPM5+DSpark F16 bpt=%lld (expected 33792)", (long long) moe_kv_bytes_per_token(p, false));
         CHECK(moe_kv_bytes_per_token(p, /*target_q8_0=*/true) == 20352LL,
               "MiniCPM5+DSpark Q8_0 bpt=%lld (expected 20352)", (long long) moe_kv_bytes_per_token(p, true));
+        CHECK(moe_kv_bytes_per_token(p, /*target_q8_0=*/true, /*draft_q8_0=*/true) == 17952LL,
+              "MiniCPM5+DSpark Q8_0+Q8_0 bpt=%lld (expected 17952)", (long long) moe_kv_bytes_per_token(p, true, true));
         p.draft_n_max = 0;
         CHECK(moe_kv_bytes_per_token(p, /*target_q8_0=*/true) == 15232LL,
               "MiniCPM5 target-only Q8_0 bpt=%lld (expected 15232)", (long long) moe_kv_bytes_per_token(p, true));
@@ -1277,6 +1305,42 @@ static void test_minicpm5_15b_moe() {
                   "MiniCPM5 adaptive tier %dMB ctx=%d exceeded budget (est=%.2fGB)",
                   tc.budget_mb, tc.ctx, plan.estimated_bytes / 1e9);
         }
+    }
+
+    // 8. Exact Q8_0 DSpark draft KV RAM savings at 8K / 16K / 32K (2,400 B/tok saved = 18.75 / 37.5 / 75 MiB)
+    //    and resulting fixed_bytes / expert-window relief on 12 GB Q4_0.
+    {
+        for (const int ctx : {8192, 16384, 32768}) {
+            auto p_f16 = make_mc5(8900, 12, 283115520LL, /*elastic=*/true, ctx);
+            p_f16.draft_kv_q8_0 = false;
+            auto p_q8 = p_f16;
+            p_q8.draft_kv_q8_0 = true;
+
+            const auto plan_f16 = moe_plan_memory(p_f16);
+            const auto plan_q8  = moe_plan_memory(p_q8);
+            const int64_t expected_saved = (int64_t) ctx * (5LL * (1024LL - 544LL));
+            CHECK(!plan_f16.draft_kv_q8_0 && plan_q8.draft_kv_q8_0,
+                  "MiniCPM5 %d ctx draft_kv_q8_0 flag propagated", ctx);
+            CHECK(plan_f16.extra_ctx_bytes - plan_q8.extra_ctx_bytes == expected_saved,
+                  "MiniCPM5 %d ctx Q8_0 DSpark extra_ctx saved=%lld B (expected %lld B)",
+                  ctx, (long long) (plan_f16.extra_ctx_bytes - plan_q8.extra_ctx_bytes),
+                  (long long) expected_saved);
+            CHECK(plan_q8.total_slots >= plan_f16.total_slots,
+                  "MiniCPM5 %d ctx Q8_0 DSpark preserves/grows W (%d vs %d)",
+                  ctx, plan_q8.total_slots, plan_f16.total_slots);
+        }
+        // At 32K on a tight 12 GB Q4_0 budget (8,900 MB, slot=47.8 MiB), saving 75 MiB recovers >= 1 chunk step.
+        auto p32_f16 = make_mc5(8900, 12, 283115520LL, /*elastic=*/true, 32768);
+        p32_f16.draft_kv_q8_0 = false;
+        auto p32_q8 = p32_f16;
+        p32_q8.draft_kv_q8_0 = true;
+        const auto pl32_f16 = moe_plan_memory(p32_f16);
+        const auto pl32_q8  = moe_plan_memory(p32_q8);
+        CHECK(pl32_q8.fixed_bytes < pl32_f16.fixed_bytes &&
+              pl32_q8.total_slots >= pl32_f16.total_slots,
+              "MiniCPM5 32K Q4_0 12G Q8_0 DSpark lowers fixed (%.1f -> %.1f MiB, W %d -> %d)",
+              pl32_f16.fixed_bytes / (double) kMiB, pl32_q8.fixed_bytes / (double) kMiB,
+              pl32_f16.total_slots, pl32_q8.total_slots);
     }
 }
 
