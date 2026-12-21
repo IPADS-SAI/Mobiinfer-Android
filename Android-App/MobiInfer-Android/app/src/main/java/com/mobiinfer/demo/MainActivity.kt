@@ -210,7 +210,10 @@ class MainActivity : AppCompatActivity() {
         callback?.invoke(proceed)
     }
     private var isInlineDownloading = false
+    @Volatile
     private var isInlineModelLoad = false
+    @Volatile
+    private var isDefaultModelLoad = false
     private var lastDownloadUiAt = 0L
     private var messageIdCounter = 1L
     private val messages = mutableListOf<ChatMessage>()
@@ -771,10 +774,15 @@ class MainActivity : AppCompatActivity() {
             if (pendingRestore &&
                 ::engine.isInitialized &&
                 engine.state.value is LlamaState.ModelReady &&
-                MainActivityLifecycleGuard.shouldSyncLoadedModelContext(
+                MainActivityLifecycleGuard.shouldRunObserverContextSync(
                     engineIsReady = engine.isReady,
                     engineLoadedModelId = loadedModelId,
                     selectedModelId = selectedModel.id,
+                    isInlineModelLoad = isInlineModelLoad,
+                    isQuietReload = isQuietReload,
+                    isDefaultModelLoad = isDefaultModelLoad,
+                    navigatingInternalActivity = navigatingInternalActivity,
+                    settingsChatSetupPending = engine.hasPendingSettingsChatSetup,
                 )
             ) {
                 restoreCurrentConversationHistory()
@@ -905,7 +913,19 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun clearEngineContext() {
-        if (!::engine.isInitialized || engine.state.value !is LlamaState.ModelReady) return
+        if (!::engine.isInitialized ||
+            engine.state.value !is LlamaState.ModelReady ||
+            !MainActivityLifecycleGuard.shouldRunObserverContextSync(
+                engineIsReady = engine.isReady,
+                engineLoadedModelId = loadedModelId,
+                selectedModelId = LlamaEngine.getSelectedModel(applicationContext).id,
+                isInlineModelLoad = isInlineModelLoad,
+                isQuietReload = isQuietReload,
+                isDefaultModelLoad = isDefaultModelLoad,
+                navigatingInternalActivity = navigatingInternalActivity,
+                settingsChatSetupPending = engine.hasPendingSettingsChatSetup,
+            )
+        ) return
         val prev = contextRefreshJob
         enableInput(false)
         contextRefreshJob = lifecycleScope.launch(Dispatchers.IO) {
@@ -1362,21 +1382,28 @@ class MainActivity : AppCompatActivity() {
                         if (generationJob?.isActive != true &&
                             contextRefreshJob?.isActive != true &&
                             imagePrefillJob?.isActive != true &&
-                            !isInlineModelLoad
+                            !isInlineModelLoad &&
+                            !isQuietReload &&
+                            !isDefaultModelLoad
                         ) {
                             enableInput(true)
                         }
                         updateUIForModelType()
                         val selectedId = LlamaEngine.getSelectedModel(applicationContext).id
-                        val loadedMatchesSelected = MainActivityLifecycleGuard.shouldSyncLoadedModelContext(
+                        val canObserverSync = MainActivityLifecycleGuard.shouldRunObserverContextSync(
                             engineIsReady = engine.isReady,
                             engineLoadedModelId = loadedModelId,
                             selectedModelId = selectedId,
+                            isInlineModelLoad = isInlineModelLoad,
+                            isQuietReload = isQuietReload,
+                            isDefaultModelLoad = isDefaultModelLoad,
+                            navigatingInternalActivity = navigatingInternalActivity,
+                            settingsChatSetupPending = engine.hasPendingSettingsChatSetup,
                         )
-                        if (!prepareChatAfterSettingsLoad() && loadedMatchesSelected) {
-                            if (pendingRestore && !navigatingInternalActivity) {
+                        if (!prepareChatAfterSettingsLoad() && canObserverSync) {
+                            if (pendingRestore) {
                                 restoreCurrentConversationHistory()
-                            } else if (!pendingRestore) {
+                            } else {
                                 // Switching UI language restarts MainActivity while keeping the
                                 // singleton LlamaEngine resident. Refresh the KV system prompt
                                 // atomically when the locale prompt no longer matches.
@@ -1473,7 +1500,9 @@ class MainActivity : AppCompatActivity() {
             imagePrefillJob?.isActive == true ||
             contextRefreshJob?.isActive == true ||
             isLoadingConversation ||
-            isInlineModelLoad
+            isInlineModelLoad ||
+            isQuietReload ||
+            isDefaultModelLoad
 
     /** Says why a send was not accepted instead of swallowing it. */
     private fun explainBusy() {
@@ -2140,16 +2169,19 @@ class MainActivity : AppCompatActivity() {
         if (!isModelReady) {
             reloadStatusMessageId = aiMsgId
             isQuietReload = true
-            updateAiStatus(aiMsgId, getString(R.string.tool_reloading_model))
-            // The image stack (up to 9 GB for the q4 checkpoint) is idle now
-            // and the chat model needs that memory back: free it before the
-            // reload, otherwise the allocator has to reclaim pages under
-            // pressure and the reload crawls. The next draw reloads it, which
-            // is the same cost the other direction already pays.
-            imageStackCoordinator.releaseLoadedContextForToolReload(imageEngine)
-            val reloaded = reloadChatModel()
-            isQuietReload = false
-            reloadStatusMessageId = null
+            val reloaded = try {
+                updateAiStatus(aiMsgId, getString(R.string.tool_reloading_model))
+                // The image stack (up to 9 GB for the q4 checkpoint) is idle now
+                // and the chat model needs that memory back: free it before the
+                // reload, otherwise the allocator has to reclaim pages under
+                // pressure and the reload crawls. The next draw reloads it, which
+                // is the same cost the other direction already pays.
+                imageStackCoordinator.releaseLoadedContextForToolReload(imageEngine)
+                reloadChatModel()
+            } finally {
+                isQuietReload = false
+                reloadStatusMessageId = null
+            }
             if (!reloaded) {
                 updateAiStatus(aiMsgId, null)
                 appendAiText(
@@ -2190,7 +2222,10 @@ class MainActivity : AppCompatActivity() {
         val ctx = applicationContext
         val model = LlamaEngine.getSelectedModel(ctx)
         if (!LlamaEngine.modelsExist(ctx, model)) return false
+        val hadPendingRestore = pendingRestore
         return try {
+            pendingRestore = false
+            contextRefreshJob?.join()
             val mmproj = LlamaEngine.resolveEffectiveMmprojPath(ctx, model)
             engine.loadModel(LlamaEngine.modelPath(ctx, model), mmproj)
             applyChatSystemPrompt()
@@ -2203,8 +2238,11 @@ class MainActivity : AppCompatActivity() {
             restoreHistoryForCurrentConversation()
             isModelReady = true
             true
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e(TAG, "Failed to reload the chat model after image generation", e)
+            if (hadPendingRestore) pendingRestore = true
             isModelReady = false
             false
         }
@@ -2336,20 +2374,43 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        if (isDefaultModelLoad) return
+        val shouldRestore = pendingRestore
+        pendingRestore = false
+        isDefaultModelLoad = true
         showLoading(true)
         lifecycleScope.launch(Dispatchers.IO) {
             try {
+                contextRefreshJob?.join()
                 val mmprojArg = LlamaEngine.resolveEffectiveMmprojPath(ctx, model)
                 engine.loadModel(ggufFile.absolutePath, mmprojArg)
                 applyChatSystemPrompt()
+                if (shouldRestore) {
+                    restoreHistoryForCurrentConversation()
+                }
+                withContext(Dispatchers.Main) {
+                    isDefaultModelLoad = false
+                    if (pendingRestore && engine.isReady) {
+                        restoreCurrentConversationHistory()
+                    } else if (!isBusy() && engine.isReady) {
+                        enableInput(true)
+                    }
+                }
+            } catch (e: CancellationException) {
+                isDefaultModelLoad = false
+                throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Error loading model", e)
                 runCatching { engine.unloadModel() }
                 engine.resetToInitialized()
                 hasAutoLoaded = false
-                withContext(Dispatchers.Main) {
+                withContext(NonCancellable + Dispatchers.Main) {
+                    isDefaultModelLoad = false
+                    if (shouldRestore) pendingRestore = true
                     showChatModelLoadError(e)
                 }
+            } finally {
+                isDefaultModelLoad = false
             }
         }
     }
@@ -3192,6 +3253,8 @@ class MainActivity : AppCompatActivity() {
         val pendingVideo = pendingVideoUri
         if (pendingText == null && pendingImage == null && pendingVideo == null) return
         if (isInlineModelLoad) return
+        val hadPendingRestore = pendingRestore
+        pendingRestore = false
         cancelBottomSettleAnchor()
         autoFollowStreaming = true
         isInlineModelLoad = true
@@ -3278,6 +3341,10 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
+                // Wait for any in-flight conversation context refresh before
+                // unloading/reloading so it cannot race with applyChatSystemPrompt().
+                contextRefreshJob?.join()
+
                 // A different model may still be loaded (selection is lazy), or a
                 // previous generation/load may have left the engine in Error with
                 // native resources still held. Drop them before loading fresh.
@@ -3349,11 +3416,15 @@ class MainActivity : AppCompatActivity() {
                         enableInput(true)
                     }
                 }
+            } catch (e: CancellationException) {
+                isInlineModelLoad = false
+                throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Inline model load failed", e)
                 runCatching { engine.unloadModel() }
-                withContext(Dispatchers.Main) {
+                withContext(NonCancellable + Dispatchers.Main) {
                     isInlineModelLoad = false
+                    if (hadPendingRestore) pendingRestore = true
                     chatAdapter.clearActiveAiMessage()
                     if (placeholderId >= 0) removeMessage(placeholderId)
                     imageMessageId?.let { removeMessage(it) }
@@ -3372,6 +3443,8 @@ class MainActivity : AppCompatActivity() {
                     enableInput(true)
                     showChatModelLoadError(e)
                 }
+            } finally {
+                isInlineModelLoad = false
             }
         }
     }
@@ -3400,6 +3473,8 @@ class MainActivity : AppCompatActivity() {
             // applyChatSystemPrompt() had just installed a moment earlier.
             engine.restoreConversation(turns)
             CriticalLog.log("chat", "history replayed: ${turns.size} turns")
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             // Silence here used to hide a permanently empty context.
             Log.e(TAG, "Failed to replay conversation history", e)
@@ -3870,10 +3945,15 @@ class MainActivity : AppCompatActivity() {
         }
         if (!prepareChatAfterSettingsLoad() &&
             pendingRestore &&
-            MainActivityLifecycleGuard.shouldSyncLoadedModelContext(
+            MainActivityLifecycleGuard.shouldRunObserverContextSync(
                 engineIsReady = engine.isReady,
                 engineLoadedModelId = loadedModelId,
                 selectedModelId = selectedOnResume.id,
+                isInlineModelLoad = isInlineModelLoad,
+                isQuietReload = isQuietReload,
+                isDefaultModelLoad = isDefaultModelLoad,
+                navigatingInternalActivity = navigatingInternalActivity,
+                settingsChatSetupPending = engine.hasPendingSettingsChatSetup,
             )
         ) {
             restoreCurrentConversationHistory()
@@ -3882,22 +3962,33 @@ class MainActivity : AppCompatActivity() {
 
     private fun prepareChatAfterSettingsLoad(): Boolean {
         if (!isActivityResumed || navigatingInternalActivity || isInlineModelLoad ||
+            isQuietReload || isDefaultModelLoad ||
             !engine.claimSettingsChatSetup()
         ) return false
 
+        val hadPendingRestore = pendingRestore
         pendingRestore = false
         isInlineModelLoad = true
         lifecycleScope.launch {
             try {
+                contextRefreshJob?.join()
                 applyChatSystemPrompt()
                 restoreHistoryForCurrentConversation()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to initialize chat after loading from Settings", e)
+                if (hadPendingRestore) pendingRestore = true
                 showChatModelLoadError(e)
             } finally {
-                isInlineModelLoad = false
+                withContext(NonCancellable + Dispatchers.Main) {
+                    isInlineModelLoad = false
+                    if (pendingRestore && engine.isReady) {
+                        restoreCurrentConversationHistory()
+                    } else if (!isBusy() && engine.isReady) {
+                        enableInput(true)
+                    }
+                }
             }
         }
         return true

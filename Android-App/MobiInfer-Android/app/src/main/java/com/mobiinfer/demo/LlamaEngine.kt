@@ -3328,6 +3328,10 @@ class LlamaEngine private constructor(
         settingsChatSetupPending = true
     }
 
+    /** True when a model loaded from Settings still awaits initial system-prompt setup. */
+    val hasPendingSettingsChatSetup: Boolean
+        get() = settingsChatSetupPending
+
     fun claimSettingsChatSetup(): Boolean {
         if (!settingsChatSetupPending || !isReady || loadedModelId != getSelectedModel(context).id) return false
         settingsChatSetupPending = false
