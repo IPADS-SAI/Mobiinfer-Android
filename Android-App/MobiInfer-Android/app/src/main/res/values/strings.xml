@@ -103,6 +103,11 @@
     <string name="load_model">加载模型</string>
     <string name="hint_input">发消息</string>
     <string name="add_image">添加图片</string>
+    <string name="image_attachment_remove">移除已选图片</string>
+    <string name="image_attachment_loading">正在读取图片预览…</string>
+    <string name="image_attachment_loading_wait">正在读取图片，请稍候</string>
+    <string name="image_attachment_hint">输入问题后点击发送，或留空直接发送默认描述</string>
+    <string name="image_attachment_meta_with_dims">%1$s · %2$s</string>
     <string name="think_toggle">深度思考</string>
     <string name="send">发送</string>
     <string name="stop_generating">终止生成</string>

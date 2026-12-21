@@ -26,7 +26,6 @@ internal class ShareIntentCoordinator(
     private val isBusyForShare: () -> Boolean,
     private val isImageMode: () -> Boolean,
     private val isSelectedModelVisionAvailable: () -> Boolean,
-    private val setPendingImageQuestion: (String) -> Unit,
     private val onSharedDocument: (Uri) -> Unit,
     private val onSharedImage: (Uri) -> Unit,
 ) {
@@ -108,11 +107,12 @@ internal class ShareIntentCoordinator(
                 }
                 result.companionText?.let { companion ->
                     val existing = etInput.text?.toString().orEmpty()
-                    val (merged, _) = ShareIntentParser.mergeSharedTextIntoDraft(existing, companion)
-                    setPendingImageQuestion(merged)
-                    if (existing.isNotBlank()) {
-                        etInput.text = null
-                    }
+                    val (merged, _) = ImageAttachmentComposerState.resolveShareImageDraft(
+                        existingInput = existing,
+                        companionText = companion,
+                    )
+                    etInput.setText(merged)
+                    etInput.setSelection(merged.length)
                 }
                 if (result.skippedCount > 0) {
                     Toast.makeText(
