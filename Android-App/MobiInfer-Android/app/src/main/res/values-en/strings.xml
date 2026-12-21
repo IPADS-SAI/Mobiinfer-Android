@@ -1,4 +1,5 @@
 <resources>
+    <string name="htp_probe_crashed_fallback">Previous NPU probe crashed; fell back to GPU/CPU</string>
     <string name="local_api_title">Local API Server (Experimental)</string>
     <string name="local_api_port_hint">Port (1024–65535, default 8080)</string>
     <string name="local_api_key_optional">API key (optional)</string>

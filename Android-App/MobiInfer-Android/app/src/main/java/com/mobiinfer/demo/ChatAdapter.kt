@@ -507,10 +507,12 @@ class ChatAdapter(
 
             val context = itemView.context
             val probing = !LlamaEngine.backendProbedFlow.value && !LlamaEngine.isMediaTekDevice()
+            val htpProbeCrashed = LlamaEngine.htpProbeCrashedFallbackFlow.value
             val htpRejected = LlamaEngine.htpLoadRejectedFlow.value
-            val standard = htpRejected || !LlamaEngine.getActiveBackend().isHexagonNpu
+            val standard = htpProbeCrashed || htpRejected || !LlamaEngine.getActiveBackend().isHexagonNpu
             val status = context.getString(when {
                 probing -> R.string.home_chipset_checking
+                htpProbeCrashed -> R.string.htp_probe_crashed_fallback
                 htpRejected -> R.string.home_chipset_htp_rejected
                 standard -> R.string.home_chipset_standard
                 else -> R.string.home_chipset_htp

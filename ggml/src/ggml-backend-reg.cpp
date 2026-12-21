@@ -147,7 +147,11 @@ struct ggml_backend_registry {
         register_backend(ggml_backend_zendnn_reg());
 #endif
 #ifdef GGML_USE_HEXAGON
-        register_backend(ggml_backend_hexagon_reg());
+        if (getenv("GGML_DISABLE_HEXAGON") == nullptr) {
+            register_backend(ggml_backend_hexagon_reg());
+        } else {
+            GGML_LOG_DEBUG("Hexagon backend disabled by GGML_DISABLE_HEXAGON environment variable\n");
+        }
 #endif
 #ifdef GGML_USE_CANN
         register_backend(ggml_backend_cann_reg());
@@ -574,7 +578,9 @@ void ggml_backend_load_all_from_path(const char * dir_path) {
     ggml_backend_load_best("vulkan", silent, dir_path);
     ggml_backend_load_best("virtgpu", silent, dir_path);
     ggml_backend_load_best("opencl", silent, dir_path);
-    ggml_backend_load_best("hexagon", silent, dir_path);
+    if (getenv("GGML_DISABLE_HEXAGON") == nullptr) {
+        ggml_backend_load_best("hexagon", silent, dir_path);
+    }
     ggml_backend_load_best("musa", silent, dir_path);
     ggml_backend_load_best("openvino", silent, dir_path);
     ggml_backend_load_best("cpu", silent, dir_path);

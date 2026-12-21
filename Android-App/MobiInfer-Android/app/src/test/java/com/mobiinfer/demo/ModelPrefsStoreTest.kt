@@ -469,7 +469,7 @@ class ModelPrefsStoreTest {
     @Test
     fun allLlamaEngineJniNativeMethodsAndCallbacksPreserveExactSignatures() {
         val expectedNativeMethods = mapOf(
-            "init" to listOf(String::class.java, Boolean::class.javaPrimitiveType),
+            "init" to listOf(String::class.java, Boolean::class.javaPrimitiveType, String::class.java),
             "nativeGetActiveBackend" to emptyList(),
             "nativeGetBackendDescription" to emptyList(),
             "nativeIsLowVmem" to emptyList(),

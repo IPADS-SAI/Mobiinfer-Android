@@ -522,7 +522,11 @@ class MainActivity : AppCompatActivity() {
             MarkdownRenderer.createStreaming(this)
         )
         lifecycleScope.launch {
-            combine(LlamaEngine.backendProbedFlow, LlamaEngine.htpLoadRejectedFlow) { _, _ -> Unit }.collect {
+            combine(
+                LlamaEngine.backendProbedFlow,
+                LlamaEngine.htpLoadRejectedFlow,
+                LlamaEngine.htpProbeCrashedFallbackFlow,
+            ) { _, _, _ -> Unit }.collect {
                 val index = chatAdapter.currentList.indexOfFirst { it is ChatMessage.WelcomeCard }
                 if (index >= 0) chatAdapter.notifyItemChanged(index)
             }
