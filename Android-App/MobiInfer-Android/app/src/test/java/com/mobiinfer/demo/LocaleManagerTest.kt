@@ -103,19 +103,37 @@ class LocaleManagerTest {
     }
 
     @Test
-    fun resolvesNonChineseSystemLocalesToEn() {
-        val nonChineseLocales = listOf(
+    fun resolvesGermanSystemLocalesToDe() {
+        val germanLocales = listOf(
+            Locale.forLanguageTag("de"),
+            Locale.forLanguageTag("de-DE"),
+            Locale.forLanguageTag("de-AT"),
+            Locale.forLanguageTag("de-CH"),
+            Locale.GERMAN,
+            Locale.GERMANY,
+        )
+        for (locale in germanLocales) {
+            assertEquals(
+                "Expected DE for $locale",
+                LocaleManager.AppLanguage.DE,
+                LocaleManager.resolveDefaultLanguage(locale),
+            )
+        }
+    }
+
+    @Test
+    fun resolvesOtherSystemLocalesToEn() {
+        val otherLocales = listOf(
             Locale.forLanguageTag("en"),
             Locale.US,
             Locale.UK,
-            Locale.GERMANY,
             Locale.JAPAN,
             Locale.FRANCE,
             Locale.KOREA,
             Locale.forLanguageTag("es-ES"),
             Locale.ROOT,
         )
-        for (locale in nonChineseLocales) {
+        for (locale in otherLocales) {
             assertEquals(
                 "Expected EN for $locale",
                 LocaleManager.AppLanguage.EN,
@@ -139,7 +157,11 @@ class LocaleManagerTest {
             LocaleManager.resolveLanguage(" EN ", Locale.SIMPLIFIED_CHINESE),
         )
         assertEquals(
-            LocaleManager.AppLanguage.EN,
+            LocaleManager.AppLanguage.DE,
+            LocaleManager.resolveLanguage("de", Locale.SIMPLIFIED_CHINESE),
+        )
+        assertEquals(
+            LocaleManager.AppLanguage.DE,
             LocaleManager.resolveLanguage(null, Locale.GERMANY),
         )
         assertEquals(

@@ -335,7 +335,8 @@ object UpdateChecker {
         val en = enNotes?.trim().orEmpty()
         return when (language) {
             LocaleManager.AppLanguage.ZH -> zh.ifEmpty { en }
-            LocaleManager.AppLanguage.EN -> en.ifEmpty { zh }
+            LocaleManager.AppLanguage.EN,
+            LocaleManager.AppLanguage.DE -> en.ifEmpty { zh }
         }
     }
 }
