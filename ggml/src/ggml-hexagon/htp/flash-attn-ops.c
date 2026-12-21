@@ -2552,6 +2552,8 @@ static inline HVX_Vector fa_canon_zero_f16(HVX_Vector x) {
 //   zero_bits[q]:   bit ci = 1 iff full chunk ci (ci < kv_rows / 64) has all 64 lanes == +0.0h.
 //   binary_bits[q]: bit ci = 1 iff every active lane (> -16.0h) in chunk ci is exact +0.0h (0x0000),
 //                   enabling the 0-ULP zero-arithmetic mask path (no vm*log2e, no s+vms).
+// Packs 4 vectors (256 columns) into 4x4-bit nibbles per halfword and runs ONE branchless 6-step
+// horizontal OR reduction (~12x fewer reductions than per-vector fa_vec_any_nz, 0 HVX spills).
 static __attribute__((noinline)) void fa_classify_mask_rows(
         const __fp16 * restrict mask_vtcm,
         size_t                  mask_stride,
@@ -2562,10 +2564,16 @@ static __attribute__((noinline)) void fa_classify_mask_rows(
         uint32_t * restrict     out_zero,
         uint32_t * restrict     out_binary) {
     const HVX_Vector     v_threshold = Q6_Vh_vsplat_R(0xcc00);  // fp16 -16.0
-    const HVX_Vector     v_one       = Q6_Vh_vsplat_R(1);
+    const HVX_Vector     v_zero      = Q6_V_vzero();
+    // Per-element 3-bit flags in nibble 0:
+    //   bit 0 (0x0001): active (> -16.0h)
+    //   bit 1 (0x0002): non-(+0.0h) (vm != 0x0000)
+    //   bit 2 (0x0004): active && non-(+0.0h) (non-binary)
+    const HVX_Vector     v_b0        = Q6_Vh_vsplat_R(0x0001);
+    const HVX_Vector     v_b1        = Q6_Vh_vsplat_R(0x0002);
+    const HVX_Vector     v_b02       = Q6_Vh_vsplat_R(0x0005);
     const uint32_t       n_full      = kv_rows >> 6;
     const uint32_t       rem         = kv_rows & 63u;
-    const HVX_VectorPred q_tail      = (rem > 0u) ? Q6_Q_vsetq2_R(rem * sizeof(__fp16)) : Q6_Q_vsetq2_R(128);
 
     for (uint32_t q = 0u; q < n_q; ++q) {
         const __fp16 * mask_row = mask_vtcm + (size_t) (qi_lo + q) * mask_stride;
@@ -2573,34 +2581,88 @@ static __attribute__((noinline)) void fa_classify_mask_rows(
         uint32_t       zero     = 0u;
         uint32_t       binary   = 0u;
 
-        for (uint32_t ci = 0u; ci < n_full; ++ci) {
-            const HVX_Vector     vm   = *(const HVX_Vector *) (mask_row + (ci << 6));
-            const HVX_VectorPred qk   = Q6_Q_vcmp_gt_VhfVhf(vm, v_threshold);
-            const HVX_Vector     va   = Q6_V_vand_QV(qk, v_one);
-            const uint32_t       bit  = 1u << ci;
-            const bool           is_a = fa_vec_any_nz(va) != 0u;
-            if (is_a) {
-                active |= bit;
-            }
-            if (!fa_vec_any_nz(vm)) {
-                zero   |= bit;
-                binary |= bit;
-            } else if (!is_a || !fa_vec_any_nz(Q6_V_vand_QV(qk, vm))) {
-                binary |= bit;
+        uint32_t ci = 0u;
+        for (; ci + 3u < n_full; ci += 4u) {
+            const HVX_Vector     vm0 = *(const HVX_Vector *) (mask_row + ((size_t) (ci + 0u) << 6));
+            const HVX_Vector     vm1 = *(const HVX_Vector *) (mask_row + ((size_t) (ci + 1u) << 6));
+            const HVX_Vector     vm2 = *(const HVX_Vector *) (mask_row + ((size_t) (ci + 2u) << 6));
+            const HVX_Vector     vm3 = *(const HVX_Vector *) (mask_row + ((size_t) (ci + 3u) << 6));
+
+            const HVX_VectorPred qk0 = Q6_Q_vcmp_gt_VhfVhf(vm0, v_threshold);
+            const HVX_VectorPred qz0 = Q6_Q_vcmp_eq_VhVh(vm0, v_zero);
+            const HVX_Vector     f0  = Q6_V_vor_VV(Q6_V_vmux_QVV(qz0, v_zero, v_b1),
+                                                   Q6_V_vand_QV(qk0, Q6_V_vmux_QVV(qz0, v_b0, v_b02)));
+
+            const HVX_VectorPred qk1 = Q6_Q_vcmp_gt_VhfVhf(vm1, v_threshold);
+            const HVX_VectorPred qz1 = Q6_Q_vcmp_eq_VhVh(vm1, v_zero);
+            const HVX_Vector     f1  = Q6_V_vor_VV(Q6_V_vmux_QVV(qz1, v_zero, v_b1),
+                                                   Q6_V_vand_QV(qk1, Q6_V_vmux_QVV(qz1, v_b0, v_b02)));
+
+            const HVX_VectorPred qk2 = Q6_Q_vcmp_gt_VhfVhf(vm2, v_threshold);
+            const HVX_VectorPred qz2 = Q6_Q_vcmp_eq_VhVh(vm2, v_zero);
+            const HVX_Vector     f2  = Q6_V_vor_VV(Q6_V_vmux_QVV(qz2, v_zero, v_b1),
+                                                   Q6_V_vand_QV(qk2, Q6_V_vmux_QVV(qz2, v_b0, v_b02)));
+
+            const HVX_VectorPred qk3 = Q6_Q_vcmp_gt_VhfVhf(vm3, v_threshold);
+            const HVX_VectorPred qz3 = Q6_Q_vcmp_eq_VhVh(vm3, v_zero);
+            const HVX_Vector     f3  = Q6_V_vor_VV(Q6_V_vmux_QVV(qz3, v_zero, v_b1),
+                                                   Q6_V_vand_QV(qk3, Q6_V_vmux_QVV(qz3, v_b0, v_b02)));
+
+            HVX_Vector pack = Q6_V_vor_VV(
+                Q6_V_vor_VV(f0, Q6_Vh_vasl_VhR(f1, 4)),
+                Q6_V_vor_VV(Q6_Vh_vasl_VhR(f2, 8), Q6_Vh_vasl_VhR(f3, 12)));
+
+            pack = Q6_V_vor_VV(pack, Q6_V_vror_VR(pack, 64));
+            pack = Q6_V_vor_VV(pack, Q6_V_vror_VR(pack, 32));
+            pack = Q6_V_vor_VV(pack, Q6_V_vror_VR(pack, 16));
+            pack = Q6_V_vor_VV(pack, Q6_V_vror_VR(pack, 8));
+            pack = Q6_V_vor_VV(pack, Q6_V_vror_VR(pack, 4));
+            pack = Q6_V_vor_VV(pack, Q6_V_vror_VR(pack, 2));
+            const uint32_t m16 = (uint32_t) Q6_R_vextract_VR(pack, 0);
+
+            #pragma unroll
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                const uint32_t nib = (m16 >> (k * 4u)) & 7u;
+                const uint32_t bit = 1u << (ci + k);
+                if (nib & 1u)         active |= bit;
+                if ((nib & 2u) == 0u) zero   |= bit;
+                if ((nib & 4u) == 0u) binary |= bit;
             }
         }
+        for (; ci < n_full; ++ci) {
+            const HVX_Vector     vm = *(const HVX_Vector *) (mask_row + ((size_t) ci << 6));
+            const HVX_VectorPred qk = Q6_Q_vcmp_gt_VhfVhf(vm, v_threshold);
+            const HVX_VectorPred qz = Q6_Q_vcmp_eq_VhVh(vm, v_zero);
+            HVX_Vector           f  = Q6_V_vor_VV(Q6_V_vmux_QVV(qz, v_zero, v_b1),
+                                                  Q6_V_vand_QV(qk, Q6_V_vmux_QVV(qz, v_b0, v_b02)));
+            f = Q6_V_vor_VV(f, Q6_V_vror_VR(f, 64));
+            f = Q6_V_vor_VV(f, Q6_V_vror_VR(f, 32));
+            f = Q6_V_vor_VV(f, Q6_V_vror_VR(f, 16));
+            f = Q6_V_vor_VV(f, Q6_V_vror_VR(f, 8));
+            f = Q6_V_vor_VV(f, Q6_V_vror_VR(f, 4));
+            f = Q6_V_vor_VV(f, Q6_V_vror_VR(f, 2));
+            const uint32_t nib = (uint32_t) Q6_R_vextract_VR(f, 0) & 7u;
+            const uint32_t bit = 1u << ci;
+            if (nib & 1u)         active |= bit;
+            if ((nib & 2u) == 0u) zero   |= bit;
+            if ((nib & 4u) == 0u) binary |= bit;
+        }
         if (rem > 0u) {
-            const HVX_Vector     vm   = *(const HVX_Vector *) (mask_row + (n_full << 6));
-            const HVX_VectorPred qk   = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(vm, v_threshold), q_tail);
-            const HVX_Vector     va   = Q6_V_vand_QV(qk, v_one);
-            const uint32_t       bit  = 1u << n_full;
-            const bool           is_a = fa_vec_any_nz(va) != 0u;
-            if (is_a) {
-                active |= bit;
-            }
-            if (!is_a || !fa_vec_any_nz(Q6_V_vand_QV(qk, vm))) {
-                binary |= bit;
-            }
+            const HVX_Vector     vm     = *(const HVX_Vector *) (mask_row + ((size_t) n_full << 6));
+            const HVX_VectorPred q_tail = Q6_Q_vsetq2_R(rem * sizeof(__fp16));
+            const HVX_VectorPred qk     = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(vm, v_threshold), q_tail);
+            const HVX_VectorPred qz = Q6_Q_vcmp_eq_VhVh(vm, v_zero);
+            HVX_Vector           f  = Q6_V_vand_QV(qk, Q6_V_vmux_QVV(qz, v_b0, v_b02));
+            f = Q6_V_vor_VV(f, Q6_V_vror_VR(f, 64));
+            f = Q6_V_vor_VV(f, Q6_V_vror_VR(f, 32));
+            f = Q6_V_vor_VV(f, Q6_V_vror_VR(f, 16));
+            f = Q6_V_vor_VV(f, Q6_V_vror_VR(f, 8));
+            f = Q6_V_vor_VV(f, Q6_V_vror_VR(f, 4));
+            f = Q6_V_vor_VV(f, Q6_V_vror_VR(f, 2));
+            const uint32_t nib = (uint32_t) Q6_R_vextract_VR(f, 0) & 7u;
+            const uint32_t bit = 1u << n_full;
+            if (nib & 1u)         active |= bit;
+            if ((nib & 4u) == 0u) binary |= bit;
         }
         out_active[q] = active;
         out_zero[q]   = zero;
@@ -4452,8 +4514,9 @@ static __attribute__((noinline)) void fa_hmx_run_sparse_subblock(
     hmx_fa_o_update_job_t ou_job[2];
     hmx_fa_o_norm_job_t   on_job;
 
-    uint32_t               q_depth  = 0u;
-    bool                   k0_ready = false;
+    uint32_t               q_depth        = 0u;
+    bool                   k0_ready       = false;
+    bool                   k_next_pending = false;
     fa_sparse_dma_stream_t k_cur, v_cur, k_next, k_next_head;
     memset(&k_cur, 0, sizeof(k_cur));
     memset(&v_cur, 0, sizeof(v_cur));
@@ -4483,6 +4546,12 @@ static __attribute__((noinline)) void fa_hmx_run_sparse_subblock(
             if (k_cur.pushed == k_cur.re) {
                 fa_sparse_stream_pump(dma_q, &v_cur, runs, &q_depth, max_inflight);
             }
+        } else if (k_next_pending) {
+            // Drain K(kv_head, 0) (which overlapped previous head's O-norm + O-store!) while
+            // backfilling V(kv_head, 0) behind Q(kv_head) so Q(kv_head) moves to the FIFO head.
+            fa_sparse_stream_drain_and_feed(dma_q, &k_next_head, &v_cur, runs, &q_depth, max_inflight);
+            k0_ready       = true;
+            k_next_pending = false;
         }
 
         // Wait for Q DMA (head of FIFO) and prep Q tiles + slopes while K(0)/V(0) stream in background.
@@ -4693,9 +4762,9 @@ static __attribute__((noinline)) void fa_hmx_run_sparse_subblock(
             hex_swap_ptr((void **) &o_tile_curr, (void **) &o_tile_prev);
         }
 
-        // Group B is now dead -> vtcm_q_dma is safe. Finish K(next_kv_head, 0) (which has been
-        // streaming since Softmax(last) + OU(last)) while queuing Q(next_kv_head) + V(next_kv_head, 0)
-        // behind it so O-norm + O-store overlap Q + V(0) with zero cross-head bubble.
+        // Group B is now dead -> vtcm_q_dma is safe. Queue Q(next_kv_head) + V(next_kv_head, 0)
+        // behind K(next_kv_head, 0) WITHOUT stalling O-norm + O-store on draining K(next_kv_head, 0);
+        // the next head drains K(next_kv_head, 0) right before popping Q(next_kv_head).
         if (has_next_h) {
             while (k_next_head.pushed < k_next_head.re) {
                 if (k_next_head.popped < k_next_head.pushed) {
@@ -4721,8 +4790,8 @@ static __attribute__((noinline)) void fa_hmx_run_sparse_subblock(
 
             fa_sparse_stream_init(&v_cur, v, (uint8_t *) factx->vtcm_v_fp16[0],
                                   size_v_row_padded, size_v_row, next_kv_head, iv3, c0_rb, c0_re);
-            fa_sparse_stream_drain_and_feed(dma_q, &k_next_head, &v_cur, runs, &q_depth, max_inflight);
-            k0_ready = true;
+            fa_sparse_stream_pump(dma_q, &v_cur, runs, &q_depth, max_inflight);
+            k_next_pending = true;
         }
 
         // Final normalization + O store (overlaps Q(next_kv_head) + V(next_kv_head, 0))
@@ -5050,12 +5119,14 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
             const uint32_t target_sub_br     = hex_smin(macro_n_rows_q, hex_smax(4u, 128u / G));
             const uint32_t n_sub             = (macro_n_rows_q + target_sub_br - 1u) / target_sub_br;
             const uint32_t budget_pct        = (n_sub <= 1u) ? 75u : ((n_sub == 2u) ? 45u : 35u);
-            // For decode/verify (n_sub <= 1), skip all inactive block-4s (gap_bridge_blk4 = 0) so
-            // multi-row QSA unions never bloat KV DMA, Q8_0 dequant/interleave, HMX MACs, or softmax
-            // by 1.3x-2.0x (and keep compacted masks inside VTCM on 4 MiB v79). Each 4-token run is
-            // already >= 1 KiB (Q8_0) / 2 KiB (F16) and the overlapped scatter-DMA stream pipeline
-            // continuously hides descriptor latency across K/V/chunks/heads.
-            const uint32_t gap_bridge_blk4   = (n_sub <= 1u) ? 0u : FA_SPARSE_GAP_BRIDGE_BLK4;
+            // Decode/verify gap bridging (100% lossless; bridged -inf mask entries stay -inf):
+            // - < 6K: 0 so 2048-token QSA masks (~50%-67% active) never bloat past the 75% sparse budget.
+            // - >= 6K: bridge 1 inactive block-4 (4 tokens) to cut LPDDR5X scatter-DMA descriptors
+            //   by ~34%-51% (avoiding tiny ~1 KiB 2D-DMA fragmentation on real silicon) while keeping
+            //   row bloat modest (~1.23x vs ~1.49x for gap_bridge=2) and masks inside VTCM.
+            const uint32_t gap_bridge_blk4   = (n_sub <= 1u)
+                ? ((nek1 < 6144u) ? 0u : FA_SPARSE_GAP_BRIDGE_BLK4)
+                : FA_SPARSE_GAP_BRIDGE_BLK4;
             const uint32_t max_active_budget = (uint32_t) (((uint64_t) nek1 * budget_pct) / 100u);
             const bool     try_sparse_macro  = can_sparse_compact && (n_sub == 1u || nek1 >= 24576u);
 
