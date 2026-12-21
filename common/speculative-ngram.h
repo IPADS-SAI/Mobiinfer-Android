@@ -4,6 +4,7 @@
 #include "common-runtime-config.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -40,12 +41,31 @@ struct common_speculative_ngram_config {
     int32_t n_ambig_min        = 6;     // minimum suffix length to accept when multiple continuations exist
     int32_t min_draft          = 2;     // minimum continuation tokens required to skip neural draft [1, 16]
     int32_t max_draft          = 0;     // optional ceiling <= caller n_max (0 = follow caller n_max)
-    int32_t max_window         = 16384; // sliding window of indexed tokens (rounded to power of 2)
+    int32_t max_window         = 32768; // sliding window of indexed tokens (rounded to power of 2; 32768 = 256 KiB)
     int32_t max_chain_probe    = 16;    // bounded hash-chain walk per query (strict O(1) worst-case)
     int32_t cooldown_steps     = 2;     // initial skip steps after a 0-accept rejection
     int32_t max_cooldown_steps = 8;     // exponential backoff ceiling for consecutive rejections
     int32_t reject_ttl_steps   = 16;    // TTL in steps for rejected (suffix_hash, first_token) pairs
     bool    require_unique     = true;  // reject short (< n_ambig_min) ambiguous suffix matches
+
+    // Long-context precision gating & io_adapt k=0 synergy:
+    // At n_kv >= long_ctx_n_kv or when compute inflation is detected, false-positive drafts incur
+    // expensive multi-row verify latency (t_verify(M) - t_verify(1)) and larger prompts produce
+    // more accidental 4-gram collisions. Require longer suffix confirmation and verify-cost EV > 0.
+    int32_t long_ctx_n_kv      = 2048;  // LLAMA_SPEC_NGRAM_LONG_CTX_KV (0 = disable long-ctx tightening)
+    int32_t long_ctx_n_min     = 5;     // LLAMA_SPEC_NGRAM_LONG_CTX_MIN [2, 12]
+    int32_t long_ctx_ambig_min = 7;     // LLAMA_SPEC_NGRAM_LONG_CTX_AMBIG_MIN [2, 16]
+    int32_t inflated_max_draft = 4;     // LLAMA_SPEC_NGRAM_INFLATED_MAX_DRAFT (cap for borderline matches when inflated; 0 = uncapped)
+    bool    fallback_on_k0     = true;  // LLAMA_SPEC_NGRAM_K0_FALLBACK (still try zero-cost N-gram when io_adapt plans k=0)
+
+    // Live neural-drafter preemption gate:
+    // When the neural drafter (DFlash2/DSpark) is active (k > 0) with high acceptance
+    // (p_geo >= neural_hi_p_geo, e.g. code/math AL ~ 4.5-5.0), require stronger suffix
+    // confirmation and verify that N-gram's expected throughput beats the neural drafter.
+    // Disabled automatically whenever k == 0 or neural p_geo < neural_hi_p_geo.
+    float   neural_hi_p_geo     = 0.72f; // LLAMA_SPEC_NGRAM_NEURAL_HI_PGEO (<= 0 disables gate)
+    int32_t neural_hi_n_min     = 6;     // LLAMA_SPEC_NGRAM_NEURAL_HI_MIN [2, 12]
+    int32_t neural_hi_ambig_min = 8;     // LLAMA_SPEC_NGRAM_NEURAL_HI_AMBIG_MIN [2, 16]
 
     int32_t effective_n_min() const {
         return std::clamp<int32_t>(n_min, 2, 12);
@@ -60,6 +80,30 @@ struct common_speculative_ngram_config {
         const int32_t lo = effective_n_min();
         const int32_t hi = effective_n_max_gram();
         return std::clamp<int32_t>(n_ambig_min, lo, std::max(lo, hi));
+    }
+
+    int32_t effective_long_ctx_n_min() const {
+        const int32_t lo = effective_n_min();
+        const int32_t hi = effective_n_max_gram();
+        return std::clamp<int32_t>(std::max(lo, long_ctx_n_min), lo, std::max(lo, hi));
+    }
+
+    int32_t effective_long_ctx_ambig_min() const {
+        const int32_t lo = std::max(effective_n_ambig_min(), effective_long_ctx_n_min());
+        const int32_t hi = effective_n_max_gram();
+        return std::clamp<int32_t>(std::max(lo, long_ctx_ambig_min), lo, std::max(lo, hi));
+    }
+
+    int32_t effective_neural_hi_n_min() const {
+        const int32_t lo = effective_n_min();
+        const int32_t hi = effective_n_max_gram();
+        return std::clamp<int32_t>(std::max(lo, neural_hi_n_min), lo, std::max(lo, hi));
+    }
+
+    int32_t effective_neural_hi_ambig_min() const {
+        const int32_t lo = std::max(effective_n_ambig_min(), effective_neural_hi_n_min());
+        const int32_t hi = effective_n_max_gram();
+        return std::clamp<int32_t>(std::max(lo, neural_hi_ambig_min), lo, std::max(lo, hi));
     }
 
     int32_t effective_min_draft() const {
@@ -126,6 +170,32 @@ inline common_speculative_ngram_config common_speculative_ngram_apply_lookup(
     if (const char * v = lookup("LLAMA_SPEC_NGRAM_UNIQUE"); v != nullptr && *v != '\0') {
         cfg.require_unique = common_runtime_config::parse_bool_env(v, cfg.require_unique);
     }
+    if (common_runtime_config::parse_i32_env(lookup("LLAMA_SPEC_NGRAM_LONG_CTX_KV"), iv) && iv >= 0) {
+        cfg.long_ctx_n_kv = iv;
+    }
+    if (common_runtime_config::parse_i32_env(lookup("LLAMA_SPEC_NGRAM_LONG_CTX_MIN"), iv) && iv >= 2 && iv <= 12) {
+        cfg.long_ctx_n_min = iv;
+    }
+    if (common_runtime_config::parse_i32_env(lookup("LLAMA_SPEC_NGRAM_LONG_CTX_AMBIG_MIN"), iv) && iv >= 2 && iv <= 16) {
+        cfg.long_ctx_ambig_min = iv;
+    }
+    if (common_runtime_config::parse_i32_env(lookup("LLAMA_SPEC_NGRAM_INFLATED_MAX_DRAFT"), iv) && iv >= 0 && iv <= 16) {
+        cfg.inflated_max_draft = iv;
+    }
+    if (const char * v = lookup("LLAMA_SPEC_NGRAM_K0_FALLBACK"); v != nullptr && *v != '\0') {
+        cfg.fallback_on_k0 = common_runtime_config::parse_bool_env(v, cfg.fallback_on_k0);
+    }
+    float fv = 0.0f;
+    if (common_runtime_config::parse_f32_env(lookup("LLAMA_SPEC_NGRAM_NEURAL_HI_PGEO"), fv) &&
+        fv >= 0.0f && fv <= 1.0f) {
+        cfg.neural_hi_p_geo = fv;
+    }
+    if (common_runtime_config::parse_i32_env(lookup("LLAMA_SPEC_NGRAM_NEURAL_HI_MIN"), iv) && iv >= 2 && iv <= 12) {
+        cfg.neural_hi_n_min = iv;
+    }
+    if (common_runtime_config::parse_i32_env(lookup("LLAMA_SPEC_NGRAM_NEURAL_HI_AMBIG_MIN"), iv) && iv >= 2 && iv <= 16) {
+        cfg.neural_hi_ambig_min = iv;
+    }
     return cfg;
 }
 
@@ -134,17 +204,32 @@ inline common_speculative_ngram_config common_speculative_ngram_apply_env(
     return common_speculative_ngram_apply_lookup(cfg, common_runtime_config::raw_env);
 }
 
+struct common_speculative_ngram_context {
+    int32_t n_kv                 = 0;     // current target KV context length in tokens (0 = short/unknown)
+    bool    compute_inflated     = false; // true when io_adapt detects multi-row verify compute inflation
+    bool    neural_bypassed_k0   = false; // true when io_adapt contracted neural draft to k=0
+    float   verify_row_cost_frac = 0.0f;  // marginal verify cost per extra row relative to t_1
+    float   neural_p_geo         = 0.0f;  // live neural drafter p_geo (0 = unknown / not yet warmed)
+    float   neural_draft_frac    = 0.0f;  // live t_draft_ms / t_base_ms (0 = unknown)
+    int32_t neural_k_cur         = 0;     // live neural drafter active k (>0 = active neural draft)
+};
+
 struct common_speculative_ngram_stats {
-    uint64_t n_queries          = 0;
-    uint64_t n_hits             = 0;
-    uint64_t n_misses           = 0;
-    uint64_t n_cooldown_skips   = 0;
-    uint64_t n_reject_sig_skips = 0;
-    uint64_t n_ambiguous_skips  = 0;
-    uint64_t n_draft_tokens     = 0;
-    uint64_t n_accepted_tokens  = 0;
-    uint64_t n_full_rejects     = 0;
-    uint64_t n_rebuilds         = 0;
+    uint64_t n_queries              = 0;
+    uint64_t n_hits                 = 0;
+    uint64_t n_misses               = 0;
+    uint64_t n_k0_queries           = 0;
+    uint64_t n_k0_hits              = 0;
+    uint64_t n_cooldown_skips       = 0;
+    uint64_t n_reject_sig_skips     = 0;
+    uint64_t n_ambiguous_skips      = 0;
+    uint64_t n_long_ctx_skips       = 0;
+    uint64_t n_ev_skips             = 0;
+    uint64_t n_neural_preempt_skips = 0;
+    uint64_t n_draft_tokens         = 0;
+    uint64_t n_accepted_tokens      = 0;
+    uint64_t n_full_rejects         = 0;
+    uint64_t n_rebuilds             = 0;
 
     double hit_rate() const {
         return n_queries > 0 ? static_cast<double>(n_hits) / static_cast<double>(n_queries) : 0.0;
@@ -155,16 +240,21 @@ struct common_speculative_ngram_stats {
     }
 
     void add_from(const common_speculative_ngram_stats & other) {
-        n_queries          += other.n_queries;
-        n_hits             += other.n_hits;
-        n_misses           += other.n_misses;
-        n_cooldown_skips   += other.n_cooldown_skips;
-        n_reject_sig_skips += other.n_reject_sig_skips;
-        n_ambiguous_skips  += other.n_ambiguous_skips;
-        n_draft_tokens     += other.n_draft_tokens;
-        n_accepted_tokens  += other.n_accepted_tokens;
-        n_full_rejects     += other.n_full_rejects;
-        n_rebuilds         += other.n_rebuilds;
+        n_queries              += other.n_queries;
+        n_hits                 += other.n_hits;
+        n_misses               += other.n_misses;
+        n_k0_queries           += other.n_k0_queries;
+        n_k0_hits              += other.n_k0_hits;
+        n_cooldown_skips       += other.n_cooldown_skips;
+        n_reject_sig_skips     += other.n_reject_sig_skips;
+        n_ambiguous_skips      += other.n_ambiguous_skips;
+        n_long_ctx_skips       += other.n_long_ctx_skips;
+        n_ev_skips             += other.n_ev_skips;
+        n_neural_preempt_skips += other.n_neural_preempt_skips;
+        n_draft_tokens         += other.n_draft_tokens;
+        n_accepted_tokens      += other.n_accepted_tokens;
+        n_full_rejects         += other.n_full_rejects;
+        n_rebuilds             += other.n_rebuilds;
     }
 };
 
@@ -192,10 +282,12 @@ struct common_speculative_ngram_state {
     llama_token check_tok_mid    = LLAMA_TOKEN_NULL;
     llama_token check_tok_last   = LLAMA_TOKEN_NULL;
 
-    // Cooldown and anti-loop state.
+    // Cooldown, online precision EWMA, and anti-loop state.
     uint64_t     step_counter        = 0;
     int32_t      cooldown_remaining  = 0;
     int32_t      consecutive_rejects = 0;
+    float        acc_rate_ema        = 0.75f;
+    uint32_t     acc_ema_samples     = 0;
     bool         pending_verify      = false;
     int32_t      pending_draft_len   = 0;
     uint64_t     pending_sig_hash    = 0;
@@ -234,6 +326,8 @@ struct common_speculative_ngram_state {
     void clear_cooldown_and_pending() {
         cooldown_remaining  = 0;
         consecutive_rejects = 0;
+        acc_rate_ema        = 0.75f;
+        acc_ema_samples     = 0;
         pending_verify      = false;
         pending_draft_len   = 0;
         pending_sig_hash    = 0;
@@ -362,18 +456,22 @@ struct common_speculative_ngram_state {
 
     // Attempt to generate a zero-cost draft from the prompt + generated history suffix.
     // Returns true and populates `out` (1..eff_max tokens) iff a high-confidence match fires.
-    // Returns false and leaves `out` empty on miss / cooldown / ambiguity so caller falls back.
+    // Returns false and leaves `out` empty on miss / cooldown / ambiguity / EV-gate so caller falls back.
     bool try_draft(
             const common_speculative_ngram_config & cfg,
             const std::vector<llama_token> & prompt,
             llama_token id_last,
             int32_t caller_n_max,
-            std::vector<llama_token> & out) {
+            std::vector<llama_token> & out,
+            const common_speculative_ngram_context & ctx) {
         out.clear();
         pending_verify    = false;
         pending_draft_len = 0;
 
         if (!cfg.enabled) {
+            return false;
+        }
+        if (ctx.neural_bypassed_k0 && !cfg.fallback_on_k0) {
             return false;
         }
 
@@ -384,6 +482,9 @@ struct common_speculative_ngram_state {
 
         ++step_counter;
         stats.n_queries++;
+        if (ctx.neural_bypassed_k0) {
+            stats.n_k0_queries++;
+        }
 
         // Keep incremental index synchronized even during cooldown (1..6 tokens = ~50 ns)
         // so the first post-cooldown step avoids catch-up latency.
@@ -396,11 +497,24 @@ struct common_speculative_ngram_state {
             return false;
         }
 
-        const int32_t n_min      = cfg.effective_n_min();
-        const int32_t n_max_gram = cfg.effective_n_max_gram();
-        const size_t  len        = prompt.size();
+        const int32_t n_min           = cfg.effective_n_min();
+        const int32_t n_max_gram      = cfg.effective_n_max_gram();
+        const bool    long_ctx_active = (cfg.long_ctx_n_kv > 0 && ctx.n_kv >= cfg.long_ctx_n_kv) ||
+                                        ctx.compute_inflated;
+        const bool    neural_hot      = !ctx.neural_bypassed_k0 &&
+                                        ctx.neural_k_cur > 0 &&
+                                        cfg.neural_hi_p_geo > 0.0f &&
+                                        std::isfinite(ctx.neural_p_geo) &&
+                                        ctx.neural_p_geo >= cfg.neural_hi_p_geo;
+        int32_t req_n_min       = long_ctx_active ? cfg.effective_long_ctx_n_min() : n_min;
+        int32_t req_n_ambig_min = long_ctx_active ? cfg.effective_long_ctx_ambig_min() : cfg.effective_n_ambig_min();
+        if (neural_hot) {
+            req_n_min       = std::max<int32_t>(req_n_min, cfg.effective_neural_hi_n_min());
+            req_n_ambig_min = std::max<int32_t>(req_n_ambig_min, cfg.effective_neural_hi_ambig_min());
+        }
+        const size_t  len             = prompt.size();
 
-        if (len < static_cast<size_t>(n_min)) {
+        if (len < static_cast<size_t>(req_n_min)) {
             stats.n_misses++;
             return false;
         }
@@ -474,18 +588,100 @@ struct common_speculative_ngram_state {
             return false;
         }
 
-        if (cfg.require_unique && best_ambiguous && best_len < cfg.effective_n_ambig_min()) {
+        if (best_len < req_n_min) {
+            if (neural_hot && (!long_ctx_active || best_len >= cfg.effective_long_ctx_n_min())) {
+                stats.n_neural_preempt_skips++;
+            } else {
+                stats.n_long_ctx_skips++;
+            }
+            stats.n_misses++;
+            return false;
+        }
+
+        if (cfg.require_unique && best_ambiguous && best_len < req_n_ambig_min) {
             stats.n_ambiguous_skips++;
             stats.n_misses++;
             return false;
         }
 
+        int32_t k_cap = eff_max;
+        const bool proven_high_acc = (acc_ema_samples >= 2u && acc_rate_ema >= 0.70f);
+        if (ctx.compute_inflated && best_len < req_n_ambig_min && !proven_high_acc && cfg.inflated_max_draft > 0) {
+            k_cap = std::min<int32_t>(k_cap, cfg.inflated_max_draft);
+        }
+
         const int32_t avail   = static_cast<int32_t>(len) - (best_pos + n_min);
-        const int32_t k_emit  = std::min<int32_t>(eff_max, avail);
-        const int32_t min_out = std::min<int32_t>(eff_max, cfg.effective_min_draft());
+        int32_t       k_emit  = std::min<int32_t>(k_cap, avail);
+        const int32_t min_out = std::min<int32_t>(k_cap, cfg.effective_min_draft());
         if (k_emit < min_out) {
             stats.n_misses++;
             return false;
+        }
+
+        // Verify-cost expected-value optimization & live neural-drafter preemption gate:
+        //   RelTPS_ng(k)     = (1 + sum_{j=1..k} p_est^j) / (1 + c_row * k)
+        //   RelTPS_neural(kn)= (1 + sum_{j=1..kn} p_geo^j) / (1 + c_row * kn + d_frac)
+        // Selects k* in [min_out, k_emit] maximizing RelTPS_ng(k).
+        // - Under compute inflation: requires RelTPS_ng(k*) >= 1.02 (strictly beats nospec).
+        // - Under high-AL neural drafter (neural_hot): requires RelTPS_ng(k*) > RelTPS_neural(kn)
+        //   so noisy N-gram matches never preempt a high-acceptance DFlash2/DSpark drafter.
+        const bool have_c_row = std::isfinite(ctx.verify_row_cost_frac) && ctx.verify_row_cost_frac > 0.0f;
+        if ((long_ctx_active && have_c_row) || neural_hot) {
+            const float c_row = have_c_row
+                ? std::clamp<float>(ctx.verify_row_cost_frac, 0.0f, 0.50f)
+                : 0.05f;
+            const float p_len = (best_len >= req_n_ambig_min)
+                ? (best_ambiguous ? 0.85f : 0.92f)
+                : ((best_len >= req_n_min + 1) ? 0.80f : 0.70f);
+            const bool strong_unique = (best_len >= req_n_ambig_min) && !best_ambiguous;
+            const float emp_w = neural_hot
+                ? std::min<float>(0.75f, 0.25f * static_cast<float>(acc_ema_samples))
+                : (strong_unique
+                    ? std::min<float>(0.35f, 0.15f * static_cast<float>(acc_ema_samples))
+                    : std::min<float>(0.75f, 0.25f * static_cast<float>(acc_ema_samples)));
+            const float p_est = std::clamp<float>((1.0f - emp_w) * p_len + emp_w * acc_rate_ema, 0.05f, 0.98f);
+
+            int32_t best_k       = min_out;
+            float   best_rel_tps = -1.0f;
+            float   surv         = 1.0f;
+            float   eal          = 1.0f;
+            for (int32_t k = 1; k <= k_emit; ++k) {
+                surv *= p_est;
+                eal  += surv;
+                if (k < min_out) {
+                    continue;
+                }
+                const float rel_tps = eal / (1.0f + c_row * static_cast<float>(k));
+                if (best_rel_tps < 0.0f || rel_tps > best_rel_tps + 1e-6f) {
+                    best_rel_tps = rel_tps;
+                    best_k       = k;
+                }
+            }
+            if (neural_hot) {
+                const float p_geo  = std::clamp<float>(ctx.neural_p_geo, 0.05f, 0.98f);
+                const float d_frac = (std::isfinite(ctx.neural_draft_frac) && ctx.neural_draft_frac > 0.0f)
+                    ? std::clamp<float>(ctx.neural_draft_frac, 0.0f, 0.50f)
+                    : 0.12f;
+                const int32_t kn = std::clamp<int32_t>(ctx.neural_k_cur, 1, 16);
+                float n_surv = 1.0f;
+                float n_eal  = 1.0f;
+                for (int32_t j = 1; j <= kn; ++j) {
+                    n_surv *= p_geo;
+                    n_eal  += n_surv;
+                }
+                const float neural_rel_tps = n_eal / (1.0f + c_row * static_cast<float>(kn) + d_frac);
+                if (best_rel_tps <= neural_rel_tps) {
+                    stats.n_neural_preempt_skips++;
+                    stats.n_misses++;
+                    return false;
+                }
+            }
+            if (ctx.compute_inflated && best_rel_tps < 1.02f) {
+                stats.n_ev_skips++;
+                stats.n_misses++;
+                return false;
+            }
+            k_emit = best_k;
         }
 
         if (is_rejected_signature(h_suffix, best_next)) {
@@ -505,8 +701,21 @@ struct common_speculative_ngram_state {
         pending_first_tok = out[0];
 
         stats.n_hits++;
+        if (ctx.neural_bypassed_k0) {
+            stats.n_k0_hits++;
+        }
         stats.n_draft_tokens += static_cast<uint64_t>(k_emit);
         return true;
+    }
+
+    // Backward-compatible overload (short-context / default context).
+    bool try_draft(
+            const common_speculative_ngram_config & cfg,
+            const std::vector<llama_token> & prompt,
+            llama_token id_last,
+            int32_t caller_n_max,
+            std::vector<llama_token> & out) {
+        return try_draft(cfg, prompt, id_last, caller_n_max, out, common_speculative_ngram_context{});
     }
 
     // Update pending draft length after any caller-side truncation (e.g. context budget).
@@ -522,13 +731,24 @@ struct common_speculative_ngram_state {
         pending_draft_len = std::min<int32_t>(pending_draft_len, n_verified);
     }
 
-    // Feedback after target verification: applies exponential cooldown + signature TTL on 0-accept.
+    // Feedback after target verification: updates online acceptance EWMA and applies
+    // exponential cooldown + signature TTL on 0-accept.
     void on_accept(const common_speculative_ngram_config & cfg, int32_t n_accepted) {
         if (!pending_verify) {
             return;
         }
         const int32_t accepted = std::clamp<int32_t>(n_accepted, 0, pending_draft_len);
         stats.n_accepted_tokens += static_cast<uint64_t>(accepted);
+
+        if (pending_draft_len > 0) {
+            const float step_acc = static_cast<float>(accepted) / static_cast<float>(pending_draft_len);
+            if (acc_ema_samples == 0) {
+                acc_rate_ema = step_acc;
+            } else {
+                acc_rate_ema = 0.70f * acc_rate_ema + 0.30f * step_acc;
+            }
+            ++acc_ema_samples;
+        }
 
         if (accepted == 0 && pending_draft_len > 0) {
             stats.n_full_rejects++;
