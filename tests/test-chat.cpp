@@ -5509,6 +5509,36 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_content("Hello, world!\nWhat's up?")
             .run();
     }
+    // Qwen4-35B-A3B non-thinking & thinking PEG parser regression (Issue #376)
+    {
+        auto tst = peg_tester("models/templates/Qwen4-35B-A3B.jinja", detailed_debug);
+
+        // enable_thinking = false: generation prompt already closes <think></think>;
+        // content must parse cleanly with empty reasoning in both streaming & non-streaming modes.
+        tst.test("Hello, world!\nWhat's up?")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist)
+            .run();
+
+        tst.test("Hello, world!\nWhat's up?")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_NONE)
+            .expect_content("<think></think>Hello, world!\nWhat's up?")
+            .run();
+
+        tst.test(
+               "<tool_call>\n"
+               "<function=special_function>\n"
+               "<parameter=arg1>\n1\n</parameter>\n"
+               "</function>\n"
+               "</tool_call>")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .tools({ special_function_tool })
+            .expect(message_assist_call)
+            .run();
+    }
 }
 
 static void test_template_generation_prompt() {
@@ -5648,6 +5678,25 @@ static void test_template_generation_prompt() {
         check(tmpls, basic(),                  "<｜Assistant｜><think>");
         check(tmpls, continuation_content(),   "<｜Assistant｜><think>I'm thinking</think>Hello, ");
         check(tmpls, continuation_reasoning(), "<｜Assistant｜><think>I'm");
+    }
+
+    // Issue #376: Qwen4-35B-A3B.jinja with enable_thinking=false must render
+    // "Reasoning effort is set to off." and close "<think></think>" in the generation prompt.
+    {
+        auto tmpls = read_templates("models/templates/Qwen4-35B-A3B.jinja");
+        check(tmpls, basic(), "<|im_start|>assistant\n<think>");
+
+        common_chat_templates_inputs non_thinking;
+        non_thinking.messages              = { system_msg, message_user };
+        non_thinking.add_generation_prompt = true;
+        non_thinking.enable_thinking       = false;
+        const auto params = common_chat_templates_apply(tmpls.get(), non_thinking);
+
+        assert_contains(params.prompt, "Reasoning effort is set to off.");
+        assert_contains(params.prompt, system_msg.content);
+        assert_contains(params.prompt, message_user.content);
+        assert_equals(std::string("<|im_start|>assistant\n<think></think>"), params.generation_prompt);
+        assert_ends_with(params.prompt, "<|im_start|>assistant\n<think></think>");
     }
 }
 
