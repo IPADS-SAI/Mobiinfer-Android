@@ -8,7 +8,7 @@
 
 **Running a 35B-class MoE locally on a phone**
 
-[![Release](https://img.shields.io/badge/release-v0.5.7-blue)](https://github.com/IPADS-SAI/Mobiinfer-Android/releases)
+[![Release](https://img.shields.io/badge/release-v0.5.10-blue)](https://github.com/IPADS-SAI/Mobiinfer-Android/releases)
 [![Platform](https://img.shields.io/badge/platform-Android%20%7C%20Snapdragon%20%26%20Universal-3DDC84)](#)
 [![Backend](https://img.shields.io/badge/backend-Hexagon%20NPU%20%7C%20Vulkan%20GPU%20%7C%20CPU-blue)](#)
 [![Base](https://img.shields.io/badge/built%20on-llama.cpp--omni-orange)](#)
@@ -22,17 +22,19 @@
 
 ## News
 
+- [2026.12.21] 🚀 Released **MobiInfer-Android v0.5.10**: Full-context single-turn generation & 16 GB 16K effective context fix, home-screen image-with-text composer, Local API lazy multimodal (`image_url`) & live observability, opt-in crash-log upload, and HTP startup crash-loop guard.
+- [2026.12.20] 🔥 Released **MobiInfer-Android v0.5.9**: Added **Uncensored** mode and **MiniCPM5-15B-A2.5B** support, reaching 100+ tok/s decode on Snapdragon 8 Elite Gen 5.
 - [2026.12.17] 🚀 Released **MobiInfer-Android v0.5.7**: Snapdragon 8 Elite Gen 6 `Q2_K` long-context prefill reaches up to **767.8 tok/s**; Snapdragon 8 Elite Gen 5 decode reaches up to **76.7 tok/s** (`Q2_K`), **52.6 tok/s** (`Q3_K`), and **38.6 tok/s** (`Q4_0`)
 - [2026.12.16] 🚀 **Major Qwen4-35B-A3B speedup**: **`Q2_K` decode reaches up to 60+ tok/s, and 1K–10K long-context prefill reaches 500+ tok/s**
 - [2026.12.11] 🌍 Universal Android backend support and Qwen4 DFlash2 draft upgrade
 - [2026.12.10] 🚀 Released **MobiInfer-Android v0.4.9**: Qwen4-35B-A3B (Q2_K) becomes the default mainline model, reaching 34.1 tok/s decode and 253–509 tok/s long-context prefill on Snapdragon 8 Elite Gen 5; adds **Elastic Expert Cache** and **Adaptive DMA Pacing**; Qwen3.5-35B-A3B (Q2_K imatrix) decode improves to **29.8 tok/s**
 - [2026.12.04] 🔥 **Day-0 support for Qwen4-35B-A3B** with in-app model downloads and local inference on the Hexagon NPU
-- [2026.11.24] 📦 Released **MobiInfer-Android v0.4.7**: Qwen3.5-35B-A3B available in three quantization tiers, starting at 15.1 GB
-- [2026.11.23] 🚀 Released **MobiInfer-Android v0.4.6**: Q2 tiled expert bundles push 35B-A3B decode to 31.1 tok/s
 
 <details>
 <summary>Earlier updates</summary>
 
+- [2026.11.24] 📦 Released **MobiInfer-Android v0.4.7**: Qwen3.5-35B-A3B available in three quantization tiers, starting at 15.1 GB
+- [2026.11.23] 🚀 Released **MobiInfer-Android v0.4.6**: Q2 tiled expert bundles push 35B-A3B decode to 31.1 tok/s
 - [2026.11.11] 🚀 Released **MobiInfer-Android v0.4.5**: MiniCPM-V 4.7 decodes at 23.3 tok/s and runs alongside other apps
 - [2026.11.02] 🎨 On-device text-to-image with **MOSS-Image**: 9B TE + fp16 5B DiT running on the Hexagon NPU
 - [2026.10.29] 🛠️ Released **MobiInfer-Android v0.3.1-alpha** with a revised Hexagon memory layout, load-timeout handling, a v73 skel, and better diagnostics for mapping failures.
