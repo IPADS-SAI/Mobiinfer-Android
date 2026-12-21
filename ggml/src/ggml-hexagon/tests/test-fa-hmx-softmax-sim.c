@@ -1033,7 +1033,8 @@ int main(void) {
         const uint32_t n_chk = fa_scan_compact_sparse_runs(
             NULL, 1u, &dq, &mt_s, 0, n_q, 0, nek1, Bc_s, 12u, 640u, FA_SPARSE_GAP_BRIDGE_BLK4,
             stripe_scratch, 8192u, vtcm_m_dst, 65536u, NULL, 0u, 256u,
-            runs, c_rb, c_rows, &chk_elems, &out_m_base);
+            runs, c_rb, c_rows, &chk_elems, &out_m_base,
+            0u, NULL, NULL, NULL, NULL);
 
         int scan_errs = 0;
         if (n_chk == 0u || chk_elems != (size_t) n_q * 256u || out_m_base != vtcm_m_dst) {
@@ -1096,7 +1097,8 @@ int main(void) {
             NULL, 1u, &dq, &mt_s, 0, n_q, 0, nek1, Bc_s, 6u, 640u, 0u,
             stripe_scratch, 8192u, vtcm_m_dst, two_chunk_bytes,
             ddr_m_overflow, sizeof(ddr_m_overflow), 256u,
-            runs, c_rb, c_rows, &chk_elems, &out_ov_base);
+            runs, c_rb, c_rows, &chk_elems, &out_ov_base,
+            0u, NULL, NULL, NULL, NULL);
         int ov_errs = (n_chk_ov <= 2u || out_ov_base != ddr_m_overflow) ? 1 : 0;
         if (!ov_errs) {
             for (uint32_t ch = 0; ch < n_chk_ov; ++ch) {
@@ -1130,7 +1132,8 @@ int main(void) {
         const uint32_t n_chk_inf = fa_scan_compact_sparse_runs(
             NULL, 1u, &dq, &mt_s, 0, n_q, 0, nek1, Bc_s, 12u, 640u, FA_SPARSE_GAP_BRIDGE_BLK4,
             stripe_scratch, 8192u, vtcm_m_dst, 65536u, NULL, 0u, 256u,
-            runs, c_rb, c_rows, &chk_elems, &out_m_base);
+            runs, c_rb, c_rows, &chk_elems, &out_m_base,
+            0u, NULL, NULL, NULL, NULL);
         int inf_errs = (n_chk_inf != 1u || out_m_base != vtcm_m_dst || c_rows[0] != 4u || runs[0].start != 0u || runs[0].len != 4u) ? 1 : 0;
         for (uint32_t r = 0; r < n_q && !inf_errs; ++r) {
             for (uint32_t c = 0; c < 4u; ++c) {
@@ -1147,7 +1150,8 @@ int main(void) {
         const uint32_t n_chk_dense = fa_scan_compact_sparse_runs(
             NULL, 1u, &dq, &mt_s, 0, n_q, 0, nek1, Bc_s, 12u, 640u, FA_SPARSE_GAP_BRIDGE_BLK4,
             stripe_scratch, 8192u, vtcm_m_dst, 65536u, NULL, 0u, 256u,
-            runs, c_rb, c_rows, &chk_elems, &out_m_base);
+            runs, c_rb, c_rows, &chk_elems, &out_m_base,
+            0u, NULL, NULL, NULL, NULL);
         int dense_errs = (n_chk_dense != 0u) ? 1 : 0;
         printf("  %-20s | chunks=%u errs=%d\n", "sparse_scan_dense_fb", (unsigned) n_chk_dense, dense_errs);
         if (dense_errs != 0) fails++;
