@@ -800,7 +800,10 @@ typedef struct {
     uint32_t  emitted;
     uint32_t  buf_cnt;
     bool      aligned;
-    int32_t   buf[32] __attribute__((aligned(VLEN)));
+    union {
+        HVX_Vector v;
+        int32_t    i32[32];
+    } buf __attribute__((aligned(VLEN)));
 } top_k_vtcm_emit_t;
 
 static inline void top_k_emit_init(top_k_vtcm_emit_t * em, int32_t * dst) {
@@ -812,7 +815,7 @@ static inline void top_k_emit_init(top_k_vtcm_emit_t * em, int32_t * dst) {
 
 static inline void top_k_emit_flush_full(top_k_vtcm_emit_t * em) {
     int32_t *        out = em->dst_base + em->emitted;
-    const HVX_Vector v   = *(const HVX_Vector *) em->buf;
+    const HVX_Vector v   = em->buf.v;
     if (em->aligned) {
         *(HVX_Vector *) out = v;
     } else {
@@ -823,7 +826,7 @@ static inline void top_k_emit_flush_full(top_k_vtcm_emit_t * em) {
 }
 
 static inline void top_k_emit_push(top_k_vtcm_emit_t * em, int32_t val) {
-    em->buf[em->buf_cnt++] = val;
+    em->buf.i32[em->buf_cnt++] = val;
     if (em->buf_cnt == 32u) {
         top_k_emit_flush_full(em);
     }
@@ -832,7 +835,7 @@ static inline void top_k_emit_push(top_k_vtcm_emit_t * em, int32_t val) {
 static inline void top_k_emit_flush_tail(top_k_vtcm_emit_t * em) {
     if (em->buf_cnt > 0u) {
         int32_t *        out = em->dst_base + em->emitted;
-        const HVX_Vector v   = *(const HVX_Vector *) em->buf;
+        const HVX_Vector v   = em->buf.v;
         const uint32_t   nb  = em->buf_cnt * (uint32_t) sizeof(int32_t);
         if (em->aligned) {
             hvx_vec_store_a((void *) out, nb, v);
@@ -863,7 +866,7 @@ static inline void top_k_emit_mask64(top_k_vtcm_emit_t * em, uint64_t m64, uint3
     const uint32_t pc  = (uint32_t) __builtin_popcountll(m64);
     const uint32_t cnt = em->buf_cnt;
     if (cnt + pc < 32u) {
-        int32_t * restrict dst = em->buf + cnt;
+        int32_t * restrict dst = em->buf.i32 + cnt;
         for (uint32_t t = 0u; t < pc; ++t) {
             const uint32_t l = (uint32_t) __builtin_ctzll(m64);
             m64 &= m64 - 1ull;
@@ -1106,7 +1109,7 @@ static __attribute__((noinline)) void top_k_hvx_threshold_keys_desc(
         }
     }
 
-    // Decoupled chunked (128-vector = 4096-elem) mask-tree + 64-bit hardware loop0 emission
+    // Decoupled chunked (64-vector = 2048-elem) mask-tree + 64-bit hardware loop0 emission
     // via 128B L1D staging buffer (zero scalar VTCM stores; stack strictly < 0xf80 for any N).
     uint32_t __attribute__((aligned(VLEN))) m0_buf[TOP_K_CHUNK_VECS];
     uint32_t __attribute__((aligned(VLEN))) m1_buf[TOP_K_CHUNK_VECS];
@@ -1118,7 +1121,10 @@ static __attribute__((noinline)) void top_k_hvx_threshold_keys_desc(
         const HVX_Vector v_hi    = Q6_V_vsplat_R((int32_t) hi);
         uint32_t br_keys[TOP_K_BRACKET_MAX];
         int32_t  br_idxs[TOP_K_BRACKET_MAX];
-        uint32_t __attribute__((aligned(VLEN))) k64_buf[64];
+        union {
+            HVX_Vector v[2];
+            uint32_t   u32[64];
+        } k64_buf __attribute__((aligned(VLEN)));
         uint32_t n_br = 0u;
 
         for (uint32_t j0 = 0; j0 < n_vecs; j0 += TOP_K_CHUNK_VECS) {
@@ -1154,15 +1160,15 @@ static __attribute__((noinline)) void top_k_hvx_threshold_keys_desc(
                 top_k_emit_mask64(&em, m_ab64, base);
                 if (__builtin_expect(m_br64 != 0ull, 0)) {
                     if (m_br64 & 0xffffffffull) {
-                        *(HVX_Vector *) (k64_buf + 0u) = kvecs[j0 + v];
+                        k64_buf.v[0] = kvecs[j0 + v];
                     }
                     if ((m_br64 >> 32) != 0ull) {
-                        *(HVX_Vector *) (k64_buf + 32u) = kvecs[j0 + v + 1u];
+                        k64_buf.v[1] = kvecs[j0 + v + 1u];
                     }
                     while (m_br64 != 0ull) {
                         const uint32_t l = (uint32_t) __builtin_ctzll(m_br64);
                         m_br64 &= m_br64 - 1ull;
-                        br_keys[n_br] = k64_buf[l];
+                        br_keys[n_br] = k64_buf.u32[l];
                         br_idxs[n_br] = (int32_t) (base + l);
                         n_br++;
                     }

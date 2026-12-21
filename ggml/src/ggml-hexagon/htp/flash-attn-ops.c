@@ -377,7 +377,7 @@ typedef struct {
     uint32_t            col_end;
     uint32_t            n_rows_q;
     __fp16 *            vtcm_mask_dst;
-    __fp16 *            vtcm_gather_scratch; // non-NULL when vtcm_mask_dst is in DDR (uses unused VTCM mask buf)
+    __fp16 *            vtcm_gather_scratch; // non-NULL whenever use_vgather is true, pointing to unused tail of vtcm_stripe_scratch
     size_t              mask_row_stride;
     size_t              chunk_mask_elems;
     uint32_t            n_chunks;
@@ -390,7 +390,7 @@ typedef struct {
 // Ultra-fast single-stripe HVX vgather mask compactor (zero scalar VTCM loads/stores):
 // Builds one 32-word (64 halfword = 128B) byte-offset vector per output vector from runs[],
 // then issues batched Q6_vgather_ARMVw across all n_rows_q rows simultaneously!
-// Falls back cleanly to L1D copy on any odd-length tail run (nek1 % 2 != 0).
+// Handles odd-length tail runs (nek1 % 2 != 0) inline via odd_tail + q_keep.
 static __attribute__((noinline)) void fa_compact_mask_vgather_worker(
         const fa_compact_mask_args_t * args,
         uint32_t ith,
@@ -408,7 +408,10 @@ static __attribute__((noinline)) void fa_compact_mask_vgather_worker(
     const uint32_t            mu               = (uint32_t) (stripe_stride - 1u);
     HVX_Vector * const        g_slot           = (HVX_Vector *) gather_scratch + (size_t) ith * n_rows_q;
 
-    uint32_t off_buf[32] __attribute__((aligned(128)));
+    union {
+        HVX_Vector v;
+        uint32_t   u32[32];
+    } off_buf __attribute__((aligned(128)));
 
     for (uint32_t ch = ch_begin; ch < ch_end; ++ch) {
         const uint32_t rb = chunk_run_begin[ch];
@@ -419,7 +422,7 @@ static __attribute__((noinline)) void fa_compact_mask_vgather_worker(
         __fp16 * const ch_dst = mask_dst + (size_t) ch * chunk_mask_elems;
 
         uint32_t out_vec_idx = 0u;
-        uint32_t off_cnt     = 0u; // number of 2-elem (4B) word offsets filled in off_buf[0..31]
+        uint32_t off_cnt     = 0u; // number of 2-elem (4B) word offsets filled in off_buf.u32[0..31]
         bool     odd_tail    = false;
         uint32_t odd_s_col   = 0u;
 
@@ -435,7 +438,7 @@ static __attribute__((noinline)) void fa_compact_mask_vgather_worker(
             uint32_t n_words  = rem >> 1;
             while (n_words > 0u) {
                 const uint32_t take = MIN(n_words, 32u - off_cnt);
-                uint32_t * restrict op = off_buf + off_cnt;
+                uint32_t * restrict op = off_buf.u32 + off_cnt;
                 if (__builtin_expect(take == 2u, 1)) {
                     op[0] = byte_off;
                     op[1] = byte_off + 4u;
@@ -448,7 +451,7 @@ static __attribute__((noinline)) void fa_compact_mask_vgather_worker(
                 off_cnt  += take;
                 n_words  -= take;
                 if (off_cnt == 32u) {
-                    const HVX_Vector v_off = *(const HVX_Vector *) off_buf;
+                    const HVX_Vector v_off = off_buf.v;
                     for (uint32_t r = 0u; r < n_rows_q; ++r) {
                         Q6_vgather_ARMVw(g_slot + r, (size_t) (stripe_buf + (size_t) r * stripe_stride), mu, v_off);
                     }
@@ -465,12 +468,12 @@ static __attribute__((noinline)) void fa_compact_mask_vgather_worker(
         if (off_cnt > 0u || odd_tail) {
             const uint32_t tail_elems = (off_cnt << 1) + (odd_tail ? 1u : 0u);
             for (uint32_t k = off_cnt; k < 32u; ++k) {
-                off_buf[k] = 0u;
+                off_buf.u32[k] = 0u;
             }
             if (odd_tail && off_cnt < 32u) {
-                off_buf[off_cnt] = (odd_s_col & ~1u) * (uint32_t) sizeof(__fp16);
+                off_buf.u32[off_cnt] = (odd_s_col & ~1u) * (uint32_t) sizeof(__fp16);
             }
-            const HVX_Vector     v_off  = *(const HVX_Vector *) off_buf;
+            const HVX_Vector     v_off  = off_buf.v;
             const HVX_VectorPred q_keep = Q6_Q_vsetq2_R(tail_elems * (uint32_t) sizeof(__fp16));
             for (uint32_t r = 0u; r < n_rows_q; ++r) {
                 Q6_vgather_ARMVw(g_slot + r, (size_t) (stripe_buf + (size_t) r * stripe_stride), mu, v_off);
@@ -499,8 +502,11 @@ static __attribute__((noinline)) void fa_compact_mask_stripe_worker(
     const fa_kv_run_t * runs             = args->runs;
     const uint16_t *    chunk_run_begin  = args->chunk_run_begin;
 
-    uint16_t in_cache[64]  __attribute__((aligned(128)));
-    uint16_t out_cache[64] __attribute__((aligned(128)));
+    union {
+        HVX_Vector v;
+        uint64_t   u64[16];
+        uint16_t   u16[64];
+    } in_cache __attribute__((aligned(128))), out_cache __attribute__((aligned(128)));
 
     for (uint32_t r = r_begin; r < r_end; ++r) {
         const uint8_t * src_row_base = stripe_buf + (size_t) r * stripe_stride;
@@ -541,7 +547,7 @@ static __attribute__((noinline)) void fa_compact_mask_stripe_worker(
                     out_vec_idx = col_off >> 6;
                     out_pos     = col_off & 63u;
                     if (out_pos > 0u) {
-                        *(HVX_Vector *) out_cache = *(const HVX_Vector *) (dst_row_base + (size_t) out_vec_idx * 128u);
+                        out_cache.v = *(const HVX_Vector *) (dst_row_base + (size_t) out_vec_idx * 128u);
                     }
                     started = true;
                 }
@@ -551,29 +557,29 @@ static __attribute__((noinline)) void fa_compact_mask_stripe_worker(
                     const uint32_t sv = s_col >> 6;
                     const uint32_t so = s_col & 63u;
                     if (sv != in_cache_vec) {
-                        *(HVX_Vector *) in_cache = *(const HVX_Vector *) (src_row_base + (size_t) sv * 128u);
-                        in_cache_vec             = sv;
+                        in_cache.v   = *(const HVX_Vector *) (src_row_base + (size_t) sv * 128u);
+                        in_cache_vec = sv;
                     }
                     const uint32_t avail_in  = 64u - so;
                     const uint32_t avail_out = 64u - out_pos;
                     const uint32_t n_copy    = MIN(rem, MIN(avail_in, avail_out));
                     if (__builtin_expect(((so | out_pos | n_copy) & 3u) == 0u, 1)) {
-                        const uint64_t * restrict s64 = (const uint64_t *) (in_cache + so);
-                        uint64_t * restrict       d64 = (uint64_t *) (out_cache + out_pos);
-                        const uint32_t            n4  = n_copy >> 2;
+                        const uint32_t s64_i = so >> 2;
+                        const uint32_t d64_i = out_pos >> 2;
+                        const uint32_t n4    = n_copy >> 2;
                         for (uint32_t k = 0u; k < n4; ++k) {
-                            d64[k] = s64[k];
+                            out_cache.u64[d64_i + k] = in_cache.u64[s64_i + k];
                         }
                     } else {
                         for (uint32_t k = 0u; k < n_copy; ++k) {
-                            out_cache[out_pos + k] = in_cache[so + k];
+                            out_cache.u16[out_pos + k] = in_cache.u16[so + k];
                         }
                     }
                     s_col   += n_copy;
                     out_pos += n_copy;
                     rem     -= n_copy;
                     if (out_pos == 64u) {
-                        *(HVX_Vector *) (dst_row_base + (size_t) out_vec_idx * 128u) = *(const HVX_Vector *) out_cache;
+                        *(HVX_Vector *) (dst_row_base + (size_t) out_vec_idx * 128u) = out_cache.v;
                         out_vec_idx++;
                         out_pos = 0u;
                     }
@@ -582,9 +588,9 @@ static __attribute__((noinline)) void fa_compact_mask_stripe_worker(
             }
             if (started && out_pos > 0u) {
                 for (uint32_t k = out_pos; k < 64u; ++k) {
-                    out_cache[k] = 0u;
+                    out_cache.u16[k] = 0u;
                 }
-                *(HVX_Vector *) (dst_row_base + (size_t) out_vec_idx * 128u) = *(const HVX_Vector *) out_cache;
+                *(HVX_Vector *) (dst_row_base + (size_t) out_vec_idx * 128u) = out_cache.v;
             }
         }
     }
@@ -935,7 +941,7 @@ static __attribute__((noinline)) uint32_t fa_scan_compact_sparse_runs(
         out_active_blocks != NULL && out_block_all_zero != NULL &&
         out_n_active_blocks != NULL && out_dense_scanned != NULL &&
         n_kv_blocks > 1u && n_kv_blocks <= FA_MAX_KV_BLOCKS &&
-        max_stripe_cols >= Bc;
+        ((Bc & 63u) == 0u) && max_stripe_cols >= Bc;
     if (can_emit_blocks) {
         max_stripe_cols = (max_stripe_cols / Bc) * Bc;
         memset(out_block_all_zero, 0, ((size_t) ((n_kv_blocks + 31u) >> 5)) * sizeof(uint32_t));
@@ -959,8 +965,11 @@ static __attribute__((noinline)) uint32_t fa_scan_compact_sparse_runs(
     uint32_t        last_stripe_cols   = 0u;
     chunk_run_begin[0]                 = 0u;
 
-    uint16_t blk4_u16[FA_SPARSE_MAX_STRIPE_VECS + 4u] __attribute__((aligned(8)));
-    uint8_t  vec_flags[FA_SPARSE_MAX_STRIPE_VECS];
+    union {
+        uint64_t u64[(FA_SPARSE_MAX_STRIPE_VECS + 4u) / 4u];
+        uint16_t u16[FA_SPARSE_MAX_STRIPE_VECS + 4u];
+    } blk4_buf;
+    uint8_t vec_flags[FA_SPARSE_MAX_STRIPE_VECS];
 
     // ---- Pass 1: multi-threaded HVX bitmap scan + 64-bit ctzll run coalescing ----
     for (uint32_t col_base = 0u; col_base < nek1; col_base += max_stripe_cols) {
@@ -982,7 +991,7 @@ static __attribute__((noinline)) uint32_t fa_scan_compact_sparse_runs(
 
         fa_scan_stripe_args_t sargs = {
             stripe_buf, stripe_stride, stripe_cols, n_rows_q, n_vecs,
-            sparse_ok, can_emit_blocks, blk4_u16, vec_flags
+            sparse_ok, can_emit_blocks, blk4_buf.u16, vec_flags
         };
         const uint32_t n_pairs        = (n_vecs + 1u) >> 1;
         const uint32_t n_scan_threads = (hvx_queue != NULL && n_hvx > 1u && n_pairs >= 8u)
@@ -1022,10 +1031,10 @@ static __attribute__((noinline)) uint32_t fa_scan_compact_sparse_runs(
         // Zero trailing u16s to the next 64-bit word boundary (4 u16s = 64 block-4s = 256 cols).
         const uint32_t n_words = (n_vecs + 3u) >> 2;
         for (uint32_t vi = n_vecs; vi < (n_words << 2); ++vi) {
-            blk4_u16[vi] = 0u;
+            blk4_buf.u16[vi] = 0u;
         }
 
-        const uint64_t * const bmp = (const uint64_t *) blk4_u16;
+        const uint64_t * const bmp = blk4_buf.u64;
         bool     in_run      = false;
         uint32_t run_start_b = 0u;
         uint32_t run_end_b   = 0u;
@@ -1242,6 +1251,7 @@ static __attribute__((noinline)) uint32_t fa_scan_compact_sparse_runs(
     const size_t gather_scratch_bytes = (size_t) n_vg_threads * n_rows_q * 128u;
     const bool   use_vgather          = (n_stripes == 1u) &&
         (last_stripe_stride >= 128u) &&
+        ((Bc & 1u) == 0u) &&
         ((mask_row_stride & 63u) == 0u) &&
         (stripe_used_bytes + gather_scratch_bytes <= stripe_scratch_bytes);
 
