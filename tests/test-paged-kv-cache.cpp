@@ -27,6 +27,7 @@
 #include "../src/llama-ext.h"
 #include "../src/llama-kv-cache.h"
 #include "../src/llama-kv-cache-iswa.h"
+#include "../src/llama-memory-hybrid-idx.h"
 #include "../src/llama-model-saver.h"
 
 #include <algorithm>
@@ -960,16 +961,51 @@ static void test_qsa_front_rm_trim_safety() {
     // Subsequent decode MUST NOT trip `qsa: cell position runs past the cell window`!
     GGML_ASSERT(decode_tokens(ctx.get(), { 17 }, 600, 0) == 0);
 
-    // Also verify full clear + trim frees back to 1 page and subsequent turn works cleanly
+    // P1-1 regression: non-compacting hybrid_idx::trim() after front seq_rm + reserve()
+    // MUST clear n_pages_reserved on BOTH mem_attn and mem_idx and maintain 1:1 alloc lockstep.
+    auto * hyb = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx.get()));
+    GGML_ASSERT(hyb != nullptr && hyb->get_mem_attn() != nullptr && hyb->get_mem_idx() != nullptr);
+    llama_memory_clear(llama_get_memory(ctx.get()), false);
+    GGML_ASSERT(decode_tokens(ctx.get(), prompt, 0, 0) == 0); // cells 0..599, pos 0..599 (3 pages)
+    GGML_ASSERT(hyb->get_mem_attn()->seq_rm(0, 0, 300));      // empties page 0; live cells 300..599 (pos_max=599)
+    GGML_ASSERT(hyb->get_mem_idx()->seq_rm(0, 0, 300));
+    GGML_ASSERT(!hyb->get_mem_idx()->can_compact_preserving_pos()); // compacted n_kv=512 <= max_pos=599!
+    GGML_ASSERT(llama_memory_reserve(llama_get_memory(ctx.get()), 1536u));
+    GGML_ASSERT(hyb->get_mem_attn()->get_alloc_size() == 1536u);
+    GGML_ASSERT(hyb->get_mem_idx()->get_alloc_size()  == 1536u);
+    GGML_ASSERT(hyb->get_mem_attn()->get_n_pages_reserved() == 6u);
+    GGML_ASSERT(hyb->get_mem_idx()->get_n_pages_reserved()  == 6u);
+    (void) llama_memory_trim(llama_get_memory(ctx.get()));
+    GGML_ASSERT(hyb->get_mem_attn()->get_alloc_size() == hyb->get_mem_idx()->get_alloc_size());
+    GGML_ASSERT(hyb->get_mem_attn()->get_alloc_size() == 768u);
+    GGML_ASSERT(hyb->get_mem_attn()->get_n_pages_reserved() == 0u);
+    GGML_ASSERT(hyb->get_mem_idx()->get_n_pages_reserved()  == 0u);
+
+    // Full clear + trim frees back to 1 page and subsequent turn works cleanly
     llama_memory_clear(llama_get_memory(ctx.get()), false);
     (void) llama_memory_trim(llama_get_memory(ctx.get()));
-    // Verify llama_memory_reserve() on hybrid_idx reserves attn + idx + blk_k cleanly in one step
+    // Verify llama_memory_reserve() on hybrid_idx reserves attn + idx + blk_k in 1:1 lockstep
     GGML_ASSERT(llama_memory_reserve(llama_get_memory(ctx.get()), 1024u));
+    GGML_ASSERT(hyb->get_mem_attn()->get_alloc_size() == 1024u);
+    GGML_ASSERT(hyb->get_mem_idx()->get_alloc_size()  == 1024u);
     GGML_ASSERT(llama_get_memory(ctx.get())->get_n_kv_alloc() == 1024u);
     GGML_ASSERT(decode_tokens(ctx.get(), { 1, 2, 3, 4 }, 0, 0) == 0);
     // Explicit trim reclaims cleanly back to 1 page
     (void) llama_memory_trim(llama_get_memory(ctx.get()));
+    GGML_ASSERT(hyb->get_mem_attn()->get_alloc_size() == 256u);
+    GGML_ASSERT(hyb->get_mem_idx()->get_alloc_size()  == 256u);
     GGML_ASSERT(llama_get_memory(ctx.get())->get_n_kv_alloc() == 256u);
+
+    // P0-1 regression: partial failure when mem_idx->reserve() fails after mem_attn->reserve() succeeds
+    // MUST roll back mem_attn's trailing empty pages & clear n_pages_reserved (preserving lockstep).
+    llama_memory_clear(llama_get_memory(ctx.get()), false);
+    GGML_ASSERT(hyb->get_mem_idx()->release_buffers() > 0);
+    GGML_ASSERT(!llama_memory_reserve(llama_get_memory(ctx.get()), 1536u));
+    GGML_ASSERT(hyb->get_mem_attn()->get_alloc_size() == 256u);
+    GGML_ASSERT(hyb->get_mem_attn()->get_n_pages_reserved() == 0u);
+    GGML_ASSERT(hyb->get_mem_idx()->ensure_buffers());
+    GGML_ASSERT(hyb->get_mem_attn()->get_alloc_size() == hyb->get_mem_idx()->get_alloc_size());
+    GGML_ASSERT(decode_tokens(ctx.get(), { 5, 6, 7, 8 }, 0, 0) == 0);
 
     printf("  PASS: Qwen4exp QSA trim() preserves pos < n_kv invariant!\n");
 }

@@ -2037,7 +2037,7 @@ uint64_t llama_kv_cache::get_storage_gen() const {
 
 static uint32_t llama_kv_growth_quantum_cells(uint32_t cells) {
     // Keep exact page-level allocation up to 2K cells (zero RAM overshoot on short chats),
-    // then step growth quanta geometrically with bounded worst-case overshoot (<= 20% at 2K..16K,
+    // then step growth quanta geometrically with bounded worst-case overshoot (<= 25% at 2K..16K,
     // <= 6.25% at 1M) so unknown-length streaming avoids O(N^2) linear 256-cell resize storms
     // while preserving exact page boundaries at 2K / 4K / 8K / 16K / 64K / 256K / 512K / 1M.
     if (cells <= 2048u) {
@@ -3381,6 +3381,9 @@ size_t llama_kv_cache::compact_pages() {
 }
 
 size_t llama_kv_cache::reclaim_trailing_pages(uint32_t min_free_pages_to_shrink) {
+    if (min_free_pages_to_shrink <= 1u) {
+        n_pages_reserved = 0;
+    }
     if (!paged_enabled || evicted || in_prepare || !sc_info.empty() || get_has_shift()) {
         return 0;
     }

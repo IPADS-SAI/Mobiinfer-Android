@@ -4687,7 +4687,10 @@ private:
                         if (params_base.kv_unified) {
                             for (const auto & other : slots) {
                                 if (other.id != slot.id) {
-                                    reserve_cells += (uint64_t) other.prompt.n_tokens();
+                                    const int32_t other_needed = std::max<int32_t>(
+                                        other.prompt.n_tokens(),
+                                        (other.is_processing() && other.task) ? other.task->n_tokens() : 0);
+                                    reserve_cells += (uint64_t) other_needed;
                                 }
                             }
                         }
@@ -4695,7 +4698,8 @@ private:
                         if (!llama_memory_reserve(llama_get_memory(ctx_tgt), reserve_u32)) {
                             SLT_WRN(slot, "paged KV upfront reserve(%u cells) on target failed; falling back to incremental growth\n", reserve_u32);
                         }
-                        if (ctx_dft && !llama_memory_reserve(llama_get_memory(ctx_dft.get()), reserve_u32)) {
+                        if (ctx_dft && slot.task->n_tokens() <= (int32_t) llama_n_ctx_seq(ctx_dft.get()) &&
+                            !llama_memory_reserve(llama_get_memory(ctx_dft.get()), reserve_u32)) {
                             SLT_WRN(slot, "paged KV upfront reserve(%u cells) on draft failed; falling back to incremental growth\n", reserve_u32);
                         }
                     }

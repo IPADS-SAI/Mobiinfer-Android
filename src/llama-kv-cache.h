@@ -222,6 +222,7 @@ public:
     uint32_t get_page_size()   const;
     uint32_t get_n_pages_alloc() const;
     uint32_t get_n_pages_max() const;
+    uint32_t get_n_pages_reserved() const { return n_pages_reserved; }
     uint64_t get_storage_gen() const;
     uint64_t get_stat_grow_count()        const { return stat_grow_count; }
     uint64_t get_stat_shrink_count()      const { return stat_shrink_count; }

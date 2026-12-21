@@ -63,7 +63,15 @@ size_t llama_kv_cache_dsa::trim() {
 }
 
 bool llama_kv_cache_dsa::reserve(uint32_t min_cells) {
-    return kv_mla->reserve(min_cells) && kv_lid->reserve(min_cells);
+    if (!kv_mla->reserve(min_cells)) {
+        return false;
+    }
+    if (!kv_lid->reserve(min_cells)) {
+        kv_mla->reclaim_trailing_pages(/*min_free_pages_to_shrink=*/ 1);
+        kv_lid->reclaim_trailing_pages(/*min_free_pages_to_shrink=*/ 1);
+        return false;
+    }
+    return true;
 }
 
 uint32_t llama_kv_cache_dsa::get_used_cells_max_p1() const {
