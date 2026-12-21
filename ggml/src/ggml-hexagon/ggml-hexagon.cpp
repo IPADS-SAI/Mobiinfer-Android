@@ -65,6 +65,7 @@
 #include "ggml-hexagon-rtt.h"
 #include "ggml-hexagon-config.h"
 #include "ggml-hexagon-graph-cache.h"
+#include "ggml-hexagon-stage2-replay.h"
 #include "ggml-hexagon-skel.h"
 #include "htp-bw-controller.h"
 #include "htp-repack.h"
@@ -203,7 +204,7 @@ bool ggml_hexagon_slab_meta_get(const ggml_tensor * t, ggml_hexagon_slab_meta * 
     if (t->buffer != it->second.bind_buffer) {
         const void * stale_bind = it->second.bind_buffer;
         g_hexagon_slab_meta.erase(it);
-        g_hexagon_slab_binding_gen.fetch_add(1, std::memory_order_relaxed);
+        g_hexagon_slab_binding_gen.fetch_add(1, std::memory_order_release);
         HEX_VERBOSE("ggml-hex: slab-bind dropped stale side-table entry %s (buffer %p != bind %p)\n",
                     t->name, (void *) t->buffer, (void *) (uintptr_t) stale_bind);
         return false;
@@ -234,7 +235,7 @@ void ggml_hexagon_slab_meta_purge_buffer(ggml_backend_buffer_t buffer) {
         }
     }
     if (n_dropped > 0) {
-        g_hexagon_slab_binding_gen.fetch_add(1, std::memory_order_relaxed);
+        g_hexagon_slab_binding_gen.fetch_add(1, std::memory_order_release);
         HEX_VERBOSE("ggml-hex: slab side table purged %zu binding(s) on buffer free %p\n",
                     n_dropped, (void *) buffer);
     }
@@ -691,14 +692,15 @@ struct ggml_hexagon_compiled_batch {
 };
 
 struct ggml_hexagon_cached_graph {
-    std::vector<htp_opnode>                  nodes;
-    size_t                                   node_count       = 0;
-    ggml_hexagon_oppoll_hint                 oppoll_hint{};
-    ggml_hexagon_bw_decode_hint              bw_hint{};
-    bool                                     has_moe_slot_map = false;
-    bool                                     has_dynamic_tree = false;
-    bool                                     compiled_valid   = false;
-    std::vector<ggml_hexagon_compiled_batch> compiled_batches;
+    std::vector<htp_opnode>                                    nodes;
+    size_t                                                     node_count       = 0;
+    ggml_hexagon_oppoll_hint                                   oppoll_hint{};
+    ggml_hexagon_bw_decode_hint                                bw_hint{};
+    bool                                                       has_moe_slot_map = false;
+    bool                                                       has_dynamic_tree = false;
+    bool                                                       compiled_valid   = false;
+    std::vector<ggml_hexagon_compiled_batch>                   compiled_batches;
+    std::vector<ggml_hexagon_moe_slot_map_ref<const ggml_tensor *>> moe_slot_map_nodes;
 
     size_t size() const { return node_count; }
 };
@@ -897,7 +899,7 @@ struct ggml_hexagon_session {
     void flush_async();
     void flush_batch(size_t min_ops = 1);
     void flush_batch_slice(uint32_t start_op, bool keep_batch);
-    void flush_compiled_batch(const ggml_hexagon_compiled_batch & cb);
+    void flush_compiled_batch(const ggml_hexagon_compiled_batch & cb, uint32_t start_op = 0);
     void flush_peers();
     void flush_pending(bool all = true, bool yield_cpu_poll = false);
     bool is_idle() const;
@@ -2889,17 +2891,21 @@ struct ggml_hexagon_opqueue {
         return true;
     }
 
-    // Fast path for pre-compiled, pre-sorted cached opbatches (single-HTP, non-profile/verbose).
+    // Fast path for pre-compiled, pre-sorted cached opbatches (single-HTP, non-profile/verbose),
+    // with optional zero-repack slice resume starting at `start_op` for Stage-2 MoE miss recovery.
     bool push_compiled(htp_opbatch_req & req, dspqueue_buffer & dbuf,
-                       const ggml_hexagon_compiled_batch & cb, uint64_t seq) {
+                       const ggml_hexagon_compiled_batch & cb, uint64_t seq,
+                       uint32_t start_op = 0) {
         if (seq - shm_buf->sess->batch_rsp_seq > depth) { return false; }
+        GGML_ASSERT(start_op < cb.h_ops.size());
 
-        const uint32_t slot = (uint32_t) ((seq - 1) % depth);
+        const uint32_t slot    = (uint32_t) ((seq - 1) % depth);
+        const uint32_t rem_ops = (uint32_t) cb.h_ops.size() - start_op;
 
         req.seq       = seq;
         req.n_bufs    = (uint32_t) cb.h_bufs.size();
         req.n_tensors = (uint32_t) cb.h_tens.size();
-        req.n_ops     = (uint32_t) cb.h_ops.size();
+        req.n_ops     = rem_ops;
         req.n_traces  = 0;
 
         const size_t b_size = sizeof(htp_buf_desc)  * req.n_bufs;
@@ -2916,9 +2922,9 @@ struct ggml_hexagon_opqueue {
         GGML_ASSERT(dbuf.size <= shm_blk_size);
 
         uint8_t * m_ptr = (uint8_t *) dbuf.ptr;
-        memcpy(m_ptr, cb.h_bufs.data(), b_size); m_ptr += b_size;
-        memcpy(m_ptr, cb.h_tens.data(), t_size); m_ptr += t_size;
-        memcpy(m_ptr, cb.h_ops.data(),  o_size);
+        memcpy(m_ptr, cb.h_bufs.data(),            b_size); m_ptr += b_size;
+        memcpy(m_ptr, cb.h_tens.data(),            t_size); m_ptr += t_size;
+        memcpy(m_ptr, cb.h_ops.data() + start_op,  o_size);
 
         return true;
     }
@@ -3185,7 +3191,7 @@ void ggml_hexagon_session::flush_batch_slice(uint32_t start_op, bool keep_batch)
 
     if (start_op == 0) {
         op_batch->sort_buffers();
-        if (this->compile_sink != nullptr && !keep_batch) {
+        if (this->compile_sink != nullptr) {
             ggml_hexagon_compiled_batch cb;
             cb.h_bufs.assign(op_batch->h_bufs.begin(), op_batch->h_bufs.begin() + op_batch->n_bufs);
             cb.h_tens.assign(op_batch->h_tens.begin(), op_batch->h_tens.begin() + op_batch->n_tens);
@@ -3243,20 +3249,20 @@ void ggml_hexagon_session::flush_batch_slice(uint32_t start_op, bool keep_batch)
     }
 }
 
-void ggml_hexagon_session::flush_compiled_batch(const ggml_hexagon_compiled_batch & cb) {
-    if (cb.h_ops.empty()) {
+void ggml_hexagon_session::flush_compiled_batch(const ggml_hexagon_compiled_batch & cb, uint32_t start_op) {
+    if (start_op >= cb.h_ops.size()) {
         return;
     }
 
-    const uint64_t n   = cb.h_ops.size();
-    const uint64_t nfl = g_p1a_flushes.fetch_add(1, std::memory_order_relaxed) + 1;
+    const uint32_t rem_ops = (uint32_t) cb.h_ops.size() - start_op;
+    const uint64_t nfl     = g_p1a_flushes.fetch_add(1, std::memory_order_relaxed) + 1;
     if (hex_p0_profile() && (nfl % 256) == 0) {
         char st[512];
         char mm[768];
         p1a_dsp_mmap_json(this->valid_handle ? this->handle : 0, mm, sizeof(mm));
         hex_p0_log("{\"ev\":\"p1a-snapshot\",%s,%s}", p1a_stats_json(st, sizeof(st)), mm);
     }
-    record_p1a_batch_stats(n, cb.h_bufs.size(), cb.h_tens.size());
+    record_p1a_batch_stats(rem_ops, cb.h_bufs.size(), cb.h_tens.size());
     this->snapshot_rtt_graph_v2();
 
     htp_opbatch_req req {};
@@ -3267,12 +3273,12 @@ void ggml_hexagon_session::flush_compiled_batch(const ggml_hexagon_compiled_batc
     uint32_t pace_flags = 0u;
     this->prepare_batch_pacing(seq, /*broadcast_subs=*/false, pace_ap, pace_flags);
 
-    if (!op_queue->push_compiled(req, dbuf, cb, seq)) {
+    if (!op_queue->push_compiled(req, dbuf, cb, seq, start_op)) {
         flush_pending(false);
-        op_queue->push_compiled(req, dbuf, cb, seq);
+        op_queue->push_compiled(req, dbuf, cb, seq, start_op);
     }
 
-    this->write_primary_opbatch(req, dbuf, seq, (uint32_t) n, pace_ap, pace_flags);
+    this->write_primary_opbatch(req, dbuf, seq, rem_ops, pace_ap, pace_flags);
 }
 
 void ggml_hexagon_session::prepare_node_buffers(const htp_opnode & node) {
@@ -4493,7 +4499,7 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
     // batches, but compiled replay is unavailable for this call, rebuild cleanly.
     if (entry_ptr != nullptr && entry_ptr->nodes.empty() && entry_ptr->node_count > 0 &&
         !(compiled_replay_allowed && entry_ptr->compiled_valid &&
-          !entry_ptr->has_dynamic_tree && !entry_ptr->has_moe_slot_map)) {
+          !entry_ptr->has_dynamic_tree)) {
         entry_ptr = nullptr;
     }
     const bool cache_hit = (entry_ptr != nullptr);
@@ -4564,6 +4570,7 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
                 node.params[2] = (int32_t) desc->n_slots;
                 node.params[3] = (int32_t) ggml_nelements(n);
                 local_entry.has_moe_slot_map = true;
+                local_entry.moe_slot_map_nodes.push_back({ (uint32_t) local_entry.nodes.size(), n });
             } else if (opcode == HTP_OP_GATED_DELTA_NET) {
                 if ((node.kparams<htp_gdn_kernel_params>()->flags & HTP_GDN_FLAG_TREE_VERIFY) != 0u) {
                     local_entry.has_dynamic_tree = true;
@@ -4716,6 +4723,97 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
         return GGML_STATUS_FAILED;
     }
 
+    const bool can_use_compiled_stage2 =
+        compiled_replay_allowed &&
+        graph->uid != 0 &&
+        entry_ptr != &local_entry &&
+        entry_ptr->node_count > 0 &&
+        !entry_ptr->has_dynamic_tree;
+
+    if (can_use_compiled_stage2 && entry_ptr->compiled_valid) {
+        ggml_hexagon_stage2_replay_diag diag{};
+        const auto replay_status = ggml_hexagon_stage2_replay_batches(
+                entry_ptr->compiled_batches,
+                entry_ptr->node_count,
+                entry_ptr->moe_slot_map_nodes,
+                (uint32_t) HTP_OP_MOE_MAP_SLOTS,
+                [sess]() { sess->flush_peers(); },
+                [sess](const ggml_hexagon_compiled_batch & cb, uint32_t slice_start,
+                       bool & miss_pending, uint32_t & miss_packed, bool & backend_error) {
+                    sess->flush_compiled_batch(cb, slice_start);
+                    sess->flush_pending(true);
+                    if (sess->moe_miss_pending) {
+                        sess->moe_miss_pending = false;
+                        miss_pending = true;
+                        miss_packed  = sess->moe_miss_node_idx;
+                        return;
+                    }
+                    backend_error = (sess->last_error > HTP_STATUS_OK);
+                },
+                [sess](const ggml_tensor * miss_tensor, uint32_t miss_node_idx, bool & gen_changed) -> bool {
+                    const auto * desc = ggml_hexagon_get_moe_slot_map_desc(miss_tensor);
+                    if (!desc || !desc->on_miss || !miss_tensor->src[1]) {
+                        GGML_LOG_ERROR("ggml-hex: %s missing Stage-2 miss callback at node_idx=%u\n",
+                                       sess->c_name(), (unsigned) miss_node_idx);
+                        return false;
+                    }
+                    const uint64_t slab_before = g_hexagon_slab_binding_gen.load(std::memory_order_acquire);
+                    const uint64_t buf_before  = g_hexagon_buffer_gen.load(std::memory_order_acquire);
+                    // sess->op_batch->n_ops is already 0 and batch_rsp_seq == batch_req_seq,
+                    // so sess->is_idle() is true while on_miss() calls ggml_backend_tensor_get/set.
+                    const bool ok = desc->on_miss(
+                            desc->runtime_ctx,
+                            desc->layer,
+                            miss_tensor->src[1],
+                            const_cast<ggml_tensor *>(miss_tensor));
+                    if (!ok) {
+                        GGML_LOG_ERROR("ggml-hex: %s Stage-2 miss handler failed at layer=%d node_idx=%u\n",
+                                       sess->c_name(), (int) desc->layer, (unsigned) miss_node_idx);
+                        return false;
+                    }
+                    const uint64_t slab_after = g_hexagon_slab_binding_gen.load(std::memory_order_acquire);
+                    const uint64_t buf_after  = g_hexagon_buffer_gen.load(std::memory_order_acquire);
+                    gen_changed = (slab_after != slab_before || buf_after != buf_before);
+                    return true;
+                },
+                &diag);
+
+        if (replay_status == ggml_hexagon_stage2_replay_status::OK) {
+            return GGML_STATUS_SUCCESS;
+        }
+        if (replay_status == ggml_hexagon_stage2_replay_status::INVALID_MISS_PAYLOAD ||
+            replay_status == ggml_hexagon_stage2_replay_status::MISSING_SLOT_MAP_REF) {
+            GGML_LOG_ERROR("ggml-hex: %s invalid Stage-2 compiled HTP_STATUS_MOE_MISS batch=%zu rel_op=%u abs_op=%u/%u node_idx=%u/%zu\n",
+                           sess->c_name(), diag.batch_idx, (unsigned) diag.miss_rel_op,
+                           (unsigned) diag.miss_abs_op, (unsigned) diag.batch_n_ops,
+                           (unsigned) diag.miss_node_idx, entry_ptr->node_count);
+            sess->last_error = HTP_STATUS_INTERNAL_ERR;
+        } else if (replay_status == ggml_hexagon_stage2_replay_status::GEN_CHANGED_MID_GRAPH) {
+            GGML_LOG_ERROR("ggml-hex: %s Stage-2 on_miss mutated slab/buffer mappings mid-graph at node_idx=%u; invalidating graph cache\n",
+                           sess->c_name(), (unsigned) diag.miss_node_idx);
+            sess->graph_cache.clear();
+            sess->cached_slab_gen = g_hexagon_slab_binding_gen.load(std::memory_order_acquire);
+            sess->cached_buf_gen  = g_hexagon_buffer_gen.load(std::memory_order_acquire);
+            sess->last_error = HTP_STATUS_INTERNAL_ERR;
+        } else if (replay_status == ggml_hexagon_stage2_replay_status::ON_MISS_FAILED) {
+            sess->last_error = HTP_STATUS_INTERNAL_ERR;
+        }
+        return GGML_STATUS_FAILED;
+    }
+
+    const bool can_capture_compiled_stage2 = can_use_compiled_stage2 && sess->op_batch->empty();
+
+    struct stage2_compile_sink_guard {
+        ggml_hexagon_session * sess;
+        ~stage2_compile_sink_guard() { sess->compile_sink = nullptr; }
+    } stage2_sink_guard { sess };
+
+    if (can_capture_compiled_stage2) {
+        entry_ptr->compiled_batches.clear();
+        entry_ptr->compiled_valid = false;
+        sess->compile_sink = &entry_ptr->compiled_batches;
+    }
+
     const auto & nodes = *nodes_ptr;
     size_t cursor = 0;
     bool has_carried = false;
@@ -4808,6 +4906,9 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
                                    sess->c_name(), (unsigned) miss_rel_op, (unsigned) miss_abs_op,
                                    (unsigned) sess->op_batch->n_ops, (unsigned) miss_node_idx, nodes.size());
                     sess->op_batch->reset();
+                    if (can_capture_compiled_stage2) {
+                        entry_ptr->compiled_batches.clear();
+                    }
                     sess->last_error = HTP_STATUS_INTERNAL_ERR;
                     return GGML_STATUS_FAILED;
                 }
@@ -4817,35 +4918,62 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
                     GGML_LOG_ERROR("ggml-hex: %s missing Stage-2 miss callback at node_idx=%u\n",
                                    sess->c_name(), (unsigned) miss_node_idx);
                     sess->op_batch->reset();
+                    if (can_capture_compiled_stage2) {
+                        entry_ptr->compiled_batches.clear();
+                    }
                     sess->last_error = HTP_STATUS_INTERNAL_ERR;
                     return GGML_STATUS_FAILED;
                 }
-                // Temporarily expose n_ops == 0 to is_idle() while on_miss() calls
-                // ggml_backend_tensor_get/set (which call flush_sync_if_needed()).
-                // RAII guard ensures n_ops is restored (and batch reset on exception unwind).
+                // Temporarily expose n_ops == 0 to is_idle() and detach compile_sink
+                // while on_miss() calls ggml_backend_tensor_get/set (which call
+                // flush_sync_if_needed()). RAII guard restores state and resets the
+                // batch on exception unwind without resurrecting n_ops after an
+                // explicit reset() on error return.
                 struct stage2_nops_guard {
-                    decltype(sess->op_batch) batch;
-                    uint32_t                 saved;
-                    bool                     completed;
+                    ggml_hexagon_session *       sess;
+                    uint32_t                     saved_n_ops;
+                    decltype(sess->compile_sink) saved_compile_sink;
+                    bool                         completed;
                     ~stage2_nops_guard() {
-                        batch->n_ops = saved;
                         if (!completed) {
-                            batch->reset();
+                            sess->op_batch->n_ops = saved_n_ops;
+                            sess->op_batch->reset();
+                            sess->compile_sink = saved_compile_sink;
                         }
                     }
-                } nops_guard { sess->op_batch, sess->op_batch->n_ops, false };
+                } nops_guard { sess, sess->op_batch->n_ops, sess->compile_sink, false };
                 sess->op_batch->n_ops = 0;
+                sess->compile_sink    = nullptr;
+                const uint64_t slab_before = g_hexagon_slab_binding_gen.load(std::memory_order_acquire);
+                const uint64_t buf_before  = g_hexagon_buffer_gen.load(std::memory_order_acquire);
                 const bool ok = desc->on_miss(
                         desc->runtime_ctx,
                         desc->layer,
                         miss_tensor->src[1],
                         const_cast<ggml_tensor *>(miss_tensor));
-                nops_guard.completed = true;
-                sess->op_batch->n_ops = nops_guard.saved;
+                nops_guard.completed  = true;
+                sess->op_batch->n_ops = nops_guard.saved_n_ops;
+                sess->compile_sink    = nops_guard.saved_compile_sink;
                 if (!ok) {
                     GGML_LOG_ERROR("ggml-hex: %s Stage-2 miss handler failed at layer=%d node_idx=%u\n",
                                    sess->c_name(), (int) desc->layer, (unsigned) miss_node_idx);
                     sess->op_batch->reset();
+                    if (can_capture_compiled_stage2) {
+                        entry_ptr->compiled_batches.clear();
+                    }
+                    sess->last_error = HTP_STATUS_INTERNAL_ERR;
+                    return GGML_STATUS_FAILED;
+                }
+                const uint64_t slab_after = g_hexagon_slab_binding_gen.load(std::memory_order_acquire);
+                const uint64_t buf_after  = g_hexagon_buffer_gen.load(std::memory_order_acquire);
+                if (slab_after != slab_before || buf_after != buf_before) {
+                    GGML_LOG_ERROR("ggml-hex: %s Stage-2 on_miss mutated slab/buffer mappings mid-graph at node_idx=%u; aborting batch\n",
+                                   sess->c_name(), (unsigned) miss_node_idx);
+                    sess->op_batch->reset();
+                    sess->compile_sink = nullptr;
+                    sess->graph_cache.clear();
+                    sess->cached_slab_gen = slab_after;
+                    sess->cached_buf_gen  = buf_after;
                     sess->last_error = HTP_STATUS_INTERNAL_ERR;
                     return GGML_STATUS_FAILED;
                 }
@@ -4854,11 +4982,26 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
             }
             if (sess->last_error > HTP_STATUS_OK) {
                 sess->op_batch->reset();
+                if (can_capture_compiled_stage2) {
+                    entry_ptr->compiled_batches.clear();
+                }
                 return GGML_STATUS_FAILED;
             }
             break;
         }
         sess->op_batch->reset();
+    }
+
+    if (can_capture_compiled_stage2) {
+        sess->compile_sink = nullptr;
+        if (sess->last_error <= HTP_STATUS_OK && !entry_ptr->compiled_batches.empty()) {
+            entry_ptr->compiled_valid = true;
+            // Release redundant ~900 B/node htp_opnode vector once compiled wire
+            // batches are sealed; moe_slot_map_nodes preserves all Stage-2 callbacks.
+            std::vector<htp_opnode>().swap(entry_ptr->nodes);
+        } else {
+            entry_ptr->compiled_batches.clear();
+        }
     }
 
     return GGML_STATUS_SUCCESS;
@@ -5914,7 +6057,7 @@ static bool ggml_backend_hexagon_slab_bind(ggml_tensor * w0, ggml_tensor * w1, i
         meta.bind_buffer     = w0->buffer;
         meta.member_buffers  = { w0->buffer, w1->buffer };
     }
-    g_hexagon_slab_binding_gen.fetch_add(1, std::memory_order_relaxed);
+    g_hexagon_slab_binding_gen.fetch_add(1, std::memory_order_release);
 
     HEX_VERBOSE("ggml-hex: slab-bind %s (%lld slots, local0 %d) + %s (%lld slots) => %lld logical slots\n",
                 w0->name, (long long) w0->ne[2], (int) n_local0, w1->name, (long long) w1->ne[2],
@@ -5930,7 +6073,7 @@ static bool ggml_backend_hexagon_slab_unbind(ggml_tensor * w0) {
         std::lock_guard<std::mutex> lock(g_hexagon_slab_meta_mutex);
         g_hexagon_slab_meta.erase(w0);
     }
-    g_hexagon_slab_binding_gen.fetch_add(1, std::memory_order_relaxed);
+    g_hexagon_slab_binding_gen.fetch_add(1, std::memory_order_release);
     HEX_VERBOSE("ggml-hex: slab-unbind %s\n", w0->name);
     return true;
 }
@@ -6026,7 +6169,7 @@ static bool ggml_backend_hexagon_slab_bind_n_impl(ggml_tensor * w0, ggml_tensor 
             }
         }
     }
-    g_hexagon_slab_binding_gen.fetch_add(1, std::memory_order_relaxed);
+    g_hexagon_slab_binding_gen.fetch_add(1, std::memory_order_release);
     return true;
 }
 
@@ -6047,7 +6190,7 @@ static bool ggml_backend_hexagon_slab_unbind_n(ggml_tensor * w0) {
         std::lock_guard<std::mutex> lock(g_hexagon_slab_meta_mutex);
         g_hexagon_slab_meta.erase(w0);
     }
-    g_hexagon_slab_binding_gen.fetch_add(1, std::memory_order_relaxed);
+    g_hexagon_slab_binding_gen.fetch_add(1, std::memory_order_release);
     HEX_VERBOSE("ggml-hex: slab-unbind-N %s\n", w0->name);
     return true;
 }
@@ -6546,7 +6689,7 @@ static bool ggml_backend_chunk_routes_bind_impl(ggml_tensor * bank, ggml_tensor 
         meta.member_buffers = { bank->buffer, routes->buffer };
         g_hexagon_slab_meta[bank] = std::move(meta);
     }
-    g_hexagon_slab_binding_gen.fetch_add(1, std::memory_order_relaxed);
+    g_hexagon_slab_binding_gen.fetch_add(1, std::memory_order_release);
     return true;
 }
 
@@ -6566,7 +6709,7 @@ static bool ggml_backend_chunk_routes_unbind(ggml_tensor * bank) {
         std::lock_guard<std::mutex> lock(g_hexagon_slab_meta_mutex);
         g_hexagon_slab_meta.erase(bank);
     }
-    g_hexagon_slab_binding_gen.fetch_add(1, std::memory_order_relaxed);
+    g_hexagon_slab_binding_gen.fetch_add(1, std::memory_order_release);
     return true;
 }
 
@@ -6608,7 +6751,7 @@ static bool ggml_backend_slab_registry_bind(ggml_tensor * w0, uint64_t id, int64
         meta.bind_buffer     = w0->buffer;
         meta.member_buffers  = { w0->buffer };
     }
-    g_hexagon_slab_binding_gen.fetch_add(1, std::memory_order_relaxed);
+    g_hexagon_slab_binding_gen.fetch_add(1, std::memory_order_release);
     return true;
 }
 
