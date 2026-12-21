@@ -102,6 +102,39 @@ inline void server_dflash_swa_filter_rows(
     }
 }
 
+// True iff draft SWA-sink KV must be cleared after `common_context_seq_rm(ctx_dft, slot, p0, -1)`.
+//
+// When a gap `[dft_max_after + 1, p0)` exists (`0 <= dft_max_after < p0 - 1`), it is valid ONLY
+// during forward multi-chunk `dflash_swa_skip` prefill where:
+//   1. No backward rollback occurred (`dft_max_before < p0`, so `seq_rm(p0, -1)` removed nothing);
+//   2. `active_plan` has an active skip gap `[n_swa_sink, keep_from)` matching `dft_swa_sink`;
+//   3. The full sink prefix `[0, n_swa_sink)` is already populated (`dft_max_after >= n_swa_sink - 1`);
+//   4. `p0 <= active_plan.keep_from`, so every missing position in `[dft_max_after + 1, p0)` lies
+//      strictly inside the planned skipped gap `[n_swa_sink, keep_from)` and is never attended.
+//
+// Otherwise (true backward rollback into an evicted gap, aborted mid-prefill followed by a short
+// or shorter-gap prompt, partial/corrupt sink, or `dflash_swa_skip` inactive), clear draft KV.
+inline bool server_dflash_swa_should_clear_after_seq_rm(
+        int32_t                        dft_swa_sink,
+        llama_pos                      p0,
+        llama_pos                      dft_max_before,
+        llama_pos                      dft_max_after,
+        const server_dflash_swa_plan & active_plan) {
+    if (dft_swa_sink <= 0 || p0 <= 0) {
+        return false;
+    }
+    if (dft_max_after < 0 || dft_max_after >= p0 - 1) {
+        return false;
+    }
+    const bool intentional_forward_skip_gap =
+        dft_max_before < p0 &&
+        active_plan.has_skip_gap() &&
+        active_plan.n_swa_sink == (llama_pos) dft_swa_sink &&
+        dft_max_after >= active_plan.n_swa_sink - 1 &&
+        p0 <= active_plan.keep_from;
+    return !intentional_forward_skip_gap;
+}
+
 // Compute effective local-window minimum position for an SWA-sink KV cache.
 // Because sink tokens [0, n_swa_sink) are never evicted, raw seq_pos_min() stays 0 even after
 // middle tokens [n_swa_sink, pos_max - local_win + 1) have been evicted.

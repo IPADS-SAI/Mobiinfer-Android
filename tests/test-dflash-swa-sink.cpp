@@ -1028,6 +1028,243 @@ static void test_shift_split_ubatch_and_checkpoint_helpers() {
     std::printf("[Test 5] PASS\n");
 }
 
+// ---------------------------------------------------------------------------
+// Test 6: Multi-chunk dflash_swa_skip Chunk-1 sink preservation & seq_rm
+//         gap-clear invariant (regression test for PR #374 chunk-1 sink wipe)
+// ---------------------------------------------------------------------------
+static void test_chunk1_sink_preservation_and_seq_rm_guard() {
+    std::printf("[Test 6] Multi-chunk dflash_swa_skip sink preservation & seq_rm gap guard...\n");
+
+    // 6a. Pure truth table for `server_dflash_swa_should_clear_after_seq_rm`
+    {
+        const int32_t sink = 128;
+        const auto plan_4k_w2k = server_dflash_swa_make_plan(4096, 2048, sink, 0); // keep_from = 2176
+        const auto plan_8k_w4k = server_dflash_swa_make_plan(8192, 4096, sink, 0); // keep_from = 4224
+        const auto plan_short  = server_dflash_swa_make_plan(600,  2048, sink, 0); // !has_skip_gap()
+        const auto plan_med    = server_dflash_swa_make_plan(2200, 2048, sink, 0); // keep_from = 280
+        const server_dflash_swa_plan plan_empty;
+
+        CHECK(plan_4k_w2k.has_skip_gap() && plan_4k_w2k.keep_from == 2176);
+        CHECK(plan_8k_w4k.has_skip_gap() && plan_8k_w4k.keep_from == 4224);
+        CHECK(!plan_short.has_skip_gap());
+        CHECK(plan_med.has_skip_gap() && plan_med.keep_from == 280);
+
+        // Normal forward multi-chunk dflash_swa_skip: MUST NOT clear on Chunk 1..k up to keep_from!
+        for (llama_pos p0 : { 512, 1024, 1536, 2048, 2176 }) {
+            CHECK(!server_dflash_swa_should_clear_after_seq_rm(sink, p0, 127, 127, plan_4k_w2k));
+        }
+        // Past keep_from with missing tail -> MUST clear
+        CHECK(server_dflash_swa_should_clear_after_seq_rm(sink, 2177, 127, 127, plan_4k_w2k));
+
+        // Multi-turn long extension (Turn 1 ended at 300 or 3000 -> Turn 2 8192 w/ keep_from=4224):
+        // forward continuation inside [n_swa_sink, keep_from] preserves sink + cached prefix!
+        CHECK(!server_dflash_swa_should_clear_after_seq_rm(sink,  812,  299,  299, plan_8k_w4k));
+        CHECK(!server_dflash_swa_should_clear_after_seq_rm(sink, 3512, 2999, 2999, plan_8k_w4k));
+        CHECK(!server_dflash_swa_should_clear_after_seq_rm(sink, 4224,  127,  127, plan_8k_w4k));
+
+        // True backward rollback into evicted gap (dft_max_before = 4095 >= p0 = 1000, dft_max_after = 127):
+        // MUST clear regardless of whether Turn 2 has a skip plan or not!
+        CHECK(server_dflash_swa_should_clear_after_seq_rm(sink, 1000, 4095, 127, plan_empty));
+        CHECK(server_dflash_swa_should_clear_after_seq_rm(sink, 1000, 4095, 127, plan_short));
+        CHECK(server_dflash_swa_should_clear_after_seq_rm(sink, 1000, 4095, 127, plan_8k_w4k));
+
+        // Aborted mid-prefill (dft_max_before = 127, tgt = 511) followed by:
+        //  - Short prompt (n_prompt = 600 <= n_swa, !has_skip_gap()) -> MUST clear!
+        //  - Medium prompt (keep_from = 280 < p0 = 512) -> MUST clear!
+        //  - Inactive skip plan (e.g. multi-slot or dflash_swa_skip=0) -> MUST clear!
+        CHECK(server_dflash_swa_should_clear_after_seq_rm(sink, 512, 127, 127, plan_short));
+        CHECK(server_dflash_swa_should_clear_after_seq_rm(sink, 512, 127, 127, plan_med));
+        CHECK(server_dflash_swa_should_clear_after_seq_rm(sink, 512, 127, 127, plan_empty));
+
+        // Partial/corrupt sink (dft_max_after = 63 < n_swa_sink - 1 = 127) -> MUST clear!
+        CHECK(server_dflash_swa_should_clear_after_seq_rm(sink, 512, 63, 63, plan_4k_w2k));
+
+        // Contiguous KV (no gap), empty KV (-1), p0 == 0, or sink == 0 -> NEVER clear!
+        CHECK(!server_dflash_swa_should_clear_after_seq_rm(sink, 512,  511, 511, plan_short));
+        CHECK(!server_dflash_swa_should_clear_after_seq_rm(sink, 2560, 2559, 2559, plan_4k_w2k));
+        CHECK(!server_dflash_swa_should_clear_after_seq_rm(sink, 512,  -1,  -1,  plan_short));
+        CHECK(!server_dflash_swa_should_clear_after_seq_rm(sink, 0,    127, -1,  plan_short));
+        CHECK(!server_dflash_swa_should_clear_after_seq_rm(0,    512,  127, 127, plan_empty));
+    }
+
+    // 6b. Real llama_kv_cache_iswa chunk-by-chunk server update_slots() simulation:
+    //     Step through every chunk p0 = 0, n_batch, 2*n_batch, ... running seq_rm(p0, -1) +
+    //     server_dflash_swa_should_clear_after_seq_rm(...) BEFORE every chunk, verifying:
+    //       - Sink [0..127] is NEVER wiped across Chunk 1..N!
+    //       - Final KV positions & logits match full token-by-token prefill!
+    struct CaseCfg {
+        int32_t n_prompt;
+        int32_t n_swa;
+        int32_t n_swa_sink;
+        int32_t n_batch;
+    };
+    const std::vector<CaseCfg> cases = {
+        { 4096, 2048, 128, 512 }, // standard 4K @ W=2048 (keep_from = 2176)
+        { 3968, 2048, 128, 512 }, // exact boundary p0 == keep_from == 2048
+        { 8192, 4096, 128, 512 }, // 8K @ W=4096 (keep_from = 4224)
+        { 4346, 4096, 128, 256 }, // real-silicon 4346 @ W=4096, chunk=256 (keep_from = 378)
+    };
+
+    for (const auto & tc : cases) {
+        const uint32_t n_ctx = (uint32_t) std::max(tc.n_prompt + 256, 8192);
+        auto model = make_synthetic_all_swa_model(n_ctx, (uint32_t) tc.n_swa, (uint32_t) tc.n_swa_sink);
+
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx           = n_ctx;
+        cp.n_batch         = (uint32_t) tc.n_batch;
+        cp.n_ubatch        = (uint32_t) tc.n_batch;
+        cp.n_seq_max       = 1;
+        cp.swa_full        = false;
+        cp.n_threads       = 2;
+        cp.n_threads_batch = 2;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+
+        llama_context_ptr ctx_full(llama_init_from_model(model.get(), cp));
+        llama_context_ptr ctx_skip(llama_init_from_model(model.get(), cp));
+        CHECK(ctx_full != nullptr && ctx_skip != nullptr);
+
+        auto * iswa_skip = dynamic_cast<llama_kv_cache_iswa *>(llama_get_memory(ctx_skip.get()));
+        CHECK(iswa_skip != nullptr);
+        const llama_kv_cache * kv_skip = iswa_skip->get_swa();
+        llama_memory_t mem_skip = llama_get_memory(ctx_skip.get());
+
+        const auto plan = server_dflash_swa_make_plan((llama_pos) tc.n_prompt, tc.n_swa, tc.n_swa_sink, 0);
+        CHECK(plan.has_skip_gap());
+
+        for (int32_t p0 = 0; p0 < tc.n_prompt; p0 += tc.n_batch) {
+            // Exact server update_slots() pre-chunk seq_rm + gap-clear guard!
+            const llama_pos dft_max_before = llama_memory_seq_pos_max(mem_skip, 0);
+            CHECK(llama_memory_seq_rm(mem_skip, 0, (llama_pos) p0, -1));
+            const llama_pos dft_max_after = llama_memory_seq_pos_max(mem_skip, 0);
+            CHECK(!server_dflash_swa_should_clear_after_seq_rm(
+                tc.n_swa_sink, (llama_pos) p0, dft_max_before, dft_max_after, plan));
+
+            // After Chunk 0, sink [0..n_swa_sink) MUST stay alive before every subsequent chunk!
+            if (p0 > 0) {
+                const auto cur_pos = collect_kv_positions(kv_skip, 0);
+                for (llama_pos s = 0; s < (llama_pos) tc.n_swa_sink; ++s) {
+                    CHECK(cur_pos.count(s) == 1);
+                }
+            }
+
+            const int32_t len = std::min(tc.n_batch, tc.n_prompt - p0);
+            std::vector<llama_pos> chunk_pos((size_t) len);
+            for (int32_t k = 0; k < len; ++k) {
+                chunk_pos[(size_t) k] = (llama_pos) (p0 + k);
+            }
+            CHECK(decode_pos_list(ctx_full.get(), chunk_pos, 0) == 0);
+
+            const auto act = server_dflash_swa_classify_chunk(plan, chunk_pos.data(), len);
+            if (act == SERVER_DFLASH_SWA_CHUNK_KEEP_ALL) {
+                CHECK(decode_pos_list(ctx_skip.get(), chunk_pos, 0) == 0);
+            } else if (act == SERVER_DFLASH_SWA_CHUNK_PARTIAL) {
+                std::vector<int32_t> rows;
+                server_dflash_swa_filter_rows(plan, chunk_pos.data(), len, rows);
+                std::vector<llama_pos> sub_pos;
+                sub_pos.reserve(rows.size());
+                for (int32_t r : rows) {
+                    sub_pos.push_back(chunk_pos[(size_t) r]);
+                }
+                CHECK(decode_pos_list(ctx_skip.get(), sub_pos, 0) == 0);
+            }
+        }
+
+        // Verify all 128 sinks are intact at prompt end and logits match full token-by-token prefill!
+        const auto final_pos = collect_kv_positions(kv_skip, 0);
+        for (llama_pos s = 0; s < (llama_pos) tc.n_swa_sink; ++s) {
+            CHECK(final_pos.count(s) == 1);
+        }
+        CHECK(decode_pos_list(ctx_full.get(), { (llama_pos) tc.n_prompt }, 0) == 0);
+        CHECK(decode_pos_list(ctx_skip.get(), { (llama_pos) tc.n_prompt }, 0) == 0);
+        const float * l_full = llama_get_logits(ctx_full.get());
+        const float * l_skip = llama_get_logits(ctx_skip.get());
+        float max_diff = 0.0f;
+        for (int v = 0; v < 64; ++v) {
+            max_diff = std::max(max_diff, std::fabs(l_full[v] - l_skip[v]));
+        }
+        CHECK(max_diff < 1e-4f);
+    }
+
+    // 6c. Real llama_context tests for BOTH true backward rollback AND aborted mid-prefill -> short prompt
+    {
+        const int32_t n_swa = 2048;
+        const int32_t n_swa_sink = 128;
+        auto model = make_synthetic_all_swa_model(8192, (uint32_t) n_swa, (uint32_t) n_swa_sink);
+
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx           = 8192;
+        cp.n_batch         = 512;
+        cp.n_ubatch        = 512;
+        cp.n_seq_max       = 1;
+        cp.swa_full        = false;
+        cp.n_threads       = 2;
+        cp.n_threads_batch = 2;
+
+        // (i) True backward rollback into evicted gap: Turn 1 (4096) -> Turn 2 diverges at p0 = 1000
+        {
+            llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+            CHECK(ctx != nullptr);
+            llama_memory_t mem = llama_get_memory(ctx.get());
+
+            const auto plan_t1 = server_dflash_swa_make_plan(4096, n_swa, n_swa_sink, 0);
+            for (int32_t p0 = 0; p0 < 4096; p0 += 512) {
+                std::vector<llama_pos> pos(512);
+                for (int k = 0; k < 512; ++k) pos[(size_t) k] = p0 + k;
+                const auto act = server_dflash_swa_classify_chunk(plan_t1, pos.data(), 512);
+                if (act == SERVER_DFLASH_SWA_CHUNK_KEEP_ALL) {
+                    CHECK(decode_pos_list(ctx.get(), pos, 0) == 0);
+                } else if (act == SERVER_DFLASH_SWA_CHUNK_PARTIAL) {
+                    std::vector<int32_t> rows;
+                    server_dflash_swa_filter_rows(plan_t1, pos.data(), 512, rows);
+                    std::vector<llama_pos> sub_pos;
+                    for (int32_t r : rows) sub_pos.push_back(pos[(size_t) r]);
+                    CHECK(decode_pos_list(ctx.get(), sub_pos, 0) == 0);
+                }
+            }
+            const llama_pos dft_max_before = llama_memory_seq_pos_max(mem, 0);
+            CHECK(dft_max_before == 4095);
+
+            // Turn 2 diverges at p0 = 1000 (inside evicted gap [128, 2176))
+            CHECK(llama_memory_seq_rm(mem, 0, 1000, -1));
+            const llama_pos dft_max_after = llama_memory_seq_pos_max(mem, 0);
+            CHECK(dft_max_after == 127);
+
+            const auto plan_t2 = server_dflash_swa_make_plan(1500, n_swa, n_swa_sink, 0);
+            CHECK(server_dflash_swa_should_clear_after_seq_rm(n_swa_sink, 1000, dft_max_before, dft_max_after, plan_t2));
+            CHECK(llama_memory_seq_rm(mem, 0, -1, -1));
+            CHECK(llama_memory_seq_pos_max(mem, 0) == -1);
+        }
+
+        // (ii) Aborted mid-prefill after Chunk 0 (dft_max_before = 127, tgt = 511)
+        //      followed by a SHORT prompt (n_prompt = 600 <= n_swa) resuming at p0 = 512
+        {
+            llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+            CHECK(ctx != nullptr);
+            llama_memory_t mem = llama_get_memory(ctx.get());
+
+            // Chunk 0 of an 8192-token prompt: feeds only [0..127]
+            std::vector<llama_pos> sink_pos(128);
+            for (int k = 0; k < 128; ++k) sink_pos[(size_t) k] = k;
+            CHECK(decode_pos_list(ctx.get(), sink_pos, 0) == 0);
+
+            const llama_pos dft_max_before = llama_memory_seq_pos_max(mem, 0);
+            CHECK(dft_max_before == 127);
+            CHECK(llama_memory_seq_rm(mem, 0, 512, -1));
+            const llama_pos dft_max_after = llama_memory_seq_pos_max(mem, 0);
+            CHECK(dft_max_after == 127);
+
+            // Turn 2 is short (n_prompt = 600 <= n_swa) -> plan has NO skip gap -> MUST clear!
+            const auto plan_short = server_dflash_swa_make_plan(600, n_swa, n_swa_sink, 0);
+            CHECK(!plan_short.has_skip_gap());
+            CHECK(server_dflash_swa_should_clear_after_seq_rm(n_swa_sink, 512, dft_max_before, dft_max_after, plan_short));
+            CHECK(llama_memory_seq_rm(mem, 0, -1, -1));
+            CHECK(llama_memory_seq_pos_max(mem, 0) == -1);
+        }
+    }
+
+    std::printf("[Test 6] PASS\n");
+}
+
 } // namespace
 
 int main() {
@@ -1038,6 +1275,7 @@ int main() {
     test_dflash_swa_skip_chunk_selection();
     test_compat_env_overrides_and_rollback();
     test_shift_split_ubatch_and_checkpoint_helpers();
+    test_chunk1_sink_preservation_and_seq_rm_guard();
 
     llama_backend_free();
     std::printf("ALL test-dflash-swa-sink TESTS PASSED!\n");
