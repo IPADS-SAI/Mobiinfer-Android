@@ -335,10 +335,9 @@ internal class ServerFirstChatBridge {
          * Resolves the per-turn output token budget for a chat request.
          *
          * Callers with an explicit cap (e.g., benchmarks or title generation) keep
-         * their exact budget. Interactive chat turns scale with the active context
-         * length (`4K -> 2K`, `8K -> 4K`, `16K -> 8K`, `32K..1M -> 16K`) so long
-         * answers are not prematurely clipped at 1024 tokens while runaway loops
-         * stay bounded.
+         * their exact budget. Interactive chat turns allow generating up to the full
+         * active [contextSize] so long answers can utilize the entire remaining
+         * context window instead of being artificially clipped at half of `n_ctx`.
          */
         fun resolveChatMaxTokens(
             contextSize: Int,
@@ -350,8 +349,7 @@ internal class ServerFirstChatBridge {
             if (contextSize <= 0) {
                 return LlamaEngine.DEFAULT_PREDICT_LENGTH
             }
-            val scaled = (contextSize / 2).coerceIn(MIN_AUTO_CHAT_MAX_TOKENS, MAX_AUTO_CHAT_MAX_TOKENS)
-            return scaled.coerceAtMost(contextSize.coerceAtLeast(MIN_EFFECTIVE_CONTEXT_CAP))
+            return contextSize.coerceAtLeast(MIN_EFFECTIVE_CONTEXT_CAP)
         }
 
         /**

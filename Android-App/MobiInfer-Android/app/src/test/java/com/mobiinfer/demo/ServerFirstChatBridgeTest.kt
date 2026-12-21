@@ -427,17 +427,18 @@ class ServerFirstChatBridgeTest {
         assertEquals(160, ServerFirstChatBridge.resolveChatMaxTokens(4_096, explicitPredictLength = 160))
         assertEquals(512, ServerFirstChatBridge.resolveChatMaxTokens(131_072, explicitPredictLength = 512))
 
-        // Auto scaling for interactive chat (explicitPredictLength = null or <= 0).
+        // Interactive chat turns can fill the full active context window (no half-context cap).
+        assertEquals(256, ServerFirstChatBridge.resolveChatMaxTokens(128))
         assertEquals(256, ServerFirstChatBridge.resolveChatMaxTokens(256))
-        assertEquals(512, ServerFirstChatBridge.resolveChatMaxTokens(1_024))
-        assertEquals(1_024, ServerFirstChatBridge.resolveChatMaxTokens(2_048))
-        assertEquals(2_048, ServerFirstChatBridge.resolveChatMaxTokens(4_096))
-        assertEquals(4_096, ServerFirstChatBridge.resolveChatMaxTokens(8_192))
-        assertEquals(8_192, ServerFirstChatBridge.resolveChatMaxTokens(16_384))
-        assertEquals(16_384, ServerFirstChatBridge.resolveChatMaxTokens(32_768))
-        assertEquals(16_384, ServerFirstChatBridge.resolveChatMaxTokens(131_072))
-        assertEquals(16_384, ServerFirstChatBridge.resolveChatMaxTokens(1_048_576))
-        assertEquals(16_384, ServerFirstChatBridge.resolveChatMaxTokens(1_048_576, explicitPredictLength = -1))
+        assertEquals(1_024, ServerFirstChatBridge.resolveChatMaxTokens(1_024))
+        assertEquals(2_048, ServerFirstChatBridge.resolveChatMaxTokens(2_048))
+        assertEquals(4_096, ServerFirstChatBridge.resolveChatMaxTokens(4_096))
+        assertEquals(8_192, ServerFirstChatBridge.resolveChatMaxTokens(8_192))
+        assertEquals(16_384, ServerFirstChatBridge.resolveChatMaxTokens(16_384))
+        assertEquals(32_768, ServerFirstChatBridge.resolveChatMaxTokens(32_768))
+        assertEquals(131_072, ServerFirstChatBridge.resolveChatMaxTokens(131_072))
+        assertEquals(1_048_576, ServerFirstChatBridge.resolveChatMaxTokens(1_048_576))
+        assertEquals(1_048_576, ServerFirstChatBridge.resolveChatMaxTokens(1_048_576, explicitPredictLength = -1))
         assertEquals(LlamaEngine.DEFAULT_PREDICT_LENGTH, ServerFirstChatBridge.resolveChatMaxTokens(0))
     }
 
