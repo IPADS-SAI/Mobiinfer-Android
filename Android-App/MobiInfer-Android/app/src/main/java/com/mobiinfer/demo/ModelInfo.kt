@@ -792,7 +792,7 @@ data class ModelInfo(
                 totalBytes = 3_333_461_920L
             ),
             // MOSS-Image text-to-image, fp16 4-step distill (best quality).
-            // Runs on the Hexagon NPU via the sdcpp-hexagon fork (libimagegen).
+            // Runs on the Hexagon NPU via stable-diffusion.cpp (libimagegen).
             // ggufFileName is the DiT; extraFiles carry the text encoder, VAE
             // and tokenizer, which are stored once per app and shared with the
             // q4 variant below.

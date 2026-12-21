@@ -274,6 +274,15 @@ android {
         viewBinding = true
     }
 
+    sourceSets {
+        getByName("main") {
+            // Package from a staged directory managed by prepareJniLibs so a
+            // -PskipImageGen=1 build never picks up stale imagegen artifacts
+            // left in src/main/jniLibs/arm64-v8a by an earlier run.
+            jniLibs.setSrcDirs(listOf(layout.buildDirectory.dir("generated-jniLibs").get().asFile))
+        }
+    }
+
     androidResources {
         noCompress.add("gguf")
         noCompress.add("bin")
@@ -501,26 +510,20 @@ tasks.register("buildHtpSkels") {
 }
 
 // ---------------------------------------------------------------------------
-// Text-to-image: build the sdcpp-hexagon fork of stable-diffusion.cpp +
-// the imagegen JNI wrapper as a self-contained set of shared libraries and
-// bundle them into jniLibs.
-//
-// sdcpp-hexagon vendors its own (patched) ggml WITH the ggml-hexagon backend,
-// whose CMake targets collide with the llama.cpp-omni ggml. It is therefore
-// built as a separate CMake project (tools/imagegen) producing
-// libimagegen.so plus its own libstable-diffusion.so (ggml inside) and the
-// libggml-htp-v*.so skels, loaded independently at runtime.
-//
-// Requires HEXAGON_SDK_ROOT / HEXAGON_TOOLS_ROOT (same as the llama hexagon
-// build). The runtime loads the matching image skel for each DSP architecture.
+// Text-to-image: prepare upstream stable-diffusion.cpp (submodule) +
+// patches/sdcpp into an isolated source copy, build libimagegen.so,
+// libstable-diffusion.so, and libggml-htp-img-v*.so atomically into a
+// content-keyed staging directory, then assemble jniLibs via prepareJniLibs.
 //
 // The two ggml trees use different HTP op sets and skel names:
 //   libggml-htp-v<arch>.so      <- buildHtpSkels (llama + MoE)
 //   libggml-htp-img-v<arch>.so  <- buildImageGen (text-to-image)
 //
-// -PskipImageGen=1 skips this task (and its vendored ggml build) entirely:
-// it is the slowest part of assembleDebug and MoE work does not need it.
-// Default is off, i.e. imagegen is built normally.
+// -PskipImageGen=1 skips compiling imagegen. For Debug builds: if a matching
+// complete bundle already exists for the current build key it is reused;
+// otherwise imagegen libs are omitted cleanly (no stale artifacts packaged).
+// Release builds fail if imagegen is skipped without an explicit opt-in or
+// matching bundle.
 // ---------------------------------------------------------------------------
 val skipImageGen: Boolean =
     (project.findProperty("skipImageGen") as String?)
@@ -528,56 +531,156 @@ val skipImageGen: Boolean =
         ?.let { it == "1" || it == "true" || it == "yes" || it == "on" }
         ?: false
 
-val buildImageGen = tasks.register("buildImageGen") {
+val imageGenRepoRoot = file("../../..").absoluteFile
+val imageGenSrcDir = File(imageGenRepoRoot, "tools/imagegen")
+val imageGenJniFile = file("src/main/cpp/image_jni.cpp")
+val imageGenLockFile = File(imageGenRepoRoot, "patches/sdcpp/source.lock")
+val imageGenPatchesDir = File(imageGenRepoRoot, "patches/sdcpp")
+val imageGenSourceCacheRoot = File(project.layout.buildDirectory.asFile.get(), "imagegen-source")
+val imageGenSkels = listOf("v73", "v75", "v79", "v81", "v85")
+val imageGenLibNames = listOf("libimagegen.so", "libstable-diffusion.so") +
+    imageGenSkels.map { "libggml-htp-img-$it.so" }
+
+val imageGenBuildKey: String = run {
+    val digest = java.security.MessageDigest.getInstance("SHA-256")
+    fun feed(label: String, value: String) {
+        digest.update("$label=$value\n".toByteArray(Charsets.UTF_8))
+    }
+    fun feedFile(label: String, file: File) {
+        feed(label, if (file.isFile) java.security.MessageDigest.getInstance("SHA-256")
+            .digest(file.readBytes()).joinToString("") { "%02x".format(it) } else "MISSING")
+    }
+    feed("abi", "arm64-v8a")
+    feed("platform", "android-29")
+    feed("flexiblePageSizes", "true")
+    feed("ndk", "27.0.12077973")
+    feed("cmake", "4.1.2")
+    feed("skels", imageGenSkels.joinToString(","))
+    feed("hexagonSdk", System.getenv("HEXAGON_SDK_ROOT")?.let { runCatching { File(it).canonicalPath }.getOrNull() ?: it } ?: "UNSET")
+    feed("hexagonTools", System.getenv("HEXAGON_TOOLS_ROOT")?.let { runCatching { File(it).canonicalPath }.getOrNull() ?: it } ?: "DEFAULT")
+    feedFile("source.lock", imageGenLockFile)
+    if (imageGenPatchesDir.isDirectory) {
+        imageGenPatchesDir.listFiles { f -> f.isFile && (f.name == "series" || f.name.endsWith(".patch")) }
+            ?.sortedBy { it.name }
+            ?.forEach { feedFile("patch:${it.name}", it) }
+    }
+    if (imageGenSrcDir.isDirectory) {
+        imageGenSrcDir.listFiles { f -> f.isFile && (f.name.endsWith(".h") || f.name.endsWith(".cpp") || f.name == "CMakeLists.txt" || f.name == "prepare-sdcpp") }
+            ?.sortedBy { it.name }
+            ?.forEach { feedFile("wrapper:${it.name}", it) }
+    }
+    feedFile("image_jni.cpp", imageGenJniFile)
+    digest.digest().joinToString("") { "%02x".format(it) }.take(16)
+}
+
+val imageGenStagedDir = File(project.layout.buildDirectory.asFile.get(), "imagegen-libs/$imageGenBuildKey/arm64-v8a")
+val imageGenStagedReady = imageGenStagedDir.resolve("READY")
+
+fun isValidImageGenBundle(dir: File): Boolean {
+    if (!dir.isDirectory || !dir.resolve("READY").isFile) return false
+    val names = imageGenLibNames
+    return names.all { name ->
+        val f = dir.resolve(name)
+        if (!f.isFile || f.length() < 64L) return@all false
+        val hdr = f.inputStream().use { inp ->
+            val buf = ByteArray(20)
+            if (inp.read(buf) < 20) null else buf
+        } ?: return@all false
+        if (hdr[0] != 0x7f.toByte() || hdr[1] != 'E'.code.toByte() || hdr[2] != 'L'.code.toByte() || hdr[3] != 'F'.code.toByte()) {
+            return@all false
+        }
+        val machine = if (hdr[5].toInt() == 1) {
+            (hdr[18].toInt() and 0xff) or ((hdr[19].toInt() and 0xff) shl 8)
+        } else {
+            ((hdr[18].toInt() and 0xff) shl 8) or (hdr[19].toInt() and 0xff)
+        }
+        val expected = if (name.startsWith("libggml-htp-img-")) 164 /* EM_QDSP6 */ else 183 /* EM_AARCH64 */
+        machine == expected
+    }
+}
+
+val prepareSdCpp = tasks.register("prepareSdCpp") {
     group = "native"
-    description = "Build sdcpp-hexagon + imagegen shared libs for arm64-v8a"
+    description = "Replay patches/sdcpp onto pinned stable-diffusion.cpp submodule in an isolated copy"
 
-    val destDir = file("src/main/jniLibs/arm64-v8a")
-    val repoRoot = file("../../..").absoluteFile
-    val srcDir = File(repoRoot, "tools/imagegen")
-    val sdSrcDir = File(repoRoot, "vendor/sdcpp-hexagon")
-    // imagegen builds its own skels from the vendored ggml; they are staged
-    // under libggml-htp-img-v<arch>.so (see the note in doLast).
-    val imageGenSkels = listOf("v73", "v75", "v79", "v81", "v85")
-    val imageGenTargets = listOf("imagegen") + imageGenSkels.map { "htp-$it" }
-
-    val hexagonSdk = System.getenv("HEXAGON_SDK_ROOT")
-        ?: error("Set HEXAGON_SDK_ROOT to the Hexagon SDK installation directory")
-    val hexagonTools = System.getenv("HEXAGON_TOOLS_ROOT")
-        ?: "$hexagonSdk/tools/HEXAGON_Tools/21.0.04"
-
-    // Incremental: re-run only when the vendored sources, the wrapper or the
-    // toolchain identity change. Outputs are this task's own files only --
-    // libggml-htp-v*.so (the llama/MoE skels) belong to buildHtpSkels, so they
-    // are deliberately not part of this task's output snapshot.
-    if (srcDir.isDirectory) inputs.dir(srcDir)
-    if (sdSrcDir.isDirectory) inputs.dir(sdSrcDir)
-    inputs.property("imageGenTargets", imageGenTargets)
-    inputs.property("hexagonSdk", File(hexagonSdk).canonicalPath)
-    inputs.property("hexagonTools", File(hexagonTools).canonicalPath)
-    inputs.property("ndkToolchain", "$sdkRoot/ndk/27.0.12077973")
-    inputs.property("flexiblePageSizes", true)
-    outputs.files(
-        listOf(destDir.resolve("libimagegen.so"), destDir.resolve("libstable-diffusion.so")) +
-            imageGenSkels.map { destDir.resolve("libggml-htp-img-$it.so") }
-    )
+    val prepareScript = File(imageGenSrcDir, "prepare-sdcpp")
+    inputs.file(prepareScript)
+    inputs.file(imageGenLockFile)
+    if (imageGenPatchesDir.isDirectory) inputs.dir(imageGenPatchesDir)
+    outputs.file(File(imageGenSourceCacheRoot, "CURRENT_SOURCE_DIR"))
 
     onlyIf { !skipImageGen }
 
     doLast {
-        if (!File(sdSrcDir, "CMakeLists.txt").exists()) {
-            logger.lifecycle("Skipping buildImageGen: vendor/sdcpp-hexagon not present")
+        val outFile = File(imageGenSourceCacheRoot, "CURRENT_SOURCE_DIR")
+        val proc = ProcessBuilder(
+            "python3",
+            prepareScript.absolutePath,
+            "--repo-root", imageGenRepoRoot.absolutePath,
+            "--lock", imageGenLockFile.absolutePath,
+            "--out-dir", imageGenSourceCacheRoot.absolutePath,
+            "--format", "path",
+        ).redirectErrorStream(false).start()
+        val stdout = proc.inputStream.bufferedReader().readText().trim()
+        val stderr = proc.errorStream.bufferedReader().readText().trim()
+        val rc = proc.waitFor()
+        if (rc != 0) {
+            error("prepareSdCpp failed (exit $rc):\n$stderr")
+        }
+        if (stdout.isEmpty() || !File(stdout, "CMakeLists.txt").isFile) {
+            error("prepareSdCpp returned invalid source dir: '$stdout'")
+        }
+        imageGenSourceCacheRoot.mkdirs()
+        outFile.writeText("$stdout\n")
+        logger.lifecycle("prepareSdCpp: using verified source tree at $stdout")
+    }
+}
+
+val buildImageGen = tasks.register("buildImageGen") {
+    group = "native"
+    description = "Build patched stable-diffusion.cpp + imagegen shared libs for arm64-v8a"
+    dependsOn(prepareSdCpp)
+
+    val imageGenTargets = listOf("imagegen") + imageGenSkels.map { "htp-$it" }
+    inputs.property("imageGenBuildKey", imageGenBuildKey)
+    inputs.property("imageGenTargets", imageGenTargets)
+    inputs.property("ndkToolchain", "$sdkRoot/ndk/27.0.12077973")
+    inputs.property("flexiblePageSizes", true)
+    if (imageGenSrcDir.isDirectory) inputs.dir(imageGenSrcDir)
+    if (imageGenJniFile.isFile) inputs.file(imageGenJniFile)
+    inputs.file(imageGenLockFile)
+    if (imageGenPatchesDir.isDirectory) inputs.dir(imageGenPatchesDir)
+    outputs.file(imageGenStagedReady)
+
+    onlyIf { !skipImageGen }
+
+    doLast {
+        if (isValidImageGenBundle(imageGenStagedDir)) {
+            logger.lifecycle("buildImageGen: reusing verified bundle at ${imageGenStagedDir.absolutePath}")
             return@doLast
         }
+        val sourcePtr = File(imageGenSourceCacheRoot, "CURRENT_SOURCE_DIR")
+        if (!sourcePtr.isFile) {
+            error("buildImageGen: prepareSdCpp did not produce CURRENT_SOURCE_DIR at ${sourcePtr.absolutePath}")
+        }
+        val sdSrcDir = File(sourcePtr.readText().trim())
+        if (!File(sdSrcDir, "CMakeLists.txt").isFile || !File(sdSrcDir, "ggml/CMakeLists.txt").isFile) {
+            error("buildImageGen: invalid prepared stable-diffusion.cpp source dir: ${sdSrcDir.absolutePath}")
+        }
+
+        val hexagonSdk = System.getenv("HEXAGON_SDK_ROOT")
+            ?: error("Set HEXAGON_SDK_ROOT to the Hexagon SDK installation directory")
+        val hexagonTools = System.getenv("HEXAGON_TOOLS_ROOT")
+            ?: "$hexagonSdk/tools/HEXAGON_Tools/21.0.04"
 
         val cmake = "$sdkRoot/cmake/4.1.2/bin/cmake"
         val toolchain = "$sdkRoot/ndk/27.0.12077973/build/cmake/android.toolchain.cmake"
-        val bd = File(project.layout.buildDirectory.asFile.get(), "imagegen-cmake/arm64-v8a")
+        val bd = File(project.layout.buildDirectory.asFile.get(), "imagegen-cmake/$imageGenBuildKey/arm64-v8a")
         bd.mkdirs()
 
         runCmd(
             cmake,
-            "-S", srcDir.absolutePath,
+            "-S", imageGenSrcDir.absolutePath,
             "-B", bd.absolutePath,
             "-DCMAKE_TOOLCHAIN_FILE=$toolchain",
             "-DANDROID_ABI=arm64-v8a",
@@ -587,36 +690,116 @@ val buildImageGen = tasks.register("buildImageGen") {
             "-DSDCPP_SOURCE_DIR=${sdSrcDir.absolutePath}",
             "-DHEXAGON_SDK_ROOT=$hexagonSdk",
             "-DHEXAGON_TOOLS_ROOT=$hexagonTools",
-            // SDK 6.7's hexagon_fun.cmake breaks on an empty PREBUILT_LIB_DIR;
-            // any non-empty value works for the top-level configure, the skels
-            // set their own per-DSP value.
             "-DPREBUILT_LIB_DIR=toolv19_v79",
         )
-        // Single-job build: stable-diffusion.cpp translation units are very
-        // memory-heavy (each clang peak ~0.8-1.5 GiB) and OOM a 16 GiB host
-        // when several run at once. Override with IMAGEGEN_JOBS if desired.
         val jobs = System.getenv("IMAGEGEN_JOBS") ?: "1"
         runCmd(cmake, "--build", bd.absolutePath, "--target", *imageGenTargets.toTypedArray(), "-j", jobs)
 
-        destDir.mkdirs()
-        val soNames = listOf("libimagegen.so", "libstable-diffusion.so")
-        for (name in soNames) {
-            val f = fileTree(bd).matching { include("**/$name") }.files.firstOrNull()
-                ?: error("buildImageGen: missing $name under ${bd.absolutePath}")
-            f.copyTo(File(destDir, name), overwrite = true)
-            logger.lifecycle("Copied $name -> ${File(destDir, name).absolutePath}")
+        // Stage into a sibling temp directory, verify all 7 ELFs, then atomically publish.
+        val parentDir = imageGenStagedDir.parentFile
+        parentDir.mkdirs()
+        val tmpDir = File(parentDir, ".tmp-arm64-v8a-${ProcessHandle.current().pid()}")
+        if (tmpDir.exists()) tmpDir.deleteRecursively()
+        tmpDir.mkdirs()
+        try {
+            val manifestLines = mutableListOf("build_key=$imageGenBuildKey", "sdcpp_source_dir=${sdSrcDir.absolutePath}")
+            val soNames = listOf("libimagegen.so", "libstable-diffusion.so")
+            for (name in soNames) {
+                val matches = fileTree(bd).matching { include("**/$name") }.files
+                val f = matches.singleOrNull()
+                    ?: error("buildImageGen: expected single $name under ${bd.absolutePath}, found ${matches.size}")
+                val dst = File(tmpDir, name)
+                f.copyTo(dst, overwrite = true)
+                val sha = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(dst.readBytes()).joinToString("") { "%02x".format(it) }
+                manifestLines += "$name=$sha"
+            }
+            for (ver in imageGenSkels) {
+                val matches = fileTree(bd).matching { include("**/ggml-hexagon/libggml-htp-$ver.so") }.files
+                val f = matches.singleOrNull()
+                    ?: error("buildImageGen: expected single libggml-htp-$ver.so under ${bd.absolutePath}, found ${matches.size}")
+                val outName = "libggml-htp-img-$ver.so"
+                val dst = File(tmpDir, outName)
+                f.copyTo(dst, overwrite = true)
+                val sha = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(dst.readBytes()).joinToString("") { "%02x".format(it) }
+                manifestLines += "$outName=$sha"
+            }
+            File(tmpDir, "READY").writeText(manifestLines.joinToString("\n") + "\n")
+            if (!isValidImageGenBundle(tmpDir)) {
+                error("buildImageGen: staged bundle failed ELF/completeness validation at ${tmpDir.absolutePath}")
+            }
+            val backupDir = File(parentDir, ".stale-arm64-v8a-${ProcessHandle.current().pid()}")
+            if (backupDir.exists()) backupDir.deleteRecursively()
+            if (imageGenStagedDir.exists()) {
+                check(imageGenStagedDir.renameTo(backupDir)) {
+                    "buildImageGen: failed to move stale bundle aside: ${imageGenStagedDir.absolutePath}"
+                }
+            }
+            if (!tmpDir.renameTo(imageGenStagedDir)) {
+                if (backupDir.exists() && !imageGenStagedDir.exists()) {
+                    backupDir.renameTo(imageGenStagedDir)
+                }
+                error("buildImageGen: failed to atomically publish ${imageGenStagedDir.absolutePath}")
+            }
+            if (backupDir.exists()) backupDir.deleteRecursively()
+            logger.lifecycle("buildImageGen: published verified 7-lib bundle -> ${imageGenStagedDir.absolutePath}")
+        } finally {
+            if (tmpDir.exists()) tmpDir.deleteRecursively()
         }
-        // imagegen ships its OWN skels under a distinct name. vendor/sdcpp-hexagon
-        // carries a separate (older) ggml tree whose HTP op set differs from ours
-        // (conv2dhmx / group-norm / rope-apply vs conv2d / dsv4-hc / glu /
-        // top-k-mask), and its ggml-hexagon.cpp is patched to load
-        // libggml-htp-img-v<arch>.so. The llama/MoE backend keeps loading
-        // libggml-htp-v<arch>.so, which buildHtpSkels stages from our ggml.
-        for (name in imageGenSkels) {
-            val f = fileTree(bd).matching { include("**/ggml-hexagon/libggml-htp-$name.so") }.files.firstOrNull()
-                ?: error("buildImageGen: missing skel libggml-htp-$name.so under ${bd.absolutePath}")
-            f.copyTo(File(destDir, "libggml-htp-img-$name.so"), overwrite = true)
-            logger.lifecycle("Copied imagegen skel libggml-htp-img-$name.so (${f.length() / 1024}K)")
+    }
+}
+
+// Assemble the exact jniLibs directory packaged into the APK:
+// copy non-imagegen libraries from src/main/jniLibs, then layer the verified
+// imagegen bundle (or omit all imagegen libs cleanly when -PskipImageGen=1
+// has no matching cache).
+val prepareJniLibs = tasks.register("prepareJniLibs") {
+    group = "native"
+    description = "Stage combined jniLibs (chat/MoE + verified imagegen bundle) for APK packaging"
+    dependsOn("buildGgmlCpu_v86", "buildHtpSkels", "stageOpenMP", buildImageGen)
+
+    val rawJniLibsDir = file("src/main/jniLibs")
+    val outJniLibsDir = layout.buildDirectory.dir("generated-jniLibs").get().asFile
+    outputs.dir(outJniLibsDir)
+    outputs.upToDateWhen { false }
+
+    doLast {
+        if (outJniLibsDir.exists()) outJniLibsDir.deleteRecursively()
+        val outArm64 = File(outJniLibsDir, "arm64-v8a")
+        outArm64.mkdirs()
+
+        // Copy all non-imagegen files from src/main/jniLibs without modifying originals.
+        if (rawJniLibsDir.isDirectory) {
+            rawJniLibsDir.walkTopDown().filter { it.isFile }.forEach { srcFile ->
+                val rel = srcFile.relativeTo(rawJniLibsDir)
+                val name = srcFile.name
+                val isImageLib = name == "libimagegen.so" ||
+                    name == "libstable-diffusion.so" ||
+                    name.startsWith("libggml-htp-img-")
+                if (!isImageLib) {
+                    val dst = File(outJniLibsDir, rel.path)
+                    dst.parentFile.mkdirs()
+                    srcFile.copyTo(dst, overwrite = true)
+                }
+            }
+        }
+
+        val bundleValid = isValidImageGenBundle(imageGenStagedDir)
+        if (!skipImageGen && !bundleValid) {
+            error("prepareJniLibs: imagegen bundle missing or invalid at ${imageGenStagedDir.absolutePath}")
+        }
+        val isReleaseTask = gradle.startParameter.taskNames.any { it.contains("Release", ignoreCase = true) }
+        if (skipImageGen && isReleaseTask && !bundleValid) {
+            error("prepareJniLibs: Release build with -PskipImageGen=1 requires a matching verified bundle for key=$imageGenBuildKey")
+        }
+        if (bundleValid) {
+            imageGenLibNames.forEach { name ->
+                imageGenStagedDir.resolve(name).copyTo(outArm64.resolve(name), overwrite = true)
+            }
+            logger.lifecycle("prepareJniLibs: packaged 7 verified imagegen libraries (key=$imageGenBuildKey)")
+        } else {
+            logger.lifecycle("prepareJniLibs: -PskipImageGen=1 and no matching bundle for key=$imageGenBuildKey; omitting imagegen libraries")
         }
     }
 }
@@ -640,8 +823,6 @@ val stageOpenMP = tasks.register("stageOpenMP") {
 
 afterEvaluate {
     listOf("Debug", "Release").forEach { buildType ->
-        tasks.findByName("merge${buildType}JniLibFolders")?.dependsOn("buildGgmlCpu_v86")
-        tasks.findByName("merge${buildType}JniLibFolders")?.dependsOn("buildHtpSkels")
-        tasks.findByName("merge${buildType}JniLibFolders")?.dependsOn(buildImageGen, stageOpenMP)
+        tasks.findByName("merge${buildType}JniLibFolders")?.dependsOn(prepareJniLibs)
     }
 }

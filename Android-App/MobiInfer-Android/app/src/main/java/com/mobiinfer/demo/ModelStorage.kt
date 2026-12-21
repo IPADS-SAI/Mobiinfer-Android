@@ -227,6 +227,14 @@ object ModelStorage {
     fun imageTokenizerPath(context: Context, model: ModelInfo): String? =
         imageExtraPath(context, model, 2)
 
+    /** Optional LLaDA-Image connectors bundle (extraFiles index 3). */
+    fun imageConnectorsPath(context: Context, model: ModelInfo): String? =
+        imageExtraPath(context, model, 3)
+
+    /** Optional external MoE expert manifest (extraFiles index 4). */
+    fun imageMoeManifestPath(context: Context, model: ModelInfo): String? =
+        imageExtraPath(context, model, 4)
+
     private fun imageExtraPath(context: Context, model: ModelInfo, index: Int): String? {
         val name = model.extraFiles.getOrNull(index) ?: return null
         return extraFilePath(context, name).absolutePath

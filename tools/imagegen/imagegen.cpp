@@ -1,6 +1,7 @@
 #include "imagegen.h"
 
 #include "stable-diffusion.h"
+#include "sd_moe_provider.h"
 
 // Internal sdcpp header: sd_progress_is_uploading() distinguishes weight
 // loading from denoising, which share the public progress callback.
@@ -302,6 +303,11 @@ static const char * kErrGen  = "generate_image failed";
 static const char * kErrSave = "failed to write PNG";
 
 imagegen_ctx * imagegen_init(const imagegen_params * params) {
+    return imagegen_init_with_moe(params, nullptr);
+}
+
+imagegen_ctx * imagegen_init_with_moe(const imagegen_params * params,
+                                       const struct imagegen_moe_params * moe) {
     if (params == nullptr || params->diffusion_model_path == nullptr) {
         return nullptr;
     }
@@ -321,6 +327,10 @@ imagegen_ctx * imagegen_init(const imagegen_params * params) {
     sp.llm_path             = params->llm_path;
     sp.vae_path             = params->vae_path;
     sp.tokenizer            = params->tokenizer;
+    if (moe != nullptr && moe->embeddings_connectors_path != nullptr &&
+        moe->embeddings_connectors_path[0] != '\0') {
+        sp.embeddings_connectors_path = moe->embeddings_connectors_path;
+    }
 
     if (params->n_threads > 0) {
         sp.n_threads = params->n_threads;
@@ -393,7 +403,17 @@ imagegen_ctx * imagegen_init(const imagegen_params * params) {
     tls_load_params   = params;
     install_callbacks();
 
-    sd_ctx_t * sd = new_sd_ctx(&sp);
+    sd_ctx_t * sd = nullptr;
+    if (moe != nullptr && moe->moe_mode != SD_MOE_MODE_OFF) {
+        sd_moe_config_t moe_cfg{};
+        moe_cfg.mode     = moe->moe_mode;
+        moe_cfg.reserved = 0;
+        moe_cfg.provider = moe->moe_provider;
+        moe_cfg.session  = moe->moe_session;
+        sd = new_sd_ctx_with_moe(&sp, &moe_cfg);
+    } else {
+        sd = new_sd_ctx(&sp);
+    }
     tls_load_params = nullptr;
     tls_params      = prev_params;
     if (sd == nullptr) {

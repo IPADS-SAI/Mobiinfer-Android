@@ -1,0 +1,1342 @@
+diff --git a/src/core/ggml_extend_backend.cpp b/src/core/ggml_extend_backend.cpp
+index 9e57efaedcbf28b78685b832ad2eeebd20a3879d..a10047c99135d4e9a81f4665e3531acae081643b 100644
+--- a/src/core/ggml_extend_backend.cpp
++++ b/src/core/ggml_extend_backend.cpp
+@@ -20,6 +20,9 @@
+ #include "core/util.h"
+ #include "ggml-backend-impl.h"
+ #include "ggml-impl.h"
++#ifdef GGML_USE_HEXAGON
++#include "ggml-hexagon.h"
++#endif
+ #include "stable-diffusion.h"
+ 
+ static std::string trim_copy(const std::string& value) {
+@@ -324,6 +327,14 @@ bool sd_add_rpc_servers(const char* servers) {
+     return add_rpc_devices(servers ? servers : "");
+ }
+ 
++void sd_set_hexagon_arch(const char* arch) {
++#ifdef GGML_USE_HEXAGON
++    ggml_backend_hexagon_set_arch(arch);
++#else
++    (void)arch;
++#endif
++}
++
+ static void ggml_backend_load_all_once() {
+     // If the registry already has devices and the CPU backend is present,
+     // assume either static registration or explicit host-side preloading has
+diff --git a/src/core/ggml_graph_cut.cpp b/src/core/ggml_graph_cut.cpp
+index b10e7a14dcee6ab697481d12395134a0139072fe..f49083909460b60286037e2bc58ecfb9c8feecc0 100644
+--- a/src/core/ggml_graph_cut.cpp
++++ b/src/core/ggml_graph_cut.cpp
+@@ -753,6 +753,41 @@ namespace sd::ggml_graph_cut {
+         for (int node_idx : segment.internal_node_indices) {
+             ggml_graph_add_node(segment_graph, ggml_graph_node(gf, node_idx));
+         }
++
++        // ggml_graph_add_node only appends to nodes[]; unlike
++        // ggml_build_forward_expand it does not populate visited_hash_set or
++        // use_counts. The backend fusion passes (ggml_can_fuse /
++        // ggml_node_has_n_uses) read use_counts through that hash set, so a
++        // segment graph left unpopulated reports zero uses for every node and
++        // silently disables fusion (RMS_NORM+MUL, MUL_MAT+ADD, ...). Rebuild the
++        // use-count table exactly as a normal forward build would: register
++        // every unique leaf and internal node, then tally each internal node's
++        // sources. Without this, segmented (high-res) graphs fall back to
++        // unfused kernels while monolithic graphs stay fused.
++        ggml_hash_set_reset(&segment_graph->visited_hash_set);
++        memset(segment_graph->use_counts, 0,
++               segment_graph->visited_hash_set.size * sizeof(int32_t));
++        for (ggml_tensor* leaf : leaves) {
++            ggml_hash_find_or_insert(&segment_graph->visited_hash_set, leaf);
++        }
++        for (int node_idx : segment.internal_node_indices) {
++            ggml_hash_find_or_insert(&segment_graph->visited_hash_set, ggml_graph_node(gf, node_idx));
++        }
++        for (int node_idx : segment.internal_node_indices) {
++            ggml_tensor* node = ggml_graph_node(gf, node_idx);
++            for (int src_idx = 0; src_idx < GGML_MAX_SRC; ++src_idx) {
++                ggml_tensor* src = node->src[src_idx];
++                if (src == nullptr) {
++                    continue;
++                }
++                const size_t pos = ggml_hash_find(&segment_graph->visited_hash_set, src);
++                if (pos != GGML_HASHSET_FULL &&
++                    ggml_bitset_get(segment_graph->visited_hash_set.used, pos)) {
++                    segment_graph->use_counts[pos]++;
++                }
++            }
++        }
++
+         *graph_ctx_out = graph_ctx;
+         return segment_graph;
+     }
+diff --git a/src/core/ggml_runner.cpp b/src/core/ggml_runner.cpp
+index 1efcb9fa22df321783a2aafe6b8fdc2e10014039..327dbdbb8daed93d726ee978fefc50598d2e3fcc 100644
+--- a/src/core/ggml_runner.cpp
++++ b/src/core/ggml_runner.cpp
+@@ -1,4 +1,5 @@
+ #include <algorithm>
++#include <cstdlib>
+ #include <exception>
+ #include <map>
+ #include <utility>
+@@ -457,6 +458,12 @@ bool GGMLRunner::assign_graph_cut_layer_split_backends(ggml_cgraph* gf) {
+     return true;
+ }
+ 
++void GGMLRunner::recover_params_ctx() {
++    if (params_ctx == nullptr && !graph_active_) {
++        alloc_params_ctx();
++    }
++}
++
+ bool GGMLRunner::runner_start() {
+     if (runner_started_) {
+         return true;
+@@ -493,6 +500,10 @@ void GGMLRunner::runner_end() {
+             if (parameter != nullptr)
+                 tensors.push_back(parameter);
+         }
++        // Free the compute-backend copy of every parameter. Keeping them
++        // resident across runs saves a re-upload, but on a device whose memory is
++        // already pinned by the image stack the host pages behind them get
++        // swapped out and the next draw pays more in page faults than it saved.
+         manager->evict_compute_backend_params(tensors);
+         manager->remove_runtime_owner(reinterpret_cast<uintptr_t>(this));
+     }
+@@ -591,6 +602,35 @@ void GGMLRunner::cache(const std::string name, ggml_tensor* tensor, ggml_cgraph*
+     }
+ }
+ 
++// The per-segment timers below are diagnostic only. PROFILE_SEGMENTS_NOW() collapses
++// to 0 when profiling is off so the hot path pays nothing for them.
++static bool profile_segments_enabled() {
++    static const bool enabled = getenv("SD_PROFILE_SEGMENTS") != nullptr;
++    return enabled;
++}
++#define PROFILE_SEGMENTS_NOW() (profile_segments_enabled() ? ggml_time_us() : (int64_t) 0)
++
++static int64_t  g_seg_exec_us    = 0;
++static int64_t  g_sched_compute_us = 0;
++static int64_t  g_seg_iter_us     = 0;
++static int64_t  g_seg_cache_us    = 0;
++static int64_t  g_seg_sync_us     = 0;
++static int64_t  g_seg_wsend_us    = 0;
++static int64_t  g_seg_prune_us    = 0;
++static int64_t  g_seg_build_us    = 0;
++static int64_t  g_seg_bind_us     = 0;
++static int64_t  g_seg_assign_us   = 0;
++static int64_t  g_seg_collect_us  = 0;
++static int64_t  g_seg_wstart_us   = 0;
++static int64_t  g_seg_alloc_us    = 0;
++static int64_t  g_seg_copyin_us   = 0;
++static int64_t  g_seg_enqueue_us  = 0;
++static int64_t  g_seg_iter_start  = 0;
++static int64_t  g_ws_sync_us       = 0;
++static int64_t  g_seg_measure_us = 0;
++static int64_t  g_seg_prep_us    = 0;
++static uint64_t g_seg_count      = 0;
++
+ std::optional<sd::Tensor<float>> GGMLRunner::compute(get_graph_cb_t get_graph,
+                                                      int n_threads,
+                                                      bool auto_runner_end,
+@@ -635,9 +675,11 @@ std::optional<sd::Tensor<float>> GGMLRunner::compute(get_graph_cb_t get_graph,
+     } graph_guard{*this, success};
+ 
+     ggml_cgraph* graph = nullptr;
++    const int64_t t_prepare_start = PROFILE_SEGMENTS_NOW();
+     if (!prepare_compute_graph(get_graph, &graph)) {
+         return std::nullopt;
+     }
++    const int64_t t_prepare_end = PROFILE_SEGMENTS_NOW();
+     params_tensor_set_dirty_ = true;
+     rebuild_params_tensor_set();
+     if (auto manager = residency_manager.lock()) {
+@@ -647,6 +689,11 @@ std::optional<sd::Tensor<float>> GGMLRunner::compute(get_graph_cb_t get_graph,
+                 params_tensor_set_.insert(parameter);
+         }
+     }
++    g_seg_exec_us = 0; g_seg_iter_us = 0; g_sched_compute_us = 0; g_ws_sync_us = 0; g_seg_measure_us = 0; g_seg_prep_us = 0; g_seg_count = 0;
++    g_seg_cache_us = 0; g_seg_sync_us = 0; g_seg_wsend_us = 0; g_seg_prune_us = 0;
++    g_seg_build_us = 0; g_seg_bind_us = 0; g_seg_assign_us = 0; g_seg_collect_us = 0;
++    g_seg_wstart_us = 0; g_seg_alloc_us = 0; g_seg_copyin_us = 0; g_seg_enqueue_us = 0;
++    const int64_t t_exec_start = PROFILE_SEGMENTS_NOW();
+     std::optional<sd::Tensor<float>> output;
+     try {
+         output = execute_graph(graph, n_threads, no_return, read_outputs);
+@@ -660,6 +707,83 @@ std::optional<sd::Tensor<float>> GGMLRunner::compute(get_graph_cb_t get_graph,
+                   ggml_backend_name(runtime_backend), error.what());
+         return std::nullopt;
+     }
++    const int64_t t_exec_end = PROFILE_SEGMENTS_NOW();
++    // Always reported: wstart vs sched is the upload/compute split for every
++    // phase, and the counters it needs are cheap.
++    // Device-side memory: the DSP's allocations are invisible to the host
++    // process (they never enter VmHWM and /sys/kernel/dmabuf needs root), so
++    // this is the only place they can be observed.
++    std::string dev_mem;
++    if (auto residency = residency_manager.lock()) {
++        if (runtime_backend != nullptr) {
++            const auto stats = residency->device_memory_stats(runtime_backend);
++            if (stats.reported_total > 0 || stats.tracked_resident > 0) {
++                char buf[128];
++                snprintf(buf, sizeof(buf), " | dev %s free=%.0fMB total=%.0fMB resident=%.0fMB",
++                         ggml_backend_name(runtime_backend),
++                         stats.reported_free / 1048576.0,
++                         stats.reported_total / 1048576.0,
++                         stats.tracked_resident / 1048576.0);
++                dev_mem = buf;
++            }
++        }
++    }
++    LOG_INFO("[seg] %s exec=%.1fms segs=%llu wstart=%.1f sched=%.1f%s | meas=%.1f prep=%.1f build=%.1f bind=%.1f alloc=%.1f copyin=%.1f enq=%.1f wsend=%.1f prune=%.1f cache=%.1f sync=%.1f",
++             get_desc().c_str(), (t_exec_end - t_exec_start) / 1000.0,
++             (unsigned long long) g_seg_count, g_seg_wstart_us / 1000.0,
++             g_sched_compute_us / 1000.0, dev_mem.c_str(),
++             g_seg_measure_us / 1000.0, g_seg_prep_us / 1000.0, g_seg_build_us / 1000.0,
++             g_seg_bind_us / 1000.0, g_seg_alloc_us / 1000.0, g_seg_copyin_us / 1000.0,
++             g_seg_enqueue_us / 1000.0, g_seg_wsend_us / 1000.0, g_seg_prune_us / 1000.0,
++             g_seg_cache_us / 1000.0, g_seg_sync_us / 1000.0);
++    if (getenv("SD_PROFILE_PHASES")) {
++        int64_t wait_us = 0;
++        for (size_t ri = 0; ri < ggml_backend_reg_count(); ri++) {
++            auto * r = ggml_backend_reg_get(ri);
++            auto * raw = ggml_backend_reg_get_proc_address(r, "flush_pending_us_and_reset");
++            if (raw != nullptr) {
++                wait_us = ((int64_t (*)()) raw)();
++                break;
++            }
++        }
++        for (size_t ri = 0; ri < ggml_backend_reg_count(); ri++) {
++            auto * raw = ggml_backend_reg_get_proc_address(ggml_backend_reg_get(ri), "unsup_dump_and_reset");
++            if (raw != nullptr) { ((void (*)()) raw)(); break; }
++        }
++        uint64_t wait_calls = 0;
++        for (size_t ri = 0; ri < ggml_backend_reg_count(); ri++) {
++            auto * raw = ggml_backend_reg_get_proc_address(ggml_backend_reg_get(ri), "flush_pending_calls");
++            if (raw != nullptr) { wait_calls = ((uint64_t (*)()) raw)(); break; }
++        }
++        const sd::CacheCopyTimers cache_timers = sd::cache_copy_timers_take();
++        LOG_INFO("[phase] %s prepare=%.1fms exec=%.1fms wait_flush=%.1fms npend=%llu segs=%llu seg_meas=%.1fms seg_prep=%.1fms seg_exec=%.1fms seg_iter=%.1fms sched=%.1fms wssync=%.1fms cache=%.1fms rsync=%.1fms wsend=%.1fms prune=%.1fms cachecopy=%.1fms cachesync=%.1fms build=%.1fms bind=%.1fms assign=%.1fms collect=%.1fms wstart=%.1fms alloc=%.1fms copyin=%.1fms enqueue=%.1fms",
++                 get_desc().c_str(),
++                 (t_prepare_end - t_prepare_start) / 1000.0,
++                 (t_exec_end - t_exec_start) / 1000.0,
++                 wait_us / 1000.0,
++                 (unsigned long long) wait_calls,
++                 (unsigned long long) g_seg_count,
++                 g_seg_measure_us / 1000.0,
++                 g_seg_prep_us / 1000.0,
++                 g_seg_exec_us / 1000.0,
++                 g_seg_iter_us / 1000.0,
++                 g_sched_compute_us / 1000.0,
++                 g_ws_sync_us / 1000.0,
++                 g_seg_cache_us / 1000.0,
++                 g_seg_sync_us / 1000.0,
++                 g_seg_wsend_us / 1000.0,
++                 g_seg_prune_us / 1000.0,
++                 cache_timers.copy_us / 1000.0,
++                 cache_timers.sync_us / 1000.0,
++                 g_seg_build_us / 1000.0,
++                 g_seg_bind_us / 1000.0,
++                 g_seg_assign_us / 1000.0,
++                 g_seg_collect_us / 1000.0,
++                 g_seg_wstart_us / 1000.0,
++                 g_seg_alloc_us / 1000.0,
++                 g_seg_copyin_us / 1000.0,
++                 g_seg_enqueue_us / 1000.0);
++    }
+     success = output.has_value();
+     if (success) {
+         cache_.graph_end(true);
+@@ -773,13 +897,21 @@ bool GGMLRunner::execute_segment(ggml_cgraph* graph, int n_threads) {
+             LOG_WARN("%s: eval callback is not supported with the backend scheduler; ignoring", get_desc().c_str());
+             multi_device_eval_callback_warned = true;
+         }
++        const int64_t t_sched_start = PROFILE_SEGMENTS_NOW();
+         status = ggml_backend_sched_graph_compute(scheduler, graph);
++        const int64_t t_sched_end = PROFILE_SEGMENTS_NOW();
++        g_sched_compute_us += t_sched_end - t_sched_start;
+     } else {
++        const int64_t t_sched_start = PROFILE_SEGMENTS_NOW();
+         status = sd_backend_graph_compute_with_eval_callback(runtime_backend, graph,
+                                                              sd_get_backend_eval_callback(),
+                                                              sd_get_backend_eval_callback_data());
++        const int64_t t_sched_end = PROFILE_SEGMENTS_NOW();
++        g_sched_compute_us += t_sched_end - t_sched_start;
+     }
++    const int64_t t_sync_start = PROFILE_SEGMENTS_NOW();
+     workspace_.synchronize();
++    g_ws_sync_us += PROFILE_SEGMENTS_NOW() - t_sync_start;
+     if (status != GGML_STATUS_SUCCESS) {
+         last_compute_status_ = status;
+         LOG_ERROR("%s compute failed: %s", get_desc().c_str(), ggml_status_to_string(status));
+@@ -827,12 +959,21 @@ bool GGMLRunner::execute_segment(ggml_cgraph* graph, int n_threads) {
+ }
+ 
+ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n_threads, bool no_return, const std::function<bool()>& read_outputs) {
++    const int64_t t_assign0 = PROFILE_SEGMENTS_NOW();
+     if (!assign_graph_cut_layer_split_backends(graph)) {
+         return std::nullopt;
+     }
++    g_seg_assign_us += PROFILE_SEGMENTS_NOW() - t_assign0;
++    const int64_t t_collect0 = PROFILE_SEGMENTS_NOW();
+     const auto params           = collect_used_param_tensors(graph);
++    g_seg_collect_us += PROFILE_SEGMENTS_NOW() - t_collect0;
+     const auto& cached_plan     = resolve_graph_cut_plan(graph);
++    const int64_t t_meas_start = PROFILE_SEGMENTS_NOW();
+     const auto full_measurement = measure(graph, cached_plan.compute_buffer_size);
++    const int64_t t_meas_end = PROFILE_SEGMENTS_NOW();
++    if (getenv("SD_PROFILE_PHASES")) {
++        LOG_INFO("[phase] %s measure=%.1fms", get_desc().c_str(), (t_meas_end - t_meas_start) / 1000.0);
++    }
+     if (full_measurement.buffers.empty()) {
+         last_compute_status_ = GGML_STATUS_ALLOC_FAILED;
+         return std::nullopt;
+@@ -900,14 +1041,18 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
+             return std::nullopt;
+         };
+         cut_cache_.prune(segment.live_cut_names);
++        const int64_t t_bind0 = PROFILE_SEGMENTS_NOW();
+         bindings.reset(segment);
+         if (!bindings.bind_cached_inputs(segment, get_desc().c_str())) {
+             return fail_segment("input binding");
+         }
++        g_seg_bind_us += PROFILE_SEGMENTS_NOW() - t_bind0;
+         ggml_context* segment_context = nullptr;
++        const int64_t t_build0 = PROFILE_SEGMENTS_NOW();
+         auto segment_graph            = segmented
+                                             ? ggml_graph_cut::build_segment_graph(graph, segment, &segment_context)
+                                             : graph;
++        g_seg_build_us += PROFILE_SEGMENTS_NOW() - t_build0;
+         struct SegmentCleanup {
+             GGMLRunner& runner;
+             SegmentWeightPipeline& weights;
+@@ -924,7 +1069,10 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
+             }
+         } segment_cleanup{*this, weights, bindings, segment_context};
+ 
++        const int64_t t_seg_measure_start = PROFILE_SEGMENTS_NOW();
+         auto measurement = segmented ? measure(segment_graph, segment.compute_buffer_size) : full_measurement;
++        const int64_t t_seg_measure_end = PROFILE_SEGMENTS_NOW();
++        const int64_t t_seg_prep_start = PROFILE_SEGMENTS_NOW();
+         if (!workspace_.prepare(measurement)) {
+             last_compute_status_ = GGML_STATUS_ALLOC_FAILED;
+             return fail_segment("workspace preparation");
+@@ -947,9 +1095,20 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
+             }
+             return ready;
+         };
++        const int64_t t_seg_prep_end = PROFILE_SEGMENTS_NOW();
++        if (getenv("SD_PROFILE_SEGMENTS")) {
++            g_seg_measure_us += t_seg_measure_end - t_seg_measure_start;
++            g_seg_prep_us    += t_seg_prep_end - t_seg_prep_start;
++            g_seg_count++;
++        }
++        const int64_t t_wstart0 = PROFILE_SEGMENTS_NOW();
+         if (!weights.segment_start(index, ensure_capacity)) {
+             return fail_segment("weight preparation");
+         }
++        g_seg_wstart_us += PROFILE_SEGMENTS_NOW() - t_wstart0;
++        if (index == 0 && !on_params_ready(graph)) {
++            return fail_segment("parameter inspection");
++        }
+         // Preparing weights can execute LoRA graphs and reclaim an idle workspace.
+         if (!workspace_.measurement_matches(segment_graph, measurement)) {
+             measurement = measure(segment_graph, segment.compute_buffer_size);
+@@ -961,12 +1120,14 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
+         if (!ensure_capacity()) {
+             return fail_segment("workspace capacity check");
+         }
++        const int64_t t_alloc0 = PROFILE_SEGMENTS_NOW();
+         if (!workspace_.allocate(segment_graph, [&](ggml_backend_sched_t scheduler, ggml_cgraph* current) {
+                 pin_multi_device_nodes(scheduler, current);
+             })) {
+             last_compute_status_ = GGML_STATUS_ALLOC_FAILED;
+             return fail_segment("workspace allocation");
+         }
++        g_seg_alloc_us += PROFILE_SEGMENTS_NOW() - t_alloc0;
+         for (const auto& size : measurement.buffers) {
+             track_compute_buffer(size.backend);
+         }
+@@ -976,16 +1137,26 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
+         if (!ensure_capacity()) {
+             return fail_segment("allocated capacity check");
+         }
++        const int64_t t_copyin0 = PROFILE_SEGMENTS_NOW();
+         copy_data_to_backend_tensor(segment_graph, false);
++        g_seg_copyin_us += PROFILE_SEGMENTS_NOW() - t_copyin0;
+         auto prefetch_requests = memory_requests(measurement.buffers, new_cache_bytes);
++        const int64_t t_enq0 = PROFILE_SEGMENTS_NOW();
+         if (!prefetch_requests.empty()) {
+             weights.enqueue_next(index, prefetch_requests.front());
+         }
++        g_seg_enqueue_us += PROFILE_SEGMENTS_NOW() - t_enq0;
+         LOG_DEBUG("%s executing segment %zu/%zu: %s", get_desc().c_str(),
+                   index + 1, plan.segments.size(), segment.group_name.c_str());
+-        if (!execute_segment(segment_graph, n_threads)) {
++        g_seg_iter_start = PROFILE_SEGMENTS_NOW();
++        const int64_t t_seg_exec_start = PROFILE_SEGMENTS_NOW();
++        const bool seg_ok = execute_segment(segment_graph, n_threads);
++        const int64_t t_seg_exec_end = PROFILE_SEGMENTS_NOW();
++        g_seg_exec_us += t_seg_exec_end - t_seg_exec_start;
++        if (!seg_ok) {
+             return fail_segment("execution");
+         }
++        const int64_t t_cache0 = PROFILE_SEGMENTS_NOW();
+         auto cache_status = cache_.capture(segment_graph);
+         if (cache_status == GGML_STATUS_SUCCESS) {
+             cache_status = cut_cache_.capture(graph, segment, get_desc().c_str());
+@@ -994,7 +1165,10 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
+             last_compute_status_ = cache_status;
+             return fail_segment("output caching");
+         }
++        g_seg_cache_us += PROFILE_SEGMENTS_NOW() - t_cache0;
++        const int64_t t_sync0 = PROFILE_SEGMENTS_NOW();
+         sync_runtime_residency();
++        g_seg_sync_us += PROFILE_SEGMENTS_NOW() - t_sync0;
+         if (last) {
+             if (read_outputs && !read_outputs()) {
+                 return fail_segment("output finalization");
+@@ -1007,12 +1181,19 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
+                 }
+             }
+         }
++        const int64_t t_wsend0 = PROFILE_SEGMENTS_NOW();
+         if (!workspace_.segment_end()) {
+             last_compute_status_ = GGML_STATUS_FAILED;
+             return fail_segment("workspace synchronization");
+         }
++        g_seg_wsend_us += PROFILE_SEGMENTS_NOW() - t_wsend0;
+         // Final outputs and their callbacks may still be views of consumed cuts.
++        const int64_t t_prune0 = PROFILE_SEGMENTS_NOW();
+         cut_cache_.prune(segment.future_cut_names);
++        g_seg_prune_us += PROFILE_SEGMENTS_NOW() - t_prune0;
++        if (getenv("SD_PROFILE_SEGMENTS")) {
++            g_seg_iter_us += PROFILE_SEGMENTS_NOW() - g_seg_iter_start;
++        }
+     }
+     if (segments_changed || peak_compute_bytes != logged_compute_bytes_) {
+         for (const auto& entry : peak_compute_bytes) {
+diff --git a/src/core/ggml_runner.h b/src/core/ggml_runner.h
+index 02630c0d6a9fe3401f5a0dcb9798bfc88f2945ab..d2e7df34d02034b5cadda11b50af4b0477b97853 100644
+--- a/src/core/ggml_runner.h
++++ b/src/core/ggml_runner.h
+@@ -300,8 +300,25 @@ public:
+     // Binding a graph schedules cache outputs at registration instead of graph end.
+     virtual GGMLRunnerContext get_context(ggml_cgraph* graph = nullptr);
+ 
++    // Called once after the residency manager has made every parameter of the
++    // first graph resident, so subclasses may inspect actual weight values.
++    // Returns false to abort the compute.
++    virtual bool on_params_ready(ggml_cgraph* graph) { return true; }
++    // True while compute() owns this runner's graph; runner_end() asserts on it.
++    bool graph_active() const { return graph_active_; }
++
+     void reset_compute_ctx();
+ 
++    // True while the parameter context still exists. A runner whose weights
++    // have been swapped out has lost it; see Conditioner::release_resources.
++    bool params_ctx_alive() const { return params_ctx != nullptr; }
++
++    // Recreates the parameter context after release_resources() dropped it.
++    // Only tensor shapes are rebuilt: the weights stay wherever the residency
++    // manager put them and the next compute() loads them lazily, exactly as on
++    // the model's first use.
++    void recover_params_ctx();
++
+ public:
+     void free_cache_ctx_and_buffer();
+ 
+diff --git a/src/core/probe/flash_attn.cpp b/src/core/probe/flash_attn.cpp
+index 3dcb95e8265f427a612d4ebc4ce3072304f700ab..12120e235a5ba31b2c4541e148c00bade97f9bef 100644
+--- a/src/core/probe/flash_attn.cpp
++++ b/src/core/probe/flash_attn.cpp
+@@ -1,10 +1,8 @@
+ #include "core/probe/flash_attn.h"
+ 
+-#include <array>
+ #include <cstring>
+ #include <exception>
+ #include <sstream>
+-#include <utility>
+ #include <vector>
+ 
+ #include "core/ggml_extend.h"
+@@ -78,14 +76,28 @@ bool sd_probe_flash_attention(ggml_backend_t backend, int n_threads) {
+             LOG_INFO("flash attention auto: %s -> on (Vulkan NVIDIA RTX)", name);
+             return true;
+         }
+-        std::vector<BackendProbeCase> cases;
+-        for (const auto& shape : {std::array<int, 2>{512, 64}, std::array<int, 2>{1024, 128}}) {
++        auto make_case = [backend](int length, int head_size) {
+             BackendProbeCase test;
+-            test.build = [backend, shape](BackendProbeGraph& graph, bool candidate) {
+-                build_flash_attention_probe(graph, backend, shape[0], shape[1], candidate);
++            test.build = [backend, length, head_size](BackendProbeGraph& graph, bool candidate) {
++                build_flash_attention_probe(graph, backend, length, head_size, candidate);
+             };
+-            cases.push_back(std::move(test));
++            return test;
++        };
++
++        // Probe the small shape first. When flash attention wins by a wide margin
++        // there (the usual case on accelerated backends), the outcome is already
++        // decided and the much slower large-shape case cannot flip it. Only fall
++        // back to the two-shape probe when the small result is too close to call,
++        // which keeps the selected path identical on any hardware.
++        std::vector<BackendProbeCase> small_cases = {make_case(512, 64)};
++        const auto small = sd_run_backend_probe(backend, n_threads, small_cases);
++        if (small.completed && small.candidate_ms < small.reference_ms * 0.5) {
++            LOG_INFO("flash attention auto: %s -> on (probe: normal %.3f ms, flash %.3f ms)",
++                     name, small.reference_ms, small.candidate_ms);
++            return true;
+         }
++
++        std::vector<BackendProbeCase> cases = {make_case(512, 64), make_case(1024, 128)};
+         const auto result = sd_run_backend_probe(backend, n_threads, cases);
+         if (!result.completed) {
+             LOG_WARN("flash attention auto: %s -> off (%s)", name, result.error.c_str());
+diff --git a/src/core/runner_cache.cpp b/src/core/runner_cache.cpp
+index b640bb45a68b6d05dae362cfc8c3ae4edb6264c0..5e7296900f3f710887f7822243f633ef13f082d6 100644
+--- a/src/core/runner_cache.cpp
++++ b/src/core/runner_cache.cpp
+@@ -1,5 +1,6 @@
+ #include "core/runner_cache.h"
+ 
++#include <cstdlib>
+ #include <algorithm>
+ #include <iterator>
+ #include <unordered_set>
+@@ -8,6 +9,23 @@
+ #include "core/util.h"
+ 
+ namespace sd {
++    static CacheCopyTimers g_cache_timers;
++
++    // Diagnostic only: costs nothing unless SD_PROFILE_SEGMENTS is set.
++    static bool cache_profile_enabled() {
++        static const bool enabled = getenv("SD_PROFILE_SEGMENTS") != nullptr;
++        return enabled;
++    }
++    static inline int64_t cache_profile_now() {
++        return cache_profile_enabled() ? ggml_time_us() : (int64_t) 0;
++    }
++
++    CacheCopyTimers cache_copy_timers_take() {
++        const CacheCopyTimers taken = g_cache_timers;
++        g_cache_timers = CacheCopyTimers{};
++        return taken;
++    }
++
+     static std::unordered_set<const ggml_tensor*> cache_graph_tensors(ggml_cgraph* graph) {
+         std::unordered_set<const ggml_tensor*> tensors;
+         for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+@@ -50,8 +68,17 @@ namespace sd {
+             std::vector<uint8_t> data(ggml_nbytes(source));
+             ggml_backend_tensor_get(source, data.data(), 0, data.size());
+             ggml_backend_tensor_set(entry->tensor, data.data(), 0, data.size());
+-        } else {
++        } else if (ggml_backend_buffer_is_host(source->buffer) ||
++                   ggml_backend_buft_get_device(ggml_backend_buffer_get_type(source->buffer)) !=
++                       ggml_backend_get_device(backend)) {
++            ggml_backend_synchronize(backend);
+             ggml_backend_tensor_copy(source, entry->tensor);
++        } else {
++            // Both tensors live in device buffers on this backend, so let the device
++            // perform the copy (DMA) instead of bouncing the tensor through host
++            // memory. The op is queued in-order; capture()'s synchronize below still
++            // guarantees the cached copy is complete before it returns.
++            ggml_backend_tensor_copy_async(backend, backend, source, entry->tensor);
+         }
+         status = GGML_STATUS_SUCCESS;
+         return entry;
+@@ -114,6 +141,7 @@ namespace sd {
+         if (outputs_.empty()) {
+             return GGML_STATUS_SUCCESS;
+         }
++        const int64_t t_copy0 = cache_profile_now();
+         const auto tensors = cache_graph_tensors(graph);
+         for (const auto& output : outputs_) {
+             if (pending_.count(output.first) || !tensors.count(output.second)) {
+@@ -127,7 +155,10 @@ namespace sd {
+             }
+             pending_[output.first] = std::move(entry);
+         }
++        g_cache_timers.copy_us += cache_profile_now() - t_copy0;
++        const int64_t t_sync0 = cache_profile_now();
+         ggml_backend_synchronize(backend_);
++        g_cache_timers.sync_us += cache_profile_now() - t_sync0;
+         return GGML_STATUS_SUCCESS;
+     }
+ 
+@@ -188,6 +219,7 @@ namespace sd {
+     ggml_status GraphCutTensorCache::capture(ggml_cgraph* graph,
+                                              const ggml_graph_cut::Segment& segment,
+                                              const char* log_desc) {
++        const int64_t t_copy0 = cache_profile_now();
+         size_t copied_bytes = 0;
+         size_t copied_count = 0;
+         for (int index : segment.output_node_indices) {
+@@ -207,7 +239,10 @@ namespace sd {
+             ++copied_count;
+             tensors_[output->name] = std::move(entry);
+         }
++        g_cache_timers.copy_us += cache_profile_now() - t_copy0;
++        const int64_t t_sync0 = cache_profile_now();
+         ggml_backend_synchronize(backend_);
++        g_cache_timers.sync_us += cache_profile_now() - t_sync0;
+         if (copied_count > 0) {
+             LOG_DEBUG("%s graph cut cache added %6.2f MB (%zu tensors)",
+                       log_desc, copied_bytes / (1024.f * 1024.f), copied_count);
+diff --git a/src/core/runner_cache.h b/src/core/runner_cache.h
+index f1b5cf91c1ea591a5436d77a0cdc701870125671..14f3eb0353a04e115ff0e3af1430f4d054c202f4 100644
+--- a/src/core/runner_cache.h
++++ b/src/core/runner_cache.h
+@@ -1,6 +1,7 @@
+ #ifndef __SD_CORE_RUNNER_CACHE_H__
+ #define __SD_CORE_RUNNER_CACHE_H__
+ 
++#include <cstdint>
+ #include <map>
+ #include <memory>
+ #include <string>
+@@ -8,6 +9,16 @@
+ 
+ #include "ggml-backend.h"
+ 
++namespace sd {
++    // Microsecond counters for the graph-cut cache, read and cleared by the
++    // SD_PROFILE_SEGMENTS report in ggml_runner.cpp.
++    struct CacheCopyTimers {
++        int64_t copy_us = 0;
++        int64_t sync_us = 0;
++    };
++    CacheCopyTimers cache_copy_timers_take();
++}
++
+ namespace sd::ggml_graph_cut {
+     struct Segment;
+ }
+diff --git a/src/core/util.cpp b/src/core/util.cpp
+index a691b423c0171deb650042d05d57c0b90724aea2..2113068e4277f0e8c532ab0ac0c05020c8e201bb 100644
+--- a/src/core/util.cpp
++++ b/src/core/util.cpp
+@@ -377,6 +377,10 @@ static sd_progress_cb_t sd_progress_cb = nullptr;
+ void* sd_progress_cb_data              = nullptr;
+ 
+ static sd_preview_info_t sd_preview_info = {};
++// Sampling batches started since the last sd_reset_preview_passes(). Feeds
++// sd_preview_info.sample_pass; reset per draw so the numbering does not describe
++// the process lifetime.
++static int sd_preview_pass_count = 0;
+ static sd_preview_cb_t sd_preview_cb     = nullptr;
+ static void* sd_preview_cb_data          = nullptr;
+ preview_t sd_preview_mode                = PREVIEW_NONE;
+@@ -623,9 +627,104 @@ void pretty_progress(int step, int steps, float time) {
+     print_progress_line(step, steps, sd_format("%.2f%s", speed, unit), '=', true, remainder_text);
+ }
+ 
++static thread_local bool tls_progress_uploading = false;
++
++void sd_progress_mark_uploading(bool uploading) {
++    tls_progress_uploading = uploading;
++}
++
++bool sd_progress_is_uploading() {
++    return tls_progress_uploading;
++}
++
++static thread_local sd_progress_stage_t tls_progress_stage = SD_PROGRESS_STAGE_SAMPLING;
++
++void sd_progress_set_stage(sd_progress_stage_t stage) {
++    const bool changed = tls_progress_stage != stage;
++    tls_progress_stage = stage;
++    // Announce the transition instead of waiting for the next progress event to
++    // carry it. The decode is only observable through per-tile progress, and
++    // with VAE tiling disabled there are no tile events at all - so the whole
++    // decode used to be reported under the sampling stage and the UI said
++    // "denoising" while the VAE was already running.
++    if (changed && stage == SD_PROGRESS_STAGE_DECODING && sd_progress_cb != nullptr) {
++        sd_progress_cb(0, 0, 0.f, sd_progress_cb_data);
++    }
++}
++
++sd_progress_stage_t sd_progress_get_stage() {
++    return tls_progress_stage;
++}
++
++static sd_low_memory_hooks_t g_low_memory_hooks;
++// Set by edge(), cleared by recover(): tells a caller that a failing load
++// already caused the hooks to fire, so retrying once is worthwhile.
++static bool g_low_memory_engaged = false;
++
++void sd_set_low_memory_hooks(const sd_low_memory_hooks_t& hooks) {
++    g_low_memory_hooks = hooks;
++}
++
++// The hook is process-global (the residency manager has no context pointer), so
++// ownership is tracked by the owner token each context passes as user_data.
++bool LowMemoryHooksGuard::install(const sd_low_memory_hooks_t& hooks) {
++    if (g_low_memory_hooks.on_edge != nullptr && g_low_memory_hooks.user_data != hooks.user_data) {
++        LOG_WARN("low memory hooks already belong to another context; not replacing them");
++        return false;
++    }
++    g_low_memory_hooks    = hooks;
++    g_low_memory_engaged  = false;
++    return true;
++}
++
++void LowMemoryHooksGuard::clear_for(void* user_data) {
++    if (g_low_memory_hooks.on_edge != nullptr && g_low_memory_hooks.user_data == user_data) {
++        g_low_memory_hooks   = sd_low_memory_hooks_t{};
++        g_low_memory_engaged = false;
++    }
++}
++
++// Called from the model loader (and the residency manager) before they give
++// up. on_edge may unload whatever it can spare; on_recover brings it back once
++// the load fits.
++void LowMemoryHooksGuard::edge() {
++    g_low_memory_engaged = true;
++    if (g_low_memory_hooks.on_edge != nullptr) {
++        g_low_memory_hooks.on_edge(g_low_memory_hooks.user_data);
++    }
++}
++
++void LowMemoryHooksGuard::recover() {
++    if (g_low_memory_hooks.on_recover != nullptr) {
++        g_low_memory_hooks.on_recover(g_low_memory_hooks.user_data);
++    }
++    g_low_memory_engaged = false;
++}
++
++bool LowMemoryHooksGuard::engaged() {
++    return g_low_memory_engaged;
++}
++
++// RAII so the flag is cleared even when the embedder callback throws: leaving
++// it set would relabel every later event of the *same* run, including the
++// denoising steps, as weight loading.
++struct ProgressUploadingGuard {
++    explicit ProgressUploadingGuard(bool uploading) {
++        sd_progress_mark_uploading(uploading);
++    }
++    ~ProgressUploadingGuard() {
++        sd_progress_mark_uploading(false);
++    }
++    ProgressUploadingGuard(const ProgressUploadingGuard &)            = delete;
++    ProgressUploadingGuard & operator=(const ProgressUploadingGuard &) = delete;
++};
++
+ void pretty_bytes_progress(int step, int steps, uint64_t bytes_processed, float elapsed_seconds) {
+     if (sd_progress_cb) {
+         float time = elapsed_seconds / (step + 1e-6f);
++        // Weight/tensor loading shares the callback with denoising; flag it so
++        // the receiver can tell "426 of 426 tensors" from "426 of 426 steps".
++        const ProgressUploadingGuard guard(true);
+         sd_progress_cb(step, steps, time, sd_progress_cb_data);
+         return;
+     }
+@@ -723,6 +822,7 @@ void sd_set_progress_callback(sd_progress_cb_t cb, void* data) {
+ }
+ void sd_set_preview_callback(sd_preview_cb_t cb, preview_t mode, int interval, bool denoised, bool noisy, void* data) {
+     sd_preview_info     = {};
++    sd_preview_pass_count = 0;
+     sd_preview_cb       = cb;
+     sd_preview_cb_data  = data;
+     sd_preview_mode     = mode;
+@@ -736,9 +836,21 @@ void sd_set_backend_eval_callback(sd_graph_eval_callback_t cb, void* data) {
+     sd_backend_eval_cb_data = data;
+ }
+ 
++void sd_reset_preview_passes() {
++    // Called once per generate_image(), so sample_pass counts the sampling
++    // batches of one draw rather than of the process lifetime. Counting for the
++    // process made every draw after the first report pass 2, 3, ... - and the
++    // embedder only carries frames for pass 1, so previews disappeared.
++    sd_preview_pass_count = 0;
++}
++
+ void sd_begin_preview_pass(int total_steps) {
+     if (sd_preview_cb != nullptr) {
+-        ++sd_preview_info.sample_pass;
++        // One call per sampling batch inside the current draw: the base pass is
++        // 1, a hires or refiner pass is 2. Resetting to 1 on every call would
++        // make a later pass indistinguishable from the base one, and the
++        // thumbnail would jump back to a blur when it restarts from noise.
++        sd_preview_info.sample_pass = ++sd_preview_pass_count;
+         sd_preview_info.total_steps = total_steps;
+     }
+ }
+diff --git a/src/core/util.h b/src/core/util.h
+index 0929f60e01ae4f8239abe150d45cc539bd1b205d..c71f5f6c88aad48650231ba8db8a5734ed6f152d 100644
+--- a/src/core/util.h
++++ b/src/core/util.h
+@@ -100,8 +100,65 @@ std::vector<std::pair<std::string, float>> split_quotation_attention(
+     const std::vector<std::pair<std::string, float>>& parsed_attention);
+ 
+ sd_progress_cb_t sd_get_progress_callback();
++
++// Set right before a byte-progress event is dispatched, cleared right after
++// (RAII, so it is also cleared when the callback throws). The callback
++// signature cannot say whether a step/steps pair means "tensor 3 of 426
++// loaded" or "denoising step 3 of 4", and embedders were mixing them.
++// A thread-local is correct because weight loading emits its byte progress
++// from the caller's polling loop (model_loader.cpp), not from the tensor
++// workers, and the tiled VAE decode is synchronous on the same thread.
++void        sd_progress_mark_uploading(bool uploading);
++bool        sd_progress_is_uploading();
++
++// Coarse phase of the run, so an embedder can attribute a step/steps pair to
++// the right phase. The progress channel is shared by weight loading, the
++// denoising loop and the tiled VAE decode; the numbers only make sense inside
++// one phase.
++enum sd_progress_stage_t {
++    SD_PROGRESS_STAGE_SAMPLING = 0,
++    SD_PROGRESS_STAGE_DECODING = 1,
++    SD_PROGRESS_STAGE_ENCODING = 2,
++};
++
++void sd_progress_set_stage(sd_progress_stage_t stage);
++sd_progress_stage_t sd_progress_get_stage();
+ void* sd_get_progress_callback_data();
+ 
++// Called by the model loader when a load would not fit and the weights it
++// replaces (a text encoder mid-draw) have to be swapped out first, and once
++// the load fits again. Unlike the progress callback these are requested before
++// anything is evicted, so the receiver can still do something about it.
++struct sd_low_memory_hooks_t {
++    // Frees memory the swap can take back, before the loader evicts anything.
++    // Returns the bytes it could now ask for from the start.
++    size_t (*on_edge)(void* user_data) = nullptr;
++    // The load fits again; the receiver reloads whatever on_edge dropped.
++    void (*on_recover)(void* user_data) = nullptr;
++    void* user_data                     = nullptr;
++};
++
++void sd_set_low_memory_hooks(const sd_low_memory_hooks_t& hooks);
++
++// Call sites that notice a load will not fit report it here before giving up,
++// then retry after the receiver released what it could.
++struct LowMemoryHooksGuard {
++    static void edge();
++    static void recover();
++    // Install/remove only if the slot is free / owned by `user_data`, so a
++    // second context cannot hijack a hook that belongs to the first and a
++    // context being freed cannot clear someone else's.
++    static bool install(const sd_low_memory_hooks_t& hooks);
++    static void clear_for(void* user_data);
++    // True once edge() has run, so a caller that saw a load fail can tell
++    // whether the hooks already fired on its behalf (and therefore whether a
++    // retry is worth it). recover() clears it.
++    static bool engaged();
++};
++
++// Clears the pass counter; call once at the start of each generate_image() so
++// sample_pass numbers the sampling batches of that draw, not of the process.
++void sd_reset_preview_passes();
+ void sd_begin_preview_pass(int total_steps);
+ sd_preview_cb_t sd_get_preview_callback();
+ void* sd_get_preview_callback_data();
+diff --git a/src/device_residency_manager.h b/src/device_residency_manager.h
+index 0a2a8895f310681753d2ac50ec6cadd115aee532..deed3ff2d3ea998cd779f48ba6714fe80a95abdc 100644
+--- a/src/device_residency_manager.h
++++ b/src/device_residency_manager.h
+@@ -40,6 +40,17 @@ struct DeviceResidencyManager {
+     virtual ~DeviceResidencyManager() = default;
+ 
+     virtual bool segmented_compute_enabled() const                                          = 0;
++    // Device-side view of the backend's memory: what the backend reports as
++    // free/total for its device, and how much the manager has accounted for
++    // there. The DSP's own allocations never show up in the process's VmHWM, so
++    // this is the only way to see them without root. Defaults are all zero for
++    // backends that cannot report.
++    struct DeviceMemoryStats {
++        size_t reported_free   = 0;
++        size_t reported_total  = 0;
++        size_t tracked_resident = 0;
++    };
++    virtual DeviceMemoryStats device_memory_stats(ggml_backend_t /*backend*/) const { return {}; }
+     virtual bool prefetch_enabled() const                                                   = 0;
+     virtual void set_workspace_reclaimer(uintptr_t owner_id, std::function<bool()> reclaim) = 0;
+     virtual void remove_runtime_owner(uintptr_t owner_id)                                   = 0;
+diff --git a/src/model_loader.cpp b/src/model_loader.cpp
+index 63d681de66fb7625006f87990fac9746484ee280..44108a83ba499c9810a9d8706a03ed609a5fea4e 100644
+--- a/src/model_loader.cpp
++++ b/src/model_loader.cpp
+@@ -1061,10 +1061,28 @@ std::vector<ggml_backend_buffer_t> ModelLoader::get_device_mmap_buffers() const
+     return buffers;
+ }
+ 
++
+ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                                bool enable_mmap,
+                                const std::set<std::string>* target_tensor_names,
+                                bool log_progress) {
++    const bool ok = load_tensors_attempt(on_new_tensor_cb, enable_mmap, target_tensor_names, log_progress);
++    // The whole-model load either fits or fails; a fully-failed attempt is not
++    // retried here (the single-tensor path below is where a retry is cheap).
++    // Bring the encoder back so the caller sees the state it started with.
++    if (ok && LowMemoryHooksGuard::engaged()) {
++        LowMemoryHooksGuard::recover();
++    }
++    // A failed attempt keeps the hooks engaged: the caller retries (see
++    // ModelLoader::load_tensor) or the draw fails with the encoder still
++    // released, which the next request simply loads again.
++    return ok;
++}
++
++bool ModelLoader::load_tensors_attempt(on_new_tensor_cb_t on_new_tensor_cb,
++                                       bool enable_mmap,
++                                       const std::set<std::string>* target_tensor_names,
++                                       bool log_progress) {
+     if (!validate_sources(target_tensor_names)) {
+         return false;
+     }
+@@ -1075,8 +1093,11 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+     std::atomic<int64_t> copy_to_backend_time_ms(0);
+     std::atomic<int64_t> convert_time_ms(0);
+     std::atomic<uint64_t> bytes_processed(0);
++    std::atomic<bool> out_of_memory(false);
+ 
+     int num_threads_to_use = n_threads_;
++    const char* parallel_load_env = getenv("SD_HEXAGON_PARALLEL_LOAD");
++    const bool parallel_load_enabled = parallel_load_env != nullptr && atoi(parallel_load_env) != 0;
+ 
+     int64_t start_time = ggml_time_ms();
+ 
+@@ -1143,6 +1164,45 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+         }
+         last_n_threads = n_threads;
+ 
++        std::vector<ggml_tensor*> destinations(tensors_to_process.size(), nullptr);
++        bool parallel_htp_batch = parallel_load_enabled;
++        std::vector<std::pair<uintptr_t, uintptr_t>> write_ranges;
++        std::set<const void*> extras;
++        for (size_t index = 0; index < tensors_to_process.size(); ++index) {
++            if (!on_new_tensor_cb(*tensors_to_process[index], &destinations[index])) {
++                return false;
++            }
++            ggml_tensor* tensor = destinations[index];
++            if (tensor == nullptr) {
++                continue;
++            }
++            if (tensor->buffer == nullptr || tensor->data == nullptr || tensor->view_src != nullptr ||
++                !ggml_is_contiguous(tensor) || ggml_backend_buffer_is_host(tensor->buffer)) {
++                parallel_htp_batch = false;
++                continue;
++            }
++            auto buft = ggml_backend_buffer_get_type(tensor->buffer);
++            auto device = ggml_backend_buft_get_device(buft);
++            auto registry = device != nullptr ? ggml_backend_dev_backend_reg(device) : nullptr;
++            if (registry == nullptr || strcmp(ggml_backend_reg_name(registry), "HTP") != 0 ||
++                buft != ggml_backend_dev_buffer_type(device) || tensor->extra == nullptr ||
++                !extras.insert(tensor->extra).second) {
++                parallel_htp_batch = false;
++            }
++            const uintptr_t begin = reinterpret_cast<uintptr_t>(tensor->data);
++            const size_t bytes = ggml_backend_buffer_get_alloc_size(tensor->buffer, tensor);
++            if (bytes > UINTPTR_MAX - begin) {
++                parallel_htp_batch = false;
++            } else {
++                write_ranges.emplace_back(begin, begin + bytes);
++            }
++        }
++        std::sort(write_ranges.begin(), write_ranges.end());
++        for (size_t index = 1; index < write_ranges.size(); ++index) {
++            if (write_ranges[index - 1].second > write_ranges[index].first) {
++                parallel_htp_batch = false;
++            }
++        }
+         std::atomic<size_t> tensor_idx(0);
+         std::atomic<bool> failed(false);
+         std::vector<std::thread> workers;
+@@ -1180,16 +1240,10 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                     }
+ 
+                     const TensorStorage& tensor_storage = *tensors_to_process[idx];
+-                    ggml_tensor* dst_tensor             = nullptr;
++                    ggml_tensor* dst_tensor             = destinations[idx];
+ 
+                     t0 = ggml_time_ms();
+ 
+-                    if (!on_new_tensor_cb(tensor_storage, &dst_tensor)) {
+-                        LOG_WARN("process tensor failed: '%s'", tensor_storage.name.c_str());
+-                        failed = true;
+-                        break;
+-                    }
+-
+                     if (dst_tensor == nullptr) {
+                         t1 = ggml_time_ms();
+                         read_time_ms.fetch_add(t1 - t0);
+@@ -1270,13 +1324,24 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                         return true;
+                     };
+ 
++                    const bool direct_mapped_source = parallel_load_enabled && mmapped != nullptr &&
++                        dst_tensor->buffer != nullptr && !ggml_backend_buffer_is_host(dst_tensor->buffer) &&
++                        tensor_storage.type == dst_tensor->type && !tensor_storage.is_f64 && !tensor_storage.is_i64 &&
++                        !tensor_storage.is_f8_e4m3 && !tensor_storage.is_f8_e5m2 &&
++                        nbytes_to_read == tensor_storage.nbytes() && nbytes_to_read == ggml_nbytes(dst_tensor) &&
++                        tensor_storage.offset <= mmapped->size() &&
++                        nbytes_to_read <= mmapped->size() - tensor_storage.offset;
+                     char* read_buf    = nullptr;
+                     char* target_buf  = nullptr;
+                     char* convert_buf = nullptr;
++                    // Only a staging copy can run out of memory here; a host
++                    // destination is filled straight from the file.
++                    bool stages_copy = false;
+                     if (dst_tensor->buffer == nullptr || ggml_backend_buffer_is_host(dst_tensor->buffer)) {
+                         if (tensor_storage.type == dst_tensor->type) {
+                             GGML_ASSERT(ggml_nbytes(dst_tensor) == tensor_storage.nbytes());
+                             if (tensor_storage.is_f64 || tensor_storage.is_i64) {
++                                stages_copy = true;
+                                 read_buffer.resize(tensor_storage.nbytes_to_read());
+                                 read_buf = (char*)read_buffer.data();
+                             } else {
+@@ -1284,13 +1349,18 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                             }
+                             target_buf = (char*)dst_tensor->data;
+                         } else {
++                            stages_copy = true;
+                             read_buffer.resize(std::max(tensor_storage.nbytes(), tensor_storage.nbytes_to_read()));
+                             read_buf    = (char*)read_buffer.data();
+                             target_buf  = read_buf;
+                             convert_buf = (char*)dst_tensor->data;
+                         }
+                     } else {
+-                        read_buffer.resize(std::max(tensor_storage.nbytes(), tensor_storage.nbytes_to_read()));
++                        // A direct-mapped source reads straight out of the mapping.
++                        stages_copy = !direct_mapped_source;
++                        if (stages_copy) {
++                            read_buffer.resize(std::max(tensor_storage.nbytes(), tensor_storage.nbytes_to_read()));
++                        }
+                         read_buf   = (char*)read_buffer.data();
+                         target_buf = read_buf;
+ 
+@@ -1301,7 +1371,24 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                     }
+ 
+                     t0 = ggml_time_ms();
+-                    if (!read_data(read_buf, nbytes_to_read)) {
++                    if (direct_mapped_source) {
++                        read_buf = reinterpret_cast<char*>(const_cast<uint8_t*>(mmapped->data() + tensor_storage.offset));
++                        target_buf = read_buf;
++                    } else if (stages_copy) {
++                        // Running out of memory while staging means the same as
++                        // a residency refusal: the draw does not fit right now.
++                        try {
++                            if (!read_data(read_buf, nbytes_to_read)) {
++                                failed = true;
++                                break;
++                            }
++                        } catch (const std::bad_alloc&) {
++                            LOG_ERROR("read tensor data failed: out of memory staging '%s'", tensor_storage.name.c_str());
++                            out_of_memory = true;
++                            failed        = true;
++                            break;
++                        }
++                    } else if (!read_data(read_buf, nbytes_to_read)) {
+                         failed = true;
+                         break;
+                     }
+@@ -1344,7 +1431,10 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                     if (dst_tensor->buffer != nullptr && !ggml_backend_buffer_is_host(dst_tensor->buffer)) {
+                         t0 = ggml_time_ms();
+ 
+-                        std::lock_guard<std::mutex> lock(backend_tensor_set_mutex);
++                        std::unique_lock<std::mutex> lock(backend_tensor_set_mutex, std::defer_lock);
++                        if (!parallel_htp_batch) {
++                            lock.lock();
++                        }
+                         ggml_backend_tensor_set(dst_tensor, convert_buf, 0, ggml_nbytes(dst_tensor));
+ 
+                         t1 = ggml_time_ms();
+@@ -1359,7 +1449,7 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+             });
+         }
+ 
+-        while (true) {
++        while (log_progress) {
+             size_t current_idx = tensor_idx.load();
+             if (current_idx >= tensors_to_process.size() || failed) {
+                 break;
+@@ -1372,7 +1462,7 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                                       bytes_processed.load(),
+                                       elapsed_seconds);
+             }
+-            std::this_thread::sleep_for(std::chrono::milliseconds(total_tensors_to_process <= 4 ? 10 : 200));
++            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+         }
+ 
+         for (auto& w : workers) {
+@@ -1395,6 +1485,11 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+         }
+     }
+ 
++    if (out_of_memory) {
++        LOG_WARN("loading stopped: not enough memory for a staging buffer");
++        return false;
++    }
++
+     int64_t end_time = ggml_time_ms();
+     if (log_progress) {
+         LOG_INFO("loading tensors completed, taking %.2fs (read: %.2fs, memcpy: %.2fs, convert: %.2fs, copy_to_backend: %.2fs)",
+@@ -1448,17 +1543,34 @@ bool ModelLoader::load_tensor(const TensorStorage& tensor_storage, ggml_tensor*
+         return true;
+     };
+ 
+-    if (!load_tensors(on_new_tensor_cb, false, &target_tensor_names, false)) {
+-        LOG_ERROR("load tensor failed: '%s'", tensor_storage.name.c_str());
+-        return false;
+-    }
+-
+-    if (!loaded) {
+-        LOG_ERROR("load tensor failed: tensor '%s' not found", tensor_storage.name.c_str());
+-        return false;
+-    }
++    auto attempt = [&]() -> bool {
++        loaded = false;
++        if (!load_tensors(on_new_tensor_cb, false, &target_tensor_names, false)) {
++            LOG_ERROR("load tensor failed: '%s'", tensor_storage.name.c_str());
++            return false;
++        }
++        if (!loaded) {
++            LOG_ERROR("load tensor failed: tensor '%s' not found", tensor_storage.name.c_str());
++            return false;
++        }
++        return true;
++    };
+ 
+-    return true;
++    // The residency manager reports a load that does not fit before giving up;
++    // release what the hooks can spare and try once more.
++    bool ok = attempt();
++    // The residency manager calls edge() itself when it cannot make room, so a
++    // failed attempt has already tried that path; retry only when it actually
++    // fired, otherwise the same failure just costs a second scan.
++    if (!ok && LowMemoryHooksGuard::engaged()) {
++        LOG_WARN("loading '%s' did not fit: releasing what the residency hooks can spare, then retrying",
++                 tensor_storage.name.c_str());
++        ok = attempt();
++    }
++    if (LowMemoryHooksGuard::engaged()) {
++        LowMemoryHooksGuard::recover();
++    }
++    return ok;
+ }
+ 
+ bool ModelLoader::load_float_tensor(const std::string& name,
+diff --git a/src/model_loader.h b/src/model_loader.h
+index aae359099e5dcea55a6eba17570c7afe6b0c559f..ce5406daf50e8900108730c3c58918dcb4655c13 100644
+--- a/src/model_loader.h
++++ b/src/model_loader.h
+@@ -88,6 +88,12 @@ protected:
+     std::map<std::string, std::string> metadata_;
+     int n_threads_;
+ 
++    // One load pass; load_tensors() adds the low-memory handling around it.
++    bool load_tensors_attempt(on_new_tensor_cb_t on_new_tensor_cb,
++                              bool use_mmap,
++                              const std::set<std::string>* target_tensor_names,
++                              bool log_progress);
++
+     size_t add_file_path(const std::string& file_path);
+     void add_tensor_storage(const TensorStorage& tensor_storage);
+ 
+diff --git a/src/model_manager.cpp b/src/model_manager.cpp
+index 243811d9efa3630ff2ff9a14f19290e4fac1b8df..5ac2e206caaa87cac2ad0093eb1d77947e012462 100644
+--- a/src/model_manager.cpp
++++ b/src/model_manager.cpp
+@@ -395,6 +395,40 @@ bool ModelManager::unregister_tensor_states(const std::unordered_set<TensorState
+     return true;
+ }
+ 
++size_t ModelManager::release_component_params(ModelComponent component) {
++    std::unordered_set<TensorState*> states;
++    size_t released_bytes = 0;
++    size_t pinned         = 0;
++    for (const auto& state : tensor_states_) {
++        if (state == nullptr || state->component != component) {
++            continue;
++        }
++        if (state->pin_count > 0) {
++            ++pinned;
++        } else {
++            released_bytes += state->tensor != nullptr ? ggml_nbytes(state->tensor) : 0;
++        }
++        states.insert(state.get());
++    }
++    if (states.empty()) {
++        return 0;
++    }
++    if (pinned > 0 || !unregister_tensor_states(states, nullptr)) {
++        // Not while the runner is using them; whatever needed the memory fails
++        // instead of sharing a buffer with a running graph.
++        LOG_WARN("model manager cannot release %zu %s tensors now, %zu are in use",
++                 states.size() - pinned,
++                 model_component_name(component),
++                 pinned);
++        return 0;
++    }
++    LOG_INFO("model manager released %zu %s tensors, %.2f MB",
++             states.size(),
++             model_component_name(component),
++             released_bytes / (1024.0 * 1024.0));
++    return released_bytes;
++}
++
+ bool ModelManager::load_all_params_eagerly() {
+     std::vector<TensorState*> all_states;
+     all_states.reserve(tensor_states_.size());
+@@ -1209,6 +1243,10 @@ void ModelManager::release_compute_staging_blocks(bool force,
+         }
+ 
+         if (can_release) {
++            LOG_INFO("[evict] staging block released: %zu tensors %.2f MB (force=%d)",
++                     block->staged_tensors.size(),
++                     block->buffer != nullptr ? ggml_backend_buffer_get_size(block->buffer) / (1024.0 * 1024.0) : 0.0,
++                     (int) force);
+             if (block->buffer != nullptr) {
+                 auto& stats = released[block->compute_backend];
+                 stats.bytes += ggml_backend_buffer_get_size(block->buffer);
+@@ -1480,6 +1518,26 @@ size_t ModelManager::compute_backend_alloc_size(const std::vector<TensorState*>&
+     return total_size;
+ }
+ 
++void ModelManager::compute_backend_device_memory(ggml_backend_t compute_backend,
++                                                 size_t& free_bytes,
++                                                 size_t& total_bytes) const {
++    free_bytes  = 0;
++    total_bytes = 0;
++    if (compute_backend == nullptr) {
++        return;
++    }
++    if (ggml_backend_dev_t device = ggml_backend_get_device(compute_backend)) {
++        ggml_backend_dev_memory(device, &free_bytes, &total_bytes);
++    }
++}
++
++ModelManager::DeviceMemoryStats ModelManager::device_memory_stats(ggml_backend_t backend) const {
++    DeviceMemoryStats stats;
++    compute_backend_device_memory(backend, stats.reported_free, stats.reported_total);
++    stats.tracked_resident = compute_backend_resident_bytes(backend);
++    return stats;
++}
++
+ size_t ModelManager::compute_backend_resident_bytes(ggml_backend_t compute_backend) const {
+     if (compute_backend == nullptr) {
+         return 0;
+@@ -1767,7 +1825,31 @@ ModelManager::CapacityCheck ModelManager::check_capacity(
+     auto add             = [](size_t a, size_t b) { return b > SIZE_MAX - a ? SIZE_MAX : a + b; };
+     const size_t missing = compute_backend_alloc_size(states, true);
+     // Backend scratch buffers and pipelines are not included in graph measurements.
+-    constexpr size_t safety_margin = 512ULL * 1024ULL * 1024ULL;
++    // Overridable because the right value is device specific: a margin that is a
++    // little too large evicts a whole segment (hundreds of MB of re-upload per
++    // step), and one that is too small fails an allocation. Measured on v81 with
++    // the Q4 DiT: 12 x 294 MB + 45 MB runtime fits the 4 GiB DSP only if the
++    // margin stays small.
++    // The generic default stays conservative. On a 4 GiB DSP this much headroom
++    // is larger than a whole DiT segment, so an embedder that wants the weights
++    // to stay resident has to say so: the Android Hexagon path sets
++    // SD_CAPACITY_MARGIN_MB=64, which measured 520 ms/step instead of 2000 ms
++    // because all 12 Q4 segments then fit. Keeping the default high here means
++    // a device whose scratch use we have not measured keeps the safe value.
++    static const size_t safety_margin = [] {
++        const char* env = getenv("SD_CAPACITY_MARGIN_MB");
++        if (env == nullptr || env[0] == '\0') {
++            return static_cast<size_t>(512) * 1024 * 1024;
++        }
++        char* end      = nullptr;
++        const long mb  = strtol(env, &end, 10);
++        // Reject junk and anything that could overflow when scaled.
++        if (end == env || mb <= 0 || mb > 65536) {
++            LOG_WARN("ignoring invalid SD_CAPACITY_MARGIN_MB='%s'", env);
++            return static_cast<size_t>(512) * 1024 * 1024;
++        }
++        return static_cast<size_t>(mb) * 1024 * 1024;
++    }();
+     result.required_device_bytes   = add(add(request.pending_allocation_bytes, missing), safety_margin);
+     result.required_budget_bytes   = add(request.runtime_peak_bytes(), missing);
+     auto available_device_bytes    = [&](ggml_backend_t backend) {
+@@ -1857,6 +1939,27 @@ bool ModelManager::ensure_compute_backend_capacity(
+     const std::vector<ggml_tensor*>& required_params,
+     const std::vector<std::vector<ggml_tensor*>>& preferred_eviction_order,
+     const std::vector<ggml_tensor*>& protected_params) {
++    if (getenv("SD_TRACE_CAPACITY") != nullptr) {
++        // Report the numbers check_capacity() itself will use, rather than a
++        // re-derivation: the earlier version hardcoded the old 512 MB margin and
++        // summed buffers that may not exist yet.
++        std::vector<TensorState*> traced;
++        if (resolve_required_tensor_states(required_params, traced, request.compute_backend)) {
++            const CapacityCheck traced_capacity = check_capacity(request, traced, false);
++            LOG_INFO("[cap] params=%zu pending=%.1fMB resident=%.1fMB need=%.1fMB device_avail=%.1fMB need=%.1fMB budget_avail=%.1fMB",
++                     required_params.size(),
++                     request.pending_allocation_bytes / 1048576.0,
++                     compute_backend_resident_bytes(request.compute_backend) / 1048576.0,
++                     traced_capacity.required_device_bytes / 1048576.0,
++                     traced_capacity.available_device_bytes == SIZE_MAX
++                         ? -1.0
++                         : traced_capacity.available_device_bytes / 1048576.0,
++                     traced_capacity.required_budget_bytes / 1048576.0,
++                     traced_capacity.available_budget_bytes == SIZE_MAX
++                         ? -1.0
++                         : traced_capacity.available_budget_bytes / 1048576.0);
++        }
++    }
+     std::vector<TensorState*> required_states;
+     if (!resolve_required_tensor_states(required_params, required_states, request.compute_backend)) {
+         return false;
+@@ -2016,5 +2119,9 @@ bool ModelManager::ensure_compute_backend_capacity(
+              capacity.required_budget_bytes / (1024.0 * 1024.0),
+              available_device.c_str(),
+              available_budget.c_str());
++    // Reported before the requester gives up, so it can release memory this
++    // manager does not own (the text encoder while the diffusion model loads)
++    // and retry. LowMemoryHooksGuard lives in core/util.cpp.
++    LowMemoryHooksGuard::edge();
+     return false;
+ }
+diff --git a/src/model_manager.h b/src/model_manager.h
+index fdb110825d98f4aeebe071d15daf5bf94e24c502..af4d9540d8f87b20ff581ed208117131b2a198d3 100644
+--- a/src/model_manager.h
++++ b/src/model_manager.h
+@@ -3,6 +3,7 @@
+ 
+ #include <cstdint>
+ #include <list>
++#include <mutex>
+ #include <map>
+ #include <memory>
+ #include <set>
+@@ -147,6 +148,13 @@ private:
+     size_t compute_backend_alloc_size(const std::vector<TensorState*>& states,
+                                       bool missing_only) const;
+     size_t compute_backend_resident_bytes(ggml_backend_t compute_backend) const;
++    // Device-reported free/total for the backend's device. These are the only
++    // view of DSP memory available without root: the DSP's allocations never
++    // appear in the app's VmHWM, and /sys/kernel/dmabuf needs root.
++    void compute_backend_device_memory(ggml_backend_t compute_backend,
++                                       size_t& free_bytes,
++                                       size_t& total_bytes) const;
++    DeviceMemoryStats device_memory_stats(ggml_backend_t backend) const override;
+     struct CapacityCheck {
+         size_t required_device_bytes  = 0;
+         size_t required_budget_bytes  = 0;
+@@ -230,6 +238,12 @@ public:
+     bool unregister_param_tensors(ModelComponent component,
+                                   size_t* registered_tensor_size = nullptr);
+ 
++    // Drops every buffer and every weight of [component] so another component
++    // can use the memory; a runner that keeps its shapes can register and load
++    // them again later. Refused while any of them is in use, and returns the
++    // bytes released.
++    size_t release_component_params(ModelComponent component);
++
+     template <typename Runner>
+     bool register_runner_params(ModelComponent component,
+                                 Runner& runner,

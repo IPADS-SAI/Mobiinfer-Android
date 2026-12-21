@@ -1,8 +1,8 @@
-// JNI bridge for text-to-image generation via the sdcpp-hexagon fork of
-// stable-diffusion.cpp (MOSS-Image on Qualcomm Hexagon / HTP).
+// JNI bridge for text-to-image generation via upstream stable-diffusion.cpp
+// plus patches/sdcpp (MOSS-Image on Qualcomm Hexagon / HTP).
 //
 // This lives in its own shared library (libimagegen.so) and is deliberately
-// independent of the llama.cpp-omni chain: sdcpp-hexagon vendors its own
+// independent of the llama.cpp-omni chain: stable-diffusion.cpp uses its own
 // (patched) ggml with the ggml-hexagon backend which would collide with the
 // llama ggml at link time. Kotlin loads "imagegen" separately from "mobiinfer".
 //
@@ -247,6 +247,61 @@ Java_com_mobiinfer_demo_ImageEngine_nativeInit(
     }
 
     LOG_I("imagegen model version: %s", imagegen_model_version(g_ctx));
+    return JNI_TRUE;
+}
+
+// Extended initializer supporting optional connectors (LLaDA-Image) while
+// leaving nativeInit() unchanged for existing MOSS callers.
+JNIEXPORT jboolean JNICALL
+Java_com_mobiinfer_demo_ImageEngine_nativeInitEx(
+        JNIEnv * env, jobject thiz,
+        jstring diffusionModelPath, jstring llmPath, jstring vaePath,
+        jstring tokenizerPath, jstring connectorsPath,
+        jint nThreads, jstring backend, jstring hexagonArch) {
+    const std::string conn = jstringToStdString(env, connectorsPath);
+    if (conn.empty()) {
+        return Java_com_mobiinfer_demo_ImageEngine_nativeInit(
+                env, thiz, diffusionModelPath, llmPath, vaePath,
+                tokenizerPath, nThreads, backend, hexagonArch);
+    }
+    if (g_ctx != nullptr) {
+        imagegen_free(g_ctx);
+        g_ctx = nullptr;
+    }
+
+    const std::string model = jstringToStdString(env, diffusionModelPath);
+    const std::string llm   = jstringToStdString(env, llmPath);
+    const std::string vae   = jstringToStdString(env, vaePath);
+    const std::string tok   = jstringToStdString(env, tokenizerPath);
+    const std::string be    = jstringToStdString(env, backend);
+    const std::string arch  = jstringToStdString(env, hexagonArch);
+    if (model.empty()) {
+        g_last_error = "diffusion model path is empty";
+        return JNI_FALSE;
+    }
+
+    imagegen_params params{};
+    params.diffusion_model_path    = model.c_str();
+    params.llm_path                = llm.empty() ? nullptr : llm.c_str();
+    params.vae_path                = vae.empty() ? nullptr : vae.c_str();
+    params.tokenizer               = tok.empty() ? nullptr : tok.c_str();
+    params.n_threads               = nThreads;
+    params.backend                 = be.empty() ? nullptr : be.c_str();
+    params.hexagon_arch            = arch.empty() ? nullptr : arch.c_str();
+    params.enable_mmap             = true;
+    params.release_te_after_encode = true;
+    params.on_load_step            = step_trampoline;
+    params.on_load_step_user_data  = nullptr;
+
+    imagegen_moe_params moe{};
+    moe.embeddings_connectors_path = conn.c_str();
+    moe.moe_mode                   = 0;  // off until runtime provider is explicitly wired
+
+    g_ctx = imagegen_init_with_moe(&params, &moe);
+    if (g_ctx == nullptr) {
+        g_last_error = "imagegen_init_with_moe failed";
+        return JNI_FALSE;
+    }
     return JNI_TRUE;
 }
 

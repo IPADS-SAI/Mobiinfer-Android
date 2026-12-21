@@ -83,7 +83,7 @@ class ImageEngine private constructor(
 
         /**
          * Resolves the Hexagon DSP arch parameter to pass to the vendored
-         * sdcpp-hexagon backend (scoped to imagegen, without mutating
+         * stable-diffusion.cpp backend (scoped to imagegen, without mutating
          * process-global `GGML_HEXAGON_ARCH`), or `null` to let the backend
          * query `htpdrv_get_arch()` directly from the DSP at runtime.
          */
@@ -301,7 +301,7 @@ class ImageEngine private constructor(
                 // .so does NOT start the backend; the HTP stack is only brought
                 // up at new_sd_ctx() time, so setting env right after load is
                 // still in time. HOSTBUF=1 is required for mixed-backend
-                // scheduling (see sdcpp-hexagon devdocs 04-delivery §3).
+                // scheduling (see stable-diffusion.cpp Hexagon backend docs).
                 Log.i(TAG, "Loading native library for image generation...")
                 System.loadLibrary("imagegen")
                 nativeSetenv("GGML_HEXAGON_HOSTBUF", "1")
@@ -425,7 +425,7 @@ class ImageEngine private constructor(
         return if (found.isNotEmpty()) found else DEFAULT_SHIPPED_IMAGE_SKELS
     }
 
-    // Resolves which DSP skel imagegen's vendored sdcpp-hexagon backend should
+    // Resolves which DSP skel imagegen's stable-diffusion.cpp backend should
     // load, or null to let it auto-detect via htpdrv_get_arch().
     private fun hexagonArchForDevice(): Pair<String?, String> {
         val soc = LlamaEngine.deviceSocModel

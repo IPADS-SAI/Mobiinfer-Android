@@ -59,6 +59,8 @@ internal class ImageStackLifecycleCoordinator(
         private set
     var loadedImageModelId: String? = null
         private set
+    var loadedImageSessionKey: String? = null
+        private set
     var lastImageStartAt: Long = 0L
         private set
     @Volatile
@@ -166,10 +168,11 @@ internal class ImageStackLifecycleCoordinator(
         }
         imageEngine = engine
         val inError = engine.state.value is ImageState.Error
+        val requestedSessionKey = "${imageModel.id}|mode=off|backend=diffusion=HTP0,te=HTP0,vae=HTP0"
         val reusable = isEngineContextReusable(
             isLoadedFlag = isImageModelLoaded,
-            loadedModelId = loadedImageModelId,
-            requestedModelId = imageModel.id,
+            loadedModelId = loadedImageSessionKey ?: loadedImageModelId,
+            requestedModelId = requestedSessionKey,
             engineIsLoaded = engine.isLoaded,
             isInErrorState = inError,
         )
@@ -184,6 +187,7 @@ internal class ImageStackLifecycleCoordinator(
         }
         isImageModelLoaded = false
         loadedImageModelId = null
+        loadedImageSessionKey = null
 
         if (shouldUnloadChatModelFor(imageModel)) {
             unloadChatModelForImage()
@@ -222,6 +226,7 @@ internal class ImageStackLifecycleCoordinator(
         if (ok) {
             isImageModelLoaded = true
             loadedImageModelId = imageModel.id
+            loadedImageSessionKey = requestedSessionKey
         } else {
             Log.e(TAG, "Image model load failed: ${engine.lastError}")
             lastImagePreparationError = engine.lastError ?: activity.getString(R.string.image_load_failed)

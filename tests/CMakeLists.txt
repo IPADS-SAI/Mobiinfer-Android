@@ -886,3 +886,13 @@ target_include_directories(test-hexagon-config PRIVATE
     ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp)
 llama_test(test-hexagon-config)
 set_tests_properties(test-hexagon-config PROPERTIES TIMEOUT 30)
+
+# Standalone SDCPP MoE bridge runtime tests (links mobi_moe_runtime + ggml only, no llama).
+add_executable(test-mobi-moe-bridge test-mobi-moe-bridge.cpp)
+target_compile_features(test-mobi-moe-bridge PRIVATE cxx_std_17)
+target_include_directories(test-mobi-moe-bridge PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/moe
+    ${PROJECT_SOURCE_DIR}/vendor)
+target_link_libraries(test-mobi-moe-bridge PRIVATE mobi_moe_runtime ggml)
+llama_test(test-mobi-moe-bridge)
+set_tests_properties(test-mobi-moe-bridge PROPERTIES TIMEOUT 30)
