@@ -1495,7 +1495,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     const std::string expert_arch = probe_experts_bundle(experts, probe, min_quant_group_layers);
     const bool is_minicpm5 = (model_filename == "minicpm5-les-hexagon.gguf") ||
                              (expert_arch == "minicpm5_moe");
-    const int requested_ctx = cfg_ctx_size > 0 ? cfg_ctx_size : (context_size > 0 ? context_size : 4096);
+    const int requested_ctx = cfg_ctx_size > 0 ? cfg_ctx_size : (context_size > 0 ? context_size : kDefaultContextSize);
     probe.context_size = moe_clamp_context_size(
             requested_ctx, qwen4, qwen35, low_vmem, phys_bytes, is_minicpm5);
     if (probe.context_size != requested_ctx) {
@@ -3783,14 +3783,20 @@ MoePressureOutcome MoeRuntime::pressureStep(int32_t low_mb, int32_t high_mb,
 }
 
 MoeWindowStats MoeRuntime::moeWindowStats() const {
-    if (!impl->server) {
-        return mobiinfer::populate_moe_window_stats(nullptr, {});
+    MoeWindowStats stats{};
+    if (impl->server) {
+        if (llama_context * ctx = impl->server->get_llama_context()) {
+            stats = mobiinfer::populate_moe_window_stats(ctx, llama_context_get_pressure_stats(ctx));
+        } else {
+            stats = mobiinfer::populate_moe_window_stats(nullptr, {});
+        }
+    } else {
+        stats = mobiinfer::populate_moe_window_stats(nullptr, {});
     }
-    llama_context * ctx = impl->server->get_llama_context();
-    if (!ctx) {
-        return mobiinfer::populate_moe_window_stats(nullptr, {});
+    if (stats.context_size <= 0 && impl->params.n_ctx > 0) {
+        stats.context_size = impl->params.n_ctx;
     }
-    return mobiinfer::populate_moe_window_stats(ctx, llama_context_get_pressure_stats(ctx));
+    return stats;
 }
 
 std::string MoeRuntime::moeWindowStatsJson() const {

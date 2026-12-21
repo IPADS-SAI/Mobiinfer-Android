@@ -73,11 +73,15 @@ object ModelPrefsStore {
     private const val MEMORY_RESERVE_MB = 3072
 
     const val MIN_CONTEXT_SIZE = 1024
-    const val DEFAULT_CONTEXT_SIZE = 4096
+    const val DEFAULT_CONTEXT_SIZE = 16_384
     const val MAX_CONTEXT_SIZE = 16384
     const val MAX_LONG_CONTEXT_SIZE = 32768
     const val MAX_ULTRA_LONG_CONTEXT_SIZE = 131072
     const val MAX_STREAMING_CONTEXT_SIZE = 1048576
+    const val MAX_LOW_VMEM_HYBRID_CONTEXT_SIZE = 32768
+    const val MAX_LOW_VMEM_ATTN_CONTEXT_SIZE = 16384
+    const val MAX_LOW_VMEM_ATTN_LOW_RAM_CONTEXT_SIZE = 8192
+    const val MAX_LOW_VMEM_DENSE_CONTEXT_SIZE = 2048
     const val CONTEXT_SIZE_STEP = 1024
 
     const val DEFAULT_SAMPLING_TEMPERATURE = SamplingTemperature.DEFAULT
@@ -306,26 +310,61 @@ object ModelPrefsStore {
     fun modelMaxContextSize(model: ModelInfo): Int =
         if (supportsStreamingMillionContext(model)) MAX_STREAMING_CONTEXT_SIZE else model.maxContextSize
 
-    /** Effective maximum context size for [model] on a device with [totalRamMb] decimal MB RAM. */
-    fun effectiveMaxContextSizeFor(model: ModelInfo, totalRamMb: Long): Int {
+    /**
+     * Effective maximum context size for [model] on a device with [totalRamMb] decimal MB RAM.
+     *
+     * When [lowVmem] is true (Hexagon v73/v75 32-bit HAP_mmap window, where KV cache is
+     * contiguous F16 without paging or Q8_0 quantization), clamps to the same safe ceilings
+     * enforced natively in `moe_clamp_context_size()` and `init_context()`:
+     * - Hybrid GDN MoE (Qwen4 / Qwen3.5): 32K
+     * - All-attention / other MoE (e.g. MiniCPM5, Qwen3-30B): 16K (>= 12 GB) / 8K (< 12 GB)
+     * - Dense models on Hexagon NPU: 2K (`TIGHT_VMEM_CONTEXT_SIZE`)
+     */
+    @JvmOverloads
+    fun effectiveMaxContextSizeFor(
+        model: ModelInfo,
+        totalRamMb: Long,
+        lowVmem: Boolean = false,
+    ): Int {
         val modelMax = modelMaxContextSize(model)
-        if (modelMax <= MAX_LONG_CONTEXT_SIZE) return modelMax
-        return PrefillProgress.effectiveMaxContextSize(modelMax, totalRamMb)
+        val ramBounded = if (modelMax <= MAX_LONG_CONTEXT_SIZE) {
+            modelMax
+        } else {
+            PrefillProgress.effectiveMaxContextSize(modelMax, totalRamMb)
+        }
+        if (!lowVmem) return ramBounded
+        val lowVmemCap = when {
+            model.expertsDirectory == null -> MAX_LOW_VMEM_DENSE_CONTEXT_SIZE
+            model.id.startsWith("qwen4-") || model.id.startsWith("qwen35-") -> MAX_LOW_VMEM_HYBRID_CONTEXT_SIZE
+            totalRamMb in 1L until 11_000L -> MAX_LOW_VMEM_ATTN_LOW_RAM_CONTEXT_SIZE
+            else -> MAX_LOW_VMEM_ATTN_CONTEXT_SIZE
+        }
+        return minOf(ramBounded, lowVmemCap)
     }
 
-    fun getMaxContextSize(context: Context, activeBackend: RuntimeBackend): Int {
+    @JvmOverloads
+    fun getMaxContextSize(
+        context: Context,
+        activeBackend: RuntimeBackend,
+        lowVmem: Boolean = false,
+    ): Int {
         val model = getSelectedModel(context, activeBackend)
         val modelMax = modelMaxContextSize(model)
-        if (modelMax <= MAX_LONG_CONTEXT_SIZE) return modelMax
+        if (!lowVmem && modelMax <= MAX_LONG_CONTEXT_SIZE) return modelMax
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         val info = ActivityManager.MemoryInfo()
         am.getMemoryInfo(info)
         val totalRamMb = info.totalMem / 1_000_000L
-        return PrefillProgress.effectiveMaxContextSize(modelMax, totalRamMb)
+        return effectiveMaxContextSizeFor(model, totalRamMb, lowVmem)
     }
 
-    fun getContextSize(context: Context, activeBackend: RuntimeBackend): Int =
-        getContextSize(prefs(context), getMaxContextSize(context, activeBackend))
+    @JvmOverloads
+    fun getContextSize(
+        context: Context,
+        activeBackend: RuntimeBackend,
+        lowVmem: Boolean = false,
+    ): Int =
+        getContextSize(prefs(context), getMaxContextSize(context, activeBackend, lowVmem))
 
     internal fun getContextSize(preferences: SharedPreferences, maxContextSize: Int): Int =
         PrefillProgress.alignContextSize(
@@ -335,8 +374,14 @@ object ModelPrefsStore {
             step = CONTEXT_SIZE_STEP
         )
 
-    fun setContextSize(context: Context, activeBackend: RuntimeBackend, value: Int) =
-        setContextSize(prefs(context), getMaxContextSize(context, activeBackend), value)
+    @JvmOverloads
+    fun setContextSize(
+        context: Context,
+        activeBackend: RuntimeBackend,
+        value: Int,
+        lowVmem: Boolean = false,
+    ) =
+        setContextSize(prefs(context), getMaxContextSize(context, activeBackend, lowVmem), value)
 
     internal fun setContextSize(preferences: SharedPreferences, maxContextSize: Int, value: Int) {
         require(value in MIN_CONTEXT_SIZE..maxContextSize && value % CONTEXT_SIZE_STEP == 0)

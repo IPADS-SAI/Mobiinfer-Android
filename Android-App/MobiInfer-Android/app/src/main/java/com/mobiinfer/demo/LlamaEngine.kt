@@ -87,6 +87,9 @@ class LlamaEngine private constructor(
         private var activeBackendDescription: String = ""
 
         @Volatile
+        private var activeLowVmem: Boolean = false
+
+        @Volatile
         private var loadedBackend: RuntimeBackend? = null
 
         @Volatile
@@ -105,6 +108,9 @@ class LlamaEngine private constructor(
 
         fun getActiveBackendDescription(): String = activeBackendDescription
 
+        /** True on Hexagon v73/v75 devices constrained by the 32-bit HAP_mmap window. */
+        fun isLowVmemDevice(): Boolean = activeLowVmem
+
         /** Actual backend executing the currently loaded model (may differ from probed after CPU fallback). */
         fun getLoadedBackend(): RuntimeBackend? = loadedBackend
 
@@ -121,10 +127,15 @@ class LlamaEngine private constructor(
             backendInitError?.let { throw IllegalStateException("Backend initialization failed: ${it.message}", it) }
         }
 
-        internal fun setActiveBackendForTests(backend: RuntimeBackend, description: String = "") {
+        internal fun setActiveBackendForTests(
+            backend: RuntimeBackend,
+            description: String = "",
+            lowVmem: Boolean = false,
+        ) {
             backendInitError = null
             _activeBackend.value = backend
             activeBackendDescription = description
+            activeLowVmem = lowVmem && backend.isHexagonNpu
             _backendProbed.value = true
         }
 
@@ -250,9 +261,12 @@ class LlamaEngine private constructor(
         fun getEffectiveMemoryBudgetMb(context: Context): Int = ModelPrefsStore.getEffectiveMemoryBudgetMb(context)
         fun setMemoryBudgetMb(context: Context, value: Int) = ModelPrefsStore.setMemoryBudgetMb(context, value)
 
-        fun getMaxContextSize(context: Context): Int = ModelPrefsStore.getMaxContextSize(context, getActiveBackend())
-        fun getContextSize(context: Context): Int = ModelPrefsStore.getContextSize(context, getActiveBackend())
-        fun setContextSize(context: Context, value: Int) = ModelPrefsStore.setContextSize(context, getActiveBackend(), value)
+        fun getMaxContextSize(context: Context): Int =
+            ModelPrefsStore.getMaxContextSize(context, getActiveBackend(), isLowVmemDevice())
+        fun getContextSize(context: Context): Int =
+            ModelPrefsStore.getContextSize(context, getActiveBackend(), isLowVmemDevice())
+        fun setContextSize(context: Context, value: Int) =
+            ModelPrefsStore.setContextSize(context, getActiveBackend(), value, isLowVmemDevice())
 
         fun isElasticResizeEnabled(context: Context): Boolean = ModelPrefsStore.isElasticResizeEnabled(context)
         fun setElasticResizeEnabled(context: Context, enabled: Boolean) = ModelPrefsStore.setElasticResizeEnabled(context, enabled)
@@ -1607,6 +1621,8 @@ class LlamaEngine private constructor(
     private var loadedKvPaged = false
     @Volatile
     private var loadedContextSize = 0
+    @Volatile
+    private var loadedRequestedContextSize = 0
 
     private val pressureController: MemoryPressureController by lazy {
         MemoryPressureController(
@@ -1809,6 +1825,7 @@ class LlamaEngine private constructor(
     private external fun init(nativeLibDir: String, allowHtp: Boolean)
     private external fun nativeGetActiveBackend(): String
     private external fun nativeGetBackendDescription(): String
+    private external fun nativeIsLowVmem(): Boolean
     private external fun setDmaPaceModeNative(mode: Int)
     private external fun getDmaPaceModeNative(): Int
     private external fun load(modelPath: String, expertsPath: String?, memoryBudgetMb: Int, contextSize: Int): Int
@@ -2012,15 +2029,27 @@ class LlamaEngine private constructor(
                 val probedBackend = runCatching { RuntimeBackend.fromNativeCode(nativeGetActiveBackend()) }
                     .getOrDefault(RuntimeBackend.CPU)
                 val probedDesc = runCatching { nativeGetBackendDescription() }.getOrDefault("")
+                val probedLowVmem = if (probedBackend.isHexagonNpu) {
+                    try {
+                        nativeIsLowVmem()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
+                        false
+                    }
+                } else {
+                    false
+                }
                 backendInitError = null
                 activeBackendDescription = probedDesc
+                activeLowVmem = probedLowVmem
                 _htpLoadRejected.value = consumeHtpLoadRejection() && !probedBackend.isHexagonNpu
                 _activeBackend.value = probedBackend
                 _backendProbed.value = true
                 applyDefaultModelIfNeeded(context)
-                Log.i(TAG, "Probed runtime backend: $probedBackend ($probedDesc)")
-                RuntimeLogBuffer.log("backend", "Probed $probedBackend ($probedDesc)")
-                DebugLogBridge.dump("backend", "init: backend=$probedBackend desc=$probedDesc")
+                Log.i(TAG, "Probed runtime backend: $probedBackend ($probedDesc, low_vmem=$probedLowVmem)")
+                RuntimeLogBuffer.log("backend", "Probed $probedBackend ($probedDesc, low_vmem=$probedLowVmem)")
+                DebugLogBridge.dump("backend", "init: backend=$probedBackend desc=$probedDesc low_vmem=$probedLowVmem")
                 synchronized(dmaPaceLock) {
                     nativeLoaded = true
                     setDmaPaceModeNative(pendingDmaPaceMode)
@@ -2034,6 +2063,7 @@ class LlamaEngine private constructor(
                 CriticalLog.log("llama", "native init LinkageError: ${e.message}")
                 val wrapped = RuntimeException("无法加载本地推理库，请检查安装包与设备兼容性。", e)
                 backendInitError = wrapped
+                activeLowVmem = false
                 _activeBackend.value = RuntimeBackend.CPU
                 _backendProbed.value = true
                 _state.value = LlamaState.Error(wrapped)
@@ -2042,6 +2072,7 @@ class LlamaEngine private constructor(
                 RuntimeLogBuffer.log("backend", "Native init failed: ${e.javaClass.simpleName}: ${e.message}")
                 CriticalLog.log("llama", "native init failed: ${e.javaClass.simpleName}: ${e.message}")
                 backendInitError = e
+                activeLowVmem = false
                 _activeBackend.value = RuntimeBackend.CPU
                 _backendProbed.value = true
                 _state.value = LlamaState.Error(e)
@@ -2124,8 +2155,9 @@ class LlamaEngine private constructor(
                 )
                 loadedElasticResize = elasticEnabled
                 loadedMemoryBudgetMb = effectiveBudgetMb
+                loadedRequestedContextSize = requestedContextSize
                 loadedContextSize = requestedContextSize
-                loadedKvPaged = requestedContextSize > DEFAULT_CONTEXT_SIZE
+                loadedKvPaged = PrefillProgress.usesPagedKvCache(requestedContextSize, isLowVmemDevice())
                 setImageTokenLimitsNative(modelInfo.imageMinTokens, modelInfo.imageMaxTokens)
                 setElasticResizeEnabledNative(elasticEnabled)
                 setEnableThinkingNative(getEnableThinking(context))
@@ -2180,15 +2212,32 @@ class LlamaEngine private constructor(
                 withNativeTimeout("prepare resources", PREPARE_TIMEOUT_SECONDS) { prepare() }.let {
                     if (it != 0) throw modelLoadFailure("Failed to prepare resources (code: $it)${nativeErrorSuffix()}")
                 }
+                val statsJson = runCatching { nativeMoeStats() }.getOrNull()
+                val authoritativeContextSize = MemoryPressureController.parseContextSizeFromStats(
+                    statsJson = statsJson,
+                    fallback = requestedContextSize,
+                )
+                if (authoritativeContextSize != loadedContextSize) {
+                    Log.i(
+                        TAG,
+                        "Authoritative native context_size=$authoritativeContextSize " +
+                            "(requested=$requestedContextSize)"
+                    )
+                    RuntimeLogBuffer.log(
+                        "model",
+                        "Effective context_size=$authoritativeContextSize (requested=$requestedContextSize)"
+                    )
+                }
+                loadedContextSize = authoritativeContextSize
                 val authoritativeKvPaged = MemoryPressureController.parseKvPagedActiveFromStats(
-                    statsJson = runCatching { nativeMoeStats() }.getOrNull(),
-                    fallback = requestedContextSize > DEFAULT_CONTEXT_SIZE,
+                    statsJson = statsJson,
+                    fallback = PrefillProgress.usesPagedKvCache(authoritativeContextSize, isLowVmemDevice()),
                 )
                 if (authoritativeKvPaged != loadedKvPaged) {
                     Log.i(
                         TAG,
                         "Authoritative native kv_paged_active=$authoritativeKvPaged " +
-                            "(overriding ctx=$requestedContextSize heuristic=$loadedKvPaged)"
+                            "(overriding ctx=$authoritativeContextSize heuristic=$loadedKvPaged)"
                     )
                 }
                 loadedKvPaged = authoritativeKvPaged
@@ -2240,6 +2289,7 @@ class LlamaEngine private constructor(
                 loadedBackend = null
                 loadedBackendDescription = ""
                 loadedContextSize = 0
+                loadedRequestedContextSize = 0
                 loadedMemoryBudgetMb = 0
                 loadedKvPaged = false
                 _mmprojLoaded = false
@@ -2539,11 +2589,41 @@ class LlamaEngine private constructor(
         prefillRate to decodeRate
     }
 
+    /** Detailed truncation reason plus actual token usage and active effective context limit. */
+    suspend fun lastGenerationTruncationInfo(): ContextTruncationInfo =
+        withContext(llamaDispatcher) {
+            lastServerTurnMetrics?.let { m ->
+                return@withContext ContextTruncationInfo(
+                    reason = m.truncationReason,
+                    usedTokens = m.totalContextTokens,
+                    contextLimit = m.contextLimit.takeIf { it > 0 } ?: loadedContextSize,
+                )
+            }
+            if (!wasContextTruncatedNative()) {
+                return@withContext ContextTruncationInfo(TruncationReason.NONE)
+            }
+            val stats = try {
+                readPerformanceStatsNative()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                null
+            }
+            val usedTokens = if (stats != null && stats.size >= 4) {
+                stats[1].toInt().coerceAtLeast(0) + stats[3].toInt().coerceAtLeast(0)
+            } else {
+                0
+            }
+            ContextTruncationInfo(
+                reason = TruncationReason.CONTEXT_LIMIT,
+                usedTokens = usedTokens,
+                contextLimit = loadedContextSize,
+            )
+        }
+
     /** Exact reason the last completed generation stopped early, if any. */
-    suspend fun lastGenerationTruncationReason(): TruncationReason = withContext(llamaDispatcher) {
-        lastServerTurnMetrics?.let { return@withContext it.truncationReason }
-        if (wasContextTruncatedNative()) TruncationReason.CONTEXT_LIMIT else TruncationReason.NONE
-    }
+    suspend fun lastGenerationTruncationReason(): TruncationReason =
+        lastGenerationTruncationInfo().reason
 
     /** True when the last completed request hit the context limit. */
     suspend fun wasLastGenerationTruncated(): Boolean =
@@ -2819,6 +2899,7 @@ class LlamaEngine private constructor(
         loadedMemoryBudgetMb = 0
         loadedKvPaged = false
         loadedContextSize = 0
+        loadedRequestedContextSize = 0
     }
 
     private fun readUriBytes(uriString: String): ByteArray? = try {
@@ -3199,6 +3280,7 @@ class LlamaEngine private constructor(
         get() = loadedContextSize
 
     fun getLoadedContextSize(): Int? = loadedContextSize.takeIf { it > 0 }
+    fun getLoadedRequestedContextSize(): Int? = loadedRequestedContextSize.takeIf { it > 0 }
     fun getLoadedElasticResize(): Boolean? = if (loadedMemoryBudgetMb > 0) loadedElasticResize else null
     fun getLoadedMemoryBudgetMb(): Int? = loadedMemoryBudgetMb.takeIf { it > 0 }
 
@@ -3224,6 +3306,7 @@ class LlamaEngine private constructor(
             desiredElasticResize = isElasticResizeEnabled(context),
             loadedMemoryBudgetMb = getLoadedMemoryBudgetMb(),
             desiredMemoryBudgetMb = getEffectiveMemoryBudgetMb(context),
+            loadedRequestedContextSize = getLoadedRequestedContextSize(),
         )
         if (isReady && loadedModelId == model.id && !reloadPending && !configStale) return@withContext
         if (isReady || _state.value is LlamaState.Error) unloadModelInner()
@@ -3705,6 +3788,7 @@ class LlamaEngine private constructor(
                         loadedMemoryBudgetMb = 0
                         loadedKvPaged = false
                         loadedContextSize = 0
+                        loadedRequestedContextSize = 0
                         _readyForSystemPrompt = false
                         settingsChatSetupPending = false
                         appliedSystemPrompt = null
