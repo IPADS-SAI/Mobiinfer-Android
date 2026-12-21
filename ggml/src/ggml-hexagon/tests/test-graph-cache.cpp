@@ -708,7 +708,7 @@ static void test_stage2_compiled_replay() {
     };
     std::vector<mock_compiled_batch> batches = { b0, b1 };
 
-    // 13a. Zero-miss fast replay: 1 flush_peers + 1 slice submit per batch.
+    // 14a. Zero-miss fast replay: 1 flush_peers + 1 slice submit per batch.
     {
         int flush_peers_calls = 0;
         std::vector<std::pair<size_t, uint32_t>> submits;
@@ -736,7 +736,7 @@ static void test_stage2_compiled_replay() {
         expect_size((size_t) on_miss_calls, 0, "0-miss invokes on_miss 0 times");
     }
 
-    // 13b. Multi-miss within same batch + miss on very last op of batch 1.
+    // 14b. Multi-miss within same batch + miss on very last op of batch 1.
     {
         std::vector<std::pair<size_t, uint32_t>> submits;
         std::vector<int> missed_layers;
@@ -783,7 +783,7 @@ static void test_stage2_compiled_replay() {
         expect(submits[3].first == 1 && submits[3].second == 0, true, "submit 3: batch 1 slice 0");
     }
 
-    // 13c. Invalid miss payload (wrong opcode / mismatched params[1] / out-of-range rel_op) fails closed.
+    // 14c. Invalid miss payload (wrong opcode / mismatched params[1] / out-of-range rel_op) fails closed.
     {
         ggml_hexagon_stage2_replay_diag diag{};
         auto st = ggml_hexagon_stage2_replay_batches(
@@ -811,7 +811,7 @@ static void test_stage2_compiled_replay() {
                "mismatched miss node_idx fails closed");
     }
 
-    // 13d. Mid-graph slab_gen / buf_gen mutation inside on_miss fails closed immediately.
+    // 14d. Mid-graph slab_gen / buf_gen mutation inside on_miss fails closed immediately.
     {
         int submit_count = 0;
         auto st = ggml_hexagon_stage2_replay_batches(
@@ -831,7 +831,7 @@ static void test_stage2_compiled_replay() {
         expect_size((size_t) submit_count, 1, "does not submit stale compiled slice after gen change");
     }
 
-    // 13e. on_miss returning false fails closed.
+    // 14e. on_miss returning false fails closed.
     {
         auto st = ggml_hexagon_stage2_replay_batches(
                 batches, 25, refs, kOpMoeMap,

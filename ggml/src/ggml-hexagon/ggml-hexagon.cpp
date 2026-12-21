@@ -4924,21 +4924,26 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
                     sess->last_error = HTP_STATUS_INTERNAL_ERR;
                     return GGML_STATUS_FAILED;
                 }
-                // Temporarily expose n_ops == 0 to is_idle() while on_miss() calls
-                // ggml_backend_tensor_get/set (which call flush_sync_if_needed()).
-                // RAII guard ensures n_ops is restored (and batch reset on exception unwind).
+                // Temporarily expose n_ops == 0 to is_idle() and detach compile_sink
+                // while on_miss() calls ggml_backend_tensor_get/set (which call
+                // flush_sync_if_needed()). RAII guard restores state and resets the
+                // batch on exception unwind without resurrecting n_ops after an
+                // explicit reset() on error return.
                 struct stage2_nops_guard {
-                    decltype(sess->op_batch) batch;
-                    uint32_t                 saved;
-                    bool                     completed;
+                    ggml_hexagon_session *       sess;
+                    uint32_t                     saved_n_ops;
+                    decltype(sess->compile_sink) saved_compile_sink;
+                    bool                         completed;
                     ~stage2_nops_guard() {
-                        batch->n_ops = saved;
                         if (!completed) {
-                            batch->reset();
+                            sess->op_batch->n_ops = saved_n_ops;
+                            sess->op_batch->reset();
+                            sess->compile_sink = saved_compile_sink;
                         }
                     }
-                } nops_guard { sess->op_batch, sess->op_batch->n_ops, false };
+                } nops_guard { sess, sess->op_batch->n_ops, sess->compile_sink, false };
                 sess->op_batch->n_ops = 0;
+                sess->compile_sink    = nullptr;
                 const uint64_t slab_before = g_hexagon_slab_binding_gen.load(std::memory_order_acquire);
                 const uint64_t buf_before  = g_hexagon_buffer_gen.load(std::memory_order_acquire);
                 const bool ok = desc->on_miss(
@@ -4946,8 +4951,9 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
                         desc->layer,
                         miss_tensor->src[1],
                         const_cast<ggml_tensor *>(miss_tensor));
-                nops_guard.completed = true;
-                sess->op_batch->n_ops = nops_guard.saved;
+                nops_guard.completed  = true;
+                sess->op_batch->n_ops = nops_guard.saved_n_ops;
+                sess->compile_sink    = nops_guard.saved_compile_sink;
                 if (!ok) {
                     GGML_LOG_ERROR("ggml-hex: %s Stage-2 miss handler failed at layer=%d node_idx=%u\n",
                                    sess->c_name(), (int) desc->layer, (unsigned) miss_node_idx);
