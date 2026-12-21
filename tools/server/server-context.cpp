@@ -843,6 +843,88 @@ private:
             ctx_tgt, model_id, params_base.cache_type_k, params_base.cache_type_v);
     }
 
+    llama_kv_snapshot_context_spec build_kv_snapshot_draft_spec() const {
+        if (!ctx_dft) {
+            return {};
+        }
+        const llama_model * dft_model = llama_get_model(ctx_dft.get());
+        const int32_t dft_n_swa = dft_model ? llama_model_n_swa(dft_model) : 0;
+        std::string model_id = (!params_base.speculative.draft.mparams.path.empty()
+                ? params_base.speculative.draft.mparams.path
+                : params_base.model.path) +
+            (params_base.kv_paged ? "|paged=1" : "|paged=0") +
+            "|swa=" + std::to_string(dft_n_swa) +
+            "|sink=" + std::to_string(dft_swa_sink) +
+            (params_base.swa_full ? "|swa_full=1" : "|swa_full=0");
+        return llama_kv_snapshot_store::make_spec(
+            ctx_dft.get(), model_id,
+            params_base.speculative.draft.cache_type_k,
+            params_base.speculative.draft.cache_type_v);
+    }
+
+    bool draft_requires_kv_snapshot(size_t n_tokens) const {
+        if (!ctx_dft) {
+            return false;
+        }
+        const bool feature_conditioned = std::any_of(
+            params_base.speculative.types.begin(),
+            params_base.speculative.types.end(),
+            [](common_speculative_type t) {
+                return t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
+                       t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK ||
+                       t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3 ||
+                       t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+            });
+        if (!feature_conditioned) {
+            return false;
+        }
+        int32_t safe_ctx = (int32_t) llama_n_ctx_seq(ctx_dft.get());
+        if (const llama_model * dft_model = llama_get_model(ctx_dft.get())) {
+            const int32_t n_ctx_train = (int32_t) llama_model_n_ctx_train(dft_model);
+            if (n_ctx_train > 0 && n_ctx_train < safe_ctx) {
+                safe_ctx = n_ctx_train;
+            }
+        }
+        if (const int32_t v = common_runtime_config::draft_max_ctx_from_env(); v > 0 && v < safe_ctx) {
+            safe_ctx = v;
+        }
+        const uint32_t block_need = (uint32_t) std::max<int32_t>(1, params_base.speculative.draft.n_max) + 1u;
+        return safe_ctx > (int32_t) block_need && (n_tokens + block_need) <= (size_t) safe_ctx;
+    }
+
+    bool draft_state_ready_for_snapshot(const server_slot & slot, size_t n_tokens) const {
+        if (!ctx_dft || n_tokens == 0) {
+            return false;
+        }
+        const llama_memory_t dft_mem = llama_get_memory(ctx_dft.get());
+        if (!dft_mem) {
+            return false;
+        }
+        const llama_pos dft_pos_min = llama_memory_seq_pos_min(dft_mem, slot.id);
+        const llama_pos dft_pos_max = llama_memory_seq_pos_max(dft_mem, slot.id);
+        if (dft_pos_min < 0 || dft_pos_max < 0) {
+            return false;
+        }
+        if (draft_requires_kv_snapshot(n_tokens)) {
+            if (dft_all_swa == 0 && dft_pos_min != 0) {
+                return false;
+            }
+            const bool is_eagle3 = std::any_of(
+                params_base.speculative.types.begin(),
+                params_base.speculative.types.end(),
+                [](common_speculative_type t) {
+                    return t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3;
+                });
+            if (is_eagle3) {
+                return dft_pos_max + 1 == (llama_pos) n_tokens ||
+                       (n_tokens >= 2u && dft_pos_max + 2 == (llama_pos) n_tokens);
+            }
+            // DFlash/DSpark/MTP inject target hidden states for every prompt position [0..n_tokens-1].
+            return dft_pos_max + 1 == (llama_pos) n_tokens;
+        }
+        return true;
+    }
+
     bool is_checkpoint_usable(
             const common_prompt_checkpoint & cur,
             llama_pos                        pos_next,
@@ -982,6 +1064,11 @@ private:
 
         const auto spec = build_kv_snapshot_spec();
         const std::string want_spec_hash = llama_kv_snapshot_store::compute_spec_hash(spec);
+        const bool has_dft_ctx = (ctx_dft != nullptr);
+        const auto dft_spec = has_dft_ctx ? build_kv_snapshot_draft_spec() : llama_kv_snapshot_context_spec{};
+        const std::string want_dft_spec_hash = has_dft_ctx
+            ? llama_kv_snapshot_store::compute_spec_hash(dft_spec)
+            : std::string();
         auto entries = snap_store->list_entries();
         if (entries.empty()) {
             return false;
@@ -1011,6 +1098,15 @@ private:
             if (require_strict_prefix ? (e.n_tokens >= raw_prompt.size()) : (e.n_tokens > raw_prompt.size())) {
                 continue;
             }
+            const bool require_dft = draft_requires_kv_snapshot(e.n_tokens);
+            if (require_dft &&
+                (!e.has_draft() ||
+                 e.dft_spec_hash != want_dft_spec_hash ||
+                 e.dft_n_ctx     != dft_spec.n_ctx ||
+                 e.dft_type_k    != dft_spec.type_k ||
+                 e.dft_type_v    != dft_spec.type_v)) {
+                continue;
+            }
             const std::string cand_key = llama_kv_snapshot_store::compute_key(spec, raw_prompt.data(), e.n_tokens);
             if (cand_key != e.key) {
                 continue;
@@ -1019,29 +1115,31 @@ private:
             if (!ensure_kv_resident_for_server("kv_snapshot_restore")) {
                 return false;
             }
-            // Clear draft context eagerly (not part of target snapshot), while letting
-            // load_session_snapshot() replace ctx_tgt's slot.id in-place without tearing
-            // down and reallocating already-sized paged KV buffers.
-            if (ctx_dft) {
-                if (slots.size() == 1) {
-                    llama_memory_clear(llama_get_memory(ctx_dft.get()), true);
-                } else {
-                    common_context_seq_rm(ctx_dft.get(), slot.id, -1, -1);
-                }
-            }
 
             const int64_t t0 = ggml_time_us();
             std::vector<llama_token> loaded_tokens;
+            bool dft_restored = false;
             if (snap_store->load_session_snapshot(
-                    ctx_tgt, slot.id, e.key, spec, &loaded_tokens, raw_prompt.data(), e.n_tokens)) {
+                    ctx_tgt, slot.id, e.key, spec, &loaded_tokens, raw_prompt.data(), e.n_tokens,
+                    has_dft_ctx ? ctx_dft.get() : nullptr,
+                    has_dft_ctx ? &dft_spec : nullptr,
+                    require_dft,
+                    &dft_restored)) {
+                if (has_dft_ctx && !dft_restored) {
+                    if (slots.size() == 1) {
+                        llama_memory_clear(llama_get_memory(ctx_dft.get()), true);
+                    } else {
+                        common_context_seq_rm(ctx_dft.get(), slot.id, -1, -1);
+                    }
+                }
                 slot.prompt.tokens.clear();
                 slot.prompt.checkpoints.clear();
                 slot.spec_ckpt.clear();
                 slot.prompt.tokens.insert(loaded_tokens);
                 slot.kv_snapshot_saved_tokens = loaded_tokens.size();
                 const double load_ms = (ggml_time_us() - t0) / 1000.0;
-                LOG_INF("[kv-snapshot] HIT restored %zu tokens in %.1f ms (key=%.12s)\n",
-                        loaded_tokens.size(), load_ms, e.key.c_str());
+                LOG_INF("[kv-snapshot] HIT restored %zu tokens in %.1f ms (key=%.12s, draft=%d)\n",
+                        loaded_tokens.size(), load_ms, e.key.c_str(), dft_restored ? 1 : 0);
                 return true;
             }
 
@@ -1052,7 +1150,11 @@ private:
                 common_context_seq_rm(ctx_tgt, slot.id, -1, -1);
             }
             if (ctx_dft) {
-                common_context_seq_rm(ctx_dft.get(), slot.id, -1, -1);
+                if (slots.size() == 1) {
+                    llama_memory_clear(llama_get_memory(ctx_dft.get()), true);
+                } else {
+                    common_context_seq_rm(ctx_dft.get(), slot.id, -1, -1);
+                }
             }
             slot.prompt.tokens.clear();
             slot.prompt.checkpoints.clear();
@@ -1131,8 +1233,14 @@ private:
             return;
         }
         const auto spec = build_kv_snapshot_spec();
+        const bool require_dft = draft_requires_kv_snapshot((size_t) n_prefix);
+        const bool save_dft    = draft_state_ready_for_snapshot(slot, (size_t) n_prefix);
+        if (require_dft && !save_dft) {
+            return;
+        }
+        const auto dft_spec = save_dft ? build_kv_snapshot_draft_spec() : llama_kv_snapshot_context_spec{};
         const std::string key = llama_kv_snapshot_store::compute_key(spec, raw_prompt.data(), (size_t) n_prefix);
-        if (snap_store->has_snapshot(key, spec)) {
+        if (snap_store->has_snapshot(key, spec, save_dft ? &dft_spec : nullptr, require_dft)) {
             slot.kv_snapshot_saved_tokens = std::max(slot.kv_snapshot_saved_tokens, (size_t) n_prefix);
             return;
         }
@@ -1140,14 +1248,19 @@ private:
         const int64_t t0 = ggml_time_us();
         std::string saved_key;
         uint64_t saved_bytes = 0;
+        uint64_t saved_dft_bytes = 0;
         const bool ok = snap_store->save_session_snapshot(
-            ctx_tgt, slot.id, raw_prompt.data(), (size_t) n_prefix, spec, &saved_key, &saved_bytes);
+            ctx_tgt, slot.id, raw_prompt.data(), (size_t) n_prefix, spec, &saved_key, &saved_bytes,
+            save_dft ? ctx_dft.get() : nullptr,
+            save_dft ? &dft_spec : nullptr,
+            &saved_dft_bytes);
         const int64_t save_us = ggml_time_us() - t0;
         if (ok) {
             slot.kv_snapshot_saved_tokens = std::max(slot.kv_snapshot_saved_tokens, (size_t) n_prefix);
-            LOG_INF("[kv-snapshot] SAVED prefix %d tokens (%.2f MiB in %.1f ms, key=%.12s)\n",
+            LOG_INF("[kv-snapshot] SAVED prefix %d tokens (%.2f MiB, draft %.2f MiB in %.1f ms, key=%.12s)\n",
                     n_prefix,
                     (double) saved_bytes / (1024.0 * 1024.0),
+                    (double) saved_dft_bytes / (1024.0 * 1024.0),
                     save_us / 1000.0,
                     saved_key.c_str());
         }
@@ -1181,8 +1294,14 @@ private:
         }
 
         const auto spec = build_kv_snapshot_spec();
+        const bool require_dft = draft_requires_kv_snapshot(raw_prompt.size());
+        const bool save_dft    = draft_state_ready_for_snapshot(slot, raw_prompt.size());
+        if (require_dft && !save_dft) {
+            return;
+        }
+        const auto dft_spec = save_dft ? build_kv_snapshot_draft_spec() : llama_kv_snapshot_context_spec{};
         const std::string key = llama_kv_snapshot_store::compute_key(spec, raw_prompt.data(), raw_prompt.size());
-        if (snap_store->has_snapshot(key, spec)) {
+        if (snap_store->has_snapshot(key, spec, save_dft ? &dft_spec : nullptr, require_dft)) {
             slot.kv_snapshot_saved_tokens = raw_prompt.size();
             return;
         }
@@ -1190,17 +1309,22 @@ private:
         const int64_t t0 = ggml_time_us();
         std::string saved_key;
         uint64_t saved_bytes = 0;
+        uint64_t saved_dft_bytes = 0;
         const bool ok = snap_store->save_session_snapshot(
-            ctx_tgt, slot.id, raw_prompt.data(), raw_prompt.size(), spec, &saved_key, &saved_bytes);
+            ctx_tgt, slot.id, raw_prompt.data(), raw_prompt.size(), spec, &saved_key, &saved_bytes,
+            save_dft ? ctx_dft.get() : nullptr,
+            save_dft ? &dft_spec : nullptr,
+            &saved_dft_bytes);
         const int64_t save_us = ggml_time_us() - t0;
         if (slot.t_start_generation > 0 && save_us > 0) {
             slot.t_start_generation += save_us;
         }
         if (ok) {
             slot.kv_snapshot_saved_tokens = raw_prompt.size();
-            LOG_INF("[kv-snapshot] SAVED %zu tokens (%.2f MiB in %.1f ms, key=%.12s)\n",
+            LOG_INF("[kv-snapshot] SAVED %zu tokens (%.2f MiB, draft %.2f MiB in %.1f ms, key=%.12s)\n",
                     raw_prompt.size(),
                     (double) saved_bytes / (1024.0 * 1024.0),
+                    (double) saved_dft_bytes / (1024.0 * 1024.0),
                     save_us / 1000.0,
                     saved_key.c_str());
         }
@@ -4469,9 +4593,12 @@ private:
                             if (raw_in.size() == input_tokens.size() &&
                                 (int32_t) raw_in.size() > slot.task->params.n_before_user) {
                                 const auto spec = build_kv_snapshot_spec();
+                                const bool require_dft = draft_requires_kv_snapshot((size_t) slot.task->params.n_before_user);
+                                const auto dft_spec = require_dft ? build_kv_snapshot_draft_spec() : llama_kv_snapshot_context_spec{};
                                 const std::string pkey = llama_kv_snapshot_store::compute_key(
                                     spec, raw_in.data(), (size_t) slot.task->params.n_before_user);
-                                slot.kv_snapshot_prefix_pending = !snap_store->has_snapshot(pkey, spec);
+                                slot.kv_snapshot_prefix_pending = !snap_store->has_snapshot(
+                                    pkey, spec, require_dft ? &dft_spec : nullptr, require_dft);
                             }
                         }
 
@@ -5720,6 +5847,10 @@ void server_context::wakeup() {
 
 llama_context * server_context::get_llama_context() const {
     return impl->ctx_tgt;
+}
+
+llama_context * server_context::get_draft_context() const {
+    return impl->ctx_dft.get();
 }
 
 server_response_reader server_context::get_response_reader() {

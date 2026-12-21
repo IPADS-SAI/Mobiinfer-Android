@@ -1040,6 +1040,145 @@ static void test_fast_io_parity_and_paged_reuse(llama_model * model) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Test 7: Paired Draft Sidecar (`.dft.bin`) Save/Restore, Spec Validation & LRU
+// ---------------------------------------------------------------------------
+static void test_draft_sidecar_roundtrip_and_safety(llama_model * model) {
+    std::printf("[Test 7] Paired target+draft sidecar save/restore, require_draft, spec mismatch, corrupt cleanup & LRU...\n");
+    temp_dir_guard dir("draft_sidecar");
+
+    const std::vector<llama_token> prefix = make_prompt(64, 17);
+    const std::vector<llama_token> suffix = make_prompt(8, 29);
+
+    auto ctx_tgt_ref = make_qwen4_ctx(model, 512, GGML_TYPE_F16, GGML_TYPE_F16);
+    auto ctx_dft_ref = make_qwen4_ctx(model, 512, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+    CHECK(ctx_tgt_ref != nullptr && ctx_dft_ref != nullptr, "init target & draft ref contexts");
+    if (!ctx_tgt_ref || !ctx_dft_ref) return;
+
+    CHECK(decode_tokens(ctx_tgt_ref.get(), prefix, 0) == 0, "ref target prefill");
+    CHECK(decode_tokens(ctx_dft_ref.get(), prefix, 0) == 0, "ref draft prefill");
+
+    const auto spec_tgt = llama_kv_snapshot_store::make_spec(ctx_tgt_ref.get(), "tgt-v1", GGML_TYPE_F16, GGML_TYPE_F16);
+    const auto spec_dft = llama_kv_snapshot_store::make_spec(ctx_dft_ref.get(), "dft-v1", GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+    const auto spec_dft_wrong_type = llama_kv_snapshot_store::make_spec(ctx_dft_ref.get(), "dft-v1", GGML_TYPE_F16, GGML_TYPE_F16);
+
+    std::string key;
+    uint64_t tgt_bytes = 0, dft_bytes = 0;
+
+    // 7A: Save target-only first -> require_draft=true MUST reject as miss without deleting target
+    {
+        llama_kv_snapshot_store_config cfg;
+        cfg.snapshot_dir = dir.path.string();
+        cfg.max_bytes    = 64ULL * 1024ULL * 1024ULL;
+        cfg.max_entries  = 4;
+        llama_kv_snapshot_store store(cfg);
+        CHECK(store.save_session_snapshot(ctx_tgt_ref.get(), 0, prefix.data(), prefix.size(), spec_tgt, &key, &tgt_bytes),
+              "save target-only snapshot");
+        CHECK(store.has_snapshot(key, spec_tgt), "has_snapshot true for target-only");
+        CHECK(!store.has_snapshot(key, spec_tgt, &spec_dft, /*require_draft=*/true),
+              "has_snapshot(require_draft=true) false when .dft.bin absent");
+
+        auto ctx_t = make_qwen4_ctx(model, 512, GGML_TYPE_F16, GGML_TYPE_F16);
+        auto ctx_d = make_qwen4_ctx(model, 512, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+        bool dft_restored = true;
+        CHECK(!store.load_session_snapshot(ctx_t.get(), 0, key, spec_tgt, nullptr, prefix.data(), prefix.size(),
+                                           ctx_d.get(), &spec_dft, /*require_draft=*/true, &dft_restored),
+              "load with require_draft=true rejects target-only snapshot cleanly");
+        CHECK(!dft_restored, "dft_restored false on rejected load");
+        CHECK(store.has_snapshot(key, spec_tgt), "target-only snapshot preserved after require_draft miss");
+
+        // Same target-only snapshot with require_draft=false succeeds and clears ctx_d.
+        CHECK(decode_tokens(ctx_d.get(), make_prompt(16, 3), 0) == 0, "pollute ctx_d before target-only restore");
+        CHECK(store.load_session_snapshot(ctx_t.get(), 0, key, spec_tgt, nullptr, prefix.data(), prefix.size(),
+                                          ctx_d.get(), &spec_dft, /*require_draft=*/false, &dft_restored),
+              "load with require_draft=false succeeds on target-only snapshot");
+        CHECK(!dft_restored, "dft_restored false when no draft sidecar existed");
+        CHECK(llama_memory_seq_pos_max(llama_get_memory(ctx_d.get()), 0) == -1,
+              "ctx_d cleared on target-only restore");
+
+        // Upgrade same key in-place with paired target + draft snapshot!
+        CHECK(store.save_session_snapshot(ctx_tgt_ref.get(), 0, prefix.data(), prefix.size(), spec_tgt,
+                                          &key, &tgt_bytes, ctx_dft_ref.get(), &spec_dft, &dft_bytes),
+              "upgrade snapshot with paired draft sidecar");
+        CHECK(tgt_bytes > 0 && dft_bytes > 0, "both target (%llu B) and draft (%llu B) non-zero",
+              (unsigned long long) tgt_bytes, (unsigned long long) dft_bytes);
+        CHECK(store.has_snapshot(key, spec_tgt, &spec_dft, /*require_draft=*/true),
+              "has_snapshot(require_draft=true) true after upgrade");
+        CHECK(!store.has_snapshot(key, spec_tgt, &spec_dft_wrong_type, /*require_draft=*/true),
+              "has_snapshot(require_draft=true) false on draft KV type mismatch");
+
+        const auto st = store.stats();
+        CHECK(st.entry_count == 1 && st.total_bytes == tgt_bytes + dft_bytes,
+              "total_bytes accounts for target + draft (%llu vs %llu)",
+              (unsigned long long) st.total_bytes, (unsigned long long) (tgt_bytes + dft_bytes));
+        const auto entries = store.list_entries();
+        CHECK(entries.size() == 1 && entries[0].has_draft() && entries[0].dft_size_bytes == dft_bytes,
+              "list_entries reports draft metadata");
+    }
+
+    // Obtain reference suffix logits for BOTH target and draft
+    CHECK(decode_tokens(ctx_tgt_ref.get(), suffix, (int) prefix.size()) == 0, "ref target suffix");
+    CHECK(decode_tokens(ctx_dft_ref.get(), suffix, (int) prefix.size()) == 0, "ref draft suffix");
+    std::vector<float> ref_tgt_logits(llama_get_logits(ctx_tgt_ref.get()), llama_get_logits(ctx_tgt_ref.get()) + 64);
+    std::vector<float> ref_dft_logits(llama_get_logits(ctx_dft_ref.get()), llama_get_logits(ctx_dft_ref.get()) + 64);
+
+    // 7B: Reopen store from disk (v2 index persistence), restore BOTH target & draft bit-exact!
+    {
+        llama_kv_snapshot_store_config cfg;
+        cfg.snapshot_dir = dir.path.string();
+        cfg.max_bytes    = 64ULL * 1024ULL * 1024ULL;
+        cfg.max_entries  = 4;
+        llama_kv_snapshot_store store(cfg);
+        CHECK(store.is_open() && store.stats().entry_count == 1 && store.stats().total_bytes == tgt_bytes + dft_bytes,
+              "reopened v2 store preserves entry & target+draft total_bytes");
+
+        auto ctx_t = make_qwen4_ctx(model, 512, GGML_TYPE_F16, GGML_TYPE_F16);
+        auto ctx_d = make_qwen4_ctx(model, 512, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+        bool dft_restored = false;
+        std::vector<llama_token> out_toks;
+        CHECK(store.load_session_snapshot(ctx_t.get(), 0, key, spec_tgt, &out_toks, prefix.data(), prefix.size(),
+                                          ctx_d.get(), &spec_dft, /*require_draft=*/true, &dft_restored),
+              "reopened store restores target + draft cleanly");
+        CHECK(dft_restored && out_toks == prefix, "dft_restored=true and tokens match");
+        CHECK(llama_memory_seq_pos_max(llama_get_memory(ctx_d.get()), 0) == (llama_pos) (prefix.size() - 1),
+              "restored ctx_dft has full prefix cells");
+
+        CHECK(decode_tokens(ctx_t.get(), suffix, (int) prefix.size()) == 0, "restored target suffix");
+        CHECK(decode_tokens(ctx_d.get(), suffix, (int) prefix.size()) == 0, "restored draft suffix");
+        CHECK(max_abs_diff(ref_tgt_logits, llama_get_logits(ctx_t.get())) == 0.0f,
+              "bit-exact target logits after paired restore");
+        CHECK(max_abs_diff(ref_dft_logits, llama_get_logits(ctx_d.get())) == 0.0f,
+              "bit-exact draft logits after paired restore");
+
+        // Mismatched draft KV type rejected cleanly under require_draft=true
+        auto ctx_d_f16 = make_qwen4_ctx(model, 512, GGML_TYPE_F16, GGML_TYPE_F16);
+        bool dft_restored_bad = true;
+        CHECK(!store.load_session_snapshot(ctx_t.get(), 0, key, spec_tgt, nullptr, prefix.data(), prefix.size(),
+                                           ctx_d_f16.get(), &spec_dft_wrong_type, /*require_draft=*/true, &dft_restored_bad),
+              "require_draft rejects mismatched draft KV type");
+        CHECK(!dft_restored_bad, "dft_restored_bad false on type mismatch");
+    }
+
+    // 7C: Corrupt/truncated `.dft.bin` sidecar -> auto-detected & cleaned up on load
+    {
+        const auto dft_file = dir.path / ("snap_" + key + ".dft.bin");
+        CHECK(std::filesystem::exists(dft_file), "snap_<key>.dft.bin exists on disk");
+        std::filesystem::resize_file(dft_file, 16);
+
+        llama_kv_snapshot_store_config cfg;
+        cfg.snapshot_dir = dir.path.string();
+        cfg.max_bytes    = 64ULL * 1024ULL * 1024ULL;
+        cfg.max_entries  = 4;
+        llama_kv_snapshot_store store(cfg);
+        CHECK(store.stats().entry_count == 0 && store.stats().corrupt_removed == 1,
+              "truncated .dft.bin detected and evicted on reopen");
+        CHECK(!std::filesystem::exists(dir.path / ("snap_" + key + ".bin")),
+              "primary .bin removed alongside corrupt .dft.bin");
+        CHECK(!std::filesystem::exists(dft_file),
+              "corrupt .dft.bin removed on reopen");
+    }
+}
+
 int main() {
     llama_backend_init();
 
@@ -1059,6 +1198,7 @@ int main() {
         test_safety_and_recovery(model.get());
         test_review_regressions(model.get());
         test_fast_io_parity_and_paged_reuse(model.get());
+        test_draft_sidecar_roundtrip_and_safety(model.get());
     }
 
     llama_backend_free();
