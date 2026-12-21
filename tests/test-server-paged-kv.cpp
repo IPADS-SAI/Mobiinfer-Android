@@ -18,6 +18,7 @@
 
 #include "../src/llama-arch.h"
 #include "../src/llama-ext.h"
+#include "../src/llama-kv-cache.h"
 #include "../src/llama-model-saver.h"
 
 #include <algorithm>
@@ -706,6 +707,106 @@ static void test_server_context_idle_evict_resume_and_recovery() {
 }
 #endif
 
+static void test_server_context_prefill_upfront_reserve() {
+    printf("[Test 5] Testing server_context upfront paged-KV reserve on 14K-token prompt (1 resize, 0 copy bytes, +0 excess on 200-tok)...\n");
+
+    const std::string gguf_path = write_synthetic_gguf(16384);
+
+    struct FileCleanup {
+        std::string path;
+        ~FileCleanup() {
+            if (!path.empty()) {
+                std::remove(path.c_str());
+            }
+        }
+    } cleanup{gguf_path};
+
+    // Case 5A: Short 200-token prompt with init_pages=1 -> 0 resizes, exact 256 cells (+0 excess RAM!)
+    {
+        common_params p;
+        std::vector<std::string> argv = {
+            "llama-server", "-m", gguf_path, "-c", "16384", "-b", "256", "-ub", "256",
+            "--parallel", "1", "--kv-unified", "--no-cache-idle-slots", "--no-warmup",
+            "-ngl", "0", "-t", "2",
+            "--kv-paged", "--kv-page-size", "256", "--kv-paged-init-pages", "1"
+        };
+        assert(common_params_parse((int) argv.size(), to_argv(argv).data(), p, LLAMA_EXAMPLE_SERVER));
+        p.fit_params = false;
+
+        server_context srv;
+        assert(srv.load_model(p));
+        llama_context * lctx = srv.get_llama_context();
+        auto * kv = dynamic_cast<llama_kv_cache *>(llama_get_memory(lctx));
+        assert(kv != nullptr);
+        assert(kv->get_alloc_size() == 256u);
+
+        std::thread worker([&]() { srv.start_loop(); });
+        try {
+            std::vector<llama_token> short_prompt(200);
+            for (size_t i = 0; i < short_prompt.size(); ++i) short_prompt[i] = (llama_token) (3 + (i % 60));
+            run_completion(srv, 0, short_prompt, 4);
+            sync_server_idle(srv);
+            printf("  200-tok prompt: alloc=%u cells, grows=%llu, copy_bytes=%llu\n",
+                   kv->get_alloc_size(),
+                   (unsigned long long) kv->get_stat_grow_count(),
+                   (unsigned long long) kv->get_stat_resize_copy_bytes());
+            assert(kv->get_alloc_size() == 256u);
+            assert(kv->get_stat_grow_count() == 0u);
+            assert(kv->get_stat_resize_copy_bytes() == 0u);
+        } catch (...) {
+            srv.terminate();
+            if (worker.joinable()) worker.join();
+            throw;
+        }
+        srv.terminate();
+        if (worker.joinable()) worker.join();
+    }
+
+    // Case 5B: 14,000-token prompt with n_batch=256, page_size=256, init_pages=2 ->
+    //   Must allocate 14,080 cells in 1 SINGLE resize (vs 53 linear resizes) with 0 CPU KV copy bytes!
+    {
+        common_params p;
+        std::vector<std::string> argv = {
+            "llama-server", "-m", gguf_path, "-c", "16384", "-b", "256", "-ub", "256",
+            "--parallel", "1", "--kv-unified", "--no-cache-idle-slots", "--no-warmup",
+            "-ngl", "0", "-t", "2",
+            "--kv-paged", "--kv-page-size", "256", "--kv-paged-init-pages", "2"
+        };
+        assert(common_params_parse((int) argv.size(), to_argv(argv).data(), p, LLAMA_EXAMPLE_SERVER));
+        p.fit_params = false;
+
+        server_context srv;
+        assert(srv.load_model(p));
+        llama_context * lctx = srv.get_llama_context();
+        auto * kv = dynamic_cast<llama_kv_cache *>(llama_get_memory(lctx));
+        assert(kv != nullptr);
+        assert(kv->get_alloc_size() == 512u);
+
+        std::thread worker([&]() { srv.start_loop(); });
+        try {
+            std::vector<llama_token> long_prompt(14000);
+            for (size_t i = 0; i < long_prompt.size(); ++i) long_prompt[i] = (llama_token) (3 + ((i * 7 + 1) % 60));
+            run_completion(srv, 0, long_prompt, 4);
+            sync_server_idle(srv);
+            printf("  14,000-tok prompt (b=256): alloc=%u cells, grows=%llu (vs 53 linear), copy_bytes=%llu\n",
+                   kv->get_alloc_size(),
+                   (unsigned long long) kv->get_stat_grow_count(),
+                   (unsigned long long) kv->get_stat_resize_copy_bytes());
+            assert(kv->get_alloc_size() == 14080u);
+            assert(kv->get_stat_grow_count() == 1u);
+            assert(kv->get_stat_resize_copy_bytes() == 0u);
+        } catch (...) {
+            srv.terminate();
+            if (worker.joinable()) worker.join();
+            throw;
+        }
+        srv.terminate();
+        if (worker.joinable()) worker.join();
+    }
+
+    printf("  PASS: server_context upfront paged-KV reserve eliminated 53->1 resize storm with 0 copy bytes!\n");
+}
+
 int main() {
     ggml_backend_load_all();
     llama_backend_init();
@@ -715,6 +816,7 @@ int main() {
 #ifndef _WIN32
     test_server_context_idle_evict_resume_and_recovery();
 #endif
+    test_server_context_prefill_upfront_reserve();
 
     llama_backend_free();
     printf("test-server-paged-kv: ALL TESTS PASSED\n");

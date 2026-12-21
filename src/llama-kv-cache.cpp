@@ -563,6 +563,7 @@ void llama_kv_cache::teardown_flash_streamer_files() {
 
 void llama_kv_cache::clear(bool data) {
     ++clear_gen;
+    n_pages_reserved = 0;
 
     last_tree_cells.clear();
     last_tree_seq_id = -1;
@@ -641,11 +642,36 @@ void llama_kv_cache::set_sync_cb(sync_cb_t cb) {
 }
 
 size_t llama_kv_cache::trim() {
+    n_pages_reserved = 0;
     if (!paged_enabled || evicted || !sc_info.empty() || get_has_shift()) {
         return 0;
     }
     compact_pages();
     return reclaim_trailing_pages(/*min_free_pages_to_shrink=*/ 1);
+}
+
+bool llama_kv_cache::reserve(uint32_t min_cells) {
+    if (!paged_enabled || min_cells == 0 || kv_size_max == 0 || page_size == 0) {
+        return true;
+    }
+    if (evicted || in_prepare) {
+        return false;
+    }
+    const uint32_t clamped_cells = std::min(min_cells, kv_size_max);
+    const uint32_t needed_pages  = std::min(n_pages_max, std::max(n_pages_min, (clamped_cells - 1u) / page_size + 1u));
+    if (needed_pages <= n_pages_alloc) {
+        if (needed_pages > n_pages_min) {
+            n_pages_reserved = std::max(n_pages_reserved, needed_pages);
+        }
+        return true;
+    }
+    if (!resize_storage(needed_pages)) {
+        return false;
+    }
+    if (n_pages_alloc > n_pages_min) {
+        n_pages_reserved = std::max(n_pages_reserved, n_pages_alloc);
+    }
+    return true;
 }
 
 bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
@@ -957,7 +983,11 @@ bool llama_kv_cache::seq_rm_cells(llama_seq_id seq_id, llama_pos p0, llama_pos p
         }
     }
 
-    if (paged_enabled && allow_reclaim && !in_prepare) {
+    if (!in_prepare && (rm_any_cell || rm_all)) {
+        n_pages_reserved = 0;
+    }
+
+    if (paged_enabled && allow_reclaim && !in_prepare && (rm_any_cell || rm_all)) {
         reclaim_trailing_pages(/*min_free_pages_to_shrink=*/ 2);
     }
 
@@ -1088,8 +1118,11 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
         head = new_head;
     }
 
-    if (paged_enabled) {
-        reclaim_trailing_pages(/*min_free_pages_to_shrink=*/ 2);
+    if (rm_any_cell) {
+        n_pages_reserved = 0;
+        if (paged_enabled) {
+            reclaim_trailing_pages(/*min_free_pages_to_shrink=*/ 2);
+        }
     }
 }
 
@@ -1930,6 +1963,16 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
     }
 
     if (!in_prepare) {
+        if (paged_enabled && n_pages_reserved > 0 && page_size > 0) {
+            uint32_t max_used_p1 = 0;
+            for (uint32_t s = 0; s < n_stream; ++s) {
+                max_used_p1 = std::max(max_used_p1, v_cells[s].used_max_p1());
+            }
+            const uint32_t used_pages = max_used_p1 > 0 ? ((max_used_p1 - 1u) / page_size + 1u) : 0u;
+            if (used_pages >= n_pages_reserved) {
+                n_pages_reserved = 0;
+            }
+        }
         if (ubatch.n_tree_nodes > 0 && sinfo.n_stream() == 1 &&
             sinfo.size() == (uint32_t) ubatch.n_tree_nodes && ubatch.n_tokens == (uint32_t) ubatch.n_tree_nodes) {
             last_tree_cells  = sinfo.idxs[0];
@@ -1993,11 +2036,21 @@ uint64_t llama_kv_cache::get_storage_gen() const {
 }
 
 static uint32_t llama_kv_growth_quantum_cells(uint32_t cells) {
-    // Keep exact page-level allocation up to 16K cells (zero RAM overshoot on short/medium prompts),
-    // then step growth quanta geometrically with bounded worst-case overshoot (<= 6.25% at 1M) so
-    // 16K -> 1M prefill takes <= 40 resizes instead of 252 linear O(N^2) copy/realloc cycles.
-    if (cells <= 16384u) {
+    // Keep exact page-level allocation up to 2K cells (zero RAM overshoot on short chats),
+    // then step growth quanta geometrically with bounded worst-case overshoot (<= 25% at 2K..16K,
+    // <= 6.25% at 1M) so unknown-length streaming avoids O(N^2) linear 256-cell resize storms
+    // while preserving exact page boundaries at 2K / 4K / 8K / 16K / 64K / 256K / 512K / 1M.
+    if (cells <= 2048u) {
         return 0u;
+    }
+    if (cells <= 4096u) {
+        return 512u;
+    }
+    if (cells <= 8192u) {
+        return 1024u;
+    }
+    if (cells <= 16384u) {
+        return 2048u;
     }
     if (cells <= 65536u) {
         return 4096u;
@@ -2767,7 +2820,8 @@ bool llama_kv_cache::resize_storage_group(
         uint32_t               new_alloc_cells,
         uint32_t               copy_cells,
         uint32_t               skip_zero_cells,
-        std::vector<uint8_t> & staging) {
+        std::vector<uint8_t> & staging,
+        uint64_t             * out_copy_bytes) {
     const size_t n_group_layers = group.layer_indices.size();
     if (n_group_layers == 0) {
         return true;
@@ -2866,6 +2920,7 @@ bool llama_kv_cache::resize_storage_group(
                 ggml_backend_buffer_clear(new_buf.get(), 0);
             }
         } else {
+            uint64_t group_copy_bytes = 0;
             for (const auto & item : created) {
                 const auto & old_layer = layers[item.ikv];
 
@@ -2879,6 +2934,7 @@ bool llama_kv_cache::resize_storage_group(
                         const size_t new_off = (size_t) s * new_alloc_cells * row_bytes;
                         kv_copy_tensor_bytes(item.k, new_off, old_layer.k, old_off, copy_bytes, row_bytes, staging);
                         kv_zero_tensor_bytes(item.k, new_off + copy_bytes, zero_bytes, row_bytes, staging);
+                        group_copy_bytes += copy_bytes;
                     }
                 }
 
@@ -2893,6 +2949,7 @@ bool llama_kv_cache::resize_storage_group(
                             const size_t new_off = (size_t) s * new_alloc_cells * row_bytes;
                             kv_copy_tensor_bytes(item.v, new_off, old_layer.v, old_off, copy_bytes, row_bytes, staging);
                             kv_zero_tensor_bytes(item.v, new_off + copy_bytes, zero_bytes, row_bytes, staging);
+                            group_copy_bytes += copy_bytes;
                         }
                     } else {
                         const size_t el_size    = ggml_type_size(item.v->type);
@@ -2905,10 +2962,14 @@ bool llama_kv_cache::resize_storage_group(
                                 const size_t new_off = ((size_t) s * old_layer.n_embd_v_gqa + j) * new_alloc_cells * el_size;
                                 kv_copy_tensor_bytes(item.v, new_off, old_layer.v, old_off, copy_bytes, el_size, staging);
                                 kv_zero_tensor_bytes(item.v, new_off + copy_bytes, zero_bytes, el_size, staging);
+                                group_copy_bytes += copy_bytes;
                             }
                         }
                     }
                 }
+            }
+            if (out_copy_bytes) {
+                *out_copy_bytes += group_copy_bytes;
             }
         }
     }
@@ -3174,9 +3235,10 @@ bool llama_kv_cache::resize_storage(uint32_t new_n_pages, uint32_t skip_zero_cel
     }
 
     std::vector<uint8_t> staging;
+    uint64_t total_copy_bytes = 0;
 
     for (size_t g = 0; g < storage_groups.size(); ++g) {
-        if (!resize_storage_group(storage_groups[g], old_alloc_cells, new_alloc_cells, copy_cells, skip_zero_cells, staging)) {
+        if (!resize_storage_group(storage_groups[g], old_alloc_cells, new_alloc_cells, copy_cells, skip_zero_cells, staging, &total_copy_bytes)) {
             // Roll back already-resized groups back to old_alloc_cells if we were growing an existing cache.
             if (old_n_pages > 0 && old_alloc_cells > 0) {
                 for (size_t rb = 0; rb < g; ++rb) {
@@ -3207,6 +3269,8 @@ bool llama_kv_cache::resize_storage(uint32_t new_n_pages, uint32_t skip_zero_cel
     ++storage_gen;
 
     if (old_n_pages > 0) {
+        stat_resize_copy_bytes += total_copy_bytes;
+        stat_resize_copy_cells += copy_cells;
         if (new_n_pages > old_n_pages) {
             ++stat_grow_count;
             stat_peak_pages = std::max(stat_peak_pages, n_pages_alloc);
@@ -3317,6 +3381,9 @@ size_t llama_kv_cache::compact_pages() {
 }
 
 size_t llama_kv_cache::reclaim_trailing_pages(uint32_t min_free_pages_to_shrink) {
+    if (min_free_pages_to_shrink <= 1u) {
+        n_pages_reserved = 0;
+    }
     if (!paged_enabled || evicted || in_prepare || !sc_info.empty() || get_has_shift()) {
         return 0;
     }
@@ -3326,7 +3393,11 @@ size_t llama_kv_cache::reclaim_trailing_pages(uint32_t min_free_pages_to_shrink)
         max_used_p1 = std::max(max_used_p1, v_cells[s].used_max_p1());
     }
 
-    const uint32_t needed_pages = std::max(n_pages_min, (max_used_p1 + page_size - 1) / page_size);
+    uint32_t floor_pages = n_pages_min;
+    if (min_free_pages_to_shrink >= 2u && n_pages_reserved > floor_pages) {
+        floor_pages = std::min(n_pages_max, n_pages_reserved);
+    }
+    const uint32_t needed_pages = std::max(floor_pages, (max_used_p1 + page_size - 1) / page_size);
     if (needed_pages >= n_pages_alloc) {
         return 0;
     }

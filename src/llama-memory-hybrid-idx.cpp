@@ -188,6 +188,25 @@ size_t llama_memory_hybrid_idx::trim() {
     return freed;
 }
 
+bool llama_memory_hybrid_idx::reserve(uint32_t min_cells) {
+    if (!llama_memory_hybrid::reserve(min_cells)) {
+        return false;
+    }
+    if (!mem_idx) {
+        return true;
+    }
+    if (!mem_idx->reserve(min_cells)) {
+        // Partial OOM / failure rollback: release trailing empty pages on both sub-caches
+        // without interior compaction so mem_attn and mem_idx stay in 1:1 alloc-size lockstep.
+        get_mem_attn()->reclaim_trailing_pages(/*min_free_pages_to_shrink=*/ 1);
+        mem_idx->reclaim_trailing_pages(/*min_free_pages_to_shrink=*/ 1);
+        sync_blk_cache_capacity();
+        return false;
+    }
+    sync_blk_cache_capacity();
+    return true;
+}
+
 uint32_t llama_memory_hybrid_idx::get_used_cells_max_p1() const {
     const uint32_t attn_used = llama_memory_hybrid::get_used_cells_max_p1();
     return mem_idx ? std::max(attn_used, mem_idx->get_used_cells_max_p1()) : attn_used;

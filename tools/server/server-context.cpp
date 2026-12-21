@@ -4679,6 +4679,31 @@ private:
                         }
                     }
 
+                    // Best-effort upfront paged-KV reservation for the full prompt so long prefills
+                    // allocate once instead of triggering O(N^2) per-page resizes on target & draft.
+                    // Automatically clamped to each cache's max / SWA window; falls back cleanly on OOM.
+                    if (slot.n_prompt_tokens_processed == 0 && slot.task->n_tokens() > slot.prompt.n_tokens()) {
+                        uint64_t reserve_cells = (uint64_t) slot.task->n_tokens();
+                        if (params_base.kv_unified) {
+                            for (const auto & other : slots) {
+                                if (other.id != slot.id) {
+                                    const int32_t other_needed = std::max<int32_t>(
+                                        other.prompt.n_tokens(),
+                                        (other.is_processing() && other.task) ? other.task->n_tokens() : 0);
+                                    reserve_cells += (uint64_t) other_needed;
+                                }
+                            }
+                        }
+                        const uint32_t reserve_u32 = (uint32_t) std::min<uint64_t>(reserve_cells, UINT32_MAX);
+                        if (!llama_memory_reserve(llama_get_memory(ctx_tgt), reserve_u32)) {
+                            SLT_WRN(slot, "paged KV upfront reserve(%u cells) on target failed; falling back to incremental growth\n", reserve_u32);
+                        }
+                        if (ctx_dft && slot.task->n_tokens() <= (int32_t) llama_n_ctx_seq(ctx_dft.get()) &&
+                            !llama_memory_reserve(llama_get_memory(ctx_dft.get()), reserve_u32)) {
+                            SLT_WRN(slot, "paged KV upfront reserve(%u cells) on draft failed; falling back to incremental growth\n", reserve_u32);
+                        }
+                    }
+
                     // If using an alora, there may be uncached tokens that come
                     // before the invocation sequence. When this happens, the
                     // tokens before the invocation sequence need to be

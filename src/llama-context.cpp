@@ -8159,6 +8159,14 @@ size_t llama_memory_trim(llama_memory_t mem) {
     return mem->trim();
 }
 
+bool llama_memory_reserve(llama_memory_t mem, uint32_t min_cells) {
+    if (!mem) {
+        return true;
+    }
+
+    return mem->reserve(min_cells);
+}
+
 bool llama_context::set_tree_verify(const int8_t * parent_idx, int32_t n_nodes) {
     tree_verify_n_nodes = 0;
     std::fill(std::begin(tree_verify_parent), std::end(tree_verify_parent), -1);
