@@ -158,10 +158,14 @@ llama_kv_cache::llama_kv_cache(
     const  layer_reuse_cb & reuse,
              const char *   name_tag,
     llama_kv_paged_params   paged,
-                     bool   allow_attn_rot) :
+                     bool   allow_attn_rot,
+                 uint32_t   n_swa_sink) :
     model(model), hparams(hparams), type_k_cfg(type_k), type_v_cfg(type_v),
     name_tag_str(name_tag ? name_tag : ""), v_trans(v_trans),
-    n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_pad(n_pad), n_swa(n_swa), swa_type(swa_type) {
+    n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_pad(n_pad),
+    n_swa(n_swa),
+    n_swa_sink((swa_type == LLAMA_SWA_TYPE_STANDARD && n_swa > 0 && n_swa_sink < n_swa) ? n_swa_sink : 0),
+    swa_type(swa_type) {
 
     GGML_ASSERT(kv_size % n_pad == 0);
 
@@ -1796,7 +1800,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
                         const llama_seq_id seq_id_cell = cells.seq_get(idx);
 
                         // SWA mask
-                        if (llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1)) {
+                        if (llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1, n_swa_sink)) {
                             can_use = true;
                         }
                     }
@@ -1906,13 +1910,14 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 
         auto & cells = v_cells[seq_to_stream[s]];
 
-        if (cells.seq_pos_min(s) <= seq_pos_max_rm[s]) {
+        const llama_pos purge_p0 = std::max<llama_pos>(cells.seq_pos_min(s), (llama_pos) n_swa_sink);
+        if (purge_p0 <= seq_pos_max_rm[s]) {
             LLAMA_LOG_DEBUG("%s: purging positions [%d, %d] of sequence %d from KV cache\n",
-                    __func__, cells.seq_pos_min(s), seq_pos_max_rm[s], s);
+                    __func__, purge_p0, seq_pos_max_rm[s], s);
 
             // Never shrink physical KV buffers from apply_ubatch (called during both prepare() dry-run
             // and multi-ubatch execution after ensure_capacity_for_sinfos lookahead).
-            seq_rm_cells(s, cells.seq_pos_min(s), seq_pos_max_rm[s] + 1, /*allow_reclaim=*/ false);
+            seq_rm_cells(s, purge_p0, seq_pos_max_rm[s] + 1, /*allow_reclaim=*/ false);
         }
     }
 
@@ -2499,6 +2504,7 @@ struct args_set_input_kq_mask {
     const std::vector<uint32_t>       & seq_to_stream;
 
     uint32_t       n_swa;
+    uint32_t       n_swa_sink;
     llama_swa_type swa_type;
 
     int64_t n_kv;
@@ -2517,8 +2523,9 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
     const auto & v_cells       = args.v_cells;
     const auto & seq_to_stream = args.seq_to_stream;
 
-    const uint32_t       n_swa    = args.n_swa;
-    const llama_swa_type swa_type = args.swa_type;
+    const uint32_t       n_swa      = args.n_swa;
+    const uint32_t       n_swa_sink = args.n_swa_sink;
+    const llama_swa_type swa_type   = args.swa_type;
 
     const int64_t n_kv     = args.n_kv;
     const int64_t n_stream = args.n_stream;
@@ -2690,7 +2697,7 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
 
                 // apply SWA if any
                 if (swa) {
-                    if (llama_hparams::is_masked_swa(n_swa, swa_type, p0, p1)) {
+                    if (llama_hparams::is_masked_swa(n_swa, swa_type, p0, p1, n_swa_sink)) {
                         goto skip;
                     }
                 }
@@ -2774,6 +2781,7 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
         /*.v_cells          =*/ v_cells,
         /*.seq_to_stream    =*/ seq_to_stream,
         /*.n_swa            =*/ n_swa,
+        /*.n_swa_sink       =*/ n_swa_sink,
         /*.swa_type         =*/ swa_type,
         /*.n_kv             =*/ n_kv,
         /*.n_stream         =*/ n_stream,

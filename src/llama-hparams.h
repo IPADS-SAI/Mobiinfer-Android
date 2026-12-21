@@ -151,6 +151,9 @@ struct llama_hparams {
     llama_swa_type swa_type = LLAMA_SWA_TYPE_NONE;
     // the size of the sliding window (0 - no SWA)
     uint32_t n_swa = 0;
+    // optional attention-sink prefix size permanently retained in SWA (0 <= n_swa_sink < n_swa)
+    // when > 0, local sliding window shrinks to (n_swa - n_swa_sink) for +0 MiB extra KV memory
+    uint32_t n_swa_sink = 0;
     // if swa_layers[il] == 1, then layer il is SWA
     // if swa_layers[il] == 0, then layer il is dense (i.e. non-SWA)
     // by default, all layers are dense
@@ -374,7 +377,7 @@ struct llama_hparams {
     // note: inlined on purpose for performance reasons
     // TODO: think of a better place for this function
     // TODO: pack the SWA params in a struct?
-    static bool is_masked_swa(uint32_t n_swa, llama_swa_type swa_type, llama_pos p0, llama_pos p1) {
+    static bool is_masked_swa(uint32_t n_swa, llama_swa_type swa_type, llama_pos p0, llama_pos p1, uint32_t n_swa_sink = 0) {
         assert(p0 >= 0 && p1 >= 0);
 
         switch (swa_type) {
@@ -383,7 +386,15 @@ struct llama_hparams {
                 } break;
             case LLAMA_SWA_TYPE_STANDARD:
                 {
-                    if (p1 - p0 >= (int32_t) n_swa) {
+                    if (n_swa_sink > 0 && n_swa > n_swa_sink) {
+                        if (p0 < (llama_pos) n_swa_sink) {
+                            return false;
+                        }
+                        const int32_t local_win = (int32_t) (n_swa - n_swa_sink);
+                        if (p1 - p0 >= local_win) {
+                            return true;
+                        }
+                    } else if (p1 - p0 >= (int32_t) n_swa) {
                         return true;
                     }
                 } break;

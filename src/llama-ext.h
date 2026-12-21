@@ -127,6 +127,9 @@ LLAMA_API void llama_set_embeddings_layer_inp_skip(struct llama_context * ctx, b
 // True iff every layer of the model uses standard sliding-window attention (n_swa > 0).
 LLAMA_API bool llama_model_is_all_swa(const struct llama_model * model);
 
+// Number of attention-sink prefix tokens permanently retained by standard SWA (0 = disabled).
+LLAMA_API int32_t llama_model_n_swa_sink(const struct llama_model * model);
+
 // Flush any pending scheduler buffer reservation (e.g. after configuring layer_inp during init)
 LLAMA_API void llama_sched_reserve(struct llama_context * ctx);
 

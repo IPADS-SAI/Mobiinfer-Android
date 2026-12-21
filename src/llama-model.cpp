@@ -1285,6 +1285,63 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     // per-arch hparams
     load_arch_hparams(ml);
 
+    // Optional SWA attention-sink size (GGUF metadata key "<arch>.attention.sliding_window_sink").
+    ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW_SINK, hparams.n_swa_sink, false);
+
+    // Runtime overrides for DFlash/DFlash2 SWA window and sink count (LLAMA_DFLASH_SWA / LLAMA_DFLASH_SWA_SINK).
+    if (arch == LLM_ARCH_DFLASH) {
+        const llama_model_config mcfg = llama_model_config::from_env();
+        if (mcfg.dflash_swa_sink_present) {
+            if (mcfg.dflash_swa_sink < 0) {
+                LLAMA_LOG_WARN("%s: ignoring invalid LLAMA_DFLASH_SWA_SINK value (must be non-negative integer)\n", __func__);
+            } else {
+                hparams.n_swa_sink = (uint32_t) mcfg.dflash_swa_sink;
+                LLAMA_LOG_INFO("%s: DFlash n_swa_sink overridden via LLAMA_DFLASH_SWA_SINK = %u\n",
+                        __func__, hparams.n_swa_sink);
+            }
+        }
+        if (mcfg.dflash_swa_present) {
+            if (mcfg.dflash_swa <= 0) {
+                LLAMA_LOG_WARN("%s: ignoring invalid LLAMA_DFLASH_SWA value (must be positive integer)\n", __func__);
+            } else {
+                uint32_t req_swa = (uint32_t) mcfg.dflash_swa;
+                const uint32_t min_swa = hparams.n_swa_sink + 64u;
+                if (req_swa < min_swa) {
+                    LLAMA_LOG_WARN("%s: LLAMA_DFLASH_SWA=%u is smaller than n_swa_sink+64 (%u); clamping to %u\n",
+                            __func__, req_swa, min_swa, min_swa);
+                    req_swa = min_swa;
+                }
+                if (hparams.n_ctx_train > 0 && req_swa > hparams.n_ctx_train) {
+                    LLAMA_LOG_WARN("%s: LLAMA_DFLASH_SWA=%u exceeds n_ctx_train (%u); clamping to %u\n",
+                            __func__, req_swa, hparams.n_ctx_train, hparams.n_ctx_train);
+                    req_swa = hparams.n_ctx_train;
+                }
+                if (hparams.swa_type == LLAMA_SWA_TYPE_NONE) {
+                    hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+                    hparams.set_swa_pattern(0);
+                    hparams.rope_freq_base_train_swa  = hparams.rope_freq_base_train;
+                    hparams.rope_freq_scale_train_swa = hparams.rope_freq_scale_train;
+                }
+                hparams.n_swa = req_swa;
+                LLAMA_LOG_INFO("%s: DFlash n_swa overridden via LLAMA_DFLASH_SWA = %u\n",
+                        __func__, hparams.n_swa);
+            }
+        }
+    }
+
+    // Validate n_swa_sink: requires standard SWA with 0 <= n_swa_sink < n_swa.
+    if (hparams.n_swa == 0 || hparams.swa_type != LLAMA_SWA_TYPE_STANDARD) {
+        if (hparams.n_swa_sink > 0) {
+            LLAMA_LOG_WARN("%s: ignoring n_swa_sink=%u (requires standard SWA with n_swa > 0; got n_swa=%u, swa_type=%d)\n",
+                    __func__, hparams.n_swa_sink, hparams.n_swa, (int) hparams.swa_type);
+            hparams.n_swa_sink = 0;
+        }
+    } else if (hparams.n_swa_sink >= hparams.n_swa) {
+        LLAMA_LOG_WARN("%s: invalid n_swa_sink=%u >= n_swa=%u; disabling attention sink (n_swa_sink=0)\n",
+                __func__, hparams.n_swa_sink, hparams.n_swa);
+        hparams.n_swa_sink = 0;
+    }
+
     if (pimpl->moe_experts) {
         if (!llama_moe::moe_model_spec_for(arch).external_experts) {
             throw std::runtime_error("MoE experts currently supports qwen35moe, qwen3moe, qwen4exp and minicpm5_moe");
@@ -2069,6 +2126,9 @@ void llama_model::print_info() const {
         LLAMA_LOG_INFO("%s: n_head_kv             = %s\n",     __func__, print_f([&](uint32_t il) { return hparams.n_head_kv(il); }, hparams.n_layer).c_str());
         LLAMA_LOG_INFO("%s: n_rot                 = %u\n",     __func__, hparams.n_rot_full);
         LLAMA_LOG_INFO("%s: n_swa                 = %u\n",     __func__, hparams.n_swa);
+        if (hparams.n_swa_sink > 0) {
+            LLAMA_LOG_INFO("%s: n_swa_sink            = %u\n",     __func__, hparams.n_swa_sink);
+        }
         LLAMA_LOG_INFO("%s: is_swa_any            = %u\n",     __func__, hparams.is_swa_any());
         LLAMA_LOG_INFO("%s: n_embd_head_k         = %u\n",     __func__, hparams.n_embd_head_k_full);
         LLAMA_LOG_INFO("%s: n_embd_head_v         = %u\n",     __func__, hparams.n_embd_head_v_full);
@@ -2975,6 +3035,10 @@ int32_t llama_model_n_head_kv(const llama_model * model) {
 
 int32_t llama_model_n_swa(const llama_model * model) {
     return model->hparams.n_swa;
+}
+
+int32_t llama_model_n_swa_sink(const llama_model * model) {
+    return model ? (int32_t) model->hparams.n_swa_sink : 0;
 }
 
 bool llama_model_is_all_swa(const llama_model * model) {
