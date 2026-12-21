@@ -1908,6 +1908,7 @@ void llama_context::park_moe_expert_memory() {
 }
 
 void llama_context::set_moe_prefill_final(bool value) {
+    moe_prefill_final_explicit = true;
     if (!moe_slots) return;
     if (!value && moe_prefill_final) {
         synchronize();
@@ -3677,8 +3678,14 @@ int llama_context::decode_run_ubatches(llama_memory_context_i * mctx, const deco
         if (moe_slots) {
             const bool is_final_chunk = (n_tokens_prev + ubatch.n_tokens == n_tokens_all);
             const bool cache_warmed   = moe_slots->prefill_cache_warmed();
+            // Callers such as llama-cli / llama-completion do not call
+            // llama_set_moe_prefill_final(), but request logits on the final
+            // prompt token only (0 < n_outputs < ubatch.n_tokens). Detect that
+            // implicitly so tail prefill-warm works universally across all tools.
+            const bool implicit_final = !moe_prefill_final_explicit && !moe_prefill_final && is_final_chunk &&
+                ubatch.n_seqs == 1 && n_outputs > 0 && n_outputs < ubatch.n_tokens;
             const bool want_warm      = llama_moe::config::should_enable_prefill_warm(
-                is_final_chunk, moe_prefill_final, cache_warmed, (int32_t) ubatch.n_tokens);
+                is_final_chunk, moe_prefill_final || implicit_final, cache_warmed, (int32_t) ubatch.n_tokens);
             if (want_warm != moe_slots->prefill_warm_enabled()) {
                 sync_backends_no_perf();
                 moe_slots->set_prefill_warm_enabled(want_warm);
@@ -3704,6 +3711,9 @@ int llama_context::decode_run_ubatches(llama_memory_context_i * mctx, const deco
 }
 
 int llama_context::decode_rollback_ubatch(const llama_ubatch & ubatch, ggml_status status) {
+    if (moe_slots) {
+        moe_slots->reset_prefill_turn_tokens();
+    }
     if (auto * mem_recr = get_memory_recurrent()) {
         mem_recr->clear_pending_gdn_commit();
     }

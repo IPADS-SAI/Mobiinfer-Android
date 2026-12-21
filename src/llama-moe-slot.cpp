@@ -1479,6 +1479,7 @@ void llama_moe_slot_runtime::impl::park_expert_memory() {
     pf_l0_last_mask.clear();
     pf_htp_shadow.reset();
     pf_ema_htp_ns = 0.0;
+    prefill_turn_tokens.store(0, std::memory_order_release);
     protected_layer = -1;
     was_window = false;
     cur_ubatch_tokens = 0;
@@ -1834,12 +1835,12 @@ void llama_moe_slot_runtime::process_prefill_phase_b(int layer, ggml_tensor * id
         pimpl->write_i32_ids(ids_b, pbs.ids_b);
         pimpl->writeids_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
     }
-    if (pbs.need_warm && pimpl->prefill_warm_rows() > 0 &&
+    if (!pimpl->pf_shared_routes_active && pbs.need_warm && pimpl->prefill_warm_rows() > 0 &&
         (!state.dec_overlaps_prefill || state.prefill_hybrid_reuse)) {
         if (!pimpl->verify_slot_enabled()) {
-            pimpl->prefill_warm_submit(layer, std::move(pbs.experts), std::move(pbs.full_slots), pbs.n_rows);
+            pimpl->prefill_warm_submit(layer, std::move(pbs.experts), std::move(pbs.full_slots), pbs.n_rows, pbs.is_tail_warm);
         } else {
-            pimpl->warm_from_prefill(state, layer, pbs.experts, pbs.full_slots, pbs.n_rows);
+            pimpl->warm_from_prefill(state, layer, pbs.experts, pbs.full_slots, pbs.n_rows, pbs.is_tail_warm);
             state.dec_warmed_once.store(true, std::memory_order_release);
             if (pbs.n_rows >= 256) {
                 state.dec_warmed_wide.store(true, std::memory_order_release);
@@ -1847,6 +1848,7 @@ void llama_moe_slot_runtime::process_prefill_phase_b(int layer, ggml_tensor * id
         }
     }
     pbs.active = false;
+    pbs.is_tail_warm = false;
     pbs.ids_b.clear();
     pbs.experts.clear();
     pbs.full_slots.clear();
@@ -4372,11 +4374,15 @@ int32_t llama_moe_slot_runtime::prefill_warm_rows() const {
 }
 
 bool llama_moe_slot_runtime::prefill_warm_enabled() const {
-    return pimpl->prefill_warm_enabled;
+    return pimpl->prefill_warm_enabled.load(std::memory_order_acquire);
 }
 
 void llama_moe_slot_runtime::set_prefill_warm_enabled(bool enabled) {
-    pimpl->prefill_warm_enabled = enabled;
+    pimpl->prefill_warm_enabled.store(enabled, std::memory_order_release);
+}
+
+void llama_moe_slot_runtime::reset_prefill_turn_tokens() {
+    pimpl->prefill_turn_tokens.store(0, std::memory_order_release);
 }
 
 void llama_moe_slot_runtime::spec_feedback(int32_t n_accepted) {
@@ -4666,12 +4672,17 @@ bool llama_moe_slot_runtime::impl::process_prepare_layer_phase(int layer, layer_
         }
     }
 
+    if (!window_mode && layer == first_moe_layer && n_rows > 8) {
+        prefill_turn_tokens.fetch_add((int64_t) n_rows, std::memory_order_acq_rel);
+    }
+
+    const bool warm_enabled = prefill_warm_enabled.load(std::memory_order_acquire);
     const bool need_ram_cache_warm = prefill_dec_ram_hit_eligible(state, window_mode) &&
         n_rows > 8 && prefill_warm_rows() > 0 &&
         (!state.dec_warmed_once.load(std::memory_order_acquire) ||
          (!pf_shared_routes_active && n_rows >= 256 &&
           !state.dec_warmed_wide.load(std::memory_order_acquire)));
-    if (!window_mode && !(direct_prefetch && lookahead_step) && (((prefill_warm_enabled || need_ram_cache_warm) && prefill_warm_rows() > 0) || phase_reuse) && lookahead.enabled) {
+    if (!window_mode && !(direct_prefetch && lookahead_step) && (((warm_enabled || need_ram_cache_warm) && prefill_warm_rows() > 0) || phase_reuse) && lookahead.enabled) {
         // Drain before taking a layer lock: the worker also locks its target.
         lookahead.reset();
         lookahead.drain();
@@ -4694,6 +4705,7 @@ bool llama_moe_slot_runtime::impl::process_prepare_layer_phase(int layer, layer_
 }
 
 void llama_moe_slot_runtime::impl::process_enter_window_phase(int layer, layer_state & state) {
+    prefill_turn_tokens.store(0, std::memory_order_release);
     for (auto & st : layers) {
         if (!st.enabled) {
             continue;
@@ -5129,7 +5141,9 @@ void llama_moe_slot_runtime::impl::process_prefill_split(
     auto & pbs = phase_b_states[(size_t) layer];
     pbs.active     = true;
     pbs.has_b      = (cnt_b > 0);
-    pbs.need_warm  = (prefill_warm_enabled || need_ram_cache_warm);
+    const bool warm_enabled = prefill_warm_enabled.load(std::memory_order_acquire);
+    pbs.need_warm    = (warm_enabled || need_ram_cache_warm);
+    pbs.is_tail_warm = warm_enabled;
     pbs.n_rows     = n_rows;
     pbs.ids_b      = std::move(ids_b);
     pbs.experts    = std::move(experts);
@@ -5430,12 +5444,13 @@ void llama_moe_slot_runtime::impl::process_prefill_chained(
         }
     }
 
-    if ((!state.dec_overlaps_prefill || state.prefill_hybrid_reuse) &&
-        (prefill_warm_enabled || need_ram_cache_warm) && prefill_warm_rows() > 0) {
+    const bool warm_enabled = prefill_warm_enabled.load(std::memory_order_acquire);
+    if (!pf_shared_routes_active && (!state.dec_overlaps_prefill || state.prefill_hybrid_reuse) &&
+        (warm_enabled || need_ram_cache_warm) && prefill_warm_rows() > 0) {
         if (!verify_slot_enabled()) {
-            prefill_warm_submit(layer, std::move(experts), std::move(slots), n_rows);
+            prefill_warm_submit(layer, std::move(experts), std::move(slots), n_rows, warm_enabled);
         } else {
-            warm_from_prefill(state, layer, experts, slots, n_rows);
+            warm_from_prefill(state, layer, experts, slots, n_rows, warm_enabled);
             state.dec_warmed_once.store(true, std::memory_order_release);
             if (n_rows >= 256) {
                 state.dec_warmed_wide.store(true, std::memory_order_release);
@@ -6792,12 +6807,13 @@ void llama_moe_slot_runtime::impl::process_publish_tail(
             }
         }
     }
-    if (!window_mode && (!state.dec_overlaps_prefill || state.prefill_hybrid_reuse) &&
-        (prefill_warm_enabled || need_ram_cache_warm) && prefill_warm_rows() > 0) {
+    const bool warm_enabled = prefill_warm_enabled.load(std::memory_order_acquire);
+    if (!window_mode && !pf_shared_routes_active && (!state.dec_overlaps_prefill || state.prefill_hybrid_reuse) &&
+        (warm_enabled || need_ram_cache_warm) && prefill_warm_rows() > 0) {
         if (!verify_slot_enabled()) {
-            prefill_warm_submit(layer, std::move(experts), std::move(slots), n_rows);
+            prefill_warm_submit(layer, std::move(experts), std::move(slots), n_rows, warm_enabled);
         } else {
-            warm_from_prefill(state, layer, experts, slots, n_rows);
+            warm_from_prefill(state, layer, experts, slots, n_rows, warm_enabled);
             state.dec_warmed_once.store(true, std::memory_order_release);
             if (n_rows >= 256) {
                 state.dec_warmed_wide.store(true, std::memory_order_release);

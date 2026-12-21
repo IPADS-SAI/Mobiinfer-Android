@@ -1936,7 +1936,7 @@ struct llama_moe_slot_runtime::impl {
         if (env.prefill_warm_rows_present) {
             return env.prefill_warm_rows_val;
         }
-        if (default_global || (decode_window > 0 && shared_bank && !pf_shared_routes_active)) {
+        if (default_global || (decode_window > 0 && shared_bank)) {
             return 512;
         }
         return 0;
@@ -1971,7 +1971,7 @@ struct llama_moe_slot_runtime::impl {
             const layer_state & st, size_t il, int32_t dgid, int bank_id, int32_t delta_slot,
             struct iovec * iov_out, int32_t * fd_out, int32_t * off_out, ggml_tensor ** routes_out);
     void warm_from_prefill(layer_state & st, int layer, const std::vector<int32_t> & experts,
-                           const std::vector<int32_t> & slots, int n_rows);
+                           const std::vector<int32_t> & slots, int n_rows, bool is_tail_warm = false);
     lookahead_expert_prefetch::read_result install_prefetch_into_window(int layer, int32_t expert);
     void prewarm_managed(int cur_layer);
     void prewarm_windows(int cur_layer);
@@ -2182,6 +2182,7 @@ struct llama_moe_slot_runtime::impl {
         bool active = false;
         bool has_b = false;
         bool need_warm = false;
+        bool is_tail_warm = false;
         int n_rows = 0;
         std::vector<int32_t> ids_b;
         std::vector<int32_t> experts;
@@ -2529,7 +2530,11 @@ struct llama_moe_slot_runtime::impl {
     // 第一行 = 层 0，第二行 = 层 1……
     std::vector<std::vector<int32_t>> prewarm_table;
     bool prewarm_enabled = false;
-    bool prefill_warm_enabled = false;
+    std::atomic<bool> prefill_warm_enabled{false};
+    // Cumulative prefill tokens processed since the last Decode phase (reset on Decode entry).
+    // Used to distinguish short Turn-2+ follow-ups (<= warm_rows, zero-evict) from long
+    // multi-chunk prompts (> warm_rows, tail refresh allowed to evict stale Chunk-0 slots).
+    std::atomic<int64_t> prefill_turn_tokens{0};
 
     // ── 2-Bank Ping-Pong Prefill Lookahead Prefetcher ─────────────────────
     std::mutex prefill_pf_mtx;
@@ -2660,9 +2665,10 @@ struct llama_moe_slot_runtime::impl {
     std::vector<int32_t> prefill_warm_experts;
     std::vector<int32_t> prefill_warm_slots;
     int prefill_warm_n_rows = 0;
+    bool prefill_warm_is_tail = false;
     void prefill_warm_ensure_started();
     void prefill_warm_drain();
-    void prefill_warm_submit(int target, std::vector<int32_t> && exps, std::vector<int32_t> && slts, int nrows);
+    void prefill_warm_submit(int target, std::vector<int32_t> && exps, std::vector<int32_t> && slts, int nrows, bool is_tail_warm);
     void prefill_warm_stop();
 
     /// 预热读入后的落位记录（层、专家、窗口内 slot 下标）。
