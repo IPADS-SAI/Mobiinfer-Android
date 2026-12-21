@@ -5509,7 +5509,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_content("Hello, world!\nWhat's up?")
             .run();
     }
-    // Qwen4-35B-A3B non-thinking & thinking PEG parser regression (Issue #376)
+    // Qwen4-35B-A3B non-thinking PEG parser regression (Issue #376)
     {
         auto tst = peg_tester("models/templates/Qwen4-35B-A3B.jinja", detailed_debug);
 

@@ -6,6 +6,12 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
+import java.nio.file.Files
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class AdpfPerformanceHintTest {
 
@@ -38,6 +44,7 @@ class AdpfPerformanceHintTest {
     ) : AdpfPerformanceHint.HintBackend {
         var createCount = 0
         var lastTids: IntArray = IntArray(0)
+        val createdTidHistory = mutableListOf<IntArray>()
         var lastTargetNanos: Long = 0L
 
         override fun createSession(
@@ -46,6 +53,7 @@ class AdpfPerformanceHintTest {
         ): AdpfPerformanceHint.HintSessionHandle? {
             createCount++
             lastTids = tids.copyOf()
+            createdTidHistory.add(tids.copyOf())
             lastTargetNanos = targetWorkDurationNanos
             return sessionFactory(tids, targetWorkDurationNanos)
         }
@@ -160,6 +168,146 @@ class AdpfPerformanceHintTest {
     }
 
     @Test
+    fun discoverInferenceTidsFiltersMatchingProcCommAndEnforcesCapAndFallback() {
+        val root = Files.createTempDirectory("adpf-proc-task").toFile()
+        try {
+            fun writeTask(name: String, comm: String?) {
+                val dir = File(root, name).apply { mkdirs() }
+                if (comm != null) {
+                    File(dir, "comm").writeText(comm, Charsets.UTF_8)
+                }
+            }
+            writeTask("100", "DefaultDispatcher\n")
+            writeTask("201", "mobiinfer-infer\n")
+            writeTask("202", "RenderThread\n")
+            writeTask("203", "  mobiinfer-infer \n")
+            writeTask("204", null) // missing comm file (simulates exited thread)
+            writeTask("not-a-tid", "mobiinfer-infer\n")
+
+            val tids = AdpfPerformanceHint.discoverInferenceTids(
+                callerTid = 100,
+                taskDir = root,
+                targetThreadName = AdpfPerformanceHint.DEFAULT_INFERENCE_THREAD_NAME,
+                maxTids = 8,
+            )
+            assertEquals(100, tids[0])
+            assertEquals(setOf(100, 201, 203), tids.toSet())
+            assertEquals(3, tids.size)
+
+            // Bounded cap respected even when many matching threads exist.
+            for (i in 300..320) {
+                writeTask(i.toString(), "mobiinfer-infer\n")
+            }
+            val capped = AdpfPerformanceHint.discoverInferenceTids(
+                callerTid = 100,
+                taskDir = root,
+                maxTids = 8,
+            )
+            assertEquals(8, capped.size)
+            assertEquals(100, capped[0])
+
+            // Missing/unreadable /proc task directory cleanly falls back to [callerTid].
+            val fallback = AdpfPerformanceHint.discoverInferenceTids(
+                callerTid = 777,
+                taskDir = File(root, "does-not-exist"),
+            )
+            assertArrayEquals(intArrayOf(777), fallback)
+        } finally {
+            root.deleteRecursively()
+        }
+
+        // If multi-TID createSession fails (e.g., stale worker TID), retries once with fallback caller TID.
+        val session = FakeSession()
+        val backend = FakeBackend { tids, _ ->
+            if (tids.size > 1) throw IllegalArgumentException("stale tid") else session
+        }
+        val hint = AdpfPerformanceHint(
+            sdkIntProvider = { 35 },
+            backendFactory = { backend },
+            tidProvider = { intArrayOf(100, 201) },
+            fallbackTidProvider = { 100 },
+            logWarn = { _, _ -> },
+        )
+        assertTrue(hint.beginInference())
+        assertEquals(2, backend.createCount)
+        assertArrayEquals(intArrayOf(100, 201), backend.createdTidHistory[0])
+        assertArrayEquals(intArrayOf(100), backend.createdTidHistory[1])
+        hint.close()
+        assertEquals(1, session.closeCount)
+    }
+
+    @Test
+    fun concurrentEndOrCloseNeverOverlapsInFlightReportActualWorkDuration() {
+        val enteredReport = CountDownLatch(1)
+        val allowReportFinish = CountDownLatch(1)
+        val reportAfterClose = AtomicBoolean(false)
+        val closeDuringReport = AtomicBoolean(false)
+        val inReportCount = AtomicInteger(0)
+        val closedFlag = AtomicBoolean(false)
+        val closeCalls = AtomicInteger(0)
+        val reportCalls = AtomicInteger(0)
+
+        val blockingSession = object : AdpfPerformanceHint.HintSessionHandle {
+            override fun reportActualWorkDuration(actualDurationNanos: Long) {
+                val n = reportCalls.incrementAndGet()
+                if (closedFlag.get()) {
+                    reportAfterClose.set(true)
+                }
+                inReportCount.incrementAndGet()
+                try {
+                    if (n == 2) {
+                        // Second report comes from onInferenceProgress(); hold it open while endInference() runs.
+                        enteredReport.countDown()
+                        assertTrue(allowReportFinish.await(5, TimeUnit.SECONDS))
+                    }
+                } finally {
+                    inReportCount.decrementAndGet()
+                }
+            }
+
+            override fun close() {
+                if (inReportCount.get() > 0) {
+                    closeDuringReport.set(true)
+                }
+                closedFlag.set(true)
+                closeCalls.incrementAndGet()
+            }
+        }
+
+        var nowNano = 1_000_000_000L
+        val hint = AdpfPerformanceHint(
+            sdkIntProvider = { 35 },
+            backendFactory = { FakeBackend { _, _ -> blockingSession } },
+            tidProvider = { intArrayOf(50) },
+            nanoTimeProvider = { nowNano },
+            logWarn = { _, _ -> },
+        )
+        assertTrue(hint.beginInference())
+        nowNano += 50_000_000L
+
+        val reporterThread = Thread {
+            hint.onInferenceProgress()
+        }
+        reporterThread.start()
+        assertTrue("Reporter should enter reportActualWorkDuration", enteredReport.await(5, TimeUnit.SECONDS))
+
+        // Calling endInference() and close() while reportActualWorkDuration is in flight
+        // must NOT close the native session until the reporter exits.
+        hint.endInference()
+        hint.close()
+        assertEquals("close() must be deferred while report is in flight", 0, closeCalls.get())
+        assertFalse(closeDuringReport.get())
+
+        allowReportFinish.countDown()
+        reporterThread.join(5_000)
+        assertFalse(reporterThread.isAlive)
+
+        assertEquals("Session must be closed exactly once after last reporter exits", 1, closeCalls.get())
+        assertFalse("close() must never overlap reportActualWorkDuration()", closeDuringReport.get())
+        assertFalse("reportActualWorkDuration() must never run after close()", reportAfterClose.get())
+    }
+
+    @Test
     fun swallowsOemPlatformErrorsButNeverSwallowsCancellationException() {
         val warnings = mutableListOf<String>()
         val failingBackend = FakeBackend { _, _ ->
@@ -207,5 +355,23 @@ class AdpfPerformanceHintTest {
             caughtCancellation = true
         }
         assertTrue("CancellationException must never be swallowed", caughtCancellation)
+
+        // CancellationException during initial priming must still close the unpublished session and rethrow.
+        val cancelledSession = FakeSession(throwOnReport = CancellationException("cancelled-prime"))
+        val primeCancelHint = AdpfPerformanceHint(
+            sdkIntProvider = { 35 },
+            backendFactory = { FakeBackend { _, _ -> cancelledSession } },
+            tidProvider = { intArrayOf(12) },
+            logWarn = { _, _ -> },
+        )
+        var caughtPrimeCancel = false
+        try {
+            primeCancelHint.beginInference()
+        } catch (_: CancellationException) {
+            caughtPrimeCancel = true
+        }
+        assertTrue("CancellationException during priming must propagate", caughtPrimeCancel)
+        assertEquals("Unpublished session must be closed on cancellation", 1, cancelledSession.closeCount)
+        assertFalse(primeCancelHint.isSessionActive)
     }
 }

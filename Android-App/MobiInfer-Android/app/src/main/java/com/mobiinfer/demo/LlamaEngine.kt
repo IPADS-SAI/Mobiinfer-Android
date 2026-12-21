@@ -1708,6 +1708,7 @@ class LlamaEngine private constructor(
         cached: Int,
         elapsedMs: Long
     ) {
+        adpfHint.onInferenceProgress()
         _prefillProgress.value = if (total > 0) {
             PrefillProgress(
                 processed = processed,
@@ -3084,6 +3085,7 @@ class LlamaEngine private constructor(
             ) { ev ->
                 when (ev) {
                     is LocalServerChatClient.StreamEvent.PrefillProgress -> {
+                        adpfHint.onInferenceProgress()
                         if (ev.total > 0) {
                             _prefillProgress.value = PrefillProgress(
                                 processed = ev.processed,
