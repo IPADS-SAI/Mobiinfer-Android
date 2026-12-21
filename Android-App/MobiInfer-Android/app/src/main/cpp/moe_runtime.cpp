@@ -526,6 +526,13 @@ struct MoeRuntime::Impl {
             spec_sig.append(std::to_string(static_cast<int>(stype)));
             spec_sig.push_back(',');
         }
+        if (dspark && (params.speculative.draft.cache_type_k != GGML_TYPE_F16 ||
+                       params.speculative.draft.cache_type_v != GGML_TYPE_F16)) {
+            spec_sig.append("|dkv=");
+            spec_sig.append(ggml_type_name(params.speculative.draft.cache_type_k));
+            spec_sig.push_back('/');
+            spec_sig.append(ggml_type_name(params.speculative.draft.cache_type_v));
+        }
         {
             const llama_model * model = llama_get_model(ctx);
             if (model && llama_model_has_residual_proj(model)) {
@@ -1031,6 +1038,8 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     int cfg_ctx_size = 0;
     std::string cfg_cache_type_k;
     std::string cfg_cache_type_v;
+    std::string cfg_draft_cache_type_k;
+    std::string cfg_draft_cache_type_v;
     mobiinfer::RuntimeKvPagedConfig cfg_kv_paged_opt{};
     int cfg_lookahead_horizon = 2;
     int cfg_hc_fused = 1;
@@ -1150,6 +1159,8 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         cfg_ctx_size = config.value("ctx_size", cfg_ctx_size);
         cfg_cache_type_k = config.value("cache_type_k", cfg_cache_type_k);
         cfg_cache_type_v = config.value("cache_type_v", cfg_cache_type_v);
+        cfg_draft_cache_type_k = config.value("draft_cache_type_k", cfg_draft_cache_type_k);
+        cfg_draft_cache_type_v = config.value("draft_cache_type_v", cfg_draft_cache_type_v);
         cfg_kv_paged_opt = mobiinfer::parse_runtime_kv_paged_json(config);
         cfg_lookahead_horizon = config.value("lookahead_horizon", cfg_lookahead_horizon);
         cfg_hc_fused = config.value("hc_fused", cfg_hc_fused);
@@ -1312,6 +1323,11 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             cfg_cache_type_k = prop;
             cfg_cache_type_v = prop;
             LOGi("debug override: kv_type=%s", prop.c_str());
+        }
+        if (const std::string prop = mobiinfer::android_prop_get("debug.mobiinfer.draft_kv_type"); !prop.empty()) {
+            cfg_draft_cache_type_k = prop;
+            cfg_draft_cache_type_v = prop;
+            LOGi("debug override: draft_kv_type=%s", prop.c_str());
         }
         if (const std::string prop = mobiinfer::android_prop_get("debug.mobiinfer.kvsnap"); !prop.empty()) {
             impl->kvsnap_enabled = (prop != "0" && prop != "false" && prop != "off");
@@ -1604,8 +1620,8 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     probe.low_ram_slimming = !low_vmem && memory_budget_mb <= kLowRamSlimmingMaxBudgetMb;
 
     // Resolve target KV cache quantization (F16 for <=8K on hybrid GDN models, auto Q8_0
-    // for >8K or >=4K on all-attention MiniCPM5 on non-low-VMEM HTP). Draft KV stays F16
-    // because DFlash/DSpark KV injection does not apply Hadamard rotation.
+    // for >8K or >=4K on all-attention MiniCPM5 on non-low-VMEM HTP). Non-SWA DSpark/DFlash
+    // draft KV follows moe_should_use_q8_draft_kv() once spec_type and draft_swa are resolved.
     const ggml_type default_kv_type = moe_should_use_q8_kv(probe.context_size, low_vmem, is_minicpm5)
         ? GGML_TYPE_Q8_0
         : GGML_TYPE_F16;
@@ -1702,6 +1718,26 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     }
     probe.draft_n_max = resolved_n_max;
     probe.draft_swa = (qwen4 && impl->dspark && spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
+    const bool draft_is_dspark_or_dflash =
+        impl->dspark && !mtp_self &&
+        (spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK ||
+         spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
+    const ggml_type default_draft_kv_type =
+        (draft_is_dspark_or_dflash &&
+         moe_should_use_q8_draft_kv(probe.context_size, probe.draft_swa, low_vmem, probe.kv_q8_0))
+        ? GGML_TYPE_Q8_0
+        : GGML_TYPE_F16;
+    ggml_type resolved_draft_kv_k = default_draft_kv_type;
+    ggml_type resolved_draft_kv_v = default_draft_kv_type;
+    if (!cfg_draft_cache_type_k.empty() && !parse_htp_kv_cache_type(cfg_draft_cache_type_k, resolved_draft_kv_k)) {
+        LOGw("MoE runtime: unsupported Hexagon draft_cache_type_k='%s'; using %s",
+             cfg_draft_cache_type_k.c_str(), ggml_type_name(resolved_draft_kv_k));
+    }
+    if (!cfg_draft_cache_type_v.empty() && !parse_htp_kv_cache_type(cfg_draft_cache_type_v, resolved_draft_kv_v)) {
+        LOGw("MoE runtime: unsupported Hexagon draft_cache_type_v='%s'; using %s",
+             cfg_draft_cache_type_v.c_str(), ggml_type_name(resolved_draft_kv_v));
+    }
+    probe.draft_kv_q8_0 = (resolved_draft_kv_k == GGML_TYPE_Q8_0 && resolved_draft_kv_v == GGML_TYPE_Q8_0);
     {
         mobiinfer::DraftDefaultsInput dft_dd{};
         dft_dd.is_dflash    = (spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
@@ -1808,9 +1844,10 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     if (!impl->ready && impl->refresh) {
         impl->refresh = 0;
     }
-    LOGi("MoE memory plan: budget=%dMB ctx=%d kv=%s/%s kv_paged=%d(%u/%u) kv_stream=%d extra_ctx=%.1fMiB layers=%d n_expert=%d slot=%.1fMiB dense=%.2fGiB fixed=%.2fGiB "
+    LOGi("MoE memory plan: budget=%dMB ctx=%d kv=%s/%s dkv=%s/%s kv_paged=%d(%u/%u) kv_stream=%d extra_ctx=%.1fMiB layers=%d n_expert=%d slot=%.1fMiB dense=%.2fGiB fixed=%.2fGiB "
          "pool=%.2fGiB est=%.2fGiB dec_est=%.2fGiB shared_pf=%d -> W=%d (cache=%d + prefetch=%d) ubatch=%d batch=%d banks=%d",
          plan.budget_mb, probe.context_size, ggml_type_name(resolved_kv_k), ggml_type_name(resolved_kv_v),
+         ggml_type_name(resolved_draft_kv_k), ggml_type_name(resolved_draft_kv_v),
          kv_paged_policy.enabled ? 1 : 0, kv_paged_policy.page_size, kv_paged_policy.init_pages,
          plan.kv_streaming ? 1 : 0,
          plan.extra_ctx_bytes / (1024.0 * 1024.0),
@@ -1934,6 +1971,8 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             p.speculative.draft.mparams.path = resolved_draft_path;
             p.speculative.draft.n_gpu_layers = 99;
             p.speculative.draft.devices = p.devices;
+            p.speculative.draft.cache_type_k = resolved_draft_kv_k;
+            p.speculative.draft.cache_type_v = resolved_draft_kv_v;
             p.speculative.draft.n_max = resolved_n_max;
             p.speculative.draft.n_base = resolved_n_base;
             p.speculative.draft.p_min_ext = resolved_p_min_ext;
