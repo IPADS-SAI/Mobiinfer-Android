@@ -790,6 +790,27 @@ void test_ngram_prematch_unit() {
             st.sync_index(ev_cfg, p7);
             CHECK(st.try_draft(ev_cfg, p7, 55, 5, out, inf_ctx));
             CHECK(out.size() >= 2 && out[0] == 110);
+
+            // High verify_row_cost_frac clamp parity (0.65f, matching estimate_total_verify_row_cost_frac):
+            // For a cold borderline 5-gram (p_est = 0.70, min_out = 2 -> EAL(2) = 2.19):
+            //   - at c_row = 0.50: RelTPS(2) = 2.19 / 2.00 = 1.095 >= 1.02 -> HITS
+            //   - at c_row = 0.62: RelTPS(2) = 2.19 / 2.24 = 0.978 < 1.02 -> EV-SKIPPED
+            // (Would have falsely hit under the old 0.50f clamp!)
+            {
+                common_speculative_ngram_state st_clamp{};
+                st_clamp.reset(ev_cfg, p5);
+                common_speculative_ngram_context c50_ctx{};
+                c50_ctx.n_kv                 = 16384;
+                c50_ctx.compute_inflated     = true;
+                c50_ctx.verify_row_cost_frac = 0.50f;
+                CHECK(st_clamp.try_draft(ev_cfg, p5, 44, 6, out, c50_ctx));
+
+                st_clamp.reset(ev_cfg, p5);
+                common_speculative_ngram_context c62_ctx = c50_ctx;
+                c62_ctx.verify_row_cost_frac = 0.62f;
+                CHECK(!st_clamp.try_draft(ev_cfg, p5, 44, 6, out, c62_ctx));
+                CHECK(st_clamp.stats.n_ev_skips == 1);
+            }
         }
     }
 

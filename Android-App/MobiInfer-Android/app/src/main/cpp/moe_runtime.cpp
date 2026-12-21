@@ -135,20 +135,23 @@ static int probe_gguf_draft_n_swa(const std::string & draft_path) {
     uint32_t n_swa = read_u32_key(arch + ".attention.sliding_window");
     const uint32_t n_ctx_train = read_u32_key(arch + ".context_length");
 
-    // Mirror llama-model.cpp LLAMA_DFLASH_SWA runtime override so memory planning and
-    // auto-Q8_0 draft KV selection match the effective runtime SWA window.
+    // Mirror llama-model-config.h / llama-model.cpp LLAMA_DFLASH_SWA runtime override so memory
+    // planning and auto-Q8_0 draft KV selection match the effective runtime SWA window.
     if (arch == "dflash") {
         if (const char * env_swa = std::getenv("LLAMA_DFLASH_SWA"); env_swa && *env_swa) {
             errno = 0;
             char * end = nullptr;
             const long long v = std::strtoll(env_swa, &end, 10);
-            if (errno == 0 && end != env_swa && *end == '\0' && v > 0) {
+            if (end != env_swa) {
+                while (*end && std::isspace(static_cast<unsigned char>(*end))) {
+                    ++end;
+                }
+            }
+            if (errno == 0 && end != env_swa && *end == '\0' &&
+                v > 0 && v <= std::numeric_limits<int32_t>::max()) {
                 uint64_t req = static_cast<uint64_t>(v);
                 if (n_ctx_train > 0 && req > static_cast<uint64_t>(n_ctx_train)) {
                     req = static_cast<uint64_t>(n_ctx_train);
-                }
-                if (req > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
-                    req = static_cast<uint64_t>(std::numeric_limits<int>::max());
                 }
                 n_swa = static_cast<uint32_t>(req);
             }

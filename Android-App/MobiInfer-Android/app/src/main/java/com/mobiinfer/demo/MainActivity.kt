@@ -3895,8 +3895,11 @@ class MainActivity : AppCompatActivity() {
             localApiStatusCapsule.setActivityResumed(true)
         }
         updateDmaPaceMode(resumed = true)
+        LocaleManager.syncOsLocaleIfNeeded(this)
         val currentTag = LocaleManager.currentLanguage(this).tag
-        if (createdWithLocale != null && createdWithLocale != currentTag) {
+        val needsLocaleRecreate = LocaleManager.consumePendingColdStartRecreate() ||
+            (createdWithLocale != null && createdWithLocale != currentTag)
+        if (needsLocaleRecreate) {
             isLocaleRestart = true
             LocaleManager.recreateSeamlessly(this)
             return
