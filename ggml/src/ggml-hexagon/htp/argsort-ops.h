@@ -364,8 +364,16 @@ static inline bool htp_sort_solve_layout(
     while (n_vec_pow2 < n_vec) n_vec_pow2 <<= 1;
 
     uint32_t n_chunks = 1;
-    if (ne00 > 1024) {
+    // Single-row large-k TOP_K (e.g. QSA k=514 on n_blocks=1024..16384):
+    // top_k_hvx_threshold_desc runs in 1 pass without O(N log^2 N) Stage-1/Stage-2 bitonic merge,
+    // and never chunk-split when chunk_elems < 2*k (zero candidate reduction).
+    const bool single_row_threshold_topk =
+        is_top_k && k > 64u && k < ne00 && ne00 <= 16384u;
+    if (ne00 > 1024 && !single_row_threshold_topk) {
         while (n_chunks * 2 <= n_hvx_max && n_chunks * 2 <= n_vec_pow2) {
+            if (is_top_k && k > 64u && ((n_vec_pow2 * 32u) / (n_chunks * 2)) < 2u * k) {
+                break;
+            }
             n_chunks *= 2;
         }
     }

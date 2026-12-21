@@ -377,18 +377,121 @@ typedef struct {
     uint32_t            col_end;
     uint32_t            n_rows_q;
     __fp16 *            vtcm_mask_dst;
+    __fp16 *            vtcm_gather_scratch; // non-NULL whenever use_vgather is true, pointing to unused tail of vtcm_stripe_scratch
     size_t              mask_row_stride;
     size_t              chunk_mask_elems;
     uint32_t            n_chunks;
     const fa_kv_run_t * runs;
     const uint16_t *    chunk_run_begin;
+    bool                split_by_chunk;
+    bool                use_vgather;
 } fa_compact_mask_args_t;
 
-// Pure-HVX L1-staged mask compactor: zero scalar VTCM loads or stores.
-// Each thread compacts a disjoint slice of query rows using 128-byte HVX VTCM loads/stores
-// and L1D-cached 64-element staging buffers.
+// Ultra-fast single-stripe HVX vgather mask compactor (zero scalar VTCM loads/stores):
+// Builds one 32-word (64 halfword = 128B) byte-offset vector per output vector from runs[],
+// then issues batched Q6_vgather_ARMVw across all n_rows_q rows simultaneously!
+// Handles odd-length tail runs (nek1 % 2 != 0) inline via odd_tail + q_keep.
+static __attribute__((noinline)) void fa_compact_mask_vgather_worker(
+        const fa_compact_mask_args_t * args,
+        uint32_t ith,
+        uint32_t ch_begin,
+        uint32_t ch_end) {
+    const uint8_t * const     stripe_buf       = args->stripe_buf;
+    const size_t              stripe_stride    = args->stripe_stride;
+    const uint32_t            n_rows_q         = args->n_rows_q;
+    __fp16 * const            mask_dst         = args->vtcm_mask_dst;
+    __fp16 * const            gather_scratch   = args->vtcm_gather_scratch;
+    const size_t              mask_row_stride  = args->mask_row_stride;
+    const size_t              chunk_mask_elems = args->chunk_mask_elems;
+    const fa_kv_run_t * const runs             = args->runs;
+    const uint16_t * const    chunk_run_begin  = args->chunk_run_begin;
+    const uint32_t            mu               = (uint32_t) (stripe_stride - 1u);
+    HVX_Vector * const        g_slot           = (HVX_Vector *) gather_scratch + (size_t) ith * n_rows_q;
+
+    union {
+        HVX_Vector v;
+        uint32_t   u32[32];
+    } off_buf __attribute__((aligned(128)));
+
+    for (uint32_t ch = ch_begin; ch < ch_end; ++ch) {
+        const uint32_t rb = chunk_run_begin[ch];
+        const uint32_t re = chunk_run_begin[ch + 1u];
+        if (re <= rb) {
+            continue;
+        }
+        __fp16 * const ch_dst = mask_dst + (size_t) ch * chunk_mask_elems;
+
+        uint32_t out_vec_idx = 0u;
+        uint32_t off_cnt     = 0u; // number of 2-elem (4B) word offsets filled in off_buf.u32[0..31]
+        bool     odd_tail    = false;
+        uint32_t odd_s_col   = 0u;
+
+        for (uint32_t ri = rb; ri < re; ++ri) {
+            uint32_t s_col = runs[ri].start;
+            uint32_t rem   = runs[ri].len;
+            if ((rem & 1u) != 0u) {
+                odd_tail  = true;
+                odd_s_col = s_col + rem - 1u;
+                rem      -= 1u;
+            }
+            uint32_t byte_off = s_col * (uint32_t) sizeof(__fp16);
+            uint32_t n_words  = rem >> 1;
+            while (n_words > 0u) {
+                const uint32_t take = MIN(n_words, 32u - off_cnt);
+                uint32_t * restrict op = off_buf.u32 + off_cnt;
+                if (__builtin_expect(take == 2u, 1)) {
+                    op[0] = byte_off;
+                    op[1] = byte_off + 4u;
+                } else {
+                    for (uint32_t k = 0u; k < take; ++k) {
+                        op[k] = byte_off + (k << 2);
+                    }
+                }
+                byte_off += take << 2;
+                off_cnt  += take;
+                n_words  -= take;
+                if (off_cnt == 32u) {
+                    const HVX_Vector v_off = off_buf.v;
+                    for (uint32_t r = 0u; r < n_rows_q; ++r) {
+                        Q6_vgather_ARMVw(g_slot + r, (size_t) (stripe_buf + (size_t) r * stripe_stride), mu, v_off);
+                    }
+                    hvx_gather_sync(g_slot + n_rows_q - 1u);
+                    for (uint32_t r = 0u; r < n_rows_q; ++r) {
+                        *((HVX_Vector *) (ch_dst + (size_t) r * mask_row_stride) + out_vec_idx) = g_slot[r];
+                    }
+                    out_vec_idx++;
+                    off_cnt = 0u;
+                }
+            }
+        }
+
+        if (off_cnt > 0u || odd_tail) {
+            const uint32_t tail_elems = (off_cnt << 1) + (odd_tail ? 1u : 0u);
+            for (uint32_t k = off_cnt; k < 32u; ++k) {
+                off_buf.u32[k] = 0u;
+            }
+            if (odd_tail && off_cnt < 32u) {
+                off_buf.u32[off_cnt] = (odd_s_col & ~1u) * (uint32_t) sizeof(__fp16);
+            }
+            const HVX_Vector     v_off  = off_buf.v;
+            const HVX_VectorPred q_keep = Q6_Q_vsetq2_R(tail_elems * (uint32_t) sizeof(__fp16));
+            for (uint32_t r = 0u; r < n_rows_q; ++r) {
+                Q6_vgather_ARMVw(g_slot + r, (size_t) (stripe_buf + (size_t) r * stripe_stride), mu, v_off);
+            }
+            hvx_gather_sync(g_slot + n_rows_q - 1u);
+            for (uint32_t r = 0u; r < n_rows_q; ++r) {
+                *((HVX_Vector *) (ch_dst + (size_t) r * mask_row_stride) + out_vec_idx) = Q6_V_vand_QV(q_keep, g_slot[r]);
+            }
+        }
+    }
+}
+
+// Pure-HVX L1-staged mask compactor: zero scalar VTCM loads or stores, zero libc memcpy calls.
+// Used for multi-stripe (>=32K) compaction or when gather scratch is unavailable.
 static __attribute__((noinline)) void fa_compact_mask_stripe_worker(
-        const fa_compact_mask_args_t * args, uint32_t r_begin, uint32_t r_end) {
+        const fa_compact_mask_args_t * args,
+        uint32_t r_begin, uint32_t r_end,
+        uint32_t ch_begin, uint32_t ch_end) {
     const uint8_t *     stripe_buf       = args->stripe_buf;
     const size_t        stripe_stride    = args->stripe_stride;
     const uint32_t      col_base         = args->col_base;
@@ -396,18 +499,20 @@ static __attribute__((noinline)) void fa_compact_mask_stripe_worker(
     __fp16 *            vtcm_mask_dst    = args->vtcm_mask_dst;
     const size_t        mask_row_stride  = args->mask_row_stride;
     const size_t        chunk_mask_elems = args->chunk_mask_elems;
-    const uint32_t      n_chunks         = args->n_chunks;
     const fa_kv_run_t * runs             = args->runs;
     const uint16_t *    chunk_run_begin  = args->chunk_run_begin;
 
-    uint16_t in_cache[64]  __attribute__((aligned(128)));
-    uint16_t out_cache[64] __attribute__((aligned(128)));
+    union {
+        HVX_Vector v;
+        uint64_t   u64[16];
+        uint16_t   u16[64];
+    } in_cache __attribute__((aligned(128))), out_cache __attribute__((aligned(128)));
 
     for (uint32_t r = r_begin; r < r_end; ++r) {
         const uint8_t * src_row_base = stripe_buf + (size_t) r * stripe_stride;
         uint32_t        in_cache_vec = 0xffffffffu;
 
-        for (uint32_t ch = 0u; ch < n_chunks; ++ch) {
+        for (uint32_t ch = ch_begin; ch < ch_end; ++ch) {
             const uint32_t rb = chunk_run_begin[ch];
             const uint32_t re = chunk_run_begin[ch + 1u];
 
@@ -442,7 +547,7 @@ static __attribute__((noinline)) void fa_compact_mask_stripe_worker(
                     out_vec_idx = col_off >> 6;
                     out_pos     = col_off & 63u;
                     if (out_pos > 0u) {
-                        *(HVX_Vector *) out_cache = *(const HVX_Vector *) (dst_row_base + (size_t) out_vec_idx * 128u);
+                        out_cache.v = *(const HVX_Vector *) (dst_row_base + (size_t) out_vec_idx * 128u);
                     }
                     started = true;
                 }
@@ -452,18 +557,29 @@ static __attribute__((noinline)) void fa_compact_mask_stripe_worker(
                     const uint32_t sv = s_col >> 6;
                     const uint32_t so = s_col & 63u;
                     if (sv != in_cache_vec) {
-                        *(HVX_Vector *) in_cache = *(const HVX_Vector *) (src_row_base + (size_t) sv * 128u);
-                        in_cache_vec             = sv;
+                        in_cache.v   = *(const HVX_Vector *) (src_row_base + (size_t) sv * 128u);
+                        in_cache_vec = sv;
                     }
                     const uint32_t avail_in  = 64u - so;
                     const uint32_t avail_out = 64u - out_pos;
-                    uint32_t       n_copy    = MIN(rem, MIN(avail_in, avail_out));
-                    memcpy(out_cache + out_pos, in_cache + so, (size_t) n_copy * sizeof(uint16_t));
+                    const uint32_t n_copy    = MIN(rem, MIN(avail_in, avail_out));
+                    if (__builtin_expect(((so | out_pos | n_copy) & 3u) == 0u, 1)) {
+                        const uint32_t s64_i = so >> 2;
+                        const uint32_t d64_i = out_pos >> 2;
+                        const uint32_t n4    = n_copy >> 2;
+                        for (uint32_t k = 0u; k < n4; ++k) {
+                            out_cache.u64[d64_i + k] = in_cache.u64[s64_i + k];
+                        }
+                    } else {
+                        for (uint32_t k = 0u; k < n_copy; ++k) {
+                            out_cache.u16[out_pos + k] = in_cache.u16[so + k];
+                        }
+                    }
                     s_col   += n_copy;
                     out_pos += n_copy;
                     rem     -= n_copy;
                     if (out_pos == 64u) {
-                        *(HVX_Vector *) (dst_row_base + (size_t) out_vec_idx * 128u) = *(const HVX_Vector *) out_cache;
+                        *(HVX_Vector *) (dst_row_base + (size_t) out_vec_idx * 128u) = out_cache.v;
                         out_vec_idx++;
                         out_pos = 0u;
                     }
@@ -471,8 +587,10 @@ static __attribute__((noinline)) void fa_compact_mask_stripe_worker(
                 col_off += rl;
             }
             if (started && out_pos > 0u) {
-                memset(out_cache + out_pos, 0, (size_t) (64u - out_pos) * sizeof(uint16_t));
-                *(HVX_Vector *) (dst_row_base + (size_t) out_vec_idx * 128u) = *(const HVX_Vector *) out_cache;
+                for (uint32_t k = out_pos; k < 64u; ++k) {
+                    out_cache.u16[k] = 0u;
+                }
+                *(HVX_Vector *) (dst_row_base + (size_t) out_vec_idx * 128u) = out_cache.v;
             }
         }
     }
@@ -481,11 +599,213 @@ static __attribute__((noinline)) void fa_compact_mask_stripe_worker(
 static void fa_compact_mask_stripe_thread(const htp_thread_t * th, unsigned int n, unsigned int i, void * data) {
     (void) th;
     const fa_compact_mask_args_t * args = (const fa_compact_mask_args_t *) data;
+    if (args->use_vgather) {
+        const uint32_t per = (args->n_chunks + n - 1u) / n;
+        const uint32_t c0  = i * per;
+        const uint32_t c1  = MIN(c0 + per, args->n_chunks);
+        if (c0 < c1) {
+            fa_compact_mask_vgather_worker(args, i, c0, c1);
+        }
+        return;
+    }
+    if (args->split_by_chunk) {
+        const uint32_t total = args->n_rows_q * args->n_chunks;
+        const uint32_t per   = (total + n - 1u) / n;
+        const uint32_t t0    = i * per;
+        const uint32_t t1    = MIN(t0 + per, total);
+        for (uint32_t t = t0; t < t1; ++t) {
+            const uint32_t r  = t / args->n_chunks;
+            const uint32_t ch = t - r * args->n_chunks;
+            fa_compact_mask_stripe_worker(args, r, r + 1u, ch, ch + 1u);
+        }
+        return;
+    }
     const uint32_t rows_per_t = (args->n_rows_q + n - 1u) / n;
     const uint32_t r_begin    = i * rows_per_t;
     const uint32_t r_end      = MIN(r_begin + rows_per_t, args->n_rows_q);
     if (r_begin < r_end) {
-        fa_compact_mask_stripe_worker(args, r_begin, r_end);
+        fa_compact_mask_stripe_worker(args, r_begin, r_end, 0u, args->n_chunks);
+    }
+}
+
+// Cap single stripe width at 32K cols (512 HVX vectors = 8192 block-4s = 1024 B bitmap) so
+// Pass-1 bitmap and per-vector dense summary stay tiny in L1D with zero extra VTCM.
+#define FA_SPARSE_MAX_STRIPE_COLS 32768u
+#define FA_SPARSE_MAX_STRIPE_VECS (FA_SPARSE_MAX_STRIPE_COLS / 64u)
+
+// Halfword LUT mapping each 4-column block (4 halfwords) in a 64-col HVX vector to bit (1<<b).
+static const uint16_t fa_blk4_bit_lut[64] __attribute__((aligned(128))) = {
+    0x0001, 0x0001, 0x0001, 0x0001, 0x0002, 0x0002, 0x0002, 0x0002,
+    0x0004, 0x0004, 0x0004, 0x0004, 0x0008, 0x0008, 0x0008, 0x0008,
+    0x0010, 0x0010, 0x0010, 0x0010, 0x0020, 0x0020, 0x0020, 0x0020,
+    0x0040, 0x0040, 0x0040, 0x0040, 0x0080, 0x0080, 0x0080, 0x0080,
+    0x0100, 0x0100, 0x0100, 0x0100, 0x0200, 0x0200, 0x0200, 0x0200,
+    0x0400, 0x0400, 0x0400, 0x0400, 0x0800, 0x0800, 0x0800, 0x0800,
+    0x1000, 0x1000, 0x1000, 0x1000, 0x2000, 0x2000, 0x2000, 0x2000,
+    0x4000, 0x4000, 0x4000, 0x4000, 0x8000, 0x8000, 0x8000, 0x8000,
+};
+
+typedef struct {
+    const uint8_t * stripe_buf;
+    size_t          stripe_stride;
+    uint32_t        stripe_cols;
+    uint32_t        n_rows_q;
+    uint32_t        n_vecs;
+    bool            need_bitmap;
+    bool            need_dense_flags;
+    uint16_t *      out_blk4_u16;   // [n_vecs] 16-bit block-4 activity mask per 64-col vector
+    uint8_t *       out_vec_flags;  // [n_vecs] bit0=any_not_ninf, bit1=any_nz_abs
+} fa_scan_stripe_args_t;
+
+// Pure-HVX Pass-1 stripe scanner: packs 2x64=128 columns (32 block-4s) per single 32-bit
+// horizontal reduction with zero scalar VTCM accesses and zero HVX spills.
+static __attribute__((noinline)) void fa_scan_stripe_worker(
+        const fa_scan_stripe_args_t * args, uint32_t v_begin, uint32_t v_end) {
+    const uint8_t * const stripe_buf       = args->stripe_buf;
+    const size_t          stripe_stride    = args->stripe_stride;
+    const uint32_t        stripe_cols      = args->stripe_cols;
+    const uint32_t        n_rows_q         = args->n_rows_q;
+    const bool            need_bitmap      = args->need_bitmap;
+    const bool            need_dense_flags = args->need_dense_flags;
+    uint16_t * const      out_blk4_u16     = args->out_blk4_u16;
+    uint8_t * const       out_vec_flags    = args->out_vec_flags;
+
+    const HVX_Vector v_threshold = Q6_Vh_vsplat_R(0xcc00);  // fp16 -16.0
+    const HVX_Vector v_ninf      = Q6_Vh_vsplat_R(0xfc00);
+    const HVX_Vector v_abs_mask  = Q6_Vh_vsplat_R(0x7fff);
+    const HVX_Vector v_bit_lut   = *(const HVX_Vector *) fa_blk4_bit_lut;
+    const HVX_Vector v_lo16      = Q6_V_vsplat_R(0x0000ffff);
+    const HVX_Vector v_hi16      = Q6_V_vsplat_R((int32_t) 0xffff0000u);
+
+    uint32_t v = v_begin;
+    for (; v + 1u < v_end; v += 2u) {
+        const uint32_t c0    = v << 6;
+        const uint32_t val0  = MIN(64u, stripe_cols - c0);
+        const uint32_t c1    = c0 + 64u;
+        const uint32_t val1  = MIN(64u, stripe_cols - c1);
+
+        const HVX_Vector m0_0 = *(const HVX_Vector *) (stripe_buf + (size_t) c0 * sizeof(__fp16));
+        const HVX_Vector m1_0 = *(const HVX_Vector *) (stripe_buf + (size_t) c1 * sizeof(__fp16));
+
+        HVX_VectorPred q_any0 = need_bitmap ? Q6_Q_vcmp_gt_VhfVhf(m0_0, v_threshold) : Q6_Q_vsetq_R(0);
+        HVX_VectorPred q_any1 = need_bitmap ? Q6_Q_vcmp_gt_VhfVhf(m1_0, v_threshold) : Q6_Q_vsetq_R(0);
+        HVX_Vector     or0 = m0_0, and0 = m0_0;
+        HVX_Vector     or1 = m1_0, and1 = m1_0;
+
+        for (uint32_t r = 1u; r < n_rows_q; ++r) {
+            const uint8_t *  rbase = stripe_buf + (size_t) r * stripe_stride;
+            const HVX_Vector vm0   = *(const HVX_Vector *) (rbase + (size_t) c0 * sizeof(__fp16));
+            const HVX_Vector vm1   = *(const HVX_Vector *) (rbase + (size_t) c1 * sizeof(__fp16));
+            if (need_bitmap) {
+                q_any0 = Q6_Q_or_QQ(q_any0, Q6_Q_vcmp_gt_VhfVhf(vm0, v_threshold));
+                q_any1 = Q6_Q_or_QQ(q_any1, Q6_Q_vcmp_gt_VhfVhf(vm1, v_threshold));
+            }
+            if (need_dense_flags) {
+                or0  = Q6_V_vor_VV(or0, vm0);
+                and0 = Q6_V_vand_VV(and0, vm0);
+                or1  = Q6_V_vor_VV(or1, vm1);
+                and1 = Q6_V_vand_VV(and1, vm1);
+            }
+        }
+
+        if (need_bitmap) {
+            if (val0 < 64u) {
+                q_any0 = Q6_Q_and_QQ(q_any0, Q6_Q_vsetq2_R(val0 * sizeof(__fp16)));
+            }
+            if (val1 < 64u) {
+                q_any1 = Q6_Q_and_QQ(q_any1, Q6_Q_vsetq2_R(val1 * sizeof(__fp16)));
+            }
+            const HVX_Vector b0  = Q6_V_vand_QV(q_any0, v_bit_lut);
+            const HVX_Vector b1  = Q6_V_vand_QV(q_any1, v_bit_lut);
+            // Pair adjacent halfwords within each 32-bit word: even halfword (lo16) holds b0,
+            // odd halfword (hi16) holds b1 -> single 32-word OR reduction packs both 16-bit masks.
+            const HVX_Vector t0  = Q6_V_vor_VV(b0, Q6_V_vror_VR(b0, 2));
+            const HVX_Vector t1  = Q6_V_vor_VV(b1, Q6_V_vror_VR(b1, 126));
+            HVX_Vector       v01 = Q6_V_vor_VV(Q6_V_vand_VV(t0, v_lo16), Q6_V_vand_VV(t1, v_hi16));
+            v01 = Q6_V_vor_VV(v01, Q6_V_vror_VR(v01, 64));
+            v01 = Q6_V_vor_VV(v01, Q6_V_vror_VR(v01, 32));
+            v01 = Q6_V_vor_VV(v01, Q6_V_vror_VR(v01, 16));
+            v01 = Q6_V_vor_VV(v01, Q6_V_vror_VR(v01, 8));
+            v01 = Q6_V_vor_VV(v01, Q6_V_vror_VR(v01, 4));
+            const uint32_t m32 = (uint32_t) Q6_R_vextract_VR(v01, 0);
+            out_blk4_u16[v + 0u] = (uint16_t) (m32 & 0xffffu);
+            out_blk4_u16[v + 1u] = (uint16_t) (m32 >> 16);
+        }
+
+        if (need_dense_flags) {
+            HVX_Vector nn0 = Q6_V_vor_VV(Q6_V_vxor_VV(or0, v_ninf), Q6_V_vxor_VV(and0, v_ninf));
+            HVX_Vector nz0 = Q6_V_vand_VV(or0, v_abs_mask);
+            if (val0 < 64u) {
+                const HVX_VectorPred qt = Q6_Q_vsetq2_R(val0 * sizeof(__fp16));
+                nn0 = Q6_V_vand_QV(qt, nn0);
+                nz0 = Q6_V_vand_QV(qt, nz0);
+            }
+            out_vec_flags[v + 0u] = (uint8_t) ((fa_vec_any_nz(nn0) ? 1u : 0u) | (fa_vec_any_nz(nz0) ? 2u : 0u));
+
+            HVX_Vector nn1 = Q6_V_vor_VV(Q6_V_vxor_VV(or1, v_ninf), Q6_V_vxor_VV(and1, v_ninf));
+            HVX_Vector nz1 = Q6_V_vand_VV(or1, v_abs_mask);
+            if (val1 < 64u) {
+                const HVX_VectorPred qt = Q6_Q_vsetq2_R(val1 * sizeof(__fp16));
+                nn1 = Q6_V_vand_QV(qt, nn1);
+                nz1 = Q6_V_vand_QV(qt, nz1);
+            }
+            out_vec_flags[v + 1u] = (uint8_t) ((fa_vec_any_nz(nn1) ? 1u : 0u) | (fa_vec_any_nz(nz1) ? 2u : 0u));
+        }
+    }
+
+    if (v < v_end) {
+        const uint32_t   c0   = v << 6;
+        const uint32_t   val0 = MIN(64u, stripe_cols - c0);
+        const HVX_Vector m0_0 = *(const HVX_Vector *) (stripe_buf + (size_t) c0 * sizeof(__fp16));
+        HVX_VectorPred   q_any0 = need_bitmap ? Q6_Q_vcmp_gt_VhfVhf(m0_0, v_threshold) : Q6_Q_vsetq_R(0);
+        HVX_Vector       or0 = m0_0, and0 = m0_0;
+        for (uint32_t r = 1u; r < n_rows_q; ++r) {
+            const HVX_Vector vm0 = *(const HVX_Vector *) (stripe_buf + (size_t) r * stripe_stride + (size_t) c0 * sizeof(__fp16));
+            if (need_bitmap) {
+                q_any0 = Q6_Q_or_QQ(q_any0, Q6_Q_vcmp_gt_VhfVhf(vm0, v_threshold));
+            }
+            if (need_dense_flags) {
+                or0  = Q6_V_vor_VV(or0, vm0);
+                and0 = Q6_V_vand_VV(and0, vm0);
+            }
+        }
+        if (need_bitmap) {
+            if (val0 < 64u) {
+                q_any0 = Q6_Q_and_QQ(q_any0, Q6_Q_vsetq2_R(val0 * sizeof(__fp16)));
+            }
+            const HVX_Vector b0 = Q6_V_vand_QV(q_any0, v_bit_lut);
+            HVX_Vector       t0 = Q6_V_vand_VV(Q6_V_vor_VV(b0, Q6_V_vror_VR(b0, 2)), v_lo16);
+            t0 = Q6_V_vor_VV(t0, Q6_V_vror_VR(t0, 64));
+            t0 = Q6_V_vor_VV(t0, Q6_V_vror_VR(t0, 32));
+            t0 = Q6_V_vor_VV(t0, Q6_V_vror_VR(t0, 16));
+            t0 = Q6_V_vor_VV(t0, Q6_V_vror_VR(t0, 8));
+            t0 = Q6_V_vor_VV(t0, Q6_V_vror_VR(t0, 4));
+            out_blk4_u16[v] = (uint16_t) ((uint32_t) Q6_R_vextract_VR(t0, 0) & 0xffffu);
+        }
+        if (need_dense_flags) {
+            HVX_Vector nn0 = Q6_V_vor_VV(Q6_V_vxor_VV(or0, v_ninf), Q6_V_vxor_VV(and0, v_ninf));
+            HVX_Vector nz0 = Q6_V_vand_VV(or0, v_abs_mask);
+            if (val0 < 64u) {
+                const HVX_VectorPred qt = Q6_Q_vsetq2_R(val0 * sizeof(__fp16));
+                nn0 = Q6_V_vand_QV(qt, nn0);
+                nz0 = Q6_V_vand_QV(qt, nz0);
+            }
+            out_vec_flags[v] = (uint8_t) ((fa_vec_any_nz(nn0) ? 1u : 0u) | (fa_vec_any_nz(nz0) ? 2u : 0u));
+        }
+    }
+}
+
+static void fa_scan_stripe_thread(const htp_thread_t * th, unsigned int n, unsigned int i, void * data) {
+    (void) th;
+    const fa_scan_stripe_args_t * args = (const fa_scan_stripe_args_t *) data;
+    const uint32_t pairs = (args->n_vecs + 1u) >> 1;
+    const uint32_t per   = (pairs + n - 1u) / n;
+    const uint32_t p0    = i * per;
+    const uint32_t p1    = MIN(p0 + per, pairs);
+    const uint32_t v0    = p0 << 1;
+    const uint32_t v1    = MIN(p1 << 1, args->n_vecs);
+    if (v0 < v1) {
+        fa_scan_stripe_worker(args, v0, v1);
     }
 }
 
@@ -611,7 +931,8 @@ static __attribute__((noinline)) uint32_t fa_scan_compact_sparse_runs(
 
     const size_t max_row_stride_cap = MIN((stripe_scratch_bytes / n_rows_q) & ~(size_t) 127u,
                                           (size_t) DMA_MAX_2D_ROW_SIZE & ~(size_t) 127u);
-    uint32_t     max_stripe_cols    = (uint32_t) ((max_row_stride_cap / sizeof(__fp16)) & ~(size_t) 63u);
+    uint32_t     max_stripe_cols    = MIN((uint32_t) FA_SPARSE_MAX_STRIPE_COLS,
+                                          (uint32_t) ((max_row_stride_cap / sizeof(__fp16)) & ~(size_t) 63u));
     if (max_stripe_cols < 64u || (n_rows_q > 1u && mask->nb[1] > DMA_MAX_2D_ROW_SIZE)) {
         return 0u;
     }
@@ -620,19 +941,15 @@ static __attribute__((noinline)) uint32_t fa_scan_compact_sparse_runs(
         out_active_blocks != NULL && out_block_all_zero != NULL &&
         out_n_active_blocks != NULL && out_dense_scanned != NULL &&
         n_kv_blocks > 1u && n_kv_blocks <= FA_MAX_KV_BLOCKS &&
-        max_stripe_cols >= Bc;
+        ((Bc & 63u) == 0u) && max_stripe_cols >= Bc;
     if (can_emit_blocks) {
         max_stripe_cols = (max_stripe_cols / Bc) * Bc;
         memset(out_block_all_zero, 0, ((size_t) ((n_kv_blocks + 31u) >> 5)) * sizeof(uint32_t));
     }
 
-    const dma_addr_t m_row_base  = mask->data +
-                                   (dma_addr_t) q_start * mask->nb[1] +
-                                   (dma_addr_t) im3 * mask->nb[3];
-    const HVX_Vector v_threshold = Q6_Vh_vsplat_R(0xcc00);  // fp16 -16.0 (matches fa_softmax_fast_masked)
-    const HVX_Vector v_ones      = Q6_Vh_vsplat_R(0xffff);
-    const HVX_Vector v_ninf      = Q6_Vh_vsplat_R(0xfc00);
-    const HVX_Vector v_abs_mask  = Q6_Vh_vsplat_R(0x7fff);
+    const dma_addr_t m_row_base = mask->data +
+                                  (dma_addr_t) q_start * mask->nb[1] +
+                                  (dma_addr_t) im3 * mask->nb[3];
 
     uint32_t cur_chunk      = 0u;
     uint32_t cur_chunk_cols = 0u;
@@ -648,11 +965,18 @@ static __attribute__((noinline)) uint32_t fa_scan_compact_sparse_runs(
     uint32_t        last_stripe_cols   = 0u;
     chunk_run_begin[0]                 = 0u;
 
-    // ---- Pass 1: unified HVX mask scan (sparse run coalescing + dense active/all-zero blocks) ----
+    union {
+        uint64_t u64[(FA_SPARSE_MAX_STRIPE_VECS + 4u) / 4u];
+        uint16_t u16[FA_SPARSE_MAX_STRIPE_VECS + 4u];
+    } blk4_buf;
+    uint8_t vec_flags[FA_SPARSE_MAX_STRIPE_VECS];
+
+    // ---- Pass 1: multi-threaded HVX bitmap scan + 64-bit ctzll run coalescing ----
     for (uint32_t col_base = 0u; col_base < nek1; col_base += max_stripe_cols) {
         const uint32_t stripe_cols   = MIN(max_stripe_cols, nek1 - col_base);
         const size_t   stripe_bytes  = (size_t) stripe_cols * sizeof(__fp16);
         const size_t   stripe_stride = hex_round_up(stripe_bytes, 128);
+        const uint32_t n_vecs        = (stripe_cols + 63u) >> 6;
 
         const dma_addr_t m_src = m_row_base + (dma_addr_t) col_base * sizeof(__fp16);
         dma_queue_push(dma_q, dma_make_data(vtcm_stripe_scratch, m_src),
@@ -665,90 +989,124 @@ static __attribute__((noinline)) uint32_t fa_scan_compact_sparse_runs(
         last_stripe_cols   = stripe_cols;
         n_stripes++;
 
-        bool     in_run      = false;
-        uint32_t run_start   = 0u;
-        uint32_t run_end_act = 0u;
-        uint32_t gap_blk4    = 0u;
+        fa_scan_stripe_args_t sargs = {
+            stripe_buf, stripe_stride, stripe_cols, n_rows_q, n_vecs,
+            sparse_ok, can_emit_blocks, blk4_buf.u16, vec_flags
+        };
+        const uint32_t n_pairs        = (n_vecs + 1u) >> 1;
+        const uint32_t n_scan_threads = (hvx_queue != NULL && n_hvx > 1u && n_pairs >= 8u)
+            ? MIN(n_hvx, n_pairs >> 2)
+            : 1u;
+        if (n_scan_threads > 1u) {
+            work_queue_run(hvx_queue, fa_scan_stripe_thread, &sargs, n_scan_threads);
+        } else {
+            fa_scan_stripe_worker(&sargs, 0u, n_vecs);
+        }
 
-        const uint32_t blk_begin = can_emit_blocks ? (col_base / Bc) : 0u;
-        const uint32_t blk_end   = can_emit_blocks ? MIN(n_kv_blocks, blk_begin + (stripe_cols + Bc - 1u) / Bc) : 1u;
-
-        for (uint32_t blk = blk_begin; blk < blk_end; ++blk) {
-            const uint32_t c_begin = can_emit_blocks ? ((blk - blk_begin) * Bc) : 0u;
-            const uint32_t c_end   = can_emit_blocks ? MIN(c_begin + Bc, stripe_cols) : stripe_cols;
-
-            if (!sparse_ok) {
-                // Mid-run bailout already proved this block is dense: finish active/all-zero
-                // classification in pure HVX without blk4 scalar bookkeeping or a 2nd mask DMA.
-                HVX_Vector v_blk_not_ninf = Q6_V_vzero();
-                HVX_Vector v_blk_nz_abs   = Q6_V_vzero();
-                for (uint32_t c_rel = c_begin; c_rel < c_end; c_rel += 64u) {
-                    const uint32_t valid_cols = MIN(64u, c_end - c_rel);
-                    HVX_Vector     v_col_or   = *(const HVX_Vector *) (stripe_buf + (size_t) c_rel * sizeof(__fp16));
-                    HVX_Vector     v_col_and  = v_col_or;
-                    for (uint32_t r = 1u; r < n_rows_q; ++r) {
-                        const HVX_Vector vm = *(const HVX_Vector *) (stripe_buf + (size_t) r * stripe_stride + (size_t) c_rel * sizeof(__fp16));
-                        v_col_or  = Q6_V_vor_VV(v_col_or, vm);
-                        v_col_and = Q6_V_vand_VV(v_col_and, vm);
-                    }
-                    HVX_Vector v_col_nn = Q6_V_vor_VV(Q6_V_vxor_VV(v_col_or, v_ninf), Q6_V_vxor_VV(v_col_and, v_ninf));
-                    HVX_Vector v_col_nz = Q6_V_vand_VV(v_col_or, v_abs_mask);
-                    if (valid_cols < 64u) {
-                        const HVX_VectorPred q_tail = Q6_Q_vsetq2_R(valid_cols * sizeof(__fp16));
-                        v_col_nn = Q6_V_vand_QV(q_tail, v_col_nn);
-                        v_col_nz = Q6_V_vand_QV(q_tail, v_col_nz);
-                    }
-                    v_blk_not_ninf = Q6_V_vor_VV(v_blk_not_ninf, v_col_nn);
-                    v_blk_nz_abs   = Q6_V_vor_VV(v_blk_nz_abs, v_col_nz);
+        if (can_emit_blocks) {
+            const uint32_t blk_begin = col_base / Bc;
+            const uint32_t blk_end   = MIN(n_kv_blocks, blk_begin + (stripe_cols + Bc - 1u) / Bc);
+            for (uint32_t blk = blk_begin; blk < blk_end; ++blk) {
+                const uint32_t c_begin = (blk - blk_begin) * Bc;
+                const uint32_t c_end   = MIN(c_begin + Bc, stripe_cols);
+                const uint32_t v0      = c_begin >> 6;
+                const uint32_t v1      = (c_end + 63u) >> 6;
+                uint32_t       agg     = 0u;
+                for (uint32_t vi = v0; vi < v1; ++vi) {
+                    agg |= vec_flags[vi];
                 }
-                if (fa_vec_any_nz(v_blk_not_ninf)) {
+                if (agg & 1u) {
                     out_active_blocks[n_dense_active++] = (uint16_t) blk;
-                    if (!fa_vec_any_nz(v_blk_nz_abs)) {
+                    if ((agg & 2u) == 0u) {
                         out_block_all_zero[blk >> 5] |= (1u << (blk & 31u));
                     }
                 }
-                continue;
             }
+        }
 
-            HVX_Vector v_blk_not_ninf = Q6_V_vzero();
-            HVX_Vector v_blk_nz_abs   = Q6_V_vzero();
+        if (!sparse_ok) {
+            continue;
+        }
 
-            for (uint32_t c_rel = c_begin; c_rel < c_end; c_rel += 64u) {
-                const uint32_t   valid_cols = MIN(64u, c_end - c_rel);
-                const HVX_Vector vm0        = *(const HVX_Vector *) (stripe_buf + (size_t) c_rel * sizeof(__fp16));
-                HVX_VectorPred   q_any      = Q6_Q_vcmp_gt_VhfVhf(vm0, v_threshold);
-                HVX_Vector       v_col_or   = vm0;
-                HVX_Vector       v_col_and  = vm0;
-                for (uint32_t r = 1u; r < n_rows_q; ++r) {
-                    const HVX_Vector vm = *(const HVX_Vector *) (stripe_buf + (size_t) r * stripe_stride + (size_t) c_rel * sizeof(__fp16));
-                    q_any     = Q6_Q_or_QQ(q_any, Q6_Q_vcmp_gt_VhfVhf(vm, v_threshold));
-                    v_col_or  = Q6_V_vor_VV(v_col_or, vm);
-                    v_col_and = Q6_V_vand_VV(v_col_and, vm);
+        // Zero trailing u16s to the next 64-bit word boundary (4 u16s = 64 block-4s = 256 cols).
+        const uint32_t n_words = (n_vecs + 3u) >> 2;
+        for (uint32_t vi = n_vecs; vi < (n_words << 2); ++vi) {
+            blk4_buf.u16[vi] = 0u;
+        }
+
+        const uint64_t * const bmp = blk4_buf.u64;
+        bool     in_run      = false;
+        uint32_t run_start_b = 0u;
+        uint32_t run_end_b   = 0u;
+
+        // Inline fast-path for emitting a run without stack-arg call overhead to fa_append_sparse_run.
+        // Falls back to fa_append_sparse_run only on chunk rollover / multi-chunk split.
+        #define FA_EMIT_SPARSE_RUN(gstart_, rlen_)                                                     \
+            do {                                                                                       \
+                const uint32_t _gs = (gstart_);                                                        \
+                const uint32_t _rl = (rlen_);                                                          \
+                if (__builtin_expect(cur_chunk_runs < max_runs_per_chk &&                              \
+                                     cur_chunk_cols + _rl <= Bc &&                                     \
+                                     tot_runs < FA_SPARSE_MAX_RUNS &&                                  \
+                                     tot_active + _rl < max_active_budget, 1)) {                       \
+                    runs[tot_runs].start = _gs;                                                        \
+                    runs[tot_runs].len   = (uint16_t) _rl;                                             \
+                    runs[tot_runs].pad   = 0u;                                                         \
+                    tot_runs++;                                                                        \
+                    cur_chunk_runs++;                                                                  \
+                    cur_chunk_cols += _rl;                                                             \
+                    tot_active     += _rl;                                                             \
+                } else if (!fa_append_sparse_run(_gs, _rl,                                             \
+                                                 Bc, max_chunks, max_runs_per_chk, max_active_budget,  \
+                                                 runs, chunk_run_begin, chunk_kv_rows,                 \
+                                                 &cur_chunk, &cur_chunk_cols, &cur_chunk_runs,         \
+                                                 &tot_runs, &tot_active)) {                            \
+                    if (!can_emit_blocks) {                                                            \
+                        return 0u;                                                                     \
+                    }                                                                                  \
+                    sparse_ok = false;                                                                 \
+                }                                                                                      \
+            } while (0)
+
+        if (gap_bridge_blk4 <= 2u) {
+            // Exact bitwise gap bridging (<= 2 zero bits) + O(runs) hardware ctzll extraction.
+            for (uint32_t w = 0u; w < n_words && sparse_ok; ++w) {
+                const uint64_t m  = bmp[w];
+                uint64_t       bw = m;
+                if (gap_bridge_blk4 >= 1u) {
+                    const uint64_t prev1 = (w > 0u) ? (bmp[w - 1u] >> 63) : 0ull;
+                    const uint64_t next1 = (w + 1u < n_words) ? (bmp[w + 1u] << 63) : 0ull;
+                    const uint64_t shl1  = (m << 1) | prev1;
+                    const uint64_t shr1  = (m >> 1) | next1;
+                    bw |= (shl1 & shr1);
+                    if (gap_bridge_blk4 == 2u) {
+                        const uint64_t prev2 = (w > 0u) ? (bmp[w - 1u] >> 62) : 0ull;
+                        const uint64_t next2 = (w + 1u < n_words) ? (bmp[w + 1u] << 62) : 0ull;
+                        const uint64_t shl2  = (m << 2) | prev2;
+                        const uint64_t shr2  = (m >> 2) | next2;
+                        bw |= (shl1 & shr2) | (shl2 & shr1);
+                    }
                 }
-                HVX_Vector v_col_nn = Q6_V_vor_VV(Q6_V_vxor_VV(v_col_or, v_ninf), Q6_V_vxor_VV(v_col_and, v_ninf));
-                HVX_Vector v_col_nz = Q6_V_vand_VV(v_col_or, v_abs_mask);
-                if (valid_cols < 64u) {
-                    const HVX_VectorPred q_tail = Q6_Q_vsetq2_R(valid_cols * sizeof(__fp16));
-                    q_any    = Q6_Q_and_QQ(q_any, q_tail);
-                    v_col_nn = Q6_V_vand_QV(q_tail, v_col_nn);
-                    v_col_nz = Q6_V_vand_QV(q_tail, v_col_nz);
-                }
-                v_blk_not_ninf = Q6_V_vor_VV(v_blk_not_ninf, v_col_nn);
-                v_blk_nz_abs   = Q6_V_vor_VV(v_blk_nz_abs, v_col_nz);
 
-                if (!sparse_ok) {
+                const uint32_t w_base = w << 6;
+                if (bw == 0ull) {
+                    if (in_run) {
+                        const uint32_t cs = run_start_b << 2;
+                        const uint32_t ce = MIN(run_end_b << 2, stripe_cols);
+                        FA_EMIT_SPARSE_RUN(col_base + cs, ce - cs);
+                        in_run = false;
+                    }
                     continue;
                 }
-
-                // Fast path A: all 64 columns are +/-0.0h -> all 64 columns active without scalar blk4 loop.
-                if (valid_cols == 64u && !fa_vec_any_nz(v_col_nz)) {
+                if (bw == ~0ull) {
                     if (!in_run) {
-                        run_start = c_rel;
-                        in_run    = true;
+                        run_start_b = w_base;
+                        in_run      = true;
                     }
-                    run_end_act = c_rel + 64u;
-                    gap_blk4    = 0u;
-                    if (tot_active + (run_end_act - run_start) >= max_active_budget) {
+                    run_end_b = w_base + 64u;
+                    const uint32_t cs = run_start_b << 2;
+                    const uint32_t ce = MIN(run_end_b << 2, stripe_cols);
+                    if (tot_active + (ce - cs) >= max_active_budget) {
                         if (!can_emit_blocks) {
                             return 0u;
                         }
@@ -757,92 +1115,87 @@ static __attribute__((noinline)) uint32_t fa_scan_compact_sparse_runs(
                     continue;
                 }
 
-                const HVX_Vector v_act_mask = Q6_V_vand_QV(q_any, v_ones);
-                const uint32_t   n_blk4     = (valid_cols + 3u) >> 2;
-
-                // Fast path B: all columns in this 64-col vector are inactive (-inf) -> skip scalar blk4 loop.
-                if (!fa_vec_any_nz(v_act_mask)) {
-                    if (in_run) {
-                        gap_blk4 += n_blk4;
-                        if (gap_blk4 > gap_bridge_blk4) {
-                            if (!fa_append_sparse_run(col_base + run_start, run_end_act - run_start,
-                                                      Bc, max_chunks, max_runs_per_chk, max_active_budget,
-                                                      runs, chunk_run_begin, chunk_kv_rows,
-                                                      &cur_chunk, &cur_chunk_cols, &cur_chunk_runs,
-                                                      &tot_runs, &tot_active)) {
-                                if (!can_emit_blocks) {
-                                    return 0u;
-                                }
-                                sparse_ok = false;
-                            }
-                            in_run   = false;
-                            gap_blk4 = 0u;
-                        }
+                uint32_t pos = 0u;
+                if (in_run) {
+                    if ((bw & 1ull) != 0ull) {
+                        const uint32_t len1 = (uint32_t) __builtin_ctzll(~bw);
+                        run_end_b = w_base + len1;
+                        pos       = len1;
                     }
-                    continue;
+                    const uint32_t cs = run_start_b << 2;
+                    const uint32_t ce = MIN(run_end_b << 2, stripe_cols);
+                    FA_EMIT_SPARSE_RUN(col_base + cs, ce - cs);
+                    if (!sparse_ok) {
+                        break;
+                    }
+                    in_run = false;
                 }
 
-                uint64_t blk4_u64[16] __attribute__((aligned(128)));
-                *(HVX_Vector *) blk4_u64 = v_act_mask;
-
-                for (uint32_t b = 0u; b < n_blk4; ++b) {
-                    const uint32_t b_col = c_rel + (b << 2);
-                    const uint32_t b_end = MIN(b_col + 4u, c_end);
-                    if (blk4_u64[b] != 0ull) {
-                        if (!in_run) {
-                            run_start = b_col;
-                            in_run    = true;
-                        }
-                        run_end_act = b_end;
-                        gap_blk4    = 0u;
-                        if (tot_active + (run_end_act - run_start) >= max_active_budget) {
+                uint64_t rem = bw >> pos;
+                while (rem != 0ull) {
+                    const uint32_t z0 = (uint32_t) __builtin_ctzll(rem);
+                    pos += z0;
+                    rem >>= z0;
+                    if (rem == (~0ull >> pos)) {
+                        // Run reaches bit 63 and may continue into w + 1.
+                        run_start_b = w_base + pos;
+                        run_end_b   = w_base + 64u;
+                        in_run      = true;
+                        const uint32_t cs = run_start_b << 2;
+                        const uint32_t ce = MIN(run_end_b << 2, stripe_cols);
+                        if (tot_active + (ce - cs) >= max_active_budget) {
                             if (!can_emit_blocks) {
                                 return 0u;
                             }
                             sparse_ok = false;
-                            break;
                         }
-                    } else if (in_run) {
-                        gap_blk4++;
-                        if (gap_blk4 > gap_bridge_blk4) {
-                            if (!fa_append_sparse_run(col_base + run_start, run_end_act - run_start,
-                                                      Bc, max_chunks, max_runs_per_chk, max_active_budget,
-                                                      runs, chunk_run_begin, chunk_kv_rows,
-                                                      &cur_chunk, &cur_chunk_cols, &cur_chunk_runs,
-                                                      &tot_runs, &tot_active)) {
-                                if (!can_emit_blocks) {
-                                    return 0u;
-                                }
-                                sparse_ok = false;
-                                break;
-                            }
-                            in_run   = false;
-                            gap_blk4 = 0u;
-                        }
+                        break;
                     }
+                    const uint32_t len1 = (uint32_t) __builtin_ctzll(~rem);
+                    const uint32_t cs   = (w_base + pos) << 2;
+                    const uint32_t ce   = MIN((w_base + pos + len1) << 2, stripe_cols);
+                    FA_EMIT_SPARSE_RUN(col_base + cs, ce - cs);
+                    if (!sparse_ok) {
+                        break;
+                    }
+                    pos += len1;
+                    rem >>= len1;
                 }
             }
-
-            if (can_emit_blocks && fa_vec_any_nz(v_blk_not_ninf)) {
-                out_active_blocks[n_dense_active++] = (uint16_t) blk;
-                if (!fa_vec_any_nz(v_blk_nz_abs)) {
-                    out_block_all_zero[blk >> 5] |= (1u << (blk & 31u));
+        } else {
+            // General fallback for gap_bridge_blk4 > 2.
+            for (uint32_t w = 0u; w < n_words && sparse_ok; ++w) {
+                uint64_t m = bmp[w];
+                const uint32_t w_base = w << 6;
+                while (m != 0ull) {
+                    const uint32_t b0 = w_base + (uint32_t) __builtin_ctzll(m);
+                    m &= m - 1ull;
+                    if (!in_run) {
+                        run_start_b = b0;
+                        run_end_b   = b0 + 1u;
+                        in_run      = true;
+                    } else if (b0 - run_end_b <= gap_bridge_blk4) {
+                        run_end_b = b0 + 1u;
+                    } else {
+                        const uint32_t cs = run_start_b << 2;
+                        const uint32_t ce = MIN(run_end_b << 2, stripe_cols);
+                        FA_EMIT_SPARSE_RUN(col_base + cs, ce - cs);
+                        if (!sparse_ok) {
+                            break;
+                        }
+                        run_start_b = b0;
+                        run_end_b   = b0 + 1u;
+                    }
                 }
             }
         }
 
         if (sparse_ok && in_run) {
-            if (!fa_append_sparse_run(col_base + run_start, run_end_act - run_start,
-                                      Bc, max_chunks, max_runs_per_chk, max_active_budget,
-                                      runs, chunk_run_begin, chunk_kv_rows,
-                                      &cur_chunk, &cur_chunk_cols, &cur_chunk_runs,
-                                      &tot_runs, &tot_active)) {
-                if (!can_emit_blocks) {
-                    return 0u;
-                }
-                sparse_ok = false;
-            }
+            const uint32_t cs = run_start_b << 2;
+            const uint32_t ce = MIN(run_end_b << 2, stripe_cols);
+            FA_EMIT_SPARSE_RUN(col_base + cs, ce - cs);
         }
+        #undef FA_EMIT_SPARSE_RUN
     }
 
     if (!sparse_ok) {
@@ -888,22 +1241,51 @@ static __attribute__((noinline)) uint32_t fa_scan_compact_sparse_runs(
         *out_mask_base = active_mask_dst;
     }
 
-    // ---- Pass 2: pure-HVX L1-staged mask compaction (zero scalar VTCM accesses) ----
-    const uint32_t n_compact_threads = (hvx_queue != NULL && n_hvx > 1u && n_rows_q >= 4u)
-        ? MIN(n_hvx, n_rows_q)
+    // ---- Pass 2: batched-row HVX vgather compaction (single-stripe) or L1D fallback (multi-stripe) ----
+    // Stage vgather targets in the unused low-VTCM tail of vtcm_stripe_scratch (same VTCM window
+    // as stripe_buf) so vgather works identically for both VTCM (>2 MiB offsets) and DDR destinations.
+    const uint32_t n_vg_threads = (hvx_queue != NULL && n_hvx > 1u && cur_chunk > 1u)
+        ? MIN(n_hvx, cur_chunk)
+        : 1u;
+    const size_t stripe_used_bytes    = (size_t) n_rows_q * last_stripe_stride;
+    const size_t gather_scratch_bytes = (size_t) n_vg_threads * n_rows_q * 128u;
+    const bool   use_vgather          = (n_stripes == 1u) &&
+        (last_stripe_stride >= 128u) &&
+        ((Bc & 1u) == 0u) &&
+        ((mask_row_stride & 63u) == 0u) &&
+        (stripe_used_bytes + gather_scratch_bytes <= stripe_scratch_bytes);
+
+    if (use_vgather) {
+        __fp16 * const gather_scratch = (__fp16 *) ((uint8_t *) vtcm_stripe_scratch + stripe_used_bytes);
+        fa_compact_mask_args_t cargs  = {
+            last_stripe_buf, last_stripe_stride, last_col_base, last_col_base + last_stripe_cols,
+            n_rows_q, active_mask_dst, gather_scratch,
+            mask_row_stride, chunk_mask_elems, cur_chunk, runs, chunk_run_begin,
+            false, true
+        };
+        if (n_vg_threads > 1u) {
+            work_queue_run(hvx_queue, fa_compact_mask_stripe_thread, &cargs, n_vg_threads);
+        } else {
+            fa_compact_mask_vgather_worker(&cargs, 0u, 0u, cur_chunk);
+        }
+        return cur_chunk;
+    }
+
+    const bool     split_by_chunk    = (n_rows_q < 4u && cur_chunk > 1u);
+    const uint32_t n_compact_threads = (hvx_queue != NULL && n_hvx > 1u)
+        ? (split_by_chunk ? MIN(n_hvx, n_rows_q * cur_chunk) : ((n_rows_q >= 2u) ? MIN(n_hvx, n_rows_q) : 1u))
         : 1u;
 
     if (n_stripes == 1u) {
-        // Single-stripe fast path (nek1 <= max_stripe_cols, e.g. <= 30,720 at sub_Br=16):
-        // last_stripe_buf still holds the full mask in VTCM — zero extra DMAs!
         fa_compact_mask_args_t cargs = {
             last_stripe_buf, last_stripe_stride, last_col_base, last_col_base + last_stripe_cols,
-            n_rows_q, active_mask_dst, mask_row_stride, chunk_mask_elems, cur_chunk, runs, chunk_run_begin
+            n_rows_q, active_mask_dst, NULL, mask_row_stride, chunk_mask_elems, cur_chunk, runs, chunk_run_begin,
+            split_by_chunk, false
         };
         if (n_compact_threads > 1u) {
             work_queue_run(hvx_queue, fa_compact_mask_stripe_thread, &cargs, n_compact_threads);
         } else {
-            fa_compact_mask_stripe_worker(&cargs, 0u, n_rows_q);
+            fa_compact_mask_stripe_worker(&cargs, 0u, n_rows_q, 0u, cur_chunk);
         }
     } else {
         // Multi-stripe path (e.g. 32K..128K): re-DMA only stripes that contain at least 1 run.
@@ -925,12 +1307,13 @@ static __attribute__((noinline)) uint32_t fa_scan_compact_sparse_runs(
 
             fa_compact_mask_args_t cargs = {
                 stripe_buf, stripe_stride, col_base, col_end,
-                n_rows_q, active_mask_dst, mask_row_stride, chunk_mask_elems, cur_chunk, runs, chunk_run_begin
+                n_rows_q, active_mask_dst, NULL, mask_row_stride, chunk_mask_elems, cur_chunk, runs, chunk_run_begin,
+                split_by_chunk, false
             };
             if (n_compact_threads > 1u) {
                 work_queue_run(hvx_queue, fa_compact_mask_stripe_thread, &cargs, n_compact_threads);
             } else {
-                fa_compact_mask_stripe_worker(&cargs, 0u, n_rows_q);
+                fa_compact_mask_stripe_worker(&cargs, 0u, n_rows_q, 0u, cur_chunk);
             }
         }
     }

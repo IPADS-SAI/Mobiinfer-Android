@@ -793,25 +793,93 @@ static inline HVX_Vector hvx_eq_masks32_tail(
     return hvx_fold_or(hvx_fold_or(c[0], c[1]), hvx_fold_or(c[2], c[3]));
 }
 
-// Decoupled 64-bit hardware loop0 emitter: skips zero masks in O(1), fast-paths dense all-1
-// 64-element blocks, and uses known-trip-count popcountll for zero branch mispredictions.
-static inline int32_t * top_k_emit_mask64(int32_t * restrict out_p, uint64_t m64, uint32_t base) {
+// L1D-staged 128-byte HVX emitter for top_k_hvx_threshold_keys_desc:
+// eliminates per-index scalar stores to uncached HW VTCM (~15-20x faster emission).
+typedef struct {
+    int32_t * dst_base;
+    uint32_t  emitted;
+    uint32_t  buf_cnt;
+    bool      aligned;
+    union {
+        HVX_Vector v;
+        int32_t    i32[32];
+    } buf __attribute__((aligned(VLEN)));
+} top_k_vtcm_emit_t;
+
+static inline void top_k_emit_init(top_k_vtcm_emit_t * em, int32_t * dst) {
+    em->dst_base = dst;
+    em->emitted  = 0u;
+    em->buf_cnt  = 0u;
+    em->aligned  = (((uintptr_t) dst & 127u) == 0u);
+}
+
+static inline void top_k_emit_flush_full(top_k_vtcm_emit_t * em) {
+    int32_t *        out = em->dst_base + em->emitted;
+    const HVX_Vector v   = em->buf.v;
+    if (em->aligned) {
+        *(HVX_Vector *) out = v;
+    } else {
+        *(HVX_UVector *) out = v;
+    }
+    em->emitted += 32u;
+    em->buf_cnt  = 0u;
+}
+
+static inline void top_k_emit_push(top_k_vtcm_emit_t * em, int32_t val) {
+    em->buf.i32[em->buf_cnt++] = val;
+    if (em->buf_cnt == 32u) {
+        top_k_emit_flush_full(em);
+    }
+}
+
+static inline void top_k_emit_flush_tail(top_k_vtcm_emit_t * em) {
+    if (em->buf_cnt > 0u) {
+        int32_t *        out = em->dst_base + em->emitted;
+        const HVX_Vector v   = em->buf.v;
+        const uint32_t   nb  = em->buf_cnt * (uint32_t) sizeof(int32_t);
+        if (em->aligned) {
+            hvx_vec_store_a((void *) out, nb, v);
+        } else {
+            hvx_vec_store_u((void *) out, nb, v);
+        }
+        em->emitted += em->buf_cnt;
+        em->buf_cnt  = 0u;
+    }
+}
+
+static inline uint32_t top_k_emit_count(const top_k_vtcm_emit_t * em) {
+    return em->emitted + em->buf_cnt;
+}
+
+// Decoupled 64-bit hardware loop0 emitter into L1D staging buffer: skips zero masks in O(1),
+// fast-paths dense all-1 64-element blocks and no-flush sub-32 masks, and flushes 128-byte HVX vectors to VTCM.
+static inline void top_k_emit_mask64(top_k_vtcm_emit_t * em, uint64_t m64, uint32_t base) {
     if (m64 == 0ull) {
-        return out_p;
+        return;
     }
     if (m64 == ~0ull) {
         for (uint32_t i = 0u; i < 64u; ++i) {
-            out_p[i] = (int32_t) (base + i);
+            top_k_emit_push(em, (int32_t) (base + i));
         }
-        return out_p + 64u;
+        return;
     }
-    const uint32_t pc = (uint32_t) __builtin_popcountll(m64);
+    const uint32_t pc  = (uint32_t) __builtin_popcountll(m64);
+    const uint32_t cnt = em->buf_cnt;
+    if (cnt + pc < 32u) {
+        int32_t * restrict dst = em->buf.i32 + cnt;
+        for (uint32_t t = 0u; t < pc; ++t) {
+            const uint32_t l = (uint32_t) __builtin_ctzll(m64);
+            m64 &= m64 - 1ull;
+            dst[t] = (int32_t) (base + l);
+        }
+        em->buf_cnt = cnt + pc;
+        return;
+    }
     for (uint32_t t = 0u; t < pc; ++t) {
         const uint32_t l = (uint32_t) __builtin_ctzll(m64);
         m64 &= m64 - 1ull;
-        out_p[t] = (int32_t) (base + l);
+        top_k_emit_push(em, (int32_t) (base + l));
     }
-    return out_p + pc;
 }
 
 static __attribute__((noinline)) void top_k_f32_to_key_u32_buf(
@@ -961,7 +1029,7 @@ static __attribute__((noinline)) void top_k_hvx_threshold_keys_desc(
     //  1) O(1) out-of-range skip when cand > max_key (cnt == 0) or cand <= min_key (cnt == n),
     //  2) 2x-wider 64-lane uint16 search for bit >= 16 when keys16_opt is provided,
     //  3) exact bracket early-exit once (cnt_ge_lo - cnt_gt_hi) <= 128 elements.
-    enum { TOP_K_BRACKET_MAX = 128, TOP_K_CHUNK_VECS = 128 };
+    enum { TOP_K_BRACKET_MAX = 128, TOP_K_CHUNK_VECS = 64 };
     const int top_bit = 31 - __builtin_clz(diff);
     uint32_t thr = (top_bit == 31) ? 0u : (min_key & ~((1u << (top_bit + 1)) - 1u));
     uint32_t hi  = (top_bit == 31) ? 0xffffffffu : (thr | ((1u << (top_bit + 1)) - 1u));
@@ -1041,17 +1109,22 @@ static __attribute__((noinline)) void top_k_hvx_threshold_keys_desc(
         }
     }
 
-    // Decoupled chunked (128-vector = 4096-elem) mask-tree + 64-bit hardware loop0 emission:
-    // stack footprint stays strictly <= 2 KiB (< 0xf80 limit) for arbitrary N (up to 1M+).
+    // Decoupled chunked (64-vector = 2048-elem) mask-tree + 64-bit hardware loop0 emission
+    // via 128B L1D staging buffer (zero scalar VTCM stores; stack strictly < 0xf80 for any N).
     uint32_t __attribute__((aligned(VLEN))) m0_buf[TOP_K_CHUNK_VECS];
     uint32_t __attribute__((aligned(VLEN))) m1_buf[TOP_K_CHUNK_VECS];
-    int32_t * out_p = indices;
+    top_k_vtcm_emit_t em;
+    top_k_emit_init(&em, indices);
 
     if (stop_bit >= 0) {
         const HVX_Vector v_lo_m1 = Q6_V_vsplat_R((int32_t) (thr - 1u));
         const HVX_Vector v_hi    = Q6_V_vsplat_R((int32_t) hi);
         uint32_t br_keys[TOP_K_BRACKET_MAX];
         int32_t  br_idxs[TOP_K_BRACKET_MAX];
+        union {
+            HVX_Vector v[2];
+            uint32_t   u32[64];
+        } k64_buf __attribute__((aligned(VLEN)));
         uint32_t n_br = 0u;
 
         for (uint32_t j0 = 0; j0 < n_vecs; j0 += TOP_K_CHUNK_VECS) {
@@ -1084,12 +1157,18 @@ static __attribute__((noinline)) void top_k_hvx_threshold_keys_desc(
                 const uint32_t base   = (j0 + v) << 5;
                 const uint64_t m_ab64 = ((uint64_t) m1_buf[v + 1u] << 32) | (uint64_t) m1_buf[v];
                 uint64_t       m_br64 = m_ge64 ^ m_ab64;
-                out_p = top_k_emit_mask64(out_p, m_ab64, base);
+                top_k_emit_mask64(&em, m_ab64, base);
                 if (__builtin_expect(m_br64 != 0ull, 0)) {
+                    if (m_br64 & 0xffffffffull) {
+                        k64_buf.v[0] = kvecs[j0 + v];
+                    }
+                    if ((m_br64 >> 32) != 0ull) {
+                        k64_buf.v[1] = kvecs[j0 + v + 1u];
+                    }
                     while (m_br64 != 0ull) {
                         const uint32_t l = (uint32_t) __builtin_ctzll(m_br64);
                         m_br64 &= m_br64 - 1ull;
-                        br_keys[n_br] = keys[base + l];
+                        br_keys[n_br] = k64_buf.u32[l];
                         br_idxs[n_br] = (int32_t) (base + l);
                         n_br++;
                     }
@@ -1097,7 +1176,7 @@ static __attribute__((noinline)) void top_k_hvx_threshold_keys_desc(
             }
         }
 
-        uint32_t out = (uint32_t) (out_p - indices);
+        uint32_t out = top_k_emit_count(&em);
         const uint32_t rem_k = k - out;
         for (int b2 = stop_bit - 1; b2 >= 0; --b2) {
             const uint32_t cand = thr | (1u << b2);
@@ -1114,16 +1193,17 @@ static __attribute__((noinline)) void top_k_hvx_threshold_keys_desc(
         }
         for (uint32_t i = 0; i < n_br; ++i) {
             if (br_keys[i] > thr) {
-                *out_p++ = br_idxs[i];
+                top_k_emit_push(&em, br_idxs[i]);
                 out++;
             }
         }
         for (uint32_t i = 0; i < n_br && out < k; ++i) {
             if (br_keys[i] == thr) {
-                *out_p++ = br_idxs[i];
+                top_k_emit_push(&em, br_idxs[i]);
                 out++;
             }
         }
+        top_k_emit_flush_tail(&em);
         return;
     }
 
@@ -1150,9 +1230,10 @@ static __attribute__((noinline)) void top_k_hvx_threshold_keys_desc(
             }
             for (uint32_t v = 0u; v < nv; v += 2u) {
                 const uint64_t m64 = ((uint64_t) m0_buf[v + 1u] << 32) | (uint64_t) m0_buf[v];
-                out_p = top_k_emit_mask64(out_p, m64, (j0 + v) << 5);
+                top_k_emit_mask64(&em, m64, (j0 + v) << 5);
             }
         }
+        top_k_emit_flush_tail(&em);
         return;
     }
 
@@ -1186,7 +1267,7 @@ static __attribute__((noinline)) void top_k_hvx_threshold_keys_desc(
             for (uint32_t v = 0u; v < nv; v += 2u) {
                 const uint32_t base   = (j0 + v) << 5;
                 const uint64_t m_gt64 = ((uint64_t) m0_buf[v + 1u] << 32) | (uint64_t) m0_buf[v];
-                out_p = top_k_emit_mask64(out_p, m_gt64, base);
+                top_k_emit_mask64(&em, m_gt64, base);
                 if (eq_cnt < 64u) {
                     uint64_t m_eq64 = ((uint64_t) m1_buf[v + 1u] << 32) | (uint64_t) m1_buf[v];
                     while (m_eq64 != 0ull && eq_cnt < 64u) {
@@ -1211,16 +1292,16 @@ static __attribute__((noinline)) void top_k_hvx_threshold_keys_desc(
             }
             for (uint32_t v = 0u; v < nv; v += 2u) {
                 const uint64_t m_gt64 = ((uint64_t) m0_buf[v + 1u] << 32) | (uint64_t) m0_buf[v];
-                out_p = top_k_emit_mask64(out_p, m_gt64, (j0 + v) << 5);
+                top_k_emit_mask64(&em, m_gt64, (j0 + v) << 5);
             }
         }
     }
 
-    uint32_t out = (uint32_t) (out_p - indices);
+    uint32_t out = top_k_emit_count(&em);
     if (out < k) {
         const uint32_t take = MIN(k - out, eq_cnt);
         for (uint32_t i = 0; i < take; ++i) {
-            *out_p++ = eq_buf[i];
+            top_k_emit_push(&em, eq_buf[i]);
         }
         out += take;
     }
@@ -1255,13 +1336,13 @@ static __attribute__((noinline)) void top_k_hvx_threshold_keys_desc(
                 for (uint32_t t = 0u; t < take; ++t) {
                     const uint32_t l = (uint32_t) __builtin_ctzll(m_eq64);
                     m_eq64 &= m_eq64 - 1ull;
-                    out_p[t] = (int32_t) (base + l);
+                    top_k_emit_push(&em, (int32_t) (base + l));
                 }
-                out_p += take;
-                out   += take;
+                out += take;
             }
         }
     }
+    top_k_emit_flush_tail(&em);
 }
 
 static __attribute__((noinline)) void top_k_hvx_threshold_desc(
@@ -2546,7 +2627,7 @@ static inline void compute_row_sort(
         if (htp_sort_is_small_top_k_scan(is_top_k, ne00, k)) {
             float out_v[64];
             top_k_scan(cur_values, ne00, k, out_v, cur_indices);
-        } else if (k > 64 && ne00 > 1024 && k < ne00) {
+        } else if (k > 64 && ne00 >= 256 && k < ne00) {
             top_k_hvx_threshold_desc(cur_values, cur_indices, ne00, k);
         } else if (ne00 == 256 && k > 0 && k <= 32) {
             top_k_small_256_hvx(cur_values, cur_indices, k);
@@ -3186,15 +3267,17 @@ static int op_sort_common(struct htp_ops_context * octx, bool is_top_k) {
     mctx.row_start        = row_start;
     mctx.row_end          = row_end;
 
-    uint32_t dst_row_bytes = (uint32_t) dst_row_size;
-    uint32_t rows_per_chunk = 0;
-    htp_tensor_mdev_rows_per_chunk(dst, sizeof(int32_t), dst_row_bytes, &rows_per_chunk);
-    if (rows_per_chunk == 0) {
-        rows_per_chunk = 1;
-    }
     uint32_t dr = fastdiv(nrows + octx->n_hvx - 1, &octx->n_hvx_div);
-    if (rows_per_chunk > 1) {
-        dr = hex_round_up(dr, rows_per_chunk);
+    if (octx->ctx->mdev.count > 1) {
+        // Multi-device row partitions keep dst_row_bytes 128B-aligned; single-device workers
+        // write dst strictly via HW DMA (exempt from CPU L2 128B cache-line sharing), so
+        // non-128B-aligned k (e.g. QSA k=514 = 2056 B) stays fully parallel across M rows.
+        uint32_t dst_row_bytes = (uint32_t) dst_row_size;
+        uint32_t rows_per_chunk = 0;
+        htp_tensor_mdev_rows_per_chunk(dst, sizeof(int32_t), dst_row_bytes, &rows_per_chunk);
+        if (rows_per_chunk > 1) {
+            dr = hex_round_up(dr, rows_per_chunk);
+        }
     }
     mctx.nrows_per_hvx = dr;
 
