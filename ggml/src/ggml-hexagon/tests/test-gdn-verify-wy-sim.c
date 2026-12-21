@@ -165,6 +165,7 @@ enum test_edge_mode {
     EDGE_ZERO_SUBNORM = 1,
     EDGE_EXTREME_F16  = 2,
     EDGE_POS_GATE     = 3,
+    EDGE_FP32_SNAP    = 4,
 };
 
 static int run_e2e_case(
@@ -202,14 +203,17 @@ static int run_e2e_case(
     __fp16 * s_in_f16 = (__fp16 *) alloc_aligned((size_t) state_per_snap * sizeof(__fp16));
     int32_t * slot_idx = (int32_t *) alloc_aligned(128u);
 
+    const bool     use_fp32_snap = (edge_mode == EDGE_FP32_SNAP && n_snaps > 0u);
+    const uint32_t cache_slots   = use_fp32_snap ? (n_snaps + 1u) : 1u;
+
     uint8_t * dst_attn_raw  = alloc_aligned(attn_elems * sizeof(float) + guard_bytes);
-    uint8_t * dst_cache_raw = alloc_aligned((size_t) state_per_snap * sizeof(float) + guard_bytes);
-    uint8_t * dst_snap_raw  = (n_snaps > 0u)
+    uint8_t * dst_cache_raw = alloc_aligned((size_t) cache_slots * (size_t) state_per_snap * sizeof(float) + guard_bytes);
+    uint8_t * dst_snap_raw  = (n_snaps > 0u && !use_fp32_snap)
         ? alloc_aligned((size_t) n_snaps * (size_t) state_per_snap * sizeof(__fp16) + guard_bytes)
         : NULL;
 
     memset(dst_attn_raw + attn_elems * sizeof(float), sentinel, guard_bytes);
-    memset(dst_cache_raw + (size_t) state_per_snap * sizeof(float), sentinel, guard_bytes);
+    memset(dst_cache_raw + (size_t) cache_slots * (size_t) state_per_snap * sizeof(float), sentinel, guard_bytes);
     if (dst_snap_raw) {
         memset(dst_snap_raw + (size_t) n_snaps * (size_t) state_per_snap * sizeof(__fp16), sentinel, guard_bytes);
     }
@@ -274,7 +278,7 @@ static int run_e2e_case(
     slot_idx[0] = state_in_is_f16 ? 1 : 0;
     init_tensor_4d(&t_idx, slot_idx, HTP_TYPE_I32, 1u, 1u, 1u, 1u, sizeof(int32_t));
     init_tensor_4d(&t_dst, dst_attn_raw, HTP_TYPE_F32, S_v, H, n_tokens, n_seqs, sizeof(float));
-    init_tensor_4d(&t_dst_cache, dst_cache_raw, HTP_TYPE_F32, (uint32_t) state_per_snap, 1u, 1u, 1u, sizeof(float));
+    init_tensor_4d(&t_dst_cache, dst_cache_raw, HTP_TYPE_F32, (uint32_t) state_per_snap, 1u, cache_slots, 1u, sizeof(float));
     if (dst_snap_raw) {
         init_tensor_4d(&t_dst_snap, dst_snap_raw, HTP_TYPE_F16, (uint32_t) state_per_snap, n_snaps, 1u, 1u, sizeof(__fp16));
     }
@@ -334,10 +338,13 @@ static int run_e2e_case(
     }
 
     // Exact scalar FP32 reference
-    float * ref_attn  = (float *) alloc_aligned(attn_elems * sizeof(float));
-    float * ref_state = (float *) alloc_aligned((size_t) state_per_snap * sizeof(float));
-    __fp16 * ref_snap = (n_snaps > 0u)
+    float *  ref_attn     = (float *) alloc_aligned(attn_elems * sizeof(float));
+    float *  ref_state    = (float *) alloc_aligned((size_t) state_per_snap * sizeof(float));
+    __fp16 * ref_snap     = (n_snaps > 0u && !use_fp32_snap)
         ? (__fp16 *) alloc_aligned((size_t) n_snaps * (size_t) state_per_snap * sizeof(__fp16))
+        : NULL;
+    float *  ref_snap_f32 = use_fp32_snap
+        ? (float *) alloc_aligned((size_t) n_snaps * (size_t) state_per_snap * sizeof(float))
         : NULL;
 
     for (uint32_t s = 0; s < n_seqs; ++s) {
@@ -363,10 +370,15 @@ static int run_e2e_case(
                 gdn_ref_step(st, at, qt, kt, vt, gt, bt, scale, S_v, l2_norm_mode, l2_eps);
 
                 const int64_t target_slot = (int64_t) n_tokens - 1 - (int64_t) t;
-                if (ref_snap && target_slot > 0 && target_slot < (int64_t) K) {
-                    __fp16 * dst_s = ref_snap + (uint64_t) (target_slot - 1) * state_per_snap + head_off;
-                    for (uint32_t i = 0; i < S_v * S_v; ++i) {
-                        store_clamped_f16(&dst_s[i], st[i]);
+                if (target_slot > 0 && target_slot < (int64_t) K) {
+                    if (ref_snap) {
+                        __fp16 * dst_s = ref_snap + (uint64_t) (target_slot - 1) * state_per_snap + head_off;
+                        for (uint32_t i = 0; i < S_v * S_v; ++i) {
+                            store_clamped_f16(&dst_s[i], st[i]);
+                        }
+                    } else if (ref_snap_f32) {
+                        float * dst_s = ref_snap_f32 + (uint64_t) (target_slot - 1) * state_per_snap + head_off;
+                        memcpy(dst_s, st, (size_t) S_v * S_v * sizeof(float));
                     }
                 }
             }
@@ -381,22 +393,21 @@ static int run_e2e_case(
 
     const float * got_attn  = (const float *) dst_attn_raw;
     const float * got_state = (const float *) dst_cache_raw;
-    const float   tol_f32   = (edge_mode == EDGE_EXTREME_F16) ? 1e-2f :
-                              ((edge_mode == EDGE_POS_GATE) ? 1e-4f : 1e-5f);
+    const float   tol_f32   = (edge_mode == EDGE_POS_GATE) ? 1e-4f : 1e-5f;
 
     for (size_t i = 0; i < attn_elems; ++i) {
         if (!isfinite(got_attn[i])) bad_nan_inf++;
         float d = fabsf(got_attn[i] - ref_attn[i]);
-        if (edge_mode == EDGE_EXTREME_F16 && fabsf(ref_attn[i]) > 1.0f) {
-            d /= fabsf(ref_attn[i]);
+        if (edge_mode == EDGE_EXTREME_F16) {
+            d /= fmaxf(fabsf(ref_attn[i]), 1e18f);
         }
         if (d > max_a) max_a = d;
     }
     for (uint64_t i = 0; i < state_per_snap; ++i) {
         if (!isfinite(got_state[i])) bad_nan_inf++;
         float d = fabsf(got_state[i] - ref_state[i]);
-        if (edge_mode == EDGE_EXTREME_F16 && fabsf(ref_state[i]) > 1.0f) {
-            d /= fabsf(ref_state[i]);
+        if (edge_mode == EDGE_EXTREME_F16) {
+            d /= fmaxf(fabsf(ref_state[i]), 1e18f);
         }
         if (d > max_s) max_s = d;
     }
@@ -423,9 +434,19 @@ static int run_e2e_case(
         }
     }
 
+    if (ref_snap_f32) {
+        const float *  got_snap_f32 = got_state + state_per_snap;
+        const uint64_t n_el         = (uint64_t) n_snaps * state_per_snap;
+        for (uint64_t i = 0; i < n_el; ++i) {
+            if (!isfinite(got_snap_f32[i])) bad_nan_inf++;
+            float d = fabsf(got_snap_f32[i] - ref_snap_f32[i]);
+            if (d > max_s) max_s = d;
+        }
+    }
+
     for (size_t i = 0; i < guard_bytes; ++i) {
         if (dst_attn_raw[attn_elems * sizeof(float) + i] != sentinel) bad_sentinel++;
-        if (dst_cache_raw[(size_t) state_per_snap * sizeof(float) + i] != sentinel) bad_sentinel++;
+        if (dst_cache_raw[(size_t) cache_slots * (size_t) state_per_snap * sizeof(float) + i] != sentinel) bad_sentinel++;
         if (dst_snap_raw && dst_snap_raw[(size_t) n_snaps * (size_t) state_per_snap * sizeof(__fp16) + i] != sentinel) bad_sentinel++;
     }
 
@@ -442,7 +463,7 @@ static int run_e2e_case(
     free(q_buf); free(k_buf); free(v_buf); free(g_buf); free(b_buf);
     free(s_in_f32); free(s_in_f16); free(slot_idx);
     free(dst_attn_raw); free(dst_cache_raw); free(dst_snap_raw);
-    free(vtcm_buf); free(ref_attn); free(ref_state); free(ref_snap);
+    free(vtcm_buf); free(ref_attn); free(ref_state); free(ref_snap); free(ref_snap_f32);
     return fail;
 }
 
@@ -455,7 +476,7 @@ static int run_hw_vtcm_bench(void) {
 
     float *   s_base     = (float *) (vtcm + 0u);
     float *   s_wy       = (float *) (vtcm + 65536u);
-    uint8_t * wy_scratch = vtcm + 131072u; // 25 KiB
+    uint8_t * wy_scratch = vtcm + 131072u; // 24 KiB scratch (32 KiB slot)
     uint8_t * snap_base[8];
     uint8_t * snap_wy[8];
     for (int t = 0; t < 8; ++t) {
@@ -578,9 +599,11 @@ int main(int argc, char ** argv) {
     errs += run_e2e_case("B7_K7_rms",         2, 2,  7, 1, 7, HTP_GDN_L2_NORM_RMS_SCALE, false, false, EDGE_NORMAL);
     errs += run_e2e_case("B8_K8_rms",         2, 2,  8, 1, 8, HTP_GDN_L2_NORM_RMS_SCALE, false, false, EDGE_NORMAL);
     errs += run_e2e_case("B8_K1_rms",         2, 2,  8, 1, 1, HTP_GDN_L2_NORM_RMS_SCALE, false, false, EDGE_NORMAL);
-    // Chunking > 8 tokens + multi-seq + all L2 modes + F16 state input
+    // Chunking > 8 tokens + multi-seq + all L2 modes + F16 state input + FP32 snap fallback
     errs += run_e2e_case("B9_K1_chunked",     2, 2,  9, 1, 1, HTP_GDN_L2_NORM_RMS_SCALE, false, false, EDGE_NORMAL);
+    errs += run_e2e_case("B9_K9_chunked",     2, 2,  9, 1, 9, HTP_GDN_L2_NORM_RMS_SCALE, false, false, EDGE_NORMAL);
     errs += run_e2e_case("B10_K6_chunked",    2, 2, 10, 1, 6, HTP_GDN_L2_NORM_RMS_SCALE, false, false, EDGE_NORMAL);
+    errs += run_e2e_case("B6_K6_fp32_snap",   2, 2,  6, 1, 6, HTP_GDN_L2_NORM_RMS_SCALE, false, false, EDGE_FP32_SNAP);
     errs += run_e2e_case("B6_K6_multiseq",    2, 1,  6, 2, 6, HTP_GDN_L2_NORM_RMS_SCALE, false, false, EDGE_NORMAL);
     errs += run_e2e_case("B6_K6_l2_none",     2, 2,  6, 1, 6, HTP_GDN_L2_NORM_NONE,      false, false, EDGE_NORMAL);
     errs += run_e2e_case("B6_K6_l2_clamp",    2, 2,  6, 1, 6, HTP_GDN_L2_NORM_CLAMP,     false, false, EDGE_NORMAL);

@@ -263,6 +263,41 @@ for sym in syms:
         raise SystemExit(f"ERROR [{arch}]: {sym} has cur_qf32={cur_qf32}")
     if sp != 0 or loop_st != 0:
         raise SystemExit(f"ERROR [{arch}]: {sym} has HVX stack spill sp={sp} loop_st={loop_st}")
+
+# Audit stack frames of worker thread and WY block orchestrator (16 KiB QuRT stack budget)
+stack_syms = [
+    ("gdn_wy_step_block_128", 0x1800),
+    ("gated_delta_net_f32_pp_thread", 0x1800),
+]
+for sym, max_frame in stack_syms:
+    dis = subprocess.check_output([objdump, "-d", f"--disassemble-symbols={sym}", elf], text=True)
+    if f"<{sym}>:" not in dis:
+        raise SystemExit(f"ERROR [{arch}]: missing symbol {sym} (inlined?)")
+    if "#0x5082" in dis:
+        raise SystemExit(f"ERROR [{arch}]: {sym} contains forbidden #0x5082 qf16 literal")
+    xqf = len(re.findall(r"xqf32", dis, re.I))
+    if xqf != 0:
+        raise SystemExit(f"ERROR [{arch}]: {sym} contains XQF32 ({xqf})")
+    cur_qf32 = 0
+    pkt = []
+    for line in dis.splitlines():
+        if "{" in line:
+            pkt = [line]
+        elif pkt:
+            pkt.append(line)
+        if "}" in line and pkt:
+            txt = "\n".join(pkt)
+            mc = re.search(r"\b(v\d+)\.cur\s*=\s*vmem\(", txt)
+            if mc and re.search(rf"\b{mc.group(1)}\.qf32\b", txt):
+                cur_qf32 += 1
+            pkt = []
+    af_hex = next((m.group(1) for m in [re.search(r"allocframe\(#(0x[0-9a-f]+)\)", dis)] if m), "0x0")
+    af_val = int(af_hex, 16)
+    print(f"  STACK [{arch}] {sym:30s}: frame={af_hex:6s} (limit<=0x{max_frame:x}) cur_qf32={cur_qf32} xqf={xqf}")
+    if cur_qf32 != 0:
+        raise SystemExit(f"ERROR [{arch}]: {sym} has cur_qf32={cur_qf32}")
+    if af_val > max_frame:
+        raise SystemExit(f"ERROR [{arch}]: {sym} allocframe {af_hex} exceeds 0x{max_frame:x}")
 EOF
 
     # 1. Functional parity & edge-case suite (fast, non-timing)
