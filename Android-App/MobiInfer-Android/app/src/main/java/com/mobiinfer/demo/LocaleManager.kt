@@ -16,7 +16,8 @@ object LocaleManager {
 
     enum class AppLanguage(val tag: String, val displayName: String) {
         ZH("zh", "中文"),
-        EN("en", "English");
+        EN("en", "English"),
+        DE("de", "Deutsch");
 
         companion object {
             fun fromTag(tag: String?): AppLanguage? =
@@ -30,11 +31,15 @@ object LocaleManager {
      * Resolves the default app language from the OS locale when the user has
      * never picked an explicit in-app language override: any Chinese locale
      * (`zh`, `zh-CN`, `zh-TW`, `zh-HK`, `zh-Hans`, `zh-Hant`) maps to [AppLanguage.ZH],
+     * any German locale (`de`, `de-DE`, `de-AT`, `de-CH`) maps to [AppLanguage.DE],
      * and all other locales default to [AppLanguage.EN].
      */
     fun resolveDefaultLanguage(systemLocale: Locale): AppLanguage {
-        val lang = systemLocale.language.trim().lowercase(Locale.ROOT)
-        return if (lang == "zh") AppLanguage.ZH else AppLanguage.EN
+        return when (systemLocale.language.trim().lowercase(Locale.ROOT)) {
+            "zh" -> AppLanguage.ZH
+            "de" -> AppLanguage.DE
+            else -> AppLanguage.EN
+        }
     }
 
     /**
