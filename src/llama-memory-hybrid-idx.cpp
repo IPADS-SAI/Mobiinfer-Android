@@ -188,6 +188,18 @@ size_t llama_memory_hybrid_idx::trim() {
     return freed;
 }
 
+bool llama_memory_hybrid_idx::reserve(uint32_t min_cells) {
+    if (!llama_memory_hybrid::reserve(min_cells)) {
+        return false;
+    }
+    if (!mem_idx) {
+        return true;
+    }
+    const bool ok = mem_idx->reserve(min_cells);
+    sync_blk_cache_capacity();
+    return ok;
+}
+
 uint32_t llama_memory_hybrid_idx::get_used_cells_max_p1() const {
     const uint32_t attn_used = llama_memory_hybrid::get_used_cells_max_p1();
     return mem_idx ? std::max(attn_used, mem_idx->get_used_cells_max_p1()) : attn_used;

@@ -62,6 +62,10 @@ size_t llama_kv_cache_dsa::trim() {
     return kv_mla->trim() + kv_lid->trim();
 }
 
+bool llama_kv_cache_dsa::reserve(uint32_t min_cells) {
+    return kv_mla->reserve(min_cells) && kv_lid->reserve(min_cells);
+}
+
 uint32_t llama_kv_cache_dsa::get_used_cells_max_p1() const {
     return std::max(kv_mla->get_used_cells_max_p1(), kv_lid->get_used_cells_max_p1());
 }

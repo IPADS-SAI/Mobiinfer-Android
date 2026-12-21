@@ -88,6 +88,10 @@ size_t llama_kv_cache_iswa::trim() {
     return kv_base->trim() + kv_swa->trim();
 }
 
+bool llama_kv_cache_iswa::reserve(uint32_t min_cells) {
+    return kv_base->reserve(min_cells) && kv_swa->reserve(min_cells);
+}
+
 uint32_t llama_kv_cache_iswa::get_used_cells_max_p1() const {
     return std::max(kv_base->get_used_cells_max_p1(), kv_swa->get_used_cells_max_p1());
 }
