@@ -3224,8 +3224,8 @@ class LlamaEngine private constructor(
                 throw e
             } catch (e: Exception) {
                 if (ServerFirstChatBridge.isRecoverableClientError(e)) {
-                    val status = (e as LocalServerChatClient.LocalServerHttpException).statusCode
-                    Log.w(TAG, "Recoverable loopback HTTP $status error; keeping model ready: ${e.message}")
+                    val status = (e as? LocalServerChatClient.LocalServerHttpException)?.statusCode ?: 400
+                    Log.w(TAG, "Recoverable loopback error (HTTP $status); keeping model ready: ${e.message}")
                     _state.value = LlamaState.ModelReady
                 } else {
                     Log.e(TAG, "Error during loopback SSE generation!", e)

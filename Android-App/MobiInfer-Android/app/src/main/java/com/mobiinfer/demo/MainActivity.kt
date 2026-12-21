@@ -3490,6 +3490,24 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun formatStreamErrorMessage(error: Throwable): String {
+        if (ServerFirstChatBridge.isContextOverflowError(error)) {
+            val details = ServerFirstChatBridge.parseContextOverflowDetails(error)
+            val promptTokens = details?.promptTokens ?: 0
+            val effectiveLimit = details?.contextLimit?.takeIf { it > 0 }
+                ?: engine.getLoadedContextSize()?.takeIf { it > 0 }
+                ?: 0
+            return when {
+                promptTokens > 0 && effectiveLimit > 0 ->
+                    getString(R.string.context_overflow_prompt_with_usage, promptTokens, effectiveLimit)
+                effectiveLimit > 0 ->
+                    getString(R.string.context_overflow_prompt_with_limit, effectiveLimit)
+                else -> getString(R.string.context_overflow_prompt)
+            }
+        }
+        return error.message.orEmpty().ifBlank { getString(android.R.string.dialog_alert_title) }
+    }
+
     private fun sendPrompt(
         userMsg: String,
         userMessageAlreadyAdded: Boolean = false,
@@ -3507,7 +3525,7 @@ class MainActivity : AppCompatActivity() {
 
         collapseAppBar()
 
-        if (!userMessageAlreadyAdded) {
+        val userMsgId: Long? = if (!userMessageAlreadyAdded) {
             val msgId = messageIdCounter++
             val userMessage = ChatMessage.UserMessage(
                 id = msgId,
@@ -3522,6 +3540,9 @@ class MainActivity : AppCompatActivity() {
             chatAdapter.submitList(messages.toList()) {
                 scrollToBottom()
             }
+            msgId
+        } else {
+            (messages.lastOrNull { it is ChatMessage.UserMessage } as? ChatMessage.UserMessage)?.id
         }
         // Persist immediately so the new conversation enters the history list
         // (and the user's turn survives an interruption).
@@ -3544,6 +3565,8 @@ class MainActivity : AppCompatActivity() {
         val isFirstUserTurn = messages.count { it is ChatMessage.UserMessage } <= 1
         val pendingRefresh = contextRefreshJob
         generationJob = lifecycleScope.launch(Dispatchers.Default) {
+            val selfJob = coroutineContext[Job]
+            try {
             pendingRefresh?.join()
             if (resetStatsForTextOnlyTurn && isFirstUserTurn && engine.isReady) {
                 val expected = expectedChatSystemPrompt()
@@ -3566,6 +3589,7 @@ class MainActivity : AppCompatActivity() {
                     ensureLiveEngineInstance()
                     isModelReady = false
                     lastSystemPromptHadImageTool = null
+                    if (generationJob === selfJob) generationJob = null
                     enableInput(true)
                 }
                 return@launch
@@ -3575,6 +3599,7 @@ class MainActivity : AppCompatActivity() {
             var fullResponse = StringBuilder()
             val firstTokenSeen = AtomicBoolean(false)
             var toolInvoked = false
+            var streamError: Throwable? = null
             // Stream live prefill progress into the active bubble while the prompt
             // is being evaluated, without triggering full RecyclerView rebinds.
             val prefillStatusJob = launch(Dispatchers.Main) {
@@ -3601,6 +3626,9 @@ class MainActivity : AppCompatActivity() {
             engine.sendUserPrompt(promptOverride ?: userMsg)
                 .onCompletion { cause ->
                     prefillStatusJob.cancel()
+                    if (cause != null && cause !is CancellationException) {
+                        streamError = cause
+                    }
                     withContext(NonCancellable) {
                         val (prefillRate, decodeRate) = runCatching {
                             engine.readPerformanceRates()
@@ -3627,7 +3655,40 @@ class MainActivity : AppCompatActivity() {
                         } else {
                             ContextTruncationInfo(TruncationReason.NONE)
                         }
+                        val contextLimitToastMsg = if (truncationInfo.reason == TruncationReason.CONTEXT_LIMIT) {
+                            when {
+                                truncationInfo.contextLimit > 0 && truncationInfo.usedTokens > 0 ->
+                                    getString(
+                                        R.string.context_limit_reached_with_usage,
+                                        truncationInfo.usedTokens,
+                                        truncationInfo.contextLimit
+                                    )
+                                truncationInfo.contextLimit > 0 ->
+                                    getString(
+                                        R.string.context_limit_reached_with_limit,
+                                        truncationInfo.contextLimit
+                                    )
+                                else -> getString(R.string.context_limit_reached)
+                            }
+                        } else null
+                        val errorNotice = if (cause != null && cause !is CancellationException) {
+                            formatStreamErrorMessage(cause)
+                        } else null
+                        val finalStatus = errorNotice ?: contextLimitToastMsg
+                        val excludeUserFromHistory = cause != null &&
+                            cause !is CancellationException &&
+                            (fullResponse.isEmpty() || ServerFirstChatBridge.isContextOverflowError(cause))
                         withContext(Dispatchers.Main) {
+                            if (excludeUserFromHistory && userMsgId != null) {
+                                val uIdx = messages.indexOfFirst { it.id == userMsgId }
+                                val uMsg = if (uIdx >= 0) messages[uIdx] as? ChatMessage.UserMessage else null
+                                if (uMsg != null && !uMsg.excludeFromHistory) {
+                                    messages[uIdx] = uMsg.copy(excludeFromHistory = true)
+                                }
+                            }
+                            if (cause != null && generationJob === selfJob) {
+                                generationJob = null
+                            }
                             val index = messages.indexOfFirst { it.id == aiMsgId }
                             if (index >= 0) {
                                 val shouldFollowBottom = autoFollowStreaming
@@ -3638,7 +3699,7 @@ class MainActivity : AppCompatActivity() {
                                     text = ImageTool.strip(fullResponse.toString()),
                                     isGenerating = false,
                                     metrics = metrics,
-                                    status = null
+                                    status = finalStatus
                                 )
                                 chatAdapter.setGeneratingDone(aiMsgId)
                                 chatAdapter.clearActiveAiMessage()
@@ -3655,23 +3716,9 @@ class MainActivity : AppCompatActivity() {
                             }
                             when (truncationInfo.reason) {
                                 TruncationReason.CONTEXT_LIMIT -> {
-                                    val msg = when {
-                                        truncationInfo.contextLimit > 0 && truncationInfo.usedTokens > 0 ->
-                                            getString(
-                                                R.string.context_limit_reached_with_usage,
-                                                truncationInfo.usedTokens,
-                                                truncationInfo.contextLimit
-                                            )
-                                        truncationInfo.contextLimit > 0 ->
-                                            getString(
-                                                R.string.context_limit_reached_with_limit,
-                                                truncationInfo.contextLimit
-                                            )
-                                        else -> getString(R.string.context_limit_reached)
-                                    }
                                     Toast.makeText(
                                         this@MainActivity,
-                                        msg,
+                                        contextLimitToastMsg ?: getString(R.string.context_limit_reached),
                                         Toast.LENGTH_LONG
                                     ).show()
                                 }
@@ -3690,19 +3737,9 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 .catch { error ->
+                    streamError = error
                     withContext(Dispatchers.Main) {
-                        val message = error.message.orEmpty()
-                        val text = if (message.contains("context size", ignoreCase = true) ||
-                                      message.contains("context capacity", ignoreCase = true)) {
-                            val effectiveLimit = engine.getLoadedContextSize()
-                            if (effectiveLimit != null && effectiveLimit > 0) {
-                                getString(R.string.context_limit_reached_with_limit, effectiveLimit)
-                            } else {
-                                getString(R.string.context_limit_reached)
-                            }
-                        } else {
-                            message.ifBlank { getString(android.R.string.dialog_alert_title) }
-                        }
+                        val text = formatStreamErrorMessage(error)
                         Toast.makeText(this@MainActivity, text, Toast.LENGTH_LONG).show()
                     }
                 }
@@ -3729,6 +3766,10 @@ class MainActivity : AppCompatActivity() {
                     }
                     persistDuringStreaming()
                 }
+
+            if (streamError != null) {
+                return@launch
+            }
 
             // The model asked for a picture. The text so far is what it said
             // before the call; from here on the image path owns this bubble.
@@ -3789,6 +3830,18 @@ class MainActivity : AppCompatActivity() {
                 val clean = ImageTool.strip(raw)
                 if (clean != raw) {
                     withContext(Dispatchers.Main) { setAiText(aiMsgId, clean, isGenerating = false) }
+                }
+            }
+            } finally {
+                withContext(NonCancellable + Dispatchers.Main) {
+                    if (generationJob === selfJob) {
+                        generationJob = null
+                        if (!isBusy() && !isLoadingConversation) {
+                            enableInput(true)
+                        } else {
+                            refreshSendButtonState()
+                        }
+                    }
                 }
             }
         }

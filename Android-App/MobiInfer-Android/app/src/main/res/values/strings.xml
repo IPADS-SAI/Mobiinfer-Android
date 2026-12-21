@@ -360,6 +360,9 @@
     <string name="context_limit_reached">已达到上下文上限，回复被截断。可在“模型管理”里调大上下文长度。</string>
     <string name="context_limit_reached_with_usage">已达到上下文上限（%1$d / %2$d tokens），回复被截断。可在“模型管理”里调大上下文长度。</string>
     <string name="context_limit_reached_with_limit">已达到上下文上限（%1$d tokens），回复被截断。可在“模型管理”里调大上下文长度。</string>
+    <string name="context_overflow_prompt">当前对话与输入已超出上下文上限，无法继续处理。请开启新对话，或在“模型管理”中调大上下文长度。</string>
+    <string name="context_overflow_prompt_with_limit">当前对话与输入已超出上下文上限（%1$d tokens）。请开启新对话，或在“模型管理”中调大上下文长度。</string>
+    <string name="context_overflow_prompt_with_usage">当前对话与输入已超出上下文上限（%1$d / %2$d tokens）。请开启新对话，或在“模型管理”中调大上下文长度。</string>
     <string name="output_limit_reached">已达到单次回复长度上限，可发送“继续”接着生成。</string>
     <string name="model_pause">暂停</string>
     <string name="model_resume">继续</string>
