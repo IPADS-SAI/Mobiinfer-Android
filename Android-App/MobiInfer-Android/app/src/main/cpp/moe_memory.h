@@ -86,7 +86,7 @@ struct MoeMemoryProbe {
     }
 };
 
-// Auto-enable native Hexagon Q8_0 target KV quantization above 8K context (16K-1M),
+// Auto-enable native Hexagon Q8_0 target KV quantization at >= 8K context (8K-1M),
 // and at >= 4K for MiniCPM5 (28 full-attention layers with no GDN, where 4K-8K F16 KV
 // is 112-224 MiB vs 59.5-119 MiB Q8_0).
 // Hexagon HTP FLASH_ATTN_EXT (both HMX & HVX for DK=DV=128), SET_ROWS, GET_ROWS, and
@@ -98,7 +98,7 @@ inline bool moe_should_use_q8_kv(int context_size, bool low_vmem, bool is_minicp
     if (is_minicpm5 && context_size >= 4096) {
         return true;
     }
-    return context_size > 8192;
+    return context_size >= 8192;
 }
 
 // Auto-enable native Hexagon Q8_0 draft KV quantization for non-SWA DSpark/DFlash drafts

@@ -1619,8 +1619,8 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     probe.shared_pf_dec_pool = shared_pf_dec_pool_on;
     probe.low_ram_slimming = !low_vmem && memory_budget_mb <= kLowRamSlimmingMaxBudgetMb;
 
-    // Resolve target KV cache quantization (F16 for <=8K on hybrid GDN models, auto Q8_0
-    // for >8K or >=4K on all-attention MiniCPM5 on non-low-VMEM HTP). Non-SWA DSpark/DFlash
+    // Resolve target KV cache quantization (F16 for <8K on hybrid GDN models, auto Q8_0
+    // for >=8K or >=4K on all-attention MiniCPM5 on non-low-VMEM HTP). Non-SWA DSpark/DFlash
     // draft KV follows moe_should_use_q8_draft_kv() once spec_type and draft_swa are resolved.
     const ggml_type default_kv_type = moe_should_use_q8_kv(probe.context_size, low_vmem, is_minicpm5)
         ? GGML_TYPE_Q8_0

@@ -593,9 +593,20 @@ void test_verify_row_cost_frac_estimator() {
     // Short context prior -> row_compute_frac (0.05)
     CHECK(std::fabs(st.estimate_verify_row_cost_frac(cfg) - 0.05f) < 1e-5f);
 
+    // Cold step-0 long-context prior via n_kv_hint (last_n_kv == 0 before first observe()):
+    //   n_kv_hint = 1024  -> 0.05
+    //   n_kv_hint = 4096  -> 0.05 * (1 + 0.75 * 1) = 0.0875
+    //   n_kv_hint = 16384 -> 0.05 * (1 + 0.75 * 4) = 0.20
+    CHECK(std::fabs(st.prior_row_compute_frac(cfg, /*n_kv_hint=*/1024) - 0.05f) < 1e-5f);
+    CHECK(std::fabs(st.estimate_verify_row_cost_frac(cfg, /*n_kv_hint=*/1024) - 0.05f) < 1e-5f);
+    CHECK(std::fabs(st.estimate_verify_row_cost_frac(cfg, /*n_kv_hint=*/4096) - 0.0875f) < 1e-4f);
+    CHECK(std::fabs(st.estimate_verify_row_cost_frac(cfg, /*n_kv_hint=*/16384) - 0.20f) < 1e-4f);
+
     // Long context prior (n_kv=16384, zero_bypass_min_n_kv=4096 -> scale=4 -> 0.05 * 4 = 0.20)
+    // Smaller n_kv_hint must never downgrade last_n_kv (uses std::max(last_n_kv, n_kv_hint)).
     st.last_n_kv = 16384;
     CHECK(std::fabs(st.estimate_verify_row_cost_frac(cfg) - 0.20f) < 1e-4f);
+    CHECK(std::fabs(st.estimate_verify_row_cost_frac(cfg, /*n_kv_hint=*/2048) - 0.20f) < 1e-4f);
 
     // Empirical 2-point linear verify fit: t_v0=45ms, slope=10ms -> 10/45 = 0.2222
     for (int i = 0; i < 4; ++i) {

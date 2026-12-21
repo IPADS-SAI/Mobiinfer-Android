@@ -349,9 +349,11 @@ static void test_vision_stepdown_and_context_scaling() {
     // Exact per-token KV math and auto Q8_0 KV policy
     {
         CHECK(!moe_should_use_q8_kv(4096, false),  "4k stays F16");
-        CHECK(!moe_should_use_q8_kv(8192, false),  "8k stays F16");
+        CHECK(!moe_should_use_q8_kv(7168, false),  "sub-8k stays F16");
+        CHECK(moe_should_use_q8_kv(8192, false),   "8k uses Q8_0 KV");
         CHECK(moe_should_use_q8_kv(16384, false),  "16k uses Q8_0 KV");
         CHECK(moe_should_use_q8_kv(32768, false),  "32k uses Q8_0 KV");
+        CHECK(!moe_should_use_q8_kv(8192, true),   "low_vmem 8k stays F16");
         CHECK(!moe_should_use_q8_kv(16384, true),  "low_vmem never enables Q8_0 KV");
         CHECK(!moe_should_use_q8_kv(2048, false, /*is_minicpm5=*/true), "MiniCPM5 2k stays F16");
         CHECK(moe_should_use_q8_kv(4096, false, /*is_minicpm5=*/true),  "MiniCPM5 4k uses Q8_0 KV");
@@ -437,6 +439,29 @@ static void test_vision_stepdown_and_context_scaling() {
               "Qwen4+DFlash2 F16 bpt=%lld (expected 38400)", (long long) moe_kv_bytes_per_token(q4, false));
         CHECK(moe_kv_bytes_per_token(q4, true) == 25200LL,
               "Qwen4+DFlash2 Q8_0 bpt=%lld (expected 25200)", (long long) moe_kv_bytes_per_token(q4, true));
+
+        // Qwen4 8K Q8_0 (Issue #379: >=8K enables Q8_0 KV) saves KV RAM vs F16 while preserving K=4 window.
+        {
+            auto q4_8k_f16 = make_qwen4_q2k(10200, 16, true);
+            q4_8k_f16.context_size = 8192;
+            q4_8k_f16.kv_paged     = true;
+            q4_8k_f16.draft_swa    = true;
+            q4_8k_f16.kv_q8_0      = false;
+
+            auto q4_8k_q8 = q4_8k_f16;
+            q4_8k_q8.kv_q8_0 = moe_should_use_q8_kv(8192, /*low_vmem=*/false);
+
+            const auto p_8k_f16 = moe_plan_memory(q4_8k_f16);
+            const auto p_8k_q8  = moe_plan_memory(q4_8k_q8);
+            CHECK(p_8k_q8.kv_q8_0, "Qwen4 8K auto-enables Q8_0 KV");
+            CHECK(p_8k_q8.extra_ctx_bytes < p_8k_f16.extra_ctx_bytes,
+                  "Qwen4 8K Q8_0 extra_ctx (%.1f MiB) < F16 (%.1f MiB)",
+                  p_8k_q8.extra_ctx_bytes / (double) kMiB, p_8k_f16.extra_ctx_bytes / (double) kMiB);
+            CHECK(p_8k_q8.total_slots >= p_8k_f16.total_slots && p_8k_q8.chunk.k == 4 &&
+                  p_8k_q8.estimated_bytes <= 10200LL * kDecMB,
+                  "Qwen4 8K Q8_0 preserves/grows K=4 window (W=%d vs F16 %d, est=%.2fGB)",
+                  p_8k_q8.total_slots, p_8k_f16.total_slots, p_8k_q8.estimated_bytes / 1e9);
+        }
 
         // Qwen4 16K/32K on 16 GB & 12 GB (elastic + non-elastic ubatch cap at 32K)
         auto q4_16k = make_qwen4_q2k(10200, 16, true);

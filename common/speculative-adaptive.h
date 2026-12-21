@@ -766,13 +766,16 @@ struct common_speculative_io_adaptive_state {
         return eal;
     }
 
-    float prior_row_compute_frac(const common_speculative_io_adaptive_config & cfg) const {
+    float prior_row_compute_frac(
+            const common_speculative_io_adaptive_config & cfg,
+            int32_t n_kv_hint = 0) const {
         float c_row = cfg.row_compute_frac;
-        if (cfg.zero_bypass_min_n_kv > 0 && last_n_kv >= cfg.zero_bypass_min_n_kv) {
+        const int32_t eff_n_kv = std::max(last_n_kv, n_kv_hint);
+        if (cfg.zero_bypass_min_n_kv > 0 && eff_n_kv >= cfg.zero_bypass_min_n_kv) {
             // At long context (>= 4K), multi-row KV attention increases marginal per-row verify cost
             // before enough distinct k values have been measured to fit the exact empirical slope.
             const float ctx_scale = std::min(4.0f,
-                    static_cast<float>(last_n_kv) / static_cast<float>(cfg.zero_bypass_min_n_kv));
+                    static_cast<float>(eff_n_kv) / static_cast<float>(cfg.zero_bypass_min_n_kv));
             c_row = std::max(c_row, cfg.row_compute_frac * (1.0f + 0.75f * ctx_scale));
         }
         return c_row;
@@ -832,13 +835,15 @@ struct common_speculative_io_adaptive_state {
         return true;
     }
 
-    float estimate_verify_row_cost_frac(const common_speculative_io_adaptive_config & cfg) const {
+    float estimate_verify_row_cost_frac(
+            const common_speculative_io_adaptive_config & cfg,
+            int32_t n_kv_hint = 0) const {
         float fit_v0 = 0.0f;
         float fit_slope = 0.0f;
         if (fit_verify_linear_model(cfg, fit_v0, fit_slope) && fit_v0 >= 5.0f) {
             return std::clamp(fit_slope / fit_v0, 0.0f, 0.50f);
         }
-        return std::clamp(prior_row_compute_frac(cfg), 0.0f, 0.50f);
+        return std::clamp(prior_row_compute_frac(cfg, n_kv_hint), 0.0f, 0.50f);
     }
 
     bool compute_inflation_detected(

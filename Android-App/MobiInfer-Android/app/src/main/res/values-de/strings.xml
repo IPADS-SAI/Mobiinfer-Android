@@ -325,7 +325,7 @@
 <string name="context_size_preset_256k">256K</string>
 <string name="context_size_preset_512k">512K</string>
 <string name="context_size_preset_1m">1M</string>
-<string name="context_size_kv_q8_hint">Bedarfsgesteuertes Paging + natives Q8_0-KV aktiv (&gt;8K) · ~4 MiB Kaltstart</string>
+<string name="context_size_kv_q8_hint">Bedarfsgesteuertes Paging + natives Q8_0-KV aktiv (≥8K) · ~4 MiB Kaltstart</string>
 <string name="context_size_ultra_long_hint">Extrem langer Kontext: bedarfsgesteuertes Paging + Q8_0-KV erzwungen (~4 MiB Start, bis zu ~%1$.2f GiB KV bei voller Auslastung); sehr lange Prompts brauchen länger zum Prefill.</string>
 <string name="context_size_streaming_experimental_hint">Hinweis: 256K–1M extrem langer Kontext ist experimentell und kann instabil sein; Streaming-KV-Auslagerung wird automatisch aktiviert (16 GB+ RAM empfohlen).</string>
 <string name="context_size_low_vmem_hint">Dieser Chipsatz nutzt ein 32-Bit-NPU-Mapping-Fenster (zusammenhängendes F16-KV); der Kontext wird sicher bei %1$s begrenzt, um OOM zu vermeiden.</string>
