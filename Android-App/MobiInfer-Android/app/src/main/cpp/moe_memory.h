@@ -115,6 +115,25 @@ inline constexpr int kLowRamSlimmingMinMb       = 3800;
 inline constexpr int kLowRamSlimmingMaxBudgetMb = 7500;
 inline constexpr int kLowRamElasticComputeCap   = 16;
 
+// Without chunk paging, the dynamic expert window is backed at startup.
+// Target 2 GiB of system headroom plus 512 MiB of startup scratch, subject to
+// the 3.8 GB planner floor. An unreadable MemAvailable must not turn a virtual
+// ceiling into an eager allocation. Android reports MiB here, the UI uses MB.
+inline int moe_nonpaged_startup_budget_mb(int requested_mb, int64_t available_mib) {
+    constexpr int64_t reserve_mib = 2048 + 512;
+    constexpr int64_t mib = 1024 * 1024;
+    if (available_mib < 0) {
+        return std::min(requested_mb, kLowRamSlimmingMinMb);
+    }
+    // Bound the conversion even for an invalid sample. One MiB exceeds one MB.
+    if (available_mib - reserve_mib >= requested_mb) {
+        return requested_mb;
+    }
+    const int64_t usable_mib = std::max<int64_t>(0, available_mib - reserve_mib);
+    const int64_t usable_mb = usable_mib * mib / 1000000;
+    return (int) std::min<int64_t>(requested_mb, std::max<int64_t>(kLowRamSlimmingMinMb, usable_mb));
+}
+
 inline bool moe_should_use_streaming_kv(int context_size, bool is_qwen4, bool low_vmem = false) {
     return !low_vmem && is_qwen4 && context_size > kUltraLongStreamingCtxThreshold;
 }

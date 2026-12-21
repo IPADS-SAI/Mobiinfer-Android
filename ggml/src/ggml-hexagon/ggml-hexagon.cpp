@@ -5858,6 +5858,13 @@ static int ggml_backend_hexagon_get_arch(ggml_backend_reg_t reg) {
     return opt_arch;
 }
 
+// Extended buffer preparation is registered on all architectures, but requires
+// DMA64. Report the resolved setting, including any runtime opt-out.
+static bool ggml_backend_hexagon_has_dma64(ggml_backend_reg_t reg) {
+    GGML_UNUSED(reg);
+    return opt_dma64;
+}
+
 // Qwen4 diagnostic: report the GDN select value cached by ggml_hexagon_init().
 // The Android app uses this to prove that debug.mobiinfer.q4_gdn_select was
 // exported before backend registration.
@@ -6647,6 +6654,9 @@ static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, cons
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_hexagon_get_arch") == 0) {
         return (void *) ggml_backend_hexagon_get_arch;
+    }
+    if (strcmp(name, "ggml_backend_hexagon_has_dma64") == 0) {
+        return (void *) ggml_backend_hexagon_has_dma64;
     }
     if (strcmp(name, "ggml_backend_hexagon_gdn_select") == 0) {
         return (void *) ggml_backend_hexagon_gdn_select;
