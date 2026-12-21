@@ -455,7 +455,13 @@ internal class ServerFirstChatBridge {
         /**
          * Pure routing predicate determining whether the current turn should execute
          * through [LocalServerChatClient] or fall back to the legacy JNI path.
+         *
+         * When [hasDeferredVisionOnServer] is true (Issue #377), the embedded server
+         * already has `server_deferred_mmproj_config` registered so the first image
+         * turn triggers in-place lazy mmproj loading on `127.0.0.1` instead of
+         * forcing a full JNI teardown/reload storm.
          */
+        @JvmOverloads
         fun shouldUseServerFirst(
             flagEnabled: Boolean,
             isHexagonNpuMoe: Boolean,
@@ -464,13 +470,14 @@ internal class ServerFirstChatBridge {
             hasBenchmarkRuntimeOverride: Boolean,
             hasPendingOrHistoryImages: Boolean,
             visionLoadedOnServer: Boolean,
+            hasDeferredVisionOnServer: Boolean = false,
         ): Boolean {
             if (!flagEnabled) return false
             if (!isHexagonNpuMoe) return false
             if (loopbackPort !in LocalServerChatClient.MIN_PORT..LocalServerChatClient.MAX_PORT) return false
             if (internalToken.isBlank()) return false
             if (hasBenchmarkRuntimeOverride) return false
-            if (hasPendingOrHistoryImages && !visionLoadedOnServer) return false
+            if (hasPendingOrHistoryImages && !visionLoadedOnServer && !hasDeferredVisionOnServer) return false
             return true
         }
 

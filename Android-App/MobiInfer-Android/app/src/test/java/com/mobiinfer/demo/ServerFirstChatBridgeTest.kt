@@ -107,7 +107,35 @@ class ServerFirstChatBridgeTest {
             )
         )
 
-        // First image turn before deferred mmproj reload -> falls back to JNI once to trigger native vision reload.
+        // Issue #377: First image turn with deferred mmproj registered on server stays on Server-First
+        // so the server's in-place lazy mmproj loader handles it without an 8 GB DMA-BUF reload storm.
+        assertTrue(
+            ServerFirstChatBridge.shouldUseServerFirst(
+                flagEnabled = true,
+                isHexagonNpuMoe = true,
+                loopbackPort = 8080,
+                internalToken = "tok-01",
+                hasBenchmarkRuntimeOverride = false,
+                hasPendingOrHistoryImages = true,
+                visionLoadedOnServer = false,
+                hasDeferredVisionOnServer = true,
+            )
+        )
+
+        // First image turn with NO deferred mmproj registered and vision not loaded -> preserves JNI fallback.
+        assertFalse(
+            ServerFirstChatBridge.shouldUseServerFirst(
+                flagEnabled = true,
+                isHexagonNpuMoe = true,
+                loopbackPort = 8080,
+                internalToken = "tok-01",
+                hasBenchmarkRuntimeOverride = false,
+                hasPendingOrHistoryImages = true,
+                visionLoadedOnServer = false,
+                hasDeferredVisionOnServer = false,
+            )
+        )
+        // Default parameter preserves legacy fallback when hasDeferredVisionOnServer is omitted.
         assertFalse(
             ServerFirstChatBridge.shouldUseServerFirst(
                 flagEnabled = true,
