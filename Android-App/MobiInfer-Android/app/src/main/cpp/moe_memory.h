@@ -676,7 +676,7 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
         // requested context, except for the fixed-window draft.
         const int64_t extra_tokens = std::max<int64_t>(0, int64_t(probe.context_size) - 4096);
         auto kv_probe = probe;
-        if (probe.draft_swa) {
+        if (probe.draft_swa || probe.draft_n_swa > 0) {
             kv_probe.draft_n_max = 0;
         }
         plan.extra_ctx_bytes = moe_byte_product(extra_tokens, moe_kv_bytes_per_token(kv_probe, probe.kv_q8_0));
@@ -850,12 +850,13 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
             ? std::min<int64_t>(probe.context_size, elastic_ctx_cap)
             : (int64_t) probe.context_size;
         int64_t target_kv = budgeted_ctx * target_only_bpt;
+        const bool is_draft_swa = probe.draft_swa || probe.draft_n_swa > 0;
         const bool narrow_qwen4_paged_swa =
-            probe.kv_paged && probe.is_qwen4 && probe.draft_swa &&
+            probe.kv_paged && probe.is_qwen4 && is_draft_swa &&
             probe.draft_n_swa < kWideSwaQ8DraftKvThreshold;
         if (probe.draft_n_max > 0 && !narrow_qwen4_paged_swa) {
             const int64_t swa_cap = probe.draft_n_swa > 0 ? (int64_t) probe.draft_n_swa : 2048LL;
-            const int64_t draft_ctx = probe.draft_swa
+            const int64_t draft_ctx = is_draft_swa
                 ? std::min<int64_t>(budgeted_ctx, swa_cap)
                 : std::min<int64_t>(budgeted_ctx, 32768LL);
             const int64_t draft_bpt = probe.is_minicpm5

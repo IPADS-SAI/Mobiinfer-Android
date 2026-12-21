@@ -1902,8 +1902,9 @@ private:
                     dft_head_k = parse_meta_u32("dflash.attention.key_length", default_head);
                     dft_head_v = parse_meta_u32("dflash.attention.value_length", default_head);
                 }
+                const uint32_t eff_dft_slot_ctx = dft_slot_ctx > 0 ? dft_slot_ctx : (dft_n_ctx_train / n_par);
                 if (server_dflash_should_auto_q8_draft_kv(
-                        is_dflash_arch, eff_dft_n_swa, dft_slot_ctx,
+                        is_dflash_arch, eff_dft_n_swa, eff_dft_slot_ctx,
                         params_base.cache_type_k, params_base.cache_type_v,
                         params_spec.cache_type_k_explicit, params_spec.cache_type_v_explicit,
                         cparams.type_k, cparams.type_v,
@@ -1912,7 +1913,7 @@ private:
                     cparams.type_v = GGML_TYPE_Q8_0;
                     SRV_INF("auto-enabling Hadamard-rotated Q8_0 draft KV for wide-SWA draft "
                             "(n_swa=%d, slot_ctx=%u, head_k=%u, head_v=%u)\n",
-                            eff_dft_n_swa, dft_slot_ctx, dft_head_k, dft_head_v);
+                            eff_dft_n_swa, eff_dft_slot_ctx, dft_head_k, dft_head_v);
                 }
             }
             // a DFlash/DSpark draft ships no token embedding or lm head of its own and reads both

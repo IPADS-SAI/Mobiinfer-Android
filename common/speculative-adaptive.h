@@ -1212,7 +1212,7 @@ struct common_speculative_io_adaptive_state {
         float req_hyst = (k_best > k_cur)
                 ? std::min(cfg.hysteresis, std::max(0.0f, cfg.expand_hysteresis))
                 : cfg.hysteresis;
-        if (k_best == 0 && d_frac_obs < 0.15f &&
+        if (k_best == 0 && k_cur == 1 && d_frac_obs < 0.15f &&
             (!comp_inflated || estimate_verify_row_cost_frac(cfg) < 0.18f)) {
             req_hyst = std::max(req_hyst, 0.08f);
         }

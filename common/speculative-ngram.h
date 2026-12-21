@@ -630,7 +630,7 @@ struct common_speculative_ngram_state {
         const bool have_c_row = std::isfinite(ctx.verify_row_cost_frac) && ctx.verify_row_cost_frac > 0.0f;
         if ((long_ctx_active && have_c_row) || neural_hot) {
             const float c_row = have_c_row
-                ? std::clamp<float>(ctx.verify_row_cost_frac, 0.0f, 0.50f)
+                ? std::clamp<float>(ctx.verify_row_cost_frac, 0.0f, 0.65f)
                 : 0.05f;
             const float p_len = (best_len >= req_n_ambig_min)
                 ? (best_ambiguous ? 0.85f : 0.92f)

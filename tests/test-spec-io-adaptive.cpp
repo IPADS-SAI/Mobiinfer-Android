@@ -726,6 +726,67 @@ void test_cheap_draft_2k_no_premature_k0_lockin() {
               std::to_string(steps_to_second_probe));
 }
 
+void test_k_ge_2_contracts_smoothly_under_k0_blackout_hysteresis() {
+    common_speculative_io_adaptive_config cfg{};
+    common_speculative_io_adaptive_state  st{};
+    st.reset();
+
+    // Configure an uninflated cheap-draft state (d_frac_obs = 0.14 < 0.15, !comp_inflated,
+    // t_base = 100ms, c_row = 0.05) with p_geo ~ 0.135 where k_best == 0:
+    //   tps(0) = 1.000 / 100 = 0.010000
+    //   tps(1) = 1.135 / 119 = 0.009538 -> rel_gain(0 vs 1) = +4.85% (in [0.04, 0.08))
+    //   tps(2) = 1.153 / 124 = 0.009300 -> rel_gain(0 vs 2) = +7.52% (in [0.04, 0.08))
+    // Scoping the 0.08 blackout hysteresis to k_cur == 1 allows k_cur >= 2 to contract smoothly
+    // (2 -> 1) when 0.04 <= rel_gain < 0.08, while still protecting k_cur == 1 from premature k=0.
+    st.k_cur            = 2;
+    st.has_io_sample    = true;
+    st.miss_rate_ema    = 0.0f;
+    st.miss1_ema        = 0.0f;
+    st.io_frac_ema      = 0.0f;
+    st.t_base_ema       = 100.0f;
+    st.t_draft_ms_ema   = 14.0f;
+    st.t_draft_cnt      = 8;
+    st.last_n_kv        = 2048;
+    st.acc_succ_ema     = 13.5f;
+    st.acc_trials_ema   = 100.0f;
+    st.stats.n_updates  = 10;
+    st.steps_since_chg  = cfg.cooldown_steps;
+
+    const float tps0 = st.predict_tps(cfg, 0);
+    const float tps1 = st.predict_tps(cfg, 1);
+    const float tps2 = st.predict_tps(cfg, 2);
+    const float rg2  = (tps0 - tps2) / tps2;
+    const float rg1  = (tps0 - tps1) / tps1;
+    CHECK(tps0 > tps1 && tps1 > tps2);
+    CHECK_MSG(rg2 >= 0.04f && rg2 < 0.08f,
+              "Expected rel_gain(0 vs 2) in [0.04, 0.08), got " + std::to_string(rg2));
+    CHECK_MSG(rg1 >= 0.04f && rg1 < 0.08f,
+              "Expected rel_gain(0 vs 1) in [0.04, 0.08), got " + std::to_string(rg1));
+
+    // Step with k_verified=0 (non-perturbing acceptance, preserves t_base=100ms) -> must step 2 -> 1.
+    common_speculative_io_adaptive_observation obs{};
+    obs.k_verified      = 0;
+    obs.n_accepted      = 0;
+    obs.d_unique        = 432;
+    obs.d_miss          = 0;
+    obs.d_io_ms         = 0.0f;
+    obs.window_width    = 160;
+    obs.window_max_rows = 8;
+    obs.n_kv            = 2048;
+    obs.step_ms         = 100.0f;
+    st.observe(cfg, obs, 5);
+    CHECK_MSG(st.k_cur == 1,
+              "k_cur=2 with k_best=0 and rel_gain in [0.04, 0.08) must step down to k=1, got k=" +
+              std::to_string(st.k_cur));
+
+    // At k_cur=1 after cooldown, the same [0.04, 0.08) gain must NOT cross into k=0 blackout.
+    st.steps_since_chg = cfg.cooldown_steps;
+    st.observe(cfg, obs, 5);
+    CHECK_MSG(st.k_cur == 1,
+              "k_cur=1 with cheap draft & rel_gain < 0.08 must hold k=1, got k=" +
+              std::to_string(st.k_cur));
+}
+
 void test_env_parsing_and_c_api_null_safety() {
     {
         ScopedEnvVar e1("LLAMA_SPEC_IO_ADAPTIVE", "0");
@@ -772,6 +833,7 @@ int main() {
     test_persistently_cold_low_ram_initializes_on_step1();
     test_verify_row_cost_frac_estimator();
     test_cheap_draft_2k_no_premature_k0_lockin();
+    test_k_ge_2_contracts_smoothly_under_k0_blackout_hysteresis();
     test_env_parsing_and_c_api_null_safety();
 
     std::printf("test-spec-io-adaptive: %d passed, %d failed\n", g_pass, g_fail);

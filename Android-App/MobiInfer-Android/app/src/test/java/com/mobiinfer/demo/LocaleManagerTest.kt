@@ -4,10 +4,17 @@ import android.content.SharedPreferences
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 import java.util.Locale
 
 class LocaleManagerTest {
+
+    @Before
+    fun resetColdStartFlag() {
+        LocaleManager.resetPendingColdStartRecreateForTest()
+    }
 
     private class FakeSharedPreferences : SharedPreferences {
         val data = LinkedHashMap<String, Any?>()
@@ -207,5 +214,266 @@ class LocaleManagerTest {
         LocaleManager.applyOnAppStart(prefs, Locale.US) { applied += it }
         assertEquals(listOf(LocaleManager.AppLanguage.ZH), applied)
         assertEquals("zh", prefs.getString(LocaleManager.KEY_APP_LANGUAGE, null))
+    }
+
+    @Test
+    fun api33FreshLaunchNativeLocalesStayOnSystemDefaultWithoutOverwritingOs() {
+        for ((sysLocale, expected) in listOf(
+            Locale.SIMPLIFIED_CHINESE to LocaleManager.AppLanguage.ZH,
+            Locale.US to LocaleManager.AppLanguage.EN,
+            Locale.GERMANY to LocaleManager.AppLanguage.DE,
+        )) {
+            val prefs = FakeSharedPreferences()
+            val appliedTags = mutableListOf<String>()
+            val active = LocaleManager.applyOnAppStart(
+                prefs = prefs,
+                systemLocale = sysLocale,
+                osAppLocale = null,
+                isApi33Plus = true,
+            ) { tag ->
+                appliedTags += tag
+                LocaleManager.PlatformWriteResult.UPDATED
+            }
+            assertEquals(expected, active)
+            assertEquals(emptyList<String>(), appliedTags)
+            assertFalse(prefs.contains(LocaleManager.KEY_APP_LANGUAGE))
+            assertFalse(prefs.contains(LocaleManager.KEY_LAST_APPLIED_OS_TAG))
+            assertFalse(LocaleManager.consumePendingColdStartRecreate())
+        }
+    }
+
+    @Test
+    fun api33FreshLaunchUnsupportedLocaleForcesEnglishAndRecoversOnSystemChange() {
+        val prefs = FakeSharedPreferences()
+        val appliedTags = mutableListOf<String>()
+
+        // French phone has no values-fr/: must push "en" so Android doesn't fall back to Chinese values/.
+        val first = LocaleManager.applyOnAppStart(
+            prefs = prefs,
+            systemLocale = Locale.FRANCE,
+            osAppLocale = null,
+            isApi33Plus = true,
+        ) { tag ->
+            appliedTags += tag
+            LocaleManager.PlatformWriteResult.UPDATED
+        }
+        assertEquals(LocaleManager.AppLanguage.EN, first)
+        assertEquals(listOf("en"), appliedTags)
+        assertFalse(prefs.contains(LocaleManager.KEY_APP_LANGUAGE))
+        assertEquals("en", prefs.getString(LocaleManager.KEY_LAST_APPLIED_OS_TAG, null))
+        // One-shot cold-start recreate flag must fire once and clear cleanly (never loop).
+        assertTrue(LocaleManager.consumePendingColdStartRecreate())
+        assertFalse(LocaleManager.consumePendingColdStartRecreate())
+
+        // User later switches phone OS language to German: clears auto-applied "en" back to System default.
+        appliedTags.clear()
+        val second = LocaleManager.applyOnAppStart(
+            prefs = prefs,
+            systemLocale = Locale.GERMANY,
+            osAppLocale = LocaleManager.AppLanguage.EN,
+            isApi33Plus = true,
+        ) { tag ->
+            appliedTags += tag
+            LocaleManager.PlatformWriteResult.UPDATED
+        }
+        assertEquals(LocaleManager.AppLanguage.DE, second)
+        assertEquals(listOf(""), appliedTags)
+        assertFalse(prefs.contains(LocaleManager.KEY_APP_LANGUAGE))
+        assertFalse(prefs.contains(LocaleManager.KEY_LAST_APPLIED_OS_TAG))
+        assertTrue(LocaleManager.consumePendingColdStartRecreate())
+        assertFalse(LocaleManager.consumePendingColdStartRecreate())
+    }
+
+    @Test
+    fun api33HonorsExternalOsPerAppLocaleFromSettingsOrCmdLocale() {
+        val prefs = FakeSharedPreferences()
+        val appliedTags = mutableListOf<String>()
+
+        // Fresh install on Chinese phone where user ran `adb shell cmd locale set-app-locale ... en`
+        // or picked English in OS Settings -> Apps -> Languages: must honor EN, never clobber back to ZH!
+        val active = LocaleManager.applyOnAppStart(
+            prefs = prefs,
+            systemLocale = Locale.SIMPLIFIED_CHINESE,
+            osAppLocale = LocaleManager.AppLanguage.EN,
+            isApi33Plus = true,
+        ) { tag ->
+            appliedTags += tag
+            LocaleManager.PlatformWriteResult.UPDATED
+        }
+        assertEquals(LocaleManager.AppLanguage.EN, active)
+        assertEquals(emptyList<String>(), appliedTags)
+        assertEquals("en", prefs.getString(LocaleManager.KEY_APP_LANGUAGE, null))
+        assertEquals("en", prefs.getString(LocaleManager.KEY_LAST_APPLIED_OS_TAG, null))
+        assertFalse(LocaleManager.consumePendingColdStartRecreate())
+
+        // User then switches to Deutsch in OS Settings -> Apps -> Languages: updates immediately.
+        val switched = LocaleManager.applyOnAppStart(
+            prefs = prefs,
+            systemLocale = Locale.SIMPLIFIED_CHINESE,
+            osAppLocale = LocaleManager.AppLanguage.DE,
+            isApi33Plus = true,
+        ) { tag ->
+            appliedTags += tag
+            LocaleManager.PlatformWriteResult.UPDATED
+        }
+        assertEquals(LocaleManager.AppLanguage.DE, switched)
+        assertEquals(emptyList<String>(), appliedTags)
+        assertEquals("de", prefs.getString(LocaleManager.KEY_APP_LANGUAGE, null))
+        assertEquals("de", prefs.getString(LocaleManager.KEY_LAST_APPLIED_OS_TAG, null))
+
+        // User resets to "System default" in OS Settings (osAppLocale becomes null while lastApplied="de").
+        val reset = LocaleManager.applyOnAppStart(
+            prefs = prefs,
+            systemLocale = Locale.SIMPLIFIED_CHINESE,
+            osAppLocale = null,
+            isApi33Plus = true,
+        ) { tag ->
+            appliedTags += tag
+            LocaleManager.PlatformWriteResult.UPDATED
+        }
+        assertEquals(LocaleManager.AppLanguage.ZH, reset)
+        assertEquals(emptyList<String>(), appliedTags)
+        assertFalse(prefs.contains(LocaleManager.KEY_APP_LANGUAGE))
+        assertFalse(prefs.contains(LocaleManager.KEY_LAST_APPLIED_OS_TAG))
+    }
+
+    @Test
+    fun api33BackgroundResetToSystemDefaultOnUnsupportedLocaleResyncsEnglishAndFlagsRecreate() {
+        val prefs = FakeSharedPreferences()
+        prefs.edit().putString(LocaleManager.KEY_LAST_APPLIED_OS_TAG, "en").apply()
+        val appliedTags = mutableListOf<String>()
+
+        // On a French phone, tapping "System default" in OS Settings clears osAppLocale to null.
+        // Resuming via syncOsLocaleIfNeeded -> applyOnAppStart must re-apply "en" and arm the
+        // one-shot recreate flag so the Activity doesn't stay stuck in Chinese values/.
+        val active = LocaleManager.applyOnAppStart(
+            prefs = prefs,
+            systemLocale = Locale.FRANCE,
+            osAppLocale = null,
+            isApi33Plus = true,
+        ) { tag ->
+            appliedTags += tag
+            LocaleManager.PlatformWriteResult.UPDATED
+        }
+        assertEquals(LocaleManager.AppLanguage.EN, active)
+        assertEquals(listOf("en"), appliedTags)
+        assertFalse(prefs.contains(LocaleManager.KEY_APP_LANGUAGE))
+        assertEquals("en", prefs.getString(LocaleManager.KEY_LAST_APPLIED_OS_TAG, null))
+        assertTrue(LocaleManager.consumePendingColdStartRecreate())
+        assertFalse(LocaleManager.consumePendingColdStartRecreate())
+    }
+
+    @Test
+    fun api33MigratesPreLocaleConfigSavedOverrideToOsLocaleManager() {
+        val prefs = FakeSharedPreferences()
+        // Simulates upgrade from v0.5.9/v0.5.10 where user picked English in-app (saved in prefs)
+        // but OS per-app locale was empty due to missing android:localeConfig.
+        prefs.edit().putString(LocaleManager.KEY_APP_LANGUAGE, "en").apply()
+        val appliedTags = mutableListOf<String>()
+
+        val active = LocaleManager.applyOnAppStart(
+            prefs = prefs,
+            systemLocale = Locale.SIMPLIFIED_CHINESE,
+            osAppLocale = null,
+            isApi33Plus = true,
+        ) { tag ->
+            appliedTags += tag
+            LocaleManager.PlatformWriteResult.UPDATED
+        }
+        assertEquals(LocaleManager.AppLanguage.EN, active)
+        assertEquals(listOf("en"), appliedTags)
+        assertEquals("en", prefs.getString(LocaleManager.KEY_APP_LANGUAGE, null))
+        assertEquals("en", prefs.getString(LocaleManager.KEY_LAST_APPLIED_OS_TAG, null))
+        assertTrue(LocaleManager.consumePendingColdStartRecreate())
+        assertFalse(LocaleManager.consumePendingColdStartRecreate())
+    }
+
+    @Test
+    fun api33FailedPlatformWriteDoesNotPersistLastAppliedOrArmRecreate() {
+        val prefs = FakeSharedPreferences()
+        prefs.edit().putString(LocaleManager.KEY_APP_LANGUAGE, "en").apply()
+        val appliedTags = mutableListOf<String>()
+
+        // Failed OS write must NOT advance KEY_LAST_APPLIED_OS_TAG or set recreate flag.
+        val first = LocaleManager.applyOnAppStart(
+            prefs = prefs,
+            systemLocale = Locale.SIMPLIFIED_CHINESE,
+            osAppLocale = null,
+            isApi33Plus = true,
+        ) { tag ->
+            appliedTags += tag
+            LocaleManager.PlatformWriteResult.FAILED
+        }
+        assertEquals(LocaleManager.AppLanguage.EN, first)
+        assertEquals(listOf("en"), appliedTags)
+        assertEquals("en", prefs.getString(LocaleManager.KEY_APP_LANGUAGE, null))
+        assertFalse(prefs.contains(LocaleManager.KEY_LAST_APPLIED_OS_TAG))
+        assertFalse(LocaleManager.consumePendingColdStartRecreate())
+
+        // On next launch, because KEY_LAST_APPLIED_OS_TAG stayed null, saved "en" is NOT erased
+        // as a bogus OS reset — it retries cleanly and succeeds when the platform write succeeds.
+        appliedTags.clear()
+        val second = LocaleManager.applyOnAppStart(
+            prefs = prefs,
+            systemLocale = Locale.SIMPLIFIED_CHINESE,
+            osAppLocale = null,
+            isApi33Plus = true,
+        ) { tag ->
+            appliedTags += tag
+            LocaleManager.PlatformWriteResult.ALREADY_MATCHED
+        }
+        assertEquals(LocaleManager.AppLanguage.EN, second)
+        assertEquals(listOf("en"), appliedTags)
+        assertEquals("en", prefs.getString(LocaleManager.KEY_APP_LANGUAGE, null))
+        assertEquals("en", prefs.getString(LocaleManager.KEY_LAST_APPLIED_OS_TAG, null))
+        // ALREADY_MATCHED must NOT arm pendingColdStartRecreate.
+        assertFalse(LocaleManager.consumePendingColdStartRecreate())
+    }
+
+    @Test
+    fun preApi33FiveArgApplyOnAppStartFollowsSystemAndHonorsSavedWithoutArmingColdStartRecreate() {
+        val prefs = FakeSharedPreferences()
+        val appliedTags = mutableListOf<String>()
+
+        val autoLang = LocaleManager.applyOnAppStart(
+            prefs = prefs,
+            systemLocale = Locale.GERMANY,
+            osAppLocale = null,
+            isApi33Plus = false,
+        ) { tag ->
+            appliedTags += tag
+            LocaleManager.PlatformWriteResult.UPDATED
+        }
+        assertEquals(LocaleManager.AppLanguage.DE, autoLang)
+        assertEquals(listOf("de"), appliedTags)
+        assertFalse(prefs.contains(LocaleManager.KEY_APP_LANGUAGE))
+        assertFalse(prefs.contains(LocaleManager.KEY_LAST_APPLIED_OS_TAG))
+        assertFalse(LocaleManager.consumePendingColdStartRecreate())
+
+        prefs.edit().putString(LocaleManager.KEY_APP_LANGUAGE, "zh").apply()
+        appliedTags.clear()
+        val overrideLang = LocaleManager.applyOnAppStart(
+            prefs = prefs,
+            systemLocale = Locale.US,
+            osAppLocale = LocaleManager.AppLanguage.EN, // ignored on API < 33
+            isApi33Plus = false,
+        ) { tag ->
+            appliedTags += tag
+            LocaleManager.PlatformWriteResult.UPDATED
+        }
+        assertEquals(LocaleManager.AppLanguage.ZH, overrideLang)
+        assertEquals(listOf("zh"), appliedTags)
+        assertEquals("zh", prefs.getString(LocaleManager.KEY_APP_LANGUAGE, null))
+        assertFalse(prefs.contains(LocaleManager.KEY_LAST_APPLIED_OS_TAG))
+        assertFalse(LocaleManager.consumePendingColdStartRecreate())
+    }
+
+    @Test
+    fun fromLocaleMapsRegionalVariantsAndRejectsUnsupported() {
+        assertEquals(LocaleManager.AppLanguage.ZH, LocaleManager.AppLanguage.fromLocale(Locale.forLanguageTag("zh-Hans-CN")))
+        assertEquals(LocaleManager.AppLanguage.EN, LocaleManager.AppLanguage.fromLocale(Locale.UK))
+        assertEquals(LocaleManager.AppLanguage.DE, LocaleManager.AppLanguage.fromLocale(Locale.forLanguageTag("de-AT")))
+        assertNull(LocaleManager.AppLanguage.fromLocale(Locale.FRANCE))
+        assertNull(LocaleManager.AppLanguage.fromLocale(null))
     }
 }

@@ -2662,9 +2662,17 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     if (io_st.stats.n_updates >= 2 && io_st.k_cur > 0) {
                         ng_ctx.neural_p_geo = io_st.p_geo();
                         ng_ctx.neural_k_cur = std::min(io_st.k_cur, k_win_cap);
-                        const float tb = std::max(5.0f, io_st.t_base_ema);
+                        float fit_v0 = 0.0f;
+                        float fit_slope = 0.0f;
+                        const float v0_ms = (io_st.fit_verify_linear_model(io_adapt_cfg, fit_v0, fit_slope) && fit_v0 >= 5.0f)
+                                ? fit_v0
+                                : std::max(5.0f, io_st.t_base_ema);
+                        const float io_1_ms = (io_st.has_io_sample && io_st.miss1_ema > 0.1f)
+                                ? (io_st.miss1_ema * std::clamp(io_st.t_miss_ema, 0.05f, 8.0f))
+                                : 0.0f;
+                        const float base_tot_ms = std::max(5.0f, v0_ms + io_1_ms);
                         ng_ctx.neural_draft_frac = (io_st.t_draft_cnt > 0 && io_st.t_draft_ms_ema > 0.0f)
-                                ? std::clamp(io_st.t_draft_ms_ema / tb, 0.0f, 0.50f)
+                                ? std::clamp(io_st.t_draft_ms_ema / base_tot_ms, 0.0f, 0.50f)
                                 : io_adapt_cfg.draft_overhead_frac;
                     }
                 }

@@ -480,6 +480,57 @@ static void test_vision_stepdown_and_context_scaling() {
                   p_8k_q8.total_slots, p_8k_f16.total_slots, p_8k_q8.estimated_bytes / 1e9);
         }
 
+        // Wide-SWA (draft_n_swa=8192) on paged Qwen4 16K: draft_kv_q8_0=true vs false saves
+        // 8192 * 5 * (2048 - 1088) = 39,321,600 B (37.5 MiB), and draft_n_swa > 0 implies SWA
+        // even when caller leaves draft_swa=false.
+        {
+            const int64_t expected_saved = 8192LL * (5LL * (2048LL - 1088LL));
+            for (const bool flag_swa : { true, false }) {
+                auto p_f16 = make_qwen4_q2k(10200, 16, /*elastic=*/true);
+                p_f16.context_size  = 16384;
+                p_f16.kv_paged      = true;
+                p_f16.kv_q8_0       = true;
+                p_f16.draft_n_max   = 6;
+                p_f16.draft_swa     = flag_swa;
+                p_f16.draft_n_swa   = 8192;
+                p_f16.draft_kv_q8_0 = false;
+
+                auto p_q8 = p_f16;
+                p_q8.draft_kv_q8_0 = true;
+
+                const auto pl_f16 = moe_plan_memory(p_f16);
+                const auto pl_q8  = moe_plan_memory(p_q8);
+                CHECK(!pl_f16.draft_kv_q8_0 && pl_q8.draft_kv_q8_0,
+                      "Qwen4 16K wide-SWA (draft_swa=%d) propagates draft_kv_q8_0", flag_swa ? 1 : 0);
+                CHECK(pl_f16.extra_ctx_bytes - pl_q8.extra_ctx_bytes == expected_saved,
+                      "Qwen4 16K wide-SWA (draft_swa=%d) Q8_0 draft KV delta=%lld B (expected %lld B)",
+                      flag_swa ? 1 : 0,
+                      (long long) (pl_f16.extra_ctx_bytes - pl_q8.extra_ctx_bytes),
+                      (long long) expected_saved);
+                CHECK(pl_q8.fixed_bytes < pl_f16.fixed_bytes && pl_q8.total_slots >= pl_f16.total_slots,
+                      "Qwen4 16K wide-SWA (draft_swa=%d) Q8_0 lowers fixed (%.1f -> %.1f MiB, W %d -> %d)",
+                      flag_swa ? 1 : 0,
+                      pl_f16.fixed_bytes / (double) kMiB, pl_q8.fixed_bytes / (double) kMiB,
+                      pl_f16.total_slots, pl_q8.total_slots);
+            }
+            // Also verify draft_swa=false + draft_n_swa=8192 matches draft_swa=true + draft_n_swa=8192 identically.
+            auto p_true = make_qwen4_q2k(10200, 16, /*elastic=*/true);
+            p_true.context_size = 16384; p_true.kv_paged = true; p_true.kv_q8_0 = true;
+            p_true.draft_n_max = 6; p_true.draft_swa = true; p_true.draft_n_swa = 8192; p_true.draft_kv_q8_0 = true;
+            auto p_inferred = p_true;
+            p_inferred.draft_swa = false;
+            CHECK(moe_plan_memory(p_true).extra_ctx_bytes == moe_plan_memory(p_inferred).extra_ctx_bytes,
+                  "draft_n_swa=8192 infers SWA identically whether draft_swa is true or false");
+            // Same SWA inference in the low_vmem branch:
+            auto lv_true = make_qwen4_q2k(8000, 12, /*elastic=*/false);
+            lv_true.low_vmem = true; lv_true.context_size = 16384;
+            lv_true.draft_n_max = 6; lv_true.draft_swa = true; lv_true.draft_n_swa = 2048;
+            auto lv_inferred = lv_true;
+            lv_inferred.draft_swa = false;
+            CHECK(moe_plan_memory(lv_true).extra_ctx_bytes == moe_plan_memory(lv_inferred).extra_ctx_bytes,
+                  "low_vmem draft_n_swa=2048 infers SWA identically whether draft_swa is true or false");
+        }
+
         // Qwen4 16K/32K on 16 GB & 12 GB (elastic + non-elastic ubatch cap at 32K)
         auto q4_16k = make_qwen4_q2k(10200, 16, true);
         q4_16k.context_size = 16384;
