@@ -473,10 +473,16 @@ static bool fuse_mul_mat_id_slab_nx(const ggml_hexagon_session * sess, htp_opnod
     if (prev.params[0] != cur.params[0]) return false;
     if (!ggml_hexagon_slab_nx_fuse_enabled()) return false;
     if (slab_n) {
-        // Multi-peer slab-N NX: K peers per family -> 2*K + 2 inputs (K = 2..4 fits HTP_OP_MAX_INPUTS=10).
+        // Multi-peer slab-N NX:
+        //   - K = 2..4 (2*K + 2 <= HTP_OP_MAX_INPUTS): explicit weight inputs for both families.
+        //   - K = 5..8 (K + 2 <= HTP_OP_MAX_INPUTS): colocated chunk-buffer encoding
+        //     (HTP_MM_VARIANT_SLAB_NX_COLOCATED) when every active chunk c of family A and B
+        //     shares the same ggml_backend_buffer_t with signed 32-bit byte offset delta[c]
+        //     carried in op_params[4..4+K-1] (zero wire-ABI impact, unlocks K=8 chunk_paging).
         if (prev.inputs.size() != cur.inputs.size() || prev.inputs.size() < 4) return false;
         const size_t K = prev.inputs.size() - 2;
-        if (2 * K + 2 > HTP_OP_MAX_INPUTS) return false;
+        if (K < 2 || K > 8 || K + 2 > HTP_OP_MAX_INPUTS) return false;
+        const bool use_colocated = (2 * K + 2 > HTP_OP_MAX_INPUTS);
         if (prev.params[15] != HTP_MM_VARIANT_NONE || cur.params[15] != HTP_MM_VARIANT_NONE) return false;
 
         const ggml_tensor * w0_a = prev.inputs[0];
@@ -490,6 +496,7 @@ static bool fuse_mul_mat_id_slab_nx(const ggml_hexagon_session * sess, htp_opnod
         if (n_a->src[1] != n_b->src[1] || n_a->src[2] != n_b->src[2]) return false;
         if (w0_a->ne[0] != w0_b->ne[0] || w0_a->ne[1] != w0_b->ne[1] ||
             w0_a->ne[2] != w0_b->ne[2] || w0_a->type != w0_b->type ||
+            ggml_hexagon_tensor_is_tiled(w0_a) != ggml_hexagon_tensor_is_tiled(w0_b) ||
             ggml_hexagon_tensor_is_q3k_compact(w0_a) != ggml_hexagon_tensor_is_q3k_compact(w0_b)) return false;
 
         ggml_hexagon_slab_meta ma;
@@ -505,6 +512,81 @@ static bool fuse_mul_mat_id_slab_nx(const ggml_hexagon_session * sess, htp_opnod
             if (!mb.group[i]) inactive_b |= 1u << i;
         }
 
+        const ggml_tensor * dst_0 = prev.dst();
+        const ggml_tensor * dst_1 = n_b;
+        if (!dst_0 || !dst_1) return false;
+
+        int32_t coloc_deltas[8] = {0};
+        if (use_colocated) {
+            if (inactive_a != inactive_b) return false;
+            if (ma.group[0] != w0_a || mb.group[0] != w0_b) return false;
+            if (htp_tensors_overlap(dst_0, dst_1) ||
+                htp_tensors_overlap(dst_0, x) || htp_tensors_overlap(dst_0, ids) ||
+                htp_tensors_overlap(dst_1, x) || htp_tensors_overlap(dst_1, ids)) return false;
+            const bool is_tiled   = ggml_hexagon_tensor_is_tiled(w0_a);
+            const bool is_compact = ggml_hexagon_tensor_is_q3k_compact(w0_a);
+            size_t tiled_slot_bytes = 0u;
+            if (is_tiled) {
+                const int wt = (w0_a->type == GGML_TYPE_F32 || w0_a->type == GGML_TYPE_BF16)
+                               ? (int) GGML_TYPE_F16 : (int) w0_a->type;
+                size_t slab_bytes = 0u;
+                if (is_compact) {
+                    slab_bytes = htp_q3k_compact_slab_size((uint32_t) w0_a->ne[0]);
+                } else {
+                    const uint32_t tk = htp_tensor_get_tile_k(wt);
+                    const uint32_t ts = htp_tensor_get_tile_size(wt);
+                    if (tk > 0u && ts > 0u) {
+                        const size_t k_tiles = ((size_t) hex_round_up(w0_a->ne[0], 32) + tk - 1u) / tk;
+                        slab_bytes = k_tiles * (size_t) ts;
+                    }
+                }
+                const size_t n_row_tiles = (size_t) hex_round_up(w0_a->ne[1], 32) / 32u;
+                tiled_slot_bytes = slab_bytes * n_row_tiles;
+                if (slab_bytes == 0u || tiled_slot_bytes == 0u) return false;
+            }
+
+            for (size_t i = 0; i < K; ++i) {
+                const ggml_tensor * ta = ma.group[i];
+                const ggml_tensor * tb = mb.group[i];
+                if (!ta && !tb) {
+                    if (i == 0) return false;
+                    coloc_deltas[i] = 0;
+                    continue;
+                }
+                if (!ta || !tb) return false;
+                if (i > 0 && (prev.inputs[2 + i] != ta || cur.inputs[2 + i] != tb)) return false;
+                if (!ta->buffer || ta->buffer != tb->buffer) return false;
+                if (!ta->buffer->iface.get_base || ta->buffer->size == 0) return false;
+                if (!ta->data || !tb->data) return false;
+                if (ta->type != w0_a->type || tb->type != w0_b->type ||
+                    ta->ne[0] != w0_a->ne[0] || ta->ne[1] != w0_a->ne[1] ||
+                    ta->ne[2] <= 0 || ta->ne[2] != tb->ne[2] ||
+                    ta->ne[3] != 1 || tb->ne[3] != 1 ||
+                    ggml_hexagon_tensor_is_tiled(ta) != is_tiled ||
+                    ggml_hexagon_tensor_is_tiled(tb) != is_tiled ||
+                    ggml_hexagon_tensor_is_q3k_compact(ta) != is_compact ||
+                    ggml_hexagon_tensor_is_q3k_compact(tb) != is_compact) {
+                    return false;
+                }
+                const size_t span_bytes = is_tiled
+                    ? tiled_slot_bytes * (size_t) ta->ne[2]
+                    : (size_t) ta->nb[2] * (size_t) ta->ne[2];
+                if (span_bytes == 0) return false;
+                const uintptr_t buf_base = (uintptr_t) ta->buffer->iface.get_base(ta->buffer);
+                const size_t    buf_size = ta->buffer->size;
+                const uintptr_t pa       = (uintptr_t) ta->data;
+                const uintptr_t pb       = (uintptr_t) tb->data;
+                if (buf_base == 0 || pa < buf_base || pb < buf_base) return false;
+                const size_t off_a = (size_t) (pa - buf_base);
+                const size_t off_b = (size_t) (pb - buf_base);
+                if (off_a > buf_size || span_bytes > buf_size - off_a) return false;
+                if (off_b > buf_size || span_bytes > buf_size - off_b) return false;
+                const int64_t diff = (int64_t) off_b - (int64_t) off_a;
+                if (diff < (int64_t) INT32_MIN || diff > (int64_t) INT32_MAX) return false;
+                coloc_deltas[i] = (int32_t) diff;
+            }
+        }
+
         struct htp_mm_kernel_params kparams {};
         if (!htp_kparams_solve_mmidnx(sess, w0_a, x, n_b, 2, &kparams)) return false;
         kparams.slab_n_slots    = ma.n_slots;
@@ -518,17 +600,24 @@ static bool fuse_mul_mat_id_slab_nx(const ggml_hexagon_session * sess, htp_opnod
             return false;
         }
 
-        const ggml_tensor * dst_0 = prev.dst();
-        const ggml_tensor * dst_1 = n_b;
         const ggml_tensor * extra_a[8] = {};
         for (size_t i = 1; i < K; ++i) extra_a[i] = prev.inputs[2 + i];
         prev.inputs.clear();
-        prev.inputs.push_back(w0_a);
-        prev.inputs.push_back(w0_b);
-        prev.inputs.push_back(x);
-        prev.inputs.push_back(ids);
-        for (size_t i = 1; i < K; ++i) prev.inputs.push_back(extra_a[i]);
-        for (size_t i = 1; i < K; ++i) prev.inputs.push_back(cur.inputs[2 + i]);
+        if (use_colocated) {
+            prev.inputs.push_back(w0_a);
+            prev.inputs.push_back(x);
+            prev.inputs.push_back(ids);
+            for (size_t i = 1; i < K; ++i) prev.inputs.push_back(extra_a[i]);
+            for (size_t i = 0; i < 8; ++i) prev.params[4 + i] = (i < K) ? coloc_deltas[i] : 0;
+            prev.params[15] = HTP_MM_VARIANT_SLAB_NX_COLOCATED;
+        } else {
+            prev.inputs.push_back(w0_a);
+            prev.inputs.push_back(w0_b);
+            prev.inputs.push_back(x);
+            prev.inputs.push_back(ids);
+            for (size_t i = 1; i < K; ++i) prev.inputs.push_back(extra_a[i]);
+            for (size_t i = 1; i < K; ++i) prev.inputs.push_back(cur.inputs[2 + i]);
+        }
         prev.outputs.clear();
         prev.outputs.push_back(dst_0);
         prev.outputs.push_back(dst_1);
@@ -537,8 +626,9 @@ static bool fuse_mul_mat_id_slab_nx(const ggml_hexagon_session * sess, htp_opnod
         prev.set_kparams(kparams);
 
         ggml_hexagon_slab_note_nx_fusion(true);
-        HEX_VERBOSE("ggml-hex: %s fused MUL_MAT_ID_SLAB_NX (N=2, K=%zu) : n_slots %u inact 0x%x/0x%x\n",
-                    htp_session_name(sess), K, ma.n_slots, inactive_a, inactive_b);
+        HEX_VERBOSE("ggml-hex: %s fused MUL_MAT_ID_SLAB_NX (N=2, K=%zu%s) : n_slots %u inact 0x%x/0x%x\n",
+                    htp_session_name(sess), K, use_colocated ? ", colocated" : "",
+                    ma.n_slots, inactive_a, inactive_b);
         return true;
     }
     if (prev.inputs.size() != 4 || cur.inputs.size() != 4) return false;

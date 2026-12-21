@@ -99,6 +99,7 @@ struct htp_q8_compact_b128 {
 #define HTP_MM_VARIANT_NX_SWIGLU        4 // MUL_MAT_NX:  src0=gate_w, src1=up_w, src2=act -> dst=swiglu(gate_w@act, up_w@act)
 #define HTP_MM_VARIANT_FFN_SWIGLU       5 // MUL_MAT_NX:  src0=gate_w, src1=up_w, src2=down_w, src3=act -> dst=down_w @ swiglu(gate_w@act, up_w@act)
 #define HTP_MM_VARIANT_FFN_SWIGLU_SGATE 6 // MUL_MAT_NX:  src0..3 + src4=gate_inp_w -> dst0=ffn, dst1=sigmoid(gate_inp_w@act)
+#define HTP_MM_VARIANT_SLAB_NX_COLOCATED 7 // MUL_MAT_ID_SLAB_NX (K=2..8): src0=w0_a, src1=act, src2=ids, src3..3+K-2=peers_a; op_params[4..4+K-1]=int32 byte offset w_b[c]-w_a[c] within shared chunk buffer
 
 enum htp_mm_kernel_type {
     HTP_MM_KERNEL_UNSUPPORTED = 0,
