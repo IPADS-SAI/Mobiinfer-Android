@@ -516,6 +516,16 @@ static void test_monotonicity_and_special_models() {
         CHECK(plan.bank == 16 && plan.ubatch == 2 && plan.cache_slots == 8 && plan.prefetch == 0,
               "low_vmem bank=%d ubatch=%d cache=%d pf=%d",
               plan.bank, plan.ubatch, plan.cache_slots, plan.prefetch);
+        p.context_size = 16384;
+        const auto longer16k = moe_plan_memory(p);
+        CHECK(longer16k.extra_ctx_bytes > 0 &&
+              longer16k.estimated_bytes == plan.estimated_bytes + longer16k.extra_ctx_bytes,
+              "low_vmem accounts for KV beyond 4K (16K)");
+        p.context_size = 32768;
+        const auto longer32k = moe_plan_memory(p);
+        CHECK(longer32k.extra_ctx_bytes > longer16k.extra_ctx_bytes &&
+              longer32k.estimated_bytes == plan.estimated_bytes + longer32k.extra_ctx_bytes,
+              "low_vmem KV scales monotonically from 16K to 32K");
     }
 
     bool threw_lo = false;
@@ -861,9 +871,16 @@ static void test_qwen4_1m_streaming_kv() {
     CHECK(moe_clamp_context_size(2097152, true,  false, false, 16LL * kGiB) == 1048576, "Qwen4 16GB caps at 1M");
     CHECK(moe_clamp_context_size(1048576, true,  false, false, 12LL * kGiB) == 262144,  "Qwen4 12GB caps at 256K");
     CHECK(moe_clamp_context_size(1048576, true,  false, false, 8LL  * kGiB) == 131072,  "Qwen4 8GB caps at 128K");
-    CHECK(moe_clamp_context_size(1048576, true,  false, true,  16LL * kGiB) == 4096,    "Qwen4 low_vmem caps at 4K");
+    CHECK(moe_clamp_context_size(0,       true,  false, false, 16LL * kGiB) == 16384,   "Qwen4 default context is 16K");
+    CHECK(moe_clamp_context_size(1048576, true,  false, true,  16LL * kGiB) == 32768,   "Qwen4 low_vmem caps at safe 32K ceiling (prevents 32-bit VMEM OOM)");
+    CHECK(moe_clamp_context_size(32768,   true,  false, true,  16LL * kGiB) == 32768,   "Qwen4 low_vmem preserves 32K request");
+    CHECK(moe_clamp_context_size(16384,   true,  false, true,  16LL * kGiB) == 16384,   "Qwen4 low_vmem preserves 16K request");
+    CHECK(moe_clamp_context_size(0,       true,  false, true,  16LL * kGiB) == 16384,   "Qwen4 low_vmem defaults to 16K");
     CHECK(moe_clamp_context_size(1048576, false, true,  false, 16LL * kGiB) == 131072,  "Qwen3.5 stays capped at 128K");
+    CHECK(moe_clamp_context_size(131072,  false, true,  true,  16LL * kGiB) == 32768,   "Qwen3.5 low_vmem caps at 32K");
     CHECK(moe_clamp_context_size(1048576, false, false, false, 16LL * kGiB) == 32768,   "Other hybrid models stay capped at 32K");
+    CHECK(moe_clamp_context_size(32768,   false, false, true,  16LL * kGiB) == 16384,   "Non-hybrid low_vmem 16GB caps at 16K");
+    CHECK(moe_clamp_context_size(32768,   false, false, true,  8LL  * kGiB) == 8192,    "Non-hybrid low_vmem 8GB caps at 8K");
 
     // 2. Paged KV policy above 128K uses 16K pages (<= 64 reallocs to 1M) + 1 init page,
     //    cannot be bypassed by runtime.json/env, and leaves <=128K untouched at 256/2.
@@ -1114,7 +1131,8 @@ static void test_minicpm5_15b_moe() {
               p_fallback_layers.attention_layers());
     }
 
-    // 2. Context clamping: MiniCPM5 unlocks 128K on non-low_vmem, never 256K/1M, and caps at 4K on low_vmem.
+    // 2. Context clamping: MiniCPM5 unlocks 128K on non-low_vmem, never 256K/1M,
+    //    and caps at 16K (>=12 GB) / 8K (<12 GB) on low_vmem.
     {
         CHECK(moe_clamp_context_size(131072, false, false, false, 16LL * kGiB, /*is_minicpm5=*/true) == 131072,
               "MiniCPM5 16GB unlocks 128K");
@@ -1122,8 +1140,16 @@ static void test_minicpm5_15b_moe() {
               "MiniCPM5 12GB unlocks 128K");
         CHECK(moe_clamp_context_size(262144, false, false, false, 16LL * kGiB, /*is_minicpm5=*/true) == 131072,
               "MiniCPM5 caps at 128K (no 256K/1M streaming)");
-        CHECK(moe_clamp_context_size(131072, false, false, true,  16LL * kGiB, /*is_minicpm5=*/true) == 4096,
-              "MiniCPM5 low_vmem caps at 4K");
+        CHECK(moe_clamp_context_size(131072, false, false, true,  16LL * kGiB, /*is_minicpm5=*/true) == 16384,
+              "MiniCPM5 low_vmem 16GB caps at 16K");
+        CHECK(moe_clamp_context_size(131072, false, false, true,  12LL * kGiB, /*is_minicpm5=*/true) == 16384,
+              "MiniCPM5 low_vmem 12GB caps at 16K");
+        CHECK(moe_clamp_context_size(131072, false, false, true,  8LL  * kGiB, /*is_minicpm5=*/true) == 8192,
+              "MiniCPM5 low_vmem 8GB caps at 8K");
+        CHECK(moe_clamp_context_size(0,      false, false, false, 16LL * kGiB, /*is_minicpm5=*/true) == 16384,
+              "Missing context defaults to 16K");
+        CHECK(moe_clamp_context_size(0,      false, false, true,  8LL  * kGiB, /*is_minicpm5=*/true) == 8192,
+              "Missing context on low_vmem 8GB all-attn clamps to 8K");
     }
 
     // 3. Q3_K Compact (216 MB/layer) on 16 GB (12,400 MB) and 12 GB (8,900 MB): full-resident W=160,

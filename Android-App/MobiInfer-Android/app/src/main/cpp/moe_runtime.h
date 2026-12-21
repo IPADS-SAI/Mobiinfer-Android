@@ -25,6 +25,7 @@ struct RestoreTurn {
 struct MoeWindowStats {
     bool     has_context = false;
     bool     dynamic_window_env = false;
+    int32_t  context_size = 0;
     int32_t  width = 0;
     size_t   window_bytes = 0;
     size_t   full_bytes = 0;

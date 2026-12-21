@@ -1391,6 +1391,14 @@ class ModelManagerActivity : AppCompatActivity() {
     )
 
     private fun updateContextHintView(kvHintView: TextView, tokens: Int) {
+        if (LlamaEngine.isLowVmemDevice()) {
+            val maxSize = LlamaEngine.getMaxContextSize(this)
+            val maxLabel = if (maxSize >= 1024 && maxSize % 1024 == 0) "${maxSize / 1024}K" else "$maxSize"
+            kvHintView.text = getString(R.string.context_size_low_vmem_hint, maxLabel)
+            kvHintView.setTextColor(getColor(R.color.welcome_chipset_standard))
+            kvHintView.visibility = View.VISIBLE
+            return
+        }
         when {
             PrefillProgress.usesStreamingKvOffload(tokens) -> {
                 kvHintView.setText(R.string.context_size_streaming_experimental_hint)

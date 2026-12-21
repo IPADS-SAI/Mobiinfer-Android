@@ -2480,6 +2480,7 @@ class MainActivity : AppCompatActivity() {
             desiredElasticResize = LlamaEngine.isElasticResizeEnabled(applicationContext),
             loadedMemoryBudgetMb = engine.getLoadedMemoryBudgetMb(),
             desiredMemoryBudgetMb = LlamaEngine.getEffectiveMemoryBudgetMb(applicationContext),
+            loadedRequestedContextSize = engine.getLoadedRequestedContextSize(),
         )
         val liveEngineReady = MainActivityLifecycleGuard.isLiveEngineReadyForSend(
             activityModelReady = isModelReady,
@@ -3536,16 +3537,16 @@ class MainActivity : AppCompatActivity() {
                             decodeTokensPerSecond = decodeRate,
                             totalMs = totalMs
                         ) else null
-                        val truncationReason = if (cause == null) {
+                        val truncationInfo = if (cause == null) {
                             try {
-                                engine.lastGenerationTruncationReason()
+                                engine.lastGenerationTruncationInfo()
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (_: Throwable) {
-                                TruncationReason.NONE
+                                ContextTruncationInfo(TruncationReason.NONE)
                             }
                         } else {
-                            TruncationReason.NONE
+                            ContextTruncationInfo(TruncationReason.NONE)
                         }
                         withContext(Dispatchers.Main) {
                             val index = messages.indexOfFirst { it.id == aiMsgId }
@@ -3573,11 +3574,25 @@ class MainActivity : AppCompatActivity() {
                                     enableInput(true)
                                 }
                             }
-                            when (truncationReason) {
+                            when (truncationInfo.reason) {
                                 TruncationReason.CONTEXT_LIMIT -> {
+                                    val msg = when {
+                                        truncationInfo.contextLimit > 0 && truncationInfo.usedTokens > 0 ->
+                                            getString(
+                                                R.string.context_limit_reached_with_usage,
+                                                truncationInfo.usedTokens,
+                                                truncationInfo.contextLimit
+                                            )
+                                        truncationInfo.contextLimit > 0 ->
+                                            getString(
+                                                R.string.context_limit_reached_with_limit,
+                                                truncationInfo.contextLimit
+                                            )
+                                        else -> getString(R.string.context_limit_reached)
+                                    }
                                     Toast.makeText(
                                         this@MainActivity,
-                                        R.string.context_limit_reached,
+                                        msg,
                                         Toast.LENGTH_LONG
                                     ).show()
                                 }
@@ -3600,7 +3615,12 @@ class MainActivity : AppCompatActivity() {
                         val message = error.message.orEmpty()
                         val text = if (message.contains("context size", ignoreCase = true) ||
                                       message.contains("context capacity", ignoreCase = true)) {
-                            getString(R.string.context_limit_reached)
+                            val effectiveLimit = engine.getLoadedContextSize()
+                            if (effectiveLimit != null && effectiveLimit > 0) {
+                                getString(R.string.context_limit_reached_with_limit, effectiveLimit)
+                            } else {
+                                getString(R.string.context_limit_reached)
+                            }
                         } else {
                             message.ifBlank { getString(android.R.string.dialog_alert_title) }
                         }

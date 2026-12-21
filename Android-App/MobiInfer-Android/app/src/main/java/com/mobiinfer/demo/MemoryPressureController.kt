@@ -70,6 +70,7 @@ internal class MemoryPressureController(
         internal const val BG_IDLE_KV_OFFLOAD_DEBOUNCE_MS = 5_000L
         internal const val BG_IDLE_KV_MIN_CONTEXT_SIZE = 16_384
         private val KV_PAGED_ACTIVE_REGEX = Regex(""""kv_paged_active"\s*:\s*(true|false)""")
+        private val CONTEXT_SIZE_REGEX = Regex(""""context_size"\s*:\s*(\d+)""")
 
         /**
          * Extracts the authoritative native `kv_paged_active` flag from the JSON
@@ -80,6 +81,18 @@ internal class MemoryPressureController(
             if (statsJson.isNullOrBlank()) return fallback
             val match = KV_PAGED_ACTIVE_REGEX.find(statsJson) ?: return fallback
             return match.groupValues[1] == "true"
+        }
+
+        /**
+         * Extracts the authoritative native effective `n_ctx` (`context_size`)
+         * from the JSON returned by `nativeMoeStats()`, falling back to [fallback]
+         * only when the field is absent, non-positive, or unreadable.
+         */
+        internal fun parseContextSizeFromStats(statsJson: String?, fallback: Int): Int {
+            if (statsJson.isNullOrBlank()) return fallback
+            val match = CONTEXT_SIZE_REGEX.find(statsJson) ?: return fallback
+            val parsed = match.groupValues[1].toIntOrNull() ?: return fallback
+            return if (parsed > 0) parsed else fallback
         }
 
         internal fun readProcMemAvailableMb(): Int {

@@ -214,6 +214,38 @@ class PrefillProgressAndLongContextTest {
     }
 
     @Test
+    fun lowVmemDeviceCapsContextSafelyAndDisablesPagedQ8KvHeuristics() {
+        val modelsById = ModelInfo.AVAILABLE_MODELS.associateBy { it.id }
+
+        // Hybrid GDN Qwen4 / Qwen3.5 unlock up to 32K on low_vmem (v73/v75), preventing 128K-1M OOM.
+        for (id in listOf("qwen4-35b-a3b-q2k", "qwen4-35b-a3b", "qwen4-35b-a3b-q40", "qwen35-35b-a3b", "qwen35-35b-a3b-q2k")) {
+            val m = requireNotNull(modelsById[id]) { "Missing model $id" }
+            assertEquals(32_768, ModelPrefsStore.effectiveMaxContextSizeFor(m, 16_000L, lowVmem = true))
+            assertEquals(32_768, ModelPrefsStore.effectiveMaxContextSizeFor(m, 12_000L, lowVmem = true))
+            assertEquals(32_768, ModelPrefsStore.effectiveMaxContextSizeFor(m, 8_000L, lowVmem = true))
+        }
+
+        // All-attention MoE (MiniCPM5, Qwen3-30B) cap at 16K on >= 12 GB and 8K on < 12 GB.
+        for (id in listOf("minicpm5-15b-a2.5b-q3k-compact", "minicpm5-15b-a2.5b-q40", "qwen3-30b-a3b")) {
+            val m = requireNotNull(modelsById[id]) { "Missing model $id" }
+            assertEquals(16_384, ModelPrefsStore.effectiveMaxContextSizeFor(m, 16_000L, lowVmem = true))
+            assertEquals(16_384, ModelPrefsStore.effectiveMaxContextSizeFor(m, 12_000L, lowVmem = true))
+            assertEquals(8_192, ModelPrefsStore.effectiveMaxContextSizeFor(m, 8_000L, lowVmem = true))
+        }
+
+        // MiniCPM-V-4.7 stays capped at 4K; dense models on low_vmem Hexagon cap at 2K (TIGHT_VMEM_CONTEXT_SIZE).
+        assertEquals(4_096, ModelPrefsStore.effectiveMaxContextSizeFor(requireNotNull(modelsById["minicpm-v-4_7"]), 16_000L, lowVmem = true))
+        assertEquals(2_048, ModelPrefsStore.effectiveMaxContextSizeFor(requireNotNull(modelsById["qwen3-vl-4b-instruct"]), 16_000L, lowVmem = true))
+        assertEquals(2_048, PrefillProgress.alignContextSize(ModelPrefsStore.DEFAULT_CONTEXT_SIZE, ModelPrefsStore.MIN_CONTEXT_SIZE, 2_048, ModelPrefsStore.CONTEXT_SIZE_STEP))
+
+        // Low-VMEM never enables paged KV or Q8_0 KV heuristics.
+        assertFalse(PrefillProgress.usesPagedKvCache(16_384, lowVmem = true))
+        assertFalse(PrefillProgress.usesPagedKvCache(32_768, lowVmem = true))
+        assertFalse(PrefillProgress.usesQ8KvCache(16_384, lowVmem = true))
+        assertFalse(PrefillProgress.usesQ8KvCache(32_768, lowVmem = true))
+    }
+
+    @Test
     fun shortFastPromptSuppressesNoisyProgressIndicator() {
         val p = PrefillProgress(processed = 32, total = 64, cached = 0, elapsedMs = 80L)
         assertFalse(p.shouldDisplay())

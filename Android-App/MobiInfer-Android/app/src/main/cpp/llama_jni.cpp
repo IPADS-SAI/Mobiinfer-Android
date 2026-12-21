@@ -987,6 +987,23 @@ Java_com_mobiinfer_demo_LlamaEngine_nativeGetBackendDescription(JNIEnv *env, job
 }
 
 extern "C"
+JNIEXPORT jboolean JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_nativeIsLowVmem(JNIEnv * /*env*/, jobject /*unused*/) {
+    if (!g_model && !g_moe_runtime) {
+        refresh_runtime_backend();
+    }
+    RuntimeBackend backend = RuntimeBackend::CPU;
+    {
+        std::lock_guard<std::mutex> lk(g_backend_mu);
+        backend = g_active_backend;
+    }
+    if (backend != RuntimeBackend::NPU_HEXAGON) {
+        return JNI_FALSE;
+    }
+    return mobiinfer::low_vmem_required() ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C"
 JNIEXPORT jint JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_startLocalApiNative(JNIEnv * env, jobject, jint port, jstring key) {
     if (!g_moe_runtime) return -1;
@@ -1166,13 +1183,19 @@ Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_pa
     RuntimeBackend active_backend = refresh_runtime_backend();
     llama_model_params model_params = llama_model_default_params();
     const bool tight_vmem = (active_backend == RuntimeBackend::NPU_HEXAGON) && tight_htp_vmem();
-    g_requested_context_size = context_size > 0 ? context_size : DEFAULT_CONTEXT_SIZE;
-    if (tight_vmem && g_requested_context_size > TIGHT_VMEM_CONTEXT_SIZE) {
-        // Keep the KV cache small enough for the single HTP mapping window.
+    g_moe = jexperts_path != nullptr;
+    g_requested_context_size = context_size > 0
+        ? context_size
+        : (g_moe ? kDefaultContextSize : DEFAULT_CONTEXT_SIZE);
+    if (!g_moe && tight_vmem && g_requested_context_size > TIGHT_VMEM_CONTEXT_SIZE) {
+        // Keep the dense KV cache small enough for the single 32-bit HTP mapping window.
+        // MoE bundles enforce their own architecture-aware low-VMEM caps inside MoeRuntime
+        // (moe_clamp_context_size: 32K hybrid GDN, 16K/8K all-attention).
+        LOGw("%s: clamping dense n_ctx=%d -> %d on tight-VMEM Hexagon device",
+             __func__, g_requested_context_size, TIGHT_VMEM_CONTEXT_SIZE);
         g_requested_context_size = TIGHT_VMEM_CONTEXT_SIZE;
     }
 
-    g_moe = jexperts_path != nullptr;
     g_experts_path.clear();
     g_batch_size = g_moe ? 8 : (tight_vmem ? TIGHT_VMEM_BATCH_SIZE : BATCH_SIZE);
     LOGi("Runtime backend=%s (%s) tight_vmem=%d arch=v%d n_batch=%d n_ctx=%d moe_bundle=%d",
@@ -1683,9 +1706,10 @@ static llama_context *init_context(llama_model *model, const int n_ctx = DEFAULT
              __func__, effective_n_ctx, trained_context_size, trained_context_size);
         effective_n_ctx = trained_context_size;
     }
-    if (low_vmem && effective_n_ctx > 8192) {
-        LOGw("%s: clamping n_ctx=%d -> 8192 on low-VMEM Hexagon device", __func__, effective_n_ctx);
-        effective_n_ctx = 8192;
+    if (low_vmem && effective_n_ctx > TIGHT_VMEM_CONTEXT_SIZE) {
+        LOGw("%s: clamping dense n_ctx=%d -> %d on low-VMEM Hexagon device",
+             __func__, effective_n_ctx, TIGHT_VMEM_CONTEXT_SIZE);
+        effective_n_ctx = TIGHT_VMEM_CONTEXT_SIZE;
     }
     ctx_params.n_ctx = effective_n_ctx;
     ctx_params.n_batch = g_batch_size;
@@ -4102,10 +4126,12 @@ JNIEXPORT jstring JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_nativeMoeStats(JNIEnv * env, jobject /*unused*/) {
     const bool kv_paged_active = mobiinfer::pressure_controller().is_kv_paged();
     if (!g_moe_runtime) {
+        const int effective_ctx = g_context ? (int) llama_n_ctx(g_context) : 0;
         const nlohmann::json j = {
             { "ready",           false },
             { "reason",          "no_moe_runtime" },
             { "kv_paged_active", kv_paged_active },
+            { "context_size",    effective_ctx },
         };
         return env->NewStringUTF(j.dump().c_str());
     }
