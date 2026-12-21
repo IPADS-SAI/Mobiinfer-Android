@@ -804,6 +804,14 @@ static void test_compat_env_overrides_and_rollback() {
             auto m = make_synthetic_dflash_model(8192, 2048, 0);
             CHECK(llama_model_n_swa(m.get()) == 8192);
         }
+        // Bogus LLAMA_DFLASH_SWA_SINK >= n_ctx_train must NOT inflate LLAMA_DFLASH_SWA!
+        {
+            ScopedEnv s1("LLAMA_DFLASH_SWA",      "4096");
+            ScopedEnv s2("LLAMA_DFLASH_SWA_SINK", "999999");
+            auto m = make_synthetic_dflash_model(8192, 2048, 0);
+            CHECK(llama_model_n_swa(m.get())      == 4096);
+            CHECK(llama_model_n_swa_sink(m.get()) == 0);
+        }
 
         // llama_model_config format_summary() stays empty at defaults and logs non-defaults
         {
@@ -877,6 +885,149 @@ static void test_compat_env_overrides_and_rollback() {
     std::printf("[Test 4] PASS\n");
 }
 
+// ---------------------------------------------------------------------------
+// Test 5: Review-driven regression tests:
+//   (a) llama_memory_can_shift() == false when n_swa_sink > 0 (both swa_full=false and swa_full=true)
+//   (b) split-chunk-0 across n_ubatch < n_batch (n_batch=1024, n_ubatch=256)
+//   (c) SWA-sink target eff_pos_min, continuation vs rollback, and is_checkpoint_usable
+// ---------------------------------------------------------------------------
+static void test_shift_split_ubatch_and_checkpoint_helpers() {
+    std::printf("[Test 5] get_can_shift, split-chunk-0 multi-ubatch, and checkpoint usability...\n");
+
+    // 5a. llama_memory_can_shift() == false whenever n_swa_sink > 0 (even with swa_full = true!)
+    {
+        auto model_sink = make_synthetic_all_swa_model(4096, 2048, 128);
+        auto model_base = make_synthetic_all_swa_model(4096, 2048, 0);
+
+        for (bool swa_full : { false, true }) {
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx           = 4096;
+            cp.n_batch         = 512;
+            cp.n_ubatch        = 512;
+            cp.n_seq_max       = 1;
+            cp.swa_full        = swa_full;
+            cp.n_threads       = 2;
+            cp.n_threads_batch = 2;
+
+            llama_context_ptr ctx_sink(llama_init_from_model(model_sink.get(), cp));
+            llama_context_ptr ctx_base(llama_init_from_model(model_base.get(), cp));
+            CHECK(ctx_sink != nullptr && ctx_base != nullptr);
+
+            // SWA-sink must NEVER report shiftable (even when swa_full = true!)
+            CHECK(!llama_memory_can_shift(llama_get_memory(ctx_sink.get())));
+            // Non-sink baseline is shiftable when swa_full = true (kv_base->size == kv_swa->size)
+            CHECK(llama_memory_can_shift(llama_get_memory(ctx_base.get())) == swa_full);
+        }
+    }
+
+    // 5b. Split-chunk-0 spanning multiple ubatches (n_batch = 1024, n_ubatch = 256, n_prompt = 2100)
+    {
+        const int32_t n_swa      = 2048;
+        const int32_t n_swa_sink = 128;
+        const int32_t n_prompt   = 2100;
+        const int32_t n_batch    = 1024;
+        const int32_t n_ubatch   = 256;
+
+        auto model = make_synthetic_all_swa_model(4096, (uint32_t) n_swa, (uint32_t) n_swa_sink);
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx           = 4096;
+        cp.n_batch         = (uint32_t) n_batch;
+        cp.n_ubatch        = (uint32_t) n_ubatch;
+        cp.n_seq_max       = 1;
+        cp.swa_full        = false;
+        cp.n_threads       = 2;
+        cp.n_threads_batch = 2;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+
+        llama_context_ptr ctx_full(llama_init_from_model(model.get(), cp));
+        llama_context_ptr ctx_skip(llama_init_from_model(model.get(), cp));
+        CHECK(ctx_full != nullptr && ctx_skip != nullptr);
+
+        const auto plan = server_dflash_swa_make_plan((llama_pos) n_prompt, n_swa, n_swa_sink, 0);
+        CHECK(plan.keep_from == 180);
+
+        for (int32_t start = 0; start < n_prompt; start += n_batch) {
+            const int32_t len = std::min(n_batch, n_prompt - start);
+            std::vector<llama_pos> full_pos((size_t) len);
+            for (int32_t k = 0; k < len; ++k) {
+                full_pos[(size_t) k] = (llama_pos) (start + k);
+            }
+            CHECK(decode_pos_list(ctx_full.get(), full_pos, 0) == 0);
+
+            const auto act = server_dflash_swa_classify_chunk(plan, full_pos.data(), len);
+            if (start == 0) {
+                CHECK(act == SERVER_DFLASH_SWA_CHUNK_PARTIAL);
+            }
+            if (act == SERVER_DFLASH_SWA_CHUNK_KEEP_ALL) {
+                CHECK(decode_pos_list(ctx_skip.get(), full_pos, 0) == 0);
+            } else if (act == SERVER_DFLASH_SWA_CHUNK_PARTIAL) {
+                std::vector<int32_t> rows;
+                server_dflash_swa_filter_rows(plan, full_pos.data(), len, rows);
+                // Chunk 0 has 128 + (1024 - 180) = 972 rows across 4 ubatches of 256!
+                if (start == 0) {
+                    CHECK(rows.size() == 972u);
+                }
+                std::vector<llama_pos> sub_pos;
+                sub_pos.reserve(rows.size());
+                for (int32_t r : rows) {
+                    sub_pos.push_back(full_pos[(size_t) r]);
+                }
+                CHECK(decode_pos_list(ctx_skip.get(), sub_pos, 0) == 0);
+            }
+        }
+
+        CHECK(decode_pos_list(ctx_full.get(), { (llama_pos) n_prompt }, 0) == 0);
+        CHECK(decode_pos_list(ctx_skip.get(), { (llama_pos) n_prompt }, 0) == 0);
+        const float * l_full = llama_get_logits(ctx_full.get());
+        const float * l_skip = llama_get_logits(ctx_skip.get());
+        float max_diff = 0.0f;
+        for (int v = 0; v < 64; ++v) {
+            max_diff = std::max(max_diff, std::fabs(l_full[v] - l_skip[v]));
+        }
+        CHECK(max_diff < 1e-4f);
+    }
+
+    // 5c. SWA-sink target eff_pos_min, continuation vs rollback, and is_checkpoint_usable
+    {
+        const int32_t n_swa      = 2048;
+        const int32_t n_swa_sink = 128;
+
+        // Pre-eviction (pos_max < n_swa): eff_pos_min stays 0; neither append nor rollback needs reset
+        CHECK(server_swa_sink_eff_pos_min(0, 1000, n_swa, n_swa_sink) == 0);
+        CHECK(!server_swa_sink_needs_ckpt_or_reset(0, 1000, 1001, n_swa, n_swa_sink));
+        CHECK(!server_swa_sink_needs_ckpt_or_reset(0, 1000,  500, n_swa, n_swa_sink));
+
+        // Post-eviction (pos_max = 4095 >= n_swa): eff_pos_min = 4095 - 1920 + 1 = 2176
+        CHECK(server_swa_sink_eff_pos_min(0, 4095, n_swa, n_swa_sink) == 2176);
+        // Exact append-only continuation (pos_next == pos_max + 1 == 4096) MUST NOT invalidate!
+        CHECK(!server_swa_sink_needs_ckpt_or_reset(0, 4095, 4096, n_swa, n_swa_sink));
+        // Rollback by even 1 token (pos_next == 4095) or deep rollback (pos_next == 3000) MUST trigger ckpt/reset!
+        CHECK( server_swa_sink_needs_ckpt_or_reset(0, 4095, 4095, n_swa, n_swa_sink));
+        CHECK( server_swa_sink_needs_ckpt_or_reset(0, 4095, 3000, n_swa, n_swa_sink));
+        CHECK( server_swa_sink_needs_ckpt_or_reset(0, 4095, 1500, n_swa, n_swa_sink));
+
+        // Checkpoint usability under SWA-sink:
+        // - Pre-eviction checkpoint [0, 1000] usable for pos_next > 1000, rejected if pos_max >= pos_next or pos_min != 0
+        CHECK( server_swa_sink_checkpoint_usable(0,  1000, 1500, n_swa, n_swa_sink));
+        CHECK(!server_swa_sink_checkpoint_usable(0,  1000, 1000, n_swa, n_swa_sink));
+        CHECK(!server_swa_sink_checkpoint_usable(10, 1000, 1500, n_swa, n_swa_sink));
+        // - Post-eviction checkpoint [0, 3000] (evicted [128, 1081)):
+        //   usable for pos_next = 3001 (1081 <= 1081) and pos_next = 3500 (1081 <= 1580),
+        //   rejected for pos_next = 3000 (pos_max >= pos_next) and pos_next = 2500!
+        CHECK( server_swa_sink_checkpoint_usable(0, 3000, 3001, n_swa, n_swa_sink));
+        CHECK( server_swa_sink_checkpoint_usable(0, 3000, 3500, n_swa, n_swa_sink));
+        CHECK(!server_swa_sink_checkpoint_usable(0, 3000, 3000, n_swa, n_swa_sink));
+        CHECK(!server_swa_sink_checkpoint_usable(0, 3000, 2500, n_swa, n_swa_sink));
+        // - Post-eviction checkpoint [0, 4094] usable for rollback to pos_next = 4095 (2175 <= 2175)
+        CHECK( server_swa_sink_checkpoint_usable(0, 4094, 4095, n_swa, n_swa_sink));
+        // - Evicted checkpoint [0, 4095] MUST be rejected for rollback to pos_next = 4095 or 3000
+        CHECK(!server_swa_sink_checkpoint_usable(0, 4095, 4095, n_swa, n_swa_sink));
+        CHECK(!server_swa_sink_checkpoint_usable(0, 4095, 3000, n_swa, n_swa_sink));
+    }
+
+    std::printf("[Test 5] PASS\n");
+}
+
 } // namespace
 
 int main() {
@@ -886,6 +1037,7 @@ int main() {
     test_real_kv_cache_8192_eviction_and_mask();
     test_dflash_swa_skip_chunk_selection();
     test_compat_env_overrides_and_rollback();
+    test_shift_split_ubatch_and_checkpoint_helpers();
 
     llama_backend_free();
     std::printf("ALL test-dflash-swa-sink TESTS PASSED!\n");

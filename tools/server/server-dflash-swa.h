@@ -101,3 +101,55 @@ inline void server_dflash_swa_filter_rows(
         }
     }
 }
+
+// Compute effective local-window minimum position for an SWA-sink KV cache.
+// Because sink tokens [0, n_swa_sink) are never evicted, raw seq_pos_min() stays 0 even after
+// middle tokens [n_swa_sink, pos_max - local_win + 1) have been evicted.
+inline llama_pos server_swa_sink_eff_pos_min(
+        llama_pos pos_min,
+        llama_pos pos_max,
+        int32_t   n_swa,
+        int32_t   n_swa_sink) {
+    if (n_swa > 0 && n_swa_sink > 0 && n_swa_sink < n_swa && pos_min >= 0 && pos_max >= (llama_pos) n_swa) {
+        const llama_pos local_win = (llama_pos) (n_swa - n_swa_sink);
+        return std::max<llama_pos>(pos_min, pos_max - local_win + 1);
+    }
+    return pos_min;
+}
+
+// True iff live KV state is missing local tokens needed to resume at `pos_next`, so a checkpoint
+// restore or full prompt reset is required. For SWA-sink models, exact append-only continuation
+// (`pos_next == pos_max + 1`) satisfies `eff_pos_min == pos_next - local_win` and returns false.
+inline bool server_swa_sink_needs_ckpt_or_reset(
+        llama_pos pos_min,
+        llama_pos pos_max,
+        llama_pos pos_next,
+        int32_t   n_swa,
+        int32_t   n_swa_sink) {
+    if (n_swa > 0 && n_swa_sink > 0 && n_swa_sink < n_swa) {
+        const llama_pos local_win   = (llama_pos) (n_swa - n_swa_sink);
+        const llama_pos eff_pos_min = server_swa_sink_eff_pos_min(pos_min, pos_max, n_swa, n_swa_sink);
+        return eff_pos_min > std::max<llama_pos>(0, pos_next - local_win);
+    }
+    const llama_pos pos_min_thold = std::max<llama_pos>(0, pos_next - (llama_pos) n_swa - 1);
+    return pos_min >= pos_min_thold;
+}
+
+// True iff a saved context checkpoint `[cur_pos_min, cur_pos_max]` can be restored to resume at
+// `pos_next` on an SWA-sink model without missing evicted middle tokens.
+inline bool server_swa_sink_checkpoint_usable(
+        llama_pos cur_pos_min,
+        llama_pos cur_pos_max,
+        llama_pos pos_next,
+        int32_t   n_swa,
+        int32_t   n_swa_sink) {
+    if (cur_pos_max >= pos_next) {
+        return false;
+    }
+    if (cur_pos_max < (llama_pos) n_swa) {
+        return cur_pos_min == 0;
+    }
+    const llama_pos local_win       = (llama_pos) (n_swa - n_swa_sink);
+    const llama_pos cur_eff_pos_min = server_swa_sink_eff_pos_min(cur_pos_min, cur_pos_max, n_swa, n_swa_sink);
+    return cur_eff_pos_min <= std::max<llama_pos>(0, pos_next - local_win);
+}

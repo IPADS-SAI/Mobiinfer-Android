@@ -1946,6 +1946,11 @@ bool llama_kv_cache::get_can_shift() const {
     if (flash_streaming.load(std::memory_order_acquire)) {
         return false;
     }
+    // Attention-sink SWA relies on fixed sink positions [0, n_swa_sink); shifting KV positions
+    // would corrupt sink RoPE coordinates and move tokens across the sink boundary.
+    if (n_swa_sink > 0) {
+        return false;
+    }
     // Step35 uses per-layer RoPE dims; K-shift assumes a single global n_rot.
     if (model.arch == LLM_ARCH_STEP35) {
         return false;

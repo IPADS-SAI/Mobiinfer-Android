@@ -36,6 +36,7 @@
 #include <atomic>
 #include <cassert>
 #include <cfloat>
+#include <cinttypes>
 #include <cstdint>
 #include <cstring>
 #include <cmath>
@@ -1291,9 +1292,13 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     // Runtime overrides for DFlash/DFlash2 SWA window and sink count (LLAMA_DFLASH_SWA / LLAMA_DFLASH_SWA_SINK).
     if (arch == LLM_ARCH_DFLASH) {
         const llama_model_config mcfg = llama_model_config::from_env();
+        const uint64_t max_swa = hparams.n_ctx_train > 0 ? (uint64_t) hparams.n_ctx_train : (uint64_t) UINT32_MAX;
         if (mcfg.dflash_swa_sink_present) {
             if (mcfg.dflash_swa_sink < 0) {
                 LLAMA_LOG_WARN("%s: ignoring invalid LLAMA_DFLASH_SWA_SINK value (must be non-negative integer)\n", __func__);
+            } else if ((uint64_t) mcfg.dflash_swa_sink >= max_swa) {
+                LLAMA_LOG_WARN("%s: ignoring LLAMA_DFLASH_SWA_SINK=%d >= n_ctx_train (%" PRIu64 ")\n",
+                        __func__, mcfg.dflash_swa_sink, max_swa);
             } else {
                 hparams.n_swa_sink = (uint32_t) mcfg.dflash_swa_sink;
                 LLAMA_LOG_INFO("%s: DFlash n_swa_sink overridden via LLAMA_DFLASH_SWA_SINK = %u\n",
@@ -1304,17 +1309,19 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
             if (mcfg.dflash_swa <= 0) {
                 LLAMA_LOG_WARN("%s: ignoring invalid LLAMA_DFLASH_SWA value (must be positive integer)\n", __func__);
             } else {
-                uint32_t req_swa = (uint32_t) mcfg.dflash_swa;
-                const uint32_t min_swa = hparams.n_swa_sink + 64u;
-                if (req_swa < min_swa) {
-                    LLAMA_LOG_WARN("%s: LLAMA_DFLASH_SWA=%u is smaller than n_swa_sink+64 (%u); clamping to %u\n",
-                            __func__, req_swa, min_swa, min_swa);
-                    req_swa = min_swa;
+                uint64_t req_swa = (uint64_t) mcfg.dflash_swa;
+                const uint64_t sink_floor = ((uint64_t) hparams.n_swa_sink < max_swa)
+                    ? std::min<uint64_t>(max_swa, (uint64_t) hparams.n_swa_sink + 64ULL)
+                    : 64ULL;
+                if (req_swa < sink_floor) {
+                    LLAMA_LOG_WARN("%s: LLAMA_DFLASH_SWA=%" PRIu64 " is smaller than min allowed (%" PRIu64 "); clamping to %" PRIu64 "\n",
+                            __func__, req_swa, sink_floor, sink_floor);
+                    req_swa = sink_floor;
                 }
-                if (hparams.n_ctx_train > 0 && req_swa > hparams.n_ctx_train) {
-                    LLAMA_LOG_WARN("%s: LLAMA_DFLASH_SWA=%u exceeds n_ctx_train (%u); clamping to %u\n",
-                            __func__, req_swa, hparams.n_ctx_train, hparams.n_ctx_train);
-                    req_swa = hparams.n_ctx_train;
+                if (hparams.n_ctx_train > 0 && req_swa > max_swa) {
+                    LLAMA_LOG_WARN("%s: LLAMA_DFLASH_SWA=%" PRIu64 " exceeds n_ctx_train (%" PRIu64 "); clamping to %" PRIu64 "\n",
+                            __func__, req_swa, max_swa, max_swa);
+                    req_swa = max_swa;
                 }
                 if (hparams.swa_type == LLAMA_SWA_TYPE_NONE) {
                     hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
@@ -1322,7 +1329,7 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
                     hparams.rope_freq_base_train_swa  = hparams.rope_freq_base_train;
                     hparams.rope_freq_scale_train_swa = hparams.rope_freq_scale_train;
                 }
-                hparams.n_swa = req_swa;
+                hparams.n_swa = (uint32_t) req_swa;
                 LLAMA_LOG_INFO("%s: DFlash n_swa overridden via LLAMA_DFLASH_SWA = %u\n",
                         __func__, hparams.n_swa);
             }

@@ -848,6 +848,9 @@ private:
             llama_pos                        pos_next,
             llama_pos                        pos_min_thold,
             bool                             allow_exact_tail) const {
+        if (n_swa > 0 && n_swa_sink > 0) {
+            return server_swa_sink_checkpoint_usable(cur.pos_min, cur.pos_max, pos_next, n_swa, n_swa_sink);
+        }
         if (allow_exact_tail && n_swa == 0) {
             return cur.pos_min <= pos_min_thold && cur.pos_max < pos_next;
         }
@@ -874,7 +877,8 @@ private:
         }
 
         const llama_pos pos_next      = slot.prompt.tokens.pos_next(raw_lcp);
-        const llama_pos pos_min_thold = std::max<llama_pos>(0, pos_next - n_swa - 1);
+        const llama_pos n_swa_local   = n_swa > n_swa_sink ? (n_swa - n_swa_sink) : n_swa;
+        const llama_pos pos_min_thold = std::max<llama_pos>(0, pos_next - n_swa_local - 1);
         const llama_pos pos_max       = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
 
         const bool exact_recr_tail =
@@ -885,7 +889,9 @@ private:
             pos_min == pos_next - 1 &&
             pos_max == pos_next - 1;
 
-        if (pos_min < pos_min_thold || exact_recr_tail) {
+        const bool need_ckpt_or_reset = server_swa_sink_needs_ckpt_or_reset(
+            pos_min, pos_max, pos_next, n_swa, n_swa_sink);
+        if (!need_ckpt_or_reset || exact_recr_tail) {
             return raw_lcp;
         }
 
@@ -1167,7 +1173,9 @@ private:
     // Non-zero when the draft model is pure standard-SWA across all layers (e.g. DFlash2 SWA=2048)
     // and swa_full is off, enabling 100%-lossless SWA-masked prefix skip during prompt prefill.
     int32_t dft_all_swa = 0;
-    int32_t dft_all_swa_sink = 0;
+    // Non-zero whenever the draft model uses standard SWA attention sinks (all-SWA or interleaved)
+    // and swa_full is off, protecting sink positions during context shift, cache reuse, and rollback.
+    int32_t dft_swa_sink = 0;
     bool    dft_is_dflash_non_a4 = false;
 
     // slots / clients
@@ -1679,14 +1687,15 @@ private:
 
             ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft.get());
             dft_is_dflash_non_a4 = is_dflash_non_a4;
-            dft_all_swa = (!cparams.swa_full && llama_model_is_all_swa(model_dft.get()))
-                ? llama_model_n_swa(model_dft.get())
+            const int32_t dft_n_swa = !cparams.swa_full ? llama_model_n_swa(model_dft.get()) : 0;
+            dft_all_swa = (dft_n_swa > 0 && llama_model_is_all_swa(model_dft.get()))
+                ? dft_n_swa
                 : 0;
-            dft_all_swa_sink = dft_all_swa > 0
+            dft_swa_sink = dft_n_swa > 0
                 ? llama_model_n_swa_sink(model_dft.get())
                 : 0;
-            if (dft_all_swa_sink < 0 || dft_all_swa_sink >= dft_all_swa) {
-                dft_all_swa_sink = 0;
+            if (dft_swa_sink < 0 || dft_swa_sink >= dft_n_swa) {
+                dft_swa_sink = 0;
             }
 
             params_base.speculative.draft.ctx_tgt = ctx_tgt;
@@ -1711,7 +1720,7 @@ private:
             ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft.get());
             dft_is_dflash_non_a4 = false;
             dft_all_swa = 0;
-            dft_all_swa_sink = 0;
+            dft_swa_sink = 0;
 
             params_base.speculative.draft.ctx_tgt = ctx_tgt;
             params_base.speculative.draft.ctx_dft = ctx_dft.get();
@@ -3742,8 +3751,14 @@ private:
                 common_context_seq_add(ctx_tgt, slot.id, n_keep + n_discard, slot.prompt.n_tokens(), -n_discard);
 
                 if (ctx_dft) {
-                    common_context_seq_rm (ctx_dft.get(), slot.id, n_keep            , n_keep + n_discard);
-                    common_context_seq_add(ctx_dft.get(), slot.id, n_keep + n_discard, slot.prompt.tokens.pos_next(), -n_discard);
+                    if (dft_swa_sink > 0 || !llama_memory_can_shift(llama_get_memory(ctx_dft.get()))) {
+                        // Shifting KV positions across fixed sink RoPE positions (or non-shiftable
+                        // draft memory) would corrupt draft KV; clear draft sequence cleanly.
+                        common_context_seq_rm(ctx_dft.get(), slot.id, -1, -1);
+                    } else {
+                        common_context_seq_rm (ctx_dft.get(), slot.id, n_keep            , n_keep + n_discard);
+                        common_context_seq_add(ctx_dft.get(), slot.id, n_keep + n_discard, slot.prompt.tokens.pos_next(), -n_discard);
+                    }
                 }
 
                 // add generated tokens to cache
@@ -4210,7 +4225,7 @@ private:
                                             common_context_seq_add(ctx_tgt, slot.id, head_c, head_c + n_match, kv_shift);
 
                                             if (ctx_dft) {
-                                                if (dft_all_swa_sink > 0) {
+                                                if (dft_swa_sink > 0 || !llama_memory_can_shift(llama_get_memory(ctx_dft.get()))) {
                                                     // Shifting KV positions across the sink boundary would corrupt fixed sink RoPE positions.
                                                     common_context_seq_rm(ctx_dft.get(), slot.id, -1, -1);
                                                 } else {
@@ -4262,14 +4277,8 @@ private:
                             }
 
                             if (n_past > 0 && n_past <= slot.prompt.n_tokens()) {
-                                const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
-                                llama_pos eff_pos_min = pos_min;
-                                if (n_swa > 0 && n_swa_sink > 0 && pos_min >= 0) {
-                                    const auto pos_max_tgt = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
-                                    if (pos_max_tgt >= n_swa) {
-                                        eff_pos_min = std::max<llama_pos>(pos_min, pos_max_tgt - n_swa_local + 1);
-                                    }
-                                }
+                                const auto pos_min     = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+                                const auto pos_max_tgt = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
 
                                 // when the prompt prefix does not match, print the tokens around the mismatch
                                 // this is useful for debugging prompt caching
@@ -4329,7 +4338,9 @@ private:
                                     pos_min == pos_next - 1 &&
                                     llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) == pos_next - 1;
 
-                                if (eff_pos_min >= pos_min_thold && !exact_recr_tail) {
+                                const bool need_ckpt_or_reset = server_swa_sink_needs_ckpt_or_reset(
+                                    pos_min, pos_max_tgt, pos_next, n_swa, n_swa_sink);
+                                if (need_ckpt_or_reset && !exact_recr_tail) {
                                     // search for a context checkpoint
                                     const bool allow_exact_tail = (n_swa == 0 && n_past < slot.task->n_tokens());
                                     const auto it = std::find_if(
@@ -4444,14 +4455,14 @@ private:
                     common_context_seq_rm(ctx_tgt, slot.id, p0, -1);
                     if (ctx_dft) {
                         common_context_seq_rm(ctx_dft.get(), slot.id, p0, -1);
-                        if (dft_all_swa_sink > 0 && p0 > 0) {
+                        if (dft_swa_sink > 0 && p0 > 0) {
                             const llama_pos dft_max = llama_memory_seq_pos_max(llama_get_memory(ctx_dft.get()), slot.id);
                             if (dft_max >= 0 && dft_max < p0 - 1) {
                                 // Rollback dropped into an evicted/skipped SWA-sink middle gap
                                 // [n_swa_sink, local_min) (leaving only sink tokens 0..n_swa_sink-1).
                                 // Clear draft KV cleanly rather than leaving an inconsistent gap.
                                 SLT_WRN(slot, "draft SWA-sink rollback at pos %d landed in evicted gap (dft_pos_max = %d, n_swa_sink = %d); clearing draft KV\n",
-                                        (int) p0, (int) dft_max, dft_all_swa_sink);
+                                        (int) p0, (int) dft_max, dft_swa_sink);
                                 common_context_seq_rm(ctx_dft.get(), slot.id, -1, -1);
                             }
                         }
@@ -4888,7 +4899,7 @@ private:
                             }
                         }
                         dflash_swa_plan = server_dflash_swa_make_plan(
-                            earliest_query_pos, dft_all_swa, dft_all_swa_sink, extra_margin);
+                            earliest_query_pos, dft_all_swa, dft_swa_sink, extra_margin);
                         dflash_swa_action = server_dflash_swa_classify_chunk(
                             dflash_swa_plan, batch_view.pos, batch_view.n_tokens);
                     }
