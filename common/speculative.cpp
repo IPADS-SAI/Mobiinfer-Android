@@ -528,7 +528,11 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
 
             // Feature #2: Zero-cost prompt N-gram pre-matcher (skips neural draft when hit).
             if (ngram_cfg.enabled && dp.prompt != nullptr && req_draft > 0) {
-                if (ngram_state[seq_id].try_draft(ngram_cfg, *dp.prompt, dp.id_last, req_draft, *dp.result)) {
+                common_speculative_ngram_context ng_ctx{};
+                ng_ctx.n_kv = std::max<int32_t>(
+                        std::max<int32_t>(0, (int32_t) dp.n_past),
+                        static_cast<int32_t>(dp.prompt->size()));
+                if (ngram_state[seq_id].try_draft(ngram_cfg, *dp.prompt, dp.id_last, req_draft, *dp.result, ng_ctx)) {
                     ngram_last_step[seq_id] = 1;
                     continue;
                 }
@@ -688,12 +692,12 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                 agg.add_from(st.stats);
             }
             if (agg.n_queries > 0) {
-                LOG_INF("statistics %16s: ngram-prematch queries=%" PRIu64 " hits=%" PRIu64 " (%.1f%% skip) "
-                        "draft=%" PRIu64 " acc=%" PRIu64 " (%.1f%%) cd_skips=%" PRIu64 " rej_sig=%" PRIu64 "\n",
+                LOG_INF("statistics %16s: ngram-prematch queries=%" PRIu64 " hits=%" PRIu64 " (%.1f%% skip, k0_hits=%" PRIu64 ") "
+                        "draft=%" PRIu64 " acc=%" PRIu64 " (%.1f%%) cd_skips=%" PRIu64 " rej_sig=%" PRIu64 " long_skips=%" PRIu64 "\n",
                         "draft-simple",
-                        agg.n_queries, agg.n_hits, agg.hit_rate() * 100.0,
+                        agg.n_queries, agg.n_hits, agg.hit_rate() * 100.0, agg.n_k0_hits,
                         agg.n_draft_tokens, agg.n_accepted_tokens, agg.accept_rate() * 100.0,
-                        agg.n_cooldown_skips, agg.n_reject_sig_skips);
+                        agg.n_cooldown_skips, agg.n_reject_sig_skips, agg.n_long_ctx_skips + agg.n_ev_skips);
             }
         }
     }
@@ -1705,10 +1709,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         ngram_state.resize(n_seq);
         ngram_last_step.assign(n_seq, 0);
         if (ngram_cfg.enabled) {
-            LOG_INF("%s: - prompt n-gram pre-matcher enabled: n_min=%d, n_max_gram=%d, min_draft=%d, window=%d, cooldown=%d, unique=%d\n",
+            LOG_INF("%s: - prompt n-gram pre-matcher enabled: n_min=%d, n_max_gram=%d, min_draft=%d, window=%d, "
+                    "cooldown=%d, unique=%d, long_ctx_kv=%d (min=%d, ambig=%d, k0_fb=%d)\n",
                     __func__, ngram_cfg.effective_n_min(), ngram_cfg.effective_n_max_gram(),
                     ngram_cfg.effective_min_draft(), ngram_cfg.effective_window_pow2(),
-                    ngram_cfg.cooldown_steps, ngram_cfg.require_unique ? 1 : 0);
+                    ngram_cfg.cooldown_steps, ngram_cfg.require_unique ? 1 : 0,
+                    ngram_cfg.long_ctx_n_kv, ngram_cfg.effective_long_ctx_n_min(),
+                    ngram_cfg.effective_long_ctx_ambig_min(), ngram_cfg.fallback_on_k0 ? 1 : 0);
         }
 
         // Configure Stage-3 Conditional Dynamic DDTree (default OFF, gated on LLAMA_SPEC_DDTREE=1).
@@ -2565,17 +2572,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 dp.ddtree_result->clear();
             }
             if (!dp.drafting) {
+                io_step_active[seq_id]      = 0;
+                io_zero_step_active[seq_id] = 0;
                 continue;
-            }
-
-            // Feature #2: Zero-cost prompt N-gram pre-matcher runs BEFORE DFlash2/DSpark draft
-            // trunk; on high-confidence hit we emit <= n_max tokens directly (dur(g) = 0 ms).
-            if (ngram_cfg.enabled && !a4_armed && !ctx_guard_suspended[seq_id] && dp.prompt != nullptr) {
-                const int32_t cap_max = dp.n_max > 0 ? std::min(dp.n_max, params.n_max) : params.n_max;
-                if (cap_max > 0 && ngram_state[seq_id].try_draft(ngram_cfg, *dp.prompt, dp.id_last, cap_max, *dp.result)) {
-                    ngram_last_step[seq_id] = 1;
-                    continue;
-                }
             }
 
             int32_t n = (int32_t) dp.n_past;
@@ -2596,20 +2595,16 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             const bool have_io_telem = io_adapt_cfg.enabled &&
                     llama_moe_get_io_telemetry(params.ctx_tgt, &io_snap);
             const bool use_io_adapt = have_io_telem && n_seq == 1;
-            // When the principled MoE I/O-aware controller owns n_max (single-seq), it is the
-            // sole authoritative owner of plan.n_max and receives the caller's unshrunk cap
-            // directly, while preserving adapt_cfg's p_min/p_min_ext confidence policy.
-            // Multi-sequence batches and non-MoE models retain legacy adapt_state length control.
-            common_speculative_step_plan plan{};
+
+            // Settle any pending k=0 (nospec) baseline observation BEFORE N-gram pre-match runs,
+            // so a subsequent N-gram hit neither drops the completed k=0 sample nor leaks
+            // io_zero_step_active across a multi-row N-gram verify into the following step.
             if (use_io_adapt) {
-                const int64_t now_us = ggml_time_us();
-                // If the previous step was a k=0 (nospec) bypass, feed its real wall latency
-                // and MoE telemetry into io_adapt_state so obs_comp_ms_ema[0] reflects true
-                // nospec speed on this hardware and context length.
                 if (io_zero_step_active[seq_id]) {
                     io_zero_step_active[seq_id] = 0;
-                    const float z_ms = (now_us > io_step_start_us[seq_id])
-                            ? (float) (now_us - io_step_start_us[seq_id]) / 1000.0f
+                    const int64_t settle_us = ggml_time_us();
+                    const float z_ms = (settle_us > io_step_start_us[seq_id])
+                            ? (float) (settle_us - io_step_start_us[seq_id]) / 1000.0f
                             : 0.0f;
                     const int64_t d_uniq = std::max<int64_t>(0, io_snap.total_unique - io_step_snap[seq_id].total_unique);
                     if (z_ms >= 2.0f && z_ms <= 5000.0f && d_uniq >= 8) {
@@ -2629,6 +2624,59 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         io_adapt_state[seq_id].observe(io_adapt_cfg, zobs, io_step_caller_cap[seq_id]);
                     }
                 }
+            } else {
+                io_step_active[seq_id]      = 0;
+                io_zero_step_active[seq_id] = 0;
+            }
+
+            // Feature #2: Zero-cost prompt N-gram pre-matcher runs BEFORE DFlash2/DSpark draft
+            // trunk (and still runs as a zero-cost fallback when io_adapt contracts neural draft
+            // to k=0). Respects MoE window_max_rows safety cap and long-context precision gating,
+            // and keeps io_adapt EMAs / k=0 tracking 100% isolated from 0 ms N-gram hits.
+            if (ngram_cfg.enabled && !a4_armed && !ctx_guard_suspended[seq_id] && dp.prompt != nullptr) {
+                const int32_t raw_cap = dp.n_max > 0 ? std::min(dp.n_max, params.n_max) : params.n_max;
+                int32_t ngram_cap = raw_cap;
+                common_speculative_ngram_context ng_ctx{};
+                ng_ctx.n_kv = std::max<int32_t>(
+                        std::max<int32_t>(0, n),
+                        static_cast<int32_t>(dp.prompt->size()));
+                if (use_io_adapt) {
+                    const int32_t k_win_cap = common_speculative_io_adaptive_state::compute_win_cap(
+                            io_adapt_cfg, raw_cap, io_snap.window_width, io_snap.window_max_rows);
+                    ngram_cap = k_win_cap;
+                    const auto & io_st = io_adapt_state[seq_id];
+                    ng_ctx.compute_inflated = io_st.compute_inflation_detected(io_adapt_cfg, k_win_cap) ||
+                            (io_adapt_cfg.zero_bypass_min_n_kv > 0 && ng_ctx.n_kv >= io_adapt_cfg.zero_bypass_min_n_kv);
+                    ng_ctx.neural_bypassed_k0 = (io_st.k_cur == 0) &&
+                            (io_st.effective_min_draft(io_adapt_cfg, k_win_cap) == 0);
+                    ng_ctx.verify_row_cost_frac = io_st.estimate_verify_row_cost_frac(io_adapt_cfg);
+                    if (io_st.stats.n_updates >= 2 && io_st.k_cur > 0) {
+                        ng_ctx.neural_p_geo = io_st.p_geo();
+                        ng_ctx.neural_k_cur = io_st.k_cur;
+                        const float tb = std::max(5.0f, io_st.t_base_ema);
+                        ng_ctx.neural_draft_frac = (io_st.t_draft_cnt > 0 && io_st.t_draft_ms_ema > 0.0f)
+                                ? std::clamp(io_st.t_draft_ms_ema / tb, 0.0f, 0.50f)
+                                : io_adapt_cfg.draft_overhead_frac;
+                    }
+                }
+                if (ngram_cap > 0 &&
+                    ngram_state[seq_id].try_draft(ngram_cfg, *dp.prompt, dp.id_last, ngram_cap, *dp.result, ng_ctx)) {
+                    ngram_last_step[seq_id]     = 1;
+                    io_step_active[seq_id]      = 0;
+                    io_zero_step_active[seq_id] = 0;
+                    io_last_verified[seq_id]    = 0;
+                    io_step_draft_ms[seq_id]    = 0.0f;
+                    continue;
+                }
+            }
+
+            // When the principled MoE I/O-aware controller owns n_max (single-seq), it is the
+            // sole authoritative owner of plan.n_max and receives the caller's unshrunk cap
+            // directly, while preserving adapt_cfg's p_min/p_min_ext confidence policy.
+            // Multi-sequence batches and non-MoE models retain legacy adapt_state length control.
+            common_speculative_step_plan plan{};
+            if (use_io_adapt) {
+                const int64_t now_us = ggml_time_us();
                 int32_t caller_cap = 0;
                 plan = common_speculative_plan_step_io_adaptive(
                         adapt_cfg, io_adapt_cfg, io_adapt_state[seq_id],
@@ -3464,12 +3512,14 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 agg.add_from(st.stats);
             }
             if (agg.n_queries > 0) {
-                LOG_INF("statistics %16s: ngram-prematch queries=%" PRIu64 " hits=%" PRIu64 " (%.1f%% skip) "
-                        "draft=%" PRIu64 " acc=%" PRIu64 " (%.1f%%) cd_skips=%" PRIu64 " rej_sig=%" PRIu64 "\n",
+                LOG_INF("statistics %16s: ngram-prematch queries=%" PRIu64 " hits=%" PRIu64 " (%.1f%% skip, k0_hits=%" PRIu64 ") "
+                        "draft=%" PRIu64 " acc=%" PRIu64 " (%.1f%%) cd_skips=%" PRIu64 " rej_sig=%" PRIu64
+                        " long_skips=%" PRIu64 " np_skips=%" PRIu64 "\n",
                         name,
-                        agg.n_queries, agg.n_hits, agg.hit_rate() * 100.0,
+                        agg.n_queries, agg.n_hits, agg.hit_rate() * 100.0, agg.n_k0_hits,
                         agg.n_draft_tokens, agg.n_accepted_tokens, agg.accept_rate() * 100.0,
-                        agg.n_cooldown_skips, agg.n_reject_sig_skips);
+                        agg.n_cooldown_skips, agg.n_reject_sig_skips,
+                        agg.n_long_ctx_skips + agg.n_ev_skips, agg.n_neural_preempt_skips);
             }
         }
     }

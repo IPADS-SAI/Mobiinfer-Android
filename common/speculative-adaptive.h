@@ -832,6 +832,15 @@ struct common_speculative_io_adaptive_state {
         return true;
     }
 
+    float estimate_verify_row_cost_frac(const common_speculative_io_adaptive_config & cfg) const {
+        float fit_v0 = 0.0f;
+        float fit_slope = 0.0f;
+        if (fit_verify_linear_model(cfg, fit_v0, fit_slope) && fit_v0 >= 5.0f) {
+            return std::clamp(fit_slope / fit_v0, 0.0f, 0.50f);
+        }
+        return std::clamp(prior_row_compute_frac(cfg), 0.0f, 0.50f);
+    }
+
     bool compute_inflation_detected(
             const common_speculative_io_adaptive_config & cfg,
             int32_t k_eff_max) const {
@@ -870,9 +879,17 @@ struct common_speculative_io_adaptive_state {
         }
         // Allow contracting to k=0 (nospec bypass with periodic zero_probe_interval recovery)
         // when at long context, when compute/draft inflation is detected, or when acceptance
-        // collapses below zero_bypass_max_p_geo.
+        // collapses below breakeven. When draft is cheap (t_dft / t_base < 0.12) and compute
+        // is not inflated, tighten the p_geo trigger toward true k=1 breakeven (c_row + d_frac)
+        // so transient prose dips at short/mid context (< 4K) do not over-trigger k=0 lock-in.
+        const float d_frac = (t_draft_cnt > 0 && t_base_ema >= 5.0f && t_draft_ms_ema > 0.0f)
+                ? std::clamp(t_draft_ms_ema / t_base_ema, 0.0f, 1.0f)
+                : cfg.draft_overhead_frac;
+        const float eff_zero_p_geo = (d_frac < 0.12f)
+                ? std::min(cfg.zero_bypass_max_p_geo, std::max(0.12f, prior_row_compute_frac(cfg) + d_frac))
+                : cfg.zero_bypass_max_p_geo;
         if (compute_inflation_detected(cfg, k_eff_max) ||
-            (stats.n_updates >= 2 && p_geo() < cfg.zero_bypass_max_p_geo)) {
+            (stats.n_updates >= 2 && p_geo() < eff_zero_p_geo)) {
             return 0;
         }
         return base_lo;
@@ -1136,9 +1153,15 @@ struct common_speculative_io_adaptive_state {
         const float tps_best = predict_tps(cfg, k_best);
         const float rel_gain = (tps_cur > 1e-7f) ? ((tps_best - tps_cur) / tps_cur) : 0.0f;
 
-        const float req_hyst = (k_best > k_cur)
+        const float d_frac_obs = (t_draft_cnt > 0 && t_base_ema >= 5.0f && t_draft_ms_ema > 0.0f)
+                ? std::clamp(t_draft_ms_ema / t_base_ema, 0.0f, 1.0f)
+                : cfg.draft_overhead_frac;
+        float req_hyst = (k_best > k_cur)
                 ? std::min(cfg.hysteresis, std::max(0.0f, cfg.expand_hysteresis))
                 : cfg.hysteresis;
+        if (k_best == 0 && !comp_inflated && d_frac_obs < 0.12f) {
+            req_hyst = std::max(req_hyst, 0.08f);
+        }
         if (!high_hit_bypass && rel_gain < req_hyst) {
             return;
         }

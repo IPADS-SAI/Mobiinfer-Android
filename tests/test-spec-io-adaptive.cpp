@@ -585,6 +585,84 @@ void test_persistently_cold_low_ram_initializes_on_step1() {
               "Persistently cold low-RAM prose must still contract to k=1, got k=" + std::to_string(k_last));
 }
 
+void test_verify_row_cost_frac_estimator() {
+    common_speculative_io_adaptive_config cfg{};
+    common_speculative_io_adaptive_state  st{};
+    st.reset();
+
+    // Short context prior -> row_compute_frac (0.05)
+    CHECK(std::fabs(st.estimate_verify_row_cost_frac(cfg) - 0.05f) < 1e-5f);
+
+    // Long context prior (n_kv=16384, zero_bypass_min_n_kv=4096 -> scale=4 -> 0.05 * 4 = 0.20)
+    st.last_n_kv = 16384;
+    CHECK(std::fabs(st.estimate_verify_row_cost_frac(cfg) - 0.20f) < 1e-4f);
+
+    // Empirical 2-point linear verify fit: t_v0=45ms, slope=10ms -> 10/45 = 0.2222
+    for (int i = 0; i < 4; ++i) {
+        common_speculative_io_adaptive_observation zobs{};
+        zobs.k_verified = 0; zobs.d_unique = 432; zobs.d_miss = 0;
+        zobs.step_ms = 45.0f; zobs.n_kv = 16384; zobs.window_width = 160; zobs.window_max_rows = 8;
+        st.observe(cfg, zobs, 5);
+
+        common_speculative_io_adaptive_observation kobs{};
+        kobs.k_verified = 5; kobs.n_accepted = 2; kobs.d_unique = 432; kobs.d_miss = 0;
+        kobs.draft_ms = 20.0f; kobs.step_ms = 45.0f + 50.0f + 20.0f;
+        kobs.n_kv = 16384; kobs.window_width = 160; kobs.window_max_rows = 8;
+        st.observe(cfg, kobs, 5);
+    }
+    const float c_emp = st.estimate_verify_row_cost_frac(cfg);
+    CHECK_MSG(std::fabs(c_emp - (10.0f / 45.0f)) < 0.02f,
+              "Expected empirical verify row cost frac ~0.222, got " + std::to_string(c_emp));
+}
+
+void test_cheap_draft_2k_no_premature_k0_lockin() {
+    common_speculative_io_adaptive_config cfg{};
+    common_speculative_io_adaptive_state  st{};
+    st.reset();
+
+    // 2K doc summary with cheap draft (t_dft=6ms, t_base=70ms -> d_frac=0.086 < 0.12)
+    // and modest acceptance (~22%, above k=1 breakeven ~0.14): must hold k >= 1, NOT lock into k=0!
+    const int32_t modest_acc[] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0 }; // ~22-30% p_geo
+    for (int step = 0; step < 24; ++step) {
+        const int32_t k = st.plan_k(cfg, /*caller=*/6, /*W=*/160, /*max_rows=*/8);
+        common_speculative_io_adaptive_observation obs{};
+        obs.k_verified      = k;
+        obs.n_accepted      = (k > 0) ? std::min(k, modest_acc[step % 10]) : 0;
+        obs.d_unique        = 432;
+        obs.d_miss          = 4;
+        obs.d_io_ms         = 1.5f;
+        obs.window_width    = 160;
+        obs.window_max_rows = 8;
+        obs.n_kv            = 2048;
+        obs.draft_ms        = (k > 0) ? 6.0f : 0.0f;
+        obs.step_ms         = 70.0f * (1.0f + 0.05f * static_cast<float>(k)) + obs.draft_ms + obs.d_io_ms;
+        st.observe(cfg, obs, 6);
+    }
+    CHECK_MSG(st.k_cur >= 1,
+              "2K cheap-draft (d_frac<0.12) above breakeven must not over-trigger k=0, got k=" +
+              std::to_string(st.k_cur));
+
+    // If acceptance genuinely collapses to 0% (< breakeven ~0.14), it still contracts cleanly to k=0.
+    for (int step = 0; step < 20; ++step) {
+        const int32_t k = st.plan_k(cfg, /*caller=*/6, /*W=*/160, /*max_rows=*/8);
+        common_speculative_io_adaptive_observation obs{};
+        obs.k_verified      = k;
+        obs.n_accepted      = 0;
+        obs.d_unique        = 432;
+        obs.d_miss          = 4;
+        obs.d_io_ms         = 1.5f;
+        obs.window_width    = 160;
+        obs.window_max_rows = 8;
+        obs.n_kv            = 2048;
+        obs.draft_ms        = (k > 0) ? 6.0f : 0.0f;
+        obs.step_ms         = 70.0f * (1.0f + 0.05f * static_cast<float>(k)) + obs.draft_ms + obs.d_io_ms;
+        st.observe(cfg, obs, 6);
+    }
+    CHECK_MSG(st.k_cur == 0,
+              "2K total acceptance collapse (0%) must still contract to k=0, got k=" +
+              std::to_string(st.k_cur));
+}
+
 void test_env_parsing_and_c_api_null_safety() {
     {
         ScopedEnvVar e1("LLAMA_SPEC_IO_ADAPTIVE", "0");
@@ -629,6 +707,8 @@ int main() {
     test_cold_step0_no_poisoning_and_header_to_table_recovery();
     test_asymmetric_expansion_hysteresis_recovery();
     test_persistently_cold_low_ram_initializes_on_step1();
+    test_verify_row_cost_frac_estimator();
+    test_cheap_draft_2k_no_premature_k0_lockin();
     test_env_parsing_and_c_api_null_safety();
 
     std::printf("test-spec-io-adaptive: %d passed, %d failed\n", g_pass, g_fail);
