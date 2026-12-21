@@ -236,6 +236,10 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    private val crashReportCoordinator: CrashReportCoordinator by lazy {
+        CrashReportCoordinator(activity = this)
+    }
+
     private val chatExportCoordinator: ChatExportCoordinator by lazy {
         ChatExportCoordinator(this)
     }
@@ -442,6 +446,10 @@ class MainActivity : AppCompatActivity() {
 
         // Silent once-a-day check; the manual entry is in the drawer footer.
         otaUpdateCoordinator.checkForUpdates(manual = false)
+
+        // If the previous process run ended abnormally, ask for explicit consent
+        // before uploading the sanitized crash/diagnostic log.
+        crashReportCoordinator.checkAndPromptOnLaunch()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -3933,6 +3941,7 @@ class MainActivity : AppCompatActivity() {
         clearStagedImage()
         updateKeepScreenOn(false)
         otaUpdateCoordinator.dismissDialogs()
+        crashReportCoordinator.dismissDialogs()
         if (::localApiStatusCapsule.isInitialized) {
             localApiStatusCapsule.dismissDialogs()
         }
