@@ -92,6 +92,73 @@ static int64_t probe_gguf_resident_dense_bytes(const std::string & model_path, b
     return total;
 }
 
+static int probe_gguf_draft_n_swa(const std::string & draft_path) {
+    if (draft_path.empty()) {
+        return 0;
+    }
+    struct gguf_init_params gparams = {
+        /*.no_alloc =*/ true,
+        /*.ctx      =*/ nullptr,
+    };
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> gctx(
+        gguf_init_from_file(draft_path.c_str(), gparams), &gguf_free);
+    if (!gctx) {
+        return 0;
+    }
+    std::string arch;
+    const int64_t arch_key = gguf_find_key(gctx.get(), "general.architecture");
+    if (arch_key >= 0 && gguf_get_kv_type(gctx.get(), arch_key) == GGUF_TYPE_STRING) {
+        const char * s = gguf_get_val_str(gctx.get(), arch_key);
+        if (s && s[0] != '\0') {
+            arch = s;
+        }
+    }
+    if (arch.empty()) {
+        return 0;
+    }
+    auto read_u32_key = [&](const std::string & key) -> uint32_t {
+        const int64_t k = gguf_find_key(gctx.get(), key.c_str());
+        if (k < 0) {
+            return 0u;
+        }
+        const gguf_type t = gguf_get_kv_type(gctx.get(), k);
+        if (t == GGUF_TYPE_UINT32) {
+            return gguf_get_val_u32(gctx.get(), k);
+        }
+        if (t == GGUF_TYPE_INT32) {
+            const int32_t v = gguf_get_val_i32(gctx.get(), k);
+            return v > 0 ? static_cast<uint32_t>(v) : 0u;
+        }
+        return 0u;
+    };
+
+    uint32_t n_swa = read_u32_key(arch + ".attention.sliding_window");
+    const uint32_t n_ctx_train = read_u32_key(arch + ".context_length");
+
+    // Mirror llama-model.cpp LLAMA_DFLASH_SWA runtime override so memory planning and
+    // auto-Q8_0 draft KV selection match the effective runtime SWA window.
+    if (arch == "dflash") {
+        if (const char * env_swa = std::getenv("LLAMA_DFLASH_SWA"); env_swa && *env_swa) {
+            errno = 0;
+            char * end = nullptr;
+            const long long v = std::strtoll(env_swa, &end, 10);
+            if (errno == 0 && end != env_swa && *end == '\0' && v > 0) {
+                uint64_t req = static_cast<uint64_t>(v);
+                if (n_ctx_train > 0 && req > static_cast<uint64_t>(n_ctx_train)) {
+                    req = static_cast<uint64_t>(n_ctx_train);
+                }
+                if (req > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+                    req = static_cast<uint64_t>(std::numeric_limits<int>::max());
+                }
+                n_swa = static_cast<uint32_t>(req);
+            }
+        }
+    }
+    return n_swa > static_cast<uint32_t>(std::numeric_limits<int>::max())
+        ? std::numeric_limits<int>::max()
+        : static_cast<int>(n_swa);
+}
+
 static void log_debug_env_override(const char * prop,
                                    const char * env,
                                    const std::string & value) {
@@ -1717,14 +1784,18 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         }
     }
     probe.draft_n_max = resolved_n_max;
-    probe.draft_swa = (qwen4 && impl->dspark && spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
     const bool draft_is_dspark_or_dflash =
         impl->dspark && !mtp_self &&
         (spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK ||
          spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
+    probe.draft_n_swa = (draft_is_dspark_or_dflash && !resolved_draft_path.empty())
+        ? probe_gguf_draft_n_swa(resolved_draft_path)
+        : 0;
+    probe.draft_swa = (probe.draft_n_swa > 0) ||
+        (qwen4 && impl->dspark && spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
     const ggml_type default_draft_kv_type =
         (draft_is_dspark_or_dflash &&
-         moe_should_use_q8_draft_kv(probe.context_size, probe.draft_swa, low_vmem, probe.kv_q8_0))
+         moe_should_use_q8_draft_kv(probe.context_size, probe.draft_swa, low_vmem, probe.kv_q8_0, probe.draft_n_swa))
         ? GGML_TYPE_Q8_0
         : GGML_TYPE_F16;
     ggml_type resolved_draft_kv_k = default_draft_kv_type;
@@ -1973,6 +2044,8 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             p.speculative.draft.devices = p.devices;
             p.speculative.draft.cache_type_k = resolved_draft_kv_k;
             p.speculative.draft.cache_type_v = resolved_draft_kv_v;
+            p.speculative.draft.cache_type_k_explicit = true;
+            p.speculative.draft.cache_type_v_explicit = true;
             p.speculative.draft.n_max = resolved_n_max;
             p.speculative.draft.n_base = resolved_n_base;
             p.speculative.draft.p_min_ext = resolved_p_min_ext;

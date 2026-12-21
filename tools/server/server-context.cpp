@@ -858,8 +858,8 @@ private:
             (dft_swa_full ? "|swa_full=1" : "|swa_full=0");
         return llama_kv_snapshot_store::make_spec(
             ctx_dft.get(), model_id,
-            params_base.speculative.draft.cache_type_k,
-            params_base.speculative.draft.cache_type_v);
+            dft_type_k,
+            dft_type_v);
     }
 
     bool draft_requires_kv_snapshot(size_t n_tokens) const {
@@ -1359,6 +1359,8 @@ private:
     // may be cleared for non-SWA target models).
     bool               dft_swa_full = false;
     llama_context_type dft_ctx_type = LLAMA_CONTEXT_TYPE_DEFAULT;
+    ggml_type          dft_type_k   = GGML_TYPE_F16;
+    ggml_type          dft_type_v   = GGML_TYPE_F16;
     bool               dft_is_dflash_non_a4 = false;
     bool               dft_is_feature_draft = false;
 
@@ -1432,6 +1434,8 @@ private:
         dft_swa_sink = 0;
         dft_swa_full = false;
         dft_ctx_type = LLAMA_CONTEXT_TYPE_DEFAULT;
+        dft_type_k = GGML_TYPE_F16;
+        dft_type_v = GGML_TYPE_F16;
         dft_is_dflash_non_a4 = false;
 
         llama_init.reset();
@@ -1865,6 +1869,50 @@ private:
                             "speculative decoding will auto-fallback past draft limit\n",
                             dft_slot_ctx, dft_cap, dft_n_ctx_train, dft_has_swa ? 1 : 0);
                     cparams.n_ctx = dft_cap * n_par;
+                    dft_slot_ctx = dft_cap;
+                }
+
+                // Auto-enable Hadamard-rotated Q8_0 draft KV for wide-SWA DFlash drafts
+                // (n_swa >= 8192 when effective per-slot context >= 8192) when target KV is Q8_0
+                // and -ctkd/-ctvd were not explicitly overridden. Narrow SWA (<= 4096) stays F16.
+                const int32_t eff_dft_n_swa = !cparams.swa_full ? llama_model_n_swa(model_dft.get()) : 0;
+                char dft_arch_buf[64] = {};
+                const bool is_dflash_arch =
+                    llama_model_meta_val_str(model_dft.get(), "general.architecture", dft_arch_buf, sizeof(dft_arch_buf)) > 0 &&
+                    std::strcmp(dft_arch_buf, "dflash") == 0;
+                uint32_t dft_head_k = 0;
+                uint32_t dft_head_v = 0;
+                if (is_dflash_arch) {
+                    const int32_t n_embd_d = llama_model_n_embd(model_dft.get());
+                    const int32_t n_head_d = llama_model_n_head(model_dft.get());
+                    const uint32_t default_head = (n_embd_d > 0 && n_head_d > 0)
+                        ? static_cast<uint32_t>(n_embd_d / n_head_d)
+                        : 0u;
+                    auto parse_meta_u32 = [&](const char * key, uint32_t fallback) -> uint32_t {
+                        char vbuf[32] = {};
+                        if (llama_model_meta_val_str(model_dft.get(), key, vbuf, sizeof(vbuf)) > 0) {
+                            char * end = nullptr;
+                            const long long v = std::strtoll(vbuf, &end, 10);
+                            if (end != vbuf && *end == '\0' && v > 0 && v <= 65536) {
+                                return static_cast<uint32_t>(v);
+                            }
+                        }
+                        return fallback;
+                    };
+                    dft_head_k = parse_meta_u32("dflash.attention.key_length", default_head);
+                    dft_head_v = parse_meta_u32("dflash.attention.value_length", default_head);
+                }
+                if (server_dflash_should_auto_q8_draft_kv(
+                        is_dflash_arch, eff_dft_n_swa, dft_slot_ctx,
+                        params_base.cache_type_k, params_base.cache_type_v,
+                        params_spec.cache_type_k_explicit, params_spec.cache_type_v_explicit,
+                        cparams.type_k, cparams.type_v,
+                        dft_head_k, dft_head_v)) {
+                    cparams.type_k = GGML_TYPE_Q8_0;
+                    cparams.type_v = GGML_TYPE_Q8_0;
+                    SRV_INF("auto-enabling Hadamard-rotated Q8_0 draft KV for wide-SWA draft "
+                            "(n_swa=%d, slot_ctx=%u, head_k=%u, head_v=%u)\n",
+                            eff_dft_n_swa, dft_slot_ctx, dft_head_k, dft_head_v);
                 }
             }
             // a DFlash/DSpark draft ships no token embedding or lm head of its own and reads both
@@ -1880,6 +1928,8 @@ private:
             dft_is_dflash_non_a4 = is_dflash_non_a4;
             dft_swa_full = cparams.swa_full;
             dft_ctx_type = cparams.ctx_type;
+            dft_type_k   = cparams.type_k;
+            dft_type_v   = cparams.type_v;
             dft_is_feature_draft =
                 std::find(params_base.speculative.types.begin(),
                           params_base.speculative.types.end(),
@@ -1922,6 +1972,8 @@ private:
             dft_is_dflash_non_a4 = false;
             dft_swa_full = cparams_mtp.swa_full;
             dft_ctx_type = cparams_mtp.ctx_type;
+            dft_type_k   = cparams_mtp.type_k;
+            dft_type_v   = cparams_mtp.type_v;
             dft_n_swa_active = 0;
             dft_is_feature_draft = false;
             dft_all_swa = 0;
@@ -2080,6 +2132,8 @@ private:
             dft_swa_sink = 0;
             dft_swa_full = false;
             dft_ctx_type = LLAMA_CONTEXT_TYPE_DEFAULT;
+            dft_type_k   = GGML_TYPE_F16;
+            dft_type_v   = GGML_TYPE_F16;
             dft_is_dflash_non_a4 = false;
             dft_is_feature_draft = false;
         }

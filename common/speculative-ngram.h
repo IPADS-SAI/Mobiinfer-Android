@@ -636,8 +636,13 @@ struct common_speculative_ngram_state {
                 ? (best_ambiguous ? 0.85f : 0.92f)
                 : ((best_len >= req_n_min + 1) ? 0.80f : 0.70f);
             const bool strong_unique = (best_len >= req_n_ambig_min) && !best_ambiguous;
+            // Under neural_hot (active high-AL neural drafter), apply Bayesian shrinkage to cold
+            // unproven N-gram matches (samples == 0 -> emp_w = 0.50 toward conservative p_geo_ema=0.75,
+            // so a cold 8-gram gets p_est = 0.835: beats p_geo <= 0.87 extract/QA, never gambles a
+            // full verify step against a proven 0.90-0.96 code drafter; once empirically proven at
+            // samples >= 2 with high p_geo_ema, empirical weight dominates at 0.75).
             const float emp_w = neural_hot
-                ? std::min<float>(0.75f, 0.25f * static_cast<float>(acc_ema_samples))
+                ? std::min<float>(0.75f, 0.50f + 0.125f * static_cast<float>(acc_ema_samples))
                 : (strong_unique
                     ? std::min<float>(0.35f, 0.15f * static_cast<float>(acc_ema_samples))
                     : std::min<float>(0.75f, 0.25f * static_cast<float>(acc_ema_samples)));

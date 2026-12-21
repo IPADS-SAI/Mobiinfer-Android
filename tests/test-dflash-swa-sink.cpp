@@ -32,6 +32,7 @@
 #include "../src/llama-hparams.h"
 #include "../src/llama-kv-cache.h"
 #include "../src/llama-kv-cache-iswa.h"
+#include "../src/llama-kv-snapshot-store.h"
 #include "../src/llama-model-config.h"
 #include "../src/llama-model-saver.h"
 #include "server-dflash-swa.h"
@@ -183,15 +184,15 @@ static llama_model_ptr make_synthetic_dflash_model(
         uint32_t n_ctx_train,
         uint32_t n_swa,
         uint32_t n_swa_sink,
-        size_t   seed = 4242) {
+        size_t   seed = 4242,
+        uint32_t n_embd = 32,
+        uint32_t n_head = 2) {
     gguf_context_ptr gguf_ctx(gguf_init_empty());
     llama_model_saver ms(LLM_ARCH_DFLASH, gguf_ctx.get());
 
     const uint32_t n_vocab = 64;
-    const uint32_t n_embd  = 32;
-    const uint32_t n_head  = 2;
     const uint32_t n_layer = 2;
-    const uint32_t n_ff    = 64;
+    const uint32_t n_ff    = n_embd * 2;
 
     ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,          llm_arch_name(LLM_ARCH_DFLASH));
     ms.add_kv(LLM_KV_VOCAB_SIZE,                    n_vocab);
@@ -200,7 +201,7 @@ static llama_model_ptr make_synthetic_dflash_model(
     ms.add_kv(LLM_KV_BLOCK_COUNT,                   n_layer);
     ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH,           n_ff);
     ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,          n_head);
-    ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,       uint32_t(2));
+    ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,       n_head);
     ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,          n_embd / n_head);
     ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH,        n_embd / n_head);
     ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,   1e-5f);
@@ -1265,6 +1266,239 @@ static void test_chunk1_sink_preservation_and_seq_rm_guard() {
     std::printf("[Test 6] PASS\n");
 }
 
+// ---------------------------------------------------------------------------
+// Test 7: Wide-SWA Q8_0 draft KV auto-selection policy & Hadamard-rotated
+//         Q8_0 + n_swa_sink + dflash_swa_skip end-to-end parity & snapshot spec
+// ---------------------------------------------------------------------------
+static int decode_embd_pos_list(
+        llama_context * ctx,
+        const std::vector<llama_pos> & positions,
+        uint32_t n_embd,
+        llama_seq_id seq_id) {
+    if (positions.empty()) {
+        return 0;
+    }
+    llama_batch batch = llama_batch_init((int32_t) positions.size(), (int32_t) n_embd, 1);
+    batch.n_tokens = (int32_t) positions.size();
+    for (size_t i = 0; i < positions.size(); ++i) {
+        const llama_pos p = positions[i];
+        for (uint32_t d = 0; d < n_embd; ++d) {
+            batch.embd[i * n_embd + d] = 0.05f * std::sin((float) (p * 13 + (int) d * 7));
+        }
+        batch.pos[i]       = p;
+        batch.n_seq_id[i]  = 1;
+        batch.seq_id[i][0] = seq_id;
+        batch.logits[i]    = 0;
+    }
+    const int rc = llama_decode(ctx, batch);
+    llama_batch_free(batch);
+    return rc;
+}
+
+static void test_wide_swa_q8_draft_kv_policy_and_parity() {
+    std::printf("[Test 7] Wide-SWA Q8_0 draft KV policy, Hadamard+sink+skip parity & snapshot spec...\n");
+
+    // 7a. server_dflash_should_auto_q8_draft_kv() policy matrix
+    {
+        // Wide-SWA (n_swa >= 8192) with slot_ctx >= 8192 + Q8_0 target -> auto Q8_0!
+        CHECK( server_dflash_should_auto_q8_draft_kv(
+            true, 8192,  8192,  GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, false, false, GGML_TYPE_F16, GGML_TYPE_F16, 128, 128));
+        CHECK( server_dflash_should_auto_q8_draft_kv(
+            true, 8192,  16384, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, false, false, GGML_TYPE_F16, GGML_TYPE_F16, 128, 128));
+        CHECK( server_dflash_should_auto_q8_draft_kv(
+            true, 16384, 32768, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, false, false, GGML_TYPE_F16, GGML_TYPE_F16, 64,  64));
+
+        // Narrow-SWA (n_swa = 2048 / 4096) stays F16 even at 16K/32K!
+        CHECK(!server_dflash_should_auto_q8_draft_kv(
+            true, 2048,  16384, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, false, false, GGML_TYPE_F16, GGML_TYPE_F16, 128, 128));
+        CHECK(!server_dflash_should_auto_q8_draft_kv(
+            true, 4096,  16384, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, false, false, GGML_TYPE_F16, GGML_TYPE_F16, 128, 128));
+        CHECK(!server_dflash_should_auto_q8_draft_kv(
+            true, 4096,  32768, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, false, false, GGML_TYPE_F16, GGML_TYPE_F16, 128, 128));
+
+        // Wide-SWA with short context (slot_ctx = 4096 < 8192 -> effective span < 8192) stays F16!
+        CHECK(!server_dflash_should_auto_q8_draft_kv(
+            true, 8192,  4096,  GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, false, false, GGML_TYPE_F16, GGML_TYPE_F16, 128, 128));
+
+        // Explicit -ctkd/-ctvd override, F16 target, non-DFlash arch, or non-64-aligned head dim -> false!
+        CHECK(!server_dflash_should_auto_q8_draft_kv(
+            true, 8192,  16384, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, true,  false, GGML_TYPE_F16, GGML_TYPE_F16, 128, 128));
+        CHECK(!server_dflash_should_auto_q8_draft_kv(
+            true, 8192,  16384, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, false, true,  GGML_TYPE_F16, GGML_TYPE_F16, 128, 128));
+        CHECK(!server_dflash_should_auto_q8_draft_kv(
+            true, 8192,  16384, GGML_TYPE_F16,  GGML_TYPE_F16,  false, false, GGML_TYPE_F16, GGML_TYPE_F16, 128, 128));
+        CHECK(!server_dflash_should_auto_q8_draft_kv(
+            false, 8192, 16384, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, false, false, GGML_TYPE_F16, GGML_TYPE_F16, 128, 128));
+        CHECK(!server_dflash_should_auto_q8_draft_kv(
+            true, 8192,  16384, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, false, false, GGML_TYPE_F16, GGML_TYPE_F16, 32,  32));
+    }
+
+    // 7b. Real DFlash model (head_dim = 64 -> Hadamard rotation active!) with Q8_0 KV,
+    //     n_swa_sink > 0, and dflash_swa_skip:
+    //     - Verify Q8_0 KV cuts draft KV RAM by ~46.9% vs F16.
+    //     - Verify Hadamard-rotated Q8_0 dflash_swa_skip (sink + gap + tail) produces bit/float
+    //       identical logits to full token-by-token Q8_0 KV injection (< 1e-4f).
+    //     - Verify Q8_0 Hadamard logits match F16 reference within bounded quantization tolerance.
+    //     - Verify llama_kv_snapshot_store::make_spec separates F16 vs Q8_0 draft specs cleanly.
+    {
+        const uint32_t n_embd     = 128;
+        const uint32_t n_head     = 2;    // head_dim = 64 (multiple of 64 -> Hadamard enabled!)
+        const uint32_t n_ctx      = 2048;
+        const uint32_t n_swa      = 512;
+        const uint32_t n_swa_sink = 64;
+        const int32_t  n_prompt   = 1024;
+        const int32_t  chunk_sz   = 256;
+
+        // Target model (provides shared tok_embd + output via ctx_other)
+        gguf_context_ptr tgt_gguf(gguf_init_empty());
+        llama_model_saver ms_tgt(LLM_ARCH_GEMMA3, tgt_gguf.get());
+        ms_tgt.add_kv(LLM_KV_GENERAL_ARCHITECTURE,        llm_arch_name(LLM_ARCH_GEMMA3));
+        ms_tgt.add_kv(LLM_KV_VOCAB_SIZE,                  uint32_t(64));
+        ms_tgt.add_kv(LLM_KV_CONTEXT_LENGTH,              n_ctx);
+        ms_tgt.add_kv(LLM_KV_EMBEDDING_LENGTH,            n_embd);
+        ms_tgt.add_kv(LLM_KV_BLOCK_COUNT,                 uint32_t(2));
+        ms_tgt.add_kv(LLM_KV_FEED_FORWARD_LENGTH,         uint32_t(256));
+        ms_tgt.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,        n_head);
+        ms_tgt.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,     n_head);
+        ms_tgt.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,        n_embd / n_head);
+        ms_tgt.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH,      n_embd / n_head);
+        ms_tgt.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, 1e-5f);
+        ms_tgt.add_kv(LLM_KV_ROPE_FREQ_BASE,              10000.0f);
+        ms_tgt.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW,    n_swa);
+        ms_tgt.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, uint32_t(0));
+        ms_tgt.add_kv(LLM_KV_TOKENIZER_MODEL,             "no_vocab");
+
+        auto devs = cpu_only_devices();
+        llama_model_params mparams = llama_model_default_params();
+        mparams.progress_callback = silent_progress;
+        mparams.devices           = devs.data();
+        size_t tgt_seed = 777;
+        llama_model_ptr model_tgt(llama_model_init_from_user(tgt_gguf.get(), set_tensor_data_det, &tgt_seed, mparams));
+        CHECK(model_tgt != nullptr);
+
+        llama_context_params cp_tgt = llama_context_default_params();
+        cp_tgt.n_ctx           = n_ctx;
+        cp_tgt.n_batch         = (uint32_t) chunk_sz;
+        cp_tgt.n_ubatch        = (uint32_t) chunk_sz;
+        cp_tgt.n_seq_max       = 1;
+        cp_tgt.n_threads       = 2;
+        cp_tgt.n_threads_batch = 2;
+        llama_context_ptr ctx_tgt(llama_init_from_model(model_tgt.get(), cp_tgt));
+        CHECK(ctx_tgt != nullptr);
+
+        auto model_dft = make_synthetic_dflash_model(n_ctx, n_swa, n_swa_sink, /*seed=*/ 888, n_embd, n_head);
+        CHECK(llama_model_is_all_swa(model_dft.get()));
+        CHECK(llama_model_n_swa(model_dft.get())      == (int32_t) n_swa);
+        CHECK(llama_model_n_swa_sink(model_dft.get()) == (int32_t) n_swa_sink);
+
+        auto make_dft_ctx = [&](ggml_type tk, ggml_type tv) -> llama_context_ptr {
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx           = n_ctx;
+            cp.n_batch         = (uint32_t) chunk_sz;
+            cp.n_ubatch        = (uint32_t) chunk_sz;
+            cp.n_seq_max       = 1;
+            cp.swa_full        = false;
+            cp.type_k          = tk;
+            cp.type_v          = tv;
+            cp.n_threads       = 2;
+            cp.n_threads_batch = 2;
+            cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            cp.ctx_other       = ctx_tgt.get();
+            llama_context_ptr c(llama_init_from_model(model_dft.get(), cp));
+            CHECK(c != nullptr);
+            return c;
+        };
+
+        auto ctx_f16_full = make_dft_ctx(GGML_TYPE_F16,  GGML_TYPE_F16);
+        auto ctx_q8_full  = make_dft_ctx(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+        auto ctx_q8_skip  = make_dft_ctx(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+
+        // Verify ~46.9% KV RAM reduction on Q8_0 vs F16
+        const size_t kv_f16 = get_kv_bytes(ctx_f16_full.get());
+        const size_t kv_q8  = get_kv_bytes(ctx_q8_full.get());
+        CHECK(kv_f16 > 0 && kv_q8 > 0);
+        CHECK(kv_q8 * 100 <= kv_f16 * 56); // 17/32 = 53.125%
+
+        // Verify snapshot specs distinguish F16 vs Q8_0 draft KV types (zero collision!)
+        const auto spec_f16 = llama_kv_snapshot_store::make_spec(
+            ctx_f16_full.get(), "dflash_wide_swa", GGML_TYPE_F16, GGML_TYPE_F16);
+        const auto spec_q8  = llama_kv_snapshot_store::make_spec(
+            ctx_q8_full.get(),  "dflash_wide_swa", GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+        CHECK(spec_f16.type_k == GGML_TYPE_F16  && spec_f16.type_v == GGML_TYPE_F16);
+        CHECK(spec_q8.type_k  == GGML_TYPE_Q8_0 && spec_q8.type_v  == GGML_TYPE_Q8_0);
+        CHECK(llama_kv_snapshot_store::compute_spec_hash(spec_f16) !=
+              llama_kv_snapshot_store::compute_spec_hash(spec_q8));
+
+        // Run ubatch.embd KV injection: full token-by-token vs dflash_swa_skip (sink + gap + tail)
+        const auto plan = server_dflash_swa_make_plan((llama_pos) n_prompt, (int32_t) n_swa, (int32_t) n_swa_sink, 0);
+        CHECK(plan.has_skip_gap());
+
+        for (int32_t p0 = 0; p0 < n_prompt; p0 += chunk_sz) {
+            const int32_t len = std::min(chunk_sz, n_prompt - p0);
+            std::vector<llama_pos> pos((size_t) len);
+            for (int32_t k = 0; k < len; ++k) {
+                pos[(size_t) k] = (llama_pos) (p0 + k);
+            }
+            CHECK(decode_embd_pos_list(ctx_f16_full.get(), pos, n_embd, 0) == 0);
+            CHECK(decode_embd_pos_list(ctx_q8_full.get(),  pos, n_embd, 0) == 0);
+
+            const auto act = server_dflash_swa_classify_chunk(plan, pos.data(), len);
+            if (act == SERVER_DFLASH_SWA_CHUNK_KEEP_ALL) {
+                CHECK(decode_embd_pos_list(ctx_q8_skip.get(), pos, n_embd, 0) == 0);
+            } else if (act == SERVER_DFLASH_SWA_CHUNK_PARTIAL) {
+                std::vector<int32_t> rows;
+                server_dflash_swa_filter_rows(plan, pos.data(), len, rows);
+                std::vector<llama_pos> sub_pos;
+                sub_pos.reserve(rows.size());
+                for (int32_t r : rows) {
+                    sub_pos.push_back(pos[(size_t) r]);
+                }
+                CHECK(decode_embd_pos_list(ctx_q8_skip.get(), sub_pos, n_embd, 0) == 0);
+            }
+        }
+
+        // Verify sink [0..n_swa_sink) + local tail are intact in Q8_0 skipped cache
+        auto * iswa_q8_skip = dynamic_cast<llama_kv_cache_iswa *>(llama_get_memory(ctx_q8_skip.get()));
+        CHECK(iswa_q8_skip != nullptr);
+        const auto q8_skip_pos = collect_kv_positions(iswa_q8_skip->get_swa(), 0);
+        for (llama_pos s = 0; s < (llama_pos) n_swa_sink; ++s) {
+            CHECK(q8_skip_pos.count(s) == 1);
+        }
+        for (llama_pos t = n_prompt - (llama_pos) (n_swa - n_swa_sink); t < n_prompt; ++t) {
+            CHECK(q8_skip_pos.count(t) == 1);
+        }
+
+        // Noise-block token decode attending over Hadamard-rotated sink + tail KV cache!
+        const std::vector<llama_pos> query_block = {
+            (llama_pos) n_prompt, (llama_pos) (n_prompt + 1),
+            (llama_pos) (n_prompt + 2), (llama_pos) (n_prompt + 3),
+        };
+        CHECK(decode_pos_list(ctx_f16_full.get(), query_block, 0) == 0);
+        CHECK(decode_pos_list(ctx_q8_full.get(),  query_block, 0) == 0);
+        CHECK(decode_pos_list(ctx_q8_skip.get(),  query_block, 0) == 0);
+
+        const float * l_f16     = llama_get_logits(ctx_f16_full.get());
+        const float * l_q8_full = llama_get_logits(ctx_q8_full.get());
+        const float * l_q8_skip = llama_get_logits(ctx_q8_skip.get());
+        CHECK(l_f16 != nullptr && l_q8_full != nullptr && l_q8_skip != nullptr);
+
+        float max_skip_diff = 0.0f;
+        float max_q8_diff   = 0.0f;
+        for (int v = 0; v < 64; ++v) {
+            CHECK(std::isfinite(l_f16[v]));
+            CHECK(std::isfinite(l_q8_full[v]));
+            CHECK(std::isfinite(l_q8_skip[v]));
+            max_skip_diff = std::max(max_skip_diff, std::fabs(l_q8_full[v] - l_q8_skip[v]));
+            max_q8_diff   = std::max(max_q8_diff,   std::fabs(l_f16[v]     - l_q8_skip[v]));
+        }
+        CHECK(max_skip_diff < 1e-4f);
+        CHECK(max_q8_diff   < 2e-2f);
+        std::printf("[Test 7] PASS (kv_f16=%zu -> kv_q8=%zu [-%.1f%%], skip_diff=%.2e, q8_vs_f16=%.2e)\n",
+                    kv_f16, kv_q8, 100.0 * (1.0 - (double) kv_q8 / (double) kv_f16),
+                    (double) max_skip_diff, (double) max_q8_diff);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1276,6 +1510,7 @@ int main() {
     test_compat_env_overrides_and_rollback();
     test_shift_split_ubatch_and_checkpoint_helpers();
     test_chunk1_sink_preservation_and_seq_rm_guard();
+    test_wide_swa_q8_draft_kv_policy_and_parity();
 
     llama_backend_free();
     std::printf("ALL test-dflash-swa-sink TESTS PASSED!\n");

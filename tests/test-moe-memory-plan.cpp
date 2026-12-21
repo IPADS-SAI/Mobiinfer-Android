@@ -376,11 +376,28 @@ static void test_vision_stepdown_and_context_scaling() {
         CHECK(!moe_should_use_q8_draft_kv(16384, /*draft_swa=*/false, /*low_vmem=*/true,  /*target_kv_q8_0=*/true),
               "low_vmem never enables Q8_0 draft KV");
         CHECK(!moe_should_use_q8_draft_kv(4096,  /*draft_swa=*/true,  /*low_vmem=*/false, /*target_kv_q8_0=*/true),
-              "Qwen4 DFlash2 SWA 4k stays F16");
+              "Qwen4 DFlash2 legacy narrow SWA 4k stays F16");
         CHECK(!moe_should_use_q8_draft_kv(16384, /*draft_swa=*/true,  /*low_vmem=*/false, /*target_kv_q8_0=*/true),
-              "Qwen4 DFlash2 SWA 16k stays F16");
+              "Qwen4 DFlash2 legacy narrow SWA 16k stays F16");
         CHECK(!moe_should_use_q8_draft_kv(32768, /*draft_swa=*/true,  /*low_vmem=*/false, /*target_kv_q8_0=*/true),
-              "Qwen4 DFlash2 SWA 32k stays F16");
+              "Qwen4 DFlash2 legacy narrow SWA 32k stays F16");
+        // Explicit narrow SWA (2048 / 4096) stays F16; wide SWA (>= 8192) auto-enables Q8_0 at >= 8K ctx!
+        CHECK(!moe_should_use_q8_draft_kv(16384, /*draft_swa=*/true,  /*low_vmem=*/false, /*target_kv_q8_0=*/true, /*draft_n_swa=*/2048),
+              "Qwen4 DFlash2 SWA=2048 16k stays F16");
+        CHECK(!moe_should_use_q8_draft_kv(16384, /*draft_swa=*/true,  /*low_vmem=*/false, /*target_kv_q8_0=*/true, /*draft_n_swa=*/4096),
+              "Qwen4 DFlash2 SWA=4096 16k stays F16");
+        CHECK(!moe_should_use_q8_draft_kv(4096,  /*draft_swa=*/true,  /*low_vmem=*/false, /*target_kv_q8_0=*/true, /*draft_n_swa=*/8192),
+              "Wide-SWA=8192 at 4k ctx (effective span <8192) stays F16");
+        CHECK( moe_should_use_q8_draft_kv(8192,  /*draft_swa=*/true,  /*low_vmem=*/false, /*target_kv_q8_0=*/true, /*draft_n_swa=*/8192),
+              "Wide-SWA=8192 at 8k ctx auto-enables Q8_0 draft KV");
+        CHECK( moe_should_use_q8_draft_kv(16384, /*draft_swa=*/true,  /*low_vmem=*/false, /*target_kv_q8_0=*/true, /*draft_n_swa=*/8192),
+              "Wide-SWA=8192 at 16k ctx auto-enables Q8_0 draft KV");
+        CHECK( moe_should_use_q8_draft_kv(16384, /*draft_swa=*/true,  /*low_vmem=*/false, /*target_kv_q8_0=*/true, /*draft_n_swa=*/16384),
+              "Wide-SWA=16384 at 16k ctx auto-enables Q8_0 draft KV");
+        CHECK(!moe_should_use_q8_draft_kv(16384, /*draft_swa=*/true,  /*low_vmem=*/true,  /*target_kv_q8_0=*/true, /*draft_n_swa=*/8192),
+              "Wide-SWA=8192 low_vmem stays F16");
+        CHECK(!moe_should_use_q8_draft_kv(16384, /*draft_swa=*/true,  /*low_vmem=*/false, /*target_kv_q8_0=*/false, /*draft_n_swa=*/8192),
+              "Wide-SWA=8192 with F16 target stays F16");
 
         // Auto on-demand paged KV policy (>4K auto-enabled with page=256, init=2; overridable via runtime.json & env)
         CHECK(!moe_should_use_paged_kv(2048),  "2k disables auto paged KV");

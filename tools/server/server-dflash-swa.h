@@ -186,3 +186,46 @@ inline bool server_swa_sink_checkpoint_usable(
     const llama_pos cur_eff_pos_min = server_swa_sink_eff_pos_min(cur_pos_min, cur_pos_max, n_swa, n_swa_sink);
     return cur_eff_pos_min <= std::max<llama_pos>(0, pos_next - local_win);
 }
+
+// Minimum effective SWA window (and per-slot context) to auto-enable Hadamard-rotated Q8_0
+// draft KV cache on DFlash/DSpark drafts in server-context. Narrow SWA drafts (<= 4096) stay F16.
+inline constexpr int32_t SERVER_DFLASH_WIDE_SWA_Q8_MIN_N_SWA = 8192;
+
+// Pure policy predicate for automatic Hadamard-rotated Q8_0 draft KV on wide-SWA DFlash drafts.
+// Returns true iff:
+//   - Draft architecture is DFlash (`is_dflash_arch == true`)
+//   - Neither -ctkd nor -ctvd was explicitly overridden and both are currently F16
+//   - Target KV cache uses Q8_0 for both K and V
+//   - Effective draft SWA span is >= 8192 (`dft_n_swa >= 8192 && dft_slot_ctx >= 8192`)
+//   - Draft K/V head dimensions are Hadamard-compatible (positive multiples of 64)
+inline bool server_dflash_should_auto_q8_draft_kv(
+        bool      is_dflash_arch,
+        int32_t   dft_n_swa,
+        uint32_t  dft_slot_ctx,
+        ggml_type target_type_k,
+        ggml_type target_type_v,
+        bool      draft_type_k_explicit,
+        bool      draft_type_v_explicit,
+        ggml_type current_draft_type_k,
+        ggml_type current_draft_type_v,
+        uint32_t  dft_n_embd_head_k,
+        uint32_t  dft_n_embd_head_v) {
+    if (!is_dflash_arch || draft_type_k_explicit || draft_type_v_explicit) {
+        return false;
+    }
+    if (current_draft_type_k != GGML_TYPE_F16 || current_draft_type_v != GGML_TYPE_F16) {
+        return false;
+    }
+    if (target_type_k != GGML_TYPE_Q8_0 || target_type_v != GGML_TYPE_Q8_0) {
+        return false;
+    }
+    if (dft_n_swa < SERVER_DFLASH_WIDE_SWA_Q8_MIN_N_SWA ||
+        dft_slot_ctx < static_cast<uint32_t>(SERVER_DFLASH_WIDE_SWA_Q8_MIN_N_SWA)) {
+        return false;
+    }
+    if (dft_n_embd_head_k == 0 || dft_n_embd_head_v == 0 ||
+        (dft_n_embd_head_k % 64u) != 0 || (dft_n_embd_head_v % 64u) != 0) {
+        return false;
+    }
+    return true;
+}

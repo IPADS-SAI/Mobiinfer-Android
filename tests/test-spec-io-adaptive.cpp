@@ -624,6 +624,21 @@ void test_verify_row_cost_frac_estimator() {
     const float c_emp = st.estimate_verify_row_cost_frac(cfg);
     CHECK_MSG(std::fabs(c_emp - (10.0f / 45.0f)) < 0.02f,
               "Expected empirical verify row cost frac ~0.222, got " + std::to_string(c_emp));
+
+    // When MoE Flash I/O misses are non-trivial, estimate_total_verify_row_cost_frac()
+    // includes marginal I/O miss scaling above pure compute slope.
+    common_speculative_io_adaptive_state st_io{};
+    st_io.reset();
+    for (int i = 0; i < 6; ++i) {
+        const auto obs = make_step_obs(/*k=*/4, /*a=*/3, /*m1=*/14.0f, /*tm=*/0.65f,
+                                       /*tb=*/46.0f, /*hr=*/0.94f, /*W=*/160, /*max_rows=*/8);
+        st_io.observe(cfg, obs, 5);
+    }
+    const float c_comp = st_io.estimate_verify_row_cost_frac(cfg);
+    const float c_tot  = st_io.estimate_total_verify_row_cost_frac(cfg);
+    CHECK_MSG(c_tot > c_comp + 0.05f && c_tot < 0.65f,
+              "Expected total verify row cost frac > compute frac when MoE misses present, got comp=" +
+              std::to_string(c_comp) + " tot=" + std::to_string(c_tot));
 }
 
 void test_cheap_draft_2k_no_premature_k0_lockin() {
@@ -654,7 +669,9 @@ void test_cheap_draft_2k_no_premature_k0_lockin() {
               std::to_string(st.k_cur));
 
     // If acceptance genuinely collapses to 0% (< breakeven ~0.14), it still contracts cleanly to k=0.
-    for (int step = 0; step < 20; ++step) {
+    // Stop as soon as k_cur first reaches 0 so we can verify both the fast first probe (8 steps)
+    // and exponential backoff to full zero_probe_interval (16 steps) after a 0-accept probe.
+    for (int step = 0; step < 20 && st.k_cur != 0; ++step) {
         const int32_t k = st.plan_k(cfg, /*caller=*/6, /*W=*/160, /*max_rows=*/8);
         common_speculative_io_adaptive_observation obs{};
         obs.k_verified      = k;
@@ -672,6 +689,41 @@ void test_cheap_draft_2k_no_premature_k0_lockin() {
     CHECK_MSG(st.k_cur == 0,
               "2K total acceptance collapse (0%) must still contract to k=0, got k=" +
               std::to_string(st.k_cur));
+    CHECK(st.zero_probe_fails == 0);
+
+    // Fast-first-probe (8 steps) + backoff to full zero_probe_interval (16 steps) on failed probe:
+    // After contracting to k=0 with cheap draft & low I/O, first k=1 probe fires at step 8;
+    // if that probe gets 0 accepts, zero_probe_fails increments and the next probe backs off to 16.
+    int steps_to_first_probe = 0;
+    for (int s = 1; s <= 16; ++s) {
+        const int32_t k = st.plan_k(cfg, /*caller=*/6, /*W=*/160, /*max_rows=*/8);
+        if (k == 1) {
+            steps_to_first_probe = s;
+            common_speculative_io_adaptive_observation zmiss{};
+            zmiss.k_verified = 1; zmiss.n_accepted = 0;
+            zmiss.d_unique = 432; zmiss.d_miss = 4; zmiss.d_io_ms = 1.5f;
+            zmiss.window_width = 160; zmiss.window_max_rows = 8; zmiss.n_kv = 2048;
+            zmiss.draft_ms = 6.0f; zmiss.step_ms = 70.0f * 1.05f + 6.0f + 1.5f;
+            st.observe(cfg, zmiss, 6);
+            break;
+        }
+    }
+    CHECK_MSG(steps_to_first_probe == 8,
+              "Cheap-draft first k=0 probe must fire at step 8, got " +
+              std::to_string(steps_to_first_probe));
+    CHECK(st.zero_probe_fails == 1);
+
+    int steps_to_second_probe = 0;
+    for (int s = 1; s <= 20; ++s) {
+        const int32_t k = st.plan_k(cfg, /*caller=*/6, /*W=*/160, /*max_rows=*/8);
+        if (k == 1) {
+            steps_to_second_probe = s;
+            break;
+        }
+    }
+    CHECK_MSG(steps_to_second_probe == cfg.zero_probe_interval,
+              "After a failed k=1 probe, backoff must return to full zero_probe_interval=16, got " +
+              std::to_string(steps_to_second_probe));
 }
 
 void test_env_parsing_and_c_api_null_safety() {

@@ -2658,7 +2658,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                             (io_adapt_cfg.zero_bypass_min_n_kv > 0 && ng_ctx.n_kv >= io_adapt_cfg.zero_bypass_min_n_kv);
                     ng_ctx.neural_bypassed_k0 = (io_st.k_cur == 0) &&
                             (io_st.effective_min_draft(io_adapt_cfg, k_win_cap) == 0);
-                    ng_ctx.verify_row_cost_frac = io_st.estimate_verify_row_cost_frac(io_adapt_cfg, ng_ctx.n_kv);
+                    ng_ctx.verify_row_cost_frac = io_st.estimate_total_verify_row_cost_frac(io_adapt_cfg, ng_ctx.n_kv);
                     if (io_st.stats.n_updates >= 2 && io_st.k_cur > 0) {
                         ng_ctx.neural_p_geo = io_st.p_geo();
                         ng_ctx.neural_k_cur = std::min(io_st.k_cur, k_win_cap);
