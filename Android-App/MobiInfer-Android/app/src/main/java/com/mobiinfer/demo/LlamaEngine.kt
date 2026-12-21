@@ -80,6 +80,9 @@ class LlamaEngine private constructor(
         private val _htpLoadRejected = MutableStateFlow(false)
         internal val htpLoadRejectedFlow: StateFlow<Boolean> = _htpLoadRejected.asStateFlow()
 
+        private val _htpProbeCrashedFallback = MutableStateFlow(false)
+        val htpProbeCrashedFallbackFlow: StateFlow<Boolean> = _htpProbeCrashedFallback.asStateFlow()
+
         @Volatile
         private var backendInitError: Throwable? = null
 
@@ -1822,7 +1825,7 @@ class LlamaEngine private constructor(
         }
     }
 
-    private external fun init(nativeLibDir: String, allowHtp: Boolean)
+    private external fun init(nativeLibDir: String, allowHtp: Boolean, probePath: String)
     private external fun nativeGetActiveBackend(): String
     private external fun nativeGetBackendDescription(): String
     private external fun nativeIsLowVmem(): Boolean
@@ -1990,6 +1993,14 @@ class LlamaEngine private constructor(
         return if (detail.isNotEmpty()) ": $detail" else ""
     }
 
+    private val probeLog by lazy { HtpProbeLog(context.noBackupFilesDir) }
+
+    private fun formatBackendDescription(probedDesc: String, probeCrashedFallback: Boolean): String {
+        if (!probeCrashedFallback) return probedDesc
+        val fallbackNote = context.getString(R.string.htp_probe_crashed_fallback)
+        return if (probedDesc.isNotBlank()) "$fallbackNote ($probedDesc)" else fallbackNote
+    }
+
     init {
         llamaScope.launch {
             try {
@@ -2014,7 +2025,25 @@ class LlamaEngine private constructor(
                 System.loadLibrary("mobiinfer")
                 runCatching { nativeSetCacheDir(context.cacheDir.absolutePath) }
                     .onFailure { Log.w(TAG, "Failed to register native cache dir", it) }
-                init(nativeLibDir, allowHtp = !isMediaTekDevice())
+
+                val initDecision = probeLog.resolveInitDecision(isMediaTekDevice())
+                if (initDecision.crashedFallback) {
+                    Log.w(
+                        TAG,
+                        "Previous HTP probe interrupted (${probeLog.pending.name} present); " +
+                            "skipping HTP and falling back to GPU/CPU to break crash loop"
+                    )
+                    RuntimeLogBuffer.log(
+                        "backend",
+                        "Previous HTP probe interrupted; skipping HTP and falling back to GPU/CPU"
+                    )
+                    CriticalLog.log("llama", "htp probe crash guard active; falling back to GPU/CPU")
+                }
+                init(
+                    nativeLibDir,
+                    allowHtp = initDecision.allowHtp,
+                    probePath = initDecision.probePath,
+                )
                 try {
                     nativeConfigureKvSnapshots(
                         kvSnapshotDir(context).absolutePath,
@@ -2040,16 +2069,19 @@ class LlamaEngine private constructor(
                 } else {
                     false
                 }
+                val fallbackActive = initDecision.crashedFallback && !probedBackend.isHexagonNpu
+                val formattedDesc = formatBackendDescription(probedDesc, fallbackActive)
                 backendInitError = null
-                activeBackendDescription = probedDesc
+                _htpProbeCrashedFallback.value = fallbackActive
+                activeBackendDescription = formattedDesc
                 activeLowVmem = probedLowVmem
                 _htpLoadRejected.value = consumeHtpLoadRejection() && !probedBackend.isHexagonNpu
                 _activeBackend.value = probedBackend
                 _backendProbed.value = true
                 applyDefaultModelIfNeeded(context)
-                Log.i(TAG, "Probed runtime backend: $probedBackend ($probedDesc, low_vmem=$probedLowVmem)")
-                RuntimeLogBuffer.log("backend", "Probed $probedBackend ($probedDesc, low_vmem=$probedLowVmem)")
-                DebugLogBridge.dump("backend", "init: backend=$probedBackend desc=$probedDesc low_vmem=$probedLowVmem")
+                Log.i(TAG, "Probed runtime backend: $probedBackend ($formattedDesc, low_vmem=$probedLowVmem)")
+                RuntimeLogBuffer.log("backend", "Probed $probedBackend ($formattedDesc, low_vmem=$probedLowVmem)")
+                DebugLogBridge.dump("backend", "init: backend=$probedBackend desc=$formattedDesc low_vmem=$probedLowVmem")
                 synchronized(dmaPaceLock) {
                     nativeLoaded = true
                     setDmaPaceModeNative(pendingDmaPaceMode)
@@ -2243,11 +2275,18 @@ class LlamaEngine private constructor(
                 loadedKvPaged = authoritativeKvPaged
                 val actualBackend = runCatching { RuntimeBackend.fromNativeCode(nativeGetActiveBackend()) }
                     .getOrDefault(getActiveBackend())
-                val actualDesc = runCatching { nativeGetBackendDescription() }
+                val rawActualDesc = runCatching { nativeGetBackendDescription() }
                     .getOrDefault(getActiveBackendDescription())
+                val actualDesc = formatBackendDescription(
+                    rawActualDesc,
+                    _htpProbeCrashedFallback.value && !actualBackend.isHexagonNpu,
+                )
                 loadedBackend = actualBackend
                 loadedBackendDescription = actualDesc
-                if (actualBackend.isHexagonNpu) _htpLoadRejected.value = false
+                if (actualBackend.isHexagonNpu) {
+                    _htpLoadRejected.value = false
+                    _htpProbeCrashedFallback.value = false
+                }
                 Log.i(TAG, "Model loaded on $actualBackend ($actualDesc)!")
                 RuntimeLogBuffer.log(
                     "model",

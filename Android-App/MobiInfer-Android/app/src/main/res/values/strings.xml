@@ -1,4 +1,5 @@
 <resources>
+    <string name="htp_probe_crashed_fallback">上次 NPU 初始化崩溃，已自动降级到 GPU/CPU</string>
     <string name="local_api_title">本地 API 服务（实验性质）</string>
     <string name="local_api_port_hint">端口（1024–65535，默认 8080）</string>
     <string name="local_api_key_optional">API 密钥（可选）</string>

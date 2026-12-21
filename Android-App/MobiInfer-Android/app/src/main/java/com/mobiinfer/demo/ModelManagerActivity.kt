@@ -871,7 +871,23 @@ class ModelManagerActivity : AppCompatActivity() {
                 val (report, uri) = withContext(Dispatchers.IO) {
                     val snapshot = collectDiagnosticSnapshot(timestamp, apiRunning)
                     val logs = RuntimeLogBuffer.collectSnapshot(includeLogcat = true, header = "")
-                    val built = DiagnosticReportBuilder.buildReport(snapshot, logs)
+                    val probe = HtpProbeLog(noBackupFilesDir).report()
+                    val exit = if (Build.VERSION.SDK_INT >= 30) {
+                        try {
+                            getSystemService(ActivityManager::class.java)
+                                ?.getHistoricalProcessExitReasons(packageName, 0, 10)
+                                ?.firstOrNull { it.processName == applicationInfo.processName }
+                                ?.let { "Last exit: reason=${it.reason} status=${it.status} timestampMs=${it.timestamp}\n" }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            null
+                        }
+                    } else {
+                        null
+                    }
+                    val device = "Firmware=${Build.DISPLAY} kernel=${System.getProperty("os.version")}\n"
+                    val built = DiagnosticReportBuilder.buildReport(snapshot, device + exit.orEmpty() + probe + logs)
                     val stagedUri = try {
                         val exportDir = File(cacheDir, "chat_exports").apply { mkdirs() }
                         exportDir.listFiles()?.forEach { old ->

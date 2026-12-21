@@ -2,6 +2,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -565,12 +566,70 @@ static ggml_backend_dev_t g_cpu_only_devices[1] = { nullptr };
 static std::string g_loaded_model_path;
 static std::string g_loaded_mmproj_path;
 
+// Only the thread running the synchronous HTP init/probe records these fixed-format events.
+static thread_local FILE * htp_probe_file = nullptr;
+
+class ScopedHtpProbeFile {
+public:
+    explicit ScopedHtpProbeFile(const char * probe_path) {
+        if (!probe_path || !*probe_path) {
+            return;
+        }
+        path_ = probe_path;
+        done_path_ = path_ + ".done";
+        FILE * f = std::fopen(path_.c_str(), "w");
+        if (!f) {
+            path_.clear();
+            done_path_.clear();
+            return;
+        }
+        std::setvbuf(f, nullptr, _IONBF, 0);
+        std::fputs("HTP0 probe begin\n", f);
+        htp_probe_file = f;
+    }
+
+    ~ScopedHtpProbeFile() {
+        finalize("exception");
+    }
+
+    ScopedHtpProbeFile(const ScopedHtpProbeFile &) = delete;
+    ScopedHtpProbeFile & operator=(const ScopedHtpProbeFile &) = delete;
+
+    void finish(const char * backend_code) noexcept {
+        finalize(backend_code ? backend_code : "unknown");
+    }
+
+private:
+    void finalize(const char * outcome) noexcept {
+        if (!htp_probe_file) {
+            return;
+        }
+        std::fprintf(htp_probe_file, "HTP0 probe finish backend=%s\n", outcome);
+        std::fclose(htp_probe_file);
+        htp_probe_file = nullptr;
+        if (!path_.empty()) {
+            if (std::rename(path_.c_str(), done_path_.c_str()) != 0) {
+                LOGw("Failed to finalize HTP probe log");
+                std::remove(path_.c_str());
+            }
+            path_.clear();
+            done_path_.clear();
+        }
+    }
+
+    std::string path_;
+    std::string done_path_;
+};
+
 static bool probe_hexagon_session_usable(ggml_backend_dev_t htp0) {
     if (!htp0) return false;
     static std::mutex probe_mu;
     static std::optional<bool> cached;
     std::lock_guard<std::mutex> lk(probe_mu);
     if (cached.has_value()) {
+        if (htp_probe_file) {
+            std::fprintf(htp_probe_file, "HTP0 usable=%d (cached)\n", *cached ? 1 : 0);
+        }
         return *cached;
     }
     bool usable = false;
@@ -586,6 +645,9 @@ static bool probe_hexagon_session_usable(ggml_backend_dev_t htp0) {
     } catch (...) {
         LOGw("Hexagon HTP0 session probe failed (unknown exception); falling back to GPU/CPU");
         usable = false;
+    }
+    if (htp_probe_file) {
+        std::fprintf(htp_probe_file, "HTP0 usable=%d\n", usable ? 1 : 0);
     }
     cached = usable;
     return usable;
@@ -680,6 +742,9 @@ static void apply_minicpm5_thinking_suffix(std::string &prompt) {
 static std::atomic<bool> g_htp_load_rejected{false};
 
 static void llama_jni_log_callback(enum ggml_log_level level, const char * text, void * user) {
+    if (htp_probe_file && text && std::strncmp(text, "htp-probe ", 10) == 0) {
+        std::fputs(text, htp_probe_file);
+    }
     if (level == GGML_LOG_LEVEL_ERROR && text && *text) {
         if (std::strstr(text, "ggml-hex:") && std::strstr(text, "failed to open session") &&
             std::strstr(text, "0x80000406")) {
@@ -710,7 +775,7 @@ Java_com_mobiinfer_demo_LlamaEngine_consumeHtpLoadRejection(JNIEnv *, jobject) {
 
 extern "C"
 JNIEXPORT void JNICALL
-Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstring nativeLibDir, jboolean allowHtp) {
+Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstring nativeLibDir, jboolean allowHtp, jstring probePath) {
     g_allow_htp = allowHtp == JNI_TRUE;
     g_htp_load_rejected.store(false);
     llama_log_set(llama_jni_log_callback, nullptr);
@@ -721,20 +786,44 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         if (!native_path) return; // Null input or pending JVM OutOfMemoryError.
         const std::string backend_path = native_path.str();
         native_path.release();
+        std::string probe_path_str;
+        if (probePath != nullptr) {
+            ScopedJniUtfChars probe_chars(env, probePath);
+            if (!probe_chars) {
+                if (env->ExceptionCheck()) return; // Pending JVM OutOfMemoryError.
+            } else if (probe_chars.c_str()[0] != '\0') {
+                probe_path_str = probe_chars.str();
+            }
+        }
+        const char * probe_path = probe_path_str.empty() ? nullptr : probe_path_str.c_str();
         const auto *path_to_backend = backend_path.c_str();
         LOGi("Loading backends from %s", path_to_backend);
         setenv("ADSP_LIBRARY_PATH", path_to_backend, 1);
+        // Prevent ggml_backend_registry / ggml_backend_load_all_from_path from
+        // touching libcdsprpc.so at all when HTP is disabled (chipset policy or
+        // crash-guard fallback after an interrupted probe).
+        mobiinfer::android_set_or_unset_env("GGML_DISABLE_HEXAGON", !g_allow_htp, "1");
+        // Create the unbuffered probe marker before any call that can load or
+        // invoke libcdsprpc.so (detect_htp_sessions, backend registration, and
+        // HTP0 session probing).
+        ScopedHtpProbeFile htp_probe_guard(g_allow_htp ? probe_path : nullptr);
         // Register the HTP sessions before the backend's one-time registry
         // initialization. Two sessions on dual-CDSP SoCs (8 Elite / SM8750);
         // one on single-CDSP SoCs (8 Gen 5 / SM8850). Dense models still
         // explicitly select only HTP0.
         std::string soc_model;
         if (g_allow_htp) {
+            if (htp_probe_file) {
+                std::fputs("htp-probe detect-sessions begin\n", htp_probe_file);
+            }
             g_htp_sessions = detect_htp_sessions(soc_model);
+            if (htp_probe_file) {
+                std::fprintf(htp_probe_file, "htp-probe detect-sessions done sessions=%d\n", g_htp_sessions);
+            }
         } else {
             soc_model = mobiinfer::android_prop_get("ro.soc.model");
             g_htp_sessions = 0;
-            LOGi("HTP disabled by Android chipset policy; using Standard GGUF");
+            LOGi("HTP disabled (chipset policy or crash-guard fallback); using Vulkan GPU / CPU");
         }
         {
             std::lock_guard<std::mutex> lock(g_last_error_mutex);
@@ -955,6 +1044,7 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
                  free_mem / (1024.0 * 1024.0), total_mem / (1024.0 * 1024.0));
         }
         const RuntimeBackend resolved = refresh_runtime_backend();
+        htp_probe_guard.finish(runtime_backend_code(resolved));
         LOGi("Active runtime backend: %s (%s)",
              runtime_backend_code(resolved), g_backend_description.c_str());
         LOGi("Backend initiated; Log handler set.");
