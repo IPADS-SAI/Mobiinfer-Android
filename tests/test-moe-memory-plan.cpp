@@ -1301,7 +1301,28 @@ static void test_heavy_dense_mixed_quant_accounting() {
           plan_probed.chunk.k, plan_probed.total_slots, plan_probed.estimated_bytes / 1e9);
 }
 
+static void test_nonpaged_elastic_startup() {
+    // Issue #350: 12 GB tier, 5.9 GiB available, 8.6 GB virtual ceiling.
+    const int startup = moe_nonpaged_startup_budget_mb(8600, 6042);
+    CHECK(startup == 3800, "5.9 GiB should select the low-RAM floor, got %d", startup);
+    CHECK(moe_nonpaged_startup_budget_mb(3800, 6042) == 3800, "never increase a smaller budget");
+    CHECK(moe_nonpaged_startup_budget_mb(8600, 0) == 3800, "respect low-RAM planner floor");
+    CHECK(moe_nonpaged_startup_budget_mb(8600, -1) == 3800, "unreadable MemAvailable");
+    CHECK(moe_nonpaged_startup_budget_mb(8600, 6656) == 4294, "convert MiB to decimal MB");
+    CHECK(moe_nonpaged_startup_budget_mb(8600, 11000) == 8600, "ample headroom");
+    CHECK(moe_nonpaged_startup_budget_mb(12600, 11585) == 9463, "16 GB dual-HTP startup");
+    for (auto p : {make_qwen4_q2k(startup, 12, false), make_qwen4_q3k(startup, 12, false)}) {
+        p.phase_reuse = false;  // standard dynamic window
+        p.low_ram_slimming = true;
+        p.kv_paged = true;
+        const auto plan = moe_plan_memory(p);
+        CHECK(plan.estimated_bytes <= startup * kDecMB, "fallback window fits physical budget");
+        CHECK(plan.chunk.k == 0 && !plan.shared_pf_dec_pool, "no paged-only allocations");
+    }
+}
+
 int main() {
+    test_nonpaged_elastic_startup();
     test_16g_verified_profiles();
     test_12g_and_low_budgets();
     test_vision_stepdown_and_context_scaling();

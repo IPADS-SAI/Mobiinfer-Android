@@ -991,7 +991,6 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     impl->image_max_tokens = image_max_tokens;
     const auto dir = model.substr(0, model.find_last_of('/'));
     impl->directory = dir;
-    impl->memory_budget_mb = memory_budget_mb;
 
     // Hexagon v73 and older (8 Gen 2 / 8 Gen 1) map the DSP session through a
     // 32-bit window; the normal layout does not fit. Pick the low-VMEM defaults
@@ -1440,7 +1439,6 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
 
     // Build physical memory probe from actual on-disk bundle files.
     MoeMemoryProbe probe{};
-    probe.budget_mb = memory_budget_mb;
     probe.phys_ram_bytes = phys_bytes;
     probe.is_qwen4 = qwen4;
     probe.eager_mmproj = impl->benchmark_eager_mmproj;
@@ -1559,10 +1557,17 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     // type; dual-HTP layer splitting (e.g. SM8750 HTP0+HTP1) splits layers across two
     // buffer types, so force LLAMA_MOE_CHUNK_PAGING=0 (blocking llama-moe-slot's
     // unset-env default_global auto-enable too) and fall back to standard dynamic window.
-    if (!mobiinfer::supports_chunk_paging(arch_supports_elastic, n_htp)) {
+    // Even single-HTP v79 cannot premap a base chunk: extended_prepare
+    // rejects buffers before the first DSP call when DMA64 is disabled.
+    const auto reg = ggml_backend_dev_backend_reg(htp0);
+    using has_dma64_fn = bool (*)(ggml_backend_reg_t);
+    const auto has_dma64 = reg ? reinterpret_cast<has_dma64_fn>(
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_hexagon_has_dma64")) : nullptr;
+    const bool dma64 = has_dma64 && has_dma64(reg);
+    if (!dma64 || !mobiinfer::supports_chunk_paging(arch_supports_elastic, n_htp)) {
         if (chunk_paging_on) {
-            LOGw("MoE runtime: disabling chunk_paging on dual-HTP (n_htp=%d); falling back to standard dynamic window",
-                 n_htp);
+            LOGw("MoE runtime: disabling chunk_paging (n_htp=%d dma64=%d), using standard dynamic window",
+                 n_htp, (int) dma64);
             chunk_paging_on = false;
         }
         env.set("LLAMA_MOE_CHUNK_PAGING", "0");
@@ -1570,6 +1575,17 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         env.unset("LLAMA_MOE_CHUNK_SLOTS");
         env.unset("LLAMA_MOE_CHUNK_BUDGET_CHUNKS");
     }
+    // Resolve the physical budget before choosing KV, draft, batch and slot
+    // geometry. A paged session can instead grow into its virtual ceiling.
+    if (dynamic_window && !chunk_paging_on) {
+        const int64_t available_mib = mobiinfer::read_proc_mem_available_mb();
+        const int startup_mb = moe_nonpaged_startup_budget_mb(memory_budget_mb, available_mib);
+        LOGi("MoE runtime: nonpaged elastic startup requested=%dMB available=%lldMiB budget=%dMB",
+             memory_budget_mb, (long long) available_mib, startup_mb);
+        memory_budget_mb = startup_mb;
+    }
+    impl->memory_budget_mb = memory_budget_mb;
+    probe.budget_mb = memory_budget_mb;
     // Budget against the effective engine layout: llama_model::moe_phase_reuse()
     // disables phase reuse whenever dynamic_window is active or arch is unsupported.
     const bool explicit_shared_pf = has_cfg_shared_pf_dec_pool || explicit_shared_pf_prop || inherited_shared_pf_env;
