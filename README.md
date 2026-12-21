@@ -22,7 +22,7 @@
 
 ## 最新动态
 
-- [2026.12.21] 🚀 发布 **MobiInfer-Android v0.5.10**：支持单轮打满上下文与 16 GB 真实 16K 上下文修复、首页「图文同发」、Local API 多模态 `image_url` 按需懒加载与实时运行观测、闪退自愿日志上传及 HTP 启动防循环降级保护。
+- [2026.12.21] 🚀 发布 **MobiInfer-Android v0.5.10**：新增手机多模态LLM API服务，新增闪退日志上传和 HTP 失败降级保护，修复输出过长截断bug。
 - [2026.12.20] 🔥 发布 **MobiInfer-Android v0.5.9**：新增**无限制**模式。新增**MiniCPM5-15B-A2.5B**模型支持，骁龙 8 Elite Gen 5 Decode最高 100+ tok/s。
 - [2026.12.17] 🚀 发布 **MobiInfer-Android v0.5.7**：骁龙 8 Elite Gen 6 `Q2_K` 长上下文 Prefill 最高达 **767.8 tok/s**、骁龙 8 Elite Gen 5 `Q2_K` Decode最高 **76.7 tok/s**、`Q3_K` Decode **52.6 tok/s**、`Q4_0` Decode **38.6 tok/s**
 - [2026.12.16] 🚀 **Qwen4-35B-A3B 全面提速**：**Q2_K 量化版本 Decode 速度最高可达 60+ tok/s，支持 1K–10K 长上下文 Prefill 速度达 500+ tok/s**
