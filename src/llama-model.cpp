@@ -2449,7 +2449,29 @@ bool llama_model::moe_dynamic_window() const {
     if (!pimpl->moe_experts || !llama_moe::moe_model_spec_for(arch).dynamic_window) {
         return false;
     }
-    return llama_moe::env::flag("LLAMA_MOE_DYNAMIC_WINDOW", false);
+    const bool env_present = llama_moe::env::present("LLAMA_MOE_DYNAMIC_WINDOW");
+    const bool env_val     = env_present ? llama_moe::env::flag("LLAMA_MOE_DYNAMIC_WINDOW", false) : false;
+    bool has_hex_32bit_vmem = false;
+    if (!env_present) {
+        for (const auto & ld : pimpl->dev_layer) {
+            if (!ld.dev) continue;
+            if (ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ld.dev)) {
+                using has_dma64_fn = bool (*)(ggml_backend_reg_t);
+                auto has_dma64 = (has_dma64_fn) ggml_backend_reg_get_proc_address(
+                        reg, "ggml_backend_hexagon_has_dma64");
+                if (has_dma64 && !has_dma64(reg)) {
+                    has_hex_32bit_vmem = true;
+                    break;
+                }
+            }
+        }
+    }
+    return llama_moe::config::should_auto_enable_32bit_vmem_dynamic_window(
+        env_present,
+        env_val,
+        llama_moe::env::flag("LLAMA_MOE_PHASE_REUSE", false),
+        moe_decode_window(),
+        has_hex_32bit_vmem);
 }
 
 bool llama_model::moe_claim_dynamic_context() const {

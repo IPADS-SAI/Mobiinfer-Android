@@ -1054,10 +1054,24 @@ int32_t llama_moe_slot_runtime::impl::resolve_ownership_group() const {
     if (!fixedva_layers.empty()) return 1;
     if (env.k8_view) return 1;   // K8 view: one backing per layer
     const size_t n = model.layers.size();
-    int32_t g = env.ownership_group > 0 ? env.ownership_group : (int32_t) n;
-    if (g <= 0) g = (int32_t) n;
-    if (g > (int32_t) n) g = (int32_t) n;
-    return g;
+    bool has_hex_32bit_vmem = false;
+    if (!env.ownership_group_present) {
+        for (size_t il = 0; il < n; ++il) {
+            ggml_backend_dev_t dev = model.dev_layer((int) il);
+            if (!dev) continue;
+            if (ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev)) {
+                using has_dma64_fn = bool (*)(ggml_backend_reg_t);
+                auto has_dma64 = (has_dma64_fn) ggml_backend_reg_get_proc_address(
+                        reg, "ggml_backend_hexagon_has_dma64");
+                if (has_dma64 && !has_dma64(reg)) {
+                    has_hex_32bit_vmem = true;
+                    break;
+                }
+            }
+        }
+    }
+    return llama_moe::config::resolve_default_ownership_group(
+        env.ownership_group_present, env.ownership_group, (int32_t) n, has_hex_32bit_vmem);
 }
 
 

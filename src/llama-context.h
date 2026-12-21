@@ -437,6 +437,7 @@ public:
 
 private:
     bool moe_prefill_final = false;
+    bool moe_prefill_final_explicit = false;
 
     llm_graph_params graph_params(
                         llm_graph_result * res,
