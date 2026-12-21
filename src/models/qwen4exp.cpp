@@ -816,7 +816,7 @@ static bool qsa_can_use_block_topk(
     }
     const int64_t n_blocks = (n_kv + r - 1) / r;
     const int64_t k_blk    = (width + r - 1) / r + 1;
-    if (n_blocks < k_blk || ubatch.is_pos_2d()) {
+    if (n_blocks < k_blk) {
         return false;
     }
 
@@ -839,13 +839,24 @@ static bool qsa_can_use_block_topk(
         }
     }
 
+    const bool is_pos_2d = ubatch.is_pos_2d();
     llama_pos p_min = ubatch.pos[0];
     for (int64_t i = 0; i < n_tps; ++i) {
-        if (ubatch.pos[i] < 0) {
+        const llama_pos p1 = ubatch.pos[i];
+        if (p1 < 0) {
             return false;
         }
-        if (ubatch.pos[i] < p_min) {
-            p_min = ubatch.pos[i];
+        if (is_pos_2d) {
+            // Pure-text M-RoPE (n_pos == 4) broadcasts pos[i] across (t, y, x) sections.
+            // True 2D image/video tokens have divergent y/x coordinates and require the full 2D kq_mask.
+            const llama_pos p1_y = ubatch.pos[i + n_tps];
+            const llama_pos p1_x = ubatch.pos[i + 2 * n_tps];
+            if (p1_y != p1 || p1_x != p1) {
+                return false;
+            }
+        }
+        if (p1 < p_min) {
+            p_min = p1;
         }
     }
     const int64_t b_min = ((int64_t) p_min + 1) / r;
@@ -905,6 +916,9 @@ static bool qsa_can_use_block_topk(
         if (tail_slot_mask[tb] & bit) {
             return false;
         }
+        if (is_pos_2d && pa >= p_min && attn_cells.ext_get((uint32_t) j).is_2d_gt(pa, pa)) {
+            return false;
+        }
         tail_slot_mask[tb] |= bit;
     }
 
@@ -921,6 +935,11 @@ static bool qsa_can_use_block_topk(
 
     for (int64_t i = 0; i < n_tps; ++i) {
         const int64_t p1     = (int64_t) ubatch.pos[i];
+        if (is_pos_2d && p1 < prefix_cells &&
+            !attn_cells.is_empty((uint32_t) p1) &&
+            attn_cells.ext_get((uint32_t) p1).is_2d_gt((llama_pos) p1, (llama_pos) p1)) {
+            return false;
+        }
         const int64_t b_tail = (p1 + 1) / r;
         const int64_t t_rem  = (p1 + 1) % r;
         if (t_rem > 0) {
@@ -1658,6 +1677,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
 
     // cached indexer keys are raw: pooling precedes norm and rotation, so apply neither
     ggml_tensor * k_raw = build_lora_mm(model.layers[il].index_k_proj, cur);
+    ggml_tensor * q_raw = !dense_skip ? build_lora_mm(model.layers[il].index_q_proj, cur) : nullptr;
+    if (q_raw) {
+        // Keep index_k_proj and index_q_proj strictly adjacent on the same `cur` input so
+        // HTP MUL_MAT_NX fuses them into a single activation-stationary matmul (1x cur load).
+        ggml_build_forward_expand(gf, k_raw);
+        ggml_build_forward_expand(gf, q_raw);
+    }
     k_raw = ggml_reshape_3d(ctx0, k_raw, idx_dim, 1, n_tokens);
     cb(k_raw, "indexer_k_raw", il);
 
@@ -1669,8 +1695,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
 
     // Compute indexer queries first so chunked K-pooling (>128K) can immediately score each
     // K chunk without ever materializing a monolithic 128 MiB pooled tensor or 256 MiB concat.
-    ggml_tensor * q = build_lora_mm(model.layers[il].index_q_proj, cur);
-    q = ggml_reshape_3d(ctx0, q, idx_dim, n_idx_h, n_tokens);
+    ggml_tensor * q = ggml_reshape_3d(ctx0, q_raw, idx_dim, n_idx_h, n_tokens);
     q = build_norm(q, model.layers[il].index_q_norm, nullptr, LLM_NORM_RMS, il);
     q = ggml_rope_multi(ctx0, q, inp_pos, nullptr,
             n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
