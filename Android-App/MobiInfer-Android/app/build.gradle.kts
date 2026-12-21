@@ -1,3 +1,5 @@
+import java.security.MessageDigest
+
 plugins {
     alias(libs.plugins.android.application)
 }
@@ -279,7 +281,8 @@ android {
             // Package from a staged directory managed by prepareJniLibs so a
             // -PskipImageGen=1 build never picks up stale imagegen artifacts
             // left in src/main/jniLibs/arm64-v8a by an earlier run.
-            jniLibs.setSrcDirs(listOf(layout.buildDirectory.dir("generated-jniLibs").get().asFile))
+            jniLibs.directories.clear()
+            jniLibs.directories.add(layout.buildDirectory.dir("generated-jniLibs").get().asFile.absolutePath)
         }
     }
 
@@ -542,13 +545,13 @@ val imageGenLibNames = listOf("libimagegen.so", "libstable-diffusion.so") +
     imageGenSkels.map { "libggml-htp-img-$it.so" }
 
 val imageGenBuildKey: String = run {
-    val digest = java.security.MessageDigest.getInstance("SHA-256")
+    val digest = MessageDigest.getInstance("SHA-256")
     fun feed(label: String, value: String) {
         digest.update("$label=$value\n".toByteArray(Charsets.UTF_8))
     }
     fun feedFile(label: String, file: File) {
-        feed(label, if (file.isFile) java.security.MessageDigest.getInstance("SHA-256")
-            .digest(file.readBytes()).joinToString("") { "%02x".format(it) } else "MISSING")
+        feed(label, if (file.isFile) MessageDigest.getInstance("SHA-256")
+            .digest(file.readBytes()).joinToString("") { b -> "%02x".format(b) } else "MISSING")
     }
     feed("abi", "arm64-v8a")
     feed("platform", "android-29")
@@ -570,7 +573,7 @@ val imageGenBuildKey: String = run {
             ?.forEach { feedFile("wrapper:${it.name}", it) }
     }
     feedFile("image_jni.cpp", imageGenJniFile)
-    digest.digest().joinToString("") { "%02x".format(it) }.take(16)
+    digest.digest().joinToString("") { b -> "%02x".format(b) }.take(16)
 }
 
 val imageGenStagedDir = File(project.layout.buildDirectory.asFile.get(), "imagegen-libs/$imageGenBuildKey/arm64-v8a")
@@ -710,8 +713,8 @@ val buildImageGen = tasks.register("buildImageGen") {
                     ?: error("buildImageGen: expected single $name under ${bd.absolutePath}, found ${matches.size}")
                 val dst = File(tmpDir, name)
                 f.copyTo(dst, overwrite = true)
-                val sha = java.security.MessageDigest.getInstance("SHA-256")
-                    .digest(dst.readBytes()).joinToString("") { "%02x".format(it) }
+                val sha = MessageDigest.getInstance("SHA-256")
+                    .digest(dst.readBytes()).joinToString("") { b -> "%02x".format(b) }
                 manifestLines += "$name=$sha"
             }
             for (ver in imageGenSkels) {
@@ -721,8 +724,8 @@ val buildImageGen = tasks.register("buildImageGen") {
                 val outName = "libggml-htp-img-$ver.so"
                 val dst = File(tmpDir, outName)
                 f.copyTo(dst, overwrite = true)
-                val sha = java.security.MessageDigest.getInstance("SHA-256")
-                    .digest(dst.readBytes()).joinToString("") { "%02x".format(it) }
+                val sha = MessageDigest.getInstance("SHA-256")
+                    .digest(dst.readBytes()).joinToString("") { b -> "%02x".format(b) }
                 manifestLines += "$outName=$sha"
             }
             File(tmpDir, "READY").writeText(manifestLines.joinToString("\n") + "\n")
