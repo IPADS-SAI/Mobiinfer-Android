@@ -334,6 +334,9 @@
 <string name="context_limit_reached">Kontextlimit erreicht; die Antwort wurde gekürzt. Erhöhe die Kontextlänge im Modell-Manager.</string>
 <string name="context_limit_reached_with_usage">Kontextlimit erreicht (%1$d / %2$d Token); die Antwort wurde gekürzt. Erhöhe die Kontextlänge im Modell-Manager.</string>
 <string name="context_limit_reached_with_limit">Kontextlimit erreicht (%1$d Token); die Antwort wurde gekürzt. Erhöhe die Kontextlänge im Modell-Manager.</string>
+<string name="context_overflow_prompt">Diese Nachricht und der Gesprächsverlauf überschreiten das Kontextlimit. Starte einen neuen Chat oder erhöhe die Kontextlänge im Modell-Manager.</string>
+<string name="context_overflow_prompt_with_limit">Diese Nachricht und der Gesprächsverlauf überschreiten das Kontextlimit (%1$d Token). Starte einen neuen Chat oder erhöhe die Kontextlänge im Modell-Manager.</string>
+<string name="context_overflow_prompt_with_usage">Diese Nachricht und der Gesprächsverlauf überschreiten das Kontextlimit (%1$d / %2$d Token). Starte einen neuen Chat oder erhöhe die Kontextlänge im Modell-Manager.</string>
 <string name="output_limit_reached">Limit für die Antwortlänge pro Runde erreicht. Sende "continue", um weiter zu generieren.</string>
 <string name="model_pause">Pausieren</string>
 <string name="model_resume">Fortsetzen</string>

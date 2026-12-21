@@ -556,4 +556,71 @@ class LocalServerChatClientTest {
             }
         }
     }
+
+    @Test
+    fun midStreamContextOverflowSseDefaultsTo400AndSubsequentContinueSucceeds() {
+        val callCount = java.util.concurrent.atomic.AtomicInteger(0)
+        withLoopbackServer(
+            configure = { server ->
+                server.createContext("/v1/chat/completions") { exchange ->
+                    exchange.requestBody.readBytes()
+                    val call = callCount.incrementAndGet()
+                    exchange.responseHeaders.add("Content-Type", "text/event-stream; charset=utf-8")
+                    exchange.sendResponseHeaders(200, 0)
+                    exchange.responseBody.use { out ->
+                        val sse = if (call == 1) {
+                            // Mid-stream exceed_context_size_error without explicit code field -> defaults to 400.
+                            "data: {\"prompt_progress\":{\"total\":16384,\"processed\":14336,\"cache\":0,\"time_ms\":1200}}\n\n" +
+                                "data: {\"error\":{\"message\":\"Context size has been exceeded.\",\"type\":\"exceed_context_size_error\",\"n_prompt_tokens\":16384,\"n_ctx\":16384}}\n\n"
+                        } else {
+                            // Immediate follow-up ("继续") succeeds cleanly.
+                            "data: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"content\":\"继续回复\"}}]}\n\n" +
+                                "data: {\"choices\":[{\"finish_reason\":\"stop\",\"index\":0,\"delta\":{}}]}\n\n" +
+                                "data: [DONE]\n\n"
+                        }
+                        out.write(sse.toByteArray(StandardCharsets.UTF_8))
+                        out.flush()
+                    }
+                }
+            }
+        ) { port ->
+            // 1. First request fails mid-stream with exceed_context_size_error -> HTTP 400 recoverable.
+            try {
+                LocalServerChatClient.streamChatCompletion(
+                    port = port,
+                    internalToken = "tok-overflow-recover",
+                    request = LocalServerChatClient.ChatCompletionRequest(
+                        model = "qwen4-35b-a3b-q2k",
+                        messages = listOf(LocalServerChatClient.ChatMessage.User("huge prompt")),
+                    ),
+                ) {}
+                fail("Expected LocalServerHttpException on mid-stream context overflow")
+            } catch (e: LocalServerChatClient.LocalServerHttpException) {
+                assertEquals(400, e.statusCode)
+                assertTrue(ServerFirstChatBridge.isContextOverflowError(e))
+                assertTrue(ServerFirstChatBridge.isRecoverableClientError(e))
+                val details = ServerFirstChatBridge.parseContextOverflowDetails(e)
+                assertEquals(16_384, details?.promptTokens)
+                assertEquals(16_384, details?.contextLimit)
+            }
+
+            // 2. Subsequent "继续" request on the same loopback server succeeds cleanly.
+            val deltas = mutableListOf<String>()
+            val completed = LocalServerChatClient.streamChatCompletion(
+                port = port,
+                internalToken = "tok-overflow-recover",
+                request = LocalServerChatClient.ChatCompletionRequest(
+                    model = "qwen4-35b-a3b-q2k",
+                    messages = listOf(LocalServerChatClient.ChatMessage.User("继续")),
+                ),
+            ) { ev ->
+                if (ev is LocalServerChatClient.StreamEvent.ContentDelta) {
+                    deltas += ev.text
+                }
+            }
+            assertEquals("stop", completed.finishReason)
+            assertEquals("继续回复", deltas.joinToString(""))
+            assertEquals(2, callCount.get())
+        }
+    }
 }

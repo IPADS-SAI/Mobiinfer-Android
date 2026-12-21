@@ -391,7 +391,8 @@ object ConversationStore {
                                 isImagePrompt = o.optBoolean("isImagePrompt", false),
                                 documentName = o.optString("documentName", "").takeIf { it.isNotBlank() },
                                 documentMeta = o.optString("documentMeta", "").takeIf { it.isNotBlank() },
-                                promptText = o.optString("promptText", "").takeIf { it.isNotBlank() }
+                                promptText = o.optString("promptText", "").takeIf { it.isNotBlank() },
+                                excludeFromHistory = o.optBoolean("excludeFromHistory", false)
                             )
                         )
                     }
@@ -408,7 +409,8 @@ object ConversationStore {
                             ChatMessage.AiMessage(
                                 id = o.getLong("id"),
                                 text = o.optString("text", ""),
-                                metrics = metrics
+                                metrics = metrics,
+                                status = o.optString("status", "").takeIf { it.isNotBlank() }
                             )
                         )
                     }
@@ -454,6 +456,7 @@ object ConversationStore {
                         m.documentName?.let { put("documentName", it) }
                         m.documentMeta?.let { put("documentMeta", it) }
                         m.promptText?.let { put("promptText", it) }
+                        if (m.excludeFromHistory) put("excludeFromHistory", true)
                     }
                 )
                 is ChatMessage.AiMessage -> {
@@ -465,6 +468,9 @@ object ConversationStore {
                                 put("type", "ai")
                                 put("id", m.id)
                                 put("text", m.text)
+                                if (!m.isGenerating && !m.status.isNullOrBlank()) {
+                                    put("status", m.status)
+                                }
                                 m.metrics?.let { mt ->
                                     put("metrics", JSONObject().apply {
                                         mt.imageProcessingMs?.let { put("imgMs", it) }
@@ -570,9 +576,18 @@ object ConversationStore {
         // Set when the picture turn above was just emitted, so the assistant
         // sentence that follows merges into it instead of starting a new turn.
         var pendingDrawnPrompt: String? = null
+        // Set when a failed/overflowed UserMessage is skipped via excludeFromHistory
+        // so its immediately following partial AiMessage is also skipped instead of
+        // creating consecutive assistant turns.
+        var skipFollowingAi = false
         for (m in messages) {
             when (m) {
                 is ChatMessage.UserMessage -> {
+                    if (m.excludeFromHistory) {
+                        skipFollowingAi = true
+                        continue
+                    }
+                    skipFollowingAi = false
                     // A user bubble may be a pure image turn (empty text); the
                     // model still needs a non-empty content string there.
                     // Document turns keep their compact question in `text` and
@@ -606,6 +621,10 @@ object ConversationStore {
                     }
                 }
                 is ChatMessage.AiMessage -> {
+                    if (skipFollowingAi) {
+                        skipFollowingAi = false
+                        continue
+                    }
                     if (m.text.isNotBlank() && !m.isLoadingPlaceholder) {
                         val drawnPrompt = pendingDrawnPrompt
                         if (drawnPrompt != null) {

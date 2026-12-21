@@ -445,12 +445,82 @@ internal class ServerFirstChatBridge {
                 map.containsKey("seed")
         }
 
+        data class ContextOverflowDetails(
+            val promptTokens: Int = 0,
+            val contextLimit: Int = 0,
+        )
+
+        private val EXCEED_TOKENS_REGEX = Regex(
+            pattern = """(?:request|input)\s*\((\d+)\s*tokens?\)\s*(?:exceeds|is\s+larger\s+than)[^()]*\((\d+)\s*tokens?\)""",
+            option = RegexOption.IGNORE_CASE,
+        )
+
         /**
-         * HTTP 4xx errors (e.g. `400 exceed_context_size_error`) are request-scoped and
-         * leave the loaded model healthy; reserve `LlamaState.Error` for 5xx/transport failures.
+         * Returns `true` when [error] represents a context-window overflow from the
+         * embedded server (pre-prefill `400 exceed_context_size_error` or mid-stream
+         * KV exhaustion `"Context size has been exceeded."`).
+         */
+        fun isContextOverflowError(error: Throwable): Boolean {
+            val body = (error as? LocalServerChatClient.LocalServerHttpException)?.errorBody.orEmpty()
+            val msg = error.message.orEmpty()
+            val combined = if (body.isNotEmpty() && !msg.contains(body)) "$msg $body" else msg
+            if (combined.isBlank()) return false
+            return combined.contains("exceed_context_size_error", ignoreCase = true) ||
+                combined.contains("context size has been exceeded", ignoreCase = true) ||
+                combined.contains("exceeds the available context size", ignoreCase = true) ||
+                combined.contains("larger than the max context size", ignoreCase = true) ||
+                combined.contains("context capacity", ignoreCase = true) ||
+                combined.contains("context size limit", ignoreCase = true) ||
+                (combined.contains("context size", ignoreCase = true) &&
+                    (combined.contains("exceed", ignoreCase = true) ||
+                        combined.contains("overflow", ignoreCase = true) ||
+                        combined.contains("larger", ignoreCase = true)))
+        }
+
+        /**
+         * Extracts `n_prompt_tokens` and `n_ctx` from a server context-overflow error
+         * payload when present, or `null` if [error] is not a context-overflow error.
+         */
+        fun parseContextOverflowDetails(error: Throwable): ContextOverflowDetails? {
+            if (!isContextOverflowError(error)) return null
+            val body = (error as? LocalServerChatClient.LocalServerHttpException)?.errorBody.orEmpty()
+            if (body.isNotBlank()) {
+                val parsed = try {
+                    LocalServerChatClient.MinimalJson.parse(body) as? Map<*, *>
+                } catch (_: IllegalArgumentException) {
+                    null
+                }
+                val errMap = (parsed?.get("error") as? Map<*, *>) ?: parsed
+                if (errMap != null) {
+                    val promptTok = (errMap["n_prompt_tokens"] as? Number)?.toInt() ?: 0
+                    val ctxLim = (errMap["n_ctx"] as? Number)?.toInt() ?: 0
+                    if (promptTok > 0 || ctxLim > 0) {
+                        return ContextOverflowDetails(
+                            promptTokens = promptTok.coerceAtLeast(0),
+                            contextLimit = ctxLim.coerceAtLeast(0),
+                        )
+                    }
+                }
+            }
+            val match = EXCEED_TOKENS_REGEX.find(body.ifBlank { error.message.orEmpty() })
+            if (match != null) {
+                val promptTok = match.groupValues[1].toIntOrNull() ?: 0
+                val ctxLim = match.groupValues[2].toIntOrNull() ?: 0
+                if (promptTok > 0 || ctxLim > 0) {
+                    return ContextOverflowDetails(promptTokens = promptTok, contextLimit = ctxLim)
+                }
+            }
+            return ContextOverflowDetails()
+        }
+
+        /**
+         * HTTP 4xx errors (e.g. `400 exceed_context_size_error`) and mid-stream context
+         * overflow rejections are request-scoped and leave the loaded model healthy;
+         * reserve `LlamaState.Error` for real 5xx/transport failures.
          */
         fun isRecoverableClientError(error: Throwable): Boolean =
-            error is LocalServerChatClient.LocalServerHttpException && error.statusCode in 400..499
+            (error is LocalServerChatClient.LocalServerHttpException && error.statusCode in 400..499) ||
+                isContextOverflowError(error)
 
         /**
          * Pure routing predicate determining whether the current turn should execute

@@ -1360,6 +1360,7 @@ private:
     bool               dft_swa_full = false;
     llama_context_type dft_ctx_type = LLAMA_CONTEXT_TYPE_DEFAULT;
     bool               dft_is_dflash_non_a4 = false;
+    bool               dft_is_feature_draft = false;
 
     // slots / clients
     std::vector<server_slot> slots;
@@ -1879,6 +1880,13 @@ private:
             dft_is_dflash_non_a4 = is_dflash_non_a4;
             dft_swa_full = cparams.swa_full;
             dft_ctx_type = cparams.ctx_type;
+            dft_is_feature_draft =
+                std::find(params_base.speculative.types.begin(),
+                          params_base.speculative.types.end(),
+                          COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != params_base.speculative.types.end() ||
+                std::find(params_base.speculative.types.begin(),
+                          params_base.speculative.types.end(),
+                          COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) != params_base.speculative.types.end();
             const int32_t dft_n_swa = !cparams.swa_full ? llama_model_n_swa(model_dft.get()) : 0;
             dft_n_swa_active = dft_n_swa;
             dft_all_swa = (dft_n_swa > 0 && llama_model_is_all_swa(model_dft.get()))
@@ -1915,6 +1923,7 @@ private:
             dft_swa_full = cparams_mtp.swa_full;
             dft_ctx_type = cparams_mtp.ctx_type;
             dft_n_swa_active = 0;
+            dft_is_feature_draft = false;
             dft_all_swa = 0;
             dft_swa_sink = 0;
 
@@ -2072,6 +2081,7 @@ private:
             dft_swa_full = false;
             dft_ctx_type = LLAMA_CONTEXT_TYPE_DEFAULT;
             dft_is_dflash_non_a4 = false;
+            dft_is_feature_draft = false;
         }
 
         for (int i = 0; i < params_base.n_parallel; i++) {
@@ -3916,9 +3926,14 @@ private:
         for (server_slot & slot : slots) {
             if (slot.state == SLOT_STATE_GENERATING && slot.prompt.n_tokens() + 1 >= slot.n_ctx) {
                 if (!params_base.ctx_shift) {
-                    // this check is redundant (for good)
-                    // we should never get here, because generation should already stopped in process_token()
-                    send_error(slot, "context shift is disabled", ERROR_TYPE_SERVER);
+                    // Redundant guard: normally caught in process_token(); stop cleanly as
+                    // finish_reason="length" instead of failing with HTTP 500.
+                    slot.truncated      = true;
+                    slot.stop           = STOP_TYPE_LIMIT;
+                    slot.has_next_token = false;
+                    slot.print_timings();
+                    send_final_response(slot);
+                    metrics.on_prediction(slot);
                     slot.release();
                     continue;
                 }
@@ -4783,12 +4798,24 @@ private:
                         slot.t_vision_encode += (mtmd_get_vision_encode_time_us(mctx) - vision_start) / 1e3;
                         if (res != 0) {
                             SLT_ERR(slot, "failed to process image, res = %d\n", res);
-                            send_error(slot, "failed to process image", ERROR_TYPE_SERVER);
+                            const bool kv_exceeded = (res == 1 && slot.n_ctx > 0 && slot.task && slot.task->n_tokens() > 0);
+                            send_error(slot,
+                                       kv_exceeded
+                                           ? "Context size has been exceeded while processing media."
+                                           : "failed to process image",
+                                       kv_exceeded ? ERROR_TYPE_EXCEED_CONTEXT_SIZE : ERROR_TYPE_SERVER);
                             slot.release();
+                            // Clear any partially-decoded media KV cells so slot state never desyncs.
+                            slot.prompt_clear(false);
                             break;
                         }
 
-                        if (ctx_dft) {
+                        if (ctx_dft && dft_is_feature_draft) {
+                            // DFlash/DSpark drafts consume encoded target hidden states rather than raw
+                            // mmproj vision embeddings; skip the duplicate vision encode and reset draft KV
+                            // for this sequence so subsequent text chunks inject cleanly.
+                            llama_memory_seq_rm(llama_get_memory(ctx_dft.get()), slot.id, -1, -1);
+                        } else if (ctx_dft) {
                             // TODO: in the future, figure out how to infuse target embeddings to the images
                             //       for now, we skip this for simplicity
                             //       maybe we simply need to call `common_speculative_process()` on the mtmd batches in the `process_chunk` above?
@@ -5186,13 +5213,34 @@ private:
             metrics.on_decoded(slots);
 
             if (ret != 0) {
+                bool has_spec_verify = (tree_verify_slot != nullptr);
+                if (!has_spec_verify) {
+                    for (const auto & s : slots) {
+                        if (s.state == SLOT_STATE_GENERATING && !s.spec_draft.empty()) {
+                            has_spec_verify = true;
+                            break;
+                        }
+                    }
+                }
+
                 {
                     std::string err;
+                    error_type  err_type = ERROR_TYPE_SERVER;
 
-                    if (n_batch == 1 && ret == 1) {
-                        // TODO: try to terminate only the largest active slot/sequence and continue with the rest
-                        //       need to remove the tokens from the current batch too
-                        err = "Context size has been exceeded.";
+                    if (ret == 1) {
+                        // Try reclaiming idle slots first before giving up or shrinking n_batch.
+                        if (try_clear_idle_slots()) {
+                            SRV_WRN("cleared idle slots after KV exhaustion, retrying batch, i = %d, n_batch = %d, ret = %d\n", i, n_batch, ret);
+                            continue;
+                        }
+
+                        // Non-splittable batches (embedding M-RoPE batch, DDTree verify, or linear
+                        // speculative verify) and single-token batches cannot be sub-split without
+                        // violating batch invariants or repeating identical failed retries.
+                        if (batch_is_embd || has_spec_verify || n_tokens <= 1 || n_batch <= 1) {
+                            err      = "Context size has been exceeded.";
+                            err_type = ERROR_TYPE_EXCEED_CONTEXT_SIZE;
+                        }
                     }
 
                     if (ret == -1) {
@@ -5207,11 +5255,15 @@ private:
                     // TODO: handle ret == 2 (abort) when we start aborting
 
                     if (!err.empty()) {
-                        SRV_ERR("%s i = %d, n_batch = %d, ret = %d\n", err.c_str(), i, n_batch, ret);
+                        SRV_ERR("%s i = %d, n_batch = %d, n_tokens = %d, ret = %d\n", err.c_str(), i, n_batch, n_tokens, ret);
 
                         for (auto & slot : slots) {
                             if (slot.is_processing()) {
-                                send_error(slot, err);
+                                const error_type slot_err_type =
+                                    (err_type == ERROR_TYPE_EXCEED_CONTEXT_SIZE && slot.n_ctx > 0 && slot.task && slot.task->n_tokens() > 0)
+                                        ? ERROR_TYPE_EXCEED_CONTEXT_SIZE
+                                        : ERROR_TYPE_SERVER;
+                                send_error(slot, err, slot_err_type);
                                 slot.release();
 
                                 // note: it's complicated to keep track of how much of the current batch has been
@@ -5224,19 +5276,9 @@ private:
                     }
                 }
 
-                // retry with half the batch size to try to find a free slot in the KV cache
-                if (!try_clear_idle_slots()) {
-                    n_batch /= 2;
-                }
-
-                if (tree_verify_slot != nullptr && n_batch < tree_verify_slot->spec_tree.size()) {
-                    SRV_ERR("failed to find free KV space for %d-node DDTree verify batch; aborting slot\n",
-                            tree_verify_slot->spec_tree.size());
-                    send_error(*tree_verify_slot, "Context size has been exceeded.");
-                    tree_verify_slot->release();
-                    tree_verify_slot->prompt_clear(false);
-                    break;
-                }
+                // Strictly shrink below the failing slice size (n_tokens) rather than halving
+                // a much larger n_batch and repeating identical failing batches.
+                n_batch = std::max<int32_t>(1, n_tokens / 2);
 
                 SRV_WRN("failed to find free space in the KV cache, retrying with smaller batch size, i = %d, n_batch = %d, ret = %d\n", i, n_batch, ret);
 

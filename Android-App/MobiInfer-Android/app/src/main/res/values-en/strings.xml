@@ -364,6 +364,9 @@
     <string name="context_limit_reached">Context limit reached; the reply was truncated. Increase the context length in Model Manager.</string>
     <string name="context_limit_reached_with_usage">Context limit reached (%1$d / %2$d tokens); the reply was truncated. Increase the context length in Model Manager.</string>
     <string name="context_limit_reached_with_limit">Context limit reached (%1$d tokens); the reply was truncated. Increase the context length in Model Manager.</string>
+    <string name="context_overflow_prompt">This message and chat history exceed the context window. Start a new chat or increase the context length in Model Manager.</string>
+    <string name="context_overflow_prompt_with_limit">This message and chat history exceed the context window (%1$d tokens). Start a new chat or increase the context length in Model Manager.</string>
+    <string name="context_overflow_prompt_with_usage">This message and chat history exceed the context window (%1$d / %2$d tokens). Start a new chat or increase the context length in Model Manager.</string>
     <string name="output_limit_reached">Single-turn reply length limit reached. Send "continue" to keep generating.</string>
     <string name="model_pause">Pause</string>
     <string name="model_resume">Resume</string>

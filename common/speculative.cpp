@@ -2586,15 +2586,16 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
 
             int32_t n = (int32_t) dp.n_past;
-            if (is_dspark && rt_cfg.dspark_target_positions) {
-                // Multimodal token count differs from the target's logical
-                // M-RoPE position. Draft queries must follow the accepted prefix.
+            {
+                // Multimodal M-RoPE token count can exceed the target's logical max position
+                // (pos_next < token_count). Always follow the accepted target position when
+                // it diverges below dp.n_past (or whenever dspark_target_positions is active).
                 const llama_pos last = llama_memory_seq_pos_max(llama_get_memory(params.ctx_tgt), seq_id);
-                if (last >= 0) {
+                if (last >= 0 && (last + 1 < n || (is_dspark && rt_cfg.dspark_target_positions))) {
                     n = last + 1;
                     if (n != dp.n_past) {
-                        LOG_DBG("DSpark: target draft position seq=%d pos=%d token_count=%d\n",
-                                seq_id, n, (int) dp.n_past);
+                        LOG_DBG("%s: target draft position seq=%d pos=%d token_count=%d\n",
+                                is_dspark ? "DSpark" : "DFlash", seq_id, n, (int) dp.n_past);
                     }
                 }
             }
@@ -2784,7 +2785,14 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
         const int64_t t_draft_us = a4_timing ? ggml_time_us() - t_draft0 : 0;
         if (ret != 0) {
-            LOG_WRN("%s: llama_decode returned %d\n", __func__, ret);
+            LOG_WRN("%s: llama_decode returned %d; suspending draft and falling back to lossless target decoding\n", __func__, ret);
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (i_block_beg[seq_id] >= 0) {
+                    ctx_guard_suspended[seq_id] = true;
+                    llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+                    dparams[seq_id].result->clear();
+                }
+            }
             return;
         }
 
