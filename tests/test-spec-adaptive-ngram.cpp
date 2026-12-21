@@ -1049,6 +1049,50 @@ void test_ngram_prematch_unit() {
         CHECK(st.try_draft(cfg, p6, 65, k_win_cap, out, shrunk_ctx));
         CHECK(out.size() == 3 && out[0] == 105);
     }
+
+    // 2n. Bayesian cold-prior shrinkage under neural_hot:
+    //     An unproven cold (acc_ema_samples == 0) 8-gram match must NOT preempt a proven
+    //     92%-95% neural drafter (e.g. code edit), while STILL preempting a ~84% neural
+    //     drafter (extract/QA), and an empirically proven verbatim-copy N-gram (>= 2 full
+    //     accepts) STILL preempts even a 95% neural drafter.
+    {
+        common_speculative_ngram_config cfg{};
+        cfg.enabled          = true;
+        cfg.cooldown_steps   = 0;
+        cfg.reject_ttl_steps = 0;
+
+        std::vector<llama_token> p8 = {
+            700, 70, 71, 72, 73, 74, 75, 76, 77, 115, 116, 117, 118, 119, 120,
+            900, 70, 71, 72, 73, 74, 75, 76,
+        };
+        common_speculative_ngram_state st{};
+        st.reset(cfg, p8);
+        std::vector<llama_token> out;
+
+        common_speculative_ngram_context ultra_hot{};
+        ultra_hot.n_kv                 = 4096;
+        ultra_hot.verify_row_cost_frac = 0.0875f;
+        ultra_hot.neural_p_geo         = 0.94f;
+        ultra_hot.neural_draft_frac    = 0.12f;
+        ultra_hot.neural_k_cur         = 5;
+
+        // Cold unproven 8-gram (p_est = 0.50*0.92 + 0.50*0.75 = 0.835): yields to 94% code drafter!
+        CHECK(!st.try_draft(cfg, p8, /*id_last=*/77, /*caller_n_max=*/5, out, ultra_hot));
+        CHECK(st.stats.n_neural_preempt_skips == 1);
+
+        // Against a 82% extract/QA drafter: cold 8-gram STILL beats neural (saves draft pass)!
+        common_speculative_ngram_context mod_hot = ultra_hot;
+        mod_hot.neural_p_geo = 0.82f;
+        CHECK(st.try_draft(cfg, p8, /*id_last=*/77, /*caller_n_max=*/5, out, mod_hot));
+        CHECK(out.size() == 5 && out[0] == 115);
+        st.on_accept(cfg, 5);
+
+        // After 2 full-accept samples (p_geo_ema -> 1.0), proven verbatim copy beats even 94% neural!
+        CHECK(st.try_draft(cfg, p8, /*id_last=*/77, /*caller_n_max=*/5, out, mod_hot));
+        st.on_accept(cfg, 5);
+        CHECK(st.try_draft(cfg, p8, /*id_last=*/77, /*caller_n_max=*/5, out, ultra_hot));
+        CHECK(out.size() == 5 && out[0] == 115);
+    }
 }
 
 // -----------------------------------------------------------------------------

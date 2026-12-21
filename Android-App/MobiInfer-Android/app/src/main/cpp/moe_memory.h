@@ -58,8 +58,9 @@ struct MoeMemoryProbe {
     bool kv_q8_0 = false;                // True when target KV cache uses native Hexagon Q8_0 quantization
     bool kv_paged = false;               // True when on-demand paged KV cache allocation is active
     bool kv_streaming = false;           // True when upfront Flash KV streaming (3/10 FA layers resident) is active
-    bool draft_swa = false;              // True when draft uses fixed-window SWA KV (e.g. Qwen4 DFlash2 n_swa=2048)
-    bool draft_kv_q8_0 = false;          // True when non-SWA draft KV cache uses native Hexagon Q8_0 quantization
+    bool draft_swa = false;              // True when draft uses fixed-window SWA KV (e.g. Qwen4 DFlash2)
+    int  draft_n_swa = 0;                // Effective draft SWA window in tokens (0 = non-SWA or legacy narrow SWA)
+    bool draft_kv_q8_0 = false;          // True when draft KV cache uses native Hexagon Q8_0 quantization
     bool eager_mmproj = false;           // True when mmproj is loaded upfront; false = deferred until image
     bool phase_reuse = true;             // Prefill bank overlaps decode pool when chunk_paging is off
     bool chunk_paging = false;           // Elastic chunk paging (dedicated bank + K-aligned window)
@@ -101,20 +102,32 @@ inline bool moe_should_use_q8_kv(int context_size, bool low_vmem, bool is_minicp
     return context_size >= 8192;
 }
 
-// Auto-enable native Hexagon Q8_0 draft KV quantization for non-SWA DSpark/DFlash drafts
-// (n_swa == 0) at >= 4K context when the target KV cache uses Q8_0 on non-low-VMEM devices.
-// SWA drafts (e.g. Qwen4 DFlash2, n_swa=2048, constant ~11 MiB KV) stay F16.
-// For MiniCPM5 DSpark (5 full-attention layers, 2 KV heads, D=128), Q8_0 cuts draft KV RAM
-// and per-step KV read bandwidth by 46.9% (5,120 -> 2,720 B/tok: 20 -> 10.6 MiB at 4K,
-// 40 -> 21.3 MiB at 8K, 80 -> 42.5 MiB at 16K, 160 -> 85 MiB at 32K) while remaining 100%
-// lossless for target outputs (target verifies every draft token).
+// Minimum effective SWA window (and context length) for auto-enabling Hadamard-rotated
+// Q8_0 draft KV on SWA drafts. Narrow SWA drafts (<= 4096, ~10-20 MiB) stay F16; wide SWA
+// drafts (>= 8192, e.g. 8192/256 DFlash2: 40.0 -> 21.25 MiB, -46.9% RAM & KV bandwidth)
+// auto-enable Q8_0 when target KV is Q8_0 on non-low-VMEM devices.
+inline constexpr int kWideSwaQ8DraftKvThreshold = 8192;
+
+// Auto-enable native Hexagon Hadamard-rotated Q8_0 draft KV quantization when target KV
+// uses Q8_0 on non-low-VMEM devices:
+//   - Non-SWA DSpark/DFlash drafts (n_swa == 0): at >= 4K context (saves 46.9% RAM & BW:
+//     5,120 -> 2,720 B/tok for MiniCPM5 DSpark: 20 -> 10.6 MiB at 4K, 40 -> 21.3 MiB at 8K).
+//   - Wide-SWA drafts (draft_n_swa >= 8192): at >= 8K context (effective draft KV span >= 8192:
+//     40.0 -> 21.25 MiB at 8192, -46.9% RAM & KV bandwidth, 100% lossless target outputs).
+//   - Narrow-SWA drafts (0 < draft_n_swa < 8192, or legacy draft_swa with draft_n_swa == 0):
+//     stay F16 (~10-20 MiB) unless explicitly overridden.
 inline bool moe_should_use_q8_draft_kv(
         int  context_size,
         bool draft_swa,
         bool low_vmem,
-        bool target_kv_q8_0) {
-    if (low_vmem || draft_swa || !target_kv_q8_0) {
+        bool target_kv_q8_0,
+        int  draft_n_swa = 0) {
+    if (low_vmem || !target_kv_q8_0) {
         return false;
+    }
+    if (draft_swa || draft_n_swa > 0) {
+        return draft_n_swa >= kWideSwaQ8DraftKvThreshold &&
+               context_size >= kWideSwaQ8DraftKvThreshold;
     }
     return context_size >= 4096;
 }
@@ -837,9 +850,13 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
             ? std::min<int64_t>(probe.context_size, elastic_ctx_cap)
             : (int64_t) probe.context_size;
         int64_t target_kv = budgeted_ctx * target_only_bpt;
-        if (probe.draft_n_max > 0 && !(probe.kv_paged && probe.is_qwen4 && probe.draft_swa)) {
+        const bool narrow_qwen4_paged_swa =
+            probe.kv_paged && probe.is_qwen4 && probe.draft_swa &&
+            probe.draft_n_swa < kWideSwaQ8DraftKvThreshold;
+        if (probe.draft_n_max > 0 && !narrow_qwen4_paged_swa) {
+            const int64_t swa_cap = probe.draft_n_swa > 0 ? (int64_t) probe.draft_n_swa : 2048LL;
             const int64_t draft_ctx = probe.draft_swa
-                ? std::min<int64_t>(budgeted_ctx, 2048LL)
+                ? std::min<int64_t>(budgeted_ctx, swa_cap)
                 : std::min<int64_t>(budgeted_ctx, 32768LL);
             const int64_t draft_bpt = probe.is_minicpm5
                 ? (probe.draft_kv_q8_0 ? (5LL * 544LL) : (5LL * 1024LL))

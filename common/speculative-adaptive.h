@@ -657,6 +657,7 @@ struct common_speculative_io_adaptive_state {
     int32_t steps_since_chg  = 0;
     int32_t last_k_cap       = 0;
     int32_t zero_skip_streak = 0;      // consecutive skipped k=0 plans while k_eff_max >= 1
+    int32_t zero_probe_fails = 0;      // consecutive 0-accept k=1 probes while k_cur == 0 (backoff to full zero_probe_interval)
 
     // Online acceptance probability estimators
     float   acc_succ_ema     = 0.65f;
@@ -689,6 +690,7 @@ struct common_speculative_io_adaptive_state {
         steps_since_chg  = 0;
         last_k_cap       = 0;
         zero_skip_streak = 0;
+        zero_probe_fails = 0;
         acc_succ_ema    = 0.65f;
         acc_trials_ema  = 1.00f;
         for (int32_t i = 0; i < COMMON_SPEC_IO_ADAPTIVE_MAX_K; ++i) {
@@ -846,6 +848,31 @@ struct common_speculative_io_adaptive_state {
         return std::clamp(prior_row_compute_frac(cfg, n_kv_hint), 0.0f, 0.50f);
     }
 
+    // Marginal verify cost per extra row INCLUDING MoE Flash I/O miss scaling:
+    //   c_total_frac = (c_comp_ms + d/dk[miss1 * (k+1)^gamma * t_miss]) / (t_v0 + miss1 * t_miss)
+    // Evaluated at the active verify depth so N-gram EV length selection matches io_adapt's
+    // total-latency model when MoE Flash I/O misses contribute meaningfully to verify cost.
+    float estimate_total_verify_row_cost_frac(
+            const common_speculative_io_adaptive_config & cfg,
+            int32_t n_kv_hint = 0) const {
+        float fit_v0 = 0.0f;
+        float fit_slope = 0.0f;
+        const bool have_fit = fit_verify_linear_model(cfg, fit_v0, fit_slope) && fit_v0 >= 5.0f;
+        const float v0_ms = have_fit ? fit_v0 : std::max(5.0f, t_base_ema);
+        const float comp_slope_ms = have_fit
+                ? fit_slope
+                : (v0_ms * prior_row_compute_frac(cfg, n_kv_hint));
+        if (!has_io_sample || miss1_ema <= 0.1f) {
+            return std::clamp(comp_slope_ms / v0_ms, 0.0f, 0.50f);
+        }
+        const float tm = std::clamp(t_miss_ema, 0.05f, 8.0f);
+        const float io_1_ms = miss1_ema * tm;
+        const float ref_k = static_cast<float>(std::clamp<int32_t>(k_cur > 0 ? k_cur : 4, 1, COMMON_SPEC_IO_ADAPTIVE_MAX_K));
+        const float io_slope_ms = cfg.miss_exp * miss1_ema * std::pow(ref_k + 1.0f, cfg.miss_exp - 1.0f) * tm;
+        const float base_tot_ms = std::max(5.0f, v0_ms + io_1_ms);
+        return std::clamp((comp_slope_ms + io_slope_ms) / base_tot_ms, 0.0f, 0.65f);
+    }
+
     bool compute_inflation_detected(
             const common_speculative_io_adaptive_config & cfg,
             int32_t k_eff_max) const {
@@ -958,7 +985,16 @@ struct common_speculative_io_adaptive_state {
             if (k_out == 0) {
                 // Prevent permanent k=0 lock-in when k=0 is active by periodically probing k=1
                 // so observe() can re-sample acceptance and recover upward on regime shifts.
-                const int32_t probe_iv = std::max<int32_t>(1, cfg.zero_probe_interval);
+                // When draft overhead and I/O fraction are modest, probe after half the interval
+                // on the first blackout (8 steps) and back off to full zero_probe_interval (16)
+                // after any 0-accept probe so transient prose dips do not stall for 40+ steps.
+                const float d_frac_probe = (t_draft_cnt > 0 && t_base_ema >= 5.0f && t_draft_ms_ema > 0.0f)
+                        ? std::clamp(t_draft_ms_ema / t_base_ema, 0.0f, 1.0f)
+                        : cfg.draft_overhead_frac;
+                const bool fast_first_probe = (zero_probe_fails == 0) &&
+                        (d_frac_probe < 0.15f) && (io_frac_ema <= 0.30f);
+                const int32_t base_iv  = std::max<int32_t>(1, cfg.zero_probe_interval);
+                const int32_t probe_iv = fast_first_probe ? std::max<int32_t>(1, base_iv / 2) : base_iv;
                 ++zero_skip_streak;
                 if (zero_skip_streak >= probe_iv) {
                     zero_skip_streak = 0;
@@ -1001,9 +1037,21 @@ struct common_speculative_io_adaptive_state {
         if (kv > 0) {
             const int32_t na     = std::clamp<int32_t>(obs.n_accepted, 0, kv);
             const int32_t trials = std::min<int32_t>(na + 1, kv);
+            if (k_cur == 0) {
+                if (na == 0) {
+                    ++zero_probe_fails;
+                } else {
+                    zero_probe_fails = 0;
+                }
+            }
             // When probing k=1 after a k=0 bypass streak, many tokens elapsed since the last
             // acceptance sample, so decay stale acceptance history faster for prompt recovery.
-            const float acc_decay = (k_cur == 0) ? 0.65f : 0.85f;
+            // When actively drafting (k_cur > 0), use constant-ESS per-trial exponential decay
+            // (0.92^trials -> ~12.5 effective trials regardless of k) so k=1 prose does not
+            // suffer 5x higher p_geo variance than k=5 and oscillate into k=0 blackouts.
+            const float acc_decay = (k_cur == 0)
+                    ? 0.65f
+                    : std::pow(0.92f, static_cast<float>(trials));
             acc_succ_ema   = acc_decay * acc_succ_ema   + static_cast<float>(na);
             acc_trials_ema = acc_decay * acc_trials_ema + static_cast<float>(trials);
 
@@ -1164,7 +1212,8 @@ struct common_speculative_io_adaptive_state {
         float req_hyst = (k_best > k_cur)
                 ? std::min(cfg.hysteresis, std::max(0.0f, cfg.expand_hysteresis))
                 : cfg.hysteresis;
-        if (k_best == 0 && !comp_inflated && d_frac_obs < 0.12f) {
+        if (k_best == 0 && d_frac_obs < 0.15f &&
+            (!comp_inflated || estimate_verify_row_cost_frac(cfg) < 0.18f)) {
             req_hyst = std::max(req_hyst, 0.08f);
         }
         if (!high_hit_bypass && rel_gain < req_hyst) {
@@ -1189,6 +1238,9 @@ struct common_speculative_io_adaptive_state {
         k_cur = std::clamp<int32_t>(k_cur, k_lo, k_eff_max);
         if (k_cur != prev_k) {
             steps_since_chg = 0;
+            if (k_cur > 0) {
+                zero_probe_fails = 0;
+            }
             if (k_cur < prev_k) {
                 ++stats.n_contractions;
             } else {
