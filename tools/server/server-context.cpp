@@ -688,12 +688,43 @@ public:
     llama_model * model_tgt = nullptr;
 
     mtmd_context * mctx = nullptr;
+    std::atomic<mtmd_context *> mctx_atomic{nullptr};
+    std::atomic<bool>           mtmd_ready{false};
+    std::atomic<bool>           mtmd_allow_image{false};
+    std::atomic<bool>           mtmd_allow_audio{false};
+    std::atomic<bool>           deferred_mmproj_configured{false};
     const llama_vocab * vocab = nullptr;
 
     // batch.embd 的容量（token 数）；batch_is_embd 标记本批次是否为「整段 embedding」。
     // 两者都服务于路线 A（prefill_media_embd_batch），默认路径不受影响。
-    int32_t batch_cap     = 0;
-    bool    batch_is_embd = false;
+    int32_t batch_cap          = 0;
+    int32_t batch_pos_cap_mult = 1;
+    bool    batch_is_embd      = false;
+
+    mtmd_context * get_mctx() const {
+        return mctx_atomic.load(std::memory_order_acquire);
+    }
+
+    bool is_mtmd_ready() const {
+        return mtmd_ready.load(std::memory_order_acquire);
+    }
+
+    bool has_deferred_mmproj() const {
+        return deferred_mmproj_configured.load(std::memory_order_acquire);
+    }
+
+    bool needs_deferred_mmproj_load() const {
+        return !mtmd_ready.load(std::memory_order_acquire) &&
+               deferred_mmproj_configured.load(std::memory_order_acquire);
+    }
+
+    bool allows_image() const {
+        return mtmd_allow_image.load(std::memory_order_acquire);
+    }
+
+    bool allows_audio() const {
+        return mtmd_allow_audio.load(std::memory_order_acquire);
+    }
 
     server_queue          queue_tasks;
     server_response       queue_results;
@@ -752,6 +783,21 @@ private:
     uint32_t                                 kv_snapshot_min_tokens   = 4096;
     static constexpr int32_t                 k_kv_snapshot_min_new_tokens_resave = 2048;
     std::string                              loaded_residual_proj_path;
+    server_deferred_mmproj_config            deferred_mmproj;
+
+    void set_deferred_mmproj(server_deferred_mmproj_config config) {
+        deferred_mmproj = std::move(config);
+        const bool enabled = !deferred_mmproj.path.empty() || static_cast<bool>(deferred_mmproj.custom_loader);
+        deferred_mmproj_configured.store(enabled, std::memory_order_release);
+        if (!mtmd_ready.load(std::memory_order_acquire)) {
+            const bool allow_img = enabled && deferred_mmproj.allow_image;
+            const bool allow_aud = enabled && deferred_mmproj.allow_audio;
+            chat_params.allow_image = allow_img;
+            chat_params.allow_audio = allow_aud;
+            mtmd_allow_image.store(allow_img, std::memory_order_release);
+            mtmd_allow_audio.store(allow_aud, std::memory_order_release);
+        }
+    }
 
     std::shared_ptr<llama_kv_snapshot_store> acquire_active_kv_snapshot_store(uint32_t * out_min_tokens = nullptr) const {
         std::shared_ptr<llama_kv_snapshot_store> store;
@@ -1195,6 +1241,9 @@ private:
 
         mtmd_free(mctx);
         mctx = nullptr;
+        mctx_atomic.store(nullptr, std::memory_order_release);
+        mtmd_ready.store(false, std::memory_order_release);
+        batch_pos_cap_mult = 1;
 
         llama_batch_free(batch);
     }
@@ -1680,6 +1729,11 @@ private:
             }
             SRV_INF("loaded multimodal model, '%s'\n", mmproj_path.c_str());
 
+            mctx_atomic.store(mctx, std::memory_order_release);
+            mtmd_allow_image.store(mtmd_support_vision(mctx), std::memory_order_release);
+            mtmd_allow_audio.store(mtmd_support_audio(mctx), std::memory_order_release);
+            mtmd_ready.store(true, std::memory_order_release);
+
             if (params_base.ctx_shift) {
                 params_base.ctx_shift = false;
                 SRV_WRN("%s\n", "ctx_shift is not supported by multimodal, it will be disabled");
@@ -1846,11 +1900,12 @@ private:
             // 每个 token 要 n_pos_per_embd 个位置（见 llama-batch.cpp 的 ubatch_add：
             // 源偏移 = j*n_tokens）。路线 A 正好用得到，所以这里按 n_tokens*n_pos_per_embd
             // 重新分配。（mtmd-helper 的 decode_embd_batch 也是自己另开 pos 数组，同理。）
-            const int32_t n_pos_per_embd =
-                (mctx != nullptr && mtmd_decode_use_mrope(mctx)) ? 4 : 1;
+            const int32_t n_pos_per_embd = (mctx != nullptr) ? 4 : 1;
+            batch_pos_cap_mult = 1;
             if (n_pos_per_embd > 1) {
                 free(batch.pos);
                 batch.pos = (llama_pos *) malloc(sizeof(llama_pos) * (size_t) batch_cap * n_pos_per_embd);
+                batch_pos_cap_mult = n_pos_per_embd;
             }
         }
 
@@ -3218,6 +3273,201 @@ private:
                     res->ok            = ok;
                     res->state_changed = state_changed;
                     queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_ENSURE_MMPROJ:
+                {
+                    // Serialize lazy multimodal projector loading and slot/batch
+                    // mutation strictly at an idle turn boundary (never concurrent
+                    // with llama_decode).
+                    if (!are_all_slots_idle()) {
+                        SRV_DBG("slots busy, deferring ENSURE_MMPROJ task, id_task = %d\n", task.id);
+                        queue_tasks.defer(std::move(task));
+                        break;
+                    }
+
+                    auto res = std::make_unique<server_task_result_ensure_mmproj>();
+                    res->id = task.id;
+
+                    if (mtmd_ready.load(std::memory_order_acquire)) {
+                        res->ok          = true;
+                        res->allow_image = mtmd_allow_image.load(std::memory_order_acquire);
+                        res->allow_audio = mtmd_allow_audio.load(std::memory_order_acquire);
+                        queue_results.send(std::move(res));
+                        queue_tasks.pop_deferred_task(-2);
+                        break;
+                    }
+
+                    if (!deferred_mmproj_configured.load(std::memory_order_acquire)) {
+                        res->ok    = false;
+                        res->error = "image input is not supported - hint: if this is unexpected, you may need to provide the mmproj";
+                        queue_results.send(std::move(res));
+                        queue_tasks.pop_deferred_task(-2);
+                        break;
+                    }
+
+                    mtmd_context * new_mctx = nullptr;
+                    bool actual_use_gpu = deferred_mmproj.use_gpu;
+                    bool allow_img = false;
+                    bool allow_aud = false;
+                    bool loaded_ok = false;
+                    std::string load_err;
+
+                    try {
+                        if (deferred_mmproj.custom_loader) {
+                            if (deferred_mmproj.before_load) {
+                                deferred_mmproj.before_load(ctx_tgt, /*is_cpu_fallback=*/false);
+                            }
+                            const auto custom_res = deferred_mmproj.custom_loader(
+                                    ctx_tgt, deferred_mmproj.path, actual_use_gpu);
+                            loaded_ok = custom_res.ok;
+                            allow_img = custom_res.allow_image;
+                            allow_aud = custom_res.allow_audio;
+                            load_err  = custom_res.error;
+                        } else {
+                            if (deferred_mmproj.path.empty()) {
+                                load_err = "deferred mmproj path is empty";
+                            } else {
+                                std::ifstream probe_file(deferred_mmproj.path, std::ios::binary);
+                                if (!probe_file) {
+                                    load_err = "failed to open multimodal projector: " + deferred_mmproj.path;
+                                } else {
+                                    probe_file.close();
+                                    mtmd_context_params mparams = mtmd_context_params_default();
+                                    mparams.use_gpu          = deferred_mmproj.use_gpu;
+                                    mparams.print_timings    = false;
+                                    mparams.n_threads        = params_base.cpuparams.n_threads;
+                                    mparams.flash_attn_type  = params_base.flash_attn_type;
+                                    mparams.warmup           = params_base.warmup;
+                                    mparams.image_min_tokens = deferred_mmproj.image_min_tokens > 0
+                                        ? deferred_mmproj.image_min_tokens
+                                        : params_base.image_min_tokens;
+                                    mparams.image_max_tokens = deferred_mmproj.image_max_tokens > 0
+                                        ? deferred_mmproj.image_max_tokens
+                                        : params_base.image_max_tokens;
+                                    mparams.media_marker     = get_media_marker();
+
+                                    const auto retry_until = (mparams.use_gpu && deferred_mmproj.retry_timeout_ms > 0)
+                                        ? std::chrono::steady_clock::now() + std::chrono::milliseconds(deferred_mmproj.retry_timeout_ms)
+                                        : std::chrono::steady_clock::time_point{};
+
+                                    if (deferred_mmproj.before_load) {
+                                        deferred_mmproj.before_load(ctx_tgt, /*is_cpu_fallback=*/false);
+                                    }
+                                    new_mctx = mtmd_init_from_file(deferred_mmproj.path.c_str(), model_tgt, mparams);
+                                    if (new_mctx == nullptr && mparams.use_gpu && std::chrono::steady_clock::now() < retry_until) {
+                                        SRV_WRN("%s\n", "lazy mmproj: retrying multimodal projector on CPU with the loaded text and draft models");
+                                        if (deferred_mmproj.before_load) {
+                                            deferred_mmproj.before_load(ctx_tgt, /*is_cpu_fallback=*/true);
+                                        }
+                                        mparams.use_gpu = false;
+                                        new_mctx = mtmd_init_from_file(deferred_mmproj.path.c_str(), model_tgt, mparams);
+                                    }
+                                    if (new_mctx != nullptr) {
+                                        loaded_ok      = true;
+                                        actual_use_gpu = mparams.use_gpu;
+                                        allow_img      = mtmd_support_vision(new_mctx);
+                                        allow_aud      = mtmd_support_audio(new_mctx);
+                                    } else {
+                                        load_err = "failed to load multimodal projector: " + deferred_mmproj.path;
+                                    }
+                                }
+                            }
+                        }
+                    } catch (const std::exception & e) {
+                        if (new_mctx != nullptr) {
+                            mtmd_free(new_mctx);
+                            new_mctx = nullptr;
+                        }
+                        loaded_ok = false;
+                        load_err  = std::string("failed to load multimodal projector: ") + e.what();
+                    } catch (...) {
+                        if (new_mctx != nullptr) {
+                            mtmd_free(new_mctx);
+                            new_mctx = nullptr;
+                        }
+                        loaded_ok = false;
+                        load_err  = "failed to load multimodal projector: unknown error";
+                    }
+
+                    if (!loaded_ok) {
+                        mmproj_load_failed = true;
+                        SRV_ERR("%s\n", load_err.c_str());
+                        res->ok    = false;
+                        res->error = load_err.empty() ? "failed to load multimodal projector" : load_err;
+                        queue_results.send(std::move(res));
+                        queue_tasks.pop_deferred_task(-2);
+                        break;
+                    }
+
+                    // Ensure batch.pos has 4x M-RoPE/media-embd-batch capacity before publishing mctx.
+                    if (batch_pos_cap_mult < 4) {
+                        llama_pos * new_pos = (llama_pos *) std::malloc(sizeof(llama_pos) * (size_t) batch_cap * 4);
+                        if (new_pos == nullptr) {
+                            if (new_mctx != nullptr) {
+                                mtmd_free(new_mctx);
+                                new_mctx = nullptr;
+                            }
+                            mmproj_load_failed = true;
+                            res->ok    = false;
+                            res->error = "failed to allocate multimodal batch positions";
+                            queue_results.send(std::move(res));
+                            queue_tasks.pop_deferred_task(-2);
+                            break;
+                        }
+                        std::free(batch.pos);
+                        batch.pos = new_pos;
+                        batch_pos_cap_mult = 4;
+                    }
+
+                    params_base.mmproj.path    = deferred_mmproj.path;
+                    params_base.mmproj_use_gpu = actual_use_gpu;
+                    if (params_base.ctx_shift) {
+                        params_base.ctx_shift = false;
+                        SRV_WRN("%s\n", "ctx_shift is not supported by multimodal, it will be disabled");
+                    }
+                    if (params_base.n_cache_reuse) {
+                        params_base.n_cache_reuse = 0;
+                        SRV_WRN("%s\n", "cache_reuse is not supported by multimodal, it will be disabled");
+                    }
+                    if (prompt_cache) {
+                        prompt_cache->states.clear();
+                    }
+                    for (auto & slot : slots) {
+                        slot.prompt_clear(false);
+                        slot.mctx                   = new_mctx;
+                        slot.prompt.tokens.has_mtmd = true;
+                    }
+                    if (ctx_tgt) {
+                        (void) llama_context_kv_ensure_resident(ctx_tgt);
+                    }
+                    if (ctx_dft) {
+                        (void) llama_context_kv_ensure_resident(ctx_dft.get());
+                    }
+                    kv_trim_pending = true;
+                    maybe_trim_kv_memory();
+
+                    mctx = new_mctx;
+                    mmproj_load_failed = false;
+                    mtmd_allow_image.store(allow_img, std::memory_order_release);
+                    mtmd_allow_audio.store(allow_aud, std::memory_order_release);
+                    mctx_atomic.store(new_mctx, std::memory_order_release);
+                    mtmd_ready.store(true, std::memory_order_release);
+
+                    SRV_INF("lazily loaded multimodal model, '%s' (use_gpu=%d, vision=%d, audio=%d)\n",
+                            deferred_mmproj.path.c_str(),
+                            actual_use_gpu ? 1 : 0,
+                            allow_img ? 1 : 0,
+                            allow_aud ? 1 : 0);
+
+                    if (deferred_mmproj.on_loaded) {
+                        deferred_mmproj.on_loaded(actual_use_gpu);
+                    }
+
+                    res->ok          = true;
+                    res->allow_image = allow_img;
+                    res->allow_audio = allow_aud;
+                    queue_results.send(std::move(res));
+                    queue_tasks.pop_deferred_task(-2);
                 } break;
         }
     }
@@ -5376,6 +5626,18 @@ bool server_context::mmproj_load_failed() const {
     return impl->mmproj_load_failed;
 }
 
+void server_context::set_deferred_mmproj(server_deferred_mmproj_config config) {
+    impl->set_deferred_mmproj(std::move(config));
+}
+
+bool server_context::has_deferred_mmproj() const {
+    return impl->has_deferred_mmproj();
+}
+
+bool server_context::is_mmproj_loaded() const {
+    return impl->is_mtmd_ready();
+}
+
 void server_context::start_loop() {
     auto & params = impl->params_base;
     impl->queue_tasks.start_loop(params.sleep_idle_seconds * 1000);
@@ -5403,15 +5665,16 @@ server_context_meta server_context::get_meta() const {
     auto bos_token_str = bos_id != LLAMA_TOKEN_NULL ? common_token_to_piece(impl->ctx_tgt, bos_id, true) : "";
     auto eos_token_str = eos_id != LLAMA_TOKEN_NULL ? common_token_to_piece(impl->ctx_tgt, eos_id, true) : "";
 
+    const bool has_mtmd = impl->is_mtmd_ready() || impl->has_deferred_mmproj();
     return server_context_meta {
         /* build_info             */ std::string(llama_build_info()),
         /* model_name             */ impl->model_name,
         /* model_aliases          */ impl->model_aliases,
         /* model_tags             */ impl->model_tags,
         /* model_path             */ impl->params_base.model.path,
-        /* has_mtmd               */ impl->mctx != nullptr,
-        /* has_inp_image          */ impl->chat_params.allow_image,
-        /* has_inp_audio          */ impl->chat_params.allow_audio,
+        /* has_mtmd               */ has_mtmd,
+        /* has_inp_image          */ impl->allows_image(),
+        /* has_inp_audio          */ impl->allows_audio(),
         /* json_ui_settings       */ impl->json_ui_settings,
         /* json_webui_settings    */ impl->json_webui_settings,  // Deprecated
         /* slot_n_ctx             */ impl->get_slot_n_ctx(),
@@ -5633,6 +5896,134 @@ static int32_t prompt_get_n_before_user(
 // server_routes
 //
 
+static bool chat_body_requests_media(const json & body, bool & want_image, bool & want_audio) {
+    want_image = false;
+    want_audio = false;
+    const auto it_msgs = body.find("messages");
+    if (it_msgs == body.end() || !it_msgs->is_array()) {
+        return false;
+    }
+    for (const auto & msg : *it_msgs) {
+        if (!msg.is_object()) {
+            continue;
+        }
+        const auto it_content = msg.find("content");
+        if (it_content == msg.end() || !it_content->is_array()) {
+            continue;
+        }
+        for (const auto & part : *it_content) {
+            if (!part.is_object()) {
+                continue;
+            }
+            const auto it_type = part.find("type");
+            if (it_type == part.end() || !it_type->is_string()) {
+                continue;
+            }
+            const std::string & type = it_type->get_ref<const std::string &>();
+            if (type == "image_url") {
+                want_image = true;
+            } else if (type == "input_audio") {
+                want_audio = true;
+            }
+        }
+    }
+    return want_image || want_audio;
+}
+
+static bool prompt_json_requests_media(const json & prompt) {
+    if (prompt.is_object()) {
+        return prompt.contains("multimodal_data");
+    }
+    if (prompt.is_array()) {
+        for (const auto & elem : prompt) {
+            if (elem.is_object() && elem.contains("multimodal_data")) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool server_routes::ensure_mmproj_loaded(
+        const std::function<bool()> & should_stop,
+        std::string & err_msg,
+        error_type & err_kind) {
+    if (ctx_server.is_mtmd_ready()) {
+        return true;
+    }
+    if (!ctx_server.has_deferred_mmproj()) {
+        err_msg = "image input is not supported - hint: if this is unexpected, you may need to provide the mmproj";
+        err_kind = ERROR_TYPE_SERVER;
+        return false;
+    }
+    server_response_reader rd(queue_tasks, queue_results, HTTP_POLLING_SECONDS);
+    server_task task(SERVER_TASK_TYPE_ENSURE_MMPROJ);
+    task.id = rd.get_new_id();
+    rd.post_task(std::move(task));
+    auto result = rd.next(should_stop);
+    if (!result) {
+        err_msg = "request cancelled while loading multimodal projector";
+        err_kind = ERROR_TYPE_UNAVAILABLE;
+        return false;
+    }
+    if (result->is_error()) {
+        if (auto * err = dynamic_cast<server_task_result_error *>(result.get())) {
+            err_msg = err->err_msg;
+            err_kind = err->err_type;
+        } else {
+            err_msg = "failed to load multimodal projector";
+            err_kind = ERROR_TYPE_SERVER;
+        }
+        return false;
+    }
+    auto * res_mm = dynamic_cast<server_task_result_ensure_mmproj *>(result.get());
+    if (!res_mm || !res_mm->ok) {
+        err_msg = (res_mm && !res_mm->error.empty())
+            ? res_mm->error
+            : "failed to load multimodal projector";
+        err_kind = ERROR_TYPE_SERVER;
+        return false;
+    }
+    return true;
+}
+
+bool server_routes::ensure_mmproj_for_chat_body(
+        const json & body,
+        const std::function<bool()> & should_stop,
+        std::unique_ptr<server_res_generator> & res) {
+    bool want_image = false;
+    bool want_audio = false;
+    if (!chat_body_requests_media(body, want_image, want_audio)) {
+        return true; // text-only fast path: keep deferred mmproj unloaded
+    }
+    if (ctx_server.needs_deferred_mmproj_load()) {
+        std::string err_msg;
+        error_type err_kind = ERROR_TYPE_SERVER;
+        if (!ensure_mmproj_loaded(should_stop, err_msg, err_kind)) {
+            if (should_stop && should_stop()) {
+                return false;
+            }
+            res->error(format_error_response(err_msg, err_kind));
+            return false;
+        }
+    }
+    if (ctx_server.is_mtmd_ready()) {
+        if (want_image && !ctx_server.allows_image()) {
+            res->error(format_error_response(
+                "image input is not supported - hint: if this is unexpected, you may need to provide the mmproj",
+                ERROR_TYPE_SERVER));
+            return false;
+        }
+        if (want_audio && !ctx_server.allows_audio()) {
+            res->error(format_error_response(
+                "audio input is not supported - hint: if this is unexpected, you may need to provide the mmproj",
+                ERROR_TYPE_SERVER));
+            return false;
+        }
+    }
+    return true;
+}
+
 std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             const server_http_req & req,
             server_task_type type,
@@ -5652,15 +6043,28 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         // TODO: this log can become very long, put it behind a flag or think about a more compact format
         //SRV_DBG("Prompt: %s\n", prompt.is_string() ? prompt.get<std::string>().c_str() : prompt.dump(2).c_str());
 
+        if (ctx_server.needs_deferred_mmproj_load() &&
+            (!files.empty() || prompt_json_requests_media(prompt))) {
+            std::string err_msg;
+            error_type err_kind = ERROR_TYPE_SERVER;
+            if (!ensure_mmproj_loaded(req.should_stop, err_msg, err_kind)) {
+                if (!req.should_stop || !req.should_stop()) {
+                    res->error(format_error_response(err_msg, err_kind));
+                }
+                return res;
+            }
+        }
+
         // process prompt
         std::vector<server_tokens> inputs;
+        mtmd_context * cur_mctx = ctx_server.get_mctx();
 
-        if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
+        if (res_type != TASK_RESPONSE_TYPE_NONE && cur_mctx != nullptr) {
             // This is the case used by OAI compatible chat path with MTMD. TODO It can be moved to the path below.
-            inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files));
+            inputs.push_back(process_mtmd_prompt(cur_mctx, prompt.get<std::string>(), files));
         } else {
             // Everything else, including multimodal completions.
-            inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true);
+            inputs = tokenize_input_prompts(ctx_server.vocab, cur_mctx, prompt, true, true);
         }
 
         // tasks.reserve(inputs.size()); // TODO: this is inaccurate due to child tasks
@@ -5686,7 +6090,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                         prompt.get<std::string>(),
                         files,
                         ctx_server.vocab,
-                        ctx_server.mctx);
+                        cur_mctx);
             }
             const int32_t thinking_gen_prefix_byte_pos = json_value(data, "thinking_gen_prefix_byte_pos", -1);
             if (prompt.is_string() && thinking_gen_prefix_byte_pos > 0 && !task.tokens.has_media()) {
@@ -5696,7 +6100,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                         prompt.get<std::string>(),
                         files,
                         ctx_server.vocab,
-                        ctx_server.mctx,
+                        cur_mctx,
                         &task.tokens);
             }
 
@@ -6214,7 +6618,7 @@ void server_routes::init_routes() {
         data["input_extra"] = input_extra; // default to empty array if it's not exist
 
         std::string prompt = json_value(data, "prompt", std::string());
-        std::vector<server_tokens> tokenized_prompts = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, false, true);
+        std::vector<server_tokens> tokenized_prompts = tokenize_input_prompts(ctx_server.vocab, ctx_server.get_mctx(), prompt, false, true);
         SRV_DBG("creating infill tasks, n_prompts = %d\n", (int) tokenized_prompts.size());
         data["prompt"] = format_prompt_infill(
             ctx_server.vocab,
@@ -6265,6 +6669,9 @@ void server_routes::init_routes() {
         auto res = create_response();
         std::vector<raw_buffer> files;
         json body = json::parse(req.body);
+        if (!ensure_mmproj_for_chat_body(body, req.should_stop, res)) {
+            return res;
+        }
         json body_parsed = oaicompat_chat_params_parse(
             body,
             meta->chat_params,
@@ -6283,6 +6690,9 @@ void server_routes::init_routes() {
         json body = server_chat_convert_responses_to_chatcmpl(json::parse(req.body));
         SRV_DBG("%s\n", "Request converted: OpenAI Responses -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
+        if (!ensure_mmproj_for_chat_body(body, req.should_stop, res)) {
+            return res;
+        }
         json body_parsed = oaicompat_chat_params_parse(
             body,
             meta->chat_params,
@@ -6298,7 +6708,21 @@ void server_routes::init_routes() {
     this->post_transcriptions_oai = [this](const server_http_req & req) {
         auto res = create_response();
 
-        if (!meta->has_mtmd || !meta->chat_params.allow_audio) {
+        if (!meta->has_mtmd || !meta->has_inp_audio) {
+            res->error(format_error_response("The current model does not support audio input.", ERROR_TYPE_NOT_SUPPORTED));
+            return res;
+        }
+        if (ctx_server.needs_deferred_mmproj_load()) {
+            std::string err_msg;
+            error_type err_kind = ERROR_TYPE_SERVER;
+            if (!ensure_mmproj_loaded(req.should_stop, err_msg, err_kind)) {
+                if (!req.should_stop || !req.should_stop()) {
+                    res->error(format_error_response(err_msg, err_kind));
+                }
+                return res;
+            }
+        }
+        if (!ctx_server.allows_audio()) {
             res->error(format_error_response("The current model does not support audio input.", ERROR_TYPE_NOT_SUPPORTED));
             return res;
         }
@@ -6329,6 +6753,9 @@ void server_routes::init_routes() {
         json body = server_chat_convert_anthropic_to_oai(json::parse(req.body));
         SRV_DBG("%s\n", "Request converted: Anthropic -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
+        if (!ensure_mmproj_for_chat_body(body, req.should_stop, res)) {
+            return res;
+        }
         json body_parsed = oaicompat_chat_params_parse(
             body,
             meta->chat_params,
@@ -6517,7 +6944,7 @@ void server_routes::init_routes() {
             std::vector<server_task> tasks;
             tasks.reserve(documents.size());
             for (size_t i = 0; i < documents.size(); i++) {
-                auto tmp = format_prompt_rerank(ctx_server.model_tgt, ctx_server.vocab, ctx_server.mctx, query, documents[i]);
+                auto tmp = format_prompt_rerank(ctx_server.model_tgt, ctx_server.vocab, ctx_server.get_mctx(), query, documents[i]);
                 server_task task = server_task(SERVER_TASK_TYPE_RERANK);
                 task.id     = rd.get_new_id();
                 task.tokens = std::move(tmp);
@@ -6775,7 +7202,18 @@ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(cons
         }
     }
 
-    auto tokenized_prompts = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true);
+    if (ctx_server.needs_deferred_mmproj_load() && prompt_json_requests_media(prompt)) {
+        std::string err_msg;
+        error_type err_kind = ERROR_TYPE_SERVER;
+        if (!ensure_mmproj_loaded(req.should_stop, err_msg, err_kind)) {
+            if (!req.should_stop || !req.should_stop()) {
+                res->error(format_error_response(err_msg, err_kind));
+            }
+            return res;
+        }
+    }
+
+    auto tokenized_prompts = tokenize_input_prompts(ctx_server.vocab, ctx_server.get_mctx(), prompt, true, true);
     for (const auto & tokens : tokenized_prompts) {
         // this check is necessary for models that do not add BOS token to the input
         if (tokens.empty()) {

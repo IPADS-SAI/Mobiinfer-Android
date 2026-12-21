@@ -8,7 +8,6 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.content.pm.ServiceInfo
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
@@ -17,27 +16,34 @@ import android.os.IBinder
 import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
  * Foreground keep-alive service for the embedded OpenAI-compatible Local API
- * server. Keeps the process responsive when the screen turns off or the user
- * switches to another app by holding:
- *  - a `dataSync` foreground notification with a 1-tap Stop action
+ * server. Keeps the process out of the Android cached-apps freezer and
+ * responsive when the screen turns off or the user switches to another app by
+ * holding:
+ *  - a `specialUse` foreground notification with a 1-tap Stop action
  *  - a [PowerManager.PARTIAL_WAKE_LOCK] while serving
  *  - a [WifiManager.WifiLock] (`WIFI_MODE_FULL_LOW_LATENCY` on API 29+,
  *    `WIFI_MODE_FULL_HIGH_PERF` on API 24-28) when LAN access is enabled
  *  - an optional best-effort mDNS (`_openai._tcp.`) advertisement via
  *    [NsdManager] when LAN access is enabled
  *
- * Every resource (WakeLock, WifiLock, mDNS registration, notification) is
- * guaranteed to be released on stop or [onDestroy].
+ * Started ONLY while the user-facing Local API is enabled (never for silent
+ * internal loopback chat). Every resource (WakeLock, WifiLock, mDNS
+ * registration, notification) is guaranteed to be released on stop or
+ * [onDestroy].
  */
 class LocalApiForegroundService : Service() {
 
@@ -50,6 +56,10 @@ class LocalApiForegroundService : Service() {
     private var mdnsActiveModelId = ""
     private var stoppingFromAction = false
     private var pendingStopStartId = 0
+    private var activeConfig: ServiceConfig? = null
+    private var telemetryPollJob: Job? = null
+    private var lastNotificationSyncKey: LocalApiTelemetry.NotificationSyncKey? = null
+    private var lastNotificationUpdateMs: Long = 0L
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -68,6 +78,8 @@ class LocalApiForegroundService : Service() {
                 val port = intent?.getIntExtra(EXTRA_PORT, 0) ?: 0
                 if (!ModelPrefsStore.isValidLocalApiPort(port)) {
                     Log.w(TAG, "Ignoring Local API start with invalid port=$port")
+                    stopTelemetryPolling()
+                    activeConfig = null
                     releaseAllResources()
                     stopForegroundCompat()
                     stopSelf(startId)
@@ -90,13 +102,24 @@ class LocalApiForegroundService : Service() {
                     modelName = modelName,
                     lanEnabled = lanEnabled,
                 )
+                activeConfig = config
+                lastNotificationSyncKey = null
 
-                val notification = buildNotification(config)
+                val notification = buildNotification(config, telemetry = null)
                 if (!startForegroundWithNotification(notification)) {
+                    stopTelemetryPolling()
+                    activeConfig = null
                     releaseAllResources()
                     stopSelf(startId)
                     return START_NOT_STICKY
                 }
+                lastNotificationSyncKey = LocalApiTelemetry.NotificationSyncKey(
+                    activeExternal = 0,
+                    totalRequests = 0L,
+                    lastStatusCode = 0,
+                )
+                lastNotificationUpdateMs = android.os.SystemClock.elapsedRealtime()
+                startTelemetryPolling()
                 acquireWakeLock()
                 if (config.lanEnabled) {
                     acquireWifiLock()
@@ -122,9 +145,10 @@ class LocalApiForegroundService : Service() {
             TAG,
             "Foreground service timeout reached (startId=$startId, fgsType=$fgsType); releasing resources and stopping"
         )
-        // Android 15+ enforces a 6-hour cap on dataSync foreground services and
-        // grants only a few seconds after onTimeout() before raising
-        // RemoteServiceException; tear down FGS state synchronously first.
+        // Defensive fallback in case the OS ever signals an FGS timeout: tear
+        // down FGS state synchronously within Android's short grace window.
+        stopTelemetryPolling()
+        activeConfig = null
         releaseAllResources()
         stopForegroundCompat()
         stopSelf(startId)
@@ -140,6 +164,9 @@ class LocalApiForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        isForegroundActive = false
+        stopTelemetryPolling()
+        activeConfig = null
         releaseAllResources()
         scope.coroutineContext[Job]?.cancel()
         super.onDestroy()
@@ -150,6 +177,8 @@ class LocalApiForegroundService : Service() {
         if (stoppingFromAction) return
         stoppingFromAction = true
         Log.i(TAG, "Stop requested from Local API notification (startId=$startId)")
+        stopTelemetryPolling()
+        activeConfig = null
         releaseAllResources()
         stopForegroundCompat()
         scope.launch(NonCancellable) {
@@ -173,38 +202,84 @@ class LocalApiForegroundService : Service() {
 
     private fun startForegroundWithNotification(notification: Notification): Boolean {
         return try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(
-                    NOTIFICATION_ID,
-                    notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
-                )
+            val fgsType = LocalApiForegroundPolicy.foregroundServiceTypeForSdk(Build.VERSION.SDK_INT)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && fgsType != 0) {
+                startForeground(NOTIFICATION_ID, notification, fgsType)
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
+            isForegroundActive = true
             true
         } catch (e: Exception) {
-            // Android 12+ may throw ForegroundServiceStartNotAllowedException if
-            // background-restricted; never crash the serving process.
-            Log.w(TAG, "startForeground failed for Local API: ${e.javaClass.simpleName}: ${e.message}")
+            isForegroundActive = false
+            // Android 12+ may throw ForegroundServiceStartNotAllowedException or
+            // SecurityException if background-restricted; never crash the serving process.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                e is ForegroundServiceStartNotAllowedException
+            ) {
+                Log.w(TAG, "startForeground blocked by background restriction for Local API", e)
+            } else {
+                Log.w(TAG, "startForeground failed for Local API: ${e.javaClass.simpleName}: ${e.message}")
+            }
             false
         }
     }
 
     private fun stopForegroundCompat() {
+        isForegroundActive = false
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                stopForeground(STOP_FOREGROUND_REMOVE)
-            } else {
-                @Suppress("DEPRECATION")
-                stopForeground(true)
-            }
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         } catch (e: Exception) {
             Log.w(TAG, "stopForeground failed: ${e.message}")
         }
     }
 
-    private fun buildNotification(config: ServiceConfig): Notification {
+    private fun startTelemetryPolling() {
+        if (telemetryPollJob?.isActive == true) return
+        telemetryPollJob = scope.launch {
+            while (isActive) {
+                delay(TELEMETRY_POLL_INTERVAL_MS)
+                if (activeConfig == null || stoppingFromAction || !isForegroundActive) break
+                val engine = LlamaEngine.getInstanceOrNull() ?: continue
+                val snapshot = try {
+                    engine.getLocalApiTelemetry()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    continue
+                }
+                val latestCfg = activeConfig ?: break
+                if (stoppingFromAction || !isForegroundActive) break
+                val nextKey = LocalApiTelemetry.notificationSyncKey(snapshot)
+                val nowMs = android.os.SystemClock.elapsedRealtime()
+                val elapsedMs = nowMs - lastNotificationUpdateMs
+                if (nextKey != lastNotificationSyncKey && elapsedMs >= NOTIFICATION_UPDATE_MIN_INTERVAL_MS) {
+                    lastNotificationSyncKey = nextKey
+                    lastNotificationUpdateMs = nowMs
+                    try {
+                        val nm = ContextCompat.getSystemService(
+                            this@LocalApiForegroundService,
+                            NotificationManager::class.java,
+                        )
+                        nm?.notify(NOTIFICATION_ID, buildNotification(latestCfg, snapshot))
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed to update Local API notification telemetry: ${e.message}")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun stopTelemetryPolling() {
+        telemetryPollJob?.cancel()
+        telemetryPollJob = null
+        lastNotificationSyncKey = null
+    }
+
+    private fun buildNotification(
+        config: ServiceConfig,
+        telemetry: LocalApiTelemetrySnapshot? = null,
+    ): Notification {
         val openIntent = Intent(this, ModelManagerActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
         }
@@ -236,12 +311,27 @@ class LocalApiForegroundService : Service() {
                 R.string.local_api_notification_mode_loopback
             }
         )
-        val body = buildNotificationText(config.modelName, modeLabel)
+        val baseBody = buildNotificationText(config.modelName, modeLabel)
+        val telemetryLine = LocalApiTelemetry.formatNotificationSummary(
+            snapshot = telemetry,
+            templates = LocalApiTelemetry.NotificationFormatTemplates(
+                serving = { active, total -> getString(R.string.local_api_notif_serving, active, total) },
+                idleWithCount = { total -> getString(R.string.local_api_notif_idle_count, total) },
+                idleWithSpeed = { total, speed -> getString(R.string.local_api_notif_idle_speed, total, speed) },
+                idleWithError = { total, code -> getString(R.string.local_api_notif_idle_error, total, code) },
+            ),
+        )
+        val summaryText = telemetryLine.ifBlank { baseBody }
+        val bigText = if (telemetryLine.isNotBlank()) {
+            "$telemetryLine\n$baseBody · ${config.endpoint}"
+        } else {
+            "$baseBody\n${config.endpoint}"
+        }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(title)
-            .setContentText(body)
-            .setStyle(NotificationCompat.BigTextStyle().bigText("$body\n${config.endpoint}"))
+            .setContentText(summaryText)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(bigText))
             .setSmallIcon(android.R.drawable.stat_notify_sync)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -456,8 +546,15 @@ class LocalApiForegroundService : Service() {
         internal const val WIFI_LOCK_TAG = "MobiInfer:LocalApiWifiLock"
         internal const val MDNS_SERVICE_TYPE = "_openai._tcp."
         internal const val MDNS_SERVICE_NAME = "MobiInfer"
-        // Aligned with Android 15+ dataSync foreground service 6-hour cap.
-        internal const val WAKE_LOCK_TIMEOUT_MS = 6L * 60 * 60 * 1000L
+        // Safety cap for PARTIAL_WAKE_LOCK while serving under specialUse FGS
+        // (renewed on every ACTION_START / rebind and always released on stop).
+        internal const val WAKE_LOCK_TIMEOUT_MS = 24L * 60 * 60 * 1000L
+        internal const val TELEMETRY_POLL_INTERVAL_MS = 2500L
+        internal const val NOTIFICATION_UPDATE_MIN_INTERVAL_MS = 2000L
+
+        @Volatile
+        internal var isForegroundActive: Boolean = false
+            private set
 
         internal fun parseAction(action: String?): ServiceAction = when (action) {
             null, ACTION_START -> ServiceAction.START
@@ -543,6 +640,8 @@ class LocalApiForegroundService : Service() {
             ).apply {
                 description = context.getString(R.string.local_api_notification_channel_desc)
                 setShowBadge(false)
+                enableVibration(false)
+                setSound(null, null)
             }
             nm.createNotificationChannel(channel)
         }

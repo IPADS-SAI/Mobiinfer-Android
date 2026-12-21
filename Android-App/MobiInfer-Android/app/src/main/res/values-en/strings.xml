@@ -1,4 +1,5 @@
 <resources>
+    <string name="htp_probe_crashed_fallback">Previous NPU probe crashed; fell back to GPU/CPU</string>
     <string name="local_api_title">Local API Server (Experimental)</string>
     <string name="local_api_port_hint">Port (1024–65535, default 8080)</string>
     <string name="local_api_key_optional">API key (optional)</string>
@@ -24,9 +25,33 @@
     <string name="local_api_config_copied">Copied %1$s config</string>
     <string name="local_api_config_copy_failed">Failed to copy config</string>
     <string name="local_api_capsule_running">Local API · %1$s</string>
+    <string name="local_api_capsule_idle">API %1$s · Idle</string>
+    <string name="local_api_capsule_idle_count">API %1$s · Idle · %2$d reqs</string>
+    <string name="local_api_capsule_serving">API Serving (%1$d)</string>
+    <string name="local_api_capsule_serving_speed">API Serving (%1$d) · %2$s tok/s</string>
+    <string name="local_api_capsule_recent_error">API %1$s · Last %2$d</string>
     <string name="local_api_capsule_copy">Copy Config</string>
     <string name="local_api_capsule_stop">Stop</string>
     <string name="local_api_capsule_stopped_toast">Local API stopped (model kept loaded)</string>
+    <string name="local_api_monitor_title">Local API Monitor</string>
+    <string name="local_api_monitor_metric_status">Status / Uptime</string>
+    <string name="local_api_monitor_metric_requests">External Reqs / Errors</string>
+    <string name="local_api_monitor_metric_speed">Last Speed</string>
+    <string name="local_api_monitor_metric_resources">Expert Slots / Free RAM</string>
+    <string name="local_api_monitor_state_idle">Idle</string>
+    <string name="local_api_monitor_state_serving">Serving (%1$d)</string>
+    <string name="local_api_monitor_requests_summary">%1$d reqs · %2$d err</string>
+    <string name="local_api_monitor_speed_summary">P %1$s / D %2$s t/s</string>
+    <string name="local_api_monitor_slots_summary">%1$d/%2$d slots</string>
+    <string name="local_api_monitor_recent_title">Recent External Requests</string>
+    <string name="local_api_monitor_empty">Waiting for external requests…</string>
+    <string name="local_api_monitor_clear">Clear</string>
+    <string name="local_api_monitor_cleared_toast">Request history cleared</string>
+    <string name="local_api_monitor_stop_server">Stop Server</string>
+    <string name="local_api_notif_serving">Serving external request (%1$d) · %2$d done</string>
+    <string name="local_api_notif_idle_count">Idle · %1$d reqs</string>
+    <string name="local_api_notif_idle_speed">Idle · %1$d reqs · %2$s tok/s</string>
+    <string name="local_api_notif_idle_error">Idle · %1$d reqs · Last %2$d</string>
     <string name="local_api_copy_key_confirm_title">Include API Key?</string>
     <string name="local_api_copy_key_confirm_message">API key auth is enabled. Using the YOUR_API_KEY placeholder is recommended to avoid exposing your key in clipboard history.</string>
     <string name="local_api_copy_with_placeholder">Use Placeholder (Recommended)</string>
@@ -84,6 +109,11 @@
     <string name="load_model">Load Model</string>
     <string name="hint_input">Message</string>
     <string name="add_image">Add Image</string>
+    <string name="image_attachment_remove">Remove attached image</string>
+    <string name="image_attachment_loading">Loading image preview…</string>
+    <string name="image_attachment_loading_wait">Loading image, please wait…</string>
+    <string name="image_attachment_hint">Type a question to send, or leave empty for default description</string>
+    <string name="image_attachment_meta_with_dims">%1$s · %2$s</string>
     <string name="think_toggle">Deep Thinking</string>
     <string name="send">Send</string>
     <string name="stop_generating">Stop</string>
@@ -293,7 +323,7 @@
     <string name="dma_pacing_enabled_toast">Anti-jank mode enabled (active immediately)</string>
     <string name="dma_pacing_disabled_toast">Switched to maximum foreground speed</string>
     <string name="context_size_title">Context length</string>
-    <string name="context_size_description">Maximum tokens per request (prompt, history, images and reply all count). Defaults to 4096; hybrid GDN models support 16K–32K, Qwen3.5 unlocks up to 128K, and Qwen4 unlocks up to 1M experimental context (paged + Q8_0 KV above 8K, streaming KV offload above 128K).</string>
+    <string name="context_size_description">The context includes the prompt, history, images and reply. The default is 16K tokens. The maximum depends on the model, chipset, and device RAM. Longer contexts use more memory and may prevent the model from loading.</string>
     <string name="context_size_value">%1$d tokens</string>
     <string name="sampling_temp_title">Sampling temperature</string>
     <string name="sampling_temp_description">Controls reply randomness: 0.0 is deterministic greedy decoding, 0.6 is balanced (default), and higher values produce more creative output. Takes effect immediately on the next reply without reloading the model.</string>
@@ -328,9 +358,12 @@
     <string name="context_size_kv_q8_hint">On-demand paged + native Q8_0 KV active (&gt;8K) · ~4 MiB cold start</string>
     <string name="context_size_ultra_long_hint">Ultra-long context: on-demand paged + Q8_0 KV enforced (~4 MiB startup, up to ~%1$.2f GiB KV at full capacity); very long prompts take longer to prefill.</string>
     <string name="context_size_streaming_experimental_hint">Note: 256K–1M ultra-long context is experimental and may be unstable; streaming KV offload will be enabled automatically (16 GB+ RAM recommended).</string>
+    <string name="context_size_low_vmem_hint">This chipset uses a 32-bit NPU mapping window (contiguous F16 KV); context is safely capped at %1$s to prevent OOM.</string>
     <string name="prefill_progress_with_rate">Reading prompt… %1$d / %2$d (%3$d tok/s)</string>
     <string name="prefill_progress_no_rate">Reading prompt… %1$d / %2$d</string>
     <string name="context_limit_reached">Context limit reached; the reply was truncated. Increase the context length in Model Manager.</string>
+    <string name="context_limit_reached_with_usage">Context limit reached (%1$d / %2$d tokens); the reply was truncated. Increase the context length in Model Manager.</string>
+    <string name="context_limit_reached_with_limit">Context limit reached (%1$d tokens); the reply was truncated. Increase the context length in Model Manager.</string>
     <string name="output_limit_reached">Single-turn reply length limit reached. Send "continue" to keep generating.</string>
     <string name="model_pause">Pause</string>
     <string name="model_resume">Resume</string>
@@ -655,4 +688,16 @@
     <string name="orphaned_models_confirm_message">Permanently delete %1$d legacy/unrecognized directory/directories (~%2$s total):\n%3$s\n\nActive installed models will not be affected. Proceed?</string>
     <string name="orphaned_models_clean_done">Cleaned %1$d legacy directory/directories, freed %2$s</string>
     <string name="orphaned_models_clean_empty">No legacy unused model directories found</string>
+
+    <!-- Opt-in crash & diagnostic log upload prompt on restart -->
+    <string name="crash_upload_prompt_title">Previous crash detected</string>
+    <string name="crash_upload_prompt_message">MobiInfer exited unexpectedly on the previous run:\n%1$s\n\nMay we upload the sanitized crash and diagnostic log to %2$s to help diagnose and fix the issue?\n\nOnly device/OS/app info and crash traces are included — never your chat messages or personal files.</string>
+    <string name="crash_upload_action_upload">Upload log</string>
+    <string name="crash_upload_action_preview">Preview log</string>
+    <string name="crash_upload_action_dismiss">Dismiss</string>
+    <string name="crash_upload_preview_title">Sanitized Crash Log Preview</string>
+    <string name="crash_upload_preview_back">Back</string>
+    <string name="crash_upload_in_progress">Uploading crash log…</string>
+    <string name="crash_upload_success_toast">Crash log uploaded (#%1$s). Thank you!</string>
+    <string name="crash_upload_failed_toast">Upload failed: %1$s (you can retry on next launch)</string>
 </resources>

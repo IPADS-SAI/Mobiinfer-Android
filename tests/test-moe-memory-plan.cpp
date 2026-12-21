@@ -516,6 +516,16 @@ static void test_monotonicity_and_special_models() {
         CHECK(plan.bank == 16 && plan.ubatch == 2 && plan.cache_slots == 8 && plan.prefetch == 0,
               "low_vmem bank=%d ubatch=%d cache=%d pf=%d",
               plan.bank, plan.ubatch, plan.cache_slots, plan.prefetch);
+        p.context_size = 16384;
+        const auto longer16k = moe_plan_memory(p);
+        CHECK(longer16k.extra_ctx_bytes > 0 &&
+              longer16k.estimated_bytes == plan.estimated_bytes + longer16k.extra_ctx_bytes,
+              "low_vmem accounts for KV beyond 4K (16K)");
+        p.context_size = 32768;
+        const auto longer32k = moe_plan_memory(p);
+        CHECK(longer32k.extra_ctx_bytes > longer16k.extra_ctx_bytes &&
+              longer32k.estimated_bytes == plan.estimated_bytes + longer32k.extra_ctx_bytes,
+              "low_vmem KV scales monotonically from 16K to 32K");
     }
 
     bool threw_lo = false;
@@ -861,9 +871,16 @@ static void test_qwen4_1m_streaming_kv() {
     CHECK(moe_clamp_context_size(2097152, true,  false, false, 16LL * kGiB) == 1048576, "Qwen4 16GB caps at 1M");
     CHECK(moe_clamp_context_size(1048576, true,  false, false, 12LL * kGiB) == 262144,  "Qwen4 12GB caps at 256K");
     CHECK(moe_clamp_context_size(1048576, true,  false, false, 8LL  * kGiB) == 131072,  "Qwen4 8GB caps at 128K");
-    CHECK(moe_clamp_context_size(1048576, true,  false, true,  16LL * kGiB) == 4096,    "Qwen4 low_vmem caps at 4K");
+    CHECK(moe_clamp_context_size(0,       true,  false, false, 16LL * kGiB) == 16384,   "Qwen4 default context is 16K");
+    CHECK(moe_clamp_context_size(1048576, true,  false, true,  16LL * kGiB) == 32768,   "Qwen4 low_vmem caps at safe 32K ceiling (prevents 32-bit VMEM OOM)");
+    CHECK(moe_clamp_context_size(32768,   true,  false, true,  16LL * kGiB) == 32768,   "Qwen4 low_vmem preserves 32K request");
+    CHECK(moe_clamp_context_size(16384,   true,  false, true,  16LL * kGiB) == 16384,   "Qwen4 low_vmem preserves 16K request");
+    CHECK(moe_clamp_context_size(0,       true,  false, true,  16LL * kGiB) == 16384,   "Qwen4 low_vmem defaults to 16K");
     CHECK(moe_clamp_context_size(1048576, false, true,  false, 16LL * kGiB) == 131072,  "Qwen3.5 stays capped at 128K");
+    CHECK(moe_clamp_context_size(131072,  false, true,  true,  16LL * kGiB) == 32768,   "Qwen3.5 low_vmem caps at 32K");
     CHECK(moe_clamp_context_size(1048576, false, false, false, 16LL * kGiB) == 32768,   "Other hybrid models stay capped at 32K");
+    CHECK(moe_clamp_context_size(32768,   false, false, true,  16LL * kGiB) == 16384,   "Non-hybrid low_vmem 16GB caps at 16K");
+    CHECK(moe_clamp_context_size(32768,   false, false, true,  8LL  * kGiB) == 8192,    "Non-hybrid low_vmem 8GB caps at 8K");
 
     // 2. Paged KV policy above 128K uses 16K pages (<= 64 reallocs to 1M) + 1 init page,
     //    cannot be bypassed by runtime.json/env, and leaves <=128K untouched at 256/2.
@@ -1114,7 +1131,8 @@ static void test_minicpm5_15b_moe() {
               p_fallback_layers.attention_layers());
     }
 
-    // 2. Context clamping: MiniCPM5 unlocks 128K on non-low_vmem, never 256K/1M, and caps at 4K on low_vmem.
+    // 2. Context clamping: MiniCPM5 unlocks 128K on non-low_vmem, never 256K/1M,
+    //    and caps at 16K (>=12 GB) / 8K (<12 GB) on low_vmem.
     {
         CHECK(moe_clamp_context_size(131072, false, false, false, 16LL * kGiB, /*is_minicpm5=*/true) == 131072,
               "MiniCPM5 16GB unlocks 128K");
@@ -1122,8 +1140,16 @@ static void test_minicpm5_15b_moe() {
               "MiniCPM5 12GB unlocks 128K");
         CHECK(moe_clamp_context_size(262144, false, false, false, 16LL * kGiB, /*is_minicpm5=*/true) == 131072,
               "MiniCPM5 caps at 128K (no 256K/1M streaming)");
-        CHECK(moe_clamp_context_size(131072, false, false, true,  16LL * kGiB, /*is_minicpm5=*/true) == 4096,
-              "MiniCPM5 low_vmem caps at 4K");
+        CHECK(moe_clamp_context_size(131072, false, false, true,  16LL * kGiB, /*is_minicpm5=*/true) == 16384,
+              "MiniCPM5 low_vmem 16GB caps at 16K");
+        CHECK(moe_clamp_context_size(131072, false, false, true,  12LL * kGiB, /*is_minicpm5=*/true) == 16384,
+              "MiniCPM5 low_vmem 12GB caps at 16K");
+        CHECK(moe_clamp_context_size(131072, false, false, true,  8LL  * kGiB, /*is_minicpm5=*/true) == 8192,
+              "MiniCPM5 low_vmem 8GB caps at 8K");
+        CHECK(moe_clamp_context_size(0,      false, false, false, 16LL * kGiB, /*is_minicpm5=*/true) == 16384,
+              "Missing context defaults to 16K");
+        CHECK(moe_clamp_context_size(0,      false, false, true,  8LL  * kGiB, /*is_minicpm5=*/true) == 8192,
+              "Missing context on low_vmem 8GB all-attn clamps to 8K");
     }
 
     // 3. Q3_K Compact (216 MB/layer) on 16 GB (12,400 MB) and 12 GB (8,900 MB): full-resident W=160,
@@ -1250,7 +1276,79 @@ static void test_minicpm5_15b_moe() {
     }
 }
 
+static void test_heavy_dense_mixed_quant_accounting() {
+    // Tensor filter excludes demand-paged PLE, externalized *_exps.weight, and unused nextn layers.
+    CHECK(moe_should_count_resident_dense_tensor("token_embd.weight", true, 40),
+          "token_embd counted as resident dense");
+    CHECK(moe_should_count_resident_dense_tensor("output.weight", true, 40),
+          "output.weight counted as resident dense");
+    CHECK(moe_should_count_resident_dense_tensor("blk.0.attn_q.weight", true, 40),
+          "blk.0 dense attn counted");
+    CHECK(moe_should_count_resident_dense_tensor("blk.39.ffn_gate_shexp.weight", true, 40),
+          "blk.39 shared expert counted");
+    CHECK(!moe_should_count_resident_dense_tensor("per_layer_token_embd.weight", true, 40),
+          "PLE mmap table excluded from resident dense");
+    CHECK(!moe_should_count_resident_dense_tensor("blk.12.ffn_gate_exps.weight", true, 40),
+          "virtualized external expert tensor excluded when external experts attached");
+    CHECK(moe_should_count_resident_dense_tensor("blk.12.ffn_gate_exps.weight", false, 40),
+          "expert tensor counted when no external experts attached");
+    CHECK(!moe_should_count_resident_dense_tensor("blk.40.attn_q.weight", true, 40),
+          "unused nextn layer blk.40 excluded when effective_layers=40");
+    CHECK(moe_should_count_resident_dense_tensor("blk.40.attn_q.weight", true, -1),
+          "blk.40 counted when effective_layers unspecified");
+
+    // Heavy-dense mixed-precision Qwen4 (e.g. Q8_0/BF16 dense = 3.24 GiB inside a 14.4 GB PLE GGUF):
+    // exact resident_dense_bytes prevents the >= 4 GB heuristic from under-estimating dense RAM
+    // by > 2 GiB and over-planning W=192 on 16 GB devices.
+    auto p_legacy = make_qwen4_q3k(12600, 16, /*elastic=*/true);
+    p_legacy.context_size = 16384;
+    p_legacy.kv_q8_0 = true;
+    p_legacy.kv_paged = true;
+    p_legacy.draft_swa = true;
+    p_legacy.shared_pf_dec_pool = true;
+    p_legacy.dense_bytes = 15499644480LL; // 14.44 GB GGUF on disk
+    p_legacy.total_expert_bytes = 12650000000LL;
+    p_legacy.layer0_bytes = 316250000LL;
+
+    auto p_probed = p_legacy;
+    p_probed.resident_dense_bytes = 3481600000LL; // 3,320.3 MiB actual Q8_0/BF16 resident dense
+
+    const auto plan_legacy = moe_plan_memory(p_legacy);
+    const auto plan_probed = moe_plan_memory(p_probed);
+    CHECK(plan_probed.fixed_bytes >= plan_legacy.fixed_bytes + 1800000000LL,
+          "probed heavy dense adds >= 1.8 GB to fixed_bytes (probed=%.2f GiB vs legacy=%.2f GiB)",
+          plan_probed.fixed_bytes / (double) (1024LL * 1024LL * 1024LL),
+          plan_legacy.fixed_bytes / (double) (1024LL * 1024LL * 1024LL));
+    CHECK(plan_probed.total_slots < plan_legacy.total_slots,
+          "probed heavy dense shrinks planned window W=%d < legacy W=%d",
+          plan_probed.total_slots, plan_legacy.total_slots);
+    CHECK(plan_probed.chunk.k == 4 && plan_probed.estimated_bytes <= 12600LL * kDecMB,
+          "probed heavy dense keeps valid K=%d W=%d est=%.2f GB <= 12.60 GB",
+          plan_probed.chunk.k, plan_probed.total_slots, plan_probed.estimated_bytes / 1e9);
+}
+
+static void test_nonpaged_elastic_startup() {
+    // Issue #350: 12 GB tier, 5.9 GiB available, 8.6 GB virtual ceiling.
+    const int startup = moe_nonpaged_startup_budget_mb(8600, 6042);
+    CHECK(startup == 3800, "5.9 GiB should select the low-RAM floor, got %d", startup);
+    CHECK(moe_nonpaged_startup_budget_mb(3800, 6042) == 3800, "never increase a smaller budget");
+    CHECK(moe_nonpaged_startup_budget_mb(8600, 0) == 3800, "respect low-RAM planner floor");
+    CHECK(moe_nonpaged_startup_budget_mb(8600, -1) == 3800, "unreadable MemAvailable");
+    CHECK(moe_nonpaged_startup_budget_mb(8600, 6656) == 4294, "convert MiB to decimal MB");
+    CHECK(moe_nonpaged_startup_budget_mb(8600, 11000) == 8600, "ample headroom");
+    CHECK(moe_nonpaged_startup_budget_mb(12600, 11585) == 9463, "16 GB dual-HTP startup");
+    for (auto p : {make_qwen4_q2k(startup, 12, false), make_qwen4_q3k(startup, 12, false)}) {
+        p.phase_reuse = false;  // standard dynamic window
+        p.low_ram_slimming = true;
+        p.kv_paged = true;
+        const auto plan = moe_plan_memory(p);
+        CHECK(plan.estimated_bytes <= startup * kDecMB, "fallback window fits physical budget");
+        CHECK(plan.chunk.k == 0 && !plan.shared_pf_dec_pool, "no paged-only allocations");
+    }
+}
+
 int main() {
+    test_nonpaged_elastic_startup();
     test_16g_verified_profiles();
     test_12g_and_low_budgets();
     test_vision_stepdown_and_context_scaling();
@@ -1262,6 +1360,7 @@ int main() {
     test_qwen4_1m_streaming_kv();
     test_physical_layout_grouping();
     test_minicpm5_15b_moe();
+    test_heavy_dense_mixed_quant_accounting();
     std::printf("test-moe-memory-plan: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

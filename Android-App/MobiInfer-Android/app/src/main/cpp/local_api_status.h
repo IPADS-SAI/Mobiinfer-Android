@@ -26,6 +26,11 @@ struct LocalApiStatusSnapshot {
     int32_t     moe_slots_max         = 0;
     int32_t     moe_window_width      = 0;
     int32_t     pressure_tier         = 0;
+    uint64_t    total_external_requests = 0;
+    uint64_t    total_external_errors   = 0;
+    int         last_status_code        = 0;
+    double      last_decode_tps         = 0.0;
+    int64_t     uptime_sec              = 0;
 };
 
 struct HttpRequestAuthVerdict {
@@ -249,6 +254,11 @@ inline std::string build_local_api_status_json(const LocalApiStatusSnapshot & sn
             {"width", snap.moe_window_width},
             {"pressure_tier", snap.pressure_tier},
         }},
+        {"total_external_requests", snap.total_external_requests},
+        {"total_external_errors", snap.total_external_errors},
+        {"last_status_code", snap.last_status_code},
+        {"last_decode_tps", snap.last_decode_tps},
+        {"uptime_sec", snap.uptime_sec},
     };
     return payload.dump();
 }

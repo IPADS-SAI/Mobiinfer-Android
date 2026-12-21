@@ -1,11 +1,13 @@
 package com.mobiinfer.demo
 
+import android.Manifest
 import android.app.ActivityManager
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
@@ -19,6 +21,7 @@ import android.widget.EditText
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.Toolbar
@@ -113,6 +116,14 @@ class ModelManagerActivity : AppCompatActivity() {
         pendingDownloadModelId = null
         if (proceed) modelId?.let { startDownloadForModel(it) }
     }
+
+    private var localApiNotificationPrompted = false
+    private val localApiNotificationPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (granted && ::engine.isInitialized) {
+                engine.refreshLocalApiForegroundService(force = true)
+            }
+        }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -632,6 +643,9 @@ class ModelManagerActivity : AppCompatActivity() {
                 port = engine.startLocalApi(requestedPort, key, lanEnabled = lanEnabled)
                 bindHost = engine.localApiBindHostFlow.value
                 lanEndpoints = discoverLanEndpointsIfNeeded(port, bindHost)
+                if (port > 0 && !isDestroyed && !isFinishing) {
+                    maybeRequestLocalApiNotificationPermission()
+                }
                 message = when {
                     port > 0 -> null
                     port == LlamaEngine.LOCAL_API_ERR_INVALID_PORT -> getString(R.string.local_api_invalid_port)
@@ -654,6 +668,26 @@ class ModelManagerActivity : AppCompatActivity() {
                     }
                 }
             }
+        }
+    }
+
+    private fun maybeRequestLocalApiNotificationPermission() {
+        val granted = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
+                PackageManager.PERMISSION_GRANTED
+        if (!LocalApiForegroundPolicy.shouldRequestNotificationPermission(
+                sdkInt = Build.VERSION.SDK_INT,
+                alreadyGranted = granted,
+                alreadyPromptedThisSession = localApiNotificationPrompted,
+            )
+        ) {
+            return
+        }
+        localApiNotificationPrompted = true
+        try {
+            localApiNotificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } catch (e: Exception) {
+            Log.w(TAG, "Unable to request POST_NOTIFICATIONS for Local API: ${e.message}")
         }
     }
 
@@ -837,7 +871,23 @@ class ModelManagerActivity : AppCompatActivity() {
                 val (report, uri) = withContext(Dispatchers.IO) {
                     val snapshot = collectDiagnosticSnapshot(timestamp, apiRunning)
                     val logs = RuntimeLogBuffer.collectSnapshot(includeLogcat = true, header = "")
-                    val built = DiagnosticReportBuilder.buildReport(snapshot, logs)
+                    val probe = HtpProbeLog(noBackupFilesDir).report()
+                    val exit = if (Build.VERSION.SDK_INT >= 30) {
+                        try {
+                            getSystemService(ActivityManager::class.java)
+                                ?.getHistoricalProcessExitReasons(packageName, 0, 10)
+                                ?.firstOrNull { it.processName == applicationInfo.processName }
+                                ?.let { "Last exit: reason=${it.reason} status=${it.status} timestampMs=${it.timestamp}\n" }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            null
+                        }
+                    } else {
+                        null
+                    }
+                    val device = "Firmware=${Build.DISPLAY} kernel=${System.getProperty("os.version")}\n"
+                    val built = DiagnosticReportBuilder.buildReport(snapshot, device + exit.orEmpty() + probe + logs)
                     val stagedUri = try {
                         val exportDir = File(cacheDir, "chat_exports").apply { mkdirs() }
                         exportDir.listFiles()?.forEach { old ->
@@ -1357,6 +1407,14 @@ class ModelManagerActivity : AppCompatActivity() {
     )
 
     private fun updateContextHintView(kvHintView: TextView, tokens: Int) {
+        if (LlamaEngine.isLowVmemDevice()) {
+            val maxSize = LlamaEngine.getMaxContextSize(this)
+            val maxLabel = if (maxSize >= 1024 && maxSize % 1024 == 0) "${maxSize / 1024}K" else "$maxSize"
+            kvHintView.text = getString(R.string.context_size_low_vmem_hint, maxLabel)
+            kvHintView.setTextColor(getColor(R.color.welcome_chipset_standard))
+            kvHintView.visibility = View.VISIBLE
+            return
+        }
         when {
             PrefillProgress.usesStreamingKvOffload(tokens) -> {
                 kvHintView.setText(R.string.context_size_streaming_experimental_hint)
@@ -2634,6 +2692,7 @@ class ModelManagerActivity : AppCompatActivity() {
         // foregrounded in full-screen, or co-resident when in split/multi-window.
         val multiWindow = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInMultiWindowMode
         engine.updateElasticCoResidency(multiWindow)
+        engine.refreshLocalApiForegroundService(force = false)
         // Selection may have changed on the home page.
         modelAdapter.updateSelection(selectedModelForMode()?.id ?: "")
         updateMemoryBudgetVisibility()

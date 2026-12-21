@@ -427,17 +427,18 @@ class ServerFirstChatBridgeTest {
         assertEquals(160, ServerFirstChatBridge.resolveChatMaxTokens(4_096, explicitPredictLength = 160))
         assertEquals(512, ServerFirstChatBridge.resolveChatMaxTokens(131_072, explicitPredictLength = 512))
 
-        // Auto scaling for interactive chat (explicitPredictLength = null or <= 0).
+        // Interactive chat turns can fill the full active context window (no half-context cap).
+        assertEquals(256, ServerFirstChatBridge.resolveChatMaxTokens(128))
         assertEquals(256, ServerFirstChatBridge.resolveChatMaxTokens(256))
-        assertEquals(512, ServerFirstChatBridge.resolveChatMaxTokens(1_024))
-        assertEquals(1_024, ServerFirstChatBridge.resolveChatMaxTokens(2_048))
-        assertEquals(2_048, ServerFirstChatBridge.resolveChatMaxTokens(4_096))
-        assertEquals(4_096, ServerFirstChatBridge.resolveChatMaxTokens(8_192))
-        assertEquals(8_192, ServerFirstChatBridge.resolveChatMaxTokens(16_384))
-        assertEquals(16_384, ServerFirstChatBridge.resolveChatMaxTokens(32_768))
-        assertEquals(16_384, ServerFirstChatBridge.resolveChatMaxTokens(131_072))
-        assertEquals(16_384, ServerFirstChatBridge.resolveChatMaxTokens(1_048_576))
-        assertEquals(16_384, ServerFirstChatBridge.resolveChatMaxTokens(1_048_576, explicitPredictLength = -1))
+        assertEquals(1_024, ServerFirstChatBridge.resolveChatMaxTokens(1_024))
+        assertEquals(2_048, ServerFirstChatBridge.resolveChatMaxTokens(2_048))
+        assertEquals(4_096, ServerFirstChatBridge.resolveChatMaxTokens(4_096))
+        assertEquals(8_192, ServerFirstChatBridge.resolveChatMaxTokens(8_192))
+        assertEquals(16_384, ServerFirstChatBridge.resolveChatMaxTokens(16_384))
+        assertEquals(32_768, ServerFirstChatBridge.resolveChatMaxTokens(32_768))
+        assertEquals(131_072, ServerFirstChatBridge.resolveChatMaxTokens(131_072))
+        assertEquals(1_048_576, ServerFirstChatBridge.resolveChatMaxTokens(1_048_576))
+        assertEquals(1_048_576, ServerFirstChatBridge.resolveChatMaxTokens(1_048_576, explicitPredictLength = -1))
         assertEquals(LlamaEngine.DEFAULT_PREDICT_LENGTH, ServerFirstChatBridge.resolveChatMaxTokens(0))
     }
 
@@ -497,6 +498,8 @@ class ServerFirstChatBridgeTest {
         assertEquals(TruncationReason.CONTEXT_LIMIT, trueCtxMetrics.truncationReason)
         assertTrue(trueCtxMetrics.truncated)
         assertTrue(trueCtxMetrics.contextTruncated)
+        assertEquals(4070, trueCtxMetrics.totalContextTokens)
+        assertEquals(4096, trueCtxMetrics.contextLimit)
 
         // 5. finish_reason="length" stopping well below requestedMaxTokens -> conservative CONTEXT_LIMIT fallback.
         val earlyCtxStop = LocalServerChatClient.StreamEvent.Completed(
@@ -520,6 +523,45 @@ class ServerFirstChatBridgeTest {
         assertFalse(ServerFirstChatBridge.needsContextSizeReload(true, 1_048_576, 1_048_576))
         assertTrue(ServerFirstChatBridge.needsContextSizeReload(true, 4096, 1_048_576))
         assertTrue(ServerFirstChatBridge.needsContextSizeReload(true, 131_072, 16_384))
+
+        // Native clamped 128K -> 32K on low_vmem (or runtime.json override): must NOT infinite-reload
+        // while desired stays at 128K or is explicitly lowered to 32K, and MUST reload if changed to 16K.
+        assertFalse(
+            ServerFirstChatBridge.needsContextSizeReload(
+                isModelReady = true,
+                loadedContextSize = 32_768,
+                desiredContextSize = 131_072,
+                loadedRequestedContextSize = 131_072,
+            )
+        )
+        assertFalse(
+            ServerFirstChatBridge.needsContextSizeReload(
+                isModelReady = true,
+                loadedContextSize = 32_768,
+                desiredContextSize = 32_768,
+                loadedRequestedContextSize = 131_072,
+            )
+        )
+        assertTrue(
+            ServerFirstChatBridge.needsContextSizeReload(
+                isModelReady = true,
+                loadedContextSize = 32_768,
+                desiredContextSize = 16_384,
+                loadedRequestedContextSize = 131_072,
+            )
+        )
+        assertFalse(
+            ServerFirstChatBridge.needsRuntimeConfigReload(
+                isModelReady = true,
+                loadedContextSize = 32_768,
+                desiredContextSize = 131_072,
+                loadedElasticResize = true,
+                desiredElasticResize = true,
+                loadedMemoryBudgetMb = 10_200,
+                desiredMemoryBudgetMb = 10_200,
+                loadedRequestedContextSize = 131_072,
+            )
+        )
     }
 
     @Test

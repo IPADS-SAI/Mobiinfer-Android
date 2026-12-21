@@ -1,5 +1,6 @@
 #include "moe_runtime.h"
 #include "local_api_status.h"
+#include "local_api_telemetry.h"
 #include "moe_kvsnap.h"
 #include "moe_pressure_bridge.h"
 #include "android_env_guard.h"
@@ -15,6 +16,7 @@
 #include "q4-diag.h"
 #include "chat.h"
 #include "log.h"
+#include "gguf.h"
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <atomic>
@@ -41,6 +43,54 @@
 #include <pthread.h>
 #include <sched.h>
 #endif
+
+static int64_t probe_gguf_resident_dense_bytes(const std::string & model_path, bool has_external_experts) {
+    if (model_path.empty()) {
+        return 0;
+    }
+    struct gguf_init_params gparams = {
+        /*.no_alloc =*/ true,
+        /*.ctx      =*/ nullptr,
+    };
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> gctx(
+        gguf_init_from_file(model_path.c_str(), gparams), &gguf_free);
+    if (!gctx) {
+        return 0;
+    }
+    int effective_layers = -1;
+    const int64_t arch_key = gguf_find_key(gctx.get(), "general.architecture");
+    if (arch_key >= 0 && gguf_get_kv_type(gctx.get(), arch_key) == GGUF_TYPE_STRING) {
+        const char * arch = gguf_get_val_str(gctx.get(), arch_key);
+        if (arch && arch[0] != '\0') {
+            const std::string blk_key_name = std::string(arch) + ".block_count";
+            const std::string nextn_key_name = std::string(arch) + ".nextn_predict_layers";
+            const int64_t blk_key = gguf_find_key(gctx.get(), blk_key_name.c_str());
+            const int64_t nextn_key = gguf_find_key(gctx.get(), nextn_key_name.c_str());
+            if (blk_key >= 0 && gguf_get_kv_type(gctx.get(), blk_key) == GGUF_TYPE_UINT32 &&
+                nextn_key >= 0 && gguf_get_kv_type(gctx.get(), nextn_key) == GGUF_TYPE_UINT32) {
+                const uint32_t blk_cnt = gguf_get_val_u32(gctx.get(), blk_key);
+                const uint32_t nextn_cnt = gguf_get_val_u32(gctx.get(), nextn_key);
+                if (nextn_cnt > 0 && blk_cnt > nextn_cnt && blk_cnt <= 4096u) {
+                    effective_layers = (int) (blk_cnt - nextn_cnt);
+                }
+            }
+        }
+    }
+    int64_t total = 0;
+    const int64_t n_tensors = gguf_get_n_tensors(gctx.get());
+    for (int64_t i = 0; i < n_tensors; ++i) {
+        const char * name = gguf_get_tensor_name(gctx.get(), i);
+        if (!moe_should_count_resident_dense_tensor(name, has_external_experts, effective_layers)) {
+            continue;
+        }
+        const size_t sz = gguf_get_tensor_size(gctx.get(), i);
+        if (sz > (size_t) (std::numeric_limits<int64_t>::max() - total)) {
+            return 0;
+        }
+        total += (int64_t) sz;
+    }
+    return total;
+}
 
 static void log_debug_env_override(const char * prop,
                                    const char * env,
@@ -217,7 +267,9 @@ struct MoeRuntime::Impl {
     std::atomic<int> api_port{0};
     std::string api_bind_host;
     std::string api_key_active;
+    std::string api_model_id;
     std::string api_internal_token = mobiinfer::generate_internal_token();
+    mobiinfer::LocalApiTelemetry api_telemetry;
     std::unique_ptr<server_response_reader> reader;
     std::thread worker;
     std::thread boot_pacer;
@@ -292,14 +344,14 @@ struct MoeRuntime::Impl {
         }
         return rp_res->ok;
     }
-    bool vision_htp = true;
+    std::atomic<bool> vision_htp{true};
     bool dspark = true;
     bool cache_prompt = false;
     int64_t request_start = 0;
     int64_t first_token = 0;
     std::string directory;
     std::string vision_path;
-    bool vision_loaded = false;
+    std::atomic<bool> vision_loaded{false};
     bool elastic_active = false;
     bool kv_paged_active = false;
     bool kv_streaming_upfront = false;
@@ -939,14 +991,13 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     impl->image_max_tokens = image_max_tokens;
     const auto dir = model.substr(0, model.find_last_of('/'));
     impl->directory = dir;
-    impl->memory_budget_mb = memory_budget_mb;
 
     // Hexagon v73 and older (8 Gen 2 / 8 Gen 1) map the DSP session through a
     // 32-bit window; the normal layout does not fit. Pick the low-VMEM defaults
     // first, then let runtime.json override them explicitly.
     const bool low_vmem = mobiinfer::low_vmem_required();
     if (low_vmem) {
-        impl->vision_htp = false;
+        impl->vision_htp.store(false, std::memory_order_release);
         impl->dspark = false;
     }
 
@@ -1051,7 +1102,9 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     }
     if (has_runtime_config) {
         impl->runtime_sampling_override = mobiinfer::parse_runtime_sampling_override(config);
-        impl->vision_htp = config.value("vision_htp", impl->vision_htp);
+        impl->vision_htp.store(
+            config.value("vision_htp", impl->vision_htp.load(std::memory_order_acquire)),
+            std::memory_order_release);
         impl->dspark = config.value("dspark", impl->dspark);
         impl->label = config.value("label", std::string());
         impl->benchmark_max_tokens = config.value("max_tokens", 0);
@@ -1386,7 +1439,6 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
 
     // Build physical memory probe from actual on-disk bundle files.
     MoeMemoryProbe probe{};
-    probe.budget_mb = memory_budget_mb;
     probe.phys_ram_bytes = phys_bytes;
     probe.is_qwen4 = qwen4;
     probe.eager_mmproj = impl->benchmark_eager_mmproj;
@@ -1407,6 +1459,10 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
                 probe.dense_bytes = (int64_t) m_sz;
                 impl->model_file_size = static_cast<uint64_t>(m_sz);
             }
+        }
+        const int64_t probed_dense = probe_gguf_resident_dense_bytes(model, !experts.empty());
+        if (probed_dense > 0) {
+            probe.resident_dense_bytes = probed_dense;
         }
         if (impl->dspark && !resolved_draft_path.empty()) {
             struct stat dst{};
@@ -1439,7 +1495,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     const std::string expert_arch = probe_experts_bundle(experts, probe, min_quant_group_layers);
     const bool is_minicpm5 = (model_filename == "minicpm5-les-hexagon.gguf") ||
                              (expert_arch == "minicpm5_moe");
-    const int requested_ctx = cfg_ctx_size > 0 ? cfg_ctx_size : (context_size > 0 ? context_size : 4096);
+    const int requested_ctx = cfg_ctx_size > 0 ? cfg_ctx_size : (context_size > 0 ? context_size : kDefaultContextSize);
     probe.context_size = moe_clamp_context_size(
             requested_ctx, qwen4, qwen35, low_vmem, phys_bytes, is_minicpm5);
     if (probe.context_size != requested_ctx) {
@@ -1501,10 +1557,17 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     // type; dual-HTP layer splitting (e.g. SM8750 HTP0+HTP1) splits layers across two
     // buffer types, so force LLAMA_MOE_CHUNK_PAGING=0 (blocking llama-moe-slot's
     // unset-env default_global auto-enable too) and fall back to standard dynamic window.
-    if (!mobiinfer::supports_chunk_paging(arch_supports_elastic, n_htp)) {
+    // Even single-HTP v79 cannot premap a base chunk: extended_prepare
+    // rejects buffers before the first DSP call when DMA64 is disabled.
+    const auto reg = ggml_backend_dev_backend_reg(htp0);
+    using has_dma64_fn = bool (*)(ggml_backend_reg_t);
+    const auto has_dma64 = reg ? reinterpret_cast<has_dma64_fn>(
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_hexagon_has_dma64")) : nullptr;
+    const bool dma64 = has_dma64 && has_dma64(reg);
+    if (!dma64 || !mobiinfer::supports_chunk_paging(arch_supports_elastic, n_htp)) {
         if (chunk_paging_on) {
-            LOGw("MoE runtime: disabling chunk_paging on dual-HTP (n_htp=%d); falling back to standard dynamic window",
-                 n_htp);
+            LOGw("MoE runtime: disabling chunk_paging (n_htp=%d dma64=%d), using standard dynamic window",
+                 n_htp, (int) dma64);
             chunk_paging_on = false;
         }
         env.set("LLAMA_MOE_CHUNK_PAGING", "0");
@@ -1512,6 +1575,17 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         env.unset("LLAMA_MOE_CHUNK_SLOTS");
         env.unset("LLAMA_MOE_CHUNK_BUDGET_CHUNKS");
     }
+    // Resolve the physical budget before choosing KV, draft, batch and slot
+    // geometry. A paged session can instead grow into its virtual ceiling.
+    if (dynamic_window && !chunk_paging_on) {
+        const int64_t available_mib = mobiinfer::read_proc_mem_available_mb();
+        const int startup_mb = moe_nonpaged_startup_budget_mb(memory_budget_mb, available_mib);
+        LOGi("MoE runtime: nonpaged elastic startup requested=%dMB available=%lldMiB budget=%dMB",
+             memory_budget_mb, (long long) available_mib, startup_mb);
+        memory_budget_mb = startup_mb;
+    }
+    impl->memory_budget_mb = memory_budget_mb;
+    probe.budget_mb = memory_budget_mb;
     // Budget against the effective engine layout: llama_model::moe_phase_reuse()
     // disables phase reuse whenever dynamic_window is active or arch is unsupported.
     const bool explicit_shared_pf = has_cfg_shared_pf_dec_pool || explicit_shared_pf_prop || inherited_shared_pf_env;
@@ -1734,7 +1808,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     if (!impl->ready && impl->refresh) {
         impl->refresh = 0;
     }
-    LOGi("MoE memory plan: budget=%dMB ctx=%d kv=%s/%s kv_paged=%d(%u/%u) kv_stream=%d extra_ctx=%.1fMiB layers=%d n_expert=%d slot=%.1fMiB fixed=%.2fGiB "
+    LOGi("MoE memory plan: budget=%dMB ctx=%d kv=%s/%s kv_paged=%d(%u/%u) kv_stream=%d extra_ctx=%.1fMiB layers=%d n_expert=%d slot=%.1fMiB dense=%.2fGiB fixed=%.2fGiB "
          "pool=%.2fGiB est=%.2fGiB dec_est=%.2fGiB shared_pf=%d -> W=%d (cache=%d + prefetch=%d) ubatch=%d batch=%d banks=%d",
          plan.budget_mb, probe.context_size, ggml_type_name(resolved_kv_k), ggml_type_name(resolved_kv_v),
          kv_paged_policy.enabled ? 1 : 0, kv_paged_policy.page_size, kv_paged_policy.init_pages,
@@ -1742,6 +1816,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
          plan.extra_ctx_bytes / (1024.0 * 1024.0),
          plan.n_active_layers, plan.n_expert,
          plan.slot_bytes / (1024.0 * 1024.0),
+         (probe.resident_dense_bytes > 0 ? probe.resident_dense_bytes : probe.dense_bytes) / (1024.0 * 1024.0 * 1024.0),
          plan.fixed_bytes / (1024.0 * 1024.0 * 1024.0),
          plan.pool_bytes / (1024.0 * 1024.0 * 1024.0),
          plan.estimated_bytes / (1024.0 * 1024.0 * 1024.0),
@@ -1798,8 +1873,9 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     apply_non_prime_cpumask(p.cpuparams);
     apply_non_prime_cpumask(p.cpuparams_batch);
 #endif
-    p.mmproj_use_gpu = impl->vision_htp;
-    if (impl->vision_htp) {
+    const bool use_vision_htp = impl->vision_htp.load(std::memory_order_acquire);
+    p.mmproj_use_gpu = use_vision_htp;
+    if (use_vision_htp) {
         // Pin vision explicitly to HTP0 so a co-registered Vulkan GPU never steals
         // vision offloading away from Hexagon on Snapdragon devices.
         env.set("MTMD_BACKEND_DEVICE", "HTP0");
@@ -2449,7 +2525,7 @@ bool MoeRuntime::start() {
     };
 
     const bool initial_dspark = impl->dspark;
-    const bool initial_vision_htp = impl->vision_htp;
+    const bool initial_vision_htp = impl->vision_htp.load(std::memory_order_acquire);
     const bool has_mmproj = !impl->params.mmproj.path.empty();
     int attempts = 0;
     bool retry_budget_exceeded = false;
@@ -2469,7 +2545,7 @@ bool MoeRuntime::start() {
                     impl->session_kv_snapshot_min_tokens);
             }
         }
-        const auto mmproj_retry_until = impl->vision_htp
+        const auto mmproj_retry_until = impl->vision_htp.load(std::memory_order_acquire)
             ? start_tp + std::chrono::milliseconds(kStartRetryBudgetMs)
             : steady_clock::time_point{};
         impl->params.enable_reasoning =
@@ -2477,7 +2553,7 @@ bool MoeRuntime::start() {
         impl->apply_server_baseline_sampling(impl->params.sampling);
         const bool ok = impl->server->load_model(impl->params, mmproj_retry_until);
         if (ok && has_mmproj) {
-            impl->vision_htp = impl->params.mmproj_use_gpu;
+            impl->vision_htp.store(impl->params.mmproj_use_gpu, std::memory_order_release);
         }
         return { ok, elapsed_ms_since(attempt_tp) };
     };
@@ -2497,7 +2573,7 @@ bool MoeRuntime::start() {
 
     LOGi("MoE runtime: mmproj: %s", has_mmproj ? "loading" : "deferred until image input");
     LOGi("MoE runtime: vision=%s dspark=%d bank=%d batch=%d ubatch=%d n_max=%d budget=%dMB cache=%d image_tokens=%d..%d temp=0 seed=42",
-         impl->vision_htp ? "HTP" : "CPU", impl->dspark, impl->params.moe_slot_bank,
+         impl->vision_htp.load(std::memory_order_acquire) ? "HTP" : "CPU", impl->dspark, impl->params.moe_slot_bank,
          impl->params.n_batch, impl->params.n_ubatch, impl->params.speculative.draft.n_max,
          impl->memory_budget_mb, impl->cache_slots, impl->params.image_min_tokens,
          impl->params.image_max_tokens);
@@ -2518,7 +2594,7 @@ bool MoeRuntime::start() {
         impl->reset_server_safely();
         const int64_t total_ms = elapsed_ms_since(start_tp);
         const char * init_vis  = !has_mmproj ? "none" : (initial_vision_htp ? "HTP" : "CPU");
-        const char * final_vis = !has_mmproj ? "none" : (impl->vision_htp ? "HTP" : "CPU");
+        const char * final_vis = !has_mmproj ? "none" : (impl->vision_htp.load(std::memory_order_acquire) ? "HTP" : "CPU");
         std::ostringstream oss;
         oss << "server_context::load_model failed (model="
             << std::filesystem::path(impl->params.model.path).filename().string()
@@ -2543,7 +2619,61 @@ bool MoeRuntime::start() {
         impl->env_guard.restore();
         return false;
     }
-    impl->vision_loaded = !impl->params.mmproj.path.empty();
+    impl->vision_loaded.store(!impl->params.mmproj.path.empty(), std::memory_order_release);
+    if (!impl->vision_loaded.load(std::memory_order_acquire) && !impl->vision_path.empty()) {
+        std::error_code ec;
+        const bool readable_file =
+            std::filesystem::is_regular_file(impl->vision_path, ec) && !ec &&
+            std::filesystem::file_size(impl->vision_path, ec) > 0 && !ec &&
+            std::ifstream(impl->vision_path, std::ios::binary).good();
+        if (readable_file) {
+            server_deferred_mmproj_config deferred{};
+            deferred.path             = impl->vision_path;
+            deferred.use_gpu          = impl->vision_htp.load(std::memory_order_acquire);
+            deferred.allow_image      = true;
+            deferred.allow_audio      = false;
+            deferred.image_min_tokens = impl->params.image_min_tokens;
+            deferred.image_max_tokens = impl->params.image_max_tokens;
+            deferred.retry_timeout_ms = kStartRetryBudgetMs;
+            deferred.before_load = [impl_ptr = impl.get()](llama_context * ctx, bool is_cpu_fallback) {
+                if (!ctx || (!impl_ptr->elastic_active && !impl_ptr->kv_paged_active && !impl_ptr->chunk_paging_active)) {
+                    return;
+                }
+                int64_t mm_bytes = impl_ptr->memory_probe.mmproj_bytes;
+                if (mm_bytes <= 0 && !impl_ptr->vision_path.empty()) {
+                    std::error_code sz_ec;
+                    const auto sz = std::filesystem::file_size(impl_ptr->vision_path, sz_ec);
+                    if (!sz_ec && sz > 0) {
+                        mm_bytes = (int64_t) sz;
+                    }
+                }
+                const int32_t mm_mb = static_cast<int32_t>(std::clamp<int64_t>(
+                    (mm_bytes + (1024 * 1024 - 1)) / (1024 * 1024), 256, 2048));
+                const int32_t low_mb  = is_cpu_fallback
+                    ? std::max<int32_t>(2048, mm_mb * 2 + 1024)
+                    : std::max<int32_t>(1024, mm_mb + 768);
+                const int32_t high_mb = low_mb + 512;
+                const int32_t need_mb = mm_mb + (is_cpu_fallback ? 512 : 256);
+                const int64_t delta = llama_moe_pressure_step(ctx, low_mb, high_mb, need_mb, /*cooldown_ms=*/0);
+                if (delta > 0) {
+                    LOGi("MoE runtime: lazy mmproj pre-load reclaimed %.1f MiB (cpu_fallback=%d)",
+                         delta / (1024.0 * 1024.0), is_cpu_fallback ? 1 : 0);
+                }
+            };
+            deferred.on_loaded = [impl_ptr = impl.get()](bool actual_use_gpu) {
+                impl_ptr->vision_htp.store(actual_use_gpu, std::memory_order_release);
+                impl_ptr->vision_loaded.store(true, std::memory_order_release);
+                impl_ptr->slot_external_seq.fetch_add(1, std::memory_order_acq_rel);
+                LOGi("MoE runtime: lazy mmproj ready on demand (vision=%s)",
+                     actual_use_gpu ? "HTP" : "CPU");
+            };
+            impl->server->set_deferred_mmproj(std::move(deferred));
+            LOGi("MoE runtime: registered deferred mmproj for Local API (%s)", impl->vision_path.c_str());
+        } else {
+            LOGw("MoE runtime: deferred mmproj path unreadable, keeping text-only capabilities: %s",
+                 impl->vision_path.c_str());
+        }
+    }
     llama_context * loaded_ctx = impl->server->get_llama_context();
     auto & pressure = mobiinfer::pressure_controller();
     pressure.apply_kv_offload_dir(loaded_ctx);
@@ -2709,12 +2839,13 @@ int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const st
         http_params.timeout_read = 30;
         http_params.timeout_write = 60;
     }
-    if (!api_key.empty()) {
-        http_params.api_keys.push_back(api_key);
-        if (!internal_token.empty()) {
-            http_params.api_keys.push_back(internal_token);
-        }
-    }
+    // Do NOT populate http_params.api_keys here: server_http_context's
+    // pre-route middleware rejects invalid keys with 401 before route handlers
+    // execute, bypassing our constant-time, remote_addr-verified
+    // classify_http_request_auth() checks and hiding external 401 failures from
+    // api_telemetry. Every non-/health route registered below (/v1/models,
+    // /v1/status, /v1/chat/completions) enforces auth via wrap_handler /
+    // wrap_chat_handler and records external 401 rejections accurately.
 
     const auto meta = impl->server->get_meta();
     const bool template_supports_thinking =
@@ -2756,17 +2887,42 @@ int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const st
 
     auto wrap_handler = [this, api_key, internal_token, loopback_only, make_unauthorized_res](
                             const server_http_context::handler_t & handler,
-                            bool require_auth = true) -> server_http_context::handler_t {
-        return [this, handler, require_auth, api_key, internal_token, loopback_only,
+                            const char * method,
+                            const char * route_path,
+                            bool require_auth = true,
+                            bool track_telemetry = false) -> server_http_context::handler_t {
+        const std::string method_str = method ? method : "GET";
+        const std::string fallback_path = route_path ? route_path : "/";
+        return [this, handler, method_str, fallback_path, require_auth, track_telemetry,
+                api_key, internal_token, loopback_only,
                 make_unauthorized_res](const server_http_req & req) -> server_http_res_ptr {
+            const std::string req_path = req.path.empty() ? fallback_path : req.path;
+            bool record_external = false;
             if (require_auth) {
                 const auto verdict = mobiinfer::classify_http_request_auth(
                     req.headers, req.remote_addr, api_key, internal_token, loopback_only);
                 if (!verdict.authorized) {
+                    if (track_telemetry) {
+                        mobiinfer::LocalApiRequestRecord rec;
+                        rec.method = method_str;
+                        rec.path = req_path;
+                        rec.remote_addr = req.remote_addr;
+                        rec.status_code = 401;
+                        impl->api_telemetry.record_request(rec);
+                    }
                     return make_unauthorized_res();
                 }
+                record_external = track_telemetry && !verdict.is_internal_app;
             }
             if (impl->failed()) {
+                if (record_external) {
+                    mobiinfer::LocalApiRequestRecord rec;
+                    rec.method = method_str;
+                    rec.path = req_path;
+                    rec.remote_addr = req.remote_addr;
+                    rec.status_code = 503;
+                    impl->api_telemetry.record_request(rec);
+                }
                 auto res = std::make_unique<server_http_res>();
                 res->status = 503;
                 res->data = safe_json_to_str(nlohmann::ordered_json {
@@ -2774,43 +2930,78 @@ int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const st
                 });
                 return res;
             }
+            const int64_t start_ms = record_external ? mobiinfer::LocalApiTelemetry::now_steady_ms() : 0;
+            struct ExternalSimpleGuard {
+                mobiinfer::LocalApiTelemetry * telemetry = nullptr;
+                int64_t start_ms = 0;
+                std::string method;
+                std::string path;
+                std::string remote_addr;
+                int status_code = 500;
+                ~ExternalSimpleGuard() {
+                    if (!telemetry) return;
+                    mobiinfer::LocalApiRequestRecord rec;
+                    rec.method = std::move(method);
+                    rec.path = std::move(path);
+                    rec.remote_addr = std::move(remote_addr);
+                    rec.status_code = status_code;
+                    rec.duration_ms = std::max<int64_t>(0, mobiinfer::LocalApiTelemetry::now_steady_ms() - start_ms);
+                    telemetry->record_request(rec);
+                    telemetry->on_external_request_end();
+                }
+            };
+            ExternalSimpleGuard ext_guard;
+            if (record_external) {
+                impl->api_telemetry.on_external_request_begin();
+                ext_guard.telemetry = &impl->api_telemetry;
+                ext_guard.start_ms = start_ms;
+                ext_guard.method = method_str;
+                ext_guard.path = req_path;
+                ext_guard.remote_addr = req.remote_addr;
+            }
+            auto finish = [&](server_http_res_ptr res) -> server_http_res_ptr {
+                if (record_external) {
+                    ext_guard.status_code = res ? res->status : 500;
+                }
+                return res;
+            };
             try {
-                return handler(req);
+                return finish(handler(req));
             } catch (const nlohmann::json::exception & e) {
                 auto res = std::make_unique<server_http_res>();
                 res->status = 400;
                 res->data = safe_json_to_str(nlohmann::ordered_json {
                     {"error", format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST)}
                 });
-                return res;
+                return finish(std::move(res));
             } catch (const std::invalid_argument & e) {
                 auto res = std::make_unique<server_http_res>();
                 res->status = 400;
                 res->data = safe_json_to_str(nlohmann::ordered_json {
                     {"error", format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST)}
                 });
-                return res;
+                return finish(std::move(res));
             } catch (const std::out_of_range & e) {
                 auto res = std::make_unique<server_http_res>();
                 res->status = 400;
                 res->data = safe_json_to_str(nlohmann::ordered_json {
                     {"error", format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST)}
                 });
-                return res;
+                return finish(std::move(res));
             } catch (const std::exception & e) {
                 auto res = std::make_unique<server_http_res>();
                 res->status = 500;
                 res->data = safe_json_to_str(nlohmann::ordered_json {
                     {"error", format_error_response(e.what(), ERROR_TYPE_SERVER)}
                 });
-                return res;
+                return finish(std::move(res));
             } catch (...) {
                 auto res = std::make_unique<server_http_res>();
                 res->status = 500;
                 res->data = safe_json_to_str(nlohmann::ordered_json {
                     {"error", format_error_response("Internal server error", ERROR_TYPE_SERVER)}
                 });
-                return res;
+                return finish(std::move(res));
             }
         };
     };
@@ -2818,14 +3009,23 @@ int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const st
     auto wrap_chat_handler = [this, wrap_handler, template_supports_thinking,
                               server_default_thinking, api_key, internal_token,
                               loopback_only, make_unauthorized_res](
-                                 const server_http_context::handler_t & handler) -> server_http_context::handler_t {
-        auto wrapped = wrap_handler(handler, /*require_auth=*/false);
-        return [this, wrapped, template_supports_thinking, server_default_thinking,
+                                 const server_http_context::handler_t & handler,
+                                 const char * route_path) -> server_http_context::handler_t {
+        const std::string fallback_path = route_path ? route_path : "/v1/chat/completions";
+        auto wrapped = wrap_handler(handler, "POST", fallback_path.c_str(), /*require_auth=*/false, /*track_telemetry=*/false);
+        return [this, wrapped, fallback_path, template_supports_thinking, server_default_thinking,
                 api_key, internal_token, loopback_only, make_unauthorized_res](
                    const server_http_req & req) -> server_http_res_ptr {
+            const std::string req_path = req.path.empty() ? fallback_path : req.path;
             const auto auth = mobiinfer::classify_http_request_auth(
                 req.headers, req.remote_addr, api_key, internal_token, loopback_only);
             if (!auth.authorized) {
+                mobiinfer::LocalApiRequestRecord rec;
+                rec.method = "POST";
+                rec.path = req_path;
+                rec.remote_addr = req.remote_addr;
+                rec.status_code = 401;
+                impl->api_telemetry.record_request(rec);
                 return make_unauthorized_res();
             }
 
@@ -2856,6 +3056,46 @@ int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const st
             auto api_guard = std::make_shared<ApiSlotGuard>(
                 &impl->api_active_requests, source_counter, &impl->slot_external_seq);
 
+            struct ExternalChatTelemetryGuard {
+                mobiinfer::LocalApiTelemetry * telemetry = nullptr;
+                int64_t start_ms = 0;
+                std::string path;
+                std::string remote_addr;
+                int status_code = 500;
+                mobiinfer::LocalApiTimings timings{};
+                ExternalChatTelemetryGuard(mobiinfer::LocalApiTelemetry * t, std::string p, std::string ip)
+                    : telemetry(t),
+                      start_ms(mobiinfer::LocalApiTelemetry::now_steady_ms()),
+                      path(std::move(p)),
+                      remote_addr(std::move(ip)) {
+                    if (telemetry) {
+                        telemetry->on_external_request_begin();
+                    }
+                }
+                ~ExternalChatTelemetryGuard() {
+                    if (!telemetry) return;
+                    mobiinfer::LocalApiRequestRecord rec;
+                    rec.method = "POST";
+                    rec.path = std::move(path);
+                    rec.remote_addr = std::move(remote_addr);
+                    rec.status_code = status_code;
+                    rec.duration_ms = std::max<int64_t>(0, mobiinfer::LocalApiTelemetry::now_steady_ms() - start_ms);
+                    if (timings.present) {
+                        rec.prompt_tokens = timings.prompt_tokens;
+                        rec.gen_tokens = timings.gen_tokens;
+                        rec.prefill_tps = timings.prefill_tps;
+                        rec.decode_tps = timings.decode_tps;
+                    }
+                    telemetry->record_request(rec);
+                    telemetry->on_external_request_end();
+                }
+            };
+            std::shared_ptr<ExternalChatTelemetryGuard> ext_telemetry;
+            if (!auth.is_internal_app) {
+                ext_telemetry = std::make_shared<ExternalChatTelemetryGuard>(
+                    &impl->api_telemetry, req_path, req.remote_addr);
+            }
+
             // Rewrite opt-in `"mobi_progress": true` -> `"return_progress": true`
             // and reflect live Deep Thinking UI toggles without mutating
             // server_context's shared chat_params concurrently. Standard OpenAI
@@ -2876,12 +3116,24 @@ int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const st
                 patched->body = std::move(patched_body);
             }
             auto res = patched ? wrapped(*patched) : wrapped(req);
+            if (ext_telemetry) {
+                ext_telemetry->status_code = res ? res->status : 500;
+                if (res && !res->is_stream()) {
+                    mobiinfer::extract_timings_from_json_payload(res->data, ext_telemetry->timings);
+                }
+            }
             if (res && res->is_stream()) {
                 auto inner_next = std::move(res->next);
                 res->next = [inner_next = std::move(inner_next),
                              patched = std::move(patched),
-                             api_guard = std::move(api_guard)](std::string & output) mutable -> bool {
-                    return inner_next(output);
+                             api_guard = std::move(api_guard),
+                             ext_telemetry = std::move(ext_telemetry)](std::string & output) mutable -> bool {
+                    const bool has_more = inner_next(output);
+                    if (ext_telemetry && !output.empty() &&
+                        output.find("\"timings\"") != std::string::npos) {
+                        mobiinfer::extract_timings_from_json_payload(output, ext_telemetry->timings);
+                    }
+                    return has_more;
                 };
             }
             return res;
@@ -2906,6 +3158,12 @@ int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const st
         snap.moe_slots_max = ws.moe_slots_max;
         snap.moe_window_width = ws.width;
         snap.pressure_tier = ws.pressure_tier;
+        const auto tel = impl->api_telemetry.read_summary_atomics();
+        snap.total_external_requests = tel.total_requests;
+        snap.total_external_errors = tel.total_errors;
+        snap.last_status_code = tel.last_status_code;
+        snap.last_decode_tps = tel.last_decode_tps;
+        snap.uptime_sec = tel.uptime_sec;
 
         auto res = std::make_unique<server_http_res>();
         res->status = 200;
@@ -2913,10 +3171,10 @@ int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const st
         return res;
     };
 
-    http->get("/health", wrap_handler(routes_ptr->get_health, /*require_auth=*/false));
-    http->get("/v1/models", wrap_handler(routes_ptr->get_models, /*require_auth=*/true));
-    http->get("/v1/status", wrap_handler(status_handler, /*require_auth=*/true));
-    http->post("/v1/chat/completions", wrap_chat_handler(routes_ptr->post_chat_completions));
+    http->get("/health", wrap_handler(routes_ptr->get_health, "GET", "/health", /*require_auth=*/false, /*track_telemetry=*/false));
+    http->get("/v1/models", wrap_handler(routes_ptr->get_models, "GET", "/v1/models", /*require_auth=*/true, /*track_telemetry=*/true));
+    http->get("/v1/status", wrap_handler(status_handler, "GET", "/v1/status", /*require_auth=*/true, /*track_telemetry=*/false));
+    http->post("/v1/chat/completions", wrap_chat_handler(routes_ptr->post_chat_completions, "/v1/chat/completions"));
     http->is_ready.store(true);
     if (!http->start()) {
         impl->api_routes.reset();
@@ -2925,9 +3183,17 @@ int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const st
     }
 
     const int bound_port = http->port;
+    const bool is_silent_internal_loopback =
+        loopback_only && !internal_token.empty() && mobiinfer::constant_time_equals(api_key, internal_token);
+    if (is_silent_internal_loopback) {
+        impl->api_telemetry.mark_stopped();
+    } else {
+        impl->api_telemetry.mark_started();
+    }
     impl->api_http = std::move(http);
     impl->api_bind_host = bind_host;
     impl->api_key_active = api_key;
+    impl->api_model_id = status_model_id;
     impl->api_port.store(bound_port, std::memory_order_release);
     LOGi("MoE runtime: local OpenAI API listening on http://%s:%d/v1 (lan=%d, auth=%d, thinking=%d)",
          bind_host.c_str(),
@@ -2951,14 +3217,48 @@ std::string MoeRuntime::localApiInternalToken() const {
     return impl->api_internal_token;
 }
 
+std::string MoeRuntime::localApiTelemetryJson(int64_t mem_available_mb) const {
+    mobiinfer::LocalApiTelemetryContext ctx;
+    ctx.mem_available_mb = mem_available_mb;
+    ctx.app_request_active = impl->request_active.load(std::memory_order_acquire);
+    ctx.http_app_active = impl->api_active_app_requests.load(std::memory_order_acquire);
+    ctx.http_external_active = impl->api_active_external_requests.load(std::memory_order_acquire);
+    {
+        std::lock_guard<std::mutex> lock(impl->api_mutex);
+        const bool listener_live = impl->api_http != nullptr;
+        ctx.ready = listener_live && !impl->failed() && impl->server != nullptr && impl->worker.joinable();
+        if (listener_live) {
+            const int active_port = impl->api_port.load(std::memory_order_acquire);
+            const std::string host = impl->api_bind_host.empty()
+                ? std::string(kLocalApiLoopbackHost)
+                : impl->api_bind_host;
+            ctx.lan_enabled = (host == kLocalApiLanHost);
+            if (active_port > 0) {
+                ctx.endpoint = "http://" + host + ":" + std::to_string(active_port) + "/v1";
+            }
+            ctx.model_id = impl->api_model_id;
+            const MoeWindowStats ws = moeWindowStats();
+            ctx.moe_slots_cur = ws.moe_slots_cur;
+            ctx.moe_slots_max = ws.moe_slots_max;
+        }
+    }
+    return impl->api_telemetry.to_json(ctx);
+}
+
+void MoeRuntime::resetLocalApiTelemetry() {
+    impl->api_telemetry.reset();
+}
+
 void MoeRuntime::stopLocalApi() {
     std::lock_guard<std::mutex> lock(impl->api_mutex);
+    impl->api_telemetry.mark_stopped();
     if (!impl->api_http) {
         impl->api_routes.reset();
         impl->api_routes_owner = nullptr;
         impl->api_port.store(0, std::memory_order_release);
         impl->api_bind_host.clear();
         impl->api_key_active.clear();
+        impl->api_model_id.clear();
         return;
     }
     LOGi("MoE runtime: stopping local OpenAI API on %s:%d",
@@ -2970,6 +3270,7 @@ void MoeRuntime::stopLocalApi() {
     impl->api_routes_owner = nullptr;
     impl->api_bind_host.clear();
     impl->api_key_active.clear();
+    impl->api_model_id.clear();
     impl->api_port.store(0, std::memory_order_release);
 }
 
@@ -3285,7 +3586,7 @@ void MoeRuntime::submit(const std::string & text, int n_predict) {
     task.params.chat_parser_params = common_chat_parser_params(formatted);
     if (!formatted.parser.empty()) task.params.chat_parser_params.parser.load(formatted.parser);
     LOGi("MoE runtime: request: vision=%s dspark=%d images=%zu max_tokens=%d temp=%.2f",
-         impl->vision_htp ? "HTP" : "CPU", impl->dspark, impl->files.size(), n_predict,
+         impl->vision_htp.load(std::memory_order_acquire) ? "HTP" : "CPU", impl->dspark, impl->files.size(), n_predict,
          (double) task.params.sampling.temp);
     impl->reader->post_task(std::move(task));
     active_guard.flag = nullptr; // Ownership transferred to active request until finish().
@@ -3352,7 +3653,7 @@ std::string MoeRuntime::next(bool & done, const PrefillProgressCallback & on_pro
             const int64_t wall = ggml_time_ms() - impl->request_start;
             const int64_t ttft = impl->first_token ? impl->first_token - impl->request_start : -1;
             json record = {
-                {"vision_htp", impl->vision_htp}, {"dspark", impl->dspark},
+                {"vision_htp", impl->vision_htp.load(std::memory_order_acquire)}, {"dspark", impl->dspark},
                 {"label", impl->label}, {"images", impl->files.size()},
                 {"wall_ms", wall}, {"ttft_ms", ttft},
                 {"timings", final->timings.to_json()}, {"response", impl->response}
@@ -3360,7 +3661,7 @@ std::string MoeRuntime::next(bool & done, const PrefillProgressCallback & on_pro
             std::ofstream(impl->directory + "/benchmark.jsonl", std::ios::app) << record.dump() << '\n';
             common_log_flush(common_log_main());
             LOGi("MoE runtime: BENCH vision=%s dspark=%d wall_ms=%lld ttft_ms=%lld timings=%s",
-                 impl->vision_htp ? "HTP" : "CPU", impl->dspark,
+                 impl->vision_htp.load(std::memory_order_acquire) ? "HTP" : "CPU", impl->dspark,
                  (long long)(ggml_time_ms() - impl->request_start),
                  (long long)(impl->first_token ? impl->first_token - impl->request_start : -1),
                  final->timings.to_json().dump().c_str());
@@ -3482,14 +3783,20 @@ MoePressureOutcome MoeRuntime::pressureStep(int32_t low_mb, int32_t high_mb,
 }
 
 MoeWindowStats MoeRuntime::moeWindowStats() const {
-    if (!impl->server) {
-        return mobiinfer::populate_moe_window_stats(nullptr, {});
+    MoeWindowStats stats{};
+    if (impl->server) {
+        if (llama_context * ctx = impl->server->get_llama_context()) {
+            stats = mobiinfer::populate_moe_window_stats(ctx, llama_context_get_pressure_stats(ctx));
+        } else {
+            stats = mobiinfer::populate_moe_window_stats(nullptr, {});
+        }
+    } else {
+        stats = mobiinfer::populate_moe_window_stats(nullptr, {});
     }
-    llama_context * ctx = impl->server->get_llama_context();
-    if (!ctx) {
-        return mobiinfer::populate_moe_window_stats(nullptr, {});
+    if (stats.context_size <= 0 && impl->params.n_ctx > 0) {
+        stats.context_size = impl->params.n_ctx;
     }
-    return mobiinfer::populate_moe_window_stats(ctx, llama_context_get_pressure_stats(ctx));
+    return stats;
 }
 
 std::string MoeRuntime::moeWindowStatsJson() const {

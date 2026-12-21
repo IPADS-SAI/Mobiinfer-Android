@@ -71,11 +71,15 @@ data class PrefillProgress(
         fun contextPresetsFor(maxContextSize: Int): List<Int> =
             CONTEXT_PRESETS.filter { it <= maxContextSize }
 
-        /** Matches native `moe_should_use_q8_kv`: auto Q8_0 KV cache above 8K. */
-        fun usesQ8KvCache(contextSize: Int): Boolean = contextSize > 8192
+        /** Matches native `moe_should_use_q8_kv`: auto Q8_0 KV cache above 8K on non-low-VMEM devices. */
+        @JvmOverloads
+        fun usesQ8KvCache(contextSize: Int, lowVmem: Boolean = false): Boolean =
+            !lowVmem && contextSize > 8192
 
-        /** Matches native `moe_should_use_paged_kv`: on-demand paged KV above 4K (~4-6 MiB init). */
-        fun usesPagedKvCache(contextSize: Int): Boolean = contextSize > 4096
+        /** Matches native `moe_should_use_paged_kv`: on-demand paged KV above 4K (~4-6 MiB init) on non-low-VMEM devices. */
+        @JvmOverloads
+        fun usesPagedKvCache(contextSize: Int, lowVmem: Boolean = false): Boolean =
+            !lowVmem && contextSize > 4096
 
         /** True when context exceeds the 32K long-context tier (64K–1M ultra-long tier). */
         fun isUltraLongContext(contextSize: Int): Boolean = contextSize > 32768

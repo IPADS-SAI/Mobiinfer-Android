@@ -3595,7 +3595,9 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
         n.session_name_len = this->name.size();
         n.session_id       = virt_idx;
 
+        GGML_LOG_INFO("htp-probe reserve begin\n");
         int err = remote_session_control(FASTRPC_RESERVE_NEW_SESSION, (void *) &n, sizeof(n));
+        GGML_LOG_INFO("htp-probe reserve rc=0x%x\n", (unsigned) err);
         if (err != AEE_SUCCESS) {
             GGML_LOG_ERROR("ggml-hex: %s failed to reserve new session (physical %d, virtual %d) : error 0x%x\n",
                            this->c_name(), phys_idx, virt_idx, err);
@@ -3612,7 +3614,9 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
         eff.domain_name_len = dom_name.size();
         eff.session_id      = 0;
 
+        GGML_LOG_INFO("htp-probe domain begin\n");
         int err = remote_session_control(FASTRPC_GET_EFFECTIVE_DOMAIN_ID, (void *) &eff, sizeof(eff));
+        GGML_LOG_INFO("htp-probe domain rc=0x%x\n", (unsigned) err);
         if (err == AEE_SUCCESS) {
             this->domain_id = eff.effective_domain_id;
         } else {
@@ -3626,14 +3630,16 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
         struct remote_rpc_control_unsigned_module u;
         u.domain = this->domain_id;
         u.enable = 1;
+        GGML_LOG_INFO("htp-probe unsigned begin\n");
         int err  = remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, (void *) &u, sizeof(u));
+        GGML_LOG_INFO("htp-probe unsigned rc=0x%x\n", (unsigned) err);
         if (err != AEE_SUCCESS) {
             GGML_LOG_ERROR("ggml-hex: %s failed to enable unsigned PD : error 0x%x\n", this->c_name(), err);
             throw std::runtime_error("ggml-hex: remote_session_control(unsign) failed (see log for details)");
         }
     }
 
-    auto open_session = [&](const std::string & prefix, std::string & uri_out) -> int {
+    auto open_session = [&](const char * strategy, const std::string & prefix, std::string & uri_out) -> int {
         const std::string htp_uri = prefix + "libggml-htp-v" + std::to_string(opt_arch) +
                                     ".so?htp_iface_skel_handle_invoke&_modver=1.0";
 
@@ -3648,7 +3654,9 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
         u.uri             = session_uri.data();
         u.uri_len         = session_uri.size();
 
+        GGML_LOG_INFO("htp-probe uri begin\n");
         int err = remote_session_control(FASTRPC_GET_URI, (void *) &u, sizeof(u));
+        GGML_LOG_INFO("htp-probe uri rc=0x%x\n", (unsigned) err);
         if (err != AEE_SUCCESS) {
             snprintf(session_uri.data(), session_uri.size(), "%s&_dom=%s&_session=%u",
                      htp_uri.c_str(), dom_name.c_str(), this->session_id);
@@ -3658,7 +3666,10 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
         }
 
         uri_out = session_uri.data();
-        return htp_iface_open(session_uri.data(), &this->handle);
+        GGML_LOG_INFO("htp-probe open %s domain=%u arch=v%d begin\n", strategy, this->domain_id, opt_arch);
+        err = htp_iface_open(session_uri.data(), &this->handle);
+        GGML_LOG_INFO("htp-probe open %s rc=0x%x\n", strategy, (unsigned) err);
+        return err;
     };
 
     const std::string lib_dir = htp_lib_dir();
@@ -3674,7 +3685,7 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
         }
 
         HEX_VERBOSE("ggml-hex: %s trying absolute path URI: %s\n", this->c_name(), abs_prefix.c_str());
-        err = open_session(abs_prefix, session_uri);
+        err = open_session("absolute", abs_prefix, session_uri);
         if (err != AEE_SUCCESS) {
             HEX_VERBOSE("ggml-hex: %s failed to open session with absolute path : uri %s error 0x%x\n",
                         this->c_name(), session_uri.c_str(), err);
@@ -3683,9 +3694,11 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
 
     // 2. Fallback to DSP search path via FASTRPC_MANAGE_DSP_LIBRARY_PATH
     if (err != AEE_SUCCESS && !lib_dir.empty()) {
+        GGML_LOG_INFO("htp-probe search-path begin\n");
         int sp_err = htpdrv_set_dsp_search_path(this->domain_id, lib_dir, this->c_name());
+        GGML_LOG_INFO("htp-probe search-path rc=0x%x\n", (unsigned) sp_err);
         if (sp_err == AEE_SUCCESS) {
-            err = open_session("file:///", session_uri);
+            err = open_session("search", "file:///", session_uri);
             if (err != AEE_SUCCESS) {
                 HEX_VERBOSE("ggml-hex: %s failed to open session with search path : uri %s error 0x%x\n",
                             this->c_name(), session_uri.c_str(), err);
@@ -3697,12 +3710,12 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
     if (err != AEE_SUCCESS && !lib_dir.empty()) {
         HEX_VERBOSE("ggml-hex: %s falling back to process env for DSP search path\n", this->c_name());
         htpdrv_set_dsp_env_path(lib_dir, this->c_name());
-        err = open_session("file:///", session_uri);
+        err = open_session("env", "file:///", session_uri);
     }
 
     // Bare name attempt if lib_dir is empty and nothing was tried yet
     if (err != AEE_SUCCESS && lib_dir.empty()) {
-        err = open_session("file:///", session_uri);
+        err = open_session("bare", "file:///", session_uri);
     }
 
     if (err != AEE_SUCCESS) {
@@ -5858,6 +5871,13 @@ static int ggml_backend_hexagon_get_arch(ggml_backend_reg_t reg) {
     return opt_arch;
 }
 
+// Extended buffer preparation is registered on all architectures, but requires
+// DMA64. Report the resolved setting, including any runtime opt-out.
+static bool ggml_backend_hexagon_has_dma64(ggml_backend_reg_t reg) {
+    GGML_UNUSED(reg);
+    return opt_dma64;
+}
+
 // Qwen4 diagnostic: report the GDN select value cached by ggml_hexagon_init().
 // The Android app uses this to prove that debug.mobiinfer.q4_gdn_select was
 // exported before backend registration.
@@ -6648,6 +6668,9 @@ static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, cons
     if (strcmp(name, "ggml_backend_hexagon_get_arch") == 0) {
         return (void *) ggml_backend_hexagon_get_arch;
     }
+    if (strcmp(name, "ggml_backend_hexagon_has_dma64") == 0) {
+        return (void *) ggml_backend_hexagon_has_dma64;
+    }
     if (strcmp(name, "ggml_backend_hexagon_gdn_select") == 0) {
         return (void *) ggml_backend_hexagon_gdn_select;
     }
@@ -6928,7 +6951,9 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     bool arch_override = false;
     int resolved_arch = ggml_hexagon_config_parse_arch_override(nullptr, &arch_override, nullptr);
     if (!arch_override) {
+        GGML_LOG_INFO("htp-probe arch begin\n");
         int err = htpdrv_get_arch(CDSP_DOMAIN_ID, &resolved_arch);
+        GGML_LOG_INFO("htp-probe arch rc=0x%x arch=v%d\n", (unsigned) err, resolved_arch);
         if (err != 0) {
             GGML_LOG_ERROR("ggml-hex: failed to query HTP version (err %d) defaulting to v73\n", err);
             resolved_arch = 73;
@@ -7065,7 +7090,9 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     GGML_LOG_INFO("ggml-hex: %s\n", ggml_hexagon_config_format_summary(cfg).c_str());
 
     // Resolve domain info for all configured devices
+    GGML_LOG_INFO("htp-probe discover begin\n");
     ggml_hexagon_discover_devices();
+    GGML_LOG_INFO("htp-probe discover done\n");
 
     if (cfg.has_profile_override) {
         GGML_LOG_INFO("ggml-hex: Profiling mode %u : pmu-evt [ %s ]\n", opt_profile,
@@ -7093,7 +7120,9 @@ ggml_backend_reg_t ggml_backend_hexagon_reg(void) {
         static std::mutex           mutex;
         std::lock_guard<std::mutex> lock(mutex);
         if (!initialized) {
+            GGML_LOG_INFO("htp-probe drv-init begin\n");
             auto nErr = htpdrv_init();
+            GGML_LOG_INFO("htp-probe drv-init rc=0x%x\n", (unsigned) nErr);
             if (nErr != AEE_SUCCESS) {
                 return NULL;
             }
