@@ -98,7 +98,7 @@ bool htp_kparams_solve_get_rows_mean_pool(const ggml_hexagon_session *, const gg
 bool htp_kparams_solve_get_rows_expand_add(const ggml_hexagon_session *, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, struct htp_get_rows_kernel_params *) { return false; }
 bool htp_kparams_solve_lightning_indexer_ex(const ggml_hexagon_session *, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, uint8_t, struct htp_lid_kernel_params *) { return false; }
 bool htp_kparams_solve_unary_mul_glu(const ggml_hexagon_session *, uint32_t, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, struct htp_glu_kernel_params *) { return false; }
-bool htp_kparams_solve_top_k_mask(const ggml_hexagon_session *, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, struct htp_top_k_mask_kernel_params *) { return false; }
+bool htp_kparams_solve_top_k_mask(const ggml_hexagon_session *, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, struct htp_top_k_mask_kernel_params *, bool) { return false; }
 bool htp_matmul_can_collapse(const ggml_tensor *, const ggml_tensor *, const ggml_tensor *) { return false; }
 bool htp_rows_stride(const int64_t * ne, const size_t * nb, size_t * stride) { (void)ne; *stride = nb[1]; return true; }
 ggml_tensor htp_tensor_collapse_rows(const ggml_tensor * t) { return *t; }

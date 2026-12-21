@@ -1352,6 +1352,139 @@ static inline HVX_Vector hvx_f32_to_sort_key_i32(
     return Q6_V_vmux_QVV(q_nan, v_nan_key, kvec);
 }
 
+__attribute__((always_inline))
+static inline void vec_cas_i32(HVX_Vector * X_val, HVX_Vector * X_idx, HVX_Vector * Y_val, HVX_Vector * Y_idx, bool asc) {
+    HVX_VectorPred pred = asc ? Q6_Q_vcmp_gt_VwVw(*X_val, *Y_val)
+                              : Q6_Q_vcmp_gt_VwVw(*Y_val, *X_val);
+    HVX_Vector next_X_val = Q6_V_vmux_QVV(pred, *Y_val, *X_val);
+    HVX_Vector next_Y_val = Q6_V_vmux_QVV(pred, *X_val, *Y_val);
+    HVX_Vector next_X_idx = Q6_V_vmux_QVV(pred, *Y_idx, *X_idx);
+    HVX_Vector next_Y_idx = Q6_V_vmux_QVV(pred, *X_idx, *Y_idx);
+    *X_val = next_X_val;
+    *Y_val = next_Y_val;
+    *X_idx = next_X_idx;
+    *Y_idx = next_Y_idx;
+}
+
+__attribute__((always_inline))
+static inline void bitonic_cas_32_hoisted_stage_i32(
+        HVX_Vector * V, HVX_Vector * I, int rot_l, HVX_VectorPred ml, HVX_VectorPred dir_mask) {
+    const int rot_r = 128 - rot_l;
+    HVX_Vector vp = (rot_l == 64) ? Q6_V_vror_VR(*V, 64)
+                                  : Q6_V_vmux_QVV(ml, Q6_V_vror_VR(*V, rot_l), Q6_V_vror_VR(*V, rot_r));
+    HVX_Vector ip = (rot_l == 64) ? Q6_V_vror_VR(*I, 64)
+                                  : Q6_V_vmux_QVV(ml, Q6_V_vror_VR(*I, rot_l), Q6_V_vror_VR(*I, rot_r));
+    HVX_VectorPred gt1  = Q6_Q_vcmp_gt_VwVw(*V, vp);
+    HVX_VectorPred gt2  = Q6_Q_vcmp_gt_VwVw(vp, *V);
+    HVX_VectorPred qasc = Q6_Q_or_QQ(Q6_Q_and_QQ(ml, gt1), Q6_Q_and_QQn(gt2, ml));
+    HVX_VectorPred qsw  = Q6_Q_not_Q(Q6_Q_xor_QQ(dir_mask, qasc));
+    *V = Q6_V_vmux_QVV(qsw, vp, *V);
+    *I = Q6_V_vmux_QVV(qsw, ip, *I);
+}
+
+__attribute__((always_inline))
+static inline void bitonic_cas_32_hoisted_uniform_i32(
+        HVX_Vector * V, HVX_Vector * I, int rot_l, HVX_VectorPred ml, bool asc) {
+    const int rot_r = 128 - rot_l;
+    HVX_Vector vp = (rot_l == 64) ? Q6_V_vror_VR(*V, 64)
+                                  : Q6_V_vmux_QVV(ml, Q6_V_vror_VR(*V, rot_l), Q6_V_vror_VR(*V, rot_r));
+    HVX_Vector ip = (rot_l == 64) ? Q6_V_vror_VR(*I, 64)
+                                  : Q6_V_vmux_QVV(ml, Q6_V_vror_VR(*I, rot_l), Q6_V_vror_VR(*I, rot_r));
+    HVX_VectorPred gt1  = Q6_Q_vcmp_gt_VwVw(*V, vp);
+    HVX_VectorPred gt2  = Q6_Q_vcmp_gt_VwVw(vp, *V);
+    HVX_VectorPred qsw  = asc ? Q6_Q_or_QQ(Q6_Q_and_QQ(ml, gt1), Q6_Q_and_QQn(gt2, ml))
+                              : Q6_Q_or_QQ(Q6_Q_and_QQ(ml, gt2), Q6_Q_and_QQn(gt1, ml));
+    *V = Q6_V_vmux_QVV(qsw, vp, *V);
+    *I = Q6_V_vmux_QVV(qsw, ip, *I);
+}
+
+// In-place VTCM HVX bitonic sort over signed int32 monotonic keys (K in {1, 2, 4, 8, 16, 32}).
+// Keeping real keys strictly in [INT32_MIN + 1, INT32_MAX - 1] and padding with INT32_MIN (DESC)
+// or INT32_MAX (ASC) guarantees padding indices never tie with or displace real -INF/+INF/NaN elements.
+static __attribute__((noinline)) void bitonic_sort_i32_generic_hvx(
+        uint8_t * values, uint8_t * indices, int K, bool asc_order) {
+    HVX_Vector * restrict V = (HVX_Vector *) values;
+    HVX_Vector * restrict I = (HVX_Vector *) indices;
+
+    const HVX_Vector zero_vec = Q6_V_vzero();
+    const HVX_Vector idx_vec  = *(const HVX_Vector *) argsort_ramp_lut;
+
+    for (int v = 0; v < K; v++) {
+        I[v] = Q6_Vw_vadd_VwVw(idx_vec, Q6_V_vsplat_R(v * 32));
+    }
+
+    int M = 5;
+    while ((1 << (M - 5)) < K) M++;
+
+    for (int s = 1; s <= M; s++) {
+        for (int stage_d = s - 1; stage_d >= 0; stage_d--) {
+            if (stage_d >= 5) {
+                const int v_dist = 1 << (stage_d - 5);
+                for (int v1 = 0; v1 < K; v1++) {
+                    if ((v1 & v_dist) == 0) {
+                        const int v2 = v1 + v_dist;
+                        const bool asc = (s < M) ? ((((v1 * 32) >> s) & 1) == 0) : asc_order;
+                        HVX_Vector va = V[v1], ia = I[v1];
+                        HVX_Vector vb = V[v2], ib = I[v2];
+                        vec_cas_i32(&va, &ia, &vb, &ib, asc);
+                        V[v1] = va; I[v1] = ia;
+                        V[v2] = vb; I[v2] = ib;
+                    }
+                }
+            } else {
+                const int rot_l = 4 << stage_d;
+                const HVX_VectorPred ml = Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(idx_vec, Q6_V_vsplat_R(1 << stage_d)), zero_vec);
+                if (s < 5) {
+                    const HVX_VectorPred dir_mask = Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(idx_vec, Q6_V_vsplat_R(1 << s)), zero_vec);
+                    for (int v = 0; v < K; v++) {
+                        HVX_Vector va = V[v], ia = I[v];
+                        bitonic_cas_32_hoisted_stage_i32(&va, &ia, rot_l, ml, dir_mask);
+                        V[v] = va; I[v] = ia;
+                    }
+                } else {
+                    for (int v = 0; v < K; v++) {
+                        const bool asc = (s < M) ? ((((v * 32) >> s) & 1) == 0) : asc_order;
+                        HVX_Vector va = V[v], ia = I[v];
+                        bitonic_cas_32_hoisted_uniform_i32(&va, &ia, rot_l, ml, asc);
+                        V[v] = va; I[v] = ia;
+                    }
+                }
+            }
+        }
+    }
+}
+
+static __attribute__((noinline)) void argsort_padded_hvx(
+        float * values, int32_t * indices, uint32_t ne00, uint32_t K, bool asc_order) {
+    HVX_Vector * restrict V = (HVX_Vector *) values;
+    const HVX_Vector v_abs_mask = Q6_V_vsplat_R(0x7fffffff);
+    const HVX_Vector v_inf_bits = Q6_V_vsplat_R(0x7f800000);
+    const HVX_Vector v_signbit  = Q6_V_vsplat_R((int32_t) 0x80000000u);
+    const HVX_Vector v_zero     = Q6_V_vzero();
+    const HVX_Vector v_nan_key  = Q6_V_vsplat_R(asc_order ? 0x7ffffffe : (int32_t) 0x80000001u);
+    const HVX_Vector v_pad_key  = Q6_V_vsplat_R(asc_order ? 0x7fffffff : (int32_t) 0x80000000u);
+    const HVX_Vector ramp       = *(const HVX_Vector *) argsort_ramp_lut;
+
+    const uint32_t full_vecs = ne00 >> 5;
+    const uint32_t rem       = ne00 & 31u;
+
+    for (uint32_t v = 0; v < full_vecs; ++v) {
+        V[v] = hvx_f32_to_sort_key_i32(V[v], v_abs_mask, v_inf_bits, v_signbit, v_zero, v_nan_key);
+    }
+    uint32_t pad_start = full_vecs;
+    if (rem > 0u) {
+        const HVX_Vector key_v       = hvx_f32_to_sort_key_i32(V[full_vecs], v_abs_mask, v_inf_bits, v_signbit, v_zero, v_nan_key);
+        const HVX_VectorPred q_valid = Q6_Q_vcmp_gt_VwVw(Q6_V_vsplat_R((int32_t) rem), ramp);
+        V[full_vecs] = Q6_V_vmux_QVV(q_valid, key_v, v_pad_key);
+        pad_start = full_vecs + 1u;
+    }
+    for (uint32_t v = pad_start; v < K; ++v) {
+        V[v] = v_pad_key;
+    }
+
+    bitonic_sort_i32_generic_hvx((uint8_t *) values, (uint8_t *) indices, (int) K, asc_order);
+}
+
 // Register-resident incremental-tree HVX Top-K (descending, exact smallest-index tie-breaking,
 // zero duplicate indices even on all -INF/NaN rows) for 256-element rows, k <= 32.
 // Converts floats to order-preserving int32 keys (popped = INT32_MIN < NaN = INT32_MIN+1 < -INF),
@@ -2426,6 +2559,9 @@ static inline void compute_row_sort(
                 case 512:  sort512_f32_hvx((uint8_t *) cur_values, (uint8_t *) cur_indices, GGML_SORT_ORDER_DESC); break;
                 case 1024: sort1024_f32_hvx((uint8_t *) cur_values, (uint8_t *) cur_indices, GGML_SORT_ORDER_DESC); break;
             }
+        } else if (ne00 > 0u && ne00 <= 1024u && chunk_elems >= ne00 && chunk_elems <= 1024u &&
+                   chunk_elems >= 32u && (chunk_elems & (chunk_elems - 1u)) == 0u) {
+            argsort_padded_hvx(cur_values, cur_indices, ne00, chunk_elems / 32u, false);
         } else {
             if (chunk_elems > ne00) {
                 hvx_splat_f32_u((uint8_t *)(cur_values + ne00), -INFINITY, chunk_elems - ne00);
@@ -2442,6 +2578,9 @@ static inline void compute_row_sort(
                 case 512:  sort512_f32_hvx((uint8_t *) cur_values, (uint8_t *) cur_indices, order); break;
                 case 1024: sort1024_f32_hvx((uint8_t *) cur_values, (uint8_t *) cur_indices, order); break;
             }
+        } else if (ne00 > 0u && ne00 <= 1024u && chunk_elems >= ne00 && chunk_elems <= 1024u &&
+                   chunk_elems >= 32u && (chunk_elems & (chunk_elems - 1u)) == 0u) {
+            argsort_padded_hvx(cur_values, cur_indices, ne00, chunk_elems / 32u, order == GGML_SORT_ORDER_ASC);
         } else {
             init_indices_ramp(cur_indices, ne00, 0);
             if (order == GGML_SORT_ORDER_ASC) {

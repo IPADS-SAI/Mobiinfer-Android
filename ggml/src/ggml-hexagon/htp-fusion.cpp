@@ -2051,6 +2051,69 @@ void htp_fusion_tag_graph(struct ggml_cgraph * graph) {
                                 const ggml_tensor * u = graph->nodes[k];
                                 if (u->op == GGML_OP_ADD && (u->src[0] == v3 || u->src[1] == v3)) {
                                     ggml_hexagon_tensor_set_flags(node, HTP_TENSOR_FUSEABLE);
+
+                                    // Qwen4 QSA block_topk 5-op chain feeding SET_ROWS(top_k_3d):
+                                    //   GET_ROWS(sc_3d, top_blk_2d) -> ARGSORT(DESC) -> GET_ROWS(top_blk_3d, order)
+                                    //   -> GET_ROWS(blk_cells_2d, top_blk_sorted) -> GET_ROWS(cand_cells, pick_s)
+                                    // Tag all 5 compute ops and top_k_3d fuseable ONLY when every compute op and
+                                    // every intermediate zero-offset RESHAPE/VIEW is single-use and non-OUTPUT.
+                                    auto node_uses_local = [&](const ggml_tensor * t) -> int {
+                                        if (!t) return -1;
+                                        const size_t h = ggml_hash_find(&graph->visited_hash_set, t);
+                                        if (!ggml_bitset_get(graph->visited_hash_set.used, h)) return -1;
+                                        return graph->use_counts[h];
+                                    };
+                                    auto unwrap_single_use_views = [&](const ggml_tensor * t) -> ggml_tensor * {
+                                        for (int hop = 0; hop < 4 && t != nullptr; ++hop) {
+                                            if (t->op != GGML_OP_RESHAPE && t->op != GGML_OP_VIEW) {
+                                                break;
+                                            }
+                                            if ((t->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 || t->view_offs != 0 ||
+                                                !ggml_is_contiguous(t) || node_uses_local(t) != 1) {
+                                                return nullptr;
+                                            }
+                                            t = t->src[0];
+                                        }
+                                        if (!t || t->view_src != nullptr || (t->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+                                            node_uses_local(t) != 1) {
+                                            return nullptr;
+                                        }
+                                        return const_cast<ggml_tensor *>(t);
+                                    };
+
+                                    ggml_tensor * tk_op = unwrap_single_use_views(node->src[1]);
+                                    if (tk_op && tk_op->op == GGML_OP_GET_ROWS && tk_op->type == GGML_TYPE_I32 &&
+                                        tk_op->src[0] && tk_op->src[1]) {
+                                        const ggml_tensor * pick_s    = tk_op->src[1];
+                                        const ggml_tensor * pick_root = pick_s->view_src ? pick_s->view_src : pick_s;
+                                        if (pick_root && std::strcmp(pick_root->name, "qsa_block_pick_idx") == 0) {
+                                            ggml_tensor * cand_op   = unwrap_single_use_views(tk_op->src[0]);
+                                            ggml_tensor * sorted_op = (cand_op && cand_op->op == GGML_OP_GET_ROWS && cand_op->type == GGML_TYPE_I32)
+                                                                      ? unwrap_single_use_views(cand_op->src[1]) : nullptr;
+                                            ggml_tensor * order_op  = (sorted_op && sorted_op->op == GGML_OP_GET_ROWS && sorted_op->type == GGML_TYPE_I32)
+                                                                      ? unwrap_single_use_views(sorted_op->src[1]) : nullptr;
+                                            ggml_tensor * scores_op = (order_op && order_op->op == GGML_OP_ARGSORT && order_op->type == GGML_TYPE_I32 &&
+                                                                       ((const int32_t *) order_op->op_params)[0] == GGML_SORT_ORDER_DESC)
+                                                                      ? unwrap_single_use_views(order_op->src[0]) : nullptr;
+                                            if (scores_op && scores_op->op == GGML_OP_GET_ROWS && scores_op->type == GGML_TYPE_F32 &&
+                                                scores_op->src[0] && scores_op->src[1] && sorted_op->src[0]) {
+                                                const ggml_tensor * tb_a = scores_op->src[1];
+                                                const ggml_tensor * tb_b = sorted_op->src[0];
+                                                const ggml_tensor * r_a  = tb_a->view_src ? tb_a->view_src : tb_a;
+                                                const ggml_tensor * r_b  = tb_b->view_src ? tb_b->view_src : tb_b;
+                                                if (r_a == r_b && tb_a->view_offs == tb_b->view_offs) {
+                                                    ggml_hexagon_tensor_set_flags(scores_op, HTP_TENSOR_FUSEABLE);
+                                                    ggml_hexagon_tensor_set_flags(order_op,  HTP_TENSOR_FUSEABLE);
+                                                    ggml_hexagon_tensor_set_flags(sorted_op, HTP_TENSOR_FUSEABLE);
+                                                    ggml_hexagon_tensor_set_flags(cand_op,   HTP_TENSOR_FUSEABLE);
+                                                    ggml_hexagon_tensor_set_flags(tk_op,     HTP_TENSOR_FUSEABLE);
+                                                    if (node->src[1]) {
+                                                        ggml_hexagon_tensor_set_flags(const_cast<ggml_tensor *>(node->src[1]), HTP_TENSOR_FUSEABLE);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                     break;
                                 }
                             }
@@ -5836,22 +5899,166 @@ bool htp_fusion_try_fuse_top_k_mask(const struct ggml_hexagon_session * sess, st
         absorb_base = prev;
     }
 
+    // Optionally absorb the 5-op Qwen4 QSA block_topk chain immediately before absorb_base:
+    //   [absorb_base-5] GET_ROWS(sc_3d, top_blk_2d)      -> top_scores [1, k_blk, n_batch] F32
+    //   [absorb_base-4] ARGSORT(top_scores, DESC)        -> order      [k_blk, n_batch] I32
+    //   [absorb_base-3] GET_ROWS(top_blk_3d, order)      -> top_blk_sorted [1, k_blk, n_batch] I32
+    //   [absorb_base-2] GET_ROWS(blk_cells_2d, sorted)   -> cand_cells [r, k_blk, n_batch] I32
+    //   [absorb_base-1] GET_ROWS(cand_cells, pick_s)     -> tk         [1, width, n_batch] I32
+    // Eliminates scalar/HVX ARGSORT(514) and 4 GET_ROWS ops, resolving the <=3 special blocks
+    // directly inside HTP_OP_TOP_K_MASK (HTP_TOP_K_MASK_BLOCK_PICK).
+    bool fused_block_pick = false;
+    struct htp_top_k_mask_kernel_params bp_kparams{};
+    ggml_tensor top_blk_view{};
+    ggml_tensor sc_view{};
+    ggml_tensor blk_cells_view{};
+    ggml_tensor pick_view{};
+
+    if (absorb_base >= 5 && n_stream == 1 && ggml_hexagon_tensor_is_fuseable(top_k_3d)) {
+        const unsigned int bp0 = absorb_base - 5;
+        bool flags_ok = true;
+        for (unsigned int k = bp0; k < absorb_base; ++k) {
+            if (op_flags[k] != 0 || !ops[k].fused.empty() || !ops[k].node || ops[k].outputs.size() != 1 ||
+                strstr(ops[k].node->name, "/q4_nf") != nullptr ||
+                !ggml_hexagon_tensor_is_fuseable(ops[k].node)) {
+                flags_ok = false;
+                break;
+            }
+        }
+        if (flags_ok &&
+            ops[bp0 + 0].opcode == HTP_OP_GET_ROWS && ops[bp0 + 0].node->op == GGML_OP_GET_ROWS &&
+            ops[bp0 + 1].opcode == HTP_OP_ARGSORT  && ops[bp0 + 1].node->op == GGML_OP_ARGSORT  &&
+            ops[bp0 + 2].opcode == HTP_OP_GET_ROWS && ops[bp0 + 2].node->op == GGML_OP_GET_ROWS &&
+            ops[bp0 + 3].opcode == HTP_OP_GET_ROWS && ops[bp0 + 3].node->op == GGML_OP_GET_ROWS &&
+            ops[bp0 + 4].opcode == HTP_OP_GET_ROWS && ops[bp0 + 4].node->op == GGML_OP_GET_ROWS) {
+            const ggml_tensor * g0 = ops[bp0 + 0].node; // top_scores_raw
+            const ggml_tensor * as = ops[bp0 + 1].node; // order
+            const ggml_tensor * g1 = ops[bp0 + 2].node; // top_blk_sorted_raw
+            const ggml_tensor * g2 = ops[bp0 + 3].node; // cand_cells_raw
+            const ggml_tensor * g3 = ops[bp0 + 4].node; // tk_raw
+
+            auto view_root_zero = [](const ggml_tensor * t) -> const ggml_tensor * {
+                if (!t) return nullptr;
+                return t->view_offs == 0 ? (t->view_src ? t->view_src : t) : nullptr;
+            };
+
+            const ggml_tensor * sc_3d        = g0->src[0];
+            const ggml_tensor * top_blk_2d   = g0->src[1];
+            const ggml_tensor * top_blk_3d   = g1->src[0];
+            const ggml_tensor * blk_cells_2d = g2->src[0];
+            const ggml_tensor * pick_s       = g3->src[1];
+            const ggml_tensor * pick_root    = (pick_s && pick_s->view_src) ? pick_s->view_src : pick_s;
+
+            const bool wiring_ok =
+                sc_3d && top_blk_2d && top_blk_3d && blk_cells_2d && pick_s && pick_root &&
+                std::strcmp(pick_root->name, "qsa_block_pick_idx") == 0 &&
+                view_root_zero(top_k_3d) == g3 &&
+                view_root_zero(g3->src[0]) == g2 &&
+                view_root_zero(g2->src[1]) == g1 &&
+                g1->src[1] == as &&
+                view_root_zero(as->src[0]) == g0 &&
+                ((const int32_t *) as->op_params)[0] == GGML_SORT_ORDER_DESC &&
+                (top_blk_2d->view_src ? top_blk_2d->view_src : top_blk_2d) ==
+                (top_blk_3d->view_src ? top_blk_3d->view_src : top_blk_3d) &&
+                top_blk_2d->view_offs == top_blk_3d->view_offs &&
+                top_blk_2d->data == top_blk_3d->data;
+
+            if (wiring_ok &&
+                sc_3d->type == GGML_TYPE_F32 && sc_3d->ne[0] == 1 && sc_3d->ne[2] == n_batch && sc_3d->ne[3] == 1 &&
+                sc_3d->nb[0] == sizeof(float) && sc_3d->nb[1] == sizeof(float) &&
+                top_blk_2d->type == GGML_TYPE_I32 && top_blk_2d->ne[1] == n_batch && top_blk_2d->ne[2] == 1 && top_blk_2d->ne[3] == 1 &&
+                top_blk_2d->nb[0] == sizeof(int32_t) &&
+                top_blk_3d->type == GGML_TYPE_I32 && top_blk_3d->ne[0] == 1 && top_blk_3d->ne[1] == top_blk_2d->ne[0] &&
+                top_blk_3d->ne[2] == n_batch && top_blk_3d->ne[3] == 1 &&
+                top_blk_3d->nb[0] == sizeof(int32_t) && top_blk_3d->nb[1] == sizeof(int32_t) &&
+                top_blk_3d->nb[2] == top_blk_2d->nb[1] &&
+                blk_cells_2d->type == GGML_TYPE_I32 && blk_cells_2d->ne[1] == sc_3d->ne[1] &&
+                blk_cells_2d->ne[2] == 1 && blk_cells_2d->ne[3] == 1 &&
+                blk_cells_2d->nb[0] == sizeof(int32_t) && blk_cells_2d->nb[1] == (size_t) blk_cells_2d->ne[0] * sizeof(int32_t) &&
+                pick_s->type == GGML_TYPE_I32 && pick_s->ne[0] == top_k_3d->ne[0] &&
+                pick_s->ne[1] == n_batch && pick_s->ne[2] == 1 && pick_s->ne[3] == 1 &&
+                pick_s->nb[0] == sizeof(int32_t) &&
+                !htp_tensors_overlap(add_t, top_blk_2d) && !htp_tensors_overlap(add_t, sc_3d) &&
+                !htp_tensors_overlap(add_t, blk_cells_2d) && !htp_tensors_overlap(add_t, pick_s)) {
+
+                top_blk_view = *top_blk_2d;
+                top_blk_view.ne[0] = top_blk_2d->ne[0];
+                top_blk_view.ne[1] = n_batch;
+                top_blk_view.ne[2] = 1;
+                top_blk_view.ne[3] = 1;
+                top_blk_view.nb[0] = sizeof(int32_t);
+                top_blk_view.nb[1] = top_blk_2d->nb[1];
+                top_blk_view.nb[2] = top_blk_2d->nb[1] * (size_t) n_batch;
+                top_blk_view.nb[3] = top_blk_view.nb[2];
+                top_blk_view.extra = (void *) (uintptr_t) (ggml_hexagon_tensor_get_flags(top_blk_2d) & ~HTP_TENSOR_FUSEABLE);
+
+                sc_view = *sc_3d;
+                sc_view.ne[0] = sc_3d->ne[1];
+                sc_view.ne[1] = n_batch;
+                sc_view.ne[2] = 1;
+                sc_view.ne[3] = 1;
+                sc_view.nb[0] = sizeof(float);
+                sc_view.nb[1] = sc_3d->nb[2];
+                sc_view.nb[2] = sc_3d->nb[2] * (size_t) n_batch;
+                sc_view.nb[3] = sc_view.nb[2];
+                sc_view.extra = (void *) (uintptr_t) (ggml_hexagon_tensor_get_flags(sc_3d) & ~HTP_TENSOR_FUSEABLE);
+
+                blk_cells_view = *blk_cells_2d;
+                blk_cells_view.ne[0] = blk_cells_2d->ne[0];
+                blk_cells_view.ne[1] = blk_cells_2d->ne[1];
+                blk_cells_view.ne[2] = 1;
+                blk_cells_view.ne[3] = 1;
+                blk_cells_view.nb[0] = sizeof(int32_t);
+                blk_cells_view.nb[1] = blk_cells_2d->nb[1];
+                blk_cells_view.nb[2] = blk_cells_2d->nb[1] * (size_t) blk_cells_2d->ne[1];
+                blk_cells_view.nb[3] = blk_cells_view.nb[2];
+                blk_cells_view.extra = (void *) (uintptr_t) (ggml_hexagon_tensor_get_flags(blk_cells_2d) & ~HTP_TENSOR_FUSEABLE);
+
+                pick_view = *pick_s;
+                pick_view.ne[0] = pick_s->ne[0];
+                pick_view.ne[1] = n_batch;
+                pick_view.ne[2] = 1;
+                pick_view.ne[3] = 1;
+                pick_view.nb[0] = sizeof(int32_t);
+                pick_view.nb[1] = pick_s->nb[1];
+                pick_view.nb[2] = pick_s->nb[1] * (size_t) n_batch;
+                pick_view.nb[3] = pick_view.nb[2];
+                pick_view.extra = (void *) (uintptr_t) (ggml_hexagon_tensor_get_flags(pick_s) & ~HTP_TENSOR_FUSEABLE);
+
+                if (htp_kparams_solve_top_k_mask(sess, kq_mask, &top_blk_view, &sc_view, &blk_cells_view, &pick_view, add_t, &bp_kparams, /*block_pick=*/true)) {
+                    fused_block_pick = true;
+                    absorb_base = bp0;
+                }
+            }
+        }
+    }
+
     const ggml_tensor * first_node = ops[absorb_base].node;
-    const ggml_tensor * fused_nodes[6];
+    const ggml_tensor * fused_nodes[12];
     unsigned int n_fused = 0;
-    for (unsigned int k = absorb_base + 1; k < n_ops && n_fused < 6; ++k) {
+    for (unsigned int k = absorb_base + 1; k < n_ops && n_fused < 12; ++k) {
         fused_nodes[n_fused++] = ops[k].node;
     }
 
     htp_opnode & out = ops[absorb_base];
     out.dummy.clear();
-    const ggml_tensor * top_k_ptr = out.add_dummy(top_k_view);
     out.opcode  = HTP_OP_TOP_K_MASK;
     out.node    = first_node;
-    out.inputs  = { kq_mask, top_k_ptr };
     out.outputs = { add_t };
     memset(out.params, 0, sizeof(out.params));
-    out.set_kparams(kparams);
+    if (fused_block_pick) {
+        const ggml_tensor * top_blk_ptr   = out.add_dummy(top_blk_view);
+        const ggml_tensor * sc_ptr        = out.add_dummy(sc_view);
+        const ggml_tensor * blk_cells_ptr = out.add_dummy(blk_cells_view);
+        const ggml_tensor * pick_ptr      = out.add_dummy(pick_view);
+        out.inputs = { kq_mask, top_blk_ptr, sc_ptr, blk_cells_ptr, pick_ptr };
+        out.params[0] = 1;
+        out.set_kparams(bp_kparams);
+    } else {
+        const ggml_tensor * top_k_ptr = out.add_dummy(top_k_view);
+        out.inputs = { kq_mask, top_k_ptr };
+        out.set_kparams(kparams);
+    }
     out.fused.clear();
     for (unsigned int k = 0; k < n_fused; ++k) {
         out.fused.push_back(fused_nodes[k]);

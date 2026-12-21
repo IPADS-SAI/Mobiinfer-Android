@@ -1589,6 +1589,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
                 ggml_set_input(qsa->cell_blk);
             } else {
                 qsa->pick_idx = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, width, n_tps);
+                ggml_set_name(qsa->pick_idx, "qsa_block_pick_idx");
                 ggml_set_input(qsa->pick_idx);
             }
 
@@ -1850,7 +1851,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
         ggml_tensor * order          = ggml_argsort(ctx0, top_scores, GGML_SORT_ORDER_DESC);
         ggml_tensor * top_blk_3d     = ggml_reshape_3d(ctx0, top_blk, 1, k_blk, s_len);
         ggml_tensor * top_blk_sorted = ggml_get_rows(ctx0, top_blk_3d, order);
-        top_blk_sorted = ggml_reshape_2d(ctx0, top_blk_sorted, k_blk, s_len);
+        top_blk_sorted = ggml_reshape_1d(ctx0, top_blk_sorted, k_blk * s_len);
 
         // Step 3: Expand k_blk blocks -> k_blk*r candidate cell IDs and pick exact `width` cells.
         ggml_tensor * blk_cells_2d = ggml_reshape_2d(ctx0, inp->blk_cells, r, n_blocks);
