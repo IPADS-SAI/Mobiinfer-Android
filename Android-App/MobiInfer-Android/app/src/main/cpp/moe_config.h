@@ -148,9 +148,13 @@ struct DraftDefaultsInput {
     int  fallback_draft = 3;
 };
 
+inline int default_hc_group_norm(const DraftDefaultsInput & in) {
+    return in.is_dflash && in.qwen4 && in.is_q2k_layer ? 1 : 2;
+}
+
 inline int default_draft_n_max(const DraftDefaultsInput & in) {
     if (in.is_dflash) {
-        return in.qwen4 ? (in.is_q2k_layer ? 5 : 3) : 5;
+        return in.qwen4 ? (in.is_q2k_layer ? 6 : 3) : 5;
     }
     if (in.is_dspark && (in.sage || in.qwen35 || in.minicpm5)) {
         return 5;
@@ -190,10 +194,8 @@ inline float resolve_draft_p_min(float cfg_draft_p_min, float auto_p_min) {
 //     snapshots stay enabled. Sub-7 GB budgets stay at n_base=3 / n_max_cap=3.
 //   - Qwen3.5 Q2_K DSpark (>= 9 GB): starts at n_base=5, expands to n_max_cap=7 on high-confidence
 //     streaks (verify_rows=8 <= WINDOW_MAX_ROWS=8) with p_min_ext=0.45.
-//   - Qwen4 Q2_K DFlash2 (full budget, W~172): static n_max=5, p_min=0.00 is already Pareto-optimal
-//     (7-row verify adds MoE cost on zh_fib and prose p_min pruning loses accepted tokens on zh_qa),
-//     so adaptive length stays opt-in via LLAMA_SPEC_ADAPTIVE=1 while keeping fused/deferred process
-//     and multi-slot graph caching enabled.
+//   - Qwen4 Q2_K DFlash2 defaults to six drafts. I/O-aware depth control can
+//     still shorten individual steps independently of LLAMA_SPEC_ADAPTIVE.
 inline bool default_adaptive_draft_enabled(const DraftDefaultsInput & in) {
     return (in.is_dflash && in.qwen4 && !in.is_q2k_layer) ||
            (in.is_dspark && (in.qwen35 || in.minicpm5));
@@ -275,7 +277,7 @@ inline bool default_spec_ddtree_enabled(const DraftDefaultsInput & in, bool low_
 // Resolve DDTree total verify rows m (1 root + m-1 draft nodes).
 // Explicit runtime.json override [2, 8] wins; otherwise bind to draft_n_max + 1
 // clamped to [2, 6] so Q3_K/Q4_K narrow drafts (n_max=3 -> RS=3 -> m=4) satisfy
-// can_use_single_seq_tree() while Q2_K (n_max=5 -> RS=5 -> m=6) matches verify_rows=6.
+// can_use_single_seq_tree() while Q2_K keeps the six-row tree cap.
 inline int resolve_spec_ddtree_max_rows(int cfg_rows, int draft_n_max) {
     if (cfg_rows >= 2 && cfg_rows <= 8) {
         return cfg_rows;

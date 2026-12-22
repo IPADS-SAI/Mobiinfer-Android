@@ -1764,6 +1764,9 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             dft_in.sage           = sage;
             dft_in.is_q2k_layer   = is_q2k_layer;
             dft_in.fallback_draft = kMoeDefaultDraft;
+            if (!config.contains("hc_group_norm")) {
+                cfg_hc_group_norm = mobiinfer::default_hc_group_norm(dft_in);
+            }
             const int default_n_base = mobiinfer::default_draft_n_max(dft_in);
             const int adapt_tri = mobiinfer::android_env_tribool("LLAMA_SPEC_ADAPTIVE");
             const bool adapt_disabled = (adapt_tri == 0);
