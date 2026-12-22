@@ -3559,8 +3559,10 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
     int32_t n_embd        = 0;
     int32_t num_proposals = 7;
     std::vector<uint32_t> aux_cap_lids; // target capture layers (target_layer_ids[i] + 1)
+    std::array<uint32_t, 5> qsa_lids = { 23, 27, 31, 35, 39 };
     uint32_t gdn_lid_0 = 34;
     uint32_t gdn_lid_1 = 38;
+    bool     use_qsa_topk_tap = true;
 
     struct seq_state {
         bool valid_prev = false;
@@ -3569,6 +3571,8 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
         std::vector<float> gdn_bnd_34; // [3 * n_embd]
         std::vector<float> gdn_bnd_38; // [3 * n_embd]
         int32_t gdn_bnd_valid[3] = { 0, 0, 0 };
+        int32_t qsa_n_kv = -1;
+        std::array<std::vector<int32_t>, 5> qsa_sel_slots;
         llama_pos last_pos = -1;
     };
 
@@ -3617,7 +3621,24 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
             }
         }
 
-        // Configure target post-HC layer-input capture on {20,24,28,32,36} U {34,38} + final post-HC embeddings
+        uint32_t n_qsa = 0;
+        const int32_t * qsa_tgt = llama_model_dspine_qsa_target_layers(model_dft, &n_qsa);
+        if (qsa_tgt && n_qsa >= 5) {
+            for (int i = 0; i < 5; ++i) {
+                qsa_lids[i] = (uint32_t) qsa_tgt[i];
+            }
+        }
+
+        if (const char * env_qt = std::getenv("LLAMA_DSPINE_QSA_TOPK_TAP")) {
+            char * end = nullptr;
+            const long v = std::strtol(env_qt, &end, 10);
+            if (end != env_qt && *end == '\0' && v == 0) {
+                use_qsa_topk_tap = false;
+            }
+        }
+
+        // Configure target post-HC layer-input capture on {20,24,28,32,36} U {34,38},
+        // final post-HC embeddings, and sparse QSA indexer top-k capture on {23,27,31,35,39}
         llama_set_embeddings(ctx_tgt, true);
         llama_set_embeddings_layer_inp_post_hc(ctx_tgt, true);
         for (uint32_t lid : aux_cap_lids) {
@@ -3625,6 +3646,11 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
         }
         llama_set_embeddings_layer_inp(ctx_tgt, gdn_lid_0, true);
         llama_set_embeddings_layer_inp(ctx_tgt, gdn_lid_1, true);
+        if (use_qsa_topk_tap) {
+            for (uint32_t lid : qsa_lids) {
+                llama_set_qsa_topk_capture(ctx_tgt, lid, true);
+            }
+        }
         llama_sched_reserve(ctx_tgt);
 
         seq_states.resize(n_seq);
@@ -3655,6 +3681,10 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
         std::fill(st.gdn_bnd_34.begin(), st.gdn_bnd_34.end(), 0.0f);
         std::fill(st.gdn_bnd_38.begin(), st.gdn_bnd_38.end(), 0.0f);
         st.gdn_bnd_valid[0] = st.gdn_bnd_valid[1] = st.gdn_bnd_valid[2] = 0;
+        st.qsa_n_kv = -1;
+        for (auto & slots : st.qsa_sel_slots) {
+            slots.clear();
+        }
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & /*prompt*/) override {
@@ -3750,6 +3780,45 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
                     std::memcpy(st.h_prev.data(), embd_row, H * sizeof(float));
                     st.valid_prev = true;
                 }
+
+                // Capture exact target QSA indexer top-k cell indices when sparse QSA ran (L_c > 2048)
+                st.qsa_n_kv = -1;
+                if (use_qsa_topk_tap) {
+                    std::array<const int32_t *, 5> tk_ptrs = {};
+                    std::array<uint32_t, 5>        tk_w    = {};
+                    bool all_sparse = true;
+                    for (int li = 0; li < 5; ++li) {
+                        tk_ptrs[li] = llama_get_qsa_topk_ith(ctx_tgt, qsa_lids[li], last_src, &tk_w[li]);
+                        if (!tk_ptrs[li] || tk_w[li] == 0) {
+                            all_sparse = false;
+                            break;
+                        }
+                    }
+                    if (all_sparse) {
+                        constexpr int32_t k_sel_cap = 2048;
+                        int32_t min_n = k_sel_cap;
+                        for (int li = 0; li < 5; ++li) {
+                            auto & dst = st.qsa_sel_slots[li];
+                            dst.clear();
+                            dst.reserve(std::min<uint32_t>(tk_w[li], (uint32_t) k_sel_cap));
+                            std::unordered_set<int32_t> seen;
+                            seen.reserve((size_t) std::min<uint32_t>(tk_w[li], (uint32_t) k_sel_cap) * 2);
+                            for (uint32_t k = 0; k < tk_w[li] && (int32_t) dst.size() < k_sel_cap; ++k) {
+                                const int32_t cell = tk_ptrs[li][k];
+                                if (cell >= 0 && seen.insert(cell).second) {
+                                    dst.push_back(cell);
+                                }
+                            }
+                            min_n = std::min<int32_t>(min_n, (int32_t) dst.size());
+                        }
+                        if (min_n > 0) {
+                            for (int li = 0; li < 5; ++li) {
+                                st.qsa_sel_slots[li].resize((size_t) min_n);
+                            }
+                            st.qsa_n_kv = min_n;
+                        }
+                    }
+                }
             }
             if (batch.pos) {
                 st.last_pos = batch.pos[last_r];
@@ -3792,7 +3861,12 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
             for (int k = 0; k < 3; ++k) {
                 inp.gdn_bnd_valid[k] = st.gdn_bnd_valid[k];
             }
-            inp.qsa_n_kv      = -1; // read directly from live target KV cells
+            inp.qsa_n_kv      = st.qsa_n_kv;
+            if (st.qsa_n_kv > 0) {
+                for (int li = 0; li < 5; ++li) {
+                    inp.qsa_sel_slots[li] = st.qsa_sel_slots[li].data();
+                }
+            }
             inp.use_ext_clsm  = false;
             inp.tail_steps    = -1; // default (or LLAMA_DSPINE_TAIL_STEPS env override)
             inp.pass1_topk    = -1; // default (or LLAMA_DSPINE_TOPK_CAND env override)

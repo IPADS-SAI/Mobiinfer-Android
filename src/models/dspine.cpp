@@ -1,5 +1,6 @@
 #include "models.h"
 
+#include "ggml-cpu.h"
 #include "llama-context.h"
 #include "llama-ext.h"
 #include "llama-impl.h"
@@ -9,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cinttypes>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -156,17 +158,31 @@ public:
         upload_bnd(t_gdn_bnd_34, state->gdn_bnd_34);
         upload_bnd(t_gdn_bnd_38, state->gdn_bnd_38);
 
-        // QSA attention mask: [n_sel + n_prop, n_prop]
-        // Prefix [0..n_sel-1] always visible (0.0f); in-block j <= i visible, j > i is -inf.
+        // QSA attention mask: [qsa_n_kv + n_prop, n_prop]
+        // Active prefix [0..n_valid-1] visible (0.0f); padded bucket tail [n_valid..qsa_n_kv-1] masked (-inf);
+        // in-block j <= i visible (0.0f), j > i masked (-inf).
         {
-            const int64_t n_tot = qsa_n_kv + n_prop;
+            const int64_t n_valid = std::min<int64_t>(state->qsa_n_kv, qsa_n_kv);
+            const int64_t n_tot   = qsa_n_kv + n_prop;
             std::vector<float> mask(n_tot * n_prop, 0.0f);
             for (int64_t i = 0; i < n_prop; ++i) {
+                for (int64_t j = n_valid; j < qsa_n_kv; ++j) {
+                    mask[i * n_tot + j] = -INFINITY;
+                }
                 for (int64_t j = i + 1; j < n_prop; ++j) {
                     mask[i * n_tot + (qsa_n_kv + j)] = -INFINITY;
                 }
             }
-            ggml_backend_tensor_set(t_qsa_mask, mask.data(), 0, mask.size() * sizeof(float));
+            if (t_qsa_mask) {
+                ggml_backend_tensor_set(t_qsa_mask, mask.data(), 0, mask.size() * sizeof(float));
+            }
+            if (t_qsa_mask_f16) {
+                std::vector<ggml_fp16_t> mask_f16(mask.size());
+                for (size_t idx = 0; idx < mask.size(); ++idx) {
+                    mask_f16[idx] = ggml_fp32_to_fp16(mask[idx]);
+                }
+                ggml_backend_tensor_set(t_qsa_mask_f16, mask_f16.data(), 0, mask_f16.size() * sizeof(ggml_fp16_t));
+            }
         }
 
         // QSP-Bridge 8-head causal ALiBi mask: [n_prop, n_prop, qsp_nh]
@@ -221,13 +237,33 @@ public:
                 }
             }
         } else if (qsa_n_kv > 0) {
+            const int64_t n_valid = std::min<int64_t>(state->qsa_n_kv, qsa_n_kv);
+            std::vector<int32_t> cells(qsa_n_kv, 0);
             for (int li = 0; li < 5; ++li) {
                 if (t_qsa_cells[li] != nullptr) {
-                    GGML_ASSERT((int64_t) state->qsa_sel_slots[li].size() == qsa_n_kv);
-                    ggml_backend_tensor_set(t_qsa_cells[li], state->qsa_sel_slots[li].data(),
+                    GGML_ASSERT((int64_t) state->qsa_sel_slots[li].size() >= n_valid);
+                    const int32_t pad_cell = (n_valid > 0) ? state->qsa_sel_slots[li][0] : 0;
+                    if (n_valid > 0) {
+                        std::memcpy(cells.data(), state->qsa_sel_slots[li].data(), (size_t) n_valid * sizeof(int32_t));
+                    }
+                    for (int64_t j = n_valid; j < qsa_n_kv; ++j) {
+                        cells[j] = pad_cell;
+                    }
+                    ggml_backend_tensor_set(t_qsa_cells[li], cells.data(),
                                             0, (size_t) qsa_n_kv * sizeof(int32_t));
                 }
             }
+        }
+
+        if (t_gdn_rows != nullptr) {
+            const int32_t raw_cell = std::max<int32_t>(0, state->gdn_cell);
+            const int32_t slot     = state->gdn_from_snap ? std::max<int32_t>(0, raw_cell - 1) : raw_cell;
+            const int32_t base     = slot * 4096;
+            std::vector<int32_t> rows(4096);
+            for (int32_t r = 0; r < 4096; ++r) {
+                rows[r] = base + r;
+            }
+            ggml_backend_tensor_set(t_gdn_rows, rows.data(), 0, rows.size() * sizeof(int32_t));
         }
     }
 
@@ -254,7 +290,8 @@ public:
     ggml_tensor * t_aux_prev   = nullptr; // F32 [n_embd, 5]
     ggml_tensor * t_gdn_bnd_34 = nullptr; // F32 [n_embd, 3]
     ggml_tensor * t_gdn_bnd_38 = nullptr; // F32 [n_embd, 3]
-    ggml_tensor * t_qsa_mask   = nullptr; // F32 [qsa_n_kv + n_prop, n_prop]
+    ggml_tensor * t_qsa_mask     = nullptr; // F32 [qsa_n_kv + n_prop, n_prop]
+    ggml_tensor * t_qsa_mask_f16 = nullptr; // F16 [qsa_n_kv + n_prop, n_prop] (for FLASH_ATTN_EXT)
     ggml_tensor * t_qsp_alibi  = nullptr; // F32 [n_prop, n_prop, qsp_nh]
     ggml_tensor * t_tail_alibi = nullptr; // F32 [n_prop, n_prop, tail_nh]
 
@@ -262,6 +299,7 @@ public:
     std::array<ggml_tensor *, 5> t_qsa_k_ext = {}; // F32 [256, 2, qsa_n_kv]
     std::array<ggml_tensor *, 5> t_qsa_v_ext = {}; // F32 [256, 2, qsa_n_kv]
     std::array<ggml_tensor *, 2> t_gdn_s_ext = {}; // F32 [128, 128, 32, 1]
+    ggml_tensor *                t_gdn_rows  = nullptr; // I32 [4096] dynamic GDN state row indices (when n_rs > 1)
 };
 
 } // namespace
@@ -525,15 +563,19 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
     const int64_t k_cand      = params.dspine_pass1_topk > 0 ? params.dspine_pass1_topk : (int64_t) hparams.dspine_pass1_topk_cand;
     const bool    no_bridge   = params.dspine_no_bridge;
     const bool    use_ext     = params.dspine_use_ext_clsm;
-    const bool    has_gdn     = params.dspine_has_gdn_state;
-    const float   eps         = hparams.f_norm_rms_eps;
+    const bool    has_gdn        = params.dspine_has_gdn_state;
+    const int32_t qsa_fa_mode    = params.dspine_qsa_fa_mode;
+    const bool    has_core_cache = params.dspine_has_core_cache;
+    const float   eps            = hparams.f_norm_rms_eps;
 
     // Shared target embeddings & LM head (zero weight duplication)
     GGML_ASSERT(cparams.ctx_other != nullptr && "DSpine2 requires target context (ctx_other) for shared tok_embd and lm_head");
     const llama_model * model_tgt = llama_get_model(cparams.ctx_other);
     GGML_ASSERT(model_tgt != nullptr && model_tgt->tok_embd != nullptr && model_tgt->output != nullptr);
 
-    ggml_tensor * tok_embd     = model_tgt->tok_embd;
+    ggml_tensor * tok_embd     = (params.dspine_has_tok_embd_dev && st.t_tok_embd_dev != nullptr)
+            ? st.t_tok_embd_dev
+            : model_tgt->tok_embd;
     ggml_tensor * lm_head_full = model_tgt->output;
     ggml_tensor * lm_head_p1   = model.output != nullptr ? model.output : lm_head_full;
     ggml_tensor * sl_ids       = ds.shortlist_ids;
@@ -560,7 +602,14 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
     inp->t_aux_prev   = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, H, 5);
     inp->t_gdn_bnd_34 = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, H, 3);
     inp->t_gdn_bnd_38 = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, H, 3);
-    inp->t_qsa_mask   = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_tot_kv, B);
+    if (qsa_fa_mode < 2) {
+        inp->t_qsa_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_tot_kv, B);
+        ggml_set_input(inp->t_qsa_mask);
+    }
+    if (qsa_fa_mode >= 1) {
+        inp->t_qsa_mask_f16 = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_tot_kv, B);
+        ggml_set_input(inp->t_qsa_mask_f16);
+    }
     ggml_set_input(inp->t_anc_tok);
     ggml_set_input(inp->t_pos);
     ggml_set_input(inp->t_valid_prev);
@@ -568,7 +617,6 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
     ggml_set_input(inp->t_aux_prev);
     ggml_set_input(inp->t_gdn_bnd_34);
     ggml_set_input(inp->t_gdn_bnd_38);
-    ggml_set_input(inp->t_qsa_mask);
 
     if (!no_bridge) {
         inp->t_qsp_alibi = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, B, B, qsp_nh);
@@ -598,6 +646,13 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
         for (int li = 0; li < n_layer; ++li) {
             inp->t_qsa_cells[li] = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, qsa_n_kv);
             ggml_set_input(inp->t_qsa_cells[li]);
+        }
+    }
+    if (!use_ext && has_gdn && tgt_recr != nullptr) {
+        ggml_tensor * s34 = tgt_recr->s_l.at(34);
+        if (params.dspine_gdn_from_snap || (s34 != nullptr && s34->ne[1] > 1)) {
+            inp->t_gdn_rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4096);
+            ggml_set_input(inp->t_gdn_rows);
         }
     }
 
@@ -652,13 +707,19 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
     ggml_tensor * h         = ggml_add(ctx0, ggml_concat(ctx0, h_slot0, h_slots16, 1), ctx_deltas[0]); // [H, 7]
     ggml_tensor * hn        = build_rms_norm_w(ctx0, h, model.layers[0].attn_norm, eps);               // [H, 7]
 
-    // Pre-gather QSP-Bridge core rows once before the layer loop (reused across all 4 hops)
-    ggml_tensor * lm_core   = nullptr;
+    // Use persistent pre-materialized QSP-Bridge core tables when cached (zero per-step gather/transpose),
+    // falling back to per-step get_rows only when caching is explicitly disabled.
+    ggml_tensor * lm_core    = nullptr;
     ggml_tensor * emb_core_t = nullptr;
     if (!no_bridge) {
-        lm_core = ggml_get_rows(ctx0, lm_head_full, ds.bridge_core_ids); // [H, 8192]
-        ggml_tensor * emb_core = ggml_get_rows(ctx0, tok_embd, ds.bridge_core_ids); // [H, 8192]
-        emb_core_t = ggml_cont(ctx0, ggml_transpose(ctx0, emb_core)); // [8192, H]
+        if (has_core_cache && st.t_lm_core != nullptr && st.t_emb_core_t != nullptr) {
+            lm_core    = st.t_lm_core;
+            emb_core_t = st.t_emb_core_t;
+        } else {
+            lm_core = ggml_get_rows(ctx0, lm_head_full, ds.bridge_core_ids); // [H, 8192]
+            ggml_tensor * emb_core = ggml_get_rows(ctx0, tok_embd, ds.bridge_core_ids); // [H, 8192]
+            emb_core_t = ggml_cont(ctx0, ggml_transpose(ctx0, emb_core)); // [8192, H]
+        }
     }
 
     // --- 2. Five-Layer Backbone (QSA + CLSM GDN + Dense SwiGLU + QSP-Bridge) ---
@@ -666,23 +727,45 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
     ggml_tensor * u_spine   = nullptr;
     ggml_tensor * e_in_last = nullptr;
 
+    ggml_tensor * s0_cached[2] = { nullptr, nullptr };
     auto get_gdn_state = [&](int32_t target_lid) -> ggml_tensor * {
         const int gi = (target_lid == 34) ? 0 : 1;
+        if (s0_cached[gi] != nullptr) {
+            return s0_cached[gi];
+        }
+        ggml_tensor * s_out = nullptr;
         if (use_ext) {
             if (!has_gdn || inp->t_gdn_s_ext[gi] == nullptr) {
-                return ggml_repeat_4d(ctx0, ggml_scale(ctx0, inp->t_valid_prev, 0.0f), 128, 128, 32, 1);
+                s_out = ggml_repeat_4d(ctx0, ggml_scale(ctx0, inp->t_valid_prev, 0.0f), 128, 128, 32, 1);
+            } else {
+                s_out = inp->t_gdn_s_ext[gi];
             }
-            return inp->t_gdn_s_ext[gi];
+        } else if (!has_gdn || tgt_recr == nullptr) {
+            s_out = ggml_repeat_4d(ctx0, ggml_scale(ctx0, inp->t_valid_prev, 0.0f), 128, 128, 32, 1);
+        } else {
+            ggml_tensor * s_all  = tgt_recr->s_l.at(target_lid);
+            ggml_tensor * s_snap = ((size_t) target_lid < tgt_recr->s_snap_l.size()) ? tgt_recr->s_snap_l[target_lid] : nullptr;
+            GGML_ASSERT(s_all != nullptr);
+            const int64_t s_elems = 128 * 128 * 32;
+            GGML_ASSERT(s_all->ne[0] == s_elems);
+            if (params.dspine_gdn_from_snap && s_snap != nullptr) {
+                // FP16 rollback snapshot planes (rows 0..n_rs_seq-1 correspond to gdn_cell 1..n_rs_seq):
+                // flat GET_ROWS upcasts F16 -> F32 natively on HTP/CPU without rebuilding across cells.
+                GGML_ASSERT(inp->t_gdn_rows != nullptr);
+                ggml_tensor * s_2d   = ggml_reshape_2d(ctx0, s_snap, 128, 4096 * s_snap->ne[1]);
+                ggml_tensor * s_gath = ggml_get_rows(ctx0, s_2d, inp->t_gdn_rows); // F32 [128, 4096]
+                s_out = ggml_reshape_4d(ctx0, s_gath, 128, 128, 32, 1);
+            } else if (s_all->ne[1] == 1) {
+                s_out = ggml_reshape_4d(ctx0, s_all, 128, 128, 32, 1);
+            } else {
+                GGML_ASSERT(inp->t_gdn_rows != nullptr);
+                ggml_tensor * s_2d   = ggml_reshape_2d(ctx0, s_all, 128, 4096 * s_all->ne[1]);
+                ggml_tensor * s_gath = ggml_get_rows(ctx0, s_2d, inp->t_gdn_rows); // F32 [128, 4096]
+                s_out = ggml_reshape_4d(ctx0, s_gath, 128, 128, 32, 1);
+            }
         }
-        if (!has_gdn || params.dspine_gdn_cell < 0 || !st.valid_prev) {
-            return ggml_repeat_4d(ctx0, ggml_scale(ctx0, inp->t_valid_prev, 0.0f), 128, 128, 32, 1);
-        }
-        ggml_tensor * s_all = tgt_recr->s_l.at(target_lid);
-        GGML_ASSERT(s_all != nullptr);
-        const int64_t s_elems = 128 * 128 * 32;
-        GGML_ASSERT(s_all->ne[0] == s_elems);
-        ggml_tensor * s_row = ggml_view_1d(ctx0, s_all, s_elems, (size_t) params.dspine_gdn_cell * s_all->nb[1]);
-        return ggml_reshape_4d(ctx0, s_row, 128, 128, 32, 1);
+        s0_cached[gi] = s_out;
+        return s_out;
     };
 
     for (int li = 0; li < n_layer; ++li) {
@@ -756,44 +839,77 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
         ggml_tensor * Q_p    = ggml_permute(ctx0, Q,     0, 2, 1, 3); // [n_hd, B, n_head]
         ggml_tensor * K_p    = ggml_permute(ctx0, K_all, 0, 2, 1, 3); // [n_hd, n_tot_kv, n_head_kv]
         ggml_tensor * V_p    = ggml_permute(ctx0, V_all, 0, 2, 1, 3); // [n_hd, n_tot_kv, n_head_kv]
-        ggml_tensor * V_t    = ggml_cont(ctx0, ggml_transpose(ctx0, V_p)); // [n_tot_kv, n_hd, n_head_kv]
 
-        const float kq_scale = 1.0f / std::sqrt((float) n_hd); // 0.0625
-        ggml_tensor * scores = ggml_add(ctx0,
-                ggml_scale(ctx0, ggml_mul_mat(ctx0, K_p, Q_p), kq_scale),
-                inp->t_qsa_mask); // [n_tot_kv, B, n_head]
-
-        const int32_t gmode = ds.gdn_modes[li];
-        // Compute exact lse_kv = sc_max - log(p_max) on all 5 layers so learned attention sinks
-        // avoid ggml_soft_max_add_sinks (which has src2 != nullptr and falls back to CPU on Hexagon HTP).
-        ggml_tensor * probs_kv  = ggml_soft_max(ctx0, scores); // [n_tot_kv, B, n_head]
-        ggml_tensor * O_kv      = ggml_mul_mat(ctx0, V_t, probs_kv); // [n_hd, B, n_head]
-
-        const int64_t bh = B * n_head;
-        ggml_tensor * sc_2d   = ggml_reshape_2d(ctx0, scores,   n_tot_kv, bh);
-        ggml_tensor * pr_2d   = ggml_reshape_2d(ctx0, probs_kv, n_tot_kv, bh);
-        ggml_tensor * arg_max = ggml_argmax(ctx0, sc_2d); // I32 [bh]
-        ggml_tensor * idx_2d  = ggml_reshape_2d(ctx0, arg_max, 1, bh);
-
-        ggml_tensor * sc_max = ggml_reshape_1d(ctx0,
-                ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, sc_2d, 1, n_tot_kv, bh), idx_2d), bh);
-        ggml_tensor * p_max  = ggml_reshape_1d(ctx0,
-                ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, pr_2d, 1, n_tot_kv, bh), idx_2d), bh);
-        ggml_tensor * lse_kv = ggml_reshape_2d(ctx0, ggml_sub(ctx0, sc_max, ggml_log(ctx0, p_max)), B, n_head); // [B, n_head]
-
-        ggml_tensor * lse_minus_s = ggml_sub(ctx0, lse_kv, ggml_reshape_2d(ctx0, layer.attn_sinks, 1, n_head)); // [B, n_head]
-        ggml_tensor * w_kv        = ggml_sigmoid(ctx0, lse_minus_s); // 1 - p_sink
-        ggml_tensor * O_sink      = ggml_mul(ctx0, O_kv, ggml_reshape_3d(ctx0, w_kv, 1, B, n_head));
-
+        const float   kq_scale  = 1.0f / std::sqrt((float) n_hd); // 0.0625
+        const int32_t gmode     = ds.gdn_modes[li];
+        ggml_tensor * O_flat    = nullptr;
         ggml_tensor * qsa_stats = nullptr;
-        if (gmode > 0) {
-            ggml_tensor * p_sink     = ggml_sigmoid(ctx0, ggml_scale(ctx0, lse_minus_s, -1.0f)); // [B, n_head]
-            ggml_tensor * p_sink_t   = ggml_cont(ctx0, ggml_transpose(ctx0, p_sink)); // [n_head, B]
-            ggml_tensor * tanh_lse_t = ggml_tanh(ctx0, ggml_scale(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, lse_kv)), 0.1f)); // [n_head, B]
-            qsa_stats = ggml_concat(ctx0, p_sink_t, tanh_lse_t, 0); // [2*n_head, B]
+
+        if (qsa_fa_mode >= 1 && gmode == 0) {
+            // Layers 0 & 1 need no qsa_stats -> direct FLASH_ATTN_EXT with learned sinks
+            // (single HMX kernel on Hexagon HTP, zero [n_tot_kv, B, n_head] score materialization).
+            ggml_tensor * Q_c   = ggml_cont(ctx0, Q_p);
+            ggml_tensor * K_f16 = ggml_cast(ctx0, ggml_cont(ctx0, K_p), GGML_TYPE_F16);
+            ggml_tensor * V_f16 = ggml_cast(ctx0, ggml_cont(ctx0, V_p), GGML_TYPE_F16);
+            ggml_tensor * O_fa  = ggml_flash_attn_ext(ctx0, Q_c, K_f16, V_f16, inp->t_qsa_mask_f16, kq_scale, 0.0f, 0.0f);
+            ggml_flash_attn_ext_add_sinks(O_fa, layer.attn_sinks);
+            O_flat = ggml_reshape_2d(ctx0, O_fa, n_hd * n_head, B);
+        } else if (qsa_fa_mode >= 2 && gmode > 0) {
+            // Experimental dual-FA norm-ratio path on Layers 2..4 (O_sink = w_kv * O_kv):
+            // recovers w_kv = ||O_sink||_2 / ||O_kv||_2 and lse_kv = s_sink + log(w_kv / (1 - w_kv)).
+            ggml_tensor * Q_c   = ggml_cont(ctx0, Q_p);
+            ggml_tensor * K_f16 = ggml_cast(ctx0, ggml_cont(ctx0, K_p), GGML_TYPE_F16);
+            ggml_tensor * V_f16 = ggml_cast(ctx0, ggml_cont(ctx0, V_p), GGML_TYPE_F16);
+            ggml_tensor * O_kv_fa = ggml_flash_attn_ext(ctx0, Q_c, K_f16, V_f16, inp->t_qsa_mask_f16, kq_scale, 0.0f, 0.0f);
+            ggml_tensor * O_sk_fa = ggml_flash_attn_ext(ctx0, Q_c, K_f16, V_f16, inp->t_qsa_mask_f16, kq_scale, 0.0f, 0.0f);
+            ggml_flash_attn_ext_add_sinks(O_sk_fa, layer.attn_sinks);
+
+            ggml_tensor * sq_kv   = ggml_clamp(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, O_kv_fa)), 1.0e-12f, 1.0e30f);
+            ggml_tensor * sq_sk   = ggml_sum_rows(ctx0, ggml_sqr(ctx0, O_sk_fa));
+            ggml_tensor * w_kv_t  = ggml_reshape_2d(ctx0,
+                    ggml_clamp(ctx0, ggml_sqrt(ctx0, ggml_div(ctx0, sq_sk, sq_kv)), 1.0e-6f, 1.0f - 1.0e-6f),
+                    n_head, B);
+            ggml_tensor * p_sink_t   = ggml_scale_bias(ctx0, w_kv_t, -1.0f, 1.0f); // 1 - w_kv
+            ggml_tensor * lse_kv_t   = ggml_add(ctx0, ggml_sub(ctx0, ggml_log(ctx0, w_kv_t), ggml_log(ctx0, p_sink_t)), layer.attn_sinks);
+            ggml_tensor * tanh_lse_t = ggml_tanh(ctx0, ggml_scale(ctx0, lse_kv_t, 0.1f));
+            qsa_stats = ggml_concat(ctx0, p_sink_t, tanh_lse_t, 0);
+            O_flat    = ggml_reshape_2d(ctx0, O_sk_fa, n_hd * n_head, B);
+        } else {
+            // Exact explicit QSA + lse_kv = sc_max - log(p_max) (100% native on Hexagon HTP, zero CPU fallback).
+            ggml_tensor * V_t    = ggml_cont(ctx0, ggml_transpose(ctx0, V_p)); // [n_tot_kv, n_hd, n_head_kv]
+            ggml_tensor * scores = ggml_add(ctx0,
+                    ggml_scale(ctx0, ggml_mul_mat(ctx0, K_p, Q_p), kq_scale),
+                    inp->t_qsa_mask); // [n_tot_kv, B, n_head]
+
+            ggml_tensor * probs_kv  = ggml_soft_max(ctx0, scores); // [n_tot_kv, B, n_head]
+            ggml_tensor * O_kv      = ggml_mul_mat(ctx0, V_t, probs_kv); // [n_hd, B, n_head]
+
+            const int64_t bh = B * n_head;
+            ggml_tensor * sc_2d   = ggml_reshape_2d(ctx0, scores,   n_tot_kv, bh);
+            ggml_tensor * pr_2d   = ggml_reshape_2d(ctx0, probs_kv, n_tot_kv, bh);
+            ggml_tensor * arg_max = ggml_argmax(ctx0, sc_2d); // I32 [bh]
+            ggml_tensor * idx_2d  = ggml_reshape_2d(ctx0, arg_max, 1, bh);
+
+            ggml_tensor * sc_max = ggml_reshape_1d(ctx0,
+                    ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, sc_2d, 1, n_tot_kv, bh), idx_2d), bh);
+            ggml_tensor * p_max  = ggml_reshape_1d(ctx0,
+                    ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, pr_2d, 1, n_tot_kv, bh), idx_2d), bh);
+            ggml_tensor * lse_kv = ggml_reshape_2d(ctx0, ggml_sub(ctx0, sc_max, ggml_log(ctx0, p_max)), B, n_head); // [B, n_head]
+
+            ggml_tensor * lse_minus_s = ggml_sub(ctx0, lse_kv, ggml_reshape_2d(ctx0, layer.attn_sinks, 1, n_head)); // [B, n_head]
+            ggml_tensor * w_kv        = ggml_sigmoid(ctx0, lse_minus_s); // 1 - p_sink
+            ggml_tensor * O_sink      = ggml_mul(ctx0, O_kv, ggml_reshape_3d(ctx0, w_kv, 1, B, n_head));
+
+            if (gmode > 0) {
+                ggml_tensor * p_sink     = ggml_sigmoid(ctx0, ggml_scale(ctx0, lse_minus_s, -1.0f)); // [B, n_head]
+                ggml_tensor * p_sink_t   = ggml_cont(ctx0, ggml_transpose(ctx0, p_sink)); // [n_head, B]
+                ggml_tensor * tanh_lse_t = ggml_tanh(ctx0, ggml_scale(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, lse_kv)), 0.1f)); // [n_head, B]
+                qsa_stats = ggml_concat(ctx0, p_sink_t, tanh_lse_t, 0); // [2*n_head, B]
+            }
+
+            O_flat = ggml_reshape_2d(ctx0, ggml_cont(ctx0, ggml_permute(ctx0, O_sink, 0, 2, 1, 3)), n_hd * n_head, B);
         }
 
-        ggml_tensor * O_flat   = ggml_reshape_2d(ctx0, ggml_cont(ctx0, ggml_permute(ctx0, O_sink, 0, 2, 1, 3)), n_hd * n_head, B);
         ggml_tensor * ao_heads = ggml_mul(ctx0, O_flat, ggml_sigmoid(ctx0, Q_gate));
         ggml_tensor * ao       = ggml_mul_mat(ctx0, layer.wo, ao_heads); // [H, B]
         ao = ggml_add(ctx0, ao, ggml_mul_mat(ctx0, dl.qsa_oadapt_up,
@@ -1017,28 +1133,72 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
         return;
     }
 
-    // Extract top-K_cand candidate token IDs per slot
+    // Extract top-K_cand candidate local indices per slot (in [0, V_head - 1])
     const int64_t k_eff = std::min<int64_t>(k_cand, p1_logits->ne[0]);
     ggml_tensor * p1_cand_local = ggml_top_k(ctx0, p1_logits, (int) k_eff); // I32 [k_eff, B]
-    ggml_tensor * p1_cand_ids   = p1_cand_local;
-    if (sl_ids != nullptr) {
-        ggml_tensor * sl_2d = ggml_reshape_2d(ctx0, sl_ids, 1, sl_ids->ne[0]);
-        p1_cand_ids = ggml_reshape_2d(ctx0,
+    ggml_tensor * sl_2d = (sl_ids != nullptr)
+            ? ggml_reshape_2d(ctx0, sl_ids, 1, sl_ids->ne[0])
+            : nullptr;
+
+    // Check whether lm_head_p1's buffer supports GET_ROWS directly (e.g. true on Hexagon HTP tiled
+    // Q4_0 and flat CPU buffers; false on CPU_REPACK extra buffer types which only support MUL_MAT).
+    auto tensor_supports_get_rows = [](ggml_tensor * w) -> bool {
+        if (w == nullptr || w->buffer == nullptr) {
+            return w != nullptr;
+        }
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(w->buffer);
+        ggml_backend_dev_t dev = buft ? ggml_backend_buft_get_device(buft) : nullptr;
+        if (dev == nullptr) {
+            return true;
+        }
+        ggml_tensor dummy_idx = {};
+        dummy_idx.type  = GGML_TYPE_I32;
+        dummy_idx.ne[0] = 1; dummy_idx.ne[1] = 1; dummy_idx.ne[2] = 1; dummy_idx.ne[3] = 1;
+        dummy_idx.nb[0] = sizeof(int32_t);
+        dummy_idx.nb[1] = sizeof(int32_t);
+        dummy_idx.nb[2] = sizeof(int32_t);
+        dummy_idx.nb[3] = sizeof(int32_t);
+
+        ggml_tensor dummy_op = {};
+        dummy_op.op     = GGML_OP_GET_ROWS;
+        dummy_op.type   = GGML_TYPE_F32;
+        dummy_op.ne[0]  = w->ne[0]; dummy_op.ne[1] = 1; dummy_op.ne[2] = 1; dummy_op.ne[3] = 1;
+        dummy_op.nb[0]  = sizeof(float);
+        dummy_op.nb[1]  = (size_t) w->ne[0] * sizeof(float);
+        dummy_op.nb[2]  = dummy_op.nb[1];
+        dummy_op.nb[3]  = dummy_op.nb[1];
+        dummy_op.src[0] = w;
+        dummy_op.src[1] = &dummy_idx;
+        return ggml_backend_dev_supports_op(dev, &dummy_op);
+    };
+
+    const bool use_p1_for_tail = (sl_2d != nullptr) && tensor_supports_get_rows(lm_head_p1);
+    ggml_tensor * p1_cand_global = nullptr;
+    if (sl_2d != nullptr && !use_p1_for_tail) {
+        p1_cand_global = ggml_reshape_2d(ctx0,
                 ggml_get_rows(ctx0, sl_2d, ggml_reshape_1d(ctx0, p1_cand_local, k_eff * B)),
                 k_eff, B);
     }
 
     // --- 4. CausalTailCorrector Walk (0..tail_steps-1) ---
+    // When a shortlist head supports GET_ROWS (e.g. Hexagon HTP tiled Q4_0), all Pass-1 top-K
+    // candidate scoring and s > 0 feedback read lm_head_p1 via local indices with zero hops to
+    // lm_head_full. When lm_head_p1 is in a MUL_MAT-only buffer (e.g. CPU_REPACK), fall back cleanly
+    // to lm_head_full via mapped global IDs.
     const bool use_innov = (u_spine != nullptr && e_in_last != nullptr);
-    ggml_tensor * cur_tok = inp->t_anc_tok; // I32 [1]
-    ggml_tensor * k_hist  = nullptr;        // [tail_hd, s+1, tail_nh]
-    ggml_tensor * v_hist  = nullptr;        // [tail_hd, s+1, tail_nh]
-    ggml_tensor * out_cat = nullptr;        // I32 [B]
+    ggml_tensor * cur_tok   = inp->t_anc_tok; // I32 [1] (global vocab ID)
+    ggml_tensor * cur_local = nullptr;        // I32 [1] (local index into lm_head_p1 for s > 0)
+    ggml_tensor * w_anc     = ggml_get_rows(ctx0, lm_head_full, inp->t_anc_tok); // [H, 1]
+    ggml_tensor * k_hist    = nullptr;        // [tail_hd, s+1, tail_nh]
+    ggml_tensor * v_hist    = nullptr;        // [tail_hd, s+1, tail_nh]
+    ggml_tensor * out_cat   = nullptr;        // I32 [B]
 
     for (int32_t s = 0; s < tail_steps; ++s) {
         ggml_tensor * hs = ggml_cont(ctx0, ggml_view_2d(ctx0, h_raw, H, 1, h_raw->nb[1], (size_t) s * h_raw->nb[1]));
-        ggml_tensor * e  = ggml_get_rows(ctx0, tok_embd,     cur_tok); // [H, 1]
-        ggml_tensor * w  = ggml_get_rows(ctx0, lm_head_full, cur_tok); // [H, 1]
+        ggml_tensor * e  = (s == 0) ? raw_e_a : ggml_get_rows(ctx0, tok_embd, cur_tok); // [H, 1]
+        ggml_tensor * w  = (s == 0) ? w_anc
+                : (use_p1_for_tail ? ggml_get_rows(ctx0, lm_head_p1, cur_local)
+                                   : ggml_get_rows(ctx0, lm_head_full, cur_tok)); // [H, 1]
 
         ggml_tensor * h_base = hs;
         if (use_innov) {
@@ -1086,16 +1246,22 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
         ggml_tensor * pfx_del = ggml_mul_mat(ctx0, ds.tail_pfx_o, ao_t); // [H, 1]
         ggml_tensor * fin_h   = ggml_add(ctx0, m_s, pfx_del);            // [H, 1]
 
-        ggml_tensor * cids_s  = ggml_cont_1d(ctx0, ggml_view_2d(ctx0, p1_cand_ids, k_eff, 1,
-                p1_cand_ids->nb[1], (size_t) s * p1_cand_ids->nb[1]), k_eff); // I32 [k_eff]
-        ggml_tensor * cand_w  = ggml_get_rows(ctx0, lm_head_full, cids_s);    // [H, k_eff]
-        ggml_tensor * cand_sc = ggml_mul_mat(ctx0, cand_w, fin_h);            // [k_eff, 1]
-        ggml_tensor * best_i  = ggml_argmax(ctx0, cand_sc);                   // I32 [1]
-        ggml_tensor * best_t  = ggml_reshape_1d(ctx0,
+        ggml_tensor * cand_src  = use_p1_for_tail ? lm_head_p1 : lm_head_full;
+        ggml_tensor * cand_pool = (sl_2d != nullptr && !use_p1_for_tail) ? p1_cand_global : p1_cand_local;
+        ggml_tensor * cids_s    = ggml_cont_1d(ctx0, ggml_view_2d(ctx0, cand_pool, k_eff, 1,
+                cand_pool->nb[1], (size_t) s * cand_pool->nb[1]), k_eff); // I32 [k_eff]
+        ggml_tensor * cand_w  = ggml_get_rows(ctx0, cand_src, cids_s);    // [H, k_eff]
+        ggml_tensor * cand_sc = ggml_mul_mat(ctx0, cand_w, fin_h);        // [k_eff, 1]
+        ggml_tensor * best_i  = ggml_argmax(ctx0, cand_sc);               // I32 [1]
+        ggml_tensor * best_p  = ggml_reshape_1d(ctx0,
                 ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, cids_s, 1, k_eff), best_i), 1); // I32 [1]
+        ggml_tensor * best_t  = use_p1_for_tail
+                ? ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, sl_2d, best_p), 1)
+                : best_p; // I32 [1]
 
-        cur_tok = best_t;
-        out_cat = out_cat ? ggml_concat(ctx0, out_cat, best_t, 0) : best_t;
+        cur_local = use_p1_for_tail ? best_p : nullptr;
+        cur_tok   = best_t;
+        out_cat   = out_cat ? ggml_concat(ctx0, out_cat, best_t, 0) : best_t;
     }
 
     // Any remaining slots beyond tail_steps keep Pass-1 argmax (exact match to ablation hook)
@@ -1146,6 +1312,264 @@ const int32_t * llama_model_dspine_gdn_target_layers(const struct llama_model * 
     return model->dspine.gdn_target_layers.data();
 }
 
+bool llama_context::dspine_ensure_core_cache(const llama_model * model_tgt) {
+    auto & st = dspine_step_state;
+    const auto & ds = model.dspine;
+    if (!model_tgt || !model_tgt->tok_embd || !model_tgt->output || !ds.bridge_core_ids) {
+        return false;
+    }
+
+    // Determine desired persistent core dtype:
+    // - Quantized drafts (e.g. Q4_0) default to Q4_0 (~18 MiB total for lm_core + emb_core_t, 7x less DDR BW than F32)
+    // - Full-precision drafts (F16/BF16/F32) default to F16 (~64 MiB total, exact F16 parity)
+    // - LLAMA_DSPINE_CORE_TYPE=off|f16|q8_0|q4_0 overrides cleanly for A/B benchmarking.
+    const ggml_type wq_type = (!model.layers.empty() && model.layers[0].wq) ? model.layers[0].wq->type : GGML_TYPE_F16;
+    const bool draft_is_fp = (wq_type == GGML_TYPE_F16 || wq_type == GGML_TYPE_BF16 || wq_type == GGML_TYPE_F32);
+    ggml_type want_type = draft_is_fp ? GGML_TYPE_F16 : GGML_TYPE_Q4_0;
+
+    if (const char * env_ct = std::getenv("LLAMA_DSPINE_CORE_TYPE")) {
+        if (std::strcmp(env_ct, "off") == 0 || std::strcmp(env_ct, "0") == 0) {
+            st.t_lm_core    = nullptr;
+            st.t_emb_core_t = nullptr;
+            st.core_buf.reset();
+            st.core_ctx.reset();
+            st.core_tgt_model = nullptr;
+            st.core_type      = GGML_TYPE_COUNT;
+            return false;
+        } else if (std::strcmp(env_ct, "f16") == 0 || std::strcmp(env_ct, "F16") == 0) {
+            want_type = GGML_TYPE_F16;
+        } else if (std::strcmp(env_ct, "q8_0") == 0 || std::strcmp(env_ct, "Q8_0") == 0) {
+            want_type = GGML_TYPE_Q8_0;
+        } else if (std::strcmp(env_ct, "q4_0") == 0 || std::strcmp(env_ct, "Q4_0") == 0) {
+            want_type = GGML_TYPE_Q4_0;
+        }
+    }
+
+    if (st.t_lm_core != nullptr && st.t_emb_core_t != nullptr &&
+        st.core_tgt_model == model_tgt && st.core_type == want_type) {
+        return true;
+    }
+
+    const int64_t t_start = ggml_time_us();
+    const int64_t H       = model.hparams.n_embd;
+    const int64_t core_k  = ds.bridge_core_ids->ne[0];
+
+    // Materialize lm_core [H, core_k] and emb_core_t [core_k, H] once via a tiny 3-node helper graph
+    // on the draft scheduler so quantized or backend-tiled target tables decode transparently.
+    sched_reserve();
+    synchronize();
+    graph_cache_invalidate();
+    ggml_backend_sched_reset(sched.get());
+
+    const size_t meta_bytes = ggml_tensor_overhead() * 16 + ggml_graph_overhead_custom(16, false);
+    std::vector<uint8_t> meta_buf(meta_bytes);
+    ggml_init_params init_p = { meta_buf.size(), meta_buf.data(), /*no_alloc=*/ true };
+    ggml_context_ptr tmp_ctx(ggml_init(init_p));
+    if (!tmp_ctx) {
+        return false;
+    }
+
+    ggml_cgraph * gf = ggml_new_graph_custom(tmp_ctx.get(), 16, false);
+    ggml_tensor * lm_f32    = ggml_get_rows(tmp_ctx.get(), model_tgt->output,   ds.bridge_core_ids); // [H, core_k]
+    ggml_tensor * emb_f32   = ggml_get_rows(tmp_ctx.get(), model_tgt->tok_embd, ds.bridge_core_ids); // [H, core_k]
+    ggml_tensor * emb_t_f32 = ggml_cont(tmp_ctx.get(), ggml_transpose(tmp_ctx.get(), emb_f32));      // [core_k, H]
+    ggml_set_output(lm_f32);
+    ggml_set_output(emb_t_f32);
+    ggml_build_forward_expand(gf, lm_f32);
+    ggml_build_forward_expand(gf, emb_t_f32);
+
+    if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+        ggml_backend_sched_reset(sched.get());
+        LLAMA_LOG_WARN("%s: failed to allocate helper graph for persistent core tables; falling back to per-step gather\n", __func__);
+        return false;
+    }
+
+    const ggml_status status = graph_compute(gf, /*batched=*/ false);
+    ggml_backend_sched_synchronize(sched.get());
+    if (status != GGML_STATUS_SUCCESS) {
+        ggml_backend_sched_reset(sched.get());
+        LLAMA_LOG_WARN("%s: helper graph compute failed (%d); falling back to per-step gather\n", __func__, (int) status);
+        return false;
+    }
+
+    std::vector<float> lm_host((size_t) H * (size_t) core_k);
+    std::vector<float> emb_t_host((size_t) core_k * (size_t) H);
+    ggml_backend_tensor_get(lm_f32,    lm_host.data(),    0, lm_host.size()    * sizeof(float));
+    ggml_backend_tensor_get(emb_t_f32, emb_t_host.data(), 0, emb_t_host.size() * sizeof(float));
+
+    // Clear helper graph from scheduler before destroying tmp_ctx
+    ggml_backend_sched_reset(sched.get());
+    graph_cache_invalidate();
+
+    // Allocate persistent device weight tensors on the draft layer-0 backend (auto-repacked on Hexagon HTP)
+    ggml_backend_dev_t dev = model.dev_layer(0);
+    ggml_backend_buffer_type_t buft = dev
+        ? ggml_backend_dev_buffer_type(dev)
+        : ((!model.layers.empty() && model.layers[0].wq && model.layers[0].wq->buffer)
+            ? ggml_backend_buffer_get_type(model.layers[0].wq->buffer)
+            : ggml_backend_cpu_buffer_type());
+
+    st.t_lm_core    = nullptr;
+    st.t_emb_core_t = nullptr;
+    st.core_buf.reset();
+    st.core_ctx.reset();
+
+    ggml_init_params core_init = { ggml_tensor_overhead() * 4, nullptr, /*no_alloc=*/ true };
+    st.core_ctx.reset(ggml_init(core_init));
+    if (!st.core_ctx) {
+        return false;
+    }
+
+    ggml_tensor * t_lm  = ggml_new_tensor_2d(st.core_ctx.get(), want_type, H, core_k);
+    ggml_tensor * t_emb = ggml_new_tensor_2d(st.core_ctx.get(), want_type, core_k, H);
+    ggml_set_name(t_lm,  "dspine.bridge_lm_core");
+    ggml_set_name(t_emb, "dspine.bridge_emb_core_t");
+
+    st.core_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(st.core_ctx.get(), buft));
+    if (!st.core_buf) {
+        st.core_ctx.reset();
+        LLAMA_LOG_WARN("%s: failed to allocate persistent core buffer on %s\n", __func__, ggml_backend_buft_name(buft));
+        return false;
+    }
+
+    auto upload_converted = [&](ggml_tensor * dst, const std::vector<float> & src, int64_t nrows, int64_t ncols) {
+        if (want_type == GGML_TYPE_F16) {
+            std::vector<ggml_fp16_t> tmp(src.size());
+            for (size_t i = 0; i < src.size(); ++i) {
+                tmp[i] = ggml_fp32_to_fp16(src[i]);
+            }
+            ggml_backend_tensor_set(dst, tmp.data(), 0, tmp.size() * sizeof(ggml_fp16_t));
+        } else {
+            const size_t nbytes = ggml_row_size(want_type, ncols) * (size_t) nrows;
+            std::vector<uint8_t> qbuf(nbytes);
+            ggml_quantize_chunk(want_type, src.data(), qbuf.data(), 0, nrows, ncols, nullptr);
+            ggml_backend_tensor_set(dst, qbuf.data(), 0, nbytes);
+        }
+    };
+
+    upload_converted(t_lm,  lm_host,    core_k, H);
+    upload_converted(t_emb, emb_t_host, H, core_k);
+
+    st.t_lm_core      = t_lm;
+    st.t_emb_core_t   = t_emb;
+    st.core_tgt_model = model_tgt;
+    st.core_type      = want_type;
+
+    const double mb = (double) ggml_backend_buffer_get_size(st.core_buf.get()) / (1024.0 * 1024.0);
+    const double ms = (double) (ggml_time_us() - t_start) / 1000.0;
+    LLAMA_LOG_INFO("%s: materialized persistent lm_core [%" PRId64 ", %" PRId64 "] + emb_core_t [%" PRId64 ", %" PRId64 "] "
+            "(type=%s, buft=%s, %.2f MiB) in %.1f ms\n",
+            __func__, H, core_k, core_k, H, ggml_type_name(want_type), ggml_backend_buft_name(buft), mb, ms);
+    return true;
+}
+
+bool llama_context::dspine_ensure_tok_embd_dev(const llama_model * model_tgt) {
+    auto & st = dspine_step_state;
+    if (!model_tgt || !model_tgt->tok_embd) {
+        return false;
+    }
+
+    if (const char * env_e = std::getenv("LLAMA_DSPINE_EMB_ON_DEV")) {
+        if (std::strcmp(env_e, "0") == 0 || std::strcmp(env_e, "off") == 0) {
+            st.t_tok_embd_dev = nullptr;
+            st.emb_buf.reset();
+            st.emb_ctx.reset();
+            st.emb_tgt_model = nullptr;
+            return false;
+        }
+    }
+
+    if (st.t_tok_embd_dev != nullptr && st.emb_tgt_model == model_tgt) {
+        return true;
+    }
+
+    ggml_backend_dev_t dev = model.dev_layer(0);
+    if (!dev) {
+        return false;
+    }
+    ggml_backend_buffer_type_t dev_buft = ggml_backend_dev_buffer_type(dev);
+    if (!dev_buft || ggml_backend_buft_is_host(dev_buft)) {
+        // Draft already executes on host CPU; share target tok_embd directly with zero extra RAM.
+        return false;
+    }
+
+    ggml_tensor * src_emb = model_tgt->tok_embd;
+    if (src_emb->buffer != nullptr) {
+        ggml_backend_buffer_type_t src_buft = ggml_backend_buffer_get_type(src_emb->buffer);
+        if (src_buft && !ggml_backend_buft_is_host(src_buft) && ggml_backend_buft_get_device(src_buft) == dev) {
+            // Target tok_embd already resides on the same accelerator device.
+            return false;
+        }
+    }
+
+    const int64_t t_start = ggml_time_us();
+    st.t_tok_embd_dev = nullptr;
+    st.emb_buf.reset();
+    st.emb_ctx.reset();
+
+    ggml_init_params emb_init = { ggml_tensor_overhead() * 2, nullptr, /*no_alloc=*/ true };
+    st.emb_ctx.reset(ggml_init(emb_init));
+    if (!st.emb_ctx) {
+        return false;
+    }
+
+    ggml_tensor * t_emb = ggml_new_tensor_2d(st.emb_ctx.get(), src_emb->type, src_emb->ne[0], src_emb->ne[1]);
+    // Prefix with "cache_" so backends that auto-tile weight tensors keep this lookup table flat
+    // (contiguous per-row GET_ROWS with zero repack latency and zero tile padding).
+    ggml_set_name(t_emb, "cache_dspine_tok_embd");
+
+    // Verify device backend natively supports GET_ROWS on this flat tensor before committing memory
+    ggml_tensor dummy_idx = {};
+    dummy_idx.type  = GGML_TYPE_I32;
+    dummy_idx.ne[0] = 1; dummy_idx.ne[1] = 1; dummy_idx.ne[2] = 1; dummy_idx.ne[3] = 1;
+    dummy_idx.nb[0] = sizeof(int32_t); dummy_idx.nb[1] = sizeof(int32_t);
+    dummy_idx.nb[2] = sizeof(int32_t); dummy_idx.nb[3] = sizeof(int32_t);
+    ggml_tensor dummy_op = {};
+    dummy_op.op     = GGML_OP_GET_ROWS;
+    dummy_op.type   = GGML_TYPE_F32;
+    dummy_op.ne[0]  = t_emb->ne[0]; dummy_op.ne[1] = 1; dummy_op.ne[2] = 1; dummy_op.ne[3] = 1;
+    dummy_op.nb[0]  = sizeof(float);
+    dummy_op.nb[1]  = (size_t) t_emb->ne[0] * sizeof(float);
+    dummy_op.nb[2]  = dummy_op.nb[1];
+    dummy_op.nb[3]  = dummy_op.nb[1];
+    dummy_op.src[0] = t_emb;
+    dummy_op.src[1] = &dummy_idx;
+    if (!ggml_backend_dev_supports_op(dev, &dummy_op)) {
+        st.emb_ctx.reset();
+        LLAMA_LOG_WARN("%s: device %s does not support flat GET_ROWS on %s; keeping host tok_embd\n",
+                __func__, ggml_backend_dev_name(dev), ggml_type_name(src_emb->type));
+        return false;
+    }
+
+    st.emb_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(st.emb_ctx.get(), dev_buft));
+    if (!st.emb_buf) {
+        st.emb_ctx.reset();
+        LLAMA_LOG_WARN("%s: failed to allocate %.2f MiB on %s for device tok_embd mirror\n",
+                __func__, (double) ggml_nbytes(t_emb) / (1024.0 * 1024.0), ggml_backend_buft_name(dev_buft));
+        return false;
+    }
+
+    const size_t nbytes = ggml_nbytes(src_emb);
+    if (src_emb->data != nullptr && src_emb->buffer != nullptr &&
+        ggml_backend_buft_is_host(ggml_backend_buffer_get_type(src_emb->buffer))) {
+        ggml_backend_tensor_set(t_emb, src_emb->data, 0, nbytes);
+    } else {
+        std::vector<uint8_t> raw(nbytes);
+        ggml_backend_tensor_get(src_emb, raw.data(), 0, nbytes);
+        ggml_backend_tensor_set(t_emb, raw.data(), 0, nbytes);
+    }
+
+    st.t_tok_embd_dev = t_emb;
+    st.emb_tgt_model  = model_tgt;
+
+    const double mb = (double) ggml_backend_buffer_get_size(st.emb_buf.get()) / (1024.0 * 1024.0);
+    const double ms = (double) (ggml_time_us() - t_start) / 1000.0;
+    LLAMA_LOG_INFO("%s: staged persistent %s [%" PRId64 ", %" PRId64 "] (type=%s, buft=%s, %.2f MiB) in %.1f ms\n",
+            __func__, t_emb->name, t_emb->ne[0], t_emb->ne[1], ggml_type_name(t_emb->type),
+            ggml_backend_buft_name(dev_buft), mb, ms);
+    return true;
+}
+
 int32_t llama_context::dspine_draft_step(
         const llama_dspine_step_input * inp,
         llama_token                   * out_tokens,
@@ -1180,12 +1604,29 @@ int32_t llama_context::dspine_draft_step(
     int32_t ts = parse_env_int("LLAMA_DSPINE_TAIL_STEPS", inp->tail_steps >= 0 ? inp->tail_steps : n_prop);
     st.tail_steps = std::clamp<int32_t>(ts, 0, n_prop);
 
-    const int32_t k_default = inp->pass1_topk > 0 ? inp->pass1_topk : (int32_t) model.hparams.dspine_pass1_topk_cand;
+    const int32_t k_meta    = (int32_t) model.hparams.dspine_pass1_topk_cand;
+    const int32_t k_default = inp->pass1_topk > 0 ? inp->pass1_topk
+            : (inp->capture_debug ? k_meta : std::min<int32_t>(k_meta, 256));
     const int32_t k_parsed  = parse_env_int("LLAMA_DSPINE_TOPK_CAND", k_default);
     st.pass1_topk = k_parsed > 0 ? k_parsed : k_default;
 
     if (parse_env_int("LLAMA_DSPINE_NO_BRIDGE", 0) != 0) {
         st.no_bridge = true;
+    }
+
+    // QSA Flash-Attention mode: 0 = explicit all 5L, 1 (default) = FLASH_ATTN_EXT+sinks on L0-1 + exact lse_kv on L2-4,
+    // 2 = FLASH_ATTN_EXT on all 5L (dual-FA norm-ratio lse_kv recovery on L2-4).
+    const int32_t default_fa_mode = cparams.flash_attn ? 1 : 0;
+    st.qsa_fa_mode = std::clamp<int32_t>(parse_env_int("LLAMA_DSPINE_QSA_FA", default_fa_mode), 0, 2);
+
+    // Stage device-resident flat token_embd mirror (collapses accelerator<->CPU splits) and
+    // pre-materialize persistent QSP-Bridge core tables once on draft backend.
+    if (cparams.ctx_other != nullptr) {
+        const llama_model * model_tgt = llama_get_model(cparams.ctx_other);
+        dspine_ensure_tok_embd_dev(model_tgt);
+        if (!st.no_bridge) {
+            dspine_ensure_core_cache(model_tgt);
+        }
     }
 
     if (inp->h_prev != nullptr) {
@@ -1221,6 +1662,7 @@ int32_t llama_context::dspine_draft_step(
         st.gdn_s_ext[0]  = inp->gdn_s_ext[0];
         st.gdn_s_ext[1]  = inp->gdn_s_ext[1];
         st.has_gdn_state = (inp->gdn_s_ext[0] != nullptr || inp->gdn_s_ext[1] != nullptr);
+        st.gdn_from_snap = false;
         st.gdn_cell      = 0;
     } else {
         GGML_ASSERT(cparams.ctx_other != nullptr);
@@ -1260,11 +1702,30 @@ int32_t llama_context::dspine_draft_step(
 
         st.gdn_cell      = tgt_recr->find_seq_cell(inp->seq_id);
         st.has_gdn_state = (st.gdn_cell >= 0 && inp->valid_prev);
+        ggml_tensor * s34_snap = (tgt_recr->s_snap_l.size() > 34) ? tgt_recr->s_snap_l[34] : nullptr;
+        st.gdn_from_snap = (st.has_gdn_state && st.gdn_cell > 0 && s34_snap != nullptr);
     }
+
+    // Bucket QSA prefix KV capacity into fixed power-of-two total-KV tiers so graph reuse hits ~99%
+    // across decoding steps instead of rebuilding/reallocating every step as L_c increments.
+    auto bucket_qsa_n_kv = [&](int32_t n_kv) -> int32_t {
+        if (inp->use_ext_clsm || n_kv <= 0 || parse_env_int("LLAMA_DSPINE_QSA_BUCKET", 1) == 0) {
+            return n_kv;
+        }
+        static constexpr int32_t k_buckets[] = { 57, 121, 249, 505, 1017, 2048 };
+        for (int32_t b : k_buckets) {
+            if (n_kv <= b) {
+                return b;
+            }
+        }
+        return n_kv;
+    };
+    st.qsa_n_kv_cap = bucket_qsa_n_kv(st.qsa_n_kv);
 
     sched_reserve();
 
     // Build a 1-token dummy ubatch; all real DSpine2 inputs are uploaded by llm_graph_input_dspine.
+    // Keep b_equal_seqs = false so llm_graph_params::allow_reuse() does not require ubatch.data.
     llama_token  dummy_tok  = inp->anc_tok;
     llama_pos    dummy_pos  = inp->anc_pos;
     int32_t      dummy_nseq = 1;
@@ -1273,7 +1734,7 @@ int32_t llama_context::dspine_draft_step(
     int8_t       dummy_out  = 0;
 
     llama_ubatch ubatch = {};
-    ubatch.b_equal_seqs = true;
+    ubatch.b_equal_seqs = false;
     ubatch.n_tokens     = 1;
     ubatch.n_seq_tokens = 1;
     ubatch.n_seqs       = 1;

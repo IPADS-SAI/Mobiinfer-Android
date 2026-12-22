@@ -983,6 +983,9 @@ void llm_graph_result::reset() {
     t_layer_inp.resize(LLAMA_MAX_LAYERS);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
 
+    t_qsa_topk.resize(LLAMA_MAX_LAYERS);
+    std::fill(t_qsa_topk.begin(), t_qsa_topk.end(), nullptr);
+
     t_sampled.clear();
     t_sampled_probs.clear();
     t_sampled_logits.clear();
@@ -1055,6 +1058,12 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
             if (embeddings_layer_inp[il]) {
                 GGML_ASSERT(t_layer_inp[il] != nullptr && "layer input tensor is null");
                 ggml_set_output(t_layer_inp[il]);
+            }
+        }
+        const auto & qsa_topk_cap = params.cparams.qsa_topk_capture;
+        for (size_t il = 0; il < qsa_topk_cap.size(); ++il) {
+            if (qsa_topk_cap[il] && t_qsa_topk[il] != nullptr) {
+                ggml_set_output(t_qsa_topk[il]);
             }
         }
     }

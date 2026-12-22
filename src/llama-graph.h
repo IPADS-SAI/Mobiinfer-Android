@@ -718,8 +718,11 @@ struct llm_graph_params {
     bool    dspine_no_bridge     = false;
     bool    dspine_use_ext_clsm  = false;
     bool    dspine_capture_debug = false;
-    bool    dspine_has_gdn_state = false;
-    int32_t dspine_gdn_cell      = -1;
+    bool    dspine_has_gdn_state    = false;
+    bool    dspine_gdn_from_snap    = false;
+    int32_t dspine_qsa_fa_mode      = 0;
+    bool    dspine_has_core_cache   = false;
+    bool    dspine_has_tok_embd_dev = false;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
@@ -851,7 +854,10 @@ struct llm_graph_params {
             dspine_use_ext_clsm == other.dspine_use_ext_clsm &&
             dspine_capture_debug == other.dspine_capture_debug &&
             dspine_has_gdn_state == other.dspine_has_gdn_state &&
-            dspine_gdn_cell == other.dspine_gdn_cell &&
+            dspine_gdn_from_snap == other.dspine_gdn_from_snap &&
+            dspine_qsa_fa_mode == other.dspine_qsa_fa_mode &&
+            dspine_has_core_cache == other.dspine_has_core_cache &&
+            dspine_has_tok_embd_dev == other.dspine_has_tok_embd_dev &&
             cross == other.cross;
     }
 };
@@ -885,6 +891,7 @@ public:
     ggml_tensor * get_h_pre_norm()  const { return t_h_pre_norm; }
 
     ggml_tensor * get_layer_inp(int il) const { return t_layer_inp[il]; }
+    ggml_tensor * get_qsa_topk (int il) const { return t_qsa_topk[il]; }
 
     ggml_cgraph  * get_gf()  const { return gf; }
     ggml_context * get_ctx() const { return ctx_compute.get(); }
@@ -931,6 +938,7 @@ public:
     ggml_tensor * t_h_pre_norm  = nullptr; // [n_embd, n_outputs] hidden state before final output norm
 
     std::vector<ggml_tensor *> t_layer_inp;
+    std::vector<ggml_tensor *> t_qsa_topk;
 
     std::map<llama_seq_id, ggml_tensor *> t_sampled_logits;
     std::map<llama_seq_id, ggml_tensor *> t_candidates;

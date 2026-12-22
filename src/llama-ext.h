@@ -345,3 +345,9 @@ LLAMA_API int32_t llama_dspine_draft_step(
 // Debug parity readback (valid after llama_dspine_draft_step with inp->capture_debug = true)
 LLAMA_API const float * llama_dspine_get_debug_h_raw    (const struct llama_context * ctx_dft, size_t * out_n);
 LLAMA_API const float * llama_dspine_get_debug_p1_logits(const struct llama_context * ctx_dft, size_t * out_n);
+
+// Target QSA indexer top-k cell index capture (for DSpine2 long-context L_c > 2048 CLSM QSA readers).
+// When enabled on target QSA layers (e.g. 23, 27, 31, 35, 39), captures the sparse indexer top-k
+// KV cell IDs for output rows whenever sparse QSA runs (returns nullptr with *out_width=0 in dense mode).
+LLAMA_API void            llama_set_qsa_topk_capture(struct llama_context * ctx, uint32_t lid, bool enable);
+LLAMA_API const int32_t * llama_get_qsa_topk_ith    (struct llama_context * ctx, uint32_t lid, int32_t i, uint32_t * out_width);

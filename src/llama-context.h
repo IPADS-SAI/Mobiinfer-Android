@@ -58,8 +58,27 @@ struct llama_dspine_step_state {
     bool         use_ext_clsm  = false;
     bool         capture_debug = false;
     int32_t      qsa_n_kv      = 0;
+    int32_t      qsa_n_kv_cap  = 0;
     bool         has_gdn_state = false;
+    bool         gdn_from_snap = false;
     int32_t      gdn_cell      = -1;
+    int32_t      qsa_fa_mode   = 1;
+
+    // Persistent QSP-Bridge core tables materialized once on draft weight backend (zero per-step gather/transpose)
+    ggml_context_ptr        core_ctx;
+    ggml_backend_buffer_ptr core_buf;
+    ggml_tensor *           t_lm_core      = nullptr; // [n_embd, core_k]
+    ggml_tensor *           t_emb_core_t   = nullptr; // [core_k, n_embd]
+    const llama_model *     core_tgt_model = nullptr;
+    ggml_type               core_type      = GGML_TYPE_COUNT;
+
+    // Optional device-resident mirror of target token_embd (flat, un-tiled) when draft runs on an
+    // accelerator backend (e.g. Hexagon HTP) while target token_embd resides on CPU host RAM.
+    // Eliminates CPU<->HTP graph splits on every bridge/tail embedding lookup.
+    ggml_context_ptr        emb_ctx;
+    ggml_backend_buffer_ptr emb_buf;
+    ggml_tensor *           t_tok_embd_dev = nullptr;
+    const llama_model *     emb_tgt_model  = nullptr;
 
     std::vector<float> h_prev;        // [n_embd]
     std::vector<float> aux_prev;      // [n_embd * 5]
@@ -190,6 +209,9 @@ struct llama_context {
     void set_embeddings_layer_inp_skip(bool skip) { embeddings_layer_inp_skip = skip; }
     bool get_embeddings_layer_inp_skip() const { return embeddings_layer_inp_skip; }
 
+    void            set_qsa_topk_capture(uint32_t lid, bool enable);
+    const int32_t * get_qsa_topk_ith    (uint32_t lid, int32_t i, uint32_t * out_width);
+
     // target aux LM-head rows (draft-pool A4, see llama-ext.h):
     // enable n_rows extra head rows per sequence (0 = disable), upload one sequence's rows and
     // read back the aux logits of the last decode. the aux rows never enter the batch.
@@ -213,6 +235,8 @@ struct llama_context {
     // DSpine2 per-step draft state & runner
     llama_dspine_step_state       & dspine_step()       { return dspine_step_state; }
     const llama_dspine_step_state & dspine_step() const { return dspine_step_state; }
+    bool    dspine_ensure_core_cache(const llama_model * model_tgt);
+    bool    dspine_ensure_tok_embd_dev(const llama_model * model_tgt);
     int32_t dspine_draft_step(const llama_dspine_step_input * inp, llama_token * out_tokens, int32_t max_out);
 
     // DFlash2 direct host chain selector
@@ -443,6 +467,8 @@ private:
     // async-copy enabled layer-input tensors (per cparams.output_layer_inp)
     // from backend into host-side embd_layer_inp buffers
     void extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens);
+    void extract_qsa_topk(const llm_graph_result * res, const llama_ubatch & ubatch,
+                          int64_t n_outputs_prev, int64_t n_outputs, int64_t n_outputs_all);
 
     // discard pending aux uploads/outputs after a failed/cancelled decode
     void aux_decode_abort();
@@ -530,6 +556,13 @@ private:
     // host buffers for output layer input embeddings, per layer
     // populated when cparams.output_layer_inp[il] is true
     std::vector<buffer_view<float>> embd_layer_inp;
+
+    struct qsa_topk_layer_out {
+        std::vector<int32_t> data;   // [n_outputs_all * width]
+        uint32_t             width  = 0;
+        uint32_t             n_rows = 0;
+    };
+    std::vector<qsa_topk_layer_out> qsa_topk_out;
 
     // target aux LM-head rows (draft-pool A4). Extra rows for the output head, uploaded from the
     // host and returned in a channel fully separate from logits/embd. The rows are not batch
