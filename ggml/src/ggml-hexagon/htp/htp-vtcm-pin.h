@@ -256,11 +256,13 @@ static inline bool htp_vtcm_pin_tensor_same_layout(const struct htp_tensor * a, 
            a->nb[0] == b->nb[0] && a->nb[1] == b->nb[1] && a->nb[2] == b->nb[2] && a->nb[3] == b->nb[3];
 }
 
+enum htp_coloc_up_status { HTP_COLOC_UP_INVALID, HTP_COLOC_UP_SKIP, HTP_COLOC_UP_FLUSH };
+
 // Recompute local octx_op_params[4..6] for HTP_MM_VARIANT_SWIGLU_MMID_COLOCATED given the
 // effective (possibly VTCM-pinned) gate tensor and optional incoming pin_in bank.
-// Returns true and populates *unpinned_up_ddr_out iff act_up remains in DDR and requires
+// Returns HTP_COLOC_UP_FLUSH and populates *unpinned_up_ddr_out iff act_up remains in DDR and requires
 // an explicit dcache flush before DMA execution.
-static inline bool htp_vtcm_pin_apply_coloc_up(
+static inline enum htp_coloc_up_status htp_vtcm_pin_apply_coloc_up(
         const struct htp_op_desc * op,
         const struct htp_tensor * tens,
         uint32_t n_tens,
@@ -268,14 +270,14 @@ static inline bool htp_vtcm_pin_apply_coloc_up(
         const struct htp_vtcm_pin_bank * pin_in,
         int32_t octx_op_params[HTP_OP_MAX_PARAMS],
         struct htp_tensor * unpinned_up_ddr_out) {
-    if (!eff_gate || !htp_vtcm_pin_op_is_coloc_swiglu(op)) {
-        return false;
+    if (!htp_vtcm_pin_op_is_coloc_swiglu(op)) {
+        return HTP_COLOC_UP_SKIP;
     }
     uint16_t gti = 0xffffu;
     uint64_t orig_up_va = 0u;
     uint32_t orig_up_sz = 0u;
-    if (!htp_vtcm_pin_op_resolve_coloc_up(op, tens, n_tens, &gti, &orig_up_va, &orig_up_sz)) {
-        return false;
+    if (!eff_gate || !htp_vtcm_pin_op_resolve_coloc_up(op, tens, n_tens, &gti, &orig_up_va, &orig_up_sz)) {
+        return HTP_COLOC_UP_INVALID;
     }
     const struct htp_tensor * pinned_up = NULL;
     if (pin_in) {
@@ -290,13 +292,14 @@ static inline bool htp_vtcm_pin_apply_coloc_up(
     const int64_t new_delta  = (int64_t) eff_up_va - (int64_t) eff_gate->data;
     htp_mm_pack_i64_params(octx_op_params, 4u, new_delta);
     octx_op_params[6] = pinned_up ? 1 : 0;
-    if (!pinned_up && unpinned_up_ddr_out) {
+    if (!pinned_up) {
+        if (!unpinned_up_ddr_out) return HTP_COLOC_UP_INVALID;
         *unpinned_up_ddr_out       = tens[gti];
         unpinned_up_ddr_out->data  = orig_up_va;
         unpinned_up_ddr_out->flags &= ~HTP_TENSOR_VTCM_PINNED;
-        return true;
+        return HTP_COLOC_UP_FLUSH;
     }
-    return false;
+    return HTP_COLOC_UP_SKIP;
 }
 
 // Plan transient VTCM pins produced by ops[p] and consumed exclusively by ops[p+1].
@@ -477,7 +480,8 @@ static inline void htp_vtcm_pin_plan_pair(
             if (di != 0xffffu && di < n_tens &&
                 htp_vtcm_pin_ranges_overlap(t->data, t->size, tens[di].data, tens[di].size)) {
                 const bool is_swiglu_act = cons_is_swiglu_mmid && cons_single_dst && i == 0u &&
-                    (found_s == 1 || found_s == 3 || found_s == (int) HTP_VTCM_PIN_SRC_COLOC_UP) &&
+                    ((const struct htp_mm_kernel_params *) cons->kernel_params)->n_hmx == 0 &&
+                    (found_s == 1 || (cons_is_coloc ? found_s == (int) HTP_VTCM_PIN_SRC_COLOC_UP : found_s == 3)) &&
                     tens[di].data <= t->data &&
                     tens[di].data + (uint64_t) tens[di].size >= t->data + (uint64_t) t->size;
                 if (is_swiglu_act) {

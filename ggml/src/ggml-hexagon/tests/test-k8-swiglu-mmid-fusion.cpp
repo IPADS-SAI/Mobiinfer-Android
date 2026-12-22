@@ -248,6 +248,7 @@ static void test_k8_swiglu_slab_n_positive(
     CHECK(ok, "%s: expected K=8 SWIGLU+SLAB_N fusion", label);
     CHECK(prev.opcode == HTP_OP_MUL_MAT_ID_SLAB_N, "%s: opcode SLAB_N", label);
     CHECK(prev.params[15] == HTP_MM_VARIANT_SWIGLU_MMID_COLOCATED, "%s: variant SWIGLU_MMID_COLOCATED", label);
+    CHECK(prev.name() == "SWIGLU+MUL_MAT_ID_SLAB_N", "%s: colocated fusion name", label);
     CHECK(prev.params[0] == op_param0, "%s: params[0] preserved", label);
     CHECK(prev.params[6] == 0, "%s: params[6] zeroed on host", label);
     CHECK(prev.inputs.size() == 10u, "%s: inputs.size == 10 == HTP_OP_MAX_INPUTS", label);
@@ -474,9 +475,9 @@ static void test_vtcm_pin_slab_nx_to_coloc_swiglu() {
         int32_t local_params[HTP_OP_MAX_PARAMS];
         std::memcpy(local_params, ops[1].params, sizeof(local_params));
         htp_tensor unpinned_up {};
-        const bool need_flush = htp_vtcm_pin_apply_coloc_up(
+        const auto up_status = htp_vtcm_pin_apply_coloc_up(
             &ops[1], tens, 12, &out_8m.slots[1].tens, &out_8m, local_params, &unpinned_up);
-        CHECK(!need_flush, "both VTCM-pinned -> zero coloc_up dcache flush");
+        CHECK(up_status == HTP_COLOC_UP_SKIP, "both VTCM-pinned -> zero coloc_up dcache flush");
         CHECK(local_params[6] == 1, "local_params[6] == 1 signals VTCM-pinned up");
         uint64_t resolved_up = 0u;
         CHECK(htp_mm_apply_va32_delta(out_8m.slots[1].tens.data, htp_mm_unpack_i64_params(local_params, 4u), &resolved_up),
@@ -515,9 +516,9 @@ static void test_vtcm_pin_slab_nx_to_coloc_swiglu() {
         std::memcpy(local_params, mc_ops[1].params, sizeof(local_params));
         htp_tensor unpinned_up {};
         // gate stays in DDR (&mc_tens[3]), up is in VTCM (out_mc.slots[0].tens)
-        const bool need_flush = htp_vtcm_pin_apply_coloc_up(
+        const auto up_status = htp_vtcm_pin_apply_coloc_up(
             &mc_ops[1], mc_tens, 12, &mc_tens[3], &out_mc, local_params, &unpinned_up);
-        CHECK(!need_flush && local_params[6] == 1, "up-only VTCM pin skips coloc_up flush and sets flag=1");
+        CHECK(up_status == HTP_COLOC_UP_SKIP && local_params[6] == 1, "up-only VTCM pin skips coloc_up flush and sets flag=1");
         uint64_t resolved_up = 0u;
         CHECK(htp_mm_apply_va32_delta(mc_tens[3].data, htp_mm_unpack_i64_params(local_params, 4u), &resolved_up) &&
               resolved_up == out_mc.slots[0].tens.data,
@@ -538,9 +539,9 @@ static void test_vtcm_pin_slab_nx_to_coloc_swiglu() {
         int32_t local_params[HTP_OP_MAX_PARAMS];
         std::memcpy(local_params, ops[1].params, sizeof(local_params));
         htp_tensor unpinned_up {};
-        const bool need_flush = htp_vtcm_pin_apply_coloc_up(
+        const auto up_status = htp_vtcm_pin_apply_coloc_up(
             &ops[1], tens, 12, &gate_only.slots[0].tens, &gate_only, local_params, &unpinned_up);
-        CHECK(need_flush && local_params[6] == 0, "gate-only VTCM pin flushes unpinned DDR up and clears flag");
+        CHECK(up_status == HTP_COLOC_UP_FLUSH && local_params[6] == 0, "gate-only VTCM pin flushes unpinned DDR up and clears flag");
         CHECK(unpinned_up.data == tens[2].data && (unpinned_up.flags & HTP_TENSOR_VTCM_PINNED) == 0,
               "unpinned_up descriptor points to exact DDR up address");
         uint32_t ds = 0, de = 0;
@@ -552,10 +553,21 @@ static void test_vtcm_pin_slab_nx_to_coloc_swiglu() {
 
         // Neither pinned: pin_in = NULL
         std::memcpy(local_params, ops[1].params, sizeof(local_params));
-        const bool need_flush_none = htp_vtcm_pin_apply_coloc_up(
+        const auto up_status_none = htp_vtcm_pin_apply_coloc_up(
             &ops[1], tens, 12, &tens[3], nullptr, local_params, &unpinned_up);
-        CHECK(need_flush_none && local_params[6] == 0 && unpinned_up.data == tens[2].data,
+        CHECK(up_status_none == HTP_COLOC_UP_FLUSH && local_params[6] == 0 && unpinned_up.data == tens[2].data,
               "neither pinned flushes DDR up and preserves orig delta");
+    }
+
+    {
+        htp_op_desc malformed = ops[1];
+        malformed.params[6] = 1;
+        int32_t local_params[HTP_OP_MAX_PARAMS];
+        std::memcpy(local_params, malformed.params, sizeof(local_params));
+        htp_tensor unpinned_up {};
+        CHECK(htp_vtcm_pin_apply_coloc_up(&malformed, tens, 12, &tens[3], nullptr,
+                                         local_params, &unpinned_up) == HTP_COLOC_UP_INVALID,
+              "wire cannot supply the DSP-local pin flag");
     }
 
     // 5. gallocr aliasing: down (t4, 384 KiB) completely covers BOTH up (t2) and gate (t3) in DDR!
@@ -568,6 +580,19 @@ static void test_vtcm_pin_slab_nx_to_coloc_swiglu() {
         htp_vtcm_pin_bank out_alias {};
         htp_vtcm_pin_plan_pair(ops, 3, 0, aliased, 12, vtcm_base, vtcm_8m, &empty_8m, &out_alias);
         CHECK(out_alias.count == 2u, "gallocr full down-over-gate/up alias STILL pins BOTH up + gate in VTCM");
+
+        htp_op_desc guarded[] = {ops[0], ops[1]};
+        htp_mm_kernel_params kp {};
+        std::memcpy(&kp, guarded[1].kernel_params, sizeof(kp));
+        kp.n_hmx = 1;
+        std::memcpy(guarded[1].kernel_params, &kp, sizeof(kp));
+        htp_vtcm_pin_plan_pair(guarded, 2, 0, aliased, 12, vtcm_base, vtcm_8m, &empty_8m, &out_alias);
+        CHECK(out_alias.count == 0u, "HMX cannot use the HVX alias exception");
+        guarded[1] = ops[1];
+        guarded[1].src[3] = 2;
+        htp_mm_pack_i64_params(guarded[1].params, 4u, 0x80000);
+        htp_vtcm_pin_plan_pair(guarded, 2, 0, aliased, 12, vtcm_base, vtcm_8m, &empty_8m, &out_alias);
+        CHECK(out_alias.count == 1u && out_alias.slots[0].ti == 3, "colocated slot 3 is not an activation");
 
         // Partial overlap of down with t2 (does NOT cover all of t2) -> fail-closed for t2!
         aliased[4].data = 0x10030000u; // starts halfway into t2 [0x10020000, 0x10038000)

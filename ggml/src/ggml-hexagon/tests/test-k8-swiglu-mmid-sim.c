@@ -194,6 +194,7 @@ static void init_sim_ctx(struct htp_context * ctx, dma_queue * main_dma, uint32_
     main_dma->mid_drains = 0; main_dma->push_cnt = 0;
     ctx->vtcm_base          = g_vtcm;
     ctx->vtcm_size          = vtcm_bytes;
+    ctx->vtcm_total_size    = vtcm_bytes;
     ctx->n_hvx              = (int) n_hvx;
     ctx->n_hvx_div          = init_fastdiv_values(n_hvx);
     ctx->dma[0]             = main_dma;
@@ -573,6 +574,7 @@ static void test_k8_swiglu_chain_and_vtcm_pin(void) {
         memset(pin_dn, 0x3C, out_bytes);
 
         init_sim_ctx(&ctx, &main_dma, nhvx, pin_out.low_offset);
+        ctx.vtcm_total_size = sim_vtcm;
         struct htp_ops_context octx_p0, octx_p1;
         htp_ops_context_reset(&octx_p0, &ctx);
         octx_p0.op = desc[0].opcode;
@@ -600,9 +602,9 @@ static void test_k8_swiglu_chain_and_vtcm_pin(void) {
         }
         octx_p1.dsts[0] = &tens[4];
         struct htp_tensor unpinned_up_ddr;
-        const bool need_up_flush = htp_vtcm_pin_apply_coloc_up(
+        const enum htp_coloc_up_status up_status = htp_vtcm_pin_apply_coloc_up(
             &desc[1], tens, 21u, octx_p1.src[1], &pin_out, octx_p1.op_params, &unpinned_up_ddr);
-        CHECK(!need_up_flush, "case %u up is VTCM-pinned -> zero coloc_up flush", (unsigned) ci);
+        CHECK(up_status == HTP_COLOC_UP_SKIP, "case %u up is VTCM-pinned -> zero coloc_up flush", (unsigned) ci);
 
         g_wq_calls = 0; g_wq_max_worker_cyc = 0; g_wq_sum_worker_cyc = 0;
         g_dma_bytes_total = 0; g_dma_pushes_total = 0;
@@ -724,6 +726,14 @@ static void test_dsp_fail_closed_guards(void) {
     octx.op_params[6] = 1;
     htp_mm_pack_i64_params(octx.op_params, 4u, (int64_t) (uintptr_t) g_vtcm - (int64_t) ta.data);
     CHECK(g_run_slab_n(&octx) == HTP_STATUS_INVAL_PARAMS, "guard 4: forged VTCM pin below vtcm_lo rejected");
+
+    ctx.vtcm_size -= 4096u;
+    const int64_t vtcm_end = (int64_t) (uintptr_t) g_vtcm + ctx.vtcm_total_size;
+    htp_mm_pack_i64_params(octx.op_params, 4u, vtcm_end - (int64_t) ta.data);
+    CHECK(g_run_slab_n(&octx) == HTP_STATUS_INVAL_PARAMS, "pin starts at allocation end");
+    htp_mm_pack_i64_params(octx.op_params, 4u, vtcm_end - 128 - (int64_t) ta.data);
+    CHECK(g_run_slab_n(&octx) == HTP_STATUS_INVAL_PARAMS, "pin crosses allocation end");
+    ctx.vtcm_size = ctx.vtcm_total_size;
 
     // Guard 5: slab_n_weights = 1 rejected
     octx.op_params[6] = 0;

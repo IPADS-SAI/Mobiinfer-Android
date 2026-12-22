@@ -744,6 +744,7 @@ static int vtcm_alloc(struct htp_context * ctx, uint64_t size_override) {
 
     ctx->vtcm_base          = (uint8_t *) vtcm_ptr;
     ctx->vtcm_size          = vtcm_size;
+    ctx->vtcm_total_size    = vtcm_size;
     ctx->vtcm_rctx          = rctx;
     atomic_store(&ctx->vtcm_valid, false);
     atomic_store(&ctx->vtcm_needs_release, false);
@@ -2268,7 +2269,12 @@ static int proc_op_req(struct htp_ops_context * octx, struct htp_buf_desc * bufs
     // the implicit colocated act_up (recomputing octx->op_params[4..6]), and flush its DDR
     // range from L2 dcache whenever act_up stays in DDR.
     struct htp_tensor coloc_up_ddr;
-    if (htp_vtcm_pin_apply_coloc_up(op, tens, n_tens, octx->src[1], pin_in, octx->op_params, &coloc_up_ddr)) {
+    const enum htp_coloc_up_status up_status = htp_vtcm_pin_apply_coloc_up(
+        op, tens, n_tens, octx->src[1], pin_in, octx->op_params, &coloc_up_ddr);
+    if (up_status == HTP_COLOC_UP_INVALID) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+    if (up_status == HTP_COLOC_UP_FLUSH) {
         const struct htp_tensor * coloc_up_ptr = &coloc_up_ddr;
         htp_dcache_flush_dirty_tensors(octx->ctx, &coloc_up_ptr, 1);
     }

@@ -10105,8 +10105,11 @@ static int op_matmul_id_impl(struct htp_ops_context * octx, bool slab) {
         act_up_coloc = *act;
         act_up_coloc.data = up_va;
         if (octx->op_params[6] == 1) {
-            const uint64_t vtcm_lo = (uint64_t) (uintptr_t) octx->ctx->vtcm_base + (uint64_t) octx->ctx->vtcm_size;
-            if (!octx->ctx->vtcm_base || (up_va & 127u) != 0u || up_va < vtcm_lo) {
+            const uint64_t vtcm_base = (uintptr_t) octx->ctx->vtcm_base;
+            const uint64_t vtcm_lo   = vtcm_base + octx->ctx->vtcm_size;
+            const uint64_t vtcm_hi   = vtcm_base + octx->ctx->vtcm_total_size;
+            if (!vtcm_base || (up_va & 127u) != 0u || up_va < vtcm_lo ||
+                up_va >= vtcm_hi || act->size > vtcm_hi - up_va) {
                 return HTP_STATUS_INVAL_PARAMS;
             }
             act_up_coloc.flags |= HTP_TENSOR_VTCM_PINNED;
