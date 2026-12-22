@@ -703,4 +703,9 @@
     <string name="crash_upload_in_progress">Uploading crash log…</string>
     <string name="crash_upload_success_toast">Crash log uploaded (#%1$s). Thank you!</string>
     <string name="crash_upload_failed_toast">Upload failed: %1$s (you can retry on next launch)</string>
+
+    <!-- One-time first-launch notice for Xiaomi / HyperOS devices -->
+    <string name="xiaomi_npu_mmap_notice_title">Notice for Xiaomi devices</string>
+    <string name="xiaomi_npu_mmap_notice_message">Xiaomi / HyperOS restricts NPU memory-mapping size, so the app may crash during use.\n\nElastic expert cache resizing has been turned off by default to improve stability; if crashes still occur, try lowering the memory budget or context length in Model Manager.</string>
+    <string name="xiaomi_npu_mmap_notice_ok">Got it</string>
 </resources>

@@ -699,4 +699,9 @@
     <string name="crash_upload_in_progress">正在上传崩溃日志…</string>
     <string name="crash_upload_success_toast">日志已上传（编号 #%1$s），感谢反馈！</string>
     <string name="crash_upload_failed_toast">日志上传失败：%1$s（下次启动可重试）</string>
+
+    <!-- One-time first-launch notice for Xiaomi / HyperOS devices -->
+    <string name="xiaomi_npu_mmap_notice_title">小米设备使用提示</string>
+    <string name="xiaomi_npu_mmap_notice_message">小米系统对 NPU 内存映射大小有限制，使用过程中可能会闪退。\n\n已为您默认关闭“弹性扩缩容”以提升稳定性；如仍遇到闪退，可在模型管理中适当调低内存预算或上下文长度。</string>
+    <string name="xiaomi_npu_mmap_notice_ok">我知道了</string>
 </resources>

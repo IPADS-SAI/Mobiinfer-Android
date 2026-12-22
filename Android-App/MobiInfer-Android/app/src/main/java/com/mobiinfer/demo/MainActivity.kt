@@ -239,6 +239,8 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    private var xiaomiNpuNoticeDialog: AlertDialog? = null
+
     private val crashReportCoordinator: CrashReportCoordinator by lazy {
         CrashReportCoordinator(activity = this)
     }
@@ -453,6 +455,29 @@ class MainActivity : AppCompatActivity() {
         // If the previous process run ended abnormally, ask for explicit consent
         // before uploading the sanitized crash/diagnostic log.
         crashReportCoordinator.checkAndPromptOnLaunch()
+
+        maybeShowXiaomiNpuMmapNotice()
+    }
+
+    private fun maybeShowXiaomiNpuMmapNotice() {
+        if (isFinishing || isDestroyed) return
+        if (!ModelPrefsStore.shouldShowXiaomiNpuMmapNotice(this)) return
+        if (xiaomiNpuNoticeDialog?.isShowing == true) return
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.xiaomi_npu_mmap_notice_title)
+            .setMessage(R.string.xiaomi_npu_mmap_notice_message)
+            .setPositiveButton(R.string.xiaomi_npu_mmap_notice_ok) { _, _ ->
+                ModelPrefsStore.markXiaomiNpuMmapNoticeShown(this)
+            }
+            .setOnCancelListener {
+                ModelPrefsStore.markXiaomiNpuMmapNoticeShown(this)
+            }
+            .setOnDismissListener {
+                xiaomiNpuNoticeDialog = null
+            }
+            .create()
+        xiaomiNpuNoticeDialog = dialog
+        dialog.show()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -4114,6 +4139,8 @@ class MainActivity : AppCompatActivity() {
         updateKeepScreenOn(false)
         otaUpdateCoordinator.dismissDialogs()
         crashReportCoordinator.dismissDialogs()
+        xiaomiNpuNoticeDialog?.dismiss()
+        xiaomiNpuNoticeDialog = null
         if (::localApiStatusCapsule.isInitialized) {
             localApiStatusCapsule.dismissDialogs()
         }

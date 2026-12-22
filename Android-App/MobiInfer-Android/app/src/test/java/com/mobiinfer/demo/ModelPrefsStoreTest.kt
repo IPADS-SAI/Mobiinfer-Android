@@ -94,6 +94,8 @@ class ModelPrefsStoreTest {
         assertEquals("minicpm47_memory_budget_reload_pending", ModelPrefsStore.KEY_RUNTIME_RELOAD)
         assertEquals("context_size_tokens", ModelPrefsStore.KEY_CONTEXT_SIZE)
         assertEquals("moe_elastic_resize_enabled", ModelPrefsStore.KEY_ELASTIC_RESIZE)
+        assertEquals("xiaomi_elastic_default_v1_migrated", ModelPrefsStore.KEY_XIAOMI_ELASTIC_DEFAULT_MIGRATED)
+        assertEquals("xiaomi_npu_mmap_notice_shown", ModelPrefsStore.KEY_XIAOMI_NPU_MMAP_NOTICE_SHOWN)
         assertEquals("htp_dma_pacing_foreground_enabled", ModelPrefsStore.KEY_DMA_PACING)
         assertEquals("selected_model_id", ModelPrefsStore.KEY_SELECTED_MODEL)
         assertEquals("default_model_applied_id", ModelPrefsStore.KEY_DEFAULT_MODEL_APPLIED)
@@ -131,6 +133,90 @@ class ModelPrefsStoreTest {
         ModelPrefsStore.setElasticResizeEnabled(prefs, false)
         ModelPrefsStore.seedDeviceDefaults(prefs, "SM8850", 16L shl 30)
         assertFalse(ModelPrefsStore.isElasticResizeEnabled(prefs))
+    }
+
+    @Test
+    fun xiaomiFamilyDevicesDefaultElasticResizeOffAndMigrateOnce() {
+        for ((mfr, brand) in listOf(
+            "Xiaomi" to "Xiaomi",
+            "Xiaomi" to "Redmi",
+            "Xiaomi" to "POCO",
+            "blackshark" to "BlackShark",
+            "  XIAOMI " to "redmi",
+        )) {
+            assertTrue("Expected Xiaomi match for $mfr/$brand", ModelPrefsStore.isXiaomiDevice(mfr, brand))
+            assertFalse(ModelPrefsStore.defaultElasticResizeEnabled(mfr, brand))
+            val fresh = FakeSharedPreferences()
+            assertFalse(ModelPrefsStore.isElasticResizeEnabled(fresh, mfr, brand))
+        }
+
+        for ((mfr, brand) in listOf(
+            "OnePlus" to "OnePlus",
+            "vivo" to "vivo",
+            "nubia" to "nubia",
+            "samsung" to "samsung",
+            "OPPO" to "OPPO",
+            "Google" to "google",
+            "" to "",
+        )) {
+            assertFalse("Unexpected Xiaomi match for $mfr/$brand", ModelPrefsStore.isXiaomiDevice(mfr, brand))
+            assertTrue(ModelPrefsStore.defaultElasticResizeEnabled(mfr, brand))
+        }
+
+        // Fresh Xiaomi SM8850 16GB still gets the 11200 MB budget, with elastic disabled.
+        val xiaomiFresh = FakeSharedPreferences()
+        ModelPrefsStore.seedDeviceDefaults(xiaomiFresh, "SM8850", 16L shl 30, "Xiaomi", "Xiaomi")
+        assertEquals(11200, ModelPrefsStore.getMemoryBudgetMb(xiaomiFresh, 12800))
+        assertFalse(ModelPrefsStore.isElasticResizeEnabled(xiaomiFresh, "Xiaomi", "Xiaomi"))
+        assertEquals(11200, ModelPrefsStore.getEffectiveMemoryBudgetMb(xiaomiFresh, 12800, "Xiaomi", "Xiaomi"))
+
+        // Fresh Xiaomi non-SM8850 without stored key uses manual budget and does not mark reload on false.
+        val xiaomiNoKey = FakeSharedPreferences()
+        assertFalse(ModelPrefsStore.isElasticResizeEnabled(xiaomiNoKey, "Xiaomi", "POCO"))
+        assertEquals(10200, ModelPrefsStore.getEffectiveMemoryBudgetMb(xiaomiNoKey, 12800, "Xiaomi", "POCO"))
+        ModelPrefsStore.consumeRuntimeReloadPending(xiaomiNoKey)
+        ModelPrefsStore.setElasticResizeEnabled(xiaomiNoKey, false, "Xiaomi", "POCO")
+        assertFalse(ModelPrefsStore.consumeRuntimeReloadPending(xiaomiNoKey))
+
+        // Existing Xiaomi user upgrading from a release with elastic=true is migrated off once.
+        val xiaomiUpgrade = FakeSharedPreferences()
+        xiaomiUpgrade.data[ModelPrefsStore.KEY_ELASTIC_RESIZE] = true
+        ModelPrefsStore.migrateXiaomiElasticDefaultIfNeeded(xiaomiUpgrade, "Xiaomi", "Redmi")
+        assertFalse(ModelPrefsStore.isElasticResizeEnabled(xiaomiUpgrade, "Xiaomi", "Redmi"))
+        assertEquals(true, xiaomiUpgrade.data[ModelPrefsStore.KEY_XIAOMI_ELASTIC_DEFAULT_MIGRATED])
+
+        // Manual opt-in after migration is preserved across subsequent launches and switches to elastic ceiling.
+        ModelPrefsStore.setElasticResizeEnabled(xiaomiUpgrade, true, "Xiaomi", "Redmi")
+        assertTrue(ModelPrefsStore.consumeRuntimeReloadPending(xiaomiUpgrade))
+        ModelPrefsStore.migrateXiaomiElasticDefaultIfNeeded(xiaomiUpgrade, "Xiaomi", "Redmi")
+        assertTrue(ModelPrefsStore.isElasticResizeEnabled(xiaomiUpgrade, "Xiaomi", "Redmi"))
+        assertEquals(12800, ModelPrefsStore.getEffectiveMemoryBudgetMb(xiaomiUpgrade, 12800, "Xiaomi", "Redmi"))
+
+        // Non-Xiaomi devices are untouched by the migration helper.
+        val nonXiaomi = FakeSharedPreferences()
+        nonXiaomi.data[ModelPrefsStore.KEY_ELASTIC_RESIZE] = true
+        ModelPrefsStore.migrateXiaomiElasticDefaultIfNeeded(nonXiaomi, "OnePlus", "OnePlus")
+        assertTrue(ModelPrefsStore.isElasticResizeEnabled(nonXiaomi, "OnePlus", "OnePlus"))
+        assertFalse(nonXiaomi.data.containsKey(ModelPrefsStore.KEY_XIAOMI_ELASTIC_DEFAULT_MIGRATED))
+    }
+
+    @Test
+    fun xiaomiFirstLaunchNpuMmapNoticeShowsOnceOnlyOnXiaomiFamily() {
+        val xiaomi = FakeSharedPreferences()
+        assertTrue(ModelPrefsStore.shouldShowXiaomiNpuMmapNotice(xiaomi, "Xiaomi", "Xiaomi"))
+        assertTrue(ModelPrefsStore.shouldShowXiaomiNpuMmapNotice(xiaomi, "Xiaomi", "Redmi"))
+        assertTrue(ModelPrefsStore.shouldShowXiaomiNpuMmapNotice(xiaomi, "Xiaomi", "POCO"))
+        assertTrue(ModelPrefsStore.shouldShowXiaomiNpuMmapNotice(xiaomi, "blackshark", "BlackShark"))
+
+        ModelPrefsStore.markXiaomiNpuMmapNoticeShown(xiaomi)
+        assertFalse(ModelPrefsStore.shouldShowXiaomiNpuMmapNotice(xiaomi, "Xiaomi", "Xiaomi"))
+        assertFalse(ModelPrefsStore.shouldShowXiaomiNpuMmapNotice(xiaomi, "Xiaomi", "Redmi"))
+
+        val nonXiaomi = FakeSharedPreferences()
+        assertFalse(ModelPrefsStore.shouldShowXiaomiNpuMmapNotice(nonXiaomi, "OnePlus", "OnePlus"))
+        assertFalse(ModelPrefsStore.shouldShowXiaomiNpuMmapNotice(nonXiaomi, "vivo", "vivo"))
+        assertFalse(ModelPrefsStore.shouldShowXiaomiNpuMmapNotice(nonXiaomi, "nubia", "nubia"))
+        assertFalse(ModelPrefsStore.shouldShowXiaomiNpuMmapNotice(nonXiaomi, "", ""))
     }
 
     @Test
