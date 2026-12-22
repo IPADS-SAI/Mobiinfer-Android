@@ -25,6 +25,7 @@ struct RestoreTurn {
 struct MoeWindowStats {
     bool     has_context = false;
     bool     dynamic_window_env = false;
+    int32_t  context_size = 0;
     int32_t  width = 0;
     size_t   window_bytes = 0;
     size_t   full_bytes = 0;
@@ -107,6 +108,8 @@ public:
     int localApiPort() const;
     std::string localApiBindHost() const;
     std::string localApiInternalToken() const;
+    std::string localApiTelemetryJson(int64_t mem_available_mb = -1) const;
+    void resetLocalApiTelemetry();
     void stopLocalApi();
     std::string lastError() const;
     void setThinking(bool enabled);

@@ -242,4 +242,57 @@ inline bool pf_delta_prealloc_mem_allows(
     return avail_kb >= std::max<int64_t>(0, floor_kb) + std::max<int64_t>(0, chunk_kb);
 }
 
+// Effective MemAvailable floor for speculative async prefill delta preallocation.
+// Honors both chunk_paging_grow_floor_kb and the device's shrink_low_kb watermark
+// (e.g. 1200 MiB on 16 GB devices) so speculative prefill prealloc never drives
+// MemAvailable into OEM low-memory killer territory while still retaining a 512 MiB
+// floor when watermarks are unset.
+inline int64_t pf_delta_prealloc_safety_floor_kb(
+        int64_t grow_floor_kb, int64_t shrink_low_kb) {
+    return std::max<int64_t>({
+        grow_floor_kb,
+        shrink_low_kb,
+        (int64_t) 512 * 1024
+    });
+}
+
+// Merge a layer's layout into a per-buffer-type shared prefill delta group.
+// Owned temporary delta chunks are untyped raw ION byte buffers shared across all
+// layers on the same (buft, bank_id) ping-pong bank, sized to the maximum expert
+// stride so mixed-precision MoE models allocate O(banks) instead of O(groups * banks)
+// delta buffers. Typed Decode chunk_pool borrowing (`pool_gid >= 0`) stays enabled
+// ONLY when every layer in the group shares identical quant geometry.
+template <typename TypeT>
+inline void pf_delta_group_merge_layer(
+        int32_t & group_pool_gid,
+        size_t & group_max_stride,
+        size_t group_n_fam,
+        const TypeT * group_fam_types,
+        const size_t * group_fam_bytes,
+        int32_t layer_pool_gid,
+        size_t layer_stride,
+        size_t layer_n_fam,
+        const TypeT * layer_fam_types,
+        const size_t * layer_fam_bytes) {
+    bool uniform = (group_pool_gid >= 0 &&
+                    layer_pool_gid == group_pool_gid &&
+                    layer_stride == group_max_stride &&
+                    layer_n_fam == group_n_fam);
+    if (uniform) {
+        for (size_t i = 0; i < group_n_fam; ++i) {
+            if (group_fam_types[i] != layer_fam_types[i] ||
+                group_fam_bytes[i] != layer_fam_bytes[i]) {
+                uniform = false;
+                break;
+            }
+        }
+    }
+    if (!uniform) {
+        group_pool_gid = -1;
+    }
+    if (layer_stride > group_max_stride) {
+        group_max_stride = layer_stride;
+    }
+}
+
 } // namespace llama_moe

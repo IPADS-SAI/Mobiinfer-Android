@@ -56,4 +56,16 @@
     <color name="settings_mini_switch_thumb_stroke">#14000000</color>
     <color name="settings_drawer_new_stroke">#FFDFD6FF</color>
     <color name="settings_conv_time">#FF8A92A6</color>
+
+    <!-- Local API Live Monitor semantic status tokens (light). -->
+    <color name="monitor_dot_idle">#FF187038</color>
+    <color name="monitor_dot_serving">#FF7B59FB</color>
+    <color name="monitor_dot_error">#FFB45309</color>
+    <color name="monitor_badge_ok_bg">#FFEAF6EE</color>
+    <color name="monitor_badge_ok_text">#FF187038</color>
+    <color name="monitor_badge_warn_bg">#FFFEF3C7</color>
+    <color name="monitor_badge_warn_text">#FF92400E</color>
+    <color name="monitor_badge_err_bg">#FFFEE2E2</color>
+    <color name="monitor_badge_err_text">#FFB91C1C</color>
+    <color name="monitor_sheet_handle">#FFD5D8E2</color>
 </resources>

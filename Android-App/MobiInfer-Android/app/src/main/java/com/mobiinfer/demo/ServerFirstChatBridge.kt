@@ -12,6 +12,16 @@ enum class TruncationReason {
 }
 
 /**
+ * Truncation outcome along with the active effective context window and token usage
+ * when available, so the UI can surface the real active `n_ctx` in truncation toasts.
+ */
+data class ContextTruncationInfo(
+    val reason: TruncationReason,
+    val usedTokens: Int = 0,
+    val contextLimit: Int = 0,
+)
+
+/**
  * Pure, JVM-testable bridge that maps MobiInfer-Android's in-app chat lifecycle
  * onto [LocalServerChatClient] (Issue #292 Phase 1b).
  *
@@ -295,6 +305,8 @@ internal class ServerFirstChatBridge {
         val decodeTokens: Int,
         val visionEncodeMs: Double?,
         val truncationReason: TruncationReason = TruncationReason.NONE,
+        val totalContextTokens: Int = 0,
+        val contextLimit: Int = 0,
     ) {
         val truncated: Boolean
             get() = truncationReason != TruncationReason.NONE
@@ -323,10 +335,9 @@ internal class ServerFirstChatBridge {
          * Resolves the per-turn output token budget for a chat request.
          *
          * Callers with an explicit cap (e.g., benchmarks or title generation) keep
-         * their exact budget. Interactive chat turns scale with the active context
-         * length (`4K -> 2K`, `8K -> 4K`, `16K -> 8K`, `32K..1M -> 16K`) so long
-         * answers are not prematurely clipped at 1024 tokens while runaway loops
-         * stay bounded.
+         * their exact budget. Interactive chat turns allow generating up to the full
+         * active [contextSize] so long answers can utilize the entire remaining
+         * context window instead of being artificially clipped at half of `n_ctx`.
          */
         fun resolveChatMaxTokens(
             contextSize: Int,
@@ -338,29 +349,38 @@ internal class ServerFirstChatBridge {
             if (contextSize <= 0) {
                 return LlamaEngine.DEFAULT_PREDICT_LENGTH
             }
-            val scaled = (contextSize / 2).coerceIn(MIN_AUTO_CHAT_MAX_TOKENS, MAX_AUTO_CHAT_MAX_TOKENS)
-            return scaled.coerceAtMost(contextSize.coerceAtLeast(MIN_EFFECTIVE_CONTEXT_CAP))
+            return contextSize.coerceAtLeast(MIN_EFFECTIVE_CONTEXT_CAP)
         }
 
         /**
          * Belt-and-suspenders guard: returns true when a loaded model's context size
          * diverges from the user's current context-size preference and must reload.
+         *
+         * When native clamped or overrode the requested context (so [loadedContextSize]
+         * differs from [loadedRequestedContextSize]), matching either the effective
+         * loaded `n_ctx` OR the original requested preference avoids infinite reload loops.
          */
+        @JvmOverloads
         fun needsContextSizeReload(
             isModelReady: Boolean,
             loadedContextSize: Int?,
             desiredContextSize: Int,
-        ): Boolean =
-            isModelReady &&
-                loadedContextSize != null &&
-                loadedContextSize > 0 &&
-                loadedContextSize != desiredContextSize
+            loadedRequestedContextSize: Int? = null,
+        ): Boolean {
+            if (!isModelReady) return false
+            val effectiveLoaded = loadedContextSize?.takeIf { it > 0 } ?: return false
+            if (effectiveLoaded == desiredContextSize) return false
+            val requestedLoaded = loadedRequestedContextSize?.takeIf { it > 0 }
+            if (requestedLoaded != null && requestedLoaded == desiredContextSize) return false
+            return true
+        }
 
         /**
          * Belt-and-suspenders check ensuring any change in load-time runtime settings
          * (context length, elastic expert resize mode, or effective memory budget)
          * triggers a clean model reload even if `KEY_RUNTIME_RELOAD` was already consumed.
          */
+        @JvmOverloads
         fun needsRuntimeConfigReload(
             isModelReady: Boolean,
             loadedContextSize: Int?,
@@ -369,9 +389,10 @@ internal class ServerFirstChatBridge {
             desiredElasticResize: Boolean,
             loadedMemoryBudgetMb: Int?,
             desiredMemoryBudgetMb: Int,
+            loadedRequestedContextSize: Int? = null,
         ): Boolean {
             if (!isModelReady) return false
-            if (needsContextSizeReload(true, loadedContextSize, desiredContextSize)) return true
+            if (needsContextSizeReload(true, loadedContextSize, desiredContextSize, loadedRequestedContextSize)) return true
             if (loadedElasticResize != null && loadedElasticResize != desiredElasticResize) return true
             if (loadedMemoryBudgetMb != null && loadedMemoryBudgetMb > 0 &&
                 loadedMemoryBudgetMb != desiredMemoryBudgetMb
@@ -505,11 +526,13 @@ internal class ServerFirstChatBridge {
             val prefillMs = timings?.promptMs?.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
             val decodeMs = timings?.predictedMs?.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
             val visionMs = timings?.visionEncodeMs?.takeIf { it.isFinite() && it > 0.0 }
+            val usageTotalTokens = completed.usage?.totalTokens ?: 0
+            val totalContextTokens = maxOf(usageTotalTokens, prefillTokens + decodeTokens)
             val truncationReason = classifyTruncationReason(
                 finishReason = completed.finishReason,
                 prefillTokens = prefillTokens,
                 decodeTokens = decodeTokens,
-                usageTotalTokens = completed.usage?.totalTokens ?: 0,
+                usageTotalTokens = usageTotalTokens,
                 requestedMaxTokens = requestedMaxTokens,
                 contextLimit = contextLimit,
             )
@@ -520,6 +543,8 @@ internal class ServerFirstChatBridge {
                 decodeTokens = decodeTokens,
                 visionEncodeMs = visionMs,
                 truncationReason = truncationReason,
+                totalContextTokens = totalContextTokens,
+                contextLimit = contextLimit,
             )
         }
 

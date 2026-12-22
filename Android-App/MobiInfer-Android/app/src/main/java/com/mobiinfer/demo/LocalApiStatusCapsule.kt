@@ -3,6 +3,7 @@ package com.mobiinfer.demo
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
+import android.content.res.ColorStateList
 import android.os.Build
 import android.os.PersistableBundle
 import android.util.Log
@@ -11,8 +12,13 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
@@ -25,38 +31,176 @@ import kotlinx.coroutines.launch
 internal class LocalApiStatusCapsule(
     private val activity: AppCompatActivity,
     private val container: View,
+    private val triggerView: View,
+    private val dotView: View,
+    private val workingProgress: View,
     private val labelView: TextView,
     private val copyButton: View,
     private val stopButton: View,
     private val engineProvider: () -> LlamaEngine?,
 ) {
     private var currentInfo: LlamaEngine.LocalApiRunningInfo = LlamaEngine.LocalApiRunningInfo()
+    private var latestSnapshot: LocalApiTelemetrySnapshot? = null
+    private var activityResumed = false
     private var activeDialog: AlertDialog? = null
+    private var pollJob: Job? = null
     private var stopping = false
 
+    private val monitorSheet = LocalApiMonitorSheet(
+        activity = activity,
+        engineProvider = engineProvider,
+        runningInfoProvider = { currentInfo },
+        onCopyConfig = { showCopyConfigPicker() },
+        onStopServer = { stopLocalApiKeepModel() },
+        onSnapshotUpdated = { snapshot ->
+            latestSnapshot = snapshot
+            applyLiveSummary(buildUiState(currentInfo), snapshot)
+        },
+        onDismissed = { syncPolling() },
+    )
+
     init {
+        triggerView.setOnClickListener {
+            if (currentInfo.shouldShowCapsule) {
+                monitorSheet.show(latestSnapshot)
+                // BottomSheet polls at 1000ms and feeds onSnapshotUpdated; pause duplicate capsule poll.
+                if (monitorSheet.isShowing) {
+                    stopPolling()
+                }
+            }
+        }
         copyButton.setOnClickListener { showCopyConfigPicker() }
         stopButton.setOnClickListener { stopLocalApiKeepModel() }
+    }
+
+    fun setActivityResumed(resumed: Boolean) {
+        activityResumed = resumed
+        monitorSheet.setHostResumed(resumed)
+        if (resumed) {
+            if (currentInfo.shouldShowCapsule) {
+                applyLiveSummary(buildUiState(currentInfo), latestSnapshot)
+            }
+            syncPolling()
+        } else {
+            stopPolling()
+            stopWorkingAnimation()
+        }
     }
 
     fun render(info: LlamaEngine.LocalApiRunningInfo) {
         currentInfo = info
         val uiState = buildUiState(info)
         if (!uiState.visible) {
+            latestSnapshot = null
+            stopPolling()
+            stopWorkingAnimation()
             dismissDialogs()
             container.visibility = View.GONE
             stopping = false
             return
         }
         container.visibility = View.VISIBLE
-        labelView.text = activity.getString(R.string.local_api_capsule_running, uiState.compactEndpoint)
+        applyLiveSummary(uiState, latestSnapshot)
         stopButton.isEnabled = !stopping
         copyButton.isEnabled = !stopping
+        syncPolling()
     }
 
     fun dismissDialogs() {
+        stopPolling()
+        stopWorkingAnimation()
+        monitorSheet.dismiss()
         activeDialog?.dismiss()
         activeDialog = null
+    }
+
+    private fun syncPolling() {
+        if (!activityResumed ||
+            !currentInfo.shouldShowCapsule ||
+            monitorSheet.isShowing ||
+            activity.isDestroyed ||
+            activity.isFinishing
+        ) {
+            stopPolling()
+            return
+        }
+        if (pollJob?.isActive == true) return
+        pollJob = activity.lifecycleScope.launch {
+            while (isActive) {
+                if (!activityResumed ||
+                    !currentInfo.shouldShowCapsule ||
+                    monitorSheet.isShowing ||
+                    activity.isDestroyed ||
+                    activity.isFinishing
+                ) {
+                    break
+                }
+                val engine = engineProvider()
+                if (engine != null) {
+                    val snapshot = try {
+                        engine.getLocalApiTelemetry()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (snapshot != null && !activity.isDestroyed && !activity.isFinishing && currentInfo.shouldShowCapsule) {
+                        latestSnapshot = snapshot
+                        applyLiveSummary(buildUiState(currentInfo), snapshot)
+                    }
+                }
+                delay(CAPSULE_POLL_INTERVAL_MS)
+            }
+        }
+    }
+
+    private fun stopPolling() {
+        pollJob?.cancel()
+        pollJob = null
+    }
+
+    private fun applyLiveSummary(
+        uiState: CapsuleUiState,
+        snapshot: LocalApiTelemetrySnapshot?,
+    ) {
+        if (!uiState.visible) return
+        val templates = LocalApiTelemetry.CapsuleFormatTemplates(
+            idle = { ep -> activity.getString(R.string.local_api_capsule_idle, ep) },
+            idleWithCount = { ep, count -> activity.getString(R.string.local_api_capsule_idle_count, ep, count) },
+            serving = { active -> activity.getString(R.string.local_api_capsule_serving, active) },
+            servingWithSpeed = { active, speed ->
+                activity.getString(R.string.local_api_capsule_serving_speed, active, speed)
+            },
+            recentError = { ep, code -> activity.getString(R.string.local_api_capsule_recent_error, ep, code) },
+        )
+        labelView.text = LocalApiTelemetry.formatCapsuleSummary(uiState.compactEndpoint, snapshot, templates)
+
+        val dotState = LocalApiTelemetry.resolveDotState(snapshot)
+        val dotColorRes = when (dotState) {
+            LocalApiTelemetry.CapsuleDotState.SERVING -> R.color.monitor_dot_serving
+            LocalApiTelemetry.CapsuleDotState.ERROR -> R.color.monitor_dot_error
+            LocalApiTelemetry.CapsuleDotState.IDLE -> R.color.monitor_dot_idle
+        }
+        ViewCompat.setBackgroundTintList(
+            dotView,
+            ColorStateList.valueOf(ContextCompat.getColor(activity, dotColorRes)),
+        )
+        if (dotState == LocalApiTelemetry.CapsuleDotState.SERVING && activityResumed) {
+            dotView.visibility = View.GONE
+            workingProgress.visibility = View.VISIBLE
+            ViewCompat.setBackgroundTintList(
+                container,
+                ColorStateList.valueOf(ContextCompat.getColor(activity, R.color.primary_container)),
+            )
+        } else {
+            stopWorkingAnimation()
+        }
+    }
+
+    private fun stopWorkingAnimation() {
+        workingProgress.visibility = View.GONE
+        dotView.visibility = View.VISIBLE
+        ViewCompat.setBackgroundTintList(container, null)
     }
 
     private fun showCopyConfigPicker() {
@@ -218,6 +362,7 @@ internal class LocalApiStatusCapsule(
 
     companion object {
         private const val TAG = "LocalApiStatusCapsule"
+        private const val CAPSULE_POLL_INTERVAL_MS = 1200L
 
         internal fun formatCompactEndpoint(
             displayUrl: String,

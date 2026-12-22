@@ -3356,8 +3356,14 @@ void llama_moe_slot_runtime::impl::init_shared_pf_routes() {
         return;
     }
 
-    // Partition delta groups by (chunk_pool_group, buft, expert_stride, family types/sizes)
-    // so mixed-quant models (PR #63 chunk_pool_groups) stay strictly isolated per quant group.
+    // Partition delta groups by buffer type (`buft`) so all layers on the same
+    // device share ONE 2-bank owned raw-byte delta pool sized by `max(expert_stride)`.
+    // On mixed-precision models (e.g. mixed Q2_0/Q2_K/Q3_K/Q5_K layers), keeping
+    // separate owned delta pools per quant group multiplies peak temporary ION RAM
+    // by the number of distinct layer quant tuples (~9x), causing LMK kills on 16 GB
+    // devices even though only 1 layer per bank_id is ever active at once.
+    // Typed Decode chunk_pool borrowing (`pool_gid >= 0`) remains strictly gated to
+    // uniform groups where every layer shares identical quant geometry (PR #63).
     pf_delta_groups.clear();
     pf_delta_layer_group.assign(layers.size(), -1);
     for (size_t il = 0; il < layers.size(); ++il) {
@@ -3395,10 +3401,7 @@ void llama_moe_slot_runtime::impl::init_shared_pf_routes() {
         }
         int32_t dgid = -1;
         for (size_t g = 0; g < pf_delta_groups.size(); ++g) {
-            const auto & dg = pf_delta_groups[g];
-            if (dg.pool_gid == pgid && dg.buft == lbuft &&
-                dg.expert_stride == st.tiled.stride && dg.n_fam == n_fam &&
-                dg.fam_types == ftypes && dg.fam_bytes == fbytes) {
+            if (pf_delta_groups[g].buft == lbuft) {
                 dgid = (int32_t) g;
                 break;
             }
@@ -3413,6 +3416,13 @@ void llama_moe_slot_runtime::impl::init_shared_pf_routes() {
             dg.fam_bytes     = fbytes;
             dg.n_fam         = n_fam;
             pf_delta_groups.push_back(std::move(dg));
+        } else {
+            auto & dg = pf_delta_groups[(size_t) dgid];
+            llama_moe::pf_delta_group_merge_layer(
+                dg.pool_gid, dg.expert_stride, dg.n_fam,
+                dg.fam_types.data(), dg.fam_bytes.data(),
+                pgid, st.tiled.stride, n_fam,
+                ftypes.data(), fbytes.data());
         }
         pf_delta_layer_group[il] = dgid;
     }
@@ -3469,9 +3479,12 @@ void llama_moe_slot_runtime::impl::init_shared_pf_routes() {
     pf_delta_pool_active    = stub_bank;
     pf_delta_in_use.store(false, std::memory_order_release);
     pf_delta_chunk_slots    = std::max<int32_t>(1, chunk_slots > 0 ? chunk_slots : 32);
-    moe_log("shared-pf-pool: active routes=%zu (%.1f KiB) delta_pool=%d groups=%zu chunk_slots=%d banks=%d bank_slots=%d",
+    const size_t max_delta_stride = pf_delta_groups.empty() ? 0 : pf_delta_groups.front().expert_stride;
+    const bool   uniform_delta_pool = !pf_delta_groups.empty() && pf_delta_groups.front().pool_gid >= 0;
+    moe_log("shared-pf-pool: active routes=%zu (%.1f KiB) delta_pool=%d groups=%zu uniform=%d max_stride=%zu chunk_slots=%d banks=%d bank_slots=%d",
             pf_route_tables.size(), (double) ggml_backend_buffer_get_size(pf_route_buf.get()) / 1024.0,
-            (int) pf_delta_pool_active, pf_delta_groups.size(), (int) pf_delta_chunk_slots,
+            (int) pf_delta_pool_active, pf_delta_groups.size(), (int) uniform_delta_pool, max_delta_stride,
+            (int) pf_delta_chunk_slots,
             (int) model.moe_prefill_banks(), (int) model.moe_prefill_bank_slots());
 }
 
@@ -3861,11 +3874,11 @@ void llama_moe_slot_runtime::impl::prealloc_pf_delta_pool_async() {
     }
 
     // Temporary prefill delta chunks are freed on Decode Step 1, so guard against
-    // LMK pressure (grow_floor or 512 MiB headroom) rather than the 3 GiB steady-state
-    // decode-cache growth watermark (`chunk_grow_high_mb`).
-    const int64_t safety_floor_kb = std::max<int64_t>(
+    // LMK pressure using both chunk_paging_grow_floor_kb and the device's shrink_low_kb
+    // watermark (e.g. 1200 MiB on 16 GB devices) rather than only a 512 MiB floor.
+    const int64_t safety_floor_kb = llama_moe::pf_delta_prealloc_safety_floor_kb(
         chunk_paging_grow_floor_kb,
-        (int64_t) 512 * 1024);
+        chunk_paging_watermarks.shrink_low_kb);
 
     std::lock_guard<std::mutex> lk(pf_delta_prealloc_mtx);
     if (pf_delta_prealloc_thread.joinable()) {
@@ -3997,11 +4010,18 @@ bool llama_moe_slot_runtime::impl::resolve_pf_delta_slot_locked(
     if (ref.pool_idx < 0 || (size_t) ref.pool_idx >= pf_delta_owned.size()) return false;
     const auto & dc = pf_delta_owned[(size_t) ref.pool_idx];
     if (!dc.buf || dc.fd < 0 || dc.group_id != dgid) return false;
+    const size_t layer_stride = st.tiled.stride;
+    if (layer_stride == 0 || layer_stride > dg.expert_stride) return false;
     uint8_t * buf_base = (uint8_t *) ggml_backend_buffer_get_base(dc.buf);
-    size_t off = (size_t) local * dg.expert_stride;
+    size_t off = (size_t) local * layer_stride;
+    size_t fam_sum = 0;
     for (size_t i = 0; i < n_fam; ++i) {
         const auto & b = st.bindings[st.pack_order[i]];
         if (!b.chunk_routes || !b.tiled_bytes || off + b.tiled_bytes > dc.bytes || off > (size_t) INT32_MAX) {
+            return false;
+        }
+        fam_sum += b.tiled_bytes;
+        if (fam_sum > layer_stride) {
             return false;
         }
         iov_out[i]    = { buf_base + off, b.tiled_bytes };

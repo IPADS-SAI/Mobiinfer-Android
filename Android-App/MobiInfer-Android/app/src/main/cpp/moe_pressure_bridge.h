@@ -34,6 +34,7 @@ inline MoeWindowStats populate_moe_window_stats(
         return stats;
     }
     stats.has_context = true;
+    stats.context_size = (int32_t) llama_n_ctx(ctx);
     stats.width = llama_moe_window_width(ctx);
     const size_t mapped = llama_moe_chunk_paging_mapped_bytes(ctx);
     stats.window_bytes = mapped > 0 ? mapped : llama_moe_window_bytes(ctx);
@@ -70,6 +71,7 @@ inline nlohmann::json moe_window_stats_to_json(const MoeWindowStats & stats) {
     return nlohmann::json{
         { "ready",                     stats.has_context },
         { "dynamic_env",               stats.dynamic_window_env },
+        { "context_size",              stats.context_size },
         { "width",                     stats.width },
         { "window_bytes",              stats.window_bytes },
         { "full_bytes",                stats.full_bytes },

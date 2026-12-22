@@ -47,7 +47,8 @@ struct MoeMemoryProbe {
     int64_t total_expert_bytes = 0;      // Sum of active layer_NNN.bin bytes (0 = fallback)
     int64_t layer0_bytes = 0;            // Single expert layer file size (0 = derive/fallback)
     llama_moe::expert_layout layout;     // Optional per-(family, device, quant) physical bank grouping
-    int64_t dense_bytes = 0;             // Main GGUF bytes (if >= 4 GB, experts are embedded and skipped)
+    int64_t dense_bytes = 0;             // Main GGUF bytes (if >= 4 GB, experts/PLE are embedded and skipped)
+    int64_t resident_dense_bytes = 0;    // Exact resident non-PLE, non-external-expert GGUF tensor bytes (0 = use dense_bytes heuristic)
     int64_t draft_bytes = 0;             // Speculative draft GGUF bytes (0 if none)
     int64_t mmproj_bytes = 0;            // Vision projector GGUF bytes (0 if none)
     int draft_n_max = 0;                 // Speculative draft length (0 if no draft)
@@ -107,6 +108,10 @@ inline constexpr int      kMaxQwen35ContextSize           = 131072;
 inline constexpr int      kUltraLongStreamingCtxThreshold = 131072;
 inline constexpr int      kMaxQwen4Streaming12GbCtxSize   = 262144;
 inline constexpr int      kMaxQwen4ContextSize            = 1048576;
+inline constexpr int      kDefaultContextSize             = 16384;
+inline constexpr int      kMaxLowVmemHybridContextSize    = 32768;
+inline constexpr int      kMaxLowVmemAttnContextSize      = 16384;
+inline constexpr int      kMaxLowVmemAttnLowRamCtxSize    = 8192;
 inline constexpr int64_t  kRamTier12GbBytes               = 11000000000LL;
 inline constexpr int64_t  kRamTier16GbBytes               = 14000000000LL;
 
@@ -114,15 +119,37 @@ inline constexpr int kLowRamSlimmingMinMb       = 3800;
 inline constexpr int kLowRamSlimmingMaxBudgetMb = 7500;
 inline constexpr int kLowRamElasticComputeCap   = 16;
 
+// Without chunk paging, the dynamic expert window is backed at startup.
+// Target 2 GiB of system headroom plus 512 MiB of startup scratch, subject to
+// the 3.8 GB planner floor. An unreadable MemAvailable must not turn a virtual
+// ceiling into an eager allocation. Android reports MiB here, the UI uses MB.
+inline int moe_nonpaged_startup_budget_mb(int requested_mb, int64_t available_mib) {
+    constexpr int64_t reserve_mib = 2048 + 512;
+    constexpr int64_t mib = 1024 * 1024;
+    if (available_mib < 0) {
+        return std::min(requested_mb, kLowRamSlimmingMinMb);
+    }
+    // Bound the conversion even for an invalid sample. One MiB exceeds one MB.
+    if (available_mib - reserve_mib >= requested_mb) {
+        return requested_mb;
+    }
+    const int64_t usable_mib = std::max<int64_t>(0, available_mib - reserve_mib);
+    const int64_t usable_mb = usable_mib * mib / 1000000;
+    return (int) std::min<int64_t>(requested_mb, std::max<int64_t>(kLowRamSlimmingMinMb, usable_mb));
+}
+
 inline bool moe_should_use_streaming_kv(int context_size, bool is_qwen4, bool low_vmem = false) {
     return !low_vmem && is_qwen4 && context_size > kUltraLongStreamingCtxThreshold;
 }
 
 // Clamp requested context length to safe architecture + device-RAM ceilings:
-// - low_vmem (Hexagon v73 and older): 4K
-// - non-Qwen4/non-Qwen3.5/non-MiniCPM5 models: 32K
-// - Qwen3.5 & MiniCPM5-15B-A2.5B: 128K
-// - Qwen4: up to 1M (1,048,576) on >= 16 GB devices, 256K on 12 GB devices, 128K on < 12 GB devices
+// - low_vmem (Hexagon v73/v75, 32-bit HAP_mmap window, non-paged F16 KV):
+//   - Hybrid GDN models (Qwen4 / Qwen3.5, 10 full-attn layers, ~20 KiB/tok F16 KV): 32K (~640 MiB KV)
+//   - All-attention / other MoE models (e.g., MiniCPM5): 16K on >= 12 GB (~448 MiB KV), 8K on < 12 GB
+// - non-low_vmem:
+//   - non-Qwen4/non-Qwen3.5/non-MiniCPM5 models: 32K
+//   - Qwen3.5 & MiniCPM5-15B-A2.5B: 128K
+//   - Qwen4: up to 1M (1,048,576) on >= 16 GB devices, 256K on 12 GB devices, 128K on < 12 GB devices
 inline int moe_clamp_context_size(
         int     requested_ctx,
         bool    is_qwen4,
@@ -130,9 +157,15 @@ inline int moe_clamp_context_size(
         bool    low_vmem,
         int64_t phys_ram_bytes = 0,
         bool    is_minicpm5 = false) {
-    int ctx = requested_ctx > 0 ? requested_ctx : 4096;
+    const int ctx = requested_ctx > 0 ? requested_ctx : kDefaultContextSize;
     if (low_vmem) {
-        return std::min(ctx, 4096);
+        if (is_qwen4 || is_qwen35) {
+            return std::min(ctx, kMaxLowVmemHybridContextSize);
+        }
+        const int attn_cap = (phys_ram_bytes > 0 && phys_ram_bytes < kRamTier12GbBytes)
+            ? kMaxLowVmemAttnLowRamCtxSize
+            : kMaxLowVmemAttnContextSize;
+        return std::min(ctx, attn_cap);
     }
     if (!is_qwen4 && !is_qwen35 && !is_minicpm5) {
         return std::min(ctx, kMaxHybridLongContextSize);
@@ -488,6 +521,41 @@ inline MoeChunkGeometry plan_moe_chunks(
 }
 } // namespace mobiinfer
 
+// Decide whether a GGUF tensor contributes to resident host/NPU dense weight memory
+// when an external MoE expert bundle is attached:
+//   - `per_layer_token_embd` is demand-paged via mmap on disk (not resident).
+//   - `*_exps.weight` tensors are virtualized to 1-2 stub slots when external experts exist.
+//   - Trailing `blk.<L>.*` layers with `L >= effective_layers` (e.g. MTP nextn layers)
+//     are ignored during model loading.
+inline bool moe_should_count_resident_dense_tensor(
+        const char * name, bool has_external_experts, int effective_layers = -1) {
+    if (!name || name[0] == '\0') {
+        return false;
+    }
+    if (std::strstr(name, "per_layer_token_embd") != nullptr) {
+        return false;
+    }
+    if (has_external_experts && std::strstr(name, "_exps.weight") != nullptr) {
+        return false;
+    }
+    if (effective_layers > 0 && std::strncmp(name, "blk.", 4) == 0) {
+        const char * p = name + 4;
+        if (*p >= '0' && *p <= '9') {
+            int layer = 0;
+            while (*p >= '0' && *p <= '9') {
+                if (layer < 100000) {
+                    layer = layer * 10 + (*p - '0');
+                }
+                ++p;
+            }
+            if (*p == '.' && layer >= effective_layers) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 inline int moe_prefetch_for_window(int total_w) {
     if (total_w >= 172) return 16;
     if (total_w >= 120) return 12;
@@ -558,7 +626,15 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
         plan.total_slots = min_low_slots;
         plan.verify_rows = 1;
         plan.phase_reuse = true;
-        plan.fixed_bytes = 4650000000LL;
+        // The fixed baseline includes 4K. Non-paged KV grows with the full
+        // requested context, except for the fixed-window draft.
+        const int64_t extra_tokens = std::max<int64_t>(0, int64_t(probe.context_size) - 4096);
+        auto kv_probe = probe;
+        if (probe.draft_swa) {
+            kv_probe.draft_n_max = 0;
+        }
+        plan.extra_ctx_bytes = moe_byte_product(extra_tokens, moe_kv_bytes_per_token(kv_probe, probe.kv_q8_0));
+        plan.fixed_bytes = moe_byte_sum(4650000000LL, plan.extra_ctx_bytes);
         plan.pool_bytes = moe_byte_product(plan.total_slots, slot_bytes);
         plan.estimated_bytes = moe_byte_sum(plan.fixed_bytes, plan.pool_bytes);
         plan.decode_estimated_bytes = plan.estimated_bytes;
@@ -566,12 +642,15 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
         return plan;
     }
 
-    // Resident dense target weights: LES-stripped GGUFs (< 4 GB) are mapped directly;
-    // unstripped GGUFs (>= 4 GB, e.g. qwen4-les-hexagon.gguf where experts live in the
-    // file on disk but are skipped when moe_experts is provided) scale with quant density.
-    const int64_t dense_bytes = (probe.dense_bytes > 0 && probe.dense_bytes < 4000000000LL)
-        ? probe.dense_bytes
-        : std::clamp<int64_t>((layer0_bytes * 43LL) / 10LL, 1300000000LL, 1850000000LL);
+    // Resident dense target weights: prefer exact GGUF-probed resident dense bytes
+    // (excluding demand-paged PLE, virtualized external experts, and unused nextn layers)
+    // so heavy-dense mixed-precision bundles (e.g. Q8_0/BF16 dense backbones inside a
+    // >= 4 GB PLE GGUF) do not under-estimate fixed RAM by >1.5 GiB.
+    const int64_t dense_bytes = probe.resident_dense_bytes > 0
+        ? probe.resident_dense_bytes
+        : ((probe.dense_bytes > 0 && probe.dense_bytes < 4000000000LL)
+            ? probe.dense_bytes
+            : std::clamp<int64_t>((layer0_bytes * 43LL) / 10LL, 1300000000LL, 1850000000LL));
 
     const bool is_16g_device = probe.phys_ram_bytes >= 14LL * kGiB;
     const bool streaming_kv = !probe.low_vmem && probe.kv_paged &&

@@ -1991,6 +1991,19 @@ json server_task_result_set_residual_proj::to_json() {
 }
 
 //
+// server_task_result_ensure_mmproj
+//
+
+json server_task_result_ensure_mmproj::to_json() {
+    return json {
+        { "success",     ok },
+        { "allow_image", allow_image },
+        { "allow_audio", allow_audio },
+        { "error",       error },
+    };
+}
+
+//
 // server_prompt_cache
 //
 size_t server_prompt_cache::size() const {

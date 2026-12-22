@@ -2,6 +2,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -34,6 +35,7 @@
 #include "q4-diag.h"
 #include "moe_config.h"
 #include "moe_runtime.h"
+#include "local_api_telemetry.h"
 #include "moe_kvsnap.h"
 #include "moe_pressure_bridge.h"
 #include "src/llama-kv-snapshot-store.h"
@@ -564,12 +566,70 @@ static ggml_backend_dev_t g_cpu_only_devices[1] = { nullptr };
 static std::string g_loaded_model_path;
 static std::string g_loaded_mmproj_path;
 
+// Only the thread running the synchronous HTP init/probe records these fixed-format events.
+static thread_local FILE * htp_probe_file = nullptr;
+
+class ScopedHtpProbeFile {
+public:
+    explicit ScopedHtpProbeFile(const char * probe_path) {
+        if (!probe_path || !*probe_path) {
+            return;
+        }
+        path_ = probe_path;
+        done_path_ = path_ + ".done";
+        FILE * f = std::fopen(path_.c_str(), "w");
+        if (!f) {
+            path_.clear();
+            done_path_.clear();
+            return;
+        }
+        std::setvbuf(f, nullptr, _IONBF, 0);
+        std::fputs("HTP0 probe begin\n", f);
+        htp_probe_file = f;
+    }
+
+    ~ScopedHtpProbeFile() {
+        finalize("exception");
+    }
+
+    ScopedHtpProbeFile(const ScopedHtpProbeFile &) = delete;
+    ScopedHtpProbeFile & operator=(const ScopedHtpProbeFile &) = delete;
+
+    void finish(const char * backend_code) noexcept {
+        finalize(backend_code ? backend_code : "unknown");
+    }
+
+private:
+    void finalize(const char * outcome) noexcept {
+        if (!htp_probe_file) {
+            return;
+        }
+        std::fprintf(htp_probe_file, "HTP0 probe finish backend=%s\n", outcome);
+        std::fclose(htp_probe_file);
+        htp_probe_file = nullptr;
+        if (!path_.empty()) {
+            if (std::rename(path_.c_str(), done_path_.c_str()) != 0) {
+                LOGw("Failed to finalize HTP probe log");
+                std::remove(path_.c_str());
+            }
+            path_.clear();
+            done_path_.clear();
+        }
+    }
+
+    std::string path_;
+    std::string done_path_;
+};
+
 static bool probe_hexagon_session_usable(ggml_backend_dev_t htp0) {
     if (!htp0) return false;
     static std::mutex probe_mu;
     static std::optional<bool> cached;
     std::lock_guard<std::mutex> lk(probe_mu);
     if (cached.has_value()) {
+        if (htp_probe_file) {
+            std::fprintf(htp_probe_file, "HTP0 usable=%d (cached)\n", *cached ? 1 : 0);
+        }
         return *cached;
     }
     bool usable = false;
@@ -585,6 +645,9 @@ static bool probe_hexagon_session_usable(ggml_backend_dev_t htp0) {
     } catch (...) {
         LOGw("Hexagon HTP0 session probe failed (unknown exception); falling back to GPU/CPU");
         usable = false;
+    }
+    if (htp_probe_file) {
+        std::fprintf(htp_probe_file, "HTP0 usable=%d\n", usable ? 1 : 0);
     }
     cached = usable;
     return usable;
@@ -679,6 +742,9 @@ static void apply_minicpm5_thinking_suffix(std::string &prompt) {
 static std::atomic<bool> g_htp_load_rejected{false};
 
 static void llama_jni_log_callback(enum ggml_log_level level, const char * text, void * user) {
+    if (htp_probe_file && text && std::strncmp(text, "htp-probe ", 10) == 0) {
+        std::fputs(text, htp_probe_file);
+    }
     if (level == GGML_LOG_LEVEL_ERROR && text && *text) {
         if (std::strstr(text, "ggml-hex:") && std::strstr(text, "failed to open session") &&
             std::strstr(text, "0x80000406")) {
@@ -709,7 +775,7 @@ Java_com_mobiinfer_demo_LlamaEngine_consumeHtpLoadRejection(JNIEnv *, jobject) {
 
 extern "C"
 JNIEXPORT void JNICALL
-Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstring nativeLibDir, jboolean allowHtp) {
+Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstring nativeLibDir, jboolean allowHtp, jstring probePath) {
     g_allow_htp = allowHtp == JNI_TRUE;
     g_htp_load_rejected.store(false);
     llama_log_set(llama_jni_log_callback, nullptr);
@@ -720,20 +786,44 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         if (!native_path) return; // Null input or pending JVM OutOfMemoryError.
         const std::string backend_path = native_path.str();
         native_path.release();
+        std::string probe_path_str;
+        if (probePath != nullptr) {
+            ScopedJniUtfChars probe_chars(env, probePath);
+            if (!probe_chars) {
+                if (env->ExceptionCheck()) return; // Pending JVM OutOfMemoryError.
+            } else if (probe_chars.c_str()[0] != '\0') {
+                probe_path_str = probe_chars.str();
+            }
+        }
+        const char * probe_path = probe_path_str.empty() ? nullptr : probe_path_str.c_str();
         const auto *path_to_backend = backend_path.c_str();
         LOGi("Loading backends from %s", path_to_backend);
         setenv("ADSP_LIBRARY_PATH", path_to_backend, 1);
+        // Prevent ggml_backend_registry / ggml_backend_load_all_from_path from
+        // touching libcdsprpc.so at all when HTP is disabled (chipset policy or
+        // crash-guard fallback after an interrupted probe).
+        mobiinfer::android_set_or_unset_env("GGML_DISABLE_HEXAGON", !g_allow_htp, "1");
+        // Create the unbuffered probe marker before any call that can load or
+        // invoke libcdsprpc.so (detect_htp_sessions, backend registration, and
+        // HTP0 session probing).
+        ScopedHtpProbeFile htp_probe_guard(g_allow_htp ? probe_path : nullptr);
         // Register the HTP sessions before the backend's one-time registry
         // initialization. Two sessions on dual-CDSP SoCs (8 Elite / SM8750);
         // one on single-CDSP SoCs (8 Gen 5 / SM8850). Dense models still
         // explicitly select only HTP0.
         std::string soc_model;
         if (g_allow_htp) {
+            if (htp_probe_file) {
+                std::fputs("htp-probe detect-sessions begin\n", htp_probe_file);
+            }
             g_htp_sessions = detect_htp_sessions(soc_model);
+            if (htp_probe_file) {
+                std::fprintf(htp_probe_file, "htp-probe detect-sessions done sessions=%d\n", g_htp_sessions);
+            }
         } else {
             soc_model = mobiinfer::android_prop_get("ro.soc.model");
             g_htp_sessions = 0;
-            LOGi("HTP disabled by Android chipset policy; using Standard GGUF");
+            LOGi("HTP disabled (chipset policy or crash-guard fallback); using Vulkan GPU / CPU");
         }
         {
             std::lock_guard<std::mutex> lock(g_last_error_mutex);
@@ -954,6 +1044,7 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
                  free_mem / (1024.0 * 1024.0), total_mem / (1024.0 * 1024.0));
         }
         const RuntimeBackend resolved = refresh_runtime_backend();
+        htp_probe_guard.finish(runtime_backend_code(resolved));
         LOGi("Active runtime backend: %s (%s)",
              runtime_backend_code(resolved), g_backend_description.c_str());
         LOGi("Backend initiated; Log handler set.");
@@ -983,6 +1074,23 @@ Java_com_mobiinfer_demo_LlamaEngine_nativeGetBackendDescription(JNIEnv *env, job
     }
     std::lock_guard<std::mutex> lk(g_backend_mu);
     return env->NewStringUTF(g_backend_description.c_str());
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_nativeIsLowVmem(JNIEnv * /*env*/, jobject /*unused*/) {
+    if (!g_model && !g_moe_runtime) {
+        refresh_runtime_backend();
+    }
+    RuntimeBackend backend = RuntimeBackend::CPU;
+    {
+        std::lock_guard<std::mutex> lk(g_backend_mu);
+        backend = g_active_backend;
+    }
+    if (backend != RuntimeBackend::NPU_HEXAGON) {
+        return JNI_FALSE;
+    }
+    return mobiinfer::low_vmem_required() ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C"
@@ -1109,6 +1217,40 @@ Java_com_mobiinfer_demo_LlamaEngine_stopLocalApiNative(JNIEnv *, jobject) {
 
 extern "C"
 JNIEXPORT jstring JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_getLocalApiTelemetryJsonNative(JNIEnv * env, jobject) {
+    // Read /proc/meminfo outside g_moe_runtime_mtx so the mutex is held only
+    // for the sub-5us atomic/ring-buffer snapshot copy.
+    const int64_t mem_avail_mb = mobiinfer::read_proc_mem_available_mb();
+    std::string json;
+    {
+        std::lock_guard<std::mutex> lock(g_moe_runtime_mtx);
+        if (g_moe_runtime) {
+            json = g_moe_runtime->localApiTelemetryJson(mem_avail_mb);
+        } else {
+            mobiinfer::LocalApiTelemetryContext empty_ctx;
+            empty_ctx.mem_available_mb = mem_avail_mb;
+            mobiinfer::LocalApiTelemetry empty_tel;
+            json = empty_tel.to_json(empty_ctx);
+        }
+    }
+    const std::vector<uint16_t> u16 = jni_utf8::utf8_to_utf16(json);
+    static const jchar kEmpty = 0;
+    return env->NewString(
+        u16.empty() ? &kEmpty : reinterpret_cast<const jchar *>(u16.data()),
+        static_cast<jsize>(u16.size()));
+}
+
+extern "C"
+JNIEXPORT void JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_resetLocalApiTelemetryNative(JNIEnv *, jobject) {
+    std::lock_guard<std::mutex> lock(g_moe_runtime_mtx);
+    if (g_moe_runtime) {
+        g_moe_runtime->resetLocalApiTelemetry();
+    }
+}
+
+extern "C"
+JNIEXPORT jstring JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_lastErrorNative(JNIEnv *env, jobject /*unused*/) {
     const std::string err = format_last_error();
     const std::vector<uint16_t> u16 = jni_utf8::utf8_to_utf16(err);
@@ -1131,13 +1273,19 @@ Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_pa
     RuntimeBackend active_backend = refresh_runtime_backend();
     llama_model_params model_params = llama_model_default_params();
     const bool tight_vmem = (active_backend == RuntimeBackend::NPU_HEXAGON) && tight_htp_vmem();
-    g_requested_context_size = context_size > 0 ? context_size : DEFAULT_CONTEXT_SIZE;
-    if (tight_vmem && g_requested_context_size > TIGHT_VMEM_CONTEXT_SIZE) {
-        // Keep the KV cache small enough for the single HTP mapping window.
+    g_moe = jexperts_path != nullptr;
+    g_requested_context_size = context_size > 0
+        ? context_size
+        : (g_moe ? kDefaultContextSize : DEFAULT_CONTEXT_SIZE);
+    if (!g_moe && tight_vmem && g_requested_context_size > TIGHT_VMEM_CONTEXT_SIZE) {
+        // Keep the dense KV cache small enough for the single 32-bit HTP mapping window.
+        // MoE bundles enforce their own architecture-aware low-VMEM caps inside MoeRuntime
+        // (moe_clamp_context_size: 32K hybrid GDN, 16K/8K all-attention).
+        LOGw("%s: clamping dense n_ctx=%d -> %d on tight-VMEM Hexagon device",
+             __func__, g_requested_context_size, TIGHT_VMEM_CONTEXT_SIZE);
         g_requested_context_size = TIGHT_VMEM_CONTEXT_SIZE;
     }
 
-    g_moe = jexperts_path != nullptr;
     g_experts_path.clear();
     g_batch_size = g_moe ? 8 : (tight_vmem ? TIGHT_VMEM_BATCH_SIZE : BATCH_SIZE);
     LOGi("Runtime backend=%s (%s) tight_vmem=%d arch=v%d n_batch=%d n_ctx=%d moe_bundle=%d",
@@ -1648,9 +1796,10 @@ static llama_context *init_context(llama_model *model, const int n_ctx = DEFAULT
              __func__, effective_n_ctx, trained_context_size, trained_context_size);
         effective_n_ctx = trained_context_size;
     }
-    if (low_vmem && effective_n_ctx > 8192) {
-        LOGw("%s: clamping n_ctx=%d -> 8192 on low-VMEM Hexagon device", __func__, effective_n_ctx);
-        effective_n_ctx = 8192;
+    if (low_vmem && effective_n_ctx > TIGHT_VMEM_CONTEXT_SIZE) {
+        LOGw("%s: clamping dense n_ctx=%d -> %d on low-VMEM Hexagon device",
+             __func__, effective_n_ctx, TIGHT_VMEM_CONTEXT_SIZE);
+        effective_n_ctx = TIGHT_VMEM_CONTEXT_SIZE;
     }
     ctx_params.n_ctx = effective_n_ctx;
     ctx_params.n_batch = g_batch_size;
@@ -4067,10 +4216,12 @@ JNIEXPORT jstring JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_nativeMoeStats(JNIEnv * env, jobject /*unused*/) {
     const bool kv_paged_active = mobiinfer::pressure_controller().is_kv_paged();
     if (!g_moe_runtime) {
+        const int effective_ctx = g_context ? (int) llama_n_ctx(g_context) : 0;
         const nlohmann::json j = {
             { "ready",           false },
             { "reason",          "no_moe_runtime" },
             { "kv_paged_active", kv_paged_active },
+            { "context_size",    effective_ctx },
         };
         return env->NewStringUTF(j.dump().c_str());
     }

@@ -574,7 +574,7 @@ class MemoryPressureControllerTest {
         val offloadLatch = CountDownLatch(1)
         val resolvedKvPaged = MemoryPressureController.parseKvPagedActiveFromStats(
             lowVmemStats,
-            fallback = 4_096 > LlamaEngine.DEFAULT_CONTEXT_SIZE,
+            fallback = PrefillProgress.usesPagedKvCache(4_096),
         )
         val ctrl = newController(
             elasticEnabled = { false },
@@ -601,6 +601,21 @@ class MemoryPressureControllerTest {
             "low_vmem 4K model with authoritative kv_paged_active=true should run bg idle KV offload",
             offloadLatch.await(1500, TimeUnit.MILLISECONDS)
         )
+    }
+
+    @Test
+    fun parseContextSizeFromStatsExtractsAuthoritativeNativeContextWithSafeFallback() {
+        val clampedMoe = """{"ready":true,"context_size":32768,"width":8,"kv_paged_active":false}"""
+        assertEquals(32_768, MemoryPressureController.parseContextSizeFromStats(clampedMoe, fallback = 131_072))
+
+        val denseClamped = """{"ready":false,"reason":"no_moe_runtime","kv_paged_active":false,"context_size":8192}"""
+        assertEquals(8_192, MemoryPressureController.parseContextSizeFromStats(denseClamped, fallback = 16_384))
+
+        // Zero, missing, null, or malformed JSON preserves requested fallback.
+        assertEquals(16_384, MemoryPressureController.parseContextSizeFromStats("""{"ready":false,"context_size":0}""", fallback = 16_384))
+        assertEquals(16_384, MemoryPressureController.parseContextSizeFromStats("""{"ready":true}""", fallback = 16_384))
+        assertEquals(16_384, MemoryPressureController.parseContextSizeFromStats(null, fallback = 16_384))
+        assertEquals(16_384, MemoryPressureController.parseContextSizeFromStats("malformed", fallback = 16_384))
     }
 
     @Test
@@ -730,10 +745,11 @@ class MemoryPressureControllerTest {
             .filter { Modifier.isNative(it.modifiers) }
             .map { it.name }
         assertEquals(
-            "LlamaEngine must keep exact 52-method native JNI contract (40 legacy + 7 local API + 3 KV snapshot + 1 sampling temperature + 1 residual projection)",
-            52,
+            "LlamaEngine must keep exact 55-method native JNI contract (40 legacy + 9 local API + 3 KV snapshot + 1 sampling temperature + 1 residual projection + 1 low-VMEM probe)",
+            55,
             nativeMethods.size
         )
+        assertTrue(nativeMethods.contains("nativeIsLowVmem"))
         assertTrue(nativeMethods.contains("nativeMoeStats"))
         assertTrue(nativeMethods.contains("nativePressureStep"))
         assertTrue(nativeMethods.contains("setSamplingTemperatureNative"))
@@ -745,6 +761,8 @@ class MemoryPressureControllerTest {
         assertTrue(nativeMethods.contains("localApiBindHostNative"))
         assertTrue(nativeMethods.contains("localApiInternalTokenNative"))
         assertTrue(nativeMethods.contains("stopLocalApiNative"))
+        assertTrue(nativeMethods.contains("getLocalApiTelemetryJsonNative"))
+        assertTrue(nativeMethods.contains("resetLocalApiTelemetryNative"))
         assertTrue(nativeMethods.contains("nativeConfigureKvSnapshots"))
         assertTrue(nativeMethods.contains("nativeGetKvSnapshotStats"))
         assertTrue(nativeMethods.contains("nativeClearKvSnapshots"))

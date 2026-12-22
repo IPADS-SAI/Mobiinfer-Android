@@ -370,7 +370,7 @@ data class ModelInfo(
     /** Maximum context length supported by this model in the Android app. */
     val maxContextSize: Int
         get() = when {
-            id == "minicpm-v-4_7" -> LlamaEngine.DEFAULT_CONTEXT_SIZE
+            id == "minicpm-v-4_7" -> 4096
             supportsUltraLongContext -> LlamaEngine.MAX_ULTRA_LONG_CONTEXT_SIZE
             isHybridGdn -> LlamaEngine.MAX_LONG_CONTEXT_SIZE
             else -> LlamaEngine.MAX_CONTEXT_SIZE
