@@ -37,6 +37,22 @@ static bool env_equals(const char * name, const char * expected) {
     return v != nullptr && std::strcmp(v, expected) == 0;
 }
 
+static void test_idle_snapshot_precision() {
+    constexpr const char * compact = "LLAMA_KV_OFFLOAD_IDLE_COMPACT";
+    mobiinfer::ScopedEnvGuard outer;
+    outer.unset(compact);
+    {
+        mobiinfer::ScopedEnvGuard runtime;
+        mobiinfer::apply_idle_snapshot_default(runtime);
+        CHECK(env_equals(compact, "0"), "preserve recurrent state precision on resume");
+    }
+    CHECK(env_equals(compact, nullptr), "precision default ends with the runtime");
+    outer.set(compact, "1");
+    mobiinfer::ScopedEnvGuard runtime;
+    mobiinfer::apply_idle_snapshot_default(runtime);
+    CHECK(env_equals(compact, "1"), "honor explicit compact snapshots");
+}
+
 static void test_set_and_restore_absent_env() {
     const char * kVar = "MOBIINFER_TEST_ABSENT_VAR";
     ::unsetenv(kVar);
@@ -1116,6 +1132,7 @@ static void test_local_api_telemetry_ring_timings_and_reset() {
 }
 
 int main() {
+    test_idle_snapshot_precision();
     test_set_and_restore_absent_env();
     test_overwrite_and_restore_existing_env();
     test_unset_existing_env_restores_value();
