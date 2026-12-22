@@ -1124,6 +1124,7 @@ class MainActivity : AppCompatActivity() {
         val ctx = applicationContext
         val locale = LocaleManager.currentLanguage(ctx).tag
         val toolEnabled = LlamaEngine.isImageToolEnabled(ctx)
+        if (!toolEnabled) return ""
         return SystemPrompts.systemMessage(
             isChinese = locale.startsWith("zh"),
             toolEnabled = toolEnabled,

@@ -150,6 +150,17 @@ class ServerFirstChatBridgeTest {
     }
 
     @Test
+    fun ordinaryChatOmitsSystemAndFixesSeed() {
+        val bridge = ServerFirstChatBridge()
+        bridge.setSystemPrompt("")
+        val (request, _) = bridge.buildTurnRequest("qwen4-35b-a3b-q2k", "Hello", 256, false, 0.6f)
+        val payload = LocalServerChatClient.serializeChatRequest(request)
+        assertTrue(request.messages.single() is LocalServerChatClient.ChatMessage.User)
+        assertTrue(payload.contains("\"seed\":42"))
+        assertFalse(payload.contains("\"role\":\"system\""))
+    }
+
+    @Test
     fun multiTurnSerializationPreservesByteIdenticalKvPrefixAndSamplingOptions() {
         val bridge = ServerFirstChatBridge()
         bridge.setSystemPrompt("You are MobiInfer, a helpful assistant.")
@@ -186,7 +197,7 @@ class ServerFirstChatBridgeTest {
         assertEquals(40, req2.sampling.topK)
         assertEquals(0.95f, req2.sampling.topP!!, 1e-6f)
         assertEquals(1.1f, req2.sampling.repeatPenalty!!, 1e-6f)
-        assertNull(req2.sampling.seed)
+        assertEquals(42L, req2.sampling.seed)
         assertEquals(true, req2.enableThinking)
 
         // Turn 2's messages[] prefix must be byte-identical to Turn 1's messages[].

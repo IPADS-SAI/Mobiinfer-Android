@@ -2524,7 +2524,6 @@ class LlamaEngine private constructor(
 
     suspend fun setSystemPrompt(prompt: String) =
         withContext(llamaDispatcher) {
-            require(prompt.isNotBlank()) { "Cannot process empty system prompt!" }
             check(_readyForSystemPrompt) { "System prompt must be set RIGHT AFTER model loaded!" }
             check(_state.value is LlamaState.ModelReady) {
                 "Cannot process system prompt in ${_state.value.javaClass.simpleName}!"
@@ -2533,7 +2532,7 @@ class LlamaEngine private constructor(
             Log.i(TAG, "Sending system prompt...")
             _readyForSystemPrompt = false
             _state.value = LlamaState.ProcessingSystemPrompt
-            processSystemPrompt(prompt).let { result ->
+            if (prompt.isNotBlank()) processSystemPrompt(prompt).let { result ->
                 if (result != 0) {
                     RuntimeException("Failed to process system prompt: $result").also {
                         _state.value = LlamaState.Error(it)
@@ -2793,7 +2792,6 @@ class LlamaEngine private constructor(
      */
     suspend fun resetContextWithSystemPrompt(prompt: String, toolEnabled: Boolean) =
         withContext(llamaDispatcher) {
-            require(prompt.isNotBlank()) { "Cannot process empty system prompt!" }
             check(isReady) {
                 "Cannot reset context in ${_state.value.javaClass.simpleName}"
             }
@@ -2824,7 +2822,7 @@ class LlamaEngine private constructor(
                 } catch (e: Exception) {
                     Log.w(TAG, "setToolSchemas failed", e)
                 }
-                processSystemPrompt(prompt).let { result ->
+                if (prompt.isNotBlank()) processSystemPrompt(prompt).let { result ->
                     if (result != 0) {
                         throw RuntimeException("Failed to process system prompt: $result")
                     }
