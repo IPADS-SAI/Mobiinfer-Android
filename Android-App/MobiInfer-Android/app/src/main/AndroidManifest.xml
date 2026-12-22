@@ -38,6 +38,7 @@
     <application
         android:name=".MiniCPMApplication"
         android:allowBackup="true"
+        android:resizeableActivity="true"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="@xml/backup_rules"
         android:icon="@mipmap/ic_launcher"
@@ -58,9 +59,8 @@
         <activity
             android:name=".MainActivity"
             android:launchMode="singleTask"
-            android:screenOrientation="portrait"
             android:exported="true"
-            android:configChanges="locale|layoutDirection"
+            android:configChanges="locale|layoutDirection|orientation|screenSize|screenLayout|smallestScreenSize|uiMode|density"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -92,17 +92,15 @@
         </activity>
         <activity
             android:name=".ModelManagerActivity"
-            android:screenOrientation="portrait"
             android:exported="false"
-            android:configChanges="locale|layoutDirection"
+            android:configChanges="locale|layoutDirection|orientation|screenSize|screenLayout|smallestScreenSize|uiMode|density"
             android:label="@string/model_management"
             android:parentActivityName=".MainActivity"
             android:windowSoftInputMode="adjustResize" />
         <activity
             android:name=".TtsActivity"
-            android:screenOrientation="portrait"
             android:exported="false"
-            android:configChanges="locale|layoutDirection"
+            android:configChanges="locale|layoutDirection|orientation|screenSize|screenLayout|smallestScreenSize|uiMode|density"
             android:label="@string/tts_title"
             android:parentActivityName=".MainActivity"
             android:windowSoftInputMode="adjustResize" />
@@ -110,7 +108,6 @@
         <!-- Full-screen preview of a generated picture. Local only. -->
         <activity
             android:name=".ImageViewerActivity"
-            android:screenOrientation="portrait"
             android:exported="false"
             android:label="@string/image_result_desc"
             android:theme="@style/Theme.MiniCPMVdemo" />

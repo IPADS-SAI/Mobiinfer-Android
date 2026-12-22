@@ -129,6 +129,7 @@ class ModelManagerActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         pendingDownloadModelId = savedInstanceState?.getString(KEY_PENDING_DOWNLOAD_MODEL_ID)
         setContentView(R.layout.activity_model_manager)
+        applyAdaptiveWidth()
         WindowCompat.setDecorFitsSystemWindows(window, false)
         @Suppress("DEPRECATION")
         run {
@@ -2752,5 +2753,24 @@ class ModelManagerActivity : AppCompatActivity() {
         private val TAG = ModelManagerActivity::class.java.simpleName
         private const val KEY_CONFIG_MODE_IMAGE = "config_mode_image"
         private const val KEY_PENDING_DOWNLOAD_MODEL_ID = "pending_download_model_id"
+    }
+
+    // Foldable / large-screen: keep the manager list in a readable ~720dp
+    // centered column on the 7.58" inner display instead of edge-to-edge.
+    private fun applyAdaptiveWidth() {
+        val root = findViewById<android.view.View>(android.R.id.content) ?: return
+        val widthDp = resources.configuration.screenWidthDp
+        if (widthDp <= 840) return
+        val px = ((widthDp - 720) / 2 * resources.displayMetrics.density).toInt()
+        val child = (root as? android.view.ViewGroup)?.getChildAt(0) ?: return
+        (child.layoutParams as? android.view.ViewGroup.MarginLayoutParams)?.let {
+            it.marginStart = px; it.marginEnd = px
+            child.layoutParams = it
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        applyAdaptiveWidth()
     }
 }

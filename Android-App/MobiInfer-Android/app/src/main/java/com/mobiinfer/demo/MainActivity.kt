@@ -438,6 +438,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         setupClickListeners()
+        applyAdaptiveChatWidth()
         initEngine()
 
         if (savedInstanceState == null) {
@@ -1071,6 +1072,39 @@ class MainActivity : AppCompatActivity() {
 
     private fun collapseAppBar() {
         appBarLayout.setExpanded(false, true)
+    }
+
+    // ----- Foldable / large-screen adaptive width (Xiaomi 18 Fold etc.) -----
+    // On wide screens (7.58" 2364x1672 inner display, landscape, tablets) the
+    // chat content is centered into a readable ~640dp column instead of
+    // stretching edge to edge. Chat rows keep their own 12dp gutters; the
+    // outer insets here are recomputed on every fold/unfold and rotation via
+    // onConfigurationChanged (manifest handles the config changes so the
+    // engine and chat state survive without a heavy activity restart).
+    private fun applyAdaptiveChatWidth() {
+        if (!::cardInputBar.isInitialized || !::appBarLayout.isInitialized) return
+        val maxColumnDp = 640
+        val widthDp = resources.configuration.screenWidthDp
+        val extraDp = ((widthDp - maxColumnDp).coerceAtLeast(0)) / 2
+        val px = (extraDp * resources.displayMetrics.density).toInt()
+        (cardInputBar.layoutParams as? ViewGroup.MarginLayoutParams)?.let {
+            it.marginStart = px
+            it.marginEnd = px
+            cardInputBar.layoutParams = it
+        }
+        (appBarLayout.layoutParams as? ViewGroup.MarginLayoutParams)?.let {
+            it.marginStart = px
+            it.marginEnd = px
+            appBarLayout.layoutParams = it
+        }
+        if (::recyclerChat.isInitialized) {
+            recyclerChat.updatePadding(left = px, right = px)
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        applyAdaptiveChatWidth()
     }
 
     /**
