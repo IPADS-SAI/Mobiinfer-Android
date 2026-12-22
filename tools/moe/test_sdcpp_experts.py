@@ -149,6 +149,23 @@ class TestSdCppExperts(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "2D-flattened.*config"):
             sdcpp_experts.extract_gguf(gguf_path, self.tmp / "out-2d")
 
+    def test_mismatched_gate_up_down_shapes_rejected_at_inspect(self) -> None:
+        rng = np.random.default_rng(15)
+        gguf_path = self.tmp / "bad-shapes.gguf"
+        # GGUF shape order: gate=[32,32,2], up=[64,32,2], down=[32,32,2] (numpy is reversed).
+        write_synthetic_gguf(gguf_path, {
+            "model.layers.0.mlp.experts.gate_proj.weight": rng.standard_normal((2, 32, 32), dtype=np.float32),
+            "model.layers.0.mlp.experts.up_proj.weight": rng.standard_normal((2, 32, 64), dtype=np.float32),
+            "model.layers.0.mlp.experts.down_proj.weight": rng.standard_normal((2, 32, 32), dtype=np.float32),
+        }, expert_used_count=1)
+        report = sdcpp_experts.inspect_gguf(gguf_path)
+        self.assertFalse(report["v1_ready"])
+        self.assertTrue(any("mismatched gate/up/down shapes" in e for e in report["layout_errors"]))
+        out_dir = self.tmp / "out-bad-shapes"
+        with self.assertRaisesRegex(ValueError, "mismatched gate/up/down shapes"):
+            sdcpp_experts.extract_gguf(gguf_path, out_dir)
+        self.assertFalse((out_dir / "layer_000.bin").exists())
+
     def test_duplicate_layer_path_and_role_rejected(self) -> None:
         H, F, E = 32, 64, 4
         rng = np.random.default_rng(14)

@@ -2,15 +2,19 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstring>
-#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 #include <mutex>
 #include <unordered_set>
+#if !defined(_WIN32)
+#include <fcntl.h>
 #include <unistd.h>
+#endif
 
 namespace mobi_moe {
 namespace {
@@ -54,10 +58,50 @@ ggml_type parse_quant_type(const std::string & name) {
     return GGML_TYPE_COUNT;
 }
 
-bool read_exact_pread(int fd, uint8_t * dst, size_t count, off_t offset, std::string * err_out) {
+bool read_exact_file(const std::string & path, uint8_t * dst, size_t count, uint64_t offset, std::string * err_out) {
+#if defined(_WIN32)
+    if (offset > static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max())) {
+        if (err_out) *err_out = "file offset exceeds streamoff";
+        return false;
+    }
+    std::ifstream ifs(fs::path(path), std::ios::binary);
+    if (!ifs.is_open()) {
+        if (err_out) *err_out = "failed to open shard " + path;
+        return false;
+    }
+    ifs.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+    if (!ifs.good()) {
+        if (err_out) *err_out = "seek failed on shard " + path;
+        return false;
+    }
     size_t done = 0;
     while (done < count) {
-        const ssize_t n = ::pread(fd, dst + done, count - done, offset + static_cast<off_t>(done));
+        const size_t chunk = std::min<size_t>(
+            count - done,
+            static_cast<size_t>(std::numeric_limits<std::streamsize>::max()));
+        ifs.read(reinterpret_cast<char *>(dst + done), static_cast<std::streamsize>(chunk));
+        const std::streamsize got = ifs.gcount();
+        if (got <= 0) {
+            if (err_out) *err_out = "short read (unexpected EOF) on shard " + path;
+            return false;
+        }
+        done += static_cast<size_t>(got);
+    }
+    return true;
+#else
+    if (offset > static_cast<uint64_t>(std::numeric_limits<off_t>::max())) {
+        if (err_out) *err_out = "file offset exceeds off_t";
+        return false;
+    }
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        if (err_out) *err_out = "failed to open shard " + path + ": " + std::strerror(errno);
+        return false;
+    }
+    size_t done = 0;
+    bool ok = true;
+    while (done < count) {
+        const ssize_t n = ::pread(fd, dst + done, count - done, static_cast<off_t>(offset) + static_cast<off_t>(done));
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
@@ -65,17 +109,21 @@ bool read_exact_pread(int fd, uint8_t * dst, size_t count, off_t offset, std::st
             if (err_out) {
                 *err_out = std::string("pread failed: ") + std::strerror(errno);
             }
-            return false;
+            ok = false;
+            break;
         }
         if (n == 0) {
             if (err_out) {
                 *err_out = "short read (unexpected EOF)";
             }
-            return false;
+            ok = false;
+            break;
         }
         done += static_cast<size_t>(n);
     }
-    return true;
+    ::close(fd);
+    return ok;
+#endif
 }
 
 } // namespace
@@ -519,6 +567,34 @@ std::shared_ptr<expert_store> expert_store::from_manifest(
                 spans[2].first + spans[2].second != raw_stride_by_layer[layer_idx]) {
                 return fail("tiled layer " + std::to_string(layer_idx) + " has non-contiguous or overlapping raw family offsets");
             }
+        } else {
+            // For RAW packs, any families sharing the same shard file must use a
+            // consistent expert_stride and strictly non-overlapping byte ranges.
+            std::unordered_map<std::string, std::vector<const expert_family_desc *>> by_shard;
+            by_shard[layer.gate.shard_path].push_back(&layer.gate);
+            by_shard[layer.up.shard_path].push_back(&layer.up);
+            by_shard[layer.down.shard_path].push_back(&layer.down);
+            for (auto & [shard, fams] : by_shard) {
+                if (fams.size() < 2) {
+                    continue;
+                }
+                const size_t stride = fams[0]->expert_stride;
+                for (size_t i = 1; i < fams.size(); ++i) {
+                    if (fams[i]->expert_stride != stride) {
+                        return fail("RAW layer " + std::to_string(layer_idx) +
+                            " has inconsistent expert_stride in shared shard " + shard);
+                    }
+                }
+                std::sort(fams.begin(), fams.end(), [](const expert_family_desc * a, const expert_family_desc * b) {
+                    return a->offset < b->offset;
+                });
+                for (size_t i = 1; i < fams.size(); ++i) {
+                    if (fams[i - 1]->offset + fams[i - 1]->bytes_per_expert > fams[i]->offset) {
+                        return fail("RAW layer " + std::to_string(layer_idx) +
+                            " has overlapping family offsets in shard " + shard);
+                    }
+                }
+            }
         }
         if (!seen_layer_paths.insert(layer.layer_path).second) {
             return fail("duplicate sdcpp_layer_path in manifest: " + layer.layer_path);
@@ -575,19 +651,8 @@ sd_moe_status_t expert_store::read_packed_record(
         if (err_out) *err_out = "packed record offset overflow";
         return SD_MOE_BAD_PACK;
     }
-    const size_t byte_off = pos * meta->record_stride;
-    if (byte_off > static_cast<size_t>(std::numeric_limits<off_t>::max())) {
-        if (err_out) *err_out = "packed record offset exceeds off_t";
-        return SD_MOE_IO_ERROR;
-    }
-    const int fd = ::open(meta->shard_path.c_str(), O_RDONLY);
-    if (fd < 0) {
-        if (err_out) *err_out = "failed to open packed shard " + meta->shard_path + ": " + std::strerror(errno);
-        return SD_MOE_IO_ERROR;
-    }
-    const bool ok = read_exact_pread(fd, static_cast<uint8_t *>(dst), meta->record_stride, static_cast<off_t>(byte_off), err_out);
-    ::close(fd);
-    if (!ok) {
+    const uint64_t byte_off = static_cast<uint64_t>(pos) * static_cast<uint64_t>(meta->record_stride);
+    if (!read_exact_file(meta->shard_path, static_cast<uint8_t *>(dst), meta->record_stride, byte_off, err_out)) {
         return SD_MOE_IO_ERROR;
     }
     if (!meta->crc32.empty()) {
@@ -663,19 +728,9 @@ sd_moe_status_t expert_store::read_expert_family(
             if (err_out) *err_out = "expert file offset overflow";
             return SD_MOE_BAD_PACK;
         }
-        const size_t byte_off = pos * fam.expert_stride + fam.offset;
-        if (byte_off > static_cast<size_t>(std::numeric_limits<off_t>::max())) {
-            if (err_out) *err_out = "expert file offset exceeds off_t";
-            return SD_MOE_IO_ERROR;
-        }
-        const int fd = ::open(fam.shard_path.c_str(), O_RDONLY);
-        if (fd < 0) {
-            if (err_out) *err_out = "failed to open shard " + fam.shard_path + ": " + std::strerror(errno);
-            return SD_MOE_IO_ERROR;
-        }
-        const bool ok = read_exact_pread(fd, static_cast<uint8_t *>(dst), fam.bytes_per_expert, static_cast<off_t>(byte_off), err_out);
-        ::close(fd);
-        if (!ok) {
+        const uint64_t byte_off = static_cast<uint64_t>(pos) * static_cast<uint64_t>(fam.expert_stride) +
+                                  static_cast<uint64_t>(fam.offset);
+        if (!read_exact_file(fam.shard_path, static_cast<uint8_t *>(dst), fam.bytes_per_expert, byte_off, err_out)) {
             return SD_MOE_IO_ERROR;
         }
     }

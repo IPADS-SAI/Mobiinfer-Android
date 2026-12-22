@@ -184,7 +184,28 @@ def inspect_gguf(
         else:
             seen_layer_paths[layer_path] = layer_idx
         complete_split = all(k in fams for k in ("ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"))
-        all_supported = complete_split and all(fams[k]["supported"] for k in ("ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"))
+        shape_valid = True
+        if complete_split and all(len(fams[k]["shape"]) == 3 for k in ("ffn_gate_exps", "ffn_up_exps", "ffn_down_exps")):
+            g_shape = fams["ffn_gate_exps"]["shape"]
+            u_shape = fams["ffn_up_exps"]["shape"]
+            d_shape = fams["ffn_down_exps"]["shape"]
+            if (
+                any(d <= 0 for d in (*g_shape, *u_shape, *d_shape))
+                or u_shape != g_shape
+                or d_shape[0] != g_shape[1]
+                or d_shape[1] != g_shape[0]
+                or d_shape[2] != g_shape[2]
+            ):
+                shape_valid = False
+                layout_errors.append(
+                    f"mismatched gate/up/down shapes for layer {layer_idx}: "
+                    f"gate={g_shape}, up={u_shape}, down={d_shape}"
+                )
+        all_supported = (
+            complete_split
+            and shape_valid
+            and all(fams[k]["supported"] for k in ("ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"))
+        )
         report_layers.append({
             "layer": layer_idx,
             "sdcpp_layer_path": layer_path,

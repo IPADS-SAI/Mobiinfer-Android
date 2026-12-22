@@ -31,18 +31,35 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
-#include <unistd.h>
 #include <vector>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 namespace fs = std::filesystem;
 
 static fs::path make_unique_temp_dir() {
+#if defined(_WIN32)
+    std::random_device rd;
+    std::mt19937_64 rng(rd());
+    const fs::path base = fs::temp_directory_path();
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        const fs::path candidate = base / ("test-mobi-moe-bridge-" + std::to_string(rng()));
+        std::error_code ec;
+        if (fs::create_directory(candidate, ec) && !ec) {
+            return candidate;
+        }
+    }
+    CHECK(false && "failed to create unique temp dir");
+    return {};
+#else
     std::string tmpl = (fs::temp_directory_path() / "test-mobi-moe-bridge-XXXXXX").string();
     std::vector<char> buf(tmpl.begin(), tmpl.end());
     buf.push_back('\0');
     char * created = ::mkdtemp(buf.data());
     CHECK(created != nullptr);
     return fs::path(created);
+#endif
 }
 
 static uint32_t test_crc32(const void * data, size_t size) {
@@ -825,6 +842,170 @@ static void test_manifest_edge_cases_and_tiled_format() {
         std::string err;
         CHECK(mobi_moe::expert_store::from_manifest(mpath.string(), &err) == nullptr);
         CHECK(err.find("duplicate sdcpp_layer_path") != std::string::npos);
+    }
+
+    // P1 review: RAW pack with no CRC32 must reject overlapping family offsets
+    // (e.g. up repacked_offset aliased onto gate's 0) and inconsistent strides.
+    {
+        const fs::path rdir = tmp / "raw-overlap";
+        fs::create_directories(rdir);
+        constexpr int H = 32, F = 32, E = 2, K = 1;
+        const size_t bpe = static_cast<size_t>(H * F) * sizeof(float);
+        const size_t stride = bpe * 3;
+        std::vector<uint8_t> shard(stride * E, 0);
+        // Distinct byte patterns for gate, up, down so aliasing would silently corrupt weights.
+        for (int e = 0; e < E; ++e) {
+            std::memset(shard.data() + static_cast<size_t>(e) * stride,           0x11 + e, bpe);
+            std::memset(shard.data() + static_cast<size_t>(e) * stride + bpe,     0x22 + e, bpe);
+            std::memset(shard.data() + static_cast<size_t>(e) * stride + bpe * 2, 0x33 + e, bpe);
+        }
+        std::ofstream(rdir / "layer_000.bin", std::ios::binary)
+            .write(reinterpret_cast<const char *>(shard.data()), static_cast<std::streamsize>(shard.size()));
+
+        nlohmann::json m = {
+            {"schema_version", 1}, {"layout", "layer_major_expert"},
+            {"model", {{"expert_count", E}, {"expert_used_count", K}}},
+            {"entries", nlohmann::json::array({
+                {{"layer", 0}, {"sdcpp_component", "conditioner"}, {"sdcpp_layer_path", "model.layers.0.mlp"},
+                 {"tensor_name", "g"}, {"tensor_family", "ffn_gate_exps"}, {"quant_type", "F32"},
+                 {"shape", {H, F, E}}, {"repacked_file", "layer_000.bin"},
+                 {"repacked_offset", 0}, {"bytes_per_expert", bpe}, {"expert_stride", stride}},
+                {{"layer", 0}, {"sdcpp_component", "conditioner"}, {"sdcpp_layer_path", "model.layers.0.mlp"},
+                 {"tensor_name", "u"}, {"tensor_family", "ffn_up_exps"}, {"quant_type", "F32"},
+                 {"shape", {H, F, E}}, {"repacked_file", "layer_000.bin"},
+                 {"repacked_offset", bpe}, {"bytes_per_expert", bpe}, {"expert_stride", stride}},
+                {{"layer", 0}, {"sdcpp_component", "conditioner"}, {"sdcpp_layer_path", "model.layers.0.mlp"},
+                 {"tensor_name", "d"}, {"tensor_family", "ffn_down_exps"}, {"quant_type", "F32"},
+                 {"shape", {F, H, E}}, {"repacked_file", "layer_000.bin"},
+                 {"repacked_offset", bpe * 2}, {"bytes_per_expert", bpe}, {"expert_stride", stride}},
+            })}
+        };
+        const fs::path ok_mpath = rdir / "manifest_ok.json";
+        std::ofstream(ok_mpath) << m.dump(2);
+        std::string err;
+        CHECK(mobi_moe::expert_store::from_manifest(ok_mpath.string(), &err) != nullptr);
+
+        // Mutate up's repacked_offset to 0 (overlapping gate) with no entry_checksums.
+        nlohmann::json bad_overlap = m;
+        bad_overlap["entries"][1]["repacked_offset"] = 0;
+        const fs::path overlap_mpath = rdir / "manifest_overlap.json";
+        std::ofstream(overlap_mpath) << bad_overlap.dump(2);
+        err.clear();
+        CHECK(mobi_moe::expert_store::from_manifest(overlap_mpath.string(), &err) == nullptr);
+        CHECK(err.find("overlapping") != std::string::npos);
+
+        // Mutate up's expert_stride so it disagrees with gate/down in the same shard.
+        nlohmann::json bad_stride = m;
+        bad_stride["entries"][1]["expert_stride"] = bpe * 2;
+        const fs::path stride_mpath = rdir / "manifest_bad_stride.json";
+        std::ofstream(stride_mpath) << bad_stride.dump(2);
+        err.clear();
+        CHECK(mobi_moe::expert_store::from_manifest(stride_mpath.string(), &err) == nullptr);
+        CHECK(err.find("inconsistent expert_stride") != std::string::npos);
+    }
+
+    // P1 review: RAW F16 with non-32-aligned inner dim (H=48, F=32) must be
+    // rejected by HTP shape precheck (avoiding GGML_ASSERT in MUL_MAT_ID),
+    // while AUTO falls back cleanly to CPU and matches reference output.
+    {
+        const fs::path fdir = tmp / "f16-unaligned";
+        fs::create_directories(fdir);
+        constexpr int H = 48, F = 32, E = 2, K = 1, T = 3;
+        std::mt19937 rng(777);
+        std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+        std::vector<float> gate_f32(static_cast<size_t>(E * F * H));
+        std::vector<float> up_f32(static_cast<size_t>(E * F * H));
+        std::vector<float> down_f32(static_cast<size_t>(E * H * F));
+        for (float & v : gate_f32) v = dist(rng);
+        for (float & v : up_f32)   v = dist(rng);
+        for (float & v : down_f32) v = dist(rng);
+
+        // Round-trip through F16 so CPU reference matches quantized F16 weights exactly.
+        std::vector<ggml_fp16_t> gate_f16(gate_f32.size()), up_f16(up_f32.size()), down_f16(down_f32.size());
+        ggml_fp32_to_fp16_row(gate_f32.data(), gate_f16.data(), static_cast<int64_t>(gate_f32.size()));
+        ggml_fp32_to_fp16_row(up_f32.data(),   up_f16.data(),   static_cast<int64_t>(up_f32.size()));
+        ggml_fp32_to_fp16_row(down_f32.data(), down_f16.data(), static_cast<int64_t>(down_f32.size()));
+        ggml_fp16_to_fp32_row(gate_f16.data(), gate_f32.data(), static_cast<int64_t>(gate_f32.size()));
+        ggml_fp16_to_fp32_row(up_f16.data(),   up_f32.data(),   static_cast<int64_t>(up_f32.size()));
+        ggml_fp16_to_fp32_row(down_f16.data(), down_f32.data(), static_cast<int64_t>(down_f32.size()));
+
+        const size_t bpe = static_cast<size_t>(H * F) * sizeof(ggml_fp16_t);
+        const size_t stride = bpe * 3;
+        std::vector<uint8_t> shard(stride * E, 0);
+        for (int e = 0; e < E; ++e) {
+            std::memcpy(shard.data() + static_cast<size_t>(e) * stride,           gate_f16.data() + static_cast<size_t>(e * F * H), bpe);
+            std::memcpy(shard.data() + static_cast<size_t>(e) * stride + bpe,     up_f16.data()   + static_cast<size_t>(e * F * H), bpe);
+            std::memcpy(shard.data() + static_cast<size_t>(e) * stride + bpe * 2, down_f16.data() + static_cast<size_t>(e * H * F), bpe);
+        }
+        std::ofstream(fdir / "layer_000.bin", std::ios::binary)
+            .write(reinterpret_cast<const char *>(shard.data()), static_cast<std::streamsize>(shard.size()));
+
+        nlohmann::json m = {
+            {"schema_version", 1}, {"layout", "layer_major_expert"},
+            {"model", {{"expert_count", E}, {"expert_used_count", K}}},
+            {"entries", nlohmann::json::array({
+                {{"layer", 0}, {"sdcpp_component", "conditioner"}, {"sdcpp_layer_path", "model.layers.0.mlp"},
+                 {"tensor_name", "g"}, {"tensor_family", "ffn_gate_exps"}, {"quant_type", "F16"},
+                 {"shape", {H, F, E}}, {"repacked_file", "layer_000.bin"},
+                 {"repacked_offset", 0}, {"bytes_per_expert", bpe}, {"expert_stride", stride}},
+                {{"layer", 0}, {"sdcpp_component", "conditioner"}, {"sdcpp_layer_path", "model.layers.0.mlp"},
+                 {"tensor_name", "u"}, {"tensor_family", "ffn_up_exps"}, {"quant_type", "F16"},
+                 {"shape", {H, F, E}}, {"repacked_file", "layer_000.bin"},
+                 {"repacked_offset", bpe}, {"bytes_per_expert", bpe}, {"expert_stride", stride}},
+                {{"layer", 0}, {"sdcpp_component", "conditioner"}, {"sdcpp_layer_path", "model.layers.0.mlp"},
+                 {"tensor_name", "d"}, {"tensor_family", "ffn_down_exps"}, {"quant_type", "F16"},
+                 {"shape", {F, H, E}}, {"repacked_file", "layer_000.bin"},
+                 {"repacked_offset", bpe * 2}, {"bytes_per_expert", bpe}, {"expert_stride", stride}},
+            })}
+        };
+        const fs::path mpath = fdir / "manifest.json";
+        std::ofstream(mpath) << m.dump(2);
+        std::string err;
+        auto store = mobi_moe::expert_store::from_manifest(mpath.string(), &err);
+        CHECK(store != nullptr);
+        const auto * desc = store->find_by_path("model.layers.0.mlp");
+        CHECK(desc != nullptr);
+        // H=48 is not a multiple of 32 -> HTP shape check rejects it.
+        CHECK(!mobi_moe::expert_executor::htp_supports_layer_shapes(*desc));
+        // Aligned F16 H=64, F=32 passes the HTP shape check.
+        mobi_moe::expert_layer_desc aligned = *desc;
+        aligned.hidden = 64;
+        CHECK(mobi_moe::expert_executor::htp_supports_layer_shapes(aligned));
+
+        // Explicit HTP must fail cleanly (SD_MOE_UNSUPPORTED on HTP hosts, SD_MOE_DEVICE_ERROR without HTP).
+        {
+            mobi_moe::executor_options htp_opts;
+            htp_opts.backend_kind = mobi_moe::executor_backend_kind::HTP;
+            mobi_moe::expert_executor htp_exec(store, htp_opts);
+            auto spec = make_layer_spec(1, "model.layers.0.mlp", "d", H, F, E, K, SD_MOE_DTYPE_F16);
+            uint64_t h = 0;
+            const sd_moe_status_t st = htp_exec.prepare(&spec, &h);
+            CHECK(st == SD_MOE_UNSUPPORTED || st == SD_MOE_DEVICE_ERROR);
+            CHECK(h == 0);
+        }
+
+        // AUTO falls back to CPU cleanly and produces accurate output.
+        {
+            mobi_moe::executor_options auto_opts;
+            auto_opts.backend_kind = mobi_moe::executor_backend_kind::AUTO;
+            mobi_moe::expert_executor exec(store, auto_opts);
+            auto spec = make_layer_spec(1, "model.layers.0.mlp", "d", H, F, E, K, SD_MOE_DTYPE_F16);
+            uint64_t h = 0;
+            CHECK(exec.prepare(&spec, &h) == SD_MOE_OK);
+            CHECK(exec.active_backend_kind(h) == mobi_moe::executor_backend_kind::CPU);
+
+            std::vector<float> x(static_cast<size_t>(T * H));
+            for (float & v : x) v = dist(rng);
+            std::vector<int32_t> ids = {0, 1, 0};
+            std::vector<float> w = {0.75f, 1.25f, 0.5f};
+            std::vector<float> y_got(static_cast<size_t>(T * H), 0.0f);
+            std::vector<float> y_ref;
+            reference_moe_f32(gate_f32, up_f32, down_f32, H, F, E, K, T, x, ids, w, y_ref);
+            auto call = make_call(1, 1, h, H, K, T, x, ids, w, y_got);
+            CHECK(exec.run(&call) == SD_MOE_OK);
+            CHECK(max_abs_diff(y_got, y_ref) < 5e-3f);
+            exec.release(h);
+        }
     }
 
     fs::remove_all(tmp, ec);

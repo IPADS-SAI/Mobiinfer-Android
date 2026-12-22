@@ -5,9 +5,9 @@
   "base_tree": "602498e78d1b02dc6cbaf634ed1fe3e4acf9b819",
   "compat_patch_count": 5,
   "compat_tree": "55d525b7ef347ac7d739548d36bcb9c8cf25e659",
-  "source_tree": "0fc6c23206dd703b971340193aa4d94f0c1b59ca",
+  "source_tree": "bef449bfca268ec84c72738a444641b2145f8c4c",
   "series_file": "series",
-  "series_sha256": "eccd55205b1d9ba3a7736abab04222888a09aad33bd2de52726b0ff583fc4066",
+  "series_sha256": "ba30569e18d7cca0d9a86ae5dafb038d91fdf2b0f835955117786f82df7e6e6a",
   "patches": [
     {
       "name": "10-ggml-core.patch",
@@ -31,11 +31,19 @@
     },
     {
       "name": "60-sd-moe-context.patch",
-      "sha256": "8c5f3502887c8f0841a2f30c0727077ac89f389b6ccfa27d33eebb2db37eb2fe"
+      "sha256": "bcade30319f382a2f5a9ef13e4913c08cec35c29489f0c10fb9808ca89c22b3d"
     },
     {
       "name": "70-sd-moe-llada2.patch",
       "sha256": "4d3f48ae1728436929da14d44a490a85b648ffda72632e80162f10a62c35a7f7"
+    },
+    {
+      "name": "80-ggml-hexagon-dma64.patch",
+      "sha256": "b75309f14d3ca8ba8d139e9823643f26cbb88c5b7f7a6da2a2d8a53d74b20e90"
+    },
+    {
+      "name": "85-ggml-sched-inplace-view.patch",
+      "sha256": "4e67cae3dd163ee3273d0d672c507e0459f5007a22c8a97489eac0e8b4338124"
     }
   ],
   "features": {

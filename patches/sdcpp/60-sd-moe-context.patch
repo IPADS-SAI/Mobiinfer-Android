@@ -340,7 +340,7 @@ new file mode 100644
 index 0000000..dc07c01
 --- /dev/null
 +++ b/src/core/moe_bridge.h
-@@ -0,0 +1,530 @@
+@@ -0,0 +1,532 @@
 +#ifndef __SD_CORE_MOE_BRIDGE_H__
 +#define __SD_CORE_MOE_BRIDGE_H__
 +
@@ -649,19 +649,21 @@ index 0000000..dc07c01
 +                return false;
 +            }
 +        }
-+        std::vector<uint64_t> to_release;
++        std::unordered_map<const ggml_tensor*, LayerBinding> to_release;
 +        {
 +            std::lock_guard<std::mutex> lock(mutex);
-+            to_release.reserve(by_down_param.size());
-+            for (auto& kv : by_down_param) {
-+                to_release.push_back(kv.second.handle);
-+            }
-+            by_down_param.clear();
++            to_release.swap(by_down_param);
 +            claimed_params.clear();
 +            active_call_records.clear();
 +            generation++;
 +        }
-+        release_handles_locked(to_release);
++        if (provider_validated && config.provider != nullptr && config.provider->release != nullptr) {
++            for (const auto& kv : to_release) {
++                if (kv.second.handle != 0) {
++                    config.provider->release(config.session, kv.second.handle);
++                }
++            }
++        }
 +        return true;
 +    }
 +

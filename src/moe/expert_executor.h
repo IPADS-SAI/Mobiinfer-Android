@@ -77,6 +77,10 @@ public:
     // Build a C ABI function table targeting this instance.
     static sd_moe_provider_v1 make_provider_table();
 
+    // Check known Hexagon HTP MUL_MAT_ID inner-dimension & dtype constraints
+    // before building/submitting an MoE graph (prevents GGML_ASSERT aborts).
+    static bool htp_supports_layer_shapes(const expert_layer_desc & desc);
+
     executor_stats stats() const;
     void reset_stats();
     void set_fault_hook(fault_hook_t hook);

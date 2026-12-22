@@ -239,7 +239,90 @@ bool match_tensor_name_if_set(const std::string & req, const std::string & actua
     return strip_known_layer_prefix(req) == strip_known_layer_prefix(actual);
 }
 
+bool htp_supports_mul_mat_id_matrix(ggml_type type, int64_t ne0, int64_t ne1) {
+    if (ne0 <= 0 || ne1 <= 0) {
+        return false;
+    }
+    switch (type) {
+        case GGML_TYPE_F16:
+        case GGML_TYPE_F32:
+        case GGML_TYPE_BF16:
+            // Matches ggml/src/ggml-hexagon/htp-kparams.cpp MUL_MAT_ID rule.
+            return (ne0 % 32) == 0;
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q2_K: {
+            const int64_t blck = ggml_blck_size(type);
+            return blck > 0 && (ne0 % blck) == 0;
+        }
+        default:
+            return false;
+    }
+}
+
+bool graph_supported_by_backend(ggml_backend_t backend, ggml_cgraph * gf) {
+    if (!backend || !gf) {
+        return false;
+    }
+    const int n_nodes = ggml_graph_n_nodes(gf);
+    for (int i = 0; i < n_nodes; ++i) {
+        const ggml_tensor * node = ggml_graph_node(gf, i);
+        if (!node || node->op == GGML_OP_NONE || ggml_is_empty(node)) {
+            continue;
+        }
+        if (!ggml_backend_supports_op(backend, node)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool probe_moe_graph_support(
+        ggml_backend_t backend,
+        ggml_tensor * slot_gate,
+        ggml_tensor * slot_up,
+        ggml_tensor * slot_down,
+        int64_t hidden) {
+    if (!backend || !slot_gate || !slot_up || !slot_down || hidden <= 0) {
+        return false;
+    }
+    const size_t mem_size = ggml_tensor_overhead() * 16 + ggml_graph_overhead();
+    std::vector<uint8_t> ctx_buf(mem_size);
+    ggml_init_params gp{};
+    gp.mem_size   = ctx_buf.size();
+    gp.mem_buffer = ctx_buf.data();
+    gp.no_alloc   = true;
+    ggml_ctx_guard gctx;
+    gctx.ctx = ggml_init(gp);
+    if (!gctx.ctx) {
+        return false;
+    }
+    ggml_tensor * x_t   = ggml_new_tensor_3d(gctx.ctx, GGML_TYPE_F32, hidden, 1, 1);
+    ggml_tensor * ids_t = ggml_new_tensor_2d(gctx.ctx, GGML_TYPE_I32, 1, 1);
+    ggml_set_input(x_t);
+    ggml_set_input(ids_t);
+    ggml_tensor * gate = ggml_mul_mat_id(gctx.ctx, slot_gate, x_t, ids_t);
+    ggml_tensor * up   = ggml_mul_mat_id(gctx.ctx, slot_up,   x_t, ids_t);
+    ggml_tensor * act  = ggml_swiglu_split(gctx.ctx, gate, up);
+    ggml_tensor * down = ggml_mul_mat_id(gctx.ctx, slot_down, act, ids_t);
+    ggml_set_output(down);
+    ggml_cgraph * gf = ggml_new_graph(gctx.ctx);
+    ggml_build_forward_expand(gf, down);
+    return graph_supported_by_backend(backend, gf);
+}
+
 } // namespace
+
+bool expert_executor::htp_supports_layer_shapes(const expert_layer_desc & desc) {
+    return htp_supports_mul_mat_id_matrix(desc.gate.type, desc.hidden,       desc.intermediate) &&
+           htp_supports_mul_mat_id_matrix(desc.up.type,   desc.hidden,       desc.intermediate) &&
+           htp_supports_mul_mat_id_matrix(desc.down.type, desc.intermediate, desc.hidden);
+}
 
 struct expert_executor::layer_state {
     uint64_t handle = 0;
@@ -488,15 +571,16 @@ sd_moe_status_t expert_executor::prepare(const sd_moe_layer_v1 * spec, uint64_t 
     }
 
     if (use_htp) {
-        const size_t est_gate_slot = htp.pack(nullptr, nullptr, desc->gate.type, desc->hidden, desc->intermediate);
-        const size_t est_up_slot   = htp.pack(nullptr, nullptr, desc->up.type,   desc->hidden, desc->intermediate);
-        const size_t est_down_slot = htp.pack(nullptr, nullptr, desc->down.type, desc->intermediate, desc->hidden);
-        if (est_gate_slot == 0 || est_up_slot == 0 || est_down_slot == 0) {
+        const bool shape_ok = htp_supports_layer_shapes(*desc);
+        const size_t est_gate_slot = shape_ok ? htp.pack(nullptr, nullptr, desc->gate.type, desc->hidden, desc->intermediate) : 0;
+        const size_t est_up_slot   = shape_ok ? htp.pack(nullptr, nullptr, desc->up.type,   desc->hidden, desc->intermediate) : 0;
+        const size_t est_down_slot = shape_ok ? htp.pack(nullptr, nullptr, desc->down.type, desc->intermediate, desc->hidden) : 0;
+        if (!shape_ok || est_gate_slot == 0 || est_up_slot == 0 || est_down_slot == 0) {
             if (is_tiled || opts_.backend_kind == executor_backend_kind::HTP) {
                 return fail_locked(SD_MOE_UNSUPPORTED,
-                    "layer dtypes/shapes unsupported by Hexagon HTP tiled MoE path for " + layer_path);
+                    "layer dtypes/shapes unsupported by Hexagon HTP MoE path for " + layer_path);
             }
-            // AUTO mode may fall back to CPU before claiming the HTP arena.
+            // AUTO mode on a RAW pack may fall back to CPU before claiming the HTP arena.
             use_htp = false;
         } else if (is_tiled) {
             size_t expected_record = 0;
@@ -510,155 +594,173 @@ sd_moe_status_t expert_executor::prepare(const sd_moe_layer_v1 * spec, uint64_t 
         }
     }
 
-    // Create backend first so capacity clamping uses exact ggml_backend_alloc_ctx_tensors_from_buft_size().
-    auto st = std::make_shared<layer_state>();
-    st->generation = spec->generation;
-    st->desc = desc;
-    st->use_htp = use_htp;
-    st->active_backend = use_htp ? executor_backend_kind::HTP : executor_backend_kind::CPU;
-    if (use_htp) {
-        st->htp = htp;
-        st->backend = ggml_backend_dev_init(htp.dev, nullptr);
-        if (!st->backend) {
-            return fail_locked(SD_MOE_DEVICE_ERROR, "failed to initialize Hexagon HTP backend");
-        }
-    } else {
-        st->backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
-        if (!st->backend) {
-            return fail_locked(SD_MOE_DEVICE_ERROR, "failed to initialize main-repo ggml CPU backend");
-        }
-        ggml_backend_dev_t cpu_dev = ggml_backend_get_device(st->backend);
-        ggml_backend_reg_t cpu_reg = cpu_dev ? ggml_backend_dev_backend_reg(cpu_dev) : nullptr;
-        if (cpu_reg) {
-            auto set_n_threads = reinterpret_cast<ggml_backend_set_n_threads_t>(
-                ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_set_n_threads"));
-            if (set_n_threads) {
-                set_n_threads(st->backend, opts_.n_threads);
+    // Initialize backend and weight arena. If HTP probe rejects the actual MoE
+    // compute graph on a RAW pack in AUTO mode, cleanly retry on CPU.
+    std::shared_ptr<layer_state> st;
+    for (;;) {
+        st = std::make_shared<layer_state>();
+        st->generation = spec->generation;
+        st->desc = desc;
+        st->use_htp = use_htp;
+        st->active_backend = use_htp ? executor_backend_kind::HTP : executor_backend_kind::CPU;
+        if (use_htp) {
+            st->htp = htp;
+            st->backend = ggml_backend_dev_init(htp.dev, nullptr);
+            if (!st->backend) {
+                return fail_locked(SD_MOE_DEVICE_ERROR, "failed to initialize Hexagon HTP backend");
             }
-        }
-    }
-
-    ggml_backend_buffer_type_t alloc_buft = use_htp
-        ? htp.alloc_only_buft
-        : ggml_backend_get_default_buffer_type(st->backend);
-    if (!alloc_buft) {
-        return fail_locked(SD_MOE_DEVICE_ERROR, "backend returned null buffer type");
-    }
-
-    uint32_t capacity = opts_.max_slots == 0 ? spec->num_experts : std::min(opts_.max_slots, spec->num_experts);
-    if (opts_.memory_budget_bytes > 0) {
-        const uint64_t budget = static_cast<uint64_t>(opts_.memory_budget_bytes);
-        uint64_t need_full = 0;
-        if (!estimate_arena_bytes(*desc, capacity, alloc_buft, &need_full)) {
-            return fail_locked(SD_MOE_NO_MEMORY, "failed to estimate expert slot arena bytes");
-        }
-        if (need_full > budget) {
-            uint32_t lo = 1;
-            uint32_t hi = capacity > 1 ? capacity - 1 : 1;
-            uint32_t best = 0;
-            uint64_t need_one = 0;
-            if (!estimate_arena_bytes(*desc, 1, alloc_buft, &need_one) || need_one > budget) {
-                return fail_locked(SD_MOE_NO_MEMORY, "memory budget too small for a single expert slot");
+        } else {
+            st->backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+            if (!st->backend) {
+                return fail_locked(SD_MOE_DEVICE_ERROR, "failed to initialize main-repo ggml CPU backend");
             }
-            best = 1;
-            while (lo <= hi) {
-                const uint32_t mid = lo + (hi - lo) / 2;
-                uint64_t need_mid = 0;
-                if (estimate_arena_bytes(*desc, mid, alloc_buft, &need_mid) && need_mid <= budget) {
-                    best = mid;
-                    if (mid == std::numeric_limits<uint32_t>::max()) break;
-                    lo = mid + 1;
-                } else {
-                    if (mid == 0) break;
-                    hi = mid - 1;
+            ggml_backend_dev_t cpu_dev = ggml_backend_get_device(st->backend);
+            ggml_backend_reg_t cpu_reg = cpu_dev ? ggml_backend_dev_backend_reg(cpu_dev) : nullptr;
+            if (cpu_reg) {
+                auto set_n_threads = reinterpret_cast<ggml_backend_set_n_threads_t>(
+                    ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_set_n_threads"));
+                if (set_n_threads) {
+                    set_n_threads(st->backend, opts_.n_threads);
                 }
             }
-            capacity = best;
         }
-    }
-    if (capacity == 0) {
-        return fail_locked(SD_MOE_NO_MEMORY, "zero available expert slots");
-    }
-    if (opts_.strategy == batch_strategy::BATCH_CONTIGUOUS && capacity < spec->top_k) {
-        return fail_locked(SD_MOE_NO_MEMORY, "BATCH_CONTIGUOUS requires capacity >= top_k");
-    }
 
-    st->capacity = capacity;
-    st->full_resident_identity = (capacity == spec->num_experts) && desc->logical_to_file_pos.empty();
-
-    ggml_init_params params{};
-    params.mem_size = ggml_tensor_overhead() * 4;
-    params.mem_buffer = nullptr;
-    params.no_alloc = true;
-    st->weight_ctx = ggml_init(params);
-    if (!st->weight_ctx) {
-        return fail_locked(SD_MOE_NO_MEMORY, "failed to allocate layer weight ggml_context");
-    }
-
-    st->slot_gate = ggml_new_tensor_3d(st->weight_ctx, desc->gate.type, desc->hidden, desc->intermediate, capacity);
-    st->slot_up   = ggml_new_tensor_3d(st->weight_ctx, desc->up.type,   desc->hidden, desc->intermediate, capacity);
-    st->slot_down = ggml_new_tensor_3d(st->weight_ctx, desc->down.type, desc->intermediate, desc->hidden, capacity);
-
-    if (use_htp) {
-        st->weight_buf = ggml_backend_alloc_ctx_tensors_from_buft(st->weight_ctx, htp.alloc_only_buft);
-        if (!st->weight_buf) {
-            return fail_locked(SD_MOE_NO_MEMORY, "failed to allocate HTP alloc-only expert slot buffer");
+        ggml_backend_buffer_type_t alloc_buft = use_htp
+            ? htp.alloc_only_buft
+            : ggml_backend_get_default_buffer_type(st->backend);
+        if (!alloc_buft) {
+            return fail_locked(SD_MOE_DEVICE_ERROR, "backend returned null buffer type");
         }
-        st->gate_slot_stride = htp.slot_size(st->slot_gate);
-        st->up_slot_stride   = htp.slot_size(st->slot_up);
-        st->down_slot_stride = htp.slot_size(st->slot_down);
-        if (st->gate_slot_stride == 0 || st->up_slot_stride == 0 || st->down_slot_stride == 0) {
-            return fail_locked(SD_MOE_DEVICE_ERROR, "HTP returned zero expert slot size");
-        }
-        if (is_tiled) {
-            size_t total_slot = 0;
-            if (!add_size_checked(st->gate_slot_stride, st->up_slot_stride, &total_slot) ||
-                !add_size_checked(total_slot, st->down_slot_stride, &total_slot) ||
-                !desc->gate.packed_record ||
-                total_slot != desc->gate.packed_record->record_stride) {
-                return fail_locked(SD_MOE_BAD_PACK, "prepacked tiled shard record size disagrees with HTP slot sizes");
+
+        uint32_t capacity = opts_.max_slots == 0 ? spec->num_experts : std::min(opts_.max_slots, spec->num_experts);
+        if (opts_.memory_budget_bytes > 0) {
+            const uint64_t budget = static_cast<uint64_t>(opts_.memory_budget_bytes);
+            uint64_t need_full = 0;
+            if (!estimate_arena_bytes(*desc, capacity, alloc_buft, &need_full)) {
+                return fail_locked(SD_MOE_NO_MEMORY, "failed to estimate expert slot arena bytes");
             }
-            // Match tools/moe/pack_hexagon.py record ordering (sorted by raw repacked_offset).
-            std::array<std::pair<size_t, expert_role>, 3> order = {{
-                { desc->gate.offset, expert_role::GATE },
-                { desc->up.offset,   expert_role::UP   },
-                { desc->down.offset, expert_role::DOWN },
-            }};
-            std::sort(order.begin(), order.end(), [](const auto & a, const auto & b) {
-                return a.first < b.first;
-            });
-            st->packed_order = { order[0].second, order[1].second, order[2].second };
-            st->stage_record.resize(desc->gate.packed_record->record_stride);
-        } else {
-            st->stage_gate.resize(desc->gate.bytes_per_expert);
-            st->stage_up.resize(desc->up.bytes_per_expert);
-            st->stage_down.resize(desc->down.bytes_per_expert);
+            if (need_full > budget) {
+                uint32_t lo = 1;
+                uint32_t hi = capacity > 1 ? capacity - 1 : 1;
+                uint32_t best = 0;
+                uint64_t need_one = 0;
+                if (!estimate_arena_bytes(*desc, 1, alloc_buft, &need_one) || need_one > budget) {
+                    return fail_locked(SD_MOE_NO_MEMORY, "memory budget too small for a single expert slot");
+                }
+                best = 1;
+                while (lo <= hi) {
+                    const uint32_t mid = lo + (hi - lo) / 2;
+                    uint64_t need_mid = 0;
+                    if (estimate_arena_bytes(*desc, mid, alloc_buft, &need_mid) && need_mid <= budget) {
+                        best = mid;
+                        if (mid == std::numeric_limits<uint32_t>::max()) break;
+                        lo = mid + 1;
+                    } else {
+                        if (mid == 0) break;
+                        hi = mid - 1;
+                    }
+                }
+                capacity = best;
+            }
         }
-    } else {
-        st->weight_buf = ggml_backend_alloc_ctx_tensors(st->weight_ctx, st->backend);
-        if (!st->weight_buf) {
-            return fail_locked(SD_MOE_NO_MEMORY, "failed to allocate layer expert slot buffer");
+        if (capacity == 0) {
+            return fail_locked(SD_MOE_NO_MEMORY, "zero available expert slots");
         }
-        st->gate_slot_stride = st->slot_gate->nb[2];
-        st->up_slot_stride   = st->slot_up->nb[2];
-        st->down_slot_stride = st->slot_down->nb[2];
-        if (st->gate_slot_stride < desc->gate.bytes_per_expert ||
-            st->up_slot_stride   < desc->up.bytes_per_expert ||
-            st->down_slot_stride < desc->down.bytes_per_expert) {
-            return fail_locked(SD_MOE_BAD_PACK, "slot tensor stride smaller than expert record");
+        if (opts_.strategy == batch_strategy::BATCH_CONTIGUOUS && capacity < spec->top_k) {
+            return fail_locked(SD_MOE_NO_MEMORY, "BATCH_CONTIGUOUS requires capacity >= top_k");
         }
-    }
 
-    st->arena_bytes = static_cast<uint64_t>(ggml_backend_buffer_get_size(st->weight_buf));
-    if (opts_.memory_budget_bytes > 0 && st->arena_bytes > static_cast<uint64_t>(opts_.memory_budget_bytes)) {
-        return fail_locked(SD_MOE_NO_MEMORY, "allocated expert slot arena exceeded memory budget");
+        st->capacity = capacity;
+        st->full_resident_identity = (capacity == spec->num_experts) && desc->logical_to_file_pos.empty();
+
+        ggml_init_params params{};
+        params.mem_size = ggml_tensor_overhead() * 4;
+        params.mem_buffer = nullptr;
+        params.no_alloc = true;
+        st->weight_ctx = ggml_init(params);
+        if (!st->weight_ctx) {
+            return fail_locked(SD_MOE_NO_MEMORY, "failed to allocate layer weight ggml_context");
+        }
+
+        st->slot_gate = ggml_new_tensor_3d(st->weight_ctx, desc->gate.type, desc->hidden, desc->intermediate, capacity);
+        st->slot_up   = ggml_new_tensor_3d(st->weight_ctx, desc->up.type,   desc->hidden, desc->intermediate, capacity);
+        st->slot_down = ggml_new_tensor_3d(st->weight_ctx, desc->down.type, desc->intermediate, desc->hidden, capacity);
+
+        if (use_htp) {
+            st->weight_buf = ggml_backend_alloc_ctx_tensors_from_buft(st->weight_ctx, htp.alloc_only_buft);
+            if (!st->weight_buf) {
+                return fail_locked(SD_MOE_NO_MEMORY, "failed to allocate HTP alloc-only expert slot buffer");
+            }
+            if (!probe_moe_graph_support(st->backend, st->slot_gate, st->slot_up, st->slot_down, desc->hidden)) {
+                if (!is_tiled && opts_.backend_kind == executor_backend_kind::AUTO) {
+                    st.reset();
+                    use_htp = false;
+                    continue;
+                }
+                return fail_locked(SD_MOE_UNSUPPORTED,
+                    "Hexagon HTP backend does not support MoE graph ops/shapes for " + layer_path);
+            }
+            st->gate_slot_stride = htp.slot_size(st->slot_gate);
+            st->up_slot_stride   = htp.slot_size(st->slot_up);
+            st->down_slot_stride = htp.slot_size(st->slot_down);
+            if (st->gate_slot_stride == 0 || st->up_slot_stride == 0 || st->down_slot_stride == 0) {
+                return fail_locked(SD_MOE_DEVICE_ERROR, "HTP returned zero expert slot size");
+            }
+            if (is_tiled) {
+                size_t total_slot = 0;
+                if (!add_size_checked(st->gate_slot_stride, st->up_slot_stride, &total_slot) ||
+                    !add_size_checked(total_slot, st->down_slot_stride, &total_slot) ||
+                    !desc->gate.packed_record ||
+                    total_slot != desc->gate.packed_record->record_stride) {
+                    return fail_locked(SD_MOE_BAD_PACK, "prepacked tiled shard record size disagrees with HTP slot sizes");
+                }
+                // Match tools/moe/pack_hexagon.py record ordering (sorted by raw repacked_offset).
+                std::array<std::pair<size_t, expert_role>, 3> order = {{
+                    { desc->gate.offset, expert_role::GATE },
+                    { desc->up.offset,   expert_role::UP   },
+                    { desc->down.offset, expert_role::DOWN },
+                }};
+                std::sort(order.begin(), order.end(), [](const auto & a, const auto & b) {
+                    return a.first < b.first;
+                });
+                st->packed_order = { order[0].second, order[1].second, order[2].second };
+                st->stage_record.resize(desc->gate.packed_record->record_stride);
+            } else {
+                st->stage_gate.resize(desc->gate.bytes_per_expert);
+                st->stage_up.resize(desc->up.bytes_per_expert);
+                st->stage_down.resize(desc->down.bytes_per_expert);
+            }
+        } else {
+            st->weight_buf = ggml_backend_alloc_ctx_tensors(st->weight_ctx, st->backend);
+            if (!st->weight_buf) {
+                return fail_locked(SD_MOE_NO_MEMORY, "failed to allocate layer expert slot buffer");
+            }
+            if (!probe_moe_graph_support(st->backend, st->slot_gate, st->slot_up, st->slot_down, desc->hidden)) {
+                return fail_locked(SD_MOE_UNSUPPORTED,
+                    "CPU backend does not support MoE graph ops/shapes for " + layer_path);
+            }
+            st->gate_slot_stride = st->slot_gate->nb[2];
+            st->up_slot_stride   = st->slot_up->nb[2];
+            st->down_slot_stride = st->slot_down->nb[2];
+            if (st->gate_slot_stride < desc->gate.bytes_per_expert ||
+                st->up_slot_stride   < desc->up.bytes_per_expert ||
+                st->down_slot_stride < desc->down.bytes_per_expert) {
+                return fail_locked(SD_MOE_BAD_PACK, "slot tensor stride smaller than expert record");
+            }
+        }
+
+        st->arena_bytes = static_cast<uint64_t>(ggml_backend_buffer_get_size(st->weight_buf));
+        if (opts_.memory_budget_bytes > 0 && st->arena_bytes > static_cast<uint64_t>(opts_.memory_budget_bytes)) {
+            return fail_locked(SD_MOE_NO_MEMORY, "allocated expert slot arena exceeded memory budget");
+        }
+        break;
     }
 
     st->slots = std::make_unique<llama_moe::slot_manager>(
         st->slot_mutex,
         desc->num_experts,
-        static_cast<int32_t>(capacity),
-        static_cast<int32_t>(capacity),
+        static_cast<int32_t>(st->capacity),
+        static_cast<int32_t>(st->capacity),
         /*unified=*/true,
         /*pf_limit=*/-1,
         /*pf_probation=*/false,
@@ -765,6 +867,10 @@ sd_moe_status_t expert_executor::run_batch_ggml(
 
     ggml_cgraph * gf = ggml_new_graph(gctx.ctx);
     ggml_build_forward_expand(gf, down);
+
+    if (!graph_supported_by_backend(st.backend, gf)) {
+        return SD_MOE_UNSUPPORTED;
+    }
 
     ggml_backend_buf_guard cbuf;
     cbuf.buf = ggml_backend_alloc_ctx_tensors(gctx.ctx, st.backend);
