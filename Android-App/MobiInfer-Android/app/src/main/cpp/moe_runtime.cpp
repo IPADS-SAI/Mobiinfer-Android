@@ -1138,6 +1138,9 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     int cfg_dflash_sel_cpu = qwen4 ? 1 : 0;
     int cfg_ctx_checkpoints = 1;
     bool config_had_ctx_checkpoints = false;
+    int cfg_cache_ram_mib = 0;
+    bool config_had_cache_ram_mib = false;
+    int prop_cache_ram_mib = -1;
     mobiinfer::LayerWindows layer_windows;
     std::string cfg_prewarm;
     bool phase_reuse = true;
@@ -1286,6 +1289,10 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             config_had_ctx_checkpoints = true;
             cfg_ctx_checkpoints = config.value("ctx_checkpoints", cfg_ctx_checkpoints);
         }
+        if (config.contains("cache_ram_mib") && config["cache_ram_mib"].is_number_integer()) {
+            config_had_cache_ram_mib = true;
+            cfg_cache_ram_mib = std::max(0, config["cache_ram_mib"].get<int>());
+        }
         if (config.contains("benchmark_prompt_files") && config["benchmark_prompt_files"].is_array()) {
             for (const auto & item : config["benchmark_prompt_files"]) {
                 if (item.is_string() && !item.get<std::string>().empty()) {
@@ -1414,6 +1421,11 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         if (const std::string prop = mobiinfer::android_prop_get("debug.mobiinfer.kvsnap_dir"); !prop.empty()) {
             impl->kvsnap_dir_override = prop;
             LOGi("debug override: kvsnap_dir=%s", prop.c_str());
+        }
+        if (const int v = mobiinfer::android_prop_get_int("debug.mobiinfer.cache_ram_mib", -1, /*allow_zero=*/true);
+                v >= 0 && v <= 8192) {
+            prop_cache_ram_mib = v;
+            LOGi("debug override: cache_ram_mib=%d", prop_cache_ram_mib);
         }
     }
 
@@ -1959,11 +1971,16 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         p.prefill_short_batch = benchmark_ubatch / 2;
     }
     p.n_ctx_checkpoints = cfg_ctx_checkpoints;
+    // Disable upstream's 8 GiB RAM prompt cache by default on Android so
+    // serialized KV+GDN states cannot accumulate outside moe_memory budgets;
+    // explicit runtime.json (`cache_ram_mib`) or `debug.mobiinfer.cache_ram_mib`
+    // overrides still take precedence.
+    p.cache_ram_mib = mobiinfer::resolve_android_cache_ram_mib(
+            config_had_cache_ram_mib, cfg_cache_ram_mib, prop_cache_ram_mib);
     if (probe.low_ram_slimming || probe.kv_streaming) {
-        // Avoid retaining 63-400+ MiB of serialized GDN/KV state in the server
-        // prompt cache or per-slot context checkpoints under tight budgets or
-        // ultra-long (>128K) streaming KV contexts.
-        p.cache_ram_mib = 0;
+        // Avoid retaining 63-400+ MiB of serialized GDN/KV state in per-slot
+        // context checkpoints under tight budgets or ultra-long (>128K)
+        // streaming KV contexts.
         if (!config_had_ctx_checkpoints) {
             p.n_ctx_checkpoints = 0;
         }

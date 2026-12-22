@@ -2284,8 +2284,7 @@ void run_shared_pf_with_steal(
                     if (next_t >= 0) {
                         stolen_target_out = next_t;
                         const size_t next_il = (size_t) next_t;
-                        const int n_banks = std::max<int>(1, rt.model.moe_prefill_banks());
-                        const int next_bank = (n_banks > 1) ? (next_t % n_banks) : 0;
+                        const int next_bank = rt.effective_pf_delta_bank(next_il);
                         const int32_t next_dgid = (next_il < rt.pf_delta_layer_group.size())
                             ? rt.pf_delta_layer_group[next_il] : -1;
                         auto & bp_next = rt.bank_pf[next_t & 1];
@@ -2402,8 +2401,7 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
         bank_pf_state * pf_ready_dst,
         const std::vector<uint32_t> * expert_priority) {
     const size_t il = (size_t) (&state - layers.data());
-    const int n_banks = std::max<int>(1, model.moe_prefill_banks());
-    const int bank_id = (n_banks > 1) ? ((int) il % n_banks) : 0;
+    const int bank_id = effective_pf_delta_bank(il);
     const int32_t dgid = (il < pf_delta_layer_group.size()) ? pf_delta_layer_group[il] : -1;
     const uint64_t cur_gen = pf_chunk_gen.load(std::memory_order_acquire);
 
@@ -2657,7 +2655,6 @@ void llama_moe_slot_runtime::impl::prefill_pf_ensure_started() {
                 if (use_steal_shared_pf) {
                     using installer_t = shared_pf_installer<impl, layer_state, bank_pf_state>;
                     std::unique_ptr<installer_t> pre_stolen;
-                    const int n_banks = std::max<int>(1, model.moe_prefill_banks());
                     auto run_shared_list = [&](int tgt, const std::vector<int32_t> & ids,
                                                int & stolen_t, std::unique_ptr<installer_t> & stolen_inst,
                                                bool & early_done) {
@@ -2674,7 +2671,7 @@ void llama_moe_slot_runtime::impl::prefill_pf_ensure_started() {
                             return;
                         }
                         const size_t il = (size_t) tgt;
-                        const int bank_id = (n_banks > 1) ? (tgt % n_banks) : 0;
+                        const int bank_id = effective_pf_delta_bank(il);
                         const int32_t dgid = (il < pf_delta_layer_group.size()) ? pf_delta_layer_group[il] : -1;
                         installer_t inst(*this, layers[il], il, bank_id, dgid, &tgt_bp);
                         const int64_t tp0 = env.prefill_profile ? now_ns() : 0;
@@ -2687,9 +2684,21 @@ void llama_moe_slot_runtime::impl::prefill_pf_ensure_started() {
                         if (env.prefill_profile && tp0 > 0) {
                             inst.prep_ns = now_ns() - tp0;
                         }
-                        run_shared_pf_with_steal(*this, tgt, inst, /*allow_steal=*/true,
+                        const bool allow_steal = !pf_delta_single_bank_requested.load(std::memory_order_acquire);
+                        run_shared_pf_with_steal(*this, tgt, inst, allow_steal,
                                                  stolen_t, stolen_inst, early_done);
                         inst.finalize_fused_io();
+                    };
+
+                    auto record_bp_error = [&](int tgt, bank_pf_state & err_bp, const char * tag, const char * what) {
+                        moe_log("%s: target=%d what=%s", tag, tgt, what);
+                        std::lock_guard<std::mutex> lk(prefill_pf_mtx);
+                        err_bp.failed = true;
+                        err_bp.error_msg = what;
+                        // Abort any queued L+1 prefetch so the worker stops hammering a
+                        // failing delta pool or dead DSP session.
+                        prefill_pf_next_target = -1;
+                        prefill_pf_next_req.clear();
                     };
 
                     while (target >= 0) {
@@ -2702,23 +2711,23 @@ void llama_moe_slot_runtime::impl::prefill_pf_ensure_started() {
                             try {
                                 pre_stolen->finalize_fused_io();
                             } catch (const std::exception & ex) {
-                                moe_log("prefill-pf-steal-error: target=%d what=%s", target, ex.what());
+                                record_bp_error(target, bp, "prefill-pf-steal-error", ex.what());
                             } catch (...) {
-                                moe_log("prefill-pf-steal-error: target=%d unknown exception", target);
+                                record_bp_error(target, bp, "prefill-pf-steal-error", "unknown exception");
                             }
                             pre_stolen.reset();
                         } else if (!req.empty()) {
                             try {
                                 run_shared_list(target, req, stolen_target, next_stolen, completed_early);
                             } catch (const std::exception & ex) {
-                                moe_log("prefill-pf-error: target=%d what=%s", target, ex.what());
+                                record_bp_error(target, bp, "prefill-pf-error", ex.what());
                             } catch (...) {
-                                moe_log("prefill-pf-error: target=%d unknown exception", target);
+                                record_bp_error(target, bp, "prefill-pf-error", "unknown exception");
                             }
                             req.clear();
                         }
 
-                        if (stolen_target >= 0) {
+                        if (stolen_target >= 0 && !bp.failed) {
                             if (!completed_early) {
                                 std::lock_guard<std::mutex> lk(prefill_pf_mtx);
                                 mark_layer_complete_locked(*this, target, bp);
@@ -2734,11 +2743,15 @@ void llama_moe_slot_runtime::impl::prefill_pf_ensure_started() {
                             std::vector<int32_t> more;
                             {
                                 std::lock_guard<std::mutex> lk(prefill_pf_mtx);
-                                if (prefill_pf_extra_layer == target && !prefill_pf_extra.empty()) {
+                                if (!bp.failed && prefill_pf_extra_layer == target && !prefill_pf_extra.empty()) {
                                     more = std::move(prefill_pf_extra);
                                     prefill_pf_extra.clear();
                                     prefill_pf_extra_layer = -1;
                                 } else {
+                                    if (bp.failed && prefill_pf_extra_layer == target) {
+                                        prefill_pf_extra.clear();
+                                        prefill_pf_extra_layer = -1;
+                                    }
                                     mark_layer_complete_locked(*this, target, bp);
                                     if (prefill_pf_target < 0 &&
                                         (prefill_pf_extra_layer < 0 || prefill_pf_extra.empty()) &&
@@ -2755,11 +2768,11 @@ void llama_moe_slot_runtime::impl::prefill_pf_ensure_started() {
                                 try {
                                     run_shared_list(target, more, extra_stolen, extra_stolen_inst, extra_completed_early);
                                 } catch (const std::exception & ex) {
-                                    moe_log("prefill-pf-extra-error: target=%d what=%s", target, ex.what());
+                                    record_bp_error(target, bp, "prefill-pf-extra-error", ex.what());
                                 } catch (...) {
-                                    moe_log("prefill-pf-extra-error: target=%d unknown exception", target);
+                                    record_bp_error(target, bp, "prefill-pf-extra-error", "unknown exception");
                                 }
-                                if (extra_stolen >= 0) {
+                                if (extra_stolen >= 0 && !bp.failed) {
                                     if (!extra_completed_early) {
                                         std::lock_guard<std::mutex> lk(prefill_pf_mtx);
                                         mark_layer_complete_locked(*this, target, bp);
@@ -2815,19 +2828,33 @@ void llama_moe_slot_runtime::impl::prefill_pf_ensure_started() {
                     }
                 } catch (const std::exception & ex) {
                     moe_log("prefill-pf-error: target=%d what=%s", target, ex.what());
+                    std::lock_guard<std::mutex> lk(prefill_pf_mtx);
+                    bp.failed = true;
+                    bp.error_msg = ex.what();
+                    prefill_pf_next_target = -1;
+                    prefill_pf_next_req.clear();
                 } catch (...) {
                     moe_log("prefill-pf-error: target=%d unknown exception", target);
+                    std::lock_guard<std::mutex> lk(prefill_pf_mtx);
+                    bp.failed = true;
+                    bp.error_msg = "unknown exception";
+                    prefill_pf_next_target = -1;
+                    prefill_pf_next_req.clear();
                 }
                 // Drain any extra misses appended for `target` while Wave 1/2 ran before marking complete.
                 for (;;) {
                     std::vector<int32_t> more;
                     {
                         std::lock_guard<std::mutex> lk(prefill_pf_mtx);
-                        if (prefill_pf_extra_layer == target && !prefill_pf_extra.empty()) {
+                        if (!bp.failed && prefill_pf_extra_layer == target && !prefill_pf_extra.empty()) {
                             more = std::move(prefill_pf_extra);
                             prefill_pf_extra.clear();
                             prefill_pf_extra_layer = -1;
                         } else {
+                            if (bp.failed && prefill_pf_extra_layer == target) {
+                                prefill_pf_extra.clear();
+                                prefill_pf_extra_layer = -1;
+                            }
                             bp.complete = true;
                             prefill_pf_done_layer = target;
                             prefill_pf_done_mask.assign((size_t) n_expert, 0);
@@ -2868,8 +2895,18 @@ void llama_moe_slot_runtime::impl::prefill_pf_ensure_started() {
                             }
                         } catch (const std::exception & ex) {
                             moe_log("prefill-pf-extra-error: target=%d what=%s", target, ex.what());
+                            std::lock_guard<std::mutex> lk(prefill_pf_mtx);
+                            bp.failed = true;
+                            bp.error_msg = ex.what();
+                            prefill_pf_next_target = -1;
+                            prefill_pf_next_req.clear();
                         } catch (...) {
                             moe_log("prefill-pf-extra-error: target=%d unknown exception", target);
+                            std::lock_guard<std::mutex> lk(prefill_pf_mtx);
+                            bp.failed = true;
+                            bp.error_msg = "unknown exception";
+                            prefill_pf_next_target = -1;
+                            prefill_pf_next_req.clear();
                         }
                     }
                 }
@@ -2911,8 +2948,12 @@ void llama_moe_slot_runtime::impl::prefill_pf_drain(bool invalidate_done) {
         prefill_pf_done_layer = -1;
         bank_pf[0].layer = -1;
         bank_pf[0].complete = false;
+        bank_pf[0].failed = false;
+        bank_pf[0].error_msg.clear();
         bank_pf[1].layer = -1;
         bank_pf[1].complete = false;
+        bank_pf[1].failed = false;
+        bank_pf[1].error_msg.clear();
         prefill_pf_first_layer_primed = false;
         prefill_pf_has_state.store(false, std::memory_order_release);
         reset_pf_delta_cursors();

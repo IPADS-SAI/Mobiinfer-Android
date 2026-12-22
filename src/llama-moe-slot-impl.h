@@ -1190,6 +1190,18 @@ struct llama_moe_slot_runtime::impl {
     std::thread pf_delta_prealloc_thread;
     std::atomic<bool> pf_delta_prealloc_cancel{false};
     std::atomic<bool> pf_delta_prealloc_active{false};
+    // Low-memory single-bank fallback: requested as soon as async prealloc or
+    // sync delta alloc hits the soft MemAvailable floor; activated at the next
+    // quiescent layer boundary (after DSP sync + Bank 1 chunk adoption) so peak
+    // temporary delta ION RAM is cut in half.
+    std::atomic<bool> pf_delta_single_bank_requested{false};
+    std::atomic<bool> pf_delta_single_bank_active{false};
+    // Latched step error from prefill_pf_thread or map_custom callbacks so
+    // llama_context::process_ubatch fails cleanly with GGML_STATUS_FAILED
+    // instead of spinning or dereferencing unpopulated slots.
+    std::atomic<bool> step_error_flag{false};
+    std::mutex        step_error_mtx;
+    std::string       step_error_msg;
     std::vector<pf_delta_group> pf_delta_groups;
     std::vector<int32_t>        pf_delta_layer_group; // [il] -> index in pf_delta_groups (-1 if none)
     std::vector<pf_delta_chunk> pf_delta_owned;
@@ -1965,6 +1977,12 @@ struct llama_moe_slot_runtime::impl {
                                    const std::atomic<bool> * cancel_flag = nullptr,
                                    bool * allocated_new = nullptr, bool * mem_stopped = nullptr);
     bool ensure_pf_delta_chunks(int32_t dgid, int bank_id, int32_t need_slots);
+    int  effective_pf_delta_bank(size_t il) const;
+    void maybe_activate_pf_delta_single_bank();
+    void record_step_error(int layer, const std::string & msg);
+    void clear_step_error();
+    bool has_step_error() const;
+    std::string step_error_message();
     void prealloc_pf_delta_pool_async();
     void join_pf_delta_prealloc(bool cancel);
     bool resolve_pf_delta_slot_locked(
@@ -2149,6 +2167,8 @@ struct llama_moe_slot_runtime::impl {
     struct bank_pf_state {
         int layer = -1;
         bool complete = false;
+        bool failed = false;
+        std::string error_msg;
         std::array<std::atomic<uint8_t>, 512> ready{};
         std::atomic<int> ready_cnt{0};
         std::vector<uint8_t> planned;
@@ -2158,6 +2178,8 @@ struct llama_moe_slot_runtime::impl {
         void reset_for_layer(int l, int n_exp) {
             layer = l;
             complete = false;
+            failed = false;
+            error_msg.clear();
             ready_cnt.store(0, std::memory_order_relaxed);
             demand_known.store(false, std::memory_order_relaxed);
             const int lim = std::min(n_exp, 512);

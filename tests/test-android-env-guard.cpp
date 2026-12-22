@@ -1115,6 +1115,22 @@ static void test_local_api_telemetry_ring_timings_and_reset() {
     }
 }
 
+static void test_android_cache_ram_mib_policy() {
+    // Default on Android disables the unbounded 8 GiB server_prompt_cache.
+    CHECK(mobiinfer::resolve_android_cache_ram_mib(false, 0, -1) == 0,
+          "Android default cache_ram_mib is 0");
+    // Explicit runtime.json override enables bounded RAM prompt cache.
+    CHECK(mobiinfer::resolve_android_cache_ram_mib(true, 256, -1) == 256,
+          "runtime.json cache_ram_mib=256 honored");
+    CHECK(mobiinfer::resolve_android_cache_ram_mib(true, -128, -1) == 0,
+          "negative runtime.json cache_ram_mib clamped to 0");
+    // Android debug property overrides runtime.json (including disabling via 0).
+    CHECK(mobiinfer::resolve_android_cache_ram_mib(true, 256, 0) == 0,
+          "debug.mobiinfer.cache_ram_mib=0 overrides runtime.json");
+    CHECK(mobiinfer::resolve_android_cache_ram_mib(false, 0, 512) == 512,
+          "debug.mobiinfer.cache_ram_mib=512 enables RAM prompt cache");
+}
+
 int main() {
     test_set_and_restore_absent_env();
     test_overwrite_and_restore_existing_env();
@@ -1132,6 +1148,7 @@ int main() {
     test_local_api_telemetry_ring_timings_and_reset();
     test_sampling_temperature_policy_and_runtime_override();
     test_pf_probation_default_gating();
+    test_android_cache_ram_mib_policy();
 
     std::printf("test-android-env-guard: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

@@ -3553,6 +3553,8 @@ void llama_moe_slot_runtime::impl::release_pf_delta_pool() {
     }
     pf_delta_owned = std::move(keep_quarantined);
     pf_delta_in_use.store(false, std::memory_order_release);
+    pf_delta_single_bank_requested.store(false, std::memory_order_release);
+    pf_delta_single_bank_active.store(false, std::memory_order_release);
     if (freed_chunks > 0 || borrowed_returned > 0 || quarantined > 0) {
         moe_log("shared-pf-pool: released delta_chunks=%zu (%.1f MiB) borrowed_returned=%zu quarantined=%zu "
                 "zero_copy_hits=%llu (%.1f MiB) cold_fills=%llu delta_streamed=%llu",
@@ -3590,6 +3592,8 @@ void llama_moe_slot_runtime::impl::teardown_shared_pf_routes() {
     pf_shared_routes_active = false;
     pf_delta_pool_active    = false;
     pf_delta_in_use.store(false, std::memory_order_release);
+    pf_delta_single_bank_requested.store(false, std::memory_order_release);
+    pf_delta_single_bank_active.store(false, std::memory_order_release);
 }
 
 
@@ -3776,6 +3780,38 @@ bool llama_moe_slot_runtime::impl::ensure_pf_delta_one_chunk(
     return true;
 }
 
+int llama_moe_slot_runtime::impl::effective_pf_delta_bank(size_t il) const {
+    if (pf_delta_single_bank_active.load(std::memory_order_acquire)) {
+        return 0;
+    }
+    const int n_banks = std::max<int>(1, model.moe_prefill_banks());
+    return (n_banks > 1) ? ((int) il % n_banks) : 0;
+}
+
+void llama_moe_slot_runtime::impl::maybe_activate_pf_delta_single_bank() {
+    if (!pf_delta_pool_active ||
+        !pf_delta_single_bank_requested.load(std::memory_order_acquire) ||
+        pf_delta_single_bank_active.load(std::memory_order_acquire)) {
+        return;
+    }
+    // Cancel and join any background delta prealloc thread BEFORE taking
+    // pf_delta_mutex or mutating ledgers, and synchronize DSP so Bank 1's
+    // already-allocated chunks are 100% idle before Bank 0 adopts them.
+    join_pf_delta_prealloc(/*cancel=*/true);
+    sync_pf_dsp();
+    size_t adopted_total = 0;
+    {
+        std::lock_guard<std::mutex> dlock(pf_delta_mutex);
+        for (auto & dg : pf_delta_groups) {
+            adopted_total += dg.ledgers[0].adopt_chunks_from(dg.ledgers[1]);
+            dg.ledgers[0].reset_cursor();
+        }
+        pf_delta_single_bank_active.store(true, std::memory_order_release);
+    }
+    moe_log("shared-pf-pool: collapsed to single-bank delta mode under low memory (adopted_bank1_chunks=%zu)",
+            adopted_total);
+}
+
 // Ensure `(dgid, bank_id)` has enough delta chunks for slots [0, need_slots),
 // borrowing idle group-matched chunks from chunk_pool_ledger.free before allocating temp chunks.
 bool llama_moe_slot_runtime::impl::ensure_pf_delta_chunks(int32_t dgid, int bank_id, int32_t need_slots) {
@@ -3790,12 +3826,23 @@ bool llama_moe_slot_runtime::impl::ensure_pf_delta_chunks(int32_t dgid, int bank
         return true;
     }
     // Fast path: already backed (e.g. preallocated or steady-state chunk reuse) -> never touches pf_delta_alloc_mtx.
+    size_t chunk_bytes = 0;
     {
         std::lock_guard<std::mutex> dlock(pf_delta_mutex);
-        if ((int32_t) pf_delta_groups[(size_t) dgid].ledgers[(size_t) bank_id].chunks.size() >= need_chunks) {
+        const auto & dg = pf_delta_groups[(size_t) dgid];
+        if ((int32_t) dg.ledgers[(size_t) bank_id].chunks.size() >= need_chunks) {
             return true;
         }
+        chunk_bytes = (size_t) pf_delta_chunk_slots * dg.expert_stride;
     }
+    const int64_t soft_floor_kb = llama_moe::pf_delta_prealloc_safety_floor_kb(
+        chunk_paging_grow_floor_kb,
+        chunk_paging_watermarks.shrink_low_kb);
+    const int64_t hard_floor_kb = llama_moe::pf_delta_sync_hard_floor_kb(
+        chunk_paging_grow_floor_kb,
+        chunk_paging_watermarks.shrink_low_kb);
+    const int64_t chunk_kb = (int64_t) ((chunk_bytes + 1023) / 1024);
+
     for (;;) {
         {
             std::lock_guard<std::mutex> dlock(pf_delta_mutex);
@@ -3803,7 +3850,26 @@ bool llama_moe_slot_runtime::impl::ensure_pf_delta_chunks(int32_t dgid, int bank
                 return true;
             }
         }
-        if (!ensure_pf_delta_one_chunk(dgid, bank_id, need_chunks, /*safety_floor_kb=*/0, /*allow_borrow=*/true)) {
+        if (chunk_kb > 0 && !pf_delta_single_bank_requested.load(std::memory_order_acquire)) {
+            const int64_t avail_kb = pressure_read_avail_kb();
+            if (llama_moe::pf_delta_should_collapse_single_bank(avail_kb, soft_floor_kb, chunk_kb)) {
+                pf_delta_single_bank_requested.store(true, std::memory_order_release);
+            }
+        }
+        bool allocated_new = false;
+        bool mem_stopped   = false;
+        if (!ensure_pf_delta_one_chunk(dgid, bank_id, need_chunks,
+                                       hard_floor_kb, /*allow_borrow=*/true,
+                                       nullptr, &allocated_new, &mem_stopped)) {
+            if (mem_stopped) {
+                pf_delta_single_bank_requested.store(true, std::memory_order_release);
+                const int64_t avail_kb = pressure_read_avail_kb();
+                moe_log("shared-pf-pool: sync delta alloc stopped by low-memory floor "
+                        "(dgid=%d bank=%d need_chunks=%d avail=%.1fMiB floor=%.1fMiB chunk=%.1fMiB)",
+                        (int) dgid, bank_id, (int) need_chunks,
+                        (double) avail_kb / 1024.0, (double) hard_floor_kb / 1024.0,
+                        (double) chunk_kb / 1024.0);
+            }
             return false;
         }
     }
@@ -3855,7 +3921,9 @@ void llama_moe_slot_runtime::impl::prealloc_pf_delta_pool_async() {
         return;
     }
 
-    const int n_banks = std::min<int>(2, std::max<int>(1, model.moe_prefill_banks()));
+    const int n_banks = pf_delta_single_bank_requested.load(std::memory_order_acquire)
+        ? 1
+        : std::min<int>(2, std::max<int>(1, model.moe_prefill_banks()));
     bool any_deficit = false;
     {
         std::lock_guard<std::mutex> dlock(pf_delta_mutex);
@@ -3895,7 +3963,9 @@ void llama_moe_slot_runtime::impl::prealloc_pf_delta_pool_async() {
             bool stopped_mem = false;
             // Allocate Bank 0 completely before Bank 1 so Layer 0 starts UFS I/O
             // immediately while Bank 1 finishes in parallel behind Layer 0 I/O.
-            const int n_banks = std::min<int>(2, std::max<int>(1, model.moe_prefill_banks()));
+            const int n_banks = pf_delta_single_bank_requested.load(std::memory_order_acquire)
+                ? 1
+                : std::min<int>(2, std::max<int>(1, model.moe_prefill_banks()));
             for (int bank_id = 0; bank_id < n_banks && !stopped_mem; ++bank_id) {
                 for (size_t dgid = 0; dgid < targets.size() && !stopped_mem; ++dgid) {
                     const int32_t want = targets[dgid];
@@ -3919,6 +3989,7 @@ void llama_moe_slot_runtime::impl::prealloc_pf_delta_pool_async() {
                                                        &made_new, &mem_stop)) {
                             if (mem_stop) {
                                 stopped_mem = true;
+                                pf_delta_single_bank_requested.store(true, std::memory_order_release);
                             }
                             break;
                         }
