@@ -1471,6 +1471,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     }
     mobiinfer::android_apply_prop_overrides(
         env, mobiinfer::kMoeSpecAndRuntimePropOverrides, log_debug_env_override);
+    mobiinfer::apply_greedy_spec_io_default(env, impl->runtime_sampling_override);
     const bool baseless_pool_on = env_flag_enabled("LLAMA_MOE_BASELESS_POOL");
     bool chunk_paging_on = env_flag_enabled("LLAMA_MOE_CHUNK_PAGING");
 

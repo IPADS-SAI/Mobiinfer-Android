@@ -418,6 +418,16 @@ struct RuntimeSamplingOverride {
     uint32_t seed     = kSamplingGreedySeed;
 };
 
+// I/O timing can change the number of rows verified together. On Hexagon
+// this can change logits even before the first sampled token diverges.
+// Keep speculation enabled, but avoid timing-driven depth changes for an
+// explicit greedy runtime unless the caller supplied an adaptive policy.
+inline void apply_greedy_spec_io_default(ScopedEnvGuard & env, const RuntimeSamplingOverride & sampling) {
+    if (sampling.has_temp && sampling.temp == 0.0f && !android_env_is_nonempty("LLAMA_SPEC_IO_ADAPTIVE_MIN")) {
+        env.set_if_unset("LLAMA_SPEC_IO_ADAPTIVE", "0");
+    }
+}
+
 inline RuntimeSamplingOverride parse_runtime_sampling_override(const nlohmann::json & config) {
     RuntimeSamplingOverride out{};
     if (!config.is_object()) {
