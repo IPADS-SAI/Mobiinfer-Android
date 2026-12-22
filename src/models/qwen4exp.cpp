@@ -418,7 +418,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
 // LLAMA_QWEN4_PLE_HOIST is parsed via llama_model_config::should_hoist_ple().
 
 llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_params & params) :
-    llm_build_delta_net_base(params), model(model) {
+    llm_build_delta_net_base(params),
+    model(model),
+    capture_qsa_topk(!params.embeddings_layer_inp_skip && params.n_outputs > 0) {
     const int64_t hc = hparams.dsv4_hc_mult;
 
     GGML_ASSERT(hparams.n_embd_head_v() == hparams.n_embd_head_k());
@@ -473,7 +475,8 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
     cb(res_hc, "hc_init", -1);
 
     for (int il = 0; il < n_main; ++il) {
-        if (!params.embeddings_layer_inp_skip &&
+        if (!cparams.embeddings_layer_inp_post_hc &&
+            !params.embeddings_layer_inp_skip &&
             (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
             cb(res->t_layer_inp[il], "layer_inp", il);
@@ -491,6 +494,14 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
                 model.layers[il].hc_attn_up,
                 model.layers[il].hc_attn_inject, model.layers[il].hc_attn_down_inject,
                 &inject, il);
+
+        if (cparams.embeddings_layer_inp_post_hc &&
+            !params.embeddings_layer_inp_skip &&
+            (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+            res->t_layer_inp[il] = cur;
+            cb(res->t_layer_inp[il], "layer_inp_post_hc", il);
+            ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+        }
 
         ggml_build_forward_expand(gf, cur);
 
@@ -2288,6 +2299,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     const bool qsa = mctx_hyb->get_idx() != nullptr && hparams.dsv4_compress_ratios[il] > 0;
 
     ggml_tensor * top_k = qsa ? build_qsa_top_k(mctx_hyb, cur, inp_pos, inp->get_kq_mask(), sections, il) : nullptr;
+    if (top_k != nullptr && capture_qsa_topk &&
+        (size_t) il < cparams.qsa_topk_capture.size() && cparams.qsa_topk_capture[il]) {
+        res->t_qsa_topk[il] = top_k;
+        ggml_build_forward_expand(gf, top_k);
+    }
 
     // Qwen3Next uses a single Q projection that outputs query + gate
     ggml_tensor * Qcur_full = build_lora_mm(model.layers[il].wq, cur, model.layers[il].wq_s); // [ (n_embd_head * 2) * n_head, n_tokens ]

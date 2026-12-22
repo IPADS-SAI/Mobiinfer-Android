@@ -973,12 +973,18 @@ void llm_graph_result::reset() {
     dflash_sel_logit_scale = 0.0f;
     t_dspark_sl_tokens = nullptr;
     t_dspark_sl_logits = nullptr;
+    t_dspine_tokens    = nullptr;
+    t_dspine_h_raw     = nullptr;
+    t_dspine_p1_logits = nullptr;
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
     t_h_pre_norm  = nullptr;
 
     t_layer_inp.resize(LLAMA_MAX_LAYERS);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
+
+    t_qsa_topk.resize(LLAMA_MAX_LAYERS);
+    std::fill(t_qsa_topk.begin(), t_qsa_topk.end(), nullptr);
 
     t_sampled.clear();
     t_sampled_probs.clear();
@@ -1052,6 +1058,14 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
             if (embeddings_layer_inp[il]) {
                 GGML_ASSERT(t_layer_inp[il] != nullptr && "layer input tensor is null");
                 ggml_set_output(t_layer_inp[il]);
+            }
+        }
+        if (params.n_outputs > 0) {
+            const auto & qsa_topk_cap = params.cparams.qsa_topk_capture;
+            for (size_t il = 0; il < qsa_topk_cap.size(); ++il) {
+                if (qsa_topk_cap[il] && t_qsa_topk[il] != nullptr) {
+                    ggml_set_output(t_qsa_topk[il]);
+                }
             }
         }
     }

@@ -59,9 +59,9 @@ static bool llama_gdn_fp16_snap_requested(
     }
     switch (model.arch) {
         case LLM_ARCH_QWEN4EXP: {
-            // q4_fused_verify in delta-net-base.cpp requires n_seq_tokens < 8 (i.e. K <= 7 -> n_rs_seq < 7)
+            // q4_fused_verify in delta-net-base.cpp requires n_seq_tokens <= 9 (i.e. K <= 9 -> n_rs_seq <= 8)
             // and LLAMA_Q4_FUSED_RS_VERIFY=2 so q4_side_snapshots can never run against 1-row s_l[i].
-            return n_rs_seq < 7 && kv_cfg.q4_fused_rs_verify == 2;
+            return n_rs_seq <= 8 && kv_cfg.q4_fused_rs_verify == 2;
         }
         case LLM_ARCH_QWEN35:
         case LLM_ARCH_QWEN35MOE:

@@ -2332,6 +2332,49 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
             ggml_row_size(v->type, kv_size*n_embd_v_gqa)*sinfo.s0);
 }
 
+ggml_tensor * llama_kv_cache::get_k_raw(int32_t il) const {
+    const auto it = map_layer_ids.find(il);
+    if (it == map_layer_ids.end()) {
+        return nullptr;
+    }
+    return layers[it->second].k;
+}
+
+ggml_tensor * llama_kv_cache::get_v_raw(int32_t il) const {
+    const auto it = map_layer_ids.find(il);
+    if (it == map_layer_ids.end()) {
+        return nullptr;
+    }
+    return layers[it->second].v;
+}
+
+void llama_kv_cache::get_seq_cells(llama_seq_id seq_id, std::vector<int32_t> & out_cells) const {
+    out_cells.clear();
+    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        return;
+    }
+    const uint32_t s = seq_to_stream[seq_id];
+    if (s >= v_cells.size()) {
+        return;
+    }
+    const auto & cells = v_cells[s];
+    const uint32_t n_cells = cells.size();
+    std::vector<std::pair<llama_pos, int32_t>> pos_cell;
+    pos_cell.reserve(cells.used_max_p1());
+    const uint32_t lim = std::min(n_cells, cells.used_max_p1());
+    for (uint32_t i = 0; i < lim; ++i) {
+        if (!cells.is_empty(i) && cells.seq_has(i, seq_id)) {
+            pos_cell.emplace_back(cells.pos_get(i), (int32_t) i);
+        }
+    }
+    std::sort(pos_cell.begin(), pos_cell.end(),
+              [](const auto & a, const auto & b) { return a.first < b.first; });
+    out_cells.reserve(pos_cell.size());
+    for (const auto & pc : pos_cell) {
+        out_cells.push_back(pc.second);
+    }
+}
+
 ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const {
     GGML_UNUSED(sinfo);
 

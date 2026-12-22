@@ -211,6 +211,22 @@ struct llama_hparams {
     uint32_t dflash_selector_rank    = 0;
     uint32_t dflash_selector_top_k   = 0;
 
+    // dspine2 draft model hyperparameters
+    uint32_t dspine_aux_fusion_rank        = 512;
+    uint32_t dspine_ctx_slot_rank          = 512;
+    uint32_t dspine_qsp_core_k             = 8192;
+    uint32_t dspine_qsp_num_clusters       = 1024;
+    uint32_t dspine_qsp_cluster_cap        = 256;
+    uint32_t dspine_qsp_top_clusters       = 2;
+    uint32_t dspine_qsp_translator_rank    = 384;
+    uint32_t dspine_qsp_spine_dim          = 512;
+    uint32_t dspine_qsp_num_heads          = 8;
+    uint32_t dspine_tail_intermediate_size = 2048;
+    uint32_t dspine_tail_num_heads         = 16;
+    uint32_t dspine_pass1_topk_cand        = 1024;
+    uint32_t dspine_k_sel                  = 2048;
+    uint32_t dspine_w_loc                  = 512;
+
     // llama4 smallthinker
     uint32_t n_moe_layer_step        = 0;
     uint32_t n_no_rope_layer_step    = 4;

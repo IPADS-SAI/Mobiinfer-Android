@@ -163,6 +163,25 @@ class Keys:
         SAMPLE_FROM_ANCHOR                = "{arch}.sample_from_anchor"
         HAS_CONFIDENCE_HEAD               = "{arch}.has_confidence_head"
 
+        # dspine2 draft models
+        QSA_TARGET_LAYERS                 = "{arch}.qsa_target_layers"
+        GDN_TARGET_LAYERS                 = "{arch}.gdn_target_layers"
+        GDN_MODES                         = "{arch}.gdn_modes"
+        AUX_FUSION_RANK                   = "{arch}.aux_fusion_rank"
+        CTX_SLOT_RANK                     = "{arch}.ctx_slot_rank"
+        QSP_CORE_K                        = "{arch}.qsp_core_k"
+        QSP_NUM_CLUSTERS                  = "{arch}.qsp_num_clusters"
+        QSP_CLUSTER_CAP                   = "{arch}.qsp_cluster_cap"
+        QSP_TOP_CLUSTERS                  = "{arch}.qsp_top_clusters"
+        QSP_TRANSLATOR_RANK               = "{arch}.qsp_translator_rank"
+        QSP_SPINE_DIM                     = "{arch}.qsp_spine_dim"
+        QSP_NUM_HEADS                     = "{arch}.qsp_num_heads"
+        TAIL_INTERMEDIATE_SIZE            = "{arch}.tail_intermediate_size"
+        TAIL_NUM_HEADS                    = "{arch}.tail_num_heads"
+        PASS1_TOPK_CAND                   = "{arch}.pass1_topk_cand"
+        K_SEL                             = "{arch}.k_sel"
+        W_LOC                             = "{arch}.w_loc"
+
     class Attention:
         COMPRESS_RATIOS              = "{arch}.attention.compress_ratios"
         HEAD_COUNT                   = "{arch}.attention.head_count"
@@ -460,6 +479,7 @@ class MODEL_ARCH(IntEnum):
     QWEN35MOE        = auto()
     QWEN4EXP         = auto()
     DFLASH           = auto()
+    DSPINE           = auto()
     PHI2             = auto()
     PHI3             = auto()
     PHIMOE           = auto()
@@ -784,6 +804,82 @@ class MODEL_TENSOR(IntEnum):
     DFLASH_SELECTOR_PREV   = auto()
     DFLASH_SELECTOR_NEXT   = auto()
     DFLASH_SELECTOR_HIDDEN = auto()
+    # dspine2 draft models
+    DSPINE_AUX_FUSION_NORM       = auto()
+    DSPINE_AUX_FUSION_DOWN       = auto()
+    DSPINE_AUX_FUSION_UP         = auto()
+    DSPINE_MTP_SLOT0_ENORM       = auto()
+    DSPINE_MTP_SLOT0_HNORM       = auto()
+    DSPINE_MTP_SLOT0_EH_PROJ     = auto()
+    DSPINE_MTP_SLOT0_GATE        = auto()
+    DSPINE_SLOT_INIT_ENORM       = auto()
+    DSPINE_SLOT_INIT_HNORM       = auto()
+    DSPINE_SLOT_INIT_DOWN        = auto()
+    DSPINE_SLOT_INIT_UP          = auto()
+    DSPINE_SLOT_INIT_EMBED       = auto()
+    DSPINE_LAYER_FUSION_WEIGHTS  = auto()
+    DSPINE_CTX_INJECT_PROJ       = auto()
+    DSPINE_CTX_INJECT_GATE       = auto()
+    DSPINE_QSA_Q_SCALE           = auto()
+    DSPINE_QSA_OADAPT_DOWN       = auto()
+    DSPINE_QSA_OADAPT_UP         = auto()
+    DSPINE_GDN_Q_PROJ            = auto()
+    DSPINE_GDN_KV_PROJ           = auto()
+    DSPINE_GDN_IN_PROJ_Z         = auto()
+    DSPINE_GDN_IN_PROJ_A         = auto()
+    DSPINE_GDN_IN_PROJ_B         = auto()
+    DSPINE_GDN_CONV_Q            = auto()
+    DSPINE_GDN_CONV_KV           = auto()
+    DSPINE_GDN_DT_BIAS           = auto()
+    DSPINE_GDN_A                 = auto()
+    DSPINE_GDN_NORM              = auto()
+    DSPINE_GDN_OUT_PROJ          = auto()
+    DSPINE_CLSM_BASE_SCALE       = auto()
+    DSPINE_CLSM_H_DOWN           = auto()
+    DSPINE_CLSM_S_DOWN           = auto()
+    DSPINE_CLSM_GATE_UP          = auto()
+    DSPINE_BRIDGE_CORE_IDS       = auto()
+    DSPINE_BRIDGE_CLUSTER_TOKS   = auto()
+    DSPINE_BRIDGE_CLUSTER_MASK   = auto()
+    DSPINE_BRIDGE_PFX_Q          = auto()
+    DSPINE_BRIDGE_PFX_K          = auto()
+    DSPINE_BRIDGE_PFX_V          = auto()
+    DSPINE_BRIDGE_ADJ_V          = auto()
+    DSPINE_BRIDGE_GATE_Q         = auto()
+    DSPINE_BRIDGE_GATE_E         = auto()
+    DSPINE_BRIDGE_GATE_BIASES    = auto()
+    DSPINE_BRIDGE_REC_BIASES     = auto()
+    DSPINE_BRIDGE_RAW_INV_TEMP   = auto()
+    DSPINE_BRIDGE_READ_RES_SCALE = auto()
+    DSPINE_BRIDGE_WRITE_SCALE    = auto()
+    DSPINE_BRIDGE_STEER_SCALE    = auto()
+    DSPINE_BRIDGE_INNOV_NORM     = auto()
+    DSPINE_BRIDGE_SPINE_NORM     = auto()
+    DSPINE_BRIDGE_INNOV_DOWN     = auto()
+    DSPINE_BRIDGE_INNOV_UP       = auto()
+    DSPINE_BRIDGE_READ_NORM      = auto()
+    DSPINE_BRIDGE_READ_GATE      = auto()
+    DSPINE_BRIDGE_READ_DOWN      = auto()
+    DSPINE_BRIDGE_READ_UP        = auto()
+    DSPINE_BRIDGE_ROUTER         = auto()
+    DSPINE_BRIDGE_EMB_NORM       = auto()
+    DSPINE_BRIDGE_STATE_NORM     = auto()
+    DSPINE_BRIDGE_CTX_MOD        = auto()
+    DSPINE_BRIDGE_STEER_E        = auto()
+    DSPINE_BRIDGE_STEER_OUT      = auto()
+    DSPINE_BRIDGE_WRITE_PROJ     = auto()
+    DSPINE_TAIL_H_NORM           = auto()
+    DSPINE_TAIL_EMBED_NORM       = auto()
+    DSPINE_TAIL_LM_NORM          = auto()
+    DSPINE_TAIL_PFX_NORM         = auto()
+    DSPINE_TAIL_GATE_PROJ        = auto()
+    DSPINE_TAIL_UP_PROJ          = auto()
+    DSPINE_TAIL_DOWN_PROJ        = auto()
+    DSPINE_TAIL_PFX_Q            = auto()
+    DSPINE_TAIL_PFX_K            = auto()
+    DSPINE_TAIL_PFX_V            = auto()
+    DSPINE_TAIL_PFX_O            = auto()
+    DSPINE_SHORTLIST_IDS         = auto()
     CONV1D               = auto()
     CONVNEXT_DW          = auto()
     CONVNEXT_NORM        = auto()
@@ -1032,6 +1128,7 @@ MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
     MODEL_ARCH.QWEN35MOE:        "qwen35moe",
     MODEL_ARCH.QWEN4EXP:         "qwen4exp",
     MODEL_ARCH.DFLASH:           "dflash",
+    MODEL_ARCH.DSPINE:           "dspine",
     MODEL_ARCH.PHI2:             "phi2",
     MODEL_ARCH.PHI3:             "phi3",
     MODEL_ARCH.PHIMOE:           "phimoe",
@@ -1353,6 +1450,81 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.DFLASH_SELECTOR_PREV:      "selector_predecessor",
     MODEL_TENSOR.DFLASH_SELECTOR_NEXT:      "selector_successor",
     MODEL_TENSOR.DFLASH_SELECTOR_HIDDEN:    "selector_hidden",
+    MODEL_TENSOR.DSPINE_AUX_FUSION_NORM:       "aux_fusion_norm",
+    MODEL_TENSOR.DSPINE_AUX_FUSION_DOWN:       "aux_fusion_down",
+    MODEL_TENSOR.DSPINE_AUX_FUSION_UP:         "aux_fusion_up",
+    MODEL_TENSOR.DSPINE_MTP_SLOT0_ENORM:       "mtp_slot0_enorm",
+    MODEL_TENSOR.DSPINE_MTP_SLOT0_HNORM:       "mtp_slot0_hnorm",
+    MODEL_TENSOR.DSPINE_MTP_SLOT0_EH_PROJ:     "mtp_slot0_eh_proj",
+    MODEL_TENSOR.DSPINE_MTP_SLOT0_GATE:        "mtp_slot0_gate",
+    MODEL_TENSOR.DSPINE_SLOT_INIT_ENORM:       "slot_init_enorm",
+    MODEL_TENSOR.DSPINE_SLOT_INIT_HNORM:       "slot_init_hnorm",
+    MODEL_TENSOR.DSPINE_SLOT_INIT_DOWN:        "slot_init_down",
+    MODEL_TENSOR.DSPINE_SLOT_INIT_UP:          "slot_init_up",
+    MODEL_TENSOR.DSPINE_SLOT_INIT_EMBED:       "slot_init_embed",
+    MODEL_TENSOR.DSPINE_LAYER_FUSION_WEIGHTS:  "layer_fusion_weights",
+    MODEL_TENSOR.DSPINE_CTX_INJECT_PROJ:       "blk.{bid}.ctx_inject_proj",
+    MODEL_TENSOR.DSPINE_CTX_INJECT_GATE:       "blk.{bid}.ctx_inject_gate",
+    MODEL_TENSOR.DSPINE_QSA_Q_SCALE:           "blk.{bid}.qsa_q_scale",
+    MODEL_TENSOR.DSPINE_QSA_OADAPT_DOWN:       "blk.{bid}.qsa_oadapt_down",
+    MODEL_TENSOR.DSPINE_QSA_OADAPT_UP:         "blk.{bid}.qsa_oadapt_up",
+    MODEL_TENSOR.DSPINE_GDN_Q_PROJ:            "blk.{bid}.gdn_q_proj",
+    MODEL_TENSOR.DSPINE_GDN_KV_PROJ:           "blk.{bid}.gdn_kv_proj",
+    MODEL_TENSOR.DSPINE_GDN_IN_PROJ_Z:         "blk.{bid}.gdn_in_proj_z",
+    MODEL_TENSOR.DSPINE_GDN_IN_PROJ_A:         "blk.{bid}.gdn_in_proj_a",
+    MODEL_TENSOR.DSPINE_GDN_IN_PROJ_B:         "blk.{bid}.gdn_in_proj_b",
+    MODEL_TENSOR.DSPINE_GDN_CONV_Q:            "blk.{bid}.gdn_conv_q",
+    MODEL_TENSOR.DSPINE_GDN_CONV_KV:           "blk.{bid}.gdn_conv_kv",
+    MODEL_TENSOR.DSPINE_GDN_DT_BIAS:           "blk.{bid}.gdn_dt_bias",
+    MODEL_TENSOR.DSPINE_GDN_A:                 "blk.{bid}.gdn_a",
+    MODEL_TENSOR.DSPINE_GDN_NORM:              "blk.{bid}.gdn_norm",
+    MODEL_TENSOR.DSPINE_GDN_OUT_PROJ:          "blk.{bid}.gdn_out_proj",
+    MODEL_TENSOR.DSPINE_CLSM_BASE_SCALE:       "blk.{bid}.clsm_base_scale",
+    MODEL_TENSOR.DSPINE_CLSM_H_DOWN:           "blk.{bid}.clsm_h_down",
+    MODEL_TENSOR.DSPINE_CLSM_S_DOWN:           "blk.{bid}.clsm_s_down",
+    MODEL_TENSOR.DSPINE_CLSM_GATE_UP:          "blk.{bid}.clsm_gate_up",
+    MODEL_TENSOR.DSPINE_BRIDGE_CORE_IDS:       "bridge_core_ids",
+    MODEL_TENSOR.DSPINE_BRIDGE_CLUSTER_TOKS:   "bridge_cluster_tok_ids",
+    MODEL_TENSOR.DSPINE_BRIDGE_CLUSTER_MASK:   "bridge_cluster_novel_mask",
+    MODEL_TENSOR.DSPINE_BRIDGE_PFX_Q:          "bridge_pfx_q",
+    MODEL_TENSOR.DSPINE_BRIDGE_PFX_K:          "bridge_pfx_k",
+    MODEL_TENSOR.DSPINE_BRIDGE_PFX_V:          "bridge_pfx_v",
+    MODEL_TENSOR.DSPINE_BRIDGE_ADJ_V:          "bridge_adj_v",
+    MODEL_TENSOR.DSPINE_BRIDGE_GATE_Q:         "bridge_gate_q",
+    MODEL_TENSOR.DSPINE_BRIDGE_GATE_E:         "bridge_gate_e",
+    MODEL_TENSOR.DSPINE_BRIDGE_GATE_BIASES:    "bridge_gate_biases",
+    MODEL_TENSOR.DSPINE_BRIDGE_REC_BIASES:     "bridge_rec_gate_biases",
+    MODEL_TENSOR.DSPINE_BRIDGE_RAW_INV_TEMP:   "bridge_raw_inv_temp",
+    MODEL_TENSOR.DSPINE_BRIDGE_READ_RES_SCALE: "bridge_read_res_scales",
+    MODEL_TENSOR.DSPINE_BRIDGE_WRITE_SCALE:    "bridge_write_scales",
+    MODEL_TENSOR.DSPINE_BRIDGE_STEER_SCALE:    "bridge_steer_scales",
+    MODEL_TENSOR.DSPINE_BRIDGE_INNOV_NORM:     "bridge_innov_norm",
+    MODEL_TENSOR.DSPINE_BRIDGE_SPINE_NORM:     "bridge_spine_norm",
+    MODEL_TENSOR.DSPINE_BRIDGE_INNOV_DOWN:     "bridge_innov_down",
+    MODEL_TENSOR.DSPINE_BRIDGE_INNOV_UP:       "bridge_innov_up",
+    MODEL_TENSOR.DSPINE_BRIDGE_READ_NORM:      "blk.{bid}.bridge_read_norm",
+    MODEL_TENSOR.DSPINE_BRIDGE_READ_GATE:      "blk.{bid}.bridge_read_gate",
+    MODEL_TENSOR.DSPINE_BRIDGE_READ_DOWN:      "blk.{bid}.bridge_read_down",
+    MODEL_TENSOR.DSPINE_BRIDGE_READ_UP:        "blk.{bid}.bridge_read_up",
+    MODEL_TENSOR.DSPINE_BRIDGE_ROUTER:         "blk.{bid}.bridge_router",
+    MODEL_TENSOR.DSPINE_BRIDGE_EMB_NORM:       "blk.{bid}.bridge_emb_norm",
+    MODEL_TENSOR.DSPINE_BRIDGE_STATE_NORM:     "blk.{bid}.bridge_state_norm",
+    MODEL_TENSOR.DSPINE_BRIDGE_CTX_MOD:        "blk.{bid}.bridge_ctx_mod",
+    MODEL_TENSOR.DSPINE_BRIDGE_STEER_E:        "blk.{bid}.bridge_steer_e",
+    MODEL_TENSOR.DSPINE_BRIDGE_STEER_OUT:      "blk.{bid}.bridge_steer_out",
+    MODEL_TENSOR.DSPINE_BRIDGE_WRITE_PROJ:     "blk.{bid}.bridge_write_proj",
+    MODEL_TENSOR.DSPINE_TAIL_H_NORM:           "tail_h_norm",
+    MODEL_TENSOR.DSPINE_TAIL_EMBED_NORM:       "tail_embed_norm",
+    MODEL_TENSOR.DSPINE_TAIL_LM_NORM:          "tail_lm_norm",
+    MODEL_TENSOR.DSPINE_TAIL_PFX_NORM:         "tail_pfx_norm",
+    MODEL_TENSOR.DSPINE_TAIL_GATE_PROJ:        "tail_gate_proj",
+    MODEL_TENSOR.DSPINE_TAIL_UP_PROJ:          "tail_up_proj",
+    MODEL_TENSOR.DSPINE_TAIL_DOWN_PROJ:        "tail_down_proj",
+    MODEL_TENSOR.DSPINE_TAIL_PFX_Q:            "tail_pfx_q",
+    MODEL_TENSOR.DSPINE_TAIL_PFX_K:            "tail_pfx_k",
+    MODEL_TENSOR.DSPINE_TAIL_PFX_V:            "tail_pfx_v",
+    MODEL_TENSOR.DSPINE_TAIL_PFX_O:            "tail_pfx_o",
+    MODEL_TENSOR.DSPINE_SHORTLIST_IDS:         "dspine_shortlist",
     MODEL_TENSOR.CLS_NORM:                  "cls.norm",
     MODEL_TENSOR.CONV1D:                    "conv1d",
     MODEL_TENSOR.CONVNEXT_DW:               "convnext.{bid}.dw",
@@ -2409,6 +2581,103 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.DFLASH_SELECTOR_PREV,
         MODEL_TENSOR.DFLASH_SELECTOR_NEXT,
         MODEL_TENSOR.DFLASH_SELECTOR_HIDDEN,
+    ],
+    MODEL_ARCH.DSPINE: [
+        MODEL_TENSOR.OUTPUT,
+        MODEL_TENSOR.OUTPUT_NORM,
+        MODEL_TENSOR.FC,
+        MODEL_TENSOR.ENC_OUTPUT_NORM,
+        MODEL_TENSOR.ATTN_NORM,
+        MODEL_TENSOR.ATTN_Q,
+        MODEL_TENSOR.ATTN_K,
+        MODEL_TENSOR.ATTN_V,
+        MODEL_TENSOR.ATTN_OUT,
+        MODEL_TENSOR.ATTN_Q_NORM,
+        MODEL_TENSOR.ATTN_K_NORM,
+        MODEL_TENSOR.ATTN_SINKS,
+        MODEL_TENSOR.FFN_NORM,
+        MODEL_TENSOR.FFN_GATE,
+        MODEL_TENSOR.FFN_DOWN,
+        MODEL_TENSOR.FFN_UP,
+        MODEL_TENSOR.DFLASH_ATTN_CONV_BASE,
+        MODEL_TENSOR.DFLASH_ATTN_CONV_PROJ,
+        MODEL_TENSOR.DFLASH_FFN_CONV_BASE,
+        MODEL_TENSOR.DFLASH_FFN_CONV_PROJ,
+        MODEL_TENSOR.DSPINE_AUX_FUSION_NORM,
+        MODEL_TENSOR.DSPINE_AUX_FUSION_DOWN,
+        MODEL_TENSOR.DSPINE_AUX_FUSION_UP,
+        MODEL_TENSOR.DSPINE_MTP_SLOT0_ENORM,
+        MODEL_TENSOR.DSPINE_MTP_SLOT0_HNORM,
+        MODEL_TENSOR.DSPINE_MTP_SLOT0_EH_PROJ,
+        MODEL_TENSOR.DSPINE_MTP_SLOT0_GATE,
+        MODEL_TENSOR.DSPINE_SLOT_INIT_ENORM,
+        MODEL_TENSOR.DSPINE_SLOT_INIT_HNORM,
+        MODEL_TENSOR.DSPINE_SLOT_INIT_DOWN,
+        MODEL_TENSOR.DSPINE_SLOT_INIT_UP,
+        MODEL_TENSOR.DSPINE_SLOT_INIT_EMBED,
+        MODEL_TENSOR.DSPINE_LAYER_FUSION_WEIGHTS,
+        MODEL_TENSOR.DSPINE_CTX_INJECT_PROJ,
+        MODEL_TENSOR.DSPINE_CTX_INJECT_GATE,
+        MODEL_TENSOR.DSPINE_QSA_Q_SCALE,
+        MODEL_TENSOR.DSPINE_QSA_OADAPT_DOWN,
+        MODEL_TENSOR.DSPINE_QSA_OADAPT_UP,
+        MODEL_TENSOR.DSPINE_GDN_Q_PROJ,
+        MODEL_TENSOR.DSPINE_GDN_KV_PROJ,
+        MODEL_TENSOR.DSPINE_GDN_IN_PROJ_Z,
+        MODEL_TENSOR.DSPINE_GDN_IN_PROJ_A,
+        MODEL_TENSOR.DSPINE_GDN_IN_PROJ_B,
+        MODEL_TENSOR.DSPINE_GDN_CONV_Q,
+        MODEL_TENSOR.DSPINE_GDN_CONV_KV,
+        MODEL_TENSOR.DSPINE_GDN_DT_BIAS,
+        MODEL_TENSOR.DSPINE_GDN_A,
+        MODEL_TENSOR.DSPINE_GDN_NORM,
+        MODEL_TENSOR.DSPINE_GDN_OUT_PROJ,
+        MODEL_TENSOR.DSPINE_CLSM_BASE_SCALE,
+        MODEL_TENSOR.DSPINE_CLSM_H_DOWN,
+        MODEL_TENSOR.DSPINE_CLSM_S_DOWN,
+        MODEL_TENSOR.DSPINE_CLSM_GATE_UP,
+        MODEL_TENSOR.DSPINE_BRIDGE_CORE_IDS,
+        MODEL_TENSOR.DSPINE_BRIDGE_CLUSTER_TOKS,
+        MODEL_TENSOR.DSPINE_BRIDGE_CLUSTER_MASK,
+        MODEL_TENSOR.DSPINE_BRIDGE_PFX_Q,
+        MODEL_TENSOR.DSPINE_BRIDGE_PFX_K,
+        MODEL_TENSOR.DSPINE_BRIDGE_PFX_V,
+        MODEL_TENSOR.DSPINE_BRIDGE_ADJ_V,
+        MODEL_TENSOR.DSPINE_BRIDGE_GATE_Q,
+        MODEL_TENSOR.DSPINE_BRIDGE_GATE_E,
+        MODEL_TENSOR.DSPINE_BRIDGE_GATE_BIASES,
+        MODEL_TENSOR.DSPINE_BRIDGE_REC_BIASES,
+        MODEL_TENSOR.DSPINE_BRIDGE_RAW_INV_TEMP,
+        MODEL_TENSOR.DSPINE_BRIDGE_READ_RES_SCALE,
+        MODEL_TENSOR.DSPINE_BRIDGE_WRITE_SCALE,
+        MODEL_TENSOR.DSPINE_BRIDGE_STEER_SCALE,
+        MODEL_TENSOR.DSPINE_BRIDGE_INNOV_NORM,
+        MODEL_TENSOR.DSPINE_BRIDGE_SPINE_NORM,
+        MODEL_TENSOR.DSPINE_BRIDGE_INNOV_DOWN,
+        MODEL_TENSOR.DSPINE_BRIDGE_INNOV_UP,
+        MODEL_TENSOR.DSPINE_BRIDGE_READ_NORM,
+        MODEL_TENSOR.DSPINE_BRIDGE_READ_GATE,
+        MODEL_TENSOR.DSPINE_BRIDGE_READ_DOWN,
+        MODEL_TENSOR.DSPINE_BRIDGE_READ_UP,
+        MODEL_TENSOR.DSPINE_BRIDGE_ROUTER,
+        MODEL_TENSOR.DSPINE_BRIDGE_EMB_NORM,
+        MODEL_TENSOR.DSPINE_BRIDGE_STATE_NORM,
+        MODEL_TENSOR.DSPINE_BRIDGE_CTX_MOD,
+        MODEL_TENSOR.DSPINE_BRIDGE_STEER_E,
+        MODEL_TENSOR.DSPINE_BRIDGE_STEER_OUT,
+        MODEL_TENSOR.DSPINE_BRIDGE_WRITE_PROJ,
+        MODEL_TENSOR.DSPINE_TAIL_H_NORM,
+        MODEL_TENSOR.DSPINE_TAIL_EMBED_NORM,
+        MODEL_TENSOR.DSPINE_TAIL_LM_NORM,
+        MODEL_TENSOR.DSPINE_TAIL_PFX_NORM,
+        MODEL_TENSOR.DSPINE_TAIL_GATE_PROJ,
+        MODEL_TENSOR.DSPINE_TAIL_UP_PROJ,
+        MODEL_TENSOR.DSPINE_TAIL_DOWN_PROJ,
+        MODEL_TENSOR.DSPINE_TAIL_PFX_Q,
+        MODEL_TENSOR.DSPINE_TAIL_PFX_K,
+        MODEL_TENSOR.DSPINE_TAIL_PFX_V,
+        MODEL_TENSOR.DSPINE_TAIL_PFX_O,
+        MODEL_TENSOR.DSPINE_SHORTLIST_IDS,
     ],
     MODEL_ARCH.PLAMO: [
         MODEL_TENSOR.TOKEN_EMBD,

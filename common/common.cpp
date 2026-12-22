@@ -6,6 +6,7 @@
 #include "fit.h"
 #include "log.h"
 #include "llama.h"
+#include "../src/llama-ext.h"
 #include "q4-diag.h"
 #include "q4-trace.h"
 #include "sampling.h"
@@ -1452,6 +1453,10 @@ std::string common_get_model_endpoint() {
 common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
     auto * mem = llama_get_memory(ctx);
     if (mem == nullptr) {
+        const auto * model = llama_get_model(ctx);
+        if (model != nullptr && llama_model_is_dspine(model)) {
+            return COMMON_CONTEXT_SEQ_RM_TYPE_PART;
+        }
         return COMMON_CONTEXT_SEQ_RM_TYPE_NO;
     }
 
@@ -1512,6 +1517,12 @@ done:
 
 void common_context_seq_rm(llama_context * ctx, llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     auto * mem = llama_get_memory(ctx);
+    if (mem == nullptr) {
+        const auto * model = llama_get_model(ctx);
+        if (model != nullptr && llama_model_is_dspine(model)) {
+            return;
+        }
+    }
     if (!llama_memory_seq_rm(mem, seq_id, p0, p1)) {
         GGML_ABORT("%s", string_format("failed to remove sequence %d with p0=%d, p1=%d\n", seq_id, p0, p1).c_str());
     }
@@ -1519,11 +1530,17 @@ void common_context_seq_rm(llama_context * ctx, llama_seq_id seq_id, llama_pos p
 
 void common_context_seq_cp(llama_context * ctx, llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
     auto * mem = llama_get_memory(ctx);
+    if (mem == nullptr) {
+        return;
+    }
     llama_memory_seq_cp(mem, seq_id_src, seq_id_dst, p0, p1);
 }
 
 void common_context_seq_add(llama_context * ctx, llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos delta) {
     auto * mem = llama_get_memory(ctx);
+    if (mem == nullptr) {
+        return;
+    }
     llama_memory_seq_add(mem, seq_id, p0, p1, delta);
 }
 

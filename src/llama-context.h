@@ -45,6 +45,72 @@ struct llama_dflash_a4_state {
     std::vector<int32_t> ids_shared; // [n_pool] vocab rows of the shared 2nd/3rd pool
 };
 
+// Mutable per-step state of DSpine2 draft execution, owned by the draft context.
+struct llama_dspine_step_state {
+    bool         active        = false;
+    bool         valid_prev    = false;
+    int32_t      anc_tok       = 0;
+    int32_t      anc_pos       = 0;
+    llama_seq_id seq_id        = 0;
+    int32_t      tail_steps    = 7;
+    int32_t      pass1_topk    = 1024;
+    bool         no_bridge     = false;
+    bool         use_ext_clsm  = false;
+    bool         capture_debug = false;
+    int32_t      qsa_n_kv      = 0;
+    int32_t      qsa_n_kv_cap  = 0;
+    bool         has_gdn_state = false;
+    bool         gdn_from_snap = false;
+    int32_t      gdn_cell      = -1;
+    int32_t      qsa_fa_mode   = 1;
+
+    // Persistent QSP-Bridge core tables materialized once on draft weight backend (zero per-step gather/transpose)
+    ggml_context_ptr        core_ctx;
+    ggml_backend_buffer_ptr core_buf;
+    ggml_tensor *           t_lm_core      = nullptr; // [n_embd, core_k]
+    ggml_tensor *           t_emb_core_t   = nullptr; // [core_k, n_embd]
+    const llama_model *     core_tgt_model = nullptr;
+    ggml_type               core_type      = GGML_TYPE_COUNT;
+
+    // Cached environment-variable knobs (parsed once per draft context, avoiding per-step getenv)
+    struct env_config {
+        bool      loaded           = false;
+        int32_t   tail_steps_ovr   = -1;      // LLAMA_DSPINE_TAIL_STEPS (< 0 = unset)
+        int32_t   topk_cand_ovr    = 0;       // LLAMA_DSPINE_TOPK_CAND (<= 0 = unset)
+        bool      no_bridge_ovr    = false;   // LLAMA_DSPINE_NO_BRIDGE
+        int32_t   qsa_fa_ovr       = -1;      // LLAMA_DSPINE_QSA_FA (< 0 = unset)
+        bool      qsa_bucket       = true;    // LLAMA_DSPINE_QSA_BUCKET
+        bool      core_cache_off   = false;   // LLAMA_DSPINE_CORE_TYPE=off|0
+        ggml_type core_type_ovr    = GGML_TYPE_COUNT; // LLAMA_DSPINE_CORE_TYPE=f16|q8_0|q4_0
+        bool      emb_on_dev       = true;    // LLAMA_DSPINE_EMB_ON_DEV
+    } env_cfg;
+
+    bool flash_stream_warned = false;
+
+    // Optional device-resident mirror of target token_embd (flat, un-tiled) when draft runs on an
+    // accelerator backend (e.g. Hexagon HTP) while target token_embd resides on CPU host RAM.
+    // Eliminates CPU<->HTP graph splits on every bridge/tail embedding lookup.
+    ggml_context_ptr        emb_ctx;
+    ggml_backend_buffer_ptr emb_buf;
+    ggml_tensor *           t_tok_embd_dev = nullptr;
+    const llama_model *     emb_tgt_model  = nullptr;
+
+    std::vector<float> h_prev;        // [n_embd]
+    std::vector<float> aux_prev;      // [n_embd * 5]
+    std::vector<float> gdn_bnd_34;    // [n_embd * 3]
+    std::vector<float> gdn_bnd_38;    // [n_embd * 3]
+    int32_t            gdn_bnd_valid[3] = { 0, 0, 0 };
+
+    std::array<std::vector<int32_t>, 5> qsa_sel_slots;
+    std::array<const float *, 5>        qsa_k_ext = {};
+    std::array<const float *, 5>        qsa_v_ext = {};
+    std::array<const float *, 2>        gdn_s_ext = {};
+
+    std::vector<int32_t> out_tokens;
+    std::vector<float>   debug_h_raw;
+    std::vector<float>   debug_p1_logits;
+};
+
 // "memory" as in abstract memory for the context
 struct llama_memory_i;
 struct llama_memory_context_i;
@@ -154,8 +220,12 @@ struct llama_context {
     void set_embeddings (bool value);
     void set_embeddings_pre_norm(bool value, bool masked);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
+    void set_embeddings_layer_inp_post_hc(bool enable);
     void set_embeddings_layer_inp_skip(bool skip) { embeddings_layer_inp_skip = skip; }
     bool get_embeddings_layer_inp_skip() const { return embeddings_layer_inp_skip; }
+
+    void            set_qsa_topk_capture(uint32_t lid, bool enable);
+    const int32_t * get_qsa_topk_ith    (uint32_t lid, int32_t i, uint32_t * out_width);
 
     // target aux LM-head rows (draft-pool A4, see llama-ext.h):
     // enable n_rows extra head rows per sequence (0 = disable), upload one sequence's rows and
@@ -176,6 +246,13 @@ struct llama_context {
     // DFlash draft-pool A4 state, owned by this (draft) context (see src/models/dflash.cpp)
     llama_dflash_a4_state       & dflash_a4()       { return dflash_a4_state; }
     const llama_dflash_a4_state & dflash_a4() const { return dflash_a4_state; }
+
+    // DSpine2 per-step draft state & runner
+    llama_dspine_step_state       & dspine_step()       { return dspine_step_state; }
+    const llama_dspine_step_state & dspine_step() const { return dspine_step_state; }
+    bool    dspine_ensure_core_cache(const llama_model * model_tgt);
+    bool    dspine_ensure_tok_embd_dev(const llama_model * model_tgt);
+    int32_t dspine_draft_step(const llama_dspine_step_input * inp, llama_token * out_tokens, int32_t max_out);
 
     // DFlash2 direct host chain selector
     int32_t dflash_selector_decode_chain(
@@ -405,6 +482,8 @@ private:
     // async-copy enabled layer-input tensors (per cparams.output_layer_inp)
     // from backend into host-side embd_layer_inp buffers
     void extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens);
+    void extract_qsa_topk(const llm_graph_result * res, const llama_ubatch & ubatch,
+                          int64_t n_outputs_prev, int64_t n_outputs, int64_t n_outputs_all);
 
     // discard pending aux uploads/outputs after a failed/cancelled decode
     void aux_decode_abort();
@@ -493,6 +572,13 @@ private:
     // populated when cparams.output_layer_inp[il] is true
     std::vector<buffer_view<float>> embd_layer_inp;
 
+    struct qsa_topk_layer_out {
+        std::vector<int32_t> data;   // [n_outputs_all * width]
+        uint32_t             width  = 0;
+        uint32_t             n_rows = 0;
+    };
+    std::vector<qsa_topk_layer_out> qsa_topk_out;
+
     // target aux LM-head rows (draft-pool A4). Extra rows for the output head, uploaded from the
     // host and returned in a channel fully separate from logits/embd. The rows are not batch
     // tokens: no KV entry, no position, no output_ids entry.
@@ -559,6 +645,7 @@ private:
 
     // draft-pool A4 arm/graph state, owned by this context
     llama_dflash_a4_state dflash_a4_state;
+    llama_dspine_step_state dspine_step_state;
 
     struct dflash_sel_info {
         std::vector<int32_t> cand;
