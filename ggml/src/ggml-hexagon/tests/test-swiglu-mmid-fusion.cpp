@@ -191,6 +191,7 @@ enum ggml_unary_op ggml_get_unary_op(const struct ggml_tensor * tensor) {
     return (enum ggml_unary_op) tensor->op_params[0];
 }
 
+bool ggml_is_view(const ggml_tensor * t) { return ggml_impl_is_view(t); }
 const char * ggml_backend_buffer_name(ggml_backend_buffer_t) { return "HTP0"; }
 enum ggml_backend_buffer_usage ggml_backend_buffer_get_usage(ggml_backend_buffer_t) { return GGML_BACKEND_BUFFER_USAGE_COMPUTE; }
 bool ggml_backend_buft_is_host(ggml_backend_buffer_type_t) { return false; }

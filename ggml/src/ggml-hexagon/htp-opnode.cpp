@@ -64,7 +64,9 @@ std::string htp_opnode::name() const {
     }
     if ((opcode == HTP_OP_MUL_MAT_ID || opcode == HTP_OP_MUL_MAT_ID_SLAB ||
          opcode == HTP_OP_MUL_MAT_ID_SLAB_N || opcode == HTP_OP_MUL_MAT_ID_CHUNKS) &&
-        params[15] == HTP_MM_VARIANT_SWIGLU_MMID && !fused.empty()) {
+        (params[15] == HTP_MM_VARIANT_SWIGLU_MMID ||
+         (opcode == HTP_OP_MUL_MAT_ID_SLAB_N && params[15] == HTP_MM_VARIANT_SWIGLU_MMID_COLOCATED)) &&
+        !fused.empty()) {
         return opcode == HTP_OP_MUL_MAT_ID_CHUNKS ? "SWIGLU+MUL_MAT_ID_CHUNKS"
              : opcode == HTP_OP_MUL_MAT_ID_SLAB_N ? "SWIGLU+MUL_MAT_ID_SLAB_N"
              : opcode == HTP_OP_MUL_MAT_ID_SLAB   ? "SWIGLU+MUL_MAT_ID_SLAB"

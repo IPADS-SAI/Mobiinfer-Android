@@ -151,6 +151,9 @@ enum ggml_glu_op ggml_get_glu_op(const ggml_tensor * t) { return (enum ggml_glu_
 const char * ggml_op_name(enum ggml_op op) { (void)op; return "OP"; }
 const char * ggml_op_desc(const ggml_tensor * t) { (void)t; return "OP"; }
 const char * ggml_type_name(enum ggml_type type) { (void)type; return "TYPE"; }
+bool ggml_is_view(const ggml_tensor * t) { return ggml_impl_is_view(t); }
+bool ggml_backend_buft_is_host(ggml_backend_buffer_type_t) { return false; }
+enum ggml_backend_buffer_usage ggml_backend_buffer_get_usage(ggml_backend_buffer_t) { return GGML_BACKEND_BUFFER_USAGE_COMPUTE; }
 const char * ggml_backend_buffer_name(ggml_backend_buffer_t) { return "BUF"; }
 bool ggml_is_permuted(const ggml_tensor *) { return false; }
 bool ggml_is_contiguous_rows(const ggml_tensor * t) { return ggml_is_contiguous(t); }

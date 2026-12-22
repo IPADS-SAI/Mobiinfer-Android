@@ -568,6 +568,14 @@ static bool fuse_mul_mat_id_slab_nx(const ggml_hexagon_session * sess, htp_opnod
                     ggml_hexagon_tensor_is_q3k_compact(tb) != is_compact) {
                     return false;
                 }
+                if (!is_tiled && (ta->nb[0] != w0_a->nb[0] || ta->nb[1] != w0_a->nb[1] || ta->nb[2] != w0_a->nb[2] ||
+                                  tb->nb[0] != ta->nb[0]   || tb->nb[1] != ta->nb[1]   || tb->nb[2] != ta->nb[2])) {
+                    return false;
+                }
+                if (htp_tensors_overlap(dst_0, ta) || htp_tensors_overlap(dst_0, tb) ||
+                    htp_tensors_overlap(dst_1, ta) || htp_tensors_overlap(dst_1, tb)) {
+                    return false;
+                }
                 const size_t span_bytes = is_tiled
                     ? tiled_slot_bytes * (size_t) ta->ne[2]
                     : (size_t) ta->nb[2] * (size_t) ta->ne[2];
@@ -5092,11 +5100,12 @@ static bool fuse_swiglu_mul_mat_id(const ggml_hexagon_session * sess, htp_opnode
     const bool chunks = cur.opcode == HTP_OP_MUL_MAT_ID_CHUNKS;
     if ((!slab && !slab_n && !chunks && (cur.opcode != HTP_OP_MUL_MAT_ID || cur.inputs.size() != 3)) ||
         (slab   && (cur.inputs.size() != 4 || cur.inputs.size() + 1 > HTP_OP_MAX_INPUTS)) ||
-        (slab_n && (cur.inputs.size() < 4  || cur.inputs.size() + 1 > HTP_OP_MAX_INPUTS)) ||
+        (slab_n && (cur.inputs.size() < 4  || cur.inputs.size() > HTP_OP_MAX_INPUTS)) ||
         (chunks && (cur.inputs.size() != 4 || cur.inputs.size() + 1 > HTP_OP_MAX_INPUTS)) ||
         cur.params[15] != HTP_MM_VARIANT_NONE || cur.outputs.size() != 1) {
         return false;
     }
+    const bool use_colocated_up = slab_n && (cur.inputs.size() + 1 > HTP_OP_MAX_INPUTS);
 
     // Recover the uncollapsed graph tensors for gate, up, and swiglu_out:
     // htp_opnode_collapse() may have 2D-collapsed prev.inputs/prev.outputs.
@@ -5190,6 +5199,50 @@ static bool fuse_swiglu_mul_mat_id(const ggml_hexagon_session * sess, htp_opnode
     if (htp_tensors_overlap(dst, ids) || htp_tensors_overlap(dst, down_exps)) {
         return false;
     }
+    if (slab_n) {
+        for (size_t i = 3; i < cur.inputs.size(); ++i) {
+            if (!cur.inputs[i] || htp_tensors_overlap(dst, cur.inputs[i])) {
+                return false;
+            }
+        }
+    }
+    int64_t coloc_up_delta = 0;
+    if (use_colocated_up) {
+        // K=8 MUL_MAT_ID_SLAB_N already fills all HTP_OP_MAX_INPUTS (10) input slots
+        // ({w0, gate, ids, w1..w7}). Encode `up` as a signed 64-bit byte offset from `gate`
+        // in op_params[4..5] when both tensors live inside the same ggml_backend_buffer_t
+        // with identical shape/type/strides and verified bounds (zero wire-ABI change).
+        if (!ggml_are_same_stride(gate, up)) {
+            return false;
+        }
+        const ggml_backend_buffer_t buf = gate->buffer;
+        if (!buf || buf != up->buffer || !buf->iface.get_base || buf->size == 0) {
+            return false;
+        }
+        if (!gate->data || !up->data) {
+            return false;
+        }
+        const size_t span_bytes = ggml_nbytes(gate);
+        if (span_bytes == 0 || span_bytes != ggml_nbytes(up)) {
+            return false;
+        }
+        const uintptr_t buf_base = (uintptr_t) buf->iface.get_base(buf);
+        const size_t    buf_size = buf->size;
+        const uintptr_t pg       = (uintptr_t) gate->data;
+        const uintptr_t pu       = (uintptr_t) up->data;
+        if (buf_base == 0 || pg < buf_base || pu < buf_base) {
+            return false;
+        }
+        const size_t off_g = (size_t) (pg - buf_base);
+        const size_t off_u = (size_t) (pu - buf_base);
+        if (off_g > buf_size || span_bytes > buf_size - off_g) {
+            return false;
+        }
+        if (off_u > buf_size || span_bytes > buf_size - off_u) {
+            return false;
+        }
+        coloc_up_delta = (int64_t) off_u - (int64_t) off_g;
+    }
     const bool ov_gate_up = paired_src ? htp_tensors_overlap(dst, paired_src)
                                        : (htp_tensors_overlap(dst, gate) || htp_tensors_overlap(dst, up));
 
@@ -5262,22 +5315,37 @@ static bool fuse_swiglu_mul_mat_id(const ggml_hexagon_session * sess, htp_opnode
 
     if (paired_src) {
         gate = prev.add_dummy(gate_dummy);
-        up   = prev.add_dummy(up_dummy);
+        if (!use_colocated_up) {
+            up = prev.add_dummy(up_dummy);
+        }
     }
 
     prev.opcode  = slab   ? HTP_OP_MUL_MAT_ID_SLAB
                  : slab_n ? HTP_OP_MUL_MAT_ID_SLAB_N
                  : chunks ? HTP_OP_MUL_MAT_ID_CHUNKS
                           : HTP_OP_MUL_MAT_ID;
-    prev.inputs  = { down_exps, gate, ids, up };
-    if (slab || slab_n || chunks) {
+    if (use_colocated_up) {
+        prev.inputs = { down_exps, gate, ids };
         for (size_t i = 3; i < cur.inputs.size(); ++i) {
             prev.inputs.push_back(cur.inputs[i]);
+        }
+    } else {
+        prev.inputs = { down_exps, gate, ids, up };
+        if (slab || slab_n || chunks) {
+            for (size_t i = 3; i < cur.inputs.size(); ++i) {
+                prev.inputs.push_back(cur.inputs[i]);
+            }
         }
     }
     prev.outputs = { dst };
     memcpy(prev.params, cur.params, sizeof(prev.params));
-    prev.params[15] = HTP_MM_VARIANT_SWIGLU_MMID;
+    if (use_colocated_up) {
+        htp_mm_pack_i64_params(prev.params, 4u, coloc_up_delta);
+        prev.params[6]  = 0;
+        prev.params[15] = HTP_MM_VARIANT_SWIGLU_MMID_COLOCATED;
+    } else {
+        prev.params[15] = HTP_MM_VARIANT_SWIGLU_MMID;
+    }
     prev.set_kparams(kparams);
     prev.fused.push_back(cur.node);
     return true;

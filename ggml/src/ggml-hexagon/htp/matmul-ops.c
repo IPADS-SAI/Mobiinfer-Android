@@ -536,7 +536,12 @@ static int htp_mm_slab_table_publish_nx_colocated(
             const int64_t delta = (int64_t) octx->op_params[4u + c];
             if (delta >= 0) {
                 const uint64_t udelta = (uint64_t) delta;
-                if (base_a > UINT64_MAX - udelta) {
+#if __HVX_ARCH__ > 79
+                const uint64_t va_max = ((uint64_t) 1ULL << 40) - 1ULL;
+#else
+                const uint64_t va_max = (uint64_t) UINT32_MAX;
+#endif
+                if (base_a > va_max || udelta > va_max - base_a) {
                     st = HTP_STATUS_INVAL_PARAMS;
                     break;
                 }
@@ -1699,6 +1704,25 @@ static inline void hvx_swiglu_f32x4_pure(
 #endif
 }
 
+static __attribute__((noinline)) void hvx_swiglu_f32_out_4vec(
+    HVX_Vector * restrict vd,
+    const HVX_Vector * restrict vg,
+    const HVX_Vector * restrict vu,
+    uint32_t nvec4
+) {
+#if defined(__clang__)
+    #pragma clang loop unroll(disable)
+#endif
+    for (uint32_t i = 0; i < nvec4; i += 4u) {
+        HVX_Vector o0, o1, o2, o3;
+        hvx_swiglu_f32x4_pure(vg + i, vu + i, &o0, &o1, &o2, &o3);
+        vd[i + 0] = o0;
+        vd[i + 1] = o1;
+        vd[i + 2] = o2;
+        vd[i + 3] = o3;
+    }
+}
+
 static __attribute__((noinline)) void hvx_swiglu_f32_inplace_4vec(
     HVX_Vector * restrict vg,
     const HVX_Vector * restrict vu,
@@ -1714,6 +1738,41 @@ static __attribute__((noinline)) void hvx_swiglu_f32_inplace_4vec(
         vg[i + 1] = o1;
         vg[i + 2] = o2;
         vg[i + 3] = o3;
+    }
+}
+
+// Compute dst_buf[0..ne10) = swiglu(g_src[0..ne10), u_src[0..ne10)) directly from
+// 128B-aligned VTCM-pinned gate/up rows (ne10 % 32 == 0) with zero DMA copies.
+static inline void hvx_swiglu_f32_row_direct(
+    uint8_t * restrict dst_buf,
+    const uint8_t * restrict g_src,
+    const uint8_t * restrict u_src,
+    uint32_t ne10,
+    size_t raw_row_size
+) {
+    HVX_Vector * restrict vd       = (HVX_Vector *) dst_buf;
+    const HVX_Vector * restrict vg = (const HVX_Vector *) g_src;
+    const HVX_Vector * restrict vu = (const HVX_Vector *) u_src;
+
+    const HVX_Vector v_zero = Q6_V_vzero();
+    const uint32_t epv      = 128u / sizeof(float);
+    const uint32_t nvec     = ne10 / epv;
+    const uint32_t total    = (uint32_t) (raw_row_size / 128u);
+
+    const uint32_t nvec4 = nvec & ~3u;
+    if (nvec4) {
+        hvx_swiglu_f32_out_4vec(vd, vg, vu, nvec4);
+    }
+    if (__builtin_expect(nvec4 < nvec, 0)) {
+        const HVX_Vector v_one     = hvx_vec_splat_f32(1.0f);
+        const HVX_Vector v_max_exp = hvx_vec_splat_f32(87.0f);
+        const HVX_Vector v_min_exp = hvx_vec_splat_f32(-87.0f);
+        for (uint32_t i = nvec4; i < nvec; ++i) {
+            vd[i] = hvx_vec_swiglu_f32(vg[i], vu[i], v_one, v_max_exp, v_min_exp);
+        }
+    }
+    for (uint32_t j = nvec; j < total; ++j) {
+        vd[j] = v_zero;
     }
 }
 
@@ -1835,6 +1894,40 @@ static void hvx_mm_swiglu_quant_row_task(const htp_thread_t * th, unsigned int n
     struct htp_thread_trace * tr = th->trace;
 
     htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_A_QUANT, ir_first);
+
+    // Zero-DMA fast path when both gate and up are already VTCM-pinned & 128B-aligned:
+    // read gate/up directly from top-of-VTCM into slot_base, avoiding VTCM->VTCM DMA copies.
+    const bool direct_vtcm = ((gate->flags & HTP_TENSOR_VTCM_PINNED) != 0u) &&
+                             ((up->flags   & HTP_TENSOR_VTCM_PINNED) != 0u) &&
+                             ((ne10 & 31u) == 0u) &&
+                             (((uintptr_t) gate->data | (uintptr_t) up->data) & 127u) == 0u &&
+                             (gate->nb[1] & 127u) == 0u && (up->nb[1] & 127u) == 0u &&
+                             (gate_contig || ((gate->nb[2] & 127u) == 0u && (gate->nb[3] & 127u) == 0u)) &&
+                             (up_contig   || ((up->nb[2]   & 127u) == 0u && (up->nb[3]   & 127u) == 0u));
+
+    if (direct_vtcm) {
+        for (uint32_t s = 0; s < n_my_rows; ++s) {
+            const uint32_t ir = ir_first + s;
+            const uint8_t * g_src = (const uint8_t *) (uintptr_t) hvx_mm_act_row_addr(gate, kparams, gate_contig, ir);
+            const uint8_t * u_src = (const uint8_t *) (uintptr_t) hvx_mm_act_row_addr(up,   kparams, up_contig,   ir);
+            hvx_swiglu_f32_row_direct(slot_base, g_src, u_src, ne10, raw_row_size);
+
+            uint8_t * restrict dst_row = mmctx->vtcm_act + (size_t) ir * dst_row_size;
+            if (wtype == HTP_TYPE_F16) {
+                quantize_row_f32_f16_tiled((const float *) slot_base, dst_row, ne10);
+            } else if (wtype == HTP_TYPE_Q2_K) {
+                quantize_row_f32_q8_1_s16_tiled((float *) slot_base, dst_row, ne10);
+            } else if (htp_mm_weight_uses_compact_q8(wtype)) {
+                quantize_row_f32_q8_compact_tiled((float *) slot_base, dst_row, ne10);
+            } else if (htp_mm_weight_has_offset(wtype)) {
+                quantize_row_f32_q8_1_tiled((float *) slot_base, dst_row, ne10);
+            } else {
+                quantize_row_f32_q8_0_tiled((float *) slot_base, dst_row, ne10);
+            }
+        }
+        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_A_QUANT, ir_first);
+        return;
+    }
 
     const uint32_t prime = MIN(slots_per_hvx, n_my_rows);
     for (uint32_t s = 0; s < prime; ++s) {
@@ -9973,7 +10066,10 @@ static int op_matmul_id_impl(struct htp_ops_context * octx, bool slab) {
 
     const struct htp_tensor * restrict ids = octx->src[2];
     const struct htp_tensor * restrict act_up = NULL;
-    const bool swiglu_mmid = octx->op_params[15] == HTP_MM_VARIANT_SWIGLU_MMID;
+    struct htp_tensor act_up_coloc;
+    const bool swiglu_mmid       = octx->op_params[15] == HTP_MM_VARIANT_SWIGLU_MMID;
+    const bool swiglu_mmid_coloc = (octx->op == HTP_OP_MUL_MAT_ID_SLAB_N &&
+                                    octx->op_params[15] == HTP_MM_VARIANT_SWIGLU_MMID_COLOCATED);
     if (swiglu_mmid) {
         if (slab && octx->op != HTP_OP_MUL_MAT_ID_SLAB &&
             octx->op != HTP_OP_MUL_MAT_ID_SLAB_N && octx->op != HTP_OP_MUL_MAT_ID_CHUNKS) {
@@ -9986,6 +10082,41 @@ static int op_matmul_id_impl(struct htp_ops_context * octx, bool slab) {
             htp_tensor_is_extended(act_up)) {
             return HTP_STATUS_NO_SUPPORT;
         }
+        mmctx->act_up = act_up;
+    } else if (swiglu_mmid_coloc) {
+        if (!slab || kparams->slab_n_weights < 2u || kparams->slab_n_weights > 8u ||
+            kparams->slab_n_weights + 2u > HTP_OP_MAX_INPUTS) {
+            return HTP_STATUS_INVAL_PARAMS;
+        }
+        if (!act || act->type != HTP_TYPE_F32 || act->ne[3] != 1u || htp_tensor_is_extended(act)) {
+            return HTP_STATUS_NO_SUPPORT;
+        }
+        if (octx->op_params[6] != 0 && octx->op_params[6] != 1) {
+            return HTP_STATUS_INVAL_PARAMS;
+        }
+        const int64_t up_delta = htp_mm_unpack_i64_params(octx->op_params, 4u);
+        uint64_t up_va = 0u;
+        if (!htp_mm_apply_va32_delta(act->data, up_delta, &up_va)) {
+            return HTP_STATUS_INVAL_PARAMS;
+        }
+        if (act->size == 0u || up_va > (uint64_t) UINT32_MAX - (uint64_t) act->size) {
+            return HTP_STATUS_INVAL_PARAMS;
+        }
+        act_up_coloc = *act;
+        act_up_coloc.data = up_va;
+        if (octx->op_params[6] == 1) {
+            const uint64_t vtcm_base = (uintptr_t) octx->ctx->vtcm_base;
+            const uint64_t vtcm_lo   = vtcm_base + octx->ctx->vtcm_size;
+            const uint64_t vtcm_hi   = vtcm_base + octx->ctx->vtcm_total_size;
+            if (!vtcm_base || (up_va & 127u) != 0u || up_va < vtcm_lo ||
+                up_va >= vtcm_hi || act->size > vtcm_hi - up_va) {
+                return HTP_STATUS_INVAL_PARAMS;
+            }
+            act_up_coloc.flags |= HTP_TENSOR_VTCM_PINNED;
+        } else {
+            act_up_coloc.flags &= ~HTP_TENSOR_VTCM_PINNED;
+        }
+        act_up = &act_up_coloc;
         mmctx->act_up = act_up;
     } else if (octx->op_params[15] != HTP_MM_VARIANT_NONE) {
         return HTP_STATUS_NO_SUPPORT;
