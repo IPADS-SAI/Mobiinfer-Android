@@ -2371,12 +2371,13 @@ static int op_get_rows_head_split_f16(struct htp_ops_context * octx, const struc
     const uint32_t B       = has_tail ? src2->ne[1] : 0u;
     const uint32_t m_chunk = kparams->pool_ratio;
 
+    const uint32_t elem_size = (src1->type == HTP_TYPE_I64) ? sizeof(int64_t) : sizeof(int32_t);
     if (D == 0u || (D & 31u) != 0u || H == 0u || H > HTP_GET_ROWS_HEAD_SPLIT_MAX_HEADS ||
         dst->ne[3] != 1u || N == 0u || src1->ne[0] != N || src1->ne[1] != 1u ||
-        src1->ne[2] != 1u || src1->ne[3] != 1u ||
+        src1->ne[2] != 1u || src1->ne[3] != 1u || src1->nb[0] != elem_size ||
         src0->ne[0] != D * H || src0->ne[1] == 0u || src0->ne[2] != 1u || src0->ne[3] != 1u ||
         m_chunk == 0u || m_chunk > HTP_GET_ROWS_HEAD_SPLIT_MAX_CHUNK ||
-        N + B != N_tot) {
+        (uint64_t) N + (uint64_t) B != (uint64_t) N_tot) {
         return HTP_STATUS_INVAL_PARAMS;
     }
 
@@ -2433,7 +2434,6 @@ static int op_get_rows_head_split_f16(struct htp_ops_context * octx, const struc
                           (hctx.vtcm_layout.src0_row_padded <= DMA_MAX_2D_STRIDE) &&
                           (src0_row_size <= DMA_MAX_2D_ROW_SIZE);
 
-    const uint32_t elem_size  = (src1->type == HTP_TYPE_I64) ? sizeof(int64_t) : sizeof(int32_t);
     const size_t   src1_bytes = (size_t) N * elem_size;
     uint8_t * vtcm_src1 = VTCM_LAYOUT_PTR(uint8_t, hctx.vtcm_base, hctx.vtcm_layout.off_src1);
     get_rows_dma_src1(octx, vtcm_src1, elem_size);

@@ -19,6 +19,7 @@
 #include "common.h"
 #include "fit.h"
 #include "llama.h"
+#include "gguf.h"
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -1607,6 +1608,49 @@ private:
 
         params_base = params;
 
+        // Auto-detect CLSM-DFlash / DSpine2 draft GGUFs before creating ctx_tgt so
+        // llama-server --model <target> --model-draft <clsm.gguf> works out of the box
+        // with draft-dspine, native block_size-1 proposals (n_max=7, B=8), and properly
+        // sized target recurrent rollback snapshots (n_rs_seq == n_max) even when
+        // --spec-type draft-dspine / --spec-draft-n-max are omitted.
+        if (params_base.speculative.has_dft()) {
+            const std::string & dft_path = params_base.speculative.draft.mparams.path;
+            gguf_init_params gparams = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
+            gguf_context * dft_gguf = gguf_init_from_file(dft_path.c_str(), gparams);
+            if (dft_gguf != nullptr) {
+                const int64_t arch_kid = gguf_find_key(dft_gguf, "general.architecture");
+                if (arch_kid >= 0 && gguf_get_kv_type(dft_gguf, arch_kid) == GGUF_TYPE_STRING) {
+                    const char * dft_arch = gguf_get_val_str(dft_gguf, arch_kid);
+                    if (dft_arch != nullptr && std::strcmp(dft_arch, "dspine") == 0) {
+                        const bool has_explicit_spec = std::any_of(
+                            params_base.speculative.types.begin(),
+                            params_base.speculative.types.end(),
+                            [](common_speculative_type t) { return t != COMMON_SPECULATIVE_TYPE_NONE; });
+                        if (!has_explicit_spec) {
+                            params_base.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE };
+                        }
+                        if (!params_base.speculative.draft.n_max_explicit) {
+                            uint32_t block_size = 8;
+                            const int64_t bs_kid = gguf_find_key(dft_gguf, "dspine.block_size");
+                            if (bs_kid >= 0 && gguf_get_kv_type(dft_gguf, bs_kid) == GGUF_TYPE_UINT32) {
+                                const uint32_t bs = gguf_get_val_u32(dft_gguf, bs_kid);
+                                if (bs >= 2) {
+                                    block_size = bs;
+                                }
+                            }
+                            params_base.speculative.draft.n_max = (int32_t) (block_size - 1);
+                        }
+                        SRV_INF("auto-configured CLSM-DFlash/DSpine2 draft '%s' (spec_type=%s, n_max=%d, n_rs_seq=%u)\n",
+                                dft_path.c_str(),
+                                common_speculative_type_name_str(params_base.speculative.types).c_str(),
+                                params_base.speculative.draft.n_max,
+                                params_base.speculative.need_n_rs_seq());
+                    }
+                }
+                gguf_free(dft_gguf);
+            }
+        }
+
         std::string & mmproj_path = params_base.mmproj.path;
         bool has_mmproj = !mmproj_path.empty();
         mtmd_context_params mparams = mtmd_context_params_default();
@@ -1947,6 +1991,7 @@ private:
             dft_type_k   = cparams.type_k;
             dft_type_v   = cparams.type_v;
             dft_is_feature_draft =
+                dft_is_dspine ||
                 std::find(params_base.speculative.types.begin(),
                           params_base.speculative.types.end(),
                           COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != params_base.speculative.types.end() ||
@@ -4122,7 +4167,7 @@ private:
                 const auto memory = llama_get_memory(ctx_tgt);
                 const auto pos_min = llama_memory_seq_pos_min(memory, slot.id);
                 const auto pos_max = llama_memory_seq_pos_max(memory, slot.id);
-                const bool draft_aligned = !ctx_dft ||
+                const bool draft_aligned = !ctx_dft || dft_is_dspine ||
                     llama_memory_seq_pos_max(llama_get_memory(ctx_dft.get()), slot.id) == pos_max;
                 // A checkpoint must describe precisely the accepted prefix, not
                 // speculative future tokens still present in a context.

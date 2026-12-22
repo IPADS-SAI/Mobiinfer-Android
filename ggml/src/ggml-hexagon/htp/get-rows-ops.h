@@ -338,7 +338,8 @@ static inline void htp_get_rows_head_split_vtcm_layout_build(
     L->m_chunk            = m_chunk;
     L->src1_bytes         = src1_bytes;
     L->src0_row_padded    = (src0_row_bytes + 127u) & ~127u;
-    L->src0_slot_bytes    = ((size_t) m_chunk * L->src0_row_padded + 255u) & ~255u;
+    L->src0_slot_bytes    = (((size_t) m_chunk * L->src0_row_padded + 255u) & ~255u)
+                          + (src0_type == HTP_TYPE_Q8_0 ? 128u : 0u);
     L->src0_bytes_per_hvx = 2u * L->src0_slot_bytes;
     L->out_head_stride    = ((size_t) m_chunk * head_bytes + 127u) & ~127u;
     L->out_slot_bytes     = ((size_t) H * L->out_head_stride + 255u) & ~255u;

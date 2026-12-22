@@ -1118,6 +1118,14 @@ static bool fuse_unary_mul_glu(const ggml_hexagon_session * sess, htp_opnode & p
     const ggml_tensor * up = nullptr;
     if (!htp_match_consumer(prev, cur, /*commutative=*/ true, &up)) return false;
 
+    const ggml_tensor * matched       = (cur.src1() == up) ? cur.src0() : cur.src1();
+    const ggml_tensor * prev_out_orig = (prev.node && prev.fused.empty()) ? prev.node : prev.dst();
+    if (!matched || !prev_out_orig ||
+        !ggml_are_same_shape(prev_out_orig, matched) ||
+        !ggml_are_same_stride(prev_out_orig, matched)) {
+        return false;
+    }
+
     // Use uncollapsed graph tensor for gate: htp_opnode_collapse() may have split
     // prev.inputs[0]/prev.outputs[0] when nrows < n_hvx (e.g. B=7 on 8-HVX v85),
     // which otherwise causes shape/stride mismatch against uncollapsed MUL inputs.
@@ -1129,6 +1137,7 @@ static bool fuse_unary_mul_glu(const ggml_hexagon_session * sess, htp_opnode & p
     if (htp_inplace_overlap_unsafe(dst, gate) || htp_inplace_overlap_unsafe(dst, up)) return false;
 
     htp_opnode cand = prev;
+    cand.dummy.clear();
     cand.opcode  = glu_op;
     cand.inputs  = { gate, up };
     cand.outputs = { dst };

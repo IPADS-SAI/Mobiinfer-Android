@@ -1980,7 +1980,7 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         buft_list_out = &pimpl->cpu_buft_list;
     } else if (tn.tensor == LLM_TENSOR_DSPINE_SHORTLIST_IDS && hparams.dspine_tail_steps == 0) {
         buft_list_out = &pimpl->cpu_buft_list;
-    } else if (tn.tensor == LLM_TENSOR_DFLASH_SELECTOR_PREV || tn.tensor == LLM_TENSOR_DFLASH_SELECTOR_NEXT) {
+    } else if (tn.tensor == LLM_TENSOR_DFLASH_SELECTOR_PREV || tn.tensor == LLM_TENSOR_DFLASH_SELECTOR_NEXT || tn.tensor == LLM_TENSOR_DFLASH_SELECTOR_DECAY) {
         if (arch == LLM_ARCH_DSPINE || llama_model_config::dflash_sel_cpu_from_env()) {
             buft_list_out = &pimpl->cpu_buft_list;
         }

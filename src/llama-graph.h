@@ -725,6 +725,7 @@ struct llm_graph_params {
     bool    dspine_has_tok_embd_dev = false;
     bool    dspine_use_host_embd    = false;
     bool    dspine_use_selector     = false;
+    int32_t dspine_sel_topk         = 0;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
@@ -862,6 +863,7 @@ struct llm_graph_params {
             dspine_has_tok_embd_dev == other.dspine_has_tok_embd_dev &&
             dspine_use_host_embd == other.dspine_use_host_embd &&
             dspine_use_selector == other.dspine_use_selector &&
+            dspine_sel_topk == other.dspine_sel_topk &&
             cross == other.cross;
     }
 };

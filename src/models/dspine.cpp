@@ -285,13 +285,171 @@ float dspine_sel_dot_q8_0_f32(const float * a, const uint8_t * raw_q8_0, int32_t
     }
     return vaddvq_f32(vaddq_f32(acc0, acc1));
 }
+void dspine_sel_prefix_init_q4_0_f32(float * state, float * cond, const uint8_t * raw_q4_0, const float * gate, int32_t n) {
+    const int32_t nb = n >> 5;
+    const uint8x16_t mask_lo = vdupq_n_u8(0x0Fu);
+    const int8x16_t  sub8    = vdupq_n_s8(8);
+    for (int32_t b = 0; b < nb; ++b) {
+        const uint8_t * blk = raw_q4_0 + (size_t) b * 18u;
+        ggml_fp16_t d_bits;
+        std::memcpy(&d_bits, blk, sizeof(d_bits));
+        const float32x4_t vd = vdupq_n_f32(ggml_fp16_to_fp32(d_bits));
+
+        const uint8x16_t qs  = vld1q_u8(blk + 2u);
+        const int8x16_t  q01 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(qs, mask_lo)), sub8);
+        const int8x16_t  q23 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(qs, 4)), sub8);
+        const int16x8_t  s0  = vmovl_s8(vget_low_s8(q01));
+        const int16x8_t  s1  = vmovl_s8(vget_high_s8(q01));
+        const int16x8_t  s2  = vmovl_s8(vget_low_s8(q23));
+        const int16x8_t  s3  = vmovl_s8(vget_high_s8(q23));
+
+        const int32_t off = b << 5;
+        const float32x4_t p0 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s0))),  vd);
+        const float32x4_t p1 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s0))), vd);
+        const float32x4_t p2 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s1))),  vd);
+        const float32x4_t p3 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s1))), vd);
+        const float32x4_t p4 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s2))),  vd);
+        const float32x4_t p5 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s2))), vd);
+        const float32x4_t p6 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s3))),  vd);
+        const float32x4_t p7 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s3))), vd);
+
+        vst1q_f32(state + off +  0, p0); vst1q_f32(cond + off +  0, vmulq_f32(p0, vld1q_f32(gate + off +  0)));
+        vst1q_f32(state + off +  4, p1); vst1q_f32(cond + off +  4, vmulq_f32(p1, vld1q_f32(gate + off +  4)));
+        vst1q_f32(state + off +  8, p2); vst1q_f32(cond + off +  8, vmulq_f32(p2, vld1q_f32(gate + off +  8)));
+        vst1q_f32(state + off + 12, p3); vst1q_f32(cond + off + 12, vmulq_f32(p3, vld1q_f32(gate + off + 12)));
+        vst1q_f32(state + off + 16, p4); vst1q_f32(cond + off + 16, vmulq_f32(p4, vld1q_f32(gate + off + 16)));
+        vst1q_f32(state + off + 20, p5); vst1q_f32(cond + off + 20, vmulq_f32(p5, vld1q_f32(gate + off + 20)));
+        vst1q_f32(state + off + 24, p6); vst1q_f32(cond + off + 24, vmulq_f32(p6, vld1q_f32(gate + off + 24)));
+        vst1q_f32(state + off + 28, p7); vst1q_f32(cond + off + 28, vmulq_f32(p7, vld1q_f32(gate + off + 28)));
+    }
+}
+
+void dspine_sel_prefix_step_q4_0_f32(
+        float * state, float * cond, const uint8_t * raw_q4_0,
+        const float * decay, const float * one_m_d, const float * gate, int32_t n) {
+    const int32_t nb = n >> 5;
+    const uint8x16_t mask_lo = vdupq_n_u8(0x0Fu);
+    const int8x16_t  sub8    = vdupq_n_s8(8);
+    for (int32_t b = 0; b < nb; ++b) {
+        const uint8_t * blk = raw_q4_0 + (size_t) b * 18u;
+        ggml_fp16_t d_bits;
+        std::memcpy(&d_bits, blk, sizeof(d_bits));
+        const float32x4_t vd = vdupq_n_f32(ggml_fp16_to_fp32(d_bits));
+
+        const uint8x16_t qs  = vld1q_u8(blk + 2u);
+        const int8x16_t  q01 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(qs, mask_lo)), sub8);
+        const int8x16_t  q23 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(qs, 4)), sub8);
+        const int16x8_t  s0  = vmovl_s8(vget_low_s8(q01));
+        const int16x8_t  s1  = vmovl_s8(vget_high_s8(q01));
+        const int16x8_t  s2  = vmovl_s8(vget_low_s8(q23));
+        const int16x8_t  s3  = vmovl_s8(vget_high_s8(q23));
+
+        const int32_t off = b << 5;
+        auto upd = [&](int32_t delta, float32x4_t vp) {
+            const int32_t i = off + delta;
+            const float32x4_t vs = vaddq_f32(
+                    vmulq_f32(vld1q_f32(decay + i), vld1q_f32(state + i)),
+                    vmulq_f32(vld1q_f32(one_m_d + i), vp));
+            vst1q_f32(state + i, vs);
+            vst1q_f32(cond  + i, vmulq_f32(vs, vld1q_f32(gate + i)));
+        };
+        upd( 0, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s0))),  vd));
+        upd( 4, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s0))), vd));
+        upd( 8, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s1))),  vd));
+        upd(12, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s1))), vd));
+        upd(16, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s2))),  vd));
+        upd(20, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s2))), vd));
+        upd(24, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s3))),  vd));
+        upd(28, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s3))), vd));
+    }
+}
+
+void dspine_sel_prefix_init_q8_0_f32(float * state, float * cond, const uint8_t * raw_q8_0, const float * gate, int32_t n) {
+    const int32_t nb = n >> 5;
+    for (int32_t b = 0; b < nb; ++b) {
+        const uint8_t * blk = raw_q8_0 + (size_t) b * 34u;
+        ggml_fp16_t d_bits;
+        std::memcpy(&d_bits, blk, sizeof(d_bits));
+        const float32x4_t vd = vdupq_n_f32(ggml_fp16_to_fp32(d_bits));
+
+        const int8x16_t q01 = vld1q_s8(reinterpret_cast<const int8_t *>(blk + 2u));
+        const int8x16_t q23 = vld1q_s8(reinterpret_cast<const int8_t *>(blk + 18u));
+        const int16x8_t s0  = vmovl_s8(vget_low_s8(q01));
+        const int16x8_t s1  = vmovl_s8(vget_high_s8(q01));
+        const int16x8_t s2  = vmovl_s8(vget_low_s8(q23));
+        const int16x8_t s3  = vmovl_s8(vget_high_s8(q23));
+
+        const int32_t off = b << 5;
+        const float32x4_t p0 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s0))),  vd);
+        const float32x4_t p1 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s0))), vd);
+        const float32x4_t p2 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s1))),  vd);
+        const float32x4_t p3 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s1))), vd);
+        const float32x4_t p4 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s2))),  vd);
+        const float32x4_t p5 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s2))), vd);
+        const float32x4_t p6 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s3))),  vd);
+        const float32x4_t p7 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s3))), vd);
+
+        vst1q_f32(state + off +  0, p0); vst1q_f32(cond + off +  0, vmulq_f32(p0, vld1q_f32(gate + off +  0)));
+        vst1q_f32(state + off +  4, p1); vst1q_f32(cond + off +  4, vmulq_f32(p1, vld1q_f32(gate + off +  4)));
+        vst1q_f32(state + off +  8, p2); vst1q_f32(cond + off +  8, vmulq_f32(p2, vld1q_f32(gate + off +  8)));
+        vst1q_f32(state + off + 12, p3); vst1q_f32(cond + off + 12, vmulq_f32(p3, vld1q_f32(gate + off + 12)));
+        vst1q_f32(state + off + 16, p4); vst1q_f32(cond + off + 16, vmulq_f32(p4, vld1q_f32(gate + off + 16)));
+        vst1q_f32(state + off + 20, p5); vst1q_f32(cond + off + 20, vmulq_f32(p5, vld1q_f32(gate + off + 20)));
+        vst1q_f32(state + off + 24, p6); vst1q_f32(cond + off + 24, vmulq_f32(p6, vld1q_f32(gate + off + 24)));
+        vst1q_f32(state + off + 28, p7); vst1q_f32(cond + off + 28, vmulq_f32(p7, vld1q_f32(gate + off + 28)));
+    }
+}
+
+void dspine_sel_prefix_step_q8_0_f32(
+        float * state, float * cond, const uint8_t * raw_q8_0,
+        const float * decay, const float * one_m_d, const float * gate, int32_t n) {
+    const int32_t nb = n >> 5;
+    for (int32_t b = 0; b < nb; ++b) {
+        const uint8_t * blk = raw_q8_0 + (size_t) b * 34u;
+        ggml_fp16_t d_bits;
+        std::memcpy(&d_bits, blk, sizeof(d_bits));
+        const float32x4_t vd = vdupq_n_f32(ggml_fp16_to_fp32(d_bits));
+
+        const int8x16_t q01 = vld1q_s8(reinterpret_cast<const int8_t *>(blk + 2u));
+        const int8x16_t q23 = vld1q_s8(reinterpret_cast<const int8_t *>(blk + 18u));
+        const int16x8_t s0  = vmovl_s8(vget_low_s8(q01));
+        const int16x8_t s1  = vmovl_s8(vget_high_s8(q01));
+        const int16x8_t s2  = vmovl_s8(vget_low_s8(q23));
+        const int16x8_t s3  = vmovl_s8(vget_high_s8(q23));
+
+        const int32_t off = b << 5;
+        auto upd = [&](int32_t delta, float32x4_t vp) {
+            const int32_t i = off + delta;
+            const float32x4_t vs = vaddq_f32(
+                    vmulq_f32(vld1q_f32(decay + i), vld1q_f32(state + i)),
+                    vmulq_f32(vld1q_f32(one_m_d + i), vp));
+            vst1q_f32(state + i, vs);
+            vst1q_f32(cond  + i, vmulq_f32(vs, vld1q_f32(gate + i)));
+        };
+        upd( 0, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s0))),  vd));
+        upd( 4, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s0))), vd));
+        upd( 8, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s1))),  vd));
+        upd(12, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s1))), vd));
+        upd(16, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s2))),  vd));
+        upd(20, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s2))), vd));
+        upd(24, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s3))),  vd));
+        upd(28, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s3))), vd));
+    }
+}
 #endif
 
-// Exact CLSM-DFlash rank-256 Markov Selector greedy walk across all B proposal slots (0..B-1).
-// Matches PyTorch selector_greedy_walk_sl() bit-for-bit:
+// Exact CLSM-DFlash rank-R Markov / Running Prefix-State Recurrent Selector greedy walk
+// across all B proposal slots (0..B-1). Matches PyTorch selector_greedy_walk_248k() bit-for-bit:
 //   prev_tok = anc_tok
+//   decay = sigmoid(selector_decay_logit)  (optional; nullptr -> pure 1st-order Markov)
 //   for pos in 0..B-1:
-//     sc[k] = unary[pos, k] + dot(selector_successor[cand[pos, k]], selector_predecessor[prev_tok] * gate[pos])
+//     p_emb = selector_predecessor[prev_tok]
+//     if decay != nullptr:
+//       s_pos = (pos == 0) ? p_emb : (decay * s_{pos-1} + (1 - decay) * p_emb)
+//       cond  = s_pos * gate[pos]
+//     else:
+//       cond  = p_emb * gate[pos]
+//     sc[k] = unary[pos, k] + dot(selector_successor[cand[pos, k]], cond)
 //     prev_tok = cand[pos, argmax_k(sc[k])]
 //     out[pos] = prev_tok
 bool dspine_run_selector_walk(
@@ -304,8 +462,9 @@ bool dspine_run_selector_walk(
         int64_t                   n_shortlist,
         int32_t                   anc_tok,
         int32_t                 * out_tokens) {
-    const ggml_tensor * prev_t = model.dflash_selector_prev;
-    const ggml_tensor * next_t = model.dflash_selector_next;
+    const ggml_tensor * prev_t  = model.dflash_selector_prev;
+    const ggml_tensor * next_t  = model.dflash_selector_next;
+    const ggml_tensor * decay_t = model.dflash_selector_decay;
     if (n_prop <= 0 || top_k <= 0 || rank <= 0) {
         return false;
     }
@@ -326,6 +485,28 @@ bool dspine_run_selector_walk(
     st.sel_cond_buf.resize(rank);
     st.sel_scores_buf.resize(top_k);
     st.sel_cands_buf.resize(top_k);
+
+    const float * decay_ptr   = nullptr;
+    const float * one_m_d_ptr = nullptr;
+    if (decay_t != nullptr) {
+        if (!dspine_host_table_readable(decay_t) || decay_t->ne[0] != rank) {
+            return false;
+        }
+        if (st.sel_decay_cached_tensor != decay_t || (int32_t) st.sel_decay_buf.size() != rank) {
+            const float * logit_f32 = dspine_dequant_row(decay_t, 0, st.sel_prev_buf);
+            st.sel_decay_buf.resize(rank);
+            st.sel_one_m_decay_buf.resize(rank);
+            for (int32_t d = 0; d < rank; ++d) {
+                const float dec = 1.0f / (1.0f + std::exp(-logit_f32[d]));
+                st.sel_decay_buf[d]       = dec;
+                st.sel_one_m_decay_buf[d] = 1.0f - dec;
+            }
+            st.sel_decay_cached_tensor = decay_t;
+        }
+        st.sel_prefix_state_buf.resize(rank);
+        decay_ptr   = st.sel_decay_buf.data();
+        one_m_d_ptr = st.sel_one_m_decay_buf.data();
+    }
 
     const uint8_t * next_base = (const uint8_t *) next_t->data;
     const size_t    next_nb1  = next_t->nb[1];
@@ -364,27 +545,87 @@ bool dspine_run_selector_walk(
             dspine_sel_prefetch_row(next_base + (size_t) st.sel_cands_buf[k] * next_nb1, next_nb1);
         }
 
+        if (decay_ptr != nullptr) {
+            float * pstate = st.sel_prefix_state_buf.data();
 #if defined(__aarch64__)
-        if (prev_fast_q4_0) {
-            dspine_sel_mul_q4_0_f32(st.sel_cond_buf.data(), prev_base + (size_t) pred_tok * prev_nb1, gate_row, rank);
-        } else if (prev_fast_q8_0) {
-            dspine_sel_mul_q8_0_f32(st.sel_cond_buf.data(), prev_base + (size_t) pred_tok * prev_nb1, gate_row, rank);
-        } else {
-            const float * prev_f32 = dspine_dequant_row(prev_t, pred_tok, st.sel_prev_buf);
-            int32_t d = 0;
-            for (; d + 4 <= rank; d += 4) {
-                vst1q_f32(st.sel_cond_buf.data() + d, vmulq_f32(vld1q_f32(prev_f32 + d), vld1q_f32(gate_row + d)));
+            if (prev_fast_q4_0) {
+                if (pos == 0) {
+                    dspine_sel_prefix_init_q4_0_f32(pstate, st.sel_cond_buf.data(), prev_base + (size_t) pred_tok * prev_nb1, gate_row, rank);
+                } else {
+                    dspine_sel_prefix_step_q4_0_f32(pstate, st.sel_cond_buf.data(), prev_base + (size_t) pred_tok * prev_nb1, decay_ptr, one_m_d_ptr, gate_row, rank);
+                }
+            } else if (prev_fast_q8_0) {
+                if (pos == 0) {
+                    dspine_sel_prefix_init_q8_0_f32(pstate, st.sel_cond_buf.data(), prev_base + (size_t) pred_tok * prev_nb1, gate_row, rank);
+                } else {
+                    dspine_sel_prefix_step_q8_0_f32(pstate, st.sel_cond_buf.data(), prev_base + (size_t) pred_tok * prev_nb1, decay_ptr, one_m_d_ptr, gate_row, rank);
+                }
+            } else {
+                const float * prev_f32 = dspine_dequant_row(prev_t, pred_tok, st.sel_prev_buf);
+                int32_t d = 0;
+                if (pos == 0) {
+                    for (; d + 4 <= rank; d += 4) {
+                        const float32x4_t vp = vld1q_f32(prev_f32 + d);
+                        vst1q_f32(pstate + d, vp);
+                        vst1q_f32(st.sel_cond_buf.data() + d, vmulq_f32(vp, vld1q_f32(gate_row + d)));
+                    }
+                    for (; d < rank; ++d) {
+                        pstate[d] = prev_f32[d];
+                        st.sel_cond_buf[d] = prev_f32[d] * gate_row[d];
+                    }
+                } else {
+                    for (; d + 4 <= rank; d += 4) {
+                        const float32x4_t vs = vaddq_f32(
+                                vmulq_f32(vld1q_f32(decay_ptr + d), vld1q_f32(pstate + d)),
+                                vmulq_f32(vld1q_f32(one_m_d_ptr + d), vld1q_f32(prev_f32 + d)));
+                        vst1q_f32(pstate + d, vs);
+                        vst1q_f32(st.sel_cond_buf.data() + d, vmulq_f32(vs, vld1q_f32(gate_row + d)));
+                    }
+                    for (; d < rank; ++d) {
+                        const float s = (decay_ptr[d] * pstate[d]) + (one_m_d_ptr[d] * prev_f32[d]);
+                        pstate[d] = s;
+                        st.sel_cond_buf[d] = s * gate_row[d];
+                    }
+                }
             }
-            for (; d < rank; ++d) {
+#else
+            const float * prev_f32 = dspine_dequant_row(prev_t, pred_tok, st.sel_prev_buf);
+            if (pos == 0) {
+                for (int32_t d = 0; d < rank; ++d) {
+                    pstate[d] = prev_f32[d];
+                    st.sel_cond_buf[d] = prev_f32[d] * gate_row[d];
+                }
+            } else {
+                for (int32_t d = 0; d < rank; ++d) {
+                    const float s = (decay_ptr[d] * pstate[d]) + (one_m_d_ptr[d] * prev_f32[d]);
+                    pstate[d] = s;
+                    st.sel_cond_buf[d] = s * gate_row[d];
+                }
+            }
+#endif
+        } else {
+#if defined(__aarch64__)
+            if (prev_fast_q4_0) {
+                dspine_sel_mul_q4_0_f32(st.sel_cond_buf.data(), prev_base + (size_t) pred_tok * prev_nb1, gate_row, rank);
+            } else if (prev_fast_q8_0) {
+                dspine_sel_mul_q8_0_f32(st.sel_cond_buf.data(), prev_base + (size_t) pred_tok * prev_nb1, gate_row, rank);
+            } else {
+                const float * prev_f32 = dspine_dequant_row(prev_t, pred_tok, st.sel_prev_buf);
+                int32_t d = 0;
+                for (; d + 4 <= rank; d += 4) {
+                    vst1q_f32(st.sel_cond_buf.data() + d, vmulq_f32(vld1q_f32(prev_f32 + d), vld1q_f32(gate_row + d)));
+                }
+                for (; d < rank; ++d) {
+                    st.sel_cond_buf[d] = prev_f32[d] * gate_row[d];
+                }
+            }
+#else
+            const float * prev_f32 = dspine_dequant_row(prev_t, pred_tok, st.sel_prev_buf);
+            for (int32_t d = 0; d < rank; ++d) {
                 st.sel_cond_buf[d] = prev_f32[d] * gate_row[d];
             }
-        }
-#else
-        const float * prev_f32 = dspine_dequant_row(prev_t, pred_tok, st.sel_prev_buf);
-        for (int32_t d = 0; d < rank; ++d) {
-            st.sel_cond_buf[d] = prev_f32[d] * gate_row[d];
-        }
 #endif
+        }
 
         int32_t best_k = 0;
         for (int32_t k = 0; k < top_k; ++k) {
@@ -438,6 +679,7 @@ void ensure_dspine_env_loaded(llama_dspine_step_state & st) {
     st.env_cfg.topk_cand_ovr   = parse_opt_int("LLAMA_DSPINE_TOPK_CAND",    0);
     st.env_cfg.no_bridge_ovr   = parse_opt_int("LLAMA_DSPINE_NO_BRIDGE",    0) != 0;
     st.env_cfg.no_selector_ovr = parse_opt_int("LLAMA_DSPINE_NO_SELECTOR",  0) != 0;
+    st.env_cfg.sel_topk_ovr    = parse_opt_int("LLAMA_DSPINE_SEL_TOPK",     0);
     st.env_cfg.qsa_fa_ovr      = parse_opt_int("LLAMA_DSPINE_QSA_FA",      -1);
     st.env_cfg.qsa_bucket      = parse_opt_int("LLAMA_DSPINE_QSA_BUCKET",   1) != 0;
     st.env_cfg.profile_sel     = parse_opt_int("LLAMA_DSPINE_PROFILE_SEL",  0) != 0;
@@ -701,7 +943,9 @@ void llama_model_dspine::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_DFLASH_CONV_KERNEL_SIZE, hparams.dflash_conv_kernel_size, false);
     ml.get_key(LLM_KV_DFLASH_CONV_GROUP_SIZE,  hparams.dflash_conv_group_size,  false);
     ml.get_key(LLM_KV_DFLASH_SELECTOR_RANK,    hparams.dflash_selector_rank,    false);
-    ml.get_key(LLM_KV_DFLASH_SELECTOR_TOP_K,   hparams.dflash_selector_top_k,   false);
+    if (!ml.get_key(LLM_KV_DSPINE_SELECTOR_TOP_K, hparams.dflash_selector_top_k, false)) {
+        ml.get_key(LLM_KV_DFLASH_SELECTOR_TOP_K,  hparams.dflash_selector_top_k, false);
+    }
 
     if (hparams.dflash_block_size == 0) {
         hparams.dflash_block_size = 8;
@@ -820,8 +1064,12 @@ void llama_model_dspine::load_arch_tensors(llama_model_loader & ml) {
         dflash_selector_prev   = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_PREV,   "weight"), { sel_rank, n_vocab }, 0);
         dflash_selector_next   = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_NEXT,   "weight"), { sel_rank, n_vocab }, 0);
         dflash_selector_hidden = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_HIDDEN, "weight"), { n_embd, sel_rank }, 0);
-        LLAMA_LOG_INFO("%s: CLSM-DFlash Markov Selector loaded: rank = %u, top_k = %u\n",
-                __func__, hparams.dflash_selector_rank, hparams.dflash_selector_top_k);
+        if (ml.get_tensor_meta("selector_decay_logit") != nullptr) {
+            dflash_selector_decay = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_DECAY), { sel_rank }, 0);
+        }
+        LLAMA_LOG_INFO("%s: CLSM-DFlash Markov Selector loaded: rank = %u, top_k = %u, prefix_recurrent = %s\n",
+                __func__, hparams.dflash_selector_rank, hparams.dflash_selector_top_k,
+                dflash_selector_decay != nullptr ? "on" : "off");
     }
 
     // Entry & 5-layer target context conditioning
@@ -1593,10 +1841,11 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
 
     if (tail_steps == 0) {
         if (use_selector) {
-            // CLSM-DFlash direct host Markov Selector: keep only TOP_K + GET_ROWS(unary) + selector_hidden
-            // on the draft device (zero HTP->CPU graph split, 8 KB D2H readback), and run the 7-step
-            // greedy Markov walk directly on host CPU in <0.2 ms.
-            const int64_t top_k = std::min<int64_t>((int64_t) hparams.dflash_selector_top_k, p1_logits->ne[0]);
+            // CLSM-DFlash direct host Markov / Prefix-Recurrent Selector: keep only TOP_K + GET_ROWS(unary)
+            // + selector_hidden on the draft device (zero HTP->CPU graph split), and run the 7-step
+            // greedy walk directly on host CPU in <0.2 ms.
+            const int64_t raw_top_k = params.dspine_sel_topk > 0 ? (int64_t) params.dspine_sel_topk : (int64_t) hparams.dflash_selector_top_k;
+            const int64_t top_k = std::clamp<int64_t>(raw_top_k > 0 ? raw_top_k : 16, 1, p1_logits->ne[0]);
             ggml_tensor * sel_cand    = ggml_top_k(ctx0, p1_logits, (int) top_k); // I32 [top_k, B]
             ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, p1_logits, 1, p1_logits->ne[0], B);
             ggml_tensor * sel_unary   = ggml_get_rows(ctx0, logits_rows, sel_cand); // F32 [1, top_k, B]
@@ -2136,6 +2385,8 @@ int32_t llama_context::dspine_draft_step(
     const int32_t ts      = st.env_cfg.tail_steps_ovr >= 0 ? st.env_cfg.tail_steps_ovr : ts_base;
     st.tail_steps   = model_has_tail ? std::clamp<int32_t>(ts, 0, n_prop) : 0;
     st.use_selector = (st.tail_steps == 0) && model_has_sel && !inp->no_selector && !st.env_cfg.no_selector_ovr;
+    const int32_t meta_sel_topk = model.hparams.dflash_selector_top_k > 0 ? (int32_t) model.hparams.dflash_selector_top_k : 16;
+    st.sel_topk     = st.env_cfg.sel_topk_ovr > 0 ? st.env_cfg.sel_topk_ovr : meta_sel_topk;
 
     const int32_t k_meta    = (int32_t) model.hparams.dspine_pass1_topk_cand;
     const int32_t k_default = inp->pass1_topk > 0 ? inp->pass1_topk
@@ -2373,12 +2624,13 @@ int32_t llama_context::dspine_draft_step(
             st.step_us    += step_dt;
             if (st.step_calls <= 5 || (st.step_calls % 20) == 0) {
                 const int n_splits = sched ? ggml_backend_sched_get_n_splits(sched.get()) : -1;
-                LLAMA_LOG_INFO("%s: [sel-walk] call=%" PRId64 " t_dft=%.2f ms (avg=%.2f ms) sel=%.3f ms (avg=%.3f ms) splits=%d reused=%d/%" PRId64 " qsa_kv=%d/%d (top_k=%d, rank=%d, prev=%s, next=%s)\n",
+                LLAMA_LOG_INFO("%s: [sel-walk] call=%" PRId64 " t_dft=%.2f ms (avg=%.2f ms) sel=%.3f ms (avg=%.3f ms) splits=%d reused=%d/%" PRId64 " qsa_kv=%d/%d (top_k=%d, rank=%d, rec=%d, prev=%s, next=%s)\n",
                         __func__, st.step_calls,
                         (double) step_dt / 1000.0, (double) st.step_us / (1000.0 * (double) st.step_calls),
                         (double) sel_dt / 1000.0, (double) st.sel_walk_us / (1000.0 * (double) st.sel_walk_calls),
                         n_splits, n_reused, st.step_calls, st.qsa_n_kv, st.qsa_n_kv_cap,
-                        top_k, rank, ggml_type_name(model.dflash_selector_prev->type),
+                        top_k, rank, model.dflash_selector_decay != nullptr ? 1 : 0,
+                        ggml_type_name(model.dflash_selector_prev->type),
                         ggml_type_name(model.dflash_selector_next->type));
             }
         }
