@@ -812,11 +812,23 @@ class LlamaEngine private constructor(
                         sink.message(context.getString(R.string.download_file_ready, name))
                         continue
                     }
-                    val extraSources = ModelDownloadMirrors.buildModelFileSources(
-                        model = model,
-                        relativePath = name,
-                        preferGlobal = preferGlobalMirrors,
-                    ).map { FileSource(it.label, URL(it.url)) }
+                    val srcOverride = model.extraFileSources[name]
+                    val extraSources = if (srcOverride != null) {
+                        ModelDownloadMirrors.buildFileSources(
+                            msRepo = srcOverride.msRepo,
+                            msBranch = srcOverride.msBranch,
+                            hfRepo = srcOverride.hfRepo,
+                            hfBranch = srcOverride.hfBranch,
+                            relativePath = srcOverride.remotePath,
+                            preferGlobal = preferGlobalMirrors,
+                        )
+                    } else {
+                        ModelDownloadMirrors.buildModelFileSources(
+                            model = model,
+                            relativePath = name,
+                            preferGlobal = preferGlobalMirrors,
+                        )
+                    }.map { FileSource(it.label, URL(it.url)) }
                     if (extraSources.isEmpty()) {
                         throw RuntimeException("Model ${model.id} has extraFile $name but no valid remote repo")
                     }

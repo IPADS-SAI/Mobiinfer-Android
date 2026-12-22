@@ -456,6 +456,8 @@
     <string name="image_error">错误: %1$s</string>
     <string name="model_desc_moss_fp16">MOSS-Image 文生图，FP16 4 步蒸馏（画质最佳，约 16GB）</string>
     <string name="model_desc_moss_q4">MOSS-Image 文生图，Q4 8 步（更小更快，约 9GB）</string>
+    <string name="model_desc_krea2_turbo_q4">Krea 2 Turbo 文生图，Q4_K_M 8 步蒸馏（Qwen3-VL-4B + Wan 2.1 VAE，约 10GB）</string>
+    <string name="model_desc_krea2_raw_q4">Krea 2 Raw 文生图，Q4_K_M 28 步（画质更高，约 10GB）</string>
 
     <!-- Text-to-image UI -->
     <string name="image_prompt_hint">描述你想要的画面，例如：一只晒太阳的橘猫，写实风格</string>

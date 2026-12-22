@@ -460,6 +460,8 @@
     <string name="image_error">Error: %1$s</string>
     <string name="model_desc_moss_fp16">MOSS-Image text-to-image, FP16 4-step distill (best quality, ~16GB)</string>
     <string name="model_desc_moss_q4">MOSS-Image text-to-image, Q4 8-step (smaller/faster, ~9GB)</string>
+    <string name="model_desc_krea2_turbo_q4">Krea 2 Turbo text-to-image, Q4_K_M 8-step distill (Qwen3-VL-4B + Wan 2.1 VAE, ~10GB)</string>
+    <string name="model_desc_krea2_raw_q4">Krea 2 Raw text-to-image, Q4_K_M 28-step (higher quality, ~10GB)</string>
 
     <!-- Text-to-image UI -->
     <string name="image_prompt_hint">Describe the picture, e.g. a ginger cat basking in the sun, photorealistic</string>
