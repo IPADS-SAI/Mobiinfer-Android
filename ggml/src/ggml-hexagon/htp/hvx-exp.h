@@ -166,6 +166,12 @@ static inline HVX_Vector hvx_exp2_f16_cubic(HVX_Vector x_v, HVX_Vector rounded) 
     return Q6_Vh_vmax_VhVh(y, zero_v);
 }
 
+// S - rowmax and previous_max - current_max are both nonpositive.
+static inline HVX_Vector hvx_vec_exp2_f16_le0(HVX_Vector x_v) {
+    x_v = Q6_Vhf_vmax_VhfVhf(Q6_Vh_vsplat_R(0xce00), x_v);  // clamp at -24
+    return hvx_exp2_f16_cubic(x_v, Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(x_v, Q6_Vh_vsplat_R(0x3800))));
+}
+
 static inline HVX_Vector hvx_vec_exp2_f16(HVX_Vector x_v) {
 #if __HVX_ARCH__ < 79
     // Older HVX loses precision when the unreduced qf16 fraction is reused
