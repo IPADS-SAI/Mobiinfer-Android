@@ -83,8 +83,8 @@
 
     <string name="welcome_desc">I can help you learn, get inspired, and work faster — and I can also understand images for you.</string>
     <string name="welcome_desc_text">I can help you learn, get inspired, and work faster — ask me anything.</string>
-    <string name="suggestion_1">Private SMS\nexpense ledger</string>
-    <string name="suggestion_1_prompt">Organize the 8 payment SMS records below offline into a Markdown expense table (header: | Date | Time | Merchant | Category | Amount |). Choose Category only from Dining/Transport/Shopping/Medical/Utilities, keep original field values verbatim, and end with one sentence stating the total count without extra commentary:\n1. 05-10 08:25 Card Starbucks JingAn 38.00\n2. 05-10 12:18 Card FreshBite Xujiahui 42.50\n3. 05-11 09:05 RideShare Express Trip 29.80\n4. 05-11 19:40 Grocery FreshMart Mall 126.40\n5. 05-12 10:15 City Hospital Outpatient Fee 50.00\n6. 05-12 14:30 State Grid May Electricity 186.20\n7. 05-13 18:10 TeaHouse Harbor Plaza 19.00\n8. 05-14 08:50 Metro Line 2 Fare 5.00</string>
+    <string name="suggestion_1">Coffee order\nItemized receipt</string>
+    <string name="suggestion_1_prompt">Convert the following purchase items into a clean Markdown table with columns Item, Category, Qty, Unit Price, Subtotal, and add a final Total row:\n1. Espresso Beans (Coffee) x3 @ $14.50\n2. Oat Milk 1L (Dairy-Alt) x6 @ $4.25\n3. Ceramic Pour-Over Dripper (Hardware) x2 @ $28.00\n4. Paper Filters 100pk (Consumable) x4 @ $6.75\n5. Digital Coffee Scale (Hardware) x1 @ $45.00\n6. Matcha Powder 100g (Tea) x2 @ $22.50\n7. Stainless Frothing Pitcher (Hardware) x2 @ $18.00\n8. Vanilla Syrup 750ml (Syrup) x3 @ $9.80</string>
     <string name="suggestion_2">What is in this picture?</string>
     <string name="image_only_prompt">Describe this image in detail and point out the key information.</string>
     <string name="suggestion_1_text">Group chat\nto action board</string>

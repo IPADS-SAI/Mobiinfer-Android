@@ -571,7 +571,7 @@ internal class ServerFirstChatBridge {
                     topK = 40,
                     topP = 0.95f,
                     repeatPenalty = 1.1f,
-                    seed = null,
+                    seed = 42L,
                 )
             }
         }
