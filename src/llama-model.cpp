@@ -1881,38 +1881,46 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     // Validate shortlist token IDs after tensor data is loaded so corrupted/malicious GGUFs
     // cannot cause out-of-bounds GET_ROWS indexing into full-vocab Markov/selector tables.
-    if (dflash_shortlist_ids != nullptr) {
+    auto validate_shortlist_ids = [&](const ggml_tensor * sl_t, const char * label) -> bool {
+        if (sl_t == nullptr) {
+            return true;
+        }
         const int64_t n_vocab = (int64_t) vocab.n_tokens();
-        if (dflash_shortlist_ids->type != GGML_TYPE_I32 ||
-                dflash_shortlist_ids->ne[0] <= 0 || dflash_shortlist_ids->ne[0] > n_vocab ||
-                dflash_shortlist_ids->ne[1] != 1 || dflash_shortlist_ids->ne[2] != 1 || dflash_shortlist_ids->ne[3] != 1) {
-            LLAMA_LOG_ERROR("%s: invalid dflash_shortlist.ids shape/type (type=%s, ne=[%lld, %lld, %lld, %lld], n_vocab=%lld)\n",
-                    __func__, ggml_type_name(dflash_shortlist_ids->type),
-                    (long long) dflash_shortlist_ids->ne[0], (long long) dflash_shortlist_ids->ne[1],
-                    (long long) dflash_shortlist_ids->ne[2], (long long) dflash_shortlist_ids->ne[3],
+        if (sl_t->type != GGML_TYPE_I32 ||
+                sl_t->ne[0] <= 0 || sl_t->ne[0] > n_vocab ||
+                sl_t->ne[1] != 1 || sl_t->ne[2] != 1 || sl_t->ne[3] != 1) {
+            LLAMA_LOG_ERROR("%s: invalid %s shape/type (type=%s, ne=[%lld, %lld, %lld, %lld], n_vocab=%lld)\n",
+                    __func__, label, ggml_type_name(sl_t->type),
+                    (long long) sl_t->ne[0], (long long) sl_t->ne[1],
+                    (long long) sl_t->ne[2], (long long) sl_t->ne[3],
                     (long long) n_vocab);
             return false;
         }
-        const int64_t n_sl = dflash_shortlist_ids->ne[0];
+        const int64_t n_sl = sl_t->ne[0];
         std::vector<int32_t> sl_host;
         const int32_t * sl_ptr = nullptr;
-        if (dflash_shortlist_ids->buffer != nullptr &&
-                ggml_backend_buffer_is_host(dflash_shortlist_ids->buffer) &&
-                dflash_shortlist_ids->data != nullptr &&
-                dflash_shortlist_ids->extra == nullptr) {
-            sl_ptr = reinterpret_cast<const int32_t *>(dflash_shortlist_ids->data);
+        if (sl_t->buffer != nullptr &&
+                ggml_backend_buffer_is_host(sl_t->buffer) &&
+                sl_t->data != nullptr &&
+                sl_t->extra == nullptr) {
+            sl_ptr = reinterpret_cast<const int32_t *>(sl_t->data);
         } else {
             sl_host.resize((size_t) n_sl);
-            ggml_backend_tensor_get(dflash_shortlist_ids, sl_host.data(), 0, (size_t) n_sl * sizeof(int32_t));
+            ggml_backend_tensor_get(sl_t, sl_host.data(), 0, (size_t) n_sl * sizeof(int32_t));
             sl_ptr = sl_host.data();
         }
         for (int64_t i = 0; i < n_sl; ++i) {
             if (sl_ptr[i] < 0 || sl_ptr[i] >= n_vocab) {
-                LLAMA_LOG_ERROR("%s: dflash_shortlist.ids[%lld]=%d out of vocab range [0, %lld)\n",
-                        __func__, (long long) i, sl_ptr[i], (long long) n_vocab);
+                LLAMA_LOG_ERROR("%s: %s[%lld]=%d out of vocab range [0, %lld)\n",
+                        __func__, label, (long long) i, sl_ptr[i], (long long) n_vocab);
                 return false;
             }
         }
+        return true;
+    };
+    if (!validate_shortlist_ids(dflash_shortlist_ids, "dflash_shortlist.ids") ||
+            !validate_shortlist_ids(dspine.shortlist_ids, "dspine_shortlist.ids")) {
+        return false;
     }
 
 #if defined(__linux__)
@@ -1970,8 +1978,10 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
     const buft_list_t * buft_list_out   = pimpl->dev_output.buft_list;
     if (tn.tensor == LLM_TENSOR_DFLASH_SHORTLIST_IDS && dspark_markov_w1 == nullptr) {
         buft_list_out = &pimpl->cpu_buft_list;
+    } else if (tn.tensor == LLM_TENSOR_DSPINE_SHORTLIST_IDS && hparams.dspine_tail_steps == 0) {
+        buft_list_out = &pimpl->cpu_buft_list;
     } else if (tn.tensor == LLM_TENSOR_DFLASH_SELECTOR_PREV || tn.tensor == LLM_TENSOR_DFLASH_SELECTOR_NEXT) {
-        if (llama_model_config::dflash_sel_cpu_from_env()) {
+        if (arch == LLM_ARCH_DSPINE || llama_model_config::dflash_sel_cpu_from_env()) {
             buft_list_out = &pimpl->cpu_buft_list;
         }
     }

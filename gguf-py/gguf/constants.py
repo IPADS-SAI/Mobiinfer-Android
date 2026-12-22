@@ -163,10 +163,12 @@ class Keys:
         SAMPLE_FROM_ANCHOR                = "{arch}.sample_from_anchor"
         HAS_CONFIDENCE_HEAD               = "{arch}.has_confidence_head"
 
-        # dspine2 draft models
+        # dspine2 / clsm-dflash draft models
         QSA_TARGET_LAYERS                 = "{arch}.qsa_target_layers"
         GDN_TARGET_LAYERS                 = "{arch}.gdn_target_layers"
         GDN_MODES                         = "{arch}.gdn_modes"
+        BRIDGE_HOPS                       = "{arch}.bridge.hops"
+        TAIL_STEPS                        = "{arch}.tail.steps"
         AUX_FUSION_RANK                   = "{arch}.aux_fusion_rank"
         CTX_SLOT_RANK                     = "{arch}.ctx_slot_rank"
         QSP_CORE_K                        = "{arch}.qsp_core_k"
@@ -2603,6 +2605,9 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.DFLASH_ATTN_CONV_PROJ,
         MODEL_TENSOR.DFLASH_FFN_CONV_BASE,
         MODEL_TENSOR.DFLASH_FFN_CONV_PROJ,
+        MODEL_TENSOR.DFLASH_SELECTOR_PREV,
+        MODEL_TENSOR.DFLASH_SELECTOR_NEXT,
+        MODEL_TENSOR.DFLASH_SELECTOR_HIDDEN,
         MODEL_TENSOR.DSPINE_AUX_FUSION_NORM,
         MODEL_TENSOR.DSPINE_AUX_FUSION_DOWN,
         MODEL_TENSOR.DSPINE_AUX_FUSION_UP,

@@ -156,9 +156,11 @@ llama_context::llama_context(
     cparams.cb_eval           = params.cb_eval;
     cparams.cb_eval_user_data = params.cb_eval_user_data;
 
-    // The v81 DSP can abort when DFlash2's selector operations are batched.
+    // The v81 DSP can abort when DFlash2's device-side selector operations are batched.
     // Synchronize the draft graph on Hexagon while retaining HTP execution.
-    if (!cparams.cb_eval && hparams.dflash_selector_rank && std::any_of(model.devices.begin(), model.devices.end(), [](const auto & dev) {
+    // Note: LLM_ARCH_DSPINE (CLSM-DFlash) runs the Markov selector walk on host CPU (zero device lattice),
+    // so it must NOT inherit DFlash2's per-node sync callback.
+    if (!cparams.cb_eval && model.arch == LLM_ARCH_DFLASH && hparams.dflash_selector_rank && std::any_of(model.devices.begin(), model.devices.end(), [](const auto & dev) {
             return strncmp(ggml_backend_dev_name(dev.dev), "HTP", 3) == 0;
         })) {
         const char * scope = runtime_cfg.q4_dflash_sync_scope.empty()
@@ -5302,6 +5304,8 @@ llm_graph_params llama_context::graph_params(
         /*.dspine_qsa_fa_mode      =*/ dspine_step_state.qsa_fa_mode,
         /*.dspine_has_core_cache   =*/ dspine_step_state.t_lm_core != nullptr && dspine_step_state.t_emb_core_t != nullptr,
         /*.dspine_has_tok_embd_dev =*/ dspine_step_state.t_tok_embd_dev != nullptr,
+        /*.dspine_use_host_embd    =*/ dspine_step_state.use_host_embd,
+        /*.dspine_use_selector     =*/ dspine_step_state.use_selector,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),

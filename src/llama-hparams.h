@@ -211,7 +211,9 @@ struct llama_hparams {
     uint32_t dflash_selector_rank    = 0;
     uint32_t dflash_selector_top_k   = 0;
 
-    // dspine2 draft model hyperparameters
+    // dspine2 / clsm-dflash draft model hyperparameters
+    uint32_t dspine_bridge_hops            = UINT32_MAX; // UINT32_MAX = auto-detect from tensors
+    uint32_t dspine_tail_steps             = UINT32_MAX; // UINT32_MAX = auto-detect from tensors
     uint32_t dspine_aux_fusion_rank        = 512;
     uint32_t dspine_ctx_slot_rank          = 512;
     uint32_t dspine_qsp_core_k             = 8192;

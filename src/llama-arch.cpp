@@ -324,6 +324,8 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_DSPINE_QSA_TARGET_LAYERS,      "%s.qsa_target_layers"      },
     { LLM_KV_DSPINE_GDN_TARGET_LAYERS,      "%s.gdn_target_layers"      },
     { LLM_KV_DSPINE_GDN_MODES,              "%s.gdn_modes"              },
+    { LLM_KV_DSPINE_BRIDGE_HOPS,            "%s.bridge.hops"            },
+    { LLM_KV_DSPINE_TAIL_STEPS,             "%s.tail.steps"             },
     { LLM_KV_DSPINE_AUX_FUSION_RANK,        "%s.aux_fusion_rank"        },
     { LLM_KV_DSPINE_CTX_SLOT_RANK,          "%s.ctx_slot_rank"          },
     { LLM_KV_DSPINE_QSP_CORE_K,             "%s.qsp_core_k"             },

@@ -303,6 +303,7 @@ LLAMA_API uint32_t        llama_model_target_layer_ids_n(const struct llama_mode
 // DSpine2 (CLSM + QSP-Bridge + CausalTailCorrector) draft execution API
 //
 LLAMA_API bool    llama_model_is_dspine          (const struct llama_model * model);
+LLAMA_API bool    llama_model_dspine_has_selector(const struct llama_model * model);
 LLAMA_API int32_t llama_model_dspine_num_proposals(const struct llama_model * model);
 LLAMA_API const int32_t * llama_model_dspine_qsa_target_layers(const struct llama_model * model, uint32_t * out_n);
 LLAMA_API const int32_t * llama_model_dspine_gdn_target_layers(const struct llama_model * model, uint32_t * out_n);
@@ -316,6 +317,7 @@ struct llama_dspine_step_input {
     bool         valid_prev     = true;
     int32_t      tail_steps     = -1;    // -1 = model default (num_proposals); 0..num_proposals overrides tail walk
     bool         no_bridge      = false; // ablation knob: bypass inter-layer QSP-Bridge hops
+    bool         no_selector    = false; // ablation knob: bypass DFlash2 Markov selector walk
     int32_t      pass1_topk     = 0;     // 0 = model default (1024)
     bool         capture_debug  = false; // also copy back h_raw [7*H] and p1_logits [7*V]
 
