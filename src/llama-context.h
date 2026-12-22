@@ -55,6 +55,8 @@ struct llama_dspine_step_state {
     int32_t      tail_steps    = 7;
     int32_t      pass1_topk    = 1024;
     bool         no_bridge     = false;
+    bool         use_selector  = false;
+    bool         use_host_embd = false;
     bool         use_ext_clsm  = false;
     bool         capture_debug = false;
     int32_t      qsa_n_kv      = 0;
@@ -78,11 +80,13 @@ struct llama_dspine_step_state {
         int32_t   tail_steps_ovr   = -1;      // LLAMA_DSPINE_TAIL_STEPS (< 0 = unset)
         int32_t   topk_cand_ovr    = 0;       // LLAMA_DSPINE_TOPK_CAND (<= 0 = unset)
         bool      no_bridge_ovr    = false;   // LLAMA_DSPINE_NO_BRIDGE
+        bool      no_selector_ovr  = false;   // LLAMA_DSPINE_NO_SELECTOR
         int32_t   qsa_fa_ovr       = -1;      // LLAMA_DSPINE_QSA_FA (< 0 = unset)
         bool      qsa_bucket       = true;    // LLAMA_DSPINE_QSA_BUCKET
         bool      core_cache_off   = false;   // LLAMA_DSPINE_CORE_TYPE=off|0
         ggml_type core_type_ovr    = GGML_TYPE_COUNT; // LLAMA_DSPINE_CORE_TYPE=f16|q8_0|q4_0
         bool      emb_on_dev       = true;    // LLAMA_DSPINE_EMB_ON_DEV
+        bool      profile_sel      = false;   // LLAMA_DSPINE_PROFILE_SEL
     } env_cfg;
 
     bool flash_stream_warned = false;
@@ -95,6 +99,7 @@ struct llama_dspine_step_state {
     ggml_tensor *           t_tok_embd_dev = nullptr;
     const llama_model *     emb_tgt_model  = nullptr;
 
+    std::vector<float> anc_embd_host; // [n_embd] host-dequantized anchor embedding (zero-ION path)
     std::vector<float> h_prev;        // [n_embd]
     std::vector<float> aux_prev;      // [n_embd * 5]
     std::vector<float> gdn_bnd_34;    // [n_embd * 3]
@@ -105,6 +110,24 @@ struct llama_dspine_step_state {
     std::array<const float *, 5>        qsa_k_ext = {};
     std::array<const float *, 5>        qsa_v_ext = {};
     std::array<const float *, 2>        gdn_s_ext = {};
+
+    // Host shortlist cache (used when shortlist_ids resides on a non-host buffer)
+    std::vector<int32_t> shortlist_host;
+    bool                 shortlist_host_loaded = false;
+
+    // Host Markov selector scratch buffers (zero per-step heap allocations)
+    std::vector<int32_t> sel_cand;
+    std::vector<float>   sel_unary;
+    std::vector<float>   sel_gate;
+    std::vector<float>   sel_prev_buf;
+    std::vector<float>   sel_next_buf;
+    std::vector<float>   sel_cond_buf;
+    std::vector<float>   sel_scores_buf;
+    std::vector<int32_t> sel_cands_buf;
+    int64_t              sel_walk_calls = 0;
+    int64_t              sel_walk_us    = 0;
+    int64_t              step_calls     = 0;
+    int64_t              step_us        = 0;
 
     std::vector<int32_t> out_tokens;
     std::vector<float>   debug_h_raw;

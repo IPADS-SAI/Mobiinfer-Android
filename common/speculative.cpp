@@ -3559,7 +3559,7 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
     int32_t n_embd        = 0;
     int32_t num_proposals = 7;
     std::vector<uint32_t> aux_cap_lids; // target capture layers (target_layer_ids[i] + 1)
-    std::array<uint32_t, 5> qsa_lids = { 23, 27, 31, 35, 39 };
+    std::vector<uint32_t> qsa_lids = { 23, 27, 31, 35, 39 }; // dynamic per-layer QSA target map (3L/4L/5L)
     uint32_t gdn_lid_0 = 34;
     uint32_t gdn_lid_1 = 38;
     bool     use_qsa_topk_tap = true;
@@ -3653,13 +3653,17 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
 
         uint32_t n_qsa = 0;
         const int32_t * qsa_tgt = llama_model_dspine_qsa_target_layers(model_dft, &n_qsa);
-        if (qsa_tgt && n_qsa >= 5) {
-            for (int i = 0; i < 5; ++i) {
+        if (qsa_tgt && n_qsa >= 1 && n_qsa <= 5) {
+            qsa_lids.clear();
+            qsa_lids.reserve(n_qsa);
+            for (uint32_t i = 0; i < n_qsa; ++i) {
                 if (qsa_tgt[i] < 0 || (uint32_t) qsa_tgt[i] >= n_tgt_layer) {
                     throw std::invalid_argument("draft-dspine qsa_target_layer out of range for target model");
                 }
-                qsa_lids[i] = (uint32_t) qsa_tgt[i];
+                qsa_lids.push_back((uint32_t) qsa_tgt[i]);
             }
+        } else if (qsa_tgt && n_qsa > 5) {
+            throw std::invalid_argument("draft-dspine supports at most 5 QSA draft layers");
         } else {
             for (uint32_t lid : qsa_lids) {
                 if (lid >= n_tgt_layer) {
@@ -3706,8 +3710,10 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
         }
 
         LOG_INF("%s: adding speculative implementation 'draft-dspine'\n", __func__);
-        LOG_INF("%s: - num_proposals=%d, n_max=%d, gdn_lids=[%u, %u]\n",
-                __func__, num_proposals, this->params.n_max, gdn_lid_0, gdn_lid_1);
+        LOG_INF("%s: - n_layer=%zu, num_proposals=%d, n_max=%d, selector=%s, gdn_lids=[%u, %u]\n",
+                __func__, qsa_lids.size(), num_proposals, this->params.n_max,
+                llama_model_dspine_has_selector(model_dft) ? "on" : "off",
+                gdn_lid_0, gdn_lid_1);
     }
 
     ~common_speculative_impl_draft_dspine() override {
@@ -3854,11 +3860,12 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
 
                 // Capture exact target QSA indexer top-k cell indices when sparse QSA ran (L_c > 2048)
                 st.qsa_n_kv = -1;
-                if (use_qsa_topk_tap) {
+                if (use_qsa_topk_tap && !qsa_lids.empty()) {
+                    const size_t n_qsa_layers = qsa_lids.size();
                     std::array<const int32_t *, 5> tk_ptrs = {};
                     std::array<uint32_t, 5>        tk_w    = {};
                     bool all_sparse = true;
-                    for (int li = 0; li < 5; ++li) {
+                    for (size_t li = 0; li < n_qsa_layers; ++li) {
                         tk_ptrs[li] = llama_get_qsa_topk_ith(ctx_tgt, qsa_lids[li], last_src, &tk_w[li]);
                         if (!tk_ptrs[li] || tk_w[li] == 0) {
                             all_sparse = false;
@@ -3868,7 +3875,7 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
                     if (all_sparse) {
                         constexpr int32_t k_sel_cap = 2048;
                         int32_t min_n = k_sel_cap;
-                        for (int li = 0; li < 5; ++li) {
+                        for (size_t li = 0; li < n_qsa_layers; ++li) {
                             auto & dst = st.qsa_sel_slots[li];
                             dst.clear();
                             dst.reserve(std::min<uint32_t>(tk_w[li], (uint32_t) k_sel_cap));
@@ -3883,7 +3890,7 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
                             min_n = std::min<int32_t>(min_n, (int32_t) dst.size());
                         }
                         if (min_n > 0) {
-                            for (int li = 0; li < 5; ++li) {
+                            for (size_t li = 0; li < n_qsa_layers; ++li) {
                                 st.qsa_sel_slots[li].resize((size_t) min_n);
                             }
                             st.qsa_n_kv = min_n;
@@ -3934,7 +3941,7 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
             }
             inp.qsa_n_kv      = st.qsa_n_kv;
             if (st.qsa_n_kv > 0) {
-                for (int li = 0; li < 5; ++li) {
+                for (size_t li = 0; li < qsa_lids.size(); ++li) {
                     inp.qsa_sel_slots[li] = st.qsa_sel_slots[li].data();
                 }
             }
