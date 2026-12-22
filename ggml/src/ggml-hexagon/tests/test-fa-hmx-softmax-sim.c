@@ -13,7 +13,7 @@
 #include "sim-stubs.h"
 #include "flash-attn-ops.c"
 
-// Unmodified reference softmax matching the pre-optimization 3-pass fa_softmax_impl algorithm.
+// Reference softmax matching the pre-optimization 3-pass fa_softmax_impl algorithm.
 static __attribute__((noinline)) void fa_softmax_ref(
         const htp_thread_t * th, unsigned int n, unsigned int i, void * data,
         bool has_mask, bool mask_broadcast, bool is_g1) {
@@ -156,8 +156,10 @@ static __attribute__((noinline)) void fa_softmax_ref(
             #pragma clang loop unroll(disable)
             for (size_t c = 0; c < kv_rows; c += 64) {
                 size_t         ci = c / 64;
-                HVX_Vector     p0 = hvx_vec_exp2_f16(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(my_row_buf0[ci], v_dup_m0)));
-                HVX_Vector     p1 = hvx_vec_exp2_f16(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(my_row_buf1[ci], v_dup_m1)));
+                // Compare the schedule with the same exp2 approximation. Its independent
+                // accuracy check against exp2f is in test-hvx-exp2-f16-sim.c.
+                HVX_Vector     p0 = hvx_vec_exp2_f16_le0(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(my_row_buf0[ci], v_dup_m0)));
+                HVX_Vector     p1 = hvx_vec_exp2_f16_le0(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(my_row_buf1[ci], v_dup_m1)));
                 HVX_Vector *   o0 = ((HVX_Vector *) (p_st_base + ci * HMX_FP16_TILE_N_ELMS * 2)) + r1 / 2;
                 HVX_VectorPair d0 = Q6_W_vshuff_VVR(p1, p0, -2);
                 o0[0]             = Q6_V_lo_W(d0);
@@ -861,7 +863,8 @@ int main(void) {
             const uint32_t n_rows_c    = nmp_cases[ci].n_rows;
             const uint32_t kv_rows_c   = nmp_cases[ci].kv_rows;
             const uint32_t Bc_c        = nmp_cases[ci].Bc;
-            const uint32_t n_use_c     = nmp_cases[ci].n_use;
+            // Pair scratch is sized for four workers on v73 and six on v75.
+            const uint32_t n_use_c     = MIN(nmp_cases[ci].n_use, (uint32_t) HTP_MAX_NHVX);
             const size_t   n_row_tiles = hmx_ceil_div(n_rows_c, 32);
             const size_t   n_rvec      = (hex_align_up(n_rows_c, 2) + 63u) >> 6;
             const size_t   p_elems     = (size_t) n_row_tiles * (Bc_c / 32) * 1024u;

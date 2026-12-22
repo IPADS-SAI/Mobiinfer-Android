@@ -72,6 +72,7 @@ static void store_f16_bits(__fp16 * p, uint16_t u) {
 
 static int verify_outputs(const char * label, const __fp16 * out, uint32_t n_elems) {
     double max_rel = 0.0;
+    const double limit = __HVX_ARCH__ >= 79 && strcmp(label, "fa_le0") == 0 ? 0.001 : 0.01;
     uint16_t worst_in = 0, worst_got = 0;
     double worst_ref = 0.0;
     int fails = 0;
@@ -99,7 +100,7 @@ static int verify_outputs(const char * label, const __fp16 * out, uint32_t n_ele
                 worst_ref = (double) ref;
             }
             // Expected Horner degree-6 fp16 polynomial error is < 0.5% (miscompiled 0x5082 gives +40%!).
-            if (rel > 0.01) {
+            if (rel > limit) {
                 if (fails < 4) {
                     printf("FAIL [%s]: x=%.6f (0x%04x) got=%.6f (0x%04x) ref=%.6f rel=%.2f%%\n",
                            label, (double) xf, f16_bits(&g_in[i]), (double) got, f16_bits(&out[i]),
@@ -107,6 +108,11 @@ static int verify_outputs(const char * label, const __fp16 * out, uint32_t n_ele
                 }
                 fails++;
             }
+        } else if (xf < -12.0f && (got < 0.0f || fabs((double) got - ref) > 0x1p-14)) {
+            if (fails < 4) {
+                printf("FAIL [%s]: negative tail x=%g got=%g ref=%g\n", label, (double) xf, (double) got, (double) ref);
+            }
+            fails++;
         } else if (xf <= -24.0f && got != 0.0f) {
             if (fails < 4) {
                 printf("FAIL [%s]: underflow x=%.6f got=%g (expected 0)\n", label, (double) xf, (double) got);
@@ -187,6 +193,18 @@ int main(void) {
     printf("  %-10s | n=%5u | max_abs=%.4f (worst x=0x%04x got=0x%04x ref=%.6f) | fails=%d\n",
            "sigmoid", (unsigned) n, sig_max_abs, sig_worst_in, sig_worst_got, sig_worst_ref, sig_fails);
     fails += sig_fails;
+
+    // Softmax arguments cannot exceed zero. Clamp positive test inputs to
+    // zero and check the specialized implementation against scalar exp2f.
+    for (uint32_t i = 0; i < n; ++i) {
+        if ((float) g_in[i] > 0.0f) {
+            g_in[i] = (__fp16) 0.0f;
+        }
+    }
+    for (uint32_t i = 0; i < n_vecs; ++i) {
+        ((HVX_Vector *) g_out1)[i] = hvx_vec_exp2_f16_le0(((const HVX_Vector *) g_in)[i]);
+    }
+    fails += verify_outputs("fa_le0", g_out1, n);
 
     if (fails == 0) {
         printf("test-hvx-exp2-f16-sim (arch=v%d): PASS\n", __HVX_ARCH__);
