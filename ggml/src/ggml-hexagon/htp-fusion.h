@@ -37,6 +37,7 @@ enum htp_fusion_flags : uint64_t {
     HTP_FUSE_QSA_LONGCTX          = (1ULL << 31), // 2147483648 - Qwen4 QSA mean-pool, lightning-indexer, expand+add, top_k+cont
     HTP_FUSE_RESIDUAL_PROJ        = (1ULL << 32), // 4294967296 - fused low-rank residual projection (MUL_MAT+SCALE+MUL_MAT+ADD)
     HTP_FUSE_GET_ROWS_TRANSPOSE   = (1ULL << 33), // 8589934592 - fused GET_ROWS + [RESHAPE] + TRANSPOSE + CONT
+    HTP_FUSE_GET_ROWS_HEAD_SPLIT  = (1ULL << 34), // 17179869184 - fused GET_ROWS + RESHAPE + PERMUTE(0,2,1,3) + CPY(F16) [+ CONCAT(dim=1)]
 };
 
 static inline bool htp_fusion_enabled(uint64_t flag) {

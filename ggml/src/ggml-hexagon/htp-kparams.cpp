@@ -5757,6 +5757,128 @@ bool htp_kparams_solve_get_rows_transpose(
     return true;
 }
 
+bool htp_kparams_solve_get_rows_head_split_f16(
+    const struct ggml_hexagon_session * sess,
+    const struct ggml_tensor * src0,
+    const struct ggml_tensor * src1,
+    const struct ggml_tensor * src_tail,
+    const struct ggml_tensor * dst,
+    struct htp_get_rows_kernel_params * kparams
+) {
+    if (!src0 || !src1 || !dst || !kparams) {
+        return false;
+    }
+    if (htp_session_mdev_count(sess) > 1) {
+        return false;
+    }
+    if (ggml_hexagon_tensor_is_tiled(src0)) {
+        return false;
+    }
+    if (src0->type != GGML_TYPE_F16 && src0->type != GGML_TYPE_F32 && src0->type != GGML_TYPE_Q8_0) {
+        return false;
+    }
+    if (src1->type != GGML_TYPE_I32 && src1->type != GGML_TYPE_I64) {
+        return false;
+    }
+    if (dst->type != GGML_TYPE_F16 || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+
+    const int64_t D     = dst->ne[0];
+    const int64_t N_tot = dst->ne[1];
+    const int64_t H     = dst->ne[2];
+    const int64_t N     = src1->ne[0];
+    if (D <= 0 || (D & 31) != 0 || H <= 0 || H > (int64_t) HTP_GET_ROWS_HEAD_SPLIT_MAX_HEADS ||
+        dst->ne[3] != 1 || N <= 0 || src1->ne[1] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1) {
+        return false;
+    }
+    if (src0->ne[0] != D * H || src0->ne[1] <= 0 || src0->ne[2] != 1 || src0->ne[3] != 1) {
+        return false;
+    }
+    if (src0->nb[0] != ggml_type_size(src0->type)) {
+        return false;
+    }
+    const size_t src0_row_bytes = ggml_row_size(src0->type, src0->ne[0]);
+    if (src0_row_bytes == 0 || src0->nb[1] < src0_row_bytes) {
+        return false;
+    }
+    if (src1->nb[0] != ggml_type_size(src1->type)) {
+        return false;
+    }
+
+    const int64_t B = src_tail ? src_tail->ne[1] : 0;
+    if (src_tail != nullptr) {
+        if (src_tail->type != GGML_TYPE_F16 || !ggml_is_contiguous(src_tail) ||
+            src_tail->ne[0] != D || B <= 0 || src_tail->ne[2] != H || src_tail->ne[3] != 1) {
+            return false;
+        }
+    }
+    if (N + B != N_tot) {
+        return false;
+    }
+
+    const size_t   vtcm_budget = htp_session_vtcm_size(sess);
+    const uint32_t max_hvx     = htp_session_n_hvx(sess);
+    const uint32_t total_tasks = (uint32_t) N;
+    const uint32_t max_threads = (std::min)(max_hvx, (std::max)((uint32_t) N, (uint32_t) (src_tail ? H : 1)));
+
+    static const uint32_t kCandChunks[] = { 32u, 16u, 8u, 4u, 2u, 1u };
+    uint32_t best_chunk = 0u;
+    uint32_t best_n_hvx = 0u;
+    size_t   best_vtcm  = 0u;
+
+    for (uint32_t pass = 0u; pass < 2u && best_chunk == 0u; ++pass) {
+        for (uint32_t mc : kCandChunks) {
+            if (pass == 0u && (uint32_t) N >= max_hvx && ((uint32_t) N + mc - 1u) / mc < max_hvx) {
+                continue;
+            }
+            uint32_t nth = max_threads;
+            if (nth == 0u) nth = 1u;
+            struct htp_get_rows_head_split_vtcm_layout L;
+            if (pass == 0u) {
+                htp_get_rows_head_split_vtcm_layout_build(
+                    &L, (int) src0->type, (uint32_t) D, (uint32_t) H, total_tasks, (int) src1->type, mc, nth);
+                if (L.total_bytes <= vtcm_budget) {
+                    best_chunk = mc;
+                    best_n_hvx = nth;
+                    best_vtcm  = L.total_bytes;
+                    break;
+                }
+            } else {
+                while (nth > 1u) {
+                    htp_get_rows_head_split_vtcm_layout_build(
+                        &L, (int) src0->type, (uint32_t) D, (uint32_t) H, total_tasks, (int) src1->type, mc, nth);
+                    if (L.total_bytes <= vtcm_budget) {
+                        break;
+                    }
+                    nth--;
+                }
+                htp_get_rows_head_split_vtcm_layout_build(
+                    &L, (int) src0->type, (uint32_t) D, (uint32_t) H, total_tasks, (int) src1->type, mc, nth);
+                if (nth > 0u && L.total_bytes <= vtcm_budget) {
+                    best_chunk = mc;
+                    best_n_hvx = nth;
+                    best_vtcm  = L.total_bytes;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (best_chunk == 0u || best_n_hvx == 0u || best_vtcm == 0u || best_vtcm > vtcm_budget) {
+        return false;
+    }
+
+    memset(kparams, 0, sizeof(*kparams));
+    kparams->kernel_type = HTP_GET_ROWS_KERNEL_HEAD_SPLIT_F16;
+    kparams->flags       = (src_tail != nullptr) ? HTP_GET_ROWS_FLAG_HEAD_SPLIT_CONCAT : 0u;
+    kparams->n_hvx       = best_n_hvx;
+    kparams->total_tasks = total_tasks;
+    kparams->vtcm_size   = (uint32_t) best_vtcm;
+    kparams->pool_ratio  = best_chunk;
+    return true;
+}
+
 bool htp_kparams_solve_get_rows_expand_add(
     const struct ggml_hexagon_session * sess,
     const struct ggml_tensor * score,

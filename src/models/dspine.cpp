@@ -306,6 +306,14 @@ bool dspine_run_selector_walk(
         int32_t                 * out_tokens) {
     const ggml_tensor * prev_t = model.dflash_selector_prev;
     const ggml_tensor * next_t = model.dflash_selector_next;
+    if (n_prop <= 0 || top_k <= 0 || rank <= 0) {
+        return false;
+    }
+    if (st.sel_cand.size() < (size_t) n_prop * (size_t) top_k ||
+        st.sel_unary.size() < (size_t) n_prop * (size_t) top_k ||
+        st.sel_gate.size() < (size_t) n_prop * (size_t) rank) {
+        return false;
+    }
     if (!dspine_host_table_readable(prev_t) || !dspine_host_table_readable(next_t)) {
         return false;
     }
@@ -1290,6 +1298,11 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
             ggml_tensor * K_f16 = K_blk_f16;
             ggml_tensor * V_f16 = V_blk_f16;
             if (qsa_n_kv > 0) {
+                // Expand tiny current-block K/V F16 projections first so each
+                // GET_ROWS -> RESHAPE -> PERMUTE -> CPY(F16) -> CONCAT(dim=1) chain
+                // stays strictly adjacent for single-pass HTP_GET_ROWS_KERNEL_HEAD_SPLIT_F16 fusion.
+                ggml_build_forward_expand(gf, K_blk_f16);
+                ggml_build_forward_expand(gf, V_blk_f16);
                 ggml_tensor * K_pre_f16 = ggml_cast(ctx0, ggml_permute(ctx0, K_pre, 0, 2, 1, 3), GGML_TYPE_F16);
                 ggml_tensor * V_pre_f16 = ggml_cast(ctx0, ggml_permute(ctx0, V_pre, 0, 2, 1, 3), GGML_TYPE_F16);
                 K_f16 = ggml_concat(ctx0, K_pre_f16, K_blk_f16, 1); // [n_hd, n_tot_kv, n_head_kv]
@@ -1370,11 +1383,13 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
             ggml_tensor * bnd_x = (g_lid == gdn_lid_0) ? inp->t_gdn_bnd_34 : inp->t_gdn_bnd_38; // [H, 3]
             ggml_tensor * s0    = get_gdn_state(g_lid); // [128(K), 128(V), 32(H), 1]
 
-            ggml_tensor * q_bnd  = ggml_mul_mat(ctx0, dl.gdn_q_proj, bnd_x); // [2048, 3]
-            ggml_tensor * q_d    = ggml_mul_mat(ctx0, dl.gdn_q_proj, q_in);  // [2048, 7]
-            ggml_tensor * q_cat  = ggml_concat(ctx0, q_bnd, q_d, 1);         // [2048, 10]
-            ggml_tensor * q_sx   = ggml_reshape_3d(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, q_cat)), 10, 2048, 1);
-            ggml_tensor * q_conv = ggml_silu(ctx0, ggml_ssm_conv(ctx0, q_sx, dl.gdn_conv_q)); // [2048, 7, 1]
+            // Concatenate [bnd_x(3), q_in(B)] BEFORE linear projection so gdn_q_proj (and gdn_kv_proj
+            // below) read their Q4_0 weights ONCE on M=10 instead of twice (M=3 + M=7), and fuse
+            // cleanly via MUL_MAT_NX when q_in == hn_conv.
+            ggml_tensor * q_in_cat = ggml_concat(ctx0, bnd_x, q_in, 1);         // [H, 3 + B]
+            ggml_tensor * q_cat    = ggml_mul_mat(ctx0, dl.gdn_q_proj, q_in_cat); // [2048, 3 + B]
+            ggml_tensor * q_sx     = ggml_reshape_3d(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, q_cat)), 3 + B, 2048, 1);
+            ggml_tensor * q_conv   = ggml_silu(ctx0, ggml_ssm_conv(ctx0, q_sx, dl.gdn_conv_q)); // [2048, B, 1]
 
             ggml_tensor * z      = ggml_reshape_4d(ctx0, ggml_mul_mat(ctx0, dl.gdn_in_proj_z, hn_conv), 128, 32, B, 1);
             ggml_tensor * gdn_o  = nullptr;
@@ -1389,11 +1404,15 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
             } else {
                 // Exact 7-step in-block Gated Delta Net recurrence (algebraically identical to 7x7 nilpotent WY inverse;
                 // ggml_gated_delta_net reads s0 read-only without mutating target's recurrent state!)
-                ggml_tensor * kv_bnd = ggml_mul_mat(ctx0, dl.gdn_kv_proj, bnd_x);   // [6144, 3]
-                ggml_tensor * kv_d   = ggml_mul_mat(ctx0, dl.gdn_kv_proj, hn_conv); // [6144, 7]
-                ggml_tensor * kv_cat = ggml_concat(ctx0, kv_bnd, kv_d, 1);          // [6144, 10]
-                ggml_tensor * kv_sx  = ggml_reshape_3d(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, kv_cat)), 10, 6144, 1);
-                ggml_tensor * kv_c   = ggml_silu(ctx0, ggml_ssm_conv(ctx0, kv_sx, dl.gdn_conv_kv)); // [6144, 7, 1]
+                ggml_tensor * kv_in_cat = (q_in == hn_conv) ? q_in_cat : ggml_concat(ctx0, bnd_x, hn_conv, 1);
+                ggml_tensor * kv_cat    = ggml_mul_mat(ctx0, dl.gdn_kv_proj, kv_in_cat); // [6144, 3 + B]
+                if (q_in == hn_conv) {
+                    // Keep gdn_q_proj and gdn_kv_proj adjacent on shared q_in_cat so MUL_MAT_NX fuses them.
+                    ggml_build_forward_expand(gf, q_cat);
+                    ggml_build_forward_expand(gf, kv_cat);
+                }
+                ggml_tensor * kv_sx     = ggml_reshape_3d(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, kv_cat)), 3 + B, 6144, 1);
+                ggml_tensor * kv_c      = ggml_silu(ctx0, ggml_ssm_conv(ctx0, kv_sx, dl.gdn_conv_kv)); // [6144, B, 1]
 
                 const size_t nb1_kv = kv_c->nb[1];
                 ggml_tensor * k_raw = ggml_cont(ctx0, ggml_view_3d(ctx0, kv_c, 128, 16, B, 128 * sizeof(float), nb1_kv, 0));
@@ -1449,7 +1468,7 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
         h                     = ggml_add(ctx0, res_mlp, mo_fin);
 
         const bool is_last        = (li == n_layer - 1);
-        const bool has_bridge_hop = (!no_bridge) && (!is_last);
+        const bool has_bridge_hop = (!no_bridge) && (!is_last) && (li < (int) hparams.dspine_bridge_hops);
 
         if (has_bridge_hop) {
             // 2D. Inter-Layer QSP-Bridge Hop (L0->L1 .. L3->L4)
@@ -2137,6 +2156,7 @@ int32_t llama_context::dspine_draft_step(
         const llama_model * model_tgt = llama_get_model(cparams.ctx_other);
         const bool can_host_embd = st.no_bridge && st.tail_steps == 0 &&
                 model_tgt != nullptr && dspine_host_table_readable(model_tgt->tok_embd) &&
+                model_tgt->tok_embd->ne[0] == H &&
                 inp->anc_tok >= 0 && inp->anc_tok < model_tgt->tok_embd->ne[1];
         if (can_host_embd) {
             st.use_host_embd = true;
@@ -2430,7 +2450,8 @@ bool llama_dspine_warmup(struct llama_context * ctx_dft) {
 
     // Zero-overhead CLSM-DFlash path: when both Bridge and Tail are disabled and target tok_embd
     // is host-readable, we dequantize the single anchor row on host (zero ION RAM, zero warmup cost).
-    if (!has_bridge && !has_tail && dspine_host_table_readable(model_tgt->tok_embd)) {
+    if (!has_bridge && !has_tail && dspine_host_table_readable(model_tgt->tok_embd) &&
+        model_tgt->tok_embd->ne[0] == (int64_t) m.hparams.n_embd) {
         LLAMA_LOG_INFO("%s: CLSM-DFlash zero-bridge/zero-tail mode: skipping device tok_embd mirror & bridge core cache (0 MiB extra ION)\n",
                 __func__);
         return true;
