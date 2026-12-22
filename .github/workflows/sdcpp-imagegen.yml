@@ -7,6 +7,11 @@ on:
       - "third_party/stable-diffusion.cpp"
       - "patches/sdcpp/**"
       - "tools/imagegen/**"
+      - "tools/moe/**"
+      - "src/moe/**"
+      - "tests/test-mobi-moe-bridge.cpp"
+      - "tests/CMakeLists.txt"
+      - "CMakeLists.txt"
       - "ggml/src/ggml-hexagon/tests/**"
       - "Android-App/MobiInfer-Android/app/build.gradle.kts"
       - ".github/workflows/sdcpp-imagegen.yml"
@@ -17,6 +22,12 @@ on:
       - "third_party/stable-diffusion.cpp"
       - "patches/sdcpp/**"
       - "tools/imagegen/**"
+      - "tools/moe/**"
+      - "src/moe/**"
+      - "tests/test-mobi-moe-bridge.cpp"
+      - "tests/CMakeLists.txt"
+      - "CMakeLists.txt"
+      - ".github/workflows/sdcpp-imagegen.yml"
 
 jobs:
   host-check:
@@ -35,10 +46,29 @@ jobs:
           git -C third_party/stable-diffusion.cpp submodule update --init --checkout -- ggml
 
       - name: Install host build tools
-        run: sudo apt-get update && sudo apt-get install -y ninja-build
+        run: sudo apt-get update && sudo apt-get install -y ninja-build python3-numpy
 
       - name: Verify prepare-sdcpp and APK manifest validator
         run: python3 -m unittest discover -s tools/imagegen -p 'test_*.py' -v
+
+      - name: Verify SDCPP MoE expert packager tests
+        run: python3 -m unittest discover -s tools/moe -p 'test_sdcpp_experts.py' -v
+
+      - name: Build and run test-mobi-moe-bridge via root CMake
+        run: |
+          set -euo pipefail
+          cmake -S . -B build/mobi-moe-host -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DLLAMA_BUILD_TESTS=ON \
+            -DLLAMA_BUILD_TOOLS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_SERVER=OFF \
+            -DLLAMA_BUILD_APP=OFF \
+            -DLLAMA_BUILD_UI=OFF \
+            -DGGML_OPENMP=OFF -DGGML_NATIVE=OFF -DGGML_CCACHE=OFF
+          cmake --build build/mobi-moe-host --parallel 4 --target test-mobi-moe-bridge
+          ctest --test-dir build/mobi-moe-host -R '^test-mobi-moe-bridge$' --output-on-failure
 
       - name: Run Hexagon skel selection test against patched image ggml
         run: bash ggml/src/ggml-hexagon/tests/run-skel-select-test.sh
