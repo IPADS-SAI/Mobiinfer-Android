@@ -59,6 +59,13 @@ val ccacheExecutable: String? = if (ccacheDisabled) {
         ?.absolutePath
 }
 
+// An unset SDK selects a CPU/Vulkan build. A misconfigured SDK should still fail.
+val hexagonSdkRoot = System.getenv("HEXAGON_SDK_ROOT")?.trim()?.takeIf { it.isNotEmpty() }?.also {
+    require(File(it, "build/cmake/hexagon_fun.cmake").isFile) {
+        "Invalid HEXAGON_SDK_ROOT '$it': missing build/cmake/hexagon_fun.cmake"
+    }
+}
+
 android {
     namespace = "com.mobiinfer.demo"
     compileSdk {
@@ -133,14 +140,17 @@ android {
                 // a prebuilt libggml-hexagon.so alone is never picked up.
                 // PREBUILT_LIB_DIR must be non-empty or the SDK's
                 // hexagon_fun.cmake string(FIND) aborts.
-                val hexagonSdk = System.getenv("HEXAGON_SDK_ROOT")
-                    ?: error("Set HEXAGON_SDK_ROOT to the Hexagon SDK installation directory")
-                val hexagonTools = System.getenv("HEXAGON_TOOLS_ROOT")
-                    ?: "$hexagonSdk/tools/HEXAGON_Tools/19.0.07"
-                arguments += "-DGGML_HEXAGON=ON"
-                arguments += "-DPREBUILT_LIB_DIR=toolv19_v79"
-                arguments += "-DHEXAGON_SDK_ROOT=$hexagonSdk"
-                arguments += "-DHEXAGON_TOOLS_ROOT=$hexagonTools"
+                if (hexagonSdkRoot == null) {
+                    arguments += "-DGGML_HEXAGON=OFF"
+                    logger.lifecycle("HEXAGON_SDK_ROOT unset, building without Hexagon and image generation")
+                } else {
+                    val hexagonTools = System.getenv("HEXAGON_TOOLS_ROOT")
+                        ?: "$hexagonSdkRoot/tools/HEXAGON_Tools/19.0.07"
+                    arguments += "-DGGML_HEXAGON=ON"
+                    arguments += "-DPREBUILT_LIB_DIR=toolv19_v79"
+                    arguments += "-DHEXAGON_SDK_ROOT=$hexagonSdkRoot"
+                    arguments += "-DHEXAGON_TOOLS_ROOT=$hexagonTools"
+                }
 
                 // Offline/CI escape hatch: reuse a pre-populated KleidiAI checkout
                 // instead of letting FetchContent hit the network.
@@ -281,6 +291,13 @@ android {
 
     packaging {
         jniLibs {
+            // SDK builds stage these in src/main/jniLibs, which survives clean.
+            if (hexagonSdkRoot == null) {
+                excludes.addAll(listOf(
+                    "**/libggml-htp-*.so", "**/libggml-hexagon.so",
+                    "**/libimagegen.so", "**/libstable-diffusion.so",
+                ))
+            }
             // The HTP skel is a Qualcomm DSP6 ELF loaded by the DSP at runtime;
             // the NDK strip step must not touch it.
             keepDebugSymbols.add("**/libggml-htp-*.so")
@@ -428,8 +445,7 @@ tasks.register("buildHtpSkels") {
     group = "native"
     description = "Build libggml-htp-v*.so DSP skels and stage them in jniLibs"
 
-    val hexagonSdk = System.getenv("HEXAGON_SDK_ROOT")
-        ?: error("Set HEXAGON_SDK_ROOT to the Hexagon SDK installation directory")
+    val hexagonSdk = hexagonSdkRoot ?: return@register
     val hexagonTools = System.getenv("HEXAGON_TOOLS_ROOT")
         ?: File(hexagonSdk, "tools/HEXAGON_Tools")
             .listFiles { file -> file.isDirectory }
@@ -541,8 +557,7 @@ val buildImageGen = tasks.register("buildImageGen") {
     val imageGenSkels = listOf("v73", "v75", "v79", "v81", "v85")
     val imageGenTargets = listOf("imagegen") + imageGenSkels.map { "htp-$it" }
 
-    val hexagonSdk = System.getenv("HEXAGON_SDK_ROOT")
-        ?: error("Set HEXAGON_SDK_ROOT to the Hexagon SDK installation directory")
+    val hexagonSdk = hexagonSdkRoot ?: return@register
     val hexagonTools = System.getenv("HEXAGON_TOOLS_ROOT")
         ?: "$hexagonSdk/tools/HEXAGON_Tools/21.0.04"
 
