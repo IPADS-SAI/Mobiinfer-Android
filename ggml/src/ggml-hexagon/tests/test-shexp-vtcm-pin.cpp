@@ -96,6 +96,7 @@ bool htp_kparams_solve_rms_norm_mul_add(const ggml_hexagon_session *, const ggml
 bool htp_kparams_solve_repeat_get_rows(const ggml_hexagon_session *, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, struct htp_get_rows_kernel_params *) { return false; }
 bool htp_kparams_solve_get_rows_mean_pool(const ggml_hexagon_session *, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, uint32_t, float, struct htp_get_rows_kernel_params *) { return false; }
 bool htp_kparams_solve_get_rows_expand_add(const ggml_hexagon_session *, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, struct htp_get_rows_kernel_params *) { return false; }
+bool htp_kparams_solve_get_rows_transpose(const ggml_hexagon_session *, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, struct htp_get_rows_kernel_params *) { return false; }
 bool htp_kparams_solve_lightning_indexer_ex(const ggml_hexagon_session *, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, uint8_t, struct htp_lid_kernel_params *) { return false; }
 bool htp_kparams_solve_unary_mul_glu(const ggml_hexagon_session *, uint32_t, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, struct htp_glu_kernel_params *) { return false; }
 bool htp_kparams_solve_top_k_mask(const ggml_hexagon_session *, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, struct htp_top_k_mask_kernel_params *, bool) { return false; }
