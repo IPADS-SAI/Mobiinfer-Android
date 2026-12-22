@@ -60,10 +60,18 @@ Currently supports Android phones powered by **Snapdragon 8 Elite**, **Snapdrago
 <table align="center">
   <tr>
     <td align="center" valign="top">
-      <video src="https://github.com/user-attachments/assets/87e9afdc-ce84-453c-9264-64083ccab243" width="180" controls muted loop playsinline></video>
+      <video src="https://github.com/user-attachments/assets/a480de5e-ef97-4c89-9f45-7c6cbf2c29e1" width="180" controls muted loop playsinline></video>
     </td>
     <td align="center" valign="top">
-      <video src="https://github.com/user-attachments/assets/711f3ebf-db47-4ca6-a31e-25097cb633fa" width="180" controls muted loop playsinline></video>
+      <video src="https://github.com/user-attachments/assets/03cb02a2-f94d-418e-ae91-20e0b6da3f31" width="180" controls muted loop playsinline></video>
+    </td>
+  </tr>
+</table>
+
+<table align="center">
+  <tr>
+    <td align="center" valign="top">
+        <video src="https://github.com/user-attachments/assets/da65ec01-2c91-4e8c-ab42-48664abcd0fa" width="180" controls muted loop playsinline></video>
     </td>
   </tr>
 </table>
