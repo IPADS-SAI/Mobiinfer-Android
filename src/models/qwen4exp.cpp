@@ -418,7 +418,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
 // LLAMA_QWEN4_PLE_HOIST is parsed via llama_model_config::should_hoist_ple().
 
 llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_params & params) :
-    llm_build_delta_net_base(params), model(model) {
+    llm_build_delta_net_base(params),
+    model(model),
+    capture_qsa_topk(!params.embeddings_layer_inp_skip && params.n_outputs > 0) {
     const int64_t hc = hparams.dsv4_hc_mult;
 
     GGML_ASSERT(hparams.n_embd_head_v() == hparams.n_embd_head_k());
@@ -2297,7 +2299,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     const bool qsa = mctx_hyb->get_idx() != nullptr && hparams.dsv4_compress_ratios[il] > 0;
 
     ggml_tensor * top_k = qsa ? build_qsa_top_k(mctx_hyb, cur, inp_pos, inp->get_kq_mask(), sections, il) : nullptr;
-    if (top_k != nullptr &&
+    if (top_k != nullptr && capture_qsa_topk &&
         (size_t) il < cparams.qsa_topk_capture.size() && cparams.qsa_topk_capture[il]) {
         res->t_qsa_topk[il] = top_k;
         ggml_build_forward_expand(gf, top_k);

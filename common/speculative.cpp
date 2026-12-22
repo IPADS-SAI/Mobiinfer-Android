@@ -3653,6 +3653,10 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
         }
         llama_sched_reserve(ctx_tgt);
 
+        // Eagerly stage persistent device-resident token_embd mirror and QSP-Bridge core tables
+        // at init so Draft Call #1 incurs zero one-time materialization latency.
+        llama_dspine_warmup(ctx_dft);
+
         seq_states.resize(n_seq);
         for (auto & st : seq_states) {
             st.h_prev.assign((size_t) n_embd, 0.0f);

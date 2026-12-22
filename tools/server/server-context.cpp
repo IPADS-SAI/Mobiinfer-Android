@@ -1372,6 +1372,7 @@ private:
     ggml_type          dft_type_k   = GGML_TYPE_F16;
     ggml_type          dft_type_v   = GGML_TYPE_F16;
     bool               dft_is_dflash_non_a4 = false;
+    bool               dft_is_dspine        = false;
     bool               dft_is_feature_draft = false;
 
     // slots / clients
@@ -1447,6 +1448,7 @@ private:
         dft_type_k = GGML_TYPE_F16;
         dft_type_v = GGML_TYPE_F16;
         dft_is_dflash_non_a4 = false;
+        dft_is_dspine = false;
 
         llama_init.reset();
 
@@ -1939,6 +1941,7 @@ private:
 
             ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft.get());
             dft_is_dflash_non_a4 = is_dflash_non_a4;
+            dft_is_dspine = llama_model_is_dspine(model_dft.get());
             dft_swa_full = cparams.swa_full;
             dft_ctx_type = cparams.ctx_type;
             dft_type_k   = cparams.type_k;
@@ -1986,6 +1989,7 @@ private:
 
             ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft.get());
             dft_is_dflash_non_a4 = false;
+            dft_is_dspine = false;
             dft_swa_full = cparams_mtp.swa_full;
             dft_ctx_type = cparams_mtp.ctx_type;
             dft_type_k   = cparams_mtp.type_k;
@@ -2151,6 +2155,7 @@ private:
             dft_type_k   = GGML_TYPE_F16;
             dft_type_v   = GGML_TYPE_F16;
             dft_is_dflash_non_a4 = false;
+            dft_is_dspine = false;
             dft_is_feature_draft = false;
         }
 
@@ -3928,8 +3933,8 @@ private:
             batch.n_seq_id[i]  = 1;
             batch.seq_id[i][0] = slot.id; // 写进 batch 自己分配的数组，不用局部缓冲
             // 与 common_batch_add(…, slot.need_embd()) 保持一致：原路径每个 prompt token
-            // 都按 need_embd() 设 logits。不一致会改变 n_outputs，进而影响图的裁剪。
-            batch.logits[i]    = slot.need_embd();
+            // 都按 need_embd() 设 logits。DSpine2 仅读取最终输出行的 embd，无需为中间 prompt token 设 logits。
+            batch.logits[i]    = slot.task->need_embd() || (slot.need_embd() && !dft_is_dspine);
         }
         batch.n_tokens  = (int32_t) n_added;
         batch_is_embd   = true;
@@ -4941,11 +4946,14 @@ private:
                         // embedding requires all tokens in the batch to be output;
                         // MTP also wants logits at every prompt position so the
                         // streaming hook can mirror t_h_pre_norm into ctx_dft.
+                        // DSpine2 has no draft KV cache and only reads h_prev on rows
+                        // that already request logits (final prompt token + verify rows),
+                        // so intermediate prompt tokens keep logits=false (zero lm_head waste).
                         common_batch_add(batch,
                             cur_tok,
                             slot.prompt.tokens.pos_next(),
                             { slot.id },
-                            slot.need_embd());
+                            slot.task->need_embd() || (slot.need_embd() && !dft_is_dspine));
                         slot.prompt.tokens.push_back(cur_tok);
 
                         slot.n_prompt_tokens_processed++;
@@ -5228,8 +5236,44 @@ private:
                     }
                 }
             }
+            // 100%-lossless DSpine2 intermediate prefill chunk skip:
+            // DSpine2 has zero draft KV cache and only needs the final 3 prompt tokens for
+            // GDN boundary activations and the final 1 token for aux_prev / h_prev / qsa_topk.
+            // Any intermediate prompt chunk strictly before [prompt_end - 3, prompt_end) with
+            // no logits requested skips layer-input / qsa_topk capture and spec process_rows,
+            // preserving full HTP prefill fusion and zero D2H traffic.
+            bool dspine_prefill_skip_full = false;
+            if (dft_is_dspine && spec && ctx_dft && !batch_is_embd && tree_verify_slot == nullptr &&
+                batch_view.n_tokens > 0 && batch_view.pos != nullptr) {
+                const server_slot * dspine_slot = nullptr;
+                int n_non_idle = 0;
+                for (const auto & s : slots) {
+                    if (s.state != SLOT_STATE_IDLE) {
+                        ++n_non_idle;
+                        dspine_slot = &s;
+                    }
+                }
+                if (n_non_idle == 1 && dspine_slot != nullptr &&
+                    dspine_slot->state == SLOT_STATE_PROCESSING_PROMPT &&
+                    dspine_slot->task != nullptr &&
+                    dspine_slot->task->type == SERVER_TASK_TYPE_COMPLETION &&
+                    !dspine_slot->prompt.tokens.has_mtmd &&
+                    !dspine_slot->task->tokens.has_mtmd) {
+                    const llama_pos keep_from = (llama_pos) dspine_slot->task->n_tokens() - 3;
+                    bool can_skip = (keep_from > 0);
+                    for (int32_t r = 0; can_skip && r < batch_view.n_tokens; ++r) {
+                        if (batch_view.n_seq_id[r] != 1 || batch_view.seq_id[r][0] != dspine_slot->id ||
+                            batch_view.pos[r] >= keep_from ||
+                            (batch_view.logits != nullptr && batch_view.logits[r] != 0)) {
+                            can_skip = false;
+                        }
+                    }
+                    dspine_prefill_skip_full = can_skip;
+                }
+            }
             const bool dflash_swa_skip_full    = (dflash_swa_action == SERVER_DFLASH_SWA_CHUNK_SKIP_ALL);
             const bool dflash_swa_skip_partial = (dflash_swa_action == SERVER_DFLASH_SWA_CHUNK_PARTIAL);
+            const bool spec_prefill_skip_full  = dflash_swa_skip_full || dspine_prefill_skip_full;
             struct layer_inp_skip_guard {
                 llama_context * ctx;
                 bool active;
@@ -5238,8 +5282,8 @@ private:
                         llama_set_embeddings_layer_inp_skip(ctx, false);
                     }
                 }
-            } layer_inp_guard{ ctx_tgt, dflash_swa_skip_full };
-            if (dflash_swa_skip_full) {
+            } layer_inp_guard{ ctx_tgt, spec_prefill_skip_full };
+            if (spec_prefill_skip_full) {
                 llama_set_embeddings_layer_inp_skip(ctx_tgt, true);
             }
             const bool profile_target = runtime_cfg.profile_target;
@@ -5449,7 +5493,7 @@ private:
                 }
             }
 
-            if (deferred_spec_slot == nullptr && !dflash_swa_skip_full) {
+            if (deferred_spec_slot == nullptr && !spec_prefill_skip_full) {
                 bool spec_ok = true;
                 if (dflash_swa_skip_partial) {
                     std::vector<int32_t> src_rows;

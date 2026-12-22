@@ -1614,9 +1614,9 @@ int32_t llama_context::dspine_draft_step(
         st.no_bridge = true;
     }
 
-    // QSA Flash-Attention mode: 0 = explicit all 5L, 1 (default) = FLASH_ATTN_EXT+sinks on L0-1 + exact lse_kv on L2-4,
-    // 2 = FLASH_ATTN_EXT on all 5L (dual-FA norm-ratio lse_kv recovery on L2-4).
-    const int32_t default_fa_mode = cparams.flash_attn ? 1 : 0;
+    // QSA Flash-Attention mode: 0 = explicit all 5L, 1 = FLASH_ATTN_EXT+sinks on L0-1 + exact lse_kv on L2-4,
+    // 2 (default when flash_attn enabled) = FLASH_ATTN_EXT on all 5L (dual-FA norm-ratio lse_kv recovery on L2-4).
+    const int32_t default_fa_mode = cparams.flash_attn ? 2 : 0;
     st.qsa_fa_mode = std::clamp<int32_t>(parse_env_int("LLAMA_DSPINE_QSA_FA", default_fa_mode), 0, 2);
 
     // Stage device-resident flat token_embd mirror (collapses accelerator<->CPU splits) and
@@ -1777,6 +1777,33 @@ int32_t llama_context::dspine_draft_step(
         out_tokens[i] = st.out_tokens[i];
     }
     return n_copy;
+}
+
+bool llama_dspine_warmup(struct llama_context * ctx_dft) {
+    if (ctx_dft == nullptr || ctx_dft->get_model().arch != LLM_ARCH_DSPINE) {
+        return false;
+    }
+    const auto & cp = ctx_dft->get_cparams();
+    if (cp.ctx_other == nullptr) {
+        return false;
+    }
+    const llama_model * model_tgt = llama_get_model(cp.ctx_other);
+    if (model_tgt == nullptr) {
+        return false;
+    }
+    bool ok = ctx_dft->dspine_ensure_tok_embd_dev(model_tgt);
+    bool no_bridge = false;
+    if (const char * env_nb = std::getenv("LLAMA_DSPINE_NO_BRIDGE")) {
+        char * end = nullptr;
+        const long v = std::strtol(env_nb, &end, 10);
+        if (end != env_nb && *end == '\0' && v != 0) {
+            no_bridge = true;
+        }
+    }
+    if (!no_bridge) {
+        ok = ctx_dft->dspine_ensure_core_cache(model_tgt) || ok;
+    }
+    return ok;
 }
 
 int32_t llama_dspine_draft_step(

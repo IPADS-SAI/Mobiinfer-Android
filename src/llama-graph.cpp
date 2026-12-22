@@ -1060,10 +1060,12 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
                 ggml_set_output(t_layer_inp[il]);
             }
         }
-        const auto & qsa_topk_cap = params.cparams.qsa_topk_capture;
-        for (size_t il = 0; il < qsa_topk_cap.size(); ++il) {
-            if (qsa_topk_cap[il] && t_qsa_topk[il] != nullptr) {
-                ggml_set_output(t_qsa_topk[il]);
+        if (params.n_outputs > 0) {
+            const auto & qsa_topk_cap = params.cparams.qsa_topk_capture;
+            for (size_t il = 0; il < qsa_topk_cap.size(); ++il) {
+                if (qsa_topk_cap[il] && t_qsa_topk[il] != nullptr) {
+                    ggml_set_output(t_qsa_topk[il]);
+                }
             }
         }
     }

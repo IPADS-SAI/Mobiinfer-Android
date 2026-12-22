@@ -306,6 +306,8 @@ LLAMA_API bool    llama_model_is_dspine          (const struct llama_model * mod
 LLAMA_API int32_t llama_model_dspine_num_proposals(const struct llama_model * model);
 LLAMA_API const int32_t * llama_model_dspine_qsa_target_layers(const struct llama_model * model, uint32_t * out_n);
 LLAMA_API const int32_t * llama_model_dspine_gdn_target_layers(const struct llama_model * model, uint32_t * out_n);
+// Eagerly stage persistent device-resident token_embd mirror and QSP-Bridge core tables at init.
+LLAMA_API bool    llama_dspine_warmup            (struct llama_context * ctx_dft);
 
 struct llama_dspine_step_input {
     llama_token  anc_tok        = 0;
