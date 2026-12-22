@@ -466,9 +466,9 @@ static void test_budget_clamping_and_unsupported_abi() {
     desc.num_experts = 16;
     desc.top_k = 4;
     const size_t bpe = 32u * 64u * sizeof(float);
-    desc.gate = {"model.layers.0.mlp.experts.gate_proj.weight", "", GGML_TYPE_F32, {32, 64, 16}, 0, bpe, bpe, std::vector<uint8_t>(bpe * 16, 0), {}};
-    desc.up   = {"model.layers.0.mlp.experts.up_proj.weight",   "", GGML_TYPE_F32, {32, 64, 16}, 0, bpe, bpe, std::vector<uint8_t>(bpe * 16, 0), {}};
-    desc.down = {"model.layers.0.mlp.experts.down_proj.weight", "", GGML_TYPE_F32, {64, 32, 16}, 0, bpe, bpe, std::vector<uint8_t>(bpe * 16, 0), {}};
+    desc.gate = {"model.layers.0.mlp.experts.gate_proj.weight", "", GGML_TYPE_F32, {32, 64, 16}, 0, bpe, bpe, std::vector<uint8_t>(bpe * 16, 0), {}, false, {}};
+    desc.up   = {"model.layers.0.mlp.experts.up_proj.weight",   "", GGML_TYPE_F32, {32, 64, 16}, 0, bpe, bpe, std::vector<uint8_t>(bpe * 16, 0), {}, false, {}};
+    desc.down = {"model.layers.0.mlp.experts.down_proj.weight", "", GGML_TYPE_F32, {64, 32, 16}, 0, bpe, bpe, std::vector<uint8_t>(bpe * 16, 0), {}, false, {}};
     store->add_layer(std::move(desc));
 
     // Budget for 2 slots (< top_k=4): AUTO succeeds with 2 slots; BATCH_CONTIGUOUS rejects.
@@ -482,6 +482,33 @@ static void test_budget_clamping_and_unsupported_abi() {
         uint64_t handle = 0;
         CHECK(exec.prepare(&spec, &handle) == SD_MOE_OK);
         CHECK(exec.effective_slots(handle) == 2);
+        CHECK(exec.reported_arena_bytes() >= static_cast<uint64_t>(2) * 3u * bpe);
+        CHECK(exec.active_backend_kind(handle) == mobi_moe::executor_backend_kind::CPU);
+        exec.release(handle);
+        CHECK(exec.reported_arena_bytes() == 0);
+    }
+    // Explicit HTP requirement fails loudly on CPU-only host (no silent fallback).
+    {
+        mobi_moe::executor_options opts;
+        opts.max_slots = 2;
+        opts.backend_kind = mobi_moe::executor_backend_kind::HTP;
+        mobi_moe::expert_executor exec(store, opts);
+        auto spec = make_layer_spec(1, "model.layers.0.mlp", "model.layers.0.mlp.experts.down_proj.weight", 32, 64, 16, 4, SD_MOE_DTYPE_F32);
+        uint64_t handle = 0;
+        CHECK(exec.prepare(&spec, &handle) == SD_MOE_DEVICE_ERROR);
+        CHECK(handle == 0);
+        CHECK(exec.reported_arena_bytes() == 0);
+    }
+    // AUTO falls back to CPU cleanly when HTP is absent.
+    {
+        mobi_moe::executor_options opts;
+        opts.max_slots = 2;
+        opts.backend_kind = mobi_moe::executor_backend_kind::AUTO;
+        mobi_moe::expert_executor exec(store, opts);
+        auto spec = make_layer_spec(1, "model.layers.0.mlp", "model.layers.0.mlp.experts.down_proj.weight", 32, 64, 16, 4, SD_MOE_DTYPE_F32);
+        uint64_t handle = 0;
+        CHECK(exec.prepare(&spec, &handle) == SD_MOE_OK);
+        CHECK(exec.active_backend_kind(handle) == mobi_moe::executor_backend_kind::CPU);
         exec.release(handle);
     }
     {

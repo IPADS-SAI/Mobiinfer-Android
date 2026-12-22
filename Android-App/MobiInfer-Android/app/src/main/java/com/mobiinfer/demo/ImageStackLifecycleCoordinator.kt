@@ -168,7 +168,12 @@ internal class ImageStackLifecycleCoordinator(
         }
         imageEngine = engine
         val inError = engine.state.value is ImageState.Error
-        val requestedSessionKey = "${imageModel.id}|mode=off|backend=diffusion=HTP0,te=HTP0,vae=HTP0"
+        val connectorsPath = ModelStorage.imageConnectorsPath(ctx, imageModel)
+        val moeManifestPath = ModelStorage.imageMoeManifestPath(ctx, imageModel)
+        val moeMode = 0 // remains off by default until a validated LLaDA-Image pack is selected
+        val moeBackend = "cpu"
+        val backend = "diffusion=HTP0,te=HTP0,vae=HTP0"
+        val requestedSessionKey = "${imageModel.id}|mode=$moeMode|backend=$backend|moe=$moeBackend|manifest=${moeManifestPath.orEmpty()}"
         val reusable = isEngineContextReusable(
             isLoadedFlag = isImageModelLoaded,
             loadedModelId = loadedImageSessionKey ?: loadedImageModelId,
@@ -211,7 +216,11 @@ internal class ImageStackLifecycleCoordinator(
                     vaePath = LlamaEngine.imageVaePath(ctx, imageModel),
                     tokenizerPath = LlamaEngine.imageTokenizerPath(ctx, imageModel),
                     nThreads = 0,
-                    backend = "diffusion=HTP0,te=HTP0,vae=HTP0",
+                    backend = backend,
+                    connectorsPath = connectorsPath,
+                    moeManifestPath = moeManifestPath,
+                    moeMode = moeMode,
+                    moeBackend = moeBackend,
                 )
             }
         } finally {

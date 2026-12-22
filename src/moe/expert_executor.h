@@ -1,8 +1,8 @@
 #pragma once
 
 // Standalone bounded-slot MoE executor built on llama_moe_slot_manager and the
-// main repository's ggml CPU backend. Independent of SDCPP, llama_model,
-// llama_context, tokenizer, and KV cache.
+// main repository's ggml CPU or Hexagon HTP backend. Independent of SDCPP,
+// llama_model, llama_context, tokenizer, and KV cache.
 
 #include "expert_store.h"
 #include "sd_moe_abi.h"
@@ -24,12 +24,20 @@ enum class batch_strategy : uint8_t {
     GROUPED_BY_EXPERT = 2, // group (token, rank) by logical expert (works even if C < K)
 };
 
+enum class executor_backend_kind : uint8_t {
+    CPU  = 0, // main-repo ggml CPU backend (default)
+    AUTO = 1, // prefer Hexagon HTP backend when available & supported, else CPU
+    HTP  = 2, // require Hexagon HTP backend (fail explicitly if unavailable)
+};
+
 struct executor_options {
     uint32_t max_slots     = 16;   // C: max resident experts per layer bank (0 => full layer E)
     uint32_t max_tile_rows = 64;   // activation tile bound on T
     int32_t  n_threads     = 1;    // main-repo ggml CPU threads (keep isolated from caller pool)
     batch_strategy strategy = batch_strategy::AUTO;
     size_t   memory_budget_bytes = 0; // optional hard cap on per-layer slot arena bytes (0 => unbounded)
+    executor_backend_kind backend_kind = executor_backend_kind::CPU;
+    std::string backend_name;         // optional HTP device name, e.g. "HTP0"
 };
 
 struct executor_stats {
@@ -74,6 +82,10 @@ public:
 
     // Expose layer slot capacity after clamping to budget and E.
     uint32_t effective_slots(uint64_t handle) const;
+
+    // Integer-only cross-runtime residency reporting (no backend pointers leaked).
+    uint64_t reported_arena_bytes() const;
+    executor_backend_kind active_backend_kind(uint64_t handle) const;
 
 private:
     struct layer_state;

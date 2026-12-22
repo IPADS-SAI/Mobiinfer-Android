@@ -216,6 +216,13 @@ class ImageEngine private constructor(
         diffusionModelPath: String, llmPath: String, vaePath: String,
         tokenizerPath: String, nThreads: Int, backend: String, hexagonArch: String
     ): Boolean
+    private external fun nativeInitEx(
+        diffusionModelPath: String, llmPath: String, vaePath: String,
+        tokenizerPath: String, connectorsPath: String,
+        moeManifestPath: String, moeMode: Int, moeBackend: String, moeBudgetMb: Long,
+        nThreads: Int, backend: String, hexagonArch: String
+    ): Boolean
+    private external fun nativeMoeReportedBytes(): Long
     // Returns the seed the image was drawn with (>= 0), or -1 on failure.
     private external fun nativeGenerate(
         prompt: String, negative: String,
@@ -435,13 +442,21 @@ class ImageEngine private constructor(
         return result
     }
 
+    /** Integer-only cross-runtime arena bytes reported by the external MoE executor (0 when off). */
+    fun moeReportedBytes(): Long = if (isLoaded) runCatching { nativeMoeReportedBytes() }.getOrDefault(0L) else 0L
+
     suspend fun loadModel(
         diffusionModelPath: String,
         llmPath: String? = null,
         vaePath: String? = null,
         tokenizerPath: String? = null,
         nThreads: Int = 0,
-        backend: String = "diffusion=HTP0,te=cpu,vae=HTP0"
+        backend: String = "diffusion=HTP0,te=cpu,vae=HTP0",
+        connectorsPath: String? = null,
+        moeManifestPath: String? = null,
+        moeMode: Int = 0,
+        moeBackend: String = "cpu",
+        moeBudgetMb: Long = 0L,
     ): Boolean = withContext(imageDispatcher) {
         CriticalLog.log("imagegen", "loadModel scheduled on the native thread")
         awaitInitialized()
@@ -468,10 +483,20 @@ class ImageEngine private constructor(
             _state.value = ImageState.LoadingModel
             Log.i(TAG, "Initializing imagegen: dit=$diffusionModelPath te=${llmPath ?: "-"} vae=${vaePath ?: "-"} backend=$backend")
             CriticalLog.log("imagegen", "new_sd_ctx start (footprint ${estimatedFootprintBytes / (1024 * 1024)} MB)")
-            val ok = nativeInit(
-                diffusionModelPath, llmPath ?: "", vaePath ?: "",
-                tokenizerPath ?: "", nThreads, backend, resolvedHexagonArch ?: ""
-            )
+            val useExtInit = !connectorsPath.isNullOrBlank() || (moeMode != 0 && !moeManifestPath.isNullOrBlank())
+            val ok = if (useExtInit) {
+                nativeInitEx(
+                    diffusionModelPath, llmPath ?: "", vaePath ?: "",
+                    tokenizerPath ?: "", connectorsPath ?: "",
+                    moeManifestPath ?: "", moeMode, moeBackend, moeBudgetMb,
+                    nThreads, backend, resolvedHexagonArch ?: ""
+                )
+            } else {
+                nativeInit(
+                    diffusionModelPath, llmPath ?: "", vaePath ?: "",
+                    tokenizerPath ?: "", nThreads, backend, resolvedHexagonArch ?: ""
+                )
+            }
             if (!ok) {
                 val hint = if (resolvedHexagonArch == null && hexagonArchReason.isNotEmpty()) {
                     " ($hexagonArchReason)"

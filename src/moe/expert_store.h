@@ -25,6 +25,12 @@ enum class expert_role : uint8_t {
     DOWN = 2,
 };
 
+enum class expert_pack_layout : uint8_t {
+    RAW                        = 0, // linear layer_major_expert records
+    HEXAGON_TILED_V1           = 1, // "hexagon-tiled-v1"
+    HEXAGON_TILED_Q3K_COMPACT  = 2, // "hexagon-tiled-q3k-compact-v1"
+};
+
 struct expert_family_desc {
     std::string tensor_name;
     std::string shard_path;
@@ -33,8 +39,10 @@ struct expert_family_desc {
     size_t offset = 0;
     size_t bytes_per_expert = 0;
     size_t expert_stride = 0;
-    std::vector<uint8_t> memory_data; // non-empty only for in-memory test entries
-    std::vector<uint32_t> crc32;      // optional per-file-position checksums
+    std::vector<uint8_t> memory_data;  // non-empty only for in-memory test entries
+    std::vector<uint32_t> crc32;       // optional per-file-position checksums
+    bool prepacked_tiled = false;
+    std::vector<uint8_t> materialized; // empty => all present; else size E (1 = present)
 };
 
 struct expert_layer_desc {
@@ -79,6 +87,8 @@ public:
     const expert_layer_desc * find_by_down_tensor(const std::string & tensor_name) const;
 
     const std::string & pack_id() const { return pack_id_; }
+    expert_pack_layout pack_layout() const { return pack_layout_; }
+    bool is_tiled_pack() const { return pack_layout_ != expert_pack_layout::RAW; }
     size_t layer_count() const { return layers_by_path_.size(); }
 
     // Read one expert's raw matrix bytes for `logical_id` into `dst`.
@@ -98,6 +108,7 @@ public:
 
 private:
     std::string pack_id_;
+    expert_pack_layout pack_layout_ = expert_pack_layout::RAW;
     std::unordered_map<std::string, expert_layer_desc> layers_by_path_;
     std::unordered_map<std::string, std::string> down_tensor_to_path_;
 };
