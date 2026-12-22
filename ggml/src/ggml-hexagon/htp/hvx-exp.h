@@ -142,7 +142,38 @@ static inline void hvx_exp_f32(uint8_t * restrict dst, const uint8_t * restrict 
     }
 }
 
+// Cubic exp2 after rounding x to the nearest integer. The exponent adjustment
+// approximates subnormal outputs and returns zero for x <= -24.
+static inline HVX_Vector hvx_exp2_f16_cubic(HVX_Vector x_v, HVX_Vector rounded) {
+    const HVX_Vector zero_v = Q6_V_vzero();
+    HVX_Vector k_v          = Q6_Vh_equals_Vhf(rounded);  // truncate to int16
+    HVX_Vector f_v          = Q6_Vhf_equals_Vh(k_v);           // back to fp16
+    // Normalize frac to IEEE fp16 (Q6_Vqf16_vsub_VhfVhf leaves small diffs unnormalized at exp(f_v),
+    // which loses up to 5 mantissa bits on v73 and 2-3 bits on v79+ when |x| >= 4).
+    HVX_Vector x_hf         = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(x_v, f_v));
+
+    // Degree-3 minimax for 2^frac on [-0.5, +0.5] using IEEE fp16 constants (zero raw qf16 splats):
+    //   c3 = 0x2b27 (~0.055878), c2 = 0x33c1 (~0.242310), c1 = 0x398c (~0.693359), c0 = 0x3c00 (1.0)
+    HVX_Vector y = Q6_Vqf16_vmpy_VhfVhf(x_hf, Q6_Vh_vsplat_R(0x2b27));    // c3*x
+    y            = Q6_Vqf16_vadd_Vqf16Vhf(y, Q6_Vh_vsplat_R(0x33c1));     // + c2
+    y            = Q6_Vqf16_vmpy_Vqf16Vhf(y, x_hf);
+    y            = Q6_Vqf16_vadd_Vqf16Vhf(y, Q6_Vh_vsplat_R(0x398c));     // + c1
+    y            = Q6_Vqf16_vmpy_Vqf16Vhf(y, x_hf);
+    y            = Q6_Vqf16_vadd_Vqf16Vhf(y, Q6_Vh_vsplat_R(0x3c00));     // + 1.0
+
+    y = Q6_Vhf_equals_Vqf16(y);
+    y = Q6_Vh_vaslacc_VhVhR(y, k_v, 10);
+    return Q6_Vh_vmax_VhVh(y, zero_v);
+}
+
 static inline HVX_Vector hvx_vec_exp2_f16(HVX_Vector x_v) {
+#if __HVX_ARCH__ < 79
+    // Older HVX loses precision when the unreduced qf16 fraction is reused
+    // in Horner products (e.g. 1.03% error at -8.21875). Normalize it first.
+    x_v = Q6_Vhf_vmax_VhfVhf(Q6_Vh_vsplat_R(0xce00), x_v);
+    HVX_Vector signed_half = Q6_V_vor_VV(Q6_Vh_vsplat_R(0x3800), Q6_V_vand_VV(x_v, Q6_Vh_vsplat_R(0x8000)));
+    return hvx_exp2_f16_cubic(x_v, Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(x_v, signed_half)));
+#else
     const HVX_Vector zero_v    = Q6_V_vzero();
     const HVX_Vector half_hf_v = Q6_Vh_vsplat_R(0x3800);  // fp16 0.5
 
@@ -183,6 +214,7 @@ static inline HVX_Vector hvx_vec_exp2_f16(HVX_Vector x_v) {
     HVX_VectorPred q_underflow = Q6_Q_vcmp_gt_VhVh(zero_v, y_exp);
     y                          = Q6_Vh_vaslacc_VhVhR(y, k_v, 10);
     return Q6_V_vmux_QVV(q_underflow, zero_v, y);
+#endif
 }
 
 #endif /* HVX_EXP_H */

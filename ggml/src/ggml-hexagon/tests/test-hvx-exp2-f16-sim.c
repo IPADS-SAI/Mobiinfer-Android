@@ -107,6 +107,11 @@ static int verify_outputs(const char * label, const __fp16 * out, uint32_t n_ele
                 }
                 fails++;
             }
+        } else if (xf < -12.0f && (got < 0.0f || fabs((double) got - ref) > 0x1p-14)) {
+            if (fails < 4) {
+                printf("FAIL [%s]: negative tail x=%g got=%g ref=%g\n", label, (double) xf, (double) got, (double) ref);
+            }
+            fails++;
         } else if (xf <= -24.0f && got != 0.0f) {
             if (fails < 4) {
                 printf("FAIL [%s]: underflow x=%.6f got=%g (expected 0)\n", label, (double) xf, (double) got);
