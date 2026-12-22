@@ -206,6 +206,45 @@ int main(void) {
     }
     fails += verify_outputs("fa_le0", g_out1, n);
 
+    // Exhaustively verify all 2,048 non-finite FP16 bit patterns (+Inf, -Inf, +NaN, -NaN).
+    // Both hvx_vec_exp2_f16_le0 and hvx_vec_exp2_f16 must flush them to +0.0h rather than
+    // letting k_v = 0x7fff wrap y + (k_v << 10) into +32768/+65504.
+    uint32_t n_spec = 0;
+    for (uint32_t u = 0x7c00u; u <= 0x7fffu; ++u) {
+        store_f16_bits(&g_in[n_spec++], (uint16_t) u);
+    }
+    for (uint32_t u = 0xfc00u; u <= 0xffffu; ++u) {
+        store_f16_bits(&g_in[n_spec++], (uint16_t) u);
+    }
+    const uint32_t n_spec_vecs = n_spec / 64u;
+    for (uint32_t i = 0; i < n_spec_vecs; ++i) {
+        ((HVX_Vector *) g_out1)[i] = hvx_vec_exp2_f16_le0(((const HVX_Vector *) g_in)[i]);
+        ((HVX_Vector *) g_out4)[i] = hvx_vec_exp2_f16(((const HVX_Vector *) g_in)[i]);
+    }
+    int spec_le0_fails = 0;
+    int spec_gen_fails = 0;
+    for (uint32_t i = 0; i < n_spec; ++i) {
+        const uint16_t got_le0 = f16_bits(&g_out1[i]);
+        const uint16_t got_gen = f16_bits(&g_out4[i]);
+        if (got_le0 != 0x0000u) {
+            if (spec_le0_fails < 4) {
+                printf("FAIL [fa_le0_spec]: x=0x%04x got=0x%04x (expected 0x0000)\n",
+                       f16_bits(&g_in[i]), got_le0);
+            }
+            spec_le0_fails++;
+        }
+        if (got_gen != 0x0000u) {
+            if (spec_gen_fails < 4) {
+                printf("FAIL [gen_spec]: x=0x%04x got=0x%04x (expected 0x0000)\n",
+                       f16_bits(&g_in[i]), got_gen);
+            }
+            spec_gen_fails++;
+        }
+    }
+    printf("  %-10s | n=%5u | le0_fails=%d gen_fails=%d\n",
+           "nonfinite", (unsigned) n_spec, spec_le0_fails, spec_gen_fails);
+    fails += spec_le0_fails + spec_gen_fails;
+
     if (fails == 0) {
         printf("test-hvx-exp2-f16-sim (arch=v%d): PASS\n", __HVX_ARCH__);
         return 0;

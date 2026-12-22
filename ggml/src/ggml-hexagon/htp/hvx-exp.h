@@ -166,9 +166,19 @@ static inline HVX_Vector hvx_exp2_f16_cubic(HVX_Vector x_v, HVX_Vector rounded) 
     return Q6_Vh_vmax_VhVh(y, zero_v);
 }
 
+// Clamp x >= -24.0h and flush +Inf/+NaN (0x7c00..0x7fff, signed int16 > 0x7bff) to -24.0h.
+// V6_vmax_hf(-24, x) preserves +Inf/+NaN, which saturates Q6_Vh_equals_Vhf to k_v = +32767
+// (0x7fff) so y + (k_v << 10) wraps to positive 0x7800/0x7bff (+32768/+65504) and escapes
+// the signed int16 vmax(y, 0) underflow clamp in hvx_exp2_f16_cubic.
+static inline HVX_Vector hvx_exp2_f16_clamp_min(HVX_Vector x_v) {
+    const HVX_Vector v_min = Q6_Vh_vsplat_R(0xce00);
+    x_v = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhVh(x_v, Q6_Vh_vsplat_R(0x7bff)), v_min, x_v);
+    return Q6_Vhf_vmax_VhfVhf(v_min, x_v);
+}
+
 // S - rowmax and previous_max - current_max are both nonpositive.
 static inline HVX_Vector hvx_vec_exp2_f16_le0(HVX_Vector x_v) {
-    x_v = Q6_Vhf_vmax_VhfVhf(Q6_Vh_vsplat_R(0xce00), x_v);  // clamp at -24
+    x_v = hvx_exp2_f16_clamp_min(x_v);
     return hvx_exp2_f16_cubic(x_v, Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(x_v, Q6_Vh_vsplat_R(0x3800))));
 }
 
@@ -176,7 +186,7 @@ static inline HVX_Vector hvx_vec_exp2_f16(HVX_Vector x_v) {
 #if __HVX_ARCH__ < 79
     // Older HVX loses precision when the unreduced qf16 fraction is reused
     // in Horner products (e.g. 1.03% error at -8.21875). Normalize it first.
-    x_v = Q6_Vhf_vmax_VhfVhf(Q6_Vh_vsplat_R(0xce00), x_v);
+    x_v = hvx_exp2_f16_clamp_min(x_v);
     HVX_Vector signed_half = Q6_V_vor_VV(Q6_Vh_vsplat_R(0x3800), Q6_V_vand_VV(x_v, Q6_Vh_vsplat_R(0x8000)));
     return hvx_exp2_f16_cubic(x_v, Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(x_v, signed_half)));
 #else
