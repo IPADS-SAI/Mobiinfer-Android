@@ -1712,6 +1712,84 @@ static void test_tail_prefill_warm_policy_and_32bit_vmem_defaults() {
           "explicit ownership_group=4 always honored");
 }
 
+static void test_pf_delta_sync_low_mem_floor_and_single_bank_collapse() {
+    constexpr int64_t kMiB_KB = 1024;
+    // 1. Hard sync floor is NEVER 0 and preserves ~256 MiB hysteresis below soft floor,
+    //    clamped into [512 MiB, 1024 MiB] so 12 GB / split-screen collapse cleanly before aborting.
+    CHECK(llama_moe::pf_delta_sync_hard_floor_kb(0, 0) == 512 * kMiB_KB,
+          "unset watermarks keep 512 MiB sync floor");
+    CHECK(llama_moe::pf_delta_sync_hard_floor_kb(0, 750 * kMiB_KB) == 512 * kMiB_KB,
+          "750 MiB split-screen soft floor gives 238 MiB hysteresis -> 512 MiB hard floor");
+    CHECK(llama_moe::pf_delta_sync_hard_floor_kb(0, 950 * kMiB_KB) == 694 * kMiB_KB,
+          "950 MiB 12GB soft floor gives 256 MiB hysteresis -> 694 MiB hard floor");
+    CHECK(llama_moe::pf_delta_sync_hard_floor_kb(0, 1200 * kMiB_KB) == 944 * kMiB_KB,
+          "1200 MiB soft floor gives 256 MiB hysteresis -> 944 MiB hard floor (still blocks 900 MiB crash)");
+    CHECK(llama_moe::pf_delta_sync_hard_floor_kb(0, 1536 * kMiB_KB) == 1024 * kMiB_KB,
+          "1536 MiB 16GB default soft floor clamps sync hard floor to 1024 MiB");
+
+    // 2. Reproduces the low-RAM failure: MemAvailable ~900 MiB with 60.8 MiB delta chunk
+    //    must be BLOCKED by hard_floor_kb (1024 MiB) instead of exhausting RAM and crashing CDSP.
+    const int64_t soft_16g = llama_moe::pf_delta_prealloc_safety_floor_kb(0, 1536 * kMiB_KB);
+    const int64_t hard_16g = llama_moe::pf_delta_sync_hard_floor_kb(0, 1536 * kMiB_KB);
+    const int64_t chunk_kb = 61 * kMiB_KB;
+
+    // Healthy RAM (2000 MiB): stays 2-bank, both async and sync allowed.
+    CHECK(!llama_moe::pf_delta_should_collapse_single_bank(2000 * kMiB_KB, soft_16g, chunk_kb),
+          "2000 MiB avail stays 2-bank");
+    CHECK(llama_moe::pf_delta_prealloc_mem_allows(2000 * kMiB_KB, hard_16g, chunk_kb),
+          "2000 MiB avail allows sync alloc");
+
+    // Moderate pressure (1300 MiB < 1536 + 61 MiB): triggers single-bank collapse
+    // (halving delta ION RAM) while still allowing mandatory Bank 0 chunk above 1024 MiB.
+    CHECK(llama_moe::pf_delta_should_collapse_single_bank(1300 * kMiB_KB, soft_16g, chunk_kb),
+          "1300 MiB avail collapses to single-bank mode");
+    CHECK(llama_moe::pf_delta_prealloc_mem_allows(1300 * kMiB_KB, hard_16g, chunk_kb),
+          "1300 MiB avail still permits mandatory single-bank alloc above 1024 MiB");
+
+    // Severe pressure (1050 MiB -> after 61 MiB = 989 MiB < 1024 MiB, or 900 MiB):
+    // sync new ION alloc MUST be refused before crashing CDSP!
+    CHECK(!llama_moe::pf_delta_prealloc_mem_allows(1050 * kMiB_KB, hard_16g, chunk_kb),
+          "1050 MiB avail blocks 61 MiB alloc (would breach 1024 MiB hard floor)");
+    CHECK(!llama_moe::pf_delta_prealloc_mem_allows(900 * kMiB_KB, hard_16g, chunk_kb),
+          "900 MiB avail (low-RAM CDSP crash regime) blocks sync delta alloc");
+
+    // 12 GB hysteresis check (950 MiB soft / 694 MiB hard): at 800 MiB, single-bank
+    // collapse triggers (< 950+61), while in-flight layer can still finish (>= 694+61).
+    const int64_t soft_12g = llama_moe::pf_delta_prealloc_safety_floor_kb(0, 950 * kMiB_KB);
+    const int64_t hard_12g = llama_moe::pf_delta_sync_hard_floor_kb(0, 950 * kMiB_KB);
+    CHECK(llama_moe::pf_delta_should_collapse_single_bank(800 * kMiB_KB, soft_12g, chunk_kb),
+          "12GB 800 MiB triggers single-bank collapse");
+    CHECK(llama_moe::pf_delta_prealloc_mem_allows(800 * kMiB_KB, hard_12g, chunk_kb),
+          "12GB 800 MiB finishes in-flight layer above 694 MiB hard floor");
+    CHECK(!llama_moe::pf_delta_prealloc_mem_allows(700 * kMiB_KB, hard_12g, chunk_kb),
+          "12GB 700 MiB blocks 61 MiB alloc below 694 MiB hard floor");
+
+    // Split-screen preset (shrink_low=750 MiB -> hard=512 MiB): MemAvailable=1090 MiB allowed.
+    const int64_t hard_split = llama_moe::pf_delta_sync_hard_floor_kb(0, 750 * kMiB_KB);
+    CHECK(llama_moe::pf_delta_prealloc_mem_allows(1090 * kMiB_KB, hard_split, chunk_kb),
+          "split-screen 1090 MiB avail >= 512 + 61 MiB allowed");
+
+    // 3. Single-bank chunk adoption recycles Bank 1 chunks into Bank 0 with 0 new allocs!
+    llama_moe::pf_delta_bank_ledger bank0;
+    llama_moe::pf_delta_bank_ledger bank1;
+    bank0.chunks.push_back({ /*borrowed=*/false, 0, 0 });
+    bank0.chunks.push_back({ /*borrowed=*/false, 1, 0 });
+    bank1.chunks.push_back({ /*borrowed=*/true,  7, 0 });
+    bank1.chunks.push_back({ /*borrowed=*/false, 2, 0 });
+    bank1.active_layer = 1;
+    bank1.cursor = 64;
+
+    const size_t adopted = bank0.adopt_chunks_from(bank1);
+    CHECK(adopted == 2, "adopted 2 Bank 1 chunks into Bank 0 (got %zu)", adopted);
+    CHECK(bank0.chunks.size() == 4, "Bank 0 now backs 4 chunks (176 slots) with 0 new allocs");
+    CHECK(bank0.chunks[2].borrowed && bank0.chunks[2].pool_idx == 7,
+          "borrowed chunk metadata preserved across adoption");
+    CHECK(!bank0.chunks[3].borrowed && bank0.chunks[3].pool_idx == 2,
+          "owned chunk metadata preserved across adoption");
+    CHECK(bank1.chunks.empty() && bank1.active_layer == -1 && bank1.cursor == 0,
+          "Bank 1 reset cleanly after adoption");
+}
+
 int main() {
     test_zero_evict_router_and_multi_chunk_pp3072();
     test_slot_manager_acquire_free_no_evict();
@@ -1735,6 +1813,7 @@ int main() {
     test_warm_from_prefill_zero_evict_preserves_decode_residents();
     test_mixed_quant_shared_delta_group_and_safety_floor();
     test_tail_prefill_warm_policy_and_32bit_vmem_defaults();
+    test_pf_delta_sync_low_mem_floor_and_single_bank_collapse();
     std::printf("test-moe-shared-pf-dec-pool: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

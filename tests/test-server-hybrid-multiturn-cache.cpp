@@ -293,11 +293,12 @@ completion_outcome run_completion(
         const std::vector<llama_token> & prompt_tokens,
         int n_predict,
         bool cache_prompt,
-        int32_t n_before_user = -1) {
+        int32_t n_before_user = -1,
+        int id_slot = 0) {
     auto rd = ctx_server.get_response_reader();
     server_task task(SERVER_TASK_TYPE_COMPLETION);
     task.id                         = rd.get_new_id();
-    task.id_slot                    = 0;
+    task.id_slot                    = id_slot;
     task.params.n_predict           = n_predict;
     task.params.cache_prompt        = cache_prompt;
     task.params.n_before_user       = n_before_user;
@@ -829,6 +830,61 @@ int main() {
                             r_b.n_prompt_tokens_cache);
                 srv2.stop();
             }
+        }
+
+        // ── Scenario 10: server_prompt_cache respects cache_prompt=false ────
+        // Even when --cache-ram > 0 is explicitly enabled, a slot whose last
+        // task passed cache_prompt=false MUST NOT be serialized into
+        // server_prompt_cache on slot switch, while cache_prompt=true tasks
+        // continue to save and reload normally.
+        {
+            const llama_tokens prompt_a = make_prompt(64, 501);
+            const llama_tokens prompt_b = make_prompt(64, 502);
+
+            server_harness srv;
+            REQUIRE(srv.start({
+                "llama-server", "-m", llama_gguf,
+                "-c", "512", "--parallel", "1",
+                "-b", "128", "-ub", "128", "-fa", "on",
+                "--cache-ram", "64",
+                "--no-warmup", "-ngl", "0", "-t", "1",
+            }), "scenario 10 server start failed");
+
+            // 1. Run prompt_a with cache_prompt=false, then switch slot to prompt_b (id_slot=-1 -> get_available_slot).
+            (void) run_completion(srv.ctx, prompt_a, 2, /*cache_prompt=*/false, -1, /*id_slot=*/-1);
+            sync_server_idle(srv.ctx);
+            (void) run_completion(srv.ctx, prompt_b, 2, /*cache_prompt=*/false, -1, /*id_slot=*/-1);
+            sync_server_idle(srv.ctx);
+
+            // 2. Resubmit prompt_a with cache_prompt=true: must NOT hit prompt_cache
+            //    because Run 1 had cache_prompt=false!
+            const auto r_nocache_check = run_completion(srv.ctx, prompt_a, 2, /*cache_prompt=*/true, -1, /*id_slot=*/-1);
+            sync_server_idle(srv.ctx);
+            CHECK_MSG(r_nocache_check.n_prompt_tokens_cache == 0,
+                      "Scenario 10: cache_prompt=false slot must NOT be saved to prompt_cache, got cached=" +
+                      std::to_string(r_nocache_check.n_prompt_tokens_cache));
+
+            // 3. Control: Run 2 above ran prompt_a with cache_prompt=true. Switching
+            //    to prompt_b now MUST save prompt_a into prompt_cache, so resubmitting
+            //    prompt_a with cache_prompt=true gets a RAM cache HIT!
+            (void) run_completion(srv.ctx, prompt_b, 2, /*cache_prompt=*/true, -1, /*id_slot=*/-1);
+            sync_server_idle(srv.ctx);
+            const auto r_cached_hit = run_completion(srv.ctx, prompt_a, 2, /*cache_prompt=*/true, -1, /*id_slot=*/-1);
+            sync_server_idle(srv.ctx);
+            CHECK_MSG(r_cached_hit.n_prompt_tokens_cache > 0,
+                      "Scenario 10 control: cache_prompt=true slot must save & reload from prompt_cache, got cached=" +
+                      std::to_string(r_cached_hit.n_prompt_tokens_cache));
+
+            // 4. Request with cache_prompt=false must NOT load from prompt_cache either.
+            const auto r_nocache_load = run_completion(srv.ctx, prompt_b, 2, /*cache_prompt=*/false, -1, /*id_slot=*/-1);
+            sync_server_idle(srv.ctx);
+            CHECK_MSG(r_nocache_load.n_prompt_tokens_cache == 0,
+                      "Scenario 10: cache_prompt=false request must not reuse cached tokens, got cached=" +
+                      std::to_string(r_nocache_load.n_prompt_tokens_cache));
+
+            std::printf("[Scenario 10] PASS: server_prompt_cache respects cache_prompt=false (nocache=%d, control_hit=%d)\n",
+                        r_nocache_check.n_prompt_tokens_cache, r_cached_hit.n_prompt_tokens_cache);
+            srv.stop();
         }
     } catch (const std::exception & e) {
         std::fprintf(stderr, "UNHANDLED EXCEPTION: %s\n", e.what());

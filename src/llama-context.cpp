@@ -2942,10 +2942,18 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const bool callback_sync = stream_guard.active;
     stream_guard.release();
     const bool stream_err = streaming && stream_kv->stream_has_io_error();
+    const bool moe_step_err = moe_slots && moe_slots->has_step_error();
+    if (moe_step_err) {
+        LLAMA_LOG_ERROR("%s: MoE slot runtime reported step error: %s\n",
+                __func__, moe_slots->step_error_message().c_str());
+    }
     if (step) {
         step->note_submitted(status);
         if (stream_err) {
             step->fail(llama_moe::step_failure::STEP_FAILURE_KV_STREAM);
+        }
+        if (moe_step_err) {
+            step->fail(llama_moe::step_failure::STEP_FAILURE_REQUIRED_IO);
         }
         if (status == GGML_STATUS_SUCCESS) {
             if (step->failed()) {
@@ -2973,14 +2981,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             settle_moe_steps(drained);
         }
         step_unwind.active = false;
+    } else if (moe_step_err && status == GGML_STATUS_SUCCESS) {
+        status = GGML_STATUS_FAILED;
     }
-    if (status != GGML_STATUS_SUCCESS || stream_err) {
-        LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d (stream_err=%d)\n",
-                __func__, status, stream_err ? 1 : 0);
+    if (status != GGML_STATUS_SUCCESS || stream_err || moe_step_err) {
+        LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d (stream_err=%d moe_err=%d)\n",
+                __func__, status, stream_err ? 1 : 0, moe_step_err ? 1 : 0);
         if (elastic_compute_grown) {
             shrink_elastic_compute("graph_compute_failed", /*restore_chunks=*/true);
         }
-        ret = stream_err ? GGML_STATUS_FAILED : status;
+        ret = (stream_err || moe_step_err) ? GGML_STATUS_FAILED : status;
         return nullptr;
     }
 

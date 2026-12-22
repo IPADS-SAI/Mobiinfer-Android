@@ -633,6 +633,12 @@ target_include_directories(test-hexagon-rtt PRIVATE ${PROJECT_SOURCE_DIR}/ggml/s
 llama_test(test-hexagon-rtt)
 set_tests_properties(test-hexagon-rtt PROPERTIES TIMEOUT 30)
 
+add_executable(test-hexagon-wait test-hexagon-wait.cpp)
+target_include_directories(test-hexagon-wait PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon)
+target_link_libraries(test-hexagon-wait PRIVATE Threads::Threads)
+llama_test(test-hexagon-wait)
+set_tests_properties(test-hexagon-wait PROPERTIES TIMEOUT 30)
+
 # R4a 合并门控真值表（纯函数）：MERGE_READS × MERGE_PREFETCH × io_budget ×
 # read_mode × managed，n>1 的 162 组 + n==1 的 162 组；reason 优先级固定。
 add_executable(test-moe-merge-gate test-moe-merge-gate.cpp)

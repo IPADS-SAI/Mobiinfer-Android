@@ -127,8 +127,16 @@ struct server_slot {
     slot_state state = SLOT_STATE_IDLE;
 
     server_prompt prompt;
+    // Whether the slot's current KV/prompt state was produced by a task with
+    // `cache_prompt == true` (or loaded from `prompt_cache`). When false, the
+    // slot MUST NOT be serialized into `server_prompt_cache` on slot reuse or
+    // idle eviction.
+    bool prompt_cacheable = false;
 
     void prompt_save(server_prompt_cache & prompt_cache) const {
+        if (!prompt_cacheable) {
+            return;
+        }
         GGML_ASSERT(prompt.data.size() == 0);
 
         const size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
@@ -155,6 +163,7 @@ struct server_slot {
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
         } else {
+            prompt_cacheable           = true;
             kv_snapshot_saved_tokens   = 0;
             kv_snapshot_prefix_pending = false;
         }
@@ -176,6 +185,7 @@ struct server_slot {
 
         prompt.tokens.clear();
         prompt.checkpoints.clear();
+        prompt_cacheable           = false;
         kv_snapshot_saved_tokens   = 0;
         kv_snapshot_prefix_pending = false;
     }
@@ -1549,15 +1559,17 @@ private:
         if (slot.prompt.n_tokens() == 0) {
             return;
         }
-        if (!ensure_kv_resident_for_server("slot_save_and_clear") || slot.prompt.n_tokens() == 0) {
-            return;
+        if (slot.prompt_cacheable) {
+            if (!ensure_kv_resident_for_server("slot_save_and_clear") || slot.prompt.n_tokens() == 0) {
+                return;
+            }
+            SLT_INF(slot, "%s", "saving idle slot to prompt cache\n");
+            SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
+            slot.prompt_save(*prompt_cache);
+            prompt_cache->update();
         }
-        SLT_INF(slot, "%s", "saving idle slot to prompt cache\n");
-        SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
-        slot.prompt_save(*prompt_cache);
         slot.prompt_clear(false);
         kv_trim_pending = true;
-        prompt_cache->update();
     }
 
     void handle_sleeping_state(bool new_state) {
@@ -2428,19 +2440,22 @@ private:
             // cache prompts only for completion tasks
             update_cache = update_cache && task.type == SERVER_TASK_TYPE_COMPLETION;
 
-            if (update_cache) {
+            const bool do_save = ret->prompt_cacheable && tokens.size() > 0;
+            const bool do_load = task.params.cache_prompt;
+
+            if (update_cache && (do_save || do_load)) {
                 SRV_INF("%s", "updating prompt cache\n");
 
                 const int64_t t_start = ggml_time_us();
 
                 (void) ensure_kv_resident_for_server("get_available_slot");
 
-                // don't save the slot's state if its context is empty
-                if (tokens.size() > 0) {
+                // don't save the slot's state if its context is empty or came from a cache_prompt=false task
+                if (do_save) {
                     ret->prompt_save(*prompt_cache);
                 }
 
-                if (!ret->prompt_load(*prompt_cache, task.tokens)) {
+                if (!do_load || !ret->prompt_load(*prompt_cache, task.tokens)) {
                     ret->prompt_clear(false);
                 }
 
@@ -2607,6 +2622,8 @@ private:
         }
 
         slot.task = std::make_unique<const server_task>(std::move(task));
+        slot.prompt_cacheable =
+            (slot.task->type == SERVER_TASK_TYPE_COMPLETION && slot.task->params.cache_prompt);
 
         slot.state = slot.task->is_child()
             ? SLOT_STATE_WAIT_OTHER // wait for the parent to process prompt
@@ -3365,6 +3382,7 @@ private:
                         }
                         slot->prompt.tokens.clear(); // KV may already been invalidated?
                         slot->prompt.checkpoints.clear();
+                        slot->prompt_cacheable           = false;
                         slot->kv_snapshot_saved_tokens   = 0;
                         slot->kv_snapshot_prefix_pending = false;
                         send_error(task, "Unable to restore slot, no available space in KV cache or invalid slot save file", ERROR_TYPE_INVALID_REQUEST);
@@ -3387,6 +3405,7 @@ private:
                     tokens.resize(token_count);
                     slot->prompt.tokens.clear();
                     slot->prompt.checkpoints.clear();
+                    slot->prompt_cacheable           = true;
                     slot->kv_snapshot_saved_tokens   = 0;
                     slot->kv_snapshot_prefix_pending = false;
                     slot->prompt.tokens.insert(tokens);

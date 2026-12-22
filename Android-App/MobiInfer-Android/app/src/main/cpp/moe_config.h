@@ -561,4 +561,21 @@ inline bool should_default_enable_pf_probation(bool expert_ready, int prefetch_s
     return expert_ready && prefetch_slots > 0;
 }
 
+// Resolve `common_params::cache_ram_mib` for the Android app runtime.
+// Upstream llama.cpp defaults `cache_ram_mib = 8192` (8 GiB), which sits outside
+// `moe_memory` budgets and can retain 500+ MiB of serialized KV/GDN prompt state
+// on 16-24 GB phones. Disable the RAM prompt cache by default on Android unless
+// explicitly opted in via `runtime.json` (`cache_ram_mib`) or Android system
+// property (`debug.mobiinfer.cache_ram_mib`).
+inline int resolve_android_cache_ram_mib(
+        bool has_config_value, int config_value, int prop_override) {
+    if (prop_override >= 0) {
+        return prop_override;
+    }
+    if (has_config_value) {
+        return std::max(0, config_value);
+    }
+    return 0;
+}
+
 } // namespace mobiinfer

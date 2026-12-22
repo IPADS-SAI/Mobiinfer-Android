@@ -208,6 +208,23 @@ struct pf_delta_bank_ledger {
         cursor = 0;
         chunks.clear();
     }
+
+    // Recycle all chunks from `other` (e.g. Bank 1 -> Bank 0 when collapsing to
+    // single-bank delta mode under low memory) with zero new ION allocations.
+    // Caller MUST synchronize DSP and drain prefill workers first.
+    size_t adopt_chunks_from(pf_delta_bank_ledger & other) {
+        const size_t moved = other.chunks.size();
+        if (moved == 0) {
+            other.reset_all();
+            return 0;
+        }
+        chunks.reserve(chunks.size() + moved);
+        for (const auto & ref : other.chunks) {
+            chunks.push_back(ref);
+        }
+        other.reset_all();
+        return moved;
+    }
 };
 
 // Target delta chunks per bank for async prefill delta-bank preallocation:
@@ -258,6 +275,32 @@ inline int64_t pf_delta_prealloc_safety_floor_kb(
         shrink_low_kb,
         (int64_t) 512 * 1024
     });
+}
+
+// Hard MemAvailable floor enforced on synchronous on-demand delta chunk
+// allocations (`ensure_pf_delta_chunks`). Never passes 0: preserves ~256 MiB
+// hysteresis below the soft single-bank collapse floor (`soft_floor_kb`) and
+// clamps into [min(512 MiB, soft_kb), 1024 MiB] so 12 GB / split-screen
+// devices have margin to finish the in-flight layer and collapse to single-bank
+// cleanly before hard-aborting, while 16 GB+ devices still block allocations
+// before exhausting RAM and crashing CDSP (0x8000040d). Zero-byte
+// chunk_pool_ledger.free borrows remain permitted regardless of this floor.
+inline int64_t pf_delta_sync_hard_floor_kb(
+        int64_t grow_floor_kb, int64_t shrink_low_kb) {
+    const int64_t soft_kb     = pf_delta_prealloc_safety_floor_kb(grow_floor_kb, shrink_low_kb);
+    const int64_t k_hyst_kb   = (int64_t) 256 * 1024;
+    const int64_t k_min_kb    = (int64_t) 512 * 1024;
+    const int64_t k_cap_kb    = (int64_t) 1024 * 1024;
+    const int64_t lowered_kb  = (soft_kb > k_hyst_kb) ? (soft_kb - k_hyst_kb) : 0;
+    const int64_t floor_lo_kb = std::min<int64_t>(k_min_kb, soft_kb);
+    return std::min<int64_t>(k_cap_kb, std::max<int64_t>(floor_lo_kb, lowered_kb));
+}
+
+// Return true when available RAM is too tight to sustain a 2nd ping-pong delta
+// bank (cutting peak temporary delta ION RAM in half by collapsing to Bank 0).
+inline bool pf_delta_should_collapse_single_bank(
+        int64_t avail_kb, int64_t soft_floor_kb, int64_t chunk_kb) {
+    return !pf_delta_prealloc_mem_allows(avail_kb, soft_floor_kb, chunk_kb);
 }
 
 // Merge a layer's layout into a per-buffer-type shared prefill delta group.
