@@ -271,6 +271,13 @@ public:
     ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
 
+    // read-only raw tensor & cell accessors for CLSM cross-model readers (e.g. DSpine2)
+    ggml_tensor * get_k_raw(int32_t il) const;
+    ggml_tensor * get_v_raw(int32_t il) const;
+    bool          get_v_trans() const { return v_trans; }
+    uint32_t      get_kv_alloc_size() const { return get_alloc_size(); }
+    void          get_seq_cells(llama_seq_id seq_id, std::vector<int32_t> & out_cells) const;
+
     // store k_cur and v_cur in the cache based on the provided head location
     ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const;
     ggml_tensor * cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il, const slot_info & sinfo) const;

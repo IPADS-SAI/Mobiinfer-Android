@@ -53,6 +53,7 @@ struct llama_cparams {
     uint32_t kv_paged_init_pages;
 
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
+    bool embeddings_layer_inp_post_hc = false; // qwen4exp: capture post-hc_attn_mix instead of hc_stream_mean
 
     enum llama_context_type ctx_type;
     enum llama_pooling_type pooling_type;

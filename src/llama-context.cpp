@@ -229,8 +229,8 @@ llama_context::llama_context(
 
     cparams.ctx_type          = params.ctx_type;
 
-    if (model.arch == LLM_ARCH_DFLASH) {
-        if (model.tok_embd == nullptr || model.output == nullptr) {
+    if (model.arch == LLM_ARCH_DFLASH || model.arch == LLM_ARCH_DSPINE) {
+        if (model.arch == LLM_ARCH_DSPINE || model.tok_embd == nullptr || model.output == nullptr) {
             if (params.ctx_other == nullptr) {
                 throw std::runtime_error(model.arch_name() + " requires ctx_other to be set (this warning is normal during memory fitting)");
             }
@@ -1648,6 +1648,15 @@ void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
 
     // note: without this reserve, the draft acceptance drops to zero. not sure why - this is unexpected
     sched_need_reserve = true;
+}
+
+void llama_context::set_embeddings_layer_inp_post_hc(bool value) {
+    LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
+
+    if (cparams.embeddings_layer_inp_post_hc != value) {
+        cparams.embeddings_layer_inp_post_hc = value;
+        sched_need_reserve = true;
+    }
 }
 
 void llama_context::set_aux_head(uint32_t n_rows) {
@@ -3881,12 +3890,23 @@ void llama_context::decode_extract_embeddings(ggml_tensor * t_embd, const llama_
                 // extract token embeddings
                 GGML_ASSERT(embd.data != nullptr);
                 const uint32_t n_embd_out = hparams.n_embd_out();
+                const uint32_t row_width  = (uint32_t) t_embd->ne[0];
                 float * embd_out = embd.data + n_outputs_prev*n_embd_out;
 
                 if (n_outputs) {
                     GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                     GGML_ASSERT((n_outputs_prev + n_outputs)*n_embd_out <= (int64_t) embd.size);
-                    ggml_backend_tensor_get_async(backend_embd, t_embd, embd_out, 0, n_outputs*n_embd_out*sizeof(float));
+                    GGML_ASSERT(row_width <= n_embd_out);
+                    if (row_width == n_embd_out) {
+                        ggml_backend_tensor_get_async(backend_embd, t_embd, embd_out, 0, n_outputs*n_embd_out*sizeof(float));
+                    } else {
+                        for (int64_t r = 0; r < n_outputs; ++r) {
+                            ggml_backend_tensor_get_async(backend_embd, t_embd,
+                                    embd_out + r*n_embd_out,
+                                    (size_t) r*row_width*sizeof(float),
+                                    (size_t) row_width*sizeof(float));
+                        }
+                    }
                 }
             } break;
         case LLAMA_POOLING_TYPE_MEAN:
@@ -5004,6 +5024,9 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         }
         return std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors());
     }
+    if (model.arch == LLM_ARCH_DSPINE) {
+        return std::max<uint32_t>(4096u, 16u * model.n_tensors());
+    }
     uint32_t res = std::max<uint32_t>(1024u, (model.hparams.dflash_selector_rank ? 12u : 8u)*model.n_tensors());
     for (const auto & lora : model.loras) {
         res += lora->get_n_nodes();
@@ -5147,6 +5170,15 @@ llm_graph_params llama_context::graph_params(
         /*.a4_block_rows=*/ dflash_a4_state.block_rows,
         /*.dflash_fused_inject =*/ !reserve && dflash_fused_inject,
         /*.embeddings_layer_inp_skip =*/ !reserve && embeddings_layer_inp_skip,
+        /*.dspine_active        =*/ !reserve && dspine_step_state.active,
+        /*.dspine_qsa_n_kv      =*/ dspine_step_state.qsa_n_kv,
+        /*.dspine_tail_steps    =*/ dspine_step_state.tail_steps,
+        /*.dspine_pass1_topk    =*/ dspine_step_state.pass1_topk,
+        /*.dspine_no_bridge     =*/ dspine_step_state.no_bridge,
+        /*.dspine_use_ext_clsm  =*/ dspine_step_state.use_ext_clsm,
+        /*.dspine_capture_debug =*/ dspine_step_state.capture_debug,
+        /*.dspine_has_gdn_state =*/ dspine_step_state.has_gdn_state,
+        /*.dspine_gdn_cell      =*/ dspine_step_state.gdn_cell,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
@@ -7933,6 +7965,12 @@ void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool valu
 void llama_set_embeddings_layer_inp_skip(llama_context * ctx, bool skip) {
     if (ctx) {
         ctx->set_embeddings_layer_inp_skip(skip);
+    }
+}
+
+void llama_set_embeddings_layer_inp_post_hc(llama_context * ctx, bool value) {
+    if (ctx) {
+        ctx->set_embeddings_layer_inp_post_hc(value);
     }
 }
 

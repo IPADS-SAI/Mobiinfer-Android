@@ -1949,7 +1949,10 @@ private:
                           COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != params_base.speculative.types.end() ||
                 std::find(params_base.speculative.types.begin(),
                           params_base.speculative.types.end(),
-                          COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) != params_base.speculative.types.end();
+                          COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) != params_base.speculative.types.end() ||
+                std::find(params_base.speculative.types.begin(),
+                          params_base.speculative.types.end(),
+                          COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE) != params_base.speculative.types.end();
             const int32_t dft_n_swa = !cparams.swa_full ? llama_model_n_swa(model_dft.get()) : 0;
             dft_n_swa_active = dft_n_swa;
             dft_all_swa = (dft_n_swa > 0 && llama_model_is_all_swa(model_dft.get()))

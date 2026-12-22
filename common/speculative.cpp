@@ -48,6 +48,7 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
     {"draft-mtp",     COMMON_SPECULATIVE_TYPE_DRAFT_MTP},
     {"draft-dflash",  COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH},
     {"draft-dspark",  COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK},
+    {"draft-dspine",  COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE},
     {"ngram-simple",  COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE},
     {"ngram-map-k",   COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
     {"ngram-map-k4v", COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
@@ -3549,6 +3550,267 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     }
 };
 
+// ===========================================================================
+// DSpine2 speculative implementation (zero-KV CLSM + QSP-Bridge + CausalTail)
+// ===========================================================================
+struct common_speculative_impl_draft_dspine : public common_speculative_impl {
+    common_params_speculative_draft params;
+
+    int32_t n_embd        = 0;
+    int32_t num_proposals = 7;
+    std::vector<uint32_t> aux_cap_lids; // target capture layers (target_layer_ids[i] + 1)
+    uint32_t gdn_lid_0 = 34;
+    uint32_t gdn_lid_1 = 38;
+
+    struct seq_state {
+        bool valid_prev = false;
+        std::vector<float> h_prev;     // [n_embd]
+        std::vector<float> aux_prev;   // [5 * n_embd]
+        std::vector<float> gdn_bnd_34; // [3 * n_embd]
+        std::vector<float> gdn_bnd_38; // [3 * n_embd]
+        int32_t gdn_bnd_valid[3] = { 0, 0, 0 };
+        llama_pos last_pos = -1;
+    };
+
+    std::vector<seq_state> seq_states;
+
+    common_speculative_impl_draft_dspine(const common_params_speculative & params, uint32_t n_seq)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE, n_seq)
+        , params(params.draft)
+    {
+        auto * ctx_dft = this->params.ctx_dft;
+        auto * ctx_tgt = this->params.ctx_tgt;
+        if (!ctx_dft || !ctx_tgt) {
+            throw std::invalid_argument("draft-dspine requires both target and draft contexts");
+        }
+
+        const auto * model_dft = llama_get_model(ctx_dft);
+        const auto * model_tgt = llama_get_model(ctx_tgt);
+        if (!llama_model_is_dspine(model_dft)) {
+            throw std::invalid_argument("draft-dspine requires a DSpine2 GGUF draft model");
+        }
+
+        n_embd        = llama_model_n_embd(model_tgt);
+        num_proposals = llama_model_dspine_num_proposals(model_dft);
+        if (this->params.n_max <= 0 || this->params.n_max > num_proposals) {
+            this->params.n_max = num_proposals;
+        }
+
+        // Capture layers are target_layer_ids[i] + 1 (default [19,23,27,31,35] -> [20,24,28,32,36])
+        const std::array<int32_t, 5> src_lids = { 19, 23, 27, 31, 35 };
+        for (int i = 0; i < 5; ++i) {
+            aux_cap_lids.push_back((uint32_t) (src_lids[i] + 1));
+        }
+
+        uint32_t n_gdn = 0;
+        const int32_t * gdn_lids = llama_model_dspine_gdn_target_layers(model_dft, &n_gdn);
+        if (gdn_lids && n_gdn >= 2) {
+            std::vector<int32_t> uniq;
+            for (uint32_t i = 0; i < n_gdn; ++i) {
+                if (gdn_lids[i] >= 0 && std::find(uniq.begin(), uniq.end(), gdn_lids[i]) == uniq.end()) {
+                    uniq.push_back(gdn_lids[i]);
+                }
+            }
+            if (uniq.size() >= 2) {
+                gdn_lid_0 = (uint32_t) uniq[0];
+                gdn_lid_1 = (uint32_t) uniq[1];
+            }
+        }
+
+        // Configure target post-HC layer-input capture on {20,24,28,32,36} U {34,38} + final post-HC embeddings
+        llama_set_embeddings(ctx_tgt, true);
+        llama_set_embeddings_layer_inp_post_hc(ctx_tgt, true);
+        for (uint32_t lid : aux_cap_lids) {
+            llama_set_embeddings_layer_inp(ctx_tgt, lid, true);
+        }
+        llama_set_embeddings_layer_inp(ctx_tgt, gdn_lid_0, true);
+        llama_set_embeddings_layer_inp(ctx_tgt, gdn_lid_1, true);
+        llama_sched_reserve(ctx_tgt);
+
+        seq_states.resize(n_seq);
+        for (auto & st : seq_states) {
+            st.h_prev.assign((size_t) n_embd, 0.0f);
+            st.aux_prev.assign((size_t) 5 * n_embd, 0.0f);
+            st.gdn_bnd_34.assign((size_t) 3 * n_embd, 0.0f);
+            st.gdn_bnd_38.assign((size_t) 3 * n_embd, 0.0f);
+        }
+
+        LOG_INF("%s: adding speculative implementation 'draft-dspine'\n", __func__);
+        LOG_INF("%s: - num_proposals=%d, n_max=%d, gdn_lids=[%u, %u]\n",
+                __func__, num_proposals, this->params.n_max, gdn_lid_0, gdn_lid_1);
+    }
+
+    bool need_embd() const override { return true; }
+    bool can_defer_process() const override { return true; }
+
+    void reset_seq(llama_seq_id seq_id) {
+        if (seq_id < 0 || (size_t) seq_id >= seq_states.size()) {
+            return;
+        }
+        auto & st = seq_states[seq_id];
+        st.valid_prev = false;
+        st.last_pos   = -1;
+        std::fill(st.h_prev.begin(), st.h_prev.end(), 0.0f);
+        std::fill(st.aux_prev.begin(), st.aux_prev.end(), 0.0f);
+        std::fill(st.gdn_bnd_34.begin(), st.gdn_bnd_34.end(), 0.0f);
+        std::fill(st.gdn_bnd_38.begin(), st.gdn_bnd_38.end(), 0.0f);
+        st.gdn_bnd_valid[0] = st.gdn_bnd_valid[1] = st.gdn_bnd_valid[2] = 0;
+    }
+
+    void begin(llama_seq_id seq_id, const llama_tokens & /*prompt*/) override {
+        reset_seq(seq_id);
+    }
+
+    bool process(const llama_batch & batch) override {
+        return process_rows(batch, nullptr);
+    }
+
+    bool process_rows(const llama_batch & batch, const int32_t * src_rows) override {
+        if (batch.n_tokens <= 0) {
+            return true;
+        }
+
+        auto * ctx_tgt = this->params.ctx_tgt;
+        const size_t H = (size_t) n_embd;
+
+        std::array<const float *, 5> aux_ptrs = {};
+        for (int t = 0; t < 5; ++t) {
+            aux_ptrs[t] = llama_get_embeddings_layer_inp(ctx_tgt, aux_cap_lids[t]);
+            if (!aux_ptrs[t]) {
+                return false;
+            }
+        }
+        const float * gdn34_ptr = llama_get_embeddings_layer_inp(ctx_tgt, gdn_lid_0);
+        const float * gdn38_ptr = llama_get_embeddings_layer_inp(ctx_tgt, gdn_lid_1);
+        if (!gdn34_ptr || !gdn38_ptr) {
+            return false;
+        }
+
+        // Group batch row indices by seq_id
+        std::map<llama_seq_id, std::vector<int32_t>> seq_rows;
+        for (int32_t r = 0; r < batch.n_tokens; ++r) {
+            const int32_t n_sid = batch.n_seq_id ? batch.n_seq_id[r] : 1;
+            for (int32_t s = 0; s < n_sid; ++s) {
+                const llama_seq_id sid = (batch.seq_id && batch.seq_id[r]) ? batch.seq_id[r][s] : 0;
+                if (sid >= 0 && (size_t) sid < seq_states.size()) {
+                    seq_rows[sid].push_back(r);
+                }
+            }
+        }
+
+        for (const auto & kv : seq_rows) {
+            const llama_seq_id sid = kv.first;
+            const auto & rows = kv.second;
+            if (rows.empty()) {
+                continue;
+            }
+            auto & st = seq_states[sid];
+
+            // Detect fresh prompt start (pos == 0)
+            if (batch.pos && batch.pos[rows.front()] == 0) {
+                reset_seq(sid);
+            }
+
+            // Update 3-token rolling GDN boundary rings from the last min(3, rows.size()) tokens
+            const size_t n_push = std::min<size_t>(3, rows.size());
+            if (n_push == 3) {
+                for (size_t k = 0; k < 3; ++k) {
+                    const int32_t r = rows[rows.size() - 3 + k];
+                    const int32_t sr = src_rows ? src_rows[r] : r;
+                    std::memcpy(st.gdn_bnd_34.data() + k * H, gdn34_ptr + (size_t) sr * H, H * sizeof(float));
+                    std::memcpy(st.gdn_bnd_38.data() + k * H, gdn38_ptr + (size_t) sr * H, H * sizeof(float));
+                    st.gdn_bnd_valid[k] = 1;
+                }
+            } else {
+                const size_t keep = 3 - n_push;
+                std::memmove(st.gdn_bnd_34.data(), st.gdn_bnd_34.data() + n_push * H, keep * H * sizeof(float));
+                std::memmove(st.gdn_bnd_38.data(), st.gdn_bnd_38.data() + n_push * H, keep * H * sizeof(float));
+                for (size_t k = 0; k < keep; ++k) {
+                    st.gdn_bnd_valid[k] = st.gdn_bnd_valid[k + n_push];
+                }
+                for (size_t k = 0; k < n_push; ++k) {
+                    const int32_t r = rows[rows.size() - n_push + k];
+                    const int32_t sr = src_rows ? src_rows[r] : r;
+                    std::memcpy(st.gdn_bnd_34.data() + (keep + k) * H, gdn34_ptr + (size_t) sr * H, H * sizeof(float));
+                    std::memcpy(st.gdn_bnd_38.data() + (keep + k) * H, gdn38_ptr + (size_t) sr * H, H * sizeof(float));
+                    st.gdn_bnd_valid[keep + k] = 1;
+                }
+            }
+
+            // Capture last row's aux_prev[0..4] and h_prev (when logits/embeddings are enabled for that row)
+            const int32_t last_r   = rows.back();
+            const int32_t last_src = src_rows ? src_rows[last_r] : last_r;
+            for (int t = 0; t < 5; ++t) {
+                std::memcpy(st.aux_prev.data() + (size_t) t * H, aux_ptrs[t] + (size_t) last_src * H, H * sizeof(float));
+            }
+            const bool row_has_embd = (batch.logits == nullptr || batch.logits[last_r] != 0);
+            if (row_has_embd) {
+                const float * embd_row = llama_get_embeddings_ith(ctx_tgt, last_src);
+                if (embd_row) {
+                    std::memcpy(st.h_prev.data(), embd_row, H * sizeof(float));
+                    st.valid_prev = true;
+                }
+            }
+            if (batch.pos) {
+                st.last_pos = batch.pos[last_r];
+            }
+        }
+
+        return true;
+    }
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        auto * ctx_dft = this->params.ctx_dft;
+        std::vector<llama_token> buf((size_t) num_proposals);
+
+        for (size_t sid = 0; sid < dparams.size(); ++sid) {
+            auto & dp = dparams[sid];
+            if (!dp.drafting || sid >= seq_states.size()) {
+                continue;
+            }
+            dp.result->clear();
+            const auto & st = seq_states[sid];
+
+            int32_t n_draft = this->params.n_max > 0 ? this->params.n_max : num_proposals;
+            if (dp.n_max > 0) {
+                n_draft = std::min(n_draft, dp.n_max);
+            }
+            n_draft = std::min(n_draft, num_proposals);
+            if (n_draft <= 0) {
+                continue;
+            }
+
+            llama_dspine_step_input inp = {};
+            inp.anc_tok    = dp.id_last;
+            inp.anc_pos    = dp.n_past;
+            inp.seq_id     = (llama_seq_id) sid;
+            inp.valid_prev = st.valid_prev;
+            inp.h_prev     = st.valid_prev ? st.h_prev.data() : nullptr;
+            inp.aux_prev   = st.valid_prev ? st.aux_prev.data() : nullptr;
+            inp.gdn_bnd_34 = st.gdn_bnd_34.data();
+            inp.gdn_bnd_38 = st.gdn_bnd_38.data();
+            for (int k = 0; k < 3; ++k) {
+                inp.gdn_bnd_valid[k] = st.gdn_bnd_valid[k];
+            }
+            inp.qsa_n_kv      = -1; // read directly from live target KV cells
+            inp.use_ext_clsm  = false;
+            inp.tail_steps    = -1; // default (or LLAMA_DSPINE_TAIL_STEPS env override)
+            inp.pass1_topk    = -1; // default (or LLAMA_DSPINE_TOPK_CAND env override)
+            inp.no_bridge     = false;
+            inp.capture_debug = false;
+
+            const int32_t n_out = llama_dspine_draft_step(ctx_dft, &inp, buf.data(), num_proposals);
+            if (n_out > 0) {
+                const int32_t n_take = std::min(n_out, n_draft);
+                dp.result->assign(buf.begin(), buf.begin() + n_take);
+            }
+        }
+    }
+
+    void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
+    }
+};
+
 struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     common_params_speculative_draft params; // reuses the draft-model params slot (ctx_tgt/ctx_dft)
 
@@ -4474,6 +4736,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:     return "draft-mtp";
         case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:  return "draft-dflash";
         case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:  return "draft-dspark";
+        case COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE:  return "draft-dspine";
         case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:  return "ngram-simple";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:   return "ngram-map-k";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V: return "ngram-map-k4v";
@@ -4528,6 +4791,7 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
             case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE:
                 n_max = std::max(n_max, std::max(0, spec->draft.n_max));
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
@@ -4568,8 +4832,13 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         bool has_draft_mtp    = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_MTP))    && params.draft.ctx_dft != nullptr;
         bool has_draft_dflash = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)) && params.draft.ctx_dft != nullptr;
         bool has_draft_dspark = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK)) && params.draft.ctx_dft != nullptr;
+        bool has_draft_dspine = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE)) && params.draft.ctx_dft != nullptr;
 
-
+        if (!has_draft_dspine && params.draft.ctx_dft != nullptr &&
+            llama_model_is_dspine(llama_get_model(params.draft.ctx_dft))) {
+            has_draft_dspine = true;
+            has_draft_simple = false;
+        }
 
         bool has_ngram_cache   = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_NGRAM_CACHE));
         bool has_ngram_simple  = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE));
@@ -4578,7 +4847,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         bool has_ngram_mod     = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_NGRAM_MOD));
 
         // when adding a new type - update here the logic above
-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 11);
+        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 12);
 
         // this list here defines the priority of the speculators
         // the one with highest priority are listed first
@@ -4605,7 +4874,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 has_draft_simple = false;
             }
         } else if (has_draft_model_path && !has_draft_mtp && !has_draft_eagle3 &&
-                   !has_draft_dflash && !has_draft_dspark) {
+                   !has_draft_dflash && !has_draft_dspark && !has_draft_dspine) {
             LOG_WRN("%s: draft model is specified but 'draft' speculative type is not explicitly enabled - enabling it\n", __func__);
             has_draft_simple = true;
         }
@@ -4624,6 +4893,9 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         }
         if (has_draft_dspark) {
             configs.push_back(common_speculative_config(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK, params));
+        }
+        if (has_draft_dspine) {
+            configs.push_back(common_speculative_config(COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE, params));
         }
     }
 
@@ -4652,6 +4924,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK: {
                 impls.push_back(std::make_unique<common_speculative_impl_draft_dflash>(
                         config.params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK));
+                break;
+            }
+            case COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE: {
+                impls.push_back(std::make_unique<common_speculative_impl_draft_dspine>(config.params, n_seq));
                 break;
             }
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE: {

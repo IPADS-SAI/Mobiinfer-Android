@@ -973,6 +973,9 @@ void llm_graph_result::reset() {
     dflash_sel_logit_scale = 0.0f;
     t_dspark_sl_tokens = nullptr;
     t_dspark_sl_logits = nullptr;
+    t_dspine_tokens    = nullptr;
+    t_dspine_h_raw     = nullptr;
+    t_dspine_p1_logits = nullptr;
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
     t_h_pre_norm  = nullptr;

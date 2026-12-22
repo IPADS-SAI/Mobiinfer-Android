@@ -710,6 +710,17 @@ struct llm_graph_params {
     // Skip building & extracting target embeddings_layer_inp tensors (e.g., lossless SWA-masked prefix).
     bool    embeddings_layer_inp_skip = false;
 
+    // DSpine2 step topology parameters (participate in graph reuse)
+    bool    dspine_active        = false;
+    int32_t dspine_qsa_n_kv      = 0;
+    int32_t dspine_tail_steps    = 0;
+    int32_t dspine_pass1_topk    = 0;
+    bool    dspine_no_bridge     = false;
+    bool    dspine_use_ext_clsm  = false;
+    bool    dspine_capture_debug = false;
+    bool    dspine_has_gdn_state = false;
+    int32_t dspine_gdn_cell      = -1;
+
     std::map<llama_seq_id, llama_sampler *> samplers;
 
     static bool samplers_equal(
@@ -832,6 +843,15 @@ struct llm_graph_params {
             a4_block_rows == other.a4_block_rows &&
             dflash_fused_inject == other.dflash_fused_inject &&
             embeddings_layer_inp_skip == other.embeddings_layer_inp_skip &&
+            dspine_active == other.dspine_active &&
+            dspine_qsa_n_kv == other.dspine_qsa_n_kv &&
+            dspine_tail_steps == other.dspine_tail_steps &&
+            dspine_pass1_topk == other.dspine_pass1_topk &&
+            dspine_no_bridge == other.dspine_no_bridge &&
+            dspine_use_ext_clsm == other.dspine_use_ext_clsm &&
+            dspine_capture_debug == other.dspine_capture_debug &&
+            dspine_has_gdn_state == other.dspine_has_gdn_state &&
+            dspine_gdn_cell == other.dspine_gdn_cell &&
             cross == other.cross;
     }
 };
@@ -854,6 +874,9 @@ public:
     ggml_tensor * get_dflash_sel_gate () const { return t_dflash_sel_gate; }
     ggml_tensor * get_dspark_sl_tokens() const { return t_dspark_sl_tokens; }
     ggml_tensor * get_dspark_sl_logits() const { return t_dspark_sl_logits; }
+    ggml_tensor * get_dspine_tokens()    const { return t_dspine_tokens; }
+    ggml_tensor * get_dspine_h_raw()     const { return t_dspine_h_raw; }
+    ggml_tensor * get_dspine_p1_logits() const { return t_dspine_p1_logits; }
     ggml_tensor * get_embd()        const { return t_embd; }
     // [诊断] 输入 embedding（token 路径是 get_rows(tok_embd)，embedding 路径就是喂进来的张量）。
     // 供 llama_model_token_embd() 的等值性测试取真值用，默认不参与任何正常路径。
@@ -900,6 +923,9 @@ public:
     float         dflash_sel_logit_scale = 0.0f;
     ggml_tensor * t_dspark_sl_tokens = nullptr; // I32 [n_tokens] (DSpark shortlist argmax global token IDs)
     ggml_tensor * t_dspark_sl_logits = nullptr; // F32 [n_tokens] (DSpark shortlist argmax winning logits)
+    ggml_tensor * t_dspine_tokens    = nullptr; // I32 [num_proposals] (DSpine2 drafted token IDs)
+    ggml_tensor * t_dspine_h_raw     = nullptr; // F32 [n_embd, num_proposals] (optional parity debug)
+    ggml_tensor * t_dspine_p1_logits = nullptr; // F32 [n_vocab_head, num_proposals] (optional parity debug)
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_h_pre_norm  = nullptr; // [n_embd, n_outputs] hidden state before final output norm

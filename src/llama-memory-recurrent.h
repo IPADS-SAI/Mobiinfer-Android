@@ -110,6 +110,25 @@ public:
 
     void set_rs_idx(llama_seq_id seq_id, uint32_t idx);
 
+    // Find the live state cell index for seq_id in s_l (or -1 if absent).
+    int32_t find_seq_cell(llama_seq_id seq_id) const {
+        if (deferred_gdn_commit) {
+            for (uint32_t i = 0; i < cells.size(); ++i) {
+                if (cells[i].has_seq_id(seq_id)) {
+                    return 0;
+                }
+            }
+            return -1;
+        }
+        const uint32_t base = (seq_id >= 0 && (size_t) seq_id < rs_idx.size()) ? rs_idx[seq_id] * size : 0;
+        for (uint32_t i = 0; i < cells.size(); ++i) {
+            if (cells[i].has_seq_id(seq_id)) {
+                return (int32_t) (base + i);
+            }
+        }
+        return -1;
+    }
+
     // computed before each graph build
     uint32_t n = 0;
 

@@ -45,6 +45,38 @@ struct llama_dflash_a4_state {
     std::vector<int32_t> ids_shared; // [n_pool] vocab rows of the shared 2nd/3rd pool
 };
 
+// Mutable per-step state of DSpine2 draft execution, owned by the draft context.
+struct llama_dspine_step_state {
+    bool         active        = false;
+    bool         valid_prev    = false;
+    int32_t      anc_tok       = 0;
+    int32_t      anc_pos       = 0;
+    llama_seq_id seq_id        = 0;
+    int32_t      tail_steps    = 7;
+    int32_t      pass1_topk    = 1024;
+    bool         no_bridge     = false;
+    bool         use_ext_clsm  = false;
+    bool         capture_debug = false;
+    int32_t      qsa_n_kv      = 0;
+    bool         has_gdn_state = false;
+    int32_t      gdn_cell      = -1;
+
+    std::vector<float> h_prev;        // [n_embd]
+    std::vector<float> aux_prev;      // [n_embd * 5]
+    std::vector<float> gdn_bnd_34;    // [n_embd * 3]
+    std::vector<float> gdn_bnd_38;    // [n_embd * 3]
+    int32_t            gdn_bnd_valid[3] = { 0, 0, 0 };
+
+    std::array<std::vector<int32_t>, 5> qsa_sel_slots;
+    std::array<const float *, 5>        qsa_k_ext = {};
+    std::array<const float *, 5>        qsa_v_ext = {};
+    std::array<const float *, 2>        gdn_s_ext = {};
+
+    std::vector<int32_t> out_tokens;
+    std::vector<float>   debug_h_raw;
+    std::vector<float>   debug_p1_logits;
+};
+
 // "memory" as in abstract memory for the context
 struct llama_memory_i;
 struct llama_memory_context_i;
@@ -154,6 +186,7 @@ struct llama_context {
     void set_embeddings (bool value);
     void set_embeddings_pre_norm(bool value, bool masked);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
+    void set_embeddings_layer_inp_post_hc(bool enable);
     void set_embeddings_layer_inp_skip(bool skip) { embeddings_layer_inp_skip = skip; }
     bool get_embeddings_layer_inp_skip() const { return embeddings_layer_inp_skip; }
 
@@ -176,6 +209,11 @@ struct llama_context {
     // DFlash draft-pool A4 state, owned by this (draft) context (see src/models/dflash.cpp)
     llama_dflash_a4_state       & dflash_a4()       { return dflash_a4_state; }
     const llama_dflash_a4_state & dflash_a4() const { return dflash_a4_state; }
+
+    // DSpine2 per-step draft state & runner
+    llama_dspine_step_state       & dspine_step()       { return dspine_step_state; }
+    const llama_dspine_step_state & dspine_step() const { return dspine_step_state; }
+    int32_t dspine_draft_step(const llama_dspine_step_input * inp, llama_token * out_tokens, int32_t max_out);
 
     // DFlash2 direct host chain selector
     int32_t dflash_selector_decode_chain(
@@ -559,6 +597,7 @@ private:
 
     // draft-pool A4 arm/graph state, owned by this context
     llama_dflash_a4_state dflash_a4_state;
+    llama_dspine_step_state dspine_step_state;
 
     struct dflash_sel_info {
         std::vector<int32_t> cand;
