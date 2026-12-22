@@ -3576,6 +3576,8 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
         llama_pos last_pos = -1;
     };
 
+    bool tgt_configured = false;
+
     std::vector<seq_state> seq_states;
 
     common_speculative_impl_draft_dspine(const common_params_speculative & params, uint32_t n_seq)
@@ -3594,16 +3596,41 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
             throw std::invalid_argument("draft-dspine requires a DSpine2 GGUF draft model");
         }
 
-        n_embd        = llama_model_n_embd(model_tgt);
+        n_embd = llama_model_n_embd(model_tgt);
+        if (llama_model_n_embd(model_dft) != n_embd) {
+            throw std::invalid_argument("draft-dspine embedding dimension mismatch with target model");
+        }
+        const uint32_t n_tgt_layer = (uint32_t) llama_model_n_layer(model_tgt);
+
         num_proposals = llama_model_dspine_num_proposals(model_dft);
         if (this->params.n_max <= 0 || this->params.n_max > num_proposals) {
             this->params.n_max = num_proposals;
         }
+        const uint32_t tgt_n_rs = llama_n_rs_seq(ctx_tgt);
+        if (tgt_n_rs > 0 && this->params.n_max > (int32_t) tgt_n_rs) {
+            LOG_WRN("%s: clamping draft-dspine n_max from %d to target n_rs_seq=%u to avoid rollback overflow\n",
+                    __func__, this->params.n_max, tgt_n_rs);
+            this->params.n_max = (int32_t) tgt_n_rs;
+        }
 
-        // Capture layers are target_layer_ids[i] + 1 (default [19,23,27,31,35] -> [20,24,28,32,36])
-        const std::array<int32_t, 5> src_lids = { 19, 23, 27, 31, 35 };
-        for (int i = 0; i < 5; ++i) {
-            aux_cap_lids.push_back((uint32_t) (src_lids[i] + 1));
+        // Read GGUF target capture layers (already 1-based shifted, default [20,24,28,32,36])
+        const uint32_t n_aux_lids = llama_model_target_layer_ids_n(model_dft);
+        const int32_t * aux_lids_ptr = llama_model_target_layer_ids(model_dft);
+        if (aux_lids_ptr && n_aux_lids == 5) {
+            for (uint32_t i = 0; i < 5; ++i) {
+                if (aux_lids_ptr[i] < 0 || (uint32_t) aux_lids_ptr[i] >= n_tgt_layer) {
+                    throw std::invalid_argument("draft-dspine target_layer_id out of range for target model");
+                }
+                aux_cap_lids.push_back((uint32_t) aux_lids_ptr[i]);
+            }
+        } else {
+            const std::array<uint32_t, 5> fallback_lids = { 20, 24, 28, 32, 36 };
+            for (uint32_t lid : fallback_lids) {
+                if (lid >= n_tgt_layer) {
+                    throw std::invalid_argument("draft-dspine fallback target_layer_id out of range for target model");
+                }
+                aux_cap_lids.push_back(lid);
+            }
         }
 
         uint32_t n_gdn = 0;
@@ -3620,12 +3647,24 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
                 gdn_lid_1 = (uint32_t) uniq[1];
             }
         }
+        if (gdn_lid_0 >= n_tgt_layer || gdn_lid_1 >= n_tgt_layer) {
+            throw std::invalid_argument("draft-dspine gdn_target_layer out of range for target model");
+        }
 
         uint32_t n_qsa = 0;
         const int32_t * qsa_tgt = llama_model_dspine_qsa_target_layers(model_dft, &n_qsa);
         if (qsa_tgt && n_qsa >= 5) {
             for (int i = 0; i < 5; ++i) {
+                if (qsa_tgt[i] < 0 || (uint32_t) qsa_tgt[i] >= n_tgt_layer) {
+                    throw std::invalid_argument("draft-dspine qsa_target_layer out of range for target model");
+                }
                 qsa_lids[i] = (uint32_t) qsa_tgt[i];
+            }
+        } else {
+            for (uint32_t lid : qsa_lids) {
+                if (lid >= n_tgt_layer) {
+                    throw std::invalid_argument("draft-dspine fallback qsa_target_layer out of range for target model");
+                }
             }
         }
 
@@ -3637,8 +3676,8 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
             }
         }
 
-        // Configure target post-HC layer-input capture on {20,24,28,32,36} U {34,38},
-        // final post-HC embeddings, and sparse QSA indexer top-k capture on {23,27,31,35,39}
+        // Configure target post-HC layer-input capture on aux_cap_lids U {gdn_lid_0, gdn_lid_1},
+        // final post-HC embeddings, and sparse QSA indexer top-k capture on qsa_lids
         llama_set_embeddings(ctx_tgt, true);
         llama_set_embeddings_layer_inp_post_hc(ctx_tgt, true);
         for (uint32_t lid : aux_cap_lids) {
@@ -3651,6 +3690,7 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
                 llama_set_qsa_topk_capture(ctx_tgt, lid, true);
             }
         }
+        tgt_configured = true;
         llama_sched_reserve(ctx_tgt);
 
         // Eagerly stage persistent device-resident token_embd mirror and QSP-Bridge core tables
@@ -3668,6 +3708,24 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
         LOG_INF("%s: adding speculative implementation 'draft-dspine'\n", __func__);
         LOG_INF("%s: - num_proposals=%d, n_max=%d, gdn_lids=[%u, %u]\n",
                 __func__, num_proposals, this->params.n_max, gdn_lid_0, gdn_lid_1);
+    }
+
+    ~common_speculative_impl_draft_dspine() override {
+        if (!tgt_configured || !this->params.ctx_tgt) {
+            return;
+        }
+        auto * ctx_tgt = this->params.ctx_tgt;
+        llama_set_embeddings_layer_inp_post_hc(ctx_tgt, false);
+        for (uint32_t lid : aux_cap_lids) {
+            llama_set_embeddings_layer_inp(ctx_tgt, lid, false);
+        }
+        llama_set_embeddings_layer_inp(ctx_tgt, gdn_lid_0, false);
+        llama_set_embeddings_layer_inp(ctx_tgt, gdn_lid_1, false);
+        if (use_qsa_topk_tap) {
+            for (uint32_t lid : qsa_lids) {
+                llama_set_qsa_topk_capture(ctx_tgt, lid, false);
+            }
+        }
     }
 
     bool need_embd() const override { return true; }
@@ -3691,7 +3749,16 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
         }
     }
 
-    void begin(llama_seq_id seq_id, const llama_tokens & /*prompt*/) override {
+    void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+        if (seq_id < 0 || (size_t) seq_id >= seq_states.size()) {
+            return;
+        }
+        // Preserve prompt-captured target state when process_rows() already populated
+        // the exact prompt tail (matches draft_dflash / draft_mtp lifecycle).
+        const auto & st = seq_states[seq_id];
+        if (st.valid_prev && !prompt.empty() && st.last_pos == (llama_pos) prompt.size() - 1) {
+            return;
+        }
         reset_seq(seq_id);
     }
 

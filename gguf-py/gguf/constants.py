@@ -225,25 +225,6 @@ class Keys:
         SAMPLE_FROM_ANCHOR                = "{arch}.sample_from_anchor"
         HAS_CONFIDENCE_HEAD               = "{arch}.has_confidence_head"
 
-        # dspine2 draft models
-        QSA_TARGET_LAYERS                 = "{arch}.qsa_target_layers"
-        GDN_TARGET_LAYERS                 = "{arch}.gdn_target_layers"
-        GDN_MODES                         = "{arch}.gdn_modes"
-        AUX_FUSION_RANK                   = "{arch}.aux_fusion_rank"
-        CTX_SLOT_RANK                     = "{arch}.ctx_slot_rank"
-        QSP_CORE_K                        = "{arch}.qsp_core_k"
-        QSP_NUM_CLUSTERS                  = "{arch}.qsp_num_clusters"
-        QSP_CLUSTER_CAP                   = "{arch}.qsp_cluster_cap"
-        QSP_TOP_CLUSTERS                  = "{arch}.qsp_top_clusters"
-        QSP_TRANSLATOR_RANK               = "{arch}.qsp_translator_rank"
-        QSP_SPINE_DIM                     = "{arch}.qsp_spine_dim"
-        QSP_NUM_HEADS                     = "{arch}.qsp_num_heads"
-        TAIL_INTERMEDIATE_SIZE            = "{arch}.tail_intermediate_size"
-        TAIL_NUM_HEADS                    = "{arch}.tail_num_heads"
-        PASS1_TOPK_CAND                   = "{arch}.pass1_topk_cand"
-        K_SEL                             = "{arch}.k_sel"
-        W_LOC                             = "{arch}.w_loc"
-
         class Indexer:
             HEAD_COUNT = "{arch}.attention.indexer.head_count"
             KEY_LENGTH = "{arch}.attention.indexer.key_length"

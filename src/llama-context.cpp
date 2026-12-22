@@ -2180,11 +2180,24 @@ struct fw_probe_guard {
 
 llama_graph_layout_epoch llama_context::current_layout_epoch() const {
     const llama_kv_cache * stream_kv = get_attn_kv_cache();
+    uint64_t mem_gen = memory ? memory->buffer_generation() : 0;
+    bool kv_flash = stream_kv && stream_kv->is_flash_streaming();
+    if (model.arch == LLM_ARCH_DSPINE && cparams.ctx_other != nullptr) {
+        // DSpine2 cached graphs reference target KV & recurrent state buffers directly;
+        // fold target buffer_generation() and flash-streaming state into our epoch so
+        // any target paged-KV growth, compaction, or idle eviction invalidates our cache.
+        if (const llama_memory_t tgt_mem = cparams.ctx_other->get_memory()) {
+            mem_gen ^= tgt_mem->buffer_generation();
+        }
+        if (const llama_kv_cache * tgt_kv = cparams.ctx_other->get_attn_kv_cache()) {
+            kv_flash = kv_flash || tgt_kv->is_flash_streaming();
+        }
+    }
     return llama_graph_layout_epoch {
         /* .alloc_gen              = */ sched     ? ggml_backend_sched_get_alloc_gen(sched.get()) : 0,
-        /* .mem_storage_gen        = */ memory    ? memory->buffer_generation()                   : 0,
+        /* .mem_storage_gen        = */ mem_gen,
         /* .moe_window_gen         = */ moe_slots ? moe_slots->window_generation()                : 0,
-        /* .kv_flash_active        = */ stream_kv && stream_kv->is_flash_streaming(),
+        /* .kv_flash_active        = */ kv_flash,
         /* .elastic_compute_active = */ elastic_compute_grown,
     };
 }
@@ -4317,8 +4330,16 @@ void llama_context::extract_qsa_topk(
         }
         const uint32_t width = (uint32_t) t->ne[0];
         auto & out = qsa_topk_out[il];
+        if (n_outputs_prev > 0 && out.width != 0 && out.width != width) {
+            // Mid-batch width change (e.g. dense -> sparse transition across ubatches); skip safely.
+            continue;
+        }
         const size_t need = (size_t) n_outputs_all * (size_t) width;
         if (out.data.size() < need) {
+            if (out.data.capacity() < need && sched) {
+                // Synchronize any in-flight async D2H copies into out.data before reallocating.
+                ggml_backend_sched_synchronize(sched.get());
+            }
             out.data.resize(need);
         }
         out.width  = width;

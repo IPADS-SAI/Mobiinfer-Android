@@ -87,6 +87,53 @@ ggml_tensor * build_rms_norm_w(
     return ggml_mul(ctx0, ggml_rms_norm(ctx0, x, eps), w);
 }
 
+int32_t resolve_dspine_gdn_lid0(const std::vector<int32_t> & gdn_target_layers) {
+    for (int32_t lid : gdn_target_layers) {
+        if (lid >= 0) {
+            return lid;
+        }
+    }
+    return 34;
+}
+
+void ensure_dspine_env_loaded(llama_dspine_step_state & st) {
+    if (st.env_cfg.loaded) {
+        return;
+    }
+    st.env_cfg.loaded = true;
+    auto parse_opt_int = [](const char * name, int32_t fallback) -> int32_t {
+        const char * s = std::getenv(name);
+        if (!s || !*s) {
+            return fallback;
+        }
+        char * end = nullptr;
+        const long v = std::strtol(s, &end, 10);
+        return (end != s && *end == '\0') ? (int32_t) v : fallback;
+    };
+    st.env_cfg.tail_steps_ovr = parse_opt_int("LLAMA_DSPINE_TAIL_STEPS", -1);
+    st.env_cfg.topk_cand_ovr  = parse_opt_int("LLAMA_DSPINE_TOPK_CAND",   0);
+    st.env_cfg.no_bridge_ovr  = parse_opt_int("LLAMA_DSPINE_NO_BRIDGE",   0) != 0;
+    st.env_cfg.qsa_fa_ovr     = parse_opt_int("LLAMA_DSPINE_QSA_FA",     -1);
+    st.env_cfg.qsa_bucket     = parse_opt_int("LLAMA_DSPINE_QSA_BUCKET",  1) != 0;
+
+    if (const char * env_e = std::getenv("LLAMA_DSPINE_EMB_ON_DEV")) {
+        if (std::strcmp(env_e, "0") == 0 || std::strcmp(env_e, "off") == 0) {
+            st.env_cfg.emb_on_dev = false;
+        }
+    }
+    if (const char * env_ct = std::getenv("LLAMA_DSPINE_CORE_TYPE")) {
+        if (std::strcmp(env_ct, "off") == 0 || std::strcmp(env_ct, "0") == 0) {
+            st.env_cfg.core_cache_off = true;
+        } else if (std::strcmp(env_ct, "f16") == 0 || std::strcmp(env_ct, "F16") == 0) {
+            st.env_cfg.core_type_ovr = GGML_TYPE_F16;
+        } else if (std::strcmp(env_ct, "q8_0") == 0 || std::strcmp(env_ct, "Q8_0") == 0) {
+            st.env_cfg.core_type_ovr = GGML_TYPE_Q8_0;
+        } else if (std::strcmp(env_ct, "q4_0") == 0 || std::strcmp(env_ct, "Q4_0") == 0) {
+            st.env_cfg.core_type_ovr = GGML_TYPE_Q4_0;
+        }
+    }
+}
+
 // Graph input carrier for one DSpine2 draft step (single sequence, B = num_proposals = 7)
 class llm_graph_input_dspine : public llm_graph_input_i {
 public:
@@ -648,9 +695,10 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
             ggml_set_input(inp->t_qsa_cells[li]);
         }
     }
+    const int32_t gdn_lid_0 = resolve_dspine_gdn_lid0(ds.gdn_target_layers);
     if (!use_ext && has_gdn && tgt_recr != nullptr) {
-        ggml_tensor * s34 = tgt_recr->s_l.at(34);
-        if (params.dspine_gdn_from_snap || (s34 != nullptr && s34->ne[1] > 1)) {
+        ggml_tensor * s0_ref = ((size_t) gdn_lid_0 < tgt_recr->s_l.size()) ? tgt_recr->s_l[gdn_lid_0] : nullptr;
+        if (params.dspine_gdn_from_snap || (s0_ref != nullptr && s0_ref->ne[1] > 1)) {
             inp->t_gdn_rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4096);
             ggml_set_input(inp->t_gdn_rows);
         }
@@ -729,7 +777,7 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
 
     ggml_tensor * s0_cached[2] = { nullptr, nullptr };
     auto get_gdn_state = [&](int32_t target_lid) -> ggml_tensor * {
-        const int gi = (target_lid == 34) ? 0 : 1;
+        const int gi = (target_lid == gdn_lid_0) ? 0 : 1;
         if (s0_cached[gi] != nullptr) {
             return s0_cached[gi];
         }
@@ -918,7 +966,7 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
         // 2B. CLSM GDN Reader (L2: readonly, L3 & L4: inblock_wy) + CLSM Gate
         if (gmode > 0) {
             const int32_t g_lid = ds.gdn_target_layers[li];
-            ggml_tensor * bnd_x = (g_lid == 34) ? inp->t_gdn_bnd_34 : inp->t_gdn_bnd_38; // [H, 3]
+            ggml_tensor * bnd_x = (g_lid == gdn_lid_0) ? inp->t_gdn_bnd_34 : inp->t_gdn_bnd_38; // [H, 3]
             ggml_tensor * s0    = get_gdn_state(g_lid); // [128(K), 128(V), 32(H), 1]
 
             ggml_tensor * q_bnd  = ggml_mul_mat(ctx0, dl.gdn_q_proj, bnd_x); // [2048, 3]
@@ -1323,26 +1371,26 @@ bool llama_context::dspine_ensure_core_cache(const llama_model * model_tgt) {
     // - Quantized drafts (e.g. Q4_0) default to Q4_0 (~18 MiB total for lm_core + emb_core_t, 7x less DDR BW than F32)
     // - Full-precision drafts (F16/BF16/F32) default to F16 (~64 MiB total, exact F16 parity)
     // - LLAMA_DSPINE_CORE_TYPE=off|f16|q8_0|q4_0 overrides cleanly for A/B benchmarking.
+    ensure_dspine_env_loaded(st);
     const ggml_type wq_type = (!model.layers.empty() && model.layers[0].wq) ? model.layers[0].wq->type : GGML_TYPE_F16;
     const bool draft_is_fp = (wq_type == GGML_TYPE_F16 || wq_type == GGML_TYPE_BF16 || wq_type == GGML_TYPE_F32);
     ggml_type want_type = draft_is_fp ? GGML_TYPE_F16 : GGML_TYPE_Q4_0;
 
-    if (const char * env_ct = std::getenv("LLAMA_DSPINE_CORE_TYPE")) {
-        if (std::strcmp(env_ct, "off") == 0 || std::strcmp(env_ct, "0") == 0) {
-            st.t_lm_core    = nullptr;
-            st.t_emb_core_t = nullptr;
-            st.core_buf.reset();
-            st.core_ctx.reset();
-            st.core_tgt_model = nullptr;
-            st.core_type      = GGML_TYPE_COUNT;
-            return false;
-        } else if (std::strcmp(env_ct, "f16") == 0 || std::strcmp(env_ct, "F16") == 0) {
-            want_type = GGML_TYPE_F16;
-        } else if (std::strcmp(env_ct, "q8_0") == 0 || std::strcmp(env_ct, "Q8_0") == 0) {
-            want_type = GGML_TYPE_Q8_0;
-        } else if (std::strcmp(env_ct, "q4_0") == 0 || std::strcmp(env_ct, "Q4_0") == 0) {
-            want_type = GGML_TYPE_Q4_0;
+    if (st.env_cfg.core_cache_off) {
+        if (st.t_lm_core != nullptr || st.core_buf != nullptr) {
+            synchronize();
+            graph_cache_invalidate();
         }
+        st.t_lm_core      = nullptr;
+        st.t_emb_core_t   = nullptr;
+        st.core_buf.reset();
+        st.core_ctx.reset();
+        st.core_tgt_model = nullptr;
+        st.core_type      = GGML_TYPE_COUNT;
+        return false;
+    }
+    if (st.env_cfg.core_type_ovr != GGML_TYPE_COUNT) {
+        want_type = st.env_cfg.core_type_ovr;
     }
 
     if (st.t_lm_core != nullptr && st.t_emb_core_t != nullptr &&
@@ -1354,52 +1402,63 @@ bool llama_context::dspine_ensure_core_cache(const llama_model * model_tgt) {
     const int64_t H       = model.hparams.n_embd;
     const int64_t core_k  = ds.bridge_core_ids->ne[0];
 
-    // Materialize lm_core [H, core_k] and emb_core_t [core_k, H] once via a tiny 3-node helper graph
-    // on the draft scheduler so quantized or backend-tiled target tables decode transparently.
-    sched_reserve();
+    // Materialize lm_core [H, core_k] and emb_core_t [core_k, H] once via a short-lived local
+    // ggml_backend_sched so the ~192 MiB F32 scratch is freed immediately on return instead of
+    // permanently high-water-marking ctx_dft->sched's compute buffer.
     synchronize();
-    graph_cache_invalidate();
-    ggml_backend_sched_reset(sched.get());
-
-    const size_t meta_bytes = ggml_tensor_overhead() * 16 + ggml_graph_overhead_custom(16, false);
-    std::vector<uint8_t> meta_buf(meta_bytes);
-    ggml_init_params init_p = { meta_buf.size(), meta_buf.data(), /*no_alloc=*/ true };
-    ggml_context_ptr tmp_ctx(ggml_init(init_p));
-    if (!tmp_ctx) {
-        return false;
-    }
-
-    ggml_cgraph * gf = ggml_new_graph_custom(tmp_ctx.get(), 16, false);
-    ggml_tensor * lm_f32    = ggml_get_rows(tmp_ctx.get(), model_tgt->output,   ds.bridge_core_ids); // [H, core_k]
-    ggml_tensor * emb_f32   = ggml_get_rows(tmp_ctx.get(), model_tgt->tok_embd, ds.bridge_core_ids); // [H, core_k]
-    ggml_tensor * emb_t_f32 = ggml_cont(tmp_ctx.get(), ggml_transpose(tmp_ctx.get(), emb_f32));      // [core_k, H]
-    ggml_set_output(lm_f32);
-    ggml_set_output(emb_t_f32);
-    ggml_build_forward_expand(gf, lm_f32);
-    ggml_build_forward_expand(gf, emb_t_f32);
-
-    if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
-        ggml_backend_sched_reset(sched.get());
-        LLAMA_LOG_WARN("%s: failed to allocate helper graph for persistent core tables; falling back to per-step gather\n", __func__);
-        return false;
-    }
-
-    const ggml_status status = graph_compute(gf, /*batched=*/ false);
-    ggml_backend_sched_synchronize(sched.get());
-    if (status != GGML_STATUS_SUCCESS) {
-        ggml_backend_sched_reset(sched.get());
-        LLAMA_LOG_WARN("%s: helper graph compute failed (%d); falling back to per-step gather\n", __func__, (int) status);
-        return false;
-    }
 
     std::vector<float> lm_host((size_t) H * (size_t) core_k);
     std::vector<float> emb_t_host((size_t) core_k * (size_t) H);
-    ggml_backend_tensor_get(lm_f32,    lm_host.data(),    0, lm_host.size()    * sizeof(float));
-    ggml_backend_tensor_get(emb_t_f32, emb_t_host.data(), 0, emb_t_host.size() * sizeof(float));
+    {
+        ggml_backend_sched_ptr tmp_sched(ggml_backend_sched_new(
+                backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
+                32, /*parallel=*/ false, /*op_offload=*/ false));
+        if (!tmp_sched) {
+            LLAMA_LOG_WARN("%s: failed to create temporary scheduler for persistent core tables\n", __func__);
+            return false;
+        }
 
-    // Clear helper graph from scheduler before destroying tmp_ctx
-    ggml_backend_sched_reset(sched.get());
-    graph_cache_invalidate();
+        const size_t meta_bytes = ggml_tensor_overhead() * 16 + ggml_graph_overhead_custom(16, false);
+        std::vector<uint8_t> meta_buf(meta_bytes);
+        ggml_init_params init_p = { meta_buf.size(), meta_buf.data(), /*no_alloc=*/ true };
+        ggml_context_ptr tmp_ctx(ggml_init(init_p));
+        if (!tmp_ctx) {
+            return false;
+        }
+
+        ggml_tensor * src_emb = (st.t_tok_embd_dev != nullptr) ? st.t_tok_embd_dev : model_tgt->tok_embd;
+        ggml_cgraph * gf = ggml_new_graph_custom(tmp_ctx.get(), 16, false);
+        ggml_tensor * lm_f32    = ggml_get_rows(tmp_ctx.get(), model_tgt->output, ds.bridge_core_ids); // [H, core_k]
+        ggml_tensor * emb_f32   = ggml_get_rows(tmp_ctx.get(), src_emb,           ds.bridge_core_ids); // [H, core_k]
+        ggml_tensor * emb_t_f32 = ggml_cont(tmp_ctx.get(), ggml_transpose(tmp_ctx.get(), emb_f32));    // [core_k, H]
+        ggml_set_output(lm_f32);
+        ggml_set_output(emb_t_f32);
+        ggml_build_forward_expand(gf, lm_f32);
+        ggml_build_forward_expand(gf, emb_t_f32);
+
+        if (!ggml_backend_sched_alloc_graph(tmp_sched.get(), gf)) {
+            LLAMA_LOG_WARN("%s: failed to allocate helper graph for persistent core tables; falling back to per-step gather\n", __func__);
+            return false;
+        }
+
+        if (backend_cpu != nullptr) {
+            auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu));
+            auto * set_n_threads = (ggml_backend_set_n_threads_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads");
+            if (set_n_threads) {
+                set_n_threads(backend_cpu, cparams.n_threads);
+            }
+        }
+
+        const ggml_status status = ggml_backend_sched_graph_compute(tmp_sched.get(), gf);
+        ggml_backend_sched_synchronize(tmp_sched.get());
+        if (status != GGML_STATUS_SUCCESS) {
+            LLAMA_LOG_WARN("%s: helper graph compute failed (%d); falling back to per-step gather\n", __func__, (int) status);
+            return false;
+        }
+
+        ggml_backend_tensor_get(lm_f32,    lm_host.data(),    0, lm_host.size()    * sizeof(float));
+        ggml_backend_tensor_get(emb_t_f32, emb_t_host.data(), 0, emb_t_host.size() * sizeof(float));
+    }
 
     // Allocate persistent device weight tensors on the draft layer-0 backend (auto-repacked on Hexagon HTP)
     ggml_backend_dev_t dev = model.dev_layer(0);
@@ -1409,6 +1468,9 @@ bool llama_context::dspine_ensure_core_cache(const llama_model * model_tgt) {
             ? ggml_backend_buffer_get_type(model.layers[0].wq->buffer)
             : ggml_backend_cpu_buffer_type());
 
+    if (st.t_lm_core != nullptr || st.core_buf != nullptr) {
+        graph_cache_invalidate();
+    }
     st.t_lm_core    = nullptr;
     st.t_emb_core_t = nullptr;
     st.core_buf.reset();
@@ -1469,14 +1531,17 @@ bool llama_context::dspine_ensure_tok_embd_dev(const llama_model * model_tgt) {
         return false;
     }
 
-    if (const char * env_e = std::getenv("LLAMA_DSPINE_EMB_ON_DEV")) {
-        if (std::strcmp(env_e, "0") == 0 || std::strcmp(env_e, "off") == 0) {
-            st.t_tok_embd_dev = nullptr;
-            st.emb_buf.reset();
-            st.emb_ctx.reset();
-            st.emb_tgt_model = nullptr;
-            return false;
+    ensure_dspine_env_loaded(st);
+    if (!st.env_cfg.emb_on_dev) {
+        if (st.t_tok_embd_dev != nullptr || st.emb_buf != nullptr) {
+            synchronize();
+            graph_cache_invalidate();
         }
+        st.t_tok_embd_dev = nullptr;
+        st.emb_buf.reset();
+        st.emb_ctx.reset();
+        st.emb_tgt_model = nullptr;
+        return false;
     }
 
     if (st.t_tok_embd_dev != nullptr && st.emb_tgt_model == model_tgt) {
@@ -1503,6 +1568,10 @@ bool llama_context::dspine_ensure_tok_embd_dev(const llama_model * model_tgt) {
     }
 
     const int64_t t_start = ggml_time_us();
+    if (st.t_tok_embd_dev != nullptr || st.emb_buf != nullptr) {
+        synchronize();
+        graph_cache_invalidate();
+    }
     st.t_tok_embd_dev = nullptr;
     st.emb_buf.reset();
     st.emb_ctx.reset();
@@ -1582,42 +1651,30 @@ int32_t llama_context::dspine_draft_step(
     const int32_t n_prop = std::max<int32_t>(1, (int32_t) model.hparams.dflash_block_size - 1);
 
     auto & st = dspine_step_state;
+    ensure_dspine_env_loaded(st);
     st.active        = true;
     st.valid_prev    = inp->valid_prev;
     st.anc_tok       = inp->anc_tok;
     st.anc_pos       = inp->anc_pos;
     st.seq_id        = inp->seq_id;
-    st.no_bridge     = inp->no_bridge;
+    st.no_bridge     = inp->no_bridge || st.env_cfg.no_bridge_ovr;
     st.use_ext_clsm  = inp->use_ext_clsm;
     st.capture_debug = inp->capture_debug;
 
-    auto parse_env_int = [](const char * name, int32_t fallback) -> int32_t {
-        const char * s = std::getenv(name);
-        if (!s || !*s) {
-            return fallback;
-        }
-        char * end = nullptr;
-        const long v = std::strtol(s, &end, 10);
-        return (end != s && *end == '\0') ? (int32_t) v : fallback;
-    };
-
-    int32_t ts = parse_env_int("LLAMA_DSPINE_TAIL_STEPS", inp->tail_steps >= 0 ? inp->tail_steps : n_prop);
+    const int32_t ts_base = inp->tail_steps >= 0 ? inp->tail_steps : n_prop;
+    const int32_t ts      = st.env_cfg.tail_steps_ovr >= 0 ? st.env_cfg.tail_steps_ovr : ts_base;
     st.tail_steps = std::clamp<int32_t>(ts, 0, n_prop);
 
     const int32_t k_meta    = (int32_t) model.hparams.dspine_pass1_topk_cand;
     const int32_t k_default = inp->pass1_topk > 0 ? inp->pass1_topk
             : (inp->capture_debug ? k_meta : std::min<int32_t>(k_meta, 256));
-    const int32_t k_parsed  = parse_env_int("LLAMA_DSPINE_TOPK_CAND", k_default);
-    st.pass1_topk = k_parsed > 0 ? k_parsed : k_default;
-
-    if (parse_env_int("LLAMA_DSPINE_NO_BRIDGE", 0) != 0) {
-        st.no_bridge = true;
-    }
+    st.pass1_topk = st.env_cfg.topk_cand_ovr > 0 ? st.env_cfg.topk_cand_ovr : k_default;
 
     // QSA Flash-Attention mode: 0 = explicit all 5L, 1 = FLASH_ATTN_EXT+sinks on L0-1 + exact lse_kv on L2-4,
     // 2 (default when flash_attn enabled) = FLASH_ATTN_EXT on all 5L (dual-FA norm-ratio lse_kv recovery on L2-4).
     const int32_t default_fa_mode = cparams.flash_attn ? 2 : 0;
-    st.qsa_fa_mode = std::clamp<int32_t>(parse_env_int("LLAMA_DSPINE_QSA_FA", default_fa_mode), 0, 2);
+    const int32_t raw_fa_mode     = st.env_cfg.qsa_fa_ovr >= 0 ? st.env_cfg.qsa_fa_ovr : default_fa_mode;
+    st.qsa_fa_mode = std::clamp<int32_t>(raw_fa_mode, 0, 2);
 
     // Stage device-resident flat token_embd mirror (collapses accelerator<->CPU splits) and
     // pre-materialize persistent QSP-Bridge core tables once on draft backend.
@@ -1674,11 +1731,31 @@ int32_t llama_context::dspine_draft_step(
         GGML_ASSERT(mem_hyb != nullptr);
         const auto * tgt_kv   = mem_hyb->get_mem_attn();
         const auto * tgt_recr = mem_hyb->get_mem_recr();
+        if (tgt_kv->is_flash_streaming()) {
+            // Tier-2 Active Flash KV Streaming keeps KV pages on disk rather than resident in
+            // device RAM, so raw target K/V tensor pointers are unsafe for live CLSM reads.
+            if (!st.flash_stream_warned) {
+                LLAMA_LOG_WARN("%s: target KV cache is in flash-streaming mode; skipping live DSpine2 CLSM draft step\n", __func__);
+                st.flash_stream_warned = true;
+            }
+            st.active = false;
+            return 0;
+        }
 
-        if (inp->qsa_n_kv >= 0 && inp->qsa_sel_slots[0] != nullptr) {
+        bool have_explicit_qsa = (inp->qsa_n_kv >= 0);
+        for (int li = 0; have_explicit_qsa && li < 5; ++li) {
+            if (inp->qsa_n_kv > 0 && inp->qsa_sel_slots[li] == nullptr) {
+                have_explicit_qsa = false;
+            }
+        }
+        if (have_explicit_qsa) {
             st.qsa_n_kv = inp->qsa_n_kv;
             for (int li = 0; li < 5; ++li) {
-                st.qsa_sel_slots[li].assign(inp->qsa_sel_slots[li], inp->qsa_sel_slots[li] + st.qsa_n_kv);
+                if (st.qsa_n_kv > 0) {
+                    st.qsa_sel_slots[li].assign(inp->qsa_sel_slots[li], inp->qsa_sel_slots[li] + st.qsa_n_kv);
+                } else {
+                    st.qsa_sel_slots[li].clear();
+                }
             }
         } else {
             std::vector<int32_t> cells;
@@ -1700,16 +1777,17 @@ int32_t llama_context::dspine_draft_step(
             }
         }
 
+        const int32_t gdn_lid_0 = resolve_dspine_gdn_lid0(model.dspine.gdn_target_layers);
         st.gdn_cell      = tgt_recr->find_seq_cell(inp->seq_id);
         st.has_gdn_state = (st.gdn_cell >= 0 && inp->valid_prev);
-        ggml_tensor * s34_snap = (tgt_recr->s_snap_l.size() > 34) ? tgt_recr->s_snap_l[34] : nullptr;
-        st.gdn_from_snap = (st.has_gdn_state && st.gdn_cell > 0 && s34_snap != nullptr);
+        ggml_tensor * s0_snap = ((size_t) gdn_lid_0 < tgt_recr->s_snap_l.size()) ? tgt_recr->s_snap_l[gdn_lid_0] : nullptr;
+        st.gdn_from_snap = (st.has_gdn_state && st.gdn_cell > 0 && s0_snap != nullptr);
     }
 
     // Bucket QSA prefix KV capacity into fixed power-of-two total-KV tiers so graph reuse hits ~99%
     // across decoding steps instead of rebuilding/reallocating every step as L_c increments.
     auto bucket_qsa_n_kv = [&](int32_t n_kv) -> int32_t {
-        if (inp->use_ext_clsm || n_kv <= 0 || parse_env_int("LLAMA_DSPINE_QSA_BUCKET", 1) == 0) {
+        if (inp->use_ext_clsm || n_kv <= 0 || !st.env_cfg.qsa_bucket) {
             return n_kv;
         }
         static constexpr int32_t k_buckets[] = { 57, 121, 249, 505, 1017, 2048 };
@@ -1791,16 +1869,10 @@ bool llama_dspine_warmup(struct llama_context * ctx_dft) {
     if (model_tgt == nullptr) {
         return false;
     }
+    auto & st = ctx_dft->dspine_step();
+    ensure_dspine_env_loaded(st);
     bool ok = ctx_dft->dspine_ensure_tok_embd_dev(model_tgt);
-    bool no_bridge = false;
-    if (const char * env_nb = std::getenv("LLAMA_DSPINE_NO_BRIDGE")) {
-        char * end = nullptr;
-        const long v = std::strtol(env_nb, &end, 10);
-        if (end != env_nb && *end == '\0' && v != 0) {
-            no_bridge = true;
-        }
-    }
-    if (!no_bridge) {
+    if (!st.env_cfg.no_bridge_ovr) {
         ok = ctx_dft->dspine_ensure_core_cache(model_tgt) || ok;
     }
     return ok;

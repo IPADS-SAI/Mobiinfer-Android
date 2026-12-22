@@ -72,6 +72,21 @@ struct llama_dspine_step_state {
     const llama_model *     core_tgt_model = nullptr;
     ggml_type               core_type      = GGML_TYPE_COUNT;
 
+    // Cached environment-variable knobs (parsed once per draft context, avoiding per-step getenv)
+    struct env_config {
+        bool      loaded           = false;
+        int32_t   tail_steps_ovr   = -1;      // LLAMA_DSPINE_TAIL_STEPS (< 0 = unset)
+        int32_t   topk_cand_ovr    = 0;       // LLAMA_DSPINE_TOPK_CAND (<= 0 = unset)
+        bool      no_bridge_ovr    = false;   // LLAMA_DSPINE_NO_BRIDGE
+        int32_t   qsa_fa_ovr       = -1;      // LLAMA_DSPINE_QSA_FA (< 0 = unset)
+        bool      qsa_bucket       = true;    // LLAMA_DSPINE_QSA_BUCKET
+        bool      core_cache_off   = false;   // LLAMA_DSPINE_CORE_TYPE=off|0
+        ggml_type core_type_ovr    = GGML_TYPE_COUNT; // LLAMA_DSPINE_CORE_TYPE=f16|q8_0|q4_0
+        bool      emb_on_dev       = true;    // LLAMA_DSPINE_EMB_ON_DEV
+    } env_cfg;
+
+    bool flash_stream_warned = false;
+
     // Optional device-resident mirror of target token_embd (flat, un-tiled) when draft runs on an
     // accelerator backend (e.g. Hexagon HTP) while target token_embd resides on CPU host RAM.
     // Eliminates CPU<->HTP graph splits on every bridge/tail embedding lookup.
