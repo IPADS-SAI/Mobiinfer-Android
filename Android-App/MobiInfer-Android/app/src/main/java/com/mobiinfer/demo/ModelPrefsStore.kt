@@ -33,6 +33,11 @@ object ModelPrefsStore {
     const val KEY_RUNTIME_RELOAD = "minicpm47_memory_budget_reload_pending"
     const val KEY_CONTEXT_SIZE = "context_size_tokens"
     const val KEY_ELASTIC_RESIZE = "moe_elastic_resize_enabled"
+    // One-time migration flag so Xiaomi/Redmi/POCO/BlackShark users upgrading from
+    // releases where elastic resize defaulted to true are switched off once without
+    // clobbering a later manual opt-in.
+    const val KEY_XIAOMI_ELASTIC_DEFAULT_MIGRATED = "xiaomi_elastic_default_v1_migrated"
+    const val KEY_XIAOMI_NPU_MMAP_NOTICE_SHOWN = "xiaomi_npu_mmap_notice_shown"
     const val KEY_DMA_PACING = "htp_dma_pacing_foreground_enabled"
     const val KEY_KV_SNAPSHOT_ENABLED = "kv_snapshot_enabled"
     const val KEY_MODEL_SWITCHED = "model_switched"
@@ -144,24 +149,81 @@ object ModelPrefsStore {
     internal fun prefs(context: Context): SharedPreferences =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
+    internal fun isXiaomiDevice(
+        manufacturer: String = Build.MANUFACTURER.orEmpty(),
+        brand: String = Build.BRAND.orEmpty(),
+    ): Boolean {
+        val m = manufacturer.trim().lowercase(java.util.Locale.US)
+        val b = brand.trim().lowercase(java.util.Locale.US)
+        return m == "xiaomi" || m == "blackshark" ||
+            b == "xiaomi" || b == "redmi" || b == "poco" || b == "blackshark"
+    }
+
+    internal fun defaultElasticResizeEnabled(
+        manufacturer: String = Build.MANUFACTURER.orEmpty(),
+        brand: String = Build.BRAND.orEmpty(),
+    ): Boolean = !isXiaomiDevice(manufacturer, brand)
+
+    fun shouldShowXiaomiNpuMmapNotice(context: Context): Boolean =
+        shouldShowXiaomiNpuMmapNotice(prefs(context))
+
+    internal fun shouldShowXiaomiNpuMmapNotice(
+        preferences: SharedPreferences,
+        manufacturer: String = Build.MANUFACTURER.orEmpty(),
+        brand: String = Build.BRAND.orEmpty(),
+    ): Boolean =
+        isXiaomiDevice(manufacturer, brand) &&
+            !preferences.getBoolean(KEY_XIAOMI_NPU_MMAP_NOTICE_SHOWN, false)
+
+    fun markXiaomiNpuMmapNoticeShown(context: Context) =
+        markXiaomiNpuMmapNoticeShown(prefs(context))
+
+    internal fun markXiaomiNpuMmapNoticeShown(preferences: SharedPreferences) {
+        preferences.edit().putBoolean(KEY_XIAOMI_NPU_MMAP_NOTICE_SHOWN, true).apply()
+    }
+
+    internal fun migrateXiaomiElasticDefaultIfNeeded(
+        preferences: SharedPreferences,
+        manufacturer: String = Build.MANUFACTURER.orEmpty(),
+        brand: String = Build.BRAND.orEmpty(),
+    ) {
+        if (!isXiaomiDevice(manufacturer, brand)) return
+        if (preferences.getBoolean(KEY_XIAOMI_ELASTIC_DEFAULT_MIGRATED, false)) return
+        val editor = preferences.edit()
+            .putBoolean(KEY_XIAOMI_ELASTIC_DEFAULT_MIGRATED, true)
+        if (preferences.getBoolean(KEY_ELASTIC_RESIZE, false)) {
+            editor.putBoolean(KEY_ELASTIC_RESIZE, false)
+        }
+        editor.apply()
+    }
+
     internal fun seedDeviceDefaults(context: Context) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
         val prefs = prefs(context)
-        if (prefs.all.isNotEmpty()) return
-        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-        val info = ActivityManager.MemoryInfo()
-        am.getMemoryInfo(info)
-        seedDeviceDefaults(prefs, Build.SOC_MODEL, info.totalMem)
+        val manufacturer = Build.MANUFACTURER.orEmpty()
+        val brand = Build.BRAND.orEmpty()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && prefs.all.isEmpty()) {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+            val info = ActivityManager.MemoryInfo()
+            am.getMemoryInfo(info)
+            seedDeviceDefaults(prefs, Build.SOC_MODEL, info.totalMem, manufacturer, brand)
+        }
+        migrateXiaomiElasticDefaultIfNeeded(prefs, manufacturer, brand)
     }
 
     // Match the native 16 GB tier. Android reports usable RAM after hardware reservations.
-    internal fun seedDeviceDefaults(prefs: SharedPreferences, soc: String, totalBytes: Long) {
+    internal fun seedDeviceDefaults(
+        prefs: SharedPreferences,
+        soc: String,
+        totalBytes: Long,
+        manufacturer: String = Build.MANUFACTURER.orEmpty(),
+        brand: String = Build.BRAND.orEmpty(),
+    ) {
         if (prefs.all.isNotEmpty() || !soc.startsWith("SM8850", ignoreCase = true) ||
             totalBytes < 14L * 1024 * 1024 * 1024
         ) return
         prefs.edit()
             .putInt(KEY_MEMORY_BUDGET_MB, minOf(11200, computeMaxMemoryBudgetMb(totalBytes)))
-            .putBoolean(KEY_ELASTIC_RESIZE, true)
+            .putBoolean(KEY_ELASTIC_RESIZE, defaultElasticResizeEnabled(manufacturer, brand))
             .apply()
     }
 
@@ -254,8 +316,13 @@ object ModelPrefsStore {
     fun getEffectiveMemoryBudgetMb(context: Context): Int =
         getEffectiveMemoryBudgetMb(prefs(context), getMaxMemoryBudgetMb(context))
 
-    internal fun getEffectiveMemoryBudgetMb(preferences: SharedPreferences, maxMb: Int): Int =
-        if (isElasticResizeEnabled(preferences)) {
+    internal fun getEffectiveMemoryBudgetMb(
+        preferences: SharedPreferences,
+        maxMb: Int,
+        manufacturer: String = Build.MANUFACTURER.orEmpty(),
+        brand: String = Build.BRAND.orEmpty(),
+    ): Int =
+        if (isElasticResizeEnabled(preferences, manufacturer, brand)) {
             alignMaxMemoryBudgetMb(maxMb)
         } else {
             getMemoryBudgetMb(preferences, maxMb)
@@ -394,14 +461,23 @@ object ModelPrefsStore {
     fun isElasticResizeEnabled(context: Context): Boolean =
         isElasticResizeEnabled(prefs(context))
 
-    internal fun isElasticResizeEnabled(preferences: SharedPreferences): Boolean =
-        preferences.getBoolean(KEY_ELASTIC_RESIZE, true)
+    internal fun isElasticResizeEnabled(
+        preferences: SharedPreferences,
+        manufacturer: String = Build.MANUFACTURER.orEmpty(),
+        brand: String = Build.BRAND.orEmpty(),
+    ): Boolean =
+        preferences.getBoolean(KEY_ELASTIC_RESIZE, defaultElasticResizeEnabled(manufacturer, brand))
 
     fun setElasticResizeEnabled(context: Context, enabled: Boolean) =
         setElasticResizeEnabled(prefs(context), enabled)
 
-    internal fun setElasticResizeEnabled(preferences: SharedPreferences, enabled: Boolean) {
-        val current = isElasticResizeEnabled(preferences)
+    internal fun setElasticResizeEnabled(
+        preferences: SharedPreferences,
+        enabled: Boolean,
+        manufacturer: String = Build.MANUFACTURER.orEmpty(),
+        brand: String = Build.BRAND.orEmpty(),
+    ) {
+        val current = isElasticResizeEnabled(preferences, manufacturer, brand)
         val editor = preferences.edit().putBoolean(KEY_ELASTIC_RESIZE, enabled)
         if (enabled != current) editor.putBoolean(KEY_RUNTIME_RELOAD, true)
         editor.apply()

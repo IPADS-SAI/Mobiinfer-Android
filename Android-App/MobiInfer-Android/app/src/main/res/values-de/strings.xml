@@ -643,4 +643,9 @@
 <string name="crash_upload_failed_toast">Hochladen fehlgeschlagen: %1$s (du kannst es beim nächsten Start erneut versuchen)</string>
 
     <string name="disclaimer">Von einer KI erzeugt, nicht unsere Meinung. Diesen Hinweis nicht entfernen.</string>
+
+    <!-- One-time first-launch notice for Xiaomi / HyperOS devices -->
+    <string name="xiaomi_npu_mmap_notice_title">Hinweis für Xiaomi-Geräte</string>
+    <string name="xiaomi_npu_mmap_notice_message">Xiaomi / HyperOS begrenzt die Größe der NPU-Speicherzuordnung, wodurch die App während der Nutzung abstürzen kann.\n\nDie elastische Experten-Cache-Anpassung wurde standardmäßig deaktiviert, um die Stabilität zu verbessern; falls weiterhin Abstürze auftreten, verringere im Modell-Manager das Speicherbudget oder die Kontextlänge.</string>
+    <string name="xiaomi_npu_mmap_notice_ok">Verstanden</string>
 </resources>
