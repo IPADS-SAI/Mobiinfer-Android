@@ -5634,6 +5634,129 @@ bool htp_kparams_solve_get_rows_mean_pool(
     return true;
 }
 
+bool htp_kparams_solve_get_rows_transpose(
+    const struct ggml_hexagon_session * sess,
+    const struct ggml_tensor * src0,
+    const struct ggml_tensor * src1,
+    const struct ggml_tensor * dst,
+    struct htp_get_rows_kernel_params * kparams
+) {
+    if (!src0 || !src1 || !dst || !kparams) {
+        return false;
+    }
+    if (htp_session_mdev_count(sess) > 1) {
+        return false;
+    }
+    if (dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    if ((src1->type != GGML_TYPE_I32 && src1->type != GGML_TYPE_I64) || !ggml_is_contiguous_rows(src1)) {
+        return false;
+    }
+    if (!ggml_is_contiguous_rows(src0)) {
+        return false;
+    }
+    if (src0->ne[2] != 1 || src0->ne[3] != 1 || dst->ne[3] != 1) {
+        return false;
+    }
+
+    const int64_t D  = src0->ne[0];
+    const int64_t N0 = dst->ne[0];
+    const int64_t B  = dst->ne[2];
+    if (D <= 0 || (D & 31) != 0 || src0->ne[1] <= 0 ||
+        N0 <= 0 || (N0 & 31) != 0 || dst->ne[1] != D || B <= 0) {
+        return false;
+    }
+    const size_t max_2d_stride = (opt_arch >= 75) ? 0x00FFFFFFu : 0xFFFFu;
+    if (dst->nb[1] > max_2d_stride) {
+        return false;
+    }
+    const int64_t total_tasks64 = N0 * B;
+    if (total_tasks64 <= 0 || total_tasks64 > UINT32_MAX || total_tasks64 != ggml_nelements(src1)) {
+        return false;
+    }
+
+    const bool tiled = ggml_hexagon_tensor_is_tiled(src0);
+    const int  wtype = (tiled && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16)) ? GGML_TYPE_F16 : src0->type;
+    if (tiled) {
+        if (wtype != GGML_TYPE_F16  && wtype != GGML_TYPE_Q1_0 && wtype != GGML_TYPE_Q2_0 &&
+            wtype != GGML_TYPE_Q8_0 && wtype != GGML_TYPE_Q4_0 && wtype != GGML_TYPE_Q4_K &&
+            wtype != GGML_TYPE_Q5_K && wtype != GGML_TYPE_Q6_K) {
+            return false;
+        }
+    } else {
+        if (wtype != GGML_TYPE_F32  && wtype != GGML_TYPE_F16  && wtype != GGML_TYPE_BF16 &&
+            wtype != GGML_TYPE_Q1_0 && wtype != GGML_TYPE_Q2_0 && wtype != GGML_TYPE_Q8_0 &&
+            wtype != GGML_TYPE_Q4_0 && wtype != GGML_TYPE_Q4_K && wtype != GGML_TYPE_Q5_K &&
+            wtype != GGML_TYPE_Q6_K) {
+            return false;
+        }
+    }
+
+    const size_t   vtcm_budget = htp_session_vtcm_size(sess);
+    const uint32_t max_hvx     = htp_session_n_hvx(sess);
+    const uint32_t total_tasks = (uint32_t) total_tasks64;
+
+    static const uint32_t kCandMTiles[] = { 128u, 64u, 32u };
+    uint32_t best_m_tile = 0u;
+    uint32_t best_n_hvx  = 0u;
+    size_t   best_vtcm   = 0u;
+
+    // Prefer largest m_tile that keeps all HVX threads busy (total_tiles >= max_hvx) and fits VTCM.
+    for (uint32_t pass = 0u; pass < 2u && best_m_tile == 0u; ++pass) {
+        for (uint32_t mt : kCandMTiles) {
+            if ((N0 % mt) != 0) {
+                continue;
+            }
+            const uint32_t n_m_per_b   = (uint32_t) (N0 / mt);
+            const uint32_t total_tiles = n_m_per_b * (uint32_t) B;
+            if (pass == 0u && total_tiles < max_hvx) {
+                continue;
+            }
+            uint32_t nth = (std::min)(max_hvx, total_tiles);
+            struct htp_get_rows_transpose_vtcm_layout L;
+            if (pass == 0u) {
+                htp_get_rows_transpose_vtcm_layout_build(&L, wtype, tiled, (uint32_t) D, total_tasks, (int) src1->type, mt, nth);
+                if (L.total_bytes <= vtcm_budget) {
+                    best_m_tile = mt;
+                    best_n_hvx  = nth;
+                    best_vtcm   = L.total_bytes;
+                    break;
+                }
+            } else {
+                while (nth > 1u) {
+                    htp_get_rows_transpose_vtcm_layout_build(&L, wtype, tiled, (uint32_t) D, total_tasks, (int) src1->type, mt, nth);
+                    if (L.total_bytes <= vtcm_budget) {
+                        break;
+                    }
+                    nth--;
+                }
+                htp_get_rows_transpose_vtcm_layout_build(&L, wtype, tiled, (uint32_t) D, total_tasks, (int) src1->type, mt, nth);
+                if (nth > 0u && L.total_bytes <= vtcm_budget) {
+                    best_m_tile = mt;
+                    best_n_hvx  = nth;
+                    best_vtcm   = L.total_bytes;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (best_m_tile == 0u || best_n_hvx == 0u || best_vtcm == 0u || best_vtcm > vtcm_budget) {
+        return false;
+    }
+
+    memset(kparams, 0, sizeof(*kparams));
+    kparams->kernel_type = HTP_GET_ROWS_KERNEL_TRANSPOSE;
+    kparams->flags       = tiled ? HTP_GET_ROWS_FLAG_TRANSPOSE_TILED : 0u;
+    kparams->n_hvx       = best_n_hvx;
+    kparams->total_tasks = total_tasks;
+    kparams->vtcm_size   = (uint32_t) best_vtcm;
+    kparams->pool_ratio  = best_m_tile;
+    kparams->div_ne10    = init_fastdiv_values((uint32_t) (N0 / best_m_tile));
+    return true;
+}
+
 bool htp_kparams_solve_get_rows_expand_add(
     const struct ggml_hexagon_session * sess,
     const struct ggml_tensor * score,
