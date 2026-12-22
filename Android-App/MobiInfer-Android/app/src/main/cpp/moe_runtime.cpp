@@ -1153,6 +1153,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     // All runtime-scoped env vars are written through `env` (ScopedEnvGuard) so
     // teardown or constructor exceptions automatically restore every touched var.
     auto & env = impl->env_guard;
+    mobiinfer::apply_idle_snapshot_default(env);
     env.set("LLAMA_MOE_HTP_PACKED_DIR", experts);
     env.set("LLAMA_MOE_IO_POOL", "1");
     bool dynamic_window = elastic_resize;

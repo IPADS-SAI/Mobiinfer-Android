@@ -15,6 +15,12 @@
 
 namespace mobiinfer {
 
+// Rounding FP32 recurrent state to FP16 can change the next greedy token
+// when a conversation resumes after an idle eviction.
+inline void apply_idle_snapshot_default(ScopedEnvGuard & guard) {
+    guard.set_if_unset("LLAMA_KV_OFFLOAD_IDLE_COMPACT", "0");
+}
+
 inline constexpr int default_prefill_prefetch_all_rows = 512;
 
 inline int prefill_prefetch_all_rows(const nlohmann::json & config) {
