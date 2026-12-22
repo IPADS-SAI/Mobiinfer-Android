@@ -1039,8 +1039,11 @@ class LogcatStreamer:
     def start(self) -> None:
         self.first_token_event.clear()
         self.first_token_ms = None
+        since = self.dev.adb("shell", "date +%s.%N").strip()
+        if not re.fullmatch(r"[0-9]+[.][0-9]{1,9}", since):
+            raise RuntimeError("Missing device timestamp for logcat")
         self._proc = subprocess.Popen(
-            [*self.dev._base_adb(), "logcat", "-v", "time"],
+            [*self.dev._base_adb(), "logcat", "-T", since, "-v", "time"],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
@@ -1059,6 +1062,18 @@ class LogcatStreamer:
                 if m:
                     self.first_token_ms = int(m.group(1))
                 self.first_token_event.set()
+
+    def mark(self) -> int:
+        with self._lock:
+            return len(self._lines)
+
+    def since(self, mark: int, pid: Optional[int], end: Optional[int] = None) -> str:
+        # logcat -v time prints the originating process as Tag(  PID):
+        if not pid:
+            return ""
+        origin = re.compile(rf"[(]\s*{pid}[)]:")
+        with self._lock:
+            return "".join(line for line in self._lines[mark:end] if origin.search(line))
 
     def stop(self) -> str:
         if self._proc is not None:
@@ -1175,7 +1190,6 @@ def run_single_turn_app(
 
     t_before = dev.wait_cool(temp_limit)
     dev.adb("shell", f"am force-stop {PKG}", check=False)
-    dev.adb("shell", "logcat -c", check=False)
     if cold:
         dev.drop_caches()
 
@@ -1501,6 +1515,18 @@ def run_scenario_2(dev: DeviceHarness, args: argparse.Namespace) -> Dict[str, An
     }
 
 
+def _idle_offload_restored(background: str, foreground: str) -> bool:
+    _, saved, after_save = background.rpartition("Tier 2 idle Flash KV offload succeeded")
+    restored = "restored idle Flash KV state"
+    return bool(saved) and restored not in after_save and restored in foreground
+
+
+def _turn_matches(ref: Dict[str, Any], bg: Dict[str, Any], turn: str) -> bool:
+    digest = ref[turn]["response_sha256"]
+    return (ref[turn]["predicted_n"] > 0 and bg[turn]["predicted_n"] > 0
+            and bool(digest) and digest != sha256_text("") and digest == bg[turn]["response_sha256"])
+
+
 def _run_two_turn_s3(
     dev: DeviceHarness,
     args: argparse.Namespace,
@@ -1526,7 +1552,6 @@ def _run_two_turn_s3(
 
     t_before = dev.wait_cool(args.temp_limit)
     dev.adb("shell", f"am force-stop {PKG}", check=False)
-    dev.adb("shell", "logcat -c", check=False)
 
     log_stream: Optional[LogcatStreamer] = None
     t2_sampler: Optional[BackgroundSampler] = None
@@ -1555,19 +1580,27 @@ def _run_two_turn_s3(
         pid_t1 = dev.app_pid()
         state_before_bg = dev.read_proc_pss_and_io(pid_t1)
 
+        bg_mark = log_stream.mark()
+        resume_mark = bg_mark
+        background = ""
         bg_pss_samples: List[float] = []
         pss_after_bg = state_before_bg.get("pss_mb")
         if do_background_ui_hidden:
             dev.adb("shell", "input keyevent KEYCODE_HOME", check=False)
             time.sleep(0.5)
             dev.send_trim("UI_HIDDEN")
-            for _ in range(4):
+            # Returning before the 5 s Android debounce cancels idle eviction.
+            for _ in range(15):
                 time.sleep(0.8)
                 st = dev.read_proc_pss_and_io(pid_t1)
                 if st.get("pss_mb") is not None:
                     bg_pss_samples.append(st["pss_mb"])
+                if "Tier 2 idle Flash KV offload succeeded" in log_stream.since(bg_mark, pid_t1):
+                    break
             if bg_pss_samples:
                 pss_after_bg = min(bg_pss_samples)
+            resume_mark = log_stream.mark()
+            background = log_stream.since(bg_mark, pid_t1, resume_mark)
             # Bring back to foreground
             dev.adb("shell", f"am start -W -n {PKG}/.MainActivity", check=False)
             time.sleep(1.5)
@@ -1598,7 +1631,9 @@ def _run_two_turn_s3(
 
     t1_tim = rec1.get("timings", {})
     t2_tim = rec2.get("timings", {})
+    foreground = log_stream.since(resume_mark, pid_t1)
     parsed = parse_telemetry_from_logs(log_text, t2_tim)
+    idle = parse_telemetry_from_logs(background + foreground)["kv_telemetry"]
     pss_before = state_before_bg.get("pss_mb")
     pss_released = round(pss_before - pss_after_bg, 2) if (pss_before is not None and pss_after_bg is not None) else None
     t2_pss_sum = summarize_pss_series(t2_samples)
@@ -1634,11 +1669,12 @@ def _run_two_turn_s3(
             "response_sha256": sha256_text(rec1.get("response", "")),
         },
         "background_transition": {
+            "offload_restored": _idle_offload_restored(background, foreground),
             "pss_before_bg_mb": pss_before,
             "pss_after_bg_min_mb": pss_after_bg,
             "pss_released_mb": pss_released,
-            "offload_save_ms": parsed["kv_telemetry"]["offload_save_ms"],
-            "offload_reload_ms": parsed["kv_telemetry"]["offload_reload_ms"],
+            "offload_save_ms": idle["offload_save_ms"],
+            "offload_reload_ms": idle["offload_reload_ms"],
         },
         "turn2": {
             "cache_n": t2_tim.get("cache_n", 0),
@@ -1675,7 +1711,10 @@ def run_scenario_3(dev: DeviceHarness, args: argparse.Namespace) -> Dict[str, An
         do_background_ui_hidden=True,
         label_prefix=f"{args.arm}_s3_32k_bg_restore",
     )
-    lossless = ref["turn2"]["response_sha256"] == bg["turn2"]["response_sha256"]
+    first = _turn_matches(ref, bg, "turn1")
+    second = _turn_matches(ref, bg, "turn2")
+    restored = bg["background_transition"]["offload_restored"]
+    lossless = first and second and restored and ref["pid_unchanged"] and bg["pid_unchanged"]
     return {
         "scenario": "S3_32K_BG_OFFLOAD",
         "context_size": args.s3_ctx,
@@ -1688,6 +1727,9 @@ def run_scenario_3(dev: DeviceHarness, args: argparse.Namespace) -> Dict[str, An
             "lossless_match": lossless,
         },
         "summary": {
+            "turn1_match": first,
+            "turn2_match": second,
+            "offload_restored": restored,
             "pss_before_bg_mb": bg["background_transition"]["pss_before_bg_mb"],
             "pss_after_bg_mb": bg["background_transition"]["pss_after_bg_min_mb"],
             "pss_released_mb": bg["background_transition"]["pss_released_mb"],
@@ -1741,7 +1783,6 @@ def run_scenario_4(dev: DeviceHarness, args: argparse.Namespace) -> Dict[str, An
 
     t_before = dev.wait_cool(args.temp_limit)
     dev.adb("shell", f"am force-stop {PKG}", check=False)
-    dev.adb("shell", "logcat -c", check=False)
 
     log_stream: Optional[LogcatStreamer] = None
     rounds: List[Dict[str, Any]] = []
@@ -2065,7 +2106,12 @@ def render_e2e_markdown(
                 ("Foreground Resume TTFT (ms) [Ref]", f"{_fmt(sa.get('resume_ttft_ms'))} [{_fmt(sa.get('ref_turn2_ttft_ms'))}]", f"{_fmt(sb.get('resume_ttft_ms'))} [{_fmt(sb.get('ref_turn2_ttft_ms'))}]"),
                 ("Post-Resume Decode tok/s", _fmt(sa.get("decode_tps_after_resume")), _fmt(sb.get("decode_tps_after_resume"))),
                 ("P50 / P99 ITL (ms)", f"{_fmt(sa.get('p50_itl_ms'))} / {_fmt(sa.get('p99_itl_ms'))}", f"{_fmt(sb.get('p50_itl_ms'))} / {_fmt(sb.get('p99_itl_ms'))}"),
-                ("Turn 2 Greedy SHA-256 Lossless", _fmt(sa.get("lossless_match")), _fmt(sb.get("lossless_match"))),
+                ("Turn 1 SHA-256 Match", _fmt(sa.get("turn1_match")), _fmt(sb.get("turn1_match"))),
+                ("Idle Flash KV Saved and Restored", _fmt(sa.get("offload_restored")), _fmt(sb.get("offload_restored"))),
+                ("Turn 2 SHA-256 Match", _fmt(sa.get("turn2_match")), _fmt(sb.get("turn2_match"))),
+                ("Same-process lossless restore",
+                 _fmt(sa.get("lossless_match") if "offload_restored" in sa else None),
+                 _fmt(sb.get("lossless_match") if "offload_restored" in sb else None)),
             ],
         )
 
@@ -2214,6 +2260,8 @@ def cmd_e2e(args: argparse.Namespace) -> int:
         Path(args.md_out).parent.mkdir(parents=True, exist_ok=True)
         Path(args.md_out).write_text(md, encoding="utf-8")
     print(md)
+    if "3" in selected and not scenarios_out["S3_32K_BG_OFFLOAD"]["summary"]["lossless_match"]:
+        return 1
     return 0
 
 
