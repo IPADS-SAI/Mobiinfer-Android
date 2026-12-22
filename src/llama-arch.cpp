@@ -321,6 +321,7 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_DFLASH_CONV_GROUP_SIZE,  "%s.conv_group_size"  },
     { LLM_KV_DFLASH_SELECTOR_RANK,    "%s.selector_rank"    },
     { LLM_KV_DFLASH_SELECTOR_TOP_K,   "%s.selector_top_k"   },
+    { LLM_KV_DSPINE_SELECTOR_TOP_K,   "%s.selector.top_k"   },
     { LLM_KV_DSPINE_QSA_TARGET_LAYERS,      "%s.qsa_target_layers"      },
     { LLM_KV_DSPINE_GDN_TARGET_LAYERS,      "%s.gdn_target_layers"      },
     { LLM_KV_DSPINE_GDN_MODES,              "%s.gdn_modes"              },
@@ -658,6 +659,7 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
     { LLM_TENSOR_DFLASH_SELECTOR_PREV,                   "selector_predecessor" },
     { LLM_TENSOR_DFLASH_SELECTOR_NEXT,                   "selector_successor" },
     { LLM_TENSOR_DFLASH_SELECTOR_HIDDEN,                 "selector_hidden" },
+    { LLM_TENSOR_DFLASH_SELECTOR_DECAY,                  "selector_decay_logit" },
     { LLM_TENSOR_DFLASH_SHORTLIST_IDS,                   "dflash_shortlist" },
     { LLM_TENSOR_DSPINE_AUX_FUSION_NORM,                 "aux_fusion_norm" },
     { LLM_TENSOR_DSPINE_AUX_FUSION_DOWN,                 "aux_fusion_down" },
@@ -1011,6 +1013,7 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
     {LLM_TENSOR_DFLASH_SELECTOR_PREV,       {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_GET_ROWS}},
     {LLM_TENSOR_DFLASH_SELECTOR_NEXT,       {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_GET_ROWS}},
     {LLM_TENSOR_DFLASH_SELECTOR_HIDDEN,     {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_DFLASH_SELECTOR_DECAY,      {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
     {LLM_TENSOR_DFLASH_SHORTLIST_IDS,       {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_GET_ROWS}},
     // dspine2
     {LLM_TENSOR_DSPINE_AUX_FUSION_NORM,       {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},

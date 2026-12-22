@@ -672,6 +672,7 @@ struct llama_model {
     struct ggml_tensor * dflash_selector_prev   = nullptr;
     struct ggml_tensor * dflash_selector_next   = nullptr;
     struct ggml_tensor * dflash_selector_hidden = nullptr;
+    struct ggml_tensor * dflash_selector_decay  = nullptr;
     struct ggml_tensor * dflash_shortlist_ids   = nullptr;
 
     // dspine2 model-level tensors & routing metadata

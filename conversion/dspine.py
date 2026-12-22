@@ -79,6 +79,7 @@ class Qwen4DSpine2Model(DFlashModel):
         "selector_hidden.weight":            "selector_hidden.weight",
         "selector_predecessor.weight":       "selector_predecessor.weight",
         "selector_successor.weight":         "selector_successor.weight",
+        "selector_decay_logit":              "selector_decay_logit",
         "lm_head_sl81k.weight":              "output.weight",
         "lm_head.weight":                    "output.weight",
         "output.weight":                     "output.weight",
@@ -226,6 +227,7 @@ class Qwen4DSpine2Model(DFlashModel):
             sel_topk = int(dcfg.get("dflash_selector_topk", dfcfg.get("selector_top_k", 16)))
             self.gguf_writer.add_selector_rank(sel_rank)
             self.gguf_writer.add_selector_top_k(sel_topk)
+            self.gguf_writer.add_uint32(gguf.Keys.LLM.DSPINE_SELECTOR_TOP_K.format(arch=arch), sel_topk)
 
         self.gguf_writer.add_conv_kernel_size(int(dcfg.get("conv_kernel_size", 2)))
         self.gguf_writer.add_conv_group_size(int(dcfg.get("conv_group_size", 16)))
@@ -277,6 +279,7 @@ class Qwen4DSpine2Model(DFlashModel):
             "bridge_read_res_scales",
             "bridge_write_scales",
             "bridge_steer_scales",
+            "selector_decay_logit",
         )):
             return gguf.GGMLQuantizationType.F32
         return False

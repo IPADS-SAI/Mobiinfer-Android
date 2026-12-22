@@ -56,6 +56,7 @@ struct llama_dspine_step_state {
     int32_t      pass1_topk    = 1024;
     bool         no_bridge     = false;
     bool         use_selector  = false;
+    int32_t      sel_topk      = 16;
     bool         use_host_embd = false;
     bool         use_ext_clsm  = false;
     bool         capture_debug = false;
@@ -81,6 +82,7 @@ struct llama_dspine_step_state {
         int32_t   topk_cand_ovr    = 0;       // LLAMA_DSPINE_TOPK_CAND (<= 0 = unset)
         bool      no_bridge_ovr    = false;   // LLAMA_DSPINE_NO_BRIDGE
         bool      no_selector_ovr  = false;   // LLAMA_DSPINE_NO_SELECTOR
+        int32_t   sel_topk_ovr     = 0;       // LLAMA_DSPINE_SEL_TOPK (<= 0 = unset)
         int32_t   qsa_fa_ovr       = -1;      // LLAMA_DSPINE_QSA_FA (< 0 = unset)
         bool      qsa_bucket       = true;    // LLAMA_DSPINE_QSA_BUCKET
         bool      core_cache_off   = false;   // LLAMA_DSPINE_CORE_TYPE=off|0
@@ -122,6 +124,10 @@ struct llama_dspine_step_state {
     std::vector<float>   sel_prev_buf;
     std::vector<float>   sel_next_buf;
     std::vector<float>   sel_cond_buf;
+    std::vector<float>   sel_prefix_state_buf;
+    std::vector<float>   sel_decay_buf;
+    std::vector<float>   sel_one_m_decay_buf;
+    const ggml_tensor *  sel_decay_cached_tensor = nullptr;
     std::vector<float>   sel_scores_buf;
     std::vector<int32_t> sel_cands_buf;
     int64_t              sel_walk_calls = 0;

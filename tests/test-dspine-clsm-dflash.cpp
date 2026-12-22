@@ -173,7 +173,10 @@ static void write_clsm_dflash_gguf(
         int32_t sel_rank,
         int32_t sel_topk,
         ggml_type sel_qtype,
-        uint32_t seed) {
+        uint32_t seed,
+        bool use_dotted_topk_key = false,
+        bool omit_topk_key = false,
+        const std::vector<float> * decay_logits = nullptr) {
     constexpr int32_t H = 2048;
     constexpr int32_t n_ff = 256; // small FFN for fast host test
     constexpr int32_t n_head = 16;
@@ -201,7 +204,9 @@ static void write_clsm_dflash_gguf(
     gguf_set_val_u32(b.ctx, "dspine.bridge.hops", 0);
     gguf_set_val_u32(b.ctx, "dspine.tail.steps", 0);
     gguf_set_val_u32(b.ctx, "dspine.selector_rank", sel_rank);
-    gguf_set_val_u32(b.ctx, "dspine.selector_top_k", sel_topk);
+    if (!omit_topk_key) {
+        gguf_set_val_u32(b.ctx, use_dotted_topk_key ? "dspine.selector.top_k" : "dspine.selector_top_k", sel_topk);
+    }
     gguf_set_val_u32(b.ctx, "dspine.aux_fusion_rank", 64);
     gguf_set_val_u32(b.ctx, "dspine.ctx_slot_rank", 64);
     gguf_set_val_u32(b.ctx, "dspine.k_sel", 2048);
@@ -228,6 +233,10 @@ static void write_clsm_dflash_gguf(
     b.add_quant_2d("selector_hidden.weight", H, sel_rank, GGML_TYPE_F32, rvec((int64_t) H * sel_rank, 0.25f));
     b.add_quant_2d("selector_predecessor.weight", sel_rank, n_vocab, sel_qtype, rvec((int64_t) sel_rank * n_vocab, 0.35f));
     b.add_quant_2d("selector_successor.weight",   sel_rank, n_vocab, sel_qtype, rvec((int64_t) sel_rank * n_vocab, 0.35f));
+    if (decay_logits != nullptr) {
+        CHECK((int32_t) decay_logits->size() == sel_rank);
+        b.add_f32("selector_decay_logit", { sel_rank }, *decay_logits);
+    }
 
     // Entry conditioning
     b.add_f32("aux_fusion_norm.weight", { H, 5 }, std::vector<float>(5 * H, 1.0f));
@@ -307,7 +316,8 @@ static std::vector<llama_token> reference_selector_walk(
         const std::vector<int32_t> & sl_ids,
         int32_t top_k,
         int32_t rank,
-        llama_token anc_tok) {
+        llama_token anc_tok,
+        const std::vector<float> * decay_logits = nullptr) {
     auto deq_row = [&](const ggml_tensor * t, int32_t row) {
         std::vector<float> out((size_t) t->ne[0]);
         const uint8_t * raw = (const uint8_t *) t->data + (size_t) row * t->nb[1];
@@ -319,6 +329,16 @@ static std::vector<llama_token> reference_selector_walk(
         return out;
     };
 
+    std::vector<float> decay;
+    if (decay_logits != nullptr) {
+        CHECK((int32_t) decay_logits->size() == rank);
+        decay.resize(rank);
+        for (int32_t r = 0; r < rank; ++r) {
+            decay[r] = 1.0f / (1.0f + std::exp(-(*decay_logits)[r]));
+        }
+    }
+
+    std::vector<float> prefix_state(rank, 0.0f);
     std::vector<llama_token> preds(B, -1);
     llama_token prev = anc_tok;
     for (int32_t pos = 0; pos < B; ++pos) {
@@ -340,13 +360,24 @@ static std::vector<llama_token> reference_selector_walk(
         }
 
         auto p_emb = deq_row(model->dflash_selector_prev, (int32_t) prev);
+        const float * state_vec = p_emb.data();
+        if (!decay.empty()) {
+            if (pos == 0) {
+                prefix_state = p_emb;
+            } else {
+                for (int32_t r = 0; r < rank; ++r) {
+                    prefix_state[r] = decay[r] * prefix_state[r] + (1.0f - decay[r]) * p_emb[r];
+                }
+            }
+            state_vec = prefix_state.data();
+        }
         int32_t best_k = 0;
         float best_sc = -1e30f;
         for (int32_t k = 0; k < top_k; ++k) {
             const int32_t gid = sl_ids[idx[k]];
             auto s_emb = deq_row(model->dflash_selector_next, gid);
             float dot = 0.0f;
-            for (int32_t r = 0; r < rank; ++r) dot += s_emb[r] * (p_emb[r] * gate[r]);
+            for (int32_t r = 0; r < rank; ++r) dot += s_emb[r] * (state_vec[r] * gate[r]);
             const float sc = lrow[idx[k]] + dot;
             if (k == 0 || sc > best_sc) {
                 best_sc = sc;
@@ -366,22 +397,42 @@ static void run_case(
         const std::vector<int32_t> & gdn_layers,
         const std::vector<int32_t> & gdn_modes,
         ggml_type sel_qtype,
-        uint32_t seed) {
+        uint32_t seed,
+        int32_t sel_rank = 64,
+        int32_t sel_topk = 16,
+        bool use_dotted_topk_key = false,
+        bool omit_topk_key = false,
+        bool use_prefix_recurrent = false,
+        int32_t env_sel_topk_ovr = 0) {
     constexpr int32_t H = 2048;
     constexpr int32_t n_vocab = 256;
     constexpr int32_t n_sl = 64;
-    constexpr int32_t sel_rank = 64;
-    constexpr int32_t sel_topk = 16;
     constexpr int32_t K_pre = 16;
 
     std::vector<int32_t> sl_ids(n_sl);
     for (int32_t i = 0; i < n_sl; ++i) sl_ids[i] = i * 3 + 5; // sparse mapping inside [0, 256)
 
+    std::vector<float> decay_logits;
+    if (use_prefix_recurrent) {
+        std::mt19937 dgen(seed + 777);
+        std::uniform_real_distribution<float> ddis(-1.0f, 2.5f);
+        decay_logits.resize(sel_rank);
+        for (int32_t r = 0; r < sel_rank; ++r) decay_logits[r] = ddis(dgen);
+    }
+
     const std::string tgt_path = make_tmp_path(std::string(label) + "_tgt");
     const std::string dft_path = make_tmp_path(std::string(label) + "_dft");
     write_mini_target_gguf(tgt_path, n_vocab, H, seed);
     write_clsm_dflash_gguf(dft_path, n_layer, qsa_layers, gdn_layers, gdn_modes,
-            n_vocab, n_sl, sl_ids, sel_rank, sel_topk, sel_qtype, seed + 17);
+            n_vocab, n_sl, sl_ids, sel_rank, sel_topk, sel_qtype, seed + 17,
+            use_dotted_topk_key, omit_topk_key,
+            use_prefix_recurrent ? &decay_logits : nullptr);
+
+    if (env_sel_topk_ovr > 0) {
+        setenv("LLAMA_DSPINE_SEL_TOPK", std::to_string(env_sel_topk_ovr).c_str(), 1);
+    } else {
+        unsetenv("LLAMA_DSPINE_SEL_TOPK");
+    }
 
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = 0;
@@ -392,6 +443,10 @@ static void run_case(
     CHECK(llama_model_is_dspine(model_dft));
     CHECK(llama_model_dspine_has_selector(model_dft));
     CHECK(llama_model_n_layer(model_dft) == n_layer);
+    CHECK((int32_t) model_dft->hparams.dflash_selector_rank == sel_rank);
+    const int32_t expected_meta_topk = omit_topk_key ? 16 : sel_topk;
+    CHECK((int32_t) model_dft->hparams.dflash_selector_top_k == expected_meta_topk);
+    CHECK((model_dft->dflash_selector_decay != nullptr) == use_prefix_recurrent);
     CHECK(model_dft->hparams.dspine_bridge_hops == 0);
     CHECK(model_dft->hparams.dspine_tail_steps == 0);
     CHECK(model_dft->dspine.bridge_core_ids == nullptr);
@@ -472,20 +527,38 @@ static void run_case(
         CHECK(u_toks[pos] == sl_ids[best_i]);
     }
 
-    // 2. Host Markov Selector greedy walk (no_selector = false)
+    // 2. Host Markov / Prefix-Recurrent Selector greedy walk (no_selector = false)
     inp.no_selector = false;
     inp.capture_debug = false;
     std::vector<llama_token> s_toks(7, -1);
     CHECK(llama_dspine_draft_step(ctx_dft, &inp, s_toks.data(), 7) == 7);
 
-    auto ref_s = reference_selector_walk(model_dft, h_raw, p1_l, 7, H, n_sl, sl_ids, sel_topk, sel_rank, inp.anc_tok);
+    const int32_t eff_topk = env_sel_topk_ovr > 0 ? env_sel_topk_ovr : expected_meta_topk;
+    CHECK((int32_t) ctx_dft->dspine_step().sel_cand.size() == eff_topk * 7);
+
+    auto ref_s = reference_selector_walk(model_dft, h_raw, p1_l, 7, H, n_sl, sl_ids,
+            eff_topk, sel_rank, inp.anc_tok,
+            use_prefix_recurrent ? &decay_logits : nullptr);
     for (int pos = 0; pos < 7; ++pos) {
         CHECK(s_toks[pos] == ref_s[pos]);
     }
+    if (use_prefix_recurrent) {
+        // Verify recurrence genuinely changes predictions relative to pure Markov (decay = 0)
+        // on at least one slot pos >= 1 (slot 0 is identical by definition: s_0 = p_emb(anc_tok)).
+        auto ref_markov = reference_selector_walk(model_dft, h_raw, p1_l, 7, H, n_sl, sl_ids,
+                eff_topk, sel_rank, inp.anc_tok, nullptr);
+        CHECK(s_toks[0] == ref_markov[0]);
+        bool any_diff = false;
+        for (int pos = 1; pos < 7; ++pos) {
+            if (s_toks[pos] != ref_markov[pos]) any_diff = true;
+        }
+        CHECK(any_diff);
+    }
 
-    std::printf("[PASS] %s (n_layer=%d, sel=%s): unary=7/7 exact, selector=7/7 exact\n",
-            label, n_layer, ggml_type_name(sel_qtype));
+    std::printf("[PASS] %s (n_layer=%d, sel=%s, rank=%d, top_k=%d, rec=%d): unary=7/7 exact, selector=7/7 exact\n",
+            label, n_layer, ggml_type_name(sel_qtype), sel_rank, eff_topk, use_prefix_recurrent ? 1 : 0);
 
+    unsetenv("LLAMA_DSPINE_SEL_TOPK");
     llama_free(ctx_dft);
     llama_free(ctx_tgt);
     llama_model_free(model_dft);
@@ -502,6 +575,23 @@ int main() {
     run_case("5L_F32_sel",  5, { 23, 27, 31, 35, 39 }, { -1, -1, 34, 34, 38 }, { 0, 0, 1, 2, 2 }, GGML_TYPE_F32,  101);
     run_case("4L_Q8_0_sel", 4, { 23, 31, 35, 39 },     { -1, 34, 34, 38 },     { 0, 1, 2, 2 },    GGML_TYPE_Q8_0, 202);
     run_case("3L_Q4_0_sel", 3, { 23, 35, 39 },         { -1, 34, 38 },         { 0, 2, 2 },       GGML_TYPE_Q4_0, 303);
+
+    // Wave 2 C3: rank=512 Q8_0 top_k=32 via dspine.selector.top_k metadata
+    run_case("5L_Q8_0_r512_k32", 5, { 23, 27, 31, 35, 39 }, { -1, -1, 34, 34, 38 }, { 0, 0, 1, 2, 2 },
+            GGML_TYPE_Q8_0, 404, /*sel_rank=*/ 512, /*sel_topk=*/ 32, /*use_dotted_topk_key=*/ true);
+
+    // Wave 2 C4: Running Prefix-State Recurrent Selector (rank=512 Q8_0 top_k=32 + selector_decay_logit)
+    run_case("5L_Q8_0_r512_k32_prefix_rec", 5, { 23, 27, 31, 35, 39 }, { -1, -1, 34, 34, 38 }, { 0, 0, 1, 2, 2 },
+            GGML_TYPE_Q8_0, 505, /*sel_rank=*/ 512, /*sel_topk=*/ 32, /*use_dotted_topk_key=*/ true,
+            /*omit_topk_key=*/ false, /*use_prefix_recurrent=*/ true);
+
+    // Backward-compatible default top_k=16 when key omitted, plus LLAMA_DSPINE_SEL_TOPK=32 override
+    run_case("5L_Q8_0_default_topk16", 5, { 23, 27, 31, 35, 39 }, { -1, -1, 34, 34, 38 }, { 0, 0, 1, 2, 2 },
+            GGML_TYPE_Q8_0, 606, /*sel_rank=*/ 256, /*sel_topk=*/ 16, /*use_dotted_topk_key=*/ false,
+            /*omit_topk_key=*/ true);
+    run_case("5L_Q8_0_env_topk32", 5, { 23, 27, 31, 35, 39 }, { -1, -1, 34, 34, 38 }, { 0, 0, 1, 2, 2 },
+            GGML_TYPE_Q8_0, 707, /*sel_rank=*/ 512, /*sel_topk=*/ 16, /*use_dotted_topk_key=*/ false,
+            /*omit_topk_key=*/ false, /*use_prefix_recurrent=*/ false, /*env_sel_topk_ovr=*/ 32);
 
     llama_backend_free();
     return 0;

@@ -169,6 +169,7 @@ class Keys:
         GDN_MODES                         = "{arch}.gdn_modes"
         BRIDGE_HOPS                       = "{arch}.bridge.hops"
         TAIL_STEPS                        = "{arch}.tail.steps"
+        DSPINE_SELECTOR_TOP_K             = "{arch}.selector.top_k"
         AUX_FUSION_RANK                   = "{arch}.aux_fusion_rank"
         CTX_SLOT_RANK                     = "{arch}.ctx_slot_rank"
         QSP_CORE_K                        = "{arch}.qsp_core_k"
@@ -806,6 +807,7 @@ class MODEL_TENSOR(IntEnum):
     DFLASH_SELECTOR_PREV   = auto()
     DFLASH_SELECTOR_NEXT   = auto()
     DFLASH_SELECTOR_HIDDEN = auto()
+    DFLASH_SELECTOR_DECAY  = auto()
     # dspine2 draft models
     DSPINE_AUX_FUSION_NORM       = auto()
     DSPINE_AUX_FUSION_DOWN       = auto()
@@ -1452,6 +1454,7 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.DFLASH_SELECTOR_PREV:      "selector_predecessor",
     MODEL_TENSOR.DFLASH_SELECTOR_NEXT:      "selector_successor",
     MODEL_TENSOR.DFLASH_SELECTOR_HIDDEN:    "selector_hidden",
+    MODEL_TENSOR.DFLASH_SELECTOR_DECAY:     "selector_decay_logit",
     MODEL_TENSOR.DSPINE_AUX_FUSION_NORM:       "aux_fusion_norm",
     MODEL_TENSOR.DSPINE_AUX_FUSION_DOWN:       "aux_fusion_down",
     MODEL_TENSOR.DSPINE_AUX_FUSION_UP:         "aux_fusion_up",
@@ -2583,6 +2586,7 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.DFLASH_SELECTOR_PREV,
         MODEL_TENSOR.DFLASH_SELECTOR_NEXT,
         MODEL_TENSOR.DFLASH_SELECTOR_HIDDEN,
+        MODEL_TENSOR.DFLASH_SELECTOR_DECAY,
     ],
     MODEL_ARCH.DSPINE: [
         MODEL_TENSOR.OUTPUT,
@@ -2608,6 +2612,7 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.DFLASH_SELECTOR_PREV,
         MODEL_TENSOR.DFLASH_SELECTOR_NEXT,
         MODEL_TENSOR.DFLASH_SELECTOR_HIDDEN,
+        MODEL_TENSOR.DFLASH_SELECTOR_DECAY,
         MODEL_TENSOR.DSPINE_AUX_FUSION_NORM,
         MODEL_TENSOR.DSPINE_AUX_FUSION_DOWN,
         MODEL_TENSOR.DSPINE_AUX_FUSION_UP,

@@ -5306,6 +5306,7 @@ llm_graph_params llama_context::graph_params(
         /*.dspine_has_tok_embd_dev =*/ dspine_step_state.t_tok_embd_dev != nullptr,
         /*.dspine_use_host_embd    =*/ dspine_step_state.use_host_embd,
         /*.dspine_use_selector     =*/ dspine_step_state.use_selector,
+        /*.dspine_sel_topk         =*/ dspine_step_state.sel_topk,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
