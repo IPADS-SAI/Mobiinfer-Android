@@ -13,6 +13,9 @@ on:
       - "tests/CMakeLists.txt"
       - "CMakeLists.txt"
       - "ggml/src/ggml-hexagon/tests/**"
+      - "Android-App/MobiInfer-Android/app/src/main/cpp/**"
+      - "Android-App/MobiInfer-Android/app/src/main/java/**"
+      - "Android-App/MobiInfer-Android/app/src/main/res/**"
       - "Android-App/MobiInfer-Android/app/build.gradle.kts"
       - ".github/workflows/sdcpp-imagegen.yml"
   push:
@@ -27,6 +30,11 @@ on:
       - "tests/test-mobi-moe-bridge.cpp"
       - "tests/CMakeLists.txt"
       - "CMakeLists.txt"
+      - "ggml/src/ggml-hexagon/tests/**"
+      - "Android-App/MobiInfer-Android/app/src/main/cpp/**"
+      - "Android-App/MobiInfer-Android/app/src/main/java/**"
+      - "Android-App/MobiInfer-Android/app/src/main/res/**"
+      - "Android-App/MobiInfer-Android/app/build.gradle.kts"
       - ".github/workflows/sdcpp-imagegen.yml"
 
 jobs:
@@ -68,7 +76,7 @@ jobs:
             -DLLAMA_BUILD_UI=OFF \
             -DGGML_OPENMP=OFF -DGGML_NATIVE=OFF -DGGML_CCACHE=OFF
           cmake --build build/mobi-moe-host --parallel 4 --target test-mobi-moe-bridge
-          ctest --test-dir build/mobi-moe-host -R '^test-mobi-moe-bridge$' --output-on-failure
+          ctest --test-dir build/mobi-moe-host -R '^test-mobi-moe-bridge$' --output-on-failure --no-tests=error
 
       - name: Run Hexagon skel selection test against patched image ggml
         run: bash ggml/src/ggml-hexagon/tests/run-skel-select-test.sh

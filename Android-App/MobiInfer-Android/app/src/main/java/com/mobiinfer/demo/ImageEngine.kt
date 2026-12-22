@@ -53,6 +53,33 @@ class ImageEngine private constructor(
         // words: the user is waiting on a reload, not on the prompt.
         const val STAGE_RELOADING = 5
 
+        const val MOE_MODE_OFF = 0
+        const val MOE_MODE_AUTO = 1
+        const val MOE_MODE_REQUIRED = 2
+
+        private val VALID_MOE_BACKENDS = setOf("", "cpu", "auto", "htp", "htp0")
+
+        internal fun normalizeMoeBackend(raw: String): String {
+            val normalized = raw.trim().lowercase(java.util.Locale.ROOT)
+            require(normalized in VALID_MOE_BACKENDS) {
+                "Invalid moeBackend '$raw' (expected '', 'cpu', 'auto', 'htp', or 'htp0')"
+            }
+            return if (normalized == "htp0") "htp" else normalized
+        }
+
+        internal fun validateMoeConfig(moeMode: Int, moeBackend: String, moeManifestPath: String?): String {
+            require(moeMode in MOE_MODE_OFF..MOE_MODE_REQUIRED) {
+                "Invalid moeMode $moeMode (expected 0=OFF, 1=AUTO, 2=REQUIRED)"
+            }
+            val normalizedBackend = normalizeMoeBackend(moeBackend)
+            if (moeMode == MOE_MODE_REQUIRED) {
+                require(!moeManifestPath.isNullOrBlank()) {
+                    "MoE mode REQUIRED requires a non-empty moeManifestPath"
+                }
+            }
+            return normalizedBackend
+        }
+
         private const val INIT_TIMEOUT_MS = 30_000L
 
         // A text encode never finishes this fast on a phone; anything shorter is
@@ -443,7 +470,13 @@ class ImageEngine private constructor(
     }
 
     /** Integer-only cross-runtime arena bytes reported by the external MoE executor (0 when off). */
-    fun moeReportedBytes(): Long = if (isLoaded) runCatching { nativeMoeReportedBytes() }.getOrDefault(0L) else 0L
+    suspend fun moeReportedBytes(): Long = withContext(imageDispatcher) {
+        if (isLoaded && !destroyed) {
+            runCatching { nativeMoeReportedBytes() }.getOrDefault(0L)
+        } else {
+            0L
+        }
+    }
 
     suspend fun loadModel(
         diffusionModelPath: String,
@@ -454,12 +487,14 @@ class ImageEngine private constructor(
         backend: String = "diffusion=HTP0,te=cpu,vae=HTP0",
         connectorsPath: String? = null,
         moeManifestPath: String? = null,
-        moeMode: Int = 0,
+        moeMode: Int = MOE_MODE_OFF,
         moeBackend: String = "cpu",
         moeBudgetMb: Long = 0L,
     ): Boolean = withContext(imageDispatcher) {
         CriticalLog.log("imagegen", "loadModel scheduled on the native thread")
         awaitInitialized()
+        val normalizedMoeBackend = validateMoeConfig(moeMode, moeBackend, moeManifestPath)
+        require(moeBudgetMb >= 0L) { "moeBudgetMb must be non-negative: $moeBudgetMb" }
         check(File(diffusionModelPath).exists()) { "Diffusion model not found: $diffusionModelPath" }
         if (!llmPath.isNullOrBlank()) {
             check(File(llmPath).exists()) { "Text encoder not found: $llmPath" }
@@ -469,6 +504,10 @@ class ImageEngine private constructor(
         }
         if (!tokenizerPath.isNullOrBlank()) {
             check(File(tokenizerPath).exists()) { "Tokenizer not found: $tokenizerPath" }
+        }
+        if (moeMode == MOE_MODE_REQUIRED) {
+            val manifest = requireNotNull(moeManifestPath)
+            check(File(manifest).exists()) { "MoE manifest not found: $manifest" }
         }
 
         lastError = null
@@ -483,12 +522,14 @@ class ImageEngine private constructor(
             _state.value = ImageState.LoadingModel
             Log.i(TAG, "Initializing imagegen: dit=$diffusionModelPath te=${llmPath ?: "-"} vae=${vaePath ?: "-"} backend=$backend")
             CriticalLog.log("imagegen", "new_sd_ctx start (footprint ${estimatedFootprintBytes / (1024 * 1024)} MB)")
-            val useExtInit = !connectorsPath.isNullOrBlank() || (moeMode != 0 && !moeManifestPath.isNullOrBlank())
+            val useExtInit = !connectorsPath.isNullOrBlank() ||
+                moeMode == MOE_MODE_REQUIRED ||
+                (moeMode == MOE_MODE_AUTO && !moeManifestPath.isNullOrBlank())
             val ok = if (useExtInit) {
                 nativeInitEx(
                     diffusionModelPath, llmPath ?: "", vaePath ?: "",
                     tokenizerPath ?: "", connectorsPath ?: "",
-                    moeManifestPath ?: "", moeMode, moeBackend, moeBudgetMb,
+                    moeManifestPath ?: "", moeMode, normalizedMoeBackend, moeBudgetMb,
                     nThreads, backend, resolvedHexagonArch ?: ""
                 )
             } else {

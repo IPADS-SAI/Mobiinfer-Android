@@ -72,6 +72,42 @@ static bool load_sym(void * h, const char * name, T * out, bool required = true)
     return true;
 }
 
+static std::string basename_of(const char * path) {
+    if (!path) return {};
+    const char * slash = std::strrchr(path, '/');
+    return slash ? std::string(slash + 1) : std::string(path);
+}
+
+static bool verify_sym_origin(const char * label, const char * sym_name, const void * sym_ptr, const char * expected_lib_path) {
+    Dl_info info{};
+    if (!sym_ptr || dladdr(sym_ptr, &info) == 0 || !info.dli_fname) {
+        std::fprintf(stderr, "[%s] FAIL: dladdr(%s) failed\n", label, sym_name);
+        return false;
+    }
+    const std::string actual_base = basename_of(info.dli_fname);
+    const std::string expected_base = basename_of(expected_lib_path);
+    bool match = (actual_base == expected_base);
+
+    char * actual_real = realpath(info.dli_fname, nullptr);
+    char * expected_real = realpath(expected_lib_path, nullptr);
+    if (actual_real && expected_real) {
+        match = (std::strcmp(actual_real, expected_real) == 0);
+    }
+    const std::string actual_str = actual_real ? actual_real : info.dli_fname;
+    const std::string expected_str = expected_real ? expected_real : expected_lib_path;
+    std::free(actual_real);
+    std::free(expected_real);
+
+    if (!match) {
+        std::fprintf(stderr,
+                     "[%s] FAIL: symbol %s resolved to unexpected DSO '%s' (expected '%s')\n",
+                     label, sym_name, actual_str.c_str(), expected_str.c_str());
+        return false;
+    }
+    std::printf("[%s] dladdr(%s) -> %s\n", label, sym_name, actual_str.c_str());
+    return true;
+}
+
 static bool load_api(ggml_api & api, const char * label, const char * base_lib, const char * reg_lib, const char * arch) {
     api.label = label;
     const int flags = RTLD_NOW | RTLD_LOCAL;
@@ -109,6 +145,14 @@ static bool load_api(ggml_api & api, const char * label, const char * base_lib, 
     ok &= load_sym(api.handle, "ggml_backend_graph_compute", &api.graph_compute);
     ok &= load_sym(api.handle, "ggml_backend_buffer_free", &api.buffer_free);
     ok &= load_sym(api.handle, "ggml_backend_free", &api.backend_free);
+    if (!ok) {
+        return false;
+    }
+
+    ok &= verify_sym_origin(label, "ggml_init", reinterpret_cast<const void *>(api.init), base_lib);
+    ok &= verify_sym_origin(label, "ggml_add", reinterpret_cast<const void *>(api.add), base_lib);
+    ok &= verify_sym_origin(label, "ggml_backend_graph_compute", reinterpret_cast<const void *>(api.graph_compute), base_lib);
+    ok &= verify_sym_origin(label, "ggml_backend_hexagon_reg", reinterpret_cast<const void *>(api.hexagon_reg), reg_lib);
     if (!ok) {
         return false;
     }
@@ -187,7 +231,18 @@ static bool run_add_test(ggml_api & api, const char * tag, float bias) {
 
     float max_abs = 0.0f;
     for (size_t i = 0; i < out.size(); ++i) {
-        const float err = std::fabs(out[i] - (a[i] + b[i]));
+        const float actual   = out[i];
+        const float expected = a[i] + b[i];
+        const float err      = std::fabs(actual - expected);
+        if (!std::isfinite(actual) || !std::isfinite(expected) || !std::isfinite(err)) {
+            std::fprintf(stderr,
+                         "[%s:%s] FAIL: non-finite value at i=%zu actual=%g expected=%g err=%g\n",
+                         api.label, tag, i, actual, expected, err);
+            api.free_ctx(gctx);
+            api.buffer_free(buf);
+            api.free_ctx(ctx);
+            return false;
+        }
         if (err > max_abs) max_abs = err;
     }
     api.free_ctx(gctx);
@@ -227,6 +282,10 @@ int main(int argc, char ** argv) {
         ok &= load_api(img, "IMG", sd_lib.c_str(), sd_lib.c_str(), arch);
         if (ok) ok &= run_add_test(img, "solo-before", 1.0f);
         if (ok) ok &= load_api(main_api, "MAIN", main_base.c_str(), main_hex.c_str(), arch);
+        if (ok && (img.init == main_api.init || img.hexagon_reg == main_api.hexagon_reg || img.backend == main_api.backend)) {
+            std::fprintf(stderr, "FAIL: IMG and MAIN resolved overlapping symbols or backend handle\n");
+            ok = false;
+        }
         if (ok) ok &= run_add_test(main_api, "coexist-1", 2.0f);
         if (ok) ok &= run_add_test(img, "coexist-return", 3.0f);
         if (ok) ok &= run_add_test(main_api, "coexist-2", 4.0f);
@@ -234,6 +293,10 @@ int main(int argc, char ** argv) {
         ok &= load_api(main_api, "MAIN", main_base.c_str(), main_hex.c_str(), arch);
         if (ok) ok &= run_add_test(main_api, "solo-before", 1.0f);
         if (ok) ok &= load_api(img, "IMG", sd_lib.c_str(), sd_lib.c_str(), arch);
+        if (ok && (img.init == main_api.init || img.hexagon_reg == main_api.hexagon_reg || img.backend == main_api.backend)) {
+            std::fprintf(stderr, "FAIL: MAIN and IMG resolved overlapping symbols or backend handle\n");
+            ok = false;
+        }
         if (ok) ok &= run_add_test(img, "coexist-1", 2.0f);
         if (ok) ok &= run_add_test(main_api, "coexist-return", 3.0f);
         if (ok) ok &= run_add_test(img, "coexist-2", 4.0f);

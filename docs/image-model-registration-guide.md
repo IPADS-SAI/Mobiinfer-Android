@@ -20,12 +20,20 @@ No C++ changes are required.
    - `ggufFileName` is the local filename saved on disk for the DiT checkpoint.
      If the file lives inside a repository subdirectory, set `ggufRemoteName`
      (e.g. `"TURBO/Krea-2-Turbo-Q4_K_M.gguf"`).
-   - `extraFiles` uses **fixed role indices** (see `ModelStorage.kt`):
+   - `extraFiles` uses **fixed positional indices** (see `ModelStorage.kt`):
      - `0`: text encoder (`llmPath`)
      - `1`: VAE (`vaePath`)
-     - `2`: optional external `tokenizer.json` (omit if tokenizer is built-in)
+     - `2`: optional external `tokenizer.json`
      - `3`: optional `connectors` bundle (e.g. LLaDA-Image)
      - `4`: optional external MoE expert `manifest.json`
+     > **Important:** Because indices `3` and `4` are read positionally, do **not**
+     > omit index `2` (`tokenizer.json`) if index `3` or `4` is present — omitting a
+     > middle entry shifts later indices and breaks role mapping. Only trailing unused
+     > entries may be omitted.
+     > **Note on MoE shards:** Registering `manifest.json` at index `4` in `extraFiles`
+     > does **not** automatically download, verify, or expand the `layer_*.bin` expert
+     > shard files it references. External expert packs need dedicated download and
+     > directory-isolation logic.
    - Pin exact byte lengths in `ggufBytes` and `extraFileBytes` (used for progress
      bars and skipping already-complete files).
    - If shared `extraFiles` live in different upstream repositories, declare
@@ -57,9 +65,11 @@ to be duplicated per model:
   reads, exception/error short-circuit), `new_sd_ctx_with_moe`, atomic
   prepare/rollback, and drain/release on TE unload or context teardown.
 - `src/moe/`: standalone `expert_store` (`layer_major_expert`, CRC32, `expert_order`
-  bijection, `hexagon-tiled-v1`, `hexagon-tiled-q3k-compact-v1`) and
+  bijection, and `hexagon-tiled-v1` host/format parser aligned with `pack_hexagon.py` —
+  real Hexagon HTP execution is still pending on-device verification) and
   `expert_executor` (bounded slots, grouped batching including `C < K`, `CPU` / `AUTO` /
-  `HTP` backends, `reported_arena_bytes()`).
+  `HTP` backends, `reported_arena_bytes()`). Note: `hexagon-tiled-q3k-compact-v1` is
+  **not currently supported** (reserved/rejected until Q3_K ABI and dtype mappings land).
 - `Android-App/MobiInfer-Android/app/src/main/cpp/moe_sd_provider.cpp` &
   `image_jni.cpp`: pure-C `mobi_sd_moe_*_v1` exports from `libmobiinfer.so`, loaded
   lazily via `dlopen`/`dlsym` only when `moeMode != 0` (zero link dependency when off).

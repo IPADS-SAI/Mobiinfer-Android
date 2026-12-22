@@ -8,6 +8,7 @@
 #include "sd_moe_abi.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -94,8 +95,9 @@ private:
     executor_options opts_;
 
     mutable std::mutex mutex_;
+    std::condition_variable run_cv_;
     uint64_t next_handle_ = 1;
-    std::unordered_map<uint64_t, std::unique_ptr<layer_state>> layers_;
+    std::unordered_map<uint64_t, std::shared_ptr<layer_state>> layers_;
     std::unordered_map<uint64_t, std::atomic<bool>> cancelled_requests_;
     std::mutex active_req_mutex_;
     uint64_t active_inflight_ = 0;

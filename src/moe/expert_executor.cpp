@@ -1,13 +1,16 @@
 #include "expert_executor.h"
 
+#include "ggml-alloc.h"
 #include "ggml-backend.h"
-#include "ggml-cpu.h"
 #include "ggml.h"
 #include "llama-moe-slot-manager.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <stdexcept>
 #include <unordered_map>
@@ -20,6 +23,22 @@ bool mul_u64_checked(uint64_t a, uint64_t b, uint64_t * out) {
         return false;
     }
     *out = a * b;
+    return true;
+}
+
+bool add_u64_checked(uint64_t a, uint64_t b, uint64_t * out) {
+    if (a > std::numeric_limits<uint64_t>::max() - b) {
+        return false;
+    }
+    *out = a + b;
+    return true;
+}
+
+bool add_size_checked(size_t a, size_t b, size_t * out) {
+    if (a > std::numeric_limits<size_t>::max() - b) {
+        return false;
+    }
+    *out = a + b;
     return true;
 }
 
@@ -40,25 +59,79 @@ std::string sv_to_string(const char * data, uint32_t len) {
     return std::string(data, len);
 }
 
+std::string strip_known_layer_prefix(const std::string & path) {
+    static constexpr const char * kPrefixes[] = {
+        "text_encoders.llm.",
+    };
+    for (const char * pfx : kPrefixes) {
+        const size_t n = std::strlen(pfx);
+        if (path.size() > n && path.compare(0, n, pfx) == 0) {
+            return path.substr(n);
+        }
+    }
+    return path;
+}
+
 struct slot_pin_guard {
     llama_moe::slot_manager & mgr;
     std::mutex & mtx;
     std::vector<int32_t> pinned;
 
     slot_pin_guard(llama_moe::slot_manager & m, std::mutex & mu) : mgr(m), mtx(mu) {}
-    ~slot_pin_guard() { release_all(); }
+    ~slot_pin_guard() {
+        if (!pinned.empty()) {
+            std::lock_guard<std::mutex> sl(mtx);
+            release_all_locked();
+        }
+    }
 
-    void pin(int32_t logical_id) {
+    void reserve(size_t count) {
+        pinned.reserve(count);
+    }
+
+    void pin_locked(int32_t logical_id) {
+        if (pinned.capacity() == pinned.size()) {
+            pinned.reserve(std::max<size_t>(1, pinned.size() * 2));
+        }
         mgr.pin(logical_id);
         pinned.push_back(logical_id);
     }
 
-    void release_all() {
+    void release_all_locked() {
         while (!pinned.empty()) {
             const int32_t id = pinned.back();
             pinned.pop_back();
             mgr.unpin(id);
         }
+    }
+};
+
+struct pending_ticket_guard {
+    llama_moe::slot_manager & mgr;
+    std::mutex & mtx;
+    llama_moe::slot_manager::ticket ticket{};
+    bool active = false;
+
+    pending_ticket_guard(llama_moe::slot_manager & m, std::mutex & mu, llama_moe::slot_manager::ticket t)
+        : mgr(m), mtx(mu), ticket(t), active(true) {}
+
+    ~pending_ticket_guard() {
+        if (active) {
+            std::lock_guard<std::mutex> sl(mtx);
+            mgr.fail(ticket, std::exception_ptr{});
+            active = false;
+        }
+    }
+
+    void fail_now(const std::string & msg) {
+        if (!active) return;
+        std::lock_guard<std::mutex> sl(mtx);
+        mgr.fail(ticket, std::make_exception_ptr(std::runtime_error(msg)));
+        active = false;
+    }
+
+    void dismiss() {
+        active = false;
     }
 };
 
@@ -76,31 +149,21 @@ struct ggml_backend_buf_guard {
     }
 };
 
-using htp_alloc_only_fn   = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t);
-using htp_pack_fn         = size_t (*)(void *, const void *, int, int64_t, int64_t);
-using htp_mark_compact_fn = bool (*)(ggml_backend_buffer_type_t, ggml_tensor *);
-using htp_unmark_compact_fn = void (*)(ggml_backend_buffer_type_t, ggml_tensor *);
-using htp_slot_size_fn    = size_t (*)(const ggml_tensor *);
-using htp_upload_fn       = bool (*)(ggml_tensor *, int32_t, const void *, size_t);
+// Matches ggml/src/ggml-hexagon/ggml-hexagon.cpp and src/llama-model.cpp:make_alloc_only_buft().
+using htp_alloc_only_fn = ggml_backend_buffer_type_t (*)(size_t device);
+using htp_pack_fn       = size_t (*)(void *, const void *, int, int64_t, int64_t);
+using htp_slot_size_fn  = size_t (*)(const ggml_tensor *);
+using htp_upload_fn     = bool (*)(ggml_tensor *, int32_t, const void *, size_t);
 
 struct htp_moe_procs {
     ggml_backend_dev_t dev = nullptr;
     ggml_backend_buffer_type_t alloc_only_buft = nullptr;
     htp_pack_fn pack = nullptr;
-    htp_pack_fn pack_compact = nullptr;
-    htp_mark_compact_fn mark_compact = nullptr;
-    htp_unmark_compact_fn unmark_compact = nullptr;
     htp_slot_size_fn slot_size = nullptr;
     htp_upload_fn upload = nullptr;
 
-    bool complete(bool compact_q3k) const {
-        if (!dev || !alloc_only_buft || !slot_size || !upload) {
-            return false;
-        }
-        if (compact_q3k) {
-            return pack_compact && mark_compact && unmark_compact;
-        }
-        return pack != nullptr;
+    bool complete() const {
+        return dev && alloc_only_buft && pack && slot_size && upload;
     }
 };
 
@@ -119,21 +182,61 @@ htp_moe_procs resolve_htp_moe_procs(const std::string & requested_name) {
     auto alloc_only = reinterpret_cast<htp_alloc_only_fn>(
         ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_buffer_type_alloc_only"));
     if (alloc_only) {
-        p.alloc_only_buft = alloc_only(p.dev);
+        const size_t dev_count = ggml_backend_reg_dev_count(reg);
+        for (size_t i = 0; i < dev_count; ++i) {
+            if (ggml_backend_reg_dev_get(reg, i) == p.dev) {
+                p.alloc_only_buft = alloc_only(i);
+                break;
+            }
+        }
     }
     p.pack = reinterpret_cast<htp_pack_fn>(
         ggml_backend_reg_get_proc_address(reg, "ggml_backend_pack_moe_expert"));
-    p.pack_compact = reinterpret_cast<htp_pack_fn>(
-        ggml_backend_reg_get_proc_address(reg, "ggml_backend_pack_moe_expert_compact"));
-    p.mark_compact = reinterpret_cast<htp_mark_compact_fn>(
-        ggml_backend_reg_get_proc_address(reg, "ggml_backend_mark_moe_expert_compact"));
-    p.unmark_compact = reinterpret_cast<htp_unmark_compact_fn>(
-        ggml_backend_reg_get_proc_address(reg, "ggml_backend_unmark_moe_expert_compact"));
     p.slot_size = reinterpret_cast<htp_slot_size_fn>(
         ggml_backend_reg_get_proc_address(reg, "ggml_backend_moe_expert_slot_size"));
     p.upload = reinterpret_cast<htp_upload_fn>(
         ggml_backend_reg_get_proc_address(reg, "ggml_backend_upload_moe_expert"));
     return p;
+}
+
+// Compute exact arena bytes that ggml_backend_alloc_ctx_tensors_from_buft() would allocate
+// for a 3-tensor [gate, up, down] bank of `capacity` slots on `buft`.
+bool estimate_arena_bytes(
+        const expert_layer_desc & desc,
+        uint32_t capacity,
+        ggml_backend_buffer_type_t buft,
+        uint64_t * out_bytes) {
+    if (!buft || capacity == 0 || !out_bytes) {
+        return false;
+    }
+    ggml_init_params params{};
+    params.mem_size = ggml_tensor_overhead() * 4;
+    params.mem_buffer = nullptr;
+    params.no_alloc = true;
+    ggml_ctx_guard ctx;
+    ctx.ctx = ggml_init(params);
+    if (!ctx.ctx) {
+        return false;
+    }
+    ggml_new_tensor_3d(ctx.ctx, desc.gate.type, desc.hidden, desc.intermediate, capacity);
+    ggml_new_tensor_3d(ctx.ctx, desc.up.type,   desc.hidden, desc.intermediate, capacity);
+    ggml_new_tensor_3d(ctx.ctx, desc.down.type, desc.intermediate, desc.hidden, capacity);
+    const size_t need = ggml_backend_alloc_ctx_tensors_from_buft_size(ctx.ctx, buft);
+    if (need == 0) {
+        return false;
+    }
+    *out_bytes = static_cast<uint64_t>(need);
+    return true;
+}
+
+bool match_tensor_name_if_set(const std::string & req, const std::string & actual) {
+    if (req.empty() || actual.empty()) {
+        return true;
+    }
+    if (req == actual) {
+        return true;
+    }
+    return strip_known_layer_prefix(req) == strip_known_layer_prefix(actual);
 }
 
 } // namespace
@@ -146,8 +249,11 @@ struct expert_executor::layer_state {
     bool full_resident_identity = false;
     executor_backend_kind active_backend = executor_backend_kind::CPU;
     bool use_htp = false;
-    bool use_q3k_compact = false;
     htp_moe_procs htp;
+
+    // Lifecycle fields protected by expert_executor::mutex_.
+    bool closing = false;
+    uint64_t active_runs = 0;
 
     std::mutex slot_mutex;
     std::unique_ptr<llama_moe::slot_manager> slots;
@@ -164,20 +270,19 @@ struct expert_executor::layer_state {
     size_t down_slot_stride = 0;
     uint64_t arena_bytes    = 0;
 
-    // Reusable host staging buffers for raw -> HTP upload (serialized by exec_mutex).
+    // Exact order of families inside a packed hexagon-tiled-v1 record.
+    std::array<expert_role, 3> packed_order = { expert_role::GATE, expert_role::UP, expert_role::DOWN };
+
+    // Reusable host staging buffers (serialized by exec_mutex).
     std::vector<uint8_t> stage_gate;
     std::vector<uint8_t> stage_up;
     std::vector<uint8_t> stage_down;
+    std::vector<uint8_t> stage_record;
 
     // Serializes execution per layer handle (no re-entrant arena mutation).
     std::mutex exec_mutex;
 
     ~layer_state() {
-        if (use_htp && use_q3k_compact && htp.alloc_only_buft && htp.unmark_compact) {
-            if (slot_gate) htp.unmark_compact(htp.alloc_only_buft, slot_gate);
-            if (slot_up)   htp.unmark_compact(htp.alloc_only_buft, slot_up);
-            if (slot_down) htp.unmark_compact(htp.alloc_only_buft, slot_down);
-        }
         if (weight_buf) ggml_backend_buffer_free(weight_buf);
         if (weight_ctx) ggml_free(weight_ctx);
         if (backend) ggml_backend_free(backend);
@@ -195,8 +300,26 @@ expert_executor::expert_executor(std::shared_ptr<expert_store> store, executor_o
 }
 
 expert_executor::~expert_executor() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    layers_.clear();
+    std::unordered_map<uint64_t, std::shared_ptr<layer_state>> dead;
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        for (auto & [_, st] : layers_) {
+            st->closing = true;
+        }
+        run_cv_.wait(lock, [&]() {
+            for (const auto & [_, st] : layers_) {
+                if (st->active_runs > 0) {
+                    return false;
+                }
+            }
+            return true;
+        });
+        dead.swap(layers_);
+    }
+    for (auto & [_, st] : dead) {
+        std::lock_guard<std::mutex> sl(st->slot_mutex);
+        st->slots.reset();
+    }
 }
 
 sd_moe_status_t expert_executor::fail_locked(sd_moe_status_t st, const std::string & msg) {
@@ -237,7 +360,9 @@ uint64_t expert_executor::reported_arena_bytes() const {
     std::lock_guard<std::mutex> lock(mutex_);
     uint64_t total = 0;
     for (const auto & [_, st] : layers_) {
-        total += st->arena_bytes;
+        if (!add_u64_checked(total, st->arena_bytes, &total)) {
+            return std::numeric_limits<uint64_t>::max();
+        }
     }
     return total;
 }
@@ -276,20 +401,52 @@ sd_moe_status_t expert_executor::prepare(const sd_moe_layer_v1 * spec, uint64_t 
         spec->top_k == 0 || spec->top_k > spec->num_experts) {
         return fail_locked(SD_MOE_BAD_ARG, "invalid layer dimensions H/F/E/K");
     }
+    if (store_->pack_layout() == expert_pack_layout::HEXAGON_TILED_Q3K_COMPACT) {
+        return fail_locked(SD_MOE_UNSUPPORTED, "hexagon-tiled-q3k-compact-v1 is not yet supported by sd_moe_abi_v1");
+    }
 
-    const std::string layer_path = sv_to_string(spec->layer_path, spec->layer_path_len);
-    const std::string down_name = sv_to_string(spec->down_tensor_name, spec->down_tensor_name_len);
+    const std::string layer_path  = sv_to_string(spec->layer_path, spec->layer_path_len);
+    const std::string component   = sv_to_string(spec->component, spec->component_len);
+    const std::string gate_name   = sv_to_string(spec->gate_tensor_name, spec->gate_tensor_name_len);
+    const std::string up_name     = sv_to_string(spec->up_tensor_name, spec->up_tensor_name_len);
+    const std::string down_name   = sv_to_string(spec->down_tensor_name, spec->down_tensor_name_len);
     const std::string req_pack_id = sv_to_string(spec->pack_id, spec->pack_id_len);
     if (!req_pack_id.empty() && !store_->pack_id().empty() && req_pack_id != store_->pack_id()) {
         return fail_locked(SD_MOE_BAD_PACK, "pack_id mismatch: requested " + req_pack_id + " vs store " + store_->pack_id());
     }
 
     const expert_layer_desc * desc = store_->find_by_path(layer_path);
+    if (!desc && !layer_path.empty()) {
+        const std::string norm_path = strip_known_layer_prefix(layer_path);
+        if (norm_path != layer_path) {
+            desc = store_->find_by_path(norm_path);
+        } else {
+            desc = store_->find_by_path("text_encoders.llm." + layer_path);
+        }
+    }
     if (!desc && !down_name.empty()) {
         desc = store_->find_by_down_tensor(down_name);
+        if (!desc) {
+            const std::string norm_down = strip_known_layer_prefix(down_name);
+            if (norm_down != down_name) {
+                desc = store_->find_by_down_tensor(norm_down);
+            } else {
+                desc = store_->find_by_down_tensor("text_encoders.llm." + down_name);
+            }
+        }
     }
     if (!desc) {
         return fail_locked(SD_MOE_BAD_PACK, "expert layer missing from store: " + layer_path);
+    }
+
+    if (!component.empty() && !desc->component.empty() && component != desc->component) {
+        return fail_locked(SD_MOE_BAD_PACK, "component mismatch for " + layer_path +
+            ": requested " + component + " vs store " + desc->component);
+    }
+    if (!match_tensor_name_if_set(gate_name, desc->gate.tensor_name) ||
+        !match_tensor_name_if_set(up_name,   desc->up.tensor_name) ||
+        !match_tensor_name_if_set(down_name, desc->down.tensor_name)) {
+        return fail_locked(SD_MOE_BAD_PACK, "expert tensor name mismatch for " + layer_path);
     }
 
     if (desc->hidden != static_cast<int32_t>(spec->hidden) ||
@@ -310,7 +467,6 @@ sd_moe_status_t expert_executor::prepare(const sd_moe_layer_v1 * spec, uint64_t 
     }
 
     const bool is_tiled = store_->is_tiled_pack();
-    const bool want_compact = (store_->pack_layout() == expert_pack_layout::HEXAGON_TILED_Q3K_COMPACT);
 
     // Resolve backend (never silently fall back when HTP is explicitly required).
     bool use_htp = false;
@@ -318,7 +474,7 @@ sd_moe_status_t expert_executor::prepare(const sd_moe_layer_v1 * spec, uint64_t 
     if (opts_.backend_kind == executor_backend_kind::HTP ||
         opts_.backend_kind == executor_backend_kind::AUTO) {
         htp = resolve_htp_moe_procs(opts_.backend_name);
-        if (htp.complete(want_compact)) {
+        if (htp.complete()) {
             use_htp = true;
         } else if (opts_.backend_kind == executor_backend_kind::HTP) {
             return fail_locked(SD_MOE_DEVICE_ERROR,
@@ -331,53 +487,34 @@ sd_moe_status_t expert_executor::prepare(const sd_moe_layer_v1 * spec, uint64_t 
             "tiled Hexagon expert pack requires active HTP backend, not CPU");
     }
 
-    size_t est_gate_slot = desc->gate.bytes_per_expert;
-    size_t est_up_slot   = desc->up.bytes_per_expert;
-    size_t est_down_slot = desc->down.bytes_per_expert;
-    if (use_htp && !is_tiled) {
-        est_gate_slot = htp.pack(nullptr, nullptr, desc->gate.type, desc->hidden, desc->intermediate);
-        est_up_slot   = htp.pack(nullptr, nullptr, desc->up.type,   desc->hidden, desc->intermediate);
-        est_down_slot = htp.pack(nullptr, nullptr, desc->down.type, desc->intermediate, desc->hidden);
+    if (use_htp) {
+        const size_t est_gate_slot = htp.pack(nullptr, nullptr, desc->gate.type, desc->hidden, desc->intermediate);
+        const size_t est_up_slot   = htp.pack(nullptr, nullptr, desc->up.type,   desc->hidden, desc->intermediate);
+        const size_t est_down_slot = htp.pack(nullptr, nullptr, desc->down.type, desc->intermediate, desc->hidden);
         if (est_gate_slot == 0 || est_up_slot == 0 || est_down_slot == 0) {
-            if (opts_.backend_kind == executor_backend_kind::HTP) {
+            if (is_tiled || opts_.backend_kind == executor_backend_kind::HTP) {
                 return fail_locked(SD_MOE_UNSUPPORTED,
                     "layer dtypes/shapes unsupported by Hexagon HTP tiled MoE path for " + layer_path);
             }
             // AUTO mode may fall back to CPU before claiming the HTP arena.
             use_htp = false;
-            est_gate_slot = desc->gate.bytes_per_expert;
-            est_up_slot   = desc->up.bytes_per_expert;
-            est_down_slot = desc->down.bytes_per_expert;
+        } else if (is_tiled) {
+            size_t expected_record = 0;
+            if (!add_size_checked(est_gate_slot, est_up_slot, &expected_record) ||
+                !add_size_checked(expected_record, est_down_slot, &expected_record) ||
+                !desc->gate.packed_record ||
+                desc->gate.packed_record->record_stride != expected_record) {
+                return fail_locked(SD_MOE_BAD_PACK,
+                    "packed record stride disagrees with HTP tiled expert sizes for " + layer_path);
+            }
         }
     }
 
-    const size_t bytes_per_slot = est_gate_slot + est_up_slot + est_down_slot;
-    if (bytes_per_slot == 0) {
-        return fail_locked(SD_MOE_BAD_PACK, "zero bytes_per_slot for " + layer_path);
-    }
-
-    uint32_t capacity = opts_.max_slots == 0 ? spec->num_experts : std::min(opts_.max_slots, spec->num_experts);
-    if (opts_.memory_budget_bytes > 0) {
-        const size_t max_by_budget = opts_.memory_budget_bytes / bytes_per_slot;
-        if (max_by_budget == 0) {
-            return fail_locked(SD_MOE_NO_MEMORY, "memory budget too small for a single expert slot");
-        }
-        capacity = std::min<uint32_t>(capacity, static_cast<uint32_t>(max_by_budget));
-    }
-    if (capacity == 0) {
-        return fail_locked(SD_MOE_NO_MEMORY, "zero available expert slots");
-    }
-    if (opts_.strategy == batch_strategy::BATCH_CONTIGUOUS && capacity < spec->top_k) {
-        return fail_locked(SD_MOE_NO_MEMORY, "BATCH_CONTIGUOUS requires capacity >= top_k");
-    }
-
-    auto st = std::make_unique<layer_state>();
+    // Create backend first so capacity clamping uses exact ggml_backend_alloc_ctx_tensors_from_buft_size().
+    auto st = std::make_shared<layer_state>();
     st->generation = spec->generation;
     st->desc = desc;
-    st->capacity = capacity;
-    st->full_resident_identity = (capacity == spec->num_experts) && desc->logical_to_file_pos.empty();
     st->use_htp = use_htp;
-    st->use_q3k_compact = want_compact;
     st->active_backend = use_htp ? executor_backend_kind::HTP : executor_backend_kind::CPU;
     if (use_htp) {
         st->htp = htp;
@@ -386,12 +523,68 @@ sd_moe_status_t expert_executor::prepare(const sd_moe_layer_v1 * spec, uint64_t 
             return fail_locked(SD_MOE_DEVICE_ERROR, "failed to initialize Hexagon HTP backend");
         }
     } else {
-        st->backend = ggml_backend_cpu_init();
+        st->backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
         if (!st->backend) {
             return fail_locked(SD_MOE_DEVICE_ERROR, "failed to initialize main-repo ggml CPU backend");
         }
-        ggml_backend_cpu_set_n_threads(st->backend, opts_.n_threads);
+        ggml_backend_dev_t cpu_dev = ggml_backend_get_device(st->backend);
+        ggml_backend_reg_t cpu_reg = cpu_dev ? ggml_backend_dev_backend_reg(cpu_dev) : nullptr;
+        if (cpu_reg) {
+            auto set_n_threads = reinterpret_cast<ggml_backend_set_n_threads_t>(
+                ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_set_n_threads"));
+            if (set_n_threads) {
+                set_n_threads(st->backend, opts_.n_threads);
+            }
+        }
     }
+
+    ggml_backend_buffer_type_t alloc_buft = use_htp
+        ? htp.alloc_only_buft
+        : ggml_backend_get_default_buffer_type(st->backend);
+    if (!alloc_buft) {
+        return fail_locked(SD_MOE_DEVICE_ERROR, "backend returned null buffer type");
+    }
+
+    uint32_t capacity = opts_.max_slots == 0 ? spec->num_experts : std::min(opts_.max_slots, spec->num_experts);
+    if (opts_.memory_budget_bytes > 0) {
+        const uint64_t budget = static_cast<uint64_t>(opts_.memory_budget_bytes);
+        uint64_t need_full = 0;
+        if (!estimate_arena_bytes(*desc, capacity, alloc_buft, &need_full)) {
+            return fail_locked(SD_MOE_NO_MEMORY, "failed to estimate expert slot arena bytes");
+        }
+        if (need_full > budget) {
+            uint32_t lo = 1;
+            uint32_t hi = capacity > 1 ? capacity - 1 : 1;
+            uint32_t best = 0;
+            uint64_t need_one = 0;
+            if (!estimate_arena_bytes(*desc, 1, alloc_buft, &need_one) || need_one > budget) {
+                return fail_locked(SD_MOE_NO_MEMORY, "memory budget too small for a single expert slot");
+            }
+            best = 1;
+            while (lo <= hi) {
+                const uint32_t mid = lo + (hi - lo) / 2;
+                uint64_t need_mid = 0;
+                if (estimate_arena_bytes(*desc, mid, alloc_buft, &need_mid) && need_mid <= budget) {
+                    best = mid;
+                    if (mid == std::numeric_limits<uint32_t>::max()) break;
+                    lo = mid + 1;
+                } else {
+                    if (mid == 0) break;
+                    hi = mid - 1;
+                }
+            }
+            capacity = best;
+        }
+    }
+    if (capacity == 0) {
+        return fail_locked(SD_MOE_NO_MEMORY, "zero available expert slots");
+    }
+    if (opts_.strategy == batch_strategy::BATCH_CONTIGUOUS && capacity < spec->top_k) {
+        return fail_locked(SD_MOE_NO_MEMORY, "BATCH_CONTIGUOUS requires capacity >= top_k");
+    }
+
+    st->capacity = capacity;
+    st->full_resident_identity = (capacity == spec->num_experts) && desc->logical_to_file_pos.empty();
 
     ggml_init_params params{};
     params.mem_size = ggml_tensor_overhead() * 4;
@@ -407,13 +600,6 @@ sd_moe_status_t expert_executor::prepare(const sd_moe_layer_v1 * spec, uint64_t 
     st->slot_down = ggml_new_tensor_3d(st->weight_ctx, desc->down.type, desc->intermediate, desc->hidden, capacity);
 
     if (use_htp) {
-        if (want_compact) {
-            if (!htp.mark_compact(htp.alloc_only_buft, st->slot_gate) ||
-                !htp.mark_compact(htp.alloc_only_buft, st->slot_up) ||
-                !htp.mark_compact(htp.alloc_only_buft, st->slot_down)) {
-                return fail_locked(SD_MOE_BAD_PACK, "failed to mark Q3_K compact HTP expert tensors");
-            }
-        }
         st->weight_buf = ggml_backend_alloc_ctx_tensors_from_buft(st->weight_ctx, htp.alloc_only_buft);
         if (!st->weight_buf) {
             return fail_locked(SD_MOE_NO_MEMORY, "failed to allocate HTP alloc-only expert slot buffer");
@@ -424,12 +610,26 @@ sd_moe_status_t expert_executor::prepare(const sd_moe_layer_v1 * spec, uint64_t 
         if (st->gate_slot_stride == 0 || st->up_slot_stride == 0 || st->down_slot_stride == 0) {
             return fail_locked(SD_MOE_DEVICE_ERROR, "HTP returned zero expert slot size");
         }
-        if (is_tiled && (st->gate_slot_stride != desc->gate.bytes_per_expert ||
-                         st->up_slot_stride   != desc->up.bytes_per_expert ||
-                         st->down_slot_stride != desc->down.bytes_per_expert)) {
-            return fail_locked(SD_MOE_BAD_PACK, "prepacked tiled shard bytes disagree with HTP slot size");
-        }
-        if (!is_tiled) {
+        if (is_tiled) {
+            size_t total_slot = 0;
+            if (!add_size_checked(st->gate_slot_stride, st->up_slot_stride, &total_slot) ||
+                !add_size_checked(total_slot, st->down_slot_stride, &total_slot) ||
+                !desc->gate.packed_record ||
+                total_slot != desc->gate.packed_record->record_stride) {
+                return fail_locked(SD_MOE_BAD_PACK, "prepacked tiled shard record size disagrees with HTP slot sizes");
+            }
+            // Match tools/moe/pack_hexagon.py record ordering (sorted by raw repacked_offset).
+            std::array<std::pair<size_t, expert_role>, 3> order = {{
+                { desc->gate.offset, expert_role::GATE },
+                { desc->up.offset,   expert_role::UP   },
+                { desc->down.offset, expert_role::DOWN },
+            }};
+            std::sort(order.begin(), order.end(), [](const auto & a, const auto & b) {
+                return a.first < b.first;
+            });
+            st->packed_order = { order[0].second, order[1].second, order[2].second };
+            st->stage_record.resize(desc->gate.packed_record->record_stride);
+        } else {
             st->stage_gate.resize(desc->gate.bytes_per_expert);
             st->stage_up.resize(desc->up.bytes_per_expert);
             st->stage_down.resize(desc->down.bytes_per_expert);
@@ -448,10 +648,11 @@ sd_moe_status_t expert_executor::prepare(const sd_moe_layer_v1 * spec, uint64_t 
             return fail_locked(SD_MOE_BAD_PACK, "slot tensor stride smaller than expert record");
         }
     }
-    st->arena_bytes = static_cast<uint64_t>(capacity) *
-        (static_cast<uint64_t>(st->gate_slot_stride) +
-         static_cast<uint64_t>(st->up_slot_stride) +
-         static_cast<uint64_t>(st->down_slot_stride));
+
+    st->arena_bytes = static_cast<uint64_t>(ggml_backend_buffer_get_size(st->weight_buf));
+    if (opts_.memory_budget_bytes > 0 && st->arena_bytes > static_cast<uint64_t>(opts_.memory_budget_bytes)) {
+        return fail_locked(SD_MOE_NO_MEMORY, "allocated expert slot arena exceeded memory budget");
+    }
 
     st->slots = std::make_unique<llama_moe::slot_manager>(
         st->slot_mutex,
@@ -476,36 +677,51 @@ void expert_executor::cancel(uint64_t request_id) {
     cancelled_requests_[request_id].store(true, std::memory_order_release);
 }
 
-sd_moe_status_t expert_executor::drain(uint64_t /*generation*/) {
-    // Synchronous v1: wait for any in-flight run calls to release layer exec_mutex.
-    std::vector<std::mutex *> layer_locks;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        layer_locks.reserve(layers_.size());
-        for (auto & [_, st] : layers_) {
-            layer_locks.push_back(&st->exec_mutex);
+sd_moe_status_t expert_executor::drain(uint64_t generation) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    run_cv_.wait(lock, [&]() {
+        for (const auto & [_, st] : layers_) {
+            if ((generation == 0 || st->generation == generation) && st->active_runs > 0) {
+                return false;
+            }
         }
-    }
-    for (std::mutex * m : layer_locks) {
-        std::lock_guard<std::mutex> g(*m);
+        return true;
+    });
+    // Prune stale cancellation markers once no matching requests are active.
+    if (generation == 0) {
+        cancelled_requests_.clear();
+    } else if (cancelled_requests_.size() > 1024) {
+        bool any_active = false;
+        for (const auto & [_, st] : layers_) {
+            if (st->active_runs > 0) {
+                any_active = true;
+                break;
+            }
+        }
+        if (!any_active) {
+            cancelled_requests_.clear();
+        }
     }
     return SD_MOE_OK;
 }
 
 void expert_executor::release(uint64_t handle) {
-    std::unique_ptr<layer_state> dead;
+    std::shared_ptr<layer_state> dead;
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::unique_lock<std::mutex> lock(mutex_);
         const auto it = layers_.find(handle);
         if (it == layers_.end()) {
             return;
         }
-        dead = std::move(it->second);
-        layers_.erase(it);
+        dead = it->second;
+        dead->closing = true;
+        run_cv_.wait(lock, [&]() { return dead->active_runs == 0; });
+        const auto cur = layers_.find(handle);
+        if (cur != layers_.end() && cur->second.get() == dead.get()) {
+            layers_.erase(cur);
+        }
     }
-    if (dead) {
-        // Ensure no in-flight run holds references to this layer before freeing.
-        std::lock_guard<std::mutex> eg(dead->exec_mutex);
+    if (dead && dead.use_count() == 1) {
         std::lock_guard<std::mutex> sl(dead->slot_mutex);
         dead->slots.reset();
     }
@@ -621,6 +837,9 @@ sd_moe_status_t expert_executor::run_layer_impl(
             return SD_MOE_OK;
         }
 
+        // Ensures any exception or early return fails the LOADING ticket instead of deadlocking later waiters.
+        pending_ticket_guard ticket_guard(*st.slots, st.slot_mutex, ticket);
+
         uint64_t load_index = 0;
         {
             std::lock_guard<std::mutex> ss(stats_mutex_);
@@ -628,46 +847,64 @@ sd_moe_status_t expert_executor::run_layer_impl(
         }
 
         if (is_cancelled(call.request_id)) {
-            std::lock_guard<std::mutex> sl(st.slot_mutex);
-            st.slots->fail(ticket, std::make_exception_ptr(std::runtime_error("cancelled")));
+            ticket_guard.fail_now("cancelled");
             return SD_MOE_CANCELLED;
         }
 
         if (hook) {
             const sd_moe_status_t inj = hook(st.desc->layer_path, logical_id, load_index);
             if (inj != SD_MOE_OK) {
-                std::lock_guard<std::mutex> sl(st.slot_mutex);
-                st.slots->fail(ticket, std::make_exception_ptr(std::runtime_error("fault injected")));
+                ticket_guard.fail_now("fault injected");
                 return inj;
             }
         }
 
-        // Perform storage read & optional HTP upload outside slot_mutex.
-        const bool raw_to_htp = st.use_htp && !st.desc->gate.prepacked_tiled;
-        uint8_t * gate_dst = raw_to_htp ? st.stage_gate.data()
-            : static_cast<uint8_t *>(st.slot_gate->data) + static_cast<size_t>(slot_out) * st.gate_slot_stride;
-        uint8_t * up_dst   = raw_to_htp ? st.stage_up.data()
-            : static_cast<uint8_t *>(st.slot_up->data)   + static_cast<size_t>(slot_out) * st.up_slot_stride;
-        uint8_t * down_dst = raw_to_htp ? st.stage_down.data()
-            : static_cast<uint8_t *>(st.slot_down->data) + static_cast<size_t>(slot_out) * st.down_slot_stride;
-
         store_io_stats io{};
         std::string err;
-        sd_moe_status_t rc = store_->read_expert_family(*st.desc, expert_role::GATE, logical_id, gate_dst, st.desc->gate.bytes_per_expert, &io, &err);
-        if (rc == SD_MOE_OK) {
-            rc = store_->read_expert_family(*st.desc, expert_role::UP, logical_id, up_dst, st.desc->up.bytes_per_expert, &io, &err);
-        }
-        if (rc == SD_MOE_OK) {
-            rc = store_->read_expert_family(*st.desc, expert_role::DOWN, logical_id, down_dst, st.desc->down.bytes_per_expert, &io, &err);
-        }
-        if (rc == SD_MOE_OK && raw_to_htp) {
-            if (!st.htp.upload(st.slot_gate, slot_out, gate_dst, st.desc->gate.bytes_per_expert) ||
-                !st.htp.upload(st.slot_up,   slot_out, up_dst,   st.desc->up.bytes_per_expert) ||
-                !st.htp.upload(st.slot_down, slot_out, down_dst, st.desc->down.bytes_per_expert)) {
-                rc = SD_MOE_DEVICE_ERROR;
-                err = "ggml_backend_upload_moe_expert failed for " + st.desc->layer_path;
+        sd_moe_status_t rc = SD_MOE_OK;
+
+        const bool is_prepacked_tiled = st.use_htp && st.desc->gate.prepacked_tiled;
+        const bool raw_to_htp         = st.use_htp && !is_prepacked_tiled;
+
+        if (is_prepacked_tiled) {
+            rc = store_->read_packed_record(*st.desc, logical_id, st.stage_record.data(), st.stage_record.size(), &io, &err);
+            if (rc == SD_MOE_OK) {
+                size_t rec_off = 0;
+                for (expert_role role : st.packed_order) {
+                    ggml_tensor * dst_t = (role == expert_role::GATE) ? st.slot_gate
+                        : (role == expert_role::UP ? st.slot_up : st.slot_down);
+                    const size_t stride = (role == expert_role::GATE) ? st.gate_slot_stride
+                        : (role == expert_role::UP ? st.up_slot_stride : st.down_slot_stride);
+                    uint8_t * dst_ptr = static_cast<uint8_t *>(dst_t->data) + static_cast<size_t>(slot_out) * stride;
+                    std::memcpy(dst_ptr, st.stage_record.data() + rec_off, stride);
+                    rec_off += stride;
+                }
+            }
+        } else {
+            uint8_t * gate_dst = raw_to_htp ? st.stage_gate.data()
+                : static_cast<uint8_t *>(st.slot_gate->data) + static_cast<size_t>(slot_out) * st.gate_slot_stride;
+            uint8_t * up_dst   = raw_to_htp ? st.stage_up.data()
+                : static_cast<uint8_t *>(st.slot_up->data)   + static_cast<size_t>(slot_out) * st.up_slot_stride;
+            uint8_t * down_dst = raw_to_htp ? st.stage_down.data()
+                : static_cast<uint8_t *>(st.slot_down->data) + static_cast<size_t>(slot_out) * st.down_slot_stride;
+
+            rc = store_->read_expert_family(*st.desc, expert_role::GATE, logical_id, gate_dst, st.desc->gate.bytes_per_expert, &io, &err);
+            if (rc == SD_MOE_OK) {
+                rc = store_->read_expert_family(*st.desc, expert_role::UP, logical_id, up_dst, st.desc->up.bytes_per_expert, &io, &err);
+            }
+            if (rc == SD_MOE_OK) {
+                rc = store_->read_expert_family(*st.desc, expert_role::DOWN, logical_id, down_dst, st.desc->down.bytes_per_expert, &io, &err);
+            }
+            if (rc == SD_MOE_OK && raw_to_htp) {
+                if (!st.htp.upload(st.slot_gate, slot_out, gate_dst, st.desc->gate.bytes_per_expert) ||
+                    !st.htp.upload(st.slot_up,   slot_out, up_dst,   st.desc->up.bytes_per_expert) ||
+                    !st.htp.upload(st.slot_down, slot_out, down_dst, st.desc->down.bytes_per_expert)) {
+                    rc = SD_MOE_DEVICE_ERROR;
+                    err = "ggml_backend_upload_moe_expert failed for " + st.desc->layer_path;
+                }
             }
         }
+
         {
             std::lock_guard<std::mutex> ss(stats_mutex_);
             stats_.expert_reads += io.expert_reads;
@@ -679,20 +916,20 @@ sd_moe_status_t expert_executor::run_layer_impl(
         }
 
         if (rc != SD_MOE_OK) {
-            std::lock_guard<std::mutex> sl(st.slot_mutex);
-            st.slots->fail(ticket, std::make_exception_ptr(std::runtime_error(err)));
+            ticket_guard.fail_now(err);
             return rc;
         }
 
         if (is_cancelled(call.request_id)) {
-            std::lock_guard<std::mutex> sl(st.slot_mutex);
-            st.slots->fail(ticket, std::make_exception_ptr(std::runtime_error("cancelled")));
+            ticket_guard.fail_now("cancelled");
             return SD_MOE_CANCELLED;
         }
 
         {
             std::lock_guard<std::mutex> sl(st.slot_mutex);
-            if (!st.slots->complete(ticket)) {
+            const bool completed = st.slots->complete(ticket);
+            ticket_guard.dismiss();
+            if (!completed) {
                 return SD_MOE_STALE_GEN;
             }
         }
@@ -703,6 +940,8 @@ sd_moe_status_t expert_executor::run_layer_impl(
                          slot_pin_guard & guard,
                          std::unordered_map<int32_t, int32_t> & logical_to_slot) -> sd_moe_status_t {
         logical_to_slot.clear();
+        logical_to_slot.reserve(experts.size());
+        guard.reserve(experts.size());
         for (int32_t eid : experts) {
             if (is_cancelled(call.request_id)) {
                 return SD_MOE_CANCELLED;
@@ -718,7 +957,7 @@ sd_moe_status_t expert_executor::run_layer_impl(
                 if (cur < 0) {
                     return SD_MOE_DEVICE_ERROR;
                 }
-                guard.pin(eid);
+                guard.pin_locked(eid);
                 slot = cur;
             }
             logical_to_slot[eid] = slot;
@@ -726,9 +965,6 @@ sd_moe_status_t expert_executor::run_layer_impl(
         return SD_MOE_OK;
     };
 
-    // Fast path: when |U| <= C, load every unique expert once and compute all
-    // tokens in bounded activation tiles.
-    // Contiguous strategy: process consecutive token spans whose union fits C.
     const bool use_contiguous =
         (opts_.strategy == batch_strategy::BATCH_CONTIGUOUS) &&
         (static_cast<int64_t>(unique_u.size()) > C);
@@ -739,13 +975,11 @@ sd_moe_status_t expert_executor::run_layer_impl(
     std::vector<float> y_batch;
 
     if (use_contiguous) {
-        std::vector<float> rank_out(static_cast<size_t>(H * K));
         int64_t t_start = 0;
         while (t_start < T) {
             if (is_cancelled(call.request_id)) {
                 return SD_MOE_CANCELLED;
             }
-            // Greedily include consecutive tokens while unique expert count <= C.
             std::vector<int32_t> batch_experts;
             std::unordered_map<int32_t, int32_t> seen;
             int64_t t_end = t_start;
@@ -786,7 +1020,7 @@ sd_moe_status_t expert_executor::run_layer_impl(
             sd_moe_status_t rc = pin_batch(batch_experts, guard, l2s);
             if (rc != SD_MOE_OK) {
                 std::lock_guard<std::mutex> sl(st.slot_mutex);
-                guard.release_all();
+                guard.release_all_locked();
                 return rc;
             }
 
@@ -804,7 +1038,7 @@ sd_moe_status_t expert_executor::run_layer_impl(
             rc = run_batch_ggml(st, s_gather.data(), x_gather.data(), y_batch.data(), n_pairs);
             {
                 std::lock_guard<std::mutex> sl(st.slot_mutex);
-                guard.release_all();
+                guard.release_all_locked();
             }
             {
                 std::lock_guard<std::mutex> ss(stats_mutex_);
@@ -813,8 +1047,10 @@ sd_moe_status_t expert_executor::run_layer_impl(
             if (rc != SD_MOE_OK) {
                 return rc;
             }
+            if (is_cancelled(call.request_id)) {
+                return SD_MOE_CANCELLED;
+            }
 
-            // Accumulate strictly in original rank order.
             for (int64_t local_t = 0; local_t < t_len; ++local_t) {
                 const int64_t t = t_start + local_t;
                 float * dst = call.y + t * H;
@@ -828,15 +1064,11 @@ sd_moe_status_t expert_executor::run_layer_impl(
                     }
                 }
             }
-            (void) rank_out;
             t_start = t_end;
         }
         return SD_MOE_OK;
     }
 
-    // Tile over tokens (bounding intermediate activation memory to H * K * tile_cap),
-    // and inside each tile group (local_token, rank) by logical expert ID so each
-    // unique expert in a tile is loaded at most once even when C < K.
     std::vector<float> tile_rank_out;
     for (int64_t t_start = 0; t_start < T; t_start += tile_cap) {
         if (is_cancelled(call.request_id)) {
@@ -869,7 +1101,6 @@ sd_moe_status_t expert_executor::run_layer_impl(
         }
         std::sort(ordered_experts.begin(), ordered_experts.end());
 
-        // Process experts in batches of at most C distinct experts.
         for (size_t e_off = 0; e_off < ordered_experts.size(); e_off += static_cast<size_t>(C)) {
             const size_t e_end = std::min(ordered_experts.size(), e_off + static_cast<size_t>(C));
             std::vector<int32_t> batch_experts(ordered_experts.begin() + static_cast<ptrdiff_t>(e_off),
@@ -885,7 +1116,7 @@ sd_moe_status_t expert_executor::run_layer_impl(
             sd_moe_status_t rc = pin_batch(batch_experts, guard, l2s);
             if (rc != SD_MOE_OK) {
                 std::lock_guard<std::mutex> sl(st.slot_mutex);
-                guard.release_all();
+                guard.release_all_locked();
                 return rc;
             }
 
@@ -905,7 +1136,7 @@ sd_moe_status_t expert_executor::run_layer_impl(
             rc = run_batch_ggml(st, s_gather.data(), x_gather.data(), y_batch.data(), n_pairs);
             {
                 std::lock_guard<std::mutex> sl(st.slot_mutex);
-                guard.release_all();
+                guard.release_all_locked();
             }
             {
                 std::lock_guard<std::mutex> ss(stats_mutex_);
@@ -914,8 +1145,10 @@ sd_moe_status_t expert_executor::run_layer_impl(
             if (rc != SD_MOE_OK) {
                 return rc;
             }
+            if (is_cancelled(call.request_id)) {
+                return SD_MOE_CANCELLED;
+            }
 
-            // Scatter into [local_t, rank, h] so final reduction preserves original rank order.
             for (int64_t i = 0; i < n_pairs; ++i) {
                 const auto & p = pairs[static_cast<size_t>(i)];
                 float * dst = tile_rank_out.data() + (p.local_t * K + p.rank) * H;
@@ -944,22 +1177,14 @@ sd_moe_status_t expert_executor::run(const sd_moe_call_v1 * call) {
     if (!call) {
         return fail_locked(SD_MOE_BAD_ARG, "null call");
     }
-    auto zero_y = [&]() {
-        if (call->y && call->y_bytes > 0) {
-            std::memset(call->y, 0, static_cast<size_t>(call->y_bytes));
-        }
-    };
-
+    // Never read tail fields (y/y_bytes) before ABI version and struct_bytes pass.
     if (call->abi_version != SD_MOE_ABI_VERSION || call->struct_bytes < sizeof(sd_moe_call_v1)) {
-        zero_y();
         return fail_locked(SD_MOE_UNSUPPORTED, "incompatible sd_moe_call_v1 ABI version or struct size");
     }
     if (call->reserved != 0 || call->rows == 0 || call->hidden == 0 || call->top_k == 0) {
-        zero_y();
         return fail_locked(SD_MOE_BAD_ARG, "invalid call dimensions or reserved field");
     }
     if (!call->x || !call->logical_ids || !call->weights || !call->y) {
-        zero_y();
         return fail_locked(SD_MOE_BAD_ARG, "null call buffer pointer");
     }
 
@@ -969,12 +1194,10 @@ sd_moe_status_t expert_executor::run(const sd_moe_call_v1 * call) {
         !mul_u64_checked(ht, sizeof(float), &exp_x) ||
         !mul_u64_checked(kt, sizeof(int32_t), &exp_ids) ||
         !mul_u64_checked(kt, sizeof(float), &exp_w)) {
-        zero_y();
         return fail_locked(SD_MOE_BAD_ARG, "byte-count overflow in call");
     }
     if (call->x_bytes != exp_x || call->y_bytes != exp_x ||
         call->ids_bytes != exp_ids || call->weights_bytes != exp_w) {
-        zero_y();
         return fail_locked(SD_MOE_BAD_ARG, "buffer byte-count mismatch in call");
     }
     if (ranges_overlap(call->y, call->y_bytes, call->x, call->x_bytes) ||
@@ -983,20 +1206,39 @@ sd_moe_status_t expert_executor::run(const sd_moe_call_v1 * call) {
         return fail_locked(SD_MOE_BAD_ARG, "output buffer overlaps an input buffer");
     }
 
-    layer_state * st = nullptr;
+    // Safe to zero call->y only after pointer, overflow, length, and non-overlap validation.
+    auto zero_y = [&]() {
+        std::memset(call->y, 0, static_cast<size_t>(call->y_bytes));
+    };
+
+    std::shared_ptr<layer_state> st;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         const auto it = layers_.find(call->layer_handle);
-        if (it == layers_.end()) {
+        if (it == layers_.end() || it->second->closing) {
             zero_y();
-            return fail_locked(SD_MOE_STALE_GEN, "unknown or released layer_handle");
+            return fail_locked(SD_MOE_STALE_GEN, "unknown or closing layer_handle");
         }
-        st = it->second.get();
+        st = it->second;
         if (st->generation != call->generation) {
             zero_y();
             return fail_locked(SD_MOE_STALE_GEN, "generation mismatch on call");
         }
+        st->active_runs += 1;
     }
+
+    struct active_run_guard {
+        std::mutex & mtx;
+        std::condition_variable & cv;
+        layer_state & state;
+        ~active_run_guard() {
+            {
+                std::lock_guard<std::mutex> lock(mtx);
+                state.active_runs -= 1;
+            }
+            cv.notify_all();
+        }
+    } run_guard{mutex_, run_cv_, *st};
 
     std::lock_guard<std::mutex> eg(st->exec_mutex);
     if (static_cast<int32_t>(call->hidden) != st->desc->hidden ||
@@ -1010,7 +1252,6 @@ sd_moe_status_t expert_executor::run(const sd_moe_call_v1 * call) {
         return fail_locked(SD_MOE_CANCELLED, "request already cancelled");
     }
 
-    // Validate logical IDs, finite weights, and finite inputs; collect unique experts.
     const int32_t E = st->desc->num_experts;
     std::vector<uint8_t> seen(static_cast<size_t>(E), 0);
     std::vector<int32_t> unique_u;
@@ -1047,7 +1288,7 @@ sd_moe_status_t expert_executor::run(const sd_moe_call_v1 * call) {
     try {
         rc = run_layer_impl(*st, *call, unique_u);
     } catch (const std::bad_alloc &) {
-        rc = SD_MOE_NO_MEMORY;
+        rc = fail_locked(SD_MOE_NO_MEMORY, "out of memory in expert_executor::run");
     } catch (const std::exception & exc) {
         rc = fail_locked(SD_MOE_DEVICE_ERROR, exc.what());
     } catch (...) {
@@ -1075,23 +1316,47 @@ sd_moe_provider_v1 expert_executor::make_provider_table() {
     tbl.struct_bytes = sizeof(sd_moe_provider_v1);
     tbl.prepare = [](void * session, const sd_moe_layer_v1 * spec, uint64_t * handle_out) -> int32_t {
         if (!session) return SD_MOE_BAD_ARG;
-        return static_cast<int32_t>(static_cast<expert_executor *>(session)->prepare(spec, handle_out));
+        try {
+            return static_cast<int32_t>(static_cast<expert_executor *>(session)->prepare(spec, handle_out));
+        } catch (const std::bad_alloc &) {
+            return SD_MOE_NO_MEMORY;
+        } catch (...) {
+            return SD_MOE_DEVICE_ERROR;
+        }
     };
     tbl.run = [](void * session, const sd_moe_call_v1 * call) -> int32_t {
         if (!session) return SD_MOE_BAD_ARG;
-        return static_cast<int32_t>(static_cast<expert_executor *>(session)->run(call));
+        try {
+            return static_cast<int32_t>(static_cast<expert_executor *>(session)->run(call));
+        } catch (const std::bad_alloc &) {
+            return SD_MOE_NO_MEMORY;
+        } catch (...) {
+            return SD_MOE_DEVICE_ERROR;
+        }
     };
     tbl.cancel = [](void * session, uint64_t request_id) {
         if (!session) return;
-        static_cast<expert_executor *>(session)->cancel(request_id);
+        try {
+            static_cast<expert_executor *>(session)->cancel(request_id);
+        } catch (...) {
+        }
     };
     tbl.drain = [](void * session, uint64_t generation) -> int32_t {
         if (!session) return SD_MOE_BAD_ARG;
-        return static_cast<int32_t>(static_cast<expert_executor *>(session)->drain(generation));
+        try {
+            return static_cast<int32_t>(static_cast<expert_executor *>(session)->drain(generation));
+        } catch (const std::bad_alloc &) {
+            return SD_MOE_NO_MEMORY;
+        } catch (...) {
+            return SD_MOE_DEVICE_ERROR;
+        }
     };
     tbl.release = [](void * session, uint64_t handle) {
         if (!session) return;
-        static_cast<expert_executor *>(session)->release(handle);
+        try {
+            static_cast<expert_executor *>(session)->release(handle);
+        } catch (...) {
+        }
     };
     return tbl;
 }

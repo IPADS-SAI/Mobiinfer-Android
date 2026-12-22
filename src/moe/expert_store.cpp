@@ -184,21 +184,25 @@ std::shared_ptr<expert_store> expert_store::from_manifest(
         return nullptr;
     };
 
-    fs::path mpath(manifest_path);
-    if (!fs::is_regular_file(mpath)) {
+    try {
+    std::error_code path_ec;
+    const fs::path mpath(manifest_path);
+    if (!fs::is_regular_file(mpath, path_ec) || path_ec) {
         return fail("expert manifest not found: " + manifest_path);
     }
     fs::path mdir = fs::canonical(mpath).parent_path();
 
     nlohmann::json manifest;
-    try {
+    {
         std::ifstream ifs(mpath);
         ifs >> manifest;
-    } catch (const std::exception & exc) {
-        return fail(std::string("failed to parse expert manifest: ") + exc.what());
     }
 
-    if (manifest.value("schema_version", 0) != 1) {
+    if (!manifest.is_object()) {
+        return fail("expert manifest root must be a JSON object");
+    }
+    if (!manifest.contains("schema_version") || !manifest["schema_version"].is_number_integer() ||
+        manifest["schema_version"].get<int64_t>() != 1) {
         return fail("unsupported expert manifest schema_version");
     }
     const std::string layout = manifest.value("layout", std::string());
@@ -212,7 +216,7 @@ std::shared_ptr<expert_store> expert_store::from_manifest(
     } else if (backend_layout == "hexagon-tiled-v1") {
         pack_layout = expert_pack_layout::HEXAGON_TILED_V1;
     } else if (backend_layout == "hexagon-tiled-q3k-compact-v1") {
-        pack_layout = expert_pack_layout::HEXAGON_TILED_Q3K_COMPACT;
+        return fail("hexagon-tiled-q3k-compact-v1 is not yet supported by sd_moe_abi_v1 (missing Q3_K dtype)");
     } else {
         return fail("unsupported backend_layout: " + backend_layout);
     }
@@ -271,12 +275,9 @@ std::shared_ptr<expert_store> expert_store::from_manifest(
     }
 
     // Optional packed Hexagon shard index (hexagon_conversion.expert_checksums).
-    struct packed_shard_meta {
-        size_t stride = 0;
-        std::vector<uint32_t> crc32;
-        std::vector<uint8_t> materialized;
-    };
-    std::unordered_map<std::string, packed_shard_meta> packed_meta_by_name;
+    // Matches tools/moe/pack_hexagon.py: stride and crc32 cover the FULL
+    // concatenated expert record (gate|up|down) in each shard file.
+    std::unordered_map<std::string, std::shared_ptr<packed_record_meta>> packed_meta_by_name;
     const auto conversion = manifest.value("hexagon_conversion", nlohmann::json::object());
     if (conversion.contains("expert_checksums")) {
         const auto & index = conversion.at("expert_checksums");
@@ -297,26 +298,27 @@ std::shared_ptr<expert_store> expert_store::from_manifest(
                 !crc_j.is_array() || crc_j.size() != static_cast<size_t>(n_expert)) {
                 return fail("invalid Hexagon packed expert shard metadata: " + name);
             }
-            packed_shard_meta meta;
-            meta.stride = stride_j.get<size_t>();
-            meta.crc32.reserve(static_cast<size_t>(n_expert));
+            auto meta = std::make_shared<packed_record_meta>();
+            meta->shard_path = fs::weakly_canonical(mdir / fs::path(name)).string();
+            meta->record_stride = stride_j.get<size_t>();
+            meta->crc32.reserve(static_cast<size_t>(n_expert));
             for (const auto & v : crc_j) {
                 if (!v.is_number_unsigned() || v.get<uint64_t>() > UINT32_MAX) {
                     return fail("invalid Hexagon expert checksum: " + name);
                 }
-                meta.crc32.push_back(v.get<uint32_t>());
+                meta->crc32.push_back(v.get<uint32_t>());
             }
             if (shard.contains("materialized_experts")) {
                 const auto & mat_j = shard.at("materialized_experts");
                 if (!mat_j.is_array()) {
                     return fail("invalid materialized_experts list: " + name);
                 }
-                meta.materialized.assign(static_cast<size_t>(n_expert), 0);
+                meta->materialized.assign(static_cast<size_t>(n_expert), 0);
                 for (const auto & v : mat_j) {
                     if (!v.is_number_unsigned() || v.get<uint64_t>() >= static_cast<uint64_t>(n_expert)) {
                         return fail("invalid materialized expert index: " + name);
                     }
-                    meta.materialized[v.get<size_t>()] = 1;
+                    meta->materialized[v.get<size_t>()] = 1;
                 }
             }
             packed_meta_by_name.emplace(name, std::move(meta));
@@ -330,6 +332,7 @@ std::shared_ptr<expert_store> expert_store::from_manifest(
     // Group entries by layer index (and optional sdcpp_layer_path binding).
     std::map<int32_t, expert_layer_desc> by_layer;
     std::map<int32_t, uint8_t> seen_mask;
+    std::map<int32_t, size_t> raw_stride_by_layer;
 
     if (!manifest.contains("entries") || !manifest["entries"].is_array()) {
         return fail("manifest missing 'entries' array");
@@ -382,37 +385,50 @@ std::shared_ptr<expert_store> expert_store::from_manifest(
         }
         const bool tiled_entry = (pack_layout != expert_pack_layout::RAW);
         const size_t expected_bpe = expected_matrix_bytes(qtype, ne0, ne1);
-        size_t bpe = item.value("bytes_per_expert", size_t{0});
+        const size_t bpe = item.value("bytes_per_expert", size_t{0});
         const size_t offset = item.value("repacked_offset", size_t{0});
-        size_t stride = item.value("expert_stride", size_t{0});
+        const size_t raw_stride = item.value("expert_stride", size_t{0});
         const auto pmit = packed_meta_by_name.find(rel_name);
-        if (tiled_entry && pmit != packed_meta_by_name.end()) {
-            stride = pmit->second.stride;
-            if (bpe == 0 || bpe == expected_bpe) {
-                bpe = stride;
-            }
+        if (expected_bpe == 0 || bpe != expected_bpe) {
+            return fail("bytes_per_expert disagrees with shape/type for layer " + std::to_string(layer_idx));
         }
-        if (tiled_entry) {
-            if (bpe == 0 || stride == 0 || bpe > stride) {
-                return fail("invalid tiled expert bytes/stride for layer " + std::to_string(layer_idx));
-            }
-        } else {
-            if (expected_bpe == 0 || bpe != expected_bpe) {
-                return fail("bytes_per_expert disagrees with shape/type for layer " + std::to_string(layer_idx));
-            }
-        }
-        if (offset > std::numeric_limits<size_t>::max() - bpe || stride < offset + bpe) {
+        if (offset > std::numeric_limits<size_t>::max() - bpe || raw_stride < offset + bpe) {
             return fail("invalid offset/stride for layer " + std::to_string(layer_idx));
         }
-        const size_t end_off = offset + bpe;
-        if (static_cast<size_t>(n_expert - 1) > (std::numeric_limits<size_t>::max() - end_off) / stride) {
-            return fail("expert file extent overflow for layer " + std::to_string(layer_idx));
-        }
-        const size_t min_file_size = static_cast<size_t>(n_expert - 1) * stride + end_off;
-        std::error_code ec;
-        const auto fsize = fs::file_size(full_path, ec);
-        if (ec || fsize < min_file_size) {
-            return fail("shard file missing or truncated: " + full_path.string());
+        size_t stride = raw_stride;
+        if (tiled_entry) {
+            if (pmit == packed_meta_by_name.end()) {
+                return fail("tiled manifest missing hexagon_conversion.expert_checksums for shard " + rel_name);
+            }
+            // In pack_hexagon.py format, entry bytes_per_expert/offset/stride keep
+            // the raw metadata; packed record stride lives in expert_checksums.
+            const auto rs_it = raw_stride_by_layer.find(layer_idx);
+            if (rs_it == raw_stride_by_layer.end()) {
+                raw_stride_by_layer.emplace(layer_idx, raw_stride);
+            } else if (rs_it->second != raw_stride) {
+                return fail("inconsistent raw expert_stride across tiled families for layer " + std::to_string(layer_idx));
+            }
+            stride = pmit->second->record_stride;
+            if (stride == 0) {
+                return fail("zero packed record stride for shard " + rel_name);
+            }
+            const size_t min_file_size = static_cast<size_t>(n_expert) * stride;
+            std::error_code ec;
+            const auto fsize = fs::file_size(full_path, ec);
+            if (ec || fsize < min_file_size) {
+                return fail("packed shard file missing or truncated: " + full_path.string());
+            }
+        } else {
+            const size_t end_off = offset + bpe;
+            if (static_cast<size_t>(n_expert - 1) > (std::numeric_limits<size_t>::max() - end_off) / stride) {
+                return fail("expert file extent overflow for layer " + std::to_string(layer_idx));
+            }
+            const size_t min_file_size = static_cast<size_t>(n_expert - 1) * stride + end_off;
+            std::error_code ec;
+            const auto fsize = fs::file_size(full_path, ec);
+            if (ec || fsize < min_file_size) {
+                return fail("shard file missing or truncated: " + full_path.string());
+            }
         }
 
         expert_family_desc fam;
@@ -425,8 +441,8 @@ std::shared_ptr<expert_store> expert_store::from_manifest(
         fam.expert_stride = stride;
         fam.prepacked_tiled = tiled_entry;
         if (tiled_entry && pmit != packed_meta_by_name.end()) {
-            fam.crc32 = pmit->second.crc32;
-            fam.materialized = pmit->second.materialized;
+            fam.packed_record = pmit->second;
+            fam.materialized = pmit->second->materialized;
         } else {
             const auto crc_it = family_crc.find(fam.tensor_name);
             if (crc_it != family_crc.end()) {
@@ -471,6 +487,8 @@ std::shared_ptr<expert_store> expert_store::from_manifest(
         return fail("manifest contains no separate gate/up/down routed layers");
     }
 
+    std::unordered_set<std::string> seen_layer_paths;
+    std::unordered_set<std::string> seen_down_names;
     for (auto & [layer_idx, layer] : by_layer) {
         if (seen_mask[layer_idx] != 7) {
             return fail("incomplete gate/up/down role set for layer " + std::to_string(layer_idx));
@@ -480,6 +498,34 @@ std::shared_ptr<expert_store> expert_store::from_manifest(
             layer.down.shape[1] != layer.gate.shape[0]) {
             return fail("mismatched gate/up/down shapes for layer " + std::to_string(layer_idx));
         }
+        if (pack_layout != expert_pack_layout::RAW) {
+            if (!layer.gate.packed_record || !layer.up.packed_record || !layer.down.packed_record ||
+                layer.gate.packed_record.get() != layer.up.packed_record.get() ||
+                layer.gate.packed_record.get() != layer.down.packed_record.get()) {
+                return fail("tiled layer " + std::to_string(layer_idx) + " must share one packed shard record");
+            }
+            // Verify raw family offsets are unique, contiguous from 0, and match raw_stride.
+            std::array<std::pair<size_t, size_t>, 3> spans = {{
+                { layer.gate.offset, layer.gate.bytes_per_expert },
+                { layer.up.offset,   layer.up.bytes_per_expert   },
+                { layer.down.offset, layer.down.bytes_per_expert },
+            }};
+            std::sort(spans.begin(), spans.end(), [](const auto & a, const auto & b) {
+                return a.first < b.first;
+            });
+            if (spans[0].first != 0 ||
+                spans[1].first != spans[0].first + spans[0].second ||
+                spans[2].first != spans[1].first + spans[1].second ||
+                spans[2].first + spans[2].second != raw_stride_by_layer[layer_idx]) {
+                return fail("tiled layer " + std::to_string(layer_idx) + " has non-contiguous or overlapping raw family offsets");
+            }
+        }
+        if (!seen_layer_paths.insert(layer.layer_path).second) {
+            return fail("duplicate sdcpp_layer_path in manifest: " + layer.layer_path);
+        }
+        if (!layer.down.tensor_name.empty() && !seen_down_names.insert(layer.down.tensor_name).second) {
+            return fail("duplicate down tensor name in manifest: " + layer.down.tensor_name);
+        }
         const auto oit = orders_by_layer.find(layer_idx);
         if (oit != orders_by_layer.end()) {
             layer.logical_to_file_pos = oit->second;
@@ -488,6 +534,75 @@ std::shared_ptr<expert_store> expert_store::from_manifest(
     }
 
     return store;
+    } catch (const std::exception & exc) {
+        return fail(std::string("failed to load expert manifest: ") + exc.what());
+    } catch (...) {
+        return fail("unknown exception while loading expert manifest");
+    }
+}
+
+sd_moe_status_t expert_store::read_packed_record(
+        const expert_layer_desc & layer,
+        int32_t logical_id,
+        void * dst,
+        size_t dst_bytes,
+        store_io_stats * stats_out,
+        std::string * err_out) const {
+    if (!dst) {
+        if (err_out) *err_out = "null destination buffer";
+        return SD_MOE_BAD_ARG;
+    }
+    const int32_t file_pos = layer.file_pos_for(logical_id);
+    if (file_pos < 0) {
+        if (err_out) *err_out = "logical expert id out of range";
+        return SD_MOE_BAD_ARG;
+    }
+    const auto meta = layer.gate.packed_record;
+    if (!meta || meta->record_stride == 0 || meta->shard_path.empty()) {
+        if (err_out) *err_out = "layer has no hexagon-tiled-v1 packed record metadata";
+        return SD_MOE_BAD_PACK;
+    }
+    if (!meta->materialized.empty() && !meta->materialized[static_cast<size_t>(file_pos)]) {
+        if (err_out) *err_out = "requested expert is not materialized in packed shard";
+        return SD_MOE_BAD_PACK;
+    }
+    if (dst_bytes < meta->record_stride) {
+        if (err_out) *err_out = "destination buffer smaller than packed expert record";
+        return SD_MOE_BAD_PACK;
+    }
+    const size_t pos = static_cast<size_t>(file_pos);
+    if (pos > std::numeric_limits<size_t>::max() / meta->record_stride) {
+        if (err_out) *err_out = "packed record offset overflow";
+        return SD_MOE_BAD_PACK;
+    }
+    const size_t byte_off = pos * meta->record_stride;
+    if (byte_off > static_cast<size_t>(std::numeric_limits<off_t>::max())) {
+        if (err_out) *err_out = "packed record offset exceeds off_t";
+        return SD_MOE_IO_ERROR;
+    }
+    const int fd = ::open(meta->shard_path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        if (err_out) *err_out = "failed to open packed shard " + meta->shard_path + ": " + std::strerror(errno);
+        return SD_MOE_IO_ERROR;
+    }
+    const bool ok = read_exact_pread(fd, static_cast<uint8_t *>(dst), meta->record_stride, static_cast<off_t>(byte_off), err_out);
+    ::close(fd);
+    if (!ok) {
+        return SD_MOE_IO_ERROR;
+    }
+    if (!meta->crc32.empty()) {
+        const uint32_t expected = meta->crc32[pos];
+        const uint32_t actual = crc32_update(0, dst, meta->record_stride);
+        if (actual != expected) {
+            if (err_out) *err_out = "packed expert record CRC32 mismatch";
+            return SD_MOE_BAD_PACK;
+        }
+    }
+    if (stats_out) {
+        stats_out->expert_reads += 1;
+        stats_out->bytes_read += meta->record_stride;
+    }
+    return SD_MOE_OK;
 }
 
 sd_moe_status_t expert_store::read_expert_family(
@@ -508,6 +623,10 @@ sd_moe_status_t expert_store::read_expert_family(
         return SD_MOE_BAD_ARG;
     }
     const expert_family_desc & fam = layer.family(role);
+    if (fam.prepacked_tiled) {
+        if (err_out) *err_out = "prepacked hexagon-tiled-v1 entry must be read via read_packed_record()";
+        return SD_MOE_BAD_PACK;
+    }
     if (!fam.materialized.empty() && !fam.materialized[static_cast<size_t>(file_pos)]) {
         if (err_out) *err_out = "requested expert is not materialized in packed shard: " + fam.tensor_name;
         return SD_MOE_BAD_PACK;
@@ -519,9 +638,13 @@ sd_moe_status_t expert_store::read_expert_family(
 
     if (!fam.memory_data.empty()) {
         const size_t pos = static_cast<size_t>(file_pos);
-        if (fam.expert_stride < fam.bytes_per_expert ||
-            pos > (fam.memory_data.size() - fam.bytes_per_expert) / fam.expert_stride) {
-            if (err_out) *err_out = "in-memory expert record out of bounds";
+        if (fam.expert_stride == 0 || fam.expert_stride < fam.bytes_per_expert ||
+            fam.memory_data.size() < fam.bytes_per_expert) {
+            if (err_out) *err_out = "in-memory expert buffer/stride too small";
+            return SD_MOE_BAD_PACK;
+        }
+        if (pos > (std::numeric_limits<size_t>::max() - fam.offset) / fam.expert_stride) {
+            if (err_out) *err_out = "in-memory expert offset overflow";
             return SD_MOE_BAD_PACK;
         }
         const size_t off = pos * fam.expert_stride + fam.offset;
@@ -531,8 +654,8 @@ sd_moe_status_t expert_store::read_expert_family(
         }
         std::memcpy(dst, fam.memory_data.data() + off, fam.bytes_per_expert);
     } else {
-        if (fam.shard_path.empty()) {
-            if (err_out) *err_out = "expert entry has no shard path or memory data";
+        if (fam.shard_path.empty() || fam.expert_stride == 0) {
+            if (err_out) *err_out = "expert entry has no shard path or invalid stride";
             return SD_MOE_BAD_PACK;
         }
         const size_t pos = static_cast<size_t>(file_pos);

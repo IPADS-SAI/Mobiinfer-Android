@@ -76,7 +76,11 @@ void announce_stage(imagegen_stage_t stage) {
     imagegen_trace("PHASE %s", stage_name(stage));
     const imagegen_gen_params * p = tls_params;
     if (p != nullptr && p->on_step != nullptr) {
-        p->on_step(0, static_cast<int>(stage), 0, 0, 0.0, p->on_step_user_data);
+        if (!p->on_step(0, static_cast<int>(stage), 0, 0, 0.0, p->on_step_user_data)) {
+            if (g_active_ctx != nullptr && g_active_ctx->sd != nullptr) {
+                sd_cancel_generation(g_active_ctx->sd, SD_CANCEL_ALL);
+            }
+        }
     }
 }
 thread_local int64_t tls_last_step_us = 0;
@@ -398,9 +402,19 @@ imagegen_ctx * imagegen_init_with_moe(const imagegen_params * params,
     // reports their progress through the same channel it uses for denoising.
     // Arm the hooks before building the context, otherwise the events happen
     // while nothing is listening and the bar starts at "done".
-    const imagegen_gen_params * prev_params = tls_params;
-    tls_params        = nullptr;   // no generate-level callbacks yet
-    tls_load_params   = params;
+    struct InitTlsGuard {
+        const imagegen_gen_params * prev_params;
+        const imagegen_params *     prev_load_params;
+        explicit InitTlsGuard(const imagegen_params * load_params)
+            : prev_params(tls_params), prev_load_params(tls_load_params) {
+            tls_params      = nullptr;  // no generate-level callbacks yet
+            tls_load_params = load_params;
+        }
+        ~InitTlsGuard() {
+            tls_load_params = prev_load_params;
+            tls_params      = prev_params;
+        }
+    } init_tls_guard(params);
     install_callbacks();
 
     sd_ctx_t * sd = nullptr;
@@ -414,8 +428,6 @@ imagegen_ctx * imagegen_init_with_moe(const imagegen_params * params,
     } else {
         sd = new_sd_ctx(&sp);
     }
-    tls_load_params = nullptr;
-    tls_params      = prev_params;
     if (sd == nullptr) {
         return nullptr;
     }
@@ -509,16 +521,36 @@ bool imagegen_generate(imagegen_ctx * ctx,
     // draw except the lazily (re)loaded text encoder, which the byte-progress
     // flag already tags. Starting at LOADING made a second draw open on
     // "loading weights" with a stale count.
-    tls_stage         = IMAGEGEN_STAGE_ENCODING;
-    tls_sampling_seen = false;
     // A listener that threw on the previous run could leave the byte-progress
     // flag behind; it would relabel every later denoising step as loading.
     sd_progress_mark_uploading(false);
-    const imagegen_gen_params * prev_params = tls_params;
-    imagegen_ctx * const prev_ctx          = g_active_ctx;
-    tls_params      = params;
-    tls_last_step_us = now_us();
-    g_active_ctx    = ctx;
+    struct GenTlsGuard {
+        const imagegen_gen_params * prev_params;
+        imagegen_ctx *              prev_ctx;
+        imagegen_stage_t            prev_stage;
+        bool                        prev_sampling_seen;
+        int64_t                     prev_last_step_us;
+        bool                        completed = false;
+        GenTlsGuard(const imagegen_gen_params * p, imagegen_ctx * c)
+            : prev_params(tls_params),
+              prev_ctx(g_active_ctx),
+              prev_stage(tls_stage),
+              prev_sampling_seen(tls_sampling_seen),
+              prev_last_step_us(tls_last_step_us) {
+            tls_stage         = IMAGEGEN_STAGE_ENCODING;
+            tls_sampling_seen = false;
+            tls_params        = p;
+            tls_last_step_us  = now_us();
+            g_active_ctx      = c;
+        }
+        ~GenTlsGuard() {
+            tls_params        = prev_params;
+            g_active_ctx      = prev_ctx;
+            tls_sampling_seen = prev_sampling_seen;
+            tls_last_step_us  = prev_last_step_us;
+            tls_stage         = completed ? IMAGEGEN_STAGE_DONE : prev_stage;
+        }
+    } gen_tls_guard(params, ctx);
 
     // Text encoding happens inside generate_image() before the first preview;
     // the tiled VAE decode happens inside it after the last one. The wrapper
@@ -528,9 +560,7 @@ bool imagegen_generate(imagegen_ctx * ctx,
     sd_image_generation_result_t * result = nullptr;
     const bool generated = generate_image(ctx->sd, &gp, &result);
     announce_stage(IMAGEGEN_STAGE_DECODING);
-    tls_params           = prev_params;
-    g_active_ctx         = prev_ctx;
-    tls_stage            = IMAGEGEN_STAGE_DONE;
+    gen_tls_guard.completed = true;
     if (!generated || result == nullptr || result->count <= 0) {
         if (result != nullptr) {
             free_sd_image_generation_result(result);

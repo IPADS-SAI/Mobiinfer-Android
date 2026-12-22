@@ -5,7 +5,7 @@
   "base_tree": "602498e78d1b02dc6cbaf634ed1fe3e4acf9b819",
   "compat_patch_count": 5,
   "compat_tree": "55d525b7ef347ac7d739548d36bcb9c8cf25e659",
-  "source_tree": "cdfaf31a85515d16044c7c5e895809a17e814a38",
+  "source_tree": "0fc6c23206dd703b971340193aa4d94f0c1b59ca",
   "series_file": "series",
   "series_sha256": "eccd55205b1d9ba3a7736abab04222888a09aad33bd2de52726b0ff583fc4066",
   "patches": [
@@ -31,11 +31,11 @@
     },
     {
       "name": "60-sd-moe-context.patch",
-      "sha256": "e7af20011ce6c1fba3566727c776807fcd89e0a4a0370f64f2cddd3d17462a74"
+      "sha256": "8c5f3502887c8f0841a2f30c0727077ac89f389b6ccfa27d33eebb2db37eb2fe"
     },
     {
       "name": "70-sd-moe-llada2.patch",
-      "sha256": "a44cab9f8bab8086f15075dfee6537bbca454b02ca996278a00abf990318bd36"
+      "sha256": "4d3f48ae1728436929da14d44a490a85b648ffda72632e80162f10a62c35a7f7"
     }
   ],
   "features": {

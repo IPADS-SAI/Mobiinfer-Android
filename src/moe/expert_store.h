@@ -27,8 +27,15 @@ enum class expert_role : uint8_t {
 
 enum class expert_pack_layout : uint8_t {
     RAW                        = 0, // linear layer_major_expert records
-    HEXAGON_TILED_V1           = 1, // "hexagon-tiled-v1"
-    HEXAGON_TILED_Q3K_COMPACT  = 2, // "hexagon-tiled-q3k-compact-v1"
+    HEXAGON_TILED_V1           = 1, // "hexagon-tiled-v1" (pack_hexagon.py record layout)
+    HEXAGON_TILED_Q3K_COMPACT  = 2, // reserved; rejected until Q3_K ABI lands
+};
+
+struct packed_record_meta {
+    std::string shard_path;
+    size_t record_stride = 0;
+    std::vector<uint32_t> crc32;        // per-file-position CRC32 over full packed record
+    std::vector<uint8_t> materialized;  // empty => all present; else size E (1 = present)
 };
 
 struct expert_family_desc {
@@ -40,9 +47,10 @@ struct expert_family_desc {
     size_t bytes_per_expert = 0;
     size_t expert_stride = 0;
     std::vector<uint8_t> memory_data;  // non-empty only for in-memory test entries
-    std::vector<uint32_t> crc32;       // optional per-file-position checksums
+    std::vector<uint32_t> crc32;       // optional per-file-position checksums (raw packs)
     bool prepacked_tiled = false;
     std::vector<uint8_t> materialized; // empty => all present; else size E (1 = present)
+    std::shared_ptr<const packed_record_meta> packed_record; // non-null for hexagon-tiled-v1
 };
 
 struct expert_layer_desc {
@@ -91,11 +99,21 @@ public:
     bool is_tiled_pack() const { return pack_layout_ != expert_pack_layout::RAW; }
     size_t layer_count() const { return layers_by_path_.size(); }
 
-    // Read one expert's raw matrix bytes for `logical_id` into `dst`.
+    // Read one raw expert's matrix bytes for `logical_id` into `dst`.
     // Validates bounds, file sizes, short reads, and optional CRC32.
     sd_moe_status_t read_expert_family(
         const expert_layer_desc & layer,
         expert_role role,
+        int32_t logical_id,
+        void * dst,
+        size_t dst_bytes,
+        store_io_stats * stats_out = nullptr,
+        std::string * err_out = nullptr) const;
+
+    // Read a whole packed hexagon-tiled-v1 expert record (gate|up|down) and
+    // verify its whole-record CRC32 matching tools/moe/pack_hexagon.py.
+    sd_moe_status_t read_packed_record(
+        const expert_layer_desc & layer,
         int32_t logical_id,
         void * dst,
         size_t dst_bytes,

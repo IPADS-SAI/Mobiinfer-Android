@@ -15,6 +15,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -274,8 +275,108 @@ def validate_checkout(path: Path, expected_commit: str, label: str) -> Path:
     return resolved
 
 
+def _is_within_root(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def _git_tree_sort_key(entry: tuple[bytes, bytes, bytes]) -> bytes:
+    mode, name, _ = entry
+    return name + (b"/" if mode == b"40000" else b"")
+
+
+def compute_git_tree_id(src_dir: Path) -> str | None:
+    """Compute exact Git SHA-1 tree ID of src_dir in pure Python.
+
+    Rejects symlinks that are absolute or escape src_dir, as well as any
+    non-regular/non-directory/non-symlink filesystem entries.
+    """
+    if src_dir.is_symlink() or not src_dir.is_dir():
+        return None
+    root = src_dir.resolve()
+
+    def hash_dir(cur: Path) -> bytes | None:
+        entries: list[tuple[bytes, bytes, bytes]] = []
+        try:
+            with os.scandir(cur) as it:
+                children = list(it)
+        except OSError:
+            return None
+
+        for child in children:
+            child_path = Path(child.path)
+            try:
+                st = child.stat(follow_symlinks=False)
+            except OSError:
+                return None
+
+            name_bytes = os.fsencode(child.name)
+            fmode = st.st_mode
+            if stat.S_ISLNK(fmode):
+                try:
+                    raw_target = os.readlink(child_path)
+                except OSError:
+                    return None
+                if os.path.isabs(raw_target):
+                    return None
+                # Ensure the symlink target stays strictly inside src_dir.
+                resolved_target = (cur / raw_target).resolve(strict=False)
+                if not _is_within_root(resolved_target, root):
+                    return None
+                target_bytes = os.fsencode(raw_target)
+                h = hashlib.sha1(b"blob " + str(len(target_bytes)).encode("ascii") + b"\0" + target_bytes)
+                entries.append((b"120000", name_bytes, h.digest()))
+            elif stat.S_ISDIR(fmode):
+                sub_sha = hash_dir(child_path)
+                if sub_sha is None:
+                    return None
+                entries.append((b"40000", name_bytes, sub_sha))
+            elif stat.S_ISREG(fmode):
+                h = hashlib.sha1(b"blob " + str(st.st_size).encode("ascii") + b"\0")
+                try:
+                    with child_path.open("rb") as f:
+                        for chunk in iter(lambda: f.read(1 << 20), b""):
+                            h.update(chunk)
+                except OSError:
+                    return None
+                git_mode = b"100755" if (fmode & stat.S_IXUSR) else b"100644"
+                entries.append((git_mode, name_bytes, h.digest()))
+            else:
+                return None
+
+        # Git trees do not store empty directories; ignore if a subdir is empty.
+        if not entries and cur != root:
+            return b""
+
+        entries.sort(key=_git_tree_sort_key)
+        payload = bytearray()
+        for mode, name_bytes, sha20 in entries:
+            if sha20 == b"":
+                continue
+            payload.extend(mode)
+            payload.extend(b" ")
+            payload.extend(name_bytes)
+            payload.extend(b"\0")
+            payload.extend(sha20)
+        return hashlib.sha1(b"tree " + str(len(payload)).encode("ascii") + b"\0" + payload).digest()
+
+    digest = hash_dir(root)
+    if not digest:
+        return None
+    return digest.hex()
+
+
 def ready_matches(ready_path: Path, expected: dict[str, Any], src_dir: Path) -> bool:
-    if not ready_path.is_file() or not (src_dir / "CMakeLists.txt").is_file():
+    if ready_path.is_symlink() or not ready_path.is_file():
+        return False
+    if src_dir.is_symlink() or not src_dir.is_dir():
+        return False
+    if (src_dir / "CMakeLists.txt").is_symlink() or not (src_dir / "CMakeLists.txt").is_file():
+        return False
+    if ready_path.resolve().parent != src_dir.resolve().parent:
         return False
     try:
         actual = json.loads(ready_path.read_text(encoding="utf-8"))
@@ -286,6 +387,9 @@ def ready_matches(ready_path: Path, expected: dict[str, Any], src_dir: Path) -> 
     for k, v in expected.items():
         if actual.get(k) != v:
             return False
+    actual_tree = compute_git_tree_id(src_dir)
+    if actual_tree != expected["source_tree"]:
+        return False
     return True
 
 
@@ -329,8 +433,17 @@ def prepare(args: argparse.Namespace) -> dict[str, Any]:
 
     if args.verify_export:
         export_dir = Path(args.verify_export).resolve()
-        if not ready_matches(export_dir / "READY", expected_ready, export_dir / "src"):
-            raise PrepareError(f"exported source tree at {export_dir} does not match lock {lock_path}")
+        sibling_lock = export_dir.parent / f".{export_dir.name}.lock"
+        if sibling_lock.is_file():
+            with sibling_lock.open("r") as lf:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_SH)
+                ok = ready_matches(export_dir / "READY", expected_ready, export_dir / "src")
+        else:
+            ok = ready_matches(export_dir / "READY", expected_ready, export_dir / "src")
+        if not ok:
+            raise PrepareError(
+                f"exported source tree at {export_dir} failed integrity/tree verification against lock {lock_path}"
+            )
         return {**expected_ready, "source_dir": str(export_dir / "src"), "cached": True}
 
     sd_path = Path(args.sd_dir) if args.sd_dir else (repo_root / SD_SUBMODULE_REL)
@@ -363,6 +476,9 @@ def prepare(args: argparse.Namespace) -> dict[str, Any]:
     out_root.mkdir(parents=True, exist_ok=True)
     lock_file = out_root / f".{source_key}.lock"
     with lock_file.open("a+") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_SH)
+        if ready_matches(target_ready, expected_ready, target_src):
+            return {**expected_ready, "source_dir": str(target_src), "cached": True}
         fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
         if ready_matches(target_ready, expected_ready, target_src):
             return {**expected_ready, "source_dir": str(target_src), "cached": True}
@@ -408,11 +524,23 @@ def prepare(args: argparse.Namespace) -> dict[str, Any]:
 
             tmp_src = tmp_dir / "src"
             tmp_src.mkdir()
-            archive = run_git(["archive", "--format=tar", actual_tree], cwd=assembly, env=idx_env, text=False)
+            archive = run_git(
+                ["-c", "core.autocrlf=false", "archive", "--worktree-attributes", "--format=tar", actual_tree],
+                cwd=assembly,
+                env=idx_env,
+                text=False,
+            )
             with tarfile.open(fileobj=io.BytesIO(archive.stdout), mode="r:") as tf:
                 tf.extractall(path=tmp_src)
 
             shutil.rmtree(assembly)
+
+            exported_tree = compute_git_tree_id(tmp_src)
+            if exported_tree != actual_tree:
+                raise PrepareError(
+                    f"exported source tree hash mismatch after archive extraction: "
+                    f"actual={exported_tree} expected={actual_tree}"
+                )
 
             sentinel = tmp_src / "ggml/src/ggml-hexagon/ggml-hexagon-image-skel.h"
             if not sentinel.is_file():

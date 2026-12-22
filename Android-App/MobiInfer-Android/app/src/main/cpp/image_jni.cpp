@@ -17,8 +17,10 @@
 #include <jni.h>
 #include <android/log.h>
 
+#include <cctype>
 #include <cstdarg>
 #include <ctime>
+#include <limits>
 #include <mutex>
 #include <cstdio>
 #include <cstring>
@@ -60,11 +62,6 @@ static void crit(const char *fmt, ...) {
 #define LOG_I(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
 #define LOG_E(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
 
-static imagegen_ctx * g_ctx = nullptr;
-static void * g_moe_session = nullptr;
-static void (*g_moe_destroy_fn)(void *) = nullptr;
-static uint64_t (*g_moe_reported_bytes_fn)(void *) = nullptr;
-
 using mobi_sd_moe_create_fn = int32_t (*)(
     const char * manifest_path,
     uint32_t backend_kind,
@@ -78,23 +75,114 @@ using mobi_sd_moe_get_provider_fn = const sd_moe_provider_v1 * (*)(void);
 using mobi_sd_moe_reported_bytes_fn = uint64_t (*)(void *);
 using mobi_sd_moe_destroy_fn = void (*)(void *);
 
-static void release_context_and_moe() {
+static imagegen_ctx * g_ctx = nullptr;
+
+// Serializes lazy libmobiinfer.so loading, session installation, destruction,
+// and reported-bytes queries so destroy cannot race a concurrent query or leak
+// dlopen references across re-inits.
+static std::mutex                   g_moe_mutex;
+static void *                       g_mobi_handle             = nullptr;
+static mobi_sd_moe_create_fn        g_cached_create_fn        = nullptr;
+static mobi_sd_moe_get_provider_fn  g_cached_get_provider_fn  = nullptr;
+static mobi_sd_moe_reported_bytes_fn g_cached_reported_bytes_fn = nullptr;
+static mobi_sd_moe_destroy_fn       g_cached_destroy_fn       = nullptr;
+static void *                       g_moe_session             = nullptr;
+static mobi_sd_moe_destroy_fn       g_moe_destroy_fn          = nullptr;
+static mobi_sd_moe_reported_bytes_fn g_moe_reported_bytes_fn  = nullptr;
+
+static bool ensure_mobi_moe_symbols_locked(std::string & err_out) {
+    if (g_mobi_handle != nullptr &&
+        g_cached_create_fn != nullptr &&
+        g_cached_get_provider_fn != nullptr &&
+        g_cached_reported_bytes_fn != nullptr &&
+        g_cached_destroy_fn != nullptr) {
+        return true;
+    }
+
+    dlerror(); // clear any stale error before dlopen
+    void * handle = dlopen("libmobiinfer.so", RTLD_NOLOAD | RTLD_LAZY);
+    if (!handle) {
+        handle = dlopen("libmobiinfer.so", RTLD_LAZY);
+    }
+    if (!handle) {
+        const char * dlerr = dlerror();
+        err_out = std::string("dlopen libmobiinfer.so failed: ") + (dlerr ? dlerr : "unknown");
+        return false;
+    }
+
+    auto create_fn = reinterpret_cast<mobi_sd_moe_create_fn>(
+        dlsym(handle, "mobi_sd_moe_create_session_v1"));
+    auto get_prov_fn = reinterpret_cast<mobi_sd_moe_get_provider_fn>(
+        dlsym(handle, "mobi_sd_moe_get_provider_v1"));
+    auto rep_bytes_fn = reinterpret_cast<mobi_sd_moe_reported_bytes_fn>(
+        dlsym(handle, "mobi_sd_moe_reported_bytes_v1"));
+    auto destroy_fn = reinterpret_cast<mobi_sd_moe_destroy_fn>(
+        dlsym(handle, "mobi_sd_moe_destroy_session_v1"));
+    if (!create_fn || !get_prov_fn || !rep_bytes_fn || !destroy_fn) {
+        dlclose(handle);
+        err_out = "libmobiinfer.so missing mobi_sd_moe_*_v1 exports";
+        return false;
+    }
+
+    g_mobi_handle              = handle;
+    g_cached_create_fn         = create_fn;
+    g_cached_get_provider_fn   = get_prov_fn;
+    g_cached_reported_bytes_fn = rep_bytes_fn;
+    g_cached_destroy_fn        = destroy_fn;
+    return true;
+}
+
+static bool release_context_and_moe() {
+    bool released = false;
+    // Destroy the SD context before tearing down the MoE session so any
+    // outstanding bindings drain against a live provider.
     if (g_ctx != nullptr) {
         imagegen_free(g_ctx);
         g_ctx = nullptr;
+        released = true;
     }
-    if (g_moe_session != nullptr && g_moe_destroy_fn != nullptr) {
-        g_moe_destroy_fn(g_moe_session);
+    std::lock_guard<std::mutex> lock(g_moe_mutex);
+    if (g_moe_session != nullptr) {
+        void * sess = g_moe_session;
+        mobi_sd_moe_destroy_fn destroy_fn = g_moe_destroy_fn;
+        g_moe_session = nullptr;
+        g_moe_destroy_fn = nullptr;
+        g_moe_reported_bytes_fn = nullptr;
+        released = true;
+        if (destroy_fn != nullptr) {
+            try {
+                destroy_fn(sess);
+            } catch (...) {
+                LOG_E("exception destroying MoE session");
+            }
+        }
+    } else {
+        g_moe_destroy_fn = nullptr;
+        g_moe_reported_bytes_fn = nullptr;
     }
-    g_moe_session = nullptr;
-    g_moe_destroy_fn = nullptr;
-    g_moe_reported_bytes_fn = nullptr;
+    return released;
 }
 
-static uint32_t parse_moe_backend_kind(const std::string & name) {
-    if (name == "htp" || name == "HTP" || name == "HTP0") return 2u;
-    if (name == "auto" || name == "AUTO") return 1u;
-    return 0u; // default CPU
+static bool parse_moe_backend_kind(const std::string & name, uint32_t & out_kind) {
+    std::string normalized;
+    normalized.reserve(name.size());
+    for (unsigned char ch : name) {
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') continue;
+        normalized.push_back(static_cast<char>(std::tolower(ch)));
+    }
+    if (normalized.empty() || normalized == "cpu") {
+        out_kind = 0u;
+        return true;
+    }
+    if (normalized == "auto") {
+        out_kind = 1u;
+        return true;
+    }
+    if (normalized == "htp" || normalized == "htp0") {
+        out_kind = 2u;
+        return true;
+    }
+    return false;
 }
 static std::string    g_last_error;
 
@@ -295,97 +383,145 @@ Java_com_mobiinfer_demo_ImageEngine_nativeInitEx(
         jstring tokenizerPath, jstring connectorsPath,
         jstring moeManifestPath, jint moeMode, jstring moeBackend, jlong moeBudgetMb,
         jint nThreads, jstring backend, jstring hexagonArch) {
-    const std::string conn = jstringToStdString(env, connectorsPath);
-    const std::string manifest = jstringToStdString(env, moeManifestPath);
-    const uint32_t mode = moeMode > 0 ? static_cast<uint32_t>(moeMode) : 0u;
-    if (conn.empty() && (mode == 0u || manifest.empty())) {
-        return Java_com_mobiinfer_demo_ImageEngine_nativeInit(
-                env, thiz, diffusionModelPath, llmPath, vaePath,
-                tokenizerPath, nThreads, backend, hexagonArch);
-    }
-    release_context_and_moe();
+    try {
+        const std::string conn     = jstringToStdString(env, connectorsPath);
+        const std::string manifest = jstringToStdString(env, moeManifestPath);
+        const std::string mbe      = jstringToStdString(env, moeBackend);
 
-    const std::string model = jstringToStdString(env, diffusionModelPath);
-    const std::string llm   = jstringToStdString(env, llmPath);
-    const std::string vae   = jstringToStdString(env, vaePath);
-    const std::string tok   = jstringToStdString(env, tokenizerPath);
-    const std::string mbe   = jstringToStdString(env, moeBackend);
-    const std::string be    = jstringToStdString(env, backend);
-    const std::string arch  = jstringToStdString(env, hexagonArch);
-    if (model.empty()) {
-        g_last_error = "diffusion model path is empty";
-        return JNI_FALSE;
-    }
-
-    imagegen_params params{};
-    params.diffusion_model_path    = model.c_str();
-    params.llm_path                = llm.empty() ? nullptr : llm.c_str();
-    params.vae_path                = vae.empty() ? nullptr : vae.c_str();
-    params.tokenizer               = tok.empty() ? nullptr : tok.c_str();
-    params.n_threads               = nThreads;
-    params.backend                 = be.empty() ? nullptr : be.c_str();
-    params.hexagon_arch            = arch.empty() ? nullptr : arch.c_str();
-    params.enable_mmap             = true;
-    params.release_te_after_encode = true;
-    params.on_load_step            = step_trampoline;
-    params.on_load_step_user_data  = nullptr;
-
-    imagegen_moe_params moe{};
-    moe.embeddings_connectors_path = conn.empty() ? nullptr : conn.c_str();
-    moe.moe_mode                   = 0u;
-
-    if (mode != 0u && !manifest.empty()) {
-        void * mobi_handle = dlopen("libmobiinfer.so", RTLD_NOLOAD | RTLD_LAZY);
-        if (!mobi_handle) {
-            mobi_handle = dlopen("libmobiinfer.so", RTLD_LAZY);
-        }
-        if (!mobi_handle) {
-            g_last_error = std::string("dlopen libmobiinfer.so failed: ") + (dlerror() ? dlerror() : "unknown");
+        if (moeMode < SD_MOE_MODE_OFF || moeMode > SD_MOE_MODE_REQUIRED) {
+            g_last_error = "invalid moeMode: " + std::to_string(moeMode) +
+                           " (expected 0=OFF, 1=AUTO, 2=REQUIRED)";
             LOG_E("%s", g_last_error.c_str());
             return JNI_FALSE;
         }
-        auto create_fn = reinterpret_cast<mobi_sd_moe_create_fn>(dlsym(mobi_handle, "mobi_sd_moe_create_session_v1"));
-        auto get_prov_fn = reinterpret_cast<mobi_sd_moe_get_provider_fn>(dlsym(mobi_handle, "mobi_sd_moe_get_provider_v1"));
-        auto rep_bytes_fn = reinterpret_cast<mobi_sd_moe_reported_bytes_fn>(dlsym(mobi_handle, "mobi_sd_moe_reported_bytes_v1"));
-        auto destroy_fn = reinterpret_cast<mobi_sd_moe_destroy_fn>(dlsym(mobi_handle, "mobi_sd_moe_destroy_session_v1"));
-        if (!create_fn || !get_prov_fn || !rep_bytes_fn || !destroy_fn) {
-            g_last_error = "libmobiinfer.so missing mobi_sd_moe_*_v1 exports";
+        const uint32_t mode = static_cast<uint32_t>(moeMode);
+
+        uint32_t backend_kind = 0u;
+        if (!parse_moe_backend_kind(mbe, backend_kind)) {
+            g_last_error = "invalid moeBackend: " + mbe +
+                           " (expected '', 'cpu', 'auto', or 'htp')";
             LOG_E("%s", g_last_error.c_str());
             return JNI_FALSE;
         }
-        char err_buf[256] = { 0 };
-        const uint64_t budget_bytes = moeBudgetMb > 0 ? static_cast<uint64_t>(moeBudgetMb) * 1024ull * 1024ull : 0ull;
-        const uint32_t backend_kind = parse_moe_backend_kind(mbe);
-        void * sess = nullptr;
-        const int32_t rc = create_fn(
-            manifest.c_str(), backend_kind, /*max_slots=*/16u,
-            budget_bytes, /*n_threads=*/1u, &sess, err_buf, sizeof(err_buf));
-        if (rc != SD_MOE_OK || !sess) {
-            g_last_error = err_buf[0] ? std::string(err_buf) : "mobi_sd_moe_create_session_v1 failed";
-            LOG_E("MoE session create failed (rc=%d): %s", rc, g_last_error.c_str());
+
+        if (mode == SD_MOE_MODE_REQUIRED && manifest.empty()) {
+            g_last_error = "MoE mode REQUIRED requires a non-empty manifest path";
+            LOG_E("%s", g_last_error.c_str());
             return JNI_FALSE;
         }
-        g_moe_session = sess;
-        g_moe_destroy_fn = destroy_fn;
-        g_moe_reported_bytes_fn = rep_bytes_fn;
-        moe.moe_mode     = mode;
-        moe.moe_provider = get_prov_fn();
-        moe.moe_session  = g_moe_session;
-    }
 
-    g_ctx = imagegen_init_with_moe(&params, &moe);
-    if (g_ctx == nullptr) {
+        if (moeBudgetMb < 0 ||
+            static_cast<uint64_t>(moeBudgetMb) >
+                (std::numeric_limits<uint64_t>::max() / (1024ull * 1024ull))) {
+            g_last_error = "invalid moeBudgetMb: " + std::to_string(moeBudgetMb);
+            LOG_E("%s", g_last_error.c_str());
+            return JNI_FALSE;
+        }
+
+        if (conn.empty() && (mode == SD_MOE_MODE_OFF || manifest.empty())) {
+            return Java_com_mobiinfer_demo_ImageEngine_nativeInit(
+                    env, thiz, diffusionModelPath, llmPath, vaePath,
+                    tokenizerPath, nThreads, backend, hexagonArch);
+        }
         release_context_and_moe();
-        g_last_error = "imagegen_init_with_moe failed";
+
+        const std::string model = jstringToStdString(env, diffusionModelPath);
+        const std::string llm   = jstringToStdString(env, llmPath);
+        const std::string vae   = jstringToStdString(env, vaePath);
+        const std::string tok   = jstringToStdString(env, tokenizerPath);
+        const std::string be    = jstringToStdString(env, backend);
+        const std::string arch  = jstringToStdString(env, hexagonArch);
+        if (model.empty()) {
+            g_last_error = "diffusion model path is empty";
+            return JNI_FALSE;
+        }
+
+        imagegen_params params{};
+        params.diffusion_model_path    = model.c_str();
+        params.llm_path                = llm.empty() ? nullptr : llm.c_str();
+        params.vae_path                = vae.empty() ? nullptr : vae.c_str();
+        params.tokenizer               = tok.empty() ? nullptr : tok.c_str();
+        params.n_threads               = nThreads;
+        params.backend                 = be.empty() ? nullptr : be.c_str();
+        params.hexagon_arch            = arch.empty() ? nullptr : arch.c_str();
+        params.enable_mmap             = true;
+        params.release_te_after_encode = true;
+        params.on_load_step            = step_trampoline;
+        params.on_load_step_user_data  = nullptr;
+
+        imagegen_moe_params moe{};
+        moe.embeddings_connectors_path = conn.empty() ? nullptr : conn.c_str();
+        moe.moe_mode                   = 0u;
+
+        if (mode != SD_MOE_MODE_OFF && !manifest.empty()) {
+            mobi_sd_moe_create_fn create_fn = nullptr;
+            mobi_sd_moe_get_provider_fn get_prov_fn = nullptr;
+            mobi_sd_moe_reported_bytes_fn rep_bytes_fn = nullptr;
+            mobi_sd_moe_destroy_fn destroy_fn = nullptr;
+            {
+                std::lock_guard<std::mutex> lock(g_moe_mutex);
+                std::string sym_err;
+                if (!ensure_mobi_moe_symbols_locked(sym_err)) {
+                    g_last_error = sym_err;
+                    LOG_E("%s", g_last_error.c_str());
+                    return JNI_FALSE;
+                }
+                create_fn    = g_cached_create_fn;
+                get_prov_fn  = g_cached_get_provider_fn;
+                rep_bytes_fn = g_cached_reported_bytes_fn;
+                destroy_fn   = g_cached_destroy_fn;
+            }
+            char err_buf[256] = { 0 };
+            const uint64_t budget_bytes = static_cast<uint64_t>(moeBudgetMb) * 1024ull * 1024ull;
+            void * sess = nullptr;
+            const int32_t rc = create_fn(
+                manifest.c_str(), backend_kind, /*max_slots=*/16u,
+                budget_bytes, /*n_threads=*/1u, &sess, err_buf, sizeof(err_buf));
+            if (rc != SD_MOE_OK || !sess) {
+                g_last_error = err_buf[0] ? std::string(err_buf) : "mobi_sd_moe_create_session_v1 failed";
+                LOG_E("MoE session create failed (rc=%d): %s", rc, g_last_error.c_str());
+                return JNI_FALSE;
+            }
+            {
+                std::lock_guard<std::mutex> lock(g_moe_mutex);
+                g_moe_session           = sess;
+                g_moe_destroy_fn        = destroy_fn;
+                g_moe_reported_bytes_fn = rep_bytes_fn;
+            }
+            moe.moe_mode     = mode;
+            moe.moe_provider = get_prov_fn();
+            moe.moe_session  = sess;
+        }
+
+        g_ctx = imagegen_init_with_moe(&params, &moe);
+        if (g_ctx == nullptr) {
+            release_context_and_moe();
+            g_last_error = "imagegen_init_with_moe failed";
+            return JNI_FALSE;
+        }
+        return JNI_TRUE;
+    } catch (const std::exception & e) {
+        release_context_and_moe();
+        g_last_error = e.what();
+        LOG_E("imagegen extended initialization failed: %s", g_last_error.c_str());
+        return JNI_FALSE;
+    } catch (...) {
+        release_context_and_moe();
+        g_last_error = "unknown imagegen extended initialization error";
+        LOG_E("%s", g_last_error.c_str());
         return JNI_FALSE;
     }
-    return JNI_TRUE;
 }
 
 JNIEXPORT jlong JNICALL
 Java_com_mobiinfer_demo_ImageEngine_nativeMoeReportedBytes(JNIEnv * /*env*/, jobject /*thiz*/) {
-    if (g_moe_session != nullptr && g_moe_reported_bytes_fn != nullptr) {
-        return static_cast<jlong>(g_moe_reported_bytes_fn(g_moe_session));
+    try {
+        std::lock_guard<std::mutex> lock(g_moe_mutex);
+        if (g_moe_session != nullptr && g_moe_reported_bytes_fn != nullptr) {
+            return static_cast<jlong>(g_moe_reported_bytes_fn(g_moe_session));
+        }
+    } catch (...) {
+        LOG_E("exception querying MoE reported bytes");
     }
     return 0L;
 }
@@ -499,8 +635,7 @@ Java_com_mobiinfer_demo_ImageEngine_nativeSetProgressListener(
 
 JNIEXPORT void JNICALL
 Java_com_mobiinfer_demo_ImageEngine_nativeFree(JNIEnv * /*env*/, jobject /*thiz*/) {
-    if (g_ctx != nullptr || g_moe_session != nullptr) {
-        release_context_and_moe();
+    if (release_context_and_moe()) {
         LOG_I("imagegen freed");
     }
 }
