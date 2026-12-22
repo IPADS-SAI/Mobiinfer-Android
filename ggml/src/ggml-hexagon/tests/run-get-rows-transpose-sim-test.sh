@@ -293,6 +293,8 @@ def audit_sym(obj, sym, max_spills, max_frame):
                 cur_qf32 += 1
             pkt = []
     sp = len(re.findall(r"vmem\(r29", dis))
+    af_count = len(re.findall(r"\ballocframe\b", dis))
+    df_count = len(re.findall(r"\bdeallocframe\b|\bdealloc_return\b", dis))
     af_hex = next((m.group(1) for m in [re.search(r"allocframe\(#(0x[0-9a-f]+)\)", dis)] if m), "0x0")
     af_val = int(af_hex, 16)
     print(f"  AUDIT [{arch}] {sym:40s}: pkts={pkts:3d} frame={af_hex:6s} sp={sp:2d} cur_qf32={cur_qf32} xqf={xqf}")
@@ -302,7 +304,10 @@ def audit_sym(obj, sym, max_spills, max_frame):
         raise SystemExit(f"ERROR [{arch}]: {sym} has HVX stack spill sp={sp} > {max_spills}")
     if af_val > max_frame:
         raise SystemExit(f"ERROR [{arch}]: {sym} allocframe {af_hex} > 0x{max_frame:x}")
+    if max_frame == 0 and (af_count != 0 or df_count != 0):
+        raise SystemExit(f"ERROR [{arch}]: {sym} must have 0 allocframe/deallocframe (got af={af_count}, df={df_count})")
 
+audit_sym(gr_obj,  "get_rows_read_index_vtcm",                 0, 0)
 audit_sym(gr_obj,  "hvx_dequantize_q4_0_4blk_f32_loop",        0, 0x200)
 audit_sym(gr_obj,  "hvx_dequantize_q8_0_4blk_f32_loop",        0, 0x200)
 audit_sym(gr_obj,  "hvx_dequantize_row_flat_f16_f32_aligned",  0, 0x200)

@@ -104,12 +104,16 @@ static __attribute__((noinline)) uint32_t get_rows_read_index_vtcm(
     uint32_t idx,
     int idx_type
 ) {
-    const uint32_t off = idx * ((idx_type == HTP_TYPE_I64) ? sizeof(int64_t) : sizeof(int32_t));
-    const HVX_Vector v = hvx_vmem((const uint8_t *) src1 + off); // off & ~127u in HW
-    // vextract is normally slow, but here it avoids an HVX->L2 store and L1D miss
-    const uint32_t lo = (uint32_t) Q6_R_vextract_VR(v, off);
+    const uint32_t off  = idx * ((idx_type == HTP_TYPE_I64) ? sizeof(int64_t) : sizeof(int32_t));
+    const uint32_t lane = off & (VLEN - 1u);
+    const HVX_Vector v  = hvx_vmem((const uint8_t *) src1 + (off & ~(VLEN - 1u)));
+    // Use Q6_V_vror_VR(v, 4) for the I64 high word so Hexagon Clang-21 does not trigger
+    // its multi-vextract stack-spill pass (which omits mod-128 masking on unmasked offsets
+    // and hoists deallocframe before the I64 hi-word stack load).
+    const uint32_t lo = (uint32_t) Q6_R_vextract_VR(v, lane);
     if (idx_type == HTP_TYPE_I64) {
-        const uint32_t hi = (uint32_t) Q6_R_vextract_VR(v, off + 4u);
+        const HVX_Vector v_hi = Q6_V_vror_VR(v, 4);
+        const uint32_t hi = (uint32_t) Q6_R_vextract_VR(v_hi, lane);
         return (hi == 0u) ? lo : UINT32_MAX;
     }
     return lo;

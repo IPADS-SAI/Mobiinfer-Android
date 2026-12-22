@@ -847,6 +847,171 @@ static int test_get_rows_tiled_grouped_and_fused_transpose(void) {
     }
 
     // -------------------------------------------------------------------------
+    // A4. VTCM src1 index read regression (get_rows_read_index_vtcm, off >= 128):
+    //     Reproduces Hexagon Clang-21 multi-vextract stack-spill OOB bug whenever
+    //     get_rows_read_index_vtcm is called with idx >= 32 (I32) or idx >= 16 (I64)
+    //     (e.g. QSA block_topk SAMETYPE GET_ROWS 4:1024 x 263168:1, or FLAT with
+    //     ddr_spad unavailable).
+    // -------------------------------------------------------------------------
+    {
+        // A4a: SAMETYPE I32 (ne00=16 skips bulk4 so get_rows_thread_sametype + VTCM src1 runs)
+        const uint32_t st_D = 16u, st_V = 1024u, st_tasks = 512u;
+        int32_t * st_src0 = (int32_t *) memalign(128, (size_t) st_V * st_D * sizeof(int32_t));
+        int32_t * st_idx32 = (int32_t *) memalign(128, (size_t) st_tasks * sizeof(int32_t));
+        int64_t * st_idx64 = (int64_t *) memalign(128, (size_t) st_tasks * sizeof(int64_t));
+        int32_t * st_dst  = (int32_t *) memalign(128, (size_t) st_tasks * st_D * sizeof(int32_t));
+
+        for (uint32_t r = 0; r < st_V; ++r) {
+            for (uint32_t c = 0; c < st_D; ++c) {
+                st_src0[(size_t) r * st_D + c] = (int32_t) (r * 31u + c + 7u);
+            }
+        }
+        for (uint32_t i = 0; i < st_tasks; ++i) {
+            const uint32_t row = (i * 17u + 13u) % st_V;
+            st_idx32[i] = (int32_t) row;
+            st_idx64[i] = (int64_t) row;
+        }
+
+        struct htp_tensor s0_t, s1_t, d_t;
+        init_tensor_2d(&s0_t, st_src0, HTP_TYPE_I32, st_D, st_V, 4u, st_D * 4u);
+        init_tensor_2d(&s1_t, st_idx32, HTP_TYPE_I32, st_tasks, 1u, 4u, st_tasks * 4u);
+        init_tensor_2d(&d_t,  st_dst,   HTP_TYPE_I32, st_D, st_tasks, 4u, st_D * 4u);
+
+        struct htp_ops_context octx_st;
+        memset(&octx_st, 0, sizeof(octx_st));
+        octx_st.ctx = &ctx; octx_st.op = HTP_OP_GET_ROWS;
+        octx_st.src[0] = &s0_t; octx_st.src[1] = &s1_t; octx_st.dst = &d_t;
+        struct htp_get_rows_kernel_params * kpst = (struct htp_get_rows_kernel_params *) octx_st.kernel_params;
+        kpst->kernel_type   = HTP_GET_ROWS_KERNEL_SAMETYPE;
+        kpst->n_hvx         = 4;
+        kpst->total_tasks   = st_tasks;
+        kpst->div_ne10      = init_fastdiv_values(st_tasks);
+        kpst->div_ne10_ne11 = init_fastdiv_values(st_tasks);
+        kpst->div_ne02      = init_fastdiv_values(1);
+        kpst->div_ne03      = init_fastdiv_values(1);
+
+        memset(st_dst, 0xA5, (size_t) st_tasks * st_D * sizeof(int32_t));
+        int st_rc = op_get_rows(&octx_st);
+        if (st_rc != HTP_STATUS_OK) {
+            fprintf(stderr, "FAIL [sametype_vtcm_i32_t512]: st=%d\n", st_rc);
+            errs++;
+        } else {
+            int bad = 0;
+            for (uint32_t i = 0; i < st_tasks && bad < 4; ++i) {
+                const uint32_t row = (uint32_t) st_idx32[i];
+                for (uint32_t c = 0; c < st_D; ++c) {
+                    const int32_t got = st_dst[(size_t) i * st_D + c];
+                    const int32_t exp = st_src0[(size_t) row * st_D + c];
+                    if (got != exp) {
+                        fprintf(stderr, "FAIL [sametype_vtcm_i32_t512] i=%u c=%u got=%d exp=%d\n",
+                                (unsigned) i, (unsigned) c, (int) got, (int) exp);
+                        bad++;
+                        break;
+                    }
+                }
+            }
+            if (bad > 0) {
+                errs++;
+            } else {
+                printf("  [v%d] %-36s   n=%6u bit-exact PASS\n", __HVX_ARCH__, "sametype_vtcm_i32_t512", (unsigned) (st_tasks * st_D));
+            }
+        }
+
+        // A4b: SAMETYPE I64 valid (off up to 4096 bytes) + OOB high-word at idx=67 (>32)
+        init_tensor_2d(&s1_t, st_idx64, HTP_TYPE_I64, st_tasks, 1u, 8u, st_tasks * 8u);
+        memset(st_dst, 0xA5, (size_t) st_tasks * st_D * sizeof(int32_t));
+        st_rc = op_get_rows(&octx_st);
+        if (st_rc != HTP_STATUS_OK) {
+            fprintf(stderr, "FAIL [sametype_vtcm_i64_t512]: st=%d\n", st_rc);
+            errs++;
+        } else {
+            int bad = 0;
+            for (uint32_t i = 0; i < st_tasks && bad < 4; ++i) {
+                const uint32_t row = (uint32_t) st_idx64[i];
+                for (uint32_t c = 0; c < st_D; ++c) {
+                    const int32_t got = st_dst[(size_t) i * st_D + c];
+                    const int32_t exp = st_src0[(size_t) row * st_D + c];
+                    if (got != exp) {
+                        fprintf(stderr, "FAIL [sametype_vtcm_i64_t512] i=%u c=%u got=%d exp=%d\n",
+                                (unsigned) i, (unsigned) c, (int) got, (int) exp);
+                        bad++;
+                        break;
+                    }
+                }
+            }
+            if (bad > 0) {
+                errs++;
+            } else {
+                printf("  [v%d] %-36s   n=%6u bit-exact PASS\n", __HVX_ARCH__, "sametype_vtcm_i64_t512", (unsigned) (st_tasks * st_D));
+            }
+        }
+
+        const int64_t saved_idx64_67 = st_idx64[67];
+        st_idx64[67] = ((int64_t) 1 << 32) | 3; // high word != 0 at idx=67 (off=536 >= 128)
+        st_rc = op_get_rows(&octx_st);
+        if (st_rc != HTP_STATUS_INVAL_PARAMS) {
+            fprintf(stderr, "FAIL [sametype_vtcm_i64_oob_hi]: expected INVAL_PARAMS got %d\n", st_rc);
+            errs++;
+        } else {
+            printf("  [v%d] %-36s   INVAL_PARAMS PASS\n", __HVX_ARCH__, "sametype_vtcm_i64_oob_hi");
+        }
+        st_idx64[67] = saved_idx64_67;
+
+        // Also verify last 64-bit lane of a 128B vector: idx=31 -> off=248, lane=120, hi at byte 124
+        st_idx64[31] = ((int64_t) 1 << 32) | 5;
+        st_rc = op_get_rows(&octx_st);
+        if (st_rc != HTP_STATUS_INVAL_PARAMS) {
+            fprintf(stderr, "FAIL [sametype_vtcm_i64_oob_hi_lane120]: expected INVAL_PARAMS got %d\n", st_rc);
+            errs++;
+        } else {
+            printf("  [v%d] %-36s   INVAL_PARAMS PASS\n", __HVX_ARCH__, "sametype_vtcm_i64_oob_hi_lane120");
+        }
+
+        // A4c: FLAT F16 -> F32 with ddr_spad disabled (forces get_rows_read_index_vtcm fallback)
+        void * saved_ddr_spad = ctx.ddr_spad_base;
+        ctx.ddr_spad_base = NULL;
+        {
+            const uint32_t fl_tasks = 256u;
+            int32_t * fl_idx = (int32_t *) memalign(128, (size_t) fl_tasks * sizeof(int32_t));
+            float   * fl_dst = (float *)   memalign(128, (size_t) fl_tasks * D * sizeof(float));
+            float   * fl_ref = (float *)   memalign(128, (size_t) fl_tasks * D * sizeof(float));
+            for (uint32_t i = 0; i < fl_tasks; ++i) {
+                const uint32_t row = (i * 13u + 5u) % V;
+                fl_idx[i] = (int32_t) row;
+                ref_dequant_f16_f32(&fl_ref[(size_t) i * D], &flat_f16[(size_t) row * D], D);
+            }
+            struct htp_tensor fs0, fs1, fd;
+            init_tensor_2d(&fs0, flat_f16, HTP_TYPE_F16, D, V, 2u, D * 2u);
+            init_tensor_2d(&fs1, fl_idx,   HTP_TYPE_I32, fl_tasks, 1u, 4u, fl_tasks * 4u);
+            init_tensor_2d(&fd,  fl_dst,   HTP_TYPE_F32, D, fl_tasks, 4u, D * 4u);
+            struct htp_ops_context octx_fl;
+            memset(&octx_fl, 0, sizeof(octx_fl));
+            octx_fl.ctx = &ctx; octx_fl.op = HTP_OP_GET_ROWS;
+            octx_fl.src[0] = &fs0; octx_fl.src[1] = &fs1; octx_fl.dst = &fd;
+            struct htp_get_rows_kernel_params * kpfl = (struct htp_get_rows_kernel_params *) octx_fl.kernel_params;
+            kpfl->kernel_type   = HTP_GET_ROWS_KERNEL_FLAT;
+            kpfl->n_hvx         = 4;
+            kpfl->total_tasks   = fl_tasks;
+            kpfl->div_ne10      = init_fastdiv_values(fl_tasks);
+            kpfl->div_ne10_ne11 = init_fastdiv_values(fl_tasks);
+            kpfl->div_ne02      = init_fastdiv_values(1);
+            kpfl->div_ne03      = init_fastdiv_values(1);
+            memset(fl_dst, 0, (size_t) fl_tasks * D * sizeof(float));
+            const int fl_rc = op_get_rows(&octx_fl);
+            if (fl_rc != HTP_STATUS_OK) {
+                fprintf(stderr, "FAIL [flat_f16_vtcm_idx_fallback]: st=%d\n", fl_rc);
+                errs++;
+            } else {
+                errs += check_f32_arrays("flat_f16_vtcm_idx_fallback", fl_dst, fl_ref, fl_tasks * D, 0.0f);
+            }
+            free(fl_idx); free(fl_dst); free(fl_ref);
+        }
+        ctx.ddr_spad_base = saved_ddr_spad;
+
+        free(st_src0); free(st_idx32); free(st_idx64); free(st_dst);
+    }
+
+    // -------------------------------------------------------------------------
     // B. Fused HTP_GET_ROWS_KERNEL_TRANSPOSE (flat Q4_0/Q8_0/F16/F32 + tiled Q4_0)
     // -------------------------------------------------------------------------
     struct {
