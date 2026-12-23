@@ -5316,6 +5316,8 @@ llm_graph_params llama_context::graph_params(
         /*.dspine_has_gdn_state    =*/ dspine_step_state.has_gdn_state,
         /*.dspine_gdn_from_snap    =*/ dspine_step_state.gdn_from_snap,
         /*.dspine_qsa_fa_mode      =*/ dspine_step_state.qsa_fa_mode,
+        /*.dspine_qsa_rot_k_n      =*/ dspine_step_state.qsa_rot_k_n,
+        /*.dspine_qsa_rot_v_n      =*/ dspine_step_state.qsa_rot_v_n,
         /*.dspine_has_core_cache   =*/ dspine_step_state.t_lm_core != nullptr && dspine_step_state.t_emb_core_t != nullptr,
         /*.dspine_has_tok_embd_dev =*/ dspine_step_state.t_tok_embd_dev != nullptr,
         /*.dspine_use_host_embd    =*/ dspine_step_state.use_host_embd,
