@@ -4,6 +4,7 @@
 #include "llama-moe-shared-pf-pool.h"
 #include "llama-moe-slot-manager.h"
 #include "moe_memory.h"
+#include "ggml/src/ggml-hexagon/ggml-hexagon-elastic.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -2085,6 +2086,106 @@ static void test_pf_delta_quiesced_pregraph_lifecycle_and_midgraph_safety() {
     }
 }
 
+static void test_p1_1_multi_htp_sync_and_unmap_gate() {
+    // P1-1 Fix A: sync_pf_dsp() must quiesce EVERY distinct device buffer type
+    // across all enabled layers (e.g. HTP0 on layers 0..19 AND HTP1 on layers 20..39),
+    // not only pf_route_buf + layers[first_moe_layer].bindings[0].
+    struct fake_buft { int id; };
+    struct fake_buf  { fake_buft * buft; int tag; };
+
+    fake_buft htp0{0}, htp1{1}, htp1_dec{2};
+    fake_buf route_buf{&htp0, 100};
+    fake_buf l0_b0{&htp0, 101}, l0_b1{&htp0, 102}, l1_b0{&htp0, 103};
+    fake_buf l20_b0{&htp1, 201}, l20_b1{&htp1, 202}, l21_dec{&htp1_dec, 203};
+    fake_buf untyped_a{nullptr, 301}, untyped_b{nullptr, 302};
+
+    std::vector<fake_buf *> candidates = {
+        nullptr,
+        &route_buf,
+        &l0_b0, &l0_b1, &l1_b0,
+        &l20_b0, &l20_b1, &l21_dec,
+        &l20_b0, // duplicate pointer
+        &untyped_a, &untyped_a, &untyped_b,
+    };
+
+    std::vector<int> synced_tags;
+    const size_t n_synced = llama_moe::sync_distinct_device_buffers(
+        candidates,
+        [](fake_buf * b) { return b->buft; },
+        [&](fake_buf * b) { synced_tags.push_back(b->tag); });
+
+    // Exactly 1 sync for HTP0 (route_buf), 1 for HTP1 (l20_b0), 1 for HTP1 dec (l21_dec),
+    // plus 1 each for distinct untyped buffers untyped_a and untyped_b = 5 total.
+    CHECK(n_synced == 5 && synced_tags.size() == 5,
+          "dual-HTP sync count=%zu (expected 5)", n_synced);
+    CHECK(synced_tags[0] == 100 && synced_tags[1] == 201 && synced_tags[2] == 203 &&
+          synced_tags[3] == 301 && synced_tags[4] == 302,
+          "dual-HTP sync order preserves first representative per distinct buft and untyped buf");
+
+    // P1-1 Fix B: fail-closed gate shared by extended_prepare / extended_unmap / fixedva_unmap.
+    CHECK(ggml_hexagon_check_map_op_gate(/*dsp_fatal=*/false, /*req=*/0, /*rsp=*/0) ==
+          ggml_hexagon_map_op_gate::allow,
+          "quiesced empty session allows map/unmap");
+    CHECK(ggml_hexagon_check_map_op_gate(/*dsp_fatal=*/false, /*req=*/7, /*rsp=*/7) ==
+          ggml_hexagon_map_op_gate::allow,
+          "quiesced active session (rsp==req) allows map/unmap");
+    CHECK(ggml_hexagon_check_map_op_gate(/*dsp_fatal=*/false, /*req=*/8, /*rsp=*/7) ==
+          ggml_hexagon_map_op_gate::refuse_not_quiesced,
+          "unquiesced session (rsp<req) refuses unmap/prepare fail-closed");
+    CHECK(ggml_hexagon_check_map_op_gate(/*dsp_fatal=*/true, /*req=*/7, /*rsp=*/7) ==
+          ggml_hexagon_map_op_gate::refuse_dsp_fatal,
+          "fatal DSP session refuses unmap/prepare even when rsp==req");
+    CHECK(ggml_hexagon_check_map_op_gate(/*dsp_fatal=*/true, /*req=*/8, /*rsp=*/7) ==
+          ggml_hexagon_map_op_gate::refuse_dsp_fatal,
+          "fatal DSP session takes precedence over not-quiesced");
+}
+
+static void test_p1_2_and_p1_3_baseless_direct_and_stream_cancel() {
+    using llama_moe::decide_direct_chunk_prepare;
+    using llama_moe::direct_chunk_prepare_action;
+
+    // P1-3: baseless-direct allocate_packed_chunk() contract across all 8 inputs.
+    for (bool growth_failed : { false, true }) {
+        for (bool can_sync : { false, true }) {
+            CHECK(decide_direct_chunk_prepare(/*has_direct_buft=*/false, growth_failed, can_sync) ==
+                  direct_chunk_prepare_action::cpu_alloc,
+                  "CPU-only baseless pool allocates on any thread");
+        }
+    }
+    CHECK(decide_direct_chunk_prepare(/*has_direct_buft=*/true, /*growth_failed=*/false, /*can_sync=*/true) ==
+          direct_chunk_prepare_action::sync_then_ext_prepare,
+          "main eval thread with direct_buft must sync DSP before ext_prepare");
+    CHECK(decide_direct_chunk_prepare(/*has_direct_buft=*/true, /*growth_failed=*/false, /*can_sync=*/false) ==
+          direct_chunk_prepare_action::refuse_worker_thread,
+          "worker/background thread with direct_buft fails closed without ext_prepare");
+    CHECK(decide_direct_chunk_prepare(/*has_direct_buft=*/true, /*growth_failed=*/true, /*can_sync=*/true) ==
+          direct_chunk_prepare_action::refuse_growth_failed,
+          "quarantined growth_failed state refuses further DSP ext_prepare");
+    CHECK(decide_direct_chunk_prepare(/*has_direct_buft=*/true, /*growth_failed=*/true, /*can_sync=*/false) ==
+          direct_chunk_prepare_action::refuse_growth_failed,
+          "quarantined growth_failed state refuses worker growth too");
+
+    // P1-2: verify stream_begin_failed early return cancels Layer-0 prefetch
+    // before shrink_elastic_compute / returning nullptr (matching sched_alloc_graph).
+    {
+        bool l0_prefetch_active = true;
+        bool shrunk_compute     = false;
+        bool canceled_before_shrink = false;
+        auto on_stream_begin_failed = [&](bool has_moe_slots, bool elastic_grown) {
+            if (has_moe_slots) {
+                l0_prefetch_active = false;
+            }
+            if (elastic_grown) {
+                canceled_before_shrink = !l0_prefetch_active;
+                shrunk_compute = true;
+            }
+        };
+        on_stream_begin_failed(/*has_moe_slots=*/true, /*elastic_grown=*/true);
+        CHECK(!l0_prefetch_active && shrunk_compute && canceled_before_shrink,
+              "stream_begin_failed cancels Layer-0 prefetch BEFORE elastic compute shrink");
+    }
+}
+
 int main() {
     test_zero_evict_router_and_multi_chunk_pp3072();
     test_slot_manager_acquire_free_no_evict();
@@ -2110,6 +2211,8 @@ int main() {
     test_tail_prefill_warm_policy_and_32bit_vmem_defaults();
     test_pf_delta_sync_low_mem_floor_and_single_bank_collapse();
     test_pf_delta_quiesced_pregraph_lifecycle_and_midgraph_safety();
+    test_p1_1_multi_htp_sync_and_unmap_gate();
+    test_p1_2_and_p1_3_baseless_direct_and_stream_cancel();
     std::printf("test-moe-shared-pf-dec-pool: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

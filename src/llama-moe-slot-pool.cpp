@@ -3275,22 +3275,28 @@ int64_t llama_moe_slot_runtime::impl::progressive_boot_step(int32_t max_chunks, 
 
 void llama_moe_slot_runtime::impl::sync_pf_dsp() {
     if (!pf_buffer_sync) return;
-    std::vector<ggml_backend_buffer_t> synced;
-    auto do_sync = [&](ggml_backend_buffer_t buf) {
-        if (!buf) return;
-        if (std::find(synced.begin(), synced.end(), buf) != synced.end()) return;
-        pf_buffer_sync(buf);
-        synced.push_back(buf);
-    };
+    std::vector<ggml_backend_buffer_t> candidates;
+    candidates.reserve(1 + layers.size() * 4);
     if (pf_route_buf) {
-        do_sync(pf_route_buf.get());
+        candidates.push_back(pf_route_buf.get());
     }
-    if (first_moe_layer >= 0 && (size_t) first_moe_layer < layers.size()) {
-        const auto & st = layers[(size_t) first_moe_layer];
-        if (!st.bindings.empty() && st.bindings.front().tensor) {
-            do_sync(st.bindings.front().tensor->buffer);
+    for (const auto & st : layers) {
+        if (!st.enabled) continue;
+        for (const auto & b : st.bindings) {
+            if (b.tensor && b.tensor->buffer) {
+                candidates.push_back(b.tensor->buffer);
+            }
+        }
+        for (const auto & b : st.dec_bindings) {
+            if (b.tensor && b.tensor->buffer) {
+                candidates.push_back(b.tensor->buffer);
+            }
         }
     }
+    llama_moe::sync_distinct_device_buffers(
+        candidates,
+        [](ggml_backend_buffer_t buf) { return ggml_backend_buffer_get_type(buf); },
+        [&](ggml_backend_buffer_t buf) { pf_buffer_sync(buf); });
 }
 
 

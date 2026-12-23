@@ -2942,6 +2942,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             if (stream_kv->stream_has_io_error()) {
                 stream_kv->stream_end_ubatch();
                 LLAMA_LOG_ERROR("%s: failed to initialize Flash KV stream for ubatch\n", __func__);
+                if (moe_slots) {
+                    moe_slots->cancel_first_layer_prefetch();
+                }
                 if (elastic_compute_grown) {
                     shrink_elastic_compute("stream_begin_failed", /*restore_chunks=*/true);
                 }
