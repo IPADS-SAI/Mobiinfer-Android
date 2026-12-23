@@ -1288,6 +1288,123 @@ static __device__ __forceinline__ float vec_dot_iq4_nl_q8_1(
     return d * sumi;
 }
 
+#define VDR_IQ2_NL_Q8_1_MMVQ     1
+#define VDR_IQ3_NL_Q8_1_MMVQ     1
+#define VDR_IQ2_NL_G16_Q8_1_MMVQ 1
+#define VDR_IQ3_NL_G16_Q8_1_MMVQ 1
+#define VDR_IQ5_NL_G16_Q8_1_MMVQ 1
+
+static __device__ __forceinline__ float vec_dot_iq2_nl_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    GGML_UNUSED(iqs);
+    const block_iq2_nl * b = (const block_iq2_nl *) vbq + kbx;
+    const int * q8 = (const int *) bq8_1->qs;
+
+    int sumi = 0;
+#pragma unroll
+    for (int g = 0; g < 8; ++g) {
+        const uint8_t qs_b = b->qs[g];
+        const int8_t w0 = kvalues_iq2nl[(qs_b >> 0) & 3u];
+        const int8_t w1 = kvalues_iq2nl[(qs_b >> 2) & 3u];
+        const int8_t w2 = kvalues_iq2nl[(qs_b >> 4) & 3u];
+        const int8_t w3 = kvalues_iq2nl[(qs_b >> 6) & 3u];
+        const int w4 = ((int)(uint8_t)w0) | (((int)(uint8_t)w1) << 8) | (((int)(uint8_t)w2) << 16) | (((int)(uint8_t)w3) << 24);
+        sumi = ggml_cuda_dp4a(w4, q8[g], sumi);
+    }
+
+    const float d = __half2float(b->d) * __low2float(bq8_1->ds);
+    return d * sumi;
+}
+
+static __device__ __forceinline__ float vec_dot_iq3_nl_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    GGML_UNUSED(iqs);
+    const block_iq3_nl * b = (const block_iq3_nl *) vbq + kbx;
+    const int * q8 = (const int *) bq8_1->qs;
+
+    int sumi = 0;
+#pragma unroll
+    for (int g = 0; g < 8; ++g) {
+        const uint8_t qs_b = b->qs[g];
+        const uint8_t qh_4 = (b->qh[g >> 1] >> (4 * (g & 1))) & 0x0Fu;
+        const int8_t w0 = kvalues_iq3nl[((qs_b >> 0) & 3u) | (((qh_4 >> 0) & 1u) << 2)];
+        const int8_t w1 = kvalues_iq3nl[((qs_b >> 2) & 3u) | (((qh_4 >> 1) & 1u) << 2)];
+        const int8_t w2 = kvalues_iq3nl[((qs_b >> 4) & 3u) | (((qh_4 >> 2) & 1u) << 2)];
+        const int8_t w3 = kvalues_iq3nl[((qs_b >> 6) & 3u) | (((qh_4 >> 3) & 1u) << 2)];
+        const int w4 = ((int)(uint8_t)w0) | (((int)(uint8_t)w1) << 8) | (((int)(uint8_t)w2) << 16) | (((int)(uint8_t)w3) << 24);
+        sumi = ggml_cuda_dp4a(w4, q8[g], sumi);
+    }
+
+    const float d = __half2float(b->d) * __low2float(bq8_1->ds);
+    return d * sumi;
+}
+
+static __device__ __forceinline__ float vec_dot_iq2_nl_g16_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const block_iq2_nl_g16 * b = (const block_iq2_nl_g16 *) vbq + kbx;
+    const int * q8 = (const int *) bq8_1->qs + 4 * iqs;
+
+    int sumi = 0;
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const uint8_t qs_b = b->qs[g];
+        const int8_t w0 = kvalues_iq2nl[(qs_b >> 0) & 3u];
+        const int8_t w1 = kvalues_iq2nl[(qs_b >> 2) & 3u];
+        const int8_t w2 = kvalues_iq2nl[(qs_b >> 4) & 3u];
+        const int8_t w3 = kvalues_iq2nl[(qs_b >> 6) & 3u];
+        const int w4 = ((int)(uint8_t)w0) | (((int)(uint8_t)w1) << 8) | (((int)(uint8_t)w2) << 16) | (((int)(uint8_t)w3) << 24);
+        sumi = ggml_cuda_dp4a(w4, q8[g], sumi);
+    }
+
+    const float d = ggml_cuda_ue5m3_to_fp32(b->d) * __low2float(bq8_1->ds);
+    return d * sumi;
+}
+
+static __device__ __forceinline__ float vec_dot_iq3_nl_g16_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const block_iq3_nl_g16 * b = (const block_iq3_nl_g16 *) vbq + kbx;
+    const int * q8 = (const int *) bq8_1->qs + 4 * iqs;
+
+    int sumi = 0;
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const uint8_t qs_b = b->qs[g];
+        const uint8_t qh_4 = (b->qs[4 + (g >> 1)] >> (4 * (g & 1))) & 0x0Fu;
+        const int8_t w0 = kvalues_iq3nl[((qs_b >> 0) & 3u) | (((qh_4 >> 0) & 1u) << 2)];
+        const int8_t w1 = kvalues_iq3nl[((qs_b >> 2) & 3u) | (((qh_4 >> 1) & 1u) << 2)];
+        const int8_t w2 = kvalues_iq3nl[((qs_b >> 4) & 3u) | (((qh_4 >> 2) & 1u) << 2)];
+        const int8_t w3 = kvalues_iq3nl[((qs_b >> 6) & 3u) | (((qh_4 >> 3) & 1u) << 2)];
+        const int w4 = ((int)(uint8_t)w0) | (((int)(uint8_t)w1) << 8) | (((int)(uint8_t)w2) << 16) | (((int)(uint8_t)w3) << 24);
+        sumi = ggml_cuda_dp4a(w4, q8[g], sumi);
+    }
+
+    const float d = ggml_cuda_ue5m3_to_fp32(b->d) * __low2float(bq8_1->ds);
+    return d * sumi;
+}
+
+static __device__ __forceinline__ float vec_dot_iq5_nl_g16_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const block_iq5_nl_g16 * b = (const block_iq5_nl_g16 *) vbq + kbx;
+    const int * q8 = (const int *) bq8_1->qs + 4 * iqs;
+
+    int sumi = 0;
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const uint8_t ql0 = b->ql[2 * g + 0];
+        const uint8_t ql1 = b->ql[2 * g + 1];
+        const uint8_t qh4 = (b->qh[g >> 1] >> (4 * (g & 1))) & 0x0Fu;
+        const int8_t w0 = kvalues_iq5nl[(ql0 & 0x0Fu) | (((qh4 >> 0) & 1u) << 4)];
+        const int8_t w1 = kvalues_iq5nl[(ql0 >> 4)    | (((qh4 >> 1) & 1u) << 4)];
+        const int8_t w2 = kvalues_iq5nl[(ql1 & 0x0Fu) | (((qh4 >> 2) & 1u) << 4)];
+        const int8_t w3 = kvalues_iq5nl[(ql1 >> 4)    | (((qh4 >> 3) & 1u) << 4)];
+        const int w4 = ((int)(uint8_t)w0) | (((int)(uint8_t)w1) << 8) | (((int)(uint8_t)w2) << 16) | (((int)(uint8_t)w3) << 24);
+        sumi = ggml_cuda_dp4a(w4, q8[g], sumi);
+    }
+
+    const float d = ggml_cuda_ue5m3_to_fp32(b->d) * __low2float(bq8_1->ds);
+    return d * sumi;
+}
+
 #define VDR_IQ4_XS_Q8_1_MMVQ 4
 #define VDR_IQ4_XS_Q8_1_MMQ  4
 
