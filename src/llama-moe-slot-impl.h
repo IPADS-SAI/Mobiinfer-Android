@@ -1185,6 +1185,10 @@ struct llama_moe_slot_runtime::impl {
         bool                  quarantined = false;
     };
     std::mutex pf_delta_alloc_mtx;
+    // Guarded by pf_delta_alloc_mtx. True once begin_graph_step() closes the
+    // quiesced-DSP window before graph_compute(); cleared only after
+    // sync_pf_dsp() confirms HTP is quiesced at a graph boundary.
+    bool pf_delta_graph_in_flight = false;
     std::mutex pf_delta_mutex;
     std::mutex pf_delta_prealloc_mtx;
     std::thread pf_delta_prealloc_thread;
@@ -1972,11 +1976,17 @@ struct llama_moe_slot_runtime::impl {
     void release_pf_delta_pool();
     void teardown_shared_pf_routes();
     bool publish_pf_route_to_decode(layer_state & st, size_t il, int32_t logical_slot, int32_t dec_slot);
+    std::vector<int32_t> compute_pf_delta_target_chunks() const;
+    void prepare_pf_delta_for_graph(bool is_prefill);
     bool ensure_pf_delta_one_chunk(int32_t dgid, int bank_id, int32_t target_chunks,
                                    int64_t safety_floor_kb, bool allow_borrow,
                                    const std::atomic<bool> * cancel_flag = nullptr,
-                                   bool * allocated_new = nullptr, bool * mem_stopped = nullptr);
-    bool ensure_pf_delta_chunks(int32_t dgid, int bank_id, int32_t need_slots);
+                                   bool * allocated_new = nullptr, bool * mem_stopped = nullptr,
+                                   bool caller_may_sync_dsp = false,
+                                   bool * refused_in_flight = nullptr);
+    bool ensure_pf_delta_chunks(int32_t dgid, int bank_id, int32_t need_slots,
+                                bool allow_dsp_sync = false,
+                                bool * refused_in_flight = nullptr);
     int  effective_pf_delta_bank(size_t il) const;
     void maybe_activate_pf_delta_single_bank();
     void record_step_error(int layer, const std::string & msg);
@@ -2168,6 +2178,7 @@ struct llama_moe_slot_runtime::impl {
         int layer = -1;
         bool complete = false;
         bool failed = false;
+        bool needs_main_sync = false;
         std::string error_msg;
         std::array<std::atomic<uint8_t>, 512> ready{};
         std::atomic<int> ready_cnt{0};
@@ -2179,6 +2190,7 @@ struct llama_moe_slot_runtime::impl {
             layer = l;
             complete = false;
             failed = false;
+            needs_main_sync = false;
             error_msg.clear();
             ready_cnt.store(0, std::memory_order_relaxed);
             demand_known.store(false, std::memory_order_relaxed);
@@ -2248,10 +2260,12 @@ struct llama_moe_slot_runtime::impl {
     install_timing install_pending_shared_pf(
             layer_state & state, const std::vector<pending_install> & pending,
             bank_pf_state * pf_ready_dst,
-            const std::vector<uint32_t> * expert_priority = nullptr);
+            const std::vector<uint32_t> * expert_priority = nullptr,
+            bool allow_dsp_sync = true);
     install_timing install_pending(layer_state & state, const std::vector<pending_install> & pending,
                                    bool window_mode, bank_pf_state * pf_ready_dst = nullptr,
-                                   const std::vector<uint32_t> * expert_priority = nullptr);
+                                   const std::vector<uint32_t> * expert_priority = nullptr,
+                                   bool allow_dsp_sync = true);
     install_timing install_packed_wave(layer_state & state, std::vector<pending_install> & pending,
                                        bool window_mode, bank_pf_state * pf_ready_dst = nullptr);
     llama_moe::slot_manager::ticket wait_managed(layer_state & st, llama_moe::slot_manager::ticket request,
