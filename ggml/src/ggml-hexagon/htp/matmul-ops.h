@@ -48,9 +48,18 @@ extern "C" {
 #define HTP_MM_WEIGHT_TILE_K_IQ2_NL           64
 #define HTP_MM_WEIGHT_TILE_SIZE_IQ2_NL        HTP_TENSOR_TILE_SIZE_IQ2_NL
 #define HTP_MM_WEIGHT_ALIGNED_TILE_SIZE_IQ2_NL 640
-#define HTP_MM_WEIGHT_TILE_K_IQ3_NL           64
-#define HTP_MM_WEIGHT_TILE_SIZE_IQ3_NL        HTP_TENSOR_TILE_SIZE_IQ3_NL
-#define HTP_MM_WEIGHT_ALIGNED_TILE_SIZE_IQ3_NL 896
+#define HTP_MM_WEIGHT_TILE_K_IQ3_NL               64
+#define HTP_MM_WEIGHT_TILE_SIZE_IQ3_NL            HTP_TENSOR_TILE_SIZE_IQ3_NL
+#define HTP_MM_WEIGHT_ALIGNED_TILE_SIZE_IQ3_NL    896
+#define HTP_MM_WEIGHT_TILE_K_IQ2_NL_G16           64
+#define HTP_MM_WEIGHT_TILE_SIZE_IQ2_NL_G16        HTP_TENSOR_TILE_SIZE_IQ2_NL_G16
+#define HTP_MM_WEIGHT_ALIGNED_TILE_SIZE_IQ2_NL_G16 640
+#define HTP_MM_WEIGHT_TILE_K_IQ3_NL_G16           64
+#define HTP_MM_WEIGHT_TILE_SIZE_IQ3_NL_G16        HTP_TENSOR_TILE_SIZE_IQ3_NL_G16
+#define HTP_MM_WEIGHT_ALIGNED_TILE_SIZE_IQ3_NL_G16 896
+#define HTP_MM_WEIGHT_TILE_K_IQ5_NL_G16           64
+#define HTP_MM_WEIGHT_TILE_SIZE_IQ5_NL_G16        HTP_TENSOR_TILE_SIZE_IQ5_NL_G16
+#define HTP_MM_WEIGHT_ALIGNED_TILE_SIZE_IQ5_NL_G16 1408
 
 // --- Activation Tiled Block Sizes (including padding) ---
 #define HTP_MM_ACT_BLOCK_K               128
@@ -328,6 +337,8 @@ static inline size_t htp_mm_q8_1_tiled_row_size(uint32_t ne) {
 static inline bool htp_mm_weight_uses_compact_q8(int weight_type) {
     return weight_type == HTP_TYPE_Q3_K || weight_type == HTP_TYPE_Q4_0 ||
            weight_type == HTP_TYPE_IQ2_NL || weight_type == HTP_TYPE_IQ3_NL ||
+           weight_type == HTP_TYPE_IQ2_NL_G16 || weight_type == HTP_TYPE_IQ3_NL_G16 ||
+           weight_type == HTP_TYPE_IQ5_NL_G16 ||
            weight_type == HTP_TYPE_IQ4_NL ||
            weight_type == HTP_TYPE_Q4_1 || weight_type == HTP_TYPE_Q4_K ||
            weight_type == HTP_TYPE_Q5_K || weight_type == HTP_TYPE_Q6_K ||

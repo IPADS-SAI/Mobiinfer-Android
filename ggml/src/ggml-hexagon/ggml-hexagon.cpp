@@ -6148,7 +6148,9 @@ static ggml_backend_buffer_type_t ggml_backend_hexagon_buffer_type_alloc_only(si
 static size_t ggml_backend_hexagon_pack_moe_expert(void * dst, const void * src, int type, int64_t ne0, int64_t ne1) {
     if (ne0 <= 0 || ne1 <= 0 || !htp_is_tiled_weight_type((ggml_type) type) ||
             ne0 % ggml_blck_size((ggml_type) type) != 0) return 0;
-    const int64_t ne0_pad = hex_round_up(ne0, 32);
+    const int64_t tile_k = ggml_is_quantized((ggml_type) type) ? (int64_t) htp_tensor_get_tile_k(type) : 32;
+    if (ggml_is_quantized((ggml_type) type) && (ne0 % tile_k != 0)) return 0;
+    const int64_t ne0_pad = hex_round_up(ne0, tile_k);
     const int64_t ne1_pad = hex_round_up(ne1, 32);
     const size_t bytes = htp_tiled_row_size((ggml_type) type, ne0_pad) * ne1_pad;
     if (dst && src) {
@@ -7421,6 +7423,12 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     static_assert((unsigned int) HTP_TYPE_IQ2_NL == (unsigned int) GGML_TYPE_IQ2_NL,
                   "please update hexagon_type to match ggml_type");
     static_assert((unsigned int) HTP_TYPE_IQ3_NL == (unsigned int) GGML_TYPE_IQ3_NL,
+                  "please update hexagon_type to match ggml_type");
+    static_assert((unsigned int) HTP_TYPE_IQ2_NL_G16 == (unsigned int) GGML_TYPE_IQ2_NL_G16,
+                  "please update hexagon_type to match ggml_type");
+    static_assert((unsigned int) HTP_TYPE_IQ3_NL_G16 == (unsigned int) GGML_TYPE_IQ3_NL_G16,
+                  "please update hexagon_type to match ggml_type");
+    static_assert((unsigned int) HTP_TYPE_IQ5_NL_G16 == (unsigned int) GGML_TYPE_IQ5_NL_G16,
                   "please update hexagon_type to match ggml_type");
     static_assert((unsigned int) HTP_TYPE_BF16 == (unsigned int) GGML_TYPE_BF16,
                   "please update hexagon_type to match ggml_type");

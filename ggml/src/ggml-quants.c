@@ -273,6 +273,514 @@ void quantize_row_iq3_nl_ref(const float * GGML_RESTRICT x, block_iq3_nl * GGML_
     quantize_row_iq3_nl_impl(x, y, k, NULL);
 }
 
+static inline float ggml_ue5m3_to_fp32(uint8_t d) {
+    return GGML_FP16_TO_FP32((ggml_half) ((uint16_t) d << 7));
+}
+
+static inline uint8_t ggml_fp32_to_ue5m3(float d) {
+    if (!(d > 0.0f)) {
+        return 0;
+    }
+    if (d >= GGML_UE5M3_MAX_VAL) {
+        return (uint8_t) GGML_UE5M3_MAX_CODE;
+    }
+    const uint16_t h = (uint16_t) GGML_FP32_TO_FP16(d);
+    if (h >= 0x7B80u) {
+        return (uint8_t) GGML_UE5M3_MAX_CODE;
+    }
+    uint32_t q = ((uint32_t) h + 0x3Fu + (((uint32_t) h >> 7) & 1u)) >> 7;
+    if (q > GGML_UE5M3_MAX_CODE) {
+        q = GGML_UE5M3_MAX_CODE;
+    }
+    return (uint8_t) q;
+}
+
+static void quantize_block_iq2_nl_g16_f32(
+        const float * GGML_RESTRICT x,
+        const float * GGML_RESTRICT qw,
+        uint8_t * GGML_RESTRICT out_idx,
+        uint8_t * GGML_RESTRICT out_d) {
+    float lv[4];
+    float mids[3];
+    float max_abs_lv = 0.0f;
+    for (int l = 0; l < 4; ++l) {
+        lv[l] = (float) kvalues_iq2nl[l];
+        const float a = fabsf(lv[l]);
+        if (a > max_abs_lv) max_abs_lv = a;
+    }
+    for (int l = 0; l < 3; ++l) {
+        mids[l] = 0.5f * (lv[l] + lv[l + 1]);
+    }
+
+    float amax = 0.0f;
+    float sum_sq = 0.0f;
+    for (int j = 0; j < 16; ++j) {
+        const float v = x[j];
+        const float a = fabsf(v);
+        if (a > amax) amax = a;
+        sum_sq += v * v;
+    }
+    if (amax <= 1e-15f) {
+        *out_d = 0;
+        for (int j = 0; j < 16; ++j) out_idx[j] = 0;
+        return;
+    }
+
+    const float rms = sqrtf(sum_sq * (1.0f / 16.0f));
+    const float seeds[3] = {
+        rms / 61.7f,
+        rms / (61.7f * 0.80f),
+        amax / max_abs_lv,
+    };
+
+    float best_d = 0.0f;
+    float best_err = INFINITY;
+    uint8_t tmp_idx[16];
+
+    for (int s = 0; s < 3; ++s) {
+        const float d_init = seeds[s];
+        const float inv_d = (fabsf(d_init) > 1e-15f) ? (1.0f / d_init) : 1.0f;
+        float num = 0.0f;
+        float den = 0.0f;
+        for (int j = 0; j < 16; ++j) {
+            const uint8_t idx = nl_bucketize_f32(x[j] * inv_d, mids, 3);
+            tmp_idx[j] = idx;
+            const float w = qw ? qw[j] : 1.0f;
+            const float c = lv[idx];
+            num += w * x[j] * c;
+            den += w * c * c;
+        }
+        float d_new = (den > 1e-15f) ? (num / den) : 0.0f;
+        if (d_new < 0.0f) d_new = 0.0f;
+
+        float err = 0.0f;
+        for (int j = 0; j < 16; ++j) {
+            const float w = qw ? qw[j] : 1.0f;
+            const float diff = x[j] - d_new * lv[tmp_idx[j]];
+            err += w * diff * diff;
+        }
+        if (err < best_err) {
+            best_err = err;
+            best_d = d_new;
+        }
+    }
+
+    float d = best_d;
+    for (int it = 0; it < 2; ++it) {
+        if (fabsf(d) <= 1e-15f) break;
+        const float inv_d = 1.0f / d;
+        float num = 0.0f;
+        float den = 0.0f;
+        for (int j = 0; j < 16; ++j) {
+            const uint8_t idx = nl_bucketize_f32(x[j] * inv_d, mids, 3);
+            const float w = qw ? qw[j] : 1.0f;
+            const float c = lv[idx];
+            num += w * x[j] * c;
+            den += w * c * c;
+        }
+        d = (den > 1e-15f) ? (num / den) : 0.0f;
+        if (d < 0.0f) d = 0.0f;
+    }
+
+    // Refine over discrete UE5M3 neighbors {q-2..q+2} with exact re-bucketization
+    const int q_center = (int) ggml_fp32_to_ue5m3(d);
+    uint8_t best_q = 0;
+    float best_q_err = 0.0f;
+    for (int j = 0; j < 16; ++j) {
+        const float w = qw ? qw[j] : 1.0f;
+        best_q_err += w * x[j] * x[j];
+    }
+
+    const int q_lo = (q_center > 2) ? (q_center - 2) : 1;
+    const int q_hi = (q_center < (int) GGML_UE5M3_MAX_CODE - 2) ? (q_center + 2) : (int) GGML_UE5M3_MAX_CODE;
+    for (int qc = q_lo; qc <= q_hi; ++qc) {
+        const float dc = ggml_ue5m3_to_fp32((uint8_t) qc);
+        const float inv_dc = 1.0f / dc;
+        float err = 0.0f;
+        for (int j = 0; j < 16; ++j) {
+            const uint8_t idx = nl_bucketize_f32(x[j] * inv_dc, mids, 3);
+            const float w = qw ? qw[j] : 1.0f;
+            const float diff = x[j] - dc * lv[idx];
+            err += w * diff * diff;
+        }
+        if (err < best_q_err) {
+            best_q_err = err;
+            best_q = (uint8_t) qc;
+        }
+    }
+
+    *out_d = best_q;
+    if (best_q == 0) {
+        for (int j = 0; j < 16; ++j) out_idx[j] = 0;
+        return;
+    }
+    const float d_final = ggml_ue5m3_to_fp32(best_q);
+    const float inv_d = 1.0f / d_final;
+    for (int j = 0; j < 16; ++j) {
+        out_idx[j] = nl_bucketize_f32(x[j] * inv_d, mids, 3);
+    }
+}
+
+static void quantize_row_iq2_nl_g16_impl(const float * GGML_RESTRICT x, block_iq2_nl_g16 * GGML_RESTRICT y, int64_t k, const float * quant_weights) {
+    static const int qk = QK2_NL_G16;
+    assert(k % qk == 0);
+    const int64_t nb = k / qk;
+    for (int64_t i = 0; i < nb; ++i) {
+        uint8_t idx[16];
+        const float * qw = quant_weights ? (quant_weights + i * qk) : NULL;
+        quantize_block_iq2_nl_g16_f32(x + i * qk, qw, idx, &y[i].d);
+        for (int g = 0; g < 4; ++g) {
+            y[i].qs[g] = (uint8_t) ((idx[4 * g + 0] & 3u) |
+                                   ((idx[4 * g + 1] & 3u) << 2) |
+                                   ((idx[4 * g + 2] & 3u) << 4) |
+                                   ((idx[4 * g + 3] & 3u) << 6));
+        }
+    }
+}
+
+void quantize_row_iq2_nl_g16_ref(const float * GGML_RESTRICT x, block_iq2_nl_g16 * GGML_RESTRICT y, int64_t k) {
+    quantize_row_iq2_nl_g16_impl(x, y, k, NULL);
+}
+
+static void quantize_block_iq3_nl_g16_f32(
+        const float * GGML_RESTRICT x,
+        const float * GGML_RESTRICT qw,
+        uint8_t * GGML_RESTRICT out_idx,
+        uint8_t * GGML_RESTRICT out_d) {
+    float lv[8];
+    float mids[7];
+    float max_abs_lv = 0.0f;
+    for (int l = 0; l < 8; ++l) {
+        lv[l] = (float) kvalues_iq3nl[l];
+        const float a = fabsf(lv[l]);
+        if (a > max_abs_lv) max_abs_lv = a;
+    }
+    for (int l = 0; l < 7; ++l) {
+        mids[l] = 0.5f * (lv[l] + lv[l + 1]);
+    }
+
+    float amax = 0.0f;
+    float sum_sq = 0.0f;
+    for (int j = 0; j < 16; ++j) {
+        const float v = x[j];
+        const float a = fabsf(v);
+        if (a > amax) amax = a;
+        sum_sq += v * v;
+    }
+    if (amax <= 1e-15f) {
+        *out_d = 0;
+        for (int j = 0; j < 16; ++j) out_idx[j] = 0;
+        return;
+    }
+
+    const float rms = sqrtf(sum_sq * (1.0f / 16.0f));
+    const float seeds[3] = {
+        rms / 49.7f,
+        rms / (49.7f * 0.80f),
+        amax / max_abs_lv,
+    };
+
+    float best_d = 0.0f;
+    float best_err = INFINITY;
+    uint8_t tmp_idx[16];
+
+    for (int s = 0; s < 3; ++s) {
+        const float d_init = seeds[s];
+        const float inv_d = (fabsf(d_init) > 1e-15f) ? (1.0f / d_init) : 1.0f;
+        float num = 0.0f;
+        float den = 0.0f;
+        for (int j = 0; j < 16; ++j) {
+            const uint8_t idx = nl_bucketize_f32(x[j] * inv_d, mids, 7);
+            tmp_idx[j] = idx;
+            const float w = qw ? qw[j] : 1.0f;
+            const float c = lv[idx];
+            num += w * x[j] * c;
+            den += w * c * c;
+        }
+        float d_new = (den > 1e-15f) ? (num / den) : 0.0f;
+        if (d_new < 0.0f) d_new = 0.0f;
+
+        float err = 0.0f;
+        for (int j = 0; j < 16; ++j) {
+            const float w = qw ? qw[j] : 1.0f;
+            const float diff = x[j] - d_new * lv[tmp_idx[j]];
+            err += w * diff * diff;
+        }
+        if (err < best_err) {
+            best_err = err;
+            best_d = d_new;
+        }
+    }
+
+    float d = best_d;
+    for (int it = 0; it < 2; ++it) {
+        if (fabsf(d) <= 1e-15f) break;
+        const float inv_d = 1.0f / d;
+        float num = 0.0f;
+        float den = 0.0f;
+        for (int j = 0; j < 16; ++j) {
+            const uint8_t idx = nl_bucketize_f32(x[j] * inv_d, mids, 7);
+            const float w = qw ? qw[j] : 1.0f;
+            const float c = lv[idx];
+            num += w * x[j] * c;
+            den += w * c * c;
+        }
+        d = (den > 1e-15f) ? (num / den) : 0.0f;
+        if (d < 0.0f) d = 0.0f;
+    }
+
+    // Refine over discrete UE5M3 neighbors {q-1, q, q+1} with exact re-bucketization
+    const int q_center = (int) ggml_fp32_to_ue5m3(d);
+    uint8_t best_q = 0;
+    float best_q_err = 0.0f;
+    for (int j = 0; j < 16; ++j) {
+        const float w = qw ? qw[j] : 1.0f;
+        best_q_err += w * x[j] * x[j];
+    }
+
+    const int q_lo = (q_center > 1) ? (q_center - 1) : 1;
+    const int q_hi = (q_center < (int) GGML_UE5M3_MAX_CODE) ? (q_center + 1) : (int) GGML_UE5M3_MAX_CODE;
+    for (int qc = q_lo; qc <= q_hi; ++qc) {
+        const float dc = ggml_ue5m3_to_fp32((uint8_t) qc);
+        const float inv_dc = 1.0f / dc;
+        float err = 0.0f;
+        for (int j = 0; j < 16; ++j) {
+            const uint8_t idx = nl_bucketize_f32(x[j] * inv_dc, mids, 7);
+            const float w = qw ? qw[j] : 1.0f;
+            const float diff = x[j] - dc * lv[idx];
+            err += w * diff * diff;
+        }
+        if (err < best_q_err) {
+            best_q_err = err;
+            best_q = (uint8_t) qc;
+        }
+    }
+
+    *out_d = best_q;
+    if (best_q == 0) {
+        for (int j = 0; j < 16; ++j) out_idx[j] = 0;
+        return;
+    }
+    const float d_final = ggml_ue5m3_to_fp32(best_q);
+    const float inv_d = 1.0f / d_final;
+    for (int j = 0; j < 16; ++j) {
+        out_idx[j] = nl_bucketize_f32(x[j] * inv_d, mids, 7);
+    }
+}
+
+static void quantize_row_iq3_nl_g16_impl(const float * GGML_RESTRICT x, block_iq3_nl_g16 * GGML_RESTRICT y, int64_t k, const float * quant_weights) {
+    static const int qk = QK3_NL_G16;
+    assert(k % qk == 0);
+    const int64_t nb = k / qk;
+    for (int64_t i = 0; i < nb; ++i) {
+        uint8_t idx[16];
+        const float * qw = quant_weights ? (quant_weights + i * qk) : NULL;
+        quantize_block_iq3_nl_g16_f32(x + i * qk, qw, idx, &y[i].d);
+        for (int g = 0; g < 4; ++g) {
+            y[i].qs[g] = (uint8_t) ((idx[4 * g + 0] & 3u) |
+                                   ((idx[4 * g + 1] & 3u) << 2) |
+                                   ((idx[4 * g + 2] & 3u) << 4) |
+                                   ((idx[4 * g + 3] & 3u) << 6));
+        }
+        for (int b = 0; b < 2; ++b) {
+            uint8_t h = 0;
+            for (int bit = 0; bit < 8; ++bit) {
+                h |= (uint8_t) (((idx[8 * b + bit] >> 2) & 1u) << bit);
+            }
+            y[i].qs[4 + b] = h;
+        }
+    }
+}
+
+void quantize_row_iq3_nl_g16_ref(const float * GGML_RESTRICT x, block_iq3_nl_g16 * GGML_RESTRICT y, int64_t k) {
+    quantize_row_iq3_nl_g16_impl(x, y, k, NULL);
+}
+
+static inline uint8_t iq5nl_bucketize_f32(float v, const float * mids) {
+    int lo = 0;
+    int hi = 31;
+    while (lo < hi) {
+        const int mid = (lo + hi) >> 1;
+        if (v < mids[mid]) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    return (uint8_t) lo;
+}
+
+static void quantize_block_iq5_nl_g16_f32(
+        const float * GGML_RESTRICT x,
+        const float * GGML_RESTRICT qw,
+        uint8_t * GGML_RESTRICT out_idx,
+        uint8_t * GGML_RESTRICT out_d) {
+    float lv[32];
+    float mids[31];
+    for (int l = 0; l < 32; ++l) {
+        lv[l] = (float) kvalues_iq5nl[l];
+    }
+    for (int l = 0; l < 31; ++l) {
+        mids[l] = 0.5f * (lv[l] + lv[l + 1]);
+    }
+
+    float amax = 0.0f;
+    float sum_sq = 0.0f;
+    for (int j = 0; j < 16; ++j) {
+        const float v = x[j];
+        const float a = fabsf(v);
+        if (a > amax) amax = a;
+        sum_sq += v * v;
+    }
+    if (amax <= 1e-15f) {
+        *out_d = 0;
+        for (int j = 0; j < 16; ++j) out_idx[j] = 0;
+        return;
+    }
+
+    const float rms = sqrtf(sum_sq * (1.0f / 16.0f));
+    const float seeds[3] = {
+        rms / 38.905f,
+        rms / (38.905f * 0.80f),
+        amax / 127.0f,
+    };
+
+    float best_d = 0.0f;
+    float best_err = INFINITY;
+    uint8_t tmp_idx[16];
+
+    for (int s = 0; s < 3; ++s) {
+        const float d_init = seeds[s];
+        const float inv_d = (fabsf(d_init) > 1e-15f) ? (1.0f / d_init) : 1.0f;
+        float num = 0.0f;
+        float den = 0.0f;
+        for (int j = 0; j < 16; ++j) {
+            const uint8_t idx = iq5nl_bucketize_f32(x[j] * inv_d, mids);
+            tmp_idx[j] = idx;
+            const float w = qw ? qw[j] : 1.0f;
+            const float c = lv[idx];
+            num += w * x[j] * c;
+            den += w * c * c;
+        }
+        float d_new = (den > 1e-15f) ? (num / den) : 0.0f;
+        if (d_new < 0.0f) d_new = 0.0f;
+
+        float err = 0.0f;
+        for (int j = 0; j < 16; ++j) {
+            const float w = qw ? qw[j] : 1.0f;
+            const float diff = x[j] - d_new * lv[tmp_idx[j]];
+            err += w * diff * diff;
+        }
+        if (err < best_err) {
+            best_err = err;
+            best_d = d_new;
+        }
+    }
+
+    float d = best_d;
+    for (int it = 0; it < 2; ++it) {
+        if (fabsf(d) <= 1e-15f) break;
+        const float inv_d = 1.0f / d;
+        float num = 0.0f;
+        float den = 0.0f;
+        for (int j = 0; j < 16; ++j) {
+            const uint8_t idx = iq5nl_bucketize_f32(x[j] * inv_d, mids);
+            const float w = qw ? qw[j] : 1.0f;
+            const float c = lv[idx];
+            num += w * x[j] * c;
+            den += w * c * c;
+        }
+        d = (den > 1e-15f) ? (num / den) : 0.0f;
+        if (d < 0.0f) d = 0.0f;
+    }
+
+    const int d0 = (int) ggml_fp32_to_ue5m3(d);
+    if (d0 == 0) {
+        // Fallback: check smallest non-zero subnormal UE5M3=1 vs 0
+        float err0 = 0.0f;
+        for (int j = 0; j < 16; ++j) {
+            const float w = qw ? qw[j] : 1.0f;
+            err0 += w * x[j] * x[j];
+        }
+        const float d1 = ggml_ue5m3_to_fp32(1);
+        const float inv_d1 = 1.0f / d1;
+        float err1 = 0.0f;
+        for (int j = 0; j < 16; ++j) {
+            const uint8_t idx = iq5nl_bucketize_f32(x[j] * inv_d1, mids);
+            tmp_idx[j] = idx;
+            const float w = qw ? qw[j] : 1.0f;
+            const float diff = x[j] - d1 * lv[idx];
+            err1 += w * diff * diff;
+        }
+        if (err1 < err0) {
+            *out_d = 1;
+            for (int j = 0; j < 16; ++j) out_idx[j] = tmp_idx[j];
+        } else {
+            *out_d = 0;
+            for (int j = 0; j < 16; ++j) out_idx[j] = 0;
+        }
+        return;
+    }
+
+    // Exact discrete UE5M3 neighborhood search (+/-4 steps around d0) to absorb 3-bit mantissa rounding
+    int lo_cand = d0 - 4; if (lo_cand < 1) lo_cand = 1;
+    int hi_cand = d0 + 4; if (hi_cand > (int) GGML_UE5M3_MAX_CODE) hi_cand = (int) GGML_UE5M3_MAX_CODE;
+
+    uint8_t best_u8 = (uint8_t) d0;
+    float best_qerr = INFINITY;
+    bool have_best = false;
+    for (int cand = lo_cand; cand <= hi_cand; ++cand) {
+        const float dc = ggml_ue5m3_to_fp32((uint8_t) cand);
+        const float inv_dc = 1.0f / dc;
+        float err = 0.0f;
+        for (int j = 0; j < 16; ++j) {
+            const uint8_t idx = iq5nl_bucketize_f32(x[j] * inv_dc, mids);
+            tmp_idx[j] = idx;
+            const float w = qw ? qw[j] : 1.0f;
+            const float diff = x[j] - dc * lv[idx];
+            err += w * diff * diff;
+        }
+        if ((!have_best && isfinite(err)) || err < best_qerr) {
+            best_qerr = err;
+            best_u8 = (uint8_t) cand;
+            have_best = true;
+            for (int j = 0; j < 16; ++j) out_idx[j] = tmp_idx[j];
+        }
+    }
+    *out_d = best_u8;
+    if (!have_best) {
+        const float inv_d_final = 1.0f / ggml_ue5m3_to_fp32(best_u8);
+        for (int j = 0; j < 16; ++j) {
+            out_idx[j] = iq5nl_bucketize_f32(x[j] * inv_d_final, mids);
+        }
+    }
+}
+
+static void quantize_row_iq5_nl_g16_impl(const float * GGML_RESTRICT x, block_iq5_nl_g16 * GGML_RESTRICT y, int64_t k, const float * quant_weights) {
+    static const int qk = QK5_NL_G16;
+    assert(k % qk == 0);
+    const int64_t nb = k / qk;
+    for (int64_t i = 0; i < nb; ++i) {
+        uint8_t idx[16];
+        const float * qw = quant_weights ? (quant_weights + i * qk) : NULL;
+        quantize_block_iq5_nl_g16_f32(x + i * qk, qw, idx, &y[i].d);
+        for (int g = 0; g < 8; ++g) {
+            y[i].ql[g] = (uint8_t) ((idx[2 * g + 0] & 0x0Fu) | ((idx[2 * g + 1] & 0x0Fu) << 4));
+        }
+        for (int b = 0; b < 2; ++b) {
+            uint8_t h = 0;
+            for (int bit = 0; bit < 8; ++bit) {
+                h |= (uint8_t) (((idx[8 * b + bit] >> 4) & 1u) << bit);
+            }
+            y[i].qh[b] = h;
+        }
+    }
+}
+
+void quantize_row_iq5_nl_g16_ref(const float * GGML_RESTRICT x, block_iq5_nl_g16 * GGML_RESTRICT y, int64_t k) {
+    quantize_row_iq5_nl_g16_impl(x, y, k, NULL);
+}
+
 // reference implementation for deterministic creation of model files
 void quantize_row_q4_0_ref(const float * GGML_RESTRICT x, block_q4_0 * GGML_RESTRICT y, int64_t k) {
     static const int qk = QK4_0;
@@ -646,6 +1154,50 @@ void dequantize_row_iq3_nl(const block_iq3_nl * GGML_RESTRICT x, float * GGML_RE
             const uint8_t lo2 = (x[i].qs[j >> 2] >> (2 * (j & 3))) & 3u;
             const uint8_t hi1 = (x[i].qh[j >> 3] >> (j & 7)) & 1u;
             y[i * qk + j] = d * (float) kvalues_iq3nl[lo2 | (hi1 << 2)];
+        }
+    }
+}
+
+void dequantize_row_iq2_nl_g16(const block_iq2_nl_g16 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    static const int qk = QK2_NL_G16;
+    assert(k % qk == 0);
+    const int64_t nb = k / qk;
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = ggml_ue5m3_to_fp32(x[i].d);
+        for (int g = 0; g < 4; ++g) {
+            const uint8_t byte = x[i].qs[g];
+            y[i * qk + 4 * g + 0] = d * (float) kvalues_iq2nl[(byte >> 0) & 3u];
+            y[i * qk + 4 * g + 1] = d * (float) kvalues_iq2nl[(byte >> 2) & 3u];
+            y[i * qk + 4 * g + 2] = d * (float) kvalues_iq2nl[(byte >> 4) & 3u];
+            y[i * qk + 4 * g + 3] = d * (float) kvalues_iq2nl[(byte >> 6) & 3u];
+        }
+    }
+}
+
+void dequantize_row_iq3_nl_g16(const block_iq3_nl_g16 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    static const int qk = QK3_NL_G16;
+    assert(k % qk == 0);
+    const int64_t nb = k / qk;
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = ggml_ue5m3_to_fp32(x[i].d);
+        for (int j = 0; j < qk; ++j) {
+            const uint8_t lo2 = (x[i].qs[j >> 2] >> (2 * (j & 3))) & 3u;
+            const uint8_t hi1 = (x[i].qs[4 + (j >> 3)] >> (j & 7)) & 1u;
+            y[i * qk + j] = d * (float) kvalues_iq3nl[lo2 | (hi1 << 2)];
+        }
+    }
+}
+
+void dequantize_row_iq5_nl_g16(const block_iq5_nl_g16 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    static const int qk = QK5_NL_G16;
+    assert(k % qk == 0);
+    const int64_t nb = k / qk;
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = ggml_ue5m3_to_fp32(x[i].d);
+        for (int j = 0; j < qk; ++j) {
+            const uint8_t lo4 = (x[i].ql[j >> 1] >> (4 * (j & 1))) & 0x0Fu;
+            const uint8_t hi1 = (x[i].qh[j >> 3] >> (j & 7)) & 1u;
+            y[i * qk + j] = d * (float) kvalues_iq5nl[lo4 | (hi1 << 4)];
         }
     }
 }
@@ -2435,6 +2987,51 @@ size_t quantize_iq3_nl(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst
     char * qrow = (char *) dst;
     for (int64_t row = 0; row < nrow; ++row) {
         quantize_row_iq3_nl_impl(src, (block_iq3_nl *) qrow, n_per_row, quant_weights);
+        src += n_per_row;
+        qrow += row_size;
+    }
+    return (size_t) nrow * row_size;
+}
+
+size_t quantize_iq2_nl_g16(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    const size_t row_size = ggml_row_size(GGML_TYPE_IQ2_NL_G16, n_per_row);
+    if (!quant_weights) {
+        quantize_row_iq2_nl_g16_ref(src, (block_iq2_nl_g16 *) dst, (int64_t) nrow * n_per_row);
+        return (size_t) nrow * row_size;
+    }
+    char * qrow = (char *) dst;
+    for (int64_t row = 0; row < nrow; ++row) {
+        quantize_row_iq2_nl_g16_impl(src, (block_iq2_nl_g16 *) qrow, n_per_row, quant_weights);
+        src += n_per_row;
+        qrow += row_size;
+    }
+    return (size_t) nrow * row_size;
+}
+
+size_t quantize_iq3_nl_g16(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    const size_t row_size = ggml_row_size(GGML_TYPE_IQ3_NL_G16, n_per_row);
+    if (!quant_weights) {
+        quantize_row_iq3_nl_g16_ref(src, (block_iq3_nl_g16 *) dst, (int64_t) nrow * n_per_row);
+        return (size_t) nrow * row_size;
+    }
+    char * qrow = (char *) dst;
+    for (int64_t row = 0; row < nrow; ++row) {
+        quantize_row_iq3_nl_g16_impl(src, (block_iq3_nl_g16 *) qrow, n_per_row, quant_weights);
+        src += n_per_row;
+        qrow += row_size;
+    }
+    return (size_t) nrow * row_size;
+}
+
+size_t quantize_iq5_nl_g16(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    const size_t row_size = ggml_row_size(GGML_TYPE_IQ5_NL_G16, n_per_row);
+    if (!quant_weights) {
+        quantize_row_iq5_nl_g16_ref(src, (block_iq5_nl_g16 *) dst, (int64_t) nrow * n_per_row);
+        return (size_t) nrow * row_size;
+    }
+    char * qrow = (char *) dst;
+    for (int64_t row = 0; row < nrow; ++row) {
+        quantize_row_iq5_nl_g16_impl(src, (block_iq5_nl_g16 *) qrow, n_per_row, quant_weights);
         src += n_per_row;
         qrow += row_size;
     }
@@ -5861,6 +6458,28 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
             {
                 VALIDATE_ROW_DATA_D_F16_IMPL(block_iq3_nl, data, nb);
             } break;
+#define VALIDATE_ROW_DATA_D_UE5M3_IMPL(type, data, nb) \
+            do { \
+                const type * blocks = (const type *) (data); \
+                for (size_t i = 0; i < (nb); ++i) { \
+                    if (blocks[i].d > GGML_UE5M3_MAX_CODE) { \
+                        return false; \
+                    } \
+                } \
+            } while (0)
+        case GGML_TYPE_IQ2_NL_G16:
+            {
+                VALIDATE_ROW_DATA_D_UE5M3_IMPL(block_iq2_nl_g16, data, nb);
+            } break;
+        case GGML_TYPE_IQ3_NL_G16:
+            {
+                VALIDATE_ROW_DATA_D_UE5M3_IMPL(block_iq3_nl_g16, data, nb);
+            } break;
+        case GGML_TYPE_IQ5_NL_G16:
+            {
+                VALIDATE_ROW_DATA_D_UE5M3_IMPL(block_iq5_nl_g16, data, nb);
+            } break;
+#undef VALIDATE_ROW_DATA_D_UE5M3_IMPL
         case GGML_TYPE_Q4_0:
             {
                 VALIDATE_ROW_DATA_D_F16_IMPL(block_q4_0, data, nb);

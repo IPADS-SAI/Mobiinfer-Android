@@ -49,6 +49,18 @@ void quantize_row_iq3_nl(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, 
     quantize_row_iq3_nl_ref(x, y, k);
 }
 
+void quantize_row_iq2_nl_g16(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_iq2_nl_g16_ref(x, y, k);
+}
+
+void quantize_row_iq3_nl_g16(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_iq3_nl_g16_ref(x, y, k);
+}
+
+void quantize_row_iq5_nl_g16(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_iq5_nl_g16_ref(x, y, k);
+}
+
 void quantize_row_q4_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
     quantize_row_q4_0_ref(x, y, k);
 }
@@ -578,6 +590,98 @@ void ggml_vec_dot_iq3_nl_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const v
         sumf += GGML_CPU_FP16_TO_FP32(x[i].d) * GGML_CPU_FP16_TO_FP32(y[i].d) * (float) sumi;
     }
 #endif
+    *s = sumf;
+}
+
+void ggml_vec_dot_iq2_nl_g16_f16(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    const int qk = QK2_NL_G16;
+    const int nb = n / qk;
+
+    assert(n % qk == 0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const block_iq2_nl_g16 * GGML_RESTRICT x = vx;
+    const ggml_half        * GGML_RESTRICT y = vy;
+
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; ++i) {
+        const block_iq2_nl_g16 * GGML_RESTRICT xb = &x[i];
+        const ggml_half * GGML_RESTRICT yh = y + i * qk;
+        float acc = 0.0f;
+        for (int g = 0; g < 4; ++g) {
+            const uint8_t b = xb->qs[g];
+            acc += (float) kvalues_iq2nl[(b >> 0) & 3u] * GGML_CPU_FP16_TO_FP32(yh[4 * g + 0])
+                 + (float) kvalues_iq2nl[(b >> 2) & 3u] * GGML_CPU_FP16_TO_FP32(yh[4 * g + 1])
+                 + (float) kvalues_iq2nl[(b >> 4) & 3u] * GGML_CPU_FP16_TO_FP32(yh[4 * g + 2])
+                 + (float) kvalues_iq2nl[(b >> 6) & 3u] * GGML_CPU_FP16_TO_FP32(yh[4 * g + 3]);
+        }
+        const float dx = GGML_CPU_FP16_TO_FP32((ggml_half) ((uint16_t) xb->d << 7));
+        sumf += dx * acc;
+    }
+    *s = sumf;
+}
+
+void ggml_vec_dot_iq3_nl_g16_f16(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    const int qk = QK3_NL_G16;
+    const int nb = n / qk;
+
+    assert(n % qk == 0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const block_iq3_nl_g16 * GGML_RESTRICT x = vx;
+    const ggml_half        * GGML_RESTRICT y = vy;
+
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; ++i) {
+        const block_iq3_nl_g16 * GGML_RESTRICT xb = &x[i];
+        const ggml_half * GGML_RESTRICT yh = y + i * qk;
+        float acc = 0.0f;
+        for (int j = 0; j < qk; ++j) {
+            const uint8_t lo2 = (xb->qs[j >> 2] >> (2 * (j & 3))) & 3u;
+            const uint8_t hi1 = (xb->qs[4 + (j >> 3)] >> (j & 7)) & 1u;
+            acc += (float) kvalues_iq3nl[lo2 | (hi1 << 2)] * GGML_CPU_FP16_TO_FP32(yh[j]);
+        }
+        const float dx = GGML_CPU_FP16_TO_FP32((ggml_half) ((uint16_t) xb->d << 7));
+        sumf += dx * acc;
+    }
+    *s = sumf;
+}
+
+void ggml_vec_dot_iq5_nl_g16_f16(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    const int qk = QK5_NL_G16;
+    const int nb = n / qk;
+
+    assert(n % qk == 0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const block_iq5_nl_g16 * GGML_RESTRICT x = vx;
+    const ggml_half        * GGML_RESTRICT y = vy;
+
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; ++i) {
+        const block_iq5_nl_g16 * GGML_RESTRICT xb = &x[i];
+        const ggml_half * GGML_RESTRICT yh = y + i * qk;
+        float acc = 0.0f;
+        for (int j = 0; j < qk; ++j) {
+            const uint8_t lo4 = (xb->ql[j >> 1] >> (4 * (j & 1))) & 0x0Fu;
+            const uint8_t hi1 = (xb->qh[j >> 3] >> (j & 7)) & 1u;
+            acc += (float) kvalues_iq5nl[lo4 | (hi1 << 4)] * GGML_CPU_FP16_TO_FP32(yh[j]);
+        }
+        const float dx = GGML_CPU_FP16_TO_FP32((ggml_half) ((uint16_t) xb->d << 7));
+        sumf += dx * acc;
+    }
     *s = sumf;
 }
 

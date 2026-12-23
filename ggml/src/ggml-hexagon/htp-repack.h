@@ -12,6 +12,7 @@
 static inline bool htp_is_tiled_weight_type(enum ggml_type type) {
     return type == GGML_TYPE_Q1_0   || type == GGML_TYPE_Q2_0   ||
            type == GGML_TYPE_IQ2_NL || type == GGML_TYPE_IQ3_NL ||
+           type == GGML_TYPE_IQ2_NL_G16 || type == GGML_TYPE_IQ3_NL_G16 || type == GGML_TYPE_IQ5_NL_G16 ||
            type == GGML_TYPE_Q4_0   || type == GGML_TYPE_Q4_1   ||
            type == GGML_TYPE_MXFP4  || type == GGML_TYPE_IQ4_NL ||
            type == GGML_TYPE_IQ3_XXS ||

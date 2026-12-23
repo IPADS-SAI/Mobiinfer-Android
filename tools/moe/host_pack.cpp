@@ -30,7 +30,9 @@ int64_t round_up(int64_t n, int64_t m) { return ((n + m - 1) / m) * m; }
 size_t pack_moe_expert(void * dst, const void * src, int type, int64_t ne0, int64_t ne1) {
     if (ne0 <= 0 || ne1 <= 0 || !htp_is_tiled_weight_type((ggml_type) type) ||
             ne0 % ggml_blck_size((ggml_type) type) != 0) return 0;
-    const int64_t ne0_pad = round_up(ne0, 32);
+    const int64_t tile_k = ggml_is_quantized((ggml_type) type) ? (int64_t) htp_tensor_get_tile_k(type) : 32;
+    if (ggml_is_quantized((ggml_type) type) && (ne0 % tile_k != 0)) return 0;
+    const int64_t ne0_pad = round_up(ne0, tile_k);
     const int64_t ne1_pad = round_up(ne1, 32);
     const size_t bytes = htp_tiled_row_size((ggml_type) type, ne0_pad) * ne1_pad;
     if (dst && src) {

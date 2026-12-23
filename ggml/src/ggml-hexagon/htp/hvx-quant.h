@@ -219,6 +219,18 @@ static const uint8_t hvx_iq4_nl_lut[128] __attribute__((aligned(128))) = {
     0x01, 0, 0x0D, 0, 0x19, 0, 0x26, 0, 0x35, 0, 0x45, 0, 0x59, 0, 0x71, 0,
 };
 
+// IQ5_NL symmetric 32-level Gaussian Lloyd-Max codebook in [-127, +127]
+static const int8_t hvx_iq5_nl_kvals[32] = {
+    -127, -105, -90, -79, -70, -62, -54, -47,
+     -41,  -35, -29, -24, -18, -13,  -8,  -3,
+       3,    8,  13,  18,  24,  29,  35,  41,
+      47,   54,  62,  70,  79,  90, 105, 127,
+};
+
+static inline float hvx_ue5m3_to_fp32(uint8_t d) {
+    return GGML_FP16_TO_FP32((ggml_half) ((uint16_t) d << 7));
+}
+
 // hvx_tiled_gather4_ctrl: vrdelta(v, ctrl) -> bytes [0, 32, 64, 96] to bytes [0..3]
 static const uint8_t hvx_tiled_gather4_ctrl[128] __attribute__((aligned(128))) = {
     0x00, 0x20, 0x40, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -749,6 +761,50 @@ static inline void hvx_dequantize_row_flat_iq3_nl_f32(float * restrict dst_ptr, 
             const uint8_t lo2 = (src[i].qs[j >> 2] >> (2 * (j & 3))) & 3u;
             const uint8_t hi1 = (src[i].qh[j >> 3] >> (j & 7)) & 1u;
             out[j] = d * (float) hvx_iq3_nl_kvals[lo2 | (hi1 << 2)];
+        }
+    }
+}
+
+static inline void hvx_dequantize_row_flat_iq2_nl_g16_f32(float * restrict dst_ptr, const void * restrict src_ptr, uint32_t n) {
+    const uint32_t nb = n / QK2_NL_G16;
+    const block_iq2_nl_g16 * restrict src = (const block_iq2_nl_g16 *) src_ptr;
+    for (uint32_t i = 0; i < nb; ++i) {
+        const float d = hvx_ue5m3_to_fp32(src[i].d);
+        float * restrict out = dst_ptr + i * QK2_NL_G16;
+        for (uint32_t g = 0; g < 4u; ++g) {
+            const uint8_t b = src[i].qs[g];
+            out[4u * g + 0u] = d * (float) hvx_iq2_nl_kvals[(b >> 0) & 3u];
+            out[4u * g + 1u] = d * (float) hvx_iq2_nl_kvals[(b >> 2) & 3u];
+            out[4u * g + 2u] = d * (float) hvx_iq2_nl_kvals[(b >> 4) & 3u];
+            out[4u * g + 3u] = d * (float) hvx_iq2_nl_kvals[(b >> 6) & 3u];
+        }
+    }
+}
+
+static inline void hvx_dequantize_row_flat_iq3_nl_g16_f32(float * restrict dst_ptr, const void * restrict src_ptr, uint32_t n) {
+    const uint32_t nb = n / QK3_NL_G16;
+    const block_iq3_nl_g16 * restrict src = (const block_iq3_nl_g16 *) src_ptr;
+    for (uint32_t i = 0; i < nb; ++i) {
+        const float d = hvx_ue5m3_to_fp32(src[i].d);
+        float * restrict out = dst_ptr + i * QK3_NL_G16;
+        for (uint32_t j = 0; j < QK3_NL_G16; ++j) {
+            const uint8_t lo2 = (src[i].qs[j >> 2] >> (2 * (j & 3))) & 3u;
+            const uint8_t hi1 = (src[i].qs[4 + (j >> 3)] >> (j & 7)) & 1u;
+            out[j] = d * (float) hvx_iq3_nl_kvals[lo2 | (hi1 << 2)];
+        }
+    }
+}
+
+static inline void hvx_dequantize_row_flat_iq5_nl_g16_f32(float * restrict dst_ptr, const void * restrict src_ptr, uint32_t n) {
+    const uint32_t nb = n / QK5_NL_G16;
+    const block_iq5_nl_g16 * restrict src = (const block_iq5_nl_g16 *) src_ptr;
+    for (uint32_t i = 0; i < nb; ++i) {
+        const float d = hvx_ue5m3_to_fp32(src[i].d);
+        float * restrict out = dst_ptr + i * QK5_NL_G16;
+        for (uint32_t j = 0; j < QK5_NL_G16; ++j) {
+            const uint8_t lo4 = (src[i].ql[j >> 1] >> (4 * (j & 1))) & 0x0Fu;
+            const uint8_t hi1 = (src[i].qh[j >> 3] >> (j & 7)) & 1u;
+            out[j] = d * (float) hvx_iq5_nl_kvals[lo4 | (hi1 << 4)];
         }
     }
 }
@@ -1564,6 +1620,83 @@ static inline void hvx_dequantize_row_tiled_iq3_nl_f32(float * dst_spad, const u
                     const uint8_t lo2 = (in[l] >> sh) & 3u;
                     const uint8_t hi1 = (ph[l] >> group) & 1u;
                     out[4u * group + l] = d * (float) hvx_iq3_nl_kvals[lo2 | (hi1 << 2)];
+                }
+            }
+        }
+    }
+}
+
+static inline void hvx_dequantize_row_tiled_iq2_nl_g16_f32(float * dst_spad, const uint8_t * src_spad, uint32_t n_k_tiles, uint32_t tile_stride, uint32_t row) {
+    for (uint32_t k_tile = 0; k_tile < n_k_tiles; ++k_tile) {
+        const uint8_t * tile = src_spad + k_tile * tile_stride;
+        float * dst = dst_spad + k_tile * HTP_TENSOR_TILE_K_IQ2_NL_G16;
+        const uint8_t * sc = tile + 512u;
+
+        for (uint32_t qidx = 0; qidx < 4u; ++qidx) {
+            const float d = hvx_ue5m3_to_fp32(sc[qidx * 32u + row]);
+            const uint8_t * in = tile + qidx * 128u + 4u * row;
+            float * out = dst + qidx * 16u;
+            for (uint32_t g = 0; g < 4u; ++g) {
+                const uint32_t sh = 2u * g;
+                for (uint32_t l = 0; l < 4u; ++l) {
+                    const uint8_t q = (in[l] >> sh) & 3u;
+                    out[4u * g + l] = d * (float) hvx_iq2_nl_kvals[q];
+                }
+            }
+        }
+    }
+}
+
+static inline void hvx_dequantize_row_tiled_iq3_nl_g16_f32(float * dst_spad, const uint8_t * src_spad, uint32_t n_k_tiles, uint32_t tile_stride, uint32_t row) {
+    for (uint32_t k_tile = 0; k_tile < n_k_tiles; ++k_tile) {
+        const uint8_t * tile = src_spad + k_tile * tile_stride;
+        float * dst = dst_spad + k_tile * HTP_TENSOR_TILE_K_IQ3_NL_G16;
+        const uint8_t * sc = tile + 768u;
+
+        for (uint32_t half = 0; half < 2u; ++half) {
+            const uint8_t * hsrc = tile + half * 384u;
+            const uint8_t * ph   = hsrc + 256u + 4u * row;
+            for (uint32_t sub = 0; sub < 2u; ++sub) {
+                const uint32_t qidx = 2u * half + sub;
+                const float d = hvx_ue5m3_to_fp32(sc[qidx * 32u + row]);
+                const uint8_t * in = hsrc + sub * 128u + 4u * row;
+                float * out = dst + qidx * 16u;
+                for (uint32_t g = 0; g < 4u; ++g) {
+                    const uint32_t sh    = 2u * g;
+                    const uint32_t group = sub * 4u + g;
+                    for (uint32_t l = 0; l < 4u; ++l) {
+                        const uint8_t lo2 = (in[l] >> sh) & 3u;
+                        const uint8_t hi1 = (ph[l] >> group) & 1u;
+                        out[4u * g + l] = d * (float) hvx_iq3_nl_kvals[lo2 | (hi1 << 2)];
+                    }
+                }
+            }
+        }
+    }
+}
+
+static inline void hvx_dequantize_row_tiled_iq5_nl_g16_f32(float * dst_spad, const uint8_t * src_spad, uint32_t n_k_tiles, uint32_t tile_stride, uint32_t row) {
+    for (uint32_t k_tile = 0; k_tile < n_k_tiles; ++k_tile) {
+        const uint8_t * tile = src_spad + k_tile * tile_stride;
+        float * dst = dst_spad + k_tile * HTP_TENSOR_TILE_K_IQ5_NL_G16;
+        const uint8_t * sc = tile + 1280u;
+
+        for (uint32_t half = 0; half < 2u; ++half) {
+            const uint8_t * hlo = tile + half * 512u;
+            const uint8_t * ph  = tile + 1024u + half * 128u + 4u * row;
+            for (uint32_t sub = 0; sub < 2u; ++sub) {
+                const uint32_t qidx = 2u * half + sub;
+                const float d = hvx_ue5m3_to_fp32(sc[qidx * 32u + row]);
+                float * out = dst + qidx * 16u;
+                for (uint32_t g = 0; g < 4u; ++g) {
+                    const uint32_t group = sub * 4u + g;
+                    const uint8_t * in = hlo + (group >> 1) * 128u + 4u * row;
+                    const uint32_t sh = (group & 1u) * 4u;
+                    for (uint32_t l = 0; l < 4u; ++l) {
+                        const uint8_t lo4 = (in[l] >> sh) & 0x0Fu;
+                        const uint8_t hi1 = (ph[l] >> group) & 1u;
+                        out[4u * g + l] = d * (float) hvx_iq5_nl_kvals[lo4 | (hi1 << 4)];
+                    }
                 }
             }
         }

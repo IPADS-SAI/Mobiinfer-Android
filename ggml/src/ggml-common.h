@@ -459,12 +459,39 @@ typedef struct {
 } block_iq3_nl;
 static_assert(sizeof(block_iq3_nl) == sizeof(ggml_half) + QK3_NL/4 + QK3_NL/8, "wrong iq3_nl block size/padding");
 
+// UE5M3 unsigned 8-bit scale format (top 8 bits of non-negative IEEE FP16: exp[4:0], mant[2:0]).
+// Decodes to IEEE FP16 bit pattern via ((uint16_t) d << 7); valid finite codes are d <= 0xF7 (max 61440.0).
+#define GGML_UE5M3_MAX_CODE 0xF7u
+#define GGML_UE5M3_MAX_VAL  61440.0f
+
+#define QK2_NL_G16 16
+typedef struct {
+    uint8_t d;       // UE5M3 unsigned scale -> IEEE FP16 via ((uint16_t) d << 7), d <= 0xF7
+    uint8_t qs[4];   // 16 x 2-bit indices into kvalues_iq2nl {-99, -30, +30, +99}
+} block_iq2_nl_g16;
+static_assert(sizeof(block_iq2_nl_g16) == 1 + QK2_NL_G16/4, "wrong iq2_nl_g16 block size/padding");
+
+#define QK3_NL_G16 16
+typedef struct {
+    uint8_t d;       // UE5M3 unsigned scale -> IEEE FP16 via ((uint16_t) d << 7), d <= 0xF7
+    uint8_t qs[6];   // qs[0..3]: 16 x low 2-bit indices; qs[4..5]: 16 x high 1-bit flags
+} block_iq3_nl_g16;
+static_assert(sizeof(block_iq3_nl_g16) == 1 + QK3_NL_G16/4 + QK3_NL_G16/8, "wrong iq3_nl_g16 block size/padding");
+
 #define QK4_NL 32
 typedef struct {
     ggml_half d;
     uint8_t qs[QK4_NL/2];
 } block_iq4_nl;
 static_assert(sizeof(block_iq4_nl) == sizeof(ggml_half) + QK4_NL/2, "wrong iq4_nl block size/padding");
+
+#define QK5_NL_G16 16
+typedef struct {
+    uint8_t d;                // UE5M3 unsigned scale -> IEEE FP16 via ((uint16_t) d << 7), d <= 0xF7
+    uint8_t ql[QK5_NL_G16/2]; // 16 x low 4-bit nibbles (2 per byte)
+    uint8_t qh[QK5_NL_G16/8]; // 16 x high 1-bit flags (8 per byte)
+} block_iq5_nl_g16;
+static_assert(sizeof(block_iq5_nl_g16) == 1 + QK5_NL_G16/2 + QK5_NL_G16/8, "wrong iq5_nl_g16 block size/padding");
 
 typedef struct {
     ggml_half d;
@@ -1143,6 +1170,14 @@ GGML_TABLE_END()
 // TODO: fix name to kvalues_iq4_nl
 GGML_TABLE_BEGIN(int8_t, kvalues_iq4nl, 16)
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+GGML_TABLE_END()
+
+// Symmetric 32-level Gaussian Lloyd-Max codebook in [-127, +127] (exact in INT8, FP16, FP32)
+GGML_TABLE_BEGIN(int8_t, kvalues_iq5nl, 32)
+    -127, -105, -90, -79, -70, -62, -54, -47,
+     -41,  -35, -29, -24, -18, -13,  -8,  -3,
+       3,    8,  13,  18,  24,  29,  35,  41,
+      47,   54,  62,  70,  79,  90, 105, 127,
 GGML_TABLE_END()
 
 // e2m1 values (doubled)

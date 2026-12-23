@@ -4779,8 +4779,11 @@ class GGMLQuantizationType(IntEnum):
     NVFP4   = 40
     Q1_0    = 41
     Q2_0    = 42
-    IQ2_NL  = 43
-    IQ3_NL  = 44
+    IQ2_NL     = 43
+    IQ3_NL     = 44
+    IQ2_NL_G16 = 45
+    IQ3_NL_G16 = 46
+    IQ5_NL_G16 = 47
 
 
 class ExpertGatingFuncType(IntEnum):
@@ -4838,6 +4841,9 @@ class LlamaFileType(IntEnum):
     MOSTLY_Q2_0          = 41  # except 1d tensors
     MOSTLY_IQ2_NL        = 42  # except 1d tensors
     MOSTLY_IQ3_NL        = 43  # except 1d tensors
+    MOSTLY_IQ2_NL_G16    = 44  # except 1d tensors
+    MOSTLY_IQ3_NL_G16    = 45  # except 1d tensors
+    MOSTLY_IQ5_NL_G16    = 46  # except 1d tensors
 
     GUESSED              = 1024  # not specified in the model file
 
@@ -4960,8 +4966,11 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.NVFP4:   (64, 4 + 32),
     GGMLQuantizationType.Q1_0:    (128, 2 + 16),
     GGMLQuantizationType.Q2_0:    (64, 2 + 16),
-    GGMLQuantizationType.IQ2_NL:  (32, 2 + 8),
-    GGMLQuantizationType.IQ3_NL:  (32, 2 + 8 + 4),
+    GGMLQuantizationType.IQ2_NL:     (32, 2 + 8),
+    GGMLQuantizationType.IQ3_NL:     (32, 2 + 8 + 4),
+    GGMLQuantizationType.IQ2_NL_G16: (16, 1 + 4),
+    GGMLQuantizationType.IQ3_NL_G16: (16, 1 + 6),
+    GGMLQuantizationType.IQ5_NL_G16: (16, 1 + 8 + 2),
 }
 
 
