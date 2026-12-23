@@ -522,7 +522,7 @@ static int run_hw_vtcm_bench(void) {
                                 (t < 5u) ? snap_base[t] : NULL, HTP_GDN_L2_NORM_RMS_SCALE, l2_eps);
     }
     gdn_wy_step_block_128(s_wy, o1_ptrs, q_ptrs, k_ptrs, v_ptrs, b_g, b_beta, snap_wy, 6u, 0u, 5u,
-                          scale, HTP_GDN_L2_NORM_RMS_SCALE, l2_eps, wy_scratch);
+                          scale, HTP_GDN_L2_NORM_RMS_SCALE, l2_eps, false, wy_scratch);
 
     // Report B=1 baseline (tg_thread stays on gdn_step_scalar_128_f32 — zero regression)
     {
@@ -553,7 +553,7 @@ static int run_hw_vtcm_bench(void) {
 
         // Warm the specific B specialization once so I-cache is hot
         gdn_wy_step_block_128(s_wy, o1_ptrs, q_ptrs, k_ptrs, v_ptrs, b_g, b_beta, snap_wy, B, ss, se,
-                              scale, HTP_GDN_L2_NORM_RMS_SCALE, l2_eps, wy_scratch);
+                              scale, HTP_GDN_L2_NORM_RMS_SCALE, l2_eps, false, wy_scratch);
 
         uint64_t b0 = hexagon_sim_read_pcycles();
         for (uint32_t t = 0u; t < B; ++t) {
@@ -564,7 +564,7 @@ static int run_hw_vtcm_bench(void) {
 
         uint64_t w0 = hexagon_sim_read_pcycles();
         gdn_wy_step_block_128(s_wy, o1_ptrs, q_ptrs, k_ptrs, v_ptrs, b_g, b_beta, snap_wy, B, ss, se,
-                              scale, HTP_GDN_L2_NORM_RMS_SCALE, l2_eps, wy_scratch);
+                              scale, HTP_GDN_L2_NORM_RMS_SCALE, l2_eps, false, wy_scratch);
         uint64_t w1 = hexagon_sim_read_pcycles();
 
         const uint64_t base_cyc = b1 - b0;

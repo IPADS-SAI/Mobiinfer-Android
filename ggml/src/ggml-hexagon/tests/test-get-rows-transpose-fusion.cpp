@@ -460,7 +460,7 @@ static int test_head_split_f16_and_concat_fusion() {
         CHECK(kpar->kernel_type == HTP_GET_ROWS_KERNEL_HEAD_SPLIT_F16, "expected HEAD_SPLIT_F16 kernel");
         CHECK((kpar->flags & HTP_GET_ROWS_FLAG_HEAD_SPLIT_CONCAT) == 0u, "standalone should not set CONCAT flag");
         CHECK(batch[0].inputs.size() == 2 && batch[0].dst() == kf16, "inputs/dst mismatch");
-        CHECK(kpar->n_hvx == 8u && kpar->total_tasks == 2048u && kpar->pool_ratio == 32u,
+        CHECK(kpar->n_hvx == 8u && kpar->total_tasks == 2048u && kpar->pool_ratio == HTP_GET_ROWS_HEAD_SPLIT_MAX_CHUNK,
               "unexpected kparams (nhvx=%u tasks=%u chunk=%u)", kpar->n_hvx, kpar->total_tasks, kpar->pool_ratio);
         std::printf("  PASS: head-split F16 standalone fused (1 op, nhvx=%u, chunk=%u)\n", kpar->n_hvx, kpar->pool_ratio);
         ggml_free(ctx);

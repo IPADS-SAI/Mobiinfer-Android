@@ -1108,7 +1108,8 @@ struct common_speculative_io_adaptive_state {
                     t_miss_ema = reanchor ? tm : ((1.0f - alpha) * t_miss_ema + alpha * tm);
                 }
                 if (valid_draft_ms) {
-                    if (t_draft_cnt == 0 || reanchor) {
+                    const bool draft_reanchor = (t_draft_cnt <= 2u && obs.draft_ms < 0.5f * t_draft_ms_ema);
+                    if (t_draft_cnt == 0 || reanchor || draft_reanchor) {
                         t_draft_ms_ema = obs.draft_ms;
                     } else {
                         t_draft_ms_ema = (1.0f - alpha) * t_draft_ms_ema + alpha * obs.draft_ms;
@@ -1141,7 +1142,8 @@ struct common_speculative_io_adaptive_state {
                         t_base_ema  = (1.0f - alpha) * t_base_ema  + alpha * tb;
                     }
                     if (t_comp_raw >= 5.0f && kv >= 0 && kv <= COMMON_SPEC_IO_ADAPTIVE_MAX_K) {
-                        if (obs_comp_cnt[kv] == 0) {
+                        const bool comp_reanchor = (obs_comp_cnt[kv] <= 2u && t_comp_obs < 0.6f * obs_comp_ms_ema[kv]);
+                        if (obs_comp_cnt[kv] == 0 || comp_reanchor) {
                             obs_comp_ms_ema[kv] = t_comp_obs;
                         } else {
                             obs_comp_ms_ema[kv] = (1.0f - alpha) * obs_comp_ms_ema[kv] + alpha * t_comp_obs;

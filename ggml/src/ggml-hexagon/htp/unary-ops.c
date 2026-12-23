@@ -3109,9 +3109,152 @@ static int op_unary_norm_affine(struct htp_ops_context * octx) {
     return HTP_STATUS_OK;
 }
 
+struct htp_clsm_gate_ctx {
+    dma_addr_t dyn_data;
+    dma_addr_t go_data;
+    dma_addr_t ao_data;
+    dma_addr_t dst_data;
+    uint8_t *  vtcm_base_scale;
+    uint8_t *  vtcm_work;
+    size_t     row_bytes;
+    size_t     row_aligned;
+    size_t     hvx_stride;
+    uint32_t   ne0;
+    uint32_t   nrows;
+    float      scale;
+};
+
+static __attribute__((noinline)) void hvx_clsm_gate_combine_f32(
+        float * restrict vt,
+        const float * restrict vbase,
+        const float * restrict vgo,
+        const float * restrict vao,
+        uint32_t ne0,
+        float scale) {
+    HVX_Vector * restrict       pt = (HVX_Vector *) vt;
+    const HVX_Vector * restrict pb = (const HVX_Vector *) vbase;
+    const HVX_Vector * restrict pg = (const HVX_Vector *) vgo;
+    const HVX_Vector * restrict pa = (const HVX_Vector *) vao;
+    const HVX_Vector v_scale = hvx_vec_splat_f32(scale);
+    const uint32_t nvec = ne0 / 32u;
+    #pragma clang loop unroll(disable)
+    for (uint32_t i = 0u; i < nvec; ++i) {
+        const HVX_Vector s = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(pt[i], v_scale));
+        const HVX_Vector g = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(s, pb[i]));
+        const HVX_Vector m = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(pg[i], g));
+        pt[i] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(pa[i], m));
+    }
+}
+
+static void clsm_gate_thread(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+    const struct htp_clsm_gate_ctx * ctx = (const struct htp_clsm_gate_ctx *) data;
+    const uint32_t r_per = (ctx->nrows + nth - 1u) / nth;
+    const uint32_t r0    = ith * r_per;
+    const uint32_t r1    = MIN(r0 + r_per, ctx->nrows);
+    if (r0 >= r1) {
+        return;
+    }
+
+    uint8_t * v_dyn = ctx->vtcm_work + (size_t) ith * ctx->hvx_stride;
+    uint8_t * v_go  = v_dyn + ctx->row_aligned;
+    uint8_t * v_ao  = v_go  + ctx->row_aligned;
+    dma_queue * dma_q = th->dma_q;
+    struct htp_thread_trace * tr = th->trace;
+
+    for (uint32_t r = r0; r < r1; ++r) {
+        const size_t roff = (size_t) r * ctx->row_bytes;
+        dma_queue_push(dma_q, dma_make_data(v_dyn, ctx->dyn_data + roff), ctx->row_aligned, ctx->row_bytes, ctx->row_bytes, 1);
+        dma_queue_push(dma_q, dma_make_data(v_go,  ctx->go_data  + roff), ctx->row_aligned, ctx->row_bytes, ctx->row_bytes, 1);
+        dma_queue_push(dma_q, dma_make_data(v_ao,  ctx->ao_data  + roff), ctx->row_aligned, ctx->row_bytes, ctx->row_bytes, 1);
+        dma_queue_flush(dma_q);
+
+        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) r);
+        hvx_tanh_f32_aa(v_dyn, v_dyn, ctx->ne0);
+        hvx_clsm_gate_combine_f32((float *) v_dyn, (const float *) ctx->vtcm_base_scale,
+                                  (const float *) v_go, (const float *) v_ao, ctx->ne0, ctx->scale);
+        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) r);
+
+        dma_queue_push(dma_q, dma_make_data(ctx->dst_data + roff, v_dyn), ctx->row_bytes, ctx->row_aligned, ctx->row_bytes, 1);
+        dma_queue_flush(dma_q);
+    }
+}
+
+static int op_unary_clsm_gate(struct htp_ops_context * octx) {
+    if (octx->ctx->mdev.count > 1) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+    const struct htp_tensor * dyn_g      = octx->src[0];
+    const struct htp_tensor * base_scale = octx->src[1];
+    const struct htp_tensor * go         = octx->src[2];
+    const struct htp_tensor * ao         = octx->src[3];
+    const struct htp_tensor * dst        = octx->dst;
+    if (!dyn_g || !base_scale || !go || !ao || !dst) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+    if (dyn_g->type != HTP_TYPE_F32 || base_scale->type != HTP_TYPE_F32 ||
+        go->type != HTP_TYPE_F32 || ao->type != HTP_TYPE_F32 || dst->type != HTP_TYPE_F32) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+    const uint32_t ne0   = dyn_g->ne[0];
+    const uint32_t nrows = dyn_g->ne[1] * dyn_g->ne[2] * dyn_g->ne[3];
+    if (ne0 == 0u || (ne0 & 31u) != 0u || nrows == 0u) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+    if (base_scale->ne[0] != ne0 || base_scale->ne[1] != 1u || base_scale->ne[2] != 1u || base_scale->ne[3] != 1u ||
+        !htp_tensor_is_contiguous(base_scale, (uint32_t) sizeof(float)) ||
+        !htp_tensor_is_contiguous(dyn_g, (uint32_t) sizeof(float)) ||
+        !htp_tensor_is_contiguous(go, (uint32_t) sizeof(float)) ||
+        !htp_tensor_is_contiguous(ao, (uint32_t) sizeof(float)) ||
+        !htp_tensor_is_contiguous(dst, (uint32_t) sizeof(float))) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+
+    const size_t   row_bytes   = (size_t) ne0 * sizeof(float);
+    const size_t   row_aligned = hex_round_up(row_bytes, 128);
+    const size_t   hvx_stride  = 3u * row_aligned;
+    const uint32_t max_hvx     = octx->ctx->n_hvx > 0u ? octx->ctx->n_hvx : 1u;
+    const uint32_t n_hvx       = MIN(max_hvx, nrows);
+    const size_t   total_vtcm  = row_aligned + (size_t) n_hvx * hvx_stride;
+    if (total_vtcm > octx->ctx->vtcm_size) {
+        return HTP_STATUS_VTCM_TOO_SMALL;
+    }
+    if (!htp_ops_context_set_n_hvx(octx, n_hvx)) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+
+    float scale = 0.0f;
+    memcpy(&scale, &octx->op_params[1], sizeof(float));
+
+    uint8_t * vtcm_root = (uint8_t *) octx->ctx->vtcm_base;
+    dma_queue * dma0 = octx->ctx->dma[0];
+    dma_queue_push(dma0, dma_make_data(vtcm_root, base_scale->data), row_aligned, row_bytes, row_bytes, 1);
+    dma_queue_flush(dma0);
+
+    struct htp_clsm_gate_ctx ctx = {
+        .dyn_data        = dyn_g->data,
+        .go_data         = go->data,
+        .ao_data         = ao->data,
+        .dst_data        = dst->data,
+        .vtcm_base_scale = vtcm_root,
+        .vtcm_work       = vtcm_root + row_aligned,
+        .row_bytes       = row_bytes,
+        .row_aligned     = row_aligned,
+        .hvx_stride      = hvx_stride,
+        .ne0             = ne0,
+        .nrows           = nrows,
+        .scale           = scale,
+    };
+
+    work_queue_run(octx->ctx->hvx_queue, clsm_gate_thread, &ctx, n_hvx);
+    return HTP_STATUS_OK;
+}
+
 int op_unary(struct htp_ops_context * octx) {
     if (octx->op == HTP_OP_UNARY_SOFTPLUS && octx->op_params[15] != HTP_UNARY_VARIANT_NONE) {
         return op_unary_gdn_gate_prep(octx);
+    }
+    if (octx->op == HTP_OP_UNARY_TANH && octx->op_params[15] == HTP_TANH_VARIANT_CLSM_GATE) {
+        return op_unary_clsm_gate(octx);
     }
     if (octx->op == HTP_OP_NORM && octx->op_params[15] != HTP_NORM_VARIANT_NONE) {
         return op_unary_norm_affine(octx);

@@ -480,10 +480,17 @@ static bool htp_kparams_solve_flash_attn(
                 kparams->Br                  = Br;
                 kparams->Bc                  = Bc;
                 kparams->n_kv_blocks         = (uint16_t) hmx_kv_blocks;
-                kparams->n_hvx               = (kparams->n_kv_blocks >= 3 && n_hvx >= 2) ? n_hvx : 1;
+                const bool fa_pipeline       = (kparams->n_kv_blocks >= 3 && n_hvx >= 2);
+                uint32_t   fa_n_hvx          = n_hvx;
+                size_t     fa_vtcm           = hmx_fa_compute_vtcm_usage(G, DK_pad, DV_pad, Br, Bc, fa_n_hvx, fa_pipeline, (q->type == GGML_TYPE_F32), has_mask, sinks != nullptr, n_head);
+                if (fa_vtcm > vtcm_size && fa_n_hvx > 1) {
+                    fa_n_hvx = 1;
+                    fa_vtcm  = hmx_fa_compute_vtcm_usage(G, DK_pad, DV_pad, Br, Bc, fa_n_hvx, fa_pipeline, (q->type == GGML_TYPE_F32), has_mask, sinks != nullptr, n_head);
+                }
+                kparams->n_hvx               = (uint8_t) fa_n_hvx;
                 kparams->u.hmx.g_br          = hex_align_up(G * Br, 32);
-                kparams->u.hmx.pipeline      = (kparams->n_kv_blocks >= 3 && n_hvx >= 2) ? 1 : 0;
-                kparams->vtcm_size           = hmx_fa_compute_vtcm_usage(G, DK_pad, DV_pad, Br, Bc, kparams->n_hvx, kparams->u.hmx.pipeline != 0, (q->type == GGML_TYPE_F32), has_mask, sinks != nullptr, n_head);
+                kparams->u.hmx.pipeline      = fa_pipeline ? 1 : 0;
+                kparams->vtcm_size           = (uint32_t) fa_vtcm;
                 kparams->u.hmx.mask_broadcast = (mask != nullptr && mask->ne[2] == 1) ? 1 : 0;
                 kparams->u.hmx.div_G         = init_fastdiv_values(G);
                 if (mask) {
@@ -575,7 +582,16 @@ static bool htp_kparams_solve_gated_delta_net(
     const int64_t n_seqs       = v->ne[3];
     const int64_t K            = ggml_get_op_params_i32(op, 0);
     const int32_t n_tree_nodes = ggml_get_op_params_i32(op, 3);
-    const bool    tree_verify  = (n_tree_nodes > 0);
+    const int32_t extra_flags  = ggml_get_op_params_i32(op, 6);
+    const bool    tree_verify    = (n_tree_nodes > 0);
+    const bool    no_state_out   = (extra_flags & 1) != 0;
+    const bool    readonly_query = (extra_flags & 2) != 0;
+    if ((no_state_out || readonly_query) && (tree_verify || K > 1)) {
+        return false;
+    }
+    if (readonly_query && S_v != 128) {
+        return false;
+    }
 
     if (S_v <= 0 || S_v > 128 || H <= 0 || n_tokens <= 0 || n_seqs <= 0) {
         return false;
@@ -636,13 +652,21 @@ static bool htp_kparams_solve_gated_delta_net(
         gdn_flags |= HTP_GDN_FLAG_FP16_SNAP_IN;
     }
 
-    if (dst->ne[0] != S_v * H || dst->ne[1] != n_tokens * n_seqs + S_v * n_seqs * K ||
-        dst->ne[2] != 1 || dst->ne[3] != 1) {
+    const int64_t expected_full_ne1 = n_tokens * n_seqs + S_v * n_seqs * K;
+    const bool    valid_dst_ne1     = (dst->ne[1] == expected_full_ne1) ||
+                                      ((no_state_out || readonly_query) && dst->ne[1] == n_tokens * n_seqs);
+    if (dst->ne[0] != S_v * H || !valid_dst_ne1 || dst->ne[2] != 1 || dst->ne[3] != 1) {
         return false;
     }
 
     if (tree_verify) {
         gdn_flags |= HTP_GDN_FLAG_TREE_VERIFY;
+    }
+    if (no_state_out) {
+        gdn_flags |= HTP_GDN_FLAG_NO_STATE_OUT;
+    }
+    if (readonly_query) {
+        gdn_flags |= HTP_GDN_FLAG_READONLY_QUERY;
     }
 
     const uint32_t rq3        = (uint32_t) (n_seqs / q->ne[3]);
@@ -652,6 +676,8 @@ static bool htp_kparams_solve_gated_delta_net(
     const size_t   vtcm_size  = htp_session_vtcm_size(sess);
 
     const bool can_use_hmx = !tree_verify &&
+                             !readonly_query &&
+                             !no_state_out &&
                              (opt_gdn_select >= 2) &&
                              (htp_session_n_hmx(sess) > 0) &&
                              (S_v % 64 == 0) &&
@@ -672,13 +698,20 @@ static bool htp_kparams_solve_gated_delta_net(
         kparams->vtcm_size     = (uint32_t) hmx_layout.total_bytes;
     } else {
         htp_gdn_vtcm_layout_build(&hvx_layout, (uint32_t) S_v, n_hvx);
-        if (hvx_layout.total_bytes > vtcm_size) {
+        size_t req_vtcm = hvx_layout.total_bytes;
+        if (readonly_query) {
+            if (g->ne[0] != 1) {
+                return false;
+            }
+            req_vtcm = hex_round_up(hvx_layout.total_bytes, 128) + (size_t) n_hvx * 24576u;
+        }
+        if (req_vtcm > vtcm_size) {
             return false;
         }
         kparams->kernel_type   = HTP_GDN_KERNEL_HVX_RECURRENT;
         kparams->pipeline      = 0;
         kparams->n_heads_batch = 1;
-        kparams->vtcm_size     = (uint32_t) hvx_layout.total_bytes;
+        kparams->vtcm_size     = (uint32_t) req_vtcm;
     }
 
     kparams->n_hvx               = n_hvx;
@@ -5822,7 +5855,7 @@ bool htp_kparams_solve_get_rows_head_split_f16(
     const uint32_t total_tasks = (uint32_t) N;
     const uint32_t max_threads = (std::min)(max_hvx, (std::max)((uint32_t) N, (uint32_t) (src_tail ? H : 1)));
 
-    static const uint32_t kCandChunks[] = { 32u, 16u, 8u, 4u, 2u, 1u };
+    static const uint32_t kCandChunks[] = { 64u, 32u, 16u, 8u, 4u, 2u, 1u };
     uint32_t best_chunk = 0u;
     uint32_t best_n_hvx = 0u;
     size_t   best_vtcm  = 0u;

@@ -21,6 +21,8 @@
 #include "hvx-dump.h"
 #include "hvx-copy.h"
 #include "hvx-reduce.h"
+#include "hvx-log.h"
+#include "hvx-sigmoid.h"
 #include "hvx-flash-attn.h"
 #include "htp-vtcm.h"
 #include "work-queue.h"
@@ -128,6 +130,7 @@ struct htp_fa_context {
     uint32_t qrow_start;
 
     bool is_q_fp32;
+    bool emit_qsa_stats;
 
     size_t size_q_block;
     size_t size_vkq_acc;
@@ -178,6 +181,7 @@ struct hmx_fa_context {
     // Types
     bool         is_q_fp32;
     bool         is_dst_fp32;
+    bool         emit_qsa_stats;
 
     // Dynamic block sizes
     uint32_t     Br;    // Q tokens per block (before GQA expansion)
@@ -2026,16 +2030,55 @@ static void flash_attn_ext_f16_thread(const htp_thread_t * th, unsigned int nth,
             float M = M_val[g];
             float S = S_val[g];
 
+            const uint32_t r_iq3 = fastdiv(head_ir, &factx->src0_div21);
+            const uint32_t r_iq2 = fastdiv(head_ir - r_iq3*neq2*neq1, &factx->src0_div1);
+            const uint32_t r_iq1 = (head_ir - r_iq3*neq2*neq1 - r_iq2 * neq1);
+
+            if (factx->emit_qsa_stats && sinks) {
+#ifdef HTP_OPS_CONTEXT_HAS_DSTS
+                const struct htp_tensor * dst_stats = octx->dsts[1];
+#else
+                const struct htp_tensor * dst_stats = NULL;
+#endif
+                if (dst_stats) {
+                const float s_sink = factx->spad_sinks[h];
+                float w_kv;
+                if (s_sink > M) {
+                    const float d = M - s_sink;
+                    if (d < -80.0f || !(S > 0.0f)) {
+                        w_kv = 1.0e-6f;
+                    } else {
+                        const float sm = S * expf(d);
+                        w_kv = sm / (sm + 1.0f);
+                    }
+                } else {
+                    const float d = s_sink - M;
+                    if (!(S > 0.0f)) {
+                        w_kv = 1.0e-6f;
+                    } else if (d < -80.0f) {
+                        w_kv = 1.0f - 1.0e-6f;
+                    } else {
+                        const float es = expf(d);
+                        w_kv = S / (S + es);
+                    }
+                }
+                if (w_kv < 1.0e-6f) w_kv = 1.0e-6f;
+                if (w_kv > 1.0f - 1.0e-6f) w_kv = 1.0f - 1.0e-6f;
+                const float p_sink   = 1.0f - w_kv;
+                const float lse_kv   = s_sink + logf(w_kv / p_sink);
+                const float tanh_lse = tanhf(0.1f * lse_kv);
+                float * srow = (float *) ((uint8_t *) (uintptr_t) dst_stats->data + (size_t) r_iq1 * dst_stats->nb[1]);
+                srow[r_iq2]        = p_sink;
+                srow[neq2 + r_iq2] = tanh_lse;
+                }
+            }
+
             if (sinks) {
                 S = fa_hvx_apply_sink(VKQ32, DV, M, S, factx->spad_sinks[h]);
             }
 
             const float S_inv = S == 0.0f ? 0.0f : 1.0f/S;
             hvx_scale_f32_aa((uint8_t *) VKQ32, (const uint8_t *) VKQ32, DV, S_inv);
-
-            const uint32_t r_iq3 = fastdiv(head_ir, &factx->src0_div21);
-            const uint32_t r_iq2 = fastdiv(head_ir - r_iq3*neq2*neq1, &factx->src0_div1);
-            const uint32_t r_iq1 = (head_ir - r_iq3*neq2*neq1 - r_iq2 * neq1);
 
             uint8_t * dst_ptr = (uint8_t *) dst->data + r_iq2 * dst->nb[1] + r_iq1 * dst->nb[2] + r_iq3 * dst->nb[3];
 
@@ -4015,12 +4058,114 @@ static inline HVX_Vector hvx_fa_load_sinks(const float * sinks_data, size_t idx,
         : Q6_V_vror_VR(v_src[0], byte_off);
 }
 
+static __attribute__((noinline)) void fa_emit_qsa_stats_hmx(struct hmx_fa_context * factx,
+                                                            size_t                  n_row_tiles,
+                                                            uint32_t                kv_head,
+                                                            uint32_t                q_start,
+                                                            size_t                  n_rows_g) {
+#ifdef HTP_OPS_CONTEXT_HAS_DSTS
+    const struct htp_tensor * dst_stats = factx->octx->dsts[1];
+#else
+    const struct htp_tensor * dst_stats = NULL;
+#endif
+    if (!dst_stats || !factx->sinks) {
+        return;
+    }
+    const uint32_t n_heads    = factx->n_heads;
+    const size_t   G          = factx->G;
+    const size_t   head_base  = (size_t) kv_head * G;
+    const float *  sinks_data = factx->vtcm_sinks;
+    uint8_t *      out_base   = (uint8_t *) (uintptr_t) dst_stats->data;
+    const size_t   nb1        = dst_stats->nb[1];
+
+    const HVX_Vector v_ln2        = Q6_V_vsplat_R(EXP_LOGN2);
+    const HVX_Vector v_zero       = Q6_V_vzero();
+    const HVX_Vector v_one        = hvx_vec_splat_f32(1.0f);
+    const HVX_Vector v_w_lo       = hvx_vec_splat_f32(1.0e-6f);
+    const HVX_Vector v_w_hi       = hvx_vec_splat_f32(1.0f - 1.0e-6f);
+    const HVX_Vector v_d_lo       = hvx_vec_splat_f32(-80.0f);
+    const HVX_Vector v_d_hi       = hvx_vec_splat_f32(80.0f);
+    const HVX_Vector v_01         = hvx_vec_splat_f32(0.1f);
+    const HVX_Vector v_head_sinks = (G <= 32) ? hvx_fa_load_sinks(sinks_data, head_base, G) : Q6_V_vzero();
+
+    HVX_Vector v_sink = Q6_V_vzero();
+    size_t     g_prev = SIZE_MAX;
+    size_t     q_local = 0;
+    size_t     g       = 0;
+
+    HVX_VectorAlias p_buf __attribute__((aligned(128)));
+    HVX_VectorAlias t_buf __attribute__((aligned(128)));
+
+    for (size_t i = 0; i < n_row_tiles; ++i) {
+        const size_t r0 = i * 32;
+        if (r0 >= n_rows_g) {
+            break;
+        }
+        const size_t g0 = fastmodulo(r0, G, &factx->div_G);
+        if (g0 != g_prev) {
+            const size_t rem_g = G - g0;
+            if (G <= 32) {
+                const HVX_Vector v_lo = Q6_V_vror_VR(v_head_sinks, g0 * sizeof(float));
+                const HVX_Vector v_hi = Q6_V_vror_VR(v_head_sinks, 128 - rem_g * sizeof(float));
+                v_sink = Q6_V_vmux_QVV(Q6_Q_vsetq2_R(rem_g * sizeof(float)), v_lo, v_hi);
+                for (size_t len = G; len < 32; len <<= 1) {
+                    const HVX_VectorPred q_keep    = Q6_Q_vsetq_R(len * sizeof(float));
+                    const HVX_Vector     v_shifted = Q6_V_vror_VR(v_sink, 128 - len * sizeof(float));
+                    v_sink = Q6_V_vmux_QVV(q_keep, v_sink, v_shifted);
+                }
+            } else if (rem_g >= 32) {
+                v_sink = hvx_fa_load_sinks(sinks_data, head_base + g0, 32);
+            } else {
+                const HVX_Vector v_lo = hvx_fa_load_sinks(sinks_data, head_base + g0, rem_g);
+                const HVX_Vector v_hi = hvx_fa_load_sinks(sinks_data, head_base, 32 - rem_g);
+                v_sink = Q6_V_vmux_QVV(Q6_Q_vsetq_R(rem_g * sizeof(float)), v_lo, Q6_V_vror_VR(v_hi, 128 - rem_g * sizeof(float)));
+            }
+            g_prev = g0;
+        }
+
+        const HVX_Vector v_l = factx->vtcm_l_vec[i];
+        const HVX_Vector v_m = factx->vtcm_m_vec[i];
+        HVX_Vector v_d = HVX_OP_SUB_F32(v_sink, HVX_OP_MUL_F32(v_m, v_ln2));
+        v_d = Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(v_d, v_d_lo), v_d_hi);
+        const HVX_Vector v_st   = hvx_vec_exp_f32(v_d);
+        const HVX_Vector v_ltot = HVX_OP_ADD_F32(v_l, v_st);
+        const HVX_VectorPred q_lpos = Q6_Q_vcmp_gt_VsfVsf(v_l, v_zero);
+        HVX_Vector v_w = Q6_V_vmux_QVV(q_lpos, HVX_OP_MUL_F32(v_l, hvx_vec_inverse_f32(v_ltot)), v_zero);
+        v_w = Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(v_w, v_w_lo), v_w_hi);
+        const HVX_Vector v_p   = HVX_OP_SUB_F32(v_one, v_w);
+        const HVX_Vector v_rat = HVX_OP_MUL_F32(v_w, hvx_vec_inverse_f32(v_p));
+        const HVX_Vector v_lse = HVX_OP_ADD_F32(v_sink, hvx_vec_log_f32(v_rat));
+        const HVX_Vector v_t   = hvx_vec_tanh_f32(HVX_OP_MUL_F32(v_lse, v_01));
+
+        p_buf.v = v_p;
+        t_buf.v = v_t;
+
+        const size_t n_valid = hex_smin((size_t) 32, n_rows_g - r0);
+        for (size_t k = 0; k < n_valid; ++k) {
+            const size_t h = head_base + g;
+            const size_t t = (size_t) q_start + q_local;
+            float * row = (float *) (out_base + t * nb1);
+            row[h]           = p_buf.fp32[k];
+            row[n_heads + h] = t_buf.fp32[k];
+            if (++g == G) {
+                g = 0;
+                q_local++;
+            }
+        }
+    }
+}
+
 static __attribute__((noinline)) void fa_build_d_diag_inv_l(struct hmx_fa_context * factx,
                                                             size_t                  n_row_tiles,
                                                             size_t                  n_row_tiles_g_br,
                                                             uint32_t                kv_head,
+                                                            uint32_t                q_start,
                                                             size_t                  n_rows_g) {
     (void) n_row_tiles_g_br;
+
+    if (factx->emit_qsa_stats && factx->sinks) {
+        fa_emit_qsa_stats_hmx(factx, n_row_tiles, kv_head, q_start, n_rows_g);
+    }
 
     // sinks: l += exp(sink - m * ln2) in f32, m and l are in the log2 domain
     if (factx->sinks) {
@@ -4792,7 +4937,7 @@ static __attribute__((noinline)) void fa_hmx_run_sparse_subblock(
             hmx_queue_push(hmx_q, hmx_queue_make_desc(hmx_fa_o_update_worker, &ou_job[0]));
 
             htp_trace_event_start(tr_hvx, HTP_TRACE_EVT_HVX_O_PROC, (uint16_t) sub_q);
-            fa_build_d_diag_inv_l(factx, n_row_tiles, n_row_tiles_g_br, kv_head, n_rows_g);
+            fa_build_d_diag_inv_l(factx, n_row_tiles, n_row_tiles_g_br, kv_head, sub_q, n_rows_g);
             htp_trace_event_stop(tr_hvx, HTP_TRACE_EVT_HVX_O_PROC, (uint16_t) sub_q);
             hmx_queue_pop(hmx_q);
 
@@ -4915,6 +5060,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
     factx.n_kv_blocks    = kparams->n_kv_blocks;
     factx.is_q_fp32      = (q->type == HTP_TYPE_F32);
     factx.is_dst_fp32    = (dst->type == HTP_TYPE_F32);
+    factx.emit_qsa_stats = (kparams->flags & HTP_FA_FLAG_QSA_STATS) != 0;
     factx.pipeline       = (kparams->u.hmx.pipeline != 0);
     factx.mask_broadcast = (kparams->u.hmx.mask_broadcast != 0);
     if (mask) {
@@ -5451,7 +5597,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
 
                         // Overlapped: run HVX build diag inv L while HMX is busy executing the update
                         htp_trace_event_start(tr_hvx, HTP_TRACE_EVT_HVX_O_PROC, (uint16_t) q_start);
-                        fa_build_d_diag_inv_l(&factx, n_row_tiles, n_row_tiles_g_br, kv_head, n_rows_g);
+                        fa_build_d_diag_inv_l(&factx, n_row_tiles, n_row_tiles_g_br, kv_head, q_start, n_rows_g);
                         htp_trace_event_stop(tr_hvx, HTP_TRACE_EVT_HVX_O_PROC, (uint16_t) q_start);
                         hmx_queue_pop(hmx_q);
 
@@ -5559,7 +5705,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                             if (step + 1 == n_active_blocks) {
                                 // Overlapped: run HVX build diag inv L while HMX is busy executing the update
                                 htp_trace_event_start(tr_hvx, HTP_TRACE_EVT_HVX_O_PROC, (uint16_t) q_start);
-                                fa_build_d_diag_inv_l(&factx, n_row_tiles, n_row_tiles_g_br, kv_head, n_rows_g);
+                                fa_build_d_diag_inv_l(&factx, n_row_tiles, n_row_tiles_g_br, kv_head, q_start, n_rows_g);
                                 htp_trace_event_stop(tr_hvx, HTP_TRACE_EVT_HVX_O_PROC, (uint16_t) q_start);
                             }
                             hmx_queue_pop(ctx->hmx_queue);
@@ -5569,6 +5715,18 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
 
                         buf_idx = 1 - buf_idx;
                     }
+                }
+
+                // All-masked / empty-KV fallback: fa_build_d_diag_inv_l did not run, so emit
+                // all-masked QSA stats (w_kv=1e-6, p_sink=1-1e-6) explicitly so dsts[1] is never stale.
+                if (n_active_blocks == 0 && factx.emit_qsa_stats && factx.sinks) {
+                    const HVX_Vector v_zero = Q6_V_vzero();
+                    const HVX_Vector v_mneg = hvx_vec_splat_f32(HTP_FA_M_INITIAL_VAL);
+                    for (size_t i = 0; i < n_row_tiles; ++i) {
+                        factx.vtcm_l_vec[i] = v_zero;
+                        factx.vtcm_m_vec[i] = v_mneg;
+                    }
+                    fa_emit_qsa_stats_hmx(&factx, n_row_tiles, kv_head, q_start, n_rows_g);
                 }
 
                 // Enqueue DMAs for the next kv_head early so they overlap with O-PROC
@@ -5650,6 +5808,20 @@ int op_flash_attn_ext(struct htp_ops_context * octx) {
         return HTP_STATUS_NO_SUPPORT;
     }
 
+    if ((kparams->flags & HTP_FA_FLAG_QSA_STATS) != 0) {
+#ifdef HTP_OPS_CONTEXT_HAS_DSTS
+        const struct htp_tensor * dst_stats = octx->dsts[1];
+#else
+        const struct htp_tensor * dst_stats = NULL;
+#endif
+        if (!dst_stats || !octx->src[4] || dst_stats->type != HTP_TYPE_F32 ||
+            htp_tensor_is_extended(dst_stats) || q->ne[3] != 1 ||
+            dst_stats->ne[0] != 2 * q->ne[2] || dst_stats->ne[1] != q->ne[1] ||
+            dst_stats->ne[2] != 1 || dst_stats->ne[3] != 1) {
+            return HTP_STATUS_NO_SUPPORT;
+        }
+    }
+
     if (!htp_ops_context_set_n_hvx(octx, kparams->n_hvx)) {
         return HTP_STATUS_INVAL_PARAMS;
     }
@@ -5677,6 +5849,7 @@ int op_flash_attn_ext(struct htp_ops_context * octx) {
     }
 
     factx.is_q_fp32 = (q->type == HTP_TYPE_F32);
+    factx.emit_qsa_stats = (kparams->flags & HTP_FA_FLAG_QSA_STATS) != 0;
     factx.size_q_row_padded = kparams->u.hvx.size_q_row_padded;
     factx.size_k_row_padded = kparams->u.hvx.size_k_row_padded;
     factx.size_v_row_padded = kparams->u.hvx.size_v_row_padded;
