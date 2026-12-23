@@ -2082,7 +2082,9 @@ public:
             bool    use_ext_clsm,
             bool    has_gdn_state,
             bool    use_host_embd,
-            bool    valid_prev_graph)
+            bool    valid_prev_graph,
+            int32_t qsa_rot_k_n,
+            int32_t qsa_rot_v_n)
         : state(state),
           n_layer(n_layer),
           n_embd(n_embd),
@@ -2093,7 +2095,9 @@ public:
           use_ext_clsm(use_ext_clsm),
           has_gdn_state(has_gdn_state),
           use_host_embd(use_host_embd),
-          valid_prev_graph(valid_prev_graph) {}
+          valid_prev_graph(valid_prev_graph),
+          qsa_rot_k_n(qsa_rot_k_n),
+          qsa_rot_v_n(qsa_rot_v_n) {}
 
     void set_input(const llama_ubatch * ubatch) override {
         GGML_UNUSED(ubatch);
@@ -2333,7 +2337,9 @@ public:
                params.dspine_qsa_n_kv      == qsa_n_kv &&
                params.dspine_use_ext_clsm  == use_ext_clsm &&
                params.dspine_has_gdn_state == has_gdn_state &&
-               params.dspine_use_host_embd == use_host_embd;
+               params.dspine_use_host_embd == use_host_embd &&
+               params.dspine_qsa_rot_k_n   == qsa_rot_k_n &&
+               params.dspine_qsa_rot_v_n   == qsa_rot_v_n;
     }
 
     const llama_dspine_step_state * state;
@@ -2347,6 +2353,8 @@ public:
     const bool    has_gdn_state;
     const bool    use_host_embd;
     const bool    valid_prev_graph;
+    const int32_t qsa_rot_k_n;
+    const int32_t qsa_rot_v_n;
 
     ggml_tensor * t_anc_tok    = nullptr; // I32 [1] (when !use_host_embd)
     ggml_tensor * t_raw_e_a    = nullptr; // F32 [n_embd, 1] (when use_host_embd)
@@ -2798,9 +2806,21 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
     const bool htp_gdn_direct = !use_ext && has_gdn && tgt_recr != nullptr && s0_ref != nullptr &&
                                 dspine_same_htp_dev(model.layers[0].wq, s0_ref);
 
+    const bool    use_qsa_rot_k  = !use_ext && qsa_n_kv > 0 && params.dspine_qsa_rot_k_n > 0;
+    const bool    use_qsa_rot_v  = !use_ext && qsa_n_kv > 0 && params.dspine_qsa_rot_v_n > 0;
+    ggml_tensor * t_qsa_rot_k    = use_qsa_rot_k ? st.t_qsa_rot_k : nullptr;
+    ggml_tensor * t_qsa_rot_v    = use_qsa_rot_v ? st.t_qsa_rot_v : nullptr;
+    if (use_qsa_rot_k) {
+        GGML_ASSERT(t_qsa_rot_k != nullptr && t_qsa_rot_k->ne[0] == params.dspine_qsa_rot_k_n);
+    }
+    if (use_qsa_rot_v) {
+        GGML_ASSERT(t_qsa_rot_v != nullptr && t_qsa_rot_v->ne[0] == params.dspine_qsa_rot_v_n);
+    }
+
     // --- 0. Graph Inputs ---
     auto inp = std::make_unique<llm_graph_input_dspine>(
-            &st, n_layer, H, B, qsa_n_kv, qsp_nh, tail_nh, use_ext, has_gdn, use_host_embd, valid_prev_graph);
+            &st, n_layer, H, B, qsa_n_kv, qsp_nh, tail_nh, use_ext, has_gdn, use_host_embd, valid_prev_graph,
+            params.dspine_qsa_rot_k_n, params.dspine_qsa_rot_v_n);
 
     if (use_host_embd) {
         inp->t_raw_e_a = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, H, 1);
@@ -3033,6 +3053,18 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
                 ext_factor, attn_factor, beta_fast, beta_slow);
         ggml_tensor * V_blk = ggml_reshape_3d(ctx0, ggml_mul_mat(ctx0, layer.wv, kv_in), n_hd, n_head_kv, B);
 
+        // When target KV cache uses Hadamard rotation (e.g. quantized Q8_0/Q4_0 KV), K_pre/V_pre
+        // fetched from tgt_kv->get_{k,v}_raw() are already stored as H_k*K_pre / H_v*V_pre.
+        // Rotate draft Q, K_blk, V_blk into the same Hadamard basis so K_pre/V_pre stay untouched
+        // (preserving 100% fused HTP_GET_ROWS_KERNEL_HEAD_SPLIT_F16 and HTP_FUSE_FA_QSA_STATS).
+        if (t_qsa_rot_k != nullptr) {
+            Q     = llama_mul_mat_hadamard(ctx0, Q,     t_qsa_rot_k);
+            K_blk = llama_mul_mat_hadamard(ctx0, K_blk, t_qsa_rot_k);
+        }
+        if (t_qsa_rot_v != nullptr) {
+            V_blk = llama_mul_mat_hadamard(ctx0, V_blk, t_qsa_rot_v);
+        }
+
         ggml_tensor * K_pre = nullptr;
         ggml_tensor * V_pre = nullptr;
         if (qsa_n_kv > 0) {
@@ -3155,6 +3187,12 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
             }
 
             O_flat = ggml_reshape_2d(ctx0, ggml_cont(ctx0, ggml_permute(ctx0, O_sink, 0, 2, 1, 3)), n_hd * n_head, B);
+        }
+
+        // Unrotate V-side attention output after QSA stats (orthogonal H_v preserves ||O||_2 so
+        // HTP_FUSE_FA_QSA_STATS stays exact, and H_v^2 = I restores unrotated [n_hd * n_head, B]).
+        if (t_qsa_rot_v != nullptr) {
+            O_flat = llama_mul_mat_hadamard(ctx0, O_flat, t_qsa_rot_v);
         }
 
         ggml_tensor * ao_heads = ggml_mul(ctx0, O_flat, ggml_sigmoid(ctx0, Q_gate));
@@ -3970,6 +4008,119 @@ bool llama_context::dspine_ensure_tok_embd_dev(const llama_model * model_tgt) {
     return true;
 }
 
+bool llama_context::dspine_ensure_qsa_rot_tensors(const llama_kv_cache * tgt_kv) {
+    auto & st = dspine_step_state;
+    const int32_t want_k_n = tgt_kv ? tgt_kv->get_attn_rot_k_n() : 0;
+    const int32_t want_v_n = tgt_kv ? tgt_kv->get_attn_rot_v_n() : 0;
+
+    if (want_k_n <= 0 && want_v_n <= 0) {
+        if (st.t_qsa_rot_k != nullptr || st.t_qsa_rot_v != nullptr || st.qsa_rot_buf != nullptr) {
+            synchronize();
+            graph_cache_invalidate();
+            st.t_qsa_rot_k        = nullptr;
+            st.t_qsa_rot_v        = nullptr;
+            st.qsa_rot_buf.reset();
+            st.qsa_rot_ctx.reset();
+            st.qsa_rot_cached_k_n = 0;
+            st.qsa_rot_cached_v_n = 0;
+            st.qsa_rot_tgt_kv     = nullptr;
+        }
+        return true;
+    }
+
+    const int64_t n_hd = model.hparams.n_embd_head_k();
+    if ((want_k_n > 0 && (n_hd % want_k_n != 0)) ||
+        (want_v_n > 0 && (n_hd % want_v_n != 0))) {
+        LLAMA_LOG_ERROR("%s: target KV Hadamard rotation size (k=%d, v=%d) does not divide draft n_embd_head=%" PRId64 "\n",
+                __func__, want_k_n, want_v_n, n_hd);
+        return false;
+    }
+
+    if (st.qsa_rot_tgt_kv == tgt_kv &&
+        st.qsa_rot_cached_k_n == want_k_n &&
+        st.qsa_rot_cached_v_n == want_v_n &&
+        (want_k_n == 0 || st.t_qsa_rot_k != nullptr) &&
+        (want_v_n == 0 || st.t_qsa_rot_v != nullptr)) {
+        return true;
+    }
+
+    const float * h_k = (want_k_n > 0) ? tgt_kv->get_attn_rot_hadamard(want_k_n) : nullptr;
+    const float * h_v = (want_v_n > 0) ? tgt_kv->get_attn_rot_hadamard(want_v_n) : nullptr;
+    if ((want_k_n > 0 && h_k == nullptr) || (want_v_n > 0 && h_v == nullptr)) {
+        LLAMA_LOG_ERROR("%s: missing precomputed Hadamard matrix in target KV cache (k=%d, v=%d)\n",
+                __func__, want_k_n, want_v_n);
+        return false;
+    }
+
+    if (st.t_qsa_rot_k != nullptr || st.t_qsa_rot_v != nullptr || st.qsa_rot_buf != nullptr) {
+        synchronize();
+        graph_cache_invalidate();
+    }
+    st.t_qsa_rot_k        = nullptr;
+    st.t_qsa_rot_v        = nullptr;
+    st.qsa_rot_buf.reset();
+    st.qsa_rot_ctx.reset();
+    st.qsa_rot_cached_k_n = 0;
+    st.qsa_rot_cached_v_n = 0;
+    st.qsa_rot_tgt_kv     = nullptr;
+
+    ggml_backend_dev_t dev = model.dev_layer(0);
+    ggml_backend_buffer_type_t buft = dev
+        ? ggml_backend_dev_buffer_type(dev)
+        : ((!model.layers.empty() && model.layers[0].wq && model.layers[0].wq->buffer)
+            ? ggml_backend_buffer_get_type(model.layers[0].wq->buffer)
+            : ggml_backend_cpu_buffer_type());
+
+    ggml_init_params rot_init = { ggml_tensor_overhead() * 4, nullptr, /*no_alloc=*/ true };
+    st.qsa_rot_ctx.reset(ggml_init(rot_init));
+    if (!st.qsa_rot_ctx) {
+        return false;
+    }
+
+    ggml_tensor * tk = nullptr;
+    ggml_tensor * tv = nullptr;
+    if (want_k_n > 0) {
+        tk = ggml_new_tensor_2d(st.qsa_rot_ctx.get(), GGML_TYPE_F32, want_k_n, want_k_n);
+        // Prefix with "cache_" so backends that auto-tile weights keep this flat F32.
+        ggml_set_name(tk, "cache_dspine_qsa_rot_k");
+    }
+    if (want_v_n > 0) {
+        if (want_v_n == want_k_n && tk != nullptr) {
+            tv = tk;
+        } else {
+            tv = ggml_new_tensor_2d(st.qsa_rot_ctx.get(), GGML_TYPE_F32, want_v_n, want_v_n);
+            ggml_set_name(tv, "cache_dspine_qsa_rot_v");
+        }
+    }
+
+    st.qsa_rot_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(st.qsa_rot_ctx.get(), buft));
+    if (!st.qsa_rot_buf) {
+        st.qsa_rot_ctx.reset();
+        LLAMA_LOG_ERROR("%s: failed to allocate QSA Hadamard rotation buffer on %s\n",
+                __func__, ggml_backend_buft_name(buft));
+        return false;
+    }
+    ggml_backend_buffer_set_usage(st.qsa_rot_buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    if (tk != nullptr) {
+        ggml_backend_tensor_set(tk, h_k, 0, ggml_nbytes(tk));
+    }
+    if (tv != nullptr && tv != tk) {
+        ggml_backend_tensor_set(tv, h_v, 0, ggml_nbytes(tv));
+    }
+
+    st.t_qsa_rot_k        = tk;
+    st.t_qsa_rot_v        = tv;
+    st.qsa_rot_cached_k_n = want_k_n;
+    st.qsa_rot_cached_v_n = want_v_n;
+    st.qsa_rot_tgt_kv     = tgt_kv;
+
+    LLAMA_LOG_INFO("%s: staged persistent QSA Hadamard rotation tensors (k=%d, v=%d, buft=%s, %.1f KiB)\n",
+            __func__, want_k_n, want_v_n, ggml_backend_buft_name(buft),
+            (double) ggml_backend_buffer_get_size(st.qsa_rot_buf.get()) / 1024.0);
+    return true;
+}
+
 int32_t llama_context::dspine_draft_step(
         const llama_dspine_step_input * inp,
         llama_token                   * out_tokens,
@@ -4114,6 +4265,8 @@ int32_t llama_context::dspine_draft_step(
         st.has_gdn_state = (inp->gdn_s_ext[0] != nullptr || inp->gdn_s_ext[1] != nullptr);
         st.gdn_from_snap = false;
         st.gdn_cell      = 0;
+        st.qsa_rot_k_n   = 0;
+        st.qsa_rot_v_n   = 0;
     } else {
         GGML_ASSERT(cparams.ctx_other != nullptr);
         // Ensure target deferred GDN state is flushed before reading s_l
@@ -4134,6 +4287,13 @@ int32_t llama_context::dspine_draft_step(
             st.active = false;
             return 0;
         }
+
+        if (!dspine_ensure_qsa_rot_tensors(tgt_kv)) {
+            st.active = false;
+            return -1;
+        }
+        st.qsa_rot_k_n = tgt_kv->get_attn_rot_k_n();
+        st.qsa_rot_v_n = tgt_kv->get_attn_rot_v_n();
 
         bool have_explicit_qsa = (inp->qsa_n_kv >= 0);
         for (int li = 0; have_explicit_qsa && li < n_layer; ++li) {
@@ -4417,6 +4577,14 @@ bool llama_dspine_warmup(struct llama_context * ctx_dft) {
 
     const bool has_bridge = (m.hparams.dspine_bridge_hops > 0 && m.dspine.bridge_core_ids != nullptr && !st.env_cfg.no_bridge_ovr);
     const bool has_tail   = (m.hparams.dspine_tail_steps > 0 && m.dspine.tail_h_norm != nullptr && st.env_cfg.tail_steps_ovr != 0);
+
+    // Pre-stage QSA Hadamard rotation matrices if target uses quantized KV with attn_rot enabled
+    // (0 bytes when disabled).
+    if (auto * mem_hyb = dynamic_cast<const llama_memory_hybrid_idx *>(cp.ctx_other->get_memory())) {
+        if (const auto * tgt_kv = mem_hyb->get_mem_attn()) {
+            ctx_dft->dspine_ensure_qsa_rot_tensors(tgt_kv);
+        }
+    }
 
     // Zero-overhead CLSM-DFlash path: when both Bridge and Tail are disabled and target tok_embd
     // is host-readable, we dequantize the single anchor row on host (zero ION RAM, zero warmup cost).

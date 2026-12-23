@@ -70,6 +70,18 @@ struct llama_dspine_step_state {
     bool         gdn_from_snap = false;
     int32_t      gdn_cell      = -1;
     int32_t      qsa_fa_mode   = 1;
+    int32_t      qsa_rot_k_n   = 0;
+    int32_t      qsa_rot_v_n   = 0;
+
+    // Persistent QSA Hadamard rotation matrices staged once on draft layer-0 backend
+    // (0 bytes when target KV cache has attn_rot_k == false && attn_rot_v == false)
+    ggml_context_ptr             qsa_rot_ctx;
+    ggml_backend_buffer_ptr      qsa_rot_buf;
+    ggml_tensor *                t_qsa_rot_k        = nullptr; // F32 [nrot_k, nrot_k]
+    ggml_tensor *                t_qsa_rot_v        = nullptr; // F32 [nrot_v, nrot_v]
+    int32_t                      qsa_rot_cached_k_n = 0;
+    int32_t                      qsa_rot_cached_v_n = 0;
+    const class llama_kv_cache * qsa_rot_tgt_kv     = nullptr;
 
     // Persistent QSP-Bridge core tables materialized once on draft weight backend (zero per-step gather/transpose)
     ggml_context_ptr        core_ctx;
@@ -378,6 +390,7 @@ struct llama_context {
     const llama_dspine_step_state & dspine_step() const { return dspine_step_state; }
     bool    dspine_ensure_core_cache(const llama_model * model_tgt);
     bool    dspine_ensure_tok_embd_dev(const llama_model * model_tgt);
+    bool    dspine_ensure_qsa_rot_tensors(const class llama_kv_cache * tgt_kv);
     int32_t dspine_draft_step(const llama_dspine_step_input * inp, llama_token * out_tokens, int32_t max_out);
 
     // DFlash2 direct host chain selector
