@@ -1172,7 +1172,8 @@ static int op_get_rows_mean_pool(struct htp_ops_context * octx, const struct htp
             case HTP_TYPE_Q1_0: dequant_fn = hvx_dequantize_row_flat_q1_0_f32; break;
             case HTP_TYPE_Q2_0: dequant_fn = hvx_dequantize_row_flat_q2_0_f32; break;
             case HTP_TYPE_Q8_0: dequant_fn = hvx_dequantize_row_flat_q8_0_f32; break;
-            case HTP_TYPE_Q4_0: dequant_fn = hvx_dequantize_row_flat_q4_0_f32; break;
+            case HTP_TYPE_Q4_0:   dequant_fn = hvx_dequantize_row_flat_q4_0_f32;   break;
+            case HTP_TYPE_IQ4_NL: dequant_fn = hvx_dequantize_row_flat_iq4_nl_f32; break;
             case HTP_TYPE_Q4_K: dequant_fn = hvx_dequantize_row_flat_q4_k_f32; break;
             case HTP_TYPE_Q5_K: dequant_fn = hvx_dequantize_row_flat_q5_k_f32; break;
             case HTP_TYPE_Q6_K: dequant_fn = hvx_dequantize_row_flat_q6_k_f32; break;
@@ -1894,7 +1895,8 @@ static int op_get_rows_transpose(struct htp_ops_context * octx, const struct htp
             case HTP_TYPE_Q1_0: compute_tiled = hvx_dequantize_row_tiled_q1_0_f32; break;
             case HTP_TYPE_Q2_0: compute_tiled = hvx_dequantize_row_tiled_q2_0_f32; break;
             case HTP_TYPE_Q8_0: compute_tiled = hvx_dequantize_row_tiled_q8_0_f32; break;
-            case HTP_TYPE_Q4_0: compute_tiled = hvx_dequantize_row_tiled_q4_0_f32; break;
+            case HTP_TYPE_Q4_0:   compute_tiled = hvx_dequantize_row_tiled_q4_0_f32;   break;
+            case HTP_TYPE_IQ4_NL: compute_tiled = hvx_dequantize_row_tiled_iq4_nl_f32; break;
             case HTP_TYPE_Q4_K: compute_tiled = hvx_dequantize_row_tiled_q4_k_f32; break;
             case HTP_TYPE_Q5_K: compute_tiled = hvx_dequantize_row_tiled_q5_k_f32; break;
             case HTP_TYPE_Q6_K: compute_tiled = hvx_dequantize_row_tiled_q6_k_f32; break;
@@ -1911,7 +1913,8 @@ static int op_get_rows_transpose(struct htp_ops_context * octx, const struct htp
             case HTP_TYPE_Q1_0: compute_flat = hvx_dequantize_row_flat_q1_0_f32; break;
             case HTP_TYPE_Q2_0: compute_flat = hvx_dequantize_row_flat_q2_0_f32; break;
             case HTP_TYPE_Q8_0: compute_flat = hvx_dequantize_row_flat_q8_0_f32; break;
-            case HTP_TYPE_Q4_0: compute_flat = hvx_dequantize_row_flat_q4_0_f32; break;
+            case HTP_TYPE_Q4_0:   compute_flat = hvx_dequantize_row_flat_q4_0_f32;   break;
+            case HTP_TYPE_IQ4_NL: compute_flat = hvx_dequantize_row_flat_iq4_nl_f32; break;
             case HTP_TYPE_Q4_K: compute_flat = hvx_dequantize_row_flat_q4_k_f32; break;
             case HTP_TYPE_Q5_K: compute_flat = hvx_dequantize_row_flat_q5_k_f32; break;
             case HTP_TYPE_Q6_K: compute_flat = hvx_dequantize_row_flat_q6_k_f32; break;
@@ -2596,7 +2599,8 @@ int op_get_rows(struct htp_ops_context * octx) {
                 case HTP_TYPE_Q1_0: grctx.compute_tiled = hvx_dequantize_row_tiled_q1_0_f32; break;
                 case HTP_TYPE_Q2_0: grctx.compute_tiled = hvx_dequantize_row_tiled_q2_0_f32; break;
                 case HTP_TYPE_Q8_0: grctx.compute_tiled = hvx_dequantize_row_tiled_q8_0_f32; break;
-                case HTP_TYPE_Q4_0: grctx.compute_tiled = hvx_dequantize_row_tiled_q4_0_f32; break;
+                case HTP_TYPE_Q4_0:   grctx.compute_tiled = hvx_dequantize_row_tiled_q4_0_f32;   break;
+                case HTP_TYPE_IQ4_NL: grctx.compute_tiled = hvx_dequantize_row_tiled_iq4_nl_f32; break;
                 case HTP_TYPE_Q4_K: grctx.compute_tiled = hvx_dequantize_row_tiled_q4_k_f32; break;
                 case HTP_TYPE_Q5_K: grctx.compute_tiled = hvx_dequantize_row_tiled_q5_k_f32; break;
                 case HTP_TYPE_Q6_K: grctx.compute_tiled = hvx_dequantize_row_tiled_q6_k_f32; break;
@@ -2613,7 +2617,8 @@ int op_get_rows(struct htp_ops_context * octx) {
                 case HTP_TYPE_Q1_0: grctx.compute_flat = hvx_dequantize_row_flat_q1_0_f32; break;
                 case HTP_TYPE_Q2_0: grctx.compute_flat = hvx_dequantize_row_flat_q2_0_f32; break;
                 case HTP_TYPE_Q8_0: grctx.compute_flat = hvx_dequantize_row_flat_q8_0_f32; break;
-                case HTP_TYPE_Q4_0: grctx.compute_flat = hvx_dequantize_row_flat_q4_0_f32; break;
+                case HTP_TYPE_Q4_0:   grctx.compute_flat = hvx_dequantize_row_flat_q4_0_f32;   break;
+                case HTP_TYPE_IQ4_NL: grctx.compute_flat = hvx_dequantize_row_flat_iq4_nl_f32; break;
                 case HTP_TYPE_Q4_K: grctx.compute_flat = hvx_dequantize_row_flat_q4_k_f32; break;
                 case HTP_TYPE_Q5_K: grctx.compute_flat = hvx_dequantize_row_flat_q5_k_f32; break;
                 case HTP_TYPE_Q6_K: grctx.compute_flat = hvx_dequantize_row_flat_q6_k_f32; break;

@@ -117,7 +117,7 @@ struct htp_mm_context {
          const void * restrict vy0, const void * restrict vy1, uint32_t valid_rows,
          const float * restrict sz0, const float * restrict sz1);
 
-    // Optional 4-row tiled dot (Q2_K, Q3_K, Q4_0, Q4_1/Q4_K, Q5_K, Q6_K): reuses weight unpack across four activation rows.
+    // Optional 4-row tiled dot (Q2_K, Q3_K, IQ3_XXS, Q4_0, IQ4_NL, Q4_1/Q4_K, Q5_K, Q6_K, Q8_0): reuses weight unpack across four activation rows.
     // Default is NULL, in which case the 32x2 + 32x1 path is used.
     // use_32x4_for_3 controls whether a 3-row remainder dispatches to 32x4 with a dummy 4th row
     // (faster on Q4_0/Q4_K/Q5_K) or falls through to 32x2 + 32x1 (faster on Q2_K/Q3_K/Q6_K).
@@ -3394,9 +3394,11 @@ static int hvx_mm_init_tiled_vec_dot(struct htp_mm_context * mmctx, enum htp_dat
             mmctx->vec_dot_32x2 = tiled_vec_dot_q2_0_32x2;
             return 0;
         case HTP_TYPE_IQ4_NL:
-            mmctx->type         = "iq4nl_tiled-f32";
-            mmctx->vec_dot_32x1 = tiled_vec_dot_iq4nl_32x1;
-            mmctx->vec_dot_32x2 = tiled_vec_dot_iq4nl_32x2;
+            mmctx->type           = "iq4nl_tiled-f32";
+            mmctx->vec_dot_32x1   = tiled_vec_dot_iq4nl_32x1;
+            mmctx->vec_dot_32x2   = tiled_vec_dot_iq4nl_32x2;
+            mmctx->vec_dot_32x4   = enable_32x4 ? tiled_vec_dot_iq4nl_32x4 : NULL;
+            mmctx->use_32x4_for_3 = enable_32x4;
             return 0;
         case HTP_TYPE_MXFP4:
             mmctx->type         = "mxfp4_tiled-f32";
