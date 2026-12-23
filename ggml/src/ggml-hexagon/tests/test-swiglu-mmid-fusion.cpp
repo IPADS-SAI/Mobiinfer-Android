@@ -83,8 +83,9 @@ bool htp_kparams_solve_mmidnx(const struct ggml_hexagon_session *, const struct 
 bool htp_kparams_solve_repeat_get_rows(const struct ggml_hexagon_session *, const struct ggml_tensor *, const struct ggml_tensor *, const struct ggml_tensor *, struct htp_get_rows_kernel_params *) { return false; }
 bool htp_kparams_solve_get_rows_mean_pool(const struct ggml_hexagon_session *, const struct ggml_tensor *, const struct ggml_tensor *, const struct ggml_tensor *, uint32_t, float, struct htp_get_rows_kernel_params *) { return false; }
 bool htp_kparams_solve_get_rows_expand_add(const struct ggml_hexagon_session *, const struct ggml_tensor *, const struct ggml_tensor *, const struct ggml_tensor *, const struct ggml_tensor *, struct htp_get_rows_kernel_params *) { return false; }
+bool htp_kparams_solve_get_rows_transpose(const struct ggml_hexagon_session *, const struct ggml_tensor *, const struct ggml_tensor *, const struct ggml_tensor *, struct htp_get_rows_kernel_params *) { return false; }
 bool htp_kparams_solve_lightning_indexer_ex(const struct ggml_hexagon_session *, const struct ggml_tensor *, const struct ggml_tensor *, const struct ggml_tensor *, const struct ggml_tensor *, const struct ggml_tensor *, uint8_t, struct htp_lid_kernel_params *) { return false; }
-bool htp_kparams_solve_top_k_mask(const struct ggml_hexagon_session *, const struct ggml_tensor *, const struct ggml_tensor *, const struct ggml_tensor *, const struct ggml_tensor *, const struct ggml_tensor *, const struct ggml_tensor *, struct htp_top_k_mask_kernel_params *) { return false; }
+bool htp_kparams_solve_top_k_mask(const struct ggml_hexagon_session *, const struct ggml_tensor *, const struct ggml_tensor *, const struct ggml_tensor *, const struct ggml_tensor *, const struct ggml_tensor *, const struct ggml_tensor *, struct htp_top_k_mask_kernel_params *, bool) { return false; }
 
 extern "C" {
 
@@ -191,6 +192,7 @@ enum ggml_unary_op ggml_get_unary_op(const struct ggml_tensor * tensor) {
     return (enum ggml_unary_op) tensor->op_params[0];
 }
 
+bool ggml_is_view(const ggml_tensor * t) { return ggml_impl_is_view(t); }
 const char * ggml_backend_buffer_name(ggml_backend_buffer_t) { return "HTP0"; }
 enum ggml_backend_buffer_usage ggml_backend_buffer_get_usage(ggml_backend_buffer_t) { return GGML_BACKEND_BUFFER_USAGE_COMPUTE; }
 bool ggml_backend_buft_is_host(ggml_backend_buffer_type_t) { return false; }

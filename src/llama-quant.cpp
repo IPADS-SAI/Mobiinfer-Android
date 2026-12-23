@@ -321,6 +321,10 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
     // NOTE: can't use LLM_TN here because the layer number is not known
     quantize &= name.find("ssm_conv1d") == std::string::npos;
     quantize &= name.find("shortconv.conv.weight") == std::string::npos;
+    // do not quantize small DSpine2 CLSM stats projection [32, 128] or norm weights
+    quantize &= name.find("clsm_s_down.weight") == std::string::npos;
+    quantize &= name.find("_enorm.weight") == std::string::npos;
+    quantize &= name.find("_hnorm.weight") == std::string::npos;
 
     // do not quantize RWKV's small yet 2D weights
     quantize &= name.find("time_mix_first.weight") == std::string::npos;

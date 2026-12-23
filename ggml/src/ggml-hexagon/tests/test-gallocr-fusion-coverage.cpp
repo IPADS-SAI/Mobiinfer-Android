@@ -27,8 +27,10 @@
 #include "htp-fusion.h"
 #include "htp-kparams.h"
 #include "htp/dsv4-hc-ops.h"
+#include "htp/lightning-indexer-ops.h"
 #include "htp/matmul-ops.h"
 #include "htp/ssm-conv.h"
+#include "htp/top-k-mask-ops.h"
 #include "htp/unary-ops.h"
 
 #include <cstdint>
@@ -2192,6 +2194,219 @@ int main(int argc, char ** argv) {
                         "MiniCPM5 in-place ggml_sigmoid_inplace (view_src != nullptr) is REJECTED");
             ggml_free(ctx);
         }
+    }
+
+    // QSA gallocr fusion contracts:
+    //   1. index_k_proj + index_q_proj -> HTP_OP_MUL_MAT_NX (T=1 HVX & T=6 HMX)
+    //   2. 4K (1024) / 8K (1984) / 16K (4032) QSA Lightning Indexer (UNIT_WEIGHTS|MASK_F32):
+    //      GGML_GALLOCR_FUSION_LAYOUT=0 aliases SUM_ROWS onto Q (misses), =1 hits 100%
+    //   3. QSA block_topk 10->1 HTP_TOP_K_MASK_BLOCK_PICK at 4K/8K/16K:
+    //      GGML_GALLOCR_FUSION_LAYOUT=0 aliases ADD onto sc_in at 16K (misses), =1 hits 100%
+    {
+        std::printf("\nQSA gallocr fusion contracts (MUL_MAT_NX + 4K/8K/16K LIGHTNING_INDEXER + BLOCK_PICK):\n");
+        auto check_qsa = [&](bool cond, const char * msg) {
+            if (!cond) {
+                std::printf("  FAIL qsa-gallocr: %s\n", msg);
+                failures++;
+            } else {
+                std::printf("  ok   qsa-gallocr: %s\n", msg);
+            }
+        };
+
+        struct qsa_gallocr_res {
+            int n_mmnx    = 0;
+            int n_lid     = 0;
+            int n_lid_add = 0;
+            int n_bp      = 0;
+        };
+
+        auto run_qsa_gallocr = [&](int64_t n_kv, int64_t n_tps, bool use_block_topk, bool layout_on) -> qsa_gallocr_res {
+            setenv("GGML_GALLOCR_FUSION_LAYOUT", layout_on ? "1" : "0", 1);
+            const int prev_arch = opt_arch;
+            const size_t prev_nhvx = opt_nhvx;
+            const int prev_li = opt_li_select;
+            opt_arch = 79;
+            opt_nhvx = 6;
+            opt_li_select = 2;
+            opt_opfusion = 1;
+
+            ggml_hexagon_session sess{};
+            sess.vtcm_size = 8u * 1024u * 1024u;
+            sess.n_hvx     = 6;
+            sess.n_hmx     = 1;
+
+            const int64_t idx_dim  = 128;
+            const int64_t n_idx_h  = 4;
+            const int64_t r        = 4;
+            const int64_t n_embd   = 2048;
+            const int64_t n_blocks = (n_kv + r - 1) / r;
+            const int64_t width    = 2051;
+            const int64_t k_blk    = (width + r - 1) / r + 1;
+
+            ggml_init_params gp = { 32u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(gp);
+            ggml_cgraph * gf   = ggml_new_graph_custom(ctx, 512, false);
+
+            auto make_ext = [&](ggml_tensor * t, bool tiled_weight) {
+                g_next_vaddr = (g_next_vaddr + 4095ULL) & ~4095ULL;
+                t->data = reinterpret_cast<void *>(g_next_vaddr);
+                g_next_vaddr += ((ggml_nbytes(t) + 4095u) & ~size_t(4095u)) + 4096u;
+                if (tiled_weight) {
+                    ggml_hexagon_tensor_set_flags(t, HTP_TENSOR_TILED | HTP_TENSOR_WEIGHT);
+                }
+                return t;
+            };
+
+            ggml_tensor * cur       = make_ext(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tps), false);
+            ggml_tensor * wk_idx    = make_ext(ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_embd, idx_dim), true);
+            ggml_tensor * wq_idx    = make_ext(ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_embd, idx_dim * n_idx_h), true);
+            ggml_tensor * q_norm    = make_ext(ggml_new_tensor_1d(ctx, GGML_TYPE_F32, idx_dim), false);
+            ggml_tensor * inp_pos   = make_ext(ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4 * n_tps), false);
+            ggml_tensor * blk_k     = make_ext(ggml_new_tensor_2d(ctx, GGML_TYPE_F16, idx_dim, n_blocks + 1), false);
+            ggml_tensor * bias      = make_ext(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_blocks, n_tps, 1), false);
+            ggml_tensor * kq_mask   = make_ext(ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, n_tps, 1, 1), false);
+            ggml_tensor * blk_cells = make_ext(ggml_new_tensor_2d(ctx, GGML_TYPE_I32, r * n_blocks, 1), false);
+            ggml_tensor * pick_idx  = make_ext(ggml_new_tensor_2d(ctx, GGML_TYPE_I32, width, n_tps), false);
+            ggml_set_name(pick_idx, "qsa_block_pick_idx");
+            ggml_tensor * zero_f32  = make_ext(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, 1, 1, 1), false);
+            ggml_tensor * cell_blk  = make_ext(ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_kv, 1), false);
+
+            int sections[4] = { 16, 16, 16, 16 };
+            ggml_tensor * k_raw = ggml_mul_mat(ctx, wk_idx, cur);
+            ggml_tensor * q_raw = ggml_mul_mat(ctx, wq_idx, cur);
+            ggml_build_forward_expand(gf, k_raw);
+            ggml_build_forward_expand(gf, q_raw);
+
+            ggml_tensor * q = ggml_reshape_3d(ctx, q_raw, idx_dim, n_idx_h, n_tps);
+            q = ggml_mul(ctx, ggml_rms_norm(ctx, q, 1e-6f), q_norm);
+            q = ggml_rope_multi(ctx, q, inp_pos, nullptr, idx_dim, sections,
+                                GGML_ROPE_TYPE_MROPE, 4096, 10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+
+            ggml_tensor * pooled  = ggml_view_3d(ctx, blk_k, idx_dim, n_blocks, 1, blk_k->nb[1], blk_k->nb[2], 0);
+            ggml_tensor * q_cont  = ggml_cont(ctx, q);
+            ggml_tensor * q_flat  = ggml_reshape_3d(ctx, q_cont, idx_dim, n_idx_h * n_tps, 1);
+            ggml_tensor * score   = ggml_mul_mat(ctx, pooled, q_flat);
+            score = ggml_reshape_4d(ctx, score, n_blocks, n_idx_h, n_tps, 1);
+            score = ggml_relu_inplace(ctx, score);
+            score = ggml_cont(ctx, ggml_permute(ctx, score, 1, 0, 2, 3));
+            score = ggml_sum_rows(ctx, score);
+            score = ggml_reshape_3d(ctx, score, n_blocks, n_tps, 1);
+            score = ggml_add(ctx, score, bias);
+
+            ggml_tensor * final_out = nullptr;
+            if (use_block_topk) {
+                ggml_tensor * top_blk        = ggml_top_k(ctx, score, (int) k_blk);
+                ggml_tensor * sc_3d          = ggml_reshape_3d(ctx, score, 1, n_blocks, n_tps);
+                ggml_tensor * top_blk_2d     = ggml_reshape_2d(ctx, top_blk, k_blk, n_tps);
+                ggml_tensor * top_scores     = ggml_reshape_2d(ctx, ggml_get_rows(ctx, sc_3d, top_blk_2d), k_blk, n_tps);
+                ggml_tensor * order          = ggml_argsort(ctx, top_scores, GGML_SORT_ORDER_DESC);
+                ggml_tensor * top_blk_3d     = ggml_reshape_3d(ctx, top_blk, 1, k_blk, n_tps);
+                ggml_tensor * top_blk_sorted = ggml_reshape_1d(ctx, ggml_get_rows(ctx, top_blk_3d, order), k_blk * n_tps);
+                ggml_tensor * blk_cells_2d   = ggml_reshape_2d(ctx, blk_cells, r, n_blocks);
+                ggml_tensor * cand_cells     = ggml_reshape_3d(ctx, ggml_get_rows(ctx, blk_cells_2d, top_blk_sorted), 1, k_blk * r, n_tps);
+                ggml_tensor * tk             = ggml_get_rows(ctx, cand_cells, pick_idx);
+                ggml_tensor * top_k          = ggml_reshape_4d(ctx, ggml_reshape_3d(ctx, tk, width, n_tps, 1), width, n_tps, 1, 1);
+                ggml_build_forward_expand(gf, top_k);
+
+                ggml_tensor * kq_mask_all = ggml_fill(ctx, kq_mask, -INFINITY);
+                kq_mask_all = ggml_view_4d(ctx, kq_mask_all, 1, kq_mask_all->ne[0], kq_mask_all->ne[1], 1,
+                                           kq_mask_all->nb[0], kq_mask_all->nb[1], kq_mask_all->nb[2], 0);
+                ggml_tensor * top_k_3d    = ggml_view_4d(ctx, top_k, top_k->ne[0], top_k->ne[1], 1, 1,
+                                                         top_k->nb[1], top_k->nb[2], top_k->nb[3], 0);
+                ggml_tensor * zeros_base  = ggml_repeat_4d(ctx, zero_f32, 1, top_k_3d->ne[0], top_k_3d->ne[1], 1);
+                ggml_build_forward_expand(gf, zeros_base);
+                ggml_tensor * zeros = ggml_fill(ctx, zeros_base, 0.0f);
+                ggml_tensor * km    = ggml_set_rows(ctx, kq_mask_all, zeros, top_k_3d);
+                km = ggml_view_4d(ctx, km, km->ne[1], km->ne[2], 1, 1, km->nb[2], km->nb[3], km->nb[3], 0);
+                final_out = ggml_add_inplace(ctx, km, kq_mask);
+            } else {
+                ggml_tensor * exp = ggml_get_rows(ctx, ggml_cont(ctx, ggml_permute(ctx, score, 1, 0, 2, 3)), cell_blk);
+                exp = ggml_cont(ctx, ggml_permute(ctx, exp, 1, 0, 2, 3));
+                exp = ggml_add_inplace(ctx, exp, ggml_reshape_3d(ctx, ggml_cast(ctx, kq_mask, GGML_TYPE_F32), n_kv, n_tps, 1));
+                final_out = ggml_cont(ctx, ggml_top_k(ctx, exp, width));
+            }
+            ggml_build_forward_expand(gf, final_out);
+
+            ggml_backend_buffer_type bt = make_mock_buft(mock_buft_name_htp);
+            ggml_gallocr_t ga = ggml_gallocr_new(&bt);
+            ggml_gallocr_alloc_graph(ga, gf);
+
+            htp_fusion_tag_graph(gf);
+            std::vector<htp_opnode> ops;
+            for (int i = 0; i < gf->n_nodes; ++i) {
+                ggml_tensor * t = gf->nodes[i];
+                if (!t || ggml_op_is_empty(t->op) || t->op == GGML_OP_VIEW ||
+                    t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE) {
+                    continue;
+                }
+                const htp_op_code opc = htp_op_remap(t);
+                if (opc == HTP_OP_INVALID) continue;
+                htp_opnode n(opc, t);
+                if (!htp_kparams_solve(&sess, n)) continue;
+                if (!ops.empty() && htp_fusion_try_fuse(&sess, ops.back(), n)) continue;
+                ops.push_back(std::move(n));
+                auto rw = [&](auto fn, unsigned win) {
+                    const unsigned n_all = (unsigned) ops.size();
+                    const unsigned st    = n_all > win ? n_all - win : 0u;
+                    unsigned sub         = n_all - st;
+                    std::vector<uint32_t> fl(sub, 0u);
+                    if (fn(&sess, ops.data() + st, sub, fl.data())) {
+                        ops.resize(st + sub);
+                        return true;
+                    }
+                    return false;
+                };
+                if (ops.back().opcode == HTP_OP_SUM_ROWS) {
+                    rw(htp_fusion_try_fuse_qsa_lightning_indexer, 5u);
+                } else if (ops.back().opcode == HTP_OP_ADD) {
+                    if (!rw(htp_fusion_try_fuse_top_k_mask, 12u)) {
+                        rw(htp_fusion_try_fuse_qsa_expand_add, 5u);
+                    }
+                }
+            }
+
+            qsa_gallocr_res res{};
+            for (const auto & o : ops) {
+                if (o.opcode == HTP_OP_MUL_MAT_NX) res.n_mmnx++;
+                if (o.opcode == HTP_OP_LIGHTNING_INDEXER) {
+                    res.n_lid++;
+                    if (o.kparams<htp_lid_kernel_params>()->flags & HTP_LID_FLAG_MASK_F32) {
+                        res.n_lid_add++;
+                    }
+                }
+                if (o.opcode == HTP_OP_TOP_K_MASK &&
+                    (o.kparams<htp_top_k_mask_kernel_params>()->flags & HTP_TOP_K_MASK_BLOCK_PICK)) {
+                    res.n_bp++;
+                }
+            }
+
+            ggml_gallocr_free(ga);
+            ggml_free(ctx);
+            opt_arch = prev_arch;
+            opt_nhvx = prev_nhvx;
+            opt_li_select = prev_li;
+            return res;
+        };
+
+        for (int64_t n_kv : { (int64_t) 4096, (int64_t) 7936, (int64_t) 16128 }) {
+            for (int64_t T : { (int64_t) 1, (int64_t) 6 }) {
+                for (bool btk : { false, true }) {
+                    const auto before = run_qsa_gallocr(n_kv, T, btk, false);
+                    const auto after  = run_qsa_gallocr(n_kv, T, btk, true);
+                    char msg[160];
+                    std::snprintf(msg, sizeof(msg),
+                                  "n_kv=%lld T=%lld btk=%d: mmnx=%d lid+add=%d->%d bp=%d->%d",
+                                  (long long) n_kv, (long long) T, (int) btk,
+                                  after.n_mmnx, before.n_lid_add, after.n_lid_add, before.n_bp, after.n_bp);
+                    const bool ok = (after.n_mmnx == 1) &&
+                                    (after.n_lid == 1) &&
+                                    (after.n_lid_add == 1) &&
+                                    (!btk || after.n_bp == 1);
+                    check_qsa(ok, msg);
+                }
+            }
+        }
+        unsetenv("GGML_GALLOCR_FUSION_LAYOUT");
     }
 
     if (failures > 0) {

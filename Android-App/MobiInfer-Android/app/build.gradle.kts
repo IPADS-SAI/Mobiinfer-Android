@@ -63,6 +63,13 @@ val ccacheExecutable: String? = if (ccacheDisabled) {
         ?.absolutePath
 }
 
+// An unset SDK selects a CPU/Vulkan build. A misconfigured SDK should still fail.
+val hexagonSdkRoot = System.getenv("HEXAGON_SDK_ROOT")?.trim()?.takeIf { it.isNotEmpty() }?.also {
+    require(File(it, "build/cmake/hexagon_fun.cmake").isFile) {
+        "Invalid HEXAGON_SDK_ROOT '$it': missing build/cmake/hexagon_fun.cmake"
+    }
+}
+
 android {
     namespace = "com.mobiinfer.demo"
     compileSdk {
@@ -84,8 +91,8 @@ android {
         // to the WebP icons in mipmap-{m,h,xh,xxh,xxxh}dpi/.
         minSdk = 24
         targetSdk = 36
-        versionCode = 28
-        versionName = "0.5.10"
+        versionCode = 29
+        versionName = "0.5.11"
 
         // Where UpdateChecker looks for the update manifest. Kept out of the
         // Kotlin source so the endpoint can move without editing code:
@@ -137,14 +144,17 @@ android {
                 // a prebuilt libggml-hexagon.so alone is never picked up.
                 // PREBUILT_LIB_DIR must be non-empty or the SDK's
                 // hexagon_fun.cmake string(FIND) aborts.
-                val hexagonSdk = System.getenv("HEXAGON_SDK_ROOT")
-                    ?: error("Set HEXAGON_SDK_ROOT to the Hexagon SDK installation directory")
-                val hexagonTools = System.getenv("HEXAGON_TOOLS_ROOT")
-                    ?: "$hexagonSdk/tools/HEXAGON_Tools/19.0.07"
-                arguments += "-DGGML_HEXAGON=ON"
-                arguments += "-DPREBUILT_LIB_DIR=toolv19_v79"
-                arguments += "-DHEXAGON_SDK_ROOT=$hexagonSdk"
-                arguments += "-DHEXAGON_TOOLS_ROOT=$hexagonTools"
+                if (hexagonSdkRoot == null) {
+                    arguments += "-DGGML_HEXAGON=OFF"
+                    logger.lifecycle("HEXAGON_SDK_ROOT unset, building without Hexagon and image generation")
+                } else {
+                    val hexagonTools = System.getenv("HEXAGON_TOOLS_ROOT")
+                        ?: "$hexagonSdkRoot/tools/HEXAGON_Tools/19.0.07"
+                    arguments += "-DGGML_HEXAGON=ON"
+                    arguments += "-DPREBUILT_LIB_DIR=toolv19_v79"
+                    arguments += "-DHEXAGON_SDK_ROOT=$hexagonSdkRoot"
+                    arguments += "-DHEXAGON_TOOLS_ROOT=$hexagonTools"
+                }
 
                 // Offline/CI escape hatch: reuse a pre-populated KleidiAI checkout
                 // instead of letting FetchContent hit the network.
@@ -295,6 +305,13 @@ android {
 
     packaging {
         jniLibs {
+            // SDK builds stage these in src/main/jniLibs, which survives clean.
+            if (hexagonSdkRoot == null) {
+                excludes.addAll(listOf(
+                    "**/libggml-htp-*.so", "**/libggml-hexagon.so",
+                    "**/libimagegen.so", "**/libstable-diffusion.so",
+                ))
+            }
             // The HTP skel is a Qualcomm DSP6 ELF loaded by the DSP at runtime;
             // the NDK strip step must not touch it.
             keepDebugSymbols.add("**/libggml-htp-*.so")
@@ -442,8 +459,7 @@ tasks.register("buildHtpSkels") {
     group = "native"
     description = "Build libggml-htp-v*.so DSP skels and stage them in jniLibs"
 
-    val hexagonSdk = System.getenv("HEXAGON_SDK_ROOT")
-        ?: error("Set HEXAGON_SDK_ROOT to the Hexagon SDK installation directory")
+    val hexagonSdk = hexagonSdkRoot ?: return@register
     val hexagonTools = System.getenv("HEXAGON_TOOLS_ROOT")
         ?: File(hexagonSdk, "tools/HEXAGON_Tools")
             .listFiles { file -> file.isDirectory }
@@ -687,7 +703,7 @@ val prepareSdCpp = tasks.register("prepareSdCpp") {
     // any out-of-band modification of the cached source directory.
     outputs.upToDateWhen { false }
 
-    onlyIf { !skipImageGen }
+    onlyIf { !skipImageGen && hexagonSdkRoot != null }
 
     doLast {
         val (rc, stdout, stderr) = runCmdCapture(
@@ -737,7 +753,7 @@ val buildImageGen = tasks.register("buildImageGen") {
     outputs.file(imageGenStagedReady)
     outputs.files(imageGenLibNames.map { imageGenStagedDir.resolve(it) })
 
-    onlyIf { !skipImageGen }
+    onlyIf { !skipImageGen && hexagonSdkRoot != null }
 
     doLast {
         val parentDir = imageGenStagedDir.parentFile
@@ -762,7 +778,7 @@ val buildImageGen = tasks.register("buildImageGen") {
                     error("buildImageGen: invalid prepared stable-diffusion.cpp source dir: ${sdSrcDir.absolutePath}")
                 }
 
-                val hexagonSdk = System.getenv("HEXAGON_SDK_ROOT")
+                val hexagonSdk = hexagonSdkRoot
                     ?: error("Set HEXAGON_SDK_ROOT to the Hexagon SDK installation directory")
                 val hexagonTools = System.getenv("HEXAGON_TOOLS_ROOT")
                     ?: "$hexagonSdk/tools/HEXAGON_Tools/21.0.04"
@@ -898,19 +914,24 @@ val prepareJniLibs = tasks.register("prepareJniLibs") {
         }
 
         val copyBundle: () -> Boolean = {
-            val valid = isValidImageGenBundle(imageGenStagedDir)
-            if (!skipImageGen && !valid) {
-                error("prepareJniLibs: imagegen bundle missing or invalid at ${imageGenStagedDir.absolutePath}")
-            }
-            if (valid) {
-                imageGenLibNames.forEach { name ->
-                    imageGenStagedDir.resolve(name).copyTo(outArm64.resolve(name), overwrite = true)
-                }
-                logger.lifecycle("prepareJniLibs: packaged 7 verified imagegen libraries (key=$imageGenBuildKey)")
+            if (hexagonSdkRoot == null) {
+                logger.lifecycle("prepareJniLibs: HEXAGON_SDK_ROOT unset; omitting imagegen libraries")
+                false
             } else {
-                logger.lifecycle("prepareJniLibs: -PskipImageGen=1 and no matching bundle for key=$imageGenBuildKey; omitting imagegen libraries")
+                val valid = isValidImageGenBundle(imageGenStagedDir)
+                if (!skipImageGen && !valid) {
+                    error("prepareJniLibs: imagegen bundle missing or invalid at ${imageGenStagedDir.absolutePath}")
+                }
+                if (valid) {
+                    imageGenLibNames.forEach { name ->
+                        imageGenStagedDir.resolve(name).copyTo(outArm64.resolve(name), overwrite = true)
+                    }
+                    logger.lifecycle("prepareJniLibs: packaged 7 verified imagegen libraries (key=$imageGenBuildKey)")
+                } else {
+                    logger.lifecycle("prepareJniLibs: -PskipImageGen=1 and no matching bundle for key=$imageGenBuildKey; omitting imagegen libraries")
+                }
+                valid
             }
-            valid
         }
 
         if (imageGenPublishLockFile.parentFile.isDirectory && imageGenPublishLockFile.isFile) {
@@ -933,6 +954,8 @@ val verifyReleaseImageGenBundle = tasks.register("verifyReleaseImageGenBundle") 
     description = "Fail Release packaging if the verified 7-lib imagegen bundle is missing"
     dependsOn(prepareJniLibs)
     outputs.upToDateWhen { false }
+
+    onlyIf { hexagonSdkRoot != null }
 
     doLast {
         if (!isValidImageGenBundle(imageGenStagedDir)) {

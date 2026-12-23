@@ -821,6 +821,46 @@ static void test_filters(testing & t) {
         {{"x", nullptr}},
         "None"
     );
+
+    test_template(t, "min filter on integers",
+        "{{ [3, 1, 2]|min }}",
+        json::object(),
+        "1"
+    );
+
+    test_template(t, "max filter on integers",
+        "{{ [3, 1, 2]|max }}",
+        json::object(),
+        "3"
+    );
+
+    test_template(t, "min and max on empty array return undefined",
+        "{{ ([]|min) is undefined }}-{{ ([]|max) is undefined }}",
+        json::object(),
+        "True-True"
+    );
+
+    test_template(t, "min and max on single-element array",
+        "{{ [42]|min }}-{{ [42]|max }}",
+        json::object(),
+        "42-42"
+    );
+
+    test_template(t, "min and max with attribute=none",
+        "{{ [5, 2, 8]|min(attribute=none) }}-{{ [5, 2, 8]|max(attribute=none) }}",
+        json::object(),
+        "2-8"
+    );
+
+    test_template(t, "min and max with object attribute",
+        "{{ (items|min(attribute='score')).name }}-{{ (items|max(attribute='score')).name }}",
+        {{"items", json::array({
+            {{"name", "b"}, {"score", 20}},
+            {{"name", "a"}, {"score", 10}},
+            {{"name", "c"}, {"score", 30}}
+        })}},
+        "a-c"
+    );
 }
 
 static void test_literals(testing & t) {

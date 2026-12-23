@@ -7,9 +7,9 @@ This document is the canonical, mechanically audited inventory of runtime enviro
 | Tier | Description | Variable Count |
 | --- | --- | ---: |
 | **Tier A** | Canonical Public / Supported Parameters | **20** |
-| **Tier B** | Internal Debug, Tuning & Test Switches (default OFF/auto) | **333** |
+| **Tier B** | Internal Debug, Tuning & Test Switches (default OFF/auto) | **341** |
 | **Tier C** | Deprecated Aliases, Superseded Legacy Backends & Bring-Up Probes (removal candidates) | **70** |
-| **Total** | Unique runtime env vars audited across 5 runtime trees (583 read sites) | **423** |
+| **Total** | Unique runtime env vars audited across 5 runtime trees (583 read sites) | **431** |
 
 > **Single-Point Config Architecture**: All 5 runtime trees now parse MobiInfer-owned environment variables through authoritative typed config modules with injectable lookup callbacks and deterministic effective-config summaries (`[hexagon-cfg]`, `[ctx-cfg]`, `[kv-cfg]`, `[moe-cfg]`, `[model-cfg]`, `[android-cfg]`, `[server-cfg]`, `[spec-cfg]`), eliminating scattered `getenv()` / `__system_property_get()` calls from hot paths while preserving untouched upstream `llama.cpp` core lookups.
 
@@ -311,7 +311,7 @@ All Tier B variables default to `OFF` or `auto` and are intended for engineering
 | `LLAMA_MOE_TEST_UNMAP_FAIL_PERSIST` | `src/llama-moe-env.cpp:287` |
 | `LLAMA_MOE_TEST_UNMAP_PASSES` | `src/llama-moe-env.cpp:250` |
 
-### Speculative Decoding, Adaptive Length, N-Gram & DFlash Switches (51 — Consolidated in `common/common-runtime-config.h` #287 / `tools/server/server-runtime-config.h` #284)
+### Speculative Decoding, Adaptive Length, N-Gram & DFlash Switches (59 — Consolidated in `common/common-runtime-config.h` #287 / `tools/server/server-runtime-config.h` #284)
 
 | Variable | Read Sites (Owner) |
 | --- | --- |
@@ -355,16 +355,24 @@ All Tier B variables default to `OFF` or `auto` and are intended for engineering
 | `LLAMA_SPEC_IO_ADAPTIVE_MISS_EXP` | `common/speculative-adaptive.h:639` |
 | `LLAMA_SPEC_IO_ADAPTIVE_WIN_CAP` | `common/speculative-adaptive.h:620` |
 | `LLAMA_SPEC_MARGIN_DBG` | `common/speculative.cpp:2553`, `common/speculative.cpp:2854`, `common/speculative.cpp:2856` |
-| `LLAMA_SPEC_NGRAM_AMBIG_MIN` | `common/speculative-ngram.h:138` |
-| `LLAMA_SPEC_NGRAM_COOLDOWN` | `common/speculative-ngram.h:151` |
-| `LLAMA_SPEC_NGRAM_MAX_COOLDOWN` | `common/speculative-ngram.h:154` |
-| `LLAMA_SPEC_NGRAM_MAX_DRAFT` | `common/speculative-ngram.h:144` |
-| `LLAMA_SPEC_NGRAM_MAX_GRAM` | `common/speculative-ngram.h:135` |
-| `LLAMA_SPEC_NGRAM_MIN` | `common/speculative-ngram.h:132` |
-| `LLAMA_SPEC_NGRAM_MIN_DRAFT` | `common/speculative-ngram.h:141` |
-| `LLAMA_SPEC_NGRAM_PREMATCH` | `common/speculative-ngram.h:128` |
-| `LLAMA_SPEC_NGRAM_UNIQUE` | `common/speculative-ngram.h:157` |
-| `LLAMA_SPEC_NGRAM_WINDOW` | `common/speculative-ngram.h:147` |
+| `LLAMA_SPEC_NGRAM_AMBIG_MIN` | `common/speculative-ngram.h:151` |
+| `LLAMA_SPEC_NGRAM_COOLDOWN` | `common/speculative-ngram.h:164` |
+| `LLAMA_SPEC_NGRAM_INFLATED_MAX_DRAFT` | `common/speculative-ngram.h:182` |
+| `LLAMA_SPEC_NGRAM_K0_FALLBACK` | `common/speculative-ngram.h:185` |
+| `LLAMA_SPEC_NGRAM_LONG_CTX_AMBIG_MIN` | `common/speculative-ngram.h:179` |
+| `LLAMA_SPEC_NGRAM_LONG_CTX_KV` | `common/speculative-ngram.h:173` |
+| `LLAMA_SPEC_NGRAM_LONG_CTX_MIN` | `common/speculative-ngram.h:176` |
+| `LLAMA_SPEC_NGRAM_MAX_COOLDOWN` | `common/speculative-ngram.h:167` |
+| `LLAMA_SPEC_NGRAM_MAX_DRAFT` | `common/speculative-ngram.h:157` |
+| `LLAMA_SPEC_NGRAM_MAX_GRAM` | `common/speculative-ngram.h:148` |
+| `LLAMA_SPEC_NGRAM_MIN` | `common/speculative-ngram.h:145` |
+| `LLAMA_SPEC_NGRAM_MIN_DRAFT` | `common/speculative-ngram.h:154` |
+| `LLAMA_SPEC_NGRAM_NEURAL_HI_AMBIG_MIN` | `common/speculative-ngram.h:196` |
+| `LLAMA_SPEC_NGRAM_NEURAL_HI_MIN` | `common/speculative-ngram.h:193` |
+| `LLAMA_SPEC_NGRAM_NEURAL_HI_PGEO` | `common/speculative-ngram.h:189` |
+| `LLAMA_SPEC_NGRAM_PREMATCH` | `common/speculative-ngram.h:141` |
+| `LLAMA_SPEC_NGRAM_UNIQUE` | `common/speculative-ngram.h:170` |
+| `LLAMA_SPEC_NGRAM_WINDOW` | `common/speculative-ngram.h:160` |
 | `LLAMA_SPEC_PROBE` | `tools/server/server-context.cpp:68` |
 
 ### KV Cache, QSA Indexing & Snapshot Switches (19)

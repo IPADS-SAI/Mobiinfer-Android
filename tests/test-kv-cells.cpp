@@ -250,6 +250,22 @@ static void verify_summary(const llama_kv_cells & got, const ref_kv_cells & ref,
         CHECK(got.seq_pos_min(s) == ref.seq_pos_min(s));
         CHECK(got.seq_pos_max(s) == ref.seq_pos_max(s));
     }
+
+    // Verify incremental id_prefix soundness invariant against reference oracle.
+    const uint32_t     pfx = got.id_prefix_size();
+    const llama_seq_id seq = got.id_prefix_seq_get();
+    if (pfx == 0) {
+        CHECK(seq == -1);
+    } else {
+        CHECK(pfx <= ref.size());
+        CHECK(pfx <= ref.used_max_p1());
+        for (uint32_t j = 0; j < pfx; ++j) {
+            CHECK(!ref.is_empty(j));
+            CHECK(ref.pos[j] == (llama_pos) j);
+            CHECK(ref.seq[j].size() == 1);
+            CHECK(*ref.seq[j].begin() == seq);
+        }
+    }
 }
 
 static void verify_full(const llama_kv_cells & got, const ref_kv_cells & ref, const std::vector<llama_seq_id> & seqs) {

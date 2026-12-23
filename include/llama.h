@@ -784,6 +784,16 @@ extern "C" {
     LLAMA_API size_t llama_memory_trim(
             llama_memory_t mem);
 
+    // Best-effort upfront reservation of physical paged-KV capacity for at least min_cells
+    // cells per stream (automatically clamped to each cache's max capacity / SWA window).
+    // Allocates the exact page-aligned capacity in a single resize to eliminate repeated O(N^2)
+    // incremental copies during long prompt prefills without excess RAM over-allocation.
+    // Returns true if capacity is available (or paged KV is disabled); returns false on allocation
+    // failure while leaving existing KV contents intact so callers fall back to incremental growth.
+    LLAMA_API bool llama_memory_reserve(
+            llama_memory_t mem,
+                  uint32_t min_cells);
+
     // Removes all tokens that belong to the specified sequence and have positions in [p0, p1)
     // Returns false if a partial sequence cannot be removed. Removing a whole sequence never fails
     // seq_id < 0 : match any sequence

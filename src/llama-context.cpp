@@ -130,6 +130,9 @@ llama_context::llama_context(
     cparams.embeddings_layer_inp.resize(hparams.n_layer, false);
     embd_layer_inp.resize(hparams.n_layer);
 
+    cparams.qsa_topk_capture.resize(hparams.n_layer, false);
+    qsa_topk_out.resize(hparams.n_layer);
+
     cparams.n_ctx            = params.n_ctx           == 0    ? hparams.n_ctx_train           : params.n_ctx;
     cparams.rope_freq_base   = params.rope_freq_base  == 0.0f ? hparams.rope_freq_base_train  : params.rope_freq_base;
     cparams.rope_freq_scale  = params.rope_freq_scale == 0.0f ? hparams.rope_freq_scale_train : params.rope_freq_scale;
@@ -229,8 +232,8 @@ llama_context::llama_context(
 
     cparams.ctx_type          = params.ctx_type;
 
-    if (model.arch == LLM_ARCH_DFLASH) {
-        if (model.tok_embd == nullptr || model.output == nullptr) {
+    if (model.arch == LLM_ARCH_DFLASH || model.arch == LLM_ARCH_DSPINE) {
+        if (model.arch == LLM_ARCH_DSPINE || model.tok_embd == nullptr || model.output == nullptr) {
             if (params.ctx_other == nullptr) {
                 throw std::runtime_error(model.arch_name() + " requires ctx_other to be set (this warning is normal during memory fitting)");
             }
@@ -1650,6 +1653,52 @@ void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
     sched_need_reserve = true;
 }
 
+void llama_context::set_embeddings_layer_inp_post_hc(bool value) {
+    LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
+
+    if (cparams.embeddings_layer_inp_post_hc != value) {
+        cparams.embeddings_layer_inp_post_hc = value;
+        sched_need_reserve = true;
+    }
+}
+
+void llama_context::set_qsa_topk_capture(uint32_t lid, bool enable) {
+    LLAMA_LOG_DEBUG("%s: lid = %u, enable = %d\n", __func__, lid, enable);
+
+    GGML_ASSERT(lid < model.hparams.n_layer);
+    if (cparams.qsa_topk_capture[lid] != enable) {
+        cparams.qsa_topk_capture[lid] = enable;
+        sched_need_reserve = true;
+    }
+}
+
+const int32_t * llama_context::get_qsa_topk_ith(uint32_t lid, int32_t i, uint32_t * out_width) {
+    if (out_width) {
+        *out_width = 0;
+    }
+    output_reorder();
+
+    if (lid >= qsa_topk_out.size()) {
+        return nullptr;
+    }
+    const auto & out = qsa_topk_out[lid];
+    if (out.width == 0 || out.n_rows == 0 || out.data.empty()) {
+        return nullptr;
+    }
+    try {
+        const int64_t j = output_resolve_row(i);
+        if (j < 0 || (uint64_t) j >= (uint64_t) out.n_rows) {
+            return nullptr;
+        }
+        if (out_width) {
+            *out_width = out.width;
+        }
+        return out.data.data() + (size_t) j * out.width;
+    } catch (const std::exception &) {
+        return nullptr;
+    }
+}
+
 void llama_context::set_aux_head(uint32_t n_rows) {
     LLAMA_LOG_DEBUG("%s: n_rows = %u\n", __func__, n_rows);
 
@@ -1908,6 +1957,7 @@ void llama_context::park_moe_expert_memory() {
 }
 
 void llama_context::set_moe_prefill_final(bool value) {
+    moe_prefill_final_explicit = true;
     if (!moe_slots) return;
     if (!value && moe_prefill_final) {
         synchronize();
@@ -2130,11 +2180,24 @@ struct fw_probe_guard {
 
 llama_graph_layout_epoch llama_context::current_layout_epoch() const {
     const llama_kv_cache * stream_kv = get_attn_kv_cache();
+    uint64_t mem_gen = memory ? memory->buffer_generation() : 0;
+    bool kv_flash = stream_kv && stream_kv->is_flash_streaming();
+    if (model.arch == LLM_ARCH_DSPINE && cparams.ctx_other != nullptr) {
+        // DSpine2 cached graphs reference target KV & recurrent state buffers directly;
+        // fold target buffer_generation() and flash-streaming state into our epoch so
+        // any target paged-KV growth, compaction, or idle eviction invalidates our cache.
+        if (const llama_memory_t tgt_mem = cparams.ctx_other->get_memory()) {
+            mem_gen ^= tgt_mem->buffer_generation();
+        }
+        if (const llama_kv_cache * tgt_kv = cparams.ctx_other->get_attn_kv_cache()) {
+            kv_flash = kv_flash || tgt_kv->is_flash_streaming();
+        }
+    }
     return llama_graph_layout_epoch {
         /* .alloc_gen              = */ sched     ? ggml_backend_sched_get_alloc_gen(sched.get()) : 0,
-        /* .mem_storage_gen        = */ memory    ? memory->buffer_generation()                   : 0,
+        /* .mem_storage_gen        = */ mem_gen,
         /* .moe_window_gen         = */ moe_slots ? moe_slots->window_generation()                : 0,
-        /* .kv_flash_active        = */ stream_kv && stream_kv->is_flash_streaming(),
+        /* .kv_flash_active        = */ kv_flash,
         /* .elastic_compute_active = */ elastic_compute_grown,
     };
 }
@@ -2941,10 +3004,18 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const bool callback_sync = stream_guard.active;
     stream_guard.release();
     const bool stream_err = streaming && stream_kv->stream_has_io_error();
+    const bool moe_step_err = moe_slots && moe_slots->has_step_error();
+    if (moe_step_err) {
+        LLAMA_LOG_ERROR("%s: MoE slot runtime reported step error: %s\n",
+                __func__, moe_slots->step_error_message().c_str());
+    }
     if (step) {
         step->note_submitted(status);
         if (stream_err) {
             step->fail(llama_moe::step_failure::STEP_FAILURE_KV_STREAM);
+        }
+        if (moe_step_err) {
+            step->fail(llama_moe::step_failure::STEP_FAILURE_REQUIRED_IO);
         }
         if (status == GGML_STATUS_SUCCESS) {
             if (step->failed()) {
@@ -2972,14 +3043,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             settle_moe_steps(drained);
         }
         step_unwind.active = false;
+    } else if (moe_step_err && status == GGML_STATUS_SUCCESS) {
+        status = GGML_STATUS_FAILED;
     }
-    if (status != GGML_STATUS_SUCCESS || stream_err) {
-        LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d (stream_err=%d)\n",
-                __func__, status, stream_err ? 1 : 0);
+    if (status != GGML_STATUS_SUCCESS || stream_err || moe_step_err) {
+        LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d (stream_err=%d moe_err=%d)\n",
+                __func__, status, stream_err ? 1 : 0, moe_step_err ? 1 : 0);
         if (elastic_compute_grown) {
             shrink_elastic_compute("graph_compute_failed", /*restore_chunks=*/true);
         }
-        ret = stream_err ? GGML_STATUS_FAILED : status;
+        ret = (stream_err || moe_step_err) ? GGML_STATUS_FAILED : status;
         return nullptr;
     }
 
@@ -3607,6 +3680,10 @@ int llama_context::decode_prepare_memory(const llama_batch & batch_inp, uint32_t
 
 int llama_context::decode_run(const llama_batch & batch_inp, const decode_tree_verify & armed) {
     embd_pre_norm_valid = false;
+    for (auto & qt : qsa_topk_out) {
+        qt.width  = 0;
+        qt.n_rows = 0;
+    }
 
     // readbacks of the previous decode are invalid before this new verify starts
     if (!aux_head.logits_valid.empty()) {
@@ -3677,8 +3754,14 @@ int llama_context::decode_run_ubatches(llama_memory_context_i * mctx, const deco
         if (moe_slots) {
             const bool is_final_chunk = (n_tokens_prev + ubatch.n_tokens == n_tokens_all);
             const bool cache_warmed   = moe_slots->prefill_cache_warmed();
+            // Callers such as llama-cli / llama-completion do not call
+            // llama_set_moe_prefill_final(), but request logits on the final
+            // prompt token only (0 < n_outputs < ubatch.n_tokens). Detect that
+            // implicitly so tail prefill-warm works universally across all tools.
+            const bool implicit_final = !moe_prefill_final_explicit && !moe_prefill_final && is_final_chunk &&
+                ubatch.n_seqs == 1 && n_outputs > 0 && n_outputs < ubatch.n_tokens;
             const bool want_warm      = llama_moe::config::should_enable_prefill_warm(
-                is_final_chunk, moe_prefill_final, cache_warmed, (int32_t) ubatch.n_tokens);
+                is_final_chunk, moe_prefill_final || implicit_final, cache_warmed, (int32_t) ubatch.n_tokens);
             if (want_warm != moe_slots->prefill_warm_enabled()) {
                 sync_backends_no_perf();
                 moe_slots->set_prefill_warm_enabled(want_warm);
@@ -3704,6 +3787,9 @@ int llama_context::decode_run_ubatches(llama_memory_context_i * mctx, const deco
 }
 
 int llama_context::decode_rollback_ubatch(const llama_ubatch & ubatch, ggml_status status) {
+    if (moe_slots) {
+        moe_slots->reset_prefill_turn_tokens();
+    }
     if (auto * mem_recr = get_memory_recurrent()) {
         mem_recr->clear_pending_gdn_commit();
     }
@@ -3774,6 +3860,7 @@ int llama_context::decode_extract_outputs(const llm_graph_result * res, const ll
     }
 
     extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
+    extract_qsa_topk(res, ubatch, n_outputs_prev, n_outputs, n_outputs_all);
 
     decode_extract_pre_norm(t_h_pre_norm, ubatch, n_outputs_prev, n_tokens_prev, n_outputs);
 
@@ -3861,12 +3948,23 @@ void llama_context::decode_extract_embeddings(ggml_tensor * t_embd, const llama_
                 // extract token embeddings
                 GGML_ASSERT(embd.data != nullptr);
                 const uint32_t n_embd_out = hparams.n_embd_out();
+                const uint32_t row_width  = (uint32_t) t_embd->ne[0];
                 float * embd_out = embd.data + n_outputs_prev*n_embd_out;
 
                 if (n_outputs) {
                     GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                     GGML_ASSERT((n_outputs_prev + n_outputs)*n_embd_out <= (int64_t) embd.size);
-                    ggml_backend_tensor_get_async(backend_embd, t_embd, embd_out, 0, n_outputs*n_embd_out*sizeof(float));
+                    GGML_ASSERT(row_width <= n_embd_out);
+                    if (row_width == n_embd_out) {
+                        ggml_backend_tensor_get_async(backend_embd, t_embd, embd_out, 0, n_outputs*n_embd_out*sizeof(float));
+                    } else {
+                        for (int64_t r = 0; r < n_outputs; ++r) {
+                            ggml_backend_tensor_get_async(backend_embd, t_embd,
+                                    embd_out + r*n_embd_out,
+                                    (size_t) r*row_width*sizeof(float),
+                                    (size_t) row_width*sizeof(float));
+                        }
+                    }
                 }
             } break;
         case LLAMA_POOLING_TYPE_MEAN:
@@ -4210,6 +4308,60 @@ void llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
         ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), t);
         GGML_ASSERT(backend != nullptr);
         ggml_backend_tensor_get_async(backend, t, embd_layer_inp[il].data + dst_offset, 0, nbytes);
+    }
+}
+
+void llama_context::extract_qsa_topk(
+        const llm_graph_result * res,
+        const llama_ubatch     & ubatch,
+        int64_t                  n_outputs_prev,
+        int64_t                  n_outputs,
+        int64_t                  n_outputs_all) {
+    if (embeddings_layer_inp_skip || n_outputs <= 0 || n_outputs_all <= 0) {
+        return;
+    }
+    for (uint32_t il = 0; il < cparams.qsa_topk_capture.size(); ++il) {
+        if (!cparams.qsa_topk_capture[il]) {
+            continue;
+        }
+        ggml_tensor * t = res->get_qsa_topk((int) il);
+        if (!t || t->type != GGML_TYPE_I32 || t->ne[0] <= 0) {
+            continue;
+        }
+        const uint32_t width = (uint32_t) t->ne[0];
+        auto & out = qsa_topk_out[il];
+        if (n_outputs_prev > 0 && out.width != 0 && out.width != width) {
+            // Mid-batch width change (e.g. dense -> sparse transition across ubatches); skip safely.
+            continue;
+        }
+        const size_t need = (size_t) n_outputs_all * (size_t) width;
+        if (out.data.size() < need) {
+            if (out.data.capacity() < need && sched) {
+                // Synchronize any in-flight async D2H copies into out.data before reallocating.
+                ggml_backend_sched_synchronize(sched.get());
+            }
+            out.data.resize(need);
+        }
+        out.width  = width;
+        out.n_rows = (uint32_t) n_outputs_all;
+
+        ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), t);
+        GGML_ASSERT(backend != nullptr);
+
+        int64_t out_r = 0;
+        const size_t row_bytes = (size_t) width * sizeof(int32_t);
+        for (uint32_t r = 0; r < ubatch.n_tokens; ++r) {
+            if (!ubatch.output || !ubatch.output[r]) {
+                continue;
+            }
+            GGML_ASSERT(n_outputs_prev + out_r < n_outputs_all);
+            ggml_backend_tensor_get_async(
+                    backend, t,
+                    out.data.data() + (size_t) (n_outputs_prev + out_r) * width,
+                    (size_t) r * t->nb[1],
+                    row_bytes);
+            ++out_r;
+        }
     }
 }
 
@@ -4929,6 +5081,14 @@ void llama_context::output_reorder() {
             }
         }
 
+        for (auto & qt : qsa_topk_out) {
+            if (qt.width > 0 && i0 < qt.n_rows && i1 < qt.n_rows) {
+                for (uint64_t k = 0; k < qt.width; ++k) {
+                    std::swap(qt.data[i0 * qt.width + k], qt.data[i1 * qt.width + k]);
+                }
+            }
+        }
+
         if (!sampling.samplers.empty()) {
             assert(sampling.logits.size > 0);
             assert(sampling.probs.size > 0);
@@ -4983,6 +5143,9 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
             return std::max<uint32_t>(8192u, mult * model.n_tensors());
         }
         return std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors());
+    }
+    if (model.arch == LLM_ARCH_DSPINE) {
+        return std::max<uint32_t>(4096u, 16u * model.n_tensors());
     }
     uint32_t res = std::max<uint32_t>(1024u, (model.hparams.dflash_selector_rank ? 12u : 8u)*model.n_tensors());
     for (const auto & lora : model.loras) {
@@ -5127,6 +5290,18 @@ llm_graph_params llama_context::graph_params(
         /*.a4_block_rows=*/ dflash_a4_state.block_rows,
         /*.dflash_fused_inject =*/ !reserve && dflash_fused_inject,
         /*.embeddings_layer_inp_skip =*/ !reserve && embeddings_layer_inp_skip,
+        /*.dspine_active           =*/ !reserve && dspine_step_state.active,
+        /*.dspine_qsa_n_kv         =*/ dspine_step_state.qsa_n_kv_cap,
+        /*.dspine_tail_steps       =*/ dspine_step_state.tail_steps,
+        /*.dspine_pass1_topk       =*/ dspine_step_state.pass1_topk,
+        /*.dspine_no_bridge        =*/ dspine_step_state.no_bridge,
+        /*.dspine_use_ext_clsm     =*/ dspine_step_state.use_ext_clsm,
+        /*.dspine_capture_debug    =*/ dspine_step_state.capture_debug,
+        /*.dspine_has_gdn_state    =*/ dspine_step_state.has_gdn_state,
+        /*.dspine_gdn_from_snap    =*/ dspine_step_state.gdn_from_snap,
+        /*.dspine_qsa_fa_mode      =*/ dspine_step_state.qsa_fa_mode,
+        /*.dspine_has_core_cache   =*/ dspine_step_state.t_lm_core != nullptr && dspine_step_state.t_emb_core_t != nullptr,
+        /*.dspine_has_tok_embd_dev =*/ dspine_step_state.t_tok_embd_dev != nullptr,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
@@ -7916,6 +8091,27 @@ void llama_set_embeddings_layer_inp_skip(llama_context * ctx, bool skip) {
     }
 }
 
+void llama_set_embeddings_layer_inp_post_hc(llama_context * ctx, bool value) {
+    if (ctx) {
+        ctx->set_embeddings_layer_inp_post_hc(value);
+    }
+}
+
+void llama_set_qsa_topk_capture(llama_context * ctx, uint32_t lid, bool enable) {
+    if (ctx) {
+        ctx->set_qsa_topk_capture(lid, enable);
+    }
+}
+
+const int32_t * llama_get_qsa_topk_ith(llama_context * ctx, uint32_t lid, int32_t i, uint32_t * out_width) {
+    if (!ctx) {
+        if (out_width) *out_width = 0;
+        return nullptr;
+    }
+    ctx->synchronize();
+    return ctx->get_qsa_topk_ith(lid, i, out_width);
+}
+
 void llama_sched_reserve(llama_context * ctx) {
     ctx->sched_reserve();
 }
@@ -8157,6 +8353,14 @@ size_t llama_memory_trim(llama_memory_t mem) {
     }
 
     return mem->trim();
+}
+
+bool llama_memory_reserve(llama_memory_t mem, uint32_t min_cells) {
+    if (!mem) {
+        return true;
+    }
+
+    return mem->reserve(min_cells);
 }
 
 bool llama_context::set_tree_verify(const int8_t * parent_idx, int32_t n_nodes) {

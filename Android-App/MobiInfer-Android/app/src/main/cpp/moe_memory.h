@@ -58,7 +58,9 @@ struct MoeMemoryProbe {
     bool kv_q8_0 = false;                // True when target KV cache uses native Hexagon Q8_0 quantization
     bool kv_paged = false;               // True when on-demand paged KV cache allocation is active
     bool kv_streaming = false;           // True when upfront Flash KV streaming (3/10 FA layers resident) is active
-    bool draft_swa = false;              // True when draft uses fixed-window SWA KV (e.g. Qwen4 DFlash2 n_swa=2048)
+    bool draft_swa = false;              // True when draft uses fixed-window SWA KV (e.g. Qwen4 DFlash2)
+    int  draft_n_swa = 0;                // Effective draft SWA window in tokens (0 = non-SWA or legacy narrow SWA)
+    bool draft_kv_q8_0 = false;          // True when draft KV cache uses native Hexagon Q8_0 quantization
     bool eager_mmproj = false;           // True when mmproj is loaded upfront; false = deferred until image
     bool phase_reuse = true;             // Prefill bank overlaps decode pool when chunk_paging is off
     bool chunk_paging = false;           // Elastic chunk paging (dedicated bank + K-aligned window)
@@ -85,13 +87,49 @@ struct MoeMemoryProbe {
     }
 };
 
-// Auto-enable native Hexagon Q8_0 target KV quantization above 8K context (16K-32K).
-// Hexagon HTP FLASH_ATTN_EXT (both HMX & HVX), SET_ROWS, GET_ROWS, and HADAMARD
-// natively accelerate Q8_0 KV (-46.9% KV RAM and ~2x lower KV read bandwidth vs F16).
-// 4K-8K stays F16 for bit-identical latency/quality on short/medium prompts;
-// draft KV always remains F16 (DFlash KV-injection does not apply Hadamard rotation).
-inline bool moe_should_use_q8_kv(int context_size, bool low_vmem) {
-    return !low_vmem && context_size > 8192;
+// Auto-enable native Hexagon Q8_0 target KV quantization at >= 8K context (8K-1M),
+// and at >= 4K for MiniCPM5 (28 full-attention layers with no GDN, where 4K-8K F16 KV
+// is 112-224 MiB vs 59.5-119 MiB Q8_0).
+// Hexagon HTP FLASH_ATTN_EXT (both HMX & HVX for DK=DV=128), SET_ROWS, GET_ROWS, and
+// HADAMARD natively accelerate Q8_0 KV (-46.9% KV RAM and ~2x lower KV read bandwidth).
+inline bool moe_should_use_q8_kv(int context_size, bool low_vmem, bool is_minicpm5 = false) {
+    if (low_vmem) {
+        return false;
+    }
+    if (is_minicpm5 && context_size >= 4096) {
+        return true;
+    }
+    return context_size >= 8192;
+}
+
+// Minimum effective SWA window (and context length) for auto-enabling Hadamard-rotated
+// Q8_0 draft KV on SWA drafts. Narrow SWA drafts (<= 4096, ~10-20 MiB) stay F16; wide SWA
+// drafts (>= 8192, e.g. 8192/256 DFlash2: 40.0 -> 21.25 MiB, -46.9% RAM & KV bandwidth)
+// auto-enable Q8_0 when target KV is Q8_0 on non-low-VMEM devices.
+inline constexpr int kWideSwaQ8DraftKvThreshold = 8192;
+
+// Auto-enable native Hexagon Hadamard-rotated Q8_0 draft KV quantization when target KV
+// uses Q8_0 on non-low-VMEM devices:
+//   - Non-SWA DSpark/DFlash drafts (n_swa == 0): at >= 4K context (saves 46.9% RAM & BW:
+//     5,120 -> 2,720 B/tok for MiniCPM5 DSpark: 20 -> 10.6 MiB at 4K, 40 -> 21.3 MiB at 8K).
+//   - Wide-SWA drafts (draft_n_swa >= 8192): at >= 8K context (effective draft KV span >= 8192:
+//     40.0 -> 21.25 MiB at 8192, -46.9% RAM & KV bandwidth, 100% lossless target outputs).
+//   - Narrow-SWA drafts (0 < draft_n_swa < 8192, or legacy draft_swa with draft_n_swa == 0):
+//     stay F16 (~10-20 MiB) unless explicitly overridden.
+inline bool moe_should_use_q8_draft_kv(
+        int  context_size,
+        bool draft_swa,
+        bool low_vmem,
+        bool target_kv_q8_0,
+        int  draft_n_swa = 0) {
+    if (low_vmem || !target_kv_q8_0) {
+        return false;
+    }
+    if (draft_swa || draft_n_swa > 0) {
+        return draft_n_swa >= kWideSwaQ8DraftKvThreshold &&
+               context_size >= kWideSwaQ8DraftKvThreshold;
+    }
+    return context_size >= 4096;
 }
 
 // Auto-enable on-demand paged KV cache above 4K context (8K / 16K / 32K / 64K / 128K / 256K / 512K / 1M) on
@@ -265,11 +303,14 @@ inline KvPagedPolicy moe_resolve_kv_paged_policy(
     return out;
 }
 
-// Exact per-token KV cache bytes (target attention + Qwen4 QSA indexer + F16 draft).
+// Exact per-token KV cache bytes (target attention + Qwen4 QSA indexer + draft).
 // Hybrid GDN models (Qwen4, Qwen3.5, MiniCPM-4.7, Sage) have 75% GDN layers with
 // fixed recurrent state and only n_layers/4 (10) full-attention layers, so KV scales
 // at just 20 KiB/tok (F16) or 10.625 KiB/tok (Q8_0) for target attention.
-inline int64_t moe_kv_bytes_per_token(const MoeMemoryProbe & probe, bool target_q8_0) {
+inline int64_t moe_kv_bytes_per_token(
+        const MoeMemoryProbe & probe,
+        bool target_q8_0,
+        bool draft_q8_0 = false) {
     const int n_attn_layers = probe.attention_layers();
     // Qwen4/Qwen3.5/MiniCPM-4.7/Qwen3-30B use n_embd_k_gqa = n_embd_v_gqa = 512:
     //   F16:  K+V = 2 * 512 * 2 B        = 2048 B/tok/layer
@@ -287,10 +328,14 @@ inline int64_t moe_kv_bytes_per_token(const MoeMemoryProbe & probe, bool target_
         const int64_t idx_bpt_per_layer = target_q8_0 ? 408LL : 768LL;
         bpt += (int64_t) n_attn_layers * idx_bpt_per_layer;
     }
-    // Speculative draft (DFlash2/DSpark, up to 5 layers, always F16 KV):
-    // MiniCPM5 DSpark uses 2x128=256 KV dim (5,120 B/tok); others use 512 (10,240 B/tok).
+    // Speculative draft (DFlash2/DSpark, up to 5 layers):
+    // MiniCPM5 DSpark uses 2x128=256 KV dim (5,120 B/tok F16; 2,720 B/tok Q8_0);
+    // others use 512 KV dim (10,240 B/tok F16; 5,440 B/tok Q8_0).
     if (probe.draft_n_max > 0) {
-        bpt += probe.is_minicpm5 ? (5LL * 1024LL) : (5LL * 2048LL);
+        const int64_t draft_bpt_per_layer = probe.is_minicpm5
+            ? (draft_q8_0 ? 544LL : 1024LL)
+            : (draft_q8_0 ? 1088LL : 2048LL);
+        bpt += 5LL * draft_bpt_per_layer;
     }
     return bpt;
 }
@@ -325,6 +370,7 @@ struct MoeMemoryPlan {
     int prefill_delta_slots = 0;         // Worst-case missing experts per layer during Prefill (0 = legacy full bank)
     int64_t prefill_delta_bytes = 0;     // Peak temporary Prefill delta staging bytes (0 during Decode)
     bool kv_q8_0 = false;
+    bool draft_kv_q8_0 = false;
     bool kv_streaming = false;
     bool phase_reuse = true;
     bool shared_pf_dec_pool = false;
@@ -630,7 +676,7 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
         // requested context, except for the fixed-window draft.
         const int64_t extra_tokens = std::max<int64_t>(0, int64_t(probe.context_size) - 4096);
         auto kv_probe = probe;
-        if (probe.draft_swa) {
+        if (probe.draft_swa || probe.draft_n_swa > 0) {
             kv_probe.draft_n_max = 0;
         }
         plan.extra_ctx_bytes = moe_byte_product(extra_tokens, moe_kv_bytes_per_token(kv_probe, probe.kv_q8_0));
@@ -774,10 +820,11 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
         //   top-k scoring: K-only when paged (136 B Q8_0 / 256 B F16 per attn layer -> 1.33 GiB
         //   at 1M, giving 4.52 GiB total streaming KV+idx at full 1M), legacy K+V upper bound
         //   when non-paged (408 B Q8_0 / 768 B F16).
-        // - Draft KV (always F16): SWA drafts (Qwen4 DFlash2, SWA=2048) stay constant (~11 MiB)
-        //   and are excluded when paged; non-SWA drafts (Qwen3.5 DSpark, 5 layers * 2048 B/tok)
-        //   are capped at 32K by server-context.cpp and auto-suspend past 32K, so their KV
-        //   never grows beyond min(budgeted_ctx, 32768).
+        // - Draft KV: SWA drafts (Qwen4 DFlash2, SWA=2048) stay F16 (~11 MiB constant)
+        //   and are excluded when paged; non-SWA drafts (DSpark, 5 layers) use Q8_0 when
+        //   probe.draft_kv_q8_0 is set (2,720 B/tok MiniCPM5 / 5,440 B/tok 512-dim vs
+        //   5,120 / 10,240 B/tok F16), are capped at 32K by server-context.cpp, and
+        //   auto-suspend past 32K, so their KV never grows beyond min(budgeted_ctx, 32768).
         const int n_attn_layers = probe.attention_layers();
         const int n_resident_attn_layers = streaming_kv ? std::min(3, n_attn_layers) : n_attn_layers;
         const int64_t attn_bpt = probe.is_minicpm5
@@ -803,11 +850,18 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
             ? std::min<int64_t>(probe.context_size, elastic_ctx_cap)
             : (int64_t) probe.context_size;
         int64_t target_kv = budgeted_ctx * target_only_bpt;
-        if (probe.draft_n_max > 0 && !(probe.kv_paged && probe.is_qwen4 && probe.draft_swa)) {
-            const int64_t draft_ctx = probe.draft_swa
-                ? std::min<int64_t>(budgeted_ctx, 2048LL)
+        const bool is_draft_swa = probe.draft_swa || probe.draft_n_swa > 0;
+        const bool narrow_qwen4_paged_swa =
+            probe.kv_paged && probe.is_qwen4 && is_draft_swa &&
+            probe.draft_n_swa < kWideSwaQ8DraftKvThreshold;
+        if (probe.draft_n_max > 0 && !narrow_qwen4_paged_swa) {
+            const int64_t swa_cap = probe.draft_n_swa > 0 ? (int64_t) probe.draft_n_swa : 2048LL;
+            const int64_t draft_ctx = is_draft_swa
+                ? std::min<int64_t>(budgeted_ctx, swa_cap)
                 : std::min<int64_t>(budgeted_ctx, 32768LL);
-            const int64_t draft_bpt = probe.is_minicpm5 ? (5LL * 1024LL) : (5LL * 2048LL);
+            const int64_t draft_bpt = probe.is_minicpm5
+                ? (probe.draft_kv_q8_0 ? (5LL * 544LL) : (5LL * 1024LL))
+                : (probe.draft_kv_q8_0 ? (5LL * 1088LL) : (5LL * 2048LL));
             target_kv += draft_ctx * draft_bpt;
         }
         int64_t extra_kv_bytes = std::max<int64_t>(0, target_kv - base_4k_f16_kv);
@@ -978,6 +1032,7 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
     plan.cache_slots = total_w - prefetch;
     plan.verify_rows = verify_rows;
     plan.kv_q8_0 = probe.kv_q8_0;
+    plan.draft_kv_q8_0 = probe.draft_kv_q8_0;
     plan.kv_streaming = streaming_kv;
     plan.phase_reuse = probe.phase_reuse;
     plan.shared_pf_dec_pool = use_shared_pf_pool;

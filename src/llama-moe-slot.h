@@ -92,6 +92,9 @@ public:
     bool begin_graph_step(uint64_t epoch, int n_rows);
     void capture_step_state(llama_moe::step_runtime_state & out);
     bool finish_graph_step(uint64_t epoch, bool committed, llama_moe::step_runtime_state & captured);
+    bool has_step_error() const;
+    void clear_step_error();
+    std::string step_error_message() const;
 
     /// Stage-2 decode-step lifecycle hooks around graph compute.
     bool begin_stage2_step(int n_rows);
@@ -200,6 +203,7 @@ public:
     int32_t prefill_warm_rows() const;
     bool prefill_warm_enabled() const;
     void set_prefill_warm_enabled(bool enabled);
+    void reset_prefill_turn_tokens();
     // Post-verify feedback: demote newly-missed experts loaded solely for rejected speculative rows (> n_accepted).
     void spec_feedback(int32_t n_accepted);
 

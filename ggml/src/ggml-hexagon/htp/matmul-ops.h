@@ -99,6 +99,46 @@ struct htp_q8_compact_b128 {
 #define HTP_MM_VARIANT_NX_SWIGLU        4 // MUL_MAT_NX:  src0=gate_w, src1=up_w, src2=act -> dst=swiglu(gate_w@act, up_w@act)
 #define HTP_MM_VARIANT_FFN_SWIGLU       5 // MUL_MAT_NX:  src0=gate_w, src1=up_w, src2=down_w, src3=act -> dst=down_w @ swiglu(gate_w@act, up_w@act)
 #define HTP_MM_VARIANT_FFN_SWIGLU_SGATE 6 // MUL_MAT_NX:  src0..3 + src4=gate_inp_w -> dst0=ffn, dst1=sigmoid(gate_inp_w@act)
+#define HTP_MM_VARIANT_SLAB_NX_COLOCATED 7 // MUL_MAT_ID_SLAB_NX (K=2..8): src0=w0_a, src1=act, src2=ids, src3..3+K-2=peers_a; op_params[4..4+K-1]=int32 byte offset w_b[c]-w_a[c] within shared chunk buffer
+#define HTP_MM_VARIANT_SWIGLU_MMID_COLOCATED 8 // MUL_MAT_ID_SLAB_N (K=8): src0=w0, src1=gate, src2=ids, src3..9=w1..w7; op_params[4..5]=int64 byte offset (up-gate) within shared buffer (same shape/type/strides); op_params[6]=DSP-local VTCM-pin flag for up
+
+static inline void htp_mm_pack_i64_params(int32_t params[HTP_OP_MAX_PARAMS], uint32_t base_idx, int64_t val) {
+    const uint64_t u = (uint64_t) val;
+    params[base_idx + 0u] = (int32_t) (uint32_t) (u & 0xffffffffULL);
+    params[base_idx + 1u] = (int32_t) (uint32_t) (u >> 32);
+}
+
+static inline int64_t htp_mm_unpack_i64_params(const int32_t params[HTP_OP_MAX_PARAMS], uint32_t base_idx) {
+    const uint64_t lo = (uint64_t) (uint32_t) params[base_idx + 0u];
+    const uint64_t hi = (uint64_t) (uint32_t) params[base_idx + 1u];
+    return (int64_t) (lo | (hi << 32));
+}
+
+// Compute colocated 32-bit DSP VA `base + delta` with strict overflow/underflow/32-bit-VA bounds.
+static inline bool htp_mm_apply_va32_delta(uint64_t base, int64_t delta, uint64_t * out_va) {
+    if (base == 0u || (base >> 32) != 0u || !out_va) {
+        return false;
+    }
+    uint64_t res = 0u;
+    if (delta >= 0) {
+        const uint64_t u = (uint64_t) delta;
+        if (u > (uint64_t) UINT32_MAX - base) {
+            return false;
+        }
+        res = base + u;
+    } else {
+        const uint64_t mag = (uint64_t) (-(delta + 1)) + 1u;
+        if (base <= mag) {
+            return false;
+        }
+        res = base - mag;
+    }
+    if (res == 0u || (res >> 32) != 0u) {
+        return false;
+    }
+    *out_va = res;
+    return true;
+}
 
 enum htp_mm_kernel_type {
     HTP_MM_KERNEL_UNSUPPORTED = 0,

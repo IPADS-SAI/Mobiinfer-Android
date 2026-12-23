@@ -2573,6 +2573,183 @@ void test_case8_hybrid_coding_agent_tool_loop(const std::string & tmp_root) {
     std::printf("  Case 8 PASS: 3-turn Hybrid GDN+FA coding-agent tool loop (100%% cache hit, tool_choice object, null fields, Qwen3.5 pre-<think>)\n");
 }
 
+void test_case9_context_overflow_recovery_and_paged_kv(const std::string & gguf_path) {
+    std::printf("\n[Case 9] Context overflow recovery with paged KV, --no-context-shift, and mid-batch KV exhaustion...\n");
+
+    // 9A. Single-slot paged KV with --no-context-shift (matches Android embedded MoE server config):
+    //   1) Normal baseline turn populates paged KV.
+    //   2) Oversized streaming turn (> n_ctx=256) must return HTTP 400 exceed_context_size_error
+    //      with n_prompt_tokens & n_ctx, without corrupting the cached KV slot.
+    //   3) Immediate follow-up turn ("continue") succeeds with HTTP 200.
+    //   4) Near-full prompt hits context ceiling cleanly with finish_reason="length" (no HTTP 500).
+    //   5) Subsequent short turn succeeds cleanly with HTTP 200.
+    {
+        EmbeddedHttpServer srv({
+            "llama-server", "-m", gguf_path,
+            "-c", "256", "--parallel", "1",
+            "--kv-paged", "--kv-page-size", "128", "--kv-paged-init-pages", "1",
+            "--no-context-shift",
+            "--no-warmup", "-ngl", "0", "-t", "2",
+        });
+
+        auto cli = srv.make_client();
+
+        // Turn 1: baseline turn
+        {
+            const json body = {
+                {"model", "test"},
+                {"messages", json::array({
+                    {{"role", "user"}, {"content", "alpha beta gamma delta hello world"}}
+                })},
+                {"max_tokens", 8},
+                {"temperature", 0.0},
+                {"stream", false},
+            };
+            auto r1 = cli.Post("/v1/chat/completions", body.dump(), "application/json");
+            REQUIRE(r1 != nullptr && r1->status == 200, "Case 9A Turn 1 failed");
+            const json j1 = json::parse(r1->body);
+            CHECK(j1.contains("choices") && !j1["choices"].empty());
+        }
+
+        // Turn 2: oversized streaming request (> n_ctx = 256)
+        {
+            std::string huge;
+            for (int i = 0; i < 120; ++i) {
+                huge += "alpha beta gamma delta hello world ";
+            }
+            const json body = {
+                {"model", "test"},
+                {"messages", json::array({
+                    {{"role", "user"}, {"content", huge}}
+                })},
+                {"max_tokens", 16},
+                {"temperature", 0.0},
+                {"stream", true},
+                {"return_progress", true},
+            };
+            auto r2 = cli.Post("/v1/chat/completions", body.dump(), "application/json");
+            REQUIRE(r2 != nullptr, "Case 9A Turn 2 returned null");
+            CHECK_MSG(r2->status == 400,
+                      "Case 9A Turn 2 expected HTTP 400 exceed_context_size_error, got " + std::to_string(r2->status));
+            const json err = json::parse(r2->body);
+            CHECK(err.contains("error"));
+            CHECK_MSG(err["error"].value("type", "") == "exceed_context_size_error",
+                      "Case 9A Turn 2 unexpected error type: " + err.dump());
+            CHECK_MSG(err["error"].value("n_ctx", 0) == 256,
+                      "Case 9A Turn 2 expected n_ctx=256, got " + err.dump());
+            CHECK_MSG(err["error"].value("n_prompt_tokens", 0) >= 256,
+                      "Case 9A Turn 2 expected n_prompt_tokens>=256, got " + err.dump());
+        }
+
+        // Turn 3: follow-up turn right after overflow rejection must succeed cleanly
+        {
+            const json body = {
+                {"model", "test"},
+                {"messages", json::array({
+                    {{"role", "user"}, {"content", "alpha beta gamma delta hello world"}},
+                    {{"role", "assistant"}, {"content", "ok"}},
+                    {{"role", "user"}, {"content", "continue"}}
+                })},
+                {"max_tokens", 8},
+                {"temperature", 0.0},
+                {"stream", false},
+            };
+            auto r3 = cli.Post("/v1/chat/completions", body.dump(), "application/json");
+            REQUIRE(r3 != nullptr && r3->status == 200, "Case 9A Turn 3 after overflow failed");
+            const json j3 = json::parse(r3->body);
+            CHECK(j3.contains("choices") && !j3["choices"].empty());
+        }
+
+        // Turn 4: near-full prompt hits context ceiling cleanly (finish_reason == "length", HTTP 200)
+        {
+            std::string near_full;
+            for (int i = 0; i < 32; ++i) {
+                near_full += "alpha beta gamma delta hello world ";
+            }
+            const json body = {
+                {"model", "test"},
+                {"messages", json::array({
+                    {{"role", "user"}, {"content", near_full}}
+                })},
+                {"max_tokens", 256},
+                {"temperature", 0.0},
+                {"stream", false},
+            };
+            auto r4 = cli.Post("/v1/chat/completions", body.dump(), "application/json");
+            REQUIRE(r4 != nullptr, "Case 9A Turn 4 returned null");
+            CHECK_MSG(r4->status == 200 || r4->status == 400,
+                      "Case 9A Turn 4 expected HTTP 200 or 400 (never 500), got " + std::to_string(r4->status));
+            if (r4->status == 200) {
+                const json j4 = json::parse(r4->body);
+                const std::string fr = j4["choices"][0].value("finish_reason", "");
+                CHECK_MSG(fr == "length" || fr == "stop", "Case 9A Turn 4 unexpected finish_reason: " + fr);
+            }
+        }
+
+        // Turn 5: fresh short turn after hitting context ceiling must still succeed
+        {
+            const json body = {
+                {"model", "test"},
+                {"messages", json::array({
+                    {{"role", "user"}, {"content", "alpha beta"}}
+                })},
+                {"max_tokens", 8},
+                {"temperature", 0.0},
+                {"stream", false},
+            };
+            auto r5 = cli.Post("/v1/chat/completions", body.dump(), "application/json");
+            REQUIRE(r5 != nullptr && r5->status == 200, "Case 9A Turn 5 after ceiling failed");
+        }
+    }
+
+    // 9B. Unified multi-slot mid-batch KV exhaustion (--parallel 2 --kv-unified -c 256 --no-context-shift):
+    //   A single 2-prompt batch request posts two ~170-token tasks atomically into the 2 slots,
+    //   so both pass per-slot n_ctx=256 pre-check individually and deterministically exceed the
+    //   shared 256-cell unified KV pool mid-batch (llama_decode ret == 1).
+    //   Verify: deterministic HTTP 400 with error.type == "exceed_context_size_error" (never 500),
+    //   followed by a healthy fresh request (HTTP 200) proving clean KV rollback.
+    {
+        EmbeddedHttpServer srv({
+            "llama-server", "-m", gguf_path,
+            "-c", "256", "--parallel", "2", "--kv-unified",
+            "-b", "256", "-ub", "64",
+            "--no-context-shift",
+            "--no-warmup", "-ngl", "0", "-t", "2",
+        });
+
+        std::string med_prompt;
+        for (int i = 0; i < 28; ++i) {
+            med_prompt += "alpha beta gamma delta hello world ";
+        }
+
+        auto cli = srv.make_client();
+        const json batch_body = {
+            {"prompt", json::array({ med_prompt + " reqA", med_prompt + " reqB" })},
+            {"n_predict", 64},
+            {"ignore_eos", true},
+            {"temperature", 0.0},
+            {"cache_prompt", false},
+        };
+        auto r_batch = cli.Post("/completion", batch_body.dump(), "application/json");
+        REQUIRE(r_batch != nullptr, "Case 9B batch request returned null");
+        CHECK_MSG(r_batch->status == 400,
+                  "Case 9B expected deterministic HTTP 400 exceed_context_size_error, got " +
+                  std::to_string(r_batch->status) + " body=" + r_batch->body);
+        const json err = json::parse(r_batch->body);
+        CHECK_MSG(err.contains("error") && err["error"].value("type", "") == "exceed_context_size_error",
+                  "Case 9B 400 response must carry exceed_context_size_error: " + r_batch->body);
+
+        // Follow-up request after unified KV exhaustion must succeed with clean KV state
+        auto r_after = cli.Post("/completion",
+                                json({{"prompt", "alpha beta"}, {"n_predict", 8}, {"temperature", 0.0}}).dump(),
+                                "application/json");
+        REQUIRE(r_after != nullptr && r_after->status == 200,
+                "Case 9B follow-up after KV exhaustion failed");
+    }
+
+    std::printf("  Case 9 PASS: context overflow HTTP 400 + clean rollback + follow-up recovery\n");
+}
+
 } // namespace
 
 int main() {
@@ -2618,6 +2795,7 @@ int main() {
         test_case6_ddtree_dflash2_server_e2e(qwen4_gguf, dflash2_gguf);
         test_case7_streaming_patched_request_and_thinking_tools(target_gguf);
         test_case8_hybrid_coding_agent_tool_loop(tmp_root);
+        test_case9_context_overflow_recovery_and_paged_kv(target_gguf);
     } catch (const std::exception & e) {
         std::fprintf(stderr, "UNCAUGHT EXCEPTION: %s\n", e.what());
         ++g_fail;

@@ -37,6 +37,22 @@ static bool env_equals(const char * name, const char * expected) {
     return v != nullptr && std::strcmp(v, expected) == 0;
 }
 
+static void test_idle_snapshot_precision() {
+    constexpr const char * compact = "LLAMA_KV_OFFLOAD_IDLE_COMPACT";
+    mobiinfer::ScopedEnvGuard outer;
+    outer.unset(compact);
+    {
+        mobiinfer::ScopedEnvGuard runtime;
+        mobiinfer::apply_idle_snapshot_default(runtime);
+        CHECK(env_equals(compact, "0"), "preserve recurrent state precision on resume");
+    }
+    CHECK(env_equals(compact, nullptr), "precision default ends with the runtime");
+    outer.set(compact, "1");
+    mobiinfer::ScopedEnvGuard runtime;
+    mobiinfer::apply_idle_snapshot_default(runtime);
+    CHECK(env_equals(compact, "1"), "honor explicit compact snapshots");
+}
+
 static void test_set_and_restore_absent_env() {
     const char * kVar = "MOBIINFER_TEST_ABSENT_VAR";
     ::unsetenv(kVar);
@@ -1115,7 +1131,24 @@ static void test_local_api_telemetry_ring_timings_and_reset() {
     }
 }
 
+static void test_android_cache_ram_mib_policy() {
+    // Default on Android disables the unbounded 8 GiB server_prompt_cache.
+    CHECK(mobiinfer::resolve_android_cache_ram_mib(false, 0, -1) == 0,
+          "Android default cache_ram_mib is 0");
+    // Explicit runtime.json override enables bounded RAM prompt cache.
+    CHECK(mobiinfer::resolve_android_cache_ram_mib(true, 256, -1) == 256,
+          "runtime.json cache_ram_mib=256 honored");
+    CHECK(mobiinfer::resolve_android_cache_ram_mib(true, -128, -1) == 0,
+          "negative runtime.json cache_ram_mib clamped to 0");
+    // Android debug property overrides runtime.json (including disabling via 0).
+    CHECK(mobiinfer::resolve_android_cache_ram_mib(true, 256, 0) == 0,
+          "debug.mobiinfer.cache_ram_mib=0 overrides runtime.json");
+    CHECK(mobiinfer::resolve_android_cache_ram_mib(false, 0, 512) == 512,
+          "debug.mobiinfer.cache_ram_mib=512 enables RAM prompt cache");
+}
+
 int main() {
+    test_idle_snapshot_precision();
     test_set_and_restore_absent_env();
     test_overwrite_and_restore_existing_env();
     test_unset_existing_env_restores_value();
@@ -1132,6 +1165,7 @@ int main() {
     test_local_api_telemetry_ring_timings_and_reset();
     test_sampling_temperature_policy_and_runtime_override();
     test_pf_probation_default_gating();
+    test_android_cache_ram_mib_policy();
 
     std::printf("test-android-env-guard: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

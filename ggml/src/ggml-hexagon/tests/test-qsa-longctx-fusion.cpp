@@ -898,14 +898,14 @@ static void test_t6_cached_f16_blk_k_fusion() {
     opt_li_select           = 2;
     opt_fuse_qsa_expand_add = 1;
 
-    for (const int64_t n_blocks : { (int64_t) 2048, (int64_t) 32768, (int64_t) 262144 }) {
-        for (const int64_t n_tps : { (int64_t) 1, (int64_t) 7 }) {
+    for (const int64_t n_blocks : { (int64_t) 1024, (int64_t) 1984, (int64_t) 2048, (int64_t) 4032, (int64_t) 32768, (int64_t) 262144 }) {
+        for (const int64_t n_tps : { (int64_t) 1, (int64_t) 6, (int64_t) 7 }) {
             for (const uint32_t n_hmx : { 1u, 0u }) {
                 sess.n_hmx = n_hmx;
                 test_arena arena;
                 ggml_context * ctx = arena.ctx;
                 const int64_t idx_dim = 128;
-                const int64_t n_idx_h = 8;
+                const int64_t n_idx_h = (n_blocks == 1024 || n_blocks == 1984 || n_blocks == 4032) ? 4 : 8;
 
                 // Persistent 2D F16 cached block-key tensor + 3D slice view (exact qwen4exp cached path)
                 ggml_tensor * blk_k_buf = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, idx_dim, n_blocks + 64);

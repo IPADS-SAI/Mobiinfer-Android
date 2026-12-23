@@ -83,8 +83,8 @@
 
     <string name="welcome_desc">I can help you learn, get inspired, and work faster — and I can also understand images for you.</string>
     <string name="welcome_desc_text">I can help you learn, get inspired, and work faster — ask me anything.</string>
-    <string name="suggestion_1">Private SMS\nexpense ledger</string>
-    <string name="suggestion_1_prompt">Organize the 8 payment SMS records below offline into a Markdown expense table (header: | Date | Time | Merchant | Category | Amount |). Choose Category only from Dining/Transport/Shopping/Medical/Utilities, keep original field values verbatim, and end with one sentence stating the total count without extra commentary:\n1. 05-10 08:25 Card Starbucks JingAn 38.00\n2. 05-10 12:18 Card FreshBite Xujiahui 42.50\n3. 05-11 09:05 RideShare Express Trip 29.80\n4. 05-11 19:40 Grocery FreshMart Mall 126.40\n5. 05-12 10:15 City Hospital Outpatient Fee 50.00\n6. 05-12 14:30 State Grid May Electricity 186.20\n7. 05-13 18:10 TeaHouse Harbor Plaza 19.00\n8. 05-14 08:50 Metro Line 2 Fare 5.00</string>
+    <string name="suggestion_1">Coffee order\nItemized receipt</string>
+    <string name="suggestion_1_prompt">Convert the following purchase items into a clean Markdown table with columns Item, Category, Qty, Unit Price, Subtotal, and add a final Total row:\n1. Espresso Beans (Coffee) x3 @ $14.50\n2. Oat Milk 1L (Dairy-Alt) x6 @ $4.25\n3. Ceramic Pour-Over Dripper (Hardware) x2 @ $28.00\n4. Paper Filters 100pk (Consumable) x4 @ $6.75\n5. Digital Coffee Scale (Hardware) x1 @ $45.00\n6. Matcha Powder 100g (Tea) x2 @ $22.50\n7. Stainless Frothing Pitcher (Hardware) x2 @ $18.00\n8. Vanilla Syrup 750ml (Syrup) x3 @ $9.80</string>
     <string name="suggestion_2">What is in this picture?</string>
     <string name="image_only_prompt">Describe this image in detail and point out the key information.</string>
     <string name="suggestion_1_text">Group chat\nto action board</string>
@@ -355,7 +355,7 @@
     <string name="context_size_preset_256k">256K</string>
     <string name="context_size_preset_512k">512K</string>
     <string name="context_size_preset_1m">1M</string>
-    <string name="context_size_kv_q8_hint">On-demand paged + native Q8_0 KV active (&gt;8K) · ~4 MiB cold start</string>
+    <string name="context_size_kv_q8_hint">On-demand paged + native Q8_0 KV active (≥8K) · ~4 MiB cold start</string>
     <string name="context_size_ultra_long_hint">Ultra-long context: on-demand paged + Q8_0 KV enforced (~4 MiB startup, up to ~%1$.2f GiB KV at full capacity); very long prompts take longer to prefill.</string>
     <string name="context_size_streaming_experimental_hint">Note: 256K–1M ultra-long context is experimental and may be unstable; streaming KV offload will be enabled automatically (16 GB+ RAM recommended).</string>
     <string name="context_size_low_vmem_hint">This chipset uses a 32-bit NPU mapping window (contiguous F16 KV); context is safely capped at %1$s to prevent OOM.</string>
@@ -364,6 +364,9 @@
     <string name="context_limit_reached">Context limit reached; the reply was truncated. Increase the context length in Model Manager.</string>
     <string name="context_limit_reached_with_usage">Context limit reached (%1$d / %2$d tokens); the reply was truncated. Increase the context length in Model Manager.</string>
     <string name="context_limit_reached_with_limit">Context limit reached (%1$d tokens); the reply was truncated. Increase the context length in Model Manager.</string>
+    <string name="context_overflow_prompt">This message and chat history exceed the context window. Start a new chat or increase the context length in Model Manager.</string>
+    <string name="context_overflow_prompt_with_limit">This message and chat history exceed the context window (%1$d tokens). Start a new chat or increase the context length in Model Manager.</string>
+    <string name="context_overflow_prompt_with_usage">This message and chat history exceed the context window (%1$d / %2$d tokens). Start a new chat or increase the context length in Model Manager.</string>
     <string name="output_limit_reached">Single-turn reply length limit reached. Send "continue" to keep generating.</string>
     <string name="model_pause">Pause</string>
     <string name="model_resume">Resume</string>
@@ -702,4 +705,9 @@
     <string name="crash_upload_in_progress">Uploading crash log…</string>
     <string name="crash_upload_success_toast">Crash log uploaded (#%1$s). Thank you!</string>
     <string name="crash_upload_failed_toast">Upload failed: %1$s (you can retry on next launch)</string>
+
+    <!-- One-time first-launch notice for Xiaomi / HyperOS devices -->
+    <string name="xiaomi_npu_mmap_notice_title">Notice for Xiaomi devices</string>
+    <string name="xiaomi_npu_mmap_notice_message">Xiaomi / HyperOS restricts NPU memory-mapping size, so the app may crash during use.\n\nElastic expert cache resizing has been turned off by default to improve stability; if crashes still occur, try lowering the memory budget or context length in Model Manager.</string>
+    <string name="xiaomi_npu_mmap_notice_ok">Got it</string>
 </resources>

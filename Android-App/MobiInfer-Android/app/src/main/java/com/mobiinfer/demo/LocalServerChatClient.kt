@@ -531,11 +531,15 @@ object LocalServerChatClient {
             // 0. Mid-stream server error events (`event: error` or OpenAI `{"error": ...}`).
             val errorObj = root["error"] as? Map<*, *>
             if (errorObj != null) {
-                val code = errorObj["code"].asIntOrDefault(500)
+                val errType = errorObj["type"] as? String
+                val defaultCode = if (errType == "exceed_context_size_error") 400 else 500
+                val code = errorObj["code"].asIntOrDefault(defaultCode)
                 throw LocalServerHttpException(code, payload)
             }
             if (currentEventType == "error" && (root.containsKey("message") || root.containsKey("code"))) {
-                val code = root["code"].asIntOrDefault(500)
+                val errType = root["type"] as? String
+                val defaultCode = if (errType == "exceed_context_size_error") 400 else 500
+                val code = root["code"].asIntOrDefault(defaultCode)
                 throw LocalServerHttpException(code, payload)
             }
 

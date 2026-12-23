@@ -642,9 +642,12 @@ class TtsActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        // If user switched language in ModelManagerActivity, restart seamlessly.
+        // Reconcile any OS Settings locale change / cold-start mutation and restart seamlessly.
+        LocaleManager.syncOsLocaleIfNeeded(this)
         val currentTag = LocaleManager.currentLanguage(this).tag
-        if (createdWithLocale != null && createdWithLocale != currentTag) {
+        val needsLocaleRecreate = LocaleManager.consumePendingColdStartRecreate() ||
+            (createdWithLocale != null && createdWithLocale != currentTag)
+        if (needsLocaleRecreate) {
             isLocaleRestart = true
             LocaleManager.recreateSeamlessly(this)
             return
