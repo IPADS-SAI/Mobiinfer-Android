@@ -170,6 +170,9 @@ class Keys:
         BRIDGE_HOPS                       = "{arch}.bridge.hops"
         TAIL_STEPS                        = "{arch}.tail.steps"
         DSPINE_SELECTOR_TOP_K             = "{arch}.selector.top_k"
+        DSPINE_MINITAIL_TYPE              = "{arch}.minitail.type"
+        DSPINE_MINITAIL_DIM               = "{arch}.minitail.dim"
+        DSPINE_MINITAIL_TOP_K             = "{arch}.minitail.top_k"
         AUX_FUSION_RANK                   = "{arch}.aux_fusion_rank"
         CTX_SLOT_RANK                     = "{arch}.ctx_slot_rank"
         QSP_CORE_K                        = "{arch}.qsp_core_k"
@@ -884,6 +887,14 @@ class MODEL_TENSOR(IntEnum):
     DSPINE_TAIL_PFX_V            = auto()
     DSPINE_TAIL_PFX_O            = auto()
     DSPINE_SHORTLIST_IDS         = auto()
+    DSPINE_MINITAIL_H_PROJ       = auto()
+    DSPINE_MINITAIL_EMB_PROJ     = auto()
+    DSPINE_MINITAIL_IN_NORM      = auto()
+    DSPINE_MINITAIL_GRU_IH       = auto()
+    DSPINE_MINITAIL_GRU_HH       = auto()
+    DSPINE_MINITAIL_OUT_NORM     = auto()
+    DSPINE_MINITAIL_OUT_PROJ     = auto()
+    DSPINE_MINITAIL_ALPHA        = auto()
     CONV1D               = auto()
     CONVNEXT_DW          = auto()
     CONVNEXT_NORM        = auto()
@@ -1530,6 +1541,14 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.DSPINE_TAIL_PFX_V:            "tail_pfx_v",
     MODEL_TENSOR.DSPINE_TAIL_PFX_O:            "tail_pfx_o",
     MODEL_TENSOR.DSPINE_SHORTLIST_IDS:         "dspine_shortlist",
+    MODEL_TENSOR.DSPINE_MINITAIL_H_PROJ:       "minitail.h_proj",
+    MODEL_TENSOR.DSPINE_MINITAIL_EMB_PROJ:     "minitail.emb_proj",
+    MODEL_TENSOR.DSPINE_MINITAIL_IN_NORM:      "minitail.in_norm",
+    MODEL_TENSOR.DSPINE_MINITAIL_GRU_IH:       "minitail.gru_ih",
+    MODEL_TENSOR.DSPINE_MINITAIL_GRU_HH:       "minitail.gru_hh",
+    MODEL_TENSOR.DSPINE_MINITAIL_OUT_NORM:     "minitail.out_norm",
+    MODEL_TENSOR.DSPINE_MINITAIL_OUT_PROJ:     "minitail.out_proj",
+    MODEL_TENSOR.DSPINE_MINITAIL_ALPHA:        "minitail.alpha",
     MODEL_TENSOR.CLS_NORM:                  "cls.norm",
     MODEL_TENSOR.CONV1D:                    "conv1d",
     MODEL_TENSOR.CONVNEXT_DW:               "convnext.{bid}.dw",
@@ -2688,6 +2707,14 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.DSPINE_TAIL_PFX_V,
         MODEL_TENSOR.DSPINE_TAIL_PFX_O,
         MODEL_TENSOR.DSPINE_SHORTLIST_IDS,
+        MODEL_TENSOR.DSPINE_MINITAIL_H_PROJ,
+        MODEL_TENSOR.DSPINE_MINITAIL_EMB_PROJ,
+        MODEL_TENSOR.DSPINE_MINITAIL_IN_NORM,
+        MODEL_TENSOR.DSPINE_MINITAIL_GRU_IH,
+        MODEL_TENSOR.DSPINE_MINITAIL_GRU_HH,
+        MODEL_TENSOR.DSPINE_MINITAIL_OUT_NORM,
+        MODEL_TENSOR.DSPINE_MINITAIL_OUT_PROJ,
+        MODEL_TENSOR.DSPINE_MINITAIL_ALPHA,
     ],
     MODEL_ARCH.PLAMO: [
         MODEL_TENSOR.TOKEN_EMBD,

@@ -1976,6 +1976,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
     const buft_list_t * buft_list_layer = tn.bid == -1 ? nullptr : pimpl->dev_layer.at(tn.bid).buft_list;
     const buft_list_t * buft_list_out   = pimpl->dev_output.buft_list;
+    buft_list_t plain_cpu_buft;
     if (tn.tensor == LLM_TENSOR_DFLASH_SHORTLIST_IDS && dspark_markov_w1 == nullptr) {
         buft_list_out = &pimpl->cpu_buft_list;
     } else if (tn.tensor == LLM_TENSOR_DSPINE_SHORTLIST_IDS && hparams.dspine_tail_steps == 0) {
@@ -1984,6 +1985,30 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         if (arch == LLM_ARCH_DSPINE || llama_model_config::dflash_sel_cpu_from_env()) {
             buft_list_out = &pimpl->cpu_buft_list;
         }
+    } else if (tn.tensor >= LLM_TENSOR_DSPINE_MINITAIL_H_PROJ && tn.tensor <= LLM_TENSOR_DSPINE_MINITAIL_ALPHA) {
+        // MiniTail-GRU tensors always stay in plain CPU host RAM (0 MiB HTP0 ION, no opaque repack).
+        for (const auto & entry : pimpl->cpu_buft_list) {
+            if (entry.second == ggml_backend_cpu_buffer_type()) {
+                plain_cpu_buft.push_back(entry);
+                break;
+            }
+        }
+        buft_list_out = plain_cpu_buft.empty() ? &pimpl->cpu_buft_list : &plain_cpu_buft;
+    } else if (arch == LLM_ARCH_DSPINE &&
+               tn.tensor == LLM_TENSOR_OUTPUT &&
+               hparams.dspine_minitail_type != LLAMA_DSPINE_MINITAIL_TYPE_NONE &&
+               pimpl->dev_output.dev != nullptr &&
+               ggml_backend_dev_type(pimpl->dev_output.dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+        // When DSpine2+MiniTail runs its Pass-1 lm_head on CPU (no accelerator offload), keep
+        // output.weight in plain host CPU layout instead of CPU_REPACK (which has get_tensor == nullptr)
+        // so MiniTail can do zero-copy row dots directly against candidate lm_head rows.
+        for (const auto & entry : pimpl->cpu_buft_list) {
+            if (entry.second == ggml_backend_cpu_buffer_type()) {
+                plain_cpu_buft.push_back(entry);
+                break;
+            }
+        }
+        buft_list_out = plain_cpu_buft.empty() ? &pimpl->cpu_buft_list : &plain_cpu_buft;
     }
     return ml.create_tensor(
         hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, buft_list_out, buft_list_layer,

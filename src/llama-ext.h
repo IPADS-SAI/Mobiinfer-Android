@@ -308,6 +308,7 @@ LLAMA_API uint32_t        llama_model_target_layer_ids_n(const struct llama_mode
 //
 LLAMA_API bool    llama_model_is_dspine          (const struct llama_model * model);
 LLAMA_API bool    llama_model_dspine_has_selector(const struct llama_model * model);
+LLAMA_API bool    llama_model_dspine_has_minitail(const struct llama_model * model);
 LLAMA_API int32_t llama_model_dspine_num_proposals(const struct llama_model * model);
 LLAMA_API const int32_t * llama_model_dspine_qsa_target_layers(const struct llama_model * model, uint32_t * out_n);
 LLAMA_API const int32_t * llama_model_dspine_gdn_target_layers(const struct llama_model * model, uint32_t * out_n);
