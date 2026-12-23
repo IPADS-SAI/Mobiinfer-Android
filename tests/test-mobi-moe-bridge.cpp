@@ -6,6 +6,7 @@
 #include "sd_moe_abi.h"
 
 #include "ggml.h"
+#include "ggml-backend.h"
 
 #include <nlohmann/json.hpp>
 
@@ -980,7 +981,11 @@ static void test_manifest_edge_cases_and_tiled_format() {
             auto spec = make_layer_spec(1, "model.layers.0.mlp", "d", H, F, E, K, SD_MOE_DTYPE_F16);
             uint64_t h = 0;
             const sd_moe_status_t st = htp_exec.prepare(&spec, &h);
-            CHECK(st == SD_MOE_UNSUPPORTED || st == SD_MOE_DEVICE_ERROR);
+            if (ggml_backend_dev_by_name("HTP0") != nullptr) {
+                CHECK(st == SD_MOE_UNSUPPORTED);
+            } else {
+                CHECK(st == SD_MOE_DEVICE_ERROR);
+            }
             CHECK(h == 0);
         }
 
@@ -1011,10 +1016,278 @@ static void test_manifest_edge_cases_and_tiled_format() {
     fs::remove_all(tmp, ec);
 }
 
+static void test_htp_device_prepare_upload_run_if_available() {
+    ggml_backend_load_all();
+    ggml_backend_dev_t htp_dev = ggml_backend_dev_by_name("HTP0");
+    if (!htp_dev) {
+        std::printf("  [htp0-e2e] skipped (no HTP0 device on host)\n");
+        return;
+    }
+
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(htp_dev);
+    CHECK(reg != nullptr);
+    using htp_pack_fn = size_t (*)(void *, const void *, int, int64_t, int64_t);
+    auto pack_fn = reinterpret_cast<htp_pack_fn>(
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_pack_moe_expert"));
+    CHECK(pack_fn != nullptr);
+
+    const fs::path tmp = make_unique_temp_dir();
+    std::error_code ec;
+
+    // Case A: RAW F16 aligned H=64, F=64, E=4, K=2, T=6 on HTP0 (full-resident + LRU eviction C=2).
+    {
+        constexpr int H = 64, F = 64, E = 4, K = 2, T = 6;
+        std::mt19937 rng(2026);
+        std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+        std::vector<float> gate_f32(static_cast<size_t>(E * F * H));
+        std::vector<float> up_f32(static_cast<size_t>(E * F * H));
+        std::vector<float> down_f32(static_cast<size_t>(E * H * F));
+        for (float & v : gate_f32) v = dist(rng);
+        for (float & v : up_f32)   v = dist(rng);
+        for (float & v : down_f32) v = dist(rng);
+
+        std::vector<ggml_fp16_t> gate_f16(gate_f32.size()), up_f16(up_f32.size()), down_f16(down_f32.size());
+        ggml_fp32_to_fp16_row(gate_f32.data(), gate_f16.data(), static_cast<int64_t>(gate_f32.size()));
+        ggml_fp32_to_fp16_row(up_f32.data(),   up_f16.data(),   static_cast<int64_t>(up_f32.size()));
+        ggml_fp32_to_fp16_row(down_f32.data(), down_f16.data(), static_cast<int64_t>(down_f32.size()));
+        ggml_fp16_to_fp32_row(gate_f16.data(), gate_f32.data(), static_cast<int64_t>(gate_f32.size()));
+        ggml_fp16_to_fp32_row(up_f16.data(),   up_f32.data(),   static_cast<int64_t>(up_f32.size()));
+        ggml_fp16_to_fp32_row(down_f16.data(), down_f32.data(), static_cast<int64_t>(down_f32.size()));
+
+        const fs::path dir = tmp / "htp-raw-f16";
+        fs::create_directories(dir);
+        const size_t bpe = static_cast<size_t>(H * F) * sizeof(ggml_fp16_t);
+        const size_t stride = bpe * 3;
+        std::vector<uint8_t> shard(stride * E, 0);
+        for (int e = 0; e < E; ++e) {
+            std::memcpy(shard.data() + static_cast<size_t>(e) * stride,           gate_f16.data() + static_cast<size_t>(e * F * H), bpe);
+            std::memcpy(shard.data() + static_cast<size_t>(e) * stride + bpe,     up_f16.data()   + static_cast<size_t>(e * F * H), bpe);
+            std::memcpy(shard.data() + static_cast<size_t>(e) * stride + bpe * 2, down_f16.data() + static_cast<size_t>(e * H * F), bpe);
+        }
+        std::ofstream(dir / "layer_000.bin", std::ios::binary)
+            .write(reinterpret_cast<const char *>(shard.data()), static_cast<std::streamsize>(shard.size()));
+
+        nlohmann::json m = {
+            {"schema_version", 1}, {"layout", "layer_major_expert"}, {"pack_id", "htp-raw-f16"},
+            {"model", {{"expert_count", E}, {"expert_used_count", K}}},
+            {"entries", nlohmann::json::array({
+                {{"layer", 0}, {"sdcpp_component", "conditioner"}, {"sdcpp_layer_path", "model.layers.0.mlp"},
+                 {"tensor_name", "g"}, {"tensor_family", "ffn_gate_exps"}, {"quant_type", "F16"},
+                 {"shape", {H, F, E}}, {"repacked_file", "layer_000.bin"},
+                 {"repacked_offset", 0}, {"bytes_per_expert", bpe}, {"expert_stride", stride}},
+                {{"layer", 0}, {"sdcpp_component", "conditioner"}, {"sdcpp_layer_path", "model.layers.0.mlp"},
+                 {"tensor_name", "u"}, {"tensor_family", "ffn_up_exps"}, {"quant_type", "F16"},
+                 {"shape", {H, F, E}}, {"repacked_file", "layer_000.bin"},
+                 {"repacked_offset", bpe}, {"bytes_per_expert", bpe}, {"expert_stride", stride}},
+                {{"layer", 0}, {"sdcpp_component", "conditioner"}, {"sdcpp_layer_path", "model.layers.0.mlp"},
+                 {"tensor_name", "d"}, {"tensor_family", "ffn_down_exps"}, {"quant_type", "F16"},
+                 {"shape", {F, H, E}}, {"repacked_file", "layer_000.bin"},
+                 {"repacked_offset", bpe * 2}, {"bytes_per_expert", bpe}, {"expert_stride", stride}},
+            })}
+        };
+        const fs::path mpath = dir / "manifest.json";
+        std::ofstream(mpath) << m.dump(2);
+        std::string err;
+        auto store = mobi_moe::expert_store::from_manifest(mpath.string(), &err);
+        CHECK(store != nullptr);
+
+        std::vector<float> x(static_cast<size_t>(T * H));
+        for (float & v : x) v = dist(rng);
+        std::vector<int32_t> ids = {0, 2,  1, 3,  0, 3,  2, 1,  3, 0,  1, 2};
+        std::vector<float> w     = {0.6f, 0.4f,  0.7f, 0.3f,  0.5f, 0.5f,  0.8f, 0.2f,  0.25f, 0.75f,  0.9f, 0.1f};
+        std::vector<float> y_ref;
+        reference_moe_f32(gate_f32, up_f32, down_f32, H, F, E, K, T, x, ids, w, y_ref);
+
+        for (uint32_t cap : {4u, 2u}) {
+            mobi_moe::executor_options opts;
+            opts.backend_kind = mobi_moe::executor_backend_kind::HTP;
+            opts.backend_name = "HTP0";
+            opts.max_slots    = cap;
+            mobi_moe::expert_executor exec(store, opts);
+            auto spec = make_layer_spec(1, "model.layers.0.mlp", "d", H, F, E, K, SD_MOE_DTYPE_F16);
+            uint64_t h = 0;
+            CHECK(exec.prepare(&spec, &h) == SD_MOE_OK);
+            CHECK(exec.active_backend_kind(h) == mobi_moe::executor_backend_kind::HTP);
+            std::vector<float> y_htp(static_cast<size_t>(T * H), 0.0f);
+            auto call = make_call(1, 1, h, H, K, T, x, ids, w, y_htp);
+            CHECK(exec.run(&call) == SD_MOE_OK);
+            const float diff = max_abs_diff(y_htp, y_ref);
+            std::printf("  [htp0-raw-f16 C=%u] max_abs=%.3e loads=%llu arena=%llu\n",
+                cap, diff,
+                static_cast<unsigned long long>(exec.stats().slot_loads),
+                static_cast<unsigned long long>(exec.reported_arena_bytes()));
+            CHECK(diff < 5e-2f);
+            exec.release(h);
+        }
+    }
+
+    // Case B + C: Q8_0 aligned H=64, F=64, E=4, K=2, T=6 on HTP0:
+    // compare RAW Q8_0 on CPU vs RAW Q8_0 on HTP0 vs prepacked hexagon-tiled-v1 Q8_0 on HTP0.
+    {
+        constexpr int H = 64, F = 64, E = 4, K = 2, T = 6;
+        std::mt19937 rng(2027);
+        std::uniform_real_distribution<float> dist(-0.3f, 0.3f);
+        std::vector<float> gate_f32(static_cast<size_t>(E * F * H));
+        std::vector<float> up_f32(static_cast<size_t>(E * F * H));
+        std::vector<float> down_f32(static_cast<size_t>(E * H * F));
+        for (float & v : gate_f32) v = dist(rng);
+        for (float & v : up_f32)   v = dist(rng);
+        for (float & v : down_f32) v = dist(rng);
+
+        const size_t raw_bpe = mobi_moe::expert_store::expected_matrix_bytes(GGML_TYPE_Q8_0, H, F);
+        CHECK(raw_bpe > 0);
+        std::vector<uint8_t> gate_q8(raw_bpe * E), up_q8(raw_bpe * E), down_q8(raw_bpe * E);
+        for (int e = 0; e < E; ++e) {
+            CHECK(ggml_quantize_chunk(GGML_TYPE_Q8_0, gate_f32.data() + static_cast<size_t>(e * F * H), gate_q8.data() + static_cast<size_t>(e) * raw_bpe, 0, F, H, nullptr) == raw_bpe);
+            CHECK(ggml_quantize_chunk(GGML_TYPE_Q8_0, up_f32.data()   + static_cast<size_t>(e * F * H), up_q8.data()   + static_cast<size_t>(e) * raw_bpe, 0, F, H, nullptr) == raw_bpe);
+            CHECK(ggml_quantize_chunk(GGML_TYPE_Q8_0, down_f32.data() + static_cast<size_t>(e * H * F), down_q8.data() + static_cast<size_t>(e) * raw_bpe, 0, H, F, nullptr) == raw_bpe);
+        }
+
+        // Write RAW Q8_0 pack.
+        const fs::path raw_dir = tmp / "htp-raw-q8";
+        fs::create_directories(raw_dir);
+        const size_t raw_stride = raw_bpe * 3;
+        std::vector<uint8_t> raw_shard(raw_stride * E, 0);
+        for (int e = 0; e < E; ++e) {
+            std::memcpy(raw_shard.data() + static_cast<size_t>(e) * raw_stride,               gate_q8.data() + static_cast<size_t>(e) * raw_bpe, raw_bpe);
+            std::memcpy(raw_shard.data() + static_cast<size_t>(e) * raw_stride + raw_bpe,     up_q8.data()   + static_cast<size_t>(e) * raw_bpe, raw_bpe);
+            std::memcpy(raw_shard.data() + static_cast<size_t>(e) * raw_stride + raw_bpe * 2, down_q8.data() + static_cast<size_t>(e) * raw_bpe, raw_bpe);
+        }
+        std::ofstream(raw_dir / "layer_000.bin", std::ios::binary)
+            .write(reinterpret_cast<const char *>(raw_shard.data()), static_cast<std::streamsize>(raw_shard.size()));
+        nlohmann::json raw_m = {
+            {"schema_version", 1}, {"layout", "layer_major_expert"}, {"pack_id", "htp-raw-q8"},
+            {"model", {{"expert_count", E}, {"expert_used_count", K}}},
+            {"entries", nlohmann::json::array({
+                {{"layer", 0}, {"sdcpp_component", "conditioner"}, {"sdcpp_layer_path", "model.layers.0.mlp"},
+                 {"tensor_name", "g"}, {"tensor_family", "ffn_gate_exps"}, {"quant_type", "Q8_0"},
+                 {"shape", {H, F, E}}, {"repacked_file", "layer_000.bin"},
+                 {"repacked_offset", 0}, {"bytes_per_expert", raw_bpe}, {"expert_stride", raw_stride}},
+                {{"layer", 0}, {"sdcpp_component", "conditioner"}, {"sdcpp_layer_path", "model.layers.0.mlp"},
+                 {"tensor_name", "u"}, {"tensor_family", "ffn_up_exps"}, {"quant_type", "Q8_0"},
+                 {"shape", {H, F, E}}, {"repacked_file", "layer_000.bin"},
+                 {"repacked_offset", raw_bpe}, {"bytes_per_expert", raw_bpe}, {"expert_stride", raw_stride}},
+                {{"layer", 0}, {"sdcpp_component", "conditioner"}, {"sdcpp_layer_path", "model.layers.0.mlp"},
+                 {"tensor_name", "d"}, {"tensor_family", "ffn_down_exps"}, {"quant_type", "Q8_0"},
+                 {"shape", {F, H, E}}, {"repacked_file", "layer_000.bin"},
+                 {"repacked_offset", raw_bpe * 2}, {"bytes_per_expert", raw_bpe}, {"expert_stride", raw_stride}},
+            })}
+        };
+        std::ofstream(raw_dir / "manifest.json") << raw_m.dump(2);
+
+        // Write prepacked hexagon-tiled-v1 Q8_0 pack using HTP's own pack_fn.
+        const size_t packed_slot = pack_fn(nullptr, nullptr, GGML_TYPE_Q8_0, H, F);
+        CHECK(packed_slot > 0);
+        const size_t packed_stride = packed_slot * 3;
+        const fs::path tiled_dir = tmp / "htp-tiled-q8";
+        fs::create_directories(tiled_dir);
+        std::vector<uint8_t> tiled_shard(packed_stride * E, 0);
+        std::vector<uint32_t> rec_crcs;
+        for (int e = 0; e < E; ++e) {
+            uint8_t * rec = tiled_shard.data() + static_cast<size_t>(e) * packed_stride;
+            CHECK(pack_fn(rec,                   gate_q8.data() + static_cast<size_t>(e) * raw_bpe, GGML_TYPE_Q8_0, H, F) == packed_slot);
+            CHECK(pack_fn(rec + packed_slot,     up_q8.data()   + static_cast<size_t>(e) * raw_bpe, GGML_TYPE_Q8_0, H, F) == packed_slot);
+            CHECK(pack_fn(rec + packed_slot * 2, down_q8.data() + static_cast<size_t>(e) * raw_bpe, GGML_TYPE_Q8_0, F, H) == packed_slot);
+            rec_crcs.push_back(test_crc32(rec, packed_stride));
+        }
+        std::ofstream(tiled_dir / "layer_000.bin", std::ios::binary)
+            .write(reinterpret_cast<const char *>(tiled_shard.data()), static_cast<std::streamsize>(tiled_shard.size()));
+        nlohmann::json tiled_m = raw_m;
+        tiled_m["pack_id"] = "htp-tiled-q8";
+        tiled_m["backend_layout"] = "hexagon-tiled-v1";
+        tiled_m["hexagon_conversion"] = {
+            {"expert_checksums", {
+                {"layer_000.bin", {
+                    {"stride", packed_stride},
+                    {"crc32", rec_crcs},
+                }}
+            }}
+        };
+        std::ofstream(tiled_dir / "manifest.json") << tiled_m.dump(2);
+
+        std::string err;
+        auto raw_store   = mobi_moe::expert_store::from_manifest((raw_dir / "manifest.json").string(), &err);
+        CHECK(raw_store != nullptr);
+        auto tiled_store = mobi_moe::expert_store::from_manifest((tiled_dir / "manifest.json").string(), &err);
+        CHECK(tiled_store != nullptr && tiled_store->is_tiled_pack());
+
+        std::vector<float> x(static_cast<size_t>(T * H));
+        for (float & v : x) v = dist(rng);
+        std::vector<int32_t> ids = {0, 1,  2, 3,  1, 3,  0, 2,  3, 0,  2, 1};
+        std::vector<float> w     = {0.5f, 0.5f,  0.7f, 0.3f,  0.4f, 0.6f,  0.8f, 0.2f,  0.3f, 0.7f,  0.6f, 0.4f};
+        std::vector<float> y_cpu(static_cast<size_t>(T * H), 0.0f);
+        std::vector<float> y_raw_htp(static_cast<size_t>(T * H), 0.0f);
+        std::vector<float> y_tiled_htp(static_cast<size_t>(T * H), 0.0f);
+
+        auto spec = make_layer_spec(1, "model.layers.0.mlp", "d", H, F, E, K, SD_MOE_DTYPE_Q8_0);
+
+        // CPU reference via ggml CPU backend on the exact Q8_0 weights.
+        {
+            mobi_moe::executor_options opts;
+            opts.backend_kind = mobi_moe::executor_backend_kind::CPU;
+            opts.max_slots = E;
+            mobi_moe::expert_executor exec(raw_store, opts);
+            uint64_t h = 0;
+            CHECK(exec.prepare(&spec, &h) == SD_MOE_OK);
+            auto call = make_call(1, 1, h, H, K, T, x, ids, w, y_cpu);
+            CHECK(exec.run(&call) == SD_MOE_OK);
+            exec.release(h);
+        }
+
+        // HTP0 on RAW Q8_0 with slot eviction (C=2 < E=4).
+        {
+            mobi_moe::executor_options opts;
+            opts.backend_kind = mobi_moe::executor_backend_kind::HTP;
+            opts.backend_name = "HTP0";
+            opts.max_slots = 2;
+            mobi_moe::expert_executor exec(raw_store, opts);
+            uint64_t h = 0;
+            CHECK(exec.prepare(&spec, &h) == SD_MOE_OK);
+            CHECK(exec.active_backend_kind(h) == mobi_moe::executor_backend_kind::HTP);
+            auto call = make_call(2, 1, h, H, K, T, x, ids, w, y_raw_htp);
+            CHECK(exec.run(&call) == SD_MOE_OK);
+            const float diff = max_abs_diff(y_raw_htp, y_cpu);
+            std::printf("  [htp0-raw-q8_0 C=2] max_abs_vs_cpu=%.3e loads=%llu arena=%llu\n",
+                diff,
+                static_cast<unsigned long long>(exec.stats().slot_loads),
+                static_cast<unsigned long long>(exec.reported_arena_bytes()));
+            CHECK(diff < 5e-2f);
+            exec.release(h);
+        }
+
+        // HTP0 on prepacked hexagon-tiled-v1 Q8_0 with slot eviction (C=2 < E=4).
+        {
+            mobi_moe::executor_options opts;
+            opts.backend_kind = mobi_moe::executor_backend_kind::HTP;
+            opts.backend_name = "HTP0";
+            opts.max_slots = 2;
+            mobi_moe::expert_executor exec(tiled_store, opts);
+            uint64_t h = 0;
+            CHECK(exec.prepare(&spec, &h) == SD_MOE_OK);
+            CHECK(exec.active_backend_kind(h) == mobi_moe::executor_backend_kind::HTP);
+            auto call = make_call(3, 1, h, H, K, T, x, ids, w, y_tiled_htp);
+            CHECK(exec.run(&call) == SD_MOE_OK);
+            const float diff_cpu = max_abs_diff(y_tiled_htp, y_cpu);
+            const float diff_raw = max_abs_diff(y_tiled_htp, y_raw_htp);
+            std::printf("  [htp0-tiled-q8_0 C=2] max_abs_vs_cpu=%.3e max_abs_vs_raw_htp=%.3e loads=%llu arena=%llu\n",
+                diff_cpu, diff_raw,
+                static_cast<unsigned long long>(exec.stats().slot_loads),
+                static_cast<unsigned long long>(exec.reported_arena_bytes()));
+            CHECK(diff_cpu < 5e-2f);
+            CHECK(diff_raw < 1e-4f);
+            exec.release(h);
+        }
+    }
+
+    fs::remove_all(tmp, ec);
+}
+
 int main() {
+    ggml_backend_load_all();
     test_file_backed_strategies_and_recovery();
     test_budget_clamping_and_unsupported_abi();
     test_manifest_edge_cases_and_tiled_format();
+    test_htp_device_prepare_upload_run_if_available();
     std::printf("PASS: test-mobi-moe-bridge\n");
     return 0;
 }
