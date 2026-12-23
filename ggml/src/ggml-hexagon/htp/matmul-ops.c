@@ -3393,6 +3393,20 @@ static int hvx_mm_init_tiled_vec_dot(struct htp_mm_context * mmctx, enum htp_dat
             mmctx->vec_dot_32x1 = tiled_vec_dot_q2_0_32x1;
             mmctx->vec_dot_32x2 = tiled_vec_dot_q2_0_32x2;
             return 0;
+        case HTP_TYPE_IQ2_NL:
+            mmctx->type           = "iq2nl_tiled-f32";
+            mmctx->vec_dot_32x1   = tiled_vec_dot_iq2_nl_32x1;
+            mmctx->vec_dot_32x2   = tiled_vec_dot_iq2_nl_32x2;
+            mmctx->vec_dot_32x4   = enable_32x4 ? tiled_vec_dot_iq2_nl_32x4 : NULL;
+            mmctx->use_32x4_for_3 = enable_32x4;
+            return 0;
+        case HTP_TYPE_IQ3_NL:
+            mmctx->type           = "iq3nl_tiled-f32";
+            mmctx->vec_dot_32x1   = tiled_vec_dot_iq3_nl_32x1;
+            mmctx->vec_dot_32x2   = tiled_vec_dot_iq3_nl_32x2;
+            mmctx->vec_dot_32x4   = enable_32x4 ? tiled_vec_dot_iq3_nl_32x4 : NULL;
+            mmctx->use_32x4_for_3 = enable_32x4;
+            return 0;
         case HTP_TYPE_IQ4_NL:
             mmctx->type           = "iq4nl_tiled-f32";
             mmctx->vec_dot_32x1   = tiled_vec_dot_iq4nl_32x1;
@@ -4563,6 +4577,8 @@ static inline tiled_dequant_task_fn_t hmx_get_dequant_worker_fn(int weight_type,
         case HTP_TYPE_IQ3_XXS: return dequantize_tiled_weight_to_fp16_task_iq3_xxs;
         case HTP_TYPE_Q1_0:   return dequantize_tiled_weight_to_fp16_task_q1_0;
         case HTP_TYPE_Q2_0:   return dequantize_tiled_weight_to_fp16_task_q2_0;
+        case HTP_TYPE_IQ2_NL: return dequantize_tiled_weight_to_fp16_task_iq2_nl;
+        case HTP_TYPE_IQ3_NL: return dequantize_tiled_weight_to_fp16_task_iq3_nl;
         case HTP_TYPE_F16:    return is_tiled ? NULL : convert_f16_weight_to_fp16_tiles_task;
         case HTP_TYPE_BF16:   return convert_bf16_weight_to_fp16_tiles_task;
         case HTP_TYPE_F32:    return quantize_f32_weight_to_fp16_tiles_task;

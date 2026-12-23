@@ -39,6 +39,8 @@ enum htp_data_type {
     HTP_TYPE_MXFP4  = 39,
     HTP_TYPE_Q1_0   = 41,
     HTP_TYPE_Q2_0   = 42,
+    HTP_TYPE_IQ2_NL = 43,
+    HTP_TYPE_IQ3_NL = 44,
 
     HTP_TYPE_INVALID
 };
