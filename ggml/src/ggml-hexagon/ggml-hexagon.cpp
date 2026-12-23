@@ -6612,6 +6612,17 @@ static bool ggml_backend_hexagon_extended_prepare_buffer(ggml_backend_buffer_t b
     if (!opt_dma64 || !buffer || !ggml_backend_buffer_is_hexagon(buffer)) return false;
     auto * sbuf = static_cast<ggml_hexagon_shared_buffer *>(buffer->context);
     if (!sbuf || !sbuf->sess || !sbuf->sess->valid_handle || sbuf->fixed_va || sbuf->pinned) return false;
+    if (sbuf->sess->is_dsp_fatal()) {
+        GGML_LOG_ERROR("ggml-hex: extended_prepare refused fd=%d: DSP session is already fatal\n", sbuf->fd());
+        return false;
+    }
+    const uint64_t rsp_seq = sbuf->sess->batch_rsp_seq.load(std::memory_order_acquire);
+    const uint64_t req_seq = sbuf->sess->batch_req_seq.load(std::memory_order_acquire);
+    if (rsp_seq < req_seq) {
+        GGML_LOG_ERROR("ggml-hex: extended_prepare refused fd=%d: DSP queue not quiesced (req=%llu rsp=%llu)\n",
+                sbuf->fd(), (unsigned long long) req_seq, (unsigned long long) rsp_seq);
+        return false;
+    }
     try {
         sbuf->mmap(true);
     } catch (const std::exception &) {
