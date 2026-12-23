@@ -134,6 +134,7 @@ struct llama_moe_env_config {
     int         prefetch_max_rows        = 1;     // LLAMA_MOE_PREFETCH_MAX_ROWS
     bool        prefetch_unified         = true;  // LLAMA_MOE_PREFETCH_UNIFIED
     int         matmul_split             = 0;     // LLAMA_MOE_MATMUL_SPLIT
+    bool        ownership_group_present  = false; // LLAMA_MOE_OWNERSHIP_GROUP explicitly set
     int32_t     ownership_group          = 0;     // LLAMA_MOE_OWNERSHIP_GROUP (0 = all layers)
     bool        park_window              = true;  // LLAMA_MOE_PARK_WINDOW
     std::string prewarm_path;                     // LLAMA_MOE_PREWARM

@@ -1646,6 +1646,8 @@ class LlamaEngine private constructor(
         )
     }
 
+    private val adpfHint: AdpfPerformanceHint = AdpfPerformanceHint.create(context)
+
     private class NativeCallTimeoutException(
         message: String,
         cause: Throwable,
@@ -1706,6 +1708,7 @@ class LlamaEngine private constructor(
         cached: Int,
         elapsedMs: Long
     ) {
+        adpfHint.onInferenceProgress()
         _prefillProgress.value = if (total > 0) {
             PrefillProgress(
                 processed = processed,
@@ -1780,6 +1783,8 @@ class LlamaEngine private constructor(
     private var loadedModelIsMoe: Boolean = false
     @Volatile
     private var visionLoadedOnServer: Boolean = false
+    @Volatile
+    private var deferredVisionRegisteredOnServer: Boolean = false
     @Volatile
     private var hasBenchmarkRuntimeOverride: Boolean = false
     @Volatile
@@ -2300,6 +2305,10 @@ class LlamaEngine private constructor(
                 loadedModelId = modelInfo.id
                 loadedModelIsMoe = (modelInfo.expertsDirectory != null && actualBackend.isHexagonNpu)
                 visionLoadedOnServer = false
+                deferredVisionRegisteredOnServer = loadedModelIsMoe &&
+                    _mmprojLoaded &&
+                    pathToMmproj != null &&
+                    File(pathToMmproj).let { it.isFile && it.length() > 0L && it.canRead() }
                 hasBenchmarkRuntimeOverride = hasBenchmarkRuntimeJson(pathToModel)
                 serverFirstBridge.reset(clearSystemPrompt = true, clearToolSchemas = true)
                 pendingNativeImages.clear()
@@ -2332,6 +2341,7 @@ class LlamaEngine private constructor(
                 loadedMemoryBudgetMb = 0
                 loadedKvPaged = false
                 _mmprojLoaded = false
+                deferredVisionRegisteredOnServer = false
                 _state.value = LlamaState.Error(e)
                 throw e
             }
@@ -2514,7 +2524,6 @@ class LlamaEngine private constructor(
 
     suspend fun setSystemPrompt(prompt: String) =
         withContext(llamaDispatcher) {
-            require(prompt.isNotBlank()) { "Cannot process empty system prompt!" }
             check(_readyForSystemPrompt) { "System prompt must be set RIGHT AFTER model loaded!" }
             check(_state.value is LlamaState.ModelReady) {
                 "Cannot process system prompt in ${_state.value.javaClass.simpleName}!"
@@ -2523,7 +2532,7 @@ class LlamaEngine private constructor(
             Log.i(TAG, "Sending system prompt...")
             _readyForSystemPrompt = false
             _state.value = LlamaState.ProcessingSystemPrompt
-            processSystemPrompt(prompt).let { result ->
+            if (prompt.isNotBlank()) processSystemPrompt(prompt).let { result ->
                 if (result != 0) {
                     RuntimeException("Failed to process system prompt: $result").also {
                         _state.value = LlamaState.Error(it)
@@ -2556,6 +2565,7 @@ class LlamaEngine private constructor(
                 hasBenchmarkRuntimeOverride = hasBenchmarkRuntimeOverride,
                 hasPendingOrHistoryImages = true,
                 visionLoadedOnServer = visionLoadedOnServer,
+                hasDeferredVisionOnServer = deferredVisionRegisteredOnServer,
             )
             if (!skipNativePrefill) {
                 if (loadedModelIsMoe) {
@@ -2782,7 +2792,6 @@ class LlamaEngine private constructor(
      */
     suspend fun resetContextWithSystemPrompt(prompt: String, toolEnabled: Boolean) =
         withContext(llamaDispatcher) {
-            require(prompt.isNotBlank()) { "Cannot process empty system prompt!" }
             check(isReady) {
                 "Cannot reset context in ${_state.value.javaClass.simpleName}"
             }
@@ -2813,7 +2822,7 @@ class LlamaEngine private constructor(
                 } catch (e: Exception) {
                     Log.w(TAG, "setToolSchemas failed", e)
                 }
-                processSystemPrompt(prompt).let { result ->
+                if (prompt.isNotBlank()) processSystemPrompt(prompt).let { result ->
                     if (result != 0) {
                         throw RuntimeException("Failed to process system prompt: $result")
                     }
@@ -3074,6 +3083,7 @@ class LlamaEngine private constructor(
             ) { ev ->
                 when (ev) {
                     is LocalServerChatClient.StreamEvent.PrefillProgress -> {
+                        adpfHint.onInferenceProgress()
                         if (ev.total > 0) {
                             _prefillProgress.value = PrefillProgress(
                                 processed = ev.processed,
@@ -3140,6 +3150,7 @@ class LlamaEngine private constructor(
             hasBenchmarkRuntimeOverride = hasBenchmarkRuntimeOverride,
             hasPendingOrHistoryImages = hasAnyImages,
             visionLoadedOnServer = visionLoadedOnServer,
+            hasDeferredVisionOnServer = deferredVisionRegisteredOnServer,
         )
 
         if (useServerFirst) {
@@ -3159,6 +3170,7 @@ class LlamaEngine private constructor(
             val completedRef = AtomicReference<LocalServerChatClient.StreamEvent.Completed?>(null)
             try {
                 pressureController.onInferenceStarted()
+                adpfHint.beginInference()
                 _cancelGeneration = false
                 _prefillProgress.value = null
                 _readyForSystemPrompt = false
@@ -3167,6 +3179,10 @@ class LlamaEngine private constructor(
                 Log.i(TAG, "Streaming user prompt via loopback LocalServerChatClient (127.0.0.1:$port)")
 
                 generateViaLocalServer(port, token, request, formatter, completedRef).collect { chunk ->
+                    if (hasAnyImages && !visionLoadedOnServer) {
+                        visionLoadedOnServer = true
+                    }
+                    adpfHint.onInferenceProgress()
                     if (_cancelGeneration) {
                         throw CancellationException("Generation cancelled")
                     }
@@ -3177,6 +3193,9 @@ class LlamaEngine private constructor(
                     throw CancellationException("Generation cancelled")
                 }
 
+                if (hasAnyImages) {
+                    visionLoadedOnServer = true
+                }
                 val completed = completedRef.get()
                 if (completed != null) {
                     lastServerTurnMetrics = ServerFirstChatBridge.toPerformanceMetrics(
@@ -3203,8 +3222,8 @@ class LlamaEngine private constructor(
                 throw e
             } catch (e: Exception) {
                 if (ServerFirstChatBridge.isRecoverableClientError(e)) {
-                    val status = (e as LocalServerChatClient.LocalServerHttpException).statusCode
-                    Log.w(TAG, "Recoverable loopback HTTP $status error; keeping model ready: ${e.message}")
+                    val status = (e as? LocalServerChatClient.LocalServerHttpException)?.statusCode ?: 400
+                    Log.w(TAG, "Recoverable loopback error (HTTP $status); keeping model ready: ${e.message}")
                     _state.value = LlamaState.ModelReady
                 } else {
                     Log.e(TAG, "Error during loopback SSE generation!", e)
@@ -3213,13 +3232,14 @@ class LlamaEngine private constructor(
                 }
                 throw e
             } finally {
+                adpfHint.endInference()
                 _prefillProgress.value = null
                 pressureController.onInferenceFinished()
             }
             return@flow
         }
 
-        // Legacy JNI path (non-NPU Vulkan/CPU, video, benchmark runtime.json, or first deferred vision turn).
+        // Legacy JNI path (non-NPU Vulkan/CPU, video, benchmark runtime.json, or fallback vision reload).
         val needsVisionReloadRestore = hasAnyImages && !visionLoadedOnServer
         val (_, jniUserMessage) = serverFirstBridge.buildTurnRequest(
             modelId = loadedModelId ?: getSelectedModel(context).id,
@@ -3232,6 +3252,7 @@ class LlamaEngine private constructor(
         val jniReplyBuf = StringBuilder()
         try {
             pressureController.onInferenceStarted()
+            adpfHint.beginInference()
             _cancelGeneration = false
             _prefillProgress.value = null
             lastServerTurnMetrics = null
@@ -3258,6 +3279,7 @@ class LlamaEngine private constructor(
             _state.value = LlamaState.Generating
             while (!_cancelGeneration) {
                 generateNextToken()?.let { utf8token ->
+                    adpfHint.onInferenceProgress()
                     if (utf8token.isNotEmpty()) {
                         if (_prefillProgress.value != null) {
                             _prefillProgress.value = null
@@ -3301,6 +3323,7 @@ class LlamaEngine private constructor(
             _state.value = LlamaState.Error(e)
             throw e
         } finally {
+            adpfHint.endInference()
             _prefillProgress.value = null
             pressureController.onInferenceFinished()
         }
@@ -3327,6 +3350,10 @@ class LlamaEngine private constructor(
     fun markSettingsChatSetupPending() {
         settingsChatSetupPending = true
     }
+
+    /** True when a model loaded from Settings still awaits initial system-prompt setup. */
+    val hasPendingSettingsChatSetup: Boolean
+        get() = settingsChatSetupPending
 
     fun claimSettingsChatSetup(): Boolean {
         if (!settingsChatSetupPending || !isReady || loadedModelId != getSelectedModel(context).id) return false
@@ -3693,8 +3720,10 @@ class LlamaEngine private constructor(
     }
 
     private fun resetServerFirstStateLocked() {
+        adpfHint.endInference()
         loadedModelIsMoe = false
         visionLoadedOnServer = false
+        deferredVisionRegisteredOnServer = false
         hasBenchmarkRuntimeOverride = false
         serverFirstBridge.reset(clearSystemPrompt = true, clearToolSchemas = true)
         pendingNativeImages.clear()
@@ -3813,6 +3842,7 @@ class LlamaEngine private constructor(
             LocalApiForegroundService.stop(context)
             if (_nativeCallTimedOut) {
                 Log.w(TAG, "Skipping native destroy after timeout; restart the app")
+                adpfHint.close()
                 pressureController.shutdown()
                 llamaScope.cancel()
                 _state.value = LlamaState.Uninitialized
@@ -3822,6 +3852,7 @@ class LlamaEngine private constructor(
                 // queues its init strictly behind this unload()/shutdown().
                 llamaScope.launch(NonCancellable) {
                     try {
+                        adpfHint.close()
                         pressureController.shutdown()
                         loadedElasticResize = false
                         loadedMemoryBudgetMb = 0

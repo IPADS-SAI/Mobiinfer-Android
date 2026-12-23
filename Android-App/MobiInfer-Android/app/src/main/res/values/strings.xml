@@ -351,7 +351,7 @@
     <string name="context_size_preset_256k">256K</string>
     <string name="context_size_preset_512k">512K</string>
     <string name="context_size_preset_1m">1M</string>
-    <string name="context_size_kv_q8_hint">已自动启用按需分页 + 原生 Q8_0 KV（&gt;8K），冷启动仅占约 4 MiB</string>
+    <string name="context_size_kv_q8_hint">已自动启用按需分页 + 原生 Q8_0 KV（≥8K），冷启动仅占约 4 MiB</string>
     <string name="context_size_ultra_long_hint">超长上下文：已强制启用按需分页 + Q8_0 KV（启动仅约 4 MiB，满载 KV 峰值约 %1$.2f GiB）；超长输入预填充耗时较长，请保持电量与散热。</string>
     <string name="context_size_streaming_experimental_hint">提示：256K–1M 超长上下文为实验性功能，当前可能不稳定，将自动启用流式 KV 卸载（建议 16 GB+ 设备）。</string>
     <string name="context_size_low_vmem_hint">当前芯片使用 32 位 NPU 内存窗口（连续 F16 KV），已自动将上下文上限保护为 %1$s 以避免显存不足。</string>
@@ -360,6 +360,9 @@
     <string name="context_limit_reached">已达到上下文上限，回复被截断。可在“模型管理”里调大上下文长度。</string>
     <string name="context_limit_reached_with_usage">已达到上下文上限（%1$d / %2$d tokens），回复被截断。可在“模型管理”里调大上下文长度。</string>
     <string name="context_limit_reached_with_limit">已达到上下文上限（%1$d tokens），回复被截断。可在“模型管理”里调大上下文长度。</string>
+    <string name="context_overflow_prompt">当前对话与输入已超出上下文上限，无法继续处理。请开启新对话，或在“模型管理”中调大上下文长度。</string>
+    <string name="context_overflow_prompt_with_limit">当前对话与输入已超出上下文上限（%1$d tokens）。请开启新对话，或在“模型管理”中调大上下文长度。</string>
+    <string name="context_overflow_prompt_with_usage">当前对话与输入已超出上下文上限（%1$d / %2$d tokens）。请开启新对话，或在“模型管理”中调大上下文长度。</string>
     <string name="output_limit_reached">已达到单次回复长度上限，可发送“继续”接着生成。</string>
     <string name="model_pause">暂停</string>
     <string name="model_resume">继续</string>
@@ -696,4 +699,9 @@
     <string name="crash_upload_in_progress">正在上传崩溃日志…</string>
     <string name="crash_upload_success_toast">日志已上传（编号 #%1$s），感谢反馈！</string>
     <string name="crash_upload_failed_toast">日志上传失败：%1$s（下次启动可重试）</string>
+
+    <!-- One-time first-launch notice for Xiaomi / HyperOS devices -->
+    <string name="xiaomi_npu_mmap_notice_title">小米设备使用提示</string>
+    <string name="xiaomi_npu_mmap_notice_message">小米系统对 NPU 内存映射大小有限制，使用过程中可能会闪退。\n\n已为您默认关闭“弹性扩缩容”以提升稳定性；如仍遇到闪退，可在模型管理中适当调低内存预算或上下文长度。</string>
+    <string name="xiaomi_npu_mmap_notice_ok">我知道了</string>
 </resources>

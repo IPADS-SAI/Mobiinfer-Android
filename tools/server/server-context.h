@@ -129,6 +129,10 @@ struct server_context {
     // not thread-safe, should only be used from the main thread
     llama_context * get_llama_context() const;
 
+    // get the underlying draft llama_context (if speculative draft is attached), or nullptr
+    // not thread-safe, should only be used from the main thread
+    llama_context * get_draft_context() const;
+
     // get a new response reader, used by CLI application
     server_response_reader get_response_reader();
 

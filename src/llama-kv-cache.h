@@ -119,7 +119,8 @@ public:
         // a model can hold more than one cache, so the tensor names have to stay unique
                  const char *   name_tag = "",
         llama_kv_paged_params   paged = {},
-                         bool   allow_attn_rot = true);
+                         bool   allow_attn_rot = true,
+                     uint32_t   n_swa_sink = 0);
 
     ~llama_kv_cache();
 
@@ -137,10 +138,12 @@ public:
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
     bool get_can_shift() const override;
+    bool get_allow_pos_gap() const override { return n_swa_sink > 0; }
 
     void clear(bool data) override;
 
     size_t trim() override;
+    bool   reserve(uint32_t min_cells) override;
 
     void set_sync_cb(sync_cb_t cb) override;
 
@@ -219,7 +222,12 @@ public:
     uint32_t get_page_size()   const;
     uint32_t get_n_pages_alloc() const;
     uint32_t get_n_pages_max() const;
+    uint32_t get_n_pages_reserved() const { return n_pages_reserved; }
     uint64_t get_storage_gen() const;
+    uint64_t get_stat_grow_count()        const { return stat_grow_count; }
+    uint64_t get_stat_shrink_count()      const { return stat_shrink_count; }
+    uint64_t get_stat_resize_copy_bytes() const { return stat_resize_copy_bytes; }
+    uint64_t get_stat_resize_copy_cells() const { return stat_resize_copy_cells; }
 
     bool ensure_capacity_for_cells(uint32_t required_cells);
     bool ensure_capacity_for_restore(uint32_t cell_count);
@@ -262,6 +270,13 @@ public:
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
+
+    // read-only raw tensor & cell accessors for CLSM cross-model readers (e.g. DSpine2)
+    ggml_tensor * get_k_raw(int32_t il) const;
+    ggml_tensor * get_v_raw(int32_t il) const;
+    bool          get_v_trans() const { return v_trans; }
+    uint32_t      get_kv_alloc_size() const { return get_alloc_size(); }
+    void          get_seq_cells(llama_seq_id seq_id, std::vector<int32_t> & out_cells) const;
 
     // store k_cur and v_cur in the cache based on the provided head location
     ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const;
@@ -359,15 +374,18 @@ private:
     uint32_t kv_size_max   = 0; // logical capacity per stream (= v_cells[s].size())
     uint32_t kv_size_alloc = 0; // physically allocated capacity per stream (= k->ne[1])
     uint32_t page_size     = 0; // tokens per physical page (multiple of max(n_pad, 256))
-    uint32_t n_pages_max   = 0;
-    uint32_t n_pages_min   = 1;
-    uint32_t n_pages_alloc = 0;
-    uint64_t storage_gen   = 0;
+    uint32_t n_pages_max      = 0;
+    uint32_t n_pages_min      = 1;
+    uint32_t n_pages_alloc    = 0;
+    uint32_t n_pages_reserved = 0;
+    uint64_t storage_gen      = 0;
 
-    uint64_t stat_grow_count    = 0;
-    uint64_t stat_shrink_count  = 0;
-    uint64_t stat_compact_pages = 0;
-    uint32_t stat_peak_pages    = 0;
+    uint64_t stat_grow_count        = 0;
+    uint64_t stat_shrink_count      = 0;
+    uint64_t stat_compact_pages     = 0;
+    uint64_t stat_resize_copy_bytes = 0;
+    uint64_t stat_resize_copy_cells = 0;
+    uint32_t stat_peak_pages        = 0;
 
     // true while prepare() is dry-running apply_ubatch(); prevents physical buffer mutation
     bool in_prepare = false;
@@ -387,7 +405,8 @@ private:
     const uint32_t n_pad = 1;
 
     // SWA
-    const uint32_t n_swa = 0;
+    const uint32_t n_swa      = 0;
+    const uint32_t n_swa_sink = 0;
 
     // env: LLAMA_ATTN_ROT_DISABLE
     bool attn_rot_k = false;
@@ -509,7 +528,7 @@ private:
     bool   seq_rm_cells(llama_seq_id seq_id, llama_pos p0, llama_pos p1, bool allow_reclaim);
 
     bool   resize_storage(uint32_t new_n_pages, uint32_t skip_zero_cells = 0);
-    bool   resize_storage_group(kv_storage_group & group, uint32_t old_alloc_cells, uint32_t new_alloc_cells, uint32_t copy_cells, uint32_t skip_zero_cells, std::vector<uint8_t> & staging);
+    bool   resize_storage_group(kv_storage_group & group, uint32_t old_alloc_cells, uint32_t new_alloc_cells, uint32_t copy_cells, uint32_t skip_zero_cells, std::vector<uint8_t> & staging, uint64_t * out_copy_bytes = nullptr);
     bool   rollback_storage_group(kv_storage_group & group, uint32_t cur_alloc_cells, uint32_t target_alloc_cells, uint32_t copy_cells, std::vector<uint8_t> & staging);
     size_t compact_pages();
 

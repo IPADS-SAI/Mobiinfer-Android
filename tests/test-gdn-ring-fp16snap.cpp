@@ -1093,13 +1093,13 @@ static void test_policy_guards_and_state_write_readback() {
     check(!sim_opfilter_excludes_gdn("MUL_MAT"),              "blocker2c: OPFILTER=MUL_MAT -> allowed");
     check( sim_opfilter_excludes_gdn("[invalid"),             "blocker2c: invalid OPFILTER regex -> conservative disable");
 
-    // Blocker 2a: Qwen4 n_rs_seq < 7 bound matching delta-net-base.cpp n_seq_tokens < 8
+    // Blocker 2a: Qwen4 n_rs_seq <= 8 bound matching delta-net-base.cpp n_seq_tokens <= 9
     auto q4_fp16_snap_allowed = [](uint32_t n_rs_seq, const char * fused_env) {
-        return n_rs_seq > 0 && n_rs_seq < 7 &&
+        return n_rs_seq > 0 && n_rs_seq <= 8 &&
                fused_env != nullptr && fused_env[0] == '2' && fused_env[1] == '\0';
     };
-    check( q4_fp16_snap_allowed(6, "2"), "blocker2a: Qwen4 n_rs_seq=6, FUSED_RS_VERIFY=2 -> allowed");
-    check(!q4_fp16_snap_allowed(7, "2"), "blocker2a: Qwen4 n_rs_seq=7 -> fallback to full FP32 ring");
+    check( q4_fp16_snap_allowed(8, "2"), "blocker2a: Qwen4 n_rs_seq=8, FUSED_RS_VERIFY=2 -> allowed");
+    check(!q4_fp16_snap_allowed(9, "2"), "blocker2a: Qwen4 n_rs_seq=9 -> fallback to full FP32 ring");
     check(!q4_fp16_snap_allowed(6, "1"), "blocker2a: Qwen4 FUSED_RS_VERIFY=1 -> fallback to full FP32 ring");
     check(!q4_fp16_snap_allowed(6, nullptr), "blocker2a: Qwen4 FUSED_RS_VERIFY unset -> fallback to full FP32 ring");
 

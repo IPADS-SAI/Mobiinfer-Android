@@ -3767,7 +3767,8 @@ bool htp_kparams_solve_top_k_mask(
     const struct ggml_tensor * blocks,
     const struct ggml_tensor * extra,
     const struct ggml_tensor * dst,
-    struct htp_top_k_mask_kernel_params * kparams
+    struct htp_top_k_mask_kernel_params * kparams,
+    bool block_pick
 ) {
     memset(kparams, 0, sizeof(*kparams));
 
@@ -3812,10 +3813,23 @@ bool htp_kparams_solve_top_k_mask(
     S.has_score     = score  ? 1 : 0;
     S.has_blocks    = blocks ? 1 : 0;
     S.mask_resident = ggml_nrows(mask) == 1 ? 1 : 0;
+    S.block_pick    = block_pick ? 1 : 0;
 
     // empty inputs would give out-of-range gathers and zero-length DMA rows: leave them to the CPU
     if (S.n_kv == 0 || total_rows == 0 || S.n_pick == 0 || S.n_top == 0 || (blocks && S.n_blk == 0) || (extra && S.n_extra == 0)) {
         return false;
+    }
+    if (block_pick) {
+        if (!score || !blocks || !extra) {
+            return false;
+        }
+        if ((uint32_t) score->ne[0] != S.n_pick || S.n_blk < 2u || S.n_blk > 8u || S.n_extra < S.n_blk) {
+            return false;
+        }
+        const uint32_t expect_k_blk = (S.n_extra + S.n_blk - 1u) / S.n_blk + 1u;
+        if (S.n_top != expect_k_blk || S.n_top < 3u) {
+            return false;
+        }
     }
 
     // PICKS for one row with a resident mask when its single row tile fits, ROWS otherwise
@@ -3846,8 +3860,9 @@ bool htp_kparams_solve_top_k_mask(
     }
 
     // compact kernel_params fields: sizes and offsets in HTP_TOP_K_MASK_UNIT bytes as u16, all multiples of the unit
-    const uint64_t off_extra = htp_top_k_mask_rowin_off_extra(S.n_top);
-    const uint64_t off_score = htp_top_k_mask_rowin_off_score(S.n_top, S.n_extra);
+    const uint32_t extra_vtcm = block_pick ? 32u : S.n_extra;
+    const uint64_t off_extra  = htp_top_k_mask_rowin_off_extra(S.n_top);
+    const uint64_t off_score  = htp_top_k_mask_rowin_off_score(S.n_top, extra_vtcm);
     if (L.rowin_bytes > u16_max || L.tile_bytes > u16_max || off_extra > u16_max || off_score > u16_max || L.off_scratch > u16_max) {
         return false;
     }
@@ -3858,8 +3873,9 @@ bool htp_kparams_solve_top_k_mask(
     kparams->flags        = (dst->type == GGML_TYPE_F16 ? HTP_TOP_K_MASK_F16 : 0) |
                             (score  ? HTP_TOP_K_MASK_HAS_SCORE  : 0) |
                             (blocks ? HTP_TOP_K_MASK_HAS_BLOCKS : 0) |
-                            (extra  ? HTP_TOP_K_MASK_HAS_EXTRA  : 0) |
-                            (S.mask_resident ? HTP_TOP_K_MASK_MASK_RESIDENT : 0);
+                            ((extra && !block_pick) ? HTP_TOP_K_MASK_HAS_EXTRA : 0) |
+                            (S.mask_resident ? HTP_TOP_K_MASK_MASK_RESIDENT : 0) |
+                            (block_pick ? HTP_TOP_K_MASK_BLOCK_PICK : 0);
     kparams->elem_size    = (uint8_t) elem_size;
     kparams->vtcm_size    = (uint32_t) L.total_bytes;
     kparams->n_kv         = S.n_kv;
@@ -3890,7 +3906,7 @@ bool htp_kparams_solve_top_k_mask(
         kparams->u.picks.picks_per_hvx    = (uint32_t) hex_round_up((S.n_top + n_hvx - 1) / n_hvx, 32);
         kparams->u.picks.blocks_slice_u   = slice(L.blocks_bytes);
         kparams->u.picks.top_slice_u      = slice((uint64_t) S.n_top * 4);
-        kparams->u.picks.extra_slice_u    = slice((uint64_t) S.n_extra * 4);
+        kparams->u.picks.extra_slice_u    = slice((uint64_t) (block_pick ? S.n_blk : S.n_extra) * 4);
         kparams->u.picks.score_slice_u    = slice(kparams->score_bytes);
         kparams->u.picks.flags_slice_u    = slice(L.tile_bytes);
     } else {
@@ -5618,6 +5634,129 @@ bool htp_kparams_solve_get_rows_mean_pool(
     return true;
 }
 
+bool htp_kparams_solve_get_rows_transpose(
+    const struct ggml_hexagon_session * sess,
+    const struct ggml_tensor * src0,
+    const struct ggml_tensor * src1,
+    const struct ggml_tensor * dst,
+    struct htp_get_rows_kernel_params * kparams
+) {
+    if (!src0 || !src1 || !dst || !kparams) {
+        return false;
+    }
+    if (htp_session_mdev_count(sess) > 1) {
+        return false;
+    }
+    if (dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    if ((src1->type != GGML_TYPE_I32 && src1->type != GGML_TYPE_I64) || !ggml_is_contiguous_rows(src1)) {
+        return false;
+    }
+    if (!ggml_is_contiguous_rows(src0)) {
+        return false;
+    }
+    if (src0->ne[2] != 1 || src0->ne[3] != 1 || dst->ne[3] != 1) {
+        return false;
+    }
+
+    const int64_t D  = src0->ne[0];
+    const int64_t N0 = dst->ne[0];
+    const int64_t B  = dst->ne[2];
+    if (D <= 0 || (D & 31) != 0 || src0->ne[1] <= 0 ||
+        N0 <= 0 || (N0 & 31) != 0 || dst->ne[1] != D || B <= 0) {
+        return false;
+    }
+    const size_t max_2d_stride = (opt_arch >= 75) ? 0x00FFFFFFu : 0xFFFFu;
+    if (dst->nb[1] > max_2d_stride) {
+        return false;
+    }
+    const int64_t total_tasks64 = N0 * B;
+    if (total_tasks64 <= 0 || total_tasks64 > UINT32_MAX || total_tasks64 != ggml_nelements(src1)) {
+        return false;
+    }
+
+    const bool tiled = ggml_hexagon_tensor_is_tiled(src0);
+    const int  wtype = (tiled && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16)) ? GGML_TYPE_F16 : src0->type;
+    if (tiled) {
+        if (wtype != GGML_TYPE_F16  && wtype != GGML_TYPE_Q1_0 && wtype != GGML_TYPE_Q2_0 &&
+            wtype != GGML_TYPE_Q8_0 && wtype != GGML_TYPE_Q4_0 && wtype != GGML_TYPE_Q4_K &&
+            wtype != GGML_TYPE_Q5_K && wtype != GGML_TYPE_Q6_K) {
+            return false;
+        }
+    } else {
+        if (wtype != GGML_TYPE_F32  && wtype != GGML_TYPE_F16  && wtype != GGML_TYPE_BF16 &&
+            wtype != GGML_TYPE_Q1_0 && wtype != GGML_TYPE_Q2_0 && wtype != GGML_TYPE_Q8_0 &&
+            wtype != GGML_TYPE_Q4_0 && wtype != GGML_TYPE_Q4_K && wtype != GGML_TYPE_Q5_K &&
+            wtype != GGML_TYPE_Q6_K) {
+            return false;
+        }
+    }
+
+    const size_t   vtcm_budget = htp_session_vtcm_size(sess);
+    const uint32_t max_hvx     = htp_session_n_hvx(sess);
+    const uint32_t total_tasks = (uint32_t) total_tasks64;
+
+    static const uint32_t kCandMTiles[] = { 128u, 64u, 32u };
+    uint32_t best_m_tile = 0u;
+    uint32_t best_n_hvx  = 0u;
+    size_t   best_vtcm   = 0u;
+
+    // Prefer largest m_tile that keeps all HVX threads busy (total_tiles >= max_hvx) and fits VTCM.
+    for (uint32_t pass = 0u; pass < 2u && best_m_tile == 0u; ++pass) {
+        for (uint32_t mt : kCandMTiles) {
+            if ((N0 % mt) != 0) {
+                continue;
+            }
+            const uint32_t n_m_per_b   = (uint32_t) (N0 / mt);
+            const uint32_t total_tiles = n_m_per_b * (uint32_t) B;
+            if (pass == 0u && total_tiles < max_hvx) {
+                continue;
+            }
+            uint32_t nth = (std::min)(max_hvx, total_tiles);
+            struct htp_get_rows_transpose_vtcm_layout L;
+            if (pass == 0u) {
+                htp_get_rows_transpose_vtcm_layout_build(&L, wtype, tiled, (uint32_t) D, total_tasks, (int) src1->type, mt, nth);
+                if (L.total_bytes <= vtcm_budget) {
+                    best_m_tile = mt;
+                    best_n_hvx  = nth;
+                    best_vtcm   = L.total_bytes;
+                    break;
+                }
+            } else {
+                while (nth > 1u) {
+                    htp_get_rows_transpose_vtcm_layout_build(&L, wtype, tiled, (uint32_t) D, total_tasks, (int) src1->type, mt, nth);
+                    if (L.total_bytes <= vtcm_budget) {
+                        break;
+                    }
+                    nth--;
+                }
+                htp_get_rows_transpose_vtcm_layout_build(&L, wtype, tiled, (uint32_t) D, total_tasks, (int) src1->type, mt, nth);
+                if (nth > 0u && L.total_bytes <= vtcm_budget) {
+                    best_m_tile = mt;
+                    best_n_hvx  = nth;
+                    best_vtcm   = L.total_bytes;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (best_m_tile == 0u || best_n_hvx == 0u || best_vtcm == 0u || best_vtcm > vtcm_budget) {
+        return false;
+    }
+
+    memset(kparams, 0, sizeof(*kparams));
+    kparams->kernel_type = HTP_GET_ROWS_KERNEL_TRANSPOSE;
+    kparams->flags       = tiled ? HTP_GET_ROWS_FLAG_TRANSPOSE_TILED : 0u;
+    kparams->n_hvx       = best_n_hvx;
+    kparams->total_tasks = total_tasks;
+    kparams->vtcm_size   = (uint32_t) best_vtcm;
+    kparams->pool_ratio  = best_m_tile;
+    kparams->div_ne10    = init_fastdiv_values((uint32_t) (N0 / best_m_tile));
+    return true;
+}
+
 bool htp_kparams_solve_get_rows_expand_add(
     const struct ggml_hexagon_session * sess,
     const struct ggml_tensor * score,
@@ -5954,7 +6093,8 @@ bool htp_kparams_solve(
         const ggml_tensor * src2 = node.inputs.size() > 2 ? node.inputs[2] : nullptr;
         const ggml_tensor * src3 = node.inputs.size() > 3 ? node.inputs[3] : nullptr;
         const ggml_tensor * src4 = node.inputs.size() > 4 ? node.inputs[4] : nullptr;
-        return htp_kparams_solve_top_k_mask(sess, src0, src1, src2, src3, src4, dst, node.kparams<htp_top_k_mask_kernel_params>());
+        const bool block_pick    = (node.params[0] != 0);
+        return htp_kparams_solve_top_k_mask(sess, src0, src1, src2, src3, src4, dst, node.kparams<htp_top_k_mask_kernel_params>(), block_pick);
     }
 
     return htp_kparams_solve(sess, node.node, node.kernel_params);

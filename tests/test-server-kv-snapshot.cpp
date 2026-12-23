@@ -238,6 +238,117 @@ std::string write_synthetic_llama_draft_gguf(const std::string & path, uint32_t 
     return path;
 }
 
+std::string write_synthetic_dflash2_draft_gguf(const std::string & path, uint32_t n_ctx_train, size_t seed) {
+    gguf_context_ptr gguf(gguf_init_empty());
+    llama_model_saver ms(LLM_ARCH_DFLASH, gguf.get());
+
+    const uint32_t n_layer     = 1;
+    const uint32_t n_embd      = 64;
+    const uint32_t n_head      = 4;
+    const uint32_t n_head_kv   = 2;
+    const uint32_t n_embd_head = n_embd / n_head; // 16
+    const uint32_t n_ff        = 64;
+    const uint32_t sel_rank    = 16;
+    const uint32_t sel_top_k   = 4;
+    const uint32_t vocab_size  = 128;
+
+    ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,        llm_arch_name(LLM_ARCH_DFLASH));
+    ms.add_kv(LLM_KV_CONTEXT_LENGTH,              n_ctx_train);
+    ms.add_kv(LLM_KV_EMBEDDING_LENGTH,            n_embd);
+    ms.add_kv(LLM_KV_BLOCK_COUNT,                 n_layer);
+    ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH,         n_ff);
+    ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,        n_head);
+    ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,     n_head_kv);
+    ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,        n_embd_head);
+    ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH,      n_embd_head);
+    ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, 1e-5f);
+    ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,        n_embd_head);
+    ms.add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS,     std::vector<uint32_t>({n_embd_head / 2, 0, 0, 0}));
+    ms.add_kv(LLM_KV_DFLASH_BLOCK_SIZE,           static_cast<uint32_t>(8));
+    ms.add_kv(LLM_KV_DFLASH_CONV_KERNEL_SIZE,     static_cast<uint32_t>(3));
+    ms.add_kv(LLM_KV_DFLASH_CONV_GROUP_SIZE,      static_cast<uint32_t>(4));
+    ms.add_kv(LLM_KV_DFLASH_SELECTOR_RANK,        sel_rank);
+    ms.add_kv(LLM_KV_DFLASH_SELECTOR_TOP_K,       sel_top_k);
+    const std::vector<int32_t> target_layers = { 0, 2 };
+    gguf_set_arr_data(gguf.get(), "dflash.target_layers", GGUF_TYPE_INT32, target_layers.data(), target_layers.size());
+    populate_vocab(gguf.get(), ms);
+    ms.add_kv(LLM_KV_TOKENIZER_MASK_ID,           static_cast<uint32_t>(0));
+
+    const uint32_t n_embd_inp  = 2 * n_embd;
+    const uint32_t n_embd_gqa  = n_embd_head * n_head_kv;
+    const uint32_t conv_k      = 3;
+    const uint32_t conv_g      = 4;
+    const uint32_t conv_proj   = 2 * conv_k * (n_embd / conv_g);
+
+    const size_t ctx_bytes = 8u * 1024u * 1024u;
+    std::vector<uint8_t> mem_buf(ctx_bytes);
+    ggml_init_params gip = { /*mem_size=*/ ctx_bytes, /*mem_buffer=*/ mem_buf.data(), /*no_alloc=*/ false };
+    ggml_context * gctx = ggml_init(gip);
+    REQUIRE(gctx != nullptr, "ggml_init for synthetic dflash2 tensors failed");
+
+    auto fill_det = [&](const char * name, float * data, int64_t n, bool is_norm) {
+        if (is_norm) {
+            std::fill(data, data + n, 1.0f);
+            return;
+        }
+        std::hash<std::string> h;
+        std::mt19937 gen(static_cast<uint32_t>(h(name) + seed));
+        std::normal_distribution<float> dis(0.0f, 0.12f);
+        for (int64_t i = 0; i < n; ++i) {
+            data[i] = dis(gen);
+        }
+    };
+    auto add_1d = [&](const char * name, int64_t ne0, bool is_norm) {
+        ggml_tensor * t = ggml_new_tensor_1d(gctx, GGML_TYPE_F32, ne0);
+        ggml_set_name(t, name);
+        fill_det(name, static_cast<float *>(t->data), ne0, is_norm);
+        gguf_add_tensor(gguf.get(), t);
+    };
+    auto add_2d = [&](const char * name, int64_t ne0, int64_t ne1) {
+        ggml_tensor * t = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, ne0, ne1);
+        ggml_set_name(t, name);
+        fill_det(name, static_cast<float *>(t->data), ne0 * ne1, false);
+        gguf_add_tensor(gguf.get(), t);
+    };
+    auto add_3d = [&](const char * name, int64_t ne0, int64_t ne1, int64_t ne2) {
+        ggml_tensor * t = ggml_new_tensor_3d(gctx, GGML_TYPE_F32, ne0, ne1, ne2);
+        ggml_set_name(t, name);
+        fill_det(name, static_cast<float *>(t->data), ne0 * ne1 * ne2, false);
+        gguf_add_tensor(gguf.get(), t);
+    };
+
+    add_2d("output.weight",               n_embd,     vocab_size);
+    add_2d("selector_predecessor.weight", sel_rank,   vocab_size);
+    add_2d("selector_successor.weight",   sel_rank,   vocab_size);
+    add_2d("selector_hidden.weight",      n_embd,     sel_rank);
+    add_2d("fc.weight",                   n_embd_inp, n_embd);
+    add_1d("enc.output_norm.weight",      n_embd,     true);
+    add_1d("output_norm.weight",          n_embd,     true);
+
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        const std::string p = "blk." + std::to_string(il) + ".";
+        add_1d((p + "attn_norm.weight").c_str(),      n_embd,      true);
+        add_2d((p + "attn_q.weight").c_str(),         n_embd,      n_embd_head * n_head);
+        add_2d((p + "attn_k.weight").c_str(),         n_embd,      n_embd_gqa);
+        add_2d((p + "attn_v.weight").c_str(),         n_embd,      n_embd_gqa);
+        add_2d((p + "attn_output.weight").c_str(),    n_embd_head * n_head, n_embd);
+        add_1d((p + "attn_q_norm.weight").c_str(),    n_embd_head, true);
+        add_1d((p + "attn_k_norm.weight").c_str(),    n_embd_head, true);
+        add_1d((p + "ffn_norm.weight").c_str(),       n_embd,      true);
+        add_2d((p + "ffn_gate.weight").c_str(),       n_embd,      n_ff);
+        add_2d((p + "ffn_down.weight").c_str(),       n_ff,        n_embd);
+        add_2d((p + "ffn_up.weight").c_str(),         n_embd,      n_ff);
+        add_3d((p + "attn_conv_base").c_str(),        n_embd,      conv_k, 2);
+        add_2d((p + "attn_conv_proj.weight").c_str(), n_embd,      conv_proj);
+        add_3d((p + "ffn_conv_base").c_str(),         n_embd,      conv_k, 2);
+        add_2d((p + "ffn_conv_proj.weight").c_str(),  n_embd,      conv_proj);
+    }
+
+    REQUIRE(gguf_write_to_file(gguf.get(), path.c_str(), false), "gguf_write_to_file failed for synthetic dflash2");
+    ggml_free(gctx);
+    return path;
+}
+
 std::vector<char *> to_argv(std::vector<std::string> & args) {
     std::vector<char *> out;
     out.reserve(args.size());
@@ -678,6 +789,134 @@ int main() {
             std::printf("[Scenario 4] PASS: speculative ctx_dft clear/resync on snapshot restore (drafted=%d/%d, bit-exact)\n",
                         r_spec_hit.n_drafted, r_spec_hit2.n_drafted);
             spec_srv.stop();
+        }
+
+        // ── Scenario 8: Feature-conditioned DFlash/DSpark draft KV snapshot restore ─
+        // Regression for disk kv_snapshots leaving ctx_dft almost empty on snapshot-hit turns
+        // (collapsing DSpark/DFlash acceptance to AL~1.04-1.41).
+        {
+            const std::string dflash_gguf = write_synthetic_dflash2_draft_gguf(
+                (tmp.path / "tiny-dflash2-draft.gguf").string(), /*n_ctx_train=*/512, /*seed=*/303);
+            const std::string dflash_gguf_v2 = write_synthetic_dflash2_draft_gguf(
+                (tmp.path / "tiny-dflash2-draft-v2.gguf").string(), /*n_ctx_train=*/512, /*seed=*/404);
+            const std::string dflash_snap_dir = (tmp.path / "kv_snapshots_dflash").string();
+
+            // 8A: Pre-seed a legacy target-only snapshot (no .dft.bin) for doc_prefix
+            {
+                server_harness tgt_only;
+                REQUIRE(tgt_only.start({
+                    "llama-server", "-m", qwen4_gguf,
+                    "-c", "512", "--parallel", "1",
+                    "-b", "128", "-ub", "128", "-fa", "on",
+                    "--no-warmup", "-ngl", "0", "-t", "1",
+                }), "target-only pre-seed server start failed");
+                tgt_only.ctx.configure_kv_snapshot_store(dflash_snap_dir, true, 64ull * 1024ull * 1024ull, 8u, 64u);
+                (void) run_completion(tgt_only.ctx, doc_prefix, 4, /*cache_prompt=*/false);
+                sync_server_idle(tgt_only.ctx);
+                CHECK_MSG(tgt_only.ctx.get_kv_snapshot_stats().entry_count == 1u,
+                          "Scenario 8A: pre-seeded target-only snapshot saved");
+                tgt_only.stop();
+            }
+
+            // 8B: Start DFlash server against the same store:
+            //  - Turn 1 on doc_prefix MUST treat target-only snapshot as MISS (never restore blind empty ctx_dft)
+            //    and MUST upgrade the on-disk entry with a `.dft.bin` sidecar!
+            //  - Turn 2 on reopened doc_plus_q2 (cache_prompt=false) MUST HIT both ctx_tgt & ctx_dft,
+            //    preserving full draft KV state (pos_max + size matching cold prefill, NOT near-empty!).
+            size_t dft_state_bytes_after_hit = 0;
+            {
+                server_harness df_srv;
+                REQUIRE(df_srv.start({
+                    "llama-server", "-m", qwen4_gguf,
+                    "--spec-type", "draft-dflash",
+                    "--spec-draft-model", dflash_gguf,
+                    "--spec-draft-n-max", "4", "--spec-draft-n-min", "0", "--spec-draft-p-min", "0.0",
+                    "-c", "512", "--parallel", "1",
+                    "-b", "128", "-ub", "128", "-fa", "on",
+                    "--no-warmup", "-ngl", "0", "-t", "1",
+                }), "DFlash server start failed");
+                df_srv.ctx.configure_kv_snapshot_store(dflash_snap_dir, true, 64ull * 1024ull * 1024ull, 8u, 64u);
+
+                // First turn sees target-only snapshot without .dft.bin -> MISS, prefills & upgrades with .dft.bin
+                const auto r_upgrade = run_completion(df_srv.ctx, doc_prefix, 4, /*cache_prompt=*/false);
+                sync_server_idle(df_srv.ctx);
+                CHECK_MSG(r_upgrade.n_prompt_tokens_cache == 0,
+                          "Scenario 8B: DFlash must not restore target-only snapshot without draft sidecar");
+                CHECK_MSG(df_srv.ctx.get_kv_snapshot_stats().hits == 0u,
+                          "Scenario 8B: target-only snapshot must count as miss for DFlash");
+                CHECK_MSG(df_srv.ctx.get_kv_snapshot_stats().saves == 1u,
+                          "Scenario 8B: DFlash must upgrade snapshot on disk with draft sidecar");
+
+                int dft_sidecar_files = 0;
+                for (const auto & item : std::filesystem::directory_iterator(dflash_snap_dir)) {
+                    const std::string fn = item.path().filename().string();
+                    if (fn.size() > 8u && fn.compare(fn.size() - 8u, 8u, ".dft.bin") == 0) {
+                        ++dft_sidecar_files;
+                    }
+                }
+                CHECK_MSG(dft_sidecar_files == 1,
+                          "Scenario 8B: expected 1 .dft.bin sidecar in kv_snapshots_dflash");
+
+                llama_context * ctx_dft = df_srv.ctx.get_draft_context();
+                REQUIRE(ctx_dft != nullptr, "Scenario 8B: get_draft_context must be non-null");
+                const size_t cold_dft_bytes = llama_state_seq_get_size(ctx_dft, 0);
+                CHECK_MSG(cold_dft_bytes > 0u, "Scenario 8B: cold ctx_dft state non-empty");
+
+                // Pollute slot with unrelated short turn, then reopen doc_plus_q2 with cache_prompt=false -> HIT!
+                (void) run_completion(df_srv.ctx, other_turn, 2, /*cache_prompt=*/false);
+                sync_server_idle(df_srv.ctx);
+
+                const auto r_df_hit = run_completion(df_srv.ctx, doc_plus_q2, kPredict, /*cache_prompt=*/false);
+                sync_server_idle(df_srv.ctx);
+                CHECK_MSG(df_srv.ctx.get_kv_snapshot_stats().hits == 1u,
+                          "Scenario 8B: DFlash reopened turn must HIT upgraded target+draft snapshot");
+                CHECK_MSG(r_df_hit.n_prompt_tokens_cache == (int32_t) doc_prefix.size(),
+                          "Scenario 8B: DFlash hit must skip full 96-tok prefix");
+                CHECK_MSG(r_df_hit.n_drafted > 0, "Scenario 8B: DFlash must draft after snapshot restore");
+                CHECK_MSG(r_df_hit.tokens == ref_q2_tokens,
+                          "Scenario 8B: DFlash snapshot restore must produce bit-exact greedy tokens");
+
+                // Verify ctx_dft holds ALL prefix + suffix cells (NOT just the 16-tok suffix!).
+                const llama_pos dft_pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_dft), 0);
+                const llama_pos dft_pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), 0);
+                dft_state_bytes_after_hit = llama_state_seq_get_size(ctx_dft, 0);
+                CHECK_MSG(dft_pos_min == 0,
+                          "Scenario 8B: restored ctx_dft pos_min must be 0 (got " + std::to_string(dft_pos_min) + ")");
+                CHECK_MSG(dft_pos_max >= (llama_pos) (doc_plus_q2.size() - 1),
+                          "Scenario 8B: restored ctx_dft pos_max must cover full prompt");
+                CHECK_MSG(dft_state_bytes_after_hit >= cold_dft_bytes,
+                          "Scenario 8B: restored ctx_dft bytes (" + std::to_string(dft_state_bytes_after_hit) +
+                          ") must cover full prefix (>= cold " + std::to_string(cold_dft_bytes) + ")");
+                df_srv.stop();
+            }
+
+            // 8C: Switching to a different DFlash draft model GGUF must reject the old .dft.bin cleanly!
+            {
+                server_harness df_srv2;
+                REQUIRE(df_srv2.start({
+                    "llama-server", "-m", qwen4_gguf,
+                    "--spec-type", "draft-dflash",
+                    "--spec-draft-model", dflash_gguf_v2,
+                    "--spec-draft-n-max", "4", "--spec-draft-n-min", "0", "--spec-draft-p-min", "0.0",
+                    "-c", "512", "--parallel", "1",
+                    "-b", "128", "-ub", "128", "-fa", "on",
+                    "--no-warmup", "-ngl", "0", "-t", "1",
+                }), "DFlash v2 server start failed");
+                df_srv2.ctx.configure_kv_snapshot_store(dflash_snap_dir, true, 64ull * 1024ull * 1024ull, 8u, 64u);
+
+                const auto r_mismatch = run_completion(df_srv2.ctx, doc_plus_q2, kPredict, /*cache_prompt=*/false);
+                sync_server_idle(df_srv2.ctx);
+                CHECK_MSG(df_srv2.ctx.get_kv_snapshot_stats().hits == 0u,
+                          "Scenario 8C: mismatched DFlash draft model must NOT hit old .dft.bin");
+                CHECK_MSG(r_mismatch.n_prompt_tokens_cache == 0,
+                          "Scenario 8C: mismatched DFlash draft model must cold-prefill cleanly");
+                CHECK_MSG(r_mismatch.tokens == ref_q2_tokens,
+                          "Scenario 8C: mismatched DFlash fallback must stay bit-exact greedy");
+                df_srv2.stop();
+            }
+
+            std::printf("[Scenario 8] PASS: DFlash/DSpark draft sidecar upgrade, full ctx_dft restore (%zu B), & draft-model mismatch rejection\n",
+                        dft_state_bytes_after_hit);
         }
     } catch (const std::exception & e) {
         std::fprintf(stderr, "UNCAUGHT EXCEPTION: %s\n", e.what());

@@ -8,7 +8,7 @@
 
 **在手机上本地运行 35B 级 MoE 大模型**
 
-[![Release](https://img.shields.io/badge/release-v0.5.10-blue)](https://github.com/IPADS-SAI/Mobiinfer-Android/releases)
+[![Release](https://img.shields.io/badge/release-v0.5.11-blue)](https://github.com/IPADS-SAI/Mobiinfer-Android/releases)
 [![Platform](https://img.shields.io/badge/platform-Android%20%7C%20Snapdragon%20%26%20Universal-3DDC84)](#)
 [![Backend](https://img.shields.io/badge/backend-Hexagon%20NPU%20%7C%20Vulkan%20GPU%20%7C%20CPU-blue)](#)
 [![Base](https://img.shields.io/badge/built%20on-llama.cpp--omni-orange)](#)
@@ -22,6 +22,7 @@
 
 ## 最新动态
 
+- [2026.12.23] 🚀 发布 **MobiInfer-Android v0.5.11**：长上下文推理全面提速（Hexagon FlashAttention/QSA/GDN/SwiGLU 融合加速、Attention-Sink 无损 SWA、N-gram + 自适应投机解码与 Q8_0 KV 自动切换）、小米设备默认关闭弹性扩缩容并新增 NPU 内存映射提示、修复长上下文 HTP 崩溃与多模态对话恢复/工具调用/上下文溢出恢复、新增德语（`de`）及 Android 13+ 应用内语言支持。
 - [2026.12.21] 🚀 发布 **MobiInfer-Android v0.5.10**：新增手机多模态LLM API服务，新增闪退日志上传和 HTP 失败降级保护，修复输出过长截断bug。
 - [2026.12.20] 🔥 发布 **MobiInfer-Android v0.5.9**：新增**无限制**模式。新增**MiniCPM5-15B-A2.5B**模型支持，骁龙 8 Elite Gen 5 Decode最高 100+ tok/s。
 - [2026.12.17] 🚀 发布 **MobiInfer-Android v0.5.7**：骁龙 8 Elite Gen 6 `Q2_K` 长上下文 Prefill 最高达 **767.8 tok/s**、骁龙 8 Elite Gen 5 `Q2_K` Decode最高 **76.7 tok/s**、`Q3_K` Decode **52.6 tok/s**、`Q4_0` Decode **38.6 tok/s**

@@ -114,6 +114,10 @@ class UpdateCheckerTest {
             UpdateChecker.pickNotesText("中文说明", "English notes", LocaleManager.AppLanguage.EN),
         )
         assertEquals(
+            "English notes",
+            UpdateChecker.pickNotesText("中文说明", "English notes", LocaleManager.AppLanguage.DE),
+        )
+        assertEquals(
             "中文说明",
             UpdateChecker.pickNotesText("中文说明", "English notes", LocaleManager.AppLanguage.ZH),
         )

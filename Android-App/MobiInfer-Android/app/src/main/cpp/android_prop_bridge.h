@@ -97,6 +97,7 @@ inline constexpr PropEnvMapping kMoeSpecAndRuntimePropOverrides[] = {
     { "debug.mobiinfer.spec_io_adaptive",         "LLAMA_SPEC_IO_ADAPTIVE" },
     { "debug.mobiinfer.spec_io_adaptive_min",     "LLAMA_SPEC_IO_ADAPTIVE_MIN" },
     { "debug.mobiinfer.spec_io_adaptive_win_cap", "LLAMA_SPEC_IO_ADAPTIVE_WIN_CAP" },
+    { "debug.mobiinfer.spec_ngram_prematch",      "LLAMA_SPEC_NGRAM_PREMATCH" },
     { "debug.mobiinfer.spec_ddtree",              "LLAMA_SPEC_DDTREE" },
     { "debug.mobiinfer.spec_ddtree_rows",         "LLAMA_SPEC_DDTREE_ROWS" },
     { "debug.mobiinfer.spec_ddtree_temp",         "LLAMA_SPEC_DDTREE_TEMP" },

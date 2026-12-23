@@ -87,7 +87,8 @@ class PrefillProgressAndLongContextTest {
         // Q8_0 + paged KV thresholds
         assertFalse(PrefillProgress.usesQ8KvCache(1024))
         assertFalse(PrefillProgress.usesQ8KvCache(4096))
-        assertFalse(PrefillProgress.usesQ8KvCache(8192))
+        assertFalse(PrefillProgress.usesQ8KvCache(7168))
+        assertTrue(PrefillProgress.usesQ8KvCache(8192))
         assertTrue(PrefillProgress.usesQ8KvCache(9216))
         assertTrue(PrefillProgress.usesQ8KvCache(16384))
         assertTrue(PrefillProgress.usesQ8KvCache(32768))
@@ -241,6 +242,7 @@ class PrefillProgressAndLongContextTest {
         // Low-VMEM never enables paged KV or Q8_0 KV heuristics.
         assertFalse(PrefillProgress.usesPagedKvCache(16_384, lowVmem = true))
         assertFalse(PrefillProgress.usesPagedKvCache(32_768, lowVmem = true))
+        assertFalse(PrefillProgress.usesQ8KvCache(8_192, lowVmem = true))
         assertFalse(PrefillProgress.usesQ8KvCache(16_384, lowVmem = true))
         assertFalse(PrefillProgress.usesQ8KvCache(32_768, lowVmem = true))
     }

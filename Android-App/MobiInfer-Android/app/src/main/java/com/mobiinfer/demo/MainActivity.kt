@@ -210,7 +210,10 @@ class MainActivity : AppCompatActivity() {
         callback?.invoke(proceed)
     }
     private var isInlineDownloading = false
+    @Volatile
     private var isInlineModelLoad = false
+    @Volatile
+    private var isDefaultModelLoad = false
     private var lastDownloadUiAt = 0L
     private var messageIdCounter = 1L
     private val messages = mutableListOf<ChatMessage>()
@@ -235,6 +238,8 @@ class MainActivity : AppCompatActivity() {
             launchInstallPermission = { intent -> installPermissionLauncher.launch(intent) },
         )
     }
+
+    private var xiaomiNpuNoticeDialog: AlertDialog? = null
 
     private val crashReportCoordinator: CrashReportCoordinator by lazy {
         CrashReportCoordinator(activity = this)
@@ -450,6 +455,29 @@ class MainActivity : AppCompatActivity() {
         // If the previous process run ended abnormally, ask for explicit consent
         // before uploading the sanitized crash/diagnostic log.
         crashReportCoordinator.checkAndPromptOnLaunch()
+
+        maybeShowXiaomiNpuMmapNotice()
+    }
+
+    private fun maybeShowXiaomiNpuMmapNotice() {
+        if (isFinishing || isDestroyed) return
+        if (!ModelPrefsStore.shouldShowXiaomiNpuMmapNotice(this)) return
+        if (xiaomiNpuNoticeDialog?.isShowing == true) return
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.xiaomi_npu_mmap_notice_title)
+            .setMessage(R.string.xiaomi_npu_mmap_notice_message)
+            .setPositiveButton(R.string.xiaomi_npu_mmap_notice_ok) { _, _ ->
+                ModelPrefsStore.markXiaomiNpuMmapNoticeShown(this)
+            }
+            .setOnCancelListener {
+                ModelPrefsStore.markXiaomiNpuMmapNoticeShown(this)
+            }
+            .setOnDismissListener {
+                xiaomiNpuNoticeDialog = null
+            }
+            .create()
+        xiaomiNpuNoticeDialog = dialog
+        dialog.show()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -771,10 +799,15 @@ class MainActivity : AppCompatActivity() {
             if (pendingRestore &&
                 ::engine.isInitialized &&
                 engine.state.value is LlamaState.ModelReady &&
-                MainActivityLifecycleGuard.shouldSyncLoadedModelContext(
+                MainActivityLifecycleGuard.shouldRunObserverContextSync(
                     engineIsReady = engine.isReady,
                     engineLoadedModelId = loadedModelId,
                     selectedModelId = selectedModel.id,
+                    isInlineModelLoad = isInlineModelLoad,
+                    isQuietReload = isQuietReload,
+                    isDefaultModelLoad = isDefaultModelLoad,
+                    navigatingInternalActivity = navigatingInternalActivity,
+                    settingsChatSetupPending = engine.hasPendingSettingsChatSetup,
                 )
             ) {
                 restoreCurrentConversationHistory()
@@ -905,7 +938,19 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun clearEngineContext() {
-        if (!::engine.isInitialized || engine.state.value !is LlamaState.ModelReady) return
+        if (!::engine.isInitialized ||
+            engine.state.value !is LlamaState.ModelReady ||
+            !MainActivityLifecycleGuard.shouldRunObserverContextSync(
+                engineIsReady = engine.isReady,
+                engineLoadedModelId = loadedModelId,
+                selectedModelId = LlamaEngine.getSelectedModel(applicationContext).id,
+                isInlineModelLoad = isInlineModelLoad,
+                isQuietReload = isQuietReload,
+                isDefaultModelLoad = isDefaultModelLoad,
+                navigatingInternalActivity = navigatingInternalActivity,
+                settingsChatSetupPending = engine.hasPendingSettingsChatSetup,
+            )
+        ) return
         val prev = contextRefreshJob
         enableInput(false)
         contextRefreshJob = lifecycleScope.launch(Dispatchers.IO) {
@@ -1104,6 +1149,7 @@ class MainActivity : AppCompatActivity() {
         val ctx = applicationContext
         val locale = LocaleManager.currentLanguage(ctx).tag
         val toolEnabled = LlamaEngine.isImageToolEnabled(ctx)
+        if (!toolEnabled) return ""
         return SystemPrompts.systemMessage(
             isChinese = locale.startsWith("zh"),
             toolEnabled = toolEnabled,
@@ -1362,21 +1408,28 @@ class MainActivity : AppCompatActivity() {
                         if (generationJob?.isActive != true &&
                             contextRefreshJob?.isActive != true &&
                             imagePrefillJob?.isActive != true &&
-                            !isInlineModelLoad
+                            !isInlineModelLoad &&
+                            !isQuietReload &&
+                            !isDefaultModelLoad
                         ) {
                             enableInput(true)
                         }
                         updateUIForModelType()
                         val selectedId = LlamaEngine.getSelectedModel(applicationContext).id
-                        val loadedMatchesSelected = MainActivityLifecycleGuard.shouldSyncLoadedModelContext(
+                        val canObserverSync = MainActivityLifecycleGuard.shouldRunObserverContextSync(
                             engineIsReady = engine.isReady,
                             engineLoadedModelId = loadedModelId,
                             selectedModelId = selectedId,
+                            isInlineModelLoad = isInlineModelLoad,
+                            isQuietReload = isQuietReload,
+                            isDefaultModelLoad = isDefaultModelLoad,
+                            navigatingInternalActivity = navigatingInternalActivity,
+                            settingsChatSetupPending = engine.hasPendingSettingsChatSetup,
                         )
-                        if (!prepareChatAfterSettingsLoad() && loadedMatchesSelected) {
-                            if (pendingRestore && !navigatingInternalActivity) {
+                        if (!prepareChatAfterSettingsLoad() && canObserverSync) {
+                            if (pendingRestore) {
                                 restoreCurrentConversationHistory()
-                            } else if (!pendingRestore) {
+                            } else {
                                 // Switching UI language restarts MainActivity while keeping the
                                 // singleton LlamaEngine resident. Refresh the KV system prompt
                                 // atomically when the locale prompt no longer matches.
@@ -1473,7 +1526,9 @@ class MainActivity : AppCompatActivity() {
             imagePrefillJob?.isActive == true ||
             contextRefreshJob?.isActive == true ||
             isLoadingConversation ||
-            isInlineModelLoad
+            isInlineModelLoad ||
+            isQuietReload ||
+            isDefaultModelLoad
 
     /** Says why a send was not accepted instead of swallowing it. */
     private fun explainBusy() {
@@ -2140,16 +2195,19 @@ class MainActivity : AppCompatActivity() {
         if (!isModelReady) {
             reloadStatusMessageId = aiMsgId
             isQuietReload = true
-            updateAiStatus(aiMsgId, getString(R.string.tool_reloading_model))
-            // The image stack (up to 9 GB for the q4 checkpoint) is idle now
-            // and the chat model needs that memory back: free it before the
-            // reload, otherwise the allocator has to reclaim pages under
-            // pressure and the reload crawls. The next draw reloads it, which
-            // is the same cost the other direction already pays.
-            imageStackCoordinator.releaseLoadedContextForToolReload(imageEngine)
-            val reloaded = reloadChatModel()
-            isQuietReload = false
-            reloadStatusMessageId = null
+            val reloaded = try {
+                updateAiStatus(aiMsgId, getString(R.string.tool_reloading_model))
+                // The image stack (up to 9 GB for the q4 checkpoint) is idle now
+                // and the chat model needs that memory back: free it before the
+                // reload, otherwise the allocator has to reclaim pages under
+                // pressure and the reload crawls. The next draw reloads it, which
+                // is the same cost the other direction already pays.
+                imageStackCoordinator.releaseLoadedContextForToolReload(imageEngine)
+                reloadChatModel()
+            } finally {
+                isQuietReload = false
+                reloadStatusMessageId = null
+            }
             if (!reloaded) {
                 updateAiStatus(aiMsgId, null)
                 appendAiText(
@@ -2190,7 +2248,10 @@ class MainActivity : AppCompatActivity() {
         val ctx = applicationContext
         val model = LlamaEngine.getSelectedModel(ctx)
         if (!LlamaEngine.modelsExist(ctx, model)) return false
+        val hadPendingRestore = pendingRestore
         return try {
+            pendingRestore = false
+            contextRefreshJob?.join()
             val mmproj = LlamaEngine.resolveEffectiveMmprojPath(ctx, model)
             engine.loadModel(LlamaEngine.modelPath(ctx, model), mmproj)
             applyChatSystemPrompt()
@@ -2203,8 +2264,11 @@ class MainActivity : AppCompatActivity() {
             restoreHistoryForCurrentConversation()
             isModelReady = true
             true
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e(TAG, "Failed to reload the chat model after image generation", e)
+            if (hadPendingRestore) pendingRestore = true
             isModelReady = false
             false
         }
@@ -2336,20 +2400,43 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        if (isDefaultModelLoad) return
+        val shouldRestore = pendingRestore
+        pendingRestore = false
+        isDefaultModelLoad = true
         showLoading(true)
         lifecycleScope.launch(Dispatchers.IO) {
             try {
+                contextRefreshJob?.join()
                 val mmprojArg = LlamaEngine.resolveEffectiveMmprojPath(ctx, model)
                 engine.loadModel(ggufFile.absolutePath, mmprojArg)
                 applyChatSystemPrompt()
+                if (shouldRestore) {
+                    restoreHistoryForCurrentConversation()
+                }
+                withContext(Dispatchers.Main) {
+                    isDefaultModelLoad = false
+                    if (pendingRestore && engine.isReady) {
+                        restoreCurrentConversationHistory()
+                    } else if (!isBusy() && engine.isReady) {
+                        enableInput(true)
+                    }
+                }
+            } catch (e: CancellationException) {
+                isDefaultModelLoad = false
+                throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Error loading model", e)
                 runCatching { engine.unloadModel() }
                 engine.resetToInitialized()
                 hasAutoLoaded = false
-                withContext(Dispatchers.Main) {
+                withContext(NonCancellable + Dispatchers.Main) {
+                    isDefaultModelLoad = false
+                    if (shouldRestore) pendingRestore = true
                     showChatModelLoadError(e)
                 }
+            } finally {
+                isDefaultModelLoad = false
             }
         }
     }
@@ -3192,6 +3279,8 @@ class MainActivity : AppCompatActivity() {
         val pendingVideo = pendingVideoUri
         if (pendingText == null && pendingImage == null && pendingVideo == null) return
         if (isInlineModelLoad) return
+        val hadPendingRestore = pendingRestore
+        pendingRestore = false
         cancelBottomSettleAnchor()
         autoFollowStreaming = true
         isInlineModelLoad = true
@@ -3278,6 +3367,10 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
+                // Wait for any in-flight conversation context refresh before
+                // unloading/reloading so it cannot race with applyChatSystemPrompt().
+                contextRefreshJob?.join()
+
                 // A different model may still be loaded (selection is lazy), or a
                 // previous generation/load may have left the engine in Error with
                 // native resources still held. Drop them before loading fresh.
@@ -3349,11 +3442,15 @@ class MainActivity : AppCompatActivity() {
                         enableInput(true)
                     }
                 }
+            } catch (e: CancellationException) {
+                isInlineModelLoad = false
+                throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Inline model load failed", e)
                 runCatching { engine.unloadModel() }
-                withContext(Dispatchers.Main) {
+                withContext(NonCancellable + Dispatchers.Main) {
                     isInlineModelLoad = false
+                    if (hadPendingRestore) pendingRestore = true
                     chatAdapter.clearActiveAiMessage()
                     if (placeholderId >= 0) removeMessage(placeholderId)
                     imageMessageId?.let { removeMessage(it) }
@@ -3372,6 +3469,8 @@ class MainActivity : AppCompatActivity() {
                     enableInput(true)
                     showChatModelLoadError(e)
                 }
+            } finally {
+                isInlineModelLoad = false
             }
         }
     }
@@ -3400,6 +3499,8 @@ class MainActivity : AppCompatActivity() {
             // applyChatSystemPrompt() had just installed a moment earlier.
             engine.restoreConversation(turns)
             CriticalLog.log("chat", "history replayed: ${turns.size} turns")
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             // Silence here used to hide a permanently empty context.
             Log.e(TAG, "Failed to replay conversation history", e)
@@ -3413,6 +3514,24 @@ class MainActivity : AppCompatActivity() {
             messages.removeAt(index)
             chatAdapter.submitList(messages.toList())
         }
+    }
+
+    private fun formatStreamErrorMessage(error: Throwable): String {
+        if (ServerFirstChatBridge.isContextOverflowError(error)) {
+            val details = ServerFirstChatBridge.parseContextOverflowDetails(error)
+            val promptTokens = details?.promptTokens ?: 0
+            val effectiveLimit = details?.contextLimit?.takeIf { it > 0 }
+                ?: engine.getLoadedContextSize()?.takeIf { it > 0 }
+                ?: 0
+            return when {
+                promptTokens > 0 && effectiveLimit > 0 ->
+                    getString(R.string.context_overflow_prompt_with_usage, promptTokens, effectiveLimit)
+                effectiveLimit > 0 ->
+                    getString(R.string.context_overflow_prompt_with_limit, effectiveLimit)
+                else -> getString(R.string.context_overflow_prompt)
+            }
+        }
+        return error.message.orEmpty().ifBlank { getString(android.R.string.dialog_alert_title) }
     }
 
     private fun sendPrompt(
@@ -3432,7 +3551,7 @@ class MainActivity : AppCompatActivity() {
 
         collapseAppBar()
 
-        if (!userMessageAlreadyAdded) {
+        val userMsgId: Long? = if (!userMessageAlreadyAdded) {
             val msgId = messageIdCounter++
             val userMessage = ChatMessage.UserMessage(
                 id = msgId,
@@ -3447,6 +3566,9 @@ class MainActivity : AppCompatActivity() {
             chatAdapter.submitList(messages.toList()) {
                 scrollToBottom()
             }
+            msgId
+        } else {
+            (messages.lastOrNull { it is ChatMessage.UserMessage } as? ChatMessage.UserMessage)?.id
         }
         // Persist immediately so the new conversation enters the history list
         // (and the user's turn survives an interruption).
@@ -3469,6 +3591,8 @@ class MainActivity : AppCompatActivity() {
         val isFirstUserTurn = messages.count { it is ChatMessage.UserMessage } <= 1
         val pendingRefresh = contextRefreshJob
         generationJob = lifecycleScope.launch(Dispatchers.Default) {
+            val selfJob = coroutineContext[Job]
+            try {
             pendingRefresh?.join()
             if (resetStatsForTextOnlyTurn && isFirstUserTurn && engine.isReady) {
                 val expected = expectedChatSystemPrompt()
@@ -3491,6 +3615,7 @@ class MainActivity : AppCompatActivity() {
                     ensureLiveEngineInstance()
                     isModelReady = false
                     lastSystemPromptHadImageTool = null
+                    if (generationJob === selfJob) generationJob = null
                     enableInput(true)
                 }
                 return@launch
@@ -3500,6 +3625,7 @@ class MainActivity : AppCompatActivity() {
             var fullResponse = StringBuilder()
             val firstTokenSeen = AtomicBoolean(false)
             var toolInvoked = false
+            var streamError: Throwable? = null
             // Stream live prefill progress into the active bubble while the prompt
             // is being evaluated, without triggering full RecyclerView rebinds.
             val prefillStatusJob = launch(Dispatchers.Main) {
@@ -3526,6 +3652,9 @@ class MainActivity : AppCompatActivity() {
             engine.sendUserPrompt(promptOverride ?: userMsg)
                 .onCompletion { cause ->
                     prefillStatusJob.cancel()
+                    if (cause != null && cause !is CancellationException) {
+                        streamError = cause
+                    }
                     withContext(NonCancellable) {
                         val (prefillRate, decodeRate) = runCatching {
                             engine.readPerformanceRates()
@@ -3552,7 +3681,40 @@ class MainActivity : AppCompatActivity() {
                         } else {
                             ContextTruncationInfo(TruncationReason.NONE)
                         }
+                        val contextLimitToastMsg = if (truncationInfo.reason == TruncationReason.CONTEXT_LIMIT) {
+                            when {
+                                truncationInfo.contextLimit > 0 && truncationInfo.usedTokens > 0 ->
+                                    getString(
+                                        R.string.context_limit_reached_with_usage,
+                                        truncationInfo.usedTokens,
+                                        truncationInfo.contextLimit
+                                    )
+                                truncationInfo.contextLimit > 0 ->
+                                    getString(
+                                        R.string.context_limit_reached_with_limit,
+                                        truncationInfo.contextLimit
+                                    )
+                                else -> getString(R.string.context_limit_reached)
+                            }
+                        } else null
+                        val errorNotice = if (cause != null && cause !is CancellationException) {
+                            formatStreamErrorMessage(cause)
+                        } else null
+                        val finalStatus = errorNotice ?: contextLimitToastMsg
+                        val excludeUserFromHistory = cause != null &&
+                            cause !is CancellationException &&
+                            (fullResponse.isEmpty() || ServerFirstChatBridge.isContextOverflowError(cause))
                         withContext(Dispatchers.Main) {
+                            if (excludeUserFromHistory && userMsgId != null) {
+                                val uIdx = messages.indexOfFirst { it.id == userMsgId }
+                                val uMsg = if (uIdx >= 0) messages[uIdx] as? ChatMessage.UserMessage else null
+                                if (uMsg != null && !uMsg.excludeFromHistory) {
+                                    messages[uIdx] = uMsg.copy(excludeFromHistory = true)
+                                }
+                            }
+                            if (cause != null && generationJob === selfJob) {
+                                generationJob = null
+                            }
                             val index = messages.indexOfFirst { it.id == aiMsgId }
                             if (index >= 0) {
                                 val shouldFollowBottom = autoFollowStreaming
@@ -3563,7 +3725,7 @@ class MainActivity : AppCompatActivity() {
                                     text = ImageTool.strip(fullResponse.toString()),
                                     isGenerating = false,
                                     metrics = metrics,
-                                    status = null
+                                    status = finalStatus
                                 )
                                 chatAdapter.setGeneratingDone(aiMsgId)
                                 chatAdapter.clearActiveAiMessage()
@@ -3580,23 +3742,9 @@ class MainActivity : AppCompatActivity() {
                             }
                             when (truncationInfo.reason) {
                                 TruncationReason.CONTEXT_LIMIT -> {
-                                    val msg = when {
-                                        truncationInfo.contextLimit > 0 && truncationInfo.usedTokens > 0 ->
-                                            getString(
-                                                R.string.context_limit_reached_with_usage,
-                                                truncationInfo.usedTokens,
-                                                truncationInfo.contextLimit
-                                            )
-                                        truncationInfo.contextLimit > 0 ->
-                                            getString(
-                                                R.string.context_limit_reached_with_limit,
-                                                truncationInfo.contextLimit
-                                            )
-                                        else -> getString(R.string.context_limit_reached)
-                                    }
                                     Toast.makeText(
                                         this@MainActivity,
-                                        msg,
+                                        contextLimitToastMsg ?: getString(R.string.context_limit_reached),
                                         Toast.LENGTH_LONG
                                     ).show()
                                 }
@@ -3615,19 +3763,9 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 .catch { error ->
+                    streamError = error
                     withContext(Dispatchers.Main) {
-                        val message = error.message.orEmpty()
-                        val text = if (message.contains("context size", ignoreCase = true) ||
-                                      message.contains("context capacity", ignoreCase = true)) {
-                            val effectiveLimit = engine.getLoadedContextSize()
-                            if (effectiveLimit != null && effectiveLimit > 0) {
-                                getString(R.string.context_limit_reached_with_limit, effectiveLimit)
-                            } else {
-                                getString(R.string.context_limit_reached)
-                            }
-                        } else {
-                            message.ifBlank { getString(android.R.string.dialog_alert_title) }
-                        }
+                        val text = formatStreamErrorMessage(error)
                         Toast.makeText(this@MainActivity, text, Toast.LENGTH_LONG).show()
                     }
                 }
@@ -3654,6 +3792,10 @@ class MainActivity : AppCompatActivity() {
                     }
                     persistDuringStreaming()
                 }
+
+            if (streamError != null) {
+                return@launch
+            }
 
             // The model asked for a picture. The text so far is what it said
             // before the call; from here on the image path owns this bubble.
@@ -3716,6 +3858,18 @@ class MainActivity : AppCompatActivity() {
                     withContext(Dispatchers.Main) { setAiText(aiMsgId, clean, isGenerating = false) }
                 }
             }
+            } finally {
+                withContext(NonCancellable + Dispatchers.Main) {
+                    if (generationJob === selfJob) {
+                        generationJob = null
+                        if (!isBusy() && !isLoadingConversation) {
+                            enableInput(true)
+                        } else {
+                            refreshSendButtonState()
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -3767,8 +3921,11 @@ class MainActivity : AppCompatActivity() {
             localApiStatusCapsule.setActivityResumed(true)
         }
         updateDmaPaceMode(resumed = true)
+        LocaleManager.syncOsLocaleIfNeeded(this)
         val currentTag = LocaleManager.currentLanguage(this).tag
-        if (createdWithLocale != null && createdWithLocale != currentTag) {
+        val needsLocaleRecreate = LocaleManager.consumePendingColdStartRecreate() ||
+            (createdWithLocale != null && createdWithLocale != currentTag)
+        if (needsLocaleRecreate) {
             isLocaleRestart = true
             LocaleManager.recreateSeamlessly(this)
             return
@@ -3870,10 +4027,15 @@ class MainActivity : AppCompatActivity() {
         }
         if (!prepareChatAfterSettingsLoad() &&
             pendingRestore &&
-            MainActivityLifecycleGuard.shouldSyncLoadedModelContext(
+            MainActivityLifecycleGuard.shouldRunObserverContextSync(
                 engineIsReady = engine.isReady,
                 engineLoadedModelId = loadedModelId,
                 selectedModelId = selectedOnResume.id,
+                isInlineModelLoad = isInlineModelLoad,
+                isQuietReload = isQuietReload,
+                isDefaultModelLoad = isDefaultModelLoad,
+                navigatingInternalActivity = navigatingInternalActivity,
+                settingsChatSetupPending = engine.hasPendingSettingsChatSetup,
             )
         ) {
             restoreCurrentConversationHistory()
@@ -3882,22 +4044,33 @@ class MainActivity : AppCompatActivity() {
 
     private fun prepareChatAfterSettingsLoad(): Boolean {
         if (!isActivityResumed || navigatingInternalActivity || isInlineModelLoad ||
+            isQuietReload || isDefaultModelLoad ||
             !engine.claimSettingsChatSetup()
         ) return false
 
+        val hadPendingRestore = pendingRestore
         pendingRestore = false
         isInlineModelLoad = true
         lifecycleScope.launch {
             try {
+                contextRefreshJob?.join()
                 applyChatSystemPrompt()
                 restoreHistoryForCurrentConversation()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to initialize chat after loading from Settings", e)
+                if (hadPendingRestore) pendingRestore = true
                 showChatModelLoadError(e)
             } finally {
-                isInlineModelLoad = false
+                withContext(NonCancellable + Dispatchers.Main) {
+                    isInlineModelLoad = false
+                    if (pendingRestore && engine.isReady) {
+                        restoreCurrentConversationHistory()
+                    } else if (!isBusy() && engine.isReady) {
+                        enableInput(true)
+                    }
+                }
             }
         }
         return true
@@ -3966,6 +4139,8 @@ class MainActivity : AppCompatActivity() {
         updateKeepScreenOn(false)
         otaUpdateCoordinator.dismissDialogs()
         crashReportCoordinator.dismissDialogs()
+        xiaomiNpuNoticeDialog?.dismiss()
+        xiaomiNpuNoticeDialog = null
         if (::localApiStatusCapsule.isInitialized) {
             localApiStatusCapsule.dismissDialogs()
         }

@@ -21,12 +21,13 @@ enum htp_top_k_mask_kernel {
 #define HTP_TOP_K_MASK_HAS_BLOCKS    (1u << 2)
 #define HTP_TOP_K_MASK_HAS_EXTRA     (1u << 3)
 #define HTP_TOP_K_MASK_MASK_RESIDENT (1u << 4) // mask has exactly 1 row
+#define HTP_TOP_K_MASK_BLOCK_PICK    (1u << 5) // fused QSA block_topk: src1=top_blk, src2=score, src3=blk_cells, src4=pick_idx, n_extra=width
 
 #define HTP_TOP_K_MASK_UNIT 128 // unit of the compact u16 sizes in kernel_params
 
 struct htp_top_k_mask_shape {
     uint32_t n_kv, elem_size, n_top, n_pick, n_blk, n_extra;
-    uint32_t has_score, has_blocks, mask_resident;
+    uint32_t has_score, has_blocks, mask_resident, block_pick;
 };
 
 struct htp_top_k_mask_vtcm_layout {
@@ -62,7 +63,8 @@ static inline void htp_top_k_mask_vtcm_layout_build(struct htp_top_k_mask_vtcm_l
     const uint64_t blocks_bytes = htp_top_k_mask_align128(blocks_exact);
     const uint64_t mask_exact   = S->mask_resident && !picks ? (uint64_t) S->n_kv * S->elem_size : 0;
     const uint64_t mask_bytes   = htp_top_k_mask_align128(mask_exact);
-    const uint64_t rowin_bytes  = htp_top_k_mask_rowin_off_score(S->n_top, S->n_extra) +
+    const uint32_t extra_vtcm   = S->block_pick ? 32u : S->n_extra;
+    const uint64_t rowin_bytes  = htp_top_k_mask_rowin_off_score(S->n_top, extra_vtcm) +
                                   (S->has_score ? htp_top_k_mask_align128((uint64_t) S->n_pick * 4) : 0);
     const uint64_t tile_bytes   = htp_top_k_mask_align128((uint64_t) tile_cols * S->elem_size);
 

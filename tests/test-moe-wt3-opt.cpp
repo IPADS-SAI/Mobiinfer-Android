@@ -695,14 +695,22 @@ static void test_speculative_defaults_policy() {
     using mobiinfer::default_draft_p_min;
     using mobiinfer::resolve_draft_p_min;
 
-    // Qwen4 DFlash2: Q2_K -> n_max=5 (narrow window 1..64 enables cum_p_sel 0.20);
+    // Qwen4 DFlash2: Q2_K -> n_max=6 (narrow window 1..64 enables cum_p_sel 0.20);
     // Q3_K/Q4_K -> n_max=3 (partial cache 1..140 enables cum_p_sel 0.30).
     {
         DraftDefaultsInput in{};
         in.is_dflash = true;
         in.qwen4 = true;
         in.is_q2k_layer = true;
-        assert(default_draft_n_max(in) == 5);
+        assert(default_draft_n_max(in) == 6);
+        assert(mobiinfer::default_hc_group_norm(in) == 1);
+        auto other = in;
+        other.is_dflash = false;
+        assert(mobiinfer::default_hc_group_norm(other) == 2);
+        other = in;
+        other.qwen4 = false;
+        assert(mobiinfer::default_hc_group_norm(other) == 2);
+        assert(default_draft_n_max(other) == 5);
         in.cache_slots = 172;
         assert(default_draft_p_min(in) == 0.0f);
         in.cache_slots = 65;
@@ -717,6 +725,7 @@ static void test_speculative_defaults_policy() {
         assert(default_draft_p_min(in) == 0.0f);
 
         in.is_q2k_layer = false;
+        assert(mobiinfer::default_hc_group_norm(in) == 2);
         assert(default_draft_n_max(in) == 3);
         in.cache_slots = 141;
         assert(default_draft_p_min(in) == 0.0f);
@@ -958,7 +967,7 @@ static void test_adaptive_speculative_controller() {
         q4q2.is_dflash = true; q4q2.qwen4 = true; q4q2.is_q2k_layer = true;
         assert(!default_adaptive_draft_enabled(q4q2));
         assert(default_adaptive_draft_n_max_cap(q4q2, 10200) == 6);
-        assert(default_adaptive_draft_n_max_cap(q4q2, 7200) == 5);
+        assert(default_adaptive_draft_n_max_cap(q4q2, 7200) == 6);
         assert(default_adaptive_draft_p_min_ext(q4q2) == 0.55f);
 
         DraftDefaultsInput q4q3{};

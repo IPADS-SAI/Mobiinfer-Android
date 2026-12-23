@@ -1190,6 +1190,18 @@ struct llama_moe_slot_runtime::impl {
     std::thread pf_delta_prealloc_thread;
     std::atomic<bool> pf_delta_prealloc_cancel{false};
     std::atomic<bool> pf_delta_prealloc_active{false};
+    // Low-memory single-bank fallback: requested as soon as async prealloc or
+    // sync delta alloc hits the soft MemAvailable floor; activated at the next
+    // quiescent layer boundary (after DSP sync + Bank 1 chunk adoption) so peak
+    // temporary delta ION RAM is cut in half.
+    std::atomic<bool> pf_delta_single_bank_requested{false};
+    std::atomic<bool> pf_delta_single_bank_active{false};
+    // Latched step error from prefill_pf_thread or map_custom callbacks so
+    // llama_context::process_ubatch fails cleanly with GGML_STATUS_FAILED
+    // instead of spinning or dereferencing unpopulated slots.
+    std::atomic<bool> step_error_flag{false};
+    std::mutex        step_error_mtx;
+    std::string       step_error_msg;
     std::vector<pf_delta_group> pf_delta_groups;
     std::vector<int32_t>        pf_delta_layer_group; // [il] -> index in pf_delta_groups (-1 if none)
     std::vector<pf_delta_chunk> pf_delta_owned;
@@ -1936,7 +1948,7 @@ struct llama_moe_slot_runtime::impl {
         if (env.prefill_warm_rows_present) {
             return env.prefill_warm_rows_val;
         }
-        if (default_global || (decode_window > 0 && shared_bank && !pf_shared_routes_active)) {
+        if (default_global || (decode_window > 0 && shared_bank)) {
             return 512;
         }
         return 0;
@@ -1965,13 +1977,19 @@ struct llama_moe_slot_runtime::impl {
                                    const std::atomic<bool> * cancel_flag = nullptr,
                                    bool * allocated_new = nullptr, bool * mem_stopped = nullptr);
     bool ensure_pf_delta_chunks(int32_t dgid, int bank_id, int32_t need_slots);
+    int  effective_pf_delta_bank(size_t il) const;
+    void maybe_activate_pf_delta_single_bank();
+    void record_step_error(int layer, const std::string & msg);
+    void clear_step_error();
+    bool has_step_error() const;
+    std::string step_error_message();
     void prealloc_pf_delta_pool_async();
     void join_pf_delta_prealloc(bool cancel);
     bool resolve_pf_delta_slot_locked(
             const layer_state & st, size_t il, int32_t dgid, int bank_id, int32_t delta_slot,
             struct iovec * iov_out, int32_t * fd_out, int32_t * off_out, ggml_tensor ** routes_out);
     void warm_from_prefill(layer_state & st, int layer, const std::vector<int32_t> & experts,
-                           const std::vector<int32_t> & slots, int n_rows);
+                           const std::vector<int32_t> & slots, int n_rows, bool is_tail_warm = false);
     lookahead_expert_prefetch::read_result install_prefetch_into_window(int layer, int32_t expert);
     void prewarm_managed(int cur_layer);
     void prewarm_windows(int cur_layer);
@@ -2149,6 +2167,8 @@ struct llama_moe_slot_runtime::impl {
     struct bank_pf_state {
         int layer = -1;
         bool complete = false;
+        bool failed = false;
+        std::string error_msg;
         std::array<std::atomic<uint8_t>, 512> ready{};
         std::atomic<int> ready_cnt{0};
         std::vector<uint8_t> planned;
@@ -2158,6 +2178,8 @@ struct llama_moe_slot_runtime::impl {
         void reset_for_layer(int l, int n_exp) {
             layer = l;
             complete = false;
+            failed = false;
+            error_msg.clear();
             ready_cnt.store(0, std::memory_order_relaxed);
             demand_known.store(false, std::memory_order_relaxed);
             const int lim = std::min(n_exp, 512);
@@ -2182,6 +2204,7 @@ struct llama_moe_slot_runtime::impl {
         bool active = false;
         bool has_b = false;
         bool need_warm = false;
+        bool is_tail_warm = false;
         int n_rows = 0;
         std::vector<int32_t> ids_b;
         std::vector<int32_t> experts;
@@ -2529,7 +2552,11 @@ struct llama_moe_slot_runtime::impl {
     // 第一行 = 层 0，第二行 = 层 1……
     std::vector<std::vector<int32_t>> prewarm_table;
     bool prewarm_enabled = false;
-    bool prefill_warm_enabled = false;
+    std::atomic<bool> prefill_warm_enabled{false};
+    // Cumulative prefill tokens processed since the last Decode phase (reset on Decode entry).
+    // Used to distinguish short Turn-2+ follow-ups (<= warm_rows, zero-evict) from long
+    // multi-chunk prompts (> warm_rows, tail refresh allowed to evict stale Chunk-0 slots).
+    std::atomic<int64_t> prefill_turn_tokens{0};
 
     // ── 2-Bank Ping-Pong Prefill Lookahead Prefetcher ─────────────────────
     std::mutex prefill_pf_mtx;
@@ -2660,9 +2687,10 @@ struct llama_moe_slot_runtime::impl {
     std::vector<int32_t> prefill_warm_experts;
     std::vector<int32_t> prefill_warm_slots;
     int prefill_warm_n_rows = 0;
+    bool prefill_warm_is_tail = false;
     void prefill_warm_ensure_started();
     void prefill_warm_drain();
-    void prefill_warm_submit(int target, std::vector<int32_t> && exps, std::vector<int32_t> && slts, int nrows);
+    void prefill_warm_submit(int target, std::vector<int32_t> && exps, std::vector<int32_t> && slts, int nrows, bool is_tail_warm);
     void prefill_warm_stop();
 
     /// 预热读入后的落位记录（层、专家、窗口内 slot 下标）。

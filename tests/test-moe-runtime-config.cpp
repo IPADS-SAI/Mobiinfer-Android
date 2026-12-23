@@ -262,6 +262,17 @@ void test_overrides_and_clamping() {
         };
         CHECK(parse_from_maps(env).read_mode == 1);
     }
+
+    // Explicit LLAMA_MOE_OWNERSHIP_GROUP=0 preserves ownership_group_present=true
+    // so 32-bit Hexagon VMEM targets honor explicit =0 instead of defaulting to 1.
+    {
+        const auto cfg_unset = parse_from_maps({});
+        CHECK(!cfg_unset.ownership_group_present && cfg_unset.ownership_group == 0);
+        const auto cfg_zero = parse_from_maps({{"LLAMA_MOE_OWNERSHIP_GROUP", "0"}});
+        CHECK(cfg_zero.ownership_group_present && cfg_zero.ownership_group == 0);
+        const auto cfg_four = parse_from_maps({{"LLAMA_MOE_OWNERSHIP_GROUP", "4"}});
+        CHECK(cfg_four.ownership_group_present && cfg_four.ownership_group == 4);
+    }
 }
 
 void test_prop_precedence() {

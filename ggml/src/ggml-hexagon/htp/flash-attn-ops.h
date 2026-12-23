@@ -342,8 +342,14 @@ static inline int hmx_fa_find_chunk_size(size_t * Br_out,
     const size_t bc_unit = HMX_FP16_TILE_N_COLS * 2;  // 64
     const bool   can_pipeline = (kv_len >= FA_MIN_KV_BLOCKS * bc_unit && n_hvx >= 2);
 
-    // Br_max: largest Br aligned to br_unit that does not exceed qo_len.
-    const size_t Br_max = qo_len >= br_unit ? hex_align_down(qo_len, br_unit) : br_unit;
+    // Br_max: for small decode/verify batches (qo_len <= 16), round UP to br_unit so
+    // non-aligned speculative verify batches (e.g. M=5..7 with G=8, br_unit=4 -> Br=8,
+    // or M=5,7 with G=16, br_unit=2 -> Br=6,8) fit in a single Q-block instead of
+    // scanning the entire KV cache twice. For larger prefill batches, keep align_down
+    // to preserve causal block-skipping granularity.
+    const size_t Br_max = (qo_len <= 16)
+        ? (qo_len > 0 ? hex_align_up(qo_len, br_unit) : br_unit)
+        : (qo_len >= br_unit ? hex_align_down(qo_len, br_unit) : br_unit);
 
     // Pipeline constraint: cap Bc so n_kv_blocks >= FA_MIN_KV_BLOCKS.
     // Only relax when kv_len is too short to form enough blocks.
@@ -362,6 +368,12 @@ static inline int hmx_fa_find_chunk_size(size_t * Br_out,
     // For small-Q SWA-sized KV caches (qo_len <= 16, kv_len <= 2048), cap Bc at 256 for block-skipping granularity
     if (qo_len <= 16 && kv_len <= 2048 && Bc_limit > 256) {
         Bc_limit = 256;
+    }
+    // For small-Q masked decode/verify, cap Bc at 2048 so kv_rows <= 2048 stays on the
+    // fast 32-bit bitmask + pair-parallel HVX softmax path (n_c <= 32) across all HVX threads
+    // and keeps per-chunk mask footprint bounded for sparse compaction.
+    if (qo_len <= 16 && has_mask && Bc_limit > 2048) {
+        Bc_limit = 2048;
     }
     // Cost coefficients calibrated from profiling
     const size_t c_q_fixed    = 800;   // per-Q-block: q_load + epilogue o_update + o_norm + o_store

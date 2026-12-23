@@ -149,6 +149,7 @@ struct htp_context {
 
     uint8_t *              vtcm_base;
     size_t                 vtcm_size;
+    size_t                 vtcm_total_size; // allocation including the reserved pin bank
     uint32_t               vtcm_rctx;
     atomic_bool            vtcm_valid;
     atomic_bool            vtcm_needs_release;

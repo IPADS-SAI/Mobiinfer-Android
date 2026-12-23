@@ -329,4 +329,74 @@ static inline void hvx_copy_f32_i32_uu(uint8_t * restrict dst, const uint8_t * r
     hvx_copy_f32_i32_loop_body(HVX_UVector, HVX_UVector, hvx_vec_store_u);
 }
 
+// 32x32 4-byte (F32/I32) in-VTCM transpose using 5-stage Q6_W_vshuff_VVR (-4,-8,-16,-32,+64).
+// Zero extra scratch memory (Sub-pass B runs in-place on out[0..31]); <= 16 live HVX regs (0 spills).
+#define HVX_TRANSPOSE_32X32_F32_BODY(IN_VEC_TYPE)                                        \
+    for (uint32_t g = 0; g < 4u; ++g) {                                                  \
+        const uint8_t * base = in + (size_t) (8u * g) * in_stride;                       \
+        const HVX_Vector r0 = *(const IN_VEC_TYPE *) (base + 0u * in_stride);            \
+        const HVX_Vector r1 = *(const IN_VEC_TYPE *) (base + 1u * in_stride);            \
+        const HVX_Vector r2 = *(const IN_VEC_TYPE *) (base + 2u * in_stride);            \
+        const HVX_Vector r3 = *(const IN_VEC_TYPE *) (base + 3u * in_stride);            \
+        const HVX_Vector r4 = *(const IN_VEC_TYPE *) (base + 4u * in_stride);            \
+        const HVX_Vector r5 = *(const IN_VEC_TYPE *) (base + 5u * in_stride);            \
+        const HVX_Vector r6 = *(const IN_VEC_TYPE *) (base + 6u * in_stride);            \
+        const HVX_Vector r7 = *(const IN_VEC_TYPE *) (base + 7u * in_stride);            \
+                                                                                         \
+        const HVX_VectorPair a0 = Q6_W_vshuff_VVR(r1, r0, -4);                           \
+        const HVX_VectorPair a1 = Q6_W_vshuff_VVR(r3, r2, -4);                           \
+        const HVX_VectorPair a2 = Q6_W_vshuff_VVR(r5, r4, -4);                           \
+        const HVX_VectorPair a3 = Q6_W_vshuff_VVR(r7, r6, -4);                           \
+                                                                                         \
+        const HVX_VectorPair b0 = Q6_W_vshuff_VVR(Q6_V_lo_W(a1), Q6_V_lo_W(a0), -8);     \
+        const HVX_VectorPair b1 = Q6_W_vshuff_VVR(Q6_V_hi_W(a1), Q6_V_hi_W(a0), -8);     \
+        const HVX_VectorPair b2 = Q6_W_vshuff_VVR(Q6_V_lo_W(a3), Q6_V_lo_W(a2), -8);     \
+        const HVX_VectorPair b3 = Q6_W_vshuff_VVR(Q6_V_hi_W(a3), Q6_V_hi_W(a2), -8);     \
+                                                                                         \
+        const HVX_VectorPair c0 = Q6_W_vshuff_VVR(Q6_V_lo_W(b2), Q6_V_lo_W(b0), -16);    \
+        const HVX_VectorPair c1 = Q6_W_vshuff_VVR(Q6_V_hi_W(b2), Q6_V_hi_W(b0), -16);    \
+        const HVX_VectorPair c2 = Q6_W_vshuff_VVR(Q6_V_lo_W(b3), Q6_V_lo_W(b1), -16);    \
+        const HVX_VectorPair c3 = Q6_W_vshuff_VVR(Q6_V_hi_W(b3), Q6_V_hi_W(b1), -16);    \
+                                                                                         \
+        *(HVX_Vector *) (out + (size_t) ( 0u + g) * out_stride) = Q6_V_lo_W(c0);         \
+        *(HVX_Vector *) (out + (size_t) ( 4u + g) * out_stride) = Q6_V_hi_W(c0);         \
+        *(HVX_Vector *) (out + (size_t) ( 8u + g) * out_stride) = Q6_V_lo_W(c1);         \
+        *(HVX_Vector *) (out + (size_t) (12u + g) * out_stride) = Q6_V_hi_W(c1);         \
+        *(HVX_Vector *) (out + (size_t) (16u + g) * out_stride) = Q6_V_lo_W(c2);         \
+        *(HVX_Vector *) (out + (size_t) (20u + g) * out_stride) = Q6_V_hi_W(c2);         \
+        *(HVX_Vector *) (out + (size_t) (24u + g) * out_stride) = Q6_V_lo_W(c3);         \
+        *(HVX_Vector *) (out + (size_t) (28u + g) * out_stride) = Q6_V_hi_W(c3);         \
+    }                                                                                    \
+    for (uint32_t k = 0; k < 8u; ++k) {                                                  \
+        uint8_t * ob = out + (size_t) (4u * k) * out_stride;                             \
+        const HVX_Vector t0 = *(const HVX_Vector *) (ob + 0u * out_stride);              \
+        const HVX_Vector t1 = *(const HVX_Vector *) (ob + 1u * out_stride);              \
+        const HVX_Vector t2 = *(const HVX_Vector *) (ob + 2u * out_stride);              \
+        const HVX_Vector t3 = *(const HVX_Vector *) (ob + 3u * out_stride);              \
+                                                                                         \
+        const HVX_VectorPair p0 = Q6_W_vshuff_VVR(t1, t0, -32);                          \
+        const HVX_VectorPair p1 = Q6_W_vshuff_VVR(t3, t2, -32);                          \
+        const HVX_VectorPair q0 = Q6_W_vshuff_VVR(Q6_V_lo_W(p1), Q6_V_lo_W(p0), 64);     \
+        const HVX_VectorPair q1 = Q6_W_vshuff_VVR(Q6_V_hi_W(p1), Q6_V_hi_W(p0), 64);     \
+                                                                                         \
+        *(HVX_Vector *) (ob + 0u * out_stride) = Q6_V_lo_W(q0);                          \
+        *(HVX_Vector *) (ob + 1u * out_stride) = Q6_V_hi_W(q0);                          \
+        *(HVX_Vector *) (ob + 2u * out_stride) = Q6_V_lo_W(q1);                          \
+        *(HVX_Vector *) (ob + 3u * out_stride) = Q6_V_hi_W(q1);                          \
+    }
+
+static __attribute__((noinline, unused)) void hvx_transpose_32x32_f32_aa(
+        uint8_t * restrict out, uint32_t out_stride,
+        const uint8_t * restrict in, uint32_t in_stride) {
+    HVX_TRANSPOSE_32X32_F32_BODY(HVX_Vector)
+}
+
+static __attribute__((noinline, unused)) void hvx_transpose_32x32_f32_ua(
+        uint8_t * restrict out, uint32_t out_stride,
+        const uint8_t * restrict in, uint32_t in_stride) {
+    HVX_TRANSPOSE_32X32_F32_BODY(HVX_UVector)
+}
+
+#undef HVX_TRANSPOSE_32X32_F32_BODY
+
 #endif // HVX_COPY_H

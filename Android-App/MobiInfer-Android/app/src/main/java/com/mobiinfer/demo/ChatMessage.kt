@@ -30,7 +30,11 @@ sealed class ChatMessage {
         // so the bubble stays compact instead of rendering tens of thousands of chars.
         val documentName: String? = null,
         val documentMeta: String? = null,
-        val promptText: String? = null
+        val promptText: String? = null,
+        // True when this user turn failed before producing a valid reply (e.g. context
+        // overflow rejection) so it stays visible in the UI with its inline error notice
+        // without poisoning future history replays.
+        val excludeFromHistory: Boolean = false
     ) : ChatMessage()
 
     data class AiMessage(

@@ -49,6 +49,7 @@ public:
 
     void clear(bool data) override;
     size_t trim() override;
+    bool reserve(uint32_t min_cells) override;
     void set_sync_cb(sync_cb_t cb) override;
     uint32_t get_used_cells_max_p1() const override;
     uint32_t get_n_kv_alloc() const override;

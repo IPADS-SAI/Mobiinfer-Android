@@ -147,6 +147,7 @@ void llama_memory_hybrid_idx::clear(bool data) {
     if (mem_idx) {
         mem_idx->clear(data);
         blk_invalidate_all();
+        qsa_id_prefix_reset();
         sync_blk_cache_capacity();
     }
 }
@@ -164,9 +165,17 @@ size_t llama_memory_hybrid_idx::trim() {
     if (mem_idx->can_compact_preserving_pos()) {
         freed = llama_memory_hybrid::trim() + mem_idx->trim();
         blk_reset_contiguous_prefix();
+        qsa_id_prefix_reset();
     } else {
         freed = get_mem_attn()->reclaim_trailing_pages(/*min_free_pages_to_shrink=*/ 1) +
                 mem_idx->reclaim_trailing_pages(/*min_free_pages_to_shrink=*/ 1);
+        const uint32_t max_live = std::min(get_mem_attn()->get_alloc_size(), mem_idx->get_alloc_size());
+        if (qsa_id_prefix.n_cells > max_live) {
+            qsa_id_prefix.n_cells = max_live;
+            if (qsa_id_prefix.n_cells == 0) {
+                qsa_id_prefix.seq_id = -1;
+            }
+        }
     }
 
     const size_t blk_before = get_blk_cache_bytes();
@@ -177,6 +186,25 @@ size_t llama_memory_hybrid_idx::trim() {
     }
 
     return freed;
+}
+
+bool llama_memory_hybrid_idx::reserve(uint32_t min_cells) {
+    if (!llama_memory_hybrid::reserve(min_cells)) {
+        return false;
+    }
+    if (!mem_idx) {
+        return true;
+    }
+    if (!mem_idx->reserve(min_cells)) {
+        // Partial OOM / failure rollback: release trailing empty pages on both sub-caches
+        // without interior compaction so mem_attn and mem_idx stay in 1:1 alloc-size lockstep.
+        get_mem_attn()->reclaim_trailing_pages(/*min_free_pages_to_shrink=*/ 1);
+        mem_idx->reclaim_trailing_pages(/*min_free_pages_to_shrink=*/ 1);
+        sync_blk_cache_capacity();
+        return false;
+    }
+    sync_blk_cache_capacity();
+    return true;
 }
 
 uint32_t llama_memory_hybrid_idx::get_used_cells_max_p1() const {
@@ -206,6 +234,7 @@ bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_po
     if (mem_idx) {
         mem_idx->seq_rm(seq_id, p0, p1);
         blk_invalidate_range(seq_id, p0, p1);
+        qsa_id_prefix_invalidate_range(seq_id, p0, p1);
         sync_blk_cache_capacity();
     }
 
@@ -234,7 +263,9 @@ bool llama_memory_hybrid_idx::seq_commit_tree(
     const bool ok_recr = recr->seq_commit_tree(seq_id, anchor_pos, path_nodes, path_len);
     const bool ok_idx  = !mem_idx || mem_idx->seq_commit_tree_ex(seq_id, anchor_pos, path_nodes, path_len, allow_compact);
     if (mem_idx) {
-        blk_invalidate_range(seq_id, anchor_pos > 0 ? anchor_pos : 0, -1);
+        const llama_pos cut = anchor_pos > 0 ? anchor_pos : 0;
+        blk_invalidate_range(seq_id, cut, -1);
+        qsa_id_prefix_invalidate_range(seq_id, cut, -1);
         sync_blk_cache_capacity();
     }
     return ok_attn && ok_recr && ok_idx;
@@ -246,6 +277,7 @@ void llama_memory_hybrid_idx::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_i
     if (mem_idx) {
         mem_idx->seq_cp(seq_id_src, seq_id_dst, p0, p1);
         blk_reset_contiguous_prefix();
+        qsa_id_prefix_reset();
     }
 }
 
@@ -255,6 +287,7 @@ void llama_memory_hybrid_idx::seq_keep(llama_seq_id seq_id) {
     if (mem_idx) {
         mem_idx->seq_keep(seq_id);
         blk_invalidate_all();
+        qsa_id_prefix_reset();
         sync_blk_cache_capacity();
     }
 }
@@ -266,6 +299,7 @@ void llama_memory_hybrid_idx::seq_add(llama_seq_id seq_id, llama_pos p0, llama_p
         mem_idx->seq_add(seq_id, p0, p1, shift);
         if (shift != 0) {
             blk_invalidate_all();
+            qsa_id_prefix_reset();
         }
     }
 }
@@ -277,6 +311,7 @@ void llama_memory_hybrid_idx::seq_div(llama_seq_id seq_id, llama_pos p0, llama_p
         mem_idx->seq_div(seq_id, p0, p1, d);
         if (d != 1) {
             blk_invalidate_all();
+            qsa_id_prefix_reset();
         }
     }
 }
@@ -305,6 +340,7 @@ size_t llama_memory_hybrid_idx::release_buffers() {
     size_t freed = llama_memory_hybrid::release_buffers();
     if (mem_idx) {
         freed += mem_idx->release_buffers();
+        qsa_id_prefix_reset();
     }
     if (blk_cache_enabled && !blk_evicted) {
         if (blk_sync_cb) {
@@ -343,6 +379,7 @@ bool llama_memory_hybrid_idx::ensure_buffers() {
     if (blk_cache_enabled && blk_evicted && mem_idx) {
         blk_evicted = false;
         blk_invalidate_all();
+        qsa_id_prefix_reset();
         sync_blk_cache_capacity();
     }
     return true;
@@ -395,6 +432,7 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
             if (mem_idx) {
                 mem_idx->state_read_sinfo(io, seq_id, flags, nullptr, &sinfos_attn);
                 blk_invalidate_all();
+                qsa_id_prefix_reset();
                 sync_blk_cache_capacity();
             }
         }
@@ -422,6 +460,7 @@ void llama_memory_hybrid_idx::state_drop(llama_seq_id seq_id) {
     if (mem_idx) {
         mem_idx->seq_rm(seq_id, -1, -1);
         blk_invalidate_all();
+        qsa_id_prefix_reset();
         sync_blk_cache_capacity();
     }
 }
@@ -724,6 +763,141 @@ void llama_memory_hybrid_idx::sync_blk_cache_capacity() {
     if (idx_alloc != blk_kv_alloc) {
         blk_resize_storage(idx_alloc);
     }
+}
+
+void llama_memory_hybrid_idx::qsa_id_prefix_reset() {
+    qsa_id_prefix.seq_id  = -1;
+    qsa_id_prefix.n_cells = 0;
+}
+
+void llama_memory_hybrid_idx::qsa_id_prefix_invalidate_range(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    if (qsa_id_prefix.n_cells == 0) {
+        return;
+    }
+    if (seq_id >= 0 && qsa_id_prefix.seq_id >= 0 && seq_id != qsa_id_prefix.seq_id) {
+        return;
+    }
+    if (p0 < 0) {
+        qsa_id_prefix_reset();
+        return;
+    }
+    if (p1 >= 0 && p0 >= p1) {
+        return;
+    }
+    const uint32_t cut = (uint32_t) p0;
+    if (cut < qsa_id_prefix.n_cells) {
+        qsa_id_prefix.n_cells = cut;
+        if (qsa_id_prefix.n_cells == 0) {
+            qsa_id_prefix.seq_id = -1;
+        }
+    }
+}
+
+void llama_memory_hybrid_idx::update_qsa_identity_prefix(
+        const llama_ubatch & ubatch,
+        const llama_kv_cache::slot_info & sinfo_attn,
+        const llama_kv_cache::slot_info & sinfo_idx,
+        uint32_t n_stream) {
+    if (!mem_idx || n_stream != 1) {
+        qsa_id_prefix_reset();
+        return;
+    }
+    if (ubatch.n_tokens == 0 || !ubatch.pos || !ubatch.seq_id || !ubatch.n_seq_id) {
+        return;
+    }
+    const bool have_cells =
+        sinfo_attn.n_stream() == 1 && sinfo_idx.n_stream() == 1 &&
+        sinfo_attn.idxs[0].size() == ubatch.n_tokens &&
+        sinfo_idx.idxs[0].size()  == ubatch.n_tokens;
+    if (!have_cells) {
+        qsa_id_prefix_reset();
+        return;
+    }
+
+    // Clamp prefix below any cell or position written by this ubatch before re-advancing.
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        const uint32_t ca = sinfo_attn.idxs[0][i];
+        const uint32_t ci = sinfo_idx.idxs[0][i];
+        if (ca < qsa_id_prefix.n_cells) {
+            qsa_id_prefix.n_cells = ca;
+        }
+        if (ci < qsa_id_prefix.n_cells) {
+            qsa_id_prefix.n_cells = ci;
+        }
+        if (ubatch.pos[i] < 0) {
+            qsa_id_prefix.n_cells = 0;
+        } else if ((uint32_t) ubatch.pos[i] < qsa_id_prefix.n_cells) {
+            qsa_id_prefix.n_cells = (uint32_t) ubatch.pos[i];
+        }
+    }
+    if (qsa_id_prefix.n_cells == 0) {
+        qsa_id_prefix.seq_id = -1;
+    }
+
+    if (ubatch.n_tree_nodes > 0 || ubatch.n_seqs_unq != 1 ||
+        ubatch.n_seq_id[0] != 1 || ubatch.seq_id[0] == nullptr) {
+        return;
+    }
+    const llama_seq_id seq0 = ubatch.seq_id[0][0];
+    if (!ubatch.equal_seqs()) {
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            if (ubatch.n_seq_id[i] != 1 || ubatch.seq_id[i] == nullptr || ubatch.seq_id[i][0] != seq0) {
+                return;
+            }
+        }
+    } else if (ubatch.n_seqs != 1) {
+        return;
+    }
+
+    if (qsa_id_prefix.n_cells == 0) {
+        qsa_id_prefix.seq_id = seq0;
+    } else if (qsa_id_prefix.seq_id != seq0) {
+        return;
+    }
+
+    const auto & attn_cells = get_mem_attn()->get_cells(seq0);
+    const auto & idx_cells  = mem_idx->get_cells(seq0);
+    const uint32_t lim = std::min({
+        attn_cells.size(),
+        idx_cells.size(),
+        attn_cells.used_max_p1(),
+        idx_cells.used_max_p1(),
+    });
+    uint32_t j = qsa_id_prefix.n_cells;
+    while (j < lim) {
+        if (attn_cells.is_empty(j) || idx_cells.is_empty(j)) {
+            break;
+        }
+        if (!attn_cells.seq_has(j, seq0) || attn_cells.seq_count(j) != 1) {
+            break;
+        }
+        if (attn_cells.pos_get(j) != (llama_pos) j || idx_cells.pos_get(j) != (llama_pos) j) {
+            break;
+        }
+        ++j;
+    }
+    qsa_id_prefix.n_cells = j;
+    if (j == 0) {
+        qsa_id_prefix.seq_id = -1;
+    }
+}
+
+uint32_t llama_memory_hybrid_idx::get_qsa_identity_prefix_cells(llama_seq_id seq_id) const {
+    if (qsa_id_prefix.n_cells == 0 || qsa_id_prefix.seq_id != seq_id) {
+        return 0;
+    }
+    return qsa_id_prefix.n_cells;
+}
+
+const int32_t * llama_memory_hybrid_idx::get_qsa_identity_iota(uint32_t n_cells) const {
+    if (qsa_identity_iota.size() < n_cells) {
+        const uint32_t old_sz = (uint32_t) qsa_identity_iota.size();
+        qsa_identity_iota.resize(n_cells);
+        for (uint32_t i = old_sz; i < n_cells; ++i) {
+            qsa_identity_iota[i] = (int32_t) i;
+        }
+    }
+    return qsa_identity_iota.data();
 }
 
 void llama_memory_hybrid_idx::blk_invalidate_all() {
@@ -1042,10 +1216,14 @@ bool llama_memory_hybrid_idx_context::apply() {
 
     if (res && mem && ctx_idx) {
         mem->sync_blk_cache_capacity();
-        if (!is_full_ctx && mem->has_blk_cache()) {
-            const auto & sinfo = get_idx()->get_current_sinfo();
-            mem->blk_invalidate_ubatch(get_ubatch(), &sinfo);
-            prepare_qsa_step_plans();
+        if (!is_full_ctx) {
+            const auto & sinfo_idx  = get_idx()->get_current_sinfo();
+            const auto & sinfo_attn = get_attn()->get_current_sinfo();
+            mem->update_qsa_identity_prefix(get_ubatch(), sinfo_attn, sinfo_idx, get_n_stream());
+            if (mem->has_blk_cache()) {
+                mem->blk_invalidate_ubatch(get_ubatch(), &sinfo_idx);
+                prepare_qsa_step_plans();
+            }
         }
     }
 
@@ -1341,6 +1519,53 @@ int64_t llama_memory_hybrid_idx_context::get_qsa_upd_bucket(
     const auto it = step_plans.find(ratio);
     GGML_ASSERT(it != step_plans.end() && it->second.can_use_cache);
     return it->second.n_upd_bucket;
+}
+
+int64_t llama_memory_hybrid_idx_context::get_qsa_identity_prefix_blks(
+        llama_seq_id seq_id,
+        uint32_t     ratio,
+        int64_t      n_kv) const {
+    if (is_full_ctx || !mem || !ctx_idx || ratio == 0 || n_kv <= 0) {
+        return 0;
+    }
+    const uint32_t raw_cells = mem->get_qsa_identity_prefix_cells(seq_id);
+    if (raw_cells == 0) {
+        return 0;
+    }
+    const uint32_t p_cells = std::min<uint32_t>(raw_cells, (uint32_t) n_kv);
+    const uint32_t p_blks  = p_cells / ratio;
+    if (p_blks == 0) {
+        return 0;
+    }
+    const uint32_t req_cells = p_blks * ratio;
+    const auto * attn_ctx = get_attn();
+    const auto * idx_ctx  = get_idx();
+    if (!attn_ctx || !idx_ctx || !attn_ctx->get_kv() || !idx_ctx->get_kv()) {
+        return 0;
+    }
+    const auto & attn_cells = attn_ctx->get_kv()->get_cells(seq_id);
+    const auto & idx_cells  = idx_ctx->get_kv()->get_cells(seq_id);
+    if (attn_cells.used_min() != 0 || idx_cells.used_min() != 0 ||
+        attn_cells.get_used() < req_cells || idx_cells.get_used() < req_cells ||
+        attn_cells.used_max_p1() < req_cells || idx_cells.used_max_p1() < req_cells) {
+        return 0;
+    }
+    return (int64_t) p_blks;
+}
+
+const int32_t * llama_memory_hybrid_idx_context::get_qsa_identity_iota(uint32_t n_cells) const {
+    GGML_ASSERT(mem != nullptr);
+    return mem->get_qsa_identity_iota(n_cells);
+}
+
+std::vector<uint8_t> & llama_memory_hybrid_idx_context::scratch_qsa_topk_slot_mask() const {
+    GGML_ASSERT(mem != nullptr);
+    return mem->scratch_qsa_topk_slot_mask();
+}
+
+std::vector<int32_t> & llama_memory_hybrid_idx_context::scratch_qsa_input_filled() const {
+    GGML_ASSERT(mem != nullptr);
+    return mem->scratch_qsa_input_filled();
 }
 
 ggml_tensor * llama_memory_hybrid_idx_context::cpy_blk_k(
