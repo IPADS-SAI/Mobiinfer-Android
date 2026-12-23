@@ -80,6 +80,23 @@ class Qwen4DSpine2Model(DFlashModel):
         "selector_predecessor.weight":       "selector_predecessor.weight",
         "selector_successor.weight":         "selector_successor.weight",
         "selector_decay_logit":              "selector_decay_logit",
+        "minitail.h_proj.weight":            "minitail.h_proj.weight",
+        "minitail.emb_proj.weight":          "minitail.emb_proj.weight",
+        "minitail.in_norm.weight":           "minitail.in_norm.weight",
+        "minitail.gru_ih.weight":            "minitail.gru_ih.weight",
+        "minitail.gru_ih.bias":              "minitail.gru_ih.bias",
+        "minitail.gru_hh.weight":            "minitail.gru_hh.weight",
+        "minitail.gru_hh.bias":              "minitail.gru_hh.bias",
+        "minitail.gru.weight_ih":            "minitail.gru_ih.weight",
+        "minitail.gru.bias_ih":              "minitail.gru_ih.bias",
+        "minitail.gru.weight_hh":            "minitail.gru_hh.weight",
+        "minitail.gru.bias_hh":              "minitail.gru_hh.bias",
+        "minitail.gru_cell.weight_ih":       "minitail.gru_ih.weight",
+        "minitail.gru_cell.bias_ih":         "minitail.gru_ih.bias",
+        "minitail.gru_cell.weight_hh":       "minitail.gru_hh.weight",
+        "minitail.gru_cell.bias_hh":         "minitail.gru_hh.bias",
+        "minitail.out_norm.weight":          "minitail.out_norm.weight",
+        "minitail.out_proj.weight":          "minitail.out_proj.weight",
         "lm_head_sl81k.weight":              "output.weight",
         "lm_head.weight":                    "output.weight",
         "output.weight":                     "output.weight",
@@ -134,6 +151,7 @@ class Qwen4DSpine2Model(DFlashModel):
         self._cached_bridge_hops: int | None = None
         self._cached_tail_steps: int | None = None
         self._cached_has_selector: bool | None = None
+        self._cached_minitail_type: str | None = None
 
     def _dspine_cfg(self) -> dict[str, Any]:
         cfg = self.hparams.get("dspine2_config")
@@ -177,11 +195,43 @@ class Qwen4DSpine2Model(DFlashModel):
     def _has_selector(self) -> bool:
         if self._cached_has_selector is not None:
             return self._cached_has_selector
-        dcfg = self._dspine_cfg()
-        self._cached_has_selector = bool(dcfg.get("enable_dflash_selector", False)) or (
+        has_markov_tensors = (
             "selector_hidden.weight" in self.model_tensors
+            and "selector_predecessor.weight" in self.model_tensors
+            and "selector_successor.weight" in self.model_tensors
         )
+        # In pure MiniTail mode, selector_predecessor/successor are absent (0 MiB Markov RAM).
+        # Only emit Markov selector metadata when the selector tensors are present.
+        if has_markov_tensors:
+            self._cached_has_selector = True
+        elif self._minitail_type() != "none":
+            self._cached_has_selector = False
+        else:
+            dcfg = self._dspine_cfg()
+            self._cached_has_selector = bool(dcfg.get("enable_dflash_selector", False)) or (
+                "selector_hidden.weight" in self.model_tensors
+            )
         return self._cached_has_selector
+
+    def _minitail_type(self) -> str:
+        if self._cached_minitail_type is not None:
+            return self._cached_minitail_type
+        dcfg = self._dspine_cfg()
+        raw_type = dcfg.get("minitail_type")
+        if raw_type is None and isinstance(dcfg.get("minitail"), dict):
+            raw_type = dcfg["minitail"].get("type")
+        has_mt_tensors = "minitail.h_proj.weight" in self.model_tensors
+        if raw_type is not None:
+            mt = str(raw_type).strip().lower()
+            if mt in ("", "none", "false", "0") or not has_mt_tensors:
+                self._cached_minitail_type = "none"
+            else:
+                self._cached_minitail_type = mt
+        elif has_mt_tensors:
+            self._cached_minitail_type = "gru"
+        else:
+            self._cached_minitail_type = "none"
+        return self._cached_minitail_type
 
     def set_gguf_parameters(self):
         # Call Qwen3Model.set_gguf_parameters() directly rather than DFlashModel's
@@ -228,6 +278,26 @@ class Qwen4DSpine2Model(DFlashModel):
             self.gguf_writer.add_selector_rank(sel_rank)
             self.gguf_writer.add_selector_top_k(sel_topk)
             self.gguf_writer.add_uint32(gguf.Keys.LLM.DSPINE_SELECTOR_TOP_K.format(arch=arch), sel_topk)
+
+        mt_type = self._minitail_type()
+        if mt_type != "none":
+            mt_cfg = dcfg.get("minitail") if isinstance(dcfg.get("minitail"), dict) else {}
+            mt_dim_raw = dcfg.get("minitail_dim", mt_cfg.get("dim"))
+            if mt_dim_raw is None:
+                if "minitail.in_norm.weight" in self.model_tensors:
+                    mt_dim_raw = int(self.model_tensors["minitail.in_norm.weight"]().shape[0])
+                elif "minitail.h_proj.weight" in self.model_tensors:
+                    mt_dim_raw = int(self.model_tensors["minitail.h_proj.weight"]().shape[0])
+                else:
+                    mt_dim_raw = 512
+            mt_dim = int(mt_dim_raw)
+            mt_topk_raw = dcfg.get("minitail_top_k", dcfg.get("minitail_topk", mt_cfg.get("top_k")))
+            if mt_topk_raw is None:
+                mt_topk_raw = dcfg.get("dflash_selector_topk", 32)
+            mt_topk = int(mt_topk_raw)
+            self.gguf_writer.add_string(gguf.Keys.LLM.DSPINE_MINITAIL_TYPE.format(arch=arch), mt_type)
+            self.gguf_writer.add_uint32(gguf.Keys.LLM.DSPINE_MINITAIL_DIM.format(arch=arch), mt_dim)
+            self.gguf_writer.add_uint32(gguf.Keys.LLM.DSPINE_MINITAIL_TOP_K.format(arch=arch), mt_topk)
 
         self.gguf_writer.add_conv_kernel_size(int(dcfg.get("conv_kernel_size", 2)))
         self.gguf_writer.add_conv_group_size(int(dcfg.get("conv_group_size", 16)))
@@ -280,6 +350,11 @@ class Qwen4DSpine2Model(DFlashModel):
             "bridge_write_scales",
             "bridge_steer_scales",
             "selector_decay_logit",
+            "minitail.in_norm.weight",
+            "minitail.out_norm.weight",
+            "minitail.gru_ih.bias",
+            "minitail.gru_hh.bias",
+            "minitail.alpha",
         )):
             return gguf.GGMLQuantizationType.F32
         return False
@@ -328,6 +403,14 @@ class Qwen4DSpine2Model(DFlashModel):
             for k in [k for k in list(self.model_tensors.keys()) if k.startswith("tail_corrector.")]:
                 self.model_tensors.pop(k, None)
 
+        if not self._has_selector():
+            for k in ("selector_hidden.weight", "selector_predecessor.weight", "selector_successor.weight", "selector_decay_logit"):
+                self.model_tensors.pop(k, None)
+
+        if self._minitail_type() == "none":
+            for k in [k for k in list(self.model_tensors.keys()) if k.startswith("minitail.")]:
+                self.model_tensors.pop(k, None)
+
         # Stack aux_fusion.norms.{0..4}.weight into a single [5, H] F32 tensor
         aux_norm_tensors = []
         for idx in range(5):
@@ -349,6 +432,10 @@ class Qwen4DSpine2Model(DFlashModel):
             # HF [6, 512, 2048] -> transpose last 2 dims to [6, 2048, 512] so GGML [512, 2048, 6]
             # matches ggml_mul_mat directly and has K=512 divisible by 32 for quantization.
             return [("slot_init_up.weight", data_torch.transpose(-2, -1).contiguous())]
+
+        if name == "minitail.alpha":
+            # Accept either 0-D scalar or 1-D [1] parameter and emit exact [1] F32 tensor.
+            return [("minitail.alpha", data_torch.float().reshape(1).contiguous())]
 
         if name in self._STATIC_MAP:
             return [(self._STATIC_MAP[name], data_torch)]

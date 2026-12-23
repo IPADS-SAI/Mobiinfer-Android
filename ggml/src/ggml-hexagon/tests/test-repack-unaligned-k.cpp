@@ -163,6 +163,56 @@ static void test_iq3_xxs_roundtrip(ggml_context * ctx, int64_t ne0, int64_t ne1,
     check(unpacked == src, label);
 }
 
+static void test_q4_0_single_and_subtile_unpack(ggml_context * ctx, int64_t ne0, int64_t ne1, const char * label) {
+    ggml_tensor * t = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, ne0, ne1);
+    ggml_set_name(t, "output.weight");
+    check(htp_is_tiled_weight_tensor(t), label);
+
+    const size_t row_bytes   = ggml_row_size(GGML_TYPE_Q4_0, ne0);
+    const size_t raw_bytes   = ggml_nbytes(t);
+    const size_t alloc_bytes = tiled_alloc_bytes(t);
+    std::vector<uint8_t> src(raw_bytes);
+    uint32_t rng = (uint32_t) (0x243F6A88u ^ (uint32_t) ne0 ^ ((uint32_t) ne1 << 11));
+    for (size_t i = 0; i < raw_bytes; ++i) {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        src[i] = (uint8_t) (rng & 0xFFu);
+    }
+
+    std::vector<uint8_t> tiled(alloc_bytes, 0xA5);
+    t->data = tiled.data();
+    htp_repack_tensor_tiled(t, src.data(), raw_bytes);
+
+    // 1. Full tensor bit-exact roundtrip
+    std::vector<uint8_t> full_unpacked(raw_bytes, 0x5A);
+    htp_unpack_tensor_tiled(full_unpacked.data(), t, 0, raw_bytes);
+    check(full_unpacked == src, "Q4_0 full tiled unpack bit-exact");
+
+    // 2. Single-row unpack for EVERY row (covering every row % 32 in [0..31] across multiple tiles)
+    bool all_single_exact = true;
+    std::vector<uint8_t> one_row(row_bytes);
+    for (int64_t r = 0; r < ne1; ++r) {
+        std::fill(one_row.begin(), one_row.end(), 0x3C);
+        htp_unpack_tensor_tiled(one_row.data(), t, (size_t) r * row_bytes, row_bytes);
+        if (std::memcmp(one_row.data(), src.data() + (size_t) r * row_bytes, row_bytes) != 0) {
+            all_single_exact = false;
+            break;
+        }
+    }
+    check(all_single_exact, "Q4_0 single-row unpack bit-exact for all row % 32 in [0..31]");
+
+    // 3. Cross-tile sub-range unpack (e.g. rows [29..36), crossing ct=0 -> ct=1 boundary)
+    if (ne1 >= 40) {
+        const int64_t r_start = 29;
+        const int64_t r_count = 7;
+        std::vector<uint8_t> sub_rows((size_t) r_count * row_bytes, 0x7E);
+        htp_unpack_tensor_tiled(sub_rows.data(), t, (size_t) r_start * row_bytes, (size_t) r_count * row_bytes);
+        check(std::memcmp(sub_rows.data(), src.data() + (size_t) r_start * row_bytes, (size_t) r_count * row_bytes) == 0,
+              "Q4_0 cross-tile sub-range unpack bit-exact");
+    }
+}
+
 int main() {
     ggml_init_params params { 16 * 1024 * 1024, nullptr, true };
     ggml_context * ctx = ggml_init(params);
@@ -210,6 +260,7 @@ int main() {
     test_iq3_xxs_roundtrip(ctx, 512,  64,  1, true,  "IQ3_XXS [512, 64] ST");
     test_iq3_xxs_roundtrip(ctx, 2048, 35,  1, false, "IQ3_XXS [2048, 35] MT (non-32-aligned ne1)");
     test_iq3_xxs_roundtrip(ctx, 512,  64,  4, false, "IQ3_XXS [512, 64, 4] 3D MoE MT");
+    test_q4_0_single_and_subtile_unpack(ctx, 2048, 70, "Q4_0 [2048, 70] single-row & cross-tile unpack");
 
     ggml_free(ctx);
 

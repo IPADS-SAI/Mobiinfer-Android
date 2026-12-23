@@ -38,6 +38,17 @@ static inline void transpose_nibbles_to_tile(uint8_t * tile_dst, const uint8_t t
     }
 }
 
+static inline void unpack_tile_row_4bit(uint8_t qs[16], const uint8_t * tile_src, int row) {
+    // Direct bit-exact extraction of a single row from a 32x32 4-bit HTP tile (16 column pairs x 32 rows),
+    // avoiding 32x amplification when reading single rows (e.g., MiniTail lm_head Top-K candidate dots).
+    for (int i = 0; i < 8; ++i) {
+        const uint8_t lo = tile_src[i * 32 + row];
+        const uint8_t hi = tile_src[(i + 8) * 32 + row];
+        qs[2 * i + 0] = (uint8_t) ((lo & 0x0Fu) | ((hi & 0x0Fu) << 4));
+        qs[2 * i + 1] = (uint8_t) ((lo >> 4)    | (hi & 0xF0u));
+    }
+}
+
 static inline void transpose_tile_to_nibbles(uint8_t tile_quants[32][32], const uint8_t * tile_src) {
     for (int cp = 0; cp < 16; cp++) {
         for (int row = 0; row < 32; row++) {
@@ -473,16 +484,18 @@ static void repack_q4_0_tiled(ggml_tensor * t, const void * data, size_t offset,
 static void repack_tiled_q4_0(void * data, const ggml_tensor * t, size_t offset, size_t size) {
     unpack_from_tiled_grid_32<block_q4_0, 1>(data, t, offset, size, HTP_TENSOR_TILE_SIZE_Q4_0,
         [](block_q4_0 * dst_slice, const uint8_t * tile_src, int64_t ne0, int64_t start_row, int64_t end_row, int64_t row_stride, int ct, int kt) {
-            uint8_t tile_quants[32][32];
-            transpose_tile_to_nibbles(tile_quants, tile_src);
+            if (kt >= ne0 / 32) {
+                return;
+            }
+            const int64_t tile_base = (int64_t) ct * 32;
+            const int row_lo = (int) (std::max)(int64_t(0),  start_row - tile_base);
+            const int row_hi = (int) (std::min)(int64_t(32), end_row   - tile_base);
             const ggml_half * scale_src = (const ggml_half *) (tile_src + 512);
-            for (int row = 0; row < 32; row++) {
-                const int64_t r = ct * 32 + row;
-                if (r >= start_row && r < end_row && kt < ne0 / 32) {
-                    block_q4_0 & b = dst_slice[(r - start_row) * row_stride + kt];
-                    pack_nibbles_32(b.qs, tile_quants[row]);
-                    b.d = scale_src[row];
-                }
+            for (int row = row_lo; row < row_hi; ++row) {
+                const int64_t r = tile_base + row;
+                block_q4_0 & b = dst_slice[(r - start_row) * row_stride + kt];
+                unpack_tile_row_4bit(b.qs, tile_src, row);
+                b.d = scale_src[row];
             }
         });
 }

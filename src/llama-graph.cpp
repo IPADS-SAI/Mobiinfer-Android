@@ -1055,6 +1055,9 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
     if (t_dspine_sel_gate != nullptr) {
         ggml_set_output(t_dspine_sel_gate);
     }
+    if (t_dspine_h_raw != nullptr) {
+        ggml_set_output(t_dspine_h_raw);
+    }
     if (t_embd != nullptr) {
         ggml_set_output(t_embd);
     }

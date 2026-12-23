@@ -13,10 +13,13 @@
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
 
+#include <atomic>
+#include <condition_variable>
 #include <functional>
 #include <map>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -56,6 +59,7 @@ struct llama_dspine_step_state {
     int32_t      pass1_topk    = 1024;
     bool         no_bridge     = false;
     bool         use_selector  = false;
+    bool         use_minitail  = false;
     int32_t      sel_topk      = 16;
     bool         use_host_embd = false;
     bool         use_ext_clsm  = false;
@@ -82,6 +86,8 @@ struct llama_dspine_step_state {
         int32_t   topk_cand_ovr    = 0;       // LLAMA_DSPINE_TOPK_CAND (<= 0 = unset)
         bool      no_bridge_ovr    = false;   // LLAMA_DSPINE_NO_BRIDGE
         bool      no_selector_ovr  = false;   // LLAMA_DSPINE_NO_SELECTOR
+        bool      no_minitail_ovr  = false;   // LLAMA_DSPINE_NO_MINITAIL
+        int32_t   mt_threads_ovr   = 0;       // LLAMA_DSPINE_MT_THREADS (<= 0 = auto)
         int32_t   sel_topk_ovr     = 0;       // LLAMA_DSPINE_SEL_TOPK (<= 0 = unset)
         int32_t   qsa_fa_ovr       = -1;      // LLAMA_DSPINE_QSA_FA (< 0 = unset)
         bool      qsa_bucket       = true;    // LLAMA_DSPINE_QSA_BUCKET
@@ -134,6 +140,59 @@ struct llama_dspine_step_state {
     int64_t              sel_walk_us    = 0;
     int64_t              step_calls     = 0;
     int64_t              step_us        = 0;
+
+    // Host MiniTail-GRU + lm_head reranker scratch buffers (zero per-step heap allocations)
+    std::vector<float>   mt_h_raw;          // [n_embd * n_prop]
+    std::vector<float>   mt_h_proj_all;     // [d_mt * n_prop]
+    std::vector<float>   mt_emb_buf;        // [n_embd]
+    std::vector<uint8_t> mt_emb_raw_buf;    // fallback row bytes for non-host tok_embd
+    std::vector<float>   mt_emb_proj_buf;   // [d_mt]
+    std::vector<float>   mt_x_buf;          // [d_mt]
+    std::vector<float>   mt_gru_h;          // [d_mt]
+    std::vector<float>   mt_gru_ih;         // [3 * d_mt]
+    std::vector<float>   mt_gru_hh;         // [3 * d_mt]
+    std::vector<float>   mt_h_norm;         // [d_mt]
+    std::vector<float>   mt_u_buf;          // [n_embd]
+    std::vector<uint8_t> mt_q_buf;          // quantized input vector scratch (batch or single)
+    std::vector<uint8_t> mt_lm_row_buf;     // fallback row bytes for non-host / tiled lm_head
+    std::vector<float>   mt_lm_f32_buf;     // fallback dequantized lm_head row
+    std::vector<int32_t> mt_local_cands_buf;// [top_k] local row indices into lm_head_p1
+    int64_t              mt_walk_calls  = 0;
+    int64_t              mt_walk_us     = 0;
+
+    // Lightweight persistent work-stealing micro-pool for MiniTail-GRU matvecs: wakes workers
+    // once per 7-slot walk, steals 64-row chunks lock-free with a non-blocking entry gate
+    // (zero convoy if a worker is preempted or still waking from cv), and sleeps immediately on exit.
+    struct mt_pool_state {
+        std::mutex                  mtx;
+        std::condition_variable     cv;
+        std::vector<std::thread>    workers;
+        std::atomic<bool>           stop        { false };
+        std::atomic<bool>           in_walk     { false };
+        std::atomic<uint64_t>       gen         { 0 };
+        std::atomic<uint32_t>       gate_state  { 0 }; // bit 0 = open, bits 1..31 = active_workers
+        std::atomic<int32_t>        next_row    { 0 };
+        int32_t                     n_workers   = 0;
+        int32_t                     n_items     = 0;
+        int32_t                     chunk_rows  = 64;
+        void                     (* task_fn)(void *, int32_t, int32_t) = nullptr;
+        void                      * task_ctx    = nullptr;
+
+        ~mt_pool_state() {
+            {
+                std::lock_guard<std::mutex> lock(mtx);
+                stop.store(true, std::memory_order_release);
+                in_walk.store(false, std::memory_order_release);
+            }
+            cv.notify_all();
+            for (auto & th : workers) {
+                if (th.joinable()) {
+                    th.join();
+                }
+            }
+        }
+    };
+    std::unique_ptr<mt_pool_state> mt_pool;
 
     std::vector<int32_t> out_tokens;
     std::vector<float>   out_probs;
