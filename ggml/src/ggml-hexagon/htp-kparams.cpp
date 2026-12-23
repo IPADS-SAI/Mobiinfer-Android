@@ -1971,8 +1971,8 @@ bool htp_kparams_solve_repeat_get_rows(
     memset(kparams, 0, sizeof(*kparams));
 
     if (src0->type != GGML_TYPE_F32  && src0->type != GGML_TYPE_F16 && src0->type != GGML_TYPE_BF16 && src0->type != GGML_TYPE_I32  &&
-        src0->type != GGML_TYPE_Q1_0 && src0->type != GGML_TYPE_Q2_0 && src0->type != GGML_TYPE_Q4_0 && src0->type != GGML_TYPE_Q8_0 &&
-        src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q5_K && src0->type != GGML_TYPE_Q6_K) {
+        src0->type != GGML_TYPE_Q1_0 && src0->type != GGML_TYPE_Q2_0 && src0->type != GGML_TYPE_Q4_0 && src0->type != GGML_TYPE_IQ4_NL &&
+        src0->type != GGML_TYPE_Q8_0 && src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q5_K && src0->type != GGML_TYPE_Q6_K) {
         return false;
     }
 
@@ -5610,6 +5610,7 @@ bool htp_kparams_solve_get_rows_mean_pool(
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_Q4_0:
+        case GGML_TYPE_IQ4_NL:
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
         case GGML_TYPE_Q6_K:
@@ -5713,15 +5714,15 @@ bool htp_kparams_solve_get_rows_transpose(
     const int  wtype = (tiled && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16)) ? GGML_TYPE_F16 : src0->type;
     if (tiled) {
         if (wtype != GGML_TYPE_F16  && wtype != GGML_TYPE_Q1_0 && wtype != GGML_TYPE_Q2_0 &&
-            wtype != GGML_TYPE_Q8_0 && wtype != GGML_TYPE_Q4_0 && wtype != GGML_TYPE_Q4_K &&
-            wtype != GGML_TYPE_Q5_K && wtype != GGML_TYPE_Q6_K) {
+            wtype != GGML_TYPE_Q8_0 && wtype != GGML_TYPE_Q4_0 && wtype != GGML_TYPE_IQ4_NL &&
+            wtype != GGML_TYPE_Q4_K && wtype != GGML_TYPE_Q5_K && wtype != GGML_TYPE_Q6_K) {
             return false;
         }
     } else {
         if (wtype != GGML_TYPE_F32  && wtype != GGML_TYPE_F16  && wtype != GGML_TYPE_BF16 &&
             wtype != GGML_TYPE_Q1_0 && wtype != GGML_TYPE_Q2_0 && wtype != GGML_TYPE_Q8_0 &&
-            wtype != GGML_TYPE_Q4_0 && wtype != GGML_TYPE_Q4_K && wtype != GGML_TYPE_Q5_K &&
-            wtype != GGML_TYPE_Q6_K) {
+            wtype != GGML_TYPE_Q4_0 && wtype != GGML_TYPE_IQ4_NL && wtype != GGML_TYPE_Q4_K &&
+            wtype != GGML_TYPE_Q5_K && wtype != GGML_TYPE_Q6_K) {
             return false;
         }
     }

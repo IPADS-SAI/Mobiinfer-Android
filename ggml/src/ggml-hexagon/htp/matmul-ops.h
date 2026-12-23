@@ -67,7 +67,7 @@ struct htp_q8_1_s16_sb256 {
 };
 
 // Compact scalar-broadcast Q8_0/Q8_1 activation block (128 k-elements = 4 x 32-k blocks = 256 B).
-// Used by Q4_0, Q4_1/Q4_K, Q5_K, and Q6_K HVX kernels with vrmpy(Vub, Rb), replacing 4608-5120 B
+// Used by Q3_K, Q4_0, IQ4_NL, Q4_1/Q4_K, Q5_K, Q6_K, Q8_0, and IQ3_XXS HVX kernels with vrmpy(Vub, Rb), replacing 4608-5120 B
 // replicated HVX vector blocks with 256 B (192 B active = 3 x 64B cache lines per 128-k block).
 // Cuts K=2048 activations from 72-80 KiB/row to 4 KiB/row (3 KiB active/row; 6 spec-verify rows
 // touch 18 KiB <= 32 KiB L1D) and eliminates 32-40 HVX activation vmem loads per 32-k tile.
@@ -321,6 +321,7 @@ static inline size_t htp_mm_q8_1_tiled_row_size(uint32_t ne) {
 // weight types that consume L1D-cached compact struct htp_q8_compact_b128 via scalar-broadcast vrmpy(Vub, Rb)
 static inline bool htp_mm_weight_uses_compact_q8(int weight_type) {
     return weight_type == HTP_TYPE_Q3_K || weight_type == HTP_TYPE_Q4_0 ||
+           weight_type == HTP_TYPE_IQ4_NL ||
            weight_type == HTP_TYPE_Q4_1 || weight_type == HTP_TYPE_Q4_K ||
            weight_type == HTP_TYPE_Q5_K || weight_type == HTP_TYPE_Q6_K ||
            weight_type == HTP_TYPE_Q8_0 || weight_type == HTP_TYPE_IQ3_XXS;
