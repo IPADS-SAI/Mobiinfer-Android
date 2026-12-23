@@ -193,6 +193,11 @@ adb install -r MobiInfer-Android-<version>.apk
 
 下载完成后，在 **模型管理** 中选中该模型进入对话，直接输入文字，或附图提问。
 
+### 交流与问题反馈
+MobiInfer正在持续迭代中，欢迎大家加入**内测微信群**向我们反馈问题，也欢迎大家交流端侧技术。
+
+<img width="450" height="680" alt="image" src="https://github.com/user-attachments/assets/390f8f47-2312-4228-871b-9fb71e28e210" />
+
 ---
 
 ## 致谢与许可
