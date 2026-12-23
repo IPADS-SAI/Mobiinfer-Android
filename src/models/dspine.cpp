@@ -20,6 +20,16 @@
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
+#if !defined(__ARM_FEATURE_DOTPROD) && defined(__linux__) && (defined(__clang__) || defined(__GNUC__))
+#include <sys/auxv.h>
+#ifndef HWCAP_ASIMDDP
+#define HWCAP_ASIMDDP (1UL << 20)
+#endif
+#ifndef HWCAP_FPHP
+#define HWCAP_FPHP (1UL << 9)
+#endif
+#define DSPINE_ARM64_DOTPROD_RUNTIME 1
+#endif
 #endif
 
 namespace {
@@ -781,12 +791,30 @@ void dspine_mt_rmsnorm_add(float * dst, const float * a, const float * b, const 
     }
 }
 
-#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(DSPINE_ARM64_DOTPROD_RUNTIME))
+#if defined(DSPINE_ARM64_DOTPROD_RUNTIME)
+#define DSPINE_ARM64_DOTPROD_ATTR __attribute__((target("+dotprod,+fp16")))
+static bool dspine_arm64_has_dotprod() {
+    static const bool has = []() {
+        const unsigned long hwcap = getauxval(AT_HWCAP);
+        return (hwcap & (HWCAP_ASIMDDP | HWCAP_FPHP)) == (HWCAP_ASIMDDP | HWCAP_FPHP);
+    }();
+    return has;
+}
+#else
+#define DSPINE_ARM64_DOTPROD_ATTR
+static inline bool dspine_arm64_has_dotprod() {
+    return true;
+}
+#endif
+
+DSPINE_ARM64_DOTPROD_ATTR
 static inline float32x4_t dspine_mt_fp16x4_to_f32(uint16_t h0, uint16_t h1, uint16_t h2, uint16_t h3) {
     const uint16_t raw[4] = { h0, h1, h2, h3 };
     return vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(raw)));
 }
 
+DSPINE_ARM64_DOTPROD_ATTR
 static inline float dspine_mt_fp16_to_f32(uint16_t h) {
     const uint16_t raw[4] = { h, 0, 0, 0 };
     return vgetq_lane_f32(vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(raw))), 0);
@@ -794,6 +822,7 @@ static inline float dspine_mt_fp16_to_f32(uint16_t h) {
 
 // 4-row unrolled ARM64 SDOT Q8_0 x Q8_0 matvec: keeps quantized input vector in registers
 // across 4 output rows simultaneously and uses 1-cycle FCVTL (vcvt_f32_f16) for scales.
+DSPINE_ARM64_DOTPROD_ATTR
 void dspine_mt_matvec_q8_0_q8_0_neon(
         float         * dst,
         const uint8_t * w_base,
@@ -872,6 +901,117 @@ void dspine_mt_matvec_q8_0_q8_0_neon(
             sum += dspine_mt_fp16_to_f32(dw_bits) * dspine_mt_fp16_to_f32(dx_bits) * (float) vaddvq_s32(p);
         }
         dst[r] = sum;
+    }
+}
+
+// Batched ARM64 SDOT Q8_0 x Q8_0 matvec for h_proj (n_batch = 7): streams each weight row
+// once across 4 batch slots simultaneously using native vdotq_s32 + vcvt_f32_f16.
+DSPINE_ARM64_DOTPROD_ATTR
+void dspine_mt_matvec_batch_q8_0_q8_0_neon(
+        float         * dst_all,
+        int32_t         dst_stride,
+        const uint8_t * w_base,
+        size_t          w_nb1,
+        const uint8_t * x_q8_base,
+        size_t          x_q8_stride,
+        int32_t         n_in,
+        int32_t         r0,
+        int32_t         r1,
+        int32_t         n_batch) {
+    const int32_t nb = n_in >> 5;
+    for (int32_t r = r0; r < r1; ++r) {
+        const uint8_t * wr = w_base + (size_t) r * w_nb1;
+        if (r + 2 < r1) {
+            __builtin_prefetch(w_base + (size_t) (r + 2) * w_nb1, 0, 1);
+        }
+        int32_t s = 0;
+        for (; s + 4 <= n_batch; s += 4) {
+            const uint8_t * x0 = x_q8_base + (size_t) (s + 0) * x_q8_stride;
+            const uint8_t * x1 = x_q8_base + (size_t) (s + 1) * x_q8_stride;
+            const uint8_t * x2 = x_q8_base + (size_t) (s + 2) * x_q8_stride;
+            const uint8_t * x3 = x_q8_base + (size_t) (s + 3) * x_q8_stride;
+            float32x4_t acc = vdupq_n_f32(0.0f);
+            for (int32_t b = 0; b < nb; ++b) {
+                const size_t boff = (size_t) b * 34u;
+                const uint8_t * wb = wr + boff;
+                uint16_t dw_bits;
+                std::memcpy(&dw_bits, wb, sizeof(dw_bits));
+                const float dw = dspine_mt_fp16_to_f32(dw_bits);
+
+                const int8x16_t w_lo = vld1q_s8(reinterpret_cast<const int8_t *>(wb + 2u));
+                const int8x16_t w_hi = vld1q_s8(reinterpret_cast<const int8_t *>(wb + 18u));
+
+                const uint8_t * xb0 = x0 + boff;
+                const uint8_t * xb1 = x1 + boff;
+                const uint8_t * xb2 = x2 + boff;
+                const uint8_t * xb3 = x3 + boff;
+
+                int32x4_t p0 = vdotq_s32(vdupq_n_s32(0), w_lo, vld1q_s8(reinterpret_cast<const int8_t *>(xb0 + 2u)));
+                int32x4_t p1 = vdotq_s32(vdupq_n_s32(0), w_lo, vld1q_s8(reinterpret_cast<const int8_t *>(xb1 + 2u)));
+                int32x4_t p2 = vdotq_s32(vdupq_n_s32(0), w_lo, vld1q_s8(reinterpret_cast<const int8_t *>(xb2 + 2u)));
+                int32x4_t p3 = vdotq_s32(vdupq_n_s32(0), w_lo, vld1q_s8(reinterpret_cast<const int8_t *>(xb3 + 2u)));
+
+                p0 = vdotq_s32(p0, w_hi, vld1q_s8(reinterpret_cast<const int8_t *>(xb0 + 18u)));
+                p1 = vdotq_s32(p1, w_hi, vld1q_s8(reinterpret_cast<const int8_t *>(xb1 + 18u)));
+                p2 = vdotq_s32(p2, w_hi, vld1q_s8(reinterpret_cast<const int8_t *>(xb2 + 18u)));
+                p3 = vdotq_s32(p3, w_hi, vld1q_s8(reinterpret_cast<const int8_t *>(xb3 + 18u)));
+
+                const int32x4_t dots4 = vpaddq_s32(vpaddq_s32(p0, p1), vpaddq_s32(p2, p3));
+
+                uint16_t dx0, dx1, dx2, dx3;
+                std::memcpy(&dx0, xb0, sizeof(dx0));
+                std::memcpy(&dx1, xb1, sizeof(dx1));
+                std::memcpy(&dx2, xb2, sizeof(dx2));
+                std::memcpy(&dx3, xb3, sizeof(dx3));
+                const float32x4_t vdx = dspine_mt_fp16x4_to_f32(dx0, dx1, dx2, dx3);
+                acc = vfmaq_f32(acc, vcvtq_f32_s32(dots4), vmulq_n_f32(vdx, dw));
+            }
+            dst_all[(size_t) (s + 0) * (size_t) dst_stride + r] = vgetq_lane_f32(acc, 0);
+            dst_all[(size_t) (s + 1) * (size_t) dst_stride + r] = vgetq_lane_f32(acc, 1);
+            dst_all[(size_t) (s + 2) * (size_t) dst_stride + r] = vgetq_lane_f32(acc, 2);
+            dst_all[(size_t) (s + 3) * (size_t) dst_stride + r] = vgetq_lane_f32(acc, 3);
+        }
+        if (s < n_batch) {
+            const int32_t rem = n_batch - s;
+            const uint8_t * x0 = x_q8_base + (size_t) (s + 0) * x_q8_stride;
+            const uint8_t * x1 = (rem > 1) ? (x_q8_base + (size_t) (s + 1) * x_q8_stride) : x0;
+            const uint8_t * x2 = (rem > 2) ? (x_q8_base + (size_t) (s + 2) * x_q8_stride) : x0;
+            float32x4_t acc = vdupq_n_f32(0.0f);
+            for (int32_t b = 0; b < nb; ++b) {
+                const size_t boff = (size_t) b * 34u;
+                const uint8_t * wb = wr + boff;
+                uint16_t dw_bits;
+                std::memcpy(&dw_bits, wb, sizeof(dw_bits));
+                const float dw = dspine_mt_fp16_to_f32(dw_bits);
+
+                const int8x16_t w_lo = vld1q_s8(reinterpret_cast<const int8_t *>(wb + 2u));
+                const int8x16_t w_hi = vld1q_s8(reinterpret_cast<const int8_t *>(wb + 18u));
+
+                const uint8_t * xb0 = x0 + boff;
+                const uint8_t * xb1 = x1 + boff;
+                const uint8_t * xb2 = x2 + boff;
+
+                int32x4_t p0 = vdotq_s32(vdupq_n_s32(0), w_lo, vld1q_s8(reinterpret_cast<const int8_t *>(xb0 + 2u)));
+                int32x4_t p1 = vdotq_s32(vdupq_n_s32(0), w_lo, vld1q_s8(reinterpret_cast<const int8_t *>(xb1 + 2u)));
+                int32x4_t p2 = vdotq_s32(vdupq_n_s32(0), w_lo, vld1q_s8(reinterpret_cast<const int8_t *>(xb2 + 2u)));
+
+                p0 = vdotq_s32(p0, w_hi, vld1q_s8(reinterpret_cast<const int8_t *>(xb0 + 18u)));
+                p1 = vdotq_s32(p1, w_hi, vld1q_s8(reinterpret_cast<const int8_t *>(xb1 + 18u)));
+                p2 = vdotq_s32(p2, w_hi, vld1q_s8(reinterpret_cast<const int8_t *>(xb2 + 18u)));
+
+                const int32x4_t dots4 = vpaddq_s32(vpaddq_s32(p0, p1), vpaddq_s32(p2, vdupq_n_s32(0)));
+
+                uint16_t dx0, dx1, dx2;
+                std::memcpy(&dx0, xb0, sizeof(dx0));
+                std::memcpy(&dx1, xb1, sizeof(dx1));
+                std::memcpy(&dx2, xb2, sizeof(dx2));
+                const float32x4_t vdx = dspine_mt_fp16x4_to_f32(dx0, dx1, dx2, 0);
+                acc = vfmaq_f32(acc, vcvtq_f32_s32(dots4), vmulq_n_f32(vdx, dw));
+            }
+            dst_all[(size_t) (s + 0) * (size_t) dst_stride + r] = vgetq_lane_f32(acc, 0);
+            if (rem > 1) dst_all[(size_t) (s + 1) * (size_t) dst_stride + r] = vgetq_lane_f32(acc, 1);
+            if (rem > 2) dst_all[(size_t) (s + 2) * (size_t) dst_stride + r] = vgetq_lane_f32(acc, 2);
+        }
     }
 }
 #endif
@@ -964,9 +1104,9 @@ struct dspine_mt_walk_guard {
     }
 
     template <typename Fn>
-    void parallel_rows(int32_t n_rows, Fn && fn) const {
-        if (pool == nullptr || pool->n_workers <= 0 || n_rows < 64) {
-            fn(0, n_rows);
+    void parallel_items(int32_t n_items, int32_t min_items, int32_t chunk, Fn && fn) const {
+        if (pool == nullptr || pool->n_workers <= 0 || n_items < min_items) {
+            fn(0, n_items);
             return;
         }
         using FnVal = typename std::remove_reference<Fn>::type;
@@ -976,12 +1116,12 @@ struct dspine_mt_walk_guard {
         auto tramp = [](void * p, int32_t r0, int32_t r1) {
             (*static_cast<ctx_t *>(p)->fn)(r0, r1);
         };
-        const int32_t chunk = (n_rows >= 1024) ? 64 : 32;
+        const int32_t step = std::max<int32_t>(1, chunk);
 
         pool->task_fn    = tramp;
         pool->task_ctx   = &ctx;
-        pool->n_items    = n_rows;
-        pool->chunk_rows = chunk;
+        pool->n_items    = n_items;
+        pool->chunk_rows = step;
         pool->next_row.store(0, std::memory_order_relaxed);
         pool->gate_state.store(1u, std::memory_order_release);
         pool->gen.fetch_add(1, std::memory_order_release);
@@ -997,12 +1137,18 @@ struct dspine_mt_walk_guard {
         } close_guard{ pool };
 
         for (;;) {
-            const int32_t r0 = pool->next_row.fetch_add(chunk, std::memory_order_relaxed);
-            if (r0 >= n_rows) {
+            const int32_t r0 = pool->next_row.fetch_add(step, std::memory_order_relaxed);
+            if (r0 >= n_items) {
                 break;
             }
-            fn(r0, std::min<int32_t>(r0 + chunk, n_rows));
+            fn(r0, std::min<int32_t>(r0 + step, n_items));
         }
+    }
+
+    template <typename Fn>
+    void parallel_rows(int32_t n_rows, Fn && fn) const {
+        const int32_t chunk = (n_rows >= 1024) ? 64 : 32;
+        parallel_items(n_rows, 64, chunk, std::forward<Fn>(fn));
     }
 
     ~dspine_mt_walk_guard() {
@@ -1046,8 +1192,8 @@ void dspine_mt_matvec(
         }
         if (x_ptr != nullptr) {
             auto run_range = [&](int32_t r0, int32_t r1) {
-#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
-                if (w->type == GGML_TYPE_Q8_0 && vtype == GGML_TYPE_Q8_0 && (n_in & 31) == 0) {
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(DSPINE_ARM64_DOTPROD_RUNTIME))
+                if (w->type == GGML_TYPE_Q8_0 && vtype == GGML_TYPE_Q8_0 && (n_in & 31) == 0 && dspine_arm64_has_dotprod()) {
                     dspine_mt_matvec_q8_0_q8_0_neon(
                             dst + r0, w_base + (size_t) r0 * w_nb1, w_nb1,
                             (const uint8_t *) x_ptr, n_in, r1 - r0,
@@ -1125,6 +1271,14 @@ void dspine_mt_matvec_batch(
             const ggml_vec_dot_t dot_fn = tc->vec_dot;
             const bool use_2x2 = (tc->nrows == 2) && (n_batch >= 2);
             auto run_range = [&](int32_t r0, int32_t r1) {
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(DSPINE_ARM64_DOTPROD_RUNTIME))
+                if (w->type == GGML_TYPE_Q8_0 && vtype == GGML_TYPE_Q8_0 && (n_in & 31) == 0 && dspine_arm64_has_dotprod()) {
+                    dspine_mt_matvec_batch_q8_0_q8_0_neon(
+                            dst_all, n_out, w_base, w_nb1,
+                            x_q_base, x_q_stride, n_in, r0, r1, n_batch);
+                    return;
+                }
+#endif
                 int32_t r = r0;
                 if (use_2x2) {
                     for (; r + 2 <= r1; r += 2) {
@@ -1182,6 +1336,119 @@ void dspine_mt_gru_cell_step(float * h_gru, const float * ih, const float * hh, 
         const float n = std::tanh(ih_n[i] + r * hh_n[i]);
         h_gru[i] = (1.0f - z) * n + z * h_gru[i];
     }
+}
+
+static bool dspine_tensor_is_htp_dev(const ggml_tensor * t) {
+    if (!t || !t->buffer) {
+        return false;
+    }
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t->buffer);
+    ggml_backend_dev_t dev = buft ? ggml_backend_buft_get_device(buft) : nullptr;
+    const char * name = dev ? ggml_backend_dev_name(dev) : nullptr;
+    return name != nullptr && std::strncmp(name, "HTP", 3) == 0;
+}
+
+static inline int32_t dspine_mt_highest_pow2(int32_t v) {
+    int32_t p = 1;
+    while (p <= v / 2) {
+        p <<= 1;
+    }
+    return (v >= 1) ? p : 0;
+}
+
+static inline int32_t dspine_mt_cache_set_idx(int32_t local_id, int32_t n_sets) {
+    uint32_t h = (uint32_t) local_id * 2654435761u;
+    h ^= h >> 16;
+    return (int32_t) (h & (uint32_t) (n_sets - 1));
+}
+
+static bool dspine_mt_lm_cache_prepare(
+        llama_dspine_step_state::mt_lm_cache_state & c,
+        const ggml_tensor                          * lm_head_t,
+        size_t                                       row_bytes,
+        bool                                         has_shortlist) {
+    if (c.tensor == lm_head_t &&
+        c.buffer == lm_head_t->buffer &&
+        c.data == lm_head_t->data &&
+        c.extra == lm_head_t->extra &&
+        c.type == lm_head_t->type &&
+        c.ne0 == lm_head_t->ne[0] &&
+        c.ne1 == lm_head_t->ne[1] &&
+        c.has_shortlist == has_shortlist &&
+        c.row_bytes == row_bytes) {
+        return !c.tags.empty();
+    }
+
+    // Bound host cache strictly <= 6 MiB (e.g. 4096 rows for IQ2_NL/IQ3_NL/Q3_K/Q4_0 = 2.5-4.5 MiB)
+    constexpr size_t k_max_cache_bytes = 6u * 1024u * 1024u;
+    const size_t row_stride = (row_bytes + 63u) & ~size_t(63u);
+    const int32_t max_slots = (row_stride > 0 && row_stride <= k_max_cache_bytes)
+            ? (int32_t) std::min<size_t>(4096u, k_max_cache_bytes / row_stride)
+            : 0;
+
+    c.tensor        = lm_head_t;
+    c.buffer        = lm_head_t->buffer;
+    c.data          = lm_head_t->data;
+    c.extra         = lm_head_t->extra;
+    c.type          = lm_head_t->type;
+    c.ne0           = lm_head_t->ne[0];
+    c.ne1           = lm_head_t->ne[1];
+    c.has_shortlist = has_shortlist;
+    c.row_bytes     = row_bytes;
+    c.row_stride    = row_stride;
+    c.cur_epoch     = 0;
+    c.hits          = 0;
+    c.misses        = 0;
+
+    if (max_slots <= 0 || lm_head_t->ne[1] <= 0) {
+        c.n_prefix = 0;
+        c.n_sets   = 0;
+        c.tags.clear();
+        c.set_lru.clear();
+        c.rows.clear();
+        c.slot_epoch.clear();
+        return false;
+    }
+
+    if (lm_head_t->ne[1] <= (int64_t) max_slots) {
+        c.n_prefix = (int32_t) lm_head_t->ne[1];
+        c.n_sets   = 0;
+    } else if (has_shortlist && max_slots >= 4) {
+        c.n_prefix = std::min<int32_t>(2048, dspine_mt_highest_pow2(max_slots / 2));
+        c.n_sets   = dspine_mt_highest_pow2((max_slots - c.n_prefix) / 2);
+    } else {
+        c.n_prefix = 0;
+        c.n_sets   = dspine_mt_highest_pow2(max_slots / 2);
+    }
+
+    const int32_t total_slots = c.n_prefix + 2 * c.n_sets;
+    c.tags.assign((size_t) total_slots, -1);
+    c.set_lru.assign((size_t) c.n_sets, 0u);
+    c.rows.resize((size_t) total_slots * row_stride);
+    c.slot_epoch.assign((size_t) total_slots, 0u);
+    return total_slots > 0;
+}
+
+static inline int32_t dspine_mt_cache_find(
+        llama_dspine_step_state::mt_lm_cache_state & c,
+        int32_t                                      local_id) {
+    if (local_id < c.n_prefix) {
+        return (c.tags[local_id] == local_id) ? local_id : -1;
+    }
+    if (c.n_sets <= 0) {
+        return -1;
+    }
+    const int32_t s     = dspine_mt_cache_set_idx(local_id, c.n_sets);
+    const int32_t slot0 = c.n_prefix + (s << 1);
+    if (c.tags[slot0] == local_id) {
+        c.set_lru[s] = 1u;
+        return slot0;
+    }
+    if (c.tags[slot0 + 1] == local_id) {
+        c.set_lru[s] = 0u;
+        return slot0 + 1;
+    }
+    return -1;
 }
 
 // Exact CLSM-DFlash MiniTail-GRU + Zero-Copy lm_head Top-K Candidate Reranker.
@@ -1299,6 +1566,7 @@ bool dspine_run_minitail_walk(
     st.sel_scores_buf.resize((size_t) top_k);
     st.sel_cands_buf.resize((size_t) top_k);
     st.mt_local_cands_buf.resize((size_t) top_k);
+    st.mt_lm_row_ptrs.resize((size_t) top_k);
 
     const bool tok_embd_host = dspine_host_table_readable(tok_embd_t);
     const size_t tok_embd_row_bytes = ggml_row_size(tok_embd_t->type, H);
@@ -1367,6 +1635,88 @@ bool dspine_run_minitail_walk(
             ? st.env_cfg.mt_threads_ovr
             : ((d_mt >= 256) ? std::clamp<int32_t>(n_threads, 1, 4) : 1);
     dspine_mt_walk_guard mt_pool_guard(st, mt_threads);
+
+    // 0. If lm_head resides on a non-host backend (e.g. HTP0 tiled), prepare bounded host raw-row
+    // cache and upfront-deduplicate + parallel-unpack all unique cache misses across all n_walk slots.
+    // All candidate local_ids in st.sel_cand[0 .. n_walk*top_k - 1] are already fixed from Pass-1.
+    const bool use_lm_cache = !lm_host && st.env_cfg.mt_lm_cache &&
+            dspine_mt_lm_cache_prepare(st.mt_lm_cache, lm_head_t, lm_row_bytes, shortlist != nullptr);
+    const bool prof_mt = st.env_cfg.profile_sel;
+    if (use_lm_cache) {
+        const int64_t t_get0 = prof_mt ? ggml_time_us() : 0;
+        const int32_t total_cands = n_walk * top_k;
+        // Validate all candidate indices up front before mutating any cache tags
+        for (int32_t i = 0; i < total_cands; ++i) {
+            const int32_t local_id = st.sel_cand[i];
+            if (local_id < 0 || local_id >= lm_head_t->ne[1]) {
+                return false;
+            }
+            if (shortlist != nullptr && local_id >= n_shortlist) {
+                return false;
+            }
+        }
+        auto & c = st.mt_lm_cache;
+        if (++c.cur_epoch == 0u) {
+            std::fill(c.slot_epoch.begin(), c.slot_epoch.end(), 0u);
+            c.cur_epoch = 1u;
+        }
+        const uint32_t epoch = c.cur_epoch;
+        c.step_miss_ids.clear();
+        c.step_miss_slots.clear();
+        for (int32_t i = 0; i < total_cands; ++i) {
+            const int32_t local_id = st.sel_cand[i];
+            const int32_t hit_slot = dspine_mt_cache_find(c, local_id);
+            if (hit_slot >= 0) {
+                c.slot_epoch[hit_slot] = epoch;
+                c.hits += 1;
+                continue;
+            }
+            c.misses += 1;
+            int32_t target_slot = -1;
+            if (local_id < c.n_prefix) {
+                target_slot = local_id;
+            } else if (c.n_sets > 0) {
+                const int32_t s      = dspine_mt_cache_set_idx(local_id, c.n_sets);
+                const int32_t slot0  = c.n_prefix + (s << 1);
+                const uint8_t victim = c.set_lru[s];
+                if (c.slot_epoch[slot0 + victim] != epoch) {
+                    target_slot  = slot0 + victim;
+                    c.set_lru[s] = victim ^ 1u;
+                } else if (c.slot_epoch[slot0 + (victim ^ 1u)] != epoch) {
+                    target_slot  = slot0 + (victim ^ 1u);
+                }
+            }
+            if (target_slot >= 0) {
+                // Claim slot immediately so duplicates later in this step hit dspine_mt_cache_find
+                c.tags[target_slot]       = local_id;
+                c.slot_epoch[target_slot] = epoch;
+                c.step_miss_ids.push_back(local_id);
+                c.step_miss_slots.push_back(target_slot);
+            }
+        }
+
+        const int32_t n_miss = (int32_t) c.step_miss_ids.size();
+        if (n_miss > 0) {
+            const bool lm_is_htp = dspine_tensor_is_htp_dev(lm_head_t);
+            auto unpack_range = [&](int32_t i0, int32_t i1) {
+                for (int32_t i = i0; i < i1; ++i) {
+                    const int32_t lid  = c.step_miss_ids[i];
+                    const int32_t slot = c.step_miss_slots[i];
+                    ggml_backend_tensor_get(lm_head_t,
+                            c.rows.data() + (size_t) slot * c.row_stride,
+                            (size_t) lid * lm_row_bytes, lm_row_bytes);
+                }
+            };
+            if (lm_is_htp && n_miss >= 4) {
+                mt_pool_guard.parallel_items(n_miss, 4, 2, unpack_range);
+            } else {
+                unpack_range(0, n_miss);
+            }
+        }
+        if (prof_mt) {
+            st.mt_lm_get_us += ggml_time_us() - t_get0;
+        }
+    }
 
     // 1. Pre-compute h_proj(h_raw[0..n_walk-1]) in ONE streaming pass over minitail.h_proj.weight
     dspine_mt_matvec_batch(st.mt_h_proj_all.data(), ds.minitail_h_proj, st.mt_h_raw.data(), n_walk, st.mt_q_buf, st.mt_lm_f32_buf, &mt_pool_guard);
@@ -1520,6 +1870,7 @@ bool dspine_run_minitail_walk(
         }
 
         // 7. Quantize u_s ONCE for lm_head vec_dot and rerank all top_k candidates
+        const int64_t t_dot0 = prof_mt ? ggml_time_us() : 0;
         const void * u_q_ptr = nullptr;
         if (lm_use_vecdot) {
             const ggml_type vtype = lm_tc->vec_dot_type;
@@ -1533,75 +1884,125 @@ bool dspine_run_minitail_walk(
             }
         }
 
+        bool all_rows_ready = lm_host || use_lm_cache;
         if (lm_host) {
-            for (int32_t k = 0; k < top_k && k < 3; ++k) {
-                dspine_sel_prefetch_row(lm_base + (size_t) st.mt_local_cands_buf[k] * lm_nb1, lm_nb1);
+            for (int32_t k = 0; k < top_k; ++k) {
+                st.mt_lm_row_ptrs[k] = lm_base + (size_t) st.mt_local_cands_buf[k] * lm_nb1;
+            }
+        } else if (use_lm_cache) {
+            auto & c = st.mt_lm_cache;
+            for (int32_t k = 0; k < top_k; ++k) {
+                const int32_t slot = dspine_mt_cache_find(c, st.mt_local_cands_buf[k]);
+                if (slot >= 0) {
+                    st.mt_lm_row_ptrs[k] = c.rows.data() + (size_t) slot * c.row_stride;
+                } else {
+                    st.mt_lm_row_ptrs[k] = nullptr;
+                    all_rows_ready = false;
+                }
             }
         }
-        if (use_hybrid_markov) {
-            for (int32_t k = 0; k < top_k && k < 3; ++k) {
-                dspine_sel_prefetch_row(next_base + (size_t) st.sel_cands_buf[k] * next_nb1, next_nb1);
+
+        const bool parallel_cand_dot = all_rows_ready && lm_use_vecdot && !use_hybrid_markov && top_k >= 16;
+        int64_t slot_fallback_get_us = 0;
+        if (parallel_cand_dot) {
+            const ggml_vec_dot_t dot_fn = lm_tc->vec_dot;
+            const uint8_t * const * row_ptrs = st.mt_lm_row_ptrs.data();
+            mt_pool_guard.parallel_items(top_k, 16, 8, [&](int32_t k0, int32_t k1) {
+                for (int32_t k = k0; k < k1; ++k) {
+                    if (k + 2 < k1) {
+                        dspine_sel_prefetch_row(row_ptrs[k + 2], lm_row_bytes);
+                    }
+                    float mt_dot = 0.0f;
+                    dot_fn(H, &mt_dot, 0, row_ptrs[k], 0, u_q_ptr, 0, 1);
+                    st.sel_scores_buf[k] = unary_row[k] + alpha * mt_dot;
+                }
+            });
+        } else {
+            if (all_rows_ready) {
+                for (int32_t k = 0; k < top_k && k < 3; ++k) {
+                    dspine_sel_prefetch_row(st.mt_lm_row_ptrs[k], lm_row_bytes);
+                }
+            }
+            if (use_hybrid_markov) {
+                for (int32_t k = 0; k < top_k && k < 3; ++k) {
+                    dspine_sel_prefetch_row(next_base + (size_t) st.sel_cands_buf[k] * next_nb1, next_nb1);
+                }
+            }
+
+            for (int32_t k = 0; k < top_k; ++k) {
+                const int32_t local_id = st.mt_local_cands_buf[k];
+                const int32_t tok_id   = st.sel_cands_buf[k];
+
+                const uint8_t * lm_row_ptr = nullptr;
+                if (lm_host) {
+                    if (k + 3 < top_k) {
+                        dspine_sel_prefetch_row(st.mt_lm_row_ptrs[k + 3], lm_row_bytes);
+                    }
+                    lm_row_ptr = st.mt_lm_row_ptrs[k];
+                } else if (use_lm_cache && st.mt_lm_row_ptrs[k] != nullptr) {
+                    if (k + 3 < top_k && st.mt_lm_row_ptrs[k + 3] != nullptr) {
+                        dspine_sel_prefetch_row(st.mt_lm_row_ptrs[k + 3], lm_row_bytes);
+                    }
+                    lm_row_ptr = st.mt_lm_row_ptrs[k];
+                } else {
+                    const int64_t t_g0 = prof_mt ? ggml_time_us() : 0;
+                    ggml_backend_tensor_get(lm_head_t, st.mt_lm_row_buf.data(), (size_t) local_id * lm_row_bytes, lm_row_bytes);
+                    if (prof_mt) {
+                        const int64_t dt_g = ggml_time_us() - t_g0;
+                        st.mt_lm_get_us      += dt_g;
+                        slot_fallback_get_us += dt_g;
+                    }
+                    lm_row_ptr = st.mt_lm_row_buf.data();
+                }
+
+                float mt_dot = 0.0f;
+                if (lm_use_vecdot) {
+                    lm_tc->vec_dot(H, &mt_dot, 0, lm_row_ptr, 0, u_q_ptr, 0, 1);
+                } else {
+                    const float * lm_f32 = nullptr;
+                    if (lm_head_t->type == GGML_TYPE_F32) {
+                        lm_f32 = reinterpret_cast<const float *>(lm_row_ptr);
+                    } else {
+                        lm_traits->to_float(lm_row_ptr, st.mt_lm_f32_buf.data(), H);
+                        lm_f32 = st.mt_lm_f32_buf.data();
+                    }
+                    mt_dot = dspine_sel_dot_f32(st.mt_u_buf.data(), lm_f32, H);
+                }
+
+                float sc = unary_row[k] + alpha * mt_dot;
+
+                if (use_hybrid_markov) {
+                    if (k + 3 < top_k) {
+                        dspine_sel_prefetch_row(next_base + (size_t) st.sel_cands_buf[k + 3] * next_nb1, next_nb1);
+                    }
+                    float mk_dot = 0.0f;
+#if defined(__aarch64__)
+                    if (next_fast_q4_0) {
+                        mk_dot = dspine_sel_dot_q4_0_f32(st.sel_cond_buf.data(), next_base + (size_t) tok_id * next_nb1, markov_rank);
+                    } else if (next_fast_q8_0) {
+                        mk_dot = dspine_sel_dot_q8_0_f32(st.sel_cond_buf.data(), next_base + (size_t) tok_id * next_nb1, markov_rank);
+                    } else {
+                        mk_dot = dspine_sel_dot_f32(st.sel_cond_buf.data(), dspine_dequant_row(next_t, tok_id, st.sel_next_buf), markov_rank);
+                    }
+#else
+                    mk_dot = dspine_sel_dot_f32(st.sel_cond_buf.data(), dspine_dequant_row(next_t, tok_id, st.sel_next_buf), markov_rank);
+#endif
+                    sc += mk_dot;
+                }
+
+                st.sel_scores_buf[k] = sc;
             }
         }
 
         int32_t best_k = 0;
-        for (int32_t k = 0; k < top_k; ++k) {
-            const int32_t local_id = st.mt_local_cands_buf[k];
-            const int32_t tok_id   = st.sel_cands_buf[k];
-
-            const uint8_t * lm_row_ptr = nullptr;
-            if (lm_host) {
-                if (k + 3 < top_k) {
-                    dspine_sel_prefetch_row(lm_base + (size_t) st.mt_local_cands_buf[k + 3] * lm_nb1, lm_nb1);
-                }
-                lm_row_ptr = lm_base + (size_t) local_id * lm_nb1;
-            } else {
-                ggml_backend_tensor_get(lm_head_t, st.mt_lm_row_buf.data(), (size_t) local_id * lm_row_bytes, lm_row_bytes);
-                lm_row_ptr = st.mt_lm_row_buf.data();
+        for (int32_t k = 1; k < top_k; ++k) {
+            if (st.sel_scores_buf[k] > st.sel_scores_buf[best_k] ||
+                (st.sel_scores_buf[k] == st.sel_scores_buf[best_k] && unary_row[k] > unary_row[best_k])) {
+                best_k = k;
             }
-
-            float mt_dot = 0.0f;
-            if (lm_use_vecdot) {
-                lm_tc->vec_dot(H, &mt_dot, 0, lm_row_ptr, 0, u_q_ptr, 0, 1);
-            } else {
-                const float * lm_f32 = nullptr;
-                if (lm_head_t->type == GGML_TYPE_F32) {
-                    lm_f32 = reinterpret_cast<const float *>(lm_row_ptr);
-                } else {
-                    lm_traits->to_float(lm_row_ptr, st.mt_lm_f32_buf.data(), H);
-                    lm_f32 = st.mt_lm_f32_buf.data();
-                }
-                mt_dot = dspine_sel_dot_f32(st.mt_u_buf.data(), lm_f32, H);
-            }
-
-            float sc = unary_row[k] + alpha * mt_dot;
-
-            if (use_hybrid_markov) {
-                if (k + 3 < top_k) {
-                    dspine_sel_prefetch_row(next_base + (size_t) st.sel_cands_buf[k + 3] * next_nb1, next_nb1);
-                }
-                float mk_dot = 0.0f;
-#if defined(__aarch64__)
-                if (next_fast_q4_0) {
-                    mk_dot = dspine_sel_dot_q4_0_f32(st.sel_cond_buf.data(), next_base + (size_t) tok_id * next_nb1, markov_rank);
-                } else if (next_fast_q8_0) {
-                    mk_dot = dspine_sel_dot_q8_0_f32(st.sel_cond_buf.data(), next_base + (size_t) tok_id * next_nb1, markov_rank);
-                } else {
-                    mk_dot = dspine_sel_dot_f32(st.sel_cond_buf.data(), dspine_dequant_row(next_t, tok_id, st.sel_next_buf), markov_rank);
-                }
-#else
-                mk_dot = dspine_sel_dot_f32(st.sel_cond_buf.data(), dspine_dequant_row(next_t, tok_id, st.sel_next_buf), markov_rank);
-#endif
-                sc += mk_dot;
-            }
-
-            st.sel_scores_buf[k] = sc;
-            if (k > 0) {
-                if (st.sel_scores_buf[k] > st.sel_scores_buf[best_k] ||
-                    (st.sel_scores_buf[k] == st.sel_scores_buf[best_k] && unary_row[k] > unary_row[best_k])) {
-                    best_k = k;
-                }
-            }
+        }
+        if (prof_mt) {
+            st.mt_lm_dot_us += (ggml_time_us() - t_dot0) - slot_fallback_get_us;
         }
 
         pred_tok = st.sel_cands_buf[best_k];
@@ -1643,6 +2044,7 @@ void ensure_dspine_env_loaded(llama_dspine_step_state & st) {
     st.env_cfg.no_selector_ovr = parse_opt_int("LLAMA_DSPINE_NO_SELECTOR",  0) != 0;
     st.env_cfg.no_minitail_ovr = parse_opt_int("LLAMA_DSPINE_NO_MINITAIL",  0) != 0;
     st.env_cfg.mt_threads_ovr  = parse_opt_int("LLAMA_DSPINE_MT_THREADS",   0);
+    st.env_cfg.mt_lm_cache     = parse_opt_int("LLAMA_DSPINE_MT_LM_CACHE",  1) != 0;
     st.env_cfg.sel_topk_ovr    = parse_opt_int("LLAMA_DSPINE_SEL_TOPK",     0);
     st.env_cfg.qsa_fa_ovr      = parse_opt_int("LLAMA_DSPINE_QSA_FA",      -1);
     st.env_cfg.qsa_bucket      = parse_opt_int("LLAMA_DSPINE_QSA_BUCKET",   1) != 0;
@@ -3896,10 +4298,15 @@ int32_t llama_context::dspine_draft_step(
             if (st.step_calls <= 5 || (st.step_calls % 20) == 0) {
                 const int n_splits = sched ? ggml_backend_sched_get_n_splits(sched.get()) : -1;
                 const ggml_tensor * lm_head_t = (model.output != nullptr) ? model.output : (model_tgt ? model_tgt->output : nullptr);
-                LLAMA_LOG_INFO("%s: [minitail-walk] call=%" PRId64 " t_dft=%.2f ms (avg=%.2f ms) minitail_us=%" PRId64 " (avg=%.3f ms) splits=%d reused=%d/%" PRId64 " qsa_kv=%d/%d (mode=%s, d_mt=%u, top_k=%d, n_walk=%d, w=%s, lm=%s/%s)\n",
+                const int64_t cache_tot = st.mt_lm_cache.hits + st.mt_lm_cache.misses;
+                const double  cache_pct = cache_tot > 0 ? (100.0 * (double) st.mt_lm_cache.hits / (double) cache_tot) : 0.0;
+                LLAMA_LOG_INFO("%s: [minitail-walk] call=%" PRId64 " t_dft=%.2f ms (avg=%.2f ms) minitail_us=%" PRId64 " (avg=%.3f ms, lm_get=%.3f ms, lm_dot=%.3f ms, cache=%.1f%% [%" PRId64 "/%" PRId64 "]) splits=%d reused=%d/%" PRId64 " qsa_kv=%d/%d (mode=%s, d_mt=%u, top_k=%d, n_walk=%d, w=%s, lm=%s/%s)\n",
                         __func__, st.step_calls,
                         (double) step_dt / 1000.0, (double) st.step_us / (1000.0 * (double) st.step_calls),
                         minitail_us, (double) st.mt_walk_us / (1000.0 * (double) st.mt_walk_calls),
+                        (double) st.mt_lm_get_us / (1000.0 * (double) st.mt_walk_calls),
+                        (double) st.mt_lm_dot_us / (1000.0 * (double) st.mt_walk_calls),
+                        cache_pct, st.mt_lm_cache.hits, cache_tot,
                         n_splits, n_reused, st.step_calls, st.qsa_n_kv, st.qsa_n_kv_cap,
                         t_gate != nullptr ? "hybrid" : "pure",
                         model.hparams.dspine_minitail_dim, top_k, n_copy,
