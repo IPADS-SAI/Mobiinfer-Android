@@ -5306,6 +5306,7 @@ llm_graph_params llama_context::graph_params(
         /*.dflash_fused_inject =*/ !reserve && dflash_fused_inject,
         /*.embeddings_layer_inp_skip =*/ !reserve && embeddings_layer_inp_skip,
         /*.dspine_active           =*/ !reserve && dspine_step_state.active,
+        /*.dspine_valid_prev       =*/ dspine_step_state.valid_prev,
         /*.dspine_qsa_n_kv         =*/ dspine_step_state.qsa_n_kv_cap,
         /*.dspine_tail_steps       =*/ dspine_step_state.tail_steps,
         /*.dspine_pass1_topk       =*/ dspine_step_state.pass1_topk,

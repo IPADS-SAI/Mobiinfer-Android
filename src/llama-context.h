@@ -108,6 +108,8 @@ struct llama_dspine_step_state {
     const llama_model *     emb_tgt_model  = nullptr;
 
     std::vector<float> anc_embd_host; // [n_embd] host-dequantized anchor embedding (zero-ION path)
+    std::vector<float> layer_fusion_probs_host; // [6 * n_layer] precomputed softmax(layer_fusion_weights)
+    bool               layer_fusion_probs_loaded = false;
     std::vector<float> h_prev;        // [n_embd]
     std::vector<float> aux_prev;      // [n_embd * 5]
     std::vector<float> gdn_bnd_34;    // [n_embd * 3]

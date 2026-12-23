@@ -2608,7 +2608,7 @@ struct ggml_hexagon_opbatch {
     }
 
     bool try_fuse_l2_gdn() {
-        if (n_ops < 3 || n_tens + 2u > n_tens_max) return false;
+        if (n_ops < 2 || n_tens + 2u > n_tens_max) return false;
         uint32_t flags_buf[16];
         const unsigned int start = n_ops > 16u ? (n_ops - 16u) : 0u;
         const unsigned int count = n_ops - start;
@@ -2815,6 +2815,42 @@ struct ggml_hexagon_opbatch {
         n_ops = start + sub_n;
         sync_op_desc(n_ops - 1);
         HEX_VERBOSE("ggml-hex: %s fused topk-concat %s (N=%zu, #%u)\n",
+                    sess->c_name(), ops[n_ops - 1].name().c_str(), ops[n_ops - 1].fused.size() + 1, n_ops - 1);
+        return true;
+    }
+
+    bool try_fuse_fa_qsa_stats() {
+        if (n_ops < 18u || n_tens + 2u > n_tens_max) return false;
+        uint32_t flags_buf[18];
+        const unsigned int start = n_ops - 18u;
+        for (unsigned int i = 0; i < 18u; ++i) {
+            flags_buf[i] = h_ops[start + i].flags;
+        }
+        unsigned int sub_n = 18u;
+        if (!htp_fusion_try_fuse_fa_qsa_stats(sess, &ops[start], sub_n, flags_buf)) {
+            return false;
+        }
+        n_ops = start + sub_n;
+        sync_op_desc(n_ops - 1);
+        HEX_VERBOSE("ggml-hex: %s fused fa-qsa-stats %s (N=%zu, #%u)\n",
+                    sess->c_name(), ops[n_ops - 1].name().c_str(), ops[n_ops - 1].fused.size() + 1, n_ops - 1);
+        return true;
+    }
+
+    bool try_fuse_clsm_gate() {
+        if (n_ops < 5u || n_tens + 2u > n_tens_max) return false;
+        uint32_t flags_buf[5];
+        const unsigned int start = n_ops - 5u;
+        for (unsigned int i = 0; i < 5u; ++i) {
+            flags_buf[i] = h_ops[start + i].flags;
+        }
+        unsigned int sub_n = 5u;
+        if (!htp_fusion_try_fuse_clsm_gate(sess, &ops[start], sub_n, flags_buf)) {
+            return false;
+        }
+        n_ops = start + sub_n;
+        sync_op_desc(n_ops - 1);
+        HEX_VERBOSE("ggml-hex: %s fused clsm-gate %s (N=%zu, #%u)\n",
                     sess->c_name(), ops[n_ops - 1].name().c_str(), ops[n_ops - 1].fused.size() + 1, n_ops - 1);
         return true;
     }
@@ -3488,7 +3524,8 @@ void ggml_hexagon_session::enqueue_op(const htp_opnode & node) {
     } else if (opt_opfusion && pending->opcode == HTP_OP_CPY && pending->node && pending->node->op == GGML_OP_CPY) {
         op_batch->try_fuse_conv_snap();
     } else if (opt_opfusion && pending->opcode == HTP_OP_ADD) {
-        if (!op_batch->try_fuse_residual_proj() &&
+        if (!op_batch->try_fuse_clsm_gate() &&
+            !op_batch->try_fuse_residual_proj() &&
             !op_batch->try_fuse_top_k_mask() &&
             !op_batch->try_fuse_qsa_expand_add()) {
             op_batch->try_fuse_dflash2_conv();
@@ -3500,7 +3537,9 @@ void ggml_hexagon_session::enqueue_op(const htp_opnode & node) {
     } else if (opt_opfusion && pending->opcode == HTP_OP_DIV) {
         op_batch->try_fuse_moe_router();
     } else if (opt_opfusion && pending->opcode == HTP_OP_CONCAT) {
-        op_batch->try_fuse_topk_concat();
+        if (!op_batch->try_fuse_topk_concat()) {
+            op_batch->try_fuse_fa_qsa_stats();
+        }
     } else if (opt_opfusion && pending->opcode == HTP_OP_GLU_SIGMOID) {
         op_batch->try_fuse_cont_glu_sigmoid();
     }
@@ -5026,7 +5065,8 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
                 } else if (opt_opfusion && node.opcode == HTP_OP_CPY && node.node && node.node->op == GGML_OP_CPY) {
                     sess->op_batch->try_fuse_conv_snap();
                 } else if (opt_opfusion && node.opcode == HTP_OP_ADD) {
-                    if (!sess->op_batch->try_fuse_residual_proj() &&
+                    if (!sess->op_batch->try_fuse_clsm_gate() &&
+                        !sess->op_batch->try_fuse_residual_proj() &&
                         !sess->op_batch->try_fuse_top_k_mask() &&
                         !sess->op_batch->try_fuse_qsa_expand_add()) {
                         sess->op_batch->try_fuse_dflash2_conv();
@@ -5038,7 +5078,9 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
                 } else if (opt_opfusion && node.opcode == HTP_OP_DIV) {
                     sess->op_batch->try_fuse_moe_router();
                 } else if (opt_opfusion && node.opcode == HTP_OP_CONCAT) {
-                    sess->op_batch->try_fuse_topk_concat();
+                    if (!sess->op_batch->try_fuse_topk_concat()) {
+                        sess->op_batch->try_fuse_fa_qsa_stats();
+                    }
                 } else if (opt_opfusion && node.opcode == HTP_OP_GLU_SIGMOID) {
                     sess->op_batch->try_fuse_cont_glu_sigmoid();
                 }

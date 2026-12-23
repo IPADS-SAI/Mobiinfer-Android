@@ -3739,10 +3739,10 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
         adapt_cfg.p_min_base  = this->params.p_min;
 
         io_adapt_cfg = common_speculative_resolve_io_adaptive_config();
-        // CLSM-DFlash draft forward pass reads live target QSA KV + GDN state (~12-15 ms vs ~55-65 ms base),
+        // CLSM-DFlash draft forward pass reads live target QSA KV + GDN state (~7-10 ms vs ~55-65 ms base),
         // and Qwen4 sparse QSA caps attention at <=2048 cells so 4K-10K contexts do not suffer dense O(N)
         // verify compute inflation. Calibrate draft_overhead_frac and zero_bypass_min_n_kv accordingly.
-        io_adapt_cfg.draft_overhead_frac  = 0.25f;
+        io_adapt_cfg.draft_overhead_frac  = 0.16f;
         io_adapt_cfg.zero_bypass_min_n_kv = 16384;
         if (const char * env_io = common_runtime_config::raw_env("LLAMA_DSPINE_IO_ADAPTIVE");
             env_io != nullptr && *env_io != '\0') {
@@ -3995,6 +3995,9 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
                         if (min_n > 0) {
                             for (size_t li = 0; li < n_qsa_layers; ++li) {
                                 st.qsa_sel_slots[li].resize((size_t) min_n);
+                                // Attention over prefix slots [0..min_n-1] is permutation-invariant;
+                                // sorting ascending restores contiguous KV cache runs for 1D DMA coalescing.
+                                std::sort(st.qsa_sel_slots[li].begin(), st.qsa_sel_slots[li].end());
                             }
                             st.qsa_n_kv = min_n;
                         }

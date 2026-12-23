@@ -50,7 +50,7 @@ struct htp_get_rows_kernel_params {
 #define HTP_GET_ROWS_FLAG_HEAD_SPLIT_CONCAT  (1u << 0)
 #define HTP_GET_ROWS_TRANSPOSE_MAX_MTILE     128u
 #define HTP_GET_ROWS_TRANSPOSE_DCHUNK        256u
-#define HTP_GET_ROWS_HEAD_SPLIT_MAX_CHUNK    32u
+#define HTP_GET_ROWS_HEAD_SPLIT_MAX_CHUNK    64u
 #define HTP_GET_ROWS_HEAD_SPLIT_MAX_HEADS    32u
 
 struct htp_get_rows_vtcm_layout {

@@ -4997,17 +4997,127 @@ static void transfer_activation_swiglu_worker_fn(const htp_thread_t * th, unsign
     }
 }
 
+typedef struct {
+    __fp16 *   dst;
+    dma_addr_t gate_addr;
+    dma_addr_t up_addr;
+    uint8_t *  vtcm_scratch;
+    size_t     th_scratch_bytes;
+    uint32_t   n_rows;
+    uint32_t   n_k_tiles;
+    uint32_t   k_tiles_per_hvx;
+    uint32_t   gate_stride_bytes;
+    uint32_t   up_stride_bytes;
+} activation_swiglu_kchunk_dma_state_t;
+
+static void transfer_activation_swiglu_kchunk_dma_worker_fn(const htp_thread_t * th, unsigned int n, unsigned int i, void * data) {
+    (void) n;
+    const activation_swiglu_kchunk_dma_state_t * st = (const activation_swiglu_kchunk_dma_state_t *) data;
+    const uint32_t kt0 = i * st->k_tiles_per_hvx;
+    const uint32_t kt1 = MIN(kt0 + st->k_tiles_per_hvx, st->n_k_tiles);
+    if (kt0 >= kt1) {
+        return;
+    }
+    const uint32_t n_kt       = kt1 - kt0;
+    const uint32_t n_rows     = st->n_rows;
+    const size_t   slice_b    = (size_t) n_kt * 32u * sizeof(float); // 128B aligned
+    const size_t   tensor_b   = (size_t) n_rows * slice_b;
+    uint8_t *      vtcm_g     = st->vtcm_scratch + (size_t) i * st->th_scratch_bytes;
+    uint8_t *      vtcm_u     = vtcm_g + tensor_b;
+    const size_t   k_byte_off = (size_t) kt0 * 32u * sizeof(float);
+
+    dma_queue * dma_q = th->dma_q;
+    dma_queue_push(dma_q, dma_make_data(vtcm_g, st->gate_addr + k_byte_off),
+                   slice_b, st->gate_stride_bytes, slice_b, n_rows);
+    dma_queue_push(dma_q, dma_make_data(vtcm_u, st->up_addr + k_byte_off),
+                   slice_b, st->up_stride_bytes, slice_b, n_rows);
+    dma_queue_pop(dma_q);
+    dma_queue_pop(dma_q);
+
+    const uint32_t n_k_tiles    = st->n_k_tiles;
+    const uint32_t tile_vstride = HTP_MM_HMX_TILE_N_ELMS / 64u;
+    const uint32_t n_pairs      = HTP_MM_HMX_TILE_N_ROWS / 2u;
+    const uint32_t total_pairs  = hmx_ceil_div((int) n_rows, HTP_MM_HMX_TILE_N_ROWS) * n_pairs;
+    const uint32_t slice_floats = n_kt * 32u;
+    const float *  g_base       = (const float *) vtcm_g;
+    const float *  u_base       = (const float *) vtcm_u;
+
+    for (uint32_t p = 0u; p < total_pairs; ++p) {
+        const uint32_t r     = p * 2u;
+        const uint32_t r0    = r / HTP_MM_HMX_TILE_N_ROWS;
+        const uint32_t r1    = r % HTP_MM_HMX_TILE_N_ROWS;
+        const bool     r0_ok = (r < n_rows);
+        const bool     r1_ok = (r + 1u < n_rows);
+        HVX_Vector * restrict tile_ptr =
+            (HVX_Vector *) (st->dst + (size_t) r0 * n_k_tiles * HTP_MM_HMX_TILE_N_ELMS) +
+            (r1 / 2u) + (size_t) kt0 * tile_vstride;
+
+        if (r0_ok && r1_ok) {
+            transfer_activation_row_pair_fp32_swiglu_main(
+                tile_ptr, tile_vstride,
+                g_base + (size_t) r * slice_floats,
+                u_base + (size_t) r * slice_floats,
+                g_base + (size_t) (r + 1u) * slice_floats,
+                u_base + (size_t) (r + 1u) * slice_floats,
+                n_kt);
+        } else if (r0_ok) {
+            transfer_activation_row_pair_fp32_swiglu_single(
+                tile_ptr, tile_vstride,
+                g_base + (size_t) r * slice_floats,
+                u_base + (size_t) r * slice_floats,
+                n_kt, true);
+        } else {
+            const HVX_Vector v_zero = Q6_V_vzero();
+            for (uint32_t c0 = 0u; c0 < n_kt; ++c0) {
+                *tile_ptr = v_zero;
+                tile_ptr += tile_vstride;
+            }
+        }
+    }
+}
+
 static void transfer_activation_chunk_swiglu_threaded(
         struct htp_context * ctx,
         __fp16 * dst,
-        const float * gate_ptr,
-        const float * up_ptr,
+        dma_addr_t gate_addr,
+        dma_addr_t up_addr,
+        void * vtcm_scratch,
+        size_t vtcm_scratch_bytes,
         uint32_t n_rows,
         uint32_t k_block,
         uint32_t gate_stride,
         uint32_t up_stride,
         uint32_t k_valid,
         uint32_t n_hvx) {
+    // Fast K-chunked VTCM-DMA path: splits k_tiles across all n_hvx threads (full 8-thread
+    // utilization even for small M like M=1..7) and pulls gate/up via 2D DMA into vtcm_scratch
+    // instead of unbuffered HVX L2 loads.
+    if (vtcm_scratch != NULL && n_hvx > 1u && n_rows > 0u && n_rows <= 32u &&
+        k_valid == k_block && (k_block & 31u) == 0u) {
+        const uint32_t n_k_tiles       = k_block / 32u;
+        const uint32_t n_tasks         = MIN(n_hvx, n_k_tiles);
+        const uint32_t k_tiles_per_hvx = (n_k_tiles + n_tasks - 1u) / n_tasks;
+        const size_t   th_bytes        = hex_align_up(2u * (size_t) n_rows * (size_t) k_tiles_per_hvx * 32u * sizeof(float), 128);
+        if ((size_t) n_tasks * th_bytes <= vtcm_scratch_bytes) {
+            activation_swiglu_kchunk_dma_state_t dst_st = {
+                .dst               = dst,
+                .gate_addr         = gate_addr,
+                .up_addr           = up_addr,
+                .vtcm_scratch      = (uint8_t *) vtcm_scratch,
+                .th_scratch_bytes  = th_bytes,
+                .n_rows            = n_rows,
+                .n_k_tiles         = n_k_tiles,
+                .k_tiles_per_hvx   = k_tiles_per_hvx,
+                .gate_stride_bytes = gate_stride * (uint32_t) sizeof(float),
+                .up_stride_bytes   = up_stride * (uint32_t) sizeof(float),
+            };
+            work_queue_run(ctx->hvx_queue, transfer_activation_swiglu_kchunk_dma_worker_fn, &dst_st, n_tasks);
+            return;
+        }
+    }
+
+    const float * gate_ptr = (const float *) (uintptr_t) gate_addr;
+    const float * up_ptr   = (const float *) (uintptr_t) up_addr;
     const uint32_t total_pairs = hmx_ceil_div((int) n_rows, HTP_MM_HMX_TILE_N_ROWS) * (HTP_MM_HMX_TILE_N_ROWS / 2u);
     const uint32_t n_tasks = MIN(n_hvx, total_pairs);
     activation_swiglu_transfer_state_t st = {
@@ -5028,13 +5138,13 @@ static void transfer_activation_chunk_swiglu_threaded(
     }
 }
 
-// Stage-2 >=10 MiB VTCM (v85) bootstrap prologue: cap the first column chunk (nc0) on
+// Stage-2 >=8 MiB VTCM (v81/v85) bootstrap prologue: cap the first column chunk (nc0) on
 // large-K narrow-M pipelined HMX matmuls so A0 finishes DMA during activation prep and
 // wakes HMX early (and splits 1-chunk serial ops into 2 overlapped chunks), while keeping
-// all steady-state chunks at full n_chunk. Strictly no-op on <=8 MiB VTCM (v73..v81).
+// all steady-state chunks at full n_chunk. Strictly no-op on <8 MiB VTCM (v73..v79).
 static inline size_t hmx_choose_nc0_cols(size_t n, size_t n_chunk_cols, int m, int k, size_t vtcm_budget) {
     const size_t full0 = hex_smin(n, n_chunk_cols);
-    if (vtcm_budget < 10u * 1024u * 1024u || m > 32 || k < 2048 || n_chunk_cols < 512u || n < 512u) {
+    if (vtcm_budget < 8u * 1024u * 1024u || m > 32 || k < 2048 || n_chunk_cols < 512u || n < 512u) {
         return full0;
     }
     if (n <= n_chunk_cols) {
@@ -5161,7 +5271,7 @@ static int hmx_mm_2d_f32_ex(struct htp_context *ctx,
         return 0;
     }
 
-    const int overlap_min_k = (vtcm_budget >= 10u * 1024u * 1024u) ? 2048 : 8192;
+    const int overlap_min_k = (vtcm_budget >= 8u * 1024u * 1024u) ? 2048 : 8192;
 
     if (pipeline) {
         // --- Asynchronous Pipelined Loop ---
@@ -5182,8 +5292,12 @@ static int hmx_mm_2d_f32_ex(struct htp_context *ctx,
 
         const size_t min_act_f32_bytes = hex_align_up((size_t) act_hvx * HTP_MM_DMA_ACT_MULTIPLIER * (size_t) k * sizeof(float), 128);
         const size_t scratch_act_bytes = L.scratch_bytes[0] + L.scratch_bytes[1];
-        // Overlap A0 via hmx_queue when K >= 8192 (<=8 MiB VTCM) or K >= 2048 (>=10 MiB VTCM).
-        const bool   overlap_act_weight = (ctx->hmx_queue != NULL) && (n > 0) && (k >= overlap_min_k) && (scratch_act_bytes >= min_act_f32_bytes);
+        // Overlap A0 via hmx_queue when K >= 2048 (>=8 MiB VTCM) or K >= 8192 (<8 MiB VTCM).
+        // SwiGLU activation transfer (act_up_dma_addr != 0) stages gate/up in vtcm_scratch0
+        // (disjoint from vtcm_weight_raw[0] fetched by a0_fetch_job) when it fits, or reads directly,
+        // so it overlaps A0 DMA unconditionally without requiring scratch_act_bytes >= min_act_f32_bytes.
+        const bool   overlap_act_weight = (ctx->hmx_queue != NULL) && (n > 0) && (k >= overlap_min_k) &&
+                                          ((act_up_dma_addr != 0) || (scratch_act_bytes >= min_act_f32_bytes));
 
         for (size_t mr = 0; mr < m; mr += m_chunk_n_rows) {
             const size_t n_rows = hex_smin(m - mr, m_chunk_n_rows);
@@ -5204,10 +5318,12 @@ static int hmx_mm_2d_f32_ex(struct htp_context *ctx,
             }
 
             if (act_up_dma_addr != 0) {
+                // vtcm_scratch0 is disjoint from vtcm_weight_raw[0] (used by a0_fetch_job) and vtcm_f16_act.
                 transfer_activation_chunk_swiglu_threaded(
                     ctx, vtcm_f16_act,
-                    (const float *) (uintptr_t) (act_dma_addr    + (size_t) mr * act_stride    * sizeof(float)),
-                    (const float *) (uintptr_t) (act_up_dma_addr + (size_t) mr * act_up_stride * sizeof(float)),
+                    act_dma_addr    + (size_t) mr * act_stride    * sizeof(float),
+                    act_up_dma_addr + (size_t) mr * act_up_stride * sizeof(float),
+                    vtcm_scratch0, L.scratch_bytes[0],
                     (uint32_t) n_rows, (uint32_t) k, (uint32_t) act_stride, (uint32_t) act_up_stride,
                     (uint32_t) k_valid, (uint32_t) n_hvx);
             } else {
@@ -5333,10 +5449,12 @@ static int hmx_mm_2d_f32_ex(struct htp_context *ctx,
             }
 
             if (act_up_dma_addr != 0) {
+                // vtcm_scratch0 is disjoint from vtcm_weight_raw[0] (used by a0_fetch_job) and vtcm_f16_act.
                 transfer_activation_chunk_swiglu_threaded(
                     ctx, vtcm_f16_act,
-                    (const float *) (uintptr_t) (act_dma_addr    + (size_t) mr * act_stride    * sizeof(float)),
-                    (const float *) (uintptr_t) (act_up_dma_addr + (size_t) mr * act_up_stride * sizeof(float)),
+                    act_dma_addr    + (size_t) mr * act_stride    * sizeof(float),
+                    act_up_dma_addr + (size_t) mr * act_up_stride * sizeof(float),
+                    vtcm_scratch0, L.scratch_bytes[0],
                     (uint32_t) n_rows, (uint32_t) k, (uint32_t) act_stride, (uint32_t) act_up_stride,
                     (uint32_t) k_valid, (uint32_t) n_hvx);
             } else {
@@ -6539,7 +6657,7 @@ static int hmx_mm_nx_2d_f32(struct htp_ops_context * octx, const struct htp_mm_k
         dma_queue * weight_dma = octx->ctx->dma[0];
         const size_t min_act_f32_bytes = hex_align_up((size_t) act_hvx * HTP_MM_DMA_ACT_MULTIPLIER * (size_t) k * sizeof(float), 128);
         const size_t scratch_act_bytes = L.scratch_bytes[0] + L.scratch_bytes[1];
-        const int    overlap_min_k     = (vtcm_budget >= 10u * 1024u * 1024u) ? 2048 : 8192;
+        const int    overlap_min_k     = (vtcm_budget >= 8u * 1024u * 1024u) ? 2048 : 8192;
         const bool   overlap_act_weight = (ctx->hmx_queue != NULL) && (k >= overlap_min_k) && (scratch_act_bytes >= min_act_f32_bytes);
 
         for (size_t mr = (size_t) m_start; mr < mr_end; mr += m_chunk_n_rows) {
