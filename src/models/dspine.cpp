@@ -456,16 +456,18 @@ bool dspine_run_selector_walk(
         const llama_model       & model,
         llama_dspine_step_state & st,
         int32_t                   n_prop,
+        int32_t                   n_walk,
         int32_t                   top_k,
         int32_t                   rank,
         const int32_t           * shortlist,
         int64_t                   n_shortlist,
         int32_t                   anc_tok,
-        int32_t                 * out_tokens) {
+        int32_t                 * out_tokens,
+        float                   * out_probs) {
     const ggml_tensor * prev_t  = model.dflash_selector_prev;
     const ggml_tensor * next_t  = model.dflash_selector_next;
     const ggml_tensor * decay_t = model.dflash_selector_decay;
-    if (n_prop <= 0 || top_k <= 0 || rank <= 0) {
+    if (n_prop <= 0 || n_walk <= 0 || n_walk > n_prop || top_k <= 0 || rank <= 0) {
         return false;
     }
     if (st.sel_cand.size() < (size_t) n_prop * (size_t) top_k ||
@@ -520,7 +522,7 @@ bool dspine_run_selector_walk(
 #endif
 
     int32_t pred_tok = anc_tok;
-    for (int32_t pos = 0; pos < n_prop; ++pos) {
+    for (int32_t pos = 0; pos < n_walk; ++pos) {
         if (pred_tok < 0 || pred_tok >= prev_t->ne[1]) {
             return false;
         }
@@ -657,6 +659,19 @@ bool dspine_run_selector_walk(
 
         pred_tok = st.sel_cands_buf[best_k];
         out_tokens[pos] = pred_tok;
+
+        if (out_probs != nullptr) {
+            const float max_sc = st.sel_scores_buf[best_k];
+            float sum_exp = 0.0f;
+            for (int32_t k = 0; k < top_k; ++k) {
+                const float diff = st.sel_scores_buf[k] - max_sc;
+                if (diff > -80.0f) {
+                    sum_exp += std::exp(diff);
+                }
+            }
+            const float p_pos = (sum_exp > 0.0f && std::isfinite(sum_exp)) ? (1.0f / sum_exp) : 1.0f;
+            out_probs[pos] = std::min(1.0f, std::max(0.0f, p_pos));
+        }
     }
     return true;
 }
@@ -2577,7 +2592,9 @@ int32_t llama_context::dspine_draft_step(
 
     synchronize();
 
+    const int32_t n_copy = std::min<int32_t>(n_prop, max_out);
     st.out_tokens.resize(n_prop);
+    st.out_probs.assign((size_t) n_copy, 1.0f);
 
     // Resolve host shortlist pointer once (zero-copy when already host-resident, one-time copy if device-resident)
     const int32_t * sl_ptr = nullptr;
@@ -2611,7 +2628,7 @@ int32_t llama_context::dspine_draft_step(
         ggml_backend_tensor_get(t_gate,  st.sel_gate .data(), 0, st.sel_gate .size() * sizeof(float));
 
         const int64_t t_sel0 = ggml_time_us();
-        if (!dspine_run_selector_walk(model, st, n_prop, top_k, rank, sl_ptr, n_sl, (int32_t) inp->anc_tok, st.out_tokens.data())) {
+        if (!dspine_run_selector_walk(model, st, n_prop, n_copy, top_k, rank, sl_ptr, n_sl, (int32_t) inp->anc_tok, st.out_tokens.data(), st.out_probs.data())) {
             LLAMA_LOG_ERROR("%s: CLSM-DFlash host Markov selector walk failed\n", __func__);
             return -1;
         }
@@ -2674,7 +2691,6 @@ int32_t llama_context::dspine_draft_step(
         }
     }
 
-    const int32_t n_copy = std::min<int32_t>(n_prop, max_out);
     for (int32_t i = 0; i < n_copy; ++i) {
         out_tokens[i] = st.out_tokens[i];
     }
@@ -2743,6 +2759,16 @@ const float * llama_dspine_get_debug_p1_logits(const struct llama_context * ctx_
         return nullptr;
     }
     const auto & v = ctx_dft->dspine_step().debug_p1_logits;
+    if (out_n) *out_n = v.size();
+    return v.empty() ? nullptr : v.data();
+}
+
+const float * llama_dspine_get_last_probs(const struct llama_context * ctx_dft, size_t * out_n) {
+    if (ctx_dft == nullptr) {
+        if (out_n) *out_n = 0;
+        return nullptr;
+    }
+    const auto & v = ctx_dft->dspine_step().out_probs;
     if (out_n) *out_n = v.size();
     return v.empty() ? nullptr : v.data();
 }

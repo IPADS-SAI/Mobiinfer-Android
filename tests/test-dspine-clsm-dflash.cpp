@@ -22,6 +22,7 @@
 #include "../src/llama-context.h"
 #include "../src/llama-ext.h"
 #include "../src/llama-model.h"
+#include "speculative-adaptive.h"
 
 #include <algorithm>
 #include <cmath>
@@ -317,7 +318,8 @@ static std::vector<llama_token> reference_selector_walk(
         int32_t top_k,
         int32_t rank,
         llama_token anc_tok,
-        const std::vector<float> * decay_logits = nullptr) {
+        const std::vector<float> * decay_logits = nullptr,
+        std::vector<float> * out_probs = nullptr) {
     auto deq_row = [&](const ggml_tensor * t, int32_t row) {
         std::vector<float> out((size_t) t->ne[0]);
         const uint8_t * raw = (const uint8_t *) t->data + (size_t) row * t->nb[1];
@@ -340,6 +342,9 @@ static std::vector<llama_token> reference_selector_walk(
 
     std::vector<float> prefix_state(rank, 0.0f);
     std::vector<llama_token> preds(B, -1);
+    if (out_probs != nullptr) {
+        out_probs->assign(B, 1.0f);
+    }
     llama_token prev = anc_tok;
     for (int32_t pos = 0; pos < B; ++pos) {
         // top-k local indices
@@ -373,16 +378,28 @@ static std::vector<llama_token> reference_selector_walk(
         }
         int32_t best_k = 0;
         float best_sc = -1e30f;
+        std::vector<float> sc_vec(top_k, 0.0f);
         for (int32_t k = 0; k < top_k; ++k) {
             const int32_t gid = sl_ids[idx[k]];
             auto s_emb = deq_row(model->dflash_selector_next, gid);
             float dot = 0.0f;
             for (int32_t r = 0; r < rank; ++r) dot += s_emb[r] * (state_vec[r] * gate[r]);
             const float sc = lrow[idx[k]] + dot;
+            sc_vec[k] = sc;
             if (k == 0 || sc > best_sc) {
                 best_sc = sc;
                 best_k = k;
             }
+        }
+        if (out_probs != nullptr) {
+            float sum_exp = 0.0f;
+            for (int32_t k = 0; k < top_k; ++k) {
+                const float diff = sc_vec[k] - best_sc;
+                if (diff > -80.0f) {
+                    sum_exp += std::exp(diff);
+                }
+            }
+            (*out_probs)[pos] = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 1.0f;
         }
         prev = sl_ids[idx[best_k]];
         preds[pos] = prev;
@@ -536,11 +553,31 @@ static void run_case(
     const int32_t eff_topk = env_sel_topk_ovr > 0 ? env_sel_topk_ovr : expected_meta_topk;
     CHECK((int32_t) ctx_dft->dspine_step().sel_cand.size() == eff_topk * 7);
 
+    std::vector<float> ref_probs;
     auto ref_s = reference_selector_walk(model_dft, h_raw, p1_l, 7, H, n_sl, sl_ids,
             eff_topk, sel_rank, inp.anc_tok,
-            use_prefix_recurrent ? &decay_logits : nullptr);
+            use_prefix_recurrent ? &decay_logits : nullptr,
+            &ref_probs);
+    size_t n_probs = 0;
+    const float * got_probs = llama_dspine_get_last_probs(ctx_dft, &n_probs);
+    CHECK(got_probs != nullptr && n_probs == 7);
     for (int pos = 0; pos < 7; ++pos) {
         CHECK(s_toks[pos] == ref_s[pos]);
+        CHECK(std::isfinite(got_probs[pos]) && got_probs[pos] > 0.0f && got_probs[pos] <= 1.0f);
+        CHECK(std::fabs(got_probs[pos] - ref_probs[pos]) < 1e-4f);
+    }
+
+    // Verify early selector walk truncation (max_out = 4) matches prefix of full 7-slot walk
+    if (n_layer <= 3) {
+        std::vector<llama_token> s_toks4(4, -1);
+        CHECK(llama_dspine_draft_step(ctx_dft, &inp, s_toks4.data(), 4) == 4);
+        size_t n_probs4 = 0;
+        const float * got_probs4 = llama_dspine_get_last_probs(ctx_dft, &n_probs4);
+        CHECK(got_probs4 != nullptr && n_probs4 == 4);
+        for (int pos = 0; pos < 4; ++pos) {
+            CHECK(s_toks4[pos] == ref_s[pos]);
+            CHECK(std::fabs(got_probs4[pos] - ref_probs[pos]) < 1e-4f);
+        }
     }
     if (use_prefix_recurrent) {
         // Verify recurrence genuinely changes predictions relative to pure Markov (decay = 0)
@@ -555,8 +592,9 @@ static void run_case(
         CHECK(any_diff);
     }
 
-    std::printf("[PASS] %s (n_layer=%d, sel=%s, rank=%d, top_k=%d, rec=%d): unary=7/7 exact, selector=7/7 exact\n",
+    std::printf("[PASS] %s (n_layer=%d, sel=%s, rank=%d, top_k=%d, rec=%d): unary=7/7 exact, selector=7/7 exact, probs=7/7 exact\n",
             label, n_layer, ggml_type_name(sel_qtype), sel_rank, eff_topk, use_prefix_recurrent ? 1 : 0);
+    std::fflush(stdout);
 
     unsetenv("LLAMA_DSPINE_SEL_TOPK");
     llama_free(ctx_dft);
@@ -567,10 +605,74 @@ static void run_case(
     std::remove(dft_path.c_str());
 }
 
+static void test_conf_adaptive_truncation() {
+    common_speculative_dspine_conf_config cfg{};
+    cfg.p_min_tok = 0.30f;
+    cfg.p_min_cum = 0.15f;
+    cfg.min_keep  = 2;
+
+    // 1. High-confidence chain (e.g., HumanEval): keeps all 7 tokens
+    const float hi_probs[7] = { 0.99f, 0.98f, 0.97f, 0.96f, 0.95f, 0.94f, 0.93f };
+    CHECK(common_speculative_dspine_conf_truncate(cfg, hi_probs, 7, 7) == 7);
+    // Respects IO-adaptive n_cap ceiling
+    CHECK(common_speculative_dspine_conf_truncate(cfg, hi_probs, 7, 5) == 5);
+
+    // 2. Low-confidence chain (e.g., uncertain MT-Bench prose): truncates cleanly to min_keep=2
+    const float lo_probs[7] = { 0.20f, 0.25f, 0.18f, 0.15f, 0.10f, 0.08f, 0.05f };
+    CHECK(common_speculative_dspine_conf_truncate(cfg, lo_probs, 7, 7) == 2);
+    // When n_cap < min_keep (e.g. IO-adaptive shrank cap to 1), keeps n_cap=1 without clamping UB
+    CHECK(common_speculative_dspine_conf_truncate(cfg, lo_probs, 7, 1) == 1);
+
+    // 3. Mid-confidence chain: truncates at first slot where cum_p < p_min_cum (0.15)
+    // cum: 0.70, 0.49, 0.294, 0.147 (< 0.15 at slot 3 -> returns 3)
+    const float mid_probs[7] = { 0.70f, 0.70f, 0.60f, 0.50f, 0.50f, 0.50f, 0.50f };
+    CHECK(common_speculative_dspine_conf_truncate(cfg, mid_probs, 7, 7) == 3);
+
+    // 4. Token-level dip below p_min_tok (0.30) while cum_p is still >= 0.15
+    // cum: 0.95, 0.9025, 0.857, 0.240 -> slot 3 has p=0.28 < 0.30 -> returns 3
+    const float dip_probs[7] = { 0.95f, 0.95f, 0.95f, 0.28f, 0.90f, 0.90f, 0.90f };
+    CHECK(common_speculative_dspine_conf_truncate(cfg, dip_probs, 7, 7) == 3);
+
+    // 5. Disabled thresholds (both 0) keep full lim
+    common_speculative_dspine_conf_config off_cfg{};
+    off_cfg.p_min_tok = 0.0f;
+    off_cfg.p_min_cum = 0.0f;
+    off_cfg.min_keep  = 2;
+    CHECK(common_speculative_dspine_conf_truncate(off_cfg, lo_probs, 7, 7) == 7);
+
+    // 6. Non-finite / NaN probability safely falls back to full lim
+    const float nan_probs[7] = { 0.9f, 0.9f, std::numeric_limits<float>::quiet_NaN(), 0.1f, 0.1f, 0.1f, 0.1f };
+    CHECK(common_speculative_dspine_conf_truncate(cfg, nan_probs, 7, 7) == 7);
+
+    // 7. High-acceptance streak bypass (p_geo >= bypass_p_geo keeps full n_cap)
+    cfg.bypass_p_geo = 0.80f;
+    CHECK(common_speculative_dspine_conf_truncate(cfg, mid_probs, 7, 7, /*obs_p_geo=*/ 0.85f) == 7);
+    CHECK(common_speculative_dspine_conf_truncate(cfg, mid_probs, 7, 7, /*obs_p_geo=*/ 0.72f) == 3);
+
+    // 8. Env parsing helper
+    auto fake_lookup = [](const char * k) -> const char * {
+        if (std::strcmp(k, "LLAMA_DSPINE_CONF_MIN_P") == 0)        return "0.35";
+        if (std::strcmp(k, "LLAMA_DSPINE_CONF_MIN_CUM") == 0)      return "0.20";
+        if (std::strcmp(k, "LLAMA_DSPINE_CONF_MIN_KEEP") == 0)     return "3";
+        if (std::strcmp(k, "LLAMA_DSPINE_CONF_BYPASS_P_GEO") == 0) return "0.82";
+        return nullptr;
+    };
+    const auto parsed = common_speculative_dspine_conf_apply_lookup(cfg, fake_lookup);
+    CHECK(std::fabs(parsed.p_min_tok - 0.35f) < 1e-6f);
+    CHECK(std::fabs(parsed.p_min_cum - 0.20f) < 1e-6f);
+    CHECK(parsed.min_keep == 3);
+    CHECK(std::fabs(parsed.bypass_p_geo - 0.82f) < 1e-6f);
+
+    std::printf("[PASS] conf_adaptive_truncation: high=7/7, cap=5/7, low=2/7, cum=3/7, tok=3/7, nan_fallback=7/7, bypass=ok, env=ok\n");
+    std::fflush(stdout);
+}
+
 } // namespace
 
 int main() {
     llama_backend_init();
+
+    test_conf_adaptive_truncation();
 
     run_case("5L_F32_sel",  5, { 23, 27, 31, 35, 39 }, { -1, -1, 34, 34, 38 }, { 0, 0, 1, 2, 2 }, GGML_TYPE_F32,  101);
     run_case("4L_Q8_0_sel", 4, { 23, 31, 35, 39 },     { -1, 34, 34, 38 },     { 0, 1, 2, 2 },    GGML_TYPE_Q8_0, 202);
