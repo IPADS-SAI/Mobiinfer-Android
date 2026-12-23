@@ -320,9 +320,13 @@ server_task_result_ptr server_response::recv(const std::unordered_set<int> & id_
     // should never reach here
 }
 
-server_task_result_ptr server_response::recv_with_timeout(const std::unordered_set<int> & id_tasks, int timeout) {
+server_task_result_ptr server_response::recv_with_timeout(
+        const std::unordered_set<int> & id_tasks,
+        int timeout,
+        const uint64_t * expected_wakeup_gen) {
     while (true) {
         std::unique_lock<std::mutex> lock(mutex_results);
+        const uint64_t gen_before = expected_wakeup_gen ? *expected_wakeup_gen : wakeup_gen;
 
         for (int i = 0; i < (int) queue_results.size(); i++) {
             if (id_tasks.find(queue_results[i]->id) != id_tasks.end()) {
@@ -332,12 +336,16 @@ server_task_result_ptr server_response::recv_with_timeout(const std::unordered_s
             }
         }
 
+        if (wakeup_gen != gen_before) {
+            return nullptr;
+        }
+
         std::cv_status cr_res = condition_results.wait_for(lock, std::chrono::seconds(timeout));
         if (!running) {
             RES_DBG("%s : queue result stop\n", __func__);
             std::terminate(); // we cannot return here since the caller is HTTP code
         }
-        if (cr_res == std::cv_status::timeout) {
+        if (cr_res == std::cv_status::timeout || wakeup_gen != gen_before) {
             return nullptr;
         }
     }
@@ -363,6 +371,17 @@ void server_response::send(server_task_result_ptr && result) {
             return;
         }
     }
+}
+
+uint64_t server_response::get_wakeup_gen() {
+    std::unique_lock<std::mutex> lock(mutex_results);
+    return wakeup_gen;
+}
+
+void server_response::wakeup() {
+    std::unique_lock<std::mutex> lock(mutex_results);
+    ++wakeup_gen;
+    condition_results.notify_all();
 }
 
 void server_response::terminate() {
@@ -411,10 +430,14 @@ bool server_response_reader::has_next() const {
 // note: if one error is received, it will stop further processing and return error result
 server_task_result_ptr server_response_reader::next(const std::function<bool()> & should_stop) {
     while (true) {
-        server_task_result_ptr result = queue_results.recv_with_timeout(id_tasks, polling_interval_seconds);
+        const uint64_t gen = queue_results.get_wakeup_gen();
+        if (should_stop && should_stop()) {
+            return nullptr;
+        }
+        server_task_result_ptr result = queue_results.recv_with_timeout(id_tasks, polling_interval_seconds, &gen);
         if (result == nullptr) {
-            // timeout, check stop condition
-            if (should_stop()) {
+            // timeout or explicit wakeup, check stop condition
+            if (should_stop && should_stop()) {
                 const int64_t time_elapsed_ms = ggml_time_ms() - time_start_ms;
                 if (time_elapsed_ms > 30000) {
                     SRV_WRN("%s", "request cancelled after 30s, potentially a client-side timeout; please check your client's code\n");

@@ -361,6 +361,43 @@ struct MoeRuntime::Impl {
         return worker_failed.load(std::memory_order_acquire);
     }
 
+    // Stops the active HTTP server socket without letting blocked client I/O
+    // or server_response_reader polling stall llamaDispatcher across rebind or
+    // unload. Caller must hold api_mutex.
+    void stop_api_http_locked(bool reset_routes) {
+        if (api_http) {
+            const int active_ext = api_active_external_requests.load(std::memory_order_acquire);
+            const int active_app = api_active_app_requests.load(std::memory_order_acquire);
+            if (active_ext > 0 || active_app > 0) {
+                LOGi("MoE runtime: cancelling in-flight HTTP streams before %s (external=%d, app=%d)",
+                     reset_routes ? "stop" : "rebind", active_ext, active_app);
+            }
+            // Mark is_stopping=true, close the listening socket, and shut down
+            // active client sockets so blocked TCP reads/writes unblock immediately.
+            api_http->stop();
+            // Wake every server_response_reader::next() waiter immediately so
+            // active /v1/chat/completions handlers observe should_stop()==true,
+            // exit without waiting for HTTP_POLLING_SECONDS, and cancel their
+            // in-flight server tasks via ~server_response_reader().
+            if (server) {
+                server->wakeup_responses();
+                server->wakeup();
+            }
+            if (api_http->thread.joinable()) {
+                api_http->thread.join();
+            }
+            api_http.reset();
+        }
+        api_port.store(0, std::memory_order_release);
+        api_bind_host.clear();
+        api_key_active.clear();
+        if (reset_routes) {
+            api_routes.reset();
+            api_routes_owner = nullptr;
+            api_model_id.clear();
+        }
+    }
+
     void check_worker() {
         std::lock_guard<std::mutex> lock(failure_mutex);
         if (!worker_failure.empty()) throw std::runtime_error(worker_failure);
@@ -2945,12 +2982,9 @@ int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const st
         }
         // Zero-reload listener swap: stop ONLY the HTTP server socket while
         // keeping impl->server, MoE weights, KV cache, and api_routes intact.
-        impl->api_http->stop();
-        if (impl->api_http->thread.joinable()) impl->api_http->thread.join();
-        impl->api_http.reset();
-        impl->api_port.store(0, std::memory_order_release);
-        impl->api_bind_host.clear();
-        impl->api_key_active.clear();
+        // In-flight HTTP streams are cancelled and active sockets shut down
+        // before joining so llamaDispatcher never stalls on long timeouts.
+        impl->stop_api_http_locked(/*reset_routes=*/false);
     }
 
     const bool loopback_only = (bind_host == kLocalApiLoopbackHost);
@@ -3389,25 +3423,12 @@ void MoeRuntime::stopLocalApi() {
     std::lock_guard<std::mutex> lock(impl->api_mutex);
     impl->api_telemetry.mark_stopped();
     if (!impl->api_http) {
-        impl->api_routes.reset();
-        impl->api_routes_owner = nullptr;
-        impl->api_port.store(0, std::memory_order_release);
-        impl->api_bind_host.clear();
-        impl->api_key_active.clear();
-        impl->api_model_id.clear();
+        impl->stop_api_http_locked(/*reset_routes=*/true);
         return;
     }
     LOGi("MoE runtime: stopping local OpenAI API on %s:%d",
          impl->api_bind_host.c_str(), impl->api_http->port);
-    impl->api_http->stop();
-    if (impl->api_http->thread.joinable()) impl->api_http->thread.join();
-    impl->api_http.reset();
-    impl->api_routes.reset();
-    impl->api_routes_owner = nullptr;
-    impl->api_bind_host.clear();
-    impl->api_key_active.clear();
-    impl->api_model_id.clear();
-    impl->api_port.store(0, std::memory_order_release);
+    impl->stop_api_http_locked(/*reset_routes=*/true);
 }
 
 void MoeRuntime::setThinking(bool enabled) {

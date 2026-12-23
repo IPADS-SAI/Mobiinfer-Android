@@ -845,6 +845,18 @@ if (UNIX AND LLAMA_BUILD_SERVER AND LLAMA_BUILD_TOOLS AND (NOT WIN32 OR NOT BUIL
     llama_test(test-server-e2e-smoke)
     set_tests_properties(test-server-e2e-smoke PROPERTIES TIMEOUT 30)
 
+    add_executable(test-server-http-stop
+        test-server-http-stop.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server/server-http.cpp)
+    target_compile_features(test-server-http-stop PRIVATE cxx_std_17)
+    target_compile_definitions(test-server-http-stop PRIVATE LLAMA_HTTP_NO_UI)
+    target_include_directories(test-server-http-stop PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server
+        ${CMAKE_CURRENT_SOURCE_DIR}/../vendor)
+    target_link_libraries(test-server-http-stop PRIVATE server-context llama llama-common cpp-httplib Threads::Threads)
+    llama_test(test-server-http-stop)
+    set_tests_properties(test-server-http-stop PROPERTIES TIMEOUT 30)
+
     add_executable(test-server-deferred-mmproj
         test-server-deferred-mmproj.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server/server-http.cpp)

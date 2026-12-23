@@ -125,6 +125,9 @@ struct server_context {
     // wake an idle worker loop iteration so update_slots() runs on the owner thread
     void wakeup();
 
+    // wake all waiting response readers so stopping HTTP handlers can check should_stop() immediately
+    void wakeup_responses();
+
     // get the underlaying llama_context, can return nullptr if sleeping
     // not thread-safe, should only be used from the main thread
     llama_context * get_llama_context() const;
