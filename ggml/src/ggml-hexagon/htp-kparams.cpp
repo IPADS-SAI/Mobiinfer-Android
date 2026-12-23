@@ -1238,6 +1238,8 @@ static bool htp_matmul_check_types(
         switch (src0->type) {
             case GGML_TYPE_Q1_0:
             case GGML_TYPE_Q2_0:
+            case GGML_TYPE_IQ2_NL:
+            case GGML_TYPE_IQ3_NL:
             case GGML_TYPE_Q4_0:
             case GGML_TYPE_Q4_1:
             case GGML_TYPE_Q8_0:
@@ -1260,6 +1262,9 @@ static bool htp_matmul_check_types(
                     return false;
                 }
                 if (src0->ne[0] % ggml_blck_size(src0->type) != 0) {
+                    return false;
+                }
+                if (src0->ne[0] % (int64_t) htp_tensor_get_tile_k(src0->type) != 0) {
                     return false;
                 }
                 return true;
@@ -1288,6 +1293,8 @@ static bool htp_matmul_check_types(
     switch (src0->type) {
         case GGML_TYPE_Q1_0:
         case GGML_TYPE_Q2_0:
+        case GGML_TYPE_IQ2_NL:
+        case GGML_TYPE_IQ3_NL:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q8_0:
@@ -1302,7 +1309,8 @@ static bool htp_matmul_check_types(
             if (!ggml_is_contiguous(src0) || ggml_is_permuted(src0) || ggml_is_view(src0)) {
                 return false;
             }
-            return src0->ne[0] % ggml_blck_size(src0->type) == 0;
+            return src0->ne[0] % ggml_blck_size(src0->type) == 0 &&
+                   src0->ne[0] % (int64_t) htp_tensor_get_tile_k(src0->type) == 0;
 
         case GGML_TYPE_F32:
             if (src1->type != GGML_TYPE_F32) {
@@ -1971,7 +1979,8 @@ bool htp_kparams_solve_repeat_get_rows(
     memset(kparams, 0, sizeof(*kparams));
 
     if (src0->type != GGML_TYPE_F32  && src0->type != GGML_TYPE_F16 && src0->type != GGML_TYPE_BF16 && src0->type != GGML_TYPE_I32  &&
-        src0->type != GGML_TYPE_Q1_0 && src0->type != GGML_TYPE_Q2_0 && src0->type != GGML_TYPE_Q4_0 && src0->type != GGML_TYPE_IQ4_NL &&
+        src0->type != GGML_TYPE_Q1_0 && src0->type != GGML_TYPE_Q2_0 && src0->type != GGML_TYPE_IQ2_NL && src0->type != GGML_TYPE_IQ3_NL &&
+        src0->type != GGML_TYPE_Q4_0 && src0->type != GGML_TYPE_IQ4_NL &&
         src0->type != GGML_TYPE_Q8_0 && src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q5_K && src0->type != GGML_TYPE_Q6_K) {
         return false;
     }
@@ -5608,6 +5617,8 @@ bool htp_kparams_solve_get_rows_mean_pool(
         case GGML_TYPE_BF16:
         case GGML_TYPE_Q1_0:
         case GGML_TYPE_Q2_0:
+        case GGML_TYPE_IQ2_NL:
+        case GGML_TYPE_IQ3_NL:
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_IQ4_NL:
@@ -5714,13 +5725,16 @@ bool htp_kparams_solve_get_rows_transpose(
     const int  wtype = (tiled && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16)) ? GGML_TYPE_F16 : src0->type;
     if (tiled) {
         if (wtype != GGML_TYPE_F16  && wtype != GGML_TYPE_Q1_0 && wtype != GGML_TYPE_Q2_0 &&
+            wtype != GGML_TYPE_IQ2_NL && wtype != GGML_TYPE_IQ3_NL &&
             wtype != GGML_TYPE_Q8_0 && wtype != GGML_TYPE_Q4_0 && wtype != GGML_TYPE_IQ4_NL &&
             wtype != GGML_TYPE_Q4_K && wtype != GGML_TYPE_Q5_K && wtype != GGML_TYPE_Q6_K) {
             return false;
         }
     } else {
         if (wtype != GGML_TYPE_F32  && wtype != GGML_TYPE_F16  && wtype != GGML_TYPE_BF16 &&
-            wtype != GGML_TYPE_Q1_0 && wtype != GGML_TYPE_Q2_0 && wtype != GGML_TYPE_Q8_0 &&
+            wtype != GGML_TYPE_Q1_0 && wtype != GGML_TYPE_Q2_0 &&
+            wtype != GGML_TYPE_IQ2_NL && wtype != GGML_TYPE_IQ3_NL &&
+            wtype != GGML_TYPE_Q8_0 &&
             wtype != GGML_TYPE_Q4_0 && wtype != GGML_TYPE_IQ4_NL && wtype != GGML_TYPE_Q4_K &&
             wtype != GGML_TYPE_Q5_K && wtype != GGML_TYPE_Q6_K) {
             return false;
