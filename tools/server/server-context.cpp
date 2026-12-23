@@ -6117,6 +6117,10 @@ void server_context::wakeup() {
     impl->queue_tasks.wakeup();
 }
 
+void server_context::wakeup_responses() {
+    impl->queue_results.wakeup();
+}
+
 llama_context * server_context::get_llama_context() const {
     return impl->ctx_tgt;
 }

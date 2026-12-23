@@ -1780,6 +1780,8 @@ class LlamaEngine private constructor(
     @Volatile
     private var localApiUserExposed: Boolean = false
     @Volatile
+    private var pendingSilentLoopbackDowngrade: Boolean = false
+    @Volatile
     private var loadedModelIsMoe: Boolean = false
     @Volatile
     private var visionLoadedOnServer: Boolean = false
@@ -2757,6 +2759,13 @@ class LlamaEngine private constructor(
             }
             _state.value = LlamaState.ModelReady
             runCatching { consumePendingPressure() }
+            try {
+                consumePendingSilentLoopbackDowngradeLocked()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Deferred silent loopback downgrade after video prefill failed", e)
+            }
         }
     }
 
@@ -3009,23 +3018,61 @@ class LlamaEngine private constructor(
         if (boundPort > 0) {
             internalLoopbackPort = boundPort
             localApiUserExposed = false
+            pendingSilentLoopbackDowngrade = false
             activeLocalApiKey = ""
             _localApiPort.value = 0
             _localApiBindHost.value = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
-            _localApiRunningInfo.value = LocalApiRunningInfo(
-                port = boundPort,
-                bindHost = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK,
-                lanEnabled = false,
-                displayUrl = "",
-                exposed = false,
-                externalBusy = false,
-            )
+            _localApiRunningInfo.value = LocalApiLifecyclePolicy.hiddenRunningInfo(boundPort)
             Log.i(TAG, "Silent loopback listener ready on http://127.0.0.1:$boundPort/v1 (internal-only)")
             RuntimeLogBuffer.log("local-api", "Internal loopback ready on 127.0.0.1:$boundPort (silent)")
         } else {
             internalLoopbackPort = 0
         }
         return boundPort
+    }
+
+    /**
+     * Applies any deferred silent-loopback downgrade requested via [stopLocalApi]
+     * while an in-app turn was actively generating. Must be called on
+     * [llamaDispatcher] after `_state.value` has transitioned out of busy state.
+     */
+    private fun consumePendingSilentLoopbackDowngradeLocked() {
+        val action = LocalApiLifecyclePolicy.resolvePostGenerationAction(
+            pendingSilentLoopbackDowngrade = pendingSilentLoopbackDowngrade,
+            localApiUserExposed = localApiUserExposed,
+            nativeLoaded = nativeLoaded,
+            nativeCallTimedOut = _nativeCallTimedOut,
+            state = _state.value,
+            loadedModelId = loadedModelId,
+            loadedModelIsMoe = loadedModelIsMoe,
+            isHexagonNpu = getLoadedBackend()?.isHexagonNpu == true,
+        )
+        pendingSilentLoopbackDowngrade = false
+        when (action) {
+            LocalApiLifecyclePolicy.PostGenerationAction.NONE -> return
+            LocalApiLifecyclePolicy.PostGenerationAction.APPLY_SILENT_LOOPBACK_DOWNGRADE -> {
+                val silentPort = ensureSilentLoopbackListenerLocked()
+                if (silentPort > 0) {
+                    RuntimeLogBuffer.log(
+                        "local-api",
+                        "Applied deferred silent loopback downgrade on 127.0.0.1:$silentPort"
+                    )
+                } else {
+                    runCatching { stopLocalApiNative() }
+                        .onFailure { Log.w(TAG, "Deferred stopLocalApiNative fallback failed", it) }
+                    resetLocalApiState(stopService = false)
+                }
+            }
+            LocalApiLifecyclePolicy.PostGenerationAction.TEARDOWN_LISTENER -> {
+                runCatching { stopLocalApiNative() }
+                    .onFailure { Log.w(TAG, "Deferred stopLocalApiNative teardown failed", it) }
+                resetLocalApiState(stopService = false)
+                RuntimeLogBuffer.log(
+                    "local-api",
+                    "Tore down deferred Local API listener after non-ready turn end"
+                )
+            }
+        }
     }
 
     private fun restoreListenerAfterVisionReloadLocked() {
@@ -3235,6 +3282,7 @@ class LlamaEngine private constructor(
                 adpfHint.endInference()
                 _prefillProgress.value = null
                 pressureController.onInferenceFinished()
+                consumePendingSilentLoopbackDowngradeLocked()
             }
             return@flow
         }
@@ -3326,6 +3374,7 @@ class LlamaEngine private constructor(
             adpfHint.endInference()
             _prefillProgress.value = null
             pressureController.onInferenceFinished()
+            consumePendingSilentLoopbackDowngradeLocked()
         }
     }.flowOn(llamaDispatcher)
 
@@ -3397,6 +3446,7 @@ class LlamaEngine private constructor(
             val boundPort = rebindLocalApiNative(bindHost, port, trimmedKey)
             if (boundPort > 0) {
                 localApiUserExposed = true
+                pendingSilentLoopbackDowngrade = false
                 activeLocalApiKey = trimmedKey
                 internalLoopbackPort = boundPort
                 internalLoopbackToken = try { localApiInternalTokenNative().trim() } catch (_: Exception) { internalLoopbackToken }
@@ -3435,16 +3485,28 @@ class LlamaEngine private constructor(
         port: Int,
         key: String,
     ): Int {
-        if (!isValidLocalApiPort(port)) return LOCAL_API_ERR_INVALID_PORT
-        if (!nativeLoaded || _nativeCallTimedOut || !isReady) return 0
-        if (loadedModelId != getSelectedModel(context).id || getLoadedBackend()?.isHexagonNpu != true) {
-            return LOCAL_API_ERR_UNSUPPORTED
+        when (
+            LocalApiLifecyclePolicy.resolveRebindAction(
+                portValid = isValidLocalApiPort(port),
+                nativeLoaded = nativeLoaded,
+                nativeCallTimedOut = _nativeCallTimedOut,
+                state = _state.value,
+                loadedModelId = loadedModelId,
+                selectedModelId = getSelectedModel(context).id,
+                isHexagonNpu = getLoadedBackend()?.isHexagonNpu == true,
+            )
+        ) {
+            LocalApiLifecyclePolicy.RebindAction.INVALID_PORT -> return LOCAL_API_ERR_INVALID_PORT
+            LocalApiLifecyclePolicy.RebindAction.NOT_READY -> return 0
+            LocalApiLifecyclePolicy.RebindAction.UNSUPPORTED -> return LOCAL_API_ERR_UNSUPPORTED
+            LocalApiLifecyclePolicy.RebindAction.ALLOW_REBIND -> Unit
         }
         val trimmedKey = key.trim()
         val bindHost = localApiBindHost(lanEnabled)
         val boundPort = rebindLocalApiNative(bindHost, port, trimmedKey)
         if (boundPort > 0) {
             localApiUserExposed = true
+            pendingSilentLoopbackDowngrade = false
             activeLocalApiKey = trimmedKey
             internalLoopbackPort = boundPort
             internalLoopbackToken = try { localApiInternalTokenNative().trim() } catch (_: Exception) { internalLoopbackToken }
@@ -3549,6 +3611,7 @@ class LlamaEngine private constructor(
     private fun resetLocalApiState(stopService: Boolean) {
         activeLocalApiKey = ""
         localApiUserExposed = false
+        pendingSilentLoopbackDowngrade = false
         internalLoopbackPort = 0
         internalLoopbackToken = ""
         _localApiBindHost.value = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
@@ -3678,27 +3741,48 @@ class LlamaEngine private constructor(
         activeLocalApiKey = ""
         _localApiPort.value = 0
         _localApiBindHost.value = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
-        _localApiRunningInfo.value = LocalApiRunningInfo()
         LocalApiForegroundService.stop(context)
 
-        val keepSilentLoopback = nativeLoaded &&
-            !_nativeCallTimedOut &&
-            isReady &&
-            loadedModelIsMoe &&
-            getLoadedBackend()?.isHexagonNpu == true
-        if (keepSilentLoopback) {
-            // Zero-reload downgrade back to silent fail-closed 127.0.0.1 so
-            // external/LAN access stops immediately while in-app chat keeps working.
-            val silentPort = ensureSilentLoopbackListenerLocked()
-            if (silentPort <= 0) {
-                stopLocalApiNative()
+        when (
+            LocalApiLifecyclePolicy.resolveStopAction(
+                nativeLoaded = nativeLoaded,
+                nativeCallTimedOut = _nativeCallTimedOut,
+                state = _state.value,
+                loadedModelId = loadedModelId,
+                loadedModelIsMoe = loadedModelIsMoe,
+                isHexagonNpu = getLoadedBackend()?.isHexagonNpu == true,
+            )
+        ) {
+            LocalApiLifecyclePolicy.StopAction.DOWNGRADE_TO_SILENT_LOOPBACK_NOW -> {
+                pendingSilentLoopbackDowngrade = false
+                _localApiRunningInfo.value = LocalApiLifecyclePolicy.hiddenRunningInfo(internalLoopbackPort)
+                // Zero-reload downgrade back to silent fail-closed 127.0.0.1 so
+                // external/LAN access stops immediately while in-app chat keeps working.
+                val silentPort = ensureSilentLoopbackListenerLocked()
+                if (silentPort <= 0) {
+                    stopLocalApiNative()
+                    resetLocalApiState(stopService = false)
+                }
+            }
+            LocalApiLifecyclePolicy.StopAction.DEFER_SILENT_LOOPBACK_DOWNGRADE -> {
+                // Keep the live loopback listener and internalLoopbackPort/Token
+                // intact while in-app generation is streaming SSE over it;
+                // sendUserPrompt()'s finally block will apply the downgrade on llamaDispatcher.
+                pendingSilentLoopbackDowngrade = true
+                _localApiRunningInfo.value = LocalApiLifecyclePolicy.hiddenRunningInfo(internalLoopbackPort)
+                RuntimeLogBuffer.log(
+                    "local-api",
+                    "Deferred silent loopback downgrade until active generation completes"
+                )
+            }
+            LocalApiLifecyclePolicy.StopAction.TEARDOWN_LISTENER -> {
+                pendingSilentLoopbackDowngrade = false
+                _localApiRunningInfo.value = LocalApiRunningInfo()
+                if (nativeLoaded && !_nativeCallTimedOut) {
+                    stopLocalApiNative()
+                }
                 resetLocalApiState(stopService = false)
             }
-        } else {
-            if (nativeLoaded && !_nativeCallTimedOut) {
-                stopLocalApiNative()
-            }
-            resetLocalApiState(stopService = false)
         }
         if (wasExposed) {
             RuntimeLogBuffer.log("local-api", "Stopped external Local API")
@@ -3721,6 +3805,7 @@ class LlamaEngine private constructor(
 
     private fun resetServerFirstStateLocked() {
         adpfHint.endInference()
+        pendingSilentLoopbackDowngrade = false
         loadedModelIsMoe = false
         visionLoadedOnServer = false
         deferredVisionRegisteredOnServer = false
