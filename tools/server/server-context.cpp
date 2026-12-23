@@ -253,6 +253,7 @@ struct server_slot {
         n_draft_total = 0;
         n_draft_accepted = 0;
         q4_recompute_pending = false;
+        i_batch = -1;
 
         task_prev = std::move(task);
         task.reset();
@@ -5577,9 +5578,16 @@ private:
                     spec_ok = common_speculative_process(spec.get(), batch_view);
                 }
                 if (!spec_ok) {
-                    SRV_ERR("%s", "failed to process speculative batch\n");
+                    SRV_ERR("%s", "failed to process speculative batch; aborting active slots\n");
 
-                    // TODO: handle error
+                    for (auto & slot : slots) {
+                        if (slot.is_processing()) {
+                            send_error(slot, "failed to process speculative draft batch", ERROR_TYPE_SERVER);
+                            slot.release();
+                            slot.prompt_clear(false);
+                        }
+                    }
+
                     break;
                 }
             }
@@ -5741,15 +5749,9 @@ private:
                     if (!slot.spec_tree.commit_tree_single_seq(
                             llama_get_memory(slot.ctx_tgt), slot.id, slot.spec_tree_anchor_pos, vr)) {
                         SRV_ERR("%s", "failed to commit DDTree winning path; aborting slot\n");
-                        slot.spec_tree.clear();
-                        slot.spec_draft.clear();
-                        slot.spec_tree_anchor_pos = -1;
-                        if (slot.ctx_dft) {
-                            common_context_seq_rm(slot.ctx_dft, slot.id, -1, -1);
-                        }
                         send_error(slot, "failed to commit speculative tree state", ERROR_TYPE_SERVER);
-                        slot.prompt_clear(false);
                         slot.release();
+                        slot.prompt_clear(false);
                         continue;
                     }
 
@@ -5790,15 +5792,9 @@ private:
                         };
                         if (!common_speculative_process_rows(spec.get(), batch_acc, vr.path_nodes.data())) {
                             SRV_ERR("%s", "failed to process gathered DDTree winning-path batch; aborting slot\n");
-                            slot.spec_tree.clear();
-                            slot.spec_draft.clear();
-                            slot.spec_tree_anchor_pos = -1;
-                            if (slot.ctx_dft) {
-                                common_context_seq_rm(slot.ctx_dft, slot.id, -1, -1);
-                            }
                             send_error(slot, "failed to process speculative tree batch", ERROR_TYPE_SERVER);
-                            slot.prompt_clear(false);
                             slot.release();
+                            slot.prompt_clear(false);
                             continue;
                         }
                     }
@@ -5953,14 +5949,9 @@ private:
                         batch_acc.n_tokens    = (int32_t) accepted.size();
                         if (!common_speculative_process(spec.get(), batch_acc)) {
                             SRV_ERR("%s", "failed to process deferred speculative accepted batch; aborting slot\n");
-                            slot.spec_draft.clear();
-                            slot.spec_i_batch.clear();
-                            if (slot.ctx_dft) {
-                                common_context_seq_rm(slot.ctx_dft, slot.id, -1, -1);
-                            }
                             send_error(slot, "failed to process speculative draft batch", ERROR_TYPE_SERVER);
-                            slot.prompt_clear(false);
                             slot.release();
+                            slot.prompt_clear(false);
                             continue;
                         }
                     }

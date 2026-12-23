@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 namespace llama_moe {
@@ -419,6 +420,71 @@ inline void pf_delta_group_merge_layer(
     if (layer_stride > group_max_stride) {
         group_max_stride = layer_stride;
     }
+}
+
+// Synchronize one representative buffer per distinct backend buffer type (or
+// per distinct buffer when buffer_type is null) across all candidate buffers,
+// ensuring multi-HTP setups (e.g. HTP0 + HTP1) quiesce EVERY active DSP device
+// rather than only the first MoE layer's device.
+template <typename BufferT, typename BuftOfFn, typename SyncFn>
+inline size_t sync_distinct_device_buffers(
+        const std::vector<BufferT> & candidates,
+        BuftOfFn && buft_of,
+        SyncFn && sync_fn) {
+    using BuftT = decltype(buft_of(std::declval<BufferT>()));
+    std::vector<BufferT> seen_bufs;
+    std::vector<BuftT>   seen_bufts;
+    seen_bufs.reserve(candidates.size());
+    size_t n_synced = 0;
+    for (BufferT buf : candidates) {
+        if (!buf) {
+            continue;
+        }
+        if (std::find(seen_bufs.begin(), seen_bufs.end(), buf) != seen_bufs.end()) {
+            continue;
+        }
+        BuftT buft = buft_of(buf);
+        if (buft && std::find(seen_bufts.begin(), seen_bufts.end(), buft) != seen_bufts.end()) {
+            seen_bufs.push_back(buf);
+            continue;
+        }
+        sync_fn(buf);
+        ++n_synced;
+        seen_bufs.push_back(buf);
+        if (buft) {
+            seen_bufts.push_back(buft);
+        }
+    }
+    return n_synced;
+}
+
+// Decision contract for baseless-direct (`LLAMA_MOE_BASELESS_DIRECT=1`) mid-graph
+// packed chunk allocation (`allocate_packed_chunk`):
+//   - CPU-only (`!has_direct_buft`) never maps on DSP and can allocate on any thread.
+//   - With a Hexagon `direct_buft`, `ext_prepare()` requires a quiesced DSP queue:
+//     only the main graph-eval thread (`can_sync_dsp == true`) may synchronize the
+//     target buffer's DSP session (`buffer_sync`) before invoking `ext_prepare()`.
+//     Worker/background threads (`io_pool`, `lookahead`, `prewarm`) MUST fail closed
+//     without invoking `ext_prepare()` mid-graph.
+enum class direct_chunk_prepare_action {
+    cpu_alloc,
+    sync_then_ext_prepare,
+    refuse_worker_thread,
+    refuse_growth_failed,
+};
+
+inline direct_chunk_prepare_action decide_direct_chunk_prepare(
+        bool has_direct_buft, bool direct_growth_failed, bool can_sync_dsp) {
+    if (!has_direct_buft) {
+        return direct_chunk_prepare_action::cpu_alloc;
+    }
+    if (direct_growth_failed) {
+        return direct_chunk_prepare_action::refuse_growth_failed;
+    }
+    if (!can_sync_dsp) {
+        return direct_chunk_prepare_action::refuse_worker_thread;
+    }
+    return direct_chunk_prepare_action::sync_then_ext_prepare;
 }
 
 } // namespace llama_moe

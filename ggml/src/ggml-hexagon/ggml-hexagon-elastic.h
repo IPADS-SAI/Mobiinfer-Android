@@ -62,4 +62,25 @@ void ggml_hexagon_slab_meta_purge_buffer(ggml_backend_buffer * buffer);
 bool ggml_hexagon_slab_nx_fuse_enabled();
 void ggml_hexagon_slab_note_nx_fusion(bool slab);
 
+// Fail-closed gate shared by extended_prepare / extended_unmap / fixedva_unmap:
+// refuses DSP mapping mutations when the session is already fatal or its
+// command queue has unacknowledged batches (rsp_seq < req_seq), preventing
+// CDSP hangs and SMMU use-after-free while graph ops are in flight.
+enum class ggml_hexagon_map_op_gate {
+    allow,
+    refuse_dsp_fatal,
+    refuse_not_quiesced,
+};
+
+inline ggml_hexagon_map_op_gate ggml_hexagon_check_map_op_gate(
+        bool dsp_fatal, uint64_t req_seq, uint64_t rsp_seq) {
+    if (dsp_fatal) {
+        return ggml_hexagon_map_op_gate::refuse_dsp_fatal;
+    }
+    if (rsp_seq < req_seq) {
+        return ggml_hexagon_map_op_gate::refuse_not_quiesced;
+    }
+    return ggml_hexagon_map_op_gate::allow;
+}
+
 #endif // GGML_HEXAGON_ELASTIC_H

@@ -564,17 +564,19 @@ using fixedva_unmap_fn     = bool (*)(ggml_backend_buffer_t, uint64_t, uint64_t)
 /// task-44/task-48: 普通（unfixed）extended buffer 的 DSP HAP unmap + host best-effort。
 /// 空指针 = 旧 backend，保持原行为（仅 sbuf->unmap()）。
 using extended_unmap_fn    = bool (*)(ggml_backend_buffer_t);
+using buffer_sync_fn       = bool (*)(ggml_backend_buffer_t);
 
 struct fixedva_procs {
-    fixedva_reserve_fn   reserve   = nullptr;
-    fixedva_unreserve_fn unreserve = nullptr;
-    fixedva_set_fn       set       = nullptr;
-    fixedva_premap_fn    premap    = nullptr;
-    fixedva_hapmap_fn    hapmap    = nullptr;
-    fixedva_mapsize_fn   map_size  = nullptr;
-    fixedva_unmap_fn     unmap     = nullptr;
-    extended_unmap_fn    ext_unmap = nullptr;
+    fixedva_reserve_fn   reserve     = nullptr;
+    fixedva_unreserve_fn unreserve   = nullptr;
+    fixedva_set_fn       set         = nullptr;
+    fixedva_premap_fn    premap      = nullptr;
+    fixedva_hapmap_fn    hapmap      = nullptr;
+    fixedva_mapsize_fn   map_size    = nullptr;
+    fixedva_unmap_fn     unmap       = nullptr;
+    extended_unmap_fn    ext_unmap   = nullptr;
     fixedva_premap_fn    ext_prepare = nullptr;
+    buffer_sync_fn       buffer_sync = nullptr;
 };
 
 fixedva_procs lookup_fixedva_procs(ggml_backend_buffer_t buf);
@@ -1864,11 +1866,13 @@ struct llama_moe_slot_runtime::impl {
     void init_global_slot_pool();
     void init_direct_chunks();
     void release_graph_pins_locked();
+    static const impl * set_direct_eval_thread(const impl * owner) noexcept;
+    bool is_direct_eval_thread() const noexcept;
     void begin_direct_layer(const layer_state & state, int rows, int experts_per_row);
-    bool allocate_packed_chunk(packed_chunk & chunk);
+    bool allocate_packed_chunk(packed_chunk & chunk, bool can_sync_dsp);
     void discard_unattached_packed_chunk(std::unordered_map<uint32_t, packed_chunk>::iterator it);
-    void grow_packed_chunk(int64_t locked);
-    bool acquire_packed_slot(llama_moe::global_slot_pool::location & loc, int64_t locked);
+    void grow_packed_chunk(int64_t locked, bool can_sync_dsp);
+    bool acquire_packed_slot(llama_moe::global_slot_pool::location & loc, int64_t locked, bool can_sync_dsp);
 
     struct direct_read {
         impl & owner;

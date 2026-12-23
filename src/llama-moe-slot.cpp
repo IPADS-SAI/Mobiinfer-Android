@@ -7101,6 +7101,21 @@ void llama_moe_slot_runtime::process(
     auto & state = pimpl->layers[layer];
 
     const int32_t n_rows = (int32_t) expert_ids->ne[1];
+    struct direct_eval_thread_guard {
+        bool active = false;
+        const llama_moe_slot_runtime::impl * prev = nullptr;
+        explicit direct_eval_thread_guard(const llama_moe_slot_runtime::impl * owner) {
+            if (owner) {
+                prev = llama_moe_slot_runtime::impl::set_direct_eval_thread(owner);
+                active = true;
+            }
+        }
+        ~direct_eval_thread_guard() {
+            if (active) {
+                llama_moe_slot_runtime::impl::set_direct_eval_thread(prev);
+            }
+        }
+    } direct_eval_guard(pimpl->direct_buft ? pimpl.get() : nullptr);
     if (pimpl->direct_buft) pimpl->begin_direct_layer(state, n_rows, (int) expert_ids->ne[0]);
     const bool decode = n_rows == 1;
     // 窗口也覆盖投机验证这类**小批次**（批宽 = n_max+1）：它们与单 token decode 走

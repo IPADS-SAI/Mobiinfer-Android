@@ -795,6 +795,23 @@ struct ggml_hexagon_session {
         return false;
     }
 
+    bool is_queue_quiesced(uint64_t * out_req = nullptr, uint64_t * out_rsp = nullptr) const {
+        // Load rsp_seq BEFORE req_seq (acquire) so a concurrent submit cannot be missed.
+        const uint64_t rsp_seq = batch_rsp_seq.load(std::memory_order_acquire);
+        const uint64_t req_seq = batch_req_seq.load(std::memory_order_acquire);
+        if (rsp_seq < req_seq) {
+            if (out_req) *out_req = req_seq;
+            if (out_rsp) *out_rsp = rsp_seq;
+            return false;
+        }
+        for (const auto & sub : mdev.sessions) {
+            if (sub && !sub->is_queue_quiesced(out_req, out_rsp)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     uint32_t get_dsp_fatal_err() const {
         if (dsp_fatal_state && dsp_fatal_state->fatal.load(std::memory_order_acquire)) {
             return dsp_fatal_state->err.load(std::memory_order_acquire);
@@ -1282,6 +1299,13 @@ struct ggml_hexagon_shared_buffer {
         const bool    prof = hex_p0_profile();
         const int64_t t0   = prof ? hex_p0_now_ns() : 0;
         if (!this->pinned && mem) {
+            if (sess->is_dsp_fatal()) {
+                this->dsp_munmap_failed = true;
+                GGML_LOG_ERROR("ggml-hex: %s DSP munmap skipped fd=%d: DSP session is already fatal; "
+                        "quarantining rpcmem (not freeing, not reusing fd)\n",
+                        sess->c_name(), fd());
+                return;
+            }
             const int dsp_err = htp_iface_munmap(sess->handle, fd());
             if (dsp_err != AEE_SUCCESS) {
                 if (ggml_hexagon_is_fatal_fastrpc_err(dsp_err)) {
@@ -6612,13 +6636,16 @@ static bool ggml_backend_hexagon_extended_prepare_buffer(ggml_backend_buffer_t b
     if (!opt_dma64 || !buffer || !ggml_backend_buffer_is_hexagon(buffer)) return false;
     auto * sbuf = static_cast<ggml_hexagon_shared_buffer *>(buffer->context);
     if (!sbuf || !sbuf->sess || !sbuf->sess->valid_handle || sbuf->fixed_va || sbuf->pinned) return false;
-    if (sbuf->sess->is_dsp_fatal()) {
+    uint64_t req_seq = 0;
+    uint64_t rsp_seq = 0;
+    const bool quiesced = sbuf->sess->is_queue_quiesced(&req_seq, &rsp_seq);
+    const auto gate = ggml_hexagon_check_map_op_gate(
+            sbuf->sess->is_dsp_fatal(), quiesced ? 0 : req_seq, quiesced ? 0 : rsp_seq);
+    if (gate == ggml_hexagon_map_op_gate::refuse_dsp_fatal) {
         GGML_LOG_ERROR("ggml-hex: extended_prepare refused fd=%d: DSP session is already fatal\n", sbuf->fd());
         return false;
     }
-    const uint64_t rsp_seq = sbuf->sess->batch_rsp_seq.load(std::memory_order_acquire);
-    const uint64_t req_seq = sbuf->sess->batch_req_seq.load(std::memory_order_acquire);
-    if (rsp_seq < req_seq) {
+    if (gate == ggml_hexagon_map_op_gate::refuse_not_quiesced) {
         GGML_LOG_ERROR("ggml-hex: extended_prepare refused fd=%d: DSP queue not quiesced (req=%llu rsp=%llu)\n",
                 sbuf->fd(), (unsigned long long) req_seq, (unsigned long long) rsp_seq);
         return false;
@@ -6662,6 +6689,23 @@ static bool ggml_backend_hexagon_extended_unmap_buffer(ggml_backend_buffer_t buf
     if (!sbuf->mapped) {
         elastic_map_erase(sbuf->fd());
         return true;
+    }
+    {
+        uint64_t req_seq = 0;
+        uint64_t rsp_seq = 0;
+        const bool quiesced = sbuf->sess->is_queue_quiesced(&req_seq, &rsp_seq);
+        const auto gate = ggml_hexagon_check_map_op_gate(
+                sbuf->sess->is_dsp_fatal(), quiesced ? 0 : req_seq, quiesced ? 0 : rsp_seq);
+        if (gate == ggml_hexagon_map_op_gate::refuse_dsp_fatal) {
+            GGML_LOG_ERROR("ggml-hex: extended_unmap refused fd=%d: DSP session is already fatal (fail closed)\n",
+                    sbuf->fd());
+            return false;
+        }
+        if (gate == ggml_hexagon_map_op_gate::refuse_not_quiesced) {
+            GGML_LOG_ERROR("ggml-hex: extended_unmap refused fd=%d: DSP queue not quiesced (req=%llu rsp=%llu, fail closed)\n",
+                    sbuf->fd(), (unsigned long long) req_seq, (unsigned long long) rsp_seq);
+            return false;
+        }
     }
 
     ggml_hexagon_elastic_map rec;
@@ -6734,6 +6778,23 @@ static bool ggml_backend_hexagon_fixedva_unmap_buffer(ggml_backend_buffer_t buff
     if (!sbuf->mapped) {
         elastic_map_erase(sbuf->fd());
         return true;
+    }
+    {
+        uint64_t req_seq = 0;
+        uint64_t rsp_seq = 0;
+        const bool quiesced = sbuf->sess->is_queue_quiesced(&req_seq, &rsp_seq);
+        const auto gate = ggml_hexagon_check_map_op_gate(
+                sbuf->sess->is_dsp_fatal(), quiesced ? 0 : req_seq, quiesced ? 0 : rsp_seq);
+        if (gate == ggml_hexagon_map_op_gate::refuse_dsp_fatal) {
+            GGML_LOG_ERROR("ggml-hex: fixedva_hap_unmap refused fd=%d: DSP session is already fatal (fail closed)\n",
+                    sbuf->fd());
+            return false;
+        }
+        if (gate == ggml_hexagon_map_op_gate::refuse_not_quiesced) {
+            GGML_LOG_ERROR("ggml-hex: fixedva_hap_unmap refused fd=%d: DSP queue not quiesced (req=%llu rsp=%llu, fail closed)\n",
+                    sbuf->fd(), (unsigned long long) req_seq, (unsigned long long) rsp_seq);
+            return false;
+        }
     }
 
     ggml_hexagon_elastic_map rec;
