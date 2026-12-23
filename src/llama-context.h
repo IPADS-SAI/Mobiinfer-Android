@@ -88,6 +88,7 @@ struct llama_dspine_step_state {
         bool      no_selector_ovr  = false;   // LLAMA_DSPINE_NO_SELECTOR
         bool      no_minitail_ovr  = false;   // LLAMA_DSPINE_NO_MINITAIL
         int32_t   mt_threads_ovr   = 0;       // LLAMA_DSPINE_MT_THREADS (<= 0 = auto)
+        bool      mt_lm_cache      = true;    // LLAMA_DSPINE_MT_LM_CACHE (0 = disable host lm_head row cache)
         int32_t   sel_topk_ovr     = 0;       // LLAMA_DSPINE_SEL_TOPK (<= 0 = unset)
         int32_t   qsa_fa_ovr       = -1;      // LLAMA_DSPINE_QSA_FA (< 0 = unset)
         bool      qsa_bucket       = true;    // LLAMA_DSPINE_QSA_BUCKET
@@ -159,8 +160,41 @@ struct llama_dspine_step_state {
     std::vector<uint8_t> mt_lm_row_buf;     // fallback row bytes for non-host / tiled lm_head
     std::vector<float>   mt_lm_f32_buf;     // fallback dequantized lm_head row
     std::vector<int32_t> mt_local_cands_buf;// [top_k] local row indices into lm_head_p1
+    std::vector<const uint8_t *> mt_lm_row_ptrs; // [top_k] resolved raw quantized row pointers for slot rerank
     int64_t              mt_walk_calls  = 0;
     int64_t              mt_walk_us     = 0;
+    int64_t              mt_lm_get_us   = 0;
+    int64_t              mt_lm_dot_us   = 0;
+
+    // Bounded host raw-row cache for non-host (e.g. HTP0 tiled) lm_head candidate rows.
+    // Stores exact raw quantized row bytes (zero double-quantization loss, zero extra HTP ION).
+    // Two-tier layout when shortlist is active:
+    //   [0 .. n_prefix)                 : direct-indexed hot prefix (top frequency-sorted shortlist rows)
+    //   [n_prefix .. n_prefix+2*n_sets) : 2-way set-associative cache for tail / prompt-specific rows
+    // When no shortlist is active, all slots form a 2-way set-associative cache.
+    struct mt_lm_cache_state {
+        const ggml_tensor         * tensor        = nullptr;
+        const ggml_backend_buffer * buffer        = nullptr;
+        const void                * data          = nullptr;
+        const void                * extra         = nullptr;
+        ggml_type                   type          = GGML_TYPE_COUNT;
+        int64_t               ne0           = 0;
+        int64_t               ne1           = 0;
+        bool                  has_shortlist = false;
+        size_t                row_bytes     = 0;
+        size_t                row_stride    = 0; // 64B-aligned stride per cached row (zero false sharing)
+        int32_t               n_prefix      = 0;
+        int32_t               n_sets        = 0; // power of 2 (0 if fully covered by prefix)
+        std::vector<int32_t>  tags;              // size = n_prefix + 2 * n_sets (-1 = empty)
+        std::vector<uint8_t>  set_lru;           // size = n_sets (0 or 1: next way to evict)
+        std::vector<uint8_t>  rows;              // size = tags.size() * row_stride
+        std::vector<int32_t>  step_miss_ids;     // deduplicated miss local_ids for current step
+        std::vector<int32_t>  step_miss_slots;   // disjoint target cache slots for current step
+        std::vector<uint32_t> slot_epoch;        // per-slot pin epoch for current step
+        uint32_t              cur_epoch     = 0;
+        int64_t               hits          = 0;
+        int64_t               misses        = 0;
+    } mt_lm_cache;
 
     // Lightweight persistent work-stealing micro-pool for MiniTail-GRU matvecs: wakes workers
     // once per 7-slot walk, steals 64-row chunks lock-free with a non-blocking entry gate
