@@ -817,6 +817,7 @@ struct llm_graph_params {
         return
             ctx == other.ctx &&
             cparams.embeddings  == other.cparams.embeddings  &&
+            cparams.embeddings_masked == other.cparams.embeddings_masked &&
             cparams.causal_attn == other.cparams.causal_attn &&
             cparams.n_expert_used == other.cparams.n_expert_used &&
             arch  == other.arch  &&

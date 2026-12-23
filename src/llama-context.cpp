@@ -115,6 +115,7 @@ llama_context::llama_context(
     }
 
     cparams.embeddings                  = params.embeddings;
+    cparams.embeddings_masked           = false;
     cparams.embeddings_pre_norm         = false;
     cparams.embeddings_pre_norm_masked  = false;
     cparams.offload_kqv      = params.offload_kqv;
@@ -1635,6 +1636,12 @@ void llama_context::set_embeddings(bool value) {
 
     // TODO: not sure yet if we want to reserve here
     //sched_need_reserve = true;
+}
+
+void llama_context::set_embeddings_masked(bool value) {
+    LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
+
+    cparams.embeddings_masked = value;
 }
 
 void llama_context::set_embeddings_pre_norm(bool value, bool masked) {
@@ -3834,7 +3841,9 @@ int llama_context::decode_extract_outputs(const llm_graph_result * res, const ll
     //    ggml_graph_dump_dot(gf, NULL, "llama.dot");
     //}
 
-    auto * t_embd = cparams.embeddings ? res->get_embd() : nullptr;
+    const bool want_embd = cparams.embeddings ||
+            (cparams.embeddings_masked && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE);
+    auto * t_embd = want_embd ? res->get_embd() : nullptr;
     // [诊断] MB_DUMP_INP_EMBD=1 时把**输入** embedding 当作输出返回：
     // 用来给 llama_model_token_embd() 的结果取真值做逐位比对。默认关闭。
     if (runtime_cfg.dump_inp_embd && res->get_inp_embd() != nullptr) {
@@ -4115,7 +4124,8 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     bool has_logits        = !(model.arch == LLM_ARCH_DFLASH &&
                                model.dspark_markov_w1 != nullptr &&
                                model.dflash_shortlist_ids != nullptr);
-    bool has_embd          = cparams.embeddings;
+    bool has_embd          = cparams.embeddings ||
+                             (cparams.embeddings_masked && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE);
     bool has_embd_pre_norm = cparams.embeddings_pre_norm;
 
     // TODO: hacky enc-dec support
@@ -8004,6 +8014,12 @@ bool llama_context_kv_ensure_resident(llama_context * ctx) {
 
 void llama_set_embeddings(llama_context * ctx, bool embeddings) {
     ctx->set_embeddings(embeddings);
+}
+
+void llama_set_embeddings_masked(llama_context * ctx, bool value) {
+    if (ctx) {
+        ctx->set_embeddings_masked(value);
+    }
 }
 
 void llama_set_causal_attn(llama_context * ctx, bool causal_attn) {

@@ -100,6 +100,10 @@ LLAMA_API size_t   llama_moe_restore_window_slabs(struct llama_context * ctx, si
 LLAMA_API int64_t  llama_moe_pressure_step(struct llama_context * ctx, int32_t low_mb,
                                            int32_t high_mb, int32_t need_mb, int32_t cooldown_ms);
 
+// Set whether the context outputs post-norm embeddings only for tokens with batch.logits != 0
+// (unlike llama_set_embeddings, this does NOT force output_all = true across intermediate prefill chunks).
+LLAMA_API void llama_set_embeddings_masked(struct llama_context * ctx, bool value);
+
 //
 // pre-norm embeddings (hidden state before the final output norm)
 //
@@ -349,6 +353,10 @@ LLAMA_API int32_t llama_dspine_draft_step(
 // Debug parity readback (valid after llama_dspine_draft_step with inp->capture_debug = true)
 LLAMA_API const float * llama_dspine_get_debug_h_raw    (const struct llama_context * ctx_dft, size_t * out_n);
 LLAMA_API const float * llama_dspine_get_debug_p1_logits(const struct llama_context * ctx_dft, size_t * out_n);
+
+// Per-slot top-1 selector probabilities from the most recent llama_dspine_draft_step()
+// (normalized over the top-k selector candidates; 1.0f fallback when selector is bypassed).
+LLAMA_API const float * llama_dspine_get_last_probs     (const struct llama_context * ctx_dft, size_t * out_n);
 
 // Target QSA indexer top-k cell index capture (for DSpine2 long-context L_c > 2048 CLSM QSA readers).
 // When enabled on target QSA layers (e.g. 23, 27, 31, 35, 39), captures the sparse indexer top-k
