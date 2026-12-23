@@ -6,8 +6,9 @@
 #   2. verify versionCode / versionName and the v2+v3 signature
 #   3. enforce the MobiInfer-Android-v<versionName>.apk name
 #   4. create the git tag and push it to GitCode
-#   5. create the GitCode release and upload the APK + SHA256SUMS
-#      (optionally mirror the same assets + update.json to the GitHub release)
+#   5. create the GitCode release and upload the APK + SHA256SUMS, and
+#      mirror the same assets + update.json to the GitHub release
+#      (enabled by default when pushing; pass --no-github to opt out)
 #   6. publish update.json (GitCode -> mirror -> GitHub) with fail-closed
 #      dual-channel mirror validation for both release and debug channels
 #
@@ -33,13 +34,19 @@
 #                          fresh build outputs)
 #   --with-debug           Also publish the "debug" channel (builds debug APK
 #                          unless --debug-apk or --no-build is set)
-#   --with-github          Also create/update the GitHub release and upload
-#                          release + debug APKs + update.json there
+#   --no-github            Skip creating/updating the GitHub release and
+#                          uploading APKs + update.json there (enabled by
+#                          default when pushing)
+#   --with-github          Enable creating/updating the GitHub release and
+#                          uploading release + debug APKs + update.json there
+#                          (default when pushing; kept for compatibility)
 #   --replace              Re-upload assets when the release already exists
 #                          (refused by default: published versions are immutable)
 #   --no-verify            Skip the post-publish download/checksum checks
-#   --no-push              Do not create/push the tag, touch GitCode or publish
-#                          update.json (implies --no-chengdu unless --chengdu)
+#   --no-push              Do not create/push the tag, touch GitCode/GitHub,
+#                          or publish update.json (implies --no-github unless
+#                          --with-github, and skips static-host mirror unless
+#                          explicitly enabled)
 #   --no-chengdu           Do not upload the APK / update.json to Chengdu
 #   --no-mirror-apk        Omit static-host APK URLs from update.json and skip
 #                          uploading APKs to the static host (still deploys
@@ -100,7 +107,8 @@ PRERELEASE=0
 REPLACE=0
 VERIFY=1
 DO_DEBUG=0
-DO_GITHUB=0
+DO_GITHUB=1
+GITHUB_EXPLICIT=0
 ALLOW_UNPINNED=0
 
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
@@ -130,7 +138,12 @@ while [[ $# -gt 0 ]]; do
         --min-supported) MIN_SUPPORTED=${2:?}; shift 2 ;;
         --prerelease)    PRERELEASE=1; shift ;;
         --no-build)      DO_BUILD=0; DO_DEBUG_BUILD=0; shift ;;
-        --no-push)       DO_PUSH=0; (( CHENGDU_EXPLICIT )) || DO_CHENGDU=0; shift ;;
+        --no-push)
+            DO_PUSH=0
+            (( CHENGDU_EXPLICIT )) || DO_CHENGDU=0
+            (( GITHUB_EXPLICIT )) || DO_GITHUB=0
+            shift
+            ;;
         --no-chengdu)    DO_CHENGDU=0; shift ;;
         --no-mirror-apk) DO_MIRROR_APK=0; shift ;;
         --chengdu)       DO_CHENGDU=1; CHENGDU_EXPLICIT=1; shift ;;
@@ -139,7 +152,8 @@ while [[ $# -gt 0 ]]; do
         --replace)       REPLACE=1; shift ;;
         --no-verify)     VERIFY=0; shift ;;
         --with-debug)    DO_DEBUG=1; shift ;;
-        --with-github)   DO_GITHUB=1; shift ;;
+        --no-github)     DO_GITHUB=0; GITHUB_EXPLICIT=0; shift ;;
+        --with-github)   DO_GITHUB=1; GITHUB_EXPLICIT=1; shift ;;
         -h|--help)       usage; exit 0 ;;
         *)               die "unknown option: $1 (try --help)" ;;
     esac
@@ -165,8 +179,8 @@ if (( DO_PUSH )) && [[ -z "$GITCODE_REPO" ]]; then
 fi
 if (( DO_GITHUB )); then
     (( DO_PUSH )) || die "--with-github requires pushing (drop --no-push)"
-    [[ -n "$GITHUB_REPO" ]] || die "GITHUB_REPO is unset and origin is not a GitHub remote"
-    command -v gh >/dev/null || die "--with-github needs the gh CLI"
+    [[ -n "$GITHUB_REPO" ]] || die "GITHUB_REPO is unset and origin is not a GitHub remote (pass --no-github to skip GitHub release)"
+    command -v gh >/dev/null || die "GitHub release publishing needs the gh CLI (install gh or pass --no-github)"
 fi
 if (( DO_CHENGDU )); then
     [[ -n "$CHENGDU_HOST" ]] || die "CHENGDU_HOST is unset (scripts/release.local.env)"
