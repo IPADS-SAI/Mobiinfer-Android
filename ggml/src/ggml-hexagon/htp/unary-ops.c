@@ -738,22 +738,8 @@ static __attribute__((noinline)) void hvx_gelu_f32_aa(uint8_t * dst, const uint8
     uint32_t i = 0;
     #pragma clang loop unroll(disable)
     for (; i + 4u <= nvec; i += 4u) {
-        HVX_Vector s0, s1, s2, s3;
-        hvx_vec_gelu_sig_f32x4(vsrc[i + 0], vsrc[i + 1], vsrc[i + 2], vsrc[i + 3], &s0, &s1, &s2, &s3);
-
-        // Reload vsrc before storing vdst so x0..x3 are not pinned across gelu_sig_f32x4 (0 HVX spills).
-        __asm__("" : "+r"(vsrc) : : "memory");
-        const HVX_Vector v_min_x = hvx_vec_splat_f32(-10.0f);
-        const HVX_Vector v_zero  = Q6_V_vzero();
-        const HVX_Vector x0 = vsrc[i + 0];
-        const HVX_Vector x1 = vsrc[i + 1];
-        const HVX_Vector x2 = vsrc[i + 2];
-        const HVX_Vector x3 = vsrc[i + 3];
-        const HVX_Vector y0 = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(x0, v_min_x), Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(x0, s0)), v_zero);
-        const HVX_Vector y1 = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(x1, v_min_x), Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(x1, s1)), v_zero);
-        const HVX_Vector y2 = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(x2, v_min_x), Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(x2, s2)), v_zero);
-        const HVX_Vector y3 = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(x3, v_min_x), Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(x3, s3)), v_zero);
-
+        HVX_Vector y0, y1, y2, y3;
+        hvx_vec_gelu_f32x4(vsrc[i + 0], vsrc[i + 1], vsrc[i + 2], vsrc[i + 3], &y0, &y1, &y2, &y3);
         vdst[i + 0] = y0;
         vdst[i + 1] = y1;
         vdst[i + 2] = y2;
