@@ -7,3 +7,5 @@
 70-sd-moe-llada2.patch
 80-ggml-hexagon-dma64.patch
 85-ggml-sched-inplace-view.patch
+90-ggml-hexagon-memory-policy.patch
+95-hexagon-weight-budget.patch

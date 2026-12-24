@@ -143,6 +143,12 @@ struct imagegen_moe_params {
 IMAGEGEN_API imagegen_ctx * imagegen_init_with_moe(const imagegen_params * params,
                                                    const struct imagegen_moe_params * moe);
 
+// Same ABI for existing callers. The optional override is consumed on first
+// Hexagon registration, before the model (with or without MoE) is initialized.
+IMAGEGEN_API imagegen_ctx * imagegen_init_with_mbuf(const imagegen_params * params,
+                                                    const struct imagegen_moe_params * moe,
+                                                    const char * hexagon_mbuf);
+
 IMAGEGEN_API void imagegen_free(imagegen_ctx * ctx);
 
 // Generates one image and writes it as PNG to out_png_path.

@@ -323,6 +323,7 @@ Java_com_mobiinfer_demo_ImageEngine_nativeInit(
     const std::string tok   = jstringToStdString(env, tokenizerPath);
     const std::string be    = jstringToStdString(env, backend);
     const std::string arch  = jstringToStdString(env, hexagonArch);
+    const std::string mbuf  = mobiinfer::android_prop_get("debug.mobiinfer.sd_hexagon_mbuf");
 
     if (model.empty()) {
         g_last_error = "diffusion model path is empty";
@@ -348,12 +349,13 @@ Java_com_mobiinfer_demo_ImageEngine_nativeInit(
     params.on_load_step         = step_trampoline;
     params.on_load_step_user_data = nullptr;
 
-    LOG_I("imagegen init: dit=%s te=%s vae=%s tok=%s threads=%d backend=%s arch=%s",
+    LOG_I("imagegen init: dit=%s te=%s vae=%s tok=%s threads=%d backend=%s arch=%s mbuf=%s",
           model.c_str(), llm.c_str(), vae.c_str(), tok.c_str(), nThreads, be.c_str(),
-          arch.empty() ? "auto" : arch.c_str());
+          arch.empty() ? "auto" : arch.c_str(),
+          mbuf.empty() ? "default" : mbuf.c_str());
 
     try {
-        g_ctx = imagegen_init(&params);
+        g_ctx = imagegen_init_with_mbuf(&params, nullptr, mbuf.c_str());
     } catch (const std::exception & e) {
         g_last_error = e.what();
         LOG_E("imagegen initialization failed: %s", g_last_error.c_str());
@@ -431,6 +433,7 @@ Java_com_mobiinfer_demo_ImageEngine_nativeInitEx(
         const std::string tok   = jstringToStdString(env, tokenizerPath);
         const std::string be    = jstringToStdString(env, backend);
         const std::string arch  = jstringToStdString(env, hexagonArch);
+        const std::string mbuf  = mobiinfer::android_prop_get("debug.mobiinfer.sd_hexagon_mbuf");
         if (model.empty()) {
             g_last_error = "diffusion model path is empty";
             return JNI_FALSE;
@@ -493,7 +496,13 @@ Java_com_mobiinfer_demo_ImageEngine_nativeInitEx(
             moe.moe_session  = sess;
         }
 
-        g_ctx = imagegen_init_with_moe(&params, &moe);
+        LOG_I("imagegen initEx: dit=%s te=%s vae=%s tok=%s conn=%s threads=%d backend=%s arch=%s mbuf=%s",
+              model.c_str(), llm.c_str(), vae.c_str(), tok.c_str(), conn.c_str(),
+              nThreads, be.c_str(),
+              arch.empty() ? "auto" : arch.c_str(),
+              mbuf.empty() ? "default" : mbuf.c_str());
+
+        g_ctx = imagegen_init_with_mbuf(&params, &moe, mbuf.c_str());
         if (g_ctx == nullptr) {
             release_context_and_moe();
             g_last_error = "imagegen_init_with_moe failed";

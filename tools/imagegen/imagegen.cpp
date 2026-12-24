@@ -312,13 +312,21 @@ imagegen_ctx * imagegen_init(const imagegen_params * params) {
 
 imagegen_ctx * imagegen_init_with_moe(const imagegen_params * params,
                                        const struct imagegen_moe_params * moe) {
+    return imagegen_init_with_mbuf(params, moe, nullptr);
+}
+
+imagegen_ctx * imagegen_init_with_mbuf(const imagegen_params * params,
+                                        const struct imagegen_moe_params * moe,
+                                        const char * hexagon_mbuf) {
     if (params == nullptr || params->diffusion_model_path == nullptr) {
         return nullptr;
     }
 
-    // Before new_sd_ctx(): scope any Hexagon arch hint to sdcpp's vendored
-    // ggml-hexagon backend instead of mutating process-global GGML_HEXAGON_ARCH.
+    // Before new_sd_ctx(): scope any Hexagon arch and mbuf hints to sdcpp's
+    // vendored ggml-hexagon backend instead of mutating process-global
+    // GGML_HEXAGON_ARCH / GGML_HEXAGON_MBUF.
     sd_set_hexagon_arch(params->hexagon_arch);
+    sd_set_hexagon_mbuf(hexagon_mbuf);
 
     // Before new_sd_ctx(): the weight accounting, the backend setup and the
     // tokenizer/version detection all log while the context is being built.
