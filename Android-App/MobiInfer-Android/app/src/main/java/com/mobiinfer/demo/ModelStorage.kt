@@ -227,6 +227,14 @@ object ModelStorage {
     fun imageTokenizerPath(context: Context, model: ModelInfo): String? =
         imageExtraPath(context, model, 2)
 
+    /** Optional LLaDA-Image connectors bundle (extraFiles index 3). */
+    fun imageConnectorsPath(context: Context, model: ModelInfo): String? =
+        imageExtraPath(context, model, 3)
+
+    /** Optional external MoE expert manifest (extraFiles index 4). */
+    fun imageMoeManifestPath(context: Context, model: ModelInfo): String? =
+        imageExtraPath(context, model, 4)
+
     private fun imageExtraPath(context: Context, model: ModelInfo, index: Int): String? {
         val name = model.extraFiles.getOrNull(index) ?: return null
         return extraFilePath(context, name).absolutePath
@@ -239,20 +247,38 @@ object ModelStorage {
     fun extraFilePath(context: Context, name: String): File =
         File(sharedExtraDir(context), name)
 
-    /** True when [name] is present on disk and not still being written. */
-    fun hasExtraFile(context: Context, name: String): Boolean {
-        val f = extraFilePath(context, name)
-        return f.isFile && f.length() > 0L && !File(f.path + ".part").exists()
+    /** True when [name] is present on disk, not still being written, and matches pinned size when known. */
+    fun hasExtraFile(context: Context, name: String): Boolean =
+        hasExtraFile(context, name, expectedExtraFileBytes(name))
+
+    /** True when [name] is present on disk, complete, and matches [expectedBytes] when positive. */
+    fun hasExtraFile(context: Context, name: String, expectedBytes: Long?): Boolean =
+        isCompleteExtraFile(extraFilePath(context, name), expectedBytes)
+
+    /** True when [model] has claimed [name] (downloaded it, or it was adopted) and matches pinned size when known. */
+    fun hasExtraFile(context: Context, model: ModelInfo, name: String): Boolean =
+        hasExtraFile(context, name, model.extraFileBytes[name] ?: expectedExtraFileBytes(name)) &&
+            ModelPrefsStore.isExtraFileOwned(context, model.id, name)
+
+    internal fun expectedExtraFileBytes(name: String): Long? {
+        val sizes = ModelInfo.ALL_KNOWN_MODELS
+            .mapNotNull { it.extraFileBytes[name] }
+            .filter { it > 0L }
+            .distinct()
+        return sizes.singleOrNull()
     }
 
-    /** True when [model] has claimed [name] (downloaded it, or it was adopted). */
-    fun hasExtraFile(context: Context, model: ModelInfo, name: String): Boolean =
-        hasExtraFile(context, name) && ModelPrefsStore.isExtraFileOwned(context, model.id, name)
+    internal fun isCompleteExtraFile(file: File, expectedBytes: Long? = null): Boolean {
+        if (!file.isFile || File(file.path + ".part").exists()) return false
+        val len = file.length()
+        if (len <= 0L) return false
+        return expectedBytes == null || expectedBytes <= 0L || len == expectedBytes
+    }
 
     internal fun adoptIfAlreadyInstalled(context: Context, model: ModelInfo, name: String) {
         if (ModelPrefsStore.isExtraFileOwned(context, model.id, name)) return
         if (liveSharedDownloads.contains(name)) return
-        if (!hasExtraFile(context, name)) return
+        if (!hasExtraFile(context, name, model.extraFileBytes[name] ?: expectedExtraFileBytes(name))) return
         ModelPrefsStore.claimExtraFile(context, model, name)
         Log.i(TAG, "Adopted shared $name for ${model.id}: already installed")
     }
@@ -264,7 +290,8 @@ object ModelStorage {
     fun sharedExtraBytes(context: Context, model: ModelInfo): Long =
         model.extraFiles.sumOf { name ->
             val f = extraFilePath(context, name)
-            if (hasExtraFile(context, name)) f.length() else 0L
+            val expected = model.extraFileBytes[name] ?: expectedExtraFileBytes(name)
+            if (hasExtraFile(context, name, expected)) f.length() else 0L
         }
 
     /** Bytes [model] still has to fetch; drives the download progress bar. */
@@ -330,12 +357,12 @@ object ModelStorage {
      * shared location. Runs under the cross-process download lock.
      */
     internal fun adoptLegacyExtraFile(context: Context, model: ModelInfo, name: String): Boolean {
+        val expected = model.extraFileBytes[name] ?: expectedExtraFileBytes(name)
         val shared = extraFilePath(context, name)
-        if (hasExtraFile(context, name)) {
+        if (hasExtraFile(context, name, expected)) {
             ModelPrefsStore.claimExtraFile(context, model, name)
             return true
         }
-        val expected = model.extraFileBytes[name]
         val legacy = File(modelDirFor(context, model), name)
         if (!legacy.isFile || legacy.length() == 0L) return false
         if (expected != null && legacy.length() != expected) return false
@@ -348,7 +375,7 @@ object ModelStorage {
                 legacy.delete()
                 Log.i(TAG, "Copied $name from ${model.id}/ into shared/")
             }
-            val ok = hasExtraFile(context, name)
+            val ok = hasExtraFile(context, name, expected)
             if (ok) ModelPrefsStore.claimExtraFile(context, model, name)
             ok
         } catch (e: Exception) {
@@ -760,7 +787,8 @@ object ModelStorage {
         val bytes = if (model.isImage) {
             ownDownloadedBytes(context, model) + model.extraFiles.sumOf { name ->
                 val file = extraFilePath(context, name)
-                if (hasExtraFile(context, name)) file.length() else File(file.path + ".tmp").length()
+                val expected = model.extraFileBytes[name] ?: expectedExtraFileBytes(name)
+                if (hasExtraFile(context, name, expected)) file.length() else File(file.path + ".tmp").length()
             }
         } else {
             partial

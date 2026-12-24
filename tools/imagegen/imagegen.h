@@ -1,6 +1,6 @@
 #pragma once
 
-// Thin wrapper around the sdcpp-hexagon fork of stable-diffusion.cpp for
+// Thin wrapper around upstream stable-diffusion.cpp plus patches/sdcpp for
 // text-to-image generation on Qualcomm Hexagon (HTP/NPU).
 //
 // This fork vendors its own (patched) ggml with the ggml-hexagon backend, so
@@ -113,6 +113,10 @@ struct imagegen_gen_params {
     // header. Issued right before on_step.
     imagegen_preview_cb on_preview;
     void * on_preview_user_data;
+
+    // Appended at end of struct to preserve C ABI field offsets for existing callers.
+    int vae_tile_size;                 // <=0 -> sdcpp default (256 px)
+    float vae_tile_overlap;            // <=0 -> sdcpp default (0.5f)
 };
 
 // Progress callback: called once before generation starts (step negotiated by
@@ -128,6 +132,27 @@ IMAGEGEN_API void imagegen_set_trace_callback(imagegen_trace_cb cb, void * user_
 
 // Loads the model. Returns NULL on failure.
 IMAGEGEN_API imagegen_ctx * imagegen_init(const imagegen_params * params);
+
+// Optional MoE / connectors extension (keeps imagegen_params ABI unchanged).
+// When moe is NULL or moe->provider == NULL or moe->mode == 0, behaves identically
+// to imagegen_init() with zero external provider calls.
+struct sd_moe_provider_v1;
+struct imagegen_moe_params {
+    const char * embeddings_connectors_path;       // optional (required for LLaDA-Image)
+    uint32_t moe_mode;                             // 0=off, 1=auto, 2=required
+    uint32_t reserved;
+    const struct sd_moe_provider_v1 * moe_provider;
+    void * moe_session;
+};
+IMAGEGEN_API imagegen_ctx * imagegen_init_with_moe(const imagegen_params * params,
+                                                   const struct imagegen_moe_params * moe);
+
+// Same ABI for existing callers. The optional override is consumed on first
+// Hexagon registration, before the model (with or without MoE) is initialized.
+IMAGEGEN_API imagegen_ctx * imagegen_init_with_mbuf(const imagegen_params * params,
+                                                    const struct imagegen_moe_params * moe,
+                                                    const char * hexagon_mbuf);
+
 IMAGEGEN_API void imagegen_free(imagegen_ctx * ctx);
 
 // Generates one image and writes it as PNG to out_png_path.

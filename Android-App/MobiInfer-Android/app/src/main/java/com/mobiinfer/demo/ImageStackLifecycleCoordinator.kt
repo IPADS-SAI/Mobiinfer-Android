@@ -59,6 +59,8 @@ internal class ImageStackLifecycleCoordinator(
         private set
     var loadedImageModelId: String? = null
         private set
+    var loadedImageSessionKey: String? = null
+        private set
     var lastImageStartAt: Long = 0L
         private set
     @Volatile
@@ -101,8 +103,8 @@ internal class ImageStackLifecycleCoordinator(
      * on the active native generation thread.
      */
     fun releaseImageEngine() {
-        if (isImageJobActive() || imageEngine?.isGenerating == true) {
-            CriticalLog.log("image", "release deferred: a draw is still running")
+        if (isImageJobActive() || imageEngine?.isGenerating == true || ImageLocalApiController.isRunning) {
+            CriticalLog.log("image", "release deferred: a draw or Image API server is still running")
             pendingImageRelease = true
             return
         }
@@ -165,11 +167,22 @@ internal class ImageStackLifecycleCoordinator(
             if (it.isDestroyed) ImageEngine.getInstance(ctx).also { fresh -> imageEngine = fresh } else it
         }
         imageEngine = engine
+        if (ImageLocalApiController.isBusy || engine.isGenerating || engine.state.value is ImageState.LoadingModel) {
+            CriticalLog.log("image", "prepareImageEngine aborted: Image Local API is actively using ImageEngine")
+            lastImagePreparationError = activity.getString(R.string.image_api_busy_interactive_conflict)
+            return null
+        }
         val inError = engine.state.value is ImageState.Error
+        val connectorsPath = ModelStorage.imageConnectorsPath(ctx, imageModel)
+        val moeManifestPath = ModelStorage.imageMoeManifestPath(ctx, imageModel)
+        val moeMode = 0 // remains off by default until a validated LLaDA-Image pack is selected
+        val moeBackend = "cpu"
+        val backend = "diffusion=HTP0,te=HTP0,vae=HTP0"
+        val requestedSessionKey = "${imageModel.id}|mode=$moeMode|backend=$backend|moe=$moeBackend|manifest=${moeManifestPath.orEmpty()}"
         val reusable = isEngineContextReusable(
             isLoadedFlag = isImageModelLoaded,
-            loadedModelId = loadedImageModelId,
-            requestedModelId = imageModel.id,
+            loadedModelId = loadedImageSessionKey ?: loadedImageModelId,
+            requestedModelId = requestedSessionKey,
             engineIsLoaded = engine.isLoaded,
             isInErrorState = inError,
         )
@@ -184,6 +197,7 @@ internal class ImageStackLifecycleCoordinator(
         }
         isImageModelLoaded = false
         loadedImageModelId = null
+        loadedImageSessionKey = null
 
         if (shouldUnloadChatModelFor(imageModel)) {
             unloadChatModelForImage()
@@ -199,6 +213,7 @@ internal class ImageStackLifecycleCoordinator(
         engine.setProgressListener(loadToken, loadUi)
 
         val loadStart = SystemClock.elapsedRealtime()
+        ImageLocalApiController.beginInteractiveEngineSession()
         val ok = try {
             withContext(Dispatchers.IO) {
                 engine.loadModel(
@@ -207,10 +222,15 @@ internal class ImageStackLifecycleCoordinator(
                     vaePath = LlamaEngine.imageVaePath(ctx, imageModel),
                     tokenizerPath = LlamaEngine.imageTokenizerPath(ctx, imageModel),
                     nThreads = 0,
-                    backend = "diffusion=HTP0,te=HTP0,vae=HTP0",
+                    backend = backend,
+                    connectorsPath = connectorsPath,
+                    moeManifestPath = moeManifestPath,
+                    moeMode = moeMode,
+                    moeBackend = moeBackend,
                 )
             }
         } finally {
+            ImageLocalApiController.endInteractiveEngineSession()
             engine.setProgressListener(loadToken, null)
             loadUi.stop()
         }
@@ -222,6 +242,7 @@ internal class ImageStackLifecycleCoordinator(
         if (ok) {
             isImageModelLoaded = true
             loadedImageModelId = imageModel.id
+            loadedImageSessionKey = requestedSessionKey
         } else {
             Log.e(TAG, "Image model load failed: ${engine.lastError}")
             lastImagePreparationError = engine.lastError ?: activity.getString(R.string.image_load_failed)

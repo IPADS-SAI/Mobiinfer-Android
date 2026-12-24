@@ -29,6 +29,14 @@ enum class RuntimeBackend {
  * usable by the mobile Vulkan GPU or ARM CPU backend instead of HTP-tiled
  * expert packs.
  */
+data class ExtraFileSource(
+    val msRepo: String? = null,
+    val hfRepo: String? = null,
+    val msBranch: String = "master",
+    val hfBranch: String = "main",
+    val remotePath: String,
+)
+
 data class StandardWeightVariant(
     val msRepo: String,
     val hfRepo: String? = null,
@@ -194,6 +202,11 @@ data class ModelInfo(
      * re-fetching them on every run.
      */
     val extraFileBytes: Map<String, Long> = emptyMap(),
+    /**
+     * Optional per-file remote repo/path overrides for [extraFiles] when an
+     * image model pulls its text encoder or VAE from separate upstream repos.
+     */
+    val extraFileSources: Map<String, ExtraFileSource> = emptyMap(),
     /**
      * Default denoising step count for a text-to-image checkpoint, tied to how
      * the diffusion transformer was trained (8 for the turbo build, 4 for the
@@ -792,7 +805,7 @@ data class ModelInfo(
                 totalBytes = 3_333_461_920L
             ),
             // MOSS-Image text-to-image, fp16 4-step distill (best quality).
-            // Runs on the Hexagon NPU via the sdcpp-hexagon fork (libimagegen).
+            // Runs on the Hexagon NPU via stable-diffusion.cpp (libimagegen).
             // ggufFileName is the DiT; extraFiles carry the text encoder, VAE
             // and tokenizer, which are stored once per app and shared with the
             // q4 variant below.
@@ -836,6 +849,72 @@ data class ModelInfo(
                     "qwen3.5-9b-q4km.gguf" to 5_680_522_464L,
                     "flux2-vae.safetensors" to 336_211_292L,
                     "tokenizer.json" to 19_989_325L
+                )
+            ),
+            // Krea 2 Turbo Q4_K_M (8-step distilled text-to-image, #366).
+            // Built into upstream stable-diffusion.cpp (VERSION_KREA2). Uses
+            // Qwen3-VL-4B (built-in tokenizer, no external tokenizer.json) and
+            // Wan 2.1 VAE, shared with Krea 2 Raw below.
+            ModelInfo(
+                id = "sd-krea2-turbo-q4",
+                displayName = "Krea 2 Turbo Q4 (8-step)",
+                descriptionResName = "model_desc_krea2_turbo_q4",
+                ggufFileName = "Krea-2-Turbo-Q4_K_M.gguf",
+                ggufRemoteName = "TURBO/Krea-2-Turbo-Q4_K_M.gguf",
+                hfRepo = "realrebelai/KREA-2_GGUFs",
+                extraFiles = listOf(
+                    "Qwen3VL-4B-Instruct-Q4_K_M.gguf",
+                    "wan_2.1_vae.safetensors"
+                ),
+                ggufBytes = 7_216_993_376L,
+                defaultSteps = 8,
+                defaultCfg = 1.0f,
+                extraFileBytes = mapOf(
+                    "Qwen3VL-4B-Instruct-Q4_K_M.gguf" to 2_497_281_664L,
+                    "wan_2.1_vae.safetensors" to 253_815_318L
+                ),
+                extraFileSources = mapOf(
+                    "Qwen3VL-4B-Instruct-Q4_K_M.gguf" to ExtraFileSource(
+                        msRepo = "Qwen/Qwen3-VL-4B-Instruct-GGUF",
+                        hfRepo = "Qwen/Qwen3-VL-4B-Instruct-GGUF",
+                        remotePath = "Qwen3VL-4B-Instruct-Q4_K_M.gguf"
+                    ),
+                    "wan_2.1_vae.safetensors" to ExtraFileSource(
+                        hfRepo = "Comfy-Org/Wan_2.1_ComfyUI_repackaged",
+                        remotePath = "split_files/vae/wan_2.1_vae.safetensors"
+                    )
+                )
+            ),
+            // Krea 2 Raw Q4_K_M (28-step higher quality, #366). Shares the
+            // Qwen3-VL-4B text encoder and Wan 2.1 VAE with Krea 2 Turbo.
+            ModelInfo(
+                id = "sd-krea2-raw-q4",
+                displayName = "Krea 2 Raw Q4 (28-step)",
+                descriptionResName = "model_desc_krea2_raw_q4",
+                ggufFileName = "Krea-2-Base-Q4_K_M.gguf",
+                ggufRemoteName = "BASE/Krea-2-Base-Q4_K_M.gguf",
+                hfRepo = "realrebelai/KREA-2_GGUFs",
+                extraFiles = listOf(
+                    "Qwen3VL-4B-Instruct-Q4_K_M.gguf",
+                    "wan_2.1_vae.safetensors"
+                ),
+                ggufBytes = 7_259_460_832L,
+                defaultSteps = 28,
+                defaultCfg = 4.0f,
+                extraFileBytes = mapOf(
+                    "Qwen3VL-4B-Instruct-Q4_K_M.gguf" to 2_497_281_664L,
+                    "wan_2.1_vae.safetensors" to 253_815_318L
+                ),
+                extraFileSources = mapOf(
+                    "Qwen3VL-4B-Instruct-Q4_K_M.gguf" to ExtraFileSource(
+                        msRepo = "Qwen/Qwen3-VL-4B-Instruct-GGUF",
+                        hfRepo = "Qwen/Qwen3-VL-4B-Instruct-GGUF",
+                        remotePath = "Qwen3VL-4B-Instruct-Q4_K_M.gguf"
+                    ),
+                    "wan_2.1_vae.safetensors" to ExtraFileSource(
+                        hfRepo = "Comfy-Org/Wan_2.1_ComfyUI_repackaged",
+                        remotePath = "split_files/vae/wan_2.1_vae.safetensors"
+                    )
                 )
             )
         )

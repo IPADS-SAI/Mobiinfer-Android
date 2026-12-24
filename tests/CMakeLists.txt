@@ -553,6 +553,33 @@ if (Python3_Interpreter_FOUND)
         ENVIRONMENT "LLAMA_TEST_MOE_PROFILE_BIN=$<TARGET_FILE:test-moe-profile>")
 endif()
 
+# Small generated GGUFs exercise production decode without downloading weights.
+if (Python3_Interpreter_FOUND AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING)
+    set(moe_runtime_cases
+        prefetch-threshold production-decode production-decode-manifest-mismatch
+        graph-recovery-abort graph-recovery-short-read
+        pressure-release pressure-restore pressure-idle-pool
+        resize-widths resize-partial-failure resize-rebuild-failure)
+    # The scheduler fault injector interposes a symbol from shared libggml.
+    if (BUILD_SHARED_LIBS)
+        list(APPEND moe_runtime_cases graph-recovery-scheduler-failure)
+    endif()
+    foreach(case IN LISTS moe_runtime_cases)
+        set(probe test-moe-${case})
+        add_executable(${probe} ${probe}.cpp)
+        target_compile_features(${probe} PRIVATE cxx_std_17)
+        target_link_libraries(${probe} PRIVATE llama ggml)
+        if (case STREQUAL "graph-recovery-scheduler-failure")
+            set_target_properties(${probe} PROPERTIES ENABLE_EXPORTS ON)
+            target_link_libraries(${probe} PRIVATE ${CMAKE_DL_LIBS})
+        endif()
+        llama_test_cmd("${Python3_EXECUTABLE}" NAME ${probe}
+            ARGS -B "${CMAKE_CURRENT_SOURCE_DIR}/run-moe-runtime.py"
+            --probe $<TARGET_FILE:${probe}> --case ${case})
+        set_tests_properties(${probe} PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
+    endforeach()
+endif()
+
 # Pure graph-side MoE routing topology & execution-path priority tests.
 add_executable(test-moe-route test-moe-route.cpp)
 target_include_directories(test-moe-route PRIVATE ${PROJECT_SOURCE_DIR}/src)
@@ -921,3 +948,13 @@ target_include_directories(test-hexagon-config PRIVATE
     ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp)
 llama_test(test-hexagon-config)
 set_tests_properties(test-hexagon-config PROPERTIES TIMEOUT 30)
+
+# Standalone SDCPP MoE bridge runtime tests (links mobi_moe_runtime + ggml only, no llama).
+add_executable(test-mobi-moe-bridge test-mobi-moe-bridge.cpp)
+target_compile_features(test-mobi-moe-bridge PRIVATE cxx_std_17)
+target_include_directories(test-mobi-moe-bridge PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/moe
+    ${PROJECT_SOURCE_DIR}/vendor)
+target_link_libraries(test-mobi-moe-bridge PRIVATE mobi_moe_runtime ggml)
+llama_test(test-mobi-moe-bridge)
+set_tests_properties(test-mobi-moe-bridge PROPERTIES TIMEOUT 30)

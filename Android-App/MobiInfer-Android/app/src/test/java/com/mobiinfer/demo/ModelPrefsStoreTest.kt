@@ -757,4 +757,103 @@ class ModelPrefsStoreTest {
         assertTrue(ModelPrefsStore.isResidualAdapterEnabled(prefs, "q2k-full"))
         assertFalse(ModelPrefsStore.isResidualAdapterEnabled(prefs, "minicpm5-15b-a2.5b-q40"))
     }
+
+    @Test
+    fun imageApiPortDefaultsValidationAndCollisionGuard() {
+        assertEquals("image_api_port", ModelPrefsStore.KEY_IMAGE_API_PORT)
+        assertEquals("image_api_lan_enabled", ModelPrefsStore.KEY_IMAGE_API_LAN_ENABLED)
+        assertEquals(8081, ModelPrefsStore.DEFAULT_IMAGE_API_PORT)
+
+        val prefs = FakeSharedPreferences()
+        // Defaults to 8081 (LLM defaults to 8080) and loopback-only (LAN disabled).
+        assertEquals(8081, ModelPrefsStore.getImageApiPort(prefs))
+        assertFalse(ModelPrefsStore.isImageApiLanEnabled(prefs))
+
+        // Valid custom port persists cleanly.
+        assertTrue(ModelPrefsStore.setImageApiPort(prefs, 9091))
+        assertEquals(9091, ModelPrefsStore.getImageApiPort(prefs))
+
+        // Out-of-range ports rejected without overwriting stored port.
+        assertFalse(ModelPrefsStore.setImageApiPort(prefs, 80))
+        assertFalse(ModelPrefsStore.setImageApiPort(prefs, 1023))
+        assertFalse(ModelPrefsStore.setImageApiPort(prefs, 65536))
+        assertEquals(9091, ModelPrefsStore.getImageApiPort(prefs))
+
+        // Collision with configured LLM API port (8080) or active LLM port rejected.
+        assertFalse(ModelPrefsStore.setImageApiPort(prefs, 8080))
+        assertFalse(ModelPrefsStore.setImageApiPort(prefs, 9092, activeLlmPort = 9092))
+        assertEquals(9091, ModelPrefsStore.getImageApiPort(prefs))
+
+        // If LLM port is moved to 8081, unset Image API port avoids colliding automatically.
+        val collidingPrefs = FakeSharedPreferences()
+        assertTrue(ModelPrefsStore.setLocalApiPort(collidingPrefs, 8081))
+        assertEquals(8082, ModelPrefsStore.getImageApiPort(collidingPrefs))
+
+        // validateImageApiPort reports exact validation outcomes.
+        val blankOk = ModelPrefsStore.validateImageApiPort("", llmApiPort = 8080)
+        assertEquals(8081, blankOk.port)
+        assertEquals(ModelPrefsStore.ImageApiPortValidation.VALID, blankOk.status)
+
+        val blankCollision = ModelPrefsStore.validateImageApiPort("   ", llmApiPort = 8081)
+        assertEquals(null, blankCollision.port)
+        assertEquals(ModelPrefsStore.ImageApiPortValidation.COLLIDES_WITH_LLM, blankCollision.status)
+
+        val explicitCollision = ModelPrefsStore.validateImageApiPort("8080", llmApiPort = 8080)
+        assertEquals(null, explicitCollision.port)
+        assertEquals(ModelPrefsStore.ImageApiPortValidation.COLLIDES_WITH_LLM, explicitCollision.status)
+
+        val badRange = ModelPrefsStore.validateImageApiPort("70000", llmApiPort = 8080)
+        assertEquals(null, badRange.port)
+        assertEquals(ModelPrefsStore.ImageApiPortValidation.INVALID_RANGE, badRange.status)
+
+        val nonNumeric = ModelPrefsStore.validateImageApiPort("abc", llmApiPort = 8080)
+        assertEquals(null, nonNumeric.port)
+        assertEquals(ModelPrefsStore.ImageApiPortValidation.INVALID_RANGE, nonNumeric.status)
+
+        // LAN toggle persists independently from LLM LAN toggle.
+        ModelPrefsStore.setImageApiLanEnabled(prefs, true)
+        assertTrue(ModelPrefsStore.isImageApiLanEnabled(prefs))
+        assertFalse(ModelPrefsStore.isLocalApiLanEnabled(prefs))
+
+        // Bidirectional LLM -> Image port collision guard.
+        assertEquals(8081, ModelPrefsStore.llmPortConflictsWithImageApi(8081, configuredImagePort = 8081, runningImagePort = 0))
+        assertEquals(9095, ModelPrefsStore.llmPortConflictsWithImageApi(9095, configuredImagePort = 8081, runningImagePort = 9095))
+        assertEquals(null, ModelPrefsStore.llmPortConflictsWithImageApi(8080, configuredImagePort = 8081, runningImagePort = 9095))
+    }
+
+    @Test
+    fun visionResolutionPresetDefaultsHighResPersistsLiveAndFallsBackSafely() {
+        val prefs = FakeSharedPreferences()
+        assertEquals("vision_resolution_max_tokens", ModelPrefsStore.KEY_VISION_RESOLUTION_MAX_TOKENS)
+        assertEquals(1024, ModelPrefsStore.DEFAULT_VISION_RESOLUTION_MAX_TOKENS)
+
+        // Fresh install defaults to High-Res (1024) so existing accuracy/grounding never regresses.
+        assertEquals(VisionResolutionPreset.HIGH_RES, ModelPrefsStore.getVisionResolutionPreset(prefs))
+
+        // Switching across presets persists exact maxTokens and never flags runtime model reload.
+        assertEquals(
+            VisionResolutionPreset.BALANCED,
+            ModelPrefsStore.setVisionResolutionPreset(prefs, VisionResolutionPreset.BALANCED)
+        )
+        assertEquals(512, prefs.getInt(ModelPrefsStore.KEY_VISION_RESOLUTION_MAX_TOKENS, -1))
+        assertEquals(VisionResolutionPreset.BALANCED, ModelPrefsStore.getVisionResolutionPreset(prefs))
+        assertFalse(
+            "Vision resolution updates live and must not mark runtime reload",
+            ModelPrefsStore.consumeRuntimeReloadPending(prefs)
+        )
+
+        assertEquals(
+            VisionResolutionPreset.FAST,
+            ModelPrefsStore.setVisionResolutionPreset(prefs, VisionResolutionPreset.FAST)
+        )
+        assertEquals(256, prefs.getInt(ModelPrefsStore.KEY_VISION_RESOLUTION_MAX_TOKENS, -1))
+        assertEquals(VisionResolutionPreset.FAST, ModelPrefsStore.getVisionResolutionPreset(prefs))
+
+        // Unknown / corrupted stored values fall back cleanly to default HIGH_RES (1024).
+        prefs.edit().putInt(ModelPrefsStore.KEY_VISION_RESOLUTION_MAX_TOKENS, 999).apply()
+        assertEquals(VisionResolutionPreset.HIGH_RES, ModelPrefsStore.getVisionResolutionPreset(prefs))
+
+        prefs.edit().putString(ModelPrefsStore.KEY_VISION_RESOLUTION_MAX_TOKENS, "corrupt").apply()
+        assertEquals(VisionResolutionPreset.HIGH_RES, ModelPrefsStore.getVisionResolutionPreset(prefs))
+    }
 }

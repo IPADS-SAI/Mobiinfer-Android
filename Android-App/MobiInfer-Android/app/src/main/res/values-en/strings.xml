@@ -70,6 +70,31 @@
     <string name="local_api_invalid_port">Port must be between 1024 and 65535.</string>
     <string name="local_api_load_failed">Model load failed. Check the model files.</string>
     <string name="local_api_start_failed">Could not start the local API. Make sure port %1$d is available.</string>
+    <string name="config_section_image_api">Image API Server</string>
+    <string name="image_api_title">Image Generation Local API</string>
+    <string name="image_api_port_hint">Port (1024–65535, default 8081)</string>
+    <string name="image_api_generate_key">Generate</string>
+    <string name="image_api_key_generated">Generated a random API key</string>
+    <string name="image_api_copy_curl">Copy curl</string>
+    <string name="image_api_curl_copied">Image API curl command copied</string>
+    <string name="image_api_busy">Generating…</string>
+    <string name="image_api_model_ready">Ready: %1$s (%2$d installed, works without LLM loaded)</string>
+    <string name="image_api_model_loaded">Warm in RAM: %1$s (%2$d installed)</string>
+    <string name="image_api_model_missing">Download at least one image generation model first.</string>
+    <string name="image_api_port_collision">Port cannot match the LLM Local API port (%1$d).</string>
+    <string name="local_api_port_collision">Port cannot match the Image Local API port (%1$d).</string>
+    <string name="image_api_busy_interactive_conflict">Image Local API is currently generating an image; please retry shortly.</string>
+    <string name="image_api_start_failed">Could not start the Image API. Make sure port %1$d is available.</string>
+    <string name="image_api_stopped_toast">Image Local API stopped and engine released</string>
+    <string name="image_api_connect_details_lan">Computers on the same Wi-Fi can call http://%1$s:%2$d/v1/images/generations directly (or via USB: adb forward tcp:%2$d tcp:%2$d)</string>
+    <string name="image_api_notification_channel_name">Image Local API Server</string>
+    <string name="image_api_notification_channel_desc">Keeps the Image Generation Local API server responsive in the background with a 1-tap Stop action</string>
+    <string name="image_api_notification_title">MobiInfer Image API</string>
+    <string name="image_api_notif_generating">Generating image… · %1$d reqs</string>
+    <string name="image_api_notif_idle_count">Idle · %1$d reqs</string>
+    <string name="image_api_capsule_idle">Image API %1$s · Idle</string>
+    <string name="image_api_capsule_idle_count">Image API %1$s · Idle · %2$d reqs</string>
+    <string name="image_api_capsule_generating">Image API %1$s · Generating</string>
     <string name="model_desc_v47_npu">On-device Hexagon multimodal model; one-tap download of the main model, vision weights, DSpark draft and all 40 expert layers (35B-A3B)</string>
     <!-- Keys not listed here fall back to values/strings.xml (Chinese default).
          Preset English disclaimer and other strings that are already English,
@@ -96,6 +121,17 @@
     <string name="image_scale_value">%.1f×</string>
     <string name="image_scale_min">0.1×</string>
     <string name="image_scale_max">1.0×</string>
+    <string name="vision_res_title">Vision resolution</string>
+    <string name="vision_res_description">Caps vision tokens per image. 512 is ~2× faster, 256 is ~3.5× faster, and 1024 preserves fine text &amp; OCR detail. Applies live without reloading.</string>
+    <string name="vision_res_preset_fast">Fast · 256</string>
+    <string name="vision_res_preset_balanced">Balanced · 512</string>
+    <string name="vision_res_preset_high">High-Res · 1024</string>
+    <string name="vision_res_tier_fast">Fast</string>
+    <string name="vision_res_tier_balanced">Balanced</string>
+    <string name="vision_res_tier_high">High-Res OCR</string>
+    <string name="vision_res_hint_fast">Fast (~3.5× faster): best for quick scene recognition and Q&amp;A</string>
+    <string name="vision_res_hint_balanced">Balanced (~2× faster): fast and clear for everyday photos and charts</string>
+    <string name="vision_res_hint_high">High-Res OCR (default): maximum visual detail for documents, screenshots, and small text</string>
     <string name="image_info_scaled">Original %1$d × %2$d · Input %3$d × %4$d (%5$d KB)</string>
     <string name="status_uninitialized">Not initialized — download or load a model</string>
     <string name="status_initializing">Initializing…</string>
@@ -463,6 +499,8 @@
     <string name="image_error">Error: %1$s</string>
     <string name="model_desc_moss_fp16">MOSS-Image text-to-image, FP16 4-step distill (best quality, ~16GB)</string>
     <string name="model_desc_moss_q4">MOSS-Image text-to-image, Q4 8-step (smaller/faster, ~9GB)</string>
+    <string name="model_desc_krea2_turbo_q4">Krea 2 Turbo text-to-image, Q4_K_M 8-step distill (Qwen3-VL-4B + Wan 2.1 VAE, ~10GB)</string>
+    <string name="model_desc_krea2_raw_q4">Krea 2 Raw text-to-image, Q4_K_M 28-step (higher quality, ~10GB)</string>
 
     <!-- Text-to-image UI -->
     <string name="image_prompt_hint">Describe the picture, e.g. a ginger cat basking in the sun, photorealistic</string>

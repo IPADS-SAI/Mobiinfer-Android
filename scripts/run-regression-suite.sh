@@ -254,6 +254,12 @@ resolve_objdump() {
 
 run_tier_l0() {
     if [[ "$SKIP_PYTHON" -eq 0 ]]; then
+        # The service helpers use Linux network ioctls. Model-backed runners
+        # and Android instrumentation remain opt-in (tests/moe-runtime.md).
+        if [[ "$(uname -s)" == Linux ]]; then
+            run_check L0 "runtime_service_protocol" \
+                "python3 -B tools/server/tests/runtime-services/check_protocol.py"
+        fi
         run_check L0 "coexistence_unittest" \
             "cd bench/coexistence && python3 -B -m unittest -v test_mobiinfer.py"
         run_check L0 "coexistence_plan" \

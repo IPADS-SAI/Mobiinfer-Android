@@ -61,7 +61,8 @@
             android:launchMode="singleTask"
             android:screenOrientation="portrait"
             android:exported="true"
-            android:configChanges="locale|layoutDirection"
+            android:resizeableActivity="true"
+            android:configChanges="locale|layoutDirection|orientation|screenSize|screenLayout|smallestScreenSize|density"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -95,7 +96,8 @@
             android:name=".ModelManagerActivity"
             android:screenOrientation="portrait"
             android:exported="false"
-            android:configChanges="locale|layoutDirection"
+            android:resizeableActivity="true"
+            android:configChanges="locale|layoutDirection|orientation|screenSize|screenLayout|smallestScreenSize|density"
             android:label="@string/model_management"
             android:parentActivityName=".MainActivity"
             android:windowSoftInputMode="adjustResize" />
@@ -139,6 +141,15 @@
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Local OpenAI-compatible on-device LLM HTTP API server" />
+        </service>
+
+        <service
+            android:name=".ImageApiForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Local OpenAI-compatible on-device image generation HTTP API server" />
         </service>
 
         <service

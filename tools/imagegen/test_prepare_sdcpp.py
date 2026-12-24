@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""Host-side unit tests for prepare-sdcpp and check_apk_image_libs.py."""
+from __future__ import annotations
+
+import json
+import runpy
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO_ROOT = HERE.parents[1]
+PREPARE = HERE / "prepare-sdcpp"
+
+sys.path.insert(0, str(HERE))
+import check_apk_image_libs  # noqa: E402
+
+
+def make_elf_stub(machine: int) -> bytes:
+    header = bytearray(64)
+    header[0:4] = b"\x7fELF"
+    header[4] = 2  # ELFCLASS64
+    header[5] = 1  # ELFDATA2LSB
+    struct.pack_into("<H", header, 16, 3)  # ET_DYN
+    struct.pack_into("<H", header, 18, machine)
+    return bytes(header)
+
+
+def make_apk(path: Path, entries: dict[str, bytes]) -> None:
+    with zipfile.ZipFile(path, "w") as zf:
+        for name, data in entries.items():
+            zf.writestr(name, data)
+
+
+class TestCheckApkImageLibs(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="test-apk-libs-"))
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _valid_entries(self) -> dict[str, bytes]:
+        entries = {
+            "lib/arm64-v8a/libimagegen.so": make_elf_stub(check_apk_image_libs.EM_AARCH64),
+            "lib/arm64-v8a/libstable-diffusion.so": make_elf_stub(check_apk_image_libs.EM_AARCH64),
+            "lib/arm64-v8a/libggml-htp-v79.so": make_elf_stub(check_apk_image_libs.EM_QDSP6),
+            "lib/arm64-v8a/libomp.so": make_elf_stub(check_apk_image_libs.EM_AARCH64),
+        }
+        for v in check_apk_image_libs.SKEL_VERSIONS:
+            entries[f"lib/arm64-v8a/libggml-htp-img-v{v}.so"] = make_elf_stub(check_apk_image_libs.EM_QDSP6)
+        return entries
+
+    def test_valid_apk(self) -> None:
+        apk = self.tmp / "valid.apk"
+        make_apk(apk, self._valid_entries())
+        self.assertEqual(check_apk_image_libs.check_apk(apk), [])
+
+    def test_missing_skel_rejected(self) -> None:
+        entries = self._valid_entries()
+        del entries["lib/arm64-v8a/libggml-htp-img-v85.so"]
+        apk = self.tmp / "missing.apk"
+        make_apk(apk, entries)
+        errs = check_apk_image_libs.check_apk(apk)
+        self.assertTrue(errs)
+
+    def test_wrong_skel_arch_rejected(self) -> None:
+        entries = self._valid_entries()
+        entries["lib/arm64-v8a/libggml-htp-img-v81.so"] = make_elf_stub(check_apk_image_libs.EM_AARCH64)
+        apk = self.tmp / "wrong-arch.apk"
+        make_apk(apk, entries)
+        errs = check_apk_image_libs.check_apk(apk)
+        self.assertTrue(any("ELF machine" in e for e in errs))
+
+    def test_empty_lib_rejected(self) -> None:
+        entries = self._valid_entries()
+        entries["lib/arm64-v8a/libimagegen.so"] = b""
+        apk = self.tmp / "empty.apk"
+        make_apk(apk, entries)
+        errs = check_apk_image_libs.check_apk(apk)
+        self.assertTrue(any("empty" in e for e in errs))
+
+    def test_expect_absent(self) -> None:
+        apk_clean = self.tmp / "clean.apk"
+        make_apk(apk_clean, {"lib/arm64-v8a/libggml-htp-v79.so": make_elf_stub(check_apk_image_libs.EM_QDSP6)})
+        self.assertEqual(check_apk_image_libs.check_apk(apk_clean, expect_absent=True), [])
+
+        apk_dirty = self.tmp / "dirty.apk"
+        make_apk(apk_dirty, self._valid_entries())
+        self.assertTrue(check_apk_image_libs.check_apk(apk_dirty, expect_absent=True))
+
+
+class TestPrepareSdCpp(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="test-prepare-sdcpp-"))
+        self.sd_dir = REPO_ROOT / "third_party/stable-diffusion.cpp"
+        self.lock_path = REPO_ROOT / "patches/sdcpp/source.lock"
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _run(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(PREPARE), *args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+
+    def _copy_patches(self, dst: Path) -> Path:
+        shutil.copytree(REPO_ROOT / "patches/sdcpp", dst)
+        return dst / "source.lock"
+
+    def test_corrupted_patch_rejected(self) -> None:
+        pdir = self.tmp / "patches"
+        lock = self._copy_patches(pdir)
+        (pdir / "10-ggml-core.patch").write_text("tampered\n", encoding="utf-8")
+        res = self._run("--lock", str(lock), "--out-dir", str(self.tmp / "out"))
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("digest mismatch", res.stderr)
+
+    def test_missing_series_entry_rejected(self) -> None:
+        pdir = self.tmp / "patches"
+        lock = self._copy_patches(pdir)
+        series = pdir / "series"
+        lines = series.read_text(encoding="utf-8").splitlines()[:-1]
+        series.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        res = self._run("--lock", str(lock), "--out-dir", str(self.tmp / "out"))
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("series digest mismatch", res.stderr)
+
+    def test_undeclared_patch_rejected(self) -> None:
+        pdir = self.tmp / "patches"
+        lock = self._copy_patches(pdir)
+        (pdir / "99-extra.patch").write_text("extra\n", encoding="utf-8")
+        res = self._run("--lock", str(lock), "--out-dir", str(self.tmp / "out"))
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("undeclared", res.stderr)
+
+    def test_path_traversal_series_rejected(self) -> None:
+        pdir = self.tmp / "patches"
+        lock = self._copy_patches(pdir)
+        data = json.loads(lock.read_text(encoding="utf-8"))
+        data["series_file"] = "../escape"
+        lock.write_text(json.dumps(data), encoding="utf-8")
+        res = self._run("--lock", str(lock), "--out-dir", str(self.tmp / "out"))
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("invalid series_file", res.stderr)
+
+    def test_missing_submodule_rejected(self) -> None:
+        res = self._run(
+            "--sd-dir", str(self.tmp / "missing-sd"),
+            "--out-dir", str(self.tmp / "out"),
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("missing", res.stderr)
+        self.assertIn("git submodule update", res.stderr)
+
+    def test_subdirectory_not_checkout_root_rejected(self) -> None:
+        res = self._run(
+            "--sd-dir", str(REPO_ROOT / "tools"),
+            "--out-dir", str(self.tmp / "out"),
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("subdirectory", res.stderr)
+
+    @unittest.skipUnless(shutil.which("cmake") and shutil.which("ninja"), "requires CMake and Ninja")
+    def test_cmake_verifies_export_and_rechecks_patch_changes(self) -> None:
+        # A minimal locked export exercises the offline build without any Git checkout.
+        prepare = runpy.run_path(str(PREPARE))
+        project = self.tmp / "tools/imagegen"
+        project.mkdir(parents=True)
+        for name in ("CMakeLists.txt", "prepare-sdcpp", "imagegen.cpp", "imagegen.h"):
+            shutil.copy2(HERE / name, project)
+        lock_path = self._copy_patches(self.tmp / "patches/sdcpp")
+        src = self.tmp / "export/src"
+        (src / "ggml").mkdir(parents=True)
+        (src / "ggml/CMakeLists.txt").touch()
+        (src / "CMakeLists.txt").write_text("add_library(stable-diffusion INTERFACE)\n")
+        lock = json.loads(lock_path.read_text())
+        lock["source_tree"] = prepare["compute_git_tree_id"](src)
+        lock_path.write_text(json.dumps(lock))
+        ready = src.parent / "READY"
+        ready.write_text(json.dumps(dict(lock, source_key=prepare["compute_source_key"](lock))))
+
+        build = self.tmp / "build"
+        configure = ["cmake", "-G", "Ninja", "-S", str(project), "-B", str(build),
+                     f"-DSDCPP_SOURCE_DIR={src}"]
+        subprocess.run(configure, check=True, capture_output=True, text=True)
+        patch = lock_path.parent / "10-ggml-core.patch"
+        original = patch.read_bytes()
+        patch.write_bytes(b"changed\n")
+        result = subprocess.run(["cmake", "--build", str(build), "--target", "help"],
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("digest mismatch", result.stdout + result.stderr)
+
+        patch.write_bytes(original)
+        (src / "unlocked.cpp").touch()
+        result = subprocess.run(configure, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("integrity/tree verification", result.stderr)
+
+    def test_full_replay_cache_determinism_and_concurrency(self) -> None:
+        if not (self.sd_dir / "CMakeLists.txt").is_file() or not (self.sd_dir / "ggml/CMakeLists.txt").is_file():
+            self.skipTest("third_party/stable-diffusion.cpp submodule not initialized")
+
+        out1 = self.tmp / "out1"
+        out2 = self.tmp / "out2"
+        r1 = self._run("--out-dir", str(out1), "--format", "json")
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        j1 = json.loads(r1.stdout)
+        self.assertFalse(j1["cached"])
+
+        # Second invocation hits READY cache.
+        r1_cached = self._run("--out-dir", str(out1), "--format", "json")
+        self.assertEqual(r1_cached.returncode, 0, r1_cached.stderr)
+        j1_cached = json.loads(r1_cached.stdout)
+        self.assertTrue(j1_cached["cached"])
+        self.assertEqual(j1["source_tree"], j1_cached["source_tree"])
+
+        # Offline verify-export succeeds.
+        export_dir = Path(j1["source_dir"]).parent
+        r_ver = self._run("--verify-export", str(export_dir), "--format", "json")
+        self.assertEqual(r_ver.returncode, 0, r_ver.stderr)
+
+        # Output inside submodule is rejected.
+        r_in = self._run("--out-dir", str(self.sd_dir / "nested-out"))
+        self.assertNotEqual(r_in.returncode, 0)
+        self.assertIn("outside both submodule checkouts", r_in.stderr)
+
+        # Concurrent replay into a fresh output directory produces identical result.
+        with ThreadPoolExecutor(max_workers=3) as ex:
+            futs = [ex.submit(self._run, "--out-dir", str(out2), "--format", "json") for _ in range(3)]
+            results = [f.result() for f in futs]
+        for r in results:
+            self.assertEqual(r.returncode, 0, r.stderr)
+            j = json.loads(r.stdout)
+            self.assertEqual(j["source_tree"], j1["source_tree"])
+            self.assertEqual(j["source_key"], j1["source_key"])
+
+
+if __name__ == "__main__":
+    unittest.main()
