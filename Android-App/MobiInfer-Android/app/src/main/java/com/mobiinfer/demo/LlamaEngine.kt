@@ -265,6 +265,16 @@ class LlamaEngine private constructor(
         @Volatile
         var serverFirstChatEnabled: Boolean = true
 
+        /**
+         * Opt-in gate allowing Dense models (no `expertsDirectory`) to run on
+         * the embedded `MoeRuntime` (`server_context` + silent loopback +
+         * Local API `:8080` + deferred `mmproj`). Strictly `false` by default
+         * until real-device soak completes (#292 PR-C); can also be toggled via
+         * `debug.mobiinfer.dense_server_first=1`.
+         */
+        @Volatile
+        var denseServerFirstEnabled: Boolean = false
+
         // Adaptive DMA transfer pacing modes (P1-I.1):
         //   0 = off (foreground active chat, zero overhead)
         //   1 = host vddrbw sysfs + AP DSP slack
@@ -757,6 +767,8 @@ class LlamaEngine private constructor(
     @Volatile
     private var loadedModelIsMoe: Boolean = false
     @Volatile
+    private var loadedDenseUsingEmbeddedServer: Boolean = false
+    @Volatile
     private var visionLoadedOnServer: Boolean = false
     @Volatile
     private var deferredVisionRegisteredOnServer: Boolean = false
@@ -1155,7 +1167,7 @@ class LlamaEngine private constructor(
                 // Qwen3.5) must not be forced to have one.
                 val expertsPath = modelInfo.expertsDirectory?.let {
                     File(modelDirFor(context, modelInfo), it).absolutePath
-                }
+                } ?: if (denseServerFirstEnabled) "" else null
                 if (modelInfo.mmprojFileName != null && !modelInfo.mmprojOptionalForInference) {
                     require(pathToMmproj != null && File(pathToMmproj).canRead()) {
                         "${modelInfo.displayName} vision weights are missing or unreadable"
@@ -1290,8 +1302,13 @@ class LlamaEngine private constructor(
                 )
                 loadedModelId = modelInfo.id
                 loadedModelIsMoe = (modelInfo.expertsDirectory != null && actualBackend.isHexagonNpu)
+                val nativeHasEmbeddedServer = runCatchingNonCancellation {
+                    localApiInternalTokenNative().trim().isNotEmpty()
+                }.getOrDefault(false)
+                loadedDenseUsingEmbeddedServer = !loadedModelIsMoe && nativeHasEmbeddedServer
+                val usesEmbeddedServer = loadedModelIsMoe || loadedDenseUsingEmbeddedServer
                 visionLoadedOnServer = false
-                deferredVisionRegisteredOnServer = loadedModelIsMoe &&
+                deferredVisionRegisteredOnServer = usesEmbeddedServer &&
                     _mmprojLoaded &&
                     pathToMmproj != null &&
                     File(pathToMmproj).let { it.isFile && it.length() > 0L && it.canRead() }
@@ -1308,7 +1325,7 @@ class LlamaEngine private constructor(
                 setSamplingTemperatureNative(getSamplingTemperature(context))
                 _state.value = LlamaState.ModelReady
                 attachPressureOwner()
-                if (loadedModelIsMoe) {
+                if (usesEmbeddedServer) {
                     ensureSilentLoopbackListenerLocked()
                 }
             } catch (e: Exception) {
@@ -1328,6 +1345,8 @@ class LlamaEngine private constructor(
                 loadedMemoryBudgetMb = 0
                 loadedKvPaged = false
                 _mmprojLoaded = false
+                loadedModelIsMoe = false
+                loadedDenseUsingEmbeddedServer = false
                 deferredVisionRegisteredOnServer = false
                 _state.value = LlamaState.Error(e)
                 throw e
@@ -1335,6 +1354,9 @@ class LlamaEngine private constructor(
         }
 
     val isVisionSupported: Boolean get() = _mmprojLoaded
+
+    /** True when the currently loaded dense model is hosted on the embedded `MoeRuntime` server. */
+    val isDenseUsingEmbeddedServer: Boolean get() = loadedDenseUsingEmbeddedServer
 
     // Live update of the per-image slice cap.  Persists the new value to
     // SharedPreferences so the next mmproj reload picks it up too, and
@@ -1697,9 +1719,12 @@ class LlamaEngine private constructor(
                 hasPendingOrHistoryImages = true,
                 visionLoadedOnServer = visionLoadedOnServer,
                 hasDeferredVisionOnServer = deferredVisionRegisteredOnServer,
+                hasPendingVideoPrefill = pendingNativeVideoPrefill,
+                denseServerFirstEnabled = denseServerFirstEnabled || loadedDenseUsingEmbeddedServer,
+                isDenseUsingEmbeddedServer = loadedDenseUsingEmbeddedServer,
             )
             if (!skipNativePrefill) {
-                if (loadedModelIsMoe) {
+                if (loadedModelIsMoe || loadedDenseUsingEmbeddedServer) {
                     pendingNativeImages.add(imageData)
                 }
                 val result = prefillImage(imageData, imageData.size)
@@ -1867,6 +1892,15 @@ class LlamaEngine private constructor(
         Log.i(TAG, "Prefilling ${frames.size} video frames (savedSlice=$savedSliceCap, override=$needSliceOverride)")
         _state.value = LlamaState.PrefillingImage
         try {
+            // Sync any prior Server-First turns back to native BEFORE prefilling
+            // video frames so sendUserPrompt()'s JNI path will not invoke
+            // MoeRuntime::restore() and wipe impl->files / impl->pending_media.
+            if ((loadedModelIsMoe || loadedDenseUsingEmbeddedServer) &&
+                !nativeHistorySyncedWithBridge &&
+                serverFirstBridge.hasCommittedTurns()
+            ) {
+                syncBridgeHistoryToNativeLocked()
+            }
             if (needSliceOverride) {
                 Log.i(TAG, "Temporarily forcing image_max_slice_nums=1 for video frames")
                 setImageMaxSliceNumsNative(1)
@@ -2148,8 +2182,11 @@ class LlamaEngine private constructor(
         }
     }
 
+    private fun hasEmbeddedServerLocked(): Boolean =
+        (loadedModelIsMoe && getLoadedBackend()?.isHexagonNpu == true) || loadedDenseUsingEmbeddedServer
+
     private fun ensureSilentLoopbackListenerLocked(): Int {
-        if (!nativeLoaded || _nativeCallTimedOut || !loadedModelIsMoe || getLoadedBackend()?.isHexagonNpu != true) {
+        if (!nativeLoaded || _nativeCallTimedOut || !hasEmbeddedServerLocked()) {
             return 0
         }
         val token = try {
@@ -2215,6 +2252,7 @@ class LlamaEngine private constructor(
             loadedModelId = loadedModelId,
             loadedModelIsMoe = loadedModelIsMoe,
             isHexagonNpu = getLoadedBackend()?.isHexagonNpu == true,
+            denseUsingEmbeddedServer = loadedDenseUsingEmbeddedServer,
         )
         pendingSilentLoopbackDowngrade = false
         when (action) {
@@ -2245,7 +2283,7 @@ class LlamaEngine private constructor(
     }
 
     private fun restoreListenerAfterVisionReloadLocked() {
-        if (!nativeLoaded || _nativeCallTimedOut || !loadedModelIsMoe || getLoadedBackend()?.isHexagonNpu != true) {
+        if (!nativeLoaded || _nativeCallTimedOut || !hasEmbeddedServerLocked()) {
             return
         }
         if (localApiUserExposed) {
@@ -2371,6 +2409,8 @@ class LlamaEngine private constructor(
             visionLoadedOnServer = visionLoadedOnServer,
             hasDeferredVisionOnServer = deferredVisionRegisteredOnServer,
             hasPendingVideoPrefill = pendingNativeVideoPrefill,
+            denseServerFirstEnabled = denseServerFirstEnabled || loadedDenseUsingEmbeddedServer,
+            isDenseUsingEmbeddedServer = loadedDenseUsingEmbeddedServer,
         )
 
         if (useServerFirst) {
@@ -2461,7 +2501,7 @@ class LlamaEngine private constructor(
         }
 
         // Legacy JNI path (non-NPU Vulkan/CPU, video, benchmark runtime.json, or fallback vision reload).
-        val needsVisionReloadRestore = hasAnyImages && !visionLoadedOnServer
+        val needsVisionReloadRestore = (hasAnyImages || pendingNativeVideoPrefill) && !visionLoadedOnServer
         val (_, jniUserMessage) = serverFirstBridge.buildTurnRequest(
             modelId = loadedModelId ?: getSelectedModel(context).id,
             userText = message,
@@ -2481,7 +2521,8 @@ class LlamaEngine private constructor(
             _readyForSystemPrompt = false
             _state.value = LlamaState.ProcessingUserPrompt
 
-            if (loadedModelIsMoe && !nativeHistorySyncedWithBridge && serverFirstBridge.hasCommittedTurns()) {
+            val usesEmbeddedServer = loadedModelIsMoe || loadedDenseUsingEmbeddedServer
+            if (usesEmbeddedServer && !nativeHistorySyncedWithBridge && serverFirstBridge.hasCommittedTurns()) {
                 syncBridgeHistoryToNativeLocked()
                 for (imgBytes in pendingNativeImages) {
                     val imgRc = prefillImage(imgBytes, imgBytes.size)
@@ -2523,7 +2564,7 @@ class LlamaEngine private constructor(
             serverFirstBridge.commitTurn(jniUserMessage, jniReplyBuf.toString())
             nativeHistorySyncedWithBridge = true
             _state.value = LlamaState.ModelReady
-            if (needsVisionReloadRestore && loadedModelIsMoe) {
+            if (needsVisionReloadRestore && usesEmbeddedServer) {
                 visionLoadedOnServer = true
                 restoreListenerAfterVisionReloadLocked()
             }
@@ -2533,7 +2574,7 @@ class LlamaEngine private constructor(
             serverFirstBridge.commitTurn(jniUserMessage, jniReplyBuf.toString())
             nativeHistorySyncedWithBridge = true
             _state.value = LlamaState.ModelReady
-            if (needsVisionReloadRestore && loadedModelIsMoe) {
+            if (needsVisionReloadRestore && (loadedModelIsMoe || loadedDenseUsingEmbeddedServer)) {
                 visionLoadedOnServer = true
                 restoreListenerAfterVisionReloadLocked()
             }
@@ -2614,7 +2655,7 @@ class LlamaEngine private constructor(
         withContext(llamaDispatcher) {
             if (!isValidLocalApiPort(port)) return@withContext LOCAL_API_ERR_INVALID_PORT
             check(isReady && !_nativeCallTimedOut)
-            if (loadedModelId != getSelectedModel(context).id || getLoadedBackend()?.isHexagonNpu != true) {
+            if (loadedModelId != getSelectedModel(context).id || !hasEmbeddedServerLocked()) {
                 return@withContext LOCAL_API_ERR_UNSUPPORTED
             }
             val trimmedKey = key.trim()
@@ -2635,7 +2676,7 @@ class LlamaEngine private constructor(
             } else {
                 localApiUserExposed = false
                 resetLocalApiState(stopService = true)
-                if (loadedModelIsMoe) {
+                if (hasEmbeddedServerLocked()) {
                     ensureSilentLoopbackListenerLocked()
                 }
                 RuntimeLogBuffer.log("local-api", "Start failed on $bindHost:$port (code=$boundPort)")
@@ -2671,6 +2712,7 @@ class LlamaEngine private constructor(
                 loadedModelId = loadedModelId,
                 selectedModelId = getSelectedModel(context).id,
                 isHexagonNpu = getLoadedBackend()?.isHexagonNpu == true,
+                denseUsingEmbeddedServer = loadedDenseUsingEmbeddedServer,
             )
         ) {
             LocalApiLifecyclePolicy.RebindAction.INVALID_PORT -> return LOCAL_API_ERR_INVALID_PORT
@@ -2695,7 +2737,7 @@ class LlamaEngine private constructor(
         } else {
             localApiUserExposed = false
             resetLocalApiState(stopService = true)
-            if (loadedModelIsMoe) {
+            if (hasEmbeddedServerLocked()) {
                 ensureSilentLoopbackListenerLocked()
             }
             RuntimeLogBuffer.log("local-api", "Rebind failed on $bindHost:$port (code=$boundPort)")
@@ -2928,6 +2970,7 @@ class LlamaEngine private constructor(
                 loadedModelId = loadedModelId,
                 loadedModelIsMoe = loadedModelIsMoe,
                 isHexagonNpu = getLoadedBackend()?.isHexagonNpu == true,
+                denseUsingEmbeddedServer = loadedDenseUsingEmbeddedServer,
             )
         ) {
             LocalApiLifecyclePolicy.StopAction.DOWNGRADE_TO_SILENT_LOOPBACK_NOW -> {
@@ -2985,6 +3028,7 @@ class LlamaEngine private constructor(
         adpfHint.endInference()
         pendingSilentLoopbackDowngrade = false
         loadedModelIsMoe = false
+        loadedDenseUsingEmbeddedServer = false
         visionLoadedOnServer = false
         deferredVisionRegisteredOnServer = false
         hasBenchmarkRuntimeOverride = false

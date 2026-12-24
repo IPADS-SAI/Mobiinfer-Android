@@ -569,7 +569,11 @@ internal class ServerFirstChatBridge {
          *
          * Explicit fallback boundaries (pinned by `ServerFirstChatBridgeTest`):
          * - [flagEnabled]: reversible rollback kill-switch (`LlamaEngine.serverFirstChatEnabled`).
-         * - [isHexagonNpuMoe]: dense models stay on direct-JNI until `#292` Phase 2 (PR-C).
+         * - [isHexagonNpuMoe] / ([denseServerFirstEnabled] && [isDenseUsingEmbeddedServer]):
+         *   Hexagon NPU MoE bundles always qualify; Dense models route through
+         *   Server-First ONLY when explicitly opted-in (via `LlamaEngine.denseServerFirstEnabled`
+         *   or `debug.mobiinfer.dense_server_first=1`, default `false`, `#292` PR-C) AND
+         *   backed by the embedded `MoeRuntime` server.
          * - [loopbackPort] / [internalToken]: fail-closed loopback listener & bearer auth.
          * - [hasBenchmarkRuntimeOverride]: genuinely requires native `MoeRuntime::submit()`
          *   today so `runtime.json` (`benchmark_prompt_file(s)`, `max_tokens`, `temp`,
@@ -595,9 +599,12 @@ internal class ServerFirstChatBridge {
             visionLoadedOnServer: Boolean,
             hasDeferredVisionOnServer: Boolean = false,
             hasPendingVideoPrefill: Boolean = false,
+            denseServerFirstEnabled: Boolean = false,
+            isDenseUsingEmbeddedServer: Boolean = false,
         ): Boolean {
             if (!flagEnabled) return false
-            if (!isHexagonNpuMoe) return false
+            val denseEligible = denseServerFirstEnabled && isDenseUsingEmbeddedServer
+            if (!isHexagonNpuMoe && !denseEligible) return false
             if (loopbackPort !in LocalServerChatClient.MIN_PORT..LocalServerChatClient.MAX_PORT) return false
             if (internalToken.isBlank()) return false
             if (hasBenchmarkRuntimeOverride) return false

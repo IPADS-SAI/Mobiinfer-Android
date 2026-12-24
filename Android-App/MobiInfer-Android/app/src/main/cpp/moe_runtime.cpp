@@ -510,13 +510,242 @@ static bool apply_planned_window_envs(mobiinfer::ScopedEnvGuard & env_guard,
 
 MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, int memory_budget_mb,
                                    int context_size, int image_min_tokens, int image_max_tokens,
-                                   bool elastic_resize)
+                                   bool elastic_resize, DenseRuntimeOptions dense_opts)
     : impl(std::make_unique<Impl>()) {
     auto & p = impl->params;
+    const bool is_moe = !experts.empty();
+    impl->is_moe = is_moe;
+    impl->backend_code = is_moe
+        ? std::string("hexagon")
+        : (dense_opts.backend_code.empty() ? std::string("cpu") : dense_opts.backend_code);
     impl->image_min_tokens = image_min_tokens;
     impl->image_max_tokens = image_max_tokens;
-    const auto dir = model.substr(0, model.find_last_of('/'));
+    const auto slash = model.find_last_of('/');
+    const auto dir = (slash == std::string::npos) ? std::string(".") : model.substr(0, slash);
     impl->directory = dir;
+
+    // Dense Server-First path (#292 PR-C, empty experts_dir): skip all MoE
+    // expert-dir/window/slot/chunk/draft setup and configure `server_context`
+    // cleanly for the dense GGUF on the active backend (HTP / Vulkan / CPU).
+    if (!is_moe) {
+        auto & env = impl->env_guard;
+        mobiinfer::apply_idle_snapshot_default(env);
+        env.unset("LLAMA_MOE_HTP_PACKED_DIR");
+
+        const bool low_vmem = (impl->backend_code == "hexagon") && mobiinfer::low_vmem_required();
+        impl->dspark = false;
+        impl->elastic_active = false;
+        impl->chunk_paging_active = false;
+        impl->kv_paged_active = false;
+        impl->kv_streaming_upfront = false;
+        impl->memory_budget_mb = memory_budget_mb;
+        impl->cache_slots = 0;
+        impl->prefetch = 0;
+
+        bool vision_use_gpu = (impl->backend_code == "hexagon") ? !low_vmem : (impl->backend_code == "vulkan");
+        impl->vision_htp.store(vision_use_gpu, std::memory_order_release);
+
+        int cfg_ctx_size = 0;
+        int cfg_batch = 0;
+        int cfg_ubatch = -1;
+        int cfg_ctx_checkpoints = 1;
+        int cfg_cache_ram_mib = 0;
+        bool config_had_cache_ram_mib = false;
+        std::string cfg_cache_type_k;
+        std::string cfg_cache_type_v;
+
+        nlohmann::json config;
+        std::string runtime_json_err;
+        if (mobiinfer::load_runtime_json_file(dir, config, &runtime_json_err)) {
+            impl->runtime_sampling_override = mobiinfer::parse_runtime_sampling_override(config);
+            impl->label = config.value("label", std::string());
+            impl->benchmark_max_tokens = config.value("max_tokens", 0);
+            impl->benchmark_eager_mmproj = config.value("eager_mmproj", impl->benchmark_eager_mmproj);
+            vision_use_gpu = config.value("vision_htp", vision_use_gpu);
+            impl->vision_htp.store(vision_use_gpu, std::memory_order_release);
+            cfg_ctx_size = config.value("ctx_size", cfg_ctx_size);
+            cfg_batch = config.value("batch", cfg_batch);
+            if (config.contains("ubatch")) {
+                cfg_ubatch = config.value("ubatch", -1);
+            }
+            cfg_cache_type_k = config.value("cache_type_k", cfg_cache_type_k);
+            cfg_cache_type_v = config.value("cache_type_v", cfg_cache_type_v);
+            cfg_ctx_checkpoints = config.value("ctx_checkpoints", cfg_ctx_checkpoints);
+            mobiinfer::parse_json_bool_or_int(config, "kvsnap", impl->kvsnap_enabled);
+            if (config.contains("cache_ram_mib") && config["cache_ram_mib"].is_number_integer()) {
+                config_had_cache_ram_mib = true;
+                cfg_cache_ram_mib = std::max(0, config["cache_ram_mib"].get<int>());
+            }
+            if (config.contains("benchmark_prompt_files") && config["benchmark_prompt_files"].is_array()) {
+                for (const auto & item : config["benchmark_prompt_files"]) {
+                    if (item.is_string() && !item.get<std::string>().empty()) {
+                        impl->benchmark_prompt_files.push_back(item.get<std::string>());
+                    }
+                }
+            } else if (config.contains("benchmark_prompt_file") && config["benchmark_prompt_file"].is_string()) {
+                const auto pf = config["benchmark_prompt_file"].get<std::string>();
+                if (!pf.empty()) impl->benchmark_prompt_files.push_back(pf);
+            }
+        } else if (!runtime_json_err.empty()) {
+            LOGw("Dense server runtime: ignoring invalid runtime.json (%s)", runtime_json_err.c_str());
+        }
+
+        int prop_cache_ram_mib = -1;
+        if (const int v = mobiinfer::android_prop_get_int("debug.mobiinfer.ubatch", -1); v >= 16 && v <= 1024) {
+            cfg_ubatch = v;
+        }
+        if (const std::string prop = mobiinfer::android_prop_get("debug.mobiinfer.kv_type"); !prop.empty()) {
+            cfg_cache_type_k = prop;
+            cfg_cache_type_v = prop;
+        }
+        if (const std::string prop = mobiinfer::android_prop_get("debug.mobiinfer.kvsnap"); !prop.empty()) {
+            impl->kvsnap_enabled = (prop != "0" && prop != "false" && prop != "off");
+        }
+        if (const int v = mobiinfer::android_prop_get_int("debug.mobiinfer.cache_ram_mib", -1, /*allow_zero=*/true);
+                v >= 0 && v <= 8192) {
+            prop_cache_ram_mib = v;
+        }
+
+        struct stat st{};
+        if (stat(model.c_str(), &st) == 0 && st.st_size > 0) {
+            impl->model_file_size = static_cast<uint64_t>(st.st_size);
+            impl->model_file_mtime_ns =
+                static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000LL +
+                static_cast<int64_t>(st.st_mtim.tv_nsec);
+        }
+
+        ggml_type resolved_kv_k = GGML_TYPE_F16;
+        ggml_type resolved_kv_v = GGML_TYPE_F16;
+        if (!cfg_cache_type_k.empty()) {
+            (void) parse_htp_kv_cache_type(cfg_cache_type_k, resolved_kv_k);
+        }
+        if (!cfg_cache_type_v.empty()) {
+            (void) parse_htp_kv_cache_type(cfg_cache_type_v, resolved_kv_v);
+        }
+
+        const int resolved_ctx = cfg_ctx_size > 0
+            ? cfg_ctx_size
+            : (context_size > 0 ? context_size : kDefaultContextSize);
+        const int default_batch = dense_opts.tight_vmem ? 256 : 2048;
+        const int resolved_batch = cfg_batch > 0 ? cfg_batch : default_batch;
+        const int resolved_ubatch = cfg_ubatch > 0
+            ? std::min(cfg_ubatch, resolved_batch)
+            : std::min(resolved_batch, 512);
+
+        p.model.path = model;
+        p.moe_experts.clear();
+        p.moe_slot_bank = 0;
+        p.n_ctx = resolved_ctx;
+        p.cache_type_k = resolved_kv_k;
+        p.cache_type_v = resolved_kv_v;
+        p.kv_paged = false;
+        p.kv_paged_explicit = true;
+        p.n_batch = resolved_batch;
+        p.n_ubatch = resolved_ubatch;
+        p.n_ctx_checkpoints = std::max(0, cfg_ctx_checkpoints);
+        p.cache_ram_mib = mobiinfer::resolve_android_cache_ram_mib(
+            config_had_cache_ram_mib, cfg_cache_ram_mib, prop_cache_ram_mib);
+        p.n_parallel = 1;
+        p.use_mmap = true;
+        p.fit_params = false;
+        p.warmup = false;
+        p.ctx_shift = false;
+
+        auto select_cpu_dense = [&]() {
+            impl->backend_code = "cpu";
+            p.n_gpu_layers = 0;
+            p.devices = {nullptr};
+            if (dense_opts.pure_mmap) {
+                p.load_mode = LLAMA_LOAD_MODE_MMAP;
+                p.no_extra_bufts = true;
+                p.no_host = true;
+            }
+            impl->vision_htp.store(false, std::memory_order_release);
+            p.mmproj_use_gpu = false;
+            env.unset("MTMD_BACKEND_DEVICE");
+        };
+
+        if (impl->backend_code == "hexagon") {
+            ggml_backend_dev_t htp0 = ggml_backend_dev_by_name("HTP0");
+            if (htp0) {
+                p.devices = {htp0, nullptr};
+                p.n_gpu_layers = dense_opts.n_gpu_layers;
+                p.no_host = dense_opts.no_host;
+                p.mmproj_use_gpu = vision_use_gpu;
+                if (vision_use_gpu) {
+                    env.set("MTMD_BACKEND_DEVICE", "HTP0");
+                } else {
+                    env.unset("MTMD_BACKEND_DEVICE");
+                }
+            } else {
+                LOGw("Dense server runtime: HTP0 unavailable; falling back to CPU");
+                select_cpu_dense();
+            }
+        } else if (impl->backend_code == "vulkan") {
+            ggml_backend_dev_t vk0 = ggml_backend_dev_by_name("Vulkan0");
+            if (!vk0) {
+                const size_t n_dev = ggml_backend_dev_count();
+                for (size_t i = 0; i < n_dev; ++i) {
+                    ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+                    if (!dev) continue;
+                    const char * name = ggml_backend_dev_name(dev);
+                    const auto type = ggml_backend_dev_type(dev);
+                    if (name && std::strncmp(name, "Vulkan", 6) == 0 &&
+                        (type == GGML_BACKEND_DEVICE_TYPE_GPU ||
+                         type == GGML_BACKEND_DEVICE_TYPE_IGPU)) {
+                        vk0 = dev;
+                        break;
+                    }
+                }
+            }
+            if (vk0) {
+                p.devices = {vk0, nullptr};
+                p.n_gpu_layers = dense_opts.n_gpu_layers;
+                p.mmproj_use_gpu = vision_use_gpu;
+                if (vision_use_gpu) {
+                    const char * vk_name = ggml_backend_dev_name(vk0);
+                    if (vk_name && vk_name[0] != '\0') {
+                        env.set("MTMD_BACKEND_DEVICE", vk_name);
+                    } else {
+                        env.unset("MTMD_BACKEND_DEVICE");
+                    }
+                } else {
+                    env.unset("MTMD_BACKEND_DEVICE");
+                }
+            } else {
+                LOGw("Dense server runtime: Vulkan GPU unavailable; falling back to CPU");
+                select_cpu_dense();
+            }
+        } else {
+            select_cpu_dense();
+        }
+
+        const int parsed_cpu_poll = mobiinfer::android_prop_get_int(
+            "debug.mobiinfer.cpu_poll", 0, /*allow_zero=*/true);
+        const uint32_t cpu_poll = static_cast<uint32_t>(std::clamp(parsed_cpu_poll, 0, 100));
+        p.cpuparams.n_threads = p.cpuparams_batch.n_threads = 4;
+        p.cpuparams.poll = p.cpuparams_batch.poll = cpu_poll;
+#ifdef __ANDROID__
+        apply_non_prime_cpumask(p.cpuparams);
+        apply_non_prime_cpumask(p.cpuparams_batch);
+#endif
+        const int eff_max_tokens = impl->image_max_tokens > 0 ? impl->image_max_tokens : 64;
+        const int eff_min_tokens = impl->image_min_tokens > 0
+            ? std::min(impl->image_min_tokens, eff_max_tokens)
+            : -1;
+        if (eff_min_tokens > 0) p.image_min_tokens = eff_min_tokens;
+        p.image_max_tokens = eff_max_tokens;
+        p.enable_reasoning = impl->thinking.load(std::memory_order_acquire) ? -1 : 0;
+        impl->apply_server_baseline_sampling(p.sampling);
+        p.sampling.no_perf = false;
+        env.set("MB_MEDIA_EMBD_BATCH", "1");
+
+        LOGi("Dense server runtime: backend=%s ngl=%d ctx=%d batch=%d ubatch=%d kv=%s/%s vision_gpu=%d",
+             impl->backend_code.c_str(), p.n_gpu_layers, p.n_ctx, p.n_batch, p.n_ubatch,
+             ggml_type_name(p.cache_type_k), ggml_type_name(p.cache_type_v),
+             p.mmproj_use_gpu ? 1 : 0);
+        return;
+    }
 
     // Hexagon v73 and older (8 Gen 2 / 8 Gen 1) map the DSP session through a
     // 32-bit window; the normal layout does not fit. Pick the low-VMEM defaults
@@ -1981,7 +2210,7 @@ bool MoeRuntime::Impl::apply_vision_memory_budget(
         bool require_known_mmproj_bytes,
         MoeMemoryProbe & out_probe,
         MoeMemoryPlan & out_plan) {
-    if (custom_cache_override || custom_prefetch_override) {
+    if (!is_moe || custom_cache_override || custom_prefetch_override) {
         return false;
     }
     if (require_known_mmproj_bytes && memory_probe.mmproj_bytes <= 0) {
@@ -2180,6 +2409,19 @@ bool MoeRuntime::start() {
         impl->draft_file_mtime_ns = 0;
         std::tie(loaded, last_attempt_ms) = run_attempt();
     }
+    if (!loaded && !impl->is_moe && impl->backend_code == "vulkan" &&
+        !impl->server->mmproj_load_failed() &&
+        within_retry_budget(last_attempt_ms, "cpu-fallback")) {
+        LOGw("Dense server runtime: Vulkan model load failed; retrying on CPU fallback");
+        impl->reset_server_safely();
+        impl->backend_code = "cpu";
+        impl->params.devices = {nullptr};
+        impl->params.n_gpu_layers = 0;
+        impl->params.mmproj_use_gpu = false;
+        impl->vision_htp.store(false, std::memory_order_release);
+        impl->env_guard.unset("MTMD_BACKEND_DEVICE");
+        std::tie(loaded, last_attempt_ms) = run_attempt();
+    }
     if (!loaded) {
         impl->reset_server_safely();
         const int64_t total_ms = elapsed_ms_since(start_tp);
@@ -2296,8 +2538,8 @@ bool MoeRuntime::start() {
     }
     {
         mobiinfer::AndroidEffectiveConfigSummary summary{};
-        summary.runtime_mode  = "moe";
-        summary.backend       = "hexagon";
+        summary.runtime_mode  = impl->is_moe ? "moe" : "dense-server";
+        summary.backend       = impl->backend_code.c_str();
         summary.budget_mb     = impl->memory_budget_mb;
         summary.context_size  = impl->params.n_ctx;
         summary.kv_type_k     = ggml_type_name(impl->params.cache_type_k);
@@ -2369,6 +2611,8 @@ bool MoeRuntime::start() {
     impl->start_boot_pacer_if_needed();
     return true;
 }
+
+const std::string & MoeRuntime::backendCode() const { return impl->backend_code; }
 
 std::string MoeRuntime::lastError() const { return impl->last_error; }
 

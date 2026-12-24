@@ -156,6 +156,8 @@ struct MoeRuntime::Impl {
         return lim_res->ok;
     }
 
+    bool is_moe = true;
+    std::string backend_code = "hexagon";
     std::atomic<bool> vision_htp{true};
     bool dspark = true;
     bool cache_prompt = false;

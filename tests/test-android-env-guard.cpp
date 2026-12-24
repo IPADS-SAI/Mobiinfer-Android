@@ -1326,6 +1326,27 @@ static void test_kmp_affinity_init_policy() {
           "KMP_AFFINITY is unset after literal unset override");
 }
 
+static void test_dense_server_first_flag_policy() {
+    // Default off when neither Kotlin flag nor debug property opts in.
+    CHECK(!mobiinfer::resolve_dense_server_first_enabled(false, ""),
+          "dense_server_first defaults to false");
+    // Kotlin opt-in enables when property is unset.
+    CHECK(mobiinfer::resolve_dense_server_first_enabled(true, ""),
+          "dense_server_first honors Kotlin opt-in when property unset");
+    // Truthy debug property overrides Kotlin false.
+    CHECK(mobiinfer::resolve_dense_server_first_enabled(false, "1"),
+          "debug.mobiinfer.dense_server_first=1 enables dense server-first");
+    CHECK(mobiinfer::resolve_dense_server_first_enabled(false, "true"),
+          "debug.mobiinfer.dense_server_first=true enables dense server-first");
+    // Explicit falsy debug property overrides Kotlin true.
+    CHECK(!mobiinfer::resolve_dense_server_first_enabled(true, "0"),
+          "debug.mobiinfer.dense_server_first=0 forces dense server-first off");
+    CHECK(!mobiinfer::resolve_dense_server_first_enabled(true, "false"),
+          "debug.mobiinfer.dense_server_first=false forces dense server-first off");
+    CHECK(!mobiinfer::resolve_dense_server_first_enabled(true, "off"),
+          "debug.mobiinfer.dense_server_first=off forces dense server-first off");
+}
+
 int main() {
     test_qwen4_target_sync_default();
     test_hexagon_htp_arch_detection();
@@ -1348,6 +1369,7 @@ int main() {
     test_pf_probation_default_gating();
     test_android_cache_ram_mib_policy();
     test_kmp_affinity_init_policy();
+    test_dense_server_first_flag_policy();
 
     std::printf("test-android-env-guard: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

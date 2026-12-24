@@ -198,6 +198,136 @@ class ServerFirstChatBridgeTest {
     }
 
     @Test
+    fun denseServerFirstOptInGateDefaultsToDirectJniAndRespectsFallbackGuards() {
+        // Default: denseServerFirstEnabled is strictly false.
+        assertFalse(LlamaEngine.denseServerFirstEnabled)
+
+        // Dense model with denseServerFirstEnabled=false stays on Direct JNI even if
+        // native mounted an embedded server (e.g. via debug property).
+        assertFalse(
+            ServerFirstChatBridge.shouldUseServerFirst(
+                flagEnabled = true,
+                isHexagonNpuMoe = false,
+                loopbackPort = 8080,
+                internalToken = "tok-dense",
+                hasBenchmarkRuntimeOverride = false,
+                hasPendingOrHistoryImages = false,
+                visionLoadedOnServer = false,
+                denseServerFirstEnabled = false,
+                isDenseUsingEmbeddedServer = true,
+            )
+        )
+
+        // Debug-property opt-in path (debug.mobiinfer.dense_server_first=1): C++ mounts
+        // MoeRuntime (isDenseUsingEmbeddedServer=true) even when Kotlin's default flag is
+        // false; LlamaEngine forwards denseServerFirstEnabled = flag || isDenseUsingEmbeddedServer
+        // so in-app chat routes through Server-First while serverFirstChatEnabled stays the kill-switch.
+        val propOptInEnabled = LlamaEngine.denseServerFirstEnabled || true
+        assertTrue(
+            ServerFirstChatBridge.shouldUseServerFirst(
+                flagEnabled = true,
+                isHexagonNpuMoe = false,
+                loopbackPort = 43210,
+                internalToken = "tok-dense",
+                hasBenchmarkRuntimeOverride = false,
+                hasPendingOrHistoryImages = false,
+                visionLoadedOnServer = false,
+                denseServerFirstEnabled = propOptInEnabled,
+                isDenseUsingEmbeddedServer = true,
+            )
+        )
+
+        // Flag ON without embedded server mounted -> still falls back to Direct JNI.
+        assertFalse(
+            ServerFirstChatBridge.shouldUseServerFirst(
+                flagEnabled = true,
+                isHexagonNpuMoe = false,
+                loopbackPort = 8080,
+                internalToken = "tok-dense",
+                hasBenchmarkRuntimeOverride = false,
+                hasPendingOrHistoryImages = false,
+                visionLoadedOnServer = false,
+                denseServerFirstEnabled = true,
+                isDenseUsingEmbeddedServer = false,
+            )
+        )
+
+        // Flag ON + embedded server mounted -> routes Dense chat through Server-First.
+        assertTrue(
+            ServerFirstChatBridge.shouldUseServerFirst(
+                flagEnabled = true,
+                isHexagonNpuMoe = false,
+                loopbackPort = 43210,
+                internalToken = "tok-dense",
+                hasBenchmarkRuntimeOverride = false,
+                hasPendingOrHistoryImages = false,
+                visionLoadedOnServer = false,
+                denseServerFirstEnabled = true,
+                isDenseUsingEmbeddedServer = true,
+            )
+        )
+
+        // Dense Server-First with deferred mmproj supports image turns cleanly.
+        assertTrue(
+            ServerFirstChatBridge.shouldUseServerFirst(
+                flagEnabled = true,
+                isHexagonNpuMoe = false,
+                loopbackPort = 43210,
+                internalToken = "tok-dense",
+                hasBenchmarkRuntimeOverride = false,
+                hasPendingOrHistoryImages = true,
+                visionLoadedOnServer = false,
+                hasDeferredVisionOnServer = true,
+                denseServerFirstEnabled = true,
+                isDenseUsingEmbeddedServer = true,
+            )
+        )
+
+        // Dense Server-First still honors global kill-switch, video prefill, and benchmark fallback.
+        assertFalse(
+            ServerFirstChatBridge.shouldUseServerFirst(
+                flagEnabled = false,
+                isHexagonNpuMoe = false,
+                loopbackPort = 43210,
+                internalToken = "tok-dense",
+                hasBenchmarkRuntimeOverride = false,
+                hasPendingOrHistoryImages = false,
+                visionLoadedOnServer = false,
+                denseServerFirstEnabled = true,
+                isDenseUsingEmbeddedServer = true,
+            )
+        )
+        assertFalse(
+            ServerFirstChatBridge.shouldUseServerFirst(
+                flagEnabled = true,
+                isHexagonNpuMoe = false,
+                loopbackPort = 43210,
+                internalToken = "tok-dense",
+                hasBenchmarkRuntimeOverride = false,
+                hasPendingOrHistoryImages = false,
+                visionLoadedOnServer = true,
+                hasDeferredVisionOnServer = true,
+                hasPendingVideoPrefill = true,
+                denseServerFirstEnabled = true,
+                isDenseUsingEmbeddedServer = true,
+            )
+        )
+        assertFalse(
+            ServerFirstChatBridge.shouldUseServerFirst(
+                flagEnabled = true,
+                isHexagonNpuMoe = false,
+                loopbackPort = 43210,
+                internalToken = "tok-dense",
+                hasBenchmarkRuntimeOverride = true,
+                hasPendingOrHistoryImages = false,
+                visionLoadedOnServer = false,
+                denseServerFirstEnabled = true,
+                isDenseUsingEmbeddedServer = true,
+            )
+        )
+    }
+
+    @Test
     fun samplingOptionsMatchCppSingleSourceDefaultsAcrossTemperatureGrid() {
         // Greedy temperatures (0.0, negative, -0.0, sub-0.05 snapping to 0.0) -> exact greedy tuple.
         for (raw in listOf(0.0f, -0.0f, -0.5f, 0.04f)) {

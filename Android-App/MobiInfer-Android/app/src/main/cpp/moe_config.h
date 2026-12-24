@@ -638,4 +638,21 @@ inline int resolve_android_cache_ram_mib(
     return 0;
 }
 
+// Opt-in gate allowing Dense models (empty `experts_dir`) to run on
+// MoeRuntime's embedded `server_context` + silent loopback + Local API (#292 PR-C).
+// Strictly false by default until real-device soak completes. An explicit
+// Android debug property (`debug.mobiinfer.dense_server_first`) overrides the
+// Kotlin flag (`0`/`false`/`off` forces off; any other non-empty value forces on).
+inline bool resolve_dense_server_first_enabled(
+        bool kotlin_opt_in,
+        const std::string & prop_value) {
+    if (!prop_value.empty()) {
+        if (prop_value == "0" || prop_value == "false" || prop_value == "off") {
+            return false;
+        }
+        return true;
+    }
+    return kotlin_opt_in;
+}
+
 } // namespace mobiinfer
