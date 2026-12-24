@@ -135,6 +135,12 @@ inline bool is_qwen4_gsq_q3k(const std::string & path) {
     return path.find("/qwen4-35b-a3b-gsq-rco-q3k/") != std::string::npos;
 }
 
+// Some v81 tablets (including TB323FU) identify as SM8850P. Limit this
+// policy to the standard GSQ-RCO package and the two known SoC identifiers.
+inline bool use_gsq_sm8850_profile(bool gsq_q3k, const std::string & soc) {
+    return gsq_q3k && (soc == "SM8850" || soc == "SM8850P");
+}
+
 // Scope 3 skips split synchronization on narrow target graphs. On SM8850
 // with GSQ-RCO Q3_K this can corrupt later replies during DFlash verification.
 // Scope 0 waits at backend boundaries while keeping each split batched.

@@ -41,6 +41,12 @@ static void test_qwen4_target_sync_default() {
     constexpr const char * scope = "LLAMA_Q4_TARGET_SYNC_SCOPE";
     mobiinfer::ScopedEnvGuard outer;
     outer.unset(scope);
+    using mobiinfer::use_gsq_sm8850_profile;
+    CHECK(use_gsq_sm8850_profile(true, "SM8850"), "phone GSQ profile");
+    CHECK(use_gsq_sm8850_profile(true, "SM8850P"), "tablet GSQ profile");
+    CHECK(!use_gsq_sm8850_profile(false, "SM8850P"), "other tablet models keep their defaults");
+    CHECK(!use_gsq_sm8850_profile(true, "SM8750P"), "older tablet keeps its defaults");
+    CHECK(!use_gsq_sm8850_profile(true, "SM8850X"), "unknown suffix keeps its defaults");
     for (bool gsq_sm8850 : {true, false}) {
         mobiinfer::ScopedEnvGuard runtime;
         mobiinfer::apply_qwen4_target_sync_default(runtime, gsq_sm8850);

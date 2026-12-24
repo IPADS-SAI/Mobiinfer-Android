@@ -1771,7 +1771,8 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     probe.kv_streaming = moe_should_use_streaming_kv(probe.context_size, qwen4, low_vmem) && probe.kv_paged;
     impl->kv_streaming_upfront = probe.kv_streaming;
     const bool gsq_q3k = qwen4 && mobiinfer::is_qwen4_gsq_q3k(model);
-    const bool gsq_sm8850 = gsq_q3k && mobiinfer::android_prop_get("ro.soc.model") == "SM8850";
+    const bool gsq_sm8850 = mobiinfer::use_gsq_sm8850_profile(
+        gsq_q3k, mobiinfer::android_prop_get("ro.soc.model"));
     const bool is_q2k_layer = mobiinfer::use_q2k_layer_defaults(probe.layer0_bytes, gsq_q3k);
     const bool is_16g_device = phys_bytes >= 14LL * 1024LL * 1024LL * 1024LL;
     const bool qwen4_q2k_16g = qwen4 && !low_vmem && is_q2k_layer &&
