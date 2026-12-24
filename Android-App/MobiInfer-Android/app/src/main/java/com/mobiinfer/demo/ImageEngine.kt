@@ -568,7 +568,7 @@ class ImageEngine private constructor(
     /** Integer-only cross-runtime arena bytes reported by the external MoE executor (0 when off). */
     suspend fun moeReportedBytes(): Long = withContext(imageDispatcher) {
         if (isLoaded && !destroyed) {
-            runCatching { nativeMoeReportedBytes() }.getOrDefault(0L)
+            runCatchingNonCancellation { nativeMoeReportedBytes() }.getOrDefault(0L)
         } else {
             0L
         }
@@ -648,7 +648,7 @@ class ImageEngine private constructor(
             }
             loadedSession = this@loadOnImageThread
             isLoaded = true
-            modelVersion = runCatching { nativeModelVersion() }.getOrDefault("Unknown")
+            modelVersion = runCatchingNonCancellation { nativeModelVersion() }.getOrDefault("Unknown")
             CriticalLog.log("imagegen", "new_sd_ctx done: $modelVersion")
             _state.value = ImageState.Ready
             Log.i(TAG, "Imagegen ready ($modelVersion)")
