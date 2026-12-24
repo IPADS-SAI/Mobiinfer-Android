@@ -12,6 +12,16 @@ import org.junit.Test
 class TextIsolationAndHintsTest {
 
     @Test
+    fun conversationTitleKeepsOnlyWholeSurrogatePairsAtLimit() {
+        fun title(text: String) = ConversationStore.autoTitle(listOf(ChatMessage.UserMessage(1L, text)))
+        val prefix = "a".repeat(23)
+        assertEquals(prefix + "…", title(prefix + "😳💕"))
+        val exact = "a".repeat(22) + "😳"
+        assertEquals(exact, title(exact))
+        assertEquals(exact + "…", title(exact + "💕"))
+    }
+
+    @Test
     fun blankDraftDoesNotRequireAConversationFileForRestore() {
         assertFalse(ConversationStore.hasPersistableContent(emptyList()))
         assertFalse(ConversationStore.hasPersistableContent(listOf(ChatMessage.WelcomeCard())))

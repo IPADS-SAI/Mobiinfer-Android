@@ -310,7 +310,7 @@ object ConversationStore {
                     if (firstText == null) firstText = text
                     if (o.optString("type") == "user") { firstText = text; break }
                 }
-                firstText?.let { title = it.lineSequence().first().take(TITLE_MAX).trim() }
+                firstText?.let { title = truncateSurrogateSafe(it.lineSequence().first(), TITLE_MAX).trim() }
                 updatedAt = messages.lastModified()
             }
             conversations.add(
@@ -686,7 +686,7 @@ object ConversationStore {
         } as? ChatMessage.UserMessage ?: return null
         val raw = first.text.ifBlank { first.documentName.orEmpty() }
         val clean = raw.replace('\n', ' ').trim()
-        return if (clean.length <= TITLE_MAX) clean else clean.substring(0, TITLE_MAX) + "…"
+        return if (clean.length <= TITLE_MAX) clean else truncateSurrogateSafe(clean, TITLE_MAX) + "…"
     }
 
     /** Every generated PNG referenced by any saved conversation. */
