@@ -261,6 +261,7 @@ run_tier_l0() {
                 "python3 -B tools/server/tests/runtime-services/check_protocol.py"
         fi
         run_check L0 "release_tag_guard" "bash scripts/test-release-tag-guard.sh"
+        run_check L0 "release_apk_guard" "python3 -B tools/imagegen/test_check_release_apk.py"
         run_check L0 "coexistence_unittest" \
             "cd bench/coexistence && python3 -B -m unittest -v test_mobiinfer.py"
         run_check L0 "coexistence_plan" \
