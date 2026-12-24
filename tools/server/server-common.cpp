@@ -13,6 +13,16 @@
 #include <sstream>
 #include <fstream>
 
+std::string format_decode_failure(int ret, int32_t n_tokens, bool embeddings, bool spec_verify) {
+    // -2 also covers KV restoration and memory preparation. It does not prove OOM.
+    const char * reason = ret == -2 ? "Memory preparation or allocation failed" :
+                          ret == -3 ? "Execution or state commit failed" : "Compute error";
+    return std::string(reason) + " (llama_decode=" + std::to_string(ret) +
+           ", batch_tokens=" + std::to_string(n_tokens) +
+           ", embeddings=" + (embeddings ? "1" : "0") +
+           ", spec_verify=" + (spec_verify ? "1" : "0") + ").";
+}
+
 json format_error_response(const std::string & message, const enum error_type type) {
     std::string type_str;
     int code = 500;

@@ -5439,7 +5439,7 @@ private:
                             }
                             err += "Free memory or shorten the prompt, then retry.";
                         } else {
-                            err = "Compute error.";
+                            err = format_decode_failure(ret, n_tokens, batch_is_embd, has_spec_verify);
                         }
                     }
 
