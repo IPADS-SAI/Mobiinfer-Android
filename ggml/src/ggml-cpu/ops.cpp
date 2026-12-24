@@ -8294,6 +8294,11 @@ void ggml_compute_forward_timestep_embedding(
 
 // ggml_compute_forward_argsort
 
+// Keep a strict weak ordering even for invalid scores in a masked row.
+static inline float ggml_cpu_rank_score(float x) {
+    return isnan(x) ? -INFINITY : x;
+}
+
 template<enum ggml_sort_order order>
 struct cmp_argsort {
     const float * data;
@@ -8330,6 +8335,18 @@ static void ggml_compute_forward_argsort_f32(
 
         for (int64_t j = 0; j < ne0; j++) {
             dst_data[j] = j;
+        }
+
+        if (dst->op_params[1] & GGML_ARGSORT_CPU_STABLE) {
+            const auto cmp = [src_data, order](int32_t a, int32_t b) {
+                const float x = ggml_cpu_rank_score(src_data[a]);
+                const float y = ggml_cpu_rank_score(src_data[b]);
+                return order == GGML_SORT_ORDER_ASC ? x < y : x > y;
+            };
+            if (!std::is_sorted(dst_data, dst_data + ne0, cmp)) {
+                std::stable_sort(dst_data, dst_data + ne0, cmp);
+            }
+            continue;
         }
 
         switch (order) {
@@ -8396,18 +8413,58 @@ static void ggml_compute_forward_top_k_f32(
     for (int64_t i = ith; i < nr; i += nth) {
         const float * src_data = (float *)((char *) src0->data + i*nb01);
 
-        for (int64_t j = 0; j < ne00; j++) {
+        const bool prefer_low = dst->op_params[0] & GGML_TOP_K_CPU_PREFER_LOW_INDEX;
+        const int64_t prefix = prefer_low && top_k >= 64 && ne00 > 32LL * top_k ? 16LL * top_k : ne00;
+        for (int64_t j = 0; j < prefix; j++) {
             tmp[j] = j;
         }
 
-        std::partial_sort(tmp, tmp + top_k, tmp + ne00, cmp_top_k{src_data});
+        if (prefer_low) {
+            // Cells expanded from the same QSA block share an exact score.
+            // Select the lowest indices at the cutoff, including masked cells.
+            const auto prefer_first = [src_data](int32_t a, int32_t b) {
+                const float x = ggml_cpu_rank_score(src_data[a]);
+                const float y = ggml_cpu_rank_score(src_data[b]);
+                return x == y ? a < b : x > y;
+            };
+            if (top_k < 64) {
+                std::partial_sort(tmp, tmp + top_k, tmp + ne00, prefer_first);
+            } else {
+                // The prefix's kth score is a lower bound. Later ties lose
+                // by index. Tighten the bound as candidates accumulate.
+                int64_t count = ne00;
+                if (prefix < ne00) {
+                    std::nth_element(tmp, tmp + top_k - 1, tmp + prefix, prefer_first);
+                    float cutoff = ggml_cpu_rank_score(src_data[tmp[top_k - 1]]);
+                    count = top_k;
+                    for (int64_t j = prefix; j < ne00; ++j) {
+                        if (src_data[j] > cutoff) {
+                            tmp[count++] = (int32_t) j;
+                            if (count == 4LL * top_k) {
+                                std::nth_element(tmp, tmp + top_k - 1, tmp + count, prefer_first);
+                                cutoff = ggml_cpu_rank_score(src_data[tmp[top_k - 1]]);
+                                count = top_k;
+                            }
+                        }
+                    }
+                }
+                if (count > top_k) {
+                    std::nth_element(tmp, tmp + top_k, tmp + count, prefer_first);
+                }
+                if (dst->op_params[0] & GGML_TOP_K_CPU_SORT_SELECTED) {
+                    std::sort(tmp, tmp + top_k, prefer_first);
+                }
+            }
+        } else {
+            std::partial_sort(tmp, tmp + top_k, tmp + ne00, cmp_top_k{src_data});
+        }
 
         int32_t * dst_data = (int32_t *)((char *) dst->data + i*nb1);
 
         std::copy(tmp, tmp + top_k, dst_data);
 
         // emphasize that the order is not important
-        if (top_k > 1) {
+        if (top_k > 1 && !(prefer_low && (dst->op_params[0] & GGML_TOP_K_CPU_SORT_SELECTED))) {
             std::swap(dst_data[0], dst_data[1]);
         }
     }

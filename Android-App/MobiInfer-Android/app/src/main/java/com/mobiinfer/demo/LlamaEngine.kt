@@ -2893,7 +2893,17 @@ class LlamaEngine private constructor(
                     fullReset()
                     appliedSystemPrompt = null
                 }
-                restoreTurnsLocked(turns)
+                // MoeRuntime::restore() clears impl->messages before replaying
+                // turns, so prepend the active system message when non-blank to
+                // keep native fallback history in sync with ServerFirstChatBridge.
+                val turnsToRestore = if (!systemPrompt.isNullOrBlank() &&
+                    turns.none { it.role == "system" }
+                ) {
+                    listOf(ChatHistoryTurn(role = "system", text = systemPrompt)) + turns
+                } else {
+                    turns
+                }
+                restoreTurnsLocked(turnsToRestore)
                 _state.value = LlamaState.ModelReady
             } catch (e: Exception) {
                 Log.e(TAG, "resetAndRestoreConversation failed", e)

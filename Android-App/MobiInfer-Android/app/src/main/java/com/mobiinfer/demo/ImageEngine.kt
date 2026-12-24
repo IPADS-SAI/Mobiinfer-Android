@@ -94,6 +94,8 @@ class ImageEngine private constructor(
         @Volatile
         private var instance: ImageEngine? = null
 
+        fun getInstanceOrNull(): ImageEngine? = synchronized(this) { instance }
+
         fun getInstance(context: Context): ImageEngine =
             instance ?: synchronized(this) {
                 ImageEngine(context.applicationContext).also { instance = it }
@@ -172,6 +174,10 @@ class ImageEngine private constructor(
 
     @Volatile
     var isLoaded = false
+        private set
+
+    @Volatile
+    var loadedDiffusionModelPath: String? = null
         private set
 
     // ---- phase timings of the most recent draw -------------------------
@@ -439,6 +445,7 @@ class ImageEngine private constructor(
         runCatching { nativeFree() }
             .onFailure { Log.w(TAG, "nativeFree failed", it) }
         isLoaded = false
+        loadedDiffusionModelPath = null
         _state.value = ImageState.Uninitialized
         Log.i(TAG, "Image engine freed")
     }
@@ -550,6 +557,7 @@ class ImageEngine private constructor(
                 return@withContext false
             }
             isLoaded = true
+            loadedDiffusionModelPath = diffusionModelPath
             modelVersion = runCatching { nativeModelVersion() }.getOrDefault("Unknown")
             CriticalLog.log("imagegen", "new_sd_ctx done: $modelVersion")
             _state.value = ImageState.Ready

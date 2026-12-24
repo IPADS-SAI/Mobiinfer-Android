@@ -48,6 +48,8 @@ object ModelPrefsStore {
     const val KEY_RESIDUAL_ADAPTER_ENABLED_PREFIX = "residual_adapter_enabled_"
     const val KEY_LOCAL_API_PORT = "local_api_port"
     const val KEY_LOCAL_API_LAN_ENABLED = "local_api_lan_enabled"
+    const val KEY_IMAGE_API_PORT = "image_api_port"
+    const val KEY_IMAGE_API_LAN_ENABLED = "image_api_lan_enabled"
 
     // Text-to-image generation defaults. Kept in prefs (not per-model) so a
     // MOSS fp16 <-> q4 switch keeps the user's size/step choices; the step
@@ -119,6 +121,7 @@ object ModelPrefsStore {
     const val MIN_LOCAL_API_PORT = 1024
     const val MAX_LOCAL_API_PORT = 65535
     const val DEFAULT_LOCAL_API_PORT = 8080
+    const val DEFAULT_IMAGE_API_PORT = 8081
     const val LOCAL_API_BIND_LOOPBACK = "127.0.0.1"
     const val LOCAL_API_BIND_LAN = "0.0.0.0"
 
@@ -1082,4 +1085,107 @@ object ModelPrefsStore {
 
     fun localApiBindHost(lanEnabled: Boolean): String =
         if (lanEnabled) LOCAL_API_BIND_LAN else LOCAL_API_BIND_LOOPBACK
+
+    enum class ImageApiPortValidation {
+        VALID,
+        INVALID_RANGE,
+        COLLIDES_WITH_LLM,
+    }
+
+    data class ImageApiPortCheck(
+        val port: Int?,
+        val status: ImageApiPortValidation,
+    )
+
+    fun isValidImageApiPort(port: Int, llmApiPort: Int = -1): Boolean =
+        isValidLocalApiPort(port) && (llmApiPort <= 0 || port != llmApiPort)
+
+    /**
+     * Checks whether [candidateLlmPort] collides with the Image Local API port
+     * (either the currently running Image API port or the configured port).
+     * Returns the conflicting port number, or null if there is no collision.
+     */
+    fun llmPortConflictsWithImageApi(
+        candidateLlmPort: Int,
+        configuredImagePort: Int,
+        runningImagePort: Int = 0,
+    ): Int? {
+        if (runningImagePort > 0 && candidateLlmPort == runningImagePort) {
+            return runningImagePort
+        }
+        if (configuredImagePort > 0 && candidateLlmPort == configuredImagePort) {
+            return configuredImagePort
+        }
+        return null
+    }
+
+    /**
+     * Parses and validates a user-entered Image Local API port string.
+     *
+     * Blank input defaults to [DEFAULT_IMAGE_API_PORT] (8081) unless that port
+     * collides with [llmApiPort], in which case [ImageApiPortValidation.COLLIDES_WITH_LLM]
+     * is reported so the caller never silently binds over the LLM API server.
+     */
+    fun validateImageApiPort(raw: String, llmApiPort: Int = -1): ImageApiPortCheck {
+        val trimmed = raw.trim()
+        val parsed = if (trimmed.isEmpty()) {
+            DEFAULT_IMAGE_API_PORT
+        } else {
+            trimmed.toIntOrNull()
+                ?: return ImageApiPortCheck(null, ImageApiPortValidation.INVALID_RANGE)
+        }
+        if (!isValidLocalApiPort(parsed)) {
+            return ImageApiPortCheck(null, ImageApiPortValidation.INVALID_RANGE)
+        }
+        if (llmApiPort > 0 && parsed == llmApiPort) {
+            return ImageApiPortCheck(null, ImageApiPortValidation.COLLIDES_WITH_LLM)
+        }
+        return ImageApiPortCheck(parsed, ImageApiPortValidation.VALID)
+    }
+
+    fun getImageApiPort(context: Context): Int = getImageApiPort(prefs(context))
+
+    internal fun getImageApiPort(preferences: SharedPreferences): Int {
+        val llmPort = getLocalApiPort(preferences)
+        val hasStored = preferences.contains(KEY_IMAGE_API_PORT)
+        val stored = preferences.getInt(KEY_IMAGE_API_PORT, DEFAULT_IMAGE_API_PORT)
+        if (hasStored && isValidImageApiPort(stored, llmPort)) {
+            return stored
+        }
+        val candidate = if (isValidLocalApiPort(stored) && stored != llmPort) {
+            stored
+        } else {
+            DEFAULT_IMAGE_API_PORT
+        }
+        if (candidate != llmPort) return candidate
+        return if (llmPort < MAX_LOCAL_API_PORT) llmPort + 1 else MIN_LOCAL_API_PORT
+    }
+
+    fun setImageApiPort(context: Context, port: Int, activeLlmPort: Int = -1): Boolean =
+        setImageApiPort(prefs(context), port, activeLlmPort)
+
+    internal fun setImageApiPort(
+        preferences: SharedPreferences,
+        port: Int,
+        activeLlmPort: Int = -1,
+    ): Boolean {
+        val configuredLlmPort = getLocalApiPort(preferences)
+        if (!isValidImageApiPort(port, configuredLlmPort)) return false
+        if (activeLlmPort > 0 && port == activeLlmPort) return false
+        preferences.edit().putInt(KEY_IMAGE_API_PORT, port).apply()
+        return true
+    }
+
+    /** Opt-in LAN binding for the Image Local API server. Strictly defaults to false (127.0.0.1 only). */
+    fun isImageApiLanEnabled(context: Context): Boolean = isImageApiLanEnabled(prefs(context))
+
+    internal fun isImageApiLanEnabled(preferences: SharedPreferences): Boolean =
+        preferences.getBoolean(KEY_IMAGE_API_LAN_ENABLED, false)
+
+    fun setImageApiLanEnabled(context: Context, enabled: Boolean) =
+        setImageApiLanEnabled(prefs(context), enabled)
+
+    internal fun setImageApiLanEnabled(preferences: SharedPreferences, enabled: Boolean) {
+        preferences.edit().putBoolean(KEY_IMAGE_API_LAN_ENABLED, enabled).apply()
+    }
 }

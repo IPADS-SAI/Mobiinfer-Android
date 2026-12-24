@@ -62,14 +62,9 @@ object AppErrorFormatter {
         val generic = context.getString(R.string.download_failed_generic)
         if (error != null) {
             return when (error) {
-                is AppError.DownloadFailed -> {
-                    val detail = error.detail?.trim().orEmpty()
-                    if (detail.isEmpty() || detail == generic) {
-                        generic
-                    } else {
-                        context.getString(R.string.download_failed, detail)
-                    }
-                }
+                // Keep unclassified exception details in logs rather than leaking
+                // raw URLs, HTTP diagnostics, or stale-locale strings into UI toasts.
+                is AppError.DownloadFailed -> generic
                 else -> context.getString(R.string.download_failed, context.getString(messageRes(error)))
             }
         }
