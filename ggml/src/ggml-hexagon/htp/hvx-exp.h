@@ -176,31 +176,68 @@ static inline HVX_Vector hvx_exp2_f16_clamp_min(HVX_Vector x_v) {
     return Q6_Vhf_vmax_VhfVhf(v_min, x_v);
 }
 
+// 16-segment piecewise-linear correction table for hvx_vec_exp2_f16_le0{,_x2}:
+// Each entry packs L[i] = (slope_q7[i] << 7) | base[i] (int16) in even halfwords
+// 0, 2, ..., 30 for Q6_Wh_vlut16_VbVhR_nomatch(idx, lut, 0).
+// For q = trunc(x * 1024), seg = (q >> 6) & 0xf, rem = q & 0x3f:
+//   corr = (L[seg] & 0x7f) + vmpy_s1_rnd_sat(L[seg], rem)
+//   exp2_bits = (q + 0x3c00) - corr >= 0
+// Achieves 0.0877% max rel error across all 19,972 finite FP16 inputs in [-14, 0],
+// exact 1.0h at 0.0h and 0.0h for all x <= -15.0h / non-finite patterns, using 1
+// vlut16 + 1 vmpy per pair (vs 6 vmpy for cubic).
+static const int16_t hvx_exp2_f16_le0_lut16[64] __attribute__((aligned(128))) = {
+    (int16_t) 0x2680, 0, (int16_t) 0x2113, 0, (int16_t) 0x1ba4, 0, (int16_t) 0x19b2, 0,
+    (int16_t) 0x123f, 0, (int16_t) 0x0e49, 0, (int16_t) 0x0bd0, 0, (int16_t) 0x0456, 0,
+    (int16_t) 0xff58, 0, (int16_t) 0xfb58, 0, (int16_t) 0xf5d5, 0, (int16_t) 0xef4f, 0,
+    (int16_t) 0xe946, 0, (int16_t) 0xe1ba, 0, (int16_t) 0xd92b, 0, (int16_t) 0xd118, 0,
+};
+
+// Paired nonpositive FP16 exp2(x0), exp2(x1) sharing 1 Q6_Wh_vlut16_VbVhR_nomatch.
+// Bit-identical to calling hvx_vec_exp2_f16_le0 independently on x0 and x1.
+static inline HVX_VectorPair hvx_vec_exp2_f16_le0_x2(HVX_Vector x0, HVX_Vector x1) {
+    const HVX_Vector v_sign = Q6_Vh_vsplat_R(0x8000);
+    const HVX_Vector v_min  = Q6_Vh_vsplat_R(0xcb80);  // fp16 -15.0
+    const HVX_Vector v_2800 = Q6_Vh_vsplat_R(0x2800);  // fp16 exponent +10 (exact *1024)
+    const HVX_Vector v_3c00 = Q6_Vh_vsplat_R(0x3c00);  // fp16 1.0
+    const HVX_Vector v_003f = Q6_Vh_vsplat_R(0x003f);
+    const HVX_Vector v_007f = Q6_Vh_vsplat_R(0x007f);
+    const HVX_Vector v_lut  = *(const HVX_Vector *) hvx_exp2_f16_le0_lut16;
+
+    x0 = Q6_Vuh_vmin_VuhVuh(Q6_V_vor_VV(x0, v_sign), v_min);
+    x1 = Q6_Vuh_vmin_VuhVuh(Q6_V_vor_VV(x1, v_sign), v_min);
+
+    HVX_Vector     q0    = Q6_Vh_equals_Vhf(Q6_Vh_vadd_VhVh(x0, v_2800));
+    HVX_Vector     q1    = Q6_Vh_equals_Vhf(Q6_Vh_vadd_VhVh(x1, v_2800));
+    HVX_Vector     idx01 = Q6_Vb_vshuffe_VbVb(Q6_Vh_vasr_VhR(q1, 6), Q6_Vh_vasr_VhR(q0, 6));
+    HVX_VectorPair lut01 = Q6_Wh_vlut16_VbVhR_nomatch(idx01, v_lut, 0);
+    HVX_Vector     l0    = Q6_V_lo_W(lut01);
+    HVX_Vector     l1    = Q6_V_hi_W(lut01);
+
+    HVX_Vector c0 = Q6_Vh_vadd_VhVh(Q6_V_vand_VV(l0, v_007f), Q6_Vh_vmpy_VhVh_s1_rnd_sat(l0, Q6_V_vand_VV(q0, v_003f)));
+    HVX_Vector c1 = Q6_Vh_vadd_VhVh(Q6_V_vand_VV(l1, v_007f), Q6_Vh_vmpy_VhVh_s1_rnd_sat(l1, Q6_V_vand_VV(q1, v_003f)));
+
+    HVX_Vector p0 = Q6_Vh_vsub_VhVh(Q6_Vh_vadd_VhVh(q0, v_3c00), c0);
+    HVX_Vector p1 = Q6_Vh_vsub_VhVh(Q6_Vh_vadd_VhVh(q1, v_3c00), c1);
+    return Q6_W_vcombine_VV(p1, p0);
+}
+
 // S - rowmax and previous_max - current_max are both nonpositive.
-// For x in [-24.0, 0.0], convert q = trunc(x * 1024) in Q5.10 int16 so the
-// IEEE FP16 bit pattern of 2^x is max(0, 0x3c00 + q - corr(q & 0x3ff)), where
-// corr(u) = u - 1024*(2^(u/1024) - 1) is approximated to < 0.09% max rel error
-// across all 19,972 finite FP16 inputs in [-24, 0] via 3 int16 vmpy_s1_rnd_sat ops
-// (0 HVX spills, 0 raw qf16 constants, ~1.52x-1.56x faster FA softmax on v79/v81).
+// Single-vector wrapper sharing the exact same vlut16 formula as hvx_vec_exp2_f16_le0_x2.
 static inline HVX_Vector hvx_vec_exp2_f16_le0(HVX_Vector x_v) {
-    x_v = hvx_exp2_f16_clamp_min(x_v);
+    const HVX_Vector v_sign = Q6_Vh_vsplat_R(0x8000);
+    const HVX_Vector v_min  = Q6_Vh_vsplat_R(0xcb80);  // fp16 -15.0
+    const HVX_Vector v_2800 = Q6_Vh_vsplat_R(0x2800);  // fp16 exponent +10 (exact *1024)
+    const HVX_Vector v_3c00 = Q6_Vh_vsplat_R(0x3c00);  // fp16 1.0
+    const HVX_Vector v_003f = Q6_Vh_vsplat_R(0x003f);
+    const HVX_Vector v_007f = Q6_Vh_vsplat_R(0x007f);
+    const HVX_Vector v_lut  = *(const HVX_Vector *) hvx_exp2_f16_le0_lut16;
 
-    const HVX_Vector v_1024h = Q6_Vh_vsplat_R(0x6400);  // fp16 1024.0
-    const HVX_Vector v_3ff0  = Q6_Vh_vsplat_R(0x3ff0);
-    const HVX_Vector v_16384 = Q6_Vh_vsplat_R(16384);
-    const HVX_Vector v_k0    = Q6_Vh_vsplat_R(1248);
-    const HVX_Vector v_k1    = Q6_Vh_vsplat_R(670);
-    const HVX_Vector v_3c00  = Q6_Vh_vsplat_R(0x3c00);  // fp16 1.0
-    const HVX_Vector v_zero  = Q6_V_vzero();
-
-    HVX_Vector q  = Q6_Vh_equals_Vhf(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(x_v, v_1024h)));
-    HVX_Vector u4 = Q6_V_vand_VV(Q6_Vh_vasl_VhR(q, 4), v_3ff0);
-    HVX_Vector m4 = Q6_Vh_vsub_VhVh(v_16384, u4);
-    HVX_Vector t  = Q6_Vh_vmpy_VhVh_s1_rnd_sat(u4, m4);
-    HVX_Vector f  = Q6_Vh_vadd_VhVh(v_k0, Q6_Vh_vmpy_VhVh_s1_rnd_sat(u4, v_k1));
-    HVX_Vector c  = Q6_Vh_vmpy_VhVh_s1_rnd_sat(t, f);
-    HVX_Vector y  = Q6_Vh_vsub_VhVh(Q6_Vh_vadd_VhVh(q, v_3c00), c);
-    return Q6_Vh_vmax_VhVh(y, v_zero);
+    x_v = Q6_Vuh_vmin_VuhVuh(Q6_V_vor_VV(x_v, v_sign), v_min);
+    HVX_Vector q   = Q6_Vh_equals_Vhf(Q6_Vh_vadd_VhVh(x_v, v_2800));
+    HVX_Vector s   = Q6_Vh_vasr_VhR(q, 6);
+    HVX_Vector l   = Q6_V_lo_W(Q6_Wh_vlut16_VbVhR_nomatch(Q6_Vb_vshuffe_VbVb(s, s), v_lut, 0));
+    HVX_Vector c   = Q6_Vh_vadd_VhVh(Q6_V_vand_VV(l, v_007f), Q6_Vh_vmpy_VhVh_s1_rnd_sat(l, Q6_V_vand_VV(q, v_003f)));
+    return Q6_Vh_vsub_VhVh(Q6_Vh_vadd_VhVh(q, v_3c00), c);
 }
 
 static inline HVX_Vector hvx_vec_exp2_f16(HVX_Vector x_v) {

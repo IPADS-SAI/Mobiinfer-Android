@@ -72,7 +72,7 @@ static void store_f16_bits(__fp16 * p, uint16_t u) {
 
 static int verify_outputs(const char * label, const __fp16 * out, uint32_t n_elems) {
     double max_rel = 0.0;
-    const double limit = __HVX_ARCH__ >= 79 && strcmp(label, "fa_le0") == 0 ? 0.001 : 0.01;
+    const double limit = strcmp(label, "fa_le0") == 0 ? 0.001 : 0.01;
     uint16_t worst_in = 0, worst_got = 0;
     double worst_ref = 0.0;
     int fails = 0;

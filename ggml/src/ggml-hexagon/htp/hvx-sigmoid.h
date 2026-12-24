@@ -363,138 +363,13 @@ static inline HVX_Vector hvx_vec_gelu_f32(HVX_Vector x) {
     return Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(x, v_min_x), prod, v_zero);
 }
 
-// 4-way ILP GELU sigmoid factor: s_k = sigmoid(2 * sqrt(2/pi) * x_k * (1 + 0.044715 * x_k^2)).
-// On HVX v79+, folds -log2(e) directly into the cubic coefficients after clamping x to [-10, +6]
-// (g in [-36.1, +126.0], strictly normal 2^g, 0 overflow even for |x| -> FLT_MAX) so we eliminate
-// intermediate Vsf normalizations and the second range clamp/multiply inside sigmoid_f32x4.
-static inline void hvx_vec_gelu_sig_f32x4(
-        HVX_Vector x0, HVX_Vector x1, HVX_Vector x2, HVX_Vector x3,
-        HVX_Vector * s0, HVX_Vector * s1, HVX_Vector * s2, HVX_Vector * s3) {
-#if __HVX_ARCH__ >= 79
-    const HVX_Vector min_x    = hvx_vec_splat_f32(-10.0f);
-    const HVX_Vector max_x    = hvx_vec_splat_f32(6.0f);
-    const HVX_Vector v_zero   = Q6_V_vzero();
-    // -log2(e) * 2 * sqrt(2/pi) and -log2(e) * 2 * sqrt(2/pi) * 0.044715
-    const HVX_Vector v_c1     = hvx_vec_splat_f32(-2.302208328640713f);
-    const HVX_Vector v_c3_qf  = Q6_Vqf32_vadd_VsfVsf(hvx_vec_splat_f32(-0.1029432454151705f), v_zero);
-    const HVX_Vector v_r2n    = Q6_V_vsplat_R(0x4b400000); // 1.5 * 2^23
-    const HVX_Vector v_one    = hvx_vec_splat_f32(1.0f);
-    const HVX_Vector v_c4     = Q6_Vqf32_vadd_VsfVsf(hvx_vec_splat_f32(0.009666368f), v_zero);
-    const HVX_Vector v_c3     = hvx_vec_splat_f32(0.055921976f);
-    const HVX_Vector v_c2     = hvx_vec_splat_f32(0.240223497f);
-    const HVX_Vector v_e1     = hvx_vec_splat_f32(0.693121016f);
-    const HVX_Vector v_magic  = Q6_V_vsplat_R(0x7EEEEBB3);
-    const HVX_Vector v_two_qf = Q6_Vqf32_vadd_VsfVsf(hvx_vec_splat_f32(2.0f), v_zero);
-
-    const HVX_Vector xc0 = Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(x0, min_x), max_x);
-    const HVX_Vector xc1 = Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(x1, min_x), max_x);
-    const HVX_Vector xc2 = Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(x2, min_x), max_x);
-    const HVX_Vector xc3 = Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(x3, min_x), max_x);
-
-    const HVX_Vector t0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(xc0, xc0), v_c3_qf), v_c1));
-    const HVX_Vector t1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(xc1, xc1), v_c3_qf), v_c1));
-    const HVX_Vector t2 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(xc2, xc2), v_c3_qf), v_c1));
-    const HVX_Vector t3 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(xc3, xc3), v_c3_qf), v_c1));
-
-    const HVX_Vector g0 = Q6_Vqf32_vmpy_VsfVsf(t0, xc0);
-    const HVX_Vector g1 = Q6_Vqf32_vmpy_VsfVsf(t1, xc1);
-    const HVX_Vector g2 = Q6_Vqf32_vmpy_VsfVsf(t2, xc2);
-    const HVX_Vector g3 = Q6_Vqf32_vmpy_VsfVsf(t3, xc3);
-
-    const HVX_Vector rnd0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(g0, v_r2n));
-    const HVX_Vector rnd1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(g1, v_r2n));
-    const HVX_Vector rnd2 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(g2, v_r2n));
-    const HVX_Vector rnd3 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(g3, v_r2n));
-
-    const HVX_Vector i0 = Q6_Vw_vsub_VwVw(rnd0, v_r2n);
-    const HVX_Vector i1 = Q6_Vw_vsub_VwVw(rnd1, v_r2n);
-    const HVX_Vector i2 = Q6_Vw_vsub_VwVw(rnd2, v_r2n);
-    const HVX_Vector i3 = Q6_Vw_vsub_VwVw(rnd3, v_r2n);
-
-    const HVX_Vector f0 = Q6_Vqf32_vsub_Vqf32Vsf(g0, Q6_Vsf_equals_Vw(i0));
-    const HVX_Vector f1 = Q6_Vqf32_vsub_Vqf32Vsf(g1, Q6_Vsf_equals_Vw(i1));
-    const HVX_Vector f2 = Q6_Vqf32_vsub_Vqf32Vsf(g2, Q6_Vsf_equals_Vw(i2));
-    const HVX_Vector f3 = Q6_Vqf32_vsub_Vqf32Vsf(g3, Q6_Vsf_equals_Vw(i3));
-
-    HVX_Vector p0 = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(f0, v_c4), v_c3);
-    HVX_Vector p1 = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(f1, v_c4), v_c3);
-    HVX_Vector p2 = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(f2, v_c4), v_c3);
-    HVX_Vector p3 = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(f3, v_c4), v_c3);
-
-    p0 = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(p0, f0), v_c2);
-    p1 = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(p1, f1), v_c2);
-    p2 = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(p2, f2), v_c2);
-    p3 = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(p3, f3), v_c2);
-
-    p0 = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(p0, f0), v_e1);
-    p1 = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(p1, f1), v_e1);
-    p2 = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(p2, f2), v_e1);
-    p3 = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(p3, f3), v_e1);
-
-    p0 = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(p0, f0), v_one);
-    p1 = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(p1, f1), v_one);
-    p2 = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(p2, f2), v_one);
-    p3 = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(p3, f3), v_one);
-
-    const HVX_Vector e0 = Q6_Vw_vaslacc_VwVwR(Q6_Vsf_equals_Vqf32(p0), i0, 23);
-    const HVX_Vector e1 = Q6_Vw_vaslacc_VwVwR(Q6_Vsf_equals_Vqf32(p1), i1, 23);
-    const HVX_Vector e2 = Q6_Vw_vaslacc_VwVwR(Q6_Vsf_equals_Vqf32(p2), i2, 23);
-    const HVX_Vector e3 = Q6_Vw_vaslacc_VwVwR(Q6_Vsf_equals_Vqf32(p3), i3, 23);
-
-    const HVX_Vector d0_qf = Q6_Vqf32_vadd_VsfVsf(e0, v_one);
-    const HVX_Vector d1_qf = Q6_Vqf32_vadd_VsfVsf(e1, v_one);
-    const HVX_Vector d2_qf = Q6_Vqf32_vadd_VsfVsf(e2, v_one);
-    const HVX_Vector d3_qf = Q6_Vqf32_vadd_VsfVsf(e3, v_one);
-
-    HVX_Vector r0 = Q6_Vqf32_vadd_VsfVsf(Q6_Vw_vsub_VwVw(v_magic, Q6_Vsf_equals_Vqf32(d0_qf)), v_zero);
-    HVX_Vector r1 = Q6_Vqf32_vadd_VsfVsf(Q6_Vw_vsub_VwVw(v_magic, Q6_Vsf_equals_Vqf32(d1_qf)), v_zero);
-    HVX_Vector r2 = Q6_Vqf32_vadd_VsfVsf(Q6_Vw_vsub_VwVw(v_magic, Q6_Vsf_equals_Vqf32(d2_qf)), v_zero);
-    HVX_Vector r3 = Q6_Vqf32_vadd_VsfVsf(Q6_Vw_vsub_VwVw(v_magic, Q6_Vsf_equals_Vqf32(d3_qf)), v_zero);
-
-    #pragma unroll
-    for (int it = 0; it < 3; ++it) {
-        r0 = Q6_Vqf32_vmpy_Vqf32Vqf32(r0, Q6_Vqf32_vsub_Vqf32Vqf32(v_two_qf, Q6_Vqf32_vmpy_Vqf32Vqf32(r0, d0_qf)));
-        r1 = Q6_Vqf32_vmpy_Vqf32Vqf32(r1, Q6_Vqf32_vsub_Vqf32Vqf32(v_two_qf, Q6_Vqf32_vmpy_Vqf32Vqf32(r1, d1_qf)));
-        r2 = Q6_Vqf32_vmpy_Vqf32Vqf32(r2, Q6_Vqf32_vsub_Vqf32Vqf32(v_two_qf, Q6_Vqf32_vmpy_Vqf32Vqf32(r2, d2_qf)));
-        r3 = Q6_Vqf32_vmpy_Vqf32Vqf32(r3, Q6_Vqf32_vsub_Vqf32Vqf32(v_two_qf, Q6_Vqf32_vmpy_Vqf32Vqf32(r3, d3_qf)));
-    }
-
-    *s0 = Q6_Vsf_equals_Vqf32(r0);
-    *s1 = Q6_Vsf_equals_Vqf32(r1);
-    *s2 = Q6_Vsf_equals_Vqf32(r2);
-    *s3 = Q6_Vsf_equals_Vqf32(r3);
-#else
-    const HVX_Vector min_x   = hvx_vec_splat_f32(-10.0f);
-    const HVX_Vector max_x   = hvx_vec_splat_f32(6.0f);
-    const HVX_Vector v_zero  = Q6_V_vzero();
-    const HVX_Vector v_c1    = hvx_vec_splat_f32(1.5957691216057308f);
-    const HVX_Vector v_c3_qf = Q6_Vqf32_vadd_VsfVsf(hvx_vec_splat_f32(0.07135481627260025f), v_zero);
-
-    const HVX_Vector xc0 = Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(x0, min_x), max_x);
-    const HVX_Vector xc1 = Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(x1, min_x), max_x);
-    const HVX_Vector xc2 = Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(x2, min_x), max_x);
-    const HVX_Vector xc3 = Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(x3, min_x), max_x);
-
-    const HVX_Vector in0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(
-        Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(xc0, xc0), v_c3_qf), v_c1)), xc0));
-    const HVX_Vector in1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(
-        Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(xc1, xc1), v_c3_qf), v_c1)), xc1));
-    const HVX_Vector in2 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(
-        Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(xc2, xc2), v_c3_qf), v_c1)), xc2));
-    const HVX_Vector in3 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(
-        Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(xc3, xc3), v_c3_qf), v_c1)), xc3));
-
-    hvx_vec_sigmoid_f32x4(in0, in1, in2, in3, s0, s1, s2, s3);
-#endif
-}
-
 // 0-spill 4-way ILP GELU via exact identity gelu_tanh(x) == max(x, 0) + f(|x|),
 // where f(t) = -0.5 * t * (1 - tanh(sqrt(2/pi) * t * (1 + 0.044715 * t^2))) on t >= 0.
 // Two-piece centered Chebyshev degree-7 polynomial on [0, 2.0) (u = t - 1.0 in [-1.0, 1.0))
 // and [2.0, 4.8) (u = t - 3.4 in [-1.4, 1.4)), 0 for t >= 4.8 (equivalently u >= 1.4 since
 // piece 1 always satisfies u < 1.0 < 1.4). Centering keeps |coeff| <= 0.16 with zero Horner
 // cancellation even in non-XQF32 Vqf32 on v73 (max_abs <= 6e-6 < 2e-5 across all R,
-// exact +Inf/-Inf/0 boundaries, 0 HVX spills on v73..v85).
+// exact +Inf/-Inf saturation, 0 HVX spills on v73..v85).
 static const uint32_t hvx_gelu_p2_deg7_tbl[20] = {
     0xba8d2a6bu, 0xb936a2b1u,  // c7: -1.07700878e-3f, -1.74174798e-4f
     0xbb96b6e3u, 0x39994cfeu,  // c6: -4.59943851e-3f,  2.92397977e-4f
