@@ -2421,8 +2421,9 @@ bool llama_context::flush_pending_gdn_commit(bool sync_after) {
         set_n_threads_fn.second(set_n_threads_fn.first, n_threads);
     }
 
-    const ggml_status status = ggml_backend_sched_graph_compute_async(gdn_commit_sched.get(), entry->gf);
-    ggml_backend_sched_synchronize(gdn_commit_sched.get());
+    // A backend can reject replay at the final wait after accepting submission.
+    // Acknowledge pending tokens only after that wait has succeeded.
+    const ggml_status status = ggml_backend_sched_graph_compute(gdn_commit_sched.get(), entry->gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: GDN commit graph failed with status %d (n_commit=%u)\n", __func__, status, n_commit);
         return false;
