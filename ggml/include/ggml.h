@@ -2400,6 +2400,11 @@ extern "C" {
         GGML_SORT_ORDER_DESC,
     };
 
+    // CPU hint in GGML_OP_ARGSORT op_params[1] to preserve input order on ties.
+    enum ggml_argsort_flags {
+        GGML_ARGSORT_CPU_STABLE = 1,
+    };
+
     GGML_API struct ggml_tensor * ggml_argsort(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
@@ -2410,6 +2415,13 @@ extern "C" {
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
             int                   k);
+
+    // Optional CPU selection hint in GGML_OP_TOP_K op_params[0]. Other backends
+    // retain their own tie policy. The default output remains unordered.
+    enum ggml_top_k_flags {
+        GGML_TOP_K_CPU_PREFER_LOW_INDEX = 1,
+        GGML_TOP_K_CPU_SORT_SELECTED    = 2, // with PREFER_LOW_INDEX
+    };
 
     // top k elements per row
     // note: the resulting top k indices are in no particular order
