@@ -2073,6 +2073,12 @@ static common_chat_params common_chat_params_init_minicpm5(const common_chat_tem
     data.preserved_tokens   = {
         "<think>",
         "</think>",
+        "<function",
+        "</function>",
+        "<param",
+        "</param>",
+        "<![CDATA[",
+        "]]>",
     };
     data.message_spans = common_chat_split_by_role(data.prompt, {
         { "assistant", "<|im_start|>assistant\n" },
