@@ -648,6 +648,37 @@ class ImageLocalApiServerTest {
         }
     }
 
+    @Test
+    fun externallyBusyReturns503AndHealthBusyWithoutLatchingApiStatsBusy() {
+        val backend = FakeBackend(externallyBusy = true)
+        val latestStats = AtomicReference<ImageLocalApiServer.Stats?>(null)
+        ImageLocalApiServer(
+            bindHost = "127.0.0.1",
+            requestedPort = 0,
+            backend = backend,
+            onStatsChanged = { latestStats.set(it) },
+        ).use { server ->
+            val port = server.start()
+
+            // /health reflects external interactive draw so external callers know the engine is busy.
+            val health = sendHttp(port, "GET", "/health")
+            assertEquals(200, health.status)
+            val healthJson = LocalServerChatClient.MinimalJson.parse(health.body) as Map<*, *>
+            assertEquals(true, healthJson["busy"])
+
+            // POST /v1/images/generations returns 503 + Retry-After, while Stats.busy stays false
+            // (so interactive UI busy cannot latch API busy and cause a permanent self-lockout).
+            val post = sendHttp(port, "POST", "/v1/images/generations", """{"prompt":"teapot"}""")
+            assertEquals(503, post.status)
+            assertEquals("5", post.headers["Retry-After"]?.firstOrNull())
+            assertFalse(server.isApiGenerating)
+            val stats = latestStats.get()
+            assertNotNull(stats)
+            assertFalse("Stats.busy must reflect API-owned generation only", stats!!.busy)
+            assertEquals(503, stats.lastStatusCode)
+        }
+    }
+
     companion object {
         // Minimal valid 1x1 PNG bytes for HTTP transport & base64 round-trip testing.
         private val SAMPLE_PNG_BYTES: ByteArray = Base64.getDecoder().decode(

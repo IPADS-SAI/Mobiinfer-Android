@@ -94,7 +94,7 @@ object ImageLocalApiController {
         get() = _runningInfo.value.running
 
     val isBusy: Boolean
-        get() = apiGenerationActive.get() || _runningInfo.value.busy
+        get() = apiGenerationActive.get() || (server?.isApiGenerating == true)
 
     fun beginInteractiveEngineSession() {
         interactiveEngineDepth.incrementAndGet()
@@ -239,7 +239,7 @@ object ImageLocalApiController {
                 lanEnabled = lanEnabled,
                 displayUrl = displayUrl,
                 loadedModelId = loadedModelId(),
-                busy = newServer.isBusy,
+                busy = newServer.isApiGenerating,
                 authEnabled = cleanKey.isNotEmpty(),
                 totalRequests = 0L,
                 totalErrors = 0L,

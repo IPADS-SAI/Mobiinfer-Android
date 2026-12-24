@@ -2181,77 +2181,78 @@ class MainActivity : AppCompatActivity() {
         // runs inside it.
         cancelActiveGeneration()
         ImageLocalApiController.beginInteractiveEngineSession()
-        val imageEngine = try {
-            // Preparation runs detached: it unloads the chat model (which may
-            // take a while) and must finish even though the stream that
-            // produced this call is being cancelled right above.
-            withContext(NonCancellable) { imageStackCoordinator.prepareImageEngine(imageModel, aiMsgId) }
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            // Nothing to do about it here, but it must not be silent: it is
-            // the difference between "the user cancelled" and "the draw
-            // failed", and only the log can tell them apart.
-            CriticalLog.log("image", "tool preparation cancelled: ${e.message}")
-            ImageLocalApiController.endInteractiveEngineSession()
-            drawUi.stop()
-            return false
-        } catch (e: Exception) {
-            Log.e(TAG, "Image tool: preparation failed", e)
-            CriticalLog.log("image", "tool preparation failed: ${e.javaClass.simpleName}: ${e.message}")
-            null
-        }
-        if (imageEngine == null) {
-            // The ticker is already running (it was started before preparation,
-            // so the wait was visible). Nothing else will stop it on this path.
-            ImageLocalApiController.endInteractiveEngineSession()
-            drawUi.stop()
-            markAssistantWaitingForImage(aiMsgId, false)
-            if (messages.any { it.id == aiMsgId }) {
-                failImageResult(
-                    resultId,
-                    imageStackCoordinator.lastImagePreparationError ?: getString(R.string.image_generate_failed),
-                )
+        val (imageEngine, usedSeed) = try {
+            val preparedEngine = try {
+                // Preparation runs detached: it unloads the chat model (which may
+                // take a while) and must finish even though the stream that
+                // produced this call is being cancelled right above.
+                withContext(NonCancellable) { imageStackCoordinator.prepareImageEngine(imageModel, aiMsgId) }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                // Nothing to do about it here, but it must not be silent: it is
+                // the difference between "the user cancelled" and "the draw
+                // failed", and only the log can tell them apart.
+                CriticalLog.log("image", "tool preparation cancelled: ${e.message}")
+                drawUi.stop()
+                return false
+            } catch (e: Exception) {
+                Log.e(TAG, "Image tool: preparation failed", e)
+                CriticalLog.log("image", "tool preparation failed: ${e.javaClass.simpleName}: ${e.message}")
+                null
             }
-            return false
-        }
-        if (!messages.any { it.id == aiMsgId }) {
-            ImageLocalApiController.endInteractiveEngineSession()
-            drawUi.stop()
-            return false
-        }
-        CriticalLog.log("image", "prepare returned a loaded engine (isLoaded=${imageEngine.isLoaded})")
+            if (preparedEngine == null) {
+                // The ticker is already running (it was started before preparation,
+                // so the wait was visible). Nothing else will stop it on this path.
+                drawUi.stop()
+                markAssistantWaitingForImage(aiMsgId, false)
+                if (messages.any { it.id == aiMsgId }) {
+                    failImageResult(
+                        resultId,
+                        imageStackCoordinator.lastImagePreparationError ?: getString(R.string.image_generate_failed),
+                    )
+                }
+                return false
+            }
+            if (!messages.any { it.id == aiMsgId }) {
+                drawUi.stop()
+                return false
+            }
+            CriticalLog.log("image", "prepare returned a loaded engine (isLoaded=${preparedEngine.isLoaded})")
 
-        updateAiStatus(aiMsgId, getString(R.string.tool_generating_image, prompt))
-        // Registered inside the same try that detaches it below: if anything
-        // between here and generate() threw, the engine would keep a listener
-        // pointing at a stopped ticker.
-        imageEngine.setProgressListener(imageGenerationToken, drawUi)
-        Log.i(TAG, "Image tool: drawing ${request.width}x${request.height} steps=${request.steps} cfg=${request.cfg}")
-        CriticalLog.log("image", "tool generate start: native heap ${ImageStackLifecycleCoordinator.nativeHeapMb()} MB")
-        CriticalLog.log("image", "calling imageEngine.generate(...)")
-        // NonCancellable: the tool flow is owned by a fresh scope, but the
-        // llama stream that produced the call is still being torn down around
-        // it and would otherwise cancel the generate() coroutine right here
-        // (observed: "tool flow ended: JobCancellationException" one ms after
-        // the call).
-        // Detach the listener and stop its tick in a finally: generate() can
-        // throw, and a surviving ticker keeps repainting the bubble forever.
-        val usedSeed = try {
-            withContext(NonCancellable) {
-                imageEngine.generate(
-                    prompt = request.prompt,
-                    negativePrompt = request.negativePrompt,
-                    width = request.width,
-                    height = request.height,
-                    steps = request.steps,
-                    cfg = request.cfg,
-                    seed = request.seed,
-                    outputPath = outFile.absolutePath
-                )
+            updateAiStatus(aiMsgId, getString(R.string.tool_generating_image, prompt))
+            // Registered inside the same try that detaches it below: if anything
+            // between here and generate() threw, the engine would keep a listener
+            // pointing at a stopped ticker.
+            preparedEngine.setProgressListener(imageGenerationToken, drawUi)
+            Log.i(TAG, "Image tool: drawing ${request.width}x${request.height} steps=${request.steps} cfg=${request.cfg}")
+            CriticalLog.log("image", "tool generate start: native heap ${ImageStackLifecycleCoordinator.nativeHeapMb()} MB")
+            CriticalLog.log("image", "calling imageEngine.generate(...)")
+            // NonCancellable: the tool flow is owned by a fresh scope, but the
+            // llama stream that produced the call is still being torn down around
+            // it and would otherwise cancel the generate() coroutine right here
+            // (observed: "tool flow ended: JobCancellationException" one ms after
+            // the call).
+            // Detach the listener and stop its tick in a finally: generate() can
+            // throw, and a surviving ticker keeps repainting the bubble forever.
+            val seed = try {
+                withContext(NonCancellable) {
+                    preparedEngine.generate(
+                        prompt = request.prompt,
+                        negativePrompt = request.negativePrompt,
+                        width = request.width,
+                        height = request.height,
+                        steps = request.steps,
+                        cfg = request.cfg,
+                        seed = request.seed,
+                        outputPath = outFile.absolutePath
+                    )
+                }
+            } finally {
+                preparedEngine.setProgressListener(imageGenerationToken, null)
+                drawUi.stop()
             }
+            preparedEngine to seed
         } finally {
             ImageLocalApiController.endInteractiveEngineSession()
-            imageEngine.setProgressListener(imageGenerationToken, null)
-            drawUi.stop()
         }
         // The draw is over; from here the model is the one that will be busy.
         markAssistantWaitingForImage(aiMsgId, false)

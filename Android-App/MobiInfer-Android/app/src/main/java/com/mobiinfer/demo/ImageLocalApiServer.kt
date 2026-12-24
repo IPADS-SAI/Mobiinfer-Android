@@ -171,6 +171,10 @@ class ImageLocalApiServer(
     val isRunning: Boolean
         get() = running.get() && serverSocket?.isClosed == false
 
+    /** True only while this HTTP server itself is executing a generation request. */
+    val isApiGenerating: Boolean
+        get() = generationBusy.get()
+
     val isBusy: Boolean
         get() = generationBusy.get() || runCatching { backend.isExternallyBusy() }.getOrDefault(false)
 
@@ -488,7 +492,7 @@ class ImageLocalApiServer(
         runCatching {
             listener(
                 Stats(
-                    busy = isBusy,
+                    busy = generationBusy.get(),
                     totalRequests = totalRequests.get(),
                     totalErrors = totalErrors.get(),
                     lastStatusCode = lastStatusCode.get(),
@@ -951,7 +955,7 @@ class ImageLocalApiServer(
             var prevCr = false
             var readsSinceCheck = 0
             while (true) {
-                if (readsSinceCheck == 0 || readsSinceCheck >= 32) {
+                if (readsSinceCheck == 0 || readsSinceCheck >= 32 || input.available() == 0) {
                     enforceReadDeadline(deadlineNanos, socket)
                     readsSinceCheck = 0
                 }
