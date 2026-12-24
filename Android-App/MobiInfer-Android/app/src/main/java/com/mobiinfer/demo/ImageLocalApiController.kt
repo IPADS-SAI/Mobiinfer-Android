@@ -23,6 +23,19 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
+// Closing workers may block. A replacement server can take ownership of the service meanwhile.
+internal fun finishImageApiStop(
+    lifecycleLock: Any,
+    closePrevious: () -> Unit,
+    hasServer: () -> Boolean,
+    stopForeground: () -> Unit,
+) {
+    runCatching { closePrevious() }
+    synchronized(lifecycleLock) {
+        if (!hasServer()) stopForeground()
+    }
+}
+
 /**
  * Process-wide coordinator for the standalone Image Generation Local API
  * server (`POST /v1/images/generations`, `GET /v1/models`, `GET /health`).
@@ -37,7 +50,6 @@ import java.util.concurrent.atomic.AtomicLong
  */
 object ImageLocalApiController {
     private const val TAG = "ImageLocalApi"
-    private const val IMAGE_API_BACKEND = "diffusion=HTP0,te=HTP0,vae=HTP0"
     private const val TMP_SUBDIR = "image_api_tmp"
 
     data class RunningInfo(
@@ -87,9 +99,6 @@ object ImageLocalApiController {
     @Volatile
     private var activeApiKey: String = ""
 
-    @Volatile
-    private var loadedModelIdCache: String? = null
-
     val isRunning: Boolean
         get() = _runningInfo.value.running
 
@@ -112,11 +121,7 @@ object ImageLocalApiController {
 
     fun loadedModelId(): String? {
         val engine = ImageEngine.getInstanceOrNull()
-        if (engine == null || !engine.isLoaded || engine.isDestroyed) {
-            loadedModelIdCache = null
-            return null
-        }
-        return loadedModelIdCache
+        return if (engine != null && engine.isLoaded && !engine.isDestroyed) engine.loadedSession?.modelId else null
     }
 
     /** Returns installed local text-to-image models on disk. */
@@ -282,8 +287,12 @@ object ImageLocalApiController {
             activeApiKey = ""
             _runningInfo.value = RunningInfo()
         }
-        runCatching { oldServer?.close() }
-        ImageApiForegroundService.stop(appCtx)
+        finishImageApiStop(
+            lifecycleLock,
+            closePrevious = { oldServer?.close() },
+            hasServer = { server != null },
+            stopForeground = { ImageApiForegroundService.stop(appCtx) },
+        )
         RuntimeLogBuffer.log("image-api", "Stopped Image Local API")
         CriticalLog.log("image-api", "Stopped Image Local API (releaseEngine=$releaseEngine)")
 
@@ -351,17 +360,13 @@ object ImageLocalApiController {
                 return
             }
             val engine = ImageEngine.getInstanceOrNull()
-            if (engine == null) {
-                loadedModelIdCache = null
-                return
-            }
+            if (engine == null) return
             val interactiveOwns = isInteractiveEngineActive() ||
                 (!apiGenerationActive.get() && (engine.isGenerating || engine.state.value is ImageState.LoadingModel))
             if (interactiveOwns) {
                 CriticalLog.log("image-api", "Skipping ImageEngine release: interactive UI draw/load owns the engine")
                 return
             }
-            loadedModelIdCache = null
             try {
                 if (engine.isLoaded) {
                     engine.destroyIfLoaded()
@@ -456,7 +461,7 @@ object ImageLocalApiController {
             request: ImageLocalApiServer.GenerationRequest,
         ): ImageLocalApiServer.GenerationResult {
             val totalStartMs = SystemClock.elapsedRealtime()
-            val diffusionPath = ModelStorage.modelPath(appContext, model)
+            val session = ImageModelSession.forModel(appContext, model)
 
             // Wait for any in-flight stop()-triggered engine release to finish before acquiring ImageEngine.
             engineReleaseMutex.withLock { /* barrier */ }
@@ -494,33 +499,16 @@ object ImageLocalApiController {
                 )
             }
 
-            val isAlreadyWarm = engine.isLoaded &&
-                !engine.isDestroyed &&
-                engine.state.value is ImageState.Ready &&
-                engine.loadedDiffusionModelPath == diffusionPath
-
             var loadMs = 0L
-            if (!isAlreadyWarm) {
+            if (!engine.canReuse(session)) {
                 enforceMemoryCoexistenceGuard()
 
                 if (engine.isLoaded) {
                     engine.destroyIfLoaded()
                 }
-                loadedModelIdCache = null
 
                 val loadStartMs = SystemClock.elapsedRealtime()
-                val ok = engine.loadModel(
-                    diffusionModelPath = diffusionPath,
-                    llmPath = ModelStorage.imageTextEncoderPath(appContext, model),
-                    vaePath = ModelStorage.imageVaePath(appContext, model),
-                    tokenizerPath = ModelStorage.imageTokenizerPath(appContext, model),
-                    nThreads = 0,
-                    backend = IMAGE_API_BACKEND,
-                    connectorsPath = ModelStorage.imageConnectorsPath(appContext, model),
-                    moeManifestPath = ModelStorage.imageMoeManifestPath(appContext, model),
-                    moeMode = ImageEngine.MOE_MODE_OFF,
-                    moeBackend = "cpu",
-                )
+                val ok = engine.loadModel(session)
                 loadMs = SystemClock.elapsedRealtime() - loadStartMs
                 if (!ok) {
                     RuntimeLogBuffer.log("image-api", "Model load failed (${model.id})")
@@ -531,11 +519,9 @@ object ImageLocalApiController {
                         message = "Failed to load the image model.",
                     )
                 }
-                loadedModelIdCache = model.id
                 updateLoadedModelInfo(model.id)
                 RuntimeLogBuffer.log("image-api", "Loaded ${model.id} in $loadMs ms")
-            } else if (loadedModelIdCache != model.id) {
-                loadedModelIdCache = model.id
+            } else if (_runningInfo.value.loadedModelId != model.id) {
                 updateLoadedModelInfo(model.id)
             }
 

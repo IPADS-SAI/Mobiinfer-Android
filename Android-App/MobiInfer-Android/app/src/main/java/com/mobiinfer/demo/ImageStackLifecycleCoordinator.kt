@@ -59,8 +59,6 @@ internal class ImageStackLifecycleCoordinator(
         private set
     var loadedImageModelId: String? = null
         private set
-    var loadedImageSessionKey: String? = null
-        private set
     var lastImageStartAt: Long = 0L
         private set
     @Volatile
@@ -178,20 +176,8 @@ internal class ImageStackLifecycleCoordinator(
             return null
         }
         val inError = engine.state.value is ImageState.Error
-        val connectorsPath = ModelStorage.imageConnectorsPath(ctx, imageModel)
-        val moeManifestPath = ModelStorage.imageMoeManifestPath(ctx, imageModel)
-        val moeMode = 0 // remains off by default until a validated LLaDA-Image pack is selected
-        val moeBackend = "cpu"
-        val backend = "diffusion=HTP0,te=HTP0,vae=HTP0"
-        val requestedSessionKey = "${imageModel.id}|mode=$moeMode|backend=$backend|moe=$moeBackend|manifest=${moeManifestPath.orEmpty()}"
-        val reusable = isEngineContextReusable(
-            isLoadedFlag = isImageModelLoaded,
-            loadedModelId = loadedImageSessionKey ?: loadedImageModelId,
-            requestedModelId = requestedSessionKey,
-            engineIsLoaded = engine.isLoaded,
-            isInErrorState = inError,
-        )
-        if (reusable) return engine
+        val session = ImageModelSession.forModel(ctx, imageModel)
+        if (isImageModelLoaded && engine.canReuse(session)) return engine
         if (isImageModelLoaded && engine.isLoaded && loadedImageModelId == imageModel.id && inError) {
             CriticalLog.log("image", "previous draw left the context in an error state: reloading")
         }
@@ -202,7 +188,6 @@ internal class ImageStackLifecycleCoordinator(
         }
         isImageModelLoaded = false
         loadedImageModelId = null
-        loadedImageSessionKey = null
 
         val canLoad = prepareChatForImage(
             needsRelease = shouldUnloadChatModelFor(imageModel),
@@ -227,18 +212,7 @@ internal class ImageStackLifecycleCoordinator(
         ImageLocalApiController.beginInteractiveEngineSession()
         val ok = try {
             withContext(Dispatchers.IO) {
-                engine.loadModel(
-                    diffusionModelPath = LlamaEngine.modelPath(ctx, imageModel),
-                    llmPath = LlamaEngine.imageTextEncoderPath(ctx, imageModel),
-                    vaePath = LlamaEngine.imageVaePath(ctx, imageModel),
-                    tokenizerPath = LlamaEngine.imageTokenizerPath(ctx, imageModel),
-                    nThreads = 0,
-                    backend = backend,
-                    connectorsPath = connectorsPath,
-                    moeManifestPath = moeManifestPath,
-                    moeMode = moeMode,
-                    moeBackend = moeBackend,
-                )
+                engine.loadModel(session)
             }
         } finally {
             ImageLocalApiController.endInteractiveEngineSession()
@@ -253,7 +227,6 @@ internal class ImageStackLifecycleCoordinator(
         if (ok) {
             isImageModelLoaded = true
             loadedImageModelId = imageModel.id
-            loadedImageSessionKey = requestedSessionKey
         } else {
             Log.e(TAG, "Image model load failed: ${engine.lastError}")
             val appError = AppErrorFormatter.classifyImageGenError(engine.lastError, isInit = true)
@@ -399,17 +372,6 @@ internal class ImageStackLifecycleCoordinator(
         internal const val PRUNE_GRACE_MS = 5 * 60_000L
 
         internal fun nativeHeapMb(): Long = Debug.getNativeHeapAllocatedSize() / (1024 * 1024)
-
-        internal fun isEngineContextReusable(
-            isLoadedFlag: Boolean,
-            loadedModelId: String?,
-            requestedModelId: String,
-            engineIsLoaded: Boolean,
-            isInErrorState: Boolean,
-        ): Boolean = isLoadedFlag &&
-            loadedModelId == requestedModelId &&
-            engineIsLoaded &&
-            !isInErrorState
 
         internal fun computeImageStackBytes(onDiskBytes: Long, fallbackInstalledBytes: Long): Long {
             val total = if (onDiskBytes > 0L) onDiskBytes else fallbackInstalledBytes

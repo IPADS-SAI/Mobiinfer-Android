@@ -49,52 +49,60 @@ class ImageStackLifecycleCoordinatorTest {
     }
 
     @Test
-    fun isEngineContextReusableRequiresMatchingHealthyLoadedContext() {
-        assertTrue(
-            ImageStackLifecycleCoordinator.isEngineContextReusable(
-                isLoadedFlag = true,
-                loadedModelId = "img-q4",
-                requestedModelId = "img-q4",
-                engineIsLoaded = true,
-                isInErrorState = false,
-            ),
+    fun sharedEngineMustMatchActualSessionAfterUiApiUiSwitch() {
+        val ui = ImageModelSession("A", "/a")
+        val api = ImageModelSession("B", "/b")
+        assertTrue(ui.canReuse(ui.copy(), true, ImageState.Ready))
+        assertFalse(ui.canReuse(api, true, ImageState.Ready))
+        assertFalse(api.canReuse(ui, true, ImageState.Ready))
+        assertFalse(ui.canReuse(null, true, ImageState.Ready))
+        assertFalse(ui.canReuse(ui, false, ImageState.Ready))
+        assertFalse(ui.canReuse(ui, true, ImageState.Error(Exception("failed"))))
+        assertFalse(ui.canReuse(ui, true, ImageState.LoadingModel))
+    }
+
+    @Test
+    fun sharedDiffusionPathAloneCannotAuthorizeReuse() {
+        val requested = ImageModelSession("A", "/shared")
+        for (other in listOf(
+            requested.copy(modelId = "B"),
+            requested.copy(llmPath = "/te"),
+            requested.copy(vaePath = "/vae"),
+            requested.copy(tokenizerPath = "/tokenizer"),
+            requested.copy(connectorsPath = "/connectors"),
+            requested.copy(moeManifestPath = "/manifest"),
+            requested.copy(moeMode = ImageEngine.MOE_MODE_AUTO),
+            requested.copy(moeBackend = "HTP0"),
+            requested.copy(moeBudgetMb = 256),
+            requested.copy(backend = "cpu"),
+            requested.copy(nThreads = 4),
+        )) {
+            assertFalse(other.toString(), requested.canReuse(other, true, ImageState.Ready))
+        }
+    }
+
+    @Test
+    fun oldStopCannotTearDownForegroundServiceOfRestartedServer() {
+        val lock = Any()
+        var running = false
+        var stops = 0
+        fun finish(close: () -> Unit) = finishImageApiStop(
+            lock,
+            closePrevious = close,
+            hasServer = {
+                assertTrue(Thread.holdsLock(lock))
+                running
+            },
+            stopForeground = {
+                assertTrue(Thread.holdsLock(lock))
+                stops++
+            },
         )
-        assertFalse(
-            ImageStackLifecycleCoordinator.isEngineContextReusable(
-                isLoadedFlag = false,
-                loadedModelId = "img-q4",
-                requestedModelId = "img-q4",
-                engineIsLoaded = true,
-                isInErrorState = false,
-            ),
-        )
-        assertFalse(
-            ImageStackLifecycleCoordinator.isEngineContextReusable(
-                isLoadedFlag = true,
-                loadedModelId = "img-q4",
-                requestedModelId = "img-q8",
-                engineIsLoaded = true,
-                isInErrorState = false,
-            ),
-        )
-        assertFalse(
-            ImageStackLifecycleCoordinator.isEngineContextReusable(
-                isLoadedFlag = true,
-                loadedModelId = "img-q4",
-                requestedModelId = "img-q4",
-                engineIsLoaded = false,
-                isInErrorState = false,
-            ),
-        )
-        assertFalse(
-            ImageStackLifecycleCoordinator.isEngineContextReusable(
-                isLoadedFlag = true,
-                loadedModelId = "img-q4",
-                requestedModelId = "img-q4",
-                engineIsLoaded = true,
-                isInErrorState = true,
-            ),
-        )
+        finish { synchronized(lock) { running = true } }
+        assertEquals(0, stops)
+        running = false
+        finish { error("worker close failed") }
+        assertEquals(1, stops)
     }
 
     @Test

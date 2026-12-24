@@ -32,6 +32,37 @@ internal inline fun imageNativeInitError(unavailable: () -> String, initNative: 
         ImageState.Error(e)
     }
 
+/** Every input to native initialization belongs to the shared engine, not its last caller. */
+internal data class ImageModelSession(
+    val modelId: String,
+    val diffusionModelPath: String,
+    val llmPath: String? = null,
+    val vaePath: String? = null,
+    val tokenizerPath: String? = null,
+    val nThreads: Int = 0,
+    val backend: String = "diffusion=HTP0,te=HTP0,vae=HTP0",
+    val connectorsPath: String? = null,
+    val moeManifestPath: String? = null,
+    val moeMode: Int = ImageEngine.MOE_MODE_OFF,
+    val moeBackend: String = "cpu",
+    val moeBudgetMb: Long = 0L,
+) {
+    fun canReuse(loaded: ImageModelSession?, isLoaded: Boolean, state: ImageState): Boolean =
+        isLoaded && state is ImageState.Ready && this == loaded
+
+    companion object {
+        fun forModel(context: Context, model: ModelInfo) = ImageModelSession(
+            modelId = model.id,
+            diffusionModelPath = ModelStorage.modelPath(context, model),
+            llmPath = ModelStorage.imageTextEncoderPath(context, model),
+            vaePath = ModelStorage.imageVaePath(context, model),
+            tokenizerPath = ModelStorage.imageTokenizerPath(context, model),
+            connectorsPath = ModelStorage.imageConnectorsPath(context, model),
+            moeManifestPath = ModelStorage.imageMoeManifestPath(context, model),
+        )
+    }
+}
+
 sealed class ImageState {
     object Uninitialized : ImageState()
     object Initializing : ImageState()
@@ -195,7 +226,7 @@ class ImageEngine private constructor(
         private set
 
     @Volatile
-    var loadedDiffusionModelPath: String? = null
+    internal var loadedSession: ImageModelSession? = null
         private set
 
     // ---- phase timings of the most recent draw -------------------------
@@ -468,7 +499,7 @@ class ImageEngine private constructor(
         runCatching { nativeFree() }
             .onFailure { Log.w(TAG, "nativeFree failed", it) }
         isLoaded = false
-        loadedDiffusionModelPath = null
+        loadedSession = null
         _state.value = ImageState.Uninitialized
         Log.i(TAG, "Image engine freed")
     }
@@ -508,19 +539,12 @@ class ImageEngine private constructor(
         }
     }
 
-    suspend fun loadModel(
-        diffusionModelPath: String,
-        llmPath: String? = null,
-        vaePath: String? = null,
-        tokenizerPath: String? = null,
-        nThreads: Int = 0,
-        backend: String = "diffusion=HTP0,te=cpu,vae=HTP0",
-        connectorsPath: String? = null,
-        moeManifestPath: String? = null,
-        moeMode: Int = MOE_MODE_OFF,
-        moeBackend: String = "cpu",
-        moeBudgetMb: Long = 0L,
-    ): Boolean = withContext(imageDispatcher) {
+    internal fun canReuse(session: ImageModelSession): Boolean =
+        !isDestroyed && session.canReuse(loadedSession, isLoaded, state.value)
+
+    internal suspend fun loadModel(session: ImageModelSession): Boolean = session.loadOnImageThread()
+
+    private suspend fun ImageModelSession.loadOnImageThread(): Boolean = withContext(imageDispatcher) {
         CriticalLog.log("imagegen", "loadModel scheduled on the native thread")
         if (!awaitInitialized()) return@withContext false
         val normalizedMoeBackend = validateMoeConfig(moeMode, moeBackend, moeManifestPath)
@@ -579,8 +603,8 @@ class ImageEngine private constructor(
                 _state.value = ImageState.Error(e)
                 return@withContext false
             }
+            loadedSession = this@loadOnImageThread
             isLoaded = true
-            loadedDiffusionModelPath = diffusionModelPath
             modelVersion = runCatching { nativeModelVersion() }.getOrDefault("Unknown")
             CriticalLog.log("imagegen", "new_sd_ctx done: $modelVersion")
             _state.value = ImageState.Ready
