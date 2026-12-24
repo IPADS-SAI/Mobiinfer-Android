@@ -686,7 +686,7 @@ class LlamaEngine private constructor(
             val lock = acquireDownloadLock(dir)
             if (lock == null) {
                 Log.w(TAG, "Download already in progress for ${model.id} in another process; refusing to start")
-                throw IllegalStateException("该模型正在另一个进程中下载，请稍后再试")
+                throw AppErrorException(AppError.DownloadLockedByOtherProcess)
             }
             try {
 
@@ -2136,7 +2136,7 @@ class LlamaEngine private constructor(
                 Log.e(TAG, "Native library is incompatible with this device", e)
                 RuntimeLogBuffer.log("backend", "Native init LinkageError: ${e.message}")
                 CriticalLog.log("llama", "native init LinkageError: ${e.message}")
-                val wrapped = RuntimeException("无法加载本地推理库，请检查安装包与设备兼容性。", e)
+                val wrapped = AppErrorException(AppError.NativeLibraryIncompatible, e)
                 backendInitError = wrapped
                 activeLowVmem = false
                 _activeBackend.value = RuntimeBackend.CPU
@@ -2155,16 +2155,17 @@ class LlamaEngine private constructor(
         }
     }
 
-    internal class HtpLoadException(message: String) : RuntimeException(message)
+    internal class HtpLoadException(stage: AppError.LoadStage, code: Int, message: String) :
+        NativeLoadException(stage, code, message)
 
     private external fun consumeHtpLoadRejection(): Boolean
 
-    private fun modelLoadFailure(message: String): RuntimeException {
+    private fun modelLoadFailure(stage: AppError.LoadStage, code: Int, message: String): RuntimeException {
         if (consumeHtpLoadRejection()) {
             _htpLoadRejected.value = true
-            return HtpLoadException(message)
+            return HtpLoadException(stage, code, message)
         }
-        return RuntimeException(message)
+        return NativeLoadException(stage, code, message)
     }
 
     suspend fun loadModel(pathToModel: String, pathToMmproj: String? = null, fromApiSettings: Boolean = false) =
@@ -2249,7 +2250,7 @@ class LlamaEngine private constructor(
                 withNativeTimeout("load model", LOAD_TIMEOUT_SECONDS) {
                     load(pathToModel, expertsPath, effectiveBudgetMb, requestedContextSize)
                 }.let {
-                    if (it != 0) throw modelLoadFailure("Failed to load model (code: $it)${nativeErrorSuffix()}")
+                    if (it != 0) throw modelLoadFailure(AppError.LoadStage.MODEL, it, "Failed to load model (code: $it)${nativeErrorSuffix()}")
                 }
 
                 if (pathToMmproj != null) {
@@ -2273,7 +2274,7 @@ class LlamaEngine private constructor(
                     }.let {
                         if (it != 0) {
                             if (modelInfo.mmprojFileName != null && !modelInfo.mmprojOptionalForInference) {
-                                throw RuntimeException("Failed to load ${modelInfo.displayName} vision weights (code: $it)${nativeErrorSuffix()}")
+                                throw NativeLoadException(AppError.LoadStage.VISION, it, "Failed to load ${modelInfo.displayName} vision weights (code: $it)${nativeErrorSuffix()}")
                             }
                             Log.w(TAG, "Failed to load mmproj (code: $it)${nativeErrorSuffix()}, continuing without vision support")
                         } else {
@@ -2293,7 +2294,7 @@ class LlamaEngine private constructor(
                 }
 
                 withNativeTimeout("prepare resources", PREPARE_TIMEOUT_SECONDS) { prepare() }.let {
-                    if (it != 0) throw modelLoadFailure("Failed to prepare resources (code: $it)${nativeErrorSuffix()}")
+                    if (it != 0) throw modelLoadFailure(AppError.LoadStage.PREPARE, it, "Failed to prepare resources (code: $it)${nativeErrorSuffix()}")
                 }
                 val statsJson = runCatching { nativeMoeStats() }.getOrNull()
                 val authoritativeContextSize = MemoryPressureController.parseContextSizeFromStats(
@@ -2987,6 +2988,44 @@ class LlamaEngine private constructor(
      * and applies [prompt] inside a single [llamaDispatcher] critical section so
      * no concurrent send/image/restore call can interleave between reset and prompt.
      */
+    /**
+     * Resets both native and server-first contexts and installs tool schemas
+     * and [prompt] while holding [llamaDispatcher].
+     */
+    private fun applySystemPromptLocked(prompt: String, toolEnabled: Boolean) {
+        fullReset()
+        appliedSystemPrompt = null
+        serverFirstBridge.reset(clearSystemPrompt = true, clearToolSchemas = true)
+        pendingNativeImages.clear()
+        lastServerTurnMetrics = null
+        nativeHistorySyncedWithBridge = true
+        val template = try {
+            chatTemplateNative()?.takeIf { it.isNotBlank() }
+        } catch (_: Exception) {
+            null
+        }
+        val schemasJson = if (SystemPrompts.templateSupportsTools(template)) {
+            SystemPrompts.toolSchemasJson(toolEnabled)
+        } else {
+            null
+        }
+        serverFirstBridge.setToolSchemas(schemasJson)
+        try {
+            setToolSchemasNative(schemasJson)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "setToolSchemas failed", e)
+        }
+        if (prompt.isNotBlank()) processSystemPrompt(prompt).let { result ->
+            if (result != 0) {
+                throw RuntimeException("Failed to process system prompt: $result")
+            }
+        }
+        appliedSystemPrompt = prompt
+        serverFirstBridge.setSystemPrompt(prompt)
+    }
+
     suspend fun resetContextWithSystemPrompt(prompt: String, toolEnabled: Boolean) =
         withContext(llamaDispatcher) {
             check(isReady) {
@@ -2995,37 +3034,7 @@ class LlamaEngine private constructor(
             _readyForSystemPrompt = false
             _state.value = LlamaState.ProcessingSystemPrompt
             try {
-                fullReset()
-                appliedSystemPrompt = null
-                serverFirstBridge.reset(clearSystemPrompt = true, clearToolSchemas = true)
-                pendingNativeImages.clear()
-                lastServerTurnMetrics = null
-                nativeHistorySyncedWithBridge = true
-                val template = try {
-                    chatTemplateNative()?.takeIf { it.isNotBlank() }
-                } catch (_: Exception) {
-                    null
-                }
-                val schemasJson = if (SystemPrompts.templateSupportsTools(template)) {
-                    SystemPrompts.toolSchemasJson(toolEnabled)
-                } else {
-                    null
-                }
-                serverFirstBridge.setToolSchemas(schemasJson)
-                try {
-                    setToolSchemasNative(schemasJson)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Log.w(TAG, "setToolSchemas failed", e)
-                }
-                if (prompt.isNotBlank()) processSystemPrompt(prompt).let { result ->
-                    if (result != 0) {
-                        throw RuntimeException("Failed to process system prompt: $result")
-                    }
-                }
-                appliedSystemPrompt = prompt
-                serverFirstBridge.setSystemPrompt(prompt)
+                applySystemPromptLocked(prompt, toolEnabled)
                 _state.value = LlamaState.ModelReady
                 Log.i(TAG, "Context reset and system prompt applied")
             } catch (e: Exception) {
@@ -3038,11 +3047,16 @@ class LlamaEngine private constructor(
         }
 
     /**
-     * Atomically resets the context and restores [turns] inside a single
+     * Atomically resets the context, optionally installs the active localized
+     * [systemPrompt] and tool schemas, and restores [turns] inside a single
      * [llamaDispatcher] critical section so no concurrent prompt/image/reset
-     * can interleave.
+     * can interleave and restored turns always see the active system prompt.
      */
-    suspend fun resetAndRestoreConversation(turns: List<ChatHistoryTurn>) =
+    suspend fun resetAndRestoreConversation(
+        turns: List<ChatHistoryTurn>,
+        systemPrompt: String? = null,
+        toolEnabled: Boolean = false,
+    ) =
         withContext(llamaDispatcher) {
             check(isReady) {
                 "Cannot restore conversation in ${_state.value.javaClass.simpleName}"
@@ -3050,9 +3064,23 @@ class LlamaEngine private constructor(
             _readyForSystemPrompt = false
             _state.value = LlamaState.ProcessingSystemPrompt
             try {
-                fullReset()
-                appliedSystemPrompt = null
-                restoreTurnsLocked(turns)
+                if (systemPrompt != null) {
+                    applySystemPromptLocked(systemPrompt, toolEnabled)
+                } else {
+                    fullReset()
+                    appliedSystemPrompt = null
+                }
+                // MoeRuntime::restore() clears impl->messages before replaying
+                // turns, so prepend the active system message when non-blank to
+                // keep native fallback history in sync with ServerFirstChatBridge.
+                val turnsToRestore = if (!systemPrompt.isNullOrBlank() &&
+                    turns.none { it.role == "system" }
+                ) {
+                    listOf(ChatHistoryTurn(role = "system", text = systemPrompt)) + turns
+                } else {
+                    turns
+                }
+                restoreTurnsLocked(turnsToRestore)
                 _state.value = LlamaState.ModelReady
             } catch (e: Exception) {
                 Log.e(TAG, "resetAndRestoreConversation failed", e)
@@ -4054,10 +4082,10 @@ class LlamaEngine private constructor(
         _cancelGeneration = false
         activeServerStreamJob.get()?.cancel()
         _state.value = when {
-            _nativeCallTimedOut -> LlamaState.Error(RuntimeException(
-                "A native call timed out. Restart the app before loading a model."))
-            !nativeLoaded -> LlamaState.Error(RuntimeException(
-                "Native library failed to initialize. Restart the app."))
+            _nativeCallTimedOut -> LlamaState.Error(AppErrorException(AppError.NativeCallTimedOut))
+            !nativeLoaded -> LlamaState.Error(
+                AppErrorException(AppError.NativeLibraryIncompatible, backendInitError)
+            )
             else -> LlamaState.Initialized
         }
     }

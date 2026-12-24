@@ -2,20 +2,23 @@ package com.mobiinfer.demo.imagegen
 
 import android.app.ActivityManager
 import android.content.Context
+import com.mobiinfer.demo.LocaleManager
 
 /**
  * Builds the system message a chat model is loaded with.
  *
- * The base text is per-language. When the generate_image tool is available it
- * is appended as plain instructions, or - if the model's own chat template
- * already renders `tools` - as a template argument, so the model sees the tool
- * in the exact shape it was trained on. The identity of each call is the same
- * either way: [ImageTool.OPEN]/[ImageTool.CLOSE] wrapped JSON.
+ * The base text is per-language ([LocaleManager.AppLanguage]). When the
+ * generate_image tool is available it is appended as plain instructions, or -
+ * if the model's own chat template already renders `tools` - as a template
+ * argument, so the model sees the tool in the exact shape it was trained on.
+ * The identity of each call is the same either way: [ImageTool.OPEN]/[ImageTool.CLOSE]
+ * wrapped JSON.
  */
 object SystemPrompts {
 
     private const val BASE_ZH = "你是 MobiInfer，一个运行在手机本地的 AI 助手。请使用与用户相同的语言回答，简洁准确。"
     private const val BASE_EN = "You are MobiInfer, a helpful assistant running locally on a phone. Answer in the user's language, concisely and accurately."
+    private const val BASE_DE = "Du bist MobiInfer, ein hilfreicher Assistent, der lokal auf dem Smartphone läuft. Antworte präzise und knapp in der Sprache des Nutzers."
 
     /**
      * The OpenAI-compatible tool array handed to a tool-aware template
@@ -25,7 +28,62 @@ object SystemPrompts {
         if (toolEnabled) "[${toolSchema()}]" else null
 
     /** The assistant persona without any tool instructions. */
-    fun base(isChinese: Boolean): String = if (isChinese) BASE_ZH else BASE_EN
+    fun base(language: LocaleManager.AppLanguage): String = when (language) {
+        LocaleManager.AppLanguage.ZH -> BASE_ZH
+        LocaleManager.AppLanguage.EN -> BASE_EN
+        LocaleManager.AppLanguage.DE -> BASE_DE
+    }
+
+    /** Convenience overload kept for binary/test compatibility. */
+    fun base(isChinese: Boolean): String =
+        base(if (isChinese) LocaleManager.AppLanguage.ZH else LocaleManager.AppLanguage.EN)
+
+    /**
+     * Production chat-prompt policy used by `MainActivity`: returns an empty
+     * string when the image tool is off (leaving the chat model on its own
+     * default behavior), and returns the localized persona + tool section
+     * when the tool is enabled.
+     */
+    fun chatSystemMessage(
+        language: LocaleManager.AppLanguage,
+        toolEnabled: Boolean,
+        defaultWidth: Int,
+        defaultHeight: Int,
+        defaultSteps: Int,
+        defaultCfg: Float
+    ): String {
+        if (!toolEnabled) return ""
+        return systemMessage(
+            language = language,
+            toolEnabled = true,
+            defaultWidth = defaultWidth,
+            defaultHeight = defaultHeight,
+            defaultSteps = defaultSteps,
+            defaultCfg = defaultCfg,
+        )
+    }
+
+    fun systemMessage(
+        language: LocaleManager.AppLanguage,
+        toolEnabled: Boolean,
+        defaultWidth: Int,
+        defaultHeight: Int,
+        defaultSteps: Int,
+        defaultCfg: Float
+    ): String {
+        if (!toolEnabled) return base(language)
+        val section = ImageTool.systemPromptSection(
+            defaultWidth = defaultWidth,
+            defaultHeight = defaultHeight,
+            defaultSteps = defaultSteps,
+            defaultCfg = defaultCfg,
+            lora = null
+        )
+        // English tool lines in a non-English prompt are intentional: models
+        // follow tool syntax best in English, and the instruction to answer
+        // in the user's language is right above it.
+        return base(language) + "\n\n" + section
+    }
 
     fun systemMessage(
         isChinese: Boolean,
@@ -34,20 +92,14 @@ object SystemPrompts {
         defaultHeight: Int,
         defaultSteps: Int,
         defaultCfg: Float
-    ): String {
-        if (!toolEnabled) return base(isChinese)
-        val section = ImageTool.systemPromptSection(
-            defaultWidth = defaultWidth,
-            defaultHeight = defaultHeight,
-            defaultSteps = defaultSteps,
-            defaultCfg = defaultCfg,
-            lora = null
-        )
-        // English tool lines in a Chinese prompt are intentional: models
-        // follow tool syntax best in English, and the instruction to answer
-        // in the user's language is right above it.
-        return base(isChinese) + "\n\n" + section
-    }
+    ): String = systemMessage(
+        language = if (isChinese) LocaleManager.AppLanguage.ZH else LocaleManager.AppLanguage.EN,
+        toolEnabled = toolEnabled,
+        defaultWidth = defaultWidth,
+        defaultHeight = defaultHeight,
+        defaultSteps = defaultSteps,
+        defaultCfg = defaultCfg,
+    )
 
     /**
      * True when the template renders tool definitions, i.e. it is a real

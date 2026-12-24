@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-<string name="htp_probe_crashed_fallback">Vorherige NPU-Prüfung abgestürzt; zurück auf GPU/CPU</string>
+<string name="htp_probe_crashed_fallback">Nach einem Absturz bei der letzten NPU-Prüfung wurde auf GPU/CPU umgeschaltet</string>
 <string name="local_api_title">Lokaler API-Server (experimentell)</string>
 <string name="local_api_port_hint">Port (1024–65535, Standard 8080)</string>
 <string name="local_api_key_optional">API-Key (optional)</string>
@@ -18,8 +18,8 @@
 <string name="local_api_stop">Stoppen</string>
 <string name="local_api_copy_address">Adresse kopieren</string>
 <string name="local_api_address_copied">API-Adresse kopiert</string>
-<string name="local_api_copy_config">Agent-Konfig kopieren</string>
-<string name="local_api_copy_config_title">Coding-Agent-Konfig kopieren</string>
+<string name="local_api_copy_config">Agent-Konfiguration kopieren</string>
+<string name="local_api_copy_config_title">Coding-Agent-Konfiguration kopieren</string>
 <string name="local_api_preset_opencode">opencode.json</string>
 <string name="local_api_preset_openai_compat">Goose / Cline / Cursor</string>
 <string name="local_api_preset_curl">curl-Smoke-Test</string>
@@ -64,8 +64,8 @@
 <string name="local_api_notification_mode_lan">LAN</string>
 <string name="local_api_notification_mode_loopback">Loopback</string>
 <string name="local_api_connect_computer">Computer verbinden</string>
-<string name="local_api_connect_details">Verbinde das Telefon per USB und aktiviere das USB-Debugging. Führe auf dem Computer aus: adb forward tcp:%1$d tcp:%1$d</string>
-<string name="local_api_connect_details_lan">Computer im selben WLAN können sich direkt mit http://%1$s:%2$d/v1 verbinden (oder per USB: adb forward tcp:%2$d tcp:%2$d)</string>
+<string name="local_api_connect_details">Verbinde das Telefon per USB und aktiviere das USB-Debugging. Führe auf dem Computer aus: adb forward tcp:%1$s tcp:%1$s</string>
+<string name="local_api_connect_details_lan">Computer im selben WLAN können sich direkt mit http://%1$s:%2$s/v1 verbinden (oder per USB: adb forward tcp:%2$s tcp:%2$s)</string>
 <string name="local_api_model_missing">Lade zuerst das ausgewählte Modell herunter.</string>
 <string name="local_api_unsupported">Wähle ein NPU-Chat-Modell, das die Local API unterstützt.</string>
 <string name="local_api_invalid_port">Der Port muss zwischen 1024 und 65535 liegen.</string>
@@ -87,7 +87,7 @@
 <string name="image_api_busy_interactive_conflict">Die Bild-Local-API generiert gerade ein Bild; bitte versuche es gleich erneut.</string>
 <string name="image_api_start_failed">Bild-API konnte nicht gestartet werden. Stelle sicher, dass Port %1$d frei ist.</string>
 <string name="image_api_stopped_toast">Bild-Local-API gestoppt und Engine freigegeben</string>
-<string name="image_api_connect_details_lan">Computer im selben WLAN können http://%1$s:%2$d/v1/images/generations direkt aufrufen (oder per USB: adb forward tcp:%2$d tcp:%2$d)</string>
+<string name="image_api_connect_details_lan">Computer im selben WLAN können http://%1$s:%2$s/v1/images/generations direkt aufrufen (oder per USB: adb forward tcp:%2$s tcp:%2$s)</string>
 <string name="image_api_notification_channel_name">Bild-Local-API-Server</string>
 <string name="image_api_notification_channel_desc">Hält den lokalen Bildgenerierungs-API-Server im Hintergrund einsatzbereit – Stopp mit nur einem Tipp</string>
 <string name="image_api_notification_title">MobiInfer Bild-API</string>
@@ -105,29 +105,18 @@
 <string name="welcome_desc">Ich kann dir helfen zu lernen, Inspiration zu finden und schneller zu arbeiten – und ich verstehe auch Bilder.</string>
 <string name="welcome_desc_text">Ich kann dir helfen zu lernen, Inspiration zu finden und schneller zu arbeiten – frag mich einfach alles.</string>
 <string name="suggestion_1">Privates Ausgabenbuch\nper SMS</string>
-<string name="suggestion_1_prompt">Organisiere die 8 Zahlungs-SMS unten offline in einer Markdown-Ausgabentabelle (Kopfzeile: | Datum | Zeit | Händler | Kategorie | Betrag |). Wähle die Kategorie nur aus Gastronomie/Transport/Einkaufen/Medizin/Versorgung, übernimm die Originalwerte unverändert und endest mit einem Satz zur Gesamtanzahl ohne zusätzliche Kommentare:\n1. 05-10 08:25 Card Starbucks JingAn 38.00\n2. 05-10 12:18 Card FreshBite Xujiahui 42.50\n3. 05-11 09:05 RideShare Express Trip 29.80\n4. 05-11 19:40 Grocery FreshMart Mall 126.40\n5. 05-12 10:15 City Hospital Outpatient Fee 50.00\n6. 05-12 14:30 State Grid May Electricity 186.20\n7. 05-13 18:10 TeaHouse Harbor Plaza 19.00\n8. 05-14 08:50 Metro Line 2 Fare 5.00</string>
+<string name="suggestion_1_prompt">Organisiere die 8 Zahlungs-SMS unten offline in einer Markdown-Ausgabentabelle (Kopfzeile: | Datum | Zeit | Händler | Kategorie | Betrag |). Wähle die Kategorie nur aus Gastronomie/Transport/Einkaufen/Medizin/Versorgung, übernimm die Originalwerte unverändert und ende mit einem Satz zur Gesamtanzahl ohne zusätzliche Kommentare:\n1. 05-10 08:25 Card Starbucks JingAn 38.00\n2. 05-10 12:18 Card FreshBite Xujiahui 42.50\n3. 05-11 09:05 RideShare Express Trip 29.80\n4. 05-11 19:40 Grocery FreshMart Mall 126.40\n5. 05-12 10:15 City Hospital Outpatient Fee 50.00\n6. 05-12 14:30 State Grid May Electricity 186.20\n7. 05-13 18:10 TeaHouse Harbor Plaza 19.00\n8. 05-14 08:50 Metro Line 2 Fare 5.00</string>
 <string name="suggestion_2">Was ist auf diesem Bild zu sehen?</string>
 <string name="image_only_prompt">Beschreibe dieses Bild im Detail und nenne die wichtigsten Informationen.</string>
 <string name="suggestion_1_text">Gruppenchat:\nAktionsplan</string>
-<string name="suggestion_text_prompt">Wandle den folgenden Arbeits-Gruppenchat in einen klaren Markdown-Aktionsplan um: eine Punktliste unter `### Wichtige Entscheidungen` und eine Tabelle `### Aufgaben` (Kopfzeile: | # | Verantwortlich | Aufgabe | Frist |). übernimm die Originalnamen und -zeiten unverändert und ohne Fülltext:\nAlex: We ship v2.0 next Wednesday, and all APIs must freeze by Friday EOD.\nMaya: I will share the redesigned home mockups in the group for sign-off before Thursday 18:00.\nKevin: I will handle Android crash fixes and regression testing, with the test report ready before Friday 16:00.\nChloe: I will prepare the app store release notes and promo screenshots before Saturday 12:00.\nDavid: I will finish deploying the staged rollout script before Monday 10:00 and stay on call on launch day.\nAlex: Great, final go/no-go meeting on Monday 14:00 in Room 3F, everyone attends.</string>
+<string name="suggestion_text_prompt">Wandle den folgenden Arbeits-Gruppenchat in einen klaren Markdown-Aktionsplan um: eine Punktliste unter `### Wichtige Entscheidungen` und eine Tabelle `### Aufgaben` (Kopfzeile: | # | Verantwortlich | Aufgabe | Frist |). Übernimm die Originalnamen und -zeiten unverändert und ohne Fülltext:\nAlex: We ship v2.0 next Wednesday, and all APIs must freeze by Friday EOD.\nMaya: I will share the redesigned home mockups in the group for sign-off before Thursday 18:00.\nKevin: I will handle Android crash fixes and regression testing, with the test report ready before Friday 16:00.\nChloe: I will prepare the app store release notes and promo screenshots before Saturday 12:00.\nDavid: I will finish deploying the staged rollout script before Monday 10:00 and stay on call on launch day.\nAlex: Great, final go/no-go meeting on Monday 14:00 in Room 3F, everyone attends.</string>
 <string name="suggestion_2_text">Schreibe ein kurzes Gedicht über den Frühling.</string>
 <string name="model_management">Modellverwaltung</string>
 <string name="image_scale_title">Bildskalierung</string>
-<string name="image_scale_description">Bildabmessungen vor der Eingabe ins Modell ändern. Die Chat-Vorschau bleibt im Original.</string>
+<string name="image_scale_description">Nur für Vision-Modelle: Skaliert Bildabmessungen vor der Eingabe (Chat-Vorschau bleibt im Original). Höhere Werte erhalten mehr Details, erzeugen aber mehr Bild-Tokens und höhere Latenz.</string>
 <string name="image_scale_value">%.1f×</string>
 <string name="image_scale_min">0.1×</string>
 <string name="image_scale_max">1.0×</string>
-<string name="vision_res_title">Bildauflösung</string>
-<string name="vision_res_description">Begrenzt die Vision-Tokens pro Bild. 512 ist ~2× schneller, 256 ~3,5× schneller, 1024 bewahrt feine Text- und OCR-Details. Wirkt sofort ohne Neuladen.</string>
-<string name="vision_res_preset_fast">Schnell · 256</string>
-<string name="vision_res_preset_balanced">Ausgew. · 512</string>
-<string name="vision_res_preset_high">HD · 1024</string>
-<string name="vision_res_tier_fast">Schnell</string>
-<string name="vision_res_tier_balanced">Ausgewogen</string>
-<string name="vision_res_tier_high">HD OCR</string>
-<string name="vision_res_hint_fast">Schnell (~3,5× schneller): ideal für schnelle Szenenerkennung und Fragen</string>
-<string name="vision_res_hint_balanced">Ausgewogen (~2× schneller): schnell und klar für Alltagsfotos und Diagramme</string>
-<string name="vision_res_hint_high">HD OCR (Standard): maximale Details für Dokumente, Screenshots und kleinen Text</string>
 <string name="image_info_scaled">Original %1$d × %2$d · Eingabe %3$d × %4$d (%5$d KB)</string>
 <string name="status_uninitialized">Nicht initialisiert — Modell herunterladen oder laden</string>
 <string name="status_initializing">Wird initialisiert…</string>
@@ -238,10 +227,7 @@
 <string name="thinking_in_progress">Denke nach…</string>
 <string name="model_loading_in_progress">Modell wird geladen…</string>
 <string name="thinking_process">Nachdenken</string>
-<string name="copy_response">Antwort kopieren</string>
-    <string name="response_copied">Antwort kopiert</string>
-    <string name="response_copy_failed">Kopieren der Antwort fehlgeschlagen</string>
-    <string name="copy_code">Code kopieren</string>
+<string name="copy_code">Code kopieren</string>
 <string name="copy_code_count">Code kopieren (%1$d)</string>
 <string name="copy_code_picker_title">Codeblock kopieren</string>
 <string name="copy_code_generic_label">Code</string>
@@ -328,11 +314,11 @@
 <string name="elastic_resize_disabled_toast">Elastische Größenanpassung deaktiviert; gilt ab dem nächsten Modell-Load</string>
 <string name="dma_pacing_title">Anti-Ruckel-Modus (adaptive DMA-Taktung)</string>
 <string name="dma_pacing_toggle">Adaptive DMA-Taktung gegen Ruckler aktivieren</string>
-<string name="dma_pacing_description">Taktet DMA-Bursts der Hexagon-NPU dynamisch, um Bildausfälle der UI während der Generierung zu reduzieren. Wirkt im Vordergrund sofort mit minimalen Geschwindigkeitseinbußen; wenn deaktiviert, greift die Taktung nur im Hintergrund oder im Splitscreen für maximale Geschwindigkeit im Vordergrund. Standardmäßig deaktiviert.</string>
+<string name="dma_pacing_description">Taktet DMA-Bursts der Hexagon-NPU dynamisch, um Bildruckler in der UI während der Generierung zu reduzieren. Wirkt im Vordergrund sofort mit minimalen Geschwindigkeitseinbußen; wenn deaktiviert, greift die Taktung nur im Hintergrund oder im Splitscreen für maximale Geschwindigkeit im Vordergrund. Standardmäßig deaktiviert.</string>
 <string name="dma_pacing_enabled_toast">Anti-Ruckel-Modus aktiviert (sofort wirksam)</string>
 <string name="dma_pacing_disabled_toast">Auf maximale Vordergrund-Geschwindigkeit umgestellt</string>
 <string name="context_size_title">Kontextlänge</string>
-<string name="context_size_description">Der Kontext umfasst Prompt, Verlauf, Bilder und Antwort. Standard sind 16K Token. Das Maximum hängt von Modell, Chipsatz und Geräte-RAM ab. Längere Kontexte verbrauchen mehr Speicher und können das Laden des Modells verhindern.</string>
+<string name="context_size_description">Der Kontext umfasst Prompt, Verlauf, Bilder und Antwort. Standard sind 16K Token. Das Maximum hängt von Modell, Chipsatz und Geräte-RAM ab. Längere Kontexte verbrauchen mehr Speicher und können das Laden des Modells verhindern. Änderungen gelten beim nächsten Laden des Modells.</string>
 <string name="context_size_value">%1$d Token</string>
 <string name="sampling_temp_title">Sampling-Temperatur</string>
 <string name="sampling_temp_description">Steuert die Zufälligkeit der Antworten: 0,0 ist deterministisches Greedy-Decoding, 0,6 ist ausgewogen (Standard), höhere Werte erzeugen kreativere Ausgaben. Wirkt ohne Reload sofort ab der nächsten Antwort.</string>
@@ -479,7 +465,7 @@
 <string name="image_result_params">%1$d × %2$d · %3$d Schritte · CFG %4$s · Seed %5$d</string>
 <string name="image_result_elapsed">%1$s</string>
 <string name="config_page_title">Modellkonfiguration</string>
-<string name="config_tab_llm">Sprache</string>
+<string name="config_tab_llm">Sprachmodell</string>
 <string name="config_tab_image">Bild</string>
 <string name="config_section_downloadable">Verfügbare Modelle</string>
 <string name="config_section_settings">Einstellungen</string>
@@ -525,7 +511,7 @@
 <string name="tool_unloading_model">Wenig Speicher: Das Sprachmodell wird entladen, damit das Bildmodell geladen werden kann…</string>
 <string name="tool_image_done_no_reply">Das Bild ist fertig, aber zum Weiterchatten muss das Sprachmodell neu geladen werden.</string>
 <string name="config_image_tool_title">Chat-Modelle Bilder generieren lassen</string>
-<string name="config_image_tool_description">Fügt dem System-Prompt das Tool generate_image hinzu, damit ein Chat-Modell Text-zu-Bild direkt aufrufen kann. Das Q4-Bildmodell wird bei Bedarf automatisch heruntergeladen.</string>
+<string name="config_image_tool_description">Fügt dem System-Prompt das Tool generate_image hinzu, damit ein Chat-Modell Text-zu-Bild direkt aufrufen kann. Das Q4-Bildmodell wird bei Bedarf automatisch heruntergeladen; bei knappem RAM wird das Chat-Modell vorübergehend entladen und danach wieder geladen.</string>
 <string name="image_param_seed_random"></string>
 <string name="image_param_seed_fixed">Fester Seed – erzeugt dasselbe Bild</string>
 <string name="image_param_seed_use_last">Letzten Seed verwenden (%1$d)</string>
@@ -535,7 +521,7 @@
 <string name="image_model_download_failed">Der Download des Bildmodells wurde nicht abgeschlossen</string>
 <string name="image_model_paused_hint">Der Download des Bildmodells ist pausiert; tippe auf Fortsetzen, um weiterzumachen</string>
 <string name="image_load_failed">Das Bildmodell konnte nicht geladen werden</string>
-<string name="image_copy_error">Fehler beim Kopieren</string>
+<string name="image_copy_error">Fehlermeldung kopieren</string>
 <string name="image_error_copied">Kopiert</string>
 <string name="image_stage_loading">Das Modell wird vorbereitet…</string>
 <string name="image_stage_encoding">Dein Prompt wird gelesen…</string>
@@ -582,7 +568,6 @@
 <string name="update_install_failed">Das System-Installationsprogramm konnte nicht geöffnet werden. Installiere die APK manuell.</string>
 <string name="update_busy">Die Generierung läuft noch. Versuche es danach erneut.</string>
 <string name="imagegen_unsupported_chipset">NPU-Bildgenerierung ist auf diesem Gerät nicht verfügbar (%1$s).</string>
-<string name="imagegen_native_unavailable">Die Komponente zur Bilderzeugung konnte nicht geladen werden. Installieren Sie eine Vollversion mit Bilderzeugung und versuchen Sie es erneut.</string>
 <string name="tts_import_ref">Referenz-Audio importieren</string>
 <string name="tts_import_ref_failed">Referenz-Audio konnte nicht importiert werden. Wähle eine 8-Bit- oder 16-Bit-PCM-WAV-Datei.</string>
 <string name="tts_ref_audio_info">Referenz-Audio: %1$.1f s, %2$d KB</string>
@@ -599,7 +584,7 @@
 <string name="doc_meta_summary_pages">%1$s · %2$d Seiten · %3$s · ~%4$s Tokens</string>
 <string name="doc_meta_truncated">Auf das aktuelle Kontextfenster gekürzt (%1$s / %2$s Tokens)</string>
 <string name="doc_context_recommend_toast">Das Dokument hat ~%1$s Tokens und wurde gekürzt; erwäge, die Kontextlänge in den Einstellungen auf %2$s zu erhöhen</string>
-<string name="doc_truncated_toast">Das Dokument hat %1$d Zeichen (~%2$s Tokens); gekürzt auf %3$d Zeichen (~%4$s Tokens), damit es ins aktuelle Kontext passt</string>
+<string name="doc_truncated_toast">Das Dokument hat %1$d Zeichen (~%2$s Tokens); gekürzt auf %3$d Zeichen (~%4$s Tokens), damit es in den aktuellen Kontext passt</string>
 <string name="doc_err_unsupported">Nicht unterstütztes Dateiformat. Bitte wähle eine PDF-, DOCX-, TXT-, Markdown- oder Quellcode-Datei.</string>
 <string name="doc_image_vision_unavailable_toast">Das aktuelle Modell hat keine Vision-Gewichte installiert. Wechsle zu einem Vision-Modell oder aktualisiere, um den Vision-Projektor herunterzuladen.</string>
 <string name="doc_err_too_large">Die Datei ist zu groß (Limit: 20 MB). Bitte teile sie vor dem Import.</string>
@@ -699,6 +684,44 @@
     <string name="legacy_snapdragon_chip_8_gen_2">Snapdragon 8 Gen 2 / SM8550</string>
     <string name="legacy_snapdragon_chip_8s_gen_3">Snapdragon 8s Gen 3 / SM8635</string>
     <string name="legacy_snapdragon_chip_8_gen_3">Snapdragon 8 Gen 3 / SM8650</string>
+
+    <!-- Missing Krea 2 descriptions + text isolation, dynamic parameter hints, and structured engine errors -->
+    <string name="model_desc_krea2_turbo_q4">Krea 2 Turbo Text-zu-Bild, Q4_K_M 8-Schritt-Distill (Qwen3-VL-4B + Wan 2.1 VAE, ~10 GB)</string>
+    <string name="model_desc_krea2_raw_q4">Krea 2 Raw Text-zu-Bild, Q4_K_M 28 Schritte (höhere Qualität, ~10 GB)</string>
+    <string name="language_toggle_label">DE</string>
+    <string name="image_param_size_hint">Rechenzeit und Speicherbedarf steigen mit der Bildfläche (Breite × Höhe). 512 × 512 ist ein ausgewogener Standard.</string>
+    <string name="image_param_size_hint_large">Hohe Auflösung: Die Erzeugung dauert deutlich länger; bei knappem Speicher wird automatisch gekachelte VAE-Dekodierung genutzt.</string>
+    <string name="image_param_negative_helper_inactive">Wirkt nur bei CFG &gt; 1.0 (aktuell 1.0, daher wird der Negativ-Prompt übersprungen). Ein höheres CFG aktiviert ihn mit zwei DiT-Durchläufen pro Schritt (~2× Zeit).</string>
+    <string name="image_param_negative_helper_active">Aktiv bei CFG &gt; 1.0: Führt pro Schritt einen negativen CFG-Durchlauf aus (~2× Zeit). Leer lassen für unkonditionierte Führung.</string>
+    <string name="config_image_tool_unsupported_npu">Erfordert eine Snapdragon-Hexagon-NPU; lokale Bilderzeugung ist auf dem aktuellen Backend nicht verfügbar.</string>
+    <string name="local_api_lan_warning_with_key">API-Key-Authentifizierung ist aktiv; dennoch nur für vertrauenswürdiges WLAN empfohlen.</string>
+    <string name="error_download_locked_other_process">Dieses Modell wird bereits in einem anderen Prozess heruntergeladen. Bitte später erneut versuchen.</string>
+    <string name="error_native_lib_incompatible">Native Inferenzbibliothek konnte nicht geladen werden. Bitte APK und Gerätekompatibilität prüfen.</string>
+    <string name="error_native_call_timed_out">Ein nativer Aufruf hat das Zeitlimit überschritten. Bitte App neu starten, bevor ein Modell geladen wird.</string>
+    <string name="error_model_load_generic">Modell konnte nicht geladen werden.</string>
+    <string name="error_backend_preflight_failed">Inferenz-Backend konnte nicht vorbereitet werden.</string>
+    <string name="error_image_generation_cancelled">Bilderzeugung wurde abgebrochen.</string>
+    <string name="download_failed_generic">Download fehlgeschlagen</string>
+
+    <string name="vision_res_title">Bildauflösung</string>
+    <string name="vision_res_description">Begrenzt die Vision-Tokens pro Bild. 512 ist ~2× schneller, 256 ~3,5× schneller, 1024 bewahrt feine Text- und OCR-Details. Wirkt sofort ohne Neuladen.</string>
+    <string name="vision_res_preset_fast">Schnell · 256</string>
+    <string name="vision_res_preset_balanced">Ausgew. · 512</string>
+    <string name="vision_res_preset_high">HD · 1024</string>
+    <string name="vision_res_tier_fast">Schnell</string>
+    <string name="vision_res_tier_balanced">Ausgewogen</string>
+    <string name="vision_res_tier_high">HD OCR</string>
+    <string name="vision_res_hint_fast">Schnell (~3,5× schneller): ideal für schnelle Szenenerkennung und Fragen</string>
+    <string name="vision_res_hint_balanced">Ausgewogen (~2× schneller): schnell und klar für Alltagsfotos und Diagramme</string>
+    <string name="vision_res_hint_high">HD OCR (Standard): maximale Details für Dokumente, Screenshots und kleinen Text</string>
+    <string name="copy_response">Antwort kopieren</string>
+    <string name="response_copied">Antwort kopiert</string>
+    <string name="response_copy_failed">Kopieren der Antwort fehlgeschlagen</string>
+    <string name="imagegen_native_unavailable">Die Komponente zur Bilderzeugung konnte nicht geladen werden. Installiere eine Vollversion mit Bilderzeugung und versuche es erneut.</string>
     <string name="moe_prefill_allocation_error">Beim Verarbeiten der Eingabe konnte kein Speicher für den Experten-Cache reserviert werden (Schicht %1$d, Gruppe %2$d, %3$d Plätze angefordert). Schließe andere Apps oder kürze die Eingabe und versuche es erneut.</string>
     <string name="moe_prefill_memory_limit">Speichergrenze des Experten-Cache erreicht. %1$d MiB verfügbar, %2$d MiB reserviert, ca. %3$d MiB pro Block (Schicht %4$d, Gruppe %5$d, %6$d Plätze angefordert). Schließe andere Apps oder kürze die Eingabe und versuche es erneut.</string>
+    <string name="error_native_load_model">Modellgewichte (Fehlercode %1$d)</string>
+    <string name="error_native_load_vision">Bildmodellgewichte (Fehlercode %1$d)</string>
+    <string name="error_native_prepare">Ressourcenvorbereitung (Fehlercode %1$d)</string>
+    <string name="conversation_storage_error">Chat konnte nicht geöffnet oder gespeichert werden. Prüfe den freien Speicherplatz und versuche es erneut.</string>
 </resources>
