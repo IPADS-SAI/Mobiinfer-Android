@@ -5,9 +5,10 @@
        2. Generation & Context (Context length, Sampling temperature, KV snapshot)
        3. Runtime & Connectivity (Local API, Elastic resize, Memory budget, Image scale)
        4. Advanced & Diagnostics (collapsed accordion by default) -->
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<com.mobiinfer.demo.AdaptiveColumnLayout xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
     xmlns:tools="http://schemas.android.com/tools"
+    android:id="@+id/model_manager_column"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="@color/settings_canvas"
@@ -1689,4 +1690,4 @@
 
         </LinearLayout>
     </ScrollView>
-</LinearLayout>
+</com.mobiinfer.demo.AdaptiveColumnLayout>

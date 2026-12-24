@@ -13,7 +13,8 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent">
 
-    <LinearLayout
+    <com.mobiinfer.demo.AdaptiveColumnLayout
+        android:id="@+id/main_column"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:orientation="vertical"
@@ -547,7 +548,7 @@
         </LinearLayout>
     </LinearLayout>
 
-    </LinearLayout>
+    </com.mobiinfer.demo.AdaptiveColumnLayout>
 
     <!-- Loading overlay: shown while the selected model is being verified and
          loaded. Blocks interaction and gives a visible progress spinner so a
