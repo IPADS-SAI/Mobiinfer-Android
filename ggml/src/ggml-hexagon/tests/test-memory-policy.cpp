@@ -219,6 +219,14 @@ void test_malformed_inputs_fallback() {
         check_eq_size("bad4.warnings", r.warnings.size(), 3);
     }
 
+    // A double rounds SIZE_MAX to 2^64 on LP64. Reject it before conversion.
+    for (const char * spec : { "18446744073709551616B", "17592186044416M", "0x20M", ",,0.5B" }) {
+        const auto r = ggml_hexagon_resolve_memory_policy(75, spec, nullptr);
+        check_eq_size("boundary.dyn", r.mbuf_dyn, mib(256));
+        check_eq_size("boundary.total", r.reported_total, mib(2560));
+        check_eq_size("boundary.warnings", r.warnings.size(), 1);
+    }
+
     // Cross-field consistency: when mbuf_total > 0, dyn/static exceeding total are clamped with warnings.
     {
         const auto r = ggml_hexagon_resolve_memory_policy(81, "512M, 1024M, 256M", nullptr);

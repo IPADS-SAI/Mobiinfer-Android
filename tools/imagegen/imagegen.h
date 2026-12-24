@@ -65,12 +65,6 @@ struct imagegen_params {
     // GGML_HEXAGON_ARCH is not mutated. NULL or "" lets the DSP auto-detect.
     const char * hexagon_arch;
 
-    // Optional Hexagon mbuf spec ("dyn,static,total", e.g. "256M,128M,2560M")
-    // scoped exclusively to sdcpp's vendored ggml-hexagon backend so
-    // process-global GGML_HEXAGON_MBUF is neither read nor mutated. NULL or ""
-    // defers to SD_HEXAGON_MBUF or architecture defaults.
-    const char * hexagon_mbuf;
-
     // Called while the weights are being loaded, so a UI can show the first
     // part of the run instead of a spinner. Same stage/step convention as
     // imagegen_step_cb, always with stage IMAGEGEN_STAGE_LOADING. Optional.
@@ -148,6 +142,12 @@ struct imagegen_moe_params {
 };
 IMAGEGEN_API imagegen_ctx * imagegen_init_with_moe(const imagegen_params * params,
                                                    const struct imagegen_moe_params * moe);
+
+// Same ABI for existing callers. The optional override is consumed on first
+// Hexagon registration, before the model (with or without MoE) is initialized.
+IMAGEGEN_API imagegen_ctx * imagegen_init_with_mbuf(const imagegen_params * params,
+                                                    const struct imagegen_moe_params * moe,
+                                                    const char * hexagon_mbuf);
 
 IMAGEGEN_API void imagegen_free(imagegen_ctx * ctx);
 

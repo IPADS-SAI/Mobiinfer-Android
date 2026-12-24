@@ -49,6 +49,12 @@
 
 ## 3. 参数数学边界与架构默认档位推导
 
+### 权重分组和文本编码预算
+
+- `95-hexagon-weight-budget.patch` 将静态权重分组限制传入直接分配缓冲区的 `ModelManager`。分组按动态、静态两种上限中更小的值执行，计算缓冲区的上限不变。单张量必须连续存放，超过分组目标时单独分配并记录大小。例如 MOSS 的词嵌入需要 606.25 MiB。下文分块数量为估算值。
+- 应用的 `SD_TE_CUT_STRIDE=24` 是首选值。Qwen3.5-9B Q4 的 24 层分段约需 3403 MiB。Hexagon 上报总容量小于 3584 MiB 时，每段最多取 12 层，保留调用方设置的更小值。该检查也适用于通过 `SD_HEXAGON_MBUF` 调低预算的设备。
+- 原有 `imagegen_params` 的布局不变。原生调用方可通过 `imagegen_init_with_mbuf(params, moe, spec)` 显式传参。更改已注册后端的配置需要重启进程。
+
 ### 3.1 `mbuf_static` 的双边夹逼约束（`arch < 79`）
 在 32-bit 紧窗口架构下，单个静态权重缓冲区的上限 `mbuf_static` 同时受到两个方向的硬约束：
 
@@ -92,7 +98,7 @@
 
 > **性能影响说明**：
 > - `arch >= 81` 参数一字未改，推理时延与驻留策略零变化；
-> - `arch < 79` 将单块上限降至 `128 MiB` 仅在模型加载阶段略微增加 `rpcmem_alloc` 与 `fastrpc_mmap` 调用次数（从 ~6 次增至 ~20–30 次，总计增加数毫秒级一次性开销）；推理热路径的算子内 DMA 搬运按张量行/分块粒度执行，不受外部 `rpcmem` 缓冲区切分影响。
+> - `arch < 79` 将多张量分组目标降至 `128 MiB` 仅在模型加载阶段略微增加 `rpcmem_alloc` 与 `fastrpc_mmap` 调用次数（从 ~6 次增至 ~20–30 次，总计增加数毫秒级一次性开销）；推理热路径的算子内 DMA 搬运按张量行/分块粒度执行，不受外部 `rpcmem` 缓冲区切分影响。
 
 ---
 
@@ -112,7 +118,7 @@
 +-------------------------------------------------------------------------+
 | JNI 胶水层 (image_jni.cpp)                                               |
 |  - 读取调试属性 debug.mobiinfer.sd_hexagon_mbuf（若设置）                  |
-|  - 透传至 imagegen_params.hexagon_mbuf                                   |
+|  - 透传至 imagegen_init_with_mbuf()                                   |
 |  - 严禁写进程全局 GGML_HEXAGON_MBUF，不干扰主聊天引擎                       |
 +------------------------------------+------------------------------------+
                                      | C API: imagegen_init(&params)
@@ -121,7 +127,7 @@
 | 外挂补丁增量层 (patches/sdcpp/90-ggml-hexagon-memory-policy.patch)        |
 |                                                                         |
 |  [A] 公共 C API 透传 (~15 行)                                            |
-|      imagegen_params.hexagon_mbuf -> sd_set_hexagon_mbuf()              |
+|      imagegen_init_with_mbuf() -> sd_set_hexagon_mbuf()              |
 |                                   -> ggml_backend_hexagon_set_mbuf()    |
 |                                                                         |
 |  [B] 独立纯头文件: ggml-hexagon-mem-policy.h（零上游修改，可独立主机单测）  |
@@ -156,15 +162,15 @@
 
 | 配置入口 | 类型与格式 | 作用域 | 读取时机 | 默认值 | 合法范围与非法值回退 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `imagegen_params.hexagon_mbuf` / `sd_set_hexagon_mbuf()` | C 字符串 `"dyn,static,total"`（支持 `B`/`K`/`M`/`G` 后缀，无后缀默认按 MiB 解析；任一字段留空表示保持架构默认；`total=0` 表示使用架构默认上报值） | 仅当前进程内的外挂 `libimagegen` 后端实例 | `ggml_hexagon_init()`（后端首次注册前须完成设置） | `NULL`（未覆写） | 非法 token、负值、非数字后缀或超出下限（`< 16 MiB`，`total=0` 除外）均记录 `WARN` 并回退至该字段的架构默认值；当 `mbuf_total > 0` 且 `mbuf_dyn` 或 `mbuf_static` 大于 `mbuf_total` 时记录 `WARN` 并裁剪至 `mbuf_total` |
-| `debug.mobiinfer.sd_hexagon_mbuf` | Android 系统调试属性，格式同上 | Android App 图像引擎调试覆写（由 `image_jni.cpp` 读入并转交 `imagegen_params.hexagon_mbuf`） | 每次 `nativeInit` / `nativeInitEx` 传入参数前 | 未设置 | 空字符串视为未设置；非法值同上由解析器回退并告警 |
+| `imagegen_init_with_mbuf()` / `sd_set_hexagon_mbuf()` | C 字符串 `"dyn,static,total"`（支持 `B`/`K`/`M`/`G` 后缀，无后缀默认按 MiB 解析；任一字段留空表示保持架构默认；`total=0` 表示使用架构默认上报值） | 仅当前进程内的外挂 `libimagegen` 后端实例 | `ggml_hexagon_init()`（后端首次注册前须完成设置） | `NULL`（未覆写） | 非法 token、负值、非数字后缀或超出下限（`< 16 MiB`，`total=0` 除外）均记录 `WARN` 并回退至该字段的架构默认值；当 `mbuf_total > 0` 且 `mbuf_dyn` 或 `mbuf_static` 大于 `mbuf_total` 时记录 `WARN` 并裁剪至 `mbuf_total` |
+| `debug.mobiinfer.sd_hexagon_mbuf` | Android 系统调试属性，格式同上 | Android App 图像引擎调试覆写（由 `image_jni.cpp` 读入并转交 `imagegen_init_with_mbuf()`） | 每次 `nativeInit` / `nativeInitEx` 传入参数前 | 未设置 | 空字符串视为未设置；非法值同上由解析器回退并告警 |
 | `SD_HEXAGON_MBUF` | 进程环境变量，格式同上 | 仅外挂 `sdcpp` 图像后端读取（供 CLI / 离线测试使用；主聊天引擎不读取） | `ggml_hexagon_init()` | 未设置 | 同上 |
 | `GGML_HEXAGON_MBUF` | 进程环境变量（主聊天引擎既有配置） | **仅主仓库聊天引擎**；外挂图像后端**明确忽略** | 主引擎 `ggml-hexagon-config` | — | 图像后端不读取、不写入、不修改该变量 |
 
 ### 5.2 覆盖优先级（由高到低）
 
 ```text
-1. 显式参数覆写：imagegen_params.hexagon_mbuf / sd_set_hexagon_mbuf()
+1. 显式参数覆写：imagegen_init_with_mbuf() / sd_set_hexagon_mbuf()
    （在 Android App 中，由 image_jni.cpp 从 debug.mobiinfer.sd_hexagon_mbuf 注入）
         ↓ （未提供或为空）
 2. 图像引擎专属环境变量：SD_HEXAGON_MBUF
@@ -179,7 +185,7 @@
 ### 5.3 生命周期与重载边界
 - `ggml_hexagon_init()` 在 `libimagegen.so` 后端首次初始化时执行一次并锁定本次会话生效的 `opt_mbuf_*`；若在后端初始化后再次调用 `sd_set_hexagon_mbuf()` 传入不同值，后端将记录一条 `WARN` 提示需重启进程生效。
 - 若进程环境中存在主引擎写入的 `GGML_HEXAGON_MBUF`，图像后端初始化时将输出一条 `INFO` 日志明确提示已忽略该全局变量并指引使用 `SD_HEXAGON_MBUF` 或 `sd_set_hexagon_mbuf()`。
-- `image_jni.cpp` 在每次 `nativeInit` / `nativeInitEx` 调用 `imagegen_init()` 前显式设置（或清空）`params.hexagon_mbuf`，避免上一次失败或旧调用的参数残留。
+- `image_jni.cpp` 在每次 `nativeInit` / `nativeInitEx` 调用 `imagegen_init_with_mbuf()` 时显式传入覆写字符串（或空串），避免上一次失败或旧调用的参数残留。
 
 ### 5.4 结构化可观测日志规范
 在 `ggml_hexagon_init()` 完成内存策略决议后，固定输出一条单行信息日志（以及在存在字段回退时输出对应的 `WARN` 日志）：
@@ -191,7 +197,7 @@ ggml-hex: mem-policy arch=v75 dma64=0 vmem=3200M mbuf_dyn=256M mbuf_static=128M 
 其中 `source` 明确标示最终生效来源之一：
 - `arch_default`：完全采用架构默认档位；
 - `env:SD_HEXAGON_MBUF`：由图像引擎专属环境变量覆写；
-- `param_override`：由 `sd_set_hexagon_mbuf` / `imagegen_params.hexagon_mbuf` 覆写；
+- `param_override`：由 `sd_set_hexagon_mbuf` / `imagegen_init_with_mbuf()` 覆写；
 - `param_override+fallback` / `env:SD_HEXAGON_MBUF+fallback`：部分字段非法并已回退至架构默认。
 
 ---
