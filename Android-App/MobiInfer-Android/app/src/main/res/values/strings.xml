@@ -501,7 +501,7 @@
 
     <!-- Model manager: mode switch and text-to-image settings -->
     <string name="config_page_title">Model Configuration</string>
-    <string name="config_tab_llm">Language</string>
+    <string name="config_tab_llm">Language Model</string>
     <string name="config_tab_image">Image</string>
     <string name="config_section_downloadable">Available models</string>
     <string name="config_section_settings">Settings</string>

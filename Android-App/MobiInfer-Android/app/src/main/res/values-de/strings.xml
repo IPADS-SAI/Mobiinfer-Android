@@ -314,7 +314,7 @@
 <string name="elastic_resize_disabled_toast">Elastische Größenanpassung deaktiviert; gilt ab dem nächsten Modell-Load</string>
 <string name="dma_pacing_title">Anti-Ruckel-Modus (adaptive DMA-Taktung)</string>
 <string name="dma_pacing_toggle">Adaptive DMA-Taktung gegen Ruckler aktivieren</string>
-<string name="dma_pacing_description">Taktet DMA-Bursts der Hexagon-NPU dynamisch, um Bildausfälle der UI während der Generierung zu reduzieren. Wirkt im Vordergrund sofort mit minimalen Geschwindigkeitseinbußen; wenn deaktiviert, greift die Taktung nur im Hintergrund oder im Splitscreen für maximale Geschwindigkeit im Vordergrund. Standardmäßig deaktiviert.</string>
+<string name="dma_pacing_description">Taktet DMA-Bursts der Hexagon-NPU dynamisch, um Bildruckler in der UI während der Generierung zu reduzieren. Wirkt im Vordergrund sofort mit minimalen Geschwindigkeitseinbußen; wenn deaktiviert, greift die Taktung nur im Hintergrund oder im Splitscreen für maximale Geschwindigkeit im Vordergrund. Standardmäßig deaktiviert.</string>
 <string name="dma_pacing_enabled_toast">Anti-Ruckel-Modus aktiviert (sofort wirksam)</string>
 <string name="dma_pacing_disabled_toast">Auf maximale Vordergrund-Geschwindigkeit umgestellt</string>
 <string name="context_size_title">Kontextlänge</string>
@@ -465,7 +465,7 @@
 <string name="image_result_params">%1$d × %2$d · %3$d Schritte · CFG %4$s · Seed %5$d</string>
 <string name="image_result_elapsed">%1$s</string>
 <string name="config_page_title">Modellkonfiguration</string>
-<string name="config_tab_llm">Sprache</string>
+<string name="config_tab_llm">Sprachmodell</string>
 <string name="config_tab_image">Bild</string>
 <string name="config_section_downloadable">Verfügbare Modelle</string>
 <string name="config_section_settings">Einstellungen</string>
