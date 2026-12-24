@@ -1101,6 +1101,25 @@ object ModelPrefsStore {
         isValidLocalApiPort(port) && (llmApiPort <= 0 || port != llmApiPort)
 
     /**
+     * Checks whether [candidateLlmPort] collides with the Image Local API port
+     * (either the currently running Image API port or the configured port).
+     * Returns the conflicting port number, or null if there is no collision.
+     */
+    fun llmPortConflictsWithImageApi(
+        candidateLlmPort: Int,
+        configuredImagePort: Int,
+        runningImagePort: Int = 0,
+    ): Int? {
+        if (runningImagePort > 0 && candidateLlmPort == runningImagePort) {
+            return runningImagePort
+        }
+        if (configuredImagePort > 0 && candidateLlmPort == configuredImagePort) {
+            return configuredImagePort
+        }
+        return null
+    }
+
+    /**
      * Parses and validates a user-entered Image Local API port string.
      *
      * Blank input defaults to [DEFAULT_IMAGE_API_PORT] (8081) unless that port

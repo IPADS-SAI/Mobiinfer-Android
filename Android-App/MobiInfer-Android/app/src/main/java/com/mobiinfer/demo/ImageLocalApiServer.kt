@@ -80,6 +80,7 @@ class ImageLocalApiServer(
     private val backend: Backend,
     private val onStatsChanged: ((Stats) -> Unit)? = null,
     private val clockEpochSeconds: () -> Long = { System.currentTimeMillis() / 1000L },
+    private val requestReadTimeoutMs: Long = HEADER_READ_TIMEOUT_MS.toLong(),
 ) : Closeable {
 
     data class InstalledImageModel(
@@ -246,12 +247,19 @@ class ImageLocalApiServer(
         socket.use { client ->
             try {
                 client.tcpNoDelay = true
-                client.soTimeout = HEADER_READ_TIMEOUT_MS
+                val readTimeoutMs = requestReadTimeoutMs.coerceAtLeast(1L)
+                client.soTimeout = readTimeoutMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                val readDeadlineNanos = System.nanoTime() + readTimeoutMs * 1_000_000L
                 val input = BufferedInputStream(client.getInputStream(), 8 * 1024)
                 val output = client.getOutputStream()
 
                 val request = try {
-                    readHttpRequest(input, output)
+                    readHttpRequest(
+                        input = input,
+                        output = output,
+                        deadlineNanos = readDeadlineNanos,
+                        socket = client,
+                    )
                 } catch (e: HttpError) {
                     writeJsonResponse(output, e.statusCode, formatErrorJson(e), extraHeadersFor(e))
                     return
@@ -270,7 +278,7 @@ class ImageLocalApiServer(
                 writeJsonResponse(output, response.statusCode, response.body, response.extraHeaders)
             } catch (_: IOException) {
                 // Client disconnected mid-request or mid-write.
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 runCatching {
                     val err = HttpError(
                         statusCode = 500,
@@ -661,7 +669,7 @@ class ImageLocalApiServer(
             val negativePrompt = if (!root.containsKey("negative_prompt") || root["negative_prompt"] == null) {
                 ""
             } else {
-                (root["negative_prompt"] as? String)?.trim()
+                val neg = (root["negative_prompt"] as? String)?.trim()
                     ?: throw HttpError(
                         statusCode = 400,
                         errorType = "invalid_request_error",
@@ -669,6 +677,16 @@ class ImageLocalApiServer(
                         message = "'negative_prompt' must be a string.",
                         param = "negative_prompt",
                     )
+                if (neg.length > MAX_PROMPT_CHARS) {
+                    throw HttpError(
+                        statusCode = 400,
+                        errorType = "invalid_request_error",
+                        errorCode = "invalid_value",
+                        message = "'negative_prompt' exceeds maximum length of $MAX_PROMPT_CHARS characters.",
+                        param = "negative_prompt",
+                    )
+                }
+                neg
             }
 
             // 6. model (optional string; defaults to active/first installed image model)
@@ -792,8 +810,11 @@ class ImageLocalApiServer(
         internal fun readHttpRequest(
             input: BufferedInputStream,
             output: OutputStream? = null,
+            deadlineNanos: Long = Long.MAX_VALUE,
+            socket: Socket? = null,
         ): RawHttpRequest? {
-            val requestLine = readAsciiLine(input, MAX_REQUEST_LINE_BYTES) ?: return null
+            enforceReadDeadline(deadlineNanos, socket)
+            val requestLine = readAsciiLine(input, MAX_REQUEST_LINE_BYTES, deadlineNanos, socket) ?: return null
             if (requestLine.isEmpty()) return null
             val parts = requestLine.split(' ')
             if (parts.size < 3 || !parts[2].startsWith("HTTP/")) {
@@ -806,8 +827,10 @@ class ImageLocalApiServer(
             val headers = LinkedHashMap<String, String>()
             var totalHeaderBytes = 0
             var headerCount = 0
+            var sawContentLength = false
+            var sawTransferEncoding = false
             while (true) {
-                val line = readAsciiLine(input, MAX_REQUEST_LINE_BYTES)
+                val line = readAsciiLine(input, MAX_REQUEST_LINE_BYTES, deadlineNanos, socket)
                     ?: throw HttpError(400, "invalid_request_error", "malformed_request", "Unexpected EOF in HTTP headers.")
                 if (line.isEmpty()) break
                 headerCount++
@@ -821,20 +844,58 @@ class ImageLocalApiServer(
                 }
                 val name = line.substring(0, colon).trim().lowercase(Locale.ROOT)
                 val value = line.substring(colon + 1).trim()
+                if (name == "content-length") {
+                    if (sawContentLength || value.contains(',')) {
+                        throw HttpError(
+                            statusCode = 400,
+                            errorType = "invalid_request_error",
+                            errorCode = "duplicate_content_length",
+                            message = "Multiple Content-Length headers are not allowed.",
+                        )
+                    }
+                    sawContentLength = true
+                } else if (name == "transfer-encoding") {
+                    if (sawTransferEncoding) {
+                        throw HttpError(
+                            statusCode = 400,
+                            errorType = "invalid_request_error",
+                            errorCode = "duplicate_transfer_encoding",
+                            message = "Multiple Transfer-Encoding headers are not supported.",
+                        )
+                    }
+                    sawTransferEncoding = true
+                }
                 headers[name] = value
             }
 
-            val transferEncoding = headers["transfer-encoding"]?.lowercase(Locale.ROOT).orEmpty()
+            if (sawTransferEncoding && sawContentLength) {
+                throw HttpError(
+                    statusCode = 400,
+                    errorType = "invalid_request_error",
+                    errorCode = "conflicting_framing",
+                    message = "Requests must not specify both Transfer-Encoding and Content-Length.",
+                )
+            }
+
             val expectsContinue = headers["expect"]?.equals("100-continue", ignoreCase = true) == true
             val body = when {
-                transferEncoding.contains("chunked") -> {
+                sawTransferEncoding -> {
+                    val te = headers["transfer-encoding"]?.trim()?.lowercase(Locale.ROOT).orEmpty()
+                    if (te != "chunked") {
+                        throw HttpError(
+                            statusCode = 501,
+                            errorType = "invalid_request_error",
+                            errorCode = "unsupported_transfer_encoding",
+                            message = "Unsupported Transfer-Encoding '$te'. Only 'chunked' is supported.",
+                        )
+                    }
                     if (expectsContinue && output != null) {
                         output.write("HTTP/1.1 100 Continue\r\n\r\n".toByteArray(StandardCharsets.ISO_8859_1))
                         output.flush()
                     }
-                    readChunkedBody(input, MAX_REQUEST_BODY_BYTES)
+                    readChunkedBody(input, MAX_REQUEST_BODY_BYTES, deadlineNanos, socket)
                 }
-                headers.containsKey("content-length") -> {
+                sawContentLength -> {
                     val contentLength = headers["content-length"]?.toLongOrNull()
                         ?: throw HttpError(400, "invalid_request_error", "invalid_content_length", "Invalid Content-Length header.")
                     if (contentLength < 0L) {
@@ -852,7 +913,7 @@ class ImageLocalApiServer(
                         output.write("HTTP/1.1 100 Continue\r\n\r\n".toByteArray(StandardCharsets.ISO_8859_1))
                         output.flush()
                     }
-                    readExactBytes(input, contentLength.toInt())
+                    readExactBytes(input, contentLength.toInt(), deadlineNanos, socket)
                 }
                 else -> ByteArray(0)
             }
@@ -866,11 +927,36 @@ class ImageLocalApiServer(
             )
         }
 
-        private fun readAsciiLine(input: InputStream, maxBytes: Int): String? {
+        private fun enforceReadDeadline(deadlineNanos: Long, socket: Socket?) {
+            if (deadlineNanos == Long.MAX_VALUE) return
+            val remainingNanos = deadlineNanos - System.nanoTime()
+            if (remainingNanos <= 0L) {
+                throw SocketTimeoutException("Overall HTTP request read deadline exceeded")
+            }
+            if (socket != null) {
+                val remainingMs = ((remainingNanos + 999_999L) / 1_000_000L)
+                    .coerceIn(1L, Int.MAX_VALUE.toLong())
+                    .toInt()
+                socket.soTimeout = remainingMs
+            }
+        }
+
+        private fun readAsciiLine(
+            input: InputStream,
+            maxBytes: Int,
+            deadlineNanos: Long = Long.MAX_VALUE,
+            socket: Socket? = null,
+        ): String? {
             val buf = ByteArrayOutputStream(128)
             var prevCr = false
+            var readsSinceCheck = 0
             while (true) {
+                if (readsSinceCheck == 0 || readsSinceCheck >= 32) {
+                    enforceReadDeadline(deadlineNanos, socket)
+                    readsSinceCheck = 0
+                }
                 val b = input.read()
+                readsSinceCheck++
                 if (b == -1) {
                     if (buf.size() == 0 && !prevCr) return null
                     break
@@ -894,10 +980,16 @@ class ImageLocalApiServer(
             return buf.toString(StandardCharsets.ISO_8859_1.name())
         }
 
-        private fun readExactBytes(input: InputStream, length: Int): ByteArray {
+        private fun readExactBytes(
+            input: InputStream,
+            length: Int,
+            deadlineNanos: Long = Long.MAX_VALUE,
+            socket: Socket? = null,
+        ): ByteArray {
             val out = ByteArray(length)
             var offset = 0
             while (offset < length) {
+                enforceReadDeadline(deadlineNanos, socket)
                 val read = input.read(out, offset, length - offset)
                 if (read < 0) {
                     throw HttpError(400, "invalid_request_error", "truncated_body", "Request body ended prematurely.")
@@ -907,26 +999,47 @@ class ImageLocalApiServer(
             return out
         }
 
-        private fun readChunkedBody(input: InputStream, maxBytes: Int): ByteArray {
+        private fun readChunkedBody(
+            input: InputStream,
+            maxBytes: Int,
+            deadlineNanos: Long = Long.MAX_VALUE,
+            socket: Socket? = null,
+        ): ByteArray {
             val out = ByteArrayOutputStream()
             while (true) {
-                val sizeLine = readAsciiLine(input, 128)
+                val sizeLine = readAsciiLine(input, 128, deadlineNanos, socket)
                     ?: throw HttpError(400, "invalid_request_error", "malformed_chunk", "Unexpected EOF in chunked body.")
                 val hexPart = sizeLine.substringBefore(';').trim()
-                val chunkSize = hexPart.toIntOrNull(16)
+                if (hexPart.isEmpty() || hexPart.length > 16) {
+                    throw HttpError(400, "invalid_request_error", "malformed_chunk", "Invalid chunk size '$hexPart'.")
+                }
+                val chunkSize = hexPart.toLongOrNull(16)
                     ?: throw HttpError(400, "invalid_request_error", "malformed_chunk", "Invalid chunk size '$hexPart'.")
-                if (chunkSize < 0) {
+                if (chunkSize < 0L) {
                     throw HttpError(400, "invalid_request_error", "malformed_chunk", "Negative chunk size.")
                 }
-                if (chunkSize == 0) {
-                    // Consume trailing CRLF / optional trailers.
+                if (chunkSize == 0L) {
+                    // Consume trailing CRLF / optional trailers with strict line & byte caps.
+                    var trailerCount = 0
+                    var totalTrailerBytes = 0
                     while (true) {
-                        val trailer = readAsciiLine(input, 1024) ?: break
+                        val trailer = readAsciiLine(input, 1024, deadlineNanos, socket) ?: break
                         if (trailer.isEmpty()) break
+                        trailerCount++
+                        totalTrailerBytes += trailer.length + 2
+                        if (trailerCount > MAX_HEADER_COUNT || totalTrailerBytes > MAX_HEADER_BYTES) {
+                            throw HttpError(
+                                statusCode = 431,
+                                errorType = "invalid_request_error",
+                                errorCode = "trailers_too_large",
+                                message = "Chunked trailers exceed size limit.",
+                            )
+                        }
                     }
                     break
                 }
-                if (out.size() + chunkSize > maxBytes) {
+                val remainingAllowed = maxBytes.toLong() - out.size().toLong()
+                if (chunkSize > remainingAllowed) {
                     throw HttpError(
                         statusCode = 413,
                         errorType = "invalid_request_error",
@@ -934,9 +1047,9 @@ class ImageLocalApiServer(
                         message = "Chunked request body exceeds $maxBytes byte limit.",
                     )
                 }
-                val chunk = readExactBytes(input, chunkSize)
+                val chunk = readExactBytes(input, chunkSize.toInt(), deadlineNanos, socket)
                 out.write(chunk)
-                val crlf = readAsciiLine(input, 16)
+                val crlf = readAsciiLine(input, 16, deadlineNanos, socket)
                 if (crlf == null || crlf.isNotEmpty()) {
                     throw HttpError(400, "invalid_request_error", "malformed_chunk", "Missing CRLF after chunk payload.")
                 }
@@ -1010,11 +1123,13 @@ class ImageLocalApiServer(
             413 -> "Payload Too Large"
             431 -> "Request Header Fields Too Large"
             500 -> "Internal Server Error"
+            501 -> "Not Implemented"
             503 -> "Service Unavailable"
             else -> "Status"
         }
 
-        private fun round2(v: Double): Double = round(v * 100.0) / 100.0
+        private fun round2(v: Double): Double? =
+            if (v.isFinite()) round(v * 100.0) / 100.0 else null
 
         /**
          * Pure-Kotlin RFC-4648 Base64 encoder (works identically on Android API 24+

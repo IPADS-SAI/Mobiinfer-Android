@@ -19,8 +19,10 @@ import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Dedicated `specialUse` foreground service keeping the standalone Image
@@ -36,7 +38,9 @@ class ImageApiForegroundService : Service() {
     private var stateObserverJob: Job? = null
     private var activeConfig: ServiceConfig? = null
     private var stoppingFromAction = false
+    private var pendingStopStartId = 0
     private var lastNotificationUpdateMs: Long = 0L
+    private var lastNotifiedBusy: Boolean? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -79,7 +83,8 @@ class ImageApiForegroundService : Service() {
                 )
                 activeConfig = config
 
-                val notification = buildNotification(config, ImageLocalApiController.runningInfoFlow.value)
+                val initialInfo = ImageLocalApiController.runningInfoFlow.value
+                val notification = buildNotification(config, initialInfo)
                 if (!startForegroundWithNotification(notification)) {
                     stopObservingState()
                     activeConfig = null
@@ -88,6 +93,7 @@ class ImageApiForegroundService : Service() {
                     return START_NOT_STICKY
                 }
                 lastNotificationUpdateMs = android.os.SystemClock.elapsedRealtime()
+                lastNotifiedBusy = initialInfo.busy
                 acquireWakeLock()
                 if (config.lanEnabled) {
                     acquireWifiLock()
@@ -111,7 +117,7 @@ class ImageApiForegroundService : Service() {
         releaseAllResources()
         stopForegroundCompat()
         stopSelf(startId)
-        ImageLocalApiController.stop(applicationContext, releaseEngine = true)
+        ImageLocalApiController.stopInBackground(applicationContext, releaseEngine = true)
     }
 
     override fun onDestroy() {
@@ -124,6 +130,7 @@ class ImageApiForegroundService : Service() {
     }
 
     private fun handleStopAction(startId: Int) {
+        pendingStopStartId = startId
         if (stoppingFromAction) return
         stoppingFromAction = true
         Log.i(TAG, "Stop requested from Image API notification (startId=$startId)")
@@ -131,9 +138,19 @@ class ImageApiForegroundService : Service() {
         activeConfig = null
         releaseAllResources()
         stopForegroundCompat()
-        ImageLocalApiController.stop(applicationContext, releaseEngine = true)
-        stoppingFromAction = false
-        stopSelf(startId)
+        scope.launch(NonCancellable) {
+            try {
+                withContext(Dispatchers.IO) {
+                    ImageLocalApiController.stop(applicationContext, releaseEngine = true)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to stop Image API from notification: ${e.message}")
+            } finally {
+                val latestStopId = pendingStopStartId
+                stoppingFromAction = false
+                stopSelf(latestStopId)
+            }
+        }
     }
 
     private fun startObservingState() {
@@ -141,12 +158,24 @@ class ImageApiForegroundService : Service() {
         stateObserverJob = scope.launch {
             ImageLocalApiController.runningInfoFlow.collect { info ->
                 val cfg = activeConfig ?: return@collect
-                if (stoppingFromAction || !isForegroundActive || !info.running) return@collect
+                if (stoppingFromAction || !isForegroundActive) return@collect
+                if (!info.running) {
+                    Log.i(TAG, "Image API state transitioned to stopped; releasing FGS resources")
+                    stopObservingState()
+                    activeConfig = null
+                    lastNotifiedBusy = null
+                    releaseAllResources()
+                    stopForegroundCompat()
+                    stopSelf()
+                    return@collect
+                }
                 val nowMs = android.os.SystemClock.elapsedRealtime()
-                if (nowMs - lastNotificationUpdateMs < NOTIFICATION_UPDATE_MIN_INTERVAL_MS && !info.busy) {
+                val busyChanged = lastNotifiedBusy != info.busy
+                if (!busyChanged && nowMs - lastNotificationUpdateMs < NOTIFICATION_UPDATE_MIN_INTERVAL_MS) {
                     return@collect
                 }
                 lastNotificationUpdateMs = nowMs
+                lastNotifiedBusy = info.busy
                 try {
                     val nm = ContextCompat.getSystemService(
                         this@ImageApiForegroundService,

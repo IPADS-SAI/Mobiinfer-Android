@@ -394,8 +394,7 @@ class ModelManagerActivity : AppCompatActivity() {
     private fun copyImageApiCurl(baseUrl: String, includeRealApiKey: Boolean) {
         if (isDestroyed || isFinishing) return
         val modelId = imageApiInfo.loadedModelId
-            ?: imageApiInstalledModels.firstOrNull { it.id == ModelInfo.DEFAULT_IMAGE_MODEL_ID }?.id
-            ?: imageApiInstalledModels.firstOrNull()?.id
+            ?: ImageLocalApiController.resolveDefaultImageModelFrom(applicationContext, imageApiInstalledModels)?.id
             ?: ModelInfo.DEFAULT_IMAGE_MODEL_ID
         val authEnabled = ImageLocalApiController.hasActiveApiKey()
         val apiKey = if (includeRealApiKey && authEnabled) ImageLocalApiController.activeApiKey() else null
@@ -432,11 +431,16 @@ class ModelManagerActivity : AppCompatActivity() {
         findViewById<MaterialSwitch>(R.id.image_api_lan_switch).isEnabled = false
         val previousPort = imageApiInfo.port
         lifecycleScope.launch {
-            var nextInfo = ImageLocalApiController.RunningInfo()
+            var nextInfo = ImageLocalApiController.runningInfoFlow.value
             var endpoints: List<LocalNetworkAddress.LanEndpoint> = emptyList()
             var message: String? = null
             try {
-                renderImageApi(nextInfo, starting = true, lanEndpoints = emptyList(), installedModels = imageApiInstalledModels)
+                renderImageApi(
+                    ImageLocalApiController.RunningInfo(),
+                    starting = true,
+                    lanEndpoints = emptyList(),
+                    installedModels = imageApiInstalledModels,
+                )
                 when (val result = ImageLocalApiController.restartForLanChange(applicationContext, enabled)) {
                     is ImageLocalApiController.StartResult.Started -> {
                         nextInfo = result.info
@@ -447,13 +451,26 @@ class ModelManagerActivity : AppCompatActivity() {
                         }
                     }
                     is ImageLocalApiController.StartResult.Failed -> {
-                        message = getString(R.string.image_api_start_failed, previousPort)
+                        nextInfo = ImageLocalApiController.runningInfoFlow.value
+                        if (nextInfo.running && nextInfo.lanEnabled) {
+                            endpoints = withContext(Dispatchers.IO) {
+                                LocalNetworkAddress.findAllLanEndpoints(nextInfo.port)
+                            }
+                        }
+                        message = when (result.reason) {
+                            ImageLocalApiController.FailureReason.PORT_COLLISION ->
+                                getString(R.string.image_api_port_collision, previousPort)
+                            ImageLocalApiController.FailureReason.NO_INSTALLED_MODEL ->
+                                getString(R.string.image_api_model_missing)
+                            else -> getString(R.string.image_api_start_failed, previousPort)
+                        }
                     }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to restart Image API after LAN toggle", e)
+                nextInfo = ImageLocalApiController.runningInfoFlow.value
                 message = getString(R.string.image_api_start_failed, previousPort)
             } finally {
                 imageApiBusy = false
@@ -629,8 +646,10 @@ class ModelManagerActivity : AppCompatActivity() {
                 getString(R.string.image_api_model_loaded, loadedName, installedModels.size)
             }
             else -> {
-                val defaultModel = installedModels.firstOrNull { it.id == ModelInfo.DEFAULT_IMAGE_MODEL_ID }
-                    ?: installedModels.first()
+                val defaultModel = ImageLocalApiController.resolveDefaultImageModelFrom(
+                    applicationContext,
+                    installedModels,
+                ) ?: installedModels.first()
                 getString(R.string.image_api_model_ready, defaultModel.displayName, installedModels.size)
             }
         }
@@ -1147,6 +1166,18 @@ class ModelManagerActivity : AppCompatActivity() {
                 val parsedPort = LlamaEngine.parseValidLocalApiPort(portInput)
                 if (parsedPort == null) {
                     message = getString(R.string.local_api_invalid_port)
+                    return@launch
+                }
+                val runningImageInfo = ImageLocalApiController.runningInfoFlow.value
+                val runningImagePort = if (runningImageInfo.running) runningImageInfo.port else 0
+                val configuredImagePort = ModelPrefsStore.getImageApiPort(this@ModelManagerActivity)
+                val conflictPort = ModelPrefsStore.llmPortConflictsWithImageApi(
+                    candidateLlmPort = parsedPort,
+                    configuredImagePort = configuredImagePort,
+                    runningImagePort = runningImagePort,
+                )
+                if (conflictPort != null) {
+                    message = getString(R.string.local_api_port_collision, conflictPort)
                     return@launch
                 }
                 requestedPort = parsedPort

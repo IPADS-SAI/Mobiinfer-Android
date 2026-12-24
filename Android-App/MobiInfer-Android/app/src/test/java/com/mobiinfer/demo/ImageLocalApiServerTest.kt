@@ -512,6 +512,142 @@ class ImageLocalApiServerTest {
         }
     }
 
+    private fun sendRawHttp(port: Int, rawRequest: String): String {
+        Socket("127.0.0.1", port).use { sock ->
+            sock.soTimeout = 5_000
+            val out = sock.getOutputStream()
+            out.write(rawRequest.toByteArray(StandardCharsets.ISO_8859_1))
+            out.flush()
+            return sock.getInputStream().readBytes().toString(StandardCharsets.UTF_8)
+        }
+    }
+
+    @Test
+    fun chunkedIntOverflowReturns413WithoutOomAndTrailersAreCapped() {
+        val backend = FakeBackend()
+        ImageLocalApiServer(
+            bindHost = "127.0.0.1",
+            requestedPort = 0,
+            backend = backend,
+        ).use { server ->
+            val port = server.start()
+
+            // P0 regression: 1-byte chunk followed by 0x7fffffff must NOT overflow Int or OOM.
+            val overflowReq = "POST /v1/images/generations HTTP/1.1\r\n" +
+                "Host: 127.0.0.1:$port\r\n" +
+                "Transfer-Encoding: chunked\r\n" +
+                "Connection: close\r\n\r\n" +
+                "1\r\n" +
+                "{\r\n" +
+                "7fffffff\r\n"
+            val overflowResp = sendRawHttp(port, overflowReq)
+            assertTrue("Expected 413 for chunked 0x7fffffff overflow, got: $overflowResp", overflowResp.startsWith("HTTP/1.1 413"))
+
+            // Unbounded trailer loop protection (> MAX_HEADER_COUNT trailers rejected with 431).
+            val trailers = buildString {
+                for (i in 1..(ImageLocalApiServer.MAX_HEADER_COUNT + 5)) {
+                    append("X-Trailer-").append(i).append(": value\r\n")
+                }
+            }
+            val trailerReq = "POST /v1/images/generations HTTP/1.1\r\n" +
+                "Host: 127.0.0.1:$port\r\n" +
+                "Transfer-Encoding: chunked\r\n" +
+                "Connection: close\r\n\r\n" +
+                "2\r\n{}\r\n" +
+                "0\r\n" +
+                trailers +
+                "\r\n"
+            val trailerResp = sendRawHttp(port, trailerReq)
+            assertTrue("Expected 431 for excessive chunked trailers, got: $trailerResp", trailerResp.startsWith("HTTP/1.1 431"))
+
+            // Valid chunked request still succeeds cleanly.
+            val chunkPayload = """{"prompt":"chunked teapot"}"""
+            val hexLen = chunkPayload.toByteArray(StandardCharsets.UTF_8).size.toString(16)
+            val validChunked = "POST /v1/images/generations HTTP/1.1\r\n" +
+                "Host: 127.0.0.1:$port\r\n" +
+                "Transfer-Encoding: chunked\r\n" +
+                "Connection: close\r\n\r\n" +
+                "$hexLen\r\n$chunkPayload\r\n0\r\n\r\n"
+            val validResp = sendRawHttp(port, validChunked)
+            assertTrue("Expected 200 for valid chunked request, got: $validResp", validResp.startsWith("HTTP/1.1 200"))
+        }
+    }
+
+    @Test
+    fun framingSmugglingDuplicateContentLengthAndUnsupportedTransferEncodingRejected() {
+        val backend = FakeBackend()
+        ImageLocalApiServer(
+            bindHost = "127.0.0.1",
+            requestedPort = 0,
+            backend = backend,
+        ).use { server ->
+            val port = server.start()
+
+            // Duplicate Content-Length -> 400
+            val dupCl = "POST /v1/images/generations HTTP/1.1\r\n" +
+                "Host: 127.0.0.1:$port\r\n" +
+                "Content-Length: 10\r\n" +
+                "Content-Length: 20\r\n" +
+                "Connection: close\r\n\r\n"
+            assertTrue(sendRawHttp(port, dupCl).startsWith("HTTP/1.1 400"))
+
+            // Both Transfer-Encoding and Content-Length -> 400
+            val bothTeCl = "POST /v1/images/generations HTTP/1.1\r\n" +
+                "Host: 127.0.0.1:$port\r\n" +
+                "Transfer-Encoding: chunked\r\n" +
+                "Content-Length: 5\r\n" +
+                "Connection: close\r\n\r\n"
+            assertTrue(sendRawHttp(port, bothTeCl).startsWith("HTTP/1.1 400"))
+
+            // Unsupported Transfer-Encoding: gzip -> 501
+            val gzipTe = "POST /v1/images/generations HTTP/1.1\r\n" +
+                "Host: 127.0.0.1:$port\r\n" +
+                "Transfer-Encoding: gzip\r\n" +
+                "Connection: close\r\n\r\n"
+            assertTrue(sendRawHttp(port, gzipTe).startsWith("HTTP/1.1 501"))
+
+            // Oversized negative_prompt -> 400
+            val longNeg = "x".repeat(ImageLocalApiServer.MAX_PROMPT_CHARS + 1)
+            val negResp = sendHttp(
+                port,
+                "POST",
+                "/v1/images/generations",
+                """{"prompt":"cat","negative_prompt":"$longNeg"}""",
+            )
+            assertEquals(400, negResp.status)
+        }
+    }
+
+    @Test
+    fun slowlorisOverallReadDeadlineReturns408() {
+        val backend = FakeBackend()
+        ImageLocalApiServer(
+            bindHost = "127.0.0.1",
+            requestedPort = 0,
+            backend = backend,
+            requestReadTimeoutMs = 250L,
+        ).use { server ->
+            val port = server.start()
+            Socket("127.0.0.1", port).use { sock ->
+                sock.soTimeout = 3_000
+                val out = sock.getOutputStream()
+                // Trickle 1 byte every 60ms so per-read timeout wouldn't fire, only wall-clock deadline does.
+                val partial = "POST /v1/images/generations HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                try {
+                    for (ch in partial) {
+                        out.write(ch.code)
+                        out.flush()
+                        Thread.sleep(60)
+                    }
+                } catch (_: Exception) {
+                    // Server closed socket after sending 408.
+                }
+                val resp = sock.getInputStream().readBytes().toString(StandardCharsets.UTF_8)
+                assertTrue("Expected 408 Slowloris timeout response, got: $resp", resp.startsWith("HTTP/1.1 408"))
+            }
+        }
+    }
+
     companion object {
         // Minimal valid 1x1 PNG bytes for HTTP transport & base64 round-trip testing.
         private val SAMPLE_PNG_BYTES: ByteArray = Base64.getDecoder().decode(

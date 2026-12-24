@@ -83,6 +83,8 @@
 <string name="image_api_model_loaded">Warm im RAM: %1$s (%2$d installiert)</string>
 <string name="image_api_model_missing">Lade zuerst mindestens ein Bildgenerierungsmodell herunter.</string>
 <string name="image_api_port_collision">Der Port darf nicht mit dem LLM-Local-API-Port (%1$d) übereinstimmen.</string>
+<string name="local_api_port_collision">Der Port darf nicht mit dem Bild-Local-API-Port (%1$d) übereinstimmen.</string>
+<string name="image_api_busy_interactive_conflict">Die Bild-Local-API generiert gerade ein Bild; bitte versuche es gleich erneut.</string>
 <string name="image_api_start_failed">Bild-API konnte nicht gestartet werden. Stelle sicher, dass Port %1$d frei ist.</string>
 <string name="image_api_stopped_toast">Bild-Local-API gestoppt und Engine freigegeben</string>
 <string name="image_api_connect_details_lan">Computer im selben WLAN können http://%1$s:%2$d/v1/images/generations direkt aufrufen (oder per USB: adb forward tcp:%2$d tcp:%2$d)</string>

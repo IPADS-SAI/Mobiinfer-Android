@@ -82,6 +82,8 @@
     <string name="image_api_model_loaded">Warm in RAM: %1$s (%2$d installed)</string>
     <string name="image_api_model_missing">Download at least one image generation model first.</string>
     <string name="image_api_port_collision">Port cannot match the LLM Local API port (%1$d).</string>
+    <string name="local_api_port_collision">Port cannot match the Image Local API port (%1$d).</string>
+    <string name="image_api_busy_interactive_conflict">Image Local API is currently generating an image; please retry shortly.</string>
     <string name="image_api_start_failed">Could not start the Image API. Make sure port %1$d is available.</string>
     <string name="image_api_stopped_toast">Image Local API stopped and engine released</string>
     <string name="image_api_connect_details_lan">Computers on the same Wi-Fi can call http://%1$s:%2$d/v1/images/generations directly (or via USB: adb forward tcp:%2$d tcp:%2$d)</string>

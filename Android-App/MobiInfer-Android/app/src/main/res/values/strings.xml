@@ -82,6 +82,8 @@
     <string name="image_api_model_loaded">已热驻留：%1$s（已安装 %2$d 个）</string>
     <string name="image_api_model_missing">请先下载至少一个文生图模型。</string>
     <string name="image_api_port_collision">端口不能与对话本地 API 端口（%1$d）相同。</string>
+    <string name="local_api_port_collision">端口不能与文生图本地 API 端口（%1$d）相同。</string>
+    <string name="image_api_busy_interactive_conflict">文生图本地 API 正在出图，请稍后再试。</string>
     <string name="image_api_start_failed">无法启动文生图 API，请确认端口 %1$d 未被占用。</string>
     <string name="image_api_stopped_toast">已停止文生图本地 API 并释放显存</string>
     <string name="image_api_connect_details_lan">同一 Wi-Fi 下的电脑可直接调用 http://%1$s:%2$d/v1/images/generations（或使用 USB 调试：adb forward tcp:%2$d tcp:%2$d）</string>

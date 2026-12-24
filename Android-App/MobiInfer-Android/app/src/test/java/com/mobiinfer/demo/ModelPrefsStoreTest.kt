@@ -814,5 +814,10 @@ class ModelPrefsStoreTest {
         ModelPrefsStore.setImageApiLanEnabled(prefs, true)
         assertTrue(ModelPrefsStore.isImageApiLanEnabled(prefs))
         assertFalse(ModelPrefsStore.isLocalApiLanEnabled(prefs))
+
+        // Bidirectional LLM -> Image port collision guard.
+        assertEquals(8081, ModelPrefsStore.llmPortConflictsWithImageApi(8081, configuredImagePort = 8081, runningImagePort = 0))
+        assertEquals(9095, ModelPrefsStore.llmPortConflictsWithImageApi(9095, configuredImagePort = 8081, runningImagePort = 9095))
+        assertEquals(null, ModelPrefsStore.llmPortConflictsWithImageApi(8080, configuredImagePort = 8081, runningImagePort = 9095))
     }
 }

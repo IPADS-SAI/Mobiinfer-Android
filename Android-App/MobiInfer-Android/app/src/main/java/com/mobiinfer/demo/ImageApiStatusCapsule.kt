@@ -15,6 +15,11 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Compact status capsule displayed below the top bar in [MainActivity] ONLY
@@ -33,6 +38,7 @@ internal class ImageApiStatusCapsule(
 ) {
     private var currentInfo: ImageLocalApiController.RunningInfo = ImageLocalApiController.RunningInfo()
     private var activeDialog: AlertDialog? = null
+    private var stopping = false
 
     init {
         triggerView.setOnClickListener {
@@ -44,9 +50,33 @@ internal class ImageApiStatusCapsule(
             }
         }
         copyButton.setOnClickListener { onCopyCurlClicked() }
-        stopButton.setOnClickListener {
-            ImageLocalApiController.stop(activity.applicationContext, releaseEngine = true)
-            Toast.makeText(activity, R.string.image_api_stopped_toast, Toast.LENGTH_SHORT).show()
+        stopButton.setOnClickListener { stopImageApiAsync() }
+    }
+
+    private fun stopImageApiAsync() {
+        if (stopping) return
+        stopping = true
+        stopButton.isEnabled = false
+        copyButton.isEnabled = false
+        val appCtx = activity.applicationContext
+        activity.lifecycleScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    ImageLocalApiController.stop(appCtx, releaseEngine = true)
+                }
+                if (!activity.isDestroyed && !activity.isFinishing) {
+                    Toast.makeText(activity, R.string.image_api_stopped_toast, Toast.LENGTH_SHORT).show()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to stop Image API from status capsule", e)
+            } finally {
+                stopping = false
+                if (!activity.isDestroyed && !activity.isFinishing) {
+                    render(ImageLocalApiController.runningInfoFlow.value)
+                }
+            }
         }
     }
 
@@ -58,9 +88,14 @@ internal class ImageApiStatusCapsule(
             dotView.visibility = View.VISIBLE
             ViewCompat.setBackgroundTintList(container, null)
             container.visibility = View.GONE
+            stopping = false
+            stopButton.isEnabled = true
+            copyButton.isEnabled = true
             return
         }
         container.visibility = View.VISIBLE
+        stopButton.isEnabled = !stopping
+        copyButton.isEnabled = !stopping
         val compactEndpoint = LocalApiStatusCapsule.formatCompactEndpoint(
             displayUrl = info.displayUrl,
             bindHost = info.bindHost,

@@ -1854,6 +1854,7 @@ class MainActivity : AppCompatActivity() {
             // path: generate() returning null (the ordinary native failure) and
             // cancellation both used to skip the stop.
             var drawUi: ImageProgressUi? = null
+            ImageLocalApiController.beginInteractiveEngineSession()
             try {
                 val imageEngine = imageStackCoordinator.prepareImageEngine(model, resultId) ?: run {
                     failImageResult(
@@ -1910,6 +1911,7 @@ class MainActivity : AppCompatActivity() {
                     failImageResult(resultId, e.message ?: getString(R.string.image_generate_failed))
                 }
             } finally {
+                ImageLocalApiController.endInteractiveEngineSession()
                 drawUi?.stop()
                 imageStackCoordinator.imageEngine?.setProgressListener(token, null)
                 if (token == imageGenerationToken) {
@@ -2178,6 +2180,7 @@ class MainActivity : AppCompatActivity() {
         // image job here would cancel this very coroutine, since the tool flow
         // runs inside it.
         cancelActiveGeneration()
+        ImageLocalApiController.beginInteractiveEngineSession()
         val imageEngine = try {
             // Preparation runs detached: it unloads the chat model (which may
             // take a while) and must finish even though the stream that
@@ -2188,6 +2191,7 @@ class MainActivity : AppCompatActivity() {
             // the difference between "the user cancelled" and "the draw
             // failed", and only the log can tell them apart.
             CriticalLog.log("image", "tool preparation cancelled: ${e.message}")
+            ImageLocalApiController.endInteractiveEngineSession()
             drawUi.stop()
             return false
         } catch (e: Exception) {
@@ -2198,6 +2202,7 @@ class MainActivity : AppCompatActivity() {
         if (imageEngine == null) {
             // The ticker is already running (it was started before preparation,
             // so the wait was visible). Nothing else will stop it on this path.
+            ImageLocalApiController.endInteractiveEngineSession()
             drawUi.stop()
             markAssistantWaitingForImage(aiMsgId, false)
             if (messages.any { it.id == aiMsgId }) {
@@ -2209,6 +2214,7 @@ class MainActivity : AppCompatActivity() {
             return false
         }
         if (!messages.any { it.id == aiMsgId }) {
+            ImageLocalApiController.endInteractiveEngineSession()
             drawUi.stop()
             return false
         }
@@ -2243,6 +2249,7 @@ class MainActivity : AppCompatActivity() {
                 )
             }
         } finally {
+            ImageLocalApiController.endInteractiveEngineSession()
             imageEngine.setProgressListener(imageGenerationToken, null)
             drawUi.stop()
         }
