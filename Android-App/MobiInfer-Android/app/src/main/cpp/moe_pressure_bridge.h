@@ -219,7 +219,8 @@ private:
     std::string        files_dir_;
 };
 
-// Process-wide bridge accessors defined in llama_jni.cpp.
+// Process-wide bridge accessors (pressure_controller() in moe_pressure_controller.cpp;
+// remaining hardware probes in llama_jni.cpp).
 PressureControllerState & pressure_controller();
 int  htp_session_count();
 int  hexagon_htp_arch();
