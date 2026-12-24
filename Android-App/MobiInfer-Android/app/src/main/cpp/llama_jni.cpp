@@ -2037,6 +2037,14 @@ Java_com_mobiinfer_demo_LlamaEngine_prepare(JNIEnv * /*env*/, jobject /*unused*/
                 set_last_error(detail.empty() ? "MoE runtime startup failed" : detail);
                 return 1;
             }
+            if (g_moe_runtime->backendCode() == "cpu") {
+                std::lock_guard<std::mutex> lk(g_backend_mu);
+                if (g_active_backend != RuntimeBackend::CPU) {
+                    g_active_backend = RuntimeBackend::CPU;
+                    g_backend_description = "CPU (ARM KleidiAI)";
+                    LOGi("Updated active backend to CPU after embedded server fallback");
+                }
+            }
             LOGi("MoE window stats after prepare: %s",
                  g_moe_runtime->moeWindowStatsJson().c_str());
             return 0;

@@ -571,8 +571,9 @@ internal class ServerFirstChatBridge {
          * - [flagEnabled]: reversible rollback kill-switch (`LlamaEngine.serverFirstChatEnabled`).
          * - [isHexagonNpuMoe] / ([denseServerFirstEnabled] && [isDenseUsingEmbeddedServer]):
          *   Hexagon NPU MoE bundles always qualify; Dense models route through
-         *   Server-First ONLY when explicitly opted-in via `LlamaEngine.denseServerFirstEnabled`
-         *   (default `false`, `#292` PR-C) AND backed by the embedded `MoeRuntime` server.
+         *   Server-First ONLY when explicitly opted-in (via `LlamaEngine.denseServerFirstEnabled`
+         *   or `debug.mobiinfer.dense_server_first=1`, default `false`, `#292` PR-C) AND
+         *   backed by the embedded `MoeRuntime` server.
          * - [loopbackPort] / [internalToken]: fail-closed loopback listener & bearer auth.
          * - [hasBenchmarkRuntimeOverride]: genuinely requires native `MoeRuntime::submit()`
          *   today so `runtime.json` (`benchmark_prompt_file(s)`, `max_tokens`, `temp`,

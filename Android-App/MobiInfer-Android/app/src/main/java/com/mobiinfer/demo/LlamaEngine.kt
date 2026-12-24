@@ -1720,7 +1720,7 @@ class LlamaEngine private constructor(
                 visionLoadedOnServer = visionLoadedOnServer,
                 hasDeferredVisionOnServer = deferredVisionRegisteredOnServer,
                 hasPendingVideoPrefill = pendingNativeVideoPrefill,
-                denseServerFirstEnabled = denseServerFirstEnabled,
+                denseServerFirstEnabled = denseServerFirstEnabled || loadedDenseUsingEmbeddedServer,
                 isDenseUsingEmbeddedServer = loadedDenseUsingEmbeddedServer,
             )
             if (!skipNativePrefill) {
@@ -1892,6 +1892,15 @@ class LlamaEngine private constructor(
         Log.i(TAG, "Prefilling ${frames.size} video frames (savedSlice=$savedSliceCap, override=$needSliceOverride)")
         _state.value = LlamaState.PrefillingImage
         try {
+            // Sync any prior Server-First turns back to native BEFORE prefilling
+            // video frames so sendUserPrompt()'s JNI path will not invoke
+            // MoeRuntime::restore() and wipe impl->files / impl->pending_media.
+            if ((loadedModelIsMoe || loadedDenseUsingEmbeddedServer) &&
+                !nativeHistorySyncedWithBridge &&
+                serverFirstBridge.hasCommittedTurns()
+            ) {
+                syncBridgeHistoryToNativeLocked()
+            }
             if (needSliceOverride) {
                 Log.i(TAG, "Temporarily forcing image_max_slice_nums=1 for video frames")
                 setImageMaxSliceNumsNative(1)
@@ -2400,7 +2409,7 @@ class LlamaEngine private constructor(
             visionLoadedOnServer = visionLoadedOnServer,
             hasDeferredVisionOnServer = deferredVisionRegisteredOnServer,
             hasPendingVideoPrefill = pendingNativeVideoPrefill,
-            denseServerFirstEnabled = denseServerFirstEnabled,
+            denseServerFirstEnabled = denseServerFirstEnabled || loadedDenseUsingEmbeddedServer,
             isDenseUsingEmbeddedServer = loadedDenseUsingEmbeddedServer,
         )
 
@@ -2492,7 +2501,7 @@ class LlamaEngine private constructor(
         }
 
         // Legacy JNI path (non-NPU Vulkan/CPU, video, benchmark runtime.json, or fallback vision reload).
-        val needsVisionReloadRestore = hasAnyImages && !visionLoadedOnServer
+        val needsVisionReloadRestore = (hasAnyImages || pendingNativeVideoPrefill) && !visionLoadedOnServer
         val (_, jniUserMessage) = serverFirstBridge.buildTurnRequest(
             modelId = loadedModelId ?: getSelectedModel(context).id,
             userText = message,

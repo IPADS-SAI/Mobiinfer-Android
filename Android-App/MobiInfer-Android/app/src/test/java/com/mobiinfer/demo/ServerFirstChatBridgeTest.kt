@@ -218,6 +218,25 @@ class ServerFirstChatBridgeTest {
             )
         )
 
+        // Debug-property opt-in path (debug.mobiinfer.dense_server_first=1): C++ mounts
+        // MoeRuntime (isDenseUsingEmbeddedServer=true) even when Kotlin's default flag is
+        // false; LlamaEngine forwards denseServerFirstEnabled = flag || isDenseUsingEmbeddedServer
+        // so in-app chat routes through Server-First while serverFirstChatEnabled stays the kill-switch.
+        val propOptInEnabled = LlamaEngine.denseServerFirstEnabled || true
+        assertTrue(
+            ServerFirstChatBridge.shouldUseServerFirst(
+                flagEnabled = true,
+                isHexagonNpuMoe = false,
+                loopbackPort = 43210,
+                internalToken = "tok-dense",
+                hasBenchmarkRuntimeOverride = false,
+                hasPendingOrHistoryImages = false,
+                visionLoadedOnServer = false,
+                denseServerFirstEnabled = propOptInEnabled,
+                isDenseUsingEmbeddedServer = true,
+            )
+        )
+
         // Flag ON without embedded server mounted -> still falls back to Direct JNI.
         assertFalse(
             ServerFirstChatBridge.shouldUseServerFirst(

@@ -626,7 +626,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         const int resolved_ctx = cfg_ctx_size > 0
             ? cfg_ctx_size
             : (context_size > 0 ? context_size : kDefaultContextSize);
-        const int default_batch = dense_opts.tight_vmem ? 512 : 2048;
+        const int default_batch = dense_opts.tight_vmem ? 256 : 2048;
         const int resolved_batch = cfg_batch > 0 ? cfg_batch : default_batch;
         const int resolved_ubatch = cfg_ubatch > 0
             ? std::min(cfg_ubatch, resolved_batch)
@@ -682,20 +682,36 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
                 select_cpu_dense();
             }
         } else if (impl->backend_code == "vulkan") {
-            ggml_backend_dev_t vk0 = nullptr;
-            const size_t n_dev = ggml_backend_dev_count();
-            for (size_t i = 0; i < n_dev; ++i) {
-                ggml_backend_dev_t dev = ggml_backend_dev_get(i);
-                if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
-                    vk0 = dev;
-                    break;
+            ggml_backend_dev_t vk0 = ggml_backend_dev_by_name("Vulkan0");
+            if (!vk0) {
+                const size_t n_dev = ggml_backend_dev_count();
+                for (size_t i = 0; i < n_dev; ++i) {
+                    ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+                    if (!dev) continue;
+                    const char * name = ggml_backend_dev_name(dev);
+                    const auto type = ggml_backend_dev_type(dev);
+                    if (name && std::strncmp(name, "Vulkan", 6) == 0 &&
+                        (type == GGML_BACKEND_DEVICE_TYPE_GPU ||
+                         type == GGML_BACKEND_DEVICE_TYPE_IGPU)) {
+                        vk0 = dev;
+                        break;
+                    }
                 }
             }
             if (vk0) {
                 p.devices = {vk0, nullptr};
                 p.n_gpu_layers = dense_opts.n_gpu_layers;
                 p.mmproj_use_gpu = vision_use_gpu;
-                env.unset("MTMD_BACKEND_DEVICE");
+                if (vision_use_gpu) {
+                    const char * vk_name = ggml_backend_dev_name(vk0);
+                    if (vk_name && vk_name[0] != '\0') {
+                        env.set("MTMD_BACKEND_DEVICE", vk_name);
+                    } else {
+                        env.unset("MTMD_BACKEND_DEVICE");
+                    }
+                } else {
+                    env.unset("MTMD_BACKEND_DEVICE");
+                }
             } else {
                 LOGw("Dense server runtime: Vulkan GPU unavailable; falling back to CPU");
                 select_cpu_dense();
@@ -2403,6 +2419,7 @@ bool MoeRuntime::start() {
         impl->params.n_gpu_layers = 0;
         impl->params.mmproj_use_gpu = false;
         impl->vision_htp.store(false, std::memory_order_release);
+        impl->env_guard.unset("MTMD_BACKEND_DEVICE");
         std::tie(loaded, last_attempt_ms) = run_attempt();
     }
     if (!loaded) {
@@ -2594,6 +2611,8 @@ bool MoeRuntime::start() {
     impl->start_boot_pacer_if_needed();
     return true;
 }
+
+const std::string & MoeRuntime::backendCode() const { return impl->backend_code; }
 
 std::string MoeRuntime::lastError() const { return impl->last_error; }
 
