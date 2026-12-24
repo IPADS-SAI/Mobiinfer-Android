@@ -313,6 +313,111 @@ class ImageEngine {
             self.assertEqual(len(hits), 1)
             self.assertIn("rv_zero", hits[0].message)
 
+    def test_env_parser_no_atoi_blocks_calls_and_ignores_comments(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            _write(
+                root,
+                "src/llama-moe-env.cpp",
+                """// Previously used std::atoi(v) and atoll(v)
+const char * msg = "do not call atoi(x)";
+int good = (int) std::strtol(s, &end, 10);
+int bad1 = std::atoi(s);
+long bad2 = atol(s);
+long long bad3 = ::atoll(s);
+""",
+            )
+            _write(
+                root,
+                "Android-App/MobiInfer-Android/app/src/main/cpp/moe_runtime.cpp",
+                """int bad4 = atoi(raw);
+""",
+            )
+            hits = guards.check_env_parser_no_atoi(root)
+            self.assertEqual(len(hits), 4)
+            self.assertTrue(all(h.rule == "env_parser_no_atoi" for h in hits))
+            self.assertEqual(
+                {h.location for h in hits},
+                {
+                    "src/llama-moe-env.cpp:4",
+                    "src/llama-moe-env.cpp:5",
+                    "src/llama-moe-env.cpp:6",
+                    "Android-App/MobiInfer-Android/app/src/main/cpp/moe_runtime.cpp:1",
+                },
+            )
+
+            # Clean checked parsers pass
+            _write(
+                root,
+                "src/llama-moe-env.cpp",
+                """// Replaced std::atoi with strtol
+int ok = (int) std::strtol(s, &end, 10);
+""",
+            )
+            _write(
+                root,
+                "Android-App/MobiInfer-Android/app/src/main/cpp/moe_runtime.cpp",
+                """int ok = android_env_get_int_bounded("K", 0, 0, 10);
+""",
+            )
+            self.assertEqual(guards.check_env_parser_no_atoi(root), [])
+
+    def test_kotlin_suspend_run_catching_blocks_coro_allows_sync_and_helper(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            _write(
+                root,
+                "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/Sample.kt",
+                """package com.mobiinfer.demo
+class Sample {
+    fun syncOk(): Int = runCatching { 1 }.getOrDefault(0)
+
+    fun syncBlockOk() {
+        runCatching { doSync() }
+    }
+
+    suspend fun safeSuspend() {
+        // runCatching { ignoredInComment() }
+        val s = "runCatching { ignoredInString() }"
+        runCatchingNonCancellation { work() }
+    }
+
+    suspend fun badSuspend() {
+        runCatching { work() }
+    }
+
+    suspend fun badSingleExpr(): Result<Int> = runCatching { work() }
+
+    fun launchInsideSync() {
+        scope.launch {
+            runCatching { work() }
+        }
+    }
+
+    fun withContextInsideSuspend(block: suspend () -> Unit) {
+        scope.launch(
+            Dispatchers.IO
+        ) {
+            runCatching { work() }
+        }
+    }
+}
+""",
+            )
+            hits = guards.check_kotlin_suspend_run_catching(root)
+            self.assertTrue(all(h.rule == "kotlin_suspend_run_catching" for h in hits))
+            self.assertEqual(
+                [h.location for h in hits],
+                [
+                    "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/Sample.kt:16",
+                    "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/Sample.kt:19",
+                    "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/Sample.kt:23",
+                    "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/Sample.kt:31",
+                ],
+            )
+
 
 class DiffRatchetTests(unittest.TestCase):
     def _run_diff(self, root: Path, rel_path: str, full_content: str, added_start: int, added_lines: list[str]):

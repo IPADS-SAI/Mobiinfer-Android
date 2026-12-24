@@ -15,6 +15,10 @@ Runs two categories of fast, deterministic checks (pure Python, zero external de
      using ExpandedRecyclerView or an explicit fixed dp android:layout_height
    - imagegen ABI freeze: tools/imagegen/test_image_policy.cpp enforces static_assert
      and offsetof layout checks for imagegen_gen_params
+   - Env parsers: zero std::atoi/atol/atoll (and unqualified atoi/atol/atoll) in
+     src/llama-moe-env.{h,cpp}, android_env_guard.h, and moe_runtime.cpp
+   - Kotlin coroutine safety (`app/src/main/java/**/*.kt`): zero bare runCatching
+     calls inside suspend functions or coroutine blocks (use runCatchingNonCancellation)
 
 2. Diff-ratchet checks (when --base <ref> or --diff-file <path> is provided; inspects
    ONLY newly added '+' lines so existing code stays green while regressions fail):
@@ -60,6 +64,26 @@ LEGACY_PACKAGING_FALSE_RE = re.compile(
 INTERNAL_EXTERNAL_FUN_RE = re.compile(
     r"\b(?:internal\s+external|external\s+internal)\s+fun\b"
     r"|\binternal\s+fun\s+\w*FromNative\b"
+)
+
+ENV_PARSER_NO_ATOI_FILES = (
+    "src/llama-moe-env.cpp",
+    "src/llama-moe-env.h",
+    "Android-App/MobiInfer-Android/app/src/main/cpp/android_env_guard.h",
+    "Android-App/MobiInfer-Android/app/src/main/cpp/moe_runtime.cpp",
+)
+ATOI_CALL_RE = re.compile(r"(?<![A-Za-z0-9_.>])(?:std::|::)?ato(?:i|l|ll)\s*\(")
+
+KOTLIN_FUN_DECL_RE = re.compile(
+    r"^\s*(?:(?:private|internal|public|protected|override|inline|operator|tailrec|"
+    r"external|actual|expect|infix|open|final|abstract)\s+)*(suspend\s+)?fun\b"
+)
+KOTLIN_CORO_BUILDER_RE = re.compile(
+    r"\b(?:launch|async|withContext|coroutineScope|supervisorScope|runBlocking|"
+    r"onCompletion|flow|channelFlow|callbackFlow|produce)\s*(?:<[^>]*>)?\s*(?:\(|(?=\{))"
+)
+KOTLIN_BARE_RUN_CATCHING_RE = re.compile(
+    r"(?<![A-Za-z0-9_@])runCatching\s*(?:<[^>]*>)?\s*[\(\{]"
 )
 
 BARE_SETENV_RE = re.compile(
@@ -498,6 +522,163 @@ def check_imagegen_abi_test_present(repo_root: Path) -> List[Violation]:
     return []
 
 
+def check_env_parser_no_atoi(repo_root: Path) -> List[Violation]:
+    violations: List[Violation] = []
+    for rel in ENV_PARSER_NO_ATOI_FILES:
+        path = repo_root / rel
+        if not path.is_file():
+            continue
+        text = strip_c_like_comments_full(path.read_text(encoding="utf-8", errors="replace"))
+        for lineno, line in enumerate(text.splitlines(), 1):
+            code = strip_string_literals(line)
+            if ATOI_CALL_RE.search(code):
+                violations.append(
+                    Violation(
+                        "env_parser_no_atoi",
+                        f"{rel}:{lineno}",
+                        "forbidden atoi/atol/atoll in env parser (use checked strtol/strtoll helper)",
+                    )
+                )
+    return violations
+
+
+def _strip_kotlin_comments_and_strings(text: str) -> str:
+    """Strip Kotlin comments and string/char literals while preserving line numbers."""
+    out: List[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        # Line comment
+        if ch == "/" and nxt == "/":
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        # Block comment (supports Kotlin nesting)
+        if ch == "/" and nxt == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if text[i] == "/" and i + 1 < n and text[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                    continue
+                if text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                    continue
+                if text[i] == "\n":
+                    out.append("\n")
+                i += 1
+            continue
+        # Triple-quoted raw string
+        if text[i : i + 3] == '"""':
+            i += 3
+            while i < n:
+                if text[i : i + 3] == '"""':
+                    i += 3
+                    break
+                if text[i] == "\n":
+                    out.append("\n")
+                i += 1
+            out.append('""')
+            continue
+        # Normal double-quoted string or char literal
+        if ch in ('"', "'"):
+            quote = ch
+            i += 1
+            while i < n:
+                c = text[i]
+                if c == "\\" and i + 1 < n:
+                    if text[i + 1] == "\n":
+                        out.append("\n")
+                    i += 2
+                    continue
+                if c == "\n":
+                    out.append("\n")
+                    i += 1
+                    break
+                if c == quote:
+                    i += 1
+                    break
+                i += 1
+            out.append('""' if quote == '"' else "''")
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _find_kotlin_suspend_run_catching(text: str) -> List[int]:
+    """Return 1-based line numbers of bare runCatching inside suspend/coroutine blocks."""
+    cleaned = _strip_kotlin_comments_and_strings(text)
+    bad_lines: List[int] = []
+    depth = 0
+    # Stack entries: (brace_depth, is_coro_scope: Optional[bool])
+    # True = suspend fun / coroutine builder; False = non-suspend fun; None = neutral block
+    stack: List[Tuple[int, Optional[bool]]] = []
+    pending_scope: Optional[bool] = None
+
+    for lineno, line in enumerate(cleaned.splitlines(), 1):
+        m_fun = KOTLIN_FUN_DECL_RE.match(line)
+        if m_fun:
+            pending_scope = bool(m_fun.group(1))
+        elif KOTLIN_CORO_BUILDER_RE.search(line):
+            pending_scope = True
+
+        if KOTLIN_BARE_RUN_CATCHING_RE.search(line):
+            in_coro = False
+            if m_fun:
+                in_coro = bool(m_fun.group(1))
+            else:
+                for _, is_coro in reversed(stack):
+                    if is_coro is True:
+                        in_coro = True
+                        break
+                    if is_coro is False:
+                        in_coro = False
+                        break
+            if in_coro:
+                bad_lines.append(lineno)
+
+        for ch in line:
+            if ch == "{":
+                depth += 1
+                stack.append((depth, pending_scope))
+                pending_scope = None
+            elif ch == "}":
+                while stack and stack[-1][0] >= depth:
+                    stack.pop()
+                depth = max(0, depth - 1)
+
+        if pending_scope is not None and "=" in line and "{" not in line and m_fun:
+            pending_scope = None
+
+    return bad_lines
+
+
+def check_kotlin_suspend_run_catching(repo_root: Path) -> List[Violation]:
+    java_dir = repo_root / "Android-App/MobiInfer-Android/app/src/main/java"
+    if not java_dir.is_dir():
+        return []
+
+    violations: List[Violation] = []
+    for path in sorted(java_dir.rglob("*.kt")):
+        rel = path.relative_to(repo_root).as_posix()
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for lineno in _find_kotlin_suspend_run_catching(text):
+            violations.append(
+                Violation(
+                    "kotlin_suspend_run_catching",
+                    f"{rel}:{lineno}",
+                    "bare runCatching inside suspend/coroutine block swallows CancellationException; "
+                    "use runCatchingNonCancellation",
+                )
+            )
+    return violations
+
+
 def run_repo_invariants(repo_root: Path) -> List[Violation]:
     violations: List[Violation] = []
     violations.extend(check_build_gradle_legacy_packaging(repo_root))
@@ -506,6 +687,8 @@ def run_repo_invariants(repo_root: Path) -> List[Violation]:
     violations.extend(check_kotlin_jni_visibility(repo_root))
     violations.extend(check_layout_recyclerview_in_scrollview(repo_root))
     violations.extend(check_imagegen_abi_test_present(repo_root))
+    violations.extend(check_env_parser_no_atoi(repo_root))
+    violations.extend(check_kotlin_suspend_run_catching(repo_root))
     return violations
 
 
