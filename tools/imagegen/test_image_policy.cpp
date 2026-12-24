@@ -1,11 +1,54 @@
 #include "image_policy.h"
+#include "imagegen.h"
 #include "../../Android-App/MobiInfer-Android/app/src/main/cpp/android_env_guard.h"
 
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <type_traits>
+
+// C ABI layout freeze for imagegen_gen_params: new fields must only be appended
+// at the tail so prebuilt JNI/host callers never observe shifted field offsets.
+static_assert(std::is_standard_layout_v<imagegen_gen_params>,
+              "imagegen_gen_params must remain standard-layout for C ABI");
+static_assert(std::is_trivially_copyable_v<imagegen_gen_params>,
+              "imagegen_gen_params must remain trivially copyable for C ABI");
+static_assert(offsetof(imagegen_gen_params, prompt) == 0,
+              "imagegen_gen_params.prompt must stay at offset 0");
+static_assert(offsetof(imagegen_gen_params, negative_prompt) > offsetof(imagegen_gen_params, prompt));
+static_assert(offsetof(imagegen_gen_params, width) > offsetof(imagegen_gen_params, negative_prompt));
+static_assert(offsetof(imagegen_gen_params, height) > offsetof(imagegen_gen_params, width));
+static_assert(offsetof(imagegen_gen_params, steps) > offsetof(imagegen_gen_params, height));
+static_assert(offsetof(imagegen_gen_params, cfg_scale) > offsetof(imagegen_gen_params, steps));
+static_assert(offsetof(imagegen_gen_params, seed) > offsetof(imagegen_gen_params, cfg_scale));
+static_assert(offsetof(imagegen_gen_params, vae_tiling) > offsetof(imagegen_gen_params, seed));
+static_assert(offsetof(imagegen_gen_params, on_step) > offsetof(imagegen_gen_params, vae_tiling));
+static_assert(offsetof(imagegen_gen_params, on_step_user_data) > offsetof(imagegen_gen_params, on_step));
+static_assert(offsetof(imagegen_gen_params, on_preview) > offsetof(imagegen_gen_params, on_step_user_data));
+static_assert(offsetof(imagegen_gen_params, on_preview_user_data) > offsetof(imagegen_gen_params, on_preview));
+static_assert(offsetof(imagegen_gen_params, vae_tile_size) > offsetof(imagegen_gen_params, on_preview_user_data));
+static_assert(offsetof(imagegen_gen_params, vae_tile_overlap) > offsetof(imagegen_gen_params, vae_tile_size));
+#if defined(__LP64__)
+static_assert(offsetof(imagegen_gen_params, prompt) == 0);
+static_assert(offsetof(imagegen_gen_params, negative_prompt) == 8);
+static_assert(offsetof(imagegen_gen_params, width) == 16);
+static_assert(offsetof(imagegen_gen_params, height) == 20);
+static_assert(offsetof(imagegen_gen_params, steps) == 24);
+static_assert(offsetof(imagegen_gen_params, cfg_scale) == 28);
+static_assert(offsetof(imagegen_gen_params, seed) == 32);
+static_assert(offsetof(imagegen_gen_params, vae_tiling) == 40);
+static_assert(offsetof(imagegen_gen_params, on_step) == 48);
+static_assert(offsetof(imagegen_gen_params, on_step_user_data) == 56);
+static_assert(offsetof(imagegen_gen_params, on_preview) == 64);
+static_assert(offsetof(imagegen_gen_params, on_preview_user_data) == 72);
+static_assert(offsetof(imagegen_gen_params, vae_tile_size) == 80);
+static_assert(offsetof(imagegen_gen_params, vae_tile_overlap) == 84);
+static_assert(sizeof(imagegen_gen_params) == 88,
+              "imagegen_gen_params LP64 ABI size changed; update ABI tests if intentionally extended");
+#endif
 
 using namespace imagegen_policy;
 

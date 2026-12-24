@@ -468,6 +468,8 @@
 <string name="image_error">Fehler: %1$s</string>
 <string name="model_desc_moss_fp16">MOSS-Image Text-zu-Bild, FP16 4-Schritt-Distillat (beste Qualität, ~16 GB)</string>
 <string name="model_desc_moss_q4">MOSS-Image Text-zu-Bild, Q4 8-Schritt (kleiner/schneller, ~9 GB)</string>
+<string name="model_desc_krea2_turbo_q4">Krea 2 Turbo Text-zu-Bild, Q4_K_M 8-Schritt-Distillat (Qwen3-VL-4B + Wan 2.1 VAE, ~10 GB)</string>
+<string name="model_desc_krea2_raw_q4">Krea 2 Raw Text-zu-Bild, Q4_K_M 28 Schritte (höhere Qualität, ~10 GB)</string>
 
 <string name="image_prompt_hint">Beschreibe das Bild, z. B. eine orangefarbene Katze, die in der Sonne döst, fotorealistisch</string>
 <string name="image_model_hint">Ein Bildmodell ist ausgewählt: Beschreibe, was gemalt werden soll. Die Einstellungen zur Generierung findest du in der Modellkonfiguration → Bild.</string>

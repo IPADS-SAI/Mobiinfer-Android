@@ -167,6 +167,9 @@ def base_env(lib_dir: Path, threshold: str | None) -> dict[str, str]:
         "LLAMA_MOE_PREFILL_PREFETCH_TOPK": "1",
         "LLAMA_MOE_IO_THREADS": "2",
     }
+    for key in ("ASAN_OPTIONS", "UBSAN_OPTIONS", "LSAN_OPTIONS", "TSAN_OPTIONS"):
+        if key in os.environ:
+            env[key] = os.environ[key]
     if threshold is not None:
         env["LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS"] = threshold
     return env

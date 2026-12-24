@@ -33,6 +33,62 @@ jobs:
           python3 -c 'import numpy, yaml'
           bash scripts/run-regression-suite.sh --tier L0 --configure-host --jobs 4 --skip-android --skip-python
 
+  host-asan-ubsan:
+    name: L0 host CTest (ASAN + UBSAN)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install host build and fixture dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build python3-numpy python3-yaml
+          echo "/usr/bin" >> "$GITHUB_PATH"
+      - name: Build and run L0 host CTests under ASAN + UBSAN
+        env:
+          # detect_leaks=0: LSan fails under restricted ptrace in containers.
+          # detect_odr_violation=0: vendor/miniaudio/miniaudio.h currently defines
+          #   ma_atomic_global_lock across libomni and server test binaries.
+          ASAN_OPTIONS: detect_leaks=0:detect_odr_violation=0:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          set -euo pipefail
+          BUILD_DIR="build-regression-asan-ubsan"
+          REGEX='^test-(moe-|kv-|qwen4-|qwen35-|minicpm5-moe|paged-kv-|server-|htp-|opbuf-|hexagon-|context-runtime-config|sched-graph-cache|chunk-pager-|spec-|gdn-|sampling-248k-fast|dspark-shortlist|perf-timer-mid-decode-sync|android-env-guard|load-mode-params)'
+          # Pre-existing exclusions tracked for follow-up fixes:
+          #   - test-moe-fixture-a: ASAN stack-use-after-scope in src/llama-moe-slot-io.cpp
+          #   - test-moe-lookahead-momentum: ASAN heap-buffer-overflow in src/llama-moe-prefetch-schedule.h
+          #   - test-kv-cells: raw RSS threshold (<40 MiB) exceeded by ASAN shadow/redzone overhead
+          #   - test-paged-kv-cache: exceeds timeout under ASAN+UBSAN instrumentation (covered by `host`)
+          EXCLUDE='^(test-kv-cells|test-paged-kv-cache|test-moe-fixture-a|test-moe-lookahead-momentum)$'
+
+          cmake -S . -B "$BUILD_DIR" -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DGGML_NATIVE=OFF \
+            -DLLAMA_BUILD_TESTS=ON \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_TOOLS=ON \
+            -DLLAMA_BUILD_SERVER=ON \
+            -DLLAMA_BUILD_UI=OFF \
+            -DLLAMA_USE_PREBUILT_UI=OFF
+
+          mapfile -t TARGETS < <(
+            ctest --test-dir "$BUILD_DIR" -N -R "$REGEX" -E "$EXCLUDE" \
+              | awk '/Test[[:space:]]+#[0-9]+:/ {print $NF}' \
+              | grep -v '^test-moe-profile-generator$' || true
+          )
+          if [[ "${#TARGETS[@]}" -eq 0 ]]; then
+            echo "No ASAN+UBSAN CTest targets matched regex" >&2
+            exit 1
+          fi
+          cmake --build "$BUILD_DIR" --parallel 4 --target "${TARGETS[@]}"
+          ctest --test-dir "$BUILD_DIR" --parallel 4 --output-on-failure --no-tests=error --timeout 300 \
+            -R "$REGEX" -E "$EXCLUDE"
+
   python:
     name: L0 Python and shell
     runs-on: ubuntu-24.04
@@ -70,3 +126,5 @@ jobs:
             :app:assembleDebug :app:assembleDebugAndroidTest
           test -s app/build/outputs/apk/debug/app-debug.apk
           test -s app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+      - name: Validate APK packaging and 16 KB ELF page alignment
+        run: python3 -B ../../scripts/ci/check-apk-packaging.py app/build/outputs/apk/debug/app-debug.apk
