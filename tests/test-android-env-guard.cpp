@@ -748,6 +748,42 @@ static void test_local_api_status_auth_and_mobi_progress() {
         CHECK(v_lo.authorized && v_lo.is_internal_app, "no-auth loopback from loopback peer with app header classified as app");
         const auto v_lan = mobiinfer::classify_http_request_auth(h, "203.0.113.42", "", tok1, /*loopback_only=*/false);
         CHECK(v_lan.authorized && !v_lan.is_internal_app, "no-auth LAN cannot spoof app source via header alone");
+
+        // Strict internal-token endpoint gate (e.g. POST /v1/internal/vision/prewarm):
+        // Spoofed X-MobiInfer-Client: app on loopback without internal_token MUST be rejected (401).
+        CHECK(!mobiinfer::is_authorized_internal_token_request(h, "127.0.0.1", tok1, /*loopback_only=*/true),
+              "spoofed X-MobiInfer-Client: app without internal_token rejected on loopback");
+        CHECK(!mobiinfer::is_authorized_internal_token_request(h, "127.0.0.1", "", /*loopback_only=*/true),
+              "empty internal_token always rejected");
+    }
+    {
+        const std::map<std::string, std::string> h_user = {
+            {"Host", "127.0.0.1:8080"},
+            {"Authorization", "Bearer " + user_secret},
+            {"X-MobiInfer-Client", "app"},
+        };
+        CHECK(!mobiinfer::is_authorized_internal_token_request(h_user, "127.0.0.1", tok1, /*loopback_only=*/true),
+              "user API key + spoofed app header rejected on internal-token-only endpoint");
+
+        const std::map<std::string, std::string> h_tok = {
+            {"Host", "127.0.0.1:8080"},
+            {"Authorization", "Bearer " + tok1},
+        };
+        CHECK(mobiinfer::is_authorized_internal_token_request(h_tok, "127.0.0.1", tok1, /*loopback_only=*/true),
+              "valid internal_token on loopback IPv4 accepted");
+        CHECK(mobiinfer::is_authorized_internal_token_request(h_tok, "::1", tok1, /*loopback_only=*/false),
+              "valid internal_token on loopback IPv6 with loopback Host accepted");
+        CHECK(mobiinfer::is_authorized_internal_token_request(h_tok, "::ffff:127.0.0.1", tok1, /*loopback_only=*/false),
+              "valid internal_token on IPv4-mapped loopback accepted");
+        CHECK(!mobiinfer::is_authorized_internal_token_request(h_tok, "203.0.113.42", tok1, /*loopback_only=*/false),
+              "internal_token from non-loopback peer rejected");
+
+        const std::map<std::string, std::string> h_bad_host = {
+            {"Host", "203.0.113.42:8080"},
+            {"Authorization", "Bearer " + tok1},
+        };
+        CHECK(!mobiinfer::is_authorized_internal_token_request(h_bad_host, "127.0.0.1", tok1, /*loopback_only=*/false),
+              "internal_token with non-loopback Host header rejected when LAN bound");
     }
 
     // 4. GET /v1/status JSON formatting (idle, busy/app, busy/external, JSON escaping).

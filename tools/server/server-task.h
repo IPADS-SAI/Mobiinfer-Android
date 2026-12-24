@@ -28,6 +28,7 @@ enum server_task_type {
     SERVER_TASK_TYPE_SET_LORA,
     SERVER_TASK_TYPE_SET_RESIDUAL_PROJ,
     SERVER_TASK_TYPE_ENSURE_MMPROJ,
+    SERVER_TASK_TYPE_SET_IMAGE_TOKEN_LIMITS,
 };
 
 // TODO: change this to more generic "response_format" to replace the "format_response_*" in server-common
@@ -195,6 +196,13 @@ struct server_task {
         float scale = 0.0f;
     };
     residual_proj_action residual_proj;
+
+    // used by SERVER_TASK_TYPE_SET_IMAGE_TOKEN_LIMITS
+    struct image_token_limits_action {
+        int min_tokens = -1;
+        int max_tokens = -1;
+    };
+    image_token_limits_action image_token_limits;
 
     server_task() = default;
 
@@ -602,6 +610,13 @@ struct server_task_result_ensure_mmproj : server_task_result {
     bool        allow_image = false;
     bool        allow_audio = false;
     std::string error;
+
+    virtual json to_json() override;
+};
+
+struct server_task_result_set_image_token_limits : server_task_result {
+    bool ok           = false;
+    bool applied_live = false;
 
     virtual json to_json() override;
 };

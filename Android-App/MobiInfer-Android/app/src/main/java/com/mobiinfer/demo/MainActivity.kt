@@ -313,6 +313,7 @@ class MainActivity : AppCompatActivity() {
             isSelectedModelVisionAvailable = { isSelectedModelVisionAvailable() },
             onSharedDocument = { uri -> documentAttachmentCoordinator.handleSelectedDocument(uri) },
             onSharedImage = { uri ->
+                triggerVisionPrewarmIfEligible("share_image_staged")
                 imageAttachmentCoordinator.stageImage(uri, fromShare = true)
             },
         )
@@ -674,6 +675,7 @@ class MainActivity : AppCompatActivity() {
                     // Pick the image first; the model is loaded only after the
                     // user has chosen a file (see handleSelectedMedia()).
                     pendingSuggestionImagePrompt = getString(R.string.suggestion_2)
+                    triggerVisionPrewarmIfEligible("suggestion_picker_open")
                     getMedia.launch(arrayOf("image/*"))
                 }
             }
@@ -1111,6 +1113,7 @@ class MainActivity : AppCompatActivity() {
                     Toast.makeText(this, R.string.toast_wait_video, Toast.LENGTH_SHORT).show()
                 else -> {
                     pendingSuggestionImagePrompt = null
+                    triggerVisionPrewarmIfEligible("picker_open")
                     getMedia.launch(arrayOf("image/*", "video/*"))
                 }
             }
@@ -1601,6 +1604,21 @@ class MainActivity : AppCompatActivity() {
             isInlineModelLoad ||
             isQuietReload ||
             isDefaultModelLoad
+
+    private fun triggerVisionPrewarmIfEligible(reason: String) {
+        if (!isModelReady || !::engine.isInitialized || isBusy() || isProcessingVideo || isImageMode()) {
+            return
+        }
+        val selected = LlamaEngine.resolveLoadedOrSelectedModel(applicationContext)
+        if (!isSelectedModelVisionAvailable(selected)) {
+            return
+        }
+        engine.prewarmVisionAsync(
+            reason = reason,
+            isCallerBusy = isBusy() || isProcessingVideo,
+            isImageMode = isImageMode(),
+        )
+    }
 
     /** Says why a send was not accepted instead of swallowing it. */
     private fun explainBusy() {
@@ -2626,6 +2644,7 @@ class MainActivity : AppCompatActivity() {
                             )
                         }
                         ImagePickHandling.STAGE_IN_COMPOSER -> {
+                            triggerVisionPrewarmIfEligible("image_staged")
                             imageAttachmentCoordinator.stageImage(uri, fromShare = false)
                         }
                     }

@@ -43,12 +43,14 @@ object LocalServerChatClient {
     const val MAX_PORT = 65535
     const val PATH_CHAT_COMPLETIONS = "/v1/chat/completions"
     const val PATH_STATUS = "/v1/status"
+    const val PATH_VISION_PREWARM = "/v1/internal/vision/prewarm"
     const val HEADER_CLIENT = "X-MobiInfer-Client"
     const val CLIENT_APP_VALUE = "app"
 
     const val DEFAULT_CONNECT_TIMEOUT_MS = 3_000
     const val DEFAULT_STREAM_READ_TIMEOUT_MS = 120_000
     const val DEFAULT_STATUS_TIMEOUT_MS = 500
+    const val DEFAULT_PREWARM_READ_TIMEOUT_MS = 30_000
 
     private const val MAX_ERROR_BODY_BYTES = 8 * 1024
     private const val MAX_STATUS_BODY_BYTES = 16 * 1024
@@ -394,6 +396,113 @@ object LocalServerChatClient {
                 }
             }
         }
+    }
+
+    data class VisionPrewarmResult(
+        val status: String,
+        val prewarmed: Boolean,
+        val elapsedMs: Long,
+        val reason: String = "",
+    ) {
+        val isReady: Boolean
+            get() = status == "loaded" || status == "already_loaded"
+    }
+
+    /**
+     * Triggers `POST http://127.0.0.1:<port>/v1/internal/vision/prewarm` on the
+     * internal loopback listener so lazy `mmproj` loading + compute warmup run
+     * ahead of Send.
+     *
+     * Fail-closed on non-loopback [host] or out-of-range [port]; fail-soft on
+     * network/HTTP errors (returns `null`). Cooperative cancellation immediately
+     * closes the underlying socket off the Main thread.
+     */
+    suspend fun prewarmVision(
+        port: Int,
+        internalToken: String,
+        host: String = LOOPBACK_HOST,
+        connectTimeoutMs: Int = DEFAULT_CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = DEFAULT_PREWARM_READ_TIMEOUT_MS,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    ): VisionPrewarmResult? {
+        val url = buildLoopbackUrl(host, port, PATH_VISION_PREWARM)
+        val cleanToken = sanitizeHeaderValue(internalToken)
+
+        return withContext(ioDispatcher) {
+            currentCoroutineContext().ensureActive()
+            val conn = (url.openConnection(Proxy.NO_PROXY) as HttpURLConnection).apply {
+                requestMethod = "POST"
+                instanceFollowRedirects = false
+                useCaches = false
+                doOutput = true
+                connectTimeout = connectTimeoutMs
+                readTimeout = readTimeoutMs
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("Content-Type", "application/json")
+                setRequestProperty(HEADER_CLIENT, CLIENT_APP_VALUE)
+                if (cleanToken.isNotEmpty()) {
+                    setRequestProperty("Authorization", "Bearer $cleanToken")
+                }
+            }
+
+            val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+                if (cause != null) {
+                    ioDispatcher.dispatch(EmptyCoroutineContext) {
+                        try {
+                            conn.disconnect()
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
+            }
+
+            try {
+                conn.outputStream.use { out ->
+                    out.write("{}".toByteArray(Charsets.UTF_8))
+                    out.flush()
+                }
+                val status = conn.responseCode
+                val stream = if (status == HttpURLConnection.HTTP_OK) conn.inputStream else conn.errorStream
+                val body = stream?.use { readBoundedUtf8(it, MAX_STATUS_BODY_BYTES) }.orEmpty()
+                if (status != HttpURLConnection.HTTP_OK) {
+                    return@withContext parseVisionPrewarmResult(body)
+                }
+                parseVisionPrewarmResult(body)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: IOException) {
+                currentCoroutineContext().ensureActive()
+                null
+            } catch (_: IllegalArgumentException) {
+                null
+            } finally {
+                cancelHandle?.dispose()
+                try {
+                    conn.disconnect()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+    }
+
+    /** Parses a `/v1/internal/vision/prewarm` JSON payload, returning `null` if malformed. */
+    fun parseVisionPrewarmResult(rawJson: String): VisionPrewarmResult? {
+        val parsed = try {
+            MinimalJson.parse(rawJson)
+        } catch (_: IllegalArgumentException) {
+            return null
+        } as? Map<*, *> ?: return null
+        val status = (parsed["status"] as? String)?.trim().orEmpty()
+        if (status.isEmpty()) return null
+        val prewarmed = parsed["prewarmed"] as? Boolean ?: false
+        val elapsedMs = parsed["elapsed_ms"].asLongOrDefault(0L).coerceAtLeast(0L)
+        val reason = (parsed["reason"] as? String).orEmpty()
+        return VisionPrewarmResult(
+            status = status,
+            prewarmed = prewarmed,
+            elapsedMs = elapsedMs,
+            reason = reason,
+        )
     }
 
     /**
