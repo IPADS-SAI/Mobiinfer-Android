@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 namespace {
@@ -71,9 +72,55 @@ static void run_and_verify(ggml_backend_sched_t sched, tiny_graph & g, int n_row
     }
 }
 
+// Emulate a device which accepted a submission but rejected it when the
+// response was read. Do not modify the shared CPU device or its registry.
+static void test_sync_failure() {
+    auto cpu = ggml_backend_cpu_init();
+    assert(cpu);
+    auto original = cpu->device;
+    auto device = *original;
+    auto registry = *device.reg;
+    static bool fail_wait = false;
+    registry.iface.get_proc_address = [](ggml_backend_reg_t, const char * name) -> void * {
+        if (std::strcmp(name, "ggml_backend_synchronize_checked") != 0) {
+            return nullptr;
+        }
+        const ggml_backend_synchronize_checked_t wait = [](ggml_backend_t backend) {
+            ggml_backend_synchronize(backend);
+            return !fail_wait;
+        };
+        return reinterpret_cast<void *>(wait);
+    };
+    device.reg = &registry;
+    cpu->device = &device;
+    auto sched = ggml_backend_sched_new(&cpu, nullptr, 1, 256, false, true);
+    tiny_graph g;
+    g.build(4, 64);
+    assert(ggml_backend_sched_alloc_graph(sched, g.gf));
+    run_and_verify(sched, g, 4, 64, 1.0f);
+    int delivered = 0;
+    ggml_backend_sched_set_eval_callback(sched, [](ggml_tensor *, bool ask, void * user) {
+        if (!ask) {
+            ++*static_cast<int *>(user);
+        }
+        return true;
+    }, &delivered);
+    fail_wait = true;
+    assert(ggml_backend_sched_graph_compute_async(sched, g.gf) == GGML_STATUS_FAILED);
+    assert(delivered == 0);
+    ggml_backend_sched_set_eval_callback(sched, nullptr, nullptr);
+    assert(ggml_backend_sched_graph_compute(sched, g.gf) == GGML_STATUS_FAILED);
+    fail_wait = false;
+    run_and_verify(sched, g, 4, 64, 2.0f);
+    ggml_backend_sched_free(sched);
+    cpu->device = original;
+    ggml_backend_free(cpu);
+}
+
 } // namespace
 
 int main() {
+    test_sync_failure();
     ggml_backend_t cpu = ggml_backend_cpu_init();
     assert(cpu != nullptr);
 

@@ -779,6 +779,7 @@ struct ggml_hexagon_session {
     std::atomic<uint64_t> batch_req_seq{0};
     std::atomic<uint64_t> batch_rsp_seq{0};
     std::atomic<uint32_t> last_error{HTP_STATUS_OK};
+    std::atomic<bool>     sync_error_reported{false};
     std::unique_ptr<ggml_hexagon_dsp_fatal_state> dsp_fatal_state;
     std::atomic<bool>     quarantine_requires_leak{false};
     mutable std::mutex    flush_mtx;
@@ -3778,6 +3779,7 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
     this->batch_req_seq = 0;
     this->batch_rsp_seq = 0;
     this->last_error    = HTP_STATUS_OK;
+    this->sync_error_reported = false;
     if (!this->dsp_fatal_state) {
         this->dsp_fatal_state = std::make_unique<ggml_hexagon_dsp_fatal_state>();
     } else {
@@ -5230,6 +5232,22 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
     return GGML_STATUS_SUCCESS;
 }
 
+// A split wait is the first place an asynchronous DSP rejection may surface.
+// Keep the session error sticky so later graph submissions also fail. The
+// scheduler can stop before handing this split's outputs to another backend.
+static bool ggml_backend_hexagon_synchronize_checked(ggml_backend_t backend) {
+    auto sess = static_cast<ggml_hexagon_session *>(backend->context);
+    sess->flush_sync();
+    if (!sess->has_error()) {
+        return true;
+    }
+    if (!sess->sync_error_reported.exchange(true) && !sess->is_dsp_fatal()) {
+        GGML_LOG_ERROR("ggml-hex: %s synchronize failed : dsp-error %s\n",
+                       sess->c_name(), status_to_str(sess->last_error));
+    }
+    return false;
+}
+
 static void ggml_backend_hexagon_synchronize(ggml_backend_t backend) {
     auto sess = static_cast<ggml_hexagon_session *>(backend->context);
 
@@ -5237,9 +5255,8 @@ static void ggml_backend_hexagon_synchronize(ggml_backend_t backend) {
 
     // Wait until all pending ops complete
     sess->flush_sync();
-    if (sess->is_dsp_fatal()) {
-        // Already logged in mark_dsp_fatal(); return cleanly so llama_context
-        // error cleanup / destructor propagates GGML_STATUS_FAILED instead of SIGABRT.
+    if (sess->is_dsp_fatal() || sess->sync_error_reported.load()) {
+        // Cleanup after an already reported failure must not abort again.
         return;
     }
     if (sess->last_error > HTP_STATUS_OK) {
@@ -7142,6 +7159,9 @@ static bool ggml_backend_hexagon_tiled_import(ggml_tensor * t, int32_t slot, con
 
 static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_synchronize_checked") == 0) {
+        return (void *) ggml_backend_hexagon_synchronize_checked;
+    }
     if (strcmp(name, "ggml_backend_hexagon_get_arch") == 0) {
         return (void *) ggml_backend_hexagon_get_arch;
     }
