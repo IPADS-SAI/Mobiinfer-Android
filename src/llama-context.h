@@ -299,7 +299,7 @@ struct llama_context {
     ggml_backend_sched_t get_sched() const;
 
     bool is_deferred_gdn_commit() const;
-    bool flush_pending_gdn_commit(bool sync_after = false);
+    [[nodiscard]] bool flush_pending_gdn_commit(bool sync_after = false);
     void reset_gdn_commit_cache();
 
     uint32_t n_ctx()     const;

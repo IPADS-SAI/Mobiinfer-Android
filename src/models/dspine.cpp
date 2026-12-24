@@ -4270,7 +4270,10 @@ int32_t llama_context::dspine_draft_step(
     } else {
         GGML_ASSERT(cparams.ctx_other != nullptr);
         // Ensure target deferred GDN state is flushed before reading s_l
-        cparams.ctx_other->flush_pending_gdn_commit(true);
+        if (!cparams.ctx_other->flush_pending_gdn_commit(true)) {
+            st.active = false;
+            return -1;
+        }
         cparams.ctx_other->synchronize();
 
         auto * mem_hyb = dynamic_cast<const llama_memory_hybrid_idx *>(cparams.ctx_other->get_memory());
