@@ -10,7 +10,7 @@ import java.io.InputStream
 internal object NativeExitTrace {
     private const val LIMIT = 4 * 1024 * 1024
     private const val MAX_FRAMES = 32
-    private val library = Regex("""lib(?:c|c\+\+_shared|art|android_runtime|omp|llama|llama-common|ggml(?:-base|-cpu|-hexagon|-vulkan)?|mtmd|omni|mobiinfer|vulkan|cdsprpc|adsprpc)\.so""")
+    private val library = Regex("""lib(?:c|c\+\+_shared|art|android_runtime|omp|llama|llama-common|ggml(?:-base|-cpu|-hexagon|-vulkan)?|mtmd|omni|mobiinfer|imagegen|stable-diffusion|vulkan|cdsprpc|adsprpc)\.so""")
     private val buildId = Regex("[a-fA-F0-9]{8,80}")
     private val queueError = Regex("""dspqueue_read failed:\s*(0x[0-9a-fA-F]{1,8})\b""")
     private val knownSymbols = listOf(

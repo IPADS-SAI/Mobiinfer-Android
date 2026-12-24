@@ -234,7 +234,14 @@ object ConversationStore {
 
     private fun loadIndex(context: Context): Index {
         cachedIndex?.let { return it }
-        val parsed = parseIndex(context)
+        val base = root(context) ?: return Index(mutableListOf(), null)
+        return loadIndexFromRoot(base)
+    }
+
+    @Synchronized
+    private fun loadIndexFromRoot(base: File): Index {
+        cachedIndex?.let { return it }
+        val parsed = parseIndexFromRoot(base)
         cachedIndex = parsed
         return parsed
     }
@@ -244,8 +251,7 @@ object ConversationStore {
         Index(it.conversations.toMutableList(), it.currentId)
     }
 
-    private fun parseIndex(context: Context): Index {
-        val base = root(context) ?: return Index(mutableListOf(), null)
+    private fun parseIndexFromRoot(base: File): Index {
         val file = regularFile(base, INDEX_FILE) ?: return rebuildIndex(base)
         val conversations = mutableListOf<ConversationMeta>()
         val currentId: String?
@@ -328,7 +334,9 @@ object ConversationStore {
             )
         }
         conversations.sortByDescending { it.updatedAt }
-        Log.i(TAG, "Rebuilt conversation index from disk: ${conversations.size} conversation(s)")
+        runCatching {
+            Log.i(TAG, "Rebuilt conversation index from disk: ${conversations.size} conversation(s)")
+        }
         runCatching {
             CriticalLog.log("chat", "index rebuilt from disk: ${conversations.size} conversation(s)")
         }
@@ -466,6 +474,17 @@ object ConversationStore {
     fun findMeta(context: Context, id: String?): ConversationMeta? {
         if (!isValidConversationId(id)) return null
         return loadIndex(context).conversations.firstOrNull { it.id == id }
+    }
+
+    @Synchronized
+    internal fun findMetaInRoot(base: File, id: String?): ConversationMeta? {
+        if (!isValidConversationId(id)) return null
+        return loadIndexFromRoot(base).conversations.firstOrNull { it.id == id }
+    }
+
+    @Synchronized
+    internal fun invalidateIndexCacheForTest() {
+        cachedIndex = null
     }
 
     @Synchronized

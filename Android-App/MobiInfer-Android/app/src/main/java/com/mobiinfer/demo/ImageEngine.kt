@@ -5,6 +5,7 @@ import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.Executors
@@ -80,8 +81,11 @@ sealed class ImageState {
  * library. All native calls are serialised on a single-threaded dispatcher.
  */
 class ImageEngine private constructor(
-    private val context: Context
+    private val context: Context?,
+    private val autoInit: Boolean = true,
+    private val onNativeFree: (() -> Unit)? = null,
 ) {
+    private constructor(context: Context) : this(context, autoInit = true, onNativeFree = null)
     companion object {
         private val TAG = ImageEngine::class.java.simpleName
 
@@ -139,21 +143,52 @@ class ImageEngine private constructor(
         @Volatile
         private var instance: ImageEngine? = null
 
+        // Dedicated single native thread shared process-wide: libimagegen.so
+        // owns a single global g_ctx, so every instance must serialize
+        // dlopen/init/generate/free onto this thread without ever shutting it
+        // down per instance. Keeping it off Dispatchers.IO avoids
+        // limitedParallelism(1) queuing behind unrelated IO work.
+        private val nativeExecutor = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "imagegen-native").apply { isDaemon = true }
+        }
+        internal val nativeDispatcher = nativeExecutor.asCoroutineDispatcher()
+
         private val nativeEnvLock = Any()
         @Volatile
         private var nativeEnvConfigured = false
 
-        fun getInstanceOrNull(): ImageEngine? = synchronized(this) { instance }
+        fun getInstanceOrNull(): ImageEngine? = synchronized(this) {
+            instance?.takeUnless { it.isDestroyed }
+        }
 
         fun getInstance(context: Context): ImageEngine =
-            instance ?: synchronized(this) {
-                ImageEngine(context.applicationContext).also { instance = it }
+            getOrCreateInstance { ImageEngine(context.applicationContext) }
+
+        internal fun getOrCreateInstance(factory: () -> ImageEngine): ImageEngine =
+            synchronized(this) {
+                instance?.takeUnless { it.isDestroyed }
+                    ?: factory().also { instance = it }
             }
 
-        /** Forgets a destroyed engine so the next request builds a fresh one. */
-        private fun forget(engine: ImageEngine) {
+        internal fun createForTest(
+            initiallyLoaded: Boolean = false,
+            session: ImageModelSession? = null,
+            onNativeFree: (() -> Unit)? = null,
+        ): ImageEngine = ImageEngine(
+            context = null,
+            autoInit = false,
+            onNativeFree = onNativeFree,
+        ).also { engine ->
+            if (initiallyLoaded) {
+                engine.isLoaded = true
+                engine.loadedSession = session
+                engine._state.value = ImageState.Ready
+            }
+        }
+
+        internal fun resetSingletonForTest() {
             synchronized(this) {
-                if (instance === engine) instance = null
+                instance = null
             }
         }
 
@@ -207,15 +242,9 @@ class ImageEngine private constructor(
         }
     }
 
-    // Dedicated single thread: native work must stay serialised, but it must
-    // not share Dispatchers.IO's pool. limitedParallelism(1) still queues
-    // behind every IO task scheduled before it, and nativeGenerate() is a
-    // blocking multi-second call - a queued compute is invisible from the
-    // outside, which is exactly how "generating image…" could hang forever.
-    private val imageExecutor = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "imagegen-native").apply { isDaemon = true }
-    }
-    private val imageDispatcher = imageExecutor.asCoroutineDispatcher()
+    // Shares the process-wide single native thread so cross-instance teardown
+    // and reload strictly serialize against libimagegen's global g_ctx.
+    private val imageDispatcher = nativeDispatcher
     private val imageScope = CoroutineScope(imageDispatcher + SupervisorJob())
 
     private val _state = MutableStateFlow<ImageState>(ImageState.Uninitialized)
@@ -382,60 +411,65 @@ class ImageEngine private constructor(
     private val initialized = CompletableDeferred<Boolean>()
 
     init {
-        imageScope.launch {
-            val error = imageNativeInitError({ context.getString(R.string.imagegen_native_unavailable) }) {
-                check(_state.value is ImageState.Uninitialized)
-                _state.value = ImageState.Initializing
-                // Load first: nativeSetenv lives in libimagegen.so. Loading the
-                // .so does NOT start the backend; the HTP stack is only brought
-                // up at new_sd_ctx() time. GGML_HEXAGON_HOSTBUF=1, OPPOLL, and
-                // PROFILE are scoped to imagegen's one-time backend init inside
-                // image_jni.cpp (via ScopedEnvGuard under g_env_scope_mutex),
-                // and arch/MBUF are passed via explicit APIs so LlamaEngine's
-                // process-global environment is never raced or polluted.
-                Log.i(TAG, "Loading native library for image generation...")
-                System.loadLibrary("imagegen")
-                val (hexArch, archReason) = hexagonArchForDevice()
-                resolvedHexagonArch = hexArch
-                hexagonArchReason = archReason
-                // Configure imagegen-specific SD_* / CONV2D / ADSP search flags
-                // at most once per process to avoid repeated runtime setenv().
-                synchronized(nativeEnvLock) {
-                    if (!nativeEnvConfigured) {
-                        // Headroom on the device budget: the residency planner keeps this
-                        // much headroom for scratch the graph does not declare. sdcpp's
-                        // generic default is 512 MB, which on a 4 GiB DSP is more than
-                        // a whole DiT segment - the Q4 weights (12 x 294 MB + 45 MB
-                        // runtime) stop fitting and one segment is re-uploaded every
-                        // sampling step. Measured on v81: 512 MB -> ~2000 ms/step with
-                        // wstart ~600 ms, 64 MB -> ~520 ms/step with wstart 0.1 ms
-                        // (all segments resident). v73/v75/v79 DSPs are smaller, so
-                        // they get the tighter value too; it is a headroom, not a
-                        // reservation, and a failed allocation still surfaces as an
-                        // error rather than a crash.
-                        nativeSetenv("SD_CAPACITY_MARGIN_MB", "64")
-                        nativeSetenv("GGML_HEXAGON_CONV2D", "1")
-                        nativeSetenv("SD_TE_CUT_STRIDE", "24")
-                        nativeSetenv("SD_HEXAGON_PARALLEL_LOAD", "1")
-                        // The [seg] log line reports wstart (weight upload) against
-                        // sched (DSP work); its counters only accumulate when this is
-                        // set, otherwise the line prints zeros.
-                        nativeSetenv("SD_PROFILE_SEGMENTS", "1")
-                        nativeSetenv("ADSP_LIBRARY_PATH",
-                            "${context.applicationInfo.nativeLibraryDir};/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp;/system/vendor/lib/rfsa/adsp")
-                        nativeEnvConfigured = true
+        if (!autoInit) {
+            initialized.complete(true)
+        } else {
+            val appCtx = requireNotNull(context)
+            imageScope.launch {
+                val error = imageNativeInitError({ appCtx.getString(R.string.imagegen_native_unavailable) }) {
+                    check(_state.value is ImageState.Uninitialized)
+                    _state.value = ImageState.Initializing
+                    // Load first: nativeSetenv lives in libimagegen.so. Loading the
+                    // .so does NOT start the backend; the HTP stack is only brought
+                    // up at new_sd_ctx() time. GGML_HEXAGON_HOSTBUF=1, OPPOLL, and
+                    // PROFILE are scoped to imagegen's one-time backend init inside
+                    // image_jni.cpp (via ScopedEnvGuard under g_env_scope_mutex),
+                    // and arch/MBUF are passed via explicit APIs so LlamaEngine's
+                    // process-global environment is never raced or polluted.
+                    Log.i(TAG, "Loading native library for image generation...")
+                    System.loadLibrary("imagegen")
+                    val (hexArch, archReason) = hexagonArchForDevice()
+                    resolvedHexagonArch = hexArch
+                    hexagonArchReason = archReason
+                    // Configure imagegen-specific SD_* / CONV2D / ADSP search flags
+                    // at most once per process to avoid repeated runtime setenv().
+                    synchronized(nativeEnvLock) {
+                        if (!nativeEnvConfigured) {
+                            // Headroom on the device budget: the residency planner keeps this
+                            // much headroom for scratch the graph does not declare. sdcpp's
+                            // generic default is 512 MB, which on a 4 GiB DSP is more than
+                            // a whole DiT segment - the Q4 weights (12 x 294 MB + 45 MB
+                            // runtime) stop fitting and one segment is re-uploaded every
+                            // sampling step. Measured on v81: 512 MB -> ~2000 ms/step with
+                            // wstart ~600 ms, 64 MB -> ~520 ms/step with wstart 0.1 ms
+                            // (all segments resident). v73/v75/v79 DSPs are smaller, so
+                            // they get the tighter value too; it is a headroom, not a
+                            // reservation, and a failed allocation still surfaces as an
+                            // error rather than a crash.
+                            nativeSetenv("SD_CAPACITY_MARGIN_MB", "64")
+                            nativeSetenv("GGML_HEXAGON_CONV2D", "1")
+                            nativeSetenv("SD_TE_CUT_STRIDE", "24")
+                            nativeSetenv("SD_HEXAGON_PARALLEL_LOAD", "1")
+                            // The [seg] log line reports wstart (weight upload) against
+                            // sched (DSP work); its counters only accumulate when this is
+                            // set, otherwise the line prints zeros.
+                            nativeSetenv("SD_PROFILE_SEGMENTS", "1")
+                            nativeSetenv("ADSP_LIBRARY_PATH",
+                                "${appCtx.applicationInfo.nativeLibraryDir};/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp;/system/vendor/lib/rfsa/adsp")
+                            nativeEnvConfigured = true
+                        }
                     }
+                    nativeSetProgressListener(bridge)
+                    Log.i(TAG, "Imagegen native library loaded")
                 }
-                nativeSetProgressListener(bridge)
-                Log.i(TAG, "Imagegen native library loaded")
-            }
-            if (error != null) {
-                Log.e(TAG, "Failed to load native library", error.exception)
-                _state.value = error
-            }
-        }.also { job ->
-            job.invokeOnCompletion { cause ->
-                initialized.complete(cause == null && _state.value !is ImageState.Error)
+                if (error != null) {
+                    Log.e(TAG, "Failed to load native library", error.exception)
+                    _state.value = error
+                }
+            }.also { job ->
+                job.invokeOnCompletion { cause ->
+                    initialized.complete(cause == null && _state.value !is ImageState.Error)
+                }
             }
         }
     }
@@ -496,16 +530,25 @@ class ImageEngine private constructor(
         // a stale message on the next attempt.
         lastError = null
         if (!isLoaded) return
-        runCatching { nativeFree() }
-            .onFailure { Log.w(TAG, "nativeFree failed", it) }
+        try {
+            onNativeFree?.invoke() ?: nativeFree()
+        } catch (t: Throwable) {
+            try {
+                Log.w(TAG, "nativeFree failed", t)
+            } catch (_: RuntimeException) {
+            }
+        }
         isLoaded = false
         loadedSession = null
         _state.value = ImageState.Uninitialized
-        Log.i(TAG, "Image engine freed")
+        try {
+            Log.i(TAG, "Image engine freed")
+        } catch (_: RuntimeException) {
+        }
     }
 
     private fun discoverShippedImageSkels(): Set<String> {
-        val dir = File(context.applicationInfo.nativeLibraryDir)
+        val dir = File(requireNotNull(context).applicationInfo.nativeLibraryDir)
         val found = dir.listFiles()
             ?.mapNotNull { file ->
                 val name = file.name
@@ -546,7 +589,15 @@ class ImageEngine private constructor(
 
     private suspend fun ImageModelSession.loadOnImageThread(): Boolean = withContext(imageDispatcher) {
         CriticalLog.log("imagegen", "loadModel scheduled on the native thread")
+        if (destroyed) {
+            lastError = "Image engine was destroyed"
+            return@withContext false
+        }
         if (!awaitInitialized()) return@withContext false
+        if (destroyed) {
+            lastError = "Image engine was destroyed"
+            return@withContext false
+        }
         val normalizedMoeBackend = validateMoeConfig(moeMode, moeBackend, moeManifestPath)
         require(moeBudgetMb >= 0L) { "moeBudgetMb must be non-negative: $moeBudgetMb" }
         check(File(diffusionModelPath).exists()) { "Diffusion model not found: $diffusionModelPath" }
@@ -693,6 +744,7 @@ class ImageEngine private constructor(
                 outcome = "native library load failed"
                 throw IllegalStateException("Imagegen native library failed to load")
             }
+            check(!destroyed) { "Image engine was destroyed" }
             check(isLoaded) { "Image engine not loaded" }
             check(prompt.isNotBlank()) { "Prompt must not be empty" }
             check(_state.value is ImageState.Ready) { "Engine not ready: ${_state.value}" }
@@ -753,35 +805,38 @@ class ImageEngine private constructor(
     }
 
     /**
-     * Frees the context and then the thread. Both are queued on the native
-     * thread in that order, so a draw that is still running there finishes and
-     * the free cannot land on top of it. Shutting the thread down from the
-     * caller (as this used to) raced the free: the context was never released
-     * and the multi-GB stack leaked.
+     * Marks this engine destroyed, enqueues [freeNative] onto the shared
+     * process-wide [nativeDispatcher], and clears [Companion.instance] under
+     * `synchronized(Companion)` so any subsequent [getInstance] + [loadModel]
+     * queues strictly AFTER [freeNative] on the single native thread.
      */
     @Volatile
     private var destroyed = false
 
     fun destroy() {
-        if (destroyed) return
-        destroyed = true
-        imageScope.launch {
-            freeNative()
-            Log.i(TAG, "Image engine destroyed")
-        }.invokeOnCompletion {
-            shutdownThread()
-            imageScope.cancel()
-            // The executor is gone: keeping this instance cached made every
-            // later call queue forever on a dead thread.
-            forget(this)
+        synchronized(Companion) {
+            if (destroyed) return
+            destroyed = true
+            imageScope.launch(NonCancellable) {
+                try {
+                    freeNative()
+                    try {
+                        Log.i(TAG, "Image engine destroyed")
+                    } catch (_: RuntimeException) {
+                    }
+                } finally {
+                    imageScope.cancel()
+                }
+            }
+            if (instance === this) {
+                instance = null
+            }
         }
     }
 
     /** True once destroy() ran; such an engine can no longer be used. */
     val isDestroyed: Boolean get() = destroyed
 
-    /** Releases the dedicated native thread; call when the engine is replaced. */
-    fun shutdownThread() {
-        runCatching { imageExecutor.shutdown() }
-    }
+    /** Retained as a no-op: the shared process-wide native thread is never shut down per instance. */
+    fun shutdownThread() = Unit
 }

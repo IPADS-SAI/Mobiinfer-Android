@@ -63,4 +63,18 @@ class NativeExitTraceTest {
             assertTrue(read(bad).startsWith("native trace"))
         }
     }
+
+    @Test
+    fun allowsImagegenAndStableDiffusionLibrariesWhileScrubbingUnknown() {
+        val frames = bytes(4, text(6, "/system/lib64/libc.so")) +
+            bytes(4, number(1, 0x2468) + text(6, "/data/app/pkg/lib/arm64/libimagegen.so")) +
+            bytes(4, number(1, 0x1357) + text(6, "/data/app/pkg/lib/arm64/libstable-diffusion.so")) +
+            bytes(4, number(1, 0x9999) + text(6, "/data/local/tmp/libsecret.so"))
+        val result = read(number(6, 9) + thread(9, frames))
+        assertEquals("native: libimagegen.so+0x2468", result.lines().first())
+        assertTrue(result.contains("#1 pc 2468 libimagegen.so"))
+        assertTrue(result.contains("#2 pc 1357 libstable-diffusion.so"))
+        assertTrue(result.contains("#3 pc 9999 unknown"))
+        assertFalse(result.contains("libsecret"))
+    }
 }

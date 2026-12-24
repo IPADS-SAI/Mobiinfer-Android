@@ -108,6 +108,7 @@ class MainActivity : AppCompatActivity() {
     private var currentConversationId: String? = null
     private var conversationLoadJob: Job? = null
     private var conversationListJob: Job? = null
+    private var exportConversationJob: Job? = null
     private var conversationLoadToken = 0L
     private var isLoadingConversation = false
     // Set when the UI is showing a conversation whose history still needs to be
@@ -1230,13 +1231,24 @@ class MainActivity : AppCompatActivity() {
             .setOnClickListener { startNewConversation() }
         findViewById<View>(R.id.btn_export_conversation).setOnClickListener {
             drawerLayout.closeDrawers()
-            val storedMeta = ConversationStore.findMeta(applicationContext, currentConversationId)
-            val exportTitle = storedMeta?.takeUnless { ConversationStore.isUntitled(it) }?.title
-            chatExportCoordinator.exportConversationMarkdown(
-                messages = messages,
-                modelName = LlamaEngine.getSelectedModel(applicationContext).displayName,
-                conversationTitle = exportTitle,
-            )
+            if (exportConversationJob?.isActive == true) return@setOnClickListener
+            val conversationId = currentConversationId
+            val messagesSnapshot = messages.toList()
+            val modelName = LlamaEngine.getSelectedModel(applicationContext).displayName
+            val appCtx = applicationContext
+            exportConversationJob = lifecycleScope.launch {
+                val storedMeta = withContext(ConversationStore.ioDispatcher) {
+                    ConversationStore.findMeta(appCtx, conversationId)
+                }
+                if (isDestroyed || isFinishing) return@launch
+                if (currentConversationId != conversationId) return@launch
+                val exportTitle = storedMeta?.takeUnless { ConversationStore.isUntitled(it) }?.title
+                chatExportCoordinator.exportConversationMarkdown(
+                    messages = messagesSnapshot,
+                    modelName = modelName,
+                    conversationTitle = exportTitle,
+                )
+            }
         }
         findViewById<View>(R.id.btn_check_update).setOnClickListener {
             drawerLayout.closeDrawers()

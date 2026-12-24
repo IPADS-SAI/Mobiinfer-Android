@@ -101,7 +101,11 @@ internal class ImageStackLifecycleCoordinator(
      * on the active native generation thread.
      */
     fun releaseImageEngine() {
-        if (isImageJobActive() || imageEngine?.isGenerating == true || ImageLocalApiController.isRunning) {
+        if (isImageJobActive() ||
+            imageEngine?.isGenerating == true ||
+            ImageLocalApiController.isRunning ||
+            ImageLocalApiController.isBusy
+        ) {
             CriticalLog.log("image", "release deferred: a draw or Image API server is still running")
             pendingImageRelease = true
             return
@@ -112,12 +116,13 @@ internal class ImageStackLifecycleCoordinator(
         isImageModelLoaded = false
         loadedImageModelId = null
         destroyed?.destroy()
+        ImageLocalApiController.syncLoadedModelState()
     }
 
     /** Runs a release that was deferred while a draw was in flight. */
     fun releaseImageEngineIfPending() {
         if (!pendingImageRelease) return
-        if (isImageJobActive() || imageEngine?.isGenerating == true) return
+        if (isImageJobActive() || imageEngine?.isGenerating == true || ImageLocalApiController.isBusy) return
         CriticalLog.log("image", "running the deferred engine release")
         releaseImageEngine()
     }
@@ -133,6 +138,7 @@ internal class ImageStackLifecycleCoordinator(
         }
         isImageModelLoaded = false
         loadedImageModelId = null
+        ImageLocalApiController.syncLoadedModelState()
     }
 
     /**
@@ -161,9 +167,7 @@ internal class ImageStackLifecycleCoordinator(
             }
         }
 
-        val engine = (imageEngine ?: ImageEngine.getInstance(ctx)).let {
-            if (it.isDestroyed) ImageEngine.getInstance(ctx).also { fresh -> imageEngine = fresh } else it
-        }
+        val engine = imageEngine?.takeUnless { it.isDestroyed } ?: ImageEngine.getInstance(ctx)
         imageEngine = engine
         // A missing optional native bundle cannot be fixed by unloading chat.
         if (!engine.awaitInitialized()) {
@@ -185,6 +189,7 @@ internal class ImageStackLifecycleCoordinator(
         if (engine.isLoaded) {
             CriticalLog.log("image", "freeing the previous image context before a fresh load")
             engine.destroyIfLoaded()
+            ImageLocalApiController.syncLoadedModelState()
         }
         isImageModelLoaded = false
         loadedImageModelId = null
@@ -227,6 +232,7 @@ internal class ImageStackLifecycleCoordinator(
         if (ok) {
             isImageModelLoaded = true
             loadedImageModelId = imageModel.id
+            ImageLocalApiController.syncLoadedModelState()
         } else {
             Log.e(TAG, "Image model load failed: ${engine.lastError}")
             val appError = AppErrorFormatter.classifyImageGenError(engine.lastError, isInit = true)
