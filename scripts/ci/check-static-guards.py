@@ -9,12 +9,12 @@ Runs two categories of fast, deterministic checks (pure Python, zero external de
      android:exported="false"
    - strings.xml 3-locale parity across values/, values-en/, values-de/: valid XML,
      no duplicate keys, exact key-set parity, and matching printf format specifiers
-   - LlamaEngine.kt: zero `internal external fun` declarations (prevents Kotlin JNI
-     name mangling)
+   - Kotlin JNI visibility (`app/src/main/java/**/*.kt`): zero `internal external fun`
+     declarations (prevents Kotlin JNI name mangling)
    - Layout XMLs: forbid RecyclerView inside ScrollView / NestedScrollView unless
      using ExpandedRecyclerView or an explicit fixed dp android:layout_height
    - imagegen ABI freeze: tools/imagegen/test_image_policy.cpp enforces static_assert
-     layout checks for imagegen_gen_params
+     and offsetof layout checks for imagegen_gen_params
 
 2. Diff-ratchet checks (when --base <ref> or --diff-file <path> is provided; inspects
    ONLY newly added '+' lines so existing code stays green while regressions fail):
@@ -28,9 +28,7 @@ Runs two categories of fast, deterministic checks (pure Python, zero external de
      (src/llama-context.cpp)
    - No new unchecked ggml_backend_sched_reserve() calls and no ggml_backend_sched_reserve()
      added without ggml_backend_sched_reset() in the surrounding context
-   - No new 32-bit `int nb = ... / qk` quant loop index in ggml/src/ggml-quants.c
-   - Any edit to struct imagegen_gen_params in tools/imagegen/imagegen.h must keep
-     static_assert ABI coverage in tools/imagegen/test_image_policy.cpp
+   - No new 32-bit `int nb = ... / qk` (or `QK*`) quant loop index in ggml/src/ggml-quants.c
 """
 from __future__ import annotations
 
@@ -103,8 +101,13 @@ CHECKED_PREV_LINE_END_RE = re.compile(
 )
 
 QUANT_INT32_NB_RE = re.compile(
-    r"\b(?:const\s+)?(?:(?:unsigned|signed)\s+)?(?:int|int32_t|uint32_t)\s+nb\s*=\s*[^;\n]*/\s*qk\b"
+    r"\b(?:const\s+)?(?:(?:unsigned|signed)\s+)?(?:int|int32_t|uint32_t)\s+nb\s*=\s*[^;\n]*/\s*(?:qk|QK[A-Z0-9_]*)\b"
 )
+
+SCHED_RESERVE_EXEMPT_FILES = {
+    "ggml/include/ggml-backend.h",
+    "ggml/src/ggml-backend.cpp",
+}
 
 C_STRING_LIT_RE = re.compile(r'"(?:\\.|[^"\\])*"')
 
@@ -167,11 +170,10 @@ def strip_c_like_comments_full(text: str) -> str:
 
 
 def strip_line_comments(line: str) -> str:
-    """Strip single-line // and inline /* ... */ comments from one source line."""
+    """Fallback single-line comment stripper when the full file is unavailable."""
     stripped = line.lstrip()
-    if stripped.startswith("*") or stripped.startswith("/*"):
-        if "*/" not in stripped:
-            return ""
+    if stripped.startswith("/*") and "*/" not in stripped:
+        return ""
     s = re.sub(r"/\*.*?\*/", "", line)
     # Strip // outside double quotes.
     in_dq = False
@@ -369,24 +371,45 @@ def check_strings_xml_parity(repo_root: Path) -> List[Violation]:
     return violations
 
 
-def check_llama_engine_jni_visibility(repo_root: Path) -> List[Violation]:
-    rel = "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/LlamaEngine.kt"
-    path = repo_root / rel
-    if not path.is_file():
-        return [Violation("llama_engine_jni_visibility", rel, "file not found")]
-
-    text = strip_c_like_comments_full(path.read_text(encoding="utf-8", errors="replace"))
-    violations: List[Violation] = []
-    for lineno, line in enumerate(text.splitlines(), 1):
-        if INTERNAL_EXTERNAL_FUN_RE.search(line):
-            violations.append(
-                Violation(
-                    "llama_engine_jni_visibility",
-                    f"{rel}:{lineno}",
-                    "forbidden `internal external fun` (Kotlin mangles internal JNI symbol names)",
-                )
+def check_kotlin_jni_visibility(repo_root: Path) -> List[Violation]:
+    java_dir = repo_root / "Android-App/MobiInfer-Android/app/src/main/java"
+    if not java_dir.is_dir():
+        return [
+            Violation(
+                "kotlin_jni_visibility",
+                "Android-App/MobiInfer-Android/app/src/main/java",
+                "directory not found",
             )
+        ]
+
+    kt_files = sorted(java_dir.rglob("*.kt"))
+    if not kt_files:
+        return [
+            Violation(
+                "kotlin_jni_visibility",
+                "Android-App/MobiInfer-Android/app/src/main/java",
+                "no Kotlin source files found",
+            )
+        ]
+
+    violations: List[Violation] = []
+    for path in kt_files:
+        rel = path.relative_to(repo_root).as_posix()
+        text = strip_c_like_comments_full(path.read_text(encoding="utf-8", errors="replace"))
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if INTERNAL_EXTERNAL_FUN_RE.search(line):
+                violations.append(
+                    Violation(
+                        "kotlin_jni_visibility",
+                        f"{rel}:{lineno}",
+                        "forbidden `internal external fun` (Kotlin mangles internal JNI symbol names)",
+                    )
+                )
     return violations
+
+
+# Backward-compatible alias for callers/tests referencing the previous name.
+check_llama_engine_jni_visibility = check_kotlin_jni_visibility
 
 
 def _is_scrollview_tag(tag: str) -> bool:
@@ -471,7 +494,7 @@ def run_repo_invariants(repo_root: Path) -> List[Violation]:
     violations.extend(check_build_gradle_legacy_packaging(repo_root))
     violations.extend(check_manifest_fgs_exported(repo_root))
     violations.extend(check_strings_xml_parity(repo_root))
-    violations.extend(check_llama_engine_jni_visibility(repo_root))
+    violations.extend(check_kotlin_jni_visibility(repo_root))
     violations.extend(check_layout_recyclerview_in_scrollview(repo_root))
     violations.extend(check_imagegen_abi_test_present(repo_root))
     return violations
@@ -486,32 +509,55 @@ def parse_added_diff_lines(diff_text: str) -> List[DiffLine]:
     cur_file = ""
     new_line = 0
     in_hunk = False
+    old_rem = 0
+    new_rem = 0
 
     for raw in diff_text.splitlines():
-        if raw.startswith("diff --git "):
-            in_hunk = False
-            cur_file = ""
+        if not in_hunk:
+            if raw.startswith("diff --git "):
+                cur_file = ""
+                continue
+            if raw.startswith("+++ "):
+                path = raw[4:].strip()
+                if path.startswith("b/"):
+                    path = path[2:]
+                if path != "/dev/null":
+                    cur_file = path
+                continue
+            if raw.startswith("@@ "):
+                m = HUNK_HEADER_RE.match(raw)
+                if m:
+                    old_rem = int(m.group(2)) if m.group(2) is not None else 1
+                    new_line = int(m.group(3))
+                    new_rem = int(m.group(4)) if m.group(4) is not None else 1
+                    in_hunk = (old_rem > 0 or new_rem > 0)
+                continue
             continue
-        if raw.startswith("+++ "):
-            path = raw[4:].strip()
-            if path.startswith("b/"):
-                path = path[2:]
-            if path != "/dev/null":
-                cur_file = path
-            continue
-        if raw.startswith("@@ "):
-            m = HUNK_HEADER_RE.match(raw)
-            if m:
-                new_line = int(m.group(3))
-                in_hunk = True
-            continue
-        if not in_hunk or not cur_file:
-            continue
+
         if raw.startswith("+"):
-            added.append(DiffLine(cur_file, new_line, raw[1:]))
+            if cur_file:
+                added.append(DiffLine(cur_file, new_line, raw[1:]))
             new_line += 1
+            new_rem -= 1
+        elif raw.startswith("-"):
+            old_rem -= 1
         elif raw.startswith(" "):
             new_line += 1
+            old_rem -= 1
+            new_rem -= 1
+        elif raw.startswith("\\"):
+            # "\ No newline at end of file" does not consume hunk line counts.
+            continue
+        else:
+            # Unexpected header line ends hunk gracefully.
+            in_hunk = False
+            if raw.startswith("diff --git "):
+                cur_file = ""
+            continue
+
+        if old_rem <= 0 and new_rem <= 0:
+            in_hunk = False
+
     return added
 
 
@@ -523,6 +569,17 @@ def _load_file_lines(repo_root: Path, rel_path: str, cache: Dict[str, List[str]]
         else:
             cache[rel_path] = []
     return cache[rel_path]
+
+
+def _load_stripped_file_lines(
+    flines: Sequence[str], rel_path: str, stripped_cache: Dict[str, List[str]]
+) -> List[str]:
+    if rel_path not in stripped_cache:
+        if flines:
+            stripped_cache[rel_path] = strip_c_like_comments_full("\n".join(flines)).split("\n")
+        else:
+            stripped_cache[rel_path] = []
+    return stripped_cache[rel_path]
 
 
 def _context_window(flines: Sequence[str], line_no: int, before: int = 40, after: int = 10) -> str:
@@ -538,7 +595,7 @@ def _enclosing_llama_context_method(flines: Sequence[str], line_no: int) -> Opti
     if not flines:
         return None
     idx = max(0, min(len(flines) - 1, line_no - 1))
-    for k in range(idx, max(-1, idx - 600), -1):
+    for k in range(idx, -1, -1):
         raw = flines[k]
         m = CONTEXT_METHOD_HDR_RE.match(raw)
         if m:
@@ -548,14 +605,14 @@ def _enclosing_llama_context_method(flines: Sequence[str], line_no: int) -> Opti
     return None
 
 
-def _is_unchecked_sched_reserve(code_line: str, flines: Sequence[str], line_no: int) -> bool:
+def _is_unchecked_sched_reserve(code_line: str, stripped_flines: Sequence[str], line_no: int) -> bool:
     if not UNCHECKED_SCHED_RESERVE_LINE_RE.match(code_line):
         return False
     # Check whether the previous non-empty, non-comment line continues a condition/assignment.
-    if flines:
-        idx = max(0, min(len(flines) - 1, line_no - 1))
+    if stripped_flines:
+        idx = max(0, min(len(stripped_flines) - 1, line_no - 1))
         for k in range(idx - 1, max(-1, idx - 6), -1):
-            prev = strip_line_comments(flines[k]).strip()
+            prev = stripped_flines[k].strip()
             if not prev:
                 continue
             if CHECKED_PREV_LINE_END_RE.search(prev):
@@ -583,6 +640,7 @@ def run_diff_ratchet(
 ) -> List[Violation]:
     violations: List[Violation] = []
     cache: Dict[str, List[str]] = file_cache if file_cache is not None else {}
+    stripped_cache: Dict[str, List[str]] = {}
 
     setenv_prefixes = (
         "Android-App/MobiInfer-Android/app/src/main/cpp/",
@@ -606,11 +664,17 @@ def run_diff_ratchet(
         if not is_cpp_file(path):
             continue
 
-        code = strip_string_literals(strip_line_comments(dl.text))
+        flines = _load_file_lines(repo_root, path, cache)
+        stripped_flines = _load_stripped_file_lines(flines, path, stripped_cache)
+        if 1 <= dl.line_no <= len(stripped_flines):
+            raw_code_line = stripped_flines[dl.line_no - 1]
+        else:
+            raw_code_line = strip_line_comments(dl.text)
+
+        code = strip_string_literals(raw_code_line)
         if not code.strip():
             continue
 
-        flines = _load_file_lines(repo_root, path, cache)
         loc = f"{path}:{dl.line_no}"
         in_tests = is_test_path(path)
 
@@ -642,7 +706,7 @@ def run_diff_ratchet(
 
         # 3a. No new io_uring_setup / liburing in Android-reachable paths
         if not in_tests and path.startswith(android_reachable_prefixes) and IO_URING_RE.search(code):
-            ctx_before = _context_window(flines, dl.line_no, before=40, after=0)
+            ctx_before = _context_window(stripped_flines, dl.line_no, before=40, after=0)
             if path.startswith("Android-App/") or not NON_ANDROID_GUARD_RE.search(ctx_before):
                 violations.append(
                     Violation(
@@ -654,7 +718,7 @@ def run_diff_ratchet(
 
         # 3b. No new unguarded mallopt() without __ANDROID_API__ >= 26 or dlsym
         if not in_tests and path.startswith(android_reachable_prefixes) and MALLOPT_CALL_RE.search(code):
-            ctx = _context_window(flines, dl.line_no, before=40, after=5)
+            ctx = _context_window(stripped_flines, dl.line_no, before=40, after=5)
             guarded = bool(
                 ANDROID_API26_GUARD_RE.search(ctx)
                 or DLSYM_MALLOPT_RE.search(ctx)
@@ -682,8 +746,8 @@ def run_diff_ratchet(
                 )
 
         # 5. No new unchecked ggml_backend_sched_reserve() or reserve without reset
-        if not in_tests and SCHED_RESERVE_RE.search(code):
-            if _is_unchecked_sched_reserve(code, flines, dl.line_no):
+        if not in_tests and path not in SCHED_RESERVE_EXEMPT_FILES and SCHED_RESERVE_RE.search(code):
+            if _is_unchecked_sched_reserve(code, stripped_flines, dl.line_no):
                 violations.append(
                     Violation(
                         "diff_checked_sched_reserve",
@@ -691,7 +755,7 @@ def run_diff_ratchet(
                         "ggml_backend_sched_reserve() return value must be checked or assigned",
                     )
                 )
-            ctx_before = _context_window(flines, dl.line_no, before=40, after=0)
+            ctx_before = _context_window(stripped_flines, dl.line_no, before=40, after=0)
             if not SCHED_RESET_RE.search(ctx_before) and not _has_line_or_prev_comment(
                 dl.text, flines, dl.line_no, ALLOW_SCHED_RESERVE_RE
             ):
@@ -703,7 +767,7 @@ def run_diff_ratchet(
                     )
                 )
 
-        # 6. No new 32-bit `int nb = ... / qk` in ggml/src/ggml-quants.c
+        # 6. No new 32-bit `int nb = ... / qk` (or `QK*`) in ggml/src/ggml-quants.c
         if path == "ggml/src/ggml-quants.c" and QUANT_INT32_NB_RE.search(code):
             violations.append(
                 Violation(
@@ -720,7 +784,17 @@ def git_diff_against_base(repo_root: Path, base_ref: str) -> str:
     env = dict(os.environ)
     env["LC_ALL"] = "C.UTF-8"
     proc = subprocess.run(
-        ["git", "-C", str(repo_root), "diff", "-U0", "--no-color", f"{base_ref}...HEAD"],
+        [
+            "git",
+            "-C",
+            str(repo_root),
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "-U0",
+            "--no-color",
+            f"{base_ref}...HEAD",
+        ],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,

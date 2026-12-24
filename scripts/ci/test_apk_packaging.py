@@ -149,10 +149,28 @@ class ApkPackagingTests(unittest.TestCase):
                     "lib/arm64-v8a/libmobiinfer.so": b"not-an-elf",
                     "lib/arm64-v8a/libllama.so": _make_elf64_aarch64([0x4000], machine=62),
                     "lib/arm64-v8a/libggml-htp-v81.so": _make_elf64_aarch64([0x4000]),
+                    "lib/arm64-v8a/libggml-htp-v85.so": _make_elf64_aarch64(
+                        [0x4000], machine=apk_check.EM_QDSP6
+                    ),
                 },
             )
             errors, _ = apk_check.validate_apk_packaging(apk)
-            self.assertEqual(len(errors), 3)
+            self.assertEqual(len(errors), 4)
+            self.assertTrue(any("libggml-htp-v85.so" in e and "ELF32" in e for e in errors))
+
+    def test_corrupt_zip_entry_handled_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            apk = Path(td) / "corrupt-crc.apk"
+            with zipfile.ZipFile(apk, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("lib/arm64-v8a/libmobiinfer.so", _make_elf64_aarch64([0x4000]))
+                zf.writestr("lib/arm64-v8a/libllama.so", _make_elf64_aarch64([0x4000]))
+            # Flip a byte inside the compressed payload of the first entry to trigger CRC/zlib error.
+            raw = bytearray(apk.read_bytes())
+            # Local file header is 30 bytes + filename len (29 bytes for lib/arm64-v8a/libmobiinfer.so).
+            raw[60] ^= 0xFF
+            apk.write_bytes(bytes(raw))
+            errors, _ = apk_check.validate_apk_packaging(apk)
+            self.assertTrue(any("failed to read/decompress" in e for e in errors))
 
 
 if __name__ == "__main__":

@@ -258,10 +258,20 @@ class LlamaEngine {
 }
 """,
             )
-            hits = guards.check_llama_engine_jni_visibility(root)
-            self.assertEqual(len(hits), 1)
-            self.assertEqual(hits[0].rule, "llama_engine_jni_visibility")
-            self.assertTrue(hits[0].location.endswith(":4"))
+            _write(
+                root,
+                "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/ImageEngine.kt",
+                """package com.mobiinfer.demo
+class ImageEngine {
+    internal external fun badImageBridge(): Int
+}
+""",
+            )
+            hits = guards.check_kotlin_jni_visibility(root)
+            self.assertEqual(len(hits), 2)
+            self.assertTrue(all(h.rule == "kotlin_jni_visibility" for h in hits))
+            self.assertTrue(any("LlamaEngine.kt:4" in h.location for h in hits))
+            self.assertTrue(any("ImageEngine.kt:3" in h.location for h in hits))
 
     def test_recyclerview_in_scrollview_wrap_content_fails(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -413,6 +423,17 @@ class DiffRatchetTests(unittest.TestCase):
             hits_ok = self._run_diff(root, rel, body, 6, ["    this->synchronize();"])
             self.assertEqual(hits_ok, [])
 
+            # Deep inside a >650-line process_ubatch (>600 lines from header) must still be caught.
+            long_body = (
+                "int llama_context::process_ubatch(const llama_ubatch & ubatch) {\n"
+                + ("    int x = 0;\n" * 650)
+                + "    this->synchronize();\n"
+                + "    return 0;\n"
+                + "}\n"
+            )
+            hits_deep = self._run_diff(root, rel, long_body, 652, ["    this->synchronize();"])
+            self.assertEqual([h.rule for h in hits_deep], ["diff_no_sync_in_process_ubatch"])
+
     def test_sched_reserve_checked_and_reset(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -461,15 +482,91 @@ class DiffRatchetTests(unittest.TestCase):
                 [],
             )
 
+            # Pointer-deref assignment `*ok = ggml_backend_sched_reserve(...)` must NOT be dropped as a comment
+            ptr_no_reset = "*ok = ggml_backend_sched_reserve(sched, gf);\n"
+            hits_ptr = self._run_diff(root, rel, ptr_no_reset, 1, ["*ok = ggml_backend_sched_reserve(sched, gf);"])
+            self.assertEqual([h.rule for h in hits_ptr], ["diff_sched_reserve_needs_reset"])
+
+            ptr_with_reset = (
+                "ggml_backend_sched_reset(sched);\n"
+                "*ok = ggml_backend_sched_reserve(sched, gf);\n"
+            )
+            self.assertEqual(
+                self._run_diff(root, rel, ptr_with_reset, 2, ["*ok = ggml_backend_sched_reserve(sched, gf);"]),
+                [],
+            )
+
+            # ggml-backend.h and ggml-backend.cpp definitions/declarations are exempt
+            for exempt_path in ("ggml/include/ggml-backend.h", "ggml/src/ggml-backend.cpp"):
+                self.assertEqual(
+                    self._run_diff(
+                        root,
+                        exempt_path,
+                        "bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph);\n",
+                        1,
+                        ["bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph);"],
+                    ),
+                    [],
+                )
+
+    def test_multiline_block_comment_without_leading_star_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rel = "Android-App/MobiInfer-Android/app/src/main/cpp/llama_jni.cpp"
+            body = (
+                "/* Multi-line prose comment without leading asterisks:\n"
+                "   Previously called setenv(\"FOO\", \"1\", 1) and GGML_ABORT(\"old\").\n"
+                "   Now uses ScopedEnvGuard instead.\n"
+                "*/\n"
+            )
+            hits = self._run_diff(
+                root,
+                rel,
+                body,
+                2,
+                ['   Previously called setenv("FOO", "1", 1) and GGML_ABORT("old").'],
+            )
+            self.assertEqual(hits, [])
+
+    def test_diff_added_line_starting_with_plus_plus_space(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rel = "Android-App/MobiInfer-Android/app/src/main/cpp/llama_jni.cpp"
+            body = (
+                "++ count;\n"
+                'setenv("LEAK", "1", 1);\n'
+            )
+            _write(root, rel, body)
+            diff = (
+                f"diff --git a/{rel} b/{rel}\n"
+                f"--- a/{rel}\n"
+                f"+++ b/{rel}\n"
+                "@@ -1,0 +1,2 @@\n"
+                "+++ count;\n"
+                '+setenv("LEAK", "1", 1);\n'
+            )
+            parsed = guards.parse_added_diff_lines(diff)
+            self.assertEqual(len(parsed), 2)
+            self.assertEqual(parsed[0].path, rel)
+            self.assertEqual(parsed[0].text, "++ count;")
+            self.assertEqual(parsed[1].path, rel)
+            hits = guards.run_diff_ratchet(root, parsed)
+            self.assertEqual([h.rule for h in hits], ["diff_no_bare_setenv"])
+
     def test_quant_int32_nb_blocked(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             rel = "ggml/src/ggml-quants.c"
-            hits = self._run_diff(root, rel, "    const int nb = k / qk;\n", 1, ["    const int nb = k / qk;"])
-            self.assertEqual([h.rule for h in hits], ["diff_no_int32_quant_nb"])
+            for bad_line in (
+                "    const int nb = k / qk;",
+                "    const int nb = k / QK_K;",
+                "    int nb = k / QK8_0;",
+            ):
+                hits = self._run_diff(root, rel, bad_line + "\n", 1, [bad_line])
+                self.assertEqual([h.rule for h in hits], ["diff_no_int32_quant_nb"], bad_line)
 
             hits_ok = self._run_diff(
-                root, rel, "    const int64_t nb = k / qk;\n", 1, ["    const int64_t nb = k / qk;"]
+                root, rel, "    const int64_t nb = k / QK_K;\n", 1, ["    const int64_t nb = k / QK_K;"]
             )
             self.assertEqual(hits_ok, [])
 

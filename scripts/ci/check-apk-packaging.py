@@ -18,6 +18,7 @@ import collections
 import struct
 import sys
 import zipfile
+import zlib
 from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
 
@@ -132,16 +133,21 @@ def validate_apk_packaging(
                 errors.append(f"{name}: empty shared library (0 bytes)")
                 continue
 
-            raw = zf.read(item)
+            try:
+                raw = zf.read(item)
+            except (zipfile.BadZipFile, zlib.error) as exc:
+                errors.append(f"{name}: failed to read/decompress entry from APK: {exc}")
+                continue
             ei_class, e_machine, pt_load_aligns, parse_err = parse_elf_info(raw)
             if parse_err is not None:
                 errors.append(f"{name}: {parse_err}")
                 continue
 
             if name.startswith("libggml-htp-"):
-                if e_machine != EM_QDSP6:
+                if ei_class != ELFCLASS32 or e_machine != EM_QDSP6:
                     errors.append(
-                        f"{name}: expected Hexagon DSP skel (EM_QDSP6={EM_QDSP6}), got e_machine={e_machine}"
+                        f"{name}: expected ELF32 Hexagon DSP skel (class={ELFCLASS32}, machine={EM_QDSP6}), "
+                        f"got class={ei_class}, machine={e_machine}"
                     )
                 else:
                     stats["dsp_skel_count"] += 1
