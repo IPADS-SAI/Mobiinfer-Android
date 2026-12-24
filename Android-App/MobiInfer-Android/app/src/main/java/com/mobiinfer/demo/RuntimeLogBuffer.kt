@@ -108,7 +108,7 @@ object RuntimeLogBuffer {
     private val legacyParserError = Regex("""Failed to parse input at pos [0-9]+:""")
 
     // Legacy exceptions appended arbitrary multiline output. No later line boundary is trusted.
-    private fun redactParserTail(input: String): String {
+    internal fun redactParserTail(input: String): String {
         val marker = legacyParserError.find(input) ?: return input
         return input.substring(0, marker.range.last) + " [REDACTED]"
     }
