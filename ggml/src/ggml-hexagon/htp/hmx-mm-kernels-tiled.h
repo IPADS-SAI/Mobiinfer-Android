@@ -2287,6 +2287,146 @@ static inline void transfer_output_chunk_fp16_to_fp32(
     );
 }
 
+// Fused HMX FP16->FP32 + optional bias + register-resident 4-way ILP GELU store (0 HVX spills).
+static __attribute__((noinline)) void transfer_output_chunk_fp16_to_fp32_col_chunk_gelu(
+    float *restrict dst,
+    const float *restrict src2,
+    const __fp16 *restrict vtcm_src,
+    uint32_t start_row,
+    uint32_t n_rows,
+    uint32_t c_len,
+    uint32_t total_n_cols,
+    uint32_t dst_stride,
+    uint32_t src2_stride,
+    uint32_t dst_cols
+) {
+    const size_t tile_row_stride = hmx_ceil_div(total_n_cols, HTP_MM_HMX_TILE_N_COLS) * HTP_MM_HMX_TILE_N_ELMS;
+    const size_t limit_c         = hex_smin(c_len, dst_cols);
+    const size_t n_full_tiles    = limit_c / HTP_MM_HMX_TILE_N_COLS;
+    const size_t limit_c_aligned = n_full_tiles * HTP_MM_HMX_TILE_N_COLS;
+    const size_t tile_vstride    = HTP_MM_HMX_TILE_N_ELMS / 64;
+
+    const HVX_Vector v_neg10 = hvx_vec_splat_f32(-10.0f);
+    const HVX_Vector v_zero  = Q6_V_vzero();
+
+    for (size_t r = 0; r < n_rows; r += 2) {
+        const size_t r_idx0 = start_row + r;
+        const size_t r0     = r_idx0 / HTP_MM_HMX_TILE_N_ROWS;
+        const size_t r1     = (r_idx0 % HTP_MM_HMX_TILE_N_ROWS) / 2;
+        const HVX_Vector * restrict tile_ptr = (const HVX_Vector *) (vtcm_src + r0 * tile_row_stride) + r1;
+        float * restrict output_row0         = dst + r * dst_stride;
+        const bool has_r1                    = (r + 1 < n_rows);
+        float * restrict output_row1         = has_r1 ? (output_row0 + dst_stride) : NULL;
+        const float * restrict src2_row0     = src2 ? (src2 + r * src2_stride) : NULL;
+        const float * restrict src2_row1     = (src2 && has_r1) ? (src2_row0 + src2_stride) : NULL;
+
+        if (has_r1) {
+            size_t c0 = 0;
+            #pragma clang loop unroll(disable)
+            for (; c0 + 1 < n_full_tiles; c0 += 2) {
+                const size_t c_a = (c0 + 0) * HTP_MM_HMX_TILE_N_COLS;
+                const size_t c_b = (c0 + 1) * HTP_MM_HMX_TILE_N_COLS;
+                const HVX_VectorPair vp0 = hvx_vec_f16_to_f32_shuff(tile_ptr[0]);
+                const HVX_VectorPair vp1 = hvx_vec_f16_to_f32_shuff(tile_ptr[tile_vstride]);
+                tile_ptr += 2 * tile_vstride;
+
+                HVX_Vector v0a = Q6_V_lo_W(vp0);
+                HVX_Vector v0b = Q6_V_lo_W(vp1);
+                HVX_Vector v1a = Q6_V_hi_W(vp0);
+                HVX_Vector v1b = Q6_V_hi_W(vp1);
+                if (src2_row0) {
+                    const HVX_Vector b0a = hvx_vmemu(src2_row0 + c_a);
+                    const HVX_Vector b0b = hvx_vmemu(src2_row0 + c_b);
+                    v0a = hvx_vec_add_f32_f32(v0a, b0a);
+                    v0b = hvx_vec_add_f32_f32(v0b, b0b);
+                    if (src2_stride == 0) {
+                        v1a = hvx_vec_add_f32_f32(v1a, b0a);
+                        v1b = hvx_vec_add_f32_f32(v1b, b0b);
+                    } else {
+                        v1a = hvx_vec_add_f32_f32(v1a, hvx_vmemu(src2_row1 + c_a));
+                        v1b = hvx_vec_add_f32_f32(v1b, hvx_vmemu(src2_row1 + c_b));
+                    }
+                }
+                HVX_Vector s0, s1, s2, s3;
+                hvx_vec_gelu_sig_f32x4(v0a, v0b, v1a, v1b, &s0, &s1, &s2, &s3);
+                hvx_vmemu(output_row0 + c_a) = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(v0a, v_neg10), Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v0a, s0)), v_zero);
+                hvx_vmemu(output_row0 + c_b) = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(v0b, v_neg10), Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v0b, s1)), v_zero);
+                hvx_vmemu(output_row1 + c_a) = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(v1a, v_neg10), Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v1a, s2)), v_zero);
+                hvx_vmemu(output_row1 + c_b) = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(v1b, v_neg10), Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v1b, s3)), v_zero);
+            }
+            if (c0 < n_full_tiles) {
+                const size_t c = c0 * HTP_MM_HMX_TILE_N_COLS;
+                const HVX_VectorPair vp = hvx_vec_f16_to_f32_shuff(*tile_ptr);
+                tile_ptr += tile_vstride;
+
+                HVX_Vector v0 = Q6_V_lo_W(vp);
+                HVX_Vector v1 = Q6_V_hi_W(vp);
+                if (src2_row0) {
+                    const HVX_Vector b0 = hvx_vmemu(src2_row0 + c);
+                    v0 = hvx_vec_add_f32_f32(v0, b0);
+                    v1 = hvx_vec_add_f32_f32(v1, (src2_stride == 0) ? b0 : hvx_vmemu(src2_row1 + c));
+                }
+                hvx_vmemu(output_row0 + c) = hvx_vec_gelu_f32(v0);
+                hvx_vmemu(output_row1 + c) = hvx_vec_gelu_f32(v1);
+            }
+        } else {
+            size_t c0 = 0;
+            #pragma clang loop unroll(disable)
+            for (; c0 + 3 < n_full_tiles; c0 += 4) {
+                const size_t c_0 = (c0 + 0) * HTP_MM_HMX_TILE_N_COLS;
+                const size_t c_1 = (c0 + 1) * HTP_MM_HMX_TILE_N_COLS;
+                const size_t c_2 = (c0 + 2) * HTP_MM_HMX_TILE_N_COLS;
+                const size_t c_3 = (c0 + 3) * HTP_MM_HMX_TILE_N_COLS;
+                HVX_Vector v0 = Q6_V_lo_W(hvx_vec_f16_to_f32_shuff(tile_ptr[0 * tile_vstride]));
+                HVX_Vector v1 = Q6_V_lo_W(hvx_vec_f16_to_f32_shuff(tile_ptr[1 * tile_vstride]));
+                HVX_Vector v2 = Q6_V_lo_W(hvx_vec_f16_to_f32_shuff(tile_ptr[2 * tile_vstride]));
+                HVX_Vector v3 = Q6_V_lo_W(hvx_vec_f16_to_f32_shuff(tile_ptr[3 * tile_vstride]));
+                tile_ptr += 4 * tile_vstride;
+                if (src2_row0) {
+                    v0 = hvx_vec_add_f32_f32(v0, hvx_vmemu(src2_row0 + c_0));
+                    v1 = hvx_vec_add_f32_f32(v1, hvx_vmemu(src2_row0 + c_1));
+                    v2 = hvx_vec_add_f32_f32(v2, hvx_vmemu(src2_row0 + c_2));
+                    v3 = hvx_vec_add_f32_f32(v3, hvx_vmemu(src2_row0 + c_3));
+                }
+                HVX_Vector s0, s1, s2, s3;
+                hvx_vec_gelu_sig_f32x4(v0, v1, v2, v3, &s0, &s1, &s2, &s3);
+                hvx_vmemu(output_row0 + c_0) = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(v0, v_neg10), Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v0, s0)), v_zero);
+                hvx_vmemu(output_row0 + c_1) = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(v1, v_neg10), Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v1, s1)), v_zero);
+                hvx_vmemu(output_row0 + c_2) = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(v2, v_neg10), Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v2, s2)), v_zero);
+                hvx_vmemu(output_row0 + c_3) = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(v3, v_neg10), Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v3, s3)), v_zero);
+            }
+            for (; c0 < n_full_tiles; ++c0) {
+                const size_t c = c0 * HTP_MM_HMX_TILE_N_COLS;
+                HVX_Vector v0 = Q6_V_lo_W(hvx_vec_f16_to_f32_shuff(*tile_ptr));
+                tile_ptr += tile_vstride;
+                if (src2_row0) {
+                    v0 = hvx_vec_add_f32_f32(v0, hvx_vmemu(src2_row0 + c));
+                }
+                hvx_vmemu(output_row0 + c) = hvx_vec_gelu_f32(v0);
+            }
+        }
+
+        if (limit_c_aligned < limit_c) {
+            const size_t valid_c = limit_c - limit_c_aligned;
+            const HVX_VectorPair vp = hvx_vec_f16_to_f32_shuff(*tile_ptr);
+
+            HVX_Vector v_out0 = Q6_V_lo_W(vp);
+            if (src2_row0) {
+                v_out0 = hvx_vec_add_f32_f32(v_out0, hvx_vmemu(src2_row0 + limit_c_aligned));
+            }
+            hvx_vec_store_u(output_row0 + limit_c_aligned, valid_c * sizeof(float), hvx_vec_gelu_f32(v_out0));
+
+            if (has_r1) {
+                HVX_Vector v_out1 = Q6_V_hi_W(vp);
+                if (src2_row1) {
+                    v_out1 = hvx_vec_add_f32_f32(v_out1, hvx_vmemu(src2_row1 + limit_c_aligned));
+                }
+                hvx_vec_store_u(output_row1 + limit_c_aligned, valid_c * sizeof(float), hvx_vec_gelu_f32(v_out1));
+            }
+        }
+    }
+}
+
 typedef struct {
     const __fp16  *vtcm_src;
     float         *dst;
@@ -2298,6 +2438,7 @@ typedef struct {
     uint32_t       dst_stride;  // DDR row stride
     uint32_t       src2_stride; // DDR row stride for residual
     uint32_t       dst_cols;    // Actual output columns
+    bool           apply_gelu;
 } output_transfer_task_state_t;
 
 // activations : fp32 -> fp16

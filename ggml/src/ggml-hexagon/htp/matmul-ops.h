@@ -116,6 +116,7 @@ struct htp_q8_compact_b128 {
 #define HTP_MM_VARIANT_FFN_SWIGLU_SGATE 6 // MUL_MAT_NX:  src0..3 + src4=gate_inp_w -> dst0=ffn, dst1=sigmoid(gate_inp_w@act)
 #define HTP_MM_VARIANT_SLAB_NX_COLOCATED 7 // MUL_MAT_ID_SLAB_NX (K=2..8): src0=w0_a, src1=act, src2=ids, src3..3+K-2=peers_a; op_params[4..4+K-1]=int32 byte offset w_b[c]-w_a[c] within shared chunk buffer
 #define HTP_MM_VARIANT_SWIGLU_MMID_COLOCATED 8 // MUL_MAT_ID_SLAB_N (K=8): src0=w0, src1=gate, src2=ids, src3..9=w1..w7; op_params[4..5]=int64 byte offset (up-gate) within shared buffer (same shape/type/strides); op_params[6]=DSP-local VTCM-pin flag for up
+#define HTP_MM_VARIANT_GELU             9 // MUL_MAT / MUL_MAT_ADD (HMX 2D): dst = gelu(w @ act [+ bias])
 
 static inline void htp_mm_pack_i64_params(int32_t params[HTP_OP_MAX_PARAMS], uint32_t base_idx, int64_t val) {
     const uint64_t u = (uint64_t) val;
