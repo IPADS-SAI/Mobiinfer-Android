@@ -442,7 +442,14 @@ object LocaleManager {
             LocaleListCompat.forLanguageTags(languageTag)
         }
         return try {
-            if (AppCompatDelegate.getApplicationLocales().toLanguageTags() != target.toLanguageTags()) {
+            val currentTags = AppCompatDelegate.getApplicationLocales().toLanguageTags()
+            val targetTags = target.toLanguageTags()
+            // On API < 33 with autoStoreLocales enabled, getApplicationLocales() can
+            // return empty at cold startup before AppCompat reads its persisted XML
+            // store. When clearing to System default (""), always invoke
+            // setApplicationLocales(empty) so any previously auto-stored locale is
+            // explicitly wiped rather than surviving an Android 12 -> 13 upgrade.
+            if (currentTags != targetTags || languageTag.isEmpty()) {
                 AppCompatDelegate.setApplicationLocales(target)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     PlatformWriteResult.FAILED

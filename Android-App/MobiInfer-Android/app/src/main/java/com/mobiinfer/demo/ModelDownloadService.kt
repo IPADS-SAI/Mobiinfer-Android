@@ -146,24 +146,14 @@ class ModelDownloadService : Service() {
                 Log.e(TAG, "Download failed", e)
                 if (activeStartId == startId) {
                     val locCtx = LocaleManager.localizedContext(this@ModelDownloadService)
-                    val genericFail = locCtx.getString(R.string.download_failed_generic)
-                    val reason = if (DownloadCleanupHelper.isOutOfSpaceError(e)) {
-                        locCtx.getString(R.string.download_failed_out_of_space)
-                    } else {
-                        AppErrorFormatter.formatThrowable(
-                            context = locCtx,
-                            throwable = e,
-                            fallbackRes = R.string.download_failed_generic,
-                            includeDetail = false,
-                        )
+                    val appError = when {
+                        DownloadCleanupHelper.isOutOfSpaceError(e) -> AppError.DownloadOutOfSpace
+                        else -> AppErrorFormatter.findAppError(e)
+                            ?: AppError.DownloadFailed(e.message?.trim()?.takeIf { it.isNotEmpty() })
                     }
-                    ModelDownloadController.markFailed(modelId, reason)
-                    val notificationText = if (reason == genericFail) {
-                        genericFail
-                    } else {
-                        locCtx.getString(R.string.download_failed, reason)
-                    }
-                    updateNotification(notificationText)
+                    val reason = AppErrorFormatter.format(locCtx, appError, includeDetail = false)
+                    ModelDownloadController.markFailed(modelId, reason, appError)
+                    updateNotification(AppErrorFormatter.formatDownloadFailure(locCtx, appError, reason))
                 }
             } finally {
                 // A paused job can finish after a new start for the same ID.
@@ -355,7 +345,11 @@ object ModelDownloadController {
         data class Paused(val modelId: String, val progress: LlamaEngine.Companion.DownloadProgress) : Status()
         data class Completed(val modelId: String) : Status()
         data class Cancelled(val modelId: String) : Status()
-        data class Failed(val modelId: String, val message: String) : Status()
+        data class Failed(
+            val modelId: String,
+            val message: String,
+            val error: AppError? = null,
+        ) : Status()
 
         /**
          * A start request was dropped because [runningModelId] is already
@@ -394,8 +388,8 @@ object ModelDownloadController {
         _status.value = Status.Completed(modelId)
     }
 
-    internal fun markFailed(modelId: String, reason: String) {
-        _status.value = Status.Failed(modelId, reason)
+    internal fun markFailed(modelId: String, reason: String, error: AppError? = null) {
+        _status.value = Status.Failed(modelId, reason, error)
     }
 
     internal fun markPaused(modelId: String, progress: LlamaEngine.Companion.DownloadProgress) {

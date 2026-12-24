@@ -218,9 +218,12 @@ class MainActivity : AppCompatActivity() {
     private var messageIdCounter = 1L
     private val messages = mutableListOf<ChatMessage>()
     private val localeSync = LocaleSyncDelegate { activity ->
-        Intent(activity, MainActivity::class.java).apply {
-            currentConversationId?.let { putExtra(EXTRA_RESTORE_CONVERSATION_ID, it) }
-        }
+        // Store the active conversation ID in a process-local atomic slot rather
+        // than an Intent extra because MainActivity is exported.
+        pendingLocaleRestoreConversationId.set(
+            currentConversationId?.takeIf { ConversationStore.isValidConversationId(it) }
+        )
+        Intent(activity, MainActivity::class.java)
     }
     private var engineStateObserverJob: Job? = null
     private var localApiCapsuleObserverJob: Job? = null
@@ -447,10 +450,12 @@ class MainActivity : AppCompatActivity() {
         syncSelectedModelUi()
         setupRecyclerView()
 
-        val restoredConversation = savedInstanceState?.getString(STATE_CURRENT_CONVERSATION)
-            ?: intent?.getStringExtra(EXTRA_RESTORE_CONVERSATION_ID)
+        val restoredConversation = (
+            savedInstanceState?.getString(STATE_CURRENT_CONVERSATION)
+                ?: pendingLocaleRestoreConversationId.getAndSet(null)
+            )?.takeIf { ConversationStore.isValidConversationId(it) }
         if (restoredConversation != null) {
-            // Activity recreation (rotation / locale restart / process restore): keep the chat.
+            // Activity recreation (rotation / trusted locale restart / process restore): keep the chat.
             openConversation(restoredConversation, restoreContext = true)
         } else {
             // Fresh launch: always begin a new conversation.  It stays a draft
@@ -976,7 +981,11 @@ class MainActivity : AppCompatActivity() {
                     }
                     return@launch
                 }
-                engine.resetAndRestoreConversation(turns)
+                engine.resetAndRestoreConversation(
+                    turns = turns,
+                    systemPrompt = chatSystemPrompt(),
+                    toolEnabled = toolEnabled,
+                )
                 withContext(Dispatchers.Main) { refreshConversationList() }
             } catch (e: CancellationException) {
                 throw e
@@ -997,7 +1006,6 @@ class MainActivity : AppCompatActivity() {
 
     private fun startNewConversation() {
         openConversation(ConversationStore.newDraftId(), restoreContext = false, isFreshDraft = true)
-        clearEngineContext()
         drawerLayout.closeDrawers()
     }
 
@@ -2439,7 +2447,7 @@ class MainActivity : AppCompatActivity() {
         val reason = AppErrorFormatter.formatThrowable(
             context = this,
             throwable = error,
-            fallbackRes = R.string.error_native_lib_incompatible,
+            fallbackRes = R.string.error_model_load_generic,
             includeDetail = false,
         )
         val detail = getString(R.string.toast_model_load_failed, reason)
@@ -3257,7 +3265,7 @@ class MainActivity : AppCompatActivity() {
                     val msg = AppErrorFormatter.formatThrowable(
                         context = this@MainActivity,
                         throwable = e,
-                        fallbackRes = R.string.error_native_lib_incompatible,
+                        fallbackRes = R.string.error_backend_preflight_failed,
                         includeDetail = false,
                     )
                     Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
@@ -3319,7 +3327,11 @@ class MainActivity : AppCompatActivity() {
                             updateDownloadPrompt(downloading = false)
                             Toast.makeText(
                                 this@MainActivity,
-                                getString(R.string.download_failed, status.message),
+                                AppErrorFormatter.formatDownloadFailure(
+                                    context = this@MainActivity,
+                                    error = status.error,
+                                    fallbackMessage = status.message,
+                                ),
                                 Toast.LENGTH_LONG
                             ).show()
                             pendingPrompt?.let { etInput.setText(it) }
@@ -4255,7 +4267,9 @@ class MainActivity : AppCompatActivity() {
         private var activeInstanceCount = 0
         private const val STREAM_PERSIST_INTERVAL_MS = 1000L
         private const val STATE_CURRENT_CONVERSATION = "state_current_conversation"
-        private const val EXTRA_RESTORE_CONVERSATION_ID = "extra_restore_conversation_id"
+        // Process-local handoff for trusted locale restarts (never read from external Intents).
+        private val pendingLocaleRestoreConversationId =
+            java.util.concurrent.atomic.AtomicReference<String?>(null)
         private const val KEY_IMAGE_PROMPTS = "recent_image_prompts"
         private const val MAX_IMAGE_PROMPTS = 10
     }

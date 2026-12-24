@@ -2811,6 +2811,44 @@ class LlamaEngine private constructor(
      * and applies [prompt] inside a single [llamaDispatcher] critical section so
      * no concurrent send/image/restore call can interleave between reset and prompt.
      */
+    /**
+     * Resets both native and server-first contexts and installs tool schemas
+     * and [prompt] while holding [llamaDispatcher].
+     */
+    private fun applySystemPromptLocked(prompt: String, toolEnabled: Boolean) {
+        fullReset()
+        appliedSystemPrompt = null
+        serverFirstBridge.reset(clearSystemPrompt = true, clearToolSchemas = true)
+        pendingNativeImages.clear()
+        lastServerTurnMetrics = null
+        nativeHistorySyncedWithBridge = true
+        val template = try {
+            chatTemplateNative()?.takeIf { it.isNotBlank() }
+        } catch (_: Exception) {
+            null
+        }
+        val schemasJson = if (SystemPrompts.templateSupportsTools(template)) {
+            SystemPrompts.toolSchemasJson(toolEnabled)
+        } else {
+            null
+        }
+        serverFirstBridge.setToolSchemas(schemasJson)
+        try {
+            setToolSchemasNative(schemasJson)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "setToolSchemas failed", e)
+        }
+        if (prompt.isNotBlank()) processSystemPrompt(prompt).let { result ->
+            if (result != 0) {
+                throw RuntimeException("Failed to process system prompt: $result")
+            }
+        }
+        appliedSystemPrompt = prompt
+        serverFirstBridge.setSystemPrompt(prompt)
+    }
+
     suspend fun resetContextWithSystemPrompt(prompt: String, toolEnabled: Boolean) =
         withContext(llamaDispatcher) {
             check(isReady) {
@@ -2819,37 +2857,7 @@ class LlamaEngine private constructor(
             _readyForSystemPrompt = false
             _state.value = LlamaState.ProcessingSystemPrompt
             try {
-                fullReset()
-                appliedSystemPrompt = null
-                serverFirstBridge.reset(clearSystemPrompt = true, clearToolSchemas = true)
-                pendingNativeImages.clear()
-                lastServerTurnMetrics = null
-                nativeHistorySyncedWithBridge = true
-                val template = try {
-                    chatTemplateNative()?.takeIf { it.isNotBlank() }
-                } catch (_: Exception) {
-                    null
-                }
-                val schemasJson = if (SystemPrompts.templateSupportsTools(template)) {
-                    SystemPrompts.toolSchemasJson(toolEnabled)
-                } else {
-                    null
-                }
-                serverFirstBridge.setToolSchemas(schemasJson)
-                try {
-                    setToolSchemasNative(schemasJson)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Log.w(TAG, "setToolSchemas failed", e)
-                }
-                if (prompt.isNotBlank()) processSystemPrompt(prompt).let { result ->
-                    if (result != 0) {
-                        throw RuntimeException("Failed to process system prompt: $result")
-                    }
-                }
-                appliedSystemPrompt = prompt
-                serverFirstBridge.setSystemPrompt(prompt)
+                applySystemPromptLocked(prompt, toolEnabled)
                 _state.value = LlamaState.ModelReady
                 Log.i(TAG, "Context reset and system prompt applied")
             } catch (e: Exception) {
@@ -2862,11 +2870,16 @@ class LlamaEngine private constructor(
         }
 
     /**
-     * Atomically resets the context and restores [turns] inside a single
+     * Atomically resets the context, optionally installs the active localized
+     * [systemPrompt] and tool schemas, and restores [turns] inside a single
      * [llamaDispatcher] critical section so no concurrent prompt/image/reset
-     * can interleave.
+     * can interleave and restored turns always see the active system prompt.
      */
-    suspend fun resetAndRestoreConversation(turns: List<ChatHistoryTurn>) =
+    suspend fun resetAndRestoreConversation(
+        turns: List<ChatHistoryTurn>,
+        systemPrompt: String? = null,
+        toolEnabled: Boolean = false,
+    ) =
         withContext(llamaDispatcher) {
             check(isReady) {
                 "Cannot restore conversation in ${_state.value.javaClass.simpleName}"
@@ -2874,8 +2887,12 @@ class LlamaEngine private constructor(
             _readyForSystemPrompt = false
             _state.value = LlamaState.ProcessingSystemPrompt
             try {
-                fullReset()
-                appliedSystemPrompt = null
+                if (systemPrompt != null) {
+                    applySystemPromptLocked(systemPrompt, toolEnabled)
+                } else {
+                    fullReset()
+                    appliedSystemPrompt = null
+                }
                 restoreTurnsLocked(turns)
                 _state.value = LlamaState.ModelReady
             } catch (e: Exception) {

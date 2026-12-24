@@ -107,32 +107,69 @@ class TextIsolationAndHintsTest {
     }
 
     @Test
-    fun conversationTitlePreservesCustomRenamesAndDistinguishesLegacyUntitled() {
-        val untitledBlank = ConversationMeta("1", "", 0L, 0L, customTitle = false)
-        val legacyUntitled = ConversationMeta("2", "\u65B0\u5BF9\u8BDD", 0L, 0L, customTitle = false)
-        val customSameText = ConversationMeta("3", "\u65B0\u5BF9\u8BDD", 0L, 0L, customTitle = true)
-        val customRenamed = ConversationMeta("4", "My Custom Chat", 0L, 0L, customTitle = true)
+    fun conversationIdValidationRejectsPathTraversal() {
+        assertTrue(ConversationStore.isValidConversationId("550e8400-e29b-41d4-a716-446655440000"))
+        assertTrue(ConversationStore.isValidConversationId("conv_123.draft"))
+        assertFalse(ConversationStore.isValidConversationId(null))
+        assertFalse(ConversationStore.isValidConversationId(""))
+        assertFalse(ConversationStore.isValidConversationId("."))
+        assertFalse(ConversationStore.isValidConversationId(".."))
+        assertFalse(ConversationStore.isValidConversationId("../shared_prefs"))
+        assertFalse(ConversationStore.isValidConversationId("a/b"))
+        assertFalse(ConversationStore.isValidConversationId("a\\b"))
+    }
+
+    @Test
+    fun conversationTitlePreservesLegacyRenamesAndAutoDerivedChineseText() {
+        val untitledBlank = ConversationMeta("1", "", 0L, 0L, ConversationTitleSource.UNTITLED)
+        val legacyUntitled = ConversationMeta(
+            "2",
+            "",
+            0L,
+            0L,
+            ConversationStore.parseStoredTitleSource(null, "\u65B0\u5BF9\u8BDD", false),
+        )
+        val legacyManual = ConversationMeta(
+            "3",
+            "Project X",
+            0L,
+            0L,
+            ConversationStore.parseStoredTitleSource(null, "Project X", false),
+        )
+        val customSameText = ConversationMeta("4", "\u65B0\u5BF9\u8BDD", 0L, 0L, ConversationTitleSource.CUSTOM)
+        val customRenamed = ConversationMeta("5", "My Custom Chat", 0L, 0L, ConversationTitleSource.CUSTOM)
 
         assertTrue(ConversationStore.isUntitled(untitledBlank))
         assertTrue(ConversationStore.isUntitled(legacyUntitled))
+        assertEquals(ConversationTitleSource.LEGACY, legacyManual.titleSource)
+        assertFalse(ConversationStore.isUntitled(legacyManual))
         assertFalse(ConversationStore.isUntitled(customSameText))
         assertFalse(ConversationStore.isUntitled(customRenamed))
 
         assertEquals("New chat", ConversationStore.displayTitle(untitledBlank, "New chat"))
         assertEquals("Neuer Chat", ConversationStore.displayTitle(legacyUntitled, "Neuer Chat"))
+        assertEquals("Project X", ConversationStore.displayTitle(legacyManual, "New chat"))
         assertEquals("\u65B0\u5BF9\u8BDD", ConversationStore.displayTitle(customSameText, "New chat"))
         assertEquals("My Custom Chat", ConversationStore.displayTitle(customRenamed, "New chat"))
 
-        // Appending new user messages must NOT overwrite a manual custom rename.
-        val msgs = listOf(ChatMessage.UserMessage(id = 1L, text = "First user question"))
-        val (preservedTitle, preservedCustom) = ConversationStore.resolveTitleOnSave(customRenamed, msgs)
-        assertEquals("My Custom Chat", preservedTitle)
-        assertTrue(preservedCustom)
+        // Appending new user messages must NOT overwrite a legacy or custom title.
+        val msgs = listOf(ChatMessage.UserMessage(id = 1L, text = "Hello"))
+        val (preservedLegacy, legacySrc) = ConversationStore.resolveTitleOnSave(legacyManual, msgs)
+        assertEquals("Project X", preservedLegacy)
+        assertEquals(ConversationTitleSource.LEGACY, legacySrc)
 
-        // Untitled conversations still auto-derive from the first user turn.
-        val (derivedTitle, derivedCustom) = ConversationStore.resolveTitleOnSave(untitledBlank, msgs)
-        assertEquals("First user question", derivedTitle)
-        assertFalse(derivedCustom)
+        val (preservedCustom, customSrc) = ConversationStore.resolveTitleOnSave(customRenamed, msgs)
+        assertEquals("My Custom Chat", preservedCustom)
+        assertEquals(ConversationTitleSource.CUSTOM, customSrc)
+
+        // A legitimate first user message equal to "新对话" is promoted to AUTO and NOT treated as untitled!
+        val chineseFirstMsg = listOf(ChatMessage.UserMessage(id = 2L, text = "\u65B0\u5BF9\u8BDD"))
+        val (derivedTitle, derivedSrc) = ConversationStore.resolveTitleOnSave(untitledBlank, chineseFirstMsg)
+        assertEquals("\u65B0\u5BF9\u8BDD", derivedTitle)
+        assertEquals(ConversationTitleSource.AUTO, derivedSrc)
+        val autoMeta = ConversationMeta("6", derivedTitle, 0L, 0L, derivedSrc)
+        assertFalse(ConversationStore.isUntitled(autoMeta))
+        assertEquals("\u65B0\u5BF9\u8BDD", ConversationStore.displayTitle(autoMeta, "New chat"))
     }
 
     @Test

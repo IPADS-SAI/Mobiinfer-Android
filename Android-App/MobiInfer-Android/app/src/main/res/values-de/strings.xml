@@ -673,6 +673,8 @@
     <string name="error_download_locked_other_process">Dieses Modell wird bereits in einem anderen Prozess heruntergeladen. Bitte später erneut versuchen.</string>
     <string name="error_native_lib_incompatible">Lokale Inferenzbibliothek konnte nicht geladen werden. Bitte APK und Gerätekompatibilität prüfen.</string>
     <string name="error_native_call_timed_out">Ein nativer Aufruf hat das Zeitlimit überschritten. Bitte App neu starten, bevor ein Modell geladen wird.</string>
+    <string name="error_model_load_generic">Modell konnte nicht geladen werden.</string>
+    <string name="error_backend_preflight_failed">Inferenz-Backend konnte nicht vorbereitet werden.</string>
     <string name="error_image_generation_cancelled">Bilderzeugung wurde abgebrochen.</string>
     <string name="download_failed_generic">Download fehlgeschlagen</string>
 </resources>

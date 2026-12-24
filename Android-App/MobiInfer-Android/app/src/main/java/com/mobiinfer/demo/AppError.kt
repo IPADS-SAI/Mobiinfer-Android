@@ -12,6 +12,8 @@ import androidx.annotation.StringRes
  */
 sealed class AppError(val technicalDetail: String? = null) {
     data object DownloadLockedByOtherProcess : AppError("download locked by another process")
+    data object DownloadOutOfSpace : AppError("out of storage space")
+    data class DownloadFailed(val detail: String? = null) : AppError(detail)
     data object NativeLibraryIncompatible : AppError("native inference library incompatible")
     data object NativeCallTimedOut : AppError("native call timed out")
     data class ImageEngineInitFailed(val detail: String? = null) : AppError(detail)
@@ -32,6 +34,8 @@ object AppErrorFormatter {
     @StringRes
     fun messageRes(error: AppError): Int = when (error) {
         AppError.DownloadLockedByOtherProcess -> R.string.error_download_locked_other_process
+        AppError.DownloadOutOfSpace -> R.string.download_failed_out_of_space
+        is AppError.DownloadFailed -> R.string.download_failed_generic
         AppError.NativeLibraryIncompatible -> R.string.error_native_lib_incompatible
         AppError.NativeCallTimedOut -> R.string.error_native_call_timed_out
         is AppError.ImageEngineInitFailed -> R.string.image_load_failed
@@ -43,6 +47,38 @@ object AppErrorFormatter {
         val base = context.getString(messageRes(error))
         val detail = error.technicalDetail?.trim().orEmpty()
         return if (includeDetail && detail.isNotEmpty() && detail != base) "$base ($detail)" else base
+    }
+
+    /**
+     * Formats a download failure for Activity toasts and notifications using
+     * the caller's live localized [context], avoiding duplicated
+     * `"Download failed: Download failed"` phrasing.
+     */
+    fun formatDownloadFailure(
+        context: Context,
+        error: AppError?,
+        fallbackMessage: String? = null,
+    ): String {
+        val generic = context.getString(R.string.download_failed_generic)
+        if (error != null) {
+            return when (error) {
+                is AppError.DownloadFailed -> {
+                    val detail = error.detail?.trim().orEmpty()
+                    if (detail.isEmpty() || detail == generic) {
+                        generic
+                    } else {
+                        context.getString(R.string.download_failed, detail)
+                    }
+                }
+                else -> context.getString(R.string.download_failed, context.getString(messageRes(error)))
+            }
+        }
+        val raw = fallbackMessage?.trim().orEmpty()
+        return if (raw.isEmpty() || raw == generic) {
+            generic
+        } else {
+            context.getString(R.string.download_failed, raw)
+        }
     }
 
     fun formatThrowable(

@@ -28,14 +28,34 @@ data class ChatHistoryTurn(
     val imageUris: List<String> = emptyList()
 )
 
+/** Provenance of a conversation's stored title. */
+enum class ConversationTitleSource(val wire: String) {
+    /** Empty placeholder; renders localized `R.string.default_conversation_title`. */
+    UNTITLED("untitled"),
+    /** Derived automatically from the first user turn (even if text equals `"新对话"`). */
+    AUTO("auto"),
+    /** Explicitly renamed by the user. */
+    CUSTOM("custom"),
+    /** Loaded from a pre-`titleSource` index entry with a non-placeholder title; preserved on append. */
+    LEGACY("legacy");
+
+    companion object {
+        fun fromWire(value: String?): ConversationTitleSource? =
+            entries.firstOrNull { it.wire == value }
+    }
+}
+
 /** Lightweight list entry shown in the conversation drawer. */
 data class ConversationMeta(
     val id: String,
     val title: String,
     val createdAt: Long,
     val updatedAt: Long,
-    val customTitle: Boolean = false,
-)
+    val titleSource: ConversationTitleSource = ConversationTitleSource.UNTITLED,
+) {
+    val customTitle: Boolean
+        get() = titleSource == ConversationTitleSource.CUSTOM
+}
 
 /**
  * Disk-backed conversation history. Each conversation is a directory under
@@ -59,15 +79,21 @@ object ConversationStore {
     private const val TITLE_MAX = 24
     private const val DECODE_MAX_DIM = 1024
 
-    /**
-     * Returns `true` when [meta] has no user-authored or auto-derived title
-     * (blank sentinel, or legacy pre-localization `"新对话"` not explicitly
-     * marked as a custom user rename).
-     */
-    fun isUntitled(meta: ConversationMeta): Boolean {
-        val trimmed = meta.title.trim()
-        return trimmed.isEmpty() || (!meta.customTitle && trimmed == LEGACY_UNTITLED_TITLE)
+    // Strict single-segment filename allowlist to prevent path traversal if an
+    // external caller ever supplies a malformed conversation ID.
+    private val VALID_ID_REGEX = Regex("^[A-Za-z0-9._-]{1,128}$")
+
+    fun isValidConversationId(id: String?): Boolean {
+        if (id.isNullOrEmpty() || id == "." || id == "..") return false
+        return VALID_ID_REGEX.matches(id)
     }
+
+    /**
+     * Returns `true` when [meta] has no user-authored, legacy, or auto-derived
+     * title and should render the localized default conversation title.
+     */
+    fun isUntitled(meta: ConversationMeta): Boolean =
+        meta.titleSource == ConversationTitleSource.UNTITLED || meta.title.trim().isEmpty()
 
     /**
      * Resolves a stored [ConversationMeta.title] into user-visible text, mapping
@@ -76,24 +102,50 @@ object ConversationStore {
     fun displayTitle(meta: ConversationMeta, defaultTitle: String): String =
         if (isUntitled(meta)) defaultTitle else meta.title.trim()
 
-    fun displayTitle(storedTitle: String?, defaultTitle: String, customTitle: Boolean = false): String {
+    fun displayTitle(
+        storedTitle: String?,
+        defaultTitle: String,
+        titleSource: ConversationTitleSource = ConversationTitleSource.LEGACY,
+    ): String {
         val trimmed = storedTitle?.trim().orEmpty()
-        return if (trimmed.isEmpty() || (!customTitle && trimmed == LEGACY_UNTITLED_TITLE)) defaultTitle else trimmed
+        return if (titleSource == ConversationTitleSource.UNTITLED || trimmed.isEmpty()) {
+            defaultTitle
+        } else {
+            trimmed
+        }
     }
 
     internal fun resolveTitleOnSave(
         existing: ConversationMeta?,
         messages: List<ChatMessage>,
-    ): Pair<String, Boolean> {
-        if (existing != null && existing.customTitle && existing.title.isNotBlank()) {
-            return existing.title to true
+    ): Pair<String, ConversationTitleSource> {
+        if (existing != null &&
+            existing.titleSource != ConversationTitleSource.UNTITLED &&
+            existing.title.isNotBlank()
+        ) {
+            return existing.title to existing.titleSource
         }
         val auto = autoTitle(messages)
-        if (auto != null) {
-            return auto to false
+        return if (auto != null) {
+            auto to ConversationTitleSource.AUTO
+        } else {
+            UNTITLED_SENTINEL to ConversationTitleSource.UNTITLED
         }
-        val existingTitle = existing?.title ?: UNTITLED_SENTINEL
-        return existingTitle to (existing?.customTitle == true)
+    }
+
+    internal fun parseStoredTitleSource(
+        storedWire: String?,
+        storedTitle: String,
+        legacyCustomFlag: Boolean,
+    ): ConversationTitleSource {
+        ConversationTitleSource.fromWire(storedWire)?.let { return it }
+        if (legacyCustomFlag && storedTitle.isNotBlank()) return ConversationTitleSource.CUSTOM
+        val trimmed = storedTitle.trim()
+        return if (trimmed.isEmpty() || trimmed == LEGACY_UNTITLED_TITLE) {
+            ConversationTitleSource.UNTITLED
+        } else {
+            ConversationTitleSource.LEGACY
+        }
     }
 
     /**
@@ -113,7 +165,13 @@ object ConversationStore {
 
     private fun root(context: Context): File = File(context.filesDir, DIR).apply { mkdirs() }
 
-    private fun dirFor(context: Context, id: String): File = File(root(context), id)
+    private fun dirFor(context: Context, id: String): File {
+        require(isValidConversationId(id)) { "Invalid conversation id" }
+        val base = root(context).canonicalFile
+        val candidate = File(base, id).canonicalFile
+        require(candidate.parentFile == base) { "Conversation path escapes storage root" }
+        return candidate
+    }
 
     private fun messagesFile(context: Context, id: String): File = File(dirFor(context, id), MESSAGES_FILE)
 
@@ -149,13 +207,21 @@ object ConversationStore {
                 val arr = json.optJSONArray("conversations") ?: JSONArray()
                 for (i in 0 until arr.length()) {
                     val o = arr.getJSONObject(i)
+                    val id = o.getString("id")
+                    if (!isValidConversationId(id)) continue
+                    val rawTitle = o.optString("title", UNTITLED_SENTINEL)
+                    val source = parseStoredTitleSource(
+                        storedWire = o.optString("titleSource", "").takeIf { it.isNotEmpty() },
+                        storedTitle = rawTitle,
+                        legacyCustomFlag = o.optBoolean("customTitle", false),
+                    )
                     conversations.add(
                         ConversationMeta(
-                            id = o.getString("id"),
-                            title = o.optString("title", UNTITLED_SENTINEL),
+                            id = id,
+                            title = if (source == ConversationTitleSource.UNTITLED) UNTITLED_SENTINEL else rawTitle,
                             createdAt = o.optLong("createdAt"),
                             updatedAt = o.optLong("updatedAt"),
-                            customTitle = o.optBoolean("customTitle", false),
+                            titleSource = source,
                         )
                     )
                 }
@@ -217,7 +283,12 @@ object ConversationStore {
                     id = dir.name,
                     title = title,
                     createdAt = createdAt,
-                    updatedAt = updatedAt
+                    updatedAt = updatedAt,
+                    titleSource = if (title.isBlank()) {
+                        ConversationTitleSource.UNTITLED
+                    } else {
+                        ConversationTitleSource.AUTO
+                    },
                 )
             )
         }
@@ -267,7 +338,7 @@ object ConversationStore {
                     put("title", meta.title)
                     put("createdAt", meta.createdAt)
                     put("updatedAt", meta.updatedAt)
-                    if (meta.customTitle) put("customTitle", true)
+                    put("titleSource", meta.titleSource.wire)
                 }
             )
         }
@@ -369,18 +440,22 @@ object ConversationStore {
         val i = index.conversations.indexOfFirst { it.id == id }
         if (i < 0) return
         val old = index.conversations[i]
-        index.conversations[i] = old.copy(title = title, customTitle = true)
+        index.conversations[i] = old.copy(
+            title = title,
+            titleSource = ConversationTitleSource.CUSTOM,
+        )
         saveIndex(context, index)
     }
 
     @Synchronized
     fun findMeta(context: Context, id: String?): ConversationMeta? {
-        if (id.isNullOrBlank()) return null
+        if (!isValidConversationId(id)) return null
         return loadIndex(context).conversations.firstOrNull { it.id == id }
     }
 
     @Synchronized
     fun delete(context: Context, id: String) {
+        if (!isValidConversationId(id)) return
         val index = loadIndex(context)
         // Remove the directory FIRST. The index is only a cache and saveIndex()
         // adopts any directory it does not know about, so saving before the
@@ -577,13 +652,13 @@ object ConversationStore {
         file.writeText(newJson)
 
         val existing = index.conversations.getOrNull(i)
-        val (title, customTitle) = resolveTitleOnSave(existing, messages)
+        val (title, titleSource) = resolveTitleOnSave(existing, messages)
         val now = System.currentTimeMillis()
         if (i >= 0) {
             index.conversations[i] = index.conversations[i].copy(
                 title = title,
                 updatedAt = now,
-                customTitle = customTitle,
+                titleSource = titleSource,
             )
         } else {
             index.conversations.add(
@@ -592,7 +667,7 @@ object ConversationStore {
                     title = title,
                     createdAt = now,
                     updatedAt = now,
-                    customTitle = customTitle,
+                    titleSource = titleSource,
                 )
             )
         }

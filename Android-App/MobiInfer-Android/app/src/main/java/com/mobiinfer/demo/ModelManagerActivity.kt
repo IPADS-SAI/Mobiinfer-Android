@@ -2585,7 +2585,11 @@ class ModelManagerActivity : AppCompatActivity() {
                             refreshStates()
                             Toast.makeText(
                                 this@ModelManagerActivity,
-                                getString(R.string.download_failed, status.message),
+                                AppErrorFormatter.formatDownloadFailure(
+                                    context = this@ModelManagerActivity,
+                                    error = status.error,
+                                    fallbackMessage = status.message,
+                                ),
                                 Toast.LENGTH_LONG
                             ).show()
                             ModelDownloadController.acknowledge()
@@ -2666,7 +2670,7 @@ class ModelManagerActivity : AppCompatActivity() {
                     val msg = AppErrorFormatter.formatThrowable(
                         context = this@ModelManagerActivity,
                         throwable = e,
-                        fallbackRes = R.string.error_native_lib_incompatible,
+                        fallbackRes = R.string.error_backend_preflight_failed,
                         includeDetail = false,
                     )
                     Toast.makeText(this@ModelManagerActivity, msg, Toast.LENGTH_LONG).show()
@@ -2709,7 +2713,7 @@ class ModelManagerActivity : AppCompatActivity() {
                     val msg = AppErrorFormatter.formatThrowable(
                         context = this@ModelManagerActivity,
                         throwable = e,
-                        fallbackRes = R.string.error_native_lib_incompatible,
+                        fallbackRes = R.string.error_backend_preflight_failed,
                         includeDetail = false,
                     )
                     Toast.makeText(this@ModelManagerActivity, msg, Toast.LENGTH_LONG).show()
