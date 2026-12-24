@@ -648,4 +648,15 @@
     <string name="xiaomi_npu_mmap_notice_title">Hinweis für Xiaomi-Geräte</string>
     <string name="xiaomi_npu_mmap_notice_message">Xiaomi / HyperOS begrenzt die Größe der NPU-Speicherzuordnung, wodurch die App während der Nutzung abstürzen kann.\n\nDie elastische Experten-Cache-Anpassung wurde standardmäßig deaktiviert, um die Stabilität zu verbessern; falls weiterhin Abstürze auftreten, verringere im Modell-Manager das Speicherbudget oder die Kontextlänge.</string>
     <string name="xiaomi_npu_mmap_notice_ok">Verstanden</string>
+
+    <!-- One-time first-launch compatibility notice for Snapdragon 8 Gen 1 / 2 / 3 devices -->
+    <string name="legacy_snapdragon_notice_title">Hinweis zur Gerätekompatibilität</string>
+    <string name="legacy_snapdragon_notice_message">MobiInfer unterstützt derzeit Snapdragon-Flaggschiff-Plattformen der 4. bis 6. Generation (Snapdragon 8 Elite / Gen 5 / Gen 6).\n\nDein aktuelles Gerät ist %1$s. Es unterstützt die Inferenz möglicherweise nicht und kann während der Inferenz abstürzen.</string>
+    <string name="legacy_snapdragon_notice_ok">Verstanden</string>
+    <string name="legacy_snapdragon_device_with_model">%1$s (%2$s)</string>
+    <string name="legacy_snapdragon_chip_8_gen_1">Snapdragon 8 Gen 1 / SM8450</string>
+    <string name="legacy_snapdragon_chip_8_plus_gen_1">Snapdragon 8+ Gen 1 / SM8475</string>
+    <string name="legacy_snapdragon_chip_8_gen_2">Snapdragon 8 Gen 2 / SM8550</string>
+    <string name="legacy_snapdragon_chip_8s_gen_3">Snapdragon 8s Gen 3 / SM8635</string>
+    <string name="legacy_snapdragon_chip_8_gen_3">Snapdragon 8 Gen 3 / SM8650</string>
 </resources>

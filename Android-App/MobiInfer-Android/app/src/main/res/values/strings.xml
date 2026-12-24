@@ -704,4 +704,15 @@
     <string name="xiaomi_npu_mmap_notice_title">小米设备使用提示</string>
     <string name="xiaomi_npu_mmap_notice_message">小米系统对 NPU 内存映射大小有限制，使用过程中可能会闪退。\n\n已为您默认关闭“弹性扩缩容”以提升稳定性；如仍遇到闪退，可在模型管理中适当调低内存预算或上下文长度。</string>
     <string name="xiaomi_npu_mmap_notice_ok">我知道了</string>
+
+    <!-- One-time first-launch compatibility notice for Snapdragon 8 Gen 1 / 2 / 3 devices -->
+    <string name="legacy_snapdragon_notice_title">设备兼容性提示</string>
+    <string name="legacy_snapdragon_notice_message">MobiInfer 当前支持第四代至第六代骁龙旗舰平台（骁龙 8 至尊版 / 第五代 / 第六代）。\n\n当前设备为 %1$s，可能不支持推理，并且在推理过程中可能出现闪退。</string>
+    <string name="legacy_snapdragon_notice_ok">我知道了</string>
+    <string name="legacy_snapdragon_device_with_model">%1$s（%2$s）</string>
+    <string name="legacy_snapdragon_chip_8_gen_1">骁龙 8 Gen 1 / SM8450</string>
+    <string name="legacy_snapdragon_chip_8_plus_gen_1">骁龙 8+ Gen 1 / SM8475</string>
+    <string name="legacy_snapdragon_chip_8_gen_2">骁龙 8 Gen 2 / SM8550</string>
+    <string name="legacy_snapdragon_chip_8s_gen_3">骁龙 8s Gen 3 / SM8635</string>
+    <string name="legacy_snapdragon_chip_8_gen_3">骁龙 8 Gen 3 / SM8650</string>
 </resources>

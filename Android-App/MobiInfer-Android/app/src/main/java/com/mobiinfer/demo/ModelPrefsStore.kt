@@ -38,6 +38,7 @@ object ModelPrefsStore {
     // clobbering a later manual opt-in.
     const val KEY_XIAOMI_ELASTIC_DEFAULT_MIGRATED = "xiaomi_elastic_default_v1_migrated"
     const val KEY_XIAOMI_NPU_MMAP_NOTICE_SHOWN = "xiaomi_npu_mmap_notice_shown"
+    const val KEY_LEGACY_SNAPDRAGON_NOTICE_SHOWN = "legacy_snapdragon_compat_notice_shown"
     const val KEY_DMA_PACING = "htp_dma_pacing_foreground_enabled"
     const val KEY_KV_SNAPSHOT_ENABLED = "kv_snapshot_enabled"
     const val KEY_MODEL_SWITCHED = "model_switched"
@@ -163,6 +164,54 @@ object ModelPrefsStore {
         manufacturer: String = Build.MANUFACTURER.orEmpty(),
         brand: String = Build.BRAND.orEmpty(),
     ): Boolean = !isXiaomiDevice(manufacturer, brand)
+
+    enum class LegacySnapdragonChip(val socCode: String) {
+        SD_8_GEN_1("SM8450"),
+        SD_8_PLUS_GEN_1("SM8475"),
+        SD_8_GEN_2("SM8550"),
+        SD_8S_GEN_3("SM8635"),
+        SD_8_GEN_3("SM8650"),
+    }
+
+    // Match exact SMxxxx platform tokens (e.g. "SM8650", "SM8650-AB", "QTI SM8550",
+    // "SM8475P") without false-matching longer numeric suffixes like "SM85500".
+    private val LEGACY_SNAPDRAGON_PATTERNS: List<Pair<Regex, LegacySnapdragonChip>> = listOf(
+        Regex("(?<![A-Z0-9])SM8650(?![0-9])", RegexOption.IGNORE_CASE) to LegacySnapdragonChip.SD_8_GEN_3,
+        Regex("(?<![A-Z0-9])SM8635(?![0-9])", RegexOption.IGNORE_CASE) to LegacySnapdragonChip.SD_8S_GEN_3,
+        Regex("(?<![A-Z0-9])SM8550(?![0-9])", RegexOption.IGNORE_CASE) to LegacySnapdragonChip.SD_8_GEN_2,
+        Regex("(?<![A-Z0-9])SM8475(?![0-9])", RegexOption.IGNORE_CASE) to LegacySnapdragonChip.SD_8_PLUS_GEN_1,
+        Regex("(?<![A-Z0-9])SM8450(?![0-9])", RegexOption.IGNORE_CASE) to LegacySnapdragonChip.SD_8_GEN_1,
+    )
+
+    internal fun currentSocModel(): String =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MODEL.orEmpty() else ""
+
+    internal fun detectLegacySnapdragonChip(
+        socModel: String = currentSocModel(),
+    ): LegacySnapdragonChip? {
+        val normalized = socModel.trim()
+        if (normalized.isEmpty()) return null
+        return LEGACY_SNAPDRAGON_PATTERNS.firstOrNull { (regex, _) ->
+            regex.containsMatchIn(normalized)
+        }?.second
+    }
+
+    fun shouldShowLegacySnapdragonNotice(context: Context): Boolean =
+        shouldShowLegacySnapdragonNotice(prefs(context))
+
+    internal fun shouldShowLegacySnapdragonNotice(
+        preferences: SharedPreferences,
+        socModel: String = currentSocModel(),
+    ): Boolean =
+        detectLegacySnapdragonChip(socModel) != null &&
+            !preferences.getBoolean(KEY_LEGACY_SNAPDRAGON_NOTICE_SHOWN, false)
+
+    fun markLegacySnapdragonNoticeShown(context: Context) =
+        markLegacySnapdragonNoticeShown(prefs(context))
+
+    internal fun markLegacySnapdragonNoticeShown(preferences: SharedPreferences) {
+        preferences.edit().putBoolean(KEY_LEGACY_SNAPDRAGON_NOTICE_SHOWN, true).apply()
+    }
 
     fun shouldShowXiaomiNpuMmapNotice(context: Context): Boolean =
         shouldShowXiaomiNpuMmapNotice(prefs(context))

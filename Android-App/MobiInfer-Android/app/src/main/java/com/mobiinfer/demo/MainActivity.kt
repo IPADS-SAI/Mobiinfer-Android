@@ -240,6 +240,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private var xiaomiNpuNoticeDialog: AlertDialog? = null
+    private var legacySnapdragonNoticeDialog: AlertDialog? = null
 
     private val crashReportCoordinator: CrashReportCoordinator by lazy {
         CrashReportCoordinator(activity = this)
@@ -456,7 +457,49 @@ class MainActivity : AppCompatActivity() {
         // before uploading the sanitized crash/diagnostic log.
         crashReportCoordinator.checkAndPromptOnLaunch()
 
-        maybeShowXiaomiNpuMmapNotice()
+        if (!maybeShowLegacySnapdragonNotice()) {
+            maybeShowXiaomiNpuMmapNotice()
+        }
+    }
+
+    private fun maybeShowLegacySnapdragonNotice(): Boolean {
+        if (isFinishing || isDestroyed) return false
+        if (!ModelPrefsStore.shouldShowLegacySnapdragonNotice(this)) return false
+        val chip = ModelPrefsStore.detectLegacySnapdragonChip() ?: return false
+        if (legacySnapdragonNoticeDialog?.isShowing == true) return true
+        val chipNameRes = when (chip) {
+            ModelPrefsStore.LegacySnapdragonChip.SD_8_GEN_1 -> R.string.legacy_snapdragon_chip_8_gen_1
+            ModelPrefsStore.LegacySnapdragonChip.SD_8_PLUS_GEN_1 -> R.string.legacy_snapdragon_chip_8_plus_gen_1
+            ModelPrefsStore.LegacySnapdragonChip.SD_8_GEN_2 -> R.string.legacy_snapdragon_chip_8_gen_2
+            ModelPrefsStore.LegacySnapdragonChip.SD_8S_GEN_3 -> R.string.legacy_snapdragon_chip_8s_gen_3
+            ModelPrefsStore.LegacySnapdragonChip.SD_8_GEN_3 -> R.string.legacy_snapdragon_chip_8_gen_3
+        }
+        val chipLabel = getString(chipNameRes)
+        val deviceModel = Build.MODEL.orEmpty().trim()
+        val deviceLabel = if (deviceModel.isNotEmpty()) {
+            getString(R.string.legacy_snapdragon_device_with_model, deviceModel, chipLabel)
+        } else {
+            chipLabel
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.legacy_snapdragon_notice_title)
+            .setMessage(getString(R.string.legacy_snapdragon_notice_message, deviceLabel))
+            .setPositiveButton(R.string.legacy_snapdragon_notice_ok) { _, _ ->
+                ModelPrefsStore.markLegacySnapdragonNoticeShown(this)
+            }
+            .setOnCancelListener {
+                ModelPrefsStore.markLegacySnapdragonNoticeShown(this)
+            }
+            .setOnDismissListener {
+                legacySnapdragonNoticeDialog = null
+                if (!isFinishing && !isDestroyed) {
+                    maybeShowXiaomiNpuMmapNotice()
+                }
+            }
+            .create()
+        legacySnapdragonNoticeDialog = dialog
+        dialog.show()
+        return true
     }
 
     private fun maybeShowXiaomiNpuMmapNotice() {
@@ -4141,6 +4184,8 @@ class MainActivity : AppCompatActivity() {
         crashReportCoordinator.dismissDialogs()
         xiaomiNpuNoticeDialog?.dismiss()
         xiaomiNpuNoticeDialog = null
+        legacySnapdragonNoticeDialog?.dismiss()
+        legacySnapdragonNoticeDialog = null
         if (::localApiStatusCapsule.isInitialized) {
             localApiStatusCapsule.dismissDialogs()
         }
