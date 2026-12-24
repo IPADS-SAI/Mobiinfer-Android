@@ -135,7 +135,7 @@
                                 android:layout_width="40dp"
                                 android:layout_height="40dp"
                                 android:gravity="center"
-                                android:text="中/EN"
+                                android:text="@string/language_toggle_label"
                                 android:textSize="11sp"
                                 android:textColor="?attr/colorOnSurfaceVariant"
                                 android:background="?attr/selectableItemBackgroundBorderless"

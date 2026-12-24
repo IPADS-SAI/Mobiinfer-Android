@@ -408,10 +408,8 @@ data class ModelInfo(
             id == "qwen3-30b-a3b" ||
             id == "minicpm-v-4_7"
 
-    fun getDescription(context: Context): String {
-        val resId = context.resources.getIdentifier(descriptionResName, "string", context.packageName)
-        return if (resId != 0) context.getString(resId) else descriptionResName
-    }
+    fun getDescription(context: Context): String =
+        ModelTextCatalog.resolveDescription(context, descriptionResName)
 
     /** Path segment to request on HF/MS for the gguf, falling back to local name. */
     val ggufRemotePath: String
