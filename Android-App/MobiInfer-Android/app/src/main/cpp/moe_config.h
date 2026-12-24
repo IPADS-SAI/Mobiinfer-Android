@@ -129,6 +129,29 @@ inline void reset_vision_layer_windows(bool custom) {
     }
 }
 
+// GSQ-RCO Q3_K uses mixed expert sizes. Its 254 MiB first layer falls
+// below the legacy Q2_K threshold despite the package being Q3_K.
+inline bool is_qwen4_gsq_q3k(const std::string & path) {
+    return path.find("/qwen4-35b-a3b-gsq-rco-q3k/") != std::string::npos;
+}
+
+// Some v81 tablets (including TB323FU) identify as SM8850P. Limit this
+// policy to the standard GSQ-RCO package and the two known SoC identifiers.
+inline bool use_gsq_sm8850_profile(bool gsq_q3k, const std::string & soc) {
+    return gsq_q3k && (soc == "SM8850" || soc == "SM8850P");
+}
+
+// Scope 3 skips split synchronization on narrow target graphs. On SM8850
+// with GSQ-RCO Q3_K this can corrupt later replies during DFlash verification.
+// Scope 0 waits at backend boundaries while keeping each split batched.
+inline void apply_qwen4_target_sync_default(ScopedEnvGuard & guard, bool gsq_sm8850) {
+    guard.set_if_unset("LLAMA_Q4_TARGET_SYNC_SCOPE", gsq_sm8850 ? "0" : "3");
+}
+
+inline bool use_q2k_layer_defaults(int64_t layer0_bytes, bool gsq_q3k) {
+    return !gsq_q3k && layer0_bytes > 0 && layer0_bytes < 300LL * 1024 * 1024;
+}
+
 // Default speculative draft length (n_max) and confidence early-stop threshold (p_min)
 // calibrated from SM8850/SM8975 real-device sweeps:
 //   - Qwen4 DFlash2: n_max=5 on Q2_K, n_max=3 on Q3_K/Q4_K; narrow initial window
@@ -202,8 +225,11 @@ inline float resolve_draft_p_min(float cfg_draft_p_min, float auto_p_min) {
 //     streaks (verify_rows=8 <= WINDOW_MAX_ROWS=8) with p_min_ext=0.45.
 //   - Qwen4 Q2_K DFlash2 defaults to six drafts. I/O-aware depth control can
 //     still shorten individual steps independently of LLAMA_SPEC_ADAPTIVE.
-inline bool default_adaptive_draft_enabled(const DraftDefaultsInput & in) {
-    return (in.is_dflash && in.qwen4 && !in.is_q2k_layer) ||
+inline bool default_adaptive_draft_enabled(const DraftDefaultsInput & in, bool gsq_sm8850 = false) {
+    // Wider speculative verification repeatedly caused DSP queue error 0x27
+    // on SM8850 with GSQ-RCO. Use the Q3_K three-draft default there unless
+    // the caller explicitly selects a draft depth or adaptive mode.
+    return (in.is_dflash && in.qwen4 && !in.is_q2k_layer && !gsq_sm8850) ||
            (in.is_dspark && (in.qwen35 || in.minicpm5));
 }
 
@@ -311,10 +337,17 @@ struct ChunkWatermarks {
 // context lengths (4K / 13K / 128K / 256K-1M), while giving 16 GB devices a tighter
 // 350 MiB hysteresis band (1200 / 1550 MiB) so larger quants (e.g. Q4_0 16K) keep a
 // wider resident decode window without sacrificing ZRAM protection.
-inline ChunkWatermarks resolve_default_chunk_watermarks(int64_t phys_ram_bytes, bool kv_streaming) {
+inline ChunkWatermarks resolve_default_chunk_watermarks(
+        int64_t phys_ram_bytes, bool kv_streaming, bool reserve_q3k_prefill = false) {
     constexpr int64_t kGiB = 1024LL * 1024LL * 1024LL;
     ChunkWatermarks wm{};
-    if (phys_ram_bytes >= 14LL * kGiB) {
+    if (reserve_q3k_prefill && !kv_streaming && phys_ram_bytes >= 14LL * kGiB && phys_ram_bytes < 18LL * kGiB) {
+        // Restoring the idle KV/recurrent state (~268 MiB) can starve the first
+        // mandatory shared prefill bank (up to four ~80 MiB chunks). Leave
+        // room before decode cache growth, retaining the 350 MiB hysteresis.
+        wm.shrink_low_mb = 1600;
+        wm.grow_high_mb  = 1950;
+    } else if (phys_ram_bytes >= 14LL * kGiB) {
         wm.shrink_low_mb = 1200;
         wm.grow_high_mb  = 1550;
     } else if (phys_ram_bytes >= 10LL * kGiB) {

@@ -2,6 +2,8 @@
 
 This directory is the single source of truth for evaluating MobiInfer across active performance, accuracy, coexistence, and memory dimensions. **Speed and accuracy share the same underlying public datasets**: `bench/speed/` runs fixed top-5 slices (`en/` for paper evaluation, `zh/` for Chinese app evaluation), while `bench/accuracy/` runs the full/large splits plus objective quantization and long-context stress suites.
 
+[Qwen4 multi-turn regression](qwen4-multiturn/README.md) checks Chinese chat follow-ups, recall and per-turn timings against a running server.
+
 ## Active Benchmark Matrix
 
 | # | Dimension | Entrypoint | Datasets & What It Measures |
