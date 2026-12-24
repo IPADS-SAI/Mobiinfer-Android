@@ -181,17 +181,46 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+          cache: 'gradle'
+          cache-dependency-path: |
+            Android-App/MobiInfer-Android/**/*.gradle*
+            Android-App/MobiInfer-Android/gradle/wrapper/gradle-wrapper.properties
+      - name: Resolve Android SDK path
+        run: echo "ANDROID_SDK_DIR=${ANDROID_HOME}" >> "$GITHUB_ENV"
+      - name: Cache Android toolchain (SDK, NDK 27, CMake 4.1.2)
+        id: android-toolchain-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.ANDROID_SDK_DIR }}/platforms/android-36.1
+            ${{ env.ANDROID_SDK_DIR }}/build-tools/36.0.0
+            ${{ env.ANDROID_SDK_DIR }}/ndk/27.0.12077973
+            ${{ env.ANDROID_SDK_DIR }}/cmake/4.1.2
+          key: android-toolchain-${{ runner.os }}-api36.1-bt36.0.0-ndk27.0.12077973-cmake4.1.2
       - name: Install the Android toolchain
+        if: steps.android-toolchain-cache.outputs.cache-hit != 'true'
         run: |
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
             "platforms;android-36.1" "build-tools;36.0.0" "ndk;27.0.12077973" "cmake;4.1.2"
+      - name: Install ccache for Android NDK builds
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ccache
+      - name: Configure ccache (Android NDK)
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: android-ndk-arm64
+          max-size: 2G
       - name: Run Android JVM tests
-        run: ./gradlew --no-daemon --max-workers=3 -PenableVulkan=false :app:testDebugUnitTest
+        run: ./gradlew --no-daemon --build-cache --max-workers=3 -PenableVulkan=false :app:testDebugUnitTest
       - name: Assemble CPU debug app and instrumentation APKs
         run: |
-          ./gradlew --no-daemon --max-workers=3 -PenableVulkan=false -PnativeBuildJobs=3 \
+          ./gradlew --no-daemon --build-cache --max-workers=3 -PenableVulkan=false -PnativeBuildJobs=3 \
             :app:assembleDebug :app:assembleDebugAndroidTest
           test -s app/build/outputs/apk/debug/app-debug.apk
           test -s app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+      - name: Show ccache statistics
+        if: always()
+        run: command -v ccache >/dev/null && ccache -s || true
       - name: Validate APK packaging and 16 KB ELF page alignment
         run: python3 -B ../../scripts/ci/check-apk-packaging.py app/build/outputs/apk/debug/app-debug.apk
