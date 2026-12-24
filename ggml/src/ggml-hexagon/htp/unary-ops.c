@@ -724,7 +724,7 @@ static void silu_f32(const void * restrict src,
     }
 }
 
-// 4-way ILP GELU via folded Vqf32 cubic + x * sigmoid(2 * u), safe for in-place dst == src (0 HVX spills).
+// 4-way ILP GELU via 2-piece centered Chebyshev degree-7 polynomial, safe for in-place dst == src (0 HVX spills).
 static __attribute__((noinline)) void hvx_gelu_f32_aa(uint8_t * dst, const uint8_t * src, uint32_t n) {
     assert((unsigned long) dst % 128 == 0);
     assert((unsigned long) src % 128 == 0);
