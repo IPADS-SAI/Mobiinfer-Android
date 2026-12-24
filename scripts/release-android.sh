@@ -252,6 +252,9 @@ if [[ -n "$CERT_SHA256" ]]; then
         || die "APK signer $apk_cert != pinned $CERT_SHA256 (wrong keystore?)"
 fi
 
+# Check the signed artifact itself, including externally supplied --apk builds.
+python3 "$ROOT/tools/imagegen/check_release_apk.py" "$APK" || die "incomplete native release APK"
+
 mkdir -p "$DIST"
 DIST_APK="$DIST/MobiInfer-Android-v$VERSION_NAME.apk"
 [[ "$APK" -ef "$DIST_APK" ]] || cp -f "$APK" "$DIST_APK"
