@@ -32,6 +32,26 @@ class CrashReportUploaderTest {
         ))
     }
 
+    @Test
+    fun legacyParserTailNeverSurvivesSerializationOrUploadAtSizeBoundaries() {
+        val token = "SYNTHETIC_PRIVATE_TAIL"
+        val sizes = listOf(0, 1, 219, 220, 239, 240, 23999, 24000, 32000, 48000)
+        val separators = listOf("\n", "\\n", "\r\n", "\u0000", "🧪", "\n    at fake.frame\n")
+        for ((index, size) in sizes.withIndex()) {
+            val safe = "Failed to parse input at pos $size"
+            val tail = separators[index % separators.size] + token
+            val raw = sampleReport().copy(
+                summary = "$safe:$tail",
+                reportText = "$safe: " + "x".repeat(size) + tail,
+            )
+            val preview = requireNotNull(CrashReportStore.deserializePending(CrashReportStore.serializePending(raw)))
+            for (text in listOf(preview.summary, preview.reportText, CrashReportUploader.buildPayloadJson(raw))) {
+                assertTrue("lost offset at size=$size", text.contains(safe))
+                assertFalse("leaked tail at size=$size", text.contains(token))
+            }
+        }
+    }
+
     private fun sampleReport() = CrashReportStore.PendingCrashReport(
         clientReportId = "abcdef0123456789abcdef0123456789",
         crashType = CrashReportStore.TYPE_NATIVE_EXIT,

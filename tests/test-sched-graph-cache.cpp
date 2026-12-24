@@ -81,14 +81,14 @@ static void test_sync_failure() {
     auto device = *original;
     auto registry = *device.reg;
     static bool fail_wait = false;
-    static bool drained = false;
+    static std::vector<ggml_backend_t> waits;
     registry.iface.get_proc_address = [](ggml_backend_reg_t, const char * name) -> void * {
         if (std::strcmp(name, "ggml_backend_synchronize_checked") != 0) {
             return nullptr;
         }
         const ggml_backend_synchronize_checked_t wait = [](ggml_backend_t backend) {
             ggml_backend_synchronize(backend);
-            drained = true;
+            waits.push_back(backend);
             return !fail_wait;
         };
         return reinterpret_cast<void *>(wait);
@@ -101,12 +101,13 @@ static void test_sync_failure() {
     assert(ggml_backend_sched_alloc_graph(sched, g.gf));
     run_and_verify(sched, g, 4, 64, 1.0f);
     int delivered = 0;
-    ggml_backend_sched_set_eval_callback(sched, [](ggml_tensor *, bool ask, void * user) {
+    const auto count_deliveries = [](ggml_tensor *, bool ask, void * user) {
         if (!ask) {
             ++*static_cast<int *>(user);
         }
         return true;
-    }, &delivered);
+    };
+    ggml_backend_sched_set_eval_callback(sched, count_deliveries, &delivered);
     fail_wait = true;
     assert(ggml_backend_sched_graph_compute_async(sched, g.gf) == GGML_STATUS_FAILED);
     assert(delivered == 0);
@@ -116,18 +117,62 @@ static void test_sync_failure() {
     // caller must see the original error after a checked drain has run.
     const auto compute = cpu->iface.graph_compute;
     cpu->iface.graph_compute = [](ggml_backend_t, ggml_cgraph *) {
-        drained = false;
+        waits.clear();
         return GGML_STATUS_FAILED;
     };
     assert(ggml_backend_sched_graph_compute_async(sched, g.gf) == GGML_STATUS_FAILED);
-    assert(drained);
-    drained = false;
+    assert(waits.size() == 1 && waits.front() == cpu);
+    waits.clear();
     ggml_backend_sched_synchronize(sched);
-    assert(!drained); // void waits retain the original backend contract
+    assert(waits.empty()); // void waits retain the original backend contract
     cpu->iface.graph_compute = compute;
     fail_wait = false;
     run_and_verify(sched, g, 4, 64, 2.0f);
     ggml_backend_sched_free(sched);
+
+    // A single-buffer allocator grows automatically. Use two backends to
+    // force the scheduler to synchronize before moving existing buffers.
+    auto peer = ggml_backend_cpu_init();
+    assert(peer);
+    auto peer_device = peer->device;
+    peer->device = &device;
+    ggml_backend_t backends[] = { cpu, peer };
+    sched = ggml_backend_sched_new(backends, nullptr, 2, 256, false, true);
+    tiny_graph small, large;
+    small.build(4, 64);
+    large.build(64, 64);
+    assert(ggml_backend_sched_alloc_graph(sched, small.gf));
+    run_and_verify(sched, small, 4, 64, 3.0f);
+    const auto generation = ggml_backend_sched_get_alloc_gen(sched);
+
+    ggml_backend_sched_reset(sched);
+    ggml_backend_sched_set_eval_callback(sched, count_deliveries, &delivered);
+    static int submissions = 0;
+    cpu->iface.graph_compute = peer->iface.graph_compute = [](ggml_backend_t, ggml_cgraph *) {
+        ++submissions;
+        return GGML_STATUS_FAILED;
+    };
+    fail_wait = true;
+    waits.clear();
+    assert(ggml_backend_sched_graph_compute_async(sched, large.gf) == GGML_STATUS_ALLOC_FAILED);
+    // First wait rejects growth. Both backends must still be drained.
+    assert((waits == std::vector<ggml_backend_t>{cpu, cpu, peer}));
+    assert(submissions == 0 && delivered == 0);
+    assert(ggml_backend_sched_get_alloc_gen(sched) == generation);
+    assert(large.out->data == nullptr);
+
+    // Clear the simulated error and retry the same graph with fresh inputs.
+    fail_wait = false;
+    cpu->iface.graph_compute = peer->iface.graph_compute = compute;
+    ggml_backend_sched_reset(sched);
+    assert(ggml_backend_sched_alloc_graph(sched, large.gf));
+    assert(ggml_backend_sched_get_alloc_gen(sched) > generation);
+    run_and_verify(sched, large, 64, 64, 4.0f);
+    assert(delivered > 0);
+    ggml_backend_sched_free(sched);
+    waits.clear();
+    peer->device = peer_device;
+    ggml_backend_free(peer);
     cpu->device = original;
     ggml_backend_free(cpu);
 }

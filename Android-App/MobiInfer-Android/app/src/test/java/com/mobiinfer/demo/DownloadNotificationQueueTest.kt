@@ -19,6 +19,59 @@ class DownloadNotificationQueueTest {
     }
 
     @Test
+    fun seededPauseResumeAndLateProgressNeverPublishStaleValues() {
+        // Advance virtual time in bursts. Dispatch immediate cleanup before delayed timers.
+        repeat(32) { seed ->
+            val rng = java.util.Random(seed.toLong())
+            var session = 0
+            var active = false
+            var latest: Int? = null
+            var stops = 0
+            var cleaned = 0
+            fun drain(step: Int) {
+                val context = "seed=$seed step=$step session=$session"
+                val expected = latest
+                val published = events.size
+                tasks.sortBy { it.first }
+                while (tasks.isNotEmpty()) next(tasks.first().first)
+                assertEquals(context, stops, cleaned)
+                assertEquals(context, published + (if (expected == null) 0 else 1), events.size)
+                if (expected != null) assertEquals(context, "$session/$expected", events.last())
+                latest = null
+            }
+            repeat(256) { step ->
+                when (rng.nextInt(8)) {
+                    0 -> drain(step)
+                    1, 2 -> {
+                        val id = session
+                        queue.stop(id) { cleaned++ }
+                        if (active) stops++
+                        active = false
+                        latest = null
+                    }
+                    3 -> if (!active) {
+                        queue.start(++session) {}
+                        active = true
+                    }
+                    4 -> queue.stop(session - 1) { error("stale cleanup seed=$seed step=$step") }
+                    else -> {
+                        val id = if (rng.nextBoolean()) session else session - 1
+                        queue.progress(id) { events.add("$id/$step") }
+                        if (active && id == session) latest = step
+                    }
+                }
+            }
+            if (active) {
+                queue.stop(session) { cleaned++ }
+                stops++
+                latest = null
+            }
+            drain(256)
+            events.clear()
+        }
+    }
+
+    @Test
     fun burstsCoalesceAndDelayedWorkCannotCrossSessions() {
         queue.start(10) {}
         next(0)
