@@ -12,6 +12,13 @@ import org.junit.Test
 class TextIsolationAndHintsTest {
 
     @Test
+    fun blankDraftDoesNotRequireAConversationFileForRestore() {
+        assertFalse(ConversationStore.hasPersistableContent(emptyList()))
+        assertFalse(ConversationStore.hasPersistableContent(listOf(ChatMessage.WelcomeCard())))
+        assertTrue(ConversationStore.hasPersistableContent(listOf(ChatMessage.UserMessage(1L, "hello"))))
+    }
+
+    @Test
     fun negativePromptHintReflectsCfgThreshold() {
         assertEquals(
             SettingsHintPolicy.NegativePromptHint.INACTIVE_AT_CFG_ONE,

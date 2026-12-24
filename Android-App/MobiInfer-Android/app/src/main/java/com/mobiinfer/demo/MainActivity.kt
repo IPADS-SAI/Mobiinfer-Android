@@ -230,11 +230,19 @@ class MainActivity : AppCompatActivity() {
     private var lastDownloadUiAt = 0L
     private var messageIdCounter = 1L
     private val messages = mutableListOf<ChatMessage>()
+
+    // A blank draft has no messages file. An in-flight history load, however,
+    // temporarily has an empty UI and must keep its original ID.
+    private fun restorableConversationId(): String? = currentConversationId?.takeIf {
+        ConversationStore.isValidConversationId(it) &&
+            (isLoadingConversation || ConversationStore.hasPersistableContent(messages))
+    }
+
     private val localeSync = LocaleSyncDelegate { activity ->
         // Store the active conversation ID in a process-local atomic slot rather
         // than an Intent extra because MainActivity is exported.
         pendingLocaleRestoreConversationId.set(
-            currentConversationId?.takeIf { ConversationStore.isValidConversationId(it) }
+            restorableConversationId()
         )
         Intent(activity, MainActivity::class.java)
     }
@@ -4293,7 +4301,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
-        currentConversationId?.let { outState.putString(STATE_CURRENT_CONVERSATION, it) }
+        restorableConversationId()?.let { outState.putString(STATE_CURRENT_CONVERSATION, it) }
         super.onSaveInstanceState(outState)
     }
 

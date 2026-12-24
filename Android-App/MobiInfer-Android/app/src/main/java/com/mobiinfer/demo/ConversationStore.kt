@@ -563,9 +563,22 @@ object ConversationStore {
         return out
     }
 
+    internal fun hasPersistableContent(messages: List<ChatMessage>): Boolean {
+        // A brand-new conversation is a transient draft until it actually has
+        // content (a user turn or a real assistant reply).  Empty "new chat"
+        // entries must never appear in the history list.
+        return messages.any { m ->
+            (m is ChatMessage.UserMessage && (m.text.isNotBlank() || m.imageUri != null || m.documentName != null)) ||
+            (m is ChatMessage.AiMessage && !m.isLoadingPlaceholder && m.text.isNotBlank()) ||
+            (m is ChatMessage.ImageResult && !m.isGenerating && m.pngPath != null) ||
+            (m is ChatMessage.UserMessage && m.isImagePrompt)
+        }
+    }
+
     /** Persists the conversation (UI-only cards are skipped) and rolls the title forward. */
     @Synchronized
     fun save(context: Context, id: String, messages: List<ChatMessage>) {
+        if (!hasPersistableContent(messages)) return
         val arr = JSONArray()
         for (m in messages) {
             when (m) {
@@ -627,16 +640,6 @@ object ConversationStore {
                 else -> Unit
             }
         }
-        // A brand-new conversation is a transient draft until it actually has
-        // content (a user turn or a real assistant reply).  Empty "new chat"
-        // entries must never appear in the history list.
-        val hasContent = messages.any { m ->
-            (m is ChatMessage.UserMessage && (m.text.isNotBlank() || m.imageUri != null || m.documentName != null)) ||
-            (m is ChatMessage.AiMessage && !m.isLoadingPlaceholder && m.text.isNotBlank()) ||
-            (m is ChatMessage.ImageResult && !m.isGenerating && m.pngPath != null) ||
-            (m is ChatMessage.UserMessage && m.isImagePrompt)
-        }
-        if (!hasContent) return
 
         val base = writableRoot(context)
         val dir = conversationDirectory(base, id, create = true) ?: throw IOException("Invalid conversation directory")
