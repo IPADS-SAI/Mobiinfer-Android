@@ -41,6 +41,9 @@ enum htp_fusion_flags : uint64_t {
     HTP_FUSE_FA_QSA_STATS         = (1ULL << 35), // 34359738368 - fused Dual-FA + CLSM QSA stats (p_sink, tanh(0.1*lse_kv))
     HTP_FUSE_CLSM_GATE            = (1ULL << 36), // 68719476736 - fused CLSM dynamic gate TANH+SCALE+ADD+MUL+ADD
     HTP_FUSE_TOP_K_VALUES         = (1ULL << 37), // 137438953472 - fused TOP_K + GET_ROWS(logits, topk_idx)
+    HTP_FUSE_MUL_MAT_GELU         = (1ULL << 38), // 274877906944 - fused HMX MUL_MAT[+ADD] + GELU epilogue
+    HTP_FUSE_ADD_NORM             = (1ULL << 39), // 549755813888 - fused dual-output ADD + NORM[+MUL][+ADD]
+    HTP_FUSE_ROPE_PERMUTE_F16     = (1ULL << 40), // 1099511627776 - fused ROPE + PERMUTE(0,2,1,3) + CPY(F16)
 };
 
 static inline bool htp_fusion_enabled(uint64_t flag) {

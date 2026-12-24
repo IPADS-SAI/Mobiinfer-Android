@@ -3597,6 +3597,9 @@ static int hvx_mm_matmul(struct htp_ops_context * octx) {
     mmctx->act = act;
     const bool is_swiglu_mm = (octx->op == HTP_OP_MUL_MAT && octx->op_params[15] == HTP_MM_VARIANT_SWIGLU_MM);
     const bool is_sigmoid   = (octx->op == HTP_OP_MUL_MAT && octx->op_params[15] == HTP_MM_VARIANT_SIGMOID);
+    if (octx->op_params[15] == HTP_MM_VARIANT_GELU) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
     const struct htp_tensor * restrict act_up = is_swiglu_mm ? octx->src[3] : NULL;
     mmctx->act_up = act_up;
 
@@ -3984,7 +3987,11 @@ static void transfer_output_chunk_worker_fn(const htp_thread_t * th, unsigned in
 
         float        *dst      = st->dst      + chunk_idx * st->dst_stride;
         const float  *src2     = st->src2     ? (st->src2     + chunk_idx * st->src2_stride) : NULL;
-        transfer_output_chunk_fp16_to_fp32(dst, src2, st->vtcm_src, chunk_idx, chunk_size, st->n_cols, st->dst_stride, st->src2_stride, st->dst_cols);
+        if (st->apply_gelu) {
+            transfer_output_chunk_fp16_to_fp32_col_chunk_gelu(dst, src2, st->vtcm_src, chunk_idx, chunk_size, st->n_cols, st->n_cols, st->dst_stride, st->src2_stride, st->dst_cols);
+        } else {
+            transfer_output_chunk_fp16_to_fp32(dst, src2, st->vtcm_src, chunk_idx, chunk_size, st->n_cols, st->dst_stride, st->src2_stride, st->dst_cols);
+        }
     }
 
     htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_O_PROC, start_chunk_idx);
@@ -4663,6 +4670,7 @@ typedef struct {
     uint32_t                  src2_stride;
     uint32_t                  dst_cols;
     struct fastdiv_values     n_hvx_div;
+    bool                      apply_gelu;
 } output_transfer_col_chunk_state_t;
 
 static void transfer_output_chunk_col_chunk_worker_fn(const htp_thread_t * th, unsigned int n, unsigned int i, void *data) {
@@ -4689,17 +4697,24 @@ static void transfer_output_chunk_col_chunk_worker_fn(const htp_thread_t * th, u
 
     int chunk_dst_cols = (int)st->dst_cols - (int)c_first;
     if (chunk_dst_cols > 0) {
-        transfer_output_chunk_fp16_to_fp32_col_chunk(
-            dst, src2, vtcm_src, 0, st->n_rows, c_len, st->n_cols,
-            st->dst_stride, st->src2_stride, (uint32_t)chunk_dst_cols
-        );
+        if (st->apply_gelu) {
+            transfer_output_chunk_fp16_to_fp32_col_chunk_gelu(
+                dst, src2, vtcm_src, 0, st->n_rows, c_len, st->n_cols,
+                st->dst_stride, st->src2_stride, (uint32_t)chunk_dst_cols
+            );
+        } else {
+            transfer_output_chunk_fp16_to_fp32_col_chunk(
+                dst, src2, vtcm_src, 0, st->n_rows, c_len, st->n_cols,
+                st->dst_stride, st->src2_stride, (uint32_t)chunk_dst_cols
+            );
+        }
     }
 
     htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_O_PROC, c_first);
 }
 
-static void transfer_output_chunk_threaded(struct htp_context *ctx, float *dst, const float *src2, const __fp16 *vtcm_src,
-                                              int n_rows, int n_cols, int dst_stride, uint32_t src2_stride, int dst_cols, int n_hvx) {
+static void transfer_output_chunk_threaded_ex(struct htp_context *ctx, float *dst, const float *src2, const __fp16 *vtcm_src,
+                                              int n_rows, int n_cols, int dst_stride, uint32_t src2_stride, int dst_cols, int n_hvx, bool apply_gelu) {
     if (n_rows <= 0) return;
 
     uint32_t n_blocks = hmx_ceil_div((uint32_t) n_cols, 32);
@@ -4715,6 +4730,7 @@ static void transfer_output_chunk_threaded(struct htp_context *ctx, float *dst, 
         col_state.src2_stride = src2_stride;
         col_state.dst_cols = (uint32_t)dst_cols;
         col_state.n_hvx_div = n_hvx_div;
+        col_state.apply_gelu = apply_gelu;
 
         work_queue_run(ctx->hvx_queue, transfer_output_chunk_col_chunk_worker_fn, &col_state, n_hvx);
         return;
@@ -4737,8 +4753,14 @@ static void transfer_output_chunk_threaded(struct htp_context *ctx, float *dst, 
     state.dst_stride        = dst_stride;
     state.src2_stride       = src2_stride;
     state.dst_cols          = dst_cols;
+    state.apply_gelu        = apply_gelu;
 
     work_queue_run(ctx->hvx_queue, transfer_output_chunk_worker_fn, &state, actual_hvx);
+}
+
+static inline void transfer_output_chunk_threaded(struct htp_context *ctx, float *dst, const float *src2, const __fp16 *vtcm_src,
+                                                  int n_rows, int n_cols, int dst_stride, uint32_t src2_stride, int dst_cols, int n_hvx) {
+    transfer_output_chunk_threaded_ex(ctx, dst, src2, vtcm_src, n_rows, n_cols, dst_stride, src2_stride, dst_cols, n_hvx, false);
 }
 
 struct activation_transfer_params {
@@ -5233,7 +5255,8 @@ static int hmx_mm_2d_f32_ex(struct htp_context *ctx,
                                   const struct fastdiv_values * k_div,
                                   int tile_size,
                                   int aligned_tile_size,
-                                  int vtcm_size) {
+                                  int vtcm_size,
+                                  bool apply_gelu) {
     struct htp_thread_trace * tr = &ctx->trace[0];
     htp_trace_event_start(tr, HTP_TRACE_EVT_INIT, 0);
 
@@ -5448,7 +5471,7 @@ static int hmx_mm_2d_f32_ex(struct htp_context *ctx,
                     const float *bias_chunk = has_bias ? (vtcm_bias + mr * src2_stride + nc_prev) : NULL;
                     int chunk_dst_cols = dst_cols - (int)nc_prev;
                     if (chunk_dst_cols > 0) {
-                        transfer_output_chunk_threaded(ctx, output_chunk, bias_chunk, vtcm_output_bufs[(i - 1) % 2], n_rows, n_cols_prev, dst_stride, src2_stride, chunk_dst_cols, n_hvx);
+                        transfer_output_chunk_threaded_ex(ctx, output_chunk, bias_chunk, vtcm_output_bufs[(i - 1) % 2], n_rows, n_cols_prev, dst_stride, src2_stride, chunk_dst_cols, n_hvx, apply_gelu);
                     }
                 }
             }
@@ -5461,7 +5484,7 @@ static int hmx_mm_2d_f32_ex(struct htp_context *ctx,
             const float *bias_chunk = has_bias ? (vtcm_bias + mr * src2_stride + nc_last) : NULL;
             int chunk_dst_cols = dst_cols - (int)nc_last;
             if (chunk_dst_cols > 0) {
-                transfer_output_chunk_threaded(ctx, output_chunk, bias_chunk, vtcm_output_bufs[(n_chunk_cnt - 1) % 2], n_rows, n_cols_last, dst_stride, src2_stride, chunk_dst_cols, n_hvx);
+                transfer_output_chunk_threaded_ex(ctx, output_chunk, bias_chunk, vtcm_output_bufs[(n_chunk_cnt - 1) % 2], n_rows, n_cols_last, dst_stride, src2_stride, chunk_dst_cols, n_hvx, apply_gelu);
             }
         }
     } else {
@@ -5564,7 +5587,7 @@ static int hmx_mm_2d_f32_ex(struct htp_context *ctx,
                 const float *bias_chunk = has_bias ? (vtcm_bias + mr * src2_stride + nc) : NULL;
                 int chunk_dst_cols = dst_cols - (int)nc;
                 if (chunk_dst_cols > 0) {
-                    transfer_output_chunk_threaded(ctx, output_chunk, bias_chunk, vtcm_output, n_rows, n_cols, dst_stride, src2_stride, chunk_dst_cols, n_hvx);
+                    transfer_output_chunk_threaded_ex(ctx, output_chunk, bias_chunk, vtcm_output, n_rows, n_cols, dst_stride, src2_stride, chunk_dst_cols, n_hvx, apply_gelu);
                 }
             }
         }
@@ -5603,7 +5626,7 @@ static int hmx_mm_2d_f32(struct htp_context *ctx,
         ctx, weight_dma, dst, src2_addr, src2_bytes, act_dma_addr, 0, 0, weight,
         m, k, n, act_stride, act_elem_size, weight_stride, weight_type, k_valid,
         dst_stride, src2_stride, dst_cols, m_chunk, n_chunk, pipeline, n_hvx,
-        act_hvx, act_hvx_div, k_div, tile_size, aligned_tile_size, vtcm_size);
+        act_hvx, act_hvx_div, k_div, tile_size, aligned_tile_size, vtcm_size, false);
 }
 
 typedef struct {
@@ -9543,6 +9566,8 @@ static int hmx_mm_op_matmul(struct htp_ops_context * octx, const struct htp_mm_k
     const int act_stride = (int) (act->nb[1] / act_elem_size);
 
     const bool is_swiglu_mm = (octx->op == HTP_OP_MUL_MAT && octx->op_params[15] == HTP_MM_VARIANT_SWIGLU_MM);
+    const bool is_gelu      = ((octx->op == HTP_OP_MUL_MAT || octx->op == HTP_OP_MUL_MAT_ADD) &&
+                               octx->op_params[15] == HTP_MM_VARIANT_GELU);
     const struct htp_tensor * restrict act_up = is_swiglu_mm ? octx->src[3] : NULL;
 
     int m_start = 0;
@@ -9589,6 +9614,9 @@ static int hmx_mm_op_matmul(struct htp_ops_context * octx, const struct htp_mm_k
     const int        act_up_stride = act_up ? (int) (act_up->nb[1] / sizeof(float)) : 0;
 
     if (kparams->kernel_type == HTP_MM_KERNEL_HMX_BATCHED) {
+        if (is_gelu) {
+            return HTP_STATUS_NO_SUPPORT;
+        }
         hmx_mm_batched_params_t batch_params = {
             .dst               = dst_ptr,
             .bias_addr         = src2_addr,
@@ -9642,7 +9670,7 @@ static int hmx_mm_op_matmul(struct htp_ops_context * octx, const struct htp_mm_k
             kparams->n_act_hvx,
             &kparams->div_n_act_hvx,
             &kparams->div_ne00_padded,
-            kparams->tile_size, kparams->aligned_tile_size, kparams->vtcm_size
+            kparams->tile_size, kparams->aligned_tile_size, kparams->vtcm_size, is_gelu
         );
     }
 
