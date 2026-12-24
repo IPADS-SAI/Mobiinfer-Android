@@ -103,6 +103,9 @@ class I18nGuardrailTest {
             parsed[rel] = map
         }
 
+        assertEquals("选择语言", parsed.getValue("values-zh/strings.xml")["language_picker_title"])
+        assertEquals("選擇語言", parsed.getValue("values-b+zh+Hant/strings.xml")["language_picker_title"])
+
         val enKeys = parsed.getValue("values/strings.xml").keys
         for ((rel, map) in parsed) {
             if (rel == "values/strings.xml") continue

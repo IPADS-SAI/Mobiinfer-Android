@@ -126,7 +126,7 @@
     <string name="status_ready">Model ready</string>
     <string name="status_generating">Generating…</string>
     <string name="status_downloading">Downloading model…</string>
-    <string name="hint_server">Server address (e.g. 192.168.1.100:8888)</string>
+    <string name="hint_server">Server address (e.g. 203.0.113.100:8888)</string>
     <string name="download">Download</string>
     <string name="load_model">Load Model</string>
     <string name="hint_input">Message</string>

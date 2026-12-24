@@ -124,7 +124,7 @@
     <string name="status_ready">模型就绪</string>
     <string name="status_generating">正在生成回复...</string>
     <string name="status_downloading">正在下载模型...</string>
-    <string name="hint_server">服务器地址 (如 192.168.1.100:8888)</string>
+    <string name="hint_server">服务器地址 (如 203.0.113.100:8888)</string>
     <string name="download">下载模型</string>
     <string name="load_model">加载模型</string>
     <string name="hint_input">发消息</string>
