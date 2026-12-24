@@ -746,4 +746,5 @@
     <string name="legacy_snapdragon_chip_8_gen_2">Snapdragon 8 Gen 2 / SM8550</string>
     <string name="legacy_snapdragon_chip_8s_gen_3">Snapdragon 8s Gen 3 / SM8635</string>
     <string name="legacy_snapdragon_chip_8_gen_3">Snapdragon 8 Gen 3 / SM8650</string>
+    <string name="moe_prefill_allocation_error">Could not allocate the expert cache while processing input (layer %1$d, group %2$d, %3$d slots requested). Close other apps to free memory or shorten the input, then retry.</string>
 </resources>

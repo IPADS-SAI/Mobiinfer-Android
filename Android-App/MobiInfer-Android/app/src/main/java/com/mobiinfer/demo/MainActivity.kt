@@ -3597,6 +3597,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun formatStreamErrorMessage(error: Throwable): String {
+        ServerFirstChatBridge.parsePrefillAllocationError(error)?.let {
+            return getString(R.string.moe_prefill_allocation_error, it.layer, it.group, it.requiredSlots)
+        }
         if (ServerFirstChatBridge.isContextOverflowError(error)) {
             val details = ServerFirstChatBridge.parseContextOverflowDetails(error)
             val promptTokens = details?.promptTokens ?: 0
