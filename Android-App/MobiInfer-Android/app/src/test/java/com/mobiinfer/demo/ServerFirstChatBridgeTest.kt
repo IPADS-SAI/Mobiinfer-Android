@@ -165,6 +165,86 @@ class ServerFirstChatBridgeTest {
                 visionLoadedOnServer = false,
             )
         )
+
+        // Pending native video prefill must route through native JNI even when
+        // Server-First, visionLoadedOnServer, and hasDeferredVisionOnServer are enabled,
+        // so prefilled video frames are never silently dropped.
+        assertFalse(
+            ServerFirstChatBridge.shouldUseServerFirst(
+                flagEnabled = true,
+                isHexagonNpuMoe = true,
+                loopbackPort = 8080,
+                internalToken = "tok-01",
+                hasBenchmarkRuntimeOverride = false,
+                hasPendingOrHistoryImages = false,
+                visionLoadedOnServer = true,
+                hasDeferredVisionOnServer = true,
+                hasPendingVideoPrefill = true,
+            )
+        )
+        assertTrue(
+            ServerFirstChatBridge.shouldUseServerFirst(
+                flagEnabled = true,
+                isHexagonNpuMoe = true,
+                loopbackPort = 8080,
+                internalToken = "tok-01",
+                hasBenchmarkRuntimeOverride = false,
+                hasPendingOrHistoryImages = false,
+                visionLoadedOnServer = true,
+                hasDeferredVisionOnServer = true,
+                hasPendingVideoPrefill = false,
+            )
+        )
+    }
+
+    @Test
+    fun samplingOptionsMatchCppSingleSourceDefaultsAcrossTemperatureGrid() {
+        // Greedy temperatures (0.0, negative, -0.0, sub-0.05 snapping to 0.0) -> exact greedy tuple.
+        for (raw in listOf(0.0f, -0.0f, -0.5f, 0.04f)) {
+            val opts = ServerFirstChatBridge.buildSamplingOptions(raw)
+            assertEquals("temp=$raw", 0.0f, opts.temperature!!, 1e-6f)
+            assertEquals("temp=$raw topK", ServerFirstChatBridge.SAMPLING_GREEDY_TOP_K, opts.topK)
+            assertEquals("temp=$raw topP", ServerFirstChatBridge.SAMPLING_GREEDY_TOP_P, opts.topP!!, 1e-6f)
+            assertEquals(
+                "temp=$raw repeatPenalty",
+                ServerFirstChatBridge.SAMPLING_GREEDY_REPEAT_PENALTY,
+                opts.repeatPenalty!!,
+                1e-6f,
+            )
+            assertEquals("temp=$raw seed", ServerFirstChatBridge.SAMPLING_DEFAULT_SEED, opts.seed)
+        }
+
+        // Non-finite temperatures fall back to default 0.6 interactive tuple.
+        for (raw in listOf(Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY)) {
+            val opts = ServerFirstChatBridge.buildSamplingOptions(raw)
+            assertEquals("temp=$raw", SamplingTemperature.DEFAULT, opts.temperature!!, 1e-6f)
+            assertEquals("temp=$raw topK", ServerFirstChatBridge.SAMPLING_INTERACTIVE_TOP_K, opts.topK)
+            assertEquals("temp=$raw topP", ServerFirstChatBridge.SAMPLING_INTERACTIVE_TOP_P, opts.topP!!, 1e-6f)
+            assertEquals(
+                "temp=$raw repeatPenalty",
+                ServerFirstChatBridge.SAMPLING_INTERACTIVE_REPEAT_PENALTY,
+                opts.repeatPenalty!!,
+                1e-6f,
+            )
+            assertEquals("temp=$raw seed", ServerFirstChatBridge.SAMPLING_DEFAULT_SEED, opts.seed)
+        }
+
+        // Interactive temperatures snap onto the 0.1 grid clamped to [0.1, 1.5].
+        val expectedGrid = listOf(
+            0.06f to 0.1f,
+            0.64f to 0.6f,
+            0.66f to 0.7f,
+            1.5f to 1.5f,
+            2.4f to 1.5f,
+        )
+        for ((raw, expectedTemp) in expectedGrid) {
+            val opts = ServerFirstChatBridge.buildSamplingOptions(raw)
+            assertEquals("temp=$raw", expectedTemp, opts.temperature!!, 1e-6f)
+            assertEquals(40, opts.topK)
+            assertEquals(0.95f, opts.topP!!, 1e-6f)
+            assertEquals(1.1f, opts.repeatPenalty!!, 1e-6f)
+            assertEquals(42L, opts.seed)
+        }
     }
 
     @Test

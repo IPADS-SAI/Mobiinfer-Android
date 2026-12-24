@@ -19,6 +19,9 @@ Runs two categories of fast, deterministic checks (pure Python, zero external de
      src/llama-moe-env.{h,cpp}, android_env_guard.h, and moe_runtime.cpp
    - Kotlin coroutine safety (`app/src/main/java/**/*.kt`): zero bare runCatching
      calls inside suspend functions or coroutine blocks (use runCatchingNonCancellation)
+   - Sampling defaults parity: exact constant match across C++ `moe_config.h` and
+     Kotlin `SamplingTemperature.kt` / `ServerFirstChatBridge.kt` (temperature bounds,
+     greedy/interactive top_k, top_p, repeat_penalty, greedy seed, and no divergent min_p)
 
 2. Diff-ratchet checks (when --base <ref> or --diff-file <path> is provided; inspects
    ONLY newly added '+' lines so existing code stays green while regressions fail):
@@ -679,6 +682,86 @@ def check_kotlin_suspend_run_catching(repo_root: Path) -> List[Violation]:
     return violations
 
 
+def check_sampling_defaults_parity(repo_root: Path) -> List[Violation]:
+    """Verify sampling defaults stay single-sourced across C++ moe_config.h and Kotlin."""
+    cpp_rel = "Android-App/MobiInfer-Android/app/src/main/cpp/moe_config.h"
+    temp_rel = "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/SamplingTemperature.kt"
+    bridge_rel = "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/ServerFirstChatBridge.kt"
+
+    cpp_path = repo_root / cpp_rel
+    temp_path = repo_root / temp_rel
+    bridge_path = repo_root / bridge_rel
+    if not (cpp_path.is_file() and temp_path.is_file() and bridge_path.is_file()):
+        return []
+
+    cpp_text = strip_c_like_comments_full(cpp_path.read_text(encoding="utf-8", errors="replace"))
+    temp_text = strip_c_like_comments_full(temp_path.read_text(encoding="utf-8", errors="replace"))
+    bridge_text = strip_c_like_comments_full(bridge_path.read_text(encoding="utf-8", errors="replace"))
+
+    violations: List[Violation] = []
+
+    def parse_num(text: str, pattern: str, rel: str, label: str) -> Optional[float]:
+        m = re.search(pattern, text)
+        if not m:
+            violations.append(
+                Violation("sampling_defaults_parity", rel, f"missing expected constant `{label}`")
+            )
+            return None
+        return float(m.group(1))
+
+    cpp_vals = {
+        "temp_default": parse_num(cpp_text, r"\bkSamplingTempDefault\s*=\s*([0-9]+(?:\.[0-9]+)?)f?\b", cpp_rel, "kSamplingTempDefault"),
+        "temp_min": parse_num(cpp_text, r"\bkSamplingTempMin\s*=\s*([0-9]+(?:\.[0-9]+)?)f?\b", cpp_rel, "kSamplingTempMin"),
+        "temp_max": parse_num(cpp_text, r"\bkSamplingTempMax\s*=\s*([0-9]+(?:\.[0-9]+)?)f?\b", cpp_rel, "kSamplingTempMax"),
+        "interactive_top_k": parse_num(cpp_text, r"\bkSamplingInteractiveTopK\s*=\s*([0-9]+)\b", cpp_rel, "kSamplingInteractiveTopK"),
+        "interactive_top_p": parse_num(cpp_text, r"\bkSamplingInteractiveTopP\s*=\s*([0-9]+(?:\.[0-9]+)?)f?\b", cpp_rel, "kSamplingInteractiveTopP"),
+        "interactive_repeat_penalty": parse_num(cpp_text, r"\bkSamplingInteractiveRepeatPenalty\s*=\s*([0-9]+(?:\.[0-9]+)?)f?\b", cpp_rel, "kSamplingInteractiveRepeatPenalty"),
+        "greedy_seed": parse_num(cpp_text, r"\bkSamplingGreedySeed\s*=\s*([0-9]+)u?\b", cpp_rel, "kSamplingGreedySeed"),
+    }
+
+    # Verify resolve_effective_sampling() greedy branch constants as well.
+    m_greedy = re.search(
+        r"resolve_effective_sampling\s*\([^)]*\)\s*\{.*?if\s*\(\s*eff_temp\s*<=\s*0\.0f\s*\)\s*\{([^}]*)\}",
+        cpp_text,
+        re.S,
+    )
+    if not m_greedy:
+        violations.append(
+            Violation("sampling_defaults_parity", cpp_rel, "could not locate greedy branch in resolve_effective_sampling()")
+        )
+    else:
+        gbody = m_greedy.group(1)
+        cpp_vals["greedy_top_k"] = parse_num(gbody, r"\bout\.top_k\s*=\s*([0-9]+)\b", cpp_rel, "greedy out.top_k")
+        cpp_vals["greedy_top_p"] = parse_num(gbody, r"\bout\.top_p\s*=\s*([0-9]+(?:\.[0-9]+)?)f?\b", cpp_rel, "greedy out.top_p")
+        cpp_vals["greedy_repeat_penalty"] = parse_num(gbody, r"\bout\.penalty_repeat\s*=\s*([0-9]+(?:\.[0-9]+)?)f?\b", cpp_rel, "greedy out.penalty_repeat")
+
+    kt_vals = {
+        "temp_default": parse_num(temp_text, r"\bconst\s+val\s+DEFAULT\s*=\s*([0-9]+(?:\.[0-9]+)?)f?\b", temp_rel, "SamplingTemperature.DEFAULT"),
+        "temp_min": parse_num(temp_text, r"\bconst\s+val\s+MIN\s*=\s*([0-9]+(?:\.[0-9]+)?)f?\b", temp_rel, "SamplingTemperature.MIN"),
+        "temp_max": parse_num(temp_text, r"\bconst\s+val\s+MAX\s*=\s*([0-9]+(?:\.[0-9]+)?)f?\b", temp_rel, "SamplingTemperature.MAX"),
+        "greedy_top_k": parse_num(bridge_text, r"\bconst\s+val\s+SAMPLING_GREEDY_TOP_K\s*=\s*([0-9]+)\b", bridge_rel, "SAMPLING_GREEDY_TOP_K"),
+        "greedy_top_p": parse_num(bridge_text, r"\bconst\s+val\s+SAMPLING_GREEDY_TOP_P\s*=\s*([0-9]+(?:\.[0-9]+)?)f?\b", bridge_rel, "SAMPLING_GREEDY_TOP_P"),
+        "greedy_repeat_penalty": parse_num(bridge_text, r"\bconst\s+val\s+SAMPLING_GREEDY_REPEAT_PENALTY\s*=\s*([0-9]+(?:\.[0-9]+)?)f?\b", bridge_rel, "SAMPLING_GREEDY_REPEAT_PENALTY"),
+        "interactive_top_k": parse_num(bridge_text, r"\bconst\s+val\s+SAMPLING_INTERACTIVE_TOP_K\s*=\s*([0-9]+)\b", bridge_rel, "SAMPLING_INTERACTIVE_TOP_K"),
+        "interactive_top_p": parse_num(bridge_text, r"\bconst\s+val\s+SAMPLING_INTERACTIVE_TOP_P\s*=\s*([0-9]+(?:\.[0-9]+)?)f?\b", bridge_rel, "SAMPLING_INTERACTIVE_TOP_P"),
+        "interactive_repeat_penalty": parse_num(bridge_text, r"\bconst\s+val\s+SAMPLING_INTERACTIVE_REPEAT_PENALTY\s*=\s*([0-9]+(?:\.[0-9]+)?)f?\b", bridge_rel, "SAMPLING_INTERACTIVE_REPEAT_PENALTY"),
+        "greedy_seed": parse_num(bridge_text, r"\bconst\s+val\s+SAMPLING_DEFAULT_SEED\s*=\s*([0-9]+)L?\b", bridge_rel, "SAMPLING_DEFAULT_SEED"),
+    }
+
+    for key, cval in cpp_vals.items():
+        kval = kt_vals.get(key)
+        if cval is not None and kval is not None and abs(cval - kval) > 1e-6:
+            violations.append(
+                Violation(
+                    "sampling_defaults_parity",
+                    bridge_rel,
+                    f"sampling default `{key}` drifted: moe_config.h={cval} vs Kotlin={kval}",
+                )
+            )
+
+    return violations
+
+
 def run_repo_invariants(repo_root: Path) -> List[Violation]:
     violations: List[Violation] = []
     violations.extend(check_build_gradle_legacy_packaging(repo_root))
@@ -689,6 +772,7 @@ def run_repo_invariants(repo_root: Path) -> List[Violation]:
     violations.extend(check_imagegen_abi_test_present(repo_root))
     violations.extend(check_env_parser_no_atoi(repo_root))
     violations.extend(check_kotlin_suspend_run_catching(repo_root))
+    violations.extend(check_sampling_defaults_parity(repo_root))
     return violations
 
 

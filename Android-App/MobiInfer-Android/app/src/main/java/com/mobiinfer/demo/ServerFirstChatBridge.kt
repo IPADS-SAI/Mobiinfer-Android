@@ -331,6 +331,20 @@ internal class ServerFirstChatBridge {
         internal const val MAX_AUTO_CHAT_MAX_TOKENS = 16_384
         private const val MIN_EFFECTIVE_CONTEXT_CAP = 256
 
+        // Single-source sampling defaults mirrored from
+        // `Android-App/.../cpp/moe_config.h:resolve_effective_sampling()` and verified
+        // in CI by `scripts/ci/check-static-guards.py` (`sampling_defaults_parity`).
+        // `min_p` is intentionally left unset on both sides so Server-First HTTP, MoE
+        // JNI, and Dense JNI all inherit `common_params_sampling::min_p` (`0.05f` in
+        // `common/common.h`, bypassed on greedy `temp == 0.0f`).
+        internal const val SAMPLING_GREEDY_TOP_K = 1
+        internal const val SAMPLING_GREEDY_TOP_P = 1.0f
+        internal const val SAMPLING_GREEDY_REPEAT_PENALTY = 1.0f
+        internal const val SAMPLING_INTERACTIVE_TOP_K = 40
+        internal const val SAMPLING_INTERACTIVE_TOP_P = 0.95f
+        internal const val SAMPLING_INTERACTIVE_REPEAT_PENALTY = 1.1f
+        internal const val SAMPLING_DEFAULT_SEED = 42L
+
         /**
          * Resolves the per-turn output token budget for a chat request.
          *
@@ -553,10 +567,22 @@ internal class ServerFirstChatBridge {
          * Pure routing predicate determining whether the current turn should execute
          * through [LocalServerChatClient] or fall back to the legacy JNI path.
          *
-         * When [hasDeferredVisionOnServer] is true (Issue #377), the embedded server
-         * already has `server_deferred_mmproj_config` registered so the first image
-         * turn triggers in-place lazy mmproj loading on `127.0.0.1` instead of
-         * forcing a full JNI teardown/reload storm.
+         * Explicit fallback boundaries (pinned by `ServerFirstChatBridgeTest`):
+         * - [flagEnabled]: reversible rollback kill-switch (`LlamaEngine.serverFirstChatEnabled`).
+         * - [isHexagonNpuMoe]: dense models stay on direct-JNI until `#292` Phase 2 (PR-C).
+         * - [loopbackPort] / [internalToken]: fail-closed loopback listener & bearer auth.
+         * - [hasBenchmarkRuntimeOverride]: genuinely requires native `MoeRuntime::submit()`
+         *   today so `runtime.json` (`benchmark_prompt_file(s)`, `max_tokens`, `temp`,
+         *   `temperature`, `seed`) and `<model_dir>/benchmark.jsonl` recording stay intact.
+         * - [hasPendingVideoPrefill]: `LlamaEngine.prefillVideoFrames()` feeds up to 64
+         *   frames sequentially through native `mtmd` under a temporary slice=1 cap rather
+         *   than embedding 64 base64 PNGs in one HTTP JSON body; routing through native
+         *   prevents silently dropping prefilled video frames.
+         * - [hasPendingOrHistoryImages]: when [hasDeferredVisionOnServer] is true
+         *   (Issue #377), the embedded server already has `server_deferred_mmproj_config`
+         *   registered so the first image turn triggers in-place lazy mmproj loading on
+         *   `127.0.0.1` instead of forcing a full JNI teardown/reload storm; otherwise
+         *   it falls back to JNI until [visionLoadedOnServer] is true.
          */
         @JvmOverloads
         fun shouldUseServerFirst(
@@ -568,12 +594,14 @@ internal class ServerFirstChatBridge {
             hasPendingOrHistoryImages: Boolean,
             visionLoadedOnServer: Boolean,
             hasDeferredVisionOnServer: Boolean = false,
+            hasPendingVideoPrefill: Boolean = false,
         ): Boolean {
             if (!flagEnabled) return false
             if (!isHexagonNpuMoe) return false
             if (loopbackPort !in LocalServerChatClient.MIN_PORT..LocalServerChatClient.MAX_PORT) return false
             if (internalToken.isBlank()) return false
             if (hasBenchmarkRuntimeOverride) return false
+            if (hasPendingVideoPrefill) return false
             if (hasPendingOrHistoryImages && !visionLoadedOnServer && !hasDeferredVisionOnServer) return false
             return true
         }
@@ -581,24 +609,28 @@ internal class ServerFirstChatBridge {
         /**
          * Maps the user's live [SamplingTemperature] into OpenAI sampling fields
          * aligned with `moe_config.h:resolve_effective_sampling()`.
+         *
+         * Note: interactive turns intentionally keep [SAMPLING_DEFAULT_SEED] (`42L`,
+         * PR #410) for reproducible in-app chat demos, while `moe_config.h` uses
+         * `kSamplingRandomSeed` (`LLAMA_DEFAULT_SEED`) unless `runtime.json` sets `"seed"`.
          */
         fun buildSamplingOptions(temperature: Float): LocalServerChatClient.SamplingOptions {
             val sanitized = SamplingTemperature.sanitize(temperature)
             return if (sanitized <= 0.0f) {
                 LocalServerChatClient.SamplingOptions(
-                    temperature = 0.0f,
-                    topK = 1,
-                    topP = 1.0f,
-                    repeatPenalty = 1.0f,
-                    seed = 42L,
+                    temperature = SamplingTemperature.MIN,
+                    topK = SAMPLING_GREEDY_TOP_K,
+                    topP = SAMPLING_GREEDY_TOP_P,
+                    repeatPenalty = SAMPLING_GREEDY_REPEAT_PENALTY,
+                    seed = SAMPLING_DEFAULT_SEED,
                 )
             } else {
                 LocalServerChatClient.SamplingOptions(
                     temperature = sanitized,
-                    topK = 40,
-                    topP = 0.95f,
-                    repeatPenalty = 1.1f,
-                    seed = 42L,
+                    topK = SAMPLING_INTERACTIVE_TOP_K,
+                    topP = SAMPLING_INTERACTIVE_TOP_P,
+                    repeatPenalty = SAMPLING_INTERACTIVE_REPEAT_PENALTY,
+                    seed = SAMPLING_DEFAULT_SEED,
                 )
             }
         }

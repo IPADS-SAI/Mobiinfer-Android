@@ -675,6 +675,75 @@ class DiffRatchetTests(unittest.TestCase):
             )
             self.assertEqual(hits_ok, [])
 
+    def test_sampling_defaults_parity_catches_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cpp_ok = """
+            inline constexpr float    kSamplingTempDefault              = 0.6f;
+            inline constexpr float    kSamplingTempMin                  = 0.0f;
+            inline constexpr float    kSamplingTempMax                  = 1.5f;
+            inline constexpr int32_t  kSamplingInteractiveTopK          = 40;
+            inline constexpr float    kSamplingInteractiveTopP          = 0.95f;
+            inline constexpr float    kSamplingInteractiveRepeatPenalty = 1.1f;
+            inline constexpr uint32_t kSamplingGreedySeed               = 42u;
+            inline EffectiveSamplingParams resolve_effective_sampling(float ui_temp, const RuntimeSamplingOverride & rt_override) {
+                EffectiveSamplingParams out{};
+                if (eff_temp <= 0.0f) {
+                    out.temp = 0.0f;
+                    out.top_k = 1;
+                    out.top_p = 1.0f;
+                    out.penalty_repeat = 1.0f;
+                    out.seed = kSamplingGreedySeed;
+                }
+                return out;
+            }
+            """
+            temp_ok = """
+            object SamplingTemperature {
+                const val DEFAULT = 0.6f
+                const val MIN = 0.0f
+                const val MAX = 1.5f
+            }
+            """
+            bridge_ok = """
+            internal class ServerFirstChatBridge {
+                companion object {
+                    internal const val SAMPLING_GREEDY_TOP_K = 1
+                    internal const val SAMPLING_GREEDY_TOP_P = 1.0f
+                    internal const val SAMPLING_GREEDY_REPEAT_PENALTY = 1.0f
+                    internal const val SAMPLING_INTERACTIVE_TOP_K = 40
+                    internal const val SAMPLING_INTERACTIVE_TOP_P = 0.95f
+                    internal const val SAMPLING_INTERACTIVE_REPEAT_PENALTY = 1.1f
+                    internal const val SAMPLING_DEFAULT_SEED = 42L
+                }
+            }
+            """
+            _write(root, "Android-App/MobiInfer-Android/app/src/main/cpp/moe_config.h", cpp_ok)
+            _write(root, "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/SamplingTemperature.kt", temp_ok)
+            _write(root, "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/ServerFirstChatBridge.kt", bridge_ok)
+            self.assertEqual(guards.check_sampling_defaults_parity(root), [])
+
+            # Drift interactive top_p in Kotlin -> caught immediately.
+            _write(
+                root,
+                "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/ServerFirstChatBridge.kt",
+                bridge_ok.replace("0.95f", "0.90f"),
+            )
+            hits = guards.check_sampling_defaults_parity(root)
+            self.assertEqual([h.rule for h in hits], ["sampling_defaults_parity"])
+            self.assertIn("interactive_top_p", hits[0].message)
+
+            # Restore Kotlin, drift C++ default temperature -> caught immediately.
+            _write(root, "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/ServerFirstChatBridge.kt", bridge_ok)
+            _write(
+                root,
+                "Android-App/MobiInfer-Android/app/src/main/cpp/moe_config.h",
+                cpp_ok.replace("0.6f", "0.7f"),
+            )
+            hits_temp = guards.check_sampling_defaults_parity(root)
+            self.assertEqual([h.rule for h in hits_temp], ["sampling_defaults_parity"])
+            self.assertIn("temp_default", hits_temp[0].message)
+
     def test_cli_main_passes_on_clean_repo(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
