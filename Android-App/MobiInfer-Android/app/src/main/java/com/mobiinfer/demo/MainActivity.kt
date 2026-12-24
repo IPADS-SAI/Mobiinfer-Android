@@ -46,6 +46,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.onCompletion
@@ -57,6 +58,17 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
+
+// sendUserPrompt returns a cold flow. Only intercept upstream failures, so
+// cancellation and errors from the UI collector still propagate.
+internal suspend fun Flow<String>.collectImageContinuation(onToken: suspend (String) -> Unit): Exception? {
+    var failure: Exception? = null
+    catch { error ->
+        if (error !is Exception || error is CancellationException) throw error
+        failure = error
+    }.collect { onToken(it) }
+    return failure
+}
 
 class MainActivity : AppCompatActivity() {
 
@@ -2320,29 +2332,26 @@ class MainActivity : AppCompatActivity() {
     /** Streams the model's follow-up message into [aiMsgId]. */
     private fun streamChatContinuation(aiMsgId: Long, prompt: String = "(continue)") {
         generationJob = lifecycleScope.launch(Dispatchers.Default) {
-            val tokens = runCatching { engine.sendUserPrompt(prompt, predictLength = 160) }
-                .getOrElse { error ->
-                    Log.e(TAG, "Continuation failed", error)
-                    withContext(Dispatchers.Main) { updateAiStatus(aiMsgId, null) }
-                    return@launch
-                }
             val text = StringBuilder()
-            tokens
-                .onCompletion { _ ->
-                    withContext(Dispatchers.Main) {
-                        updateAiStatus(aiMsgId, null)
-                        setAiText(aiMsgId, text.toString(), isGenerating = false)
-                        enableInput(true)
-                        persistCurrentConversation()
-                        refreshConversationList()
-                    }
-                }
-                .collect { token ->
+            val failure = engine.sendUserPrompt(prompt, predictLength = 160)
+                .collectImageContinuation { token ->
                     text.append(token)
                     withContext(Dispatchers.Main) {
                         setAiText(aiMsgId, text.toString(), isGenerating = true)
                     }
                 }
+            withContext(Dispatchers.Main) {
+                if (failure != null) {
+                    Log.e(TAG, "Continuation failed", failure)
+                    Toast.makeText(this@MainActivity, formatStreamErrorMessage(failure), Toast.LENGTH_LONG).show()
+                }
+                updateAiStatus(aiMsgId, null)
+                val reply = text.toString().ifBlank { getString(R.string.tool_image_done_no_reply) }
+                setAiText(aiMsgId, reply, isGenerating = false)
+                enableInput(true)
+                persistCurrentConversation()
+                refreshConversationList()
+            }
         }
     }
 

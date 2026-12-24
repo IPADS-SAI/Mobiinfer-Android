@@ -62,29 +62,7 @@ class ModelDownloadService : Service() {
         val action = intent?.action ?: ACTION_START
 
         if (action == ACTION_PAUSE || action == ACTION_CANCEL) {
-            val modelId = currentModelId ?: ModelDownloadController.runningModelId()
-            Log.i(TAG, "Pause/cancel requested (model=$modelId)")
-            // Flag the stop *before* cancelling: the job may already be past
-            // every suspension point (inside a blocking socket read), and the
-            // flag is what keeps it from resuming or reporting completion.
-            if (modelId != null) {
-                LlamaEngine.flagDownloadStop(modelId)
-            }
-            activeStartId = null
-            currentModelId = null
-            downloadJob?.cancel()
-            if (modelId != null) {
-                if (action == ACTION_CANCEL) {
-                    ModelDownloadController.markCancelled(modelId)
-                } else {
-                    ModelDownloadController.markPaused(modelId, LlamaEngine.pausedDownloadProgress(
-                        this, lastProgress.downloadedBytes, lastProgress.totalBytes
-                    ))
-                }
-            }
-            releaseWakeLock()
-            stopForegroundCompat()
-            stopSelf()
+            stopDownload(cancel = action == ACTION_CANCEL)
             return START_NOT_STICKY
         }
 
@@ -166,6 +144,38 @@ class ModelDownloadService : Service() {
             }
         }
         return START_NOT_STICKY
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        Log.w(TAG, "Download service timed out (startId=$startId, type=$fgsType)")
+        // Stop within the OS grace period, without waiting for blocking network I/O.
+        stopDownload(cancel = false)
+    }
+
+    private fun stopDownload(cancel: Boolean) {
+        val modelId = currentModelId ?: ModelDownloadController.runningModelId()
+        Log.i(TAG, "Pause/cancel requested (model=$modelId)")
+        // Flag the stop *before* cancelling: the job may already be past
+        // every suspension point (inside a blocking socket read), and the
+        // flag is what keeps it from resuming or reporting completion.
+        if (modelId != null) {
+            LlamaEngine.flagDownloadStop(modelId)
+        }
+        activeStartId = null
+        currentModelId = null
+        downloadJob?.cancel()
+        if (modelId != null) {
+            if (cancel) {
+                ModelDownloadController.markCancelled(modelId)
+            } else {
+                ModelDownloadController.markPaused(modelId, LlamaEngine.pausedDownloadProgress(
+                    this, lastProgress.downloadedBytes, lastProgress.totalBytes
+                ))
+            }
+        }
+        releaseWakeLock()
+        stopForegroundCompat()
+        stopSelf()
     }
 
     override fun onDestroy() {
