@@ -507,11 +507,13 @@ bool imagegen_generate(imagegen_ctx * ctx,
     }
     if (params->vae_tiling) {
         gp.vae_tiling_params.enabled = true;
-        // Tile geometry is left at the sdcpp defaults: a larger tile costs more
-        // per forward pass than the reduced tile count saves, and a smaller
-        // overlap does not change the tile count at the sizes used here.
-        // (Measured: raising it to 512 px took a 1024x1024 decode from 38 s to
-        // 654 s, so the default stands.)
+        if (params->vae_tile_size > 0) {
+            gp.vae_tiling_params.tile_size_w = params->vae_tile_size;
+            gp.vae_tiling_params.tile_size_h = params->vae_tile_size;
+        }
+        if (params->vae_tile_overlap > 0.0f && params->vae_tile_overlap <= 0.5f) {
+            gp.vae_tiling_params.target_overlap = params->vae_tile_overlap;
+        }
     }
 
     // This API version has no per-step callback; the callback is only used to
