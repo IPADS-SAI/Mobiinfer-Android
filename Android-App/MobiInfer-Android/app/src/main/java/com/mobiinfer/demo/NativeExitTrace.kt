@@ -24,7 +24,7 @@ internal object NativeExitTrace {
         var size = 0
         while (size < LIMIT) {
             if (size == bytes.size) bytes = bytes.copyOf(minOf(LIMIT, size * 2))
-            val n = input.read(bytes, size, LIMIT - size)
+            val n = input.read(bytes, size, bytes.size - size)
             if (n <= 0) break
             size += n
         }
