@@ -31,3 +31,13 @@ exact recall checks are heuristics and cannot establish factual correctness.
 Do not publish raw device logs.
 
 Run offline tests with `cd bench/qwen4-multiturn && python3 -B -m unittest`.
+
+## Long-input regression for #460
+
+Run once with `--case long-first` and again after a server restart with
+`--case long-followup`. Both send the same synthetic Chinese city report
+request (roughly 800 user tokens on Qwen4). The second starts with 你好 and
+includes the actual reply. These cases use temperature 0.6, a 24-token greeting
+limit and a 384-token report limit. A pass checks transport and basic output
+integrity only. Record the effective prompt length, which varies by template.
+Compare 16K paged KV and 4K nonpaged KV on the same device and model.
