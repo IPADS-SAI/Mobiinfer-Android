@@ -167,6 +167,11 @@ internal class ImageStackLifecycleCoordinator(
             if (it.isDestroyed) ImageEngine.getInstance(ctx).also { fresh -> imageEngine = fresh } else it
         }
         imageEngine = engine
+        // A missing optional native bundle cannot be fixed by unloading chat.
+        if (!engine.awaitInitialized()) {
+            lastImagePreparationError = engine.lastError ?: activity.getString(R.string.image_load_failed)
+            return null
+        }
         if (ImageLocalApiController.isBusy || engine.isGenerating || engine.state.value is ImageState.LoadingModel) {
             CriticalLog.log("image", "prepareImageEngine aborted: Image Local API is actively using ImageEngine")
             lastImagePreparationError = activity.getString(R.string.image_api_busy_interactive_conflict)

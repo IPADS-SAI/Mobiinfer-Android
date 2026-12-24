@@ -474,6 +474,15 @@ object ImageLocalApiController {
             val engine = ImageEngine.getInstance(appContext).let { current ->
                 if (current.isDestroyed) ImageEngine.getInstance(appContext) else current
             }
+            // Reject an unavailable build before memory arbitration can evict chat.
+            if (!engine.awaitInitialized()) {
+                throw ImageLocalApiServer.HttpError(
+                    statusCode = 503,
+                    errorType = "server_error",
+                    errorCode = "image_engine_unavailable",
+                    message = appContext.getString(R.string.imagegen_native_unavailable),
+                )
+            }
             val currentState = engine.state.value
             if (engine.isGenerating || currentState is ImageState.LoadingModel) {
                 throw ImageLocalApiServer.HttpError(

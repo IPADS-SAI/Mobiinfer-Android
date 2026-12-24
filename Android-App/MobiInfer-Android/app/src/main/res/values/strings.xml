@@ -622,6 +622,7 @@
     <string name="update_install_failed">无法拉起系统安装器，请手动安装</string>
     <string name="update_busy">正在生成，请稍后再更新</string>
     <string name="imagegen_unsupported_chipset">当前芯片 %1$s 暂不支持 NPU 文生图。</string>
+    <string name="imagegen_native_unavailable">无法加载生图组件。请安装包含生图功能的完整版本后重试。</string>
     <string name="tts_import_ref">导入参考音频</string>
     <string name="tts_import_ref_failed">无法导入参考音频。请选择 8 位或 16 位 PCM WAV 文件。</string>
     <string name="tts_ref_audio_info">参考音频 %1$.1f 秒，%2$d KB</string>

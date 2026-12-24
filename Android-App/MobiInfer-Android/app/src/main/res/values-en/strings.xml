@@ -626,6 +626,7 @@
     <string name="update_install_failed">Could not open the system installer. Install the APK manually.</string>
     <string name="update_busy">Busy generating. Try again when it finishes.</string>
     <string name="imagegen_unsupported_chipset">NPU image generation is unavailable on this device (%1$s).</string>
+    <string name="imagegen_native_unavailable">Could not load the image generation component. Install a full build with image generation support and try again.</string>
     <string name="tts_import_ref">Import reference audio</string>
     <string name="tts_import_ref_failed">Could not import reference audio. Select an 8-bit or 16-bit PCM WAV file.</string>
     <string name="tts_ref_audio_info">Reference audio: %1$.1f s, %2$d KB</string>
