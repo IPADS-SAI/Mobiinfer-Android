@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import runpy
 import shutil
 import struct
 import subprocess
@@ -168,6 +169,43 @@ class TestPrepareSdCpp(unittest.TestCase):
         )
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("subdirectory", res.stderr)
+
+    @unittest.skipUnless(shutil.which("cmake") and shutil.which("ninja"), "requires CMake and Ninja")
+    def test_cmake_verifies_export_and_rechecks_patch_changes(self) -> None:
+        # A minimal locked export exercises the offline build without any Git checkout.
+        prepare = runpy.run_path(str(PREPARE))
+        project = self.tmp / "tools/imagegen"
+        project.mkdir(parents=True)
+        for name in ("CMakeLists.txt", "prepare-sdcpp", "imagegen.cpp", "imagegen.h"):
+            shutil.copy2(HERE / name, project)
+        lock_path = self._copy_patches(self.tmp / "patches/sdcpp")
+        src = self.tmp / "export/src"
+        (src / "ggml").mkdir(parents=True)
+        (src / "ggml/CMakeLists.txt").touch()
+        (src / "CMakeLists.txt").write_text("add_library(stable-diffusion INTERFACE)\n")
+        lock = json.loads(lock_path.read_text())
+        lock["source_tree"] = prepare["compute_git_tree_id"](src)
+        lock_path.write_text(json.dumps(lock))
+        ready = src.parent / "READY"
+        ready.write_text(json.dumps(dict(lock, source_key=prepare["compute_source_key"](lock))))
+
+        build = self.tmp / "build"
+        configure = ["cmake", "-G", "Ninja", "-S", str(project), "-B", str(build),
+                     f"-DSDCPP_SOURCE_DIR={src}"]
+        subprocess.run(configure, check=True, capture_output=True, text=True)
+        patch = lock_path.parent / "10-ggml-core.patch"
+        original = patch.read_bytes()
+        patch.write_bytes(b"changed\n")
+        result = subprocess.run(["cmake", "--build", str(build), "--target", "help"],
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("digest mismatch", result.stdout + result.stderr)
+
+        patch.write_bytes(original)
+        (src / "unlocked.cpp").touch()
+        result = subprocess.run(configure, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("integrity/tree verification", result.stderr)
 
     def test_full_replay_cache_determinism_and_concurrency(self) -> None:
         if not (self.sd_dir / "CMakeLists.txt").is_file() or not (self.sd_dir / "ggml/CMakeLists.txt").is_file():

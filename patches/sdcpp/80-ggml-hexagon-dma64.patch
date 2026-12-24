@@ -230,7 +230,7 @@ index 5133617..85336d6 100644
      return supp;
  }
 diff --git a/ggml/src/ggml-hexagon/htp/conv2dhmx-ops.c b/ggml/src/ggml-hexagon/htp/conv2dhmx-ops.c
-index 8cba48d..5cd5541 100644
+index 8cba48d..d061911 100644
 --- a/ggml/src/ggml-hexagon/htp/conv2dhmx-ops.c
 +++ b/ggml/src/ggml-hexagon/htp/conv2dhmx-ops.c
 @@ -35,8 +35,10 @@
@@ -246,9 +246,20 @@ index 8cba48d..5cd5541 100644
      float *        dst;    // [OW][OH][OC]
  
      uint8_t * vtcm_act;    // [n_dot_tiles][1024] fp16 patch tiles
-@@ -114,14 +116,17 @@ static void cv_copy_weight_rows_dma(dma_queue * dma_q,
+@@ -90,7 +92,7 @@ static inline float cv_input_at(const struct htp_conv2dhmx_ctx * c,
+ // with IC=512/256/128/64 satisfies) all three strides are equal, so this lands on
+ // dma_queue_push's contiguous fast path. F32 weights cannot use DMA: the hardware
+ // does not convert types, so that case stays on the CPU.
+-static void cv_copy_weight_rows_dma(dma_queue * dma_q,
++static bool cv_copy_weight_rows_dma(dma_queue * dma_q,
+                                     __fp16 * restrict stage,
+                                     const struct htp_conv2dhmx_ctx * c,
+                                     const struct htp_conv2dhmx_kernel_params * kp,
+@@ -113,12 +115,19 @@ static void cv_copy_weight_rows_dma(dma_queue * dma_q,
+     // dma-copy.h uses.
      // Bound the retry: a ring that keeps refusing would otherwise spin here with
      // the HMX queue stalled, which reads on the host as a dead session.
++    bool queued = true;
      uint32_t retries = 0;
 +    const dma_addr_t w_base = c->w_addr + (dma_addr_t) oc0 * kv * sizeof(__fp16);
      while (!dma_queue_push(dma_q,
@@ -257,18 +268,23 @@ index 8cba48d..5cd5541 100644
                             dst_stride, row_bytes, row_bytes, n_lanes)) {
          dma_queue_flush(dma_q);
          if (++retries > 1024) {
--            for (uint32_t lane = 0; lane < n_lanes; lane++) {
--                memcpy(stage + (size_t) lane * kp->patch_stride,
--                       c->w16 + (size_t) (oc0 + lane) * kv, row_bytes);
-+            if (c->w16) {
-+                for (uint32_t lane = 0; lane < n_lanes; lane++) {
-+                    memcpy(stage + (size_t) lane * kp->patch_stride,
-+                           c->w16 + (size_t) (oc0 + lane) * kv, row_bytes);
-+                }
-             }
-             break;
++            // Extended weights have no CPU address. Never consume stale staging rows.
++            if (!c->w16) {
++                return false;
++            }
++            queued = false;
+             for (uint32_t lane = 0; lane < n_lanes; lane++) {
+                 memcpy(stage + (size_t) lane * kp->patch_stride,
+                        c->w16 + (size_t) (oc0 + lane) * kv, row_bytes);
+@@ -135,11 +144,18 @@ static void cv_copy_weight_rows_dma(dma_queue * dma_q,
+                    (size_t) (kp->patch_stride - kv) * sizeof(__fp16));
          }
-@@ -139,7 +144,11 @@ static void cv_copy_weight_rows_dma(dma_queue * dma_q,
+     }
+-    dma_queue_pop(dma_q);
++    if (queued) {
++        dma_queue_pop(dma_q);
++    }
++    return true;
  }
  
  // Build [n_col_tiles][n_dot_tiles][1024] fp16 weight tiles for oc0..oc0+31.
@@ -281,7 +297,7 @@ index 8cba48d..5cd5541 100644
                                    const struct htp_conv2dhmx_ctx * c,
                                    const struct htp_conv2dhmx_kernel_params * kp,
                                    uint32_t oc0) {
-@@ -154,16 +163,27 @@ static void cv_build_weight_tiles(__fp16 * restrict tiles,
+@@ -154,16 +170,27 @@ static void cv_build_weight_tiles(__fp16 * restrict tiles,
          // The weight rows in DRAM are packed at the real K (k_valid), so the
          // padded tail of the staging row must be zeroed explicitly.
          const uint32_t kv = kp->k_valid;
@@ -312,7 +328,61 @@ index 8cba48d..5cd5541 100644
              if (n == 64) {
                  hvx_vmem(dst + k) = hvx_vec_f32_to_f16(hvx_vmemu(src), hvx_vmemu(src + 32));
              } else {
-@@ -891,10 +911,19 @@ int op_conv_2d_hmx(struct htp_ops_context * octx) {
+@@ -577,7 +604,6 @@ static void conv2d_hmx_thread(unsigned int nth, unsigned int ith, void * data) {
+
+         if (!c->dump_tiles) {
+             struct cv_pack_job pack = { c, act, batch, rt_n };
+-            ((volatile float *) c->dst)[0] = 21.0f;   /* before activation pack */
+             if (!work_queue_run(c->ctx->work_queue, cv_pack_worker, &pack, MIN(c->n_pack_threads, rt_n))) {
+                 c->failed = true;
+                 return;
+@@ -620,15 +646,12 @@ static void conv2d_hmx_thread(unsigned int nth, unsigned int ith, void * data) {
+             // nothing. Ignoring that would leave otile holding the previous
+             // tile's results while the write-back below happily consumes them,
+             // so a full queue must fail the op instead of producing garbage.
+-            ((volatile float *) c->dst)[0] = 31.0f;   /* before hmx push */
+             if (!hmx_queue_push(c->hmx_q, hmx_queue_make_desc(conv2d_hmx_dot_worker, &job))) {
+                 FARF(ERROR, "conv2d-hmx: hmx queue full, aborting op\n");
+                 c->failed = true;
+                 return;
+             }
+-            ((volatile float *) c->dst)[0] = 32.0f;   /* pushed, waiting for HMX */
+             hmx_queue_pop(c->hmx_q);
+-            ((volatile float *) c->dst)[0] = 33.0f;   /* HMX job completed */
+
+             if (c->dump_tiles == 7) {
+                 for (uint32_t i = 0; i < CV_TILE_ELMS; i++) {
+@@ -771,12 +794,7 @@ static void conv2d_hmx_thread(unsigned int nth, unsigned int ith, void * data) {
+                 return;
+             }
+
+-            // Drain this col tile's results across the work queue. The same
+-            // store body, unchanged and writing disjoint dst rows. The HMX
+-            // dot above is the single producer; joining here restores the
+-            // original happens-before for every element except dst[0], which
+-            // conv2d_hmx_thread treats as a progress marker (re-stamped 33.0f
+-            // after all workers join).
++            // Join all stores before the next HMX job reuses otile.
+             struct cv_store_job store = { c, otile, batch, rt_n, oc0 };
+             if (!work_queue_run(c->ctx->work_queue, cv_store_worker, &store,
+                                 MIN(c->n_store_threads, rt_n))) {
+@@ -785,15 +803,6 @@ static void conv2d_hmx_thread(unsigned int nth, unsigned int ith, void * data) {
+             }
+         }
+     }
+-    // Only the col-0 store touches dst[0] (writing the real conv value); the
+-    // last (row batch, col tile) iteration re-stamps the "HMX job completed"
+-    // marker afterwards, so the shipped element 0 is 33.0f whenever the op runs
+-    // more than one such iteration. With the store now parallel that ordering
+-    // is not implied, so restore the marker explicitly. A single iteration
+-    // leaves the real value untouched, as before.
+-    if ((tile_end - tile_begin > max_rt) || (n_col > 1)) {
+-        ((volatile float *) c->dst)[0] = 33.0f;
+-    }
+ }
+
+ int op_conv_2d_hmx(struct htp_ops_context * octx) {
+@@ -891,10 +900,19 @@ int op_conv_2d_hmx(struct htp_ops_context * octx) {
      // serial to keep the result race-free.
      c.n_store_threads = (kp->dump_tiles || ((uint64_t) kp->OH * kp->OW) % 32) ? 1
                          : MIN(6u, octx->ctx->n_threads);
@@ -336,7 +406,7 @@ index 8cba48d..5cd5541 100644
      // The DSP's getenv() does not observe the host environment, so a dump
      // request has to arrive through kernel_params like every other value.
      c.dump_tiles = kp->dump_tiles;
-@@ -920,14 +949,17 @@ int op_conv_2d_hmx(struct htp_ops_context * octx) {
+@@ -920,14 +938,19 @@ int op_conv_2d_hmx(struct htp_ops_context * octx) {
          // Built before work_queue_run(), so worker 0's slab is still free to use
          // as the staging buffer.
          __fp16 * stage_w   = (__fp16 *) ((uint8_t *) c.vtcm_act + wall_bytes);
@@ -349,7 +419,10 @@ index 8cba48d..5cd5541 100644
 +            if (c.w_is_f16) {
                  // DMA path: cv_copy_weight_rows_dma pops the descriptor before
                  // returning, so the staging rows are complete when it is done.
-                 cv_copy_weight_rows_dma(wdma, stage_w, &c, kp, ct * CV_TILE_COLS);
+-                cv_copy_weight_rows_dma(wdma, stage_w, &c, kp, ct * CV_TILE_COLS);
++                if (!cv_copy_weight_rows_dma(wdma, stage_w, &c, kp, ct * CV_TILE_COLS)) {
++                    return HTP_STATUS_INTERNAL_ERR;
++                }
              } else {
 -                cv_build_weight_tiles(stage_w, &c, kp, ct * CV_TILE_COLS);
 +                cv_build_weight_tiles(wdma, stage_w, f32_scratch, &c, kp, ct * CV_TILE_COLS);

@@ -611,11 +611,12 @@ static void test_budget_clamping_and_unsupported_abi() {
         exec.release(handle);
         CHECK(exec.reported_arena_bytes() == 0);
     }
-    // Explicit HTP requirement fails loudly on CPU-only host (no silent fallback).
+    // Request a missing device so the failure case also runs on phones with HTP0.
     {
         mobi_moe::executor_options opts;
         opts.max_slots = 2;
         opts.backend_kind = mobi_moe::executor_backend_kind::HTP;
+        opts.backend_name = "HTP_missing";
         mobi_moe::expert_executor exec(store, opts);
         auto spec = make_layer_spec(1, "model.layers.0.mlp", "model.layers.0.mlp.experts.down_proj.weight", 32, 64, 16, 4, SD_MOE_DTYPE_F32);
         uint64_t handle = 0;
@@ -628,6 +629,7 @@ static void test_budget_clamping_and_unsupported_abi() {
         mobi_moe::executor_options opts;
         opts.max_slots = 2;
         opts.backend_kind = mobi_moe::executor_backend_kind::AUTO;
+        opts.backend_name = "HTP_missing";
         mobi_moe::expert_executor exec(store, opts);
         auto spec = make_layer_spec(1, "model.layers.0.mlp", "model.layers.0.mlp.experts.down_proj.weight", 32, 64, 16, 4, SD_MOE_DTYPE_F32);
         uint64_t handle = 0;

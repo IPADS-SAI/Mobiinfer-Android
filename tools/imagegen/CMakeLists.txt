@@ -32,62 +32,44 @@ get_filename_component(IMAGEGEN_REPO_ROOT "${IMAGEGEN_REPO_ROOT}" ABSOLUTE)
 set(IMAGEGEN_SOURCE_CACHE_DIR "${CMAKE_BINARY_DIR}/imagegen-source"
     CACHE PATH "Output cache directory for prepare-sdcpp")
 
-set(SDCPP_SOURCE_KEY "external")
-set(SDCPP_SOURCE_TREE "external")
-set(SDCPP_COMMIT "external")
-set(SDCPP_GGML_COMMIT "external")
+# Re-run preparation on incremental builds when the pinned inputs change.
+set(_patch_dir "${IMAGEGEN_REPO_ROOT}/patches/sdcpp")
+set(_prepare "${CMAKE_CURRENT_SOURCE_DIR}/prepare-sdcpp")
+file(GLOB _patches CONFIGURE_DEPENDS "${_patch_dir}/*.patch")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${_prepare}" "${_patch_dir}/source.lock" "${_patch_dir}/series" ${_patches})
 
-if(NOT SDCPP_SOURCE_DIR)
-    find_package(Python3 REQUIRED COMPONENTS Interpreter)
-    execute_process(
-        COMMAND "${Python3_EXECUTABLE}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/prepare-sdcpp"
-                "--repo-root" "${IMAGEGEN_REPO_ROOT}"
-                "--out-dir" "${IMAGEGEN_SOURCE_CACHE_DIR}"
-                "--format" "env"
-        RESULT_VARIABLE _sdcpp_prep_rc
-        OUTPUT_VARIABLE _sdcpp_prep_out
-        ERROR_VARIABLE  _sdcpp_prep_err
-        OUTPUT_STRIP_TRAILING_WHITESPACE
-    )
-    if(NOT _sdcpp_prep_rc EQUAL 0)
-        message(FATAL_ERROR
-            "prepare-sdcpp failed (exit ${_sdcpp_prep_rc}):\n${_sdcpp_prep_err}")
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+if(SDCPP_SOURCE_DIR)
+    get_filename_component(_requested_src "${SDCPP_SOURCE_DIR}" REALPATH)
+    get_filename_component(_export_dir "${_requested_src}" DIRECTORY)
+    if(NOT _requested_src STREQUAL "${_export_dir}/src")
+        message(FATAL_ERROR "SDCPP_SOURCE_DIR must point to a prepared export's src directory")
     endif()
-    string(REPLACE "\n" ";" _sdcpp_prep_lines "${_sdcpp_prep_out}")
-    foreach(_line IN LISTS _sdcpp_prep_lines)
-        if(_line MATCHES "^SDCPP_SOURCE_DIR=(.*)$")
-            set(SDCPP_SOURCE_DIR "${CMAKE_MATCH_1}")
-        elseif(_line MATCHES "^SDCPP_SOURCE_KEY=(.*)$")
-            set(SDCPP_SOURCE_KEY "${CMAKE_MATCH_1}")
-        elseif(_line MATCHES "^SDCPP_SOURCE_TREE=(.*)$")
-            set(SDCPP_SOURCE_TREE "${CMAKE_MATCH_1}")
-        elseif(_line MATCHES "^SDCPP_COMMIT=(.*)$")
-            set(SDCPP_COMMIT "${CMAKE_MATCH_1}")
-        elseif(_line MATCHES "^SDCPP_GGML_COMMIT=(.*)$")
-            set(SDCPP_GGML_COMMIT "${CMAKE_MATCH_1}")
-        endif()
-    endforeach()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_export_dir}/READY")
+    set(_prepare_args --verify-export "${_export_dir}")
 else()
-    get_filename_component(SDCPP_SOURCE_DIR "${SDCPP_SOURCE_DIR}" ABSOLUTE)
-    # If caller passed a prepared <source-key>/src directory, read sibling READY provenance.
-    get_filename_component(_sdcpp_parent "${SDCPP_SOURCE_DIR}" DIRECTORY)
-    if(EXISTS "${_sdcpp_parent}/READY")
-        file(READ "${_sdcpp_parent}/READY" _ready_json)
-        if(_ready_json MATCHES "\"source_key\"[ \t\r\n]*:[ \t\r\n]*\"([^\"]+)\"")
-            set(SDCPP_SOURCE_KEY "${CMAKE_MATCH_1}")
-        endif()
-        if(_ready_json MATCHES "\"source_tree\"[ \t\r\n]*:[ \t\r\n]*\"([^\"]+)\"")
-            set(SDCPP_SOURCE_TREE "${CMAKE_MATCH_1}")
-        endif()
-        if(_ready_json MATCHES "\"sd_commit\"[ \t\r\n]*:[ \t\r\n]*\"([^\"]+)\"")
-            set(SDCPP_COMMIT "${CMAKE_MATCH_1}")
-        endif()
-        if(_ready_json MATCHES "\"ggml_commit\"[ \t\r\n]*:[ \t\r\n]*\"([^\"]+)\"")
-            set(SDCPP_GGML_COMMIT "${CMAKE_MATCH_1}")
-        endif()
-    endif()
+    set(_prepare_args --out-dir "${IMAGEGEN_SOURCE_CACHE_DIR}")
 endif()
+
+execute_process(
+    COMMAND "${Python3_EXECUTABLE}" "${_prepare}" --repo-root "${IMAGEGEN_REPO_ROOT}"
+            ${_prepare_args} --format env
+    RESULT_VARIABLE _sdcpp_prep_rc
+    OUTPUT_VARIABLE _sdcpp_prep_out
+    ERROR_VARIABLE  _sdcpp_prep_err
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+)
+if(NOT _sdcpp_prep_rc EQUAL 0)
+    message(FATAL_ERROR
+        "prepare-sdcpp failed (exit ${_sdcpp_prep_rc}):\n${_sdcpp_prep_err}")
+endif()
+string(REPLACE "\n" ";" _sdcpp_prep_lines "${_sdcpp_prep_out}")
+foreach(_line IN LISTS _sdcpp_prep_lines)
+    if(_line MATCHES "^(SDCPP_SOURCE_DIR|SDCPP_SOURCE_KEY|SDCPP_SOURCE_TREE|SDCPP_COMMIT|SDCPP_GGML_COMMIT)=(.*)$")
+        set("${CMAKE_MATCH_1}" "${CMAKE_MATCH_2}")
+    endif()
+endforeach()
 
 if(NOT EXISTS "${SDCPP_SOURCE_DIR}/CMakeLists.txt")
     message(FATAL_ERROR
@@ -164,3 +146,8 @@ endif()
 set_target_properties(imagegen PROPERTIES
     CXX_VISIBILITY_PRESET hidden
     VISIBILITY_INLINES_HIDDEN ON)
+
+if(ANDROID)
+    add_executable(test-imagegen-conv EXCLUDE_FROM_ALL test_imagegen_conv.cpp)
+    target_link_libraries(test-imagegen-conv PRIVATE ggml ggml-hexagon log)
+endif()
