@@ -268,6 +268,8 @@ run_tier_l0() {
             "python3 -B bench/accuracy/run_accuracy_bench.py self-test && python3 -B -m unittest -v bench/accuracy/test_accuracy_bench.py"
         run_check L0 "bench_speed_selftest" \
             "python3 -B bench/speed/run_speed_bench.py self-test && python3 -B -m unittest -v bench/speed/test_speed_bench.py"
+        run_check L0 "bench_t2i_selftest" \
+            "python3 -B bench/t2i/run_t2i_bench.py --self-test && python3 -B -m unittest -v bench/t2i/test_t2i_bench.py"
     else
         record_result L0 "offline_python_and_shell" "skipped" "0" "" "--skip-python"
     fi
