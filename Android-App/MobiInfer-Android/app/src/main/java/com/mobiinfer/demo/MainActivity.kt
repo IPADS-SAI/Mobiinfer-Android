@@ -2332,25 +2332,36 @@ class MainActivity : AppCompatActivity() {
     /** Streams the model's follow-up message into [aiMsgId]. */
     private fun streamChatContinuation(aiMsgId: Long, prompt: String = "(continue)") {
         generationJob = lifecycleScope.launch(Dispatchers.Default) {
+            val selfJob = coroutineContext[Job]
             val text = StringBuilder()
-            val failure = engine.sendUserPrompt(prompt, predictLength = 160)
-                .collectImageContinuation { token ->
-                    text.append(token)
-                    withContext(Dispatchers.Main) {
-                        setAiText(aiMsgId, text.toString(), isGenerating = true)
+            try {
+                val failure = engine.sendUserPrompt(prompt, predictLength = 160)
+                    .collectImageContinuation { token ->
+                        text.append(token)
+                        withContext(Dispatchers.Main) {
+                            setAiText(aiMsgId, text.toString(), isGenerating = true)
+                        }
                     }
-                }
-            withContext(Dispatchers.Main) {
                 if (failure != null) {
                     Log.e(TAG, "Continuation failed", failure)
-                    Toast.makeText(this@MainActivity, formatStreamErrorMessage(failure), Toast.LENGTH_LONG).show()
+                    withContext(Dispatchers.Main) {
+                        if (generationJob === selfJob) {
+                            Toast.makeText(this@MainActivity, formatStreamErrorMessage(failure), Toast.LENGTH_LONG).show()
+                        }
+                    }
                 }
-                updateAiStatus(aiMsgId, null)
-                val reply = text.toString().ifBlank { getString(R.string.tool_image_done_no_reply) }
-                setAiText(aiMsgId, reply, isGenerating = false)
-                enableInput(true)
-                persistCurrentConversation()
-                refreshConversationList()
+            } finally {
+                // Stop cancels the stream. A chat switch also replaces its owner.
+                withContext(NonCancellable + Dispatchers.Main) {
+                    if (generationJob !== selfJob || isDestroyed) return@withContext
+                    generationJob = null
+                    updateAiStatus(aiMsgId, null)
+                    val reply = text.toString().ifBlank { getString(R.string.tool_image_done_no_reply) }
+                    setAiText(aiMsgId, reply, isGenerating = false)
+                    enableInput(true)
+                    persistCurrentConversation()
+                    refreshConversationList()
+                }
             }
         }
     }
