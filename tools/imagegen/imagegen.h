@@ -7,7 +7,14 @@
 // nothing here touches the llama.cpp-omni ggml or model stack. Everything is
 // opaque and C-friendly so it can be driven from JNI or another host language.
 
+#ifdef __cplusplus
+#include <cstddef>
 #include <cstdint>
+#else
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#endif
 
 #ifndef IMAGEGEN_API
 #ifdef _WIN32
@@ -131,7 +138,7 @@ typedef void (*imagegen_trace_cb)(const char * line, void * user_data);
 IMAGEGEN_API void imagegen_set_trace_callback(imagegen_trace_cb cb, void * user_data);
 
 // Loads the model. Returns NULL on failure.
-IMAGEGEN_API imagegen_ctx * imagegen_init(const imagegen_params * params);
+IMAGEGEN_API struct imagegen_ctx * imagegen_init(const struct imagegen_params * params);
 
 // Optional MoE / connectors extension (keeps imagegen_params ABI unchanged).
 // When moe is NULL or moe->provider == NULL or moe->mode == 0, behaves identically
@@ -144,24 +151,60 @@ struct imagegen_moe_params {
     const struct sd_moe_provider_v1 * moe_provider;
     void * moe_session;
 };
-IMAGEGEN_API imagegen_ctx * imagegen_init_with_moe(const imagegen_params * params,
-                                                   const struct imagegen_moe_params * moe);
+IMAGEGEN_API struct imagegen_ctx * imagegen_init_with_moe(const struct imagegen_params * params,
+                                                          const struct imagegen_moe_params * moe);
 
 // Same ABI for existing callers. The optional override is consumed on first
 // Hexagon registration, before the model (with or without MoE) is initialized.
-IMAGEGEN_API imagegen_ctx * imagegen_init_with_mbuf(const imagegen_params * params,
-                                                    const struct imagegen_moe_params * moe,
-                                                    const char * hexagon_mbuf);
+IMAGEGEN_API struct imagegen_ctx * imagegen_init_with_mbuf(const struct imagegen_params * params,
+                                                           const struct imagegen_moe_params * moe,
+                                                           const char * hexagon_mbuf);
 
-IMAGEGEN_API void imagegen_free(imagegen_ctx * ctx);
+// Versioned append-only runtime configuration for imagegen_init_v2().
+// Keeps imagegen_params and legacy imagegen_init* entrypoints 100% ABI-compatible
+// while eliminating process-global setenv() mutations across co-resident runtimes.
+#define IMAGEGEN_RUNTIME_CONFIG_ABI_VERSION 1u
+
+struct imagegen_runtime_config_v1 {
+    uint32_t abi_version;           // must equal IMAGEGEN_RUNTIME_CONFIG_ABI_VERSION
+    uint32_t struct_bytes;          // sizeof(struct imagegen_runtime_config_v1)
+    const char * hexagon_mbuf;      // NULL or "" -> SD_HEXAGON_MBUF / arch default
+    int32_t hexagon_hostbuf;        // -1=unset, 0=off, 1=on
+    int32_t hexagon_conv2d;         // -1=unset, 0=off, 1=on
+    int32_t hexagon_parallel_load;  // -1=unset, 0=off, 1=on
+    int32_t capacity_margin_mb;     // <=0=unset (SD_CAPACITY_MARGIN_MB / 512 MiB)
+    int32_t te_cut_stride;          // <=0=unset (SD_TE_CUT_STRIDE / 8)
+    int32_t profile_segments;       // -1=unset, 0=off, 1=on
+};
+
+static inline void imagegen_runtime_config_v1_init(struct imagegen_runtime_config_v1 * cfg) {
+    if (cfg == NULL) {
+        return;
+    }
+    cfg->abi_version           = IMAGEGEN_RUNTIME_CONFIG_ABI_VERSION;
+    cfg->struct_bytes          = (uint32_t)sizeof(struct imagegen_runtime_config_v1);
+    cfg->hexagon_mbuf          = NULL;
+    cfg->hexagon_hostbuf       = -1;
+    cfg->hexagon_conv2d        = -1;
+    cfg->hexagon_parallel_load = -1;
+    cfg->capacity_margin_mb    = 0;
+    cfg->te_cut_stride         = 0;
+    cfg->profile_segments      = -1;
+}
+
+IMAGEGEN_API struct imagegen_ctx * imagegen_init_v2(const struct imagegen_params * params,
+                                                    const struct imagegen_moe_params * moe,
+                                                    const struct imagegen_runtime_config_v1 * runtime_cfg);
+
+IMAGEGEN_API void imagegen_free(struct imagegen_ctx * ctx);
 
 // Generates one image and writes it as PNG to out_png_path.
 // Returns true on success. On failure *err (if non-NULL) receives a short
 // message describing the reason.
 // seed_out (optional) receives the seed the image was actually drawn with, so
 // callers can display it and reproduce the result later.
-IMAGEGEN_API bool imagegen_generate(imagegen_ctx * ctx,
-                                    const imagegen_gen_params * params,
+IMAGEGEN_API bool imagegen_generate(struct imagegen_ctx * ctx,
+                                    const struct imagegen_gen_params * params,
                                     const char * out_png_path,
                                     imagegen_progress_cb cb,
                                     void * cb_user_data,
@@ -169,7 +212,7 @@ IMAGEGEN_API bool imagegen_generate(imagegen_ctx * ctx,
                                     int64_t * seed_out);
 
 // Returns the detected model version name, or "Unknown".
-IMAGEGEN_API const char * imagegen_model_version(const imagegen_ctx * ctx);
+IMAGEGEN_API const char * imagegen_model_version(const struct imagegen_ctx * ctx);
 
 #ifdef __cplusplus
 }

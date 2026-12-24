@@ -9,3 +9,4 @@
 85-ggml-sched-inplace-view.patch
 90-ggml-hexagon-memory-policy.patch
 95-hexagon-weight-budget.patch
+96-sdcpp-config-isolation-and-abi.patch
