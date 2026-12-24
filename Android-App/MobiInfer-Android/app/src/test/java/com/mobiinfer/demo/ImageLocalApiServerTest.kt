@@ -1,5 +1,7 @@
 package com.mobiinfer.demo
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -11,6 +13,7 @@ import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.Socket
+import java.net.SocketException
 import java.net.URL
 import java.nio.charset.StandardCharsets
 import java.util.Base64
@@ -93,6 +96,106 @@ class ImageLocalApiServerTest {
         val stream = if (code in 200..399) conn.inputStream else conn.errorStream
         val respText = stream?.use { it.readBytes().toString(StandardCharsets.UTF_8) }.orEmpty()
         return HttpReply(code, respText, conn.headerFields)
+    }
+
+    @Test
+    fun closeDisconnectsPartialRequestsIncludingQueuedClientsAndRejectsOverflow() {
+        fun assertDisconnected(socket: Socket) {
+            socket.soTimeout = 2_000
+            try {
+                assertEquals(-1, socket.getInputStream().read())
+            } catch (_: SocketException) {
+                // Closing a socket with unread request bytes can send a reset.
+            }
+        }
+
+        ImageLocalApiServer("127.0.0.1", 0, backend = FakeBackend(), requestReadTimeoutMs = 60_000).use { server ->
+            val port = server.start()
+            val clients = mutableListOf<Socket>()
+            try {
+                // Occupy four workers and all sixteen queue slots with incomplete bodies.
+                val partial = "POST /v1/images/generations HTTP/1.1\r\nContent-Length: 32\r\n\r\n{".toByteArray()
+                repeat(20) {
+                    val socket = Socket("127.0.0.1", port)
+                    clients.add(socket)
+                    socket.getOutputStream().write(partial)
+                }
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                while (server.acceptedClientCount < clients.size && System.nanoTime() < deadline) {
+                    Thread.sleep(5)
+                }
+                assertEquals(clients.size, server.acceptedClientCount)
+                Socket("127.0.0.1", port).use { assertDisconnected(it) }
+                server.close()
+                assertEquals(0, server.acceptedClientCount)
+                clients.forEach { assertDisconnected(it) }
+                assertEquals(200, sendHttp(server.start(), "GET", "/health").status)
+            } finally {
+                clients.forEach { it.close() }
+            }
+        }
+    }
+
+    @Test
+    fun unloadExceptionOrSkippedUnloadReturnsRetryable503AndReleasesGenerationSlot() {
+        val backend = FakeBackend()
+        ImageLocalApiServer("127.0.0.1", 0, backend = backend).use { server ->
+            val port = server.start()
+            for (throws in listOf(true, false)) {
+                backend.onGenerate = {
+                    runBlocking {
+                        ImageApiMemoryGuard.unloadOrReject(
+                            unload = { if (throws) error("private-engine-error") },
+                            isUnloaded = { false },
+                        )
+                    }
+                    error("Image loading must not start")
+                }
+                val reply = sendHttp(port, "POST", "/v1/images/generations", """{"prompt":"test"}""")
+                assertEquals(503, reply.status)
+                assertEquals("5", reply.headers["Retry-After"]?.firstOrNull())
+                assertTrue(reply.body.contains("llm_unload_failed"))
+                assertFalse(reply.body.contains("private-engine-error"))
+                assertFalse(server.isApiGenerating)
+            }
+        }
+    }
+
+    @Test
+    fun unloadChecksCompletionAndPropagatesCancellation() = runBlocking {
+        var released = false
+        ImageApiMemoryGuard.unloadOrReject(unload = { released = true }, isUnloaded = { released })
+        assertTrue(released)
+        val cancellation = CancellationException("cancelled")
+        try {
+            ImageApiMemoryGuard.unloadOrReject(unload = { throw cancellation }, isUnloaded = { false })
+            error("Expected cancellation")
+        } catch (e: CancellationException) {
+            assertTrue(e === cancellation)
+        }
+    }
+
+    @Test
+    fun backendFailuresKeepErrorCodesWithoutExposingDiagnostics() {
+        val secret = "/private/engine/prompt-secret"
+        val backend = FakeBackend()
+        ImageLocalApiServer("127.0.0.1", 0, backend = backend).use { server ->
+            val port = server.start()
+            for (code in listOf("internal_error", "generation_failed", "model_load_failed")) {
+                backend.onGenerate = {
+                    if (code == "internal_error") error(secret)
+                    throw ImageLocalApiServer.HttpError(500, "server_error", code, secret)
+                }
+                val reply = sendHttp(port, "POST", "/v1/images/generations", """{"prompt":"test"}""")
+                assertEquals(500, reply.status)
+                assertTrue(reply.body.contains(code))
+                assertFalse(reply.body.contains(secret))
+            }
+            val malformed = sendHttp(port, "POST", "/v1/images/generations", "{" + secret)
+            assertEquals(400, malformed.status)
+            assertTrue(malformed.body.contains("invalid_json"))
+            assertFalse(malformed.body.contains(secret))
+        }
     }
 
     @Test
