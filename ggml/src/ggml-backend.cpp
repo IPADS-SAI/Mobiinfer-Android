@@ -1831,9 +1831,16 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                     }
 
                     if (ids_tensor != prev_ids_tensor) {
+                        // Some get_tensor_async implementations flush pending
+                        // work internally without a way to return its status.
+                        const int ids_id = ggml_backend_sched_backend_id(sched, ids_backend);
+                        GGML_ASSERT(ids_id >= 0);
+                        if (sched->checked_sync[ids_id] && !ggml_backend_sched_wait(sched, ids_id)) {
+                            return GGML_STATUS_FAILED;
+                        }
                         ids.resize(ggml_nbytes(ids_tensor) / sizeof(int32_t));
                         ggml_backend_tensor_get_async(ids_backend, ids_tensor, ids.data(), 0, ggml_nbytes(ids_tensor));
-                        if (!ggml_backend_sched_wait(sched, ggml_backend_sched_backend_id(sched, ids_backend))) {
+                        if (!ggml_backend_sched_wait(sched, ids_id)) {
                             return GGML_STATUS_FAILED;
                         }
 
