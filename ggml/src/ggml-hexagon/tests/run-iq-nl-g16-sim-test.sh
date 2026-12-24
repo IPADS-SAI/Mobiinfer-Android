@@ -52,22 +52,24 @@ for ARCH in $ARCHS; do
         -I "$TMP/stubs" -I "$HEX_DIR/htp" -I "$HEX_DIR" -I "$GGML_DIR/src" -I "$GGML_DIR/include" \
         "$HERE/test-iq-nl-g16-sim.c" -lhexagon -lm -o "$ELF"
 
-    echo "=== AUDIT [$ARCH] HVX Stack Spill & qf32-mix Instruction Audit ==="
-    for sym in wrap_hmx_iq2_nl_g16 wrap_hmx_iq3_nl_g16 wrap_hmx_iq5_nl_g16 \
+    echo "=== AUDIT [$ARCH] HVX Stack Spill & Rule 6ae qf16-mix Instruction Audit ==="
+    for sym in wrap_hmx_iq2_nl_g16 wrap_hmx_iq3_nl_g16 wrap_hmx_iq5_nl_g16 wrap_hmx_iq4_nl \
                wrap_hvx_iq2_nl_g16_32x1 wrap_hvx_iq2_nl_g16_32x2 wrap_hvx_iq2_nl_g16_32x4 \
                wrap_hvx_iq3_nl_g16_32x1 wrap_hvx_iq3_nl_g16_32x2 wrap_hvx_iq3_nl_g16_32x4 \
                wrap_hvx_iq5_nl_g16_32x1 wrap_hvx_iq5_nl_g16_32x2 wrap_hvx_iq5_nl_g16_32x4 \
+               wrap_hvx_iq4nl_32x1 wrap_hvx_iq4nl_32x2 wrap_hvx_iq4nl_32x4 \
                wrap_get_rows_flat_iq2_nl_g16 wrap_get_rows_tiled_iq2_nl_g16 \
                wrap_get_rows_flat_iq3_nl_g16 wrap_get_rows_tiled_iq3_nl_g16 \
-               wrap_get_rows_flat_iq5_nl_g16 wrap_get_rows_tiled_iq5_nl_g16; do
+               wrap_get_rows_flat_iq5_nl_g16 wrap_get_rows_tiled_iq5_nl_g16 \
+               wrap_get_rows_flat_iq4_nl wrap_get_rows_tiled_iq4_nl; do
         d=$("$HBIN/hexagon-llvm-objdump" -d --disassemble-symbols="$sym" "$ELF")
         spills=$(echo "$d" | grep -c "vmem(r29" || true)
-        qfmix=$(echo "$d" | grep -Ec "vadd.*qf32.*mix|vmpy.*qf16.*mix" || true)
+        qfmix=$(echo "$d" | grep -Ec 'vmpy\([^)]*\.qf16[^)]*\.hf' || true)
         pkts=$(echo "$d" | grep -c "}" || true)
         alloc=$(echo "$d" | grep -m1 "allocframe" | sed 's/.*allocframe/allocframe/' || echo "none")
-        printf "AUDIT [%s] %-31s: spills=%3d | qfmix=%2d | pkts=%3d | %s\n" "$ARCH" "$sym" "$spills" "$qfmix" "$pkts" "$alloc"
-        if [ "$spills" -ne 0 ] || [ "$qfmix" -ne 0 ]; then
-            echo "ERROR: unexpected HVX spill ($spills) or qf32-mix ($qfmix) in $sym ($ARCH)" >&2
+        printf "AUDIT [%s] %-31s: spills=%3d | qf16mix=%2d | pkts=%3d | %s\n" "$ARCH" "$sym" "$spills" "$qfmix" "$pkts" "$alloc"
+        if [ "$pkts" -eq 0 ] || [ "$spills" -ne 0 ] || [ "$qfmix" -ne 0 ]; then
+            echo "ERROR: missing symbol (pkts=$pkts), HVX spill ($spills), or Rule 6ae qf16-mix ($qfmix) in $sym ($ARCH)" >&2
             exit 1
         fi
     done

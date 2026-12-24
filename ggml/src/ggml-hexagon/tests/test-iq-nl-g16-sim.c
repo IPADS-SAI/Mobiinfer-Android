@@ -101,6 +101,8 @@ __attribute__((noinline)) void wrap_get_rows_flat_iq3_nl_g16(float * restrict ds
 __attribute__((noinline)) void wrap_get_rows_tiled_iq3_nl_g16(float * dst, const uint8_t * src, uint32_t nt, uint32_t st, uint32_t r) { hvx_dequantize_row_tiled_iq3_nl_g16_f32(dst, src, nt, st, r); }
 __attribute__((noinline)) void wrap_get_rows_flat_iq5_nl_g16(float * restrict dst, const void * restrict src, uint32_t n)  { hvx_dequantize_row_flat_iq5_nl_g16_f32(dst, src, n); }
 __attribute__((noinline)) void wrap_get_rows_tiled_iq5_nl_g16(float * dst, const uint8_t * src, uint32_t nt, uint32_t st, uint32_t r) { hvx_dequantize_row_tiled_iq5_nl_g16_f32(dst, src, nt, st, r); }
+__attribute__((noinline)) void wrap_get_rows_flat_iq4_nl(float * restrict dst, const void * restrict src, uint32_t n)  { hvx_dequantize_row_flat_iq4_nl_f32(dst, src, n); }
+__attribute__((noinline)) void wrap_get_rows_tiled_iq4_nl(float * dst, const uint8_t * src, uint32_t nt, uint32_t st, uint32_t r) { hvx_dequantize_row_tiled_iq4_nl_f32(dst, src, nt, st, r); }
 
 typedef void (*fn1_t)(const uint32_t, float * restrict, const void * restrict, const void * restrict, uint32_t, const float * restrict);
 typedef void (*fn2_t)(const uint32_t, float * restrict, float * restrict, const void * restrict, const void * restrict, const void * restrict, uint32_t, const float * restrict, const float * restrict);
@@ -144,6 +146,7 @@ static uint8_t g_w_q2k_h [BENCH_KT32 * 384u]  __attribute__((aligned(128)));
 
 static block_iq2_nl_g16 g_flat_iq2g16[32][VERIF_K / 16u];
 static block_iq3_nl_g16 g_flat_iq3g16[32][VERIF_K / 16u];
+static block_iq4_nl     g_flat_iq4nl [32][VERIF_K / 32u];
 static block_iq5_nl_g16 g_flat_iq5g16[32][VERIF_K / 16u];
 
 static float   g_act_f32[4][BENCH_K] __attribute__((aligned(128)));
@@ -248,6 +251,31 @@ static void pack_iq5_g16_tiles(uint8_t * dst_tiles, const block_iq5_nl_g16 flat[
     }
 }
 
+static void pack_iq4_nl_tiles(uint8_t * dst_tiles, const block_iq4_nl flat[32][VERIF_K / 32u], uint32_t K) {
+    const uint32_t nt = K / 32u;
+    memset(dst_tiles, 0, (size_t) nt * 640u);
+    for (uint32_t kt = 0; kt < nt; ++kt) {
+        uint8_t * tile = dst_tiles + (size_t) kt * 640u;
+        uint16_t * sc = (uint16_t *) (tile + 512u);
+        for (uint32_t row = 0; row < 32u; ++row) {
+            const block_iq4_nl * blk = &flat[row][kt];
+            memcpy(&sc[row], &blk->d, sizeof(uint16_t));
+            uint8_t vals[32];
+            for (int j = 0; j < 16; ++j) {
+                vals[j +  0] = blk->qs[j] & 0x0Fu;
+                vals[j + 16] = blk->qs[j] >> 4;
+            }
+            for (int g = 0; g < 4; ++g) {
+                for (int c = 0; c < 4; ++c) {
+                    const uint8_t lo = vals[g * 8 + c * 2 + 0];
+                    const uint8_t hi = vals[g * 8 + c * 2 + 1];
+                    tile[g * 128 + c * 32 + row] = (uint8_t) (lo | (hi << 4));
+                }
+            }
+        }
+    }
+}
+
 static void init_data(void) {
     for (int r = 0; r < 4; ++r) {
         for (uint32_t i = 0; i < BENCH_K; ++i) g_act_f32[r][i] = rng_f32(-2.0f, 2.0f);
@@ -274,17 +302,29 @@ static void init_data(void) {
     pack_iq3_g16_tiles(g_w_iq3g16, g_flat_iq3g16, VERIF_K);
     pack_iq5_g16_tiles(g_w_iq5g16, g_flat_iq5g16, VERIF_K);
 
+    for (uint32_t row = 0; row < 32u; ++row) {
+        for (uint32_t b = 0; b < VERIF_K / 32u; ++b) {
+            const float d_f = (row == 3u || (row == 19u && b == 2u)) ? 0.0f : ((row == 8u && b == 4u) ? 5.0e-4f : rng_f32(-0.5f, 0.5f));
+            const uint16_t d16 = f32_to_f16_bits(d_f);
+            memcpy(&g_flat_iq4nl[row][b].d, &d16, sizeof(uint16_t));
+            for (int j = 0; j < 16; ++j) g_flat_iq4nl[row][b].qs[j] = (uint8_t)(rng_u32() & 0xFFu);
+        }
+    }
+    pack_iq4_nl_tiles(g_w_iq4nl, g_flat_iq4nl, VERIF_K);
+
     for (uint32_t kt = VERIF_K / 64u; kt < BENCH_KT64; ++kt) {
         memcpy(g_w_iq2g16 + kt * 640u,  g_w_iq2g16 + (kt % (VERIF_K / 64u)) * 640u,  640u);
         memcpy(g_w_iq3g16 + kt * 896u,  g_w_iq3g16 + (kt % (VERIF_K / 64u)) * 896u,  896u);
         memcpy(g_w_iq5g16 + kt * 1408u, g_w_iq5g16 + (kt % (VERIF_K / 64u)) * 1408u, 1408u);
+    }
+    for (uint32_t kt = VERIF_K / 32u; kt < BENCH_KT32; ++kt) {
+        memcpy(g_w_iq4nl + kt * 640u, g_w_iq4nl + (kt % (VERIF_K / 32u)) * 640u, 640u);
     }
     for (uint32_t kt = 0; kt < BENCH_KT32; ++kt) {
         uint8_t * q4 = g_w_q40 + kt * 640u;
         for (uint32_t i = 0; i < 512u; ++i) q4[i] = (uint8_t)(rng_u32() & 0xFFu);
         uint16_t * sc4 = (uint16_t *)(q4 + 512u);
         for (int j = 0; j < 64; ++j) sc4[j] = f32_to_f16_bits(rng_f32(-0.5f, 0.5f));
-        memcpy(g_w_iq4nl + kt * 640u, q4, 640u);
 
         uint8_t * q3 = g_w_q3k + kt * 512u;
         for (uint32_t i = 0; i < 384u; ++i) q3[i] = (uint8_t)(rng_u32() & 0xFFu);
@@ -320,87 +360,111 @@ static inline uint8_t get_g16_d(int kind, uint32_t row, uint32_t b16) {
     return g_flat_iq5g16[row][b16].d;
 }
 
-static int verify_hmx(const char * name, int kind) {
+static int verify_hmx(const char * name, int kind, uint32_t K) {
     tiled_dequantize_state_t st;
     memset(&st, 0, sizeof(st));
-    st.src = (kind == 2) ? g_w_iq2g16 : (kind == 3 ? g_w_iq3g16 : g_w_iq5g16);
+    st.src = (kind == 2) ? g_w_iq2g16 : (kind == 3 ? g_w_iq3g16 : (kind == 4 ? g_w_iq4nl : g_w_iq5g16));
     st.dst = g_hmx_out;
-    st.aligned_tile_size = (kind == 2) ? 640u : (kind == 3 ? 896u : 1408u);
+    st.aligned_tile_size = (kind == 2) ? 640u : (kind == 3 ? 896u : (kind == 4 ? 640u : 1408u));
 
-    if (kind == 2)      wrap_hmx_iq2_nl_g16(&st, 0, VERIF_K / 64u);
-    else if (kind == 3) wrap_hmx_iq3_nl_g16(&st, 0, VERIF_K / 64u);
-    else                wrap_hmx_iq5_nl_g16(&st, 0, VERIF_K / 64u);
+    if (kind == 2)      wrap_hmx_iq2_nl_g16(&st, 0, K / 64u);
+    else if (kind == 3) wrap_hmx_iq3_nl_g16(&st, 0, K / 64u);
+    else if (kind == 4) wrap_hmx_iq4_nl(&st, 0, K / 32u);
+    else                wrap_hmx_iq5_nl_g16(&st, 0, K / 64u);
 
     int fails = 0;
-    double max_err = 0.0;
-    for (uint32_t kt32 = 0; kt32 < VERIF_K / 32u; ++kt32) {
+    float max_err = 0.0f;
+    for (uint32_t kt32 = 0; kt32 < K / 32u; ++kt32) {
         const __fp16 * tile_out = g_hmx_out + kt32 * 1024u;
         for (uint32_t row = 0; row < 32u; ++row) {
             for (uint32_t j = 0; j < 32u; ++j) {
-                const uint32_t b16 = kt32 * 2u + (j >> 4);
-                const uint32_t j16 = j & 15u;
-                const uint16_t d_f16_bits = (uint16_t)((uint16_t)get_g16_d(kind, row, b16) << 7);
+                uint16_t d_f16_bits;
+                int8_t kv;
+                if (kind == 4) {
+                    memcpy(&d_f16_bits, &g_flat_iq4nl[row][kt32].d, sizeof(uint16_t));
+                    const uint8_t q = (j < 16u) ? (g_flat_iq4nl[row][kt32].qs[j] & 0x0Fu)
+                                                : (g_flat_iq4nl[row][kt32].qs[j - 16u] >> 4);
+                    kv = kvalues_iq4nl[q];
+                } else {
+                    const uint32_t b16 = kt32 * 2u + (j >> 4);
+                    const uint32_t j16 = j & 15u;
+                    d_f16_bits = (uint16_t)((uint16_t)get_g16_d(kind, row, b16) << 7);
+                    kv = get_g16_kv(kind, row, b16, j16);
+                }
                 __fp16 dh;
                 memcpy(&dh, &d_f16_bits, 2);
-                const int8_t kv = get_g16_kv(kind, row, b16, j16);
                 const __fp16 expected_h = (__fp16)((__fp16)kv * dh);
                 const uint32_t idx = (j >> 1) * 64u + row * 2u + (j & 1u);
                 const float got = (float) tile_out[idx];
                 const float exp = (float) expected_h;
-                if (isnan(got) || isinf(got)) { fails++; continue; }
-                const double err = fabs((double)got - (double)exp);
+                if (!isfinite(got)) { fails++; continue; }
+                const float err = fabsf(got - exp);
                 if (err > max_err) max_err = err;
-                if (err > 1e-3 * (fabs((double)exp) + 1.0)) fails++;
+                if (err > 1e-3f * (fabsf(exp) + 1.0f)) fails++;
             }
         }
     }
     printf("[VERIFY HMX ] %-10s (K=%3u): max_abs_err=%.3e fails=%d %s\n",
-           name, (unsigned)VERIF_K, max_err, fails, fails == 0 ? "OK" : "FAIL");
+           name, (unsigned)K, (double)max_err, fails, fails == 0 ? "OK" : "FAIL");
     return fails;
 }
 
-static void ref_dot_fp64(float * out, int kind, const uint8_t * act_cmp, const float * sz) {
+static void ref_dot_fp64(double * out, int kind, const uint8_t * act_cmp, uint32_t K) {
     const struct htp_q8_compact_b128 * y = (const struct htp_q8_compact_b128 *) act_cmp;
     for (uint32_t row = 0; row < 32u; ++row) {
-        double acc = sz ? (double)sz[row] : 0.0;
-        for (uint32_t b32 = 0; b32 < VERIF_K / 32u; ++b32) {
+        double acc = 0.0;
+        for (uint32_t b32 = 0; b32 < K / 32u; ++b32) {
             const struct htp_q8_compact_b128 * yb = y + (b32 >> 2);
             const uint32_t sub = b32 & 3u;
             const int8_t * aq = yb->q + sub * 32u;
             const double da = f16_bits_to_f64((uint16_t)(yb->ds_f16[sub] & 0xFFFFu));
-            for (uint32_t qh = 0; qh < 2u; ++qh) {
-                const uint32_t b16 = b32 * 2u + qh;
-                const double dw = ue5m3_to_f64(get_g16_d(kind, row, b16));
+            if (kind == 4) {
+                uint16_t d16;
+                memcpy(&d16, &g_flat_iq4nl[row][b32].d, sizeof(uint16_t));
+                const double dw = f16_bits_to_f64(d16);
                 int32_t dot = 0;
-                for (uint32_t j16 = 0; j16 < 16u; ++j16) {
-                    dot += (int32_t)get_g16_kv(kind, row, b16, j16) * (int32_t)aq[qh * 16u + j16];
+                for (uint32_t j = 0; j < 16u; ++j) {
+                    const uint8_t q = g_flat_iq4nl[row][b32].qs[j];
+                    dot += (int32_t)kvalues_iq4nl[q & 0x0Fu] * (int32_t)aq[j];
+                    dot += (int32_t)kvalues_iq4nl[q >> 4]    * (int32_t)aq[j + 16u];
                 }
                 acc += (double)dot * (dw * da);
+            } else {
+                for (uint32_t qh = 0; qh < 2u; ++qh) {
+                    const uint32_t b16 = b32 * 2u + qh;
+                    const double dw = ue5m3_to_f64(get_g16_d(kind, row, b16));
+                    int32_t dot = 0;
+                    for (uint32_t j16 = 0; j16 < 16u; ++j16) {
+                        dot += (int32_t)get_g16_kv(kind, row, b16, j16) * (int32_t)aq[qh * 16u + j16];
+                    }
+                    acc += (double)dot * (dw * da);
+                }
             }
         }
-        out[row] = (float)acc;
+        out[row] = acc;
     }
 }
 
-static int verify_hvx_and_get_rows(const char * name, int kind) {
+static int verify_hvx_and_get_rows(const char * name, int kind, uint32_t K) {
     int fails = 0;
-    const uint8_t * w = (kind == 2) ? g_w_iq2g16 : (kind == 3 ? g_w_iq3g16 : g_w_iq5g16);
-    fn1_t f1 = (kind == 2) ? p_iq2g16_1 : (kind == 3 ? p_iq3g16_1 : p_iq5g16_1);
-    fn2_t f2 = (kind == 2) ? p_iq2g16_2 : (kind == 3 ? p_iq3g16_2 : p_iq5g16_2);
-    fn4_t f4 = (kind == 2) ? p_iq2g16_4 : (kind == 3 ? p_iq3g16_4 : p_iq5g16_4);
-    volatile uint32_t k_arg = VERIF_K;
-    float ref[4][32];
+    const uint8_t * w = (kind == 2) ? g_w_iq2g16 : (kind == 3 ? g_w_iq3g16 : (kind == 4 ? g_w_iq4nl : g_w_iq5g16));
+    fn1_t f1 = (kind == 2) ? p_iq2g16_1 : (kind == 3 ? p_iq3g16_1 : (kind == 4 ? p_iq4nl_1 : p_iq5g16_1));
+    fn2_t f2 = (kind == 2) ? p_iq2g16_2 : (kind == 3 ? p_iq3g16_2 : (kind == 4 ? p_iq4nl_2 : p_iq5g16_2));
+    fn4_t f4 = (kind == 2) ? p_iq2g16_4 : (kind == 3 ? p_iq3g16_4 : (kind == 4 ? p_iq4nl_4 : p_iq5g16_4));
+    volatile uint32_t k_arg = K;
+    double ref_base[4][32];
+    for (int r = 0; r < 4; ++r) ref_dot_fp64(ref_base[r], kind, g_act_cmp[r], K);
     double max_rel = 0.0;
 
     for (int with_sz = 0; with_sz <= 1; ++with_sz) {
         const uint32_t vr = with_sz ? 19u : 32u;
-        for (int r = 0; r < 4; ++r) ref_dot_fp64(ref[r], kind, g_act_cmp[r], with_sz ? g_sz[r] : NULL);
 
         memset(g_out[0], 0, sizeof(g_out[0]));
         f1(k_arg, g_out[0], w, g_act_cmp[0], vr, with_sz ? g_sz[0] : NULL);
         for (uint32_t i = 0; i < vr; ++i) {
-            if (isnan(g_out[0][i]) || isinf(g_out[0][i])) { fails++; continue; }
-            double rel = fabs((double)g_out[0][i] - (double)ref[0][i]) / (fabs((double)ref[0][i]) + 1.0);
+            if (!isfinite(g_out[0][i])) { fails++; continue; }
+            const double ref = ref_base[0][i] + (with_sz ? (double)g_sz[0][i] : 0.0);
+            double rel = fabs((double)g_out[0][i] - ref) / (fabs(ref) + 1.0);
             if (rel > max_rel) max_rel = rel;
             if (rel > 2e-4) fails++;
         }
@@ -409,8 +473,9 @@ static int verify_hvx_and_get_rows(const char * name, int kind) {
         f2(k_arg, g_out[0], g_out[1], w, g_act_cmp[0], g_act_cmp[1], vr, with_sz ? g_sz[0] : NULL, with_sz ? g_sz[1] : NULL);
         for (int r = 0; r < 2; ++r) {
             for (uint32_t i = 0; i < vr; ++i) {
-                if (isnan(g_out[r][i]) || isinf(g_out[r][i])) { fails++; continue; }
-                double rel = fabs((double)g_out[r][i] - (double)ref[r][i]) / (fabs((double)ref[r][i]) + 1.0);
+                if (!isfinite(g_out[r][i])) { fails++; continue; }
+                const double ref = ref_base[r][i] + (with_sz ? (double)g_sz[r][i] : 0.0);
+                double rel = fabs((double)g_out[r][i] - ref) / (fabs(ref) + 1.0);
                 if (rel > max_rel) max_rel = rel;
                 if (rel > 2e-4) fails++;
             }
@@ -421,8 +486,9 @@ static int verify_hvx_and_get_rows(const char * name, int kind) {
            with_sz ? g_sz[0] : NULL, with_sz ? g_sz[1] : NULL, with_sz ? g_sz[2] : NULL, with_sz ? g_sz[3] : NULL);
         for (int r = 0; r < 4; ++r) {
             for (uint32_t i = 0; i < vr; ++i) {
-                if (isnan(g_out[r][i]) || isinf(g_out[r][i])) { fails++; continue; }
-                double rel = fabs((double)g_out[r][i] - (double)ref[r][i]) / (fabs((double)ref[r][i]) + 1.0);
+                if (!isfinite(g_out[r][i])) { fails++; continue; }
+                const double ref = ref_base[r][i] + (with_sz ? (double)g_sz[r][i] : 0.0);
+                double rel = fabs((double)g_out[r][i] - ref) / (fabs(ref) + 1.0);
                 if (rel > max_rel) max_rel = rel;
                 if (rel > 2e-4) fails++;
             }
@@ -433,24 +499,27 @@ static int verify_hvx_and_get_rows(const char * name, int kind) {
     for (uint32_t row = 0; row < 32u; row += 7u) {
         float flat_out[VERIF_K];
         if (kind == 2) {
-            wrap_get_rows_flat_iq2_nl_g16(flat_out, g_flat_iq2g16[row], VERIF_K);
-            wrap_get_rows_tiled_iq2_nl_g16(g_row_out, g_w_iq2g16, VERIF_K / 64u, 640u, row);
+            wrap_get_rows_flat_iq2_nl_g16(flat_out, g_flat_iq2g16[row], K);
+            wrap_get_rows_tiled_iq2_nl_g16(g_row_out, g_w_iq2g16, K / 64u, 640u, row);
         } else if (kind == 3) {
-            wrap_get_rows_flat_iq3_nl_g16(flat_out, g_flat_iq3g16[row], VERIF_K);
-            wrap_get_rows_tiled_iq3_nl_g16(g_row_out, g_w_iq3g16, VERIF_K / 64u, 896u, row);
+            wrap_get_rows_flat_iq3_nl_g16(flat_out, g_flat_iq3g16[row], K);
+            wrap_get_rows_tiled_iq3_nl_g16(g_row_out, g_w_iq3g16, K / 64u, 896u, row);
+        } else if (kind == 4) {
+            wrap_get_rows_flat_iq4_nl(flat_out, g_flat_iq4nl[row], K);
+            wrap_get_rows_tiled_iq4_nl(g_row_out, g_w_iq4nl, K / 32u, 640u, row);
         } else {
-            wrap_get_rows_flat_iq5_nl_g16(flat_out, g_flat_iq5g16[row], VERIF_K);
-            wrap_get_rows_tiled_iq5_nl_g16(g_row_out, g_w_iq5g16, VERIF_K / 64u, 1408u, row);
+            wrap_get_rows_flat_iq5_nl_g16(flat_out, g_flat_iq5g16[row], K);
+            wrap_get_rows_tiled_iq5_nl_g16(g_row_out, g_w_iq5g16, K / 64u, 1408u, row);
         }
-        for (uint32_t k = 0; k < VERIF_K; ++k) {
-            if (isnan(flat_out[k]) || isnan(g_row_out[k]) || fabs(flat_out[k] - g_row_out[k]) > 1e-5f) {
+        for (uint32_t k = 0; k < K; ++k) {
+            if (!isfinite(flat_out[k]) || !isfinite(g_row_out[k]) || fabs(flat_out[k] - g_row_out[k]) > 1e-5f) {
                 gr_fails++;
             }
         }
     }
 
-    printf("[VERIFY HVX ] %-10s (32x1/2/4 + sz + partial + GET_ROWS): max_rel=%.3e fails=%d gr_fails=%d %s\n",
-           name, max_rel, fails, gr_fails, (fails == 0 && gr_fails == 0) ? "OK" : "FAIL");
+    printf("[VERIFY HVX ] %-10s (K=%3u, 32x1/2/4 + sz + partial + GET_ROWS): max_rel=%.3e fails=%d gr_fails=%d %s\n",
+           name, (unsigned)K, max_rel, fails, gr_fails, (fails == 0 && gr_fails == 0) ? "OK" : "FAIL");
     return fails + gr_fails;
 }
 
@@ -505,12 +574,18 @@ static void bench_hmx(const char * name, double ddr_b_per_32x32, tiled_dequant_t
 int main(void) {
     init_data();
     int fails = 0;
-    fails += verify_hmx("IQ2_NL_G16", 2);
-    fails += verify_hmx("IQ3_NL_G16", 3);
-    fails += verify_hmx("IQ5_NL_G16", 5);
-    fails += verify_hvx_and_get_rows("IQ2_NL_G16", 2);
-    fails += verify_hvx_and_get_rows("IQ3_NL_G16", 3);
-    fails += verify_hvx_and_get_rows("IQ5_NL_G16", 5);
+    static const uint32_t verif_ks[] = { 64u, 192u, 256u };
+    for (size_t ki = 0; ki < sizeof(verif_ks) / sizeof(verif_ks[0]); ++ki) {
+        const uint32_t K = verif_ks[ki];
+        fails += verify_hmx("IQ2_NL_G16", 2, K);
+        fails += verify_hmx("IQ3_NL_G16", 3, K);
+        fails += verify_hmx("IQ4_NL",     4, K);
+        fails += verify_hmx("IQ5_NL_G16", 5, K);
+        fails += verify_hvx_and_get_rows("IQ2_NL_G16", 2, K);
+        fails += verify_hvx_and_get_rows("IQ3_NL_G16", 3, K);
+        fails += verify_hvx_and_get_rows("IQ4_NL",     4, K);
+        fails += verify_hvx_and_get_rows("IQ5_NL_G16", 5, K);
+    }
 
     printf("\n--- HMX Dequant Benchmark (K=%u, 1 thread x 32 rows) ---\n", (unsigned)BENCH_K);
     bench_hmx("IQ2_NL_G16", 320.0, wrap_hmx_iq2_nl_g16, g_w_iq2g16, 640u,  BENCH_KT64);
@@ -536,7 +611,7 @@ int main(void) {
     bench_hvx_all("Q3_K",       512.0, p_q3k_1,    p_q3k_2,    p_q3k_4,    g_w_q3k,    g_act_cmp[0], g_act_cmp[1], g_act_cmp[2], g_act_cmp[3], 512u);
 
     if (fails == 0) {
-        printf("\nPASS: IQ{2,3,5}_NL_G16 HMX/HVX/GET_ROWS SIM VERIFICATION PASSED (0 FAILS)\n");
+        printf("\nPASS: IQ{2,3,5}_NL_G16 & IQ4_NL HMX/HVX/GET_ROWS SIM VERIFICATION PASSED (0 FAILS)\n");
         return 0;
     }
     printf("\nFAIL: %d checks failed\n", fails);
