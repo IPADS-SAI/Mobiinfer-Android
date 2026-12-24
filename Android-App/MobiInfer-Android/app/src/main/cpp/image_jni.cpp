@@ -17,11 +17,13 @@
 #include <jni.h>
 #include <android/log.h>
 
+#include <atomic>
 #include <cctype>
 #include <cstdarg>
 #include <ctime>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -29,10 +31,12 @@
 #include <string>
 
 #include "android_env_guard.h"
+#include "image_policy.h"
 #include "imagegen.h"
 #include "sd_moe_provider.h"
 
 #include <dlfcn.h>
+#include <unistd.h>
 
 #define TAG "image_jni"
 
@@ -75,7 +79,14 @@ using mobi_sd_moe_get_provider_fn = const sd_moe_provider_v1 * (*)(void);
 using mobi_sd_moe_reported_bytes_fn = uint64_t (*)(void *);
 using mobi_sd_moe_destroy_fn = void (*)(void *);
 
-static imagegen_ctx * g_ctx = nullptr;
+static imagegen_ctx *       g_ctx = nullptr;
+// ggml_hexagon_init() in vendored libstable-diffusion.so caches MBUF/OPPOLL/
+// PROFILE once on the first successful new_sd_ctx(). Serialize and latch those
+// values on first init only so subsequent reloads/draws never mutate env.
+static std::mutex           g_env_scope_mutex;
+static std::atomic<bool>    g_backend_env_latched{false};
+static std::atomic<int64_t> g_latched_mbuf_dyn_bytes{0};
+static std::atomic<bool>    g_cut_stride_latched{false};
 
 // Serializes lazy libmobiinfer.so loading, session installation, destruction,
 // and reported-bytes queries so destroy cannot race a concurrent query or leak
@@ -296,6 +307,57 @@ static long long memAvailableBytes() {
     return kb > 0 ? kb * 1024LL : 0;
 }
 
+static int64_t totalPhysicalRamBytes() {
+    const long pages = sysconf(_SC_PHYS_PAGES);
+    const long page_size = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && page_size > 0) {
+        return static_cast<int64_t>(pages) * static_cast<int64_t>(page_size);
+    }
+    return 0;
+}
+
+static std::string read_mbuf_prop_override() {
+    std::string prop = mobiinfer::android_prop_get("debug.mobiinfer.sd_hexagon_mbuf");
+    if (prop.empty()) {
+        prop = mobiinfer::android_prop_get("debug.mobiinfer.img_mbuf");
+    }
+    return prop;
+}
+
+// Applies scoped OPPOLL/PROFILE env overrides for libimagegen.so's one-time
+// ggml_hexagon_init() via RAII ScopedEnvGuard (MBUF itself is passed directly
+// via imagegen_init_with_mbuf -> sd_set_hexagon_mbuf without touching env).
+static imagegen_policy::ImagegenHexagonEnvPolicy apply_scoped_imagegen_backend_env(
+        mobiinfer::ScopedEnvGuard & guard,
+        const std::string & hexagon_arch,
+        const std::string & prop_mbuf) {
+    const std::string prop_oppoll = mobiinfer::android_prop_get("debug.mobiinfer.img_oppoll");
+    const auto policy = imagegen_policy::resolve_imagegen_hexagon_env(
+            totalPhysicalRamBytes(), hexagon_arch, prop_mbuf, prop_oppoll);
+
+    guard.set("GGML_HEXAGON_OPPOLL", policy.oppoll);
+
+    const std::string img_profile = mobiinfer::android_prop_get("debug.mobiinfer.img_profile");
+    if (img_profile == "1") {
+        guard.set("GGML_HEXAGON_PROFILE", "1");
+        guard.set("GGML_HEXAGON_BATCHSTATS", "1");
+    } else {
+        // Explicitly override to "0" so LlamaEngine's GGML_HEXAGON_PROFILE=1
+        // cannot leak into imagegen's one-time backend init.
+        guard.set("GGML_HEXAGON_PROFILE", "0");
+        guard.unset("GGML_HEXAGON_BATCHSTATS");
+    }
+
+    crit("imagegen scoped env: arch=%s ram=%lldMB MBUF=%s(%s) OPPOLL=%s(%s) PROFILE=%s",
+         hexagon_arch.empty() ? "auto" : hexagon_arch.c_str(),
+         static_cast<long long>(totalPhysicalRamBytes() / imagegen_policy::kMiB),
+         policy.mbuf.empty() ? "arch-default" : policy.mbuf.c_str(),
+         policy.mbuf_overridden ? "override" : "auto",
+         policy.oppoll.c_str(), policy.oppoll_overridden ? "override" : "auto",
+         img_profile == "1" ? "1" : "0");
+    return policy;
+}
+
 extern "C" {
 
 // setenv for the Hexagon runtime (must run before the HTP backend reads env).
@@ -323,7 +385,7 @@ Java_com_mobiinfer_demo_ImageEngine_nativeInit(
     const std::string tok   = jstringToStdString(env, tokenizerPath);
     const std::string be    = jstringToStdString(env, backend);
     const std::string arch  = jstringToStdString(env, hexagonArch);
-    const std::string mbuf  = mobiinfer::android_prop_get("debug.mobiinfer.sd_hexagon_mbuf");
+    const std::string prop_mbuf = read_mbuf_prop_override();
 
     if (model.empty()) {
         g_last_error = "diffusion model path is empty";
@@ -349,13 +411,30 @@ Java_com_mobiinfer_demo_ImageEngine_nativeInit(
     params.on_load_step         = step_trampoline;
     params.on_load_step_user_data = nullptr;
 
+    const bool need_first_backend_env = !g_backend_env_latched.load(std::memory_order_acquire);
+    std::unique_lock<std::mutex> env_lock(g_env_scope_mutex, std::defer_lock);
+    std::optional<mobiinfer::ScopedEnvGuard> init_env_guard;
+    std::string effective_mbuf = prop_mbuf;
+    int64_t candidate_mbuf_dyn_bytes = 0;
+    if (need_first_backend_env) {
+        env_lock.lock();
+        if (!g_backend_env_latched.load(std::memory_order_acquire)) {
+            init_env_guard.emplace();
+            const auto policy = apply_scoped_imagegen_backend_env(*init_env_guard, arch, prop_mbuf);
+            effective_mbuf = policy.mbuf;
+            candidate_mbuf_dyn_bytes = policy.mbuf_dyn_bytes;
+        } else {
+            env_lock.unlock();
+        }
+    }
+
     LOG_I("imagegen init: dit=%s te=%s vae=%s tok=%s threads=%d backend=%s arch=%s mbuf=%s",
           model.c_str(), llm.c_str(), vae.c_str(), tok.c_str(), nThreads, be.c_str(),
           arch.empty() ? "auto" : arch.c_str(),
-          mbuf.empty() ? "default" : mbuf.c_str());
+          effective_mbuf.empty() ? "default" : effective_mbuf.c_str());
 
     try {
-        g_ctx = imagegen_init_with_mbuf(&params, nullptr, mbuf.c_str());
+        g_ctx = imagegen_init_with_mbuf(&params, nullptr, effective_mbuf.c_str());
     } catch (const std::exception & e) {
         g_last_error = e.what();
         LOG_E("imagegen initialization failed: %s", g_last_error.c_str());
@@ -371,6 +450,10 @@ Java_com_mobiinfer_demo_ImageEngine_nativeInit(
         return JNI_FALSE;
     }
 
+    if (init_env_guard.has_value()) {
+        g_latched_mbuf_dyn_bytes.store(candidate_mbuf_dyn_bytes, std::memory_order_release);
+        g_backend_env_latched.store(true, std::memory_order_release);
+    }
     LOG_I("imagegen model version: %s", imagegen_model_version(g_ctx));
     return JNI_TRUE;
 }
@@ -433,7 +516,7 @@ Java_com_mobiinfer_demo_ImageEngine_nativeInitEx(
         const std::string tok   = jstringToStdString(env, tokenizerPath);
         const std::string be    = jstringToStdString(env, backend);
         const std::string arch  = jstringToStdString(env, hexagonArch);
-        const std::string mbuf  = mobiinfer::android_prop_get("debug.mobiinfer.sd_hexagon_mbuf");
+        const std::string prop_mbuf = read_mbuf_prop_override();
         if (model.empty()) {
             g_last_error = "diffusion model path is empty";
             return JNI_FALSE;
@@ -496,17 +579,38 @@ Java_com_mobiinfer_demo_ImageEngine_nativeInitEx(
             moe.moe_session  = sess;
         }
 
+        const bool need_first_backend_env = !g_backend_env_latched.load(std::memory_order_acquire);
+        std::unique_lock<std::mutex> env_lock(g_env_scope_mutex, std::defer_lock);
+        std::optional<mobiinfer::ScopedEnvGuard> init_env_guard;
+        std::string effective_mbuf = prop_mbuf;
+        int64_t candidate_mbuf_dyn_bytes = 0;
+        if (need_first_backend_env) {
+            env_lock.lock();
+            if (!g_backend_env_latched.load(std::memory_order_acquire)) {
+                init_env_guard.emplace();
+                const auto policy = apply_scoped_imagegen_backend_env(*init_env_guard, arch, prop_mbuf);
+                effective_mbuf = policy.mbuf;
+                candidate_mbuf_dyn_bytes = policy.mbuf_dyn_bytes;
+            } else {
+                env_lock.unlock();
+            }
+        }
+
         LOG_I("imagegen initEx: dit=%s te=%s vae=%s tok=%s conn=%s threads=%d backend=%s arch=%s mbuf=%s",
               model.c_str(), llm.c_str(), vae.c_str(), tok.c_str(), conn.c_str(),
               nThreads, be.c_str(),
               arch.empty() ? "auto" : arch.c_str(),
-              mbuf.empty() ? "default" : mbuf.c_str());
+              effective_mbuf.empty() ? "default" : effective_mbuf.c_str());
 
-        g_ctx = imagegen_init_with_mbuf(&params, &moe, mbuf.c_str());
+        g_ctx = imagegen_init_with_mbuf(&params, &moe, effective_mbuf.c_str());
         if (g_ctx == nullptr) {
             release_context_and_moe();
             g_last_error = "imagegen_init_with_moe failed";
             return JNI_FALSE;
+        }
+        if (init_env_guard.has_value()) {
+            g_latched_mbuf_dyn_bytes.store(candidate_mbuf_dyn_bytes, std::memory_order_release);
+            g_backend_env_latched.store(true, std::memory_order_release);
         }
         return JNI_TRUE;
     } catch (const std::exception & e) {
@@ -568,33 +672,38 @@ Java_com_mobiinfer_demo_ImageEngine_nativeGenerate(
     gp.steps           = steps;
     gp.cfg_scale       = cfg;  // <0 -> model default
     gp.seed            = seed;  // <0 -> imagegen picks and reports one
-    // Decode the whole image in one forward pass instead of tiling it.
-    //
-    // Tiling bounds peak memory, but it pays a fixed setup cost per tile and
-    // that cost does not fall when the tiles are made larger: un-tiling cut the
-    // decode by roughly a third at 448x576 and a sixth at 768x768, with no seam
-    // artifacts. The trade is memory - the working set grows with the pixel
-    // count - so tiling comes back when the device does not have the headroom.
-    //
-    // IMAGEGEN_VAE_TILING forces one or the other when it is set.
+    // Adaptive VAE tiling based on realistic conv2dhmx compute memory + tiered
+    // tile geometry (untiled -> 576px/0.25 -> 384px/0.25 -> 256px/0.25), while
+    // keeping explicit Android prop / env overrides for diagnostics & safety.
     {
-        const char * on = mobiinfer::android_env_get("IMAGEGEN_VAE_TILING");
-        if (on != nullptr) {
-            gp.vae_tiling = on[0] == '1';
-        } else {
-            // The untiled decode was measured at 1024x1024 peaking around 6.4 GB
-            // with 11.4 GB available; require a comparable margin for the size
-            // actually requested and fall back to tiling when it is not there.
-            // Tiling is the safe direction - slower, not broken.
-            const double pixels   = static_cast<double>(width) * height;
-            const double need     = 6.4e9 * (pixels / (1024.0 * 1024.0));
-            const double required = need * 1.8;
-            const long long avail = memAvailableBytes();
-            gp.vae_tiling = avail > 0 && static_cast<double>(avail) < required;
-            LOG_I("vae tiling: %s (need ~%.1f MB, available %lld MB)",
-                  gp.vae_tiling ? "on (low memory)" : "off",
-                  required / 1048576.0, avail / 1048576LL);
+        const std::string prop_tiling = mobiinfer::android_prop_get("debug.mobiinfer.img_vae_tiling");
+        const std::string env_tiling  = mobiinfer::android_env_get_string("IMAGEGEN_VAE_TILING");
+        int tile_size_override = mobiinfer::android_prop_get_int("debug.mobiinfer.img_vae_tile_size", 0, true);
+        if (tile_size_override <= 0) {
+            tile_size_override = mobiinfer::android_env_get_int_bounded("IMAGEGEN_VAE_TILE_SIZE", 0, 64, 4096);
         }
+        std::string overlap_raw = mobiinfer::android_prop_get("debug.mobiinfer.img_vae_tile_overlap");
+        if (overlap_raw.empty()) {
+            overlap_raw = mobiinfer::android_env_get_string("IMAGEGEN_VAE_TILE_OVERLAP");
+        }
+        const float overlap_override = mobiinfer::android_prop_parse_float(overlap_raw, 0.0f);
+        const long long avail = memAvailableBytes();
+        const int64_t latched_dyn_bytes = g_latched_mbuf_dyn_bytes.load(std::memory_order_acquire);
+
+        const auto vae_dec = imagegen_policy::resolve_vae_tiling_policy(
+                width, height, avail, latched_dyn_bytes,
+                prop_tiling, env_tiling, tile_size_override, overlap_override);
+        gp.vae_tiling       = vae_dec.enabled;
+        gp.vae_tile_size    = vae_dec.tile_size;
+        gp.vae_tile_overlap = vae_dec.tile_overlap;
+
+        crit("vae tiling: %s tile_size=%d overlap=%.2f reason=%s avail=%lldMB dyn=%lldMB",
+             gp.vae_tiling ? "on" : "off", gp.vae_tile_size, gp.vae_tile_overlap,
+             vae_dec.reason, avail / 1048576LL,
+             static_cast<long long>(latched_dyn_bytes / imagegen_policy::kMiB));
+        LOG_I("vae tiling: %s tile_size=%d overlap=%.2f reason=%s (available %lld MB)",
+              gp.vae_tiling ? "on" : "off", gp.vae_tile_size, gp.vae_tile_overlap,
+              vae_dec.reason, avail / 1048576LL);
     }
     gp.on_preview           = preview_trampoline;
     gp.on_preview_user_data = nullptr;
@@ -605,9 +714,31 @@ Java_com_mobiinfer_demo_ImageEngine_nativeGenerate(
     LOG_I("imagegen generate: %dx%d steps=%d cfg=%.1f seed=%lld prompt=\"%s\" -> %s",
           width, height, steps, cfg, (long long) seed, brief.c_str(), out.c_str());
 
+    // SD_CUT_STRIDE is read once lazily inside MOSSImage::forward() on the first
+    // draw. Scope it only on the first generation when explicitly configured via
+    // debug.mobiinfer.img_cut_stride; never mutate GGML_HEXAGON_* here.
+    std::unique_lock<std::mutex> cut_lock(g_env_scope_mutex, std::defer_lock);
+    std::optional<mobiinfer::ScopedEnvGuard> cut_env_guard;
+    if (!g_cut_stride_latched.load(std::memory_order_acquire)) {
+        const std::string img_cut = mobiinfer::android_prop_get("debug.mobiinfer.img_cut_stride");
+        if (!img_cut.empty()) {
+            cut_lock.lock();
+            if (!g_cut_stride_latched.load(std::memory_order_acquire)) {
+                cut_env_guard.emplace();
+                cut_env_guard->set("SD_CUT_STRIDE", img_cut);
+                crit("imagegen scoped SD_CUT_STRIDE=%s", img_cut.c_str());
+            } else {
+                cut_lock.unlock();
+            }
+        }
+    }
+
     const char * err = nullptr;
     int64_t used_seed = -1;
     const bool ok = imagegen_generate(g_ctx, &gp, out.c_str(), nullptr, nullptr, &err, &used_seed);
+    if (ok) {
+        g_cut_stride_latched.store(true, std::memory_order_release);
+    }
     if (!ok) {
         g_last_error = err ? err : "generation failed";
         LOG_E("imagegen_generate failed: %s", g_last_error.c_str());

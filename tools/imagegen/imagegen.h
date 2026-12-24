@@ -113,6 +113,10 @@ struct imagegen_gen_params {
     // header. Issued right before on_step.
     imagegen_preview_cb on_preview;
     void * on_preview_user_data;
+
+    // Appended at end of struct to preserve C ABI field offsets for existing callers.
+    int vae_tile_size;                 // <=0 -> sdcpp default (256 px)
+    float vae_tile_overlap;            // <=0 -> sdcpp default (0.5f)
 };
 
 // Progress callback: called once before generation starts (step negotiated by
