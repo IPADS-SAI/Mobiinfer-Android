@@ -17,13 +17,16 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Locale
 import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.round
+import kotlinx.coroutines.CancellationException
 
 /**
  * Memory & coexistence safety decision executed before loading [ImageEngine]
@@ -50,6 +53,18 @@ object ImageApiMemoryGuard {
         if (!llamaLoaded) return Action.PROCEED
         if (memAvailableBytes >= MIN_MEM_AVAILABLE_WITH_LLM_BYTES) return Action.PROCEED
         return if (llamaBusy) Action.REJECT_LLM_BUSY else Action.UNLOAD_LLM_FIRST
+    }
+
+    internal fun requireReleased(released: Boolean) {
+        if (!released) {
+            throw ImageLocalApiServer.HttpError(
+                statusCode = 503,
+                errorType = "server_error",
+                errorCode = "llm_unload_failed",
+                message = "Could not release the chat model under low memory. Please retry shortly.",
+                retryAfterSeconds = ImageLocalApiServer.RETRY_AFTER_SECONDS,
+            )
+        }
     }
 
     /** Parses `MemAvailable: <N> kB` from Linux `/proc/meminfo` text, or null if absent. */
@@ -178,6 +193,12 @@ class ImageLocalApiServer(
     val isBusy: Boolean
         get() = generationBusy.get() || runCatching { backend.isExternallyBusy() }.getOrDefault(false)
 
+    // Includes queued clients. Keep this lock independent of lifecycle joins.
+    private val clients = mutableSetOf<Socket>()
+    internal val acceptedClientCount: Int
+        get() = synchronized(clients) { clients.size }
+
+    @Synchronized
     fun start(): Int {
         if (!running.compareAndSet(false, true)) {
             return boundPort
@@ -194,11 +215,15 @@ class ImageLocalApiServer(
         }
 
         val workerIdx = AtomicInteger(1)
-        val pool = Executors.newFixedThreadPool(WORKER_THREADS) { runnable ->
-            Thread(runnable, "image-api-worker-${workerIdx.getAndIncrement()}").apply {
-                isDaemon = true
-            }
-        }
+        val pool = ThreadPoolExecutor(
+            WORKER_THREADS, WORKER_THREADS, 0L, TimeUnit.MILLISECONDS,
+            ArrayBlockingQueue<Runnable>(SOCKET_BACKLOG),
+            ThreadFactory { runnable ->
+                Thread(runnable, "image-api-worker-${workerIdx.getAndIncrement()}").apply {
+                    isDaemon = true
+                }
+            },
+        )
         serverSocket = socket
         workerPool = pool
 
@@ -210,12 +235,16 @@ class ImageLocalApiServer(
         return socket.localPort
     }
 
+    @Synchronized
     override fun close() {
         if (!running.compareAndSet(true, false)) {
             return
         }
         runCatching { serverSocket?.close() }
         serverSocket = null
+        // Interrupts alone cannot unblock a socket read or close queued clients.
+        val pending = synchronized(clients) { clients.toList().also { clients.clear() } }
+        pending.forEach { client -> runCatching { client.close() } }
         workerPool?.let { pool ->
             pool.shutdownNow()
             runCatching { pool.awaitTermination(2, TimeUnit.SECONDS) }
@@ -239,10 +268,24 @@ class ImageLocalApiServer(
                 if (!running.get() || socket.isClosed) break
                 continue
             }
+            val registered = synchronized(clients) {
+                running.get() && serverSocket === socket && clients.add(client)
+            }
+            if (!registered) {
+                runCatching { client.close() }
+                break
+            }
             try {
-                pool.execute { handleClient(client) }
+                pool.execute {
+                    try {
+                        handleClient(client)
+                    } finally {
+                        synchronized(clients) { clients.remove(client) }
+                    }
+                }
             } catch (_: RejectedExecutionException) {
                 runCatching { client.close() }
+                synchronized(clients) { clients.remove(client) }
             }
         }
     }
@@ -278,17 +321,20 @@ class ImageLocalApiServer(
                 // Extend timeout for potentially long on-device image generation and base64 write.
                 client.soTimeout = GENERATION_IO_TIMEOUT_MS
 
+                if (client.isClosed || !running.get()) return
                 val response = dispatch(request)
                 writeJsonResponse(output, response.statusCode, response.body, response.extraHeaders)
             } catch (_: IOException) {
                 // Client disconnected mid-request or mid-write.
-            } catch (e: Throwable) {
+            } catch (_: CancellationException) {
+                // Generation was cancelled. Close this connection without a reply.
+            } catch (_: Throwable) {
                 runCatching {
                     val err = HttpError(
                         statusCode = 500,
                         errorType = "server_error",
                         errorCode = "internal_error",
-                        message = e.message?.takeIf { it.isNotBlank() } ?: "Internal server error",
+                        message = "Internal server error.",
                     )
                     writeJsonResponse(client.getOutputStream(), 500, formatErrorJson(err))
                 }
@@ -357,7 +403,7 @@ class ImageLocalApiServer(
                                 statusCode = 404,
                                 errorType = "invalid_request_error",
                                 errorCode = "not_found",
-                                message = "Unknown endpoint: ${request.path}",
+                                message = "Unknown endpoint.",
                             )
                         ),
                     )
@@ -365,12 +411,14 @@ class ImageLocalApiServer(
             }
         } catch (e: HttpError) {
             HttpResponse(e.statusCode, formatErrorJson(e), extraHeadersFor(e))
-        } catch (e: Exception) {
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
             val err = HttpError(
                 statusCode = 500,
                 errorType = "server_error",
                 errorCode = "internal_error",
-                message = e.message?.takeIf { it.isNotBlank() } ?: "Image generation failed.",
+                message = "Internal server error.",
             )
             HttpResponse(500, formatErrorJson(err))
         }
@@ -589,7 +637,7 @@ class ImageLocalApiServer(
                     statusCode = 400,
                     errorType = "invalid_request_error",
                     errorCode = "invalid_json",
-                    message = "Invalid JSON request body: ${e.message}",
+                    message = "Invalid JSON request body.",
                 )
             } as? Map<*, *> ?: throw HttpError(
                 statusCode = 400,
@@ -664,7 +712,7 @@ class ImageLocalApiServer(
                     statusCode = 400,
                     errorType = "invalid_request_error",
                     errorCode = "invalid_value",
-                    message = "Invalid size '$sizeStr': width and height must be multiples of $IMAGE_SIDE_STEP in [$MIN_IMAGE_SIDE, $MAX_IMAGE_SIDE].",
+                    message = "Invalid size: width and height must be multiples of $IMAGE_SIDE_STEP in [$MIN_IMAGE_SIDE, $MAX_IMAGE_SIDE].",
                     param = "size",
                 )
             }
@@ -722,7 +770,7 @@ class ImageLocalApiServer(
                                 statusCode = 404,
                                 errorType = "invalid_request_error",
                                 errorCode = "model_not_found",
-                                message = "Image model '$trimmed' is not installed.",
+                                message = "Requested image model is not installed.",
                                 param = "model",
                             )
                     }
@@ -890,7 +938,7 @@ class ImageLocalApiServer(
                             statusCode = 501,
                             errorType = "invalid_request_error",
                             errorCode = "unsupported_transfer_encoding",
-                            message = "Unsupported Transfer-Encoding '$te'. Only 'chunked' is supported.",
+                            message = "Unsupported Transfer-Encoding. Only 'chunked' is supported.",
                         )
                     }
                     if (expectsContinue && output != null) {
@@ -1015,10 +1063,10 @@ class ImageLocalApiServer(
                     ?: throw HttpError(400, "invalid_request_error", "malformed_chunk", "Unexpected EOF in chunked body.")
                 val hexPart = sizeLine.substringBefore(';').trim()
                 if (hexPart.isEmpty() || hexPart.length > 16) {
-                    throw HttpError(400, "invalid_request_error", "malformed_chunk", "Invalid chunk size '$hexPart'.")
+                    throw HttpError(400, "invalid_request_error", "malformed_chunk", "Invalid chunk size.")
                 }
                 val chunkSize = hexPart.toLongOrNull(16)
-                    ?: throw HttpError(400, "invalid_request_error", "malformed_chunk", "Invalid chunk size '$hexPart'.")
+                    ?: throw HttpError(400, "invalid_request_error", "malformed_chunk", "Invalid chunk size.")
                 if (chunkSize < 0L) {
                     throw HttpError(400, "invalid_request_error", "malformed_chunk", "Negative chunk size.")
                 }
@@ -1100,7 +1148,14 @@ class ImageLocalApiServer(
             val codeJson = error.errorCode?.let { LocalApiSnippetBuilder.jsonString(it) } ?: "null"
             return buildString {
                 append("{\"error\":{\"message\":")
-                append(LocalApiSnippetBuilder.jsonString(error.message))
+                // Backend diagnostics may include private paths or prompts.
+                val publicMessage = when {
+                    error.statusCode != 500 -> error.message
+                    error.errorCode == "model_load_failed" -> "Failed to load the image model."
+                    error.errorCode == "generation_failed" -> "Image generation failed."
+                    else -> "Internal server error."
+                }
+                append(LocalApiSnippetBuilder.jsonString(publicMessage))
                 append(",\"type\":")
                 append(LocalApiSnippetBuilder.jsonString(error.errorType))
                 append(",\"param\":")

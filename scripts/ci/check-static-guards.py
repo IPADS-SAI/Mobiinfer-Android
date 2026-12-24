@@ -289,7 +289,16 @@ def _format_signature(specs: List[str]) -> Tuple[str, Tuple[str, ...]]:
 
 def check_strings_xml_parity(repo_root: Path) -> List[Violation]:
     res_dir = repo_root / "Android-App/MobiInfer-Android/app/src/main/res"
-    locales = ("values", "values-en", "values-de")
+    overlay_locales = sorted(p.parent.name for p in res_dir.glob("values-*/strings.xml"))
+    if not overlay_locales:
+        return [
+            Violation(
+                "strings_xml_locale_parity",
+                "Android-App/MobiInfer-Android/app/src/main/res",
+                "no locale overlay values-*/strings.xml files found",
+            )
+        ]
+    locales = ("values", *overlay_locales)
     violations: List[Violation] = []
     parsed: Dict[str, Dict[str, List[str]]] = {}
     non_translatable: set[str] = set()
@@ -331,7 +340,7 @@ def check_strings_xml_parity(repo_root: Path) -> List[Violation]:
         return violations
 
     base_keys = set(parsed["values"].keys())
-    for loc in ("values-en", "values-de"):
+    for loc in overlay_locales:
         rel = f"Android-App/MobiInfer-Android/app/src/main/res/{loc}/strings.xml"
         loc_keys = set(parsed[loc].keys()) - non_translatable
         missing = sorted(base_keys - loc_keys)

@@ -808,6 +808,10 @@ internal object MediaAttachmentHelper {
         if (origWidth <= 0 || origHeight <= 0) {
             throw RuntimeException(context.getString(R.string.error_decode_image))
         }
+        val inspection = inspectEncodedImage(rawBytes)
+        val orientation = readPlatformExifOrientationIfNeeded(rawBytes, inspection)
+            ?: inspection.exifOrientation
+        val swapAxes = orientation in EXIF_ORIENTATION_TRANSPOSE..EXIF_ORIENTATION_ROTATE_270
         val sampleSize = computeThumbnailSampleSize(origWidth, origHeight, targetMaxPx)
         val decodeOpts = BitmapFactory.Options().apply {
             inSampleSize = sampleSize
@@ -829,9 +833,9 @@ internal object MediaAttachmentHelper {
         return StagedImagePreview(
             uri = uri,
             displayName = displayName,
-            originalWidth = origWidth,
-            originalHeight = origHeight,
-            thumbnail = thumbnail,
+            originalWidth = if (swapAxes) origHeight else origWidth,
+            originalHeight = if (swapAxes) origWidth else origHeight,
+            thumbnail = applyExifOrientation(thumbnail, orientation),
         )
     }
 }

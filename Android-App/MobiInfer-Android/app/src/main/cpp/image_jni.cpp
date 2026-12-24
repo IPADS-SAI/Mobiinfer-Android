@@ -324,9 +324,9 @@ static std::string read_mbuf_prop_override() {
     return prop;
 }
 
-// Applies scoped OPPOLL/PROFILE env overrides for libimagegen.so's one-time
-// ggml_hexagon_init() via RAII ScopedEnvGuard (MBUF itself is passed directly
-// via imagegen_init_with_mbuf -> sd_set_hexagon_mbuf without touching env).
+// Applies scoped HOSTBUF/OPPOLL/PROFILE env overrides for libimagegen.so's
+// one-time ggml_hexagon_init() via RAII ScopedEnvGuard (MBUF itself is passed
+// directly via imagegen_init_with_mbuf -> sd_set_hexagon_mbuf without touching env).
 static imagegen_policy::ImagegenHexagonEnvPolicy apply_scoped_imagegen_backend_env(
         mobiinfer::ScopedEnvGuard & guard,
         const std::string & hexagon_arch,
@@ -335,6 +335,11 @@ static imagegen_policy::ImagegenHexagonEnvPolicy apply_scoped_imagegen_backend_e
     const auto policy = imagegen_policy::resolve_imagegen_hexagon_env(
             totalPhysicalRamBytes(), hexagon_arch, prop_mbuf, prop_oppoll);
 
+    // HOSTBUF=1 is required by sdcpp's mixed-backend scheduler during its
+    // one-time ggml_hexagon_init(). Keep it scoped via ScopedEnvGuard under
+    // g_env_scope_mutex so process env is restored immediately after init and
+    // LlamaEngine is never raced or polluted.
+    guard.set("GGML_HEXAGON_HOSTBUF", "1");
     guard.set("GGML_HEXAGON_OPPOLL", policy.oppoll);
 
     const std::string img_profile = mobiinfer::android_prop_get("debug.mobiinfer.img_profile");
@@ -348,7 +353,7 @@ static imagegen_policy::ImagegenHexagonEnvPolicy apply_scoped_imagegen_backend_e
         guard.unset("GGML_HEXAGON_BATCHSTATS");
     }
 
-    crit("imagegen scoped env: arch=%s ram=%lldMB MBUF=%s(%s) OPPOLL=%s(%s) PROFILE=%s",
+    crit("imagegen scoped env: arch=%s ram=%lldMB MBUF=%s(%s) HOSTBUF=1 OPPOLL=%s(%s) PROFILE=%s",
          hexagon_arch.empty() ? "auto" : hexagon_arch.c_str(),
          static_cast<long long>(totalPhysicalRamBytes() / imagegen_policy::kMiB),
          policy.mbuf.empty() ? "arch-default" : policy.mbuf.c_str(),
@@ -358,18 +363,40 @@ static imagegen_policy::ImagegenHexagonEnvPolicy apply_scoped_imagegen_backend_e
     return policy;
 }
 
+static bool is_scoped_imagegen_hexagon_env_key(const std::string & key) {
+    return key == "GGML_HEXAGON_HOSTBUF" ||
+           key == "GGML_HEXAGON_MBUF" ||
+           key == "GGML_HEXAGON_ARCH" ||
+           key == "GGML_HEXAGON_OPPOLL" ||
+           key == "GGML_HEXAGON_PROFILE" ||
+           key == "GGML_HEXAGON_BATCHSTATS";
+}
+
 extern "C" {
 
-// setenv for the Hexagon runtime (must run before the HTP backend reads env).
+// Serialized, idempotent setenv for imagegen-specific runtime flags.
+// Shared GGML_HEXAGON_* backend init variables (HOSTBUF/MBUF/ARCH/OPPOLL/
+// PROFILE/BATCHSTATS) are scoped via ScopedEnvGuard or explicit APIs during
+// nativeInit/nativeInitEx and must not be mutated globally at runtime.
 JNIEXPORT void JNICALL
 Java_com_mobiinfer_demo_ImageEngine_nativeSetenv(
         JNIEnv * env, jclass /*clazz*/, jstring key, jstring value) {
     const std::string k = jstringToStdString(env, key);
     const std::string v = jstringToStdString(env, value);
-    if (!k.empty()) {
-        setenv(k.c_str(), v.c_str(), 1);
-        LOG_I("setenv %s=%s", k.c_str(), v.c_str());
+    if (k.empty()) {
+        return;
     }
+    if (is_scoped_imagegen_hexagon_env_key(k)) {
+        LOG_I("ignoring process-global nativeSetenv for scoped key %s", k.c_str());
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_env_scope_mutex);
+    const char * cur = mobiinfer::android_env_get(k.c_str());
+    if (cur != nullptr && std::strcmp(cur, v.c_str()) == 0) {
+        return;
+    }
+    mobiinfer::android_set_or_unset_env(k.c_str(), !v.empty(), v.c_str());
+    LOG_I("setenv %s=%s", k.c_str(), v.c_str());
 }
 
 JNIEXPORT jboolean JNICALL

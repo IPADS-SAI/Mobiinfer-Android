@@ -47,7 +47,7 @@ class ConversationAdapter(
 
         fun bind(meta: ConversationMeta) {
             val ctx = itemView.context
-            title.text = meta.title
+            title.text = ConversationStore.displayTitle(meta, ctx.getString(R.string.default_conversation_title))
             time.text = fmt.format(Date(meta.updatedAt))
             val selected = meta.id == selectedId
             itemView.isSelected = selected

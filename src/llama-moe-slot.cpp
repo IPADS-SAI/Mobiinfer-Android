@@ -2585,7 +2585,7 @@ bool llama_moe_slot_runtime::arm_l0_lut(
     auto & pred = momentum_state->scratch_l0_pred;
     llama_moe::precision_filter_predicted_experts(
         hit_ids.data(), hit_rows, n_used, /*kb=*/0, n_used, active_width,
-        pimpl->n_expert, /*far_horizon=*/false, pred);
+        pimpl->n_expert, /*far_horizon=*/false, pred, /*max_candidates=*/0, hit_ids.size());
     if (pred.empty()) {
         return false;
     }
@@ -6562,7 +6562,7 @@ void llama_moe_slot_runtime::impl::process_lookahead_predictions_core(
         if (rows > 1) {
             llama_moe::precision_filter_predicted_experts(
                     all_ids.data(), rows, ranks_total, kb, block_stride, active_width, n_expert,
-                    far_horizon, pred);
+                    far_horizon, pred, /*max_candidates=*/0, all_ids.size());
         } else {
             llama_moe::config::expand_predicted_experts(
                     all_ids.data(), rows, ranks_total, kb, block_stride, active_width, n_expert,

@@ -108,6 +108,10 @@ class ImageEngine private constructor(
         @Volatile
         private var instance: ImageEngine? = null
 
+        private val nativeEnvLock = Any()
+        @Volatile
+        private var nativeEnvConfigured = false
+
         fun getInstanceOrNull(): ImageEngine? = synchronized(this) { instance }
 
         fun getInstance(context: Context): ImageEngine =
@@ -353,39 +357,44 @@ class ImageEngine private constructor(
                 _state.value = ImageState.Initializing
                 // Load first: nativeSetenv lives in libimagegen.so. Loading the
                 // .so does NOT start the backend; the HTP stack is only brought
-                // up at new_sd_ctx() time, so setting env right after load is
-                // still in time. HOSTBUF=1 is required for mixed-backend
-                // scheduling (see stable-diffusion.cpp Hexagon backend docs).
+                // up at new_sd_ctx() time. GGML_HEXAGON_HOSTBUF=1, OPPOLL, and
+                // PROFILE are scoped to imagegen's one-time backend init inside
+                // image_jni.cpp (via ScopedEnvGuard under g_env_scope_mutex),
+                // and arch/MBUF are passed via explicit APIs so LlamaEngine's
+                // process-global environment is never raced or polluted.
                 Log.i(TAG, "Loading native library for image generation...")
                 System.loadLibrary("imagegen")
-                nativeSetenv("GGML_HEXAGON_HOSTBUF", "1")
-                // Keep Hexagon arch scoped to imagegen via nativeInit() rather
-                // than process-global setenv("GGML_HEXAGON_ARCH", ...) so the
-                // main llama/MoE engine's own DSP detection is never polluted.
                 val (hexArch, archReason) = hexagonArchForDevice()
                 resolvedHexagonArch = hexArch
                 hexagonArchReason = archReason
-                // Headroom on the device budget: the residency planner keeps this
-                // much headroom for scratch the graph does not declare. sdcpp's
-                // generic default is 512 MB, which on a 4 GiB DSP is more than
-                // a whole DiT segment - the Q4 weights (12 x 294 MB + 45 MB
-                // runtime) stop fitting and one segment is re-uploaded every
-                // sampling step. Measured on v81: 512 MB -> ~2000 ms/step with
-                // wstart ~600 ms, 64 MB -> ~520 ms/step with wstart 0.1 ms
-                // (all segments resident). v73/v75/v79 DSPs are smaller, so
-                // they get the tighter value too; it is a headroom, not a
-                // reservation, and a failed allocation still surfaces as an
-                // error rather than a crash.
-                nativeSetenv("SD_CAPACITY_MARGIN_MB", "64")
-                nativeSetenv("GGML_HEXAGON_CONV2D", "1")
-                nativeSetenv("SD_TE_CUT_STRIDE", "24")
-                nativeSetenv("SD_HEXAGON_PARALLEL_LOAD", "1")
-                // The [seg] log line reports wstart (weight upload) against
-                // sched (DSP work); its counters only accumulate when this is
-                // set, otherwise the line prints zeros.
-                nativeSetenv("SD_PROFILE_SEGMENTS", "1")
-                nativeSetenv("ADSP_LIBRARY_PATH",
-                    "${context.applicationInfo.nativeLibraryDir};/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp;/system/vendor/lib/rfsa/adsp")
+                // Configure imagegen-specific SD_* / CONV2D / ADSP search flags
+                // at most once per process to avoid repeated runtime setenv().
+                synchronized(nativeEnvLock) {
+                    if (!nativeEnvConfigured) {
+                        // Headroom on the device budget: the residency planner keeps this
+                        // much headroom for scratch the graph does not declare. sdcpp's
+                        // generic default is 512 MB, which on a 4 GiB DSP is more than
+                        // a whole DiT segment - the Q4 weights (12 x 294 MB + 45 MB
+                        // runtime) stop fitting and one segment is re-uploaded every
+                        // sampling step. Measured on v81: 512 MB -> ~2000 ms/step with
+                        // wstart ~600 ms, 64 MB -> ~520 ms/step with wstart 0.1 ms
+                        // (all segments resident). v73/v75/v79 DSPs are smaller, so
+                        // they get the tighter value too; it is a headroom, not a
+                        // reservation, and a failed allocation still surfaces as an
+                        // error rather than a crash.
+                        nativeSetenv("SD_CAPACITY_MARGIN_MB", "64")
+                        nativeSetenv("GGML_HEXAGON_CONV2D", "1")
+                        nativeSetenv("SD_TE_CUT_STRIDE", "24")
+                        nativeSetenv("SD_HEXAGON_PARALLEL_LOAD", "1")
+                        // The [seg] log line reports wstart (weight upload) against
+                        // sched (DSP work); its counters only accumulate when this is
+                        // set, otherwise the line prints zeros.
+                        nativeSetenv("SD_PROFILE_SEGMENTS", "1")
+                        nativeSetenv("ADSP_LIBRARY_PATH",
+                            "${context.applicationInfo.nativeLibraryDir};/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp;/system/vendor/lib/rfsa/adsp")
+                        nativeEnvConfigured = true
+                    }
+                }
                 nativeSetProgressListener(bridge)
                 Log.i(TAG, "Imagegen native library loaded")
             }

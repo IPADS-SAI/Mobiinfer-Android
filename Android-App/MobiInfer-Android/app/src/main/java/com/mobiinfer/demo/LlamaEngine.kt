@@ -31,8 +31,11 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URL
@@ -87,6 +90,92 @@ class LlamaEngine private constructor(
 
         @Volatile
         private var backendInitError: Throwable? = null
+
+        internal const val MAX_URI_READ_BYTES = 32 * 1024 * 1024 // 32 MiB cap for content:// image reads
+        internal const val CLEANUP_TIMEOUT_MS = 10_000L
+
+        /**
+         * Reads up to [maxBytes] from [input] in fixed chunks without allocating
+         * unbounded memory. Returns `null` as soon as the stream exceeds [maxBytes].
+         */
+        internal fun readBoundedStreamBytes(
+            input: InputStream,
+            maxBytes: Int = MAX_URI_READ_BYTES,
+        ): ByteArray? {
+            if (maxBytes < 0) return null
+            val out = ByteArrayOutputStream(minOf(maxBytes, 64 * 1024))
+            val buffer = ByteArray(16 * 1024)
+            var total = 0
+            while (true) {
+                val n = input.read(buffer)
+                if (n < 0) break
+                if (n == 0) continue
+                if (total > maxBytes - n) {
+                    return null
+                }
+                out.write(buffer, 0, n)
+                total += n
+            }
+            return out.toByteArray()
+        }
+
+        internal fun isMainThreadSafe(): Boolean = try {
+            val mainLooper = android.os.Looper.getMainLooper()
+            mainLooper != null && android.os.Looper.myLooper() === mainLooper
+        } catch (_: Throwable) {
+            false
+        }
+
+        /**
+         * Executes [performCleanUp] without blocking Android's Main thread (preventing ANR)
+         * and with a bounded wait on background threads so callers cannot hang indefinitely
+         * if a native inference call is still draining on [dispatcher].
+         *
+         * Returns `true` if cleanup completed synchronously on the calling thread, or `false`
+         * if it was dispatched asynchronously onto [scope].
+         */
+        internal fun dispatchCleanUpGuarded(
+            isMainThread: Boolean,
+            timeoutMs: Long,
+            dispatcher: kotlinx.coroutines.CoroutineDispatcher,
+            scope: CoroutineScope,
+            onAsyncDispatch: (reason: String) -> Unit,
+            performCleanUp: (throwOnInvalidState: Boolean) -> Unit,
+        ): Boolean {
+            if (isMainThread) {
+                onAsyncDispatch("main thread")
+                scope.launch(NonCancellable + dispatcher) {
+                    performCleanUp(false)
+                }
+                return false
+            }
+            val cleanupClaimed = AtomicBoolean(false)
+            val completed = runBlocking {
+                withTimeoutOrNull(timeoutMs) {
+                    withContext(dispatcher) {
+                        if (cleanupClaimed.compareAndSet(false, true)) {
+                            performCleanUp(true)
+                        }
+                        true
+                    }
+                }
+            }
+            if (completed == null) {
+                if (cleanupClaimed.get()) {
+                    // performCleanUp(true) already entered and ran to completion
+                    // before withContext returned; never enqueue a duplicate cleanup.
+                    return true
+                }
+                onAsyncDispatch("timeout (${timeoutMs} ms)")
+                scope.launch(NonCancellable + dispatcher) {
+                    if (cleanupClaimed.compareAndSet(false, true)) {
+                        performCleanUp(false)
+                    }
+                }
+                return false
+            }
+            return true
+        }
 
         @Volatile
         private var activeBackendDescription: String = ""
@@ -686,7 +775,7 @@ class LlamaEngine private constructor(
             val lock = acquireDownloadLock(dir)
             if (lock == null) {
                 Log.w(TAG, "Download already in progress for ${model.id} in another process; refusing to start")
-                throw IllegalStateException("该模型正在另一个进程中下载，请稍后再试")
+                throw AppErrorException(AppError.DownloadLockedByOtherProcess)
             }
             try {
 
@@ -2136,7 +2225,7 @@ class LlamaEngine private constructor(
                 Log.e(TAG, "Native library is incompatible with this device", e)
                 RuntimeLogBuffer.log("backend", "Native init LinkageError: ${e.message}")
                 CriticalLog.log("llama", "native init LinkageError: ${e.message}")
-                val wrapped = RuntimeException("无法加载本地推理库，请检查安装包与设备兼容性。", e)
+                val wrapped = AppErrorException(AppError.NativeLibraryIncompatible, e)
                 backendInitError = wrapped
                 activeLowVmem = false
                 _activeBackend.value = RuntimeBackend.CPU
@@ -2155,16 +2244,17 @@ class LlamaEngine private constructor(
         }
     }
 
-    internal class HtpLoadException(message: String) : RuntimeException(message)
+    internal class HtpLoadException(stage: AppError.LoadStage, code: Int, message: String) :
+        NativeLoadException(stage, code, message)
 
     private external fun consumeHtpLoadRejection(): Boolean
 
-    private fun modelLoadFailure(message: String): RuntimeException {
+    private fun modelLoadFailure(stage: AppError.LoadStage, code: Int, message: String): RuntimeException {
         if (consumeHtpLoadRejection()) {
             _htpLoadRejected.value = true
-            return HtpLoadException(message)
+            return HtpLoadException(stage, code, message)
         }
-        return RuntimeException(message)
+        return NativeLoadException(stage, code, message)
     }
 
     suspend fun loadModel(pathToModel: String, pathToMmproj: String? = null, fromApiSettings: Boolean = false) =
@@ -2249,7 +2339,7 @@ class LlamaEngine private constructor(
                 withNativeTimeout("load model", LOAD_TIMEOUT_SECONDS) {
                     load(pathToModel, expertsPath, effectiveBudgetMb, requestedContextSize)
                 }.let {
-                    if (it != 0) throw modelLoadFailure("Failed to load model (code: $it)${nativeErrorSuffix()}")
+                    if (it != 0) throw modelLoadFailure(AppError.LoadStage.MODEL, it, "Failed to load model (code: $it)${nativeErrorSuffix()}")
                 }
 
                 if (pathToMmproj != null) {
@@ -2273,7 +2363,7 @@ class LlamaEngine private constructor(
                     }.let {
                         if (it != 0) {
                             if (modelInfo.mmprojFileName != null && !modelInfo.mmprojOptionalForInference) {
-                                throw RuntimeException("Failed to load ${modelInfo.displayName} vision weights (code: $it)${nativeErrorSuffix()}")
+                                throw NativeLoadException(AppError.LoadStage.VISION, it, "Failed to load ${modelInfo.displayName} vision weights (code: $it)${nativeErrorSuffix()}")
                             }
                             Log.w(TAG, "Failed to load mmproj (code: $it)${nativeErrorSuffix()}, continuing without vision support")
                         } else {
@@ -2293,7 +2383,7 @@ class LlamaEngine private constructor(
                 }
 
                 withNativeTimeout("prepare resources", PREPARE_TIMEOUT_SECONDS) { prepare() }.let {
-                    if (it != 0) throw modelLoadFailure("Failed to prepare resources (code: $it)${nativeErrorSuffix()}")
+                    if (it != 0) throw modelLoadFailure(AppError.LoadStage.PREPARE, it, "Failed to prepare resources (code: $it)${nativeErrorSuffix()}")
                 }
                 val statsJson = runCatching { nativeMoeStats() }.getOrNull()
                 val authoritativeContextSize = MemoryPressureController.parseContextSizeFromStats(
@@ -2987,6 +3077,44 @@ class LlamaEngine private constructor(
      * and applies [prompt] inside a single [llamaDispatcher] critical section so
      * no concurrent send/image/restore call can interleave between reset and prompt.
      */
+    /**
+     * Resets both native and server-first contexts and installs tool schemas
+     * and [prompt] while holding [llamaDispatcher].
+     */
+    private fun applySystemPromptLocked(prompt: String, toolEnabled: Boolean) {
+        fullReset()
+        appliedSystemPrompt = null
+        serverFirstBridge.reset(clearSystemPrompt = true, clearToolSchemas = true)
+        pendingNativeImages.clear()
+        lastServerTurnMetrics = null
+        nativeHistorySyncedWithBridge = true
+        val template = try {
+            chatTemplateNative()?.takeIf { it.isNotBlank() }
+        } catch (_: Exception) {
+            null
+        }
+        val schemasJson = if (SystemPrompts.templateSupportsTools(template)) {
+            SystemPrompts.toolSchemasJson(toolEnabled)
+        } else {
+            null
+        }
+        serverFirstBridge.setToolSchemas(schemasJson)
+        try {
+            setToolSchemasNative(schemasJson)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "setToolSchemas failed", e)
+        }
+        if (prompt.isNotBlank()) processSystemPrompt(prompt).let { result ->
+            if (result != 0) {
+                throw RuntimeException("Failed to process system prompt: $result")
+            }
+        }
+        appliedSystemPrompt = prompt
+        serverFirstBridge.setSystemPrompt(prompt)
+    }
+
     suspend fun resetContextWithSystemPrompt(prompt: String, toolEnabled: Boolean) =
         withContext(llamaDispatcher) {
             check(isReady) {
@@ -2995,37 +3123,7 @@ class LlamaEngine private constructor(
             _readyForSystemPrompt = false
             _state.value = LlamaState.ProcessingSystemPrompt
             try {
-                fullReset()
-                appliedSystemPrompt = null
-                serverFirstBridge.reset(clearSystemPrompt = true, clearToolSchemas = true)
-                pendingNativeImages.clear()
-                lastServerTurnMetrics = null
-                nativeHistorySyncedWithBridge = true
-                val template = try {
-                    chatTemplateNative()?.takeIf { it.isNotBlank() }
-                } catch (_: Exception) {
-                    null
-                }
-                val schemasJson = if (SystemPrompts.templateSupportsTools(template)) {
-                    SystemPrompts.toolSchemasJson(toolEnabled)
-                } else {
-                    null
-                }
-                serverFirstBridge.setToolSchemas(schemasJson)
-                try {
-                    setToolSchemasNative(schemasJson)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Log.w(TAG, "setToolSchemas failed", e)
-                }
-                if (prompt.isNotBlank()) processSystemPrompt(prompt).let { result ->
-                    if (result != 0) {
-                        throw RuntimeException("Failed to process system prompt: $result")
-                    }
-                }
-                appliedSystemPrompt = prompt
-                serverFirstBridge.setSystemPrompt(prompt)
+                applySystemPromptLocked(prompt, toolEnabled)
                 _state.value = LlamaState.ModelReady
                 Log.i(TAG, "Context reset and system prompt applied")
             } catch (e: Exception) {
@@ -3038,11 +3136,16 @@ class LlamaEngine private constructor(
         }
 
     /**
-     * Atomically resets the context and restores [turns] inside a single
+     * Atomically resets the context, optionally installs the active localized
+     * [systemPrompt] and tool schemas, and restores [turns] inside a single
      * [llamaDispatcher] critical section so no concurrent prompt/image/reset
-     * can interleave.
+     * can interleave and restored turns always see the active system prompt.
      */
-    suspend fun resetAndRestoreConversation(turns: List<ChatHistoryTurn>) =
+    suspend fun resetAndRestoreConversation(
+        turns: List<ChatHistoryTurn>,
+        systemPrompt: String? = null,
+        toolEnabled: Boolean = false,
+    ) =
         withContext(llamaDispatcher) {
             check(isReady) {
                 "Cannot restore conversation in ${_state.value.javaClass.simpleName}"
@@ -3050,9 +3153,23 @@ class LlamaEngine private constructor(
             _readyForSystemPrompt = false
             _state.value = LlamaState.ProcessingSystemPrompt
             try {
-                fullReset()
-                appliedSystemPrompt = null
-                restoreTurnsLocked(turns)
+                if (systemPrompt != null) {
+                    applySystemPromptLocked(systemPrompt, toolEnabled)
+                } else {
+                    fullReset()
+                    appliedSystemPrompt = null
+                }
+                // MoeRuntime::restore() clears impl->messages before replaying
+                // turns, so prepend the active system message when non-blank to
+                // keep native fallback history in sync with ServerFirstChatBridge.
+                val turnsToRestore = if (!systemPrompt.isNullOrBlank() &&
+                    turns.none { it.role == "system" }
+                ) {
+                    listOf(ChatHistoryTurn(role = "system", text = systemPrompt)) + turns
+                } else {
+                    turns
+                }
+                restoreTurnsLocked(turnsToRestore)
                 _state.value = LlamaState.ModelReady
             } catch (e: Exception) {
                 Log.e(TAG, "resetAndRestoreConversation failed", e)
@@ -3148,7 +3265,16 @@ class LlamaEngine private constructor(
     }
 
     private fun readUriBytes(uriString: String): ByteArray? = try {
-        context.contentResolver.openInputStream(android.net.Uri.parse(uriString))?.use { it.readBytes() }
+        context.contentResolver.openInputStream(android.net.Uri.parse(uriString))?.use { stream ->
+            readBoundedStreamBytes(stream, MAX_URI_READ_BYTES).also { bytes ->
+                if (bytes == null) {
+                    Log.w(
+                        TAG,
+                        "Image URI exceeds ${MAX_URI_READ_BYTES / (1024 * 1024)} MiB limit, skipping: $uriString"
+                    )
+                }
+            }
+        }
     } catch (e: Exception) {
         Log.w(TAG, "Failed to read image URI: $uriString", e)
         null
@@ -4054,11 +4180,58 @@ class LlamaEngine private constructor(
         _cancelGeneration = false
         activeServerStreamJob.get()?.cancel()
         _state.value = when {
-            _nativeCallTimedOut -> LlamaState.Error(RuntimeException(
-                "A native call timed out. Restart the app before loading a model."))
-            !nativeLoaded -> LlamaState.Error(RuntimeException(
-                "Native library failed to initialize. Restart the app."))
+            _nativeCallTimedOut -> LlamaState.Error(AppErrorException(AppError.NativeCallTimedOut))
+            !nativeLoaded -> LlamaState.Error(
+                AppErrorException(AppError.NativeLibraryIncompatible, backendInitError)
+            )
             else -> LlamaState.Initialized
+        }
+    }
+
+    private fun performCleanUpLocked(throwOnInvalidState: Boolean) {
+        when (val state = _state.value) {
+            is LlamaState.ModelReady -> {
+                detachPressureOwner()
+                Log.i(TAG, "Unloading model and free resources...")
+                _readyForSystemPrompt = false
+                settingsChatSetupPending = false
+                appliedSystemPrompt = null
+                _mmprojLoaded = false
+                resetServerFirstStateLocked()
+                loadedModelId = null
+                _state.value = LlamaState.UnloadingModel
+                stopLocalApiNative()
+                resetLocalApiState(stopService = true)
+                unload()
+                loadedBackend = null
+                loadedBackendDescription = ""
+                _state.value = LlamaState.Initialized
+                Log.i(TAG, "Model unloaded!")
+            }
+            is LlamaState.Error -> {
+                detachPressureOwner()
+                Log.i(TAG, "Resetting error states...")
+                _readyForSystemPrompt = false
+                settingsChatSetupPending = false
+                appliedSystemPrompt = null
+                resetServerFirstStateLocked()
+                if (nativeLoaded) {
+                    stopLocalApiNative()
+                    resetLocalApiState(stopService = true)
+                    unload()
+                    _state.value = LlamaState.Initialized
+                }
+                loadedModelId = null
+                loadedBackend = null
+                loadedBackendDescription = ""
+                _mmprojLoaded = false
+            }
+            else -> {
+                if (throwOnInvalidState) {
+                    throw IllegalStateException("Cannot unload model in ${state.javaClass.simpleName}")
+                }
+                Log.i(TAG, "Skipping async cleanUp in ${state.javaClass.simpleName}")
+            }
         }
     }
 
@@ -4069,47 +4242,16 @@ class LlamaEngine private constructor(
             Log.w(TAG, "Skipping native cleanup after timeout; restart the app")
             return
         }
-        runBlocking(llamaDispatcher) {
-            when (val state = _state.value) {
-                is LlamaState.ModelReady -> {
-                    detachPressureOwner()
-                    Log.i(TAG, "Unloading model and free resources...")
-                    _readyForSystemPrompt = false
-                    settingsChatSetupPending = false
-                    appliedSystemPrompt = null
-                    _mmprojLoaded = false
-                    resetServerFirstStateLocked()
-                    loadedModelId = null
-                    _state.value = LlamaState.UnloadingModel
-                    stopLocalApiNative()
-                    resetLocalApiState(stopService = true)
-                    unload()
-                    loadedBackend = null
-                    loadedBackendDescription = ""
-                    _state.value = LlamaState.Initialized
-                    Log.i(TAG, "Model unloaded!")
-                }
-                is LlamaState.Error -> {
-                    detachPressureOwner()
-                    Log.i(TAG, "Resetting error states...")
-                    _readyForSystemPrompt = false
-                    settingsChatSetupPending = false
-                    appliedSystemPrompt = null
-                    resetServerFirstStateLocked()
-                    if (nativeLoaded) {
-                        stopLocalApiNative()
-                        resetLocalApiState(stopService = true)
-                        unload()
-                        _state.value = LlamaState.Initialized
-                    }
-                    loadedModelId = null
-                    loadedBackend = null
-                    loadedBackendDescription = ""
-                    _mmprojLoaded = false
-                }
-                else -> throw IllegalStateException("Cannot unload model in ${state.javaClass.simpleName}")
-            }
-        }
+        dispatchCleanUpGuarded(
+            isMainThread = isMainThreadSafe(),
+            timeoutMs = CLEANUP_TIMEOUT_MS,
+            dispatcher = llamaDispatcher,
+            scope = llamaScope,
+            onAsyncDispatch = { reason ->
+                Log.w(TAG, "cleanUp() dispatching async unload ($reason) to avoid blocking")
+            },
+            performCleanUp = ::performCleanUpLocked,
+        )
     }
 
     fun destroy() {

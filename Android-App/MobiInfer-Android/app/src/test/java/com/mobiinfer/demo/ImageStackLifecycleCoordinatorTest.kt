@@ -1,5 +1,7 @@
 package com.mobiinfer.demo
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -8,6 +10,43 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ImageStackLifecycleCoordinatorTest {
+
+    @Test
+    fun imageLoadRequiresConfirmedChatReleaseUnderMemoryPressure() = runBlocking {
+        val events = mutableListOf<String>()
+        suspend fun prepare(
+            state: LlamaState,
+            id: String?,
+            required: Boolean = true,
+            unload: suspend () -> Unit = {},
+        ) {
+            val canLoad = ImageStackLifecycleCoordinator.prepareChatForImage(
+                needsRelease = required,
+                release = { ChatModelRelease.confirm(unload, { state }, { id }) },
+                onReleased = { events += "released" },
+            )
+            if (canLoad) events += "load"
+        }
+
+        prepare(LlamaState.Initialized, null) { error("native failure") }
+        prepare(LlamaState.ModelReady, "chat")
+        prepare(LlamaState.Initialized, "chat")
+        prepare(LlamaState.UnloadingModel, null)
+        prepare(LlamaState.Error(Exception("timeout")), null)
+        try {
+            prepare(LlamaState.Initialized, null) { throw CancellationException("cancelled") }
+            error("Cancellation must propagate")
+        } catch (_: CancellationException) {
+            // Cancellation must not trigger either callback.
+        }
+        assertTrue(events.isEmpty())
+
+        prepare(LlamaState.Initialized, null) { events += "unload" }
+        assertEquals(listOf("unload", "released", "load"), events)
+        events.clear()
+        prepare(LlamaState.ModelReady, "chat", required = false) { events += "unexpected" }
+        assertEquals(listOf("load"), events)
+    }
 
     @Test
     fun isEngineContextReusableRequiresMatchingHealthyLoadedContext() {

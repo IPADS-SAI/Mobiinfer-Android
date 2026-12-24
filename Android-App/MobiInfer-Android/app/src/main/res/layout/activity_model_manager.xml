@@ -1460,6 +1460,15 @@
                                 android:valueFrom="256"
                                 android:valueTo="1024"
                                 app:tickVisible="false" />
+
+                            <TextView
+                                android:id="@+id/tv_image_size_hint"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:paddingBottom="6dp"
+                                android:text="@string/image_param_size_hint"
+                                android:textColor="@color/settings_text_secondary"
+                                android:textSize="12sp" />
                         </LinearLayout>
 
                         <View
@@ -1744,6 +1753,15 @@
                                     android:textSize="14sp" />
                             </com.google.android.material.textfield.TextInputLayout>
 
+                            <TextView
+                                android:id="@+id/tv_image_negative_hint"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="4dp"
+                                android:text="@string/image_param_negative_helper_inactive"
+                                android:textColor="@color/settings_text_secondary"
+                                android:textSize="12sp" />
+
                             <com.google.android.material.button.MaterialButton
                                 android:id="@+id/btn_image_reset"
                                 style="@style/Widget.Material3.Button.TextButton"
@@ -1798,6 +1816,7 @@
                             </LinearLayout>
 
                             <TextView
+                                android:id="@+id/tv_image_tool_description"
                                 android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
                                 android:layout_marginTop="2dp"

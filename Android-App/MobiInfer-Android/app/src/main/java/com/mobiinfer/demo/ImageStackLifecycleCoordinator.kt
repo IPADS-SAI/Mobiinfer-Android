@@ -204,8 +204,14 @@ internal class ImageStackLifecycleCoordinator(
         loadedImageModelId = null
         loadedImageSessionKey = null
 
-        if (shouldUnloadChatModelFor(imageModel)) {
-            unloadChatModelForImage()
+        val canLoad = prepareChatForImage(
+            needsRelease = shouldUnloadChatModelFor(imageModel),
+            release = ::unloadChatModelForImage,
+            onReleased = onChatModelUnloadedForImage,
+        )
+        if (!canLoad) {
+            lastImagePreparationError = activity.getString(R.string.image_chat_release_failed)
+            return null
         }
 
         CriticalLog.log(
@@ -250,7 +256,8 @@ internal class ImageStackLifecycleCoordinator(
             loadedImageSessionKey = requestedSessionKey
         } else {
             Log.e(TAG, "Image model load failed: ${engine.lastError}")
-            lastImagePreparationError = engine.lastError ?: activity.getString(R.string.image_load_failed)
+            val appError = AppErrorFormatter.classifyImageGenError(engine.lastError, isInit = true)
+            lastImagePreparationError = AppErrorFormatter.format(activity, appError, includeDetail = true)
         }
         return if (ok) engine else null
     }
@@ -344,21 +351,14 @@ internal class ImageStackLifecycleCoordinator(
         return computeImageStackBytes(onDisk, imageModel.installedBytes)
     }
 
-    private suspend fun unloadChatModelForImage() {
+    private suspend fun unloadChatModelForImage(): Boolean {
         val before = nativeHeapMb()
         Log.i(TAG, "Unloading the chat model for the image stack (native heap $before MB)")
         CriticalLog.log("image", "unload chat model: native heap before = $before MB")
-        try {
-            val llama = llamaEngineProvider()
-            llama.cancelGeneration()
-            llama.unloadModel()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to unload the chat model for the image stack", e)
-            CriticalLog.log("image", "unload FAILED: ${e.javaClass.simpleName}: ${e.message}")
+        if (!ChatModelRelease.forImage(llamaEngineProvider(), cancelGenerationFirst = true)) {
+            CriticalLog.log("image", "Chat model release not confirmed; skipping image load")
+            return false
         }
-        onChatModelUnloadedForImage()
         try {
             System.gc()
             Runtime.getRuntime().gc()
@@ -367,6 +367,7 @@ internal class ImageStackLifecycleCoordinator(
         val after = nativeHeapMb()
         Log.i(TAG, "Chat model unloaded: native heap $before -> $after MB")
         CriticalLog.log("image", "unload chat model: native heap after = $after MB")
+        return true
     }
 
     fun pruneUnusedImages() {
@@ -383,6 +384,17 @@ internal class ImageStackLifecycleCoordinator(
     enum class DownloadOutcome { Progress, Done, Paused, Aborted }
 
     companion object {
+        internal suspend fun prepareChatForImage(
+            needsRelease: Boolean,
+            release: suspend () -> Boolean,
+            onReleased: () -> Unit,
+        ): Boolean {
+            if (!needsRelease) return true
+            if (!release()) return false
+            onReleased()
+            return true
+        }
+
         private const val TAG = "ImageStackLifecycle"
         internal const val PRUNE_GRACE_MS = 5 * 60_000L
 
