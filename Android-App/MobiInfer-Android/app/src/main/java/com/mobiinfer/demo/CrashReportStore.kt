@@ -151,7 +151,7 @@ object CrashReportStore {
         val runtimeLogs = runCatching {
             RuntimeLogBuffer.collectSnapshot(includeLogcat = false, header = "")
         }.getOrDefault("")
-        val latestExit = collectLatestHistoricalExit(appCtx)
+        val latestExit = collectLatestHistoricalExit(appCtx, prefs.getLong(KEY_LAST_HANDLED_EXIT_TS, 0L))
 
         return detectPendingCrash(
             crashDir = dir,
@@ -315,7 +315,8 @@ object CrashReportStore {
                 append(reasonLabel)
                 append(" (status=").append(latestExit.status).append(')')
                 if (latestExit.reason == ApplicationExitInfo.REASON_CRASH_NATIVE) {
-                    append(": ").append(latestExit.traceText?.substringBefore('\n') ?: "native trace unavailable")
+                    append(": ").append(latestExit.traceText?.substringBefore('\n')
+                        ?: desc.ifEmpty { "native trace unavailable" })
                 } else if (desc.isNotEmpty()) append(": ").append(desc)
             }
             val sb = StringBuilder(4096)
@@ -485,7 +486,7 @@ object CrashReportStore {
         )
     }
 
-    private fun collectLatestHistoricalExit(context: Context): HistoricalExitSample? {
+    private fun collectLatestHistoricalExit(context: Context, lastHandled: Long): HistoricalExitSample? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
         return runCatching {
             val am = context.getSystemService(ActivityManager::class.java) ?: return null
@@ -493,6 +494,7 @@ object CrashReportStore {
             val info = am.getHistoricalProcessExitReasons(context.packageName, 0, 10)
                 .firstOrNull { it.processName == procName }
                 ?: return null
+            if (info.timestamp <= lastHandled) return null
             val trace = runCatching {
                 info.traceInputStream?.use { stream ->
                     if (info.reason == ApplicationExitInfo.REASON_CRASH_NATIVE) {

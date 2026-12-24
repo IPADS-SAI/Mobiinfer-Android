@@ -10,19 +10,20 @@ import java.io.InputStream
 internal object NativeExitTrace {
     private const val LIMIT = 4 * 1024 * 1024
     private const val MAX_FRAMES = 32
-    private val library = Regex("""lib[a-zA-Z0-9_.+-]{1,80}\.so""")
+    private val library = Regex("""lib(?:c|c\+\+_shared|art|android_runtime|omp|llama|llama-common|ggml(?:-base|-cpu|-hexagon|-vulkan)?|mtmd|omni|mobiinfer|vulkan|cdsprpc|adsprpc)\.so""")
     private val buildId = Regex("[a-fA-F0-9]{8,80}")
     private val queueError = Regex("""dspqueue_read failed:\s*(0x[0-9a-fA-F]{1,8})\b""")
     private val knownSymbols = listOf(
         "__kmp_aux_affinity_initialize", "__kmp_debug_assert", "__kmp_abort_process",
         "ggml_abort", "flush_pending", "ggml_backend_sched_graph_compute_async",
-        "ggml_backend_sched_graph_compute", "llama_memory_seq_add", "vkCmdBindPipeline",
+        "ggml_backend_sched_graph_compute", "llama_kv_cache::seq_add", "llama_memory_seq_add", "vkCmdBindPipeline",
     )
 
     fun read(input: InputStream): String {
-        val bytes = ByteArray(LIMIT)
+        var bytes = ByteArray(64 * 1024)
         var size = 0
         while (size < LIMIT) {
+            if (size == bytes.size) bytes = bytes.copyOf(minOf(LIMIT, size * 2))
             val n = input.read(bytes, size, LIMIT - size)
             if (n <= 0) break
             size += n
@@ -38,11 +39,16 @@ internal object NativeExitTrace {
     private fun decode(tombstone: Message): String {
         val tid = tombstone.number(6) ?: return "native trace missing tid"
         var thread: Message? = null
-        tombstone.fields { tag, _, entry ->
-            if (tag == 16 && entry?.number(1) == tid) {
-                thread = entry.child(2)
-                true
-            } else false
+        val complete = try {
+            tombstone.fields { tag, _, entry ->
+                if (tag == 16 && entry?.number(1) == tid) {
+                    thread = entry.child(2)
+                    true
+                } else false
+            }
+            true
+        } catch (_: IllegalArgumentException) {
+            false
         }
         val frames = mutableListOf<String>()
         val symbols = linkedSetOf<String>()
@@ -73,12 +79,14 @@ internal object NativeExitTrace {
             queue != null -> "dspqueue_read " + queue.groupValues[1]
             "INVAL-PARAMS" in abort -> "INVAL-PARAMS"
             "__kmp_aux_affinity_initialize" in symbols -> "OpenMP affinity"
+            "llama_kv_cache::seq_add" in symbols -> "KV seq_add"
             "flush_pending" in symbols -> "Hexagon flush_pending"
             else -> symbols.firstOrNull() ?: frames.firstOrNull { " lib" in it && " libc.so" !in it }
                 ?.substringBefore(" build_id=") ?: "unclassified"
         }
         return buildString {
             append("native: ").append(cause)
+            if (!complete) append(" (incomplete)")
             if (frames.isEmpty()) append(" (no crashing-thread frames)")
             for (frame in frames) append('\n').append(frame)
         }

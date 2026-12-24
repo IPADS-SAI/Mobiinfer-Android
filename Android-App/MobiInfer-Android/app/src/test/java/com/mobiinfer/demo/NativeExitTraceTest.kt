@@ -22,7 +22,7 @@ class NativeExitTraceTest {
         val frame = number(1, 0x12345) + text(4, "__kmp_aux_affinity_initialize") +
             text(6, "/data/app/private/libomp.so") + text(8, "1234abcd")
         val trace = thread(1, bytes(4, text(6, "libwrong.so")) + bytes(5, ByteArray(70000))) +
-            thread(42, bytes(4, frame) + bytes(4, text(4, "private") + text(6, "/sdcard/private.txt"))) +
+            thread(42, bytes(4, frame) + bytes(4, text(4, "private") + text(6, "/sdcard/libprivate.so"))) +
             number(6, 42) + text(14, "private abort message") + text(18, "private log")
         val result = read(trace)
         assertTrue(result.startsWith("native: OpenMP affinity"))
@@ -33,14 +33,20 @@ class NativeExitTraceTest {
 
     @Test
     fun extractsOnlyKnownAbortCodesAndBoundsFrames() {
-        val frames = ByteArray(0).let { start ->
-            (1..45).fold(start) { data, i -> data + bytes(4, number(1, i)) }
-        }
+        val frames = (1..45).fold(ByteArray(0)) { data, i -> data + bytes(4, number(1, i)) }
         val payload = number(6, 3) + thread(3, frames)
         val result = read(payload + text(14, "private dspqueue_read failed: 0x0000002e private"))
         assertEquals("native: dspqueue_read 0x0000002e", result.lines().first())
         assertEquals(33, result.lines().size)
         assertTrue(read(payload + text(14, "dsp-error INVAL-PARAMS")).startsWith("native: INVAL-PARAMS"))
+    }
+
+    @Test
+    fun preservesKnownErrorBeforeTruncatedThread() {
+        val head = number(6, 42) + text(14, "private INVAL-PARAMS")
+        for (tail in listOf(byteArrayOf(9), byteArrayOf(13), byteArrayOf(10, 42))) {
+            assertEquals("native: INVAL-PARAMS (incomplete) (no crashing-thread frames)", read(head + tail))
+        }
     }
 
     @Test
