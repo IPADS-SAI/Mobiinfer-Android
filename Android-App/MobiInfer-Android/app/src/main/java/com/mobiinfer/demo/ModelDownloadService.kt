@@ -162,15 +162,15 @@ class ModelDownloadService : Service() {
                 // so the next start() resumes via HTTP Range.
                 Log.i(TAG, "Download paused/cancelled: $modelId")
             } catch (e: Exception) {
-                Log.e(TAG, "Download failed", e)
+                val failure = DownloadCleanupHelper.failureText(
+                    e,
+                    notification = getString(R.string.update_download_failed),
+                    outOfSpace = getString(R.string.download_failed_out_of_space),
+                )
+                Log.e(TAG, "Download failed: ${failure.detail}")
                 if (activeStartId == startId) {
-                    val reason = if (DownloadCleanupHelper.isOutOfSpaceError(e)) {
-                        getString(R.string.download_failed_out_of_space)
-                    } else {
-                        e.message ?: e::class.java.simpleName
-                    }
-                    ModelDownloadController.markFailed(modelId, reason)
-                    result = getString(R.string.download_failed, reason)
+                    ModelDownloadController.markFailed(modelId, failure.detail)
+                    result = failure.notification
                 }
             } finally {
                 // A paused job can finish after a new start for the same ID.
