@@ -20,8 +20,13 @@ class StagedImageOrientationTest {
         val file = File.createTempFile("staged-", ".jpg", context.cacheDir)
         val source = Bitmap.createBitmap(640, 320, Bitmap.Config.ARGB_8888)
         try {
-            source.eraseColor(Color.BLUE)
-            source.setPixels(IntArray(320 * 320) { Color.RED }, 0, 320, 0, 0, 320, 320)
+            val colors = listOf(Color.RED, Color.GREEN, Color.BLUE, Color.YELLOW)
+            colors.forEachIndexed { i, color ->
+                source.setPixels(IntArray(320 * 160) { color }, 0, 320,
+                    (i % 2) * 320, (i / 2) * 160, 320, 160)
+            }
+            // Source quadrants in display order (top left to bottom right) for EXIF 1..8.
+            val expected = listOf("0123", "1032", "3210", "2301", "0213", "2031", "3120", "1302")
             file.outputStream().use { assertTrue(source.compress(Bitmap.CompressFormat.JPEG, 95, it)) }
             for (orientation in 1..8) {
                 ExifInterface(file.path).apply {
@@ -36,9 +41,14 @@ class StagedImageOrientationTest {
                     assertEquals(if (rotated) 640 else 320, preview.originalHeight)
                     assertEquals(rotated, image.width < image.height)
                     assertTrue(maxOf(image.width, image.height) < 640)
-                    val pixel = image.getPixel(image.width / 4, image.height / 4)
-                    assertEquals("EXIF $orientation", orientation in listOf(1, 4, 5, 6),
-                        Color.red(pixel) > Color.blue(pixel))
+                    expected[orientation - 1].forEachIndexed { i, quadrant ->
+                        val pixel = image.getPixel(image.width * (1 + 2 * (i % 2)) / 4,
+                            image.height * (1 + 2 * (i / 2)) / 4)
+                        // Ignore JPEG and RGB565 rounding, compare the high bit per channel.
+                        val mask = 0x00808080
+                        assertEquals("EXIF $orientation corner $i",
+                            colors[quadrant.digitToInt()] and mask, pixel and mask)
+                    }
                 } finally {
                     image.recycle()
                 }
