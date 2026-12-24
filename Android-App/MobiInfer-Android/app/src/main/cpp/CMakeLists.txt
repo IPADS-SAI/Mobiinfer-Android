@@ -83,6 +83,7 @@ add_library(${CMAKE_PROJECT_NAME} SHARED
         llama_jni.cpp
         moe_kvsnap.cpp
         moe_runtime.cpp
+        moe_sd_provider.cpp
         omni_jni.cpp)
 
 target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
@@ -100,6 +101,7 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
         ${LLAMA_SRC}/tools/mtmd
         ${LLAMA_SRC}/tools/omni
         ${LLAMA_SRC}/tools/omni/voxcpm2
+        ${LLAMA_SRC}/src/moe
         # llama-common/peg-parser pulls in <nlohmann/json_fwd.hpp> via chat.h.
         # The vendored nlohmann headers live under llama.cpp-omni/vendor.
         ${LLAMA_SRC}/vendor)
@@ -107,6 +109,7 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
 target_link_libraries(${CMAKE_PROJECT_NAME}
         llama
         moe_server_core
+        mobi_moe_runtime
         llama-common
         mtmd
         voxcpm2_runtime
