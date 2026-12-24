@@ -17,7 +17,7 @@ object DownloadCleanupHelper {
     // because transport exceptions can contain signed URLs and local paths.
     internal fun failureText(error: Exception, notification: String, outOfSpace: String): FailureText {
         val message = error.message.orEmpty()
-        val status = Regex("""\bHTTP\s+([4-5][0-9]{2})\b""", RegexOption.IGNORE_CASE).find(message)
+        val status = Regex("""\b(?:HTTP|returned)\s+([4-5][0-9]{2})\b""", RegexOption.IGNORE_CASE).find(message)
         val detail = when {
             isOutOfSpaceError(error) -> outOfSpace
             status != null -> "HTTP ${status.groupValues[1]}"
