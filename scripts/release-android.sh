@@ -5,7 +5,7 @@
 #   1. build the signed release APK (or reuse --apk)
 #   2. verify versionCode / versionName and the v2+v3 signature
 #   3. enforce the MobiInfer-Android-v<versionName>.apk name
-#   4. create the git tag and push it to GitCode
+#   4. pin the release tag to the build commit on each enabled host
 #   5. create the GitCode release and upload the APK + SHA256SUMS, and
 #      mirror the same assets + update.json to the GitHub release
 #      (enabled by default when pushing; pass --no-github to opt out)
@@ -85,9 +85,9 @@ CHENGDU_WEBROOT=${CHENGDU_WEBROOT:-}
 PUBLIC_BASE=${PUBLIC_BASE:-}
 CERT_SHA256=${CERT_SHA256:-}
 
+. "$ROOT/scripts/release-tag-guard.sh"
 if [[ -z "$GITHUB_REPO" ]]; then
-    origin_url=$(git -C "$ROOT" remote get-url origin 2>/dev/null || true)
-    GITHUB_REPO=$(sed -nE 's#.*github\.com[:/]([^/]+/[^/]+?)(\.git)?$#\1#p' <<<"$origin_url")
+    GITHUB_REPO=$(github_release_repo "$(git -C "$ROOT" remote get-url origin 2>/dev/null || true)")
 fi
 
 TAG=""
@@ -207,6 +207,10 @@ if (( ! ALLOW_DIRTY )) && {
     die "working tree is dirty; commit or stash first (or pass --allow-dirty)"
 fi
 
+if (( DO_PUSH )); then
+    BUILD_COMMIT=$(git -C "$ROOT" rev-parse HEAD)
+fi
+
 if (( DO_BUILD )); then
     log "building :app:assembleRelease"
     # Keep the Gradle user home at its default: the release signing
@@ -261,16 +265,7 @@ log "APK $DIST_APK ($size bytes, sha256 $sha)"
 if (( DO_PUSH )); then
     command -v gc >/dev/null || die "gc (GitCode CLI) not on PATH"
 
-    if git -C "$ROOT" rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
-        tagged=$(git -C "$ROOT" rev-list -n1 "$TAG")
-        [[ "$tagged" == "$(git -C "$ROOT" rev-parse HEAD)" ]] \
-            || die "tag $TAG already exists on another commit"
-    else
-        git -C "$ROOT" tag -a "$TAG" -m "$TAG"
-    fi
-
-    log "pushing $TAG to $GITCODE_REMOTE"
-    git -C "$ROOT" push "$GITCODE_REMOTE" "refs/tags/$TAG"
+    prepare_release_tags "$BUILD_COMMIT"
 
     if [[ -z "$NOTES_FILE" ]]; then
         NOTES_FILE="$DIST/release-notes-$TAG.md"
@@ -329,7 +324,7 @@ for a in assets:
             fi
             gh release upload "$TAG" "$DIST_APK" "$DIST/SHA256SUMS" -R "$GITHUB_REPO" --clobber
         else
-            create=(release create "$TAG" -R "$GITHUB_REPO" --title "$TAG" --notes-file "$NOTES_FILE")
+            create=(release create "$TAG" --verify-tag -R "$GITHUB_REPO" --title "$TAG" --notes-file "$NOTES_FILE")
             (( PRERELEASE )) && create+=(--prerelease)
             gh "${create[@]}" "$DIST_APK" "$DIST/SHA256SUMS"
         fi
