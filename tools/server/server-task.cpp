@@ -1833,6 +1833,11 @@ json server_task_result_error::to_json() {
         res["layer"] = prefill_error.layer;
         res["group"] = prefill_error.group;
         res["required_slots"] = prefill_error.required_slots;
+        if (prefill_error.reserve_mib > 0) {
+            res["available_mib"] = prefill_error.available_mib;
+            res["reserve_mib"] = prefill_error.reserve_mib;
+            res["chunk_mib"] = prefill_error.chunk_mib;
+        }
     }
     if (err_type == ERROR_TYPE_EXCEED_CONTEXT_SIZE) {
         res["n_prompt_tokens"] = n_prompt_tokens;

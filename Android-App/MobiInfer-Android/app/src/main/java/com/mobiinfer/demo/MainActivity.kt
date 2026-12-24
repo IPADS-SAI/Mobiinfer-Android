@@ -3598,6 +3598,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun formatStreamErrorMessage(error: Throwable): String {
         ServerFirstChatBridge.parsePrefillAllocationError(error)?.let {
+            if (it.availableMiB != null && it.reserveMiB != null && it.chunkMiB != null) {
+                return getString(
+                    R.string.moe_prefill_memory_limit, it.availableMiB, it.reserveMiB, it.chunkMiB,
+                    it.layer, it.group, it.requiredSlots,
+                )
+            }
             return getString(R.string.moe_prefill_allocation_error, it.layer, it.group, it.requiredSlots)
         }
         if (ServerFirstChatBridge.isContextOverflowError(error)) {

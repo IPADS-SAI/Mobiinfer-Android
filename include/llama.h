@@ -1150,6 +1150,10 @@ extern "C" {
         int32_t layer;
         int32_t group;
         int32_t required_slots;
+        // Populated only when the allocation hit the memory safety floor.
+        int32_t available_mib;
+        int32_t reserve_mib;
+        int32_t chunk_mib;
     };
     LLAMA_API struct llama_moe_prefill_error llama_get_moe_prefill_error(const struct llama_context * ctx);
 

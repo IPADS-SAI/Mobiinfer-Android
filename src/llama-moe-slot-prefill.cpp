@@ -1731,12 +1731,13 @@ struct shared_pf_installer {
                 legacy_bank_fallback = true;
             } else {
                 bool refused_in_flight = false;
+                llama_moe_prefill_error memory{};
                 if (!rt.ensure_pf_delta_chunks(dgid, bank_id, plan.next_delta_cursor,
-                                               allow_dsp_sync, &refused_in_flight)) {
+                                               allow_dsp_sync, &refused_in_flight, memory)) {
                     if (refused_in_flight) {
                         throw pf_delta_needs_main_sync();
                     }
-                    throw llama_moe_prefill_allocation_failure(il, dgid, plan.next_delta_cursor);
+                    throw llama_moe_prefill_allocation_failure(il, dgid, plan.next_delta_cursor, memory);
                 }
                 dm_n_fam = state.pack_order.size();
                 if (dm_n_fam == 0 || dm_n_fam > 4) {
@@ -2078,12 +2079,13 @@ struct shared_pf_installer {
                 legacy_bank_fallback = true;
             } else {
                 bool refused_in_flight = false;
+                llama_moe_prefill_error memory{};
                 if (!rt.ensure_pf_delta_chunks(dgid, bank_id, plan.next_delta_cursor,
-                                               allow_dsp_sync, &refused_in_flight)) {
+                                               allow_dsp_sync, &refused_in_flight, memory)) {
                     if (refused_in_flight) {
                         throw pf_delta_needs_main_sync();
                     }
-                    throw llama_moe_prefill_allocation_failure(il, dgid, plan.next_delta_cursor);
+                    throw llama_moe_prefill_allocation_failure(il, dgid, plan.next_delta_cursor, memory);
                 }
                 const size_t fb_n_fam = state.pack_order.size();
                 if (fb_n_fam == 0 || fb_n_fam > 4) {

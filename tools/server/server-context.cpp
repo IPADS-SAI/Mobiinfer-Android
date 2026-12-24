@@ -5429,10 +5429,15 @@ private:
                         const auto failure = llama_get_moe_prefill_error(ctx_tgt);
                         if (failure.required_slots > 0) {
                             err_type = ERROR_TYPE_MOE_PREFILL_ALLOCATION;
-                            err = string_format("Shared MoE prefill pool could not allocate memory for "
-                                    "layer %d, group %d (requested %d expert slots). "
-                                    "Free memory or shorten the prompt, then retry.",
+                            err = string_format("Shared MoE prefill pool could not allocate or map the buffer for "
+                                    "layer %d, group %d (requested %d expert slots). ",
                                     failure.layer, failure.group, failure.required_slots);
+                            if (failure.reserve_mib > 0) {
+                                err += string_format("Memory safety limit reached: %d MiB available, "
+                                        "%d MiB reserved, %d MiB per chunk (rounded up). ",
+                                        failure.available_mib, failure.reserve_mib, failure.chunk_mib);
+                            }
+                            err += "Free memory or shorten the prompt, then retry.";
                         } else {
                             err = "Compute error.";
                         }

@@ -22,6 +22,14 @@ int main() {
             data.at("layer") != 0 || data.at("group") != 1 || data.at("required_slots") != 108) {
         return 1;
     }
+    const llama_moe_prefill_error memory = {0, 1, 108, 1043, 1024, 56};
+    error.prefill_error = llama_parse_moe_prefill_error(
+        "layer 0: " + llama_moe_prefill_allocation_failure::describe(0, 1, 108, memory));
+    const auto pressure = error.to_json();
+    if (data.contains("available_mib") || pressure.at("available_mib") != 1043 ||
+            pressure.at("reserve_mib") != 1024 || pressure.at("chunk_mib") != 56) {
+        return 1;
+    }
     error.err_type = ERROR_TYPE_SERVER;
     const auto other = error.to_json();
     return other.at("code") == 500 && !other.contains("required_slots") ? 0 : 1;

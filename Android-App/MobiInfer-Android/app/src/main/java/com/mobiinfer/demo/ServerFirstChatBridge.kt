@@ -450,7 +450,10 @@ internal class ServerFirstChatBridge {
             val contextLimit: Int = 0,
         )
 
-        data class PrefillAllocationError(val layer: Int, val group: Int, val requiredSlots: Int)
+        data class PrefillAllocationError(
+            val layer: Int, val group: Int, val requiredSlots: Int,
+            val availableMiB: Int? = null, val reserveMiB: Int? = null, val chunkMiB: Int? = null,
+        )
 
         // Before streaming the server wraps errors in {"error": ...}. Once
         // headers are sent an SSE error event can also carry a bare object.
@@ -468,6 +471,9 @@ internal class ServerFirstChatBridge {
                 layer = number("layer")?.takeIf { it >= 0 } ?: return null,
                 group = number("group")?.takeIf { it >= 0 } ?: return null,
                 requiredSlots = number("required_slots")?.takeIf { it > 0 } ?: return null,
+                availableMiB = number("available_mib")?.takeIf { it >= 0 },
+                reserveMiB = number("reserve_mib")?.takeIf { it > 0 },
+                chunkMiB = number("chunk_mib")?.takeIf { it > 0 },
             )
         }
 
