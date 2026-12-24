@@ -20,7 +20,6 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
@@ -89,6 +88,78 @@ object ImageLocalApiController {
         BIND_FAILED,
     }
 
+    /**
+     * Coordinates engine teardown against in-flight API load/generate execution.
+     * Prevents `stop()` or model deletion from destroying [ImageEngine] behind
+     * an active `loadModel()` before `generate()` runs, while guaranteeing zero
+     * lost teardowns once the API generation exits.
+     */
+    internal class DeferredReleaseGate {
+        private val lock = Any()
+        private var apiActive = false
+        private var deferredRequested = false
+        private var deferredUnconditional = false
+        private var deferredEpoch: Long? = null
+
+        val isApiActive: Boolean
+            get() = synchronized(lock) { apiActive }
+
+        fun tryBeginApiGeneration(): Boolean = synchronized(lock) {
+            if (apiActive) return false
+            apiActive = true
+            true
+        }
+
+        fun onServerStarted() = synchronized(lock) {
+            if (!deferredUnconditional) {
+                deferredRequested = false
+                deferredEpoch = null
+            }
+        }
+
+        fun deferIfApiActive(expectedEpoch: Long?): Boolean = synchronized(lock) {
+            if (!apiActive) return false
+            deferredRequested = true
+            if (expectedEpoch == null) {
+                deferredUnconditional = true
+                deferredEpoch = null
+            } else if (!deferredUnconditional) {
+                deferredEpoch = expectedEpoch
+            }
+            true
+        }
+
+        data class PostGenerationAction(
+            val shouldRelease: Boolean,
+            val expectedEpoch: Long?,
+        )
+
+        fun finishApiGeneration(
+            serverRunning: Boolean,
+            interactiveOwns: Boolean,
+            currentEpoch: Long,
+        ): PostGenerationAction = synchronized(lock) {
+            apiActive = false
+            val needRelease = deferredRequested || (!serverRunning && !interactiveOwns)
+            val epoch = when {
+                deferredUnconditional -> null
+                deferredRequested -> deferredEpoch
+                else -> currentEpoch
+            }
+            deferredRequested = false
+            deferredUnconditional = false
+            deferredEpoch = null
+            PostGenerationAction(shouldRelease = needRelease, expectedEpoch = epoch)
+        }
+
+        internal fun resetForTest() = synchronized(lock) {
+            apiActive = false
+            deferredRequested = false
+            deferredUnconditional = false
+            deferredEpoch = null
+        }
+    }
+
     private val lifecycleLock = Any()
     private val engineReleaseMutex = Mutex()
     private val controllerScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
@@ -98,8 +169,8 @@ object ImageLocalApiController {
     private val serverEpoch = AtomicLong(0L)
     // Ref-counted interactive UI image load/draw sessions owning the shared ImageEngine singleton.
     private val interactiveEngineDepth = AtomicInteger(0)
-    // True while this controller is actively executing an API load/draw on ImageEngine.
-    private val apiGenerationActive = AtomicBoolean(false)
+    // Coordinates API load/draw execution with stop()/delete-triggered engine teardown.
+    internal val releaseGate = DeferredReleaseGate()
 
     private val _runningInfo = MutableStateFlow(RunningInfo())
     val runningInfoFlow: StateFlow<RunningInfo> = _runningInfo.asStateFlow()
@@ -114,7 +185,7 @@ object ImageLocalApiController {
         get() = _runningInfo.value.running
 
     val isBusy: Boolean
-        get() = apiGenerationActive.get() || (server?.isApiGenerating == true)
+        get() = releaseGate.isApiActive || (server?.isApiGenerating == true)
 
     fun beginInteractiveEngineSession() {
         interactiveEngineDepth.incrementAndGet()
@@ -133,6 +204,20 @@ object ImageLocalApiController {
     fun loadedModelId(): String? {
         val engine = ImageEngine.getInstanceOrNull()
         return if (engine != null && engine.isLoaded && !engine.isDestroyed) engine.loadedSession?.modelId else null
+    }
+
+    /**
+     * Keeps [runningInfoFlow]'s warm model label synchronized with the actual
+     * [ImageEngine.loadedSession] when interactive UI or API code loads/unloads
+     * a checkpoint, scoped to the active server epoch.
+     */
+    fun syncLoadedModelState() {
+        val cur = _runningInfo.value
+        if (!cur.running) return
+        val actual = loadedModelId()
+        _runningInfo.updateForImageApiEpoch(cur.epoch) { latest ->
+            if (latest.loadedModelId == actual) latest else latest.copy(loadedModelId = actual)
+        }
     }
 
     /** Returns installed local text-to-image models on disk. */
@@ -245,6 +330,7 @@ object ImageLocalApiController {
 
             server = newServer
             activeApiKey = cleanKey
+            releaseGate.onServerStarted()
             val displayUrl = computeDisplayUrl(boundPort, bindHost)
             val defaultModel = resolveDefaultImageModel(appCtx)
             val info = RunningInfo(
@@ -325,6 +411,7 @@ object ImageLocalApiController {
     }
 
     fun refreshForegroundService(context: Context) {
+        syncLoadedModelState()
         val info = _runningInfo.value
         if (!info.running || info.port <= 0) return
         val appCtx = context.applicationContext
@@ -340,25 +427,81 @@ object ImageLocalApiController {
         )
     }
 
-    /** Called when an image model is deleted from storage so stale handles are released cleanly. */
-    suspend fun onImageModelDeleted(context: Context, modelId: String) {
-        if (loadedModelId() == modelId) {
-            val epoch = _runningInfo.value.epoch
-            releaseLoadedImageEngineNow(expectedEpoch = null)
-            _runningInfo.updateForImageApiEpoch(epoch) { cur ->
-                if (cur.loadedModelId == modelId) cur.copy(loadedModelId = null) else cur
-            }
-        }
-        val cur = _runningInfo.value
-        if (cur.running && installedImageModels(context).isEmpty()) {
-            stop(context, releaseEngine = true)
+    internal suspend fun onImageModelDeletingCore(
+        modelId: String,
+        currentLoadedModelId: () -> String?,
+        releaseEngine: suspend () -> Unit,
+        clearLoadedInfo: (String) -> Unit,
+    ) {
+        if (currentLoadedModelId() == modelId) {
+            releaseEngine()
+            clearLoadedInfo(modelId)
         }
     }
 
-    private fun releaseLoadedImageEngineAsync(context: Context, expectedEpoch: Long) {
+    internal suspend fun onImageModelDeletedCore(
+        modelId: String,
+        currentLoadedModelId: () -> String?,
+        releaseEngine: suspend () -> Unit,
+        clearLoadedInfo: (String) -> Unit,
+        isServerRunning: () -> Boolean,
+        hasInstalledModels: () -> Boolean,
+        stopServer: () -> Unit,
+    ) {
+        if (currentLoadedModelId() == modelId) {
+            releaseEngine()
+            clearLoadedInfo(modelId)
+        }
+        if (isServerRunning() && !hasInstalledModels()) {
+            stopServer()
+        }
+    }
+
+    /**
+     * Phase 1 (BEFORE deleting files on disk): unloads and releases the native
+     * [ImageEngine] if it currently holds [modelId] so mmap/file handles are
+     * closed prior to disk removal.
+     */
+    suspend fun onImageModelDeleting(context: Context, modelId: String) {
+        val epoch = _runningInfo.value.epoch
+        onImageModelDeletingCore(
+            modelId = modelId,
+            currentLoadedModelId = { loadedModelId() },
+            releaseEngine = { releaseLoadedImageEngineNow(expectedEpoch = null) },
+            clearLoadedInfo = { deletedId ->
+                _runningInfo.updateForImageApiEpoch(epoch) { cur ->
+                    if (cur.loadedModelId == deletedId) cur.copy(loadedModelId = null) else cur
+                }
+            },
+        )
+    }
+
+    /**
+     * Phase 2 (AFTER deleting files on disk): stops `:8081` (server + FGS +
+     * WakeLock + status capsule) when no installed image models remain.
+     */
+    suspend fun onImageModelDeleted(context: Context, modelId: String) {
+        val appCtx = context.applicationContext
+        val epoch = _runningInfo.value.epoch
+        onImageModelDeletedCore(
+            modelId = modelId,
+            currentLoadedModelId = { loadedModelId() },
+            releaseEngine = { releaseLoadedImageEngineNow(expectedEpoch = null) },
+            clearLoadedInfo = { deletedId ->
+                _runningInfo.updateForImageApiEpoch(epoch) { cur ->
+                    if (cur.loadedModelId == deletedId) cur.copy(loadedModelId = null) else cur
+                }
+            },
+            isServerRunning = { _runningInfo.value.running },
+            hasInstalledModels = { installedImageModels(appCtx).isNotEmpty() },
+            stopServer = { stop(appCtx, releaseEngine = true) },
+        )
+    }
+
+    private fun releaseLoadedImageEngineAsync(context: Context, expectedEpoch: Long?) {
         controllerScope.launch(NonCancellable) {
             releaseLoadedImageEngineNow(expectedEpoch = expectedEpoch)
-            if (serverEpoch.get() == expectedEpoch) {
+            if (!isRunning && (expectedEpoch == null || serverEpoch.get() == expectedEpoch)) {
                 cleanupTempDir(context)
             }
         }
@@ -370,10 +513,18 @@ object ImageLocalApiController {
                 CriticalLog.log("image-api", "Skipping stale ImageEngine release (epoch=$expectedEpoch != ${serverEpoch.get()})")
                 return
             }
+            if (releaseGate.deferIfApiActive(expectedEpoch)) {
+                CriticalLog.log("image-api", "Deferring ImageEngine release until in-flight API generation finishes")
+                return
+            }
             val engine = ImageEngine.getInstanceOrNull()
-            if (engine == null) return
+            if (engine == null) {
+                syncLoadedModelState()
+                return
+            }
             val interactiveOwns = isInteractiveEngineActive() ||
-                (!apiGenerationActive.get() && (engine.isGenerating || engine.state.value is ImageState.LoadingModel))
+                engine.isGenerating ||
+                engine.state.value is ImageState.LoadingModel
             if (interactiveOwns) {
                 CriticalLog.log("image-api", "Skipping ImageEngine release: interactive UI draw/load owns the engine")
                 return
@@ -388,6 +539,7 @@ object ImageLocalApiController {
                 if (!engine.isDestroyed && !isInteractiveEngineActive()) {
                     engine.destroy()
                 }
+                syncLoadedModelState()
                 CriticalLog.log("image-api", "Released warm ImageEngine")
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to release ImageEngine on stop: ${e.message}")
@@ -451,7 +603,7 @@ object ImageLocalApiController {
                 )
 
             return runBlocking(Dispatchers.IO) {
-                if (!apiGenerationActive.compareAndSet(false, true)) {
+                if (!releaseGate.tryBeginApiGeneration()) {
                     throw ImageLocalApiServer.HttpError(
                         statusCode = 503,
                         errorType = "server_error",
@@ -463,7 +615,14 @@ object ImageLocalApiController {
                 try {
                     executeGeneration(model, request)
                 } finally {
-                    apiGenerationActive.set(false)
+                    val action = releaseGate.finishApiGeneration(
+                        serverRunning = isRunning,
+                        interactiveOwns = isInteractiveEngineActive(),
+                        currentEpoch = serverEpoch.get(),
+                    )
+                    if (action.shouldRelease) {
+                        releaseLoadedImageEngineAsync(appContext, expectedEpoch = action.expectedEpoch)
+                    }
                 }
             }
         }
@@ -488,9 +647,7 @@ object ImageLocalApiController {
                 )
             }
 
-            val engine = ImageEngine.getInstance(appContext).let { current ->
-                if (current.isDestroyed) ImageEngine.getInstance(appContext) else current
-            }
+            val engine = ImageEngine.getInstance(appContext)
             // Reject an unavailable build before memory arbitration can evict chat.
             if (!engine.awaitInitialized()) {
                 throw ImageLocalApiServer.HttpError(
@@ -517,6 +674,7 @@ object ImageLocalApiController {
 
                 if (engine.isLoaded) {
                     engine.destroyIfLoaded()
+                    _runningInfo.updateForImageApiEpoch(epoch) { it.copy(loadedModelId = null) }
                 }
 
                 val loadStartMs = SystemClock.elapsedRealtime()

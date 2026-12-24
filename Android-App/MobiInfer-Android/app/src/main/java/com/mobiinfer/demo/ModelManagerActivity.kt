@@ -3348,11 +3348,11 @@ class ModelManagerActivity : AppCompatActivity() {
             }
             if (model.isImage) {
                 try {
-                    ImageLocalApiController.onImageModelDeleted(applicationContext, model.id)
+                    ImageLocalApiController.onImageModelDeleting(applicationContext, model.id)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    Log.w(TAG, "Image API cleanup on model delete failed: ${e.message}")
+                    Log.w(TAG, "Image API pre-delete cleanup failed: ${e.message}")
                 }
             }
             val dir = File(LlamaEngine.modelDirFor(applicationContext, model))
@@ -3365,6 +3365,15 @@ class ModelManagerActivity : AppCompatActivity() {
             ModelStorage.invalidateDigestCacheUnder(applicationContext, dir)
             val releasedExtras = releaseOwnedExtras(model)
             val deleted = deletedDir || releasedExtras
+            if (model.isImage) {
+                try {
+                    ImageLocalApiController.onImageModelDeleted(applicationContext, model.id)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "Image API post-delete cleanup failed: ${e.message}")
+                }
+            }
             val stillPresent = ModelStorage.hasAnyLocalFiles(applicationContext, model)
             if (model.retired && !stillPresent) {
                 val storedId = ModelPrefsStore.prefs(applicationContext)
