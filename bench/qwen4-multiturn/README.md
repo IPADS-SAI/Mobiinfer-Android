@@ -1,6 +1,6 @@
 # Qwen4 multi-turn regression
 
-Start a single-slot OpenAI-compatible chat server with the model and draft loaded.
+Start a single-slot loopback OpenAI-compatible chat server without authentication with the model and draft loaded.
 Use a fresh process for each run. For Android, forward its loopback port first.
 The runner uses only the Python standard library.
 

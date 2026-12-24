@@ -34,6 +34,8 @@ def check(turn, answer):
     # short fragments with Markdown emphasis, without repeating a whole phrase.
     if turn == 3 and re.search(r"(?:[一-鿿]{1,5}[，。]){6,}", answer.replace("*", "")):
         return "fragmented follow-up"
+    if turn == 4 and answer.strip().rstrip("。.!！") != "收到":
+        return "unexpected acknowledgement"
     if turn == 5 and answer.strip() != "714209":
         return "incorrect recall or format"
     return None

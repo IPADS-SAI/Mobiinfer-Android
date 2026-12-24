@@ -44,6 +44,8 @@ class ReplayTests(unittest.TestCase):
     def test_semantic_checks(self):
         self.assertTrue(run.check(2, "我想给你讲一个故事。"))
         self.assertTrue(run.check(3, "蓝色，**很近**，很远，光线，天空，视感，短波。"))
+        self.assertTrue(run.check(4, "收到 714209"))
+        self.assertIsNone(run.check(4, "收到。"))
         self.assertTrue(run.check(5, "714208"))
 
 
