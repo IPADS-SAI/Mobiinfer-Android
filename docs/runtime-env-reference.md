@@ -7,9 +7,9 @@ This document is the canonical, mechanically audited inventory of runtime enviro
 | Tier | Description | Variable Count |
 | --- | --- | ---: |
 | **Tier A** | Canonical Public / Supported Parameters | **20** |
-| **Tier B** | Internal Debug, Tuning & Test Switches (default OFF/auto) | **341** |
+| **Tier B** | Internal Debug, Tuning & Test Switches (default OFF/auto) | **337** |
 | **Tier C** | Deprecated Aliases, Superseded Legacy Backends & Bring-Up Probes (removal candidates) | **70** |
-| **Total** | Unique runtime env vars audited across 5 runtime trees (583 read sites) | **431** |
+| **Total** | Unique runtime env vars audited across 5 runtime trees (583 read sites) | **427** |
 
 > **Single-Point Config Architecture**: All 5 runtime trees now parse MobiInfer-owned environment variables through authoritative typed config modules with injectable lookup callbacks and deterministic effective-config summaries (`[hexagon-cfg]`, `[ctx-cfg]`, `[kv-cfg]`, `[moe-cfg]`, `[model-cfg]`, `[android-cfg]`, `[server-cfg]`, `[spec-cfg]`), eliminating scattered `getenv()` / `__system_property_get()` calls from hot paths while preserving untouched upstream `llama.cpp` core lookups.
 
@@ -142,7 +142,7 @@ All Tier B variables default to `OFF` or `auto` and are intended for engineering
 | `GGML_HEXAGON_VTCM_PIN` | `ggml/src/ggml-hexagon/ggml-hexagon-config.cpp:434` |
 | `GGML_HEXAGON_VTCM_SIZE` | `ggml/src/ggml-hexagon/ggml-hexagon-config.cpp:543` |
 
-### MoE Runtime, Prefetch & Chunk-Paging Internal Switches (138)
+### MoE Runtime, Prefetch & Chunk-Paging Internal Switches (136)
 
 | Variable | Read Sites (Owner) |
 | --- | --- |
@@ -175,9 +175,7 @@ All Tier B variables default to `OFF` or `auto` and are intended for engineering
 | `LLAMA_MOE_CHUNK_POOL_CHURN` | `src/llama-moe-env.cpp:548` |
 | `LLAMA_MOE_CHUNK_POOL_DEBUG` | `src/llama-moe-env.cpp:547` |
 | `LLAMA_MOE_CHUNK_POOL_FLOOR` | `src/llama-moe-env.cpp:540` |
-| `LLAMA_MOE_CHUNK_POOL_RELEASE_COMPACT_BUDGET` | `src/llama-moe-env.cpp:542` |
 | `LLAMA_MOE_CHUNK_POOL_RELEASE_COMPACT_HOT_AGE` | `src/llama-moe-env.cpp:544` |
-| `LLAMA_MOE_CHUNK_POOL_RELEASE_COMPACT_PLAN` | `src/llama-moe-env.cpp:541` |
 | `LLAMA_MOE_CHUNK_POOL_SHARE_SLOTS` | `src/llama-moe-env.cpp:552` |
 | `LLAMA_MOE_CHUNK_POOL_TRIM` | `src/llama-moe-env.cpp:538`, `src/llama-moe-env.cpp:539` |
 | `LLAMA_MOE_CHUNK_POOL_UNMAP_ONLY` | `src/llama-moe-env.cpp:537` |
@@ -285,12 +283,11 @@ All Tier B variables default to `OFF` or `auto` and are intended for engineering
 | `LLAMA_MOE_VERIFY_SLOT` | `src/llama-moe-env.cpp:651`, `Android-App/MobiInfer-Android/app/src/main/cpp/llama_jni.cpp:799` |
 | `LLAMA_MOE_WINDOW_MAX_ROWS` | `src/llama-moe-env.cpp:302` |
 
-### MoE Fault-Injection & Deterministic Test Hooks (21)
+### MoE Fault-Injection & Deterministic Test Hooks (19)
 
 | Variable | Read Sites (Owner) |
 | --- | --- |
 | `LLAMA_MOE_TEST_BUSY` | `src/llama-moe-env.cpp:665` |
-| `LLAMA_MOE_TEST_CLASSES` | `src/llama-moe-env.cpp:672` |
 | `LLAMA_MOE_TEST_CLOCK_MS` | `src/llama-moe-env.cpp:194` |
 | `LLAMA_MOE_TEST_FAIL_ARENA` | `src/llama-moe-env.cpp:221` |
 | `LLAMA_MOE_TEST_FAIL_ARENA_RESIZE` | `src/llama-moe-env.cpp:218` |
@@ -303,7 +300,6 @@ All Tier B variables default to `OFF` or `auto` and are intended for engineering
 | `LLAMA_MOE_TEST_LIVE_TRIM` | `src/llama-moe-env.cpp:666` |
 | `LLAMA_MOE_TEST_MEMAVAIL_KB` | `src/llama-context.cpp:6848`, `src/llama-moe-env.cpp:208` |
 | `LLAMA_MOE_TEST_NOW_MS` | `src/llama-context.cpp:6836` |
-| `LLAMA_MOE_TEST_RECLAIM_MODE` | `src/llama-moe-env.cpp:668` |
 | `LLAMA_MOE_TEST_UNMAP_FAIL` | `src/llama-moe-env.cpp:259` |
 | `LLAMA_MOE_TEST_UNMAP_FAIL_GROUP` | `src/llama-moe-env.cpp:279` |
 | `LLAMA_MOE_TEST_UNMAP_FAIL_LEAF` | `src/llama-moe-env.cpp:263` |
