@@ -399,7 +399,7 @@ static void test_vision_rope_and_permute_f16(void) {
     op_rope(&octx_pf16);
     uint64_t cyc_pf16 = hexagon_sim_read_pcycles() - t1;
 
-    // Verify F32 vs FP64 reference AND F16 bit-exactness vs (F16)F32 permuted!
+    // Compare F32 to the FP64 reference. Allow 1 ULP for permuted F16 vs F32 rounded to F16.
     const double theta_scale = pow(10000.0, -2.0 / 36.0);
     double inv_freq[36];
     for (uint32_t k = 0; k < 36u; ++k) {
