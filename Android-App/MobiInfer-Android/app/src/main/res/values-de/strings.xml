@@ -568,6 +568,7 @@
 <string name="update_install_failed">Das System-Installationsprogramm konnte nicht geöffnet werden. Installiere die APK manuell.</string>
 <string name="update_busy">Die Generierung läuft noch. Versuche es danach erneut.</string>
 <string name="imagegen_unsupported_chipset">NPU-Bildgenerierung ist auf diesem Gerät nicht verfügbar (%1$s).</string>
+<string name="imagegen_native_unavailable">Die Komponente zur Bilderzeugung konnte nicht geladen werden. Installieren Sie eine Vollversion mit Bilderzeugung und versuchen Sie es erneut.</string>
 <string name="tts_import_ref">Referenz-Audio importieren</string>
 <string name="tts_import_ref_failed">Referenz-Audio konnte nicht importiert werden. Wähle eine 8-Bit- oder 16-Bit-PCM-WAV-Datei.</string>
 <string name="tts_ref_audio_info">Referenz-Audio: %1$.1f s, %2$d KB</string>

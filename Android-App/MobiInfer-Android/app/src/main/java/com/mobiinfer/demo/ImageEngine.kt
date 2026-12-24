@@ -18,6 +18,20 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
+// Debug APKs may intentionally omit the optional imagegen bundle. Keep
+// linker diagnostics in the cause, not in the UI or API response.
+internal inline fun imageNativeInitError(unavailable: () -> String, initNative: () -> Unit): ImageState.Error? =
+    try {
+        initNative()
+        null
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (e: UnsatisfiedLinkError) {
+        ImageState.Error(IllegalStateException(unavailable(), e))
+    } catch (e: Exception) {
+        ImageState.Error(e)
+    }
+
 sealed class ImageState {
     object Uninitialized : ImageState()
     object Initializing : ImageState()
@@ -334,7 +348,7 @@ class ImageEngine private constructor(
 
     init {
         imageScope.launch {
-            try {
+            val error = imageNativeInitError({ context.getString(R.string.imagegen_native_unavailable) }) {
                 check(_state.value is ImageState.Uninitialized)
                 _state.value = ImageState.Initializing
                 // Load first: nativeSetenv lives in libimagegen.so. Loading the
@@ -374,11 +388,10 @@ class ImageEngine private constructor(
                     "${context.applicationInfo.nativeLibraryDir};/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp;/system/vendor/lib/rfsa/adsp")
                 nativeSetProgressListener(bridge)
                 Log.i(TAG, "Imagegen native library loaded")
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to load native library", e)
-                _state.value = ImageState.Error(e)
+            }
+            if (error != null) {
+                Log.e(TAG, "Failed to load native library", error.exception)
+                _state.value = error
             }
         }.also { job ->
             job.invokeOnCompletion { cause ->
@@ -408,7 +421,7 @@ class ImageEngine private constructor(
         }
     }
 
-    private suspend fun awaitInitialized(): Boolean {
+    internal suspend fun awaitInitialized(): Boolean {
         // Bounded wait with an explicit reason: a build without
         // libimagegen.so, or a dlopen that died, must not leave the caller
         // hanging on a deferred nobody will complete.
@@ -418,8 +431,9 @@ class ImageEngine private constructor(
                 throw IllegalStateException("Imagegen native library did not finish loading")
             }
         if (!ok) {
-            throw (state.value as? ImageState.Error)?.exception
-                ?: IllegalStateException("Imagegen native library failed to load")
+            val error = state.value as? ImageState.Error
+                ?: throw IllegalStateException("Imagegen native library failed to load")
+            lastError = error.exception.message
         }
         return ok
     }
@@ -499,7 +513,7 @@ class ImageEngine private constructor(
         moeBudgetMb: Long = 0L,
     ): Boolean = withContext(imageDispatcher) {
         CriticalLog.log("imagegen", "loadModel scheduled on the native thread")
-        awaitInitialized()
+        if (!awaitInitialized()) return@withContext false
         val normalizedMoeBackend = validateMoeConfig(moeMode, moeBackend, moeManifestPath)
         require(moeBudgetMb >= 0L) { "moeBudgetMb must be non-negative: $moeBudgetMb" }
         check(File(diffusionModelPath).exists()) { "Diffusion model not found: $diffusionModelPath" }
