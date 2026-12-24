@@ -59,6 +59,15 @@ jobs:
       - name: Verify prepare-sdcpp and APK manifest validator
         run: python3 -m unittest discover -s tools/imagegen -p 'test_*.py' -v
 
+      - name: Build and run test_image_policy (with -Werror and -DNDEBUG)
+        run: |
+          set -euo pipefail
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -DNDEBUG \
+            -I tools/imagegen tools/imagegen/test_image_policy.cpp \
+            -o build_test_image_policy
+          ./build_test_image_policy
+          rm -f build_test_image_policy
+
       - name: Verify SDCPP MoE expert packager tests
         run: python3 -m unittest discover -s tools/moe -p 'test_sdcpp_experts.py' -v
 
