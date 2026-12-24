@@ -757,4 +757,62 @@ class ModelPrefsStoreTest {
         assertTrue(ModelPrefsStore.isResidualAdapterEnabled(prefs, "q2k-full"))
         assertFalse(ModelPrefsStore.isResidualAdapterEnabled(prefs, "minicpm5-15b-a2.5b-q40"))
     }
+
+    @Test
+    fun imageApiPortDefaultsValidationAndCollisionGuard() {
+        assertEquals("image_api_port", ModelPrefsStore.KEY_IMAGE_API_PORT)
+        assertEquals("image_api_lan_enabled", ModelPrefsStore.KEY_IMAGE_API_LAN_ENABLED)
+        assertEquals(8081, ModelPrefsStore.DEFAULT_IMAGE_API_PORT)
+
+        val prefs = FakeSharedPreferences()
+        // Defaults to 8081 (LLM defaults to 8080) and loopback-only (LAN disabled).
+        assertEquals(8081, ModelPrefsStore.getImageApiPort(prefs))
+        assertFalse(ModelPrefsStore.isImageApiLanEnabled(prefs))
+
+        // Valid custom port persists cleanly.
+        assertTrue(ModelPrefsStore.setImageApiPort(prefs, 9091))
+        assertEquals(9091, ModelPrefsStore.getImageApiPort(prefs))
+
+        // Out-of-range ports rejected without overwriting stored port.
+        assertFalse(ModelPrefsStore.setImageApiPort(prefs, 80))
+        assertFalse(ModelPrefsStore.setImageApiPort(prefs, 1023))
+        assertFalse(ModelPrefsStore.setImageApiPort(prefs, 65536))
+        assertEquals(9091, ModelPrefsStore.getImageApiPort(prefs))
+
+        // Collision with configured LLM API port (8080) or active LLM port rejected.
+        assertFalse(ModelPrefsStore.setImageApiPort(prefs, 8080))
+        assertFalse(ModelPrefsStore.setImageApiPort(prefs, 9092, activeLlmPort = 9092))
+        assertEquals(9091, ModelPrefsStore.getImageApiPort(prefs))
+
+        // If LLM port is moved to 8081, unset Image API port avoids colliding automatically.
+        val collidingPrefs = FakeSharedPreferences()
+        assertTrue(ModelPrefsStore.setLocalApiPort(collidingPrefs, 8081))
+        assertEquals(8082, ModelPrefsStore.getImageApiPort(collidingPrefs))
+
+        // validateImageApiPort reports exact validation outcomes.
+        val blankOk = ModelPrefsStore.validateImageApiPort("", llmApiPort = 8080)
+        assertEquals(8081, blankOk.port)
+        assertEquals(ModelPrefsStore.ImageApiPortValidation.VALID, blankOk.status)
+
+        val blankCollision = ModelPrefsStore.validateImageApiPort("   ", llmApiPort = 8081)
+        assertEquals(null, blankCollision.port)
+        assertEquals(ModelPrefsStore.ImageApiPortValidation.COLLIDES_WITH_LLM, blankCollision.status)
+
+        val explicitCollision = ModelPrefsStore.validateImageApiPort("8080", llmApiPort = 8080)
+        assertEquals(null, explicitCollision.port)
+        assertEquals(ModelPrefsStore.ImageApiPortValidation.COLLIDES_WITH_LLM, explicitCollision.status)
+
+        val badRange = ModelPrefsStore.validateImageApiPort("70000", llmApiPort = 8080)
+        assertEquals(null, badRange.port)
+        assertEquals(ModelPrefsStore.ImageApiPortValidation.INVALID_RANGE, badRange.status)
+
+        val nonNumeric = ModelPrefsStore.validateImageApiPort("abc", llmApiPort = 8080)
+        assertEquals(null, nonNumeric.port)
+        assertEquals(ModelPrefsStore.ImageApiPortValidation.INVALID_RANGE, nonNumeric.status)
+
+        // LAN toggle persists independently from LLM LAN toggle.
+        ModelPrefsStore.setImageApiLanEnabled(prefs, true)
+        assertTrue(ModelPrefsStore.isImageApiLanEnabled(prefs))
+        assertFalse(ModelPrefsStore.isLocalApiLanEnabled(prefs))
+    }
 }

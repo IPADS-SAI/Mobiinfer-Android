@@ -88,6 +88,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var loadingOverlay: View
     private lateinit var tvLoadingText: TextView
     private lateinit var localApiStatusCapsule: LocalApiStatusCapsule
+    private lateinit var imageApiStatusCapsule: ImageApiStatusCapsule
     private lateinit var drawerLayout: DrawerLayout
     private lateinit var recyclerConversations: RecyclerView
     private lateinit var conversationAdapter: ConversationAdapter
@@ -221,6 +222,7 @@ class MainActivity : AppCompatActivity() {
     private var isLocaleRestart = false
     private var engineStateObserverJob: Job? = null
     private var localApiCapsuleObserverJob: Job? = null
+    private var imageApiCapsuleObserverJob: Job? = null
     private var isActivityResumed = false
     private var isTopResumed = true
     private var navigatingInternalActivity = false
@@ -583,6 +585,24 @@ class MainActivity : AppCompatActivity() {
             stopButton = findViewById(R.id.btn_local_api_capsule_stop),
             engineProvider = { if (::engine.isInitialized) engine else null },
         )
+        imageApiStatusCapsule = ImageApiStatusCapsule(
+            activity = this,
+            container = findViewById(R.id.layout_image_api_capsule),
+            triggerView = findViewById(R.id.layout_image_api_capsule_trigger),
+            dotView = findViewById(R.id.view_image_api_capsule_dot),
+            workingProgress = findViewById(R.id.pb_image_api_capsule_working),
+            labelView = findViewById(R.id.tv_image_api_capsule_label),
+            copyButton = findViewById(R.id.btn_image_api_capsule_copy),
+            stopButton = findViewById(R.id.btn_image_api_capsule_stop),
+        )
+        imageApiCapsuleObserverJob?.cancel()
+        imageApiCapsuleObserverJob = lifecycleScope.launch {
+            ImageLocalApiController.runningInfoFlow.collect { info ->
+                if (::imageApiStatusCapsule.isInitialized) {
+                    imageApiStatusCapsule.render(info)
+                }
+            }
+        }
         drawerLayout = findViewById(R.id.drawer_layout)
         recyclerConversations = findViewById(R.id.recycler_conversations)
     }
@@ -4198,11 +4218,16 @@ class MainActivity : AppCompatActivity() {
         if (::localApiStatusCapsule.isInitialized) {
             localApiStatusCapsule.dismissDialogs()
         }
-        // Never let the image stack go away underneath a running draw; the job
-        // outlives this Activity and finishes on the native thread it owns.
-        val imageBusy = imageJob?.isActive == true || imageStackCoordinator.isGenerating
+        if (::imageApiStatusCapsule.isInitialized) {
+            imageApiStatusCapsule.dismissDialogs()
+        }
+        // Never let the image stack go away underneath a running draw or live Image API server;
+        // the job outlives this Activity and finishes on the native thread it owns.
+        val imageBusy = imageJob?.isActive == true ||
+            imageStackCoordinator.isGenerating ||
+            ImageLocalApiController.isRunning
         if (imageBusy) {
-            CriticalLog.log("image", "onDestroy during image generation: keeping the engine alive")
+            CriticalLog.log("image", "onDestroy during image generation or Image API: keeping the engine alive")
         } else {
             imageStackCoordinator.releaseImageEngine()
         }

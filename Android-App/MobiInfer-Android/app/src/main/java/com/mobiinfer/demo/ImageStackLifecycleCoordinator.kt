@@ -103,8 +103,8 @@ internal class ImageStackLifecycleCoordinator(
      * on the active native generation thread.
      */
     fun releaseImageEngine() {
-        if (isImageJobActive() || imageEngine?.isGenerating == true) {
-            CriticalLog.log("image", "release deferred: a draw is still running")
+        if (isImageJobActive() || imageEngine?.isGenerating == true || ImageLocalApiController.isRunning) {
+            CriticalLog.log("image", "release deferred: a draw or Image API server is still running")
             pendingImageRelease = true
             return
         }
