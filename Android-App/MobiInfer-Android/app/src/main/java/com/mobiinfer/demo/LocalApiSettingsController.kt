@@ -509,7 +509,11 @@ internal class LocalApiSettingsController(
 
                 LlamaEngine.awaitBackendProbed()
                 val model = LlamaEngine.getSelectedModel(activity)
-                if (model.expertsDirectory == null || !LlamaEngine.getActiveBackend().isHexagonNpu) {
+                val localApiEligible =
+                    (model.expertsDirectory != null && LlamaEngine.getActiveBackend().isHexagonNpu) ||
+                        (!model.isImage && !model.isTts &&
+                            (LlamaEngine.denseServerFirstEnabled || engine.isDenseUsingEmbeddedServer))
+                if (!localApiEligible) {
                     message = activity.getString(R.string.local_api_unsupported)
                     return@launch
                 }

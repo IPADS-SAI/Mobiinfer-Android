@@ -1341,36 +1341,9 @@ Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_pa
     RuntimeBackend active_backend = refresh_runtime_backend();
     llama_model_params model_params = llama_model_default_params();
     const bool tight_vmem = (active_backend == RuntimeBackend::NPU_HEXAGON) && tight_htp_vmem();
-    g_moe = jexperts_path != nullptr;
-    g_requested_context_size = context_size > 0
-        ? context_size
-        : (g_moe ? kDefaultContextSize : DEFAULT_CONTEXT_SIZE);
-    if (!g_moe && tight_vmem && g_requested_context_size > TIGHT_VMEM_CONTEXT_SIZE) {
-        // Keep the dense KV cache small enough for the single 32-bit HTP mapping window.
-        // MoE bundles enforce their own architecture-aware low-VMEM caps inside MoeRuntime
-        // (moe_clamp_context_size: 32K hybrid GDN, 16K/8K all-attention).
-        LOGw("%s: clamping dense n_ctx=%d -> %d on tight-VMEM Hexagon device",
-             __func__, g_requested_context_size, TIGHT_VMEM_CONTEXT_SIZE);
-        g_requested_context_size = TIGHT_VMEM_CONTEXT_SIZE;
-    }
-
     g_experts_path.clear();
-    g_batch_size = g_moe ? 8 : (tight_vmem ? TIGHT_VMEM_BATCH_SIZE : BATCH_SIZE);
-    LOGi("Runtime backend=%s (%s) tight_vmem=%d arch=v%d n_batch=%d n_ctx=%d moe_bundle=%d",
-         runtime_backend_code(active_backend), g_backend_description.c_str(),
-         tight_vmem ? 1 : 0, query_hexagon_arch(), g_batch_size,
-         g_requested_context_size, g_moe ? 1 : 0);
-    g_minicpmv_version = 0;
-
-    if (g_moe && active_backend != RuntimeBackend::NPU_HEXAGON) {
-        const std::string msg = std::string("HTP tiled expert bundle cannot run on backend ") +
-            runtime_backend_code(active_backend) + "; switch to standard un-tiled GGUF";
-        LOGe("%s", msg.c_str());
-        set_last_error(msg);
-        return 3;
-    }
-
-    if (g_moe) {
+    bool kotlin_dense_sf_opt_in = false;
+    if (jexperts_path != nullptr) {
         ScopedJniUtfChars path(env, jexperts_path);
         if (!path) {
             set_last_error("Invalid MoE experts path");
@@ -1383,6 +1356,42 @@ Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_pa
             return 1;
         }
         path.release();
+        if (g_experts_path.empty()) {
+            kotlin_dense_sf_opt_in = true;
+        }
+    }
+    g_moe = !g_experts_path.empty();
+    const bool dense_server_first = !g_moe && mobiinfer::resolve_dense_server_first_enabled(
+        kotlin_dense_sf_opt_in,
+        mobiinfer::android_prop_get("debug.mobiinfer.dense_server_first"));
+    g_requested_context_size = context_size > 0
+        ? context_size
+        : (g_moe ? kDefaultContextSize : DEFAULT_CONTEXT_SIZE);
+    if (!g_moe && tight_vmem && g_requested_context_size > TIGHT_VMEM_CONTEXT_SIZE) {
+        // Keep the dense KV cache small enough for the single 32-bit HTP mapping window.
+        // MoE bundles enforce their own architecture-aware low-VMEM caps inside MoeRuntime
+        // (moe_clamp_context_size: 32K hybrid GDN, 16K/8K all-attention).
+        LOGw("%s: clamping dense n_ctx=%d -> %d on tight-VMEM Hexagon device",
+             __func__, g_requested_context_size, TIGHT_VMEM_CONTEXT_SIZE);
+        g_requested_context_size = TIGHT_VMEM_CONTEXT_SIZE;
+    }
+
+    g_batch_size = g_moe ? 8 : (tight_vmem ? TIGHT_VMEM_BATCH_SIZE : BATCH_SIZE);
+    LOGi("Runtime backend=%s (%s) tight_vmem=%d arch=v%d n_batch=%d n_ctx=%d moe_bundle=%d dense_sf=%d",
+         runtime_backend_code(active_backend), g_backend_description.c_str(),
+         tight_vmem ? 1 : 0, query_hexagon_arch(), g_batch_size,
+         g_requested_context_size, g_moe ? 1 : 0, dense_server_first ? 1 : 0);
+    g_minicpmv_version = 0;
+
+    if (g_moe && active_backend != RuntimeBackend::NPU_HEXAGON) {
+        const std::string msg = std::string("HTP tiled expert bundle cannot run on backend ") +
+            runtime_backend_code(active_backend) + "; switch to standard un-tiled GGUF";
+        LOGe("%s", msg.c_str());
+        set_last_error(msg);
+        return 3;
+    }
+
+    if (g_moe) {
         // MoeRuntime owns and RAII-guards all LLAMA_MOE_* env vars (including
         // LLAMA_MOE_HTP_PACKED_DIR and LLAMA_MOE_IO_POOL) so unload / model
         // switch leaves zero sticky MoE state in the process environment.
@@ -1514,12 +1523,23 @@ Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_pa
              large_file_mmap ? 1 : 0);
     }
 
-    if (g_moe) {
+    if (g_moe || dense_server_first) {
         try {
+            DenseRuntimeOptions dense_opts{};
+            if (dense_server_first) {
+                dense_opts.backend_code = runtime_backend_code(active_backend);
+                dense_opts.n_gpu_layers = model_params.n_gpu_layers;
+                dense_opts.no_host      = model_params.no_host;
+                dense_opts.pure_mmap    = (model_params.load_mode == LLAMA_LOAD_MODE_MMAP);
+                dense_opts.tight_vmem   = tight_vmem;
+                LOGi("Dense Server-First opt-in active: routing dense model through embedded server_context (backend=%s, ngl=%d)",
+                     dense_opts.backend_code.c_str(), dense_opts.n_gpu_layers);
+            }
             auto runtime = std::make_unique<MoeRuntime>(
                 model_path, g_experts_path, memory_budget_mb, g_requested_context_size,
                 g_image_min_tokens, g_image_max_tokens,
-                g_elastic_resize_enabled.load(std::memory_order_acquire));
+                g_moe && g_elastic_resize_enabled.load(std::memory_order_acquire),
+                std::move(dense_opts));
             runtime->setSamplingTemperature(
                 g_sampling_temperature.load(std::memory_order_acquire));
             {

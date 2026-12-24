@@ -69,6 +69,16 @@ struct PrefillProgress {
 
 using PrefillProgressCallback = std::function<void(const PrefillProgress &)>;
 
+// Backend & load-mode hints used when MoeRuntime hosts a dense GGUF
+// (empty `experts` directory, #292 PR-C). Ignored for MoE bundles.
+struct DenseRuntimeOptions {
+    std::string backend_code = "hexagon"; // "hexagon", "vulkan", or "cpu"
+    int32_t     n_gpu_layers = 99;
+    bool        no_host      = false;
+    bool        pure_mmap    = false;
+    bool        tight_vmem   = false;
+};
+
 // In-process CLI core: owns target/draft contexts, media history, streaming
 // requests, the worker loop, and an optional OpenAI HTTP API (loopback by
 // default, with opt-in LAN binding on 0.0.0.0).
@@ -85,7 +95,7 @@ public:
 
     MoeRuntime(const std::string & model, const std::string & experts, int memory_budget_mb = 6000,
                int context_size = 4096, int image_min_tokens = -1, int image_max_tokens = -1,
-               bool elastic_resize = false);
+               bool elastic_resize = false, DenseRuntimeOptions dense_opts = {});
     ~MoeRuntime();
     void setVisionPath(const std::string & path);
     void setSessionKvSnapshotStore(

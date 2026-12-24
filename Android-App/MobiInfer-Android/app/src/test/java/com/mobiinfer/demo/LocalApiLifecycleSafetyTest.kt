@@ -351,4 +351,75 @@ class LocalApiLifecycleSafetyTest {
             ),
         )
     }
+
+    @Test
+    fun denseModelOnEmbeddedServerPreservesLoopbackAndLocalApiLifecycleAcrossBackends() {
+        // Dense model running on MoeRuntime (even on Vulkan/CPU where isHexagonNpu=false)
+        // defers downgrade while streaming, downgrades when idle, and allows rebind.
+        assertEquals(
+            LocalApiLifecyclePolicy.StopAction.DEFER_SILENT_LOOPBACK_DOWNGRADE,
+            LocalApiLifecyclePolicy.resolveStopAction(
+                nativeLoaded = true,
+                nativeCallTimedOut = false,
+                state = LlamaState.Generating,
+                loadedModelId = "qwen3-vl-4b",
+                loadedModelIsMoe = false,
+                isHexagonNpu = false,
+                denseUsingEmbeddedServer = true,
+            ),
+        )
+        assertEquals(
+            LocalApiLifecyclePolicy.StopAction.DOWNGRADE_TO_SILENT_LOOPBACK_NOW,
+            LocalApiLifecyclePolicy.resolveStopAction(
+                nativeLoaded = true,
+                nativeCallTimedOut = false,
+                state = LlamaState.ModelReady,
+                loadedModelId = "qwen3-vl-4b",
+                loadedModelIsMoe = false,
+                isHexagonNpu = false,
+                denseUsingEmbeddedServer = true,
+            ),
+        )
+        assertEquals(
+            LocalApiLifecyclePolicy.PostGenerationAction.APPLY_SILENT_LOOPBACK_DOWNGRADE,
+            LocalApiLifecyclePolicy.resolvePostGenerationAction(
+                pendingSilentLoopbackDowngrade = true,
+                localApiUserExposed = false,
+                nativeLoaded = true,
+                nativeCallTimedOut = false,
+                state = LlamaState.ModelReady,
+                loadedModelId = "qwen3-vl-4b",
+                loadedModelIsMoe = false,
+                isHexagonNpu = false,
+                denseUsingEmbeddedServer = true,
+            ),
+        )
+        assertEquals(
+            LocalApiLifecyclePolicy.RebindAction.ALLOW_REBIND,
+            LocalApiLifecyclePolicy.resolveRebindAction(
+                portValid = true,
+                nativeLoaded = true,
+                nativeCallTimedOut = false,
+                state = LlamaState.ModelReady,
+                loadedModelId = "qwen3-vl-4b",
+                selectedModelId = "qwen3-vl-4b",
+                isHexagonNpu = false,
+                denseUsingEmbeddedServer = true,
+            ),
+        )
+        // Without denseUsingEmbeddedServer, non-Hexagon dense models remain UNSUPPORTED.
+        assertEquals(
+            LocalApiLifecyclePolicy.RebindAction.UNSUPPORTED,
+            LocalApiLifecyclePolicy.resolveRebindAction(
+                portValid = true,
+                nativeLoaded = true,
+                nativeCallTimedOut = false,
+                state = LlamaState.ModelReady,
+                loadedModelId = "qwen3-vl-4b",
+                selectedModelId = "qwen3-vl-4b",
+                isHexagonNpu = false,
+                denseUsingEmbeddedServer = false,
+            ),
+        )
+    }
 }
