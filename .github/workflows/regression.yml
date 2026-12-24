@@ -48,7 +48,7 @@ jobs:
             exit 0
           fi
 
-          CPP_REGEX='^(src/|ggml/|tools/|tests/|include/|common/|cmake/|CMakeLists\.txt$|CMakePresets\.json$|scripts/run-regression-suite\.sh$|\.github/workflows/regression\.yml$)'
+          CPP_REGEX='^(src/|ggml/|tools/|tests/|include/|common/|vendor/|cmake/|Android-App/MobiInfer-Android/app/src/main/cpp/|CMakeLists\.txt$|CMakePresets\.json$|scripts/run-regression-suite\.sh$|\.github/workflows/regression\.yml$)'
           CHANGED_FILES="$(git -c core.quotepath=false diff --name-only "${PR_BASE_SHA}...HEAD")"
           echo "Changed files since ${PR_BASE_SHA}:"
           printf '%s\n' "$CHANGED_FILES"
@@ -93,7 +93,7 @@ jobs:
   host-asan-ubsan:
     name: L0 host CTest (ASAN + UBSAN)
     needs: changes
-    if: always() && !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.cpp == 'true')
+    if: always() && !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.cpp == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
