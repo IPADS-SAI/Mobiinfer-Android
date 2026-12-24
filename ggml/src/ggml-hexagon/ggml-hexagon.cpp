@@ -3900,13 +3900,20 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
         }
     }
 
+    bool skip_env_open = false;
     // 2. Fallback to DSP search path via FASTRPC_MANAGE_DSP_LIBRARY_PATH
     if (err != AEE_SUCCESS && !lib_dir.empty()) {
         GGML_LOG_INFO("htp-probe search-path begin\n");
         int sp_err = htpdrv_set_dsp_search_path(this->domain_id, lib_dir, this->c_name());
         GGML_LOG_INFO("htp-probe search-path rc=0x%x\n", (unsigned) sp_err);
         if (sp_err == AEE_SUCCESS) {
+            const int absolute_err = err;
             err = open_session("search", "file:///", session_uri);
+#if defined(__ANDROID__)
+            skip_env_open = ggml_hexagon_skip_env_open(absolute_err, err);
+#else
+            (void) absolute_err;
+#endif
             if (err != AEE_SUCCESS) {
                 HEX_VERBOSE("ggml-hex: %s failed to open session with search path : uri %s error 0x%x\n",
                             this->c_name(), session_uri.c_str(), err);
@@ -3915,7 +3922,9 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
     }
 
     // 3. Fallback to process environment variables
-    if (err != AEE_SUCCESS && !lib_dir.empty()) {
+    if (skip_env_open) {
+        GGML_LOG_WARN("htp-probe skip env open after repeated session error 0x%x\n", (unsigned) err);
+    } else if (err != AEE_SUCCESS && !lib_dir.empty()) {
         HEX_VERBOSE("ggml-hex: %s falling back to process env for DSP search path\n", this->c_name());
         htpdrv_set_dsp_env_path(lib_dir, this->c_name());
         err = open_session("env", "file:///", session_uri);
