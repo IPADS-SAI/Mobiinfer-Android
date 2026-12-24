@@ -135,6 +135,13 @@ inline bool is_qwen4_gsq_q3k(const std::string & path) {
     return path.find("/qwen4-35b-a3b-gsq-rco-q3k/") != std::string::npos;
 }
 
+// Scope 3 skips split synchronization on narrow target graphs. On SM8850
+// with GSQ-RCO Q3_K this can corrupt later replies during DFlash verification.
+// Scope 0 waits at backend boundaries while keeping each split batched.
+inline void apply_qwen4_target_sync_default(ScopedEnvGuard & guard, bool gsq_sm8850) {
+    guard.set_if_unset("LLAMA_Q4_TARGET_SYNC_SCOPE", gsq_sm8850 ? "0" : "3");
+}
+
 inline bool use_q2k_layer_defaults(int64_t layer0_bytes, bool gsq_q3k) {
     return !gsq_q3k && layer0_bytes > 0 && layer0_bytes < 300LL * 1024 * 1024;
 }

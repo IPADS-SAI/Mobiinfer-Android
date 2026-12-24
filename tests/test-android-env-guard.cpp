@@ -37,6 +37,22 @@ static bool env_equals(const char * name, const char * expected) {
     return v != nullptr && std::strcmp(v, expected) == 0;
 }
 
+static void test_qwen4_target_sync_default() {
+    constexpr const char * scope = "LLAMA_Q4_TARGET_SYNC_SCOPE";
+    mobiinfer::ScopedEnvGuard outer;
+    outer.unset(scope);
+    for (bool gsq_sm8850 : {true, false}) {
+        mobiinfer::ScopedEnvGuard runtime;
+        mobiinfer::apply_qwen4_target_sync_default(runtime, gsq_sm8850);
+        CHECK(env_equals(scope, gsq_sm8850 ? "0" : "3"), "target sync follows the device and model profile");
+    }
+    CHECK(env_equals(scope, nullptr), "target sync default ends with the runtime");
+    outer.set(scope, "2");
+    mobiinfer::ScopedEnvGuard runtime;
+    mobiinfer::apply_qwen4_target_sync_default(runtime, true);
+    CHECK(env_equals(scope, "2"), "honor explicit target sync override");
+}
+
 static void test_idle_snapshot_precision() {
     constexpr const char * compact = "LLAMA_KV_OFFLOAD_IDLE_COMPACT";
     mobiinfer::ScopedEnvGuard outer;
@@ -1148,6 +1164,7 @@ static void test_android_cache_ram_mib_policy() {
 }
 
 int main() {
+    test_qwen4_target_sync_default();
     test_idle_snapshot_precision();
     test_set_and_restore_absent_env();
     test_overwrite_and_restore_existing_env();

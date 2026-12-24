@@ -2151,7 +2151,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
                 }
                 set_default_env("LLAMA_Q4_FUSED_RS_VERIFY", "2");
                 set_default_env("LLAMA_Q4_RS_HOST_BUFFER", "1");
-                set_default_env("LLAMA_Q4_TARGET_SYNC_SCOPE", "3");
+                mobiinfer::apply_qwen4_target_sync_default(env, gsq_sm8850);
                 if (probe.low_ram_slimming && p.speculative.draft.n_max >= 2 && !p.speculative.draft.ddtree_enabled) {
                     set_default_env("LLAMA_GDN_DEFERRED_COMMIT", "1");
                 }
