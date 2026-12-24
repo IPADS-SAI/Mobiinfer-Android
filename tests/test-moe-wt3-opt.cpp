@@ -1028,6 +1028,11 @@ static void test_adaptive_speculative_controller() {
         constexpr int64_t kGiB = 1024LL * 1024LL * 1024LL;
         const auto wm16 = resolve_default_chunk_watermarks(15LL * kGiB, /*kv_streaming=*/false);
         assert(wm16.shrink_low_mb == 1200 && wm16.grow_high_mb == 1550 && wm16.shrink_low_mb < wm16.grow_high_mb);
+        const auto q3k16 = resolve_default_chunk_watermarks(15LL * kGiB, false, true);
+        assert(q3k16.shrink_low_mb == 1600 && q3k16.grow_high_mb == 1950);
+        assert(resolve_default_chunk_watermarks(15LL * kGiB, true, true).grow_high_mb == 2400);
+        assert(resolve_default_chunk_watermarks(11LL * kGiB, false, true).shrink_low_mb == 950);
+        assert(resolve_default_chunk_watermarks(23LL * kGiB, false, true).shrink_low_mb == 1200);
         const auto wm16_stream = resolve_default_chunk_watermarks(15LL * kGiB, /*kv_streaming=*/true);
         assert(wm16_stream.shrink_low_mb == 1600 && wm16_stream.grow_high_mb == 2400);
 

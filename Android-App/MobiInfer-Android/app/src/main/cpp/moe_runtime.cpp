@@ -2294,7 +2294,11 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         // so init prealloc, progressive boot, and post-load/post-generate pressure recovery
         // share one ZRAM-safe floor above OEM lmkd thresholds. Explicit user/prop overrides win
         // while preserving strict shrink_low < grow_high hysteresis on partial overrides.
-        const auto wm = mobiinfer::resolve_default_chunk_watermarks(phys_bytes, probe.kv_streaming);
+        const bool reserve_q3k_prefill = shared_pf_dec_pool_on && qwen4 && memory_budget_mb >= 12000 &&
+            model.find("/qwen4-35b-a3b-gsq-rco-q3k/") != std::string::npos &&
+            mobiinfer::android_prop_get("ro.soc.model") == "SM8850";
+        const auto wm = mobiinfer::resolve_default_chunk_watermarks(
+            phys_bytes, probe.kv_streaming, reserve_q3k_prefill);
         const bool has_low  = mobiinfer::android_env_is_set("LLAMA_MOE_CHUNK_SHRINK_LOW_MB");
         const bool has_high = mobiinfer::android_env_is_set("LLAMA_MOE_CHUNK_GROW_HIGH_MB");
         int32_t eff_low  = wm.shrink_low_mb;
