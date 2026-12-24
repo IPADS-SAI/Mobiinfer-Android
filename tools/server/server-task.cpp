@@ -1969,6 +1969,17 @@ json server_task_result_ensure_mmproj::to_json() {
 }
 
 //
+// server_task_result_set_image_token_limits
+//
+
+json server_task_result_set_image_token_limits::to_json() {
+    return json {
+        { "success",      ok },
+        { "applied_live", applied_live },
+    };
+}
+
+//
 // server_prompt_cache
 //
 size_t server_prompt_cache::size() const {

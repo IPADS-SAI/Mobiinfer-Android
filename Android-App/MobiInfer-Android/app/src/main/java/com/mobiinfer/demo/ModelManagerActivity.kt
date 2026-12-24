@@ -201,6 +201,7 @@ class ModelManagerActivity : AppCompatActivity() {
         setupLocalApiSettings()
         setupModelList()
         setupOrphanedModelStorage()
+        setupVisionResolution()
         setupImageScale()
         setupMemoryBudget()
         setupElasticResize()
@@ -1881,6 +1882,32 @@ class ModelManagerActivity : AppCompatActivity() {
         findViewById<MaterialButton>(R.id.btn_open_debug_logs).setOnClickListener {
             if (!DebugLogBridge.open(this)) {
                 Toast.makeText(this, R.string.debug_logs_unavailable, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun setupVisionResolution() {
+        val valueView = findViewById<TextView>(R.id.tv_vision_res_value)
+        val hintView = findViewById<TextView>(R.id.tv_vision_res_hint)
+        val presetButtons: List<Pair<VisionResolutionPreset, MaterialButton>> = listOf(
+            VisionResolutionPreset.FAST to findViewById(R.id.btn_vision_res_256),
+            VisionResolutionPreset.BALANCED to findViewById(R.id.btn_vision_res_512),
+            VisionResolutionPreset.HIGH_RES to findViewById(R.id.btn_vision_res_1024),
+        )
+
+        fun renderPreset(activePreset: VisionResolutionPreset) {
+            valueView.text = VisionResolutionPreset.formatValueLabel(this, activePreset)
+            hintView.setText(VisionResolutionPreset.hintResId(activePreset))
+            for ((preset, button) in presetButtons) {
+                styleContextPresetButton(button, preset == activePreset)
+            }
+        }
+
+        renderPreset(LlamaEngine.getVisionResolutionPreset(this))
+        for ((preset, button) in presetButtons) {
+            button.setOnClickListener {
+                val applied = LlamaEngine.setVisionResolutionPreset(this, preset)
+                renderPreset(applied)
             }
         }
     }

@@ -116,6 +116,17 @@
     <string name="image_scale_value">%.1f×</string>
     <string name="image_scale_min">0.1×</string>
     <string name="image_scale_max">1.0×</string>
+    <string name="vision_res_title">视觉分辨率</string>
+    <string name="vision_res_description">控制单张图片编码的视觉 Token 上限；512 可提速约 2×，256 可提速约 3.5×，1024 适合文档与小字 OCR。实时生效，无需重载模型。</string>
+    <string name="vision_res_preset_fast">极速 · 256</string>
+    <string name="vision_res_preset_balanced">均衡 · 512</string>
+    <string name="vision_res_preset_high">高清 · 1024</string>
+    <string name="vision_res_tier_fast">极速</string>
+    <string name="vision_res_tier_balanced">均衡</string>
+    <string name="vision_res_tier_high">高清 OCR</string>
+    <string name="vision_res_hint_fast">极速模式（约 3.5× 更快）：适合场景识别与快速问答</string>
+    <string name="vision_res_hint_balanced">均衡模式（约 2× 更快）：日常看图、图表与常规文字兼顾速度与清晰度</string>
+    <string name="vision_res_hint_high">高清 OCR（默认）：保留最大视觉细节，推荐用于文档、截图与密集小字</string>
     <string name="image_info_scaled">原图 %1$d × %2$d · 输入 %3$d × %4$d（%5$d KB）</string>
     <string name="status_uninitialized">未初始化 - 请下载或加载模型</string>
     <string name="status_initializing">正在初始化...</string>

@@ -117,6 +117,17 @@
 <string name="image_scale_value">%.1f×</string>
 <string name="image_scale_min">0.1×</string>
 <string name="image_scale_max">1.0×</string>
+<string name="vision_res_title">Bildauflösung</string>
+<string name="vision_res_description">Begrenzt die Vision-Tokens pro Bild. 512 ist ~2× schneller, 256 ~3,5× schneller, 1024 bewahrt feine Text- und OCR-Details. Wirkt sofort ohne Neuladen.</string>
+<string name="vision_res_preset_fast">Schnell · 256</string>
+<string name="vision_res_preset_balanced">Ausgew. · 512</string>
+<string name="vision_res_preset_high">HD · 1024</string>
+<string name="vision_res_tier_fast">Schnell</string>
+<string name="vision_res_tier_balanced">Ausgewogen</string>
+<string name="vision_res_tier_high">HD OCR</string>
+<string name="vision_res_hint_fast">Schnell (~3,5× schneller): ideal für schnelle Szenenerkennung und Fragen</string>
+<string name="vision_res_hint_balanced">Ausgewogen (~2× schneller): schnell und klar für Alltagsfotos und Diagramme</string>
+<string name="vision_res_hint_high">HD OCR (Standard): maximale Details für Dokumente, Screenshots und kleinen Text</string>
 <string name="image_info_scaled">Original %1$d × %2$d · Eingabe %3$d × %4$d (%5$d KB)</string>
 <string name="status_uninitialized">Nicht initialisiert — Modell herunterladen oder laden</string>
 <string name="status_initializing">Wird initialisiert…</string>

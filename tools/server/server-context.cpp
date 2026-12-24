@@ -3703,7 +3703,7 @@ private:
                                     mparams.print_timings    = false;
                                     mparams.n_threads        = params_base.cpuparams.n_threads;
                                     mparams.flash_attn_type  = params_base.flash_attn_type;
-                                    mparams.warmup           = params_base.warmup;
+                                    mparams.warmup           = deferred_mmproj.warmup;
                                     mparams.image_min_tokens = deferred_mmproj.image_min_tokens > 0
                                         ? deferred_mmproj.image_min_tokens
                                         : params_base.image_min_tokens;
@@ -3832,6 +3832,40 @@ private:
                     res->ok          = true;
                     res->allow_image = allow_img;
                     res->allow_audio = allow_aud;
+                    queue_results.send(std::move(res));
+                    queue_tasks.pop_deferred_task(-2);
+                } break;
+            case SERVER_TASK_TYPE_SET_IMAGE_TOKEN_LIMITS:
+                {
+                    if (!are_all_slots_idle()) {
+                        SRV_DBG("slots busy, deferring SET_IMAGE_TOKEN_LIMITS task, id_task = %d\n", task.id);
+                        queue_tasks.defer(std::move(task));
+                        break;
+                    }
+
+                    const int next_min = task.image_token_limits.min_tokens;
+                    const int next_max = task.image_token_limits.max_tokens;
+                    params_base.image_min_tokens = next_min;
+                    params_base.image_max_tokens = next_max;
+                    if (deferred_mmproj_configured.load(std::memory_order_acquire)) {
+                        deferred_mmproj.image_min_tokens = next_min;
+                        deferred_mmproj.image_max_tokens = next_max;
+                    }
+                    bool applied_live = false;
+                    if (mctx != nullptr) {
+                        mtmd_set_image_token_limits(mctx, next_min, next_max);
+                        if (prompt_cache) {
+                            prompt_cache->states.clear();
+                        }
+                        applied_live = true;
+                    }
+                    SRV_INF("updated image token limits: min=%d max=%d (live_mctx=%d)\n",
+                            next_min, next_max, applied_live ? 1 : 0);
+
+                    auto res = std::make_unique<server_task_result_set_image_token_limits>();
+                    res->id           = task.id;
+                    res->ok           = true;
+                    res->applied_live = applied_live;
                     queue_results.send(std::move(res));
                     queue_tasks.pop_deferred_task(-2);
                 } break;
