@@ -723,4 +723,5 @@
     <string name="error_native_load_model">Modellgewichte (Fehlercode %1$d)</string>
     <string name="error_native_load_vision">Bildmodellgewichte (Fehlercode %1$d)</string>
     <string name="error_native_prepare">Ressourcenvorbereitung (Fehlercode %1$d)</string>
+    <string name="conversation_storage_error">Chat konnte nicht geöffnet oder gespeichert werden. Prüfe den freien Speicherplatz und versuche es erneut.</string>
 </resources>

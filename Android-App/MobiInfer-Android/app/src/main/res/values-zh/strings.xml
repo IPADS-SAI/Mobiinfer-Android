@@ -779,4 +779,5 @@
     <string name="error_native_load_model">模型权重（错误码 %1$d）</string>
     <string name="error_native_load_vision">视觉权重（错误码 %1$d）</string>
     <string name="error_native_prepare">资源准备（错误码 %1$d）</string>
+    <string name="conversation_storage_error">无法打开或保存对话，请检查剩余存储空间后重试。</string>
 </resources>

@@ -246,11 +246,15 @@ object LocaleManager {
         return Locale.forLanguageTag(active.tag)
     }
 
-    /** Resolve service strings using the same locale as the app's activities. */
-    fun localizedContext(context: Context): Context {
+    internal fun currentResourceLocale(context: Context): Locale {
         val osLocale = readOsAppLocale(context)
         val locales = systemLocales()
-        val targetLocale = resourceLocale(currentDecision(context, osLocale, locales), osLocale, locales)
+        return resourceLocale(currentDecision(context, osLocale, locales), osLocale, locales)
+    }
+
+    /** Resolve service strings using the same locale as the app's activities. */
+    fun localizedContext(context: Context): Context {
+        val targetLocale = currentResourceLocale(context)
         val config = android.content.res.Configuration(context.resources.configuration)
         config.setLocale(targetLocale)
         return context.createConfigurationContext(config)

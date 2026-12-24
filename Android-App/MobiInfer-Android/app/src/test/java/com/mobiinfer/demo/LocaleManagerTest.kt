@@ -398,6 +398,9 @@ class LocaleManagerTest {
 
     @Test
     fun localeSyncDelegateDetectsLocaleDriftAndPendingColdStartFlag() {
+        assertTrue(LocaleSyncDelegate.shouldRecreate(serviceTag("zh-CN"), serviceTag("zh-TW"), false))
+        assertTrue(LocaleSyncDelegate.shouldRecreate(serviceTag("zh-Hant"), serviceTag("zh-Hans"), false))
+        assertFalse(LocaleSyncDelegate.shouldRecreate(serviceTag("zh-TW"), serviceTag("zh-TW"), false))
         assertFalse(LocaleSyncDelegate.shouldRecreate(null, "en", false))
         assertFalse(LocaleSyncDelegate.shouldRecreate("en", "en", false))
         assertTrue(LocaleSyncDelegate.shouldRecreate("en", "zh", false))

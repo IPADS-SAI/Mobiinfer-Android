@@ -21,7 +21,7 @@ internal class LocaleSyncDelegate(
         private set
 
     fun onCreate(activity: Activity) {
-        createdWithTag = LocaleManager.currentLanguage(activity).tag
+        createdWithTag = LocaleManager.currentResourceLocale(activity).toLanguageTag()
     }
 
     /**
@@ -67,7 +67,7 @@ internal class LocaleSyncDelegate(
     private fun syncIfChanged(activity: Activity): Boolean {
         if (isLocaleRestart) return true
         LocaleManager.syncOsLocaleIfNeeded(activity)
-        val currentTag = LocaleManager.currentLanguage(activity).tag
+        val currentTag = LocaleManager.currentResourceLocale(activity).toLanguageTag()
         val needsRecreate = shouldRecreate(
             createdWithTag = createdWithTag,
             currentTag = currentTag,
