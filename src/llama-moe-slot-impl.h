@@ -3,7 +3,8 @@
 // Internal implementation header for llama_moe_slot_runtime.
 // Shared across the modular compilation units:
 //   - src/llama-moe-slot.cpp          (lifecycle, decode process(), public C++ API)
-//   - src/llama-moe-slot-io.cpp       (I/O thread pool, affinity, O_DIRECT/preadv, lookahead prefetch)
+//   - src/llama-moe-slot-io.cpp       (I/O thread pool, affinity, O_DIRECT/preadv, wave install)
+//   - src/llama-moe-slot-prefetch.cpp (background lookahead_expert_prefetch worker & queue)
 //   - src/llama-moe-slot-arena.cpp    (window arena, decode tensor binding, fixedva, resize, k8_reclaim)
 //   - src/llama-moe-slot-pool.cpp     (chunk_paging, chunk_pool_groups, global_pool, shared_pf_routes)
 //   - src/llama-moe-slot-pressure.cpp (pressure_step, slab_experiment, baseless_pool, release/restore)
@@ -120,6 +121,17 @@ extern std::atomic<bool> g_o_direct_ok;
 
 void moe_set_io_demand_priority(bool enabled);
 void moe_configure_io_worker_thread(const char * thread_name, bool pin_non_prime, int io_nice);
+
+// Thread-local wave unit count hint for sub-expert split selection.
+extern thread_local int tl_io_wave_units;
+
+struct scoped_wave_units {
+    int prev;
+    explicit scoped_wave_units(int units) : prev(tl_io_wave_units) {
+        tl_io_wave_units = std::max(1, units);
+    }
+    ~scoped_wave_units() { tl_io_wave_units = prev; }
+};
 
 // Optional persistent helpers avoid pthread creation for every MoE layer.
 // Each caller owns a pool; prefetch never competes with main-path jobs here.
