@@ -483,11 +483,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             // Fresh launch: always begin a new conversation.  It stays a draft
             // (not in the history list) until the user actually sends something.
-            openConversation(
-                ConversationStore.newDraftId(),
-                restoreContext = false,
-                isFreshDraft = true
-            )
+            openFreshDraft()
         }
 
         setupClickListeners()
@@ -1072,8 +1068,13 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun startNewConversation() {
+    // The fresh-draft path owns the engine reset, including after the last deletion.
+    private fun openFreshDraft() {
         openConversation(ConversationStore.newDraftId(), restoreContext = false, isFreshDraft = true)
+    }
+
+    private fun startNewConversation() {
+        openFreshDraft()
         drawerLayout.closeDrawers()
     }
 
@@ -1149,12 +1150,7 @@ class MainActivity : AppCompatActivity() {
                 if (nextId != null) {
                     openConversation(nextId, restoreContext = true)
                 } else {
-                    openConversation(
-                        ConversationStore.newDraftId(),
-                        restoreContext = false,
-                        isFreshDraft = true,
-                    )
-                    clearEngineContext()
+                    openFreshDraft()
                 }
             },
             onDeletedOther = ::refreshConversationList,
