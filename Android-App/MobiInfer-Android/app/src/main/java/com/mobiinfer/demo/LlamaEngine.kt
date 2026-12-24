@@ -763,6 +763,8 @@ class LlamaEngine private constructor(
     @Volatile
     private var hasBenchmarkRuntimeOverride: Boolean = false
     @Volatile
+    private var pendingNativeVideoPrefill: Boolean = false
+    @Volatile
     private var nativeHistorySyncedWithBridge: Boolean = true
     @Volatile
     private var lastServerTurnMetrics: ServerFirstChatBridge.TurnPerformanceMetrics? = null
@@ -1294,6 +1296,7 @@ class LlamaEngine private constructor(
                     pathToMmproj != null &&
                     File(pathToMmproj).let { it.isFile && it.length() > 0L && it.canRead() }
                 hasBenchmarkRuntimeOverride = hasBenchmarkRuntimeJson(pathToModel)
+                pendingNativeVideoPrefill = false
                 serverFirstBridge.reset(clearSystemPrompt = true, clearToolSchemas = true)
                 pendingNativeImages.clear()
                 lastServerTurnMetrics = null
@@ -1877,6 +1880,7 @@ class LlamaEngine private constructor(
                 }
                 onProgress(idx + 1, frames.size)
             }
+            pendingNativeVideoPrefill = true
             Log.i(TAG, "Video frames prefilled successfully")
         } finally {
             if (needSliceOverride) {
@@ -1913,6 +1917,7 @@ class LlamaEngine private constructor(
             appliedSystemPrompt = null
             serverFirstBridge.reset(clearSystemPrompt = true, clearToolSchemas = false)
             pendingNativeImages.clear()
+            pendingNativeVideoPrefill = false
             lastServerTurnMetrics = null
             nativeHistorySyncedWithBridge = true
             _readyForSystemPrompt = true
@@ -1934,6 +1939,7 @@ class LlamaEngine private constructor(
         appliedSystemPrompt = null
         serverFirstBridge.reset(clearSystemPrompt = true, clearToolSchemas = true)
         pendingNativeImages.clear()
+        pendingNativeVideoPrefill = false
         lastServerTurnMetrics = null
         nativeHistorySyncedWithBridge = true
         val template = try {
@@ -2078,6 +2084,7 @@ class LlamaEngine private constructor(
         }
         serverFirstBridge.restoreTurns(bridgeRestore)
         pendingNativeImages.clear()
+        pendingNativeVideoPrefill = false
         lastServerTurnMetrics = null
         nativeHistorySyncedWithBridge = true
         Log.i(TAG, "Restored conversation: ${turns.size} turns, ${images.size} images")
@@ -2363,6 +2370,7 @@ class LlamaEngine private constructor(
             hasPendingOrHistoryImages = hasAnyImages,
             visionLoadedOnServer = visionLoadedOnServer,
             hasDeferredVisionOnServer = deferredVisionRegisteredOnServer,
+            hasPendingVideoPrefill = pendingNativeVideoPrefill,
         )
 
         if (useServerFirst) {
@@ -2476,10 +2484,14 @@ class LlamaEngine private constructor(
             if (loadedModelIsMoe && !nativeHistorySyncedWithBridge && serverFirstBridge.hasCommittedTurns()) {
                 syncBridgeHistoryToNativeLocked()
                 for (imgBytes in pendingNativeImages) {
-                    prefillImage(imgBytes, imgBytes.size)
+                    val imgRc = prefillImage(imgBytes, imgBytes.size)
+                    if (imgRc != 0) {
+                        throw IllegalStateException("Failed to replay pending image after history sync (code: $imgRc)")
+                    }
                 }
             }
             pendingNativeImages.clear()
+            pendingNativeVideoPrefill = false
 
             processUserPrompt(message, effectivePredictLength).let { result ->
                 if (result != 0) {
@@ -2976,6 +2988,7 @@ class LlamaEngine private constructor(
         visionLoadedOnServer = false
         deferredVisionRegisteredOnServer = false
         hasBenchmarkRuntimeOverride = false
+        pendingNativeVideoPrefill = false
         appliedImageMinTokens = Int.MIN_VALUE
         appliedImageMaxTokens = Int.MIN_VALUE
         serverFirstBridge.reset(clearSystemPrompt = true, clearToolSchemas = true)
