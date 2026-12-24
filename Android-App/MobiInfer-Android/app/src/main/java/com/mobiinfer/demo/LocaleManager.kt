@@ -72,23 +72,12 @@ object LocaleManager {
     )
 
     /**
-     * Returns `true` when Android's native resource resolution for [systemLocale]
-     * already selects the matching `res/values*` directory (`values/` for `zh`,
-     * `values-en/` for `en`, `values-de/` for `de`) without needing an explicit
-     * per-app locale override. Other OS locales (e.g. `fr`, `ja`, `es`) would
-     * otherwise fall back to `values/` (Chinese) instead of English.
-     */
-    internal fun isNativeResourceLocale(systemLocale: Locale): Boolean {
-        val lang = systemLocale.language.trim().lowercase(Locale.ROOT)
-        return lang == "zh" || lang == "en" || lang == "de"
-    }
-
-    /**
      * Resolves the default app language from the OS locale when the user has
      * never picked an explicit in-app language override: any Chinese locale
      * (`zh`, `zh-CN`, `zh-TW`, `zh-HK`, `zh-Hans`, `zh-Hant`) maps to [AppLanguage.ZH],
      * any German locale (`de`, `de-DE`, `de-AT`, `de-CH`) maps to [AppLanguage.DE],
-     * and all other locales default to [AppLanguage.EN].
+     * and all other locales default to [AppLanguage.EN] (which matches the default
+     * `res/values/` resource bucket natively).
      */
     fun resolveDefaultLanguage(systemLocale: Locale): AppLanguage {
         return when (systemLocale.language.trim().lowercase(Locale.ROOT)) {
@@ -109,15 +98,19 @@ object LocaleManager {
      * Reconciles saved in-app preferences against the Android 13+ platform
      * per-app locale (`android.app.LocaleManager.applicationLocales`).
      *
+     * Because `res/values/` is English, `res/values-zh/` is Chinese, and
+     * `res/values-de/` is German, every OS locale (including unsupported ones
+     * like `fr` or `ja`) resolves natively without needing an explicit platform
+     * override when the user has not chosen an in-app language.
+     *
      * Handles:
      * - External changes made in OS Settings → Apps → Languages or via
      *   `adb shell cmd locale set-app-locale` (takes precedence over stale prefs).
      * - External resets to "System default" in OS Settings (clears saved override).
      * - Upgrades from pre-`localeConfig` builds that saved an in-app override in
      *   prefs while the OS per-app locale remained empty (migrates it to OS).
-     * - Following OS system-language changes seamlessly when no explicit user
-     *   override is set, while still mapping unsupported OS locales (`fr`, `ja`, ...)
-     *   to English instead of falling back to Chinese `values/`.
+     * - Upgrades from legacy Chinese-default builds that auto-pushed `"en"` to
+     *   OS per-app locale without a user override (clears it back to System default).
      */
     internal fun reconcile(
         savedTag: String?,
@@ -152,23 +145,15 @@ object LocaleManager {
         }
 
         // 2. External reset to "System default" in OS Settings (we previously wrote a
-        //    per-app locale, and the OS store is now empty).
+        //    per-app locale, and the OS store is now empty). Because `res/values/` is
+        //    English, all OS locales resolve natively without re-applying an override.
         if (osAppLocale == null && lastApplied != null) {
-            return if (isNativeResourceLocale(systemLocale)) {
-                ReconcileDecision(
-                    activeLanguage = defaultLang,
-                    updatedSavedTag = null,
-                    updatedLastAppliedOsTag = null,
-                    targetOsTagToApply = null,
-                )
-            } else {
-                ReconcileDecision(
-                    activeLanguage = defaultLang,
-                    updatedSavedTag = null,
-                    updatedLastAppliedOsTag = defaultLang.tag,
-                    targetOsTagToApply = defaultLang.tag,
-                )
-            }
+            return ReconcileDecision(
+                activeLanguage = defaultLang,
+                updatedSavedTag = null,
+                updatedLastAppliedOsTag = null,
+                targetOsTagToApply = null,
+            )
         }
 
         // 3. Fresh launch or upgrade from an older build where OS per-app locale was never set.
@@ -181,21 +166,12 @@ object LocaleManager {
                     targetOsTagToApply = saved.tag,
                 )
             }
-            return if (isNativeResourceLocale(systemLocale)) {
-                ReconcileDecision(
-                    activeLanguage = defaultLang,
-                    updatedSavedTag = null,
-                    updatedLastAppliedOsTag = null,
-                    targetOsTagToApply = null,
-                )
-            } else {
-                ReconcileDecision(
-                    activeLanguage = defaultLang,
-                    updatedSavedTag = null,
-                    updatedLastAppliedOsTag = defaultLang.tag,
-                    targetOsTagToApply = defaultLang.tag,
-                )
-            }
+            return ReconcileDecision(
+                activeLanguage = defaultLang,
+                updatedSavedTag = null,
+                updatedLastAppliedOsTag = null,
+                targetOsTagToApply = null,
+            )
         }
 
         // 4. osAppLocale != null && osAppLocale == lastApplied (no external OS change).
@@ -208,22 +184,14 @@ object LocaleManager {
             )
         }
 
-        // No explicit user override: follow current OS system locale seamlessly.
-        return if (isNativeResourceLocale(systemLocale)) {
-            ReconcileDecision(
-                activeLanguage = defaultLang,
-                updatedSavedTag = null,
-                updatedLastAppliedOsTag = null,
-                targetOsTagToApply = "",
-            )
-        } else {
-            ReconcileDecision(
-                activeLanguage = defaultLang,
-                updatedSavedTag = null,
-                updatedLastAppliedOsTag = defaultLang.tag,
-                targetOsTagToApply = if (osAppLocale == defaultLang) null else defaultLang.tag,
-            )
-        }
+        // No explicit user override (e.g. upgrading from a legacy build that
+        // auto-wrote "en" for an unsupported OS locale): clear back to System default.
+        return ReconcileDecision(
+            activeLanguage = defaultLang,
+            updatedSavedTag = null,
+            updatedLastAppliedOsTag = null,
+            targetOsTagToApply = "",
+        )
     }
 
     fun currentLanguage(context: Context): AppLanguage {

@@ -217,8 +217,7 @@ class MainActivity : AppCompatActivity() {
     private var lastDownloadUiAt = 0L
     private var messageIdCounter = 1L
     private val messages = mutableListOf<ChatMessage>()
-    private var createdWithLocale: String? = null
-    private var isLocaleRestart = false
+    private val localeSync = LocaleSyncDelegate()
     private var engineStateObserverJob: Job? = null
     private var localApiCapsuleObserverJob: Job? = null
     private var isActivityResumed = false
@@ -386,7 +385,7 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         activeInstanceCount++
-        createdWithLocale = LocaleManager.currentLanguage(this).tag
+        localeSync.onCreate(this)
 
         // Roll an outdated stored selection forward to the shipped default
         // (MiniCPM). Must run before anything reads getSelectedModel().
@@ -1126,10 +1125,7 @@ class MainActivity : AppCompatActivity() {
                     languages.indexOf(LocaleManager.currentLanguage(this))
                 ) { dialog, which ->
                     dialog.dismiss()
-                    if (languages[which] != LocaleManager.currentLanguage(this)) {
-                        isLocaleRestart = true
-                        LocaleManager.setLanguageAndRestart(this, languages[which])
-                    }
+                    localeSync.switchLanguage(this, languages[which])
                 }
                 .show()
         }
@@ -1199,11 +1195,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun expectedChatSystemPrompt(): String {
         val ctx = applicationContext
-        val locale = LocaleManager.currentLanguage(ctx).tag
+        val language = LocaleManager.currentLanguage(ctx)
         val toolEnabled = LlamaEngine.isImageToolEnabled(ctx)
         if (!toolEnabled) return ""
         return SystemPrompts.systemMessage(
-            isChinese = locale.startsWith("zh"),
+            language = language,
             toolEnabled = toolEnabled,
             defaultWidth = LlamaEngine.getImageGenWidth(ctx),
             defaultHeight = LlamaEngine.getImageGenHeight(ctx),
@@ -1869,7 +1865,8 @@ class MainActivity : AppCompatActivity() {
                 CriticalLog.log("image", "generate end: seed=$usedSeed, native heap ${ImageStackLifecycleCoordinator.nativeHeapMb()} MB")
                 if (token != imageGenerationToken) return@launch
                 if (usedSeed == null) {
-                    failImageResult(resultId, imageEngine.lastError ?: getString(R.string.image_generate_failed))
+                    val appError = AppErrorFormatter.classifyImageGenError(imageEngine.lastError, isInit = false)
+                    failImageResult(resultId, AppErrorFormatter.format(this@MainActivity, appError, includeDetail = true))
                     return@launch
                 }
 
@@ -1887,7 +1884,15 @@ class MainActivity : AppCompatActivity() {
             } catch (e: Exception) {
                 Log.e(TAG, "Image generation failed", e)
                 if (token == imageGenerationToken) {
-                    failImageResult(resultId, e.message ?: getString(R.string.image_generate_failed))
+                    failImageResult(
+                        resultId,
+                        AppErrorFormatter.formatThrowable(
+                            context = this@MainActivity,
+                            throwable = e,
+                            fallbackRes = R.string.image_generate_failed,
+                            includeDetail = true,
+                        ),
+                    )
                 }
             } finally {
                 drawUi?.stop()
@@ -2235,7 +2240,8 @@ class MainActivity : AppCompatActivity() {
         chatAdapter.showPendingReply(aiMsgId, waiting = false)
         CriticalLog.log("image", "tool generate end: seed=$usedSeed, native heap ${ImageStackLifecycleCoordinator.nativeHeapMb()} MB")
         if (usedSeed == null) {
-            failImageResult(resultId, imageEngine.lastError ?: getString(R.string.image_generate_failed))
+            val appError = AppErrorFormatter.classifyImageGenError(imageEngine.lastError, isInit = false)
+            failImageResult(resultId, AppErrorFormatter.format(this@MainActivity, appError, includeDetail = true))
             return false
         }
         finishImageResult(resultId, outFile.absolutePath, request, usedSeed, (SystemClock.elapsedRealtime() - startNs))
@@ -3973,15 +3979,7 @@ class MainActivity : AppCompatActivity() {
             localApiStatusCapsule.setActivityResumed(true)
         }
         updateDmaPaceMode(resumed = true)
-        LocaleManager.syncOsLocaleIfNeeded(this)
-        val currentTag = LocaleManager.currentLanguage(this).tag
-        val needsLocaleRecreate = LocaleManager.consumePendingColdStartRecreate() ||
-            (createdWithLocale != null && createdWithLocale != currentTag)
-        if (needsLocaleRecreate) {
-            isLocaleRestart = true
-            LocaleManager.recreateSeamlessly(this)
-            return
-        }
+        if (localeSync.syncOnResume(this)) return
         // Re-check: if the model was switched to a TTS model while this
         // activity was in the background, redirect to TtsActivity.
         if (shouldRedirectToTts()) {
@@ -4212,7 +4210,7 @@ class MainActivity : AppCompatActivity() {
                 activeInstancesAfterDecrement = remaining,
                 isFinishing = isFinishing,
                 isChangingConfigurations = isChangingConfigurations,
-                isLocaleRestart = isLocaleRestart,
+                isLocaleRestart = localeSync.isLocaleRestart,
             ) && ::engine.isInitialized
         ) {
             engine.destroy()

@@ -56,7 +56,12 @@ internal object ChatDialogs {
     ) {
         if (activity.isDestroyed || activity.isFinishing) return
         val input = EditText(activity).apply {
-            setText(meta.title)
+            setText(
+                ConversationStore.displayTitle(
+                    meta,
+                    activity.getString(R.string.default_conversation_title),
+                )
+            )
             setHint(R.string.rename_conversation_hint)
             setSelection(text.length)
         }

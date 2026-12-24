@@ -301,6 +301,7 @@ android {
     androidResources {
         noCompress.add("gguf")
         noCompress.add("bin")
+        localeFilters += listOf("en", "zh", "de")
     }
 
     packaging {

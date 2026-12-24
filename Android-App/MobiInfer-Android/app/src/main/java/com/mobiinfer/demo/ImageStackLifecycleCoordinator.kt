@@ -238,7 +238,8 @@ internal class ImageStackLifecycleCoordinator(
             loadedImageSessionKey = requestedSessionKey
         } else {
             Log.e(TAG, "Image model load failed: ${engine.lastError}")
-            lastImagePreparationError = engine.lastError ?: activity.getString(R.string.image_load_failed)
+            val appError = AppErrorFormatter.classifyImageGenError(engine.lastError, isInit = true)
+            lastImagePreparationError = AppErrorFormatter.format(activity, appError, includeDetail = true)
         }
         return if (ok) engine else null
     }

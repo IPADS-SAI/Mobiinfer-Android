@@ -484,9 +484,11 @@ object UpdateChecker {
         val notes = o.optJSONObject("notes") ?: return ""
         val zh = if (notes.isNull("zh")) null else notes.optString("zh")
         val en = if (notes.isNull("en")) null else notes.optString("en")
+        val de = if (notes.isNull("de")) null else notes.optString("de")
         return pickNotesText(
             zhNotes = zh,
             enNotes = en,
+            deNotes = de,
             language = LocaleManager.currentLanguage(context),
         )
     }
@@ -495,13 +497,15 @@ object UpdateChecker {
         zhNotes: String?,
         enNotes: String?,
         language: LocaleManager.AppLanguage,
+        deNotes: String? = null,
     ): String {
         val zh = zhNotes?.trim().orEmpty()
         val en = enNotes?.trim().orEmpty()
+        val de = deNotes?.trim().orEmpty()
         return when (language) {
             LocaleManager.AppLanguage.ZH -> zh.ifEmpty { en }
-            LocaleManager.AppLanguage.EN,
-            LocaleManager.AppLanguage.DE -> en.ifEmpty { zh }
+            LocaleManager.AppLanguage.EN -> en.ifEmpty { zh }
+            LocaleManager.AppLanguage.DE -> de.ifEmpty { en }.ifEmpty { zh }
         }
     }
 }

@@ -49,9 +49,26 @@ object ConversationStore {
     private const val DIR = "conversations"
     private const val INDEX_FILE = "index.json"
     private const val MESSAGES_FILE = "messages.json"
-    private const val DEFAULT_TITLE = "新对话"
+    // Language-neutral sentinel stored on disk for untitled conversations;
+    // resolved to localized `R.string.default_conversation_title` at display time.
+    private const val UNTITLED_SENTINEL = ""
+    // Legacy Chinese default title written by earlier versions; treated as untitled
+    // so existing empty chats localize cleanly after switching app language.
+    private const val LEGACY_UNTITLED_TITLE = "\u65B0\u5BF9\u8BDD"
     private const val TITLE_MAX = 24
     private const val DECODE_MAX_DIM = 1024
+
+    /**
+     * Resolves a stored [ConversationMeta.title] into user-visible text, mapping
+     * blank or legacy untitled sentinels to the localized [defaultTitle].
+     */
+    fun displayTitle(meta: ConversationMeta, defaultTitle: String): String =
+        displayTitle(meta.title, defaultTitle)
+
+    fun displayTitle(storedTitle: String?, defaultTitle: String): String {
+        val trimmed = storedTitle?.trim().orEmpty()
+        return if (trimmed.isEmpty() || trimmed == LEGACY_UNTITLED_TITLE) defaultTitle else trimmed
+    }
 
     /**
      * Single-lane FIFO dispatcher serializing all disk reads and writes on the
@@ -109,7 +126,7 @@ object ConversationStore {
                     conversations.add(
                         ConversationMeta(
                             id = o.getString("id"),
-                            title = o.optString("title", DEFAULT_TITLE),
+                            title = o.optString("title", UNTITLED_SENTINEL),
                             createdAt = o.optLong("createdAt"),
                             updatedAt = o.optLong("updatedAt")
                         )
@@ -152,7 +169,7 @@ object ConversationStore {
             // throw; a single unreadable directory must not abort the rebuild
             // for every other conversation.
             if (runCatching { messages.exists() && messages.isFile }.getOrDefault(false).not()) continue
-            var title = DEFAULT_TITLE
+            var title = UNTITLED_SENTINEL
             var createdAt = runCatching { dir.lastModified() }.getOrDefault(0L)
             var updatedAt = createdAt
             runCatching {
@@ -310,7 +327,7 @@ object ConversationStore {
         val now = System.currentTimeMillis()
         val meta = ConversationMeta(
             id = newDraftId(),
-            title = DEFAULT_TITLE,
+            title = UNTITLED_SENTINEL,
             createdAt = now,
             updatedAt = now
         )
@@ -525,7 +542,7 @@ object ConversationStore {
         if (previous == newJson && i >= 0) return
         file.writeText(newJson)
 
-        val title = autoTitle(messages) ?: index.conversations.getOrNull(i)?.title ?: DEFAULT_TITLE
+        val title = autoTitle(messages) ?: index.conversations.getOrNull(i)?.title ?: UNTITLED_SENTINEL
         val now = System.currentTimeMillis()
         if (i >= 0) {
             index.conversations[i] = index.conversations[i].copy(title = title, updatedAt = now)

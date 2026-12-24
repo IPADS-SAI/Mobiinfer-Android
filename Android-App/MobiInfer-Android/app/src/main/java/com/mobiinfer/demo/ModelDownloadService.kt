@@ -148,7 +148,11 @@ class ModelDownloadService : Service() {
                     val reason = if (DownloadCleanupHelper.isOutOfSpaceError(e)) {
                         getString(R.string.download_failed_out_of_space)
                     } else {
-                        e.message ?: e::class.java.simpleName
+                        AppErrorFormatter.formatThrowable(
+                            context = this@ModelDownloadService,
+                            throwable = e,
+                            fallbackRes = R.string.download_failed_generic,
+                        )
                     }
                     ModelDownloadController.markFailed(modelId, reason)
                     updateNotification(getString(R.string.download_failed, reason))

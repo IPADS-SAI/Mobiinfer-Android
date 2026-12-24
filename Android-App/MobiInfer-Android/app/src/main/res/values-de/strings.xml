@@ -88,7 +88,7 @@
 <string name="suggestion_2_text">Schreibe ein kurzes Gedicht über den Frühling.</string>
 <string name="model_management">Modellverwaltung</string>
 <string name="image_scale_title">Bildskalierung</string>
-<string name="image_scale_description">Bildabmessungen vor der Eingabe ins Modell ändern. Die Chat-Vorschau bleibt im Original.</string>
+<string name="image_scale_description">Nur für Vision-Modelle: Skaliert Bildabmessungen vor der Eingabe (Chat-Vorschau bleibt im Original). Höhere Werte erhalten mehr Details, erzeugen aber mehr Bild-Tokens und höhere Latenz.</string>
 <string name="image_scale_value">%.1f×</string>
 <string name="image_scale_min">0.1×</string>
 <string name="image_scale_max">1.0×</string>
@@ -293,7 +293,7 @@
 <string name="dma_pacing_enabled_toast">Anti-Ruckel-Modus aktiviert (sofort wirksam)</string>
 <string name="dma_pacing_disabled_toast">Auf maximale Vordergrund-Geschwindigkeit umgestellt</string>
 <string name="context_size_title">Kontextlänge</string>
-<string name="context_size_description">Der Kontext umfasst Prompt, Verlauf, Bilder und Antwort. Standard sind 16K Token. Das Maximum hängt von Modell, Chipsatz und Geräte-RAM ab. Längere Kontexte verbrauchen mehr Speicher und können das Laden des Modells verhindern.</string>
+<string name="context_size_description">Der Kontext umfasst Prompt, Verlauf, Bilder und Antwort. Standard sind 16K Token. Das Maximum hängt von Modell, Chipsatz und Geräte-RAM ab. Längere Kontexte verbrauchen mehr Speicher und können das Laden des Modells verhindern. Änderungen gelten beim nächsten Laden des Modells.</string>
 <string name="context_size_value">%1$d Token</string>
 <string name="sampling_temp_title">Sampling-Temperatur</string>
 <string name="sampling_temp_description">Steuert die Zufälligkeit der Antworten: 0,0 ist deterministisches Greedy-Decoding, 0,6 ist ausgewogen (Standard), höhere Werte erzeugen kreativere Ausgaben. Wirkt ohne Reload sofort ab der nächsten Antwort.</string>
@@ -486,7 +486,7 @@
 <string name="tool_unloading_model">Wenig Speicher: Das Sprachmodell wird entladen, damit das Bildmodell geladen werden kann…</string>
 <string name="tool_image_done_no_reply">Das Bild ist fertig, aber zum Weiterchatten muss das Sprachmodell neu geladen werden.</string>
 <string name="config_image_tool_title">Chat-Modelle Bilder generieren lassen</string>
-<string name="config_image_tool_description">Fügt dem System-Prompt das Tool generate_image hinzu, damit ein Chat-Modell Text-zu-Bild direkt aufrufen kann. Das Q4-Bildmodell wird bei Bedarf automatisch heruntergeladen.</string>
+<string name="config_image_tool_description">Fügt dem System-Prompt das Tool generate_image hinzu, damit ein Chat-Modell Text-zu-Bild direkt aufrufen kann. Das Q4-Bildmodell wird bei Bedarf automatisch heruntergeladen; bei knappem RAM wird das Chat-Modell vorübergehend entladen und danach wieder geladen.</string>
 <string name="image_param_seed_random"></string>
 <string name="image_param_seed_fixed">Fester Seed – erzeugt dasselbe Bild</string>
 <string name="image_param_seed_use_last">Letzten Seed verwenden (%1$d)</string>
@@ -659,4 +659,19 @@
     <string name="legacy_snapdragon_chip_8_gen_2">Snapdragon 8 Gen 2 / SM8550</string>
     <string name="legacy_snapdragon_chip_8s_gen_3">Snapdragon 8s Gen 3 / SM8635</string>
     <string name="legacy_snapdragon_chip_8_gen_3">Snapdragon 8 Gen 3 / SM8650</string>
+
+    <!-- Missing Krea 2 descriptions + text isolation, dynamic parameter hints, and structured engine errors -->
+    <string name="model_desc_krea2_turbo_q4">Krea 2 Turbo Text-zu-Bild, Q4_K_M 8-Schritt-Distill (Qwen3-VL-4B + Wan 2.1 VAE, ~10 GB)</string>
+    <string name="model_desc_krea2_raw_q4">Krea 2 Raw Text-zu-Bild, Q4_K_M 28 Schritte (höhere Qualität, ~10 GB)</string>
+    <string name="language_toggle_label">DE</string>
+    <string name="image_param_size_hint">Rechenzeit und Speicherbedarf steigen mit der Bildfläche (Breite × Höhe). 512 × 512 ist ein ausgewogener Standard.</string>
+    <string name="image_param_size_hint_large">Hohe Auflösung: Die Erzeugung dauert deutlich länger; bei knappem Speicher wird automatisch gekachelte VAE-Dekodierung genutzt.</string>
+    <string name="image_param_negative_helper_inactive">Wirkt nur bei CFG &gt; 1.0 (aktuell 1.0, daher wird der Negativ-Prompt übersprungen). Ein höheres CFG aktiviert ihn mit zwei DiT-Durchläufen pro Schritt (~2× Zeit).</string>
+    <string name="image_param_negative_helper_active">Aktiv bei CFG &gt; 1.0: Führt pro Schritt einen negativen CFG-Durchlauf aus (~2× Zeit). Leer lassen für unkonditionierte Führung.</string>
+    <string name="config_image_tool_unsupported_npu">Erfordert eine Snapdragon-Hexagon-NPU; lokale Bilderzeugung ist auf dem aktuellen Backend nicht verfügbar.</string>
+    <string name="local_api_lan_warning_with_key">API-Key-Authentifizierung ist aktiv; dennoch nur für vertrauenswürdiges WLAN empfohlen.</string>
+    <string name="error_download_locked_other_process">Dieses Modell wird bereits in einem anderen Prozess heruntergeladen. Bitte später erneut versuchen.</string>
+    <string name="error_native_lib_incompatible">Lokale Inferenzbibliothek konnte nicht geladen werden. Bitte APK und Gerätekompatibilität prüfen.</string>
+    <string name="error_image_generation_cancelled">Bilderzeugung wurde abgebrochen.</string>
+    <string name="download_failed_generic">Download fehlgeschlagen</string>
 </resources>

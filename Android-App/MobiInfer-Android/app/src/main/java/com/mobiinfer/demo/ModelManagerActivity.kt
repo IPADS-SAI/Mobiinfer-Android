@@ -125,6 +125,8 @@ class ModelManagerActivity : AppCompatActivity() {
             }
         }
 
+    private val localeSync = LocaleSyncDelegate()
+
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
         updateWindowOrientation(newConfig)
@@ -132,6 +134,7 @@ class ModelManagerActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        localeSync.onCreate(this)
         pendingDownloadModelId = savedInstanceState?.getString(KEY_PENDING_DOWNLOAD_MODEL_ID)
         setContentView(R.layout.activity_model_manager)
         updateWindowOrientation(resources.configuration)
@@ -221,9 +224,18 @@ class ModelManagerActivity : AppCompatActivity() {
         val panel = findViewById<View>(R.id.settings_local_api_panel)
         val details = findViewById<View>(R.id.local_api_connect_details)
         val portField = findViewById<EditText>(R.id.local_api_port)
+        val keyField = findViewById<EditText>(R.id.local_api_key)
         val lanSwitch = findViewById<MaterialSwitch>(R.id.local_api_lan_switch)
         val thinkingSwitch = findViewById<MaterialSwitch>(R.id.local_api_thinking_switch)
         portField.setText(LlamaEngine.getLocalApiPort(this).toString())
+        keyField.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: android.text.Editable?) {
+                updateLocalApiLanWarningHint()
+            }
+        })
+        updateLocalApiLanWarningHint()
         updatingLocalApiLanSwitch = true
         lanSwitch.isChecked = LlamaEngine.isLocalApiLanEnabled(this)
         updatingLocalApiLanSwitch = false
@@ -596,6 +608,18 @@ class ModelManagerActivity : AppCompatActivity() {
             setText(if (running) R.string.local_api_stop else R.string.local_api_start)
             isEnabled = !localApiBusy
         }
+        updateLocalApiLanWarningHint(running = running)
+    }
+
+    private fun updateLocalApiLanWarningHint(running: Boolean = localApiPort > 0) {
+        val warningView = findViewById<TextView?>(R.id.local_api_lan_warning) ?: return
+        val activeKey = if (running) {
+            if (engine.hasActiveLocalApiKey()) "set" else null
+        } else {
+            findViewById<EditText?>(R.id.local_api_key)?.text?.toString()
+        }
+        val hint = SettingsHintPolicy.resolveLocalApiLanWarning(activeKey)
+        warningView.setText(SettingsHintPolicy.stringRes(hint))
     }
 
     private fun toggleLocalApi() {
@@ -716,6 +740,9 @@ class ModelManagerActivity : AppCompatActivity() {
         val npuSupported = LlamaEngine.isBackendProbed() && LlamaEngine.getActiveBackend().isHexagonNpu
         toolSwitch.isEnabled = npuSupported
         toolSwitch.isChecked = LlamaEngine.isImageToolEnabled(this)
+        findViewById<TextView?>(R.id.tv_image_tool_description)?.setText(
+            SettingsHintPolicy.stringRes(SettingsHintPolicy.resolveImageToolHint(npuSupported))
+        )
     }
 
     private fun updateImageModeAvailability() {
@@ -2180,10 +2207,13 @@ class ModelManagerActivity : AppCompatActivity() {
         cfg.valueFrom = 1.0f
         cfg.valueTo = 10.0f
         cfg.stepSize = 0.1f
-        cfg.value = LlamaEngine.getImageGenCfg(this)
-        cfgLabel.text = formatCfg(LlamaEngine.getImageGenCfg(this))
+        val initialCfg = LlamaEngine.getImageGenCfg(this)
+        cfg.value = initialCfg
+        cfgLabel.text = formatCfg(initialCfg)
+        updateNegativePromptHint(initialCfg)
         cfg.addOnChangeListener { _, value, fromUser ->
             cfgLabel.text = formatCfg(value)
+            updateNegativePromptHint(value)
             if (fromUser) LlamaEngine.setImageGenCfg(this, value)
         }
 
@@ -2247,6 +2277,9 @@ class ModelManagerActivity : AppCompatActivity() {
         val npuSupported = LlamaEngine.getActiveBackend().isHexagonNpu
         toolSwitch.isEnabled = npuSupported
         toolSwitch.isChecked = LlamaEngine.isImageToolEnabled(this)
+        findViewById<TextView?>(R.id.tv_image_tool_description)?.setText(
+            SettingsHintPolicy.stringRes(SettingsHintPolicy.resolveImageToolHint(npuSupported))
+        )
         toolSwitch.setOnCheckedChangeListener { _, enabled ->
             LlamaEngine.setImageToolEnabled(this, enabled)
         }
@@ -2292,6 +2325,7 @@ class ModelManagerActivity : AppCompatActivity() {
         findViewById<TextView>(R.id.tv_image_cfg_value).text = formatCfg(cfg)
         findViewById<Slider>(R.id.slider_image_steps).value = LlamaEngine.getImageGenSteps(this).toFloat()
         findViewById<Slider>(R.id.slider_image_cfg).value = cfg
+        updateNegativePromptHint(cfg)
         // Only rewrite the field when it would actually change, so refreshing
         // (e.g. after a reset) does not jump the caret around.
         val seedValue = LlamaEngine.getImageGenSeed(this)
@@ -2307,6 +2341,11 @@ class ModelManagerActivity : AppCompatActivity() {
         updateImageSizeLabel()
     }
 
+    private fun updateNegativePromptHint(cfg: Float) {
+        val hintView = findViewById<TextView?>(R.id.tv_image_negative_hint) ?: return
+        hintView.setText(SettingsHintPolicy.stringRes(SettingsHintPolicy.resolveNegativePromptHint(cfg)))
+    }
+
     private fun updateImageSizeLabel() {
         val w = sliderImageWidth?.value?.let { snapSide(it) } ?: LlamaEngine.getImageGenWidth(this)
         val h = sliderImageHeight?.value?.let { snapSide(it) } ?: LlamaEngine.getImageGenHeight(this)
@@ -2314,6 +2353,9 @@ class ModelManagerActivity : AppCompatActivity() {
             getString(R.string.image_param_size_value, w, h)
         findViewById<TextView>(R.id.tv_image_width_value).text = w.toString()
         findViewById<TextView>(R.id.tv_image_height_value).text = h.toString()
+        findViewById<TextView?>(R.id.tv_image_size_hint)?.setText(
+            SettingsHintPolicy.stringRes(SettingsHintPolicy.resolveImageCanvasHint(w, h))
+        )
     }
 
     private fun snapSide(value: Float): Int {
@@ -2697,6 +2739,7 @@ class ModelManagerActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (localeSync.syncOnResume(this)) return
         // Keep the loaded model on standalone thresholds while Model Manager is
         // foregrounded in full-screen, or co-resident when in split/multi-window.
         val multiWindow = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInMultiWindowMode

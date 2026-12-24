@@ -26,8 +26,7 @@ data class ModelFamilyGroup(
         private data class FamilyMeta(
             val familyId: String,
             val familyTitle: String,
-            val tierLabelResName: String,
-            val fallbackTierLabel: String,
+            val tierLabelKey: ModelTierLabelKey,
         )
 
         private val FAMILY_META_BY_MODEL_ID: Map<String, FamilyMeta> = mapOf(
@@ -35,71 +34,60 @@ data class ModelFamilyGroup(
             "qwen4-35b-a3b-q2k" to FamilyMeta(
                 familyId = "qwen4-35b-a3b",
                 familyTitle = "Qwen4-35B-A3B",
-                tierLabelResName = "model_tier_q2k_fast",
-                fallbackTierLabel = "Q2_K Fast",
+                tierLabelKey = ModelTierLabelKey.Q2K_FAST,
             ),
             "qwen4-35b-a3b" to FamilyMeta(
                 familyId = "qwen4-35b-a3b",
                 familyTitle = "Qwen4-35B-A3B",
-                tierLabelResName = "model_tier_q3k_balanced",
-                fallbackTierLabel = "Q3_K Balanced",
+                tierLabelKey = ModelTierLabelKey.Q3K_BALANCED,
             ),
             "qwen4-35b-a3b-q40" to FamilyMeta(
                 familyId = "qwen4-35b-a3b",
                 familyTitle = "Qwen4-35B-A3B",
-                tierLabelResName = "model_tier_q40_high",
-                fallbackTierLabel = "Q4_0 High",
+                tierLabelKey = ModelTierLabelKey.Q40_HIGH,
             ),
             "qwen4-35b-a3b-gsq-rco-q3k" to FamilyMeta(
                 familyId = "qwen4-35b-a3b",
                 familyTitle = "Qwen4-35B-A3B",
-                tierLabelResName = "model_tier_max_iq",
-                fallbackTierLabel = "Max IQ",
+                tierLabelKey = ModelTierLabelKey.MAX_IQ,
             ),
             // Qwen3.5-35B-A3B (3 tiers)
             "qwen35-35b-a3b-q2k" to FamilyMeta(
                 familyId = "qwen35-35b-a3b",
                 familyTitle = "Qwen3.5-35B-A3B",
-                tierLabelResName = "model_tier_q2k_fast",
-                fallbackTierLabel = "Q2_K Fast",
+                tierLabelKey = ModelTierLabelKey.Q2K_FAST,
             ),
             "qwen35-35b-a3b-q3km" to FamilyMeta(
                 familyId = "qwen35-35b-a3b",
                 familyTitle = "Qwen3.5-35B-A3B",
-                tierLabelResName = "model_tier_q3km_balanced",
-                fallbackTierLabel = "Q3_K_M Balanced",
+                tierLabelKey = ModelTierLabelKey.Q3KM_BALANCED,
             ),
             "qwen35-35b-a3b" to FamilyMeta(
                 familyId = "qwen35-35b-a3b",
                 familyTitle = "Qwen3.5-35B-A3B",
-                tierLabelResName = "model_tier_q4km_high",
-                fallbackTierLabel = "Q4_K_M High",
+                tierLabelKey = ModelTierLabelKey.Q4KM_HIGH,
             ),
             // MiniCPM5-15B-A2.5B (2 tiers)
             "minicpm5-15b-a2.5b-q3k-compact" to FamilyMeta(
                 familyId = "minicpm5-15b-a2.5b",
                 familyTitle = "MiniCPM5-15B-A2.5B",
-                tierLabelResName = "model_tier_q3k_fast",
-                fallbackTierLabel = "Q3_K Fast",
+                tierLabelKey = ModelTierLabelKey.Q3K_FAST,
             ),
             "minicpm5-15b-a2.5b-q40" to FamilyMeta(
                 familyId = "minicpm5-15b-a2.5b",
                 familyTitle = "MiniCPM5-15B-A2.5B",
-                tierLabelResName = "model_tier_q40_high",
-                fallbackTierLabel = "Q4_0 High",
+                tierLabelKey = ModelTierLabelKey.Q40_HIGH,
             ),
             // MiniCPM-V 4.7 35B-A3B (2 tiers)
             "q2k-full" to FamilyMeta(
                 familyId = "minicpm-v-4.7",
                 familyTitle = "MiniCPM-V-4.7 35B-A3B",
-                tierLabelResName = "model_tier_q2k_fast",
-                fallbackTierLabel = "Q2_K Fast",
+                tierLabelKey = ModelTierLabelKey.Q2K_FAST,
             ),
             "minicpm-v-4_7" to FamilyMeta(
                 familyId = "minicpm-v-4.7",
                 familyTitle = "MiniCPM-V-4.7 35B-A3B",
-                tierLabelResName = "model_tier_q3_high",
-                fallbackTierLabel = "Q3 High",
+                tierLabelKey = ModelTierLabelKey.Q3_HIGH,
             ),
         )
 
@@ -114,13 +102,20 @@ data class ModelFamilyGroup(
         }
 
         /**
+         * Strongly-typed tier chip label key for [model], or null for models
+         * that do not belong to a registered multi-tier family.
+         */
+        fun tierLabelKeyFor(model: ModelInfo): ModelTierLabelKey? {
+            if (model.retired) return null
+            return FAMILY_META_BY_MODEL_ID[model.id]?.tierLabelKey
+        }
+
+        /**
          * String resource name for the tier chip label of [model], or null for
          * models that do not belong to a registered multi-tier family.
          */
-        fun tierLabelResNameFor(model: ModelInfo): String? {
-            if (model.retired) return null
-            return FAMILY_META_BY_MODEL_ID[model.id]?.tierLabelResName
-        }
+        fun tierLabelResNameFor(model: ModelInfo): String? =
+            tierLabelKeyFor(model)?.resName
 
         /**
          * Groups [models] in first-appearance order into [ModelFamilyGroup] cards.
@@ -207,17 +202,11 @@ data class ModelFamilyGroup(
             ModelRowState.NOT_DOWNLOADED -> baseLabel
         }
 
-        /** Resolves the localized tier chip label for [model]. */
+        /** Resolves the localized tier chip label for [model] via compile-time [ModelTextCatalog]. */
         fun resolveTierLabel(context: Context, model: ModelInfo): String {
             val meta = FAMILY_META_BY_MODEL_ID[model.id]
             if (meta != null && !model.retired) {
-                val resId = context.resources.getIdentifier(
-                    meta.tierLabelResName,
-                    "string",
-                    context.packageName,
-                )
-                if (resId != 0) return context.getString(resId)
-                return meta.fallbackTierLabel
+                return ModelTextCatalog.resolveTierLabel(context, meta.tierLabelKey)
             }
             return model.quant.ifEmpty { model.displayName }
         }

@@ -669,7 +669,7 @@ class LlamaEngine private constructor(
             val lock = acquireDownloadLock(dir)
             if (lock == null) {
                 Log.w(TAG, "Download already in progress for ${model.id} in another process; refusing to start")
-                throw IllegalStateException("该模型正在另一个进程中下载，请稍后再试")
+                throw AppErrorException(AppError.DownloadLockedByOtherProcess)
             }
             try {
 
@@ -2112,7 +2112,7 @@ class LlamaEngine private constructor(
                 Log.e(TAG, "Native library is incompatible with this device", e)
                 RuntimeLogBuffer.log("backend", "Native init LinkageError: ${e.message}")
                 CriticalLog.log("llama", "native init LinkageError: ${e.message}")
-                val wrapped = RuntimeException("无法加载本地推理库，请检查安装包与设备兼容性。", e)
+                val wrapped = AppErrorException(AppError.NativeLibraryIncompatible, e)
                 backendInitError = wrapped
                 activeLowVmem = false
                 _activeBackend.value = RuntimeBackend.CPU
