@@ -2128,6 +2128,11 @@ static void poison_stack_frame() {
 void test_case7_streaming_patched_request_and_thinking_tools(const std::string & gguf_path) {
     std::printf("\n[Case 7] Streaming /v1/chat/completions via request-patching wrapper (Issue #241 UAF regression)...\n");
 
+    // Keep callback state alive until the server has shut down.
+    std::atomic<int> active_streams{0};
+    std::atomic<int> guard_releases{0};
+    std::atomic<int> next_calls{0};
+    std::atomic<bool> unguarded{false};
     EmbeddedHttpServer srv({
         "llama-server", "-m", gguf_path,
         "-c", "512", "--parallel", "1",
@@ -2149,9 +2154,7 @@ void test_case7_streaming_patched_request_and_thinking_tools(const std::string &
     // 7B: Register a route using the MoeRuntime shared_ptr lifetime pattern so an
     //     active-stream guard remains held across all streamed chunks and releases
     //     only when the stream completes.
-    std::atomic<int> active_streams{0};
-    std::atomic<int> guard_releases{0};
-    srv.add_post_route("/v1/chat/completions/patched-shared", [&srv, &active_streams, &guard_releases](const server_http_req & req) -> server_http_res_ptr {
+    srv.add_post_route("/v1/chat/completions/patched-shared", [&srv, &active_streams, &guard_releases, &next_calls, &unguarded](const server_http_req & req) -> server_http_res_ptr {
         active_streams.fetch_add(1, std::memory_order_acq_rel);
         struct StreamGuard {
             std::atomic<int> * active;
@@ -2172,8 +2175,15 @@ void test_case7_streaming_patched_request_and_thinking_tools(const std::string &
         auto res = srv.routes->post_chat_completions(*patched);
         if (res && res->is_stream()) {
             auto inner_next = std::move(res->next);
-            res->next = [inner_next = std::move(inner_next), patched, guard](std::string & output) mutable -> bool {
-                return inner_next(output);
+            res->next = [inner_next = std::move(inner_next), patched, guard, &active_streams, &next_calls, &unguarded](std::string & output) mutable -> bool {
+                // The client may consume buffered SSE data after the server has
+                // released the guard. Observe its lifetime at the producer.
+                const bool more = inner_next(output);
+                if (active_streams.load() != 1) {
+                    unguarded.store(true);
+                }
+                ++next_calls;
+                return more;
             };
         }
         return res;
@@ -2214,7 +2224,6 @@ void test_case7_streaming_patched_request_and_thinking_tools(const std::string &
     for (const char * endpoint : {"/v1/chat/completions/patched-stack", "/v1/chat/completions/patched-shared"}) {
         std::string raw_sse;
         int chunk_events = 0;
-        bool saw_active_during_stream = false;
         auto http_res = cli.Post(
             endpoint,
             httplib::Headers{},
@@ -2223,10 +2232,6 @@ void test_case7_streaming_patched_request_and_thinking_tools(const std::string &
             [&](const char * data, size_t len) -> bool {
                 raw_sse.append(data, len);
                 ++chunk_events;
-                if (std::strcmp(endpoint, "/v1/chat/completions/patched-shared") == 0 &&
-                    active_streams.load(std::memory_order_acquire) > 0) {
-                    saw_active_during_stream = true;
-                }
                 return true;
             });
         REQUIRE(http_res != nullptr, std::string("Streaming POST failed: ") + endpoint);
@@ -2234,15 +2239,14 @@ void test_case7_streaming_patched_request_and_thinking_tools(const std::string &
         CHECK_MSG(chunk_events >= 2, std::string(endpoint) + " expected >=2 SSE chunks, got " + std::to_string(chunk_events));
         CHECK_MSG(raw_sse.find("data: [DONE]") != std::string::npos, std::string(endpoint) + " missing SSE [DONE]");
         CHECK_MSG(raw_sse.find("\"error\"") == std::string::npos, std::string(endpoint) + " unexpected SSE error: " + raw_sse);
-        if (std::strcmp(endpoint, "/v1/chat/completions/patched-shared") == 0) {
-            CHECK_MSG(saw_active_during_stream, "expected StreamGuard active while SSE chunks streamed");
-        }
     }
 
     // Give httplib on_complete a moment to release the shared_ptr guard.
-    for (int i = 0; i < 40 && active_streams.load(std::memory_order_acquire) != 0; ++i) {
+    for (int i = 0; i < 40 && guard_releases.load(std::memory_order_acquire) == 0; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
+    CHECK_MSG(next_calls.load() > 0, "expected shared stream producer to run");
+    CHECK_MSG(!unguarded.load(), "expected StreamGuard active during every stream callback");
     CHECK_MSG(active_streams.load(std::memory_order_acquire) == 0, "StreamGuard leaked after stream completion");
     CHECK_MSG(guard_releases.load(std::memory_order_acquire) == 1, "expected exactly 1 StreamGuard release");
 

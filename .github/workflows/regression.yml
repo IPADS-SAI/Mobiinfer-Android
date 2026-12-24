@@ -1,0 +1,72 @@
+name: Host and Android regression
+
+on:
+  pull_request:
+    branches: [dev, main]
+  push:
+    branches: [dev, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: regression-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host:
+    name: L0 host CTest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install host build and fixture dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build python3-numpy python3-yaml
+          echo "/usr/bin" >> "$GITHUB_PATH"
+      - name: Build and run the offline CTest suite
+        run: |
+          python3 -c 'import numpy, yaml'
+          bash scripts/run-regression-suite.sh --tier L0 --configure-host --jobs 4 --skip-android --skip-python
+
+  python:
+    name: L0 Python and shell
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: bash scripts/run-regression-suite.sh --tier L0 --skip-android --skip-cpp
+
+  android:
+    name: Android JVM and debug APKs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: Android-App/MobiInfer-Android
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install the Android toolchain
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-36.1" "build-tools;36.0.0" "ndk;27.0.12077973" "cmake;4.1.2"
+      - name: Run Android JVM tests
+        run: ./gradlew --no-daemon --max-workers=3 -PenableVulkan=false :app:testDebugUnitTest
+      - name: Assemble CPU debug app and instrumentation APKs
+        run: |
+          ./gradlew --no-daemon --max-workers=3 -PenableVulkan=false -PnativeBuildJobs=3 \
+            :app:assembleDebug :app:assembleDebugAndroidTest
+          test -s app/build/outputs/apk/debug/app-debug.apk
+          test -s app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk

@@ -451,6 +451,34 @@ struct MoeRuntime::Impl {
         }
         return rp_res->ok;
     }
+
+    bool run_set_image_token_limits_sync(int min_tokens, int max_tokens, bool * out_applied_live = nullptr) {
+        if (out_applied_live) {
+            *out_applied_live = false;
+        }
+        if (!server || !worker.joinable() || is_cancelled_or_failed()) {
+            return false;
+        }
+        auto rd = server->get_response_reader();
+        server_task task(SERVER_TASK_TYPE_SET_IMAGE_TOKEN_LIMITS);
+        task.id = rd.get_new_id();
+        task.image_token_limits.min_tokens = min_tokens;
+        task.image_token_limits.max_tokens = max_tokens;
+        rd.post_task(std::move(task));
+        auto res = rd.next([this] { return is_cancelled_or_failed(); });
+        if (!res || res->is_error()) {
+            return false;
+        }
+        auto * lim_res = dynamic_cast<server_task_result_set_image_token_limits *>(res.get());
+        if (!lim_res) {
+            return false;
+        }
+        if (out_applied_live) {
+            *out_applied_live = lim_res->applied_live;
+        }
+        return lim_res->ok;
+    }
+
     std::atomic<bool> vision_htp{true};
     bool dspark = true;
     bool cache_prompt = false;
@@ -459,6 +487,7 @@ struct MoeRuntime::Impl {
     std::string directory;
     std::string vision_path;
     std::atomic<bool> vision_loaded{false};
+    std::atomic<bool> mmproj_prewarm_in_flight{false};
     bool elastic_active = false;
     bool kv_paged_active = false;
     bool kv_streaming_upfront = false;
@@ -2808,6 +2837,7 @@ bool MoeRuntime::start() {
             server_deferred_mmproj_config deferred{};
             deferred.path             = impl->vision_path;
             deferred.use_gpu          = impl->vision_htp.load(std::memory_order_acquire);
+            deferred.warmup           = true;
             deferred.allow_image      = true;
             deferred.allow_audio      = false;
             deferred.image_min_tokens = impl->params.image_min_tokens;
@@ -2827,11 +2857,13 @@ bool MoeRuntime::start() {
                 }
                 const int32_t mm_mb = static_cast<int32_t>(std::clamp<int64_t>(
                     (mm_bytes + (1024 * 1024 - 1)) / (1024 * 1024), 256, 2048));
+                // Reserve headroom for mmproj weights + capped clip warmup compute buffers (~130 MiB)
+                // + shared-pf-pool low-memory floor (~944 MiB) + photo picker RAM overhead.
                 const int32_t low_mb  = is_cpu_fallback
                     ? std::max<int32_t>(2048, mm_mb * 2 + 1024)
-                    : std::max<int32_t>(1024, mm_mb + 768);
+                    : std::max<int32_t>(1856, mm_mb + 1408);
                 const int32_t high_mb = low_mb + 512;
-                const int32_t need_mb = mm_mb + (is_cpu_fallback ? 512 : 256);
+                const int32_t need_mb = mm_mb + 512;
                 const int64_t delta = llama_moe_pressure_step(ctx, low_mb, high_mb, need_mb, /*cooldown_ms=*/0);
                 if (delta > 0) {
                     LOGi("MoE runtime: lazy mmproj pre-load reclaimed %.1f MiB (cpu_fallback=%d)",
@@ -3346,9 +3378,167 @@ int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const st
         return res;
     };
 
+    auto prewarm_vision_handler = [this, internal_token, loopback_only,
+                                   make_unauthorized_res](const server_http_req & req) -> server_http_res_ptr {
+        // Strictly require direct constant-time internal_token + loopback peer/host
+        // (never falls back to X-MobiInfer-Client header or empty user API key).
+        if (!mobiinfer::is_authorized_internal_token_request(
+                req.headers, req.remote_addr, internal_token, loopback_only)) {
+            return make_unauthorized_res();
+        }
+        if (impl->failed() || !impl->server || !impl->worker.joinable()) {
+            auto res = std::make_unique<server_http_res>();
+            res->status = 503;
+            res->data = safe_json_to_str(nlohmann::ordered_json {
+                {"status", "unavailable"},
+                {"prewarmed", false},
+                {"elapsed_ms", 0}
+            });
+            return res;
+        }
+        if (impl->vision_loaded.load(std::memory_order_acquire) || impl->server->is_mmproj_loaded()) {
+            auto res = std::make_unique<server_http_res>();
+            res->status = 200;
+            res->data = safe_json_to_str(nlohmann::ordered_json {
+                {"status", "already_loaded"},
+                {"prewarmed", false},
+                {"elapsed_ms", 0}
+            });
+            return res;
+        }
+        if (!impl->server->has_deferred_mmproj()) {
+            auto res = std::make_unique<server_http_res>();
+            res->status = 200;
+            res->data = safe_json_to_str(nlohmann::ordered_json {
+                {"status", "skipped"},
+                {"reason", "no_deferred_mmproj"},
+                {"prewarmed", false},
+                {"elapsed_ms", 0}
+            });
+            return res;
+        }
+        if (impl->request_active.load(std::memory_order_acquire) ||
+            impl->api_active_app_requests.load(std::memory_order_acquire) > 0 ||
+            impl->api_active_external_requests.load(std::memory_order_acquire) > 0) {
+            auto res = std::make_unique<server_http_res>();
+            res->status = 200;
+            res->data = safe_json_to_str(nlohmann::ordered_json {
+                {"status", "skipped"},
+                {"reason", "busy"},
+                {"prewarmed", false},
+                {"elapsed_ms", 0}
+            });
+            return res;
+        }
+        static constexpr int64_t kVisionPrewarmMinAvailMb = 1024;
+        const int64_t avail_mb = mobiinfer::read_proc_mem_available_mb();
+        if (avail_mb >= 0 && avail_mb < kVisionPrewarmMinAvailMb) {
+            LOGi("MoE runtime: skipping async mmproj prewarm (MemAvailable=%lld MiB < %lld MiB)",
+                 (long long) avail_mb, (long long) kVisionPrewarmMinAvailMb);
+            auto res = std::make_unique<server_http_res>();
+            res->status = 200;
+            res->data = safe_json_to_str(nlohmann::ordered_json {
+                {"status", "skipped"},
+                {"reason", "low_ram"},
+                {"avail_mb", avail_mb},
+                {"prewarmed", false},
+                {"elapsed_ms", 0}
+            });
+            return res;
+        }
+        bool expected = false;
+        if (!impl->mmproj_prewarm_in_flight.compare_exchange_strong(
+                expected, true, std::memory_order_acq_rel)) {
+            auto res = std::make_unique<server_http_res>();
+            res->status = 200;
+            res->data = safe_json_to_str(nlohmann::ordered_json {
+                {"status", "in_flight"},
+                {"prewarmed", false},
+                {"elapsed_ms", 0}
+            });
+            return res;
+        }
+        struct PrewarmFlightGuard {
+            std::atomic<bool> * flag = nullptr;
+            ~PrewarmFlightGuard() {
+                if (flag) {
+                    flag->store(false, std::memory_order_release);
+                }
+            }
+        } flight_guard{&impl->mmproj_prewarm_in_flight};
+
+        if (impl->vision_loaded.load(std::memory_order_acquire) || impl->server->is_mmproj_loaded()) {
+            auto res = std::make_unique<server_http_res>();
+            res->status = 200;
+            res->data = safe_json_to_str(nlohmann::ordered_json {
+                {"status", "already_loaded"},
+                {"prewarmed", false},
+                {"elapsed_ms", 0}
+            });
+            return res;
+        }
+
+        const int64_t t0_ms = mobiinfer::LocalApiTelemetry::now_steady_ms();
+        std::string err_msg;
+        bool ok = false;
+        {
+            auto rd = impl->server->get_response_reader();
+            server_task task(SERVER_TASK_TYPE_ENSURE_MMPROJ);
+            task.id = rd.get_new_id();
+            rd.post_task(std::move(task));
+            auto task_res = rd.next([this, &req]() {
+                return impl->is_cancelled_or_failed() || (req.should_stop && req.should_stop());
+            });
+            if (!task_res) {
+                err_msg = "cancelled";
+            } else if (task_res->is_error()) {
+                if (auto * err = dynamic_cast<server_task_result_error *>(task_res.get())) {
+                    err_msg = err->err_msg;
+                } else {
+                    err_msg = "mmproj_load_error";
+                }
+            } else if (auto * mm_res = dynamic_cast<server_task_result_ensure_mmproj *>(task_res.get())) {
+                ok = mm_res->ok;
+                if (!ok) {
+                    err_msg = mm_res->error.empty() ? "mmproj_load_failed" : mm_res->error;
+                }
+            } else {
+                err_msg = "unexpected_result";
+            }
+        }
+        const int64_t elapsed_ms = std::max<int64_t>(0, mobiinfer::LocalApiTelemetry::now_steady_ms() - t0_ms);
+        const bool vision_htp_now = impl->vision_htp.load(std::memory_order_acquire);
+        LOGi("MoE runtime: async mmproj prewarm finished in %lld ms (ok=%d, vision=%s, err=%s)",
+             (long long) elapsed_ms,
+             ok ? 1 : 0,
+             vision_htp_now ? "HTP" : "CPU",
+             err_msg.empty() ? "none" : err_msg.c_str());
+
+        auto res = std::make_unique<server_http_res>();
+        if (ok) {
+            res->status = 200;
+            res->data = safe_json_to_str(nlohmann::ordered_json {
+                {"status", "loaded"},
+                {"prewarmed", true},
+                {"elapsed_ms", elapsed_ms},
+                {"vision_htp", vision_htp_now}
+            });
+        } else {
+            res->status = 503;
+            res->data = safe_json_to_str(nlohmann::ordered_json {
+                {"status", "failed"},
+                {"reason", err_msg.empty() ? "mmproj_load_failed" : err_msg},
+                {"prewarmed", false},
+                {"elapsed_ms", elapsed_ms}
+            });
+        }
+        return res;
+    };
+
     http->get("/health", wrap_handler(routes_ptr->get_health, "GET", "/health", /*require_auth=*/false, /*track_telemetry=*/false));
     http->get("/v1/models", wrap_handler(routes_ptr->get_models, "GET", "/v1/models", /*require_auth=*/true, /*track_telemetry=*/true));
     http->get("/v1/status", wrap_handler(status_handler, "GET", "/v1/status", /*require_auth=*/true, /*track_telemetry=*/false));
+    http->post("/v1/internal/vision/prewarm", prewarm_vision_handler);
     http->post("/v1/chat/completions", wrap_chat_handler(routes_ptr->post_chat_completions, "/v1/chat/completions"));
     http->is_ready.store(true);
     if (!http->start()) {
@@ -3503,6 +3693,26 @@ bool MoeRuntime::setResidualProjection(const std::string & path, float scale) {
         impl->residual_proj_path = path;
         impl->residual_proj_scale = scale;
     }
+    return true;
+}
+
+bool MoeRuntime::setImageTokenLimits(int min_tokens, int max_tokens) {
+    const int eff_max = max_tokens > 0 ? max_tokens : 64;
+    const int eff_min = min_tokens > 0 ? std::min(min_tokens, eff_max) : -1;
+    impl->image_min_tokens = min_tokens;
+    impl->image_max_tokens = max_tokens;
+    impl->params.image_min_tokens = eff_min;
+    impl->params.image_max_tokens = eff_max;
+
+    if (impl->server && impl->worker.joinable()) {
+        bool applied_live = false;
+        const bool ok = impl->run_set_image_token_limits_sync(eff_min, eff_max, &applied_live);
+        LOGi("MoE runtime: image token limits updated on worker (%d..%d, ok=%d, live_mctx=%d)",
+             eff_min, eff_max, ok ? 1 : 0, applied_live ? 1 : 0);
+        return ok;
+    }
+
+    LOGi("MoE runtime: image token limits stored for next start (%d..%d)", eff_min, eff_max);
     return true;
 }
 

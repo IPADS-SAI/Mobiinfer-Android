@@ -1,6 +1,7 @@
 #include "imagegen.h"
 
 #include "stable-diffusion.h"
+#include "sd_moe_provider.h"
 
 // Internal sdcpp header: sd_progress_is_uploading() distinguishes weight
 // loading from denoising, which share the public progress callback.
@@ -75,7 +76,11 @@ void announce_stage(imagegen_stage_t stage) {
     imagegen_trace("PHASE %s", stage_name(stage));
     const imagegen_gen_params * p = tls_params;
     if (p != nullptr && p->on_step != nullptr) {
-        p->on_step(0, static_cast<int>(stage), 0, 0, 0.0, p->on_step_user_data);
+        if (!p->on_step(0, static_cast<int>(stage), 0, 0, 0.0, p->on_step_user_data)) {
+            if (g_active_ctx != nullptr && g_active_ctx->sd != nullptr) {
+                sd_cancel_generation(g_active_ctx->sd, SD_CANCEL_ALL);
+            }
+        }
     }
 }
 thread_local int64_t tls_last_step_us = 0;
@@ -302,13 +307,26 @@ static const char * kErrGen  = "generate_image failed";
 static const char * kErrSave = "failed to write PNG";
 
 imagegen_ctx * imagegen_init(const imagegen_params * params) {
+    return imagegen_init_with_moe(params, nullptr);
+}
+
+imagegen_ctx * imagegen_init_with_moe(const imagegen_params * params,
+                                       const struct imagegen_moe_params * moe) {
+    return imagegen_init_with_mbuf(params, moe, nullptr);
+}
+
+imagegen_ctx * imagegen_init_with_mbuf(const imagegen_params * params,
+                                        const struct imagegen_moe_params * moe,
+                                        const char * hexagon_mbuf) {
     if (params == nullptr || params->diffusion_model_path == nullptr) {
         return nullptr;
     }
 
-    // Before new_sd_ctx(): scope any Hexagon arch hint to sdcpp's vendored
-    // ggml-hexagon backend instead of mutating process-global GGML_HEXAGON_ARCH.
+    // Before new_sd_ctx(): scope any Hexagon arch and mbuf hints to sdcpp's
+    // vendored ggml-hexagon backend instead of mutating process-global
+    // GGML_HEXAGON_ARCH / GGML_HEXAGON_MBUF.
     sd_set_hexagon_arch(params->hexagon_arch);
+    sd_set_hexagon_mbuf(hexagon_mbuf);
 
     // Before new_sd_ctx(): the weight accounting, the backend setup and the
     // tokenizer/version detection all log while the context is being built.
@@ -321,6 +339,10 @@ imagegen_ctx * imagegen_init(const imagegen_params * params) {
     sp.llm_path             = params->llm_path;
     sp.vae_path             = params->vae_path;
     sp.tokenizer            = params->tokenizer;
+    if (moe != nullptr && moe->embeddings_connectors_path != nullptr &&
+        moe->embeddings_connectors_path[0] != '\0') {
+        sp.embeddings_connectors_path = moe->embeddings_connectors_path;
+    }
 
     if (params->n_threads > 0) {
         sp.n_threads = params->n_threads;
@@ -388,14 +410,32 @@ imagegen_ctx * imagegen_init(const imagegen_params * params) {
     // reports their progress through the same channel it uses for denoising.
     // Arm the hooks before building the context, otherwise the events happen
     // while nothing is listening and the bar starts at "done".
-    const imagegen_gen_params * prev_params = tls_params;
-    tls_params        = nullptr;   // no generate-level callbacks yet
-    tls_load_params   = params;
+    struct InitTlsGuard {
+        const imagegen_gen_params * prev_params;
+        const imagegen_params *     prev_load_params;
+        explicit InitTlsGuard(const imagegen_params * load_params)
+            : prev_params(tls_params), prev_load_params(tls_load_params) {
+            tls_params      = nullptr;  // no generate-level callbacks yet
+            tls_load_params = load_params;
+        }
+        ~InitTlsGuard() {
+            tls_load_params = prev_load_params;
+            tls_params      = prev_params;
+        }
+    } init_tls_guard(params);
     install_callbacks();
 
-    sd_ctx_t * sd = new_sd_ctx(&sp);
-    tls_load_params = nullptr;
-    tls_params      = prev_params;
+    sd_ctx_t * sd = nullptr;
+    if (moe != nullptr && moe->moe_mode != SD_MOE_MODE_OFF) {
+        sd_moe_config_t moe_cfg{};
+        moe_cfg.mode     = moe->moe_mode;
+        moe_cfg.reserved = 0;
+        moe_cfg.provider = moe->moe_provider;
+        moe_cfg.session  = moe->moe_session;
+        sd = new_sd_ctx_with_moe(&sp, &moe_cfg);
+    } else {
+        sd = new_sd_ctx(&sp);
+    }
     if (sd == nullptr) {
         return nullptr;
     }
@@ -467,11 +507,13 @@ bool imagegen_generate(imagegen_ctx * ctx,
     }
     if (params->vae_tiling) {
         gp.vae_tiling_params.enabled = true;
-        // Tile geometry is left at the sdcpp defaults: a larger tile costs more
-        // per forward pass than the reduced tile count saves, and a smaller
-        // overlap does not change the tile count at the sizes used here.
-        // (Measured: raising it to 512 px took a 1024x1024 decode from 38 s to
-        // 654 s, so the default stands.)
+        if (params->vae_tile_size > 0) {
+            gp.vae_tiling_params.tile_size_w = params->vae_tile_size;
+            gp.vae_tiling_params.tile_size_h = params->vae_tile_size;
+        }
+        if (params->vae_tile_overlap > 0.0f && params->vae_tile_overlap <= 0.5f) {
+            gp.vae_tiling_params.target_overlap = params->vae_tile_overlap;
+        }
     }
 
     // This API version has no per-step callback; the callback is only used to
@@ -489,16 +531,36 @@ bool imagegen_generate(imagegen_ctx * ctx,
     // draw except the lazily (re)loaded text encoder, which the byte-progress
     // flag already tags. Starting at LOADING made a second draw open on
     // "loading weights" with a stale count.
-    tls_stage         = IMAGEGEN_STAGE_ENCODING;
-    tls_sampling_seen = false;
     // A listener that threw on the previous run could leave the byte-progress
     // flag behind; it would relabel every later denoising step as loading.
     sd_progress_mark_uploading(false);
-    const imagegen_gen_params * prev_params = tls_params;
-    imagegen_ctx * const prev_ctx          = g_active_ctx;
-    tls_params      = params;
-    tls_last_step_us = now_us();
-    g_active_ctx    = ctx;
+    struct GenTlsGuard {
+        const imagegen_gen_params * prev_params;
+        imagegen_ctx *              prev_ctx;
+        imagegen_stage_t            prev_stage;
+        bool                        prev_sampling_seen;
+        int64_t                     prev_last_step_us;
+        bool                        completed = false;
+        GenTlsGuard(const imagegen_gen_params * p, imagegen_ctx * c)
+            : prev_params(tls_params),
+              prev_ctx(g_active_ctx),
+              prev_stage(tls_stage),
+              prev_sampling_seen(tls_sampling_seen),
+              prev_last_step_us(tls_last_step_us) {
+            tls_stage         = IMAGEGEN_STAGE_ENCODING;
+            tls_sampling_seen = false;
+            tls_params        = p;
+            tls_last_step_us  = now_us();
+            g_active_ctx      = c;
+        }
+        ~GenTlsGuard() {
+            tls_params        = prev_params;
+            g_active_ctx      = prev_ctx;
+            tls_sampling_seen = prev_sampling_seen;
+            tls_last_step_us  = prev_last_step_us;
+            tls_stage         = completed ? IMAGEGEN_STAGE_DONE : prev_stage;
+        }
+    } gen_tls_guard(params, ctx);
 
     // Text encoding happens inside generate_image() before the first preview;
     // the tiled VAE decode happens inside it after the last one. The wrapper
@@ -508,9 +570,7 @@ bool imagegen_generate(imagegen_ctx * ctx,
     sd_image_generation_result_t * result = nullptr;
     const bool generated = generate_image(ctx->sd, &gp, &result);
     announce_stage(IMAGEGEN_STAGE_DECODING);
-    tls_params           = prev_params;
-    g_active_ctx         = prev_ctx;
-    tls_stage            = IMAGEGEN_STAGE_DONE;
+    gen_tls_guard.completed = true;
     if (!generated || result == nullptr || result->count <= 0) {
         if (result != nullptr) {
             free_sd_image_generation_result(result);

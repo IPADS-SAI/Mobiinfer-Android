@@ -541,39 +541,34 @@ static void test_phase_b_demand_gate_concurrency_and_unwind() {
     // 1. Scoped before wait_managed(): background prefetch blocks during Phase-B
     //    install_pending(), then wakes immediately when scope exits so a subsequent
     //    wait_managed() on that prefetch completes with zero deadlock.
-    std::atomic<bool> pf_started{false};
-    std::atomic<bool> pf_passed{false};
-    std::atomic<bool> install_done{false};
-    std::atomic<bool> joined_ready{false};
-
-    std::thread phase_b([&]() {
-        {
-            auto demand_guard = gate.acquire_demand();
-            // Wait briefly for prefetch thread to observe active demand.
-            while (!pf_started.load(std::memory_order_acquire)) {
-                std::this_thread::yield();
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
-            EXPECT_TRUE(!pf_passed.load(std::memory_order_acquire));
-            install_done.store(true, std::memory_order_release);
-        } // demand_guard released BEFORE wait_managed()!
-        while (!joined_ready.load(std::memory_order_acquire)) {
+    auto wait_for_prefetch = [&](uint64_t previous_waits) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (gate.snapshot().prefetch_waits == previous_waits && std::chrono::steady_clock::now() < deadline) {
             std::this_thread::yield();
         }
-    });
+        EXPECT_EQ(gate.snapshot().prefetch_waits, previous_waits + 1);
+    };
 
-    std::thread prefetch_worker([&]() {
-        pf_started.store(true, std::memory_order_release);
-        const bool ok = gate.wait_if_demand_active();
-        EXPECT_TRUE(ok);
-        EXPECT_TRUE(install_done.load(std::memory_order_acquire));
-        pf_passed.store(true, std::memory_order_release);
-        joined_ready.store(true, std::memory_order_release);
-    });
-
-    phase_b.join();
+    std::atomic<bool> install_done{false};
+    std::atomic<bool> pf_passed{false};
+    bool saw_install = false;
+    std::thread prefetch_worker;
+    {
+        // Establish demand before the worker can take the no-demand fast path.
+        auto demand_guard = gate.acquire_demand();
+        const auto waits = gate.snapshot().prefetch_waits;
+        prefetch_worker = std::thread([&]() {
+            const bool ok = gate.wait_if_demand_active();
+            saw_install = install_done.load(std::memory_order_acquire);
+            pf_passed.store(ok, std::memory_order_release);
+        });
+        wait_for_prefetch(waits);
+        EXPECT_TRUE(!pf_passed.load(std::memory_order_acquire));
+        install_done.store(true, std::memory_order_release);
+    } // Release demand before joining the prefetch worker.
     prefetch_worker.join();
     EXPECT_TRUE(pf_passed.load());
+    EXPECT_TRUE(saw_install);
 
     // 2. Exception unwind inside Phase-B releases demand_guard cleanly.
     try {
@@ -586,11 +581,12 @@ static void test_phase_b_demand_gate_concurrency_and_unwind() {
     // 3. Shutdown close() wakes a blocked prefetch worker immediately.
     auto hold = gate.acquire_demand();
     std::atomic<bool> woke_false{false};
+    const auto waits = gate.snapshot().prefetch_waits;
     std::thread blocked_pf([&]() {
         const bool ok = gate.wait_if_demand_active();
         woke_false.store(!ok, std::memory_order_release);
     });
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    wait_for_prefetch(waits);
     gate.close();
     blocked_pf.join();
     EXPECT_TRUE(woke_false.load());

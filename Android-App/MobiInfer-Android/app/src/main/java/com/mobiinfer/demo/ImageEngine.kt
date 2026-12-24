@@ -53,6 +53,33 @@ class ImageEngine private constructor(
         // words: the user is waiting on a reload, not on the prompt.
         const val STAGE_RELOADING = 5
 
+        const val MOE_MODE_OFF = 0
+        const val MOE_MODE_AUTO = 1
+        const val MOE_MODE_REQUIRED = 2
+
+        private val VALID_MOE_BACKENDS = setOf("", "cpu", "auto", "htp", "htp0")
+
+        internal fun normalizeMoeBackend(raw: String): String {
+            val normalized = raw.trim().lowercase(java.util.Locale.ROOT)
+            require(normalized in VALID_MOE_BACKENDS) {
+                "Invalid moeBackend '$raw' (expected '', 'cpu', 'auto', 'htp', or 'htp0')"
+            }
+            return if (normalized == "htp0") "htp" else normalized
+        }
+
+        internal fun validateMoeConfig(moeMode: Int, moeBackend: String, moeManifestPath: String?): String {
+            require(moeMode in MOE_MODE_OFF..MOE_MODE_REQUIRED) {
+                "Invalid moeMode $moeMode (expected 0=OFF, 1=AUTO, 2=REQUIRED)"
+            }
+            val normalizedBackend = normalizeMoeBackend(moeBackend)
+            if (moeMode == MOE_MODE_REQUIRED) {
+                require(!moeManifestPath.isNullOrBlank()) {
+                    "MoE mode REQUIRED requires a non-empty moeManifestPath"
+                }
+            }
+            return normalizedBackend
+        }
+
         private const val INIT_TIMEOUT_MS = 30_000L
 
         // A text encode never finishes this fast on a phone; anything shorter is
@@ -66,6 +93,8 @@ class ImageEngine private constructor(
 
         @Volatile
         private var instance: ImageEngine? = null
+
+        fun getInstanceOrNull(): ImageEngine? = synchronized(this) { instance }
 
         fun getInstance(context: Context): ImageEngine =
             instance ?: synchronized(this) {
@@ -83,7 +112,7 @@ class ImageEngine private constructor(
 
         /**
          * Resolves the Hexagon DSP arch parameter to pass to the vendored
-         * sdcpp-hexagon backend (scoped to imagegen, without mutating
+         * stable-diffusion.cpp backend (scoped to imagegen, without mutating
          * process-global `GGML_HEXAGON_ARCH`), or `null` to let the backend
          * query `htpdrv_get_arch()` directly from the DSP at runtime.
          */
@@ -145,6 +174,10 @@ class ImageEngine private constructor(
 
     @Volatile
     var isLoaded = false
+        private set
+
+    @Volatile
+    var loadedDiffusionModelPath: String? = null
         private set
 
     // ---- phase timings of the most recent draw -------------------------
@@ -216,6 +249,13 @@ class ImageEngine private constructor(
         diffusionModelPath: String, llmPath: String, vaePath: String,
         tokenizerPath: String, nThreads: Int, backend: String, hexagonArch: String
     ): Boolean
+    private external fun nativeInitEx(
+        diffusionModelPath: String, llmPath: String, vaePath: String,
+        tokenizerPath: String, connectorsPath: String,
+        moeManifestPath: String, moeMode: Int, moeBackend: String, moeBudgetMb: Long,
+        nThreads: Int, backend: String, hexagonArch: String
+    ): Boolean
+    private external fun nativeMoeReportedBytes(): Long
     // Returns the seed the image was drawn with (>= 0), or -1 on failure.
     private external fun nativeGenerate(
         prompt: String, negative: String,
@@ -301,7 +341,7 @@ class ImageEngine private constructor(
                 // .so does NOT start the backend; the HTP stack is only brought
                 // up at new_sd_ctx() time, so setting env right after load is
                 // still in time. HOSTBUF=1 is required for mixed-backend
-                // scheduling (see sdcpp-hexagon devdocs 04-delivery §3).
+                // scheduling (see stable-diffusion.cpp Hexagon backend docs).
                 Log.i(TAG, "Loading native library for image generation...")
                 System.loadLibrary("imagegen")
                 nativeSetenv("GGML_HEXAGON_HOSTBUF", "1")
@@ -405,6 +445,7 @@ class ImageEngine private constructor(
         runCatching { nativeFree() }
             .onFailure { Log.w(TAG, "nativeFree failed", it) }
         isLoaded = false
+        loadedDiffusionModelPath = null
         _state.value = ImageState.Uninitialized
         Log.i(TAG, "Image engine freed")
     }
@@ -425,7 +466,7 @@ class ImageEngine private constructor(
         return if (found.isNotEmpty()) found else DEFAULT_SHIPPED_IMAGE_SKELS
     }
 
-    // Resolves which DSP skel imagegen's vendored sdcpp-hexagon backend should
+    // Resolves which DSP skel imagegen's stable-diffusion.cpp backend should
     // load, or null to let it auto-detect via htpdrv_get_arch().
     private fun hexagonArchForDevice(): Pair<String?, String> {
         val soc = LlamaEngine.deviceSocModel
@@ -435,16 +476,32 @@ class ImageEngine private constructor(
         return result
     }
 
+    /** Integer-only cross-runtime arena bytes reported by the external MoE executor (0 when off). */
+    suspend fun moeReportedBytes(): Long = withContext(imageDispatcher) {
+        if (isLoaded && !destroyed) {
+            runCatching { nativeMoeReportedBytes() }.getOrDefault(0L)
+        } else {
+            0L
+        }
+    }
+
     suspend fun loadModel(
         diffusionModelPath: String,
         llmPath: String? = null,
         vaePath: String? = null,
         tokenizerPath: String? = null,
         nThreads: Int = 0,
-        backend: String = "diffusion=HTP0,te=cpu,vae=HTP0"
+        backend: String = "diffusion=HTP0,te=cpu,vae=HTP0",
+        connectorsPath: String? = null,
+        moeManifestPath: String? = null,
+        moeMode: Int = MOE_MODE_OFF,
+        moeBackend: String = "cpu",
+        moeBudgetMb: Long = 0L,
     ): Boolean = withContext(imageDispatcher) {
         CriticalLog.log("imagegen", "loadModel scheduled on the native thread")
         awaitInitialized()
+        val normalizedMoeBackend = validateMoeConfig(moeMode, moeBackend, moeManifestPath)
+        require(moeBudgetMb >= 0L) { "moeBudgetMb must be non-negative: $moeBudgetMb" }
         check(File(diffusionModelPath).exists()) { "Diffusion model not found: $diffusionModelPath" }
         if (!llmPath.isNullOrBlank()) {
             check(File(llmPath).exists()) { "Text encoder not found: $llmPath" }
@@ -454,6 +511,10 @@ class ImageEngine private constructor(
         }
         if (!tokenizerPath.isNullOrBlank()) {
             check(File(tokenizerPath).exists()) { "Tokenizer not found: $tokenizerPath" }
+        }
+        if (moeMode == MOE_MODE_REQUIRED) {
+            val manifest = requireNotNull(moeManifestPath)
+            check(File(manifest).exists()) { "MoE manifest not found: $manifest" }
         }
 
         lastError = null
@@ -468,10 +529,22 @@ class ImageEngine private constructor(
             _state.value = ImageState.LoadingModel
             Log.i(TAG, "Initializing imagegen: dit=$diffusionModelPath te=${llmPath ?: "-"} vae=${vaePath ?: "-"} backend=$backend")
             CriticalLog.log("imagegen", "new_sd_ctx start (footprint ${estimatedFootprintBytes / (1024 * 1024)} MB)")
-            val ok = nativeInit(
-                diffusionModelPath, llmPath ?: "", vaePath ?: "",
-                tokenizerPath ?: "", nThreads, backend, resolvedHexagonArch ?: ""
-            )
+            val useExtInit = !connectorsPath.isNullOrBlank() ||
+                moeMode == MOE_MODE_REQUIRED ||
+                (moeMode == MOE_MODE_AUTO && !moeManifestPath.isNullOrBlank())
+            val ok = if (useExtInit) {
+                nativeInitEx(
+                    diffusionModelPath, llmPath ?: "", vaePath ?: "",
+                    tokenizerPath ?: "", connectorsPath ?: "",
+                    moeManifestPath ?: "", moeMode, normalizedMoeBackend, moeBudgetMb,
+                    nThreads, backend, resolvedHexagonArch ?: ""
+                )
+            } else {
+                nativeInit(
+                    diffusionModelPath, llmPath ?: "", vaePath ?: "",
+                    tokenizerPath ?: "", nThreads, backend, resolvedHexagonArch ?: ""
+                )
+            }
             if (!ok) {
                 val hint = if (resolvedHexagonArch == null && hexagonArchReason.isNotEmpty()) {
                     " ($hexagonArchReason)"
@@ -484,6 +557,7 @@ class ImageEngine private constructor(
                 return@withContext false
             }
             isLoaded = true
+            loadedDiffusionModelPath = diffusionModelPath
             modelVersion = runCatching { nativeModelVersion() }.getOrDefault("Unknown")
             CriticalLog.log("imagegen", "new_sd_ctx done: $modelVersion")
             _state.value = ImageState.Ready
