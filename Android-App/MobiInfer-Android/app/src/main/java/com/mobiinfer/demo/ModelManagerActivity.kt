@@ -3312,7 +3312,7 @@ class ModelManagerActivity : AppCompatActivity() {
                 engine.state.value is LlamaState.ModelReady
             if (shouldUnload) {
                 withContext(Dispatchers.IO) {
-                    runCatching { engine.unloadModel() }
+                    runCatchingNonCancellation { engine.unloadModel() }
                 }
             }
             ModelDownloadService.start(this@ModelManagerActivity, modelId)
@@ -3344,7 +3344,7 @@ class ModelManagerActivity : AppCompatActivity() {
             // (check loadedModelId, not selectedModelId, because the user may
             // have lazily switched selection before deleting the loaded model).
             if (LlamaEngine.loadedModelId == model.id && engine.state.value is LlamaState.ModelReady) {
-                runCatching { engine.unloadModel() }
+                runCatchingNonCancellation { engine.unloadModel() }
             }
             if (model.isImage) {
                 try {

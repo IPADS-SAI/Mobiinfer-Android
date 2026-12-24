@@ -899,7 +899,7 @@ class MainActivity : AppCompatActivity() {
         conversationLoadJob = lifecycleScope.launch {
             val (loaded, list, selectionSaved) = withContext(ConversationStore.ioDispatcher) {
                 val msgs = ConversationStore.loadOrNull(appCtx, id)
-                val saved = msgs != null && runCatching { ConversationStore.setCurrentId(appCtx, id) }.isSuccess
+                val saved = msgs != null && runCatchingNonCancellation { ConversationStore.setCurrentId(appCtx, id) }.isSuccess
                 Triple(msgs, ConversationStore.list(appCtx), saved)
             }
             if (loadToken != conversationLoadToken || isDestroyed || isFinishing) return@launch
@@ -2130,9 +2130,9 @@ class MainActivity : AppCompatActivity() {
     ) {
         val conversationId = currentConversationId ?: return
         imageWorkScope.launch(ConversationStore.ioDispatcher + NonCancellable) {
-            runCatching {
-                val saved = ConversationStore.loadOrNull(applicationContext, conversationId) ?: return@runCatching
-                if (saved.any { it is ChatMessage.ImageResult && it.id == id }) return@runCatching
+            runCatchingNonCancellation {
+                val saved = ConversationStore.loadOrNull(applicationContext, conversationId) ?: return@runCatchingNonCancellation
+                if (saved.any { it is ChatMessage.ImageResult && it.id == id }) return@runCatchingNonCancellation
                 val result = ChatMessage.ImageResult(
                     id = id,
                     prompt = request.prompt,
@@ -2199,7 +2199,7 @@ class MainActivity : AppCompatActivity() {
         // discarded when that model is unloaded.
         if (isModelReady) {
             lifecycleScope.launch(Dispatchers.IO) {
-                runCatching {
+                runCatchingNonCancellation {
                     engine.recordImageToolTurn(request.prompt, File(pngPath).name)
                 }.onFailure { Log.w(TAG, "recordImageToolTurn failed", it) }
             }
@@ -2620,7 +2620,7 @@ class MainActivity : AppCompatActivity() {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Error loading model", e)
-                runCatching { engine.unloadModel() }
+                runCatchingNonCancellation { engine.unloadModel() }
                 engine.resetToInitialized()
                 hasAutoLoaded = false
                 withContext(NonCancellable + Dispatchers.Main) {
@@ -3589,7 +3589,7 @@ class MainActivity : AppCompatActivity() {
                     engine.state.value is LlamaState.ModelReady ||
                     engine.state.value is LlamaState.Error
                 ) {
-                    runCatching { engine.unloadModel() }
+                    runCatchingNonCancellation { engine.unloadModel() }
                     isModelReady = false
                 }
                 val mmprojArg = mmprojFile?.takeIf { it.exists() }?.absolutePath
@@ -3658,14 +3658,14 @@ class MainActivity : AppCompatActivity() {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Inline model load failed", e)
-                runCatching { engine.unloadModel() }
+                runCatchingNonCancellation { engine.unloadModel() }
                 withContext(NonCancellable + Dispatchers.Main) {
                     isInlineModelLoad = false
                     if (hadPendingRestore) pendingRestore = true
                     chatAdapter.clearActiveAiMessage()
                     if (placeholderId >= 0) removeMessage(placeholderId)
                     imageMessageId?.let { removeMessage(it) }
-                    runCatching { engine.resetToInitialized() }
+                    runCatchingNonCancellation { engine.resetToInitialized() }
                     isModelReady = false
                     pendingPrompt?.let { etInput.setText(it) }
                     pendingPrompt = null
@@ -3876,11 +3876,11 @@ class MainActivity : AppCompatActivity() {
                         streamError = cause
                     }
                     withContext(NonCancellable) {
-                        val (prefillRate, decodeRate) = runCatching {
+                        val (prefillRate, decodeRate) = runCatchingNonCancellation {
                             engine.readPerformanceRates()
                         }.getOrDefault(null to null)
                         val visionEncodingMs = if (imageProcessingMs != null) {
-                            runCatching { engine.readVisionEncodingMs() }.getOrNull()
+                            runCatchingNonCancellation { engine.readVisionEncodingMs() }.getOrNull()
                         } else null
                         val totalMs = imageProcessingMs?.plus((System.nanoTime() - inferenceStartNs) / 1_000_000)
                             ?: ((System.nanoTime() - inferenceStartNs) / 1_000_000)
@@ -4168,7 +4168,7 @@ class MainActivity : AppCompatActivity() {
             val appliedTool = lastSystemPromptHadImageTool
             if (appliedTool != null && appliedTool != LlamaEngine.isImageToolEnabled(applicationContext)) {
                 lifecycleScope.launch {
-                    runCatching { engine.unloadModel() }
+                    runCatchingNonCancellation { engine.unloadModel() }
                     isModelReady = false
                     Toast.makeText(
                         this@MainActivity,

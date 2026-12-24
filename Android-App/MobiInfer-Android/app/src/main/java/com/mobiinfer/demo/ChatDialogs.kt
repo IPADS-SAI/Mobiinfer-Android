@@ -72,7 +72,7 @@ internal object ChatDialogs {
                     val appCtx = activity.applicationContext
                     activity.lifecycleScope.launch {
                         val renamed = withContext(ConversationStore.ioDispatcher + NonCancellable) {
-                            runCatching { ConversationStore.rename(appCtx, meta.id, name) }.isSuccess
+                            runCatchingNonCancellation { ConversationStore.rename(appCtx, meta.id, name) }.isSuccess
                         }
                         if (activity.isDestroyed || activity.isFinishing) return@launch
                         if (renamed) onRenamed()
@@ -102,7 +102,7 @@ internal object ChatDialogs {
                 val deleteToken = if (deletingCurrent) prepareDetachCurrent() else -1L
                 activity.lifecycleScope.launch {
                     val (deleted, nextId) = withContext(ConversationStore.ioDispatcher + NonCancellable) {
-                        val success = runCatching { ConversationStore.delete(appCtx, meta.id) }.isSuccess
+                        val success = runCatchingNonCancellation { ConversationStore.delete(appCtx, meta.id) }.isSuccess
                         val remaining = if (deletingCurrent) ConversationStore.list(appCtx) else emptyList()
                         val next = remaining.firstOrNull { it.id == meta.id } ?: remaining.firstOrNull()
                         success to next?.id

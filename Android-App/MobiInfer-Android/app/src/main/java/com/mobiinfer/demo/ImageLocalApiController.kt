@@ -806,7 +806,7 @@ object ImageLocalApiController {
                     ),
                 )
             } finally {
-                runCatching { outFile.delete() }
+                runCatchingNonCancellation { outFile.delete() }
             }
         }
 
@@ -854,7 +854,7 @@ object ImageLocalApiController {
                     ImageApiMemoryGuard.requireReleased(
                         ChatModelRelease.forImage(llama, cancelGenerationFirst = false),
                     )
-                    runCatching {
+                    runCatchingNonCancellation {
                         System.gc()
                         Runtime.getRuntime().gc()
                     }

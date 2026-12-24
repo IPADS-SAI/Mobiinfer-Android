@@ -1219,7 +1219,7 @@ class LlamaEngine private constructor(
                     winnerSlot.await()
                 } catch (e: Throwable) {
                     jobs.forEach { it.cancel() }
-                    openConns.values.forEach { runCatching { it.disconnect() } }
+                    openConns.values.forEach { runCatchingNonCancellation { it.disconnect() } }
                     if (e !is CancellationException && saw416Reset.get()) {
                         withContext(NonCancellable) {
                             jobs.forEach { it.join() }
@@ -2155,7 +2155,7 @@ class LlamaEngine private constructor(
                 }
 
                 System.loadLibrary("mobiinfer")
-                runCatching { nativeSetCacheDir(context.cacheDir.absolutePath) }
+                runCatchingNonCancellation { nativeSetCacheDir(context.cacheDir.absolutePath) }
                     .onFailure { Log.w(TAG, "Failed to register native cache dir", it) }
 
                 val initDecision = probeLog.resolveInitDecision(isMediaTekDevice())
@@ -2187,9 +2187,9 @@ class LlamaEngine private constructor(
                 } catch (e: Throwable) {
                     Log.w(TAG, "Failed to initialize KV snapshot store", e)
                 }
-                val probedBackend = runCatching { RuntimeBackend.fromNativeCode(nativeGetActiveBackend()) }
+                val probedBackend = runCatchingNonCancellation { RuntimeBackend.fromNativeCode(nativeGetActiveBackend()) }
                     .getOrDefault(RuntimeBackend.CPU)
-                val probedDesc = runCatching { nativeGetBackendDescription() }.getOrDefault("")
+                val probedDesc = runCatchingNonCancellation { nativeGetBackendDescription() }.getOrDefault("")
                 val probedLowVmem = if (probedBackend.isHexagonNpu) {
                     try {
                         nativeIsLowVmem()
@@ -2385,7 +2385,7 @@ class LlamaEngine private constructor(
                 withNativeTimeout("prepare resources", PREPARE_TIMEOUT_SECONDS) { prepare() }.let {
                     if (it != 0) throw modelLoadFailure(AppError.LoadStage.PREPARE, it, "Failed to prepare resources (code: $it)${nativeErrorSuffix()}")
                 }
-                val statsJson = runCatching { nativeMoeStats() }.getOrNull()
+                val statsJson = runCatchingNonCancellation { nativeMoeStats() }.getOrNull()
                 val authoritativeContextSize = MemoryPressureController.parseContextSizeFromStats(
                     statsJson = statsJson,
                     fallback = requestedContextSize,
@@ -2414,9 +2414,9 @@ class LlamaEngine private constructor(
                     )
                 }
                 loadedKvPaged = authoritativeKvPaged
-                val actualBackend = runCatching { RuntimeBackend.fromNativeCode(nativeGetActiveBackend()) }
+                val actualBackend = runCatchingNonCancellation { RuntimeBackend.fromNativeCode(nativeGetActiveBackend()) }
                     .getOrDefault(getActiveBackend())
-                val rawActualDesc = runCatching { nativeGetBackendDescription() }
+                val rawActualDesc = runCatchingNonCancellation { nativeGetBackendDescription() }
                     .getOrDefault(getActiveBackendDescription())
                 val actualDesc = formatBackendDescription(
                     rawActualDesc,
@@ -2466,7 +2466,7 @@ class LlamaEngine private constructor(
                 CriticalLog.log("llama", "loadModel failed (${modelInfo.id}): ${e.message}")
                 detachPressureOwner()
                 if (e !is NativeCallTimeoutException && nativeLoaded) {
-                    runCatching { unload() }
+                    runCatchingNonCancellation { unload() }
                         .onFailure { Log.w(TAG, "unload after loadModel failure failed", it) }
                 }
                 loadedModelId = null
@@ -2776,7 +2776,7 @@ class LlamaEngine private constructor(
 
     /** The model's chat template source, or null when it has none. */
     suspend fun chatTemplate(): String? = withContext(llamaDispatcher) {
-        runCatching { chatTemplateNative() }.getOrNull()?.takeIf { it.isNotBlank() }
+        runCatchingNonCancellation { chatTemplateNative() }.getOrNull()?.takeIf { it.isNotBlank() }
     }
 
     /**
@@ -3036,7 +3036,7 @@ class LlamaEngine private constructor(
                 setImageMaxSliceNumsNative(savedSliceCap)
             }
             _state.value = LlamaState.ModelReady
-            runCatching { consumePendingPressure() }
+            runCatchingNonCancellation { consumePendingPressure() }
             try {
                 consumePendingSilentLoopbackDowngradeLocked()
             } catch (e: CancellationException) {
