@@ -56,13 +56,11 @@ jobs:
         run: |
           set -euo pipefail
           BUILD_DIR="build-regression-asan-ubsan"
-          REGEX='^test-(moe-|kv-|qwen4-|qwen35-|minicpm5-moe|paged-kv-|server-|htp-|opbuf-|hexagon-|context-runtime-config|sched-graph-cache|chunk-pager-|spec-|gdn-|sampling-248k-fast|dspark-shortlist|perf-timer-mid-decode-sync|android-env-guard|load-mode-params)'
-          # Pre-existing exclusions tracked for follow-up fixes:
-          #   - test-moe-fixture-a: ASAN stack-use-after-scope in src/llama-moe-slot-io.cpp
-          #   - test-moe-lookahead-momentum: ASAN heap-buffer-overflow in src/llama-moe-prefetch-schedule.h
+          REGEX='^test-(moe-|kv-|qwen4-|qwen35-|minicpm5-moe|paged-kv-|server-|htp-|opbuf-|hexagon-|context-runtime-config|sched-graph-cache|chunk-pager-|spec-|gdn-|sampling-248k-fast|dspark-shortlist|perf-timer-mid-decode-sync|android-env-guard|load-mode-params|quant-int64-offsets)'
+          # Non-bug sanitizer-environment exclusions (both covered by the non-ASAN `host` job):
           #   - test-kv-cells: raw RSS threshold (<40 MiB) exceeded by ASAN shadow/redzone overhead
-          #   - test-paged-kv-cache: exceeds timeout under ASAN+UBSAN instrumentation (covered by `host`)
-          EXCLUDE='^(test-kv-cells|test-paged-kv-cache|test-moe-fixture-a|test-moe-lookahead-momentum)$'
+          #   - test-paged-kv-cache: exceeds timeout under ASAN+UBSAN instrumentation
+          EXCLUDE='^(test-kv-cells|test-paged-kv-cache)$'
 
           cmake -S . -B "$BUILD_DIR" -G Ninja \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
