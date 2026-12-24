@@ -82,6 +82,7 @@ endif()
 add_library(${CMAKE_PROJECT_NAME} SHARED
         llama_jni.cpp
         moe_kvsnap.cpp
+        moe_local_api.cpp
         moe_pressure_controller.cpp
         moe_runtime.cpp
         moe_sd_provider.cpp
