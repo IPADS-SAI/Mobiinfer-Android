@@ -61,7 +61,8 @@ inline const char * mode_name(mode m) {
 struct policy_input {
     mode    cfg_mode         = mode::auto_mode;
     int32_t n_expert         = 0;
-    int32_t effective_window = 0; // active backed decode window slots for this layer
+    int32_t effective_window = 0; // active backed decode window slots (cache + prefetch) for this layer
+    int32_t prefetch_slots   = 0; // lookahead prefetch reserve slots inside effective_window
     int32_t n_rows           = 1; // decode/verify batch width (tokens in ubatch)
     size_t  expert_bytes     = 0; // total bytes per expert (gate + up + down)
     bool    window_mode      = false;
@@ -70,18 +71,21 @@ struct policy_input {
     bool    direct_buft      = false;
 };
 
-// Minimum verify batch width for auto-enabling decode split overlap:
-// Narrow batches (n_rows <= 3) execute too few hit experts per layer (~0.30-0.45 ms)
-// to amortize the fixed Phase B HTP0<->CPU split overhead (~0.42 ms/layer on SM8975).
-// Speculative verify batches with n_rows >= 4 hide ~0.75-1.10 ms/layer of UFS I/O,
-// yielding a clear net speedup (+6.9-7.5% on Q2_K W=64, -3.7..-5.3 ms/st on Q4_K W=96).
-static constexpr int32_t kAutoMinRows = 4;
+// Minimum batch widths for auto-enabling decode split overlap:
+// With Compiled OpBatch Plan Cache + deferred lookahead overlap, Phase A/B host
+// dispatch overhead is <0.05 ms/layer, so tight-window / medium-or-large expert
+// regimes benefit from Hit-DSP || Miss-UFS overlap starting at n_rows == 1
+// (e.g. +6.4% on standalone Q3_K W=56 1-token decode and +5.5% on speculative verify),
+// while higher-residency Q4_K windows (50% < W/E <= 75%) activate at n_rows >= 2.
+static constexpr int32_t kAutoMinRows        = 1;
+static constexpr int32_t kAutoHighHitMinRows = 2;
 
 // Auto-enable criteria:
 //   - Always OFF when window is absent, all-resident (W >= E), released, shared-decode, or baseless-direct.
 //   - Explicit ON (mode::on) enables for any n_rows >= 1.
-//   - Auto (mode::auto_mode) requires n_rows >= kAutoMinRows (4) AND:
-//       * Large expert tiers (>= 1.5 MiB/expert, e.g. Q4_K / Q4_0 / Q8_0): ON when W/E <= 75%.
+//   - Auto (mode::auto_mode) requires n_rows >= kAutoMinRows (1) AND:
+//       * Large expert tiers (>= 1.5 MiB/expert, e.g. Q4_K / Q4_0 / Q8_0):
+//           ON at W/E <= 50% for n_rows >= 1, and up to W/E <= 75% for n_rows >= 2.
 //       * Medium expert tiers (>= 1.15 MiB/expert, e.g. Q3_K): ON when W/E <= 50%.
 //       * Tight windows on any quant (e.g. Q2_K W=32 / W=64 / W=96): ON when W/E <= 40%.
 //   - Strictly OFF on high-hit Q2_K W=192 (75%) / W=160 (62.5%) / W=128 (50%) so they pay 0 extra FastRPC.
@@ -105,10 +109,13 @@ inline bool should_enable(const policy_input & in) {
     constexpr size_t kLargeExpertBytes  = 1536u * 1024u; // 1.5 MiB (Q4_K / Q4_0 / Q8_0)
     constexpr size_t kMediumExpertBytes = 1152u * 1024u; // 1.15 MiB (Q3_K)
 
-    const int64_t w = (int64_t) in.effective_window;
-    const int64_t e = (int64_t) in.n_expert;
+    const int64_t pf = in.prefetch_slots > 0 ? (int64_t) in.prefetch_slots : 0;
+    const int64_t w  = ((int64_t) in.effective_window > pf)
+        ? ((int64_t) in.effective_window - pf)
+        : (int64_t) in.effective_window;
+    const int64_t e  = (int64_t) in.n_expert;
 
-    if (in.expert_bytes >= kLargeExpertBytes && w * 4 <= e * 3) {
+    if (in.expert_bytes >= kLargeExpertBytes && in.n_rows >= kAutoHighHitMinRows && w * 4 <= e * 3) {
         return true;
     }
     if (in.expert_bytes >= kMediumExpertBytes && w * 2 <= e) {

@@ -65,6 +65,11 @@ if (WIN32)
     add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
 endif()
 
+if (LLAMA_STANDALONE AND ANDROID AND (ANDROID_ABI STREQUAL "arm64-v8a" OR ANDROID_ABI STREQUAL "x86_64"))
+    # Android 15+/16+ 16 KB ELF page-size alignment for standalone NDK binaries & shared libraries.
+    add_link_options(-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384)
+endif()
+
 if (MSVC)
     add_compile_options("$<$<COMPILE_LANGUAGE:C>:/utf-8>")
     add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/utf-8>")
@@ -195,6 +200,7 @@ endif()
 #
 
 add_subdirectory(src)
+add_subdirectory(src/moe)
 
 #
 # utils, programs, examples and tests

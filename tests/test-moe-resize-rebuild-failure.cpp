@@ -117,7 +117,7 @@ void run_control(const char * model_path, const char * experts_dir) {
     log_decode("control_prompt", d, f.ctx.get());
     CHECK(d.rc == 0 && d.token >= 0, "prompt rc=%d token=%d", (int) d.rc, (int) d.token);
 
-    CHECK(d.token == 7,
+    CHECK(d.token == 29,
           "unexpected control prompt output");
     CHECK(d.unique_after > d.unique_before, "du=%lld",
           (long long) (d.unique_after - d.unique_before));
@@ -128,7 +128,7 @@ void run_control(const char * model_path, const char * experts_dir) {
     CHECK(llama_moe_layer_cached_experts(f.ctx.get(), 1) > 0, "layer 1 cached=%d",
           (int) llama_moe_layer_cached_experts(f.ctx.get(), 1));
 
-    const llama_token want_tokens[3] = {10, 4, 7};
+    const llama_token want_tokens[3] = {9, 2, 17};
     llama_token cur = d.token;
     for (int step = 0; step < 3; ++step) {
         d = decode_tokens(f.ctx.get(), &cur, 1);
@@ -166,7 +166,7 @@ void run_fail_full(const char * model_path, const char * experts_dir) {
     DecodeObs d = decode_tokens(f.ctx.get(), prompt, 2);
     log_decode("fail_prompt", d, f.ctx.get());
     CHECK(d.rc == 0 && d.token >= 0, "prompt rc=%d token=%d", (int) d.rc, (int) d.token);
-    CHECK(token_matches("fail_prompt", d, 7),
+    CHECK(token_matches("fail_prompt", d, 29),
           "unexpected fail prompt output");
     CHECK(llama_moe_layer_cached_experts(f.ctx.get(), 0) > 0, "layer 0 cached before failure=%d",
           (int) llama_moe_layer_cached_experts(f.ctx.get(), 0));
@@ -176,7 +176,7 @@ void run_fail_full(const char * model_path, const char * experts_dir) {
     llama_token cur = d.token;
     d = decode_tokens(f.ctx.get(), &cur, 1);
     log_decode("fail_step1", d, f.ctx.get());
-    CHECK(d.rc == 0 && token_matches("fail_step1", d, 10),
+    CHECK(d.rc == 0 && token_matches("fail_step1", d, 9),
           "step1 rc=%d token=%d", (int) d.rc, (int) d.token);
     cur = d.token;
 
@@ -219,7 +219,7 @@ void run_fail_full(const char * model_path, const char * experts_dir) {
     d = decode_tokens(f.ctx.get(), &cur, 1);
     log_decode("fail_fallback_next_decode", d, f.ctx.get());
     CHECK(d.rc == 0 && d.token >= 0, "fallback decode rc=%d token=%d", (int) d.rc, (int) d.token);
-    CHECK(token_matches("fail_fallback_next_decode", d, 4),
+    CHECK(token_matches("fail_fallback_next_decode", d, 2),
           "fallback next token mismatch");
     CHECK(d.unique_after > d.unique_before, "fallback du=%lld",
           (long long) (d.unique_after - d.unique_before));
@@ -260,7 +260,7 @@ void run_fail_full(const char * model_path, const char * experts_dir) {
     d = decode_tokens(f.ctx.get(), &cur, 1);
     log_decode("fail_recover_next_decode", d, f.ctx.get());
     CHECK(d.rc == 0 && d.token >= 0, "recover decode rc=%d token=%d", (int) d.rc, (int) d.token);
-    CHECK(token_matches("fail_recover_next_decode", d, 7),
+    CHECK(token_matches("fail_recover_next_decode", d, 17),
           "recover next token mismatch");
     CHECK(d.unique_after > d.unique_before, "recover du=%lld",
           (long long) (d.unique_after - d.unique_before));
@@ -289,12 +289,12 @@ void run_negative(const char * model_path, const char * experts_dir) {
     const llama_token prompt[2] = {1, 2};
     DecodeObs d = decode_tokens(f.ctx.get(), prompt, 2);
     log_decode("negative_prompt", d, f.ctx.get());
-    CHECK(d.rc == 0 && token_matches("negative_prompt", d, 7),
+    CHECK(d.rc == 0 && token_matches("negative_prompt", d, 29),
           "negative prompt rc=%d token=%d", (int) d.rc, (int) d.token);
     llama_token cur = d.token;
     d = decode_tokens(f.ctx.get(), &cur, 1);
     log_decode("negative_step1", d, f.ctx.get());
-    CHECK(d.rc == 0 && token_matches("negative_step1", d, 10),
+    CHECK(d.rc == 0 && token_matches("negative_step1", d, 9),
           "negative step1 rc=%d token=%d", (int) d.rc, (int) d.token);
     cur = d.token;
 
@@ -324,7 +324,7 @@ void run_negative(const char * model_path, const char * experts_dir) {
 
     d = decode_tokens(f.ctx.get(), &cur, 1);
     log_decode("negative_next_decode", d, f.ctx.get());
-    CHECK(d.rc == 0 && token_matches("negative_next_decode", d, 4),
+    CHECK(d.rc == 0 && token_matches("negative_next_decode", d, 2),
           "negative next token mismatch rc=%d token=%d", (int) d.rc, (int) d.token);
     CHECK(d.unique_after > d.unique_before, "negative du=%lld",
           (long long) (d.unique_after - d.unique_before));

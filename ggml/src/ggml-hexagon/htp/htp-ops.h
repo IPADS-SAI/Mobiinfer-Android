@@ -30,6 +30,7 @@ enum htp_data_type {
     HTP_TYPE_Q4_K   = 12,
     HTP_TYPE_Q5_K   = 13,
     HTP_TYPE_Q6_K   = 14,
+    HTP_TYPE_IQ3_XXS = 18,
     HTP_TYPE_IQ4_NL = 20,
     HTP_TYPE_I16    = 25,
     HTP_TYPE_I32    = 26,
@@ -38,6 +39,11 @@ enum htp_data_type {
     HTP_TYPE_MXFP4  = 39,
     HTP_TYPE_Q1_0   = 41,
     HTP_TYPE_Q2_0   = 42,
+    HTP_TYPE_IQ2_NL     = 43,
+    HTP_TYPE_IQ3_NL     = 44,
+    HTP_TYPE_IQ2_NL_G16 = 45,
+    HTP_TYPE_IQ3_NL_G16 = 46,
+    HTP_TYPE_IQ5_NL_G16 = 47,
 
     HTP_TYPE_INVALID
 };
@@ -222,9 +228,8 @@ enum htp_op_flags {
 
 // Wire ABI version for host/skel pairing. Bump whenever *anything* about the
 // host<->skel wire contract changes (IDL methods, opcodes, descriptors, etc.).
-// Version 7: Stage-2 HTP_OP_MOE_MAP_SLOTS + HTP_STATUS_MOE_MISS + HTP_TYPE_I16
-// + miss_node_idx in htp_opbatch_rsp (OPS3).
-#define HTP_IFACE_ABI_VERSION 7
+// Version 8: add HTP_TYPE_IQ2_NL_G16 (45), HTP_TYPE_IQ3_NL_G16 (46), HTP_TYPE_IQ5_NL_G16 (47).
+#define HTP_IFACE_ABI_VERSION 8
 
 // stop() returns this when compute/queue teardown succeeded but one or more DSP
 // mappings could not be unmapped; the context is kept for a close() retry.
@@ -357,7 +362,7 @@ struct htp_opbatch_rsp {
     // reading a shorter legacy response.  Host and skels must be rebuilt
     // together whenever this layout changes.
     uint32_t abi_magic;      // HTP_OPBATCH_ABI_MAGIC
-    uint32_t miss_node_idx;  // HTP_STATUS_MOE_MISS: host node index of missed HTP_OP_MOE_MAP_SLOTS (0 otherwise)
+    uint32_t miss_node_idx;  // HTP_STATUS_MOE_MISS: packed (batch_rel_op << 16) | (host_node_idx & 0xFFFF); 0 otherwise
     struct htp_opbuf_stats opbuf;
     struct htp_dma_stats   dma_stats;
     // struct htp_prof_desc profs[];  -- dspqueue buf 0
@@ -378,6 +383,20 @@ static inline int htp_opbatch_rsp_size_ok(uint32_t rsp_size, uint32_t n_dbufs) {
 
 static inline int htp_opbatch_rsp_magic_ok(uint32_t abi_magic) {
     return abi_magic == HTP_OPBATCH_ABI_MAGIC;
+}
+
+// Stage-2 HTP_STATUS_MOE_MISS packed response payload helpers:
+// high 16 bits = batch-local op index, low 16 bits = host node index.
+static inline uint32_t htp_moe_pack_miss_idx(uint32_t rel_op, uint32_t node_idx) {
+    return ((rel_op & 0xFFFFu) << 16) | (node_idx & 0xFFFFu);
+}
+
+static inline uint32_t htp_moe_unpack_miss_rel_op(uint32_t packed) {
+    return (packed >> 16) & 0xFFFFu;
+}
+
+static inline uint32_t htp_moe_unpack_miss_node_idx(uint32_t packed) {
+    return packed & 0xFFFFu;
 }
 
 #endif /* HTP_OPS_H */

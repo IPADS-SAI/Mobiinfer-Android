@@ -3,18 +3,23 @@
 #include "llama.h"
 #include "llama-ext.h"
 #include "llama-cparams.h"
+#include "llama-context-config.h"
 #include "llama-graph.h"
 #include "llama-adapter.h"
 #include "llama-impl.h"
+#include "llama-moe-step.h"
 #include "llama-qwen4-kv-streamer.h"
 
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
 
+#include <atomic>
+#include <condition_variable>
 #include <functional>
 #include <map>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -43,6 +48,206 @@ struct llama_dflash_a4_state {
     std::vector<int32_t> ids_shared; // [n_pool] vocab rows of the shared 2nd/3rd pool
 };
 
+// Mutable per-step state of DSpine2 draft execution, owned by the draft context.
+struct llama_dspine_step_state {
+    bool         active        = false;
+    bool         valid_prev    = false;
+    int32_t      anc_tok       = 0;
+    int32_t      anc_pos       = 0;
+    llama_seq_id seq_id        = 0;
+    int32_t      tail_steps    = 7;
+    int32_t      pass1_topk    = 1024;
+    bool         no_bridge     = false;
+    bool         use_selector  = false;
+    bool         use_minitail  = false;
+    int32_t      sel_topk      = 16;
+    bool         use_host_embd = false;
+    bool         use_ext_clsm  = false;
+    bool         capture_debug = false;
+    int32_t      qsa_n_kv      = 0;
+    int32_t      qsa_n_kv_cap  = 0;
+    bool         has_gdn_state = false;
+    bool         gdn_from_snap = false;
+    int32_t      gdn_cell      = -1;
+    int32_t      qsa_fa_mode   = 1;
+    int32_t      qsa_rot_k_n   = 0;
+    int32_t      qsa_rot_v_n   = 0;
+
+    // Persistent QSA Hadamard rotation matrices staged once on draft layer-0 backend
+    // (0 bytes when target KV cache has attn_rot_k == false && attn_rot_v == false)
+    ggml_context_ptr             qsa_rot_ctx;
+    ggml_backend_buffer_ptr      qsa_rot_buf;
+    ggml_tensor *                t_qsa_rot_k        = nullptr; // F32 [nrot_k, nrot_k]
+    ggml_tensor *                t_qsa_rot_v        = nullptr; // F32 [nrot_v, nrot_v]
+    int32_t                      qsa_rot_cached_k_n = 0;
+    int32_t                      qsa_rot_cached_v_n = 0;
+    const class llama_kv_cache * qsa_rot_tgt_kv     = nullptr;
+
+    // Persistent QSP-Bridge core tables materialized once on draft weight backend (zero per-step gather/transpose)
+    ggml_context_ptr        core_ctx;
+    ggml_backend_buffer_ptr core_buf;
+    ggml_tensor *           t_lm_core      = nullptr; // [n_embd, core_k]
+    ggml_tensor *           t_emb_core_t   = nullptr; // [core_k, n_embd]
+    const llama_model *     core_tgt_model = nullptr;
+    ggml_type               core_type      = GGML_TYPE_COUNT;
+
+    // Cached environment-variable knobs (parsed once per draft context, avoiding per-step getenv)
+    struct env_config {
+        bool      loaded           = false;
+        int32_t   tail_steps_ovr   = -1;      // LLAMA_DSPINE_TAIL_STEPS (< 0 = unset)
+        int32_t   topk_cand_ovr    = 0;       // LLAMA_DSPINE_TOPK_CAND (<= 0 = unset)
+        bool      no_bridge_ovr    = false;   // LLAMA_DSPINE_NO_BRIDGE
+        bool      no_selector_ovr  = false;   // LLAMA_DSPINE_NO_SELECTOR
+        bool      no_minitail_ovr  = false;   // LLAMA_DSPINE_NO_MINITAIL
+        int32_t   mt_threads_ovr   = 0;       // LLAMA_DSPINE_MT_THREADS (<= 0 = auto)
+        bool      mt_lm_cache      = true;    // LLAMA_DSPINE_MT_LM_CACHE (0 = disable host lm_head row cache)
+        int32_t   sel_topk_ovr     = 0;       // LLAMA_DSPINE_SEL_TOPK (<= 0 = unset)
+        int32_t   qsa_fa_ovr       = -1;      // LLAMA_DSPINE_QSA_FA (< 0 = unset)
+        bool      qsa_bucket       = true;    // LLAMA_DSPINE_QSA_BUCKET
+        bool      core_cache_off   = false;   // LLAMA_DSPINE_CORE_TYPE=off|0
+        ggml_type core_type_ovr    = GGML_TYPE_COUNT; // LLAMA_DSPINE_CORE_TYPE=f16|q8_0|q4_0
+        bool      emb_on_dev       = true;    // LLAMA_DSPINE_EMB_ON_DEV
+        bool      profile_sel      = false;   // LLAMA_DSPINE_PROFILE_SEL
+    } env_cfg;
+
+    bool flash_stream_warned = false;
+
+    // Optional device-resident mirror of target token_embd (flat, un-tiled) when draft runs on an
+    // accelerator backend (e.g. Hexagon HTP) while target token_embd resides on CPU host RAM.
+    // Eliminates CPU<->HTP graph splits on every bridge/tail embedding lookup.
+    ggml_context_ptr        emb_ctx;
+    ggml_backend_buffer_ptr emb_buf;
+    ggml_tensor *           t_tok_embd_dev = nullptr;
+    const llama_model *     emb_tgt_model  = nullptr;
+
+    std::vector<float> anc_embd_host; // [n_embd] host-dequantized anchor embedding (zero-ION path)
+    std::vector<float> layer_fusion_probs_host; // [6 * n_layer] precomputed softmax(layer_fusion_weights)
+    bool               layer_fusion_probs_loaded = false;
+    std::vector<float> h_prev;        // [n_embd]
+    std::vector<float> aux_prev;      // [n_embd * 5]
+    std::vector<float> gdn_bnd_34;    // [n_embd * 3]
+    std::vector<float> gdn_bnd_38;    // [n_embd * 3]
+    int32_t            gdn_bnd_valid[3] = { 0, 0, 0 };
+
+    std::array<std::vector<int32_t>, 5> qsa_sel_slots;
+    std::array<const float *, 5>        qsa_k_ext = {};
+    std::array<const float *, 5>        qsa_v_ext = {};
+    std::array<const float *, 2>        gdn_s_ext = {};
+
+    // Host shortlist cache (used when shortlist_ids resides on a non-host buffer)
+    std::vector<int32_t> shortlist_host;
+    bool                 shortlist_host_loaded = false;
+
+    // Host Markov selector scratch buffers (zero per-step heap allocations)
+    std::vector<int32_t> sel_cand;
+    std::vector<float>   sel_unary;
+    std::vector<float>   sel_gate;
+    std::vector<float>   sel_prev_buf;
+    std::vector<float>   sel_next_buf;
+    std::vector<float>   sel_cond_buf;
+    std::vector<float>   sel_prefix_state_buf;
+    std::vector<float>   sel_decay_buf;
+    std::vector<float>   sel_one_m_decay_buf;
+    const ggml_tensor *  sel_decay_cached_tensor = nullptr;
+    std::vector<float>   sel_scores_buf;
+    std::vector<int32_t> sel_cands_buf;
+    int64_t              sel_walk_calls = 0;
+    int64_t              sel_walk_us    = 0;
+    int64_t              step_calls     = 0;
+    int64_t              step_us        = 0;
+
+    // Host MiniTail-GRU + lm_head reranker scratch buffers (zero per-step heap allocations)
+    std::vector<float>   mt_h_raw;          // [n_embd * n_prop]
+    std::vector<float>   mt_h_proj_all;     // [d_mt * n_prop]
+    std::vector<float>   mt_emb_buf;        // [n_embd]
+    std::vector<uint8_t> mt_emb_raw_buf;    // fallback row bytes for non-host tok_embd
+    std::vector<float>   mt_emb_proj_buf;   // [d_mt]
+    std::vector<float>   mt_x_buf;          // [d_mt]
+    std::vector<float>   mt_gru_h;          // [d_mt]
+    std::vector<float>   mt_gru_ih;         // [3 * d_mt]
+    std::vector<float>   mt_gru_hh;         // [3 * d_mt]
+    std::vector<float>   mt_h_norm;         // [d_mt]
+    std::vector<float>   mt_u_buf;          // [n_embd]
+    std::vector<uint8_t> mt_q_buf;          // quantized input vector scratch (batch or single)
+    std::vector<uint8_t> mt_lm_row_buf;     // fallback row bytes for non-host / tiled lm_head
+    std::vector<float>   mt_lm_f32_buf;     // fallback dequantized lm_head row
+    std::vector<int32_t> mt_local_cands_buf;// [top_k] local row indices into lm_head_p1
+    std::vector<const uint8_t *> mt_lm_row_ptrs; // [top_k] resolved raw quantized row pointers for slot rerank
+    int64_t              mt_walk_calls  = 0;
+    int64_t              mt_walk_us     = 0;
+    int64_t              mt_lm_get_us   = 0;
+    int64_t              mt_lm_dot_us   = 0;
+
+    // Bounded host raw-row cache for non-host (e.g. HTP0 tiled) lm_head candidate rows.
+    // Stores exact raw quantized row bytes (zero double-quantization loss, zero extra HTP ION).
+    // Two-tier layout when shortlist is active:
+    //   [0 .. n_prefix)                 : direct-indexed hot prefix (top frequency-sorted shortlist rows)
+    //   [n_prefix .. n_prefix+2*n_sets) : 2-way set-associative cache for tail / prompt-specific rows
+    // When no shortlist is active, all slots form a 2-way set-associative cache.
+    struct mt_lm_cache_state {
+        const ggml_tensor         * tensor        = nullptr;
+        const ggml_backend_buffer * buffer        = nullptr;
+        const void                * data          = nullptr;
+        const void                * extra         = nullptr;
+        ggml_type                   type          = GGML_TYPE_COUNT;
+        int64_t               ne0           = 0;
+        int64_t               ne1           = 0;
+        bool                  has_shortlist = false;
+        size_t                row_bytes     = 0;
+        size_t                row_stride    = 0; // 64B-aligned stride per cached row (zero false sharing)
+        int32_t               n_prefix      = 0;
+        int32_t               n_sets        = 0; // power of 2 (0 if fully covered by prefix)
+        std::vector<int32_t>  tags;              // size = n_prefix + 2 * n_sets (-1 = empty)
+        std::vector<uint8_t>  set_lru;           // size = n_sets (0 or 1: next way to evict)
+        std::vector<uint8_t>  rows;              // size = tags.size() * row_stride
+        std::vector<int32_t>  step_miss_ids;     // deduplicated miss local_ids for current step
+        std::vector<int32_t>  step_miss_slots;   // disjoint target cache slots for current step
+        std::vector<uint32_t> slot_epoch;        // per-slot pin epoch for current step
+        uint32_t              cur_epoch     = 0;
+        int64_t               hits          = 0;
+        int64_t               misses        = 0;
+    } mt_lm_cache;
+
+    // Lightweight persistent work-stealing micro-pool for MiniTail-GRU matvecs: wakes workers
+    // once per 7-slot walk, steals 64-row chunks lock-free with a non-blocking entry gate
+    // (zero convoy if a worker is preempted or still waking from cv), and sleeps immediately on exit.
+    struct mt_pool_state {
+        std::mutex                  mtx;
+        std::condition_variable     cv;
+        std::vector<std::thread>    workers;
+        std::atomic<bool>           stop        { false };
+        std::atomic<bool>           in_walk     { false };
+        std::atomic<uint64_t>       gen         { 0 };
+        std::atomic<uint32_t>       gate_state  { 0 }; // bit 0 = open, bits 1..31 = active_workers
+        std::atomic<int32_t>        next_row    { 0 };
+        int32_t                     n_workers   = 0;
+        int32_t                     n_items     = 0;
+        int32_t                     chunk_rows  = 64;
+        void                     (* task_fn)(void *, int32_t, int32_t) = nullptr;
+        void                      * task_ctx    = nullptr;
+
+        ~mt_pool_state() {
+            {
+                std::lock_guard<std::mutex> lock(mtx);
+                stop.store(true, std::memory_order_release);
+                in_walk.store(false, std::memory_order_release);
+            }
+            cv.notify_all();
+            for (auto & th : workers) {
+                if (th.joinable()) {
+                    th.join();
+                }
+            }
+        }
+    };
+    std::unique_ptr<mt_pool_state> mt_pool;
+
+    std::vector<int32_t> out_tokens;
+    std::vector<float>   out_probs;
+    std::vector<float>   debug_h_raw;
+    std::vector<float>   debug_p1_logits;
+};
+
 // "memory" as in abstract memory for the context
 struct llama_memory_i;
 struct llama_memory_context_i;
@@ -62,6 +267,8 @@ struct llama_memory_buffer {
 
 using llama_memory_buffers = std::map<ggml_backend_buffer_type_t, llama_memory_buffer>;
 
+class llama_memory_recurrent;
+
 struct llama_context {
     // init scheduler and compute buffers, reserve worst-case graphs
     llama_context(
@@ -80,10 +287,20 @@ struct llama_context {
 
     void synchronize();
 
+    // Drain pending backend work (main scheduler, deferred GDN commit scheduler,
+    // and MoE step ledger) without flushing perf accounting counters. Use for
+    // internal mid-decode/mid-encode barriers after t_compute_start_us and
+    // n_queued_tokens have been armed for the in-flight batch.
+    bool sync_backends_no_perf();
+
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;
 
     ggml_backend_sched_t get_sched() const;
+
+    bool is_deferred_gdn_commit() const;
+    bool flush_pending_gdn_commit(bool sync_after = false);
+    void reset_gdn_commit_cache();
 
     uint32_t n_ctx()     const;
     uint32_t n_ctx_seq() const;
@@ -138,8 +355,15 @@ struct llama_context {
     void set_abort_callback(bool (*abort_callback)(void * data), void * abort_callback_data);
 
     void set_embeddings (bool value);
+    void set_embeddings_masked(bool value);
     void set_embeddings_pre_norm(bool value, bool masked);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
+    void set_embeddings_layer_inp_post_hc(bool enable);
+    void set_embeddings_layer_inp_skip(bool skip) { embeddings_layer_inp_skip = skip; }
+    bool get_embeddings_layer_inp_skip() const { return embeddings_layer_inp_skip; }
+
+    void            set_qsa_topk_capture(uint32_t lid, bool enable);
+    const int32_t * get_qsa_topk_ith    (uint32_t lid, int32_t i, uint32_t * out_width);
 
     // target aux LM-head rows (draft-pool A4, see llama-ext.h):
     // enable n_rows extra head rows per sequence (0 = disable), upload one sequence's rows and
@@ -160,6 +384,14 @@ struct llama_context {
     // DFlash draft-pool A4 state, owned by this (draft) context (see src/models/dflash.cpp)
     llama_dflash_a4_state       & dflash_a4()       { return dflash_a4_state; }
     const llama_dflash_a4_state & dflash_a4() const { return dflash_a4_state; }
+
+    // DSpine2 per-step draft state & runner
+    llama_dspine_step_state       & dspine_step()       { return dspine_step_state; }
+    const llama_dspine_step_state & dspine_step() const { return dspine_step_state; }
+    bool    dspine_ensure_core_cache(const llama_model * model_tgt);
+    bool    dspine_ensure_tok_embd_dev(const llama_model * model_tgt);
+    bool    dspine_ensure_qsa_rot_tensors(const class llama_kv_cache * tgt_kv);
+    int32_t dspine_draft_step(const llama_dspine_step_input * inp, llama_token * out_tokens, int32_t max_out);
 
     // DFlash2 direct host chain selector
     int32_t dflash_selector_decode_chain(
@@ -184,6 +416,7 @@ struct llama_context {
     bool get_dflash_fused_inject() const { return dflash_fused_inject; }
 
     void moe_spec_feedback(int32_t n_accepted);
+    void moe_prefetch_anchor(const llama_token * tokens, int32_t n_tokens);
 
     void set_causal_attn(bool value);
     void set_warmup(bool value);
@@ -217,8 +450,8 @@ struct llama_context {
     void    set_kv_offload_dir(const char * dir);
     void    set_pressure_idle(bool idle);
     llama_pressure_stats get_pressure_stats() const;
-    size_t  kv_flash_offload(bool idle_full_evict);
-    bool    kv_flash_restore();
+    size_t  kv_flash_offload(bool idle_full_evict, bool already_synced = false);
+    bool    kv_flash_restore(bool already_synced = false);
     bool    ensure_kv_resident_from_idle_offload();
 
     // Internal/test-only hook: when moe_slots is absent (host unit tests without packed experts),
@@ -288,14 +521,18 @@ struct llama_context {
            llama_token * tokens_out,
                 size_t   n_token_capacity,
                 size_t * n_token_count_out,
- llama_state_seq_flags   flags = 0);
+ llama_state_seq_flags   flags = 0,
+                  bool   already_synced = false);
 
     size_t state_seq_save_file(
           llama_seq_id   seq_id,
             const char * filepath,
      const llama_token * tokens,
                 size_t   n_token_count,
- llama_state_seq_flags   flags = 0);
+ llama_state_seq_flags   flags = 0,
+                size_t   prealloc_bytes = 0,
+                  bool   atomic_rename = true,
+                  bool   already_synced = false);
 
     //
     // perf
@@ -384,6 +621,8 @@ private:
     // async-copy enabled layer-input tensors (per cparams.output_layer_inp)
     // from backend into host-side embd_layer_inp buffers
     void extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens);
+    void extract_qsa_topk(const llm_graph_result * res, const llama_ubatch & ubatch,
+                          int64_t n_outputs_prev, int64_t n_outputs, int64_t n_outputs_all);
 
     // discard pending aux uploads/outputs after a failed/cancelled decode
     void aux_decode_abort();
@@ -416,6 +655,7 @@ public:
 
 private:
     bool moe_prefill_final = false;
+    bool moe_prefill_final_explicit = false;
 
     llm_graph_params graph_params(
                         llm_graph_result * res,
@@ -425,6 +665,10 @@ private:
                           bool             reserve = false) const;
 
     llm_graph_cb graph_get_cb() const;
+
+    // MoE step transaction: records are created when a slot runtime is active;
+    // settlement runs in strict FIFO submission order at completion boundaries.
+    void settle_moe_steps(bool drained);
 
     // TODO: read/write lora adapters and cvec
     size_t state_write_data(llama_io_write_i & io);
@@ -439,6 +683,7 @@ private:
 
     const llama_model & model;
     std::unique_ptr<llama_moe_slot_runtime> moe_slots;
+    llama_moe::step_ledger<16> moe_step_ledger;
 
     llama_cparams cparams;
 
@@ -465,6 +710,13 @@ private:
     // host buffers for output layer input embeddings, per layer
     // populated when cparams.output_layer_inp[il] is true
     std::vector<buffer_view<float>> embd_layer_inp;
+
+    struct qsa_topk_layer_out {
+        std::vector<int32_t> data;   // [n_outputs_all * width]
+        uint32_t             width  = 0;
+        uint32_t             n_rows = 0;
+    };
+    std::vector<qsa_topk_layer_out> qsa_topk_out;
 
     // target aux LM-head rows (draft-pool A4). Extra rows for the output head, uploaded from the
     // host and returned in a channel fully separate from logits/embd. The rows are not batch
@@ -496,8 +748,11 @@ private:
 
     aux_head_info aux_head;
 
-    // last observed memory buffer generation (invalidates cached graph when KV/RS buffers are released/reallocated)
-    uint64_t mem_buf_gen_prev = 0;
+    // consolidated runtime configuration parsed once from environment in constructor
+    llama_context_runtime_config runtime_cfg;
+
+    // last observed unified layout epoch (invalidates cached graph on any sched/mem/MoE/Flash/elastic transition)
+    llama_graph_layout_epoch last_layout_epoch{};
 
     // Three-tier KV-First pressure ladder & Flash KV offload state
     struct kv_pressure_state {
@@ -514,7 +769,6 @@ private:
         uint64_t              last_moe_freed           = 0;
         uint64_t              last_step_us             = 0;
         int64_t               kv_restore_high_since_us = 0;
-        llama_qwen4_kv_streamer::stats accum_streamer_stats{};
         moe_pressure_test_delegate     moe_test_delegate;
     };
     mutable std::mutex pressure_stats_mu;
@@ -522,12 +776,15 @@ private:
 
     class llama_kv_cache * get_attn_kv_cache() const;
     std::string            resolve_kv_offload_dir() const;
+    bool                   should_auto_enable_kv_streaming() const;
+    bool                   maybe_auto_enable_kv_streaming();
     size_t                 sync_live_kv_offload_state();
     int64_t                run_tier3_moe_step(int32_t low_mb, int32_t high_mb, int32_t need_mb, int32_t cooldown_ms);
     bool                   is_tier3_moe_shrunk() const;
 
     // draft-pool A4 arm/graph state, owned by this context
     llama_dflash_a4_state dflash_a4_state;
+    llama_dspine_step_state dspine_step_state;
 
     struct dflash_sel_info {
         std::vector<int32_t> cand;
@@ -550,6 +807,7 @@ private:
 
     dflash_sel_info dflash_sel;
     bool            dflash_fused_inject = false;
+    bool            embeddings_layer_inp_skip = false;
 
     struct dspark_sl_info {
         std::vector<llama_token> tokens;
@@ -600,6 +858,19 @@ private:
 
     ggml_backend_sched_ptr sched;
 
+    // Lightweight dedicated scheduler & cached graphs for single-slot deferred-commit GDN replay
+    struct gdn_commit_graph_entry {
+        std::vector<uint8_t> meta;
+        ggml_context_ptr     ctx;
+        ggml_cgraph *        gf = nullptr;
+    };
+    ggml_backend_sched_ptr                     gdn_commit_sched;
+    uint64_t                                   gdn_commit_buf_gen = 0;
+    uint32_t                                   gdn_commit_last_n  = 0;
+    std::map<uint32_t, gdn_commit_graph_entry> gdn_commit_graphs;
+
+    llama_memory_recurrent * get_memory_recurrent() const;
+
     bool sched_need_reserve = true;
     bool elastic_compute_grown = false;
     size_t elastic_compute_lent_bytes = 0;
@@ -609,7 +880,7 @@ private:
     static bool is_wide_elastic_compute_for_cap(bool has_qsa, uint32_t ec_cap, uint32_t n_tokens, uint32_t n_kv);
     bool is_wide_elastic_compute(uint32_t n_tokens, uint32_t n_kv) const;
     uint32_t estimate_upcoming_n_kv(const llama_batch & batch_inp, uint32_t n_tokens_all) const;
-    size_t shrink_elastic_compute(const char * reason, bool restore_chunks = true);
+    size_t shrink_elastic_compute(const char * reason, bool restore_chunks = true, bool already_synced = false);
     friend struct llama_context_test_access;
 
     ggml_backend_t backend_cpu = nullptr;
@@ -633,12 +904,13 @@ private:
 
     struct graph_cache_entry {
         llm_graph_result_ptr            res;
-        ggml_backend_sched_graph_slot_t sched_slot = nullptr; // nullptr for active_graph_slot (state lives in sched)
-        uint64_t                        alloc_gen  = 0;
-        uint64_t                        last_used  = 0;
-        bool                            valid      = false;
+        ggml_backend_sched_graph_slot_t sched_slot   = nullptr; // nullptr for active_graph_slot (state lives in sched)
+        llama_graph_layout_epoch        layout_epoch = {};
+        uint64_t                        last_used    = 0;
+        bool                            valid        = false;
     };
 
+    llama_graph_layout_epoch current_layout_epoch() const;
     void graph_cache_init(size_t max_nodes);
     void graph_cache_invalidate();
     void graph_cache_clear();

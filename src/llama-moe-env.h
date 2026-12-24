@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <set>
 #include <string>
 #include <vector>
@@ -33,6 +34,9 @@ bool nonempty(const char * name);
 
 // Raw string value (empty string if unset).
 std::string str(const char * name, const char * default_val = "");
+
+// Single Android system-property lookup point for MoE runtime and lookahead config.
+std::string read_android_prop(const char * prop_name);
 
 // Flexible boolean flag:
 //   unset / empty -> default_val
@@ -58,6 +62,9 @@ int64_t parse_strict_int64(const std::string & raw, int64_t default_val,
 
 // Double parser with [min_val, max_val] validation; returns default_val on unset/invalid.
 double dbl(const char * name, double default_val, double min_val, double max_val);
+
+// True unless LLAMA_MOE_EXPERT_ORDER is explicitly set to "0".
+bool expert_order_enabled();
 
 // ── Live (mid-runtime mutable) diagnostic & test-injection hooks ─────────────
 // These are intentionally read on demand because unit/pressure tests update them
@@ -91,17 +98,19 @@ struct llama_moe_env_config {
     bool        layer_windows_present    = false; // LLAMA_MOE_LAYER_WINDOWS (present)
     int32_t     window_max_rows          = 1;     // LLAMA_MOE_WINDOW_MAX_ROWS (>= 1)
     std::string htp_packed_dir;                   // LLAMA_MOE_HTP_PACKED_DIR
+    bool        expert_order             = true;  // LLAMA_MOE_EXPERT_ORDER (false iff "0")
     int         io_threads               = 4;     // LLAMA_MOE_IO_THREADS [1..64]
     bool        io_pool                  = true;  // LLAMA_MOE_IO_POOL
     int         o_direct_mode            = 1;     // LLAMA_MOE_O_DIRECT (0=buffered, 1=direct)
     bool        o_direct_auto_warn       = false; // true if LLAMA_MOE_O_DIRECT="auto"
     bool        io_zerocopy_direct       = true;  // LLAMA_MOE_IO_ZEROCOPY_DIRECT (auto-probe direct O_DIRECT to target)
     int         io_subexpert_split       = 1;     // LLAMA_MOE_IO_SUBEXPERT_SPLIT (0=off, 1=auto when prefetch inactive, 2=always)
+    int         io_chunk_steal           = 1;     // LLAMA_MOE_IO_CHUNK_STEAL (0=off, 1=auto flat 256-512 KiB chunk work-steal, 2=force)
     int         io_aio_mode              = 0;     // LLAMA_MOE_IO_AIO (0=off [cross-vendor safe default], 1=auto pipelined libaio, 2..8=explicit splits)
     bool        io_demand_priority       = true;  // LLAMA_MOE_IO_DEMAND_PRIORITY (demand nice=0 + homogeneous non-prime Perf affinity)
     bool        prefetch_cancel_stale    = true;  // LLAMA_MOE_PREFETCH_CANCEL_STALE (cancel queued <=L prefetch tasks even when refresh=0)
     bool        pin_non_prime            = false; // LLAMA_MOE_PIN_NON_PRIME (default on Android: true)
-    int         io_nice                  = 0;     // LLAMA_MOE_IO_NICE (default on Android: 4)
+    int         io_nice                  = 0;     // LLAMA_MOE_IO_NICE (default: 0)
     bool        expert_ready             = false; // LLAMA_MOE_EXPERT_READY == "1"
     std::string expert_ready_raw;                 // raw for reject_inert_slot_manager_env
     std::string evict_raw;                        // LLAMA_MOE_EVICT
@@ -125,6 +134,7 @@ struct llama_moe_env_config {
     int         prefetch_max_rows        = 1;     // LLAMA_MOE_PREFETCH_MAX_ROWS
     bool        prefetch_unified         = true;  // LLAMA_MOE_PREFETCH_UNIFIED
     int         matmul_split             = 0;     // LLAMA_MOE_MATMUL_SPLIT
+    bool        ownership_group_present  = false; // LLAMA_MOE_OWNERSHIP_GROUP explicitly set
     int32_t     ownership_group          = 0;     // LLAMA_MOE_OWNERSHIP_GROUP (0 = all layers)
     bool        park_window              = true;  // LLAMA_MOE_PARK_WINDOW
     std::string prewarm_path;                     // LLAMA_MOE_PREWARM
@@ -144,6 +154,8 @@ struct llama_moe_env_config {
     int32_t     dsp_slot_map_stage2_streak = 6;   // LLAMA_MOE_DSP_STAGE2_STREAK (0=immediate, 1..32=0-miss streak to graduate)
     bool        dsp_slot_map_stage2_warm_promote = false; // LLAMA_MOE_DSP_STAGE2_WARM_PROMOTE (opt-in: promote partial layers when adaptive depth hits 0)
     llama_moe::decode_split::mode decode_split_overlap = llama_moe::decode_split::mode::auto_mode; // LLAMA_MOE_DECODE_SPLIT_OVERLAP (0=off, 1=on, auto)
+    bool        decode_split_defer_lookahead = true;  // LLAMA_MOE_DECODE_SPLIT_DEFER_LOOKAHEAD (1=overlap lookahead pred with Phase B UFS wait)
+    bool        decode_split_profile         = false; // LLAMA_MOE_DECODE_SPLIT_PROFILE (opt-in per-phase breakdown summary)
 
     // ── 2. Prefill & Shared Pool ─────────────────────────────────────────────
     bool        prefill_prefetch          = false; // LLAMA_MOE_PREFILL_PREFETCH
@@ -151,6 +163,15 @@ struct llama_moe_env_config {
     bool        prefill_dec_ram_hit       = true;  // LLAMA_MOE_PREFILL_DEC_RAM_HIT
     double      prefill_pf_budget_mult    = 1.15;  // LLAMA_MOE_PREFILL_PF_BUDGET
     bool        prefill_sort_reads        = false; // LLAMA_MOE_PREFILL_SORT_READS
+    bool        prefill_profile           = false; // LLAMA_MOE_PREFILL_PROFILE (opt-in per-layer UFS/HTP overlap trace)
+    bool        prefill_adaptive_io       = true;  // LLAMA_MOE_PREFILL_ADAPTIVE_IO (UFS-aware all_rows/topk + early L0)
+    bool        prefill_delta_prealloc    = true;  // LLAMA_MOE_PREFILL_DELTA_PREALLOC (async ION delta-bank prealloc)
+    bool        prefill_all_rows_present  = false; // LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS explicit override
+    int         prefill_all_rows_val      = 512;
+    bool        prefill_pf_topk_present   = false; // LLAMA_MOE_PREFILL_PREFETCH_TOPK explicit override
+    int         prefill_pf_topk_val       = 0;
+    int         prefill_max_run_experts   = 8;     // LLAMA_MOE_PREFILL_MAX_RUN_EXP
+    int         prefill_max_run_mb        = 8;     // LLAMA_MOE_PREFILL_MAX_RUN_MB
     bool        prefill_zero_copy         = false; // LLAMA_MOE_PREFILL_ZERO_COPY
     bool        prefill_warm_rows_present = false; // LLAMA_MOE_PREFILL_WARM_ROWS
     int         prefill_warm_rows_val     = 0;
@@ -202,6 +223,7 @@ struct llama_moe_env_config {
     bool        global_pressure          = false;
     std::string chunk_evict_weights;               // LLAMA_MOE_CHUNK_EVICT_WEIGHTS
     bool        chunk_near_prefetch      = false;  // LLAMA_MOE_CHUNK_NEAR_PREFETCH
+    bool        chunk_online_rebalance   = true;   // LLAMA_MOE_CHUNK_ONLINE_REBALANCE
 
     // Legacy / experimental pool & window paths (preserved 100% backward-compatible)
     std::string k8_backings_raw;                   // LLAMA_MOE_K8_BACKINGS
@@ -251,6 +273,7 @@ struct llama_moe_env_config {
     std::string sweep_path;                        // LLAMA_MOE_SWEEP
     bool        verify_slot              = false;  // LLAMA_MOE_VERIFY_SLOT
     bool        verify_crc               = true;   // LLAMA_MOE_VERIFY_CRC
+    bool        verify_crc_once          = true;   // LLAMA_MOE_VERIFY_CRC_ONCE (skip redundant CRC32 after 1st verified read)
     bool        verify_slab_release      = false;  // LLAMA_MOE_VERIFY_SLAB_RELEASE
     int         read_mode                = 0;      // 0=normal, 1=DUMMY_READ, 2=SKIP_READ
     int         read_delay_us            = 0;      // LLAMA_MOE_READ_DELAY_US
@@ -261,8 +284,15 @@ struct llama_moe_env_config {
     std::string test_reclaim_mode;
     std::string test_classes_path;                 // LLAMA_MOE_TEST_CLASSES
 
+    using lookup_fn      = std::function<const char *(const char *)>;
+    using prop_lookup_fn = std::function<std::string(const char *)>;
+
     // Snapshot all MoE environment variables once for a runtime instance.
     static llama_moe_env_config from_env();
+    static llama_moe_env_config from_lookup(const lookup_fn & lookup, const prop_lookup_fn & prop_lookup = {});
+
+    // Concise deterministic summary of non-default runtime settings (empty when all default).
+    std::string format_summary() const;
 
     // ── Conditional strict validating accessors ──────────────────────────────
     int         k8_backings() const;

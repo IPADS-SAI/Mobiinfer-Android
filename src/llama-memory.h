@@ -75,6 +75,10 @@ struct llama_memory_context_i {
     // generation counter for underlying physical memory buffers; increments on reallocation
     // so cached compute graphs are invalidated whenever KV tensor pointers change
     virtual uint64_t get_storage_gen() const { return 0; }
+
+    // invoked after graph_compute succeeds for the current ubatch so caches that track
+    // derived tensor validity (e.g., QSA pooled block keys) only commit after execution
+    virtual void on_compute_success() {}
 };
 
 using llama_memory_context_ptr = std::unique_ptr<llama_memory_context_i>;
@@ -109,6 +113,8 @@ struct llama_memory_i {
     // getters
     virtual bool get_can_shift() const = 0;
     virtual bool get_can_seq_rm_part() const { return true; }
+    // true if the memory allows strictly-forward position gaps (e.g. SWA attention-sink prefix skip)
+    virtual bool get_allow_pos_gap() const { return false; }
     virtual uint32_t get_used_cells_max_p1() const { return 0; }
     virtual uint32_t get_n_kv_alloc() const { return 0; }
 
@@ -121,6 +127,10 @@ struct llama_memory_i {
 
     // compact and reclaim unused physical KV pages; returns bytes freed
     virtual size_t trim() { return 0; }
+
+    // best-effort upfront reservation of physical paged-KV capacity for at least min_cells
+    // (clamped to max capacity / SWA window); returns true if capacity is ready or non-paged
+    virtual bool reserve(uint32_t min_cells) { (void) min_cells; return true; }
 
     // register a backend synchronization callback invoked before physical KV buffers are
     // moved, cleared, or freed (prevents async GPU/Hexagon DSP use-after-free)

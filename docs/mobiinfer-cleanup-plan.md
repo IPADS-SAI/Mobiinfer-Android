@@ -1,6 +1,6 @@
 # MobiInfer 运行时代码清理计划
 
-这份计划用于评审保持行为不变的重构。[运行时兼容性与性能准入提案](mobiinfer-runtime-contract.md)规定调用方能观察到的行为和性能判据，本文把这些要求对应到测试和可分开撤回的改动。其中 B01、B02 与 B06–B11 已在当前 `main` 合入，其余批次（B03–B05、B12）作为后续验证清单保留。现有的[五类负载回放](../bench/coexistence/README.md)只覆盖其中的共存测试。
+这份计划用于评审保持行为不变的重构。[运行时兼容性与性能准入提案](mobiinfer-runtime-contract.md)规定调用方能观察到的行为和性能判据，本文把这些要求对应到测试和可分开撤回的改动。其中 B01、B02 与 B06–B11 已在当前 `main` 合入，其余批次（B03–B05、B12）作为后续验证清单保留；全部 5 个运行时代码树（Hexagon、`src/` 上下文/KV/MoE/模型、`tools/server/`、`common/` 与 `Android-App/.../cpp/`）的单点环境变量配置收口已全部完成（583 → 64 个活跃读取点，−89.0%），实测计数与模块归属见 [runtime-env-reference.md](runtime-env-reference.md)。现有的[五类负载回放](../bench/coexistence/README.md)只覆盖其中的共存测试。
 
 以修改预取阈值为例，Android 写入的配置、构图时的判断和运行时实际发出的读取请求都可能受影响。即使输出文本相同，也要确认走了相同的路径、读了多少数据，以及前台负载是否受到影响。
 
@@ -81,6 +81,19 @@
 | B09 窗口宽度（已合入） · C05、C07、C08 | 只整理 `resize_decode_window_layers()` 的输入校验和裁剪。保留预取状态写入、排空任务、绑定、发布及回滚顺序。 | 比较上下限、全零、混合零、逐层宽度和代数。C17 的两类分配失败分别命中，恢复后续写一致。 |
 | B10 非分页压力（已合入） · C06、C07、C13 | 在 `pressure_step()` 中沿用 `pressure_time_gate`，只整理非分页分支。保留释放和恢复各自的截止时间、持续高水位计时与后续空闲池回收。 | 对照每一步动作、返回符号与驻留量。冷却内不重复收缩，等待期间仍可回收空闲池。分页、全局池和应用回调各自回归。 |
 | B11 错误路径（已合入） · C01、C09、C17 | 删除冗余的 `graph_failed()` 与 `clear_graph_error()`（已在 `main` 移除），保留用户回调、失败同步及 `discard_deferred()`。 | 真实取消、读取和调度失败均有证据。保留用户回调、失败同步及 `discard_deferred()`。发现错误传播缺陷时另案修复。 |
+
+### Batch #4 Class 1 收口进展（已合入 `dev`）
+
+在保持所有外部接口、默认语义与既有测试不变的前提下，Batch #4 完成了全部 5 个运行时代码树的单点环境变量收口及 `MainActivity.kt` 模块化拆分：
+
+- **全仓 5 个运行时代码树环境变量收口完成（583 → 64 个活跃读取点，−89.0%）**：
+  - `src/` 模型与构图配置（#283，`src/llama-model-config.h`）：`src/` 活跃 `getenv()` 从 `47 → 25`（输出 `[model-cfg]`）。
+  - `tools/server/` 服务端配置（#284，`tools/server/server-runtime-config.h`）：活跃 `getenv()` 从 `37 → 13`（MobiInfer 侧 `25 → 1`，输出 `[server-cfg]`）。
+  - `Android-App/.../cpp/` JNI 环境守卫（#285，`android_env_guard.h`）：活跃 `getenv()` 从 `38 → 1`，`__system_property_get()` 统一收口为 `1`（输出 `[android-cfg]`）。
+  - `common/` 投机解码与诊断配置（#287，`common/common-runtime-config.h`）：活跃 `getenv()` 从 `84 → 20`（MobiInfer 侧 `65 → 1`，保留全部 19 处上游 `llama.cpp` 读取点不动，输出 `[spec-cfg]`）。
+  - 结合前期 Hexagon（#267/#275：`69 → 2`）、context（#269）、KV（#276）与 MoE 运行时（#266/#281：`49 → 4`），全仓 5 树合计剩余 `61` 处 `getenv()` + `3` 处 `__system_property_get()` = `64` 处（含 34 处上游 `llama.cpp` 原生读取点与 10 处按需开启的诊断探针）。
+- **`MainActivity.kt` 模块化拆分 Phase 1 & 2（#279、#286）**：
+  - `MainActivity.kt` 从 `5,138` 行精简至 `3,272` 行（净减少 `1,866` 行，−36.3%），将图像耗时估算、绘图进度 UI、OTA 更新、对话导出、附件/分享 Intent、弹窗与图像栈逻辑拆分至独立协调器，并通过 `256/256` 项 Android JVM 单元测试。
 
 ### B12 累计验收与回退
 

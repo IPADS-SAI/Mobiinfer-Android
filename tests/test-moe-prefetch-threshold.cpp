@@ -1,4 +1,4 @@
-// Standalone probe for test-moe-prefetch-threshold-config.py. Each invocation
+// Standalone probe for run-moe-runtime.py. Each invocation
 // runs one input with a fresh context and process-local prefetch settings.
 #include "test-moe-fixture.h"
 

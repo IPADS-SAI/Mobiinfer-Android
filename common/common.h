@@ -3,6 +3,7 @@
 #pragma once
 
 #include "llama-cpp.h"
+#include "common-runtime-config.h"
 
 #include "ggml-opt.h"
 #include "ggml.h"
@@ -166,6 +167,7 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_DRAFT_MTP,     // Multi-token prediction
     COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH,  // DFlash speculative decoding
     COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK,  // DSpark speculative decoding (DFlash + Markov head)
+    COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE,  // DSpine2 speculative decoding (zero-KV CLSM + QSP-Bridge + CausalTail)
     COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE,  // simple self-speculative decoding based on n-grams
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K,   // self-speculative decoding with n-gram keys only
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V, // self-speculative decoding with n-gram keys and 4 m-gram values
@@ -323,6 +325,7 @@ enum common_speculative_pool_src {
 struct common_params_speculative_draft {
     int32_t n_max = 3; // maximum number of tokens to draft during speculative decoding
     int32_t n_min = 0; // minimum number of draft tokens to use for speculative decoding
+    bool    n_max_explicit = false; // true when --spec-draft-n-max was explicitly provided
 
     // G2-A4 split of the runtime knobs that used to be all derived from n_max.
     // 0 keeps the legacy behavior (block rows / candidates derived from n_max).
@@ -370,6 +373,8 @@ struct common_params_speculative_draft {
 
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
+    bool cache_type_k_explicit = false;     // true when set explicitly via CLI/env/runtime policy
+    bool cache_type_v_explicit = false;     // true when set explicitly via CLI/env/runtime policy
 
     common_cpu_params cpuparams;
     common_cpu_params cpuparams_batch;
@@ -504,7 +509,7 @@ struct common_params_speculative {
 
     uint32_t need_n_rs_seq() const {
         bool needs_rs_seq = std::any_of(types.begin(), types.end(), [&](auto t) {
-            return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP || t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3 || t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH || t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
+            return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP || t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3 || t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH || t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK || t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE;
         });
 
         if (!needs_rs_seq) {
@@ -530,7 +535,7 @@ struct common_params_speculative {
         // parsed strictly and may only increase the depth (a shorter ring would make the
         // all-rejected rollback fail at runtime instead of here).
         constexpr uint32_t A4_RS_SEQ_MAX = 64;
-        const char * n_rs_override = std::getenv("LLAMA_A4_RS_SEQ");
+        const char * n_rs_override = common_runtime_config::raw_env("LLAMA_A4_RS_SEQ");
         if (n_rs_override != nullptr && *n_rs_override != '\0') {
             for (const char * p = n_rs_override; *p != '\0'; ++p) {
                 if (*p < '0' || *p > '9') {
@@ -688,6 +693,8 @@ struct common_params {
 
     std::string moe_experts;
     int32_t moe_slot_bank = 0;
+    std::string residual_proj_path;
+    float residual_proj_scale = 1.0f;
     // 0 = hparams. Prefill/decode can differ; experts stays at training K.
     int32_t moe_k_prefill = 0;
     int32_t moe_k_decode  = 0;
@@ -1274,6 +1281,7 @@ struct common_prompt_checkpoint {
 
     std::vector<uint8_t> data_tgt;
     std::vector<uint8_t> data_dft;
+    bool has_dft = false;
 
     size_t size() const;
 

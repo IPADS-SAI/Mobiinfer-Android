@@ -6,6 +6,7 @@
 #include "fit.h"
 #include "log.h"
 #include "llama.h"
+#include "../src/llama-ext.h"
 #include "q4-diag.h"
 #include "q4-trace.h"
 #include "sampling.h"
@@ -1305,7 +1306,7 @@ common_sampler * common_init_result::sampler(llama_seq_id seq_id) {
 
 void common_init_result::reset_samplers() {
     for (int i = 0; i < (int) pimpl->samplers.size(); ++i) {
-        llama_sampler_reset(common_sampler_get(pimpl->samplers[i].get()));
+        common_sampler_reset(pimpl->samplers[i].get());
     }
 }
 
@@ -1452,6 +1453,10 @@ std::string common_get_model_endpoint() {
 common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
     auto * mem = llama_get_memory(ctx);
     if (mem == nullptr) {
+        const auto * model = llama_get_model(ctx);
+        if (model != nullptr && llama_model_is_dspine(model)) {
+            return COMMON_CONTEXT_SEQ_RM_TYPE_PART;
+        }
         return COMMON_CONTEXT_SEQ_RM_TYPE_NO;
     }
 
@@ -1512,6 +1517,12 @@ done:
 
 void common_context_seq_rm(llama_context * ctx, llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     auto * mem = llama_get_memory(ctx);
+    if (mem == nullptr) {
+        const auto * model = llama_get_model(ctx);
+        if (model != nullptr && llama_model_is_dspine(model)) {
+            return;
+        }
+    }
     if (!llama_memory_seq_rm(mem, seq_id, p0, p1)) {
         GGML_ABORT("%s", string_format("failed to remove sequence %d with p0=%d, p1=%d\n", seq_id, p0, p1).c_str());
     }
@@ -1519,11 +1530,17 @@ void common_context_seq_rm(llama_context * ctx, llama_seq_id seq_id, llama_pos p
 
 void common_context_seq_cp(llama_context * ctx, llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
     auto * mem = llama_get_memory(ctx);
+    if (mem == nullptr) {
+        return;
+    }
     llama_memory_seq_cp(mem, seq_id_src, seq_id_dst, p0, p1);
 }
 
 void common_context_seq_add(llama_context * ctx, llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos delta) {
     auto * mem = llama_get_memory(ctx);
+    if (mem == nullptr) {
+        return;
+    }
     llama_memory_seq_add(mem, seq_id, p0, p1, delta);
 }
 
@@ -1557,8 +1574,10 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.check_tensors   = params.check_tensors;
     mparams.use_extra_bufts = !params.no_extra_bufts;
     mparams.no_host         = params.no_host;
-    mparams.moe_experts_path = params.moe_experts.empty() ? nullptr : params.moe_experts.c_str();
-    mparams.moe_slot_bank    = params.moe_slot_bank;
+    mparams.moe_experts_path    = params.moe_experts.empty() ? nullptr : params.moe_experts.c_str();
+    mparams.moe_slot_bank       = params.moe_slot_bank;
+    mparams.residual_proj_path  = params.residual_proj_path.empty() ? nullptr : params.residual_proj_path.c_str();
+    mparams.residual_proj_scale = params.residual_proj_scale;
 
     if (params.kv_overrides.empty()) {
         mparams.kv_overrides = NULL;
@@ -2078,6 +2097,7 @@ void common_prompt_checkpoint::clear() {
 
     data_tgt.clear();
     data_dft.clear();
+    has_dft = false;
 }
 
 void common_prompt_checkpoint::update_pos(
@@ -2128,6 +2148,7 @@ void common_prompt_checkpoint::update_dft(
     if (n != ckpt_size) {
         GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", ckpt_size, n);
     }
+    has_dft = true;
 }
 
 void common_prompt_checkpoint::load_tgt(
@@ -2184,4 +2205,5 @@ void common_prompt_checkpoint::clear_tgt() {
 
 void common_prompt_checkpoint::clear_dft() {
     data_dft.clear();
+    has_dft = false;
 }

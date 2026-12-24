@@ -321,6 +321,10 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
     // NOTE: can't use LLM_TN here because the layer number is not known
     quantize &= name.find("ssm_conv1d") == std::string::npos;
     quantize &= name.find("shortconv.conv.weight") == std::string::npos;
+    // do not quantize small DSpine2 CLSM stats projection [32, 128] or norm weights
+    quantize &= name.find("clsm_s_down.weight") == std::string::npos;
+    quantize &= name.find("_enorm.weight") == std::string::npos;
+    quantize &= name.find("_hnorm.weight") == std::string::npos;
 
     // do not quantize RWKV's small yet 2D weights
     quantize &= name.find("time_mix_first.weight") == std::string::npos;
@@ -381,6 +385,11 @@ static ggml_type tensor_type_fallback(quantize_state_impl & qs, const ggml_tenso
             case GGML_TYPE_IQ3_S:   // types on the right: block size 32
             case GGML_TYPE_IQ4_XS:  return_type = GGML_TYPE_IQ4_NL; break;
             case GGML_TYPE_Q2_0:
+            case GGML_TYPE_IQ2_NL:
+            case GGML_TYPE_IQ3_NL:
+            case GGML_TYPE_IQ2_NL_G16:
+            case GGML_TYPE_IQ3_NL_G16:
+            case GGML_TYPE_IQ5_NL_G16:
             case GGML_TYPE_Q2_K:
             case GGML_TYPE_Q3_K:
             case GGML_TYPE_TQ1_0:
@@ -487,7 +496,9 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
             else if (ftype == LLAMA_FTYPE_MOSTLY_IQ3_XXS) {
                 new_type = GGML_TYPE_IQ3_S;
             }
-            else if (ftype == LLAMA_FTYPE_MOSTLY_TQ1_0 || ftype == LLAMA_FTYPE_MOSTLY_TQ2_0 || ftype == LLAMA_FTYPE_MOSTLY_Q2_0) {
+            else if (ftype == LLAMA_FTYPE_MOSTLY_TQ1_0 || ftype == LLAMA_FTYPE_MOSTLY_TQ2_0 || ftype == LLAMA_FTYPE_MOSTLY_Q2_0 ||
+                     ftype == LLAMA_FTYPE_MOSTLY_IQ2_NL || ftype == LLAMA_FTYPE_MOSTLY_IQ3_NL ||
+                     ftype == LLAMA_FTYPE_MOSTLY_IQ2_NL_G16 || ftype == LLAMA_FTYPE_MOSTLY_IQ3_NL_G16) {
                 new_type = GGML_TYPE_Q4_K;
             }
         }
@@ -820,8 +831,13 @@ ggml_type llama_ftype_get_default_type(llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_F16:  return GGML_TYPE_F16;
         case LLAMA_FTYPE_MOSTLY_BF16: return GGML_TYPE_BF16;
         case LLAMA_FTYPE_ALL_F32:     return GGML_TYPE_F32;
-        case LLAMA_FTYPE_MOSTLY_Q1_0: return GGML_TYPE_Q1_0;
-        case LLAMA_FTYPE_MOSTLY_Q2_0: return GGML_TYPE_Q2_0;
+        case LLAMA_FTYPE_MOSTLY_Q1_0:   return GGML_TYPE_Q1_0;
+        case LLAMA_FTYPE_MOSTLY_Q2_0:   return GGML_TYPE_Q2_0;
+        case LLAMA_FTYPE_MOSTLY_IQ2_NL:     return GGML_TYPE_IQ2_NL;
+        case LLAMA_FTYPE_MOSTLY_IQ3_NL:     return GGML_TYPE_IQ3_NL;
+        case LLAMA_FTYPE_MOSTLY_IQ2_NL_G16: return GGML_TYPE_IQ2_NL_G16;
+        case LLAMA_FTYPE_MOSTLY_IQ3_NL_G16: return GGML_TYPE_IQ3_NL_G16;
+        case LLAMA_FTYPE_MOSTLY_IQ5_NL_G16: return GGML_TYPE_IQ5_NL_G16;
 
         case LLAMA_FTYPE_MOSTLY_MXFP4_MOE: return GGML_TYPE_MXFP4;
 

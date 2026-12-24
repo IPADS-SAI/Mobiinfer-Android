@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <vector>
 
@@ -69,6 +70,23 @@ public:
     }
     static bool due(uint64_t epoch, int32_t layer, uint64_t consumer_epoch, int32_t consumer_layer) {
         return !earlier(consumer_epoch, consumer_layer, epoch, layer);
+    }
+    // Refresh-stage routing for lookahead block `kb` targeting `target = layer + kb + 1`.
+    // Includes `target == last_moe_layer` (whose plan is created at `last_moe_layer - env_horizon`
+    // and near-refined at `last_moe_layer - 1`, where the lookahead tensor only has `horizon == 1`
+    // trailing block left).
+    static bool should_refresh_far(
+            bool refresh_enabled, int32_t horizon, int32_t kb,
+            int32_t target, int32_t last_moe_layer) {
+        return refresh_enabled && horizon > 1 && kb + 1 == horizon && target <= last_moe_layer;
+    }
+    static bool should_refresh_near(
+            bool refresh_enabled, int32_t horizon, int32_t env_horizon, int32_t kb,
+            int32_t target, int32_t first_moe_layer, int32_t last_moe_layer, bool extra_h1_front) {
+        if (!refresh_enabled || kb != 0 || target > last_moe_layer || extra_h1_front) {
+            return false;
+        }
+        return horizon > 1 || (env_horizon > 1 && target - env_horizon >= first_moe_layer);
     }
 };
 
@@ -137,18 +155,20 @@ inline void precision_filter_predicted_experts(
     const int32_t max_single_rank = far_horizon ? 1 : 3;
 
     struct candidate {
-        int32_t expert     = -1;
-        int32_t score      = 0;
-        int16_t votes      = 0;
-        int16_t best_rank  = 0x7fff;
-        int32_t first_pos  = 0x7fffffff;
+        int32_t expert;
+        int32_t score;
+        int16_t votes;
+        int16_t best_rank;
+        int32_t first_pos;
     };
 
     // Fast zero-allocation stack storage for standard MoE expert counts (<= 512).
+    // Leave stack arrays uninitialized and memset only the active n_expert index
+    // slots (avoids ~10 KiB of redundant zero-init on every 80x/step invocation).
     static constexpr int32_t kStackMaxExperts = 512;
-    std::array<int16_t, kStackMaxExperts> stack_idx{};
-    std::array<int16_t, kStackMaxExperts> stack_row_mark{};
-    std::array<candidate, kStackMaxExperts> stack_cands{};
+    int16_t   stack_idx[kStackMaxExperts];
+    int16_t   stack_row_mark[kStackMaxExperts];
+    candidate stack_cands[kStackMaxExperts];
     std::vector<int16_t> heap_idx;
     std::vector<int16_t> heap_row_mark;
     std::vector<candidate> heap_cands;
@@ -157,11 +177,11 @@ inline void precision_filter_predicted_experts(
     int16_t * row_mark = nullptr;
     candidate * cands = nullptr;
     if (n_expert <= kStackMaxExperts) {
-        std::fill_n(stack_idx.data(), n_expert, (int16_t) -1);
-        std::fill_n(stack_row_mark.data(), n_expert, (int16_t) -1);
-        expert_to_cand = stack_idx.data();
-        row_mark       = stack_row_mark.data();
-        cands          = stack_cands.data();
+        std::memset(stack_idx, 0xFF, (size_t) n_expert * sizeof(int16_t));
+        std::memset(stack_row_mark, 0xFF, (size_t) n_expert * sizeof(int16_t));
+        expert_to_cand = stack_idx;
+        row_mark       = stack_row_mark;
+        cands          = stack_cands;
     } else {
         heap_idx.assign((size_t) n_expert, (int16_t) -1);
         heap_row_mark.assign((size_t) n_expert, (int16_t) -1);

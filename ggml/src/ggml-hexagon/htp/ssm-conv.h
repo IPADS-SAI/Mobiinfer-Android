@@ -9,6 +9,7 @@
 #include "htp-vtcm.h"
 
 #define HTP_SSM_CONV_FLAG_TREE_VERIFY (1U << 0)
+#define HTP_SSM_CONV_DIRECT_UNTRANSPOSED 3u
 
 struct htp_ssm_conv_kernel_params {
     uint32_t n_hvx;

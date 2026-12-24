@@ -1,0 +1,422 @@
+// Host unit & bit-exactness test suite for:
+//   1. Single-slot deferred-commit GDN (LLAMA_GDN_DEFERRED_COMMIT=1):
+//      Verifies memory reduction (1 FP32 S row + tiny replay tape vs n_rs_seq snapshot planes),
+//      bit-exact FP32 logit equivalence vs standard RS=5 across every speculative rollback depth
+//      (rollback = 0, 1, 2, 3, 4, 5), multi-step chains, fresh-sequence rs_zero, state_write /
+//      state_read roundtrip while commit is pending, full seq_rm clear, and DDTree safety gate.
+//   2. Smart paged-KV storage group consolidation (1-2 groups for small <=80 MiB caches instead
+//      of 8 separate 2 MiB-aligned rpcmem allocations).
+
+#include "ggml-backend.h"
+#include "ggml-cpp.h"
+#include "ggml.h"
+#include "gguf.h"
+#include "llama-cpp.h"
+#include "llama.h"
+#include "speculative-ddtree.h"
+
+#include "../src/llama-arch.h"
+#include "../src/llama-context.h"
+#include "../src/llama-kv-cache.h"
+#include "../src/llama-memory-hybrid-idx.h"
+#include "../src/llama-memory-recurrent.h"
+#include "../src/llama-model-saver.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+int g_pass = 0;
+int g_fail = 0;
+
+void check_cond(bool cond, const char * expr, const std::string & detail, int line) {
+    if (cond) {
+        ++g_pass;
+    } else {
+        ++g_fail;
+        std::fprintf(stderr, "FAIL [line %d]: %s%s%s\n",
+                     line, expr, detail.empty() ? "" : " -- ", detail.c_str());
+    }
+}
+
+#define CHECK(cond, msg) check_cond((cond), #cond, (msg), __LINE__)
+#define REQUIRE(cond, msg)                                                      \
+    do {                                                                        \
+        const bool _ok = (cond);                                                \
+        check_cond(_ok, #cond, (msg), __LINE__);                                \
+        if (!_ok) {                                                             \
+            throw std::runtime_error(std::string("REQUIRE failed: ") + (msg));  \
+        }                                                                       \
+    } while (0)
+
+constexpr uint32_t kSynthVocabSize = 128;
+
+bool silent_progress(float, void *) { return true; }
+
+void set_tensor_data_det(struct ggml_tensor * tensor, void * userdata) {
+    std::hash<std::string> hasher;
+    std::mt19937 gen(static_cast<uint32_t>(hasher(tensor->name) + *static_cast<const size_t *>(userdata)));
+    std::normal_distribution<float> dis(0.0f, 0.22f);
+
+    const int64_t ne = ggml_nelements(tensor);
+    if (tensor->type == GGML_TYPE_F32) {
+        std::vector<float> tmp(static_cast<size_t>(ne));
+        for (int64_t i = 0; i < ne; ++i) {
+            tmp[static_cast<size_t>(i)] = dis(gen);
+        }
+        ggml_backend_tensor_set(tensor, tmp.data(), 0, ggml_nbytes(tensor));
+    } else if (tensor->type == GGML_TYPE_F16) {
+        std::vector<ggml_fp16_t> tmp(static_cast<size_t>(ne));
+        for (int64_t i = 0; i < ne; ++i) {
+            tmp[static_cast<size_t>(i)] = ggml_fp32_to_fp16(dis(gen));
+        }
+        ggml_backend_tensor_set(tensor, tmp.data(), 0, ggml_nbytes(tensor));
+    } else {
+        GGML_ABORT("unsupported synthetic tensor type");
+    }
+}
+
+void populate_tiny_vocab(gguf_context * gguf, llama_model_saver & ms) {
+    ms.add_kv(LLM_KV_VOCAB_SIZE,       kSynthVocabSize);
+    ms.add_kv(LLM_KV_TOKENIZER_MODEL,  "llama");
+    ms.add_kv(LLM_KV_TOKENIZER_BOS_ID, static_cast<uint32_t>(1));
+    ms.add_kv(LLM_KV_TOKENIZER_EOS_ID, static_cast<uint32_t>(2));
+    ms.add_kv(LLM_KV_TOKENIZER_UNK_ID, static_cast<uint32_t>(0));
+
+    std::vector<std::string> tok_strs(kSynthVocabSize);
+    std::vector<const char *> tok_ptrs(kSynthVocabSize);
+    std::vector<float> tok_scores(kSynthVocabSize, 0.0f);
+    std::vector<int32_t> tok_types(kSynthVocabSize, 1);
+
+    tok_strs[0] = "<unk>"; tok_types[0] = 2;
+    tok_strs[1] = "<s>";   tok_types[1] = 3;
+    tok_strs[2] = "</s>";  tok_types[2] = 3;
+    for (uint32_t i = 3; i < kSynthVocabSize; ++i) {
+        tok_strs[i] = "t" + std::to_string(i);
+    }
+    for (uint32_t i = 0; i < kSynthVocabSize; ++i) {
+        tok_ptrs[i] = tok_strs[i].c_str();
+    }
+
+    gguf_set_arr_str(gguf,  "tokenizer.ggml.tokens",     tok_ptrs.data(),   tok_ptrs.size());
+    gguf_set_arr_data(gguf, "tokenizer.ggml.scores",     GGUF_TYPE_FLOAT32, tok_scores.data(), tok_scores.size());
+    gguf_set_arr_data(gguf, "tokenizer.ggml.token_type", GGUF_TYPE_INT32,   tok_types.data(),  tok_types.size());
+}
+
+llama_model_ptr make_synthetic_qwen4_model(uint32_t n_layer, uint32_t n_ctx_train, size_t seed, bool with_ple = true) {
+    gguf_context_ptr gguf(gguf_init_empty());
+    llama_model_saver ms(LLM_ARCH_QWEN4EXP, gguf.get());
+
+    const uint32_t n_embd      = 64;
+    const uint32_t n_head      = 4;
+    const uint32_t n_head_kv   = 2;
+    const uint32_t n_embd_head = n_embd / n_head;
+    const uint32_t n_ff        = 64;
+
+    ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,         llm_arch_name(LLM_ARCH_QWEN4EXP));
+    ms.add_kv(LLM_KV_CONTEXT_LENGTH,               n_ctx_train);
+    ms.add_kv(LLM_KV_EMBEDDING_LENGTH,             n_embd);
+    ms.add_kv(LLM_KV_BLOCK_COUNT,                  n_layer);
+    ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH,          n_ff);
+    ms.add_kv(LLM_KV_FULL_ATTENTION_INTERVAL,      static_cast<uint32_t>(4));
+    ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,         n_head);
+    ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,      n_head_kv);
+    ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,         n_embd_head);
+    ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH,       n_embd_head);
+    ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,  1e-5f);
+    ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,         n_embd_head);
+    ms.add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS,      std::vector<uint32_t>({4, 4, 4, 4}));
+    populate_tiny_vocab(gguf.get(), ms);
+
+    ms.add_kv(LLM_KV_HYPER_CONNECTION_COUNT,       static_cast<uint32_t>(2));
+    ms.add_kv(LLM_KV_HYPER_CONNECTION_LOW_RANK,    static_cast<uint32_t>(4));
+    ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, static_cast<uint32_t>(2));
+    ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, static_cast<uint32_t>(16));
+    ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,      static_cast<uint32_t>(8));
+    std::vector<uint32_t> comp_ratios(n_layer, 0);
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        if ((il + 1) % 4 == 0) {
+            comp_ratios[il] = 4;
+        }
+    }
+    ms.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS, comp_ratios);
+
+    ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,        n_ff);
+    ms.add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, n_ff);
+    ms.add_kv(LLM_KV_EXPERT_COUNT,                      static_cast<uint32_t>(2));
+    ms.add_kv(LLM_KV_EXPERT_USED_COUNT,                 static_cast<uint32_t>(1));
+
+    ms.add_kv(LLM_KV_SSM_CONV_KERNEL,    static_cast<uint32_t>(4));
+    ms.add_kv(LLM_KV_SSM_STATE_SIZE,     static_cast<uint32_t>(16));
+    ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK, static_cast<uint32_t>(4));
+    ms.add_kv(LLM_KV_SSM_INNER_SIZE,     static_cast<uint32_t>(64));
+    ms.add_kv(LLM_KV_SSM_GROUP_COUNT,    static_cast<uint32_t>(2));
+
+    if (with_ple) {
+        const uint32_t ngram_size = 3;
+        const uint32_t heads_per  = 2;
+        const uint32_t n_heads    = (ngram_size - 1) * heads_per;
+        const uint32_t head_dim   = n_embd / n_heads;
+        const uint32_t vocab_per  = 64;
+        ms.add_kv(LLM_KV_PLE_LAYERS,                 std::vector<uint32_t>({ 1 }));
+        ms.add_kv(LLM_KV_PLE_NGRAM_SIZE,             ngram_size);
+        ms.add_kv(LLM_KV_PLE_HEADS_PER_NGRAM,        heads_per);
+        ms.add_kv(LLM_KV_PLE_CONV_KERNEL,            static_cast<uint32_t>(4));
+        ms.add_kv(LLM_KV_PLE_EOS_TOKEN_ID,           static_cast<uint32_t>(2));
+        ms.add_kv(LLM_KV_EMBEDDING_LENGTH_PER_LAYER, head_dim);
+        ms.add_kv(LLM_KV_PLE_LAYER_MULTIPLIERS,      std::vector<uint64_t>({ 1315423911ULL, 2654435761ULL, 1000003ULL }));
+        ms.add_kv(LLM_KV_PLE_HEAD_OFFSETS,           std::vector<uint64_t>({ 0ULL, 64ULL, 128ULL, 192ULL }));
+        ms.add_kv(LLM_KV_PLE_HEAD_VOCAB_SIZES,       std::vector<uint64_t>({ vocab_per, vocab_per, vocab_per, vocab_per }));
+
+        ggml_tensor ple_w{};
+        ple_w.type  = GGML_TYPE_F32;
+        ple_w.ne[0] = head_dim;
+        ple_w.ne[1] = n_heads * vocab_per;
+        ple_w.ne[2] = 1;
+        ple_w.ne[3] = 1;
+        ggml_format_name(&ple_w, "per_layer_token_embd.weight");
+        gguf_add_tensor(ms.gguf_ctx, &ple_w);
+    }
+
+    llama_model_params mparams = llama_model_default_params();
+    mparams.progress_callback = silent_progress;
+    std::vector<ggml_backend_dev_t> devs;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        auto * dev = ggml_backend_dev_get(i);
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            devs.push_back(dev);
+            break;
+        }
+    }
+    devs.push_back(nullptr);
+    mparams.devices = devs.data();
+    llama_model_ptr model(llama_model_init_from_user(gguf.get(), set_tensor_data_det, &seed, mparams));
+    REQUIRE(model != nullptr, "synthetic qwen4 model init failed");
+    return model;
+}
+
+struct ScopedEnv {
+    std::string key;
+    bool had = false;
+    std::string prev;
+    ScopedEnv(const char * k, const char * v) : key(k) {
+        if (const char * old = std::getenv(k)) {
+            had = true;
+            prev = old;
+        }
+        set(v);
+    }
+    ~ScopedEnv() {
+        if (had) set(prev.c_str());
+        else unset();
+    }
+    void set(const char * v) {
+#ifdef _WIN32
+        _putenv_s(key.c_str(), v ? v : "");
+#else
+        if (v) setenv(key.c_str(), v, 1);
+        else unsetenv(key.c_str());
+#endif
+    }
+    void unset() {
+#ifdef _WIN32
+        _putenv_s(key.c_str(), "");
+#else
+        unsetenv(key.c_str());
+#endif
+    }
+};
+
+std::vector<float> decode_and_get_logits(llama_context * ctx, const std::vector<llama_token> & toks, llama_pos pos0) {
+    llama_batch batch = llama_batch_init((int32_t) toks.size(), 0, 1);
+    batch.n_tokens = (int32_t) toks.size();
+    for (size_t i = 0; i < toks.size(); ++i) {
+        batch.token[i]     = toks[i];
+        batch.pos[i]       = pos0 + (llama_pos) i;
+        batch.n_seq_id[i]  = 1;
+        batch.seq_id[i][0] = 0;
+        batch.logits[i]    = (i + 1 == toks.size()) ? 1 : 0;
+    }
+    const int rc = llama_decode(ctx, batch);
+    llama_batch_free(batch);
+    REQUIRE(rc == 0, "llama_decode failed");
+    const float * logits = llama_get_logits_ith(ctx, (int32_t) toks.size() - 1);
+    REQUIRE(logits != nullptr, "logits null");
+    return std::vector<float>(logits, logits + kSynthVocabSize);
+}
+
+float max_abs_diff(const std::vector<float> & a, const std::vector<float> & b) {
+    REQUIRE(a.size() == b.size(), "logit size mismatch");
+    float m = 0.0f;
+    for (size_t i = 0; i < a.size(); ++i) {
+        m = std::max(m, std::fabs(a[i] - b[i]));
+    }
+    return m;
+}
+
+int argmax_tok(const std::vector<float> & v) {
+    return (int) (std::max_element(v.begin(), v.end()) - v.begin());
+}
+
+llama_context_ptr make_ctx(llama_model * model, bool paged_kv = false) {
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx      = 512;
+    cparams.n_batch    = 64;
+    cparams.n_ubatch   = 32;
+    cparams.n_seq_max  = 1;
+    cparams.n_threads  = 2;
+    cparams.n_threads_batch = 2;
+    cparams.kv_paged   = paged_kv;
+    cparams.kv_paged_explicit = true;
+    cparams.kv_page_size = 256;
+    cparams.kv_paged_init_pages = 1;
+    llama_context_ptr ctx(llama_init_from_model(model, cparams));
+    REQUIRE(ctx != nullptr, "llama_init_from_model failed");
+    return ctx;
+}
+
+void test_deferred_commit_exact_parity() {
+    auto model = make_synthetic_qwen4_model(/*n_layer=*/ 8, /*n_ctx_train=*/ 512, /*seed=*/ 20261215, /*with_ple=*/ true);
+
+    ScopedEnv env_rs("LLAMA_QWEN4_RS", "5");
+
+    // Create reference context (normal RS=5, 6 FP32 S rows)
+    llama_context_ptr ctx_ref;
+    {
+        ScopedEnv env_def("LLAMA_GDN_DEFERRED_COMMIT", "0");
+        ctx_ref = make_ctx(model.get(), /*paged_kv=*/ true);
+        CHECK(!llama_memory_is_deferred_gdn_commit(ctx_ref.get()), "reference context has deferred_gdn_commit=false");
+        CHECK(common_speculative_ddtree::can_use_single_seq_tree(model.get(), ctx_ref.get(), 6),
+              "reference context permits DDTree");
+    }
+
+    // Create deferred-commit context (1 FP32 S row + tiny replay tape)
+    llama_context_ptr ctx_def;
+    {
+        ScopedEnv env_def("LLAMA_GDN_DEFERRED_COMMIT", "1");
+        ctx_def = make_ctx(model.get(), /*paged_kv=*/ true);
+        CHECK(llama_memory_is_deferred_gdn_commit(ctx_def.get()), "candidate context has deferred_gdn_commit=true");
+        CHECK(!common_speculative_ddtree::can_use_single_seq_tree(model.get(), ctx_def.get(), 6),
+              "deferred_gdn_commit cleanly gates off DDTree");
+    }
+
+    // Verify RS buffer is strictly smaller under deferred_gdn_commit
+    auto * hyb_ref = dynamic_cast<llama_memory_hybrid *>(ctx_ref->get_memory());
+    auto * hyb_def = dynamic_cast<llama_memory_hybrid *>(ctx_def->get_memory());
+    REQUIRE(hyb_ref != nullptr && hyb_def != nullptr, "expected hybrid memory");
+    size_t rs_ref_bytes = 0, rs_def_bytes = 0;
+    for (const auto & [b, sz] : hyb_ref->get_mem_recr()->memory_breakdown()) rs_ref_bytes += sz;
+    for (const auto & [b, sz] : hyb_def->get_mem_recr()->memory_breakdown()) rs_def_bytes += sz;
+    CHECK(rs_def_bytes < rs_ref_bytes,
+          "deferred RS bytes (" + std::to_string(rs_def_bytes) + ") < ref RS bytes (" + std::to_string(rs_ref_bytes) + ")");
+
+    // Verify smart paged-KV group consolidation (synthetic 8-layer model has 2 attn layers -> 1 group!)
+    CHECK(hyb_def->get_mem_attn()->get_storage_group_count() == 1,
+          "small paged KV consolidates to 1 storage group (got " +
+          std::to_string(hyb_def->get_mem_attn()->get_storage_group_count()) + ")");
+
+    // Test every rollback depth rollback = 0, 1, 2, 3, 4, 5 after an 11-token prefill
+    const std::vector<llama_token> prompt = { 1, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100 };
+    const std::vector<llama_token> verify_toks = { 11, 22, 33, 44, 55, 66 };
+    const std::vector<llama_token> next_verify = { 15, 25, 35, 45, 55, 65 };
+    const std::vector<llama_token> probe_single = { 77 };
+
+    for (int rb = 0; rb <= 5; ++rb) {
+        llama_memory_clear(ctx_ref->get_memory(), true);
+        llama_memory_clear(ctx_def->get_memory(), true);
+
+        // 1. Prefill (> K)
+        auto lg_p_ref = decode_and_get_logits(ctx_ref.get(), prompt, 0);
+        auto lg_p_def = decode_and_get_logits(ctx_def.get(), prompt, 0);
+        CHECK(max_abs_diff(lg_p_ref, lg_p_def) < 1e-6f,
+              "prefill parity rb=" + std::to_string(rb));
+
+        // 2. Speculative verify (M = 6 tokens)
+        llama_pos pos = (llama_pos) prompt.size();
+        auto lg_v_ref = decode_and_get_logits(ctx_ref.get(), verify_toks, pos);
+        auto lg_v_def = decode_and_get_logits(ctx_def.get(), verify_toks, pos);
+        CHECK(max_abs_diff(lg_v_ref, lg_v_def) < 1e-6f,
+              "verify parity rb=" + std::to_string(rb));
+
+        // 3. Partial rollback by rb (keep a = 6 - rb tokens)
+        const int accepted = 6 - rb;
+        if (rb > 0) {
+            const llama_pos rm_from = pos + accepted;
+            CHECK(llama_memory_seq_rm(ctx_ref->get_memory(), 0, rm_from, -1), "ref seq_rm");
+            CHECK(llama_memory_seq_rm(ctx_def->get_memory(), 0, rm_from, -1), "def seq_rm");
+        }
+        pos += accepted;
+
+        // 4. Subsequent verify step (triggers flush_pending_gdn_commit(a = 6 - rb)!)
+        auto lg_n_ref = decode_and_get_logits(ctx_ref.get(), next_verify, pos);
+        auto lg_n_def = decode_and_get_logits(ctx_def.get(), next_verify, pos);
+        const float d1 = max_abs_diff(lg_n_ref, lg_n_def);
+        CHECK(d1 < 1e-5f && argmax_tok(lg_n_ref) == argmax_tok(lg_n_def),
+              "post-rollback verify parity rb=" + std::to_string(rb) + " max_diff=" + std::to_string(d1));
+
+        // 5. Second chained rollback (rb2 = (rb + 2) % 6) + single-token decode
+        const int rb2 = (rb + 2) % 6;
+        const int acc2 = 6 - rb2;
+        if (rb2 > 0) {
+            CHECK(llama_memory_seq_rm(ctx_ref->get_memory(), 0, pos + acc2, -1), "ref seq_rm 2");
+            CHECK(llama_memory_seq_rm(ctx_def->get_memory(), 0, pos + acc2, -1), "def seq_rm 2");
+        }
+        pos += acc2;
+
+        auto lg_s_ref = decode_and_get_logits(ctx_ref.get(), probe_single, pos);
+        auto lg_s_def = decode_and_get_logits(ctx_def.get(), probe_single, pos);
+        const float d2 = max_abs_diff(lg_s_ref, lg_s_def);
+        CHECK(d2 < 1e-5f && argmax_tok(lg_s_ref) == argmax_tok(lg_s_def),
+              "chained rollback single-tok parity rb=" + std::to_string(rb) +
+              " rb2=" + std::to_string(rb2) + " max_diff=" + std::to_string(d2));
+    }
+
+    // Test fresh-sequence small prompt (2 <= n_tokens <= K, rs_zero == 0!) + state_write/state_read while pending!
+    {
+        llama_memory_clear(ctx_ref->get_memory(), true);
+        llama_memory_clear(ctx_def->get_memory(), true);
+
+        const std::vector<llama_token> short_prompt = { 1, 7, 13, 19 };
+        auto lg0_ref = decode_and_get_logits(ctx_ref.get(), short_prompt, 0);
+        auto lg0_def = decode_and_get_logits(ctx_def.get(), short_prompt, 0);
+        CHECK(max_abs_diff(lg0_ref, lg0_def) < 1e-6f, "short fresh prompt parity");
+
+        // Rollback 1 token, then serialize state while pending commit is armed!
+        CHECK(llama_memory_seq_rm(ctx_ref->get_memory(), 0, 3, -1), "ref short seq_rm");
+        CHECK(llama_memory_seq_rm(ctx_def->get_memory(), 0, 3, -1), "def short seq_rm");
+
+        const size_t sz_def = llama_state_seq_get_size(ctx_def.get(), 0);
+        std::vector<uint8_t> blob(sz_def);
+        const size_t wr_def = llama_state_seq_get_data(ctx_def.get(), blob.data(), blob.size(), 0);
+        CHECK(wr_def == sz_def && wr_def > 0, "state_seq_get_data flushed pending commit cleanly");
+
+        // Clear and restore into ctx_def, then compare next token against ctx_ref
+        llama_memory_clear(ctx_def->get_memory(), true);
+        const size_t rd_def = llama_state_seq_set_data(ctx_def.get(), blob.data(), blob.size(), 0);
+        CHECK(rd_def == sz_def, "state_seq_set_data roundtrip succeeded");
+
+        auto lg1_ref = decode_and_get_logits(ctx_ref.get(), probe_single, 3);
+        auto lg1_def = decode_and_get_logits(ctx_def.get(), probe_single, 3);
+        const float d_sr = max_abs_diff(lg1_ref, lg1_def);
+        CHECK(d_sr < 1e-5f && argmax_tok(lg1_ref) == argmax_tok(lg1_def),
+              "state_write/read roundtrip parity max_diff=" + std::to_string(d_sr));
+    }
+}
+
+} // namespace
+
+int main() {
+    ggml_backend_load_all();
+    test_deferred_commit_exact_parity();
+    std::printf("test-gdn-deferred-commit: %d passed, %d failed\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

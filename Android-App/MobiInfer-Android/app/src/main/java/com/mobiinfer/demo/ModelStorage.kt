@@ -1,13 +1,16 @@
 package com.mobiinfer.demo
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.util.Log
 import java.io.File
 import java.io.FileInputStream
+import java.io.IOException
 import java.security.MessageDigest
 import java.util.Collections
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * On-disk model storage layout, shared accessory reference counting,
@@ -17,6 +20,38 @@ import java.util.concurrent.ConcurrentHashMap
 object ModelStorage {
     private const val TAG = "ModelStorage"
     const val MODEL_SUBDIR = "models"
+    private const val DIGEST_CACHE_PREFS_NAME = "mobiinfer_sha256_cache"
+    private const val DIGEST_BUFFER_BYTES = 256 * 1024
+    private val SHA256_HEX_REGEX = Regex("^[0-9a-f]{64}$")
+
+    internal interface DigestCachePersistence {
+        fun loadAll(): Map<String, String>
+        fun put(key: String, value: String)
+        fun removeKeys(keys: Collection<String>)
+    }
+
+    private class SharedPrefsDigestCachePersistence(
+        private val prefs: SharedPreferences
+    ) : DigestCachePersistence {
+        override fun loadAll(): Map<String, String> {
+            val out = HashMap<String, String>()
+            for ((k, v) in prefs.all) {
+                if (v is String) out[k] = v
+            }
+            return out
+        }
+
+        override fun put(key: String, value: String) {
+            prefs.edit().putString(key, value).apply()
+        }
+
+        override fun removeKeys(keys: Collection<String>) {
+            if (keys.isEmpty()) return
+            val editor = prefs.edit()
+            for (k in keys) editor.remove(k)
+            editor.apply()
+        }
+    }
 
     // Shared accessory file names an in-process download is currently writing.
     // Deletion checks this so it never unlinks a file mid-transfer.
@@ -28,6 +63,13 @@ object ModelStorage {
     // races (concurrent delete/download) never crash the caller.
     private val fileSha256Cache = ConcurrentHashMap<String, Pair<String, String>>()
     private val fileSha256Locks = ConcurrentHashMap<String, Any>()
+    private val digestCacheInitLock = Any()
+    @Volatile
+    private var digestCacheStore: DigestCachePersistence? = null
+    internal val sha256ComputeCount = AtomicInteger(0)
+    // In-memory cache of whether a model directory currently has local files on disk,
+    // updated by off-main scans/deletes so Main-thread getSelectedModel() never does disk I/O.
+    private val localFilesPresenceCache = ConcurrentHashMap<String, Boolean>()
 
     fun modelDir(context: Context): String =
         File(context.filesDir, MODEL_SUBDIR).absolutePath
@@ -38,9 +80,137 @@ object ModelStorage {
     fun modelPath(context: Context, model: ModelInfo): String =
         File(modelDirFor(context, model), model.ggufFileName).absolutePath
 
+    fun trustedPackageFile(context: Context, model: ModelInfo): File {
+        require(!isUnsafeDirName(model.effectiveDirName)) {
+            "Unsafe model directory name: ${model.effectiveDirName}"
+        }
+        return File(File(context.filesDir, MoeProfile.TRUST_DIR), "${model.effectiveDirName}.json")
+    }
+
+    fun profileFile(context: Context, model: ModelInfo): File {
+        require(!isUnsafeDirName(model.effectiveDirName)) {
+            "Unsafe model directory name: ${model.effectiveDirName}"
+        }
+        return File(File(context.filesDir, MoeProfile.PROFILE_DIR), "${model.effectiveDirName}.json")
+    }
+
     fun mmprojPath(context: Context, model: ModelInfo): String? {
         val mmproj = model.mmprojFileName ?: return null
         return File(modelDirFor(context, model), mmproj).absolutePath
+    }
+
+    /**
+     * Resolves the effective vision projector (`mmproj`) path for [model]:
+     *  1. Returns the catalog-declared [mmprojPath] when present and complete.
+     *  2. Otherwise auto-detects a user-sideloaded `mmproj*.gguf` placed in the
+     *     model's directory (or `models/` / GGUF parent subdir) so models whose
+     *     catalog entry is text-only (such as Qwen4) gain vision immediately when
+     *     a local projector is dropped alongside the weights.
+     * Returns null for text-to-image / TTS models or when no complete mmproj exists.
+     */
+    fun resolveEffectiveMmprojPath(context: Context, model: ModelInfo): String? =
+        resolveEffectiveMmprojPath(File(modelDirFor(context, model)), model)
+
+    internal fun resolveEffectiveMmprojPath(modelRootDir: File, model: ModelInfo): String? {
+        if (model.isImage || model.isTts) return null
+        val catalogName = model.mmprojFileName
+        if (catalogName != null) {
+            val catalogFile = File(modelRootDir, catalogName)
+            if (isCompleteGgufFile(catalogFile)) return catalogFile.absolutePath
+        }
+        return findSideloadedMmproj(modelRootDir, model.ggufFileName)?.absolutePath
+    }
+
+    /**
+     * True when [model] supports image input — either declared multimodal with
+     * a required projector, OR (for text-only / optional-projector models such
+     * as Qwen4) when a complete `mmproj*.gguf` file is actually present on disk.
+     */
+    fun hasVisionSupport(context: Context, model: ModelInfo): Boolean =
+        hasVisionSupport(File(modelDirFor(context, model)), model)
+
+    internal fun hasVisionSupport(modelRootDir: File, model: ModelInfo): Boolean {
+        if (model.isImage || model.isTts) return false
+        if (!model.isTextOnly && !model.mmprojOptionalForInference) return true
+        return resolveEffectiveMmprojPath(modelRootDir, model) != null
+    }
+
+    /**
+     * Scans [modelRootDir] (plus `models/` and the parent directory of
+     * [ggufRelativePath] if nested) for a complete, non-empty `mmproj*.gguf`
+     * file, preferring Hexagon HTP padded (`pad4320`) and high-precision
+     * (`q8_0`/`f16`/`bf16`) projectors deterministically.
+     */
+    internal fun findSideloadedMmproj(
+        modelRootDir: File,
+        ggufRelativePath: String? = null
+    ): File? {
+        val rootCanonical = try {
+            modelRootDir.canonicalPath
+        } catch (_: Throwable) {
+            return null
+        }
+        val rootPrefix = if (rootCanonical.endsWith(File.separator)) {
+            rootCanonical
+        } else {
+            rootCanonical + File.separator
+        }
+        val searchDirs = linkedSetOf<File>()
+        if (modelRootDir.isDirectory) searchDirs += modelRootDir
+        val modelsSubdir = File(modelRootDir, "models")
+        if (modelsSubdir.isDirectory) searchDirs += modelsSubdir
+        if (!ggufRelativePath.isNullOrBlank()) {
+            val ggufParent = File(modelRootDir, ggufRelativePath).parentFile
+            if (ggufParent != null && ggufParent.isDirectory) {
+                searchDirs += ggufParent
+            }
+        }
+        if (searchDirs.isEmpty()) return null
+
+        val candidates = mutableListOf<File>()
+        val seenPaths = hashSetOf<String>()
+        for (dir in searchDirs) {
+            val dirCanonical = try {
+                dir.canonicalPath
+            } catch (_: Throwable) {
+                continue
+            }
+            if (dirCanonical != rootCanonical && !dirCanonical.startsWith(rootPrefix)) continue
+            val files = dir.listFiles() ?: continue
+            for (file in files) {
+                val lower = file.name.lowercase(Locale.ROOT)
+                if (!lower.startsWith("mmproj") || !lower.endsWith(".gguf")) continue
+                if (!isCompleteGgufFile(file)) continue
+                val canonical = try {
+                    file.canonicalPath
+                } catch (_: Throwable) {
+                    continue
+                }
+                if (!canonical.startsWith(rootPrefix)) continue
+                if (seenPaths.add(canonical)) {
+                    candidates += file
+                }
+            }
+        }
+        return candidates.minWithOrNull(
+            compareBy<File>(
+                { mmprojPreferenceRank(it.name) },
+                { it.name.lowercase(Locale.ROOT) },
+                { it.absolutePath },
+            )
+        )
+    }
+
+    private fun isCompleteGgufFile(file: File): Boolean =
+        file.isFile && file.length() > 0L && !File(file.path + ".part").exists()
+
+    private fun mmprojPreferenceRank(fileName: String): Int {
+        val lower = fileName.lowercase(Locale.ROOT)
+        return when {
+            lower.contains("pad4320") -> 0
+            lower.contains("q8_0") || lower.contains("f16") || lower.contains("bf16") -> 1
+            else -> 2
+        }
     }
 
     fun acousticPath(context: Context, model: ModelInfo): String? {
@@ -57,6 +227,14 @@ object ModelStorage {
     fun imageTokenizerPath(context: Context, model: ModelInfo): String? =
         imageExtraPath(context, model, 2)
 
+    /** Optional LLaDA-Image connectors bundle (extraFiles index 3). */
+    fun imageConnectorsPath(context: Context, model: ModelInfo): String? =
+        imageExtraPath(context, model, 3)
+
+    /** Optional external MoE expert manifest (extraFiles index 4). */
+    fun imageMoeManifestPath(context: Context, model: ModelInfo): String? =
+        imageExtraPath(context, model, 4)
+
     private fun imageExtraPath(context: Context, model: ModelInfo, index: Int): String? {
         val name = model.extraFiles.getOrNull(index) ?: return null
         return extraFilePath(context, name).absolutePath
@@ -69,20 +247,38 @@ object ModelStorage {
     fun extraFilePath(context: Context, name: String): File =
         File(sharedExtraDir(context), name)
 
-    /** True when [name] is present on disk and not still being written. */
-    fun hasExtraFile(context: Context, name: String): Boolean {
-        val f = extraFilePath(context, name)
-        return f.isFile && f.length() > 0L && !File(f.path + ".part").exists()
+    /** True when [name] is present on disk, not still being written, and matches pinned size when known. */
+    fun hasExtraFile(context: Context, name: String): Boolean =
+        hasExtraFile(context, name, expectedExtraFileBytes(name))
+
+    /** True when [name] is present on disk, complete, and matches [expectedBytes] when positive. */
+    fun hasExtraFile(context: Context, name: String, expectedBytes: Long?): Boolean =
+        isCompleteExtraFile(extraFilePath(context, name), expectedBytes)
+
+    /** True when [model] has claimed [name] (downloaded it, or it was adopted) and matches pinned size when known. */
+    fun hasExtraFile(context: Context, model: ModelInfo, name: String): Boolean =
+        hasExtraFile(context, name, model.extraFileBytes[name] ?: expectedExtraFileBytes(name)) &&
+            ModelPrefsStore.isExtraFileOwned(context, model.id, name)
+
+    internal fun expectedExtraFileBytes(name: String): Long? {
+        val sizes = ModelInfo.ALL_KNOWN_MODELS
+            .mapNotNull { it.extraFileBytes[name] }
+            .filter { it > 0L }
+            .distinct()
+        return sizes.singleOrNull()
     }
 
-    /** True when [model] has claimed [name] (downloaded it, or it was adopted). */
-    fun hasExtraFile(context: Context, model: ModelInfo, name: String): Boolean =
-        hasExtraFile(context, name) && ModelPrefsStore.isExtraFileOwned(context, model.id, name)
+    internal fun isCompleteExtraFile(file: File, expectedBytes: Long? = null): Boolean {
+        if (!file.isFile || File(file.path + ".part").exists()) return false
+        val len = file.length()
+        if (len <= 0L) return false
+        return expectedBytes == null || expectedBytes <= 0L || len == expectedBytes
+    }
 
     internal fun adoptIfAlreadyInstalled(context: Context, model: ModelInfo, name: String) {
         if (ModelPrefsStore.isExtraFileOwned(context, model.id, name)) return
         if (liveSharedDownloads.contains(name)) return
-        if (!hasExtraFile(context, name)) return
+        if (!hasExtraFile(context, name, model.extraFileBytes[name] ?: expectedExtraFileBytes(name))) return
         ModelPrefsStore.claimExtraFile(context, model, name)
         Log.i(TAG, "Adopted shared $name for ${model.id}: already installed")
     }
@@ -94,7 +290,8 @@ object ModelStorage {
     fun sharedExtraBytes(context: Context, model: ModelInfo): Long =
         model.extraFiles.sumOf { name ->
             val f = extraFilePath(context, name)
-            if (hasExtraFile(context, name)) f.length() else 0L
+            val expected = model.extraFileBytes[name] ?: expectedExtraFileBytes(name)
+            if (hasExtraFile(context, name, expected)) f.length() else 0L
         }
 
     /** Bytes [model] still has to fetch; drives the download progress bar. */
@@ -160,12 +357,12 @@ object ModelStorage {
      * shared location. Runs under the cross-process download lock.
      */
     internal fun adoptLegacyExtraFile(context: Context, model: ModelInfo, name: String): Boolean {
+        val expected = model.extraFileBytes[name] ?: expectedExtraFileBytes(name)
         val shared = extraFilePath(context, name)
-        if (hasExtraFile(context, name)) {
+        if (hasExtraFile(context, name, expected)) {
             ModelPrefsStore.claimExtraFile(context, model, name)
             return true
         }
-        val expected = model.extraFileBytes[name]
         val legacy = File(modelDirFor(context, model), name)
         if (!legacy.isFile || legacy.length() == 0L) return false
         if (expected != null && legacy.length() != expected) return false
@@ -178,7 +375,7 @@ object ModelStorage {
                 legacy.delete()
                 Log.i(TAG, "Copied $name from ${model.id}/ into shared/")
             }
-            val ok = hasExtraFile(context, name)
+            val ok = hasExtraFile(context, name, expected)
             if (ok) ModelPrefsStore.claimExtraFile(context, model, name)
             ok
         } catch (e: Exception) {
@@ -190,20 +387,27 @@ object ModelStorage {
     /** Per-model completeness check (any model, not just the selection). */
     fun modelsExist(context: Context, model: ModelInfo): Boolean {
         val dir = File(modelDirFor(context, model))
-        if (missingExpertFile(context, model) != null) return false
-        if (!File(dir, model.ggufFileName).exists()) return false
         if (model.extraFiles.isNotEmpty()) {
+            if (missingExpertFile(dir, model) != null) return false
+            if (!File(dir, model.ggufFileName).exists()) return false
             return model.extraFiles.all { name ->
                 adoptIfAlreadyInstalled(context, model, name)
                 hasExtraFile(context, model, name)
             }
         }
+        return modelsExistInDir(dir, model)
+    }
+
+    internal fun modelsExistInDir(dir: File, model: ModelInfo): Boolean {
+        if (missingExpertFile(dir, model) != null) return false
+        if (!File(dir, model.ggufFileName).exists()) return false
         if (model.isTextOnly) return true
         if (model.isTts) {
             val acoustic = model.acousticFileName ?: return true
             return File(dir, acoustic).exists()
         }
         val mmproj = model.mmprojFileName ?: return true
+        if (model.mmprojOptionalForInference) return true
         return File(dir, mmproj).exists()
     }
 
@@ -215,6 +419,353 @@ object ModelStorage {
         dir.walkTopDown().forEach { if (it.isFile) total += it.length() }
         return total
     }
+
+    /**
+     * True when [model]'s per-model directory exists on disk and contains at
+     * least one regular file (bounded traversal, short-circuits on first file).
+     * Updates the in-memory presence cache for lock-free Main-thread reads.
+     */
+    fun hasAnyLocalFiles(context: Context, model: ModelInfo): Boolean {
+        val present = hasAnyLocalFiles(File(modelDirFor(context, model)))
+        localFilesPresenceCache[model.id] = present
+        return present
+    }
+
+    /** Pure in-memory lookup populated by off-main scans/deletes; null when unknown. */
+    fun cachedHasAnyLocalFiles(modelId: String): Boolean? =
+        localFilesPresenceCache[modelId]
+
+    fun markLocalFilesPresence(modelId: String, present: Boolean) {
+        localFilesPresenceCache[modelId] = present
+    }
+
+    fun invalidateLocalFilesPresence(modelId: String) {
+        localFilesPresenceCache.remove(modelId)
+    }
+
+    internal fun clearLocalFilesPresenceCache() {
+        localFilesPresenceCache.clear()
+    }
+
+    internal fun hasAnyLocalFiles(modelDir: File, maxDepth: Int = 4): Boolean {
+        if (!modelDir.isDirectory) return false
+        val rootCanonical = try {
+            modelDir.canonicalPath
+        } catch (_: Throwable) {
+            return false
+        }
+        val rootPrefix = if (rootCanonical.endsWith(File.separator)) {
+            rootCanonical
+        } else {
+            rootCanonical + File.separator
+        }
+        return containsAnyRegularFile(modelDir, rootCanonical, rootPrefix, depth = 0, maxDepth = maxDepth)
+    }
+
+    private fun containsAnyRegularFile(
+        dir: File,
+        expectedDirCanonical: String,
+        rootPrefix: String,
+        depth: Int,
+        maxDepth: Int
+    ): Boolean {
+        if (depth > maxDepth) return false
+        val children = dir.listFiles() ?: return false
+        for (child in children) {
+            val childCanonical = try {
+                child.canonicalPath
+            } catch (_: Throwable) {
+                continue
+            }
+            val expectedChild = expectedDirCanonical + File.separator + child.name
+            if (childCanonical != expectedChild || !childCanonical.startsWith(rootPrefix)) continue
+            if (child.isFile) return true
+            if (child.isDirectory && containsAnyRegularFile(child, childCanonical, rootPrefix, depth + 1, maxDepth)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    data class OrphanedModelDir(
+        val dirName: String,
+        val sizeBytes: Long,
+        val fileCount: Int
+    )
+
+    val RESERVED_MODEL_DIR_NAMES: Set<String> = setOf(
+        "shared",
+        "kv_snapshots",
+        "downloads",
+        "tmp",
+        "cache"
+    )
+
+    private const val MAX_ORPHAN_WALK_DEPTH = 16
+
+    /**
+     * Scans `files/models/` for unknown/orphaned model subdirectories that are
+     * neither in [ModelInfo.knownStorageDirNames] nor [RESERVED_MODEL_DIR_NAMES].
+     * Symlinks escaping `files/models/` are strictly ignored.
+     */
+    fun findOrphanedModelDirs(
+        context: Context,
+        activeBackend: RuntimeBackend? = null
+    ): List<OrphanedModelDir> =
+        findOrphanedModelDirs(
+            modelsRoot = File(modelDir(context)),
+            knownDirNames = ModelInfo.knownStorageDirNames(activeBackend)
+        )
+
+    internal fun findOrphanedModelDirs(
+        modelsRoot: File,
+        knownDirNames: Set<String>
+    ): List<OrphanedModelDir> {
+        if (!modelsRoot.isDirectory) return emptyList()
+        val rootCanonical = try {
+            modelsRoot.canonicalPath
+        } catch (_: Throwable) {
+            return emptyList()
+        }
+        val rootPrefix = if (rootCanonical.endsWith(File.separator)) {
+            rootCanonical
+        } else {
+            rootCanonical + File.separator
+        }
+        val entries = modelsRoot.listFiles() ?: return emptyList()
+        val orphans = mutableListOf<OrphanedModelDir>()
+        for (entry in entries) {
+            val name = entry.name
+            if (isUnsafeDirName(name)) continue
+            if (name in knownDirNames || name in RESERVED_MODEL_DIR_NAMES) continue
+            if (!entry.isDirectory) continue
+            val entryCanonical = try {
+                entry.canonicalPath
+            } catch (_: Throwable) {
+                continue
+            }
+            // Reject symlinks or path traversal outside modelsRoot.
+            if (entryCanonical != rootPrefix + name) continue
+            val stats = measureDirectoryTreeSafe(entry, entryCanonical, entryCanonical + File.separator, depth = 0)
+            if (stats.first > 0L || stats.second > 0) {
+                orphans += OrphanedModelDir(
+                    dirName = name,
+                    sizeBytes = stats.first,
+                    fileCount = stats.second
+                )
+            }
+        }
+        return orphans.sortedWith(compareByDescending<OrphanedModelDir> { it.sizeBytes }.thenBy { it.dirName })
+    }
+
+    /**
+     * Deletes a single orphaned model directory under `files/models/` with
+     * strict canonical-root containment and symlink-escape protection.
+     *
+     * Returns reclaimed bytes (`>= 0L`) on success, or `-1L` when blocked
+     * (active download, reserved/known directory, unsafe name, or symlink escape).
+     */
+    fun deleteOrphanedModelDir(
+        context: Context,
+        dirName: String,
+        activeBackend: RuntimeBackend? = null,
+        isDownloadActive: Boolean = isAnyDownloadActive()
+    ): Long {
+        ensureDigestCacheLoaded(context)
+        return deleteOrphanedModelDir(
+            modelsRoot = File(modelDir(context)),
+            dirName = dirName,
+            knownDirNames = ModelInfo.knownStorageDirNames(activeBackend),
+            isDownloadActive = isDownloadActive
+        )
+    }
+
+    internal fun deleteOrphanedModelDir(
+        modelsRoot: File,
+        dirName: String,
+        knownDirNames: Set<String>,
+        isDownloadActive: Boolean = false
+    ): Long {
+        if (isDownloadActive) return -1L
+        if (isUnsafeDirName(dirName)) return -1L
+        if (dirName in knownDirNames || dirName in RESERVED_MODEL_DIR_NAMES) return -1L
+        if (!modelsRoot.isDirectory) return -1L
+        val rootCanonical = try {
+            modelsRoot.canonicalPath
+        } catch (_: Throwable) {
+            return -1L
+        }
+        val rootPrefix = if (rootCanonical.endsWith(File.separator)) {
+            rootCanonical
+        } else {
+            rootCanonical + File.separator
+        }
+        val target = File(modelsRoot, dirName)
+        if (!target.exists() || !target.isDirectory) return -1L
+        val targetCanonical = try {
+            target.canonicalPath
+        } catch (_: Throwable) {
+            return -1L
+        }
+        if (targetCanonical != rootPrefix + dirName) return -1L
+        val reclaimed = deleteDirectoryTreeSafe(target, targetCanonical, targetCanonical + File.separator, depth = 0)
+        invalidateDigestCacheUnder(target)
+        if (!target.exists()) {
+            localFilesPresenceCache[dirName] = false
+        } else {
+            localFilesPresenceCache.remove(dirName)
+        }
+        return reclaimed
+    }
+
+    /**
+     * Deletes all orphaned directories under `files/models/`.
+     * Re-checks [isDownloadActiveProvider] before each directory so a download
+     * starting mid-cleanup halts further deletion cleanly.
+     * Returns `Pair(deletedDirCount, reclaimedBytes)`, or `Pair(-1, 0L)` if
+     * blocked before any directory was deleted.
+     */
+    fun deleteAllOrphanedModelDirs(
+        context: Context,
+        activeBackend: RuntimeBackend? = null,
+        isDownloadActiveProvider: () -> Boolean = ::isAnyDownloadActive
+    ): Pair<Int, Long> {
+        ensureDigestCacheLoaded(context)
+        return deleteAllOrphanedModelDirs(
+            modelsRoot = File(modelDir(context)),
+            knownDirNames = ModelInfo.knownStorageDirNames(activeBackend),
+            isDownloadActiveProvider = isDownloadActiveProvider
+        )
+    }
+
+    internal fun deleteAllOrphanedModelDirs(
+        modelsRoot: File,
+        knownDirNames: Set<String>,
+        isDownloadActiveProvider: () -> Boolean = { false }
+    ): Pair<Int, Long> {
+        if (isDownloadActiveProvider()) return -1 to 0L
+        val orphans = findOrphanedModelDirs(modelsRoot, knownDirNames)
+        var deletedDirs = 0
+        var totalReclaimed = 0L
+        for (orphan in orphans) {
+            if (isDownloadActiveProvider()) {
+                return if (deletedDirs > 0) deletedDirs to totalReclaimed else -1 to 0L
+            }
+            val reclaimed = deleteOrphanedModelDir(
+                modelsRoot = modelsRoot,
+                dirName = orphan.dirName,
+                knownDirNames = knownDirNames,
+                isDownloadActive = false
+            )
+            if (reclaimed >= 0L) {
+                deletedDirs++
+                totalReclaimed += reclaimed
+            }
+        }
+        return deletedDirs to totalReclaimed
+    }
+
+    private fun isUnsafeDirName(name: String): Boolean =
+        name.isBlank() ||
+            name == "." ||
+            name == ".." ||
+            name.contains('/') ||
+            name.contains('\\') ||
+            name.indexOf('\u0000') >= 0
+
+    private fun measureDirectoryTreeSafe(
+        dir: File,
+        expectedDirCanonical: String,
+        rootPrefix: String,
+        depth: Int
+    ): Pair<Long, Int> {
+        if (depth > MAX_ORPHAN_WALK_DEPTH) return 0L to 0
+        val children = dir.listFiles() ?: return 0L to 0
+        var bytes = 0L
+        var files = 0
+        for (child in children) {
+            val childCanonical = try {
+                child.canonicalPath
+            } catch (_: Throwable) {
+                continue
+            }
+            val expectedChild = expectedDirCanonical + File.separator + child.name
+            if (childCanonical != expectedChild || !childCanonical.startsWith(rootPrefix)) {
+                // Skip symlinks pointing outside or elsewhere to prevent double-counting/escape.
+                continue
+            }
+            if (child.isFile) {
+                bytes += child.length().coerceAtLeast(0L)
+                files++
+            } else if (child.isDirectory) {
+                val (subBytes, subFiles) = measureDirectoryTreeSafe(
+                    child, childCanonical, rootPrefix, depth + 1
+                )
+                bytes += subBytes
+                files += subFiles
+            }
+        }
+        return bytes to files
+    }
+
+    private fun deleteDirectoryTreeSafe(
+        dir: File,
+        expectedDirCanonical: String,
+        rootPrefix: String,
+        depth: Int
+    ): Long {
+        if (depth > MAX_ORPHAN_WALK_DEPTH) return 0L
+        var reclaimed = 0L
+        val children = dir.listFiles() ?: emptyArray()
+        for (child in children) {
+            val childCanonical = try {
+                child.canonicalPath
+            } catch (_: Throwable) {
+                // Broken symlink — safe to unlink directly without traversing.
+                child.delete()
+                continue
+            }
+            val expectedChild = expectedDirCanonical + File.separator + child.name
+            if (childCanonical != expectedChild || !childCanonical.startsWith(rootPrefix)) {
+                // Symlink inside the orphaned directory: unlink the symlink itself, NEVER recurse.
+                child.delete()
+                continue
+            }
+            if (child.isDirectory) {
+                reclaimed += deleteDirectoryTreeSafe(child, childCanonical, rootPrefix, depth + 1)
+            } else {
+                val len = if (child.isFile) child.length().coerceAtLeast(0L) else 0L
+                if (child.delete()) {
+                    reclaimed += len
+                }
+            }
+        }
+        dir.delete()
+        return reclaimed
+    }
+
+    /** Directories scanned for orphaned `.tmp`/`.part` incomplete download staging files. */
+    fun incompleteDownloadRoots(context: Context): List<File> = listOf(
+        File(modelDir(context)),
+        File(context.cacheDir, "updates")
+    )
+
+    fun hasLiveSharedDownloads(): Boolean = liveSharedDownloads.isNotEmpty()
+
+    fun isAnyDownloadActive(): Boolean =
+        ModelDownloadController.isRunning || hasLiveSharedDownloads() || ApkUpdater.isDownloading
+
+    fun scanIncompleteDownloads(context: Context): DownloadCleanupHelper.IncompleteDownloadStats =
+        DownloadCleanupHelper.scanIncompleteFiles(incompleteDownloadRoots(context))
+
+    fun cleanIncompleteDownloads(
+        context: Context,
+        isDownloadActive: Boolean = isAnyDownloadActive()
+    ): DownloadCleanupHelper.CleanupResult =
+        DownloadCleanupHelper.cleanIncompleteFiles(
+            roots = incompleteDownloadRoots(context),
+            isDownloadActive = isDownloadActive
+        )
 
     private fun partialDownloadBytes(context: Context, model: ModelInfo): Long =
         ownDownloadedBytes(context, model) + model.extraFiles.sumOf { name ->
@@ -236,7 +787,8 @@ object ModelStorage {
         val bytes = if (model.isImage) {
             ownDownloadedBytes(context, model) + model.extraFiles.sumOf { name ->
                 val file = extraFilePath(context, name)
-                if (hasExtraFile(context, name)) file.length() else File(file.path + ".tmp").length()
+                val expected = model.extraFileBytes[name] ?: expectedExtraFileBytes(name)
+                if (hasExtraFile(context, name, expected)) file.length() else File(file.path + ".tmp").length()
             }
         } else {
             partial
@@ -261,7 +813,7 @@ object ModelStorage {
     internal fun computeDigest(file: File, algorithm: String): String {
         val md = MessageDigest.getInstance(algorithm)
         FileInputStream(file).use { input ->
-            val buffer = ByteArray(64 * 1024)
+            val buffer = ByteArray(DIGEST_BUFFER_BYTES)
             while (true) {
                 val read = input.read(buffer)
                 if (read <= 0) break
@@ -273,51 +825,267 @@ object ModelStorage {
 
     internal fun computeMd5(file: File): String = computeDigest(file, "MD5")
 
-    private fun cachedSha256(file: File): String? {
-        val key = file.absolutePath
+    private fun digestCacheKey(file: File): String =
+        try {
+            file.canonicalPath
+        } catch (_: Throwable) {
+            file.absolutePath
+        }
+
+    internal fun encodeDigestCacheEntry(length: Long, lastModified: Long, digestHex: String): String? {
+        val normalized = digestHex.lowercase(Locale.ROOT)
+        if (length < 0L || !SHA256_HEX_REGEX.matches(normalized)) return null
+        return "$length:$lastModified:$normalized"
+    }
+
+    internal fun parseDigestCacheEntry(raw: String?): Pair<String, String>? {
+        if (raw.isNullOrEmpty()) return null
+        val firstColon = raw.indexOf(':')
+        if (firstColon <= 0) return null
+        val secondColon = raw.indexOf(':', firstColon + 1)
+        if (secondColon <= firstColon + 1 || secondColon >= raw.length - 1) return null
+        val len = raw.substring(0, firstColon).toLongOrNull() ?: return null
+        val mtime = raw.substring(firstColon + 1, secondColon).toLongOrNull() ?: return null
+        val digest = raw.substring(secondColon + 1).lowercase(Locale.ROOT)
+        if (len < 0L || !SHA256_HEX_REGEX.matches(digest)) return null
+        return "$len:$mtime" to digest
+    }
+
+    /**
+     * Loads the persisted `(length:lastModified -> sha256)` cache into memory
+     * once per process so subsequent Settings refreshes do zero disk reads.
+     */
+    fun ensureDigestCacheLoaded(context: Context) {
+        if (digestCacheStore != null) return
+        val appContext = context.applicationContext ?: context
+        val prefs = appContext.getSharedPreferences(DIGEST_CACHE_PREFS_NAME, Context.MODE_PRIVATE)
+        attachDigestCacheStore(SharedPrefsDigestCachePersistence(prefs))
+    }
+
+    internal fun attachDigestCacheStore(prefs: SharedPreferences, replaceExisting: Boolean = false) {
+        attachDigestCacheStore(SharedPrefsDigestCachePersistence(prefs), replaceExisting = replaceExisting)
+    }
+
+    internal fun attachDigestCacheStore(store: DigestCachePersistence, replaceExisting: Boolean = false) {
+        synchronized(digestCacheInitLock) {
+            if (digestCacheStore != null && !replaceExisting) return
+            val entries = try {
+                store.loadAll()
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to load persisted SHA-256 cache: ${e.message}")
+                emptyMap()
+            }
+            for ((key, raw) in entries) {
+                val parsed = parseDigestCacheEntry(raw) ?: continue
+                fileSha256Cache.putIfAbsent(key, parsed)
+            }
+            // Publish the volatile store reference LAST so lock-free fast-path
+            // readers observe every pre-loaded cache entry via happens-before.
+            digestCacheStore = store
+        }
+    }
+
+    internal fun resetDigestCacheForTest() {
+        synchronized(digestCacheInitLock) {
+            digestCacheStore = null
+            fileSha256Cache.clear()
+            fileSha256Locks.clear()
+            sha256ComputeCount.set(0)
+        }
+    }
+
+    /** Seeds both in-memory and persistent caches immediately after download verification. */
+    fun recordVerifiedSha256(context: Context, file: File, digestHex: String) {
+        ensureDigestCacheLoaded(context)
+        recordVerifiedSha256Internal(file, digestHex)
+    }
+
+    internal fun recordVerifiedSha256Internal(file: File, digestHex: String) {
+        val normalized = digestHex.lowercase(Locale.ROOT)
+        if (!SHA256_HEX_REGEX.matches(normalized)) return
+        val key = digestCacheKey(file)
+        val lock = fileSha256Locks.computeIfAbsent(key) { Any() }
+        synchronized(lock) {
+            if (!file.isFile || !file.canRead()) return
+            val len = file.length()
+            val mtime = file.lastModified()
+            val encoded = encodeDigestCacheEntry(len, mtime, normalized) ?: return
+            fileSha256Cache[key] = "$len:$mtime" to normalized
+            try {
+                digestCacheStore?.put(key, encoded)
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to persist verified SHA-256 for ${file.name}: ${e.message}")
+            }
+        }
+    }
+
+    /** Removes in-memory and persisted SHA-256 entries for [dir] and all files beneath it. */
+    fun invalidateDigestCacheUnder(context: Context, dir: File) {
+        ensureDigestCacheLoaded(context)
+        invalidateDigestCacheUnder(dir)
+    }
+
+    internal fun invalidateDigestCacheUnder(dir: File) {
+        val base = digestCacheKey(dir)
+        val prefix = if (base.endsWith(File.separator)) base else base + File.separator
+        val toRemove = LinkedHashSet<String>()
+        for (key in fileSha256Cache.keys) {
+            if (key == base || key.startsWith(prefix)) {
+                toRemove.add(key)
+            }
+        }
+        val store = digestCacheStore
+        if (store != null) {
+            val persistedKeys = try {
+                store.loadAll().keys
+            } catch (_: Exception) {
+                emptySet()
+            }
+            for (key in persistedKeys) {
+                if (key == base || key.startsWith(prefix)) {
+                    toRemove.add(key)
+                }
+            }
+        }
+        for (key in toRemove) {
+            val lock = fileSha256Locks.computeIfAbsent(key) { Any() }
+            synchronized(lock) {
+                fileSha256Cache.remove(key)
+            }
+        }
+        if (toRemove.isNotEmpty()) {
+            try {
+                store?.removeKeys(toRemove)
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to prune persisted SHA-256 entries under $base: ${e.message}")
+            }
+        }
+    }
+
+    internal fun cachedSha256(file: File): String? {
+        val key = digestCacheKey(file)
         val lock = fileSha256Locks.computeIfAbsent(key) { Any() }
         synchronized(lock) {
             if (!file.isFile || !file.canRead()) return null
-            val fingerprint = "${file.length()}:${file.lastModified()}"
+            val len = file.length()
+            val mtime = file.lastModified()
+            val fingerprint = "$len:$mtime"
             val cached = fileSha256Cache[key]
             if (cached != null && cached.first == fingerprint) {
                 return cached.second
             }
-            val digest = runCatching { computeDigest(file, "SHA-256") }.getOrNull()
-                ?: return null
+            sha256ComputeCount.incrementAndGet()
+            val digest = try {
+                computeDigest(file, "SHA-256")
+            } catch (e: IOException) {
+                Log.w(TAG, "Failed to hash ${file.name}: ${e.message}")
+                return null
+            } catch (e: SecurityException) {
+                Log.w(TAG, "Permission error hashing ${file.name}: ${e.message}")
+                return null
+            }
             fileSha256Cache[key] = fingerprint to digest
+            encodeDigestCacheEntry(len, mtime, digest)?.let { encoded ->
+                try {
+                    digestCacheStore?.put(key, encoded)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to persist SHA-256 for ${file.name}: ${e.message}")
+                }
+            }
             return digest
         }
     }
 
     fun hasExpertsManifestUpdate(context: Context, model: ModelInfo): Boolean {
+        ensureDigestCacheLoaded(context)
+        if (!modelsExist(context, model)) return false
+        return hasExpertsManifestUpdateInDir(File(modelDirFor(context, model)), model)
+    }
+
+    internal fun hasExpertsManifestUpdateInDir(modelRootDir: File, model: ModelInfo): Boolean {
         val expected = model.expertsManifestSha256 ?: return false
         val expertsDir = model.expertsDirectory ?: return false
-        if (!modelsExist(context, model)) return false
-        val manifest = File(File(modelDirFor(context, model), expertsDir), "manifest.json")
+        val manifest = File(File(modelRootDir, expertsDir), "manifest.json")
         val digest = cachedSha256(manifest) ?: return false
         return !digest.equals(expected, ignoreCase = true)
     }
 
     fun hasDraftUpdate(context: Context, model: ModelInfo): Boolean {
+        ensureDigestCacheLoaded(context)
+        if (!modelsExist(context, model)) return false
+        return hasDraftUpdateInDir(File(modelDirFor(context, model)), model)
+    }
+
+    internal fun hasDraftUpdateInDir(modelRootDir: File, model: ModelInfo): Boolean {
         val expected = model.draftSha256 ?: return false
         val draftName = model.draftFileName ?: return false
-        if (!modelsExist(context, model)) return false
-        val draft = File(modelDirFor(context, model), draftName)
+        val draft = File(modelRootDir, draftName)
         val digest = cachedSha256(draft) ?: return model.draftOptionalForInference
         return !digest.equals(expected, ignoreCase = true)
     }
 
-    fun hasBundleUpdate(context: Context, model: ModelInfo): Boolean =
-        hasExpertsManifestUpdate(context, model) || hasDraftUpdate(context, model)
+    fun hasMmprojUpdate(context: Context, model: ModelInfo): Boolean {
+        ensureDigestCacheLoaded(context)
+        if (!modelsExist(context, model)) return false
+        return hasMmprojUpdateInDir(File(modelDirFor(context, model)), model)
+    }
 
-    internal fun missingExpertFile(context: Context, model: ModelInfo): File? {
-        model.missingRequiredDraftFile(File(modelDirFor(context, model)))?.let { return it }
+    internal fun hasMmprojUpdateInDir(modelRootDir: File, model: ModelInfo): Boolean {
+        val expected = model.mmprojSha256 ?: return false
+        val mmprojName = model.mmprojFileName ?: return false
+        val mmproj = File(modelRootDir, mmprojName)
+        val digest = cachedSha256(mmproj) ?: return model.mmprojOptionalForInference
+        return !digest.equals(expected, ignoreCase = true)
+    }
+
+    fun hasBundleUpdate(context: Context, model: ModelInfo): Boolean {
+        ensureDigestCacheLoaded(context)
+        return hasExpertsManifestUpdate(context, model) ||
+            hasDraftUpdate(context, model) ||
+            hasMmprojUpdate(context, model)
+    }
+
+    internal fun missingExpertFile(context: Context, model: ModelInfo): File? =
+        missingExpertFile(File(modelDirFor(context, model)), model)
+
+    internal fun missingExpertFile(modelRootDir: File, model: ModelInfo): File? {
+        model.missingRequiredDraftFile(modelRootDir)?.let { return it }
         val name = model.expertsDirectory ?: return null
-        val dir = File(modelDirFor(context, model), name)
-        return (listOf(File(dir, "manifest.json")) + (0 until model.expertsLayerCount).map {
-            File(dir, "layer_%03d.bin".format(Locale.ROOT, it))
-        }).firstOrNull { !it.isFile || !it.canRead() || it.length() == 0L }
+        val dir = File(modelRootDir, name)
+        val manifest = File(dir, "manifest.json")
+        if (!manifest.isFile || !manifest.canRead() || manifest.length() == 0L) {
+            return manifest
+        }
+        // Prefer the authoritative shard list from manifest.json so both 0-based
+        // (layer_000..layer_039) and 1-based (layer_001..layer_027 for models with
+        // a dense leading block such as MiniCPM5) bundles validate cleanly.
+        val manifestShards = MoePackageVerify.extractExpertShardPathsFromDisk(modelRootDir, name)
+        if (manifestShards != null) {
+            MoePackageVerify.findMissingPackageFile(modelRootDir, manifestShards)?.let { return it }
+            val declaredShardCount = manifestShards.size - 1 // exclude manifest.json itself
+            if (model.expertsLayerCount > 0 && declaredShardCount < model.expertsLayerCount) {
+                return manifest
+            }
+            return null
+        }
+        // Fallback for minimal/legacy manifests without an `entries` array:
+        // accept either 0-based (0 until N) or 1-based (1..N) contiguous shards.
+        val count = model.expertsLayerCount
+        if (count <= 0) return null
+        val zeroBased = (0 until count).map { File(dir, "layer_%03d.bin".format(Locale.ROOT, it)) }
+        val firstMissingZero = zeroBased.firstOrNull { !it.isFile || !it.canRead() || it.length() == 0L }
+            ?: return null
+        val oneBased = (1..count).map { File(dir, "layer_%03d.bin".format(Locale.ROOT, it)) }
+        val firstMissingOne = oneBased.firstOrNull { !it.isFile || !it.canRead() || it.length() == 0L }
+            ?: return null
+        val zeroHead = zeroBased.first()
+        val oneHead = oneBased.first()
+        val oneTail = oneBased.last()
+        return if (!zeroHead.exists() && (oneHead.exists() || oneTail.exists())) {
+            firstMissingOne
+        } else {
+            firstMissingZero
+        }
     }
 
     private val LEGACY_FILE_RENAMES: Map<String, List<Pair<String, String>>> = mapOf(

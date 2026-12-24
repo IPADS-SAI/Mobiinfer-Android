@@ -51,6 +51,7 @@ struct server_http_req {
     std::string body;
     std::map<std::string, uploaded_file> files; // used for file uploads (form data)
     std::function<bool()> should_stop;
+    std::string remote_addr = {}; // kernel-verified peer IP from httplib::Request::remote_addr
 
     std::string get_param(const std::string & key, const std::string & def = "") const {
         auto it = params.find(key);
@@ -81,7 +82,7 @@ struct server_http_context {
     server_http_context();
     ~server_http_context();
 
-    bool init(const common_params & params, bool loopback_only = false);
+    bool init(const common_params & params, bool loopback_only = false, bool mobile_embedded = false);
     bool start();
     void stop() const;
 

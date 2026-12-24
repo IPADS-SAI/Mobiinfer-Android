@@ -12,12 +12,19 @@
 //     reaped before returning or throwing (never leaves DMA pointing at scratch).
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <exception>
+#include <memory>
+#include <mutex>
 #include <numeric>
+#include <stdexcept>
 #include <vector>
 
 #ifdef _WIN32
@@ -593,3 +600,339 @@ inline void llama_moe_pread_copy_pipelined(int fd, size_t offset,
     ++io.direct_ok;
 }
 #endif // defined(__linux__)
+
+// ── Flat 256-512 KiB Sub-Expert Chunk Work-Stealing ──────────────────────────
+
+// Returns true when background prefetch is actively contending with demand I/O.
+// When `demand_gate_active` is true (demand_priority_gate holds demand_inflight > 0),
+// background lookahead workers pause before submitting UFS reads, so demand waves
+// can safely split experts across idle io_pool threads without flash contention.
+inline bool llama_moe_bg_prefetch_active(bool window_mode, bool lookahead_enabled,
+                                         bool demand_gate_active, bool prefill_prefetch) {
+    return window_mode ? (lookahead_enabled && !demand_gate_active) : prefill_prefetch;
+}
+
+// Parses LLAMA_MOE_IO_CHUNK_STEAL mode:
+//   unset / empty -> 1 (auto: decode demand waves with 1..12 units when prefetch paused)
+//   0 / false / off -> 0 (disabled)
+//   1 / true / on -> 1 (auto)
+//   2 -> 2 (force on decode demand waves even when background prefetch is active)
+// Numeric values are clamped to [0, 2]; unrecognized strings fall back to 1.
+inline int llama_moe_parse_chunk_steal_mode(const char * raw) {
+    if (!raw || !*raw) {
+        return 1;
+    }
+    if (std::strcmp(raw, "0") == 0 || std::strcmp(raw, "false") == 0 ||
+        std::strcmp(raw, "FALSE") == 0 || std::strcmp(raw, "off") == 0 ||
+        std::strcmp(raw, "OFF") == 0) {
+        return 0;
+    }
+    if (std::strcmp(raw, "1") == 0 || std::strcmp(raw, "true") == 0 ||
+        std::strcmp(raw, "TRUE") == 0 || std::strcmp(raw, "on") == 0 ||
+        std::strcmp(raw, "ON") == 0) {
+        return 1;
+    }
+    errno = 0;
+    char * end = nullptr;
+    const long v = std::strtol(raw, &end, 10);
+    if (errno == ERANGE || end == raw || *end != '\0') {
+        return 1;
+    }
+    if (v <= 0) return 0;
+    if (v >= 2) return 2;
+    return (int) v;
+}
+
+// Computes the per-expert 4 KiB-aligned sub-expert chunk count (1 = disabled,
+// 2..4 = active) for flat chunk work-stealing across `n_threads` io_pool workers.
+//
+// Targets 240-512 KiB chunks:
+//   - Q2_K (~1008-1024 KiB) -> 4 x 252-256 KiB (keeps 4/8 workers balanced for n_units=1..16)
+//   - Q4_K (~1792-1920 KiB) -> 4 x 448-480 KiB
+//   - 720..959 KiB -> 3 chunks
+//   - 480..719 KiB -> 2 chunks
+//   - <480 KiB, non-4K aligned, n_threads<2, or n_units>max_units -> 1 (no split)
+inline int llama_moe_compute_chunk_steal_splits(int n_threads, size_t n_units,
+                                                size_t span_bytes, int max_units = 16) {
+    constexpr size_t kMinChunkBytes = 240u * 1024u;
+    constexpr size_t kMinSplitTotal = 480u * 1024u;
+    if (n_threads < 2 || n_units == 0 || (max_units > 0 && n_units > (size_t) max_units)) {
+        return 1;
+    }
+    if (span_bytes < kMinSplitTotal || (span_bytes & 4095u) != 0) {
+        return 1;
+    }
+    const int max_by_size = (int) std::min<size_t>(4u, span_bytes / kMinChunkBytes);
+    if (max_by_size < 2) {
+        return 1;
+    }
+    const int cap = std::min(4, std::max(2, n_threads));
+    return std::max(1, std::min(max_by_size, cap));
+}
+
+struct llama_moe_chunk_task {
+    size_t unit_idx  = 0; // index into caller's active unit array [0..n_units)
+    int    slice_idx = 0; // [0..n_slices)
+    size_t slice_off = 0; // 4 KiB-aligned byte offset within the unit's iov span
+    size_t slice_len = 0; // 4 KiB-aligned byte length of this chunk
+};
+
+struct llama_moe_chunk_unit_desc {
+    int                  fd          = -1;
+    size_t               file_offset = 0; // 4 KiB-aligned file offset
+    size_t               total_bytes = 0; // 4 KiB-aligned total span bytes
+    const struct iovec * iov         = nullptr;
+    int                  niov        = 0;
+};
+
+// Builds a flat unit-major list of 4 KiB-aligned sub-expert chunks across
+// `units[0..n_units-1]`. Populates `out_tasks` and `out_unit_chunks[u]`.
+// Returns total chunk count (0 if any unit cannot be cleanly partitioned into >=2 slices).
+inline size_t llama_moe_build_chunk_tasks(const llama_moe_chunk_unit_desc * units,
+                                          size_t n_units,
+                                          int target_splits,
+                                          std::vector<llama_moe_chunk_task> & out_tasks,
+                                          std::vector<int> & out_unit_chunks) {
+    out_tasks.clear();
+    out_unit_chunks.assign(n_units, 0);
+    if (!units || n_units == 0 || target_splits < 2) {
+        return 0;
+    }
+    out_tasks.reserve(n_units * (size_t) std::min(target_splits, 8));
+    for (size_t u = 0; u < n_units; ++u) {
+        const auto & ud = units[u];
+        if (ud.fd < 0 || !ud.iov || ud.niov <= 0 || ud.total_bytes == 0 ||
+            (ud.file_offset & 4095u) != 0 || (ud.total_bytes & 4095u) != 0) {
+            out_tasks.clear();
+            out_unit_chunks.clear();
+            return 0;
+        }
+        size_t offs[8] = {};
+        size_t lens[8] = {};
+        const int eff = llama_moe_partition_4k_slices(ud.total_bytes, target_splits, offs, lens);
+        if (eff < 2) {
+            out_tasks.clear();
+            out_unit_chunks.clear();
+            return 0;
+        }
+        out_unit_chunks[u] = eff;
+        for (int s = 0; s < eff; ++s) {
+            out_tasks.push_back({ u, s, offs[s], lens[s] });
+        }
+    }
+    return out_tasks.size();
+}
+
+#ifndef _WIN32
+// RAII wrapper for a 4 KiB-aligned thread_local O_DIRECT scratch buffer.
+// Frees the backing allocation automatically on thread exit so dynamic or
+// short-lived worker threads never leak posix_memalign() memory.
+struct llama_moe_aligned_scratch {
+    uint8_t * ptr = nullptr;
+    size_t    cap = 0;
+
+    llama_moe_aligned_scratch() = default;
+    llama_moe_aligned_scratch(const llama_moe_aligned_scratch &) = delete;
+    llama_moe_aligned_scratch & operator=(const llama_moe_aligned_scratch &) = delete;
+
+    ~llama_moe_aligned_scratch() {
+        if (ptr) {
+            std::free(ptr);
+        }
+    }
+
+    uint8_t * ensure(size_t need, const char * err_msg) {
+        if (cap < need) {
+            // aligned_alloc() is API 28+ on Android (minSdk 24); posix_memalign() is available
+            // on every supported API level and gives the 4096-byte alignment O_DIRECT needs.
+            // Allocate before freeing the old buffer so a failure leaves ptr/cap valid.
+            void * aligned = nullptr;
+            if (posix_memalign(&aligned, 4096, need) != 0 || aligned == nullptr) {
+                throw std::runtime_error(err_msg);
+            }
+            if (ptr) {
+                std::free(ptr);
+            }
+            ptr = static_cast<uint8_t *>(aligned);
+            cap = need;
+        }
+        return ptr;
+    }
+};
+
+// Executes a flat 4 KiB-aligned sub-expert chunk work-stealing wave across
+// worker threads launched via `launch_fn(int n_workers, const auto & worker_body)`.
+//
+// Invariants:
+//   - Workers steal chunks atomically via `next_chunk.fetch_add(1)`, pread into a
+//     thread_local 4 KiB-aligned scratch buffer, and scatter into disjoint unit iovs.
+//   - Per-unit completion barrier (`remaining[u].fetch_sub(1, acq_rel) == 1`):
+//     ONLY the last completing chunk of unit `u` runs `on_unit_complete(u)` (after
+//     all sibling chunks happen-before via acq_rel) or `on_unit_error(u, eptr)`.
+//   - Worker body is completely wrapped in try/catch so no exception ever escapes
+//     an io_pool worker thread.
+//   - Any unit not finalized after workers join is still cleaned up via `on_unit_error`.
+template <typename LaunchFn, typename PreadErrFn, typename CompleteFn, typename UnitErrFn>
+inline bool llama_moe_run_chunk_steal(
+        const llama_moe_chunk_unit_desc * units,
+        size_t n_units,
+        const std::vector<llama_moe_chunk_task> & tasks,
+        const std::vector<int> & unit_chunks,
+        int n_threads,
+        LaunchFn && launch_fn,
+        PreadErrFn && on_pread_error,
+        CompleteFn && on_unit_complete,
+        UnitErrFn && on_unit_error,
+        std::vector<llama_moe_io_span_timing> & out_chunk_io,
+        std::vector<std::exception_ptr> & out_unit_errs) {
+    const size_t total_chunks = tasks.size();
+    if (!units || n_units == 0 || total_chunks == 0 || unit_chunks.size() != n_units || n_threads < 2) {
+        return false;
+    }
+
+    out_chunk_io.assign(total_chunks, llama_moe_io_span_timing{});
+    out_unit_errs.assign(n_units, std::exception_ptr{});
+
+    auto remaining      = std::unique_ptr<std::atomic<int>[]>(new std::atomic<int>[n_units]);
+    auto unit_failed    = std::unique_ptr<std::atomic<bool>[]>(new std::atomic<bool>[n_units]);
+    auto unit_finalized = std::unique_ptr<std::atomic<bool>[]>(new std::atomic<bool>[n_units]);
+    for (size_t u = 0; u < n_units; ++u) {
+        remaining[u].store(unit_chunks[u], std::memory_order_relaxed);
+        unit_failed[u].store(false, std::memory_order_relaxed);
+        unit_finalized[u].store(false, std::memory_order_relaxed);
+    }
+
+    std::atomic<size_t> next_chunk{0};
+    std::mutex err_mtx;
+    std::exception_ptr fatal_err;
+
+    auto worker = [&]() {
+        static thread_local llama_moe_aligned_scratch tl_scratch;
+        try {
+            for (;;) {
+                const size_t c = next_chunk.fetch_add(1, std::memory_order_relaxed);
+                if (c >= total_chunks) {
+                    break;
+                }
+                const auto & task = tasks[c];
+                const size_t u    = task.unit_idx;
+                const auto & ud   = units[u];
+
+                if (!unit_failed[u].load(std::memory_order_acquire)) {
+                    try {
+                        const size_t len = task.slice_len;
+                        uint8_t * buf = tl_scratch.ensure(len, "failed to allocate aligned MoE chunk read buffer");
+                        llama_moe_io_span_timing cio;
+                        const int64_t t0 = llama_moe_io_now_ns();
+                        size_t done = 0;
+                        while (done < len) {
+                            const ssize_t r = pread(ud.fd, buf + done, len - done,
+                                                    (off_t) (ud.file_offset + task.slice_off + done));
+                            ++cio.pread_calls;
+                            if (r < 0 && errno == EINTR) {
+                                continue;
+                            }
+                            if (r <= 0) {
+                                on_pread_error(ud.file_offset + task.slice_off + done, r, errno);
+                            }
+                            cio.pread_bytes += (uint64_t) r;
+                            done += (size_t) r;
+                        }
+                        const int64_t t1 = llama_moe_io_now_ns();
+                        cio.pread_ns = t1 - t0;
+                        const size_t copied = llama_moe_scatter_slice(
+                            ud.iov, ud.niov, task.slice_off, buf, len);
+                        if (copied != len) {
+                            throw std::runtime_error("MoE chunk scatter length mismatch");
+                        }
+                        const int64_t t2 = llama_moe_io_now_ns();
+                        cio.copy_ns    = t2 - t1;
+                        cio.copy_bytes = len;
+                        out_chunk_io[c] = cio;
+                    } catch (...) {
+                        unit_failed[u].store(true, std::memory_order_release);
+                        std::lock_guard<std::mutex> lk(err_mtx);
+                        if (!out_unit_errs[u]) {
+                            out_unit_errs[u] = std::current_exception();
+                        }
+                    }
+                }
+
+                // Per-expert completion barrier: only the last completing chunk
+                // runs finalization (CRC32, publish, finish_managed) or error cleanup.
+                if (remaining[u].fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    if (!unit_failed[u].load(std::memory_order_acquire)) {
+                        try {
+                            on_unit_complete(u);
+                        } catch (...) {
+                            unit_failed[u].store(true, std::memory_order_release);
+                            std::lock_guard<std::mutex> lk(err_mtx);
+                            if (!out_unit_errs[u]) {
+                                out_unit_errs[u] = std::current_exception();
+                            }
+                        }
+                    }
+                    if (unit_failed[u].load(std::memory_order_acquire)) {
+                        std::exception_ptr eptr;
+                        {
+                            std::lock_guard<std::mutex> lk(err_mtx);
+                            eptr = out_unit_errs[u];
+                        }
+                        try {
+                            on_unit_error(u, eptr);
+                        } catch (const std::exception & e) {
+                            std::fprintf(stderr, "llama_moe_run_chunk_steal: on_unit_error(unit=%zu) threw: %s\n", u, e.what());
+                        } catch (...) {
+                            std::fprintf(stderr, "llama_moe_run_chunk_steal: on_unit_error(unit=%zu) threw unknown exception\n", u);
+                        }
+                    }
+                    unit_finalized[u].store(true, std::memory_order_release);
+                }
+            }
+        } catch (...) {
+            std::lock_guard<std::mutex> lk(err_mtx);
+            if (!fatal_err) {
+                fatal_err = std::current_exception();
+            }
+        }
+    };
+
+    const int n_workers = std::max(1, std::min(n_threads, (int) total_chunks));
+    if (!launch_fn(n_workers, worker)) {
+        return false;
+    }
+
+    // Defensive sweep: ensure any unfinalized unit runs error cleanup so no
+    // managed ticket or direct-read reservation can ever leak.
+    for (size_t u = 0; u < n_units; ++u) {
+        if (!unit_finalized[u].load(std::memory_order_acquire)) {
+            std::exception_ptr eptr = out_unit_errs[u] ? out_unit_errs[u] : fatal_err;
+            if (!eptr) {
+                eptr = std::make_exception_ptr(
+                    std::runtime_error("MoE chunk work-steal unit did not complete"));
+            }
+            out_unit_errs[u] = eptr;
+            try {
+                on_unit_error(u, eptr);
+            } catch (const std::exception & e) {
+                std::fprintf(stderr, "llama_moe_run_chunk_steal: defensive on_unit_error(unit=%zu) threw: %s\n", u, e.what());
+            } catch (...) {
+                std::fprintf(stderr, "llama_moe_run_chunk_steal: defensive on_unit_error(unit=%zu) threw unknown exception\n", u);
+            }
+        }
+    }
+    if (fatal_err) {
+        bool any_unit_err = false;
+        for (size_t u = 0; u < n_units; ++u) {
+            if (out_unit_errs[u]) {
+                any_unit_err = true;
+                break;
+            }
+        }
+        if (!any_unit_err) {
+            out_unit_errs[0] = fatal_err;
+        }
+    }
+    return true;
+}
+#endif // !defined(_WIN32)

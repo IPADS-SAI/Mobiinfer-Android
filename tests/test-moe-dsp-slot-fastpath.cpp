@@ -6,7 +6,11 @@
 #include "ggml-cpu.h"
 #include "ggml-hexagon.h"
 #include "htp-moe-slot-map.h"
+#include "htp-repack.h"
+#include "llama-moe-chunk-pager.h"
 #include "llama-moe-env.h"
+#include "llama-moe-full-resident-policy.h"
+#include "llama-moe-slot-manager.h"
 
 #include <algorithm>
 #include <array>
@@ -122,24 +126,22 @@ static void test_contract_all_hit_and_miss() {
         table.data(), kExperts, expert_ids.data(), slot_ids.data(), kIds, kSlots, &res);
     CHECK(st == HTP_MOE_MAP_OOB, "slot >= n_slots must trigger OOB");
 
-    // 5. All-resident I32 helper parity
-    std::vector<int32_t> table32(kExperts);
+    // 5. All-resident I16 full-table lookup parity
     std::vector<int16_t> full_table16(kExperts);
     for (uint32_t e = 0; e < kExperts; ++e) {
-        const int32_t s = (int32_t) ((e * 73u + 19u) % kExperts);
-        table32[e] = s;
-        full_table16[e] = (int16_t) s;
+        full_table16[e] = (int16_t) ((e * 73u + 19u) % kExperts);
     }
     for (uint32_t i = 0; i < kIds; ++i) {
         expert_ids[i] = (int32_t) ((i * 29u + 7u) % kExperts);
     }
-    std::vector<int32_t> out32(kIds, -1);
+    std::vector<int32_t> expected(kIds, -1);
+    for (uint32_t i = 0; i < kIds; ++i) {
+        expected[i] = (int32_t) full_table16[(uint32_t) expert_ids[i]];
+    }
     std::vector<int32_t> out16(kIds, -1);
-    CHECK(htp_moe_map_slots_i32_all_resident(table32.data(), kExperts, expert_ids.data(), out32.data(), kIds) == HTP_MOE_MAP_OK,
-          "all_resident I32 lookup must succeed");
     CHECK(htp_moe_map_slots_i16(full_table16.data(), kExperts, expert_ids.data(), out16.data(), kIds, kExperts, nullptr) == HTP_MOE_MAP_OK,
           "full i16 lookup must succeed");
-    CHECK(out32 == out16, "I32 and I16 all-resident outputs must match bit-for-bit");
+    CHECK(expected == out16, "I16 all-resident outputs must match reference bit-for-bit");
 }
 
 static void test_ggml_get_rows_i32_graph(int64_t n_expert, int64_t n_used, int64_t n_tokens, bool non_contiguous_ids) {
@@ -507,16 +509,498 @@ static void test_stage2_donor_steal_and_prewarm_invalidation() {
     CHECK(donor.dirty.load(), "dirty mark arriving during/after scan must not be lost");
 }
 
+static void test_q3k_compact_3d_inplace_repack_roundtrip(int64_t ne0, int64_t ne1, int64_t ne2) {
+    const size_t raw_slice = ggml_row_size(GGML_TYPE_Q3_K, ne0) * (size_t) ne1;
+    const size_t slab_size = htp_q3k_compact_slab_size((uint32_t) ne0);
+    const size_t compact_slice = (size_t) ((ne1 + 31) / 32) * slab_size;
+    CHECK(compact_slice >= raw_slice, "compact slice (%zu) must be >= raw slice (%zu)", compact_slice, raw_slice);
+
+    const size_t raw_total = raw_slice * (size_t) ne2;
+    const size_t alloc_total = std::max(compact_slice * (size_t) ne2, raw_total);
+    std::vector<uint8_t> original(raw_total);
+    for (size_t i = 0; i < raw_total; ++i) {
+        original[i] = (uint8_t) ((i * 73u + 19u) ^ (i >> 5));
+    }
+
+    // Simulate ggml_hexagon_tensor_repack_with_buf back-to-front single-slice in-place repack.
+    std::vector<uint8_t> buf(alloc_total, 0xCC);
+    std::memcpy(buf.data(), original.data(), raw_total);
+    std::vector<uint8_t> scratch(raw_slice);
+    for (int64_t s = ne2 - 1; s >= 0; --s) {
+        std::memcpy(scratch.data(), buf.data() + (size_t) s * raw_slice, raw_slice);
+        htp_repack_q3k_compact(buf.data() + (size_t) s * compact_slice, scratch.data(), ne0, ne1);
+    }
+
+    // Verify full 3D tensor bit-exact unpack via htp_unpack_q3k_compact.
+    ggml_tensor t{};
+    t.type  = GGML_TYPE_Q3_K;
+    t.ne[0] = ne0;
+    t.ne[1] = ne1;
+    t.ne[2] = ne2;
+    t.ne[3] = 1;
+    t.nb[0] = ggml_type_size(GGML_TYPE_Q3_K);
+    t.nb[1] = ggml_row_size(GGML_TYPE_Q3_K, ne0);
+    t.nb[2] = t.nb[1] * ne1;
+    t.nb[3] = t.nb[2] * ne2;
+    t.data  = buf.data();
+
+    std::vector<uint8_t> recovered(raw_total, 0);
+    htp_unpack_q3k_compact(recovered.data(), &t, 0, raw_total);
+    CHECK(recovered == original,
+          "3D Q3_K_COMPACT in-place repack/unpack mismatch for [%lld, %lld, %lld]",
+          (long long) ne0, (long long) ne1, (long long) ne2);
+
+    // Also verify partial mid-slice unpack at slice 2.
+    if (ne2 > 2) {
+        std::vector<uint8_t> slice2(raw_slice, 0);
+        htp_unpack_q3k_compact(slice2.data(), &t, 2 * raw_slice, raw_slice);
+        CHECK(std::memcmp(slice2.data(), original.data() + 2 * raw_slice, raw_slice) == 0,
+              "partial slice-2 Q3_K_COMPACT unpack mismatch for [%lld, %lld, %lld]",
+              (long long) ne0, (long long) ne1, (long long) ne2);
+    }
+}
+
+static void test_tiled_pack_roundtrip(ggml_type type, int64_t ne0, int64_t ne1) {
+    const size_t raw_bytes = ggml_row_size(type, ne0) * (size_t) ne1;
+    const int64_t ne0_pad  = ((ne0 + 31) / 32) * 32;
+    const int64_t ne1_pad  = ((ne1 + 31) / 32) * 32;
+    const size_t tiled_bytes = htp_tiled_row_size(type, ne0_pad) * (size_t) ne1_pad;
+    CHECK(tiled_bytes >= raw_bytes, "tiled size (%zu) < raw size (%zu)", tiled_bytes, raw_bytes);
+    if (type == GGML_TYPE_Q2_0 && ne0 % 64 == 0 && ne1 % 32 == 0) {
+        CHECK(tiled_bytes == raw_bytes, "Q2_0 tiled layout must be zero-inflation (got %zu vs %zu)",
+              tiled_bytes, raw_bytes);
+    }
+
+    std::vector<uint8_t> original(raw_bytes);
+    for (size_t i = 0; i < raw_bytes; ++i) {
+        original[i] = (uint8_t) ((i * 53u + 11u) ^ (i >> 4));
+    }
+
+    std::vector<uint8_t> packed(tiled_bytes, 0xAA);
+    ggml_tensor t{};
+    t.type  = type;
+    t.ne[0] = ne0;
+    t.ne[1] = ne1;
+    t.ne[2] = 1;
+    t.ne[3] = 1;
+    t.nb[0] = ggml_type_size(type);
+    t.nb[1] = ggml_row_size(type, ne0);
+    t.nb[2] = t.nb[3] = t.nb[1] * (size_t) ne1;
+    t.data  = packed.data();
+    CHECK(ggml_nbytes(&t) == raw_bytes, "ggml_nbytes mismatch for type=%d", (int) type);
+
+    htp_repack_tensor_tiled(&t, original.data(), t.nb[2]);
+
+    std::vector<uint8_t> recovered(raw_bytes, 0);
+    htp_unpack_tensor_tiled(recovered.data(), &t, 0, raw_bytes);
+    CHECK(recovered == original, "tiled repack/unpack mismatch for type=%d [%lld, %lld]",
+          (int) type, (long long) ne0, (long long) ne1);
+}
+
+static void test_elastic_chunk_paging_startup_preload_and_eviction() {
+    using namespace llama_moe;
+
+    auto make_rt = [](bool chunk_paging, int32_t n_expert) {
+        full_resident_runtime_desc rt{};
+        rt.dsp_slot_fastpath        = true;
+        rt.decode_window            = n_expert;
+        rt.n_expert                 = n_expert;
+        rt.chunk_paging             = chunk_paging;
+        rt.chunk_pool_shared        = false;
+        rt.progressive_boot_pending = false;
+        rt.phase_reuse              = false;
+        rt.first_moe_layer          = 1;
+        return rt;
+    };
+
+    auto make_layers = [](int n_layers, int32_t n_expert, bool chunk_paged, int n_full_layers) {
+        std::vector<full_resident_layer_desc> v((size_t) (n_layers + 1));
+        // Layer 0 is dense (enabled == false), layers 1..n_layers are MoE.
+        for (int il = 1; il <= n_layers; ++il) {
+            auto & l = v[(size_t) il];
+            l.enabled            = true;
+            l.is_chunk_paged     = chunk_paged;
+            l.has_dsp_slot_table = true;
+            l.window_start       = 0;
+            l.window_width       = n_expert;
+            l.bindings_valid     = true;
+            const bool is_full   = (il <= n_full_layers);
+            l.k8_missing         = is_full ? 0u : (uint8_t) (1u << 3);
+            l.backed_slots       = is_full ? n_expert : (n_expert * 3) / 4;
+        }
+        return v;
+    };
+
+    // 1. Elastic chunk_paging=1 with ALL 27/27 layers fully allocated (4/4 chunks, k8_missing==0):
+    //    graduates straight to full_resident_identity (1-split bypass for Prefill & Decode).
+    {
+        const auto rt = make_rt(/*chunk_paging=*/true, /*n_expert=*/160);
+        const auto layers = make_layers(27, 160, /*chunk_paged=*/true, /*n_full_layers=*/27);
+        std::vector<size_t> eligible;
+        const auto mode = decide_startup_preload(rt, layers, eligible);
+        CHECK(mode == startup_preload_mode::full_resident_identity,
+              "all-full chunk_paging=1 must select full_resident_identity (got %d)", (int) mode);
+        CHECK(eligible.size() == 27, "expected 27 eligible layers, got %zu", eligible.size());
+    }
+
+    // 2. Partial RAM cap under chunk_paging=1 (18/27 layers 4/4 full, 9/27 layers 3/4):
+    //    preloads ONLY the 18 full layers into Stage-1 DSP fastpath while keeping
+    //    full_resident_identity OFF (partial_chunk_fastpath).
+    {
+        const auto rt = make_rt(/*chunk_paging=*/true, /*n_expert=*/160);
+        const auto layers = make_layers(27, 160, /*chunk_paged=*/true, /*n_full_layers=*/18);
+        std::vector<size_t> eligible;
+        const auto mode = decide_startup_preload(rt, layers, eligible);
+        CHECK(mode == startup_preload_mode::partial_chunk_fastpath,
+              "partial-full chunk_paging=1 must select partial_chunk_fastpath (got %d)", (int) mode);
+        CHECK(eligible.size() == 18, "expected 18 eligible layers, got %zu", eligible.size());
+        CHECK(eligible.front() == 1 && eligible.back() == 18, "eligible layer indices mismatch");
+    }
+
+    // 3. Progressive boot pending must defer startup preload so <1s cold-start is preserved.
+    {
+        auto rt = make_rt(/*chunk_paging=*/true, /*n_expert=*/160);
+        rt.progressive_boot_pending = true;
+        const auto layers = make_layers(27, 160, /*chunk_paged=*/true, /*n_full_layers=*/27);
+        std::vector<size_t> eligible;
+        const auto mode = decide_startup_preload(rt, layers, eligible);
+        CHECK(mode == startup_preload_mode::none && eligible.empty(),
+              "progressive_boot_pending must suppress synchronous startup preload");
+    }
+
+    // 4. Shared chunk pool must NEVER activate full_resident_identity or partial preload.
+    {
+        auto rt = make_rt(/*chunk_paging=*/true, /*n_expert=*/160);
+        rt.chunk_pool_shared = true;
+        const auto layers = make_layers(27, 160, /*chunk_paged=*/true, /*n_full_layers=*/27);
+        std::vector<size_t> eligible;
+        CHECK(decide_startup_preload(rt, layers, eligible) == startup_preload_mode::none && eligible.empty(),
+              "shared chunk pool must reject startup preload");
+    }
+
+    // 5. Phase-reuse under partial chunk_paging must reject partial preload (prefill would overwrite).
+    {
+        auto rt = make_rt(/*chunk_paging=*/true, /*n_expert=*/160);
+        rt.phase_reuse = true;
+        const auto layers = make_layers(27, 160, /*chunk_paged=*/true, /*n_full_layers=*/18);
+        std::vector<size_t> eligible;
+        CHECK(decide_startup_preload(rt, layers, eligible) == startup_preload_mode::none && eligible.empty(),
+              "phase_reuse must reject partial chunk preload");
+    }
+
+    // 6. Elastic shrink (4 -> 3 -> 2 chunks) and regrow (2 -> 3 -> 4) lifecycle on slot_manager +
+    //    chunk_pager after full startup preload (MiniCPM5 160 experts = 4 x 40 chunks, base = 2).
+    {
+        constexpr int32_t kExperts = 160;
+        constexpr int32_t kChunkSlots = 40;
+        constexpr int32_t kChunks = 4;
+
+        chunk_pager::config pcfg{};
+        pcfg.n_layers = 1;
+        pcfg.slots_per_layer = kExperts;
+        pcfg.slots_per_chunk = kChunkSlots;
+        pcfg.base_chunks = 2;
+        pcfg.max_resident_chunks = kChunks;
+        pcfg.hot_age = 4;
+        chunk_pager pager(pcfg);
+        // Simulate init prealloc of chunks 2 and 3 at age=0.
+        pager.apply_alloc(0, 2, /*age=*/0);
+        pager.apply_alloc(0, 3, /*age=*/0);
+        CHECK(pager.resident_chunks() == 4, "expected 4 resident chunks after init prealloc");
+
+        std::mutex mtx;
+        slot_manager mgr(mtx, kExperts, kExperts, kExperts, /*unified=*/true);
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            for (int32_t e = 0; e < kExperts; ++e) {
+                const auto r = mgr.acquire(e, {0, 0}, slot_manager::origin::prewarm, false);
+                CHECK(r.owner && r.request.slot == e, "expected identity slot %d, got %d", e, r.request.slot);
+                CHECK(mgr.complete(r.request), "expected complete() for expert %d", e);
+            }
+            CHECK(mgr.backed_slots() == kExperts, "expected 160 backed slots");
+        }
+
+        // Simulate memory pressure shrinking 4 -> 3 -> 2 chunks immediately after preload.
+        std::atomic<bool> full_identity_active{true};
+        std::atomic<bool> layer_identity_ready{true};
+        std::atomic<bool> layer_dsp_fastpath_ready{true};
+        std::atomic<uint64_t> fastpath_gen{1};
+        uint8_t k8_missing = 0;
+
+        int64_t age = 1;
+        for (int expected_res : {3, 2}) {
+            pager.set_budget(expected_res);
+            const auto act = pager.next(age);
+            CHECK(act.k == chunk_pager::kind::free && act.chunk >= 2,
+                  "pressure shrink must free a non-base chunk (got k=%d chunk=%d)", (int) act.k, act.chunk);
+            const int32_t lo = act.chunk * kChunkSlots;
+            const int32_t hi = lo + kChunkSlots;
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                CHECK(mgr.range_releasable(lo, hi), "preloaded chunk [%d,%d) must be releasable", lo, hi);
+                mgr.set_slot_backed_range(lo, hi, false);
+            }
+            k8_missing |= (uint8_t) (1u << act.chunk);
+            bool changed = layer_dsp_fastpath_ready.exchange(false);
+            if (layer_identity_ready.exchange(false)) {
+                changed = true;
+            }
+            if (full_identity_active.exchange(false)) {
+                changed = true;
+            }
+            if (changed) {
+                fastpath_gen.fetch_add(1);
+            }
+            pager.apply_free(0, act.chunk, age);
+            CHECK(pager.resident_chunks() == expected_res, "expected %d resident chunks", expected_res);
+            CHECK(!full_identity_active.load() && !layer_identity_ready.load() && !layer_dsp_fastpath_ready.load(),
+                  "eviction must invalidate full-resident & DSP fastpath flags");
+            CHECK(mgr.backed_slots() == expected_res * kChunkSlots,
+                  "expected %d backed slots after shrink, got %d", expected_res * kChunkSlots, mgr.backed_slots());
+            // Base chunks (0..79) must remain 100% resident untouched.
+            for (int32_t e = 0; e < 2 * kChunkSlots; ++e) {
+                CHECK(mgr.resident_slot(e) == e, "base expert %d lost residency on shrink", e);
+            }
+            ++age;
+        }
+        CHECK(fastpath_gen.load() == 2, "fastpath generation must bump on eviction");
+
+        // Cannot shrink below base_chunks == 2.
+        bool rejected_below_base = false;
+        try {
+            pager.set_budget(1);
+        } catch (const std::invalid_argument &) {
+            rejected_below_base = true;
+        }
+        CHECK(rejected_below_base && !pager.can_free(0, 0, age) && !pager.can_free(0, 1, age),
+              "base chunks must never be evicted");
+
+        // Simulate pressure release regrowing 2 -> 3 -> 4 and refilling evicted experts.
+        pager.set_budget(kChunks);
+        for (int32_t g : {2, 3}) {
+            CHECK(pager.can_alloc(0, g), "chunk %d must be allocatable on regrow", g);
+            pager.apply_alloc(0, g, age++);
+            k8_missing &= (uint8_t) ~(1u << g);
+            const int32_t lo = g * kChunkSlots;
+            const int32_t hi = lo + kChunkSlots;
+            std::lock_guard<std::mutex> lk(mtx);
+            mgr.set_slot_backed_range(lo, hi, true);
+            for (int32_t e = lo; e < hi; ++e) {
+                const auto r = mgr.acquire(e, {1, 0}, slot_manager::origin::demand, false);
+                CHECK(r.owner && r.request.slot >= lo && r.request.slot < hi,
+                      "regrown expert %d should land in regrown chunk [%d,%d)", e, lo, hi);
+                CHECK(mgr.complete(r.request), "regrown expert %d complete failed", e);
+            }
+        }
+        CHECK(k8_missing == 0 && pager.resident_chunks() == kChunks && mgr.backed_slots() == kExperts,
+              "regrow must restore full 4/4 chunks and 160/160 backed slots");
+        for (int32_t e = 0; e < kExperts; ++e) {
+            CHECK(mgr.resident_slot(e) >= 0, "all 160 experts must be resident after regrow refill");
+        }
+    }
+}
+
+static void test_frid_elastic_compute_tick_and_reentry() {
+    using namespace llama_moe;
+
+    // 1. no_alloc dry-run contexts (e.g. common_params_fit) must never preload full-resident experts.
+    {
+        full_resident_runtime_desc rt{};
+        rt.dsp_slot_fastpath = true;
+        rt.decode_window     = 160;
+        rt.n_expert          = 160;
+        rt.chunk_paging      = true;
+        rt.first_moe_layer   = 1;
+        CHECK(runtime_allows_full_resident_preload(rt), "normal chunk_paging FRID must be allowed");
+        rt.no_alloc = true;
+        CHECK(!runtime_allows_full_resident_preload(rt), "no_alloc dry-run context must skip FRID preload");
+    }
+
+    // 2. Elastic compute lending policy: preserve FRID when MemAvailable has headroom,
+    //    always lend when non-FRID, unknown MemAvailable (< 0), or under RAM pressure.
+    {
+        constexpr size_t kExtra50MiB = 50u * 1024u * 1024u;
+        constexpr int64_t kReserve1536MiB = 1536LL * 1024LL;
+        CHECK(!should_lend_chunks_for_elastic_compute(true, 0, 8000LL * 1024, kReserve1536MiB),
+              "zero extra_bytes must never lend");
+        CHECK(should_lend_chunks_for_elastic_compute(false, kExtra50MiB, 8000LL * 1024, kReserve1536MiB),
+              "non-FRID partial chunk_paging must continue lending to elastic compute");
+        CHECK(!should_lend_chunks_for_elastic_compute(true, kExtra50MiB, 6000LL * 1024, kReserve1536MiB),
+              "FRID with 6 GiB MemAvailable must keep residency instead of churning chunks");
+        CHECK(should_lend_chunks_for_elastic_compute(true, kExtra50MiB, 1500LL * 1024, kReserve1536MiB),
+              "FRID under RAM pressure (< reserve + extra) must still lend chunks");
+        CHECK(should_lend_chunks_for_elastic_compute(true, kExtra50MiB, -1, kReserve1536MiB),
+              "FRID with unknown MemAvailable (< 0) must fail-safe to lending");
+        CHECK(should_lend_chunks_for_elastic_compute(true, kExtra50MiB, 2000LL * 1024, 2048LL * 1024),
+              "explicit higher reserve floor must be respected");
+        CHECK(should_lend_chunks_for_elastic_compute(true, SIZE_MAX, 8000LL * 1024, kReserve1536MiB),
+              "SIZE_MAX extra_bytes must not wrap to 0 and skip lending");
+        CHECK(should_lend_chunks_for_elastic_compute(true, 200u * 1024u, INT64_MAX - 50, INT64_MAX - 100),
+              "large reserve_kib + extra_kib must not overflow int64_t and skip lending");
+        CHECK(!should_lend_chunks_for_elastic_compute(true, 1024u, INT64_MAX, kReserve1536MiB),
+              "small extra_bytes with huge MemAvailable must keep FRID");
+    }
+
+    // 2b. Pressure-restore & idle progressive-boot FRID re-entry triggers.
+    {
+        CHECK(should_try_frid_reentry_after_pressure_restore(52u << 20, false, false, 108, 108),
+              "full pressure restore in non-pool mode must trigger FRID re-entry");
+        CHECK(!should_try_frid_reentry_after_pressure_restore(0, false, false, 108, 108),
+              "zero-byte pressure restore must not trigger FRID re-entry");
+        CHECK(!should_try_frid_reentry_after_pressure_restore(52u << 20, true, false, 108, 108),
+              "pool-mode pressure restore must not trigger FRID re-entry");
+        CHECK(!should_try_frid_reentry_after_pressure_restore(52u << 20, false, true, 108, 108),
+              "already-active FRID must not re-trigger on pressure restore");
+        CHECK(!should_try_frid_reentry_after_pressure_restore(52u << 20, false, false, 104, 108),
+              "partial pressure restore (< full_budget) must wait until full residency");
+        CHECK(!should_try_frid_reentry_after_pressure_restore(52u << 20, false, false, 108, 0),
+              "non-positive full_budget must not trigger FRID re-entry");
+
+        CHECK(should_try_frid_reentry_after_progressive_boot(true, false, false, false),
+              "idle progressive-boot completion without ram_stopped must trigger FRID re-entry");
+        CHECK(!should_try_frid_reentry_after_progressive_boot(false, false, false, false),
+              "incomplete progressive boot must not trigger FRID re-entry");
+        CHECK(!should_try_frid_reentry_after_progressive_boot(true, true, false, false),
+              "ram_stopped progressive boot must not trigger FRID re-entry");
+        CHECK(!should_try_frid_reentry_after_progressive_boot(true, false, true, false),
+              "in_shared_tick progressive boot delegates FRID re-entry to chunk_paging_tick");
+        CHECK(!should_try_frid_reentry_after_progressive_boot(true, false, false, true),
+              "already-active FRID must not re-trigger on progressive boot completion");
+    }
+
+    // 3. O(1) decode-boundary tick bypass while FRID is active.
+    {
+        CHECK(chunk_paging_frid_can_skip_tick(true, false, false, 0, false, 0, 108),
+              "steady-state FRID (budget=0) must skip decode tick");
+        CHECK(chunk_paging_frid_can_skip_tick(true, false, false, 0, false, 108, 108),
+              "steady-state FRID (resident == budget) must skip decode tick");
+        CHECK(!chunk_paging_frid_can_skip_tick(false, false, false, 0, false, 0, 108),
+              "non-FRID must not skip decode tick");
+        CHECK(!chunk_paging_frid_can_skip_tick(true, true, false, 0, false, 0, 108),
+              "trace=1 must not skip decode tick");
+        CHECK(!chunk_paging_frid_can_skip_tick(true, false, true, 0, false, 0, 108),
+              "share_slots=1 must not skip decode tick");
+        CHECK(!chunk_paging_frid_can_skip_tick(true, false, false, 40, false, 0, 108),
+              "global_spare_target>0 must not skip decode tick");
+        CHECK(!chunk_paging_frid_can_skip_tick(true, false, false, 0, true, 0, 108),
+              "test_force_shortage=1 must not skip decode tick");
+        CHECK(!chunk_paging_frid_can_skip_tick(true, false, false, 0, false, 100, 108),
+              "over-budget FRID (resident > budget) must NOT skip tick so shrink runs");
+    }
+
+    // 4. FRID -> Shrink -> Non-FRID Decode (intact + LRU-shuffled) -> Regrow -> FRID Re-entry.
+    {
+        constexpr int32_t kExperts = 160;
+        constexpr int32_t kChunkSlots = 40;
+        std::vector<int32_t> e2s(kExperts);
+        std::vector<int32_t> missing;
+
+        // 4a. Already identity -> 0 I/O
+        for (int32_t e = 0; e < kExperts; ++e) e2s[e] = e;
+        CHECK(plan_frid_layer_reentry(kExperts, e2s.data(), missing) == frid_layer_reentry_action::already_identity &&
+              missing.empty(), "full identity layer must require 0 reloads");
+
+        // 4b. Partial missing (chunk 3 evicted and restored without shuffling 0..119) -> fill_missing_identity
+        for (int32_t e = 120; e < kExperts; ++e) e2s[e] = -1;
+        CHECK(plan_frid_layer_reentry(kExperts, e2s.data(), missing) == frid_layer_reentry_action::fill_missing_identity &&
+              missing.size() == 40 && missing.front() == 120 && missing.back() == 159,
+              "intact 0..119 + empty 120..159 must plan fill_missing_identity for 120..159 only");
+
+        // 4c. LRU-shuffled during shrunk non-FRID decode -> reset_and_reload
+        e2s[5] = -1;
+        e2s[135] = 5;
+        CHECK(plan_frid_layer_reentry(kExperts, e2s.data(), missing) == frid_layer_reentry_action::reset_and_reload &&
+              missing.size() == (size_t) kExperts,
+              "shuffled slot (expert 135 at slot 5) must plan reset_and_reload");
+
+        // 4d. End-to-end slot_manager shrink -> LRU shuffle -> regrow -> identity re-entry
+        std::mutex mtx;
+        slot_manager mgr(mtx, kExperts, kExperts, kExperts, /*unified=*/true);
+        uint64_t fastpath_gen = 1;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            for (int32_t e = 0; e < kExperts; ++e) {
+                const auto r = mgr.acquire(e, {0, 0}, slot_manager::origin::prewarm, false);
+                CHECK(r.owner && r.request.slot == e, "initial identity preload slot mismatch");
+                CHECK(mgr.complete(r.request), "initial complete failed");
+            }
+            // Shrink chunk 3 (slots 120..159) -> exit FRID
+            mgr.set_slot_backed_range(120, 160, false);
+            ++fastpath_gen;
+            CHECK(mgr.backed_slots() == 120, "expected 120 backed slots after shrink");
+
+            // Non-FRID decode pulls expert 135 into a base slot (< 120), breaking identity
+            const auto r_shuf = mgr.acquire(135, {1, 0}, slot_manager::origin::demand, false);
+            CHECK(r_shuf.owner && r_shuf.request.slot >= 0 && r_shuf.request.slot < 120,
+                  "non-FRID demand must land in surviving backed slots [0,120)");
+            CHECK(mgr.complete(r_shuf.request), "non-FRID demand complete failed");
+
+            // Regrow chunk 3 (slots 120..159)
+            mgr.set_slot_backed_range(120, 160, true);
+            CHECK(mgr.backed_slots() == kExperts, "expected 160 backed slots after regrow");
+
+            std::vector<int32_t> snap(kExperts);
+            for (int32_t e = 0; e < kExperts; ++e) snap[e] = mgr.resident_slot(e);
+            const auto act = plan_frid_layer_reentry(kExperts, snap.data(), missing);
+            CHECK(act == frid_layer_reentry_action::reset_and_reload,
+                  "shuffled layer after regrow must request reset_and_reload");
+
+            // Execute reset_and_reload -> verify exact identity [0..159] and monotonic gen
+            mgr.release_selected();
+            mgr.reset_binding();
+            for (int32_t e : missing) {
+                const auto r = mgr.acquire(e, {2, 0}, slot_manager::origin::prewarm, false);
+                CHECK(r.owner && r.request.slot == e, "re-entry identity slot mismatch for %d", e);
+                CHECK(mgr.complete(r.request), "re-entry complete failed for %d", e);
+            }
+            ++fastpath_gen;
+            CHECK(fastpath_gen == 3 && mgr.writers() == 0 && mgr.pins() == 0,
+                  "re-entry must leave clean slot_manager and monotonic fastpath_gen");
+            for (int32_t e = 0; e < kExperts; ++e) {
+                CHECK(mgr.resident_slot(e) == e, "expert %d not at identity slot after re-entry", e);
+            }
+
+            // Second shrink (chunk 3) WITHOUT shuffling -> fill_missing_identity (only 40 loads!)
+            mgr.set_slot_backed_range(120, 160, false);
+            mgr.set_slot_backed_range(120, 160, true);
+            for (int32_t e = 0; e < kExperts; ++e) snap[e] = mgr.resident_slot(e);
+            const auto act2 = plan_frid_layer_reentry(kExperts, snap.data(), missing);
+            CHECK(act2 == frid_layer_reentry_action::fill_missing_identity && missing.size() == (size_t) kChunkSlots,
+                  "unshuffled shrink+regrow must only reload 40 missing experts");
+            for (int32_t e : missing) {
+                const auto r = mgr.acquire(e, {3, 0}, slot_manager::origin::prewarm, false);
+                CHECK(r.owner && r.request.slot == e, "fill_missing_identity slot mismatch for %d (got %d)", e, r.request.slot);
+                CHECK(mgr.complete(r.request), "fill_missing_identity complete failed for %d", e);
+            }
+            for (int32_t e = 0; e < kExperts; ++e) {
+                CHECK(mgr.resident_slot(e) == e, "expert %d not at identity slot after partial fill", e);
+            }
+        }
+    }
+}
+
 int main() {
     test_env_flag();
     test_contract_all_hit_and_miss();
     test_fastpath_invalidation_contract();
     test_stage2_env_and_contract();
     test_stage2_donor_steal_and_prewarm_invalidation();
+    test_elastic_chunk_paging_startup_preload_and_eviction();
+    test_frid_elastic_compute_tick_and_reentry();
     test_ggml_get_rows_i32_graph(256, 8, 1, false);
     test_ggml_get_rows_i32_graph(256, 8, 6, false);
     test_ggml_get_rows_i32_graph(256, 8, 6, true);
     test_ggml_get_rows_i32_graph(128, 8, 8, false);
+    test_q3k_compact_3d_inplace_repack_roundtrip(512, 64, 5);
+    test_q3k_compact_3d_inplace_repack_roundtrip(256, 48, 5);
+    test_q3k_compact_3d_inplace_repack_roundtrip(768, 96, 5);
+    test_q3k_compact_3d_inplace_repack_roundtrip(2048, 32, 3);
+    test_tiled_pack_roundtrip(GGML_TYPE_Q2_0, 256, 32);
+    test_tiled_pack_roundtrip(GGML_TYPE_Q2_0, 2048, 512);
+    test_tiled_pack_roundtrip(GGML_TYPE_Q2_0, 512, 2048);
+    test_tiled_pack_roundtrip(GGML_TYPE_Q2_K, 512, 64);
+    test_tiled_pack_roundtrip(GGML_TYPE_Q4_0, 512, 64);
+    test_tiled_pack_roundtrip(GGML_TYPE_Q8_0, 512, 64);
     std::printf("PASS: test-moe-dsp-slot-fastpath (all checks)\n");
     return 0;
 }

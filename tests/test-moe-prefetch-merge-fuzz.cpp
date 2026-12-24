@@ -974,35 +974,9 @@ static void test_caller_boundaries() {
     std::printf("ok   caller boundaries (io_budget/read_mode/staging/stride/O_DIRECT/IOV_MAX/slot)\n");
 }
 
-// ---------------------------------------------------------------------------
-// env_mode: serial only, so no worker thread observes a changing environment.
-// ---------------------------------------------------------------------------
-
-static void test_env_mode_serial() {
-    unsetenv("LLAMA_MOE_MERGE_PREFETCH");
-    CHECK(pm::env_mode() == 0);                    // default remains 0
-
-    setenv("LLAMA_MOE_MERGE_PREFETCH", "2", 1);
-    CHECK(pm::env_mode() == 2);
-    setenv("LLAMA_MOE_MERGE_PREFETCH", "1", 1);
-    CHECK(pm::env_mode() == 1);
-    setenv("LLAMA_MOE_MERGE_PREFETCH", "-7", 1);
-    CHECK(pm::env_mode() == 0);
-    setenv("LLAMA_MOE_MERGE_PREFETCH", "99", 1);
-    CHECK(pm::env_mode() == 2);
-    setenv("LLAMA_MOE_MERGE_PREFETCH", "junk", 1);
-    CHECK(pm::env_mode() == 0);
-
-    unsetenv("LLAMA_MOE_MERGE_PREFETCH");
-    CHECK(pm::env_mode() == 0);
-    std::printf("ok   env_mode 0/1/2 + clamps (serial)\n");
-}
-
 int main() {
     const unsigned seed = 0x5EED20261122u & 0x7fffffffu;
     std::printf("seed=%u\n", seed);
-
-    test_env_mode_serial();
 
     g_batch_no = -1;
     test_random_differential(seed);

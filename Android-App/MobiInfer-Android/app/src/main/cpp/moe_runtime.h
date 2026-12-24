@@ -3,10 +3,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <array>
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <string>
 #include <vector>
+
+class llama_kv_snapshot_store;
 
 // One restored conversation turn: role is "system" / "user" / "assistant";
 // images are raw encoded bytes (png/jpeg) attached to a user turn, in the
@@ -22,6 +25,7 @@ struct RestoreTurn {
 struct MoeWindowStats {
     bool     has_context = false;
     bool     dynamic_window_env = false;
+    int32_t  context_size = 0;
     int32_t  width = 0;
     size_t   window_bytes = 0;
     size_t   full_bytes = 0;
@@ -66,27 +70,51 @@ struct PrefillProgress {
 using PrefillProgressCallback = std::function<void(const PrefillProgress &)>;
 
 // In-process CLI core: owns target/draft contexts, media history, streaming
-// requests, the worker loop, and an optional loopback-only OpenAI HTTP API.
+// requests, the worker loop, and an optional OpenAI HTTP API (loopback by
+// default, with opt-in LAN binding on 0.0.0.0).
 class MoeRuntime {
 public:
     static constexpr int kLocalApiMinPort = 1024;
     static constexpr int kLocalApiMaxPort = 65535;
     static constexpr int kLocalApiDefaultPort = 8080;
+    static constexpr const char * kLocalApiLoopbackHost = "127.0.0.1";
+    static constexpr const char * kLocalApiLanHost      = "0.0.0.0";
+    static bool isValidLocalApiBindHost(const std::string & host) {
+        return host == kLocalApiLoopbackHost || host == kLocalApiLanHost;
+    }
 
     MoeRuntime(const std::string & model, const std::string & experts, int memory_budget_mb = 6000,
                int context_size = 4096, int image_min_tokens = -1, int image_max_tokens = -1,
                bool elastic_resize = false);
     ~MoeRuntime();
     void setVisionPath(const std::string & path);
+    void setSessionKvSnapshotStore(
+            std::shared_ptr<llama_kv_snapshot_store> store,
+            std::shared_ptr<std::atomic<bool>>       enabled_flag,
+            uint32_t                                 min_tokens = 4096);
+    void invalidateKvSnapPreload();
     bool start();
-    // Starts the loopback-only (127.0.0.1) OpenAI-compatible HTTP server sharing
-    // the loaded server_context. Returns bound port (>0) on success, -2 if port
-    // is outside [kLocalApiMinPort, kLocalApiMaxPort], or 0 on bind/start failure.
+    // Starts the OpenAI-compatible HTTP server sharing the loaded server_context.
+    // Defaults to loopback-only (127.0.0.1); bind_host is strictly restricted to
+    // "127.0.0.1" or "0.0.0.0". Returns bound port (>0) on success, -2 if port
+    // is outside [kLocalApiMinPort, kLocalApiMaxPort], -3 if bind_host is invalid,
+    // or 0 on bind/start failure.
     int startLocalApi(int port, const std::string & api_key);
+    int startLocalApi(int port, const std::string & api_key, const std::string & bind_host);
+    // Atomically stops only the HTTP listener (preserving server_context, MoE
+    // weights, and KV cache untouched in RAM) and re-binds the requested
+    // (bind_host, port, api_key).
+    int rebindLocalApi(const std::string & bind_host, int port, const std::string & api_key);
     int localApiPort() const;
+    std::string localApiBindHost() const;
+    std::string localApiInternalToken() const;
+    std::string localApiTelemetryJson(int64_t mem_available_mb = -1) const;
+    void resetLocalApiTelemetry();
     void stopLocalApi();
     std::string lastError() const;
     void setThinking(bool enabled);
+    void setSamplingTemperature(float temp);
+    bool setResidualProjection(const std::string & path, float scale);
     void setSystemPrompt(const std::string & text);
     void addImage(const uint8_t * data, size_t size);
     void submit(const std::string & text, int n_predict);

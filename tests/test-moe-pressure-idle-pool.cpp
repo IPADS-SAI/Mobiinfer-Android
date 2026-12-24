@@ -276,6 +276,8 @@ bool same_snapshot(const Snapshot & a, const Snapshot & b) {
 void configure_nonpaging() {
     clear_env();
     set_env("LLAMA_MOE_DYNAMIC_WINDOW", "1");
+    // Force slot I/O even when this tiny model fits in the resident fast path.
+    set_env("LLAMA_MOE_DSP_SLOT_FASTPATH", "0");
     set_env("LLAMA_MOE_DECODE_WINDOW", "16");
     set_env("LLAMA_MOE_OWNERSHIP_GROUP", "1");
     set_env("LLAMA_MOE_SLAB_EXPERIMENT", "1");
@@ -317,6 +319,8 @@ void configure_global_pool() {
 void configure_paging() {
     clear_env();
     set_env("LLAMA_MOE_DYNAMIC_WINDOW", "1");
+    // Force slot I/O even when this tiny model fits in the resident fast path.
+    set_env("LLAMA_MOE_DSP_SLOT_FASTPATH", "0");
     set_env("LLAMA_MOE_DECODE_WINDOW", "16");
     set_env("LLAMA_MOE_OWNERSHIP_GROUP", "1");
     set_env("LLAMA_MOE_CHUNK_PAGING", "1");

@@ -13,16 +13,127 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
+
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 //
 // HTTP implementation using cpp-httplib
 //
 
+namespace {
+
+// Subclass of httplib::Server that tracks active client connections via
+// privately duplicated fds (eliminating fd-reuse races with close_socket())
+// so stop() can shut down in-flight TCP sockets immediately instead of waiting
+// up to timeout_read/timeout_write (60..600s) inside thread.join().
+class TrackedHttpServer : public httplib::Server {
+#ifndef _WIN32
+    std::mutex active_sockets_mtx_;
+    std::unordered_set<socket_t> active_dup_sockets_;
+#endif
+    std::atomic<bool> shutting_down_{false};
+
+public:
+    void reset_shutdown() {
+        shutting_down_.store(false, std::memory_order_release);
+    }
+
+    void shutdown_active_sockets() {
+        shutting_down_.store(true, std::memory_order_release);
+#ifndef _WIN32
+        std::lock_guard<std::mutex> lock(active_sockets_mtx_);
+        for (socket_t dup_fd : active_dup_sockets_) {
+            httplib::detail::shutdown_socket(dup_fd);
+        }
+#endif
+    }
+
+protected:
+    bool process_and_close_socket(socket_t sock) override {
+#ifndef _WIN32
+        if (shutting_down_.load(std::memory_order_acquire)) {
+            httplib::detail::shutdown_socket(sock);
+            httplib::detail::close_socket(sock);
+            return false;
+        }
+#ifdef F_DUPFD_CLOEXEC
+        int dup_fd = ::fcntl(sock, F_DUPFD_CLOEXEC, 0);
+        if (dup_fd < 0) {
+            dup_fd = ::dup(sock);
+        }
+#else
+        int dup_fd = ::dup(sock);
+#endif
+        struct ActiveDupGuard {
+            TrackedHttpServer * self;
+            int fd;
+            bool inserted = false;
+            ~ActiveDupGuard() {
+                if (fd < 0) {
+                    return;
+                }
+                if (inserted) {
+                    std::lock_guard<std::mutex> lock(self->active_sockets_mtx_);
+                    self->active_dup_sockets_.erase(static_cast<socket_t>(fd));
+                    ::close(fd);
+                } else {
+                    ::close(fd);
+                }
+            }
+        } guard{this, dup_fd};
+        if (guard.fd >= 0) {
+            std::lock_guard<std::mutex> lock(active_sockets_mtx_);
+            if (shutting_down_.load(std::memory_order_acquire)) {
+                httplib::detail::shutdown_socket(sock);
+                httplib::detail::close_socket(sock);
+                return false;
+            }
+            active_dup_sockets_.insert(static_cast<socket_t>(guard.fd));
+            guard.inserted = true;
+        }
+#endif
+        // httplib::Server::process_and_close_socket is private in vendored
+        // cpp-httplib, so mirror its body using protected Server members
+        // (matching httplib::SSLServer::process_and_close_socket).
+        std::string remote_addr;
+        int remote_port = 0;
+        httplib::detail::get_remote_ip_and_port(sock, remote_addr, remote_port);
+
+        std::string local_addr;
+        int local_port = 0;
+        httplib::detail::get_local_ip_and_port(sock, local_addr, local_port);
+
+        bool websocket_upgraded = false;
+        const bool ret = httplib::detail::process_server_socket(
+            svr_sock_, sock, keep_alive_max_count_, keep_alive_timeout_sec_,
+            read_timeout_sec_, read_timeout_usec_, write_timeout_sec_,
+            write_timeout_usec_,
+            [&](httplib::Stream & strm, bool close_connection, bool & connection_closed) {
+                return process_request(strm, remote_addr, remote_port, local_addr,
+                                       local_port, close_connection, connection_closed,
+                                       nullptr, &websocket_upgraded);
+            });
+
+        httplib::detail::shutdown_socket(sock);
+        httplib::detail::close_socket(sock);
+        return ret;
+    }
+};
+
+} // namespace
+
 class server_http_context::Impl {
 public:
     std::unique_ptr<httplib::Server> srv;
+    std::function<void()> reset_shutdown;
+    std::function<void()> shutdown_active_sockets;
 };
 
 server_http_context::server_http_context()
@@ -84,14 +195,15 @@ struct gcp_params {
     }
 };
 
-bool server_http_context::init(const common_params & params, bool loopback_only) {
+bool server_http_context::init(const common_params & params, bool loopback_only, bool mobile_embedded) {
     const gcp_params gcp;
+    const bool embedded = loopback_only || mobile_embedded;
 
     path_prefix = params.api_prefix;
     port = params.port;
     hostname = loopback_only ? "127.0.0.1" : params.hostname;
 
-    if (gcp.enabled && !loopback_only) {
+    if (gcp.enabled && !embedded) {
         SRV_INF("Google Cloud Platform compat: health route = %s, predict route = %s, port = %d\n", gcp.path_health.c_str(), gcp.path_predict.c_str(), gcp.port);
 
         if (port != gcp.port) {
@@ -102,6 +214,8 @@ bool server_http_context::init(const common_params & params, bool loopback_only)
     }
 
     auto & srv = pimpl->srv;
+    pimpl->reset_shutdown = nullptr;
+    pimpl->shutdown_active_sockets = nullptr;
 
 #ifdef CPPHTTPLIB_OPENSSL_SUPPORT
     if (!params.ssl_file_key.empty() && !params.ssl_file_cert.empty()) {
@@ -112,14 +226,22 @@ bool server_http_context::init(const common_params & params, bool loopback_only)
         is_ssl = true;
     } else {
         SRV_INF("%s", "running without SSL\n");
-        srv = std::make_unique<httplib::Server>();
+        auto tracked = std::make_unique<TrackedHttpServer>();
+        auto * raw = tracked.get();
+        pimpl->reset_shutdown = [raw]() { raw->reset_shutdown(); };
+        pimpl->shutdown_active_sockets = [raw]() { raw->shutdown_active_sockets(); };
+        srv = std::move(tracked);
     }
 #else
     if (params.ssl_file_key != "" && params.ssl_file_cert != "") {
         SRV_ERR("%s", "the server is built without SSL support\n");
         return false;
     }
-    srv.reset(new httplib::Server());
+    auto tracked = std::make_unique<TrackedHttpServer>();
+    auto * raw = tracked.get();
+    pimpl->reset_shutdown = [raw]() { raw->reset_shutdown(); };
+    pimpl->shutdown_active_sockets = [raw]() { raw->shutdown_active_sockets(); };
+    srv = std::move(tracked);
 #endif
 
     srv->set_default_headers({{"Server", "llama.cpp"}});
@@ -160,7 +282,7 @@ bool server_http_context::init(const common_params & params, bool loopback_only)
     // set timeouts and change hostname and port
     srv->set_read_timeout (params.timeout_read);
     srv->set_write_timeout(params.timeout_write);
-    if (loopback_only) {
+    if (embedded) {
         // Avoid idle HTTP/1.1 keep-alive sockets delaying stop() + join() on mobile.
         srv->set_keep_alive_max_count(1);
     }
@@ -175,11 +297,11 @@ bool server_http_context::init(const common_params & params, bool loopback_only)
         }
     });
 
-    if (!loopback_only && params.api_keys.size() == 1) {
+    if (!embedded && params.api_keys.size() == 1) {
         const auto key = params.api_keys[0];
         const std::string substr = key.substr(std::max(static_cast<int>(key.length() - 4), 0));
         SRV_INF("api_keys: ****%s\n", substr.c_str());
-    } else if (!loopback_only && params.api_keys.size() > 1) {
+    } else if (!embedded && params.api_keys.size() > 1) {
         SRV_INF("api_keys: %zu keys loaded\n", params.api_keys.size());
     }
 
@@ -187,7 +309,7 @@ bool server_http_context::init(const common_params & params, bool loopback_only)
     // Middlewares
     //
 
-    auto middleware_validate_api_key = [api_keys = params.api_keys, loopback_only](const httplib::Request & req, httplib::Response & res) {
+    auto middleware_validate_api_key = [api_keys = params.api_keys, embedded](const httplib::Request & req, httplib::Response & res) {
         static const std::unordered_set<std::string> public_endpoints = {
             "/health",
             "/v1/health",
@@ -205,7 +327,7 @@ bool server_http_context::init(const common_params & params, bool loopback_only)
         }
 
         // If path is public or static file, skip validation
-        if (loopback_only ? req.path == "/health" : public_endpoints.find(req.path) != public_endpoints.end()) {
+        if (embedded ? req.path == "/health" : public_endpoints.find(req.path) != public_endpoints.end()) {
             return true;
         }
 
@@ -325,11 +447,11 @@ bool server_http_context::init(const common_params & params, bool loopback_only)
         n_threads_http = std::max(params.n_parallel + 4, static_cast<int32_t>(std::thread::hardware_concurrency() - 1));
     }
     SRV_INF("using %d threads for HTTP server\n", n_threads_http);
-    srv->new_task_queue = [n_threads_http, loopback_only] {
+    srv->new_task_queue = [n_threads_http, embedded] {
         // spawn n_threads_http fixed thread (always alive), while allow up to 1024 max possible additional threads
         // when n_threads_http is used, server will create new "dynamic" threads that will be destroyed after processing each request
         // ref: https://github.com/yhirose/cpp-httplib/pull/2368
-        const auto max_threads = static_cast<size_t>(n_threads_http + (loopback_only ? 0 : 1024));
+        const auto max_threads = static_cast<size_t>(n_threads_http + (embedded ? 0 : 1024));
         return new httplib::ThreadPool(n_threads_http, max_threads);
     };
 
@@ -386,6 +508,9 @@ bool server_http_context::init(const common_params & params, bool loopback_only)
 
 bool server_http_context::start() {
     is_stopping.store(false);
+    if (pimpl->reset_shutdown) {
+        pimpl->reset_shutdown();
+    }
     // Bind and listen
 
     const auto & srv = pimpl->srv;
@@ -431,6 +556,9 @@ void server_http_context::stop() const {
     if (pimpl->srv) {
         pimpl->srv->stop();
     }
+    if (pimpl->shutdown_active_sockets) {
+        pimpl->shutdown_active_sockets();
+    }
 }
 
 static void set_headers(httplib::Response & res, const std::map<std::string, std::string> & headers) {
@@ -472,7 +600,11 @@ static std::string build_query_string(const httplib::Request & req) {
 // using unique_ptr for request to allow safe capturing in lambdas
 using server_http_req_ptr = std::unique_ptr<server_http_req>;
 
-static void process_handler_response(server_http_req_ptr && request, server_http_res_ptr & response, httplib::Response & res) {
+static void process_handler_response(
+        server_http_req_ptr && request,
+        server_http_res_ptr & response,
+        httplib::Response & res,
+        const std::atomic<bool> * is_stopping) {
     if (response->is_stream()) {
         res.status = response->status;
         set_headers(res, response->headers);
@@ -480,9 +612,27 @@ static void process_handler_response(server_http_req_ptr && request, server_http
         // convert to shared_ptr as both chunked_content_provider() and on_complete() need to use it
         std::shared_ptr q_ptr = std::move(request);
         std::shared_ptr r_ptr = std::move(response);
-        const auto chunked_content_provider = [response = r_ptr](size_t, const httplib::DataSink & sink) -> bool {
+        const auto chunked_content_provider = [response = r_ptr, is_stopping](size_t, const httplib::DataSink & sink) -> bool {
+            if (is_stopping && is_stopping->load(std::memory_order_acquire)) {
+                return false;
+            }
             std::string chunk;
-            const bool has_next = response->next(chunk);
+            bool has_next = false;
+            try {
+                has_next = response->next(chunk);
+            } catch (const std::exception & e) {
+                SRV_ERR("http: stream provider exception: %s\n", e.what());
+                if (!is_stopping || !is_stopping->load(std::memory_order_acquire)) {
+                    sink.done();
+                }
+                return false;
+            } catch (...) {
+                SRV_ERR("%s", "http: stream provider unknown exception\n");
+                if (!is_stopping || !is_stopping->load(std::memory_order_acquire)) {
+                    sink.done();
+                }
+                return false;
+            }
             if (!chunk.empty()) {
                 if (!sink.write(chunk.data(), chunk.size())) {
                     return false;
@@ -490,7 +640,9 @@ static void process_handler_response(server_http_req_ptr && request, server_http
                 SRV_DBG("http: streamed chunk: %s\n", chunk.c_str());
             }
             if (!has_next) {
-                sink.done();
+                if (!is_stopping || !is_stopping->load(std::memory_order_acquire)) {
+                    sink.done();
+                }
                 SRV_DBG("%s", "http: stream ended\n");
             }
             return has_next;
@@ -517,10 +669,11 @@ void server_http_context::get(const std::string & path, const server_http_contex
             build_query_string(req),
             req.body,
             {},
-            [this, closed = req.is_connection_closed] { return is_stopping.load() || closed(); }
+            [this, closed = req.is_connection_closed] { return is_stopping.load() || closed(); },
+            req.remote_addr,
         });
         server_http_res_ptr response = handler(*request);
-        process_handler_response(std::move(request), response, res);
+        process_handler_response(std::move(request), response, res, &is_stopping);
     });
 }
 
@@ -564,10 +717,11 @@ void server_http_context::post(const std::string & path, const server_http_conte
             build_query_string(req),
             body,
             std::move(files),
-            [this, closed = req.is_connection_closed] { return is_stopping.load() || closed(); }
+            [this, closed = req.is_connection_closed] { return is_stopping.load() || closed(); },
+            req.remote_addr,
         });
         server_http_res_ptr response = handler(*request);
-        process_handler_response(std::move(request), response, res);
+        process_handler_response(std::move(request), response, res, &is_stopping);
     });
 }
 
@@ -720,6 +874,7 @@ void server_http_context::register_gcp_compat() const {
                         payload.dump(),
                         {},
                         req.should_stop,
+                        req.remote_addr,
                     };
 
                     server_http_res_ptr internal_res = handlers.at(dispatch_path)(internal_req);

@@ -93,6 +93,8 @@ inline int run_slab_test(int argc, char ** argv, int restore_delay_ms, void (*ex
     }
 
     set_env("LLAMA_MOE_DYNAMIC_WINDOW", "1");
+    // Force slot I/O even when this tiny model fits in the resident fast path.
+    set_env("LLAMA_MOE_DSP_SLOT_FASTPATH", "0");
     set_env("LLAMA_MOE_DECODE_WINDOW", "16");
     set_env("LLAMA_MOE_OWNERSHIP_GROUP", "1");
     set_env("LLAMA_MOE_SLAB_EXPERIMENT", "1");

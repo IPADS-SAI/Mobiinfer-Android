@@ -156,6 +156,11 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_NVFP4         = 39, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_Q1_0          = 40, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_Q2_0          = 41, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_IQ2_NL        = 42, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_IQ3_NL        = 43, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_IQ2_NL_G16    = 44, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_IQ3_NL_G16    = 45, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_IQ5_NL_G16    = 46, // except 1d tensors
 
         LLAMA_FTYPE_GUESSED = 1024, // not specified in the model file
     };
@@ -332,6 +337,10 @@ extern "C" {
         // Both fields must be set together.
         const char * moe_experts_path;
         int32_t moe_slot_bank;
+
+        // Optional runtime low-rank residual projection (.safetensors) and scale (0.0 = disabled).
+        const char * residual_proj_path;
+        float residual_proj_scale;
 
         // Keep the booleans together to avoid misalignment during copy-by-value.
         bool vocab_only;      // only load the vocabulary, no weights
@@ -569,6 +578,7 @@ extern "C" {
     LLAMA_API uint32_t llama_n_ubatch   (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_seq_max  (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_rs_seq   (const struct llama_context * ctx);
+    LLAMA_API bool     llama_memory_is_deferred_gdn_commit(const struct llama_context * ctx);
 
     DEPRECATED(LLAMA_API int32_t llama_n_ctx_train(const struct llama_model * model), "use llama_model_n_ctx_train instead");
     DEPRECATED(LLAMA_API int32_t llama_n_embd     (const struct llama_model * model), "use llama_model_n_embd instead");
@@ -660,6 +670,26 @@ extern "C" {
 
     // Returns true if the model contains a decoder that requires llama_decode() call
     LLAMA_API bool llama_model_has_decoder(const struct llama_model * model);
+
+    // Load (or replace) a runtime low-rank residual projection (.safetensors) on an already-loaded model.
+    // Pass path == NULL or "" to unload. Automatically invalidates cached compute graphs.
+    // Returns 0 on success, non-zero on error.
+    LLAMA_API int32_t llama_model_load_residual_proj(
+            struct llama_model * model,
+            const char * path,
+            float scale);
+
+    // Update the runtime scale of the loaded residual projection (0.0 disables with zero graph ops).
+    // Automatically invalidates cached compute graphs. Returns 0 on success, non-zero on invalid args.
+    LLAMA_API int32_t llama_model_set_residual_proj_scale(
+            struct llama_model * model,
+            float scale);
+
+    // Query whether a residual projection is currently loaded on the model.
+    LLAMA_API bool llama_model_has_residual_proj(const struct llama_model * model);
+
+    // Query the current runtime residual projection scale (0.0 if none loaded).
+    LLAMA_API float llama_model_get_residual_proj_scale(const struct llama_model * model);
 
     // For encoder-decoder models, this function returns id of the token that must be provided
     // to the decoder to start generating output sequence. For other models, it returns -1.
@@ -758,6 +788,16 @@ extern "C" {
     // Returns the number of bytes freed from backing buffers, or 0 if no pages were reclaimed.
     LLAMA_API size_t llama_memory_trim(
             llama_memory_t mem);
+
+    // Best-effort upfront reservation of physical paged-KV capacity for at least min_cells
+    // cells per stream (automatically clamped to each cache's max capacity / SWA window).
+    // Allocates the exact page-aligned capacity in a single resize to eliminate repeated O(N^2)
+    // incremental copies during long prompt prefills without excess RAM over-allocation.
+    // Returns true if capacity is available (or paged KV is disabled); returns false on allocation
+    // failure while leaving existing KV contents intact so callers fall back to incremental growth.
+    LLAMA_API bool llama_memory_reserve(
+            llama_memory_t mem,
+                  uint32_t min_cells);
 
     // Removes all tokens that belong to the specified sequence and have positions in [p0, p1)
     // Returns false if a partial sequence cannot be removed. Removing a whole sequence never fails
@@ -1137,6 +1177,10 @@ extern "C" {
     LLAMA_API size_t llama_moe_pressure_full_bytes(const struct llama_context * ctx);
     LLAMA_API uint64_t llama_moe_window_generation(const struct llama_context * ctx);
     LLAMA_API void llama_moe_spec_feedback(struct llama_context * ctx, int32_t n_accepted);
+    LLAMA_API void llama_moe_prefetch_anchor(
+            struct llama_context * ctx,
+            const llama_token    * tokens,
+            int32_t                n_tokens);
 
     // Three-tier KV-First memory pressure ladder (Tier 1: lossless KV trim / elastic compute shrink;
     // Tier 2: Qwen4 Flash KV offload [active 3:1/QSA streaming or idle full-evict];

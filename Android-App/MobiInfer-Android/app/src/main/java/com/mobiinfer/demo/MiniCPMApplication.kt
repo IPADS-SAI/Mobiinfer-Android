@@ -15,10 +15,17 @@ class MiniCPMApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         LocaleManager.applyOnAppStart(this)
+        ModelPrefsStore.seedDeviceDefaults(this)
         DebugLogBridge.install(this)
         // Persistent pipeline trail: logcat is flooded by the DSP driver while
         // an image model runs, and process deaths must not erase the evidence.
         CriticalLog.install(this)
+        // Snapshot any leftover HTP probe marker from a crashed previous launch
+        // BEFORE LlamaEngine can start a fresh healthy probe on this run.
+        CrashReportStore.captureStartupProbeMarker(this)
+        // Persist sanitized uncaught-exception diagnostics so the next launch
+        // can ask the user for explicit consent to upload the crash log.
+        CrashReportStore.installUncaughtExceptionHandler(this)
     }
 
     @Suppress("DEPRECATION")

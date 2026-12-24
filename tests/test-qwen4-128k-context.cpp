@@ -246,16 +246,19 @@ static void test_qwen4_64k_128k_paged_and_compute_cap() {
         CHECK(init_cmp > 0 && init_cmp < 256u * 1024u * 1024u,
               "n_ctx=%u cold-start compute buffer < 256 MiB (%.2f MiB)", n_ctx, init_cmp / (1024.0 * 1024.0));
 
-        // Verify adaptive ubatch curve directly on llama_context.
-        CHECK(ctx->effective_ubatch_for_n_kv(16384u)  == 1024u, "n_kv=16K keeps u1024");
-        CHECK(ctx->effective_ubatch_for_n_kv(32768u)  == 512u,  "n_kv=32K caps to u512");
-        CHECK(ctx->effective_ubatch_for_n_kv(65536u)  == 256u,  "n_kv=64K caps to u256");
-        CHECK(ctx->effective_ubatch_for_n_kv(131072u) == 128u,  "n_kv=128K caps to u128");
-        CHECK(ctx->effective_ubatch_for_n_kv(262144u) == 64u,   "n_kv=256K caps to u64");
+        // Verify adaptive ubatch curve directly on llama_context (single-seq Qwen4 uses
+        // delta-scattered sliced QSA+FA so u1024 stays wide through 128K and steps down gently through 1M).
+        CHECK(ctx->effective_ubatch_for_n_kv(16384u)   == 1024u, "n_kv=16K keeps u1024");
+        CHECK(ctx->effective_ubatch_for_n_kv(32768u)   == 1024u, "n_kv=32K keeps u1024");
+        CHECK(ctx->effective_ubatch_for_n_kv(65536u)   == 1024u, "n_kv=64K keeps u1024");
+        CHECK(ctx->effective_ubatch_for_n_kv(131072u)  == 1024u, "n_kv=128K keeps u1024");
+        CHECK(ctx->effective_ubatch_for_n_kv(262144u)  == 512u,  "n_kv=256K caps to u512");
+        CHECK(ctx->effective_ubatch_for_n_kv(524288u)  == 256u,  "n_kv=512K caps to u256");
+        CHECK(ctx->effective_ubatch_for_n_kv(1048576u) == 128u,  "n_kv=1M caps to u128");
     }
 
     // Non-paged 128K reservation must STILL stay strictly below Hexagon's 512 MiB opt_mbuf_dyn
-    // because sched_reserve() clamps n_tokens_reserve via effective_ubatch_for_n_kv(131072) = 128!
+    // even at full u1024 via delta-scattered sliced QSA+FA!
     {
         llama_context_params cp = llama_context_default_params();
         cp.n_ctx           = 131072;
@@ -703,6 +706,46 @@ static void test_p1_hysteresis_elastic_and_fragmentation() {
     llama_batch_free(probe_b);
 }
 
+static void test_graph_params_prefill_io_allow_reuse() {
+    std::printf("\n=== Test 6: llm_graph_params::allow_reuse() keys on moe_prefill_pf_all_rows / topk ===\n");
+    llama_hparams hparams{};
+    llama_cparams cparams{};
+    llama_ubatch  ubatch{};
+    ubatch.n_tokens     = 512;
+    ubatch.n_seq_tokens = 512;
+    ubatch.n_seqs       = 1;
+    ubatch.n_seqs_unq   = 1;
+
+    llm_graph_params a{
+        /*arch=*/LLM_ARCH_QWEN4EXP,
+        /*ctx=*/nullptr,
+        /*hparams=*/hparams,
+        /*cparams=*/cparams,
+        /*ubatch=*/ubatch,
+        /*gtype=*/LLM_GRAPH_TYPE_DEFAULT,
+        /*sched=*/nullptr,
+        /*backend_cpu=*/nullptr,
+        /*cvec=*/nullptr,
+        /*loras=*/nullptr,
+        /*mctx=*/nullptr,
+        /*moe_slots=*/nullptr,
+    };
+    a.moe_prefill_warmed      = true;
+    a.moe_prefill_pf_all_rows = 576;
+    a.moe_prefill_pf_topk     = 16;
+
+    llm_graph_params same = a;
+    CHECK(a.allow_reuse(same), "identical moe_prefill_pf_all_rows/topk allows graph reuse");
+
+    llm_graph_params diff_all_rows = a;
+    diff_all_rows.moe_prefill_pf_all_rows = 768;
+    CHECK(!a.allow_reuse(diff_all_rows), "changed moe_prefill_pf_all_rows (576->768) rejects stale graph reuse");
+
+    llm_graph_params diff_topk = a;
+    diff_topk.moe_prefill_pf_topk = 8;
+    CHECK(!a.allow_reuse(diff_topk), "changed moe_prefill_pf_topk (16->8) rejects stale graph reuse");
+}
+
 int main() {
     llama_backend_init();
 
@@ -711,6 +754,7 @@ int main() {
     test_paged_kv_128k_groups_and_quantum_growth();
     test_draft_ultra_long_context_auto_fallback();
     test_p1_hysteresis_elastic_and_fragmentation();
+    test_graph_params_prefill_io_allow_reuse();
 
     llama_backend_free();
 

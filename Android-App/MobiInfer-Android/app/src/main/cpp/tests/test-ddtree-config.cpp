@@ -1,4 +1,4 @@
-#include "minicpm47_moe_config.h"
+#include "moe_config.h"
 
 #include <climits>
 #include <cstdio>
@@ -16,9 +16,9 @@ static void check(bool cond, const char * expr, int line) {
 #define CHECK(expr) check((expr), #expr, __LINE__)
 
 int main() {
-    using minicpm47::DraftDefaultsInput;
-    using minicpm47::default_spec_ddtree_enabled;
-    using minicpm47::resolve_spec_ddtree_max_rows;
+    using mobiinfer::DraftDefaultsInput;
+    using mobiinfer::default_spec_ddtree_enabled;
+    using mobiinfer::resolve_spec_ddtree_max_rows;
 
     // 1. DDTree stays opt-in by default across all model/quant/vmem combinations
     //    (enabled explicitly via runtime.json "spec_ddtree" or debug.mobiinfer.spec_ddtree=1).

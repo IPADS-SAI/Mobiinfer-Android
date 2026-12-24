@@ -26,6 +26,11 @@ enum llama_swa_type {
     LLAMA_SWA_TYPE_SYMMETRIC = 3,
 };
 
+enum llama_dspine_minitail_type {
+    LLAMA_DSPINE_MINITAIL_TYPE_NONE = 0,
+    LLAMA_DSPINE_MINITAIL_TYPE_GRU  = 1,
+};
+
 // M-RoPE: which input position slot feeds each RoPE section
 enum llama_rope_section_order {
     LLAMA_ROPE_SECTION_ORDER_UNSPECIFIED = -1,
@@ -82,6 +87,7 @@ struct llama_hparams {
     std::array<uint32_t, LLAMA_MAX_LAYERS> n_head_arr;
     std::array<uint32_t, LLAMA_MAX_LAYERS> n_head_kv_arr;
     std::array<uint32_t, LLAMA_MAX_LAYERS> n_ff_arr;
+    std::array<uint32_t, LLAMA_MAX_LAYERS> n_ff_exp_arr = {}; // per-layer routed expert FFN size
 
     uint32_t n_layer_dense_lead = 0;
     uint32_t n_lora_q           = 0;
@@ -99,6 +105,7 @@ struct llama_hparams {
     float    expert_weights_scale = 0.0f;
     bool     expert_weights_norm  = false;
     uint32_t expert_gating_func   = LLAMA_EXPERT_GATING_FUNC_TYPE_NONE;
+    bool     expert_router_f32    = false;   // compute router logits in F32
     uint32_t moe_every_n_layers   = 0;
     uint32_t moe_latent_size      = 0;
     uint32_t nextn_predict_layers = 0;
@@ -149,6 +156,9 @@ struct llama_hparams {
     llama_swa_type swa_type = LLAMA_SWA_TYPE_NONE;
     // the size of the sliding window (0 - no SWA)
     uint32_t n_swa = 0;
+    // optional attention-sink prefix size permanently retained in SWA (0 <= n_swa_sink < n_swa)
+    // when > 0, local sliding window shrinks to (n_swa - n_swa_sink) for +0 MiB extra KV memory
+    uint32_t n_swa_sink = 0;
     // if swa_layers[il] == 1, then layer il is SWA
     // if swa_layers[il] == 0, then layer il is dense (i.e. non-SWA)
     // by default, all layers are dense
@@ -205,6 +215,27 @@ struct llama_hparams {
     uint32_t dflash_conv_group_size  = 0;
     uint32_t dflash_selector_rank    = 0;
     uint32_t dflash_selector_top_k   = 0;
+
+    // dspine2 / clsm-dflash draft model hyperparameters
+    uint32_t dspine_bridge_hops            = UINT32_MAX; // UINT32_MAX = auto-detect from tensors
+    uint32_t dspine_tail_steps             = UINT32_MAX; // UINT32_MAX = auto-detect from tensors
+    uint32_t dspine_aux_fusion_rank        = 512;
+    uint32_t dspine_ctx_slot_rank          = 512;
+    uint32_t dspine_qsp_core_k             = 8192;
+    uint32_t dspine_qsp_num_clusters       = 1024;
+    uint32_t dspine_qsp_cluster_cap        = 256;
+    uint32_t dspine_qsp_top_clusters       = 2;
+    uint32_t dspine_qsp_translator_rank    = 384;
+    uint32_t dspine_qsp_spine_dim          = 512;
+    uint32_t dspine_qsp_num_heads          = 8;
+    uint32_t dspine_tail_intermediate_size = 2048;
+    uint32_t dspine_tail_num_heads         = 16;
+    uint32_t dspine_pass1_topk_cand        = 1024;
+    uint32_t dspine_k_sel                  = 2048;
+    uint32_t dspine_w_loc                  = 512;
+    llama_dspine_minitail_type dspine_minitail_type  = LLAMA_DSPINE_MINITAIL_TYPE_NONE;
+    uint32_t                   dspine_minitail_dim   = 0;
+    uint32_t                   dspine_minitail_top_k = 0;
 
     // llama4 smallthinker
     uint32_t n_moe_layer_step        = 0;
@@ -372,7 +403,7 @@ struct llama_hparams {
     // note: inlined on purpose for performance reasons
     // TODO: think of a better place for this function
     // TODO: pack the SWA params in a struct?
-    static bool is_masked_swa(uint32_t n_swa, llama_swa_type swa_type, llama_pos p0, llama_pos p1) {
+    static bool is_masked_swa(uint32_t n_swa, llama_swa_type swa_type, llama_pos p0, llama_pos p1, uint32_t n_swa_sink = 0) {
         assert(p0 >= 0 && p1 >= 0);
 
         switch (swa_type) {
@@ -381,7 +412,15 @@ struct llama_hparams {
                 } break;
             case LLAMA_SWA_TYPE_STANDARD:
                 {
-                    if (p1 - p0 >= (int32_t) n_swa) {
+                    if (n_swa_sink > 0 && n_swa > n_swa_sink) {
+                        if (p0 < (llama_pos) n_swa_sink) {
+                            return false;
+                        }
+                        const int32_t local_win = (int32_t) (n_swa - n_swa_sink);
+                        if (p1 - p0 >= local_win) {
+                            return true;
+                        }
+                    } else if (p1 - p0 >= (int32_t) n_swa) {
                         return true;
                     }
                 } break;

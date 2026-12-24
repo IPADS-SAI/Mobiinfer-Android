@@ -5615,12 +5615,12 @@ static vk_device ggml_vk_get_device(size_t idx) {
         device_features2.pNext = nullptr;
         device_features2.features = (VkPhysicalDeviceFeatures)device_features;
 
-        VkPhysicalDeviceVulkan11Features vk11_features;
+        VkPhysicalDeviceVulkan11Features vk11_features{};
         vk11_features.pNext = nullptr;
         vk11_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
         device_features2.pNext = &vk11_features;
 
-        VkPhysicalDeviceVulkan12Features vk12_features;
+        VkPhysicalDeviceVulkan12Features vk12_features{};
         vk12_features.pNext = nullptr;
         vk12_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
         vk11_features.pNext = &vk12_features;
@@ -5991,6 +5991,19 @@ static vk_device ggml_vk_get_device(size_t idx) {
         device_create_info.setPNext(&device_features2);
         device->device = device->physical_device.createDevice(device_create_info);
 
+#ifdef __ANDROID__
+        // Some Android loaders only resolve device commands through vkGetDeviceProcAddr.
+        // The default dispatcher is shared, so only bind it to a single device.
+        if (vk_instance.device_indices.size() == 1) {
+            VULKAN_HPP_DEFAULT_DISPATCHER.init(device->device);
+        }
+#endif
+        if (device->buffer_device_address && (!VULKAN_HPP_DEFAULT_DISPATCHER.vkGetBufferDeviceAddress ||
+                                              !device->device.getProcAddr("vkGetBufferDeviceAddress"))) {
+            GGML_LOG_WARN("ggml_vulkan: bufferDeviceAddress reported but entry point unresolved - disabling BDA path\n");
+            device->buffer_device_address = false;
+        }
+
         // Queues
         ggml_vk_create_queue(device, device->compute_queue, compute_queue_family_index, 0, { vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer }, false);
 
@@ -6201,12 +6214,12 @@ static void ggml_vk_print_gpu_info(size_t idx) {
     device_features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     device_features2.pNext = nullptr;
 
-    VkPhysicalDeviceVulkan11Features vk11_features;
+    VkPhysicalDeviceVulkan11Features vk11_features{};
     vk11_features.pNext = nullptr;
     vk11_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
     device_features2.pNext = &vk11_features;
 
-    VkPhysicalDeviceVulkan12Features vk12_features;
+    VkPhysicalDeviceVulkan12Features vk12_features{};
     vk12_features.pNext = nullptr;
     vk12_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
     vk11_features.pNext = &vk12_features;
@@ -6406,17 +6419,19 @@ static void ggml_vk_instance_init() {
     if (devices_env != nullptr) {
         size_t num_available_devices = devices.size();
 
-        std::string devices(devices_env);
-        std::replace(devices.begin(), devices.end(), ',', ' ');
+        std::string visible_devices(devices_env);
+        std::replace(visible_devices.begin(), visible_devices.end(), ',', ' ');
 
-        std::stringstream ss(devices);
+        std::stringstream ss(visible_devices);
         size_t tmp;
         while (ss >> tmp) {
             if(tmp >= num_available_devices) {
                 std::cerr << "ggml_vulkan: Invalid device index " << tmp << " in GGML_VK_VISIBLE_DEVICES." << std::endl;
                 throw std::runtime_error("Invalid Vulkan device index");
             }
-            vk_instance.device_indices.push_back(tmp);
+            if (ggml_vk_device_is_supported(devices[tmp])) {
+                vk_instance.device_indices.push_back(tmp);
+            }
         }
     } else {
         // If no vulkan devices are found, return early
@@ -6528,7 +6543,7 @@ static void ggml_vk_instance_init() {
         // If only CPU devices are available, return without devices.
         if (vk_instance.device_indices.empty()) {
             for (size_t i = 0; i < devices.size(); i++) {
-                if (devices[i].getProperties().deviceType != vk::PhysicalDeviceType::eCpu) {
+                if (devices[i].getProperties().deviceType != vk::PhysicalDeviceType::eCpu && ggml_vk_device_is_supported(devices[i])) {
                     vk_instance.device_indices.push_back(i);
                     break;
                 }
@@ -16855,6 +16870,10 @@ static ggml_backend_event_t ggml_backend_vk_device_event_new(ggml_backend_dev_t 
     ggml_backend_vk_device_context * ctx = (ggml_backend_vk_device_context *)dev->context;
     auto device = ggml_vk_get_device(ctx->device);
 
+    if (!VULKAN_HPP_DEFAULT_DISPATCHER.vkWaitSemaphores || !device->device.getProcAddr("vkWaitSemaphores")) {
+        return nullptr; // Let the caller fall back to synchronous transfers.
+    }
+
     vk_event *vkev = new vk_event;
     if (!vkev) {
         return nullptr;
@@ -17112,11 +17131,18 @@ static bool ggml_vk_instance_debug_utils_ext_available(
 }
 
 static bool ggml_vk_device_is_supported(const vk::PhysicalDevice & vkdev) {
+    if (vkdev.getProperties().apiVersion < VK_API_VERSION_1_2) {
+        return false;
+    }
+
     VkPhysicalDeviceFeatures2 device_features2;
     device_features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
 
-    VkPhysicalDeviceVulkan11Features vk11_features;
-    vk11_features.pNext = nullptr;
+    VkPhysicalDeviceVulkan12Features vk12_features{};
+    vk12_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+
+    VkPhysicalDeviceVulkan11Features vk11_features{};
+    vk11_features.pNext = &vk12_features;
     vk11_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
     device_features2.pNext = &vk11_features;
 
@@ -17125,7 +17151,7 @@ static bool ggml_vk_device_is_supported(const vk::PhysicalDevice & vkdev) {
     }
     VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPhysicalDeviceFeatures2(vkdev, &device_features2);
 
-    return vk11_features.storageBuffer16BitAccess;
+    return vk11_features.storageBuffer16BitAccess && vk12_features.timelineSemaphore;
 }
 
 static bool ggml_vk_khr_cooperative_matrix_support(const vk::PhysicalDeviceProperties& props, const vk::PhysicalDeviceDriverProperties& driver_props, vk_device_architecture arch) {

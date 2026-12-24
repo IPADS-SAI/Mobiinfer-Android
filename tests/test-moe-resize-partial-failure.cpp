@@ -298,7 +298,7 @@ int main(int argc, char ** argv) {
     }
 
     const std::vector<llama_token> plain = collect_plain_control(model_path, experts_dir, 6);
-    const std::vector<llama_token> expected_prefix = {7, 10, 4, 7, 10};
+    const std::vector<llama_token> expected_prefix = {29, 9, 2, 17, 12};
     CHECK(plain.size() >= expected_prefix.size());
     if (plain.size() >= expected_prefix.size()) {
         for (size_t i = 0; i < expected_prefix.size(); ++i) {

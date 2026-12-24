@@ -7,7 +7,7 @@ HTP0/HTP1, context 2048, top-8 routing. These estimates do not apply to arbitrar
 ## Memory setting
 
 The model-manager preference accepts 5.2–8.0 decimal GB in 0.1 GB steps.
-Changes apply on the next model load. `minicpm47_memory.h` owns the mapping;
+Changes apply on the next model load. `moe_memory.h` owns the mapping;
 Kotlin and the slider use the same endpoints. The selected value is an estimated
 budget, not an allocator-enforced process limit.
 

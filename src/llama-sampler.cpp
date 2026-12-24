@@ -1551,24 +1551,35 @@ static void llama_sampler_min_p_apply(struct llama_sampler * smpl, llama_token_d
 
     // if the cur_p aren't sorted, try the unsorted implementation first
     if (!cur_p->sorted) {
-        std::vector<llama_token_data> filtered_tokens;
-
         float max_logit = -FLT_MAX;
         for (size_t i = 0; i < cur_p->size; ++i) {
             max_logit = std::max(max_logit, cur_p->data[i].logit);
         }
         const float min_logit = max_logit + logf(ctx->p); // min logit for p_i >= p * p_max
 
+        // Count passing tokens first so we can compact in-place with zero heap allocations
+        // and leave cur_p untouched if fewer than max(1, min_keep) tokens pass.
+        size_t n_kept = 0;
         for (size_t i = 0; i < cur_p->size; ++i) {
             if (cur_p->data[i].logit >= min_logit) {
-                filtered_tokens.push_back(cur_p->data[i]);
+                ++n_kept;
             }
         }
 
         // if we have enough values the operation was a success
-        if (!filtered_tokens.empty() && filtered_tokens.size() >= ctx->min_keep) {
-            std::copy(filtered_tokens.begin(), filtered_tokens.end(), cur_p->data);
-            cur_p->size = filtered_tokens.size();
+        if (n_kept > 0 && n_kept >= ctx->min_keep) {
+            if (n_kept < cur_p->size) {
+                size_t dst = 0;
+                for (size_t i = 0; i < cur_p->size; ++i) {
+                    if (cur_p->data[i].logit >= min_logit) {
+                        if (dst != i) {
+                            cur_p->data[dst] = cur_p->data[i];
+                        }
+                        ++dst;
+                    }
+                }
+                cur_p->size = dst;
+            }
             min_p_applied = true;
         }
     }
@@ -2674,26 +2685,57 @@ static void llama_sampler_penalties_apply(struct llama_sampler * smpl, llama_tok
         return;
     }
 
-    // Apply frequency and presence penalties to the cur_p
+    if (ctx->token_count.empty()) {
+        cur_p->sorted = false;
+        return;
+    }
+
+    const auto apply_one = [ctx](llama_token_data & td, int count) {
+        assert(count > 0 && count <= ctx->penalty_last_n);
+
+        // The academic publication that described this technique actually just only divided, but that would cause tokens with negative logits to become more likely, which is obviously wrong.
+        // This is common fix for this problem, which is to multiply by the penalty instead of dividing.
+        if (td.logit <= 0) {
+            td.logit *= ctx->penalty_repeat;
+        } else {
+            td.logit /= ctx->penalty_repeat;
+        }
+
+        td.logit -= float(count) * ctx->penalty_freq + float(count > 0) * ctx->penalty_present;
+    };
+
+    // Fast path for dense identity-indexed full-vocab arrays (cur_p->data[id].id == id):
+    // touch only the O(|token_count|) penalized entries instead of probing token_count n_vocab times.
+    // Validate every key before mutating so a mismatch falls back cleanly to the linear scan.
+    if (!cur_p->sorted &&
+        cur_p->size > 256 &&
+        cur_p->data[0].id == 0 &&
+        cur_p->data[cur_p->size - 1].id == (llama_token) (cur_p->size - 1)) {
+        bool all_direct = true;
+        for (const auto & kv : ctx->token_count) {
+            const llama_token tok = kv.first;
+            if (tok < 0 || (size_t) tok >= cur_p->size || cur_p->data[tok].id != tok) {
+                all_direct = false;
+                break;
+            }
+        }
+        if (all_direct) {
+            for (const auto & kv : ctx->token_count) {
+                apply_one(cur_p->data[kv.first], kv.second);
+            }
+            cur_p->sorted = false;
+            return;
+        }
+    }
+
+    // Fallback: apply frequency and presence penalties via linear scan (e.g. post-top-k or permuted cur_p)
     for (size_t i = 0; i < cur_p->size; ++i) {
         const auto token_iter = ctx->token_count.find(cur_p->data[i].id);
         if (token_iter == ctx->token_count.end()) {
             continue;
         }
 
-        const int count = token_iter->second;
-
-        assert(count > 0 && count <= ctx->penalty_last_n);
-
-        // The academic publication that described this technique actually just only divided, but that would cause tokens with negative logits to become more likely, which is obviously wrong.
-        // This is common fix for this problem, which is to multiply by the penalty instead of dividing.
-        if (cur_p->data[i].logit <= 0) {
-            cur_p->data[i].logit *= ctx->penalty_repeat;
-        } else {
-            cur_p->data[i].logit /= ctx->penalty_repeat;
-        }
-
-        cur_p->data[i].logit -= float(count) * ctx->penalty_freq + float(count > 0) * ctx->penalty_present;
+        apply_one(cur_p->data[i], token_iter->second);
     }
 
     cur_p->sorted = false;
@@ -2717,7 +2759,8 @@ static struct llama_sampler * llama_sampler_penalties_clone(const struct llama_s
     {
         auto * result_ctx = (llama_sampler_penalties *) result->ctx;
 
-        result_ctx->prev = ctx->prev;
+        result_ctx->prev        = ctx->prev;
+        result_ctx->token_count = ctx->token_count;
     }
 
     return result;

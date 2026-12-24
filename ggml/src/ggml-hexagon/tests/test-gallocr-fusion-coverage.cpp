@@ -27,8 +27,10 @@
 #include "htp-fusion.h"
 #include "htp-kparams.h"
 #include "htp/dsv4-hc-ops.h"
+#include "htp/lightning-indexer-ops.h"
 #include "htp/matmul-ops.h"
 #include "htp/ssm-conv.h"
+#include "htp/top-k-mask-ops.h"
 #include "htp/unary-ops.h"
 
 #include <cstdint>
@@ -1536,6 +1538,876 @@ int main(int argc, char ** argv) {
 
     std::printf("\nSafety edge cases:\n");
     failures += test_safety_edge_cases();
+
+    // ViT affine LayerNorm & broadcast-bias MUL_MAT_ADD fusion contracts
+    std::printf("\nViT fusion contracts (NORM+MUL[+ADD] & MUL_MAT_ADD):\n");
+    {
+        auto check_vit = [&](bool cond, const char * msg) {
+            if (!cond) {
+                std::printf("  FAIL vit-fusion: %s\n", msg);
+                failures++;
+            } else {
+                std::printf("  ok   vit-fusion: %s\n", msg);
+            }
+        };
+
+        auto run_fuse_graph = [](ggml_cgraph * gf, const ggml_hexagon_session & sess, std::vector<htp_opnode> & out_ops) {
+            out_ops.clear();
+            ggml_gallocr_t galloc = ggml_gallocr_new(&g_mock_buft_htp);
+            GGML_ASSERT(ggml_gallocr_reserve(galloc, gf));
+            GGML_ASSERT(ggml_gallocr_alloc_graph(galloc, gf));
+            htp_fusion_tag_graph(gf);
+
+            for (int i = 0; i < gf->n_nodes; ++i) {
+                ggml_tensor * n = gf->nodes[i];
+                if (ggml_is_empty(n) || ggml_op_is_empty(n->op)) {
+                    continue;
+                }
+                const htp_op_code opcode = htp_op_remap(n);
+                if (opcode == HTP_OP_INVALID) {
+                    continue;
+                }
+                htp_opnode op(opcode, n);
+                if (!htp_kparams_solve(&sess, op)) {
+                    continue;
+                }
+                if (!out_ops.empty() && htp_fusion_try_fuse(&sess, out_ops.back(), op)) {
+                    continue;
+                }
+                out_ops.push_back(std::move(op));
+            }
+            ggml_gallocr_free(galloc);
+        };
+
+        ggml_hexagon_session sess;
+        sess.vtcm_size = 8u * 1024u * 1024u;
+        sess.n_hvx     = 8;
+        sess.n_hmx     = 1;
+
+        // 1. Positive: NORM -> MUL(1d F32) -> ADD(1d F32) fuses to 1 op (HTP_NORM_VARIANT_MUL_ADD)
+        {
+            ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1152, 64); ggml_set_input(x);
+            ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1152);     ggml_set_input(w);
+            ggml_tensor * b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1152);     ggml_set_input(b);
+            ggml_tensor * n = ggml_norm(ctx, x, 1e-6f);
+            ggml_tensor * m = ggml_mul(ctx, n, w);
+            ggml_tensor * a = ggml_add(ctx, m, b);
+            ggml_set_output(a);
+            ggml_build_forward_expand(gf, a);
+
+            std::vector<htp_opnode> ops;
+            run_fuse_graph(gf, sess, ops);
+            check_vit(ops.size() == 1 && ops[0].opcode == HTP_OP_NORM && ops[0].params[15] == HTP_NORM_VARIANT_MUL_ADD,
+                      "NORM + MUL(1d) + ADD(1d) fuses to HTP_NORM_VARIANT_MUL_ADD");
+            ggml_free(ctx);
+        }
+
+        // 2. Positive: NORM -> MUL(1d F32) alone fuses to HTP_NORM_VARIANT_MUL
+        {
+            ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1152, 64); ggml_set_input(x);
+            ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1152);     ggml_set_input(w);
+            ggml_tensor * n = ggml_norm(ctx, x, 1e-6f);
+            ggml_tensor * m = ggml_mul(ctx, n, w);
+            ggml_set_output(m);
+            ggml_build_forward_expand(gf, m);
+
+            std::vector<htp_opnode> ops;
+            run_fuse_graph(gf, sess, ops);
+            check_vit(ops.size() == 1 && ops[0].opcode == HTP_OP_NORM && ops[0].params[15] == HTP_NORM_VARIANT_MUL,
+                      "NORM + MUL(1d) fuses to HTP_NORM_VARIANT_MUL");
+            ggml_free(ctx);
+        }
+
+        // 3. Reject intervening TRANSPOSE between NORM and MUL (direct fusion call + graph pass)
+        {
+            ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 64); ggml_set_input(x);
+            ggml_tensor * w  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 64);     ggml_set_input(w);
+            ggml_tensor * n  = ggml_norm(ctx, x, 1e-6f);
+            ggml_tensor * nt = ggml_transpose(ctx, n);
+            ggml_tensor * m  = ggml_mul(ctx, nt, w);
+            ggml_set_output(m);
+            ggml_build_forward_expand(gf, m);
+
+            ggml_gallocr_t galloc = ggml_gallocr_new(&g_mock_buft_htp);
+            GGML_ASSERT(ggml_gallocr_reserve(galloc, gf));
+            GGML_ASSERT(ggml_gallocr_alloc_graph(galloc, gf));
+            htp_fusion_tag_graph(gf);
+
+            htp_opnode op_n(HTP_OP_NORM, n);
+            htp_opnode op_m(HTP_OP_MUL,  m);
+            const bool fused = htp_fusion_try_fuse(&sess, op_n, op_m);
+            check_vit(!fused && op_n.params[15] == HTP_NORM_VARIANT_NONE && op_n.fused.empty(),
+                      "NORM -> TRANSPOSE -> MUL(1d) is REJECTED");
+            ggml_gallocr_free(galloc);
+            ggml_free(ctx);
+        }
+
+        // 4. Reject intervening zero-offset VIEW between NORM and MUL
+        {
+            ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1152, 64); ggml_set_input(x);
+            ggml_tensor * w  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1152);     ggml_set_input(w);
+            ggml_tensor * n  = ggml_norm(ctx, x, 1e-6f);
+            ggml_tensor * nv = ggml_view_2d(ctx, n, 1152, 64, n->nb[1], 0);
+            ggml_tensor * m  = ggml_mul(ctx, nv, w);
+            ggml_set_output(m);
+            ggml_build_forward_expand(gf, m);
+
+            std::vector<htp_opnode> ops;
+            run_fuse_graph(gf, sess, ops);
+            check_vit(ops.size() == 2 && ops[0].params[15] == HTP_NORM_VARIANT_NONE,
+                      "NORM -> VIEW -> MUL(1d) is REJECTED");
+            ggml_free(ctx);
+        }
+
+        // 4b. Reject intervening zero-offset VIEW between NORM_MUL and ADD
+        {
+            ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1152, 64); ggml_set_input(x);
+            ggml_tensor * w  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1152);     ggml_set_input(w);
+            ggml_tensor * b  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1152);     ggml_set_input(b);
+            ggml_tensor * n  = ggml_norm(ctx, x, 1e-6f);
+            ggml_tensor * m  = ggml_mul(ctx, n, w);
+            ggml_tensor * mv = ggml_view_2d(ctx, m, 1152, 64, m->nb[1], 0);
+            ggml_tensor * a  = ggml_add(ctx, mv, b);
+            ggml_set_output(a);
+            ggml_build_forward_expand(gf, a);
+
+            std::vector<htp_opnode> ops;
+            run_fuse_graph(gf, sess, ops);
+            check_vit(ops.size() == 2 && ops[0].opcode == HTP_OP_NORM && ops[0].params[15] == HTP_NORM_VARIANT_MUL,
+                      "NORM -> MUL(1d) -> VIEW -> ADD(1d) rejects ADD fusion");
+            ggml_free(ctx);
+        }
+
+        // 5. Reject multi-use NORM output
+        {
+            ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1152, 64); ggml_set_input(x);
+            ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1152);     ggml_set_input(w);
+            ggml_tensor * n = ggml_norm(ctx, x, 1e-6f);
+            ggml_tensor * m = ggml_mul(ctx, n, w);
+            ggml_tensor * o = ggml_add(ctx, m, n); // second consumer of n
+            ggml_set_output(o);
+            ggml_build_forward_expand(gf, o);
+
+            std::vector<htp_opnode> ops;
+            run_fuse_graph(gf, sess, ops);
+            check_vit(ops.size() >= 2 && ops[0].opcode == HTP_OP_NORM && ops[0].params[15] == HTP_NORM_VARIANT_NONE,
+                      "multi-use NORM output is REJECTED");
+            ggml_free(ctx);
+        }
+
+        // 6. Reject non-1D weight and F16 weight
+        {
+            ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1152, 64); ggml_set_input(x);
+            ggml_tensor * w2 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1152, 64); ggml_set_input(w2);
+            ggml_tensor * n  = ggml_norm(ctx, x, 1e-6f);
+            ggml_tensor * m  = ggml_mul(ctx, n, w2);
+            ggml_set_output(m);
+            ggml_build_forward_expand(gf, m);
+
+            std::vector<htp_opnode> ops;
+            run_fuse_graph(gf, sess, ops);
+            check_vit(ops.size() == 2 && ops[0].params[15] == HTP_NORM_VARIANT_NONE,
+                      "NORM + MUL(2D weight) is REJECTED");
+            ggml_free(ctx);
+        }
+        {
+            ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_tensor * x   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1152, 64); ggml_set_input(x);
+            ggml_tensor * w16 = ggml_new_tensor_1d(ctx, GGML_TYPE_F16, 1152);     ggml_set_input(w16);
+            ggml_tensor * n   = ggml_norm(ctx, x, 1e-6f);
+            ggml_tensor * m   = ggml_mul(ctx, n, w16);
+            ggml_set_output(m);
+            ggml_build_forward_expand(gf, m);
+
+            std::vector<htp_opnode> ops;
+            run_fuse_graph(gf, sess, ops);
+            check_vit(ops.size() >= 1 && ops[0].opcode == HTP_OP_NORM && ops[0].params[15] == HTP_NORM_VARIANT_NONE,
+                      "NORM + MUL(F16 weight) is REJECTED");
+            ggml_free(ctx);
+        }
+
+        // 7. MUL_MAT_ADD: ViT ffn_up 1D [4320,1,1,1] F32 bias accepted; [1,1,1,1] scalar & [144,1,1,1] sub-row rejected;
+        //    2D [4320,3888] residual still obeys strict HMX efficiency guard.
+        {
+            auto test_mm_add = [&](int64_t b_ne0, int64_t b_ne1, bool expect_fused, const char * label) {
+                ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+                ggml_context * ctx = ggml_init(ip);
+                ggml_cgraph * gf = ggml_new_graph(ctx);
+                weight_arena wa;
+                ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 1152, 4320);
+                wa.assign_weight(w, true);
+                ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1152, 3888); ggml_set_input(x);
+                ggml_tensor * b = (b_ne1 == 1)
+                    ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, b_ne0)
+                    : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, b_ne0, b_ne1);
+                ggml_set_input(b);
+                ggml_tensor * mm  = ggml_mul_mat(ctx, w, x);
+                ggml_tensor * out = ggml_add(ctx, mm, b);
+                ggml_set_output(out);
+                ggml_build_forward_expand(gf, out);
+
+                std::vector<htp_opnode> ops;
+                run_fuse_graph(gf, sess, ops);
+                const bool got_fused = (ops.size() == 1 && ops[0].opcode == HTP_OP_MUL_MAT_ADD);
+                check_vit(got_fused == expect_fused, label);
+                ggml_free(ctx);
+            };
+
+            test_mm_add(4320, 1,    true,  "MUL_MAT_ADD accepts 1D [4320,1,1,1] F32 ViT ffn_up bias");
+            test_mm_add(1,    1,    false, "MUL_MAT_ADD rejects [1,1,1,1] scalar broadcast");
+            test_mm_add(144,  1,    false, "MUL_MAT_ADD rejects [144,1,1,1] sub-row broadcast");
+            test_mm_add(4320, 3888, false, "MUL_MAT_ADD rejects 2D [4320,3888] residual when HMX efficiency shrinks");
+        }
+    }
+
+    // MiniCPM5 MoE router fusion contracts (SIGMOID + ADD(bias) + ARGSORT->VIEW + GET_ROWS + ROWNORM + SCALE)
+    std::printf("\nMiniCPM5 MoE router fusion contracts:\n");
+    {
+        auto check_mcpm5 = [&](bool cond, const char * msg) {
+            if (!cond) {
+                std::printf("  FAIL minicpm5-router: %s\n", msg);
+                failures++;
+            } else {
+                std::printf("  ok   minicpm5-router: %s\n", msg);
+            }
+        };
+
+        auto run_router_fuse = [](ggml_cgraph * gf, const ggml_hexagon_session & sess, std::vector<htp_opnode> & out_ops) {
+            out_ops.clear();
+            std::vector<uint32_t> out_flags;
+            ggml_gallocr_t galloc = ggml_gallocr_new(&g_mock_buft_htp);
+            GGML_ASSERT(ggml_gallocr_reserve(galloc, gf));
+            GGML_ASSERT(ggml_gallocr_alloc_graph(galloc, gf));
+            htp_fusion_tag_graph(gf);
+
+            auto try_router = [&]() {
+                if (out_ops.size() < 3) return;
+                const unsigned int start = out_ops.size() > 8u ? (unsigned int) (out_ops.size() - 8u) : 0u;
+                unsigned int sub_n = (unsigned int) out_ops.size() - start;
+                if (htp_fusion_try_fuse_moe_router(&sess, &out_ops[start], sub_n, &out_flags[start])) {
+                    out_ops.resize(start + sub_n);
+                    out_flags.resize(start + sub_n);
+                }
+            };
+
+            for (int i = 0; i < gf->n_nodes; ++i) {
+                ggml_tensor * n = gf->nodes[i];
+                if (ggml_is_empty(n) || ggml_op_is_empty(n->op)) {
+                    continue;
+                }
+                const htp_op_code opcode = htp_op_remap(n);
+                if (opcode == HTP_OP_INVALID) {
+                    continue;
+                }
+                htp_opnode op(opcode, n);
+                if (opcode != HTP_OP_CLAMP && opcode != HTP_OP_DIV) {
+                    if (!htp_kparams_solve(&sess, op)) {
+                        continue;
+                    }
+                }
+                if (!out_ops.empty() && htp_fusion_try_fuse(&sess, out_ops.back(), op)) {
+                    if (out_ops.back().opcode == HTP_OP_DIV) {
+                        try_router();
+                    }
+                    continue;
+                }
+                out_ops.push_back(std::move(op));
+                out_flags.push_back(0u);
+                if (out_ops.back().opcode == HTP_OP_DIV) {
+                    try_router();
+                }
+            }
+            ggml_gallocr_free(galloc);
+        };
+
+        ggml_hexagon_session sess;
+        sess.vtcm_size = 8u * 1024u * 1024u;
+        sess.n_hvx     = 8;
+        sess.n_hmx     = 1;
+
+        // 1. Positive: full MiniCPM5 prefill/verify chain (E=160, k=16, M=6 and M=512):
+        //    MUL_MAT(HMX) -> SIGMOID -> ADD(bias) -> ARGSORT->VIEW -> GET_ROWS -> SUM_ROWS+CLAMP+DIV -> SCALE
+        for (int64_t M : { int64_t(6), int64_t(512) }) {
+            ggml_init_params ip { 8u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            weight_arena wa;
+            ggml_tensor * w_inp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 160);
+            wa.assign_weight(w_inp, false);
+            ggml_tensor * cur   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, M); ggml_set_input(cur);
+            ggml_tensor * bias  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 160);
+            wa.assign_weight(bias, false);
+            ggml_tensor * logits = ggml_mul_mat(ctx, w_inp, cur);
+            ggml_tensor * probs  = ggml_sigmoid(ctx, logits);
+            ggml_tensor * sel_p  = ggml_add(ctx, probs, bias);
+            ggml_tensor * sel    = ggml_argsort_top_k(ctx, sel_p, 16);
+            ggml_tensor * w_raw  = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, 160, M), sel);
+            ggml_tensor * w_2d   = ggml_reshape_2d(ctx, w_raw, 16, M);
+            ggml_tensor * w_sum  = ggml_clamp(ctx, ggml_sum_rows(ctx, w_2d), 6.103515625e-5f, INFINITY);
+            ggml_tensor * w_norm = ggml_div(ctx, w_2d, w_sum);
+            ggml_tensor * w_out  = ggml_scale(ctx, ggml_reshape_3d(ctx, w_norm, 1, 16, M), 2.5f);
+            ggml_set_output(w_out);
+            ggml_build_forward_expand(gf, w_out);
+
+            std::vector<htp_opnode> ops;
+            run_router_fuse(gf, sess, ops);
+            const uint32_t exp_flags = HTP_ROUTER_FLAG_SIGMOID | HTP_ROUTER_FLAG_BIAS |
+                                       HTP_ROUTER_FLAG_NORM | HTP_ROUTER_FLAG_SCALE;
+            check_mcpm5(ops.size() == 2 &&
+                        ops[0].opcode == HTP_OP_MUL_MAT && ops[0].params[15] == HTP_MM_VARIANT_NONE &&
+                        ops[1].opcode == HTP_OP_TOP_K && ops[1].params[15] == HTP_SORT_VARIANT_MOE_ROUTER &&
+                        (uint32_t) ops[1].params[3] == exp_flags &&
+                        ops[1].inputs.size() == 2 && ops[1].outputs.size() == 2 &&
+                        ops[1].outputs[0] == sel && ops[1].outputs[1] == w_out,
+                        M == 6 ? "MiniCPM5 M=6 HMX router fuses to MUL_MAT + MOE_ROUTER[SIGMOID|BIAS|NORM|SCALE]"
+                               : "MiniCPM5 M=512 prefill router fuses to MUL_MAT + MOE_ROUTER[SIGMOID|BIAS|NORM|SCALE]");
+            ggml_free(ctx);
+        }
+
+        // 2. Positive: decode M=1 F32 gate_inp (HVX MUL_MAT[SIGMOID] + MOE_ROUTER[NO_SOFTMAX|BIAS|NORM|SCALE] -> 2 HTP ops),
+        //    M=1 pre-computed logits (CPU MUL_MAT -> 1 HTP op MOE_ROUTER[SIGMOID|BIAS|NORM|SCALE]),
+        //    AND Q8_0 tiled gate_inp (HVX MUL_MAT[SIGMOID] + MOE_ROUTER[NO_SOFTMAX|BIAS|NORM|SCALE] -> 2 HTP ops)
+        {
+            ggml_init_params ip { 8u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            weight_arena wa;
+            ggml_tensor * w_inp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 160);
+            wa.assign_weight(w_inp, false);
+            ggml_tensor * cur   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 1); ggml_set_input(cur);
+            ggml_tensor * bias  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 160);
+            wa.assign_weight(bias, false);
+            ggml_tensor * logits = ggml_mul_mat(ctx, w_inp, cur);
+            ggml_tensor * probs  = ggml_sigmoid(ctx, logits);
+            ggml_tensor * sel_p  = ggml_add(ctx, probs, bias);
+            ggml_tensor * sel    = ggml_argsort_top_k(ctx, sel_p, 16);
+            ggml_tensor * w_raw  = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, 160, 1), sel);
+            ggml_tensor * w_2d   = ggml_reshape_2d(ctx, w_raw, 16, 1);
+            ggml_tensor * w_sum  = ggml_clamp(ctx, ggml_sum_rows(ctx, w_2d), 6.103515625e-5f, INFINITY);
+            ggml_tensor * w_norm = ggml_div(ctx, w_2d, w_sum);
+            ggml_tensor * w_out  = ggml_scale(ctx, ggml_reshape_3d(ctx, w_norm, 1, 16, 1), 2.5f);
+            ggml_set_output(w_out);
+            ggml_build_forward_expand(gf, w_out);
+
+            std::vector<htp_opnode> ops;
+            run_router_fuse(gf, sess, ops);
+            const uint32_t exp_flags = HTP_ROUTER_FLAG_NO_SOFTMAX | HTP_ROUTER_FLAG_BIAS |
+                                       HTP_ROUTER_FLAG_NORM | HTP_ROUTER_FLAG_SCALE;
+            check_mcpm5(ops.size() == 2 &&
+                        ops[0].opcode == HTP_OP_MUL_MAT && ops[0].params[15] == HTP_MM_VARIANT_SIGMOID &&
+                        ops[1].opcode == HTP_OP_TOP_K && ops[1].params[15] == HTP_SORT_VARIANT_MOE_ROUTER &&
+                        (uint32_t) ops[1].params[3] == exp_flags &&
+                        ops[1].inputs.size() == 2 && ops[1].inputs[0] == probs && ops[1].inputs[1] == bias &&
+                        ops[1].outputs[0] == sel && ops[1].outputs[1] == w_out,
+                        "MiniCPM5 M=1 F32-gate_inp decode fuses to MUL_MAT[SIGMOID] + MOE_ROUTER[NO_SOFTMAX|BIAS|NORM|SCALE]");
+            ggml_free(ctx);
+        }
+        {
+            ggml_init_params ip { 8u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            weight_arena wa;
+            ggml_tensor * logits = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 160, 1); ggml_set_input(logits);
+            ggml_tensor * bias   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 160);
+            wa.assign_weight(bias, false);
+            ggml_tensor * probs  = ggml_sigmoid(ctx, logits);
+            ggml_tensor * sel_p  = ggml_add(ctx, probs, bias);
+            ggml_tensor * sel    = ggml_argsort_top_k(ctx, sel_p, 16);
+            ggml_tensor * w_raw  = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, 160, 1), sel);
+            ggml_tensor * w_2d   = ggml_reshape_2d(ctx, w_raw, 16, 1);
+            ggml_tensor * w_sum  = ggml_clamp(ctx, ggml_sum_rows(ctx, w_2d), 6.103515625e-5f, INFINITY);
+            ggml_tensor * w_norm = ggml_div(ctx, w_2d, w_sum);
+            ggml_tensor * w_out  = ggml_scale(ctx, ggml_reshape_3d(ctx, w_norm, 1, 16, 1), 2.5f);
+            ggml_set_output(w_out);
+            ggml_build_forward_expand(gf, w_out);
+
+            std::vector<htp_opnode> ops;
+            run_router_fuse(gf, sess, ops);
+            const uint32_t exp_flags = HTP_ROUTER_FLAG_SIGMOID | HTP_ROUTER_FLAG_BIAS |
+                                       HTP_ROUTER_FLAG_NORM | HTP_ROUTER_FLAG_SCALE;
+            check_mcpm5(ops.size() == 1 &&
+                        ops[0].opcode == HTP_OP_TOP_K && ops[0].params[15] == HTP_SORT_VARIANT_MOE_ROUTER &&
+                        (uint32_t) ops[0].params[3] == exp_flags &&
+                        ops[0].inputs.size() == 2 && ops[0].inputs[0] == logits && ops[0].inputs[1] == bias &&
+                        ops[0].outputs[0] == sel && ops[0].outputs[1] == w_out,
+                        "MiniCPM5 M=1 input-logits decode fuses to 1 MOE_ROUTER[SIGMOID|BIAS|NORM|SCALE]");
+            ggml_free(ctx);
+        }
+        {
+            ggml_init_params ip { 8u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            weight_arena wa;
+            ggml_tensor * w_inp = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 2048, 160);
+            wa.assign_weight(w_inp, true);
+            ggml_tensor * cur   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 1); ggml_set_input(cur);
+            ggml_tensor * bias  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 160);
+            wa.assign_weight(bias, false);
+            ggml_tensor * logits = ggml_mul_mat(ctx, w_inp, cur);
+            ggml_tensor * probs  = ggml_sigmoid(ctx, logits);
+            ggml_tensor * sel_p  = ggml_add(ctx, probs, bias);
+            ggml_tensor * sel    = ggml_argsort_top_k(ctx, sel_p, 16);
+            ggml_tensor * w_raw  = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, 160, 1), sel);
+            ggml_tensor * w_2d   = ggml_reshape_2d(ctx, w_raw, 16, 1);
+            ggml_tensor * w_sum  = ggml_clamp(ctx, ggml_sum_rows(ctx, w_2d), 6.103515625e-5f, INFINITY);
+            ggml_tensor * w_norm = ggml_div(ctx, w_2d, w_sum);
+            ggml_tensor * w_out  = ggml_scale(ctx, ggml_reshape_3d(ctx, w_norm, 1, 16, 1), 2.5f);
+            ggml_set_output(w_out);
+            ggml_build_forward_expand(gf, w_out);
+
+            std::vector<htp_opnode> ops;
+            run_router_fuse(gf, sess, ops);
+            const uint32_t exp_flags = HTP_ROUTER_FLAG_NO_SOFTMAX | HTP_ROUTER_FLAG_BIAS |
+                                       HTP_ROUTER_FLAG_NORM | HTP_ROUTER_FLAG_SCALE;
+            check_mcpm5(ops.size() == 2 &&
+                        ops[0].opcode == HTP_OP_MUL_MAT && ops[0].params[15] == HTP_MM_VARIANT_SIGMOID &&
+                        ops[1].opcode == HTP_OP_TOP_K && ops[1].params[15] == HTP_SORT_VARIANT_MOE_ROUTER &&
+                        (uint32_t) ops[1].params[3] == exp_flags &&
+                        ops[1].inputs.size() == 2 && ops[1].inputs[0] == probs && ops[1].inputs[1] == bias &&
+                        ops[1].outputs[0] == sel && ops[1].outputs[1] == w_out,
+                        "MiniCPM5 M=1 Q8_0 decode fuses to MUL_MAT[SIGMOID] + MOE_ROUTER[NO_SOFTMAX|BIAS|NORM|SCALE]");
+            ggml_free(ctx);
+        }
+
+        // 3. Negative: intervening VIEW between ADD and ARGSORT is REJECTED
+        {
+            ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_tensor * logits = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 160, 6); ggml_set_input(logits);
+            ggml_tensor * bias   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 160);    ggml_set_input(bias);
+            ggml_tensor * probs  = ggml_sigmoid(ctx, logits);
+            ggml_tensor * sel_p  = ggml_add(ctx, probs, bias);
+            ggml_tensor * sel_pv = ggml_view_2d(ctx, sel_p, 160, 6, sel_p->nb[1], 0);
+            ggml_tensor * sel    = ggml_argsort_top_k(ctx, sel_pv, 16);
+            ggml_tensor * w_raw  = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, 160, 6), sel);
+            ggml_tensor * w_2d   = ggml_reshape_2d(ctx, w_raw, 16, 6);
+            ggml_tensor * w_sum  = ggml_clamp(ctx, ggml_sum_rows(ctx, w_2d), 6.103515625e-5f, INFINITY);
+            ggml_tensor * w_norm = ggml_div(ctx, w_2d, w_sum);
+            ggml_set_output(w_norm);
+            ggml_build_forward_expand(gf, w_norm);
+
+            std::vector<htp_opnode> ops;
+            run_router_fuse(gf, sess, ops);
+            bool any_router = false;
+            for (const auto & o : ops) {
+                if (o.opcode == HTP_OP_TOP_K && o.params[15] == HTP_SORT_VARIANT_MOE_ROUTER) any_router = true;
+            }
+            check_mcpm5(!any_router && ops.size() >= 4,
+                        "MiniCPM5 intervening VIEW between ADD and ARGSORT is REJECTED");
+            ggml_free(ctx);
+        }
+
+        // 4. Negative: multi-use probs (3rd consumer) is REJECTED
+        {
+            ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_tensor * logits = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 160, 6); ggml_set_input(logits);
+            ggml_tensor * bias   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 160);    ggml_set_input(bias);
+            ggml_tensor * probs  = ggml_sigmoid(ctx, logits);
+            ggml_tensor * sel_p  = ggml_add(ctx, probs, bias);
+            ggml_tensor * sel    = ggml_argsort_top_k(ctx, sel_p, 16);
+            ggml_tensor * w_raw  = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, 160, 6), sel);
+            ggml_tensor * w_2d   = ggml_reshape_2d(ctx, w_raw, 16, 6);
+            ggml_tensor * w_sum  = ggml_clamp(ctx, ggml_sum_rows(ctx, w_2d), 6.103515625e-5f, INFINITY);
+            ggml_tensor * w_norm = ggml_div(ctx, w_2d, w_sum);
+            ggml_tensor * extra  = ggml_scale(ctx, probs, 1.5f);
+            ggml_set_output(w_norm);
+            ggml_set_output(extra);
+            ggml_build_forward_expand(gf, w_norm);
+            ggml_build_forward_expand(gf, extra);
+
+            std::vector<htp_opnode> ops;
+            run_router_fuse(gf, sess, ops);
+            bool any_router = false;
+            for (const auto & o : ops) {
+                if (o.opcode == HTP_OP_TOP_K && o.params[15] == HTP_SORT_VARIANT_MOE_ROUTER) any_router = true;
+            }
+            check_mcpm5(!any_router,
+                        "MiniCPM5 multi-use probs (3rd consumer) is REJECTED");
+            ggml_free(ctx);
+        }
+
+        // 5. Negative: wrong 2D bias shape is REJECTED
+        {
+            ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_tensor * logits = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 160, 6); ggml_set_input(logits);
+            ggml_tensor * bias2d = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 160, 6); ggml_set_input(bias2d);
+            ggml_tensor * probs  = ggml_sigmoid(ctx, logits);
+            ggml_tensor * sel_p  = ggml_add(ctx, probs, bias2d);
+            ggml_tensor * sel    = ggml_argsort_top_k(ctx, sel_p, 16);
+            ggml_tensor * w_raw  = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, 160, 6), sel);
+            ggml_tensor * w_2d   = ggml_reshape_2d(ctx, w_raw, 16, 6);
+            ggml_tensor * w_sum  = ggml_clamp(ctx, ggml_sum_rows(ctx, w_2d), 6.103515625e-5f, INFINITY);
+            ggml_tensor * w_norm = ggml_div(ctx, w_2d, w_sum);
+            ggml_set_output(w_norm);
+            ggml_build_forward_expand(gf, w_norm);
+
+            std::vector<htp_opnode> ops;
+            run_router_fuse(gf, sess, ops);
+            bool any_router = false;
+            for (const auto & o : ops) {
+                if (o.opcode == HTP_OP_TOP_K && o.params[15] == HTP_SORT_VARIANT_MOE_ROUTER) any_router = true;
+            }
+            check_mcpm5(!any_router,
+                        "MiniCPM5 2D bias shape is REJECTED");
+            ggml_free(ctx);
+        }
+
+        // 6. Negative: non-zero view_offs on ARGSORT view is REJECTED
+        {
+            ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_tensor * logits = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 160, 6); ggml_set_input(logits);
+            ggml_tensor * bias   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 160);    ggml_set_input(bias);
+            ggml_tensor * probs  = ggml_sigmoid(ctx, logits);
+            ggml_tensor * sel_p  = ggml_add(ctx, probs, bias);
+            ggml_tensor * as_out = ggml_argsort(ctx, sel_p, GGML_SORT_ORDER_DESC);
+            ggml_tensor * sel    = ggml_view_2d(ctx, as_out, 16, 6, as_out->nb[1], 16 * sizeof(int32_t));
+            ggml_tensor * w_raw  = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, 160, 6), sel);
+            ggml_tensor * w_2d   = ggml_reshape_2d(ctx, w_raw, 16, 6);
+            ggml_tensor * w_sum  = ggml_clamp(ctx, ggml_sum_rows(ctx, w_2d), 6.103515625e-5f, INFINITY);
+            ggml_tensor * w_norm = ggml_div(ctx, w_2d, w_sum);
+            ggml_set_output(w_norm);
+            ggml_build_forward_expand(gf, w_norm);
+
+            std::vector<htp_opnode> ops;
+            run_router_fuse(gf, sess, ops);
+            bool any_router = false;
+            for (const auto & o : ops) {
+                if (o.opcode == HTP_OP_TOP_K && o.params[15] == HTP_SORT_VARIANT_MOE_ROUTER) any_router = true;
+            }
+            check_mcpm5(!any_router,
+                        "MiniCPM5 non-zero view_offs on ARGSORT view is REJECTED");
+            ggml_free(ctx);
+        }
+
+        // 7. Negative: contiguous ARGSORT view with nb[1] == k * 4 (!= E * 4) is REJECTED
+        {
+            ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_tensor * logits = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 160, 6); ggml_set_input(logits);
+            ggml_tensor * bias   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 160);    ggml_set_input(bias);
+            ggml_tensor * probs  = ggml_sigmoid(ctx, logits);
+            ggml_tensor * sel_p  = ggml_add(ctx, probs, bias);
+            ggml_tensor * as_out = ggml_argsort(ctx, sel_p, GGML_SORT_ORDER_DESC);
+            ggml_tensor * sel    = ggml_view_2d(ctx, as_out, 16, 6, 16 * sizeof(int32_t), 0);
+            ggml_tensor * w_raw  = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, 160, 6), sel);
+            ggml_tensor * w_2d   = ggml_reshape_2d(ctx, w_raw, 16, 6);
+            ggml_tensor * w_sum  = ggml_clamp(ctx, ggml_sum_rows(ctx, w_2d), 6.103515625e-5f, INFINITY);
+            ggml_tensor * w_norm = ggml_div(ctx, w_2d, w_sum);
+            ggml_set_output(w_norm);
+            ggml_build_forward_expand(gf, w_norm);
+
+            std::vector<htp_opnode> ops;
+            run_router_fuse(gf, sess, ops);
+            bool any_router = false;
+            for (const auto & o : ops) {
+                if (o.opcode == HTP_OP_TOP_K && o.params[15] == HTP_SORT_VARIANT_MOE_ROUTER) any_router = true;
+            }
+            check_mcpm5(!any_router,
+                        "MiniCPM5 contiguous ARGSORT view (nb[1]=k*4 != E*4) is REJECTED");
+            ggml_free(ctx);
+        }
+
+        // 8. Negative: mismatched ARGSORT view stride nb[1] != E * 4 is REJECTED
+        {
+            ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_tensor * logits = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 160, 6); ggml_set_input(logits);
+            ggml_tensor * bias   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 160);    ggml_set_input(bias);
+            ggml_tensor * probs  = ggml_sigmoid(ctx, logits);
+            ggml_tensor * sel_p  = ggml_add(ctx, probs, bias);
+            ggml_tensor * as_out = ggml_argsort(ctx, sel_p, GGML_SORT_ORDER_DESC);
+            ggml_tensor * sel    = ggml_view_2d(ctx, as_out, 16, 6, 64 * sizeof(int32_t), 0);
+            ggml_tensor * w_raw  = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, 160, 6), sel);
+            ggml_tensor * w_2d   = ggml_reshape_2d(ctx, w_raw, 16, 6);
+            ggml_tensor * w_sum  = ggml_clamp(ctx, ggml_sum_rows(ctx, w_2d), 6.103515625e-5f, INFINITY);
+            ggml_tensor * w_norm = ggml_div(ctx, w_2d, w_sum);
+            ggml_set_output(w_norm);
+            ggml_build_forward_expand(gf, w_norm);
+
+            std::vector<htp_opnode> ops;
+            run_router_fuse(gf, sess, ops);
+            bool any_router = false;
+            for (const auto & o : ops) {
+                if (o.opcode == HTP_OP_TOP_K && o.params[15] == HTP_SORT_VARIANT_MOE_ROUTER) any_router = true;
+            }
+            check_mcpm5(!any_router,
+                        "MiniCPM5 mismatched ARGSORT view stride (nb[1]=64*4 != E*4) is REJECTED");
+            ggml_free(ctx);
+        }
+
+        // 9. Negative: in-place ggml_sigmoid_inplace (view_src != nullptr) is REJECTED
+        {
+            ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_tensor * logits = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 160, 6); ggml_set_input(logits);
+            ggml_tensor * bias   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 160);    ggml_set_input(bias);
+            ggml_tensor * probs  = ggml_sigmoid_inplace(ctx, logits);
+            ggml_tensor * sel_p  = ggml_add(ctx, probs, bias);
+            ggml_tensor * sel    = ggml_argsort_top_k(ctx, sel_p, 16);
+            ggml_tensor * w_raw  = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, 160, 6), sel);
+            ggml_tensor * w_2d   = ggml_reshape_2d(ctx, w_raw, 16, 6);
+            ggml_tensor * w_sum  = ggml_clamp(ctx, ggml_sum_rows(ctx, w_2d), 6.103515625e-5f, INFINITY);
+            ggml_tensor * w_norm = ggml_div(ctx, w_2d, w_sum);
+            ggml_set_output(w_norm);
+            ggml_build_forward_expand(gf, w_norm);
+
+            std::vector<htp_opnode> ops;
+            run_router_fuse(gf, sess, ops);
+            bool any_router = false;
+            for (const auto & o : ops) {
+                if (o.opcode == HTP_OP_TOP_K && o.params[15] == HTP_SORT_VARIANT_MOE_ROUTER) any_router = true;
+            }
+            check_mcpm5(!any_router,
+                        "MiniCPM5 in-place ggml_sigmoid_inplace (view_src != nullptr) is REJECTED");
+            ggml_free(ctx);
+        }
+    }
+
+    // QSA gallocr fusion contracts:
+    //   1. index_k_proj + index_q_proj -> HTP_OP_MUL_MAT_NX (T=1 HVX & T=6 HMX)
+    //   2. 4K (1024) / 8K (1984) / 16K (4032) QSA Lightning Indexer (UNIT_WEIGHTS|MASK_F32):
+    //      GGML_GALLOCR_FUSION_LAYOUT=0 aliases SUM_ROWS onto Q (misses), =1 hits 100%
+    //   3. QSA block_topk 10->1 HTP_TOP_K_MASK_BLOCK_PICK at 4K/8K/16K:
+    //      GGML_GALLOCR_FUSION_LAYOUT=0 aliases ADD onto sc_in at 16K (misses), =1 hits 100%
+    {
+        std::printf("\nQSA gallocr fusion contracts (MUL_MAT_NX + 4K/8K/16K LIGHTNING_INDEXER + BLOCK_PICK):\n");
+        auto check_qsa = [&](bool cond, const char * msg) {
+            if (!cond) {
+                std::printf("  FAIL qsa-gallocr: %s\n", msg);
+                failures++;
+            } else {
+                std::printf("  ok   qsa-gallocr: %s\n", msg);
+            }
+        };
+
+        struct qsa_gallocr_res {
+            int n_mmnx    = 0;
+            int n_lid     = 0;
+            int n_lid_add = 0;
+            int n_bp      = 0;
+        };
+
+        auto run_qsa_gallocr = [&](int64_t n_kv, int64_t n_tps, bool use_block_topk, bool layout_on) -> qsa_gallocr_res {
+            setenv("GGML_GALLOCR_FUSION_LAYOUT", layout_on ? "1" : "0", 1);
+            const int prev_arch = opt_arch;
+            const size_t prev_nhvx = opt_nhvx;
+            const int prev_li = opt_li_select;
+            opt_arch = 79;
+            opt_nhvx = 6;
+            opt_li_select = 2;
+            opt_opfusion = 1;
+
+            ggml_hexagon_session sess{};
+            sess.vtcm_size = 8u * 1024u * 1024u;
+            sess.n_hvx     = 6;
+            sess.n_hmx     = 1;
+
+            const int64_t idx_dim  = 128;
+            const int64_t n_idx_h  = 4;
+            const int64_t r        = 4;
+            const int64_t n_embd   = 2048;
+            const int64_t n_blocks = (n_kv + r - 1) / r;
+            const int64_t width    = 2051;
+            const int64_t k_blk    = (width + r - 1) / r + 1;
+
+            ggml_init_params gp = { 32u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(gp);
+            ggml_cgraph * gf   = ggml_new_graph_custom(ctx, 512, false);
+
+            auto make_ext = [&](ggml_tensor * t, bool tiled_weight) {
+                g_next_vaddr = (g_next_vaddr + 4095ULL) & ~4095ULL;
+                t->data = reinterpret_cast<void *>(g_next_vaddr);
+                g_next_vaddr += ((ggml_nbytes(t) + 4095u) & ~size_t(4095u)) + 4096u;
+                if (tiled_weight) {
+                    ggml_hexagon_tensor_set_flags(t, HTP_TENSOR_TILED | HTP_TENSOR_WEIGHT);
+                }
+                return t;
+            };
+
+            ggml_tensor * cur       = make_ext(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tps), false);
+            ggml_tensor * wk_idx    = make_ext(ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_embd, idx_dim), true);
+            ggml_tensor * wq_idx    = make_ext(ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_embd, idx_dim * n_idx_h), true);
+            ggml_tensor * q_norm    = make_ext(ggml_new_tensor_1d(ctx, GGML_TYPE_F32, idx_dim), false);
+            ggml_tensor * inp_pos   = make_ext(ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4 * n_tps), false);
+            ggml_tensor * blk_k     = make_ext(ggml_new_tensor_2d(ctx, GGML_TYPE_F16, idx_dim, n_blocks + 1), false);
+            ggml_tensor * bias      = make_ext(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_blocks, n_tps, 1), false);
+            ggml_tensor * kq_mask   = make_ext(ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, n_tps, 1, 1), false);
+            ggml_tensor * blk_cells = make_ext(ggml_new_tensor_2d(ctx, GGML_TYPE_I32, r * n_blocks, 1), false);
+            ggml_tensor * pick_idx  = make_ext(ggml_new_tensor_2d(ctx, GGML_TYPE_I32, width, n_tps), false);
+            ggml_set_name(pick_idx, "qsa_block_pick_idx");
+            ggml_tensor * zero_f32  = make_ext(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, 1, 1, 1), false);
+            ggml_tensor * cell_blk  = make_ext(ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_kv, 1), false);
+
+            int sections[4] = { 16, 16, 16, 16 };
+            ggml_tensor * k_raw = ggml_mul_mat(ctx, wk_idx, cur);
+            ggml_tensor * q_raw = ggml_mul_mat(ctx, wq_idx, cur);
+            ggml_build_forward_expand(gf, k_raw);
+            ggml_build_forward_expand(gf, q_raw);
+
+            ggml_tensor * q = ggml_reshape_3d(ctx, q_raw, idx_dim, n_idx_h, n_tps);
+            q = ggml_mul(ctx, ggml_rms_norm(ctx, q, 1e-6f), q_norm);
+            q = ggml_rope_multi(ctx, q, inp_pos, nullptr, idx_dim, sections,
+                                GGML_ROPE_TYPE_MROPE, 4096, 10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+
+            ggml_tensor * pooled  = ggml_view_3d(ctx, blk_k, idx_dim, n_blocks, 1, blk_k->nb[1], blk_k->nb[2], 0);
+            ggml_tensor * q_cont  = ggml_cont(ctx, q);
+            ggml_tensor * q_flat  = ggml_reshape_3d(ctx, q_cont, idx_dim, n_idx_h * n_tps, 1);
+            ggml_tensor * score   = ggml_mul_mat(ctx, pooled, q_flat);
+            score = ggml_reshape_4d(ctx, score, n_blocks, n_idx_h, n_tps, 1);
+            score = ggml_relu_inplace(ctx, score);
+            score = ggml_cont(ctx, ggml_permute(ctx, score, 1, 0, 2, 3));
+            score = ggml_sum_rows(ctx, score);
+            score = ggml_reshape_3d(ctx, score, n_blocks, n_tps, 1);
+            score = ggml_add(ctx, score, bias);
+
+            ggml_tensor * final_out = nullptr;
+            if (use_block_topk) {
+                ggml_tensor * top_blk        = ggml_top_k(ctx, score, (int) k_blk);
+                ggml_tensor * sc_3d          = ggml_reshape_3d(ctx, score, 1, n_blocks, n_tps);
+                ggml_tensor * top_blk_2d     = ggml_reshape_2d(ctx, top_blk, k_blk, n_tps);
+                ggml_tensor * top_scores     = ggml_reshape_2d(ctx, ggml_get_rows(ctx, sc_3d, top_blk_2d), k_blk, n_tps);
+                ggml_tensor * order          = ggml_argsort(ctx, top_scores, GGML_SORT_ORDER_DESC);
+                ggml_tensor * top_blk_3d     = ggml_reshape_3d(ctx, top_blk, 1, k_blk, n_tps);
+                ggml_tensor * top_blk_sorted = ggml_reshape_1d(ctx, ggml_get_rows(ctx, top_blk_3d, order), k_blk * n_tps);
+                ggml_tensor * blk_cells_2d   = ggml_reshape_2d(ctx, blk_cells, r, n_blocks);
+                ggml_tensor * cand_cells     = ggml_reshape_3d(ctx, ggml_get_rows(ctx, blk_cells_2d, top_blk_sorted), 1, k_blk * r, n_tps);
+                ggml_tensor * tk             = ggml_get_rows(ctx, cand_cells, pick_idx);
+                ggml_tensor * top_k          = ggml_reshape_4d(ctx, ggml_reshape_3d(ctx, tk, width, n_tps, 1), width, n_tps, 1, 1);
+                ggml_build_forward_expand(gf, top_k);
+
+                ggml_tensor * kq_mask_all = ggml_fill(ctx, kq_mask, -INFINITY);
+                kq_mask_all = ggml_view_4d(ctx, kq_mask_all, 1, kq_mask_all->ne[0], kq_mask_all->ne[1], 1,
+                                           kq_mask_all->nb[0], kq_mask_all->nb[1], kq_mask_all->nb[2], 0);
+                ggml_tensor * top_k_3d    = ggml_view_4d(ctx, top_k, top_k->ne[0], top_k->ne[1], 1, 1,
+                                                         top_k->nb[1], top_k->nb[2], top_k->nb[3], 0);
+                ggml_tensor * zeros_base  = ggml_repeat_4d(ctx, zero_f32, 1, top_k_3d->ne[0], top_k_3d->ne[1], 1);
+                ggml_build_forward_expand(gf, zeros_base);
+                ggml_tensor * zeros = ggml_fill(ctx, zeros_base, 0.0f);
+                ggml_tensor * km    = ggml_set_rows(ctx, kq_mask_all, zeros, top_k_3d);
+                km = ggml_view_4d(ctx, km, km->ne[1], km->ne[2], 1, 1, km->nb[2], km->nb[3], km->nb[3], 0);
+                final_out = ggml_add_inplace(ctx, km, kq_mask);
+            } else {
+                ggml_tensor * exp = ggml_get_rows(ctx, ggml_cont(ctx, ggml_permute(ctx, score, 1, 0, 2, 3)), cell_blk);
+                exp = ggml_cont(ctx, ggml_permute(ctx, exp, 1, 0, 2, 3));
+                exp = ggml_add_inplace(ctx, exp, ggml_reshape_3d(ctx, ggml_cast(ctx, kq_mask, GGML_TYPE_F32), n_kv, n_tps, 1));
+                final_out = ggml_cont(ctx, ggml_top_k(ctx, exp, width));
+            }
+            ggml_build_forward_expand(gf, final_out);
+
+            ggml_backend_buffer_type bt = make_mock_buft(mock_buft_name_htp);
+            ggml_gallocr_t ga = ggml_gallocr_new(&bt);
+            ggml_gallocr_alloc_graph(ga, gf);
+
+            htp_fusion_tag_graph(gf);
+            std::vector<htp_opnode> ops;
+            for (int i = 0; i < gf->n_nodes; ++i) {
+                ggml_tensor * t = gf->nodes[i];
+                if (!t || ggml_op_is_empty(t->op) || t->op == GGML_OP_VIEW ||
+                    t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE) {
+                    continue;
+                }
+                const htp_op_code opc = htp_op_remap(t);
+                if (opc == HTP_OP_INVALID) continue;
+                htp_opnode n(opc, t);
+                if (!htp_kparams_solve(&sess, n)) continue;
+                if (!ops.empty() && htp_fusion_try_fuse(&sess, ops.back(), n)) continue;
+                ops.push_back(std::move(n));
+                auto rw = [&](auto fn, unsigned win) {
+                    const unsigned n_all = (unsigned) ops.size();
+                    const unsigned st    = n_all > win ? n_all - win : 0u;
+                    unsigned sub         = n_all - st;
+                    std::vector<uint32_t> fl(sub, 0u);
+                    if (fn(&sess, ops.data() + st, sub, fl.data())) {
+                        ops.resize(st + sub);
+                        return true;
+                    }
+                    return false;
+                };
+                if (ops.back().opcode == HTP_OP_SUM_ROWS) {
+                    rw(htp_fusion_try_fuse_qsa_lightning_indexer, 5u);
+                } else if (ops.back().opcode == HTP_OP_ADD) {
+                    if (!rw(htp_fusion_try_fuse_top_k_mask, 12u)) {
+                        rw(htp_fusion_try_fuse_qsa_expand_add, 5u);
+                    }
+                }
+            }
+
+            qsa_gallocr_res res{};
+            for (const auto & o : ops) {
+                if (o.opcode == HTP_OP_MUL_MAT_NX) res.n_mmnx++;
+                if (o.opcode == HTP_OP_LIGHTNING_INDEXER) {
+                    res.n_lid++;
+                    if (o.kparams<htp_lid_kernel_params>()->flags & HTP_LID_FLAG_MASK_F32) {
+                        res.n_lid_add++;
+                    }
+                }
+                if (o.opcode == HTP_OP_TOP_K_MASK &&
+                    (o.kparams<htp_top_k_mask_kernel_params>()->flags & HTP_TOP_K_MASK_BLOCK_PICK)) {
+                    res.n_bp++;
+                }
+            }
+
+            ggml_gallocr_free(ga);
+            ggml_free(ctx);
+            opt_arch = prev_arch;
+            opt_nhvx = prev_nhvx;
+            opt_li_select = prev_li;
+            return res;
+        };
+
+        for (int64_t n_kv : { (int64_t) 4096, (int64_t) 7936, (int64_t) 16128 }) {
+            for (int64_t T : { (int64_t) 1, (int64_t) 6 }) {
+                for (bool btk : { false, true }) {
+                    const auto before = run_qsa_gallocr(n_kv, T, btk, false);
+                    const auto after  = run_qsa_gallocr(n_kv, T, btk, true);
+                    char msg[160];
+                    std::snprintf(msg, sizeof(msg),
+                                  "n_kv=%lld T=%lld btk=%d: mmnx=%d lid+add=%d->%d bp=%d->%d",
+                                  (long long) n_kv, (long long) T, (int) btk,
+                                  after.n_mmnx, before.n_lid_add, after.n_lid_add, before.n_bp, after.n_bp);
+                    const bool ok = (after.n_mmnx == 1) &&
+                                    (after.n_lid == 1) &&
+                                    (after.n_lid_add == 1) &&
+                                    (!btk || after.n_bp == 1);
+                    check_qsa(ok, msg);
+                }
+            }
+        }
+        unsetenv("GGML_GALLOCR_FUSION_LAYOUT");
+    }
 
     if (failures > 0) {
         std::printf("\nFAILED (%d check(s))\n", failures);

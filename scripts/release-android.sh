@@ -6,9 +6,11 @@
 #   2. verify versionCode / versionName and the v2+v3 signature
 #   3. enforce the MobiInfer-Android-v<versionName>.apk name
 #   4. create the git tag and push it to GitCode
-#   5. create the GitCode release and upload the APK + SHA256SUMS
-#      (optionally mirror the same assets to the GitHub release)
-#   6. publish update.json (GitCode -> Chengdu -> GitHub) and mirror the APK
+#   5. create the GitCode release and upload the APK + SHA256SUMS, and
+#      mirror the same assets + update.json to the GitHub release
+#      (enabled by default when pushing; pass --no-github to opt out)
+#   6. publish update.json (GitCode -> mirror -> GitHub) with fail-closed
+#      dual-channel mirror validation for both release and debug channels
 #
 # The App reads update.json from the endpoint baked into the build (see the
 # updateManifestUrl property in app/build.gradle.kts) at most once a day and
@@ -20,21 +22,35 @@
 #
 # Options:
 #   --tag <tag>            Release tag (default: v<versionName>)
-#   --apk <path>           Use an existing APK instead of building
-#   --notes-file <path>    Release notes (default: generated one-liner)
+#   --apk <path>           Use an existing release APK instead of building
+#   --debug-apk <path>     Use an existing debug APK instead of building
+#                          (implies --with-debug)
+#   --notes-file <path>    Chinese release notes (default: generated one-liner)
+#   --notes-en-file <path> English release notes for update.json notes.en
+#                          (default: falls back to notes.zh)
 #   --min-supported <code> versionCode below which the update is mandatory
-#   --prerelease           Mark the GitCode release as a pre-release
-#   --no-build             Do not run gradle (requires --apk or a fresh build)
-#   --with-debug           Also build a debug APK and publish the "debug"
-#                          channel (GitCode + Chengdu)
-#   --with-github          Also create/update the GitHub release and upload
-#                          release + debug assets there
+#   --prerelease           Mark the GitCode/GitHub release as a pre-release
+#   --no-build             Do not run gradle (requires --apk / --debug-apk or
+#                          fresh build outputs)
+#   --with-debug           Also publish the "debug" channel (builds debug APK
+#                          unless --debug-apk or --no-build is set)
+#   --no-github            Skip creating/updating the GitHub release and
+#                          uploading APKs + update.json there (enabled by
+#                          default when pushing)
+#   --with-github          Enable creating/updating the GitHub release and
+#                          uploading release + debug APKs + update.json there
+#                          (default when pushing; kept for compatibility)
 #   --replace              Re-upload assets when the release already exists
 #                          (refused by default: published versions are immutable)
 #   --no-verify            Skip the post-publish download/checksum checks
-#   --no-push              Do not create/push the tag, touch GitCode or publish
-#                          update.json (implies --no-chengdu unless --chengdu)
+#   --no-push              Do not create/push the tag, touch GitCode/GitHub,
+#                          or publish update.json (implies --no-github unless
+#                          --with-github, and skips static-host mirror unless
+#                          explicitly enabled)
 #   --no-chengdu           Do not upload the APK / update.json to Chengdu
+#   --no-mirror-apk        Omit static-host APK URLs from update.json and skip
+#                          uploading APKs to the static host (still deploys
+#                          update.json when static-host deploy is active)
 #   --chengdu              Publish to Chengdu even together with --no-push
 #   --allow-dirty          Tag HEAD even if the working tree has changes
 #   --allow-unpinned-cert  Skip the CERT_SHA256 signer-identity check
@@ -76,18 +92,23 @@ fi
 
 TAG=""
 APK=""
+DEBUG_APK_SRC=""
 NOTES_FILE=""
+NOTES_EN_FILE=""
 MIN_SUPPORTED=0
 DO_BUILD=1
+DO_DEBUG_BUILD=1
 DO_PUSH=1
 DO_CHENGDU=1
+DO_MIRROR_APK=1
 CHENGDU_EXPLICIT=0
 ALLOW_DIRTY=0
 PRERELEASE=0
 REPLACE=0
 VERIFY=1
 DO_DEBUG=0
-DO_GITHUB=0
+DO_GITHUB=1
+GITHUB_EXPLICIT=0
 ALLOW_UNPINNED=0
 
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
@@ -111,34 +132,55 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --tag)           TAG=${2:?}; shift 2 ;;
         --apk)           APK=${2:?}; DO_BUILD=0; shift 2 ;;
+        --debug-apk)     DEBUG_APK_SRC=${2:?}; DO_DEBUG=1; DO_DEBUG_BUILD=0; shift 2 ;;
         --notes-file)    NOTES_FILE=${2:?}; shift 2 ;;
+        --notes-en-file) NOTES_EN_FILE=${2:?}; shift 2 ;;
         --min-supported) MIN_SUPPORTED=${2:?}; shift 2 ;;
         --prerelease)    PRERELEASE=1; shift ;;
-        --no-build)      DO_BUILD=0; shift ;;
-        --no-push)       DO_PUSH=0; (( CHENGDU_EXPLICIT )) || DO_CHENGDU=0; shift ;;
+        --no-build)      DO_BUILD=0; DO_DEBUG_BUILD=0; shift ;;
+        --no-push)
+            DO_PUSH=0
+            (( CHENGDU_EXPLICIT )) || DO_CHENGDU=0
+            (( GITHUB_EXPLICIT )) || DO_GITHUB=0
+            shift
+            ;;
         --no-chengdu)    DO_CHENGDU=0; shift ;;
+        --no-mirror-apk) DO_MIRROR_APK=0; shift ;;
         --chengdu)       DO_CHENGDU=1; CHENGDU_EXPLICIT=1; shift ;;
         --allow-dirty)   ALLOW_DIRTY=1; shift ;;
         --allow-unpinned-cert) ALLOW_UNPINNED=1; shift ;;
         --replace)       REPLACE=1; shift ;;
         --no-verify)     VERIFY=0; shift ;;
         --with-debug)    DO_DEBUG=1; shift ;;
-        --with-github)   DO_GITHUB=1; shift ;;
+        --no-github)     DO_GITHUB=0; GITHUB_EXPLICIT=0; shift ;;
+        --with-github)   DO_GITHUB=1; GITHUB_EXPLICIT=1; shift ;;
         -h|--help)       usage; exit 0 ;;
         *)               die "unknown option: $1 (try --help)" ;;
     esac
 done
 
-if [[ -z "$PUBLIC_BASE" ]]; then
+if (( DO_CHENGDU )) && [[ -z "$PUBLIC_BASE" ]]; then
     die "PUBLIC_BASE is unset; copy scripts/release.local.env.example to scripts/release.local.env"
+fi
+if [[ -n "$NOTES_FILE" && ! -f "$NOTES_FILE" ]]; then
+    die "notes file not found: $NOTES_FILE"
+fi
+if [[ -n "$NOTES_EN_FILE" && ! -f "$NOTES_EN_FILE" ]]; then
+    die "English notes file not found: $NOTES_EN_FILE"
+fi
+if [[ -n "$APK" && ! -f "$APK" ]]; then
+    die "APK not found: $APK"
+fi
+if [[ -n "$DEBUG_APK_SRC" && ! -f "$DEBUG_APK_SRC" ]]; then
+    die "debug APK not found: $DEBUG_APK_SRC"
 fi
 if (( DO_PUSH )) && [[ -z "$GITCODE_REPO" ]]; then
     die "GITCODE_REPO is unset (scripts/release.local.env)"
 fi
 if (( DO_GITHUB )); then
     (( DO_PUSH )) || die "--with-github requires pushing (drop --no-push)"
-    [[ -n "$GITHUB_REPO" ]] || die "GITHUB_REPO is unset and origin is not a GitHub remote"
-    command -v gh >/dev/null || die "--with-github needs the gh CLI"
+    [[ -n "$GITHUB_REPO" ]] || die "GITHUB_REPO is unset and origin is not a GitHub remote (pass --no-github to skip GitHub release)"
+    command -v gh >/dev/null || die "GitHub release publishing needs the gh CLI (install gh or pass --no-github)"
 fi
 if (( DO_CHENGDU )); then
     [[ -n "$CHENGDU_HOST" ]] || die "CHENGDU_HOST is unset (scripts/release.local.env)"
@@ -208,7 +250,7 @@ fi
 
 mkdir -p "$DIST"
 DIST_APK="$DIST/MobiInfer-Android-v$VERSION_NAME.apk"
-cp -f "$APK" "$DIST_APK"
+[[ "$APK" -ef "$DIST_APK" ]] || cp -f "$APK" "$DIST_APK"
 sha=$(sha256_of "$DIST_APK")
 size=$(size_of "$DIST_APK")
 ( cd "$DIST" && printf '%s  %s\n' "$sha" "$(basename "$DIST_APK")" > SHA256SUMS )
@@ -299,11 +341,13 @@ fi
 DEBUG_SHA=""
 DEBUG_SIZE=""
 if (( DO_DEBUG )); then
-    log "building debug channel APK"
-    ( cd "$APP_DIR" && ./gradlew :app:assembleDebug )
+    if (( DO_DEBUG_BUILD )); then
+        log "building debug channel APK"
+        ( cd "$APP_DIR" && ./gradlew :app:assembleDebug )
+    fi
 
-    src_debug="$APP_DIR/app/build/outputs/apk/debug/app-debug.apk"
-    [[ -f "$src_debug" ]] || die "no debug APK at $src_debug"
+    src_debug=${DEBUG_APK_SRC:-$APP_DIR/app/build/outputs/apk/debug/app-debug.apk}
+    [[ -f "$src_debug" ]] || die "debug APK not found: $src_debug"
 
     debug_badging=$("$AAPT2" dump badging "$src_debug")
     debug_code=$(sed -nE "s/.*versionCode='([0-9]+)'.*/\1/p" <<<"$debug_badging" | head -1)
@@ -312,19 +356,17 @@ if (( DO_DEBUG )); then
         || die "debug APK versionCode $debug_code != $VERSION_CODE"
     [[ "$debug_name" == "$VERSION_NAME-debug" ]] \
         || die "debug APK versionName $debug_name != $VERSION_NAME-debug"
+    "$APKSIGNER" verify --verbose "$src_debug" >/dev/null 2>&1 \
+        || die "debug APK signature invalid"
 
     DEBUG_APK="$DIST/MobiInfer-Android-v$VERSION_NAME-debug.apk"
-    cp -f "$src_debug" "$DEBUG_APK"
+    [[ "$src_debug" -ef "$DEBUG_APK" ]] || cp -f "$src_debug" "$DEBUG_APK"
     DEBUG_SHA=$(sha256_of "$DEBUG_APK")
     DEBUG_SIZE=$(size_of "$DEBUG_APK")
     log "debug APK $DEBUG_APK ($DEBUG_SIZE bytes, sha256 $DEBUG_SHA)"
 
     if (( DO_PUSH )); then
         gc release upload "$TAG" "$DEBUG_APK" -R "$GITCODE_REPO"
-    fi
-    if (( DO_CHENGDU )); then
-        scp -F "${HOME}/.ssh/config" -o BatchMode=yes \
-            "$DEBUG_APK" "$CHENGDU_HOST:$CHENGDU_WEBROOT/apk/"
     fi
     if (( DO_GITHUB )); then
         gh release upload "$TAG" "$DEBUG_APK" -R "$GITHUB_REPO" --clobber
@@ -335,71 +377,169 @@ fi
 
 GITCODE_URL=""
 [[ -n "$GITCODE_REPO" ]] && GITCODE_URL="https://gitcode.com/$GITCODE_REPO/releases/download/$TAG/MobiInfer-Android-v$VERSION_NAME.apk"
-CHENGDU_URL="$PUBLIC_BASE/apk/MobiInfer-Android-v$VERSION_NAME.apk"
+CHENGDU_URL=""
+if (( DO_CHENGDU && DO_MIRROR_APK )) && [[ -n "$PUBLIC_BASE" ]]; then
+    CHENGDU_URL="$PUBLIC_BASE/apk/MobiInfer-Android-v$VERSION_NAME.apk"
+fi
 GITHUB_URL=""
 [[ -n "$GITHUB_REPO" ]] && GITHUB_URL="https://github.com/$GITHUB_REPO/releases/download/$TAG/MobiInfer-Android-v$VERSION_NAME.apk"
 GITHUB_DEBUG_URL=""
 [[ -n "$GITHUB_REPO" ]] && GITHUB_DEBUG_URL="https://github.com/$GITHUB_REPO/releases/download/$TAG/MobiInfer-Android-v$VERSION_NAME-debug.apk"
 GITCODE_DEBUG_URL=""
 [[ -n "$GITCODE_REPO" ]] && GITCODE_DEBUG_URL="https://gitcode.com/$GITCODE_REPO/releases/download/$TAG/MobiInfer-Android-v$VERSION_NAME-debug.apk"
-CHENGDU_DEBUG_URL="$PUBLIC_BASE/apk/MobiInfer-Android-v$VERSION_NAME-debug.apk"
+CHENGDU_DEBUG_URL=""
+if (( DO_CHENGDU && DO_MIRROR_APK )) && [[ -n "$PUBLIC_BASE" ]]; then
+    CHENGDU_DEBUG_URL="$PUBLIC_BASE/apk/MobiInfer-Android-v$VERSION_NAME-debug.apk"
+fi
 
 NOTES_ZH="MobiInfer-Android $TAG"
 if [[ -n "$NOTES_FILE" && -f "$NOTES_FILE" ]]; then
     NOTES_ZH=$(sed '1{/^## /d;}' "$NOTES_FILE" | sed '/./,$!d')
 fi
+NOTES_EN="$NOTES_ZH"
+if [[ -n "$NOTES_EN_FILE" && -f "$NOTES_EN_FILE" ]]; then
+    NOTES_EN=$(sed '1{/^## /d;}' "$NOTES_EN_FILE" | sed '/./,$!d')
+fi
 
 UPDATE_JSON="$DIST/update.json"
+UPDATE_JSON_TMP="$DIST/.update.json.tmp.$$"
+trap 'rm -f "${UPDATE_JSON_TMP:-}"' EXIT
 VERSION_CODE="$VERSION_CODE" VERSION_NAME="$VERSION_NAME" MIN_SUPPORTED="$MIN_SUPPORTED" \
-SHA256="$sha" SIZE="$size" NOTES_ZH="$NOTES_ZH" \
+SHA256="$sha" SIZE="$size" NOTES_ZH="$NOTES_ZH" NOTES_EN="$NOTES_EN" \
+GITCODE_REPO="$GITCODE_REPO" GITHUB_REPO="$GITHUB_REPO" \
 GITCODE_URL="$GITCODE_URL" CHENGDU_URL="$CHENGDU_URL" GITHUB_URL="$GITHUB_URL" \
 DEBUG_ENABLED="$DO_DEBUG" DEBUG_SHA256="$DEBUG_SHA" DEBUG_SIZE="$DEBUG_SIZE" \
 GITCODE_DEBUG_URL="$GITCODE_DEBUG_URL" CHENGDU_DEBUG_URL="$CHENGDU_DEBUG_URL" \
 GITHUB_DEBUG_URL="$GITHUB_DEBUG_URL" \
-python3 - > "$UPDATE_JSON" <<'PY'
-import json, os, sys
+python3 - > "$UPDATE_JSON_TMP" <<'PY'
+import json, os, re, sys
 from datetime import datetime, timezone
+from urllib.parse import urlparse
 
 env = os.environ
+HEX64 = re.compile(r"^[0-9a-f]{64}$")
+
+def validate_urls(label, urls):
+    if not urls:
+        raise ValueError(f"{label} must be non-empty")
+    seen = set()
+    for u in urls:
+        parsed = urlparse(u)
+        if parsed.scheme != "https" or not parsed.netloc:
+            raise ValueError(f"{label} contains non-HTTPS URL: {u!r}")
+        if u in seen:
+            raise ValueError(f"{label} contains duplicate URL: {u!r}")
+        seen.add(u)
+
+version_code = int(env["VERSION_CODE"])
+version_name = env["VERSION_NAME"]
+min_supported = int(env["MIN_SUPPORTED"])
+sha256 = env["SHA256"]
+size_bytes = int(env["SIZE"])
+notes_zh = env["NOTES_ZH"]
+notes_en = env["NOTES_EN"]
+
+if version_code <= 0:
+    raise ValueError(f"versionCode must be > 0, got {version_code}")
+if not version_name:
+    raise ValueError("versionName must be non-empty")
+if min_supported < 0:
+    raise ValueError(f"minSupportedVersionCode must be >= 0, got {min_supported}")
+if not HEX64.match(sha256):
+    raise ValueError(f"sha256 must be 64 lowercase hex chars, got {sha256!r}")
+if size_bytes <= 0:
+    raise ValueError(f"sizeBytes must be > 0, got {size_bytes}")
+if not notes_zh.strip() or not notes_en.strip():
+    raise ValueError("notes.zh and notes.en must be non-empty")
+
+apk_urls = [u for u in (env["GITCODE_URL"], env["CHENGDU_URL"], env["GITHUB_URL"]) if u]
+validate_urls("apkUrls", apk_urls)
+
+has_dual = bool(env.get("GITCODE_REPO") and env.get("GITHUB_REPO"))
+if has_dual:
+    if apk_urls[0] != env["GITCODE_URL"]:
+        raise ValueError(f"dual-channel invariant failed: apkUrls[0] must be GitCode, got {apk_urls!r}")
+    if env["GITHUB_URL"] not in apk_urls:
+        raise ValueError(f"dual-channel invariant failed: GitHub URL missing from apkUrls: {apk_urls!r}")
+
 doc = {
-    "versionCode": int(env["VERSION_CODE"]),
-    "versionName": env["VERSION_NAME"],
-    "minSupportedVersionCode": int(env["MIN_SUPPORTED"]),
-    "apkUrls": [u for u in (env["GITCODE_URL"], env["CHENGDU_URL"], env["GITHUB_URL"]) if u],
-    "sha256": env["SHA256"],
-    "sizeBytes": int(env["SIZE"]),
+    "versionCode": version_code,
+    "versionName": version_name,
+    "minSupportedVersionCode": min_supported,
+    "apkUrls": apk_urls,
+    "sha256": sha256,
+    "sizeBytes": size_bytes,
     "publishedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    "notes": {"zh": env["NOTES_ZH"], "en": env["NOTES_ZH"]},
+    "notes": {"zh": notes_zh, "en": notes_en},
 }
+
 if env.get("DEBUG_ENABLED") == "1":
+    dbg_sha = env["DEBUG_SHA256"]
+    dbg_size = int(env["DEBUG_SIZE"])
+    if not HEX64.match(dbg_sha):
+        raise ValueError(f"debug.sha256 must be 64 lowercase hex chars, got {dbg_sha!r}")
+    if dbg_size <= 0:
+        raise ValueError(f"debug.sizeBytes must be > 0, got {dbg_size}")
+    dbg_urls = [u for u in (env["GITCODE_DEBUG_URL"], env["CHENGDU_DEBUG_URL"], env["GITHUB_DEBUG_URL"]) if u]
+    validate_urls("debug.apkUrls", dbg_urls)
+    if has_dual:
+        if dbg_urls[0] != env["GITCODE_DEBUG_URL"]:
+            raise ValueError(f"dual-channel invariant failed: debug.apkUrls[0] must be GitCode, got {dbg_urls!r}")
+        if env["GITHUB_DEBUG_URL"] not in dbg_urls:
+            raise ValueError(f"dual-channel invariant failed: GitHub URL missing from debug.apkUrls: {dbg_urls!r}")
+    rel_hosts = [urlparse(u).netloc for u in apk_urls]
+    dbg_hosts = [urlparse(u).netloc for u in dbg_urls]
+    if dbg_hosts != rel_hosts:
+        raise ValueError(f"mirror order mismatch: apkUrls hosts {rel_hosts!r} != debug.apkUrls hosts {dbg_hosts!r}")
     doc["debug"] = {
-        "versionCode": int(env["VERSION_CODE"]),
-        "versionName": env["VERSION_NAME"] + "-debug",
-        "apkUrls": [u for u in (env["GITCODE_DEBUG_URL"], env["CHENGDU_DEBUG_URL"], env["GITHUB_DEBUG_URL"]) if u],
-        "sha256": env["DEBUG_SHA256"],
-        "sizeBytes": int(env["DEBUG_SIZE"]),
+        "versionCode": version_code,
+        "versionName": version_name + "-debug",
+        "apkUrls": dbg_urls,
+        "sha256": dbg_sha,
+        "sizeBytes": dbg_size,
     }
+
 json.dump(doc, sys.stdout, ensure_ascii=False, indent=2)
 print()
 PY
+mv -f "$UPDATE_JSON_TMP" "$UPDATE_JSON"
 
 log "update.json"
 cat "$UPDATE_JSON"
+
+if (( DO_GITHUB && DO_PUSH )); then
+    log "uploading update.json to GitHub release $TAG"
+    gh release upload "$TAG" "$UPDATE_JSON" -R "$GITHUB_REPO" --clobber
+fi
 
 # ---------------------------------------------------------------- Chengdu
 
 if (( DO_CHENGDU )); then
     log "deploying to $CHENGDU_HOST"
     scp_opts=(-F "${HOME}/.ssh/config" -o BatchMode=yes)
-    ssh "${scp_opts[@]}" "$CHENGDU_HOST" "mkdir -p '$CHENGDU_WEBROOT/apk'"
-    scp "${scp_opts[@]}" "$DIST_APK" "$DIST/SHA256SUMS" \
-        "$CHENGDU_HOST:$CHENGDU_WEBROOT/apk/"
+    if (( DO_MIRROR_APK )); then
+        ssh "${scp_opts[@]}" "$CHENGDU_HOST" "mkdir -p '$CHENGDU_WEBROOT/apk'"
+        scp "${scp_opts[@]}" "$DIST_APK" "$DIST/SHA256SUMS" \
+            "$CHENGDU_HOST:$CHENGDU_WEBROOT/apk/"
+        if (( DO_DEBUG )); then
+            scp "${scp_opts[@]}" "$DEBUG_APK" "$CHENGDU_HOST:$CHENGDU_WEBROOT/apk/"
+        fi
+    else
+        ssh "${scp_opts[@]}" "$CHENGDU_HOST" "mkdir -p '$CHENGDU_WEBROOT'"
+    fi
     scp "${scp_opts[@]}" "$UPDATE_JSON" "$CHENGDU_HOST:$CHENGDU_WEBROOT/update.json"
 
-    remote_sha=$(ssh "${scp_opts[@]}" "$CHENGDU_HOST" \
-        "sha256sum '$CHENGDU_WEBROOT/apk/$(basename "$DIST_APK")'" | cut -d' ' -f1)
-    [[ "$remote_sha" == "$sha" ]] || die "uploaded APK hash mismatch on $CHENGDU_HOST"
-    log "Chengdu hash verified"
+    if (( DO_MIRROR_APK )); then
+        remote_sha=$(ssh "${scp_opts[@]}" "$CHENGDU_HOST" \
+            "sha256sum '$CHENGDU_WEBROOT/apk/$(basename "$DIST_APK")'" | cut -d' ' -f1)
+        [[ "$remote_sha" == "$sha" ]] || die "uploaded APK hash mismatch on $CHENGDU_HOST"
+        if (( DO_DEBUG )); then
+            remote_dbg_sha=$(ssh "${scp_opts[@]}" "$CHENGDU_HOST" \
+                "sha256sum '$CHENGDU_WEBROOT/apk/$(basename "$DEBUG_APK")'" | cut -d' ' -f1)
+            [[ "$remote_dbg_sha" == "$DEBUG_SHA" ]] || die "uploaded debug APK hash mismatch on $CHENGDU_HOST"
+        fi
+        log "mirror APK hash verified"
+    fi
 fi
 
 # ---------------------------------------------------------------- verify public URLs
@@ -430,16 +570,25 @@ if (( VERIFY )); then
         if (( DO_DEBUG )); then
             verify_sha "$GITHUB_DEBUG_URL" "$DEBUG_SHA"
         fi
+        gh_manifest_url="https://github.com/$GITHUB_REPO/releases/download/$TAG/update.json"
+        gh_manifest_code=$(curl -fsSL --max-time 30 "$gh_manifest_url" \
+            | python3 -c 'import json, sys; print(json.load(sys.stdin)["versionCode"])')
+        [[ "$gh_manifest_code" == "$VERSION_CODE" ]] \
+            || die "GitHub update.json advertises $gh_manifest_code, expected $VERSION_CODE"
+        log "ok $gh_manifest_url"
     fi
     if (( DO_CHENGDU )); then
-        verify_sha "$CHENGDU_URL"
-        if (( DO_DEBUG )); then
-            verify_sha "$CHENGDU_DEBUG_URL" "$DEBUG_SHA"
+        if (( DO_MIRROR_APK )); then
+            verify_sha "$CHENGDU_URL"
+            if (( DO_DEBUG )); then
+                verify_sha "$CHENGDU_DEBUG_URL" "$DEBUG_SHA"
+            fi
         fi
         manifest_code=$(curl -fsS --max-time 30 "$PUBLIC_BASE/update.json" \
             | python3 -c 'import json, sys; print(json.load(sys.stdin)["versionCode"])')
         [[ "$manifest_code" == "$VERSION_CODE" ]] \
             || die "update.json advertises $manifest_code, expected $VERSION_CODE"
+        log "ok $PUBLIC_BASE/update.json"
     fi
 
     if [[ -n "$GITHUB_URL" ]] && (( DO_PUSH || DO_CHENGDU )) \
@@ -449,6 +598,7 @@ if (( VERIFY )); then
 fi
 
 log "done"
-printf '  APK      %s\n' "$GITCODE_URL"
-printf '  manifest %s/update.json\n' "$PUBLIC_BASE"
+[[ -n "$GITCODE_URL" ]] && printf '  APK      %s\n' "$GITCODE_URL"
+[[ -n "$GITHUB_URL" ]]  && printf '  GitHub   %s\n' "$GITHUB_URL"
+[[ -n "$PUBLIC_BASE" ]] && printf '  manifest %s/update.json\n' "$PUBLIC_BASE"
 printf '  local    %s\n' "$DIST_APK"

@@ -2338,6 +2338,26 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_SLOT_BANK"));
     add_opt(common_arg(
+        {"--residual-proj"}, "FNAME",
+        "path to low-rank residual projection .safetensors file (y' = y - s*scale * B(B^T y))",
+        [](common_params & params, const std::string & value) {
+            params.residual_proj_path = value;
+        }
+    ).set_env("LLAMA_RESIDUAL_PROJ_PATH"));
+    add_opt(common_arg(
+        {"--residual-proj-scale"}, "SCALE",
+        "runtime strength multiplier for --residual-proj (default: 1.0; 0.0 disables)",
+        [](common_params & params, const std::string & value) {
+            char * end = nullptr;
+            errno = 0;
+            const float parsed = std::strtof(value.c_str(), &end);
+            if (errno != 0 || end == value.c_str() || *end != '\0' || !std::isfinite(parsed)) {
+                throw std::invalid_argument("residual-proj-scale must be a finite number");
+            }
+            params.residual_proj_scale = parsed;
+        }
+    ).set_env("LLAMA_RESIDUAL_PROJ_SCALE"));
+    add_opt(common_arg(
         {"--moe-k-prefill"}, "N",
         "MoE top-k during prompt eval (default: model metadata). experts must still match training K",
         [](common_params & params, int value) {
@@ -3676,6 +3696,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         ),
         [](common_params & params, const std::string & value) {
             params.speculative.draft.cache_type_k = kv_cache_type_from_str(value);
+            params.speculative.draft.cache_type_k_explicit = true;
         }
     ).set_env("LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_K"));
     add_opt(common_arg(
@@ -3689,6 +3710,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         ),
         [](common_params & params, const std::string & value) {
             params.speculative.draft.cache_type_v = kv_cache_type_from_str(value);
+            params.speculative.draft.cache_type_v_explicit = true;
         }
     ).set_env("LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_V"));
     add_opt(common_arg(
@@ -3724,6 +3746,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format("number of tokens to draft for speculative decoding (default: %d)", params.speculative.draft.n_max),
         [](common_params & params, int value) {
             params.speculative.draft.n_max = value;
+            params.speculative.draft.n_max_explicit = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MAX"));
     add_opt(common_arg(

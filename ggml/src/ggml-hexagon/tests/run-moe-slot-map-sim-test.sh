@@ -120,6 +120,8 @@ struct htp_context {
     struct htp_mdev_info mdev;
     struct work_queue *  hvx_queue;
     dma_queue *          dma[10];
+    void *               ddr_spad_base;
+    size_t               ddr_spad_size;
 };
 
 struct htp_ops_context {

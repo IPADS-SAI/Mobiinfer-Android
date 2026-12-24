@@ -1,0 +1,129 @@
+package com.mobiinfer.demo
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Assume
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+import java.io.IOException
+import java.nio.file.Files
+
+class DownloadCleanupHelperTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    @Test
+    fun handlesHttp416AndStaleOversizedTmpResumeDecisions() {
+        assertEquals(
+            DownloadCleanupHelper.Range416Action.COMPLETE_AS_IS,
+            DownloadCleanupHelper.decideHttp416Action(
+                localTmpBytes = 1024L,
+                serverContentRangeTotal = 1024L,
+                expectedBytes = 1024L
+            )
+        )
+        assertEquals(
+            DownloadCleanupHelper.Range416Action.RESET_AND_RETRY,
+            DownloadCleanupHelper.decideHttp416Action(
+                localTmpBytes = 2048L,
+                serverContentRangeTotal = 1024L,
+                expectedBytes = 1024L
+            )
+        )
+        assertEquals(
+            DownloadCleanupHelper.Range416Action.RESET_AND_RETRY,
+            DownloadCleanupHelper.decideHttp416Action(
+                localTmpBytes = 1024L,
+                serverContentRangeTotal = null,
+                expectedBytes = 1024L
+            )
+        )
+        assertEquals(
+            DownloadCleanupHelper.Range416Action.RESET_AND_RETRY,
+            DownloadCleanupHelper.decideHttp416Action(
+                localTmpBytes = 0L,
+                serverContentRangeTotal = 0L
+            )
+        )
+        assertEquals(
+            DownloadCleanupHelper.Range416Action.RESET_AND_RETRY,
+            DownloadCleanupHelper.decideHttp416Action(
+                localTmpBytes = 1024L,
+                serverContentRangeTotal = 1024L,
+                expectedBytes = 2048L
+            )
+        )
+
+        assertTrue(DownloadCleanupHelper.shouldResetStaleTmpBeforeResume(5000L, 4096L))
+        assertFalse(DownloadCleanupHelper.shouldResetStaleTmpBeforeResume(4096L, 4096L))
+        assertFalse(DownloadCleanupHelper.shouldResetStaleTmpBeforeResume(1024L, 4096L))
+        assertFalse(DownloadCleanupHelper.shouldResetStaleTmpBeforeResume(5000L, null))
+    }
+
+    @Test
+    fun recognizesOutOfSpaceErrorsAcrossWrappedCauses() {
+        assertTrue(DownloadCleanupHelper.isOutOfSpaceError(IOException("write failed: ENOSPC (No space left on device)")))
+        assertTrue(
+            DownloadCleanupHelper.isOutOfSpaceError(
+                RuntimeException("stream failed", IOException("No space left on device"))
+            )
+        )
+        assertFalse(DownloadCleanupHelper.isOutOfSpaceError(IOException("Connection timed out")))
+        assertFalse(DownloadCleanupHelper.isOutOfSpaceError(null))
+    }
+
+    @Test
+    fun cleansOnlyOrphanedTmpAndPartFilesWhenIdleAndProtectsInstalledModelsAndSymlinks() {
+        val modelsRoot = tempFolder.newFolder("models")
+        val updatesRoot = tempFolder.newFolder("updates")
+        val outsideDir = tempFolder.newFolder("outside")
+
+        val qwenDir = File(modelsRoot, "qwen4/models").apply { mkdirs() }
+        val installedGguf = File(qwenDir, "qwen4.gguf").apply { writeBytes(ByteArray(128)) }
+        val manifest = File(qwenDir, "SHA256SUMS").apply { writeText("abc  qwen4.gguf\n") }
+        val orphanTmp = File(qwenDir, "layer_000.bin.tmp").apply { writeBytes(ByteArray(512)) }
+        val orphanPart = File(updatesRoot, "update.apk.part").apply { writeBytes(ByteArray(256)) }
+        val outsideTarget = File(outsideDir, "important.tmp").apply { writeBytes(ByteArray(100)) }
+
+        try {
+            Files.createSymbolicLink(File(qwenDir, "escape.tmp").toPath(), outsideTarget.toPath())
+        } catch (_: UnsupportedOperationException) {
+            Assume.assumeTrue("Symlinks unsupported", false)
+        } catch (_: SecurityException) {
+            Assume.assumeTrue("Symlinks denied", false)
+        }
+
+        val roots = listOf(modelsRoot, updatesRoot)
+        val before = DownloadCleanupHelper.scanIncompleteFiles(roots)
+        assertEquals(2, before.fileCount)
+        assertEquals(768L, before.totalBytes)
+
+        // While a download is active, cleanup MUST refuse to delete anything.
+        val blocked = DownloadCleanupHelper.cleanIncompleteFiles(roots, isDownloadActive = true)
+        assertEquals(DownloadCleanupHelper.CleanupResult.BlockedDownloadActive, blocked)
+        assertTrue(orphanTmp.exists())
+        assertTrue(orphanPart.exists())
+
+        // Once idle, only in-root .tmp/.part files are removed.
+        val cleaned = DownloadCleanupHelper.cleanIncompleteFiles(roots, isDownloadActive = false)
+            as DownloadCleanupHelper.CleanupResult.Cleaned
+        assertEquals(2, cleaned.deletedFiles)
+        assertEquals(768L, cleaned.reclaimedBytes)
+        assertFalse(orphanTmp.exists())
+        assertFalse(orphanPart.exists())
+
+        // Installed model files, SHA256SUMS, and outside symlink target MUST remain intact.
+        assertTrue(installedGguf.exists())
+        assertTrue(manifest.exists())
+        assertTrue(outsideTarget.exists())
+
+        val after = DownloadCleanupHelper.scanIncompleteFiles(roots)
+        assertFalse(after.hasFiles)
+        assertEquals(0, after.fileCount)
+        assertEquals(0L, after.totalBytes)
+    }
+}

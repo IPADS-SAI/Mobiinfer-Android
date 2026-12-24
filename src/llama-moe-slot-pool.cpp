@@ -18,6 +18,7 @@ struct paging_base_plan {
     int32_t rows = 1;
     int32_t n_expert_used = 0;
     int32_t prefetch_slots = 0;
+    bool    live_union = false;
     int64_t required_slots = 0;
     int32_t base_chunks = 1;
 };
@@ -51,6 +52,7 @@ struct paging_pager_request {
     int32_t n_expert_used = 0;
     int32_t n_expert = 0;
     int32_t prefetch_slots = 0;
+    bool    live_union = false;
     int64_t hot_age = 0;
     int32_t grow_burst = 1;
     int64_t grow_floor_kb = 0;
@@ -82,25 +84,27 @@ struct paging_pager_plan {
 }
 
 paging_base_plan make_paging_base_plan(int32_t rows, int32_t n_expert_used,
-        int32_t n_expert, int32_t prefetch_slots, int32_t slots_per_chunk) {
+        int32_t n_expert, int32_t prefetch_slots, int32_t slots_per_chunk,
+        bool live_union = false) {
     paging_base_plan plan;
     plan.rows = std::max<int32_t>(1, rows);
     plan.n_expert_used = n_expert_used;
     plan.prefetch_slots = prefetch_slots;
+    plan.live_union = live_union;
     plan.required_slots = llama_moe::chunk_required_base_slots(
-            plan.rows, n_expert_used, n_expert, prefetch_slots);
+            plan.rows, n_expert_used, n_expert, prefetch_slots, live_union);
     plan.base_chunks = llama_moe::chunk_base_chunks_for(
-            slots_per_chunk, plan.rows, n_expert_used, n_expert, prefetch_slots);
+            slots_per_chunk, plan.rows, n_expert_used, n_expert, prefetch_slots, live_union);
     return plan;
 }
 
 bool auto_paging_layers_supported(const std::vector<paging_layer_input> & enabled_layers,
         int32_t auto_slots, int32_t auto_k8, int32_t auto_rows, int32_t auto_top,
-        int32_t n_expert, int32_t prefetch_slots) {
+        int32_t n_expert, int32_t prefetch_slots, bool live_union = false) {
     for (const auto & layer : enabled_layers) {
         if (layer.width != 88 || !layer.has_tiled_path ||
                 !llama_moe::chunk_geometry_has_growth_page(layer.width, auto_slots,
-                        auto_k8, auto_rows, auto_top, n_expert, prefetch_slots)) {
+                        auto_k8, auto_rows, auto_top, n_expert, prefetch_slots, live_union)) {
             return false;
         }
     }
@@ -135,8 +139,8 @@ void validate_paging_mode(const paging_mode_constraints & c, const llama_moe_env
     if (const char * bad_slab = env.first_incompatible_slab_env()) {
         reject_chunk_paging(std::string("incompatible with ") + bad_slab);
     }
-    if (c.arch != LLM_ARCH_QWEN35MOE && c.arch != LLM_ARCH_QWEN4EXP) {
-        reject_chunk_paging("requires the qwen35moe/qwen4exp decode layout (3 split families)");
+    if (const char * arch_err = llama_moe::moe_chunk_paging_arch_rejection(c.arch)) {
+        reject_chunk_paging(arch_err);
     }
 }
 
@@ -186,7 +190,8 @@ void validate_paging_base_capacity(const paging_layout_plan & layout,
         const paging_base_plan & base, int32_t chunk_slots,
         int32_t & out_base_chunks) {
     out_base_chunks = base.base_chunks;
-    const int64_t need = base.required_slots - (int64_t) base.prefetch_slots;
+    const int32_t pf_reserve = base.live_union ? 0 : base.prefetch_slots;
+    const int64_t need = base.required_slots - (int64_t) pf_reserve;
     if (base.base_chunks > layout.chunks_per_layer - 1) {
         reject_chunk_paging(format("rows=%d × n_expert_used=%d needs %lld slots/layer "
                 "(worst-case union %lld + prefetch reserve %d), but the window only has "
@@ -195,7 +200,7 @@ void validate_paging_base_capacity(const paging_layout_plan & layout,
                 "LLAMA_MOE_WINDOW_MAX_ROWS / LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH",
                 (int) base.rows, (int) base.n_expert_used,
                 (long long) base.required_slots, (long long) need,
-                (int) base.prefetch_slots, (int) layout.chunks_per_layer,
+                (int) pf_reserve, (int) layout.chunks_per_layer,
                 (int) chunk_slots, (int) (layout.chunks_per_layer * chunk_slots),
                 (int) base.base_chunks));
     }
@@ -206,7 +211,7 @@ void validate_paging_base_capacity(const paging_layout_plan & layout,
                 "%lld; chunk paging cannot cover this batch width",
                 (int) base.rows, (int) base.n_expert_used,
                 (long long) base.required_slots, (long long) need,
-                (int) base.prefetch_slots, (long long) base_slots));
+                (int) pf_reserve, (long long) base_slots));
     }
 }
 
@@ -287,13 +292,15 @@ paging_pager_plan build_paging_pager_plan(const paging_pager_request & in) {
     cfg.slots_per_chunk = in.slots_per_chunk;
     cfg.max_resident_chunks = 0;
     cfg.hot_age = in.hot_age;
-    // P1：base chunk 数由批宽推导（rows × top_k + 预读保留位）。
-    // 0 = 让 pager 按 required_base_slots() 自己推导。
-    cfg.base_chunks = 0;
+    // P1: pass the validated runtime base chunk count so chunk_pager matches
+    // chunk_paging_base_chunks (including MAX_MAPS resident-capacity preservation
+    // under live_union). 0 falls back to chunk_pager auto-derivation.
+    cfg.base_chunks = in.base_chunks;
     cfg.rows = in.rows;
     cfg.n_expert_used = in.n_expert_used;
     cfg.n_expert = in.n_expert;
     cfg.prefetch_slots = in.prefetch_slots;
+    cfg.live_union = in.live_union;
     cfg.grow_burst = in.grow_burst;
     cfg.grow_floor_kb = in.grow_floor_kb;
 
@@ -421,13 +428,14 @@ void llama_moe_slot_runtime::impl::chunk_paging_init_config() {
             !layers[il].tiled.path.empty() });
     }
 
+    const bool paging_live_union = env.live_union && prefetch_unified && matmul_split == 0;
     if (default_global) {
         const int32_t auto_slots = env.chunk_slots(true);
         const int32_t auto_k8 = k8_backings;
         const int32_t auto_rows = std::max<int32_t>(1, window_max_rows);
         const int32_t auto_top = (int32_t) model.hparams.n_expert_used;
         default_global = auto_paging_layers_supported(enabled_layers, auto_slots,
-                auto_k8, auto_rows, auto_top, n_expert, prefetch_slots);
+                auto_k8, auto_rows, auto_top, n_expert, prefetch_slots, paging_live_union);
         if (env.has_legacy_paging_blocker()) {
             default_global = false;
         }
@@ -437,7 +445,7 @@ void llama_moe_slot_runtime::impl::chunk_paging_init_config() {
             const int32_t auto_map_reserve = env.chunk_map_reserve();
             const int32_t auto_pool_chunks = env.chunk_pool_chunks(true);
             const auto auto_base = make_paging_base_plan(
-                    auto_rows, auto_top, n_expert, prefetch_slots, auto_slots);
+                    auto_rows, auto_top, n_expert, prefetch_slots, auto_slots, paging_live_union);
             if (auto_layers > 0 &&
                     llama_moe::auto_paging_byte_gate_applies(
                             default_global, env.global_pool) &&
@@ -519,16 +527,53 @@ void llama_moe_slot_runtime::impl::chunk_paging_init_config() {
     //   这与 decode-cache 路径的既有 floor 公式一致（k8_pick_victim）：
     //     floor = prefetch_slots + pins + min(rows*top_k, n_expert)
     //   paging 下 pins 恒为 0（managed 被 reject），故保留位 = prefetch_slots。
-    const auto base = make_paging_base_plan(
-            window_max_rows, n_used, n_expert, prefetch_slots, chunk_slots);
+    // When live_union is active with unified LRU under chunk_paging, runtime
+    // live_union_admit yields in-flight prefetch whenever |U| > avail + evictable.
+    // Omit static +prefetch_slots from the required base floor and bound
+    // window_max_rows to the maximum guaranteed base capacity (chunks - 1) * chunk_slots.
+    if (paging_live_union) {
+        live_union_active = true;
+        const int32_t max_base_slots = std::max<int32_t>(1, layout.chunks_per_layer - 1) * chunk_slots;
+        const int32_t rows_want = std::max(1, env.window_max_rows);
+        const int32_t lu_rows = llama_moe::live_union_max_rows(rows_want, n_used, n_expert, max_base_slots);
+        if (lu_rows != window_max_rows) {
+            moe_log("chunk-paging: live-union resolved window_max_rows %d -> %d (max_base=%d slots, chunks=%d×%d)",
+                    (int) window_max_rows, (int) lu_rows, (int) max_base_slots,
+                    (int) layout.chunks_per_layer, (int) chunk_slots);
+            window_max_rows = lu_rows;
+        }
+    }
+    chunk_paging_max_maps = env.chunk_max_maps();
+    chunk_paging_map_reserve = env.chunk_map_reserve();
+    chunk_paging_pool_chunks = env.chunk_pool_chunks(default_global);
+    auto base = make_paging_base_plan(
+            window_max_rows, n_used, n_expert, prefetch_slots, chunk_slots, paging_live_union);
+    if (paging_live_union) {
+        const auto pf_base = make_paging_base_plan(
+                window_max_rows, n_used, n_expert, prefetch_slots, chunk_slots, false);
+        const int32_t n_pl = (int32_t) chunk_paging_layers.size();
+        if (llama_moe::chunk_live_union_should_keep_pf_base(
+                n_pl, layout.chunks_per_layer, base.base_chunks, pf_base.base_chunks,
+                chunk_paging_max_maps, chunk_paging_map_reserve, chunk_paging_pool_chunks,
+                chunk_paging_budget_mb, chunk_paging_budget_chunks_cfg)) {
+            const int64_t growth_maps = std::max<int64_t>(0,
+                    (int64_t) chunk_paging_max_maps - chunk_paging_map_reserve - n_pl);
+            const int64_t total = (int64_t) n_pl * layout.chunks_per_layer;
+            const int64_t lu_eff = std::min(total, (int64_t) n_pl * base.base_chunks + growth_maps);
+            const int64_t pf_eff = std::min(total, (int64_t) n_pl * pf_base.base_chunks + growth_maps);
+            moe_log("chunk-paging: live-union keeping base_chunks=%d (instead of %d) under MAX_MAPS=%d "
+                    "to preserve resident cap %lld -> %lld chunks",
+                    (int) pf_base.base_chunks, (int) base.base_chunks, (int) chunk_paging_max_maps,
+                    (long long) lu_eff, (long long) pf_eff);
+            base = pf_base;
+        }
+    }
     validate_paging_base_capacity(layout, base, chunk_slots, chunk_paging_base_chunks);
     chunk_paging_ops_max = env.chunk_ops_max(default_global);
     chunk_paging_grow_burst = env.chunk_grow_burst(default_global);
-    chunk_paging_max_maps = env.chunk_max_maps();
     chunk_paging_test_no_tick_grow = llama_moe::env::live_test_no_tick_grow();
     chunk_paging_test_force_shortage = llama_moe::env::live_test_force_chunk_shortage();
     chunk_paging_test_fail_pool_publish = env.test_fail_pool_publish;
-    chunk_paging_pool_chunks = env.chunk_pool_chunks(default_global);
     chunk_paging_pool_churn = env.chunk_pool_churn;
     chunk_paging_global_pool = default_global && !env.global_pool_present ? chunk_paging_pool_chunks > 0 : env.global_pool;
     chunk_pool_share_slots = env.chunk_pool_share_slots_present ? env.chunk_pool_share_slots : (default_global && chunk_paging_global_pool);
@@ -553,14 +598,10 @@ void llama_moe_slot_runtime::impl::chunk_paging_init_config() {
         reject_chunk_paging("LLAMA_MOE_GLOBAL_POOL=1 requires LLAMA_MOE_CHUNK_POOL_CHUNKS>0");
     }
     chunk_paging_pool_debug = env.chunk_pool_debug;
-    chunk_paging_release_compact_plan = env.chunk_pool_release_compact_plan;
-    chunk_paging_release_compact_budget = env.chunk_pool_release_compact_budget;
-    chunk_paging_release_compact_hot_age = env.chunk_pool_release_compact_hot_age;
     chunk_paging_pool_trim = env.chunk_pool_trim ||
             (default_global && chunk_pool_share_slots && !env.chunk_pool_trim_present);
     chunk_paging_pool_unmap_only = env.chunk_pool_unmap_only;
     chunk_paging_pool_dormant = env.chunk_pool_dormant_trim();
-    chunk_paging_map_reserve = env.chunk_map_reserve();
     chunk_pool_floor = env.chunk_pool_floor();
     chunk_paging_tick_ms = env.chunk_tick_ms(default_global);
     chunk_paging_grow_floor_kb = (int64_t) env.chunk_grow_floor_mb() * 1024;
@@ -570,7 +611,8 @@ void llama_moe_slot_runtime::impl::chunk_paging_init_config() {
                "(headroom growth must know how much memory it may use)");
     }
     {
-        chunk_paging_watermarks_explicit = !env.chunk_grow_high_mb_raw.empty() || !env.chunk_shrink_low_mb_raw.empty();
+        chunk_paging_shrink_low_explicit = !env.chunk_shrink_low_mb_raw.empty();
+        chunk_paging_grow_high_explicit  = !env.chunk_grow_high_mb_raw.empty();
         chunk_paging_prealloc = env.chunk_prealloc;
         chunk_paging_progressive_boot = env.chunk_progressive_boot;
         chunk_paging_boot_window = env.chunk_boot_window();
@@ -732,11 +774,12 @@ bool llama_moe_slot_runtime::impl::make_pool_entry(chunk_pool_entry & pc, int32_
 /// 压力 release：把一个**空闲**池 chunk unmap+free，真正把内存还回 OS。
 /// 只处理 owner==-1（已在 free 栈里）的 chunk；floor 以下不动。
 size_t llama_moe_slot_runtime::impl::trim_chunk_pool_one(int32_t preferred_idx) {
-    if (!chunk_paging_pool_trim || chunk_pool_ledger.free.empty()) return 0;
+    if (!chunk_paging_pool_trim) return 0;
     if (decode_active.load(std::memory_order_relaxed) != 0) return 0;
     lookahead.drain();
     drain_prefill_workers(true);
     release_pf_delta_pool();
+    if (chunk_pool_ledger.free.empty()) return 0;
     if (chunk_pool_alive <= chunk_pool_floor) return 0;
     int32_t free_pos = -1;
     if (preferred_idx >= 0) {
@@ -1144,18 +1187,6 @@ void llama_moe_slot_runtime::impl::init_chunk_pool(int64_t pressure_reserve_kib)
     chunk_pool_ledger.free.reserve((size_t) total_target);
     global_pressure = chunk_pool_share_slots && chunk_paging_pool_trim &&
                       (env.global_pressure_present ? env.global_pressure : default_global);
-    if (env.test_reclaim_mode_present) {
-        reclaim_experiment = env.test_reclaim_mode;
-        if (!chunk_pool_share_slots || (reclaim_experiment != "mixed-drop" &&
-            reclaim_experiment != "mixed-keep" && reclaim_experiment != "temperature-drop"))
-            throw std::runtime_error("invalid reclaim experiment configuration");
-        FILE * f = !env.test_classes_path.empty() ? fopen(env.test_classes_path.c_str(), "rb") : nullptr;
-        reclaim_classes.resize(layers.size() * (size_t)n_expert);
-        if (!f) throw std::runtime_error("missing expert temperature classes");
-        const bool ok = fread(reclaim_classes.data(), 1, reclaim_classes.size(), f) == reclaim_classes.size() && fgetc(f) == EOF;
-        fclose(f);
-        if (!ok) throw std::runtime_error("incorrect expert class file size");
-    }
     if (chunk_pool_share_slots) {
         for (int32_t il : chunk_paging_layers) {
             auto & st = layers[(size_t) il];
@@ -1171,11 +1202,11 @@ void llama_moe_slot_runtime::impl::init_chunk_pool(int64_t pressure_reserve_kib)
                 if (entry == entries.end()) throw std::runtime_error("chunk-pool: missing packed family");
                 st.shared_pack_order[i] = (size_t) (entry - entries.begin());
             }
-            if (reclaim_experiment == "temperature-drop") st.placement_classes = &reclaim_classes[(size_t)il*n_expert];
-            // Preserve the worst simultaneous decode union and pending
-            // prefetch capacity while lending holes from any base group.
-            const int64_t floor = std::min<int64_t>(n_expert,
-                    (int64_t) window_max_rows * model.hparams.n_expert_used) + prefetch_slots;
+            // Preserve the worst simultaneous decode union (plus pending
+            // prefetch capacity when live_union is inactive) while lending holes from any base group.
+            const int64_t floor = llama_moe::chunk_required_base_slots(
+                    window_max_rows, (int32_t) model.hparams.n_expert_used, n_expert,
+                    prefetch_slots, live_union_active && prefetch_unified);
             st.spare_base_slots.store((int32_t) std::max<int64_t>(0, pager->base_slots() - floor));
             for (int32_t g = 0; g < pager->base_chunks(); ++g) {
                 chunk_pool_entry pc;
@@ -1457,6 +1488,7 @@ void llama_moe_slot_runtime::impl::init_chunk_paging(bool restoring_at_boundary)
     request.n_expert_used = (int32_t) model.hparams.n_expert_used;
     request.n_expert = (int32_t) n_expert;
     request.prefetch_slots = (int32_t) prefetch_slots;
+    request.live_union = live_union_active && prefetch_unified;
     request.hot_age = chunk_paging_hot_age;
     request.grow_burst = chunk_paging_grow_burst;
     request.grow_floor_kb = chunk_paging_grow_floor_kb;
@@ -1587,8 +1619,7 @@ void llama_moe_slot_runtime::impl::init_chunk_paging(bool restoring_at_boundary)
 
     {
         llama_moe::chunk_pager::rebalance_config rb_cfg;
-        rb_cfg.enabled = !chunk_pool_share_slots &&
-                         llama_moe::env::flag("LLAMA_MOE_CHUNK_ONLINE_REBALANCE", true);
+        rb_cfg.enabled = !chunk_pool_share_slots && env.chunk_online_rebalance;
         pager->set_rebalance_config(rb_cfg);
     }
 
@@ -1601,13 +1632,15 @@ void llama_moe_slot_runtime::impl::init_chunk_paging(bool restoring_at_boundary)
     const int32_t max_total_chunks = n_pl * chunks;
     chunk_paging_full_budget_chunks = pager->budget() > 0 ? pager->budget() : max_total_chunks;
     int32_t prealloc_cap_chunks = chunk_paging_full_budget_chunks;
+    const int64_t prealloc_reserve_kb = llama_moe::chunk_pager::resolve_prealloc_reserve_kib(
+            chunk_paging_grow_high_explicit, chunk_paging_watermarks.grow_high_kb,
+            chunk_paging_shrink_low_explicit, chunk_paging_watermarks.shrink_low_kb);
     if (chunk_paging_budget_mb == 0 && chunk_paging_pool_chunks_eff == 0 && !restoring_at_boundary) {
         const long avail_kb = pressure_read_avail_kb();
         if (avail_kb >= 0) {
-            static constexpr int64_t kRamSafetyReserveKiB = 1200ll * 1024;
             const int64_t base_total = (int64_t) n_pl * (int64_t) base_n;
             const int64_t total = (int64_t) max_total_chunks;
-            const int64_t usable_bytes = std::max<int64_t>(0, (avail_kb - kRamSafetyReserveKiB) * 1024);
+            const int64_t usable_bytes = std::max<int64_t>(0, (avail_kb - prealloc_reserve_kb) * 1024);
             const int64_t chunk_bytes = (int64_t) std::max<size_t>(1, chunk_bytes_one);
             int64_t ram_cap = base_total + usable_bytes / chunk_bytes;
             ram_cap = std::max<int64_t>(base_total, std::min<int64_t>(total, ram_cap));
@@ -1615,8 +1648,9 @@ void llama_moe_slot_runtime::impl::init_chunk_paging(bool restoring_at_boundary)
                 prealloc_cap_chunks = (int32_t) ram_cap;
                 pager->set_budget(prealloc_cap_chunks);
                 chunk_paging_budget_chunks = prealloc_cap_chunks;
-                moe_log("chunk-paging: physical RAM init cap %d chunks (full %d, avail=%.1f MiB, reserve=1200 MiB)",
-                        (int) prealloc_cap_chunks, (int) chunk_paging_full_budget_chunks, avail_kb / 1024.0);
+                moe_log("chunk-paging: physical RAM init cap %d chunks (full %d, avail=%.1f MiB, reserve=%.0f MiB)",
+                        (int) prealloc_cap_chunks, (int) chunk_paging_full_budget_chunks,
+                        avail_kb / 1024.0, prealloc_reserve_kb / 1024.0);
             }
         }
     }
@@ -1633,19 +1667,16 @@ void llama_moe_slot_runtime::impl::init_chunk_paging(bool restoring_at_boundary)
         int32_t pre_count = 0;
         size_t pre_bytes = 0;
         const int64_t chunk_kb = (int64_t) ((chunk_bytes_one + 1023) / 1024);
-        static constexpr int64_t kPreallocSafetyReserveKiB = 1200ll * 1024;
         bool ram_stopped = false;
         auto try_prealloc_one = [&](int32_t pl, int32_t g) -> bool {
             if (pager->resident_chunks() >= prealloc_cap_chunks) {
                 ram_stopped = true;
                 return false;
             }
-            if ((pre_count & 1) == 0) {
-                const long avail_kb = pressure_read_avail_kb();
-                if (avail_kb >= 0 && avail_kb - chunk_kb < kPreallocSafetyReserveKiB) {
-                    ram_stopped = true;
-                    return false;
-                }
+            const long avail_kb = pressure_read_avail_kb();
+            if (avail_kb >= 0 && avail_kb - chunk_kb < prealloc_reserve_kb) {
+                ram_stopped = true;
+                return false;
             }
             const size_t b = k8_alloc_chunk((size_t) chunk_paging_layers[(size_t) pl], g, "prealloc");
             if (b == 0) {
@@ -2436,32 +2467,11 @@ size_t llama_moe_slot_runtime::impl::k8_release_pool_chunk(size_t il, int32_t ch
             return 0;
         }
     }
-    if (chunk_paging_release_compact_plan) {
-        std::vector<uint8_t> hot((size_t) n_expert, 0);
-        for (int32_t s = chunk * per; s < hi; ++s) {
-            const int32_t e = st.slot_to_expert[(size_t) s];
-            if (e >= 0 && e < n_expert) {
-                hot[(size_t) e] = (chunk_paging_age - st.slot_age[(size_t) s]
-                                   <= chunk_paging_release_compact_hot_age) ? 1 : 0;
-            }
-        }
-        const auto moves = llama_moe::plan_release_moves(
-                st.slot_to_expert.data(), hot.data(), st.slot_age.data(),
-                (int32_t) st.slot_to_expert.size(), chunk * per, per,
-                chunk_paging_release_compact_budget);
-        int hot_n = 0;
-        for (int32_t s = chunk * per; s < hi; ++s) {
-            const int32_t e = st.slot_to_expert[(size_t) s];
-            if (e >= 0 && e < n_expert && hot[(size_t) e]) ++hot_n;
-        }
-        moe_log("chunk-pool: RELEASE-COMPACT-PLAN layer=%zu chunk=%d hot=%d moves=%d budget=%d",
-                il, (int) chunk, hot_n, (int) moves.size(),
-                chunk_paging_release_compact_budget);
-    }
     if (!k8_change_peers(arena, (size_t) chunk, {})) {
         return 0;
     }
     st.k8_missing |= (uint8_t) (1u << chunk);
+    st.dec_warmed_wide.store(false, std::memory_order_release);
     invalidate_dsp_fastpath_layer(st);
     pool_clear_chunk_slots(st, il, chunk);
     chunk_pool_ledger.owner[il][(size_t) chunk] = -1;
@@ -2723,6 +2733,7 @@ size_t llama_moe_slot_runtime::impl::k8_release_chunk(size_t il, int32_t chunk) 
         arena.bytes -= bytes;
     }
     st.k8_missing |= (uint8_t) (1u << chunk);
+    st.dec_warmed_wide.store(false, std::memory_order_release);
     invalidate_dsp_fastpath_layer(st);
     if (st.manager) {
         st.manager->set_slot_backed_range(chunk * per, hi, false);
@@ -2823,6 +2834,12 @@ bool llama_moe_slot_runtime::impl::chunk_paging_needs_tick() const {
     }
     if (pager->budget() != 0 && pager->resident_chunks() > pager->budget()) {
         return true;
+    }
+    if (llama_moe::chunk_paging_frid_can_skip_tick(
+            full_resident_identity_active.load(std::memory_order_acquire),
+            chunk_paging_trace, chunk_pool_share_slots, global_spare_target,
+            chunk_paging_test_force_shortage, pager->budget(), pager->resident_chunks())) {
+        return false;
     }
     if (!chunk_paging_alloc_blocked && !chunk_paging_test_no_tick_grow) {
         const bool budget_full = pager->budget() != 0 &&
@@ -3086,6 +3103,9 @@ int64_t llama_moe_slot_runtime::impl::chunk_paging_tick(int64_t sync_us) {
     if (ops > 0) {
         mark_all_stage2_tables_dirty();
     }
+    if (alloc_bytes > 0 && !full_resident_identity_active.load(std::memory_order_acquire)) {
+        try_reenter_full_resident_identity();
+    }
     const int64_t elapsed_us = (now_ns() - t_begin) / 1000;
     // 慢 tick 看门狗：单个边界远超时间预算时明确报出来（设备卡死排查用）。
     if (ops > 0 && chunk_paging_tick_ms > 0 &&
@@ -3178,10 +3198,13 @@ int64_t llama_moe_slot_runtime::impl::progressive_boot_step(int32_t max_chunks, 
     if (!in_shared_tick) {
         lookahead.drain();
         drain_prefill_workers(true);
+        join_pf_delta_prealloc(/*cancel=*/true);
     }
     const int32_t limit = max_chunks > 0 ? max_chunks : chunk_paging_boot_step_chunks;
     const int64_t chunk_kb = (int64_t) ((chunk_paging_chunk_bytes + 1023) / 1024);
-    static constexpr int64_t kBootSafetyReserveKiB = 1200ll * 1024;
+    const int64_t boot_reserve_kb = llama_moe::chunk_pager::resolve_prealloc_reserve_kib(
+            chunk_paging_grow_high_explicit, chunk_paging_watermarks.grow_high_kb,
+            chunk_paging_shrink_low_explicit, chunk_paging_watermarks.shrink_low_kb);
     int32_t target_cap = progressive_boot.target_chunks();
     const int32_t live_budget = pager->budget();
     if (live_budget > 0) {
@@ -3191,7 +3214,6 @@ int64_t llama_moe_slot_runtime::impl::progressive_boot_step(int32_t max_chunks, 
         progressive_boot.cancel();
         return 0;
     }
-    int32_t step_checked = 0;
 
     const auto res = progressive_boot.run_step(
             limit, max_ms,
@@ -3205,11 +3227,9 @@ int64_t llama_moe_slot_runtime::impl::progressive_boot_step(int32_t max_chunks, 
                 if (target_cap > 0 && pager->resident_chunks() >= target_cap) {
                     return false;
                 }
-                if ((step_checked++ & 1) == 0) {
-                    const long avail_kb = pressure_read_avail_kb();
-                    if (avail_kb >= 0 && avail_kb - chunk_kb < kBootSafetyReserveKiB) {
-                        return false;
-                    }
+                const long avail_kb = pressure_read_avail_kb();
+                if (avail_kb >= 0 && avail_kb - chunk_kb < boot_reserve_kb) {
+                    return false;
                 }
                 return true;
             },
@@ -3239,6 +3259,11 @@ int64_t llama_moe_slot_runtime::impl::progressive_boot_step(int32_t max_chunks, 
                 (int) pager->resident_chunks(), (int) chunk_paging_full_budget_chunks,
                 chunk_paging_mapped_bytes / 1024.0 / 1024.0,
                 res.ram_stopped ? 1 : 0);
+        if (llama_moe::should_try_frid_reentry_after_progressive_boot(
+                res.completed_now, res.ram_stopped, in_shared_tick,
+                full_resident_identity_active.load(std::memory_order_acquire))) {
+            try_reenter_full_resident_identity();
+        }
         if (prewarm_enabled && !prewarm_ready && !model.moe_phase_reuse() && !in_shared_tick) {
             prewarm_windows(-1);
         }
@@ -3250,22 +3275,28 @@ int64_t llama_moe_slot_runtime::impl::progressive_boot_step(int32_t max_chunks, 
 
 void llama_moe_slot_runtime::impl::sync_pf_dsp() {
     if (!pf_buffer_sync) return;
-    std::vector<ggml_backend_buffer_t> synced;
-    auto do_sync = [&](ggml_backend_buffer_t buf) {
-        if (!buf) return;
-        if (std::find(synced.begin(), synced.end(), buf) != synced.end()) return;
-        pf_buffer_sync(buf);
-        synced.push_back(buf);
-    };
+    std::vector<ggml_backend_buffer_t> candidates;
+    candidates.reserve(1 + layers.size() * 4);
     if (pf_route_buf) {
-        do_sync(pf_route_buf.get());
+        candidates.push_back(pf_route_buf.get());
     }
-    if (first_moe_layer >= 0 && (size_t) first_moe_layer < layers.size()) {
-        const auto & st = layers[(size_t) first_moe_layer];
-        if (!st.bindings.empty() && st.bindings.front().tensor) {
-            do_sync(st.bindings.front().tensor->buffer);
+    for (const auto & st : layers) {
+        if (!st.enabled) continue;
+        for (const auto & b : st.bindings) {
+            if (b.tensor && b.tensor->buffer) {
+                candidates.push_back(b.tensor->buffer);
+            }
+        }
+        for (const auto & b : st.dec_bindings) {
+            if (b.tensor && b.tensor->buffer) {
+                candidates.push_back(b.tensor->buffer);
+            }
         }
     }
+    llama_moe::sync_distinct_device_buffers(
+        candidates,
+        [](ggml_backend_buffer_t buf) { return ggml_backend_buffer_get_type(buf); },
+        [&](ggml_backend_buffer_t buf) { pf_buffer_sync(buf); });
 }
 
 
@@ -3331,8 +3362,14 @@ void llama_moe_slot_runtime::impl::init_shared_pf_routes() {
         return;
     }
 
-    // Partition delta groups by (chunk_pool_group, buft, expert_stride, family types/sizes)
-    // so mixed-quant models (PR #63 chunk_pool_groups) stay strictly isolated per quant group.
+    // Partition delta groups by buffer type (`buft`) so all layers on the same
+    // device share ONE 2-bank owned raw-byte delta pool sized by `max(expert_stride)`.
+    // On mixed-precision models (e.g. mixed Q2_0/Q2_K/Q3_K/Q5_K layers), keeping
+    // separate owned delta pools per quant group multiplies peak temporary ION RAM
+    // by the number of distinct layer quant tuples (~9x), causing LMK kills on 16 GB
+    // devices even though only 1 layer per bank_id is ever active at once.
+    // Typed Decode chunk_pool borrowing (`pool_gid >= 0`) remains strictly gated to
+    // uniform groups where every layer shares identical quant geometry (PR #63).
     pf_delta_groups.clear();
     pf_delta_layer_group.assign(layers.size(), -1);
     for (size_t il = 0; il < layers.size(); ++il) {
@@ -3370,10 +3407,7 @@ void llama_moe_slot_runtime::impl::init_shared_pf_routes() {
         }
         int32_t dgid = -1;
         for (size_t g = 0; g < pf_delta_groups.size(); ++g) {
-            const auto & dg = pf_delta_groups[g];
-            if (dg.pool_gid == pgid && dg.buft == lbuft &&
-                dg.expert_stride == st.tiled.stride && dg.n_fam == n_fam &&
-                dg.fam_types == ftypes && dg.fam_bytes == fbytes) {
+            if (pf_delta_groups[g].buft == lbuft) {
                 dgid = (int32_t) g;
                 break;
             }
@@ -3388,6 +3422,13 @@ void llama_moe_slot_runtime::impl::init_shared_pf_routes() {
             dg.fam_bytes     = fbytes;
             dg.n_fam         = n_fam;
             pf_delta_groups.push_back(std::move(dg));
+        } else {
+            auto & dg = pf_delta_groups[(size_t) dgid];
+            llama_moe::pf_delta_group_merge_layer(
+                dg.pool_gid, dg.expert_stride, dg.n_fam,
+                dg.fam_types.data(), dg.fam_bytes.data(),
+                pgid, st.tiled.stride, n_fam,
+                ftypes.data(), fbytes.data());
         }
         pf_delta_layer_group[il] = dgid;
     }
@@ -3444,15 +3485,25 @@ void llama_moe_slot_runtime::impl::init_shared_pf_routes() {
     pf_delta_pool_active    = stub_bank;
     pf_delta_in_use.store(false, std::memory_order_release);
     pf_delta_chunk_slots    = std::max<int32_t>(1, chunk_slots > 0 ? chunk_slots : 32);
-    moe_log("shared-pf-pool: active routes=%zu (%.1f KiB) delta_pool=%d groups=%zu chunk_slots=%d banks=%d bank_slots=%d",
+    const size_t max_delta_stride = pf_delta_groups.empty() ? 0 : pf_delta_groups.front().expert_stride;
+    const bool   uniform_delta_pool = !pf_delta_groups.empty() && pf_delta_groups.front().pool_gid >= 0;
+    moe_log("shared-pf-pool: active routes=%zu (%.1f KiB) delta_pool=%d groups=%zu uniform=%d max_stride=%zu chunk_slots=%d banks=%d bank_slots=%d",
             pf_route_tables.size(), (double) ggml_backend_buffer_get_size(pf_route_buf.get()) / 1024.0,
-            (int) pf_delta_pool_active, pf_delta_groups.size(), (int) pf_delta_chunk_slots,
+            (int) pf_delta_pool_active, pf_delta_groups.size(), (int) uniform_delta_pool, max_delta_stride,
+            (int) pf_delta_chunk_slots,
             (int) model.moe_prefill_banks(), (int) model.moe_prefill_bank_slots());
 }
 
 
 
 void llama_moe_slot_runtime::impl::release_pf_delta_pool() {
+    // Signal async prealloc cancel first, drain any in-flight prefill workers
+    // that may be writing into delta chunks, then join the prealloc thread
+    // BEFORE checking pf_delta_in_use so neither worker can race teardown or
+    // leak chunks into Decode after an early return.
+    pf_delta_prealloc_cancel.store(true, std::memory_order_release);
+    drain_prefill_workers(true);
+    join_pf_delta_prealloc(/*cancel=*/true);
     if (!pf_delta_pool_active) {
         return;
     }
@@ -3508,6 +3559,8 @@ void llama_moe_slot_runtime::impl::release_pf_delta_pool() {
     }
     pf_delta_owned = std::move(keep_quarantined);
     pf_delta_in_use.store(false, std::memory_order_release);
+    pf_delta_single_bank_requested.store(false, std::memory_order_release);
+    pf_delta_single_bank_active.store(false, std::memory_order_release);
     if (freed_chunks > 0 || borrowed_returned > 0 || quarantined > 0) {
         moe_log("shared-pf-pool: released delta_chunks=%zu (%.1f MiB) borrowed_returned=%zu quarantined=%zu "
                 "zero_copy_hits=%llu (%.1f MiB) cold_fills=%llu delta_streamed=%llu",
@@ -3545,6 +3598,8 @@ void llama_moe_slot_runtime::impl::teardown_shared_pf_routes() {
     pf_shared_routes_active = false;
     pf_delta_pool_active    = false;
     pf_delta_in_use.store(false, std::memory_order_release);
+    pf_delta_single_bank_requested.store(false, std::memory_order_release);
+    pf_delta_single_bank_active.store(false, std::memory_order_release);
 }
 
 
@@ -3616,26 +3671,44 @@ bool llama_moe_slot_runtime::impl::publish_pf_route_to_decode(layer_state & st, 
 
 
 
-// Ensure `(dgid, bank_id)` has enough delta chunks for slots [0, need_slots),
-// borrowing idle group-matched chunks from chunk_pool_ledger.free before allocating temp chunks.
-bool llama_moe_slot_runtime::impl::ensure_pf_delta_chunks(int32_t dgid, int bank_id, int32_t need_slots) {
+// Ensure `(dgid, bank_id)` grows by at most one delta chunk toward `target_chunks`.
+// Lock hierarchy: pf_delta_alloc_mtx -> pf_delta_mutex -> chunk_pool_mutex.
+// `ggml_backend_buft_alloc_buffer` + `ext_prepare` run under `pf_delta_alloc_mtx`
+// WITHOUT holding `pf_delta_mutex`, so concurrent `resolve_pf_delta_slot_locked()`
+// and fast-path `ensure_pf_delta_chunks()` on the other bank never block on ION map.
+bool llama_moe_slot_runtime::impl::ensure_pf_delta_one_chunk(
+        int32_t dgid, int bank_id, int32_t target_chunks,
+        int64_t safety_floor_kb, bool allow_borrow,
+        const std::atomic<bool> * cancel_flag,
+        bool * allocated_new, bool * mem_stopped,
+        bool caller_may_sync_dsp,
+        bool * refused_in_flight) {
+    if (allocated_new)     *allocated_new     = false;
+    if (mem_stopped)       *mem_stopped       = false;
+    if (refused_in_flight) *refused_in_flight = false;
     if (dgid < 0 || (size_t) dgid >= pf_delta_groups.size() ||
-        bank_id < 0 || bank_id >= 2 || pf_delta_chunk_slots <= 0) {
+        bank_id < 0 || bank_id >= 2 || pf_delta_chunk_slots <= 0 || target_chunks <= 0) {
         return false;
     }
-    const int32_t need_chunks = (need_slots <= 0)
-        ? 0
-        : llama_moe::pf_delta_bank_ledger::required_chunks_for_slot(need_slots - 1, pf_delta_chunk_slots);
-    std::lock_guard<std::mutex> dlock(pf_delta_mutex);
-    auto & dg = pf_delta_groups[(size_t) dgid];
-    auto & ledger = dg.ledgers[(size_t) bank_id];
-    if (!dg.buft || dg.expert_stride == 0) {
+
+    std::lock_guard<std::mutex> alock(pf_delta_alloc_mtx);
+    if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
         return false;
     }
-    while ((int32_t) ledger.chunks.size() < need_chunks) {
+    ggml_backend_buffer_type_t buft = nullptr;
+    size_t bytes = 0;
+    {
+        std::lock_guard<std::mutex> dlock(pf_delta_mutex);
+        auto & dg = pf_delta_groups[(size_t) dgid];
+        auto & ledger = dg.ledgers[(size_t) bank_id];
+        if ((int32_t) ledger.chunks.size() >= target_chunks) {
+            return true;
+        }
+        if (!dg.buft || dg.expert_stride == 0) {
+            return false;
+        }
         // 1. Prefer borrowing an idle, unbound, group-matched Decode chunk_pool entry (0 alloc, 0 mmap).
-        int32_t borrowed_idx = -1;
-        if (dg.pool_gid >= 0 && !chunk_pool.empty()) {
+        if (allow_borrow && dg.pool_gid >= 0 && !chunk_pool.empty()) {
             std::lock_guard<std::recursive_mutex> plock(chunk_pool_mutex);
             for (size_t fi = chunk_pool_ledger.free.size(); fi > 0; --fi) {
                 const int32_t idx = chunk_pool_ledger.free[fi - 1];
@@ -3646,54 +3719,485 @@ bool llama_moe_slot_runtime::impl::ensure_pf_delta_chunks(int32_t dgid, int bank
                     (!pc.slots || pc.slots->bindings == 0) &&
                     pc.tensors[0] && pc.tensors[0]->ne[2] >= pf_delta_chunk_slots &&
                     pf_chunk_fd && pf_chunk_fd(pc.buf) >= 0) {
-                    borrowed_idx = idx;
                     chunk_pool_ledger.free.erase(chunk_pool_ledger.free.begin() + (ptrdiff_t) (fi - 1));
                     chunk_pool_ledger.push_pf_borrowed(idx);
                     pool_check_invariants("pf-delta-borrow");
+                    ledger.chunks.push_back({ /*borrowed=*/true, idx, dg.pool_gid });
+                    pf_delta_in_use.store(true, std::memory_order_release);
+                    return true;
+                }
+            }
+        }
+        buft  = dg.buft;
+        bytes = (size_t) pf_delta_chunk_slots * dg.expert_stride;
+    }
+
+    if (bytes == 0) {
+        return false;
+    }
+    // Enforce htp_iface.idl's quiesced-queue contract before allocating and
+    // calling ext_prepare() (synchronous FastRPC htp_iface_mmap_extended).
+    // Note: Step 1 above (borrowing an already-mapped Decode chunk) performs
+    // zero FastRPC/mmap and stays safe regardless of graph state.
+    const auto ext_action = llama_moe::decide_pf_delta_ext_map_action(
+        pf_delta_graph_in_flight, caller_may_sync_dsp);
+    if (ext_action == llama_moe::pf_delta_ext_map_action::refuse) {
+        if (refused_in_flight) *refused_in_flight = true;
+        moe_log("shared-pf-pool: deferred async ext_prepare while HTP graph in flight "
+                "(dgid=%d bank=%d target_chunks=%d); handing off to main thread",
+                (int) dgid, bank_id, (int) target_chunks);
+        return false;
+    }
+    if (safety_floor_kb > 0) {
+        const int64_t chunk_kb = (int64_t) ((bytes + 1023) / 1024);
+        const int64_t avail_kb = pressure_read_avail_kb();
+        if (!llama_moe::pf_delta_prealloc_mem_allows(avail_kb, safety_floor_kb, chunk_kb)) {
+            if (mem_stopped) *mem_stopped = true;
+            return false;
+        }
+    }
+    if (ext_action == llama_moe::pf_delta_ext_map_action::sync_then_map) {
+        sync_pf_dsp();
+    }
+
+    // 2. Allocate + ext_prepare one temporary delta chunk outside pf_delta_mutex (freed on Decode).
+    pf_delta_chunk dc;
+    dc.group_id = dgid;
+    dc.buf = ggml_backend_buft_alloc_buffer(buft, bytes);
+    if (!dc.buf) {
+        return false;
+    }
+    ggml_backend_buffer_set_usage(dc.buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    const auto procs = lookup_fixedva_procs(dc.buf);
+    if (!procs.ext_prepare || !procs.ext_prepare(dc.buf)) {
+        if (!procs.ext_unmap || !procs.ext_unmap(dc.buf)) {
+            dc.quarantined = true;
+            std::lock_guard<std::mutex> dlock(pf_delta_mutex);
+            pf_delta_owned.push_back(dc);
+            pf_delta_in_use.store(true, std::memory_order_release);
+        } else {
+            ggml_backend_buffer_free(dc.buf);
+        }
+        return false;
+    }
+    dc.fd = pf_chunk_fd ? pf_chunk_fd(dc.buf) : -1;
+    if (dc.fd < 0) {
+        if (!procs.ext_unmap || !procs.ext_unmap(dc.buf)) {
+            dc.quarantined = true;
+            std::lock_guard<std::mutex> dlock(pf_delta_mutex);
+            pf_delta_owned.push_back(dc);
+            pf_delta_in_use.store(true, std::memory_order_release);
+        } else {
+            ggml_backend_buffer_free(dc.buf);
+        }
+        return false;
+    }
+    dc.bytes = ggml_backend_buffer_get_size(dc.buf);
+    {
+        std::lock_guard<std::mutex> dlock(pf_delta_mutex);
+        const int32_t owned_idx = (int32_t) pf_delta_owned.size();
+        pf_delta_owned.push_back(dc);
+        pf_delta_groups[(size_t) dgid].ledgers[(size_t) bank_id].chunks.push_back(
+            { /*borrowed=*/false, owned_idx, dgid });
+        pf_delta_in_use.store(true, std::memory_order_release);
+    }
+    if (allocated_new) *allocated_new = true;
+    return true;
+}
+
+int llama_moe_slot_runtime::impl::effective_pf_delta_bank(size_t il) const {
+    if (pf_delta_single_bank_active.load(std::memory_order_acquire)) {
+        return 0;
+    }
+    const int n_banks = std::max<int>(1, model.moe_prefill_banks());
+    return (n_banks > 1) ? ((int) il % n_banks) : 0;
+}
+
+void llama_moe_slot_runtime::impl::maybe_activate_pf_delta_single_bank() {
+    if (!pf_delta_pool_active ||
+        !pf_delta_single_bank_requested.load(std::memory_order_acquire) ||
+        pf_delta_single_bank_active.load(std::memory_order_acquire)) {
+        return;
+    }
+    // Cancel and join any background delta prealloc thread BEFORE taking
+    // pf_delta_mutex or mutating ledgers, and synchronize DSP so Bank 1's
+    // already-allocated chunks are 100% idle before Bank 0 adopts them.
+    join_pf_delta_prealloc(/*cancel=*/true);
+    sync_pf_dsp();
+    size_t adopted_total = 0;
+    {
+        std::lock_guard<std::mutex> dlock(pf_delta_mutex);
+        for (auto & dg : pf_delta_groups) {
+            adopted_total += dg.ledgers[0].adopt_chunks_from(dg.ledgers[1]);
+            dg.ledgers[0].reset_cursor();
+        }
+        pf_delta_single_bank_active.store(true, std::memory_order_release);
+    }
+    moe_log("shared-pf-pool: collapsed to single-bank delta mode under low memory (adopted_bank1_chunks=%zu)",
+            adopted_total);
+}
+
+// Ensure `(dgid, bank_id)` has enough delta chunks for slots [0, need_slots),
+// borrowing idle group-matched chunks from chunk_pool_ledger.free before allocating temp chunks.
+bool llama_moe_slot_runtime::impl::ensure_pf_delta_chunks(
+        int32_t dgid, int bank_id, int32_t need_slots, bool allow_dsp_sync,
+        bool * refused_in_flight) {
+    if (refused_in_flight) *refused_in_flight = false;
+    if (dgid < 0 || (size_t) dgid >= pf_delta_groups.size() ||
+        bank_id < 0 || bank_id >= 2 || pf_delta_chunk_slots <= 0) {
+        return false;
+    }
+    const int32_t need_chunks = (need_slots <= 0)
+        ? 0
+        : llama_moe::pf_delta_bank_ledger::required_chunks_for_slot(need_slots - 1, pf_delta_chunk_slots);
+    if (need_chunks <= 0) {
+        return true;
+    }
+    // Fast path: already backed (e.g. preallocated or steady-state chunk reuse) -> never touches pf_delta_alloc_mtx.
+    size_t chunk_bytes = 0;
+    {
+        std::lock_guard<std::mutex> dlock(pf_delta_mutex);
+        const auto & dg = pf_delta_groups[(size_t) dgid];
+        if ((int32_t) dg.ledgers[(size_t) bank_id].chunks.size() >= need_chunks) {
+            return true;
+        }
+        chunk_bytes = (size_t) pf_delta_chunk_slots * dg.expert_stride;
+    }
+    const int64_t soft_floor_kb = llama_moe::pf_delta_prealloc_safety_floor_kb(
+        chunk_paging_grow_floor_kb,
+        chunk_paging_watermarks.shrink_low_kb);
+    const int64_t hard_floor_kb = llama_moe::pf_delta_sync_hard_floor_kb(
+        chunk_paging_grow_floor_kb,
+        chunk_paging_watermarks.shrink_low_kb);
+    const int64_t chunk_kb = (int64_t) ((chunk_bytes + 1023) / 1024);
+
+    for (;;) {
+        {
+            std::lock_guard<std::mutex> dlock(pf_delta_mutex);
+            if ((int32_t) pf_delta_groups[(size_t) dgid].ledgers[(size_t) bank_id].chunks.size() >= need_chunks) {
+                return true;
+            }
+        }
+        if (chunk_kb > 0 && !pf_delta_single_bank_requested.load(std::memory_order_acquire)) {
+            const int64_t avail_kb = pressure_read_avail_kb();
+            if (llama_moe::pf_delta_should_collapse_single_bank(avail_kb, soft_floor_kb, chunk_kb)) {
+                pf_delta_single_bank_requested.store(true, std::memory_order_release);
+            }
+        }
+        bool allocated_new     = false;
+        bool mem_stopped       = false;
+        bool refused_mid_graph = false;
+        if (!ensure_pf_delta_one_chunk(dgid, bank_id, need_chunks,
+                                       hard_floor_kb, /*allow_borrow=*/true,
+                                       nullptr, &allocated_new, &mem_stopped,
+                                       allow_dsp_sync, &refused_mid_graph)) {
+            if (refused_mid_graph && refused_in_flight) {
+                *refused_in_flight = true;
+            }
+            if (mem_stopped) {
+                pf_delta_single_bank_requested.store(true, std::memory_order_release);
+                const int64_t avail_kb = pressure_read_avail_kb();
+                moe_log("shared-pf-pool: sync delta alloc stopped by low-memory floor "
+                        "(dgid=%d bank=%d need_chunks=%d avail=%.1fMiB floor=%.1fMiB chunk=%.1fMiB)",
+                        (int) dgid, bank_id, (int) need_chunks,
+                        (double) avail_kb / 1024.0, (double) hard_floor_kb / 1024.0,
+                        (double) chunk_kb / 1024.0);
+            }
+            return false;
+        }
+    }
+}
+
+std::vector<int32_t> llama_moe_slot_runtime::impl::compute_pf_delta_target_chunks() const {
+    std::vector<int32_t> targets(pf_delta_groups.size(), 0);
+    if (!pf_delta_pool_active || pf_delta_groups.empty() || pf_delta_chunk_slots <= 0 || n_expert <= 0) {
+        return targets;
+    }
+    const bool verify_slot = verify_slot_enabled();
+    for (size_t il = 0; il < layers.size(); ++il) {
+        const auto & st = layers[il];
+        if (!st.enabled || il >= pf_delta_layer_group.size()) continue;
+        const int32_t dgid = pf_delta_layer_group[il];
+        if (dgid < 0 || (size_t) dgid >= pf_delta_groups.size()) continue;
+        auto dec_reuse_ctx = make_prefill_dec_ram_hit_ctx(st, /*window_mode=*/false);
+        dec_reuse_ctx.hybrid_prefill_reuse = false;
+        dec_reuse_ctx.feature_enabled = true;
+        const bool allow_cold_fill =
+            llama_moe::prefill_dec_ram_hit_eligible(dec_reuse_ctx) &&
+            st.tiled.stride > 0 &&
+            !verify_slot;
+        int32_t backed_dec_cache = 0;
+        if (allow_cold_fill) {
+            const int32_t dec_cache_cap = std::max<int32_t>(0, st.window_width - prefetch_slots);
+            for (int32_t s = 0; s < dec_cache_cap; ++s) {
+                if ((!st.manager || st.manager->is_backed(s)) && st.window_slot_backed(s)) {
+                    ++backed_dec_cache;
+                }
+            }
+        }
+        const int32_t chunks = llama_moe::compute_pf_delta_layer_target_chunks(
+            n_expert, backed_dec_cache, allow_cold_fill, pf_delta_chunk_slots);
+        if (chunks > targets[(size_t) dgid]) {
+            targets[(size_t) dgid] = chunks;
+        }
+    }
+    return targets;
+}
+
+void llama_moe_slot_runtime::impl::prepare_pf_delta_for_graph(bool is_prefill) {
+    const bool prealloc_running = pf_delta_prealloc_active.load(std::memory_order_acquire);
+    const auto plan = llama_moe::decide_pf_delta_graph_entry(
+        pf_delta_pool_active, is_prefill, prealloc_running);
+    if (plan.join_prealloc) {
+        join_pf_delta_prealloc(/*cancel=*/plan.cancel_prealloc);
+    }
+    if (plan.sync_and_premap) {
+        // When workers are idle and single-bank collapse was already requested,
+        // adopt Bank 1 chunks into Bank 0 before checking Bank 0 deficit.
+        if (!prefill_pf_first_layer_primed &&
+            !prefill_pf_has_state.load(std::memory_order_acquire) &&
+            pf_delta_single_bank_requested.load(std::memory_order_acquire) &&
+            !pf_delta_single_bank_active.load(std::memory_order_acquire)) {
+            maybe_activate_pf_delta_single_bank();
+        }
+        const auto targets = compute_pf_delta_target_chunks();
+        const bool single_bank_req = pf_delta_single_bank_requested.load(std::memory_order_acquire);
+        const int n_banks = single_bank_req
+            ? 1
+            : std::min<int>(2, std::max<int>(1, model.moe_prefill_banks()));
+        bool any_deficit = false;
+        {
+            std::lock_guard<std::mutex> dlock(pf_delta_mutex);
+            for (int bank_id = 0; bank_id < n_banks && !any_deficit; ++bank_id) {
+                for (size_t dgid = 0; dgid < targets.size(); ++dgid) {
+                    const int32_t have = (int32_t) pf_delta_groups[dgid].ledgers[(size_t) bank_id].chunks.size();
+                    if (llama_moe::pf_delta_prealloc_deficit(have, targets[dgid]) > 0) {
+                        any_deficit = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (any_deficit) {
+            // Quiesce HTP dspqueue BEFORE any synchronous FastRPC
+            // htp_iface_mmap_extended() call (htp_iface.idl contract).
+            sync_pf_dsp();
+            {
+                std::lock_guard<std::mutex> alock(pf_delta_alloc_mtx);
+                pf_delta_graph_in_flight = false;
+            }
+            const int64_t soft_floor_kb = llama_moe::pf_delta_prealloc_safety_floor_kb(
+                chunk_paging_grow_floor_kb,
+                chunk_paging_watermarks.shrink_low_kb);
+            const int64_t hard_floor_kb = llama_moe::pf_delta_sync_hard_floor_kb(
+                chunk_paging_grow_floor_kb,
+                chunk_paging_watermarks.shrink_low_kb);
+            const int64_t t0 = now_ns();
+            int32_t alloc_n = 0;
+            size_t  alloc_bytes = 0;
+            bool    stopped_mem = false;
+            for (int bank_id = 0; bank_id < n_banks; ++bank_id) {
+                if (bank_id > 0 && pf_delta_single_bank_requested.load(std::memory_order_acquire)) {
+                    break;
+                }
+                // Bank 0 is mandatory to run prefill -> hard_floor_kb.
+                // Bank 1 is optional 2nd ping-pong bank -> soft_floor_kb (collapses cleanly).
+                const int64_t floor_kb = (bank_id == 0) ? hard_floor_kb : soft_floor_kb;
+                for (size_t dgid = 0; dgid < targets.size(); ++dgid) {
+                    const int32_t want = targets[dgid];
+                    if (want <= 0) continue;
+                    const size_t chunk_bytes =
+                        (size_t) pf_delta_chunk_slots * pf_delta_groups[dgid].expert_stride;
+                    const int64_t chunk_kb = (int64_t) ((chunk_bytes + 1023) / 1024);
+                    for (int32_t iter = 0; iter < want; ++iter) {
+                        {
+                            std::lock_guard<std::mutex> dlock(pf_delta_mutex);
+                            if ((int32_t) pf_delta_groups[dgid].ledgers[(size_t) bank_id].chunks.size() >= want) {
+                                break;
+                            }
+                        }
+                        if (bank_id == 0 && chunk_kb > 0 &&
+                            !pf_delta_single_bank_requested.load(std::memory_order_acquire)) {
+                            const int64_t avail_kb = pressure_read_avail_kb();
+                            if (llama_moe::pf_delta_should_collapse_single_bank(
+                                    avail_kb, soft_floor_kb, chunk_kb)) {
+                                pf_delta_single_bank_requested.store(true, std::memory_order_release);
+                            }
+                        }
+                        bool made_new = false;
+                        bool mem_stop = false;
+                        if (!ensure_pf_delta_one_chunk(
+                                (int32_t) dgid, bank_id, want,
+                                floor_kb, /*allow_borrow=*/true,
+                                nullptr, &made_new, &mem_stop,
+                                /*caller_may_sync_dsp=*/false)) {
+                            if (mem_stop) {
+                                stopped_mem = true;
+                                pf_delta_single_bank_requested.store(true, std::memory_order_release);
+                            }
+                            break;
+                        }
+                        if (made_new) {
+                            ++alloc_n;
+                            alloc_bytes += chunk_bytes;
+                        }
+                    }
+                    if (bank_id > 0 && pf_delta_single_bank_requested.load(std::memory_order_acquire)) {
+                        break;
+                    }
+                }
+            }
+            if (!prefill_pf_first_layer_primed &&
+                !prefill_pf_has_state.load(std::memory_order_acquire) &&
+                pf_delta_single_bank_requested.load(std::memory_order_acquire) &&
+                !pf_delta_single_bank_active.load(std::memory_order_acquire)) {
+                maybe_activate_pf_delta_single_bank();
+            }
+            if (alloc_n > 0 || stopped_mem) {
+                moe_log("shared-pf-pool: quiesced pre-graph delta map chunks=%d (%.1f MiB) in %.1f ms (mem_stopped=%d single_bank=%d)",
+                        (int) alloc_n, (double) alloc_bytes / (1024.0 * 1024.0),
+                        (double) (now_ns() - t0) / 1e6,
+                        (int) stopped_mem,
+                        (int) pf_delta_single_bank_requested.load(std::memory_order_acquire));
+            }
+        }
+    }
+    if (plan.mark_graph_in_flight) {
+        // Barrier under pf_delta_alloc_mtx: ensures any Layer-0 prefill worker
+        // already inside ext_prepare() finishes BEFORE graph_compute() submits
+        // ops onto HTP dspqueue, and blocks background workers from calling
+        // htp_iface_mmap_extended() while the graph is in flight.
+        std::lock_guard<std::mutex> alock(pf_delta_alloc_mtx);
+        pf_delta_graph_in_flight = true;
+    }
+}
+
+void llama_moe_slot_runtime::impl::join_pf_delta_prealloc(bool cancel) {
+    if (cancel) {
+        pf_delta_prealloc_cancel.store(true, std::memory_order_release);
+    }
+    if (!pf_delta_prealloc_active.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(pf_delta_prealloc_mtx);
+    if (pf_delta_prealloc_thread.joinable()) {
+        pf_delta_prealloc_thread.join();
+    }
+    pf_delta_prealloc_active.store(false, std::memory_order_release);
+}
+
+void llama_moe_slot_runtime::impl::prealloc_pf_delta_pool_async() {
+    if (!env.prefill_delta_prealloc || !pf_delta_pool_active ||
+        pf_delta_groups.empty() || pf_delta_chunk_slots <= 0 ||
+        n_expert <= 0 || !prefill_pf_active()) {
+        return;
+    }
+    std::vector<int32_t> target_chunks_by_group = compute_pf_delta_target_chunks();
+    bool any_needed = false;
+    for (int32_t chunks : target_chunks_by_group) {
+        if (chunks > 0) {
+            any_needed = true;
+            break;
+        }
+    }
+    if (!any_needed) {
+        return;
+    }
+
+    const int n_banks = pf_delta_single_bank_requested.load(std::memory_order_acquire)
+        ? 1
+        : std::min<int>(2, std::max<int>(1, model.moe_prefill_banks()));
+    bool any_deficit = false;
+    {
+        std::lock_guard<std::mutex> dlock(pf_delta_mutex);
+        for (int bank_id = 0; bank_id < n_banks && !any_deficit; ++bank_id) {
+            for (size_t dgid = 0; dgid < target_chunks_by_group.size(); ++dgid) {
+                const int32_t have = (int32_t) pf_delta_groups[dgid].ledgers[(size_t) bank_id].chunks.size();
+                if (llama_moe::pf_delta_prealloc_deficit(have, target_chunks_by_group[dgid]) > 0) {
+                    any_deficit = true;
                     break;
                 }
             }
         }
-        if (borrowed_idx >= 0) {
-            ledger.chunks.push_back({ /*borrowed=*/true, borrowed_idx, dg.pool_gid });
-            pf_delta_in_use.store(true, std::memory_order_release);
-            continue;
-        }
-        // 2. Otherwise allocate + ext_prepare one temporary delta chunk (freed on Decode).
-        const size_t bytes = (size_t) pf_delta_chunk_slots * dg.expert_stride;
-        if (bytes == 0) return false;
-        pf_delta_chunk dc;
-        dc.group_id = dgid;
-        dc.buf = ggml_backend_buft_alloc_buffer(dg.buft, bytes);
-        if (!dc.buf) return false;
-        ggml_backend_buffer_set_usage(dc.buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-        const auto procs = lookup_fixedva_procs(dc.buf);
-        if (!procs.ext_prepare || !procs.ext_prepare(dc.buf)) {
-            if (!procs.ext_unmap || !procs.ext_unmap(dc.buf)) {
-                dc.quarantined = true;
-                pf_delta_owned.push_back(dc);
-            } else {
-                ggml_backend_buffer_free(dc.buf);
-            }
-            return false;
-        }
-        dc.fd = pf_chunk_fd ? pf_chunk_fd(dc.buf) : -1;
-        if (dc.fd < 0) {
-            if (!procs.ext_unmap || !procs.ext_unmap(dc.buf)) {
-                dc.quarantined = true;
-                pf_delta_owned.push_back(dc);
-            } else {
-                ggml_backend_buffer_free(dc.buf);
-            }
-            return false;
-        }
-        dc.bytes = ggml_backend_buffer_get_size(dc.buf);
-        const int32_t owned_idx = (int32_t) pf_delta_owned.size();
-        pf_delta_owned.push_back(dc);
-        ledger.chunks.push_back({ /*borrowed=*/false, owned_idx, dgid });
-        pf_delta_in_use.store(true, std::memory_order_release);
     }
-    return true;
+    if (!any_deficit) {
+        return;
+    }
+
+    // Temporary prefill delta chunks are freed on Decode Step 1, so guard against
+    // LMK pressure using both chunk_paging_grow_floor_kb and the device's shrink_low_kb
+    // watermark (e.g. 1200 MiB on 16 GB devices) rather than only a 512 MiB floor.
+    const int64_t safety_floor_kb = llama_moe::pf_delta_prealloc_safety_floor_kb(
+        chunk_paging_grow_floor_kb,
+        chunk_paging_watermarks.shrink_low_kb);
+
+    std::lock_guard<std::mutex> lk(pf_delta_prealloc_mtx);
+    if (pf_delta_prealloc_thread.joinable()) {
+        pf_delta_prealloc_cancel.store(true, std::memory_order_release);
+        pf_delta_prealloc_thread.join();
+    }
+    pf_delta_prealloc_cancel.store(false, std::memory_order_release);
+    pf_delta_prealloc_active.store(true, std::memory_order_release);
+    try {
+        pf_delta_prealloc_thread = std::thread([this, targets = std::move(target_chunks_by_group), safety_floor_kb]() {
+            const int64_t t0 = now_ns();
+            int32_t alloc_n = 0;
+            size_t  alloc_bytes = 0;
+            bool stopped_mem = false;
+            // Allocate Bank 0 completely before Bank 1 so Layer 0 starts UFS I/O
+            // immediately while Bank 1 finishes in parallel behind Layer 0 I/O.
+            const int n_banks = pf_delta_single_bank_requested.load(std::memory_order_acquire)
+                ? 1
+                : std::min<int>(2, std::max<int>(1, model.moe_prefill_banks()));
+            for (int bank_id = 0; bank_id < n_banks && !stopped_mem; ++bank_id) {
+                for (size_t dgid = 0; dgid < targets.size() && !stopped_mem; ++dgid) {
+                    const int32_t want = targets[dgid];
+                    if (want <= 0) continue;
+                    const size_t chunk_bytes = (size_t) pf_delta_chunk_slots * pf_delta_groups[dgid].expert_stride;
+                    for (int32_t iter = 0; iter < want; ++iter) {
+                        if (pf_delta_prealloc_cancel.load(std::memory_order_acquire)) {
+                            break;
+                        }
+                        {
+                            std::lock_guard<std::mutex> dlock(pf_delta_mutex);
+                            if ((int32_t) pf_delta_groups[dgid].ledgers[(size_t) bank_id].chunks.size() >= want) {
+                                break;
+                            }
+                        }
+                        bool made_new = false;
+                        bool mem_stop = false;
+                        if (!ensure_pf_delta_one_chunk((int32_t) dgid, bank_id, want,
+                                                       safety_floor_kb, /*allow_borrow=*/true,
+                                                       &pf_delta_prealloc_cancel,
+                                                       &made_new, &mem_stop,
+                                                       /*caller_may_sync_dsp=*/false)) {
+                            if (mem_stop) {
+                                stopped_mem = true;
+                                pf_delta_single_bank_requested.store(true, std::memory_order_release);
+                            }
+                            break;
+                        }
+                        if (made_new) {
+                            ++alloc_n;
+                            alloc_bytes += chunk_bytes;
+                        }
+                    }
+                    if (pf_delta_prealloc_cancel.load(std::memory_order_acquire)) {
+                        break;
+                    }
+                }
+            }
+            if (alloc_n > 0 || stopped_mem) {
+                moe_log("shared-pf-pool: async delta prealloc chunks=%d (%.1f MiB) in %.1f ms (mem_stopped=%d cancelled=%d)",
+                        (int) alloc_n, (double) alloc_bytes / (1024.0 * 1024.0),
+                        (double) (now_ns() - t0) / 1e6,
+                        (int) stopped_mem,
+                        (int) pf_delta_prealloc_cancel.load(std::memory_order_acquire));
+            }
+        });
+    } catch (const std::exception &) {
+        pf_delta_prealloc_active.store(false, std::memory_order_release);
+    }
 }
 
 
@@ -3761,11 +4265,18 @@ bool llama_moe_slot_runtime::impl::resolve_pf_delta_slot_locked(
     if (ref.pool_idx < 0 || (size_t) ref.pool_idx >= pf_delta_owned.size()) return false;
     const auto & dc = pf_delta_owned[(size_t) ref.pool_idx];
     if (!dc.buf || dc.fd < 0 || dc.group_id != dgid) return false;
+    const size_t layer_stride = st.tiled.stride;
+    if (layer_stride == 0 || layer_stride > dg.expert_stride) return false;
     uint8_t * buf_base = (uint8_t *) ggml_backend_buffer_get_base(dc.buf);
-    size_t off = (size_t) local * dg.expert_stride;
+    size_t off = (size_t) local * layer_stride;
+    size_t fam_sum = 0;
     for (size_t i = 0; i < n_fam; ++i) {
         const auto & b = st.bindings[st.pack_order[i]];
         if (!b.chunk_routes || !b.tiled_bytes || off + b.tiled_bytes > dc.bytes || off > (size_t) INT32_MAX) {
+            return false;
+        }
+        fam_sum += b.tiled_bytes;
+        if (fam_sum > layer_stride) {
             return false;
         }
         iov_out[i]    = { buf_base + off, b.tiled_bytes };

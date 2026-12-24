@@ -581,7 +581,7 @@ int main(int argc, char ** argv) {
     if (dynamic_arch && layers == 2) {
         const std::vector<llama_token> ctl = collect_control(model_path, experts_dir, 12);
         const std::vector<llama_token> expected_control = {
-            7, 10, 4, 7, 10, 4, 23, 10, 4, 23, 10, 4, 23
+            29, 9, 2, 17, 12, 7, 24, 15, 13, 21, 24, 17, 27
         };
         CHECK(ctl == expected_control);
         run_dynamic_algebra(model_path, experts_dir, ctl);

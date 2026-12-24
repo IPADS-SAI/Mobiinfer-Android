@@ -430,6 +430,7 @@ analyze_reasoning::analyze_reasoning(const common_chat_template & tmpl, bool sup
     if (supports_tools) {
         compare_reasoning_scope();
     }
+    detect_history_stripping();
 }
 
 void analyze_reasoning::compare_reasoning_presence() {
@@ -633,6 +634,44 @@ void analyze_reasoning::compare_reasoning_scope() {
                 mode = reasoning_mode::NONE;
             }
         }
+    }
+}
+
+void analyze_reasoning::detect_history_stripping() {
+    if (mode == reasoning_mode::NONE) {
+        return;
+    }
+    const std::string start_tag = trim_whitespace(start);
+    if (start_tag.empty()) {
+        return;
+    }
+
+    json user_msg = json{
+        { "role",    "user"  },
+        { "content", USER_MSG }
+    };
+    json assistant_msg = json{
+        { "role",    "assistant"   },
+        { "content", ASSISTANT_MSG }
+    };
+
+    template_params params;
+    params.messages              = json::array({ user_msg, assistant_msg, user_msg });
+    params.add_generation_prompt = false;
+    params.enable_thinking       = true;
+
+    try {
+        const std::string rendered = apply_template(*tmpl, params);
+        const size_t first_user  = rendered.find(USER_MSG);
+        const size_t second_user = (first_user != std::string::npos)
+            ? rendered.find(USER_MSG, first_user + USER_MSG.size())
+            : std::string::npos;
+        if (first_user != std::string::npos && second_user != std::string::npos && second_user > first_user) {
+            const std::string between = rendered.substr(first_user, second_user - first_user);
+            strips_history_start = (between.find(start_tag) == std::string::npos);
+        }
+    } catch (const std::exception &) {
+        strips_history_start = false;
     }
 }
 

@@ -2,6 +2,8 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <mutex>
@@ -19,6 +21,7 @@
 #include <vector>
 
 #include "android_env_guard.h"
+#include "android_prop_bridge.h"
 #include "logging.h"
 #include "chat.h"
 #include "nlohmann/json.hpp"
@@ -30,9 +33,55 @@
 #include "mtmd-helper.h"
 #include "q4-trace.h"
 #include "q4-diag.h"
+#include "moe_config.h"
 #include "moe_runtime.h"
-#include "minicpm47_memory.h"
+#include "local_api_telemetry.h"
+#include "moe_kvsnap.h"
+#include "moe_pressure_bridge.h"
+#include "src/llama-kv-snapshot-store.h"
+#include "moe_memory.h"
 #include "jni_utf8.h"
+
+namespace {
+
+// RAII wrapper for JNI GetStringUTFChars / ReleaseStringUTFChars.
+// Safely handles null jstring inputs and OOM (GetStringUTFChars returning null)
+// without leaking UTF buffers on early returns or C++ exceptions, and without
+// ever calling ReleaseStringUTFChars with a null pointer.
+class ScopedJniUtfChars {
+public:
+    ScopedJniUtfChars(JNIEnv * env, jstring jstr) noexcept
+        : env_(env), jstr_(jstr), chars_(nullptr) {
+        if (env_ && jstr_) {
+            chars_ = env_->GetStringUTFChars(jstr_, nullptr);
+        }
+    }
+
+    ~ScopedJniUtfChars() {
+        release();
+    }
+
+    ScopedJniUtfChars(const ScopedJniUtfChars &) = delete;
+    ScopedJniUtfChars & operator=(const ScopedJniUtfChars &) = delete;
+
+    explicit operator bool() const noexcept { return chars_ != nullptr; }
+    const char * c_str() const noexcept { return chars_; }
+    std::string str() const { return chars_ ? std::string(chars_) : std::string(); }
+
+    void release() noexcept {
+        if (env_ && jstr_ && chars_) {
+            env_->ReleaseStringUTFChars(jstr_, chars_);
+            chars_ = nullptr;
+        }
+    }
+
+private:
+    JNIEnv * env_;
+    jstring jstr_;
+    const char * chars_;
+};
+
+} // namespace
 
 template<class T>
 static std::string join(const std::vector<T> &values, const std::string &delim) {
@@ -50,9 +99,6 @@ static std::string join(const std::vector<T> &values, const std::string &delim) 
 // otherwise a conservative single-session default, with only Snapdragon
 // 8 Elite (SM8750) keeping two. Overridable with MOBIINFER_HTP_SESSIONS.
 static int g_htp_sessions = 2;
-
-extern "C" void mobiinfer_apply_kv_offload_dir(llama_context * ctx);
-extern "C" void mobiinfer_pressure_set_kv_paged(int active);
 
 // Minimal copies of the Hexagon SDK fastrpc structs (remote.h) needed to issue
 // FASTRPC_GET_DOMAINS. Kept local so this file needs no SDK include path.
@@ -99,10 +145,9 @@ static_assert(sizeof(htp_probe::system_req_payload) == 32, "system_req_payload A
 static int detect_htp_sessions(std::string & soc_out) {
     soc_out = mobiinfer::android_prop_get("ro.soc.model");
 
-    const char * override = getenv("MOBIINFER_HTP_SESSIONS");
-    if (override && *override) {
-        int n = atoi(override);
-        if (n >= 1 && n <= 2) return n;
+    if (const int override_n = mobiinfer::android_env_get_int_bounded("MOBIINFER_HTP_SESSIONS", 0, 1, 2);
+            override_n >= 1 && override_n <= 2) {
+        return override_n;
     }
 
     // Conservative default when we cannot measure: one session. Only the one
@@ -209,11 +254,13 @@ static std::string format_last_error() {
 
 static void unload_native_state();
 
-// Exposed to moe_runtime.cpp so the MoE runtime picks the same number
-// of HTP devices as the JNI layer.
-extern "C" int mobiinfer_htp_session_count() {
+// Exposed to moe_runtime.cpp via moe_pressure_bridge.h so the MoE runtime
+// picks the same number of HTP devices as the JNI layer.
+namespace mobiinfer {
+int htp_session_count() {
     return g_htp_sessions;
 }
+} // namespace mobiinfer
 
 // Ask the Hexagon backend which GDN select value its one-time init cached.
 // Returns -1 when the backend is missing, -2 when the proc is missing.
@@ -302,9 +349,8 @@ static int query_hexagon_arch() {
 static constexpr int kTightVmemArchThreshold = 79;
 
 static bool tight_htp_vmem() {
-    const char * override = getenv("MOBIINFER_TIGHT_VMEM");
-    if (override && *override) {
-        return *override != '0';
+    if (const int override_v = mobiinfer::android_env_leading_nonzero("MOBIINFER_TIGHT_VMEM"); override_v >= 0) {
+        return override_v != 0;
     }
     const int arch = query_hexagon_arch();
     if (arch <= 0) {
@@ -317,10 +363,10 @@ static bool tight_htp_vmem() {
 // True when the device's HTP needs the legacy reduced MoE layout to fit in
 // the per-session mapping window. Overridable with MOBIINFER_LOW_VMEM=0/1.
 // Shares kTightVmemArchThreshold with tight_htp_vmem() (see note above).
-extern "C" int mobiinfer_low_vmem_required() {
-    const char * override = getenv("MOBIINFER_LOW_VMEM");
-    if (override && *override) {
-        return *override != '0';
+namespace mobiinfer {
+bool low_vmem_required() {
+    if (const int override_v = mobiinfer::android_env_leading_nonzero("MOBIINFER_LOW_VMEM"); override_v >= 0) {
+        return override_v != 0;
     }
 
     const int arch = query_hexagon_arch();
@@ -328,10 +374,11 @@ extern "C" int mobiinfer_low_vmem_required() {
          arch > 0 && arch < kTightVmemArchThreshold ? " (low-vmem layout required)" : "");
     if (arch <= 0) {
         LOGw("Hexagon arch query returned v%d; using the conservative low-vmem layout", arch);
-        return 1;
+        return true;
     }
-    return arch < kTightVmemArchThreshold ? 1 : 0;
+    return arch < kTightVmemArchThreshold;
 }
+} // namespace mobiinfer
 
 // Inference parameters mirror the iOS demo defaults (MTMDParams.swift / mtmd-ios.cpp):
 //   nThreads=4, nCtx=4096 (8192 for MiniCPM-V-4.6 to fit video frames),
@@ -363,16 +410,21 @@ constexpr int   TIGHT_VMEM_CONTEXT_SIZE     = 2048;
 // applied via mtmd_context_params.image_max_tokens, which rewrites
 // image_max_pixels = tokens * patch_area (clip-model.h).
 constexpr int   TIGHT_VMEM_IMAGE_MAX_TOKENS = 1024;
-// Aligned with the model's generation_config.json (do_sample=true,
-// temperature=0.7, top_k=0, top_p=1.0, repetition_penalty=1.0). top_k=0 and
-// top_p=1.0 effectively disable those filters, so sampling is pure
-// temperature-only as the model card recommends.
-constexpr float DEFAULT_SAMPLER_TEMP    = 0.7f;
+// Live in-app sampling temperature (0.0 = deterministic greedy, 0.6 = balanced
+// default). Stored atomically so UI slider changes never race with llamaDispatcher
+// owning g_moe_runtime or g_sampler; applied automatically on the next turn.
+static std::atomic<float>                 g_sampling_temperature{mobiinfer::kSamplingTempDefault};
+static float                              g_sampler_applied_temp = -1.0f;
+static mobiinfer::RuntimeSamplingOverride g_dense_sampling_override{};
+static std::mutex                         g_residual_proj_mtx;
+static std::string                        g_residual_proj_path;
+static float                              g_residual_proj_scale = 0.0f;
 
 static llama_model                      * g_model;
 static llama_context                    * g_context;
 static bool                               g_moe = false;
-static std::unique_ptr<MoeRuntime>          g_moe_runtime;
+static std::mutex                         g_moe_runtime_mtx;
+static std::unique_ptr<MoeRuntime>        g_moe_runtime;
 static std::string                        g_experts_path;
 static int                                g_batch_size = BATCH_SIZE;
 static llama_batch                        g_batch;
@@ -477,6 +529,15 @@ static int                                g_image_min_tokens = -1;
 static int                                g_image_max_tokens = -1;
 static std::atomic<bool>                  g_elastic_resize_enabled{false};
 
+// Process-wide LRU disk session KV snapshot store shared cleanly with MoeRuntime / server_context.
+static std::mutex                               g_session_kv_snap_mtx;
+static std::string                              g_session_kv_snap_dir;
+static uint64_t                                 g_session_kv_snap_max_bytes   = 2560ULL * 1024ULL * 1024ULL;
+static constexpr size_t                         k_session_kv_snap_max_entries = 8;
+static constexpr uint32_t                       k_session_kv_snap_min_tokens  = 4096;
+static std::shared_ptr<std::atomic<bool>>       g_session_kv_snap_enabled     = std::make_shared<std::atomic<bool>>(true);
+static std::shared_ptr<llama_kv_snapshot_store> g_session_kv_snap_store;
+
 // Effective n_ctx used to create g_context.  Set by prepare(); reads by
 // the few stay-under-context guards scattered through this file.  Kept
 // as a global rather than a llama_n_ctx() call so we don't depend on
@@ -505,12 +566,70 @@ static ggml_backend_dev_t g_cpu_only_devices[1] = { nullptr };
 static std::string g_loaded_model_path;
 static std::string g_loaded_mmproj_path;
 
+// Only the thread running the synchronous HTP init/probe records these fixed-format events.
+static thread_local FILE * htp_probe_file = nullptr;
+
+class ScopedHtpProbeFile {
+public:
+    explicit ScopedHtpProbeFile(const char * probe_path) {
+        if (!probe_path || !*probe_path) {
+            return;
+        }
+        path_ = probe_path;
+        done_path_ = path_ + ".done";
+        FILE * f = std::fopen(path_.c_str(), "w");
+        if (!f) {
+            path_.clear();
+            done_path_.clear();
+            return;
+        }
+        std::setvbuf(f, nullptr, _IONBF, 0);
+        std::fputs("HTP0 probe begin\n", f);
+        htp_probe_file = f;
+    }
+
+    ~ScopedHtpProbeFile() {
+        finalize("exception");
+    }
+
+    ScopedHtpProbeFile(const ScopedHtpProbeFile &) = delete;
+    ScopedHtpProbeFile & operator=(const ScopedHtpProbeFile &) = delete;
+
+    void finish(const char * backend_code) noexcept {
+        finalize(backend_code ? backend_code : "unknown");
+    }
+
+private:
+    void finalize(const char * outcome) noexcept {
+        if (!htp_probe_file) {
+            return;
+        }
+        std::fprintf(htp_probe_file, "HTP0 probe finish backend=%s\n", outcome);
+        std::fclose(htp_probe_file);
+        htp_probe_file = nullptr;
+        if (!path_.empty()) {
+            if (std::rename(path_.c_str(), done_path_.c_str()) != 0) {
+                LOGw("Failed to finalize HTP probe log");
+                std::remove(path_.c_str());
+            }
+            path_.clear();
+            done_path_.clear();
+        }
+    }
+
+    std::string path_;
+    std::string done_path_;
+};
+
 static bool probe_hexagon_session_usable(ggml_backend_dev_t htp0) {
     if (!htp0) return false;
     static std::mutex probe_mu;
     static std::optional<bool> cached;
     std::lock_guard<std::mutex> lk(probe_mu);
     if (cached.has_value()) {
+        if (htp_probe_file) {
+            std::fprintf(htp_probe_file, "HTP0 usable=%d (cached)\n", *cached ? 1 : 0);
+        }
         return *cached;
     }
     bool usable = false;
@@ -526,6 +645,9 @@ static bool probe_hexagon_session_usable(ggml_backend_dev_t htp0) {
     } catch (...) {
         LOGw("Hexagon HTP0 session probe failed (unknown exception); falling back to GPU/CPU");
         usable = false;
+    }
+    if (htp_probe_file) {
+        std::fprintf(htp_probe_file, "HTP0 usable=%d\n", usable ? 1 : 0);
     }
     cached = usable;
     return usable;
@@ -620,6 +742,9 @@ static void apply_minicpm5_thinking_suffix(std::string &prompt) {
 static std::atomic<bool> g_htp_load_rejected{false};
 
 static void llama_jni_log_callback(enum ggml_log_level level, const char * text, void * user) {
+    if (htp_probe_file && text && std::strncmp(text, "htp-probe ", 10) == 0) {
+        std::fputs(text, htp_probe_file);
+    }
     if (level == GGML_LOG_LEVEL_ERROR && text && *text) {
         if (std::strstr(text, "ggml-hex:") && std::strstr(text, "failed to open session") &&
             std::strstr(text, "0x80000406")) {
@@ -650,31 +775,55 @@ Java_com_mobiinfer_demo_LlamaEngine_consumeHtpLoadRejection(JNIEnv *, jobject) {
 
 extern "C"
 JNIEXPORT void JNICALL
-Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstring nativeLibDir, jboolean allowHtp) {
+Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstring nativeLibDir, jboolean allowHtp, jstring probePath) {
     g_allow_htp = allowHtp == JNI_TRUE;
     g_htp_load_rejected.store(false);
     llama_log_set(llama_jni_log_callback, nullptr);
     mtmd_helper_log_set(llama_jni_log_callback, nullptr);
 
     try {
-        const auto *native_path = env->GetStringUTFChars(nativeLibDir, 0);
-        if (!native_path) return; // JVM already has a pending allocation exception.
-        const std::string backend_path(native_path);
-        env->ReleaseStringUTFChars(nativeLibDir, native_path);
+        ScopedJniUtfChars native_path(env, nativeLibDir);
+        if (!native_path) return; // Null input or pending JVM OutOfMemoryError.
+        const std::string backend_path = native_path.str();
+        native_path.release();
+        std::string probe_path_str;
+        if (probePath != nullptr) {
+            ScopedJniUtfChars probe_chars(env, probePath);
+            if (!probe_chars) {
+                if (env->ExceptionCheck()) return; // Pending JVM OutOfMemoryError.
+            } else if (probe_chars.c_str()[0] != '\0') {
+                probe_path_str = probe_chars.str();
+            }
+        }
+        const char * probe_path = probe_path_str.empty() ? nullptr : probe_path_str.c_str();
         const auto *path_to_backend = backend_path.c_str();
         LOGi("Loading backends from %s", path_to_backend);
         setenv("ADSP_LIBRARY_PATH", path_to_backend, 1);
+        // Prevent ggml_backend_registry / ggml_backend_load_all_from_path from
+        // touching libcdsprpc.so at all when HTP is disabled (chipset policy or
+        // crash-guard fallback after an interrupted probe).
+        mobiinfer::android_set_or_unset_env("GGML_DISABLE_HEXAGON", !g_allow_htp, "1");
+        // Create the unbuffered probe marker before any call that can load or
+        // invoke libcdsprpc.so (detect_htp_sessions, backend registration, and
+        // HTP0 session probing).
+        ScopedHtpProbeFile htp_probe_guard(g_allow_htp ? probe_path : nullptr);
         // Register the HTP sessions before the backend's one-time registry
         // initialization. Two sessions on dual-CDSP SoCs (8 Elite / SM8750);
         // one on single-CDSP SoCs (8 Gen 5 / SM8850). Dense models still
         // explicitly select only HTP0.
         std::string soc_model;
         if (g_allow_htp) {
+            if (htp_probe_file) {
+                std::fputs("htp-probe detect-sessions begin\n", htp_probe_file);
+            }
             g_htp_sessions = detect_htp_sessions(soc_model);
+            if (htp_probe_file) {
+                std::fprintf(htp_probe_file, "htp-probe detect-sessions done sessions=%d\n", g_htp_sessions);
+            }
         } else {
             soc_model = mobiinfer::android_prop_get("ro.soc.model");
             g_htp_sessions = 0;
-            LOGi("HTP disabled by Android chipset policy; using Standard GGUF");
+            LOGi("HTP disabled (chipset policy or crash-guard fallback); using Vulkan GPU / CPU");
         }
         {
             std::lock_guard<std::mutex> lock(g_last_error_mutex);
@@ -694,7 +843,7 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         }
         using kmp_set_blocktime_fn = void (*)(int);
         if (auto fn = reinterpret_cast<kmp_set_blocktime_fn>(dlsym(RTLD_DEFAULT, "kmp_set_blocktime"))) {
-            fn(std::atoi(kmp_val));
+            fn(mobiinfer::android_prop_parse_int(kmp_val, 0, /*allow_zero=*/true));
         }
         LOGi("OpenMP wait: KMP_BLOCKTIME=%s", kmp_val);
         // Default to polling via the dedicated nonblocking DSP queue API.
@@ -723,58 +872,33 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
                 "debug.mobiinfer.q4_trace", "LLAMA_Q4_TRACE");
         LOGi("Qwen4 trace: LLAMA_Q4_TRACE=%s", !q4_trace_property.empty() ? q4_trace_property.c_str() : "(unset)");
         q4trace::init_from_env();
-        // Logits rollback probe.  Off unless debug.mobiinfer.q4_probe is set.
-        // Optional companion properties select the matrix subset and attach the
-        // APK/model SHA-256 recorded by the device harness to every probe line.
+        // Logits rollback probe & one-time process-init debug property bridges.
+        // Direct (prop -> env) bridges are declared centrally in kJniInitDirectPropBridges.
         using mobiinfer::android_bridge_prop_to_env;
-        android_bridge_prop_to_env("debug.mobiinfer.q4_fused_rs_verify", "LLAMA_Q4_FUSED_RS_VERIFY");
-        android_bridge_prop_to_env("debug.mobiinfer.q4_hc_group_norm", "LLAMA_Q4_HC_GROUP_NORM");
+        using mobiinfer::android_set_or_unset_env;
+        const std::string app_files_dir = mobiinfer::pressure_controller().get_files_dir();
+        const char * kAppFilesDir = app_files_dir.c_str();
+        mobiinfer::android_bridge_props_to_env(mobiinfer::kJniInitDirectPropBridges);
         const auto q4_target_sync = android_bridge_prop_to_env("debug.mobiinfer.q4_target_sync_scope", "LLAMA_Q4_TARGET_SYNC_SCOPE");
-        if ((q4_target_sync == "0" || q4_target_sync == "1" || q4_target_sync == "2" || q4_target_sync == "3") &&
-            !q4_trace_property.empty() && q4_trace_property[0] == '1') {
-            setenv("LLAMA_Q4_TARGET_SYNC_DIR", "/data/user/0/com.mobiinfer.demo/files", 1);
-        } else {
-            unsetenv("LLAMA_Q4_TARGET_SYNC_DIR");
-        }
-        android_bridge_prop_to_env("debug.mobiinfer.q4_fa_fixed_bc", "LLAMA_Q4_FA_FIXED_BC");
+        const bool q4_target_sync_on =
+            (q4_target_sync == "0" || q4_target_sync == "1" || q4_target_sync == "2" || q4_target_sync == "3") &&
+            !q4_trace_property.empty() && q4_trace_property[0] == '1';
+        android_set_or_unset_env("LLAMA_Q4_TARGET_SYNC_DIR", q4_target_sync_on, kAppFilesDir);
         const auto q4_fa_num = android_bridge_prop_to_env("debug.mobiinfer.q4_fa_numerics", "LLAMA_Q4_FA_NUMERICS");
-        if (q4_fa_num == "1" || q4_fa_num == "2") setenv("LLAMA_Q4_FA_NUMERICS_DIR", "/data/user/0/com.mobiinfer.demo/files", 1);
-        else unsetenv("LLAMA_Q4_FA_NUMERICS_DIR");
+        android_set_or_unset_env("LLAMA_Q4_FA_NUMERICS_DIR", q4_fa_num == "1" || q4_fa_num == "2", kAppFilesDir);
         const auto q4_hc_dump = android_bridge_prop_to_env("debug.mobiinfer.q4_hc_norm_dump", "LLAMA_Q4_HC_NORM_DUMP");
-        if (q4_hc_dump == "1") setenv("LLAMA_Q4_HC_NORM_DIR", "/data/user/0/com.mobiinfer.demo/files", 1);
-        else unsetenv("LLAMA_Q4_HC_NORM_DIR");
-        android_bridge_prop_to_env("debug.mobiinfer.q4_dflash_sync_scope", "LLAMA_Q4_DFLASH_SYNC_SCOPE");
-        android_bridge_prop_to_env("debug.mobiinfer.q4_verify_slot", "LLAMA_MOE_VERIFY_SLOT");
-        android_bridge_prop_to_env("debug.mobiinfer.q4_dsp_boundary", "LLAMA_Q4_DSP_BOUNDARY");
-        android_bridge_prop_to_env("debug.mobiinfer.q4_boundary_op_mask", "LLAMA_Q4_BOUNDARY_OP_MASK");
-        android_bridge_prop_to_env("debug.mobiinfer.q4_rs_host_buffer", "LLAMA_Q4_RS_HOST_BUFFER");
+        android_set_or_unset_env("LLAMA_Q4_HC_NORM_DIR", q4_hc_dump == "1", kAppFilesDir);
         const auto q4_indexer_num = android_bridge_prop_to_env("debug.mobiinfer.q4_indexer_numerics", "LLAMA_Q4_INDEXER_NUMERICS");
-        if (q4_indexer_num == "1" || q4_indexer_num == "2")
-            setenv("LLAMA_Q4_INDEXER_NUMERICS_DIR", "/data/user/0/com.mobiinfer.demo/files", 1);
-        else unsetenv("LLAMA_Q4_INDEXER_NUMERICS_DIR");
+        android_set_or_unset_env("LLAMA_Q4_INDEXER_NUMERICS_DIR", q4_indexer_num == "1" || q4_indexer_num == "2", kAppFilesDir);
         const auto q4_state_dump = android_bridge_prop_to_env("debug.mobiinfer.q4_gdn_state_dump", "LLAMA_Q4_GDN_STATE_DUMP");
-        if (q4_state_dump == "1") setenv("LLAMA_Q4_GDN_STATE_DIR", "/data/user/0/com.mobiinfer.demo/files", 1);
-        else unsetenv("LLAMA_Q4_GDN_STATE_DIR");
-        android_bridge_prop_to_env("debug.mobiinfer.q4_fa_select", "GGML_HEXAGON_FA_SELECT");
-        android_bridge_prop_to_env("debug.mobiinfer.q4_io_timing", "LLAMA_Q4_IO_TIMING");
+        android_set_or_unset_env("LLAMA_Q4_GDN_STATE_DIR", q4_state_dump == "1", kAppFilesDir);
         const std::string q4_dsp_profile_prop = mobiinfer::android_prop_get("debug.mobiinfer.q4_dsp_profile");
         if (!q4_dsp_profile_prop.empty()) {
-            setenv("GGML_HEXAGON_PROFILE", q4_dsp_profile_prop.c_str(), 1);
+            android_set_or_unset_env("GGML_HEXAGON_PROFILE", true, q4_dsp_profile_prop.c_str());
         }
-        if (q4_dsp_profile_prop == "1") {
-            setenv("LLAMA_Q4_DSP_PROFILE_PATH", "/data/user/0/com.mobiinfer.demo/files/q4-ops.tsv", 1);
-        } else {
-            unsetenv("LLAMA_Q4_DSP_PROFILE_PATH");
-        }
-        android_bridge_prop_to_env("debug.mobiinfer.qwen4_ple_prefetch", "LLAMA_QWEN4_PLE_PREFETCH");
-        android_bridge_prop_to_env("debug.mobiinfer.qwen4_ple_hoist", "LLAMA_QWEN4_PLE_HOIST");
-        android_bridge_prop_to_env("debug.mobiinfer.gallocr_fusion_layout", "GGML_GALLOCR_FUSION_LAYOUT");
-        android_bridge_prop_to_env("debug.mobiinfer.gallocr_ssm_conv", "GGML_GALLOCR_FUSION_SSM_CONV");
-        android_bridge_prop_to_env("debug.mobiinfer.hex_opfusion", "GGML_HEXAGON_OPFUSION");
-        android_bridge_prop_to_env("debug.mobiinfer.hex_fuse_qsa_expand_add", "GGML_HEXAGON_FUSE_QSA_EXPAND_ADD");
-        android_bridge_prop_to_env("debug.mobiinfer.hex_4row", "GGML_HEXAGON_4ROW");
-        android_bridge_prop_to_env("debug.mobiinfer.hmx_smallm_pipe", "GGML_HEXAGON_HMX_SMALLM_PIPELINE");
-        android_bridge_prop_to_env("debug.mobiinfer.q4_rs_replacement_step", "LLAMA_Q4_RS_REPLACEMENT_STEP");
+        const std::string q4_ops_path = app_files_dir + "/q4-ops.tsv";
+        android_set_or_unset_env("LLAMA_Q4_DSP_PROFILE_PATH", q4_dsp_profile_prop == "1",
+                                 q4_ops_path.c_str());
         const std::string q4_probe       = android_bridge_prop_to_env("debug.mobiinfer.q4_probe",       "LLAMA_Q4_PROBE");
         const std::string q4_probe_cases = android_bridge_prop_to_env("debug.mobiinfer.q4_probe_cases", "LLAMA_Q4_PROBE_CASES");
         const std::string q4_probe_refs  = android_bridge_prop_to_env("debug.mobiinfer.q4_probe_refs",  "LLAMA_Q4_PROBE_REFS");
@@ -802,10 +926,8 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         std::string q4_gdn_env = "(unset, library default 2)";
         if (q4_gdn.set_env) {
             q4_gdn_env = std::to_string(q4_gdn.effective);
-            setenv("GGML_HEXAGON_GDN_SELECT", q4_gdn_env.c_str(), 1);
-        } else {
-            unsetenv("GGML_HEXAGON_GDN_SELECT");
         }
+        android_set_or_unset_env("GGML_HEXAGON_GDN_SELECT", q4_gdn.set_env, q4_gdn_env.c_str());
         LOGi("Qwen4 GDN select: debug.mobiinfer.q4_gdn_select=%s -> GGML_HEXAGON_GDN_SELECT=%s effective=%d (%s)%s",
              !q4_gdn_select_property.empty() ? q4_gdn_select_property.c_str() : "(unset)",
              q4_gdn_env.c_str(), q4_gdn.effective, q4diag::gdn_select_mode(q4_gdn.effective),
@@ -814,11 +936,7 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         // after htp_iface_hwinfo() at session open (search "Q4 GDN select").
         const std::string q4_force_ckpt_property = mobiinfer::android_prop_get("debug.mobiinfer.q4_force_ckpt");
         const bool q4_force_ckpt = q4diag::parse_force_ckpt(q4_force_ckpt_property.c_str());
-        if (q4_force_ckpt) {
-            setenv("LLAMA_Q4_FORCE_CKPT", "1", 1);
-        } else {
-            unsetenv("LLAMA_Q4_FORCE_CKPT");
-        }
+        android_set_or_unset_env("LLAMA_Q4_FORCE_CKPT", q4_force_ckpt, "1");
         LOGi("Qwen4 force checkpoint: debug.mobiinfer.q4_force_ckpt=%s -> LLAMA_Q4_FORCE_CKPT=%s",
              !q4_force_ckpt_property.empty() ? q4_force_ckpt_property.c_str() : "(unset)",
              q4_force_ckpt ? "1" : "(unset)");
@@ -826,11 +944,7 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         // (src/q4-rs-dump.h); unset/0 leaves every dump path compiled but idle.
         const std::string q4_rs_dump_property = mobiinfer::android_prop_get("debug.mobiinfer.q4_rs_dump");
         const bool q4_rs_dump = !q4_rs_dump_property.empty() && q4_rs_dump_property != "0";
-        if (q4_rs_dump) {
-            setenv("LLAMA_Q4_RS_DUMP", "1", 1);
-        } else {
-            unsetenv("LLAMA_Q4_RS_DUMP");
-        }
+        android_set_or_unset_env("LLAMA_Q4_RS_DUMP", q4_rs_dump, "1");
         LOGi("Qwen4 RS dump: debug.mobiinfer.q4_rs_dump=%s -> LLAMA_Q4_RS_DUMP=%s",
              !q4_rs_dump_property.empty() ? q4_rs_dump_property.c_str() : "(unset)",
              q4_rs_dump ? "1" : "(unset)");
@@ -864,14 +978,7 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         const std::string dma_pace_prop = android_bridge_prop_to_env(
                 "debug.mobiinfer.dma_pace_mode", "GGML_HEXAGON_DMA_PACE_MODE");
         g_dma_pace_prop_override.store(!dma_pace_prop.empty(), std::memory_order_release);
-        android_bridge_prop_to_env("debug.mobiinfer.dma_pace_l1", "GGML_HEXAGON_DMA_PACE_L1");
-        android_bridge_prop_to_env("debug.mobiinfer.dma_pace_l2", "GGML_HEXAGON_DMA_PACE_L2");
-        android_bridge_prop_to_env("debug.mobiinfer.dma_pace_force", "GGML_HEXAGON_DMA_PACE_FORCE");
-        android_bridge_prop_to_env("debug.mobiinfer.dma_pace_single_flight", "GGML_HEXAGON_DMA_PACE_SINGLE_FLIGHT");
-        android_bridge_prop_to_env("debug.mobiinfer.dma_pace_auto_max", "GGML_HEXAGON_DMA_PACE_AUTO_MAX");
-        android_bridge_prop_to_env("debug.mobiinfer.dma_pace_auto_thresh", "GGML_HEXAGON_DMA_PACE_AUTO_THRESH");
-        android_bridge_prop_to_env("debug.mobiinfer.dma_pace_hw_l1", "GGML_HEXAGON_DMA_PACE_HW_L1");
-        android_bridge_prop_to_env("debug.mobiinfer.dma_pace_hw_l2", "GGML_HEXAGON_DMA_PACE_HW_L2");
+        mobiinfer::android_bridge_props_to_env(mobiinfer::kJniInitDmaPacePropBridges);
         LOGi("HTP adaptive DMA pacing: debug.mobiinfer.dma_pace_mode=%s (pinned=%d)",
              !dma_pace_prop.empty() ? dma_pace_prop.c_str() : "(unset, lifecycle-managed)",
              g_dma_pace_prop_override.load(std::memory_order_acquire) ? 1 : 0);
@@ -883,8 +990,27 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
             llama_log_set(llama_jni_log_callback, &profiling_log);
             LOGi("HTP profiling enabled; detailed records use runtime.log");
         }
-        setenv("GGML_HEXAGON_MBUF", "256M,512M,4G", 1);
-        LOGi("ADSP_LIBRARY_PATH=%s", getenv("ADSP_LIBRARY_PATH"));
+        if (!mobiinfer::android_env_is_set("GGML_HEXAGON_MBUF")) {
+            const std::string mbuf_prop = mobiinfer::android_prop_get("debug.mobiinfer.hexagon_mbuf");
+            if (!mbuf_prop.empty()) {
+                setenv("GGML_HEXAGON_MBUF", mbuf_prop.c_str(), 1);
+            } else {
+                const long pages = sysconf(_SC_PHYS_PAGES);
+                const long page_size = sysconf(_SC_PAGESIZE);
+                const int64_t phys_bytes = (pages > 0 && page_size > 0)
+                    ? (int64_t) pages * (int64_t) page_size
+                    : 0;
+                // On 12 GB+ devices, raise opt_mbuf_static to 1536M so a 1M Q8_0 streaming KV
+                // staging layer (~1,088 MiB) fits in a single Hexagon static buffer plan, and
+                // opt_mbuf_dyn=512M matches ggml-hexagon's native default for long-context compute.
+                const char * default_mbuf = (phys_bytes >= kRamTier12GbBytes)
+                    ? "512M,1536M,4G"
+                    : "256M,512M,4G";
+                setenv("GGML_HEXAGON_MBUF", default_mbuf, 1);
+            }
+        }
+        const char * adsp_lib_path = mobiinfer::android_env_get("ADSP_LIBRARY_PATH");
+        LOGi("ADSP_LIBRARY_PATH=%s", adsp_lib_path ? adsp_lib_path : "(null)");
         ggml_backend_load_all_from_path(path_to_backend);
 
         if (ggml_backend_reg_count() == 0) {
@@ -918,6 +1044,7 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
                  free_mem / (1024.0 * 1024.0), total_mem / (1024.0 * 1024.0));
         }
         const RuntimeBackend resolved = refresh_runtime_backend();
+        htp_probe_guard.finish(runtime_backend_code(resolved));
         LOGi("Active runtime backend: %s (%s)",
              runtime_backend_code(resolved), g_backend_description.c_str());
         LOGi("Backend initiated; Log handler set.");
@@ -950,20 +1077,35 @@ Java_com_mobiinfer_demo_LlamaEngine_nativeGetBackendDescription(JNIEnv *env, job
 }
 
 extern "C"
+JNIEXPORT jboolean JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_nativeIsLowVmem(JNIEnv * /*env*/, jobject /*unused*/) {
+    if (!g_model && !g_moe_runtime) {
+        refresh_runtime_backend();
+    }
+    RuntimeBackend backend = RuntimeBackend::CPU;
+    {
+        std::lock_guard<std::mutex> lk(g_backend_mu);
+        backend = g_active_backend;
+    }
+    if (backend != RuntimeBackend::NPU_HEXAGON) {
+        return JNI_FALSE;
+    }
+    return mobiinfer::low_vmem_required() ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C"
 JNIEXPORT jint JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_startLocalApiNative(JNIEnv * env, jobject, jint port, jstring key) {
     if (!g_moe_runtime) return -1;
     std::string api_key;
     if (key != nullptr) {
-        const char * chars = env->GetStringUTFChars(key, nullptr);
+        ScopedJniUtfChars chars(env, key);
         if (!chars) return 0;
         try {
-            api_key.assign(chars);
+            api_key = chars.str();
         } catch (...) {
-            env->ReleaseStringUTFChars(key, chars);
             return 0;
         }
-        env->ReleaseStringUTFChars(key, chars);
     }
     try {
         return g_moe_runtime->startLocalApi(static_cast<int>(port), api_key);
@@ -975,14 +1117,136 @@ Java_com_mobiinfer_demo_LlamaEngine_startLocalApiNative(JNIEnv * env, jobject, j
 
 extern "C"
 JNIEXPORT jint JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_startLocalApiWithHostNative(
+        JNIEnv * env, jobject, jstring host, jint port, jstring key) {
+    if (!g_moe_runtime) return -1;
+    std::string bind_host = MoeRuntime::kLocalApiLoopbackHost;
+    if (host != nullptr) {
+        ScopedJniUtfChars host_chars(env, host);
+        if (!host_chars) return 0;
+        try {
+            bind_host = host_chars.str();
+        } catch (...) {
+            return 0;
+        }
+    }
+    if (!MoeRuntime::isValidLocalApiBindHost(bind_host)) {
+        LOGw("Rejecting unsupported local API bind host: '%s'", bind_host.c_str());
+        return -3;
+    }
+    std::string api_key;
+    if (key != nullptr) {
+        ScopedJniUtfChars key_chars(env, key);
+        if (!key_chars) return 0;
+        try {
+            api_key = key_chars.str();
+        } catch (...) {
+            return 0;
+        }
+    }
+    try {
+        return g_moe_runtime->startLocalApi(static_cast<int>(port), api_key, bind_host);
+    } catch (const std::exception & e) {
+        LOGe("Cannot start local API on %s:%d: %s", bind_host.c_str(), static_cast<int>(port), e.what());
+        return 0;
+    }
+}
+
+extern "C"
+JNIEXPORT jint JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_rebindLocalApiNative(
+        JNIEnv * env, jobject, jstring host, jint port, jstring key) {
+    if (!g_moe_runtime) return -1;
+    std::string bind_host = MoeRuntime::kLocalApiLoopbackHost;
+    if (host != nullptr) {
+        ScopedJniUtfChars host_chars(env, host);
+        if (!host_chars) return 0;
+        try {
+            bind_host = host_chars.str();
+        } catch (...) {
+            return 0;
+        }
+    }
+    if (!MoeRuntime::isValidLocalApiBindHost(bind_host)) {
+        LOGw("Rejecting unsupported local API bind host: '%s'", bind_host.c_str());
+        return -3;
+    }
+    std::string api_key;
+    if (key != nullptr) {
+        ScopedJniUtfChars key_chars(env, key);
+        if (!key_chars) return 0;
+        try {
+            api_key = key_chars.str();
+        } catch (...) {
+            return 0;
+        }
+    }
+    try {
+        return g_moe_runtime->rebindLocalApi(bind_host, static_cast<int>(port), api_key);
+    } catch (const std::exception & e) {
+        LOGe("Cannot rebind local API on %s:%d: %s", bind_host.c_str(), static_cast<int>(port), e.what());
+        return 0;
+    }
+}
+
+extern "C"
+JNIEXPORT jint JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_localApiPortNative(JNIEnv *, jobject) {
     return g_moe_runtime ? g_moe_runtime->localApiPort() : 0;
+}
+
+extern "C"
+JNIEXPORT jstring JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_localApiBindHostNative(JNIEnv * env, jobject) {
+    const std::string host = g_moe_runtime ? g_moe_runtime->localApiBindHost() : "";
+    return env->NewStringUTF(host.c_str());
+}
+
+extern "C"
+JNIEXPORT jstring JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_localApiInternalTokenNative(JNIEnv * env, jobject) {
+    const std::string token = g_moe_runtime ? g_moe_runtime->localApiInternalToken() : "";
+    return env->NewStringUTF(token.c_str());
 }
 
 extern "C"
 JNIEXPORT void JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_stopLocalApiNative(JNIEnv *, jobject) {
     if (g_moe_runtime) g_moe_runtime->stopLocalApi();
+}
+
+extern "C"
+JNIEXPORT jstring JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_getLocalApiTelemetryJsonNative(JNIEnv * env, jobject) {
+    // Read /proc/meminfo outside g_moe_runtime_mtx so the mutex is held only
+    // for the sub-5us atomic/ring-buffer snapshot copy.
+    const int64_t mem_avail_mb = mobiinfer::read_proc_mem_available_mb();
+    std::string json;
+    {
+        std::lock_guard<std::mutex> lock(g_moe_runtime_mtx);
+        if (g_moe_runtime) {
+            json = g_moe_runtime->localApiTelemetryJson(mem_avail_mb);
+        } else {
+            mobiinfer::LocalApiTelemetryContext empty_ctx;
+            empty_ctx.mem_available_mb = mem_avail_mb;
+            mobiinfer::LocalApiTelemetry empty_tel;
+            json = empty_tel.to_json(empty_ctx);
+        }
+    }
+    const std::vector<uint16_t> u16 = jni_utf8::utf8_to_utf16(json);
+    static const jchar kEmpty = 0;
+    return env->NewString(
+        u16.empty() ? &kEmpty : reinterpret_cast<const jchar *>(u16.data()),
+        static_cast<jsize>(u16.size()));
+}
+
+extern "C"
+JNIEXPORT void JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_resetLocalApiTelemetryNative(JNIEnv *, jobject) {
+    std::lock_guard<std::mutex> lock(g_moe_runtime_mtx);
+    if (g_moe_runtime) {
+        g_moe_runtime->resetLocalApiTelemetry();
+    }
 }
 
 extern "C"
@@ -1009,13 +1273,19 @@ Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_pa
     RuntimeBackend active_backend = refresh_runtime_backend();
     llama_model_params model_params = llama_model_default_params();
     const bool tight_vmem = (active_backend == RuntimeBackend::NPU_HEXAGON) && tight_htp_vmem();
-    g_requested_context_size = context_size > 0 ? context_size : DEFAULT_CONTEXT_SIZE;
-    if (tight_vmem && g_requested_context_size > TIGHT_VMEM_CONTEXT_SIZE) {
-        // Keep the KV cache small enough for the single HTP mapping window.
+    g_moe = jexperts_path != nullptr;
+    g_requested_context_size = context_size > 0
+        ? context_size
+        : (g_moe ? kDefaultContextSize : DEFAULT_CONTEXT_SIZE);
+    if (!g_moe && tight_vmem && g_requested_context_size > TIGHT_VMEM_CONTEXT_SIZE) {
+        // Keep the dense KV cache small enough for the single 32-bit HTP mapping window.
+        // MoE bundles enforce their own architecture-aware low-VMEM caps inside MoeRuntime
+        // (moe_clamp_context_size: 32K hybrid GDN, 16K/8K all-attention).
+        LOGw("%s: clamping dense n_ctx=%d -> %d on tight-VMEM Hexagon device",
+             __func__, g_requested_context_size, TIGHT_VMEM_CONTEXT_SIZE);
         g_requested_context_size = TIGHT_VMEM_CONTEXT_SIZE;
     }
 
-    g_moe = jexperts_path != nullptr;
     g_experts_path.clear();
     g_batch_size = g_moe ? 8 : (tight_vmem ? TIGHT_VMEM_BATCH_SIZE : BATCH_SIZE);
     LOGi("Runtime backend=%s (%s) tight_vmem=%d arch=v%d n_batch=%d n_ctx=%d moe_bundle=%d",
@@ -1033,9 +1303,18 @@ Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_pa
     }
 
     if (g_moe) {
-        const char *path = env->GetStringUTFChars(jexperts_path, nullptr);
-        g_experts_path = path;
-        env->ReleaseStringUTFChars(jexperts_path, path);
+        ScopedJniUtfChars path(env, jexperts_path);
+        if (!path) {
+            set_last_error("Invalid MoE experts path");
+            return 1;
+        }
+        try {
+            g_experts_path = path.str();
+        } catch (const std::exception & e) {
+            set_last_error(std::string("Cannot copy MoE experts path: ") + e.what());
+            return 1;
+        }
+        path.release();
         // MoeRuntime owns and RAII-guards all LLAMA_MOE_* env vars (including
         // LLAMA_MOE_HTP_PACKED_DIR and LLAMA_MOE_IO_POOL) so unload / model
         // switch leaves zero sticky MoE state in the process environment.
@@ -1044,14 +1323,18 @@ Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_pa
         unsetenv("LLAMA_MOE_HTP_PACKED_DIR");
     }
 
-    const auto *model_path = env->GetStringUTFChars(jmodel_path, 0);
+    ScopedJniUtfChars model_path_utf(env, jmodel_path);
+    if (!model_path_utf) {
+        set_last_error("Invalid model path");
+        return 1;
+    }
+    const char * model_path = model_path_utf.c_str();
     LOGi("%s: Loading model from: \n%s\n", __func__, model_path);
 
     FILE *f = fopen(model_path, "rb");
     if (!f) {
         LOGe("%s: Cannot open model file! Permission denied or file not found: %s", __func__, model_path);
         set_last_error(std::string("Cannot open model file: ") + model_path);
-        env->ReleaseStringUTFChars(jmodel_path, model_path);
         return 1;
     }
     fseeko(f, 0, SEEK_END);
@@ -1099,7 +1382,6 @@ Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_pa
         if (!devices[0]) {
             LOGe("Hexagon backend did not expose HTP0");
             set_last_error("Hexagon backend did not expose HTP0");
-            env->ReleaseStringUTFChars(jmodel_path, model_path);
             return 3;
         }
         if (dual_htp && !devices[1]) {
@@ -1166,22 +1448,55 @@ Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_pa
 
     if (g_moe) {
         try {
-            g_moe_runtime = std::make_unique<MoeRuntime>(
+            auto runtime = std::make_unique<MoeRuntime>(
                 model_path, g_experts_path, memory_budget_mb, g_requested_context_size,
                 g_image_min_tokens, g_image_max_tokens,
                 g_elastic_resize_enabled.load(std::memory_order_acquire));
+            runtime->setSamplingTemperature(
+                g_sampling_temperature.load(std::memory_order_acquire));
+            {
+                std::string rp_path;
+                float rp_scale = 0.0f;
+                {
+                    std::lock_guard<std::mutex> lock(g_residual_proj_mtx);
+                    rp_path = g_residual_proj_path;
+                    rp_scale = g_residual_proj_scale;
+                }
+                if (rp_scale > 0.0f && !rp_path.empty()) {
+                    runtime->setResidualProjection(rp_path, rp_scale);
+                }
+            }
+            std::shared_ptr<llama_kv_snapshot_store> snap_store;
+            std::shared_ptr<std::atomic<bool>>       snap_flag;
+            {
+                std::lock_guard<std::mutex> lock(g_session_kv_snap_mtx);
+                if (!g_session_kv_snap_store && !g_session_kv_snap_dir.empty()) {
+                    llama_kv_snapshot_store_config cfg{};
+                    cfg.snapshot_dir = g_session_kv_snap_dir;
+                    cfg.max_bytes    = g_session_kv_snap_max_bytes;
+                    cfg.max_entries  = k_session_kv_snap_max_entries;
+                    g_session_kv_snap_store = std::make_shared<llama_kv_snapshot_store>(cfg);
+                }
+                snap_store = (g_session_kv_snap_store && g_session_kv_snap_store->is_open())
+                    ? g_session_kv_snap_store
+                    : nullptr;
+                snap_flag  = g_session_kv_snap_enabled;
+            }
+            runtime->setSessionKvSnapshotStore(
+                std::move(snap_store), std::move(snap_flag), k_session_kv_snap_min_tokens);
+            {
+                std::lock_guard<std::mutex> lock(g_moe_runtime_mtx);
+                g_moe_runtime = std::move(runtime);
+            }
         } catch (const std::exception & e) {
             LOGe("MoE runtime: configuration failed: %s", e.what());
             set_last_error(std::string("MoE configuration failed: ") + e.what());
-            env->ReleaseStringUTFChars(jmodel_path, model_path);
             return 4;
         } catch (...) {
             LOGe("MoE runtime: configuration failed: unknown native error");
             set_last_error("MoE configuration failed: unknown native error");
-            env->ReleaseStringUTFChars(jmodel_path, model_path);
             return 4;
         }
-        env->ReleaseStringUTFChars(jmodel_path, model_path);
         return 0; // The CLI core loads target, draft and vision together in prepare().
     }
 
@@ -1197,8 +1512,8 @@ Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_pa
             g_backend_description = large_file_mmap ? "CPU (ARM KleidiAI, mmap)" : "CPU (ARM KleidiAI)";
         }
     }
-    std::string loaded_path(model_path);
-    env->ReleaseStringUTFChars(jmodel_path, model_path);
+    std::string loaded_path = model_path_utf.str();
+    model_path_utf.release();
     if (!model) {
         LOGe("%s: llama_model_load_from_file returned null! Check logcat for llama.cpp internal errors.", __func__);
         set_last_error("llama_model_load_from_file returned null");
@@ -1218,9 +1533,22 @@ Java_com_mobiinfer_demo_LlamaEngine_loadMmproj(JNIEnv *env, jobject,
                                                         jint jimage_max_slice_nums) {
     clear_last_error();
     if (g_moe_runtime) {
-        const char *path = env->GetStringUTFChars(jmmproj_path, nullptr);
-        g_moe_runtime->setVisionPath(path);
-        env->ReleaseStringUTFChars(jmmproj_path, path);
+        ScopedJniUtfChars path(env, jmmproj_path);
+        if (!path) {
+            set_last_error("Invalid mmproj path");
+            return 1;
+        }
+        try {
+            g_moe_runtime->setVisionPath(path.c_str());
+        } catch (const std::exception & e) {
+            LOGe("MoE vision configuration failed: %s", e.what());
+            set_last_error(std::string("MoE vision configuration failed: ") + e.what());
+            return 1;
+        } catch (...) {
+            LOGe("MoE vision configuration failed: unknown native error");
+            set_last_error("MoE vision configuration failed: unknown native error");
+            return 1;
+        }
         return 0;
     }
     if (!g_model) {
@@ -1229,7 +1557,12 @@ Java_com_mobiinfer_demo_LlamaEngine_loadMmproj(JNIEnv *env, jobject,
         return 1;
     }
 
-    const auto *mmproj_path = env->GetStringUTFChars(jmmproj_path, 0);
+    ScopedJniUtfChars mmproj_path_utf(env, jmmproj_path);
+    if (!mmproj_path_utf) {
+        set_last_error("Invalid mmproj path");
+        return 1;
+    }
+    const char * mmproj_path = mmproj_path_utf.c_str();
     LOGd("%s: Loading mmproj from: \n%s\n", __func__, mmproj_path);
 
     mtmd_context_params mparams = mtmd_context_params_default();
@@ -1237,24 +1570,18 @@ Java_com_mobiinfer_demo_LlamaEngine_loadMmproj(JNIEnv *env, jobject,
     llama_model_meta_val_str(g_model, "general.architecture", architecture, sizeof(architecture));
     const RuntimeBackend active_backend = g_active_backend;
     const bool tight_vmem = (active_backend == RuntimeBackend::NPU_HEXAGON) && tight_htp_vmem();
+    mobiinfer::ScopedEnvGuard mtmd_env_guard;
     if (active_backend == RuntimeBackend::NPU_HEXAGON) {
         mparams.use_gpu = (std::string(architecture) == "qwen3vl") && !tight_vmem;
-        if (mparams.use_gpu) {
-            setenv("MTMD_BACKEND_DEVICE", "HTP0", 1);
-        } else {
-            unsetenv("MTMD_BACKEND_DEVICE");
-        }
+        mtmd_env_guard.set_or_unset("MTMD_BACKEND_DEVICE", mparams.use_gpu, "HTP0");
     } else if (active_backend == RuntimeBackend::GPU_VULKAN) {
         ggml_backend_dev_t vk0 = find_vulkan_gpu_device();
         mparams.use_gpu = (vk0 != nullptr);
-        if (vk0) {
-            setenv("MTMD_BACKEND_DEVICE", ggml_backend_dev_name(vk0), 1);
-        } else {
-            unsetenv("MTMD_BACKEND_DEVICE");
-        }
+        mtmd_env_guard.set_or_unset("MTMD_BACKEND_DEVICE", vk0 != nullptr,
+                                    vk0 ? ggml_backend_dev_name(vk0) : nullptr);
     } else {
         mparams.use_gpu = false;
-        unsetenv("MTMD_BACKEND_DEVICE");
+        mtmd_env_guard.unset("MTMD_BACKEND_DEVICE");
     }
     LOGi("Vision backend request: architecture=%s tight_vmem=%d active=%s use_gpu=%d",
          architecture, tight_vmem ? 1 : 0, runtime_backend_code(active_backend),
@@ -1265,8 +1592,12 @@ Java_com_mobiinfer_demo_LlamaEngine_loadMmproj(JNIEnv *env, jobject,
     mparams.image_max_slice_nums = g_image_max_slice_nums;
 
     mparams.n_threads = N_THREADS;
-    if (g_image_min_tokens > 0) mparams.image_min_tokens = g_image_min_tokens;
     if (g_image_max_tokens > 0) mparams.image_max_tokens = g_image_max_tokens;
+    if (g_image_min_tokens > 0) {
+        mparams.image_min_tokens = (g_image_max_tokens > 0)
+            ? std::min(g_image_min_tokens, g_image_max_tokens)
+            : g_image_min_tokens;
+    }
     if (tight_vmem) {
         // Keep the image-token budget inside the reduced context. Without
         // this, a 3072x4096 photo expands to ~4M pixels / 9 slices and the
@@ -1282,11 +1613,12 @@ Java_com_mobiinfer_demo_LlamaEngine_loadMmproj(JNIEnv *env, jobject,
     if (!g_ctx_vision && mparams.use_gpu && active_backend == RuntimeBackend::GPU_VULKAN) {
         LOGw("%s: Vulkan vision init failed; retrying mmproj on CPU", __func__);
         mparams.use_gpu = false;
-        unsetenv("MTMD_BACKEND_DEVICE");
+        mtmd_env_guard.unset("MTMD_BACKEND_DEVICE");
         g_ctx_vision = mtmd_init_from_file(mmproj_path, g_model, mparams);
     }
-    std::string loaded_mmproj(mmproj_path);
-    env->ReleaseStringUTFChars(jmmproj_path, mmproj_path);
+    mtmd_env_guard.restore();
+    std::string loaded_mmproj = mmproj_path_utf.str();
+    mmproj_path_utf.release();
 
     if (!g_ctx_vision) {
         LOGe("%s: Failed to load mmproj model!", __func__);
@@ -1360,6 +1692,75 @@ Java_com_mobiinfer_demo_LlamaEngine_setEnableThinkingNative(JNIEnv * /*env*/,
 
 extern "C"
 JNIEXPORT void JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_setSamplingTemperatureNative(JNIEnv * /*env*/,
+                                                                 jobject,
+                                                                 jfloat jtemp) {
+    const float sanitized = mobiinfer::sanitize_ui_sampling_temperature((float) jtemp);
+    g_sampling_temperature.store(sanitized, std::memory_order_release);
+    LOGi("%s: sampling_temperature=%.1f", __func__, (double) sanitized);
+}
+
+extern "C"
+JNIEXPORT jint JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_setResidualProjectionNative(JNIEnv * env,
+                                                                jobject,
+                                                                jstring jpath,
+                                                                jfloat jscale) {
+    const float scale = (float) jscale;
+    if (!std::isfinite(scale) || scale < 0.0f) {
+        LOGw("%s: rejecting invalid residual projection scale", __func__);
+        return -1;
+    }
+    std::string path;
+    if (jpath != nullptr) {
+        ScopedJniUtfChars utf(env, jpath);
+        if (!utf) {
+            return -1;
+        }
+        path = utf.str();
+    }
+    if (scale > 0.0f && path.empty()) {
+        LOGw("%s: rejecting non-zero scale with empty path", __func__);
+        return -1;
+    }
+
+    std::string prev_path;
+    float prev_scale = 0.0f;
+    {
+        std::lock_guard<std::mutex> lock(g_residual_proj_mtx);
+        prev_path = g_residual_proj_path;
+        prev_scale = g_residual_proj_scale;
+        g_residual_proj_scale = scale;
+        if (scale > 0.0f || !path.empty()) {
+            g_residual_proj_path = path;
+        }
+    }
+
+    bool ok = true;
+    if (g_moe_runtime) {
+        ok = g_moe_runtime->setResidualProjection(path, scale);
+    } else if (g_model) {
+        if (scale == 0.0f) {
+            ok = (llama_model_set_residual_proj_scale(g_model, 0.0f) == 0);
+        } else {
+            ok = (llama_model_load_residual_proj(g_model, path.c_str(), scale) == 0);
+        }
+    }
+
+    if (!ok) {
+        std::lock_guard<std::mutex> lock(g_residual_proj_mtx);
+        g_residual_proj_path = prev_path;
+        g_residual_proj_scale = prev_scale;
+        LOGw("%s: failed to apply residual projection (scale=%.2f)", __func__, (double) scale);
+        return -1;
+    }
+
+    LOGi("%s: scale=%.2f has_path=%d", __func__, (double) scale, !path.empty() ? 1 : 0);
+    return 0;
+}
+
+extern "C"
+JNIEXPORT void JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_setImageTokenLimitsNative(JNIEnv * /*env*/,
                                                               jobject,
                                                               jint min_tokens,
@@ -1395,9 +1796,10 @@ static llama_context *init_context(llama_model *model, const int n_ctx = DEFAULT
              __func__, effective_n_ctx, trained_context_size, trained_context_size);
         effective_n_ctx = trained_context_size;
     }
-    if (low_vmem && effective_n_ctx > 8192) {
-        LOGw("%s: clamping n_ctx=%d -> 8192 on low-VMEM Hexagon device", __func__, effective_n_ctx);
-        effective_n_ctx = 8192;
+    if (low_vmem && effective_n_ctx > TIGHT_VMEM_CONTEXT_SIZE) {
+        LOGw("%s: clamping dense n_ctx=%d -> %d on low-VMEM Hexagon device",
+             __func__, effective_n_ctx, TIGHT_VMEM_CONTEXT_SIZE);
+        effective_n_ctx = TIGHT_VMEM_CONTEXT_SIZE;
     }
     ctx_params.n_ctx = effective_n_ctx;
     ctx_params.n_batch = g_batch_size;
@@ -1423,48 +1825,24 @@ static llama_context *init_context(llama_model *model, const int n_ctx = DEFAULT
         ctx_params.type_v = GGML_TYPE_Q8_0;
         ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
     }
-    bool has_cfg_kv_paged = false;
-    bool cfg_kv_paged = false;
-    uint32_t cfg_kv_page_size = 0;
-    uint32_t cfg_kv_paged_init_pages = 0;
+    mobiinfer::RuntimeKvPagedConfig kv_paged_cfg{};
+    g_dense_sampling_override = {};
     if (!g_loaded_model_path.empty()) {
         const size_t slash = g_loaded_model_path.find_last_of('/');
         const std::string model_dir = (slash == std::string::npos)
             ? std::string(".")
             : g_loaded_model_path.substr(0, slash);
-        std::ifstream cfg_file(model_dir + "/runtime.json");
-        if (cfg_file) {
-            try {
-                const auto cfg = nlohmann::json::parse(cfg_file);
-                if (cfg.contains("kv_paged")) {
-                    if (cfg["kv_paged"].is_boolean()) {
-                        has_cfg_kv_paged = true;
-                        cfg_kv_paged = cfg["kv_paged"].get<bool>();
-                    } else if (cfg["kv_paged"].is_number_integer()) {
-                        has_cfg_kv_paged = true;
-                        cfg_kv_paged = cfg["kv_paged"].get<int>() != 0;
-                    }
-                }
-                if (cfg.contains("kv_page_size") && cfg["kv_page_size"].is_number_integer()) {
-                    const int v = cfg["kv_page_size"].get<int>();
-                    if (v > 0) cfg_kv_page_size = (uint32_t) v;
-                }
-                if (cfg.contains("kv_paged_init_pages") && cfg["kv_paged_init_pages"].is_number_integer()) {
-                    const int v = cfg["kv_paged_init_pages"].get<int>();
-                    if (v > 0) cfg_kv_paged_init_pages = (uint32_t) v;
-                }
-            } catch (const std::exception & e) {
-                LOGw("%s: ignoring malformed runtime.json in %s: %s",
-                     __func__, model_dir.c_str(), e.what());
-            }
+        std::string parse_err;
+        kv_paged_cfg = mobiinfer::load_runtime_kv_paged_config(model_dir, &parse_err);
+        if (!parse_err.empty()) {
+            LOGw("%s: ignoring malformed runtime.json in %s: %s",
+                 __func__, model_dir.c_str(), parse_err.c_str());
+        } else {
+            g_dense_sampling_override = mobiinfer::load_runtime_sampling_override(model_dir);
         }
     }
-    const KvPagedPolicy kv_paged = moe_resolve_kv_paged_policy(
-            effective_n_ctx, has_cfg_kv_paged, cfg_kv_paged, cfg_kv_page_size, cfg_kv_paged_init_pages,
-            std::getenv("LLAMA_KV_PAGED"),
-            std::getenv("LLAMA_KV_PAGED_BLOCK_SIZE"),
-            std::getenv("LLAMA_KV_PAGED_INIT_PAGES"),
-            low_vmem);
+    const KvPagedPolicy kv_paged = mobiinfer::resolve_runtime_kv_paged_policy(
+            effective_n_ctx, kv_paged_cfg, low_vmem);
     ctx_params.kv_paged            = kv_paged.enabled;
     ctx_params.kv_paged_explicit   = true;
     ctx_params.kv_page_size        = kv_paged.page_size;
@@ -1477,26 +1855,61 @@ static llama_context *init_context(llama_model *model, const int n_ctx = DEFAULT
     ctx_params.n_threads_batch = N_THREADS;
     ctx_params.no_perf = false;
     auto *context = llama_init_from_model(g_model, ctx_params);
+    auto & pressure = mobiinfer::pressure_controller();
     if (context == nullptr) {
         LOGe("%s: llama_new_context_with_model() returned null)", __func__);
-        mobiinfer_pressure_set_kv_paged(0);
+        pressure.set_kv_paged(false);
+        pressure.set_kv_streaming_pinned(false);
     } else {
-        mobiinfer_apply_kv_offload_dir(context);
-        mobiinfer_pressure_set_kv_paged(kv_paged.enabled ? 1 : 0);
+        pressure.apply_kv_offload_dir(context);
+        const bool streaming_upfront = kv_paged.enabled && !low_vmem &&
+            effective_n_ctx > kUltraLongStreamingCtxThreshold;
+        if (streaming_upfront) {
+            const size_t saved = llama_context_kv_flash_offload(context, /*idle_full_evict=*/false);
+            LOGi("%s: upfront streaming KV offload for n_ctx=%d: saved=%.2f MiB (%zu bytes)",
+                 __func__, effective_n_ctx, saved / (1024.0 * 1024.0), saved);
+        }
+        pressure.set_kv_paged(kv_paged.enabled);
+        pressure.set_kv_streaming_pinned(streaming_upfront);
+        {
+            mobiinfer::AndroidEffectiveConfigSummary summary{};
+            summary.runtime_mode  = "dense";
+            summary.backend       = runtime_backend_code(g_active_backend);
+            summary.budget_mb     = 0;
+            summary.context_size  = effective_n_ctx;
+            summary.kv_type_k     = ggml_type_name(ctx_params.type_k);
+            summary.kv_type_v     = ggml_type_name(ctx_params.type_v);
+            summary.kv_paged      = kv_paged.enabled;
+            summary.kv_page_size  = kv_paged.page_size;
+            summary.kv_init_pages = kv_paged.init_pages;
+            summary.kv_streaming  = streaming_upfront;
+            summary.thinking      = g_enable_thinking;
+            summary.elastic       = false;
+            summary.chunk_paging  = false;
+            summary.cache_slots   = 0;
+            summary.prefetch      = 0;
+            summary.ubatch        = ctx_params.n_ubatch;
+            summary.draft_n_max   = 0;
+            summary.guarded_envs  = 0;
+            LOGi("%s", mobiinfer::format_android_effective_config(summary).c_str());
+        }
     }
     return context;
 }
 
 static common_sampler *new_sampler(float temp) {
-    // Match the model's generation_config defaults: pure temperature sampling
-    // with top_k / top_p disabled and no repetition penalty. Keep this in
-    // lockstep with mtmd-ios.cpp so iOS and Android produce identical
-    // distributions for a given seed.
+    const auto eff = mobiinfer::resolve_effective_sampling(temp, g_dense_sampling_override);
     common_params_sampling sparams;
-    sparams.temp = temp;
-    sparams.top_k = 0;            // disabled
-    sparams.top_p = 1.0f;         // disabled
-    sparams.penalty_repeat = 1.0f; // disabled
+    sparams.temp = eff.temp;
+    sparams.top_k = eff.top_k;
+    sparams.top_p = eff.top_p;
+    sparams.penalty_repeat = eff.penalty_repeat;
+    sparams.seed = eff.seed;
+    sparams.user_sampling_config |=
+        COMMON_PARAMS_SAMPLING_CONFIG_TEMP |
+        COMMON_PARAMS_SAMPLING_CONFIG_TOP_K |
+        COMMON_PARAMS_SAMPLING_CONFIG_TOP_P |
+        COMMON_PARAMS_SAMPLING_CONFIG_PENALTY_REPEAT;
     return common_sampler_init(g_model, sparams);
 }
 
@@ -1560,15 +1973,21 @@ Java_com_mobiinfer_demo_LlamaEngine_prepare(JNIEnv * /*env*/, jobject /*unused*/
         g_model = llama_model_load_from_file(g_loaded_model_path.c_str(), cpu_params);
         if (g_model) {
             if (!g_loaded_mmproj_path.empty()) {
+                mobiinfer::ScopedEnvGuard cpu_mtmd_guard;
                 mtmd_context_params mparams = mtmd_context_params_default();
                 mparams.use_gpu = false;
-                unsetenv("MTMD_BACKEND_DEVICE");
+                cpu_mtmd_guard.unset("MTMD_BACKEND_DEVICE");
                 mparams.print_timings = false;
                 mparams.image_max_slice_nums = g_image_max_slice_nums;
                 mparams.n_threads = N_THREADS;
-                if (g_image_min_tokens > 0) mparams.image_min_tokens = g_image_min_tokens;
                 if (g_image_max_tokens > 0) mparams.image_max_tokens = g_image_max_tokens;
+                if (g_image_min_tokens > 0) {
+                    mparams.image_min_tokens = (g_image_max_tokens > 0)
+                        ? std::min(g_image_min_tokens, g_image_max_tokens)
+                        : g_image_min_tokens;
+                }
                 g_ctx_vision = mtmd_init_from_file(g_loaded_mmproj_path.c_str(), g_model, mparams);
+                cpu_mtmd_guard.restore();
                 if (!g_ctx_vision) {
                     LOGe("%s: CPU fallback failed to reload mmproj", __func__);
                     set_last_error("CPU fallback failed to reload mmproj");
@@ -1586,7 +2005,9 @@ Java_com_mobiinfer_demo_LlamaEngine_prepare(JNIEnv * /*env*/, jobject /*unused*/
     g_n_ctx = (int) llama_n_ctx(context);
     g_batch = llama_batch_init(g_batch_size, 0, 1);
     g_chat_templates = common_chat_templates_init(g_model, "");
-    g_sampler = new_sampler(DEFAULT_SAMPLER_TEMP);
+    const float initial_temp = g_sampling_temperature.load(std::memory_order_acquire);
+    g_sampler = new_sampler(initial_temp);
+    g_sampler_applied_temp = initial_temp;
     return 0;
 }
 
@@ -1884,15 +2305,12 @@ static int decode_tokens_in_batches(
 
 static int apply_system_prompt(JNIEnv *env, jstring jsystem_prompt, bool keep_state) {
     if (g_moe_runtime) {
-        if (!jsystem_prompt) {
-            return 1;
-        }
-        const char *text = env->GetStringUTFChars(jsystem_prompt, nullptr);
+        ScopedJniUtfChars text(env, jsystem_prompt);
         if (!text) {
             return 1;
         }
-        std::string prompt_str(text);
-        env->ReleaseStringUTFChars(jsystem_prompt, text);
+        std::string prompt_str = text.str();
+        text.release();
         try {
             g_moe_runtime->setSystemPrompt(prompt_str);
             return 0;
@@ -1906,13 +2324,17 @@ static int apply_system_prompt(JNIEnv *env, jstring jsystem_prompt, bool keep_st
              __func__, (void *) g_context, (void *) g_chat_templates.get());
         return 3;
     }
+    ScopedJniUtfChars system_prompt_utf(env, jsystem_prompt);
+    if (!system_prompt_utf) {
+        return 1;
+    }
     if (!keep_state) {
         reset_short_term_states();
     }
 
-    const auto *system_prompt = env->GetStringUTFChars(jsystem_prompt, nullptr);
+    const char * system_prompt = system_prompt_utf.c_str();
     LOGd("%s: System prompt received: \n%s", __func__, system_prompt);
-    std::string formatted_system_prompt(system_prompt);
+    std::string formatted_system_prompt = system_prompt_utf.str();
 
     const bool has_chat_template = common_chat_templates_was_explicit(g_chat_templates.get());
     if (has_chat_template) {
@@ -1928,7 +2350,7 @@ static int apply_system_prompt(JNIEnv *env, jstring jsystem_prompt, bool keep_st
         // without the "call the tool for pictures" instruction (and duplicated
         // it when the text was prepended again), which is exactly why a model
         // answered with a picture description instead of calling anything.
-        const std::string text = system_prompt;
+        const std::string text = formatted_system_prompt;
         g_system_prompt_text = text;
         // Render FIRST, swap after: chat_add_and_format() decides whether the
         // template renders tools (and whether to splice g_tool_history into
@@ -1939,7 +2361,7 @@ static int apply_system_prompt(JNIEnv *env, jstring jsystem_prompt, bool keep_st
         formatted_system_prompt = chat_add_and_format(ROLE_SYSTEM, text);
         g_tool_schemas_json.swap(g_tool_schemas_pending_json);
     }
-    env->ReleaseStringUTFChars(jsystem_prompt, system_prompt);
+    system_prompt_utf.release();
 
     if (g_ctx_vision) {
         mtmd_input_text input_text;
@@ -2093,9 +2515,12 @@ Java_com_mobiinfer_demo_LlamaEngine_setToolSchemasNative(
     if (jtool_schemas == nullptr) {
         return;
     }
-    const char *json = env->GetStringUTFChars(jtool_schemas, nullptr);
-    const std::string text(json);
-    env->ReleaseStringUTFChars(jtool_schemas, json);
+    ScopedJniUtfChars json(env, jtool_schemas);
+    if (!json) {
+        return;
+    }
+    const std::string text = json.str();
+    json.release();
     if (text != "[]" && !text.empty()) {
         g_tool_schemas_pending_json = text;
     }
@@ -2276,7 +2701,9 @@ Java_com_mobiinfer_demo_LlamaEngine_fullReset(JNIEnv *env, jobject) {
     g_context = context;
     g_batch = llama_batch_init(g_batch_size, 0, 1);
     g_chat_templates = common_chat_templates_init(g_model, "");
-    g_sampler = new_sampler(DEFAULT_SAMPLER_TEMP);
+    const float reset_temp = g_sampling_temperature.load(std::memory_order_acquire);
+    g_sampler = new_sampler(reset_temp);
+    g_sampler_applied_temp = reset_temp;
 
     LOGi("%s: Full reset complete - context recreated, KV cache fresh, sampler reinitialized", __func__);
 }
@@ -2302,9 +2729,14 @@ Java_com_mobiinfer_demo_LlamaEngine_processUserPrompt(
         jint n_predict
 ) {
     if (g_moe_runtime) {
-        const char *text = env->GetStringUTFChars(juser_prompt, nullptr);
-        const std::string prompt(text);
-        env->ReleaseStringUTFChars(juser_prompt, text);
+        ScopedJniUtfChars text(env, juser_prompt);
+        if (!text) {
+            return 1;
+        }
+        const std::string prompt = text.str();
+        text.release();
+        g_moe_runtime->setSamplingTemperature(
+            g_sampling_temperature.load(std::memory_order_acquire));
         try { g_moe_runtime->submit(prompt, n_predict); }
         catch (const std::exception & e) {
             env->ThrowNew(env->FindClass("java/lang/RuntimeException"), e.what());
@@ -2316,12 +2748,27 @@ Java_com_mobiinfer_demo_LlamaEngine_processUserPrompt(
         env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), "Model is not ready; reload before sending a prompt");
         return 1;
     }
+    const float desired_temp = g_sampling_temperature.load(std::memory_order_acquire);
+    if (desired_temp != g_sampler_applied_temp) {
+        common_sampler * updated = new_sampler(desired_temp);
+        if (updated) {
+            common_sampler_free(g_sampler);
+            g_sampler = updated;
+            g_sampler_applied_temp = desired_temp;
+            LOGi("%s: live-updated dense sampler temperature to %.1f", __func__, (double) desired_temp);
+        }
+    }
+    ScopedJniUtfChars user_prompt_utf(env, juser_prompt);
+    if (!user_prompt_utf) {
+        return 1;
+    }
     reset_short_term_states();
 
-    const auto *const user_prompt = env->GetStringUTFChars(juser_prompt, nullptr);
+    const char * const user_prompt = user_prompt_utf.c_str();
     LOGd("%s: User prompt received: \n%s", __func__, user_prompt);
 
-    std::string content_for_format(user_prompt);
+    std::string content_for_format = user_prompt_utf.str();
+    user_prompt_utf.release();
     if (content_for_format.empty()) {
         content_for_format = " ";
     }
@@ -2371,7 +2818,6 @@ Java_com_mobiinfer_demo_LlamaEngine_processUserPrompt(
         }
         apply_minicpm5_thinking_suffix(formatted_user_prompt);
     }
-    env->ReleaseStringUTFChars(juser_prompt, user_prompt);
 
     if (formatted_user_prompt.size() >= 8 &&
         formatted_user_prompt.compare(formatted_user_prompt.size() - 8, 8, "<think>\n") == 0) {
@@ -2558,12 +3004,18 @@ Java_com_mobiinfer_demo_LlamaEngine_recordImageToolTurnNative(
     if (g_moe_runtime || !g_chat_templates) {
         return;
     }
-    const char *prompt = env->GetStringUTFChars(jprompt, nullptr);
-    const char *file   = env->GetStringUTFChars(jfile_name, nullptr);
-    const std::string prompt_text(prompt ? prompt : "");
-    const std::string file_text(file ? file : "");
-    env->ReleaseStringUTFChars(jprompt, prompt);
-    env->ReleaseStringUTFChars(jfile_name, file);
+    ScopedJniUtfChars prompt(env, jprompt);
+    if (jprompt && !prompt) {
+        return; // Pending JVM OutOfMemoryError.
+    }
+    ScopedJniUtfChars file(env, jfile_name);
+    if (jfile_name && !file) {
+        return; // Pending JVM OutOfMemoryError.
+    }
+    const std::string prompt_text = prompt.str();
+    const std::string file_text = file.str();
+    prompt.release();
+    file.release();
 
     tool_history_append_image_turn(prompt_text, file_text);
     LOGi("%s: recorded image turn, history now %zu messages", __func__, g_tool_history.size());
@@ -2772,6 +3224,9 @@ Java_com_mobiinfer_demo_LlamaEngine_restoreHistory(
         jintArray jimage_counts,
         jobjectArray jimages
 ) {
+    if (!jroles || !jtexts) {
+        return 1;
+    }
     const jsize turns_n  = env->GetArrayLength(jroles);
     const jsize images_n = jimages ? env->GetArrayLength(jimages) : 0;
     jint * counts = jimage_counts ? env->GetIntArrayElements(jimage_counts, nullptr) : nullptr;
@@ -2783,17 +3238,32 @@ Java_com_mobiinfer_demo_LlamaEngine_restoreHistory(
         RestoreTurn turn;
         auto jr = (jstring) env->GetObjectArrayElement(jroles, i);
         auto jt = (jstring) env->GetObjectArrayElement(jtexts, i);
+        bool utf_ok = true;
         if (jr) {
-            const char * s = env->GetStringUTFChars(jr, nullptr);
-            turn.role = s;
-            env->ReleaseStringUTFChars(jr, s);
+            ScopedJniUtfChars s(env, jr);
+            if (!s) {
+                utf_ok = false;
+            } else {
+                turn.role = s.str();
+            }
+            s.release();
             env->DeleteLocalRef(jr);
         }
         if (jt) {
-            const char * s = env->GetStringUTFChars(jt, nullptr);
-            turn.text = s;
-            env->ReleaseStringUTFChars(jt, s);
+            if (utf_ok) {
+                ScopedJniUtfChars s(env, jt);
+                if (!s) {
+                    utf_ok = false;
+                } else {
+                    turn.text = s.str();
+                }
+                s.release();
+            }
             env->DeleteLocalRef(jt);
+        }
+        if (!utf_ok) {
+            if (counts) env->ReleaseIntArrayElements(jimage_counts, counts, JNI_ABORT);
+            return 1;
         }
         const int n_for_turn = counts ? counts[i] : 0;
         for (int j = 0; j < n_for_turn && image_cursor < images_n; ++j, ++image_cursor) {
@@ -2960,78 +3430,18 @@ Java_com_mobiinfer_demo_LlamaEngine_generateNextToken(
     return result;
 }
 
-// Debug runs can override the pressure thresholds without rebuilding
-// (and without faking MemAvailable). Read-only system properties, never stored.
-static int pressure_prop_int(const char * name, int fallback, bool allow_zero = false) {
-    return mobiinfer::android_prop_get_int(name, fallback, allow_zero);
-}
-
 // Single-owner pressure controller hand-off.
 //
 // ALL llama_synchronize() and llama_moe_pressure_step() calls run exclusively
 // on impl->worker inside tools/server/server-context.cpp::update_slots().
 // Neither the UI thread nor llamaDispatcher ever touches ctx_tgt directly.
-// When g_pressure_elastic_active == false (default-off), all entry points
-// return immediately with strictly zero synchronization or /proc/meminfo I/O.
-static std::atomic<bool>    g_pressure_elastic_active{false};
-static std::atomic<bool>    g_pressure_kv_paged_active{false};
-static std::atomic<bool>    g_pressure_pending{false};
-static std::atomic<int64_t> g_pressure_handled_ms{0};
-static std::atomic<bool>    g_pressure_co_resident{false};
-static std::atomic<int64_t> g_pressure_last_poll_ms{0};
-static std::atomic<int64_t> g_pressure_shrink_backoff_until_ms{0};
-static std::atomic<int32_t> g_pressure_shrink_backoff_ms{0};
-static std::atomic<int32_t> g_pressure_shrink_backoff_pos_max{-1};
-static std::atomic<int64_t> g_pressure_grow_backoff_until_ms{0};
+// When elastic_active_ == false (default-off), all entry points return
+// immediately with strictly zero synchronization or /proc/meminfo I/O.
+namespace mobiinfer {
 
-static std::mutex  g_kv_offload_cache_dir_mtx;
-static std::string g_kv_offload_cache_dir;
+namespace {
 
-extern "C" void mobiinfer_apply_kv_offload_dir(llama_context * ctx) {
-    if (!ctx) return;
-    // Explicit LLAMA_KV_OFFLOAD_DIR env takes precedence over app cache dir.
-    if (const char * env_dir = std::getenv("LLAMA_KV_OFFLOAD_DIR"); env_dir && *env_dir) {
-        return;
-    }
-    std::string dir;
-    {
-        std::lock_guard<std::mutex> lock(g_kv_offload_cache_dir_mtx);
-        dir = g_kv_offload_cache_dir;
-    }
-    if (!dir.empty()) {
-        llama_context_set_kv_offload_dir(ctx, dir.c_str());
-    }
-}
-
-extern "C" size_t mobiinfer_get_cache_dir(char * buf, size_t cap) {
-    if (!buf || cap == 0) {
-        return 0;
-    }
-    std::lock_guard<std::mutex> lock(g_kv_offload_cache_dir_mtx);
-    if (g_kv_offload_cache_dir.empty() || g_kv_offload_cache_dir.size() >= cap) {
-        buf[0] = '\0';
-        return 0;
-    }
-    const size_t n = g_kv_offload_cache_dir.size();
-    std::memcpy(buf, g_kv_offload_cache_dir.data(), n);
-    buf[n] = '\0';
-    return n;
-}
-
-static std::atomic<bool> g_progressive_boot_kick{false};
-
-extern "C" void mobiinfer_progressive_boot_kick() {
-    g_progressive_boot_kick.store(true, std::memory_order_release);
-}
-
-static void reset_pressure_poll_backoff() {
-    g_pressure_shrink_backoff_until_ms.store(0, std::memory_order_release);
-    g_pressure_shrink_backoff_ms.store(0, std::memory_order_release);
-    g_pressure_shrink_backoff_pos_max.store(-1, std::memory_order_release);
-    g_pressure_grow_backoff_until_ms.store(0, std::memory_order_release);
-}
-
-static int32_t read_proc_memavailable_mb() {
+int32_t read_proc_memavailable_mb() {
     FILE * f = std::fopen("/proc/meminfo", "r");
     if (!f) return -1;
     char line[128];
@@ -3047,429 +3457,517 @@ static int32_t read_proc_memavailable_mb() {
     return avail_mb;
 }
 
-static int64_t pressure_steady_ms() {
+int64_t pressure_steady_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-static std::mutex              g_pressure_mtx;
-static std::condition_variable g_pressure_cv;
-static int64_t                 g_pressure_async_ms = 0;
-static bool                    g_pressure_sync_pending = false;
-static uint64_t                g_pressure_sync_seq = 0;
-static uint64_t                g_pressure_sync_done_seq = 0;
-static constexpr int32_t       kPressureBgIdleKvOffloadSentinel = -1;
-static int32_t                 g_pressure_sync_low = 2500;
-static int32_t                 g_pressure_sync_high = 3800;
-static int32_t                 g_pressure_sync_need = 600;
-static int32_t                 g_pressure_sync_cooldown = 500;
-static int64_t                 g_pressure_sync_requested_ms = 0;
-static int64_t                 g_pressure_sync_delta = 0;
-static MoeWindowStats          g_pressure_sync_stats{};
+} // namespace
 
-extern "C" void mobiinfer_pressure_set_elastic(int active) {
-    const bool on = active != 0;
+PressureControllerState & pressure_controller() {
+    static PressureControllerState instance;
+    return instance;
+}
+
+void PressureControllerState::reset_poll_backoff() {
+    shrink_backoff_until_ms_.store(0, std::memory_order_release);
+    shrink_backoff_ms_.store(0, std::memory_order_release);
+    shrink_backoff_pos_max_.store(-1, std::memory_order_release);
+    grow_backoff_until_ms_.store(0, std::memory_order_release);
+}
+
+void PressureControllerState::set_cache_dir(const std::string & dir) {
+    if (dir.empty()) return;
+    std::lock_guard<std::mutex> lock(dirs_mtx_);
+    cache_dir_ = dir;
+}
+
+std::string PressureControllerState::get_cache_dir() const {
+    std::lock_guard<std::mutex> lock(dirs_mtx_);
+    return cache_dir_;
+}
+
+void PressureControllerState::apply_kv_offload_dir(llama_context * ctx) const {
+    if (!ctx) return;
+    // Explicit LLAMA_KV_OFFLOAD_DIR env takes precedence over app cache dir.
+    if (android_env_is_nonempty("LLAMA_KV_OFFLOAD_DIR")) {
+        return;
+    }
+    const std::string dir = get_cache_dir();
+    if (!dir.empty()) {
+        llama_context_set_kv_offload_dir(ctx, dir.c_str());
+    }
+}
+
+void PressureControllerState::set_files_dir(const std::string & dir) {
+    if (dir.empty()) return;
+    std::lock_guard<std::mutex> lock(dirs_mtx_);
+    files_dir_ = dir;
+}
+
+void PressureControllerState::set_files_dir_if_unset(const std::string & dir) {
+    if (dir.empty()) return;
+    std::lock_guard<std::mutex> lock(dirs_mtx_);
+    if (files_dir_.empty()) {
+        files_dir_ = dir;
+    }
+}
+
+std::string PressureControllerState::get_files_dir() const {
+    std::lock_guard<std::mutex> lock(dirs_mtx_);
+    return !files_dir_.empty() ? files_dir_ : std::string(kDefaultFallbackAppFilesDir);
+}
+
+std::string PressureControllerState::resolve_sysprompt_kvsnap_dir() const {
+    std::string root = android_env_get_string("LLAMA_KVSNAP_DIR");
+    if (!root.empty()) {
+        return root;
+    }
+    const std::string cache = get_cache_dir();
+    if (!cache.empty()) {
+        return cache + "/kvsnap";
+    }
+    return {};
+}
+
+void PressureControllerState::set_elastic(bool active) {
     {
-        std::lock_guard<std::mutex> lock(g_pressure_mtx);
-        g_pressure_elastic_active.store(on, std::memory_order_release);
-        g_pressure_last_poll_ms.store(0, std::memory_order_release);
-        if (!on) {
-            g_progressive_boot_kick.store(false, std::memory_order_release);
+        std::lock_guard<std::mutex> lock(mtx_);
+        elastic_active_.store(active, std::memory_order_release);
+        last_poll_ms_.store(0, std::memory_order_release);
+        if (!active) {
+            progressive_boot_kick_.store(false, std::memory_order_release);
         }
-        reset_pressure_poll_backoff();
-        if (!on && !g_pressure_kv_paged_active.load(std::memory_order_acquire)) {
-            g_pressure_async_ms = 0;
-            g_pressure_sync_pending = false;
-            g_pressure_pending.store(false, std::memory_order_release);
+        reset_poll_backoff();
+        if (!active && !kv_paged_active_.load(std::memory_order_acquire)) {
+            async_ms_ = 0;
+            ++cancel_epoch_;
+            sync_queue_.clear();
+            sync_results_.clear();
+            pending_.store(false, std::memory_order_release);
         }
     }
-    g_pressure_cv.notify_all();
+    cv_.notify_all();
 }
 
-extern "C" void mobiinfer_pressure_set_kv_paged(int active) {
-    const bool on = active != 0;
+void PressureControllerState::set_kv_streaming_pinned(bool pinned) {
+    kv_streaming_pinned_.store(pinned, std::memory_order_release);
+}
+
+void PressureControllerState::set_kv_paged(bool active) {
     {
-        std::lock_guard<std::mutex> lock(g_pressure_mtx);
-        g_pressure_kv_paged_active.store(on, std::memory_order_release);
-        if (!on && !g_pressure_elastic_active.load(std::memory_order_acquire)) {
-            g_pressure_async_ms = 0;
-            g_pressure_sync_pending = false;
-            g_pressure_pending.store(false, std::memory_order_release);
+        std::lock_guard<std::mutex> lock(mtx_);
+        kv_paged_active_.store(active, std::memory_order_release);
+        if (!active && !elastic_active_.load(std::memory_order_acquire)) {
+            async_ms_ = 0;
+            ++cancel_epoch_;
+            sync_queue_.clear();
+            sync_results_.clear();
+            pending_.store(false, std::memory_order_release);
         }
     }
-    g_pressure_cv.notify_all();
+    cv_.notify_all();
 }
 
-extern "C" uint64_t mobiinfer_pressure_submit_sync(int32_t low_mb, int32_t high_mb,
-                                                   int32_t need_mb, int32_t cooldown_ms,
-                                                   int64_t requested_at_ms) {
-    std::lock_guard<std::mutex> lock(g_pressure_mtx);
-    ++g_pressure_sync_seq;
-    g_pressure_sync_pending = true;
-    g_pressure_sync_low = low_mb;
-    g_pressure_sync_high = high_mb;
-    g_pressure_sync_need = need_mb;
-    g_pressure_sync_cooldown = cooldown_ms;
-    g_pressure_sync_requested_ms = requested_at_ms;
-    g_pressure_pending.store(true, std::memory_order_release);
-    return g_pressure_sync_seq;
+void PressureControllerState::set_co_resident(bool co_resident) {
+    co_resident_.store(co_resident, std::memory_order_release);
+    last_poll_ms_.store(0, std::memory_order_release);
+    reset_poll_backoff();
 }
 
-extern "C" int mobiinfer_pressure_wait_sync(uint64_t seq, int32_t timeout_ms,
-                                            int64_t * out_delta_bytes,
-                                            MoeWindowStats * out_stats) {
-    std::unique_lock<std::mutex> lock(g_pressure_mtx);
-    const bool done = g_pressure_cv.wait_for(
+void PressureControllerState::notify_async(int64_t requested_at_ms) {
+    if (!elastic_active_.load(std::memory_order_acquire) || requested_at_ms <= 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (requested_at_ms > async_ms_) {
+        async_ms_ = requested_at_ms;
+    }
+    reset_poll_backoff();
+    pending_.store(true, std::memory_order_release);
+}
+
+void PressureControllerState::cancel() {
+    {
+        std::lock_guard<std::mutex> lock(mtx_);
+        async_ms_ = 0;
+        ++cancel_epoch_;
+        sync_queue_.clear();
+        sync_results_.clear();
+        pending_.store(false, std::memory_order_release);
+    }
+    cv_.notify_all();
+}
+
+void PressureControllerState::record_handled_ms(int64_t requested_at_ms) {
+    if (requested_at_ms <= 0) return;
+    int64_t prev = handled_ms_.load(std::memory_order_relaxed);
+    while (requested_at_ms > prev &&
+           !handled_ms_.compare_exchange_weak(prev, requested_at_ms,
+                                              std::memory_order_release,
+                                              std::memory_order_relaxed)) {
+    }
+}
+
+uint64_t PressureControllerState::submit_sync(
+        int32_t low_mb, int32_t high_mb,
+        int32_t need_mb, int32_t cooldown_ms,
+        int64_t requested_at_ms) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    const uint64_t seq = ++sync_seq_;
+    sync_queue_.push_back(PressureSyncRequest{
+        seq, low_mb, high_mb, need_mb, cooldown_ms, requested_at_ms
+    });
+    pending_.store(true, std::memory_order_release);
+    return seq;
+}
+
+bool PressureControllerState::wait_sync(
+        uint64_t seq, int32_t timeout_ms,
+        int64_t * out_delta_bytes,
+        MoeWindowStats * out_stats) {
+    std::unique_lock<std::mutex> lock(mtx_);
+    const uint64_t start_cancel_epoch = cancel_epoch_;
+    const bool done = cv_.wait_for(
             lock, std::chrono::milliseconds(timeout_ms), [&] {
-                return g_pressure_sync_done_seq >= seq ||
-                       (!g_pressure_elastic_active.load(std::memory_order_acquire) &&
-                        !g_pressure_kv_paged_active.load(std::memory_order_acquire));
+                return sync_results_.find(seq) != sync_results_.end() ||
+                       cancel_epoch_ != start_cancel_epoch ||
+                       (!elastic_active_.load(std::memory_order_acquire) &&
+                        !kv_paged_active_.load(std::memory_order_acquire));
             });
-    if (!done || g_pressure_sync_done_seq < seq) {
-        return 0;
+    const auto it = sync_results_.find(seq);
+    if (!done || it == sync_results_.end()) {
+        // Drop any abandoned queued entry so a timed-out caller never leaves
+        // stale work for a later unrelated wakeup.
+        for (auto qit = sync_queue_.begin(); qit != sync_queue_.end(); ++qit) {
+            if (qit->seq == seq) {
+                sync_queue_.erase(qit);
+                break;
+            }
+        }
+        if (sync_queue_.empty() && async_ms_ <= 0) {
+            pending_.store(false, std::memory_order_release);
+        }
+        return false;
     }
-    if (out_delta_bytes) *out_delta_bytes = g_pressure_sync_delta;
-    if (out_stats) *out_stats = g_pressure_sync_stats;
-    return 1;
+    if (out_delta_bytes) *out_delta_bytes = it->second.delta_bytes;
+    if (out_stats) *out_stats = it->second.stats;
+    sync_results_.erase(it);
+    return true;
 }
 
 // Executed EXCLUSIVELY on server_context's sole owner thread (impl->worker).
-extern "C" int mobiinfer_pressure_worker_step(llama_context * ctx) {
-    const bool elastic_on = g_pressure_elastic_active.load(std::memory_order_acquire);
-    const bool kv_paged_on = g_pressure_kv_paged_active.load(std::memory_order_acquire);
+int PressureControllerState::worker_step(llama_context * ctx) {
+    const bool elastic_on = elastic_active_.load(std::memory_order_acquire);
+    const bool kv_paged_on = kv_paged_active_.load(std::memory_order_acquire);
     if ((!elastic_on && !kv_paged_on) || !ctx) {
         return 0;
     }
 
-    bool is_sync = false;
-    bool is_poll = false;
-    bool is_bg_idle_kv_offload = false;
-    uint64_t sync_seq = 0;
-    const bool co_resident = g_pressure_co_resident.load(std::memory_order_acquire);
-    int32_t low = co_resident ? 1000 : 350;
-    int32_t high = co_resident ? 2200 : 480;
-    int32_t need = co_resident ? 400 : 70;
-    int32_t cooldown = 500;
-    int64_t requested = 0;
+    int handled_steps = 0;
+    while (true) {
+        bool is_sync = false;
+        bool is_poll = false;
+        bool is_bg_idle_kv_offload = false;
+        uint64_t sync_seq = 0;
+        const bool co_resident = co_resident_.load(std::memory_order_acquire);
+        int32_t low = co_resident ? 750 : 350;
+        int32_t high = co_resident ? 1350 : 480;
+        int32_t need = co_resident ? 400 : 70;
+        int32_t cooldown = 500;
+        int32_t grow_thresh_mb = high + need;
+        int64_t requested = 0;
 
-    int32_t avail_mb = -1;
-    int64_t poll_now_ms = 0;
-    llama_pressure_stats pstats_pre{};
-    int32_t kv_pos_max_pre = -1;
+        int32_t avail_mb = -1;
+        int64_t poll_now_ms = 0;
+        llama_pressure_stats pstats_pre{};
+        int32_t kv_pos_max_pre = -1;
 
-    if (!g_pressure_pending.load(std::memory_order_acquire)) {
-        if (elastic_on &&
-            g_progressive_boot_kick.exchange(false, std::memory_order_acq_rel) &&
-            llama_moe_progressive_boot_pending(ctx)) {
-            const int64_t expanded = llama_moe_progressive_boot_step(ctx, /*max_chunks=*/0, /*max_ms=*/20);
-            if (expanded > 0) {
-                return 1;
+        if (!pending_.load(std::memory_order_acquire)) {
+            if (handled_steps > 0) {
+                break;
             }
-        }
-        if (!elastic_on) {
-            return 0;
-        }
-        // Active throttled MemAvailable check (100 ms interval, ~40 us procfs read).
-        // Never calls llama_synchronize(ctx) unless a watermark is actually crossed,
-        // keeping steady-state decode overhead strictly near zero while still catching
-        // foreground co-residency pressure even if Android never sends onTrimMemory(),
-        // and regrowing automatically once RAM frees up.
-        poll_now_ms = pressure_steady_ms();
-        const int64_t last_ms = g_pressure_last_poll_ms.load(std::memory_order_relaxed);
-        if (last_ms > 0 && poll_now_ms - last_ms < 100) {
-            return 0;
-        }
-        g_pressure_last_poll_ms.store(poll_now_ms, std::memory_order_relaxed);
-
-        avail_mb = read_proc_memavailable_mb();
-        if (avail_mb < 0) {
-            return 0;
-        }
-        low = pressure_prop_int("debug.mobiinfer.pressure_low_mb", low);
-        high = pressure_prop_int("debug.mobiinfer.pressure_high_mb", high);
-        need = pressure_prop_int("debug.mobiinfer.pressure_need_mb", need, true);
-        cooldown = pressure_prop_int("debug.mobiinfer.pressure_cooldown_ms", cooldown);
-
-        if (avail_mb >= low) {
-            g_pressure_shrink_backoff_until_ms.store(0, std::memory_order_relaxed);
-            g_pressure_shrink_backoff_ms.store(0, std::memory_order_relaxed);
-        }
-        if (avail_mb < high + need) {
-            g_pressure_grow_backoff_until_ms.store(0, std::memory_order_relaxed);
-        }
-
-        const size_t mapped_bytes = llama_moe_chunk_paging_mapped_bytes(ctx);
-        const size_t cur_bytes = mapped_bytes > 0 ? mapped_bytes : llama_moe_window_bytes(ctx);
-        const size_t full_bytes = llama_moe_pressure_full_bytes(ctx);
-        pstats_pre = llama_context_get_pressure_stats(ctx);
-        const bool kv_offloaded = pstats_pre.kv_offloaded_bytes > 0 || pstats_pre.kv_offload_mode != LLAMA_KV_OFFLOAD_MODE_NONE;
-        const bool want_shrink = (avail_mb < low) &&
-                (cur_bytes > 0 || (!kv_offloaded && pstats_pre.pressure_tier < LLAMA_PRESSURE_TIER_MOE_EXPERT_SHRINK));
-        const bool want_grow = (avail_mb >= high + need) &&
-                (((full_bytes > 0) && (cur_bytes < full_bytes)) || kv_offloaded);
-        if (!want_shrink && !want_grow) {
-            return 0;
-        }
-        if (llama_memory_t mem = llama_get_memory(ctx); mem && !llama_memory_is_evicted(mem)) {
-            kv_pos_max_pre = llama_memory_seq_pos_max(mem, 0);
-        }
-        // Exponential backoff prevents 10 Hz DSP pipeline stalls when shrink or
-        // grow has already reached its floor/cooldown and cannot make progress yet.
-        if (want_shrink) {
-            const int64_t until_ms = g_pressure_shrink_backoff_until_ms.load(std::memory_order_relaxed);
-            if (until_ms > 0 && poll_now_ms < until_ms) {
-                const int32_t prev_pos = g_pressure_shrink_backoff_pos_max.load(std::memory_order_relaxed);
-                if (kv_pos_max_pre < 0 || prev_pos < 0 || kv_pos_max_pre - prev_pos < 256) {
-                    return 0;
+            if (elastic_on &&
+                progressive_boot_kick_.exchange(false, std::memory_order_acq_rel) &&
+                llama_moe_progressive_boot_pending(ctx)) {
+                const int64_t expanded = llama_moe_progressive_boot_step(ctx, /*max_chunks=*/0, /*max_ms=*/20);
+                if (expanded > 0) {
+                    return 1;
                 }
-                // KV grew significantly since backoff started — retry immediately.
-                g_pressure_shrink_backoff_until_ms.store(0, std::memory_order_relaxed);
-                g_pressure_shrink_backoff_ms.store(0, std::memory_order_relaxed);
             }
-        } else if (want_grow) {
-            const int64_t until_ms = g_pressure_grow_backoff_until_ms.load(std::memory_order_relaxed);
-            if (until_ms > 0 && poll_now_ms < until_ms) {
+            if (!elastic_on) {
                 return 0;
             }
-        }
-        is_poll = true;
-    } else {
-        // Explicit event (onTrimMemory / onLowMemory / lifecycle sync) uses the
-        // co-resident watermark unless caller passed custom sync thresholds.
-        low = 1000;
-        high = 2200;
-        std::lock_guard<std::mutex> lock(g_pressure_mtx);
-        if (!g_pressure_sync_pending && g_pressure_async_ms <= 0) {
-            g_pressure_pending.store(false, std::memory_order_release);
-            return 0;
-        }
-        if (g_pressure_sync_pending) {
-            is_sync = true;
-            sync_seq = g_pressure_sync_seq;
-            low = g_pressure_sync_low;
-            high = g_pressure_sync_high;
-            need = g_pressure_sync_need;
-            cooldown = g_pressure_sync_cooldown;
-            requested = std::max(g_pressure_sync_requested_ms, g_pressure_async_ms);
-            g_pressure_sync_pending = false;
-            g_pressure_async_ms = 0;
-        } else {
-            requested = g_pressure_async_ms;
-            g_pressure_async_ms = 0;
-        }
-        g_pressure_pending.store(false, std::memory_order_release);
-        reset_pressure_poll_backoff();
+            // Active throttled MemAvailable check (100 ms interval, ~40 us procfs read).
+            // Never calls llama_synchronize(ctx) unless a watermark is actually crossed,
+            // keeping steady-state decode overhead strictly near zero while still catching
+            // foreground co-residency pressure even if Android never sends onTrimMemory(),
+            // and regrowing automatically once RAM frees up.
+            poll_now_ms = pressure_steady_ms();
+            const int64_t last_ms = last_poll_ms_.load(std::memory_order_relaxed);
+            if (last_ms > 0 && poll_now_ms - last_ms < 100) {
+                return 0;
+            }
+            last_poll_ms_.store(poll_now_ms, std::memory_order_relaxed);
 
-        if (!is_sync && !elastic_on) {
-            return 0;
-        }
-
-        is_bg_idle_kv_offload =
-                is_sync &&
-                low == kPressureBgIdleKvOffloadSentinel &&
-                high == kPressureBgIdleKvOffloadSentinel;
-
-        if (!is_bg_idle_kv_offload) {
-            low = pressure_prop_int("debug.mobiinfer.pressure_low_mb", low);
-            high = pressure_prop_int("debug.mobiinfer.pressure_high_mb", high);
-            need = pressure_prop_int("debug.mobiinfer.pressure_need_mb", need, true);
-            cooldown = pressure_prop_int("debug.mobiinfer.pressure_cooldown_ms", cooldown);
             avail_mb = read_proc_memavailable_mb();
-        }
-        pstats_pre = llama_context_get_pressure_stats(ctx);
-    }
+            if (avail_mb < 0) {
+                return 0;
+            }
+            grow_thresh_mb = resolve_pressure_watermarks(low, high, need, cooldown);
 
-    mobiinfer_apply_kv_offload_dir(ctx);
+            if (avail_mb >= low) {
+                shrink_backoff_until_ms_.store(0, std::memory_order_relaxed);
+                shrink_backoff_ms_.store(0, std::memory_order_relaxed);
+            }
+            if (avail_mb < grow_thresh_mb) {
+                grow_backoff_until_ms_.store(0, std::memory_order_relaxed);
+            }
 
-    int64_t delta = 0;
-    size_t kv_freed_idle = 0;
-    size_t kv_offloaded_bg = 0;
-    if (is_bg_idle_kv_offload) {
-        // Debounced UI_HIDDEN background idle KV offload:
-        // Tier 1 lossless trim + Tier 2 IDLE_EVICT Flash offload ONLY.
-        // Strictly leaves Tier 3 MoE expert slots untouched.
-        if (pstats_pre.kv_offload_mode != LLAMA_KV_OFFLOAD_MODE_IDLE_EVICT) {
+            const size_t mapped_bytes = llama_moe_chunk_paging_mapped_bytes(ctx);
+            const size_t cur_bytes = mapped_bytes > 0 ? mapped_bytes : llama_moe_window_bytes(ctx);
+            const size_t full_bytes = llama_moe_pressure_full_bytes(ctx);
+            pstats_pre = llama_context_get_pressure_stats(ctx);
+            const bool streaming_pinned = kv_streaming_pinned_.load(std::memory_order_acquire);
+            const bool kv_offloaded = pstats_pre.kv_offloaded_bytes > 0 || pstats_pre.kv_offload_mode != LLAMA_KV_OFFLOAD_MODE_NONE;
+            const bool kv_restorable = kv_offloaded &&
+                    !(streaming_pinned && pstats_pre.kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_STREAMING);
+            const bool want_shrink = (avail_mb < low) &&
+                    (cur_bytes > 0 || (!kv_offloaded && pstats_pre.pressure_tier < LLAMA_PRESSURE_TIER_MOE_EXPERT_SHRINK));
+            const bool want_grow = (avail_mb >= grow_thresh_mb) &&
+                    (((full_bytes > 0) && (cur_bytes < full_bytes)) || kv_restorable);
+            if (!want_shrink && !want_grow) {
+                return 0;
+            }
             if (llama_memory_t mem = llama_get_memory(ctx); mem && !llama_memory_is_evicted(mem)) {
-                llama_synchronize(ctx);
-                kv_freed_idle = llama_memory_trim(mem);
-                if (kv_freed_idle > 0) {
-                    delta += (int64_t) kv_freed_idle;
-                    LOGi("moe-pressure-worker: bg-idle trimmed paged KV cache, reclaimed %.2f MiB (%zu bytes)",
-                         (double) kv_freed_idle / (1024.0 * 1024.0), kv_freed_idle);
+                kv_pos_max_pre = llama_memory_seq_pos_max(mem, 0);
+            }
+            // Exponential backoff prevents 10 Hz DSP pipeline stalls when shrink or
+            // grow has already reached its floor/cooldown and cannot make progress yet.
+            if (want_shrink) {
+                const int64_t until_ms = shrink_backoff_until_ms_.load(std::memory_order_relaxed);
+                if (until_ms > 0 && poll_now_ms < until_ms) {
+                    const int32_t prev_pos = shrink_backoff_pos_max_.load(std::memory_order_relaxed);
+                    if (kv_pos_max_pre < 0 || prev_pos < 0 || kv_pos_max_pre - prev_pos < 256) {
+                        return 0;
+                    }
+                    // KV grew significantly since backoff started — retry immediately.
+                    shrink_backoff_until_ms_.store(0, std::memory_order_relaxed);
+                    shrink_backoff_ms_.store(0, std::memory_order_relaxed);
                 }
-                if (llama_memory_seq_pos_max(mem, 0) >= 0) {
-                    kv_offloaded_bg = llama_context_kv_flash_offload(ctx, /*idle_full_evict=*/true);
-                    if (kv_offloaded_bg > 0) {
-                        delta += (int64_t) kv_offloaded_bg;
-                        LOGi("moe-pressure-worker: bg-idle offloaded KV to flash (IDLE_EVICT), reclaimed %.2f MiB (%zu bytes)",
-                             (double) kv_offloaded_bg / (1024.0 * 1024.0), kv_offloaded_bg);
+            } else if (want_grow) {
+                const int64_t until_ms = grow_backoff_until_ms_.load(std::memory_order_relaxed);
+                if (until_ms > 0 && poll_now_ms < until_ms) {
+                    return 0;
+                }
+            }
+            is_poll = true;
+        } else {
+            // Explicit event (onTrimMemory / onLowMemory / lifecycle sync) uses the
+            // split-screen watermark when co-resident or solo 1000/2200 otherwise,
+            // unless caller passed custom sync thresholds or explicit env overrides.
+            low = co_resident ? 750 : 1000;
+            high = co_resident ? 1350 : 2200;
+            {
+                std::lock_guard<std::mutex> lock(mtx_);
+                if (sync_queue_.empty() && async_ms_ <= 0) {
+                    pending_.store(false, std::memory_order_release);
+                    break;
+                }
+                if (!sync_queue_.empty()) {
+                    const PressureSyncRequest req = sync_queue_.front();
+                    sync_queue_.pop_front();
+                    is_sync = true;
+                    sync_seq = req.seq;
+                    low = req.low_mb;
+                    high = req.high_mb;
+                    need = req.need_mb;
+                    cooldown = req.cooldown_ms;
+                    requested = std::max(req.requested_at_ms, async_ms_);
+                    async_ms_ = 0;
+                } else {
+                    requested = async_ms_;
+                    async_ms_ = 0;
+                }
+                pending_.store(!sync_queue_.empty(), std::memory_order_release);
+                reset_poll_backoff();
+            }
+
+            if (!is_sync && !elastic_on) {
+                break;
+            }
+
+            is_bg_idle_kv_offload =
+                    is_sync &&
+                    low == kPressureBgIdleKvOffloadSentinel &&
+                    high == kPressureBgIdleKvOffloadSentinel;
+
+            if (!is_bg_idle_kv_offload) {
+                grow_thresh_mb = resolve_pressure_watermarks(low, high, need, cooldown);
+                avail_mb = read_proc_memavailable_mb();
+            }
+            pstats_pre = llama_context_get_pressure_stats(ctx);
+        }
+
+        apply_kv_offload_dir(ctx);
+
+        int64_t delta = 0;
+        size_t kv_freed_idle = 0;
+        size_t kv_offloaded_bg = 0;
+        if (is_bg_idle_kv_offload) {
+            // Debounced UI_HIDDEN background idle KV offload:
+            // Tier 1 lossless trim + Tier 2 IDLE_EVICT Flash offload ONLY.
+            // Strictly leaves Tier 3 MoE expert slots untouched.
+            if (pstats_pre.kv_offload_mode != LLAMA_KV_OFFLOAD_MODE_IDLE_EVICT) {
+                if (llama_memory_t mem = llama_get_memory(ctx); mem && !llama_memory_is_evicted(mem)) {
+                    llama_synchronize(ctx);
+                    kv_freed_idle = llama_memory_trim(mem);
+                    if (kv_freed_idle > 0) {
+                        delta += (int64_t) kv_freed_idle;
+                        LOGi("moe-pressure-worker: bg-idle trimmed paged KV cache, reclaimed %.2f MiB (%zu bytes)",
+                             (double) kv_freed_idle / (1024.0 * 1024.0), kv_freed_idle);
+                    }
+                    if (llama_memory_seq_pos_max(mem, 0) >= 0) {
+                        kv_offloaded_bg = llama_context_kv_flash_offload(ctx, /*idle_full_evict=*/true);
+                        if (kv_offloaded_bg > 0) {
+                            delta += (int64_t) kv_offloaded_bg;
+                            LOGi("moe-pressure-worker: bg-idle offloaded KV to flash (IDLE_EVICT), reclaimed %.2f MiB (%zu bytes)",
+                                 (double) kv_offloaded_bg / (1024.0 * 1024.0), kv_offloaded_bg);
+                        }
+                    }
+                }
+            }
+        } else {
+            if (elastic_on) {
+                // Hint idle/background vs active inference to Tier 2 Flash KV offload:
+                // sync pressure steps run only when idle (!reader), whereas poll/async steps
+                // run during active generation safe points (preferring 2-slot active streaming).
+                llama_context_set_pressure_idle(ctx, is_sync);
+                llama_synchronize(ctx);
+                delta = llama_moe_pressure_step(ctx, low, high, need, cooldown);
+                if (kv_streaming_pinned_.load(std::memory_order_acquire)) {
+                    const llama_pressure_stats post_step = llama_context_get_pressure_stats(ctx);
+                    if (post_step.kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_NONE) {
+                        if (llama_memory_t mem = llama_get_memory(ctx); mem && !llama_memory_is_evicted(mem)) {
+                            const size_t re_saved = llama_context_kv_flash_offload(ctx, /*idle_full_evict=*/false);
+                            if (re_saved > 0) {
+                                LOGi("moe-pressure-worker: re-engaged pinned streaming KV offload (%.2f MiB)",
+                                     re_saved / (1024.0 * 1024.0));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (is_sync && (!elastic_on || avail_mb < 0 || avail_mb >= low)) {
+                // Preserve lossless idle paged-KV trim when not already handled by
+                // Tier 1 shrink inside llama_moe_pressure_step() (avail_mb < low).
+                if (llama_memory_t mem = llama_get_memory(ctx); mem && !llama_memory_is_evicted(mem)) {
+                    kv_freed_idle = llama_memory_trim(mem);
+                    if (kv_freed_idle > 0) {
+                        delta += (int64_t) kv_freed_idle;
+                        LOGi("moe-pressure-worker: trimmed paged KV cache, reclaimed %.2f MiB (%zu bytes)",
+                             (double) kv_freed_idle / (1024.0 * 1024.0), kv_freed_idle);
                     }
                 }
             }
         }
-    } else {
-        if (elastic_on) {
-            // Hint idle/background vs active inference to Tier 2 Flash KV offload:
-            // sync pressure steps run only when idle (!reader), whereas poll/async steps
-            // run during active generation safe points (preferring 2-slot active streaming).
-            llama_context_set_pressure_idle(ctx, is_sync);
-            llama_synchronize(ctx);
-            delta = llama_moe_pressure_step(ctx, low, high, need, cooldown);
-        }
 
-        if (is_sync && (!elastic_on || avail_mb < 0 || avail_mb >= low)) {
-            // Preserve lossless idle paged-KV trim when not already handled by
-            // Tier 1 shrink inside llama_moe_pressure_step() (avail_mb < low).
-            if (llama_memory_t mem = llama_get_memory(ctx); mem && !llama_memory_is_evicted(mem)) {
-                kv_freed_idle = llama_memory_trim(mem);
-                if (kv_freed_idle > 0) {
-                    delta += (int64_t) kv_freed_idle;
-                    LOGi("moe-pressure-worker: trimmed paged KV cache, reclaimed %.2f MiB (%zu bytes)",
-                         (double) kv_freed_idle / (1024.0 * 1024.0), kv_freed_idle);
+        const llama_pressure_stats pstats = llama_context_get_pressure_stats(ctx);
+        if (is_poll) {
+            if (avail_mb >= 0 && avail_mb < low) {
+                if (delta == 0 && pstats.pressure_tier <= pstats_pre.pressure_tier) {
+                    const int32_t prev_b = shrink_backoff_ms_.load(std::memory_order_relaxed);
+                    const int32_t next_b = prev_b <= 0 ? 2000 : std::min(5000, prev_b * 2);
+                    shrink_backoff_ms_.store(next_b, std::memory_order_relaxed);
+                    shrink_backoff_until_ms_.store(poll_now_ms + next_b, std::memory_order_relaxed);
+                    shrink_backoff_pos_max_.store(kv_pos_max_pre, std::memory_order_relaxed);
+                } else if (delta > 0 || pstats.pressure_tier > pstats_pre.pressure_tier) {
+                    shrink_backoff_ms_.store(0, std::memory_order_relaxed);
+                    shrink_backoff_until_ms_.store(0, std::memory_order_relaxed);
+                }
+            } else if (avail_mb >= grow_thresh_mb) {
+                if (delta == 0) {
+                    const int32_t wait_ms = std::max<int32_t>(500, std::min<int32_t>(2000, cooldown > 0 ? cooldown : 500));
+                    grow_backoff_until_ms_.store(poll_now_ms + wait_ms, std::memory_order_relaxed);
+                } else {
+                    grow_backoff_until_ms_.store(0, std::memory_order_relaxed);
                 }
             }
         }
-    }
 
-    const llama_pressure_stats pstats = llama_context_get_pressure_stats(ctx);
-    if (is_poll) {
-        if (avail_mb >= 0 && avail_mb < low) {
-            if (delta == 0 && pstats.pressure_tier <= pstats_pre.pressure_tier) {
-                const int32_t prev_b = g_pressure_shrink_backoff_ms.load(std::memory_order_relaxed);
-                const int32_t next_b = prev_b <= 0 ? 2000 : std::min(5000, prev_b * 2);
-                g_pressure_shrink_backoff_ms.store(next_b, std::memory_order_relaxed);
-                g_pressure_shrink_backoff_until_ms.store(poll_now_ms + next_b, std::memory_order_relaxed);
-                g_pressure_shrink_backoff_pos_max.store(kv_pos_max_pre, std::memory_order_relaxed);
-            } else if (delta > 0 || pstats.pressure_tier > pstats_pre.pressure_tier) {
-                g_pressure_shrink_backoff_ms.store(0, std::memory_order_relaxed);
-                g_pressure_shrink_backoff_until_ms.store(0, std::memory_order_relaxed);
-            }
-        } else if (avail_mb >= high + need) {
-            if (delta == 0) {
-                const int32_t wait_ms = std::max<int32_t>(500, std::min<int32_t>(2000, cooldown > 0 ? cooldown : 500));
-                g_pressure_grow_backoff_until_ms.store(poll_now_ms + wait_ms, std::memory_order_relaxed);
-            } else {
-                g_pressure_grow_backoff_until_ms.store(0, std::memory_order_relaxed);
-            }
+        const MoeWindowStats stats = populate_moe_window_stats(ctx, pstats, kv_freed_idle, kv_offloaded_bg);
+
+        if (!is_poll || delta != 0) {
+            LOGi("moe-pressure-worker: mode=%s co_resident=%d requested_ms=%lld low=%d high=%d need=%d cooldown=%d "
+                 "executed=1 tier=%d kv_mode=%d delta=%lld kv_trim=%llu kv_offload=%llu moe_slots=%d/%d "
+                 "window=%zu pool=%zu full=%zu generation=%llu step_us=%llu "
+                 "streamer(io_us=%llu stall_us=%llu qsa_us=%llu read_bytes=%llu)",
+                 is_bg_idle_kv_offload ? "bg_idle_kv" : (is_sync ? "sync" : (is_poll ? "poll" : "async")), co_resident ? 1 : 0,
+                 (long long) requested, low, high, need, cooldown,
+                 stats.pressure_tier, stats.kv_offload_mode, (long long) delta,
+                 (unsigned long long) stats.kv_trimmed_bytes,
+                 (unsigned long long) stats.kv_offloaded_bytes,
+                 stats.moe_slots_cur, stats.moe_slots_max,
+                 stats.window_bytes, stats.pool_bytes, stats.full_bytes,
+                 (unsigned long long) stats.generation,
+                 (unsigned long long) stats.last_step_us,
+                 (unsigned long long) stats.streamer_prefetch_io_us,
+                 (unsigned long long) stats.streamer_acquire_stall_us,
+                 (unsigned long long) stats.streamer_qsa_gather_us,
+                 (unsigned long long) stats.streamer_bytes_read);
         }
-    }
-    MoeWindowStats stats{};
-    stats.has_context = true;
-    const char * dyn = std::getenv("LLAMA_MOE_DYNAMIC_WINDOW");
-    stats.dynamic_window_env = dyn && *dyn && *dyn != '0';
-    stats.width = llama_moe_window_width(ctx);
-    const size_t mapped_after = llama_moe_chunk_paging_mapped_bytes(ctx);
-    stats.window_bytes = mapped_after > 0 ? mapped_after : llama_moe_window_bytes(ctx);
-    stats.full_bytes = llama_moe_pressure_full_bytes(ctx);
-    stats.pool_bytes = llama_moe_pool_bytes(ctx);
-    stats.generation = llama_moe_window_generation(ctx);
-    stats.unique_experts = llama_moe_total_unique(ctx);
-    stats.miss_experts = llama_moe_total_miss(ctx);
-    stats.pressure_tier             = pstats.pressure_tier;
-    if (kv_offloaded_bg > 0 && stats.pressure_tier < LLAMA_PRESSURE_TIER_KV_FLASH_OFFLOAD) {
-        stats.pressure_tier = LLAMA_PRESSURE_TIER_KV_FLASH_OFFLOAD;
-    } else if (kv_freed_idle > 0 && stats.pressure_tier == LLAMA_PRESSURE_TIER_NONE) {
-        stats.pressure_tier = LLAMA_PRESSURE_TIER_KV_TRIM;
-    }
-    stats.kv_offload_mode           = pstats.kv_offload_mode;
-    stats.kv_trimmed_bytes          = pstats.kv_trimmed_bytes + (uint64_t) kv_freed_idle;
-    stats.kv_offloaded_bytes        = pstats.kv_offloaded_bytes;
-    stats.last_kv_trimmed_bytes     = pstats.last_kv_trimmed_bytes + (uint64_t) kv_freed_idle;
-    stats.last_kv_offloaded_bytes   = pstats.last_kv_offloaded_bytes + (uint64_t) kv_offloaded_bg;
-    stats.last_moe_freed_bytes      = pstats.last_moe_freed_bytes;
-    stats.last_step_us              = pstats.last_step_us;
-    stats.moe_slots_cur             = pstats.moe_window_slots_cur;
-    stats.moe_slots_max             = pstats.moe_window_slots_max;
-    stats.streamer_prefetch_io_us   = pstats.streamer_prefetch_io_us;
-    stats.streamer_acquire_stall_us = pstats.streamer_acquire_stall_us;
-    stats.streamer_qsa_gather_us    = pstats.streamer_qsa_gather_us;
-    stats.streamer_bytes_read       = pstats.streamer_bytes_read;
-    stats.streamer_prefetch_reqs    = pstats.streamer_prefetch_reqs;
-    stats.streamer_qsa_gather_calls = pstats.streamer_qsa_gather_calls;
 
-    if (!is_poll || delta != 0) {
-        LOGi("moe-pressure-worker: mode=%s co_resident=%d requested_ms=%lld low=%d high=%d need=%d cooldown=%d "
-             "executed=1 tier=%d kv_mode=%d delta=%lld kv_trim=%llu kv_offload=%llu moe_slots=%d/%d "
-             "window=%zu pool=%zu full=%zu generation=%llu step_us=%llu "
-             "streamer(io_us=%llu stall_us=%llu qsa_us=%llu read_bytes=%llu)",
-             is_bg_idle_kv_offload ? "bg_idle_kv" : (is_sync ? "sync" : (is_poll ? "poll" : "async")), co_resident ? 1 : 0,
-             (long long) requested, low, high, need, cooldown,
-             stats.pressure_tier, stats.kv_offload_mode, (long long) delta,
-             (unsigned long long) stats.kv_trimmed_bytes,
-             (unsigned long long) stats.kv_offloaded_bytes,
-             stats.moe_slots_cur, stats.moe_slots_max,
-             stats.window_bytes, stats.pool_bytes, stats.full_bytes,
-             (unsigned long long) stats.generation,
-             (unsigned long long) stats.last_step_us,
-             (unsigned long long) stats.streamer_prefetch_io_us,
-             (unsigned long long) stats.streamer_acquire_stall_us,
-             (unsigned long long) stats.streamer_qsa_gather_us,
-             (unsigned long long) stats.streamer_bytes_read);
-    }
-
-    {
-        std::lock_guard<std::mutex> lock(g_pressure_mtx);
         if (!is_bg_idle_kv_offload && requested > 0) {
-            const int64_t prev = g_pressure_handled_ms.load(std::memory_order_relaxed);
-            if (requested > prev) {
-                g_pressure_handled_ms.store(requested, std::memory_order_release);
-            }
+            record_handled_ms(requested);
         }
         if (is_sync) {
-            g_pressure_sync_delta = delta;
-            g_pressure_sync_stats = stats;
-            g_pressure_sync_done_seq = sync_seq;
+            {
+                std::lock_guard<std::mutex> lock(mtx_);
+                // Prune stale unclaimed results defensively if a waiter never collected them.
+                if (sync_results_.size() >= 32) {
+                    sync_results_.clear();
+                }
+                sync_results_[sync_seq] = PressureSyncResult{delta, stats};
+            }
+            cv_.notify_all();
+        }
+        ++handled_steps;
+        if (is_poll) {
+            break;
         }
     }
-    if (is_sync) {
-        g_pressure_cv.notify_all();
-    }
-    return 1;
+    return handled_steps > 0 ? 1 : 0;
 }
+
+} // namespace mobiinfer
 
 extern "C"
 JNIEXPORT void JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_nativeSetElasticCoResident(
         JNIEnv * /*env*/, jobject /*unused*/, jboolean co_resident) {
-    const bool on = co_resident != JNI_FALSE;
-    g_pressure_co_resident.store(on, std::memory_order_release);
-    g_pressure_last_poll_ms.store(0, std::memory_order_release);
-    reset_pressure_poll_backoff();
+    mobiinfer::pressure_controller().set_co_resident(co_resident != JNI_FALSE);
 }
 
 extern "C"
 JNIEXPORT void JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_nativePressureNotify(
         JNIEnv * /*env*/, jobject /*unused*/, jlong requested_at_ms) {
-    if (!g_pressure_elastic_active.load(std::memory_order_acquire) || requested_at_ms <= 0) {
-        return;
-    }
-    std::lock_guard<std::mutex> lock(g_pressure_mtx);
-    if (requested_at_ms > g_pressure_async_ms) {
-        g_pressure_async_ms = requested_at_ms;
-    }
-    reset_pressure_poll_backoff();
-    g_pressure_pending.store(true, std::memory_order_release);
+    mobiinfer::pressure_controller().notify_async((int64_t) requested_at_ms);
 }
 
 extern "C"
 JNIEXPORT jlong JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_nativePressureHandledAtMs(
         JNIEnv * /*env*/, jobject /*unused*/) {
-    return (jlong) g_pressure_handled_ms.load(std::memory_order_acquire);
+    return (jlong) mobiinfer::pressure_controller().handled_at_ms();
 }
 
 extern "C"
 JNIEXPORT void JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_nativePressureCancel(
         JNIEnv * /*env*/, jobject /*unused*/) {
-    {
-        std::lock_guard<std::mutex> lock(g_pressure_mtx);
-        g_pressure_async_ms = 0;
-        g_pressure_sync_pending = false;
-        g_pressure_pending.store(false, std::memory_order_release);
-    }
-    g_pressure_cv.notify_all();
+    mobiinfer::pressure_controller().cancel();
 }
 
 extern "C"
@@ -3477,17 +3975,172 @@ JNIEXPORT void JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_nativeSetCacheDir(
         JNIEnv * env, jobject /*unused*/, jstring cache_dir) {
     if (!cache_dir) return;
-    const char * dir = env->GetStringUTFChars(cache_dir, nullptr);
-    if (dir && *dir) {
-        {
-            std::lock_guard<std::mutex> lock(g_kv_offload_cache_dir_mtx);
-            g_kv_offload_cache_dir = dir;
+    ScopedJniUtfChars dir(env, cache_dir);
+    if (dir && dir.c_str()[0] != '\0') {
+        auto & ctrl = mobiinfer::pressure_controller();
+        const std::string cache_path = dir.str();
+        ctrl.set_cache_dir(cache_path);
+        const std::filesystem::path parent = std::filesystem::path(cache_path).parent_path();
+        if (!parent.empty()) {
+            ctrl.set_files_dir_if_unset((parent / "files").string());
         }
-        LOGi("kv-offload: app cache dir registered: %s", dir);
+        LOGi("kv-offload: app cache dir registered: %s", dir.c_str());
     }
-    if (dir) {
-        env->ReleaseStringUTFChars(cache_dir, dir);
+}
+
+extern "C"
+JNIEXPORT void JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_nativeConfigureKvSnapshots(
+        JNIEnv * env, jobject /*unused*/, jstring jsnapshot_dir, jboolean enabled, jlong max_bytes) {
+    const bool enable_bool = (enabled != JNI_FALSE);
+    g_session_kv_snap_enabled->store(enable_bool, std::memory_order_release);
+
+    std::string dir_str;
+    if (jsnapshot_dir != nullptr) {
+        ScopedJniUtfChars dir(env, jsnapshot_dir);
+        if (dir && dir.c_str()[0] != '\0') {
+            dir_str = dir.str();
+        }
     }
+    if (!dir_str.empty()) {
+        const std::filesystem::path parent = std::filesystem::path(dir_str).parent_path();
+        if (!parent.empty()) {
+            mobiinfer::pressure_controller().set_files_dir(parent.string());
+        }
+    }
+    const uint64_t clamped_max_bytes = (max_bytes > 0)
+        ? (uint64_t) max_bytes
+        : (2560ULL * 1024ULL * 1024ULL);
+
+    bool reopened = false;
+    std::shared_ptr<llama_kv_snapshot_store> active_store;
+    {
+        std::lock_guard<std::mutex> lock(g_session_kv_snap_mtx);
+        const bool dir_changed = !dir_str.empty() && dir_str != g_session_kv_snap_dir;
+        const bool cap_changed = (clamped_max_bytes != g_session_kv_snap_max_bytes);
+        if (!dir_str.empty()) {
+            g_session_kv_snap_dir = dir_str;
+        }
+        g_session_kv_snap_max_bytes = clamped_max_bytes;
+        if (!g_session_kv_snap_dir.empty() && (!g_session_kv_snap_store || dir_changed || cap_changed)) {
+            llama_kv_snapshot_store_config cfg{};
+            cfg.snapshot_dir = g_session_kv_snap_dir;
+            cfg.max_bytes    = g_session_kv_snap_max_bytes;
+            cfg.max_entries  = k_session_kv_snap_max_entries;
+            g_session_kv_snap_store = std::make_shared<llama_kv_snapshot_store>(cfg);
+            reopened = true;
+        }
+        active_store = (g_session_kv_snap_store && g_session_kv_snap_store->is_open())
+            ? g_session_kv_snap_store
+            : nullptr;
+    }
+    bool propagated = false;
+    if (reopened) {
+        std::lock_guard<std::mutex> lock(g_moe_runtime_mtx);
+        if (g_moe_runtime) {
+            g_moe_runtime->setSessionKvSnapshotStore(
+                active_store, g_session_kv_snap_enabled, k_session_kv_snap_min_tokens);
+            propagated = true;
+        }
+    }
+    LOGi("[kv-snapshot] configured: enabled=%d max_mib=%llu reopened=%d propagated=%d",
+         enable_bool ? 1 : 0,
+         (unsigned long long) (clamped_max_bytes / (1024ULL * 1024ULL)),
+         reopened ? 1 : 0,
+         propagated ? 1 : 0);
+}
+
+extern "C"
+JNIEXPORT jlongArray JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_nativeGetKvSnapshotStats(
+        JNIEnv * env, jobject /*unused*/) {
+    jlong values[4] = {
+        0,
+        (jlong) (2560ULL * 1024ULL * 1024ULL),
+        0,
+        (jlong) k_session_kv_snap_max_entries
+    };
+    std::shared_ptr<llama_kv_snapshot_store> store;
+    {
+        std::lock_guard<std::mutex> lock(g_session_kv_snap_mtx);
+        values[1] = (jlong) g_session_kv_snap_max_bytes;
+        if (!g_session_kv_snap_store && !g_session_kv_snap_dir.empty()) {
+            llama_kv_snapshot_store_config cfg{};
+            cfg.snapshot_dir = g_session_kv_snap_dir;
+            cfg.max_bytes    = g_session_kv_snap_max_bytes;
+            cfg.max_entries  = k_session_kv_snap_max_entries;
+            g_session_kv_snap_store = std::make_shared<llama_kv_snapshot_store>(cfg);
+        }
+        store = g_session_kv_snap_store;
+    }
+    if (store && store->is_open()) {
+        const auto st = store->stats();
+        values[0] = (jlong) st.total_bytes;
+        values[1] = (jlong) st.max_bytes;
+        values[2] = (jlong) st.entry_count;
+        values[3] = (jlong) st.max_entries;
+    }
+    // Include system-prompt `.kvsnap` store bytes/entries so UI "KV Snapshots"
+    // reflects ALL persisted snapshot storage rather than hiding up to 256 MiB.
+    const std::string sys_dir = mobiinfer::pressure_controller().resolve_sysprompt_kvsnap_dir();
+    if (!sys_dir.empty()) {
+        std::error_code ec;
+        if (std::filesystem::is_directory(sys_dir, ec)) {
+            const mobiinfer::KvSnapStore sys_store(sys_dir);
+            const auto sys_st = sys_store.stats();
+            values[0] += (jlong) sys_st.total_bytes;
+            values[2] += (jlong) sys_st.entry_count;
+        }
+    }
+    jlongArray arr = env->NewLongArray(4);
+    if (arr != nullptr) {
+        env->SetLongArrayRegion(arr, 0, 4, values);
+    }
+    return arr;
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_nativeClearKvSnapshots(
+        JNIEnv * /*env*/, jobject /*unused*/) {
+    std::shared_ptr<llama_kv_snapshot_store> store;
+    {
+        std::lock_guard<std::mutex> lock(g_session_kv_snap_mtx);
+        if (!g_session_kv_snap_store && !g_session_kv_snap_dir.empty()) {
+            llama_kv_snapshot_store_config cfg{};
+            cfg.snapshot_dir = g_session_kv_snap_dir;
+            cfg.max_bytes    = g_session_kv_snap_max_bytes;
+            cfg.max_entries  = k_session_kv_snap_max_entries;
+            g_session_kv_snap_store = std::make_shared<llama_kv_snapshot_store>(cfg);
+        }
+        store = g_session_kv_snap_store;
+    }
+    bool cleared_any = false;
+    if (store && store->is_open()) {
+        store->clear_all();
+        cleared_any = true;
+    }
+    size_t sys_removed = 0;
+    const std::string sys_dir = mobiinfer::pressure_controller().resolve_sysprompt_kvsnap_dir();
+    if (!sys_dir.empty()) {
+        std::error_code ec;
+        if (std::filesystem::is_directory(sys_dir, ec)) {
+            mobiinfer::KvSnapStore sys_store(sys_dir);
+            sys_removed = sys_store.clear_all();
+            cleared_any = true;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_moe_runtime_mtx);
+        if (g_moe_runtime) {
+            g_moe_runtime->invalidateKvSnapPreload();
+        }
+    }
+    if (!cleared_any) {
+        return JNI_FALSE;
+    }
+    LOGi("[kv-snapshot] cleared session snapshots + %zu sysprompt kvsnap file(s)", sys_removed);
+    return JNI_TRUE;
 }
 
 extern "C"
@@ -3499,9 +4152,10 @@ Java_com_mobiinfer_demo_LlamaEngine_nativePressureStep(
     // [7..9] append KV-First pressure ladder observability:
     //   [7] = kv_trimmed_bytes, [8] = kv_offloaded_bytes, [9] = pressure_tier (0..3)
     jlong values[10] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    auto & pressure = mobiinfer::pressure_controller();
     if (g_moe_runtime) {
-        const bool elastic_on = g_pressure_elastic_active.load(std::memory_order_acquire);
-        const bool kv_paged_on = g_pressure_kv_paged_active.load(std::memory_order_acquire);
+        const bool elastic_on = pressure.is_elastic();
+        const bool kv_paged_on = pressure.is_kv_paged();
         if (elastic_on || kv_paged_on) {
             const auto outcome = g_moe_runtime->pressureStep(
                     low_mb, high_mb, need_mb, cooldown_ms, (int64_t) requested_at_ms);
@@ -3531,24 +4185,24 @@ Java_com_mobiinfer_demo_LlamaEngine_nativePressureStep(
         }
     } else if (g_context) {
         // Dense model idle pressure trim (executed on llamaDispatcher when !inferenceActive).
-        const size_t kv_freed = llama_memory_trim(llama_get_memory(g_context));
-        values[0] = kv_freed > 0 ? 1 : 0;
-        values[2] = (jlong) kv_freed;
-        values[7] = (jlong) kv_freed;
-        values[8] = 0;
-        values[9] = kv_freed > 0 ? LLAMA_PRESSURE_TIER_KV_TRIM : LLAMA_PRESSURE_TIER_NONE;
+        // Do NOT fall through the -1/-1 background idle KV offload sentinel into trim on dense models.
         const bool is_bg_idle =
-                low_mb == kPressureBgIdleKvOffloadSentinel &&
-                high_mb == kPressureBgIdleKvOffloadSentinel;
-        if (!is_bg_idle && requested_at_ms > 0) {
-            const int64_t prev = g_pressure_handled_ms.load(std::memory_order_relaxed);
-            if ((int64_t) requested_at_ms > prev) {
-                g_pressure_handled_ms.store((int64_t) requested_at_ms, std::memory_order_release);
+                low_mb == mobiinfer::kPressureBgIdleKvOffloadSentinel &&
+                high_mb == mobiinfer::kPressureBgIdleKvOffloadSentinel;
+        if (!is_bg_idle) {
+            const size_t kv_freed = llama_memory_trim(llama_get_memory(g_context));
+            values[0] = kv_freed > 0 ? 1 : 0;
+            values[2] = (jlong) kv_freed;
+            values[7] = (jlong) kv_freed;
+            values[8] = 0;
+            values[9] = kv_freed > 0 ? LLAMA_PRESSURE_TIER_KV_TRIM : LLAMA_PRESSURE_TIER_NONE;
+            if (requested_at_ms > 0) {
+                pressure.record_handled_ms((int64_t) requested_at_ms);
             }
-        }
-        if (kv_freed > 0) {
-            LOGi("dense-pressure: trimmed paged KV cache, reclaimed %.2f MiB (%zu bytes)",
-                 (double) kv_freed / (1024.0 * 1024.0), kv_freed);
+            if (kv_freed > 0) {
+                LOGi("dense-pressure: trimmed paged KV cache, reclaimed %.2f MiB (%zu bytes)",
+                     (double) kv_freed / (1024.0 * 1024.0), kv_freed);
+            }
         }
     }
     jlongArray out = env->NewLongArray(10);
@@ -3560,24 +4214,36 @@ Java_com_mobiinfer_demo_LlamaEngine_nativePressureStep(
 extern "C"
 JNIEXPORT jstring JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_nativeMoeStats(JNIEnv * env, jobject /*unused*/) {
-    const bool kv_paged_active = g_pressure_kv_paged_active.load(std::memory_order_acquire);
+    const bool kv_paged_active = mobiinfer::pressure_controller().is_kv_paged();
     if (!g_moe_runtime) {
-        std::string json = std::string("{\"ready\":false,\"reason\":\"no_moe_runtime\",\"kv_paged_active\":") +
-                           (kv_paged_active ? "true" : "false") + "}";
-        return env->NewStringUTF(json.c_str());
+        const int effective_ctx = g_context ? (int) llama_n_ctx(g_context) : 0;
+        const nlohmann::json j = {
+            { "ready",           false },
+            { "reason",          "no_moe_runtime" },
+            { "kv_paged_active", kv_paged_active },
+            { "context_size",    effective_ctx },
+        };
+        return env->NewStringUTF(j.dump().c_str());
     }
-    std::string json = g_moe_runtime->moeWindowStatsJson();
-    if (!json.empty() && json.back() == '}') {
-        json.pop_back();
-        json += kv_paged_active ? ",\"kv_paged_active\":true}" : ",\"kv_paged_active\":false}";
-    }
-    return env->NewStringUTF(json.c_str());
+    nlohmann::json j = mobiinfer::moe_window_stats_to_json(g_moe_runtime->moeWindowStats());
+    j["kv_paged_active"] = kv_paged_active;
+    return env->NewStringUTF(j.dump().c_str());
 }
 
 static void unload_native_state() {
-    if (g_moe_runtime) {
-        g_moe_runtime.reset();
-        mobiinfer_pressure_set_kv_paged(0);
+    {
+        std::lock_guard<std::mutex> lock(g_residual_proj_mtx);
+        g_residual_proj_path.clear();
+        g_residual_proj_scale = 0.0f;
+    }
+    std::unique_ptr<MoeRuntime> runtime_to_destroy;
+    {
+        std::lock_guard<std::mutex> lock(g_moe_runtime_mtx);
+        runtime_to_destroy = std::move(g_moe_runtime);
+    }
+    if (runtime_to_destroy) {
+        runtime_to_destroy.reset();
+        mobiinfer::pressure_controller().set_kv_paged(false);
         g_moe = false;
         g_minicpmv_version = 0;
         g_experts_path.clear();
@@ -3603,7 +4269,9 @@ static void unload_native_state() {
     g_context = nullptr;
     g_model = nullptr;
     g_sampler = nullptr;
-    mobiinfer_pressure_set_kv_paged(0);
+    g_sampler_applied_temp = -1.0f;
+    g_dense_sampling_override = {};
+    mobiinfer::pressure_controller().set_kv_paged(false);
     g_minicpmv_version = 0;
     g_moe = false;
     g_experts_path.clear();

@@ -2,8 +2,10 @@
 import csv
 import hashlib
 import json
+import os
 from pathlib import Path
 import shlex
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -135,6 +137,81 @@ print('| prompt eval time = 100 ms / 2 tokens\n| eval time = 1350 ms / 768 token
                 self.assertEqual(float(row["B-A"]), 2)
                 self.assertEqual(row["change_pct"], "")
                 self.assertEqual(row["n_B"], "4" if row["block"] == "all" else "2")
+
+    def _run_launcher(self, env_overrides=None):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            runtime = root / "runtime"
+            model = root / "model"
+            (runtime / "bin").mkdir(parents=True)
+            (runtime / "lib").mkdir(parents=True)
+            (model / "experts-htp-tiled").mkdir(parents=True)
+            fake_cli = runtime / "bin" / "llama-cli"
+            fake_cli.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, sys\n"
+                "keys = [\n"
+                "    'LLAMA_MOE_DECODE_WINDOW', 'LLAMA_MOE_O_DIRECT',\n"
+                "    'LLAMA_MOE_DYNAMIC_WINDOW', 'LLAMA_MOE_OWNERSHIP_GROUP',\n"
+                "    'LLAMA_MOE_HTP_PACKED_DIR', 'GGML_HEXAGON_ARCH',\n"
+                "]\n"
+                "print(json.dumps({'argv': sys.argv[1:], 'env': {k: os.environ.get(k) for k in keys}}))\n"
+            )
+            fake_cli.chmod(0o755)
+            env = {k: v for k, v in os.environ.items()
+                   if not k.startswith(("MOBI_", "MOBIINFER_", "LLAMA_MOE_", "GGML_HEXAGON_"))}
+            if env_overrides:
+                env.update(env_overrides)
+            return subprocess.run(
+                ["sh", str(bench.HERE / "mobiinfer_cli.sh"), str(runtime), str(model), "128"],
+                env=env, capture_output=True, text=True, check=False,
+            )
+
+    def test_launcher_default_minicpm47_profile(self):
+        proc = self._run_launcher()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = json.loads(proc.stdout)
+        argv, env = out["argv"], out["env"]
+        self.assertEqual(env["LLAMA_MOE_DECODE_WINDOW"], "80")
+        self.assertIsNone(env["LLAMA_MOE_O_DIRECT"])
+        self.assertIsNone(env["LLAMA_MOE_DYNAMIC_WINDOW"])
+        self.assertIn("-ub", argv)
+        self.assertEqual(argv[argv.index("-ub") + 1], "128")
+        self.assertTrue(argv[argv.index("-m") + 1].endswith("/minicpm47-les-hexagon.gguf"))
+        self.assertEqual(argv[argv.index("--spec-type") + 1], "draft-dspark")
+        self.assertTrue(argv[argv.index("--model-draft") + 1].endswith("/dspark-MiniCPM-V-4_7-q8_0.gguf"))
+        self.assertEqual(argv[argv.index("--spec-draft-n-max") + 1], "4")
+
+    def test_launcher_qwen4_profile_and_overrides(self):
+        proc = self._run_launcher({"MOBI_MODEL_PROFILE": "qwen4"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = json.loads(proc.stdout)
+        argv, env = out["argv"], out["env"]
+        self.assertEqual(env["LLAMA_MOE_DECODE_WINDOW"], "56")
+        self.assertEqual(env["LLAMA_MOE_O_DIRECT"], "1")
+        self.assertEqual(env["LLAMA_MOE_DYNAMIC_WINDOW"], "1")
+        self.assertEqual(env["LLAMA_MOE_OWNERSHIP_GROUP"], "1")
+        self.assertEqual(argv[argv.index("-ub") + 1], "512")
+        self.assertTrue(argv[argv.index("-m") + 1].endswith("/qwen4-les-hexagon.gguf"))
+        self.assertEqual(argv[argv.index("--spec-type") + 1], "draft-dflash")
+        self.assertTrue(argv[argv.index("--model-draft") + 1].endswith("/SL80K_FT_q40align.gguf"))
+        self.assertEqual(argv[argv.index("--spec-draft-n-max") + 1], "5")
+
+        proc_override = self._run_launcher({
+            "MOBI_MODEL_PROFILE": "qwen4",
+            "LLAMA_MOE_DECODE_WINDOW": "96",
+            "MOBIINFER_NO_DRAFT": "1",
+        })
+        self.assertEqual(proc_override.returncode, 0, proc_override.stderr)
+        out2 = json.loads(proc_override.stdout)
+        self.assertEqual(out2["env"]["LLAMA_MOE_DECODE_WINDOW"], "96")
+        self.assertNotIn("--spec-type", out2["argv"])
+        self.assertNotIn("--model-draft", out2["argv"])
+
+    def test_launcher_rejects_unknown_profile(self):
+        proc = self._run_launcher({"MOBI_MODEL_PROFILE": "unknown_model"})
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("unsupported MOBI_MODEL_PROFILE", proc.stderr)
 
 
 if __name__ == "__main__":

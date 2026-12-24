@@ -15,6 +15,9 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
+#include <climits>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -207,6 +210,214 @@ inline coalesce_plan plan_coalesced_runs(std::vector<read_item> items, const coa
     return plan;
 }
 
+struct tail_pf_budget_params {
+    int32_t n_rows         = 0;
+    double  budget_mult    = 1.15;
+    double  ema_htp_ns     = 0.0;
+    int64_t ema_ns_per_exp = 0;
+    size_t  pack_bytes     = 0;
+};
+
+// Computes the UFS prefetch candidate cap for tail/small prefill chunks (n_rows < 128)
+// where router lookahead already uses tight top-K (pf_k <= n_expert_used).
+// Removes the legacy hardcoded 32-expert ceiling that dropped 30-110 predicted UFS
+// experts per layer on tok=10..34 tail chunks and forced synchronous Wave-2 `extra`
+// barriers across all 39 layers.
+inline int compute_tail_prefill_ufs_cap(
+        const std::vector<int32_t> & ufs_cands,
+        const std::vector<uint32_t> & pf_score,
+        const tail_pf_budget_params & params) {
+    const int n_cands = (int) ufs_cands.size();
+    if (n_cands <= 0) {
+        return 0;
+    }
+    if (params.budget_mult <= 0.0) {
+        return n_cands;
+    }
+    // Realistic HTP layer latency fallback before pf_ema_htp_ns warms for this
+    // chunk width (3.5 ms fixed attention/shared/dispatch floor + 65 us/token).
+    const double htp_ns = (params.ema_htp_ns > 0.0)
+        ? params.ema_htp_ns
+        : (3.5e6 + (double) std::max<int32_t>(1, params.n_rows) * 65000.0);
+    const double npe_ns = (params.ema_ns_per_exp > 0)
+        ? (double) params.ema_ns_per_exp
+        : std::max(50000.0, (double) (params.pack_bytes ? params.pack_bytes : 1048576u) / 3.5);
+    const double raw_cap = (htp_ns / std::max(npe_ns, 10000.0)) * params.budget_mult;
+    int pf_cap = (int) std::ceil(std::min((double) n_cands, std::max(16.0, raw_cap)));
+
+    // High-confidence floor:
+    // - n_rows <= 64 (tail chunks like tok=10..34): tight top-8 predictions rarely
+    //   repeat across tokens, so keeping score >= 1 prevents Wave-2 barrier stalls.
+    // - 65..127 rows: score >= 2 (ranks 0..6 of any token or >= 2 tokens) matches
+    //   the 128..191 path seamlessly while filtering single-token rank-7 noise.
+    const uint32_t min_score = (params.n_rows <= 64) ? 1u : 2u;
+    int high_conf = 0;
+    for (int32_t e : ufs_cands) {
+        if (e >= 0 && (size_t) e < pf_score.size() && pf_score[(size_t) e] >= min_score) {
+            ++high_conf;
+        }
+    }
+    pf_cap = std::max(pf_cap, high_conf);
+    return std::min(pf_cap, n_cands);
+}
+
+// Minimum weighted lookahead score required for a UFS candidate to overflow
+// past the HTP-shadow `raw_cap` budget on medium/large prefill chunks (>= 128 rows).
+// Any UFS read beyond `raw_cap` executes exposed on the critical path (after HTP
+// finishes), so false positives directly stall prefill wall time while true
+// remaining misses are fetched cleanly with zero false positives in Wave 2.
+// Because a single token contributes at most weight `n_used_row` (rank 0),
+// requiring `2 * n_used_row` (e.g. 16 for top-8 MoE) demands genuine multi-token
+// consensus to overflow `raw_cap`, slashing exposed false-positive UFS reads by
+// 46-79% across 180-1544 token prompts while still prefetching lower-score
+// candidates whenever they fit inside the free HTP-shadow `raw_cap` budget.
+inline uint32_t compute_prefill_high_conf_min_score(
+        int32_t n_rows, int pf_k, int n_used_row) {
+    (void) pf_k;
+    if (n_rows >= 128) {
+        return 2u * (uint32_t) std::max(1, n_used_row);
+    }
+    return 2u;
+}
+
+// Per-layer-class (recurrent/GDN vs full-attention) + Layer-1 HTP compute shadow
+// tracker for prefill lookahead UFS budgeting.
+//
+// Hybrid models (e.g. 3 GDN : 1 Full-Attention) exhibit 2x-3x longer HTP gaps on
+// Full-Attention layers (growing with KV cache length) and on the first hidden
+// transition (first_moe_layer + 1) than on GDN layers. A single scalar EMA
+// under-budgets Full-Attention layers (leaving UFS idle during FLASH_ATTN_EXT
+// and causing blocking Wave-2 `extra` stalls) while inflating the budget of the
+// fast GDN layer immediately following Full-Attention (Wave-1 overshoot).
+struct htp_shadow_ema {
+    double class_ema[2]    = { 0.0, 0.0 }; // [0] = non-recurrent (Full-Attn), [1] = recurrent (GDN)
+    double first_trans_ema = 0.0;          // dedicated EMA for first_moe_layer + 1 (L=1)
+    double scalar_ema      = 0.0;          // combined scalar EMA for telemetry & fallback
+
+    void reset() {
+        class_ema[0]    = 0.0;
+        class_ema[1]    = 0.0;
+        first_trans_ema = 0.0;
+        scalar_ema      = 0.0;
+    }
+
+    // Smoothly rescale calibrated shadow EMAs when chunk width changes between
+    // medium/wide chunks (e.g. 512 -> 387 -> 256 on the tail of a long prompt)
+    // instead of wiping calibration and falling back to an underestimated
+    // linear heuristic. Transitions involving small chunks (< 128 rows) still
+    // perform a full reset so tiny prefix/tail latencies never contaminate wide
+    // chunks (or vice versa).
+    void rescale_for_rows(int32_t prev_rows, int32_t new_rows) {
+        if (prev_rows < 128 || new_rows < 128) {
+            reset();
+            return;
+        }
+        if (prev_rows == new_rows) {
+            return;
+        }
+        const double ratio = (double) new_rows / (double) prev_rows;
+        const double scale = std::clamp(0.25 + 0.75 * ratio, 0.35, 2.0);
+        class_ema[0]    *= scale;
+        class_ema[1]    *= scale;
+        first_trans_ema *= scale;
+        scalar_ema      *= scale;
+    }
+
+    void observe(int layer, int first_moe_layer, bool is_recurrent, double htp_dt_ns) {
+        if (htp_dt_ns < 0.0) {
+            htp_dt_ns = 0.0;
+        }
+        if (first_moe_layer >= 0 && layer == first_moe_layer + 1) {
+            // Keep L=1 isolated so its higher initial-layer HTP latency does not
+            // inflate Chunk 1's GDN class EMA for L=2, while Chunk 2+ gives L=1
+            // its true shadow budget.
+            first_trans_ema = (first_trans_ema <= 0.0)
+                ? htp_dt_ns
+                : (0.55 * first_trans_ema + 0.45 * htp_dt_ns);
+        } else {
+            const int cls = is_recurrent ? 1 : 0;
+            class_ema[cls] = (class_ema[cls] <= 0.0)
+                ? htp_dt_ns
+                : (0.60 * class_ema[cls] + 0.40 * htp_dt_ns);
+        }
+        scalar_ema = (scalar_ema <= 0.0)
+            ? htp_dt_ns
+            : (0.60 * scalar_ema + 0.40 * htp_dt_ns);
+    }
+
+    double query(int target, int first_moe_layer, bool is_recurrent, double fallback_ns) const {
+        if (first_moe_layer >= 0 && target == first_moe_layer + 1 && first_trans_ema > 0.0) {
+            return first_trans_ema;
+        }
+        const int cls = is_recurrent ? 1 : 0;
+        if (class_ema[cls] > 0.0) {
+            return class_ema[cls];
+        }
+        if (scalar_ema > 0.0) {
+            return scalar_ema;
+        }
+        return fallback_ns;
+    }
+};
+
+// Merge persistent heavy-hitter expert frequencies from the previous wide chunk
+// of the same layer into lookahead `pf_score`. Layers with weaker 1-step router
+// correlation (e.g. L=1, L=14) otherwise assign score=0 to recurring heavy-hitter
+// experts and stall on synchronous Wave-2 `extra` reads even when HTP shadow
+// headroom is available.
+//
+// Guardrails:
+// - Active only on wide chunks (`n_rows >= 256`) with non-empty `prev_freq`.
+// - Ignores cold experts (`prev_freq < min_prev_freq`, default 4).
+// - Caps added bonus to `max_bonus` (default 12, strictly below the multi-token
+//   high-confidence overflow floor `2 * n_used_row = 16`) so current-chunk
+//   lookahead consensus always ranks first, and callers MUST count `high_conf`
+//   from pure current-chunk scores before calling this helper so historical
+//   experts never overflow the free HTP-shadow `raw_cap`.
+inline void merge_prev_chunk_hot_scores(
+        std::vector<uint32_t> & pf_score,
+        const std::vector<uint16_t> & prev_freq,
+        int32_t n_rows,
+        uint32_t min_prev_freq = 4,
+        uint32_t max_bonus     = 12) {
+    if (n_rows < 256 || prev_freq.empty() || max_bonus == 0) {
+        return;
+    }
+    const size_t n = std::min(pf_score.size(), prev_freq.size());
+    for (size_t e = 0; e < n; ++e) {
+        const uint32_t f = prev_freq[e];
+        if (f >= min_prev_freq) {
+            const uint32_t bonus = std::min<uint32_t>(std::max<uint32_t>(1u, f / 2u), max_bonus);
+            pf_score[e] += bonus;
+        }
+    }
+}
+
+// Decide whether prefill Wave-1 prefetch planning should inspect Decode's
+// resident slot map to separate zero-UFS-cost RAM hits from UFS-miss candidates
+// before applying `pf_cap`.
+//
+// Previously this gated strictly on `dec_warmed_once`, which is only set by
+// `warm_from_prefill()` or `commit_cold_jobs_once()` when empty Decode slots are
+// filled during prefill. If a prior Decode turn (`tg128`) already filled 100%
+// of Decode's backed cache slots, `cold_dec_fills` is empty (`filled == 0`) so
+// `dec_warmed_once` remained `false` across every chunk of a subsequent long
+// prefill — dumping ~92 zero-copy RAM hits/layer into `ufs_cands` and starving
+// genuine UFS misses out of `pf_cap` (-13% to -14% pp4096/pp8192).
+//
+// Under `pf_shared_routes_active` or any disjoint managed Decode cache, probing
+// `resolve_prefill_dec_ram_hit_slot()` over `n_expert` entries costs <0.5 us/layer
+// (returning 0 hits cleanly on a cold cache) while immediately exempting live
+// Decode residents from `pf_cap` starting on Chunk 1 Layer 1.
+inline bool should_exempt_dec_ram_hits_from_pf_cap(
+        bool dec_ram_hit_eligible,
+        bool dec_warmed_once,
+        bool pf_shared_routes_active,
+        bool disjoint_managed) noexcept {
+    return dec_ram_hit_eligible &&
+           (dec_warmed_once || pf_shared_routes_active || disjoint_managed);
+}
+
 struct chunk_io_telemetry {
     uint64_t batches    = 0;
     uint64_t runs       = 0;
@@ -216,7 +427,56 @@ struct chunk_io_telemetry {
     int64_t  max_ns_sum = 0;
 };
 
-chunk_io_telemetry take_chunk_io_telemetry();
+// Per-runtime-instance prefill I/O telemetry accumulator (replaces legacy process-global state
+// so multiple llama_context instances never stomp on each other's counters).
+struct chunk_io_telemetry_acc {
+    std::atomic<uint64_t> batches{0};
+    std::atomic<uint64_t> runs{0};
+    std::atomic<uint64_t> experts{0};
+    std::atomic<uint64_t> steals{0};
+    std::atomic<int64_t>  min_ns_sum{0};
+    std::atomic<int64_t>  max_ns_sum{0};
+
+    void record_batch(size_t n_runs, size_t n_experts,
+                      const int64_t * thread_ns, int n_threads) noexcept {
+        if (n_runs == 0 || n_experts == 0) {
+            return;
+        }
+        batches.fetch_add(1, std::memory_order_relaxed);
+        runs.fetch_add((uint64_t) n_runs, std::memory_order_relaxed);
+        experts.fetch_add((uint64_t) n_experts, std::memory_order_relaxed);
+        const int lim = std::min(n_threads, 64);
+        int64_t t_min = INT64_MAX;
+        int64_t t_max = 0;
+        int valid = 0;
+        for (int i = 0; i < lim; ++i) {
+            if (thread_ns[i] > 0) {
+                t_min = std::min(t_min, thread_ns[i]);
+                t_max = std::max(t_max, thread_ns[i]);
+                ++valid;
+            }
+        }
+        if (valid > 0 && t_min <= t_max) {
+            min_ns_sum.fetch_add(t_min, std::memory_order_relaxed);
+            max_ns_sum.fetch_add(t_max, std::memory_order_relaxed);
+        }
+    }
+
+    void record_steal() noexcept {
+        steals.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    chunk_io_telemetry take() noexcept {
+        chunk_io_telemetry out;
+        out.batches    = batches.exchange(0, std::memory_order_relaxed);
+        out.runs       = runs.exchange(0, std::memory_order_relaxed);
+        out.experts    = experts.exchange(0, std::memory_order_relaxed);
+        out.steals     = steals.exchange(0, std::memory_order_relaxed);
+        out.min_ns_sum = min_ns_sum.exchange(0, std::memory_order_relaxed);
+        out.max_ns_sum = max_ns_sum.exchange(0, std::memory_order_relaxed);
+        return out;
+    }
+};
 
 } // namespace prefill_io
 } // namespace llama_moe

@@ -889,6 +889,66 @@ static void test_t5_negative_guards() {
     std::printf("PASS: T5 all 13 negative & safety guards (OUTPUT/view/multi-use/opt_li_select/flag/mdev/extended/tiled)\n");
 }
 
+static void test_t6_cached_f16_blk_k_fusion() {
+    ggml_hexagon_session sess{};
+    sess.vtcm_size = 4u * 1024u * 1024u;
+    sess.n_hvx     = 8;
+    sess.n_hmx     = 1;
+    opt_opfusion            = 1;
+    opt_li_select           = 2;
+    opt_fuse_qsa_expand_add = 1;
+
+    for (const int64_t n_blocks : { (int64_t) 1024, (int64_t) 1984, (int64_t) 2048, (int64_t) 4032, (int64_t) 32768, (int64_t) 262144 }) {
+        for (const int64_t n_tps : { (int64_t) 1, (int64_t) 6, (int64_t) 7 }) {
+            for (const uint32_t n_hmx : { 1u, 0u }) {
+                sess.n_hmx = n_hmx;
+                test_arena arena;
+                ggml_context * ctx = arena.ctx;
+                const int64_t idx_dim = 128;
+                const int64_t n_idx_h = (n_blocks == 1024 || n_blocks == 1984 || n_blocks == 4032) ? 4 : 8;
+
+                // Persistent 2D F16 cached block-key tensor + 3D slice view (exact qwen4exp cached path)
+                ggml_tensor * blk_k_buf = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, idx_dim, n_blocks + 64);
+                ggml_tensor * k_blk     = ggml_view_3d(ctx, blk_k_buf, idx_dim, n_blocks, 1,
+                        blk_k_buf->nb[1], blk_k_buf->nb[2], 0);
+                ggml_tensor * q_in      = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, idx_dim, n_idx_h, n_tps);
+                ggml_tensor * bias      = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_blocks, n_tps, 1);
+
+                ggml_tensor * q_cont = ggml_cont(ctx, q_in);
+                ggml_tensor * sc     = ggml_mul_mat(ctx, k_blk,
+                        ggml_reshape_3d(ctx, q_cont, idx_dim, n_idx_h * n_tps, 1));
+                sc = ggml_reshape_4d(ctx, sc, n_blocks, n_idx_h, n_tps, 1);
+                sc = ggml_relu_inplace(ctx, sc);
+                sc = ggml_cont(ctx, ggml_permute(ctx, sc, 1, 0, 2, 3));
+                sc = ggml_sum_rows(ctx, sc);
+                sc = ggml_reshape_3d(ctx, sc, n_blocks, n_tps, 1);
+                sc = ggml_add(ctx, sc, bias);
+
+                ggml_cgraph * gf = ggml_new_graph_custom(ctx, 256, false);
+                ggml_build_forward_expand(gf, sc);
+                arena.assign_addresses(gf);
+
+                auto fused = run_fusion_pipeline(&sess, gf);
+                CHECK(fused.size() == 1u,
+                      "T6 n_blocks=%lld n_tps=%lld hmx=%u: expected 1 fused op, got %zu",
+                      (long long) n_blocks, (long long) n_tps, n_hmx, fused.size());
+                if (fused.size() == 1u) {
+                    CHECK(fused[0].opcode == HTP_OP_LIGHTNING_INDEXER,
+                          "T6: expected HTP_OP_LIGHTNING_INDEXER");
+                    CHECK(fused[0].inputs.size() == 3u && fused[0].inputs[1]->type == GGML_TYPE_F16,
+                          "T6: expected F16 k_4d input + F32 bias input");
+                    const auto * kp = fused[0].kparams<htp_lid_kernel_params>();
+                    CHECK(kp->flags == (uint8_t) (HTP_LID_FLAG_UNIT_WEIGHTS | HTP_LID_FLAG_MASK_F32),
+                          "T6: expected UNIT_WEIGHTS|MASK_F32 flags");
+                }
+            }
+        }
+    }
+
+    opt_fuse_qsa_expand_add = 0;
+    std::printf("PASS: T6 cached F16 blk_k view fuses into 1 HTP_OP_LIGHTNING_INDEXER (HMX & HVX up to 262K blocks / 1M ctx)\n");
+}
+
 int main() {
     test_t0_default_expand_add_and_opt_out();
     test_t1_longctx_positive();
@@ -896,6 +956,7 @@ int main() {
     test_t3_no_blk_bias();
     test_t4_dense_skip_untouched();
     test_t5_negative_guards();
+    test_t6_cached_f16_blk_k_fusion();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "FAILED: %d assertions failed\n", g_failures);

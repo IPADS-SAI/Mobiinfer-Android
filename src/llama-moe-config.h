@@ -20,6 +20,7 @@
 #include <cstring>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace llama_moe {
@@ -39,6 +40,21 @@ inline int normalize_prefetch_depth(int bank, int requested) {
     return bank >= 2 * depth + 8 ? depth : 0;
 }
 
+// Proportional low-W prefetch slot scaling: when decode_window <= 48 and neither
+// prefetch depth nor explicit chunk geometry was manually overridden, cap default
+// prefetch_slots (<= 2 at W <= 32, <= 4 at 32 < W <= 48) so small decode windows
+// do not reserve excessive prefetch slots at the expense of window_max_rows or RAM.
+inline int32_t scale_low_w_prefetch_slots(
+        int32_t decode_window,
+        int32_t prefetch_slots,
+        bool    explicit_override) {
+    if (explicit_override || decode_window <= 0 || prefetch_slots <= 0 || decode_window > 48) {
+        return prefetch_slots;
+    }
+    const int32_t cap = decode_window <= 32 ? 2 : 4;
+    return std::min(prefetch_slots, cap);
+}
+
 // LLAMA_MOE_PREFILL_WARM_THREADS: auto uses all available workers up to four.
 // Row count affects pacing, not the number of workers.
 inline int resolve_prefill_warm_threads(int env_threads, int io_threads, size_t n_jobs) {
@@ -52,6 +68,90 @@ inline int resolve_prefill_warm_threads(int env_threads, int io_threads, size_t 
     }
     want = std::min(max_th, std::max(1, want));
     return (int) std::min<size_t>((size_t) want, n_jobs);
+}
+
+// Decide whether a prefill ubatch should run warm_from_prefill():
+//   - Decode / tiny ubatches (<= 8 tokens): never warm.
+//   - Cold decode cache (!cache_warmed): warm once on the first wide prefill
+//     ubatch so all subsequent prompt chunks immediately get dec_ram_hit.
+//   - Already-warmed decode cache: only refresh on the caller-designated final
+//     prefill batch's last ubatch (is_final_chunk && moe_prefill_final), avoiding
+//     redundant mid-prompt memcpy, cache thrashing, and synchronize() stalls.
+inline bool should_enable_prefill_warm(
+        bool is_final_chunk,
+        bool moe_prefill_final,
+        bool cache_warmed,
+        int32_t ubatch_tokens) {
+    if (ubatch_tokens <= 8) {
+        return false;
+    }
+    if (!cache_warmed) {
+        return true;
+    }
+    return is_final_chunk && moe_prefill_final;
+}
+
+// Decide whether prefill warming on an already-warmed layer may evict stale
+// resident Decode slots (Tail Prefill-Warm):
+//   - Cold layer (!dec_warmed_once): always allowed (initial cold fill).
+//   - Warm layer on a short follow-up prompt (prefill_turn_tokens <= warm_rows):
+//     NEVER evict hot prior-turn Decode residents (preserves Turn-2+ zero-evict
+//     behavior while still touching hits and filling any free backed slots).
+//   - Warm layer at the tail of a long multi-chunk prompt
+//     (is_tail_warm && prefill_turn_tokens > warm_rows, e.g. 4K-128K prompts
+//     where Chunk 0 warmed thousands of tokens ago): allow evicting stale cold
+//     residents so the prompt's tail topic/instruction experts populate the
+//     Decode LRU/LRFU window before Token 0.
+inline bool should_prefill_warm_allow_evict(
+        bool    dec_warmed_once,
+        bool    is_tail_warm,
+        int64_t prefill_turn_tokens,
+        int32_t warm_rows) {
+    if (!dec_warmed_once) {
+        return true;
+    }
+    if (!is_tail_warm || warm_rows <= 0) {
+        return false;
+    }
+    return prefill_turn_tokens > (int64_t) warm_rows;
+}
+
+// Decide whether a 32-bit Hexagon VMEM backend (v73/v75/v79, dma64=0) should
+// auto-enable dynamic per-layer MoE decode arenas when LLAMA_MOE_DYNAMIC_WINDOW
+// is unset, preventing 3 monolithic >1.5 GiB family buffers from thrashing
+// HAP_mmap/HAP_munmap ~240x/step across the 3.2 GiB 32-bit DSP VA limit.
+inline bool should_auto_enable_32bit_vmem_dynamic_window(
+        bool    env_present,
+        bool    env_value,
+        bool    phase_reuse,
+        int32_t decode_window,
+        bool    has_hexagon_32bit_vmem) {
+    if (env_present) {
+        return env_value;
+    }
+    return has_hexagon_32bit_vmem && !phase_reuse && decode_window > 0;
+}
+
+// Resolve default ownership_group when LLAMA_MOE_OWNERSHIP_GROUP is unset:
+// on 32-bit Hexagon VMEM targets (dma64=0), pack each layer's (gate, up, down)
+// into 1 unified rpcmem arena per layer (ownership_group=1) instead of one
+// giant multi-layer part that splits across opt_mbuf_static boundaries.
+// When LLAMA_MOE_OWNERSHIP_GROUP is explicitly set (including =0 for all layers),
+// the explicit value is always honored.
+inline int32_t resolve_default_ownership_group(
+        bool    env_present,
+        int32_t env_ownership_group,
+        int32_t n_layers,
+        bool    has_hexagon_32bit_vmem) {
+    if (n_layers <= 0) {
+        return 1;
+    }
+    if (env_present) {
+        return (env_ownership_group > 0)
+            ? std::min<int32_t>(env_ownership_group, n_layers)
+            : n_layers;
+    }
+    return has_hexagon_32bit_vmem ? 1 : n_layers;
 }
 
 // LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS: threshold at which prefill prefetches all
@@ -68,6 +168,47 @@ inline int prefill_prefetch_all_rows_threshold() {
 
 inline bool should_prefill_prefetch_all(int32_t n_rows, int threshold) {
     return threshold > 0 && n_rows >= threshold;
+}
+
+// Physics-derived auto threshold for switching between router lookahead and
+// prefetch-all during prefill based on uncached UFS bytes per layer:
+//   ufs_all_mb = max(0, n_expert - effective_window) * expert_bytes / 1e6
+// - <= 125 MB/layer (e.g. Q2_K W>=144): threshold 576 (ub=512 uses lookahead to
+//   save ~24% UFS IO; >=576 / ub=1024 uses prefetch-all with ~0 exposed stall).
+// - > 125 MB/layer (e.g. Q3_K W<=128, Q4_0 W<=96, low-W Q2_K): threshold 768
+//   (ub=512..767 uses lookahead to save 31-40% UFS IO; ub=1024 uses prefetch-all).
+inline int resolve_adaptive_prefill_all_rows(
+        int32_t n_expert, int32_t effective_window, size_t expert_bytes) {
+    if (n_expert <= 0 || expert_bytes == 0) {
+        return default_prefill_prefetch_all_rows;
+    }
+    const int32_t uncached = std::max<int32_t>(0, n_expert - std::max<int32_t>(0, effective_window));
+    const double ufs_mb = ((double) uncached * (double) expert_bytes) / 1.0e6;
+    return (ufs_mb <= 125.0) ? 576 : 768;
+}
+
+// Physics-derived lookahead top-K per token during prefill when explicit
+// LLAMA_MOE_PREFILL_PREFETCH_TOPK is unset:
+// - Compute-balanced regime (ufs_mb <= 125 MB/L and n_rows >= 384, e.g. Q2_K W>=144 ub=512):
+//   2*n_expert_used (16) slashes synchronous Wave-2 extra stalls while Wave-1 stays in HTP shadow.
+// - Large IO-bound / cold-boot chunks (ufs_mb > 125 MB/L and n_rows >= 512, e.g. cold
+//   progressive-boot ub=512 or Q3_K/Q4_0 ub=512): 1.5*n_expert_used (12) cuts the ~1,000+
+//   synchronous Wave-2 extra misses (39 barriers + shattered 1-expert LBA reads) without
+//   paying 2*K false-positive bandwidth.
+// - Smaller chunks (n_rows < 384, or IO-bound 384..511): tight n_expert_used (8).
+inline int resolve_adaptive_prefill_topk(
+        int32_t n_expert, int32_t n_expert_used, int32_t effective_window,
+        size_t expert_bytes, int32_t n_rows) {
+    const int base_k = std::max<int>(1, (int) n_expert_used);
+    if (n_rows < 384 || n_expert <= 0 || expert_bytes == 0) {
+        return std::min<int>((int) std::max<int32_t>(1, n_expert), base_k);
+    }
+    const int32_t uncached = std::max<int32_t>(0, n_expert - std::max<int32_t>(0, effective_window));
+    const double ufs_mb = ((double) uncached * (double) expert_bytes) / 1.0e6;
+    const int want = (ufs_mb <= 125.0)
+        ? (base_k * 2)
+        : ((n_rows >= 512) ? (base_k + (base_k + 1) / 2) : base_k);
+    return std::min<int>((int) n_expert, want);
 }
 
 // ── Predicted expert candidate expansion (Issue #28 B08) ──────────────────
@@ -286,6 +427,19 @@ inline layer_windows parse_layer_windows(const char * spec, int32_t n_layers, in
     return out;
 }
 
+// The user-facing layer numbers are routed ordinals. Dense blocks and MTP
+// do not consume ordinals. All runtime and allocation lookups use GGUF indices.
+inline layer_windows resolve_layer_windows(const char * spec, const std::vector<int32_t> & routed,
+                                            size_t n_layers, int32_t base, int32_t top_k) {
+    auto parsed = parse_layer_windows(spec, int32_t(routed.size()), base, top_k, 1024);
+    std::vector<int32_t> absolute(n_layers);
+    for (size_t i = 0; i < routed.size(); ++i) {
+        absolute.at((size_t) routed[i]) = parsed.widths[i];
+    }
+    parsed.widths = std::move(absolute);
+    return parsed;
+}
+
 // ── LLAMA_MOE_EVICT / LLAMA_MOE_EVICT_LAYERS ──────────────────────────────
 //
 // `LLAMA_MOE_EVICT = lru（默认）| lfu | lfu<N> | lrfu | lrfu<H>`；
@@ -450,6 +604,35 @@ inline std::string refresh_missing_text(unsigned missing) {
         out += e.text;
     }
     return out;
+}
+
+// Auto-LRFU eviction threshold (evaluated against cache slots excluding the K
+// lookahead prefetch reserve slots): enables LRFU (and auto pf_probation) on
+// partial windows up to cache<=128 (e.g. 16 GB Q3_K W=128+pf12 = 140 slots),
+// while keeping high-residency windows (e.g. Q2_K W=176+pf16) and all-resident
+// windows (window_width >= n_expert) on lightweight LRU.
+inline constexpr int32_t kAutoLrfuMaxCacheSlots = 128;
+
+inline bool should_auto_enable_lrfu(
+        int32_t window_width, int32_t prefetch_slots, int32_t n_expert) {
+    if (window_width <= 0) {
+        return false;
+    }
+    if (n_expert > 0 && window_width >= n_expert) {
+        return false;
+    }
+    const int32_t pf = std::max<int32_t>(0, prefetch_slots);
+    const int32_t cache_slots = (window_width > pf) ? (window_width - pf) : window_width;
+    return cache_slots <= kAutoLrfuMaxCacheSlots;
+}
+
+// Resolve whether prefetch probation should be enabled for a managed layer:
+//   - Explicit LLAMA_MOE_PF_PROBATION=0/1 always takes precedence.
+//   - Otherwise auto-enable whenever a non-LRU eviction policy (LRFU/LFU) is active,
+//     preventing newly-prefetched experts (with -inf LRFU / 0 LFU score) from being
+//     self-cannibalized by sibling prefetches and ensuring speculative demote() works.
+inline bool effective_pf_probation(bool has_explicit, bool explicit_val, bool non_lru_evict) {
+    return has_explicit ? explicit_val : non_lru_evict;
 }
 
 } // namespace config

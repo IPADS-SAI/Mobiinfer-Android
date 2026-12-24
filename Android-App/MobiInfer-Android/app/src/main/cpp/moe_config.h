@@ -1,0 +1,587 @@
+#pragma once
+
+#include "android_env_guard.h"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <fstream>
+#include <limits>
+#include <string>
+#include <vector>
+
+namespace mobiinfer {
+
+// Rounding FP32 recurrent state to FP16 can change the next greedy token
+// when a conversation resumes after an idle eviction.
+inline void apply_idle_snapshot_default(ScopedEnvGuard & guard) {
+    guard.set_if_unset("LLAMA_KV_OFFLOAD_IDLE_COMPACT", "0");
+}
+
+inline constexpr int default_prefill_prefetch_all_rows = 512;
+
+inline int prefill_prefetch_all_rows(const nlohmann::json & config) {
+    return config.value("prefill_prefetch_all_rows", default_prefill_prefetch_all_rows);
+}
+
+inline void apply_prefetch_all_rows(ScopedEnvGuard & guard, int rows) {
+    guard.set_int("LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS", rows);
+}
+
+inline void apply_prefetch_all_rows(int rows) {
+    setenv("LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS", std::to_string(rows).c_str(), 1);
+}
+
+// Default 40-layer non-uniform decode window profile for Qwen4-35B-A3B Q2_K 16GB+
+// single-HTP text mode (W172/P16, phase_reuse=1, 2 prefill banks = 512 slots):
+//   - Exact same total decode cache slots: sum = 6,880 = 40 * 172 (ZERO extra RAM!)
+//   - Dispersed early/mid layers (0..21) boosted to 184..204 slots (200..220 w/ P16)
+//   - Concentrated late layers (24..36) trimmed to 132..148 slots (all >= 132 >> 64)
+//   - Tail layers (37..39) sized 156,156,152 -> view widths 172+172+168 = 512 EXACTLY,
+//     aligning tail-placed 2-bank phase_reuse [7008, 7520) cleanly on the layer 36/37
+//     boundary so all 37/40 layers (0..36) retain prefill-warm + prefill RAM-hit!
+inline constexpr char kQwen4Q2k16gDefaultLayerWindows[] =
+    "0:204,1:204,2:204,3:204,"
+    "4:196,5:196,6:196,7:196,8:196,9:196,10:196,11:196,"
+    "12:192,13:192,14:192,15:192,16:192,17:192,18:192,19:192,"
+    "20:184,21:184,22:164,23:164,"
+    "24:148,25:148,26:148,27:148,"
+    "28:136,29:136,30:136,31:136,32:136,"
+    "33:132,34:132,35:132,36:132,"
+    "37:156,38:156,39:152";
+
+// Entropy-aware chunk_paging prealloc/eviction weights calibrated from SM8850/SM8975
+// 40-layer per-layer UFS miss profiles:
+//   - Qwen4 (Q2_K & Q3_K): L00-L04, L12-L14, L17-L18, L22, and L39 carry the highest
+//     routing entropy and UFS miss stalls; L24-L33 are concentrated and shed first.
+//   - Qwen3.5 (Q2_K): L00-L04 (4.4..2.5 ms/step), L05, L10-L11, and L39 (2.1 ms/step)
+//     dominate UFS misses; L13-L36 average ~0.7 ms/step and shed first.
+inline constexpr char kQwen4ChunkEvictWeights[] =
+    "0:236,1:220,2:232,3:212,4:204,5:180,6:152,7:148,8:148,9:160,"
+    "10:144,11:148,12:176,13:188,14:204,15:152,16:156,17:176,18:188,19:156,"
+    "20:136,21:136,22:184,23:152,24:132,25:128,26:160,27:144,28:132,29:140,"
+    "30:124,31:144,32:136,33:132,34:156,35:144,36:152,37:160,38:168,39:216";
+
+inline constexpr char kQwen35ChunkEvictWeights[] =
+    "0:244,1:240,2:236,3:228,4:224,5:188,6:168,7:160,8:164,9:152,"
+    "10:188,11:176,12:164,13:120,14:124,15:128,16:124,17:116,18:132,19:124,"
+    "20:112,21:140,22:120,23:144,24:136,25:112,26:136,27:124,28:128,29:116,"
+    "30:124,31:132,32:140,33:144,34:132,35:132,36:124,37:152,38:148,39:216";
+
+struct LayerWindows {
+    bool specified = false;
+    std::string value;
+
+    static LayerWindows from_config(const nlohmann::json & config) {
+        return {config.contains("layer_windows"), config.value("layer_windows", std::string())};
+    }
+
+    bool custom() const {
+        return specified && !value.empty();
+    }
+
+    std::string resolve(bool qwen4_q2k_16g, int benchmark_cache_slots, bool config_had_prefetch,
+                        int cache_slots, int prefetch, int n_htp, bool allow_builtin) const {
+        if (specified) {
+            // An explicit empty string requests uniform windows.
+            return value;
+        }
+        if (allow_builtin && qwen4_q2k_16g && n_htp == 1 &&
+            benchmark_cache_slots == -1 && !config_had_prefetch &&
+            cache_slots == 172 && prefetch == 16) {
+            return kQwen4Q2k16gDefaultLayerWindows;
+        }
+        return {};
+    }
+};
+
+inline bool apply_layer_windows(ScopedEnvGuard & guard, const std::string & widths, bool chunk_paging) {
+    if (widths.empty() || chunk_paging) {
+        guard.unset("LLAMA_MOE_LAYER_WINDOWS");
+        return false;
+    }
+    guard.set("LLAMA_MOE_LAYER_WINDOWS", widths);
+    return true;
+}
+
+inline bool apply_layer_windows(const std::string & widths, bool chunk_paging) {
+    if (widths.empty() || chunk_paging) {
+        unsetenv("LLAMA_MOE_LAYER_WINDOWS");
+        return false;
+    }
+    setenv("LLAMA_MOE_LAYER_WINDOWS", widths.c_str(), 1);
+    return true;
+}
+
+// A vision budget change invalidates the text profile but keeps explicit widths.
+inline void reset_vision_layer_windows(ScopedEnvGuard & guard, bool custom) {
+    if (!custom) {
+        guard.unset("LLAMA_MOE_LAYER_WINDOWS");
+    }
+}
+
+inline void reset_vision_layer_windows(bool custom) {
+    if (!custom) {
+        unsetenv("LLAMA_MOE_LAYER_WINDOWS");
+    }
+}
+
+// Default speculative draft length (n_max) and confidence early-stop threshold (p_min)
+// calibrated from SM8850/SM8975 real-device sweeps:
+//   - Qwen4 DFlash2: n_max=5 on Q2_K, n_max=3 on Q3_K/Q4_K; narrow initial window
+//     (cache_slots <= 64) enables cumulative p_min=0.20 to suppress wasted expert misses.
+//   - Qwen3.5 DSpark (qwen35-les-hexagon.gguf): n_max=5 + p_min=0.35 beats n_max=3 on both
+//     full window (27.63 vs 26.68 t/s) and W=48 shrunk window (+21.8% vs old DFlash).
+//   - Sage-A1.5 DSpark (sage-a1.5-les-hexagon.gguf): n_max=5, p_min=0.0.
+//   - MiniCPM5-15B-A2.5B DSpark (minicpm5-les-hexagon.gguf): n_max=5, p_min=0.30 with adaptive
+//     speculative decoding enabled (n_base=5, n_max_cap=7, p_min_ext=0.45 on >= 10 GB full-resident
+//     budgets where FRID runs 8-row verify at 1-split with K=4x40 base=3; n_base=4, n_max_cap=4
+//     on 8-9.9 GB budgets; n_base=3, n_max_cap=3 below 8 GB so top-16 chunk paging always keeps
+//     base_chunks < K with K=4 fused SLAB_NX).
+//   - MiniCPM-V-4.7 (also arch=qwen35moe): stays on fallback_draft (3) and p_min=0.0.
+struct DraftDefaultsInput {
+    bool is_dflash = false;
+    bool is_dspark = false;
+    bool qwen4 = false;
+    bool qwen35 = false;
+    bool minicpm5 = false;
+    bool sage = false;
+    bool is_q2k_layer = false;
+    int  cache_slots = 0;
+    int  fallback_draft = 3;
+};
+
+inline int default_hc_group_norm(const DraftDefaultsInput & in) {
+    return in.is_dflash && in.qwen4 && in.is_q2k_layer ? 1 : 2;
+}
+
+inline int default_draft_n_max(const DraftDefaultsInput & in) {
+    if (in.is_dflash) {
+        return in.qwen4 ? (in.is_q2k_layer ? 6 : 3) : 5;
+    }
+    if (in.is_dspark && (in.sage || in.qwen35 || in.minicpm5)) {
+        return 5;
+    }
+    return in.fallback_draft;
+}
+
+inline float default_draft_p_min(const DraftDefaultsInput & in) {
+    if (in.is_dspark && in.qwen35) {
+        return 0.35f;
+    }
+    if (in.is_dspark && in.minicpm5) {
+        return 0.30f;
+    }
+    if (in.is_dflash && in.qwen4 && in.cache_slots > 0) {
+        if (!in.is_q2k_layer && in.cache_slots <= 140) {
+            return 0.30f;
+        }
+        if (in.cache_slots <= 64) {
+            return 0.20f;
+        }
+    }
+    return 0.0f;
+}
+
+inline float resolve_draft_p_min(float cfg_draft_p_min, float auto_p_min) {
+    if (cfg_draft_p_min >= 0.0f && cfg_draft_p_min <= 1.0f) {
+        return cfg_draft_p_min;
+    }
+    return auto_p_min > 0.0f ? auto_p_min : 0.0f;
+}
+
+// Dynamic adaptive speculative decoding policy (calibrated on SM8850 / SM8750 devices):
+//   - Qwen4 Q3_K DFlash2 (>= 7 GB / 12 GB+ devices): starts at n_base=5, expands to n_max_cap=6
+//     on code/structured outputs (+21..25% on 12 GB W=64, +20.8% on 16 GB zh_fib) and contracts
+//     to 3 on sustained prose while keeping LLAMA_QWEN4_RS=6 < 7 so q4_fused_verify & FP16 GDN
+//     snapshots stay enabled. Sub-7 GB budgets stay at n_base=3 / n_max_cap=3.
+//   - Qwen3.5 Q2_K DSpark (>= 9 GB): starts at n_base=5, expands to n_max_cap=7 on high-confidence
+//     streaks (verify_rows=8 <= WINDOW_MAX_ROWS=8) with p_min_ext=0.45.
+//   - Qwen4 Q2_K DFlash2 defaults to six drafts. I/O-aware depth control can
+//     still shorten individual steps independently of LLAMA_SPEC_ADAPTIVE.
+inline bool default_adaptive_draft_enabled(const DraftDefaultsInput & in) {
+    return (in.is_dflash && in.qwen4 && !in.is_q2k_layer) ||
+           (in.is_dspark && (in.qwen35 || in.minicpm5));
+}
+
+inline int default_adaptive_draft_n_base(const DraftDefaultsInput & in, int budget_mb) {
+    const int base = default_draft_n_max(in);
+    if (in.is_dspark && in.minicpm5) {
+        if (budget_mb >= 10000) {
+            return 5;
+        }
+        if (budget_mb >= 8000) {
+            return 4;
+        }
+        return 3;
+    }
+    if (budget_mb >= 7000 && in.is_dflash && in.qwen4 && !in.is_q2k_layer) {
+        // On 12 GB+ Q3_K (where p_min=0.30 already prunes uncertain tails per step),
+        // starting at n_base=5 lets code/JSON/tables hit n=5..6 immediately while prose contracts to 3.
+        return std::max(base, 5);
+    }
+    return base;
+}
+
+inline int default_adaptive_draft_n_max_cap(const DraftDefaultsInput & in, int budget_mb) {
+    const int base = default_draft_n_max(in);
+    if (in.is_dspark && in.minicpm5) {
+        // Top-16 MoE requires base_chunks < K with K=4 fused SLAB_NX:
+        // >= 10 GB yields full-resident W=160 (K=4 x 40, base=3 < 4), where FRID executes
+        // 8-row verify (n_max_cap=7, matching DSpark's trained block_size=7) in 1-split bypass
+        // while keeping 1 shrinkable chunk and clamping shrunk non-FRID fallback to 7 rows;
+        // 8-9.9 GB fits K=4 with base <= 3 at n_max_cap=4; < 8 GB stays at n_max_cap=3.
+        if (budget_mb >= 10000) {
+            return 7;
+        }
+        if (budget_mb >= 8000) {
+            return 4;
+        }
+        return 3;
+    }
+    if (budget_mb >= 7000 && in.is_dflash && in.qwen4 && !in.is_q2k_layer) {
+        return std::max(base, 6);
+    }
+    if (budget_mb < 9000) {
+        return base;
+    }
+    if (in.is_dflash && in.qwen4) {
+        return std::max(base, 6);
+    }
+    if (in.is_dspark && in.qwen35) {
+        return std::max(base, 7);
+    }
+    return base;
+}
+
+inline float default_adaptive_draft_p_min_ext(const DraftDefaultsInput & in) {
+    if (in.is_dflash && in.qwen4) {
+        return in.is_q2k_layer ? 0.55f : 0.25f;
+    }
+    if (in.is_dspark && (in.qwen35 || in.minicpm5)) {
+        return 0.45f;
+    }
+    return -1.0f;
+}
+
+// Conditional Dynamic DDTree (Best-First Heap speculative draft tree, zero-rebuild
+// canonical DFS + fused tree SSM_CONV/SiLU/snapshot on HTP).
+// Remains opt-in by default (enable via runtime.json `"spec_ddtree": true` or
+// `debug.mobiinfer.spec_ddtree=1` / `LLAMA_SPEC_DDTREE=1`): on high-entropy prose
+// (zh_qa) DDTree delivers +5.3%..+9.9% tok/s (and passes 8K paged-KV NIAH with 0 SSR),
+// but on low-entropy code (zh_fib) branching steps currently regress throughput
+// (-4.8%..-14.6%) and alter greedy temp=0 output hashes vs linear chain verification.
+inline bool default_spec_ddtree_enabled(const DraftDefaultsInput & in, bool low_vmem) {
+    (void) in;
+    (void) low_vmem;
+    return false;
+}
+
+// Resolve DDTree total verify rows m (1 root + m-1 draft nodes).
+// Explicit runtime.json override [2, 8] wins; otherwise bind to draft_n_max + 1
+// clamped to [2, 6] so Q3_K/Q4_K narrow drafts (n_max=3 -> RS=3 -> m=4) satisfy
+// can_use_single_seq_tree() while Q2_K keeps the six-row tree cap.
+inline int resolve_spec_ddtree_max_rows(int cfg_rows, int draft_n_max) {
+    if (cfg_rows >= 2 && cfg_rows <= 8) {
+        return cfg_rows;
+    }
+    if (draft_n_max <= 0 || draft_n_max >= 5) {
+        return 6;
+    }
+    return draft_n_max + 1;
+}
+
+// Chunk paging requires all three MoE expert tensor families to share one HTP buffer
+// type (src/llama-moe-slot.cpp); dual-HTP layer splitting (e.g. SM8750 HTP0+HTP1)
+// splits layers across two buffer types and must fall back to standard dynamic window.
+inline bool supports_chunk_paging(bool arch_supports_elastic, int n_htp) {
+    return arch_supports_elastic && n_htp <= 1;
+}
+
+struct ChunkWatermarks {
+    int32_t shrink_low_mb = 0;
+    int32_t grow_high_mb  = 0;
+};
+
+// RAM-tiered default chunk_paging memory-pressure watermarks (MiB of host MemAvailable).
+// Keeps MemAvailable safely above Android OEM lmkd & ZRAM swap-storm floors across all
+// context lengths (4K / 13K / 128K / 256K-1M), while giving 16 GB devices a tighter
+// 350 MiB hysteresis band (1200 / 1550 MiB) so larger quants (e.g. Q4_0 16K) keep a
+// wider resident decode window without sacrificing ZRAM protection.
+inline ChunkWatermarks resolve_default_chunk_watermarks(int64_t phys_ram_bytes, bool kv_streaming) {
+    constexpr int64_t kGiB = 1024LL * 1024LL * 1024LL;
+    ChunkWatermarks wm{};
+    if (phys_ram_bytes >= 14LL * kGiB) {
+        wm.shrink_low_mb = 1200;
+        wm.grow_high_mb  = 1550;
+    } else if (phys_ram_bytes >= 10LL * kGiB) {
+        wm.shrink_low_mb = 950;
+        wm.grow_high_mb  = 1450;
+    } else {
+        wm.shrink_low_mb = 600;
+        wm.grow_high_mb  = 1000;
+    }
+    if (kv_streaming) {
+        wm.shrink_low_mb = std::max<int32_t>(wm.shrink_low_mb, 1600);
+        wm.grow_high_mb  = std::max<int32_t>(wm.grow_high_mb,  2400);
+    }
+    return wm;
+}
+
+// Shared zero-evict Prefill/Decode expert pool (Design A+, LLAMA_MOE_SHARED_PF_DEC_POOL=1)
+// requires active single-HTP chunk_paging on a non-low-VMEM, non-baseless elastic arch.
+inline bool supports_shared_pf_dec_pool(
+        bool chunk_paging,
+        bool low_vmem,
+        bool baseless_pool,
+        bool arch_supports_elastic,
+        int  n_htp) {
+    return chunk_paging && !low_vmem && !baseless_pool &&
+           supports_chunk_paging(arch_supports_elastic, n_htp);
+}
+
+// Deterministically select the best speculative draft filename from a directory
+// listing so incremental updates (e.g. DFlash-Q8_0 -> DSpark-Q4_0 or
+// DFlash2-Q8_0 -> DFlash2-Q4_0) never depend on filesystem iteration order.
+// Priority:
+//   1. DSpark over DFlash
+//   2. Q4_0 / Q4 quant over legacy Q8_0 within the same family
+//   3. Lexicographically smallest filename as deterministic tie-breaker
+inline std::string select_preferred_draft(const std::vector<std::string> & filenames) {
+    auto to_lower = [](std::string s) {
+        for (char & c : s) {
+            if (c >= 'A' && c <= 'Z') {
+                c = (char) (c - 'A' + 'a');
+            }
+        }
+        return s;
+    };
+    auto rank_of = [&](const std::string & name) -> int {
+        const std::string low = to_lower(name);
+        if (low.size() <= 5 || low.compare(low.size() - 5, 5, ".gguf") != 0) {
+            return -1;
+        }
+        const bool is_dspark = low.find("dspark") != std::string::npos;
+        const bool is_dflash = !is_dspark && low.find("dflash") != std::string::npos;
+        if (!is_dspark && !is_dflash) {
+            return -1;
+        }
+        const bool is_q4_0 = low.find("q4_0") != std::string::npos;
+        const bool is_q4   = !is_q4_0 && low.find("q4") != std::string::npos;
+        const int family_rank = is_dspark ? 10 : 0;
+        const int quant_rank  = is_q4_0 ? 2 : (is_q4 ? 1 : 0);
+        return family_rank + quant_rank;
+    };
+    std::string best;
+    int best_rank = -1;
+    for (const std::string & name : filenames) {
+        const int r = rank_of(name);
+        if (r < 0) {
+            continue;
+        }
+        if (r > best_rank || (r == best_rank && name < best)) {
+            best_rank = r;
+            best = name;
+        }
+    }
+    return best;
+}
+
+// Live in-app sampling temperature defaults & resolution policy.
+// Default 0.6 enables PR #236's NEON 248K fast sampler (top_k=40, top_p=0.95,
+// repeat_penalty=1.1, random seed) for lively chat and higher speculative
+// acceptance, while 0.0 switches to exact deterministic greedy argmax (top_k=1,
+// repeat_penalty=1.0, seed=42). An explicit `runtime.json` `"temp"` /
+// `"temperature"` override always takes precedence so deterministic regression
+// benchmarks remain bit-exact regardless of persisted UI preferences.
+inline constexpr float    kSamplingTempDefault              = 0.6f;
+inline constexpr float    kSamplingTempMin                  = 0.0f;
+inline constexpr float    kSamplingTempMax                  = 1.5f;
+inline constexpr float    kSamplingRuntimeOverrideMax       = 2.0f;
+inline constexpr int32_t  kSamplingInteractiveTopK          = 40;
+inline constexpr float    kSamplingInteractiveTopP          = 0.95f;
+inline constexpr float    kSamplingInteractiveRepeatPenalty = 1.1f;
+inline constexpr uint32_t kSamplingGreedySeed               = 42u;
+inline constexpr uint32_t kSamplingRandomSeed               = 0xFFFFFFFFu; // == LLAMA_DEFAULT_SEED
+
+inline float sanitize_ui_sampling_temperature(float temp) {
+    if (!std::isfinite(temp)) {
+        return kSamplingTempDefault;
+    }
+    const float clamped = std::clamp(temp, kSamplingTempMin, kSamplingTempMax);
+    const int tenths = static_cast<int>(std::lround(clamped * 10.0f));
+    const int bounded_tenths = std::clamp(tenths, 0, 15);
+    return bounded_tenths == 0 ? 0.0f : static_cast<float>(bounded_tenths) / 10.0f;
+}
+
+struct RuntimeSamplingOverride {
+    bool     has_temp = false;
+    float    temp     = 0.0f;
+    bool     has_seed = false;
+    uint32_t seed     = kSamplingGreedySeed;
+};
+
+inline RuntimeSamplingOverride parse_runtime_sampling_override(const nlohmann::json & config) {
+    RuntimeSamplingOverride out{};
+    if (!config.is_object()) {
+        return out;
+    }
+    const char * temp_key = nullptr;
+    if (config.contains("temp") && config["temp"].is_number()) {
+        temp_key = "temp";
+    } else if (config.contains("temperature") && config["temperature"].is_number()) {
+        temp_key = "temperature";
+    }
+    if (temp_key != nullptr) {
+        const double raw = config[temp_key].get<double>();
+        if (std::isfinite(raw)) {
+            out.has_temp = true;
+            const double clamped = std::clamp(raw, 0.0, static_cast<double>(kSamplingRuntimeOverrideMax));
+            out.temp = clamped <= 0.0 ? 0.0f : static_cast<float>(clamped);
+        }
+    }
+    if (config.contains("seed") && config["seed"].is_number_integer()) {
+        const int64_t raw_seed = config["seed"].get<int64_t>();
+        if (raw_seed == -1) {
+            out.has_seed = true;
+            out.seed = kSamplingRandomSeed;
+        } else if (raw_seed >= 0 &&
+                   raw_seed <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+            out.has_seed = true;
+            out.seed = static_cast<uint32_t>(raw_seed);
+        }
+    }
+    return out;
+}
+
+inline constexpr size_t kMaxSamplingRuntimeJsonBytes = 256u * 1024u;
+
+inline RuntimeSamplingOverride load_runtime_sampling_override(
+        const std::string & model_dir,
+        std::string * out_error = nullptr) {
+    if (out_error) {
+        out_error->clear();
+    }
+    if (model_dir.empty()) {
+        return {};
+    }
+    std::ifstream ifs(model_dir + "/runtime.json", std::ios::binary);
+    if (!ifs) {
+        return {};
+    }
+    std::string content;
+    content.reserve(4096);
+    char buf[4096];
+    while (ifs.read(buf, sizeof(buf)) || ifs.gcount() > 0) {
+        const auto got = static_cast<size_t>(ifs.gcount());
+        if (content.size() + got > kMaxSamplingRuntimeJsonBytes) {
+            if (out_error) {
+                *out_error = "runtime.json exceeds 256 KiB size cap";
+            }
+            return {};
+        }
+        content.append(buf, got);
+        if (!ifs) {
+            break;
+        }
+    }
+    try {
+        return parse_runtime_sampling_override(nlohmann::json::parse(content));
+    } catch (const std::exception & e) {
+        if (out_error) {
+            *out_error = e.what();
+        }
+        return {};
+    } catch (...) {
+        if (out_error) {
+            *out_error = "unknown error";
+        }
+        return {};
+    }
+}
+
+struct EffectiveSamplingParams {
+    float    temp           = kSamplingTempDefault;
+    int32_t  top_k          = kSamplingInteractiveTopK;
+    float    top_p          = kSamplingInteractiveTopP;
+    float    penalty_repeat = kSamplingInteractiveRepeatPenalty;
+    uint32_t seed           = kSamplingRandomSeed;
+    bool     greedy         = false;
+};
+
+inline EffectiveSamplingParams resolve_effective_sampling(
+        float ui_temp,
+        const RuntimeSamplingOverride & rt_override) {
+    const float eff_temp = rt_override.has_temp
+        ? ((std::isfinite(rt_override.temp) && rt_override.temp > 0.0f)
+               ? std::min(rt_override.temp, kSamplingRuntimeOverrideMax)
+               : 0.0f)
+        : sanitize_ui_sampling_temperature(ui_temp);
+
+    EffectiveSamplingParams out{};
+    if (eff_temp <= 0.0f) {
+        out.temp           = 0.0f;
+        out.top_k          = 1;
+        out.top_p          = 1.0f;
+        out.penalty_repeat = 1.0f;
+        out.seed           = rt_override.has_seed ? rt_override.seed : kSamplingGreedySeed;
+        out.greedy         = true;
+    } else {
+        out.temp           = eff_temp;
+        out.top_k          = kSamplingInteractiveTopK;
+        out.top_p          = kSamplingInteractiveTopP;
+        out.penalty_repeat = kSamplingInteractiveRepeatPenalty;
+        out.seed           = rt_override.has_seed ? rt_override.seed : kSamplingRandomSeed;
+        out.greedy         = false;
+    }
+    return out;
+}
+
+// Neutral OpenAI-safe baseline for server_context's shared `params.sampling`.
+// Never stamps in-app greedy `top_k = 1` (which would force greedy decoding
+// even when an external Local API client explicitly sends `temperature > 0`)
+// and never stamps `penalty_repeat = 1.1` (which would disable `fast_greedy`
+// when an external client explicitly sends `temperature = 0`).
+inline EffectiveSamplingParams resolve_server_baseline_sampling(
+        float ui_temp,
+        const RuntimeSamplingOverride & rt_override) {
+    const auto eff = resolve_effective_sampling(ui_temp, rt_override);
+    EffectiveSamplingParams out{};
+    out.temp           = eff.temp;
+    out.top_k          = kSamplingInteractiveTopK;
+    out.top_p          = kSamplingInteractiveTopP;
+    out.penalty_repeat = 1.0f;
+    out.seed           = rt_override.has_seed ? rt_override.seed : kSamplingRandomSeed;
+    out.greedy         = eff.greedy;
+    return out;
+}
+
+// Enable LLAMA_MOE_PF_PROBATION by default only when managed slots (EXPERT_READY=1)
+// AND active lookahead prefetch (prefetch > 0) are both enabled. At prefetch == 0
+// there are no background prefetch producers, so probation should stay unset unless
+// explicitly overridden by env or auto-enabled for non-LRU eviction policies.
+inline bool should_default_enable_pf_probation(bool expert_ready, int prefetch_slots) {
+    return expert_ready && prefetch_slots > 0;
+}
+
+// Resolve `common_params::cache_ram_mib` for the Android app runtime.
+// Upstream llama.cpp defaults `cache_ram_mib = 8192` (8 GiB), which sits outside
+// `moe_memory` budgets and can retain 500+ MiB of serialized KV/GDN prompt state
+// on 16-24 GB phones. Disable the RAM prompt cache by default on Android unless
+// explicitly opted in via `runtime.json` (`cache_ram_mib`) or Android system
+// property (`debug.mobiinfer.cache_ram_mib`).
+inline int resolve_android_cache_ram_mib(
+        bool has_config_value, int config_value, int prop_override) {
+    if (prop_override >= 0) {
+        return prop_override;
+    }
+    if (has_config_value) {
+        return std::max(0, config_value);
+    }
+    return 0;
+}
+
+} // namespace mobiinfer

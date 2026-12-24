@@ -1,10 +1,10 @@
 #include "llama-qwen4-kv-streamer.h"
 
+#include "llama-kv-config.h"
 #include "llama-thread-affinity.h"
 
 #include <algorithm>
 #include <atomic>
-#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -52,6 +52,7 @@ uint32_t            llama_qwen4_kv_streamer::io_threads()              const { r
 uint32_t            llama_qwen4_kv_streamer::block_tokens()            const { return 0; }
 size_t              llama_qwen4_kv_streamer::qsa_cache_bytes()         const { return 0; }
 size_t              llama_qwen4_kv_streamer::qsa_cache_capacity_bytes() const { return 0; }
+uint32_t            llama_qwen4_kv_streamer::staging_capacity_tokens() const { return 0; }
 
 void llama_qwen4_kv_streamer::set_qsa_cache_bytes(size_t) {}
 void llama_qwen4_kv_streamer::clear_qsa_cache() {}
@@ -75,6 +76,7 @@ llama_qwen4_kv_streamer::layer_view llama_qwen4_kv_streamer::gather_qsa_blocks(
 llama_qwen4_kv_streamer::stats llama_qwen4_kv_streamer::get_stats() const { return stats{}; }
 void llama_qwen4_kv_streamer::reset_stats() {}
 void llama_qwen4_kv_streamer::invalidate_slots() {}
+void llama_qwen4_kv_streamer::reset_backing_storage() {}
 
 #else // POSIX (Linux / Android / macOS)
 
@@ -182,6 +184,35 @@ struct llama_qwen4_kv_streamer::impl {
             len = alloc_bytes;
         }
 
+        void shrink_to(size_t new_len) {
+            if (new_len == 0) {
+                free_mem();
+                return;
+            }
+            const size_t alloc_bytes = (new_len + kDirectAlign - 1u) & ~(kDirectAlign - 1u);
+            if (alloc_bytes < new_len) {
+                throw std::bad_alloc();
+            }
+            if (alloc_bytes >= cap) {
+                resize_zero(new_len);
+                return;
+            }
+            void * p = nullptr;
+            if (::posix_memalign(&p, kDirectAlign, alloc_bytes) != 0 || p == nullptr) {
+                // Keep existing buffer on allocation failure rather than losing validity
+                if (ptr != nullptr) {
+                    std::memset(ptr, 0, new_len);
+                }
+                len = new_len;
+                return;
+            }
+            std::memset(p, 0, alloc_bytes);
+            std::free(ptr);
+            ptr = static_cast<uint8_t *>(p);
+            len = new_len;
+            cap = alloc_bytes;
+        }
+
         uint8_t *       data()       { return ptr; }
         const uint8_t * data() const { return ptr; }
         size_t          size() const { return len; }
@@ -242,6 +273,15 @@ struct llama_qwen4_kv_streamer::impl {
         size_t   nb         = 0;
     };
 
+    // Per-layer aligned active partial-block write-combining cache (1 block = ~68 KiB/layer,
+    // ~680 KiB total across 10 FA layers). Allows unaligned leading/trailing partial writes to
+    // emit pure 4 KiB-aligned O_DIRECT pwrites with ZERO buffered fd_ writes and ZERO fdatasync(),
+    // while serving immediate decode tail reads straight from RAM with zero disk readback.
+    struct tail_block_cache {
+        uint64_t       blk_idx = UINT64_MAX;
+        aligned_buffer buf;
+    };
+
     explicit impl(const config & cfg) : cfg_(cfg) {
         if (cfg_.n_fa_layers == 0 || cfg_.n_ctx_max == 0 || cfg_.n_slots < 2 ||
             cfg_.k_row_bytes == 0 || cfg_.v_row_bytes == 0) {
@@ -252,11 +292,12 @@ struct llama_qwen4_kv_streamer::impl {
         }
 
         // Resolve parallel I/O, O_DIRECT, block interleaving, stripe size, and QSA hot-block LRU cache settings
-        io_threads_ = resolve_io_threads(cfg_.n_io_threads);
-        interleaved_ = resolve_bool_option(cfg_.interleave_kv, "LLAMA_KV_OFFLOAD_INTERLEAVE_KV", true);
+        const llama_kv_runtime_config kv_cfg = llama_kv_runtime_config::from_env();
+        io_threads_ = kv_cfg.resolve_io_threads(cfg_.n_io_threads);
+        interleaved_ = llama_kv_runtime_config::resolve_tribool_option(cfg_.interleave_kv, kv_cfg.interleave_kv, true);
         block_tokens_ = cfg_.block_tokens > 0 ? cfg_.block_tokens : 64u;
-        io_chunk_bytes_ = (size_t) resolve_chunk_kb(cfg_.io_chunk_kb) * 1024u;
-        const bool want_direct = resolve_bool_option(cfg_.o_direct, "LLAMA_KV_OFFLOAD_O_DIRECT", true);
+        io_chunk_bytes_ = (size_t) kv_cfg.resolve_chunk_kb(cfg_.io_chunk_kb) * 1024u;
+        const bool want_direct = llama_kv_runtime_config::resolve_tribool_option(cfg_.o_direct, kv_cfg.o_direct, true);
 
         const uint64_t cblk_k_u64 = checked_mul_u64(block_tokens_, cfg_.k_row_bytes, "cache_block_k_bytes");
         const uint64_t cblk_v_u64 = checked_mul_u64(block_tokens_, cfg_.v_row_bytes, "cache_block_v_bytes");
@@ -267,7 +308,9 @@ struct llama_qwen4_kv_streamer::impl {
         cache_block_k_bytes_  = (size_t) cblk_k_u64;
         cache_block_v_bytes_  = (size_t) cblk_v_u64;
         cache_block_bytes_    = (size_t) cblk_u64;
-        qsa_cache_cap_bytes_  = resolve_qsa_cache_bytes(cfg_.qsa_block_cache_bytes);
+        qsa_cache_cap_bytes_  = (cfg_.qsa_block_cache_bytes != kQsaCacheBytesAuto)
+            ? cfg_.qsa_block_cache_bytes
+            : (kv_cfg.qsa_cache_mb_set ? kv_cfg.qsa_cache_bytes : 0u);
         qsa_cache_max_blocks_ = (cache_block_bytes_ > 0) ? (qsa_cache_cap_bytes_ / cache_block_bytes_) : 0;
         layer_cache_gen_.assign(cfg_.n_fa_layers, 0);
 
@@ -299,7 +342,6 @@ struct llama_qwen4_kv_streamer::impl {
             block_k_bytes_      = (size_t) blk_k_u64;
             block_v_bytes_      = (size_t) blk_v_u64;
             block_stride_bytes_ = (size_t) blk_str_u64;
-            n_blocks_max_       = n_blks_u64;
             kv_file_slab_bytes_ = (size_t) kv_file_u64;
             layer_stride_u64    = checked_add_u64(kv_file_u64, idx_slab_u64, "layer_stride");
         } else {
@@ -324,6 +366,7 @@ struct llama_qwen4_kv_streamer::impl {
         const uint32_t init_cap = (cfg_.staging_cap_tokens > 0 && cfg_.staging_cap_tokens < cfg_.n_ctx_max)
             ? cfg_.staging_cap_tokens
             : cfg_.n_ctx_max;
+        init_staging_cap_tokens_ = init_cap;
         staging_cap_tokens_.store(init_cap, std::memory_order_release);
         compute_staging_slabs(init_cap, staging_k_slab_bytes_, staging_v_slab_bytes_, staging_idx_slab_bytes_);
 
@@ -331,34 +374,54 @@ struct llama_qwen4_kv_streamer::impl {
         if (!fd_.valid()) {
             throw std::runtime_error(std::string("llama_qwen4_kv_streamer: open failed: ") + std::strerror(errno));
         }
-        if (::ftruncate(fd_.get(), (off_t) total_file_bytes_) != 0) {
-            throw std::runtime_error(std::string("llama_qwen4_kv_streamer: ftruncate failed: ") + std::strerror(errno));
-        }
 
-        // Probe O_DIRECT safely; silently fall back to buffered I/O on tmpfs / unsupported FS
-        if (want_direct) {
-            probe_o_direct();
-        }
-
-        // Per-layer dirty generation tracking for buffered-write -> O_DIRECT-read coherence
-        layer_dirty_gen_.reset(new std::atomic<uint64_t>[cfg_.n_fa_layers]);
-        for (uint32_t i = 0; i < cfg_.n_fa_layers; ++i) {
-            layer_dirty_gen_[i].store(0, std::memory_order_relaxed);
-        }
-
-        // Allocate only `n_slots` (default 2) 4 KiB-aligned staging buffers instead of `n_fa_layers` (10) -> -80% RAM!
-        slots_.resize(cfg_.n_slots);
-        for (auto & s : slots_) {
-            s.k_buf.resize_zero(staging_k_slab_bytes_);
-            s.v_buf.resize_zero(staging_v_slab_bytes_);
-            if (staging_idx_slab_bytes_ > 0) {
-                s.idx_buf.resize_zero(staging_idx_slab_bytes_);
+        auto cleanup_path_on_throw = [this]() noexcept {
+            direct_fd_.reset();
+            fd_.reset();
+            if (!unlinked_ && (cfg_.unlink_on_open || cfg_.unlink_on_close) && !cfg_.backing_path.empty()) {
+                ::unlink(cfg_.backing_path.c_str());
+                unlinked_ = true;
             }
-        }
+        };
 
-        // Start helper I/O pool threads (io_threads_ - 1 helpers + participating caller = io_threads_ concurrency)
-        // and the async prefetch worker thread. Exception-safe teardown if thread creation fails.
         try {
+            if (::ftruncate(fd_.get(), (off_t) total_file_bytes_) != 0) {
+                throw std::runtime_error(std::string("llama_qwen4_kv_streamer: ftruncate failed: ") + std::strerror(errno));
+            }
+
+            // Probe O_DIRECT safely; silently fall back to buffered I/O on tmpfs / unsupported FS
+            if (want_direct) {
+                probe_o_direct();
+            }
+
+            // On POSIX, unlinking right after fd_ + direct_fd_ are opened guarantees the kernel
+            // automatically reclaims all flash blocks on close or even SIGKILL/LMKD termination.
+            if (cfg_.unlink_on_open && !cfg_.backing_path.empty()) {
+                if (::unlink(cfg_.backing_path.c_str()) == 0 || errno == ENOENT) {
+                    unlinked_ = true;
+                }
+            }
+
+            // Per-layer dirty generation tracking for buffered-write -> O_DIRECT-read coherence
+            layer_dirty_gen_.reset(new std::atomic<uint64_t>[cfg_.n_fa_layers]);
+            for (uint32_t i = 0; i < cfg_.n_fa_layers; ++i) {
+                layer_dirty_gen_[i].store(0, std::memory_order_relaxed);
+            }
+            tail_blocks_.resize(cfg_.n_fa_layers);
+            layer_high_water_blk_.assign(cfg_.n_fa_layers, 0);
+
+            // Allocate only `n_slots` (default 2) 4 KiB-aligned staging buffers instead of `n_fa_layers` (10) -> -80% RAM!
+            slots_.resize(cfg_.n_slots);
+            for (auto & s : slots_) {
+                s.k_buf.resize_zero(staging_k_slab_bytes_);
+                s.v_buf.resize_zero(staging_v_slab_bytes_);
+                if (staging_idx_slab_bytes_ > 0) {
+                    s.idx_buf.resize_zero(staging_idx_slab_bytes_);
+                }
+            }
+
+            // Start helper I/O pool threads (io_threads_ - 1 helpers + participating caller = io_threads_ concurrency)
+            // and the async prefetch worker thread. Exception-safe teardown if thread creation fails.
             const uint32_t n_helpers = io_threads_ > 1 ? io_threads_ - 1 : 0;
             pool_threads_.reserve(n_helpers);
             for (uint32_t i = 0; i < n_helpers; ++i) {
@@ -367,13 +430,19 @@ struct llama_qwen4_kv_streamer::impl {
             worker_ = std::thread([this] { worker_loop(); });
         } catch (...) {
             shutdown_threads();
+            cleanup_path_on_throw();
             throw;
         }
     }
 
     ~impl() {
         shutdown_threads();
-        // direct_fd_ and fd_ closed automatically by scoped_fd destructors
+        direct_fd_.reset();
+        fd_.reset();
+        if (!unlinked_ && (cfg_.unlink_on_close || cfg_.unlink_on_open) && !cfg_.backing_path.empty()) {
+            ::unlink(cfg_.backing_path.c_str());
+            unlinked_ = true;
+        }
     }
 
     size_t staging_ram_bytes() const {
@@ -441,6 +510,15 @@ struct llama_qwen4_kv_streamer::impl {
         }
         const uint64_t b_first = (uint64_t) pos_start / block_tokens_;
         const uint64_t b_last  = (end_pos - 1u) / block_tokens_;
+        {
+            std::lock_guard<std::mutex> tlk(tail_mu_);
+            if (fa_idx < tail_blocks_.size() &&
+                tail_blocks_[fa_idx].blk_idx != UINT64_MAX &&
+                tail_blocks_[fa_idx].blk_idx >= b_first &&
+                tail_blocks_[fa_idx].blk_idx <= b_last) {
+                tail_blocks_[fa_idx].blk_idx = UINT64_MAX;
+            }
+        }
         std::lock_guard<std::mutex> clk(cache_mu_);
         invalidate_block_range_locked(fa_idx, b_first, b_last);
     }
@@ -455,6 +533,16 @@ struct llama_qwen4_kv_streamer::impl {
         }
         const uint64_t b_first = (uint64_t) pos_start / block_tokens_;
         const uint64_t b_last  = (end_pos - 1u) / block_tokens_;
+        {
+            std::lock_guard<std::mutex> tlk(tail_mu_);
+            for (uint32_t fa = 0; fa < tail_blocks_.size(); ++fa) {
+                if (tail_blocks_[fa].blk_idx != UINT64_MAX &&
+                    tail_blocks_[fa].blk_idx >= b_first &&
+                    tail_blocks_[fa].blk_idx <= b_last) {
+                    tail_blocks_[fa].blk_idx = UINT64_MAX;
+                }
+            }
+        }
         std::lock_guard<std::mutex> clk(cache_mu_);
         for (uint32_t fa = 0; fa < cfg_.n_fa_layers; ++fa) {
             invalidate_block_range_locked(fa, b_first, b_last);
@@ -464,6 +552,12 @@ struct llama_qwen4_kv_streamer::impl {
     void invalidate_layer(uint32_t fa_idx) {
         if (fa_idx >= cfg_.n_fa_layers) {
             return;
+        }
+        {
+            std::lock_guard<std::mutex> tlk(tail_mu_);
+            if (fa_idx < tail_blocks_.size()) {
+                tail_blocks_[fa_idx].blk_idx = UINT64_MAX;
+            }
         }
         std::lock_guard<std::mutex> clk(cache_mu_);
         layer_cache_gen_[fa_idx]++;
@@ -530,10 +624,9 @@ struct llama_qwen4_kv_streamer::impl {
             throw std::invalid_argument("llama_qwen4_kv_streamer::write_tokens null idx_src when idx enabled");
         }
 
-        if (pos_start + n_new > staging_cap_tokens_.load(std::memory_order_acquire)) {
-            ensure_staging_capacity(pos_start + n_new);
-        }
-
+        // write_tokens writes straight to the backing file via slot.bounce (<= 1 MiB) and does NOT
+        // require host staging slots to grow to pos_start + n_new (critical for 1M QSA Mode B2 so
+        // 2 host staging slots stay <= 34 MiB instead of bloating to 2.13 GiB).
         const uint32_t slot_id = fa_idx % cfg_.n_slots;
 
         // Serialize against any in-flight prefetch/gather on this layer's staging slot so a background
@@ -588,7 +681,8 @@ struct llama_qwen4_kv_streamer::impl {
                         st.append_bytes += written;
                         if (s.fa_idx == fa) {
                             if (s.dense_ready) {
-                                if (pos_start <= s.n_tokens) {
+                                const uint32_t cur_cap = self->staging_cap_tokens_.load(std::memory_order_acquire);
+                                if (pos_start <= s.n_tokens && (uint64_t) pos_start + n_new <= cur_cap) {
                                     // Contiguous extension or in-range overwrite: mirror into staging buffer.
                                     std::memcpy(s.k_buf.data() + (size_t) pos_start * cfg.k_row_bytes,
                                                 k_src, (size_t) n_new * cfg.k_row_bytes);
@@ -600,7 +694,7 @@ struct llama_qwen4_kv_streamer::impl {
                                     }
                                     s.n_tokens = std::max(s.n_tokens, pos_start + n_new);
                                 } else {
-                                    // Non-contiguous write leaves an unloaded gap [s.n_tokens, pos_start):
+                                    // Non-contiguous write or exceeds current host staging cap:
                                     // invalidate dense cache so the next acquire_layer reloads cleanly from disk.
                                     s.dense_ready = false;
                                     s.n_tokens    = 0;
@@ -865,355 +959,370 @@ struct llama_qwen4_kv_streamer::impl {
                  cache_hits_loc, cache_misses_loc, cache_evict_loc, stats_, t0 };
 
         if (!runs.empty()) {
-            size_t snap_max_blocks = 0;
+            // Unified block-deduplicated & coalesced gather path (used for BOTH cache=0 and cache>0!):
+            //   1. Decompose runs into 64-token block slices & deduplicate by unique block_idx so
+            //      scattered QSA r=4 runs inside the same 64-token block never re-read the same 68 KiB block.
+            //   2. Probe RAM LRU cache O(1) (when enabled) and per-layer active tail block buffer (0 disk I/O).
+            //   3. Coalesce consecutive cold missed blocks into multi-block runs and dispatch to parallel I/O pool.
+            //   4. Insert fetched cold blocks into LRU cache (when enabled, generation-checked against writes).
+            const uint64_t B = block_tokens_;
+            const size_t k_row = cfg_.k_row_bytes;
+            const size_t v_row = cfg_.v_row_bytes;
+
+            std::vector<block_slice> slices;
+            slices.reserve(runs.size() * 2u);
+            for (const auto & r : runs) {
+                uint64_t cur = r.pos;
+                uint64_t rem = r.len;
+                uint64_t dst = r.dst_tok;
+                while (rem > 0) {
+                    const uint64_t blk = cur / B;
+                    const uint64_t sub = cur % B;
+                    const uint64_t cnt = std::min<uint64_t>(B - sub, rem);
+                    slices.push_back({ blk, sub, cnt, dst });
+                    cur += cnt;
+                    dst += cnt;
+                    rem -= cnt;
+                }
+            }
+            std::stable_sort(slices.begin(), slices.end(), [](const block_slice & a, const block_slice & b) {
+                return a.blk < b.blk;
+            });
+
+            std::vector<blk_group> groups;
+            groups.reserve(slices.size());
+            for (size_t i = 0; i < slices.size(); ) {
+                size_t j = i + 1;
+                while (j < slices.size() && slices[j].blk == slices[i].blk) {
+                    ++j;
+                }
+                groups.push_back({ slices[i].blk, i, j });
+                i = j;
+            }
+
+            struct hit_item {
+                size_t                     group_idx;
+                std::shared_ptr<uint8_t[]> buf;
+            };
+            std::vector<hit_item> hits;
+            std::vector<size_t>   miss_groups;
+            std::vector<hit_item> tail_lru_fills;
+            hits.reserve(groups.size());
+            miss_groups.reserve(groups.size());
+
+            size_t   snap_max_blocks = 0;
+            uint64_t snap_layer_gen  = 0;
+            uint64_t snap_global_gen = 0;
             {
                 std::lock_guard<std::mutex> clk(cache_mu_);
                 snap_max_blocks = qsa_cache_max_blocks_;
+                snap_layer_gen  = layer_cache_gen_[fa_idx];
+                snap_global_gen = global_cache_gen_;
+                for (size_t g = 0; g < groups.size(); ++g) {
+                    if (snap_max_blocks > 0) {
+                        const uint64_t key = make_block_key(fa_idx, groups[g].blk);
+                        auto it = lru_map_.find(key);
+                        if (it != lru_map_.end()) {
+                            lru_list_.splice(lru_list_.begin(), lru_list_, it->second);
+                            hits.push_back({ g, it->second->buf });
+                            continue;
+                        }
+                    }
+                    miss_groups.push_back(g);
+                }
             }
 
-            if (snap_max_blocks == 0) {
+            cache_hits_loc = (uint64_t) hits.size();
+            if (snap_max_blocks > 0) {
+                cache_misses_loc = (uint64_t) miss_groups.size();
+            }
+
+            // Serve all RAM LRU cache hits directly into staging (zero disk I/O, zero locks held)
+            for (const auto & h : hits) {
+                const auto & grp = groups[h.group_idx];
+                const uint8_t * blk_data = h.buf.get();
+                for (size_t si = grp.slice_begin; si < grp.slice_end; ++si) {
+                    const auto & sl = slices[si];
+                    std::memcpy(slot.k_buf.data() + (size_t) (sl.dst_tok * k_row),
+                                blk_data + (size_t) (sl.sub * k_row), (size_t) (sl.cnt * k_row));
+                    std::memcpy(slot.v_buf.data() + (size_t) (sl.dst_tok * v_row),
+                                blk_data + cache_block_k_bytes_ + (size_t) (sl.sub * v_row), (size_t) (sl.cnt * v_row));
+                }
+            }
+            hits.clear();
+
+            // Check per-layer active tail block buffer in RAM so newly appended decode tail tokens
+            // are served with ZERO UFS readback even after LRU invalidation on write_tokens().
+            if (!miss_groups.empty() && o_direct_active_ && interleaved_) {
+                std::lock_guard<std::mutex> tlk(tail_mu_);
+                const auto & tb = tail_blocks_[fa_idx];
+                if (tb.blk_idx != UINT64_MAX && tb.buf.cap >= cache_block_bytes_) {
+                    const uint8_t * tb_data = tb.buf.data();
+                    std::vector<size_t> remaining;
+                    remaining.reserve(miss_groups.size());
+                    for (size_t g : miss_groups) {
+                        const auto & grp = groups[g];
+                        if (grp.blk == tb.blk_idx) {
+                            for (size_t si = grp.slice_begin; si < grp.slice_end; ++si) {
+                                const auto & sl = slices[si];
+                                std::memcpy(slot.k_buf.data() + (size_t) (sl.dst_tok * k_row),
+                                            tb_data + (size_t) (sl.sub * k_row), (size_t) (sl.cnt * k_row));
+                                std::memcpy(slot.v_buf.data() + (size_t) (sl.dst_tok * v_row),
+                                            tb_data + block_k_bytes_ + (size_t) (sl.sub * v_row), (size_t) (sl.cnt * v_row));
+                            }
+                            if (snap_max_blocks > 0) {
+                                std::shared_ptr<uint8_t[]> buf(new uint8_t[cache_block_bytes_]);
+                                std::memcpy(buf.get(), tb_data, cache_block_bytes_);
+                                tail_lru_fills.push_back({ g, std::move(buf) });
+                            }
+                        } else {
+                            remaining.push_back(g);
+                        }
+                    }
+                    miss_groups.swap(remaining);
+                }
+            }
+
+            // Dispatch ONLY missed cold blocks to the parallel O_DIRECT I/O pool
+            if (!miss_groups.empty()) {
                 if (o_direct_active_) {
                     ensure_flushed_for_direct(fa_idx);
                 }
 
+                const size_t n_misses = miss_groups.size();
+                // Skip heap-allocating & thrashing the QSA LRU cache on massive bulk prefill sweeps
+                // (>1024 missed blocks in a single gather, i.e. >8K tokens for B=8), while still
+                // populating LRU on all decode / speculative verify / sparse prefill gathers.
+                constexpr size_t kBulkPrefillBypassMisses = 1024u;
+                const size_t cache_from = (snap_max_blocks == 0 || n_misses > kBulkPrefillBypassMisses)
+                    ? n_misses
+                    : (n_misses > snap_max_blocks ? (n_misses - snap_max_blocks) : 0);
+                std::vector<std::shared_ptr<uint8_t[]>> fetched_bufs(n_misses);
+
+                std::vector<miss_run> miss_runs;
+                miss_runs.reserve(n_misses);
+                for (size_t m = 0; m < n_misses; ) {
+                    const uint64_t b0 = groups[miss_groups[m]].blk;
+                    size_t nb = 1;
+                    while (m + nb < n_misses && groups[miss_groups[m + nb]].blk == b0 + nb) {
+                        ++nb;
+                    }
+                    miss_runs.push_back({ b0, m, nb });
+                    m += nb;
+                }
+
+                if (miss_runs.size() > 1 && io_threads_ > 1) {
+                    std::stable_sort(miss_runs.begin(), miss_runs.end(), [](const miss_run & a, const miss_run & b) {
+                        return a.nb > b.nb;
+                    });
+                }
+
                 std::atomic<uint64_t> syscalls_acc{ 0 };
-                bytes_read = (uint64_t) total_toks * ((uint64_t) cfg_.k_row_bytes + (uint64_t) cfg_.v_row_bytes);
+                std::atomic<uint64_t> bytes_acc{ 0 };
+
+                struct gather_cached_ctx {
+                    const impl *                              self;
+                    uint32_t                                  fa_idx;
+                    staging_slot *                            slot;
+                    const std::vector<block_slice> *          slices;
+                    const std::vector<blk_group> *            groups;
+                    const std::vector<size_t> *               miss_groups;
+                    const std::vector<miss_run> *             miss_runs;
+                    size_t                                    cache_from;
+                    std::vector<std::shared_ptr<uint8_t[]>> * fetched_bufs;
+                    std::atomic<uint64_t> *                   syscalls_acc;
+                    std::atomic<uint64_t> *                   bytes_acc;
+                };
+                gather_cached_ctx ctx{
+                    this, fa_idx, &slot, &slices, &groups, &miss_groups, &miss_runs,
+                    cache_from, &fetched_bufs, &syscalls_acc, &bytes_acc
+                };
 
                 if (interleaved_) {
-                    struct gather_interleaved_ctx {
-                        const impl *                   self;
-                        uint32_t                       fa_idx;
-                        staging_slot *                 slot;
-                        const std::vector<token_run> * runs;
-                        std::atomic<uint64_t> *        syscalls_acc;
-                    };
-                    gather_interleaved_ctx ctx{ this, fa_idx, &slot, &runs, &syscalls_acc };
-                    run_parallel(runs.size(), slot.bounce, &ctx,
+                    run_parallel(miss_runs.size(), slot.bounce, &ctx,
                         [](void * raw, size_t idx, aligned_buffer & bounce) {
-                            auto * c = static_cast<gather_interleaved_ctx *>(raw);
-                            const auto & r = (*c->runs)[idx];
-                            const uint64_t n_sc = c->self->read_interleaved_token_run(
-                                c->fa_idx, r.pos, r.len, r.dst_tok, *c->slot, bounce);
-                            c->syscalls_acc->fetch_add(n_sc, std::memory_order_relaxed);
+                            auto * c = static_cast<gather_cached_ctx *>(raw);
+                            const auto * self = c->self;
+                            const auto & mr = (*c->miss_runs)[idx];
+                            const size_t k_row = self->cfg_.k_row_bytes;
+                            const size_t v_row = self->cfg_.v_row_bytes;
+                            const size_t max_chunk_blks = (size_t) std::max<uint64_t>(
+                                1u, std::max<uint64_t>(self->io_chunk_bytes_, self->block_stride_bytes_) / self->block_stride_bytes_);
+
+                            uint64_t local_calls = 0;
+                            uint64_t local_bytes = 0;
+                            size_t off = 0;
+                            while (off < mr.nb) {
+                                const size_t chunk_blks = std::min<size_t>(max_chunk_blks, mr.nb - off);
+                                const size_t io_bytes = chunk_blks * self->block_stride_bytes_;
+                                bounce.ensure_capacity(io_bytes);
+                                local_calls += self->pread_aligned(
+                                    bounce.data(), io_bytes, self->block_offset(c->fa_idx, mr.blk_start + off));
+
+                                const uint8_t * src = bounce.data();
+                                for (size_t j = 0; j < chunk_blks; ++j) {
+                                    const size_t m = mr.miss_begin + off + j;
+                                    const auto & grp = (*c->groups)[(*c->miss_groups)[m]];
+                                    const uint8_t * bs = src + j * self->block_stride_bytes_;
+
+                                    uint64_t miss_toks = 0;
+                                    for (size_t si = grp.slice_begin; si < grp.slice_end; ++si) {
+                                        const auto & sl = (*c->slices)[si];
+                                        std::memcpy(c->slot->k_buf.data() + (size_t) (sl.dst_tok * k_row),
+                                                    bs + (size_t) (sl.sub * k_row), (size_t) (sl.cnt * k_row));
+                                        std::memcpy(c->slot->v_buf.data() + (size_t) (sl.dst_tok * v_row),
+                                                    bs + self->block_k_bytes_ + (size_t) (sl.sub * v_row), (size_t) (sl.cnt * v_row));
+                                        miss_toks += sl.cnt;
+                                    }
+                                    local_bytes += miss_toks * ((uint64_t) k_row + (uint64_t) v_row);
+
+                                    if (m >= c->cache_from) {
+                                        std::shared_ptr<uint8_t[]> buf(new uint8_t[self->cache_block_bytes_]);
+                                        std::memcpy(buf.get(), bs, self->cache_block_bytes_);
+                                        (*c->fetched_bufs)[m] = std::move(buf);
+                                    }
+                                }
+                                off += chunk_blks;
+                            }
+                            c->syscalls_acc->fetch_add(local_calls, std::memory_order_relaxed);
+                            c->bytes_acc->fetch_add(local_bytes, std::memory_order_relaxed);
                         });
                 } else {
-                    // Separate slabs: schedule K and V reads as 2 * runs.size() independent parallel I/O tasks
-                    struct gather_separate_ctx {
-                        const impl *                   self;
-                        uint32_t                       fa_idx;
-                        staging_slot *                 slot;
-                        const std::vector<token_run> * runs;
-                        std::atomic<uint64_t> *        syscalls_acc;
-                    };
-                    gather_separate_ctx ctx{ this, fa_idx, &slot, &runs, &syscalls_acc };
-                    run_parallel(runs.size() * 2u, slot.bounce, &ctx,
+                    run_parallel(miss_runs.size(), slot.bounce, &ctx,
                         [](void * raw, size_t idx, aligned_buffer & bounce) {
-                            auto * c = static_cast<gather_separate_ctx *>(raw);
-                            const auto & r = (*c->runs)[idx / 2u];
-                            const bool is_v = (idx & 1u) != 0;
-                            const size_t row_b = is_v ? c->self->cfg_.v_row_bytes : c->self->cfg_.k_row_bytes;
-                            const uint64_t base_off = is_v ? c->self->layer_v_offset(c->fa_idx) : c->self->layer_k_offset(c->fa_idx);
-                            uint8_t * dst = (is_v ? c->slot->v_buf.data() : c->slot->k_buf.data()) + (size_t) (r.dst_tok * row_b);
-                            const uint64_t n_sc = c->self->read_slab_range(
-                                dst, (size_t) (r.len * row_b), base_off + r.pos * row_b, bounce);
-                            c->syscalls_acc->fetch_add(n_sc, std::memory_order_relaxed);
+                            auto * c = static_cast<gather_cached_ctx *>(raw);
+                            const auto * self = c->self;
+                            const auto & mr = (*c->miss_runs)[idx];
+                            const uint64_t B = self->block_tokens_;
+                            const size_t k_row = self->cfg_.k_row_bytes;
+                            const size_t v_row = self->cfg_.v_row_bytes;
+                            const size_t max_blk_side = std::max<size_t>(self->cache_block_k_bytes_, self->cache_block_v_bytes_);
+                            const size_t max_chunk_blks = std::max<size_t>(1u, self->io_chunk_bytes_ / std::max<size_t>(1u, max_blk_side));
+
+                            std::vector<uint8_t> k_tmp;
+                            std::vector<uint8_t> v_tmp;
+                            uint64_t local_calls = 0;
+                            uint64_t local_bytes = 0;
+                            size_t off = 0;
+                            while (off < mr.nb) {
+                                const size_t chunk_blks = std::min<size_t>(max_chunk_blks, mr.nb - off);
+                                const uint64_t b0 = mr.blk_start + off;
+                                const uint64_t tok0 = b0 * B;
+                                const uint64_t tok_end = std::min<uint64_t>((b0 + chunk_blks) * B, (uint64_t) self->cfg_.n_ctx_max);
+                                const uint64_t n_tok = tok_end - tok0;
+
+                                const size_t k_bytes = (size_t) (n_tok * k_row);
+                                const size_t v_bytes = (size_t) (n_tok * v_row);
+                                k_tmp.resize(k_bytes);
+                                v_tmp.resize(v_bytes);
+
+                                local_calls += self->read_slab_range(
+                                    k_tmp.data(), k_bytes, self->layer_k_offset(c->fa_idx) + tok0 * k_row, bounce);
+                                local_calls += self->read_slab_range(
+                                    v_tmp.data(), v_bytes, self->layer_v_offset(c->fa_idx) + tok0 * v_row, bounce);
+
+                                for (size_t j = 0; j < chunk_blks; ++j) {
+                                    const size_t m = mr.miss_begin + off + j;
+                                    const auto & grp = (*c->groups)[(*c->miss_groups)[m]];
+                                    const uint64_t rel_tok = j * B;
+                                    const uint64_t b_valid = std::min<uint64_t>(B, n_tok - rel_tok);
+
+                                    uint64_t miss_toks = 0;
+                                    for (size_t si = grp.slice_begin; si < grp.slice_end; ++si) {
+                                        const auto & sl = (*c->slices)[si];
+                                        std::memcpy(c->slot->k_buf.data() + (size_t) (sl.dst_tok * k_row),
+                                                    k_tmp.data() + (size_t) ((rel_tok + sl.sub) * k_row),
+                                                    (size_t) (sl.cnt * k_row));
+                                        std::memcpy(c->slot->v_buf.data() + (size_t) (sl.dst_tok * v_row),
+                                                    v_tmp.data() + (size_t) ((rel_tok + sl.sub) * v_row),
+                                                    (size_t) (sl.cnt * v_row));
+                                        miss_toks += sl.cnt;
+                                    }
+                                    local_bytes += miss_toks * ((uint64_t) k_row + (uint64_t) v_row);
+
+                                    if (m >= c->cache_from) {
+                                        std::shared_ptr<uint8_t[]> buf(new uint8_t[self->cache_block_bytes_]);
+                                        std::memcpy(buf.get(), k_tmp.data() + (size_t) (rel_tok * k_row), (size_t) (b_valid * k_row));
+                                        if (b_valid < B) {
+                                            std::memset(buf.get() + (size_t) (b_valid * k_row), 0, (size_t) ((B - b_valid) * k_row));
+                                        }
+                                        std::memcpy(buf.get() + self->cache_block_k_bytes_,
+                                                    v_tmp.data() + (size_t) (rel_tok * v_row), (size_t) (b_valid * v_row));
+                                        if (b_valid < B) {
+                                            std::memset(buf.get() + self->cache_block_k_bytes_ + (size_t) (b_valid * v_row),
+                                                        0, (size_t) ((B - b_valid) * v_row));
+                                        }
+                                        (*c->fetched_bufs)[m] = std::move(buf);
+                                    }
+                                }
+                                off += chunk_blks;
+                            }
+                            c->syscalls_acc->fetch_add(local_calls, std::memory_order_relaxed);
+                            c->bytes_acc->fetch_add(local_bytes, std::memory_order_relaxed);
                         });
                 }
-                syscalls = syscalls_acc.load(std::memory_order_relaxed);
-            } else {
-                // QSA Hot-Block RAM LRU Cache path:
-                //   1. Decompose runs into 64-token block slices & group by unique block_idx.
-                //   2. Probe RAM LRU cache O(1); copy hit blocks directly into staging (0 UFS I/O).
-                //   3. Coalesce ONLY missed cold blocks and submit to 6-thread O_DIRECT I/O pool.
-                //   4. Insert fetched blocks into LRU cache (generation-checked against concurrent writes).
-                const uint64_t B = block_tokens_;
-                const size_t k_row = cfg_.k_row_bytes;
-                const size_t v_row = cfg_.v_row_bytes;
 
-                std::vector<block_slice> slices;
-                slices.reserve(runs.size() * 2u);
-                for (const auto & r : runs) {
-                    uint64_t cur = r.pos;
-                    uint64_t rem = r.len;
-                    uint64_t dst = r.dst_tok;
-                    while (rem > 0) {
-                        const uint64_t blk = cur / B;
-                        const uint64_t sub = cur % B;
-                        const uint64_t cnt = std::min<uint64_t>(B - sub, rem);
-                        slices.push_back({ blk, sub, cnt, dst });
-                        cur += cnt;
-                        dst += cnt;
-                        rem -= cnt;
-                    }
-                }
-                std::stable_sort(slices.begin(), slices.end(), [](const block_slice & a, const block_slice & b) {
-                    return a.blk < b.blk;
-                });
+                syscalls   = syscalls_acc.load(std::memory_order_relaxed);
+                bytes_read = bytes_acc.load(std::memory_order_relaxed);
 
-                std::vector<blk_group> groups;
-                groups.reserve(slices.size());
-                for (size_t i = 0; i < slices.size(); ) {
-                    size_t j = i + 1;
-                    while (j < slices.size() && slices[j].blk == slices[i].blk) {
-                        ++j;
-                    }
-                    groups.push_back({ slices[i].blk, i, j });
-                    i = j;
-                }
-
-                struct hit_item {
-                    size_t                     group_idx;
-                    std::shared_ptr<uint8_t[]> buf;
-                };
-                std::vector<hit_item> hits;
-                std::vector<size_t>   miss_groups;
-                hits.reserve(groups.size());
-                miss_groups.reserve(groups.size());
-
-                uint64_t snap_layer_gen  = 0;
-                uint64_t snap_global_gen = 0;
-                {
+                // Insert fetched cold blocks into LRU cache only if no write/invalidation raced with our I/O
+                if (cache_from < n_misses || !tail_lru_fills.empty()) {
                     std::lock_guard<std::mutex> clk(cache_mu_);
-                    snap_max_blocks = qsa_cache_max_blocks_;
-                    snap_layer_gen  = layer_cache_gen_[fa_idx];
-                    snap_global_gen = global_cache_gen_;
-                    for (size_t g = 0; g < groups.size(); ++g) {
-                        if (snap_max_blocks > 0) {
-                            const uint64_t key = make_block_key(fa_idx, groups[g].blk);
+                    if (qsa_cache_max_blocks_ > 0 &&
+                        layer_cache_gen_[fa_idx] == snap_layer_gen &&
+                        global_cache_gen_ == snap_global_gen) {
+                        auto insert_lru = [&](uint64_t blk, std::shared_ptr<uint8_t[]> && bptr) {
+                            const uint64_t key = make_block_key(fa_idx, blk);
                             auto it = lru_map_.find(key);
                             if (it != lru_map_.end()) {
                                 lru_list_.splice(lru_list_.begin(), lru_list_, it->second);
-                                hits.push_back({ g, it->second->buf });
-                                continue;
+                            } else {
+                                while (lru_list_.size() >= qsa_cache_max_blocks_) {
+                                    lru_map_.erase(lru_list_.back().key);
+                                    lru_list_.pop_back();
+                                    qsa_cache_bytes_ -= cache_block_bytes_;
+                                    cache_evict_loc++;
+                                }
+                                lru_list_.push_front({ key, std::move(bptr) });
+                                lru_map_.emplace(key, lru_list_.begin());
+                                qsa_cache_bytes_ += cache_block_bytes_;
+                            }
+                        };
+                        for (size_t m = cache_from; m < n_misses; ++m) {
+                            if (fetched_bufs[m]) {
+                                insert_lru(groups[miss_groups[m]].blk, std::move(fetched_bufs[m]));
                             }
                         }
-                        miss_groups.push_back(g);
-                    }
-                }
-
-                cache_hits_loc = (uint64_t) hits.size();
-                if (snap_max_blocks > 0) {
-                    cache_misses_loc = (uint64_t) miss_groups.size();
-                }
-
-                // Serve all RAM cache hits directly into staging (zero disk I/O, zero locks held)
-                for (const auto & h : hits) {
-                    const auto & grp = groups[h.group_idx];
-                    const uint8_t * blk_data = h.buf.get();
-                    for (size_t si = grp.slice_begin; si < grp.slice_end; ++si) {
-                        const auto & sl = slices[si];
-                        std::memcpy(slot.k_buf.data() + (size_t) (sl.dst_tok * k_row),
-                                    blk_data + (size_t) (sl.sub * k_row), (size_t) (sl.cnt * k_row));
-                        std::memcpy(slot.v_buf.data() + (size_t) (sl.dst_tok * v_row),
-                                    blk_data + cache_block_k_bytes_ + (size_t) (sl.sub * v_row), (size_t) (sl.cnt * v_row));
-                    }
-                }
-                hits.clear();
-
-                // Dispatch ONLY missed cold blocks to the 6-thread O_DIRECT I/O pool
-                if (!miss_groups.empty()) {
-                    if (o_direct_active_) {
-                        ensure_flushed_for_direct(fa_idx);
-                    }
-
-                    const size_t n_misses = miss_groups.size();
-                    const size_t cache_from = (snap_max_blocks == 0)
-                        ? n_misses
-                        : (n_misses > snap_max_blocks ? (n_misses - snap_max_blocks) : 0);
-                    std::vector<std::shared_ptr<uint8_t[]>> fetched_bufs(n_misses);
-
-                    std::vector<miss_run> miss_runs;
-                    miss_runs.reserve(n_misses);
-                    for (size_t m = 0; m < n_misses; ) {
-                        const uint64_t b0 = groups[miss_groups[m]].blk;
-                        size_t nb = 1;
-                        while (m + nb < n_misses && groups[miss_groups[m + nb]].blk == b0 + nb) {
-                            ++nb;
-                        }
-                        miss_runs.push_back({ b0, m, nb });
-                        m += nb;
-                    }
-
-                    if (miss_runs.size() > 1 && io_threads_ > 1) {
-                        std::stable_sort(miss_runs.begin(), miss_runs.end(), [](const miss_run & a, const miss_run & b) {
-                            return a.nb > b.nb;
-                        });
-                    }
-
-                    std::atomic<uint64_t> syscalls_acc{ 0 };
-                    std::atomic<uint64_t> bytes_acc{ 0 };
-
-                    struct gather_cached_ctx {
-                        const impl *                              self;
-                        uint32_t                                  fa_idx;
-                        staging_slot *                            slot;
-                        const std::vector<block_slice> *          slices;
-                        const std::vector<blk_group> *            groups;
-                        const std::vector<size_t> *               miss_groups;
-                        const std::vector<miss_run> *             miss_runs;
-                        size_t                                    cache_from;
-                        std::vector<std::shared_ptr<uint8_t[]>> * fetched_bufs;
-                        std::atomic<uint64_t> *                   syscalls_acc;
-                        std::atomic<uint64_t> *                   bytes_acc;
-                    };
-                    gather_cached_ctx ctx{
-                        this, fa_idx, &slot, &slices, &groups, &miss_groups, &miss_runs,
-                        cache_from, &fetched_bufs, &syscalls_acc, &bytes_acc
-                    };
-
-                    if (interleaved_) {
-                        run_parallel(miss_runs.size(), slot.bounce, &ctx,
-                            [](void * raw, size_t idx, aligned_buffer & bounce) {
-                                auto * c = static_cast<gather_cached_ctx *>(raw);
-                                const auto * self = c->self;
-                                const auto & mr = (*c->miss_runs)[idx];
-                                const size_t k_row = self->cfg_.k_row_bytes;
-                                const size_t v_row = self->cfg_.v_row_bytes;
-                                const size_t max_chunk_blks = (size_t) std::max<uint64_t>(
-                                    1u, std::max<uint64_t>(self->io_chunk_bytes_, self->block_stride_bytes_) / self->block_stride_bytes_);
-
-                                uint64_t local_calls = 0;
-                                uint64_t local_bytes = 0;
-                                size_t off = 0;
-                                while (off < mr.nb) {
-                                    const size_t chunk_blks = std::min<size_t>(max_chunk_blks, mr.nb - off);
-                                    const size_t io_bytes = chunk_blks * self->block_stride_bytes_;
-                                    bounce.ensure_capacity(io_bytes);
-                                    local_calls += self->pread_aligned(
-                                        bounce.data(), io_bytes, self->block_offset(c->fa_idx, mr.blk_start + off));
-
-                                    const uint8_t * src = bounce.data();
-                                    for (size_t j = 0; j < chunk_blks; ++j) {
-                                        const size_t m = mr.miss_begin + off + j;
-                                        const auto & grp = (*c->groups)[(*c->miss_groups)[m]];
-                                        const uint8_t * bs = src + j * self->block_stride_bytes_;
-
-                                        uint64_t miss_toks = 0;
-                                        for (size_t si = grp.slice_begin; si < grp.slice_end; ++si) {
-                                            const auto & sl = (*c->slices)[si];
-                                            std::memcpy(c->slot->k_buf.data() + (size_t) (sl.dst_tok * k_row),
-                                                        bs + (size_t) (sl.sub * k_row), (size_t) (sl.cnt * k_row));
-                                            std::memcpy(c->slot->v_buf.data() + (size_t) (sl.dst_tok * v_row),
-                                                        bs + self->block_k_bytes_ + (size_t) (sl.sub * v_row), (size_t) (sl.cnt * v_row));
-                                            miss_toks += sl.cnt;
-                                        }
-                                        local_bytes += miss_toks * ((uint64_t) k_row + (uint64_t) v_row);
-
-                                        if (m >= c->cache_from) {
-                                            std::shared_ptr<uint8_t[]> buf(new uint8_t[self->cache_block_bytes_]);
-                                            std::memcpy(buf.get(), bs, self->cache_block_bytes_);
-                                            (*c->fetched_bufs)[m] = std::move(buf);
-                                        }
-                                    }
-                                    off += chunk_blks;
-                                }
-                                c->syscalls_acc->fetch_add(local_calls, std::memory_order_relaxed);
-                                c->bytes_acc->fetch_add(local_bytes, std::memory_order_relaxed);
-                            });
-                    } else {
-                        run_parallel(miss_runs.size(), slot.bounce, &ctx,
-                            [](void * raw, size_t idx, aligned_buffer & bounce) {
-                                auto * c = static_cast<gather_cached_ctx *>(raw);
-                                const auto * self = c->self;
-                                const auto & mr = (*c->miss_runs)[idx];
-                                const uint64_t B = self->block_tokens_;
-                                const size_t k_row = self->cfg_.k_row_bytes;
-                                const size_t v_row = self->cfg_.v_row_bytes;
-                                const size_t max_blk_side = std::max<size_t>(self->cache_block_k_bytes_, self->cache_block_v_bytes_);
-                                const size_t max_chunk_blks = std::max<size_t>(1u, self->io_chunk_bytes_ / std::max<size_t>(1u, max_blk_side));
-
-                                std::vector<uint8_t> k_tmp;
-                                std::vector<uint8_t> v_tmp;
-                                uint64_t local_calls = 0;
-                                uint64_t local_bytes = 0;
-                                size_t off = 0;
-                                while (off < mr.nb) {
-                                    const size_t chunk_blks = std::min<size_t>(max_chunk_blks, mr.nb - off);
-                                    const uint64_t b0 = mr.blk_start + off;
-                                    const uint64_t tok0 = b0 * B;
-                                    const uint64_t tok_end = std::min<uint64_t>((b0 + chunk_blks) * B, (uint64_t) self->cfg_.n_ctx_max);
-                                    const uint64_t n_tok = tok_end - tok0;
-
-                                    const size_t k_bytes = (size_t) (n_tok * k_row);
-                                    const size_t v_bytes = (size_t) (n_tok * v_row);
-                                    k_tmp.resize(k_bytes);
-                                    v_tmp.resize(v_bytes);
-
-                                    local_calls += self->read_slab_range(
-                                        k_tmp.data(), k_bytes, self->layer_k_offset(c->fa_idx) + tok0 * k_row, bounce);
-                                    local_calls += self->read_slab_range(
-                                        v_tmp.data(), v_bytes, self->layer_v_offset(c->fa_idx) + tok0 * v_row, bounce);
-
-                                    for (size_t j = 0; j < chunk_blks; ++j) {
-                                        const size_t m = mr.miss_begin + off + j;
-                                        const auto & grp = (*c->groups)[(*c->miss_groups)[m]];
-                                        const uint64_t rel_tok = j * B;
-                                        const uint64_t b_valid = std::min<uint64_t>(B, n_tok - rel_tok);
-
-                                        uint64_t miss_toks = 0;
-                                        for (size_t si = grp.slice_begin; si < grp.slice_end; ++si) {
-                                            const auto & sl = (*c->slices)[si];
-                                            std::memcpy(c->slot->k_buf.data() + (size_t) (sl.dst_tok * k_row),
-                                                        k_tmp.data() + (size_t) ((rel_tok + sl.sub) * k_row),
-                                                        (size_t) (sl.cnt * k_row));
-                                            std::memcpy(c->slot->v_buf.data() + (size_t) (sl.dst_tok * v_row),
-                                                        v_tmp.data() + (size_t) ((rel_tok + sl.sub) * v_row),
-                                                        (size_t) (sl.cnt * v_row));
-                                            miss_toks += sl.cnt;
-                                        }
-                                        local_bytes += miss_toks * ((uint64_t) k_row + (uint64_t) v_row);
-
-                                        if (m >= c->cache_from) {
-                                            std::shared_ptr<uint8_t[]> buf(new uint8_t[self->cache_block_bytes_]);
-                                            std::memcpy(buf.get(), k_tmp.data() + (size_t) (rel_tok * k_row), (size_t) (b_valid * k_row));
-                                            if (b_valid < B) {
-                                                std::memset(buf.get() + (size_t) (b_valid * k_row), 0, (size_t) ((B - b_valid) * k_row));
-                                            }
-                                            std::memcpy(buf.get() + self->cache_block_k_bytes_,
-                                                        v_tmp.data() + (size_t) (rel_tok * v_row), (size_t) (b_valid * v_row));
-                                            if (b_valid < B) {
-                                                std::memset(buf.get() + self->cache_block_k_bytes_ + (size_t) (b_valid * v_row),
-                                                            0, (size_t) ((B - b_valid) * v_row));
-                                            }
-                                            (*c->fetched_bufs)[m] = std::move(buf);
-                                        }
-                                    }
-                                    off += chunk_blks;
-                                }
-                                c->syscalls_acc->fetch_add(local_calls, std::memory_order_relaxed);
-                                c->bytes_acc->fetch_add(local_bytes, std::memory_order_relaxed);
-                            });
-                    }
-
-                    syscalls   = syscalls_acc.load(std::memory_order_relaxed);
-                    bytes_read = bytes_acc.load(std::memory_order_relaxed);
-
-                    // Insert fetched cold blocks into LRU cache only if no write/invalidation raced with our I/O
-                    if (cache_from < n_misses) {
-                        std::lock_guard<std::mutex> clk(cache_mu_);
-                        if (qsa_cache_max_blocks_ > 0 &&
-                            layer_cache_gen_[fa_idx] == snap_layer_gen &&
-                            global_cache_gen_ == snap_global_gen) {
-                            for (size_t m = cache_from; m < n_misses; ++m) {
-                                if (!fetched_bufs[m]) {
-                                    continue;
-                                }
-                                const uint64_t key = make_block_key(fa_idx, groups[miss_groups[m]].blk);
-                                auto it = lru_map_.find(key);
-                                if (it != lru_map_.end()) {
-                                    lru_list_.splice(lru_list_.begin(), lru_list_, it->second);
-                                } else {
-                                    while (lru_list_.size() >= qsa_cache_max_blocks_) {
-                                        lru_map_.erase(lru_list_.back().key);
-                                        lru_list_.pop_back();
-                                        qsa_cache_bytes_ -= cache_block_bytes_;
-                                        cache_evict_loc++;
-                                    }
-                                    lru_list_.push_front({ key, std::move(fetched_bufs[m]) });
-                                    lru_map_.emplace(key, lru_list_.begin());
-                                    qsa_cache_bytes_ += cache_block_bytes_;
-                                }
+                        for (auto & tf : tail_lru_fills) {
+                            if (tf.buf) {
+                                insert_lru(groups[tf.group_idx].blk, std::move(tf.buf));
                             }
+                        }
+                    }
+                }
+            } else if (!tail_lru_fills.empty()) {
+                std::lock_guard<std::mutex> clk(cache_mu_);
+                if (qsa_cache_max_blocks_ > 0 &&
+                    layer_cache_gen_[fa_idx] == snap_layer_gen &&
+                    global_cache_gen_ == snap_global_gen) {
+                    for (auto & tf : tail_lru_fills) {
+                        if (!tf.buf) {
+                            continue;
+                        }
+                        const uint64_t key = make_block_key(fa_idx, groups[tf.group_idx].blk);
+                        auto it = lru_map_.find(key);
+                        if (it != lru_map_.end()) {
+                            lru_list_.splice(lru_list_.begin(), lru_list_, it->second);
+                        } else {
+                            while (lru_list_.size() >= qsa_cache_max_blocks_) {
+                                lru_map_.erase(lru_list_.back().key);
+                                lru_list_.pop_back();
+                                qsa_cache_bytes_ -= cache_block_bytes_;
+                                cache_evict_loc++;
+                            }
+                            lru_list_.push_front({ key, std::move(tf.buf) });
+                            lru_map_.emplace(key, lru_list_.begin());
+                            qsa_cache_bytes_ += cache_block_bytes_;
                         }
                     }
                 }
@@ -1242,12 +1351,14 @@ struct llama_qwen4_kv_streamer::impl {
             std::lock_guard<std::mutex> clk(cache_mu_);
             out.qsa_cache_bytes = qsa_cache_bytes_;
         }
+        out.fdatasync_calls = fdatasync_calls_.load(std::memory_order_relaxed);
         return out;
     }
 
     void reset_stats() {
         std::lock_guard<std::mutex> lk(mu_);
         stats_ = {};
+        fdatasync_calls_.store(0, std::memory_order_relaxed);
     }
 
     void invalidate_slots() {
@@ -1267,6 +1378,71 @@ struct llama_qwen4_kv_streamer::impl {
         {
             std::lock_guard<std::mutex> clk(cache_mu_);
             clear_qsa_cache_locked();
+        }
+    }
+
+    void reset_backing_storage() {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_done_.wait(lk, [&] {
+            for (const auto & s : slots_) {
+                if (s.in_flight) return false;
+            }
+            return true;
+        });
+        for (auto & s : slots_) {
+            s.dense_ready  = false;
+            s.sparse_ready = false;
+            s.last_error   = nullptr;
+            s.n_tokens     = 0;
+        }
+        {
+            std::lock_guard<std::mutex> clk(cache_mu_);
+            clear_qsa_cache_locked();
+        }
+        {
+            std::lock_guard<std::mutex> tlk(tail_mu_);
+            for (auto & tb : tail_blocks_) {
+                tb.blk_idx = UINT64_MAX;
+            }
+            std::fill(layer_high_water_blk_.begin(), layer_high_water_blk_.end(), 0);
+        }
+        // Shrink host staging slots back to initial capacity if they grew during dense streaming.
+        const uint32_t cur_cap = staging_cap_tokens_.load(std::memory_order_acquire);
+        if (init_staging_cap_tokens_ > 0 && cur_cap > init_staging_cap_tokens_) {
+            size_t new_k = 0, new_v = 0, new_idx = 0;
+            compute_staging_slabs(init_staging_cap_tokens_, new_k, new_v, new_idx);
+            for (auto & s : slots_) {
+                s.k_buf.shrink_to(new_k);
+                s.v_buf.shrink_to(new_v);
+                if (new_idx > 0) {
+                    s.idx_buf.shrink_to(new_idx);
+                } else {
+                    s.idx_buf.free_mem();
+                }
+            }
+            staging_k_slab_bytes_   = new_k;
+            staging_v_slab_bytes_   = new_v;
+            staging_idx_slab_bytes_ = new_idx;
+            staging_cap_tokens_.store(init_staging_cap_tokens_, std::memory_order_release);
+        }
+        // Punch all physical flash blocks of the sparse backing file back to 0 while keeping
+        // open fds valid for subsequent conversations (O(1) extent release on ext4/f2fs).
+        {
+            std::lock_guard<std::mutex> flk(flush_mu_);
+            if (fd_.valid()) {
+                if (::ftruncate(fd_.get(), 0) == 0) {
+                    if (::ftruncate(fd_.get(), (off_t) total_file_bytes_) != 0) {
+                        throw std::runtime_error(std::string("llama_qwen4_kv_streamer: reset ftruncate failed: ") + std::strerror(errno));
+                    }
+                }
+            }
+            buffered_write_gen_.store(0, std::memory_order_release);
+            flushed_gen_.store(0, std::memory_order_release);
+            if (layer_dirty_gen_) {
+                for (uint32_t i = 0; i < cfg_.n_fa_layers; ++i) {
+                    layer_dirty_gen_[i].store(0, std::memory_order_relaxed);
+                }
+            }
         }
     }
 
@@ -1310,80 +1486,6 @@ struct llama_qwen4_kv_streamer::impl {
                 }
             }
         }
-    }
-
-    static size_t resolve_qsa_cache_bytes(size_t cfg_val) {
-        constexpr uint64_t kMaxEnvCacheMiB = 1024ull; // hard safety cap (1 GiB) against env overflow
-        if (cfg_val != kQsaCacheBytesAuto) {
-            return cfg_val;
-        }
-        if (const char * env = std::getenv("LLAMA_QWEN4_KV_QSA_CACHE_MB"); env && *env) {
-            char * end = nullptr;
-            errno = 0;
-            const long long v = std::strtoll(env, &end, 10);
-            if (end != env && v > 0) {
-                const uint64_t clamped_mib = std::min<uint64_t>((uint64_t) v, kMaxEnvCacheMiB);
-                return (size_t) (clamped_mib * 1024ull * 1024ull);
-            }
-        }
-        return 0; // safe default: disabled unless explicitly configured or env-enabled
-    }
-
-    static uint32_t resolve_io_threads(uint32_t cfg_val) {
-        uint32_t n = cfg_val;
-        if (n == 0) {
-            if (const char * env = std::getenv("LLAMA_KV_OFFLOAD_IO_THREADS"); env && *env) {
-                char * end = nullptr;
-                errno = 0;
-                const long v = std::strtol(env, &end, 10);
-                if (end != env && v > 0) {
-                    const long clamped = std::max<long>(1l, std::min<long>(v, 32l));
-                    n = (uint32_t) clamped;
-                }
-            }
-        }
-        if (n == 0) {
-            n = 6u; // saturates mobile UFS 4.x command queue (QD=4..8) without oversubscribing CPU
-        }
-        return std::max<uint32_t>(1u, std::min<uint32_t>(n, 32u));
-    }
-
-    static uint32_t resolve_chunk_kb(uint32_t cfg_val) {
-        uint32_t kb = cfg_val;
-        if (kb == 0) {
-            if (const char * env = std::getenv("LLAMA_KV_OFFLOAD_CHUNK_KB"); env && *env) {
-                char * end = nullptr;
-                errno = 0;
-                const long v = std::strtol(env, &end, 10);
-                if (end != env && v > 0) {
-                    const long clamped = std::max<long>(64l, std::min<long>(v, 8192l));
-                    kb = (uint32_t) clamped;
-                }
-            }
-        }
-        if (kb == 0) {
-            kb = 1024u; // ~1 MiB per UFS I/O saturates flash channel striping while keeping per-thread bounce <= 1 MiB
-        }
-        kb = std::max<uint32_t>(64u, std::min<uint32_t>(kb, 8192u));
-        // Align up to a multiple of 4 KiB so io_chunk_bytes_ is always O_DIRECT page-aligned
-        kb = (kb + 3u) & ~3u;
-        return std::min<uint32_t>(kb, 8192u);
-    }
-
-    static bool resolve_bool_option(int cfg_val, const char * env_name, bool default_val) {
-        if (cfg_val == 0) return false;
-        if (cfg_val > 0)  return true;
-        if (const char * env = std::getenv(env_name); env && *env) {
-            std::string s(env);
-            std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char) std::tolower(c); });
-            if (s == "0" || s == "false" || s == "off" || s == "no") {
-                return false;
-            }
-            if (s == "1" || s == "true" || s == "on" || s == "yes") {
-                return true;
-            }
-        }
-        return default_val;
     }
 
     static uint64_t checked_mul_u64(uint64_t a, uint64_t b, const char * what) {
@@ -1524,6 +1626,7 @@ struct llama_qwen4_kv_streamer::impl {
             throw std::runtime_error(std::string("llama_qwen4_kv_streamer: fsync failed: ") + std::strerror(errno));
         }
 #endif
+        fdatasync_calls_.fetch_add(1, std::memory_order_relaxed);
 #if defined(POSIX_FADV_DONTNEED) && (!defined(__ANDROID__) || __ANDROID_API__ >= 21)
         // Drop clean pages left behind by small buffered appends so KV stays out of page cache.
         (void) ::posix_fadvise(fd_.get(), 0, 0, POSIX_FADV_DONTNEED);
@@ -1659,6 +1762,64 @@ struct llama_qwen4_kv_streamer::impl {
         write_slab_range(fa_idx, vp, v_len, v_off, bounce);
     }
 
+    // Pure O_DIRECT aligned partial-block write via per-layer 68 KiB tail block cache:
+    // eliminates buffered fd_ writes and fdatasync() barriers on unaligned prefill & decode appends.
+    void write_partial_interleaved_direct(
+            uint32_t         fa_idx,
+            uint64_t         blk,
+            uint64_t         sub,
+            uint64_t         cnt,
+            const uint8_t *  kp,
+            const uint8_t *  vp,
+            aligned_buffer & bounce) const {
+        const size_t k_row = cfg_.k_row_bytes;
+        const size_t v_row = cfg_.v_row_bytes;
+        const uint64_t B   = block_tokens_;
+        const uint64_t boff = block_offset(fa_idx, blk);
+
+        bounce.ensure_capacity(block_stride_bytes_);
+        bool cache_hit = false;
+        bool need_rmw  = false;
+        {
+            std::lock_guard<std::mutex> tlk(tail_mu_);
+            auto & tb = tail_blocks_[fa_idx];
+            if (tb.blk_idx == blk && tb.buf.cap >= block_stride_bytes_) {
+                std::memcpy(tb.buf.data() + (size_t) (sub * k_row), kp, (size_t) (cnt * k_row));
+                std::memcpy(tb.buf.data() + block_k_bytes_ + (size_t) (sub * v_row), vp, (size_t) (cnt * v_row));
+                std::memcpy(bounce.data(), tb.buf.data(), block_stride_bytes_);
+                if (blk + 1u > layer_high_water_blk_[fa_idx]) {
+                    layer_high_water_blk_[fa_idx] = blk + 1u;
+                }
+                cache_hit = true;
+            } else {
+                need_rmw = (blk < layer_high_water_blk_[fa_idx]) && (sub > 0 || cnt < B);
+            }
+        }
+
+        if (!cache_hit) {
+            if (need_rmw) {
+                ensure_flushed_for_direct(fa_idx);
+                pread_aligned(bounce.data(), block_stride_bytes_, boff);
+            } else {
+                std::memset(bounce.data(), 0, block_stride_bytes_);
+            }
+            std::memcpy(bounce.data() + (size_t) (sub * k_row), kp, (size_t) (cnt * k_row));
+            std::memcpy(bounce.data() + block_k_bytes_ + (size_t) (sub * v_row), vp, (size_t) (cnt * v_row));
+            {
+                std::lock_guard<std::mutex> tlk(tail_mu_);
+                auto & tb = tail_blocks_[fa_idx];
+                tb.buf.ensure_capacity(block_stride_bytes_);
+                std::memcpy(tb.buf.data(), bounce.data(), block_stride_bytes_);
+                tb.blk_idx = blk;
+                if (blk + 1u > layer_high_water_blk_[fa_idx]) {
+                    layer_high_water_blk_[fa_idx] = blk + 1u;
+                }
+            }
+        }
+
+        pwrite_all_fd(direct_fd_.get(), bounce.data(), block_stride_bytes_, boff);
+    }
+
     void write_kv_interleaved(
             uint32_t         fa_idx,
             uint32_t         pos_start,
@@ -1681,15 +1842,13 @@ struct llama_qwen4_kv_streamer::impl {
             const uint64_t blk = cur_pos / B;
             const uint64_t sub = cur_pos % B;
             const uint64_t cnt = std::min<uint64_t>(B - sub, end_pos - cur_pos);
-            const uint64_t boff = block_offset(fa_idx, blk);
-
-            pwrite_all_fd(fd_.get(), kp + src_tok * k_row, (size_t) (cnt * k_row), boff + sub * k_row);
             if (o_direct_active_) {
-                mark_buffered_dirty(fa_idx);
-            }
-            pwrite_all_fd(fd_.get(), vp + src_tok * v_row, (size_t) (cnt * v_row), boff + block_k_bytes_ + sub * v_row);
-            if (o_direct_active_) {
-                mark_buffered_dirty(fa_idx);
+                write_partial_interleaved_direct(
+                    fa_idx, blk, sub, cnt, kp + src_tok * k_row, vp + src_tok * v_row, bounce);
+            } else {
+                const uint64_t boff = block_offset(fa_idx, blk);
+                pwrite_all_fd(fd_.get(), kp + src_tok * k_row, (size_t) (cnt * k_row), boff + sub * k_row);
+                pwrite_all_fd(fd_.get(), vp + src_tok * v_row, (size_t) (cnt * v_row), boff + block_k_bytes_ + sub * v_row);
             }
             cur_pos += cnt;
             src_tok += (size_t) cnt;
@@ -1698,6 +1857,7 @@ struct llama_qwen4_kv_streamer::impl {
         // 2. Contiguous full blocks: pack into 4 KiB-aligned chunks -> single sequential write (O_DIRECT when active!)
         const uint64_t full_blocks = (end_pos - cur_pos) / B;
         if (full_blocks > 0) {
+            const uint64_t blk_first = cur_pos / B;
             if (o_direct_active_) {
                 ensure_flushed_for_direct(fa_idx);
             }
@@ -1721,9 +1881,21 @@ struct llama_qwen4_kv_streamer::impl {
                     }
                 }
 
-                const uint64_t blk_start = (cur_pos / B) + b_done;
+                const uint64_t blk_start = blk_first + b_done;
                 pwrite_all_fd(wfd, dst, chunk_bytes, block_offset(fa_idx, blk_start));
                 b_done += nb;
+            }
+            if (o_direct_active_) {
+                std::lock_guard<std::mutex> tlk(tail_mu_);
+                auto & tb = tail_blocks_[fa_idx];
+                if (tb.blk_idx != UINT64_MAX &&
+                    tb.blk_idx >= blk_first &&
+                    tb.blk_idx < blk_first + full_blocks) {
+                    tb.blk_idx = UINT64_MAX;
+                }
+                if (blk_first + full_blocks > layer_high_water_blk_[fa_idx]) {
+                    layer_high_water_blk_[fa_idx] = blk_first + full_blocks;
+                }
             }
             cur_pos += full_blocks * B;
             src_tok += (size_t) (full_blocks * B);
@@ -1733,15 +1905,13 @@ struct llama_qwen4_kv_streamer::impl {
         if (cur_pos < end_pos) {
             const uint64_t blk = cur_pos / B;
             const uint64_t cnt = end_pos - cur_pos;
-            const uint64_t boff = block_offset(fa_idx, blk);
-
-            pwrite_all_fd(fd_.get(), kp + src_tok * k_row, (size_t) (cnt * k_row), boff);
             if (o_direct_active_) {
-                mark_buffered_dirty(fa_idx);
-            }
-            pwrite_all_fd(fd_.get(), vp + src_tok * v_row, (size_t) (cnt * v_row), boff + block_k_bytes_);
-            if (o_direct_active_) {
-                mark_buffered_dirty(fa_idx);
+                write_partial_interleaved_direct(
+                    fa_idx, blk, 0, cnt, kp + src_tok * k_row, vp + src_tok * v_row, bounce);
+            } else {
+                const uint64_t boff = block_offset(fa_idx, blk);
+                pwrite_all_fd(fd_.get(), kp + src_tok * k_row, (size_t) (cnt * k_row), boff);
+                pwrite_all_fd(fd_.get(), vp + src_tok * v_row, (size_t) (cnt * v_row), boff + block_k_bytes_);
             }
         }
     }
@@ -1772,57 +1942,6 @@ struct llama_qwen4_kv_streamer::impl {
             const uint8_t * bs = src + (size_t) (j * block_stride_bytes_);
             std::memcpy(slot.k_buf.data() + (size_t) (tok0 * k_row), bs, (size_t) (cnt * k_row));
             std::memcpy(slot.v_buf.data() + (size_t) (tok0 * v_row), bs + block_k_bytes_, (size_t) (cnt * v_row));
-        }
-        return calls;
-    }
-
-    uint64_t read_interleaved_token_run(
-            uint32_t         fa_idx,
-            uint64_t         pos,
-            uint64_t         len,
-            uint64_t         dst_tok,
-            staging_slot &   slot,
-            aligned_buffer & bounce) const {
-        if (len == 0) {
-            return 0;
-        }
-        const uint64_t B = block_tokens_;
-        const size_t k_row = cfg_.k_row_bytes;
-        const size_t v_row = cfg_.v_row_bytes;
-        const uint64_t b_first = pos / B;
-        const uint64_t b_last  = (pos + len - 1u) / B;
-        const uint64_t max_chunk_blks = std::max<uint64_t>(
-            1u, std::max<uint64_t>(io_chunk_bytes_, block_stride_bytes_) / block_stride_bytes_);
-
-        uint64_t calls = 0;
-        uint64_t b_cur = b_first;
-        uint64_t out_tok = dst_tok;
-
-        while (b_cur <= b_last) {
-            const uint64_t nb = std::min<uint64_t>(max_chunk_blks, (b_last - b_cur) + 1u);
-            const size_t bytes = (size_t) (nb * block_stride_bytes_);
-            bounce.ensure_capacity(bytes);
-            calls += pread_aligned(bounce.data(), bytes, block_offset(fa_idx, b_cur));
-
-            const uint8_t * src = bounce.data();
-            for (uint64_t j = 0; j < nb; ++j) {
-                const uint64_t b = b_cur + j;
-                const uint64_t blk_tok0 = b * B;
-                const uint64_t blk_tok1 = blk_tok0 + B;
-                const uint64_t seg_lo = std::max<uint64_t>(pos, blk_tok0);
-                const uint64_t seg_hi = std::min<uint64_t>(pos + len, blk_tok1);
-                if (seg_hi > seg_lo) {
-                    const uint64_t sub = seg_lo - blk_tok0;
-                    const uint64_t cnt = seg_hi - seg_lo;
-                    const uint8_t * bs = src + (size_t) (j * block_stride_bytes_);
-                    std::memcpy(slot.k_buf.data() + (size_t) (out_tok * k_row),
-                                bs + (size_t) (sub * k_row), (size_t) (cnt * k_row));
-                    std::memcpy(slot.v_buf.data() + (size_t) (out_tok * v_row),
-                                bs + block_k_bytes_ + (size_t) (sub * v_row), (size_t) (cnt * v_row));
-                    out_tok += cnt;
-                }
-            }
-            b_cur += nb;
         }
         return calls;
     }
@@ -1894,7 +2013,7 @@ struct llama_qwen4_kv_streamer::impl {
     }
 
     void pool_worker_loop(uint32_t worker_id) {
-        llama_configure_worker_thread("kv-io", (int) worker_id, llama_worker_class::background_io);
+        llama_configure_worker_thread("kv-stream-io", (int) worker_id, llama_worker_class::background_io);
         aligned_buffer bounce;
         while (true) {
             io_batch * b = nullptr;
@@ -2249,6 +2368,7 @@ struct llama_qwen4_kv_streamer::impl {
     config    cfg_;
     scoped_fd fd_;
     scoped_fd direct_fd_;
+    bool      unlinked_               = false;
     bool      o_direct_active_        = false;
     bool      interleaved_            = true;
     uint32_t  io_threads_             = 6;
@@ -2261,7 +2381,6 @@ struct llama_qwen4_kv_streamer::impl {
     size_t    block_k_bytes_          = 0;
     size_t    block_v_bytes_          = 0;
     size_t    block_stride_bytes_     = 0;
-    uint64_t  n_blocks_max_           = 0;
     size_t    kv_file_slab_bytes_     = 0;
     size_t    layer_stride_bytes_     = 0;
     uint64_t  total_file_bytes_       = 0;
@@ -2279,6 +2398,7 @@ struct llama_qwen4_kv_streamer::impl {
     std::list<qsa_cache_entry>                                                     lru_list_;
     std::unordered_map<uint64_t, std::list<qsa_cache_entry>::iterator>             lru_map_;
 
+    uint32_t              init_staging_cap_tokens_{ 0 };
     std::atomic<uint32_t> staging_cap_tokens_{ 0 };
     size_t    staging_k_slab_bytes_   = 0;
     size_t    staging_v_slab_bytes_   = 0;
@@ -2286,8 +2406,13 @@ struct llama_qwen4_kv_streamer::impl {
 
     mutable std::atomic<uint64_t>                    buffered_write_gen_{ 0 };
     mutable std::atomic<uint64_t>                    flushed_gen_{ 0 };
+    mutable std::atomic<uint64_t>                    fdatasync_calls_{ 0 };
     mutable std::unique_ptr<std::atomic<uint64_t>[]> layer_dirty_gen_;
     mutable std::mutex                               flush_mu_;
+
+    mutable std::mutex                    tail_mu_;
+    mutable std::vector<tail_block_cache> tail_blocks_;
+    mutable std::vector<uint64_t>         layer_high_water_blk_;
 
     std::vector<staging_slot> slots_;
     mutable std::mutex        mu_;
@@ -2324,6 +2449,7 @@ uint32_t            llama_qwen4_kv_streamer::io_threads()              const { r
 uint32_t            llama_qwen4_kv_streamer::block_tokens()            const { return impl_->block_tokens_; }
 size_t              llama_qwen4_kv_streamer::qsa_cache_bytes()         const { return impl_->qsa_cache_bytes(); }
 size_t              llama_qwen4_kv_streamer::qsa_cache_capacity_bytes() const { return impl_->qsa_cache_capacity_bytes(); }
+uint32_t            llama_qwen4_kv_streamer::staging_capacity_tokens() const { return impl_->staging_cap_tokens_.load(std::memory_order_acquire); }
 
 void llama_qwen4_kv_streamer::set_qsa_cache_bytes(size_t max_bytes) {
     impl_->set_qsa_cache_bytes(max_bytes);
@@ -2388,6 +2514,10 @@ void llama_qwen4_kv_streamer::reset_stats() {
 
 void llama_qwen4_kv_streamer::invalidate_slots() {
     impl_->invalidate_slots();
+}
+
+void llama_qwen4_kv_streamer::reset_backing_storage() {
+    impl_->reset_backing_storage();
 }
 
 #endif // defined(_WIN32)

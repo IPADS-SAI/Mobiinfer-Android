@@ -136,6 +136,12 @@ public:
         uint32_t    io_chunk_kb        = 0;     // 0 = auto (LLAMA_KV_OFFLOAD_CHUNK_KB or default 1024 KiB)
         // Bounded RAM LRU cache for hot 64-token QSA blocks (kQsaCacheBytesAuto = consult LLAMA_QWEN4_KV_QSA_CACHE_MB, default 0; 0 = disabled):
         size_t      qsa_block_cache_bytes = kQsaCacheBytesAuto;
+        // Backing file lifecycle hygiene:
+        //   unlink_on_open:  on POSIX, unlink backing_path immediately after opening fd + direct_fd
+        //                    so even SIGKILL/LMKD leaves zero orphan multi-GB .bin files on flash.
+        //   unlink_on_close: unlink backing_path on destructor / constructor unwind if not already unlinked.
+        bool        unlink_on_open        = false;
+        bool        unlink_on_close       = false;
     };
 
     struct layer_view {
@@ -161,6 +167,7 @@ public:
         uint64_t qsa_cache_misses    = 0;
         uint64_t qsa_cache_bytes     = 0; // live RAM bytes currently occupied by QSA hot-block LRU cache
         uint64_t qsa_cache_evictions = 0;
+        uint64_t fdatasync_calls     = 0; // buffered->O_DIRECT flush barriers (0 on pure aligned O_DIRECT path)
     };
 
     explicit llama_qwen4_kv_streamer(const config & cfg);
@@ -183,6 +190,7 @@ public:
     uint32_t            block_tokens()    const;
     size_t              qsa_cache_bytes() const;
     size_t              qsa_cache_capacity_bytes() const;
+    uint32_t            staging_capacity_tokens() const;
 
     // Dynamically adjust QSA hot-block cache RAM ceiling (0 = immediately evict & disable).
     void set_qsa_cache_bytes(size_t max_bytes);
@@ -226,6 +234,9 @@ public:
     stats get_stats() const;
     void  reset_stats();
     void  invalidate_slots();
+    // Invalidate slots + QSA cache, shrink host staging back to initial cap, and punch the
+    // sparse backing file back to 0 allocated flash blocks while keeping fds open for reuse.
+    void  reset_backing_storage();
 
 private:
     struct impl;

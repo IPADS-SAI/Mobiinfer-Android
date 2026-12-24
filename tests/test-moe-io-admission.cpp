@@ -237,12 +237,60 @@ static void demand_priority_gate_pauses_and_resumes() {
     const auto st = gate.snapshot();
     CHECK(st.demand_scopes >= 503 && st.prefetch_waits >= 1 && st.prefetch_passed >= 65);
 }
+
+static void demand_priority_gate_prefetch_subset_truncation() {
+    llama_moe::demand_priority_gate gate;
+    constexpr size_t kExpertBytes = 1024 * 1024; // 1 MiB
+    constexpr size_t kLimit       = 5 * kExpertBytes;
+
+    // Requesting 8 experts when budget fits 5 must admit a 5-expert subset
+    // (NOT collapse to a single expert or reject outright).
+    size_t admitted = 0;
+    auto s1 = gate.try_acquire_prefetch_subset(kExpertBytes, 8, kLimit, admitted);
+    CHECK(static_cast<bool>(s1) && admitted == 5 && s1.bytes() == 5 * kExpertBytes);
+    CHECK(gate.snapshot().prefetch_bytes == 5 * kExpertBytes);
+    CHECK(gate.snapshot().peak_prefetch_bytes == 5 * kExpertBytes);
+    CHECK(gate.snapshot().prefetch_limited == 1);
+
+    // Budget is now full: both exact and subset requests must fail cleanly.
+    size_t admitted2 = 99;
+    auto s2 = gate.try_acquire_prefetch_subset(kExpertBytes, 4, kLimit, admitted2);
+    CHECK(!s2 && admitted2 == 0);
+    auto s3 = gate.try_acquire_prefetch(kExpertBytes, kLimit);
+    CHECK(!s3);
+    CHECK(gate.snapshot().prefetch_limited == 3);
+
+    // Move semantics preserve exact byte accounting without double-release.
+    auto s1_moved = std::move(s1);
+    CHECK(!s1 && static_cast<bool>(s1_moved) && gate.snapshot().prefetch_bytes == 5 * kExpertBytes);
+    s1_moved.reset();
+    CHECK(!s1_moved && gate.snapshot().prefetch_bytes == 0);
+
+    // Partial fill + second subset fill.
+    auto p1 = gate.try_acquire_prefetch(2 * kExpertBytes, kLimit);
+    CHECK(static_cast<bool>(p1));
+    size_t admitted3 = 0;
+    auto p2 = gate.try_acquire_prefetch_subset(kExpertBytes, 6, kLimit, admitted3);
+    CHECK(static_cast<bool>(p2) && admitted3 == 3 && p2.bytes() == 3 * kExpertBytes);
+    CHECK(gate.snapshot().prefetch_bytes == 5 * kExpertBytes);
+    p1.reset();
+    p2.reset();
+    CHECK(gate.snapshot().prefetch_bytes == 0);
+
+    // Closed gate rejects new prefetch leases.
+    gate.close();
+    size_t admitted4 = 99;
+    CHECK(!gate.try_acquire_prefetch_subset(kExpertBytes, 2, kLimit, admitted4) && admitted4 == 0);
+    CHECK(!gate.try_acquire_prefetch(kExpertBytes, kLimit));
+}
+
 int main(){
     struct test{const char*name;void(*run)();};const test tests[]={
         {"cap",cap_and_no_new_threads},{"inherited FIFO",inherited_priority_and_fifo},{"late needed ABA",late_needed_and_exact_aba},
         {"8:1 fairness",fairness_eight_to_one},{"exception demotion",scope_exception_demotes},{"lease exception",lease_move_and_exception},
         {"exceptional close",close_cancels_not_active_io},{"manager join and retry",combined_manager_join_and_failure},
         {"normal stop",normal_stop_drains_without_cancellation},{"scope validation",invalid_scope_is_transactional},{"hot no allocations",no_hot_allocations_and_off_branch},
-        {"demand priority gate",demand_priority_gate_pauses_and_resumes}};
+        {"demand priority gate",demand_priority_gate_pauses_and_resumes},
+        {"prefetch subset truncation",demand_priority_gate_prefetch_subset_truncation}};
     for(const auto&t:tests){t.run();std::printf("PASS %s\n",t.name);}std::printf("%zu tests passed\n",sizeof(tests)/sizeof(tests[0]));
 }

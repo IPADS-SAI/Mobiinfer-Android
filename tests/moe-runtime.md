@@ -1,0 +1,75 @@
+# MoE runtime regressions
+
+## Offline checks
+
+Run from the repository root on a Linux host with CMake, Ninja, a C++17 compiler,
+Python 3, NumPy and PyYAML. Use the in-tree gguf-py package. The runner generates
+small Qwen3MoE and Qwen3.5MoE models and expert bundles in temporary directories.
+It downloads no weights. Missing Python dependencies can result in skipped tests.
+Check the CTest summary for skips.
+
+```sh
+bash scripts/run-regression-suite.sh --tier L0 --configure-host --skip-android
+```
+
+For just the runtime probes, append
+`--skip-python --ctest-regex '^test-moe-(production-decode|prefetch-threshold|graph-recovery-|pressure-|resize-)'`.
+The probes still use Python to prepare temporary files. The default shared-library
+build includes scheduler fault injection via symbol interposition. Static builds
+omit that one case. The idle-pool probe can also exercise HTP paths with packed
+weights on supported devices. Its CPU run does not establish HTP coverage.
+
+| Probe group | What is checked |
+| --- | --- |
+| production-decode | Greedy tokens, rejection of mismatched expert manifests and subsequent clean load |
+| prefetch-threshold | All logits against a disabled-prefetch-all run, including warm and cold inputs near row thresholds |
+| graph-recovery | Decode after cancellation, scheduler failure or a short read from a private expert copy |
+| pressure | Release, restore, cooldown, failed allocation and trimming of idle pool memory |
+| resize | Static rejection, dynamic width changes, rollback and decode after failed rebuild |
+
+## Android
+
+L0 includes the JVM pressure-session handoff test unless `--skip-android` is set.
+Run device tests on a dedicated test installation. They change model selection,
+unload engines and exercise cancellation. Install the debug app and test APK
+with matching signatures. For example, from Android-App/MobiInfer-Android:
+
+```sh
+./gradlew :app:installDebug :app:installDebugAndroidTest
+adb shell am instrument -w -e class \
+  com.mobiinfer.demo.VisionFirstImageTest#prefillImageBeforeVisionLoadFailsCleanly \
+  com.mobiinfer.demo.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+For the model-backed cases select a downloaded chat model and provision a
+compatible Hexagon vision MoE bundle, including mmproj and experts. Run each
+class in a fresh instrumentation process. Inspect assumption failures for
+missing weights, unsupported backends and incompatible runtime settings.
+
+```sh
+for case in ChatBackgroundCancelTest VisionFirstImageTest VisionPreloadBudgetTest \
+            VisionReloadCancelTest VisionReloadFailureTest
+do
+  adb shell am instrument -w -e class "com.mobiinfer.demo.$case" \
+    com.mobiinfer.demo.test/androidx.test.runner.AndroidJUnitRunner
+done
+```
+
+## Local services
+
+L0 runs the offline protocol checks on Linux. The following standalone
+programs start servers on loopback and require real model files. Use a Linux
+test host with user and network namespaces enabled. Set BIN to the directory
+containing llama-omni-server and llama-tts-server, OMNI to the MiniCPM-o GGUF
+with its companion files, and BASE and ACOUSTIC to the VoxCPM2 model pair.
+Check each runner's --help for TLS and reference audio options. Exit 77 means
+the scenario was skipped.
+
+```sh
+d=tools/server/tests/runtime-services
+python3 -B "$d/run_omni_http.py" --bin-dir "$BIN" --model "$OMNI"
+python3 -B "$d/run_omni_reconnect.py" --bin-dir "$BIN" --model "$OMNI"
+python3 -B "$d/run_voice_speech.py" --bin-dir "$BIN" --base-lm "$BASE" --acoustic "$ACOUSTIC"
+python3 -B "$d/run_voice_disconnect.py" --bin-dir "$BIN" --base-lm "$BASE" --acoustic "$ACOUSTIC"
+python3 -B "$d/run_voice_reload.py" --bin-dir "$BIN" --voxcpm2-base-lm "$BASE" --voxcpm2-acoustic "$ACOUSTIC"
+```

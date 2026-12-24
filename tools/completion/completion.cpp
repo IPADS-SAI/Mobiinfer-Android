@@ -407,6 +407,10 @@ int llama_completion(int argc, char ** argv) {
         }
     }
 
+    if (!embd_inp.empty()) {
+        (void) llama_memory_reserve(mem, (uint32_t) embd_inp.size());
+    }
+
     // number of tokens to keep when resetting context
     if (params.n_keep < 0 || params.n_keep > (int) embd_inp.size()) {
         params.n_keep = (int)embd_inp.size();

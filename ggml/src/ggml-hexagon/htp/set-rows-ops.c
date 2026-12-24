@@ -363,12 +363,15 @@ int op_set_rows(struct htp_ops_context * octx) {
     hex_l2fetch_block((const void *)octx->src[1]->data, octx->src[1]->ne[3] * octx->src[1]->nb[3]);
 
     const bool is_i32 = (octx->src[1]->type == HTP_TYPE_I32);
-    const uint32_t bulk_n_hvx = (ne02 < n_hvx) ? ne02 : n_hvx;
+    uint32_t bulk_n_hvx = (ne02 < n_hvx) ? ne02 : n_hvx;
     const size_t dst_elem_size = (octx->dst->type == HTP_TYPE_F16) ? sizeof(uint16_t) : sizeof(uint32_t);
     const size_t src0_slot_bytes  = ((size_t) ne01 * sizeof(float) + 255u) & ~255u;
     const size_t dst_slot_bytes   = ((size_t) ne1  * dst_elem_size + 255u) & ~255u;
     const size_t f16_tmp_bytes    = (octx->dst->type == HTP_TYPE_F16) ? (((size_t) ne01 * sizeof(uint16_t) + 255u) & ~255u) : 0u;
     const size_t hvx_stride_bytes = 3 * dst_slot_bytes + 2 * src0_slot_bytes + f16_tmp_bytes;
+    while (bulk_n_hvx > 1u && (size_t) bulk_n_hvx * hvx_stride_bytes > octx->ctx->vtcm_size) {
+        bulk_n_hvx--;
+    }
     const size_t bulk_vtcm_needed = (size_t) bulk_n_hvx * hvx_stride_bytes;
 
     const bool use_bulk_scalar = (ne00 == 1) &&

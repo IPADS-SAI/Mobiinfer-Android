@@ -6,6 +6,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.ImageButton
 import android.widget.TextView
+import androidx.core.content.ContextCompat
 import androidx.recyclerview.widget.RecyclerView
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -45,10 +46,18 @@ class ConversationAdapter(
         private val delete: ImageButton = v.findViewById(R.id.btn_conv_delete)
 
         fun bind(meta: ConversationMeta) {
+            val ctx = itemView.context
             title.text = meta.title
             time.text = fmt.format(Date(meta.updatedAt))
             val selected = meta.id == selectedId
+            itemView.isSelected = selected
             title.setTypeface(null, if (selected) Typeface.BOLD else Typeface.NORMAL)
+            title.setTextColor(
+                ContextCompat.getColor(
+                    ctx,
+                    if (selected) R.color.settings_uncensored_on_text else R.color.settings_text_primary,
+                )
+            )
             itemView.setOnClickListener { onOpen(meta) }
             itemView.setOnLongClickListener { onRename(meta); true }
             delete.setOnClickListener { onDelete(meta) }

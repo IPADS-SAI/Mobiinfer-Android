@@ -335,7 +335,7 @@ std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const json & messa
             msg.role = message.at("role");
 
             auto has_content    = message.contains("content");
-            auto has_tool_calls = message.contains("tool_calls");
+            auto has_tool_calls = message.contains("tool_calls") && !message.at("tool_calls").is_null();
             if (has_content) {
                 const auto & content = message.at("content");
                 if (content.is_string()) {
@@ -361,6 +361,9 @@ std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const json & messa
                 }
             }
             if (has_tool_calls) {
+                if (!message.at("tool_calls").is_array()) {
+                    throw std::invalid_argument("Expected 'tool_calls' to be an array: " + message.at("tool_calls").dump());
+                }
                 for (const auto & tool_call : message.at("tool_calls")) {
                     common_chat_tool_call tc;
                     if (!tool_call.contains("type")) {
@@ -377,14 +380,18 @@ std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const json & messa
                     if (!fc.contains("name")) {
                         throw std::invalid_argument("Missing tool call name: " + tool_call.dump());
                     }
-                    tc.name           = fc.at("name");
-                    const auto & args = fc.at("arguments");
-                    if (args.is_string()) {
-                        tc.arguments = args;
+                    tc.name = fc.at("name");
+                    if (!fc.contains("arguments") || fc.at("arguments").is_null()) {
+                        tc.arguments = "{}";
                     } else {
-                        tc.arguments = args.dump();
+                        const auto & args = fc.at("arguments");
+                        if (args.is_string()) {
+                            tc.arguments = args;
+                        } else {
+                            tc.arguments = args.dump();
+                        }
                     }
-                    if (tool_call.contains("id")) {
+                    if (tool_call.contains("id") && !tool_call.at("id").is_null()) {
                         tc.id = tool_call.at("id");
                     }
                     msg.tool_calls.push_back(tc);
@@ -395,13 +402,13 @@ std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const json & messa
                     "Expected 'content' or 'tool_calls' (ref: https://github.com/ggml-org/llama.cpp/issues/8367 & "
                     "https://github.com/ggml-org/llama.cpp/issues/12279)");
             }
-            if (message.contains("reasoning_content")) {
+            if (message.contains("reasoning_content") && !message.at("reasoning_content").is_null()) {
                 msg.reasoning_content = message.at("reasoning_content");
             }
-            if (message.contains("name")) {
+            if (message.contains("name") && !message.at("name").is_null()) {
                 msg.tool_name = message.at("name");
             }
-            if (message.contains("tool_call_id")) {
+            if (message.contains("tool_call_id") && !message.at("tool_call_id").is_null()) {
                 msg.tool_call_id = message.at("tool_call_id");
             }
 
@@ -842,8 +849,9 @@ static std::string common_chat_template_direct_apply_impl(
         {"eos_token", tmpl.eos_token()},
         {"enable_thinking", inputs.enable_thinking},
     };
-    if (tools_override.has_value() || !inputs.tools.empty()) {
-        inp["tools"] = tools_override.has_value() ? *tools_override : inputs.tools;
+    const json & render_tools = inputs.prompt_tools.is_array() ? inputs.prompt_tools : inputs.tools;
+    if (tools_override.has_value() || !render_tools.empty()) {
+        inp["tools"] = tools_override.has_value() ? *tools_override : render_tools;
     }
     if (inputs.extra_context.is_object()) {
         // TODO: do we need to merge, or replacing is fine?
@@ -2048,6 +2056,202 @@ static common_chat_params common_chat_params_init_deepseek_v3_2(const common_cha
     return data;
 }
 
+// MiniCPM5 format: XML tool calls with no outer <tool_call> wrapper and optional CDATA values:
+//   <function name="fn"><param name="p">val</param><param name="code"><![CDATA[...]]></param></function>
+// Reasoning uses <think>\n...\n</think>\n\n (thinking ON: prompt ends with <think>\n;
+// thinking OFF: prompt ends with <think>\n\n</think>\n\n).
+static common_chat_params common_chat_params_init_minicpm5(const common_chat_template &          tmpl,
+                                                           const autoparser::generation_params & inputs) {
+    common_chat_params data;
+
+    data.prompt             = common_chat_template_direct_apply_impl(tmpl, inputs);
+    data.generation_prompt  = common_chat_template_generation_prompt_impl(tmpl, inputs);
+    data.format             = COMMON_CHAT_FORMAT_PEG_NATIVE;
+    data.supports_thinking  = true;
+    data.thinking_start_tag = "<think>";
+    data.thinking_end_tag   = "</think>";
+    data.preserved_tokens   = {
+        "<think>",
+        "</think>",
+        "<function",
+        "</function>",
+        "<param",
+        "</param>",
+        "<![CDATA[",
+        "]]>",
+    };
+    data.message_spans = common_chat_split_by_role(data.prompt, {
+        { "assistant", "<|im_start|>assistant\n" },
+        { "user",      "<|im_start|>user\n" },
+    });
+
+    const bool has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
+    const bool has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
+    const bool extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
+    const bool include_grammar     = has_response_format ||
+                                     (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
+
+    const std::string GEN_PROMPT  = "<|im_start|>assistant\n";
+    const std::string THINK_START = "<think>";
+    const std::string THINK_END   = "</think>";
+    const std::string FUNC_START  = "<function name=\"";
+    const std::string FUNC_END    = "</function>";
+    const std::string PARAM_START = "<param name=\"";
+    const std::string PARAM_END   = "</param>";
+    const std::string CDATA_START = "<![CDATA[";
+    const std::string CDATA_END   = "]]>";
+
+    if (inputs.has_continuation()) {
+        const auto & msg = inputs.continue_msg;
+
+        data.generation_prompt = GEN_PROMPT + THINK_START + "\n" + msg.reasoning_content;
+        if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
+            data.generation_prompt += "\n" + THINK_END + "\n\n" + msg.render_content();
+        }
+
+        data.prompt += data.generation_prompt;
+    }
+
+    auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
+        auto end = p.end();
+
+        auto gen_prefix = (!extract_reasoning && !inputs.enable_thinking && !data.generation_prompt.empty())
+            ? p.literal(data.generation_prompt)
+            : p.literal(GEN_PROMPT);
+
+        auto reasoning = p.eps();
+        if (extract_reasoning && inputs.enable_thinking) {
+            reasoning = p.optional(
+                p.optspace(THINK_START + "\n") +
+                p.reasoning(p.until(THINK_END)) +
+                p.optspace("\n" + THINK_END + "\n\n"));
+        } else if (extract_reasoning) {
+            // Thinking disabled with reasoning extraction requested: consume the empty
+            // <think>\n\n</think>\n\n block emitted by the generation prompt.
+            reasoning = p.optional(
+                p.literal(THINK_START) +
+                p.until(THINK_END) +
+                p.optspace("\n" + THINK_END + "\n\n"));
+        }
+
+        if (has_response_format) {
+            auto thinking_for_rf = (!extract_reasoning && inputs.enable_thinking)
+                ? p.optional(p.content(
+                      p.optspace(THINK_START + "\n") +
+                      p.until(THINK_END) +
+                      p.optspace("\n" + THINK_END + "\n\n")))
+                : reasoning;
+            auto response_format = p.rule("response-format",
+                p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)));
+            return gen_prefix + thinking_for_rf + p.space() + p.choice({
+                p.literal("```json") + p.space() + response_format + p.space() + p.literal("```"),
+                response_format,
+            }) + p.space() + end;
+        }
+
+        if (!has_tools || inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_NONE) {
+            return gen_prefix + reasoning + p.content(p.rest()) + end;
+        }
+
+        auto until_param_end = p.rule("until-param-end", p.until(PARAM_END));
+        auto until_cdata_end = p.rule("until-cdata-end", p.until(CDATA_END));
+
+        auto tool_choice = p.choice();
+        foreach_function(inputs.tools, [&](const json & tool) {
+            const auto & function = tool.at("function");
+            std::string  name     = function.at("name");
+            auto         params   = function.contains("parameters") ? function.at("parameters") : json::object();
+            const auto & props    = params.contains("properties") ? params.at("properties") : json::object();
+
+            auto schema_info = common_schema_info();
+            schema_info.resolve_refs(params);
+
+            common_peg_parser args_seq = p.eps();
+            if (!props.empty()) {
+                auto any_arg = p.choice();
+                for (const auto & [param_name, param_schema] : props.items()) {
+                    const bool is_string = schema_info.resolves_to_string(param_schema);
+
+                    auto arg_val = [&]() {
+                        if (is_string) {
+                            return p.choice({
+                                p.space() + p.literal(CDATA_START) +
+                                    p.tool_arg_string_value(until_cdata_end) +
+                                    p.literal(CDATA_END) + p.space(),
+                                p.tool_arg_string_value(until_param_end),
+                            });
+                        }
+                        auto json_val = p.tool_arg_json_value(p.schema(
+                            p.json(), "tool-" + name + "-arg-" + param_name + "-schema", param_schema, false));
+                        return p.choice({
+                            p.space() + p.literal(CDATA_START) + p.space() + json_val +
+                                p.space() + p.literal(CDATA_END) + p.space(),
+                            p.space() + json_val + p.space(),
+                        });
+                    }();
+
+                    auto arg = p.tool_arg(
+                        p.tool_arg_open(p.literal(PARAM_START) +
+                                        p.tool_arg_name(p.literal(param_name)) +
+                                        p.literal("\">")) +
+                        arg_val +
+                        p.tool_arg_close(p.literal(PARAM_END)));
+
+                    any_arg |= p.rule("tool-" + name + "-arg-" + param_name, arg);
+                }
+                args_seq = p.zero_or_more(any_arg + p.space());
+            }
+
+            auto func_parser = p.tool(
+                p.tool_open(p.literal(FUNC_START) + p.tool_name(p.literal(name)) + p.literal("\">")) +
+                p.space() + args_seq +
+                p.tool_close(p.literal(FUNC_END)));
+
+            tool_choice |= p.rule("tool-" + name, func_parser);
+        });
+
+        const bool require_tools = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+
+        common_peg_parser tool_calls = inputs.parallel_tool_calls
+            ? p.trigger_rule("tool-call", tool_choice + p.zero_or_more(p.space() + tool_choice) + p.space())
+            : p.trigger_rule("tool-call", tool_choice + p.space());
+
+        if (!require_tools) {
+            tool_calls = p.optional(tool_calls);
+        }
+
+        auto content_before_tools = p.content(p.until(FUNC_START));
+        return gen_prefix + reasoning + content_before_tools + tool_calls + end;
+    });
+
+    data.parser = parser.save();
+
+    if (include_grammar) {
+        data.grammar_lazy = !(has_response_format ||
+                              (has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED));
+        data.grammar = build_grammar([&](const common_grammar_builder & builder) {
+            foreach_function(inputs.tools, [&](const json & tool) {
+                const auto & function = tool.at("function");
+                auto         schema   = function.contains("parameters") ? function.at("parameters") : json::object();
+                builder.resolve_refs(schema);
+            });
+            if (has_response_format) {
+                auto schema = inputs.json_schema;
+                builder.resolve_refs(schema);
+            }
+            parser.build_grammar(builder, data.grammar_lazy);
+        });
+
+        if (data.grammar_lazy) {
+            data.grammar_triggers = {
+                { COMMON_GRAMMAR_TRIGGER_TYPE_WORD, FUNC_START },
+            };
+        }
+    }
+
+    return data;
+}
+
 namespace workaround {
 
 static void map_developer_role_to_system(json & messages) {
@@ -2239,10 +2443,15 @@ static void func_args_not_string(json & messages) {
                 if (tool_call.contains("function") && tool_call["function"].contains("arguments")) {
                     auto & args = tool_call["function"]["arguments"];
                     if (args.is_string()) {
-                        try {
-                            args = json::parse(args.get<std::string>());
-                        } catch (const std::exception & e) {
-                            throw std::runtime_error("Failed to parse tool call arguments as JSON: " + std::string(e.what()));
+                        const std::string arg_str = args.get<std::string>();
+                        if (trim_whitespace(arg_str).empty()) {
+                            args = json::object();
+                        } else {
+                            try {
+                                args = json::parse(arg_str);
+                            } catch (const std::exception & e) {
+                                throw std::runtime_error("Failed to parse tool call arguments as JSON: " + std::string(e.what()));
+                            }
                         }
                     }
                 }
@@ -2336,6 +2545,15 @@ std::optional<common_chat_params> common_chat_try_specialized_template(
         return common_chat_params_init_gemma4(tmpl, params);
     }
 
+    // MiniCPM5 format detection: XML <function name="..."><param name="...">...</param></function>
+    if (src.find("<function name=\"") != std::string::npos &&
+        src.find("<param name=\"") != std::string::npos &&
+        src.find("</param>") != std::string::npos &&
+        src.find("</function>") != std::string::npos) {
+        LOG_DBG("Using specialized template: MiniCPM5\n");
+        return common_chat_params_init_minicpm5(tmpl, params);
+    }
+
     return std::nullopt;
 }
 
@@ -2349,6 +2567,30 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
     const auto & caps            = tmpl.original_caps();
     params.messages              = render_message_to_json(inputs.messages, tmpl.original_caps());
     params.tool_choice           = inputs.tool_choice;
+    if (!inputs.tool_choice_name.empty()) {
+        if (!params.tools.is_array() || params.tools.empty()) {
+            throw std::invalid_argument("Invalid tool_choice: function '" + inputs.tool_choice_name + "' specified without 'tools'");
+        }
+        json selected_tool;
+        bool found = false;
+        for (const auto & tool : params.tools) {
+            if (tool.is_object() && tool.contains("function") && tool.at("function").is_object() &&
+                tool.at("function").value("name", std::string()) == inputs.tool_choice_name) {
+                selected_tool = tool;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            throw std::invalid_argument("Invalid tool_choice: function '" + inputs.tool_choice_name + "' not found in 'tools'");
+        }
+        // Keep all tools in prompt_tools so prompt rendering (and prefix KV cache) stays
+        // byte-for-byte identical when switching between tool_choice="auto" and a named tool,
+        // while narrowing grammar/parser generation to ONLY the requested function.
+        params.prompt_tools = params.tools;
+        params.tools        = json::array({ std::move(selected_tool) });
+        params.tool_choice  = COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+    }
     params.reasoning_format      = inputs.reasoning_format;
     params.enable_thinking       = inputs.enable_thinking;
     params.grammar               = inputs.grammar;
@@ -2460,8 +2702,9 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
 
         auto_params.supports_thinking = autoparser.reasoning.mode != autoparser::reasoning_mode::NONE;
         if (auto_params.supports_thinking) {
-            auto_params.thinking_start_tag = trim_whitespace(autoparser.reasoning.start);
-            auto_params.thinking_end_tag   = trim_whitespace(autoparser.reasoning.end);
+            auto_params.thinking_start_tag           = trim_whitespace(autoparser.reasoning.start);
+            auto_params.thinking_end_tag             = trim_whitespace(autoparser.reasoning.end);
+            auto_params.thinking_stripped_in_history = autoparser.reasoning.strips_history_start;
         }
         common_peg_arena arena;
         arena.load(auto_params.parser);

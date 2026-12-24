@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/layout_model_uncensored"
+    android:layout_width="wrap_content"
+    android:layout_height="32dp"
+    android:background="?attr/selectableItemBackgroundBorderless"
+    android:clickable="true"
+    android:focusable="true"
+    android:gravity="center_vertical"
+    android:minHeight="32dp"
+    android:orientation="horizontal"
+    android:paddingStart="4dp"
+    android:paddingEnd="4dp">
+
+    <TextView
+        android:id="@+id/tv_model_uncensored_label"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:fontFamily="sans-serif-medium"
+        android:includeFontPadding="false"
+        android:maxLines="1"
+        android:text="@string/model_uncensored_label"
+        android:textColor="@color/settings_text_secondary"
+        android:textSize="11.5sp" />
+
+    <FrameLayout
+        android:id="@+id/mini_switch_uncensored_track"
+        android:layout_width="34dp"
+        android:layout_height="20dp"
+        android:layout_marginStart="6dp"
+        android:background="@drawable/bg_mini_switch_track">
+
+        <View
+            android:id="@+id/mini_switch_uncensored_thumb"
+            android:layout_width="16dp"
+            android:layout_height="16dp"
+            android:layout_gravity="center_vertical|start"
+            android:layout_marginStart="2dp"
+            android:background="@drawable/bg_mini_switch_thumb"
+            android:elevation="1dp" />
+    </FrameLayout>
+</LinearLayout>

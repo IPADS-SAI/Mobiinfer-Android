@@ -3588,6 +3588,220 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .run();
     }
 
+    // MiniCPM5 tests - XML tool calls:
+    //   <function name="fn"><param name="p">val</param></function>
+    // with optional CDATA wrapping (<![CDATA[...]]>) and <think>\n...\n</think>\n\n reasoning.
+    {
+        auto tst = peg_tester("models/templates/MiniCPM5-15B-A2.5B.jinja", detailed_debug);
+
+        // Pure content (thinking OFF)
+        tst.test("Hello, world!\nWhat's up?")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .expect(message_assist)
+            .run();
+
+        // Pure content containing '<' with tools declared (must stay plain content)
+        tst.test("Use a < b and <div>tags</div> normally.")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .tools({ special_function_tool })
+            .expect_content("Use a < b and <div>tags</div> normally.")
+            .run();
+
+        // Thinking ON + pure content
+        tst.test("I'm\nthinking\n</think>\n\nHello, world!\nWhat's up?")
+            .enable_thinking(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .expect(message_assist_thoughts)
+            .run();
+
+        // Thinking ON + reasoning_format=NONE keeps <think> in content
+        tst.test("I'm\nthinking\n</think>\n\nHello, world!\nWhat's up?")
+            .enable_thinking(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_NONE)
+            .expect_content("<think>\nI'm\nthinking\n</think>\n\nHello, world!\nWhat's up?")
+            .run();
+
+        // Thinking OFF + reasoning_format=NONE strips empty synthetic <think>\n\n</think>\n\n
+        tst.test("Hello, world!\nWhat's up?")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_NONE)
+            .expect(message_assist)
+            .run();
+
+        // Single tool call, thinking OFF (integer param)
+        tst.test("<function name=\"special_function\"><param name=\"arg1\">1</param></function>")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .tools({ special_function_tool })
+            .expect(message_assist_call)
+            .run();
+
+        // Single tool call, thinking ON (string param)
+        tst.test(
+               "Let me check the time\n</think>\n\n"
+               "<function name=\"get_time\"><param name=\"city\">Tokyo</param></function>")
+            .enable_thinking(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .tools({ get_time_tool })
+            .expect(message_with_tool_calls_and_reasoning("get_time", R"({"city": "Tokyo"})", "Let me check the time"))
+            .run();
+
+        // Content before tool call + thinking ON
+        tst.test(
+               "Thinking about it\n</think>\n\n"
+               "Let me call the function.\n"
+               "<function name=\"special_function\"><param name=\"arg1\">1</param></function>")
+            .enable_thinking(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .tools({ special_function_tool })
+            .expect_reasoning("Thinking about it")
+            .expect_content("Let me call the function.")
+            .expect_tool_calls({
+                { "special_function", R"({"arg1": 1})", {} },
+            })
+            .run();
+
+        // CDATA-wrapped multi-line code parameter containing '<', '&', and newlines
+        tst.test(
+               "Writing the script\n</think>\n\n"
+               "<function name=\"python\"><param name=\"code\"><![CDATA[def check(a, b):\n"
+               "    return a < b && b > 0]]></param></function>")
+            .enable_thinking(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .tools({ python_tool })
+            .expect_reasoning("Writing the script")
+            .expect_tool_calls({
+                { "python", R"({"code": "def check(a, b):\n    return a < b && b > 0"})", {} },
+            })
+            .run();
+
+        // Multiple parallel tool calls + out-of-order optional/required parameters (thinking OFF)
+        tst.test(
+               "<function name=\"special_function_with_opt\">"
+               "<param name=\"arg2\">2</param>"
+               "<param name=\"arg1\">1</param>"
+               "</function>\n"
+               "<function name=\"get_time\"><param name=\"city\">Paris</param></function>")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .parallel_tool_calls(true)
+            .tools({ special_function_tool_with_optional_param, get_time_tool })
+            .expect_tool_calls({
+                { "special_function_with_opt", R"({"arg2": 2, "arg1": 1})", {} },
+                { "get_time", R"({"city": "Paris"})", {} },
+            })
+            .run();
+
+        // Tool call with array parameter (JSON-formatted) and trailing newline (lazy GBNF trailing space)
+        tst.test("<function name=\"todo_list\"><param name=\"todos\">[\"buy milk\",\"walk dog\"]</param></function>\n")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .tools({ todo_list })
+            .expect_tool_calls({
+                { "todo_list", R"({"todos": ["buy milk", "walk dog"]})", {} },
+            })
+            .run();
+
+        // tool_choice == REQUIRED (non-lazy GBNF)
+        tst.test("<function name=\"get_time\"><param name=\"city\">London</param></function>\n")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .tool_choice(COMMON_CHAT_TOOL_CHOICE_REQUIRED)
+            .tools({ get_time_tool })
+            .expect_tool_calls({
+                { "get_time", R"({"city": "London"})", {} },
+            })
+            .run();
+
+        // tool_choice == NONE with tools declared treats output as plain content
+        tst.test("<function name=\"get_time\"><param name=\"city\">London</param></function>")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .tool_choice(COMMON_CHAT_TOOL_CHOICE_NONE)
+            .tools({ get_time_tool })
+            .expect_content("<function name=\"get_time\"><param name=\"city\">London</param></function>")
+            .run();
+
+        // response_format + reasoning_format == NONE + enable_thinking == true
+        tst.test("Planning JSON\n</think>\n\n{\"name\": \"Alice\", \"age\": 30}")
+            .enable_thinking(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_NONE)
+            .json_schema(R"({"type": "object", "properties": {"name": {"type": "string"}, "age": {"type": "integer"}}, "required": ["name", "age"]})")
+            .expect_content("<think>\nPlanning JSON\n</think>\n\n{\"name\": \"Alice\", \"age\": 30}")
+            .run();
+
+        // CDATA containing literal '</param>'
+        tst.test("<function name=\"python\"><param name=\"code\"><![CDATA[s = \"</param>\"]]></param></function>")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .tools({ python_tool })
+            .expect_tool_calls({
+                { "python", R"({"code": "s = \"</param>\""})", {} },
+            })
+            .run();
+
+        // Non-CDATA string param containing literal ']]>'
+        tst.test("<function name=\"get_time\"><param name=\"city\">a]]>b</param></function>")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .tools({ get_time_tool })
+            .expect_tool_calls({
+                { "get_time", R"({"city": "a]]>b"})", {} },
+            })
+            .run();
+
+        // Empty string parameter <param name="city"></param>
+        tst.test("<function name=\"get_time\"><param name=\"city\"></param></function>")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .tools({ get_time_tool })
+            .expect_tool_calls({
+                { "get_time", R"({"city": ""})", {} },
+            })
+            .run();
+
+        // Multi-turn history with previous tool_calls must NOT duplicate <function> tags in prompt,
+        // and preserved_tokens must protect MiniCPM5 XML tool tags from special-token stripping.
+        {
+            auto tmpls = read_templates("models/templates/MiniCPM5-15B-A2.5B.jinja");
+            common_chat_templates_inputs inputs;
+            inputs.use_jinja = true;
+            inputs.enable_thinking = false;
+            inputs.tools = { get_time_tool };
+            common_chat_msg assist_call;
+            assist_call.role = "assistant";
+            assist_call.tool_calls = { { "get_time", R"({"city": "Tokyo"})", "call_1" } };
+            common_chat_msg tool_resp;
+            tool_resp.role = "tool";
+            tool_resp.content = "14:00 JST";
+            inputs.messages = { message_user, assist_call, tool_resp };
+            auto formatted = common_chat_templates_apply(tmpls.get(), inputs);
+            const std::string expected_xml = "<function name=\"get_time\"><param name=\"city\">Tokyo</param></function>";
+            const size_t first_pos = formatted.prompt.find(expected_xml);
+            assert_equals(true, first_pos != std::string::npos);
+            assert_equals(std::string::npos, formatted.prompt.find(expected_xml, first_pos + expected_xml.size()));
+
+            for (const std::string & tok : {
+                     std::string("<think>"),
+                     std::string("</think>"),
+                     std::string("<function"),
+                     std::string("</function>"),
+                     std::string("<param"),
+                     std::string("</param>"),
+                     std::string("<![CDATA["),
+                     std::string("]]>"),
+                 }) {
+                const bool found = std::find(
+                    formatted.preserved_tokens.begin(),
+                    formatted.preserved_tokens.end(),
+                    tok) != formatted.preserved_tokens.end();
+                assert_equals(true, found);
+            }
+        }
+    }
+
     // GLM-4.6 tests - format: <tool_call>function_name\n<arg_key>...</arg_key>\n<arg_value>...</arg_value>\n</tool_call>
     {
         auto tst = peg_tester("models/templates/GLM-4.6.jinja", detailed_debug);
@@ -5313,6 +5527,36 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_content("Hello, world!\nWhat's up?")
             .run();
     }
+    // Qwen4-35B-A3B non-thinking PEG parser regression (Issue #376)
+    {
+        auto tst = peg_tester("models/templates/Qwen4-35B-A3B.jinja", detailed_debug);
+
+        // enable_thinking = false: generation prompt already closes <think></think>;
+        // content must parse cleanly with empty reasoning in both streaming & non-streaming modes.
+        tst.test("Hello, world!\nWhat's up?")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist)
+            .run();
+
+        tst.test("Hello, world!\nWhat's up?")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_NONE)
+            .expect_content("<think></think>Hello, world!\nWhat's up?")
+            .run();
+
+        tst.test(
+               "<tool_call>\n"
+               "<function=special_function>\n"
+               "<parameter=arg1>\n1\n</parameter>\n"
+               "</function>\n"
+               "</tool_call>")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .tools({ special_function_tool })
+            .expect(message_assist_call)
+            .run();
+    }
 }
 
 static void test_template_generation_prompt() {
@@ -5453,6 +5697,25 @@ static void test_template_generation_prompt() {
         check(tmpls, continuation_content(),   "<｜Assistant｜><think>I'm thinking</think>Hello, ");
         check(tmpls, continuation_reasoning(), "<｜Assistant｜><think>I'm");
     }
+
+    // Issue #376: Qwen4-35B-A3B.jinja with enable_thinking=false must render
+    // "Reasoning effort is set to off." and close "<think></think>" in the generation prompt.
+    {
+        auto tmpls = read_templates("models/templates/Qwen4-35B-A3B.jinja");
+        check(tmpls, basic(), "<|im_start|>assistant\n<think>");
+
+        common_chat_templates_inputs non_thinking;
+        non_thinking.messages              = { system_msg, message_user };
+        non_thinking.add_generation_prompt = true;
+        non_thinking.enable_thinking       = false;
+        const auto params = common_chat_templates_apply(tmpls.get(), non_thinking);
+
+        assert_contains(params.prompt, "Reasoning effort is set to off.");
+        assert_contains(params.prompt, system_msg.content);
+        assert_contains(params.prompt, message_user.content);
+        assert_equals(std::string("<|im_start|>assistant\n<think></think>"), params.generation_prompt);
+        assert_ends_with(params.prompt, "<|im_start|>assistant\n<think></think>");
+    }
 }
 
 // Test the developer role to system workaround with a simple mock template
@@ -5571,6 +5834,109 @@ static void test_msg_diffs_compute() {
     }
 }
 
+static void test_agent_tool_choice_and_thinking_history() {
+    printf("[%s]\n", __func__);
+
+    // 1. Null-field resilience for OpenAI coding-agent message history
+    {
+        const json msgs_json = json::array({
+            {
+                {"role", "assistant"},
+                {"content", nullptr},
+                {"reasoning_content", nullptr},
+                {"tool_calls", json::array({
+                    {
+                        {"id", nullptr},
+                        {"type", "function"},
+                        {"function", {{"name", "get_status"}}}
+                    }
+                })}
+            },
+            {
+                {"role", "tool"},
+                {"tool_call_id", nullptr},
+                {"name", nullptr},
+                {"content", "ok"}
+            },
+            {
+                {"role", "assistant"},
+                {"content", "done"},
+                {"tool_calls", nullptr}
+            }
+        });
+        const auto parsed = common_chat_msgs_parse_oaicompat(msgs_json);
+        assert_equals(static_cast<size_t>(3), parsed.size());
+        assert_equals(static_cast<size_t>(1), parsed[0].tool_calls.size());
+        assert_equals(std::string("get_status"), parsed[0].tool_calls[0].name);
+        assert_equals(std::string("{}"), parsed[0].tool_calls[0].arguments);
+        assert_equals(std::string(""), parsed[0].reasoning_content);
+        assert_equals(std::string(""), parsed[1].tool_name);
+        assert_equals(std::string(""), parsed[1].tool_call_id);
+        assert_equals(static_cast<size_t>(0), parsed[2].tool_calls.size());
+    }
+
+    // 2. Qwen4-35B-A3B.jinja: history keeps <think></think> -> thinking_stripped_in_history == false,
+    //    AND named tool_choice preserves byte-for-byte identical prompt while narrowing grammar to ONLY that tool.
+    {
+        auto tmpls = read_templates("models/templates/Qwen4-35B-A3B.jinja");
+        common_chat_msg user_msg;
+        user_msg.role    = "user";
+        user_msg.content = "Check status";
+
+        common_chat_templates_inputs base_in;
+        base_in.messages         = { user_msg };
+        base_in.tools           = { special_function_tool, python_tool };
+        base_in.enable_thinking = true;
+        base_in.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+
+        const auto auto_params = common_chat_templates_apply(tmpls.get(), base_in);
+        assert_equals(true, auto_params.supports_thinking);
+        assert_equals(false, auto_params.thinking_stripped_in_history);
+
+        common_chat_templates_inputs named_in = base_in;
+        named_in.tool_choice      = COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+        named_in.tool_choice_name = "special_function";
+        const auto named_params = common_chat_templates_apply(tmpls.get(), named_in);
+
+        // Prompt must stay byte-for-byte identical (100% prefix KV cache reuse!)
+        assert_equals(auto_params.prompt, named_params.prompt);
+        assert_equals(false, named_params.grammar_lazy);
+        assert_equals(true, named_params.grammar.find("special_function") != std::string::npos);
+        assert_equals(true, named_params.grammar.find("python") == std::string::npos);
+
+        // Unknown function name must throw std::invalid_argument
+        common_chat_templates_inputs bad_in = base_in;
+        bad_in.tool_choice      = COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+        bad_in.tool_choice_name = "unknown_tool";
+        bool threw = false;
+        try {
+            (void) common_chat_templates_apply(tmpls.get(), bad_in);
+        } catch (const std::invalid_argument &) {
+            threw = true;
+        }
+        assert_equals(true, threw);
+    }
+
+    // 3. Qwen3.5-4B.jinja: strips <think>\n on historical assistant turns -> thinking_stripped_in_history == true
+    {
+        auto tmpls = read_templates("models/templates/Qwen3.5-4B.jinja");
+        common_chat_msg user_msg;
+        user_msg.role    = "user";
+        user_msg.content = "Check status";
+
+        common_chat_templates_inputs in;
+        in.messages         = { user_msg };
+        in.tools            = { special_function_tool };
+        in.enable_thinking  = true;
+        in.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+
+        const auto p = common_chat_templates_apply(tmpls.get(), in);
+        assert_equals(true, p.supports_thinking);
+        assert_equals(true, p.thinking_stripped_in_history);
+        assert_equals(std::string("<think>"), p.thinking_start_tag);
+    }
+}
+
 int main(int argc, char ** argv) {
     bool detailed_debug    = false;
     bool only_run_filtered = false;
@@ -5649,6 +6015,7 @@ int main(int argc, char ** argv) {
         test_tools_oaicompat_json_conversion();
         test_convert_responses_to_chatcmpl();
         test_developer_role_to_system_workaround();
+        test_agent_tool_choice_and_thinking_history();
         test_template_generation_prompt();
         test_template_output_peg_parsers(detailed_debug);
         std::cout << "\n[chat] All tests passed!" << '\n';

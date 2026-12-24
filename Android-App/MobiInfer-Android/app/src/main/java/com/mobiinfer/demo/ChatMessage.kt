@@ -24,7 +24,17 @@ sealed class ChatMessage {
         // Set on the bubble that produced an ImageResult (text-to-image mode
         // or the generate_image tool). Those turns never go to the LLM as a
         // bare question without an answer; see ImagePromptMarker.
-        val isImagePrompt: Boolean = false
+        val isImagePrompt: Boolean = false,
+        // Optional attached local document badge shown in the user bubble, plus
+        // the full XML-wrapped prompt text sent to the LLM / replayed in history
+        // so the bubble stays compact instead of rendering tens of thousands of chars.
+        val documentName: String? = null,
+        val documentMeta: String? = null,
+        val promptText: String? = null,
+        // True when this user turn failed before producing a valid reply (e.g. context
+        // overflow rejection) so it stays visible in the UI with its inline error notice
+        // without poisoning future history replays.
+        val excludeFromHistory: Boolean = false
     ) : ChatMessage()
 
     data class AiMessage(

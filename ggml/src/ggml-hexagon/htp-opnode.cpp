@@ -64,7 +64,9 @@ std::string htp_opnode::name() const {
     }
     if ((opcode == HTP_OP_MUL_MAT_ID || opcode == HTP_OP_MUL_MAT_ID_SLAB ||
          opcode == HTP_OP_MUL_MAT_ID_SLAB_N || opcode == HTP_OP_MUL_MAT_ID_CHUNKS) &&
-        params[15] == HTP_MM_VARIANT_SWIGLU_MMID && !fused.empty()) {
+        (params[15] == HTP_MM_VARIANT_SWIGLU_MMID ||
+         (opcode == HTP_OP_MUL_MAT_ID_SLAB_N && params[15] == HTP_MM_VARIANT_SWIGLU_MMID_COLOCATED)) &&
+        !fused.empty()) {
         return opcode == HTP_OP_MUL_MAT_ID_CHUNKS ? "SWIGLU+MUL_MAT_ID_CHUNKS"
              : opcode == HTP_OP_MUL_MAT_ID_SLAB_N ? "SWIGLU+MUL_MAT_ID_SLAB_N"
              : opcode == HTP_OP_MUL_MAT_ID_SLAB   ? "SWIGLU+MUL_MAT_ID_SLAB"
@@ -296,6 +298,10 @@ static std::string format_kernel_params(const htp_opnode & node) {
             case HTP_GET_ROWS_KERNEL_FLAT:       ktype_str = "flat";       break;
             case HTP_GET_ROWS_KERNEL_MEAN_POOL:  ktype_str = "mean-pool";  break;
             case HTP_GET_ROWS_KERNEL_EXPAND_ADD: ktype_str = "expand-add"; break;
+            case HTP_GET_ROWS_KERNEL_TRANSPOSE:  ktype_str = "transpose";  break;
+            case HTP_GET_ROWS_KERNEL_HEAD_SPLIT_F16:
+                ktype_str = (kparams->flags & HTP_GET_ROWS_FLAG_HEAD_SPLIT_CONCAT) ? "head-split-f16+cat" : "head-split-f16";
+                break;
         }
         snprintf(str, max_size, "%s nhvx %u vtcm %u", ktype_str, (unsigned int) kparams->n_hvx, (unsigned int) kparams->vtcm_size);
     } else if (htp_op_is_glu(node.opcode)) {

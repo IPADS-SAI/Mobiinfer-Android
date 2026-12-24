@@ -373,15 +373,19 @@ static int run_case(uint32_t n_tokens, uint32_t H, uint32_t n_batch) {
               (unsigned) n_tokens, i, dst_pipe[i], dst_nopipe[i]);
     }
 
-    // Check numerical accuracy vs scalar FP64 reference
+    // Check numerical accuracy vs scalar FP64 reference (with explicit NaN/Inf hard-fail)
     float max_attn_err = 0.0f;
     for (size_t i = 0; i < qkv_elms; ++i) {
+        CHECK(!isnan(dst_pipe[i]) && !isinf(dst_pipe[i]) && !isnan(ref_attn[i]),
+              "T=%u non-finite attn at %zu: got=%g ref=%g", (unsigned) n_tokens, i, dst_pipe[i], ref_attn[i]);
         float e = fabsf(dst_pipe[i] - ref_attn[i]);
         if (e > max_attn_err) max_attn_err = e;
     }
     float max_state_err = 0.0f;
     const float * s_out = dst_pipe + qkv_elms;
     for (size_t i = 0; i < state_elms; ++i) {
+        CHECK(!isnan(s_out[i]) && !isinf(s_out[i]) && !isnan(ref_state[i]),
+              "T=%u non-finite state at %zu: got=%g ref=%g", (unsigned) n_tokens, i, s_out[i], ref_state[i]);
         float e = fabsf(s_out[i] - ref_state[i]);
         if (e > max_state_err) max_state_err = e;
     }

@@ -45,6 +45,8 @@ inline void setup_env(int width, int ownership_group) {
     clear_moe_env();
     set_env("LLAMA_MOE_DECODE_WINDOW", std::to_string(width).c_str());
     set_env("LLAMA_MOE_DYNAMIC_WINDOW", "1");
+    // Force slot I/O even when this tiny model fits in the resident fast path.
+    set_env("LLAMA_MOE_DSP_SLOT_FASTPATH", "0");
     set_env("LLAMA_MOE_LOOKAHEAD_PREFETCH", "0");
     set_env("LLAMA_MOE_LOOKAHEAD_ADAPTIVE", "0");
     set_env("LLAMA_MOE_IO_THREADS", "2");

@@ -25,17 +25,26 @@ add_library(llama
             llama-kv-cache.cpp
             llama-kv-cache-iswa.cpp
             llama-kv-cache-dsa.cpp
+            llama-kv-snapshot-store.cpp
+            llama-kv-snapshot-store.h
             llama-memory.cpp
             llama-memory-hybrid.cpp
             llama-memory-hybrid-iswa.cpp
             llama-memory-hybrid-idx.cpp
             llama-memory-recurrent.cpp
             llama-mmap.cpp
+            llama-moe-bindings.h
+            llama-moe-compute.h
             llama-moe-env.cpp
             llama-moe-env.h
+            llama-moe-expert-roles.inc
             llama-moe-experts.cpp
             llama-moe-experts.h
-            llama-moe-evict.h
+            llama-moe-layout.h
+            llama-moe-model-spec.h
+            llama-moe-plan.h
+            llama-moe-route.h
+            llama-moe-step.h
             llama-moe-chunk-pager.cpp
             llama-moe-chunk-pager.h
             llama-moe-slot.cpp
@@ -52,6 +61,8 @@ add_library(llama
             llama-quant.cpp
             llama-qwen4-kv-streamer.cpp
             llama-qwen4-kv-streamer.h
+            llama-residual-proj.cpp
+            llama-residual-proj.h
             llama-sampler.cpp
             llama-thread-affinity.h
             llama-vocab.cpp

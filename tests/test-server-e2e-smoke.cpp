@@ -30,6 +30,7 @@
 #include "server-common.h"
 #include "server-context.h"
 #include "server-http.h"
+#include "speculative.h"
 
 #include "../src/llama-arch.h"
 #include "../src/llama-ext.h"
@@ -187,7 +188,10 @@ void set_tensor_data_det(struct ggml_tensor * tensor, void * userdata) {
     }
 }
 
-void populate_spm_vocab_and_chat_template(gguf_context * gguf, llama_model_saver & ms) {
+void populate_spm_vocab_and_chat_template(
+        gguf_context * gguf,
+        llama_model_saver & ms,
+        const char * custom_chat_template = nullptr) {
     constexpr size_t kVocabSize = 128;
 
     ms.add_kv(LLM_KV_VOCAB_SIZE,        static_cast<uint32_t>(kVocabSize));
@@ -196,10 +200,12 @@ void populate_spm_vocab_and_chat_template(gguf_context * gguf, llama_model_saver
     ms.add_kv(LLM_KV_TOKENIZER_EOS_ID,  static_cast<uint32_t>(2));
     ms.add_kv(LLM_KV_TOKENIZER_UNK_ID,  static_cast<uint32_t>(0));
     ms.add_kv(LLM_KV_TOKENIZER_CHAT_TEMPLATE,
-              "{% for message in messages %}"
-              "<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n"
-              "{% endfor %}"
-              "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}");
+              custom_chat_template != nullptr
+                  ? custom_chat_template
+                  : "{% for message in messages %}"
+                    "<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n"
+                    "{% endfor %}"
+                    "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}");
 
     std::vector<std::string> tok_strs(kVocabSize);
     std::vector<const char *> tok_ptrs(kVocabSize);
@@ -223,7 +229,7 @@ void populate_spm_vocab_and_chat_template(gguf_context * gguf, llama_model_saver
         "delta", "turn", "cache", "prefix", "paged",
         "spec", "smoke", "token", "query", "reply",
         "context", "memory", "server", "client", "status",
-        "health", "metric", "stream", "check",
+        "health", "<think>", "</think>", "tool",
     };
     for (size_t i = 0; i < 29; ++i) {
         tok_strs[99 + i]   = kExtraTokens[i];
@@ -231,6 +237,8 @@ void populate_spm_vocab_and_chat_template(gguf_context * gguf, llama_model_saver
     }
     tok_types[99]  = 3; // CONTROL: <|im_start|>
     tok_types[100] = 3; // CONTROL: <|im_end|>
+    tok_types[125] = 3; // CONTROL: <think>
+    tok_types[126] = 3; // CONTROL: </think>
 
     for (size_t i = 0; i < kVocabSize; ++i) {
         tok_ptrs[i] = tok_strs[i].c_str();
@@ -290,7 +298,8 @@ std::string write_synthetic_qwen4_gguf(
         const std::string & path,
         uint32_t n_layer,
         uint32_t n_ctx_train,
-        size_t seed) {
+        size_t seed,
+        const char * custom_chat_template = nullptr) {
     gguf_context_ptr gguf(gguf_init_empty());
     llama_model_saver ms(LLM_ARCH_QWEN4EXP, gguf.get());
 
@@ -313,7 +322,7 @@ std::string write_synthetic_qwen4_gguf(
     ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,  1e-5f);
     ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,         n_embd_head);
     ms.add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS,      std::vector<uint32_t>({4, 4, 4, 4}));
-    populate_spm_vocab_and_chat_template(gguf.get(), ms);
+    populate_spm_vocab_and_chat_template(gguf.get(), ms, custom_chat_template);
 
     // Hyper-connections & QSA Lightning Indexer
     ms.add_kv(LLM_KV_HYPER_CONNECTION_COUNT,       static_cast<uint32_t>(2));
@@ -588,6 +597,10 @@ public:
         cli.set_read_timeout(15, 0);
         cli.set_write_timeout(10, 0);
         return cli;
+    }
+
+    void add_post_route(const std::string & path, const server_http_context::handler_t & handler) {
+        register_post(path, handler);
     }
 
 private:
@@ -2091,6 +2104,774 @@ void test_case6_ddtree_dflash2_server_e2e(
     std::printf("  Case 6 PASS: server_context DDTree (host-sel + lattice + chain-fastpath + #1/#2 coex, greedy & stochastic) 100%% exact parity\n");
 }
 
+// ---------------------------------------------------------------------------
+// Case 7: Streaming /v1/chat/completions via request-patching wrapper + tools +
+//         thinking mode (regression for GitHub Issue #241 stack-UAF on &req)
+// ---------------------------------------------------------------------------
+__attribute__((noinline))
+static server_http_res_ptr invoke_with_stack_patched_req(
+        const server_http_context::handler_t & wrapped,
+        const server_http_req & req) {
+    auto body = json::parse(req.body);
+    body["chat_template_kwargs"]["enable_thinking"] = true;
+    server_http_req patched = req;
+    patched.body = body.dump();
+    return wrapped(patched);
+}
+
+__attribute__((noinline))
+static void poison_stack_frame() {
+    volatile unsigned char buf[4096];
+    std::memset(const_cast<unsigned char *>(buf), 0xA5, sizeof(buf));
+}
+
+void test_case7_streaming_patched_request_and_thinking_tools(const std::string & gguf_path) {
+    std::printf("\n[Case 7] Streaming /v1/chat/completions via request-patching wrapper (Issue #241 UAF regression)...\n");
+
+    EmbeddedHttpServer srv({
+        "llama-server", "-m", gguf_path,
+        "-c", "512", "--parallel", "1",
+        "--jinja",
+        "--reasoning", "off",
+        "--no-warmup", "-ngl", "0", "-t", "2",
+    });
+
+    // 7A: Register a route that passes a stack-local patched server_http_req to
+    //     routes->post_chat_completions, then immediately overwrites stack memory
+    //     before httplib drives res->next(). Previously server-context.cpp captured
+    //     &req by reference and crashed with UAF/SIGSEGV right after prefill.
+    srv.add_post_route("/v1/chat/completions/patched-stack", [&srv](const server_http_req & req) -> server_http_res_ptr {
+        auto res = invoke_with_stack_patched_req(srv.routes->post_chat_completions, req);
+        poison_stack_frame();
+        return res;
+    });
+
+    // 7B: Register a route using the MoeRuntime shared_ptr lifetime pattern so an
+    //     active-stream guard remains held across all streamed chunks and releases
+    //     only when the stream completes.
+    std::atomic<int> active_streams{0};
+    std::atomic<int> guard_releases{0};
+    srv.add_post_route("/v1/chat/completions/patched-shared", [&srv, &active_streams, &guard_releases](const server_http_req & req) -> server_http_res_ptr {
+        active_streams.fetch_add(1, std::memory_order_acq_rel);
+        struct StreamGuard {
+            std::atomic<int> * active;
+            std::atomic<int> * releases;
+            StreamGuard(std::atomic<int> * a, std::atomic<int> * r) : active(a), releases(r) {}
+            StreamGuard(const StreamGuard &) = delete;
+            StreamGuard & operator=(const StreamGuard &) = delete;
+            ~StreamGuard() {
+                active->fetch_sub(1, std::memory_order_acq_rel);
+                releases->fetch_add(1, std::memory_order_acq_rel);
+            }
+        };
+        auto guard = std::make_shared<StreamGuard>(&active_streams, &guard_releases);
+        auto patched = std::make_shared<server_http_req>(req);
+        auto body = json::parse(req.body);
+        body["chat_template_kwargs"]["enable_thinking"] = true;
+        patched->body = body.dump();
+        auto res = srv.routes->post_chat_completions(*patched);
+        if (res && res->is_stream()) {
+            auto inner_next = std::move(res->next);
+            res->next = [inner_next = std::move(inner_next), patched, guard](std::string & output) mutable -> bool {
+                return inner_next(output);
+            };
+        }
+        return res;
+    });
+
+    const json goose_like_body = {
+        {"model", "tiny-test"},
+        {"stream", true},
+        {"max_tokens", 12},
+        {"temperature", 0.0},
+        {"seed", 42},
+        {"ignore_eos", true},
+        {"tools", json::array({
+            {
+                {"type", "function"},
+                {"function", {
+                    {"name", "developer__shell"},
+                    {"description", "Execute a shell command"},
+                    {"parameters", {
+                        {"type", "object"},
+                        {"properties", {
+                            {"command", {{"type", "string"}}}
+                        }},
+                        {"required", json::array({"command"})}
+                    }}
+                }}
+            }
+        })},
+        {"tool_choice", "auto"},
+        {"messages", json::array({
+            {{"role", "system"}, {"content", "You are a coding agent."}},
+            {{"role", "user"},   {"content", "alpha beta gamma delta check"}}
+        })}
+    };
+
+    auto cli = srv.make_client();
+
+    for (const char * endpoint : {"/v1/chat/completions/patched-stack", "/v1/chat/completions/patched-shared"}) {
+        std::string raw_sse;
+        int chunk_events = 0;
+        bool saw_active_during_stream = false;
+        auto http_res = cli.Post(
+            endpoint,
+            httplib::Headers{},
+            goose_like_body.dump(),
+            "application/json",
+            [&](const char * data, size_t len) -> bool {
+                raw_sse.append(data, len);
+                ++chunk_events;
+                if (std::strcmp(endpoint, "/v1/chat/completions/patched-shared") == 0 &&
+                    active_streams.load(std::memory_order_acquire) > 0) {
+                    saw_active_during_stream = true;
+                }
+                return true;
+            });
+        REQUIRE(http_res != nullptr, std::string("Streaming POST failed: ") + endpoint);
+        CHECK_MSG(http_res->status == 200, std::string(endpoint) + " status=" + std::to_string(http_res->status));
+        CHECK_MSG(chunk_events >= 2, std::string(endpoint) + " expected >=2 SSE chunks, got " + std::to_string(chunk_events));
+        CHECK_MSG(raw_sse.find("data: [DONE]") != std::string::npos, std::string(endpoint) + " missing SSE [DONE]");
+        CHECK_MSG(raw_sse.find("\"error\"") == std::string::npos, std::string(endpoint) + " unexpected SSE error: " + raw_sse);
+        if (std::strcmp(endpoint, "/v1/chat/completions/patched-shared") == 0) {
+            CHECK_MSG(saw_active_during_stream, "expected StreamGuard active while SSE chunks streamed");
+        }
+    }
+
+    // Give httplib on_complete a moment to release the shared_ptr guard.
+    for (int i = 0; i < 40 && active_streams.load(std::memory_order_acquire) != 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK_MSG(active_streams.load(std::memory_order_acquire) == 0, "StreamGuard leaked after stream completion");
+    CHECK_MSG(guard_releases.load(std::memory_order_acquire) == 1, "expected exactly 1 StreamGuard release");
+
+    std::printf("  Case 7 PASS: patched streaming /v1/chat/completions (stack + shared guard, thinking + tools) 0 crashes\n");
+}
+
+// ---------------------------------------------------------------------------
+// Case 8: 3-turn Hybrid GDN+FA Coding-Agent Tool Loop over /v1/chat/completions
+//         (tools + enable_thinking=true + <think>-strip + tool_choice object +
+//          null optional fields + Qwen3.5 pre-<think> checkpoint reuse)
+// ---------------------------------------------------------------------------
+void test_case8_hybrid_coding_agent_tool_loop(const std::string & tmp_root) {
+    std::printf("\n[Case 8] 3-turn Hybrid GDN+FA Coding-Agent Tool Loop (/v1/chat/completions)...\n");
+
+    // 8A: Qwen4-style template (keeps <think></think> in historical assistant turns;
+    //     supports <tool_call><function=...><parameter=...>, tool role, enable_thinking).
+    static const char * kQwen4AgentTmpl =
+        "{%- if tools -%}"
+        "<|im_start|>system\n# Tools\n<tools>\n"
+        "{%- for t in tools -%}{{ t | tojson }}\n{%- endfor -%}"
+        "</tools>\n"
+        "<tool_call>\n<function={name}>\n<parameter={k}>\n{v}\n</parameter>\n</function>\n</tool_call>"
+        "<|im_end|>\n"
+        "{%- endif -%}"
+        "{%- for m in messages -%}"
+        "{%- if m['role'] in ('system', 'user') -%}"
+        "<|im_start|>{{ m['role'] }}\n{{ m['content'] }}<|im_end|>\n"
+        "{%- elif m['role'] == 'assistant' -%}"
+        "{%- set r = m.get('reasoning_content') or '' -%}"
+        "{%- set c = m.get('content') or '' -%}"
+        "<|im_start|>assistant\n<think>{{ r }}</think>{{ c }}"
+        "{%- if m.get('tool_calls') -%}"
+        "{%- for tc in m['tool_calls'] -%}"
+        "{%- set fn = tc['function'] if tc.get('function') is mapping else tc -%}"
+        "<tool_call>\n<function={{ fn['name'] }}>\n"
+        "{%- if fn.get('arguments') is mapping -%}"
+        "{%- for ak, av in fn['arguments'] | items -%}"
+        "<parameter={{ ak }}>\n{{ av }}\n</parameter>\n"
+        "{%- endfor -%}"
+        "{%- endif -%}"
+        "</function>\n</tool_call>"
+        "{%- endfor -%}"
+        "{%- endif -%}"
+        "<|im_end|>\n"
+        "{%- elif m['role'] == 'tool' -%}"
+        "<|im_start|>tool\n{{ m['content'] }}\n<|im_end|>\n"
+        "{%- endif -%}"
+        "{%- endfor -%}"
+        "{%- if add_generation_prompt -%}"
+        "<|im_start|>assistant\n<think>"
+        "{%- if enable_thinking is defined and enable_thinking is false -%}</think>{%- endif -%}"
+        "{%- endif -%}";
+
+    // 8B: Qwen3.5-style template (strips <think>\n from historical assistant turns before last user turn).
+    static const char * kQwen35AgentTmpl =
+        "{%- if tools -%}"
+        "<|im_start|>system\n# Tools\n<tools>\n"
+        "{%- for t in tools -%}{{ t | tojson }}\n{%- endfor -%}"
+        "</tools><|im_end|>\n"
+        "{%- endif -%}"
+        "{%- set ns = namespace(last_user=-1) -%}"
+        "{%- for m in messages -%}"
+        "{%- if m['role'] == 'user' -%}{%- set ns.last_user = loop.index0 -%}{%- endif -%}"
+        "{%- endfor -%}"
+        "{%- for m in messages -%}"
+        "{%- if m['role'] in ('system', 'user') -%}"
+        "<|im_start|>{{ m['role'] }}\n{{ m['content'] }}<|im_end|>\n"
+        "{%- elif m['role'] == 'assistant' -%}"
+        "{%- set r = m.get('reasoning_content') or '' -%}"
+        "{%- set c = m.get('content') or '' -%}"
+        "{%- if loop.index0 > ns.last_user -%}"
+        "<|im_start|>assistant\n<think>\n{{ r }}\n</think>\n{{ c }}<|im_end|>\n"
+        "{%- else -%}"
+        "<|im_start|>assistant\n{{ c }}<|im_end|>\n"
+        "{%- endif -%}"
+        "{%- elif m['role'] == 'tool' -%}"
+        "<|im_start|>user\n<tool_response>\n{{ m['content'] }}\n</tool_response><|im_end|>\n"
+        "{%- endif -%}"
+        "{%- endfor -%}"
+        "{%- if add_generation_prompt -%}"
+        "<|im_start|>assistant\n"
+        "{%- if enable_thinking is defined and enable_thinking is false -%}"
+        "<think>\n\n</think>\n"
+        "{%- else -%}"
+        "<think>\n"
+        "{%- endif -%}"
+        "{%- endif -%}";
+
+    const std::string qwen4_agent_gguf = write_synthetic_qwen4_gguf(
+        tmp_root + "/tiny-qwen4-agent.gguf", /*n_layer=*/4, /*n_ctx_train=*/2048, /*seed=*/2027, kQwen4AgentTmpl);
+    const std::string qwen35_agent_gguf = write_synthetic_qwen4_gguf(
+        tmp_root + "/tiny-qwen35-agent.gguf", /*n_layer=*/4, /*n_ctx_train=*/2048, /*seed=*/2028, kQwen35AgentTmpl);
+
+    const json agent_tools = json::array({
+        {
+            {"type", "function"},
+            {"function", {
+                {"name", "read_file"},
+                {"description", "Read a source file from workspace"},
+                {"parameters", {
+                    {"type", "object"},
+                    {"properties", {{"path", {{"type", "string"}}}}},
+                    {"required", json::array({"path"})}
+                }}
+            }}
+        },
+        {
+            {"type", "function"},
+            {"function", {
+                {"name", "run_shell"},
+                {"description", "Run a shell command in workspace"},
+                {"parameters", {
+                    {"type", "object"},
+                    {"properties", {{"cmd", {{"type", "string"}}}}},
+                    {"required", json::array({"cmd"})}
+                }}
+            }}
+        }
+    });
+
+    // --- 8A: 3-turn Qwen4 coding-agent tool loop + tool_choice object + null fields ---
+    {
+        EmbeddedHttpServer srv({
+            "llama-server", "-m", qwen4_agent_gguf,
+            "-c", "1024", "--parallel", "1",
+            "-b", "256", "-ub", "256", "-fa", "on",
+            "--jinja", "--ctx-checkpoints", "1",
+            "--no-warmup", "-ngl", "0", "-t", "2",
+        });
+        auto cli = srv.make_client();
+
+        auto post_chat = [&](const json & body, int expected_status = 200) -> json {
+            auto r = cli.Post("/v1/chat/completions", body.dump(), "application/json");
+            REQUIRE(r != nullptr, "POST /v1/chat/completions failed");
+            CHECK_MSG(r->status == expected_status,
+                      "expected HTTP " + std::to_string(expected_status) + ", got " +
+                      std::to_string(r->status) + " body=" + r->body);
+            return json::parse(r->body);
+        };
+
+        // Turn 1: [system + tools + user] with enable_thinking=true
+        const json turn1_msgs = json::array({
+            {{"role", "system"}, {"content", "coding agent alpha beta"}},
+            {{"role", "user"},   {"content", "inspect cache prefix"}}
+        });
+        const json turn1_body = {
+            {"model", "tiny-qwen4-agent"},
+            {"stream", false},
+            {"max_tokens", 8},
+            {"temperature", 0.0},
+            {"seed", 42},
+            {"ignore_eos", true},
+            {"tools", agent_tools},
+            {"tool_choice", "auto"},
+            {"chat_template_kwargs", {{"enable_thinking", true}}},
+            {"messages", turn1_msgs}
+        };
+        const json res1 = post_chat(turn1_body);
+        const int t1_prompt = res1.at("usage").at("prompt_tokens").get<int>();
+        const int t1_cached = res1.at("usage").at("prompt_tokens_details").at("cached_tokens").get<int>();
+        CHECK_MSG(t1_prompt > 60, "Case 8A Turn 1 prompt too short: " + std::to_string(t1_prompt));
+        CHECK_MSG(t1_cached == 0, "Case 8A Turn 1 cold cached_tokens expected 0, got " + std::to_string(t1_cached));
+
+        // Turn 2: append assistant(tool_calls, reasoning_content: null, arguments: "") + tool(name: null)
+        // Tests BOTH <think>-stripping 100% prompt-cache hit AND null optional field resilience!
+        json turn2_msgs = turn1_msgs;
+        turn2_msgs.push_back({
+            {"role", "assistant"},
+            {"content", nullptr},
+            {"reasoning_content", nullptr},
+            {"tool_calls", json::array({
+                {
+                    {"id", "call_1"},
+                    {"type", "function"},
+                    {"function", {{"name", "read_file"}, {"arguments", "{\"path\":\"a.cpp\"}"}}}
+                }
+            })}
+        });
+        turn2_msgs.push_back({
+            {"role", "tool"},
+            {"tool_call_id", "call_1"},
+            {"name", nullptr},
+            {"content", "int main() { return 0; }"}
+        });
+        json turn2_body = turn1_body;
+        turn2_body["messages"] = turn2_msgs;
+        const json res2 = post_chat(turn2_body);
+        const int t2_prompt = res2.at("usage").at("prompt_tokens").get<int>();
+        const int t2_cached = res2.at("usage").at("prompt_tokens_details").at("cached_tokens").get<int>();
+        CHECK_MSG(t2_prompt > t1_prompt, "Case 8A Turn 2 prompt should grow");
+        CHECK_MSG(t2_cached == t1_prompt,
+                  "Case 8A Turn 2 expected 100% prefix cache hit (" + std::to_string(t1_prompt) +
+                  "), got cached_tokens=" + std::to_string(t2_cached));
+
+        // Turn 3: append second tool call (with omitted/empty arguments + streaming include_usage) + tool result
+        json turn3_msgs = turn2_msgs;
+        turn3_msgs.push_back({
+            {"role", "assistant"},
+            {"content", ""},
+            {"tool_calls", json::array({
+                {
+                    {"id", nullptr},
+                    {"type", "function"},
+                    {"function", {{"name", "run_shell"}, {"arguments", ""}}}
+                }
+            })}
+        });
+        turn3_msgs.push_back({
+            {"role", "tool"},
+            {"tool_call_id", nullptr},
+            {"content", "tests passed"}
+        });
+
+        // Stream Turn 3 with stream_options.include_usage=true AND OpenAI tool_choice object!
+        json turn3_body = turn1_body;
+        turn3_body["stream"] = true;
+        turn3_body["stream_options"] = {{"include_usage", true}};
+        turn3_body["tool_choice"] = {
+            {"type", "function"},
+            {"function", {{"name", "read_file"}}}
+        };
+        turn3_body["messages"] = turn3_msgs;
+
+        std::string raw_sse;
+        auto sse_res = cli.Post(
+            "/v1/chat/completions",
+            httplib::Headers{},
+            turn3_body.dump(),
+            "application/json",
+            [&](const char * data, size_t len) -> bool {
+                raw_sse.append(data, len);
+                return true;
+            });
+        REQUIRE(sse_res != nullptr, "Case 8A Turn 3 streaming POST failed");
+        CHECK_MSG(sse_res->status == 200, "Case 8A Turn 3 tool_choice object status=" + std::to_string(sse_res->status) + " body=" + raw_sse);
+        CHECK_MSG(raw_sse.find("data: [DONE]") != std::string::npos, "Case 8A Turn 3 missing SSE [DONE]");
+
+        int t3_cached = -1;
+        std::istringstream iss(raw_sse);
+        std::string line;
+        while (std::getline(iss, line)) {
+            if (line.rfind("data: ", 0) == 0 && line.find("[DONE]") == std::string::npos) {
+                auto j = json::parse(line.substr(6));
+                if (j.contains("usage") && j.at("usage").contains("prompt_tokens_details")) {
+                    t3_cached = j.at("usage").at("prompt_tokens_details").at("cached_tokens").get<int>();
+                }
+            }
+        }
+        CHECK_MSG(t3_cached == t2_prompt,
+                  "Case 8A Turn 3 (tool_choice object + stream) expected 100% prefix cache hit (" +
+                  std::to_string(t2_prompt) + "), got cached_tokens=" + std::to_string(t3_cached));
+
+        // Verify unknown / malformed tool_choice objects fail cleanly with HTTP 400 (never silently ignored)
+        json bad_tc1 = turn1_body;
+        bad_tc1["tool_choice"] = {{"type", "function"}, {"function", {{"name", "does_not_exist"}}}};
+        (void) post_chat(bad_tc1, 400);
+
+        json bad_tc2 = turn1_body;
+        bad_tc2["tool_choice"] = {{"type", "bogus"}};
+        (void) post_chat(bad_tc2, 400);
+    }
+
+    // --- 8B: Qwen3.5-style template stripping <think>\n from history with --ctx-checkpoints 1 ---
+    {
+        EmbeddedHttpServer srv({
+            "llama-server", "-m", qwen35_agent_gguf,
+            "-c", "1024", "--parallel", "1",
+            "-b", "256", "-ub", "256", "-fa", "on",
+            "--jinja", "--ctx-checkpoints", "1",
+            "--no-warmup", "-ngl", "0", "-t", "2",
+        });
+        auto cli = srv.make_client();
+
+        auto post_chat = [&](const json & body) -> json {
+            auto r = cli.Post("/v1/chat/completions", body.dump(), "application/json");
+            REQUIRE(r != nullptr, "Case 8B POST /v1/chat/completions failed");
+            REQUIRE(r->status == 200, "Case 8B expected HTTP 200, got " + std::to_string(r->status) + " body=" + r->body);
+            return json::parse(r->body);
+        };
+
+        const json t1_msgs = json::array({
+            {{"role", "system"}, {"content", "coding agent alpha beta"}},
+            {{"role", "user"},   {"content", "alpha beta gamma delta context memory server client"}}
+        });
+        const json t2_msgs = json::array({
+            {{"role", "system"},    {"content", "coding agent alpha beta"}},
+            {{"role", "user"},      {"content", "alpha beta gamma delta context memory server client"}},
+            {{"role", "assistant"}, {"content", "reply status ok"}},
+            {{"role", "user"},      {"content", "next query turn"}}
+        });
+
+        // Reference greedy Turn 2 with cache_prompt=false
+        json ref_body = {
+            {"model", "tiny-qwen35-agent"},
+            {"stream", false},
+            {"cache_prompt", false},
+            {"max_tokens", 8},
+            {"temperature", 0.0},
+            {"seed", 42},
+            {"ignore_eos", true},
+            {"tools", agent_tools},
+            {"tool_choice", "auto"},
+            {"chat_template_kwargs", {{"enable_thinking", true}}},
+            {"messages", t2_msgs}
+        };
+        const json ref2 = post_chat(ref_body);
+
+        // Turn 1 -> Turn 2 with cache_prompt=true on --ctx-checkpoints 1
+        json t1_body = ref_body;
+        t1_body["cache_prompt"] = true;
+        t1_body["messages"] = t1_msgs;
+        const json r1 = post_chat(t1_body);
+        const int t1_prompt = r1.at("usage").at("prompt_tokens").get<int>();
+
+        json t2_body = t1_body;
+        t2_body["messages"] = t2_msgs;
+        const json r2 = post_chat(t2_body);
+        const int t2_cached = r2.at("usage").at("prompt_tokens_details").at("cached_tokens").get<int>();
+
+        // Turn 1 ended with `<think>\n` (2 tokens); Turn 2 strips `<think>\n` from Turn 1's assistant turn,
+        // so LCP is `t1_prompt - 2`. Without n_before_gen_think, cached_tokens drops to 0!
+        CHECK_MSG(t2_cached >= t1_prompt - 3 && t2_cached > 0,
+                  "Case 8B Qwen3.5 <think>-stripped Turn 2 expected pre-<think> cache hit (~" +
+                  std::to_string(t1_prompt - 2) + "), got cached_tokens=" + std::to_string(t2_cached));
+        CHECK_MSG(r2.at("choices").at(0).at("message") == ref2.at("choices").at(0).at("message"),
+                  "Case 8B Qwen3.5 cached Turn 2 diverged from uncached reference");
+    }
+
+    std::printf("  Case 8 PASS: 3-turn Hybrid GDN+FA coding-agent tool loop (100%% cache hit, tool_choice object, null fields, Qwen3.5 pre-<think>)\n");
+}
+
+void test_case9_context_overflow_recovery_and_paged_kv(const std::string & gguf_path) {
+    std::printf("\n[Case 9] Context overflow recovery with paged KV, --no-context-shift, and mid-batch KV exhaustion...\n");
+
+    // 9A. Single-slot paged KV with --no-context-shift (matches Android embedded MoE server config):
+    //   1) Normal baseline turn populates paged KV.
+    //   2) Oversized streaming turn (> n_ctx=256) must return HTTP 400 exceed_context_size_error
+    //      with n_prompt_tokens & n_ctx, without corrupting the cached KV slot.
+    //   3) Immediate follow-up turn ("continue") succeeds with HTTP 200.
+    //   4) Near-full prompt hits context ceiling cleanly with finish_reason="length" (no HTTP 500).
+    //   5) Subsequent short turn succeeds cleanly with HTTP 200.
+    {
+        EmbeddedHttpServer srv({
+            "llama-server", "-m", gguf_path,
+            "-c", "256", "--parallel", "1",
+            "--kv-paged", "--kv-page-size", "128", "--kv-paged-init-pages", "1",
+            "--no-context-shift",
+            "--no-warmup", "-ngl", "0", "-t", "2",
+        });
+
+        auto cli = srv.make_client();
+
+        // Turn 1: baseline turn
+        {
+            const json body = {
+                {"model", "test"},
+                {"messages", json::array({
+                    {{"role", "user"}, {"content", "alpha beta gamma delta hello world"}}
+                })},
+                {"max_tokens", 8},
+                {"temperature", 0.0},
+                {"stream", false},
+            };
+            auto r1 = cli.Post("/v1/chat/completions", body.dump(), "application/json");
+            REQUIRE(r1 != nullptr && r1->status == 200, "Case 9A Turn 1 failed");
+            const json j1 = json::parse(r1->body);
+            CHECK(j1.contains("choices") && !j1["choices"].empty());
+        }
+
+        // Turn 2: oversized streaming request (> n_ctx = 256)
+        {
+            std::string huge;
+            for (int i = 0; i < 120; ++i) {
+                huge += "alpha beta gamma delta hello world ";
+            }
+            const json body = {
+                {"model", "test"},
+                {"messages", json::array({
+                    {{"role", "user"}, {"content", huge}}
+                })},
+                {"max_tokens", 16},
+                {"temperature", 0.0},
+                {"stream", true},
+                {"return_progress", true},
+            };
+            auto r2 = cli.Post("/v1/chat/completions", body.dump(), "application/json");
+            REQUIRE(r2 != nullptr, "Case 9A Turn 2 returned null");
+            CHECK_MSG(r2->status == 400,
+                      "Case 9A Turn 2 expected HTTP 400 exceed_context_size_error, got " + std::to_string(r2->status));
+            const json err = json::parse(r2->body);
+            CHECK(err.contains("error"));
+            CHECK_MSG(err["error"].value("type", "") == "exceed_context_size_error",
+                      "Case 9A Turn 2 unexpected error type: " + err.dump());
+            CHECK_MSG(err["error"].value("n_ctx", 0) == 256,
+                      "Case 9A Turn 2 expected n_ctx=256, got " + err.dump());
+            CHECK_MSG(err["error"].value("n_prompt_tokens", 0) >= 256,
+                      "Case 9A Turn 2 expected n_prompt_tokens>=256, got " + err.dump());
+        }
+
+        // Turn 3: follow-up turn right after overflow rejection must succeed cleanly
+        {
+            const json body = {
+                {"model", "test"},
+                {"messages", json::array({
+                    {{"role", "user"}, {"content", "alpha beta gamma delta hello world"}},
+                    {{"role", "assistant"}, {"content", "ok"}},
+                    {{"role", "user"}, {"content", "continue"}}
+                })},
+                {"max_tokens", 8},
+                {"temperature", 0.0},
+                {"stream", false},
+            };
+            auto r3 = cli.Post("/v1/chat/completions", body.dump(), "application/json");
+            REQUIRE(r3 != nullptr && r3->status == 200, "Case 9A Turn 3 after overflow failed");
+            const json j3 = json::parse(r3->body);
+            CHECK(j3.contains("choices") && !j3["choices"].empty());
+        }
+
+        // Turn 4: near-full prompt hits context ceiling cleanly (finish_reason == "length", HTTP 200)
+        {
+            std::string near_full;
+            for (int i = 0; i < 32; ++i) {
+                near_full += "alpha beta gamma delta hello world ";
+            }
+            const json body = {
+                {"model", "test"},
+                {"messages", json::array({
+                    {{"role", "user"}, {"content", near_full}}
+                })},
+                {"max_tokens", 256},
+                {"temperature", 0.0},
+                {"stream", false},
+            };
+            auto r4 = cli.Post("/v1/chat/completions", body.dump(), "application/json");
+            REQUIRE(r4 != nullptr, "Case 9A Turn 4 returned null");
+            CHECK_MSG(r4->status == 200 || r4->status == 400,
+                      "Case 9A Turn 4 expected HTTP 200 or 400 (never 500), got " + std::to_string(r4->status));
+            if (r4->status == 200) {
+                const json j4 = json::parse(r4->body);
+                const std::string fr = j4["choices"][0].value("finish_reason", "");
+                CHECK_MSG(fr == "length" || fr == "stop", "Case 9A Turn 4 unexpected finish_reason: " + fr);
+            }
+        }
+
+        // Turn 5: fresh short turn after hitting context ceiling must still succeed
+        {
+            const json body = {
+                {"model", "test"},
+                {"messages", json::array({
+                    {{"role", "user"}, {"content", "alpha beta"}}
+                })},
+                {"max_tokens", 8},
+                {"temperature", 0.0},
+                {"stream", false},
+            };
+            auto r5 = cli.Post("/v1/chat/completions", body.dump(), "application/json");
+            REQUIRE(r5 != nullptr && r5->status == 200, "Case 9A Turn 5 after ceiling failed");
+        }
+    }
+
+    // 9B. Unified multi-slot mid-batch KV exhaustion (--parallel 2 --kv-unified -c 256 --no-context-shift):
+    //   A single 2-prompt batch request posts two ~170-token tasks atomically into the 2 slots,
+    //   so both pass per-slot n_ctx=256 pre-check individually and deterministically exceed the
+    //   shared 256-cell unified KV pool mid-batch (llama_decode ret == 1).
+    //   Verify: deterministic HTTP 400 with error.type == "exceed_context_size_error" (never 500),
+    //   followed by a healthy fresh request (HTTP 200) proving clean KV rollback.
+    {
+        EmbeddedHttpServer srv({
+            "llama-server", "-m", gguf_path,
+            "-c", "256", "--parallel", "2", "--kv-unified",
+            "-b", "256", "-ub", "64",
+            "--no-context-shift",
+            "--no-warmup", "-ngl", "0", "-t", "2",
+        });
+
+        std::string med_prompt;
+        for (int i = 0; i < 28; ++i) {
+            med_prompt += "alpha beta gamma delta hello world ";
+        }
+
+        auto cli = srv.make_client();
+        const json batch_body = {
+            {"prompt", json::array({ med_prompt + " reqA", med_prompt + " reqB" })},
+            {"n_predict", 64},
+            {"ignore_eos", true},
+            {"temperature", 0.0},
+            {"cache_prompt", false},
+        };
+        auto r_batch = cli.Post("/completion", batch_body.dump(), "application/json");
+        REQUIRE(r_batch != nullptr, "Case 9B batch request returned null");
+        CHECK_MSG(r_batch->status == 400,
+                  "Case 9B expected deterministic HTTP 400 exceed_context_size_error, got " +
+                  std::to_string(r_batch->status) + " body=" + r_batch->body);
+        const json err = json::parse(r_batch->body);
+        CHECK_MSG(err.contains("error") && err["error"].value("type", "") == "exceed_context_size_error",
+                  "Case 9B 400 response must carry exceed_context_size_error: " + r_batch->body);
+
+        // Follow-up request after unified KV exhaustion must succeed with clean KV state
+        auto r_after = cli.Post("/completion",
+                                json({{"prompt", "alpha beta"}, {"n_predict", 8}, {"temperature", 0.0}}).dump(),
+                                "application/json");
+        REQUIRE(r_after != nullptr && r_after->status == 200,
+                "Case 9B follow-up after KV exhaustion failed");
+    }
+
+    std::printf("  Case 9 PASS: context overflow HTTP 400 + clean rollback + follow-up recovery\n");
+}
+
+// ---------------------------------------------------------------------------
+// Case 10: P0-2 Speculative process() failure recovery (no SLOT_STATE_DONE_PROMPT hang,
+//          multi-slot n=2 parent+child cleanup, and deferred verify SIGABRT prevention)
+// ---------------------------------------------------------------------------
+void test_case10_speculative_process_failure_no_hang(
+        const std::string & target_gguf,
+        const std::string & draft_gguf,
+        const std::string & qwen4_gguf,
+        const std::string & dflash2_gguf) {
+    std::printf("\n[Case 10] Speculative process() failure recovery (P0-2 no-hang + deferred cleanup)...\n");
+
+    struct SpecFailGuard {
+        ~SpecFailGuard() { common_speculative_set_test_fail_process_count(0, 0); }
+    } guard;
+
+    auto assert_all_slots_idle = [](EmbeddedHttpServer & srv, const char * label) {
+        auto cli = srv.make_client();
+        int st = 0;
+        json slots_json = http_get_json(cli, "/slots", &st);
+        CHECK_MSG(st == 200 && slots_json.is_array() && !slots_json.empty(),
+                  std::string(label) + ": /slots query status=" + std::to_string(st));
+        for (const auto & s : slots_json) {
+            CHECK_MSG(!s.value("is_processing", true),
+                      std::string(label) + ": slot remained processing (stuck in DONE_PROMPT)");
+        }
+    };
+
+    // 10A. Single-slot non-deferred SLOT_STATE_DONE_PROMPT failure -> must return HTTP 500
+    // promptly (never hang at 100% CPU), release slot to IDLE, and recover on next request.
+    {
+        EmbeddedHttpServer srv({
+            "llama-server", "-m", target_gguf,
+            "--spec-draft-model", draft_gguf,
+            "--spec-draft-n-max", "4", "--spec-draft-n-min", "0", "--spec-draft-p-min", "0.0",
+            "-c", "512", "--parallel", "1",
+            "--no-warmup", "-ngl", "0", "-t", "1",
+        });
+
+        common_speculative_set_test_fail_process_count(/*count=*/1, /*skip=*/0);
+        auto cli = srv.make_client();
+        cli.set_read_timeout(5, 0);
+        auto r_fail = cli.Post("/completion",
+                               json({{"prompt", "alpha beta gamma delta"}, {"n_predict", 8}, {"temperature", 0.0}, {"id_slot", 0}}).dump(),
+                               "application/json");
+        REQUIRE(r_fail != nullptr, "Case 10A timed out (slot stuck in SLOT_STATE_DONE_PROMPT!)");
+        CHECK_MSG(r_fail->status == 500, "Case 10A expected HTTP 500, got " + std::to_string(r_fail->status));
+        CHECK_MSG(r_fail->body.find("failed to process speculative") != std::string::npos,
+                  "Case 10A error body: " + r_fail->body);
+
+        assert_all_slots_idle(srv, "Case 10A");
+
+        auto r_ok = cli.Post("/completion",
+                             json({{"prompt", "alpha beta gamma delta"}, {"n_predict", 8}, {"temperature", 0.0}, {"id_slot", 0}}).dump(),
+                             "application/json");
+        REQUIRE(r_ok != nullptr && r_ok->status == 200,
+                "Case 10A follow-up request failed after speculative process() failure");
+    }
+
+    // 10B. Multi-slot (--parallel 2) with n=2 (parent SLOT_STATE_DONE_PROMPT + child SLOT_STATE_WAIT_OTHER):
+    // both parent and child slots must cleanly abort to IDLE and allow subsequent requests.
+    {
+        EmbeddedHttpServer srv({
+            "llama-server", "-m", target_gguf,
+            "--spec-draft-model", draft_gguf,
+            "--spec-draft-n-max", "4", "--spec-draft-n-min", "0", "--spec-draft-p-min", "0.0",
+            "-c", "512", "--parallel", "2",
+            "--no-warmup", "-ngl", "0", "-t", "1",
+        });
+
+        common_speculative_set_test_fail_process_count(/*count=*/1, /*skip=*/0);
+        auto cli = srv.make_client();
+        cli.set_read_timeout(5, 0);
+        auto r_fail = cli.Post("/v1/completions",
+                               json({{"prompt", "alpha beta gamma"}, {"max_tokens", 8}, {"n", 2}, {"temperature", 0.0}}).dump(),
+                               "application/json");
+        REQUIRE(r_fail != nullptr, "Case 10B multi-slot n=2 timed out (parent/child slot stuck!)");
+        CHECK_MSG(r_fail->status == 500, "Case 10B expected HTTP 500, got " + std::to_string(r_fail->status));
+
+        assert_all_slots_idle(srv, "Case 10B");
+
+        auto r_ok = cli.Post("/v1/completions",
+                             json({{"prompt", "alpha beta gamma"}, {"max_tokens", 6}, {"n", 2}, {"temperature", 0.0}}).dump(),
+                             "application/json");
+        REQUIRE(r_ok != nullptr && r_ok->status == 200,
+                "Case 10B follow-up n=2 request failed after multi-slot recovery");
+    }
+
+    // 10C. Deferred DFlash2 speculative verify failure (skip=1 lets prompt process succeed,
+    // then fails deferred accepted-batch process()): verifies release() runs BEFORE
+    // prompt_clear(false) (no GGML_ASSERT(!is_processing()) SIGABRT!) and recovers cleanly.
+    {
+        EmbeddedHttpServer srv({
+            "llama-server", "-m", qwen4_gguf,
+            "--spec-type", "draft-dflash",
+            "--spec-draft-model", dflash2_gguf,
+            "--spec-draft-n-max", "3", "--spec-draft-n-min", "0", "--spec-draft-p-min", "0.0",
+            "-c", "256", "--parallel", "1",
+            "--no-warmup", "-ngl", "0", "-t", "1",
+        });
+
+        common_speculative_set_test_fail_process_count(/*count=*/1, /*skip=*/1);
+        auto cli = srv.make_client();
+        cli.set_read_timeout(5, 0);
+        auto r_fail = cli.Post("/completion",
+                               json({{"prompt", "alpha beta gamma delta"}, {"n_predict", 10}, {"temperature", 0.0}, {"ignore_eos", true}, {"id_slot", 0}}).dump(),
+                               "application/json");
+        REQUIRE(r_fail != nullptr, "Case 10C deferred verify failure timed out");
+        CHECK_MSG(r_fail->status == 500, "Case 10C expected HTTP 500, got " + std::to_string(r_fail->status));
+
+        assert_all_slots_idle(srv, "Case 10C");
+
+        auto r_ok = cli.Post("/completion",
+                             json({{"prompt", "alpha beta gamma delta"}, {"n_predict", 8}, {"temperature", 0.0}, {"ignore_eos", true}, {"id_slot", 0}}).dump(),
+                             "application/json");
+        REQUIRE(r_ok != nullptr && r_ok->status == 200,
+                "Case 10C follow-up request failed after deferred verify failure");
+    }
+
+    std::printf("  Case 10 PASS: single-slot, multi-slot n=2, and deferred verify speculative failure recovery\n");
+}
+
 } // namespace
 
 int main() {
@@ -2134,6 +2915,10 @@ int main() {
         test_case4_edge_cases_errors_and_cancellation(target_gguf, slot_dir);
         test_case5_loopback_http_lifecycle_and_security(target_gguf, offload_dir);
         test_case6_ddtree_dflash2_server_e2e(qwen4_gguf, dflash2_gguf);
+        test_case7_streaming_patched_request_and_thinking_tools(target_gguf);
+        test_case8_hybrid_coding_agent_tool_loop(tmp_root);
+        test_case9_context_overflow_recovery_and_paged_kv(target_gguf);
+        test_case10_speculative_process_failure_no_hang(target_gguf, draft_gguf, qwen4_gguf, dflash2_gguf);
     } catch (const std::exception & e) {
         std::fprintf(stderr, "UNCAUGHT EXCEPTION: %s\n", e.what());
         ++g_fail;

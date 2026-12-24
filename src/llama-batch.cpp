@@ -305,6 +305,8 @@ bool llama_batch_allocr::init(
             }
         }
     } else {
+        const bool allow_pos_gap = memory && memory->get_allow_pos_gap();
+
         for (uint32_t s = 0; s < n_seq_max; ++s) {
             if (seq_pos[s].empty()) {
                 continue;
@@ -315,7 +317,11 @@ bool llama_batch_allocr::init(
             if (p0 >= 0) {
                 bool ok = true;
 
-                if (seq_pos_min(s) != p0 + 1) {
+                if (allow_pos_gap) {
+                    if (seq_pos_min(s) <= p0) {
+                        ok = false;
+                    }
+                } else if (seq_pos_min(s) != p0 + 1) {
                     ok = false;
                 }
 
@@ -324,14 +330,15 @@ bool llama_batch_allocr::init(
                             "%s: the tokens of sequence %d in the input batch have inconsistent sequence positions:\n"
                             " - the last position stored in the memory module of the context (i.e. the KV cache) for sequence %d is X = %d\n"
                             " - the tokens for sequence %d in the input batch have a starting position of Y = %d\n"
-                            " it is required that the sequence positions remain consecutive: Y = X + 1\n",
-                            __func__, s, s, p0, s, seq_pos_min(s));
+                            " it is required that the sequence positions remain %s\n",
+                            __func__, s, s, p0, s, seq_pos_min(s),
+                            allow_pos_gap ? "strictly increasing: X < Y" : "consecutive: Y = X + 1");
 
                     return false;
                 }
             }
 
-            if (seq_pos_max(s) - seq_pos_min(s) + 1 > (int) seq_pos[s].size()) {
+            if (!allow_pos_gap && seq_pos_max(s) - seq_pos_min(s) + 1 > (int) seq_pos[s].size()) {
                 LLAMA_LOG_ERROR("%s: sequence %d positions are not continuous\n", __func__, s);
                 return false;
             }

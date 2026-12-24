@@ -34,6 +34,8 @@ enum htp_fa_kernel_type {
 
 // Multicore: gcd(n_kv_heads, N) teams own the KV heads, team members share the Q-blocks
 #define HTP_FA_FLAG_TEAM_SPLIT 0x01
+// Emit CLSM QSA stats [2*n_heads, B] F32 (p_sink, tanh(0.1 * lse_kv)) to dsts[1]
+#define HTP_FA_FLAG_QSA_STATS  0x02
 
 static inline void htp_fa_mdev_teams(uint32_t n_kv_heads, uint32_t mdev_count, bool head_split,
                                      uint32_t * n_teams, uint32_t * team_size) {
@@ -149,7 +151,9 @@ struct hmx_fa_vtcm_layout {
     size_t total_bytes;
 };
 
-#define FA_MAX_KV_BLOCKS 4096
+// Supports HVX (Bc=64) up to 1M (1,048,576) and HMX (Bc=128/256) up to 2M/4M tokens
+// while keeping hvx_fa_ddr_spad (~289 KiB at HTP_MAX_NHVX=8) strictly <= HTP_DDR_SPAD_SIZE (512 KiB).
+#define FA_MAX_KV_BLOCKS 16384
 
 // Build the VTCM layout.
 
@@ -157,7 +161,7 @@ static inline void hmx_fa_vtcm_layout_build(struct hmx_fa_vtcm_layout * L,
                                             size_t gqa_factor, size_t DK, size_t DV,
                                             size_t Br, size_t Bc, size_t n_hvx,
                                             bool pipeline, bool is_q_fp32,
-                                            bool has_sinks, size_t n_heads) {
+                                            bool has_mask, bool has_sinks, size_t n_heads) {
     const size_t g_br         = hex_align_up(gqa_factor * Br, HMX_FP16_TILE_N_ROWS);
     const size_t q_tile_size  = hex_align_up(g_br * DK   * sizeof(__fp16), HTP_FA_HMX_TILE_SIZE);
     const size_t o_tile_size  = hex_align_up(g_br * DV   * sizeof(__fp16), HTP_FA_HMX_TILE_SIZE);
@@ -176,9 +180,9 @@ static inline void hmx_fa_vtcm_layout_build(struct hmx_fa_vtcm_layout * L,
     const size_t v_dma_size   = hex_align_up(Bc * hex_round_up(DV * sizeof(__fp16), 128), 128);
     const size_t col_vec_size = hex_align_up(g_br * sizeof(float),  256);
     const size_t row_vec_size = hex_align_up(Bc   * sizeof(__fp16), 256);
-    const size_t m_line_size  = hex_align_up(Bc   * sizeof(__fp16), 128);
-    const size_t m_buf_slot   = hex_align_up(Br * m_line_size, 256);
-    const size_t m_buf_size   = m_buf_slot * HMX_FA_DMA_CACHE_SIZE;
+    const size_t m_line_size  = has_mask ? hex_align_up(Bc * sizeof(__fp16), 128) : 0;
+    const size_t m_buf_slot   = has_mask ? hex_align_up(Br * m_line_size, 256) : 0;
+    const size_t m_buf_size   = has_mask ? (m_buf_slot * HMX_FA_DMA_CACHE_SIZE) : 0;
     const size_t slopes_size  = hex_align_up(g_br * sizeof(__fp16), 128);
     const size_t sinks_size   = hex_round_up(n_heads * sizeof(float), 128);
 
@@ -228,7 +232,7 @@ static inline void hmx_fa_vtcm_layout_build(struct hmx_fa_vtcm_layout * L,
     VTCM_LAYOUT_ALLOC(off, off_l_vec,         col_vec_size);
     VTCM_LAYOUT_ALLOC(off, off_hmx_scales_id, 256);
     VTCM_LAYOUT_ALLOC(off, off_hmx_scales_qk, 256);
-    VTCM_LAYOUT_ALLOC(off, off_mask_buf,      m_buf_size);
+    VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_mask_buf, m_buf_size, has_mask);
     VTCM_LAYOUT_ALLOC(off, off_slopes,        slopes_size);
     VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_sinks, sinks_size, has_sinks);
 
@@ -251,9 +255,9 @@ static inline void hmx_fa_vtcm_layout_build(struct hmx_fa_vtcm_layout * L,
 }
 
 // Exact VTCM usage for a given (gqa_factor, DK, DV, Br, Bc) configuration.
-static inline size_t hmx_fa_compute_vtcm_usage(size_t gqa_factor, size_t DK, size_t DV, size_t Br, size_t Bc, size_t n_hvx, bool pipeline, bool is_q_fp32, bool has_sinks, size_t n_heads) {
+static inline size_t hmx_fa_compute_vtcm_usage(size_t gqa_factor, size_t DK, size_t DV, size_t Br, size_t Bc, size_t n_hvx, bool pipeline, bool is_q_fp32, bool has_mask, bool has_sinks, size_t n_heads) {
     struct hmx_fa_vtcm_layout L;
-    hmx_fa_vtcm_layout_build(&L, gqa_factor, DK, DV, Br, Bc, n_hvx, pipeline, is_q_fp32, has_sinks, n_heads);
+    hmx_fa_vtcm_layout_build(&L, gqa_factor, DK, DV, Br, Bc, n_hvx, pipeline, is_q_fp32, has_mask, has_sinks, n_heads);
     return L.total_bytes;
 }
 
@@ -331,6 +335,7 @@ static inline int hmx_fa_find_chunk_size(size_t * Br_out,
                                          size_t   vtcm_budget,
                                          size_t   n_hvx,
                                          bool     is_q_fp32,
+                                         bool     has_mask,
                                          bool     has_sinks,
                                          size_t   n_heads,
                                          size_t   q_split) {
@@ -339,16 +344,38 @@ static inline int hmx_fa_find_chunk_size(size_t * Br_out,
     const size_t bc_unit = HMX_FP16_TILE_N_COLS * 2;  // 64
     const bool   can_pipeline = (kv_len >= FA_MIN_KV_BLOCKS * bc_unit && n_hvx >= 2);
 
-    // Br_max: largest Br aligned to br_unit that does not exceed qo_len.
-    const size_t Br_max = qo_len >= br_unit ? hex_align_down(qo_len, br_unit) : br_unit;
+    // Br_max: for small decode/verify batches (qo_len <= 16), round UP to br_unit so
+    // non-aligned speculative verify batches (e.g. M=5..7 with G=8, br_unit=4 -> Br=8,
+    // or M=5,7 with G=16, br_unit=2 -> Br=6,8) fit in a single Q-block instead of
+    // scanning the entire KV cache twice. For larger prefill batches, keep align_down
+    // to preserve causal block-skipping granularity.
+    const size_t Br_max = (qo_len <= 16)
+        ? (qo_len > 0 ? hex_align_up(qo_len, br_unit) : br_unit)
+        : (qo_len >= br_unit ? hex_align_down(qo_len, br_unit) : br_unit);
 
     // Pipeline constraint: cap Bc so n_kv_blocks >= FA_MIN_KV_BLOCKS.
     // Only relax when kv_len is too short to form enough blocks.
     size_t Bc_limit     = can_pipeline ? hex_align_down(kv_len / FA_MIN_KV_BLOCKS, bc_unit) :
                                          (kv_len >= bc_unit ? hex_align_down(kv_len, bc_unit) : bc_unit);
+    // Conservative VTCM upper bound: Group A double-buffered K+V FP16 alone needs >= 2 * Bc * (DK + DV) * 2 B.
+    // Clamping Bc_limit here avoids thousands of futile iterations at 512K-1M kv_len without changing the optimum.
+    const size_t min_bytes_per_bc = (DK + DV) * sizeof(__fp16) * 2;
+    if (min_bytes_per_bc > 0) {
+        const size_t bc_vtcm_upper = hex_align_down(vtcm_budget / min_bytes_per_bc, bc_unit);
+        const size_t bc_cap        = bc_vtcm_upper >= bc_unit ? bc_vtcm_upper : bc_unit;
+        if (Bc_limit > bc_cap) {
+            Bc_limit = bc_cap;
+        }
+    }
     // For small-Q SWA-sized KV caches (qo_len <= 16, kv_len <= 2048), cap Bc at 256 for block-skipping granularity
     if (qo_len <= 16 && kv_len <= 2048 && Bc_limit > 256) {
         Bc_limit = 256;
+    }
+    // For small-Q masked decode/verify, cap Bc at 2048 so kv_rows <= 2048 stays on the
+    // fast 32-bit bitmask + pair-parallel HVX softmax path (n_c <= 32) across all HVX threads
+    // and keeps per-chunk mask footprint bounded for sparse compaction.
+    if (qo_len <= 16 && has_mask && Bc_limit > 2048) {
+        Bc_limit = 2048;
     }
     // Cost coefficients calibrated from profiling
     const size_t c_q_fixed    = 800;   // per-Q-block: q_load + epilogue o_update + o_norm + o_store
@@ -361,12 +388,12 @@ static inline int hmx_fa_find_chunk_size(size_t * Br_out,
     for (size_t Br = Br_max; Br >= br_unit; Br -= br_unit) {
         // Try all Bc candidates from Bc_limit down to bc_unit
         for (size_t Bc = Bc_limit; Bc >= bc_unit; Bc -= bc_unit) {
-            size_t vtcm_needed = hmx_fa_compute_vtcm_usage(gqa_factor, DK, DV, Br, Bc, n_hvx, can_pipeline, is_q_fp32, has_sinks, n_heads);
+            size_t vtcm_needed = hmx_fa_compute_vtcm_usage(gqa_factor, DK, DV, Br, Bc, n_hvx, can_pipeline, is_q_fp32, has_mask, has_sinks, n_heads);
             if (vtcm_needed <= vtcm_budget) {
                 // This Bc fits for this Br!
                 const size_t q_blocks       = (qo_len + Br - 1) / Br;
                 const size_t kv_blocks      = (kv_len + Bc - 1) / Bc;
-                const size_t actual_hvx     = (kv_blocks >= 3 && n_hvx >= 2) ? n_hvx : 1;
+                const size_t actual_hvx     = n_hvx;
                 const size_t n_rows_g       = Br * gqa_factor;
                 const size_t n_row_vec_cnt  = (n_rows_g + 63) / 64;
                 const size_t n_use          = n_row_vec_cnt < actual_hvx ? n_row_vec_cnt : actual_hvx;

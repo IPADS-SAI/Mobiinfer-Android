@@ -107,6 +107,37 @@ static inline void lid_prep_push_step(dma_queue * dma_q, const struct htp_lid_co
     }
 }
 
+static __attribute__((noinline)) void lid_prep_splat_step(
+        HVX_Vector * restrict q_sp,
+        uint8_t * restrict qh,
+        const uint8_t * restrict qs_slot,
+        const uint8_t * restrict ws_slot,
+        HVX_Vector * restrict w_dst,
+        size_t size_qs_row,
+        uint32_t D,
+        uint32_t ha,
+        uint32_t hb) {
+    for (uint32_t h = ha; h < hb; ++h) {
+        hvx_copy_f16_f32_aa(qh, qs_slot + (h - ha) * size_qs_row, D);
+
+        const HVX_Vector * restrict qv = (const HVX_Vector *) qh;
+        for (uint32_t d0 = 0; d0 < D; d0 += VLEN_FP16) {
+            const HVX_Vector v  = qv[d0 / VLEN_FP16];
+            const uint32_t   nd = MIN(VLEN_FP16, D - d0);
+            for (uint32_t j = 0; j < nd; ++j) {
+                *q_sp++ = hvx_vec_repl_f16(Q6_V_vror_VR(v, j * SIZEOF_FP16));
+            }
+        }
+    }
+
+    if (w_dst != NULL) {
+        const HVX_Vector * restrict wv = (const HVX_Vector *) ws_slot;
+        for (uint32_t h = ha; h < hb; ++h) {
+            w_dst[h] = hvx_vec_repl4(Q6_V_vror_VR(wv[h / VLEN_FP32], (h % VLEN_FP32) * SIZEOF_FP32));
+        }
+    }
+}
+
 // Splat every Q element (f16) and every head weight (f32) into a full vector.
 // Work is split over (token, head) pairs.
 static void lid_prep_thread(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
@@ -173,27 +204,9 @@ static void lid_prep_thread(const htp_thread_t * th, unsigned int nth, unsigned 
 
         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_A_PREP, (uint16_t) it);
 
-        HVX_Vector * restrict q_sp = (HVX_Vector *) lctx->spad_q + (t * n_head + ha) * D;
-        for (uint32_t h = ha; h < hb; ++h) {
-            hvx_copy_f16_f32_aa(qh, qs[slot] + (h - ha) * L->size_qs_row, D);
-
-            const HVX_Vector * restrict qv = (const HVX_Vector *) qh;
-            for (uint32_t d0 = 0; d0 < D; d0 += VLEN_FP16) {
-                const HVX_Vector v  = qv[d0 / VLEN_FP16];
-                const uint32_t   nd = MIN(VLEN_FP16, D - d0);
-                for (uint32_t j = 0; j < nd; ++j) {
-                    *q_sp++ = hvx_vec_repl_f16(Q6_V_vror_VR(v, j * SIZEOF_FP16));
-                }
-            }
-        }
-
-        if (w != NULL) {
-            const HVX_Vector * restrict wv    = (const HVX_Vector *) ws[slot];
-            HVX_Vector *       restrict w_dst = (HVX_Vector *) (lctx->spad_w + t * n_head * VLEN);
-            for (uint32_t h = ha; h < hb; ++h) {
-                w_dst[h] = hvx_vec_repl4(Q6_V_vror_VR(wv[h / VLEN_FP32], (h % VLEN_FP32) * SIZEOF_FP32));
-            }
-        }
+        HVX_Vector * q_sp  = (HVX_Vector *) lctx->spad_q + (t * n_head + ha) * D;
+        HVX_Vector * w_dst = (w != NULL) ? (HVX_Vector *) (lctx->spad_w + t * n_head * VLEN) : NULL;
+        lid_prep_splat_step(q_sp, qh, qs[slot], ws[slot], w_dst, L->size_qs_row, D, ha, hb);
 
         htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_A_PREP, (uint16_t) it);
 
@@ -294,19 +307,25 @@ static inline void lid_convert_row_f32_to_f16(uint8_t * row, uint32_t D) {
 }
 
 // Q8_0 gather transpose limits: tmp (two 64x64 scratch tiles) holds D / 2 pairs, gather offsets are 16 bit
+static __attribute__((noinline)) void lid_convert_block_f32_to_f16(uint8_t * k_buf, size_t row_stride, uint32_t nkv, uint32_t D) {
+    for (uint32_t r = 0; r < nkv; ++r) {
+        lid_convert_row_f32_to_f16(k_buf + r * row_stride, D);
+    }
+}
+
 static inline bool lid_q8_0_gather_ok(size_t row_size, uint32_t D) {
     return D <= 4 * HTP_LID_KV_BLOCK && (HTP_LID_KV_BLOCK - 1) * row_size + (D / QK8_0) * sizeof(block_q8_0) <= 32767;
 }
 
 // Transpose a raw Q8_0 kv block: one halfword gather reads q[d], q[d + 1] of all 64 rows, then split, widen to f16 and scale.
 // Lanes of missing rows hold stale data; they are not stored.
-static inline void lid_transpose_q8_0_gather(HVX_Vector * restrict kt,
-                                             HVX_Vector * restrict tmp,
-                                             HVX_Vector * restrict sc,
-                                             const uint8_t * restrict k_buf,
-                                             size_t row_size,
-                                             HVX_Vector offsets,
-                                             uint32_t D) {
+static __attribute__((noinline)) void lid_transpose_q8_0_gather(HVX_Vector * restrict kt,
+                                                                HVX_Vector * restrict tmp,
+                                                                HVX_Vector * restrict sc,
+                                                                const uint8_t * restrict k_buf,
+                                                                size_t row_size,
+                                                                uint32_t D) {
+    const HVX_Vector offsets = hvx_vec_gather_offsets_h(row_size);
     const uint32_t mu = HTP_LID_KV_BLOCK * row_size;
     for (uint32_t b = 0; b < D / QK8_0; ++b) {
         Q6_vgather_ARMVh(sc + b, (size_t) (k_buf + b * sizeof(block_q8_0)), mu, offsets);
@@ -336,7 +355,7 @@ static inline void lid_shuff_pass(HVX_Vector * restrict dst, const HVX_Vector * 
 }
 
 // 64x64 f16 transpose: each shuffle pass rotates the 12-bit (row, lane) index by one bit, six passes swap row and lane
-static inline void lid_transpose_64x64_f16(HVX_Vector * restrict dst,
+static __attribute__((noinline)) void lid_transpose_64x64_f16(HVX_Vector * restrict dst,
                                            const uint8_t * restrict src,
                                            size_t src_stride,
                                            uint32_t nkv,
@@ -439,7 +458,7 @@ static inline void lid_store_row(float * restrict o, HVX_VectorPair out, const u
 
 // One output row (token) of a kv block: sum_h relu(q_h . k) * w_h + mask
 // kt holds the K block transposed (one f16 vector of 64 kv per d), q_t holds the Q splats of the token.
-static inline void lid_compute_row(float * restrict o,
+static __attribute__((noinline)) void lid_compute_row(float * restrict o,
                                    const HVX_Vector * restrict q_t,
                                    const HVX_Vector * restrict w_t,
                                    const HVX_Vector * restrict kt,
@@ -497,7 +516,7 @@ static inline void lid_compute_row(float * restrict o,
 }
 
 // Same as lid_compute_row for two kv blocks at once: each Q splat load feeds both blocks
-static inline void lid_compute_row2(float * restrict o0,
+static __attribute__((noinline)) void lid_compute_row2(float * restrict o0,
                                     float * restrict o1,
                                     const HVX_Vector * restrict q_t,
                                     const HVX_Vector * restrict w_t,
@@ -513,56 +532,36 @@ static inline void lid_compute_row2(float * restrict o0,
     const bool unit_w = (flags & HTP_LID_FLAG_UNIT_WEIGHTS) != 0;
 
     uint32_t h = 0;
-    for (; h + 4 <= n_head; h += 4) {
+    for (; h + 2 <= n_head; h += 2) {
         const HVX_Vector * restrict q0 = q_t + h * D;
         const HVX_Vector * restrict q1 = q0 + D;
-        const HVX_Vector * restrict q2 = q1 + D;
-        const HVX_Vector * restrict q3 = q2 + D;
 
         HVX_VectorPair a0 = Q6_W_vzero();
         HVX_VectorPair a1 = Q6_W_vzero();
-        HVX_VectorPair a2 = Q6_W_vzero();
-        HVX_VectorPair a3 = Q6_W_vzero();
         HVX_VectorPair b0 = Q6_W_vzero();
         HVX_VectorPair b1 = Q6_W_vzero();
-        HVX_VectorPair b2 = Q6_W_vzero();
-        HVX_VectorPair b3 = Q6_W_vzero();
 
         for (uint32_t d = 0; d < D; ++d) {
             const HVX_Vector k0 = kt0[d];
             const HVX_Vector k1 = kt1[d];
             const HVX_Vector v0 = q0[d];
-            const HVX_Vector v1 = q1[d];
-            const HVX_Vector v2 = q2[d];
-            const HVX_Vector v3 = q3[d];
             a0 = lid_mpyacc(a0, k0, v0);
             b0 = lid_mpyacc(b0, k1, v0);
+            const HVX_Vector v1 = q1[d];
             a1 = lid_mpyacc(a1, k0, v1);
             b1 = lid_mpyacc(b1, k1, v1);
-            a2 = lid_mpyacc(a2, k0, v2);
-            b2 = lid_mpyacc(b2, k1, v2);
-            a3 = lid_mpyacc(a3, k0, v3);
-            b3 = lid_mpyacc(b3, k1, v3);
         }
 
         if (unit_w) {
             out0 = lid_head_acc_unit(out0, a0);
             out0 = lid_head_acc_unit(out0, a1);
-            out0 = lid_head_acc_unit(out0, a2);
-            out0 = lid_head_acc_unit(out0, a3);
             out1 = lid_head_acc_unit(out1, b0);
             out1 = lid_head_acc_unit(out1, b1);
-            out1 = lid_head_acc_unit(out1, b2);
-            out1 = lid_head_acc_unit(out1, b3);
         } else {
             out0 = lid_head_acc(out0, a0, w_t[h + 0]);
             out0 = lid_head_acc(out0, a1, w_t[h + 1]);
-            out0 = lid_head_acc(out0, a2, w_t[h + 2]);
-            out0 = lid_head_acc(out0, a3, w_t[h + 3]);
             out1 = lid_head_acc(out1, b0, w_t[h + 0]);
             out1 = lid_head_acc(out1, b1, w_t[h + 1]);
-            out1 = lid_head_acc(out1, b2, w_t[h + 2]);
-            out1 = lid_head_acc(out1, b3, w_t[h + 3]);
         }
     }
     for (; h < n_head; ++h) {
@@ -637,9 +636,8 @@ static void lid_compute_thread(const htp_thread_t * th, unsigned int nth, unsign
     HVX_Vector * kt_t1 = kt_t0 + HTP_LID_KV_BLOCK;
 
     // Q8_0: transpose by gather from the raw rows (sc: one vector of block scales per 32 d)
-    const bool       q8_g   = is_q8_0 && lid_q8_0_gather_ok(L->size_k_raw_row, D);
-    HVX_Vector *     sc     = kt_t1 + HTP_LID_KV_BLOCK;
-    const HVX_Vector g_offs = hvx_vec_gather_offsets_h(L->size_k_raw_row);
+    const bool   q8_g = is_q8_0 && lid_q8_0_gather_ok(L->size_k_raw_row, D);
+    HVX_Vector * sc   = kt_t1 + HTP_LID_KV_BLOCK;
 
     struct htp_thread_trace * tr    = th->trace;
     dma_queue *               dma_q = th->dma_q;
@@ -683,12 +681,10 @@ static void lid_compute_thread(const htp_thread_t * th, unsigned int nth, unsign
 
             htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_W_PREP, (uint16_t) (b + j));
             if (is_f32) {
-                for (uint32_t r = 0; r < nkv; ++r) {
-                    lid_convert_row_f32_to_f16(k_buf[j] + r * L->size_k_raw_row, D);
-                }
+                lid_convert_block_f32_to_f16(k_buf[j], L->size_k_raw_row, nkv, D);
             }
             if (q8_g) {
-                lid_transpose_q8_0_gather(kt[j], kt_t0, sc, k_buf[j], L->size_k_raw_row, g_offs, D);
+                lid_transpose_q8_0_gather(kt[j], kt_t0, sc, k_buf[j], L->size_k_raw_row, D);
             } else {
                 for (uint32_t d0 = 0; d0 < D; d0 += HTP_LID_KV_BLOCK) {
                     lid_transpose_64x64_f16(kt[j] + d0, k_buf[j] + d0 * sizeof(__fp16), L->size_k_raw_row, nkv, kt_t0, kt_t1);

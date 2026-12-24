@@ -104,6 +104,10 @@ bool common_speculative_process_rows(
         const llama_batch  & batch,
         const int32_t      * src_rows);
 
+// Test-only hook: after skipping `skip` calls, force the next `count` calls to
+// common_speculative_process[_rows]() to fail immediately (0 disables injection).
+void common_speculative_set_test_fail_process_count(int count, int skip = 0);
+
 // record a non-primary DDTree branch win for statistics reporting
 void common_speculative_ddtree_record_branch_win(common_speculative * spec);
 

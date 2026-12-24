@@ -6,12 +6,26 @@
 
 #include <nlohmann/json_fwd.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <set>
 
 struct server_context_impl; // private implementation
+class llama_kv_snapshot_store;
+
+struct server_kv_snapshot_stats {
+    uint64_t total_bytes = 0;
+    uint64_t max_bytes   = 0;
+    size_t   entry_count = 0;
+    size_t   max_entries = 0;
+    uint64_t hits        = 0;
+    uint64_t misses      = 0;
+    uint64_t saves       = 0;
+    uint64_t evictions   = 0;
+};
 
 struct server_context_meta {
     std::string build_info;
@@ -53,6 +67,34 @@ struct server_context_meta {
     uint64_t model_size;
 };
 
+struct server_deferred_mmproj_config {
+    std::string path;
+    bool        use_gpu          = true;
+    bool        allow_image      = true;
+    bool        allow_audio      = false;
+    int         image_min_tokens = -1;
+    int         image_max_tokens = -1;
+    int64_t     retry_timeout_ms = 60000;
+
+    // Optional hook invoked on the inference worker thread (when all slots are
+    // idle) right before mtmd_init_from_file(), e.g. to free elastic MoE headroom.
+    std::function<void(llama_context * ctx, bool is_cpu_fallback)> before_load;
+
+    // Optional hook invoked on the inference worker thread immediately after
+    // lazy mmproj initialization succeeds, receiving the effective use_gpu flag.
+    std::function<void(bool actual_use_gpu)> on_loaded;
+
+    // Optional custom loader override (primarily for host unit tests without a
+    // real mmproj GGUF). When unset, server_context loads `path` via mtmd_init_from_file().
+    struct custom_load_result {
+        bool        ok          = false;
+        bool        allow_image = false;
+        bool        allow_audio = false;
+        std::string error;
+    };
+    std::function<custom_load_result(llama_context * ctx, const std::string & path, bool use_gpu)> custom_loader;
+};
+
 struct server_context {
     std::unique_ptr<server_context_impl> impl;
 
@@ -65,6 +107,15 @@ struct server_context {
     bool load_model(common_params & params, std::chrono::steady_clock::time_point mmproj_retry_until = {});
     bool mmproj_load_failed() const;
 
+    // Register a deferred multimodal projector that stays unloaded during
+    // text-only startup while advertising multimodal capabilities in /v1/models
+    // and /props, loading on demand on the worker thread when the first
+    // multimodal request arrives. Call after load_model() and before
+    // server_routes::update_meta() / start_loop().
+    void set_deferred_mmproj(server_deferred_mmproj_config config);
+    bool has_deferred_mmproj() const;
+    bool is_mmproj_loaded() const;
+
     // this function will block main thread until termination
     void start_loop();
 
@@ -74,9 +125,16 @@ struct server_context {
     // wake an idle worker loop iteration so update_slots() runs on the owner thread
     void wakeup();
 
+    // wake all waiting response readers so stopping HTTP handlers can check should_stop() immediately
+    void wakeup_responses();
+
     // get the underlaying llama_context, can return nullptr if sleeping
     // not thread-safe, should only be used from the main thread
     llama_context * get_llama_context() const;
+
+    // get the underlying draft llama_context (if speculative draft is attached), or nullptr
+    // not thread-safe, should only be used from the main thread
+    llama_context * get_draft_context() const;
 
     // get a new response reader, used by CLI application
     server_response_reader get_response_reader();
@@ -88,6 +146,29 @@ struct server_context {
     // register a callback to be called when sleeping state changes
     // must be set before load_model() is called
     void on_sleeping_changed(std::function<void(bool)> callback);
+
+    // Per-instance decode-owner MoE pressure callback, consumed on the worker
+    // thread at the top of update_slots(). Pass nullptr to unregister.
+    using moe_pressure_owner_cb_t = void (*)(llama_context * ctx);
+    void set_moe_pressure_owner_cb(moe_pressure_owner_cb_t cb);
+
+    // Configure disk-backed LRU session KV snapshot persistence for long prompts.
+    void configure_kv_snapshot_store(
+            const std::string & snapshot_dir,
+            bool                enabled,
+            uint64_t            max_bytes   = 2560ULL * 1024ULL * 1024ULL,
+            size_t              max_entries = 8,
+            uint32_t            min_tokens  = 4096);
+
+    // Attach an externally owned, thread-safe llama_kv_snapshot_store + live enable flag.
+    void set_kv_snapshot_store(
+            std::shared_ptr<llama_kv_snapshot_store> store,
+            std::shared_ptr<std::atomic<bool>>       enabled_flag,
+            uint32_t                                 min_tokens = 4096);
+
+    void set_kv_snapshot_enabled(bool enabled);
+    server_kv_snapshot_stats get_kv_snapshot_stats() const;
+    void clear_kv_snapshots();
 };
 
 
@@ -134,6 +215,14 @@ struct server_routes {
     json get_model_info() const;
 
 private:
+    bool ensure_mmproj_loaded(
+            const std::function<bool()> & should_stop,
+            std::string & err_msg,
+            error_type & err_kind);
+    bool ensure_mmproj_for_chat_body(
+            const json & body,
+            const std::function<bool()> & should_stop,
+            std::unique_ptr<server_res_generator> & res);
     std::unique_ptr<server_res_generator> handle_completions_impl(
             const server_http_req & req,
             server_task_type type,

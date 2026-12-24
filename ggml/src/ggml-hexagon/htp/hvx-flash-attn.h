@@ -17,6 +17,11 @@ static inline HVX_Vector hvx_alibi_slopes(
     float m0,
     float m1
 ) {
+    // Compute scalar logf(m0)/logf(m1) before any HVX vector ops so no HVX registers
+    // are live across the libm calls.
+    const float ln_m0 = logf(m0);
+    const float ln_m1 = logf(m1);
+
     static const float ramp_32[32] __attribute__((aligned(128))) = {
         0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f,
         8.0f, 9.0f, 10.0f, 11.0f, 12.0f, 13.0f, 14.0f, 15.0f,
@@ -35,13 +40,13 @@ static inline HVX_Vector hvx_alibi_slopes(
     HVX_Vector v_h_minus = hvx_vec_sub_f32_f32(v_h, v_n_head_log2);
     HVX_Vector v_exp_m1 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(hvx_vec_splat_f32(2.0f), v_h_minus), hvx_vec_splat_f32(1.0f));
 
-    // Compute powers
-    HVX_Vector v_pow_m0 = hvx_vec_pow_const_base_f32(m0, v_exp_m0);
-    HVX_Vector v_pow_m1 = hvx_vec_pow_const_base_f32(m1, v_exp_m1);
-
-    // Select based on h < n_head_log2
-    HVX_VectorPred p_cond = Q6_Q_vcmp_gt_VsfVsf(v_n_head_log2, v_h); // v_n_head_log2 > v_h <=> h < n_head_log2
-    return Q6_V_vmux_QVV(p_cond, v_pow_m0, v_pow_m1);
+    // Select exponent and ln(base) first so hvx_vec_exp_f32_guard is evaluated only once
+    // (bit-identical to evaluating hvx_vec_pow_const_base_f32 for m0 and m1 separately).
+    HVX_VectorPred p_cond    = Q6_Q_vcmp_gt_VsfVsf(v_n_head_log2, v_h); // h < n_head_log2
+    HVX_Vector     v_exp     = Q6_V_vmux_QVV(p_cond, v_exp_m0, v_exp_m1);
+    HVX_Vector     v_ln_base = Q6_V_vmux_QVV(p_cond, hvx_vec_splat_f32(ln_m0), hvx_vec_splat_f32(ln_m1));
+    HVX_Vector     v_x       = hvx_vec_mul_f32_f32(v_exp, v_ln_base);
+    return hvx_vec_exp_f32_guard(v_x, hvx_vec_splat_f32(88.7228f), hvx_vec_splat_f32(INFINITY));
 }
 
 #endif /* HVX_FLASH_ATTN_H */

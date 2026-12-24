@@ -94,6 +94,9 @@ class ModelPrefsStoreTest {
         assertEquals("minicpm47_memory_budget_reload_pending", ModelPrefsStore.KEY_RUNTIME_RELOAD)
         assertEquals("context_size_tokens", ModelPrefsStore.KEY_CONTEXT_SIZE)
         assertEquals("moe_elastic_resize_enabled", ModelPrefsStore.KEY_ELASTIC_RESIZE)
+        assertEquals("xiaomi_elastic_default_v1_migrated", ModelPrefsStore.KEY_XIAOMI_ELASTIC_DEFAULT_MIGRATED)
+        assertEquals("xiaomi_npu_mmap_notice_shown", ModelPrefsStore.KEY_XIAOMI_NPU_MMAP_NOTICE_SHOWN)
+        assertEquals("legacy_snapdragon_compat_notice_shown", ModelPrefsStore.KEY_LEGACY_SNAPDRAGON_NOTICE_SHOWN)
         assertEquals("htp_dma_pacing_foreground_enabled", ModelPrefsStore.KEY_DMA_PACING)
         assertEquals("selected_model_id", ModelPrefsStore.KEY_SELECTED_MODEL)
         assertEquals("default_model_applied_id", ModelPrefsStore.KEY_DEFAULT_MODEL_APPLIED)
@@ -102,6 +105,159 @@ class ModelPrefsStoreTest {
         assertEquals("image_max_slice_nums", ModelPrefsStore.KEY_IMAGE_MAX_SLICE)
         assertEquals("image_scale_factor", ModelPrefsStore.KEY_IMAGE_SCALE_FACTOR)
         assertEquals("image_extra_owner", ModelPrefsStore.KEY_SHARED_EXTRA)
+    }
+
+    @Test
+    fun freshSm8850UsesElasticProfileOnlyAt16GbAndAbove() {
+        val gib = 1024L * 1024 * 1024
+        for (ram in listOf(14 * gib, 15596872L * 1024, 24 * gib)) {
+            val prefs = FakeSharedPreferences()
+            ModelPrefsStore.seedDeviceDefaults(prefs, "SM8850", ram)
+            assertEquals(11200, ModelPrefsStore.getMemoryBudgetMb(prefs, 12800))
+            assertTrue(ModelPrefsStore.isElasticResizeEnabled(prefs))
+            assertEquals(16384, ModelPrefsStore.getContextSize(prefs, 16384))
+        }
+        for ((soc, ram) in listOf("SM8850" to 12 * gib, "SM8750" to 16 * gib, "" to 24 * gib)) {
+            val prefs = FakeSharedPreferences()
+            ModelPrefsStore.seedDeviceDefaults(prefs, soc, ram)
+            assertTrue(prefs.data.isEmpty())
+        }
+    }
+
+    @Test
+    fun deviceDefaultsNeverOverwriteExistingPreferences() {
+        val prefs = FakeSharedPreferences()
+        prefs.data[ModelPrefsStore.KEY_MEMORY_BUDGET_V2_MB] = 8200
+        ModelPrefsStore.seedDeviceDefaults(prefs, "SM8850", 16L shl 30)
+        assertEquals(8200, ModelPrefsStore.getMemoryBudgetMb(prefs, 12800))
+        assertTrue(ModelPrefsStore.isElasticResizeEnabled(prefs))
+        ModelPrefsStore.setElasticResizeEnabled(prefs, false)
+        ModelPrefsStore.seedDeviceDefaults(prefs, "SM8850", 16L shl 30)
+        assertFalse(ModelPrefsStore.isElasticResizeEnabled(prefs))
+    }
+
+    @Test
+    fun xiaomiFamilyDevicesDefaultElasticResizeOffAndMigrateOnce() {
+        for ((mfr, brand) in listOf(
+            "Xiaomi" to "Xiaomi",
+            "Xiaomi" to "Redmi",
+            "Xiaomi" to "POCO",
+            "blackshark" to "BlackShark",
+            "  XIAOMI " to "redmi",
+        )) {
+            assertTrue("Expected Xiaomi match for $mfr/$brand", ModelPrefsStore.isXiaomiDevice(mfr, brand))
+            assertFalse(ModelPrefsStore.defaultElasticResizeEnabled(mfr, brand))
+            val fresh = FakeSharedPreferences()
+            assertFalse(ModelPrefsStore.isElasticResizeEnabled(fresh, mfr, brand))
+        }
+
+        for ((mfr, brand) in listOf(
+            "OnePlus" to "OnePlus",
+            "vivo" to "vivo",
+            "nubia" to "nubia",
+            "samsung" to "samsung",
+            "OPPO" to "OPPO",
+            "Google" to "google",
+            "" to "",
+        )) {
+            assertFalse("Unexpected Xiaomi match for $mfr/$brand", ModelPrefsStore.isXiaomiDevice(mfr, brand))
+            assertTrue(ModelPrefsStore.defaultElasticResizeEnabled(mfr, brand))
+        }
+
+        // Fresh Xiaomi SM8850 16GB still gets the 11200 MB budget, with elastic disabled.
+        val xiaomiFresh = FakeSharedPreferences()
+        ModelPrefsStore.seedDeviceDefaults(xiaomiFresh, "SM8850", 16L shl 30, "Xiaomi", "Xiaomi")
+        assertEquals(11200, ModelPrefsStore.getMemoryBudgetMb(xiaomiFresh, 12800))
+        assertFalse(ModelPrefsStore.isElasticResizeEnabled(xiaomiFresh, "Xiaomi", "Xiaomi"))
+        assertEquals(11200, ModelPrefsStore.getEffectiveMemoryBudgetMb(xiaomiFresh, 12800, "Xiaomi", "Xiaomi"))
+
+        // Fresh Xiaomi non-SM8850 without stored key uses manual budget and does not mark reload on false.
+        val xiaomiNoKey = FakeSharedPreferences()
+        assertFalse(ModelPrefsStore.isElasticResizeEnabled(xiaomiNoKey, "Xiaomi", "POCO"))
+        assertEquals(10200, ModelPrefsStore.getEffectiveMemoryBudgetMb(xiaomiNoKey, 12800, "Xiaomi", "POCO"))
+        ModelPrefsStore.consumeRuntimeReloadPending(xiaomiNoKey)
+        ModelPrefsStore.setElasticResizeEnabled(xiaomiNoKey, false, "Xiaomi", "POCO")
+        assertFalse(ModelPrefsStore.consumeRuntimeReloadPending(xiaomiNoKey))
+
+        // Existing Xiaomi user upgrading from a release with elastic=true is migrated off once.
+        val xiaomiUpgrade = FakeSharedPreferences()
+        xiaomiUpgrade.data[ModelPrefsStore.KEY_ELASTIC_RESIZE] = true
+        ModelPrefsStore.migrateXiaomiElasticDefaultIfNeeded(xiaomiUpgrade, "Xiaomi", "Redmi")
+        assertFalse(ModelPrefsStore.isElasticResizeEnabled(xiaomiUpgrade, "Xiaomi", "Redmi"))
+        assertEquals(true, xiaomiUpgrade.data[ModelPrefsStore.KEY_XIAOMI_ELASTIC_DEFAULT_MIGRATED])
+
+        // Manual opt-in after migration is preserved across subsequent launches and switches to elastic ceiling.
+        ModelPrefsStore.setElasticResizeEnabled(xiaomiUpgrade, true, "Xiaomi", "Redmi")
+        assertTrue(ModelPrefsStore.consumeRuntimeReloadPending(xiaomiUpgrade))
+        ModelPrefsStore.migrateXiaomiElasticDefaultIfNeeded(xiaomiUpgrade, "Xiaomi", "Redmi")
+        assertTrue(ModelPrefsStore.isElasticResizeEnabled(xiaomiUpgrade, "Xiaomi", "Redmi"))
+        assertEquals(12800, ModelPrefsStore.getEffectiveMemoryBudgetMb(xiaomiUpgrade, 12800, "Xiaomi", "Redmi"))
+
+        // Non-Xiaomi devices are untouched by the migration helper.
+        val nonXiaomi = FakeSharedPreferences()
+        nonXiaomi.data[ModelPrefsStore.KEY_ELASTIC_RESIZE] = true
+        ModelPrefsStore.migrateXiaomiElasticDefaultIfNeeded(nonXiaomi, "OnePlus", "OnePlus")
+        assertTrue(ModelPrefsStore.isElasticResizeEnabled(nonXiaomi, "OnePlus", "OnePlus"))
+        assertFalse(nonXiaomi.data.containsKey(ModelPrefsStore.KEY_XIAOMI_ELASTIC_DEFAULT_MIGRATED))
+    }
+
+    @Test
+    fun xiaomiFirstLaunchNpuMmapNoticeShowsOnceOnlyOnXiaomiFamily() {
+        val xiaomi = FakeSharedPreferences()
+        assertTrue(ModelPrefsStore.shouldShowXiaomiNpuMmapNotice(xiaomi, "Xiaomi", "Xiaomi"))
+        assertTrue(ModelPrefsStore.shouldShowXiaomiNpuMmapNotice(xiaomi, "Xiaomi", "Redmi"))
+        assertTrue(ModelPrefsStore.shouldShowXiaomiNpuMmapNotice(xiaomi, "Xiaomi", "POCO"))
+        assertTrue(ModelPrefsStore.shouldShowXiaomiNpuMmapNotice(xiaomi, "blackshark", "BlackShark"))
+
+        ModelPrefsStore.markXiaomiNpuMmapNoticeShown(xiaomi)
+        assertFalse(ModelPrefsStore.shouldShowXiaomiNpuMmapNotice(xiaomi, "Xiaomi", "Xiaomi"))
+        assertFalse(ModelPrefsStore.shouldShowXiaomiNpuMmapNotice(xiaomi, "Xiaomi", "Redmi"))
+
+        val nonXiaomi = FakeSharedPreferences()
+        assertFalse(ModelPrefsStore.shouldShowXiaomiNpuMmapNotice(nonXiaomi, "OnePlus", "OnePlus"))
+        assertFalse(ModelPrefsStore.shouldShowXiaomiNpuMmapNotice(nonXiaomi, "vivo", "vivo"))
+        assertFalse(ModelPrefsStore.shouldShowXiaomiNpuMmapNotice(nonXiaomi, "nubia", "nubia"))
+        assertFalse(ModelPrefsStore.shouldShowXiaomiNpuMmapNotice(nonXiaomi, "", ""))
+    }
+
+    @Test
+    fun legacySnapdragonNoticeDetectsGen1ToGen3OnlyAndShowsOnce() {
+        val expected = listOf(
+            "SM8450" to ModelPrefsStore.LegacySnapdragonChip.SD_8_GEN_1,
+            "sm8450-ab" to ModelPrefsStore.LegacySnapdragonChip.SD_8_GEN_1,
+            "SM8475" to ModelPrefsStore.LegacySnapdragonChip.SD_8_PLUS_GEN_1,
+            "SM8475P" to ModelPrefsStore.LegacySnapdragonChip.SD_8_PLUS_GEN_1,
+            "SM8550" to ModelPrefsStore.LegacySnapdragonChip.SD_8_GEN_2,
+            "QTI SM8550-AC" to ModelPrefsStore.LegacySnapdragonChip.SD_8_GEN_2,
+            "SM8635" to ModelPrefsStore.LegacySnapdragonChip.SD_8S_GEN_3,
+            "SM8650" to ModelPrefsStore.LegacySnapdragonChip.SD_8_GEN_3,
+            "SM8650-QRD" to ModelPrefsStore.LegacySnapdragonChip.SD_8_GEN_3,
+        )
+        for ((soc, chip) in expected) {
+            assertEquals("Expected $chip for $soc", chip, ModelPrefsStore.detectLegacySnapdragonChip(soc))
+            val fresh = FakeSharedPreferences()
+            assertTrue("Should show notice on $soc", ModelPrefsStore.shouldShowLegacySnapdragonNotice(fresh, soc))
+            ModelPrefsStore.markLegacySnapdragonNoticeShown(fresh)
+            assertFalse("Should not reshow after ack on $soc", ModelPrefsStore.shouldShowLegacySnapdragonNotice(fresh, soc))
+        }
+
+        for (soc in listOf(
+            "SM8750",
+            "SM8750-AB",
+            "SM8850",
+            "SM8975",
+            "SM85500",
+            "XSM8650",
+            "MT6991",
+            "Exynos 2400",
+            "Tensor G4",
+            "",
+            "   ",
+        )) {
+            assertEquals("Unexpected legacy match for $soc", null, ModelPrefsStore.detectLegacySnapdragonChip(soc))
+            val fresh = FakeSharedPreferences()
+            assertFalse("Should not show notice on $soc", ModelPrefsStore.shouldShowLegacySnapdragonNotice(fresh, soc))
+        }
     }
 
     @Test
@@ -284,12 +440,23 @@ class ModelPrefsStoreTest {
     @Test
     fun contextSizeElasticResizeAndDmaPacingRoundTrip() {
         val prefs = FakeSharedPreferences()
-        assertEquals(ModelPrefsStore.DEFAULT_CONTEXT_SIZE, ModelPrefsStore.getContextSize(prefs, 32768))
-        assertFalse(ModelPrefsStore.isElasticResizeEnabled(prefs))
+        assertEquals(16384, ModelPrefsStore.getContextSize(prefs, 32768))
+        assertEquals(4096, ModelPrefsStore.getContextSize(prefs, 4096))
+        assertTrue(ModelPrefsStore.isElasticResizeEnabled(prefs))
         assertFalse(ModelPrefsStore.isForegroundDmaPacingEnabled(prefs))
 
-        ModelPrefsStore.setContextSize(prefs, 32768, 16384)
-        assertEquals(16384, ModelPrefsStore.getContextSize(prefs, 32768))
+        ModelPrefsStore.setContextSize(prefs, 32768, 4096)
+        assertEquals(4096, ModelPrefsStore.getContextSize(prefs, 32768))
+        assertTrue(ModelPrefsStore.consumeRuntimeReloadPending(prefs))
+
+        // 1M streaming context round-trip and clean downsizing clamp when switching to 128K model
+        ModelPrefsStore.setContextSize(prefs, ModelPrefsStore.MAX_STREAMING_CONTEXT_SIZE, 1_048_576)
+        assertEquals(1_048_576, ModelPrefsStore.getContextSize(prefs, ModelPrefsStore.MAX_STREAMING_CONTEXT_SIZE))
+        assertTrue(ModelPrefsStore.consumeRuntimeReloadPending(prefs))
+        assertEquals(131_072, ModelPrefsStore.getContextSize(prefs, ModelPrefsStore.MAX_ULTRA_LONG_CONTEXT_SIZE))
+
+        ModelPrefsStore.setElasticResizeEnabled(prefs, false)
+        assertFalse(ModelPrefsStore.isElasticResizeEnabled(prefs))
         assertTrue(ModelPrefsStore.consumeRuntimeReloadPending(prefs))
 
         ModelPrefsStore.setElasticResizeEnabled(prefs, true)
@@ -300,6 +467,42 @@ class ModelPrefsStoreTest {
         assertTrue(ModelPrefsStore.isForegroundDmaPacingEnabled(prefs))
         // DMA pacing is live-updated without requiring a model reload.
         assertFalse(ModelPrefsStore.consumeRuntimeReloadPending(prefs))
+    }
+
+    @Test
+    fun effectiveMemoryBudgetUsesAutoElasticCeilingWhenEnabledAndPreservesManualCap() {
+        // Auto-elastic ceiling matches computeMaxMemoryBudgetMb across RAM tiers.
+        val gib = 1024L * 1024L * 1024L
+        assertEquals(3800, ModelPrefsStore.computeAutoElasticBudgetMb(6L * gib))
+        assertEquals(4900, ModelPrefsStore.computeAutoElasticBudgetMb(8_000_000_000L))
+        assertEquals(8900, ModelPrefsStore.computeAutoElasticBudgetMb(12_000_000_000L))
+        assertEquals(12400, ModelPrefsStore.computeAutoElasticBudgetMb(15_600_000_000L))
+        assertEquals(18800, ModelPrefsStore.computeAutoElasticBudgetMb(23_600_000_000L))
+
+        val prefs = FakeSharedPreferences()
+        // Default elastic=true: ignores DEFAULT_MEMORY_BUDGET_MB (10200) and uses full device ceiling (12400).
+        assertTrue(ModelPrefsStore.isElasticResizeEnabled(prefs))
+        assertEquals(12400, ModelPrefsStore.getEffectiveMemoryBudgetMb(prefs, maxMb = 12400))
+        // Does not silently persist or mutate KEY_MEMORY_BUDGET_MB while elastic is enabled.
+        assertFalse(prefs.contains(ModelPrefsStore.KEY_MEMORY_BUDGET_MB))
+
+        // Even with a lower stored manual cap (e.g. 6000 MB), elastic=true still unlocks the full ceiling.
+        ModelPrefsStore.setMemoryBudgetMb(prefs, maxMb = 12400, value = 6000)
+        assertTrue(ModelPrefsStore.consumeRuntimeReloadPending(prefs))
+        assertEquals(12400, ModelPrefsStore.getEffectiveMemoryBudgetMb(prefs, maxMb = 12400))
+        assertEquals(12400, ModelPrefsStore.getEffectiveMemoryBudgetMb(prefs, maxMb = 12450))
+
+        // Toggling elastic OFF marks reload pending and immediately falls back to the preserved manual cap.
+        ModelPrefsStore.setElasticResizeEnabled(prefs, false)
+        assertTrue(ModelPrefsStore.consumeRuntimeReloadPending(prefs))
+        assertEquals(6000, ModelPrefsStore.getEffectiveMemoryBudgetMb(prefs, maxMb = 12400))
+        assertEquals(6000, ModelPrefsStore.getMemoryBudgetMb(prefs, maxMb = 12400))
+
+        // Toggling elastic back ON marks reload pending again without clobbering the saved manual cap.
+        ModelPrefsStore.setElasticResizeEnabled(prefs, true)
+        assertTrue(ModelPrefsStore.consumeRuntimeReloadPending(prefs))
+        assertEquals(12400, ModelPrefsStore.getEffectiveMemoryBudgetMb(prefs, maxMb = 12400))
+        assertEquals(6000, ModelPrefsStore.getMemoryBudgetMb(prefs, maxMb = 12400))
     }
 
     @Test
@@ -369,11 +572,34 @@ class ModelPrefsStoreTest {
     }
 
     @Test
+    fun localApiLanAccessDefaultsFalsePersistsAndMapsBindHost() {
+        val prefs = FakeSharedPreferences()
+        assertEquals("local_api_lan_enabled", ModelPrefsStore.KEY_LOCAL_API_LAN_ENABLED)
+        assertEquals("127.0.0.1", ModelPrefsStore.LOCAL_API_BIND_LOOPBACK)
+        assertEquals("0.0.0.0", ModelPrefsStore.LOCAL_API_BIND_LAN)
+
+        assertFalse(ModelPrefsStore.isLocalApiLanEnabled(prefs))
+        assertEquals("127.0.0.1", ModelPrefsStore.localApiBindHost(false))
+        assertEquals("0.0.0.0", ModelPrefsStore.localApiBindHost(true))
+
+        ModelPrefsStore.setLocalApiLanEnabled(prefs, true)
+        assertTrue(ModelPrefsStore.isLocalApiLanEnabled(prefs))
+        assertFalse(
+            "Toggling Local API LAN access must not force a model reload",
+            ModelPrefsStore.consumeRuntimeReloadPending(prefs)
+        )
+
+        ModelPrefsStore.setLocalApiLanEnabled(prefs, false)
+        assertFalse(ModelPrefsStore.isLocalApiLanEnabled(prefs))
+    }
+
+    @Test
     fun allLlamaEngineJniNativeMethodsAndCallbacksPreserveExactSignatures() {
         val expectedNativeMethods = mapOf(
-            "init" to listOf(String::class.java, Boolean::class.javaPrimitiveType),
+            "init" to listOf(String::class.java, Boolean::class.javaPrimitiveType, String::class.java),
             "nativeGetActiveBackend" to emptyList(),
             "nativeGetBackendDescription" to emptyList(),
+            "nativeIsLowVmem" to emptyList(),
             "setDmaPaceModeNative" to listOf(Int::class.javaPrimitiveType),
             "getDmaPaceModeNative" to emptyList(),
             "load" to listOf(String::class.java, String::class.java, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType),
@@ -398,7 +624,9 @@ class ModelPrefsStoreTest {
             "restoreHistory" to listOf(Array<String>::class.java, Array<String>::class.java, IntArray::class.java, Array<ByteArray>::class.java),
             "resetPerformanceStatsNative" to emptyList(),
             "startLocalApiNative" to listOf(Int::class.javaPrimitiveType, String::class.java),
+            "startLocalApiWithHostNative" to listOf(String::class.java, Int::class.javaPrimitiveType, String::class.java),
             "localApiPortNative" to emptyList(),
+            "localApiBindHostNative" to emptyList(),
             "stopLocalApiNative" to emptyList(),
             "readPerformanceStatsNative" to emptyList(),
             "wasContextTruncatedNative" to emptyList(),
@@ -413,6 +641,9 @@ class ModelPrefsStoreTest {
             "nativePressureCancel" to emptyList(),
             "nativeMoeStats" to emptyList(),
             "nativeSetCacheDir" to listOf(String::class.java),
+            "nativeConfigureKvSnapshots" to listOf(String::class.java, Boolean::class.javaPrimitiveType, Long::class.javaPrimitiveType),
+            "nativeGetKvSnapshotStats" to emptyList(),
+            "nativeClearKvSnapshots" to emptyList(),
             "consumeHtpLoadRejection" to emptyList(),
         )
 
@@ -429,5 +660,101 @@ class ModelPrefsStoreTest {
             Long::class.javaPrimitiveType,
         )
         assertEquals(Void.TYPE, callback.returnType)
+    }
+
+    @Test
+    fun kvSnapshotPreferenceDefaultsTruePersistsLiveAndFormatsBytesCleanly() {
+        val prefs = FakeSharedPreferences()
+        assertEquals("kv_snapshot_enabled", ModelPrefsStore.KEY_KV_SNAPSHOT_ENABLED)
+        assertEquals(2560L * 1024L * 1024L, ModelPrefsStore.DEFAULT_KV_SNAPSHOT_MAX_BYTES)
+        assertEquals(8, ModelPrefsStore.DEFAULT_KV_SNAPSHOT_MAX_ENTRIES)
+
+        assertTrue(ModelPrefsStore.isKvSnapshotEnabled(prefs))
+        ModelPrefsStore.setKvSnapshotEnabled(prefs, false)
+        assertFalse(ModelPrefsStore.isKvSnapshotEnabled(prefs))
+        assertFalse(
+            "Toggling KV snapshot applies live and must not force a model reload",
+            ModelPrefsStore.consumeRuntimeReloadPending(prefs)
+        )
+        ModelPrefsStore.setKvSnapshotEnabled(prefs, true)
+        assertTrue(ModelPrefsStore.isKvSnapshotEnabled(prefs))
+
+        assertEquals("0 MB", ModelPrefsStore.formatKvSnapshotBytes(0L))
+        assertEquals("0 MB", ModelPrefsStore.formatKvSnapshotBytes(-10L))
+        assertEquals("<1 MB", ModelPrefsStore.formatKvSnapshotBytes(512_000L))
+        assertEquals("128 MB", ModelPrefsStore.formatKvSnapshotBytes(128L * 1024L * 1024L))
+        assertEquals("2.5 GB", ModelPrefsStore.formatKvSnapshotBytes(ModelPrefsStore.DEFAULT_KV_SNAPSHOT_MAX_BYTES))
+    }
+
+    @Test
+    fun kvSnapshotClearDecisionReadsFreshStatsInsteadOfStaleZero() {
+        val empty = ModelPrefsStore.KvSnapshotStats(
+            totalBytes = 0L,
+            maxBytes = ModelPrefsStore.DEFAULT_KV_SNAPSHOT_MAX_BYTES,
+            entryCount = 0,
+            maxEntries = ModelPrefsStore.DEFAULT_KV_SNAPSHOT_MAX_ENTRIES,
+        )
+        assertFalse(empty.hasCachedSnapshots)
+        val negative = empty.copy(totalBytes = -1L, entryCount = -2)
+        assertFalse(negative.hasCachedSnapshots)
+
+        // Simulates Local API writing a 228 MiB snapshot while Settings stays open:
+        // tapping Clear must read fresh stats and prompt to clear instead of showing an empty toast.
+        val populated = ModelPrefsStore.KvSnapshotStats(
+            totalBytes = 238_610_800L,
+            maxBytes = ModelPrefsStore.DEFAULT_KV_SNAPSHOT_MAX_BYTES,
+            entryCount = 1,
+            maxEntries = ModelPrefsStore.DEFAULT_KV_SNAPSHOT_MAX_ENTRIES,
+        )
+        assertTrue(populated.hasCachedSnapshots)
+        assertTrue(empty.copy(totalBytes = 1024L).hasCachedSnapshots)
+        assertTrue(empty.copy(entryCount = 1).hasCachedSnapshots)
+
+        val (freshPopulated, shouldPromptPopulated) =
+            ModelManagerActivity.resolveFreshKvSnapshotClearDecision { populated }
+        assertEquals(populated, freshPopulated)
+        assertTrue(shouldPromptPopulated)
+
+        val (freshEmpty, shouldPromptEmpty) =
+            ModelManagerActivity.resolveFreshKvSnapshotClearDecision { empty }
+        assertEquals(empty, freshEmpty)
+        assertFalse(shouldPromptEmpty)
+    }
+
+    @Test
+    fun residualAdapterPrefKeysArePerFamilyWithLegacyQwen4Compatibility() {
+        assertEquals(
+            "qwen4_residual_adapter_enabled",
+            ModelPrefsStore.residualAdapterPrefKey(ResidualAdapterManager.QWEN4)
+        )
+        assertEquals(
+            "residual_adapter_enabled_minicpm5",
+            ModelPrefsStore.residualAdapterPrefKey(ResidualAdapterManager.MINICPM5)
+        )
+        assertEquals(
+            "residual_adapter_enabled_minicpm-v-4_7",
+            ModelPrefsStore.residualAdapterPrefKey(ResidualAdapterManager.MINICPM_V47)
+        )
+        assertEquals(
+            "residual_adapter_enabled_qwen35",
+            ModelPrefsStore.residualAdapterPrefKey(ResidualAdapterManager.QWEN35)
+        )
+        assertEquals(
+            null,
+            ModelPrefsStore.residualAdapterPrefKeyForModel("sage-a1.5")
+        )
+
+        val prefs = FakeSharedPreferences()
+        // Pre-existing Qwen4 upgrade state migrates seamlessly without affecting other families.
+        prefs.data[ModelPrefsStore.KEY_RESIDUAL_ADAPTER_ENABLED] = true
+        assertTrue(ModelPrefsStore.isResidualAdapterEnabled(prefs, "qwen4-35b-a3b-q2k"))
+        assertFalse(ModelPrefsStore.isResidualAdapterEnabled(prefs, "minicpm5-15b-a2.5b-q3k-compact"))
+        assertFalse(ModelPrefsStore.isResidualAdapterEnabled(prefs, "minicpm-v-4_7"))
+        assertFalse(ModelPrefsStore.isResidualAdapterEnabled(prefs, "qwen35-35b-a3b-q2k"))
+
+        ModelPrefsStore.setResidualAdapterEnabled(prefs, "minicpm-v-4_7", true)
+        assertEquals(true, prefs.data["residual_adapter_enabled_minicpm-v-4_7"])
+        assertTrue(ModelPrefsStore.isResidualAdapterEnabled(prefs, "q2k-full"))
+        assertFalse(ModelPrefsStore.isResidualAdapterEnabled(prefs, "minicpm5-15b-a2.5b-q40"))
     }
 }

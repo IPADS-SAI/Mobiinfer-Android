@@ -32,6 +32,7 @@ struct llama_cparams {
     float yarn_beta_slow;
 
     bool embeddings;
+    bool embeddings_masked = false;  // extract post-norm embeddings only for rows where batch.logits != 0
     bool embeddings_pre_norm;        // also extract the hidden state before the final output norm
     bool embeddings_pre_norm_masked; // extract for only rows where batch.logits != 0
     bool causal_attn;
@@ -53,6 +54,8 @@ struct llama_cparams {
     uint32_t kv_paged_init_pages;
 
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
+    bool embeddings_layer_inp_post_hc = false; // qwen4exp: capture post-hc_attn_mix instead of hc_stream_mean
+    std::vector<bool> qsa_topk_capture;     // [n_layer()] capture target QSA indexer top-k cell indices (for DSpine2 long-ctx)
 
     enum llama_context_type ctx_type;
     enum llama_pooling_type pooling_type;

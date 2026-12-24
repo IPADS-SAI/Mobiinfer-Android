@@ -70,15 +70,16 @@ static uint16_t f32_to_f16_bits(float f) {
 
 #define MAX_K      2048
 #define MAX_KTILES (MAX_K / 32)
+#define MAX_SB     (MAX_K / 256)
 
-static uint8_t g_w[MAX_KTILES * 384]         __attribute__((aligned(128)));
-static float   g_act_f32[4][MAX_K]           __attribute__((aligned(128)));
-static uint8_t g_act_row[4][MAX_KTILES*1280] __attribute__((aligned(128)));
-static uint8_t g_act_blk[MAX_KTILES*1280]    __attribute__((aligned(128)));
-static float   g_bias[4][32]                 __attribute__((aligned(128)));
-static float   g_out1[4][40]                 __attribute__((aligned(128)));
-static float   g_out2[4][40]                 __attribute__((aligned(128)));
-static float   g_out4[4][40]                 __attribute__((aligned(128)));
+static uint8_t g_w[MAX_KTILES * 336]                            __attribute__((aligned(128)));
+static float   g_act_f32[4][MAX_K]                              __attribute__((aligned(128)));
+static uint8_t g_act_row[4][MAX_SB * HTP_MM_ACT_SB256_SIZE_Q8_1_S16] __attribute__((aligned(128)));
+static uint8_t g_act_blk[MAX_SB * HTP_MM_ACT_SB256_SIZE_Q8_1_S16]    __attribute__((aligned(128)));
+static float   g_bias[4][32]                                    __attribute__((aligned(128)));
+static float   g_out1[4][40]                                    __attribute__((aligned(128)));
+static float   g_out2[4][40]                                    __attribute__((aligned(128)));
+static float   g_out4[4][40]                                    __attribute__((aligned(128)));
 
 typedef void (*fn1_t)(const uint32_t, float * restrict, const void * restrict, const void * restrict, uint32_t, const float * restrict);
 typedef void (*fn2_t)(const uint32_t, float * restrict, float * restrict, const void * restrict, const void * restrict, const void * restrict, uint32_t, const float * restrict, const float * restrict);
@@ -94,7 +95,7 @@ static volatile fnq_t g_fnq = quantize_row_f32_q8_1_s16_tiled;
 static void fill_data(uint32_t K, int mode) {
     const uint32_t n_kt = K / 32u;
     for (uint32_t kt = 0; kt < n_kt; kt++) {
-        uint8_t * tile = g_w + kt * 384u;
+        uint8_t * tile = g_w + kt * 336u;
         for (uint32_t i = 0; i < 320u; i++) {
             tile[i] = (uint8_t) (rng_u32() & 0xFFu);
         }
@@ -106,7 +107,6 @@ static void fill_data(uint32_t K, int mode) {
                                   : ((j & 1) ? -0.00390625f : 1.75f);
             dm[j] = f32_to_f16_bits(v);
         }
-        memset(tile + 336u, 0, 48u);
     }
 
     for (int r = 0; r < 4; r++) {
@@ -122,6 +122,52 @@ static void fill_data(uint32_t K, int mode) {
     }
 }
 
+// Exact scalar reference for 1D-packed Q2_K weights against compact Q8_1_S16 activations.
+static void ref_q2k_scalar(uint32_t K, float * out, const uint8_t * w, const uint8_t * act,
+                           uint32_t valid_rows, const float * bias) {
+    const uint32_t n_sb = K / 256u;
+    float acc[32] = {0};
+    for (uint32_t sb = 0; sb < n_sb; sb++) {
+        const uint8_t * w_sb = w + sb * 2688u;
+        const struct htp_q8_1_s16_sb256 * y = (const struct htp_q8_1_s16_sb256 *) (act + sb * HTP_MM_ACT_SB256_SIZE_Q8_1_S16);
+        int32_t isum[32] = {0};
+        int32_t msum[32] = {0};
+        uint16_t dd_u16[64];
+        for (uint32_t kt = 0; kt < 8u; kt++) {
+            const uint8_t * tile = w_sb + kt * 336u;
+            memcpy(&dd_u16[kt * 8u], tile + 320u, 16u);
+            const int8_t * aq = y->q + kt * 32u;
+            const int16_t s_lo = (int16_t) (y->sums[kt] & 0xFFFF);
+            const int16_t s_hi = (int16_t) ((uint32_t) y->sums[kt] >> 16);
+            for (int row = 0; row < 32; row++) {
+                int32_t d_lo = 0, d_hi = 0;
+                for (int g = 0; g < 4; g++) {
+                    for (int l = 0; l < 4; l++) {
+                        uint8_t q0 = (tile[row * 4 + l] >> (2 * g)) & 3u;
+                        uint8_t q1 = (tile[128 + row * 4 + l] >> (2 * g)) & 3u;
+                        d_lo += (int32_t) q0 * (int32_t) aq[g * 4 + l];
+                        d_hi += (int32_t) q1 * (int32_t) aq[16 + g * 4 + l];
+                    }
+                }
+                const uint8_t sc0_b = tile[256 + row];
+                const uint8_t sc1_b = tile[256 + 32 + row];
+                isum[row] += d_lo * (int32_t) (sc0_b & 0x0Fu) + d_hi * (int32_t) (sc1_b & 0x0Fu);
+                msum[row] += (int32_t) s_lo * (int32_t) (sc0_b >> 4) + (int32_t) s_hi * (int32_t) (sc1_b >> 4);
+            }
+        }
+        for (int row = 0; row < 32; row++) {
+            __fp16 dh, mh;
+            memcpy(&dh, &dd_u16[row], 2);
+            memcpy(&mh, &dd_u16[32 + row], 2);
+            float sb_val = ((float) dh * (float) isum[row] + (float) mh * (float) msum[row]) * y->d_f32;
+            acc[row] += sb_val;
+        }
+    }
+    for (uint32_t row = 0; row < valid_rows; row++) {
+        out[row] = bias ? (acc[row] + bias[row]) : acc[row];
+    }
+}
+
 static void verify_quant_bit_exact(void) {
     const uint32_t Ks[3] = { 256u, 512u, 2048u };
     int cases = 0;
@@ -132,14 +178,16 @@ static void verify_quant_bit_exact(void) {
             for (int r = 0; r < 4; r++) {
                 // Compare row quantizer vs block-by-block quantizer
                 const uint32_t nb = K / HTP_MM_ACT_BLOCK_K;
-                memset(g_act_blk, 0xA5, nb * 4u * 1280u);
+                const size_t row_bytes = (K / 256u) * HTP_MM_ACT_SB256_SIZE_Q8_1_S16;
+                memset(g_act_blk, 0xA5, row_bytes);
                 for (uint32_t b = 0; b < nb; b++) {
                     quantize_block_f32_q8_1_s16_tiled(
                         g_act_f32[r] + b * HTP_MM_ACT_BLOCK_K,
-                        g_act_blk + b * 4u * 1280u,
-                        g_act_f32[r] + (b & ~1u) * HTP_MM_ACT_BLOCK_K);
+                        g_act_blk + (b >> 1) * HTP_MM_ACT_SB256_SIZE_Q8_1_S16,
+                        g_act_f32[r] + (b & ~1u) * HTP_MM_ACT_BLOCK_K,
+                        b & 1u);
                 }
-                const int diff = memcmp(g_act_row[r], g_act_blk, nb * 4u * 1280u);
+                const int diff = memcmp(g_act_row[r], g_act_blk, row_bytes);
                 CHECK(diff == 0, "quantize_row_f32_q8_1_s16_tiled mismatch K=%lu mode=%d r=%d",
                       (unsigned long) K, mode, r);
                 cases++;
@@ -197,6 +245,16 @@ static void verify_dot_bit_exact(void) {
                         CHECK(memcmp(g_out1[r], g_out4[r], sizeof(g_out1[r])) == 0,
                               "32x4 != 32x1 K=%lu mode=%d vr=%lu sz=%d r=%d",
                               (unsigned long) K, mode, (unsigned long) vr, sz_mode, r);
+                        if (vr == 32u && r == 0) {
+                            float ref[32];
+                            ref_q2k_scalar(K, ref, g_w, g_act_row[0], 32u, sz[0]);
+                            for (int i = 0; i < 32; i++) {
+                                double diff = fabs((double) g_out1[0][off + i] - (double) ref[i]);
+                                double tol  = 1e-4 * (fabs((double) ref[i]) + 1.0);
+                                CHECK(diff <= tol, "scalar ref mismatch K=%lu mode=%d i=%d got=%g ref=%g",
+                                      (unsigned long) K, mode, i, g_out1[0][off + i], ref[i]);
+                            }
+                        }
                         // Verify canary untouched
                         for (uint32_t i = vr + (uint32_t) off; i < 40u; i++) {
                             uint32_t bits;

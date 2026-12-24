@@ -4,6 +4,7 @@
 #include "ggml-quants.h"
 #include "llama-moe-decode-split.h"
 #include "llama-moe-env.h"
+#include "llama-moe-prefetch-schedule.h"
 #include "llama-moe-slot-manager.h"
 
 #include <cmath>
@@ -62,6 +63,23 @@ static void test_env_and_mode_parsing() {
     set_env_var("LLAMA_MOE_DECODE_SPLIT_OVERLAP", "auto");
     check(llama_moe_env_config::from_env().decode_split_overlap == mode::auto_mode, "env auto -> auto");
     set_env_var("LLAMA_MOE_DECODE_SPLIT_OVERLAP", nullptr);
+
+    set_env_var("LLAMA_MOE_DECODE_SPLIT_DEFER_LOOKAHEAD", nullptr);
+    set_env_var("LLAMA_MOE_DECODE_SPLIT_PROFILE", nullptr);
+    {
+        const auto cfg = llama_moe_env_config::from_env();
+        check(cfg.decode_split_defer_lookahead, "defer lookahead defaults to true");
+        check(!cfg.decode_split_profile, "decode split profile defaults to false");
+    }
+    set_env_var("LLAMA_MOE_DECODE_SPLIT_DEFER_LOOKAHEAD", "0");
+    set_env_var("LLAMA_MOE_DECODE_SPLIT_PROFILE", "1");
+    {
+        const auto cfg = llama_moe_env_config::from_env();
+        check(!cfg.decode_split_defer_lookahead, "defer lookahead=0 disables deferral");
+        check(cfg.decode_split_profile, "decode split profile=1 enables profiling");
+    }
+    set_env_var("LLAMA_MOE_DECODE_SPLIT_DEFER_LOOKAHEAD", nullptr);
+    set_env_var("LLAMA_MOE_DECODE_SPLIT_PROFILE", nullptr);
 }
 
 static void test_auto_policy_matrix() {
@@ -84,14 +102,26 @@ static void test_auto_policy_matrix() {
         return in;
     };
 
-    // Narrow batches (n_rows < 4) stay OFF in auto mode to avoid amortizing split overhead,
-    // while explicit mode::on still enables n_rows = 1..3.
-    check(!should_enable(make(mode::auto_mode, 64, kQ2KBytes, 1)), "Q2_K W=64 rows=1 auto OFF");
-    check(!should_enable(make(mode::auto_mode, 64, kQ2KBytes, 2)), "Q2_K W=64 rows=2 auto OFF");
-    check(!should_enable(make(mode::auto_mode, 64, kQ2KBytes, 3)), "Q2_K W=64 rows=3 auto OFF");
-    check(!should_enable(make(mode::auto_mode, 96, kQ4KBytes, 3)), "Q4_K W=96 rows=3 auto OFF");
-    check(should_enable(make(mode::on, 64, kQ2KBytes, 1)),         "Q2_K W=64 rows=1 explicit ON");
-    check(should_enable(make(mode::on, 96, kQ4KBytes, 2)),         "Q4_K W=96 rows=2 explicit ON");
+    // Narrow batches (n_rows == 1..3):
+    // - Tight-window Q2_K (<= 40%) and medium/large (<= 50%) auto-enable starting at n_rows == 1.
+    // - Higher-residency Q4_K (50% < W/E <= 75%, e.g. W=160/192) stays OFF at n_rows == 1
+    //   and auto-enables for speculative batches (n_rows >= 2).
+    // - Explicit mode::on enables any partial window for n_rows >= 1.
+    check(should_enable(make(mode::auto_mode, 64, kQ2KBytes, 1)),   "Q2_K W=64 rows=1 auto ON");
+    check(should_enable(make(mode::auto_mode, 64, kQ2KBytes, 2)),   "Q2_K W=64 rows=2 auto ON");
+    check(should_enable(make(mode::auto_mode, 64, kQ2KBytes, 3)),   "Q2_K W=64 rows=3 auto ON");
+    check(should_enable(make(mode::auto_mode, 96, kQ3KBytes, 1)),   "Q3_K W=96 rows=1 auto ON");
+    check(should_enable(make(mode::auto_mode, 128, kQ3KBytes, 1)),  "Q3_K W=128 rows=1 auto ON");
+    check(should_enable(make(mode::auto_mode, 96, kQ4KBytes, 1)),   "Q4_K W=96 rows=1 auto ON");
+    check(should_enable(make(mode::auto_mode, 128, kQ4KBytes, 1)),  "Q4_K W=128 rows=1 auto ON");
+    check(!should_enable(make(mode::auto_mode, 160, kQ4KBytes, 1)), "Q4_K W=160 rows=1 auto OFF");
+    check(!should_enable(make(mode::auto_mode, 192, kQ4KBytes, 1)), "Q4_K W=192 rows=1 auto OFF");
+    check(should_enable(make(mode::auto_mode, 160, kQ4KBytes, 2)),  "Q4_K W=160 rows=2 auto ON");
+    check(should_enable(make(mode::auto_mode, 192, kQ4KBytes, 2)),  "Q4_K W=192 rows=2 auto ON");
+    check(should_enable(make(mode::auto_mode, 96, kQ4KBytes, 3)),   "Q4_K W=96 rows=3 auto ON");
+    check(should_enable(make(mode::on, 64, kQ2KBytes, 1)),          "Q2_K W=64 rows=1 explicit ON");
+    check(should_enable(make(mode::on, 192, kQ4KBytes, 1)),         "Q4_K W=192 rows=1 explicit ON");
+    check(should_enable(make(mode::on, 96, kQ4KBytes, 2)),          "Q4_K W=96 rows=2 explicit ON");
 
     // Q2_K high-hit tiers MUST stay OFF in auto mode (0 extra FastRPC).
     check(!should_enable(make(mode::auto_mode, 256, kQ2KBytes)), "Q2_K W=256 auto OFF");
@@ -118,6 +148,34 @@ static void test_auto_policy_matrix() {
     check(should_enable(make(mode::on, 192, kQ2KBytes)),         "explicit ON enables Q2_K W=192");
     check(!should_enable(make(mode::on, 256, kQ4KBytes)),        "all-resident W>=E always OFF");
     check(!should_enable(make(mode::on, 0, kQ4KBytes)),          "W=0 always OFF");
+
+    // Prefetch-reserve aware cache_slots threshold:
+    // effective_window = cache_slots + prefetch_slots; policy evaluates cache_slots so
+    // e.g. 16 GB Q3_K W=128+pf12 (140 total) enables decode-split while Q2_K W=128+pf12
+    // and W=176+pf16 stay OFF and all-resident W>=E stays OFF.
+    {
+        auto make_pf = [](int32_t cache, int32_t pf, size_t bytes, int32_t rows = 1) {
+            policy_input in;
+            in.cfg_mode         = mode::auto_mode;
+            in.n_expert         = 256;
+            in.effective_window = cache + pf;
+            in.prefetch_slots   = pf;
+            in.n_rows           = rows;
+            in.expert_bytes     = bytes;
+            in.window_mode      = true;
+            return in;
+        };
+        check(should_enable(make_pf(128, 12, kQ3KBytes, 1)),  "Q3_K W=128+pf12 (140) rows=1 auto ON");
+        check(should_enable(make_pf(128, 12, kQ3KBytes, 4)),  "Q3_K W=128+pf12 (140) rows=4 auto ON");
+        check(should_enable(make_pf(56,  8,  kQ3KBytes, 1)),  "Q3_K W=56+pf8 (64) rows=1 auto ON");
+        check(should_enable(make_pf(96,  8,  kQ4KBytes, 1)),  "Q4_0 W=96+pf8 (104) rows=1 auto ON");
+        check(should_enable(make_pf(192, 16, kQ4KBytes, 2)),  "Q4_K W=192+pf16 (208) rows=2 auto ON");
+        check(!should_enable(make_pf(192, 16, kQ4KBytes, 1)), "Q4_K W=192+pf16 (208) rows=1 auto OFF");
+        check(should_enable(make_pf(96,  8,  kQ2KBytes, 1)),  "Q2_K W=96+pf8 (104) rows=1 auto ON");
+        check(!should_enable(make_pf(128, 12, kQ2KBytes, 4)), "Q2_K W=128+pf12 (140) auto OFF");
+        check(!should_enable(make_pf(176, 16, kQ2KBytes, 4)), "Q2_K W=176+pf16 (192) auto OFF");
+        check(!should_enable(make_pf(240, 16, kQ4KBytes, 4)), "all-resident W=240+pf16 (256) auto OFF");
+    }
 
     auto blocked = make(mode::on, 96, kQ4KBytes);
     blocked.window_mode = false;
@@ -459,11 +517,50 @@ static void test_slot_manager_pin_and_exception_unwind() {
     check(!fired, "committed unwind guard must not run rollback");
 }
 
+static void test_last_moe_layer_refresh_routing() {
+    using llama_moe::prefetch_schedule;
+
+    // 40-layer MoE model (first=0, last=39), env_horizon=2:
+    //   - L37 (horizon=2): kb=0 -> target=38 (refresh_near), kb=1 -> target=39 (refresh_far!)
+    check(!prefetch_schedule::should_refresh_far(true, 2, 0, 38, 39),  "L37->L38 not far");
+    check(prefetch_schedule::should_refresh_near(true, 2, 2, 0, 38, 0, 39, false), "L37->L38 near");
+    check(prefetch_schedule::should_refresh_far(true, 2, 1, 39, 39),   "L37->L39 far (last_moe_layer included)");
+    check(!prefetch_schedule::should_refresh_near(true, 2, 2, 1, 39, 0, 39, false), "L37->L39 not near");
+
+    //   - L38 (horizon=1 because only L39 remains): kb=0 -> target=39 MUST near-refine L37's plan!
+    check(!prefetch_schedule::should_refresh_far(true, 1, 0, 39, 39),  "L38->L39 not far");
+    check(prefetch_schedule::should_refresh_near(true, 1, 2, 0, 39, 0, 39, false), "L38->L39 near-refines L37 plan");
+
+    //   - L0 (horizon=2): kb=0 -> target=1 with extra_h1_front=true must NOT refresh_near
+    check(!prefetch_schedule::should_refresh_near(true, 2, 2, 0, 1, 0, 39, true), "L0->L1 extra_h1_front skips refresh_near");
+
+    //   - Tiny 2-layer model (first=0, last=1), env_horizon=2: L0->L1 has no far predecessor (1-2 < 0)
+    check(!prefetch_schedule::should_refresh_near(true, 1, 2, 0, 1, 0, 1, false), "2-layer model L0->L1 has no far plan");
+
+    //   - Tiny 3-layer model (first=0, last=2), env_horizon=2: L0->L2 far, L1->L2 near-refines!
+    check(prefetch_schedule::should_refresh_far(true, 2, 1, 2, 2), "3-layer L0->L2 far");
+    check(prefetch_schedule::should_refresh_near(true, 1, 2, 0, 2, 0, 2, false), "3-layer L1->L2 near-refines");
+
+    //   - env_horizon == 1 or refresh_enabled == false: always OFF
+    check(!prefetch_schedule::should_refresh_near(true, 1, 1, 0, 39, 0, 39, false), "env_horizon=1 disables near refresh");
+    check(!prefetch_schedule::should_refresh_far(false, 2, 1, 39, 39), "refresh=0 disables far refresh");
+
+    //   - Verify refresh_schedule allocates & refines slot `last_moe_layer` (39) cleanly without OOB.
+    prefetch_schedule sched;
+    sched.resize(40);
+    check(sched.begin(39, /*epoch=*/7, /*limit=*/8), "begin plan for last_moe_layer=39");
+    sched.created(39, 7, 12);
+    sched.created(39, 7, 34);
+    check(sched.refine(39, 7), "near refine plan for last_moe_layer=39");
+    check(sched.allowance(39, 7, true) == 6, "near allowance accounts for 2 far-created experts");
+}
+
 } // namespace
 
 int main() {
     test_env_and_mode_parsing();
     test_auto_policy_matrix();
+    test_last_moe_layer_refresh_routing();
     test_partition_and_refresh();
     test_bit_exact_graph_parity();
     test_slot_manager_pin_and_exception_unwind();

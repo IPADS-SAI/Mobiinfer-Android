@@ -20,7 +20,7 @@ int64_t chunk_pager::required_base_slots(const config & cfg) {
     // rows == 1 也走同一公式（单行仍需要 top_k 个 slot），与 runtime 的
     // chunk_required_base_slots() 同源。
     return chunk_required_base_slots(cfg.rows, cfg.n_expert_used, cfg.n_expert,
-                                     cfg.prefetch_slots);
+                                     cfg.prefetch_slots, cfg.live_union);
 }
 
 int32_t chunk_pager::base_chunks_for(const config & cfg, int32_t chunks_per_layer) {
@@ -28,7 +28,7 @@ int32_t chunk_pager::base_chunks_for(const config & cfg, int32_t chunks_per_laye
         return 1;
     }
     int64_t chunks = chunk_base_chunks_for(cfg.slots_per_chunk, cfg.rows, cfg.n_expert_used,
-                                           cfg.n_expert, cfg.prefetch_slots);
+                                           cfg.n_expert, cfg.prefetch_slots, cfg.live_union);
     // 不允许把整窗都当 base 推导：必须按 required_base_slots() 另行校验，
     // 装不下就让构造函数拒绝，而不是这里静默截断成"能放下多少算多少"。
     chunks = std::min<int64_t>(chunks, (int64_t) std::max(1, chunks_per_layer - 1));
@@ -91,7 +91,7 @@ chunk_pager::chunk_pager(const config & cfg) {
                  std::to_string(base_chunks_) + " gives " + std::to_string(base_slots_) +
                  " base slots but rows=" + std::to_string(cfg.rows) + " x top_k=" +
                  std::to_string(cfg.n_expert_used) + " + prefetch " +
-                 std::to_string(cfg.prefetch_slots) + " needs " + std::to_string(need));
+                 std::to_string(cfg.live_union ? 0 : cfg.prefetch_slots) + " needs " + std::to_string(need));
         }
     }
 
@@ -329,7 +329,20 @@ int32_t chunk_pager::effective_rebalance_floor() const {
     if (rebalance_cfg_.min_floor_chunks > 0) {
         return std::max(base_chunks_, rebalance_cfg_.min_floor_chunks);
     }
-    return std::max(base_chunks_, std::min<int32_t>(2, std::max<int32_t>(1, chunks_per_layer_ - 1)));
+    int32_t auto_floor = std::min<int32_t>(2, std::max<int32_t>(1, chunks_per_layer_ - 1));
+    // Coarse 4-chunk non-uniform geometries (e.g. K=4 x 60 slots = 240,
+    // budget >= 3 * n_layers) provision every layer with a 3-chunk floor plus
+    // bonus 4th chunks on high-entropy layers. Stripping a 3-chunk layer down
+    // to 2 chunks (-33% capacity in one step) drops it below the active working
+    // set and triggers a multi-layer musical-chairs eviction ring. Keep the
+    // donor floor at 3 chunks whenever resident_total_ >= 3 * n_layers_ (bonus
+    // 4th chunks still migrate 4->3->4), and automatically relax back to 2
+    // chunks if memory pressure shrinks resident_total_ below 3 * n_layers_.
+    if (chunks_per_layer_ == 4 && n_layers_ > 0 &&
+        (int64_t) resident_total_ >= 3LL * (int64_t) n_layers_) {
+        auto_floor = 3;
+    }
+    return std::max(base_chunks_, auto_floor);
 }
 
 void chunk_pager::note_layer_access(int32_t layer, int32_t accessed, int32_t missed) {
@@ -369,7 +382,6 @@ void chunk_pager::note_rebalance_free(int32_t donor_layer, int64_t age) {
     rebalance_pending_active_ = true;
     rebalance_pending_donor_  = donor_layer;
     rebalance_pending_group_  = layer_group(donor_layer);
-    ++stats_.rebalance_frees;
 }
 
 double chunk_pager::layer_miss_ema(int32_t layer) const {

@@ -70,6 +70,7 @@ internal class MemoryPressureController(
         internal const val BG_IDLE_KV_OFFLOAD_DEBOUNCE_MS = 5_000L
         internal const val BG_IDLE_KV_MIN_CONTEXT_SIZE = 16_384
         private val KV_PAGED_ACTIVE_REGEX = Regex(""""kv_paged_active"\s*:\s*(true|false)""")
+        private val CONTEXT_SIZE_REGEX = Regex(""""context_size"\s*:\s*(\d+)""")
 
         /**
          * Extracts the authoritative native `kv_paged_active` flag from the JSON
@@ -80,6 +81,18 @@ internal class MemoryPressureController(
             if (statsJson.isNullOrBlank()) return fallback
             val match = KV_PAGED_ACTIVE_REGEX.find(statsJson) ?: return fallback
             return match.groupValues[1] == "true"
+        }
+
+        /**
+         * Extracts the authoritative native effective `n_ctx` (`context_size`)
+         * from the JSON returned by `nativeMoeStats()`, falling back to [fallback]
+         * only when the field is absent, non-positive, or unreadable.
+         */
+        internal fun parseContextSizeFromStats(statsJson: String?, fallback: Int): Int {
+            if (statsJson.isNullOrBlank()) return fallback
+            val match = CONTEXT_SIZE_REGEX.find(statsJson) ?: return fallback
+            val parsed = match.groupValues[1].toIntOrNull() ?: return fallback
+            return if (parsed > 0) parsed else fallback
         }
 
         internal fun readProcMemAvailableMb(): Int {
@@ -153,12 +166,13 @@ internal class MemoryPressureController(
     internal fun isBackgroundIdleKvOffloadEligible(): Boolean =
         isKvPagedActive() || loadedContextSize() >= BG_IDLE_KV_MIN_CONTEXT_SIZE
 
-    private inline fun <T> runCatchingNonCancellation(block: () -> T): T? =
+    private inline fun <T> runCatchingNonCancellation(op: String, block: () -> T): T? =
         try {
             block()
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            logWarn("$op failed", t)
             null
         }
 
@@ -168,7 +182,9 @@ internal class MemoryPressureController(
             inBackgroundUiHidden = true
         }
         if (request.reason.actionable) {
-            runCatching { nativePressureNotify(request.requestedAtMs) }
+            runCatchingNonCancellation("nativePressureNotify") {
+                nativePressureNotify(request.requestedAtMs)
+            }
         }
         if (!pressureScheduled.compareAndSet(false, true)) return
         ownerScope.launch {
@@ -262,7 +278,9 @@ internal class MemoryPressureController(
             MoeMemoryPressure.requeue(request)
             return
         }
-        val handled = runCatchingNonCancellation { nativePressureHandledAtMs() } ?: 0L
+        val handled = runCatchingNonCancellation("nativePressureHandledAtMs") {
+            nativePressureHandledAtMs()
+        } ?: 0L
         if (handled >= request.requestedAtMs) {
             logInfo(
                 "MoE pressure request id=${request.id} already handled on the " +
@@ -275,10 +293,13 @@ internal class MemoryPressureController(
 
     private fun executePressureStep(request: MoePressureRequest) {
         val queuedMs = clockMs() - request.requestedAtMs
+        val coResident = elasticCoResident
+        val lowMb = if (coResident) LlamaEngine.PRESSURE_CO_RESIDENT_LOW_MB else LlamaEngine.PRESSURE_LOW_MB
+        val highMb = if (coResident) LlamaEngine.PRESSURE_CO_RESIDENT_HIGH_MB else LlamaEngine.PRESSURE_HIGH_MB
         val result = try {
             nativePressureStep(
-                LlamaEngine.PRESSURE_LOW_MB,
-                LlamaEngine.PRESSURE_HIGH_MB,
+                lowMb,
+                highMb,
                 LlamaEngine.PRESSURE_NEED_MB,
                 stepCooldownMs,
                 request.requestedAtMs,
@@ -310,6 +331,13 @@ internal class MemoryPressureController(
                 "kv_trimmed_bytes=$kvTrimmedBytes kv_offloaded_bytes=$kvOffloadedBytes " +
                 "window_bytes=$windowBytes pool_bytes=$poolBytes full_bytes=$fullBytes generation=$generation"
         )
+        if (executed) {
+            RuntimeLogBuffer.log(
+                "pressure",
+                "tier=$pressureTier reason=${request.reason} delta=${deltaBytes / (1024 * 1024)}MB " +
+                    "kv_trim=${kvTrimmedBytes / (1024 * 1024)}MB kv_offload=${kvOffloadedBytes / (1024 * 1024)}MB"
+            )
+        }
         if (busy) {
             MoeMemoryPressure.requeue(request)
         }
@@ -495,31 +523,31 @@ internal class MemoryPressureController(
             val availMb = readMemAvailableMb()
             if (availMb < 0) continue
             val nowMs = clockMs()
-            if (availMb >= LlamaEngine.PRESSURE_LOW_MB) {
+            if (availMb >= LlamaEngine.PRESSURE_CO_RESIDENT_LOW_MB) {
                 shrinkExhausted = false
                 shrinkBackoffMs = 0L
                 shrinkBackoffUntilMs = 0L
             }
-            if (availMb < LlamaEngine.PRESSURE_HIGH_MB + LlamaEngine.PRESSURE_NEED_MB) {
+            if (availMb < LlamaEngine.PRESSURE_CO_RESIDENT_HIGH_MB + LlamaEngine.PRESSURE_NEED_MB) {
                 growBackoffUntilMs = 0L
             }
-            val needShrink = availMb < LlamaEngine.PRESSURE_LOW_MB &&
+            val needShrink = availMb < LlamaEngine.PRESSURE_CO_RESIDENT_LOW_MB &&
                 !shrinkExhausted &&
                 nowMs >= shrinkBackoffUntilMs &&
                 (lastWindowBytes != 0L || lastPressureTier < 2L)
             val hasElasticWindowToGrow = elasticEnabled &&
                 (lastFullBytes <= 0L || lastWindowBytes in 0L until lastFullBytes)
             val needGrow = !(inBackgroundUiHidden && bgIdleKvOffloaded) &&
-                availMb >= LlamaEngine.PRESSURE_HIGH_MB + LlamaEngine.PRESSURE_NEED_MB &&
+                availMb >= LlamaEngine.PRESSURE_CO_RESIDENT_HIGH_MB + LlamaEngine.PRESSURE_NEED_MB &&
                 nowMs >= growBackoffUntilMs &&
                 (lastKvOffloadedBytes != 0L || hasElasticWindowToGrow)
             if (!needShrink && !needGrow) continue
             val res = withContext(ownerDispatcher) {
                 if (!nativeModelReady || inferenceActive || !elasticCoResident) return@withContext null
-                runCatchingNonCancellation {
+                runCatchingNonCancellation("coResident nativePressureStep") {
                     nativePressureStep(
-                        LlamaEngine.PRESSURE_LOW_MB,
-                        LlamaEngine.PRESSURE_HIGH_MB,
+                        LlamaEngine.PRESSURE_CO_RESIDENT_LOW_MB,
+                        LlamaEngine.PRESSURE_CO_RESIDENT_HIGH_MB,
                         LlamaEngine.PRESSURE_NEED_MB,
                         stepCooldownMs,
                         nowMs,
@@ -602,7 +630,9 @@ internal class MemoryPressureController(
             onForeground()
         }
         if (isNativeLoaded()) {
-            runCatching { nativeSetElasticCoResident(coResident) }
+            runCatchingNonCancellation("nativeSetElasticCoResident($coResident)") {
+                nativeSetElasticCoResident(coResident)
+            }
         }
         startOrStopCoResidentWatcher()
         if (!nativeModelReady || !isPressureMonitoringEnabled()) return
@@ -617,7 +647,9 @@ internal class MemoryPressureController(
         if (inferenceActive) {
             // Active decode/prefill: notify the decode-owner worker safe point.
             if (coResident) {
-                runCatching { nativePressureNotify(nowMs) }
+                runCatchingNonCancellation("nativePressureNotify($tag)") {
+                    nativePressureNotify(nowMs)
+                }
             }
             return
         }
@@ -640,10 +672,10 @@ internal class MemoryPressureController(
 
     private suspend fun runElasticCheckSteps(coResident: Boolean, tag: String, nowMs: Long) {
         if (!nativeModelReady || inferenceActive || !isPressureMonitoringEnabled()) return
-        val lowMb = if (coResident) LlamaEngine.PRESSURE_LOW_MB else LlamaEngine.PRESSURE_STANDALONE_LOW_MB
-        val highMb = if (coResident) LlamaEngine.PRESSURE_HIGH_MB else LlamaEngine.PRESSURE_STANDALONE_HIGH_MB
+        val lowMb = if (coResident) LlamaEngine.PRESSURE_CO_RESIDENT_LOW_MB else LlamaEngine.PRESSURE_STANDALONE_LOW_MB
+        val highMb = if (coResident) LlamaEngine.PRESSURE_CO_RESIDENT_HIGH_MB else LlamaEngine.PRESSURE_STANDALONE_HIGH_MB
         val needMb = if (coResident) LlamaEngine.PRESSURE_NEED_MB else LlamaEngine.PRESSURE_STANDALONE_NEED_MB
-        var result = runCatchingNonCancellation {
+        var result = runCatchingNonCancellation("elasticCheck($tag) nativePressureStep") {
             nativePressureStep(lowMb, highMb, needMb, stepCooldownMs, nowMs)
         } ?: return
         val logResult: (LongArray) -> Unit = { r ->
@@ -659,17 +691,19 @@ internal class MemoryPressureController(
             }
         }
         logResult(result)
-        // On foreground resume / post-generate, multi-stage reverse restore
-        // (MoE chunks first, then Flash KV back to RAM) needs bounded follow-up
-        // steps separated by stepCooldownMs so standalone regrow completes
-        // fully while idle instead of stopping halfway.
+        // On foreground resume / post-generate / post-load, multi-stage reverse
+        // restore (MoE chunks first, then Flash KV back to RAM) AND multi-step
+        // standalone shrink (when MemAvailable sits below the native watermark
+        // after a heavy load or prefill) need bounded follow-up steps separated
+        // by stepCooldownMs so equilibrium is reached cleanly while idle.
         if (!coResident && result.size >= 7) {
             var zeroDeltaStreak = if (result[2] == 0L) 1 else 0
             val maxSteps = 8
             for (step in 1..maxSteps) {
                 val moeShrunk = result[5] > 0L && result[3] < result[5]
                 val hasOffloadedKv = result.size >= 10 && result[8] > 0L
-                if (!moeShrunk && !hasOffloadedKv) {
+                val activelyShrinking = result[2] > 0L
+                if (!moeShrunk && !hasOffloadedKv && !activelyShrinking) {
                     break
                 }
                 if (zeroDeltaStreak >= 2) {
@@ -680,7 +714,7 @@ internal class MemoryPressureController(
                     return
                 }
                 val retryMs = clockMs()
-                result = runCatchingNonCancellation {
+                result = runCatchingNonCancellation("elasticCheck($tag, step=$step) nativePressureStep") {
                     nativePressureStep(lowMb, highMb, needMb, stepCooldownMs, retryMs)
                 } ?: return
                 if (result.size < 7) break
@@ -693,12 +727,21 @@ internal class MemoryPressureController(
     fun attach() {
         nativeModelReady = true
         pressureEpoch = MoeMemoryPressure.attach(pressureOwner ?: this)
-        runCatching { nativeSetElasticCoResident(elasticCoResident) }
+        runCatchingNonCancellation("attach nativeSetElasticCoResident($elasticCoResident)") {
+            nativeSetElasticCoResident(elasticCoResident)
+        }
         logInfo("MoE pressure owner attached epoch=$pressureEpoch coResident=$elasticCoResident")
         logMoeStats("MoE window stats after load")
         startOrStopCoResidentWatcher()
-        if (elasticCoResident && isPressureMonitoringEnabled()) {
-            triggerElasticCheck(true, "post_load_co_resident")
+        if (isPressureMonitoringEnabled()) {
+            if (elasticCoResident) {
+                triggerElasticCheck(true, "post_load_co_resident")
+            } else if (isElasticResizeEnabled()) {
+                val availMb = readMemAvailableMb()
+                if (availMb in 0 until LlamaEngine.PRESSURE_POST_LOAD_CHECK_MB) {
+                    triggerElasticCheck(false, "post_load_standalone")
+                }
+            }
         }
     }
 
@@ -714,7 +757,9 @@ internal class MemoryPressureController(
         cancelElasticCheck()
         stopWatcher()
         if (isNativeLoaded()) {
-            runCatching { nativePressureCancel() }
+            runCatchingNonCancellation("detach nativePressureCancel") {
+                nativePressureCancel()
+            }
         }
         MoeMemoryPressure.detach(pressureOwner ?: this)
     }

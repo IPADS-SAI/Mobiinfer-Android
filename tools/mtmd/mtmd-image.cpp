@@ -11,12 +11,27 @@
 void mtmd_image_preprocessor::img_u8_to_f32(const clip_image_u8 & src, clip_image_f32 & dst, const float mean[3], const float std[3]) {
     dst.nx = src.nx;
     dst.ny = src.ny;
-    dst.buf.resize(src.buf.size());
+    const size_t n = src.buf.size();
+    dst.buf.resize(n);
 
-    // TODO @ngxson : seems like this could be done more efficiently on cgraph
-    for (size_t i = 0; i < src.buf.size(); ++i) {
-        int c = i % 3; // rgb
-        dst.buf[i] = (static_cast<float>(src.buf[i]) / 255.0f - mean[c]) / std[c];
+    // Precompute exact per-channel u8->f32 LUT (bit-exact with (float(v)/255.0f - mean[c]) / std[c])
+    float lut[3][256];
+    for (int c = 0; c < 3; ++c) {
+        for (int v = 0; v < 256; ++v) {
+            lut[c][v] = (static_cast<float>(v) / 255.0f - mean[c]) / std[c];
+        }
+    }
+
+    const uint8_t * s = src.buf.data();
+    float * d = dst.buf.data();
+    size_t i = 0;
+    for (; i + 2 < n; i += 3) {
+        d[i + 0] = lut[0][s[i + 0]];
+        d[i + 1] = lut[1][s[i + 1]];
+        d[i + 2] = lut[2][s[i + 2]];
+    }
+    for (; i < n; ++i) {
+        d[i] = lut[i % 3][s[i]];
     }
 }
 
@@ -461,69 +476,82 @@ private:
             imOut.ny = imIn.ny;
             imOut.buf.resize(3 * imOut.nx * imOut.ny);
 
-            // Process each row independently
+            const uint8_t * in_base  = imIn.buf.data();
+            uint8_t       * out_base = imOut.buf.data();
+            const int     * b_ptr    = bounds.data();
+            const int32_t * w_base   = weights.data();
+            const int       in_stride  = imIn.nx * 3;
+            const int       out_stride = imOut.nx * 3;
+            const int32_t   init_acc   = 1 << (PRECISION_BITS - 1);
+
             for (int yy = 0; yy < imOut.ny; yy++) {
-                // For each output pixel in this row
+                const uint8_t * src_row = in_base + (size_t) yy * in_stride;
+                uint8_t       * dst_row = out_base + (size_t) yy * out_stride;
+
                 for (int xx = 0; xx < imOut.nx; xx++) {
-                    // Get the range of input pixels and filter coefficients
-                    int xmin = bounds[xx * 2 + 0];  // First input pixel index
-                    int xcnt = bounds[xx * 2 + 1];  // Number of input pixels
+                    const int       xmin = b_ptr[xx * 2 + 0];
+                    const int       xcnt = b_ptr[xx * 2 + 1];
+                    const int32_t * wp   = w_base + (size_t) xx * ksize;
+                    const uint8_t * sp   = src_row + (size_t) xmin * 3;
 
-                    // Initialize accumulators for RGB channels with rounding bias (0.5 in fixed-point)
-                    int32_t ss0 = 1 << (PRECISION_BITS - 1);
-                    int32_t ss1 = 1 << (PRECISION_BITS - 1);
-                    int32_t ss2 = 1 << (PRECISION_BITS - 1);
+                    int32_t ss0 = init_acc;
+                    int32_t ss1 = init_acc;
+                    int32_t ss2 = init_acc;
 
-                    // Convolve: sum weighted input pixels
                     for (int x = 0; x < xcnt; x++) {
-                        int src_idx = ((yy * imIn.nx) + (x + xmin)) * 3;
-                        ss0 += static_cast<uint8_t>(imIn.buf[src_idx + 0]) * weights[xx * ksize + x];  // R channel
-                        ss1 += static_cast<uint8_t>(imIn.buf[src_idx + 1]) * weights[xx * ksize + x];  // G channel
-                        ss2 += static_cast<uint8_t>(imIn.buf[src_idx + 2]) * weights[xx * ksize + x];  // B channel
+                        const int32_t w = wp[x];
+                        ss0 += static_cast<int32_t>(sp[0]) * w;
+                        ss1 += static_cast<int32_t>(sp[1]) * w;
+                        ss2 += static_cast<int32_t>(sp[2]) * w;
+                        sp += 3;
                     }
 
-                    // Convert back from fixed-point (divide by 2^PRECISION_BITS) and clamp to [0,255]
-                    int dst_idx = (yy * imOut.nx + xx) * 3;
-                    imOut.buf[dst_idx + 0] = clip8(ss0 >> PRECISION_BITS);
-                    imOut.buf[dst_idx + 1] = clip8(ss1 >> PRECISION_BITS);
-                    imOut.buf[dst_idx + 2] = clip8(ss2 >> PRECISION_BITS);
+                    uint8_t * dp = dst_row + (size_t) xx * 3;
+                    dp[0] = clip8(ss0 >> PRECISION_BITS);
+                    dp[1] = clip8(ss1 >> PRECISION_BITS);
+                    dp[2] = clip8(ss2 >> PRECISION_BITS);
                 }
             }
         };
 
         // Vertical resampling pass
         // Resizes height from imIn.ny to imOut.ny, preserving width
+        // Swapped loop order (y outer, xx*3 inner) gives sequential cache-friendly loads
+        // and auto-vectorizable int32 multiply-accumulate with bit-exact results.
         auto resample_vertical = [&](const clip_image_u8 & imIn, clip_image_u8 & imOut,
                                      int ksize, const std::vector<int> & bounds, const std::vector<int32_t> & weight) {
             imOut.nx = imIn.nx;
-            imOut.buf.resize(3 * imOut.nx * imOut.ny);
+            const size_t row_elems = (size_t) imOut.nx * 3;
+            imOut.buf.resize(row_elems * (size_t) imOut.ny);
 
-            // For each output row
+            const uint8_t * in_base  = imIn.buf.data();
+            uint8_t       * out_base = imOut.buf.data();
+            const int     * b_ptr    = bounds.data();
+            const int32_t * w_base   = weight.data();
+            const int32_t   init_acc = 1 << (PRECISION_BITS - 1);
+
+            std::vector<int32_t> acc(row_elems);
+
             for (int yy = 0; yy < imOut.ny; yy++) {
-                // Get the range of input rows and filter coefficients
-                int ymin = bounds[yy * 2 + 0];  // First input row index
-                int ycnt = bounds[yy * 2 + 1];  // Number of input rows
+                const int       ymin = b_ptr[yy * 2 + 0];
+                const int       ycnt = b_ptr[yy * 2 + 1];
+                const int32_t * wp   = w_base + (size_t) yy * ksize;
 
-                // Process each column in this output row
-                for (int xx = 0; xx < imOut.nx; xx++) {
-                    // Initialize accumulators for RGB channels with rounding bias
-                    int32_t ss0 = 1 << (PRECISION_BITS - 1);
-                    int32_t ss1 = 1 << (PRECISION_BITS - 1);
-                    int32_t ss2 = 1 << (PRECISION_BITS - 1);
+                std::fill(acc.begin(), acc.end(), init_acc);
 
-                    // Convolve: sum weighted input pixels vertically
-                    for (int y = 0; y < ycnt; y++) {
-                        int src_idx = ((y + ymin) * imIn.nx + xx) * 3;
-                        ss0 += static_cast<uint8_t>(imIn.buf[src_idx + 0]) * weight[yy * ksize + y];  // R channel
-                        ss1 += static_cast<uint8_t>(imIn.buf[src_idx + 1]) * weight[yy * ksize + y];  // G channel
-                        ss2 += static_cast<uint8_t>(imIn.buf[src_idx + 2]) * weight[yy * ksize + y];  // B channel
+                for (int y = 0; y < ycnt; y++) {
+                    const int32_t   w  = wp[y];
+                    const uint8_t * sp = in_base + (size_t) (y + ymin) * row_elems;
+                    int32_t       * ap = acc.data();
+                    for (size_t k = 0; k < row_elems; ++k) {
+                        ap[k] += static_cast<int32_t>(sp[k]) * w;
                     }
+                }
 
-                    // Convert back from fixed-point and clamp to [0,255]
-                    int dst_idx = (yy * imOut.nx + xx) * 3;
-                    imOut.buf[dst_idx + 0] = clip8(ss0 >> PRECISION_BITS);
-                    imOut.buf[dst_idx + 1] = clip8(ss1 >> PRECISION_BITS);
-                    imOut.buf[dst_idx + 2] = clip8(ss2 >> PRECISION_BITS);
+                uint8_t * dp = out_base + (size_t) yy * row_elems;
+                const int32_t * ap = acc.data();
+                for (size_t k = 0; k < row_elems; ++k) {
+                    dp[k] = clip8(ap[k] >> PRECISION_BITS);
                 }
             }
         };

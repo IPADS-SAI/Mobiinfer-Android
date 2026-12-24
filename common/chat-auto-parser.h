@@ -54,6 +54,7 @@ namespace autoparser {
 struct generation_params {
     json                                  messages;
     json                                  tools;
+    json                                  prompt_tools;       // optional full tool list to render in prompt when tool_choice narrows grammar tools
     common_chat_tool_choice               tool_choice = COMMON_CHAT_TOOL_CHOICE_AUTO;
     json                                  json_schema;
     bool                                  parallel_tool_calls = true;
@@ -255,6 +256,7 @@ struct analyze_reasoning : analyze_base {
 
     std::string start;  // e.g., "<think>", "[THINK]", "<|START_THINKING|>", ""
     std::string end;    // e.g., "</think>", "[BEGIN FINAL RESPONSE]", "<|END_THINKING|>"
+    bool        strips_history_start = false;  // true if historical assistant turns omit `start` (e.g. Qwen3/Qwen3.5)
 
     analyze_reasoning() = default;
     analyze_reasoning(const common_chat_template & tmpl, bool supports_tools);
@@ -271,6 +273,9 @@ struct analyze_reasoning : analyze_base {
 
     // Check if reasoning is always possible or only in tool calls
     void compare_reasoning_scope();
+
+    // Check if historical assistant turns omit the reasoning start tag
+    void detect_history_stripping();
 };
 
 // ============================================================================
