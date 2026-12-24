@@ -4718,7 +4718,13 @@ static void transfer_output_chunk_threaded_ex(struct htp_context *ctx, float *ds
     if (n_rows <= 0) return;
 
     uint32_t n_blocks = hmx_ceil_div((uint32_t) n_cols, 32);
-    if (n_hvx > 1 && n_blocks >= (uint32_t)n_hvx) {
+    // Prefer row-partitioning when n_rows is large enough to balance across all HVX threads
+    // and column-partitioning would create severe tile-count skew (e.g. 14 blocks / 6 threads
+    // -> [2,2,3,2,2,3], +50% imbalance + odd-tile 1-way GELU fallback on the heavy threads).
+    const bool col_chunk_skewed =
+        (n_hvx > 1) && (n_rows >= n_hvx * 4) &&
+        (((n_blocks % (uint32_t) n_hvx) != 0u) || (apply_gelu && (((n_blocks / (uint32_t) n_hvx) & 1u) != 0u)));
+    if (n_hvx > 1 && n_blocks >= (uint32_t)n_hvx && !col_chunk_skewed) {
         struct fastdiv_values n_hvx_div = (n_hvx == (int)ctx->n_hvx) ? ctx->n_hvx_div : init_fastdiv_values(n_hvx);
         output_transfer_col_chunk_state_t col_state;
         col_state.dst = dst;
