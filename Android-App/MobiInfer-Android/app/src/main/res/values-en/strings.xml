@@ -256,6 +256,9 @@
     <string name="thinking_in_progress">Thinking…</string>
     <string name="model_loading_in_progress">Loading model…</string>
     <string name="thinking_process">Thinking</string>
+    <string name="copy_response">Copy reply</string>
+    <string name="response_copied">Reply copied</string>
+    <string name="response_copy_failed">Could not copy reply</string>
     <string name="copy_code">Copy code</string>
     <string name="copy_code_count">Copy code (%1$d)</string>
     <string name="copy_code_picker_title">Copy code block</string>

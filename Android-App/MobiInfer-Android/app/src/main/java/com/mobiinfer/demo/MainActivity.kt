@@ -641,6 +641,16 @@ class MainActivity : AppCompatActivity() {
         chatAdapter.setOnImageClick { path -> ImageViewer.show(this, path) }
         chatAdapter.setOnImageLongClick { path -> ImageViewer.saveToGallery(this, path) }
         chatAdapter.setOnImageReseed { id -> reseedImageGeneration(id) }
+        chatAdapter.setOnCopyResponse { response ->
+            val message = try {
+                val clipboard = checkNotNull(getSystemService(ClipboardManager::class.java))
+                clipboard.setPrimaryClip(ClipData.newPlainText(getString(R.string.copy_response), response))
+                R.string.response_copied
+            } catch (_: RuntimeException) {
+                R.string.response_copy_failed
+            }
+            Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+        }
         chatAdapter.setOnImageErrorClick { message ->
             val clipboard = getSystemService(ClipboardManager::class.java)
             clipboard?.setPrimaryClip(ClipData.newPlainText("MobiInfer image error", message))
