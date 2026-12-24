@@ -435,8 +435,8 @@ object CrashReportStore {
             deviceModel = (parsed["device_model"] as? String).orEmpty().ifBlank { "unknown" },
             socModel = (parsed["soc_model"] as? String).orEmpty().ifBlank { "unknown" },
             abi = (parsed["abi"] as? String).orEmpty().ifBlank { "arm64-v8a" },
-            summary = (parsed["summary"] as? String).orEmpty(),
-            reportText = text,
+            summary = DiagnosticReportBuilder.sanitizeDiagnosticText((parsed["summary"] as? String).orEmpty()),
+            reportText = DiagnosticReportBuilder.sanitizeDiagnosticText(text),
         )
     }
 

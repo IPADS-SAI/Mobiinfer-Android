@@ -33,6 +33,18 @@ int main(int argc, char * argv[]) {
         t.verbose = std::string(verbose) == "1";
     }
 
+    t.test("parse error omits model output", [](testing & t) {
+        auto parser = build_chat_peg_parser([](common_chat_peg_builder & p) {
+            return p.literal("required") + p.end();
+        });
+        std::string error;
+        try {
+            common_chat_peg_parse(parser, "synthetic-secret\nsecond line", false, {});
+        } catch (const std::runtime_error & e) {
+            error = e.what();
+        }
+        t.assert_equal("offset only", std::string("Failed to parse input at pos 0"), error);
+    });
     t.test("native", test_example_native);
     t.test("qwen3 coder", test_example_qwen3_coder);
     t.test("qwen3 non-coder", test_example_qwen3_non_coder);
