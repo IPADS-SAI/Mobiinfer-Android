@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <climits>
+#include <mutex>
 #include <vector>
 
 // represents raw image data, layout is RGBRGBRGB...
@@ -209,6 +210,7 @@ struct mtmd_context {
 
     std::unique_ptr<mtmd_audio_preprocessor> audio_preproc;
     std::unique_ptr<mtmd_image_preprocessor> image_preproc;
+    std::mutex preproc_mtx;
 
     // TODO @ngxson : add timings
 
@@ -722,6 +724,7 @@ bool mtmd_vision_unload(mtmd_context * ctx) {
     if (!ctx) {
         return false;
     }
+    std::lock_guard<std::mutex> lock(ctx->preproc_mtx);
     if (!ctx->ctx_v && !ctx->ctx_a) {
         return false;
     }
@@ -747,6 +750,7 @@ bool mtmd_vision_reload(mtmd_context * ctx) {
     if (!ctx) {
         return false;
     }
+    std::lock_guard<std::mutex> lock(ctx->preproc_mtx);
     if (ctx->ctx_v) {
         return true;
     }
@@ -767,6 +771,7 @@ void mtmd_set_image_max_slice_nums(mtmd_context * ctx, int n) {
     if (!ctx) {
         return;
     }
+    std::lock_guard<std::mutex> lock(ctx->preproc_mtx);
     // Remember it even while the encoder is unloaded, so mtmd_vision_reload() re-applies it.
     // clip_context_params.image_max_slice_nums is only read by clip_init(), so without this
     // the setting would silently revert to the init-time value after an unload/reload cycle.
@@ -775,6 +780,19 @@ void mtmd_set_image_max_slice_nums(mtmd_context * ctx, int n) {
         return;
     }
     clip_set_image_max_slice_nums(ctx->ctx_v, n);
+}
+
+void mtmd_set_image_token_limits(mtmd_context * ctx, int min_tokens, int max_tokens) {
+    if (!ctx) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(ctx->preproc_mtx);
+    ctx->ms_load_params.image_min_tokens = min_tokens;
+    ctx->ms_load_params.image_max_tokens = max_tokens;
+    if (!ctx->ctx_v) {
+        return;
+    }
+    clip_set_image_token_limits(ctx->ctx_v, min_tokens, max_tokens);
 }
 
 struct mtmd_tokenizer {
@@ -927,7 +945,11 @@ struct mtmd_tokenizer {
 
             // preprocess image
             clip_image_f32_batch batch_f32;
-            bool ok = ctx->image_preproc->preprocess(*img_u8, batch_f32);
+            bool ok = false;
+            {
+                std::lock_guard<std::mutex> lock(ctx->preproc_mtx);
+                ok = ctx->image_preproc->preprocess(*img_u8, batch_f32);
+            }
             if (!ok) {
                 LOG_ERR("Unable to preprocess image\n");
                 return 2;

@@ -70,6 +70,7 @@ struct server_context_meta {
 struct server_deferred_mmproj_config {
     std::string path;
     bool        use_gpu          = true;
+    bool        warmup           = true;
     bool        allow_image      = true;
     bool        allow_audio      = false;
     int         image_min_tokens = -1;
