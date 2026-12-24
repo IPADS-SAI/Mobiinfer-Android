@@ -2055,6 +2055,7 @@ static std::vector<common_chat_msg> chat_msgs;
 static llama_pos system_prompt_position;
 static llama_pos current_position;
 static llama_pos generation_start_position;
+static bool g_context_truncated = false;
 static bool g_image_prefilled = false;
 static bool g_vision_mode = false;
 
@@ -2062,6 +2063,7 @@ static void reset_long_term_states(const bool clear_kv_cache = true) {
     chat_msgs.clear();
     system_prompt_position = 0;
     current_position = 0;
+    g_context_truncated = false;
     g_image_prefilled = false;
     g_vision_mode = false;
 
@@ -2086,23 +2088,24 @@ static const char * assistant_turn_prefix() {
     }
 }
 
-static void shift_context() {
+static bool shift_context(int required) {
+    llama_memory_t memory = llama_get_memory(g_context);
+    // Multi-position RoPE cannot shift. Check before removing any history.
+    if (!memory || !llama_memory_can_shift(memory) || current_position - system_prompt_position < required) {
+        LOGw("%s: cannot free %d context positions", __func__, required);
+        return false;
+    }
     int n_discard = (current_position - system_prompt_position) / 2;
     // The system block (which carries the tools when a template renders them)
     // must survive as long as possible: only drop conversation history.
-    if (n_discard < 1 && current_position > system_prompt_position + 1) {
-        n_discard = 1;
+    n_discard = std::max(n_discard, required);
+    if (!llama_memory_seq_rm(memory, 0, system_prompt_position, system_prompt_position + n_discard)) {
+        return false;
     }
-    if (n_discard < 1) {
-        LOGw("%s: nothing left to discard (position=%d, system ends at %d)",
-             __func__, current_position, system_prompt_position);
-        return;
-    }
-    LOGi("%s: Discarding %d tokens", __func__, n_discard);
-    llama_memory_seq_rm(llama_get_memory(g_context), 0, system_prompt_position, system_prompt_position + n_discard);
-    llama_memory_seq_add(llama_get_memory(g_context), 0, system_prompt_position + n_discard, current_position, -n_discard);
+    llama_memory_seq_add(memory, 0, system_prompt_position + n_discard, current_position, -n_discard);
     current_position -= n_discard;
     LOGi("%s: Context shifting done! Current position: %d", __func__, current_position);
+    return true;
 }
 
 static common_chat_params safe_chat_templates_apply(
@@ -2290,10 +2293,19 @@ static int decode_tokens_in_batches(
         llama_context *context,
         llama_batch &batch,
         const llama_tokens &tokens,
-        const llama_pos start_pos,
+        llama_pos start_pos,
         const bool compute_last_logit = false,
         const std::function<void(int32_t, int32_t, int64_t)> & on_progress = {}) {
     const int total_tokens = (int) tokens.size();
+    // Reserve the whole prompt before decoding any batch. After compaction
+    // both the batch positions and the caller's cursor must use the new base.
+    const int required = start_pos + total_tokens - (g_n_ctx - OVERFLOW_HEADROOM);
+    if (required > 0) {
+        if (!shift_context(required)) {
+            return 1;
+        }
+        start_pos = current_position;
+    }
     const int step_size = (on_progress && total_tokens > 512)
         ? std::min(g_batch_size, 512)
         : g_batch_size;
@@ -2306,11 +2318,6 @@ static int decode_tokens_in_batches(
         const int cur_batch_size = std::min(total_tokens - i, step_size);
         common_batch_clear(batch);
         LOGv("%s: Preparing a batch size of %d starting at: %d", __func__, cur_batch_size, i);
-
-        if (start_pos + i + cur_batch_size >= g_n_ctx - OVERFLOW_HEADROOM) {
-            LOGw("%s: Current batch won't fit into context! Shifting...", __func__);
-            shift_context();
-        }
 
         for (int j = 0; j < cur_batch_size; j++) {
             const llama_token token_id = tokens[i + j];
@@ -2758,6 +2765,7 @@ Java_com_mobiinfer_demo_LlamaEngine_processUserPrompt(
         jstring juser_prompt,
         jint n_predict
 ) {
+    g_context_truncated = false;
     if (g_moe_runtime) {
         ScopedJniUtfChars text(env, juser_prompt);
         if (!text) {
@@ -2904,7 +2912,7 @@ Java_com_mobiinfer_demo_LlamaEngine_processUserPrompt(
             return 2;
         }
 
-        current_position += user_prompt_size;
+        current_position += (int) user_tokens.size();
         generation_start_position = current_position;
     }
 
@@ -3379,7 +3387,7 @@ Java_com_mobiinfer_demo_LlamaEngine_wasContextTruncatedNative(
         JNIEnv * /*env*/,
         jobject /*unused*/
 ) {
-    return g_moe_runtime && g_moe_runtime->contextTruncated() ? JNI_TRUE : JNI_FALSE;
+    return (g_moe_runtime ? g_moe_runtime->contextTruncated() : g_context_truncated) ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C"
@@ -3405,14 +3413,17 @@ Java_com_mobiinfer_demo_LlamaEngine_generateNextToken(
              __func__, (void *) g_context, (void *) g_model, (void *) g_sampler);
         return nullptr;
     }
-    if (current_position >= g_n_ctx - OVERFLOW_HEADROOM) {
-        LOGw("%s: Context full! Shifting...", __func__);
-        shift_context();
-    }
-
     if (current_position >= stop_generation_position) {
-        LOGw("%s: STOP: hitting stop position: %d", __func__, stop_generation_position);
         return nullptr;
+    }
+    const int required = current_position + 1 - (g_n_ctx - OVERFLOW_HEADROOM);
+    if (required > 0) {
+        const llama_pos before = current_position;
+        if (!shift_context(required)) {
+            g_context_truncated = true;
+            return nullptr;
+        }
+        stop_generation_position -= before - current_position;
     }
 
     const auto new_token_id = common_sampler_sample(g_sampler, g_context, -1);
