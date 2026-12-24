@@ -204,6 +204,7 @@ static void test_scoped_env_restoration() {
     // Simulate LlamaEngine process-global env before imagegen runs.
     mobiinfer::ScopedEnvGuard outer;
     outer.set("GGML_HEXAGON_MBUF", "512M,1536M,4G");
+    outer.set("GGML_HEXAGON_HOSTBUF", "0");
     outer.set("GGML_HEXAGON_OPPOLL", "1");
     outer.set("GGML_HEXAGON_PROFILE", "1");
     outer.unset("SD_CUT_STRIDE");
@@ -212,11 +213,13 @@ static void test_scoped_env_restoration() {
         mobiinfer::ScopedEnvGuard image_guard;
         auto p = resolve_imagegen_hexagon_env(15LL * kGiB, "v81", "", "");
         image_guard.set("GGML_HEXAGON_MBUF", p.mbuf);
+        image_guard.set("GGML_HEXAGON_HOSTBUF", "1");
         image_guard.set("GGML_HEXAGON_OPPOLL", p.oppoll);
         image_guard.set("GGML_HEXAGON_PROFILE", "0");
         image_guard.set("SD_CUT_STRIDE", "12");
 
         CHECK(mobiinfer::android_env_get_string("GGML_HEXAGON_MBUF") == "3072M,1536M,6144M");
+        CHECK(mobiinfer::android_env_get_string("GGML_HEXAGON_HOSTBUF") == "1");
         CHECK(mobiinfer::android_env_get_string("GGML_HEXAGON_OPPOLL") == "0");
         CHECK(mobiinfer::android_env_get_string("GGML_HEXAGON_PROFILE") == "0");
         CHECK(mobiinfer::android_env_get_string("SD_CUT_STRIDE") == "12");
@@ -224,6 +227,7 @@ static void test_scoped_env_restoration() {
 
     // After image_guard destructs, LLM env is bit-for-bit restored.
     CHECK(mobiinfer::android_env_get_string("GGML_HEXAGON_MBUF") == "512M,1536M,4G");
+    CHECK(mobiinfer::android_env_get_string("GGML_HEXAGON_HOSTBUF") == "0");
     CHECK(mobiinfer::android_env_get_string("GGML_HEXAGON_OPPOLL") == "1");
     CHECK(mobiinfer::android_env_get_string("GGML_HEXAGON_PROFILE") == "1");
     CHECK(!mobiinfer::android_env_is_set("SD_CUT_STRIDE"));
