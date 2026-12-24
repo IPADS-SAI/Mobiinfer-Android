@@ -1771,6 +1771,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     probe.kv_streaming = moe_should_use_streaming_kv(probe.context_size, qwen4, low_vmem) && probe.kv_paged;
     impl->kv_streaming_upfront = probe.kv_streaming;
     const bool gsq_q3k = qwen4 && mobiinfer::is_qwen4_gsq_q3k(model);
+    const bool gsq_sm8850 = gsq_q3k && mobiinfer::android_prop_get("ro.soc.model") == "SM8850";
     const bool is_q2k_layer = mobiinfer::use_q2k_layer_defaults(probe.layer0_bytes, gsq_q3k);
     const bool is_16g_device = phys_bytes >= 14LL * 1024LL * 1024LL * 1024LL;
     const bool qwen4_q2k_16g = qwen4 && !low_vmem && is_q2k_layer &&
@@ -1823,7 +1824,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             const bool adapt_disabled = (adapt_tri == 0);
             const bool adapt_forced = (adapt_tri == 1);
             const bool auto_adapt = !adapt_disabled && cfg_draft_n_max <= 0 &&
-                                    mobiinfer::default_adaptive_draft_enabled(dft_in);
+                                    mobiinfer::default_adaptive_draft_enabled(dft_in, gsq_sm8850);
             if (cfg_draft_n_max > 0) {
                 resolved_n_max = cfg_draft_n_max;
                 resolved_n_base = cfg_draft_n_max;
@@ -2295,8 +2296,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         // so init prealloc, progressive boot, and post-load/post-generate pressure recovery
         // share one ZRAM-safe floor above OEM lmkd thresholds. Explicit user/prop overrides win
         // while preserving strict shrink_low < grow_high hysteresis on partial overrides.
-        const bool reserve_q3k_prefill = shared_pf_dec_pool_on && gsq_q3k && memory_budget_mb >= 12000 &&
-            mobiinfer::android_prop_get("ro.soc.model") == "SM8850";
+        const bool reserve_q3k_prefill = shared_pf_dec_pool_on && gsq_sm8850 && memory_budget_mb >= 12000;
         const auto wm = mobiinfer::resolve_default_chunk_watermarks(
             phys_bytes, probe.kv_streaming, reserve_q3k_prefill);
         const bool has_low  = mobiinfer::android_env_is_set("LLAMA_MOE_CHUNK_SHRINK_LOW_MB");

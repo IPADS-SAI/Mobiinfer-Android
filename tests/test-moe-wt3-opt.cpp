@@ -980,6 +980,8 @@ static void test_adaptive_speculative_controller() {
         DraftDefaultsInput q4q3{};
         q4q3.is_dflash = true; q4q3.qwen4 = true; q4q3.is_q2k_layer = false;
         assert(default_adaptive_draft_enabled(q4q3));
+        assert(!default_adaptive_draft_enabled(q4q3, /*gsq_sm8850=*/true));
+        assert(default_draft_n_max(q4q3) == 3);
         assert(default_adaptive_draft_n_base(q4q3, 10200) == 5);
         assert(default_adaptive_draft_n_base(q4q3, 7200) == 5);
         assert(default_adaptive_draft_n_base(q4q3, 6500) == 3);

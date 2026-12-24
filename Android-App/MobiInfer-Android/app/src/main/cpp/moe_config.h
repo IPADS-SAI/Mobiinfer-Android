@@ -212,8 +212,11 @@ inline float resolve_draft_p_min(float cfg_draft_p_min, float auto_p_min) {
 //     streaks (verify_rows=8 <= WINDOW_MAX_ROWS=8) with p_min_ext=0.45.
 //   - Qwen4 Q2_K DFlash2 defaults to six drafts. I/O-aware depth control can
 //     still shorten individual steps independently of LLAMA_SPEC_ADAPTIVE.
-inline bool default_adaptive_draft_enabled(const DraftDefaultsInput & in) {
-    return (in.is_dflash && in.qwen4 && !in.is_q2k_layer) ||
+inline bool default_adaptive_draft_enabled(const DraftDefaultsInput & in, bool gsq_sm8850 = false) {
+    // Wider speculative verification repeatedly caused DSP queue error 0x27
+    // on SM8850 with GSQ-RCO. Use the Q3_K three-draft default there unless
+    // the caller explicitly selects a draft depth or adaptive mode.
+    return (in.is_dflash && in.qwen4 && !in.is_q2k_layer && !gsq_sm8850) ||
            (in.is_dspark && (in.qwen35 || in.minicpm5));
 }
 
