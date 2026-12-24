@@ -308,6 +308,11 @@ void test_hlos_encoding_retry_and_fatal_read() {
 } // namespace
 
 int main() {
+    CHECK(ggml_hexagon_skip_env_open(0x72u, 0x72u), "repeated 0x72 stops before env");
+    CHECK(ggml_hexagon_skip_env_open(0x80000600u, 0x80000600u), "repeated DSP RPC error stops before env");
+    CHECK(!ggml_hexagon_skip_env_open(0x72u, 0x80000600u), "mixed errors preserve env retry");
+    CHECK(!ggml_hexagon_skip_env_open(2u, 2u), "unrelated errors preserve env retry");
+    CHECK(!ggml_hexagon_skip_env_open(0x72u, 0u), "successful search is usable");
     test_fatal_fastrpc_error_classification();
     test_fast_path_noblock_zero_clock_overhead();
     test_async_cdsp_fatal_aborts_spin_immediately();

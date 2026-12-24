@@ -40,6 +40,13 @@ static constexpr uint32_t GGML_HEXAGON_AEE_ERPC           = GGML_HEXAGON_AEE_ERP
 static constexpr uint32_t GGML_HEXAGON_AEE_ECONNRESET     = 104u;        // ECONNRESET / AEE_ECONNRESET
 static constexpr uint32_t GGML_HEXAGON_AEE_EWOULDBLOCK    = 516u;        // AEE_EWOULDBLOCK
 
+// On Android the vendor runtime can abort inside the third remote_handle64_open
+// after both URI strategies failed with the same code. A skipped search has
+// no result, so it must not suppress the environment fallback.
+static inline bool ggml_hexagon_skip_env_open(uint32_t absolute_rc, uint32_t search_rc) {
+    return absolute_rc == search_rc && (search_rc == 0x72u || search_rc == GGML_HEXAGON_AEE_ERPC_DSP);
+}
+
 static constexpr uint64_t GGML_HEXAGON_SPIN_ESCALATE_MS  = 50ULL;
 static constexpr uint64_t GGML_HEXAGON_WAIT_TIMEOUT_MS   = 30000ULL;
 static constexpr uint32_t GGML_HEXAGON_SPIN_CHECK_STRIDE = 4096u;
