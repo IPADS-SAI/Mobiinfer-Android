@@ -695,6 +695,13 @@ static void test_speculative_defaults_policy() {
     using mobiinfer::default_draft_p_min;
     using mobiinfer::resolve_draft_p_min;
 
+    const bool gsq = mobiinfer::is_qwen4_gsq_q3k("/models/qwen4-35b-a3b-gsq-rco-q3k/models/qwen4-les-hexagon.gguf");
+    assert(gsq && !mobiinfer::use_q2k_layer_defaults(266338304, gsq));
+    assert(!mobiinfer::is_qwen4_gsq_q3k("/models/qwen4-35b-a3b-gsq-rco-q3k-copy/models/model.gguf"));
+    assert(mobiinfer::use_q2k_layer_defaults(266338304, false));
+    assert(!mobiinfer::use_q2k_layer_defaults(0, false));
+    assert(!mobiinfer::use_q2k_layer_defaults(300LL * 1024 * 1024, false));
+
     // Qwen4 DFlash2: Q2_K -> n_max=6 (narrow window 1..64 enables cum_p_sel 0.20);
     // Q3_K/Q4_K -> n_max=3 (partial cache 1..140 enables cum_p_sel 0.30).
     {

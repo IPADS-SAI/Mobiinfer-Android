@@ -129,6 +129,16 @@ inline void reset_vision_layer_windows(bool custom) {
     }
 }
 
+// GSQ-RCO Q3_K uses mixed expert sizes. Its 254 MiB first layer falls
+// below the legacy Q2_K threshold despite the package being Q3_K.
+inline bool is_qwen4_gsq_q3k(const std::string & path) {
+    return path.find("/qwen4-35b-a3b-gsq-rco-q3k/") != std::string::npos;
+}
+
+inline bool use_q2k_layer_defaults(int64_t layer0_bytes, bool gsq_q3k) {
+    return !gsq_q3k && layer0_bytes > 0 && layer0_bytes < 300LL * 1024 * 1024;
+}
+
 // Default speculative draft length (n_max) and confidence early-stop threshold (p_min)
 // calibrated from SM8850/SM8975 real-device sweeps:
 //   - Qwen4 DFlash2: n_max=5 on Q2_K, n_max=3 on Q3_K/Q4_K; narrow initial window
