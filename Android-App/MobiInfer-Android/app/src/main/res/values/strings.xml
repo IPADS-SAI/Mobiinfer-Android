@@ -241,6 +241,9 @@
     <string name="thinking_in_progress">思考中…</string>
     <string name="model_loading_in_progress">加载模型中…</string>
     <string name="thinking_process">思考过程</string>
+    <string name="copy_response">复制回复</string>
+    <string name="response_copied">已复制回复</string>
+    <string name="response_copy_failed">无法复制回复</string>
     <string name="copy_code">复制代码</string>
     <string name="copy_code_count">复制代码 (%1$d)</string>
     <string name="copy_code_picker_title">选择要复制的代码块</string>

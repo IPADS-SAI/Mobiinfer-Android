@@ -227,7 +227,10 @@
 <string name="thinking_in_progress">Denke nach…</string>
 <string name="model_loading_in_progress">Modell wird geladen…</string>
 <string name="thinking_process">Nachdenken</string>
-<string name="copy_code">Code kopieren</string>
+<string name="copy_response">Antwort kopieren</string>
+    <string name="response_copied">Antwort kopiert</string>
+    <string name="response_copy_failed">Kopieren der Antwort fehlgeschlagen</string>
+    <string name="copy_code">Code kopieren</string>
 <string name="copy_code_count">Code kopieren (%1$d)</string>
 <string name="copy_code_picker_title">Codeblock kopieren</string>
 <string name="copy_code_generic_label">Code</string>
