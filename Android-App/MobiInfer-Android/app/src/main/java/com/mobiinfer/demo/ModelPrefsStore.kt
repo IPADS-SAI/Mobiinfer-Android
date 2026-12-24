@@ -178,27 +178,18 @@ object ModelPrefsStore {
         SD_8_GEN_3("SM8650"),
     }
 
-    // Match exact SMxxxx platform tokens (e.g. "SM8650", "SM8650-AB", "QTI SM8550",
-    // "SM8475P") without false-matching longer numeric suffixes like "SM85500".
-    private val LEGACY_SNAPDRAGON_PATTERNS: List<Pair<Regex, LegacySnapdragonChip>> = listOf(
-        Regex("(?<![A-Z0-9])SM8650(?![0-9])", RegexOption.IGNORE_CASE) to LegacySnapdragonChip.SD_8_GEN_3,
-        Regex("(?<![A-Z0-9])SM8635(?![0-9])", RegexOption.IGNORE_CASE) to LegacySnapdragonChip.SD_8S_GEN_3,
-        Regex("(?<![A-Z0-9])SM8550(?![0-9])", RegexOption.IGNORE_CASE) to LegacySnapdragonChip.SD_8_GEN_2,
-        Regex("(?<![A-Z0-9])SM8475(?![0-9])", RegexOption.IGNORE_CASE) to LegacySnapdragonChip.SD_8_PLUS_GEN_1,
-        Regex("(?<![A-Z0-9])SM8450(?![0-9])", RegexOption.IGNORE_CASE) to LegacySnapdragonChip.SD_8_GEN_1,
-    )
-
     internal fun currentSocModel(): String =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MODEL.orEmpty() else ""
 
     internal fun detectLegacySnapdragonChip(
         socModel: String = currentSocModel(),
-    ): LegacySnapdragonChip? {
-        val normalized = socModel.trim()
-        if (normalized.isEmpty()) return null
-        return LEGACY_SNAPDRAGON_PATTERNS.firstOrNull { (regex, _) ->
-            regex.containsMatchIn(normalized)
-        }?.second
+    ): LegacySnapdragonChip? = when (HexagonArch.matchBaseSocToken(socModel)) {
+        "SM8650" -> LegacySnapdragonChip.SD_8_GEN_3
+        "SM8635" -> LegacySnapdragonChip.SD_8S_GEN_3
+        "SM8550" -> LegacySnapdragonChip.SD_8_GEN_2
+        "SM8475" -> LegacySnapdragonChip.SD_8_PLUS_GEN_1
+        "SM8450" -> LegacySnapdragonChip.SD_8_GEN_1
+        else -> null
     }
 
     fun shouldShowLegacySnapdragonNotice(context: Context): Boolean =
@@ -259,20 +250,29 @@ object ModelPrefsStore {
             val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
             val info = ActivityManager.MemoryInfo()
             am.getMemoryInfo(info)
-            seedDeviceDefaults(prefs, Build.SOC_MODEL, info.totalMem, manufacturer, brand)
+            seedDeviceDefaults(
+                prefs = prefs,
+                soc = Build.SOC_MODEL,
+                totalBytes = info.totalMem,
+                manufacturer = manufacturer,
+                brand = brand,
+                backendDescription = LlamaEngine.getActiveBackendDescription(),
+            )
         }
         migrateXiaomiElasticDefaultIfNeeded(prefs, manufacturer, brand)
     }
 
-    // Match the native 16 GB tier. Android reports usable RAM after hardware reservations.
+    // Match the native 16 GB Hexagon v81 tier. Android reports usable RAM after hardware reservations.
     internal fun seedDeviceDefaults(
         prefs: SharedPreferences,
         soc: String,
         totalBytes: Long,
         manufacturer: String = Build.MANUFACTURER.orEmpty(),
         brand: String = Build.BRAND.orEmpty(),
+        backendDescription: String = "",
     ) {
-        if (prefs.all.isNotEmpty() || !soc.startsWith("SM8850", ignoreCase = true) ||
+        val arch = HexagonArch.resolve(backendDescription, soc)
+        if (prefs.all.isNotEmpty() || arch != HexagonArch.V81 ||
             totalBytes < 14L * 1024 * 1024 * 1024
         ) return
         prefs.edit()

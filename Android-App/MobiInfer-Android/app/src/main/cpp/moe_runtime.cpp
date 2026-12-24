@@ -1799,9 +1799,9 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     probe.kv_paged = kv_paged_policy.enabled;
     probe.kv_streaming = moe_should_use_streaming_kv(probe.context_size, qwen4, low_vmem) && probe.kv_paged;
     impl->kv_streaming_upfront = probe.kv_streaming;
+    const int htp_arch = mobiinfer::hexagon_htp_arch();
     const bool gsq_q3k = qwen4 && mobiinfer::is_qwen4_gsq_q3k(model);
-    const bool gsq_sm8850 = mobiinfer::use_gsq_sm8850_profile(
-        gsq_q3k, mobiinfer::android_prop_get("ro.soc.model"));
+    const bool gsq_v81 = mobiinfer::use_gsq_v81_profile(gsq_q3k, htp_arch);
     const bool is_q2k_layer = mobiinfer::use_q2k_layer_defaults(probe.layer0_bytes, gsq_q3k);
     const bool is_16g_device = phys_bytes >= 14LL * 1024LL * 1024LL * 1024LL;
     const bool qwen4_q2k_16g = qwen4 && !low_vmem && is_q2k_layer &&
@@ -1854,7 +1854,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             const bool adapt_disabled = (adapt_tri == 0);
             const bool adapt_forced = (adapt_tri == 1);
             const bool auto_adapt = !adapt_disabled && cfg_draft_n_max <= 0 &&
-                                    mobiinfer::default_adaptive_draft_enabled(dft_in, gsq_sm8850);
+                                    mobiinfer::default_adaptive_draft_enabled(dft_in, gsq_v81);
             if (cfg_draft_n_max > 0) {
                 resolved_n_max = cfg_draft_n_max;
                 resolved_n_base = cfg_draft_n_max;
@@ -1944,12 +1944,12 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     probe.shared_pf_dec_pool = shared_pf_dec_pool_on;
     impl->memory_probe = probe;
     impl->cache_slots = plan.cache_slots;
-    // Keep this default local to the tested elastic Q2_K profile. Explicit
-    // runtime overrides, including zero, always take precedence.
-    const bool sm8850_profile = qwen4_q2k_16g && is_16g_device && chunk_paging_on &&
-        memory_budget_mb == 11200 && probe.context_size == 4096 &&
-        mobiinfer::android_prop_get("ro.soc.model").rfind("SM8850", 0) == 0;
-    const int default_prefetch = sm8850_profile ? 8 : plan.prefetch;
+    // Keep this default local to the tested Hexagon v81 elastic Q2_K profile.
+    // Explicit runtime overrides, including zero, always take precedence.
+    const bool v81_prefetch_profile = mobiinfer::use_v81_16g_q2k_prefetch_profile(
+        qwen4_q2k_16g, is_16g_device, chunk_paging_on,
+        memory_budget_mb, probe.context_size, htp_arch);
+    const int default_prefetch = v81_prefetch_profile ? 8 : plan.prefetch;
     int prefetch = config_had_prefetch ? cfg_prefetch : default_prefetch;
     if (prefetch != plan.prefetch) {
         // Keep the total decode window within the budget when comparing prefetch depths.
@@ -2181,7 +2181,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
                 }
                 set_default_env("LLAMA_Q4_FUSED_RS_VERIFY", "2");
                 set_default_env("LLAMA_Q4_RS_HOST_BUFFER", "1");
-                mobiinfer::apply_qwen4_target_sync_default(env, gsq_sm8850);
+                mobiinfer::apply_qwen4_target_sync_default(env, gsq_v81);
                 if (probe.low_ram_slimming && p.speculative.draft.n_max >= 2 && !p.speculative.draft.ddtree_enabled) {
                     set_default_env("LLAMA_GDN_DEFERRED_COMMIT", "1");
                 }
@@ -2326,7 +2326,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         // so init prealloc, progressive boot, and post-load/post-generate pressure recovery
         // share one ZRAM-safe floor above OEM lmkd thresholds. Explicit user/prop overrides win
         // while preserving strict shrink_low < grow_high hysteresis on partial overrides.
-        const bool reserve_q3k_prefill = shared_pf_dec_pool_on && gsq_sm8850 && memory_budget_mb >= 12000;
+        const bool reserve_q3k_prefill = shared_pf_dec_pool_on && gsq_v81 && memory_budget_mb >= 12000;
         const auto wm = mobiinfer::resolve_default_chunk_watermarks(
             phys_bytes, probe.kv_streaming, reserve_q3k_prefill);
         const bool has_low  = mobiinfer::android_env_is_set("LLAMA_MOE_CHUNK_SHRINK_LOW_MB");

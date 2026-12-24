@@ -41,22 +41,112 @@ static void test_qwen4_target_sync_default() {
     constexpr const char * scope = "LLAMA_Q4_TARGET_SYNC_SCOPE";
     mobiinfer::ScopedEnvGuard outer;
     outer.unset(scope);
+    using mobiinfer::HexagonHtpArch;
+    using mobiinfer::use_gsq_v81_profile;
     using mobiinfer::use_gsq_sm8850_profile;
+    CHECK(use_gsq_v81_profile(true, HexagonHtpArch::V81), "v81 enum enables GSQ profile");
+    CHECK(use_gsq_v81_profile(true, 81), "v81 int enables GSQ profile");
+    CHECK(!use_gsq_v81_profile(false, 81), "non-GSQ model on v81 keeps defaults");
+    CHECK(!use_gsq_v81_profile(true, 79), "v79 keeps defaults");
+    CHECK(!use_gsq_v81_profile(true, 85), "v85 keeps defaults");
+    CHECK(!use_gsq_v81_profile(true, 0), "unknown arch keeps defaults");
     CHECK(use_gsq_sm8850_profile(true, "SM8850"), "phone GSQ profile");
     CHECK(use_gsq_sm8850_profile(true, "SM8850P"), "tablet GSQ profile");
+    CHECK(use_gsq_sm8850_profile(true, "SM8850-AC"), "AC variant GSQ profile");
+    CHECK(use_gsq_sm8850_profile(true, "QTI SM8850-AB"), "prefixed variant GSQ profile");
     CHECK(!use_gsq_sm8850_profile(false, "SM8850P"), "other tablet models keep their defaults");
     CHECK(!use_gsq_sm8850_profile(true, "SM8750P"), "older tablet keeps its defaults");
-    CHECK(!use_gsq_sm8850_profile(true, "SM8850X"), "unknown suffix keeps its defaults");
-    for (bool gsq_sm8850 : {true, false}) {
+    CHECK(!use_gsq_sm8850_profile(true, "SM8975P"), "v85 device keeps its defaults");
+    CHECK(!use_gsq_sm8850_profile(true, "SM88500"), "longer numeric token keeps its defaults");
+    CHECK(!use_gsq_sm8850_profile(true, "XSM8850"), "alnum prefix keeps its defaults");
+    for (bool gsq_v81 : {true, false}) {
         mobiinfer::ScopedEnvGuard runtime;
-        mobiinfer::apply_qwen4_target_sync_default(runtime, gsq_sm8850);
-        CHECK(env_equals(scope, gsq_sm8850 ? "0" : "3"), "target sync follows the device and model profile");
+        mobiinfer::apply_qwen4_target_sync_default(runtime, gsq_v81);
+        CHECK(env_equals(scope, gsq_v81 ? "0" : "3"), "target sync follows the device and model profile");
     }
     CHECK(env_equals(scope, nullptr), "target sync default ends with the runtime");
     outer.set(scope, "2");
     mobiinfer::ScopedEnvGuard runtime;
     mobiinfer::apply_qwen4_target_sync_default(runtime, true);
     CHECK(env_equals(scope, "2"), "honor explicit target sync override");
+}
+
+static void test_hexagon_htp_arch_detection() {
+    using mobiinfer::HexagonHtpArch;
+    using mobiinfer::decode_fastrpc_arch_ver;
+    using mobiinfer::default_htp_sessions_for_arch;
+    using mobiinfer::detect_hexagon_htp_arch;
+    using mobiinfer::detect_hexagon_htp_arch_version;
+    using mobiinfer::use_v81_16g_q2k_prefetch_profile;
+
+    // 1. Hardware-probed DSP arch takes precedence over unknown or conflicting SoC strings.
+    CHECK(detect_hexagon_htp_arch(81, "UNKNOWN_SOC") == HexagonHtpArch::V81,
+          "probed v81 overrides unknown SoC");
+    CHECK(detect_hexagon_htp_arch_version(81, "UNKNOWN_SOC") == 81,
+          "probed v81 version overrides unknown SoC");
+    CHECK(detect_hexagon_htp_arch(79, "SM8850") == HexagonHtpArch::V79,
+          "probed v79 overrides conflicting SoC");
+    CHECK(detect_hexagon_htp_arch(85, "") == HexagonHtpArch::V85,
+          "probed v85 works with empty SoC");
+    CHECK(detect_hexagon_htp_arch_version(87, "SM8850") == 87,
+          "future probed DSP arch preserved without SoC fallback");
+
+    // 2. Clean prefix/token fallback when probed_dsp_arch <= 0.
+    CHECK(detect_hexagon_htp_arch(0, "SM8975") == HexagonHtpArch::V85, "SM8975 -> v85");
+    CHECK(detect_hexagon_htp_arch(-1, "SM8975P") == HexagonHtpArch::V85, "SM8975P -> v85");
+    CHECK(detect_hexagon_htp_arch(0, "SM8850") == HexagonHtpArch::V81, "SM8850 -> v81");
+    CHECK(detect_hexagon_htp_arch(0, "SM8850P") == HexagonHtpArch::V81, "SM8850P -> v81");
+    CHECK(detect_hexagon_htp_arch(0, "SM8850-AB") == HexagonHtpArch::V81, "SM8850-AB -> v81");
+    CHECK(detect_hexagon_htp_arch(0, "SM8850-AC") == HexagonHtpArch::V81, "SM8850-AC -> v81");
+    CHECK(detect_hexagon_htp_arch(0, "sm8850p") == HexagonHtpArch::V81, "lowercase sm8850p -> v81");
+    CHECK(detect_hexagon_htp_arch(0, "QTI SM8850-AC") == HexagonHtpArch::V81, "QTI SM8850-AC -> v81");
+    CHECK(detect_hexagon_htp_arch(0, "SM8750") == HexagonHtpArch::V79, "SM8750 -> v79");
+    CHECK(detect_hexagon_htp_arch(0, "SM8750-AB") == HexagonHtpArch::V79, "SM8750-AB -> v79");
+    CHECK(detect_hexagon_htp_arch(0, "SM8650-QRD") == HexagonHtpArch::V75, "SM8650-QRD -> v75");
+    CHECK(detect_hexagon_htp_arch(0, "SM8635") == HexagonHtpArch::V75, "SM8635 -> v75");
+    CHECK(detect_hexagon_htp_arch(0, "SM7675") == HexagonHtpArch::V75, "SM7675 -> v75");
+    CHECK(detect_hexagon_htp_arch(0, "SM7550") == HexagonHtpArch::V75, "SM7550 -> v75");
+    CHECK(detect_hexagon_htp_arch(0, "QTI SM8550-AC") == HexagonHtpArch::V73, "SM8550-AC -> v73");
+    CHECK(detect_hexagon_htp_arch(0, "SM8475P") == HexagonHtpArch::V73, "SM8475P -> v73");
+    CHECK(detect_hexagon_htp_arch(0, "sm8450-ab") == HexagonHtpArch::V73, "sm8450-ab -> v73");
+
+    // 3. Non-Qualcomm and boundary-invalid tokens resolve cleanly to UNKNOWN (0).
+    CHECK(detect_hexagon_htp_arch_version(0, "") == 0, "empty SoC -> 0");
+    CHECK(detect_hexagon_htp_arch_version(0, "Exynos 2400") == 0, "Exynos -> 0");
+    CHECK(detect_hexagon_htp_arch_version(0, "MT6991") == 0, "MediaTek -> 0");
+    CHECK(detect_hexagon_htp_arch_version(0, "Tensor G4") == 0, "Tensor -> 0");
+    CHECK(detect_hexagon_htp_arch_version(0, "SM85500") == 0, "SM85500 rejected");
+    CHECK(detect_hexagon_htp_arch_version(0, "SM88500") == 0, "SM88500 rejected");
+    CHECK(detect_hexagon_htp_arch_version(0, "XSM8650") == 0, "XSM8650 rejected");
+
+    // 4. FastRPC ARCH_VER BCD decoder.
+    CHECK(decode_fastrpc_arch_ver(0x73u) == 73, "BCD 0x73 -> 73");
+    CHECK(decode_fastrpc_arch_ver(0x75u) == 75, "BCD 0x75 -> 75");
+    CHECK(decode_fastrpc_arch_ver(0x79u) == 79, "BCD 0x79 -> 79");
+    CHECK(decode_fastrpc_arch_ver(0x81u) == 81, "BCD 0x81 -> 81");
+    CHECK(decode_fastrpc_arch_ver(0x85u) == 85, "BCD 0x85 -> 85");
+    CHECK(decode_fastrpc_arch_ver(0x00000181u) == 81, "high bytes masked off");
+    CHECK(decode_fastrpc_arch_ver(0x00u) == 0, "0x00 -> 0");
+    CHECK(decode_fastrpc_arch_ver(0xABu) == 0, "non-BCD 0xAB -> 0");
+
+    // 5. HTP session defaults by HTP arch: v79 dual-CDSP (2), >= v81 & legacy/unknown (1).
+    CHECK(default_htp_sessions_for_arch(HexagonHtpArch::V79) == 2, "v79 defaults to 2 sessions");
+    CHECK(default_htp_sessions_for_arch(79) == 2, "79 defaults to 2 sessions");
+    CHECK(default_htp_sessions_for_arch(HexagonHtpArch::V81) == 1, "v81 defaults to 1 session");
+    CHECK(default_htp_sessions_for_arch(HexagonHtpArch::V85) == 1, "v85 defaults to 1 session");
+    CHECK(default_htp_sessions_for_arch(HexagonHtpArch::V75) == 1, "v75 defaults to 1 session");
+    CHECK(default_htp_sessions_for_arch(HexagonHtpArch::V73) == 1, "v73 defaults to 1 session");
+    CHECK(default_htp_sessions_for_arch(HexagonHtpArch::UNKNOWN) == 1, "unknown defaults to 1 session");
+
+    // 6. v81 16 GB elastic Q2_K prefetch profile gating.
+    CHECK(use_v81_16g_q2k_prefetch_profile(true, true, true, 11200, 4096, 81),
+          "v81 16G Q2_K 11200/4096 enables prefetch=8 profile");
+    CHECK(!use_v81_16g_q2k_prefetch_profile(true, true, true, 11200, 4096, 79),
+          "v79 does not enable v81 prefetch profile");
+    CHECK(!use_v81_16g_q2k_prefetch_profile(true, true, true, 11200, 4096, 85),
+          "v85 does not enable v81 prefetch profile");
+    CHECK(!use_v81_16g_q2k_prefetch_profile(true, true, true, 11200, 4096, 0),
+          "unknown arch does not enable v81 prefetch profile");
 }
 
 static void test_idle_snapshot_precision() {
@@ -1238,6 +1328,7 @@ static void test_kmp_affinity_init_policy() {
 
 int main() {
     test_qwen4_target_sync_default();
+    test_hexagon_htp_arch_detection();
     test_idle_snapshot_precision();
     test_set_and_restore_absent_env();
     test_overwrite_and_restore_existing_env();
