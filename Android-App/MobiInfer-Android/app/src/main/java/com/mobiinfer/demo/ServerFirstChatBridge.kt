@@ -450,6 +450,33 @@ internal class ServerFirstChatBridge {
             val contextLimit: Int = 0,
         )
 
+        data class PrefillAllocationError(
+            val layer: Int, val group: Int, val requiredSlots: Int,
+            val availableMiB: Int? = null, val reserveMiB: Int? = null, val chunkMiB: Int? = null,
+        )
+
+        // Before streaming the server wraps errors in {"error": ...}. Once
+        // headers are sent an SSE error event can also carry a bare object.
+        fun parsePrefillAllocationError(error: Throwable): PrefillAllocationError? {
+            if (error !is LocalServerChatClient.LocalServerHttpException || error.statusCode != 503) return null
+            val root = try {
+                LocalServerChatClient.MinimalJson.parse(error.errorBody) as? Map<*, *>
+            } catch (_: IllegalArgumentException) {
+                null
+            } ?: return null
+            val details = (root["error"] as? Map<*, *>) ?: root
+            if (details["type"] != "moe_prefill_allocation_error") return null
+            fun number(key: String) = (details[key] as? Number)?.toString()?.toIntOrNull()
+            return PrefillAllocationError(
+                layer = number("layer")?.takeIf { it >= 0 } ?: return null,
+                group = number("group")?.takeIf { it >= 0 } ?: return null,
+                requiredSlots = number("required_slots")?.takeIf { it > 0 } ?: return null,
+                availableMiB = number("available_mib")?.takeIf { it >= 0 },
+                reserveMiB = number("reserve_mib")?.takeIf { it > 0 },
+                chunkMiB = number("chunk_mib")?.takeIf { it > 0 },
+            )
+        }
+
         private val EXCEED_TOKENS_REGEX = Regex(
             pattern = """(?:request|input)\s*\((\d+)\s*tokens?\)\s*(?:exceeds|is\s+larger\s+than)[^()]*\((\d+)\s*tokens?\)""",
             option = RegexOption.IGNORE_CASE,

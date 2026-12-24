@@ -3682,7 +3682,7 @@ bool llama_moe_slot_runtime::impl::ensure_pf_delta_one_chunk(
         const std::atomic<bool> * cancel_flag,
         bool * allocated_new, bool * mem_stopped,
         bool caller_may_sync_dsp,
-        bool * refused_in_flight) {
+        bool * refused_in_flight, int64_t * stopped_avail_kb) {
     if (allocated_new)     *allocated_new     = false;
     if (mem_stopped)       *mem_stopped       = false;
     if (refused_in_flight) *refused_in_flight = false;
@@ -3753,6 +3753,7 @@ bool llama_moe_slot_runtime::impl::ensure_pf_delta_one_chunk(
         const int64_t avail_kb = pressure_read_avail_kb();
         if (!llama_moe::pf_delta_prealloc_mem_allows(avail_kb, safety_floor_kb, chunk_kb)) {
             if (mem_stopped) *mem_stopped = true;
+            if (stopped_avail_kb) *stopped_avail_kb = avail_kb;
             return false;
         }
     }
@@ -3841,7 +3842,7 @@ void llama_moe_slot_runtime::impl::maybe_activate_pf_delta_single_bank() {
 // borrowing idle group-matched chunks from chunk_pool_ledger.free before allocating temp chunks.
 bool llama_moe_slot_runtime::impl::ensure_pf_delta_chunks(
         int32_t dgid, int bank_id, int32_t need_slots, bool allow_dsp_sync,
-        bool * refused_in_flight) {
+        bool * refused_in_flight, llama_moe_prefill_error & memory) {
     if (refused_in_flight) *refused_in_flight = false;
     if (dgid < 0 || (size_t) dgid >= pf_delta_groups.size() ||
         bank_id < 0 || bank_id >= 2 || pf_delta_chunk_slots <= 0) {
@@ -3887,16 +3888,21 @@ bool llama_moe_slot_runtime::impl::ensure_pf_delta_chunks(
         bool allocated_new     = false;
         bool mem_stopped       = false;
         bool refused_mid_graph = false;
+        int64_t avail_kb = -1;
         if (!ensure_pf_delta_one_chunk(dgid, bank_id, need_chunks,
                                        hard_floor_kb, /*allow_borrow=*/true,
                                        nullptr, &allocated_new, &mem_stopped,
-                                       allow_dsp_sync, &refused_mid_graph)) {
+                                       allow_dsp_sync, &refused_mid_graph, &avail_kb)) {
             if (refused_mid_graph && refused_in_flight) {
                 *refused_in_flight = true;
             }
             if (mem_stopped) {
                 pf_delta_single_bank_requested.store(true, std::memory_order_release);
-                const int64_t avail_kb = pressure_read_avail_kb();
+                if (avail_kb > 0) {
+                    memory.available_mib = int32_t(avail_kb / 1024);
+                    memory.reserve_mib = int32_t(hard_floor_kb / 1024);
+                    memory.chunk_mib = int32_t((chunk_kb + 1023) / 1024);
+                }
                 moe_log("shared-pf-pool: sync delta alloc stopped by low-memory floor "
                         "(dgid=%d bank=%d need_chunks=%d avail=%.1fMiB floor=%.1fMiB chunk=%.1fMiB)",
                         (int) dgid, bank_id, (int) need_chunks,

@@ -17,6 +17,24 @@ import java.util.concurrent.Executors
 class ServerFirstChatBridgeTest {
 
     @Test
+    fun prefillAllocationDetailsRequireTheTypedFailureAndValidCounts() {
+        val body = """{"code":503,"type":"moe_prefill_allocation_error","layer":0,"group":1,"required_slots":108}"""
+        fun parse(raw: String, status: Int = 503) = ServerFirstChatBridge.parsePrefillAllocationError(
+            LocalServerChatClient.LocalServerHttpException(status, raw),
+        )
+        val expected = ServerFirstChatBridge.Companion.PrefillAllocationError(0, 1, 108)
+        assertEquals(expected, parse(body))
+        val memory = body.dropLast(1) + ""","available_mib":1043,"reserve_mib":1024,"chunk_mib":56}"""
+        assertEquals(expected.copy(availableMiB = 1043, reserveMiB = 1024, chunkMiB = 56), parse(memory))
+        assertEquals(expected, parse("""{"error":$body}"""))
+        assertNull(parse(body, 500))
+        assertNull(parse(body.replace("moe_prefill_allocation_error", "unavailable_error")))
+        assertNull(parse(body.replace("108", "0")))
+        assertNull(parse(body.replace("108", "99999999999")))
+        assertNull(parse("bad json"))
+    }
+
+    @Test
     fun shouldUseServerFirstEnforcesAllRoutingAndFallbackGuards() {
         // Happy path: NPU MoE, silent/exposed loopback bound, token present, text-only.
         assertTrue(

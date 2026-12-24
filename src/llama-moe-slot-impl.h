@@ -10,6 +10,7 @@
 //   - src/llama-moe-slot-prefill.cpp  (prefill routing, install_pending_shared_pf, warm/pf workers, slot_manager)
 
 #include "llama-moe-slot.h"
+#include "llama.h"
 #include "ggml-hexagon.h"
 #include "llama-moe-env.h"
 #include "llama-moe-slot-manager.h"
@@ -1987,10 +1988,11 @@ struct llama_moe_slot_runtime::impl {
                                    const std::atomic<bool> * cancel_flag = nullptr,
                                    bool * allocated_new = nullptr, bool * mem_stopped = nullptr,
                                    bool caller_may_sync_dsp = false,
-                                   bool * refused_in_flight = nullptr);
+                                   bool * refused_in_flight = nullptr,
+                                   int64_t * stopped_avail_kb = nullptr);
     bool ensure_pf_delta_chunks(int32_t dgid, int bank_id, int32_t need_slots,
-                                bool allow_dsp_sync = false,
-                                bool * refused_in_flight = nullptr);
+                                bool allow_dsp_sync, bool * refused_in_flight,
+                                llama_moe_prefill_error & memory);
     int  effective_pf_delta_bank(size_t il) const;
     void maybe_activate_pf_delta_single_bank();
     void record_step_error(int layer, const std::string & msg);

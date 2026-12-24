@@ -699,4 +699,6 @@
     <string name="legacy_snapdragon_chip_8_gen_2">Snapdragon 8 Gen 2 / SM8550</string>
     <string name="legacy_snapdragon_chip_8s_gen_3">Snapdragon 8s Gen 3 / SM8635</string>
     <string name="legacy_snapdragon_chip_8_gen_3">Snapdragon 8 Gen 3 / SM8650</string>
+    <string name="moe_prefill_allocation_error">Beim Verarbeiten der Eingabe konnte kein Speicher für den Experten-Cache reserviert werden (Schicht %1$d, Gruppe %2$d, %3$d Plätze angefordert). Schließe andere Apps oder kürze die Eingabe und versuche es erneut.</string>
+    <string name="moe_prefill_memory_limit">Speichergrenze des Experten-Cache erreicht. %1$d MiB verfügbar, %2$d MiB reserviert, ca. %3$d MiB pro Block (Schicht %4$d, Gruppe %5$d, %6$d Plätze angefordert). Schließe andere Apps oder kürze die Eingabe und versuche es erneut.</string>
 </resources>

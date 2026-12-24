@@ -2898,6 +2898,9 @@ private:
         res->id              = id_task;
         res->err_type        = type;
         res->err_msg         = error;
+        if (type == ERROR_TYPE_MOE_PREFILL_ALLOCATION) {
+            res->prefill_error = llama_get_moe_prefill_error(ctx_tgt);
+        }
         res->n_prompt_tokens = n_prompt_tokens;
         res->n_ctx           = n_ctx;
 
@@ -5457,7 +5460,21 @@ private:
 
                     if (ret < -1) {
                         // TODO: update slot state based on llama_memory_seq_pos_min() and llama_memory_seq_pos_max()
-                        err = "Compute error.";
+                        const auto failure = llama_get_moe_prefill_error(ctx_tgt);
+                        if (failure.required_slots > 0) {
+                            err_type = ERROR_TYPE_MOE_PREFILL_ALLOCATION;
+                            err = string_format("Shared MoE prefill pool could not allocate or map the buffer for "
+                                    "layer %d, group %d (requested %d expert slots). ",
+                                    failure.layer, failure.group, failure.required_slots);
+                            if (failure.reserve_mib > 0) {
+                                err += string_format("Memory safety limit reached: %d MiB available, "
+                                        "%d MiB reserved, %d MiB per chunk (rounded up). ",
+                                        failure.available_mib, failure.reserve_mib, failure.chunk_mib);
+                            }
+                            err += "Free memory or shorten the prompt, then retry.";
+                        } else {
+                            err = format_decode_failure(ret, n_tokens, batch_is_embd, has_spec_verify);
+                        }
                     }
 
                     // TODO: handle ret == 2 (abort) when we start aborting
@@ -5468,9 +5485,9 @@ private:
                         for (auto & slot : slots) {
                             if (slot.is_processing()) {
                                 const error_type slot_err_type =
-                                    (err_type == ERROR_TYPE_EXCEED_CONTEXT_SIZE && slot.n_ctx > 0 && slot.task && slot.task->n_tokens() > 0)
-                                        ? ERROR_TYPE_EXCEED_CONTEXT_SIZE
-                                        : ERROR_TYPE_SERVER;
+                                    (err_type == ERROR_TYPE_EXCEED_CONTEXT_SIZE && (slot.n_ctx <= 0 || !slot.task || slot.task->n_tokens() <= 0))
+                                        ? ERROR_TYPE_SERVER
+                                        : err_type;
                                 send_error(slot, err, slot_err_type);
                                 slot.release();
 
