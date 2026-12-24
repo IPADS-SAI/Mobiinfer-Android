@@ -38,6 +38,31 @@ object SystemPrompts {
     fun base(isChinese: Boolean): String =
         base(if (isChinese) LocaleManager.AppLanguage.ZH else LocaleManager.AppLanguage.EN)
 
+    /**
+     * Production chat-prompt policy used by `MainActivity`: returns an empty
+     * string when the image tool is off (leaving the chat model on its own
+     * default behavior), and returns the localized persona + tool section
+     * when the tool is enabled.
+     */
+    fun chatSystemMessage(
+        language: LocaleManager.AppLanguage,
+        toolEnabled: Boolean,
+        defaultWidth: Int,
+        defaultHeight: Int,
+        defaultSteps: Int,
+        defaultCfg: Float
+    ): String {
+        if (!toolEnabled) return ""
+        return systemMessage(
+            language = language,
+            toolEnabled = true,
+            defaultWidth = defaultWidth,
+            defaultHeight = defaultHeight,
+            defaultSteps = defaultSteps,
+            defaultCfg = defaultCfg,
+        )
+    }
+
     fun systemMessage(
         language: LocaleManager.AppLanguage,
         toolEnabled: Boolean,

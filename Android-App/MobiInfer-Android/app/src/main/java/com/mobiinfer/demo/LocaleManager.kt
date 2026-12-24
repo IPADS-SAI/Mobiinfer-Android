@@ -72,20 +72,26 @@ object LocaleManager {
     )
 
     /**
-     * Resolves the default app language from the OS locale when the user has
-     * never picked an explicit in-app language override: any Chinese locale
-     * (`zh`, `zh-CN`, `zh-TW`, `zh-HK`, `zh-Hans`, `zh-Hant`) maps to [AppLanguage.ZH],
-     * any German locale (`de`, `de-DE`, `de-AT`, `de-CH`) maps to [AppLanguage.DE],
-     * and all other locales default to [AppLanguage.EN] (which matches the default
-     * `res/values/` resource bucket natively).
+     * Resolves the default app language from an ordered OS locale list when the
+     * user has never picked an explicit in-app language override. Mirrors
+     * Android's resource resolution by returning the first supported language
+     * (`zh`, `de`, `en`) in priority order, falling back to [AppLanguage.EN]
+     * (matching the default `res/values/` bucket) if none matches.
      */
-    fun resolveDefaultLanguage(systemLocale: Locale): AppLanguage {
-        return when (systemLocale.language.trim().lowercase(Locale.ROOT)) {
-            "zh" -> AppLanguage.ZH
-            "de" -> AppLanguage.DE
-            else -> AppLanguage.EN
+    fun resolveDefaultLanguage(systemLocales: List<Locale>): AppLanguage {
+        for (locale in systemLocales) {
+            when (locale.language.trim().lowercase(Locale.ROOT)) {
+                "zh" -> return AppLanguage.ZH
+                "de" -> return AppLanguage.DE
+                "en" -> return AppLanguage.EN
+            }
         }
+        return AppLanguage.EN
     }
+
+    /** Single-locale convenience overload for [resolveDefaultLanguage]. */
+    fun resolveDefaultLanguage(systemLocale: Locale): AppLanguage =
+        resolveDefaultLanguage(listOf(systemLocale))
 
     /**
      * Resolves the active app language, honoring a valid saved override first
@@ -94,23 +100,21 @@ object LocaleManager {
     fun resolveLanguage(savedTag: String?, systemLocale: Locale): AppLanguage =
         AppLanguage.fromTag(savedTag) ?: resolveDefaultLanguage(systemLocale)
 
+    fun resolveLanguage(savedTag: String?, systemLocales: List<Locale>): AppLanguage =
+        AppLanguage.fromTag(savedTag) ?: resolveDefaultLanguage(systemLocales)
+
     /**
      * Reconciles saved in-app preferences against the Android 13+ platform
      * per-app locale (`android.app.LocaleManager.applicationLocales`).
      *
-     * Because `res/values/` is English, `res/values-zh/` is Chinese, and
-     * `res/values-de/` is German, every OS locale (including unsupported ones
-     * like `fr` or `ja`) resolves natively without needing an explicit platform
-     * override when the user has not chosen an in-app language.
+     * Because `res/values/` is English, `res/values-zh/` is Simplified Chinese,
+     * `res/values-b+zh+Hant/` is Traditional Chinese, and `res/values-de/` is
+     * German, every OS locale list resolves natively without needing an
+     * explicit platform override when the user has not chosen an in-app language.
      *
-     * Handles:
-     * - External changes made in OS Settings → Apps → Languages or via
-     *   `adb shell cmd locale set-app-locale` (takes precedence over stale prefs).
-     * - External resets to "System default" in OS Settings (clears saved override).
-     * - Upgrades from pre-`localeConfig` builds that saved an in-app override in
-     *   prefs while the OS per-app locale remained empty (migrates it to OS).
-     * - Upgrades from legacy Chinese-default builds that auto-pushed `"en"` to
-     *   OS per-app locale without a user override (clears it back to System default).
+     * On API < 33, leaving AppCompat's per-app locale empty (`""`) when no user
+     * override is saved prevents AppCompat's `autoStoreLocales` from turning an
+     * inferred system language into a sticky override upon upgrading to API 33+.
      */
     internal fun reconcile(
         savedTag: String?,
@@ -118,9 +122,23 @@ object LocaleManager {
         osAppLocale: AppLanguage?,
         systemLocale: Locale,
         isApi33Plus: Boolean,
+    ): ReconcileDecision = reconcile(
+        savedTag = savedTag,
+        lastAppliedOsTag = lastAppliedOsTag,
+        osAppLocale = osAppLocale,
+        systemLocales = listOf(systemLocale),
+        isApi33Plus = isApi33Plus,
+    )
+
+    internal fun reconcile(
+        savedTag: String?,
+        lastAppliedOsTag: String?,
+        osAppLocale: AppLanguage?,
+        systemLocales: List<Locale>,
+        isApi33Plus: Boolean,
     ): ReconcileDecision {
         val saved = AppLanguage.fromTag(savedTag)
-        val defaultLang = resolveDefaultLanguage(systemLocale)
+        val defaultLang = resolveDefaultLanguage(systemLocales)
 
         if (!isApi33Plus) {
             val active = saved ?: defaultLang
@@ -128,7 +146,7 @@ object LocaleManager {
                 activeLanguage = active,
                 updatedSavedTag = saved?.tag,
                 updatedLastAppliedOsTag = lastAppliedOsTag,
-                targetOsTagToApply = active.tag,
+                targetOsTagToApply = saved?.tag ?: "",
             )
         }
 
@@ -200,17 +218,30 @@ object LocaleManager {
             savedTag = prefs.getString(KEY_APP_LANGUAGE, null),
             lastAppliedOsTag = prefs.getString(KEY_LAST_APPLIED_OS_TAG, null),
             osAppLocale = readOsAppLocale(context),
-            systemLocale = systemLocale(),
+            systemLocales = systemLocales(),
             isApi33Plus = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU,
         )
         return decision.activeLanguage
+    }
+
+    /**
+     * Returns a configuration-wrapped [Context] pinned to [currentLanguage] so
+     * non-Activity components (such as foreground Services on API < 33) resolve
+     * resources in the active app language instead of falling back to OS default.
+     */
+    fun localizedContext(context: Context): Context {
+        val lang = currentLanguage(context)
+        val targetLocale = Locale.forLanguageTag(lang.tag)
+        val config = android.content.res.Configuration(context.resources.configuration)
+        config.setLocale(targetLocale)
+        return context.createConfigurationContext(config)
     }
 
     fun applyOnAppStart(context: Context) {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         applyOnAppStart(
             prefs = prefs,
-            systemLocale = systemLocale(),
+            systemLocales = systemLocales(),
             osAppLocale = readOsAppLocale(context),
             isApi33Plus = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU,
             applier = { tag -> applyLocale(context, tag) },
@@ -255,6 +286,20 @@ object LocaleManager {
         osAppLocale: AppLanguage?,
         isApi33Plus: Boolean,
         applier: (String) -> PlatformWriteResult,
+    ): AppLanguage = applyOnAppStart(
+        prefs = prefs,
+        systemLocales = listOf(systemLocale),
+        osAppLocale = osAppLocale,
+        isApi33Plus = isApi33Plus,
+        applier = applier,
+    )
+
+    internal fun applyOnAppStart(
+        prefs: SharedPreferences,
+        systemLocales: List<Locale>,
+        osAppLocale: AppLanguage?,
+        isApi33Plus: Boolean,
+        applier: (String) -> PlatformWriteResult,
     ): AppLanguage {
         val oldSaved = prefs.getString(KEY_APP_LANGUAGE, null)
         val oldLastApplied = prefs.getString(KEY_LAST_APPLIED_OS_TAG, null)
@@ -262,7 +307,7 @@ object LocaleManager {
             savedTag = oldSaved,
             lastAppliedOsTag = oldLastApplied,
             osAppLocale = osAppLocale,
-            systemLocale = systemLocale,
+            systemLocales = systemLocales,
             isApi33Plus = isApi33Plus,
         )
 
@@ -305,14 +350,20 @@ object LocaleManager {
      * Switch language and seamlessly restart the calling Activity.
      * Because Activities declare configChanges="locale|layoutDirection",
      * the system won't auto-recreate them. We manually finish+start so we
-     * have full control over the transition animation (no black flash).
+     * have full control over the transition animation (no black flash),
+     * optionally letting the caller preserve conversation or share extras.
      */
-    fun setLanguageAndRestart(activity: Activity, lang: AppLanguage) {
+    fun setLanguageAndRestart(
+        activity: Activity,
+        lang: AppLanguage,
+        restartIntent: Intent? = null,
+    ) {
         val osWriteSucceeded = applyLocale(activity, lang.tag) != PlatformWriteResult.FAILED
         persist(activity, lang, osWriteSucceeded = osWriteSucceeded)
         pendingColdStartRecreate.set(false)
+        val intent = restartIntent ?: Intent(activity, activity::class.java)
         activity.finish()
-        activity.startActivity(Intent(activity, activity::class.java))
+        activity.startActivity(intent)
         @Suppress("DEPRECATION")
         activity.overridePendingTransition(0, 0)
     }
@@ -323,23 +374,31 @@ object LocaleManager {
      * another Activity, or changed the OS language without a saved
      * override, now returning to the main chat screen).
      */
-    fun recreateSeamlessly(activity: Activity) {
+    fun recreateSeamlessly(
+        activity: Activity,
+        restartIntent: Intent? = null,
+    ) {
         applyOnAppStart(activity)
         pendingColdStartRecreate.set(false)
+        val intent = restartIntent ?: Intent(activity, activity::class.java)
         activity.finish()
-        activity.startActivity(Intent(activity, activity::class.java))
+        activity.startActivity(intent)
         @Suppress("DEPRECATION")
         activity.overridePendingTransition(0, 0)
     }
 
-    private fun systemLocale(): Locale {
-        val osLocale = try {
+    private fun systemLocales(): List<Locale> {
+        val list = try {
             val locales = Resources.getSystem()?.configuration?.locales
-            if (locales != null && !locales.isEmpty) locales[0] else null
+            if (locales != null && !locales.isEmpty) {
+                (0 until locales.size()).map { locales[it] }
+            } else {
+                emptyList()
+            }
         } catch (_: Throwable) {
-            null
+            emptyList()
         }
-        return osLocale ?: Locale.getDefault()
+        return list.ifEmpty { listOf(Locale.getDefault()) }
     }
 
     private fun readOsAppLocale(context: Context): AppLanguage? {

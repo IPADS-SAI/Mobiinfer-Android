@@ -13,6 +13,7 @@ import androidx.annotation.StringRes
 sealed class AppError(val technicalDetail: String? = null) {
     data object DownloadLockedByOtherProcess : AppError("download locked by another process")
     data object NativeLibraryIncompatible : AppError("native inference library incompatible")
+    data object NativeCallTimedOut : AppError("native call timed out")
     data class ImageEngineInitFailed(val detail: String? = null) : AppError(detail)
     data class ImageGenerationFailed(val detail: String? = null) : AppError(detail)
     data object ImageGenerationCancelled : AppError("cancelled")
@@ -32,6 +33,7 @@ object AppErrorFormatter {
     fun messageRes(error: AppError): Int = when (error) {
         AppError.DownloadLockedByOtherProcess -> R.string.error_download_locked_other_process
         AppError.NativeLibraryIncompatible -> R.string.error_native_lib_incompatible
+        AppError.NativeCallTimedOut -> R.string.error_native_call_timed_out
         is AppError.ImageEngineInitFailed -> R.string.image_load_failed
         is AppError.ImageGenerationFailed -> R.string.image_generate_failed
         AppError.ImageGenerationCancelled -> R.string.error_image_generation_cancelled
@@ -40,7 +42,7 @@ object AppErrorFormatter {
     fun format(context: Context, error: AppError, includeDetail: Boolean = false): String {
         val base = context.getString(messageRes(error))
         val detail = error.technicalDetail?.trim().orEmpty()
-        return if (includeDetail && detail.isNotEmpty()) "$base ($detail)" else base
+        return if (includeDetail && detail.isNotEmpty() && detail != base) "$base ($detail)" else base
     }
 
     fun formatThrowable(
@@ -54,7 +56,7 @@ object AppErrorFormatter {
             return format(context, appError, includeDetail = includeDetail)
         }
         val msg = throwable?.message?.trim().orEmpty()
-        return if (msg.isNotEmpty()) msg else context.getString(fallbackRes)
+        return if (includeDetail && msg.isNotEmpty()) msg else context.getString(fallbackRes)
     }
 
     internal fun findAppError(throwable: Throwable?): AppError? {
@@ -71,10 +73,14 @@ object AppErrorFormatter {
      * Classifies a raw native imagegen error string into a typed [AppError]
      * while preserving the raw string as [AppError.technicalDetail] for logs
      * and the "Copy error" diagnostic action.
+     *
+     * Cancellation is matched strictly against the exact native sentinel
+     * (`"cancelled"`) and never during engine initialization so init diagnostics
+     * mentioning "cancel" are not misclassified.
      */
     fun classifyImageGenError(rawError: String?, isInit: Boolean): AppError {
         val trimmed = rawError?.trim()?.takeIf { it.isNotEmpty() }
-        if (trimmed != null && trimmed.contains("cancel", ignoreCase = true)) {
+        if (!isInit && trimmed != null && trimmed.equals("cancelled", ignoreCase = true)) {
             return AppError.ImageGenerationCancelled
         }
         return if (isInit) {

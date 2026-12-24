@@ -33,7 +33,8 @@ data class ConversationMeta(
     val id: String,
     val title: String,
     val createdAt: Long,
-    val updatedAt: Long
+    val updatedAt: Long,
+    val customTitle: Boolean = false,
 )
 
 /**
@@ -59,15 +60,40 @@ object ConversationStore {
     private const val DECODE_MAX_DIM = 1024
 
     /**
+     * Returns `true` when [meta] has no user-authored or auto-derived title
+     * (blank sentinel, or legacy pre-localization `"新对话"` not explicitly
+     * marked as a custom user rename).
+     */
+    fun isUntitled(meta: ConversationMeta): Boolean {
+        val trimmed = meta.title.trim()
+        return trimmed.isEmpty() || (!meta.customTitle && trimmed == LEGACY_UNTITLED_TITLE)
+    }
+
+    /**
      * Resolves a stored [ConversationMeta.title] into user-visible text, mapping
-     * blank or legacy untitled sentinels to the localized [defaultTitle].
+     * untitled records to the localized [defaultTitle].
      */
     fun displayTitle(meta: ConversationMeta, defaultTitle: String): String =
-        displayTitle(meta.title, defaultTitle)
+        if (isUntitled(meta)) defaultTitle else meta.title.trim()
 
-    fun displayTitle(storedTitle: String?, defaultTitle: String): String {
+    fun displayTitle(storedTitle: String?, defaultTitle: String, customTitle: Boolean = false): String {
         val trimmed = storedTitle?.trim().orEmpty()
-        return if (trimmed.isEmpty() || trimmed == LEGACY_UNTITLED_TITLE) defaultTitle else trimmed
+        return if (trimmed.isEmpty() || (!customTitle && trimmed == LEGACY_UNTITLED_TITLE)) defaultTitle else trimmed
+    }
+
+    internal fun resolveTitleOnSave(
+        existing: ConversationMeta?,
+        messages: List<ChatMessage>,
+    ): Pair<String, Boolean> {
+        if (existing != null && existing.customTitle && existing.title.isNotBlank()) {
+            return existing.title to true
+        }
+        val auto = autoTitle(messages)
+        if (auto != null) {
+            return auto to false
+        }
+        val existingTitle = existing?.title ?: UNTITLED_SENTINEL
+        return existingTitle to (existing?.customTitle == true)
     }
 
     /**
@@ -128,7 +154,8 @@ object ConversationStore {
                             id = o.getString("id"),
                             title = o.optString("title", UNTITLED_SENTINEL),
                             createdAt = o.optLong("createdAt"),
-                            updatedAt = o.optLong("updatedAt")
+                            updatedAt = o.optLong("updatedAt"),
+                            customTitle = o.optBoolean("customTitle", false),
                         )
                     )
                 }
@@ -240,6 +267,7 @@ object ConversationStore {
                     put("title", meta.title)
                     put("createdAt", meta.createdAt)
                     put("updatedAt", meta.updatedAt)
+                    if (meta.customTitle) put("customTitle", true)
                 }
             )
         }
@@ -341,8 +369,14 @@ object ConversationStore {
         val i = index.conversations.indexOfFirst { it.id == id }
         if (i < 0) return
         val old = index.conversations[i]
-        index.conversations[i] = old.copy(title = title)
+        index.conversations[i] = old.copy(title = title, customTitle = true)
         saveIndex(context, index)
+    }
+
+    @Synchronized
+    fun findMeta(context: Context, id: String?): ConversationMeta? {
+        if (id.isNullOrBlank()) return null
+        return loadIndex(context).conversations.firstOrNull { it.id == id }
     }
 
     @Synchronized
@@ -542,13 +576,24 @@ object ConversationStore {
         if (previous == newJson && i >= 0) return
         file.writeText(newJson)
 
-        val title = autoTitle(messages) ?: index.conversations.getOrNull(i)?.title ?: UNTITLED_SENTINEL
+        val existing = index.conversations.getOrNull(i)
+        val (title, customTitle) = resolveTitleOnSave(existing, messages)
         val now = System.currentTimeMillis()
         if (i >= 0) {
-            index.conversations[i] = index.conversations[i].copy(title = title, updatedAt = now)
+            index.conversations[i] = index.conversations[i].copy(
+                title = title,
+                updatedAt = now,
+                customTitle = customTitle,
+            )
         } else {
             index.conversations.add(
-                ConversationMeta(id = id, title = title, createdAt = now, updatedAt = now)
+                ConversationMeta(
+                    id = id,
+                    title = title,
+                    createdAt = now,
+                    updatedAt = now,
+                    customTitle = customTitle,
+                )
             )
         }
         index.currentId = id

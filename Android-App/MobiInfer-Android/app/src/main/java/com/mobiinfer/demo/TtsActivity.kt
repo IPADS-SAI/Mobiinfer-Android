@@ -639,6 +639,11 @@ class TtsActivity : AppCompatActivity() {
         }
     }
 
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        localeSync.onConfigurationChanged(this)
+    }
+
     override fun onResume() {
         super.onResume()
         // Reconcile any OS Settings locale change / cold-start mutation and restart seamlessly.

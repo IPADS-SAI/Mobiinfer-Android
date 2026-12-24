@@ -3872,10 +3872,10 @@ class LlamaEngine private constructor(
         _cancelGeneration = false
         activeServerStreamJob.get()?.cancel()
         _state.value = when {
-            _nativeCallTimedOut -> LlamaState.Error(RuntimeException(
-                "A native call timed out. Restart the app before loading a model."))
-            !nativeLoaded -> LlamaState.Error(RuntimeException(
-                "Native library failed to initialize. Restart the app."))
+            _nativeCallTimedOut -> LlamaState.Error(AppErrorException(AppError.NativeCallTimedOut))
+            !nativeLoaded -> LlamaState.Error(
+                AppErrorException(AppError.NativeLibraryIncompatible, backendInitError)
+            )
             else -> LlamaState.Initialized
         }
     }

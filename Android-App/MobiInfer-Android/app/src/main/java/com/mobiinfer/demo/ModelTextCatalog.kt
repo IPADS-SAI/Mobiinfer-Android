@@ -44,15 +44,15 @@ enum class ModelDescriptionKey(val resName: String) {
 /**
  * Strongly-typed quantization tier chip label keys for multi-tier model families.
  */
-enum class ModelTierLabelKey(val resName: String, val fallbackLabel: String) {
-    Q2K_FAST("model_tier_q2k_fast", "Q2_K Fast"),
-    Q3K_FAST("model_tier_q3k_fast", "Q3_K Fast"),
-    Q3K_BALANCED("model_tier_q3k_balanced", "Q3_K Balanced"),
-    Q3KM_BALANCED("model_tier_q3km_balanced", "Q3_K_M Balanced"),
-    Q3_HIGH("model_tier_q3_high", "Q3 High"),
-    Q40_HIGH("model_tier_q40_high", "Q4_0 High"),
-    Q4KM_HIGH("model_tier_q4km_high", "Q4_K_M High"),
-    MAX_IQ("model_tier_max_iq", "Max IQ");
+enum class ModelTierLabelKey(val resName: String) {
+    Q2K_FAST("model_tier_q2k_fast"),
+    Q3K_FAST("model_tier_q3k_fast"),
+    Q3K_BALANCED("model_tier_q3k_balanced"),
+    Q3KM_BALANCED("model_tier_q3km_balanced"),
+    Q3_HIGH("model_tier_q3_high"),
+    Q40_HIGH("model_tier_q40_high"),
+    Q4KM_HIGH("model_tier_q4km_high"),
+    MAX_IQ("model_tier_max_iq");
 
     companion object {
         private val BY_RES_NAME: Map<String, ModelTierLabelKey> = entries.associateBy { it.resName }

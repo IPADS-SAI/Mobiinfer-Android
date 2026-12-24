@@ -77,18 +77,27 @@ class TextIsolationAndHintsTest {
     }
 
     @Test
-    fun appErrorClassifiesImageGenErrorsAndUnwrapsNestedCauses() {
+    fun appErrorClassifiesStrictlyAndUnwrapsNestedCauses() {
         assertEquals(
             AppError.ImageGenerationCancelled,
-            AppErrorFormatter.classifyImageGenError("generation cancelled by user", isInit = false),
+            AppErrorFormatter.classifyImageGenError("cancelled", isInit = false),
+        )
+        // Init diagnostics mentioning "cancel" must NOT be misclassified as cancellation.
+        assertEquals(
+            AppError.ImageEngineInitFailed("init canceled by watchdog"),
+            AppErrorFormatter.classifyImageGenError("init canceled by watchdog", isInit = true),
+        )
+        assertEquals(
+            AppError.ImageGenerationFailed("OOM while cancelling batch"),
+            AppErrorFormatter.classifyImageGenError("OOM while cancelling batch", isInit = false),
         )
         assertEquals(
             AppError.ImageEngineInitFailed("new_sd_ctx failed"),
             AppErrorFormatter.classifyImageGenError("new_sd_ctx failed", isInit = true),
         )
         assertEquals(
-            AppError.ImageGenerationFailed("OOM"),
-            AppErrorFormatter.classifyImageGenError("OOM", isInit = false),
+            R.string.error_native_call_timed_out,
+            AppErrorFormatter.messageRes(AppError.NativeCallTimedOut),
         )
 
         val root = AppErrorException(AppError.NativeLibraryIncompatible)
@@ -98,41 +107,51 @@ class TextIsolationAndHintsTest {
     }
 
     @Test
-    fun conversationDisplayTitleLocalizesUntitledAndLegacyChineseDefault() {
-        assertEquals("New chat", ConversationStore.displayTitle("", "New chat"))
-        assertEquals("Neuer Chat", ConversationStore.displayTitle("   ", "Neuer Chat"))
-        assertEquals("New chat", ConversationStore.displayTitle("\u65B0\u5BF9\u8BDD", "New chat"))
-        assertEquals("Custom title", ConversationStore.displayTitle("Custom title", "New chat"))
+    fun conversationTitlePreservesCustomRenamesAndDistinguishesLegacyUntitled() {
+        val untitledBlank = ConversationMeta("1", "", 0L, 0L, customTitle = false)
+        val legacyUntitled = ConversationMeta("2", "\u65B0\u5BF9\u8BDD", 0L, 0L, customTitle = false)
+        val customSameText = ConversationMeta("3", "\u65B0\u5BF9\u8BDD", 0L, 0L, customTitle = true)
+        val customRenamed = ConversationMeta("4", "My Custom Chat", 0L, 0L, customTitle = true)
+
+        assertTrue(ConversationStore.isUntitled(untitledBlank))
+        assertTrue(ConversationStore.isUntitled(legacyUntitled))
+        assertFalse(ConversationStore.isUntitled(customSameText))
+        assertFalse(ConversationStore.isUntitled(customRenamed))
+
+        assertEquals("New chat", ConversationStore.displayTitle(untitledBlank, "New chat"))
+        assertEquals("Neuer Chat", ConversationStore.displayTitle(legacyUntitled, "Neuer Chat"))
+        assertEquals("\u65B0\u5BF9\u8BDD", ConversationStore.displayTitle(customSameText, "New chat"))
+        assertEquals("My Custom Chat", ConversationStore.displayTitle(customRenamed, "New chat"))
+
+        // Appending new user messages must NOT overwrite a manual custom rename.
+        val msgs = listOf(ChatMessage.UserMessage(id = 1L, text = "First user question"))
+        val (preservedTitle, preservedCustom) = ConversationStore.resolveTitleOnSave(customRenamed, msgs)
+        assertEquals("My Custom Chat", preservedTitle)
+        assertTrue(preservedCustom)
+
+        // Untitled conversations still auto-derive from the first user turn.
+        val (derivedTitle, derivedCustom) = ConversationStore.resolveTitleOnSave(untitledBlank, msgs)
+        assertEquals("First user question", derivedTitle)
+        assertFalse(derivedCustom)
     }
 
     @Test
-    fun systemPromptsCoverAllAppLanguagesDistinctly() {
+    fun systemPromptsAndProductionChatPolicyCoverAllAppLanguages() {
         val zh = SystemPrompts.base(LocaleManager.AppLanguage.ZH)
         val en = SystemPrompts.base(LocaleManager.AppLanguage.EN)
         val de = SystemPrompts.base(LocaleManager.AppLanguage.DE)
         assertEquals(3, setOf(zh, en, de).size)
 
-        val deWithTool = SystemPrompts.systemMessage(
-            language = LocaleManager.AppLanguage.DE,
-            toolEnabled = true,
-            defaultWidth = 512,
-            defaultHeight = 512,
-            defaultSteps = 8,
-            defaultCfg = 1.0f,
-        )
-        assertTrue(deWithTool.startsWith(de))
-        assertTrue(deWithTool.contains(ImageTool.NAME))
-
-        val deWithoutTool = SystemPrompts.systemMessage(
-            language = LocaleManager.AppLanguage.DE,
-            toolEnabled = false,
-            defaultWidth = 512,
-            defaultHeight = 512,
-            defaultSteps = 8,
-            defaultCfg = 1.0f,
-        )
-        assertEquals(de, deWithoutTool)
-        assertFalse(deWithoutTool.contains(ImageTool.NAME))
+        // Production policy returns empty string when image tool is disabled.
+        for (lang in LocaleManager.AppLanguage.entries) {
+            assertEquals(
+                "",
+                SystemPrompts.chatSystemMessage(lang, false, 512, 512, 8, 1.0f),
+            )
+            val enabled = SystemPrompts.chatSystemMessage(lang, true, 512, 512, 8, 1.0f)
+            assertTrue(enabled.startsWith(SystemPrompts.base(lang)))
+            assertTrue(enabled.contains(ImageTool.NAME))
+        }
     }
 
     @Test

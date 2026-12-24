@@ -145,17 +145,25 @@ class ModelDownloadService : Service() {
             } catch (e: Exception) {
                 Log.e(TAG, "Download failed", e)
                 if (activeStartId == startId) {
+                    val locCtx = LocaleManager.localizedContext(this@ModelDownloadService)
+                    val genericFail = locCtx.getString(R.string.download_failed_generic)
                     val reason = if (DownloadCleanupHelper.isOutOfSpaceError(e)) {
-                        getString(R.string.download_failed_out_of_space)
+                        locCtx.getString(R.string.download_failed_out_of_space)
                     } else {
                         AppErrorFormatter.formatThrowable(
-                            context = this@ModelDownloadService,
+                            context = locCtx,
                             throwable = e,
                             fallbackRes = R.string.download_failed_generic,
+                            includeDetail = false,
                         )
                     }
                     ModelDownloadController.markFailed(modelId, reason)
-                    updateNotification(getString(R.string.download_failed, reason))
+                    val notificationText = if (reason == genericFail) {
+                        genericFail
+                    } else {
+                        locCtx.getString(R.string.download_failed, reason)
+                    }
+                    updateNotification(notificationText)
                 }
             } finally {
                 // A paused job can finish after a new start for the same ID.

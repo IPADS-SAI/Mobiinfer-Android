@@ -64,8 +64,8 @@
 <string name="local_api_notification_mode_lan">LAN</string>
 <string name="local_api_notification_mode_loopback">Loopback</string>
 <string name="local_api_connect_computer">Computer verbinden</string>
-<string name="local_api_connect_details">Verbinde das Telefon per USB und aktiviere das USB-Debugging. Führe auf dem Computer aus: adb forward tcp:%1$d tcp:%1$d</string>
-<string name="local_api_connect_details_lan">Computer im selben WLAN können sich direkt mit http://%1$s:%2$d/v1 verbinden (oder per USB: adb forward tcp:%2$d tcp:%2$d)</string>
+<string name="local_api_connect_details">Verbinde das Telefon per USB und aktiviere das USB-Debugging. Führe auf dem Computer aus: adb forward tcp:%1$s tcp:%1$s</string>
+<string name="local_api_connect_details_lan">Computer im selben WLAN können sich direkt mit http://%1$s:%2$s/v1 verbinden (oder per USB: adb forward tcp:%2$s tcp:%2$s)</string>
 <string name="local_api_model_missing">Lade zuerst das ausgewählte Modell herunter.</string>
 <string name="local_api_unsupported">Wähle ein NPU-Chat-Modell, das die Local API unterstützt.</string>
 <string name="local_api_invalid_port">Der Port muss zwischen 1024 und 65535 liegen.</string>
@@ -672,6 +672,7 @@
     <string name="local_api_lan_warning_with_key">API-Key-Authentifizierung ist aktiv; dennoch nur für vertrauenswürdiges WLAN empfohlen.</string>
     <string name="error_download_locked_other_process">Dieses Modell wird bereits in einem anderen Prozess heruntergeladen. Bitte später erneut versuchen.</string>
     <string name="error_native_lib_incompatible">Lokale Inferenzbibliothek konnte nicht geladen werden. Bitte APK und Gerätekompatibilität prüfen.</string>
+    <string name="error_native_call_timed_out">Ein nativer Aufruf hat das Zeitlimit überschritten. Bitte App neu starten, bevor ein Modell geladen wird.</string>
     <string name="error_image_generation_cancelled">Bilderzeugung wurde abgebrochen.</string>
     <string name="download_failed_generic">Download fehlgeschlagen</string>
 </resources>

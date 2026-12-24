@@ -217,7 +217,11 @@ class MainActivity : AppCompatActivity() {
     private var lastDownloadUiAt = 0L
     private var messageIdCounter = 1L
     private val messages = mutableListOf<ChatMessage>()
-    private val localeSync = LocaleSyncDelegate()
+    private val localeSync = LocaleSyncDelegate { activity ->
+        Intent(activity, MainActivity::class.java).apply {
+            currentConversationId?.let { putExtra(EXTRA_RESTORE_CONVERSATION_ID, it) }
+        }
+    }
     private var engineStateObserverJob: Job? = null
     private var localApiCapsuleObserverJob: Job? = null
     private var isActivityResumed = false
@@ -379,6 +383,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
+        if (localeSync.onConfigurationChanged(this)) return
         updateWindowOrientation(newConfig)
     }
 
@@ -386,6 +391,11 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         activeInstanceCount++
         localeSync.onCreate(this)
+        // Reconcile any pending cold-start locale recreation BEFORE consuming
+        // one-shot incoming ACTION_SEND intents so shared payloads are preserved.
+        if (localeSync.recreateIfColdStartPending(this, preserveIncomingIntent = savedInstanceState == null)) {
+            return
+        }
 
         // Roll an outdated stored selection forward to the shipped default
         // (MiniCPM). Must run before anything reads getSelectedModel().
@@ -438,8 +448,9 @@ class MainActivity : AppCompatActivity() {
         setupRecyclerView()
 
         val restoredConversation = savedInstanceState?.getString(STATE_CURRENT_CONVERSATION)
+            ?: intent?.getStringExtra(EXTRA_RESTORE_CONVERSATION_ID)
         if (restoredConversation != null) {
-            // Activity recreation (rotation / process restore): keep the chat.
+            // Activity recreation (rotation / locale restart / process restore): keep the chat.
             openConversation(restoredConversation, restoreContext = true)
         } else {
             // Fresh launch: always begin a new conversation.  It stays a draft
@@ -803,7 +814,9 @@ class MainActivity : AppCompatActivity() {
             messageIdCounter = 1L
             chatAdapter.submitList(messages.toList())
             pendingRestore = false
-            if (!isBusy()) {
+            if (::engine.isInitialized && engine.isReady) {
+                clearEngineContext()
+            } else if (!isBusy()) {
                 enableInput(true)
             }
             conversationLoadJob = lifecycleScope.launch {
@@ -1144,9 +1157,12 @@ class MainActivity : AppCompatActivity() {
             .setOnClickListener { startNewConversation() }
         findViewById<View>(R.id.btn_export_conversation).setOnClickListener {
             drawerLayout.closeDrawers()
+            val storedMeta = ConversationStore.findMeta(applicationContext, currentConversationId)
+            val exportTitle = storedMeta?.takeUnless { ConversationStore.isUntitled(it) }?.title
             chatExportCoordinator.exportConversationMarkdown(
                 messages = messages,
                 modelName = LlamaEngine.getSelectedModel(applicationContext).displayName,
+                conversationTitle = exportTitle,
             )
         }
         findViewById<View>(R.id.btn_check_update).setOnClickListener {
@@ -1195,12 +1211,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun expectedChatSystemPrompt(): String {
         val ctx = applicationContext
-        val language = LocaleManager.currentLanguage(ctx)
-        val toolEnabled = LlamaEngine.isImageToolEnabled(ctx)
-        if (!toolEnabled) return ""
-        return SystemPrompts.systemMessage(
-            language = language,
-            toolEnabled = toolEnabled,
+        return SystemPrompts.chatSystemMessage(
+            language = LocaleManager.currentLanguage(ctx),
+            toolEnabled = LlamaEngine.isImageToolEnabled(ctx),
             defaultWidth = LlamaEngine.getImageGenWidth(ctx),
             defaultHeight = LlamaEngine.getImageGenHeight(ctx),
             defaultSteps = LlamaEngine.getImageGenSteps(ctx),
@@ -2423,7 +2436,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showChatModelLoadError(error: Exception) {
-        val detail = getString(R.string.toast_model_load_failed, error.message)
+        val reason = AppErrorFormatter.formatThrowable(
+            context = this,
+            throwable = error,
+            fallbackRes = R.string.error_native_lib_incompatible,
+            includeDetail = false,
+        )
+        val detail = getString(R.string.toast_model_load_failed, reason)
         if (error is LlamaEngine.HtpLoadException) {
             AlertDialog.Builder(this)
                 .setTitle(R.string.htp_load_rejected_title)
@@ -3229,6 +3248,19 @@ class MainActivity : AppCompatActivity() {
                     chatAdapter.setActiveDownload(downloadPromptId)
                     enableInput(false)
                     ModelDownloadService.start(this@MainActivity, modelId)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Download preflight failed for $modelId", e)
+                if (!isDestroyed && !isFinishing) {
+                    val msg = AppErrorFormatter.formatThrowable(
+                        context = this@MainActivity,
+                        throwable = e,
+                        fallbackRes = R.string.error_native_lib_incompatible,
+                        includeDetail = false,
+                    )
+                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
                 }
             } finally {
                 inlinePreflightInProgress = false
@@ -4223,6 +4255,7 @@ class MainActivity : AppCompatActivity() {
         private var activeInstanceCount = 0
         private const val STREAM_PERSIST_INTERVAL_MS = 1000L
         private const val STATE_CURRENT_CONVERSATION = "state_current_conversation"
+        private const val EXTRA_RESTORE_CONVERSATION_ID = "extra_restore_conversation_id"
         private const val KEY_IMAGE_PROMPTS = "recent_image_prompts"
         private const val MAX_IMAGE_PROMPTS = 10
     }

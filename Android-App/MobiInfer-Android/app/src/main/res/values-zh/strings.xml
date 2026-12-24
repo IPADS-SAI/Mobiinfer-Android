@@ -63,8 +63,8 @@
     <string name="local_api_notification_mode_lan">局域网</string>
     <string name="local_api_notification_mode_loopback">仅本机</string>
     <string name="local_api_connect_computer">连接电脑</string>
-    <string name="local_api_connect_details">用 USB 连接电脑并开启 USB 调试。在电脑终端运行：adb forward tcp:%1$d tcp:%1$d</string>
-    <string name="local_api_connect_details_lan">同一 Wi-Fi 下的电脑可直接访问 http://%1$s:%2$d/v1（或使用 USB 调试：adb forward tcp:%2$d tcp:%2$d）</string>
+    <string name="local_api_connect_details">用 USB 连接电脑并开启 USB 调试。在电脑终端运行：adb forward tcp:%1$s tcp:%1$s</string>
+    <string name="local_api_connect_details_lan">同一 Wi-Fi 下的电脑可直接访问 http://%1$s:%2$s/v1（或使用 USB 调试：adb forward tcp:%2$s tcp:%2$s）</string>
     <string name="local_api_model_missing">请先下载当前模型。</string>
     <string name="local_api_unsupported">请选择支持本地 API 的 NPU 聊天模型。</string>
     <string name="local_api_invalid_port">端口必须在 1024–65535 之间。</string>
@@ -728,6 +728,7 @@
     <string name="local_api_lan_warning_with_key">已启用 API 密钥鉴权，但仍建议仅在可信 Wi-Fi 下开启局域网访问。</string>
     <string name="error_download_locked_other_process">该模型正在另一个进程中下载，请稍后再试。</string>
     <string name="error_native_lib_incompatible">无法加载本地推理库，请检查安装包与设备兼容性。</string>
+    <string name="error_native_call_timed_out">底层推理调用超时，请重启应用后再加载模型。</string>
     <string name="error_image_generation_cancelled">图片生成已取消。</string>
     <string name="download_failed_generic">下载失败</string>
 </resources>

@@ -10,16 +10,18 @@ import javax.xml.parsers.DocumentBuilderFactory
 
 /**
  * Automated guardrails for Android text & i18n isolation:
- * - Enforces English default resource bucket (`values/`) with `values-zh/` and `values-de/`.
- * - Enforces 100% string key parity and printf-style format specifier parity across locales.
- * - Prevents CJK leaks into non-Chinese XML resources and unexpected hardcoded CJK in Kotlin.
+ * - Enforces English default resource bucket (`values/`) plus `values-zh/`,
+ *   `values-b+zh+Hant/` (Traditional Chinese), and `values-de/`.
+ * - Enforces 100% key parity and index-to-conversion placeholder parity.
+ * - Prevents CJK leaks into non-Chinese resources, layout XMLs, and production Kotlin.
  * - Prevents reintroducing `resources.getIdentifier()` reflection for string lookups.
- * - Verifies every catalog model description and family tier key maps to a real string resource.
+ * - Verifies `ModelTextCatalog` maps every enum key to the exact `R.string` field.
  */
 class I18nGuardrailTest {
 
     private val cjkRegex = Regex("[\u4E00-\u9FFF]")
-    private val formatSpecifierRegex = Regex("%(?:\\d+\\$)?[-#+0,(]*\\d*(?:\\.\\d+)?[sdxXfFeEgGcbo]")
+    // Matches escaped %% or a real Formatter placeholder (%[index$][flags][width][.prec]conv).
+    private val formatTokenRegex = Regex("%%|%(?:(\\d+)\\$)?[-#+0,(]*\\d*(?:\\.\\d+)?([sdxXfFeEgGcbo])")
 
     private fun mainDir(): File {
         val candidates = listOf(File("src/main"), File("app/src/main"))
@@ -42,56 +44,106 @@ class I18nGuardrailTest {
         return map to duplicates
     }
 
+    /**
+     * Parses format placeholders into a map of `1-based argument index -> conversion`
+     * (normalizing float variants `f`/`e`/`g` as `f` and integer variants as `d`).
+     * Also returns whether any multi-argument string used unindexed placeholders.
+     */
+    private fun extractIndexedPlaceholders(text: String): Pair<Map<Int, Char>, Boolean> {
+        val slots = LinkedHashMap<Int, Char>()
+        var nextImplicit = 1
+        var unindexedCount = 0
+        var totalPlaceholders = 0
+        for (m in formatTokenRegex.findAll(text)) {
+            if (m.value == "%%") continue
+            totalPlaceholders++
+            val idxStr = m.groupValues[1]
+            val idx = if (idxStr.isNotEmpty()) {
+                idxStr.toInt()
+            } else {
+                unindexedCount++
+                nextImplicit++
+            }
+            val rawConv = m.groupValues[2].lowercase().first()
+            val normalizedConv = when (rawConv) {
+                'd', 'x', 'o' -> 'd'
+                'f', 'e', 'g' -> 'f'
+                else -> rawConv
+            }
+            val existing = slots[idx]
+            if (existing != null && existing != normalizedConv) {
+                error("Conflicting conversions for arg %$idx in '$text': $existing vs $normalizedConv")
+            }
+            slots[idx] = normalizedConv
+        }
+        val missingIndicesInMultiArg = totalPlaceholders > 1 && unindexedCount > 0
+        return slots to missingIndicesInMultiArg
+    }
+
     @Test
-    fun defaultBucketIsEnglishAndAllThreeLocalesHaveExactKeyParity() {
+    fun defaultBucketIsEnglishAndAllLocaleBucketsHaveExactKeyParity() {
         val resDir = File(mainDir(), "res")
         assertFalse(
             "values-en/ must not exist once values/ is the English default bucket",
             File(resDir, "values-en").exists(),
         )
 
-        val enFile = File(resDir, "values/strings.xml")
-        val zhFile = File(resDir, "values-zh/strings.xml")
-        val deFile = File(resDir, "values-de/strings.xml")
-        assertTrue("Missing default English strings.xml", enFile.isFile)
-        assertTrue("Missing values-zh/strings.xml", zhFile.isFile)
-        assertTrue("Missing values-de/strings.xml", deFile.isFile)
+        val buckets = listOf(
+            "values/strings.xml",
+            "values-zh/strings.xml",
+            "values-b+zh+Hant/strings.xml",
+            "values-de/strings.xml",
+        )
+        val parsed = LinkedHashMap<String, LinkedHashMap<String, String>>()
+        for (rel in buckets) {
+            val file = File(resDir, rel)
+            assertTrue("Missing $rel", file.isFile)
+            val (map, dups) = parseStringsXml(file)
+            assertEquals("Duplicate keys in $rel", emptyList<String>(), dups)
+            parsed[rel] = map
+        }
 
-        val (en, enDups) = parseStringsXml(enFile)
-        val (zh, zhDups) = parseStringsXml(zhFile)
-        val (de, deDups) = parseStringsXml(deFile)
-
-        assertEquals("Duplicate keys in values/strings.xml", emptyList<String>(), enDups)
-        assertEquals("Duplicate keys in values-zh/strings.xml", emptyList<String>(), zhDups)
-        assertEquals("Duplicate keys in values-de/strings.xml", emptyList<String>(), deDups)
-
-        assertEquals("values-zh missing keys from values/", emptySet<String>(), en.keys - zh.keys)
-        assertEquals("values-zh has extra keys not in values/", emptySet<String>(), zh.keys - en.keys)
-        assertEquals("values-de missing keys from values/", emptySet<String>(), en.keys - de.keys)
-        assertEquals("values-de has extra keys not in values/", emptySet<String>(), de.keys - en.keys)
+        val enKeys = parsed.getValue("values/strings.xml").keys
+        for ((rel, map) in parsed) {
+            if (rel == "values/strings.xml") continue
+            assertEquals("$rel missing keys from values/", emptySet<String>(), enKeys - map.keys)
+            assertEquals("$rel has extra keys not in values/", emptySet<String>(), map.keys - enKeys)
+        }
     }
 
     @Test
-    fun formatSpecifiersMatchAcrossEnglishChineseAndGerman() {
+    fun indexedFormatPlaceholdersMatchAcrossAllLocales() {
         val resDir = File(mainDir(), "res")
-        val (en, _) = parseStringsXml(File(resDir, "values/strings.xml"))
-        val (zh, _) = parseStringsXml(File(resDir, "values-zh/strings.xml"))
-        val (de, _) = parseStringsXml(File(resDir, "values-de/strings.xml"))
+        val en = parseStringsXml(File(resDir, "values/strings.xml")).first
+        val zh = parseStringsXml(File(resDir, "values-zh/strings.xml")).first
+        val zhHant = parseStringsXml(File(resDir, "values-b+zh+Hant/strings.xml")).first
+        val de = parseStringsXml(File(resDir, "values-de/strings.xml")).first
 
         val mismatches = mutableListOf<String>()
+        val unindexedMultiArg = mutableListOf<String>()
         for ((key, enVal) in en) {
-            val enFmt = formatSpecifierRegex.findAll(enVal).map { it.value }.sorted().toList()
-            val zhFmt = formatSpecifierRegex.findAll(zh[key].orEmpty()).map { it.value }.sorted().toList()
-            val deFmt = formatSpecifierRegex.findAll(de[key].orEmpty()).map { it.value }.sorted().toList()
-            if (enFmt != zhFmt || enFmt != deFmt) {
-                mismatches += "$key: en=$enFmt zh=$zhFmt de=$deFmt"
+            val (enSlots, enUnindexed) = extractIndexedPlaceholders(enVal)
+            val (zhSlots, zhUnindexed) = extractIndexedPlaceholders(zh.getValue(key))
+            val (hantSlots, hantUnindexed) = extractIndexedPlaceholders(zhHant.getValue(key))
+            val (deSlots, deUnindexed) = extractIndexedPlaceholders(de.getValue(key))
+
+            if (enUnindexed || zhUnindexed || hantUnindexed || deUnindexed) {
+                unindexedMultiArg += key
+            }
+            if (enSlots != zhSlots || enSlots != hantSlots || enSlots != deSlots) {
+                mismatches += "$key: en=$enSlots zh=$zhSlots zh-Hant=$hantSlots de=$deSlots"
             }
         }
-        assertEquals("Format specifier mismatches across locales", emptyList<String>(), mismatches)
+        assertEquals(
+            "Multi-argument strings must use explicit positional indices (%1\$s, %2\$d, ...)",
+            emptyList<String>(),
+            unindexedMultiArg,
+        )
+        assertEquals("Indexed format specifier mismatches across locales", emptyList<String>(), mismatches)
     }
 
     @Test
-    fun nonChineseStringResourcesContainNoCjkCharacters() {
+    fun nonChineseStringResourcesAndLayoutsContainNoCjkCharacters() {
         val resDir = File(mainDir(), "res")
         for (relPath in listOf("values/strings.xml", "values-de/strings.xml")) {
             val (strings, _) = parseStringsXml(File(resDir, relPath))
@@ -100,16 +152,32 @@ class I18nGuardrailTest {
                 .map { (k, v) -> "$k=${v.take(40)}" }
             assertEquals("Unexpected CJK characters in $relPath", emptyList<String>(), leaks)
         }
+
+        val layoutCjkLeaks = mutableListOf<String>()
+        File(resDir, "layout").listFiles().orEmpty()
+            .filter { it.isFile && it.extension == "xml" }
+            .forEach { file ->
+                file.readLines().forEachIndexed { idx, line ->
+                    val stripped = line.replace(Regex("<!--.*?-->"), "")
+                    if (!stripped.contains("tools:text") && cjkRegex.containsMatchIn(stripped)) {
+                        layoutCjkLeaks += "${file.name}:${idx + 1}: ${stripped.trim().take(80)}"
+                    }
+                }
+            }
+        assertEquals("Unexpected hardcoded CJK in layout XMLs", emptyList<String>(), layoutCjkLeaks)
     }
 
     @Test
     fun noUnexpectedHardcodedCjkOrGetIdentifierInProductionKotlin() {
         val javaDir = File(mainDir(), "java")
-        val cjkAllowlist = setOf(
-            "LocaleManager.kt", // AppLanguage.ZH displayName ("中文")
-            "SystemPrompts.kt", // BASE_ZH LLM system persona
-            "TtsActivity.kt", // Legacy bundled WAV asset filenames
-        )
+        // Narrow, line-level allowlist for intentional non-UI Chinese literals.
+        fun isAllowedCjkLine(fileName: String, code: String): Boolean = when (fileName) {
+            "LocaleManager.kt" -> code.contains("ZH(\"zh\", \"中文\")")
+            "SystemPrompts.kt" -> code.startsWith("private const val BASE_ZH =")
+            "TtsActivity.kt" -> code.contains("\"默认女声.wav\"") || code.contains("\"默认男声.wav\"")
+            else -> false
+        }
+
         val cjkViolations = mutableListOf<String>()
         val getIdentifierViolations = mutableListOf<String>()
 
@@ -121,11 +189,12 @@ class I18nGuardrailTest {
                     if (trimmed.startsWith("//") || trimmed.startsWith("*") || trimmed.startsWith("/*")) {
                         return@forEachIndexed
                     }
-                    val codePart = trimmed.substringBefore("//")
+                    // Strip trailing comments only when preceded by whitespace (avoids URLs like https://).
+                    val codePart = trimmed.replace(Regex("\\s+//.*$"), "")
                     if (codePart.contains("getIdentifier(")) {
                         getIdentifierViolations += "${file.name}:${idx + 1}: $codePart"
                     }
-                    if (file.name !in cjkAllowlist &&
+                    if (!isAllowedCjkLine(file.name, codePart) &&
                         !codePart.contains("Log.") &&
                         !codePart.contains("CriticalLog") &&
                         cjkRegex.containsMatchIn(codePart)
@@ -148,19 +217,32 @@ class I18nGuardrailTest {
     }
 
     @Test
-    fun everyCatalogModelAndTierKeyHasCompileTimeMappingAndStringResource() {
-        val (en, _) = parseStringsXml(File(mainDir(), "res/values/strings.xml"))
+    fun everyCatalogModelAndTierKeyMapsToExactCompileTimeStringResource() {
+        val en = parseStringsXml(File(mainDir(), "res/values/strings.xml")).first
+        val rStringClass = R.string::class.java
 
         for (key in ModelDescriptionKey.entries) {
             assertTrue(
                 "ModelDescriptionKey.$key (${key.resName}) missing from values/strings.xml",
                 en.containsKey(key.resName),
             )
+            val expectedId = rStringClass.getField(key.resName).getInt(null)
+            assertEquals(
+                "ModelTextCatalog.descriptionRes($key) must map to R.string.${key.resName}",
+                expectedId,
+                ModelTextCatalog.descriptionRes(key),
+            )
         }
         for (key in ModelTierLabelKey.entries) {
             assertTrue(
                 "ModelTierLabelKey.$key (${key.resName}) missing from values/strings.xml",
                 en.containsKey(key.resName),
+            )
+            val expectedId = rStringClass.getField(key.resName).getInt(null)
+            assertEquals(
+                "ModelTextCatalog.tierLabelRes($key) must map to R.string.${key.resName}",
+                expectedId,
+                ModelTextCatalog.tierLabelRes(key),
             )
         }
 

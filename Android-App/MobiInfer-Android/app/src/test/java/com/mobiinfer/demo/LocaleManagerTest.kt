@@ -438,10 +438,13 @@ class LocaleManagerTest {
     }
 
     @Test
-    fun preApi33FiveArgApplyOnAppStartFollowsSystemAndHonorsSavedWithoutArmingColdStartRecreate() {
+    fun preApi33FiveArgApplyOnAppStartLeavesOsEmptyWhenFollowingSystemAndPersistsExplicitChoice() {
         val prefs = FakeSharedPreferences()
         val appliedTags = mutableListOf<String>()
 
+        // No explicit user override: passes empty locale list ("") so AppCompat's
+        // autoStoreLocales does NOT freeze an inferred system language across an
+        // Android 12 -> 13 OS upgrade.
         val autoLang = LocaleManager.applyOnAppStart(
             prefs = prefs,
             systemLocale = Locale.GERMANY,
@@ -452,11 +455,28 @@ class LocaleManagerTest {
             LocaleManager.PlatformWriteResult.UPDATED
         }
         assertEquals(LocaleManager.AppLanguage.DE, autoLang)
-        assertEquals(listOf("de"), appliedTags)
+        assertEquals(listOf(""), appliedTags)
         assertFalse(prefs.contains(LocaleManager.KEY_APP_LANGUAGE))
         assertFalse(prefs.contains(LocaleManager.KEY_LAST_APPLIED_OS_TAG))
         assertFalse(LocaleManager.consumePendingColdStartRecreate())
 
+        // After upgrading to API 33+, the OS per-app store remains empty and
+        // continues following the OS system language seamlessly.
+        appliedTags.clear()
+        val postUpgrade = LocaleManager.applyOnAppStart(
+            prefs = prefs,
+            systemLocale = Locale.SIMPLIFIED_CHINESE,
+            osAppLocale = null,
+            isApi33Plus = true,
+        ) { tag ->
+            appliedTags += tag
+            LocaleManager.PlatformWriteResult.UPDATED
+        }
+        assertEquals(LocaleManager.AppLanguage.ZH, postUpgrade)
+        assertEquals(emptyList<String>(), appliedTags)
+        assertFalse(prefs.contains(LocaleManager.KEY_APP_LANGUAGE))
+
+        // Explicit saved override on API < 33 applies the chosen tag directly.
         prefs.edit().putString(LocaleManager.KEY_APP_LANGUAGE, "zh").apply()
         appliedTags.clear()
         val overrideLang = LocaleManager.applyOnAppStart(
@@ -473,6 +493,26 @@ class LocaleManagerTest {
         assertEquals("zh", prefs.getString(LocaleManager.KEY_APP_LANGUAGE, null))
         assertFalse(prefs.contains(LocaleManager.KEY_LAST_APPLIED_OS_TAG))
         assertFalse(LocaleManager.consumePendingColdStartRecreate())
+    }
+
+    @Test
+    fun resolvesMultiLocaleSystemListByFirstSupportedLanguage() {
+        assertEquals(
+            LocaleManager.AppLanguage.DE,
+            LocaleManager.resolveDefaultLanguage(listOf(Locale.FRANCE, Locale.GERMANY)),
+        )
+        assertEquals(
+            LocaleManager.AppLanguage.ZH,
+            LocaleManager.resolveDefaultLanguage(listOf(Locale.JAPAN, Locale.TAIWAN)),
+        )
+        assertEquals(
+            LocaleManager.AppLanguage.EN,
+            LocaleManager.resolveDefaultLanguage(listOf(Locale.FRANCE, Locale.US)),
+        )
+        assertEquals(
+            LocaleManager.AppLanguage.EN,
+            LocaleManager.resolveDefaultLanguage(listOf(Locale.FRANCE, Locale.forLanguageTag("es-ES"))),
+        )
     }
 
     @Test

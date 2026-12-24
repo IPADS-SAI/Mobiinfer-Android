@@ -301,7 +301,10 @@ android {
     androidResources {
         noCompress.add("gguf")
         noCompress.add("bin")
-        localeFilters += listOf("en", "zh", "de")
+        // Retain regional & script Chinese qualifiers so AndroidX/Material
+        // dependencies keep their Simplified/Traditional Chinese translations
+        // and Traditional Chinese (zh-TW/zh-HK/zh-Hant) resolves natively.
+        localeFilters += listOf("en", "zh", "zh-rCN", "zh-rTW", "zh-rHK", "b+zh+Hans", "b+zh+Hant", "de")
     }
 
     packaging {

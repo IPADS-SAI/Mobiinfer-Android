@@ -55,14 +55,11 @@ internal object ChatDialogs {
         onRenamed: () -> Unit,
     ) {
         if (activity.isDestroyed || activity.isFinishing) return
+        val untitled = ConversationStore.isUntitled(meta)
+        val initialText = if (untitled) "" else meta.title
         val input = EditText(activity).apply {
-            setText(
-                ConversationStore.displayTitle(
-                    meta,
-                    activity.getString(R.string.default_conversation_title),
-                )
-            )
-            setHint(R.string.rename_conversation_hint)
+            setText(initialText)
+            setHint(if (untitled) R.string.default_conversation_title else R.string.rename_conversation_hint)
             setSelection(text.length)
         }
         AlertDialog.Builder(activity)
@@ -70,7 +67,7 @@ internal object ChatDialogs {
             .setView(input)
             .setPositiveButton(R.string.confirm) { _, _ ->
                 val name = sanitizeConversationTitle(input.text.toString())
-                if (name != null) {
+                if (name != null && name != initialText) {
                     val appCtx = activity.applicationContext
                     activity.lifecycleScope.launch {
                         withContext(ConversationStore.ioDispatcher + NonCancellable) {

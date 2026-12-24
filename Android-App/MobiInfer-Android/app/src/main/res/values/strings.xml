@@ -63,17 +63,14 @@
     <string name="local_api_notification_mode_lan">LAN</string>
     <string name="local_api_notification_mode_loopback">Loopback</string>
     <string name="local_api_connect_computer">Connect a computer</string>
-    <string name="local_api_connect_details">Connect the phone via USB and enable USB debugging. On the computer, run: adb forward tcp:%1$d tcp:%1$d</string>
-    <string name="local_api_connect_details_lan">Computers on the same Wi-Fi can connect directly to http://%1$s:%2$d/v1 (or via USB: adb forward tcp:%2$d tcp:%2$d)</string>
+    <string name="local_api_connect_details">Connect the phone via USB and enable USB debugging. On the computer, run: adb forward tcp:%1$s tcp:%1$s</string>
+    <string name="local_api_connect_details_lan">Computers on the same Wi-Fi can connect directly to http://%1$s:%2$s/v1 (or via USB: adb forward tcp:%2$s tcp:%2$s)</string>
     <string name="local_api_model_missing">Download the selected model first.</string>
     <string name="local_api_unsupported">Select an NPU chat model that supports the local API.</string>
     <string name="local_api_invalid_port">Port must be between 1024 and 65535.</string>
     <string name="local_api_load_failed">Model load failed. Check the model files.</string>
     <string name="local_api_start_failed">Could not start the local API. Make sure port %1$d is available.</string>
     <string name="model_desc_v47_npu">On-device Hexagon multimodal model; one-tap download of the main model, vision weights, DSpark draft and all 40 expert layers (35B-A3B)</string>
-    <!-- Keys not listed here fall back to values/strings.xml (Chinese default).
-         Preset English disclaimer and other strings that are already English,
-         are intentionally omitted. -->
 
     <string name="app_name">MobiInfer</string>
     <string name="app_title">MobiInfer</string>
@@ -733,6 +730,7 @@
     <string name="local_api_lan_warning_with_key">API key authentication is configured; still recommended only on trusted Wi-Fi networks.</string>
     <string name="error_download_locked_other_process">This model is already being downloaded in another process. Please try again later.</string>
     <string name="error_native_lib_incompatible">Unable to load the native inference library. Please check the APK and device compatibility.</string>
+    <string name="error_native_call_timed_out">A native call timed out. Restart the app before loading a model.</string>
     <string name="error_image_generation_cancelled">Image generation was cancelled.</string>
     <string name="download_failed_generic">Download failed</string>
 </resources>
