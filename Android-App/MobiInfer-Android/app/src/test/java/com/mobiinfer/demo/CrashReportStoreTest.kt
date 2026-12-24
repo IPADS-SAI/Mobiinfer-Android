@@ -66,6 +66,20 @@ class CrashReportStoreTest {
     )
 
     @Test
+    fun legacyParserMarkerCannotBeLostWhenTakingLogTail() {
+        val report = CrashReportStore.recordUncaughtException(
+            crashDir = File(tempDir.root, "crash_reports"),
+            meta = sampleMeta(),
+            threadName = "main",
+            throwable = IllegalStateException("synthetic"),
+            criticalLogTail = "Failed to parse input at pos 7: " + "x".repeat(40_000) + "\nsecret-tail",
+            nowMs = 1_700_000_000_000L,
+        )
+        assertFalse(report.reportText.contains("secret-tail"))
+        assertTrue(report.reportText.contains("pos 7 [REDACTED]"))
+    }
+
+    @Test
     fun uncaughtExceptionPersistsSanitizedReportAndClearsOnDismiss() {
         val crashDir = File(tempDir.root, "crash_reports")
         val prefs = InMemorySharedPreferences()

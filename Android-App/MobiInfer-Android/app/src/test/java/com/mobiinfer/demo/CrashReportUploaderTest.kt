@@ -12,6 +12,26 @@ import java.util.zip.GZIPInputStream
 
 class CrashReportUploaderTest {
 
+    @Test
+    fun legacyParserOutputRemovedBeforePreviewAndUpload() {
+        val marker = "Failed to parse input at pos 42"
+        val unsafe = sampleReport().copy(
+            summary = "$marker: synthetic-secret",
+            reportText = "prefix $marker: synthetic-secret\nsecond-secret\n    at fake.frame",
+        )
+        val preview = requireNotNull(CrashReportStore.deserializePending(CrashReportStore.serializePending(unsafe)))
+        assertEquals("$marker [REDACTED]", preview.summary)
+        assertEquals("prefix $marker [REDACTED]", preview.reportText)
+        val payload = CrashReportUploader.buildPayloadJson(unsafe)
+        assertFalse(payload.contains("secret"))
+        assertTrue(payload.contains(marker))
+        val safe = "$marker\n    at real.frame"
+        assertEquals(safe, RuntimeLogBuffer.redactSensitive(safe))
+        assertEquals(listOf("before"), RuntimeLogBuffer.filterAndRedactLogcatLines(
+            sequenceOf("before", unsafe.summary, "second-secret"), 1
+        ))
+    }
+
     private fun sampleReport() = CrashReportStore.PendingCrashReport(
         clientReportId = "abcdef0123456789abcdef0123456789",
         crashType = CrashReportStore.TYPE_NATIVE_EXIT,

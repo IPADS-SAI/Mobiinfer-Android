@@ -209,7 +209,7 @@ object CrashReportStore {
         sb.append(sw.toString().trim()).append("\n```\n")
         if (criticalLogTail.isNotBlank()) {
             sb.append("\n## Critical Pipeline Trail\n")
-            sb.append(criticalLogTail.takeLast(24_000)).append('\n')
+            sb.append(RuntimeLogBuffer.redactParserTail(criticalLogTail).takeLast(24_000)).append('\n')
         }
 
         val report = PendingCrashReport(
@@ -438,8 +438,8 @@ object CrashReportStore {
             deviceModel = (parsed["device_model"] as? String).orEmpty().ifBlank { "unknown" },
             socModel = (parsed["soc_model"] as? String).orEmpty().ifBlank { "unknown" },
             abi = (parsed["abi"] as? String).orEmpty().ifBlank { "arm64-v8a" },
-            summary = (parsed["summary"] as? String).orEmpty(),
-            reportText = text,
+            summary = DiagnosticReportBuilder.sanitizeDiagnosticText((parsed["summary"] as? String).orEmpty()),
+            reportText = DiagnosticReportBuilder.sanitizeDiagnosticText(text),
         )
     }
 
@@ -571,11 +571,11 @@ object CrashReportStore {
     ) {
         if (criticalLogTail.isNotBlank()) {
             sb.append("## Critical Pipeline Trail\n```text\n")
-            sb.append(criticalLogTail.takeLast(24_000).trim()).append("\n```\n\n")
+            sb.append(RuntimeLogBuffer.redactParserTail(criticalLogTail).takeLast(24_000).trim()).append("\n```\n\n")
         }
         if (runtimeLogs.isNotBlank()) {
             sb.append("## Recent Runtime Log\n```text\n")
-            sb.append(runtimeLogs.takeLast(32_000).trim()).append("\n```\n")
+            sb.append(RuntimeLogBuffer.redactParserTail(runtimeLogs).takeLast(32_000).trim()).append("\n```\n")
         }
     }
 
