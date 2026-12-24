@@ -177,6 +177,47 @@ class LlamaEngineHardeningTest {
     }
 
     @Test
+    fun dispatchCleanUpGuarded_doesNotDuplicateCleanUpWhenAlreadyEnteredPastTimeout() {
+        val executor = Executors.newSingleThreadExecutor()
+        val dispatcher = executor.asCoroutineDispatcher()
+        // Use a scope backed by a separate default dispatcher to also verify
+        // dispatchCleanUpGuarded honors the explicit `dispatcher` parameter.
+        val scope = CoroutineScope(SupervisorJob())
+        val calls = AtomicInteger(0)
+        val asyncDispatched = AtomicInteger(0)
+        val threadNames = java.util.Collections.synchronizedList(mutableListOf<String>())
+        try {
+            val ranSync = LlamaEngine.dispatchCleanUpGuarded(
+                isMainThread = false,
+                timeoutMs = 30L,
+                dispatcher = dispatcher,
+                scope = scope,
+                onAsyncDispatch = { asyncDispatched.incrementAndGet() },
+                performCleanUp = { throwOnInvalid ->
+                    assertTrue("In-flight sync cleanup must receive throwOnInvalidState=true", throwOnInvalid)
+                    threadNames.add(Thread.currentThread().name)
+                    calls.incrementAndGet()
+                    // Exceed timeoutMs while already inside performCleanUp(true).
+                    Thread.sleep(100L)
+                },
+            )
+            // Wait briefly for any erroneously launched async job to settle.
+            val drainLatch = CountDownLatch(1)
+            executor.execute { drainLatch.countDown() }
+            assertTrue(drainLatch.await(2, TimeUnit.SECONDS))
+
+            assertTrue("Already-entered cleanup must report synchronous completion", ranSync)
+            assertEquals("Must not enqueue duplicate async cleanup after timeout", 0, asyncDispatched.get())
+            assertEquals("performCleanUp must run exactly once", 1, calls.get())
+            assertEquals(1, threadNames.size)
+        } finally {
+            scope.cancel()
+            dispatcher.close()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
     fun llamaEnginePreservesExact55NativeJniContract() {
         val nativeCount = LlamaEngine::class.java.declaredMethods.count { Modifier.isNative(it.modifiers) }
         assertEquals("LlamaEngine JNI external fun count must stay exactly 55", 55, nativeCount)

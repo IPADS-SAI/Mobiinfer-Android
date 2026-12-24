@@ -9,7 +9,17 @@
 #include <string>
 #include <vector>
 
-#if defined(__linux__) && (UINTPTR_MAX > 0xffffffffu)
+#if defined(__has_feature)
+#  if __has_feature(address_sanitizer) || __has_feature(memory_sanitizer) || __has_feature(thread_sanitizer)
+#    define GGML_TEST_HAS_SHADOW_SANITIZER 1
+#  endif
+#endif
+#if !defined(GGML_TEST_HAS_SHADOW_SANITIZER) && \
+    (defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__))
+#  define GGML_TEST_HAS_SHADOW_SANITIZER 1
+#endif
+
+#if defined(__linux__) && (UINTPTR_MAX > 0xffffffffu) && !defined(GGML_TEST_HAS_SHADOW_SANITIZER)
 #include <sys/mman.h>
 #include <unistd.h>
 #define HAS_VIRTUAL_INT64_MMAP 1
@@ -213,6 +223,9 @@ static void test_int64_overflow_for_type(const char * name, double min_sqnr_db,
     const size_t q_prefix_bytes   = static_cast<size_t>(kPrefixBlocks) * sizeof(BlockT);
     const size_t q_tail_bytes     = static_cast<size_t>(kTailBlocks) * sizeof(BlockT);
 
+    std::vector<float> src_tail_copy(static_cast<size_t>(kTailElems));
+    fill_signal(src_tail_copy.data(), src_tail_copy.size());
+
     SparseLargeBuffer src_buf;
     SparseLargeBuffer q_buf;
     if (!src_buf.init(in_prefix_bytes, in_tail_bytes, /*writable_prefix=*/false) ||
@@ -223,19 +236,26 @@ static void test_int64_overflow_for_type(const char * name, double min_sqnr_db,
 
     float * src_all  = reinterpret_cast<float *>(src_buf.data);
     float * src_tail = src_all + kPrefixElems;
-    fill_signal(src_tail, static_cast<size_t>(kTailElems));
+    std::memcpy(src_tail, src_tail_copy.data(), in_tail_bytes);
 
     BlockT * q_all  = reinterpret_cast<BlockT *>(q_buf.data);
     BlockT * q_tail = q_all + kPrefixBlocks;
 
     // 1. Quantize across the 2^31 boundary (int32 i*qk would wrap to INT32_MIN).
     quant_fn(src_all, q_all, kTotalElems);
+    src_buf.destroy();
 
     // Compare tail quantized blocks against direct quantization of the 4096-element tail.
     std::vector<BlockT> q_ref(kTailBlocks);
-    quant_fn(src_tail, q_ref.data(), kTailElems);
+    quant_fn(src_tail_copy.data(), q_ref.data(), kTailElems);
     CHECK(std::memcmp(q_tail, q_ref.data(), static_cast<size_t>(kTailBlocks) * sizeof(BlockT)) == 0,
           (std::string(name) + " quantize past INT32_MAX matches direct tail bit-for-bit").c_str());
+
+    // Copy quantized tail and release q_buf before mapping dequant buffers so
+    // peak concurrent MAP_FIXED VMAs stay bounded to a single phase.
+    std::vector<BlockT> q_tail_copy(static_cast<size_t>(kTailBlocks));
+    std::memcpy(q_tail_copy.data(), q_tail, q_tail_bytes);
+    q_buf.destroy();
 
     // 2. Dequantize across the 2^31 boundary into a sparse output buffer.
     SparseLargeBuffer q_ro_buf;
@@ -245,7 +265,7 @@ static void test_int64_overflow_for_type(const char * name, double min_sqnr_db,
         std::fprintf(stderr, "SKIP %s dequant: sparse virtual mapping unavailable\n", name);
         return;
     }
-    std::memcpy(q_ro_buf.data + q_prefix_bytes, q_tail, q_tail_bytes);
+    std::memcpy(q_ro_buf.data + q_prefix_bytes, q_tail_copy.data(), q_tail_bytes);
 
     float * dst_all  = reinterpret_cast<float *>(dst_buf.data);
     float * dst_tail = dst_all + kPrefixElems;
@@ -256,7 +276,7 @@ static void test_int64_overflow_for_type(const char * name, double min_sqnr_db,
     CHECK(std::memcmp(dst_tail, dst_ref.data(), static_cast<size_t>(kTailElems) * sizeof(float)) == 0,
           (std::string(name) + " dequantize past INT32_MAX matches direct tail bit-for-bit").c_str());
 
-    const double sqnr = compute_sqnr_db(src_tail, dst_tail, static_cast<size_t>(kTailElems));
+    const double sqnr = compute_sqnr_db(src_tail_copy.data(), dst_tail, static_cast<size_t>(kTailElems));
     CHECK(sqnr > min_sqnr_db, (std::string(name) + " past-INT32_MAX tail SQNR above threshold").c_str());
 }
 

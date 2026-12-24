@@ -144,23 +144,33 @@ class LlamaEngine private constructor(
         ): Boolean {
             if (isMainThread) {
                 onAsyncDispatch("main thread")
-                scope.launch(NonCancellable) {
+                scope.launch(NonCancellable + dispatcher) {
                     performCleanUp(false)
                 }
                 return false
             }
+            val cleanupClaimed = AtomicBoolean(false)
             val completed = runBlocking {
                 withTimeoutOrNull(timeoutMs) {
                     withContext(dispatcher) {
-                        performCleanUp(true)
+                        if (cleanupClaimed.compareAndSet(false, true)) {
+                            performCleanUp(true)
+                        }
                         true
                     }
                 }
             }
             if (completed == null) {
+                if (cleanupClaimed.get()) {
+                    // performCleanUp(true) already entered and ran to completion
+                    // before withContext returned; never enqueue a duplicate cleanup.
+                    return true
+                }
                 onAsyncDispatch("timeout (${timeoutMs} ms)")
-                scope.launch(NonCancellable) {
-                    performCleanUp(false)
+                scope.launch(NonCancellable + dispatcher) {
+                    if (cleanupClaimed.compareAndSet(false, true)) {
+                        performCleanUp(false)
+                    }
                 }
                 return false
             }
