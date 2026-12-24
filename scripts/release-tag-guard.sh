@@ -38,16 +38,19 @@ prepare_release_tags() {
         github_sha=$(release_remote_commit "$github_url" "$TAG") || die "Cannot read GitHub tags"
         [[ -z "$github_sha" || "$github_sha" == "$commit" ]] || die "GitHub tag $TAG does not match $commit"
         if [[ -z "$github_sha" ]]; then
-            # Create only a ref to an existing commit. Never publish local commits
-            # implicitly or allow GitHub to select its default branch.
-            gh api --method POST "repos/$GITHUB_REPO/git/refs" -f ref="$ref" -f sha="$commit" --silent
+            # Never upload an unpublished local commit as a side effect of tagging.
+            gh api "repos/$GITHUB_REPO/git/commits/$commit" --silent || die "Commit unavailable on GitHub"
+        fi
+    fi
+    if ! git -C "$ROOT" show-ref --verify --quiet "$ref"; then
+        git -C "$ROOT" tag -a "$TAG" "$commit" -m "$TAG"
+    fi
+    if (( DO_GITHUB )); then
+        if [[ -z "$github_sha" ]]; then
+            git -C "$ROOT" push "$github_url" "$ref:$ref" || die "GitHub tag push failed"
         fi
         [[ "$(release_remote_commit "$github_url" "$TAG")" == "$commit" ]] ||
             die "Cannot confirm GitHub tag $TAG at $commit"
-    fi
-
-    if ! git -C "$ROOT" show-ref --verify --quiet "$ref"; then
-        git -C "$ROOT" tag -a "$TAG" "$commit" -m "$TAG"
     fi
     if [[ -z "$gitcode_sha" ]]; then
         git -C "$ROOT" push "$GITCODE_REMOTE" "$ref:$ref"

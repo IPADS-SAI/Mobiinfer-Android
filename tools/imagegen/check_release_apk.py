@@ -12,7 +12,12 @@ from check_apk_image_libs import (
     ABI_PREFIX, EM_AARCH64, EM_QDSP6, HOST_LIBS, SKEL_VERSIONS, parse_elf_machine,
 )
 
-RELEASE_HOST_LIBS = HOST_LIBS | {"libmobiinfer.so", "libggml-hexagon.so"}
+# Full-release runtime, including the shared dependencies of both JNI libraries.
+RELEASE_HOST_LIBS = HOST_LIBS | {
+    "libmobiinfer.so", "libggml-hexagon.so", "libggml.so", "libggml-base.so",
+    "libggml-cpu.so", "libggml-cpu-v86.so", "libggml-vulkan.so", "libkleidiai.so",
+    "libllama.so", "libllama-common.so", "libmtmd.so", "libomni.so", "libomp.so",
+}
 # Hexagon e_flags stores the ISA in the low byte, e.g. 0x81 for v81.
 SKEL_ISA = {
     f"libggml-htp-{prefix}v{version}.so": int(str(version), 16)

@@ -35,7 +35,9 @@ class ReleaseApkTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.apk = Path(tmp.name) / "release.apk"
         self.libs = {f"lib{name}.so": elf() for name in (
-            "mobiinfer", "ggml-hexagon", "imagegen", "stable-diffusion",
+            "mobiinfer", "ggml-hexagon", "imagegen", "stable-diffusion", "ggml", "ggml-base",
+            "ggml-cpu", "ggml-cpu-v86", "ggml-vulkan", "kleidiai", "llama", "llama-common",
+            "mtmd", "omni", "omp",
         )}
         for version in ("73", "75", "79", "81", "85"):
             for prefix in ("", "img-"):

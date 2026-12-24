@@ -27,8 +27,8 @@ git -C "$ROOT" commit -qm new --allow-empty
 commit=$(git -C "$ROOT" rev-parse HEAD)
 git -C "$ROOT" push -q "$tmp/github" HEAD:refs/heads/dev
 gh() {
-    [[ "$*" == "api --method POST repos/org/app/git/refs -f ref=refs/tags/$TAG -f sha=$commit --silent" ]] || die "Unexpected gh call"
-    git -C "$tmp/github" update-ref "refs/tags/$TAG" "$commit" ""
+    [[ "$*" == "api repos/org/app/git/commits/$commit --silent" ]] || die "Unexpected gh call"
+    git -C "$tmp/github" cat-file -e "$commit^{commit}"
 }
 expect_failure() {
     if (prepare_release_tags "$1") 2>"$tmp/error"; then die "Expected tag guard failure"; fi
@@ -39,6 +39,7 @@ prepare_release_tags "$commit"
 prepare_release_tags "$commit"
 [[ "$(release_remote_commit "$tmp/github" "$TAG")" == "$commit" ]]
 [[ "$(release_remote_commit "$GITCODE_REMOTE" "$TAG")" == "$commit" ]]
+[[ "$(git -C "$tmp/github" rev-parse refs/tags/v1)" == "$(git -C "$GITCODE_REMOTE" rev-parse refs/tags/v1)" ]]
 TAG=v2
 git -C "$tmp/github" tag "$TAG" "$old"
 expect_failure "$commit" "GitHub tag"
