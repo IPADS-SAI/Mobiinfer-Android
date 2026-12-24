@@ -20,7 +20,18 @@ import time
 from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
-import torch
+
+try:
+    import torch
+except ImportError:  # pragma: no cover - CPU-only environments without PyTorch
+    torch = None  # type: ignore[assignment]
+
+_no_grad = torch.no_grad() if torch is not None else (lambda fn: fn)
+
+
+def _require_torch() -> None:
+    if torch is None:
+        raise RuntimeError("PyTorch (with CUDA) is required to run cd_polish_calibrate.py")
 
 if __package__:
     from .fused_ptq_kernels import exact_cd_polish_cuda, is_fused_cuda_available
@@ -49,7 +60,7 @@ else:
     )
 
 
-@torch.no_grad()
+@_no_grad
 def exact_cd_polish_batch(
     W: torch.Tensor,
     H_reg: torch.Tensor,
@@ -79,8 +90,8 @@ def exact_cd_polish_batch(
         and is_fused_cuda_available()
         and spec["ue5m3"]
         and g == 16
-        and N_in % 16 == 0
         and 128 <= N_in <= 4096
+        and ((N_in % 256 == 0) if N_in >= 2048 else (N_in % 128 == 0))
     ):
         return exact_cd_polish_cuda(
             W, H_reg, d_init_u8, idx_init_u8, lv, ue5m3_lut, n_sweeps=n_sweeps
@@ -355,6 +366,7 @@ def main() -> int:
     ap.add_argument("--batch-exp", type=int, default=32, help="Experts processed per GPU batch")
     ap.add_argument("--sweeps", type=int, default=5, help="Number of Exact-CD full sweeps")
     args = ap.parse_args()
+    _require_torch()
 
     t_all = time.time()
     gpus = [int(x) for x in args.gpus.split(",")]
@@ -363,13 +375,36 @@ def main() -> int:
 
     _, f16_ts = parse_gguf(args.f16_gguf)
     _, base_ts = parse_gguf(args.base_gguf)
-    f16_offsets = {k: v.abs_offset for k, v in f16_ts.items() if ".ffn_" in k and k.endswith("_exps.weight")}
 
     spec = FMT_SPECS[args.fmt]
     expected_bytes = (256 * 512 * 2048 // spec["g"]) * spec["block_bytes"]
+    expected_f16_bytes = 256 * 512 * 2048 * 2
+    expected_dims = {
+        "gate": (2048, 512, 256),
+        "up": (2048, 512, 256),
+        "down": (512, 2048, 256),
+    }
+    f16_offsets = {}
     for L in range(40):
         for kind in ("gate", "up", "down"):
             tname = f"blk.{L}.ffn_{kind}_exps.weight"
+            if tname not in f16_ts:
+                raise KeyError(f"Missing expected F16 routed expert tensor {tname} in {args.f16_gguf}")
+            ti_f16 = f16_ts[tname]
+            if ti_f16.ggml_type != 1:
+                raise ValueError(
+                    f"F16 GGUF tensor {tname} has ggml_type={ti_f16.ggml_type}, expected 1 (F16)"
+                )
+            if ti_f16.dims != expected_dims[kind]:
+                raise ValueError(
+                    f"F16 GGUF tensor {tname} dims {ti_f16.dims} != expected {expected_dims[kind]}"
+                )
+            if ti_f16.n_bytes() != expected_f16_bytes:
+                raise ValueError(
+                    f"F16 GGUF tensor {tname} byte size {ti_f16.n_bytes()} != expected {expected_f16_bytes}"
+                )
+            f16_offsets[tname] = ti_f16.abs_offset
+
             if tname not in base_ts:
                 raise KeyError(f"Missing expected routed expert tensor {tname} in {args.base_gguf}")
             ti = base_ts[tname]
@@ -377,6 +412,10 @@ def main() -> int:
                 raise ValueError(
                     f"Base GGUF tensor {tname} has ggml_type={ti.ggml_type}, "
                     f"expected {spec['ggml_type']} for --fmt {args.fmt}"
+                )
+            if ti.dims != expected_dims[kind]:
+                raise ValueError(
+                    f"Base GGUF tensor {tname} dims {ti.dims} != expected {expected_dims[kind]}"
                 )
             if ti.n_bytes() != expected_bytes:
                 raise ValueError(

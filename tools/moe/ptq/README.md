@@ -66,6 +66,14 @@ For ultra-compact 2.5-bit routed experts, replace `iq3_nl_g16` on the last
 
 ## 3. Step-by-Step PTQ Calibration Pipeline
 
+> **Model geometry note**: The current calibration scripts (`hessian_dump.cpp`,
+> `ptq_calibrate.py`, and `cd_polish_calibrate.py`) target the **Qwen4-35B-A3B**
+> MoE geometry (`40` routed layers × `256` experts × `n_embd = 2048` ×
+> `n_ff = 512` × `top-8`) as a starting point. To calibrate another MoE
+> architecture, update the corresponding dimension constants (`N_LAYERS`,
+> `N_EXPERTS`, `N_EMBD`, `N_FF`, `N_TOPK` in `hessian_dump.cpp` and the tensor
+> shapes in `ptq_calibrate.py` / `cd_polish_calibrate.py`).
+
 ### Directory Contents
 
 | File | Purpose |

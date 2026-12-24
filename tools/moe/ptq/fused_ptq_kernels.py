@@ -10,7 +10,18 @@ Executes on PyTorch's current CUDA stream and falls back cleanly if unavailable.
 from __future__ import annotations
 
 import os
-import torch
+
+try:
+    import torch
+except ImportError:  # pragma: no cover - CPU-only environments without PyTorch
+    torch = None  # type: ignore[assignment]
+
+_no_grad = torch.no_grad() if torch is not None else (lambda fn: fn)
+
+
+def _require_torch() -> None:
+    if torch is None:
+        raise RuntimeError("PyTorch is required to run CUDA PTQ kernels")
 
 _CUPY_AVAILABLE = False
 _cp = None
@@ -477,7 +488,7 @@ def _build_exact_cd_src(N_IN: int, K: int, R: int, THREADS: int) -> str:
     """
     NB = N_IN // 16
     VEC4_PER_T = (N_IN // 4) // THREADS  # 1 or 2
-    assert N_IN == THREADS * 4 * VEC4_PER_T and N_IN % 16 == 0 and R <= 32
+    assert THREADS % 32 == 0 and N_IN == THREADS * 4 * VEC4_PER_T and N_IN % 16 == 0 and R <= 32
 
     if VEC4_PER_T == 1:
         g_decl = f"float4 g_reg[{R}];"
@@ -802,10 +813,11 @@ void exact_cd_sweeps_k(
                         ch = fmaf(s_cb[r][n], s_Hbb[n][m], ch);
                     }}
                     float quad_p = ch * cm;
+                    unsigned int half_mask = ((tid & 31) < 16) ? 0x0000FFFFu : 0xFFFF0000u;
                     #pragma unroll
                     for (int off = 8; off >= 1; off >>= 1) {{
-                        lin_p += __shfl_xor_sync(0xFFFFFFFFu, lin_p, off, 16);
-                        quad_p += __shfl_xor_sync(0xFFFFFFFFu, quad_p, off, 16);
+                        lin_p += __shfl_xor_sync(half_mask, lin_p, off, 16);
+                        quad_p += __shfl_xor_sync(half_mask, quad_p, off, 16);
                     }}
                     float d_old = s_df32[r];
                     int qc = (int)qc_u8;
@@ -851,7 +863,12 @@ void exact_cd_sweeps_k(
 
 
 def is_fused_cuda_available() -> bool:
-    return _CUPY_AVAILABLE and torch.cuda.is_available() and os.environ.get("PTQ_DISABLE_FUSED_CUDA", "0") != "1"
+    return (
+        torch is not None
+        and _CUPY_AVAILABLE
+        and torch.cuda.is_available()
+        and os.environ.get("PTQ_DISABLE_FUSED_CUDA", "0") != "1"
+    )
 
 
 def _get_kernel(key, src_fn, fn_name, options=()):
@@ -863,7 +880,7 @@ def _get_kernel(key, src_fn, fn_name, options=()):
     return kern
 
 
-@torch.no_grad()
+@_no_grad
 def quantize_blocks_weighted_cuda(
     x: torch.Tensor,
     qw: torch.Tensor,
@@ -876,13 +893,22 @@ def quantize_blocks_weighted_cuda(
     ue5m3: bool,
 ):
     """Fused CUDA drop-in replacement for quantize_blocks_weighted."""
+    _require_torch()
     dev = x.device
     orig_shape = x.shape  # [..., nb, g]
     assert orig_shape[-1] == g
     nb = orig_shape[-2]
     K = int(lv.numel())
 
-    if x.ndim == 4 and qw.ndim == 4 and qw.shape[1] == 1 and x.shape[1] > 1:
+    if (
+        x.ndim == 4
+        and qw.ndim == 4
+        and qw.shape[0] == x.shape[0]
+        and qw.shape[1] == 1
+        and x.shape[1] > 1
+        and qw.shape[2] == nb
+        and qw.shape[3] == g
+    ):
         B, N_out = x.shape[0], x.shape[1]
         qw_per_row = 0
         qw_c = qw.squeeze(1).contiguous()
@@ -938,7 +964,7 @@ def quantize_blocks_weighted_cuda(
     return best_q, best_d, best_idx, best_val
 
 
-@torch.no_grad()
+@_no_grad
 def gptq_quantize_batch_cuda(
     W_in: torch.Tensor,
     U: torch.Tensor,
@@ -951,6 +977,7 @@ def gptq_quantize_batch_cuda(
     ue5m3: bool,
 ):
     """Fused CUDA drop-in replacement for gptq_quantize_batch."""
+    _require_torch()
     dev = W_in.device
     B, N_out, N_in = W_in.shape
     nb = N_in // g
@@ -1014,7 +1041,7 @@ def gptq_quantize_batch_cuda(
     return d_all, idx_all, Q_all
 
 
-@torch.no_grad()
+@_no_grad
 def exact_cd_polish_cuda(
     W: torch.Tensor,
     H_reg: torch.Tensor,
@@ -1026,6 +1053,7 @@ def exact_cd_polish_cuda(
     rows_per_block: int | None = None,
 ):
     """Fused multi-sweep CUDA Exact Full-Hessian Discrete Coordinate Descent (g=16, UE5M3)."""
+    _require_torch()
     dev = W.device
     B, N_out, N_in = W.shape
     g = 16
@@ -1060,6 +1088,11 @@ def exact_cd_polish_cuda(
     else:
         threads = N_in // 4
         R = 16 if rows_per_block is None else rows_per_block
+    if threads % 32 != 0:
+        raise ValueError(
+            f"exact_cd_polish_cuda requires threads ({threads}) to be a multiple of 32 "
+            f"(N_in={N_in}; need N_in % 256 == 0 when N_in >= 2048, else N_in % 128 == 0)"
+        )
 
     key = ("exact_cd_v3", N_in, K, R, threads)
     kern = _get_kernel(key, lambda: _build_exact_cd_src(N_in, K, R, threads), "exact_cd_sweeps_k")

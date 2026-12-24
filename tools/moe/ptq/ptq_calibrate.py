@@ -29,7 +29,18 @@ import time
 from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
-import torch
+
+try:
+    import torch
+except ImportError:  # pragma: no cover - CPU-only environments without PyTorch
+    torch = None  # type: ignore[assignment]
+
+_no_grad = torch.no_grad() if torch is not None else (lambda fn: fn)
+
+
+def _require_torch() -> None:
+    if torch is None:
+        raise RuntimeError("PyTorch (with CUDA) is required to run ptq_calibrate.py")
 
 if __package__:
     from .fused_ptq_kernels import (
@@ -113,7 +124,7 @@ def bucketize_nl(x_scaled: torch.Tensor, mids: torch.Tensor) -> torch.Tensor:
     return (x_scaled.unsqueeze(-1) >= mids).sum(dim=-1)
 
 
-@torch.no_grad()
+@_no_grad
 def quantize_blocks_weighted(
     x: torch.Tensor,
     qw: torch.Tensor,
@@ -208,7 +219,7 @@ def quantize_blocks_weighted(
         return best_d_f16, best_d, best_idx, best_val
 
 
-@torch.no_grad()
+@_no_grad
 def compute_cholesky_U(H: torch.Tensor, damp: float) -> torch.Tensor:
     """
     Compute upper-triangular GPTQ Cholesky inverse factor U where H_reg^-1 = U^T U.
@@ -235,7 +246,7 @@ def compute_cholesky_U(H: torch.Tensor, damp: float) -> torch.Tensor:
     return torch.diag_embed(1.0 / torch.sqrt(diag))
 
 
-@torch.no_grad()
+@_no_grad
 def gptq_quantize_batch(
     W_in: torch.Tensor,
     U: torch.Tensor,
@@ -333,7 +344,7 @@ def gptq_quantize_batch(
     return d_all, idx_all, Q_all
 
 
-@torch.no_grad()
+@_no_grad
 def search_swiglu_awq_scales(
     W_up: torch.Tensor,
     W_down: torch.Tensor,
@@ -438,13 +449,13 @@ def search_swiglu_awq_scales(
     return best_s
 
 
-@torch.no_grad()
+@_no_grad
 def compute_full_hessian_mse_tensor(Q: torch.Tensor, W: torch.Tensor, H: torch.Tensor) -> torch.Tensor:
     D = Q - W
     return (torch.bmm(D, H) * D).sum()
 
 
-@torch.no_grad()
+@_no_grad
 def compute_full_hessian_mse(Q: torch.Tensor, W: torch.Tensor, H: torch.Tensor) -> float:
     return float(compute_full_hessian_mse_tensor(Q, W, H).item())
 
@@ -647,6 +658,7 @@ def main() -> int:
     ap.add_argument("--tau-in", type=float, default=4096.0, help="Shrinkage pseudo-count toward layer Hessian")
     ap.add_argument("--batch-exp", type=int, default=32, help="Experts processed per GPU batch")
     args = ap.parse_args()
+    _require_torch()
 
     t_all = time.time()
     gpus = [int(x) for x in args.gpus.split(",")]
@@ -655,13 +667,36 @@ def main() -> int:
 
     _, f16_ts = parse_gguf(args.f16_gguf)
     _, base_ts = parse_gguf(args.base_gguf)
-    f16_offsets = {k: v.abs_offset for k, v in f16_ts.items() if ".ffn_" in k and k.endswith("_exps.weight")}
 
     spec = FMT_SPECS[args.fmt]
     expected_bytes = (256 * 512 * 2048 // spec["g"]) * spec["block_bytes"]
+    expected_f16_bytes = 256 * 512 * 2048 * 2
+    expected_dims = {
+        "gate": (2048, 512, 256),
+        "up": (2048, 512, 256),
+        "down": (512, 2048, 256),
+    }
+    f16_offsets = {}
     for L in range(40):
         for kind in ("gate", "up", "down"):
             tname = f"blk.{L}.ffn_{kind}_exps.weight"
+            if tname not in f16_ts:
+                raise KeyError(f"Missing expected F16 routed expert tensor {tname} in {args.f16_gguf}")
+            ti_f16 = f16_ts[tname]
+            if ti_f16.ggml_type != 1:
+                raise ValueError(
+                    f"F16 GGUF tensor {tname} has ggml_type={ti_f16.ggml_type}, expected 1 (F16)"
+                )
+            if ti_f16.dims != expected_dims[kind]:
+                raise ValueError(
+                    f"F16 GGUF tensor {tname} dims {ti_f16.dims} != expected {expected_dims[kind]}"
+                )
+            if ti_f16.n_bytes() != expected_f16_bytes:
+                raise ValueError(
+                    f"F16 GGUF tensor {tname} byte size {ti_f16.n_bytes()} != expected {expected_f16_bytes}"
+                )
+            f16_offsets[tname] = ti_f16.abs_offset
+
             if tname not in base_ts:
                 raise KeyError(f"Missing expected routed expert tensor {tname} in {args.base_gguf}")
             ti = base_ts[tname]
@@ -669,6 +704,10 @@ def main() -> int:
                 raise ValueError(
                     f"Base GGUF tensor {tname} has ggml_type={ti.ggml_type}, "
                     f"expected {spec['ggml_type']} for --fmt {args.fmt}"
+                )
+            if ti.dims != expected_dims[kind]:
+                raise ValueError(
+                    f"Base GGUF tensor {tname} dims {ti.dims} != expected {expected_dims[kind]}"
                 )
             if ti.n_bytes() != expected_bytes:
                 raise ValueError(

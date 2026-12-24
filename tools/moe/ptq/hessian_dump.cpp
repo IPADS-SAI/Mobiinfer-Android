@@ -47,7 +47,28 @@ struct Collector {
 
     std::mutex mtx;
 
-    void init(const std::string & dir) {
+    static std::string layer_filename(const std::string & dir, const char * prefix, int layer, const char * ext) {
+        char suffix[64];
+        snprintf(suffix, sizeof(suffix), "/%s_L%02d.%s", prefix, layer, ext);
+        return dir + suffix;
+    }
+
+    static bool write_all_file(const std::string & path, const void * ptr, size_t nbytes) {
+        FILE * f = fopen(path.c_str(), "wb");
+        if (!f) {
+            fprintf(stderr, "Failed to open %s for writing\n", path.c_str());
+            return false;
+        }
+        const bool ok = (nbytes == 0) || (fwrite(ptr, 1, nbytes, f) == nbytes);
+        const bool closed = (fclose(f) == 0);
+        if (!ok || !closed) {
+            fprintf(stderr, "Failed to write %zu bytes to %s\n", nbytes, path.c_str());
+            return false;
+        }
+        return true;
+    }
+
+    bool init(const std::string & dir) {
         out_dir = dir;
         H_down.assign((size_t) N_LAYERS * N_EXPERTS * N_FF * N_FF, 0.0);
         n_tok.assign((size_t) N_LAYERS * N_EXPERTS, 0);
@@ -55,22 +76,39 @@ struct Collector {
         z_sum_abs.assign((size_t) N_LAYERS * N_EXPERTS * N_FF, 0.0);
         z_sum_sq.assign((size_t) N_LAYERS * N_EXPERTS * N_FF, 0.0);
         for (int l = 0; l < N_LAYERS; ++l) {
-            char p1[512], p2[512];
-            snprintf(p1, sizeof(p1), "%s/X_L%02d.fp16", out_dir.c_str(), l);
-            snprintf(p2, sizeof(p2), "%s/ids_L%02d.i16", out_dir.c_str(), l);
-            f_X[l] = fopen(p1, "wb");
-            f_ids[l] = fopen(p2, "wb");
+            const std::string p1 = layer_filename(out_dir, "X", l, "fp16");
+            const std::string p2 = layer_filename(out_dir, "ids", l, "i16");
+            f_X[l] = fopen(p1.c_str(), "wb");
+            f_ids[l] = fopen(p2.c_str(), "wb");
             if (!f_X[l] || !f_ids[l]) {
-                fprintf(stderr, "Failed to open output files for layer %d\n", l);
-                exit(1);
+                fprintf(stderr, "Failed to open output files for layer %d (%s, %s)\n",
+                        l, p1.c_str(), p2.c_str());
+                close_stream_handles();
+                return false;
             }
         }
+        return true;
     }
 
-    void finalize() {
+    bool close_stream_handles() {
+        bool ok = true;
         for (int l = 0; l < N_LAYERS; ++l) {
-            if (f_X[l]) fclose(f_X[l]);
-            if (f_ids[l]) fclose(f_ids[l]);
+            if (f_X[l]) {
+                if (fclose(f_X[l]) != 0) ok = false;
+                f_X[l] = nullptr;
+            }
+            if (f_ids[l]) {
+                if (fclose(f_ids[l]) != 0) ok = false;
+                f_ids[l] = nullptr;
+            }
+        }
+        return ok;
+    }
+
+    bool finalize() {
+        if (!close_stream_handles()) {
+            fprintf(stderr, "Failed to close streamed activation/routing files\n");
+            return false;
         }
         // Symmetrize upper -> lower and save H_down in FP32 per layer
         std::vector<float> h_buf((size_t) N_EXPERTS * N_FF * N_FF);
@@ -87,34 +125,33 @@ struct Collector {
                     }
                 }
             }
-            char p[512];
-            snprintf(p, sizeof(p), "%s/H_down_L%02d.f32", out_dir.c_str(), l);
-            FILE * fh = fopen(p, "wb");
-            fwrite(h_buf.data(), sizeof(float), h_buf.size(), fh);
-            fclose(fh);
+            const std::string p = layer_filename(out_dir, "H_down", l, "f32");
+            if (!write_all_file(p, h_buf.data(), h_buf.size() * sizeof(float))) {
+                return false;
+            }
         }
 
         // Save stats
-        auto write_vec = [&](const char * name, const void * ptr, size_t nbytes) {
-            char p[512];
-            snprintf(p, sizeof(p), "%s/%s", out_dir.c_str(), name);
-            FILE * f = fopen(p, "wb");
-            fwrite(ptr, 1, nbytes, f);
-            fclose(f);
-        };
-        write_vec("n_tok.i64", n_tok.data(), n_tok.size() * sizeof(int64_t));
-        write_vec("z_max.f32", z_max.data(), z_max.size() * sizeof(float));
+        if (!write_all_file(out_dir + "/n_tok.i64", n_tok.data(), n_tok.size() * sizeof(int64_t)) ||
+            !write_all_file(out_dir + "/z_max.f32", z_max.data(), z_max.size() * sizeof(float))) {
+            return false;
+        }
         std::vector<float> z_abs_f32(z_sum_abs.size()), z_sq_f32(z_sum_sq.size());
         for (size_t i = 0; i < z_sum_abs.size(); ++i) {
             z_abs_f32[i] = (float) z_sum_abs[i];
             z_sq_f32[i]  = (float) z_sum_sq[i];
         }
-        write_vec("z_sum_abs.f32", z_abs_f32.data(), z_abs_f32.size() * sizeof(float));
-        write_vec("z_sum_sq.f32", z_sq_f32.data(), z_sq_f32.size() * sizeof(float));
+        if (!write_all_file(out_dir + "/z_sum_abs.f32", z_abs_f32.data(), z_abs_f32.size() * sizeof(float)) ||
+            !write_all_file(out_dir + "/z_sum_sq.f32", z_sq_f32.data(), z_sq_f32.size() * sizeof(float))) {
+            return false;
+        }
 
-        char mp[512];
-        snprintf(mp, sizeof(mp), "%s/meta.json", out_dir.c_str());
-        FILE * fm = fopen(mp, "w");
+        const std::string mp = out_dir + "/meta.json";
+        FILE * fm = fopen(mp.c_str(), "w");
+        if (!fm) {
+            fprintf(stderr, "Failed to open %s for writing\n", mp.c_str());
+            return false;
+        }
         int64_t min_e = n_tok[0], max_e = n_tok[0], zero_e = 0;
         double sum_e = 0;
         for (auto c : n_tok) {
@@ -123,7 +160,8 @@ struct Collector {
             if (c == 0) zero_e++;
             sum_e += c;
         }
-        fprintf(fm,
+        const int n_printed = fprintf(
+                fm,
                 "{\n"
                 "  \"n_layers\": %d,\n"
                 "  \"n_experts\": %d,\n"
@@ -139,10 +177,15 @@ struct Collector {
                 N_LAYERS, N_EXPERTS, N_EMBD, N_FF, N_TOPK,
                 (long long) total_tok_gate[0], (long long) min_e, (long long) max_e,
                 sum_e / (N_LAYERS * N_EXPERTS), (long long) zero_e);
-        fclose(fm);
+        const bool closed = (fclose(fm) == 0);
+        if (n_printed < 0 || !closed) {
+            fprintf(stderr, "Failed to write metadata to %s\n", mp.c_str());
+            return false;
+        }
         printf("[DONE] total_tok_L0=%lld min_e=%lld max_e=%lld mean_e=%.1f zero_e=%lld\n",
                (long long) total_tok_gate[0], (long long) min_e, (long long) max_e,
                sum_e / (N_LAYERS * N_EXPERTS), (long long) zero_e);
+        return true;
     }
 };
 
@@ -231,8 +274,11 @@ static bool eval_cb(struct ggml_tensor * t, bool ask, void * user_data) {
                 id_dst[k] = (int16_t) ex;
             }
         }
-        fwrite(col->tmp_fp16.data(), sizeof(ggml_fp16_t), col->tmp_fp16.size(), col->f_X[layer]);
-        fwrite(col->tmp_ids16.data(), sizeof(int16_t), col->tmp_ids16.size(), col->f_ids[layer]);
+        if (fwrite(col->tmp_fp16.data(), sizeof(ggml_fp16_t), col->tmp_fp16.size(), col->f_X[layer]) != col->tmp_fp16.size() ||
+            fwrite(col->tmp_ids16.data(), sizeof(int16_t), col->tmp_ids16.size(), col->f_ids[layer]) != col->tmp_ids16.size()) {
+            fprintf(stderr, "Short write streaming activations/ids for layer %d\n", layer);
+            exit(1);
+        }
         col->total_tok_gate[layer] += n_tok;
     } else if (kind == 2) {
         // ffn_down_exps: src1=[512, 8, n_tok], ids=[8, n_tok]
@@ -337,11 +383,11 @@ int main(int argc, char ** argv) {
     std::string text = ss.str();
     printf("[INIT] Loaded calib text: %zu bytes\n", text.size());
 
-    // Load model onto visible GPUs (split equally across visible devices via CUDA_VISIBLE_DEVICES)
+    // Load model onto visible GPUs (split equally across all visible devices via CUDA_VISIBLE_DEVICES)
     auto mparams = llama_model_default_params();
     mparams.n_gpu_layers = 999;
-    float tsplit[2] = {1.0f, 1.0f};
-    mparams.tensor_split = tsplit;
+    std::vector<float> tsplit(llama_max_devices(), 1.0f);
+    mparams.tensor_split = tsplit.empty() ? nullptr : tsplit.data();
 
     auto t0 = std::chrono::steady_clock::now();
     llama_model * model = llama_model_load_from_file(model_path, mparams);
@@ -365,7 +411,11 @@ int main(int argc, char ** argv) {
     fflush(stdout);
 
     Collector col;
-    col.init(out_dir);
+    if (!col.init(out_dir)) {
+        llama_model_free(model);
+        llama_backend_free();
+        return 1;
+    }
 
     auto cparams = llama_context_default_params();
     cparams.n_ctx = (uint32_t) (chunk_len * n_seq);
@@ -420,11 +470,11 @@ int main(int argc, char ** argv) {
     col.active = false;
     printf("[SAVE] Finalizing and writing H_down + stats...\n");
     fflush(stdout);
-    col.finalize();
+    const bool ok = col.finalize();
 
     llama_batch_free(batch);
     llama_free(ctx);
     llama_model_free(model);
     llama_backend_free();
-    return 0;
+    return ok ? 0 : 1;
 }
