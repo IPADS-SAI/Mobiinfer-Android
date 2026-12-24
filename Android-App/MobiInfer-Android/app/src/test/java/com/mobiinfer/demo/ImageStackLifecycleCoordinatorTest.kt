@@ -1,6 +1,7 @@
 package com.mobiinfer.demo
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -10,6 +11,26 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ImageStackLifecycleCoordinatorTest {
+
+    @Test
+    fun lateImageApiCallbacksCannotOverwriteSamePortRestartOrStop() {
+        val first = ImageLocalApiController.RunningInfo(running = true, port = 8080, epoch = 1)
+        val restarted = first.copy(epoch = 2)
+        val info = MutableStateFlow(first)
+        // Force a restart between reading the old snapshot and publishing its stats.
+        info.updateForImageApiEpoch(1) {
+            info.value = restarted
+            it.copy(busy = true, totalErrors = 1)
+        }
+        info.updateForImageApiEpoch(1) { it.copy(loadedModelId = "old") }
+        assertEquals(restarted, info.value)
+        info.updateForImageApiEpoch(2) { it.copy(totalRequests = 2) }
+        info.updateForImageApiEpoch(2) { it.copy(loadedModelId = "current") }
+        assertEquals(restarted.copy(totalRequests = 2, loadedModelId = "current"), info.value)
+        info.value = ImageLocalApiController.RunningInfo()
+        info.updateForImageApiEpoch(2) { it.copy(busy = true) }
+        assertEquals(ImageLocalApiController.RunningInfo(), info.value)
+    }
 
     @Test
     fun imageLoadRequiresConfirmedChatReleaseUnderMemoryPressure() = runBlocking {

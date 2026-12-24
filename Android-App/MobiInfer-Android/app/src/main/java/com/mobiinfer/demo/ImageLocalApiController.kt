@@ -11,6 +11,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
@@ -22,6 +23,15 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+
+// The epoch participates in RunningInfo equality, so even a same-port restart invalidates
+// an in-flight compare-and-set. Worker callbacks must never wait for lifecycleLock during close.
+internal fun MutableStateFlow<ImageLocalApiController.RunningInfo>.updateForImageApiEpoch(
+    epoch: Long,
+    transform: (ImageLocalApiController.RunningInfo) -> ImageLocalApiController.RunningInfo,
+) {
+    update { cur -> if (cur.running && cur.epoch == epoch) transform(cur) else cur }
+}
 
 // Closing workers may block. A replacement server can take ownership of the service meanwhile.
 internal fun finishImageApiStop(
@@ -64,6 +74,7 @@ object ImageLocalApiController {
         val totalRequests: Long = 0L,
         val totalErrors: Long = 0L,
         val lastStatusCode: Int = 0,
+        internal val epoch: Long = 0L,
     )
 
     sealed class StartResult {
@@ -196,16 +207,15 @@ object ImageLocalApiController {
             }
             server = null
 
-            val backend = AndroidImageApiBackend(appCtx)
+            val backend = AndroidImageApiBackend(appCtx, epoch)
             val newServer = ImageLocalApiServer(
                 bindHost = bindHost,
                 requestedPort = port,
                 apiKey = cleanKey,
                 backend = backend,
                 onStatsChanged = { stats ->
-                    val cur = _runningInfo.value
-                    if (cur.running && serverEpoch.get() == epoch) {
-                        _runningInfo.value = cur.copy(
+                    _runningInfo.updateForImageApiEpoch(epoch) { cur ->
+                        cur.copy(
                             busy = stats.busy,
                             loadedModelId = stats.loadedModelId,
                             totalRequests = stats.totalRequests,
@@ -238,6 +248,7 @@ object ImageLocalApiController {
             val displayUrl = computeDisplayUrl(boundPort, bindHost)
             val defaultModel = resolveDefaultImageModel(appCtx)
             val info = RunningInfo(
+                epoch = epoch,
                 running = true,
                 port = boundPort,
                 bindHost = bindHost,
@@ -332,10 +343,10 @@ object ImageLocalApiController {
     /** Called when an image model is deleted from storage so stale handles are released cleanly. */
     suspend fun onImageModelDeleted(context: Context, modelId: String) {
         if (loadedModelId() == modelId) {
+            val epoch = _runningInfo.value.epoch
             releaseLoadedImageEngineNow(expectedEpoch = null)
-            val cur = _runningInfo.value
-            if (cur.running && cur.loadedModelId == modelId) {
-                _runningInfo.value = cur.copy(loadedModelId = null)
+            _runningInfo.updateForImageApiEpoch(epoch) { cur ->
+                if (cur.loadedModelId == modelId) cur.copy(loadedModelId = null) else cur
             }
         }
         val cur = _runningInfo.value
@@ -405,6 +416,7 @@ object ImageLocalApiController {
 
     private class AndroidImageApiBackend(
         private val appContext: Context,
+        private val epoch: Long,
     ) : ImageLocalApiServer.Backend {
 
         override fun listInstalledModels(): List<ImageLocalApiServer.InstalledImageModel> =
@@ -519,11 +531,9 @@ object ImageLocalApiController {
                         message = "Failed to load the image model.",
                     )
                 }
-                updateLoadedModelInfo(model.id)
                 RuntimeLogBuffer.log("image-api", "Loaded ${model.id} in $loadMs ms")
-            } else if (_runningInfo.value.loadedModelId != model.id) {
-                updateLoadedModelInfo(model.id)
             }
+            _runningInfo.updateForImageApiEpoch(epoch) { it.copy(loadedModelId = model.id) }
 
             val tmpDir = File(appContext.cacheDir, TMP_SUBDIR).apply { mkdirs() }
             val outFile = File(tmpDir, "gen_${UUID.randomUUID()}.png")
@@ -691,13 +701,6 @@ object ImageLocalApiController {
                         Runtime.getRuntime().gc()
                     }
                 }
-            }
-        }
-
-        private fun updateLoadedModelInfo(modelId: String) {
-            val cur = _runningInfo.value
-            if (cur.running) {
-                _runningInfo.value = cur.copy(loadedModelId = modelId)
             }
         }
     }
