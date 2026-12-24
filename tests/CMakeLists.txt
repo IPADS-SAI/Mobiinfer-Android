@@ -424,6 +424,11 @@ endif()
 
 # Dense request/slot lifecycle; no model or backend is required.
 find_package(Threads REQUIRED)
+add_executable(test-vulkan-pipeline test-vulkan-pipeline.cpp)
+target_link_libraries(test-vulkan-pipeline PRIVATE Threads::Threads)
+llama_test(test-vulkan-pipeline)
+set_tests_properties(test-vulkan-pipeline PROPERTIES TIMEOUT 30)
+
 add_executable(test-moe-ready test-moe-ready.cpp)
 target_link_libraries(test-moe-ready PRIVATE Threads::Threads)
 llama_test(test-moe-ready)
