@@ -81,6 +81,9 @@ jobs:
       - name: Run Hexagon skel selection test against patched image ggml
         run: bash ggml/src/ggml-hexagon/tests/run-skel-select-test.sh
 
+      - name: Run Hexagon image memory policy test against patched image ggml
+        run: bash ggml/src/ggml-hexagon/tests/run-memory-policy-test.sh
+
       - name: Build and dlopen host imagegen shared library
         run: |
           set -euo pipefail

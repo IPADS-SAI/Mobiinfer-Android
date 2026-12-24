@@ -323,6 +323,7 @@ Java_com_mobiinfer_demo_ImageEngine_nativeInit(
     const std::string tok   = jstringToStdString(env, tokenizerPath);
     const std::string be    = jstringToStdString(env, backend);
     const std::string arch  = jstringToStdString(env, hexagonArch);
+    const std::string mbuf  = mobiinfer::android_prop_get("debug.mobiinfer.sd_hexagon_mbuf");
 
     if (model.empty()) {
         g_last_error = "diffusion model path is empty";
@@ -338,6 +339,7 @@ Java_com_mobiinfer_demo_ImageEngine_nativeInit(
     params.n_threads            = nThreads;
     params.backend              = be.empty() ? nullptr : be.c_str();
     params.hexagon_arch         = arch.empty() ? nullptr : arch.c_str();
+    params.hexagon_mbuf         = mbuf.empty() ? nullptr : mbuf.c_str();
     params.enable_mmap          = true;
     // The encoder is released once the prompt is encoded and reloaded for the
     // next prompt: on this device the diffusion model cannot fit beside it on
@@ -348,9 +350,10 @@ Java_com_mobiinfer_demo_ImageEngine_nativeInit(
     params.on_load_step         = step_trampoline;
     params.on_load_step_user_data = nullptr;
 
-    LOG_I("imagegen init: dit=%s te=%s vae=%s tok=%s threads=%d backend=%s arch=%s",
+    LOG_I("imagegen init: dit=%s te=%s vae=%s tok=%s threads=%d backend=%s arch=%s mbuf=%s",
           model.c_str(), llm.c_str(), vae.c_str(), tok.c_str(), nThreads, be.c_str(),
-          arch.empty() ? "auto" : arch.c_str());
+          arch.empty() ? "auto" : arch.c_str(),
+          mbuf.empty() ? "default" : mbuf.c_str());
 
     try {
         g_ctx = imagegen_init(&params);
@@ -431,6 +434,7 @@ Java_com_mobiinfer_demo_ImageEngine_nativeInitEx(
         const std::string tok   = jstringToStdString(env, tokenizerPath);
         const std::string be    = jstringToStdString(env, backend);
         const std::string arch  = jstringToStdString(env, hexagonArch);
+        const std::string mbuf  = mobiinfer::android_prop_get("debug.mobiinfer.sd_hexagon_mbuf");
         if (model.empty()) {
             g_last_error = "diffusion model path is empty";
             return JNI_FALSE;
@@ -444,6 +448,7 @@ Java_com_mobiinfer_demo_ImageEngine_nativeInitEx(
         params.n_threads               = nThreads;
         params.backend                 = be.empty() ? nullptr : be.c_str();
         params.hexagon_arch            = arch.empty() ? nullptr : arch.c_str();
+        params.hexagon_mbuf            = mbuf.empty() ? nullptr : mbuf.c_str();
         params.enable_mmap             = true;
         params.release_te_after_encode = true;
         params.on_load_step            = step_trampoline;
