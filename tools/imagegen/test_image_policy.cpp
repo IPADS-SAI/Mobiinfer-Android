@@ -47,7 +47,12 @@ static void test_size_token_parsing() {
     CHECK(parse_size_token_bytes("2.5M") == 2560LL * 1024LL);
     CHECK(parse_size_token_bytes("64KB") == 64LL * 1024LL);
     CHECK(parse_size_token_bytes("1024B") == 1024LL);
-    CHECK(parse_size_token_bytes("268435456") == 256LL * kMiB);
+    CHECK(parse_size_token_bytes("268435456B") == 256LL * kMiB);
+    // Unitless tokens default to MiB (matching ggml-hexagon parse_mbuf_size).
+    CHECK(parse_size_token_bytes("1536") == 1536LL * kMiB);
+    CHECK(parse_size_token_bytes(" 512 ") == 512LL * kMiB);
+    CHECK(parse_size_token_bytes("1.5") == 1536LL * 1024LL);
+    CHECK(parse_size_token_bytes("512M") == 512LL * kMiB);
 
     // Invalid / rejected inputs
     CHECK(parse_size_token_bytes("") == 0);
@@ -59,7 +64,10 @@ static void test_size_token_parsing() {
     CHECK(parse_size_token_bytes("512MX") == 0);
     CHECK(parse_size_token_bytes("abc") == 0);
 
-    // MBUF dyn extraction with fractional & two-letter units
+    // MBUF dyn extraction with unitless (MiB), fractional, explicit bytes, & two-letter units
+    CHECK(parse_mbuf_dyn_bytes("1536,1536,5120") == 1536LL * kMiB);
+    CHECK(parse_mbuf_dyn_bytes("512M,1024M,4G") == 512LL * kMiB);
+    CHECK(parse_mbuf_dyn_bytes("1024B,1536,5120") == 1024LL);
     CHECK(parse_mbuf_dyn_bytes("1.5GB,1536MB,5GB") == 1536LL * kMiB);
     CHECK(parse_mbuf_dyn_bytes("512MB,1024MB,4GB") == 512LL * kMiB);
 }
@@ -107,13 +115,23 @@ static void test_mbuf_and_oppoll_policy() {
         CHECK(p73.mbuf.empty());
         CHECK(p73.mbuf_dyn_bytes == 256LL * kMiB);
     }
-    // Explicit overrides win (including fractional sizes)
+    // Explicit overrides win (including fractional sizes and unitless MiB overrides)
     {
         auto p = resolve_imagegen_hexagon_env(15LL * kGiB, "v81", "1.5GB,1536MB,5GB", "1");
         CHECK(p.mbuf == "1.5GB,1536MB,5GB");
         CHECK(p.mbuf_dyn_bytes == 1536LL * kMiB);
         CHECK(p.oppoll == "1");
         CHECK(p.mbuf_overridden && p.oppoll_overridden);
+    }
+    {
+        auto p = resolve_imagegen_hexagon_env(15LL * kGiB, "v81", "1536,1536,5120", "");
+        CHECK(p.mbuf == "1536,1536,5120");
+        CHECK(p.mbuf_dyn_bytes == 1536LL * kMiB);
+        CHECK(p.mbuf_overridden && !p.oppoll_overridden);
+        // Unitless 1536 MiB dyn cap must select 576px tiling at 1024x1024, not 256px.
+        auto d = resolve_vae_tiling_policy(1024, 1024, 7LL * kGiB, p.mbuf_dyn_bytes, "", "", 0, 0.0f);
+        CHECK(d.enabled);
+        CHECK(d.tile_size == 576);
     }
 }
 

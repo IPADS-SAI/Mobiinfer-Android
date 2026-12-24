@@ -595,9 +595,26 @@ enum ggml_status ggml_backend_graph_plan_compute(ggml_backend_t backend, ggml_ba
     return backend->iface.graph_plan_compute(backend, plan);
 }
 
+static ggml_backend_synchronize_checked_t ggml_backend_get_synchronize_checked(ggml_backend_t backend) {
+    const ggml_backend_dev_t dev = backend ? ggml_backend_get_device(backend) : NULL;
+    const ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : NULL;
+    if (reg == NULL) {
+        return NULL;
+    }
+    return reinterpret_cast<ggml_backend_synchronize_checked_t>(
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_synchronize_checked"));
+}
+
 enum ggml_status ggml_backend_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     enum ggml_status err = ggml_backend_graph_compute_async(backend, cgraph);
-    ggml_backend_synchronize(backend);
+    const ggml_backend_synchronize_checked_t sync_checked = ggml_backend_get_synchronize_checked(backend);
+    if (sync_checked != NULL) {
+        if (!sync_checked(backend) && err == GGML_STATUS_SUCCESS) {
+            err = GGML_STATUS_FAILED;
+        }
+    } else {
+        ggml_backend_synchronize(backend);
+    }
     return err;
 }
 
@@ -2035,12 +2052,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
 
     for (int b = 0; b < n_backends; b++) {
         sched->backends[b] = backends[b];
-        const auto dev = ggml_backend_get_device(backends[b]);
-        const auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
-        if (reg) {
-            sched->checked_sync[b] = reinterpret_cast<ggml_backend_synchronize_checked_t>(
-                ggml_backend_reg_get_proc_address(reg, "ggml_backend_synchronize_checked"));
-        }
+        sched->checked_sync[b] = ggml_backend_get_synchronize_checked(backends[b]);
         sched->bufts[b] = bufts ? bufts[b] : ggml_backend_get_default_buffer_type(backends[b]);
         GGML_ASSERT(ggml_backend_supports_buft(backends[b], sched->bufts[b]));
 

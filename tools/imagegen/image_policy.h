@@ -98,9 +98,10 @@ inline int parse_tribool_override(const std::string & raw) {
     return -1;
 }
 
-// Parse a size token matching ggml_hexagon_config_parse_size semantics:
-// supports integers, decimals ("1.5G", "0.5G"), and unit suffixes ("K", "KB",
-// "M", "MB", "G", "GB", "B", case-insensitive). Returns 0 on invalid/zero/overflow.
+// Parse a size token matching ggml-hexagon parse_mbuf_size() semantics:
+// supports integers, decimals ("1.5G", "0.5G"), and unit suffixes ("" defaults
+// to MiB, "B" bytes, "K"/"KB"/"KiB", "M"/"MB"/"MiB", "G"/"GB"/"GiB",
+// case-insensitive). Returns 0 on invalid/zero/overflow.
 inline int64_t parse_size_token_bytes(const std::string & token) {
     size_t b = 0;
     size_t e = token.size();
@@ -135,13 +136,13 @@ inline int64_t parse_size_token_bytes(const std::string & token) {
         ++end;
     }
 
-    double mult = 1.0;
-    if (unit.empty() || unit == "b") {
+    double mult = static_cast<double>(kMiB);
+    if (unit.empty() || unit == "m" || unit == "mb" || unit == "mib") {
+        mult = static_cast<double>(kMiB);
+    } else if (unit == "b") {
         mult = 1.0;
     } else if (unit == "k" || unit == "kb" || unit == "kib") {
         mult = 1024.0;
-    } else if (unit == "m" || unit == "mb" || unit == "mib") {
-        mult = static_cast<double>(kMiB);
     } else if (unit == "g" || unit == "gb" || unit == "gib") {
         mult = static_cast<double>(kGiB);
     } else {
