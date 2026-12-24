@@ -697,11 +697,8 @@ object ImageLocalApiController {
                     Log.i(TAG, "MemAvailable=${memAvailMb} MB < 5.5 GiB; unloading idle chat LLM before loading ImageEngine")
                     RuntimeLogBuffer.log("image-api", "Unloading idle chat LLM (MemAvailable=${memAvailMb} MB < 5.5 GiB)")
                     CriticalLog.log("image-api", "Unloading idle chat LLM before ImageEngine load (MemAvailable=${memAvailMb} MB)")
-                    ImageApiMemoryGuard.unloadOrReject(
-                        unload = { llama.unloadModel() },
-                        isUnloaded = {
-                            llama.state.value is LlamaState.Initialized && LlamaEngine.loadedModelId == null
-                        },
+                    ImageApiMemoryGuard.requireReleased(
+                        ChatModelRelease.forImage(llama, cancelGenerationFirst = false),
                     )
                     runCatching {
                         System.gc()

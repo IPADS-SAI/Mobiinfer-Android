@@ -144,9 +144,12 @@ class ImageLocalApiServerTest {
             for (throws in listOf(true, false)) {
                 backend.onGenerate = {
                     runBlocking {
-                        ImageApiMemoryGuard.unloadOrReject(
-                            unload = { if (throws) error("private-engine-error") },
-                            isUnloaded = { false },
+                        ImageApiMemoryGuard.requireReleased(
+                            ChatModelRelease.confirm(
+                                unload = { if (throws) error("private-engine-error") },
+                                state = { LlamaState.ModelReady },
+                                modelId = { "chat" },
+                            ),
                         )
                     }
                     error("Image loading must not start")
@@ -164,11 +167,15 @@ class ImageLocalApiServerTest {
     @Test
     fun unloadChecksCompletionAndPropagatesCancellation() = runBlocking {
         var released = false
-        ImageApiMemoryGuard.unloadOrReject(unload = { released = true }, isUnloaded = { released })
+        ImageApiMemoryGuard.requireReleased(ChatModelRelease.confirm(
+            unload = { released = true }, state = { LlamaState.Initialized }, modelId = { null },
+        ))
         assertTrue(released)
         val cancellation = CancellationException("cancelled")
         try {
-            ImageApiMemoryGuard.unloadOrReject(unload = { throw cancellation }, isUnloaded = { false })
+            ChatModelRelease.confirm(
+                unload = { throw cancellation }, state = { LlamaState.Initialized }, modelId = { null },
+            )
             error("Expected cancellation")
         } catch (e: CancellationException) {
             assertTrue(e === cancellation)

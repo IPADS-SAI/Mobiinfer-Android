@@ -27,8 +27,6 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.round
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 
 /**
  * Memory & coexistence safety decision executed before loading [ImageEngine]
@@ -57,18 +55,7 @@ object ImageApiMemoryGuard {
         return if (llamaBusy) Action.REJECT_LLM_BUSY else Action.UNLOAD_LLM_FIRST
     }
 
-    // Native unload runs non-cancellably and can return without unloading.
-    internal suspend fun unloadOrReject(unload: suspend () -> Unit, isUnloaded: () -> Boolean) {
-        currentCoroutineContext().ensureActive()
-        val released = try {
-            unload()
-            isUnloaded()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            false
-        }
-        currentCoroutineContext().ensureActive()
+    internal fun requireReleased(released: Boolean) {
         if (!released) {
             throw ImageLocalApiServer.HttpError(
                 statusCode = 503,
