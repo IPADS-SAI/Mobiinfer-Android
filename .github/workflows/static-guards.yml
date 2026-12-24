@@ -1,4 +1,4 @@
-name: Static reliability guards
+name: Static Guards CI
 
 on:
   pull_request:
@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   static-guards:
-    name: Static guards and self-tests
+    name: Code, JNI & Resource Guards
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

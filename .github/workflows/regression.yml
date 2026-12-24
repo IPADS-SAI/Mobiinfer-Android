@@ -1,4 +1,4 @@
-name: Host and Android regression
+name: Core CI
 
 on:
   pull_request:
@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   changes:
-    name: Detect changed paths
+    name: Detect Changed Paths
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -62,7 +62,7 @@ jobs:
           fi
 
   host:
-    name: L0 host CTest
+    name: C++ Unit Tests (Linux)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -91,7 +91,7 @@ jobs:
         run: command -v ccache >/dev/null && ccache -s || true
 
   host-asan-ubsan:
-    name: L0 host CTest (ASAN + UBSAN)
+    name: C++ Memory Safety (ASan + UBSan)
     needs: changes
     if: always() && !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.cpp == 'true')
     runs-on: ubuntu-24.04
@@ -157,7 +157,7 @@ jobs:
         run: command -v ccache >/dev/null && ccache -s || true
 
   python:
-    name: L0 Python and shell
+    name: Python & Script Tests
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -167,7 +167,7 @@ jobs:
       - run: bash scripts/run-regression-suite.sh --tier L0 --skip-android --skip-cpp
 
   android:
-    name: Android JVM and debug APKs
+    name: Android Unit Tests & 16KB APK
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     defaults:
