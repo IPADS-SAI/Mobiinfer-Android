@@ -3,6 +3,7 @@
 
 #include "llama-moe-slot-impl.h"
 #include "llama-moe-prefill-io.h"
+#include "llama-moe-prefill-error.h"
 #include "llama-moe-lookahead-momentum.h"
 
 using namespace llama_moe_detail;
@@ -7318,8 +7319,19 @@ void llama_moe_slot_runtime::process(
     }
     pimpl->unique_sum.fetch_add(n_unique, std::memory_order_relaxed);
 
-    const auto timing = pimpl->process_install_demand(layer, state, managed, window_mode,
-        process_lock, trace_context, needed_trace, io_needed_count);
+    impl::install_timing timing;
+    try {
+        timing = pimpl->process_install_demand(layer, state, managed, window_mode,
+            process_lock, trace_context, needed_trace, io_needed_count);
+    } catch (const llama_moe_prefill_allocation_failure & ex) {
+        // Synchronous fills run inside a graph callback. Mirror the worker
+        // failure path so no exception escapes through the CPU backend.
+        pimpl->record_step_error(layer, ex.what());
+        safe_slots.commit(std::vector<int32_t>(count, -1));
+        process_lock.complete();
+        callback.complete();
+        return;
+    }
     if (pimpl->chunk_paging && window_mode) {
         pimpl->process_post_install_paging(layer, state, n_rows, alloc_lo, alloc_hi, managed, paging_evicted);
         if (pimpl->pager) {

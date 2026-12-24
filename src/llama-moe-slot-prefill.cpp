@@ -3,6 +3,7 @@
 
 #include "llama-moe-slot-impl.h"
 #include "llama-moe-prefill-io.h"
+#include "llama-moe-prefill-error.h"
 
 using namespace llama_moe_detail;
 
@@ -1735,9 +1736,7 @@ struct shared_pf_installer {
                     if (refused_in_flight) {
                         throw pf_delta_needs_main_sync();
                     }
-                    throw std::runtime_error(format(
-                        "shared-pf-pool: failed to allocate delta chunks for layer %zu group %d (need %d slots)",
-                        il, (int) dgid, (int) plan.next_delta_cursor));
+                    throw llama_moe_prefill_allocation_failure(il, dgid, plan.next_delta_cursor);
                 }
                 dm_n_fam = state.pack_order.size();
                 if (dm_n_fam == 0 || dm_n_fam > 4) {
@@ -2084,8 +2083,7 @@ struct shared_pf_installer {
                     if (refused_in_flight) {
                         throw pf_delta_needs_main_sync();
                     }
-                    throw std::runtime_error(format(
-                        "shared-pf-pool: failed to allocate fallback delta chunks for layer %zu", il));
+                    throw llama_moe_prefill_allocation_failure(il, dgid, plan.next_delta_cursor);
                 }
                 const size_t fb_n_fam = state.pack_order.size();
                 if (fb_n_fam == 0 || fb_n_fam > 4) {

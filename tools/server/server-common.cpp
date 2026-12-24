@@ -45,6 +45,10 @@ json format_error_response(const std::string & message, const enum error_type ty
             type_str = "unavailable_error";
             code = 503;
             break;
+        case ERROR_TYPE_MOE_PREFILL_ALLOCATION:
+            type_str = "moe_prefill_allocation_error";
+            code = 503;
+            break;
         case ERROR_TYPE_EXCEED_CONTEXT_SIZE:
             type_str = "exceed_context_size_error";
             code = 400;

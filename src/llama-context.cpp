@@ -11,6 +11,7 @@
 #include "llama-memory-hybrid.h"
 #include "llama-mmap.h"
 #include "llama-moe-slot.h"
+#include "llama-moe-prefill-error.h"
 #include "llama-model.h"
 #include "llama-ext.h"
 #include "llama.h"
@@ -3018,8 +3019,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const bool stream_err = streaming && stream_kv->stream_has_io_error();
     const bool moe_step_err = moe_slots && moe_slots->has_step_error();
     if (moe_step_err) {
-        LLAMA_LOG_ERROR("%s: MoE slot runtime reported step error: %s\n",
-                __func__, moe_slots->step_error_message().c_str());
+        const auto message = moe_slots->step_error_message();
+        last_moe_prefill_error = llama_parse_moe_prefill_error(message);
+        LLAMA_LOG_ERROR("%s: MoE slot runtime reported step error: %s\n", __func__, message.c_str());
     }
     if (step) {
         step->note_submitted(status);
@@ -3425,6 +3427,7 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch & batch_inp) {
+    last_moe_prefill_error = {};
     // MTP hook batches carry both token (next-token id) and embd (h_pre_norm row),
     // so accept either present rather than requiring exactly one.
     GGML_ASSERT(batch_inp.token || batch_inp.embd);
@@ -7863,6 +7866,10 @@ uint64_t llama_context::moe_layer_generation(int32_t layer) const {
 
 uint64_t llama_context::moe_layer_cache_digest(int32_t layer) const {
     return moe_slots ? moe_slots->layer_cache_digest(layer) : 0;
+}
+
+llama_moe_prefill_error llama_get_moe_prefill_error(const llama_context * ctx) {
+    return ctx ? ctx->last_moe_prefill_error : llama_moe_prefill_error{};
 }
 
 int32_t llama_moe_window_width(const llama_context * ctx) {
