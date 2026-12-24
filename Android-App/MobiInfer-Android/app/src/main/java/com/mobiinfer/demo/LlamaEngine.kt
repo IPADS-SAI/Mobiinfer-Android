@@ -31,8 +31,11 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URL
@@ -87,6 +90,82 @@ class LlamaEngine private constructor(
 
         @Volatile
         private var backendInitError: Throwable? = null
+
+        internal const val MAX_URI_READ_BYTES = 32 * 1024 * 1024 // 32 MiB cap for content:// image reads
+        internal const val CLEANUP_TIMEOUT_MS = 10_000L
+
+        /**
+         * Reads up to [maxBytes] from [input] in fixed chunks without allocating
+         * unbounded memory. Returns `null` as soon as the stream exceeds [maxBytes].
+         */
+        internal fun readBoundedStreamBytes(
+            input: InputStream,
+            maxBytes: Int = MAX_URI_READ_BYTES,
+        ): ByteArray? {
+            if (maxBytes < 0) return null
+            val out = ByteArrayOutputStream(minOf(maxBytes, 64 * 1024))
+            val buffer = ByteArray(16 * 1024)
+            var total = 0
+            while (true) {
+                val n = input.read(buffer)
+                if (n < 0) break
+                if (n == 0) continue
+                if (total > maxBytes - n) {
+                    return null
+                }
+                out.write(buffer, 0, n)
+                total += n
+            }
+            return out.toByteArray()
+        }
+
+        internal fun isMainThreadSafe(): Boolean = try {
+            val mainLooper = android.os.Looper.getMainLooper()
+            mainLooper != null && android.os.Looper.myLooper() === mainLooper
+        } catch (_: Throwable) {
+            false
+        }
+
+        /**
+         * Executes [performCleanUp] without blocking Android's Main thread (preventing ANR)
+         * and with a bounded wait on background threads so callers cannot hang indefinitely
+         * if a native inference call is still draining on [dispatcher].
+         *
+         * Returns `true` if cleanup completed synchronously on the calling thread, or `false`
+         * if it was dispatched asynchronously onto [scope].
+         */
+        internal fun dispatchCleanUpGuarded(
+            isMainThread: Boolean,
+            timeoutMs: Long,
+            dispatcher: kotlinx.coroutines.CoroutineDispatcher,
+            scope: CoroutineScope,
+            onAsyncDispatch: (reason: String) -> Unit,
+            performCleanUp: (throwOnInvalidState: Boolean) -> Unit,
+        ): Boolean {
+            if (isMainThread) {
+                onAsyncDispatch("main thread")
+                scope.launch(NonCancellable) {
+                    performCleanUp(false)
+                }
+                return false
+            }
+            val completed = runBlocking {
+                withTimeoutOrNull(timeoutMs) {
+                    withContext(dispatcher) {
+                        performCleanUp(true)
+                        true
+                    }
+                }
+            }
+            if (completed == null) {
+                onAsyncDispatch("timeout (${timeoutMs} ms)")
+                scope.launch(NonCancellable) {
+                    performCleanUp(false)
+                }
+                return false
+            }
+            return true
+        }
 
         @Volatile
         private var activeBackendDescription: String = ""
@@ -3148,7 +3227,16 @@ class LlamaEngine private constructor(
     }
 
     private fun readUriBytes(uriString: String): ByteArray? = try {
-        context.contentResolver.openInputStream(android.net.Uri.parse(uriString))?.use { it.readBytes() }
+        context.contentResolver.openInputStream(android.net.Uri.parse(uriString))?.use { stream ->
+            readBoundedStreamBytes(stream, MAX_URI_READ_BYTES).also { bytes ->
+                if (bytes == null) {
+                    Log.w(
+                        TAG,
+                        "Image URI exceeds ${MAX_URI_READ_BYTES / (1024 * 1024)} MiB limit, skipping: $uriString"
+                    )
+                }
+            }
+        }
     } catch (e: Exception) {
         Log.w(TAG, "Failed to read image URI: $uriString", e)
         null
@@ -4062,6 +4150,53 @@ class LlamaEngine private constructor(
         }
     }
 
+    private fun performCleanUpLocked(throwOnInvalidState: Boolean) {
+        when (val state = _state.value) {
+            is LlamaState.ModelReady -> {
+                detachPressureOwner()
+                Log.i(TAG, "Unloading model and free resources...")
+                _readyForSystemPrompt = false
+                settingsChatSetupPending = false
+                appliedSystemPrompt = null
+                _mmprojLoaded = false
+                resetServerFirstStateLocked()
+                loadedModelId = null
+                _state.value = LlamaState.UnloadingModel
+                stopLocalApiNative()
+                resetLocalApiState(stopService = true)
+                unload()
+                loadedBackend = null
+                loadedBackendDescription = ""
+                _state.value = LlamaState.Initialized
+                Log.i(TAG, "Model unloaded!")
+            }
+            is LlamaState.Error -> {
+                detachPressureOwner()
+                Log.i(TAG, "Resetting error states...")
+                _readyForSystemPrompt = false
+                settingsChatSetupPending = false
+                appliedSystemPrompt = null
+                resetServerFirstStateLocked()
+                if (nativeLoaded) {
+                    stopLocalApiNative()
+                    resetLocalApiState(stopService = true)
+                    unload()
+                    _state.value = LlamaState.Initialized
+                }
+                loadedModelId = null
+                loadedBackend = null
+                loadedBackendDescription = ""
+                _mmprojLoaded = false
+            }
+            else -> {
+                if (throwOnInvalidState) {
+                    throw IllegalStateException("Cannot unload model in ${state.javaClass.simpleName}")
+                }
+                Log.i(TAG, "Skipping async cleanUp in ${state.javaClass.simpleName}")
+            }
+        }
+    }
+
     fun cleanUp() {
         _cancelGeneration = true
         activeServerStreamJob.get()?.cancel()
@@ -4069,47 +4204,16 @@ class LlamaEngine private constructor(
             Log.w(TAG, "Skipping native cleanup after timeout; restart the app")
             return
         }
-        runBlocking(llamaDispatcher) {
-            when (val state = _state.value) {
-                is LlamaState.ModelReady -> {
-                    detachPressureOwner()
-                    Log.i(TAG, "Unloading model and free resources...")
-                    _readyForSystemPrompt = false
-                    settingsChatSetupPending = false
-                    appliedSystemPrompt = null
-                    _mmprojLoaded = false
-                    resetServerFirstStateLocked()
-                    loadedModelId = null
-                    _state.value = LlamaState.UnloadingModel
-                    stopLocalApiNative()
-                    resetLocalApiState(stopService = true)
-                    unload()
-                    loadedBackend = null
-                    loadedBackendDescription = ""
-                    _state.value = LlamaState.Initialized
-                    Log.i(TAG, "Model unloaded!")
-                }
-                is LlamaState.Error -> {
-                    detachPressureOwner()
-                    Log.i(TAG, "Resetting error states...")
-                    _readyForSystemPrompt = false
-                    settingsChatSetupPending = false
-                    appliedSystemPrompt = null
-                    resetServerFirstStateLocked()
-                    if (nativeLoaded) {
-                        stopLocalApiNative()
-                        resetLocalApiState(stopService = true)
-                        unload()
-                        _state.value = LlamaState.Initialized
-                    }
-                    loadedModelId = null
-                    loadedBackend = null
-                    loadedBackendDescription = ""
-                    _mmprojLoaded = false
-                }
-                else -> throw IllegalStateException("Cannot unload model in ${state.javaClass.simpleName}")
-            }
-        }
+        dispatchCleanUpGuarded(
+            isMainThread = isMainThreadSafe(),
+            timeoutMs = CLEANUP_TIMEOUT_MS,
+            dispatcher = llamaDispatcher,
+            scope = llamaScope,
+            onAsyncDispatch = { reason ->
+                Log.w(TAG, "cleanUp() dispatching async unload ($reason) to avoid blocking")
+            },
+            performCleanUp = ::performCleanUpLocked,
+        )
     }
 
     fun destroy() {

@@ -794,6 +794,15 @@ add_executable(test-sched-graph-cache test-sched-graph-cache.cpp)
 target_link_libraries(test-sched-graph-cache PRIVATE ggml)
 llama_test(test-sched-graph-cache)
 set_tests_properties(test-sched-graph-cache PROPERTIES TIMEOUT 30)
+
+add_executable(test-quant-int64-offsets test-quant-int64-offsets.cpp)
+target_include_directories(test-quant-int64-offsets PRIVATE
+    ${PROJECT_SOURCE_DIR}/ggml/include
+    ${PROJECT_SOURCE_DIR}/ggml/src)
+target_link_libraries(test-quant-int64-offsets PRIVATE ggml)
+target_compile_features(test-quant-int64-offsets PRIVATE cxx_std_17)
+llama_test(test-quant-int64-offsets)
+set_tests_properties(test-quant-int64-offsets PROPERTIES TIMEOUT 120)
 set_tests_properties(test-moe-memory-plan PROPERTIES TIMEOUT 10)
 
 add_executable(test-moe-pool-plan test-moe-pool-plan.cpp)

@@ -1205,6 +1205,37 @@ static void test_android_cache_ram_mib_policy() {
           "debug.mobiinfer.cache_ram_mib=512 enables RAM prompt cache");
 }
 
+static void test_kmp_affinity_init_policy() {
+    mobiinfer::ScopedEnvGuard restore;
+    restore.track("KMP_AFFINITY");
+
+    // 1. Unset env + empty property -> defaults to "disabled" on all Android SoCs.
+    ::unsetenv("KMP_AFFINITY");
+    CHECK(mobiinfer::android_apply_kmp_affinity_init_value("") == "disabled",
+          "KMP_AFFINITY defaults to disabled when unset");
+    CHECK(mobiinfer::android_env_get_string("KMP_AFFINITY") == "disabled",
+          "KMP_AFFINITY env set to disabled");
+
+    // 2. Pre-existing env preserved when property is empty.
+    ::setenv("KMP_AFFINITY", "compact", 1);
+    CHECK(mobiinfer::android_apply_kmp_affinity_init_value("") == "compact",
+          "pre-existing KMP_AFFINITY preserved when property empty");
+    CHECK(mobiinfer::android_env_get_string("KMP_AFFINITY") == "compact",
+          "pre-existing KMP_AFFINITY unchanged");
+
+    // 3. Explicit property overrides both default and pre-existing env.
+    CHECK(mobiinfer::android_apply_kmp_affinity_init_value("none") == "none",
+          "debug.mobiinfer.kmp_affinity overrides existing env");
+    CHECK(mobiinfer::android_env_get_string("KMP_AFFINITY") == "none",
+          "KMP_AFFINITY updated to property value");
+
+    // 4. Literal "unset" clears KMP_AFFINITY to restore libomp default probing.
+    CHECK(mobiinfer::android_apply_kmp_affinity_init_value("unset") == "(unset)",
+          "debug.mobiinfer.kmp_affinity=unset clears KMP_AFFINITY");
+    CHECK(!mobiinfer::android_env_is_set("KMP_AFFINITY"),
+          "KMP_AFFINITY is unset after literal unset override");
+}
+
 int main() {
     test_qwen4_target_sync_default();
     test_idle_snapshot_precision();
@@ -1225,6 +1256,7 @@ int main() {
     test_sampling_temperature_policy_and_runtime_override();
     test_pf_probation_default_gating();
     test_android_cache_ram_mib_policy();
+    test_kmp_affinity_init_policy();
 
     std::printf("test-android-env-guard: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

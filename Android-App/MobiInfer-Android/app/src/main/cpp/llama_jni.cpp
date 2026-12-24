@@ -831,12 +831,14 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         }
         setenv("GGML_HEXAGON_DEVICES", g_htp_sessions > 1 ? "2" : "1", 1);
         LOGi("HTP sessions: %d (ro.soc.model=%s)", g_htp_sessions, soc_model.c_str());
-        // On SM8850, libomp can abort in __kmp_aux_affinity_initialize on the
-        // first CPU graph even during Hexagon inference. Skip topology discovery
-        // before the first kmp call, preserving explicit affinity overrides.
-        if (soc_model == "SM8850") {
-            setenv("KMP_AFFINITY", "disabled", 0);
-        }
+        // On heterogeneous big.LITTLE Android SoCs (e.g. SM8250, SM8850, SM8850P),
+        // libomp can abort in __kmp_aux_affinity_initialize on the first CPU graph
+        // even during Hexagon inference. Disable topology discovery by default on
+        // all Android devices before the first kmp call, unless explicitly
+        // overridden via debug.mobiinfer.kmp_affinity or a pre-existing env value.
+        const std::string kmp_affinity = mobiinfer::android_apply_kmp_affinity_init_value(
+                mobiinfer::android_prop_get("debug.mobiinfer.kmp_affinity"));
+        LOGi("OpenMP affinity: KMP_AFFINITY=%s", kmp_affinity.c_str());
         // Default OpenMP worker blocktime to 0 ms (passive wait) before libomp initializes.
         // ggml-cpu otherwise defaults KMP_BLOCKTIME=200 ms, which makes 3 OpenMP worker threads
         // busy-spin continuously across HTP+MoE decode (~1.6 CPU cores wasted), starving the
