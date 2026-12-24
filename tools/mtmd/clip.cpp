@@ -2969,6 +2969,7 @@ struct clip_model_loader {
 
     // only initialize backend buffers, but do not allocate them yet
     static support_info_graph reserve_compute_meta(clip_ctx & ctx_clip, const clip_image_f32_batch & batch) {
+        ggml_backend_sched_reset(ctx_clip.sched.get());
         ctx_clip.buf_compute_meta.resize(ctx_clip.max_nodes * ggml_tensor_overhead() + ggml_graph_overhead());
 
         ggml_cgraph * gf = clip_image_build_graph(&ctx_clip, batch);
@@ -3577,7 +3578,10 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
     // build the inference graph
     ggml_backend_sched_reset(ctx->sched.get());
     ggml_cgraph * gf = clip_image_build_graph(ctx, imgs);
-    ggml_backend_sched_alloc_graph(ctx->sched.get(), gf);
+    if (!ggml_backend_sched_alloc_graph(ctx->sched.get(), gf)) {
+        LOG_ERR("%s: failed to allocate compute graph\n", __func__);
+        return false;
+    }
 
     // set inputs
     const auto & model   = ctx->model;
@@ -4678,11 +4682,10 @@ void clip_set_image_token_limits(struct clip_ctx * ctx, int min_tokens, int max_
     hparams.image_min_pixels = next_min;
     hparams.image_max_pixels = next_max;
     if (hparams.warmup_image_size > 0) {
-        const int64_t cur_warmup_px = (int64_t) hparams.warmup_image_size * hparams.warmup_image_size;
-        if ((int64_t) next_max > cur_warmup_px) {
-            const int align = std::max(1, hparams.patch_size * cur_merge);
-            int next_side = static_cast<int>(std::sqrt(static_cast<double>(next_max)));
-            next_side = std::max(align, (next_side / align) * align);
+        const int align = std::max(1, hparams.patch_size * cur_merge);
+        int next_side = static_cast<int>(std::sqrt(static_cast<double>(next_max)));
+        next_side = std::max(align, (next_side / align) * align);
+        if (next_side > hparams.warmup_image_size) {
             hparams.warmup_image_size = next_side;
             ctx->is_allocated = false;
         }

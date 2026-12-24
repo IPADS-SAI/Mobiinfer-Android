@@ -145,4 +145,73 @@ class VisionUxPrewarmAndResolutionTest {
         assertNull(LocalServerChatClient.parseVisionPrewarmResult("not-json"))
         assertNull(LocalServerChatClient.parseVisionPrewarmResult("""{"prewarmed":true}"""))
     }
+
+    @Test
+    fun prewarmVisionAlwaysSendsBearerInternalTokenAndHandles401OnSpoofedHeader() {
+        val expectedToken = "internal-prewarm-secret-42"
+        val receivedAuth = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        val server = java.net.ServerSocket(0, 4, java.net.InetAddress.getByName("127.0.0.1"))
+        val worker = Thread {
+            try {
+                // Handle 2 sequential requests: (1) valid bearer token -> 200, (2) missing/wrong token -> 401.
+                repeat(2) {
+                    server.accept().use { sock ->
+                        val reader = java.io.BufferedReader(java.io.InputStreamReader(sock.getInputStream()))
+                        val headers = mutableMapOf<String, String>()
+                        reader.readLine() // request line
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (line.isEmpty()) break
+                            val idx = line.indexOf(':')
+                            if (idx > 0) {
+                                headers[line.substring(0, idx).trim().lowercase()] = line.substring(idx + 1).trim()
+                            }
+                        }
+                        val auth = headers["authorization"]
+                        if (receivedAuth.get() == null) {
+                            receivedAuth.set(auth)
+                        }
+                        val ok = auth == "Bearer $expectedToken"
+                        val respBody = if (ok) {
+                            """{"status":"loaded","prewarmed":true,"elapsed_ms":321}"""
+                        } else {
+                            """{"error":{"message":"Invalid API Key","code":401}}"""
+                        }
+                        val statusLine = if (ok) "HTTP/1.1 200 OK" else "HTTP/1.1 401 Unauthorized"
+                        val out = sock.getOutputStream()
+                        out.write(
+                            ("$statusLine\r\nContent-Type: application/json\r\n" +
+                                "Content-Length: ${respBody.toByteArray().size}\r\nConnection: close\r\n\r\n$respBody")
+                                .toByteArray(Charsets.UTF_8)
+                        )
+                        out.flush()
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        worker.isDaemon = true
+        worker.start()
+
+        try {
+            val port = server.localPort
+            val okRes = kotlinx.coroutines.runBlocking {
+                LocalServerChatClient.prewarmVision(port = port, internalToken = expectedToken)
+            }
+            assertEquals("Bearer $expectedToken", receivedAuth.get())
+            assertNotNull(okRes)
+            assertTrue(okRes!!.isReady)
+            assertEquals("loaded", okRes.status)
+            assertEquals(321L, okRes.elapsedMs)
+
+            // Spoofed/missing token gets 401 -> fail-soft null (never marks vision ready).
+            val unauthRes = kotlinx.coroutines.runBlocking {
+                LocalServerChatClient.prewarmVision(port = port, internalToken = "")
+            }
+            assertNull(unauthRes)
+        } finally {
+            server.close()
+            worker.join(2000)
+        }
+    }
 }

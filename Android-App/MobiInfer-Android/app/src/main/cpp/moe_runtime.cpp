@@ -2858,7 +2858,7 @@ bool MoeRuntime::start() {
                     ? std::max<int32_t>(2048, mm_mb * 2 + 1024)
                     : std::max<int32_t>(1856, mm_mb + 1408);
                 const int32_t high_mb = low_mb + 512;
-                const int32_t need_mb = mm_mb + (is_cpu_fallback ? 512 : 512);
+                const int32_t need_mb = mm_mb + 512;
                 const int64_t delta = llama_moe_pressure_step(ctx, low_mb, high_mb, need_mb, /*cooldown_ms=*/0);
                 if (delta > 0) {
                     LOGi("MoE runtime: lazy mmproj pre-load reclaimed %.1f MiB (cpu_fallback=%d)",
@@ -3373,12 +3373,12 @@ int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const st
         return res;
     };
 
-    auto prewarm_vision_handler = [this, routes_ptr, api_key, internal_token, loopback_only,
+    auto prewarm_vision_handler = [this, internal_token, loopback_only,
                                    make_unauthorized_res](const server_http_req & req) -> server_http_res_ptr {
-        // Strictly internal-app-only loopback endpoint (never callable by LAN/external clients).
-        const auto verdict = mobiinfer::classify_http_request_auth(
-            req.headers, req.remote_addr, api_key, internal_token, loopback_only);
-        if (!verdict.authorized || !verdict.is_internal_app) {
+        // Strictly require direct constant-time internal_token + loopback peer/host
+        // (never falls back to X-MobiInfer-Client header or empty user API key).
+        if (!mobiinfer::is_authorized_internal_token_request(
+                req.headers, req.remote_addr, internal_token, loopback_only)) {
             return make_unauthorized_res();
         }
         if (impl->failed() || !impl->server || !impl->worker.joinable()) {

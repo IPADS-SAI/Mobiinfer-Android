@@ -9,6 +9,7 @@ import com.mobiinfer.demo.imagegen.SystemPrompts
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -2480,7 +2481,7 @@ class LlamaEngine private constructor(
      * image picker or stages an image attachment.
      *
      * Safe & idempotent:
-     * - Enforces [VisionPrewarmPolicy] (NPU MoE + deferred vision + idle + MemAvailable >= 768 MiB).
+     * - Enforces [VisionPrewarmPolicy] (NPU MoE + deferred vision + idle + MemAvailable >= 1024 MiB).
      * - Deduplicated via [visionPrewarmInFlight] so repeated triggers are no-ops.
      * - Runs on [visionPrewarmScope] (`Dispatchers.IO`), never blocking Main or [llamaDispatcher].
      * - Serialized natively by `SERVER_TASK_TYPE_ENSURE_MMPROJ`: if the user taps Send while
@@ -2528,8 +2529,7 @@ class LlamaEngine private constructor(
             return
         }
         val expectedModelId = loadedModelId
-        val job = visionPrewarmScope.launch {
-            val selfJob = coroutineContext[Job]
+        val job = visionPrewarmScope.launch(start = CoroutineStart.LAZY) {
             val startMs = System.currentTimeMillis()
             try {
                 syncVisionTokenLimitsIfNeeded()
@@ -2557,12 +2557,18 @@ class LlamaEngine private constructor(
                 throw e
             } catch (t: Throwable) {
                 Log.w(TAG, "Vision mmproj prewarm ($reason) failed cleanly", t)
-            } finally {
-                visionPrewarmJob.compareAndSet(selfJob, null)
-                visionPrewarmInFlight.set(false)
             }
         }
+        job.invokeOnCompletion {
+            visionPrewarmJob.compareAndSet(job, null)
+            visionPrewarmInFlight.set(false)
+        }
         visionPrewarmJob.set(job)
+        if (destroyed.get()) {
+            cancelVisionPrewarm()
+            return
+        }
+        job.start()
     }
 
     private fun cancelVisionPrewarm() {
