@@ -32,6 +32,14 @@ class NativeExitTraceTest {
     }
 
     @Test
+    fun strippedRuntimeFramePrecedesUnrelatedSchedulerSymbol() {
+        val frames = bytes(4, text(6, "libc.so")) +
+            bytes(4, number(1, 0x123) + text(6, "libomp.so")) +
+            bytes(4, text(4, "ggml_backend_sched_graph_compute_async") + text(6, "libggml-base.so"))
+        assertEquals("native: libomp.so+0x123", read(number(6, 7) + thread(7, frames)).lines().first())
+    }
+
+    @Test
     fun extractsOnlyKnownAbortCodesAndBoundsFrames() {
         val frames = (1..45).fold(ByteArray(0)) { data, i -> data + bytes(4, number(1, i)) }
         val payload = number(6, 3) + thread(3, frames)

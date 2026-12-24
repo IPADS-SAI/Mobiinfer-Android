@@ -52,6 +52,7 @@ internal object NativeExitTrace {
         }
         val frames = mutableListOf<String>()
         val symbols = linkedSetOf<String>()
+        var site: String? = null
         thread?.fields { tag, _, frame ->
             if (tag == 4 && frame != null) {
                 val name = frame.text(6)?.substringAfterLast('/')?.takeIf(library::matches) ?: "unknown"
@@ -60,6 +61,11 @@ internal object NativeExitTrace {
                 val fn = frame.text(4).orEmpty()
                 val symbol = knownSymbols.firstOrNull { fn.contains(it) }
                 if (symbol != null) symbols.add(symbol)
+                // Stripped libomp frames may precede a symbolized scheduler far down
+                // the stack. Use the first actionable frame, not the deepest symbol.
+                if (site == null && name != "unknown" && name != "libc.so" && symbol != "ggml_abort") {
+                    site = "$name+" + (symbol ?: "0x$pc")
+                }
                 frames.add(buildString {
                     append("#").append(frames.size).append(" pc ").append(pc).append(" ").append(name)
                     if (symbol != null) append(" ").append(symbol)
@@ -81,8 +87,7 @@ internal object NativeExitTrace {
             "__kmp_aux_affinity_initialize" in symbols -> "OpenMP affinity"
             "llama_kv_cache::seq_add" in symbols -> "KV seq_add"
             "flush_pending" in symbols -> "Hexagon flush_pending"
-            else -> symbols.firstOrNull() ?: frames.firstOrNull { " lib" in it && " libc.so" !in it }
-                ?.substringBefore(" build_id=") ?: "unclassified"
+            else -> site ?: symbols.firstOrNull() ?: "unclassified"
         }
         return buildString {
             append("native: ").append(cause)
