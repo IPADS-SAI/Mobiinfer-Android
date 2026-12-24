@@ -428,7 +428,7 @@ object ShareIntentParser {
                 return ShareResult.Rejected(RejectionReason.EMPTY_PAYLOAD)
             }
             val truncated = trimmed.length > MAX_SHARED_TEXT_CHARS
-            val capped = if (truncated) trimmed.substring(0, MAX_SHARED_TEXT_CHARS) else trimmed
+            val capped = truncateSurrogateSafe(trimmed, MAX_SHARED_TEXT_CHARS)
             return ShareResult.PlainText(text = capped, wasTruncated = truncated)
         }
 
@@ -473,7 +473,7 @@ object ShareIntentParser {
                 val trimmed = sharedText.trim()
                 if (trimmed.isEmpty()) return ShareResult.Rejected(RejectionReason.EMPTY_PAYLOAD)
                 val truncated = trimmed.length > MAX_SHARED_TEXT_CHARS
-                val capped = if (truncated) trimmed.substring(0, MAX_SHARED_TEXT_CHARS) else trimmed
+                val capped = truncateSurrogateSafe(trimmed, MAX_SHARED_TEXT_CHARS)
                 return ShareResult.PlainText(text = capped, wasTruncated = truncated)
             }
             return ShareResult.Rejected(RejectionReason.EMPTY_PAYLOAD)
@@ -567,7 +567,7 @@ object ShareIntentParser {
         val trimmed = sharedText?.trim().orEmpty()
         if (trimmed.isEmpty()) return null to false
         return if (trimmed.length > MAX_SHARED_TEXT_CHARS) {
-            trimmed.substring(0, MAX_SHARED_TEXT_CHARS) to true
+            truncateSurrogateSafe(trimmed, MAX_SHARED_TEXT_CHARS) to true
         } else {
             trimmed to false
         }
@@ -661,7 +661,7 @@ object ShareIntentParser {
             "$existingTrimmed\n\n$sharedText"
         }
         return if (combined.length > limit) {
-            combined.substring(0, limit) to true
+            truncateSurrogateSafe(combined, limit) to true
         } else {
             combined to false
         }

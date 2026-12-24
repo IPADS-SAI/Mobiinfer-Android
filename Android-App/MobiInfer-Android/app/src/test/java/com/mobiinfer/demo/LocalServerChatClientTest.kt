@@ -1,5 +1,6 @@
 package com.mobiinfer.demo
 
+import com.mobiinfer.demo.imagegen.ImageTool
 import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -280,6 +281,64 @@ class LocalServerChatClientTest {
         ) { event ->
             if (event is LocalServerChatClient.StreamEvent.ContentDelta) send(event.text)
         }
+    }
+
+    @Test
+    fun imageContinuationHandlesSse500BeforeEmojiReply() {
+        val failure = checkEmojiContinuation("", "event: error\ndata: {\"code\":500,\"message\":\"synthetic 😳💕\uFFFD\"}")
+        assertEquals(500, failure?.statusCode)
+        assertTrue(failure!!.errorBody.contains("😳💕\uFFFD"))
+    }
+
+    @Test
+    fun imageContinuationKeepsEmojiReplyOnNestedSse500() {
+        val failure = checkEmojiContinuation("😳💕\uFFFD", """data: {"error":{"code":500,"message":"synthetic"}}""")
+        assertEquals(500, failure?.statusCode)
+        assertFalse(ServerFirstChatBridge.isRecoverableClientError(failure!!))
+    }
+
+    @Test
+    fun imageContinuationRoundTripsEmojiAndJoinedSequence() {
+        assertNull(checkEmojiContinuation("😳💕👩🏽‍💻", "data: [DONE]"))
+    }
+
+    private fun checkEmojiContinuation(
+        reply: String,
+        terminalEvent: String,
+    ): LocalServerChatClient.LocalServerHttpException? {
+        val prompt = ImageTool.continuationInstruction("😳💕", "test.png")
+        val requestBody = AtomicReference<String>()
+        val delivered = CountDownLatch(1)
+        var failure: Exception? = null
+        withLoopbackServer(
+            configure = { server ->
+                server.createContext("/v1/chat/completions") { exchange ->
+                    requestBody.set(exchange.requestBody.bufferedReader(Charsets.UTF_8).use { it.readText() })
+                    exchange.responseHeaders.add("Content-Type", "text/event-stream; charset=utf-8")
+                    exchange.sendResponseHeaders(200, 0)
+                    exchange.responseBody.bufferedWriter(Charsets.UTF_8).use { writer ->
+                        if (reply.isNotEmpty()) {
+                            writer.write("""data: {"choices":[{"index":0,"delta":{"content":"$reply"}}]}""" + "\n\n")
+                            writer.flush()
+                            // Make partial delivery deterministic before channelFlow cancels on error.
+                            delivered.await(5, TimeUnit.SECONDS)
+                        }
+                        writer.write("$terminalEvent\n\n")
+                    }
+                }
+            },
+        ) { port ->
+            val received = StringBuilder()
+            failure = continuation(port, prompt).collectImageContinuation {
+                received.append(it)
+                delivered.countDown()
+            }
+            assertEquals(reply, received.toString())
+            val request = LocalServerChatClient.MinimalJson.parse(requestBody.get()) as Map<*, *>
+            val user = (request["messages"] as List<*>).single() as Map<*, *>
+            assertEquals(prompt, user["content"])
+        }
+        return failure as LocalServerChatClient.LocalServerHttpException?
     }
 
     @Test

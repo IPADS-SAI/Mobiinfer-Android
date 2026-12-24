@@ -118,6 +118,33 @@ class ShareIntentParserTest {
     }
 
     @Test
+    fun shareAndDraftCapsKeepOnlyWholeSurrogatePairs() {
+        val prefix = "a".repeat(ShareIntentParser.MAX_SHARED_TEXT_CHARS - 1)
+        val text = prefix + "😳💕"
+        val expected = ShareIntentParser.ShareResult.PlainText(prefix, wasTruncated = true)
+        assertEquals(expected, ShareIntentParser.parseRaw(
+            action = ShareIntentParser.ACTION_SEND,
+            mimeType = "text/plain",
+            sharedText = text,
+            appPackageName = pkg,
+        ))
+        fun multi(uris: List<String>) = ShareIntentParser.parseRawMultiple(
+            action = ShareIntentParser.ACTION_SEND_MULTIPLE,
+            mimeType = if (uris.isEmpty()) "text/plain" else "image/*",
+            streamUris = uris,
+            sharedText = text,
+            appPackageName = pkg,
+        )
+        assertEquals(expected, multi(emptyList()))
+        val image = multi(listOf("content://media/external/images/media/101")) as ShareIntentParser.ShareResult.Image
+        assertEquals(prefix, image.companionText)
+        assertTrue(image.companionTextTruncated)
+        assertEquals(prefix to true, ShareIntentParser.mergeSharedTextIntoDraft("", text))
+        assertEquals("a\n\n" to true, ShareIntentParser.mergeSharedTextIntoDraft("a", "😳💕", 4))
+        assertEquals("a\n\n😳" to true, ShareIntentParser.mergeSharedTextIntoDraft("a", "😳💕", 5))
+    }
+
+    @Test
     fun acceptsPlainTextShareWithTrimmingAndSafeLengthCap() {
         val normal = ShareIntentParser.parseRaw(
             action = ShareIntentParser.ACTION_SEND,
