@@ -498,6 +498,12 @@ Java_com_mobiinfer_demo_ImageEngine_nativeInitEx(
             moe.moe_session  = sess;
         }
 
+        LOG_I("imagegen initEx: dit=%s te=%s vae=%s tok=%s conn=%s threads=%d backend=%s arch=%s mbuf=%s",
+              model.c_str(), llm.c_str(), vae.c_str(), tok.c_str(), conn.c_str(),
+              nThreads, be.c_str(),
+              arch.empty() ? "auto" : arch.c_str(),
+              mbuf.empty() ? "default" : mbuf.c_str());
+
         g_ctx = imagegen_init_with_moe(&params, &moe);
         if (g_ctx == nullptr) {
             release_context_and_moe();

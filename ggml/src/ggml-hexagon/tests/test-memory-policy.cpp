@@ -12,9 +12,13 @@
 
 namespace {
 
-constexpr size_t kKiB = 1024ul;
-constexpr size_t kMiB = 1024ul * 1024ul;
-constexpr size_t kGiB = 1024ul * 1024ul * 1024ul;
+constexpr size_t kKiB = static_cast<size_t>(1024);
+constexpr size_t kMiB = kKiB * static_cast<size_t>(1024);
+constexpr size_t kGiB = kMiB * static_cast<size_t>(1024);
+
+constexpr size_t mib(size_t n) {
+    return n * kMiB;
+}
 
 int g_failures = 0;
 
@@ -43,40 +47,40 @@ void test_arch_profiles() {
     // arch < 75 (v68, v73)
     for (int arch : { 68, 73, 74 }) {
         const auto p = ggml_hexagon_get_arch_memory_profile(arch);
-        check_eq_size("v73.mbuf_dyn", p.mbuf_dyn, 256ul * kMiB);
-        check_eq_size("v73.mbuf_static", p.mbuf_static, 128ul * kMiB);
-        check_eq_size("v73.reported_total", p.default_reported_total, 2304ul * kMiB);
-        check_eq_size("v73.vmem", p.default_vmem, 3000ul * kMiB);
+        check_eq_size("v73.mbuf_dyn", p.mbuf_dyn, mib(256));
+        check_eq_size("v73.mbuf_static", p.mbuf_static, mib(128));
+        check_eq_size("v73.reported_total", p.default_reported_total, mib(2304));
+        check_eq_size("v73.vmem", p.default_vmem, mib(3000));
         check_eq_bool("v73.dma64", p.default_dma64, false);
     }
 
     // 75 <= arch < 79 (v75)
     for (int arch : { 75, 78 }) {
         const auto p = ggml_hexagon_get_arch_memory_profile(arch);
-        check_eq_size("v75.mbuf_dyn", p.mbuf_dyn, 256ul * kMiB);
-        check_eq_size("v75.mbuf_static", p.mbuf_static, 128ul * kMiB);
-        check_eq_size("v75.reported_total", p.default_reported_total, 2560ul * kMiB);
-        check_eq_size("v75.vmem", p.default_vmem, 3200ul * kMiB);
+        check_eq_size("v75.mbuf_dyn", p.mbuf_dyn, mib(256));
+        check_eq_size("v75.mbuf_static", p.mbuf_static, mib(128));
+        check_eq_size("v75.reported_total", p.default_reported_total, mib(2560));
+        check_eq_size("v75.vmem", p.default_vmem, mib(3200));
         check_eq_bool("v75.dma64", p.default_dma64, false);
     }
 
     // 79 <= arch < 81 (v79)
     for (int arch : { 79, 80 }) {
         const auto p = ggml_hexagon_get_arch_memory_profile(arch);
-        check_eq_size("v79.mbuf_dyn", p.mbuf_dyn, 512ul * kMiB);
-        check_eq_size("v79.mbuf_static", p.mbuf_static, 512ul * kMiB);
-        check_eq_size("v79.reported_total", p.default_reported_total, 4096ul * kMiB);
-        check_eq_size("v79.vmem", p.default_vmem, 3200ul * kMiB);
+        check_eq_size("v79.mbuf_dyn", p.mbuf_dyn, mib(512));
+        check_eq_size("v79.mbuf_static", p.mbuf_static, mib(512));
+        check_eq_size("v79.reported_total", p.default_reported_total, mib(4096));
+        check_eq_size("v79.vmem", p.default_vmem, mib(3200));
         check_eq_bool("v79.dma64", p.default_dma64, false);
     }
 
     // arch >= 81 (v81, v85) — preserves existing defaults (zero regression)
     for (int arch : { 81, 85, 89 }) {
         const auto p = ggml_hexagon_get_arch_memory_profile(arch);
-        check_eq_size("v81+.mbuf_dyn", p.mbuf_dyn, 512ul * kMiB);
-        check_eq_size("v81+.mbuf_static", p.mbuf_static, 1024ul * kMiB);
-        check_eq_size("v81+.reported_total", p.default_reported_total, 4608ul * kMiB);
-        check_eq_size("v81+.vmem", p.default_vmem, 3200ul * kMiB);
+        check_eq_size("v81+.mbuf_dyn", p.mbuf_dyn, mib(512));
+        check_eq_size("v81+.mbuf_static", p.mbuf_static, mib(1024));
+        check_eq_size("v81+.reported_total", p.default_reported_total, mib(4608));
+        check_eq_size("v81+.vmem", p.default_vmem, mib(3200));
         check_eq_bool("v81+.dma64", p.default_dma64, true);
     }
 }
@@ -208,11 +212,32 @@ void test_malformed_inputs_fallback() {
     }
     {
         const auto r = ggml_hexagon_resolve_memory_policy(75, "1e300G, +256M, nan", nullptr);
-        check_eq_size("bad4.dyn", r.mbuf_dyn, 256ul * kMiB);
-        check_eq_size("bad4.static", r.mbuf_static, 128ul * kMiB);
+        check_eq_size("bad4.dyn", r.mbuf_dyn, mib(256));
+        check_eq_size("bad4.static", r.mbuf_static, mib(128));
         check_eq_size("bad4.total", r.mbuf_total, 0);
         check_eq_str("bad4.source", r.source, "param_override+fallback");
         check_eq_size("bad4.warnings", r.warnings.size(), 3);
+    }
+
+    // Cross-field consistency: when mbuf_total > 0, dyn/static exceeding total are clamped with warnings.
+    {
+        const auto r = ggml_hexagon_resolve_memory_policy(81, "512M, 1024M, 256M", nullptr);
+        check_eq_size("clamp1.dyn", r.mbuf_dyn, mib(256));
+        check_eq_size("clamp1.static", r.mbuf_static, mib(256));
+        check_eq_size("clamp1.total", r.mbuf_total, mib(256));
+        check_eq_size("clamp1.reported", r.reported_total, mib(256));
+        check_eq_str("clamp1.source", r.source, "param_override+fallback");
+        check_eq_size("clamp1.warnings", r.warnings.size(), 2);
+    }
+    {
+        // Partial override setting total=128M on v75 (default dyn=256M, static=128M) clamps only dyn.
+        const auto r = ggml_hexagon_resolve_memory_policy(75, nullptr, ",,128M");
+        check_eq_size("clamp2.dyn", r.mbuf_dyn, mib(128));
+        check_eq_size("clamp2.static", r.mbuf_static, mib(128));
+        check_eq_size("clamp2.total", r.mbuf_total, mib(128));
+        check_eq_size("clamp2.reported", r.reported_total, mib(128));
+        check_eq_str("clamp2.source", r.source, "env:SD_HEXAGON_MBUF+fallback");
+        check_eq_size("clamp2.warnings", r.warnings.size(), 1);
     }
 }
 

@@ -156,7 +156,7 @@
 
 | 配置入口 | 类型与格式 | 作用域 | 读取时机 | 默认值 | 合法范围与非法值回退 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `imagegen_params.hexagon_mbuf` / `sd_set_hexagon_mbuf()` | C 字符串 `"dyn,static,total"`（支持 `B`/`K`/`M`/`G` 后缀，无后缀默认按 MiB 解析；任一字段留空表示保持架构默认；`total=0` 表示使用架构默认上报值） | 仅当前进程内的外挂 `libimagegen` 后端实例 | `ggml_hexagon_init()`（后端首次注册前须完成设置） | `NULL`（未覆写） | 非法 token、负值、非数字后缀或超出下限（`< 16 MiB`，`total=0` 除外）均记录 `WARN` 并回退至该字段的架构默认值，不中断初始化 |
+| `imagegen_params.hexagon_mbuf` / `sd_set_hexagon_mbuf()` | C 字符串 `"dyn,static,total"`（支持 `B`/`K`/`M`/`G` 后缀，无后缀默认按 MiB 解析；任一字段留空表示保持架构默认；`total=0` 表示使用架构默认上报值） | 仅当前进程内的外挂 `libimagegen` 后端实例 | `ggml_hexagon_init()`（后端首次注册前须完成设置） | `NULL`（未覆写） | 非法 token、负值、非数字后缀或超出下限（`< 16 MiB`，`total=0` 除外）均记录 `WARN` 并回退至该字段的架构默认值；当 `mbuf_total > 0` 且 `mbuf_dyn` 或 `mbuf_static` 大于 `mbuf_total` 时记录 `WARN` 并裁剪至 `mbuf_total` |
 | `debug.mobiinfer.sd_hexagon_mbuf` | Android 系统调试属性，格式同上 | Android App 图像引擎调试覆写（由 `image_jni.cpp` 读入并转交 `imagegen_params.hexagon_mbuf`） | 每次 `nativeInit` / `nativeInitEx` 传入参数前 | 未设置 | 空字符串视为未设置；非法值同上由解析器回退并告警 |
 | `SD_HEXAGON_MBUF` | 进程环境变量，格式同上 | 仅外挂 `sdcpp` 图像后端读取（供 CLI / 离线测试使用；主聊天引擎不读取） | `ggml_hexagon_init()` | 未设置 | 同上 |
 | `GGML_HEXAGON_MBUF` | 进程环境变量（主聊天引擎既有配置） | **仅主仓库聊天引擎**；外挂图像后端**明确忽略** | 主引擎 `ggml-hexagon-config` | — | 图像后端不读取、不写入、不修改该变量 |
@@ -177,7 +177,8 @@
 - 当三元组中 `total` 显式设为非零值（如 `"256M,128M,2048M"`）时，`opt_mbuf_total` 与 `device_get_memory()` 均采用该显式值；当 `total` 省略或为 `0` 时，`opt_mbuf_total = 0`（保持底层动态分配不设硬截断语义），`device_get_memory()` 返回架构默认的 `default_reported_total`。
 
 ### 5.3 生命周期与重载边界
-- `ggml_hexagon_init()` 在 `libimagegen.so` 后端首次初始化时执行一次并锁定本次会话生效的 `opt_mbuf_*`；若在 Android 侧调整了 `debug.mobiinfer.sd_hexagon_mbuf`，需在新进程或重新初始化图像后端前生效。
+- `ggml_hexagon_init()` 在 `libimagegen.so` 后端首次初始化时执行一次并锁定本次会话生效的 `opt_mbuf_*`；若在后端初始化后再次调用 `sd_set_hexagon_mbuf()` 传入不同值，后端将记录一条 `WARN` 提示需重启进程生效。
+- 若进程环境中存在主引擎写入的 `GGML_HEXAGON_MBUF`，图像后端初始化时将输出一条 `INFO` 日志明确提示已忽略该全局变量并指引使用 `SD_HEXAGON_MBUF` 或 `sd_set_hexagon_mbuf()`。
 - `image_jni.cpp` 在每次 `nativeInit` / `nativeInitEx` 调用 `imagegen_init()` 前显式设置（或清空）`params.hexagon_mbuf`，避免上一次失败或旧调用的参数残留。
 
 ### 5.4 结构化可观测日志规范
