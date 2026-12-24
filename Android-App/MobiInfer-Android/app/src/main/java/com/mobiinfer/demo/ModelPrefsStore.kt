@@ -26,6 +26,7 @@ object ModelPrefsStore {
     const val KEY_DEFAULT_MODEL_APPLIED = "default_model_applied_id"
     const val KEY_IMAGE_MAX_SLICE = "image_max_slice_nums"
     const val KEY_IMAGE_SCALE_FACTOR = "image_scale_factor"
+    const val KEY_VISION_RESOLUTION_MAX_TOKENS = "vision_resolution_max_tokens"
     // Persisted SharedPreferences keys intentionally keep their legacy "minicpm47_*"
     // prefix so upgrading users never lose their saved memory budget setting.
     const val KEY_MEMORY_BUDGET_MB = "minicpm47_memory_budget_v3_mb"
@@ -117,6 +118,7 @@ object ModelPrefsStore {
     const val MIN_IMAGE_SCALE_FACTOR = 0.1f
     const val MAX_IMAGE_SCALE_FACTOR = 1.0f
     const val DEFAULT_IMAGE_SCALE_FACTOR = 0.5f
+    const val DEFAULT_VISION_RESOLUTION_MAX_TOKENS = VisionResolutionPreset.DEFAULT_MAX_TOKENS
 
     const val MIN_LOCAL_API_PORT = 1024
     const val MAX_LOCAL_API_PORT = 65535
@@ -706,6 +708,37 @@ object ModelPrefsStore {
         val clamped = factor.coerceIn(MIN_IMAGE_SCALE_FACTOR, MAX_IMAGE_SCALE_FACTOR)
         val stepped = (clamped * 10).roundToInt() / 10f
         preferences.edit().putFloat(KEY_IMAGE_SCALE_FACTOR, stepped).apply()
+    }
+
+    fun getVisionResolutionPreset(context: Context): VisionResolutionPreset =
+        getVisionResolutionPreset(prefs(context))
+
+    internal fun getVisionResolutionPreset(preferences: SharedPreferences): VisionResolutionPreset {
+        if (!preferences.contains(KEY_VISION_RESOLUTION_MAX_TOKENS)) {
+            return VisionResolutionPreset.DEFAULT
+        }
+        val stored = try {
+            preferences.getInt(KEY_VISION_RESOLUTION_MAX_TOKENS, DEFAULT_VISION_RESOLUTION_MAX_TOKENS)
+        } catch (_: ClassCastException) {
+            DEFAULT_VISION_RESOLUTION_MAX_TOKENS
+        }
+        return VisionResolutionPreset.fromMaxTokens(stored)
+    }
+
+    /**
+     * Persists the user's Vision Resolution preset (`256 / 512 / 1024`).
+     * Never marks [KEY_RUNTIME_RELOAD] because token-limit updates apply live
+     * to both deferred and already-loaded `mmproj` contexts without reloading.
+     */
+    fun setVisionResolutionPreset(context: Context, preset: VisionResolutionPreset): VisionResolutionPreset =
+        setVisionResolutionPreset(prefs(context), preset)
+
+    internal fun setVisionResolutionPreset(
+        preferences: SharedPreferences,
+        preset: VisionResolutionPreset,
+    ): VisionResolutionPreset {
+        preferences.edit().putInt(KEY_VISION_RESOLUTION_MAX_TOKENS, preset.maxTokens).apply()
+        return preset
     }
 
     fun getEnableThinking(context: Context): Boolean =
