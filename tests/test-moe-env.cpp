@@ -99,8 +99,28 @@ static void clear_test_envs() {
         "LLAMA_MOE_DROP_CACHED_EXPERT_PAGES",
         "LLAMA_MOE_MERGE_READS",
         "LLAMA_MOE_MERGE_PREFETCH",
+        "LLAMA_MOE_MERGE_SCRATCH_MB",
         "LLAMA_MOE_PREWARM_PIN",
         "LLAMA_MOE_VERIFY_CRC_ONCE",
+        "LLAMA_MOE_PREFETCH_READ",
+        "LLAMA_MOE_PREFETCH_QUEUE",
+        "LLAMA_MOE_PREFETCH_WORKERS",
+        "LLAMA_MOE_PREFETCH_MAX_ROWS",
+        "LLAMA_MOE_MATMUL_SPLIT",
+        "LLAMA_MOE_OWNERSHIP_GROUP",
+        "LLAMA_MOE_PREFILL_WARM_ROWS",
+        "LLAMA_MOE_PREFILL_WARM_THREADS",
+        "LLAMA_MOE_PREFILL_WARM_PACE_US",
+        "LLAMA_MOE_CHUNK_POOL_RELEASE_COMPACT_HOT_AGE",
+        "LLAMA_MOE_SLAB_FALLBACK_W",
+        "LLAMA_MOE_SLAB_POOL_PRELOW_MB",
+        "LLAMA_MOE_SLAB_RESTORE_STEP_MB",
+        "LLAMA_MOE_SLAB_RESTORE_GAP_MS",
+        "LLAMA_MOE_SLAB_RESTORE_DELAY_MS",
+        "LLAMA_MOE_SLAB_POOL_TRIM_MB",
+        "LLAMA_MOE_SLAB_POOL_PREALLOC",
+        "LLAMA_MOE_READ_DELAY_US",
+        "LLAMA_MOE_TEST_UNMAP_PASSES",
     };
     for (const char * n : names) {
         unset_env(n);
@@ -333,12 +353,122 @@ static void test_case_insensitive_false_tokens() {
     clear_test_envs();
 }
 
+static void test_checked_int_parsing() {
+    clear_test_envs();
+
+    // int_clamped: valid, negative clamp, upper clamp, empty, non-numeric, trailing garbage, 32-bit/64-bit overflow
+    set_env("LLAMA_MOE_TEST_INT", "12");
+    EXPECT_EQ(llama_moe::env::int_clamped("LLAMA_MOE_TEST_INT", 4, 1, 64), 12);
+    set_env("LLAMA_MOE_TEST_INT", "-100");
+    EXPECT_EQ(llama_moe::env::int_clamped("LLAMA_MOE_TEST_INT", 4, 1, 64), 1);
+    set_env("LLAMA_MOE_TEST_INT", "500");
+    EXPECT_EQ(llama_moe::env::int_clamped("LLAMA_MOE_TEST_INT", 4, 1, 64), 64);
+    for (const char * bad : { "", "abc", "12abc", "   ", "3000000000", "-3000000000", "99999999999999999999999", "-99999999999999999999999" }) {
+        set_env("LLAMA_MOE_TEST_INT", bad);
+        EXPECT_EQ(llama_moe::env::int_clamped("LLAMA_MOE_TEST_INT", 4, 1, 64), 4);
+    }
+
+    // Invalid/overflow strings fall back cleanly to defaults instead of silently parsing as 0
+    set_env("LLAMA_MOE_IO_THREADS", "abc");
+    set_env("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH", "not_a_num");
+    set_env("LLAMA_MOE_LOOKAHEAD_HORIZON", "abc");
+    set_env("LLAMA_MOE_PREFETCH_READ", "999999999999999999999");
+    set_env("LLAMA_MOE_PREFETCH_QUEUE", "12x");
+    set_env("LLAMA_MOE_PREFETCH_WORKERS", "xyz");
+    set_env("LLAMA_MOE_PREFETCH_MAX_ROWS", "abc");
+    set_env("LLAMA_MOE_MATMUL_SPLIT", "bad");
+    set_env("LLAMA_MOE_OWNERSHIP_GROUP", "abc");
+    set_env("LLAMA_MOE_MERGE_SCRATCH_MB", "abc");
+    set_env("LLAMA_MOE_PREFILL_WARM_ROWS", "abc");
+    set_env("LLAMA_MOE_PREFILL_WARM_THREADS", "3000000000");
+    set_env("LLAMA_MOE_PREFILL_WARM_PACE_US", "abc");
+    set_env("LLAMA_MOE_CHUNK_POOL_RELEASE_COMPACT_HOT_AGE", "99999999999999999999999");
+    set_env("LLAMA_MOE_SLAB_FALLBACK_W", "abc");
+    set_env("LLAMA_MOE_SLAB_POOL_PRELOW_MB", "abc");
+    set_env("LLAMA_MOE_SLAB_RESTORE_STEP_MB", "99999999999999999999");
+    set_env("LLAMA_MOE_SLAB_RESTORE_GAP_MS", "10ms");
+    set_env("LLAMA_MOE_SLAB_RESTORE_DELAY_MS", "bad");
+    set_env("LLAMA_MOE_SLAB_POOL_TRIM_MB", "bad");
+    set_env("LLAMA_MOE_SLAB_POOL_PREALLOC", "bad");
+    set_env("LLAMA_MOE_READ_DELAY_US", "bad");
+    set_env("LLAMA_MOE_TEST_UNMAP_PASSES", "abc");
+
+    const llama_moe_env_config bad_cfg = llama_moe_env_config::from_env();
+    EXPECT_EQ(bad_cfg.io_threads, 4);
+    EXPECT_TRUE(!bad_cfg.lookahead_depth_present);
+    EXPECT_EQ(bad_cfg.lookahead_depth, 8);
+    EXPECT_EQ(bad_cfg.lookahead_horizon, 2);
+    EXPECT_EQ(bad_cfg.prefetch_read, -1);
+    EXPECT_EQ(bad_cfg.prefetch_queue, 4);
+    EXPECT_EQ(bad_cfg.prefetch_workers, 0);
+    EXPECT_EQ(bad_cfg.prefetch_max_rows, 1);
+    EXPECT_EQ(bad_cfg.matmul_split, 0);
+    EXPECT_TRUE(!bad_cfg.ownership_group_present);
+    EXPECT_EQ(bad_cfg.ownership_group, 0);
+    EXPECT_EQ(bad_cfg.merge_scratch_bytes, 16u * 1024u * 1024u);
+    EXPECT_TRUE(!bad_cfg.prefill_warm_rows_present);
+    EXPECT_EQ(bad_cfg.prefill_warm_rows_val, 0);
+    EXPECT_EQ(bad_cfg.prefill_warm_threads, 0);
+    EXPECT_EQ(bad_cfg.prefill_warm_pace_us, 0);
+    EXPECT_EQ(bad_cfg.chunk_pool_release_compact_hot_age, 64);
+    EXPECT_EQ(bad_cfg.slab_fallback_w, 0);
+    EXPECT_EQ(bad_cfg.slab_pool_prelow_mb, -1);
+    EXPECT_EQ(bad_cfg.slab_restore_step_mb, -1);
+    EXPECT_EQ(bad_cfg.slab_restore_gap_ms, -1);
+    EXPECT_EQ(bad_cfg.slab_restore_delay_ms, -1);
+    EXPECT_EQ(bad_cfg.slab_pool_trim_mb, -1);
+    EXPECT_TRUE(bad_cfg.slab_pool_prealloc_present);
+    EXPECT_EQ(bad_cfg.slab_pool_prealloc, 0);
+    EXPECT_EQ(bad_cfg.read_delay_us, 0);
+    EXPECT_EQ(llama_moe::env::live_test_unmap_passes(), 1);
+
+    // Valid negative & positive values on checked fields
+    set_env("LLAMA_MOE_PREFETCH_READ", "0");
+    set_env("LLAMA_MOE_SLAB_POOL_PRELOW_MB", "-5");
+    set_env("LLAMA_MOE_SLAB_RESTORE_STEP_MB", "128");
+    set_env("LLAMA_MOE_CHUNK_POOL_RELEASE_COMPACT_HOT_AGE", "120");
+    set_env("LLAMA_MOE_TEST_UNMAP_PASSES", "3");
+    const llama_moe_env_config ok_cfg = llama_moe_env_config::from_env();
+    EXPECT_EQ(ok_cfg.prefetch_read, 0);
+    EXPECT_EQ(ok_cfg.slab_pool_prelow_mb, 0);
+    EXPECT_EQ(ok_cfg.slab_restore_step_mb, 128);
+    EXPECT_EQ(ok_cfg.chunk_pool_release_compact_hot_age, 120);
+    EXPECT_EQ(llama_moe::env::live_test_unmap_passes(), 3);
+
+    // k8_backings rejects non-numeric and trailing-garbage strings strictly
+    set_env("LLAMA_MOE_K8_BACKINGS", "4abc");
+    EXPECT_THROWS(llama_moe_env_config::from_env().k8_backings());
+    set_env("LLAMA_MOE_K8_BACKINGS", "999999999999999999999");
+    EXPECT_THROWS(llama_moe_env_config::from_env().k8_backings());
+    set_env("LLAMA_MOE_K8_BACKINGS", "4");
+    EXPECT_EQ(llama_moe_env_config::from_env().k8_backings(), 4);
+
+    // fixedva_layers skips invalid/overflow tokens safely without UB or bogus 0
+    set_env("LLAMA_MOE_FIXEDVA_LAYERS", "abc");
+    EXPECT_EQ(llama_moe_env_config::from_env().fixedva_layers().size(), 0);
+    set_env("LLAMA_MOE_FIXEDVA_LAYERS", "3");
+    {
+        const auto fv = llama_moe_env_config::from_env().fixedva_layers();
+        EXPECT_EQ(fv.size(), 3);
+        EXPECT_TRUE(fv.count(0) && fv.count(1) && fv.count(2));
+    }
+    set_env("LLAMA_MOE_FIXEDVA_LAYERS", "1,bad,3-bad,5-6");
+    {
+        const auto fv = llama_moe_env_config::from_env().fixedva_layers();
+        EXPECT_EQ(fv.size(), 3);
+        EXPECT_TRUE(fv.count(1) && fv.count(5) && fv.count(6) && !fv.count(0));
+    }
+
+    clear_test_envs();
+}
+
 int main() {
     test_primitives();
     test_per_instance_isolation();
     test_validators_and_parsers();
     test_live_hooks();
     test_case_insensitive_false_tokens();
+    test_checked_int_parsing();
 
     if (g_failures == 0) {
         std::printf("test-moe-env: ALL PASSED\n");
