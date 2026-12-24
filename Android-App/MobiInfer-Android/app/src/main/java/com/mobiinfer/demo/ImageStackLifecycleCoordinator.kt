@@ -103,8 +103,8 @@ internal class ImageStackLifecycleCoordinator(
      * on the active native generation thread.
      */
     fun releaseImageEngine() {
-        if (isImageJobActive() || imageEngine?.isGenerating == true) {
-            CriticalLog.log("image", "release deferred: a draw is still running")
+        if (isImageJobActive() || imageEngine?.isGenerating == true || ImageLocalApiController.isRunning) {
+            CriticalLog.log("image", "release deferred: a draw or Image API server is still running")
             pendingImageRelease = true
             return
         }
@@ -167,6 +167,11 @@ internal class ImageStackLifecycleCoordinator(
             if (it.isDestroyed) ImageEngine.getInstance(ctx).also { fresh -> imageEngine = fresh } else it
         }
         imageEngine = engine
+        if (ImageLocalApiController.isBusy || engine.isGenerating || engine.state.value is ImageState.LoadingModel) {
+            CriticalLog.log("image", "prepareImageEngine aborted: Image Local API is actively using ImageEngine")
+            lastImagePreparationError = activity.getString(R.string.image_api_busy_interactive_conflict)
+            return null
+        }
         val inError = engine.state.value is ImageState.Error
         val connectorsPath = ModelStorage.imageConnectorsPath(ctx, imageModel)
         val moeManifestPath = ModelStorage.imageMoeManifestPath(ctx, imageModel)
@@ -208,6 +213,7 @@ internal class ImageStackLifecycleCoordinator(
         engine.setProgressListener(loadToken, loadUi)
 
         val loadStart = SystemClock.elapsedRealtime()
+        ImageLocalApiController.beginInteractiveEngineSession()
         val ok = try {
             withContext(Dispatchers.IO) {
                 engine.loadModel(
@@ -224,6 +230,7 @@ internal class ImageStackLifecycleCoordinator(
                 )
             }
         } finally {
+            ImageLocalApiController.endInteractiveEngineSession()
             engine.setProgressListener(loadToken, null)
             loadUi.stop()
         }
