@@ -219,6 +219,12 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         llama_test(test-server-paged-kv)
         set_tests_properties(test-server-paged-kv PROPERTIES TIMEOUT 60)
 
+        add_executable(test-server-anthropic test-server-anthropic.cpp)
+        target_include_directories(test-server-anthropic PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server)
+        target_link_libraries(test-server-anthropic PRIVATE server-context llama llama-common)
+        llama_test(test-server-anthropic WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+        set_tests_properties(test-server-anthropic PROPERTIES TIMEOUT 30)
+
         add_executable(test-server-thermal-guard test-server-thermal-guard.cpp)
         target_include_directories(test-server-thermal-guard PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server)
         target_link_libraries(test-server-thermal-guard PRIVATE server-context llama llama-common Threads::Threads)

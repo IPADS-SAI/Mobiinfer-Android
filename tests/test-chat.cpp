@@ -3762,7 +3762,8 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             })
             .run();
 
-        // Multi-turn history with previous tool_calls must NOT duplicate <function> tags in prompt
+        // Multi-turn history with previous tool_calls must NOT duplicate <function> tags in prompt,
+        // and preserved_tokens must protect MiniCPM5 XML tool tags from special-token stripping.
         {
             auto tmpls = read_templates("models/templates/MiniCPM5-15B-A2.5B.jinja");
             common_chat_templates_inputs inputs;
@@ -3781,6 +3782,23 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             const size_t first_pos = formatted.prompt.find(expected_xml);
             assert_equals(true, first_pos != std::string::npos);
             assert_equals(std::string::npos, formatted.prompt.find(expected_xml, first_pos + expected_xml.size()));
+
+            for (const std::string & tok : {
+                     std::string("<think>"),
+                     std::string("</think>"),
+                     std::string("<function"),
+                     std::string("</function>"),
+                     std::string("<param"),
+                     std::string("</param>"),
+                     std::string("<![CDATA["),
+                     std::string("]]>"),
+                 }) {
+                const bool found = std::find(
+                    formatted.preserved_tokens.begin(),
+                    formatted.preserved_tokens.end(),
+                    tok) != formatted.preserved_tokens.end();
+                assert_equals(true, found);
+            }
         }
     }
 
