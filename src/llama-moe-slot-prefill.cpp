@@ -3,6 +3,7 @@
 
 #include "llama-moe-slot-impl.h"
 #include "llama-moe-prefill-io.h"
+#include "llama-moe-prefill-error.h"
 
 using namespace llama_moe_detail;
 
@@ -1265,6 +1266,12 @@ struct shared_pf_state_lock {
     }
 };
 
+struct pf_delta_needs_main_sync : public std::exception {
+    const char * what() const noexcept override {
+        return "shared-pf-pool: delta ext_prepare deferred to main thread";
+    }
+};
+
 template <typename Runtime, typename State, typename BankPfState>
 struct shared_pf_installer {
     using timing = typename Runtime::install_timing;
@@ -1301,6 +1308,7 @@ struct shared_pf_installer {
     const int32_t dgid;
     BankPfState * const pf_ready_dst;
     const bool async_locking;
+    const bool allow_dsp_sync;
 
     bool allow_cold_fill = false;
     bool legacy_bank_fallback = false;
@@ -1337,9 +1345,11 @@ struct shared_pf_installer {
     std::exception_ptr   err;
 
     shared_pf_installer(Runtime & runtime, State & st, size_t layer_il,
-                        int bank, int32_t group, BankPfState * ready_dst)
+                        int bank, int32_t group, BankPfState * ready_dst,
+                        bool may_sync_dsp = false)
         : rt(runtime), state(st), il(layer_il), bank_id(bank), dgid(group),
-          pf_ready_dst(ready_dst), async_locking(ready_dst != nullptr) {}
+          pf_ready_dst(ready_dst), async_locking(ready_dst != nullptr),
+          allow_dsp_sync(may_sync_dsp) {}
 
     ~shared_pf_installer() {
         if (!cold_jobs.empty() && !cf_committed.exchange(true, std::memory_order_acq_rel)) {
@@ -1720,10 +1730,14 @@ struct shared_pf_installer {
             if (!rt.pf_delta_pool_active) {
                 legacy_bank_fallback = true;
             } else {
-                if (!rt.ensure_pf_delta_chunks(dgid, bank_id, plan.next_delta_cursor)) {
-                    throw std::runtime_error(format(
-                        "shared-pf-pool: failed to allocate delta chunks for layer %zu group %d (need %d slots)",
-                        il, (int) dgid, (int) plan.next_delta_cursor));
+                bool refused_in_flight = false;
+                llama_moe_prefill_error memory{};
+                if (!rt.ensure_pf_delta_chunks(dgid, bank_id, plan.next_delta_cursor,
+                                               allow_dsp_sync, &refused_in_flight, memory)) {
+                    if (refused_in_flight) {
+                        throw pf_delta_needs_main_sync();
+                    }
+                    throw llama_moe_prefill_allocation_failure(il, dgid, plan.next_delta_cursor, memory);
                 }
                 dm_n_fam = state.pack_order.size();
                 if (dm_n_fam == 0 || dm_n_fam > 4) {
@@ -2064,9 +2078,14 @@ struct shared_pf_installer {
                                          cf_publish_fallback.begin(), cf_publish_fallback.end());
                 legacy_bank_fallback = true;
             } else {
-                if (!rt.ensure_pf_delta_chunks(dgid, bank_id, plan.next_delta_cursor)) {
-                    throw std::runtime_error(format(
-                        "shared-pf-pool: failed to allocate fallback delta chunks for layer %zu", il));
+                bool refused_in_flight = false;
+                llama_moe_prefill_error memory{};
+                if (!rt.ensure_pf_delta_chunks(dgid, bank_id, plan.next_delta_cursor,
+                                               allow_dsp_sync, &refused_in_flight, memory)) {
+                    if (refused_in_flight) {
+                        throw pf_delta_needs_main_sync();
+                    }
+                    throw llama_moe_prefill_allocation_failure(il, dgid, plan.next_delta_cursor, memory);
                 }
                 const size_t fb_n_fam = state.pack_order.size();
                 if (fb_n_fam == 0 || fb_n_fam > 4) {
@@ -2289,7 +2308,8 @@ void run_shared_pf_with_steal(
                             ? rt.pf_delta_layer_group[next_il] : -1;
                         auto & bp_next = rt.bank_pf[next_t & 1];
                         auto nb = std::make_unique<shared_pf_installer<Runtime, State, BankPfState>>(
-                            rt, rt.layers[next_il], next_il, next_bank, next_dgid, &bp_next);
+                            rt, rt.layers[next_il], next_il, next_bank, next_dgid, &bp_next,
+                            /*may_sync_dsp=*/false);
                         try {
                             std::vector<typename Runtime::pending_install> next_pending;
                             next_pending.reserve(next_req.size());
@@ -2399,14 +2419,15 @@ void run_shared_pf_with_steal(
 llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::install_pending_shared_pf(
         layer_state & state, const std::vector<pending_install> & pending,
         bank_pf_state * pf_ready_dst,
-        const std::vector<uint32_t> * expert_priority) {
+        const std::vector<uint32_t> * expert_priority,
+        bool allow_dsp_sync) {
     const size_t il = (size_t) (&state - layers.data());
     const int bank_id = effective_pf_delta_bank(il);
     const int32_t dgid = (il < pf_delta_layer_group.size()) ? pf_delta_layer_group[il] : -1;
     const uint64_t cur_gen = pf_chunk_gen.load(std::memory_order_acquire);
 
     shared_pf_installer<impl, layer_state, bank_pf_state> inst(
-        *this, state, il, bank_id, dgid, pf_ready_dst);
+        *this, state, il, bank_id, dgid, pf_ready_dst, allow_dsp_sync);
     const int32_t delta_cursor_start = inst.begin_layer(cur_gen);
     inst.snapshot_decode_state();
     inst.plan_layer(pending, delta_cursor_start, expert_priority);
@@ -2673,7 +2694,8 @@ void llama_moe_slot_runtime::impl::prefill_pf_ensure_started() {
                         const size_t il = (size_t) tgt;
                         const int bank_id = effective_pf_delta_bank(il);
                         const int32_t dgid = (il < pf_delta_layer_group.size()) ? pf_delta_layer_group[il] : -1;
-                        installer_t inst(*this, layers[il], il, bank_id, dgid, &tgt_bp);
+                        installer_t inst(*this, layers[il], il, bank_id, dgid, &tgt_bp,
+                                         /*may_sync_dsp=*/false);
                         const int64_t tp0 = env.prefill_profile ? now_ns() : 0;
                         const uint64_t cur_gen = pf_chunk_gen.load(std::memory_order_acquire);
                         const int32_t cursor0 = inst.begin_layer(cur_gen);
@@ -2701,6 +2723,14 @@ void llama_moe_slot_runtime::impl::prefill_pf_ensure_started() {
                         prefill_pf_next_req.clear();
                     };
 
+                    auto record_bp_needs_main_sync = [&](int tgt, bank_pf_state & sync_bp, const char * tag) {
+                        moe_log("%s: target=%d deferring delta ext_prepare to main thread", tag, tgt);
+                        std::lock_guard<std::mutex> lk(prefill_pf_mtx);
+                        sync_bp.needs_main_sync = true;
+                        prefill_pf_next_target = -1;
+                        prefill_pf_next_req.clear();
+                    };
+
                     while (target >= 0) {
                         auto & bp = bank_pf[target & 1];
                         int stolen_target = -1;
@@ -2710,6 +2740,8 @@ void llama_moe_slot_runtime::impl::prefill_pf_ensure_started() {
                         if (pre_stolen) {
                             try {
                                 pre_stolen->finalize_fused_io();
+                            } catch (const pf_delta_needs_main_sync &) {
+                                record_bp_needs_main_sync(target, bp, "prefill-pf-steal-defer");
                             } catch (const std::exception & ex) {
                                 record_bp_error(target, bp, "prefill-pf-steal-error", ex.what());
                             } catch (...) {
@@ -2719,6 +2751,8 @@ void llama_moe_slot_runtime::impl::prefill_pf_ensure_started() {
                         } else if (!req.empty()) {
                             try {
                                 run_shared_list(target, req, stolen_target, next_stolen, completed_early);
+                            } catch (const pf_delta_needs_main_sync &) {
+                                record_bp_needs_main_sync(target, bp, "prefill-pf-defer");
                             } catch (const std::exception & ex) {
                                 record_bp_error(target, bp, "prefill-pf-error", ex.what());
                             } catch (...) {
@@ -2727,7 +2761,7 @@ void llama_moe_slot_runtime::impl::prefill_pf_ensure_started() {
                             req.clear();
                         }
 
-                        if (stolen_target >= 0 && !bp.failed) {
+                        if (stolen_target >= 0 && !bp.failed && !bp.needs_main_sync) {
                             if (!completed_early) {
                                 std::lock_guard<std::mutex> lk(prefill_pf_mtx);
                                 mark_layer_complete_locked(*this, target, bp);
@@ -2743,12 +2777,13 @@ void llama_moe_slot_runtime::impl::prefill_pf_ensure_started() {
                             std::vector<int32_t> more;
                             {
                                 std::lock_guard<std::mutex> lk(prefill_pf_mtx);
-                                if (!bp.failed && prefill_pf_extra_layer == target && !prefill_pf_extra.empty()) {
+                                if (!bp.failed && !bp.needs_main_sync &&
+                                    prefill_pf_extra_layer == target && !prefill_pf_extra.empty()) {
                                     more = std::move(prefill_pf_extra);
                                     prefill_pf_extra.clear();
                                     prefill_pf_extra_layer = -1;
                                 } else {
-                                    if (bp.failed && prefill_pf_extra_layer == target) {
+                                    if ((bp.failed || bp.needs_main_sync) && prefill_pf_extra_layer == target) {
                                         prefill_pf_extra.clear();
                                         prefill_pf_extra_layer = -1;
                                     }
@@ -2767,12 +2802,14 @@ void llama_moe_slot_runtime::impl::prefill_pf_ensure_started() {
                                 bool extra_completed_early = false;
                                 try {
                                     run_shared_list(target, more, extra_stolen, extra_stolen_inst, extra_completed_early);
+                                } catch (const pf_delta_needs_main_sync &) {
+                                    record_bp_needs_main_sync(target, bp, "prefill-pf-extra-defer");
                                 } catch (const std::exception & ex) {
                                     record_bp_error(target, bp, "prefill-pf-extra-error", ex.what());
                                 } catch (...) {
                                     record_bp_error(target, bp, "prefill-pf-extra-error", "unknown exception");
                                 }
-                                if (extra_stolen >= 0 && !bp.failed) {
+                                if (extra_stolen >= 0 && !bp.failed && !bp.needs_main_sync) {
                                     if (!extra_completed_early) {
                                         std::lock_guard<std::mutex> lk(prefill_pf_mtx);
                                         mark_layer_complete_locked(*this, target, bp);
@@ -2809,12 +2846,12 @@ void llama_moe_slot_runtime::impl::prefill_pf_ensure_started() {
                             const size_t mid = pf_pending.size() / 2;
                             std::vector<pending_install> w1(pf_pending.begin(), pf_pending.begin() + (ptrdiff_t) mid);
                             std::vector<pending_install> w2(pf_pending.begin() + (ptrdiff_t) mid, pf_pending.end());
-                            install_pending(tgt_state, w1, /*window_mode=*/false, &bp);
+                            install_pending(tgt_state, w1, /*window_mode=*/false, &bp, nullptr, /*allow_dsp_sync=*/false);
                             {
                                 std::lock_guard<std::mutex> lk(prefill_pf_mtx);
                                 prefill_pf_cv.notify_all();
                             }
-                            install_pending(tgt_state, w2, /*window_mode=*/false, &bp);
+                            install_pending(tgt_state, w2, /*window_mode=*/false, &bp, nullptr, /*allow_dsp_sync=*/false);
                         } else {
                             if (pf_pending.size() > 1) {
                                 std::sort(pf_pending.begin(), pf_pending.end(),
@@ -2823,9 +2860,15 @@ void llama_moe_slot_runtime::impl::prefill_pf_ensure_started() {
                                                tgt_state.expert_to_pos[(size_t) b.expert];
                                     });
                             }
-                            install_pending(tgt_state, pf_pending, /*window_mode=*/false, &bp);
+                            install_pending(tgt_state, pf_pending, /*window_mode=*/false, &bp, nullptr, /*allow_dsp_sync=*/false);
                         }
                     }
+                } catch (const pf_delta_needs_main_sync &) {
+                    moe_log("prefill-pf-defer: target=%d deferring delta ext_prepare to main thread", target);
+                    std::lock_guard<std::mutex> lk(prefill_pf_mtx);
+                    bp.needs_main_sync = true;
+                    prefill_pf_next_target = -1;
+                    prefill_pf_next_req.clear();
                 } catch (const std::exception & ex) {
                     moe_log("prefill-pf-error: target=%d what=%s", target, ex.what());
                     std::lock_guard<std::mutex> lk(prefill_pf_mtx);
@@ -2846,12 +2889,13 @@ void llama_moe_slot_runtime::impl::prefill_pf_ensure_started() {
                     std::vector<int32_t> more;
                     {
                         std::lock_guard<std::mutex> lk(prefill_pf_mtx);
-                        if (!bp.failed && prefill_pf_extra_layer == target && !prefill_pf_extra.empty()) {
+                        if (!bp.failed && !bp.needs_main_sync &&
+                            prefill_pf_extra_layer == target && !prefill_pf_extra.empty()) {
                             more = std::move(prefill_pf_extra);
                             prefill_pf_extra.clear();
                             prefill_pf_extra_layer = -1;
                         } else {
-                            if (bp.failed && prefill_pf_extra_layer == target) {
+                            if ((bp.failed || bp.needs_main_sync) && prefill_pf_extra_layer == target) {
                                 prefill_pf_extra.clear();
                                 prefill_pf_extra_layer = -1;
                             }
@@ -2891,8 +2935,14 @@ void llama_moe_slot_runtime::impl::prefill_pf_ensure_started() {
                                                    tgt_state.expert_to_pos[(size_t) b.expert];
                                         });
                                 }
-                                install_pending(tgt_state, ep, /*window_mode=*/false, &bp);
+                                install_pending(tgt_state, ep, /*window_mode=*/false, &bp, nullptr, /*allow_dsp_sync=*/false);
                             }
+                        } catch (const pf_delta_needs_main_sync &) {
+                            moe_log("prefill-pf-extra-defer: target=%d deferring delta ext_prepare to main thread", target);
+                            std::lock_guard<std::mutex> lk(prefill_pf_mtx);
+                            bp.needs_main_sync = true;
+                            prefill_pf_next_target = -1;
+                            prefill_pf_next_req.clear();
                         } catch (const std::exception & ex) {
                             moe_log("prefill-pf-extra-error: target=%d what=%s", target, ex.what());
                             std::lock_guard<std::mutex> lk(prefill_pf_mtx);
@@ -2949,10 +2999,12 @@ void llama_moe_slot_runtime::impl::prefill_pf_drain(bool invalidate_done) {
         bank_pf[0].layer = -1;
         bank_pf[0].complete = false;
         bank_pf[0].failed = false;
+        bank_pf[0].needs_main_sync = false;
         bank_pf[0].error_msg.clear();
         bank_pf[1].layer = -1;
         bank_pf[1].complete = false;
         bank_pf[1].failed = false;
+        bank_pf[1].needs_main_sync = false;
         bank_pf[1].error_msg.clear();
         prefill_pf_first_layer_primed = false;
         prefill_pf_has_state.store(false, std::memory_order_release);

@@ -1,5 +1,8 @@
 package com.mobiinfer.demo
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -10,52 +13,117 @@ import org.junit.Test
 class ImageStackLifecycleCoordinatorTest {
 
     @Test
-    fun isEngineContextReusableRequiresMatchingHealthyLoadedContext() {
-        assertTrue(
-            ImageStackLifecycleCoordinator.isEngineContextReusable(
-                isLoadedFlag = true,
-                loadedModelId = "img-q4",
-                requestedModelId = "img-q4",
-                engineIsLoaded = true,
-                isInErrorState = false,
-            ),
+    fun lateImageApiCallbacksCannotOverwriteSamePortRestartOrStop() {
+        val first = ImageLocalApiController.RunningInfo(running = true, port = 8080, epoch = 1)
+        val restarted = first.copy(epoch = 2)
+        val info = MutableStateFlow(first)
+        // Force a restart between reading the old snapshot and publishing its stats.
+        info.updateForImageApiEpoch(1) {
+            info.value = restarted
+            it.copy(busy = true, totalErrors = 1)
+        }
+        info.updateForImageApiEpoch(1) { it.copy(loadedModelId = "old") }
+        assertEquals(restarted, info.value)
+        info.updateForImageApiEpoch(2) { it.copy(totalRequests = 2) }
+        info.updateForImageApiEpoch(2) { it.copy(loadedModelId = "current") }
+        assertEquals(restarted.copy(totalRequests = 2, loadedModelId = "current"), info.value)
+        info.value = ImageLocalApiController.RunningInfo()
+        info.updateForImageApiEpoch(2) { it.copy(busy = true) }
+        assertEquals(ImageLocalApiController.RunningInfo(), info.value)
+    }
+
+    @Test
+    fun imageLoadRequiresConfirmedChatReleaseUnderMemoryPressure() = runBlocking {
+        val events = mutableListOf<String>()
+        suspend fun prepare(
+            state: LlamaState,
+            id: String?,
+            required: Boolean = true,
+            unload: suspend () -> Unit = {},
+        ) {
+            val canLoad = ImageStackLifecycleCoordinator.prepareChatForImage(
+                needsRelease = required,
+                release = { ChatModelRelease.confirm(unload, { state }, { id }) },
+                onReleased = { events += "released" },
+            )
+            if (canLoad) events += "load"
+        }
+
+        prepare(LlamaState.Initialized, null) { error("native failure") }
+        prepare(LlamaState.ModelReady, "chat")
+        prepare(LlamaState.Initialized, "chat")
+        prepare(LlamaState.UnloadingModel, null)
+        prepare(LlamaState.Error(Exception("timeout")), null)
+        try {
+            prepare(LlamaState.Initialized, null) { throw CancellationException("cancelled") }
+            error("Cancellation must propagate")
+        } catch (_: CancellationException) {
+            // Cancellation must not trigger either callback.
+        }
+        assertTrue(events.isEmpty())
+
+        prepare(LlamaState.Initialized, null) { events += "unload" }
+        assertEquals(listOf("unload", "released", "load"), events)
+        events.clear()
+        prepare(LlamaState.ModelReady, "chat", required = false) { events += "unexpected" }
+        assertEquals(listOf("load"), events)
+    }
+
+    @Test
+    fun sharedEngineMustMatchActualSessionAfterUiApiUiSwitch() {
+        val ui = ImageModelSession("A", "/a")
+        val api = ImageModelSession("B", "/b")
+        assertTrue(ui.canReuse(ui.copy(), true, ImageState.Ready))
+        assertFalse(ui.canReuse(api, true, ImageState.Ready))
+        assertFalse(api.canReuse(ui, true, ImageState.Ready))
+        assertFalse(ui.canReuse(null, true, ImageState.Ready))
+        assertFalse(ui.canReuse(ui, false, ImageState.Ready))
+        assertFalse(ui.canReuse(ui, true, ImageState.Error(Exception("failed"))))
+        assertFalse(ui.canReuse(ui, true, ImageState.LoadingModel))
+    }
+
+    @Test
+    fun sharedDiffusionPathAloneCannotAuthorizeReuse() {
+        val requested = ImageModelSession("A", "/shared")
+        for (other in listOf(
+            requested.copy(modelId = "B"),
+            requested.copy(llmPath = "/te"),
+            requested.copy(vaePath = "/vae"),
+            requested.copy(tokenizerPath = "/tokenizer"),
+            requested.copy(connectorsPath = "/connectors"),
+            requested.copy(moeManifestPath = "/manifest"),
+            requested.copy(moeMode = ImageEngine.MOE_MODE_AUTO),
+            requested.copy(moeBackend = "HTP0"),
+            requested.copy(moeBudgetMb = 256),
+            requested.copy(backend = "cpu"),
+            requested.copy(nThreads = 4),
+        )) {
+            assertFalse(other.toString(), requested.canReuse(other, true, ImageState.Ready))
+        }
+    }
+
+    @Test
+    fun oldStopCannotTearDownForegroundServiceOfRestartedServer() {
+        val lock = Any()
+        var running = false
+        var stops = 0
+        fun finish(close: () -> Unit) = finishImageApiStop(
+            lock,
+            closePrevious = close,
+            hasServer = {
+                assertTrue(Thread.holdsLock(lock))
+                running
+            },
+            stopForeground = {
+                assertTrue(Thread.holdsLock(lock))
+                stops++
+            },
         )
-        assertFalse(
-            ImageStackLifecycleCoordinator.isEngineContextReusable(
-                isLoadedFlag = false,
-                loadedModelId = "img-q4",
-                requestedModelId = "img-q4",
-                engineIsLoaded = true,
-                isInErrorState = false,
-            ),
-        )
-        assertFalse(
-            ImageStackLifecycleCoordinator.isEngineContextReusable(
-                isLoadedFlag = true,
-                loadedModelId = "img-q4",
-                requestedModelId = "img-q8",
-                engineIsLoaded = true,
-                isInErrorState = false,
-            ),
-        )
-        assertFalse(
-            ImageStackLifecycleCoordinator.isEngineContextReusable(
-                isLoadedFlag = true,
-                loadedModelId = "img-q4",
-                requestedModelId = "img-q4",
-                engineIsLoaded = false,
-                isInErrorState = false,
-            ),
-        )
-        assertFalse(
-            ImageStackLifecycleCoordinator.isEngineContextReusable(
-                isLoadedFlag = true,
-                loadedModelId = "img-q4",
-                requestedModelId = "img-q4",
-                engineIsLoaded = true,
-                isInErrorState = true,
-            ),
-        )
+        finish { synchronized(lock) { running = true } }
+        assertEquals(0, stops)
+        running = false
+        finish { error("worker close failed") }
+        assertEquals(1, stops)
     }
 
     @Test

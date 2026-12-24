@@ -30,6 +30,7 @@
 #include "server-common.h"
 #include "server-context.h"
 #include "server-http.h"
+#include "speculative.h"
 
 #include "../src/llama-arch.h"
 #include "../src/llama-ext.h"
@@ -2127,6 +2128,11 @@ static void poison_stack_frame() {
 void test_case7_streaming_patched_request_and_thinking_tools(const std::string & gguf_path) {
     std::printf("\n[Case 7] Streaming /v1/chat/completions via request-patching wrapper (Issue #241 UAF regression)...\n");
 
+    // Keep callback state alive until the server has shut down.
+    std::atomic<int> active_streams{0};
+    std::atomic<int> guard_releases{0};
+    std::atomic<int> next_calls{0};
+    std::atomic<bool> unguarded{false};
     EmbeddedHttpServer srv({
         "llama-server", "-m", gguf_path,
         "-c", "512", "--parallel", "1",
@@ -2148,9 +2154,7 @@ void test_case7_streaming_patched_request_and_thinking_tools(const std::string &
     // 7B: Register a route using the MoeRuntime shared_ptr lifetime pattern so an
     //     active-stream guard remains held across all streamed chunks and releases
     //     only when the stream completes.
-    std::atomic<int> active_streams{0};
-    std::atomic<int> guard_releases{0};
-    srv.add_post_route("/v1/chat/completions/patched-shared", [&srv, &active_streams, &guard_releases](const server_http_req & req) -> server_http_res_ptr {
+    srv.add_post_route("/v1/chat/completions/patched-shared", [&srv, &active_streams, &guard_releases, &next_calls, &unguarded](const server_http_req & req) -> server_http_res_ptr {
         active_streams.fetch_add(1, std::memory_order_acq_rel);
         struct StreamGuard {
             std::atomic<int> * active;
@@ -2171,8 +2175,15 @@ void test_case7_streaming_patched_request_and_thinking_tools(const std::string &
         auto res = srv.routes->post_chat_completions(*patched);
         if (res && res->is_stream()) {
             auto inner_next = std::move(res->next);
-            res->next = [inner_next = std::move(inner_next), patched, guard](std::string & output) mutable -> bool {
-                return inner_next(output);
+            res->next = [inner_next = std::move(inner_next), patched, guard, &active_streams, &next_calls, &unguarded](std::string & output) mutable -> bool {
+                // The client may consume buffered SSE data after the server has
+                // released the guard. Observe its lifetime at the producer.
+                const bool more = inner_next(output);
+                if (active_streams.load() != 1) {
+                    unguarded.store(true);
+                }
+                ++next_calls;
+                return more;
             };
         }
         return res;
@@ -2213,7 +2224,6 @@ void test_case7_streaming_patched_request_and_thinking_tools(const std::string &
     for (const char * endpoint : {"/v1/chat/completions/patched-stack", "/v1/chat/completions/patched-shared"}) {
         std::string raw_sse;
         int chunk_events = 0;
-        bool saw_active_during_stream = false;
         auto http_res = cli.Post(
             endpoint,
             httplib::Headers{},
@@ -2222,10 +2232,6 @@ void test_case7_streaming_patched_request_and_thinking_tools(const std::string &
             [&](const char * data, size_t len) -> bool {
                 raw_sse.append(data, len);
                 ++chunk_events;
-                if (std::strcmp(endpoint, "/v1/chat/completions/patched-shared") == 0 &&
-                    active_streams.load(std::memory_order_acquire) > 0) {
-                    saw_active_during_stream = true;
-                }
                 return true;
             });
         REQUIRE(http_res != nullptr, std::string("Streaming POST failed: ") + endpoint);
@@ -2233,15 +2239,14 @@ void test_case7_streaming_patched_request_and_thinking_tools(const std::string &
         CHECK_MSG(chunk_events >= 2, std::string(endpoint) + " expected >=2 SSE chunks, got " + std::to_string(chunk_events));
         CHECK_MSG(raw_sse.find("data: [DONE]") != std::string::npos, std::string(endpoint) + " missing SSE [DONE]");
         CHECK_MSG(raw_sse.find("\"error\"") == std::string::npos, std::string(endpoint) + " unexpected SSE error: " + raw_sse);
-        if (std::strcmp(endpoint, "/v1/chat/completions/patched-shared") == 0) {
-            CHECK_MSG(saw_active_during_stream, "expected StreamGuard active while SSE chunks streamed");
-        }
     }
 
     // Give httplib on_complete a moment to release the shared_ptr guard.
-    for (int i = 0; i < 40 && active_streams.load(std::memory_order_acquire) != 0; ++i) {
+    for (int i = 0; i < 40 && guard_releases.load(std::memory_order_acquire) == 0; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
+    CHECK_MSG(next_calls.load() > 0, "expected shared stream producer to run");
+    CHECK_MSG(!unguarded.load(), "expected StreamGuard active during every stream callback");
     CHECK_MSG(active_streams.load(std::memory_order_acquire) == 0, "StreamGuard leaked after stream completion");
     CHECK_MSG(guard_releases.load(std::memory_order_acquire) == 1, "expected exactly 1 StreamGuard release");
 
@@ -2750,6 +2755,127 @@ void test_case9_context_overflow_recovery_and_paged_kv(const std::string & gguf_
     std::printf("  Case 9 PASS: context overflow HTTP 400 + clean rollback + follow-up recovery\n");
 }
 
+// ---------------------------------------------------------------------------
+// Case 10: P0-2 Speculative process() failure recovery (no SLOT_STATE_DONE_PROMPT hang,
+//          multi-slot n=2 parent+child cleanup, and deferred verify SIGABRT prevention)
+// ---------------------------------------------------------------------------
+void test_case10_speculative_process_failure_no_hang(
+        const std::string & target_gguf,
+        const std::string & draft_gguf,
+        const std::string & qwen4_gguf,
+        const std::string & dflash2_gguf) {
+    std::printf("\n[Case 10] Speculative process() failure recovery (P0-2 no-hang + deferred cleanup)...\n");
+
+    struct SpecFailGuard {
+        ~SpecFailGuard() { common_speculative_set_test_fail_process_count(0, 0); }
+    } guard;
+
+    auto assert_all_slots_idle = [](EmbeddedHttpServer & srv, const char * label) {
+        auto cli = srv.make_client();
+        int st = 0;
+        json slots_json = http_get_json(cli, "/slots", &st);
+        CHECK_MSG(st == 200 && slots_json.is_array() && !slots_json.empty(),
+                  std::string(label) + ": /slots query status=" + std::to_string(st));
+        for (const auto & s : slots_json) {
+            CHECK_MSG(!s.value("is_processing", true),
+                      std::string(label) + ": slot remained processing (stuck in DONE_PROMPT)");
+        }
+    };
+
+    // 10A. Single-slot non-deferred SLOT_STATE_DONE_PROMPT failure -> must return HTTP 500
+    // promptly (never hang at 100% CPU), release slot to IDLE, and recover on next request.
+    {
+        EmbeddedHttpServer srv({
+            "llama-server", "-m", target_gguf,
+            "--spec-draft-model", draft_gguf,
+            "--spec-draft-n-max", "4", "--spec-draft-n-min", "0", "--spec-draft-p-min", "0.0",
+            "-c", "512", "--parallel", "1",
+            "--no-warmup", "-ngl", "0", "-t", "1",
+        });
+
+        common_speculative_set_test_fail_process_count(/*count=*/1, /*skip=*/0);
+        auto cli = srv.make_client();
+        cli.set_read_timeout(5, 0);
+        auto r_fail = cli.Post("/completion",
+                               json({{"prompt", "alpha beta gamma delta"}, {"n_predict", 8}, {"temperature", 0.0}, {"id_slot", 0}}).dump(),
+                               "application/json");
+        REQUIRE(r_fail != nullptr, "Case 10A timed out (slot stuck in SLOT_STATE_DONE_PROMPT!)");
+        CHECK_MSG(r_fail->status == 500, "Case 10A expected HTTP 500, got " + std::to_string(r_fail->status));
+        CHECK_MSG(r_fail->body.find("failed to process speculative") != std::string::npos,
+                  "Case 10A error body: " + r_fail->body);
+
+        assert_all_slots_idle(srv, "Case 10A");
+
+        auto r_ok = cli.Post("/completion",
+                             json({{"prompt", "alpha beta gamma delta"}, {"n_predict", 8}, {"temperature", 0.0}, {"id_slot", 0}}).dump(),
+                             "application/json");
+        REQUIRE(r_ok != nullptr && r_ok->status == 200,
+                "Case 10A follow-up request failed after speculative process() failure");
+    }
+
+    // 10B. Multi-slot (--parallel 2) with n=2 (parent SLOT_STATE_DONE_PROMPT + child SLOT_STATE_WAIT_OTHER):
+    // both parent and child slots must cleanly abort to IDLE and allow subsequent requests.
+    {
+        EmbeddedHttpServer srv({
+            "llama-server", "-m", target_gguf,
+            "--spec-draft-model", draft_gguf,
+            "--spec-draft-n-max", "4", "--spec-draft-n-min", "0", "--spec-draft-p-min", "0.0",
+            "-c", "512", "--parallel", "2",
+            "--no-warmup", "-ngl", "0", "-t", "1",
+        });
+
+        common_speculative_set_test_fail_process_count(/*count=*/1, /*skip=*/0);
+        auto cli = srv.make_client();
+        cli.set_read_timeout(5, 0);
+        auto r_fail = cli.Post("/v1/completions",
+                               json({{"prompt", "alpha beta gamma"}, {"max_tokens", 8}, {"n", 2}, {"temperature", 0.0}}).dump(),
+                               "application/json");
+        REQUIRE(r_fail != nullptr, "Case 10B multi-slot n=2 timed out (parent/child slot stuck!)");
+        CHECK_MSG(r_fail->status == 500, "Case 10B expected HTTP 500, got " + std::to_string(r_fail->status));
+
+        assert_all_slots_idle(srv, "Case 10B");
+
+        auto r_ok = cli.Post("/v1/completions",
+                             json({{"prompt", "alpha beta gamma"}, {"max_tokens", 6}, {"n", 2}, {"temperature", 0.0}}).dump(),
+                             "application/json");
+        REQUIRE(r_ok != nullptr && r_ok->status == 200,
+                "Case 10B follow-up n=2 request failed after multi-slot recovery");
+    }
+
+    // 10C. Deferred DFlash2 speculative verify failure (skip=1 lets prompt process succeed,
+    // then fails deferred accepted-batch process()): verifies release() runs BEFORE
+    // prompt_clear(false) (no GGML_ASSERT(!is_processing()) SIGABRT!) and recovers cleanly.
+    {
+        EmbeddedHttpServer srv({
+            "llama-server", "-m", qwen4_gguf,
+            "--spec-type", "draft-dflash",
+            "--spec-draft-model", dflash2_gguf,
+            "--spec-draft-n-max", "3", "--spec-draft-n-min", "0", "--spec-draft-p-min", "0.0",
+            "-c", "256", "--parallel", "1",
+            "--no-warmup", "-ngl", "0", "-t", "1",
+        });
+
+        common_speculative_set_test_fail_process_count(/*count=*/1, /*skip=*/1);
+        auto cli = srv.make_client();
+        cli.set_read_timeout(5, 0);
+        auto r_fail = cli.Post("/completion",
+                               json({{"prompt", "alpha beta gamma delta"}, {"n_predict", 10}, {"temperature", 0.0}, {"ignore_eos", true}, {"id_slot", 0}}).dump(),
+                               "application/json");
+        REQUIRE(r_fail != nullptr, "Case 10C deferred verify failure timed out");
+        CHECK_MSG(r_fail->status == 500, "Case 10C expected HTTP 500, got " + std::to_string(r_fail->status));
+
+        assert_all_slots_idle(srv, "Case 10C");
+
+        auto r_ok = cli.Post("/completion",
+                             json({{"prompt", "alpha beta gamma delta"}, {"n_predict", 8}, {"temperature", 0.0}, {"ignore_eos", true}, {"id_slot", 0}}).dump(),
+                             "application/json");
+        REQUIRE(r_ok != nullptr && r_ok->status == 200,
+                "Case 10C follow-up request failed after deferred verify failure");
+    }
+
+    std::printf("  Case 10 PASS: single-slot, multi-slot n=2, and deferred verify speculative failure recovery\n");
+}
+
 } // namespace
 
 int main() {
@@ -2796,6 +2922,7 @@ int main() {
         test_case7_streaming_patched_request_and_thinking_tools(target_gguf);
         test_case8_hybrid_coding_agent_tool_loop(tmp_root);
         test_case9_context_overflow_recovery_and_paged_kv(target_gguf);
+        test_case10_speculative_process_failure_no_hang(target_gguf, draft_gguf, qwen4_gguf, dflash2_gguf);
     } catch (const std::exception & e) {
         std::fprintf(stderr, "UNCAUGHT EXCEPTION: %s\n", e.what());
         ++g_fail;

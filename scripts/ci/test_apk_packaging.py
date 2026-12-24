@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""Unit tests for scripts/ci/check-apk-packaging.py."""
+from __future__ import annotations
+
+import importlib.util
+import struct
+import sys
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+SCRIPT_PATH = Path(__file__).resolve().parent / "check-apk-packaging.py"
+SPEC = importlib.util.spec_from_file_location("check_apk_packaging", SCRIPT_PATH)
+assert SPEC is not None and SPEC.loader is not None
+apk_check = importlib.util.module_from_spec(SPEC)
+sys.modules["check_apk_packaging"] = apk_check
+SPEC.loader.exec_module(apk_check)
+
+
+def _make_elf64_aarch64(pt_load_aligns: list[int], *, machine: int = apk_check.EM_AARCH64) -> bytes:
+    """Build a minimal valid little-endian ELF64 binary with given PT_LOAD p_align values."""
+    ehdr_size = 64
+    phentsize = 56
+    phnum = len(pt_load_aligns)
+    e_ident = bytes([0x7F, ord("E"), ord("L"), ord("F"), 2, 1, 1, 0]) + b"\x00" * 8
+    ehdr = e_ident + struct.pack(
+        "<HHIQQQIHHHHHH",
+        3,          # e_type = ET_DYN
+        machine,    # e_machine
+        1,          # e_version
+        0,          # e_entry
+        ehdr_size,  # e_phoff
+        0,          # e_shoff
+        0,          # e_flags
+        ehdr_size,  # e_ehsize
+        phentsize,  # e_phentsize
+        phnum,      # e_phnum
+        0,          # e_shentsize
+        0,          # e_shnum
+        0,          # e_shstrndx
+    )
+    phdrs = bytearray()
+    for align in pt_load_aligns:
+        # Elf64_Phdr: p_type(I), p_flags(I), p_offset(Q), p_vaddr(Q), p_paddr(Q),
+        #             p_filesz(Q), p_memsz(Q), p_align(Q)
+        phdrs.extend(struct.pack("<IIQQQQQQ", apk_check.PT_LOAD, 5, 0, 0, 0, 64, 64, align))
+    return ehdr + bytes(phdrs)
+
+
+def _make_elf32_qdsp6() -> bytes:
+    """Build a minimal valid little-endian ELF32 Hexagon DSP skel."""
+    ehdr_size = 52
+    phentsize = 32
+    e_ident = bytes([0x7F, ord("E"), ord("L"), ord("F"), 1, 1, 1, 0]) + b"\x00" * 8
+    ehdr = e_ident + struct.pack(
+        "<HHIIIIIHHHHHH",
+        3,                   # e_type = ET_DYN
+        apk_check.EM_QDSP6,  # e_machine = EM_QDSP6 (164)
+        1,                   # e_version
+        0,                   # e_entry
+        ehdr_size,           # e_phoff
+        0,                   # e_shoff
+        0,                   # e_flags
+        ehdr_size,           # e_ehsize
+        phentsize,           # e_phentsize
+        1,                   # e_phnum
+        0,                   # e_shentsize
+        0,                   # e_shnum
+        0,                   # e_shstrndx
+    )
+    # Elf32_Phdr: p_type, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_flags, p_align
+    phdr = struct.pack("<IIIIIIII", apk_check.PT_LOAD, 0, 0, 0, 64, 64, 5, 4096)
+    return ehdr + phdr
+
+
+def _build_apk(apk_path: Path, entries: dict[str, bytes]) -> Path:
+    with zipfile.ZipFile(apk_path, "w") as zf:
+        for name, data in entries.items():
+            zf.writestr(name, data)
+    return apk_path
+
+
+class ApkPackagingTests(unittest.TestCase):
+    def test_valid_cpu_apk_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            apk = _build_apk(
+                Path(td) / "app-debug.apk",
+                {
+                    "lib/arm64-v8a/libmobiinfer.so": _make_elf64_aarch64([0x4000, 0x4000]),
+                    "lib/arm64-v8a/libllama.so": _make_elf64_aarch64([0x4000, 0x10000]),
+                    "lib/arm64-v8a/libggml-htp-v85.so": _make_elf32_qdsp6(),
+                },
+            )
+            errors, stats = apk_check.validate_apk_packaging(apk)
+            self.assertEqual(errors, [])
+            self.assertEqual(stats["arm64_so_count"], 2)
+            self.assertEqual(stats["dsp_skel_count"], 1)
+            self.assertEqual(apk_check.main([str(apk)]), 0)
+
+    def test_missing_required_libs_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            apk = _build_apk(
+                Path(td) / "missing.apk",
+                {"lib/arm64-v8a/libllama.so": _make_elf64_aarch64([0x4000])},
+            )
+            errors, _ = apk_check.validate_apk_packaging(apk)
+            self.assertEqual(len(errors), 1)
+            self.assertIn("libmobiinfer.so", errors[0])
+
+    def test_require_imagegen_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base_entries = {
+                "lib/arm64-v8a/libmobiinfer.so": _make_elf64_aarch64([0x4000]),
+                "lib/arm64-v8a/libllama.so": _make_elf64_aarch64([0x4000]),
+            }
+            apk_no_img = _build_apk(Path(td) / "no-img.apk", base_entries)
+            errors, _ = apk_check.validate_apk_packaging(apk_no_img, require_imagegen=True)
+            self.assertEqual(len(errors), 2)
+            self.assertTrue(any("libimagegen.so" in e for e in errors))
+            self.assertTrue(any("libstable-diffusion.so" in e for e in errors))
+
+            full_entries = dict(base_entries)
+            full_entries["lib/arm64-v8a/libimagegen.so"] = _make_elf64_aarch64([0x4000])
+            full_entries["lib/arm64-v8a/libstable-diffusion.so"] = _make_elf64_aarch64([0x4000])
+            apk_with_img = _build_apk(Path(td) / "with-img.apk", full_entries)
+            errors2, _ = apk_check.validate_apk_packaging(apk_with_img, require_imagegen=True)
+            self.assertEqual(errors2, [])
+
+    def test_4kb_pt_load_alignment_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            apk = _build_apk(
+                Path(td) / "unaligned.apk",
+                {
+                    "lib/arm64-v8a/libmobiinfer.so": _make_elf64_aarch64([0x4000]),
+                    "lib/arm64-v8a/libllama.so": _make_elf64_aarch64([0x4000, 0x1000]),
+                },
+            )
+            errors, _ = apk_check.validate_apk_packaging(apk)
+            self.assertEqual(len(errors), 1)
+            self.assertIn("libllama.so", errors[0])
+            self.assertIn("0x1000", errors[0])
+
+    def test_corrupt_and_wrong_machine_elf_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            apk = _build_apk(
+                Path(td) / "bad-elf.apk",
+                {
+                    "lib/arm64-v8a/libmobiinfer.so": b"not-an-elf",
+                    "lib/arm64-v8a/libllama.so": _make_elf64_aarch64([0x4000], machine=62),
+                    "lib/arm64-v8a/libggml-htp-v81.so": _make_elf64_aarch64([0x4000]),
+                    "lib/arm64-v8a/libggml-htp-v85.so": _make_elf64_aarch64(
+                        [0x4000], machine=apk_check.EM_QDSP6
+                    ),
+                },
+            )
+            errors, _ = apk_check.validate_apk_packaging(apk)
+            self.assertEqual(len(errors), 4)
+            self.assertTrue(any("libggml-htp-v85.so" in e and "ELF32" in e for e in errors))
+
+    def test_corrupt_zip_entry_handled_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            apk = Path(td) / "corrupt-crc.apk"
+            with zipfile.ZipFile(apk, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("lib/arm64-v8a/libmobiinfer.so", _make_elf64_aarch64([0x4000]))
+                zf.writestr("lib/arm64-v8a/libllama.so", _make_elf64_aarch64([0x4000]))
+            # Flip a byte inside the compressed payload of the first entry to trigger CRC/zlib error.
+            raw = bytearray(apk.read_bytes())
+            # Local file header is 30 bytes + filename len (29 bytes for lib/arm64-v8a/libmobiinfer.so).
+            raw[60] ^= 0xFF
+            apk.write_bytes(bytes(raw))
+            errors, _ = apk_check.validate_apk_packaging(apk)
+            self.assertTrue(any("failed to read/decompress" in e for e in errors))
+
+
+if __name__ == "__main__":
+    unittest.main()

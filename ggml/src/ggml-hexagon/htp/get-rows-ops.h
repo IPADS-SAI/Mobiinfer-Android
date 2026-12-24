@@ -15,6 +15,7 @@ enum htp_get_rows_kernel_type {
     HTP_GET_ROWS_KERNEL_MEAN_POOL,
     HTP_GET_ROWS_KERNEL_EXPAND_ADD,
     HTP_GET_ROWS_KERNEL_TRANSPOSE,
+    HTP_GET_ROWS_KERNEL_HEAD_SPLIT_F16,
 };
 
 #define HTP_QSA_POOL_MAX_R          16u
@@ -44,10 +45,13 @@ struct htp_get_rows_kernel_params {
     float    pool_scale;
 };
 
-#define HTP_GET_ROWS_FLAG_EXPAND_PAR_ROWS (1u << 0)
-#define HTP_GET_ROWS_FLAG_TRANSPOSE_TILED (1u << 0)
-#define HTP_GET_ROWS_TRANSPOSE_MAX_MTILE  128u
-#define HTP_GET_ROWS_TRANSPOSE_DCHUNK     256u
+#define HTP_GET_ROWS_FLAG_EXPAND_PAR_ROWS    (1u << 0)
+#define HTP_GET_ROWS_FLAG_TRANSPOSE_TILED    (1u << 0)
+#define HTP_GET_ROWS_FLAG_HEAD_SPLIT_CONCAT  (1u << 0)
+#define HTP_GET_ROWS_TRANSPOSE_MAX_MTILE     128u
+#define HTP_GET_ROWS_TRANSPOSE_DCHUNK        256u
+#define HTP_GET_ROWS_HEAD_SPLIT_MAX_CHUNK    64u
+#define HTP_GET_ROWS_HEAD_SPLIT_MAX_HEADS    32u
 
 struct htp_get_rows_vtcm_layout {
     size_t total_bytes;
@@ -291,6 +295,64 @@ static inline void htp_get_rows_transpose_vtcm_layout_build(
     VTCM_LAYOUT_ALLOC(off, off_src0, L->src0_bytes_per_hvx * n_hvx);
     VTCM_LAYOUT_ALLOC(off, off_tmp,  L->tmp_bytes_per_hvx  * n_hvx);
     VTCM_LAYOUT_ALLOC(off, off_out,  L->out_bytes_per_hvx  * n_hvx);
+    L->total_bytes = off;
+}
+
+struct htp_get_rows_head_split_vtcm_layout {
+    size_t   total_bytes;
+    size_t   off_src1;
+    size_t   off_src0;
+    size_t   off_out;
+    size_t   off_tmp;
+
+    size_t   src1_bytes;
+    size_t   src0_row_padded;
+    size_t   src0_slot_bytes;
+    size_t   src0_bytes_per_hvx;
+    size_t   out_head_stride;
+    size_t   out_slot_bytes;
+    size_t   out_bytes_per_hvx;
+    size_t   tmp_bytes_per_hvx;
+    uint32_t m_chunk;
+};
+
+static inline void htp_get_rows_head_split_vtcm_layout_build(
+    struct htp_get_rows_head_split_vtcm_layout * L,
+    int src0_type,
+    uint32_t D,
+    uint32_t H,
+    uint32_t total_tasks,
+    int idx_type,
+    uint32_t m_chunk,
+    uint32_t n_hvx) {
+    memset(L, 0, sizeof(*L));
+
+    const size_t elem_size      = (idx_type == HTP_TYPE_I64) ? sizeof(int64_t) : sizeof(int32_t);
+    const size_t src1_raw_bytes = (size_t) total_tasks * elem_size;
+    const size_t src1_bytes     = ((src1_raw_bytes + 127u) & ~127u) + 128u;
+    const size_t src1_alloc     = (src1_bytes + 255u) & ~255u;
+
+    const size_t src0_row_bytes = htp_tensor_get_row_size(src0_type, D * H);
+    const size_t head_bytes     = (size_t) D * sizeof(uint16_t);
+
+    L->m_chunk            = m_chunk;
+    L->src1_bytes         = src1_bytes;
+    L->src0_row_padded    = (src0_row_bytes + 127u) & ~127u;
+    L->src0_slot_bytes    = (((size_t) m_chunk * L->src0_row_padded + 255u) & ~255u)
+                          + (src0_type == HTP_TYPE_Q8_0 ? 128u : 0u);
+    L->src0_bytes_per_hvx = 2u * L->src0_slot_bytes;
+    L->out_head_stride    = ((size_t) m_chunk * head_bytes + 127u) & ~127u;
+    L->out_slot_bytes     = ((size_t) H * L->out_head_stride + 255u) & ~255u;
+    L->out_bytes_per_hvx  = 2u * L->out_slot_bytes;
+    L->tmp_bytes_per_hvx  = (src0_type == HTP_TYPE_Q8_0)
+                            ? (((size_t) D * H * sizeof(float) + 255u) & ~255u)
+                            : 0u;
+
+    size_t off = 0;
+    VTCM_LAYOUT_ALLOC(off, off_src1, src1_alloc);
+    VTCM_LAYOUT_ALLOC(off, off_src0, L->src0_bytes_per_hvx * n_hvx);
+    VTCM_LAYOUT_ALLOC(off, off_out,  L->out_bytes_per_hvx  * n_hvx);
+    VTCM_LAYOUT_ALLOC(off, off_tmp,  L->tmp_bytes_per_hvx  * n_hvx);
     L->total_bytes = off;
 }
 

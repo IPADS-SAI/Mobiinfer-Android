@@ -19,7 +19,7 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
 
 # Curated offline host CTest regex (zero network/model downloads).
-DEFAULT_CTEST_REGEX='^test-(moe-|kv-|qwen4-|qwen35-|minicpm5-moe|paged-kv-|server-|htp-|opbuf-|hexagon-|context-runtime-config|sched-graph-cache|chunk-pager-|spec-|gdn-|sampling-248k-fast|dspark-shortlist|perf-timer-mid-decode-sync|android-env-guard|load-mode-params)'
+DEFAULT_CTEST_REGEX='^test-(chat$|moe-|kv-|qwen4-|qwen35-|minicpm5-moe|paged-kv-|server-|htp-|opbuf-|hexagon-|context-runtime-config|sched-graph-cache|chunk-pager-|spec-|gdn-|sampling-248k-fast|dspark-shortlist|perf-timer-mid-decode-sync|android-env-guard|load-mode-params|quant-int64-offsets)'
 
 TIERS=""
 DRY_RUN=0
@@ -254,6 +254,14 @@ resolve_objdump() {
 
 run_tier_l0() {
     if [[ "$SKIP_PYTHON" -eq 0 ]]; then
+        # The service helpers use Linux network ioctls. Model-backed runners
+        # and Android instrumentation remain opt-in (tests/moe-runtime.md).
+        if [[ "$(uname -s)" == Linux ]]; then
+            run_check L0 "runtime_service_protocol" \
+                "python3 -B tools/server/tests/runtime-services/check_protocol.py"
+        fi
+        run_check L0 "release_tag_guard" "bash scripts/test-release-tag-guard.sh"
+        run_check L0 "release_apk_guard" "python3 -B tools/imagegen/test_check_release_apk.py"
         run_check L0 "coexistence_unittest" \
             "cd bench/coexistence && python3 -B -m unittest -v test_mobiinfer.py"
         run_check L0 "coexistence_plan" \
@@ -268,6 +276,8 @@ run_tier_l0() {
             "python3 -B bench/accuracy/run_accuracy_bench.py self-test && python3 -B -m unittest -v bench/accuracy/test_accuracy_bench.py"
         run_check L0 "bench_speed_selftest" \
             "python3 -B bench/speed/run_speed_bench.py self-test && python3 -B -m unittest -v bench/speed/test_speed_bench.py"
+        run_check L0 "bench_t2i_selftest" \
+            "python3 -B bench/t2i/run_t2i_bench.py --self-test && python3 -B -m unittest -v bench/t2i/test_t2i_bench.py"
     else
         record_result L0 "offline_python_and_shell" "skipped" "0" "" "--skip-python"
     fi

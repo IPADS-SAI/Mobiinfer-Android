@@ -1108,7 +1108,8 @@ struct common_speculative_io_adaptive_state {
                     t_miss_ema = reanchor ? tm : ((1.0f - alpha) * t_miss_ema + alpha * tm);
                 }
                 if (valid_draft_ms) {
-                    if (t_draft_cnt == 0 || reanchor) {
+                    const bool draft_reanchor = (t_draft_cnt <= 2u && obs.draft_ms < 0.5f * t_draft_ms_ema);
+                    if (t_draft_cnt == 0 || reanchor || draft_reanchor) {
                         t_draft_ms_ema = obs.draft_ms;
                     } else {
                         t_draft_ms_ema = (1.0f - alpha) * t_draft_ms_ema + alpha * obs.draft_ms;
@@ -1141,7 +1142,8 @@ struct common_speculative_io_adaptive_state {
                         t_base_ema  = (1.0f - alpha) * t_base_ema  + alpha * tb;
                     }
                     if (t_comp_raw >= 5.0f && kv >= 0 && kv <= COMMON_SPEC_IO_ADAPTIVE_MAX_K) {
-                        if (obs_comp_cnt[kv] == 0) {
+                        const bool comp_reanchor = (obs_comp_cnt[kv] <= 2u && t_comp_obs < 0.6f * obs_comp_ms_ema[kv]);
+                        if (obs_comp_cnt[kv] == 0 || comp_reanchor) {
                             obs_comp_ms_ema[kv] = t_comp_obs;
                         } else {
                             obs_comp_ms_ema[kv] = (1.0f - alpha) * obs_comp_ms_ema[kv] + alpha * t_comp_obs;
@@ -1295,4 +1297,125 @@ inline common_speculative_step_plan common_speculative_plan_step_io_adaptive(
         plan.p_min_ext  = 0.0f;
     }
     return plan;
+}
+
+// -----------------------------------------------------------------------------
+// Per-Step Draft Confidence Cutoff for CLSM-DFlash (draft-dspine)
+// -----------------------------------------------------------------------------
+//
+// Given per-slot top-1 probabilities p_0..p_{K-1} (normalized over the selector's
+// top-k candidates) and an IO-adaptive ceiling n_cap, truncates the draft chain at
+// the first slot i >= min_keep where p_i < p_min_tok OR prod_{j<=i} p_j < p_min_cum.
+//
+// Key invariants:
+//   - 100% mathematically lossless: only shortens the verify batch on uncertain steps.
+//   - Always keeps at least min(lim, max(1, min_keep)) tokens so high-confidence runs
+//     propose up to full n_cap while uncertain prose trims rejected tail rows.
+//   - Non-finite or out-of-range probabilities fall back safely to full lim.
+struct common_speculative_dspine_conf_config {
+    float   p_min_tok    = 0.25f; // LLAMA_DSPINE_CONF_MIN_P         (0 = disabled)
+    float   p_min_cum    = 0.15f; // LLAMA_DSPINE_CONF_MIN_CUM       (0 = disabled)
+    int32_t min_keep     = 2;     // LLAMA_DSPINE_CONF_MIN_KEEP      (>= 1)
+    float   bypass_p_geo = 0.78f; // LLAMA_DSPINE_CONF_BYPASS_P_GEO  (0 = never bypass on high-AL streaks)
+};
+
+struct common_speculative_dspine_conf_stats {
+    uint64_t n_calls     = 0;
+    uint64_t n_truncated = 0;
+    uint64_t sum_k_in    = 0;
+    uint64_t sum_k_out   = 0;
+
+    void record(int32_t k_in, int32_t k_out) {
+        if (k_in <= 0) {
+            return;
+        }
+        ++n_calls;
+        if (k_out < k_in) {
+            ++n_truncated;
+        }
+        sum_k_in  += static_cast<uint64_t>(k_in);
+        sum_k_out += static_cast<uint64_t>(std::max<int32_t>(0, k_out));
+    }
+
+    double avg_k_in() const {
+        return n_calls > 0 ? static_cast<double>(sum_k_in) / static_cast<double>(n_calls) : 0.0;
+    }
+
+    double avg_k_out() const {
+        return n_calls > 0 ? static_cast<double>(sum_k_out) / static_cast<double>(n_calls) : 0.0;
+    }
+
+    double rows_saved_ratio() const {
+        if (sum_k_in == 0) {
+            return 0.0;
+        }
+        return static_cast<double>(sum_k_in - sum_k_out) / static_cast<double>(sum_k_in);
+    }
+};
+
+template <typename Lookup>
+inline common_speculative_dspine_conf_config common_speculative_dspine_conf_apply_lookup(
+        common_speculative_dspine_conf_config cfg, const Lookup & lookup) {
+    float fv = 0.0f;
+    if (common_runtime_config::parse_f32_env(lookup("LLAMA_DSPINE_CONF_MIN_P"), fv) &&
+        fv >= 0.0f && fv <= 1.0f) {
+        cfg.p_min_tok = fv;
+    }
+    if (common_runtime_config::parse_f32_env(lookup("LLAMA_DSPINE_CONF_MIN_CUM"), fv) &&
+        fv >= 0.0f && fv <= 1.0f) {
+        cfg.p_min_cum = fv;
+    }
+    int32_t iv = 0;
+    if (common_runtime_config::parse_i32_env(lookup("LLAMA_DSPINE_CONF_MIN_KEEP"), iv) && iv >= 1) {
+        cfg.min_keep = std::min<int32_t>(iv, COMMON_SPEC_ADAPTIVE_LEN_MAX_CAP);
+    }
+    if (common_runtime_config::parse_f32_env(lookup("LLAMA_DSPINE_CONF_BYPASS_P_GEO"), fv) &&
+        fv >= 0.0f && fv <= 1.0f) {
+        cfg.bypass_p_geo = fv;
+    }
+    return cfg;
+}
+
+inline common_speculative_dspine_conf_config common_speculative_dspine_conf_apply_env(
+        common_speculative_dspine_conf_config cfg) {
+    return common_speculative_dspine_conf_apply_lookup(cfg, common_runtime_config::raw_env);
+}
+
+inline int32_t common_speculative_dspine_conf_truncate(
+        const common_speculative_dspine_conf_config & cfg,
+        const float * probs,
+        int32_t n_out,
+        int32_t n_cap,
+        float   obs_p_geo = -1.0f) {
+    const int32_t lim = std::min<int32_t>(n_out, n_cap);
+    if (lim <= 0) {
+        return 0;
+    }
+    if (std::isfinite(cfg.bypass_p_geo) && cfg.bypass_p_geo > 0.0f &&
+        std::isfinite(obs_p_geo) && obs_p_geo >= cfg.bypass_p_geo) {
+        return lim;
+    }
+    const float p_tok_thr = (std::isfinite(cfg.p_min_tok) && cfg.p_min_tok > 0.0f) ? cfg.p_min_tok : 0.0f;
+    const float p_cum_thr = (std::isfinite(cfg.p_min_cum) && cfg.p_min_cum > 0.0f) ? cfg.p_min_cum : 0.0f;
+    if (probs == nullptr || (p_tok_thr <= 0.0f && p_cum_thr <= 0.0f)) {
+        return lim;
+    }
+
+    const int32_t keep_floor = std::min<int32_t>(lim, std::max<int32_t>(1, cfg.min_keep));
+    float cum_p = 1.0f;
+    for (int32_t i = 0; i < lim; ++i) {
+        const float raw = probs[i];
+        if (!std::isfinite(raw) || raw < -1e-4f || raw > 1.0f + 1e-4f) {
+            return lim;
+        }
+        const float p = std::min(1.0f, std::max(0.0f, raw));
+        cum_p *= p;
+        if (i >= keep_floor) {
+            if ((p_tok_thr > 0.0f && p < p_tok_thr) ||
+                (p_cum_thr > 0.0f && cum_p < p_cum_thr)) {
+                return i;
+            }
+        }
+    }
+    return lim;
 }

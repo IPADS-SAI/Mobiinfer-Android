@@ -100,6 +100,10 @@ LLAMA_API size_t   llama_moe_restore_window_slabs(struct llama_context * ctx, si
 LLAMA_API int64_t  llama_moe_pressure_step(struct llama_context * ctx, int32_t low_mb,
                                            int32_t high_mb, int32_t need_mb, int32_t cooldown_ms);
 
+// Set whether the context outputs post-norm embeddings only for tokens with batch.logits != 0
+// (unlike llama_set_embeddings, this does NOT force output_all = true across intermediate prefill chunks).
+LLAMA_API void llama_set_embeddings_masked(struct llama_context * ctx, bool value);
+
 //
 // pre-norm embeddings (hidden state before the final output norm)
 //
@@ -303,6 +307,8 @@ LLAMA_API uint32_t        llama_model_target_layer_ids_n(const struct llama_mode
 // DSpine2 (CLSM + QSP-Bridge + CausalTailCorrector) draft execution API
 //
 LLAMA_API bool    llama_model_is_dspine          (const struct llama_model * model);
+LLAMA_API bool    llama_model_dspine_has_selector(const struct llama_model * model);
+LLAMA_API bool    llama_model_dspine_has_minitail(const struct llama_model * model);
 LLAMA_API int32_t llama_model_dspine_num_proposals(const struct llama_model * model);
 LLAMA_API const int32_t * llama_model_dspine_qsa_target_layers(const struct llama_model * model, uint32_t * out_n);
 LLAMA_API const int32_t * llama_model_dspine_gdn_target_layers(const struct llama_model * model, uint32_t * out_n);
@@ -316,6 +322,7 @@ struct llama_dspine_step_input {
     bool         valid_prev     = true;
     int32_t      tail_steps     = -1;    // -1 = model default (num_proposals); 0..num_proposals overrides tail walk
     bool         no_bridge      = false; // ablation knob: bypass inter-layer QSP-Bridge hops
+    bool         no_selector    = false; // ablation knob: bypass DFlash2 Markov selector walk
     int32_t      pass1_topk     = 0;     // 0 = model default (1024)
     bool         capture_debug  = false; // also copy back h_raw [7*H] and p1_logits [7*V]
 
@@ -347,6 +354,10 @@ LLAMA_API int32_t llama_dspine_draft_step(
 // Debug parity readback (valid after llama_dspine_draft_step with inp->capture_debug = true)
 LLAMA_API const float * llama_dspine_get_debug_h_raw    (const struct llama_context * ctx_dft, size_t * out_n);
 LLAMA_API const float * llama_dspine_get_debug_p1_logits(const struct llama_context * ctx_dft, size_t * out_n);
+
+// Per-slot top-1 selector probabilities from the most recent llama_dspine_draft_step()
+// (normalized over the top-k selector candidates; 1.0f fallback when selector is bypassed).
+LLAMA_API const float * llama_dspine_get_last_probs     (const struct llama_context * ctx_dft, size_t * out_n);
 
 // Target QSA indexer top-k cell index capture (for DSpine2 long-context L_c > 2048 CLSM QSA readers).
 // When enabled on target QSA layers (e.g. 23, 27, 31, 35, 39), captures the sparse indexer top-k

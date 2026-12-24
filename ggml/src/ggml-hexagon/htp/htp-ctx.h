@@ -73,6 +73,7 @@ struct htp_ops_context {
         const struct htp_tensor * dst;
         const struct htp_tensor * dsts[HTP_OP_MAX_OUTPUTS];
     };
+#define HTP_OPS_CONTEXT_HAS_DSTS 1
 
     // TODO convert these to an array
     struct htp_spad src0_spad;

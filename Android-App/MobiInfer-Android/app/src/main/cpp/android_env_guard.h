@@ -386,4 +386,27 @@ inline std::string android_bridge_prop_to_env(const char * prop, const char * en
     return android_bridge_prop_value_to_env(env_name, android_prop_get(prop));
 }
 
+// One-time process-init helper for KMP_AFFINITY on Android:
+// Heterogeneous big.LITTLE Android SoCs (e.g. SM8250, SM8850, SM8850P) can
+// abort inside libomp's __kmp_aux_affinity_initialize during topology probing.
+// Defaults KMP_AFFINITY=disabled on all Android devices unless explicitly
+// overridden via `debug.mobiinfer.kmp_affinity` (or a pre-existing non-empty
+// KMP_AFFINITY env value). Passing "unset" clears KMP_AFFINITY.
+inline std::string android_apply_kmp_affinity_init_value(const std::string & prop_value) {
+    if (!prop_value.empty()) {
+        if (prop_value == "unset") {
+            ::unsetenv("KMP_AFFINITY");
+            return "(unset)";
+        }
+        ::setenv("KMP_AFFINITY", prop_value.c_str(), 1);
+        return prop_value;
+    }
+    const char * existing = android_env_get("KMP_AFFINITY");
+    if (existing != nullptr && *existing != '\0') {
+        return std::string(existing);
+    }
+    ::setenv("KMP_AFFINITY", "disabled", 1);
+    return "disabled";
+}
+
 } // namespace mobiinfer

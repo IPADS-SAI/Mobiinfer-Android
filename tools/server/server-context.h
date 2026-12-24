@@ -70,6 +70,7 @@ struct server_context_meta {
 struct server_deferred_mmproj_config {
     std::string path;
     bool        use_gpu          = true;
+    bool        warmup           = true;
     bool        allow_image      = true;
     bool        allow_audio      = false;
     int         image_min_tokens = -1;
@@ -124,6 +125,9 @@ struct server_context {
 
     // wake an idle worker loop iteration so update_slots() runs on the owner thread
     void wakeup();
+
+    // wake all waiting response readers so stopping HTTP handlers can check should_stop() immediately
+    void wakeup_responses();
 
     // get the underlaying llama_context, can return nullptr if sleeping
     // not thread-safe, should only be used from the main thread

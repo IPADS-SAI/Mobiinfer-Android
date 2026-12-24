@@ -117,7 +117,7 @@ struct htp_mm_context {
          const void * restrict vy0, const void * restrict vy1, uint32_t valid_rows,
          const float * restrict sz0, const float * restrict sz1);
 
-    // Optional 4-row tiled dot (Q2_K, Q3_K, Q4_0, Q4_1/Q4_K, Q5_K, Q6_K): reuses weight unpack across four activation rows.
+    // Optional 4-row tiled dot (Q2_K, Q3_K, IQ3_XXS, Q4_0, IQ4_NL, Q4_1/Q4_K, Q5_K, Q6_K, Q8_0): reuses weight unpack across four activation rows.
     // Default is NULL, in which case the 32x2 + 32x1 path is used.
     // use_32x4_for_3 controls whether a 3-row remainder dispatches to 32x4 with a dummy 4th row
     // (faster on Q4_0/Q4_K/Q5_K) or falls through to 32x2 + 32x1 (faster on Q2_K/Q3_K/Q6_K).
@@ -3393,10 +3393,47 @@ static int hvx_mm_init_tiled_vec_dot(struct htp_mm_context * mmctx, enum htp_dat
             mmctx->vec_dot_32x1 = tiled_vec_dot_q2_0_32x1;
             mmctx->vec_dot_32x2 = tiled_vec_dot_q2_0_32x2;
             return 0;
+        case HTP_TYPE_IQ2_NL:
+            mmctx->type           = "iq2nl_tiled-f32";
+            mmctx->vec_dot_32x1   = tiled_vec_dot_iq2_nl_32x1;
+            mmctx->vec_dot_32x2   = tiled_vec_dot_iq2_nl_32x2;
+            mmctx->vec_dot_32x4   = enable_32x4 ? tiled_vec_dot_iq2_nl_32x4 : NULL;
+            mmctx->use_32x4_for_3 = enable_32x4;
+            return 0;
+        case HTP_TYPE_IQ3_NL:
+            mmctx->type           = "iq3nl_tiled-f32";
+            mmctx->vec_dot_32x1   = tiled_vec_dot_iq3_nl_32x1;
+            mmctx->vec_dot_32x2   = tiled_vec_dot_iq3_nl_32x2;
+            mmctx->vec_dot_32x4   = enable_32x4 ? tiled_vec_dot_iq3_nl_32x4 : NULL;
+            mmctx->use_32x4_for_3 = enable_32x4;
+            return 0;
+        case HTP_TYPE_IQ2_NL_G16:
+            mmctx->type           = "iq2nlg16_tiled-f32";
+            mmctx->vec_dot_32x1   = tiled_vec_dot_iq2_nl_g16_32x1;
+            mmctx->vec_dot_32x2   = tiled_vec_dot_iq2_nl_g16_32x2;
+            mmctx->vec_dot_32x4   = enable_32x4 ? tiled_vec_dot_iq2_nl_g16_32x4 : NULL;
+            mmctx->use_32x4_for_3 = enable_32x4;
+            return 0;
+        case HTP_TYPE_IQ3_NL_G16:
+            mmctx->type           = "iq3nlg16_tiled-f32";
+            mmctx->vec_dot_32x1   = tiled_vec_dot_iq3_nl_g16_32x1;
+            mmctx->vec_dot_32x2   = tiled_vec_dot_iq3_nl_g16_32x2;
+            mmctx->vec_dot_32x4   = enable_32x4 ? tiled_vec_dot_iq3_nl_g16_32x4 : NULL;
+            mmctx->use_32x4_for_3 = enable_32x4;
+            return 0;
+        case HTP_TYPE_IQ5_NL_G16:
+            mmctx->type           = "iq5nlg16_tiled-f32";
+            mmctx->vec_dot_32x1   = tiled_vec_dot_iq5_nl_g16_32x1;
+            mmctx->vec_dot_32x2   = tiled_vec_dot_iq5_nl_g16_32x2;
+            mmctx->vec_dot_32x4   = enable_32x4 ? tiled_vec_dot_iq5_nl_g16_32x4 : NULL;
+            mmctx->use_32x4_for_3 = enable_32x4;
+            return 0;
         case HTP_TYPE_IQ4_NL:
-            mmctx->type         = "iq4nl_tiled-f32";
-            mmctx->vec_dot_32x1 = tiled_vec_dot_iq4nl_32x1;
-            mmctx->vec_dot_32x2 = tiled_vec_dot_iq4nl_32x2;
+            mmctx->type           = "iq4nl_tiled-f32";
+            mmctx->vec_dot_32x1   = tiled_vec_dot_iq4nl_32x1;
+            mmctx->vec_dot_32x2   = tiled_vec_dot_iq4nl_32x2;
+            mmctx->vec_dot_32x4   = enable_32x4 ? tiled_vec_dot_iq4nl_32x4 : NULL;
+            mmctx->use_32x4_for_3 = enable_32x4;
             return 0;
         case HTP_TYPE_MXFP4:
             mmctx->type         = "mxfp4_tiled-f32";
@@ -3560,6 +3597,9 @@ static int hvx_mm_matmul(struct htp_ops_context * octx) {
     mmctx->act = act;
     const bool is_swiglu_mm = (octx->op == HTP_OP_MUL_MAT && octx->op_params[15] == HTP_MM_VARIANT_SWIGLU_MM);
     const bool is_sigmoid   = (octx->op == HTP_OP_MUL_MAT && octx->op_params[15] == HTP_MM_VARIANT_SIGMOID);
+    if (octx->op_params[15] == HTP_MM_VARIANT_GELU) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
     const struct htp_tensor * restrict act_up = is_swiglu_mm ? octx->src[3] : NULL;
     mmctx->act_up = act_up;
 
@@ -3947,7 +3987,11 @@ static void transfer_output_chunk_worker_fn(const htp_thread_t * th, unsigned in
 
         float        *dst      = st->dst      + chunk_idx * st->dst_stride;
         const float  *src2     = st->src2     ? (st->src2     + chunk_idx * st->src2_stride) : NULL;
-        transfer_output_chunk_fp16_to_fp32(dst, src2, st->vtcm_src, chunk_idx, chunk_size, st->n_cols, st->dst_stride, st->src2_stride, st->dst_cols);
+        if (st->apply_gelu) {
+            transfer_output_chunk_fp16_to_fp32_col_chunk_gelu(dst, src2, st->vtcm_src, chunk_idx, chunk_size, st->n_cols, st->n_cols, st->dst_stride, st->src2_stride, st->dst_cols);
+        } else {
+            transfer_output_chunk_fp16_to_fp32(dst, src2, st->vtcm_src, chunk_idx, chunk_size, st->n_cols, st->dst_stride, st->src2_stride, st->dst_cols);
+        }
     }
 
     htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_O_PROC, start_chunk_idx);
@@ -4561,6 +4605,11 @@ static inline tiled_dequant_task_fn_t hmx_get_dequant_worker_fn(int weight_type,
         case HTP_TYPE_IQ3_XXS: return dequantize_tiled_weight_to_fp16_task_iq3_xxs;
         case HTP_TYPE_Q1_0:   return dequantize_tiled_weight_to_fp16_task_q1_0;
         case HTP_TYPE_Q2_0:   return dequantize_tiled_weight_to_fp16_task_q2_0;
+        case HTP_TYPE_IQ2_NL:     return dequantize_tiled_weight_to_fp16_task_iq2_nl;
+        case HTP_TYPE_IQ3_NL:     return dequantize_tiled_weight_to_fp16_task_iq3_nl;
+        case HTP_TYPE_IQ2_NL_G16: return dequantize_tiled_weight_to_fp16_task_iq2_nl_g16;
+        case HTP_TYPE_IQ3_NL_G16: return dequantize_tiled_weight_to_fp16_task_iq3_nl_g16;
+        case HTP_TYPE_IQ5_NL_G16: return dequantize_tiled_weight_to_fp16_task_iq5_nl_g16;
         case HTP_TYPE_F16:    return is_tiled ? NULL : convert_f16_weight_to_fp16_tiles_task;
         case HTP_TYPE_BF16:   return convert_bf16_weight_to_fp16_tiles_task;
         case HTP_TYPE_F32:    return quantize_f32_weight_to_fp16_tiles_task;
@@ -4621,6 +4670,7 @@ typedef struct {
     uint32_t                  src2_stride;
     uint32_t                  dst_cols;
     struct fastdiv_values     n_hvx_div;
+    bool                      apply_gelu;
 } output_transfer_col_chunk_state_t;
 
 static void transfer_output_chunk_col_chunk_worker_fn(const htp_thread_t * th, unsigned int n, unsigned int i, void *data) {
@@ -4647,17 +4697,24 @@ static void transfer_output_chunk_col_chunk_worker_fn(const htp_thread_t * th, u
 
     int chunk_dst_cols = (int)st->dst_cols - (int)c_first;
     if (chunk_dst_cols > 0) {
-        transfer_output_chunk_fp16_to_fp32_col_chunk(
-            dst, src2, vtcm_src, 0, st->n_rows, c_len, st->n_cols,
-            st->dst_stride, st->src2_stride, (uint32_t)chunk_dst_cols
-        );
+        if (st->apply_gelu) {
+            transfer_output_chunk_fp16_to_fp32_col_chunk_gelu(
+                dst, src2, vtcm_src, 0, st->n_rows, c_len, st->n_cols,
+                st->dst_stride, st->src2_stride, (uint32_t)chunk_dst_cols
+            );
+        } else {
+            transfer_output_chunk_fp16_to_fp32_col_chunk(
+                dst, src2, vtcm_src, 0, st->n_rows, c_len, st->n_cols,
+                st->dst_stride, st->src2_stride, (uint32_t)chunk_dst_cols
+            );
+        }
     }
 
     htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_O_PROC, c_first);
 }
 
-static void transfer_output_chunk_threaded(struct htp_context *ctx, float *dst, const float *src2, const __fp16 *vtcm_src,
-                                              int n_rows, int n_cols, int dst_stride, uint32_t src2_stride, int dst_cols, int n_hvx) {
+static void transfer_output_chunk_threaded_ex(struct htp_context *ctx, float *dst, const float *src2, const __fp16 *vtcm_src,
+                                              int n_rows, int n_cols, int dst_stride, uint32_t src2_stride, int dst_cols, int n_hvx, bool apply_gelu) {
     if (n_rows <= 0) return;
 
     uint32_t n_blocks = hmx_ceil_div((uint32_t) n_cols, 32);
@@ -4673,6 +4730,7 @@ static void transfer_output_chunk_threaded(struct htp_context *ctx, float *dst, 
         col_state.src2_stride = src2_stride;
         col_state.dst_cols = (uint32_t)dst_cols;
         col_state.n_hvx_div = n_hvx_div;
+        col_state.apply_gelu = apply_gelu;
 
         work_queue_run(ctx->hvx_queue, transfer_output_chunk_col_chunk_worker_fn, &col_state, n_hvx);
         return;
@@ -4695,8 +4753,14 @@ static void transfer_output_chunk_threaded(struct htp_context *ctx, float *dst, 
     state.dst_stride        = dst_stride;
     state.src2_stride       = src2_stride;
     state.dst_cols          = dst_cols;
+    state.apply_gelu        = apply_gelu;
 
     work_queue_run(ctx->hvx_queue, transfer_output_chunk_worker_fn, &state, actual_hvx);
+}
+
+static inline void transfer_output_chunk_threaded(struct htp_context *ctx, float *dst, const float *src2, const __fp16 *vtcm_src,
+                                                  int n_rows, int n_cols, int dst_stride, uint32_t src2_stride, int dst_cols, int n_hvx) {
+    transfer_output_chunk_threaded_ex(ctx, dst, src2, vtcm_src, n_rows, n_cols, dst_stride, src2_stride, dst_cols, n_hvx, false);
 }
 
 struct activation_transfer_params {
@@ -4997,17 +5061,127 @@ static void transfer_activation_swiglu_worker_fn(const htp_thread_t * th, unsign
     }
 }
 
+typedef struct {
+    __fp16 *   dst;
+    dma_addr_t gate_addr;
+    dma_addr_t up_addr;
+    uint8_t *  vtcm_scratch;
+    size_t     th_scratch_bytes;
+    uint32_t   n_rows;
+    uint32_t   n_k_tiles;
+    uint32_t   k_tiles_per_hvx;
+    uint32_t   gate_stride_bytes;
+    uint32_t   up_stride_bytes;
+} activation_swiglu_kchunk_dma_state_t;
+
+static void transfer_activation_swiglu_kchunk_dma_worker_fn(const htp_thread_t * th, unsigned int n, unsigned int i, void * data) {
+    (void) n;
+    const activation_swiglu_kchunk_dma_state_t * st = (const activation_swiglu_kchunk_dma_state_t *) data;
+    const uint32_t kt0 = i * st->k_tiles_per_hvx;
+    const uint32_t kt1 = MIN(kt0 + st->k_tiles_per_hvx, st->n_k_tiles);
+    if (kt0 >= kt1) {
+        return;
+    }
+    const uint32_t n_kt       = kt1 - kt0;
+    const uint32_t n_rows     = st->n_rows;
+    const size_t   slice_b    = (size_t) n_kt * 32u * sizeof(float); // 128B aligned
+    const size_t   tensor_b   = (size_t) n_rows * slice_b;
+    uint8_t *      vtcm_g     = st->vtcm_scratch + (size_t) i * st->th_scratch_bytes;
+    uint8_t *      vtcm_u     = vtcm_g + tensor_b;
+    const size_t   k_byte_off = (size_t) kt0 * 32u * sizeof(float);
+
+    dma_queue * dma_q = th->dma_q;
+    dma_queue_push(dma_q, dma_make_data(vtcm_g, st->gate_addr + k_byte_off),
+                   slice_b, st->gate_stride_bytes, slice_b, n_rows);
+    dma_queue_push(dma_q, dma_make_data(vtcm_u, st->up_addr + k_byte_off),
+                   slice_b, st->up_stride_bytes, slice_b, n_rows);
+    dma_queue_pop(dma_q);
+    dma_queue_pop(dma_q);
+
+    const uint32_t n_k_tiles    = st->n_k_tiles;
+    const uint32_t tile_vstride = HTP_MM_HMX_TILE_N_ELMS / 64u;
+    const uint32_t n_pairs      = HTP_MM_HMX_TILE_N_ROWS / 2u;
+    const uint32_t total_pairs  = hmx_ceil_div((int) n_rows, HTP_MM_HMX_TILE_N_ROWS) * n_pairs;
+    const uint32_t slice_floats = n_kt * 32u;
+    const float *  g_base       = (const float *) vtcm_g;
+    const float *  u_base       = (const float *) vtcm_u;
+
+    for (uint32_t p = 0u; p < total_pairs; ++p) {
+        const uint32_t r     = p * 2u;
+        const uint32_t r0    = r / HTP_MM_HMX_TILE_N_ROWS;
+        const uint32_t r1    = r % HTP_MM_HMX_TILE_N_ROWS;
+        const bool     r0_ok = (r < n_rows);
+        const bool     r1_ok = (r + 1u < n_rows);
+        HVX_Vector * restrict tile_ptr =
+            (HVX_Vector *) (st->dst + (size_t) r0 * n_k_tiles * HTP_MM_HMX_TILE_N_ELMS) +
+            (r1 / 2u) + (size_t) kt0 * tile_vstride;
+
+        if (r0_ok && r1_ok) {
+            transfer_activation_row_pair_fp32_swiglu_main(
+                tile_ptr, tile_vstride,
+                g_base + (size_t) r * slice_floats,
+                u_base + (size_t) r * slice_floats,
+                g_base + (size_t) (r + 1u) * slice_floats,
+                u_base + (size_t) (r + 1u) * slice_floats,
+                n_kt);
+        } else if (r0_ok) {
+            transfer_activation_row_pair_fp32_swiglu_single(
+                tile_ptr, tile_vstride,
+                g_base + (size_t) r * slice_floats,
+                u_base + (size_t) r * slice_floats,
+                n_kt, true);
+        } else {
+            const HVX_Vector v_zero = Q6_V_vzero();
+            for (uint32_t c0 = 0u; c0 < n_kt; ++c0) {
+                *tile_ptr = v_zero;
+                tile_ptr += tile_vstride;
+            }
+        }
+    }
+}
+
 static void transfer_activation_chunk_swiglu_threaded(
         struct htp_context * ctx,
         __fp16 * dst,
-        const float * gate_ptr,
-        const float * up_ptr,
+        dma_addr_t gate_addr,
+        dma_addr_t up_addr,
+        void * vtcm_scratch,
+        size_t vtcm_scratch_bytes,
         uint32_t n_rows,
         uint32_t k_block,
         uint32_t gate_stride,
         uint32_t up_stride,
         uint32_t k_valid,
         uint32_t n_hvx) {
+    // Fast K-chunked VTCM-DMA path: splits k_tiles across all n_hvx threads (full 8-thread
+    // utilization even for small M like M=1..7) and pulls gate/up via 2D DMA into vtcm_scratch
+    // instead of unbuffered HVX L2 loads.
+    if (vtcm_scratch != NULL && n_hvx > 1u && n_rows > 0u && n_rows <= 32u &&
+        k_valid == k_block && (k_block & 31u) == 0u) {
+        const uint32_t n_k_tiles       = k_block / 32u;
+        const uint32_t n_tasks         = MIN(n_hvx, n_k_tiles);
+        const uint32_t k_tiles_per_hvx = (n_k_tiles + n_tasks - 1u) / n_tasks;
+        const size_t   th_bytes        = hex_align_up(2u * (size_t) n_rows * (size_t) k_tiles_per_hvx * 32u * sizeof(float), 128);
+        if ((size_t) n_tasks * th_bytes <= vtcm_scratch_bytes) {
+            activation_swiglu_kchunk_dma_state_t dst_st = {
+                .dst               = dst,
+                .gate_addr         = gate_addr,
+                .up_addr           = up_addr,
+                .vtcm_scratch      = (uint8_t *) vtcm_scratch,
+                .th_scratch_bytes  = th_bytes,
+                .n_rows            = n_rows,
+                .n_k_tiles         = n_k_tiles,
+                .k_tiles_per_hvx   = k_tiles_per_hvx,
+                .gate_stride_bytes = gate_stride * (uint32_t) sizeof(float),
+                .up_stride_bytes   = up_stride * (uint32_t) sizeof(float),
+            };
+            work_queue_run(ctx->hvx_queue, transfer_activation_swiglu_kchunk_dma_worker_fn, &dst_st, n_tasks);
+            return;
+        }
+    }
+
+    const float * gate_ptr = (const float *) (uintptr_t) gate_addr;
+    const float * up_ptr   = (const float *) (uintptr_t) up_addr;
     const uint32_t total_pairs = hmx_ceil_div((int) n_rows, HTP_MM_HMX_TILE_N_ROWS) * (HTP_MM_HMX_TILE_N_ROWS / 2u);
     const uint32_t n_tasks = MIN(n_hvx, total_pairs);
     activation_swiglu_transfer_state_t st = {
@@ -5028,13 +5202,13 @@ static void transfer_activation_chunk_swiglu_threaded(
     }
 }
 
-// Stage-2 >=10 MiB VTCM (v85) bootstrap prologue: cap the first column chunk (nc0) on
+// Stage-2 >=8 MiB VTCM (v81/v85) bootstrap prologue: cap the first column chunk (nc0) on
 // large-K narrow-M pipelined HMX matmuls so A0 finishes DMA during activation prep and
 // wakes HMX early (and splits 1-chunk serial ops into 2 overlapped chunks), while keeping
-// all steady-state chunks at full n_chunk. Strictly no-op on <=8 MiB VTCM (v73..v81).
+// all steady-state chunks at full n_chunk. Strictly no-op on <8 MiB VTCM (v73..v79).
 static inline size_t hmx_choose_nc0_cols(size_t n, size_t n_chunk_cols, int m, int k, size_t vtcm_budget) {
     const size_t full0 = hex_smin(n, n_chunk_cols);
-    if (vtcm_budget < 10u * 1024u * 1024u || m > 32 || k < 2048 || n_chunk_cols < 512u || n < 512u) {
+    if (vtcm_budget < 8u * 1024u * 1024u || m > 32 || k < 2048 || n_chunk_cols < 512u || n < 512u) {
         return full0;
     }
     if (n <= n_chunk_cols) {
@@ -5081,7 +5255,8 @@ static int hmx_mm_2d_f32_ex(struct htp_context *ctx,
                                   const struct fastdiv_values * k_div,
                                   int tile_size,
                                   int aligned_tile_size,
-                                  int vtcm_size) {
+                                  int vtcm_size,
+                                  bool apply_gelu) {
     struct htp_thread_trace * tr = &ctx->trace[0];
     htp_trace_event_start(tr, HTP_TRACE_EVT_INIT, 0);
 
@@ -5161,7 +5336,7 @@ static int hmx_mm_2d_f32_ex(struct htp_context *ctx,
         return 0;
     }
 
-    const int overlap_min_k = (vtcm_budget >= 10u * 1024u * 1024u) ? 2048 : 8192;
+    const int overlap_min_k = (vtcm_budget >= 8u * 1024u * 1024u) ? 2048 : 8192;
 
     if (pipeline) {
         // --- Asynchronous Pipelined Loop ---
@@ -5182,8 +5357,12 @@ static int hmx_mm_2d_f32_ex(struct htp_context *ctx,
 
         const size_t min_act_f32_bytes = hex_align_up((size_t) act_hvx * HTP_MM_DMA_ACT_MULTIPLIER * (size_t) k * sizeof(float), 128);
         const size_t scratch_act_bytes = L.scratch_bytes[0] + L.scratch_bytes[1];
-        // Overlap A0 via hmx_queue when K >= 8192 (<=8 MiB VTCM) or K >= 2048 (>=10 MiB VTCM).
-        const bool   overlap_act_weight = (ctx->hmx_queue != NULL) && (n > 0) && (k >= overlap_min_k) && (scratch_act_bytes >= min_act_f32_bytes);
+        // Overlap A0 via hmx_queue when K >= 2048 (>=8 MiB VTCM) or K >= 8192 (<8 MiB VTCM).
+        // SwiGLU activation transfer (act_up_dma_addr != 0) stages gate/up in vtcm_scratch0
+        // (disjoint from vtcm_weight_raw[0] fetched by a0_fetch_job) when it fits, or reads directly,
+        // so it overlaps A0 DMA unconditionally without requiring scratch_act_bytes >= min_act_f32_bytes.
+        const bool   overlap_act_weight = (ctx->hmx_queue != NULL) && (n > 0) && (k >= overlap_min_k) &&
+                                          ((act_up_dma_addr != 0) || (scratch_act_bytes >= min_act_f32_bytes));
 
         for (size_t mr = 0; mr < m; mr += m_chunk_n_rows) {
             const size_t n_rows = hex_smin(m - mr, m_chunk_n_rows);
@@ -5204,10 +5383,12 @@ static int hmx_mm_2d_f32_ex(struct htp_context *ctx,
             }
 
             if (act_up_dma_addr != 0) {
+                // vtcm_scratch0 is disjoint from vtcm_weight_raw[0] (used by a0_fetch_job) and vtcm_f16_act.
                 transfer_activation_chunk_swiglu_threaded(
                     ctx, vtcm_f16_act,
-                    (const float *) (uintptr_t) (act_dma_addr    + (size_t) mr * act_stride    * sizeof(float)),
-                    (const float *) (uintptr_t) (act_up_dma_addr + (size_t) mr * act_up_stride * sizeof(float)),
+                    act_dma_addr    + (size_t) mr * act_stride    * sizeof(float),
+                    act_up_dma_addr + (size_t) mr * act_up_stride * sizeof(float),
+                    vtcm_scratch0, L.scratch_bytes[0],
                     (uint32_t) n_rows, (uint32_t) k, (uint32_t) act_stride, (uint32_t) act_up_stride,
                     (uint32_t) k_valid, (uint32_t) n_hvx);
             } else {
@@ -5290,7 +5471,7 @@ static int hmx_mm_2d_f32_ex(struct htp_context *ctx,
                     const float *bias_chunk = has_bias ? (vtcm_bias + mr * src2_stride + nc_prev) : NULL;
                     int chunk_dst_cols = dst_cols - (int)nc_prev;
                     if (chunk_dst_cols > 0) {
-                        transfer_output_chunk_threaded(ctx, output_chunk, bias_chunk, vtcm_output_bufs[(i - 1) % 2], n_rows, n_cols_prev, dst_stride, src2_stride, chunk_dst_cols, n_hvx);
+                        transfer_output_chunk_threaded_ex(ctx, output_chunk, bias_chunk, vtcm_output_bufs[(i - 1) % 2], n_rows, n_cols_prev, dst_stride, src2_stride, chunk_dst_cols, n_hvx, apply_gelu);
                     }
                 }
             }
@@ -5303,7 +5484,7 @@ static int hmx_mm_2d_f32_ex(struct htp_context *ctx,
             const float *bias_chunk = has_bias ? (vtcm_bias + mr * src2_stride + nc_last) : NULL;
             int chunk_dst_cols = dst_cols - (int)nc_last;
             if (chunk_dst_cols > 0) {
-                transfer_output_chunk_threaded(ctx, output_chunk, bias_chunk, vtcm_output_bufs[(n_chunk_cnt - 1) % 2], n_rows, n_cols_last, dst_stride, src2_stride, chunk_dst_cols, n_hvx);
+                transfer_output_chunk_threaded_ex(ctx, output_chunk, bias_chunk, vtcm_output_bufs[(n_chunk_cnt - 1) % 2], n_rows, n_cols_last, dst_stride, src2_stride, chunk_dst_cols, n_hvx, apply_gelu);
             }
         }
     } else {
@@ -5333,10 +5514,12 @@ static int hmx_mm_2d_f32_ex(struct htp_context *ctx,
             }
 
             if (act_up_dma_addr != 0) {
+                // vtcm_scratch0 is disjoint from vtcm_weight_raw[0] (used by a0_fetch_job) and vtcm_f16_act.
                 transfer_activation_chunk_swiglu_threaded(
                     ctx, vtcm_f16_act,
-                    (const float *) (uintptr_t) (act_dma_addr    + (size_t) mr * act_stride    * sizeof(float)),
-                    (const float *) (uintptr_t) (act_up_dma_addr + (size_t) mr * act_up_stride * sizeof(float)),
+                    act_dma_addr    + (size_t) mr * act_stride    * sizeof(float),
+                    act_up_dma_addr + (size_t) mr * act_up_stride * sizeof(float),
+                    vtcm_scratch0, L.scratch_bytes[0],
                     (uint32_t) n_rows, (uint32_t) k, (uint32_t) act_stride, (uint32_t) act_up_stride,
                     (uint32_t) k_valid, (uint32_t) n_hvx);
             } else {
@@ -5404,7 +5587,7 @@ static int hmx_mm_2d_f32_ex(struct htp_context *ctx,
                 const float *bias_chunk = has_bias ? (vtcm_bias + mr * src2_stride + nc) : NULL;
                 int chunk_dst_cols = dst_cols - (int)nc;
                 if (chunk_dst_cols > 0) {
-                    transfer_output_chunk_threaded(ctx, output_chunk, bias_chunk, vtcm_output, n_rows, n_cols, dst_stride, src2_stride, chunk_dst_cols, n_hvx);
+                    transfer_output_chunk_threaded_ex(ctx, output_chunk, bias_chunk, vtcm_output, n_rows, n_cols, dst_stride, src2_stride, chunk_dst_cols, n_hvx, apply_gelu);
                 }
             }
         }
@@ -5443,7 +5626,7 @@ static int hmx_mm_2d_f32(struct htp_context *ctx,
         ctx, weight_dma, dst, src2_addr, src2_bytes, act_dma_addr, 0, 0, weight,
         m, k, n, act_stride, act_elem_size, weight_stride, weight_type, k_valid,
         dst_stride, src2_stride, dst_cols, m_chunk, n_chunk, pipeline, n_hvx,
-        act_hvx, act_hvx_div, k_div, tile_size, aligned_tile_size, vtcm_size);
+        act_hvx, act_hvx_div, k_div, tile_size, aligned_tile_size, vtcm_size, false);
 }
 
 typedef struct {
@@ -6539,7 +6722,7 @@ static int hmx_mm_nx_2d_f32(struct htp_ops_context * octx, const struct htp_mm_k
         dma_queue * weight_dma = octx->ctx->dma[0];
         const size_t min_act_f32_bytes = hex_align_up((size_t) act_hvx * HTP_MM_DMA_ACT_MULTIPLIER * (size_t) k * sizeof(float), 128);
         const size_t scratch_act_bytes = L.scratch_bytes[0] + L.scratch_bytes[1];
-        const int    overlap_min_k     = (vtcm_budget >= 10u * 1024u * 1024u) ? 2048 : 8192;
+        const int    overlap_min_k     = (vtcm_budget >= 8u * 1024u * 1024u) ? 2048 : 8192;
         const bool   overlap_act_weight = (ctx->hmx_queue != NULL) && (k >= overlap_min_k) && (scratch_act_bytes >= min_act_f32_bytes);
 
         for (size_t mr = (size_t) m_start; mr < mr_end; mr += m_chunk_n_rows) {
@@ -9383,6 +9566,8 @@ static int hmx_mm_op_matmul(struct htp_ops_context * octx, const struct htp_mm_k
     const int act_stride = (int) (act->nb[1] / act_elem_size);
 
     const bool is_swiglu_mm = (octx->op == HTP_OP_MUL_MAT && octx->op_params[15] == HTP_MM_VARIANT_SWIGLU_MM);
+    const bool is_gelu      = ((octx->op == HTP_OP_MUL_MAT || octx->op == HTP_OP_MUL_MAT_ADD) &&
+                               octx->op_params[15] == HTP_MM_VARIANT_GELU);
     const struct htp_tensor * restrict act_up = is_swiglu_mm ? octx->src[3] : NULL;
 
     int m_start = 0;
@@ -9429,6 +9614,9 @@ static int hmx_mm_op_matmul(struct htp_ops_context * octx, const struct htp_mm_k
     const int        act_up_stride = act_up ? (int) (act_up->nb[1] / sizeof(float)) : 0;
 
     if (kparams->kernel_type == HTP_MM_KERNEL_HMX_BATCHED) {
+        if (is_gelu) {
+            return HTP_STATUS_NO_SUPPORT;
+        }
         hmx_mm_batched_params_t batch_params = {
             .dst               = dst_ptr,
             .bias_addr         = src2_addr,
@@ -9482,7 +9670,7 @@ static int hmx_mm_op_matmul(struct htp_ops_context * octx, const struct htp_mm_k
             kparams->n_act_hvx,
             &kparams->div_n_act_hvx,
             &kparams->div_ne00_padded,
-            kparams->tile_size, kparams->aligned_tile_size, kparams->vtcm_size
+            kparams->tile_size, kparams->aligned_tile_size, kparams->vtcm_size, is_gelu
         );
     }
 

@@ -5,9 +5,10 @@
 #   1. build the signed release APK (or reuse --apk)
 #   2. verify versionCode / versionName and the v2+v3 signature
 #   3. enforce the MobiInfer-Android-v<versionName>.apk name
-#   4. create the git tag and push it to GitCode
-#   5. create the GitCode release and upload the APK + SHA256SUMS
-#      (optionally mirror the same assets + update.json to the GitHub release)
+#   4. pin the release tag to the build commit on each enabled host
+#   5. create the GitCode release and upload the APK + SHA256SUMS, and
+#      mirror the same assets + update.json to the GitHub release
+#      (enabled by default when pushing; pass --no-github to opt out)
 #   6. publish update.json (GitCode -> mirror -> GitHub) with fail-closed
 #      dual-channel mirror validation for both release and debug channels
 #
@@ -33,13 +34,19 @@
 #                          fresh build outputs)
 #   --with-debug           Also publish the "debug" channel (builds debug APK
 #                          unless --debug-apk or --no-build is set)
-#   --with-github          Also create/update the GitHub release and upload
-#                          release + debug APKs + update.json there
+#   --no-github            Skip creating/updating the GitHub release and
+#                          uploading APKs + update.json there (enabled by
+#                          default when pushing)
+#   --with-github          Enable creating/updating the GitHub release and
+#                          uploading release + debug APKs + update.json there
+#                          (default when pushing; kept for compatibility)
 #   --replace              Re-upload assets when the release already exists
 #                          (refused by default: published versions are immutable)
 #   --no-verify            Skip the post-publish download/checksum checks
-#   --no-push              Do not create/push the tag, touch GitCode or publish
-#                          update.json (implies --no-chengdu unless --chengdu)
+#   --no-push              Do not create/push the tag, touch GitCode/GitHub,
+#                          or publish update.json (implies --no-github unless
+#                          --with-github, and skips static-host mirror unless
+#                          explicitly enabled)
 #   --no-chengdu           Do not upload the APK / update.json to Chengdu
 #   --no-mirror-apk        Omit static-host APK URLs from update.json and skip
 #                          uploading APKs to the static host (still deploys
@@ -78,9 +85,9 @@ CHENGDU_WEBROOT=${CHENGDU_WEBROOT:-}
 PUBLIC_BASE=${PUBLIC_BASE:-}
 CERT_SHA256=${CERT_SHA256:-}
 
+. "$ROOT/scripts/release-tag-guard.sh"
 if [[ -z "$GITHUB_REPO" ]]; then
-    origin_url=$(git -C "$ROOT" remote get-url origin 2>/dev/null || true)
-    GITHUB_REPO=$(sed -nE 's#.*github\.com[:/]([^/]+/[^/]+?)(\.git)?$#\1#p' <<<"$origin_url")
+    GITHUB_REPO=$(github_release_repo "$(git -C "$ROOT" remote get-url origin 2>/dev/null || true)")
 fi
 
 TAG=""
@@ -100,7 +107,8 @@ PRERELEASE=0
 REPLACE=0
 VERIFY=1
 DO_DEBUG=0
-DO_GITHUB=0
+DO_GITHUB=1
+GITHUB_EXPLICIT=0
 ALLOW_UNPINNED=0
 
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
@@ -130,7 +138,12 @@ while [[ $# -gt 0 ]]; do
         --min-supported) MIN_SUPPORTED=${2:?}; shift 2 ;;
         --prerelease)    PRERELEASE=1; shift ;;
         --no-build)      DO_BUILD=0; DO_DEBUG_BUILD=0; shift ;;
-        --no-push)       DO_PUSH=0; (( CHENGDU_EXPLICIT )) || DO_CHENGDU=0; shift ;;
+        --no-push)
+            DO_PUSH=0
+            (( CHENGDU_EXPLICIT )) || DO_CHENGDU=0
+            (( GITHUB_EXPLICIT )) || DO_GITHUB=0
+            shift
+            ;;
         --no-chengdu)    DO_CHENGDU=0; shift ;;
         --no-mirror-apk) DO_MIRROR_APK=0; shift ;;
         --chengdu)       DO_CHENGDU=1; CHENGDU_EXPLICIT=1; shift ;;
@@ -139,7 +152,8 @@ while [[ $# -gt 0 ]]; do
         --replace)       REPLACE=1; shift ;;
         --no-verify)     VERIFY=0; shift ;;
         --with-debug)    DO_DEBUG=1; shift ;;
-        --with-github)   DO_GITHUB=1; shift ;;
+        --no-github)     DO_GITHUB=0; GITHUB_EXPLICIT=0; shift ;;
+        --with-github)   DO_GITHUB=1; GITHUB_EXPLICIT=1; shift ;;
         -h|--help)       usage; exit 0 ;;
         *)               die "unknown option: $1 (try --help)" ;;
     esac
@@ -165,8 +179,8 @@ if (( DO_PUSH )) && [[ -z "$GITCODE_REPO" ]]; then
 fi
 if (( DO_GITHUB )); then
     (( DO_PUSH )) || die "--with-github requires pushing (drop --no-push)"
-    [[ -n "$GITHUB_REPO" ]] || die "GITHUB_REPO is unset and origin is not a GitHub remote"
-    command -v gh >/dev/null || die "--with-github needs the gh CLI"
+    [[ -n "$GITHUB_REPO" ]] || die "GITHUB_REPO is unset and origin is not a GitHub remote (pass --no-github to skip GitHub release)"
+    command -v gh >/dev/null || die "GitHub release publishing needs the gh CLI (install gh or pass --no-github)"
 fi
 if (( DO_CHENGDU )); then
     [[ -n "$CHENGDU_HOST" ]] || die "CHENGDU_HOST is unset (scripts/release.local.env)"
@@ -191,6 +205,10 @@ if (( ! ALLOW_DIRTY )) && {
         ! git -C "$ROOT" diff --quiet || ! git -C "$ROOT" diff --cached --quiet
     }; then
     die "working tree is dirty; commit or stash first (or pass --allow-dirty)"
+fi
+
+if (( DO_PUSH )); then
+    BUILD_COMMIT=$(git -C "$ROOT" rev-parse HEAD)
 fi
 
 if (( DO_BUILD )); then
@@ -234,6 +252,9 @@ if [[ -n "$CERT_SHA256" ]]; then
         || die "APK signer $apk_cert != pinned $CERT_SHA256 (wrong keystore?)"
 fi
 
+# Check the signed artifact itself, including externally supplied --apk builds.
+python3 "$ROOT/tools/imagegen/check_release_apk.py" "$APK" || die "incomplete native release APK"
+
 mkdir -p "$DIST"
 DIST_APK="$DIST/MobiInfer-Android-v$VERSION_NAME.apk"
 [[ "$APK" -ef "$DIST_APK" ]] || cp -f "$APK" "$DIST_APK"
@@ -247,16 +268,7 @@ log "APK $DIST_APK ($size bytes, sha256 $sha)"
 if (( DO_PUSH )); then
     command -v gc >/dev/null || die "gc (GitCode CLI) not on PATH"
 
-    if git -C "$ROOT" rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
-        tagged=$(git -C "$ROOT" rev-list -n1 "$TAG")
-        [[ "$tagged" == "$(git -C "$ROOT" rev-parse HEAD)" ]] \
-            || die "tag $TAG already exists on another commit"
-    else
-        git -C "$ROOT" tag -a "$TAG" -m "$TAG"
-    fi
-
-    log "pushing $TAG to $GITCODE_REMOTE"
-    git -C "$ROOT" push "$GITCODE_REMOTE" "refs/tags/$TAG"
+    prepare_release_tags "$BUILD_COMMIT"
 
     if [[ -z "$NOTES_FILE" ]]; then
         NOTES_FILE="$DIST/release-notes-$TAG.md"
@@ -315,7 +327,7 @@ for a in assets:
             fi
             gh release upload "$TAG" "$DIST_APK" "$DIST/SHA256SUMS" -R "$GITHUB_REPO" --clobber
         else
-            create=(release create "$TAG" -R "$GITHUB_REPO" --title "$TAG" --notes-file "$NOTES_FILE")
+            create=(release create "$TAG" --verify-tag -R "$GITHUB_REPO" --title "$TAG" --notes-file "$NOTES_FILE")
             (( PRERELEASE )) && create+=(--prerelease)
             gh "${create[@]}" "$DIST_APK" "$DIST/SHA256SUMS"
         fi

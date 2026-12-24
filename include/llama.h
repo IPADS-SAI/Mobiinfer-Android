@@ -156,6 +156,11 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_NVFP4         = 39, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_Q1_0          = 40, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_Q2_0          = 41, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_IQ2_NL        = 42, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_IQ3_NL        = 43, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_IQ2_NL_G16    = 44, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_IQ3_NL_G16    = 45, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_IQ5_NL_G16    = 46, // except 1d tensors
 
         LLAMA_FTYPE_GUESSED = 1024, // not specified in the model file
     };
@@ -1138,6 +1143,19 @@ extern "C" {
     // Bracket the final prompt batch with true/false. Only its last microbatch
     // may copy trailing prompt experts into the decode window. Synchronizes on reset.
     LLAMA_API void llama_set_moe_prefill_final(struct llama_context * ctx, bool value);
+
+    // Shared expert-pool allocation failure during the most recent llama_decode.
+    // Layer and group are zero-based. required_slots == 0 means no such failure.
+    struct llama_moe_prefill_error {
+        int32_t layer;
+        int32_t group;
+        int32_t required_slots;
+        // Populated only when the allocation hit the memory safety floor.
+        int32_t available_mib;
+        int32_t reserve_mib;
+        int32_t chunk_mib;
+    };
+    LLAMA_API struct llama_moe_prefill_error llama_get_moe_prefill_error(const struct llama_context * ctx);
 
     // Dynamic decode-window arena (LLAMA_MOE_DYNAMIC_WINDOW=1).
     // Width is in slots per layer; 0 means bank-only (the arena's DMA-BUF is freed).

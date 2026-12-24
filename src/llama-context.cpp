@@ -11,6 +11,7 @@
 #include "llama-memory-hybrid.h"
 #include "llama-mmap.h"
 #include "llama-moe-slot.h"
+#include "llama-moe-prefill-error.h"
 #include "llama-model.h"
 #include "llama-ext.h"
 #include "llama.h"
@@ -115,6 +116,7 @@ llama_context::llama_context(
     }
 
     cparams.embeddings                  = params.embeddings;
+    cparams.embeddings_masked           = false;
     cparams.embeddings_pre_norm         = false;
     cparams.embeddings_pre_norm_masked  = false;
     cparams.offload_kqv      = params.offload_kqv;
@@ -156,9 +158,11 @@ llama_context::llama_context(
     cparams.cb_eval           = params.cb_eval;
     cparams.cb_eval_user_data = params.cb_eval_user_data;
 
-    // The v81 DSP can abort when DFlash2's selector operations are batched.
+    // The v81 DSP can abort when DFlash2's device-side selector operations are batched.
     // Synchronize the draft graph on Hexagon while retaining HTP execution.
-    if (!cparams.cb_eval && hparams.dflash_selector_rank && std::any_of(model.devices.begin(), model.devices.end(), [](const auto & dev) {
+    // Note: LLM_ARCH_DSPINE (CLSM-DFlash) runs the Markov selector walk on host CPU (zero device lattice),
+    // so it must NOT inherit DFlash2's per-node sync callback.
+    if (!cparams.cb_eval && model.arch == LLM_ARCH_DFLASH && hparams.dflash_selector_rank && std::any_of(model.devices.begin(), model.devices.end(), [](const auto & dev) {
             return strncmp(ggml_backend_dev_name(dev.dev), "HTP", 3) == 0;
         })) {
         const char * scope = runtime_cfg.q4_dflash_sync_scope.empty()
@@ -1635,6 +1639,12 @@ void llama_context::set_embeddings(bool value) {
     //sched_need_reserve = true;
 }
 
+void llama_context::set_embeddings_masked(bool value) {
+    LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
+
+    cparams.embeddings_masked = value;
+}
+
 void llama_context::set_embeddings_pre_norm(bool value, bool masked) {
     LLAMA_LOG_DEBUG("%s: value = %d, masked = %d\n", __func__, value, masked);
 
@@ -2411,8 +2421,9 @@ bool llama_context::flush_pending_gdn_commit(bool sync_after) {
         set_n_threads_fn.second(set_n_threads_fn.first, n_threads);
     }
 
-    const ggml_status status = ggml_backend_sched_graph_compute_async(gdn_commit_sched.get(), entry->gf);
-    ggml_backend_sched_synchronize(gdn_commit_sched.get());
+    // A backend can reject replay at the final wait after accepting submission.
+    // Acknowledge pending tokens only after that wait has succeeded.
+    const ggml_status status = ggml_backend_sched_graph_compute(gdn_commit_sched.get(), entry->gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: GDN commit graph failed with status %d (n_commit=%u)\n", __func__, status, n_commit);
         return false;
@@ -2933,6 +2944,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             if (stream_kv->stream_has_io_error()) {
                 stream_kv->stream_end_ubatch();
                 LLAMA_LOG_ERROR("%s: failed to initialize Flash KV stream for ubatch\n", __func__);
+                if (moe_slots) {
+                    moe_slots->cancel_first_layer_prefetch();
+                }
                 if (elastic_compute_grown) {
                     shrink_elastic_compute("stream_begin_failed", /*restore_chunks=*/true);
                 }
@@ -3006,8 +3020,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const bool stream_err = streaming && stream_kv->stream_has_io_error();
     const bool moe_step_err = moe_slots && moe_slots->has_step_error();
     if (moe_step_err) {
-        LLAMA_LOG_ERROR("%s: MoE slot runtime reported step error: %s\n",
-                __func__, moe_slots->step_error_message().c_str());
+        const auto message = moe_slots->step_error_message();
+        last_moe_prefill_error = llama_parse_moe_prefill_error(message);
+        LLAMA_LOG_ERROR("%s: MoE slot runtime reported step error: %s\n", __func__, message.c_str());
     }
     if (step) {
         step->note_submitted(status);
@@ -3413,6 +3428,7 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch & batch_inp) {
+    last_moe_prefill_error = {};
     // MTP hook batches carry both token (next-token id) and embd (h_pre_norm row),
     // so accept either present rather than requiring exactly one.
     GGML_ASSERT(batch_inp.token || batch_inp.embd);
@@ -3832,7 +3848,9 @@ int llama_context::decode_extract_outputs(const llm_graph_result * res, const ll
     //    ggml_graph_dump_dot(gf, NULL, "llama.dot");
     //}
 
-    auto * t_embd = cparams.embeddings ? res->get_embd() : nullptr;
+    const bool want_embd = cparams.embeddings ||
+            (cparams.embeddings_masked && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE);
+    auto * t_embd = want_embd ? res->get_embd() : nullptr;
     // [诊断] MB_DUMP_INP_EMBD=1 时把**输入** embedding 当作输出返回：
     // 用来给 llama_model_token_embd() 的结果取真值做逐位比对。默认关闭。
     if (runtime_cfg.dump_inp_embd && res->get_inp_embd() != nullptr) {
@@ -4113,7 +4131,8 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     bool has_logits        = !(model.arch == LLM_ARCH_DFLASH &&
                                model.dspark_markov_w1 != nullptr &&
                                model.dflash_shortlist_ids != nullptr);
-    bool has_embd          = cparams.embeddings;
+    bool has_embd          = cparams.embeddings ||
+                             (cparams.embeddings_masked && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE);
     bool has_embd_pre_norm = cparams.embeddings_pre_norm;
 
     // TODO: hacky enc-dec support
@@ -5291,6 +5310,7 @@ llm_graph_params llama_context::graph_params(
         /*.dflash_fused_inject =*/ !reserve && dflash_fused_inject,
         /*.embeddings_layer_inp_skip =*/ !reserve && embeddings_layer_inp_skip,
         /*.dspine_active           =*/ !reserve && dspine_step_state.active,
+        /*.dspine_valid_prev       =*/ dspine_step_state.valid_prev,
         /*.dspine_qsa_n_kv         =*/ dspine_step_state.qsa_n_kv_cap,
         /*.dspine_tail_steps       =*/ dspine_step_state.tail_steps,
         /*.dspine_pass1_topk       =*/ dspine_step_state.pass1_topk,
@@ -5300,8 +5320,14 @@ llm_graph_params llama_context::graph_params(
         /*.dspine_has_gdn_state    =*/ dspine_step_state.has_gdn_state,
         /*.dspine_gdn_from_snap    =*/ dspine_step_state.gdn_from_snap,
         /*.dspine_qsa_fa_mode      =*/ dspine_step_state.qsa_fa_mode,
+        /*.dspine_qsa_rot_k_n      =*/ dspine_step_state.qsa_rot_k_n,
+        /*.dspine_qsa_rot_v_n      =*/ dspine_step_state.qsa_rot_v_n,
         /*.dspine_has_core_cache   =*/ dspine_step_state.t_lm_core != nullptr && dspine_step_state.t_emb_core_t != nullptr,
         /*.dspine_has_tok_embd_dev =*/ dspine_step_state.t_tok_embd_dev != nullptr,
+        /*.dspine_use_host_embd    =*/ dspine_step_state.use_host_embd,
+        /*.dspine_use_selector     =*/ dspine_step_state.use_selector,
+        /*.dspine_use_minitail     =*/ dspine_step_state.use_minitail,
+        /*.dspine_sel_topk         =*/ dspine_step_state.sel_topk,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
@@ -7843,6 +7869,10 @@ uint64_t llama_context::moe_layer_cache_digest(int32_t layer) const {
     return moe_slots ? moe_slots->layer_cache_digest(layer) : 0;
 }
 
+llama_moe_prefill_error llama_get_moe_prefill_error(const llama_context * ctx) {
+    return ctx ? ctx->last_moe_prefill_error : llama_moe_prefill_error{};
+}
+
 int32_t llama_moe_window_width(const llama_context * ctx) {
     return ctx ? ctx->moe_window_width() : 0;
 }
@@ -7999,6 +8029,12 @@ bool llama_context_kv_ensure_resident(llama_context * ctx) {
 
 void llama_set_embeddings(llama_context * ctx, bool embeddings) {
     ctx->set_embeddings(embeddings);
+}
+
+void llama_set_embeddings_masked(llama_context * ctx, bool value) {
+    if (ctx) {
+        ctx->set_embeddings_masked(value);
+    }
 }
 
 void llama_set_causal_attn(llama_context * ctx, bool causal_attn) {

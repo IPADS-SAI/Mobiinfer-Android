@@ -298,6 +298,10 @@ static std::string format_kernel_params(const htp_opnode & node) {
             case HTP_GET_ROWS_KERNEL_FLAT:       ktype_str = "flat";       break;
             case HTP_GET_ROWS_KERNEL_MEAN_POOL:  ktype_str = "mean-pool";  break;
             case HTP_GET_ROWS_KERNEL_EXPAND_ADD: ktype_str = "expand-add"; break;
+            case HTP_GET_ROWS_KERNEL_TRANSPOSE:  ktype_str = "transpose";  break;
+            case HTP_GET_ROWS_KERNEL_HEAD_SPLIT_F16:
+                ktype_str = (kparams->flags & HTP_GET_ROWS_FLAG_HEAD_SPLIT_CONCAT) ? "head-split-f16+cat" : "head-split-f16";
+                break;
         }
         snprintf(str, max_size, "%s nhvx %u vtcm %u", ktype_str, (unsigned int) kparams->n_hvx, (unsigned int) kparams->vtcm_size);
     } else if (htp_op_is_glu(node.opcode)) {

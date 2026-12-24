@@ -6,9 +6,14 @@ import android.content.pm.ApplicationInfo
 import android.os.Build
 import android.util.Log
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.net.HttpURLConnection
@@ -16,6 +21,9 @@ import java.net.URL
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.TimeZone
+import kotlin.coroutines.EmptyCoroutineContext
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /**
  * An update offered by the OTA manifest.
@@ -41,15 +49,17 @@ sealed interface UpdateCheck {
 }
 
 /**
- * Fetches the update manifest with dual-source failover (primary manifest URL
- * plus the global GitHub Releases fallback) and compares its versionCode with ours.
+ * Fetches the update manifest by concurrently racing all validated HTTPS
+ * manifest sources (primary manifest URL plus the global GitHub Releases
+ * manifest) and compares its versionCode with ours.
  *
  * Checks are throttled to once a day. Responses are cached with per-URL ETags,
- * so a repeat check against the matched source costs one 304 and an ETag from
- * one origin is never sent to a different failover origin. Every failure
- * (offline, 404, malformed JSON, SPA HTML) transparently fails over to the next
- * validated HTTPS manifest URL and returns [UpdateCheck.Failed] only if every
- * source fails.
+ * so a repeat check against the winning source costs one 304 and an ETag from
+ * one origin is never sent to a different origin. The first source to return a
+ * valid parsed manifest or 304 Not Modified wins immediately and cancels slower
+ * siblings; failures (offline, timeout, 404, malformed JSON, SPA HTML) never
+ * abort the race and [UpdateCheck.Failed] is returned only if every source
+ * fails.
  */
 object UpdateChecker {
     private const val TAG = "UpdateChecker"
@@ -66,6 +76,13 @@ object UpdateChecker {
         data class Ok(val body: String, val etag: String?) : ManifestFetchResult
         data class HttpError(val code: Int) : ManifestFetchResult
         data object Invalid : ManifestFetchResult
+    }
+
+    private sealed interface AttemptOutcome {
+        data class WonNotModified(val url: String) : AttemptOutcome
+        data class WonOk(val url: String, val info: UpdateInfo, val etag: String?) : AttemptOutcome
+        data class Failed(val url: String) : AttemptOutcome
+        data class Cancelled(val cause: CancellationException) : AttemptOutcome
     }
 
     /** versionCode of the installed package; 0 if the lookup fails. */
@@ -119,7 +136,9 @@ object UpdateChecker {
         fetcher: suspend (url: String, etag: String?) -> ManifestFetchResult,
         parser: (body: String) -> UpdateInfo?,
         logger: (String) -> Unit = { Log.w(TAG, it) },
+        raceDispatcher: CoroutineDispatcher = Dispatchers.IO,
     ): UpdateCheck {
+        currentCoroutineContext().ensureActive()
         if (!force && nowMs - prefs.getLong(KEY_LAST_CHECK, 0L) < CHECK_INTERVAL_MS) {
             // Throttled: report "up to date" so the caller stays silent.
             return UpdateCheck.UpToDate
@@ -129,8 +148,9 @@ object UpdateChecker {
             return UpdateCheck.Failed
         }
 
-        for (url in validatedUrls) {
-            currentCoroutineContext().ensureActive()
+        // Snapshot per-URL ETags before launching concurrent requests so
+        // SharedPreferences is never accessed concurrently across race threads.
+        val candidateInputs = validatedUrls.map { url ->
             val etagKey = etagPrefKey(url)
             // Skip If-None-Match on manual force checks so a user who previously
             // dismissed an available update ("Later") is not falsely told "Up to date"
@@ -140,52 +160,157 @@ object UpdateChecker {
             } else {
                 prefs.getString(etagKey, null)?.takeIf { it.isNotBlank() }
             }
-            val result = try {
-                fetcher(url, savedEtag)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                // Offline, DNS failure, TLS error, truncated body: try next source.
-                logger("check failed for $url: ${e.javaClass.simpleName}")
-                continue
-            }
+            url to savedEtag
+        }
 
-            when (result) {
-                ManifestFetchResult.NotModified -> {
-                    prefs.edit().putLong(KEY_LAST_CHECK, nowMs).apply()
-                    return UpdateCheck.UpToDate
-                }
-                is ManifestFetchResult.Ok -> {
-                    val info = parser(result.body)
-                    if (info == null) {
-                        logger("manifest parse failed for $url")
-                        continue
-                    }
-                    prefs.edit().apply {
-                        putLong(KEY_LAST_CHECK, nowMs)
-                        remove(KEY_LEGACY_ETAG)
-                        val nextEtag = result.etag?.takeIf { it.isNotBlank() }
-                        if (nextEtag != null) {
-                            putString(etagKey, nextEtag)
-                        } else {
-                            remove(etagKey)
-                        }
-                    }.apply()
-                    return if (info.versionCode <= installedVersionCode) {
-                        UpdateCheck.UpToDate
+        val winner = if (candidateInputs.size == 1) {
+            val (url, savedEtag) = candidateInputs[0]
+            evaluateCandidate(
+                url = url,
+                savedEtag = savedEtag,
+                fetcher = fetcher,
+                parser = parser,
+                logger = logger,
+            )
+        } else {
+            raceCandidates(
+                candidateInputs = candidateInputs,
+                fetcher = fetcher,
+                parser = parser,
+                logger = logger,
+                raceDispatcher = raceDispatcher,
+            )
+        }
+
+        return when (winner) {
+            is AttemptOutcome.WonNotModified -> {
+                prefs.edit().putLong(KEY_LAST_CHECK, nowMs).apply()
+                UpdateCheck.UpToDate
+            }
+            is AttemptOutcome.WonOk -> {
+                val etagKey = etagPrefKey(winner.url)
+                prefs.edit().apply {
+                    putLong(KEY_LAST_CHECK, nowMs)
+                    remove(KEY_LEGACY_ETAG)
+                    val nextEtag = winner.etag?.takeIf { it.isNotBlank() }
+                    if (nextEtag != null) {
+                        putString(etagKey, nextEtag)
                     } else {
-                        UpdateCheck.Available(info)
+                        remove(etagKey)
                     }
+                }.apply()
+                if (winner.info.versionCode <= installedVersionCode) {
+                    UpdateCheck.UpToDate
+                } else {
+                    UpdateCheck.Available(winner.info)
                 }
-                is ManifestFetchResult.HttpError -> {
-                    logger("manifest returned HTTP ${result.code} for $url")
+            }
+            is AttemptOutcome.Failed,
+            is AttemptOutcome.Cancelled,
+            null -> UpdateCheck.Failed
+        }
+    }
+
+    private suspend fun raceCandidates(
+        candidateInputs: List<Pair<String, String?>>,
+        fetcher: suspend (url: String, etag: String?) -> ManifestFetchResult,
+        parser: (body: String) -> UpdateInfo?,
+        logger: (String) -> Unit,
+        raceDispatcher: CoroutineDispatcher,
+    ): AttemptOutcome? = coroutineScope {
+        val outcomes = Channel<AttemptOutcome>(capacity = candidateInputs.size)
+        val jobs = candidateInputs.map { (url, savedEtag) ->
+            launch(raceDispatcher) {
+                val outcome = try {
+                    evaluateCandidate(
+                        url = url,
+                        savedEtag = savedEtag,
+                        fetcher = fetcher,
+                        parser = parser,
+                        logger = logger,
+                    )
+                } catch (e: CancellationException) {
+                    outcomes.trySend(AttemptOutcome.Cancelled(e))
+                    throw e
                 }
-                ManifestFetchResult.Invalid -> {
-                    logger("manifest response invalid for $url")
-                }
+                outcomes.trySend(outcome)
             }
         }
-        return UpdateCheck.Failed
+
+        var winningOutcome: AttemptOutcome? = null
+        var firstCancellation: CancellationException? = null
+        try {
+            var remaining = jobs.size
+            while (remaining > 0) {
+                when (val outcome = outcomes.receive()) {
+                    is AttemptOutcome.WonNotModified,
+                    is AttemptOutcome.WonOk -> {
+                        winningOutcome = outcome
+                        break
+                    }
+                    is AttemptOutcome.Failed -> {
+                        remaining--
+                    }
+                    is AttemptOutcome.Cancelled -> {
+                        firstCancellation = outcome.cause
+                        break
+                    }
+                }
+            }
+        } finally {
+            jobs.forEach { it.cancel() }
+            outcomes.close()
+        }
+
+        currentCoroutineContext().ensureActive()
+        if (winningOutcome == null && firstCancellation != null) {
+            throw firstCancellation
+        }
+        winningOutcome
+    }
+
+    private suspend fun evaluateCandidate(
+        url: String,
+        savedEtag: String?,
+        fetcher: suspend (url: String, etag: String?) -> ManifestFetchResult,
+        parser: (body: String) -> UpdateInfo?,
+        logger: (String) -> Unit,
+    ): AttemptOutcome {
+        currentCoroutineContext().ensureActive()
+        val result = try {
+            fetcher(url, savedEtag)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Offline, DNS failure, TLS error, truncated body: let sibling sources win.
+            logger("check failed for $url: ${e.javaClass.simpleName}")
+            return AttemptOutcome.Failed(url)
+        }
+
+        return when (result) {
+            ManifestFetchResult.NotModified -> AttemptOutcome.WonNotModified(url)
+            is ManifestFetchResult.Ok -> {
+                val info = parser(result.body)
+                if (info == null) {
+                    logger("manifest parse failed for $url")
+                    AttemptOutcome.Failed(url)
+                } else {
+                    AttemptOutcome.WonOk(
+                        url = url,
+                        info = info,
+                        etag = result.etag,
+                    )
+                }
+            }
+            is ManifestFetchResult.HttpError -> {
+                logger("manifest returned HTTP ${result.code} for $url")
+                AttemptOutcome.Failed(url)
+            }
+            ManifestFetchResult.Invalid -> {
+                logger("manifest response invalid for $url")
+                AttemptOutcome.Failed(url)
+            }
+        }
     }
 
     /**
@@ -203,10 +328,10 @@ object UpdateChecker {
     private fun manifestUrl(context: Context): String =
         context.getString(R.string.update_manifest_url)
 
-    private fun fetchManifest(url: String, etag: String?): ManifestFetchResult {
-        val conn = openManifestConnection(url, etag) ?: return ManifestFetchResult.Invalid
+    private suspend fun fetchManifest(url: String, etag: String?): ManifestFetchResult {
+        val opened = openManifestConnection(url, etag) ?: return ManifestFetchResult.Invalid
+        val (conn, code) = opened
         try {
-            val code = conn.responseCode
             if (code == HttpURLConnection.HTTP_NOT_MODIFIED) {
                 return if (!etag.isNullOrBlank()) {
                     ManifestFetchResult.NotModified
@@ -217,22 +342,24 @@ object UpdateChecker {
             if (code != HttpURLConnection.HTTP_OK) {
                 return ManifestFetchResult.HttpError(code)
             }
+            val responseEtag = conn.getHeaderField("ETag")
             // Do not let a misconfigured or hostile host stream the whole
             // disk into memory before the JSON parser rejects it.
-            val body = readCapped(conn, MAX_MANIFEST_BYTES)
+            val body = readCappedCancellable(conn, MAX_MANIFEST_BYTES)
                 ?: return ManifestFetchResult.Invalid
             return ManifestFetchResult.Ok(
                 body = body,
-                etag = conn.getHeaderField("ETag"),
+                etag = responseEtag,
             )
         } finally {
-            conn.disconnect()
+            disconnectQuietly(conn)
         }
     }
 
-    private fun openManifestConnection(startUrl: String, etag: String?): HttpURLConnection? {
+    private suspend fun openManifestConnection(startUrl: String, etag: String?): Pair<HttpURLConnection, Int>? {
         var current = startUrl
         for (hop in 0..ApkMirrorSelector.MAX_REDIRECT_HOPS) {
+            currentCoroutineContext().ensureActive()
             if (!ApkMirrorSelector.isSafeHttpsUrl(current)) return null
             val conn = (URL(current).openConnection() as HttpURLConnection).apply {
                 connectTimeout = MANIFEST_CONNECT_TIMEOUT_MS
@@ -242,14 +369,14 @@ object UpdateChecker {
                 etag?.let { setRequestProperty("If-None-Match", it) }
             }
             val code = try {
-                conn.responseCode
+                ApkUpdater.awaitResponseCode(conn)
             } catch (e: Throwable) {
-                conn.disconnect()
+                disconnectQuietly(conn)
                 throw e
             }
             if (ApkMirrorSelector.isRedirectStatus(code)) {
                 val location = conn.getHeaderField("Location")
-                conn.disconnect()
+                disconnectQuietly(conn)
                 val next = ApkMirrorSelector.resolveSafeRedirect(current, location, hop)
                 if (next == null) {
                     Log.w(TAG, "blocked unsafe manifest redirect from $current")
@@ -258,9 +385,47 @@ object UpdateChecker {
                 current = next
                 continue
             }
-            return conn
+            return conn to code
         }
         return null
+    }
+
+    /**
+     * Reads a capped manifest response body in a cancellation-responsive manner:
+     * when a faster sibling wins the race or the caller cancels, immediately
+     * schedules [HttpURLConnection.disconnect] on [Dispatchers.IO] and aborts
+     * without waiting for a stalled socket read.
+     */
+    internal suspend fun readCappedCancellable(conn: HttpURLConnection, cap: Int): String? =
+        suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation {
+                Dispatchers.IO.dispatch(EmptyCoroutineContext) {
+                    disconnectQuietly(conn)
+                }
+            }
+            Dispatchers.IO.dispatch(EmptyCoroutineContext) {
+                try {
+                    val body = readCapped(conn, cap)
+                    if (cont.isActive) {
+                        cont.resume(body)
+                    } else {
+                        disconnectQuietly(conn)
+                    }
+                } catch (t: Throwable) {
+                    if (cont.isActive) {
+                        cont.resumeWithException(t)
+                    } else {
+                        disconnectQuietly(conn)
+                    }
+                }
+            }
+        }
+
+    private fun disconnectQuietly(conn: HttpURLConnection) {
+        try {
+            conn.disconnect()
+        } catch (_: Exception) {
+        }
     }
 
     private fun readCapped(conn: HttpURLConnection, cap: Int): String? {
@@ -319,9 +484,11 @@ object UpdateChecker {
         val notes = o.optJSONObject("notes") ?: return ""
         val zh = if (notes.isNull("zh")) null else notes.optString("zh")
         val en = if (notes.isNull("en")) null else notes.optString("en")
+        val de = if (notes.isNull("de")) null else notes.optString("de")
         return pickNotesText(
             zhNotes = zh,
             enNotes = en,
+            deNotes = de,
             language = LocaleManager.currentLanguage(context),
         )
     }
@@ -330,13 +497,15 @@ object UpdateChecker {
         zhNotes: String?,
         enNotes: String?,
         language: LocaleManager.AppLanguage,
+        deNotes: String? = null,
     ): String {
         val zh = zhNotes?.trim().orEmpty()
         val en = enNotes?.trim().orEmpty()
+        val de = deNotes?.trim().orEmpty()
         return when (language) {
             LocaleManager.AppLanguage.ZH -> zh.ifEmpty { en }
-            LocaleManager.AppLanguage.EN,
-            LocaleManager.AppLanguage.DE -> en.ifEmpty { zh }
+            LocaleManager.AppLanguage.EN -> en.ifEmpty { zh }
+            LocaleManager.AppLanguage.DE -> de.ifEmpty { en }.ifEmpty { zh }
         }
     }
 }

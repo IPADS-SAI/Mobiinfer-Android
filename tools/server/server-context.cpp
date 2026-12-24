@@ -19,6 +19,7 @@
 #include "common.h"
 #include "fit.h"
 #include "llama.h"
+#include "gguf.h"
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -252,6 +253,7 @@ struct server_slot {
         n_draft_total = 0;
         n_draft_accepted = 0;
         q4_recompute_pending = false;
+        i_batch = -1;
 
         task_prev = std::move(task);
         task.reset();
@@ -1607,6 +1609,49 @@ private:
 
         params_base = params;
 
+        // Auto-detect CLSM-DFlash / DSpine2 draft GGUFs before creating ctx_tgt so
+        // llama-server --model <target> --model-draft <clsm.gguf> works out of the box
+        // with draft-dspine, native block_size-1 proposals (n_max=7, B=8), and properly
+        // sized target recurrent rollback snapshots (n_rs_seq == n_max) even when
+        // --spec-type draft-dspine / --spec-draft-n-max are omitted.
+        if (params_base.speculative.has_dft()) {
+            const std::string & dft_path = params_base.speculative.draft.mparams.path;
+            gguf_init_params gparams = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
+            gguf_context * dft_gguf = gguf_init_from_file(dft_path.c_str(), gparams);
+            if (dft_gguf != nullptr) {
+                const int64_t arch_kid = gguf_find_key(dft_gguf, "general.architecture");
+                if (arch_kid >= 0 && gguf_get_kv_type(dft_gguf, arch_kid) == GGUF_TYPE_STRING) {
+                    const char * dft_arch = gguf_get_val_str(dft_gguf, arch_kid);
+                    if (dft_arch != nullptr && std::strcmp(dft_arch, "dspine") == 0) {
+                        const bool has_explicit_spec = std::any_of(
+                            params_base.speculative.types.begin(),
+                            params_base.speculative.types.end(),
+                            [](common_speculative_type t) { return t != COMMON_SPECULATIVE_TYPE_NONE; });
+                        if (!has_explicit_spec) {
+                            params_base.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE };
+                        }
+                        if (!params_base.speculative.draft.n_max_explicit) {
+                            uint32_t block_size = 8;
+                            const int64_t bs_kid = gguf_find_key(dft_gguf, "dspine.block_size");
+                            if (bs_kid >= 0 && gguf_get_kv_type(dft_gguf, bs_kid) == GGUF_TYPE_UINT32) {
+                                const uint32_t bs = gguf_get_val_u32(dft_gguf, bs_kid);
+                                if (bs >= 2) {
+                                    block_size = bs;
+                                }
+                            }
+                            params_base.speculative.draft.n_max = (int32_t) (block_size - 1);
+                        }
+                        SRV_INF("auto-configured CLSM-DFlash/DSpine2 draft '%s' (spec_type=%s, n_max=%d, n_rs_seq=%u)\n",
+                                dft_path.c_str(),
+                                common_speculative_type_name_str(params_base.speculative.types).c_str(),
+                                params_base.speculative.draft.n_max,
+                                params_base.speculative.need_n_rs_seq());
+                    }
+                }
+                gguf_free(dft_gguf);
+            }
+        }
+
         std::string & mmproj_path = params_base.mmproj.path;
         bool has_mmproj = !mmproj_path.empty();
         mtmd_context_params mparams = mtmd_context_params_default();
@@ -1947,6 +1992,7 @@ private:
             dft_type_k   = cparams.type_k;
             dft_type_v   = cparams.type_v;
             dft_is_feature_draft =
+                dft_is_dspine ||
                 std::find(params_base.speculative.types.begin(),
                           params_base.speculative.types.end(),
                           COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != params_base.speculative.types.end() ||
@@ -2852,6 +2898,9 @@ private:
         res->id              = id_task;
         res->err_type        = type;
         res->err_msg         = error;
+        if (type == ERROR_TYPE_MOE_PREFILL_ALLOCATION) {
+            res->prefill_error = llama_get_moe_prefill_error(ctx_tgt);
+        }
         res->n_prompt_tokens = n_prompt_tokens;
         res->n_ctx           = n_ctx;
 
@@ -3654,7 +3703,7 @@ private:
                                     mparams.print_timings    = false;
                                     mparams.n_threads        = params_base.cpuparams.n_threads;
                                     mparams.flash_attn_type  = params_base.flash_attn_type;
-                                    mparams.warmup           = params_base.warmup;
+                                    mparams.warmup           = deferred_mmproj.warmup;
                                     mparams.image_min_tokens = deferred_mmproj.image_min_tokens > 0
                                         ? deferred_mmproj.image_min_tokens
                                         : params_base.image_min_tokens;
@@ -3783,6 +3832,40 @@ private:
                     res->ok          = true;
                     res->allow_image = allow_img;
                     res->allow_audio = allow_aud;
+                    queue_results.send(std::move(res));
+                    queue_tasks.pop_deferred_task(-2);
+                } break;
+            case SERVER_TASK_TYPE_SET_IMAGE_TOKEN_LIMITS:
+                {
+                    if (!are_all_slots_idle()) {
+                        SRV_DBG("slots busy, deferring SET_IMAGE_TOKEN_LIMITS task, id_task = %d\n", task.id);
+                        queue_tasks.defer(std::move(task));
+                        break;
+                    }
+
+                    const int next_min = task.image_token_limits.min_tokens;
+                    const int next_max = task.image_token_limits.max_tokens;
+                    params_base.image_min_tokens = next_min;
+                    params_base.image_max_tokens = next_max;
+                    if (deferred_mmproj_configured.load(std::memory_order_acquire)) {
+                        deferred_mmproj.image_min_tokens = next_min;
+                        deferred_mmproj.image_max_tokens = next_max;
+                    }
+                    bool applied_live = false;
+                    if (mctx != nullptr) {
+                        mtmd_set_image_token_limits(mctx, next_min, next_max);
+                        if (prompt_cache) {
+                            prompt_cache->states.clear();
+                        }
+                        applied_live = true;
+                    }
+                    SRV_INF("updated image token limits: min=%d max=%d (live_mctx=%d)\n",
+                            next_min, next_max, applied_live ? 1 : 0);
+
+                    auto res = std::make_unique<server_task_result_set_image_token_limits>();
+                    res->id           = task.id;
+                    res->ok           = true;
+                    res->applied_live = applied_live;
                     queue_results.send(std::move(res));
                     queue_tasks.pop_deferred_task(-2);
                 } break;
@@ -4122,7 +4205,7 @@ private:
                 const auto memory = llama_get_memory(ctx_tgt);
                 const auto pos_min = llama_memory_seq_pos_min(memory, slot.id);
                 const auto pos_max = llama_memory_seq_pos_max(memory, slot.id);
-                const bool draft_aligned = !ctx_dft ||
+                const bool draft_aligned = !ctx_dft || dft_is_dspine ||
                     llama_memory_seq_pos_max(llama_get_memory(ctx_dft.get()), slot.id) == pos_max;
                 // A checkpoint must describe precisely the accepted prefix, not
                 // speculative future tokens still present in a context.
@@ -5377,7 +5460,21 @@ private:
 
                     if (ret < -1) {
                         // TODO: update slot state based on llama_memory_seq_pos_min() and llama_memory_seq_pos_max()
-                        err = "Compute error.";
+                        const auto failure = llama_get_moe_prefill_error(ctx_tgt);
+                        if (failure.required_slots > 0) {
+                            err_type = ERROR_TYPE_MOE_PREFILL_ALLOCATION;
+                            err = string_format("Shared MoE prefill pool could not allocate or map the buffer for "
+                                    "layer %d, group %d (requested %d expert slots). ",
+                                    failure.layer, failure.group, failure.required_slots);
+                            if (failure.reserve_mib > 0) {
+                                err += string_format("Memory safety limit reached: %d MiB available, "
+                                        "%d MiB reserved, %d MiB per chunk (rounded up). ",
+                                        failure.available_mib, failure.reserve_mib, failure.chunk_mib);
+                            }
+                            err += "Free memory or shorten the prompt, then retry.";
+                        } else {
+                            err = format_decode_failure(ret, n_tokens, batch_is_embd, has_spec_verify);
+                        }
                     }
 
                     // TODO: handle ret == 2 (abort) when we start aborting
@@ -5388,9 +5485,9 @@ private:
                         for (auto & slot : slots) {
                             if (slot.is_processing()) {
                                 const error_type slot_err_type =
-                                    (err_type == ERROR_TYPE_EXCEED_CONTEXT_SIZE && slot.n_ctx > 0 && slot.task && slot.task->n_tokens() > 0)
-                                        ? ERROR_TYPE_EXCEED_CONTEXT_SIZE
-                                        : ERROR_TYPE_SERVER;
+                                    (err_type == ERROR_TYPE_EXCEED_CONTEXT_SIZE && (slot.n_ctx <= 0 || !slot.task || slot.task->n_tokens() <= 0))
+                                        ? ERROR_TYPE_SERVER
+                                        : err_type;
                                 send_error(slot, err, slot_err_type);
                                 slot.release();
 
@@ -5532,9 +5629,16 @@ private:
                     spec_ok = common_speculative_process(spec.get(), batch_view);
                 }
                 if (!spec_ok) {
-                    SRV_ERR("%s", "failed to process speculative batch\n");
+                    SRV_ERR("%s", "failed to process speculative batch; aborting active slots\n");
 
-                    // TODO: handle error
+                    for (auto & slot : slots) {
+                        if (slot.is_processing()) {
+                            send_error(slot, "failed to process speculative draft batch", ERROR_TYPE_SERVER);
+                            slot.release();
+                            slot.prompt_clear(false);
+                        }
+                    }
+
                     break;
                 }
             }
@@ -5696,15 +5800,9 @@ private:
                     if (!slot.spec_tree.commit_tree_single_seq(
                             llama_get_memory(slot.ctx_tgt), slot.id, slot.spec_tree_anchor_pos, vr)) {
                         SRV_ERR("%s", "failed to commit DDTree winning path; aborting slot\n");
-                        slot.spec_tree.clear();
-                        slot.spec_draft.clear();
-                        slot.spec_tree_anchor_pos = -1;
-                        if (slot.ctx_dft) {
-                            common_context_seq_rm(slot.ctx_dft, slot.id, -1, -1);
-                        }
                         send_error(slot, "failed to commit speculative tree state", ERROR_TYPE_SERVER);
-                        slot.prompt_clear(false);
                         slot.release();
+                        slot.prompt_clear(false);
                         continue;
                     }
 
@@ -5745,15 +5843,9 @@ private:
                         };
                         if (!common_speculative_process_rows(spec.get(), batch_acc, vr.path_nodes.data())) {
                             SRV_ERR("%s", "failed to process gathered DDTree winning-path batch; aborting slot\n");
-                            slot.spec_tree.clear();
-                            slot.spec_draft.clear();
-                            slot.spec_tree_anchor_pos = -1;
-                            if (slot.ctx_dft) {
-                                common_context_seq_rm(slot.ctx_dft, slot.id, -1, -1);
-                            }
                             send_error(slot, "failed to process speculative tree batch", ERROR_TYPE_SERVER);
-                            slot.prompt_clear(false);
                             slot.release();
+                            slot.prompt_clear(false);
                             continue;
                         }
                     }
@@ -5908,14 +6000,9 @@ private:
                         batch_acc.n_tokens    = (int32_t) accepted.size();
                         if (!common_speculative_process(spec.get(), batch_acc)) {
                             SRV_ERR("%s", "failed to process deferred speculative accepted batch; aborting slot\n");
-                            slot.spec_draft.clear();
-                            slot.spec_i_batch.clear();
-                            if (slot.ctx_dft) {
-                                common_context_seq_rm(slot.ctx_dft, slot.id, -1, -1);
-                            }
                             send_error(slot, "failed to process speculative draft batch", ERROR_TYPE_SERVER);
-                            slot.prompt_clear(false);
                             slot.release();
+                            slot.prompt_clear(false);
                             continue;
                         }
                     }
@@ -6070,6 +6157,10 @@ void server_context::terminate() {
 
 void server_context::wakeup() {
     impl->queue_tasks.wakeup();
+}
+
+void server_context::wakeup_responses() {
+    impl->queue_results.wakeup();
 }
 
 llama_context * server_context::get_llama_context() const {

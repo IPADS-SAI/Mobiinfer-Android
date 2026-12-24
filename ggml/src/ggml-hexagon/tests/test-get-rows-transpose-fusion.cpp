@@ -429,10 +429,179 @@ static int test_negative_guards(void) {
     return 0;
 }
 
+static int test_head_split_f16_and_concat_fusion() {
+    ggml_hexagon_session sess = {};
+    sess.vtcm_size  = 12u * 1024u * 1024u;
+    sess.n_hvx      = 8u;
+    sess.mdev_count = 1;
+    opt_arch        = 85;
+    opt_opfusion    = 1;
+
+    // 1. Positive: GET_ROWS(F16) -> RESHAPE([256, 2, 2048]) -> PERMUTE(0,2,1,3) -> CPY(F16)
+    //    (standalone, no CONCAT)
+    {
+        ggml_init_params p = { 4u * 1024u * 1024u, nullptr, true };
+        ggml_context * ctx = ggml_init(p);
+
+        ggml_tensor * k_raw = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 512, 8192);
+        ggml_tensor * cells = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 2048);
+        ggml_tensor * gr    = ggml_get_rows(ctx, k_raw, cells);
+        ggml_tensor * k3    = ggml_reshape_3d(ctx, gr, 256, 2, 2048);
+        ggml_tensor * kp    = ggml_permute(ctx, k3, 0, 2, 1, 3);
+        ggml_tensor * kf16  = ggml_cast(ctx, kp, GGML_TYPE_F16);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, kf16);
+
+        auto batch = solve_and_fuse(sess, gf);
+        CHECK(batch.size() == 1, "head-split standalone should fuse to 1 op (got %zu)", batch.size());
+        CHECK(batch[0].opcode == HTP_OP_GET_ROWS, "expected HTP_OP_GET_ROWS");
+        const auto * kpar = batch[0].kparams<htp_get_rows_kernel_params>();
+        CHECK(kpar->kernel_type == HTP_GET_ROWS_KERNEL_HEAD_SPLIT_F16, "expected HEAD_SPLIT_F16 kernel");
+        CHECK((kpar->flags & HTP_GET_ROWS_FLAG_HEAD_SPLIT_CONCAT) == 0u, "standalone should not set CONCAT flag");
+        CHECK(batch[0].inputs.size() == 2 && batch[0].dst() == kf16, "inputs/dst mismatch");
+        CHECK(kpar->n_hvx == 8u && kpar->total_tasks == 2048u && kpar->pool_ratio == HTP_GET_ROWS_HEAD_SPLIT_MAX_CHUNK,
+              "unexpected kparams (nhvx=%u tasks=%u chunk=%u)", kpar->n_hvx, kpar->total_tasks, kpar->pool_ratio);
+        std::printf("  PASS: head-split F16 standalone fused (1 op, nhvx=%u, chunk=%u)\n", kpar->n_hvx, kpar->pool_ratio);
+        ggml_free(ctx);
+    }
+
+    // 2. Positive: GET_ROWS(F16 / Q8_0 / F32) -> RESHAPE -> PERMUTE(0,2,1,3) -> CPY(F16) -> CONCAT(dim=1)
+    {
+        const ggml_type types[] = { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_F32 };
+        for (ggml_type stype : types) {
+            ggml_init_params p = { 4u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(p);
+
+            ggml_tensor * k_raw  = ggml_new_tensor_2d(ctx, stype, 512, 8192);
+            ggml_tensor * cells  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 2048);
+            ggml_tensor * k_blk  = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, 256, 7, 2);
+            ggml_tensor * gr     = ggml_get_rows(ctx, k_raw, cells);
+            ggml_tensor * k3     = ggml_reshape_3d(ctx, gr, 256, 2, 2048);
+            ggml_tensor * kp     = ggml_permute(ctx, k3, 0, 2, 1, 3);
+            ggml_tensor * kf16   = ggml_cast(ctx, kp, GGML_TYPE_F16);
+            ggml_tensor * kcat   = ggml_concat(ctx, kf16, k_blk, 1);
+
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, kcat);
+
+            auto batch = solve_and_fuse(sess, gf);
+            CHECK(batch.size() == 1, "head-split+concat (%s) should fuse 3->1 (got %zu)", ggml_type_name(stype), batch.size());
+            const auto * kpar = batch[0].kparams<htp_get_rows_kernel_params>();
+            CHECK(kpar->kernel_type == HTP_GET_ROWS_KERNEL_HEAD_SPLIT_F16, "expected HEAD_SPLIT_F16 kernel");
+            CHECK((kpar->flags & HTP_GET_ROWS_FLAG_HEAD_SPLIT_CONCAT) != 0u, "expected CONCAT flag set");
+            CHECK(batch[0].inputs.size() == 3 && batch[0].inputs[2] == k_blk && batch[0].dst() == kcat,
+                  "3-input fused concat wiring mismatch");
+            std::printf("  PASS: head-split+concat (%s) fused 3->1 (nhvx=%u, chunk=%u)\n",
+                        ggml_type_name(stype), kpar->n_hvx, kpar->pool_ratio);
+            ggml_free(ctx);
+        }
+    }
+
+    // 3. Negative guards: multi-use kf16 must NOT absorb CONCAT; overlap with src_tail/src0 must NOT fuse; wrong concat dim; bitmask off
+    {
+        ggml_init_params p = { 4u * 1024u * 1024u, nullptr, true };
+        ggml_context * ctx = ggml_init(p);
+
+        ggml_tensor * k_raw  = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 512, 8192);
+        ggml_tensor * cells  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 249);
+        ggml_tensor * k_blk  = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, 256, 7, 2);
+        ggml_tensor * gr     = ggml_get_rows(ctx, k_raw, cells);
+        ggml_tensor * k3     = ggml_reshape_3d(ctx, gr, 256, 2, 249);
+        ggml_tensor * kp     = ggml_permute(ctx, k3, 0, 2, 1, 3);
+        ggml_tensor * kf16   = ggml_cast(ctx, kp, GGML_TYPE_F16);
+        ggml_tensor * kcat   = ggml_concat(ctx, kf16, k_blk, 1);
+        ggml_tensor * extra  = ggml_scale(ctx, kf16, 1.0f);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, kcat);
+        ggml_build_forward_expand(gf, extra);
+
+        auto batch = solve_and_fuse(sess, gf);
+        CHECK(!ggml_hexagon_tensor_is_fuseable(kf16), "multi-use kf16 must NOT be fuseable");
+        CHECK(batch.size() == 3, "multi-use kf16 should keep GET_ROWS(head-split)+CONCAT+SCALE (got %zu)", batch.size());
+        CHECK(batch[0].opcode == HTP_OP_GET_ROWS &&
+              batch[0].kparams<htp_get_rows_kernel_params>()->kernel_type == HTP_GET_ROWS_KERNEL_HEAD_SPLIT_F16 &&
+              (batch[0].kparams<htp_get_rows_kernel_params>()->flags & HTP_GET_ROWS_FLAG_HEAD_SPLIT_CONCAT) == 0u,
+              "GET_ROWS+CPY should still fuse while CONCAT stays separate");
+
+        // Bitmask toggle disables fusion completely
+        opt_opfusion = ~HTP_FUSE_GET_ROWS_HEAD_SPLIT;
+        ggml_cgraph * gf2 = ggml_new_graph(ctx);
+        ggml_tensor * gr2   = ggml_get_rows(ctx, k_raw, cells);
+        ggml_tensor * k3_2  = ggml_reshape_3d(ctx, gr2, 256, 2, 249);
+        ggml_tensor * kp2   = ggml_permute(ctx, k3_2, 0, 2, 1, 3);
+        ggml_tensor * kf16_2 = ggml_cast(ctx, kp2, GGML_TYPE_F16);
+        ggml_tensor * kcat2  = ggml_concat(ctx, kf16_2, k_blk, 1);
+        ggml_build_forward_expand(gf2, kcat2);
+        auto batch2 = solve_and_fuse(sess, gf2);
+        CHECK(batch2.size() == 3, "disabled HTP_FUSE_GET_ROWS_HEAD_SPLIT must keep 3 ops (got %zu)", batch2.size());
+        opt_opfusion = 1;
+        std::printf("  PASS: head-split negative guards (multi-use CPY, bitmask toggle) passed\n");
+        ggml_free(ctx);
+    }
+
+    // 4. Regression test for Win #3: row-split unary (B=7 < n_hvx=8 on v85) must fuse SILU+MUL -> GLU_SWIGLU
+    //    and CONT(strided Q_gate) + SIGMOID + MUL -> 1 strided GLU_SIGMOID!
+    {
+        ggml_init_params p = { 4u * 1024u * 1024u, nullptr, true };
+        ggml_context * ctx = ggml_init(p);
+
+        // 4a. FFN SwiGLU at [6144, 7] on n_hvx=8 (SILU collapses to [1536, 28])
+        ggml_tensor * gate = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 6144, 7);
+        ggml_tensor * up   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 6144, 7);
+        ggml_tensor * silu = ggml_silu(ctx, gate);
+        ggml_tensor * act  = ggml_mul(ctx, silu, up);
+        ggml_cgraph * gf   = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, act);
+        auto batch = solve_and_fuse(sess, gf);
+        CHECK(batch.size() == 1 && batch[0].opcode == HTP_OP_GLU_SWIGLU,
+              "collapsed SILU[1536,28]+MUL[6144,7] must fuse into 1 GLU_SWIGLU (got %zu ops)", batch.size());
+
+        // 4b. Q_gate CONT + SIGMOID[1024, 28] + MUL[4096, 7] -> 1 strided GLU_SIGMOID
+        ggml_tensor * qfull  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 8192, 7);
+        ggml_tensor * qview  = ggml_view_3d(ctx, qfull, 256, 16, 7, 256 * 2 * sizeof(float), 256 * 2 * 16 * sizeof(float), 256 * sizeof(float));
+        ggml_tensor * qgate  = ggml_cont_2d(ctx, qview, 4096, 7);
+        ggml_tensor * oflat  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4096, 7);
+        ggml_tensor * sig    = ggml_sigmoid(ctx, qgate);
+        ggml_tensor * gated  = ggml_mul(ctx, oflat, sig);
+        ggml_cgraph * gf2    = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf2, gated);
+
+        assign_mock_addrs(gf2);
+        htp_fusion_tag_graph(gf2);
+        std::vector<htp_opnode> batch2;
+        for (int i = 0; i < gf2->n_nodes; ++i) {
+            ggml_tensor * n = gf2->nodes[i];
+            if (ggml_op_is_empty(n->op)) continue;
+            htp_opnode op(htp_op_remap(n), n);
+            CHECK(htp_kparams_solve(&sess, op), "kparams solve failed");
+            if (!batch2.empty() && htp_fusion_try_fuse(&sess, batch2.back(), op)) {
+                if (batch2.back().opcode == HTP_OP_GLU_SIGMOID && batch2.size() >= 2) {
+                    std::vector<uint32_t> fl(batch2.size(), 0u);
+                    unsigned int rm_idx = 0;
+                    if (htp_fusion_try_fuse_cont_glu_sigmoid(&sess, batch2.data(), (unsigned int) batch2.size(), fl.data(), rm_idx)) {
+                        batch2.erase(batch2.begin() + rm_idx);
+                    }
+                }
+                continue;
+            }
+            batch2.push_back(std::move(op));
+        }
+        CHECK(batch2.size() == 1 && batch2[0].opcode == HTP_OP_GLU_SIGMOID,
+              "CONT + collapsed SIGMOID[1024,28] + MUL[4096,7] must fuse 3->1 GLU_SIGMOID (got %zu ops)", batch2.size());
+        std::printf("  PASS: collapsed B=7 SILU+MUL -> GLU_SWIGLU and CONT+SIGMOID+MUL -> 1 GLU_SIGMOID\n");
+        ggml_free(ctx);
+    }
+
+    return 0;
+}
+
 int main(void) {
     int errs = 0;
     errs += test_fuse_2d_and_3d_positive();
     errs += test_negative_guards();
+    errs += test_head_split_f16_and_concat_fusion();
     if (errs != 0) {
         std::fprintf(stderr, "FAIL: %d get-rows-transpose fusion test(s) failed\n", errs);
         return 1;

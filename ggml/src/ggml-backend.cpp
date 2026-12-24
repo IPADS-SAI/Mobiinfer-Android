@@ -595,9 +595,26 @@ enum ggml_status ggml_backend_graph_plan_compute(ggml_backend_t backend, ggml_ba
     return backend->iface.graph_plan_compute(backend, plan);
 }
 
+static ggml_backend_synchronize_checked_t ggml_backend_get_synchronize_checked(ggml_backend_t backend) {
+    const ggml_backend_dev_t dev = backend ? ggml_backend_get_device(backend) : NULL;
+    const ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : NULL;
+    if (reg == NULL) {
+        return NULL;
+    }
+    return reinterpret_cast<ggml_backend_synchronize_checked_t>(
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_synchronize_checked"));
+}
+
 enum ggml_status ggml_backend_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     enum ggml_status err = ggml_backend_graph_compute_async(backend, cgraph);
-    ggml_backend_synchronize(backend);
+    const ggml_backend_synchronize_checked_t sync_checked = ggml_backend_get_synchronize_checked(backend);
+    if (sync_checked != NULL) {
+        if (!sync_checked(backend) && err == GGML_STATUS_SUCCESS) {
+            err = GGML_STATUS_FAILED;
+        }
+    } else {
+        ggml_backend_synchronize(backend);
+    }
     return err;
 }
 
@@ -932,6 +949,7 @@ struct ggml_backend_sched {
     int n_backends;
 
     ggml_backend_t backends[GGML_SCHED_MAX_BACKENDS];
+    ggml_backend_synchronize_checked_t checked_sync[GGML_SCHED_MAX_BACKENDS];
     ggml_backend_buffer_type_t bufts[GGML_SCHED_MAX_BACKENDS];
     ggml_gallocr_t galloc;
 
@@ -994,6 +1012,17 @@ static int ggml_backend_sched_backend_id(ggml_backend_sched_t sched, ggml_backen
         }
     }
     return -1;
+}
+
+// Resolve the optional wait once at scheduler creation. Keep older backend
+// plugins on their normal void synchronize path without changing the ABI.
+static bool ggml_backend_sched_wait(ggml_backend_sched_t sched, int id) {
+    GGML_ASSERT(id >= 0 && id < sched->n_backends);
+    if (sched->checked_sync[id]) {
+        return sched->checked_sync[id](sched->backends[id]);
+    }
+    ggml_backend_synchronize(sched->backends[id]);
+    return true;
 }
 
 static int ggml_backend_sched_backend_from_buffer(ggml_backend_sched_t sched, const struct ggml_tensor * tensor, const struct ggml_tensor * op) {
@@ -1732,7 +1761,9 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
         // the re-allocation may cause the split inputs to be moved to a different address
         // synchronize without ggml_backend_sched_synchronize to avoid changing cur_copy
         for (int i = 0; i < sched->n_backends; i++) {
-            ggml_backend_synchronize(sched->backends[i]);
+            if (!ggml_backend_sched_wait(sched, i)) {
+                return false;
+            }
         }
 
         ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids);
@@ -1771,7 +1802,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
                     ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
                 } else {
-                    ggml_backend_synchronize(split_backend);
+                    if (!ggml_backend_sched_wait(sched, split_backend_id)) {
+                        return GGML_STATUS_FAILED;
+                    }
                 }
                 ggml_backend_tensor_copy(input, input_cpy);
             } else {
@@ -1779,7 +1812,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
                     ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
                 } else {
-                    ggml_backend_synchronize(split_backend);
+                    if (!ggml_backend_sched_wait(sched, split_backend_id)) {
+                        return GGML_STATUS_FAILED;
+                    }
                 }
 
                 // when offloading MoE weights, we can reduce the amount of data copied by copying only the experts that are used
@@ -1794,7 +1829,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                     const int64_t n_expert   = node->op == GGML_OP_MUL_MAT_ID ? input->ne[2] : input->ne[1];
                     const size_t expert_size = node->op == GGML_OP_MUL_MAT_ID ? input->nb[2] : input->nb[1];
 
-                    ggml_backend_synchronize(input_backend);
+                    if (!ggml_backend_sched_wait(sched, ggml_backend_sched_backend_id(sched, input_backend))) {
+                        return GGML_STATUS_FAILED;
+                    }
 
                     // get the ids
                     ggml_tensor * ids_tensor = node->src[2];
@@ -1811,9 +1848,18 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                     }
 
                     if (ids_tensor != prev_ids_tensor) {
+                        // Some get_tensor_async implementations flush pending
+                        // work internally without a way to return its status.
+                        const int ids_id = ggml_backend_sched_backend_id(sched, ids_backend);
+                        GGML_ASSERT(ids_id >= 0);
+                        if (sched->checked_sync[ids_id] && !ggml_backend_sched_wait(sched, ids_id)) {
+                            return GGML_STATUS_FAILED;
+                        }
                         ids.resize(ggml_nbytes(ids_tensor) / sizeof(int32_t));
                         ggml_backend_tensor_get_async(ids_backend, ids_tensor, ids.data(), 0, ggml_nbytes(ids_tensor));
-                        ggml_backend_synchronize(ids_backend);
+                        if (!ggml_backend_sched_wait(sched, ids_id)) {
+                            return GGML_STATUS_FAILED;
+                        }
 
                         // find the used experts
                         used_ids.clear();
@@ -1871,11 +1917,15 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                     // try async copy, but if not possible, we can still use a sync copy without synchronizing the dst backend, since we handle the synchronization here with multiple copies and events
                     // TODO: add public function to facilitate this, since applications do not have direct access to the backend interface
                     if (!split_backend->iface.cpy_tensor_async || !split_backend->iface.cpy_tensor_async(input_backend, split_backend, input, input_cpy)) {
-                        ggml_backend_synchronize(input_backend);
+                        if (!ggml_backend_sched_wait(sched, ggml_backend_sched_backend_id(sched, input_backend))) {
+                            return GGML_STATUS_FAILED;
+                        }
                         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
                             ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
                         } else {
-                            ggml_backend_synchronize(split_backend);
+                            if (!ggml_backend_sched_wait(sched, split_backend_id)) {
+                                return GGML_STATUS_FAILED;
+                            }
                         }
                         ggml_backend_tensor_copy(input, input_cpy);
                     }
@@ -1918,7 +1968,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 }
 
                 // TODO: pass backend to the callback, then the user can decide if they want to synchronize
-                ggml_backend_synchronize(split_backend);
+                if (!ggml_backend_sched_wait(sched, split_backend_id)) {
+                    return GGML_STATUS_FAILED;
+                }
 
                 if (need && !sched->callback_eval(t, false, sched->callback_eval_user_data)) {
                     break;
@@ -2000,6 +2052,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
 
     for (int b = 0; b < n_backends; b++) {
         sched->backends[b] = backends[b];
+        sched->checked_sync[b] = ggml_backend_get_synchronize_checked(backends[b]);
         sched->bufts[b] = bufts ? bufts[b] : ggml_backend_get_default_buffer_type(backends[b]);
         GGML_ASSERT(ggml_backend_supports_buft(backends[b], sched->bufts[b]));
 
@@ -2105,9 +2158,13 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
     return true;
 }
 
+static bool ggml_backend_sched_wait_all(ggml_backend_sched_t sched, bool checked);
+
 enum ggml_status ggml_backend_sched_graph_compute(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     enum ggml_status err = ggml_backend_sched_graph_compute_async(sched, graph);
-    ggml_backend_sched_synchronize(sched);
+    if (err == GGML_STATUS_SUCCESS && !ggml_backend_sched_wait_all(sched, true)) {
+        return GGML_STATUS_FAILED;
+    }
     return err;
 }
 
@@ -2117,19 +2174,26 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
         ggml_backend_sched_reset(sched);
     }
 
-    if (!sched->is_alloc) {
-        if (!ggml_backend_sched_alloc_graph(sched, graph)) {
-            return GGML_STATUS_ALLOC_FAILED;
-        }
+    const auto status = sched->is_alloc || ggml_backend_sched_alloc_graph(sched, graph)
+        ? ggml_backend_sched_compute_splits(sched)
+        : GGML_STATUS_ALLOC_FAILED;
+    if (status != GGML_STATUS_SUCCESS) {
+        // A failed graph submission may already have set a sticky DSP error.
+        // Drain before callers perform a void synchronization during cleanup.
+        ggml_backend_sched_wait_all(sched, true);
     }
-
-    return ggml_backend_sched_compute_splits(sched);
+    return status;
 }
 
-void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
+static bool ggml_backend_sched_wait_all(ggml_backend_sched_t sched, bool checked) {
     GGML_ASSERT(sched);
+    bool ok = true;
     for (int i = 0; i < sched->n_backends; i++) {
-        ggml_backend_synchronize(sched->backends[i]);
+        if (!checked) {
+            ggml_backend_synchronize(sched->backends[i]);
+        } else if (!ggml_backend_sched_wait(sched, i)) {
+            ok = false;
+        }
     }
     if (!sched->is_alloc) {
         // if the graph is not already allocated, always use copy 0 after a synchronization
@@ -2137,6 +2201,11 @@ void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
         // which avoids changes in the graph that could cause CUDA or other graphs to be disabled
         sched->next_copy = 0;
     }
+    return ok;
+}
+
+void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
+    ggml_backend_sched_wait_all(sched, false);
 }
 
 void ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data) {

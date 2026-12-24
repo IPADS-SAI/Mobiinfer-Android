@@ -1,0 +1,226 @@
+name: Core CI
+
+on:
+  pull_request:
+    branches: [dev, main]
+  push:
+    branches: [dev, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: regression-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    name: Detect Changed Paths
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      cpp: ${{ steps.filter.outputs.cpp }}
+    steps:
+      - uses: actions/checkout@v6
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Classify C/C++/CMake/CI changes
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" != "pull_request" ]]; then
+            echo "Non-PR event ($EVENT_NAME): enabling C++ ASAN+UBSAN job."
+            echo "cpp=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ -z "$PR_BASE_SHA" ]] || ! git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+            echo "PR base commit unavailable (${PR_BASE_SHA:-<empty>}): failing open with cpp=true."
+            echo "cpp=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          CPP_REGEX='^(src/|ggml/|tools/|tests/|include/|common/|vendor/|cmake/|Android-App/MobiInfer-Android/app/src/main/cpp/|CMakeLists\.txt$|CMakePresets\.json$|scripts/run-regression-suite\.sh$|\.github/workflows/regression\.yml$)'
+          CHANGED_FILES="$(git -c core.quotepath=false diff --name-only "${PR_BASE_SHA}...HEAD")"
+          echo "Changed files since ${PR_BASE_SHA}:"
+          printf '%s\n' "$CHANGED_FILES"
+
+          if grep -Eq "$CPP_REGEX" <<< "$CHANGED_FILES"; then
+            echo "Matched C/C++/CMake/CI path filter -> cpp=true"
+            echo "cpp=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No C/C++/CMake/CI paths changed -> cpp=false"
+            echo "cpp=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  host:
+    name: C++ Unit Tests (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install host build and fixture dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ccache ninja-build python3-numpy python3-yaml
+          echo "/usr/bin" >> "$GITHUB_PATH"
+      - name: Configure ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: host-release
+          max-size: 2G
+      - name: Build and run the offline CTest suite
+        env:
+          CMAKE_C_COMPILER_LAUNCHER: ccache
+          CMAKE_CXX_COMPILER_LAUNCHER: ccache
+        run: |
+          python3 -c 'import numpy, yaml'
+          bash scripts/run-regression-suite.sh --tier L0 --configure-host --jobs 4 --skip-android --skip-python
+      - name: Show ccache statistics
+        if: always()
+        run: command -v ccache >/dev/null && ccache -s || true
+
+  host-asan-ubsan:
+    name: C++ Memory Safety (ASan + UBSan)
+    needs: changes
+    if: always() && !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.cpp == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install host build and fixture dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ccache ninja-build python3-numpy python3-yaml
+          echo "/usr/bin" >> "$GITHUB_PATH"
+      - name: Configure ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: host-asan-ubsan
+          max-size: 2G
+      - name: Build and run L0 host CTests under ASAN + UBSAN
+        env:
+          # detect_leaks=0: LSan fails under restricted ptrace in containers.
+          # detect_odr_violation=0: vendor/miniaudio/miniaudio.h currently defines
+          #   ma_atomic_global_lock across libomni and server test binaries.
+          ASAN_OPTIONS: detect_leaks=0:detect_odr_violation=0:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          set -euo pipefail
+          BUILD_DIR="build-regression-asan-ubsan"
+          REGEX='^test-(moe-|kv-|qwen4-|qwen35-|minicpm5-moe|paged-kv-|server-|htp-|opbuf-|hexagon-|context-runtime-config|sched-graph-cache|chunk-pager-|spec-|gdn-|sampling-248k-fast|dspark-shortlist|perf-timer-mid-decode-sync|android-env-guard|load-mode-params|quant-int64-offsets)'
+          # Non-bug sanitizer-environment exclusions (both covered by the non-ASAN `host` job):
+          #   - test-kv-cells: raw RSS threshold (<40 MiB) exceeded by ASAN shadow/redzone overhead
+          #   - test-paged-kv-cache: exceeds timeout under ASAN+UBSAN instrumentation
+          EXCLUDE='^(test-kv-cells|test-paged-kv-cache)$'
+
+          cmake -S . -B "$BUILD_DIR" -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DGGML_NATIVE=OFF \
+            -DLLAMA_BUILD_TESTS=ON \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_TOOLS=ON \
+            -DLLAMA_BUILD_SERVER=ON \
+            -DLLAMA_BUILD_UI=OFF \
+            -DLLAMA_USE_PREBUILT_UI=OFF
+
+          mapfile -t TARGETS < <(
+            ctest --test-dir "$BUILD_DIR" -N -R "$REGEX" -E "$EXCLUDE" \
+              | awk '/Test[[:space:]]+#[0-9]+:/ {print $NF}' \
+              | grep -v '^test-moe-profile-generator$' || true
+          )
+          if [[ "${#TARGETS[@]}" -eq 0 ]]; then
+            echo "No ASAN+UBSAN CTest targets matched regex" >&2
+            exit 1
+          fi
+          cmake --build "$BUILD_DIR" --parallel 4 --target "${TARGETS[@]}"
+          ctest --test-dir "$BUILD_DIR" --parallel 4 --output-on-failure --no-tests=error --timeout 300 \
+            -R "$REGEX" -E "$EXCLUDE"
+      - name: Show ccache statistics
+        if: always()
+        run: command -v ccache >/dev/null && ccache -s || true
+
+  python:
+    name: Python & Script Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: bash scripts/run-regression-suite.sh --tier L0 --skip-android --skip-cpp
+
+  android:
+    name: Android Unit Tests & 16KB APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: Android-App/MobiInfer-Android
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: 'gradle'
+          cache-dependency-path: |
+            Android-App/MobiInfer-Android/**/*.gradle*
+            Android-App/MobiInfer-Android/gradle/wrapper/gradle-wrapper.properties
+      - name: Resolve Android SDK path
+        run: echo "ANDROID_SDK_DIR=${ANDROID_HOME}" >> "$GITHUB_ENV"
+      - name: Cache Android toolchain (SDK, NDK 27, CMake 4.1.2)
+        id: android-toolchain-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.ANDROID_SDK_DIR }}/platforms/android-36.1
+            ${{ env.ANDROID_SDK_DIR }}/build-tools/36.0.0
+            ${{ env.ANDROID_SDK_DIR }}/ndk/27.0.12077973
+            ${{ env.ANDROID_SDK_DIR }}/cmake/4.1.2
+          key: android-toolchain-${{ runner.os }}-api36.1-bt36.0.0-ndk27.0.12077973-cmake4.1.2
+      - name: Install the Android toolchain
+        if: steps.android-toolchain-cache.outputs.cache-hit != 'true'
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-36.1" "build-tools;36.0.0" "ndk;27.0.12077973" "cmake;4.1.2"
+      - name: Install ccache for Android NDK builds
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ccache
+      - name: Configure ccache (Android NDK)
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: android-ndk-arm64
+          max-size: 2G
+      - name: Run Android JVM tests
+        run: ./gradlew --no-daemon --build-cache --max-workers=3 -PenableVulkan=false :app:testDebugUnitTest
+      - name: Assemble CPU debug app and instrumentation APKs
+        run: |
+          ./gradlew --no-daemon --build-cache --max-workers=3 -PenableVulkan=false -PnativeBuildJobs=3 \
+            :app:assembleDebug :app:assembleDebugAndroidTest
+          test -s app/build/outputs/apk/debug/app-debug.apk
+          test -s app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+      - name: Show ccache statistics
+        if: always()
+        run: command -v ccache >/dev/null && ccache -s || true
+      - name: Validate APK packaging and 16 KB ELF page alignment
+        run: python3 -B ../../scripts/ci/check-apk-packaging.py app/build/outputs/apk/debug/app-debug.apk

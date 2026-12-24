@@ -440,7 +440,7 @@ static __attribute__((noinline)) void top_k_scan(const float * vals, uint32_t n,
 // Double-buffered streaming top-k scan for large rows (e.g. vocab 248320):
 // overlaps DDR DMA of chunk c+1 with HVX scan of chunk c inside the caller's VTCM row buffer.
 static void top_k_scan_stream_row(
-        dma_queue * dma_q, dma_addr_t src_addr, float * vtcm_buf, uint32_t n, uint32_t k, int32_t * out_i) {
+        dma_queue * dma_q, dma_addr_t src_addr, float * vtcm_buf, uint32_t n, uint32_t k, float * out_v, int32_t * out_i) {
     const uint32_t chunk_floats = (n >= 32768u) ? 16384u : 8192u; // 64 KB or 32 KB per buffer
     float * bufs[2] = { vtcm_buf, vtcm_buf + chunk_floats };
 
@@ -472,7 +472,7 @@ static void top_k_scan_stream_row(
         top_k_scan_chunk(bufs[c & 1u], cur_n, off, k, best_v, best_i, &cnt, &thr, nan_i, &nan_cnt);
     }
 
-    top_k_scan_finalize(k, best_v, best_i, cnt, nan_i, nan_cnt, NULL, out_i);
+    top_k_scan_finalize(k, best_v, best_i, cnt, nan_i, nan_cnt, out_v, out_i);
 }
 
 static inline void sort32_f32_hvx(uint8_t * values, uint8_t * indices, enum ggml_sort_order order) {
@@ -2718,18 +2718,30 @@ static void htp_sort_multi_row_job(const htp_thread_t * th, unsigned int n, unsi
     const uint32_t dst_bytes = (is_top_k ? k : ne00) * sizeof(int32_t);
     const bool stream_scan = is_top_k && htp_sort_is_small_top_k_scan(is_top_k, ne00, k) &&
                              ne00 >= 16384u && chunk_elems >= 16384u && src0->nb[0] == sizeof(float);
+    const bool emit_vals = is_top_k && (octx->op_params[15] == HTP_SORT_VARIANT_TOP_K_VALUES) &&
+                           (octx->dsts[1] != NULL);
 
     if (stream_scan) {
+        const struct htp_tensor * dst_vals = emit_vals ? octx->dsts[1] : NULL;
+        // Reuse the leading k floats of values_buf (in VTCM, 128B aligned) after scan completes
+        // to stage top-k values for DMA writeback to dsts[1].
+        float * vals_out_vtcm = emit_vals ? values_buf : NULL;
+        const uint32_t vals_row_stride = emit_vals ? (k * (uint32_t) sizeof(float)) : 0u;
         struct htp_tensor_row_coord coord = init_row_coord(r_start, ne01, ne02, &kparams->div_ne01, &kparams->div_ne01_ne02);
         for (uint32_t r = r_start; r < r_end; r++) {
             dma_addr_t src_addr = src0->data + coord_offset(coord, nb01, nb02, nb03);
             dma_addr_t dst_addr = dst->data + coord_offset(coord, nb1, nb2, nb3);
 
             htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) r);
-            top_k_scan_stream_row(dma_q, src_addr, values_buf, ne00, k, indices_buf);
+            top_k_scan_stream_row(dma_q, src_addr, values_buf, ne00, k, vals_out_vtcm, indices_buf);
             htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) r);
 
-            dma_sync_write(dma_q, dst_addr, indices_buf, dst_bytes);
+            dma_queue_push(dma_q, dma_make_data(dst_addr, indices_buf), dst_bytes, dst_bytes, dst_bytes, 1);
+            if (emit_vals) {
+                const dma_addr_t vdst_addr = dst_vals->data + (dma_addr_t) r * vals_row_stride;
+                dma_queue_push(dma_q, dma_make_data(vdst_addr, vals_out_vtcm), vals_row_stride, vals_row_stride, vals_row_stride, 1);
+            }
+            dma_queue_flush(dma_q);
             step_row_coord(&coord, ne01, ne02);
         }
     } else if (kparams->n_slots == 2) {

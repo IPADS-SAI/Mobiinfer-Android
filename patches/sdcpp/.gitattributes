@@ -1,0 +1,3 @@
+*.patch -text
+series -text
+source.lock text eol=lf

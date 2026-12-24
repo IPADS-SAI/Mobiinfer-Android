@@ -1,0 +1,609 @@
+#!/usr/bin/env python3
+"""Prepare a verified, patched stable-diffusion.cpp source tree for imagegen.
+
+Reads only committed Git objects from the locked submodules (never modifies
+the submodule working trees) and applies patches/sdcpp/series inside a private
+scratch index before atomically publishing <out-dir>/<source-key>/{src,READY}.
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+from pathlib import Path
+from typing import Any
+
+INIT_HELP = (
+    "Initialize the pinned submodules with:\n"
+    "  git submodule sync -- third_party/stable-diffusion.cpp\n"
+    "  git submodule update --init --checkout -- third_party/stable-diffusion.cpp\n"
+    "  git -C third_party/stable-diffusion.cpp submodule sync -- ggml\n"
+    "  git -C third_party/stable-diffusion.cpp submodule update --init --checkout -- ggml"
+)
+
+PATCH_NAME_RE = re.compile(r"^[0-9]+-[a-z0-9-]+\.patch$")
+HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+DROPPED_GITLINKS = (
+    "ggml",
+    "examples/server/frontend",
+    "thirdparty/libwebp",
+    "thirdparty/libwebm",
+)
+STRIP_GIT_ENV = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+)
+SD_SUBMODULE_REL = "third_party/stable-diffusion.cpp"
+
+
+class PrepareError(RuntimeError):
+    pass
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def clean_git_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in STRIP_GIT_ENV}
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
+    env["LC_ALL"] = "C"
+    if extra:
+        env.update(extra)
+    return env
+
+
+def run_git(
+    args: list[str],
+    *,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    text: bool = True,
+    capture_stdout: bool = True,
+    check: bool = True,
+) -> subprocess.CompletedProcess[Any]:
+    cmd = ["git", *args]
+    res = subprocess.run(
+        cmd,
+        cwd=str(cwd) if cwd else None,
+        env=env if env is not None else clean_git_env(),
+        stdout=subprocess.PIPE if capture_stdout else subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=text,
+        check=False,
+    )
+    if check and res.returncode != 0:
+        err = res.stderr if isinstance(res.stderr, str) else res.stderr.decode("utf-8", "replace")
+        raise PrepareError(f"git command failed ({' '.join(cmd)}): {err.strip()}")
+    return res
+
+
+def validate_hex(value: Any, pattern: re.Pattern[str], label: str) -> str:
+    if not isinstance(value, str) or not pattern.match(value):
+        raise PrepareError(f"invalid {label} in lock file: {value!r}")
+    return value
+
+
+def load_and_verify_lock(lock_path: Path) -> tuple[dict[str, Any], list[Path]]:
+    if not lock_path.is_file():
+        raise PrepareError(f"lock file not found: {lock_path}")
+    try:
+        lock = json.loads(lock_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise PrepareError(f"invalid JSON in lock file {lock_path}: {exc}") from exc
+
+    if not isinstance(lock, dict):
+        raise PrepareError(f"lock file root must be a JSON object: {lock_path}")
+
+    prepare_version = lock.get("prepare_version")
+    if not isinstance(prepare_version, int) or prepare_version < 1:
+        raise PrepareError(f"invalid prepare_version: {prepare_version!r}")
+
+    for field in ("sd_commit", "ggml_commit", "base_tree", "compat_tree", "source_tree"):
+        validate_hex(lock.get(field), HEX40_RE, field)
+
+    series_name = lock.get("series_file", "series")
+    if not isinstance(series_name, str) or "/" in series_name or "\\" in series_name or series_name in ("", ".", ".."):
+        raise PrepareError(f"invalid series_file in lock file: {series_name!r}")
+
+    patch_dir = lock_path.parent.resolve()
+    series_path = (patch_dir / series_name).resolve()
+    if series_path.parent != patch_dir or not series_path.is_file():
+        raise PrepareError(f"series file missing or escapes patch dir: {series_path}")
+
+    expected_series_sha = validate_hex(lock.get("series_sha256"), HEX64_RE, "series_sha256")
+    actual_series_sha = sha256_file(series_path)
+    if actual_series_sha != expected_series_sha:
+        raise PrepareError(
+            f"series digest mismatch for {series_path}: actual={actual_series_sha} expected={expected_series_sha}"
+        )
+
+    raw_patches = lock.get("patches")
+    if not isinstance(raw_patches, list) or not raw_patches:
+        raise PrepareError("lock file must declare a non-empty 'patches' list")
+
+    declared_map: dict[str, str] = {}
+    declared_order: list[str] = []
+    for idx, entry in enumerate(raw_patches):
+        if not isinstance(entry, dict):
+            raise PrepareError(f"lock patches[{idx}] must be an object")
+        name = entry.get("name")
+        if not isinstance(name, str) or not PATCH_NAME_RE.match(name):
+            raise PrepareError(f"invalid patch name in lock patches[{idx}]: {name!r}")
+        if name in declared_map:
+            raise PrepareError(f"duplicate patch entry in lock file: {name}")
+        digest = validate_hex(entry.get("sha256"), HEX64_RE, f"patches[{name}].sha256")
+        declared_map[name] = digest
+        declared_order.append(name)
+
+    series_lines = [line.strip() for line in series_path.read_text(encoding="utf-8").splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    if not series_lines:
+        raise PrepareError(f"series file is empty: {series_path}")
+
+    seen_series: set[str] = set()
+    for name in series_lines:
+        if not PATCH_NAME_RE.match(name):
+            raise PrepareError(f"invalid patch name in {series_path}: {name!r}")
+        if name in seen_series:
+            raise PrepareError(f"duplicate patch in {series_path}: {name}")
+        seen_series.add(name)
+
+    if series_lines != declared_order:
+        raise PrepareError(
+            f"series order mismatch: series={series_lines} lock={declared_order}"
+        )
+
+    # Reject undeclared .patch files in the patch directory.
+    on_disk_patches = sorted(p.name for p in patch_dir.glob("*.patch") if p.is_file())
+    if on_disk_patches != sorted(declared_order):
+        extra = sorted(set(on_disk_patches) - set(declared_order))
+        missing = sorted(set(declared_order) - set(on_disk_patches))
+        raise PrepareError(
+            f"patch directory mismatch in {patch_dir}: undeclared={extra} missing={missing}"
+        )
+
+    patch_paths: list[Path] = []
+    for name in series_lines:
+        p = (patch_dir / name).resolve()
+        if p.parent != patch_dir or not p.is_file():
+            raise PrepareError(f"patch missing or escapes patch dir: {name}")
+        actual_sha = sha256_file(p)
+        expected_sha = declared_map[name]
+        if actual_sha != expected_sha:
+            raise PrepareError(
+                f"patch digest mismatch for {name}: actual={actual_sha} expected={expected_sha}"
+            )
+        patch_paths.append(p)
+
+    compat_count = lock.get("compat_patch_count", len(patch_paths))
+    if not isinstance(compat_count, int) or compat_count < 1 or compat_count > len(patch_paths):
+        raise PrepareError(f"invalid compat_patch_count: {compat_count!r}")
+
+    return lock, patch_paths
+
+
+def compute_source_key(lock: dict[str, Any]) -> str:
+    payload = {
+        "prepare_version": lock["prepare_version"],
+        "sd_commit": lock["sd_commit"],
+        "ggml_commit": lock["ggml_commit"],
+        "base_tree": lock["base_tree"],
+        "compat_patch_count": lock.get("compat_patch_count", len(lock["patches"])),
+        "compat_tree": lock["compat_tree"],
+        "source_tree": lock["source_tree"],
+        "series_sha256": lock["series_sha256"],
+        "patches": lock["patches"],
+        "features": lock.get("features", {}),
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:16]
+
+
+def parent_gitlink_commit(repo_root: Path, rel_path: str) -> str | None:
+    # Only check if repo_root is a git checkout.
+    check = run_git(["-C", str(repo_root), "rev-parse", "--is-inside-work-tree"], check=False)
+    if check.returncode != 0:
+        return None
+    # Prefer staged index entry (covers initial submodule registration before commit),
+    # then HEAD.
+    staged = run_git(["-C", str(repo_root), "ls-files", "--stage", "--", rel_path], check=False)
+    if staged.returncode == 0 and staged.stdout.strip():
+        parts = staged.stdout.strip().split()
+        if len(parts) >= 2 and parts[0] == "160000":
+            return parts[1]
+        raise PrepareError(
+            f"{rel_path} in {repo_root} is not a gitlink (mode={parts[0] if parts else '?'}). "
+            f"Expected mode 160000.\n{INIT_HELP}"
+        )
+    head = run_git(["-C", str(repo_root), "rev-parse", f"HEAD:{rel_path}"], check=False)
+    if head.returncode == 0:
+        return head.stdout.strip()
+    return None
+
+
+def validate_checkout(path: Path, expected_commit: str, label: str) -> Path:
+    if not path.is_dir():
+        raise PrepareError(
+            f"{label} checkout missing: {path} (expected commit {expected_commit}).\n{INIT_HELP}"
+        )
+    resolved = path.resolve()
+    top = run_git(["-C", str(resolved), "rev-parse", "--show-toplevel"], check=False)
+    if top.returncode != 0:
+        raise PrepareError(
+            f"{label} is not a Git checkout: {resolved} (expected commit {expected_commit}).\n{INIT_HELP}"
+        )
+    top_path = Path(top.stdout.strip()).resolve()
+    if top_path != resolved:
+        raise PrepareError(
+            f"{label} path {resolved} is a subdirectory of {top_path}, not a checkout root.\n{INIT_HELP}"
+        )
+    head = run_git(["-C", str(resolved), "rev-parse", "HEAD"], check=False)
+    if head.returncode != 0:
+        raise PrepareError(f"cannot resolve HEAD in {resolved}.\n{INIT_HELP}")
+    actual_commit = head.stdout.strip()
+    if actual_commit != expected_commit:
+        raise PrepareError(
+            f"wrong commit in {label} ({resolved}): actual={actual_commit} expected={expected_commit}.\n{INIT_HELP}"
+        )
+    dirty = run_git(
+        ["-C", str(resolved), "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=all"]
+    ).stdout.strip()
+    if dirty:
+        raise PrepareError(
+            f"tracked modifications found in {label} ({resolved}):\n{dirty}\n"
+            f"Do not patch the submodule directly; restore clean HEAD {expected_commit}."
+        )
+    return resolved
+
+
+def _is_within_root(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def _git_tree_sort_key(entry: tuple[bytes, bytes, bytes]) -> bytes:
+    mode, name, _ = entry
+    return name + (b"/" if mode == b"40000" else b"")
+
+
+def compute_git_tree_id(src_dir: Path) -> str | None:
+    """Compute exact Git SHA-1 tree ID of src_dir in pure Python.
+
+    Rejects symlinks that are absolute or escape src_dir, as well as any
+    non-regular/non-directory/non-symlink filesystem entries.
+    """
+    if src_dir.is_symlink() or not src_dir.is_dir():
+        return None
+    root = src_dir.resolve()
+
+    def hash_dir(cur: Path) -> bytes | None:
+        entries: list[tuple[bytes, bytes, bytes]] = []
+        try:
+            with os.scandir(cur) as it:
+                children = list(it)
+        except OSError:
+            return None
+
+        for child in children:
+            child_path = Path(child.path)
+            try:
+                st = child.stat(follow_symlinks=False)
+            except OSError:
+                return None
+
+            name_bytes = os.fsencode(child.name)
+            fmode = st.st_mode
+            if stat.S_ISLNK(fmode):
+                try:
+                    raw_target = os.readlink(child_path)
+                except OSError:
+                    return None
+                if os.path.isabs(raw_target):
+                    return None
+                # Ensure the symlink target stays strictly inside src_dir.
+                resolved_target = (cur / raw_target).resolve(strict=False)
+                if not _is_within_root(resolved_target, root):
+                    return None
+                target_bytes = os.fsencode(raw_target)
+                h = hashlib.sha1(b"blob " + str(len(target_bytes)).encode("ascii") + b"\0" + target_bytes)
+                entries.append((b"120000", name_bytes, h.digest()))
+            elif stat.S_ISDIR(fmode):
+                sub_sha = hash_dir(child_path)
+                if sub_sha is None:
+                    return None
+                entries.append((b"40000", name_bytes, sub_sha))
+            elif stat.S_ISREG(fmode):
+                h = hashlib.sha1(b"blob " + str(st.st_size).encode("ascii") + b"\0")
+                try:
+                    with child_path.open("rb") as f:
+                        for chunk in iter(lambda: f.read(1 << 20), b""):
+                            h.update(chunk)
+                except OSError:
+                    return None
+                git_mode = b"100755" if (fmode & stat.S_IXUSR) else b"100644"
+                entries.append((git_mode, name_bytes, h.digest()))
+            else:
+                return None
+
+        # Git trees do not store empty directories; ignore if a subdir is empty.
+        if not entries and cur != root:
+            return b""
+
+        entries.sort(key=_git_tree_sort_key)
+        payload = bytearray()
+        for mode, name_bytes, sha20 in entries:
+            if sha20 == b"":
+                continue
+            payload.extend(mode)
+            payload.extend(b" ")
+            payload.extend(name_bytes)
+            payload.extend(b"\0")
+            payload.extend(sha20)
+        return hashlib.sha1(b"tree " + str(len(payload)).encode("ascii") + b"\0" + payload).digest()
+
+    digest = hash_dir(root)
+    if not digest:
+        return None
+    return digest.hex()
+
+
+def ready_matches(ready_path: Path, expected: dict[str, Any], src_dir: Path) -> bool:
+    if ready_path.is_symlink() or not ready_path.is_file():
+        return False
+    if src_dir.is_symlink() or not src_dir.is_dir():
+        return False
+    if (src_dir / "CMakeLists.txt").is_symlink() or not (src_dir / "CMakeLists.txt").is_file():
+        return False
+    if ready_path.resolve().parent != src_dir.resolve().parent:
+        return False
+    try:
+        actual = json.loads(ready_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(actual, dict):
+        return False
+    for k, v in expected.items():
+        if actual.get(k) != v:
+            return False
+    actual_tree = compute_git_tree_id(src_dir)
+    if actual_tree != expected["source_tree"]:
+        return False
+    return True
+
+
+def is_subpath(child: Path, parent: Path) -> bool:
+    try:
+        child.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def prepare(args: argparse.Namespace) -> dict[str, Any]:
+    repo_root = Path(args.repo_root).resolve()
+    lock_path = Path(args.lock).resolve() if args.lock else (repo_root / "patches/sdcpp/source.lock").resolve()
+    out_root = Path(args.out_dir).resolve()
+
+    lock, patch_paths = load_and_verify_lock(lock_path)
+    source_key = compute_source_key(lock)
+    sd_ref = lock["sd_commit"]
+    gg_ref = lock["ggml_commit"]
+    base_tree = lock["base_tree"]
+    compat_tree = lock["compat_tree"]
+    source_tree = lock["source_tree"]
+    compat_count = lock.get("compat_patch_count", len(patch_paths))
+
+    expected_ready: dict[str, Any] = {
+        "prepare_version": lock["prepare_version"],
+        "source_key": source_key,
+        "sd_commit": sd_ref,
+        "ggml_commit": gg_ref,
+        "base_tree": base_tree,
+        "compat_tree": compat_tree,
+        "source_tree": source_tree,
+        "series_sha256": lock["series_sha256"],
+        "features": lock.get("features", {}),
+    }
+
+    target_dir = out_root / source_key
+    target_src = target_dir / "src"
+    target_ready = target_dir / "READY"
+
+    if args.verify_export:
+        export_dir = Path(args.verify_export).resolve()
+        sibling_lock = export_dir.parent / f".{export_dir.name}.lock"
+        if sibling_lock.is_file():
+            with sibling_lock.open("r") as lf:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_SH)
+                ok = ready_matches(export_dir / "READY", expected_ready, export_dir / "src")
+        else:
+            ok = ready_matches(export_dir / "READY", expected_ready, export_dir / "src")
+        if not ok:
+            raise PrepareError(
+                f"exported source tree at {export_dir} failed integrity/tree verification against lock {lock_path}"
+            )
+        return {**expected_ready, "source_dir": str(export_dir / "src"), "cached": True}
+
+    sd_path = Path(args.sd_dir) if args.sd_dir else (repo_root / SD_SUBMODULE_REL)
+    gg_path = Path(args.ggml_dir) if args.ggml_dir else (sd_path / "ggml")
+
+    # Verify parent gitlink when using the default submodule path.
+    if not args.sd_dir:
+        gitlink = parent_gitlink_commit(repo_root, SD_SUBMODULE_REL)
+        if gitlink is not None and gitlink != sd_ref:
+            raise PrepareError(
+                f"parent gitlink mismatch for {SD_SUBMODULE_REL}: actual={gitlink} expected={sd_ref}.\n{INIT_HELP}"
+            )
+
+    sd_resolved = validate_checkout(sd_path, sd_ref, SD_SUBMODULE_REL)
+    sd_gg_gitlink = run_git(["-C", str(sd_resolved), "rev-parse", "HEAD:ggml"]).stdout.strip()
+    if sd_gg_gitlink != gg_ref:
+        raise PrepareError(
+            f"ggml gitlink mismatch in {sd_resolved}: actual={sd_gg_gitlink} expected={gg_ref}.\n{INIT_HELP}"
+        )
+    gg_resolved = validate_checkout(gg_path, gg_ref, "ggml")
+
+    if is_subpath(out_root, sd_resolved) or is_subpath(out_root, gg_resolved):
+        raise PrepareError(f"output directory must be outside both submodule checkouts: {out_root}")
+
+    sd_objects = run_git(["-C", str(sd_resolved), "rev-parse", "--path-format=absolute", "--git-path", "objects"]).stdout.strip()
+    gg_objects = run_git(["-C", str(gg_resolved), "rev-parse", "--path-format=absolute", "--git-path", "objects"]).stdout.strip()
+    if ":" in sd_objects or ":" in gg_objects:
+        raise PrepareError(f"object paths containing ':' are unsupported: {sd_objects}, {gg_objects}")
+
+    out_root.mkdir(parents=True, exist_ok=True)
+    lock_file = out_root / f".{source_key}.lock"
+    with lock_file.open("a+") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_SH)
+        if ready_matches(target_ready, expected_ready, target_src):
+            return {**expected_ready, "source_dir": str(target_src), "cached": True}
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        if ready_matches(target_ready, expected_ready, target_src):
+            return {**expected_ready, "source_dir": str(target_src), "cached": True}
+
+        tmp_dir = out_root / f".tmp-{source_key}-{os.getpid()}"
+        if tmp_dir.exists():
+            shutil.rmtree(tmp_dir)
+        tmp_dir.mkdir(parents=True)
+        try:
+            assembly = tmp_dir / "assembly"
+            run_git(["init", "-q", "--template=", "--object-format=sha1", str(assembly)])
+            idx_env = clean_git_env({"GIT_ALTERNATE_OBJECT_DIRECTORIES": f"{sd_objects}:{gg_objects}"})
+
+            run_git(["read-tree", f"{sd_ref}^{{tree}}"], cwd=assembly, env=idx_env)
+            run_git(["update-index", "--force-remove", "--", *DROPPED_GITLINKS], cwd=assembly, env=idx_env)
+            run_git(["read-tree", "--prefix=ggml/", f"{gg_ref}^{{tree}}"], cwd=assembly, env=idx_env)
+
+            actual_base = run_git(["write-tree"], cwd=assembly, env=idx_env).stdout.strip()
+            if actual_base != base_tree:
+                raise PrepareError(
+                    f"base tree mismatch: actual={actual_base} expected={base_tree}"
+                )
+
+            for idx, patch_path in enumerate(patch_paths, start=1):
+                chk = run_git(["apply", "--cached", "--check", str(patch_path)], cwd=assembly, env=idx_env, check=False)
+                if chk.returncode != 0:
+                    raise PrepareError(
+                        f"patch check failed for {patch_path.name}: {chk.stderr.strip()}"
+                    )
+                run_git(["apply", "--cached", str(patch_path)], cwd=assembly, env=idx_env)
+                if idx == compat_count:
+                    actual_compat = run_git(["write-tree"], cwd=assembly, env=idx_env).stdout.strip()
+                    if actual_compat != compat_tree:
+                        raise PrepareError(
+                            f"compat tree mismatch after {patch_path.name}: actual={actual_compat} expected={compat_tree}"
+                        )
+
+            actual_tree = run_git(["write-tree"], cwd=assembly, env=idx_env).stdout.strip()
+            if actual_tree != source_tree:
+                raise PrepareError(
+                    f"source tree mismatch: actual={actual_tree} expected={source_tree}"
+                )
+
+            tmp_src = tmp_dir / "src"
+            tmp_src.mkdir()
+            archive = run_git(
+                ["-c", "core.autocrlf=false", "archive", "--worktree-attributes", "--format=tar", actual_tree],
+                cwd=assembly,
+                env=idx_env,
+                text=False,
+            )
+            with tarfile.open(fileobj=io.BytesIO(archive.stdout), mode="r:") as tf:
+                tf.extractall(path=tmp_src)
+
+            shutil.rmtree(assembly)
+
+            exported_tree = compute_git_tree_id(tmp_src)
+            if exported_tree != actual_tree:
+                raise PrepareError(
+                    f"exported source tree hash mismatch after archive extraction: "
+                    f"actual={exported_tree} expected={actual_tree}"
+                )
+
+            sentinel = tmp_src / "ggml/src/ggml-hexagon/ggml-hexagon-image-skel.h"
+            if not sentinel.is_file():
+                raise PrepareError(f"missing expected patched header after export: {sentinel}")
+
+            (tmp_dir / "READY").write_text(
+                json.dumps(expected_ready, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+
+            # Atomically publish: if target_dir exists (corrupt/incomplete), move it aside first.
+            backup_dir: Path | None = None
+            if target_dir.exists():
+                backup_dir = out_root / f".stale-{source_key}-{os.getpid()}"
+                if backup_dir.exists():
+                    shutil.rmtree(backup_dir)
+                os.rename(target_dir, backup_dir)
+            try:
+                os.rename(tmp_dir, target_dir)
+            except BaseException:
+                if backup_dir is not None and backup_dir.exists() and not target_dir.exists():
+                    os.rename(backup_dir, target_dir)
+                raise
+            if backup_dir is not None and backup_dir.exists():
+                shutil.rmtree(backup_dir)
+        except BaseException:
+            if tmp_dir.exists():
+                shutil.rmtree(tmp_dir)
+            raise
+
+    return {**expected_ready, "source_dir": str(target_src), "cached": False}
+
+
+def main(argv: list[str] | None = None) -> int:
+    default_repo = Path(__file__).resolve().parents[2]
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repo-root", default=str(default_repo), help="Mobiinfer-Android repository root")
+    parser.add_argument("--lock", default=None, help="Path to patches/sdcpp/source.lock")
+    parser.add_argument("--out-dir", default=str(default_repo / "build/imagegen-source"), help="Output cache directory")
+    parser.add_argument("--sd-dir", default=None, help="Override stable-diffusion.cpp checkout path")
+    parser.add_argument("--ggml-dir", default=None, help="Override image ggml checkout path")
+    parser.add_argument("--verify-export", default=None, help="Verify an offline pre-exported <source-key> dir")
+    parser.add_argument("--format", choices=("path", "json", "env"), default="json", help="Output format")
+    args = parser.parse_args(argv)
+
+    try:
+        result = prepare(args)
+    except PrepareError as exc:
+        print(f"prepare-sdcpp: ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    if args.format == "path":
+        print(result["source_dir"])
+    elif args.format == "env":
+        print(f"SDCPP_SOURCE_DIR={result['source_dir']}")
+        print(f"SDCPP_SOURCE_KEY={result['source_key']}")
+        print(f"SDCPP_SOURCE_TREE={result['source_tree']}")
+        print(f"SDCPP_COMMIT={result['sd_commit']}")
+        print(f"SDCPP_GGML_COMMIT={result['ggml_commit']}")
+    else:
+        print(json.dumps(result, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -202,16 +202,6 @@ object ConversationMarkdownExporter {
         return (prefix + notice) to true
     }
 
-    private fun truncateSurrogateSafe(text: String, maxLen: Int): String {
-        if (maxLen <= 0) return ""
-        if (text.length <= maxLen) return text
-        var end = maxLen
-        if (end > 0 && Character.isHighSurrogate(text[end - 1])) {
-            end -= 1
-        }
-        return text.substring(0, end)
-    }
-
     private fun formatTurn(turn: ExportTurn, labels: ExportLabels): String? {
         val body = StringBuilder()
         when (turn.role) {

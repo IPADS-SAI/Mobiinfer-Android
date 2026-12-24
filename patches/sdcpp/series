@@ -1,0 +1,11 @@
+10-ggml-core.patch
+20-ggml-hexagon.patch
+30-sd-runtime.patch
+40-sd-model.patch
+50-sd-api-pipeline.patch
+60-sd-moe-context.patch
+70-sd-moe-llada2.patch
+80-ggml-hexagon-dma64.patch
+85-ggml-sched-inplace-view.patch
+90-ggml-hexagon-memory-policy.patch
+95-hexagon-weight-budget.patch

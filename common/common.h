@@ -325,6 +325,7 @@ enum common_speculative_pool_src {
 struct common_params_speculative_draft {
     int32_t n_max = 3; // maximum number of tokens to draft during speculative decoding
     int32_t n_min = 0; // minimum number of draft tokens to use for speculative decoding
+    bool    n_max_explicit = false; // true when --spec-draft-n-max was explicitly provided
 
     // G2-A4 split of the runtime knobs that used to be all derived from n_max.
     // 0 keeps the legacy behavior (block rows / candidates derived from n_max).

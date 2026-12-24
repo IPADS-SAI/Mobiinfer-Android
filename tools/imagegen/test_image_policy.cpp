@@ -1,0 +1,305 @@
+#include "image_policy.h"
+#include "imagegen.h"
+#include "../../Android-App/MobiInfer-Android/app/src/main/cpp/android_env_guard.h"
+
+#include <cmath>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <type_traits>
+
+// C ABI layout freeze for imagegen_gen_params: new fields must only be appended
+// at the tail so prebuilt JNI/host callers never observe shifted field offsets.
+static_assert(std::is_standard_layout_v<imagegen_gen_params>,
+              "imagegen_gen_params must remain standard-layout for C ABI");
+static_assert(std::is_trivially_copyable_v<imagegen_gen_params>,
+              "imagegen_gen_params must remain trivially copyable for C ABI");
+static_assert(offsetof(imagegen_gen_params, prompt) == 0,
+              "imagegen_gen_params.prompt must stay at offset 0");
+static_assert(offsetof(imagegen_gen_params, negative_prompt) > offsetof(imagegen_gen_params, prompt));
+static_assert(offsetof(imagegen_gen_params, width) > offsetof(imagegen_gen_params, negative_prompt));
+static_assert(offsetof(imagegen_gen_params, height) > offsetof(imagegen_gen_params, width));
+static_assert(offsetof(imagegen_gen_params, steps) > offsetof(imagegen_gen_params, height));
+static_assert(offsetof(imagegen_gen_params, cfg_scale) > offsetof(imagegen_gen_params, steps));
+static_assert(offsetof(imagegen_gen_params, seed) > offsetof(imagegen_gen_params, cfg_scale));
+static_assert(offsetof(imagegen_gen_params, vae_tiling) > offsetof(imagegen_gen_params, seed));
+static_assert(offsetof(imagegen_gen_params, on_step) > offsetof(imagegen_gen_params, vae_tiling));
+static_assert(offsetof(imagegen_gen_params, on_step_user_data) > offsetof(imagegen_gen_params, on_step));
+static_assert(offsetof(imagegen_gen_params, on_preview) > offsetof(imagegen_gen_params, on_step_user_data));
+static_assert(offsetof(imagegen_gen_params, on_preview_user_data) > offsetof(imagegen_gen_params, on_preview));
+static_assert(offsetof(imagegen_gen_params, vae_tile_size) > offsetof(imagegen_gen_params, on_preview_user_data));
+static_assert(offsetof(imagegen_gen_params, vae_tile_overlap) > offsetof(imagegen_gen_params, vae_tile_size));
+#if defined(__LP64__)
+static_assert(offsetof(imagegen_gen_params, prompt) == 0);
+static_assert(offsetof(imagegen_gen_params, negative_prompt) == 8);
+static_assert(offsetof(imagegen_gen_params, width) == 16);
+static_assert(offsetof(imagegen_gen_params, height) == 20);
+static_assert(offsetof(imagegen_gen_params, steps) == 24);
+static_assert(offsetof(imagegen_gen_params, cfg_scale) == 28);
+static_assert(offsetof(imagegen_gen_params, seed) == 32);
+static_assert(offsetof(imagegen_gen_params, vae_tiling) == 40);
+static_assert(offsetof(imagegen_gen_params, on_step) == 48);
+static_assert(offsetof(imagegen_gen_params, on_step_user_data) == 56);
+static_assert(offsetof(imagegen_gen_params, on_preview) == 64);
+static_assert(offsetof(imagegen_gen_params, on_preview_user_data) == 72);
+static_assert(offsetof(imagegen_gen_params, vae_tile_size) == 80);
+static_assert(offsetof(imagegen_gen_params, vae_tile_overlap) == 84);
+static_assert(sizeof(imagegen_gen_params) == 88,
+              "imagegen_gen_params LP64 ABI size changed; update ABI tests if intentionally extended");
+#endif
+
+using namespace imagegen_policy;
+
+// Unconditional assertion macro: never elided under -DNDEBUG.
+#define CHECK(cond)                                                                \
+    do {                                                                           \
+        if (!(cond)) {                                                             \
+            std::fprintf(stderr, "CHECK FAILED at %s:%d: %s\n", __FILE__, __LINE__, \
+                         #cond);                                                   \
+            std::exit(1);                                                          \
+        }                                                                          \
+    } while (0)
+
+static void test_arch_parsing() {
+    CHECK(parse_hexagon_arch_version("v85") == 85);
+    CHECK(parse_hexagon_arch_version("V81") == 81);
+    CHECK(parse_hexagon_arch_version("79") == 79);
+    CHECK(parse_hexagon_arch_version(" v73 ") == 73);
+    CHECK(parse_hexagon_arch_version("") == 0);
+    CHECK(parse_hexagon_arch_version("auto") == 0);
+    CHECK(parse_hexagon_arch_version("v81x") == 0);
+
+    CHECK(is_high_vmem_hexagon_arch("v85"));
+    CHECK(is_high_vmem_hexagon_arch("v81"));
+    CHECK(!is_high_vmem_hexagon_arch("v79"));
+    CHECK(!is_high_vmem_hexagon_arch("v75"));
+    CHECK(!is_high_vmem_hexagon_arch("v73"));
+    CHECK(!is_high_vmem_hexagon_arch(""));
+}
+
+static void test_size_token_parsing() {
+    CHECK(parse_size_token_bytes("3072M") == 3072LL * kMiB);
+    CHECK(parse_size_token_bytes("512MB") == 512LL * kMiB);
+    CHECK(parse_size_token_bytes(" 512 mb ") == 512LL * kMiB);
+    CHECK(parse_size_token_bytes("4G") == 4LL * kGiB);
+    CHECK(parse_size_token_bytes("4GB") == 4LL * kGiB);
+    CHECK(parse_size_token_bytes("1.5G") == 1536LL * kMiB);
+    CHECK(parse_size_token_bytes("1.5GB") == 1536LL * kMiB);
+    CHECK(parse_size_token_bytes("2.5M") == 2560LL * 1024LL);
+    CHECK(parse_size_token_bytes("64KB") == 64LL * 1024LL);
+    CHECK(parse_size_token_bytes("1024B") == 1024LL);
+    CHECK(parse_size_token_bytes("268435456B") == 256LL * kMiB);
+    // Unitless tokens default to MiB (matching ggml-hexagon parse_mbuf_size).
+    CHECK(parse_size_token_bytes("1536") == 1536LL * kMiB);
+    CHECK(parse_size_token_bytes(" 512 ") == 512LL * kMiB);
+    CHECK(parse_size_token_bytes("1.5") == 1536LL * 1024LL);
+    CHECK(parse_size_token_bytes("512M") == 512LL * kMiB);
+
+    // Invalid / rejected inputs
+    CHECK(parse_size_token_bytes("") == 0);
+    CHECK(parse_size_token_bytes("0M") == 0);
+    CHECK(parse_size_token_bytes("-512M") == 0);
+    CHECK(parse_size_token_bytes("NaN") == 0);
+    CHECK(parse_size_token_bytes("inf") == 0);
+    CHECK(parse_size_token_bytes("0x100M") == 0);
+    CHECK(parse_size_token_bytes("512MX") == 0);
+    CHECK(parse_size_token_bytes("abc") == 0);
+
+    // MBUF dyn extraction with unitless (MiB), fractional, explicit bytes, & two-letter units
+    CHECK(parse_mbuf_dyn_bytes("1536,1536,5120") == 1536LL * kMiB);
+    CHECK(parse_mbuf_dyn_bytes("512M,1024M,4G") == 512LL * kMiB);
+    CHECK(parse_mbuf_dyn_bytes("1024B,1536,5120") == 1024LL);
+    CHECK(parse_mbuf_dyn_bytes("1.5GB,1536MB,5GB") == 1536LL * kMiB);
+    CHECK(parse_mbuf_dyn_bytes("512MB,1024MB,4GB") == 512LL * kMiB);
+}
+
+static void test_mbuf_and_oppoll_policy() {
+    // 16 GB v81 / v85 -> 3072M,1536M,6144M and OPPOLL=0
+    {
+        auto p = resolve_imagegen_hexagon_env(15LL * kGiB, "v81", "", "");
+        CHECK(p.mbuf == "3072M,1536M,6144M");
+        CHECK(p.mbuf_dyn_bytes == 3072LL * kMiB);
+        CHECK(p.oppoll == "0");
+        CHECK(!p.mbuf_overridden && !p.oppoll_overridden);
+    }
+    {
+        auto p = resolve_imagegen_hexagon_env(16LL * kGiB, "v85", "", "");
+        CHECK(p.mbuf == "3072M,1536M,6144M");
+        CHECK(p.mbuf_dyn_bytes == 3072LL * kMiB);
+        CHECK(p.oppoll == "0");
+    }
+    // 12 GB v81 / v85 -> 1536M,1536M,5120M
+    {
+        auto p = resolve_imagegen_hexagon_env(11LL * kGiB, "v81", "", "");
+        CHECK(p.mbuf == "1536M,1536M,5120M");
+        CHECK(p.mbuf_dyn_bytes == 1536LL * kMiB);
+        CHECK(p.oppoll == "0");
+    }
+    // 8 GB v81 -> conservative
+    {
+        auto p = resolve_imagegen_hexagon_env(8LL * kGiB, "v81", "", "");
+        CHECK(p.mbuf == "256M,512M,4096M");
+        CHECK(p.mbuf_dyn_bytes == 256LL * kMiB);
+    }
+    // v79 / v75 / v73 -> defer to arch-generation defaults (empty mbuf), preserving arch dyn caps
+    {
+        auto p16 = resolve_imagegen_hexagon_env(15LL * kGiB, "v79", "", "");
+        CHECK(p16.mbuf.empty());
+        CHECK(p16.mbuf_dyn_bytes == 512LL * kMiB);
+        CHECK(p16.oppoll == "0");
+
+        auto p8 = resolve_imagegen_hexagon_env(8LL * kGiB, "v75", "", "");
+        CHECK(p8.mbuf.empty());
+        CHECK(p8.mbuf_dyn_bytes == 256LL * kMiB);
+
+        auto p73 = resolve_imagegen_hexagon_env(12LL * kGiB, "v73", "", "");
+        CHECK(p73.mbuf.empty());
+        CHECK(p73.mbuf_dyn_bytes == 256LL * kMiB);
+    }
+    // Explicit overrides win (including fractional sizes and unitless MiB overrides)
+    {
+        auto p = resolve_imagegen_hexagon_env(15LL * kGiB, "v81", "1.5GB,1536MB,5GB", "1");
+        CHECK(p.mbuf == "1.5GB,1536MB,5GB");
+        CHECK(p.mbuf_dyn_bytes == 1536LL * kMiB);
+        CHECK(p.oppoll == "1");
+        CHECK(p.mbuf_overridden && p.oppoll_overridden);
+    }
+    {
+        auto p = resolve_imagegen_hexagon_env(15LL * kGiB, "v81", "1536,1536,5120", "");
+        CHECK(p.mbuf == "1536,1536,5120");
+        CHECK(p.mbuf_dyn_bytes == 1536LL * kMiB);
+        CHECK(p.mbuf_overridden && !p.oppoll_overridden);
+        // Unitless 1536 MiB dyn cap must select 576px tiling at 1024x1024, not 256px.
+        auto d = resolve_vae_tiling_policy(1024, 1024, 7LL * kGiB, p.mbuf_dyn_bytes, "", "", 0, 0.0f);
+        CHECK(d.enabled);
+        CHECK(d.tile_size == 576);
+    }
+}
+
+static void test_vae_tiling_policy() {
+    const int64_t dyn_3g   = 3072LL * kMiB;
+    const int64_t dyn_1_5g = 1536LL * kMiB;
+    const int64_t dyn_512m = 512LL * kMiB;
+    const int64_t dyn_256m = 256LL * kMiB;
+
+    // 1024x1024 on 16 GB v81 with >= 6.0 GiB avail -> untiled
+    {
+        auto d = resolve_vae_tiling_policy(1024, 1024, 7LL * kGiB, dyn_3g, "", "", 0, 0.0f);
+        CHECK(!d.enabled);
+    }
+    // 1024x1024 on 16 GB v81 with 4.5 GiB avail -> 576px, overlap=0.25
+    {
+        auto d = resolve_vae_tiling_policy(1024, 1024, static_cast<int64_t>(4.5 * kGiB), dyn_3g, "", "", 0, 0.0f);
+        CHECK(d.enabled);
+        CHECK(d.tile_size == 576);
+        CHECK(std::fabs(d.tile_overlap - 0.25f) < 1e-5f);
+    }
+    // 1024x1024 with 3.0 GiB avail -> 384px, overlap=0.25
+    {
+        auto d = resolve_vae_tiling_policy(1024, 1024, 3LL * kGiB, dyn_3g, "", "", 0, 0.0f);
+        CHECK(d.enabled);
+        CHECK(d.tile_size == 384);
+        CHECK(std::fabs(d.tile_overlap - 0.25f) < 1e-5f);
+    }
+    // 1024x1024 with 2.0 GiB avail -> 256px, overlap=0.25
+    {
+        auto d = resolve_vae_tiling_policy(1024, 1024, 2LL * kGiB, dyn_3g, "", "", 0, 0.0f);
+        CHECK(d.enabled);
+        CHECK(d.tile_size == 256);
+        CHECK(std::fabs(d.tile_overlap - 0.25f) < 1e-5f);
+    }
+    // 12 GB v81 (dyn=1536M) with 6.5 GiB avail at 1024x1024 -> dyn caps untiled, selects 576px
+    {
+        auto d = resolve_vae_tiling_policy(1024, 1024, static_cast<int64_t>(6.5 * kGiB), dyn_1_5g, "", "", 0, 0.0f);
+        CHECK(d.enabled);
+        CHECK(d.tile_size == 576);
+        CHECK(std::fabs(d.tile_overlap - 0.25f) < 1e-5f);
+    }
+    // 16 GB v79 (dyn=512M) at 1024x1024 -> dyn caps 576px, selects 384px
+    {
+        auto d = resolve_vae_tiling_policy(1024, 1024, 8LL * kGiB, dyn_512m, "", "", 0, 0.0f);
+        CHECK(d.enabled);
+        CHECK(d.tile_size == 384);
+        CHECK(std::fabs(d.tile_overlap - 0.25f) < 1e-5f);
+    }
+    // 8 GB v73/v75 (dyn=256M) at 1024x1024 -> selects 256px
+    {
+        auto d = resolve_vae_tiling_policy(1024, 1024, 3LL * kGiB, dyn_256m, "", "", 0, 0.0f);
+        CHECK(d.enabled);
+        CHECK(d.tile_size == 256);
+        CHECK(std::fabs(d.tile_overlap - 0.25f) < 1e-5f);
+    }
+    // 256x256 even when MemAvailable < 1.0 GiB -> fits in single 256px tile, keep untiled
+    {
+        auto d = resolve_vae_tiling_policy(256, 256, static_cast<int64_t>(0.5 * kGiB), dyn_256m, "", "", 0, 0.0f);
+        CHECK(!d.enabled);
+        CHECK(std::strcmp(d.reason, "untiled-fits-single-tile") == 0);
+    }
+    // Explicit override ON + custom geometry (e.g. legacy 256px / 0.50 diagnostic)
+    {
+        auto d = resolve_vae_tiling_policy(1024, 1024, 9LL * kGiB, dyn_3g, "1", "", 256, 0.5f);
+        CHECK(d.enabled);
+        CHECK(d.tile_size == 256);
+        CHECK(std::fabs(d.tile_overlap - 0.5f) < 1e-5f);
+    }
+    // Explicit override accepts true/on/false/off (case-insensitive)
+    {
+        auto d_true = resolve_vae_tiling_policy(1024, 1024, 9LL * kGiB, dyn_3g, "TRUE", "", 0, 0.0f);
+        CHECK(d_true.enabled);
+        auto d_on = resolve_vae_tiling_policy(1024, 1024, 9LL * kGiB, dyn_3g, "", " on ", 0, 0.0f);
+        CHECK(d_on.enabled);
+        auto d_false = resolve_vae_tiling_policy(1024, 1024, 2LL * kGiB, dyn_3g, "false", "", 0, 0.0f);
+        CHECK(!d_false.enabled);
+        auto d_off = resolve_vae_tiling_policy(1024, 1024, 2LL * kGiB, dyn_3g, "", "OFF", 0, 0.0f);
+        CHECK(!d_off.enabled);
+        // Unrecognized override falls back to automatic policy
+        auto d_bad = resolve_vae_tiling_policy(1024, 1024, 2LL * kGiB, dyn_3g, "maybe", "", 0, 0.0f);
+        CHECK(d_bad.enabled);
+        CHECK(d_bad.tile_size == 256);
+    }
+}
+
+static void test_scoped_env_restoration() {
+    // Simulate LlamaEngine process-global env before imagegen runs.
+    mobiinfer::ScopedEnvGuard outer;
+    outer.set("GGML_HEXAGON_MBUF", "512M,1536M,4G");
+    outer.set("GGML_HEXAGON_HOSTBUF", "0");
+    outer.set("GGML_HEXAGON_OPPOLL", "1");
+    outer.set("GGML_HEXAGON_PROFILE", "1");
+    outer.unset("SD_CUT_STRIDE");
+
+    {
+        mobiinfer::ScopedEnvGuard image_guard;
+        auto p = resolve_imagegen_hexagon_env(15LL * kGiB, "v81", "", "");
+        image_guard.set("GGML_HEXAGON_MBUF", p.mbuf);
+        image_guard.set("GGML_HEXAGON_HOSTBUF", "1");
+        image_guard.set("GGML_HEXAGON_OPPOLL", p.oppoll);
+        image_guard.set("GGML_HEXAGON_PROFILE", "0");
+        image_guard.set("SD_CUT_STRIDE", "12");
+
+        CHECK(mobiinfer::android_env_get_string("GGML_HEXAGON_MBUF") == "3072M,1536M,6144M");
+        CHECK(mobiinfer::android_env_get_string("GGML_HEXAGON_HOSTBUF") == "1");
+        CHECK(mobiinfer::android_env_get_string("GGML_HEXAGON_OPPOLL") == "0");
+        CHECK(mobiinfer::android_env_get_string("GGML_HEXAGON_PROFILE") == "0");
+        CHECK(mobiinfer::android_env_get_string("SD_CUT_STRIDE") == "12");
+    }
+
+    // After image_guard destructs, LLM env is bit-for-bit restored.
+    CHECK(mobiinfer::android_env_get_string("GGML_HEXAGON_MBUF") == "512M,1536M,4G");
+    CHECK(mobiinfer::android_env_get_string("GGML_HEXAGON_HOSTBUF") == "0");
+    CHECK(mobiinfer::android_env_get_string("GGML_HEXAGON_OPPOLL") == "1");
+    CHECK(mobiinfer::android_env_get_string("GGML_HEXAGON_PROFILE") == "1");
+    CHECK(!mobiinfer::android_env_is_set("SD_CUT_STRIDE"));
+}
+
+int main() {
+    test_arch_parsing();
+    test_size_token_parsing();
+    test_mbuf_and_oppoll_policy();
+    test_vae_tiling_policy();
+    test_scoped_env_restoration();
+    std::printf("test_image_policy: ALL PASS\n");
+    return 0;
+}

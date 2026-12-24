@@ -1875,6 +1875,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
         // sc_in: contiguous F32 [n_blocks, s_len, 1, 1] already carrying causal block bias.
         // Step 1: 4x smaller block-level TOP_K directly on n_blocks (k_blk = ceil(width/r) + 1).
         ggml_tensor * top_blk = ggml_top_k(ctx0, sc_in, (int) k_blk);
+        // Preserve lower block IDs through both selection and reordering on CPU.
+        top_blk->op_params[0] = GGML_TOP_K_CPU_PREFER_LOW_INDEX | GGML_TOP_K_CPU_SORT_SELECTED;
 
         // Step 2: Sort the k_blk selected block IDs descending by their causal score so
         // b_tail (+1e9f when t_rem > 0) is guaranteed at index 0 and the boundary block is
@@ -1885,6 +1887,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
         top_scores = ggml_reshape_2d(ctx0, top_scores, k_blk, s_len);
 
         ggml_tensor * order          = ggml_argsort(ctx0, top_scores, GGML_SORT_ORDER_DESC);
+        order->op_params[1] = GGML_ARGSORT_CPU_STABLE;
         ggml_tensor * top_blk_3d     = ggml_reshape_3d(ctx0, top_blk, 1, k_blk, s_len);
         ggml_tensor * top_blk_sorted = ggml_get_rows(ctx0, top_blk_3d, order);
         top_blk_sorted = ggml_reshape_1d(ctx0, top_blk_sorted, k_blk * s_len);
@@ -1919,7 +1922,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
         if (emit_cb) {
             cb(exp, "indexer_score_tokens", il);
         }
-        return ggml_cont(ctx0, ggml_top_k(ctx0, exp, width));
+        ggml_tensor * picks = ggml_top_k(ctx0, exp, width);
+        if (r > 1) {
+            // Match the leading cells picked by the block fast path when the
+            // last selected block only partly fits (e.g. DDTree verification).
+            picks->op_params[0] = GGML_TOP_K_CPU_PREFER_LOW_INDEX;
+        }
+        return ggml_cont(ctx0, picks);
     };
 
     if (compact_mask) {

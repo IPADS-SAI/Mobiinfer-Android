@@ -174,6 +174,10 @@ static void get_rows_thread_sametype(const htp_thread_t * th, unsigned int nth, 
 #define DMA_MAX_2D_ROW_SIZE DMA_MAX_2D_STRIDE
 #endif
 
+#ifndef DMA_SAFE_CHUNK_SIZE
+#define DMA_SAFE_CHUNK_SIZE 0x00F00000u
+#endif
+
 struct get_rows_bulk4_context {
     struct htp_ops_context * octx;
     uint8_t * vtcm_table;    // non-NULL iff shared table (ne02 == 1)
@@ -1166,9 +1170,15 @@ static int op_get_rows_mean_pool(struct htp_ops_context * octx, const struct htp
             case HTP_TYPE_F16:  dequant_fn = hvx_dequantize_row_flat_f16_f32;  break;
             case HTP_TYPE_BF16: dequant_fn = hvx_dequantize_row_flat_bf16_f32; break;
             case HTP_TYPE_Q1_0: dequant_fn = hvx_dequantize_row_flat_q1_0_f32; break;
-            case HTP_TYPE_Q2_0: dequant_fn = hvx_dequantize_row_flat_q2_0_f32; break;
+            case HTP_TYPE_Q2_0:   dequant_fn = hvx_dequantize_row_flat_q2_0_f32;   break;
+            case HTP_TYPE_IQ2_NL:     dequant_fn = hvx_dequantize_row_flat_iq2_nl_f32;     break;
+            case HTP_TYPE_IQ3_NL:     dequant_fn = hvx_dequantize_row_flat_iq3_nl_f32;     break;
+            case HTP_TYPE_IQ2_NL_G16: dequant_fn = hvx_dequantize_row_flat_iq2_nl_g16_f32; break;
+            case HTP_TYPE_IQ3_NL_G16: dequant_fn = hvx_dequantize_row_flat_iq3_nl_g16_f32; break;
+            case HTP_TYPE_IQ5_NL_G16: dequant_fn = hvx_dequantize_row_flat_iq5_nl_g16_f32; break;
             case HTP_TYPE_Q8_0: dequant_fn = hvx_dequantize_row_flat_q8_0_f32; break;
-            case HTP_TYPE_Q4_0: dequant_fn = hvx_dequantize_row_flat_q4_0_f32; break;
+            case HTP_TYPE_Q4_0:   dequant_fn = hvx_dequantize_row_flat_q4_0_f32;   break;
+            case HTP_TYPE_IQ4_NL: dequant_fn = hvx_dequantize_row_flat_iq4_nl_f32; break;
             case HTP_TYPE_Q4_K: dequant_fn = hvx_dequantize_row_flat_q4_k_f32; break;
             case HTP_TYPE_Q5_K: dequant_fn = hvx_dequantize_row_flat_q5_k_f32; break;
             case HTP_TYPE_Q6_K: dequant_fn = hvx_dequantize_row_flat_q6_k_f32; break;
@@ -1888,9 +1898,15 @@ static int op_get_rows_transpose(struct htp_ops_context * octx, const struct htp
         switch (src0->type) {
             case HTP_TYPE_F16:  compute_tiled = hvx_dequantize_row_tiled_f16_f32;  break;
             case HTP_TYPE_Q1_0: compute_tiled = hvx_dequantize_row_tiled_q1_0_f32; break;
-            case HTP_TYPE_Q2_0: compute_tiled = hvx_dequantize_row_tiled_q2_0_f32; break;
+            case HTP_TYPE_Q2_0:   compute_tiled = hvx_dequantize_row_tiled_q2_0_f32;   break;
+            case HTP_TYPE_IQ2_NL:     compute_tiled = hvx_dequantize_row_tiled_iq2_nl_f32;     break;
+            case HTP_TYPE_IQ3_NL:     compute_tiled = hvx_dequantize_row_tiled_iq3_nl_f32;     break;
+            case HTP_TYPE_IQ2_NL_G16: compute_tiled = hvx_dequantize_row_tiled_iq2_nl_g16_f32; break;
+            case HTP_TYPE_IQ3_NL_G16: compute_tiled = hvx_dequantize_row_tiled_iq3_nl_g16_f32; break;
+            case HTP_TYPE_IQ5_NL_G16: compute_tiled = hvx_dequantize_row_tiled_iq5_nl_g16_f32; break;
             case HTP_TYPE_Q8_0: compute_tiled = hvx_dequantize_row_tiled_q8_0_f32; break;
-            case HTP_TYPE_Q4_0: compute_tiled = hvx_dequantize_row_tiled_q4_0_f32; break;
+            case HTP_TYPE_Q4_0:   compute_tiled = hvx_dequantize_row_tiled_q4_0_f32;   break;
+            case HTP_TYPE_IQ4_NL: compute_tiled = hvx_dequantize_row_tiled_iq4_nl_f32; break;
             case HTP_TYPE_Q4_K: compute_tiled = hvx_dequantize_row_tiled_q4_k_f32; break;
             case HTP_TYPE_Q5_K: compute_tiled = hvx_dequantize_row_tiled_q5_k_f32; break;
             case HTP_TYPE_Q6_K: compute_tiled = hvx_dequantize_row_tiled_q6_k_f32; break;
@@ -1905,9 +1921,15 @@ static int op_get_rows_transpose(struct htp_ops_context * octx, const struct htp
             case HTP_TYPE_F16:  compute_flat = hvx_dequantize_row_flat_f16_f32;  break;
             case HTP_TYPE_BF16: compute_flat = hvx_dequantize_row_flat_bf16_f32; break;
             case HTP_TYPE_Q1_0: compute_flat = hvx_dequantize_row_flat_q1_0_f32; break;
-            case HTP_TYPE_Q2_0: compute_flat = hvx_dequantize_row_flat_q2_0_f32; break;
+            case HTP_TYPE_Q2_0:   compute_flat = hvx_dequantize_row_flat_q2_0_f32;   break;
+            case HTP_TYPE_IQ2_NL:     compute_flat = hvx_dequantize_row_flat_iq2_nl_f32;     break;
+            case HTP_TYPE_IQ3_NL:     compute_flat = hvx_dequantize_row_flat_iq3_nl_f32;     break;
+            case HTP_TYPE_IQ2_NL_G16: compute_flat = hvx_dequantize_row_flat_iq2_nl_g16_f32; break;
+            case HTP_TYPE_IQ3_NL_G16: compute_flat = hvx_dequantize_row_flat_iq3_nl_g16_f32; break;
+            case HTP_TYPE_IQ5_NL_G16: compute_flat = hvx_dequantize_row_flat_iq5_nl_g16_f32; break;
             case HTP_TYPE_Q8_0: compute_flat = hvx_dequantize_row_flat_q8_0_f32; break;
-            case HTP_TYPE_Q4_0: compute_flat = hvx_dequantize_row_flat_q4_0_f32; break;
+            case HTP_TYPE_Q4_0:   compute_flat = hvx_dequantize_row_flat_q4_0_f32;   break;
+            case HTP_TYPE_IQ4_NL: compute_flat = hvx_dequantize_row_flat_iq4_nl_f32; break;
             case HTP_TYPE_Q4_K: compute_flat = hvx_dequantize_row_flat_q4_k_f32; break;
             case HTP_TYPE_Q5_K: compute_flat = hvx_dequantize_row_flat_q5_k_f32; break;
             case HTP_TYPE_Q6_K: compute_flat = hvx_dequantize_row_flat_q6_k_f32; break;
@@ -1977,6 +1999,483 @@ static int op_get_rows_transpose(struct htp_ops_context * octx, const struct htp
     return HTP_STATUS_OK;
 }
 
+struct get_rows_head_split_context {
+    struct htp_ops_context * octx;
+    const struct htp_get_rows_kernel_params * kparams;
+    struct htp_get_rows_head_split_vtcm_layout vtcm_layout;
+    uint8_t    * vtcm_base;
+    const void * src1_data;
+    get_rows_read_index_fn_t read_index;
+    uint32_t     D;
+    uint32_t     H;
+    uint32_t     N;
+    uint32_t     B;
+    uint32_t     src0_row_size;
+    uint32_t     head_bytes;
+    uint32_t     rows_per_hvx;
+    int          src0_type;
+    int          idx_type;
+    bool         src1_in_ddr;
+    bool         src0_contig_1d;
+    bool         can_2d_src;
+    bool         has_tail;
+    atomic_uint  oob_flag;
+};
+
+static __attribute__((noinline)) void get_rows_head_split_f16_chunk(
+    uint8_t * restrict dst_base,
+    const uint8_t * restrict src_base,
+    uint32_t m_cnt,
+    uint32_t H,
+    uint32_t head_bytes,
+    uint32_t src_row_stride,
+    uint32_t out_head_stride
+) {
+    if ((head_bytes & 127u) == 0u) {
+        const uint32_t nvec = head_bytes >> 7;
+        for (uint32_t r = 0u; r < m_cnt; ++r) {
+            const uint8_t * srow = src_base + (size_t) r * src_row_stride;
+            for (uint32_t h = 0u; h < H; ++h) {
+                const HVX_Vector * restrict vs = (const HVX_Vector *) (srow + (size_t) h * head_bytes);
+                HVX_Vector * restrict       vd = (HVX_Vector *) (dst_base + (size_t) h * out_head_stride + (size_t) r * head_bytes);
+                for (uint32_t v = 0u; v < nvec; ++v) {
+                    vd[v] = vs[v];
+                }
+            }
+        }
+    } else {
+        const uint32_t nq = head_bytes >> 3;
+        for (uint32_t r = 0u; r < m_cnt; ++r) {
+            const uint8_t * srow = src_base + (size_t) r * src_row_stride;
+            for (uint32_t h = 0u; h < H; ++h) {
+                const uint64_t * restrict vs = (const uint64_t *) (srow + (size_t) h * head_bytes);
+                uint64_t * restrict       vd = (uint64_t *) (dst_base + (size_t) h * out_head_stride + (size_t) r * head_bytes);
+                #pragma clang loop vectorize(disable)
+                for (uint32_t q = 0u; q < nq; ++q) {
+                    vd[q] = vs[q];
+                }
+            }
+        }
+    }
+}
+
+static __attribute__((noinline)) void get_rows_head_split_f32_to_f16_row(
+    uint8_t * restrict dst_f16,
+    const uint8_t * restrict src_f32,
+    uint32_t D
+) {
+    const HVX_Vector * restrict vs = (const HVX_Vector *) src_f32;
+    const uint32_t nvec = D >> 6;
+    if ((D & 63u) == 0u) {
+        HVX_Vector * restrict vd = (HVX_Vector *) dst_f16;
+        for (uint32_t i = 0u; i < nvec; ++i) {
+            vd[i] = hvx_vec_f32_to_f16(vs[i * 2u + 0u], vs[i * 2u + 1u]);
+        }
+    } else {
+        HVX_UVector * restrict vd = (HVX_UVector *) dst_f16;
+        for (uint32_t i = 0u; i < nvec; ++i) {
+            vd[i] = hvx_vec_f32_to_f16(vs[i * 2u + 0u], vs[i * 2u + 1u]);
+        }
+        const HVX_Vector vtail = hvx_vec_f32_to_f16(vs[nvec * 2u], Q6_V_vzero());
+        hvx_vec_store_u((void *) (dst_f16 + (size_t) nvec * 128u), 64u, vtail);
+    }
+}
+
+static __attribute__((noinline)) void get_rows_head_split_f32_chunk(
+    uint8_t * restrict dst_base,
+    const uint8_t * restrict src_base,
+    uint32_t m_cnt,
+    uint32_t D,
+    uint32_t H,
+    uint32_t head_bytes,
+    uint32_t src_row_stride,
+    uint32_t out_head_stride
+) {
+    const uint32_t head_f32_bytes = D * (uint32_t) sizeof(float);
+    for (uint32_t r = 0u; r < m_cnt; ++r) {
+        const uint8_t * srow = src_base + (size_t) r * src_row_stride;
+        for (uint32_t h = 0u; h < H; ++h) {
+            get_rows_head_split_f32_to_f16_row(
+                dst_base + (size_t) h * out_head_stride + (size_t) r * head_bytes,
+                srow + (size_t) h * head_f32_bytes,
+                D);
+        }
+    }
+}
+
+static __attribute__((noinline)) void get_rows_head_split_dequant_q8_0_row(
+    float * restrict f32_tmp,
+    const uint8_t * restrict srow,
+    uint32_t row_elems
+) {
+    hvx_dequantize_row_flat_q8_0_f32(f32_tmp, srow, row_elems);
+}
+
+static __attribute__((noinline)) void get_rows_head_split_q8_0_chunk(
+    uint8_t * restrict dst_base,
+    const uint8_t * restrict src_base,
+    float * restrict f32_tmp,
+    uint32_t m_cnt,
+    uint32_t D,
+    uint32_t H,
+    uint32_t head_bytes,
+    uint32_t src_row_stride,
+    uint32_t out_head_stride
+) {
+    const uint32_t row_elems      = D * H;
+    const uint32_t head_f32_bytes = D * (uint32_t) sizeof(float);
+    for (uint32_t r = 0u; r < m_cnt; ++r) {
+        const uint8_t * srow = src_base + (size_t) r * src_row_stride;
+        get_rows_head_split_dequant_q8_0_row(f32_tmp, srow, row_elems);
+        for (uint32_t h = 0u; h < H; ++h) {
+            get_rows_head_split_f32_to_f16_row(
+                dst_base + (size_t) h * out_head_stride + (size_t) r * head_bytes,
+                (const uint8_t *) f32_tmp + (size_t) h * head_f32_bytes,
+                D);
+        }
+    }
+}
+
+static int get_rows_head_split_push_src_chunk(
+    dma_queue * dma_q,
+    struct get_rows_head_split_context * hctx,
+    uint8_t * v_src_slot,
+    uint32_t m0,
+    uint32_t m_cnt
+) {
+    const struct htp_tensor * src0 = hctx->octx->src[0];
+    const uint32_t ne01            = src0->ne[1];
+    const uint32_t nb01            = src0->nb[1];
+    const dma_addr_t src0_base     = src0->data;
+    const uint32_t src0_row_size   = hctx->src0_row_size;
+    const uint32_t src0_row_padded = (uint32_t) hctx->vtcm_layout.src0_row_padded;
+    const bool is_i64              = (hctx->idx_type == HTP_TYPE_I64);
+
+    uint32_t rows[HTP_GET_ROWS_HEAD_SPLIT_MAX_CHUNK];
+    if (hctx->src1_in_ddr) {
+        if (is_i64) {
+            const uint64_t * p = (const uint64_t *) hctx->src1_data + m0;
+            for (uint32_t k = 0u; k < m_cnt; ++k) {
+                const uint64_t raw = p[k];
+                if (__builtin_expect(raw >= (uint64_t) ne01, 0)) {
+                    atomic_store_explicit(&hctx->oob_flag, 1u, memory_order_relaxed);
+                    return -1;
+                }
+                rows[k] = (uint32_t) raw;
+            }
+        } else {
+            const uint32_t * p = (const uint32_t *) hctx->src1_data + m0;
+            for (uint32_t k = 0u; k < m_cnt; ++k) {
+                const uint32_t raw = p[k];
+                if (__builtin_expect(raw >= ne01, 0)) {
+                    atomic_store_explicit(&hctx->oob_flag, 1u, memory_order_relaxed);
+                    return -1;
+                }
+                rows[k] = raw;
+            }
+        }
+    } else {
+        for (uint32_t k = 0u; k < m_cnt; ++k) {
+            const uint32_t raw = hctx->read_index(hctx->src1_data, m0 + k, hctx->idx_type);
+            if (__builtin_expect(raw >= ne01, 0)) {
+                atomic_store_explicit(&hctx->oob_flag, 1u, memory_order_relaxed);
+                return -1;
+            }
+            rows[k] = raw;
+        }
+    }
+
+    int n_pushed = 0;
+    uint32_t k = 0u;
+    while (k < m_cnt) {
+        uint32_t ke = k + 1u;
+        while (ke < m_cnt && rows[ke] == rows[ke - 1u] + 1u) {
+            ke++;
+        }
+        const uint32_t run_len   = ke - k;
+        uint8_t * dst_p          = v_src_slot + (size_t) k * src0_row_padded;
+        const dma_addr_t src_a   = src0_base + (uint64_t) rows[k] * nb01;
+        const uint64_t run_bytes = (uint64_t) run_len * src0_row_size;
+
+        if (run_len > 1u && hctx->src0_contig_1d && run_bytes <= DMA_SAFE_CHUNK_SIZE) {
+            dma_queue_push(dma_q, dma_make_data(dst_p, src_a),
+                           (uint32_t) run_bytes, (uint32_t) run_bytes, (uint32_t) run_bytes, 1u);
+            n_pushed++;
+        } else if (run_len > 1u && hctx->can_2d_src) {
+            dma_queue_push(dma_q, dma_make_data(dst_p, src_a),
+                           src0_row_padded, nb01, src0_row_size, run_len);
+            n_pushed++;
+        } else {
+            for (uint32_t r = k; r < ke; ++r) {
+                dma_queue_push(dma_q,
+                               dma_make_data(v_src_slot + (size_t) r * src0_row_padded,
+                                             src0_base + (uint64_t) rows[r] * nb01),
+                               src0_row_padded, src0_row_size, src0_row_size, 1u);
+                n_pushed++;
+            }
+        }
+        k = ke;
+    }
+    return n_pushed;
+}
+
+static void get_rows_thread_head_split_f16(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+    struct get_rows_head_split_context * hctx = (struct get_rows_head_split_context *) data;
+    struct htp_ops_context             * octx = hctx->octx;
+    const struct htp_get_rows_head_split_vtcm_layout * L = &hctx->vtcm_layout;
+
+    const uint32_t D          = hctx->D;
+    const uint32_t H          = hctx->H;
+    const uint32_t N          = hctx->N;
+    const uint32_t m_chunk    = L->m_chunk;
+    const uint32_t head_bytes = hctx->head_bytes;
+
+    uint8_t * v_src[2];
+    uint8_t * v_out[2];
+    v_src[0] = VTCM_LAYOUT_PTR(uint8_t, hctx->vtcm_base, L->off_src0) + (size_t) ith * L->src0_bytes_per_hvx;
+    v_src[1] = v_src[0] + L->src0_slot_bytes;
+    v_out[0] = VTCM_LAYOUT_PTR(uint8_t, hctx->vtcm_base, L->off_out)  + (size_t) ith * L->out_bytes_per_hvx;
+    v_out[1] = v_out[0] + L->out_slot_bytes;
+    float * f32_tmp = (L->tmp_bytes_per_hvx > 0u)
+        ? (float *) (VTCM_LAYOUT_PTR(uint8_t, hctx->vtcm_base, L->off_tmp) + (size_t) ith * L->tmp_bytes_per_hvx)
+        : NULL;
+
+    dma_queue * dma_q = th->dma_q;
+    struct htp_thread_trace * tr = th->trace;
+
+    const struct htp_tensor * dst = octx->dst;
+    const dma_addr_t dst_base     = dst->data;
+    const uint32_t   dst_nb1      = dst->nb[1];
+    const uint32_t   dst_nb2      = dst->nb[2];
+
+    const uint32_t m_start = hctx->rows_per_hvx * ith;
+    if (m_start < N) {
+        const uint32_t m_end    = MIN(m_start + hctx->rows_per_hvx, N);
+        const uint32_t n_rows   = m_end - m_start;
+        const uint32_t n_chunks = (n_rows + m_chunk - 1u) / m_chunk;
+
+        uint32_t src_dmas[2] = { 0u, 0u };
+        uint32_t dst_dmas[2] = { 0u, 0u };
+
+        // Prologue: prefetch chunk 0 into v_src[0]
+        {
+            const uint32_t c0_cnt = MIN(m_chunk, n_rows);
+            const int np = get_rows_head_split_push_src_chunk(dma_q, hctx, v_src[0], m_start, c0_cnt);
+            if (__builtin_expect(np < 0, 0)) {
+                dma_queue_flush(dma_q);
+                return;
+            }
+            src_dmas[0] = (uint32_t) np;
+        }
+
+        for (uint32_t c = 0u; c < n_chunks; ++c) {
+            const uint32_t s     = c & 1u;
+            const uint32_t nxt   = s ^ 1u;
+            const uint32_t m0    = m_start + c * m_chunk;
+            const uint32_t m_cnt = MIN(m_chunk, m_end - m0);
+
+            // Drain DST(c-2) before reusing v_out[s]
+            if (c >= 2u) {
+                for (uint32_t p = 0u; p < dst_dmas[s]; ++p) {
+                    dma_queue_pop(dma_q);
+                }
+                dst_dmas[s] = 0u;
+            }
+            // Wait for SRC(c) into v_src[s]
+            for (uint32_t p = 0u; p < src_dmas[s]; ++p) {
+                dma_queue_pop(dma_q);
+            }
+            src_dmas[s] = 0u;
+
+            // Immediately prefetch SRC(c+1) into v_src[nxt] while computing chunk c
+            if (c + 1u < n_chunks) {
+                const uint32_t nxt_m0  = m_start + (c + 1u) * m_chunk;
+                const uint32_t nxt_cnt = MIN(m_chunk, m_end - nxt_m0);
+                const int np = get_rows_head_split_push_src_chunk(dma_q, hctx, v_src[nxt], nxt_m0, nxt_cnt);
+                if (__builtin_expect(np < 0, 0)) {
+                    dma_queue_flush(dma_q);
+                    return;
+                }
+                src_dmas[nxt] = (uint32_t) np;
+            }
+
+            htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) c);
+            if (hctx->src0_type == HTP_TYPE_F16) {
+                get_rows_head_split_f16_chunk(
+                    v_out[s], v_src[s], m_cnt, H, head_bytes,
+                    (uint32_t) L->src0_row_padded, (uint32_t) L->out_head_stride);
+            } else if (hctx->src0_type == HTP_TYPE_F32) {
+                get_rows_head_split_f32_chunk(
+                    v_out[s], v_src[s], m_cnt, D, H, head_bytes,
+                    (uint32_t) L->src0_row_padded, (uint32_t) L->out_head_stride);
+            } else {
+                get_rows_head_split_q8_0_chunk(
+                    v_out[s], v_src[s], f32_tmp, m_cnt, D, H, head_bytes,
+                    (uint32_t) L->src0_row_padded, (uint32_t) L->out_head_stride);
+            }
+            htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) c);
+
+            // Emit H contiguous 1D burst DMAs from v_out[s] -> dst[h, m0..m0+m_cnt-1]
+            const uint32_t wr_bytes = m_cnt * head_bytes;
+            for (uint32_t h = 0u; h < H; ++h) {
+                const dma_addr_t d_addr = dst_base + (uint64_t) h * dst_nb2 + (uint64_t) m0 * dst_nb1;
+                dma_queue_push(dma_q,
+                               dma_make_data(d_addr, v_out[s] + (size_t) h * L->out_head_stride),
+                               wr_bytes, wr_bytes, wr_bytes, 1u);
+            }
+            dst_dmas[s] = H;
+        }
+        dma_queue_flush(dma_q);
+    }
+
+    // Optional absorbed CONCAT(dim=1) tail copy: copy src2 [D, B, H] -> dst[0..D-1, N..N+B-1, 0..H-1]
+    if (hctx->has_tail && hctx->B > 0u &&
+        atomic_load_explicit(&hctx->oob_flag, memory_order_relaxed) == 0u) {
+        const struct htp_tensor * src2 = octx->src[2];
+        const dma_addr_t src2_base     = src2->data;
+        const uint32_t   src2_nb1      = src2->nb[1];
+        const uint32_t   src2_nb2      = src2->nb[2];
+        const uint32_t   B             = hctx->B;
+
+        for (uint32_t h = ith; h < H; h += nth) {
+            uint32_t b0 = 0u;
+            while (b0 < B) {
+                const uint32_t cb    = MIN(B - b0, m_chunk);
+                const uint32_t bytes = cb * head_bytes;
+                const dma_addr_t sa  = src2_base + (uint64_t) h * src2_nb2 + (uint64_t) b0 * src2_nb1;
+                const dma_addr_t da  = dst_base  + (uint64_t) h * dst_nb2  + (uint64_t) (N + b0) * dst_nb1;
+                dma_queue_push(dma_q, dma_make_data(v_out[0], sa), bytes, bytes, bytes, 1u);
+                dma_queue_pop(dma_q);
+                dma_queue_push(dma_q, dma_make_data(da, v_out[0]), bytes, bytes, bytes, 1u);
+                dma_queue_pop(dma_q);
+                b0 += cb;
+            }
+        }
+        dma_queue_flush(dma_q);
+    }
+}
+
+static int op_get_rows_head_split_f16(struct htp_ops_context * octx, const struct htp_get_rows_kernel_params * kparams) {
+    const struct htp_tensor * src0 = octx->src[0];
+    const struct htp_tensor * src1 = octx->src[1];
+    const struct htp_tensor * src2 = octx->src[2];
+    const struct htp_tensor * dst  = octx->dst;
+
+    if (!src0 || !src1 || !dst || dst->type != HTP_TYPE_F16) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+    if (htp_tensor_is_tiled(src0)) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+    if (src0->type != HTP_TYPE_F16 && src0->type != HTP_TYPE_F32 && src0->type != HTP_TYPE_Q8_0) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+    if (src1->type != HTP_TYPE_I32 && src1->type != HTP_TYPE_I64) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+    if (octx->ctx->mdev.count > 1) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+
+    const bool has_tail = (kparams->flags & HTP_GET_ROWS_FLAG_HEAD_SPLIT_CONCAT) != 0u;
+    if (has_tail != (src2 != NULL)) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+
+    const uint32_t D       = dst->ne[0];
+    const uint32_t N_tot   = dst->ne[1];
+    const uint32_t H       = dst->ne[2];
+    const uint32_t N       = kparams->total_tasks;
+    const uint32_t B       = has_tail ? src2->ne[1] : 0u;
+    const uint32_t m_chunk = kparams->pool_ratio;
+
+    const uint32_t elem_size = (src1->type == HTP_TYPE_I64) ? sizeof(int64_t) : sizeof(int32_t);
+    if (D == 0u || (D & 31u) != 0u || H == 0u || H > HTP_GET_ROWS_HEAD_SPLIT_MAX_HEADS ||
+        dst->ne[3] != 1u || N == 0u || src1->ne[0] != N || src1->ne[1] != 1u ||
+        src1->ne[2] != 1u || src1->ne[3] != 1u || src1->nb[0] != elem_size ||
+        src0->ne[0] != D * H || src0->ne[1] == 0u || src0->ne[2] != 1u || src0->ne[3] != 1u ||
+        m_chunk == 0u || m_chunk > HTP_GET_ROWS_HEAD_SPLIT_MAX_CHUNK ||
+        (uint64_t) N + (uint64_t) B != (uint64_t) N_tot) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+
+    const uint32_t head_bytes    = D * (uint32_t) sizeof(uint16_t);
+    const uint32_t src0_row_size = htp_tensor_get_row_size(src0->type, D * H);
+    if (src0_row_size == 0u || src0->nb[1] < src0_row_size) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+    if (dst->nb[0] != sizeof(uint16_t) || dst->nb[1] != head_bytes ||
+        (H > 1u && (uint64_t) dst->nb[2] != (uint64_t) N_tot * head_bytes)) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+    if (has_tail) {
+        if (src2->type != HTP_TYPE_F16 || src2->ne[0] != D || B == 0u || src2->ne[2] != H || src2->ne[3] != 1u ||
+            src2->nb[0] != sizeof(uint16_t) || src2->nb[1] != head_bytes ||
+            (H > 1u && (uint64_t) src2->nb[2] != (uint64_t) B * head_bytes)) {
+            return HTP_STATUS_INVAL_PARAMS;
+        }
+    }
+
+    if (!htp_ops_context_set_n_hvx(octx, kparams->n_hvx)) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+    const uint32_t n_hvx = octx->n_hvx;
+
+    struct get_rows_head_split_context hctx;
+    memset(&hctx, 0, sizeof(hctx));
+    hctx.octx          = octx;
+    hctx.kparams       = kparams;
+    hctx.vtcm_base     = (uint8_t *) octx->ctx->vtcm_base;
+    hctx.D             = D;
+    hctx.H             = H;
+    hctx.N             = N;
+    hctx.B             = B;
+    hctx.src0_row_size = src0_row_size;
+    hctx.head_bytes    = head_bytes;
+    hctx.rows_per_hvx  = (N + n_hvx - 1u) / n_hvx;
+    hctx.src0_type     = src0->type;
+    hctx.idx_type      = src1->type;
+    hctx.has_tail      = has_tail;
+    atomic_init(&hctx.oob_flag, 0u);
+
+    htp_get_rows_head_split_vtcm_layout_build(&hctx.vtcm_layout, src0->type, D, H, N, src1->type, m_chunk, n_hvx);
+    if (hctx.vtcm_layout.total_bytes > octx->ctx->vtcm_size) {
+        FARF(ERROR, "get-rows-head-split-f16: VTCM %zu too small, needed %zu\n",
+             octx->ctx->vtcm_size, hctx.vtcm_layout.total_bytes);
+        return HTP_STATUS_VTCM_TOO_SMALL;
+    }
+
+    hctx.src0_contig_1d = (src0->nb[1] == src0_row_size) && (hctx.vtcm_layout.src0_row_padded == src0_row_size);
+    hctx.can_2d_src     = (src0->nb[1] >= src0_row_size) &&
+                          (hctx.vtcm_layout.src0_row_padded >= src0_row_size) &&
+                          (src0->nb[1] <= DMA_MAX_2D_STRIDE) &&
+                          (hctx.vtcm_layout.src0_row_padded <= DMA_MAX_2D_STRIDE) &&
+                          (src0_row_size <= DMA_MAX_2D_ROW_SIZE);
+
+    const size_t   src1_bytes = (size_t) N * elem_size;
+    uint8_t * vtcm_src1 = VTCM_LAYOUT_PTR(uint8_t, hctx.vtcm_base, hctx.vtcm_layout.off_src1);
+    get_rows_dma_src1(octx, vtcm_src1, elem_size);
+    hctx.src1_data   = vtcm_src1;
+    hctx.read_index  = get_rows_read_index_vtcm;
+    hctx.src1_in_ddr = false;
+
+    const size_t src1_al = hex_round_up(src1_bytes, 128u);
+    if (octx->ctx->ddr_spad_base != NULL && src1_al <= octx->ctx->ddr_spad_size) {
+        uint8_t * ddr_src1 = (uint8_t *) octx->ctx->ddr_spad_base;
+        get_rows_mirror_src1_to_ddr_spad(ddr_src1, vtcm_src1, src1_bytes);
+        hctx.src1_data   = ddr_src1;
+        hctx.read_index  = get_rows_read_index_ddr;
+        hctx.src1_in_ddr = true;
+    }
+
+    work_queue_run(octx->ctx->hvx_queue, get_rows_thread_head_split_f16, &hctx, n_hvx);
+    if (__builtin_expect(atomic_load_explicit(&hctx.oob_flag, memory_order_relaxed) != 0u, 0)) {
+        FARF(ERROR, "get-rows-head-split-f16: out-of-bounds row index (ne01=%u)\n", src0->ne[1]);
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+    return HTP_STATUS_OK;
+}
+
 int op_get_rows(struct htp_ops_context * octx) {
     const struct htp_get_rows_kernel_params * kparams = (const struct htp_get_rows_kernel_params *) octx->kernel_params;
 
@@ -1988,6 +2487,9 @@ int op_get_rows(struct htp_ops_context * octx) {
     }
     if (kparams->kernel_type == HTP_GET_ROWS_KERNEL_TRANSPOSE) {
         return op_get_rows_transpose(octx, kparams);
+    }
+    if (kparams->kernel_type == HTP_GET_ROWS_KERNEL_HEAD_SPLIT_F16) {
+        return op_get_rows_head_split_f16(octx, kparams);
     }
 
     const uint32_t ne00          = octx->src[0]->ne[0];
@@ -2110,9 +2612,15 @@ int op_get_rows(struct htp_ops_context * octx) {
             switch (octx->src[0]->type) {
                 case HTP_TYPE_F16:  grctx.compute_tiled = hvx_dequantize_row_tiled_f16_f32;  break;
                 case HTP_TYPE_Q1_0: grctx.compute_tiled = hvx_dequantize_row_tiled_q1_0_f32; break;
-                case HTP_TYPE_Q2_0: grctx.compute_tiled = hvx_dequantize_row_tiled_q2_0_f32; break;
+                case HTP_TYPE_Q2_0:   grctx.compute_tiled = hvx_dequantize_row_tiled_q2_0_f32;   break;
+                case HTP_TYPE_IQ2_NL:     grctx.compute_tiled = hvx_dequantize_row_tiled_iq2_nl_f32;     break;
+                case HTP_TYPE_IQ3_NL:     grctx.compute_tiled = hvx_dequantize_row_tiled_iq3_nl_f32;     break;
+                case HTP_TYPE_IQ2_NL_G16: grctx.compute_tiled = hvx_dequantize_row_tiled_iq2_nl_g16_f32; break;
+                case HTP_TYPE_IQ3_NL_G16: grctx.compute_tiled = hvx_dequantize_row_tiled_iq3_nl_g16_f32; break;
+                case HTP_TYPE_IQ5_NL_G16: grctx.compute_tiled = hvx_dequantize_row_tiled_iq5_nl_g16_f32; break;
                 case HTP_TYPE_Q8_0: grctx.compute_tiled = hvx_dequantize_row_tiled_q8_0_f32; break;
-                case HTP_TYPE_Q4_0: grctx.compute_tiled = hvx_dequantize_row_tiled_q4_0_f32; break;
+                case HTP_TYPE_Q4_0:   grctx.compute_tiled = hvx_dequantize_row_tiled_q4_0_f32;   break;
+                case HTP_TYPE_IQ4_NL: grctx.compute_tiled = hvx_dequantize_row_tiled_iq4_nl_f32; break;
                 case HTP_TYPE_Q4_K: grctx.compute_tiled = hvx_dequantize_row_tiled_q4_k_f32; break;
                 case HTP_TYPE_Q5_K: grctx.compute_tiled = hvx_dequantize_row_tiled_q5_k_f32; break;
                 case HTP_TYPE_Q6_K: grctx.compute_tiled = hvx_dequantize_row_tiled_q6_k_f32; break;
@@ -2127,9 +2635,15 @@ int op_get_rows(struct htp_ops_context * octx) {
                 case HTP_TYPE_F16:  grctx.compute_flat = hvx_dequantize_row_flat_f16_f32;  break;
                 case HTP_TYPE_BF16: grctx.compute_flat = hvx_dequantize_row_flat_bf16_f32; break;
                 case HTP_TYPE_Q1_0: grctx.compute_flat = hvx_dequantize_row_flat_q1_0_f32; break;
-                case HTP_TYPE_Q2_0: grctx.compute_flat = hvx_dequantize_row_flat_q2_0_f32; break;
+                case HTP_TYPE_Q2_0:   grctx.compute_flat = hvx_dequantize_row_flat_q2_0_f32;   break;
+                case HTP_TYPE_IQ2_NL:     grctx.compute_flat = hvx_dequantize_row_flat_iq2_nl_f32;     break;
+                case HTP_TYPE_IQ3_NL:     grctx.compute_flat = hvx_dequantize_row_flat_iq3_nl_f32;     break;
+                case HTP_TYPE_IQ2_NL_G16: grctx.compute_flat = hvx_dequantize_row_flat_iq2_nl_g16_f32; break;
+                case HTP_TYPE_IQ3_NL_G16: grctx.compute_flat = hvx_dequantize_row_flat_iq3_nl_g16_f32; break;
+                case HTP_TYPE_IQ5_NL_G16: grctx.compute_flat = hvx_dequantize_row_flat_iq5_nl_g16_f32; break;
                 case HTP_TYPE_Q8_0: grctx.compute_flat = hvx_dequantize_row_flat_q8_0_f32; break;
-                case HTP_TYPE_Q4_0: grctx.compute_flat = hvx_dequantize_row_flat_q4_0_f32; break;
+                case HTP_TYPE_Q4_0:   grctx.compute_flat = hvx_dequantize_row_flat_q4_0_f32;   break;
+                case HTP_TYPE_IQ4_NL: grctx.compute_flat = hvx_dequantize_row_flat_iq4_nl_f32; break;
                 case HTP_TYPE_Q4_K: grctx.compute_flat = hvx_dequantize_row_flat_q4_k_f32; break;
                 case HTP_TYPE_Q5_K: grctx.compute_flat = hvx_dequantize_row_flat_q5_k_f32; break;
                 case HTP_TYPE_Q6_K: grctx.compute_flat = hvx_dequantize_row_flat_q6_k_f32; break;

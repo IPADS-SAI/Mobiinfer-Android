@@ -275,6 +275,11 @@ public:
     ggml_tensor * get_k_raw(int32_t il) const;
     ggml_tensor * get_v_raw(int32_t il) const;
     bool          get_v_trans() const { return v_trans; }
+    bool          get_attn_rot_k() const { return attn_rot_k; }
+    bool          get_attn_rot_v() const { return attn_rot_v; }
+    int32_t       get_attn_rot_k_n() const;
+    int32_t       get_attn_rot_v_n() const;
+    const float * get_attn_rot_hadamard(int64_t n_rot) const;
     uint32_t      get_kv_alloc_size() const { return get_alloc_size(); }
     void          get_seq_cells(llama_seq_id seq_id, std::vector<int32_t> & out_cells) const;
 

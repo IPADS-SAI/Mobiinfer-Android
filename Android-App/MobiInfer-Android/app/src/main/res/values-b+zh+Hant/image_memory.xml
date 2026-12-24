@@ -1,0 +1,3 @@
+<resources>
+    <string name="image_chat_release_failed">記憶體不足，無法卸載聊天模型，已停止生成圖片。請重新啟動應用程式後再試。</string>
+</resources>

@@ -46,6 +46,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.onCompletion
@@ -57,6 +58,17 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
+
+// sendUserPrompt returns a cold flow. Only intercept upstream failures, so
+// cancellation and errors from the UI collector still propagate.
+internal suspend fun Flow<String>.collectImageContinuation(onToken: suspend (String) -> Unit): Exception? {
+    var failure: Exception? = null
+    catch { error ->
+        if (error !is Exception || error is CancellationException) throw error
+        failure = error
+    }.collect { onToken(it) }
+    return failure
+}
 
 class MainActivity : AppCompatActivity() {
 
@@ -88,6 +100,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var loadingOverlay: View
     private lateinit var tvLoadingText: TextView
     private lateinit var localApiStatusCapsule: LocalApiStatusCapsule
+    private lateinit var imageApiStatusCapsule: ImageApiStatusCapsule
     private lateinit var drawerLayout: DrawerLayout
     private lateinit var recyclerConversations: RecyclerView
     private lateinit var conversationAdapter: ConversationAdapter
@@ -95,6 +108,7 @@ class MainActivity : AppCompatActivity() {
     private var currentConversationId: String? = null
     private var conversationLoadJob: Job? = null
     private var conversationListJob: Job? = null
+    private var exportConversationJob: Job? = null
     private var conversationLoadToken = 0L
     private var isLoadingConversation = false
     // Set when the UI is showing a conversation whose history still needs to be
@@ -217,10 +231,25 @@ class MainActivity : AppCompatActivity() {
     private var lastDownloadUiAt = 0L
     private var messageIdCounter = 1L
     private val messages = mutableListOf<ChatMessage>()
-    private var createdWithLocale: String? = null
-    private var isLocaleRestart = false
+
+    // A blank draft has no messages file. An in-flight history load, however,
+    // temporarily has an empty UI and must keep its original ID.
+    private fun restorableConversationId(): String? = currentConversationId?.takeIf {
+        ConversationStore.isValidConversationId(it) &&
+            (isLoadingConversation || ConversationStore.hasPersistableContent(messages))
+    }
+
+    private val localeSync = LocaleSyncDelegate { activity ->
+        // Store the active conversation ID in a process-local atomic slot rather
+        // than an Intent extra because MainActivity is exported.
+        pendingLocaleRestoreConversationId.set(
+            restorableConversationId()
+        )
+        Intent(activity, MainActivity::class.java)
+    }
     private var engineStateObserverJob: Job? = null
     private var localApiCapsuleObserverJob: Job? = null
+    private var imageApiCapsuleObserverJob: Job? = null
     private var isActivityResumed = false
     private var isTopResumed = true
     private var navigatingInternalActivity = false
@@ -240,6 +269,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private var xiaomiNpuNoticeDialog: AlertDialog? = null
+    private var legacySnapdragonNoticeDialog: AlertDialog? = null
 
     private val crashReportCoordinator: CrashReportCoordinator by lazy {
         CrashReportCoordinator(activity = this)
@@ -310,6 +340,7 @@ class MainActivity : AppCompatActivity() {
             isSelectedModelVisionAvailable = { isSelectedModelVisionAvailable() },
             onSharedDocument = { uri -> documentAttachmentCoordinator.handleSelectedDocument(uri) },
             onSharedImage = { uri ->
+                triggerVisionPrewarmIfEligible("share_image_staged")
                 imageAttachmentCoordinator.stageImage(uri, fromShare = true)
             },
         )
@@ -377,10 +408,21 @@ class MainActivity : AppCompatActivity() {
         imagePrefillJob = null
     }
 
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (localeSync.onConfigurationChanged(this)) return
+        updateWindowOrientation(newConfig)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         activeInstanceCount++
-        createdWithLocale = LocaleManager.currentLanguage(this).tag
+        localeSync.onCreate(this)
+        // Reconcile any pending cold-start locale recreation BEFORE consuming
+        // one-shot incoming ACTION_SEND intents so shared payloads are preserved.
+        if (localeSync.recreateIfColdStartPending(this, preserveIncomingIntent = savedInstanceState == null)) {
+            return
+        }
 
         // Roll an outdated stored selection forward to the shipped default
         // (MiniCPM). Must run before anything reads getSelectedModel().
@@ -403,6 +445,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         setContentView(R.layout.activity_main)
+        updateWindowOrientation(resources.configuration)
+        findViewById<AdaptiveColumnLayout>(R.id.main_column).maxWidthDp = 640
 
         // Edge-to-edge: pad the root content for status/nav bars and the IME
         // so the bottom input bar follows the soft keyboard up. Without this,
@@ -411,7 +455,9 @@ class MainActivity : AppCompatActivity() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
         val rootContent = findViewById<View>(android.R.id.content)
         ViewCompat.setOnApplyWindowInsetsListener(rootContent) { v, insets ->
-            val sysBars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            val sysBars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
             val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
             v.updatePadding(
                 left = sysBars.left,
@@ -428,18 +474,17 @@ class MainActivity : AppCompatActivity() {
         syncSelectedModelUi()
         setupRecyclerView()
 
-        val restoredConversation = savedInstanceState?.getString(STATE_CURRENT_CONVERSATION)
+        val restoredConversation = (
+            savedInstanceState?.getString(STATE_CURRENT_CONVERSATION)
+                ?: pendingLocaleRestoreConversationId.getAndSet(null)
+            )?.takeIf { ConversationStore.isValidConversationId(it) }
         if (restoredConversation != null) {
-            // Activity recreation (rotation / process restore): keep the chat.
+            // Activity recreation (rotation / trusted locale restart / process restore): keep the chat.
             openConversation(restoredConversation, restoreContext = true)
         } else {
             // Fresh launch: always begin a new conversation.  It stays a draft
             // (not in the history list) until the user actually sends something.
-            openConversation(
-                ConversationStore.newDraftId(),
-                restoreContext = false,
-                isFreshDraft = true
-            )
+            openFreshDraft()
         }
 
         setupClickListeners()
@@ -456,7 +501,49 @@ class MainActivity : AppCompatActivity() {
         // before uploading the sanitized crash/diagnostic log.
         crashReportCoordinator.checkAndPromptOnLaunch()
 
-        maybeShowXiaomiNpuMmapNotice()
+        if (!maybeShowLegacySnapdragonNotice()) {
+            maybeShowXiaomiNpuMmapNotice()
+        }
+    }
+
+    private fun maybeShowLegacySnapdragonNotice(): Boolean {
+        if (isFinishing || isDestroyed) return false
+        if (!ModelPrefsStore.shouldShowLegacySnapdragonNotice(this)) return false
+        val chip = ModelPrefsStore.detectLegacySnapdragonChip() ?: return false
+        if (legacySnapdragonNoticeDialog?.isShowing == true) return true
+        val chipNameRes = when (chip) {
+            ModelPrefsStore.LegacySnapdragonChip.SD_8_GEN_1 -> R.string.legacy_snapdragon_chip_8_gen_1
+            ModelPrefsStore.LegacySnapdragonChip.SD_8_PLUS_GEN_1 -> R.string.legacy_snapdragon_chip_8_plus_gen_1
+            ModelPrefsStore.LegacySnapdragonChip.SD_8_GEN_2 -> R.string.legacy_snapdragon_chip_8_gen_2
+            ModelPrefsStore.LegacySnapdragonChip.SD_8S_GEN_3 -> R.string.legacy_snapdragon_chip_8s_gen_3
+            ModelPrefsStore.LegacySnapdragonChip.SD_8_GEN_3 -> R.string.legacy_snapdragon_chip_8_gen_3
+        }
+        val chipLabel = getString(chipNameRes)
+        val deviceModel = Build.MODEL.orEmpty().trim()
+        val deviceLabel = if (deviceModel.isNotEmpty()) {
+            getString(R.string.legacy_snapdragon_device_with_model, deviceModel, chipLabel)
+        } else {
+            chipLabel
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.legacy_snapdragon_notice_title)
+            .setMessage(getString(R.string.legacy_snapdragon_notice_message, deviceLabel))
+            .setPositiveButton(R.string.legacy_snapdragon_notice_ok) { _, _ ->
+                ModelPrefsStore.markLegacySnapdragonNoticeShown(this)
+            }
+            .setOnCancelListener {
+                ModelPrefsStore.markLegacySnapdragonNoticeShown(this)
+            }
+            .setOnDismissListener {
+                legacySnapdragonNoticeDialog = null
+                if (!isFinishing && !isDestroyed) {
+                    maybeShowXiaomiNpuMmapNotice()
+                }
+            }
+            .create()
+        legacySnapdragonNoticeDialog = dialog
+        dialog.show()
+        return true
     }
 
     private fun maybeShowXiaomiNpuMmapNotice() {
@@ -531,6 +618,24 @@ class MainActivity : AppCompatActivity() {
             stopButton = findViewById(R.id.btn_local_api_capsule_stop),
             engineProvider = { if (::engine.isInitialized) engine else null },
         )
+        imageApiStatusCapsule = ImageApiStatusCapsule(
+            activity = this,
+            container = findViewById(R.id.layout_image_api_capsule),
+            triggerView = findViewById(R.id.layout_image_api_capsule_trigger),
+            dotView = findViewById(R.id.view_image_api_capsule_dot),
+            workingProgress = findViewById(R.id.pb_image_api_capsule_working),
+            labelView = findViewById(R.id.tv_image_api_capsule_label),
+            copyButton = findViewById(R.id.btn_image_api_capsule_copy),
+            stopButton = findViewById(R.id.btn_image_api_capsule_stop),
+        )
+        imageApiCapsuleObserverJob?.cancel()
+        imageApiCapsuleObserverJob = lifecycleScope.launch {
+            ImageLocalApiController.runningInfoFlow.collect { info ->
+                if (::imageApiStatusCapsule.isInitialized) {
+                    imageApiStatusCapsule.render(info)
+                }
+            }
+        }
         drawerLayout = findViewById(R.id.drawer_layout)
         recyclerConversations = findViewById(R.id.recycler_conversations)
     }
@@ -568,6 +673,16 @@ class MainActivity : AppCompatActivity() {
         chatAdapter.setOnImageClick { path -> ImageViewer.show(this, path) }
         chatAdapter.setOnImageLongClick { path -> ImageViewer.saveToGallery(this, path) }
         chatAdapter.setOnImageReseed { id -> reseedImageGeneration(id) }
+        chatAdapter.setOnCopyResponse { response ->
+            val message = try {
+                val clipboard = checkNotNull(getSystemService(ClipboardManager::class.java))
+                clipboard.setPrimaryClip(ClipData.newPlainText(getString(R.string.copy_response), response))
+                R.string.response_copied
+            } catch (_: RuntimeException) {
+                R.string.response_copy_failed
+            }
+            Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+        }
         chatAdapter.setOnImageErrorClick { message ->
             val clipboard = getSystemService(ClipboardManager::class.java)
             clipboard?.setPrimaryClip(ClipData.newPlainText("MobiInfer image error", message))
@@ -602,6 +717,7 @@ class MainActivity : AppCompatActivity() {
                     // Pick the image first; the model is loaded only after the
                     // user has chosen a file (see handleSelectedMedia()).
                     pendingSuggestionImagePrompt = getString(R.string.suggestion_2)
+                    triggerVisionPrewarmIfEligible("suggestion_picker_open")
                     getMedia.launch(arrayOf("image/*"))
                 }
             }
@@ -706,6 +822,14 @@ class MainActivity : AppCompatActivity() {
         imageGenerationToken++
     }
 
+    private fun showConversationStorageError() {
+        runOnUiThread {
+            if (!isDestroyed && !isFinishing) {
+                Toast.makeText(this, R.string.conversation_storage_error, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
     private fun openConversation(
         id: String,
         restoreContext: Boolean,
@@ -752,12 +876,13 @@ class MainActivity : AppCompatActivity() {
             messageIdCounter = 1L
             chatAdapter.submitList(messages.toList())
             pendingRestore = false
-            if (!isBusy()) {
+            if (::engine.isInitialized && engine.isReady) {
+                clearEngineContext()
+            } else if (!isBusy()) {
                 enableInput(true)
             }
             conversationLoadJob = lifecycleScope.launch {
                 val list = withContext(ConversationStore.ioDispatcher) {
-                    ConversationStore.setCurrentId(appCtx, id)
                     ConversationStore.list(appCtx)
                 }
                 if (loadToken != conversationLoadToken || isDestroyed || isFinishing) return@launch
@@ -772,13 +897,19 @@ class MainActivity : AppCompatActivity() {
         chatAdapter.submitList(emptyList())
         enableInput(false)
         conversationLoadJob = lifecycleScope.launch {
-            val (loaded, list) = withContext(ConversationStore.ioDispatcher) {
-                ConversationStore.setCurrentId(appCtx, id)
-                val msgs = ConversationStore.load(appCtx, id)
-                val metas = ConversationStore.list(appCtx)
-                msgs to metas
+            val (loaded, list, selectionSaved) = withContext(ConversationStore.ioDispatcher) {
+                val msgs = ConversationStore.loadOrNull(appCtx, id)
+                val saved = msgs != null && runCatching { ConversationStore.setCurrentId(appCtx, id) }.isSuccess
+                Triple(msgs, ConversationStore.list(appCtx), saved)
             }
             if (loadToken != conversationLoadToken || isDestroyed || isFinishing) return@launch
+            if (!selectionSaved) showConversationStorageError()
+            if (loaded == null) {
+                // Stay in loading mode until the draft takes ownership. Never
+                // checkpoint an empty or partial view over the damaged file.
+                startNewConversation()
+                return@launch
+            }
             isLoadingConversation = false
             messages.clear()
             val selectedModel = LlamaEngine.getSelectedModel(appCtx)
@@ -839,6 +970,8 @@ class MainActivity : AppCompatActivity() {
                 throw e
             } catch (e: Exception) {
                 Log.w(TAG, "Conversation save failed", e)
+                showConversationStorageError()
+                return@launch
             }
             try {
                 afterwards()
@@ -869,6 +1002,7 @@ class MainActivity : AppCompatActivity() {
                 throw e
             } catch (e: Exception) {
                 Log.w(TAG, "Conversation save failed", e)
+                showConversationStorageError()
             }
         }
     }
@@ -912,7 +1046,11 @@ class MainActivity : AppCompatActivity() {
                     }
                     return@launch
                 }
-                engine.resetAndRestoreConversation(turns)
+                engine.resetAndRestoreConversation(
+                    turns = turns,
+                    systemPrompt = chatSystemPrompt(),
+                    toolEnabled = toolEnabled,
+                )
                 withContext(Dispatchers.Main) { refreshConversationList() }
             } catch (e: CancellationException) {
                 throw e
@@ -931,9 +1069,13 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun startNewConversation() {
+    // The fresh-draft path owns the engine reset, including after the last deletion.
+    private fun openFreshDraft() {
         openConversation(ConversationStore.newDraftId(), restoreContext = false, isFreshDraft = true)
-        clearEngineContext()
+    }
+
+    private fun startNewConversation() {
+        openFreshDraft()
         drawerLayout.closeDrawers()
     }
 
@@ -1009,12 +1151,7 @@ class MainActivity : AppCompatActivity() {
                 if (nextId != null) {
                     openConversation(nextId, restoreContext = true)
                 } else {
-                    openConversation(
-                        ConversationStore.newDraftId(),
-                        restoreContext = false,
-                        isFreshDraft = true,
-                    )
-                    clearEngineContext()
+                    openFreshDraft()
                 }
             },
             onDeletedOther = ::refreshConversationList,
@@ -1039,6 +1176,7 @@ class MainActivity : AppCompatActivity() {
                     Toast.makeText(this, R.string.toast_wait_video, Toast.LENGTH_SHORT).show()
                 else -> {
                     pendingSuggestionImagePrompt = null
+                    triggerVisionPrewarmIfEligible("picker_open")
                     getMedia.launch(arrayOf("image/*", "video/*"))
                 }
             }
@@ -1074,10 +1212,7 @@ class MainActivity : AppCompatActivity() {
                     languages.indexOf(LocaleManager.currentLanguage(this))
                 ) { dialog, which ->
                     dialog.dismiss()
-                    if (languages[which] != LocaleManager.currentLanguage(this)) {
-                        isLocaleRestart = true
-                        LocaleManager.setLanguageAndRestart(this, languages[which])
-                    }
+                    localeSync.switchLanguage(this, languages[which])
                 }
                 .show()
         }
@@ -1096,10 +1231,24 @@ class MainActivity : AppCompatActivity() {
             .setOnClickListener { startNewConversation() }
         findViewById<View>(R.id.btn_export_conversation).setOnClickListener {
             drawerLayout.closeDrawers()
-            chatExportCoordinator.exportConversationMarkdown(
-                messages = messages,
-                modelName = LlamaEngine.getSelectedModel(applicationContext).displayName,
-            )
+            if (exportConversationJob?.isActive == true) return@setOnClickListener
+            val conversationId = currentConversationId
+            val messagesSnapshot = messages.toList()
+            val modelName = LlamaEngine.getSelectedModel(applicationContext).displayName
+            val appCtx = applicationContext
+            exportConversationJob = lifecycleScope.launch {
+                val storedMeta = withContext(ConversationStore.ioDispatcher) {
+                    ConversationStore.findMeta(appCtx, conversationId)
+                }
+                if (isDestroyed || isFinishing) return@launch
+                if (currentConversationId != conversationId) return@launch
+                val exportTitle = storedMeta?.takeUnless { ConversationStore.isUntitled(it) }?.title
+                chatExportCoordinator.exportConversationMarkdown(
+                    messages = messagesSnapshot,
+                    modelName = modelName,
+                    conversationTitle = exportTitle,
+                )
+            }
         }
         findViewById<View>(R.id.btn_check_update).setOnClickListener {
             drawerLayout.closeDrawers()
@@ -1147,12 +1296,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun expectedChatSystemPrompt(): String {
         val ctx = applicationContext
-        val locale = LocaleManager.currentLanguage(ctx).tag
-        val toolEnabled = LlamaEngine.isImageToolEnabled(ctx)
-        if (!toolEnabled) return ""
-        return SystemPrompts.systemMessage(
-            isChinese = locale.startsWith("zh"),
-            toolEnabled = toolEnabled,
+        return SystemPrompts.chatSystemMessage(
+            language = LocaleManager.currentLanguage(ctx),
+            toolEnabled = LlamaEngine.isImageToolEnabled(ctx),
             defaultWidth = LlamaEngine.getImageGenWidth(ctx),
             defaultHeight = LlamaEngine.getImageGenHeight(ctx),
             defaultSteps = LlamaEngine.getImageGenSteps(ctx),
@@ -1530,6 +1676,21 @@ class MainActivity : AppCompatActivity() {
             isQuietReload ||
             isDefaultModelLoad
 
+    private fun triggerVisionPrewarmIfEligible(reason: String) {
+        if (!isModelReady || !::engine.isInitialized || isBusy() || isProcessingVideo || isImageMode()) {
+            return
+        }
+        val selected = LlamaEngine.resolveLoadedOrSelectedModel(applicationContext)
+        if (!isSelectedModelVisionAvailable(selected)) {
+            return
+        }
+        engine.prewarmVisionAsync(
+            reason = reason,
+            isCallerBusy = isBusy() || isProcessingVideo,
+            isImageMode = isImageMode(),
+        )
+    }
+
     /** Says why a send was not accepted instead of swallowing it. */
     private fun explainBusy() {
         val text = when {
@@ -1782,6 +1943,7 @@ class MainActivity : AppCompatActivity() {
             // path: generate() returning null (the ordinary native failure) and
             // cancellation both used to skip the stop.
             var drawUi: ImageProgressUi? = null
+            ImageLocalApiController.beginInteractiveEngineSession()
             try {
                 val imageEngine = imageStackCoordinator.prepareImageEngine(model, resultId) ?: run {
                     failImageResult(
@@ -1817,7 +1979,8 @@ class MainActivity : AppCompatActivity() {
                 CriticalLog.log("image", "generate end: seed=$usedSeed, native heap ${ImageStackLifecycleCoordinator.nativeHeapMb()} MB")
                 if (token != imageGenerationToken) return@launch
                 if (usedSeed == null) {
-                    failImageResult(resultId, imageEngine.lastError ?: getString(R.string.image_generate_failed))
+                    val appError = AppErrorFormatter.classifyImageGenError(imageEngine.lastError, isInit = false)
+                    failImageResult(resultId, AppErrorFormatter.format(this@MainActivity, appError, includeDetail = true))
                     return@launch
                 }
 
@@ -1835,9 +1998,18 @@ class MainActivity : AppCompatActivity() {
             } catch (e: Exception) {
                 Log.e(TAG, "Image generation failed", e)
                 if (token == imageGenerationToken) {
-                    failImageResult(resultId, e.message ?: getString(R.string.image_generate_failed))
+                    failImageResult(
+                        resultId,
+                        AppErrorFormatter.formatThrowable(
+                            context = this@MainActivity,
+                            throwable = e,
+                            fallbackRes = R.string.image_generate_failed,
+                            includeDetail = true,
+                        ),
+                    )
                 }
             } finally {
+                ImageLocalApiController.endInteractiveEngineSession()
                 drawUi?.stop()
                 imageStackCoordinator.imageEngine?.setProgressListener(token, null)
                 if (token == imageGenerationToken) {
@@ -1959,7 +2131,7 @@ class MainActivity : AppCompatActivity() {
         val conversationId = currentConversationId ?: return
         imageWorkScope.launch(ConversationStore.ioDispatcher + NonCancellable) {
             runCatching {
-                val saved = ConversationStore.load(applicationContext, conversationId)
+                val saved = ConversationStore.loadOrNull(applicationContext, conversationId) ?: return@runCatching
                 if (saved.any { it is ChatMessage.ImageResult && it.id == id }) return@runCatching
                 val result = ChatMessage.ImageResult(
                     id = id,
@@ -2106,73 +2278,79 @@ class MainActivity : AppCompatActivity() {
         // image job here would cancel this very coroutine, since the tool flow
         // runs inside it.
         cancelActiveGeneration()
-        val imageEngine = try {
-            // Preparation runs detached: it unloads the chat model (which may
-            // take a while) and must finish even though the stream that
-            // produced this call is being cancelled right above.
-            withContext(NonCancellable) { imageStackCoordinator.prepareImageEngine(imageModel, aiMsgId) }
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            // Nothing to do about it here, but it must not be silent: it is
-            // the difference between "the user cancelled" and "the draw
-            // failed", and only the log can tell them apart.
-            CriticalLog.log("image", "tool preparation cancelled: ${e.message}")
-            drawUi.stop()
-            return false
-        } catch (e: Exception) {
-            Log.e(TAG, "Image tool: preparation failed", e)
-            CriticalLog.log("image", "tool preparation failed: ${e.javaClass.simpleName}: ${e.message}")
-            null
-        }
-        if (imageEngine == null) {
-            // The ticker is already running (it was started before preparation,
-            // so the wait was visible). Nothing else will stop it on this path.
-            drawUi.stop()
-            markAssistantWaitingForImage(aiMsgId, false)
-            if (messages.any { it.id == aiMsgId }) {
-                failImageResult(
-                    resultId,
-                    imageStackCoordinator.lastImagePreparationError ?: getString(R.string.image_generate_failed),
-                )
+        ImageLocalApiController.beginInteractiveEngineSession()
+        val (imageEngine, usedSeed) = try {
+            val preparedEngine = try {
+                // Preparation runs detached: it unloads the chat model (which may
+                // take a while) and must finish even though the stream that
+                // produced this call is being cancelled right above.
+                withContext(NonCancellable) { imageStackCoordinator.prepareImageEngine(imageModel, aiMsgId) }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                // Nothing to do about it here, but it must not be silent: it is
+                // the difference between "the user cancelled" and "the draw
+                // failed", and only the log can tell them apart.
+                CriticalLog.log("image", "tool preparation cancelled: ${e.message}")
+                drawUi.stop()
+                return false
+            } catch (e: Exception) {
+                Log.e(TAG, "Image tool: preparation failed", e)
+                CriticalLog.log("image", "tool preparation failed: ${e.javaClass.simpleName}: ${e.message}")
+                null
             }
-            return false
-        }
-        if (!messages.any { it.id == aiMsgId }) {
-            drawUi.stop()
-            return false
-        }
-        CriticalLog.log("image", "prepare returned a loaded engine (isLoaded=${imageEngine.isLoaded})")
+            if (preparedEngine == null) {
+                // The ticker is already running (it was started before preparation,
+                // so the wait was visible). Nothing else will stop it on this path.
+                drawUi.stop()
+                markAssistantWaitingForImage(aiMsgId, false)
+                if (messages.any { it.id == aiMsgId }) {
+                    failImageResult(
+                        resultId,
+                        imageStackCoordinator.lastImagePreparationError ?: getString(R.string.image_generate_failed),
+                    )
+                }
+                return false
+            }
+            if (!messages.any { it.id == aiMsgId }) {
+                drawUi.stop()
+                return false
+            }
+            CriticalLog.log("image", "prepare returned a loaded engine (isLoaded=${preparedEngine.isLoaded})")
 
-        updateAiStatus(aiMsgId, getString(R.string.tool_generating_image, prompt))
-        // Registered inside the same try that detaches it below: if anything
-        // between here and generate() threw, the engine would keep a listener
-        // pointing at a stopped ticker.
-        imageEngine.setProgressListener(imageGenerationToken, drawUi)
-        Log.i(TAG, "Image tool: drawing ${request.width}x${request.height} steps=${request.steps} cfg=${request.cfg}")
-        CriticalLog.log("image", "tool generate start: native heap ${ImageStackLifecycleCoordinator.nativeHeapMb()} MB")
-        CriticalLog.log("image", "calling imageEngine.generate(...)")
-        // NonCancellable: the tool flow is owned by a fresh scope, but the
-        // llama stream that produced the call is still being torn down around
-        // it and would otherwise cancel the generate() coroutine right here
-        // (observed: "tool flow ended: JobCancellationException" one ms after
-        // the call).
-        // Detach the listener and stop its tick in a finally: generate() can
-        // throw, and a surviving ticker keeps repainting the bubble forever.
-        val usedSeed = try {
-            withContext(NonCancellable) {
-                imageEngine.generate(
-                    prompt = request.prompt,
-                    negativePrompt = request.negativePrompt,
-                    width = request.width,
-                    height = request.height,
-                    steps = request.steps,
-                    cfg = request.cfg,
-                    seed = request.seed,
-                    outputPath = outFile.absolutePath
-                )
+            updateAiStatus(aiMsgId, getString(R.string.tool_generating_image, prompt))
+            // Registered inside the same try that detaches it below: if anything
+            // between here and generate() threw, the engine would keep a listener
+            // pointing at a stopped ticker.
+            preparedEngine.setProgressListener(imageGenerationToken, drawUi)
+            Log.i(TAG, "Image tool: drawing ${request.width}x${request.height} steps=${request.steps} cfg=${request.cfg}")
+            CriticalLog.log("image", "tool generate start: native heap ${ImageStackLifecycleCoordinator.nativeHeapMb()} MB")
+            CriticalLog.log("image", "calling imageEngine.generate(...)")
+            // NonCancellable: the tool flow is owned by a fresh scope, but the
+            // llama stream that produced the call is still being torn down around
+            // it and would otherwise cancel the generate() coroutine right here
+            // (observed: "tool flow ended: JobCancellationException" one ms after
+            // the call).
+            // Detach the listener and stop its tick in a finally: generate() can
+            // throw, and a surviving ticker keeps repainting the bubble forever.
+            val seed = try {
+                withContext(NonCancellable) {
+                    preparedEngine.generate(
+                        prompt = request.prompt,
+                        negativePrompt = request.negativePrompt,
+                        width = request.width,
+                        height = request.height,
+                        steps = request.steps,
+                        cfg = request.cfg,
+                        seed = request.seed,
+                        outputPath = outFile.absolutePath
+                    )
+                }
+            } finally {
+                preparedEngine.setProgressListener(imageGenerationToken, null)
+                drawUi.stop()
             }
+            preparedEngine to seed
         } finally {
-            imageEngine.setProgressListener(imageGenerationToken, null)
-            drawUi.stop()
+            ImageLocalApiController.endInteractiveEngineSession()
         }
         // The draw is over; from here the model is the one that will be busy.
         markAssistantWaitingForImage(aiMsgId, false)
@@ -2183,7 +2361,8 @@ class MainActivity : AppCompatActivity() {
         chatAdapter.showPendingReply(aiMsgId, waiting = false)
         CriticalLog.log("image", "tool generate end: seed=$usedSeed, native heap ${ImageStackLifecycleCoordinator.nativeHeapMb()} MB")
         if (usedSeed == null) {
-            failImageResult(resultId, imageEngine.lastError ?: getString(R.string.image_generate_failed))
+            val appError = AppErrorFormatter.classifyImageGenError(imageEngine.lastError, isInit = false)
+            failImageResult(resultId, AppErrorFormatter.format(this@MainActivity, appError, includeDetail = true))
             return false
         }
         finishImageResult(resultId, outFile.absolutePath, request, usedSeed, (SystemClock.elapsedRealtime() - startNs))
@@ -2277,29 +2456,37 @@ class MainActivity : AppCompatActivity() {
     /** Streams the model's follow-up message into [aiMsgId]. */
     private fun streamChatContinuation(aiMsgId: Long, prompt: String = "(continue)") {
         generationJob = lifecycleScope.launch(Dispatchers.Default) {
-            val tokens = runCatching { engine.sendUserPrompt(prompt, predictLength = 160) }
-                .getOrElse { error ->
-                    Log.e(TAG, "Continuation failed", error)
-                    withContext(Dispatchers.Main) { updateAiStatus(aiMsgId, null) }
-                    return@launch
-                }
+            val selfJob = coroutineContext[Job]
             val text = StringBuilder()
-            tokens
-                .onCompletion { _ ->
+            try {
+                val failure = engine.sendUserPrompt(prompt, predictLength = 160)
+                    .collectImageContinuation { token ->
+                        text.append(token)
+                        withContext(Dispatchers.Main) {
+                            setAiText(aiMsgId, text.toString(), isGenerating = true)
+                        }
+                    }
+                if (failure != null) {
+                    Log.e(TAG, "Continuation failed", failure)
                     withContext(Dispatchers.Main) {
-                        updateAiStatus(aiMsgId, null)
-                        setAiText(aiMsgId, text.toString(), isGenerating = false)
-                        enableInput(true)
-                        persistCurrentConversation()
-                        refreshConversationList()
+                        if (generationJob === selfJob) {
+                            Toast.makeText(this@MainActivity, formatStreamErrorMessage(failure), Toast.LENGTH_LONG).show()
+                        }
                     }
                 }
-                .collect { token ->
-                    text.append(token)
-                    withContext(Dispatchers.Main) {
-                        setAiText(aiMsgId, text.toString(), isGenerating = true)
-                    }
+            } finally {
+                // Stop cancels the stream. A chat switch also replaces its owner.
+                withContext(NonCancellable + Dispatchers.Main) {
+                    if (generationJob !== selfJob || isDestroyed) return@withContext
+                    generationJob = null
+                    updateAiStatus(aiMsgId, null)
+                    val reply = text.toString().ifBlank { getString(R.string.tool_image_done_no_reply) }
+                    setAiText(aiMsgId, reply, isGenerating = false)
+                    enableInput(true)
+                    persistCurrentConversation()
+                    refreshConversationList()
                 }
+            }
         }
     }
 
@@ -2365,7 +2552,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showChatModelLoadError(error: Exception) {
-        val detail = getString(R.string.toast_model_load_failed, error.message)
+        val reason = AppErrorFormatter.formatThrowable(
+            context = this,
+            throwable = error,
+            fallbackRes = R.string.error_model_load_generic,
+            includeDetail = false,
+        )
+        val detail = getString(R.string.toast_model_load_failed, reason)
         if (error is LlamaEngine.HtpLoadException) {
             AlertDialog.Builder(this)
                 .setTitle(R.string.htp_load_rejected_title)
@@ -2546,6 +2739,7 @@ class MainActivity : AppCompatActivity() {
                             )
                         }
                         ImagePickHandling.STAGE_IN_COMPOSER -> {
+                            triggerVisionPrewarmIfEligible("image_staged")
                             imageAttachmentCoordinator.stageImage(uri, fromShare = false)
                         }
                     }
@@ -3172,6 +3366,19 @@ class MainActivity : AppCompatActivity() {
                     enableInput(false)
                     ModelDownloadService.start(this@MainActivity, modelId)
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Download preflight failed for $modelId", e)
+                if (!isDestroyed && !isFinishing) {
+                    val msg = AppErrorFormatter.formatThrowable(
+                        context = this@MainActivity,
+                        throwable = e,
+                        fallbackRes = R.string.error_backend_preflight_failed,
+                        includeDetail = false,
+                    )
+                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                }
             } finally {
                 inlinePreflightInProgress = false
             }
@@ -3229,7 +3436,11 @@ class MainActivity : AppCompatActivity() {
                             updateDownloadPrompt(downloading = false)
                             Toast.makeText(
                                 this@MainActivity,
-                                getString(R.string.download_failed, status.message),
+                                AppErrorFormatter.formatDownloadFailure(
+                                    context = this@MainActivity,
+                                    error = status.error,
+                                    fallbackMessage = status.message,
+                                ),
                                 Toast.LENGTH_LONG
                             ).show()
                             pendingPrompt?.let { etInput.setText(it) }
@@ -3517,6 +3728,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun formatStreamErrorMessage(error: Throwable): String {
+        ServerFirstChatBridge.parsePrefillAllocationError(error)?.let {
+            if (it.availableMiB != null && it.reserveMiB != null && it.chunkMiB != null) {
+                return getString(
+                    R.string.moe_prefill_memory_limit, it.availableMiB, it.reserveMiB, it.chunkMiB,
+                    it.layer, it.group, it.requiredSlots,
+                )
+            }
+            return getString(R.string.moe_prefill_allocation_error, it.layer, it.group, it.requiredSlots)
+        }
         if (ServerFirstChatBridge.isContextOverflowError(error)) {
             val details = ServerFirstChatBridge.parseContextOverflowDetails(error)
             val promptTokens = details?.promptTokens ?: 0
@@ -3921,15 +4141,7 @@ class MainActivity : AppCompatActivity() {
             localApiStatusCapsule.setActivityResumed(true)
         }
         updateDmaPaceMode(resumed = true)
-        LocaleManager.syncOsLocaleIfNeeded(this)
-        val currentTag = LocaleManager.currentLanguage(this).tag
-        val needsLocaleRecreate = LocaleManager.consumePendingColdStartRecreate() ||
-            (createdWithLocale != null && createdWithLocale != currentTag)
-        if (needsLocaleRecreate) {
-            isLocaleRestart = true
-            LocaleManager.recreateSeamlessly(this)
-            return
-        }
+        if (localeSync.syncOnResume(this)) return
         // Re-check: if the model was switched to a TTS model while this
         // activity was in the background, redirect to TtsActivity.
         if (shouldRedirectToTts()) {
@@ -4097,7 +4309,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
-        currentConversationId?.let { outState.putString(STATE_CURRENT_CONVERSATION, it) }
+        restorableConversationId()?.let { outState.putString(STATE_CURRENT_CONVERSATION, it) }
         super.onSaveInstanceState(outState)
     }
 
@@ -4141,14 +4353,21 @@ class MainActivity : AppCompatActivity() {
         crashReportCoordinator.dismissDialogs()
         xiaomiNpuNoticeDialog?.dismiss()
         xiaomiNpuNoticeDialog = null
+        legacySnapdragonNoticeDialog?.dismiss()
+        legacySnapdragonNoticeDialog = null
         if (::localApiStatusCapsule.isInitialized) {
             localApiStatusCapsule.dismissDialogs()
         }
-        // Never let the image stack go away underneath a running draw; the job
-        // outlives this Activity and finishes on the native thread it owns.
-        val imageBusy = imageJob?.isActive == true || imageStackCoordinator.isGenerating
+        if (::imageApiStatusCapsule.isInitialized) {
+            imageApiStatusCapsule.dismissDialogs()
+        }
+        // Never let the image stack go away underneath a running draw or live Image API server;
+        // the job outlives this Activity and finishes on the native thread it owns.
+        val imageBusy = imageJob?.isActive == true ||
+            imageStackCoordinator.isGenerating ||
+            ImageLocalApiController.isRunning
         if (imageBusy) {
-            CriticalLog.log("image", "onDestroy during image generation: keeping the engine alive")
+            CriticalLog.log("image", "onDestroy during image generation or Image API: keeping the engine alive")
         } else {
             imageStackCoordinator.releaseImageEngine()
         }
@@ -4158,7 +4377,7 @@ class MainActivity : AppCompatActivity() {
                 activeInstancesAfterDecrement = remaining,
                 isFinishing = isFinishing,
                 isChangingConfigurations = isChangingConfigurations,
-                isLocaleRestart = isLocaleRestart,
+                isLocaleRestart = localeSync.isLocaleRestart,
             ) && ::engine.isInitialized
         ) {
             engine.destroy()
@@ -4171,6 +4390,9 @@ class MainActivity : AppCompatActivity() {
         private var activeInstanceCount = 0
         private const val STREAM_PERSIST_INTERVAL_MS = 1000L
         private const val STATE_CURRENT_CONVERSATION = "state_current_conversation"
+        // Process-local handoff for trusted locale restarts (never read from external Intents).
+        private val pendingLocaleRestoreConversationId =
+            java.util.concurrent.atomic.AtomicReference<String?>(null)
         private const val KEY_IMAGE_PROMPTS = "recent_image_prompts"
         private const val MAX_IMAGE_PROMPTS = 10
     }

@@ -13,10 +13,13 @@
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
 
+#include <atomic>
+#include <condition_variable>
 #include <functional>
 #include <map>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -55,6 +58,10 @@ struct llama_dspine_step_state {
     int32_t      tail_steps    = 7;
     int32_t      pass1_topk    = 1024;
     bool         no_bridge     = false;
+    bool         use_selector  = false;
+    bool         use_minitail  = false;
+    int32_t      sel_topk      = 16;
+    bool         use_host_embd = false;
     bool         use_ext_clsm  = false;
     bool         capture_debug = false;
     int32_t      qsa_n_kv      = 0;
@@ -63,6 +70,18 @@ struct llama_dspine_step_state {
     bool         gdn_from_snap = false;
     int32_t      gdn_cell      = -1;
     int32_t      qsa_fa_mode   = 1;
+    int32_t      qsa_rot_k_n   = 0;
+    int32_t      qsa_rot_v_n   = 0;
+
+    // Persistent QSA Hadamard rotation matrices staged once on draft layer-0 backend
+    // (0 bytes when target KV cache has attn_rot_k == false && attn_rot_v == false)
+    ggml_context_ptr             qsa_rot_ctx;
+    ggml_backend_buffer_ptr      qsa_rot_buf;
+    ggml_tensor *                t_qsa_rot_k        = nullptr; // F32 [nrot_k, nrot_k]
+    ggml_tensor *                t_qsa_rot_v        = nullptr; // F32 [nrot_v, nrot_v]
+    int32_t                      qsa_rot_cached_k_n = 0;
+    int32_t                      qsa_rot_cached_v_n = 0;
+    const class llama_kv_cache * qsa_rot_tgt_kv     = nullptr;
 
     // Persistent QSP-Bridge core tables materialized once on draft weight backend (zero per-step gather/transpose)
     ggml_context_ptr        core_ctx;
@@ -78,11 +97,17 @@ struct llama_dspine_step_state {
         int32_t   tail_steps_ovr   = -1;      // LLAMA_DSPINE_TAIL_STEPS (< 0 = unset)
         int32_t   topk_cand_ovr    = 0;       // LLAMA_DSPINE_TOPK_CAND (<= 0 = unset)
         bool      no_bridge_ovr    = false;   // LLAMA_DSPINE_NO_BRIDGE
+        bool      no_selector_ovr  = false;   // LLAMA_DSPINE_NO_SELECTOR
+        bool      no_minitail_ovr  = false;   // LLAMA_DSPINE_NO_MINITAIL
+        int32_t   mt_threads_ovr   = 0;       // LLAMA_DSPINE_MT_THREADS (<= 0 = auto)
+        bool      mt_lm_cache      = true;    // LLAMA_DSPINE_MT_LM_CACHE (0 = disable host lm_head row cache)
+        int32_t   sel_topk_ovr     = 0;       // LLAMA_DSPINE_SEL_TOPK (<= 0 = unset)
         int32_t   qsa_fa_ovr       = -1;      // LLAMA_DSPINE_QSA_FA (< 0 = unset)
         bool      qsa_bucket       = true;    // LLAMA_DSPINE_QSA_BUCKET
         bool      core_cache_off   = false;   // LLAMA_DSPINE_CORE_TYPE=off|0
         ggml_type core_type_ovr    = GGML_TYPE_COUNT; // LLAMA_DSPINE_CORE_TYPE=f16|q8_0|q4_0
         bool      emb_on_dev       = true;    // LLAMA_DSPINE_EMB_ON_DEV
+        bool      profile_sel      = false;   // LLAMA_DSPINE_PROFILE_SEL
     } env_cfg;
 
     bool flash_stream_warned = false;
@@ -95,6 +120,9 @@ struct llama_dspine_step_state {
     ggml_tensor *           t_tok_embd_dev = nullptr;
     const llama_model *     emb_tgt_model  = nullptr;
 
+    std::vector<float> anc_embd_host; // [n_embd] host-dequantized anchor embedding (zero-ION path)
+    std::vector<float> layer_fusion_probs_host; // [6 * n_layer] precomputed softmax(layer_fusion_weights)
+    bool               layer_fusion_probs_loaded = false;
     std::vector<float> h_prev;        // [n_embd]
     std::vector<float> aux_prev;      // [n_embd * 5]
     std::vector<float> gdn_bnd_34;    // [n_embd * 3]
@@ -106,7 +134,116 @@ struct llama_dspine_step_state {
     std::array<const float *, 5>        qsa_v_ext = {};
     std::array<const float *, 2>        gdn_s_ext = {};
 
+    // Host shortlist cache (used when shortlist_ids resides on a non-host buffer)
+    std::vector<int32_t> shortlist_host;
+    bool                 shortlist_host_loaded = false;
+
+    // Host Markov selector scratch buffers (zero per-step heap allocations)
+    std::vector<int32_t> sel_cand;
+    std::vector<float>   sel_unary;
+    std::vector<float>   sel_gate;
+    std::vector<float>   sel_prev_buf;
+    std::vector<float>   sel_next_buf;
+    std::vector<float>   sel_cond_buf;
+    std::vector<float>   sel_prefix_state_buf;
+    std::vector<float>   sel_decay_buf;
+    std::vector<float>   sel_one_m_decay_buf;
+    const ggml_tensor *  sel_decay_cached_tensor = nullptr;
+    std::vector<float>   sel_scores_buf;
+    std::vector<int32_t> sel_cands_buf;
+    int64_t              sel_walk_calls = 0;
+    int64_t              sel_walk_us    = 0;
+    int64_t              step_calls     = 0;
+    int64_t              step_us        = 0;
+
+    // Host MiniTail-GRU + lm_head reranker scratch buffers (zero per-step heap allocations)
+    std::vector<float>   mt_h_raw;          // [n_embd * n_prop]
+    std::vector<float>   mt_h_proj_all;     // [d_mt * n_prop]
+    std::vector<float>   mt_emb_buf;        // [n_embd]
+    std::vector<uint8_t> mt_emb_raw_buf;    // fallback row bytes for non-host tok_embd
+    std::vector<float>   mt_emb_proj_buf;   // [d_mt]
+    std::vector<float>   mt_x_buf;          // [d_mt]
+    std::vector<float>   mt_gru_h;          // [d_mt]
+    std::vector<float>   mt_gru_ih;         // [3 * d_mt]
+    std::vector<float>   mt_gru_hh;         // [3 * d_mt]
+    std::vector<float>   mt_h_norm;         // [d_mt]
+    std::vector<float>   mt_u_buf;          // [n_embd]
+    std::vector<uint8_t> mt_q_buf;          // quantized input vector scratch (batch or single)
+    std::vector<uint8_t> mt_lm_row_buf;     // fallback row bytes for non-host / tiled lm_head
+    std::vector<float>   mt_lm_f32_buf;     // fallback dequantized lm_head row
+    std::vector<int32_t> mt_local_cands_buf;// [top_k] local row indices into lm_head_p1
+    std::vector<const uint8_t *> mt_lm_row_ptrs; // [top_k] resolved raw quantized row pointers for slot rerank
+    int64_t              mt_walk_calls  = 0;
+    int64_t              mt_walk_us     = 0;
+    int64_t              mt_lm_get_us   = 0;
+    int64_t              mt_lm_dot_us   = 0;
+
+    // Bounded host raw-row cache for non-host (e.g. HTP0 tiled) lm_head candidate rows.
+    // Stores exact raw quantized row bytes (zero double-quantization loss, zero extra HTP ION).
+    // Two-tier layout when shortlist is active:
+    //   [0 .. n_prefix)                 : direct-indexed hot prefix (top frequency-sorted shortlist rows)
+    //   [n_prefix .. n_prefix+2*n_sets) : 2-way set-associative cache for tail / prompt-specific rows
+    // When no shortlist is active, all slots form a 2-way set-associative cache.
+    struct mt_lm_cache_state {
+        const ggml_tensor         * tensor        = nullptr;
+        const ggml_backend_buffer * buffer        = nullptr;
+        const void                * data          = nullptr;
+        const void                * extra         = nullptr;
+        ggml_type                   type          = GGML_TYPE_COUNT;
+        int64_t               ne0           = 0;
+        int64_t               ne1           = 0;
+        bool                  has_shortlist = false;
+        size_t                row_bytes     = 0;
+        size_t                row_stride    = 0; // 64B-aligned stride per cached row (zero false sharing)
+        int32_t               n_prefix      = 0;
+        int32_t               n_sets        = 0; // power of 2 (0 if fully covered by prefix)
+        std::vector<int32_t>  tags;              // size = n_prefix + 2 * n_sets (-1 = empty)
+        std::vector<uint8_t>  set_lru;           // size = n_sets (0 or 1: next way to evict)
+        std::vector<uint8_t>  rows;              // size = tags.size() * row_stride
+        std::vector<int32_t>  step_miss_ids;     // deduplicated miss local_ids for current step
+        std::vector<int32_t>  step_miss_slots;   // disjoint target cache slots for current step
+        std::vector<uint32_t> slot_epoch;        // per-slot pin epoch for current step
+        uint32_t              cur_epoch     = 0;
+        int64_t               hits          = 0;
+        int64_t               misses        = 0;
+    } mt_lm_cache;
+
+    // Lightweight persistent work-stealing micro-pool for MiniTail-GRU matvecs: wakes workers
+    // once per 7-slot walk, steals 64-row chunks lock-free with a non-blocking entry gate
+    // (zero convoy if a worker is preempted or still waking from cv), and sleeps immediately on exit.
+    struct mt_pool_state {
+        std::mutex                  mtx;
+        std::condition_variable     cv;
+        std::vector<std::thread>    workers;
+        std::atomic<bool>           stop        { false };
+        std::atomic<bool>           in_walk     { false };
+        std::atomic<uint64_t>       gen         { 0 };
+        std::atomic<uint32_t>       gate_state  { 0 }; // bit 0 = open, bits 1..31 = active_workers
+        std::atomic<int32_t>        next_row    { 0 };
+        int32_t                     n_workers   = 0;
+        int32_t                     n_items     = 0;
+        int32_t                     chunk_rows  = 64;
+        void                     (* task_fn)(void *, int32_t, int32_t) = nullptr;
+        void                      * task_ctx    = nullptr;
+
+        ~mt_pool_state() {
+            {
+                std::lock_guard<std::mutex> lock(mtx);
+                stop.store(true, std::memory_order_release);
+                in_walk.store(false, std::memory_order_release);
+            }
+            cv.notify_all();
+            for (auto & th : workers) {
+                if (th.joinable()) {
+                    th.join();
+                }
+            }
+        }
+    };
+    std::unique_ptr<mt_pool_state> mt_pool;
+
     std::vector<int32_t> out_tokens;
+    std::vector<float>   out_probs;
     std::vector<float>   debug_h_raw;
     std::vector<float>   debug_p1_logits;
 };
@@ -162,7 +299,7 @@ struct llama_context {
     ggml_backend_sched_t get_sched() const;
 
     bool is_deferred_gdn_commit() const;
-    bool flush_pending_gdn_commit(bool sync_after = false);
+    [[nodiscard]] bool flush_pending_gdn_commit(bool sync_after = false);
     void reset_gdn_commit_cache();
 
     uint32_t n_ctx()     const;
@@ -218,6 +355,7 @@ struct llama_context {
     void set_abort_callback(bool (*abort_callback)(void * data), void * abort_callback_data);
 
     void set_embeddings (bool value);
+    void set_embeddings_masked(bool value);
     void set_embeddings_pre_norm(bool value, bool masked);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_embeddings_layer_inp_post_hc(bool enable);
@@ -252,6 +390,7 @@ struct llama_context {
     const llama_dspine_step_state & dspine_step() const { return dspine_step_state; }
     bool    dspine_ensure_core_cache(const llama_model * model_tgt);
     bool    dspine_ensure_tok_embd_dev(const llama_model * model_tgt);
+    bool    dspine_ensure_qsa_rot_tensors(const class llama_kv_cache * tgt_kv);
     int32_t dspine_draft_step(const llama_dspine_step_input * inp, llama_token * out_tokens, int32_t max_out);
 
     // DFlash2 direct host chain selector
@@ -287,6 +426,7 @@ struct llama_context {
     void prewarm_moe_experts();
     int32_t moe_prefill_warm_rows() const;
     void set_moe_prefill_final(bool value);
+    llama_moe_prefill_error last_moe_prefill_error{};
     int32_t moe_window_width() const;
     uint64_t moe_window_generation() const;
     size_t moe_window_bytes() const;

@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -119,7 +120,8 @@ inline void precision_filter_predicted_experts(
         int32_t n_expert,
         bool far_horizon,
         std::vector<int32_t> & pred,
-        int32_t max_candidates = 0) {
+        int32_t max_candidates = 0,
+        size_t all_ids_len = std::numeric_limits<size_t>::max()) {
     pred.clear();
     if (!all_ids || rows <= 0 || block_stride <= 0 || active_width <= 0 ||
         ranks_total <= 0 || kb < 0 || n_expert <= 0) {
@@ -130,6 +132,17 @@ inline void precision_filter_predicted_experts(
     }
     const int32_t width = std::min(block_stride, active_width);
     const size_t base = (size_t) kb * (size_t) block_stride;
+    const int32_t scan_w = std::min<int32_t>(width, far_horizon ? (rows == 1 ? 4 : 6) : 8);
+    if (all_ids_len != std::numeric_limits<size_t>::max()) {
+        const size_t min_last_row = base + (size_t) scan_w;
+        if (all_ids_len < min_last_row) {
+            return;
+        }
+        const size_t rem = all_ids_len - min_last_row;
+        if ((size_t) (rows - 1) > rem / (size_t) ranks_total) {
+            return;
+        }
+    }
 
     static constexpr int32_t kRankWeights[8] = { 16, 12, 9, 7, 5, 4, 3, 2 };
     auto rank_weight = [](int32_t r) -> int32_t {
@@ -137,7 +150,6 @@ inline void precision_filter_predicted_experts(
     };
 
     if (rows == 1) {
-        const int32_t scan_w = std::min<int32_t>(width, far_horizon ? 4 : 8);
         const int32_t out_cap = max_candidates > 0 ? std::min(scan_w, max_candidates) : scan_w;
         for (int32_t rank = 0; rank < scan_w && (int32_t) pred.size() < out_cap; ++rank) {
             const int32_t expert = all_ids[base + (size_t) rank];
@@ -151,40 +163,39 @@ inline void precision_filter_predicted_experts(
         return;
     }
 
-    const int32_t scan_w = std::min<int32_t>(width, far_horizon ? 6 : 8);
     const int32_t max_single_rank = far_horizon ? 1 : 3;
 
     struct candidate {
         int32_t expert;
         int32_t score;
-        int16_t votes;
-        int16_t best_rank;
-        int32_t first_pos;
+        int32_t votes;
+        int32_t best_rank;
+        int64_t first_pos;
     };
 
     // Fast zero-allocation stack storage for standard MoE expert counts (<= 512).
     // Leave stack arrays uninitialized and memset only the active n_expert index
-    // slots (avoids ~10 KiB of redundant zero-init on every 80x/step invocation).
+    // slots (avoids redundant zero-init on every 80x/step invocation).
     static constexpr int32_t kStackMaxExperts = 512;
-    int16_t   stack_idx[kStackMaxExperts];
-    int16_t   stack_row_mark[kStackMaxExperts];
+    int32_t   stack_idx[kStackMaxExperts];
+    int32_t   stack_row_mark[kStackMaxExperts];
     candidate stack_cands[kStackMaxExperts];
-    std::vector<int16_t> heap_idx;
-    std::vector<int16_t> heap_row_mark;
+    std::vector<int32_t> heap_idx;
+    std::vector<int32_t> heap_row_mark;
     std::vector<candidate> heap_cands;
 
-    int16_t * expert_to_cand = nullptr;
-    int16_t * row_mark = nullptr;
+    int32_t * expert_to_cand = nullptr;
+    int32_t * row_mark = nullptr;
     candidate * cands = nullptr;
     if (n_expert <= kStackMaxExperts) {
-        std::memset(stack_idx, 0xFF, (size_t) n_expert * sizeof(int16_t));
-        std::memset(stack_row_mark, 0xFF, (size_t) n_expert * sizeof(int16_t));
+        std::memset(stack_idx, 0xFF, (size_t) n_expert * sizeof(int32_t));
+        std::memset(stack_row_mark, 0xFF, (size_t) n_expert * sizeof(int32_t));
         expert_to_cand = stack_idx;
         row_mark       = stack_row_mark;
         cands          = stack_cands;
     } else {
-        heap_idx.assign((size_t) n_expert, (int16_t) -1);
-        heap_row_mark.assign((size_t) n_expert, (int16_t) -1);
+        heap_idx.assign((size_t) n_expert, -1);
+        heap_row_mark.assign((size_t) n_expert, -1);
         heap_cands.resize((size_t) n_expert);
         expert_to_cand = heap_idx.data();
         row_mark       = heap_row_mark.data();
@@ -200,23 +211,23 @@ inline void precision_filter_predicted_experts(
                 continue;
             }
             // Deduplicate repeated appearances within the same row (keep best rank).
-            if (row_mark[expert] == (int16_t) row) {
+            if (row_mark[expert] == row) {
                 continue;
             }
-            row_mark[expert] = (int16_t) row;
-            int16_t ci = expert_to_cand[expert];
-            const int32_t pos = rank * rows + row;
+            row_mark[expert] = row;
+            int32_t ci = expert_to_cand[expert];
+            const int64_t pos = (int64_t) rank * (int64_t) rows + (int64_t) row;
             if (ci < 0) {
-                ci = (int16_t) n_cands++;
+                ci = n_cands++;
                 expert_to_cand[expert] = ci;
                 cands[ci].expert    = expert;
                 cands[ci].score     = 0;
                 cands[ci].votes     = 0;
-                cands[ci].best_rank = (int16_t) rank;
+                cands[ci].best_rank = rank;
                 cands[ci].first_pos = pos;
             } else {
-                if ((int16_t) rank < cands[ci].best_rank) {
-                    cands[ci].best_rank = (int16_t) rank;
+                if (rank < cands[ci].best_rank) {
+                    cands[ci].best_rank = rank;
                 }
                 if (pos < cands[ci].first_pos) {
                     cands[ci].first_pos = pos;
@@ -235,7 +246,7 @@ inline void precision_filter_predicted_experts(
             continue;
         }
         if (c.votes > 1) {
-            c.score += ((int32_t) c.votes - 1) * 8;
+            c.score += (c.votes - 1) * 8;
         }
         if (kept != i) {
             cands[kept] = c;

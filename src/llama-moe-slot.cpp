@@ -3,6 +3,7 @@
 
 #include "llama-moe-slot-impl.h"
 #include "llama-moe-prefill-io.h"
+#include "llama-moe-prefill-error.h"
 #include "llama-moe-lookahead-momentum.h"
 
 using namespace llama_moe_detail;
@@ -1833,6 +1834,36 @@ void llama_moe_slot_runtime::process_prefill_phase_b(int layer, ggml_tensor * id
         });
         const int64_t dw = now_ns() - tw0;
         pimpl->prefill_split_wait_b_ns.fetch_add(dw, std::memory_order_relaxed);
+        std::vector<llama_moe_slot_runtime::impl::pending_install> phase_b_missing;
+        std::array<uint8_t, 512> seen_missing{};
+        for (int32_t e : pbs.experts) {
+            if (e >= 0 && e < 512 && !bp.ready[(size_t) e].load(std::memory_order_acquire) &&
+                !seen_missing[(size_t) e]) {
+                seen_missing[(size_t) e] = 1;
+                phase_b_missing.push_back({ e, e, {}, 0 });
+            }
+        }
+        const auto handoff = llama_moe::classify_pf_delta_worker_result(
+            bp.failed, bp.needs_main_sync, !phase_b_missing.empty());
+        if (handoff == llama_moe::pf_delta_worker_handoff::main_thread_sync && bp.layer == layer) {
+            lk.unlock();
+            try {
+                pimpl->install_pending(state, phase_b_missing, /*window_mode=*/false, &bp,
+                                       /*expert_priority=*/nullptr, /*allow_dsp_sync=*/true);
+            } catch (const std::exception & ex) {
+                lk.lock();
+                bp.failed = true;
+                bp.error_msg = ex.what();
+                lk.unlock();
+            } catch (...) {
+                lk.lock();
+                bp.failed = true;
+                bp.error_msg = "prefill phase-b main-sync fallback failed";
+                lk.unlock();
+            }
+            lk.lock();
+            bp.needs_main_sync = false;
+        }
         int not_ready = 0;
         for (int32_t e : pbs.experts) {
             if (e >= 0 && e < 512 && !bp.ready[(size_t) e].load(std::memory_order_acquire)) {
@@ -2175,8 +2206,13 @@ void llama_moe_slot_runtime::prefetch_first_layer(int n_rows) {
     pimpl->prefill_pf_drain(true);
     if (pimpl->pf_shared_routes_active) {
         // Ensure prior chunk's async DSP execution on Bank 0 has completed before
-        // overwriting Bank 0's delta chunks / route tables for Layer 0.
+        // overwriting Bank 0's delta chunks / route tables for Layer 0, and open
+        // the quiesced-DSP window for prealloc/L0 delta mapping until begin_graph_step().
         pimpl->sync_pf_dsp();
+        if (pimpl->pf_delta_pool_active) {
+            std::lock_guard<std::mutex> alock(pimpl->pf_delta_alloc_mtx);
+            pimpl->pf_delta_graph_in_flight = false;
+        }
         pimpl->pf_chunk_gen.fetch_add(1, std::memory_order_acq_rel);
         pimpl->reset_pf_delta_cursors();
     }
@@ -2549,7 +2585,7 @@ bool llama_moe_slot_runtime::arm_l0_lut(
     auto & pred = momentum_state->scratch_l0_pred;
     llama_moe::precision_filter_predicted_experts(
         hit_ids.data(), hit_rows, n_used, /*kb=*/0, n_used, active_width,
-        pimpl->n_expert, /*far_horizon=*/false, pred);
+        pimpl->n_expert, /*far_horizon=*/false, pred, /*max_candidates=*/0, hit_ids.size());
     if (pred.empty()) {
         return false;
     }
@@ -4240,8 +4276,11 @@ bool llama_moe_slot_runtime::begin_graph_step(uint64_t epoch, int n_rows) {
     pimpl->clear_step_error();
     pimpl->active_step_epoch = epoch;
     if (pimpl->full_resident_identity_active.load(std::memory_order_acquire)) {
+        pimpl->prepare_pf_delta_for_graph(/*is_prefill=*/false);
         return false;
     }
+    const bool phase_window = pimpl->decode_window > 0 && n_rows <= pimpl->window_max_rows;
+    pimpl->prepare_pf_delta_for_graph(/*is_prefill=*/!phase_window);
     return begin_stage2_step(n_rows);
 }
 
@@ -5057,6 +5096,7 @@ void llama_moe_slot_runtime::impl::process_prefill_split(
     auto & bp = bank_pf[bank];
     int n_miss = 0;
     bool bp_failed = false;
+    bool bp_needs_main_sync = false;
     std::string bp_error_msg;
     {
         const int64_t tw0 = now_ns();
@@ -5149,7 +5189,7 @@ void llama_moe_slot_runtime::impl::process_prefill_split(
 
         // Chain next layer's prefetch directly into the worker so Bank[(L+1)%2] begins streaming
         // the instant Layer L finishes — zero idle UFS bubbles between layers!
-        if (next_target >= 0 && !next_req.empty()) {
+        if (!bp.needs_main_sync && next_target >= 0 && !next_req.empty()) {
             prefill_pf_submitted.fetch_add((uint64_t) next_req.size(), std::memory_order_relaxed);
             prefill_pf_next_target = next_target;
             prefill_pf_next_req = std::move(next_req);
@@ -5177,8 +5217,9 @@ void llama_moe_slot_runtime::impl::process_prefill_split(
                 return bp.complete || prefill_pf_stop_flag || count_ready() >= min_ready;
             });
         }
-        bp_failed    = bp.failed;
-        bp_error_msg = bp.error_msg;
+        bp_failed          = bp.failed;
+        bp_needs_main_sync = bp.needs_main_sync;
+        bp_error_msg       = bp.error_msg;
         prefill_split_wait_a_ns.fetch_add(now_ns() - tw0, std::memory_order_relaxed);
     }
 
@@ -5193,6 +5234,45 @@ void llama_moe_slot_runtime::impl::process_prefill_split(
         phase_b_states[(size_t) layer].has_b  = false;
         callback.complete();
         return;
+    }
+
+    if (bp_needs_main_sync) {
+        std::vector<llama_moe_slot_runtime::impl::pending_install> split_missing;
+        for (int32_t e = 0; e < n_expert; ++e) {
+            if (requested[(size_t) e] && !bp.ready[(size_t) e].load(std::memory_order_acquire)) {
+                split_missing.push_back({ e, e, {}, 0 });
+            }
+        }
+        if (!split_missing.empty()) {
+            try {
+                install_pending(state, split_missing, /*window_mode=*/false, &bp,
+                                /*expert_priority=*/nullptr, /*allow_dsp_sync=*/true);
+            } catch (const std::exception & ex) {
+                record_step_error(layer, ex.what());
+                std::vector<int32_t> masked(count, -1);
+                safe_slots.commit(masked);
+                if (phase_b_states.size() < layers.size()) {
+                    phase_b_states.resize(layers.size());
+                }
+                phase_b_states[(size_t) layer].active = false;
+                phase_b_states[(size_t) layer].has_b  = false;
+                callback.complete();
+                return;
+            } catch (...) {
+                record_step_error(layer, "prefill split main-sync fallback failed");
+                std::vector<int32_t> masked(count, -1);
+                safe_slots.commit(masked);
+                if (phase_b_states.size() < layers.size()) {
+                    phase_b_states.resize(layers.size());
+                }
+                phase_b_states[(size_t) layer].active = false;
+                phase_b_states[(size_t) layer].has_b  = false;
+                callback.complete();
+                return;
+            }
+        }
+        std::lock_guard<std::mutex> lk(prefill_pf_mtx);
+        bp.needs_main_sync = false;
     }
 
     // Snapshot ready experts and split `(r, t)` into Phase A (`ids_A`) and Phase B (`ids_B`).
@@ -5348,6 +5428,7 @@ void llama_moe_slot_runtime::impl::process_prefill_chained(
     int n_miss = 0;
     int64_t wait_ns = 0;
     bool bp_failed = false;
+    bool bp_needs_main_sync = false;
     std::string bp_error_msg;
     {
         const int64_t tw0 = now_ns();
@@ -5428,7 +5509,7 @@ void llama_moe_slot_runtime::impl::process_prefill_chained(
         // Chain Layer L+1 BEFORE waiting on Layer L so early-finishing moe-io threads
         // immediately work-steal Layer L+1 on the opposite bank ((L+1)%2 != L%2) and
         // the worker transitions L -> L+1 with zero sleep/wake bubble.
-        if (!prefill_pf_stop_flag && next_target >= 0 && !next_req.empty()) {
+        if (!prefill_pf_stop_flag && !bp.needs_main_sync && next_target >= 0 && !next_req.empty()) {
             prefill_pf_submitted.fetch_add((uint64_t) next_req.size(), std::memory_order_relaxed);
             prefill_pf_next_target = next_target;
             prefill_pf_next_req = std::move(next_req);
@@ -5446,8 +5527,9 @@ void llama_moe_slot_runtime::impl::process_prefill_chained(
                 return bp.complete || prefill_pf_stop_flag;
             });
         }
-        bp_failed    = bp.failed;
-        bp_error_msg = bp.error_msg;
+        bp_failed          = bp.failed;
+        bp_needs_main_sync = bp.needs_main_sync;
+        bp_error_msg       = bp.error_msg;
         wait_ns = now_ns() - tw0;
         prefill_pf_wait_ns.fetch_add(wait_ns, std::memory_order_relaxed);
     }
@@ -5461,7 +5543,8 @@ void llama_moe_slot_runtime::impl::process_prefill_chained(
         return;
     }
 
-    // Defensive fallback if any requested expert failed on the worker thread.
+    // Defensive fallback if any requested expert failed on the worker thread or
+    // was deferred because mid-graph ext_prepare requires main-thread sync_pf_dsp().
     // Safe while next_target runs on the opposite bank ((L+1)%2 != L%2).
     std::vector<llama_moe_slot_runtime::impl::pending_install> fallback_missing;
     for (int32_t e = 0; e < n_expert; ++e) {
@@ -5478,7 +5561,8 @@ void llama_moe_slot_runtime::impl::process_prefill_chained(
                 });
         }
         try {
-            install_pending(state, fallback_missing, /*window_mode=*/false, &bp);
+            install_pending(state, fallback_missing, /*window_mode=*/false, &bp,
+                            /*expert_priority=*/nullptr, /*allow_dsp_sync=*/true);
         } catch (const std::exception & ex) {
             record_step_error(layer, ex.what());
             std::vector<int32_t> masked(count, -1);
@@ -5494,6 +5578,10 @@ void llama_moe_slot_runtime::impl::process_prefill_chained(
             callback.complete();
             return;
         }
+    }
+    if (bp_needs_main_sync) {
+        std::lock_guard<std::mutex> lk(prefill_pf_mtx);
+        bp.needs_main_sync = false;
     }
 
     for (size_t i = 0; i < count; ++i) {
@@ -6474,7 +6562,7 @@ void llama_moe_slot_runtime::impl::process_lookahead_predictions_core(
         if (rows > 1) {
             llama_moe::precision_filter_predicted_experts(
                     all_ids.data(), rows, ranks_total, kb, block_stride, active_width, n_expert,
-                    far_horizon, pred);
+                    far_horizon, pred, /*max_candidates=*/0, all_ids.size());
         } else {
             llama_moe::config::expand_predicted_experts(
                     all_ids.data(), rows, ranks_total, kb, block_stride, active_width, n_expert,
@@ -7014,6 +7102,21 @@ void llama_moe_slot_runtime::process(
     auto & state = pimpl->layers[layer];
 
     const int32_t n_rows = (int32_t) expert_ids->ne[1];
+    struct direct_eval_thread_guard {
+        bool active = false;
+        const llama_moe_slot_runtime::impl * prev = nullptr;
+        explicit direct_eval_thread_guard(const llama_moe_slot_runtime::impl * owner) {
+            if (owner) {
+                prev = llama_moe_slot_runtime::impl::set_direct_eval_thread(owner);
+                active = true;
+            }
+        }
+        ~direct_eval_thread_guard() {
+            if (active) {
+                llama_moe_slot_runtime::impl::set_direct_eval_thread(prev);
+            }
+        }
+    } direct_eval_guard(pimpl->direct_buft ? pimpl.get() : nullptr);
     if (pimpl->direct_buft) pimpl->begin_direct_layer(state, n_rows, (int) expert_ids->ne[0]);
     const bool decode = n_rows == 1;
     // 窗口也覆盖投机验证这类**小批次**（批宽 = n_max+1）：它们与单 token decode 走
@@ -7216,8 +7319,19 @@ void llama_moe_slot_runtime::process(
     }
     pimpl->unique_sum.fetch_add(n_unique, std::memory_order_relaxed);
 
-    const auto timing = pimpl->process_install_demand(layer, state, managed, window_mode,
-        process_lock, trace_context, needed_trace, io_needed_count);
+    impl::install_timing timing;
+    try {
+        timing = pimpl->process_install_demand(layer, state, managed, window_mode,
+            process_lock, trace_context, needed_trace, io_needed_count);
+    } catch (const llama_moe_prefill_allocation_failure & ex) {
+        // Synchronous fills run inside a graph callback. Mirror the worker
+        // failure path so no exception escapes through the CPU backend.
+        pimpl->record_step_error(layer, ex.what());
+        safe_slots.commit(std::vector<int32_t>(count, -1));
+        process_lock.complete();
+        callback.complete();
+        return;
+    }
     if (pimpl->chunk_paging && window_mode) {
         pimpl->process_post_install_paging(layer, state, n_rows, alloc_lo, alloc_hi, managed, paging_evicted);
         if (pimpl->pager) {

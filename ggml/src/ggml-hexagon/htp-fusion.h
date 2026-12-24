@@ -37,6 +37,13 @@ enum htp_fusion_flags : uint64_t {
     HTP_FUSE_QSA_LONGCTX          = (1ULL << 31), // 2147483648 - Qwen4 QSA mean-pool, lightning-indexer, expand+add, top_k+cont
     HTP_FUSE_RESIDUAL_PROJ        = (1ULL << 32), // 4294967296 - fused low-rank residual projection (MUL_MAT+SCALE+MUL_MAT+ADD)
     HTP_FUSE_GET_ROWS_TRANSPOSE   = (1ULL << 33), // 8589934592 - fused GET_ROWS + [RESHAPE] + TRANSPOSE + CONT
+    HTP_FUSE_GET_ROWS_HEAD_SPLIT  = (1ULL << 34), // 17179869184 - fused GET_ROWS + RESHAPE + PERMUTE(0,2,1,3) + CPY(F16) [+ CONCAT(dim=1)]
+    HTP_FUSE_FA_QSA_STATS         = (1ULL << 35), // 34359738368 - fused Dual-FA + CLSM QSA stats (p_sink, tanh(0.1*lse_kv))
+    HTP_FUSE_CLSM_GATE            = (1ULL << 36), // 68719476736 - fused CLSM dynamic gate TANH+SCALE+ADD+MUL+ADD
+    HTP_FUSE_TOP_K_VALUES         = (1ULL << 37), // 137438953472 - fused TOP_K + GET_ROWS(logits, topk_idx)
+    HTP_FUSE_MUL_MAT_GELU         = (1ULL << 38), // 274877906944 - fused HMX MUL_MAT[+ADD] + GELU epilogue
+    HTP_FUSE_ADD_NORM             = (1ULL << 39), // 549755813888 - fused dual-output ADD + NORM[+MUL][+ADD]
+    HTP_FUSE_ROPE_PERMUTE_F16     = (1ULL << 40), // 1099511627776 - fused ROPE + PERMUTE(0,2,1,3) + CPY(F16)
 };
 
 static inline bool htp_fusion_enabled(uint64_t flag) {
@@ -84,6 +91,8 @@ bool htp_fusion_try_fuse_qsa_lightning_indexer(const struct ggml_hexagon_session
 bool htp_fusion_try_fuse_qsa_expand_add(const struct ggml_hexagon_session * sess, struct htp_opnode * ops, unsigned int & n_ops, const uint32_t * op_flags);
 bool htp_fusion_try_fuse_moe_router(const struct ggml_hexagon_session * sess, struct htp_opnode * ops, unsigned int & n_ops, const uint32_t * op_flags);
 bool htp_fusion_try_fuse_topk_concat(const struct ggml_hexagon_session * sess, struct htp_opnode * ops, unsigned int & n_ops, const uint32_t * op_flags);
+bool htp_fusion_try_fuse_fa_qsa_stats(const struct ggml_hexagon_session * sess, struct htp_opnode * ops, unsigned int & n_ops, const uint32_t * op_flags);
+bool htp_fusion_try_fuse_clsm_gate(const struct ggml_hexagon_session * sess, struct htp_opnode * ops, unsigned int & n_ops, const uint32_t * op_flags);
 bool htp_fusion_try_fuse_residual_proj(const struct ggml_hexagon_session * sess, struct htp_opnode * ops, unsigned int & n_ops, const uint32_t * op_flags);
 
 #endif // HTP_FUSION_H

@@ -3762,7 +3762,8 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             })
             .run();
 
-        // Multi-turn history with previous tool_calls must NOT duplicate <function> tags in prompt
+        // Multi-turn history with previous tool_calls must NOT duplicate <function> tags in prompt,
+        // and preserved_tokens must protect MiniCPM5 XML tool tags from special-token stripping.
         {
             auto tmpls = read_templates("models/templates/MiniCPM5-15B-A2.5B.jinja");
             common_chat_templates_inputs inputs;
@@ -3781,6 +3782,23 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             const size_t first_pos = formatted.prompt.find(expected_xml);
             assert_equals(true, first_pos != std::string::npos);
             assert_equals(std::string::npos, formatted.prompt.find(expected_xml, first_pos + expected_xml.size()));
+
+            for (const std::string & tok : {
+                     std::string("<think>"),
+                     std::string("</think>"),
+                     std::string("<function"),
+                     std::string("</function>"),
+                     std::string("<param"),
+                     std::string("</param>"),
+                     std::string("<![CDATA["),
+                     std::string("]]>"),
+                 }) {
+                const bool found = std::find(
+                    formatted.preserved_tokens.begin(),
+                    formatted.preserved_tokens.end(),
+                    tok) != formatted.preserved_tokens.end();
+                assert_equals(true, found);
+            }
         }
     }
 
@@ -5541,6 +5559,87 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
     }
 }
 
+static void test_peg_utf8_after_tool_result() {
+    common_chat_msg tool;
+    tool.role      = "tool";
+    tool.tool_name = "special_function";
+    tool.content   = "ok";
+
+    common_chat_templates_inputs inputs;
+    inputs.messages         = { message_user, message_assist_call, tool };
+    inputs.tools            = { special_function_tool };
+    inputs.enable_thinking  = false;
+    inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+
+    for (const auto * path : { "models/templates/Qwen4-35B-A3B.jinja", "models/templates/Qwen3.5-4B.jinja" }) {
+        auto tmpls = read_templates(path);
+        const make_peg_parser parser(tmpls.get(), inputs);
+        GGML_ASSERT(!parser.params_.generation_prompt.empty());
+
+        // Exercise every byte boundary, including inside a non-BMP character.
+        auto check = [&](const std::string & text, const std::string & expected) {
+            std::string streamed;
+            for (size_t n = 1; n <= text.size(); ++n) {
+                auto partial = parser.parse(text.substr(0, n), true);
+                GGML_ASSERT(partial.reasoning_content.empty() && partial.tool_calls.empty());
+                GGML_ASSERT(partial.content.compare(0, streamed.size(), streamed) == 0);
+                GGML_ASSERT(expected.compare(0, partial.content.size(), partial.content) == 0);
+                streamed = partial.content;
+            }
+            assert_equals(expected, streamed);
+            const auto final = parser.parse(text, false);
+            assert_equals(expected, final.content);
+            GGML_ASSERT(final.reasoning_content.empty() && final.tool_calls.empty());
+        };
+        const std::string prefix = std::string(43, 'x') + "😳💕�𠮷🚀";
+        check(prefix, prefix);
+        const auto truncated = prefix + "\xF0\x9F";
+        assert_equals(prefix, parser.parse(truncated, true).content);
+        assert_equals(prefix + "�", parser.parse(truncated, false).content);
+        check(truncated + "!", prefix + "�!");
+        check(prefix + "\xC0\x80!", prefix + "��!");
+        check(prefix + "\xED\xA0\x80!", prefix + "���!");
+        check(prefix + "\xF4\x90\x80\x80!", prefix + "����!");
+        check(prefix + "\x80!", prefix + "�!");
+        check(prefix + "\xF0\x9F!ok", prefix + "�!ok");
+
+        // A valid call following a damaged prefix must never be emitted by recovery.
+        const std::string call = "<tool_call>\n<function=special_function>\n<parameter=arg1>\n1\n"
+                                 "</parameter>\n</function>\n</tool_call>";
+        GGML_ASSERT(parser.parse(call, false).tool_calls.size() == 1);
+        const auto damaged = prefix + "\x80" + call;
+        GGML_ASSERT(parser.parse(damaged, true).tool_calls.empty());
+        bool rejected = false;
+        try {
+            parser.parse(damaged, false);
+        } catch (const std::runtime_error & e) {
+            assert_equals("Failed to parse input at pos " + std::to_string(parser.params_.generation_prompt.size()),
+                          std::string(e.what()));
+            rejected = true;
+        }
+        GGML_ASSERT(rejected);
+
+        auto bad_arg = call;
+        bad_arg.insert(bad_arg.find("1\n"), "\x80");
+        GGML_ASSERT(parser.parse(bad_arg, true).tool_calls.empty());
+        try {
+            GGML_ASSERT(parser.parse(bad_arg, false).tool_calls.empty());
+        } catch (const std::runtime_error &) {
+            // Rejecting an invalid tool argument is also safe.
+        }
+    }
+
+    auto tmpls = read_templates("models/templates/Qwen4-35B-A3B.jinja");
+    inputs.enable_thinking = true;
+    const make_peg_parser thinking(tmpls.get(), inputs);
+    for (bool partial : { true, false }) {
+        const auto msg = thinking.parse("plan\x80!</think>😳💕", partial);
+        assert_equals(std::string("plan�!"), msg.reasoning_content);
+        assert_equals(std::string("😳💕"), msg.content);
+        GGML_ASSERT(msg.tool_calls.empty());
+    }
+}
+
 static void test_template_generation_prompt() {
     common_chat_msg system_msg;
     system_msg.role = "system";
@@ -5998,6 +6097,7 @@ int main(int argc, char ** argv) {
         test_convert_responses_to_chatcmpl();
         test_developer_role_to_system_workaround();
         test_agent_tool_choice_and_thinking_history();
+        test_peg_utf8_after_tool_result();
         test_template_generation_prompt();
         test_template_output_peg_parsers(detailed_debug);
         std::cout << "\n[chat] All tests passed!" << '\n';

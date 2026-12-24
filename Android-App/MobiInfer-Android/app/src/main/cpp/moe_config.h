@@ -1,6 +1,7 @@
 #pragma once
 
 #include "android_env_guard.h"
+#include "hexagon_arch.h"
 
 #include <nlohmann/json.hpp>
 
@@ -129,6 +130,49 @@ inline void reset_vision_layer_windows(bool custom) {
     }
 }
 
+// GSQ-RCO Q3_K uses mixed expert sizes. Its 254 MiB first layer falls
+// below the legacy Q2_K threshold despite the package being Q3_K.
+inline bool is_qwen4_gsq_q3k(const std::string & path) {
+    return path.find("/qwen4-35b-a3b-gsq-rco-q3k/") != std::string::npos;
+}
+
+// Hexagon v81 devices running the standard GSQ-RCO Q3_K package need
+// conservative sync scope and draft depth to avoid DSP queue stalls.
+inline bool use_gsq_v81_profile(bool gsq_q3k, HexagonHtpArch arch) {
+    return gsq_q3k && arch == HexagonHtpArch::V81;
+}
+
+inline bool use_gsq_v81_profile(bool gsq_q3k, int htp_arch) {
+    return use_gsq_v81_profile(gsq_q3k, hexagon_htp_arch_from_version(htp_arch));
+}
+
+// Backwards-compatible wrapper resolving SoC model strings through the
+// unified Hexagon HTP arch helper.
+inline bool use_gsq_sm8850_profile(bool gsq_q3k, std::string_view soc) {
+    return use_gsq_v81_profile(gsq_q3k, detect_hexagon_htp_arch(0, soc));
+}
+
+// Tested 16 GB Hexagon v81 elastic Q2_K profile (11200 MB budget, 4K ctx)
+// uses prefetch=8 by default unless overridden in runtime config.
+inline bool use_v81_16g_q2k_prefetch_profile(
+        bool qwen4_q2k_16g, bool is_16g_device, bool chunk_paging_on,
+        int memory_budget_mb, int context_size, int htp_arch) {
+    return qwen4_q2k_16g && is_16g_device && chunk_paging_on &&
+           memory_budget_mb == 11200 && context_size == 4096 &&
+           hexagon_htp_arch_from_version(htp_arch) == HexagonHtpArch::V81;
+}
+
+// Scope 3 skips split synchronization on narrow target graphs. On Hexagon v81
+// with GSQ-RCO Q3_K this can corrupt later replies during DFlash verification.
+// Scope 0 waits at backend boundaries while keeping each split batched.
+inline void apply_qwen4_target_sync_default(ScopedEnvGuard & guard, bool gsq_v81) {
+    guard.set_if_unset("LLAMA_Q4_TARGET_SYNC_SCOPE", gsq_v81 ? "0" : "3");
+}
+
+inline bool use_q2k_layer_defaults(int64_t layer0_bytes, bool gsq_q3k) {
+    return !gsq_q3k && layer0_bytes > 0 && layer0_bytes < 300LL * 1024 * 1024;
+}
+
 // Default speculative draft length (n_max) and confidence early-stop threshold (p_min)
 // calibrated from SM8850/SM8975 real-device sweeps:
 //   - Qwen4 DFlash2: n_max=5 on Q2_K, n_max=3 on Q3_K/Q4_K; narrow initial window
@@ -202,8 +246,11 @@ inline float resolve_draft_p_min(float cfg_draft_p_min, float auto_p_min) {
 //     streaks (verify_rows=8 <= WINDOW_MAX_ROWS=8) with p_min_ext=0.45.
 //   - Qwen4 Q2_K DFlash2 defaults to six drafts. I/O-aware depth control can
 //     still shorten individual steps independently of LLAMA_SPEC_ADAPTIVE.
-inline bool default_adaptive_draft_enabled(const DraftDefaultsInput & in) {
-    return (in.is_dflash && in.qwen4 && !in.is_q2k_layer) ||
+inline bool default_adaptive_draft_enabled(const DraftDefaultsInput & in, bool gsq_v81 = false) {
+    // Wider speculative verification repeatedly caused DSP queue error 0x27
+    // on Hexagon v81 with GSQ-RCO. Use the Q3_K three-draft default there unless
+    // the caller explicitly selects a draft depth or adaptive mode.
+    return (in.is_dflash && in.qwen4 && !in.is_q2k_layer && !gsq_v81) ||
            (in.is_dspark && (in.qwen35 || in.minicpm5));
 }
 
@@ -311,10 +358,17 @@ struct ChunkWatermarks {
 // context lengths (4K / 13K / 128K / 256K-1M), while giving 16 GB devices a tighter
 // 350 MiB hysteresis band (1200 / 1550 MiB) so larger quants (e.g. Q4_0 16K) keep a
 // wider resident decode window without sacrificing ZRAM protection.
-inline ChunkWatermarks resolve_default_chunk_watermarks(int64_t phys_ram_bytes, bool kv_streaming) {
+inline ChunkWatermarks resolve_default_chunk_watermarks(
+        int64_t phys_ram_bytes, bool kv_streaming, bool reserve_q3k_prefill = false) {
     constexpr int64_t kGiB = 1024LL * 1024LL * 1024LL;
     ChunkWatermarks wm{};
-    if (phys_ram_bytes >= 14LL * kGiB) {
+    if (reserve_q3k_prefill && !kv_streaming && phys_ram_bytes >= 14LL * kGiB && phys_ram_bytes < 18LL * kGiB) {
+        // Restoring the idle KV/recurrent state (~268 MiB) can starve the first
+        // mandatory shared prefill bank (up to four ~80 MiB chunks). Leave
+        // room before decode cache growth, retaining the 350 MiB hysteresis.
+        wm.shrink_low_mb = 1600;
+        wm.grow_high_mb  = 1950;
+    } else if (phys_ram_bytes >= 14LL * kGiB) {
         wm.shrink_low_mb = 1200;
         wm.grow_high_mb  = 1550;
     } else if (phys_ram_bytes >= 10LL * kGiB) {

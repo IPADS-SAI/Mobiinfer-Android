@@ -118,6 +118,11 @@ GGML_QUANT_SIZES: dict[str, tuple[int, int]] = {
     "NVFP4": (64, 36),
     "Q1_0": (128, 18),
     "Q2_0": (64, 18),
+    "IQ2_NL": (32, 10),
+    "IQ3_NL": (32, 14),
+    "IQ2_NL_G16": (16, 5),
+    "IQ3_NL_G16": (16, 7),
+    "IQ5_NL_G16": (16, 11),
 }
 
 # Probe tensor names used to detect a catch-all rule that shadows a later,

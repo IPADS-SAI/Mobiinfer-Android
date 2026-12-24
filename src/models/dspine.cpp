@@ -12,14 +12,31 @@
 #include <array>
 #include <cinttypes>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <vector>
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#if !defined(__ARM_FEATURE_DOTPROD) && defined(__linux__) && (defined(__clang__) || defined(__GNUC__))
+#include <sys/auxv.h>
+#ifndef HWCAP_ASIMDDP
+#define HWCAP_ASIMDDP (1UL << 20)
+#endif
+#ifndef HWCAP_FPHP
+#define HWCAP_FPHP (1UL << 9)
+#endif
+#define DSPINE_ARM64_DOTPROD_RUNTIME 1
+#endif
+#endif
+
 namespace {
 
-// DFlash2 / DSpine2 depthwise causal sublayer conv (kernel=2, group_size=16)
+// DFlash2 / DSpine2 depthwise causal sublayer conv (kernel=2, group_size=16).
+// Emits ggml_fill + 3D block views and expands `dynamic` first so Hexagon HTP's
+// fused DFLASH2_CONV HVX kernel matches both side=0 and side=1 cleanly.
 ggml_tensor * build_dspine_conv2(
         llm_graph_context & g,
         ggml_tensor * hidden,
@@ -43,17 +60,22 @@ ggml_tensor * build_dspine_conv2(
         dynamic = ggml_cont_2d(ctx0, dynamic, dynamic->ne[0], block_size);
     }
 
+    // Ensure dynamic projection precedes tap-0 ops in topological order so the
+    // 10-op sublayer-conv pattern stays contiguous for HTP fusion.
+    ggml_build_forward_expand(g.gf, dynamic);
+
+    ggml_tensor * blocks = ggml_reshape_3d(ctx0, hidden, hidden_size, block_size, 1);
     ggml_tensor * coeffs = ggml_reshape_4d(ctx0, dynamic, n_groups, kernel_size, 2, block_size);
     ggml_tensor * result = nullptr;
 
     for (int64_t tap = 0; tap < kernel_size; ++tap) {
         ggml_tensor * values = hidden;
         if (tap > 0) {
-            ggml_tensor * zeros = ggml_scale(ctx0,
-                    ggml_view_2d(ctx0, hidden, hidden_size, std::min(tap, block_size), hidden->nb[1], 0), 0.0f);
+            ggml_tensor * zeros = ggml_fill(ctx0,
+                    ggml_new_tensor_3d(ctx0, hidden->type, hidden_size, std::min(tap, block_size), 1), 0.0f);
             if (tap < block_size) {
-                ggml_tensor * prev = ggml_view_2d(ctx0, hidden, hidden_size, block_size - tap,
-                        hidden->nb[1], 0);
+                ggml_tensor * prev = ggml_view_3d(ctx0, blocks, hidden_size, block_size - tap, 1,
+                        blocks->nb[1], blocks->nb[2], 0);
                 values = ggml_concat(ctx0, zeros, prev, 1);
             } else {
                 values = zeros;
@@ -87,6 +109,19 @@ ggml_tensor * build_rms_norm_w(
     return ggml_mul(ctx0, ggml_rms_norm(ctx0, x, eps), w);
 }
 
+bool dspine_same_htp_dev(const ggml_tensor * a, const ggml_tensor * b) {
+    auto htp_dev_name = [](const ggml_tensor * t) -> const char * {
+        if (!t || !t->buffer) return nullptr;
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t->buffer);
+        ggml_backend_dev_t dev = buft ? ggml_backend_buft_get_device(buft) : nullptr;
+        const char * name = dev ? ggml_backend_dev_name(dev) : nullptr;
+        return (name != nullptr && std::strncmp(name, "HTP", 3) == 0) ? name : nullptr;
+    };
+    const char * na = htp_dev_name(a);
+    const char * nb = htp_dev_name(b);
+    return na != nullptr && nb != nullptr && std::strcmp(na, nb) == 0;
+}
+
 int32_t resolve_dspine_gdn_lid0(const std::vector<int32_t> & gdn_target_layers) {
     for (int32_t lid : gdn_target_layers) {
         if (lid >= 0) {
@@ -94,6 +129,1899 @@ int32_t resolve_dspine_gdn_lid0(const std::vector<int32_t> & gdn_target_layers) 
         }
     }
     return 34;
+}
+
+bool dspine_host_table_readable(const ggml_tensor * t) {
+    if (t == nullptr || t->data == nullptr || t->extra != nullptr) {
+        return false;
+    }
+    if (t->buffer != nullptr && !ggml_backend_buffer_is_host(t->buffer)) {
+        return false;
+    }
+    if (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_I32) {
+        return true;
+    }
+    const auto * traits = ggml_get_type_traits(t->type);
+    return traits != nullptr && traits->to_float != nullptr;
+}
+
+bool dspine_tensor_is_opaque_repack(const ggml_tensor * t) {
+    if (t == nullptr || t->buffer == nullptr) {
+        return false;
+    }
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t->buffer);
+    if (!buft) {
+        return false;
+    }
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    if (dev != nullptr && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU && !ggml_backend_buft_is_host(buft)) {
+        return true;
+    }
+    const char * name = ggml_backend_buft_name(buft);
+    return name != nullptr && std::strstr(name, "REPACK") != nullptr;
+}
+
+const float * dspine_dequant_row(const ggml_tensor * t, int32_t row_idx, std::vector<float> & scratch) {
+    const uint8_t * raw = (const uint8_t *) t->data + (size_t) row_idx * t->nb[1];
+    if (t->type == GGML_TYPE_F32) {
+        return reinterpret_cast<const float *>(raw);
+    }
+    const auto * traits = ggml_get_type_traits(t->type);
+    GGML_ASSERT(traits != nullptr && traits->to_float != nullptr);
+    traits->to_float(raw, scratch.data(), (int64_t) t->ne[0]);
+    return scratch.data();
+}
+
+static inline void dspine_sel_prefetch_row(const uint8_t * ptr, size_t nbytes) {
+#if defined(__GNUC__) || defined(__clang__)
+    for (size_t off = 0; off < nbytes; off += 64u) {
+        __builtin_prefetch(ptr + off, 0, 0);
+    }
+#else
+    (void) ptr;
+    (void) nbytes;
+#endif
+}
+
+float dspine_sel_dot_f32(const float * a, const float * b, int32_t n) {
+    int32_t d = 0;
+#if defined(__aarch64__)
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+    float32x4_t acc1 = vdupq_n_f32(0.0f);
+    for (; d + 8 <= n; d += 8) {
+        acc0 = vfmaq_f32(acc0, vld1q_f32(a + d + 0), vld1q_f32(b + d + 0));
+        acc1 = vfmaq_f32(acc1, vld1q_f32(a + d + 4), vld1q_f32(b + d + 4));
+    }
+    float sum = vaddvq_f32(vaddq_f32(acc0, acc1));
+#else
+    float sum = 0.0f;
+#endif
+    for (; d < n; ++d) {
+        sum += a[d] * b[d];
+    }
+    return sum;
+}
+
+#if defined(__aarch64__)
+// 0-ULP bit-exact fused Q4_0 dequantize * gate -> cond_buf (GGML block_q4_0: 2B f16 d + 16B qs;
+// low nibbles -> elems 0..15, high nibbles -> elems 16..31).
+void dspine_sel_mul_q4_0_f32(float * dst, const uint8_t * raw_q4_0, const float * gate, int32_t n) {
+    const int32_t nb = n >> 5;
+    const uint8x16_t mask_lo = vdupq_n_u8(0x0Fu);
+    const int8x16_t  sub8    = vdupq_n_s8(8);
+    for (int32_t b = 0; b < nb; ++b) {
+        const uint8_t * blk = raw_q4_0 + (size_t) b * 18u;
+        ggml_fp16_t d_bits;
+        std::memcpy(&d_bits, blk, sizeof(d_bits));
+        const float32x4_t vd = vdupq_n_f32(ggml_fp16_to_fp32(d_bits));
+
+        const uint8x16_t qs  = vld1q_u8(blk + 2u);
+        const int8x16_t  q01 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(qs, mask_lo)), sub8);
+        const int8x16_t  q23 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(qs, 4)), sub8);
+        const int16x8_t  s0  = vmovl_s8(vget_low_s8(q01));
+        const int16x8_t  s1  = vmovl_s8(vget_high_s8(q01));
+        const int16x8_t  s2  = vmovl_s8(vget_low_s8(q23));
+        const int16x8_t  s3  = vmovl_s8(vget_high_s8(q23));
+
+        const int32_t off = b << 5;
+        vst1q_f32(dst + off +  0, vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s0))),  vd), vld1q_f32(gate + off +  0)));
+        vst1q_f32(dst + off +  4, vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s0))), vd), vld1q_f32(gate + off +  4)));
+        vst1q_f32(dst + off +  8, vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s1))),  vd), vld1q_f32(gate + off +  8)));
+        vst1q_f32(dst + off + 12, vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s1))), vd), vld1q_f32(gate + off + 12)));
+        vst1q_f32(dst + off + 16, vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s2))),  vd), vld1q_f32(gate + off + 16)));
+        vst1q_f32(dst + off + 20, vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s2))), vd), vld1q_f32(gate + off + 20)));
+        vst1q_f32(dst + off + 24, vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s3))),  vd), vld1q_f32(gate + off + 24)));
+        vst1q_f32(dst + off + 28, vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s3))), vd), vld1q_f32(gate + off + 28)));
+    }
+}
+
+float dspine_sel_dot_q4_0_f32(const float * a, const uint8_t * raw_q4_0, int32_t n) {
+    const int32_t nb = n >> 5;
+    const uint8x16_t mask_lo = vdupq_n_u8(0x0Fu);
+    const int8x16_t  sub8    = vdupq_n_s8(8);
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+    float32x4_t acc1 = vdupq_n_f32(0.0f);
+    for (int32_t b = 0; b < nb; ++b) {
+        const uint8_t * blk = raw_q4_0 + (size_t) b * 18u;
+        ggml_fp16_t d_bits;
+        std::memcpy(&d_bits, blk, sizeof(d_bits));
+        const float32x4_t vd = vdupq_n_f32(ggml_fp16_to_fp32(d_bits));
+
+        const uint8x16_t qs  = vld1q_u8(blk + 2u);
+        const int8x16_t  q01 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(qs, mask_lo)), sub8);
+        const int8x16_t  q23 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(qs, 4)), sub8);
+        const int16x8_t  s0  = vmovl_s8(vget_low_s8(q01));
+        const int16x8_t  s1  = vmovl_s8(vget_high_s8(q01));
+        const int16x8_t  s2  = vmovl_s8(vget_low_s8(q23));
+        const int16x8_t  s3  = vmovl_s8(vget_high_s8(q23));
+
+        const int32_t off = b << 5;
+        acc0 = vfmaq_f32(acc0, vld1q_f32(a + off +  0), vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s0))),  vd));
+        acc1 = vfmaq_f32(acc1, vld1q_f32(a + off +  4), vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s0))), vd));
+        acc0 = vfmaq_f32(acc0, vld1q_f32(a + off +  8), vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s1))),  vd));
+        acc1 = vfmaq_f32(acc1, vld1q_f32(a + off + 12), vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s1))), vd));
+        acc0 = vfmaq_f32(acc0, vld1q_f32(a + off + 16), vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s2))),  vd));
+        acc1 = vfmaq_f32(acc1, vld1q_f32(a + off + 20), vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s2))), vd));
+        acc0 = vfmaq_f32(acc0, vld1q_f32(a + off + 24), vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s3))),  vd));
+        acc1 = vfmaq_f32(acc1, vld1q_f32(a + off + 28), vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s3))), vd));
+    }
+    return vaddvq_f32(vaddq_f32(acc0, acc1));
+}
+
+void dspine_sel_mul_q8_0_f32(float * dst, const uint8_t * raw_q8_0, const float * gate, int32_t n) {
+    const int32_t nb = n >> 5;
+    for (int32_t b = 0; b < nb; ++b) {
+        const uint8_t * blk = raw_q8_0 + (size_t) b * 34u;
+        ggml_fp16_t d_bits;
+        std::memcpy(&d_bits, blk, sizeof(d_bits));
+        const float32x4_t vd = vdupq_n_f32(ggml_fp16_to_fp32(d_bits));
+
+        const int8x16_t q01 = vld1q_s8(reinterpret_cast<const int8_t *>(blk + 2u));
+        const int8x16_t q23 = vld1q_s8(reinterpret_cast<const int8_t *>(blk + 18u));
+        const int16x8_t s0  = vmovl_s8(vget_low_s8(q01));
+        const int16x8_t s1  = vmovl_s8(vget_high_s8(q01));
+        const int16x8_t s2  = vmovl_s8(vget_low_s8(q23));
+        const int16x8_t s3  = vmovl_s8(vget_high_s8(q23));
+
+        const int32_t off = b << 5;
+        vst1q_f32(dst + off +  0, vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s0))),  vd), vld1q_f32(gate + off +  0)));
+        vst1q_f32(dst + off +  4, vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s0))), vd), vld1q_f32(gate + off +  4)));
+        vst1q_f32(dst + off +  8, vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s1))),  vd), vld1q_f32(gate + off +  8)));
+        vst1q_f32(dst + off + 12, vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s1))), vd), vld1q_f32(gate + off + 12)));
+        vst1q_f32(dst + off + 16, vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s2))),  vd), vld1q_f32(gate + off + 16)));
+        vst1q_f32(dst + off + 20, vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s2))), vd), vld1q_f32(gate + off + 20)));
+        vst1q_f32(dst + off + 24, vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s3))),  vd), vld1q_f32(gate + off + 24)));
+        vst1q_f32(dst + off + 28, vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s3))), vd), vld1q_f32(gate + off + 28)));
+    }
+}
+
+float dspine_sel_dot_q8_0_f32(const float * a, const uint8_t * raw_q8_0, int32_t n) {
+    const int32_t nb = n >> 5;
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+    float32x4_t acc1 = vdupq_n_f32(0.0f);
+    for (int32_t b = 0; b < nb; ++b) {
+        const uint8_t * blk = raw_q8_0 + (size_t) b * 34u;
+        ggml_fp16_t d_bits;
+        std::memcpy(&d_bits, blk, sizeof(d_bits));
+        const float32x4_t vd = vdupq_n_f32(ggml_fp16_to_fp32(d_bits));
+
+        const int8x16_t q01 = vld1q_s8(reinterpret_cast<const int8_t *>(blk + 2u));
+        const int8x16_t q23 = vld1q_s8(reinterpret_cast<const int8_t *>(blk + 18u));
+        const int16x8_t s0  = vmovl_s8(vget_low_s8(q01));
+        const int16x8_t s1  = vmovl_s8(vget_high_s8(q01));
+        const int16x8_t s2  = vmovl_s8(vget_low_s8(q23));
+        const int16x8_t s3  = vmovl_s8(vget_high_s8(q23));
+
+        const int32_t off = b << 5;
+        acc0 = vfmaq_f32(acc0, vld1q_f32(a + off +  0), vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s0))),  vd));
+        acc1 = vfmaq_f32(acc1, vld1q_f32(a + off +  4), vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s0))), vd));
+        acc0 = vfmaq_f32(acc0, vld1q_f32(a + off +  8), vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s1))),  vd));
+        acc1 = vfmaq_f32(acc1, vld1q_f32(a + off + 12), vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s1))), vd));
+        acc0 = vfmaq_f32(acc0, vld1q_f32(a + off + 16), vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s2))),  vd));
+        acc1 = vfmaq_f32(acc1, vld1q_f32(a + off + 20), vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s2))), vd));
+        acc0 = vfmaq_f32(acc0, vld1q_f32(a + off + 24), vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s3))),  vd));
+        acc1 = vfmaq_f32(acc1, vld1q_f32(a + off + 28), vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s3))), vd));
+    }
+    return vaddvq_f32(vaddq_f32(acc0, acc1));
+}
+void dspine_sel_prefix_init_q4_0_f32(float * state, float * cond, const uint8_t * raw_q4_0, const float * gate, int32_t n) {
+    const int32_t nb = n >> 5;
+    const uint8x16_t mask_lo = vdupq_n_u8(0x0Fu);
+    const int8x16_t  sub8    = vdupq_n_s8(8);
+    for (int32_t b = 0; b < nb; ++b) {
+        const uint8_t * blk = raw_q4_0 + (size_t) b * 18u;
+        ggml_fp16_t d_bits;
+        std::memcpy(&d_bits, blk, sizeof(d_bits));
+        const float32x4_t vd = vdupq_n_f32(ggml_fp16_to_fp32(d_bits));
+
+        const uint8x16_t qs  = vld1q_u8(blk + 2u);
+        const int8x16_t  q01 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(qs, mask_lo)), sub8);
+        const int8x16_t  q23 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(qs, 4)), sub8);
+        const int16x8_t  s0  = vmovl_s8(vget_low_s8(q01));
+        const int16x8_t  s1  = vmovl_s8(vget_high_s8(q01));
+        const int16x8_t  s2  = vmovl_s8(vget_low_s8(q23));
+        const int16x8_t  s3  = vmovl_s8(vget_high_s8(q23));
+
+        const int32_t off = b << 5;
+        const float32x4_t p0 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s0))),  vd);
+        const float32x4_t p1 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s0))), vd);
+        const float32x4_t p2 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s1))),  vd);
+        const float32x4_t p3 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s1))), vd);
+        const float32x4_t p4 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s2))),  vd);
+        const float32x4_t p5 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s2))), vd);
+        const float32x4_t p6 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s3))),  vd);
+        const float32x4_t p7 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s3))), vd);
+
+        vst1q_f32(state + off +  0, p0); vst1q_f32(cond + off +  0, vmulq_f32(p0, vld1q_f32(gate + off +  0)));
+        vst1q_f32(state + off +  4, p1); vst1q_f32(cond + off +  4, vmulq_f32(p1, vld1q_f32(gate + off +  4)));
+        vst1q_f32(state + off +  8, p2); vst1q_f32(cond + off +  8, vmulq_f32(p2, vld1q_f32(gate + off +  8)));
+        vst1q_f32(state + off + 12, p3); vst1q_f32(cond + off + 12, vmulq_f32(p3, vld1q_f32(gate + off + 12)));
+        vst1q_f32(state + off + 16, p4); vst1q_f32(cond + off + 16, vmulq_f32(p4, vld1q_f32(gate + off + 16)));
+        vst1q_f32(state + off + 20, p5); vst1q_f32(cond + off + 20, vmulq_f32(p5, vld1q_f32(gate + off + 20)));
+        vst1q_f32(state + off + 24, p6); vst1q_f32(cond + off + 24, vmulq_f32(p6, vld1q_f32(gate + off + 24)));
+        vst1q_f32(state + off + 28, p7); vst1q_f32(cond + off + 28, vmulq_f32(p7, vld1q_f32(gate + off + 28)));
+    }
+}
+
+void dspine_sel_prefix_step_q4_0_f32(
+        float * state, float * cond, const uint8_t * raw_q4_0,
+        const float * decay, const float * one_m_d, const float * gate, int32_t n) {
+    const int32_t nb = n >> 5;
+    const uint8x16_t mask_lo = vdupq_n_u8(0x0Fu);
+    const int8x16_t  sub8    = vdupq_n_s8(8);
+    for (int32_t b = 0; b < nb; ++b) {
+        const uint8_t * blk = raw_q4_0 + (size_t) b * 18u;
+        ggml_fp16_t d_bits;
+        std::memcpy(&d_bits, blk, sizeof(d_bits));
+        const float32x4_t vd = vdupq_n_f32(ggml_fp16_to_fp32(d_bits));
+
+        const uint8x16_t qs  = vld1q_u8(blk + 2u);
+        const int8x16_t  q01 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(qs, mask_lo)), sub8);
+        const int8x16_t  q23 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(qs, 4)), sub8);
+        const int16x8_t  s0  = vmovl_s8(vget_low_s8(q01));
+        const int16x8_t  s1  = vmovl_s8(vget_high_s8(q01));
+        const int16x8_t  s2  = vmovl_s8(vget_low_s8(q23));
+        const int16x8_t  s3  = vmovl_s8(vget_high_s8(q23));
+
+        const int32_t off = b << 5;
+        auto upd = [&](int32_t delta, float32x4_t vp) {
+            const int32_t i = off + delta;
+            const float32x4_t vs = vaddq_f32(
+                    vmulq_f32(vld1q_f32(decay + i), vld1q_f32(state + i)),
+                    vmulq_f32(vld1q_f32(one_m_d + i), vp));
+            vst1q_f32(state + i, vs);
+            vst1q_f32(cond  + i, vmulq_f32(vs, vld1q_f32(gate + i)));
+        };
+        upd( 0, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s0))),  vd));
+        upd( 4, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s0))), vd));
+        upd( 8, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s1))),  vd));
+        upd(12, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s1))), vd));
+        upd(16, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s2))),  vd));
+        upd(20, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s2))), vd));
+        upd(24, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s3))),  vd));
+        upd(28, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s3))), vd));
+    }
+}
+
+void dspine_sel_prefix_init_q8_0_f32(float * state, float * cond, const uint8_t * raw_q8_0, const float * gate, int32_t n) {
+    const int32_t nb = n >> 5;
+    for (int32_t b = 0; b < nb; ++b) {
+        const uint8_t * blk = raw_q8_0 + (size_t) b * 34u;
+        ggml_fp16_t d_bits;
+        std::memcpy(&d_bits, blk, sizeof(d_bits));
+        const float32x4_t vd = vdupq_n_f32(ggml_fp16_to_fp32(d_bits));
+
+        const int8x16_t q01 = vld1q_s8(reinterpret_cast<const int8_t *>(blk + 2u));
+        const int8x16_t q23 = vld1q_s8(reinterpret_cast<const int8_t *>(blk + 18u));
+        const int16x8_t s0  = vmovl_s8(vget_low_s8(q01));
+        const int16x8_t s1  = vmovl_s8(vget_high_s8(q01));
+        const int16x8_t s2  = vmovl_s8(vget_low_s8(q23));
+        const int16x8_t s3  = vmovl_s8(vget_high_s8(q23));
+
+        const int32_t off = b << 5;
+        const float32x4_t p0 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s0))),  vd);
+        const float32x4_t p1 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s0))), vd);
+        const float32x4_t p2 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s1))),  vd);
+        const float32x4_t p3 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s1))), vd);
+        const float32x4_t p4 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s2))),  vd);
+        const float32x4_t p5 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s2))), vd);
+        const float32x4_t p6 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s3))),  vd);
+        const float32x4_t p7 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s3))), vd);
+
+        vst1q_f32(state + off +  0, p0); vst1q_f32(cond + off +  0, vmulq_f32(p0, vld1q_f32(gate + off +  0)));
+        vst1q_f32(state + off +  4, p1); vst1q_f32(cond + off +  4, vmulq_f32(p1, vld1q_f32(gate + off +  4)));
+        vst1q_f32(state + off +  8, p2); vst1q_f32(cond + off +  8, vmulq_f32(p2, vld1q_f32(gate + off +  8)));
+        vst1q_f32(state + off + 12, p3); vst1q_f32(cond + off + 12, vmulq_f32(p3, vld1q_f32(gate + off + 12)));
+        vst1q_f32(state + off + 16, p4); vst1q_f32(cond + off + 16, vmulq_f32(p4, vld1q_f32(gate + off + 16)));
+        vst1q_f32(state + off + 20, p5); vst1q_f32(cond + off + 20, vmulq_f32(p5, vld1q_f32(gate + off + 20)));
+        vst1q_f32(state + off + 24, p6); vst1q_f32(cond + off + 24, vmulq_f32(p6, vld1q_f32(gate + off + 24)));
+        vst1q_f32(state + off + 28, p7); vst1q_f32(cond + off + 28, vmulq_f32(p7, vld1q_f32(gate + off + 28)));
+    }
+}
+
+void dspine_sel_prefix_step_q8_0_f32(
+        float * state, float * cond, const uint8_t * raw_q8_0,
+        const float * decay, const float * one_m_d, const float * gate, int32_t n) {
+    const int32_t nb = n >> 5;
+    for (int32_t b = 0; b < nb; ++b) {
+        const uint8_t * blk = raw_q8_0 + (size_t) b * 34u;
+        ggml_fp16_t d_bits;
+        std::memcpy(&d_bits, blk, sizeof(d_bits));
+        const float32x4_t vd = vdupq_n_f32(ggml_fp16_to_fp32(d_bits));
+
+        const int8x16_t q01 = vld1q_s8(reinterpret_cast<const int8_t *>(blk + 2u));
+        const int8x16_t q23 = vld1q_s8(reinterpret_cast<const int8_t *>(blk + 18u));
+        const int16x8_t s0  = vmovl_s8(vget_low_s8(q01));
+        const int16x8_t s1  = vmovl_s8(vget_high_s8(q01));
+        const int16x8_t s2  = vmovl_s8(vget_low_s8(q23));
+        const int16x8_t s3  = vmovl_s8(vget_high_s8(q23));
+
+        const int32_t off = b << 5;
+        auto upd = [&](int32_t delta, float32x4_t vp) {
+            const int32_t i = off + delta;
+            const float32x4_t vs = vaddq_f32(
+                    vmulq_f32(vld1q_f32(decay + i), vld1q_f32(state + i)),
+                    vmulq_f32(vld1q_f32(one_m_d + i), vp));
+            vst1q_f32(state + i, vs);
+            vst1q_f32(cond  + i, vmulq_f32(vs, vld1q_f32(gate + i)));
+        };
+        upd( 0, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s0))),  vd));
+        upd( 4, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s0))), vd));
+        upd( 8, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s1))),  vd));
+        upd(12, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s1))), vd));
+        upd(16, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s2))),  vd));
+        upd(20, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s2))), vd));
+        upd(24, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s3))),  vd));
+        upd(28, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s3))), vd));
+    }
+}
+#endif
+
+// Exact CLSM-DFlash rank-R Markov / Running Prefix-State Recurrent Selector greedy walk
+// across all B proposal slots (0..B-1). Matches PyTorch selector_greedy_walk_248k() bit-for-bit:
+//   prev_tok = anc_tok
+//   decay = sigmoid(selector_decay_logit)  (optional; nullptr -> pure 1st-order Markov)
+//   for pos in 0..B-1:
+//     p_emb = selector_predecessor[prev_tok]
+//     if decay != nullptr:
+//       s_pos = (pos == 0) ? p_emb : (decay * s_{pos-1} + (1 - decay) * p_emb)
+//       cond  = s_pos * gate[pos]
+//     else:
+//       cond  = p_emb * gate[pos]
+//     sc[k] = unary[pos, k] + dot(selector_successor[cand[pos, k]], cond)
+//     prev_tok = cand[pos, argmax_k(sc[k])]
+//     out[pos] = prev_tok
+bool dspine_run_selector_walk(
+        const llama_model       & model,
+        llama_dspine_step_state & st,
+        int32_t                   n_prop,
+        int32_t                   n_walk,
+        int32_t                   top_k,
+        int32_t                   rank,
+        const int32_t           * shortlist,
+        int64_t                   n_shortlist,
+        int32_t                   anc_tok,
+        int32_t                 * out_tokens,
+        float                   * out_probs) {
+    const ggml_tensor * prev_t  = model.dflash_selector_prev;
+    const ggml_tensor * next_t  = model.dflash_selector_next;
+    const ggml_tensor * decay_t = model.dflash_selector_decay;
+    if (n_prop <= 0 || n_walk <= 0 || n_walk > n_prop || top_k <= 0 || rank <= 0) {
+        return false;
+    }
+    if (st.sel_cand.size() < (size_t) n_prop * (size_t) top_k ||
+        st.sel_unary.size() < (size_t) n_prop * (size_t) top_k ||
+        st.sel_gate.size() < (size_t) n_prop * (size_t) rank) {
+        return false;
+    }
+    if (!dspine_host_table_readable(prev_t) || !dspine_host_table_readable(next_t)) {
+        return false;
+    }
+    if (prev_t->ne[0] != rank || next_t->ne[0] != rank || anc_tok < 0 || anc_tok >= prev_t->ne[1]) {
+        return false;
+    }
+
+    st.sel_prev_buf.resize(rank);
+    st.sel_next_buf.resize(rank);
+    st.sel_cond_buf.resize(rank);
+    st.sel_scores_buf.resize(top_k);
+    st.sel_cands_buf.resize(top_k);
+
+    const float * decay_ptr   = nullptr;
+    const float * one_m_d_ptr = nullptr;
+    if (decay_t != nullptr) {
+        if (!dspine_host_table_readable(decay_t) || decay_t->ne[0] != rank) {
+            return false;
+        }
+        if (st.sel_decay_cached_tensor != decay_t || (int32_t) st.sel_decay_buf.size() != rank) {
+            const float * logit_f32 = dspine_dequant_row(decay_t, 0, st.sel_prev_buf);
+            st.sel_decay_buf.resize(rank);
+            st.sel_one_m_decay_buf.resize(rank);
+            for (int32_t d = 0; d < rank; ++d) {
+                const float dec = 1.0f / (1.0f + std::exp(-logit_f32[d]));
+                st.sel_decay_buf[d]       = dec;
+                st.sel_one_m_decay_buf[d] = 1.0f - dec;
+            }
+            st.sel_decay_cached_tensor = decay_t;
+        }
+        st.sel_prefix_state_buf.resize(rank);
+        decay_ptr   = st.sel_decay_buf.data();
+        one_m_d_ptr = st.sel_one_m_decay_buf.data();
+    }
+
+    const uint8_t * next_base = (const uint8_t *) next_t->data;
+    const size_t    next_nb1  = next_t->nb[1];
+#if defined(__aarch64__)
+    const uint8_t * prev_base = (const uint8_t *) prev_t->data;
+    const size_t    prev_nb1  = prev_t->nb[1];
+    const bool prev_fast_q4_0 = (prev_t->type == GGML_TYPE_Q4_0) && ((rank & 31) == 0);
+    const bool prev_fast_q8_0 = (prev_t->type == GGML_TYPE_Q8_0) && ((rank & 31) == 0);
+    const bool next_fast_q4_0 = (next_t->type == GGML_TYPE_Q4_0) && ((rank & 31) == 0);
+    const bool next_fast_q8_0 = (next_t->type == GGML_TYPE_Q8_0) && ((rank & 31) == 0);
+#endif
+
+    int32_t pred_tok = anc_tok;
+    for (int32_t pos = 0; pos < n_walk; ++pos) {
+        if (pred_tok < 0 || pred_tok >= prev_t->ne[1]) {
+            return false;
+        }
+        const int32_t * cand_row  = st.sel_cand .data() + (size_t) pos * (size_t) top_k;
+        const float   * unary_row = st.sel_unary.data() + (size_t) pos * (size_t) top_k;
+        const float   * gate_row  = st.sel_gate .data() + (size_t) pos * (size_t) rank;
+
+        for (int32_t k = 0; k < top_k; ++k) {
+            int32_t tok_id = cand_row[k];
+            if (shortlist != nullptr) {
+                if (tok_id < 0 || tok_id >= n_shortlist) {
+                    return false;
+                }
+                tok_id = shortlist[tok_id];
+            }
+            if (tok_id < 0 || tok_id >= next_t->ne[1]) {
+                return false;
+            }
+            st.sel_cands_buf[k] = tok_id;
+        }
+        for (int32_t k = 0; k < top_k && k < 3; ++k) {
+            dspine_sel_prefetch_row(next_base + (size_t) st.sel_cands_buf[k] * next_nb1, next_nb1);
+        }
+
+        if (decay_ptr != nullptr) {
+            float * pstate = st.sel_prefix_state_buf.data();
+#if defined(__aarch64__)
+            if (prev_fast_q4_0) {
+                if (pos == 0) {
+                    dspine_sel_prefix_init_q4_0_f32(pstate, st.sel_cond_buf.data(), prev_base + (size_t) pred_tok * prev_nb1, gate_row, rank);
+                } else {
+                    dspine_sel_prefix_step_q4_0_f32(pstate, st.sel_cond_buf.data(), prev_base + (size_t) pred_tok * prev_nb1, decay_ptr, one_m_d_ptr, gate_row, rank);
+                }
+            } else if (prev_fast_q8_0) {
+                if (pos == 0) {
+                    dspine_sel_prefix_init_q8_0_f32(pstate, st.sel_cond_buf.data(), prev_base + (size_t) pred_tok * prev_nb1, gate_row, rank);
+                } else {
+                    dspine_sel_prefix_step_q8_0_f32(pstate, st.sel_cond_buf.data(), prev_base + (size_t) pred_tok * prev_nb1, decay_ptr, one_m_d_ptr, gate_row, rank);
+                }
+            } else {
+                const float * prev_f32 = dspine_dequant_row(prev_t, pred_tok, st.sel_prev_buf);
+                int32_t d = 0;
+                if (pos == 0) {
+                    for (; d + 4 <= rank; d += 4) {
+                        const float32x4_t vp = vld1q_f32(prev_f32 + d);
+                        vst1q_f32(pstate + d, vp);
+                        vst1q_f32(st.sel_cond_buf.data() + d, vmulq_f32(vp, vld1q_f32(gate_row + d)));
+                    }
+                    for (; d < rank; ++d) {
+                        pstate[d] = prev_f32[d];
+                        st.sel_cond_buf[d] = prev_f32[d] * gate_row[d];
+                    }
+                } else {
+                    for (; d + 4 <= rank; d += 4) {
+                        const float32x4_t vs = vaddq_f32(
+                                vmulq_f32(vld1q_f32(decay_ptr + d), vld1q_f32(pstate + d)),
+                                vmulq_f32(vld1q_f32(one_m_d_ptr + d), vld1q_f32(prev_f32 + d)));
+                        vst1q_f32(pstate + d, vs);
+                        vst1q_f32(st.sel_cond_buf.data() + d, vmulq_f32(vs, vld1q_f32(gate_row + d)));
+                    }
+                    for (; d < rank; ++d) {
+                        const float s = (decay_ptr[d] * pstate[d]) + (one_m_d_ptr[d] * prev_f32[d]);
+                        pstate[d] = s;
+                        st.sel_cond_buf[d] = s * gate_row[d];
+                    }
+                }
+            }
+#else
+            const float * prev_f32 = dspine_dequant_row(prev_t, pred_tok, st.sel_prev_buf);
+            if (pos == 0) {
+                for (int32_t d = 0; d < rank; ++d) {
+                    pstate[d] = prev_f32[d];
+                    st.sel_cond_buf[d] = prev_f32[d] * gate_row[d];
+                }
+            } else {
+                for (int32_t d = 0; d < rank; ++d) {
+                    const float s = (decay_ptr[d] * pstate[d]) + (one_m_d_ptr[d] * prev_f32[d]);
+                    pstate[d] = s;
+                    st.sel_cond_buf[d] = s * gate_row[d];
+                }
+            }
+#endif
+        } else {
+#if defined(__aarch64__)
+            if (prev_fast_q4_0) {
+                dspine_sel_mul_q4_0_f32(st.sel_cond_buf.data(), prev_base + (size_t) pred_tok * prev_nb1, gate_row, rank);
+            } else if (prev_fast_q8_0) {
+                dspine_sel_mul_q8_0_f32(st.sel_cond_buf.data(), prev_base + (size_t) pred_tok * prev_nb1, gate_row, rank);
+            } else {
+                const float * prev_f32 = dspine_dequant_row(prev_t, pred_tok, st.sel_prev_buf);
+                int32_t d = 0;
+                for (; d + 4 <= rank; d += 4) {
+                    vst1q_f32(st.sel_cond_buf.data() + d, vmulq_f32(vld1q_f32(prev_f32 + d), vld1q_f32(gate_row + d)));
+                }
+                for (; d < rank; ++d) {
+                    st.sel_cond_buf[d] = prev_f32[d] * gate_row[d];
+                }
+            }
+#else
+            const float * prev_f32 = dspine_dequant_row(prev_t, pred_tok, st.sel_prev_buf);
+            for (int32_t d = 0; d < rank; ++d) {
+                st.sel_cond_buf[d] = prev_f32[d] * gate_row[d];
+            }
+#endif
+        }
+
+        int32_t best_k = 0;
+        for (int32_t k = 0; k < top_k; ++k) {
+            if (k + 3 < top_k) {
+                dspine_sel_prefetch_row(next_base + (size_t) st.sel_cands_buf[k + 3] * next_nb1, next_nb1);
+            }
+            const int32_t tok_id = st.sel_cands_buf[k];
+#if defined(__aarch64__)
+            float dot = 0.0f;
+            if (next_fast_q4_0) {
+                dot = dspine_sel_dot_q4_0_f32(st.sel_cond_buf.data(), next_base + (size_t) tok_id * next_nb1, rank);
+            } else if (next_fast_q8_0) {
+                dot = dspine_sel_dot_q8_0_f32(st.sel_cond_buf.data(), next_base + (size_t) tok_id * next_nb1, rank);
+            } else {
+                dot = dspine_sel_dot_f32(st.sel_cond_buf.data(), dspine_dequant_row(next_t, tok_id, st.sel_next_buf), rank);
+            }
+            st.sel_scores_buf[k] = unary_row[k] + dot;
+#else
+            const float * next_f32 = dspine_dequant_row(next_t, tok_id, st.sel_next_buf);
+            st.sel_scores_buf[k] = unary_row[k] + dspine_sel_dot_f32(st.sel_cond_buf.data(), next_f32, rank);
+#endif
+            if (k > 0) {
+                if (st.sel_scores_buf[k] > st.sel_scores_buf[best_k] ||
+                    (st.sel_scores_buf[k] == st.sel_scores_buf[best_k] && unary_row[k] > unary_row[best_k])) {
+                    best_k = k;
+                }
+            }
+        }
+
+        pred_tok = st.sel_cands_buf[best_k];
+        out_tokens[pos] = pred_tok;
+
+        if (out_probs != nullptr) {
+            const float max_sc = st.sel_scores_buf[best_k];
+            float sum_exp = 0.0f;
+            for (int32_t k = 0; k < top_k; ++k) {
+                const float diff = st.sel_scores_buf[k] - max_sc;
+                if (diff > -80.0f) {
+                    sum_exp += std::exp(diff);
+                }
+            }
+            const float p_pos = (sum_exp > 0.0f && std::isfinite(sum_exp)) ? (1.0f / sum_exp) : 1.0f;
+            out_probs[pos] = std::min(1.0f, std::max(0.0f, p_pos));
+        }
+    }
+    return true;
+}
+
+// ===========================================================================
+// Host MiniTail-GRU + Zero-Copy lm_head Top-K Candidate Reranker
+// ===========================================================================
+
+static constexpr float k_dspine_mt_rms_eps = 1.0e-6f;
+
+void dspine_mt_rmsnorm(float * dst, const float * x, const float * w, int32_t n) {
+    int32_t i = 0;
+#if defined(__aarch64__)
+    float32x4_t s0 = vdupq_n_f32(0.0f);
+    float32x4_t s1 = vdupq_n_f32(0.0f);
+    for (; i + 8 <= n; i += 8) {
+        const float32x4_t v0 = vld1q_f32(x + i + 0);
+        const float32x4_t v1 = vld1q_f32(x + i + 4);
+        s0 = vfmaq_f32(s0, v0, v0);
+        s1 = vfmaq_f32(s1, v1, v1);
+    }
+    float ss = vaddvq_f32(vaddq_f32(s0, s1));
+#else
+    float ss = 0.0f;
+#endif
+    for (; i < n; ++i) {
+        ss += x[i] * x[i];
+    }
+    const float inv_rms = 1.0f / std::sqrt(ss / (float) n + k_dspine_mt_rms_eps);
+    i = 0;
+#if defined(__aarch64__)
+    const float32x4_t vinv = vdupq_n_f32(inv_rms);
+    for (; i + 4 <= n; i += 4) {
+        const float32x4_t vx = vld1q_f32(x + i);
+        const float32x4_t vw = vld1q_f32(w + i);
+        vst1q_f32(dst + i, vmulq_f32(vmulq_f32(vx, vinv), vw));
+    }
+#endif
+    for (; i < n; ++i) {
+        dst[i] = x[i] * inv_rms * w[i];
+    }
+}
+
+void dspine_mt_rmsnorm_add(float * dst, const float * a, const float * b, const float * w, int32_t n) {
+    int32_t i = 0;
+#if defined(__aarch64__)
+    float32x4_t s0 = vdupq_n_f32(0.0f);
+    float32x4_t s1 = vdupq_n_f32(0.0f);
+    for (; i + 8 <= n; i += 8) {
+        const float32x4_t t0 = vaddq_f32(vld1q_f32(a + i + 0), vld1q_f32(b + i + 0));
+        const float32x4_t t1 = vaddq_f32(vld1q_f32(a + i + 4), vld1q_f32(b + i + 4));
+        vst1q_f32(dst + i + 0, t0);
+        vst1q_f32(dst + i + 4, t1);
+        s0 = vfmaq_f32(s0, t0, t0);
+        s1 = vfmaq_f32(s1, t1, t1);
+    }
+    float ss = vaddvq_f32(vaddq_f32(s0, s1));
+#else
+    float ss = 0.0f;
+#endif
+    for (; i < n; ++i) {
+        const float t = a[i] + b[i];
+        dst[i] = t;
+        ss += t * t;
+    }
+    const float inv_rms = 1.0f / std::sqrt(ss / (float) n + k_dspine_mt_rms_eps);
+    i = 0;
+#if defined(__aarch64__)
+    const float32x4_t vinv = vdupq_n_f32(inv_rms);
+    for (; i + 4 <= n; i += 4) {
+        const float32x4_t vt = vld1q_f32(dst + i);
+        const float32x4_t vw = vld1q_f32(w + i);
+        vst1q_f32(dst + i, vmulq_f32(vmulq_f32(vt, vinv), vw));
+    }
+#endif
+    for (; i < n; ++i) {
+        dst[i] = dst[i] * inv_rms * w[i];
+    }
+}
+
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(DSPINE_ARM64_DOTPROD_RUNTIME))
+#if defined(DSPINE_ARM64_DOTPROD_RUNTIME)
+#define DSPINE_ARM64_DOTPROD_ATTR __attribute__((target("+dotprod,+fp16")))
+static bool dspine_arm64_has_dotprod() {
+    static const bool has = []() {
+        const unsigned long hwcap = getauxval(AT_HWCAP);
+        return (hwcap & (HWCAP_ASIMDDP | HWCAP_FPHP)) == (HWCAP_ASIMDDP | HWCAP_FPHP);
+    }();
+    return has;
+}
+#else
+#define DSPINE_ARM64_DOTPROD_ATTR
+static inline bool dspine_arm64_has_dotprod() {
+    return true;
+}
+#endif
+
+DSPINE_ARM64_DOTPROD_ATTR
+static inline float32x4_t dspine_mt_fp16x4_to_f32(uint16_t h0, uint16_t h1, uint16_t h2, uint16_t h3) {
+    const uint16_t raw[4] = { h0, h1, h2, h3 };
+    return vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(raw)));
+}
+
+DSPINE_ARM64_DOTPROD_ATTR
+static inline float dspine_mt_fp16_to_f32(uint16_t h) {
+    const uint16_t raw[4] = { h, 0, 0, 0 };
+    return vgetq_lane_f32(vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(raw))), 0);
+}
+
+// 4-row unrolled ARM64 SDOT Q8_0 x Q8_0 matvec: keeps quantized input vector in registers
+// across 4 output rows simultaneously and uses 1-cycle FCVTL (vcvt_f32_f16) for scales.
+DSPINE_ARM64_DOTPROD_ATTR
+void dspine_mt_matvec_q8_0_q8_0_neon(
+        float         * dst,
+        const uint8_t * w_base,
+        size_t          w_nb1,
+        const uint8_t * x_q8,
+        int32_t         n_in,
+        int32_t         n_out,
+        const float   * bias) {
+    const int32_t nb = n_in >> 5;
+    int32_t r = 0;
+    for (; r + 4 <= n_out; r += 4) {
+        const uint8_t * r0 = w_base + (size_t) (r + 0) * w_nb1;
+        const uint8_t * r1 = w_base + (size_t) (r + 1) * w_nb1;
+        const uint8_t * r2 = w_base + (size_t) (r + 2) * w_nb1;
+        const uint8_t * r3 = w_base + (size_t) (r + 3) * w_nb1;
+        if (r + 8 <= n_out) {
+            __builtin_prefetch(w_base + (size_t) (r + 4) * w_nb1, 0, 1);
+            __builtin_prefetch(w_base + (size_t) (r + 5) * w_nb1, 0, 1);
+            __builtin_prefetch(w_base + (size_t) (r + 6) * w_nb1, 0, 1);
+            __builtin_prefetch(w_base + (size_t) (r + 7) * w_nb1, 0, 1);
+        }
+        float32x4_t acc = bias ? vld1q_f32(bias + r) : vdupq_n_f32(0.0f);
+        for (int32_t b = 0; b < nb; ++b) {
+            const size_t boff = (size_t) b * 34u;
+            const uint8_t * xb = x_q8 + boff;
+            uint16_t dx_bits;
+            std::memcpy(&dx_bits, xb, sizeof(dx_bits));
+            const float32x4_t vdx = vdupq_n_f32(dspine_mt_fp16_to_f32(dx_bits));
+
+            const int8x16_t x_lo = vld1q_s8(reinterpret_cast<const int8_t *>(xb + 2u));
+            const int8x16_t x_hi = vld1q_s8(reinterpret_cast<const int8_t *>(xb + 18u));
+
+            const uint8_t * b0 = r0 + boff;
+            const uint8_t * b1 = r1 + boff;
+            const uint8_t * b2 = r2 + boff;
+            const uint8_t * b3 = r3 + boff;
+
+            int32x4_t p0 = vdotq_s32(vdupq_n_s32(0), vld1q_s8(reinterpret_cast<const int8_t *>(b0 + 2u)), x_lo);
+            int32x4_t p1 = vdotq_s32(vdupq_n_s32(0), vld1q_s8(reinterpret_cast<const int8_t *>(b1 + 2u)), x_lo);
+            int32x4_t p2 = vdotq_s32(vdupq_n_s32(0), vld1q_s8(reinterpret_cast<const int8_t *>(b2 + 2u)), x_lo);
+            int32x4_t p3 = vdotq_s32(vdupq_n_s32(0), vld1q_s8(reinterpret_cast<const int8_t *>(b3 + 2u)), x_lo);
+
+            p0 = vdotq_s32(p0, vld1q_s8(reinterpret_cast<const int8_t *>(b0 + 18u)), x_hi);
+            p1 = vdotq_s32(p1, vld1q_s8(reinterpret_cast<const int8_t *>(b1 + 18u)), x_hi);
+            p2 = vdotq_s32(p2, vld1q_s8(reinterpret_cast<const int8_t *>(b2 + 18u)), x_hi);
+            p3 = vdotq_s32(p3, vld1q_s8(reinterpret_cast<const int8_t *>(b3 + 18u)), x_hi);
+
+            const int32x4_t dots4 = vpaddq_s32(vpaddq_s32(p0, p1), vpaddq_s32(p2, p3));
+
+            uint16_t dw0, dw1, dw2, dw3;
+            std::memcpy(&dw0, b0, sizeof(dw0));
+            std::memcpy(&dw1, b1, sizeof(dw1));
+            std::memcpy(&dw2, b2, sizeof(dw2));
+            std::memcpy(&dw3, b3, sizeof(dw3));
+            const float32x4_t vdw = dspine_mt_fp16x4_to_f32(dw0, dw1, dw2, dw3);
+            acc = vfmaq_f32(acc, vcvtq_f32_s32(dots4), vmulq_f32(vdw, vdx));
+        }
+        vst1q_f32(dst + r, acc);
+    }
+    for (; r < n_out; ++r) {
+        const uint8_t * rr = w_base + (size_t) r * w_nb1;
+        float sum = bias ? bias[r] : 0.0f;
+        for (int32_t b = 0; b < nb; ++b) {
+            const size_t boff = (size_t) b * 34u;
+            const uint8_t * xb = x_q8 + boff;
+            const uint8_t * wb = rr + boff;
+            uint16_t dx_bits, dw_bits;
+            std::memcpy(&dx_bits, xb, sizeof(dx_bits));
+            std::memcpy(&dw_bits, wb, sizeof(dw_bits));
+            int32x4_t p = vdotq_s32(vdupq_n_s32(0),
+                    vld1q_s8(reinterpret_cast<const int8_t *>(wb + 2u)),
+                    vld1q_s8(reinterpret_cast<const int8_t *>(xb + 2u)));
+            p = vdotq_s32(p,
+                    vld1q_s8(reinterpret_cast<const int8_t *>(wb + 18u)),
+                    vld1q_s8(reinterpret_cast<const int8_t *>(xb + 18u)));
+            sum += dspine_mt_fp16_to_f32(dw_bits) * dspine_mt_fp16_to_f32(dx_bits) * (float) vaddvq_s32(p);
+        }
+        dst[r] = sum;
+    }
+}
+
+// Batched ARM64 SDOT Q8_0 x Q8_0 matvec for h_proj (n_batch = 7): streams each weight row
+// once across 4 batch slots simultaneously using native vdotq_s32 + vcvt_f32_f16.
+DSPINE_ARM64_DOTPROD_ATTR
+void dspine_mt_matvec_batch_q8_0_q8_0_neon(
+        float         * dst_all,
+        int32_t         dst_stride,
+        const uint8_t * w_base,
+        size_t          w_nb1,
+        const uint8_t * x_q8_base,
+        size_t          x_q8_stride,
+        int32_t         n_in,
+        int32_t         r0,
+        int32_t         r1,
+        int32_t         n_batch) {
+    const int32_t nb = n_in >> 5;
+    for (int32_t r = r0; r < r1; ++r) {
+        const uint8_t * wr = w_base + (size_t) r * w_nb1;
+        if (r + 2 < r1) {
+            __builtin_prefetch(w_base + (size_t) (r + 2) * w_nb1, 0, 1);
+        }
+        int32_t s = 0;
+        for (; s + 4 <= n_batch; s += 4) {
+            const uint8_t * x0 = x_q8_base + (size_t) (s + 0) * x_q8_stride;
+            const uint8_t * x1 = x_q8_base + (size_t) (s + 1) * x_q8_stride;
+            const uint8_t * x2 = x_q8_base + (size_t) (s + 2) * x_q8_stride;
+            const uint8_t * x3 = x_q8_base + (size_t) (s + 3) * x_q8_stride;
+            float32x4_t acc = vdupq_n_f32(0.0f);
+            for (int32_t b = 0; b < nb; ++b) {
+                const size_t boff = (size_t) b * 34u;
+                const uint8_t * wb = wr + boff;
+                uint16_t dw_bits;
+                std::memcpy(&dw_bits, wb, sizeof(dw_bits));
+                const float dw = dspine_mt_fp16_to_f32(dw_bits);
+
+                const int8x16_t w_lo = vld1q_s8(reinterpret_cast<const int8_t *>(wb + 2u));
+                const int8x16_t w_hi = vld1q_s8(reinterpret_cast<const int8_t *>(wb + 18u));
+
+                const uint8_t * xb0 = x0 + boff;
+                const uint8_t * xb1 = x1 + boff;
+                const uint8_t * xb2 = x2 + boff;
+                const uint8_t * xb3 = x3 + boff;
+
+                int32x4_t p0 = vdotq_s32(vdupq_n_s32(0), w_lo, vld1q_s8(reinterpret_cast<const int8_t *>(xb0 + 2u)));
+                int32x4_t p1 = vdotq_s32(vdupq_n_s32(0), w_lo, vld1q_s8(reinterpret_cast<const int8_t *>(xb1 + 2u)));
+                int32x4_t p2 = vdotq_s32(vdupq_n_s32(0), w_lo, vld1q_s8(reinterpret_cast<const int8_t *>(xb2 + 2u)));
+                int32x4_t p3 = vdotq_s32(vdupq_n_s32(0), w_lo, vld1q_s8(reinterpret_cast<const int8_t *>(xb3 + 2u)));
+
+                p0 = vdotq_s32(p0, w_hi, vld1q_s8(reinterpret_cast<const int8_t *>(xb0 + 18u)));
+                p1 = vdotq_s32(p1, w_hi, vld1q_s8(reinterpret_cast<const int8_t *>(xb1 + 18u)));
+                p2 = vdotq_s32(p2, w_hi, vld1q_s8(reinterpret_cast<const int8_t *>(xb2 + 18u)));
+                p3 = vdotq_s32(p3, w_hi, vld1q_s8(reinterpret_cast<const int8_t *>(xb3 + 18u)));
+
+                const int32x4_t dots4 = vpaddq_s32(vpaddq_s32(p0, p1), vpaddq_s32(p2, p3));
+
+                uint16_t dx0, dx1, dx2, dx3;
+                std::memcpy(&dx0, xb0, sizeof(dx0));
+                std::memcpy(&dx1, xb1, sizeof(dx1));
+                std::memcpy(&dx2, xb2, sizeof(dx2));
+                std::memcpy(&dx3, xb3, sizeof(dx3));
+                const float32x4_t vdx = dspine_mt_fp16x4_to_f32(dx0, dx1, dx2, dx3);
+                acc = vfmaq_f32(acc, vcvtq_f32_s32(dots4), vmulq_n_f32(vdx, dw));
+            }
+            dst_all[(size_t) (s + 0) * (size_t) dst_stride + r] = vgetq_lane_f32(acc, 0);
+            dst_all[(size_t) (s + 1) * (size_t) dst_stride + r] = vgetq_lane_f32(acc, 1);
+            dst_all[(size_t) (s + 2) * (size_t) dst_stride + r] = vgetq_lane_f32(acc, 2);
+            dst_all[(size_t) (s + 3) * (size_t) dst_stride + r] = vgetq_lane_f32(acc, 3);
+        }
+        if (s < n_batch) {
+            const int32_t rem = n_batch - s;
+            const uint8_t * x0 = x_q8_base + (size_t) (s + 0) * x_q8_stride;
+            const uint8_t * x1 = (rem > 1) ? (x_q8_base + (size_t) (s + 1) * x_q8_stride) : x0;
+            const uint8_t * x2 = (rem > 2) ? (x_q8_base + (size_t) (s + 2) * x_q8_stride) : x0;
+            float32x4_t acc = vdupq_n_f32(0.0f);
+            for (int32_t b = 0; b < nb; ++b) {
+                const size_t boff = (size_t) b * 34u;
+                const uint8_t * wb = wr + boff;
+                uint16_t dw_bits;
+                std::memcpy(&dw_bits, wb, sizeof(dw_bits));
+                const float dw = dspine_mt_fp16_to_f32(dw_bits);
+
+                const int8x16_t w_lo = vld1q_s8(reinterpret_cast<const int8_t *>(wb + 2u));
+                const int8x16_t w_hi = vld1q_s8(reinterpret_cast<const int8_t *>(wb + 18u));
+
+                const uint8_t * xb0 = x0 + boff;
+                const uint8_t * xb1 = x1 + boff;
+                const uint8_t * xb2 = x2 + boff;
+
+                int32x4_t p0 = vdotq_s32(vdupq_n_s32(0), w_lo, vld1q_s8(reinterpret_cast<const int8_t *>(xb0 + 2u)));
+                int32x4_t p1 = vdotq_s32(vdupq_n_s32(0), w_lo, vld1q_s8(reinterpret_cast<const int8_t *>(xb1 + 2u)));
+                int32x4_t p2 = vdotq_s32(vdupq_n_s32(0), w_lo, vld1q_s8(reinterpret_cast<const int8_t *>(xb2 + 2u)));
+
+                p0 = vdotq_s32(p0, w_hi, vld1q_s8(reinterpret_cast<const int8_t *>(xb0 + 18u)));
+                p1 = vdotq_s32(p1, w_hi, vld1q_s8(reinterpret_cast<const int8_t *>(xb1 + 18u)));
+                p2 = vdotq_s32(p2, w_hi, vld1q_s8(reinterpret_cast<const int8_t *>(xb2 + 18u)));
+
+                const int32x4_t dots4 = vpaddq_s32(vpaddq_s32(p0, p1), vpaddq_s32(p2, vdupq_n_s32(0)));
+
+                uint16_t dx0, dx1, dx2;
+                std::memcpy(&dx0, xb0, sizeof(dx0));
+                std::memcpy(&dx1, xb1, sizeof(dx1));
+                std::memcpy(&dx2, xb2, sizeof(dx2));
+                const float32x4_t vdx = dspine_mt_fp16x4_to_f32(dx0, dx1, dx2, 0);
+                acc = vfmaq_f32(acc, vcvtq_f32_s32(dots4), vmulq_n_f32(vdx, dw));
+            }
+            dst_all[(size_t) (s + 0) * (size_t) dst_stride + r] = vgetq_lane_f32(acc, 0);
+            if (rem > 1) dst_all[(size_t) (s + 1) * (size_t) dst_stride + r] = vgetq_lane_f32(acc, 1);
+            if (rem > 2) dst_all[(size_t) (s + 2) * (size_t) dst_stride + r] = vgetq_lane_f32(acc, 2);
+        }
+    }
+}
+#endif
+
+static inline void dspine_mt_cpu_relax() {
+#if defined(__aarch64__)
+    asm volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(_M_X64)
+    asm volatile("pause" ::: "memory");
+#endif
+}
+
+struct dspine_mt_walk_guard {
+    llama_dspine_step_state::mt_pool_state * pool = nullptr;
+    int32_t n_threads = 1;
+
+    dspine_mt_walk_guard(llama_dspine_step_state & st, int32_t want_threads) {
+        n_threads = std::clamp<int32_t>(want_threads, 1, 4);
+        if (n_threads <= 1) {
+            return;
+        }
+        const int32_t want_workers = n_threads - 1;
+        if (!st.mt_pool) {
+            st.mt_pool = std::make_unique<llama_dspine_step_state::mt_pool_state>();
+        }
+        pool = st.mt_pool.get();
+        if (pool->n_workers < want_workers) {
+            const uint64_t init_gen = pool->gen.load(std::memory_order_acquire);
+            for (int32_t wid = pool->n_workers; wid < want_workers; ++wid) {
+                pool->workers.emplace_back([p = pool, init_gen]() {
+                    uint64_t seen_gen = init_gen;
+                    for (;;) {
+                        {
+                            std::unique_lock<std::mutex> lock(p->mtx);
+                            p->cv.wait(lock, [&]() {
+                                return p->stop.load(std::memory_order_acquire) ||
+                                       p->in_walk.load(std::memory_order_acquire);
+                            });
+                            if (p->stop.load(std::memory_order_acquire)) {
+                                return;
+                            }
+                        }
+                        while (p->in_walk.load(std::memory_order_acquire) &&
+                               !p->stop.load(std::memory_order_acquire)) {
+                            const uint64_t cur_gen = p->gen.load(std::memory_order_acquire);
+                            if (cur_gen != seen_gen) {
+                                seen_gen = cur_gen;
+                                // Non-blocking gate entry: only participate if the task is still open.
+                                // Prevents any convoy if this worker woke late or was preempted.
+                                uint32_t s = p->gate_state.load(std::memory_order_acquire);
+                                bool entered = false;
+                                while (s & 1u) {
+                                    if (p->gate_state.compare_exchange_weak(
+                                            s, s + 2u, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                                        entered = true;
+                                        break;
+                                    }
+                                }
+                                if (entered) {
+                                    try {
+                                        const int32_t n     = p->n_items;
+                                        const int32_t chunk = p->chunk_rows;
+                                        if (p->task_fn != nullptr) {
+                                            for (;;) {
+                                                const int32_t r0 = p->next_row.fetch_add(chunk, std::memory_order_relaxed);
+                                                if (r0 >= n) {
+                                                    break;
+                                                }
+                                                p->task_fn(p->task_ctx, r0, std::min<int32_t>(r0 + chunk, n));
+                                            }
+                                        }
+                                    } catch (...) {
+                                    }
+                                    p->gate_state.fetch_sub(2u, std::memory_order_release);
+                                }
+                            } else {
+                                dspine_mt_cpu_relax();
+                            }
+                        }
+                    }
+                });
+                pool->n_workers = wid + 1;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(pool->mtx);
+            pool->in_walk.store(true, std::memory_order_release);
+        }
+        pool->cv.notify_all();
+    }
+
+    template <typename Fn>
+    void parallel_items(int32_t n_items, int32_t min_items, int32_t chunk, Fn && fn) const {
+        if (pool == nullptr || pool->n_workers <= 0 || n_items < min_items) {
+            fn(0, n_items);
+            return;
+        }
+        using FnVal = typename std::remove_reference<Fn>::type;
+        struct ctx_t {
+            FnVal * fn;
+        } ctx{ &fn };
+        auto tramp = [](void * p, int32_t r0, int32_t r1) {
+            (*static_cast<ctx_t *>(p)->fn)(r0, r1);
+        };
+        const int32_t step = std::max<int32_t>(1, chunk);
+
+        pool->task_fn    = tramp;
+        pool->task_ctx   = &ctx;
+        pool->n_items    = n_items;
+        pool->chunk_rows = step;
+        pool->next_row.store(0, std::memory_order_relaxed);
+        pool->gate_state.store(1u, std::memory_order_release);
+        pool->gen.fetch_add(1, std::memory_order_release);
+
+        struct gate_close_guard {
+            llama_dspine_step_state::mt_pool_state * p;
+            ~gate_close_guard() {
+                p->gate_state.fetch_and(~1u, std::memory_order_acq_rel);
+                while ((p->gate_state.load(std::memory_order_acquire) >> 1) != 0) {
+                    dspine_mt_cpu_relax();
+                }
+            }
+        } close_guard{ pool };
+
+        for (;;) {
+            const int32_t r0 = pool->next_row.fetch_add(step, std::memory_order_relaxed);
+            if (r0 >= n_items) {
+                break;
+            }
+            fn(r0, std::min<int32_t>(r0 + step, n_items));
+        }
+    }
+
+    template <typename Fn>
+    void parallel_rows(int32_t n_rows, Fn && fn) const {
+        const int32_t chunk = (n_rows >= 1024) ? 64 : 32;
+        parallel_items(n_rows, 64, chunk, std::forward<Fn>(fn));
+    }
+
+    ~dspine_mt_walk_guard() {
+        if (pool != nullptr) {
+            std::lock_guard<std::mutex> lock(pool->mtx);
+            pool->in_walk.store(false, std::memory_order_release);
+        }
+    }
+};
+
+// Generic host matvec: dst[0..n_out-1] = W @ x (+ optional bias).
+// Quantizes x once to W's native vec_dot_type (e.g. Q8_0/F16/F32) and dispatches to
+// ARM64 NEON SDOT / GGML SIMD vec_dot across walk pool threads, with a safe to_float fallback.
+void dspine_mt_matvec(
+        float                      * dst,
+        const ggml_tensor          * w,
+        const float                * x,
+        const float                * bias,
+        std::vector<uint8_t>       & q_buf,
+        std::vector<float>         & row_f32_buf,
+        const dspine_mt_walk_guard * pool) {
+    const int32_t n_in  = (int32_t) w->ne[0];
+    const int32_t n_out = (int32_t) w->ne[1];
+    const uint8_t * w_base = (const uint8_t *) w->data;
+    const size_t    w_nb1  = w->nb[1];
+
+    const auto * tc = ggml_get_type_traits_cpu(w->type);
+    if (tc != nullptr && tc->vec_dot != nullptr) {
+        const ggml_type vtype = tc->vec_dot_type;
+        const void * x_ptr = nullptr;
+        if (vtype == GGML_TYPE_F32) {
+            x_ptr = (const void *) x;
+        } else {
+            const auto * x_tc = ggml_get_type_traits_cpu(vtype);
+            if (x_tc != nullptr && x_tc->from_float != nullptr) {
+                const size_t q_bytes = ggml_row_size(vtype, n_in);
+                q_buf.resize(q_bytes);
+                x_tc->from_float(x, q_buf.data(), n_in);
+                x_ptr = q_buf.data();
+            }
+        }
+        if (x_ptr != nullptr) {
+            auto run_range = [&](int32_t r0, int32_t r1) {
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(DSPINE_ARM64_DOTPROD_RUNTIME))
+                if (w->type == GGML_TYPE_Q8_0 && vtype == GGML_TYPE_Q8_0 && (n_in & 31) == 0 && dspine_arm64_has_dotprod()) {
+                    dspine_mt_matvec_q8_0_q8_0_neon(
+                            dst + r0, w_base + (size_t) r0 * w_nb1, w_nb1,
+                            (const uint8_t *) x_ptr, n_in, r1 - r0,
+                            bias ? (bias + r0) : nullptr);
+                    return;
+                }
+#endif
+                const ggml_vec_dot_t dot_fn = tc->vec_dot;
+                if (bias != nullptr) {
+                    for (int32_t r = r0; r < r1; ++r) {
+                        float val = 0.0f;
+                        dot_fn(n_in, &val, 0, w_base + (size_t) r * w_nb1, 0, x_ptr, 0, 1);
+                        dst[r] = val + bias[r];
+                    }
+                } else {
+                    for (int32_t r = r0; r < r1; ++r) {
+                        dot_fn(n_in, dst + r, 0, w_base + (size_t) r * w_nb1, 0, x_ptr, 0, 1);
+                    }
+                }
+            };
+            if (pool != nullptr) {
+                pool->parallel_rows(n_out, run_range);
+            } else {
+                run_range(0, n_out);
+            }
+            return;
+        }
+    }
+
+    if (row_f32_buf.size() < (size_t) n_in) {
+        row_f32_buf.resize((size_t) n_in);
+    }
+    for (int32_t r = 0; r < n_out; ++r) {
+        const float * w_row = dspine_dequant_row(w, r, row_f32_buf);
+        const float val = dspine_sel_dot_f32(w_row, x, n_in);
+        dst[r] = bias ? (val + bias[r]) : val;
+    }
+}
+
+// Pre-compute W @ x_all[0..n_batch-1] in a single streaming pass over W (cuts L2/L3 weight
+// bandwidth by n_batch = 7x for minitail.h_proj). dst_all has layout [n_batch, n_out].
+void dspine_mt_matvec_batch(
+        float                      * dst_all,
+        const ggml_tensor          * w,
+        const float                * x_all,
+        int32_t                      n_batch,
+        std::vector<uint8_t>       & q_buf,
+        std::vector<float>         & row_f32_buf,
+        const dspine_mt_walk_guard * pool) {
+    const int32_t n_in  = (int32_t) w->ne[0];
+    const int32_t n_out = (int32_t) w->ne[1];
+    const uint8_t * w_base = (const uint8_t *) w->data;
+    const size_t    w_nb1  = w->nb[1];
+
+    const auto * tc = ggml_get_type_traits_cpu(w->type);
+    if (tc != nullptr && tc->vec_dot != nullptr) {
+        const ggml_type vtype = tc->vec_dot_type;
+        const uint8_t * x_q_base   = nullptr;
+        size_t          x_q_stride = 0;
+        if (vtype == GGML_TYPE_F32) {
+            x_q_base   = reinterpret_cast<const uint8_t *>(x_all);
+            x_q_stride = (size_t) n_in * sizeof(float);
+        } else {
+            const auto * x_tc = ggml_get_type_traits_cpu(vtype);
+            if (x_tc != nullptr && x_tc->from_float != nullptr) {
+                x_q_stride = ggml_row_size(vtype, n_in);
+                q_buf.resize(x_q_stride * (size_t) n_batch);
+                for (int32_t s = 0; s < n_batch; ++s) {
+                    x_tc->from_float(x_all + (size_t) s * (size_t) n_in, q_buf.data() + (size_t) s * x_q_stride, n_in);
+                }
+                x_q_base = q_buf.data();
+            }
+        }
+        if (x_q_base != nullptr) {
+            const ggml_vec_dot_t dot_fn = tc->vec_dot;
+            const bool use_2x2 = (tc->nrows == 2) && (n_batch >= 2);
+            auto run_range = [&](int32_t r0, int32_t r1) {
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(DSPINE_ARM64_DOTPROD_RUNTIME))
+                if (w->type == GGML_TYPE_Q8_0 && vtype == GGML_TYPE_Q8_0 && (n_in & 31) == 0 && dspine_arm64_has_dotprod()) {
+                    dspine_mt_matvec_batch_q8_0_q8_0_neon(
+                            dst_all, n_out, w_base, w_nb1,
+                            x_q_base, x_q_stride, n_in, r0, r1, n_batch);
+                    return;
+                }
+#endif
+                int32_t r = r0;
+                if (use_2x2) {
+                    for (; r + 2 <= r1; r += 2) {
+                        const uint8_t * w_r = w_base + (size_t) r * w_nb1;
+                        int32_t s = 0;
+                        for (; s + 2 <= n_batch; s += 2) {
+                            dot_fn(n_in, dst_all + (size_t) s * (size_t) n_out + r, (size_t) n_out,
+                                   w_r, w_nb1, x_q_base + (size_t) s * x_q_stride, x_q_stride, 2);
+                        }
+                        for (; s < n_batch; ++s) {
+                            const uint8_t * xs = x_q_base + (size_t) s * x_q_stride;
+                            dot_fn(n_in, dst_all + (size_t) s * (size_t) n_out + r + 0, 0, w_r,         0, xs, 0, 1);
+                            dot_fn(n_in, dst_all + (size_t) s * (size_t) n_out + r + 1, 0, w_r + w_nb1, 0, xs, 0, 1);
+                        }
+                    }
+                }
+                for (; r < r1; ++r) {
+                    const uint8_t * w_r = w_base + (size_t) r * w_nb1;
+                    for (int32_t s = 0; s < n_batch; ++s) {
+                        dot_fn(n_in, dst_all + (size_t) s * (size_t) n_out + r, 0,
+                               w_r, 0, x_q_base + (size_t) s * x_q_stride, 0, 1);
+                    }
+                }
+            };
+            if (pool != nullptr) {
+                pool->parallel_rows(n_out, run_range);
+            } else {
+                run_range(0, n_out);
+            }
+            return;
+        }
+    }
+
+    if (row_f32_buf.size() < (size_t) n_in) {
+        row_f32_buf.resize((size_t) n_in);
+    }
+    for (int32_t r = 0; r < n_out; ++r) {
+        const float * w_row = dspine_dequant_row(w, r, row_f32_buf);
+        for (int32_t s = 0; s < n_batch; ++s) {
+            dst_all[(size_t) s * (size_t) n_out + r] = dspine_sel_dot_f32(w_row, x_all + (size_t) s * (size_t) n_in, n_in);
+        }
+    }
+}
+
+void dspine_mt_gru_cell_step(float * h_gru, const float * ih, const float * hh, int32_t d_mt) {
+    const float * ih_r = ih;
+    const float * ih_z = ih + d_mt;
+    const float * ih_n = ih + 2 * d_mt;
+    const float * hh_r = hh;
+    const float * hh_z = hh + d_mt;
+    const float * hh_n = hh + 2 * d_mt;
+    for (int32_t i = 0; i < d_mt; ++i) {
+        const float r = 1.0f / (1.0f + std::exp(-(ih_r[i] + hh_r[i])));
+        const float z = 1.0f / (1.0f + std::exp(-(ih_z[i] + hh_z[i])));
+        const float n = std::tanh(ih_n[i] + r * hh_n[i]);
+        h_gru[i] = (1.0f - z) * n + z * h_gru[i];
+    }
+}
+
+static bool dspine_tensor_is_htp_dev(const ggml_tensor * t) {
+    if (!t || !t->buffer) {
+        return false;
+    }
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t->buffer);
+    ggml_backend_dev_t dev = buft ? ggml_backend_buft_get_device(buft) : nullptr;
+    const char * name = dev ? ggml_backend_dev_name(dev) : nullptr;
+    return name != nullptr && std::strncmp(name, "HTP", 3) == 0;
+}
+
+static inline int32_t dspine_mt_highest_pow2(int32_t v) {
+    int32_t p = 1;
+    while (p <= v / 2) {
+        p <<= 1;
+    }
+    return (v >= 1) ? p : 0;
+}
+
+static inline int32_t dspine_mt_cache_set_idx(int32_t local_id, int32_t n_sets) {
+    uint32_t h = (uint32_t) local_id * 2654435761u;
+    h ^= h >> 16;
+    return (int32_t) (h & (uint32_t) (n_sets - 1));
+}
+
+static bool dspine_mt_lm_cache_prepare(
+        llama_dspine_step_state::mt_lm_cache_state & c,
+        const ggml_tensor                          * lm_head_t,
+        size_t                                       row_bytes,
+        bool                                         has_shortlist) {
+    if (c.tensor == lm_head_t &&
+        c.buffer == lm_head_t->buffer &&
+        c.data == lm_head_t->data &&
+        c.extra == lm_head_t->extra &&
+        c.type == lm_head_t->type &&
+        c.ne0 == lm_head_t->ne[0] &&
+        c.ne1 == lm_head_t->ne[1] &&
+        c.has_shortlist == has_shortlist &&
+        c.row_bytes == row_bytes) {
+        return !c.tags.empty();
+    }
+
+    // Bound host cache strictly <= 6 MiB (e.g. 4096 rows for IQ2_NL/IQ3_NL/Q3_K/Q4_0 = 2.5-4.5 MiB)
+    constexpr size_t k_max_cache_bytes = 6u * 1024u * 1024u;
+    const size_t row_stride = (row_bytes + 63u) & ~size_t(63u);
+    const int32_t max_slots = (row_stride > 0 && row_stride <= k_max_cache_bytes)
+            ? (int32_t) std::min<size_t>(4096u, k_max_cache_bytes / row_stride)
+            : 0;
+
+    c.tensor        = lm_head_t;
+    c.buffer        = lm_head_t->buffer;
+    c.data          = lm_head_t->data;
+    c.extra         = lm_head_t->extra;
+    c.type          = lm_head_t->type;
+    c.ne0           = lm_head_t->ne[0];
+    c.ne1           = lm_head_t->ne[1];
+    c.has_shortlist = has_shortlist;
+    c.row_bytes     = row_bytes;
+    c.row_stride    = row_stride;
+    c.cur_epoch     = 0;
+    c.hits          = 0;
+    c.misses        = 0;
+
+    if (max_slots <= 0 || lm_head_t->ne[1] <= 0) {
+        c.n_prefix = 0;
+        c.n_sets   = 0;
+        c.tags.clear();
+        c.set_lru.clear();
+        c.rows.clear();
+        c.slot_epoch.clear();
+        return false;
+    }
+
+    if (lm_head_t->ne[1] <= (int64_t) max_slots) {
+        c.n_prefix = (int32_t) lm_head_t->ne[1];
+        c.n_sets   = 0;
+    } else if (has_shortlist && max_slots >= 4) {
+        c.n_prefix = std::min<int32_t>(2048, dspine_mt_highest_pow2(max_slots / 2));
+        c.n_sets   = dspine_mt_highest_pow2((max_slots - c.n_prefix) / 2);
+    } else {
+        c.n_prefix = 0;
+        c.n_sets   = dspine_mt_highest_pow2(max_slots / 2);
+    }
+
+    const int32_t total_slots = c.n_prefix + 2 * c.n_sets;
+    c.tags.assign((size_t) total_slots, -1);
+    c.set_lru.assign((size_t) c.n_sets, 0u);
+    c.rows.resize((size_t) total_slots * row_stride);
+    c.slot_epoch.assign((size_t) total_slots, 0u);
+    return total_slots > 0;
+}
+
+static inline int32_t dspine_mt_cache_find(
+        llama_dspine_step_state::mt_lm_cache_state & c,
+        int32_t                                      local_id) {
+    if (local_id < c.n_prefix) {
+        return (c.tags[local_id] == local_id) ? local_id : -1;
+    }
+    if (c.n_sets <= 0) {
+        return -1;
+    }
+    const int32_t s     = dspine_mt_cache_set_idx(local_id, c.n_sets);
+    const int32_t slot0 = c.n_prefix + (s << 1);
+    if (c.tags[slot0] == local_id) {
+        c.set_lru[s] = 1u;
+        return slot0;
+    }
+    if (c.tags[slot0 + 1] == local_id) {
+        c.set_lru[s] = 0u;
+        return slot0 + 1;
+    }
+    return -1;
+}
+
+// Exact CLSM-DFlash MiniTail-GRU + Zero-Copy lm_head Top-K Candidate Reranker.
+// Supports both Pure MiniTail (markov_rank == 0, 0 MiB Markov RAM) and Hybrid MiniTail + Markov
+// (markov_rank > 0 when selector_predecessor/successor/hidden are also loaded).
+bool dspine_run_minitail_walk(
+        const llama_model       & model,
+        const llama_model       * model_tgt,
+        llama_dspine_step_state & st,
+        int32_t                   n_threads,
+        int32_t                   n_prop,
+        int32_t                   n_walk,
+        int32_t                   top_k,
+        int32_t                   markov_rank,
+        const int32_t           * shortlist,
+        int64_t                   n_shortlist,
+        int32_t                   anc_tok,
+        int32_t                 * out_tokens,
+        float                   * out_probs) {
+    const auto & ds = model.dspine;
+    const int32_t H    = (int32_t) model.hparams.n_embd;
+    const int32_t d_mt = (int32_t) model.hparams.dspine_minitail_dim;
+
+    if (n_prop <= 0 || n_walk <= 0 || n_walk > n_prop || top_k <= 0 || d_mt <= 0 || H <= 0) {
+        return false;
+    }
+    if (model_tgt == nullptr || model_tgt->tok_embd == nullptr) {
+        return false;
+    }
+    const ggml_tensor * tok_embd_t = model_tgt->tok_embd;
+    const ggml_tensor * lm_head_t  = (model.output != nullptr) ? model.output : model_tgt->output;
+    if (lm_head_t == nullptr || tok_embd_t->ne[0] != H || lm_head_t->ne[0] != H) {
+        return false;
+    }
+    if (st.sel_cand.size() < (size_t) n_prop * (size_t) top_k ||
+        st.sel_unary.size() < (size_t) n_prop * (size_t) top_k ||
+        st.mt_h_raw.size() < (size_t) n_prop * (size_t) H) {
+        return false;
+    }
+    if (!dspine_host_table_readable(ds.minitail_h_proj) ||
+        !dspine_host_table_readable(ds.minitail_emb_proj) ||
+        !dspine_host_table_readable(ds.minitail_in_norm) ||
+        !dspine_host_table_readable(ds.minitail_gru_ih_w) ||
+        !dspine_host_table_readable(ds.minitail_gru_ih_b) ||
+        !dspine_host_table_readable(ds.minitail_gru_hh_w) ||
+        !dspine_host_table_readable(ds.minitail_gru_hh_b) ||
+        !dspine_host_table_readable(ds.minitail_out_norm) ||
+        !dspine_host_table_readable(ds.minitail_out_proj) ||
+        !dspine_host_table_readable(ds.minitail_alpha)) {
+        return false;
+    }
+    if (ds.minitail_h_proj->ne[0] != H || ds.minitail_h_proj->ne[1] != d_mt ||
+        ds.minitail_emb_proj->ne[0] != H || ds.minitail_emb_proj->ne[1] != d_mt ||
+        ds.minitail_in_norm->ne[0] != d_mt ||
+        ds.minitail_gru_ih_w->ne[0] != d_mt || ds.minitail_gru_ih_w->ne[1] != 3 * d_mt ||
+        ds.minitail_gru_ih_b->ne[0] != 3 * d_mt ||
+        ds.minitail_gru_hh_w->ne[0] != d_mt || ds.minitail_gru_hh_w->ne[1] != 3 * d_mt ||
+        ds.minitail_gru_hh_b->ne[0] != 3 * d_mt ||
+        ds.minitail_out_norm->ne[0] != d_mt ||
+        ds.minitail_out_proj->ne[0] != d_mt || ds.minitail_out_proj->ne[1] != H ||
+        ds.minitail_alpha->ne[0] < 1) {
+        return false;
+    }
+
+    // Optional Hybrid Markov selector setup
+    const bool use_hybrid_markov = (markov_rank > 0 &&
+            model.dflash_selector_prev != nullptr &&
+            model.dflash_selector_next != nullptr &&
+            st.sel_gate.size() >= (size_t) n_prop * (size_t) markov_rank);
+    const ggml_tensor * prev_t  = use_hybrid_markov ? model.dflash_selector_prev  : nullptr;
+    const ggml_tensor * next_t  = use_hybrid_markov ? model.dflash_selector_next  : nullptr;
+    const ggml_tensor * decay_t = use_hybrid_markov ? model.dflash_selector_decay : nullptr;
+    const float * decay_ptr   = nullptr;
+    const float * one_m_d_ptr = nullptr;
+    if (use_hybrid_markov) {
+        if (!dspine_host_table_readable(prev_t) || !dspine_host_table_readable(next_t) ||
+            prev_t->ne[0] != markov_rank || next_t->ne[0] != markov_rank) {
+            return false;
+        }
+        st.sel_prev_buf.resize(markov_rank);
+        st.sel_next_buf.resize(markov_rank);
+        st.sel_cond_buf.resize(markov_rank);
+        if (decay_t != nullptr) {
+            if (!dspine_host_table_readable(decay_t) || decay_t->ne[0] != markov_rank) {
+                return false;
+            }
+            if (st.sel_decay_cached_tensor != decay_t || (int32_t) st.sel_decay_buf.size() != markov_rank) {
+                const float * logit_f32 = dspine_dequant_row(decay_t, 0, st.sel_prev_buf);
+                st.sel_decay_buf.resize(markov_rank);
+                st.sel_one_m_decay_buf.resize(markov_rank);
+                for (int32_t d = 0; d < markov_rank; ++d) {
+                    const float dec = 1.0f / (1.0f + std::exp(-logit_f32[d]));
+                    st.sel_decay_buf[d]       = dec;
+                    st.sel_one_m_decay_buf[d] = 1.0f - dec;
+                }
+                st.sel_decay_cached_tensor = decay_t;
+            }
+            st.sel_prefix_state_buf.resize(markov_rank);
+            decay_ptr   = st.sel_decay_buf.data();
+            one_m_d_ptr = st.sel_one_m_decay_buf.data();
+        }
+    }
+
+    // Prepare MiniTail scratch buffers (zero per-step reallocations after first call)
+    st.mt_h_proj_all.resize((size_t) n_walk * (size_t) d_mt);
+    st.mt_emb_buf.resize((size_t) H);
+    st.mt_emb_proj_buf.resize((size_t) d_mt);
+    st.mt_x_buf.resize((size_t) d_mt);
+    st.mt_gru_h.assign((size_t) d_mt, 0.0f);
+    st.mt_gru_ih.resize((size_t) (3 * d_mt));
+    st.mt_gru_hh.resize((size_t) (3 * d_mt));
+    st.mt_h_norm.resize((size_t) d_mt);
+    st.mt_u_buf.resize((size_t) H);
+    st.mt_lm_f32_buf.resize((size_t) H);
+    st.sel_scores_buf.resize((size_t) top_k);
+    st.sel_cands_buf.resize((size_t) top_k);
+    st.mt_local_cands_buf.resize((size_t) top_k);
+    st.mt_lm_row_ptrs.resize((size_t) top_k);
+
+    const bool tok_embd_host = dspine_host_table_readable(tok_embd_t);
+    const size_t tok_embd_row_bytes = ggml_row_size(tok_embd_t->type, H);
+    const auto * tok_embd_traits = ggml_get_type_traits(tok_embd_t->type);
+    if (!tok_embd_host) {
+        if (dspine_tensor_is_opaque_repack(tok_embd_t)) {
+            LLAMA_LOG_ERROR("%s: target token_embd is in opaque CPU_REPACK buffer (get_tensor unsupported)\n", __func__);
+            return false;
+        }
+        if (tok_embd_t->type != GGML_TYPE_F32 && (tok_embd_traits == nullptr || tok_embd_traits->to_float == nullptr)) {
+            return false;
+        }
+        st.mt_emb_raw_buf.resize(tok_embd_row_bytes);
+    }
+
+    const bool lm_host = dspine_host_table_readable(lm_head_t);
+    const size_t lm_row_bytes = ggml_row_size(lm_head_t->type, H);
+    const auto * lm_traits = ggml_get_type_traits(lm_head_t->type);
+    const auto * lm_tc     = ggml_get_type_traits_cpu(lm_head_t->type);
+    const bool lm_use_vecdot = (lm_tc != nullptr && lm_tc->vec_dot != nullptr &&
+            (lm_tc->vec_dot_type == GGML_TYPE_F32 ||
+             (ggml_get_type_traits_cpu(lm_tc->vec_dot_type) != nullptr &&
+              ggml_get_type_traits_cpu(lm_tc->vec_dot_type)->from_float != nullptr)));
+    if (!lm_use_vecdot && lm_head_t->type != GGML_TYPE_F32 && (lm_traits == nullptr || lm_traits->to_float == nullptr)) {
+        return false;
+    }
+    if (!lm_host) {
+        if (dspine_tensor_is_opaque_repack(lm_head_t)) {
+            LLAMA_LOG_ERROR("%s: lm_head '%s' is in opaque CPU_REPACK buffer (get_tensor unsupported)\n",
+                    __func__, lm_head_t->name);
+            return false;
+        }
+        st.mt_lm_row_buf.resize(lm_row_bytes);
+    }
+
+    // Read small F32 norm/bias/alpha tensors directly (zero-copy when F32)
+    std::vector<float> tmp_scalar;
+    const float * in_norm_w  = (ds.minitail_in_norm->type == GGML_TYPE_F32)
+            ? reinterpret_cast<const float *>(ds.minitail_in_norm->data)
+            : dspine_dequant_row(ds.minitail_in_norm, 0, st.mt_x_buf);
+    const float * out_norm_w = (ds.minitail_out_norm->type == GGML_TYPE_F32)
+            ? reinterpret_cast<const float *>(ds.minitail_out_norm->data)
+            : dspine_dequant_row(ds.minitail_out_norm, 0, st.mt_h_norm);
+    const float * gru_ih_b   = (ds.minitail_gru_ih_b->type == GGML_TYPE_F32)
+            ? reinterpret_cast<const float *>(ds.minitail_gru_ih_b->data)
+            : dspine_dequant_row(ds.minitail_gru_ih_b, 0, st.mt_gru_ih);
+    const float * gru_hh_b   = (ds.minitail_gru_hh_b->type == GGML_TYPE_F32)
+            ? reinterpret_cast<const float *>(ds.minitail_gru_hh_b->data)
+            : dspine_dequant_row(ds.minitail_gru_hh_b, 0, st.mt_gru_hh);
+    float alpha = 0.0f;
+    if (ds.minitail_alpha->type == GGML_TYPE_F32) {
+        alpha = *reinterpret_cast<const float *>(ds.minitail_alpha->data);
+    } else {
+        tmp_scalar.resize((size_t) ds.minitail_alpha->ne[0]);
+        alpha = dspine_dequant_row(ds.minitail_alpha, 0, tmp_scalar)[0];
+    }
+    // Materialize non-F32 norms/biases into dedicated storage if needed (rare; contract requires F32)
+    std::vector<float> in_norm_copy, out_norm_copy, ih_b_copy, hh_b_copy;
+    if (ds.minitail_in_norm->type != GGML_TYPE_F32)  { in_norm_copy.assign(in_norm_w, in_norm_w + d_mt);       in_norm_w  = in_norm_copy.data(); }
+    if (ds.minitail_out_norm->type != GGML_TYPE_F32) { out_norm_copy.assign(out_norm_w, out_norm_w + d_mt);    out_norm_w = out_norm_copy.data(); }
+    if (ds.minitail_gru_ih_b->type != GGML_TYPE_F32) { ih_b_copy.assign(gru_ih_b, gru_ih_b + 3 * d_mt);        gru_ih_b   = ih_b_copy.data(); }
+    if (ds.minitail_gru_hh_b->type != GGML_TYPE_F32) { hh_b_copy.assign(gru_hh_b, gru_hh_b + 3 * d_mt);        gru_hh_b   = hh_b_copy.data(); }
+
+    // Wake persistent MiniTail micro-pool once for this walk (sleeps immediately on RAII exit)
+    const int32_t mt_threads = (st.env_cfg.mt_threads_ovr > 0)
+            ? st.env_cfg.mt_threads_ovr
+            : ((d_mt >= 256) ? std::clamp<int32_t>(n_threads, 1, 4) : 1);
+    dspine_mt_walk_guard mt_pool_guard(st, mt_threads);
+
+    // 0. If lm_head resides on a non-host backend (e.g. HTP0 tiled), prepare bounded host raw-row
+    // cache and upfront-deduplicate + parallel-unpack all unique cache misses across all n_walk slots.
+    // All candidate local_ids in st.sel_cand[0 .. n_walk*top_k - 1] are already fixed from Pass-1.
+    const bool use_lm_cache = !lm_host && st.env_cfg.mt_lm_cache &&
+            dspine_mt_lm_cache_prepare(st.mt_lm_cache, lm_head_t, lm_row_bytes, shortlist != nullptr);
+    const bool prof_mt = st.env_cfg.profile_sel;
+    if (use_lm_cache) {
+        const int64_t t_get0 = prof_mt ? ggml_time_us() : 0;
+        const int32_t total_cands = n_walk * top_k;
+        // Validate all candidate indices up front before mutating any cache tags
+        for (int32_t i = 0; i < total_cands; ++i) {
+            const int32_t local_id = st.sel_cand[i];
+            if (local_id < 0 || local_id >= lm_head_t->ne[1]) {
+                return false;
+            }
+            if (shortlist != nullptr && local_id >= n_shortlist) {
+                return false;
+            }
+        }
+        auto & c = st.mt_lm_cache;
+        if (++c.cur_epoch == 0u) {
+            std::fill(c.slot_epoch.begin(), c.slot_epoch.end(), 0u);
+            c.cur_epoch = 1u;
+        }
+        const uint32_t epoch = c.cur_epoch;
+        c.step_miss_ids.clear();
+        c.step_miss_slots.clear();
+        for (int32_t i = 0; i < total_cands; ++i) {
+            const int32_t local_id = st.sel_cand[i];
+            const int32_t hit_slot = dspine_mt_cache_find(c, local_id);
+            if (hit_slot >= 0) {
+                c.slot_epoch[hit_slot] = epoch;
+                c.hits += 1;
+                continue;
+            }
+            c.misses += 1;
+            int32_t target_slot = -1;
+            if (local_id < c.n_prefix) {
+                target_slot = local_id;
+            } else if (c.n_sets > 0) {
+                const int32_t s      = dspine_mt_cache_set_idx(local_id, c.n_sets);
+                const int32_t slot0  = c.n_prefix + (s << 1);
+                const uint8_t victim = c.set_lru[s];
+                if (c.slot_epoch[slot0 + victim] != epoch) {
+                    target_slot  = slot0 + victim;
+                    c.set_lru[s] = victim ^ 1u;
+                } else if (c.slot_epoch[slot0 + (victim ^ 1u)] != epoch) {
+                    target_slot  = slot0 + (victim ^ 1u);
+                }
+            }
+            if (target_slot >= 0) {
+                // Claim slot immediately so duplicates later in this step hit dspine_mt_cache_find
+                c.tags[target_slot]       = local_id;
+                c.slot_epoch[target_slot] = epoch;
+                c.step_miss_ids.push_back(local_id);
+                c.step_miss_slots.push_back(target_slot);
+            }
+        }
+
+        const int32_t n_miss = (int32_t) c.step_miss_ids.size();
+        if (n_miss > 0) {
+            const bool lm_is_htp = dspine_tensor_is_htp_dev(lm_head_t);
+            auto unpack_range = [&](int32_t i0, int32_t i1) {
+                for (int32_t i = i0; i < i1; ++i) {
+                    const int32_t lid  = c.step_miss_ids[i];
+                    const int32_t slot = c.step_miss_slots[i];
+                    ggml_backend_tensor_get(lm_head_t,
+                            c.rows.data() + (size_t) slot * c.row_stride,
+                            (size_t) lid * lm_row_bytes, lm_row_bytes);
+                }
+            };
+            if (lm_is_htp && n_miss >= 4) {
+                mt_pool_guard.parallel_items(n_miss, 4, 2, unpack_range);
+            } else {
+                unpack_range(0, n_miss);
+            }
+        }
+        if (prof_mt) {
+            st.mt_lm_get_us += ggml_time_us() - t_get0;
+        }
+    }
+
+    // 1. Pre-compute h_proj(h_raw[0..n_walk-1]) in ONE streaming pass over minitail.h_proj.weight
+    dspine_mt_matvec_batch(st.mt_h_proj_all.data(), ds.minitail_h_proj, st.mt_h_raw.data(), n_walk, st.mt_q_buf, st.mt_lm_f32_buf, &mt_pool_guard);
+
+    const uint8_t * lm_base = lm_host ? (const uint8_t *) lm_head_t->data : nullptr;
+    const size_t    lm_nb1  = lm_head_t->nb[1];
+
+    const uint8_t * next_base = use_hybrid_markov ? (const uint8_t *) next_t->data : nullptr;
+    const size_t    next_nb1  = use_hybrid_markov ? next_t->nb[1] : 0;
+#if defined(__aarch64__)
+    const uint8_t * prev_base = use_hybrid_markov ? (const uint8_t *) prev_t->data : nullptr;
+    const size_t    prev_nb1  = use_hybrid_markov ? prev_t->nb[1] : 0;
+    const bool prev_fast_q4_0 = use_hybrid_markov && (prev_t->type == GGML_TYPE_Q4_0) && ((markov_rank & 31) == 0);
+    const bool prev_fast_q8_0 = use_hybrid_markov && (prev_t->type == GGML_TYPE_Q8_0) && ((markov_rank & 31) == 0);
+    const bool next_fast_q4_0 = use_hybrid_markov && (next_t->type == GGML_TYPE_Q4_0) && ((markov_rank & 31) == 0);
+    const bool next_fast_q8_0 = use_hybrid_markov && (next_t->type == GGML_TYPE_Q8_0) && ((markov_rank & 31) == 0);
+#endif
+
+    int32_t pred_tok = anc_tok;
+    for (int32_t pos = 0; pos < n_walk; ++pos) {
+        if (pred_tok < 0 || pred_tok >= tok_embd_t->ne[1]) {
+            return false;
+        }
+        if (use_hybrid_markov && pred_tok >= prev_t->ne[1]) {
+            return false;
+        }
+
+        const int32_t * cand_row  = st.sel_cand .data() + (size_t) pos * (size_t) top_k;
+        const float   * unary_row = st.sel_unary.data() + (size_t) pos * (size_t) top_k;
+
+        for (int32_t k = 0; k < top_k; ++k) {
+            const int32_t local_id = cand_row[k];
+            if (local_id < 0 || local_id >= lm_head_t->ne[1]) {
+                return false;
+            }
+            int32_t tok_id = local_id;
+            if (shortlist != nullptr) {
+                if (local_id >= n_shortlist) {
+                    return false;
+                }
+                tok_id = shortlist[local_id];
+            }
+            if (use_hybrid_markov && (tok_id < 0 || tok_id >= next_t->ne[1])) {
+                return false;
+            }
+            st.mt_local_cands_buf[k] = local_id;
+            st.sel_cands_buf[k]      = tok_id;
+        }
+
+        // 2. Read target token embedding e_prev = tok_embd[t_prev] (zero-copy / on-the-fly dequant)
+        const float * e_prev = nullptr;
+        if (pos == 0 && st.use_host_embd && pred_tok == anc_tok && st.anc_embd_host.size() == (size_t) H) {
+            e_prev = st.anc_embd_host.data();
+        } else if (tok_embd_host) {
+            e_prev = dspine_dequant_row(tok_embd_t, pred_tok, st.mt_emb_buf);
+        } else {
+            ggml_backend_tensor_get(tok_embd_t, st.mt_emb_raw_buf.data(), (size_t) pred_tok * tok_embd_row_bytes, tok_embd_row_bytes);
+            if (tok_embd_t->type == GGML_TYPE_F32) {
+                e_prev = reinterpret_cast<const float *>(st.mt_emb_raw_buf.data());
+            } else {
+                tok_embd_traits->to_float(st.mt_emb_raw_buf.data(), st.mt_emb_buf.data(), H);
+                e_prev = st.mt_emb_buf.data();
+            }
+        }
+
+        // 3. x_s = rmsnorm(h_proj(h_raw[pos]) + emb_proj(e_prev), in_norm.weight, eps=1e-6)
+        dspine_mt_matvec(st.mt_emb_proj_buf.data(), ds.minitail_emb_proj, e_prev, nullptr, st.mt_q_buf, st.mt_lm_f32_buf, &mt_pool_guard);
+        const float * h_proj_s = st.mt_h_proj_all.data() + (size_t) pos * (size_t) d_mt;
+        dspine_mt_rmsnorm_add(st.mt_x_buf.data(), h_proj_s, st.mt_emb_proj_buf.data(), in_norm_w, d_mt);
+
+        // 4. Standard PyTorch nn.GRUCell(d_mt, d_mt) step (gate order [r, z, n])
+        dspine_mt_matvec(st.mt_gru_ih.data(), ds.minitail_gru_ih_w, st.mt_x_buf.data(), gru_ih_b, st.mt_q_buf, st.mt_lm_f32_buf, &mt_pool_guard);
+        const float * hh_ptr = gru_hh_b;
+        if (pos > 0) {
+            dspine_mt_matvec(st.mt_gru_hh.data(), ds.minitail_gru_hh_w, st.mt_gru_h.data(), gru_hh_b, st.mt_q_buf, st.mt_lm_f32_buf, &mt_pool_guard);
+            hh_ptr = st.mt_gru_hh.data();
+        }
+        dspine_mt_gru_cell_step(st.mt_gru_h.data(), st.mt_gru_ih.data(), hh_ptr, d_mt);
+
+        // 5. u_s = out_proj(rmsnorm(h_gru_s, out_norm.weight, eps=1e-6))
+        dspine_mt_rmsnorm(st.mt_h_norm.data(), st.mt_gru_h.data(), out_norm_w, d_mt);
+        dspine_mt_matvec(st.mt_u_buf.data(), ds.minitail_out_proj, st.mt_h_norm.data(), nullptr, st.mt_q_buf, st.mt_lm_f32_buf, &mt_pool_guard);
+
+        // 6. Optional Hybrid Markov conditioning vector for slot pos
+        if (use_hybrid_markov) {
+            const float * gate_row = st.sel_gate.data() + (size_t) pos * (size_t) markov_rank;
+            if (decay_ptr != nullptr) {
+                float * pstate = st.sel_prefix_state_buf.data();
+#if defined(__aarch64__)
+                if (prev_fast_q4_0) {
+                    if (pos == 0) {
+                        dspine_sel_prefix_init_q4_0_f32(pstate, st.sel_cond_buf.data(), prev_base + (size_t) pred_tok * prev_nb1, gate_row, markov_rank);
+                    } else {
+                        dspine_sel_prefix_step_q4_0_f32(pstate, st.sel_cond_buf.data(), prev_base + (size_t) pred_tok * prev_nb1, decay_ptr, one_m_d_ptr, gate_row, markov_rank);
+                    }
+                } else if (prev_fast_q8_0) {
+                    if (pos == 0) {
+                        dspine_sel_prefix_init_q8_0_f32(pstate, st.sel_cond_buf.data(), prev_base + (size_t) pred_tok * prev_nb1, gate_row, markov_rank);
+                    } else {
+                        dspine_sel_prefix_step_q8_0_f32(pstate, st.sel_cond_buf.data(), prev_base + (size_t) pred_tok * prev_nb1, decay_ptr, one_m_d_ptr, gate_row, markov_rank);
+                    }
+                } else {
+                    const float * prev_f32 = dspine_dequant_row(prev_t, pred_tok, st.sel_prev_buf);
+                    if (pos == 0) {
+                        for (int32_t d = 0; d < markov_rank; ++d) {
+                            pstate[d] = prev_f32[d];
+                            st.sel_cond_buf[d] = prev_f32[d] * gate_row[d];
+                        }
+                    } else {
+                        for (int32_t d = 0; d < markov_rank; ++d) {
+                            const float s_val = (decay_ptr[d] * pstate[d]) + (one_m_d_ptr[d] * prev_f32[d]);
+                            pstate[d] = s_val;
+                            st.sel_cond_buf[d] = s_val * gate_row[d];
+                        }
+                    }
+                }
+#else
+                const float * prev_f32 = dspine_dequant_row(prev_t, pred_tok, st.sel_prev_buf);
+                if (pos == 0) {
+                    for (int32_t d = 0; d < markov_rank; ++d) {
+                        pstate[d] = prev_f32[d];
+                        st.sel_cond_buf[d] = prev_f32[d] * gate_row[d];
+                    }
+                } else {
+                    for (int32_t d = 0; d < markov_rank; ++d) {
+                        const float s_val = (decay_ptr[d] * pstate[d]) + (one_m_d_ptr[d] * prev_f32[d]);
+                        pstate[d] = s_val;
+                        st.sel_cond_buf[d] = s_val * gate_row[d];
+                    }
+                }
+#endif
+            } else {
+#if defined(__aarch64__)
+                if (prev_fast_q4_0) {
+                    dspine_sel_mul_q4_0_f32(st.sel_cond_buf.data(), prev_base + (size_t) pred_tok * prev_nb1, gate_row, markov_rank);
+                } else if (prev_fast_q8_0) {
+                    dspine_sel_mul_q8_0_f32(st.sel_cond_buf.data(), prev_base + (size_t) pred_tok * prev_nb1, gate_row, markov_rank);
+                } else {
+                    const float * prev_f32 = dspine_dequant_row(prev_t, pred_tok, st.sel_prev_buf);
+                    for (int32_t d = 0; d < markov_rank; ++d) {
+                        st.sel_cond_buf[d] = prev_f32[d] * gate_row[d];
+                    }
+                }
+#else
+                const float * prev_f32 = dspine_dequant_row(prev_t, pred_tok, st.sel_prev_buf);
+                for (int32_t d = 0; d < markov_rank; ++d) {
+                    st.sel_cond_buf[d] = prev_f32[d] * gate_row[d];
+                }
+#endif
+            }
+        }
+
+        // 7. Quantize u_s ONCE for lm_head vec_dot and rerank all top_k candidates
+        const int64_t t_dot0 = prof_mt ? ggml_time_us() : 0;
+        const void * u_q_ptr = nullptr;
+        if (lm_use_vecdot) {
+            const ggml_type vtype = lm_tc->vec_dot_type;
+            if (vtype == GGML_TYPE_F32) {
+                u_q_ptr = (const void *) st.mt_u_buf.data();
+            } else {
+                const size_t q_bytes = ggml_row_size(vtype, H);
+                st.mt_q_buf.resize(q_bytes);
+                ggml_get_type_traits_cpu(vtype)->from_float(st.mt_u_buf.data(), st.mt_q_buf.data(), H);
+                u_q_ptr = st.mt_q_buf.data();
+            }
+        }
+
+        bool all_rows_ready = lm_host || use_lm_cache;
+        if (lm_host) {
+            for (int32_t k = 0; k < top_k; ++k) {
+                st.mt_lm_row_ptrs[k] = lm_base + (size_t) st.mt_local_cands_buf[k] * lm_nb1;
+            }
+        } else if (use_lm_cache) {
+            auto & c = st.mt_lm_cache;
+            for (int32_t k = 0; k < top_k; ++k) {
+                const int32_t slot = dspine_mt_cache_find(c, st.mt_local_cands_buf[k]);
+                if (slot >= 0) {
+                    st.mt_lm_row_ptrs[k] = c.rows.data() + (size_t) slot * c.row_stride;
+                } else {
+                    st.mt_lm_row_ptrs[k] = nullptr;
+                    all_rows_ready = false;
+                }
+            }
+        }
+
+        const bool parallel_cand_dot = all_rows_ready && lm_use_vecdot && !use_hybrid_markov && top_k >= 16;
+        int64_t slot_fallback_get_us = 0;
+        if (parallel_cand_dot) {
+            const ggml_vec_dot_t dot_fn = lm_tc->vec_dot;
+            const uint8_t * const * row_ptrs = st.mt_lm_row_ptrs.data();
+            mt_pool_guard.parallel_items(top_k, 16, 8, [&](int32_t k0, int32_t k1) {
+                for (int32_t k = k0; k < k1; ++k) {
+                    if (k + 2 < k1) {
+                        dspine_sel_prefetch_row(row_ptrs[k + 2], lm_row_bytes);
+                    }
+                    float mt_dot = 0.0f;
+                    dot_fn(H, &mt_dot, 0, row_ptrs[k], 0, u_q_ptr, 0, 1);
+                    st.sel_scores_buf[k] = unary_row[k] + alpha * mt_dot;
+                }
+            });
+        } else {
+            if (all_rows_ready) {
+                for (int32_t k = 0; k < top_k && k < 3; ++k) {
+                    dspine_sel_prefetch_row(st.mt_lm_row_ptrs[k], lm_row_bytes);
+                }
+            }
+            if (use_hybrid_markov) {
+                for (int32_t k = 0; k < top_k && k < 3; ++k) {
+                    dspine_sel_prefetch_row(next_base + (size_t) st.sel_cands_buf[k] * next_nb1, next_nb1);
+                }
+            }
+
+            for (int32_t k = 0; k < top_k; ++k) {
+                const int32_t local_id = st.mt_local_cands_buf[k];
+                const int32_t tok_id   = st.sel_cands_buf[k];
+
+                const uint8_t * lm_row_ptr = nullptr;
+                if (lm_host) {
+                    if (k + 3 < top_k) {
+                        dspine_sel_prefetch_row(st.mt_lm_row_ptrs[k + 3], lm_row_bytes);
+                    }
+                    lm_row_ptr = st.mt_lm_row_ptrs[k];
+                } else if (use_lm_cache && st.mt_lm_row_ptrs[k] != nullptr) {
+                    if (k + 3 < top_k && st.mt_lm_row_ptrs[k + 3] != nullptr) {
+                        dspine_sel_prefetch_row(st.mt_lm_row_ptrs[k + 3], lm_row_bytes);
+                    }
+                    lm_row_ptr = st.mt_lm_row_ptrs[k];
+                } else {
+                    const int64_t t_g0 = prof_mt ? ggml_time_us() : 0;
+                    ggml_backend_tensor_get(lm_head_t, st.mt_lm_row_buf.data(), (size_t) local_id * lm_row_bytes, lm_row_bytes);
+                    if (prof_mt) {
+                        const int64_t dt_g = ggml_time_us() - t_g0;
+                        st.mt_lm_get_us      += dt_g;
+                        slot_fallback_get_us += dt_g;
+                    }
+                    lm_row_ptr = st.mt_lm_row_buf.data();
+                }
+
+                float mt_dot = 0.0f;
+                if (lm_use_vecdot) {
+                    lm_tc->vec_dot(H, &mt_dot, 0, lm_row_ptr, 0, u_q_ptr, 0, 1);
+                } else {
+                    const float * lm_f32 = nullptr;
+                    if (lm_head_t->type == GGML_TYPE_F32) {
+                        lm_f32 = reinterpret_cast<const float *>(lm_row_ptr);
+                    } else {
+                        lm_traits->to_float(lm_row_ptr, st.mt_lm_f32_buf.data(), H);
+                        lm_f32 = st.mt_lm_f32_buf.data();
+                    }
+                    mt_dot = dspine_sel_dot_f32(st.mt_u_buf.data(), lm_f32, H);
+                }
+
+                float sc = unary_row[k] + alpha * mt_dot;
+
+                if (use_hybrid_markov) {
+                    if (k + 3 < top_k) {
+                        dspine_sel_prefetch_row(next_base + (size_t) st.sel_cands_buf[k + 3] * next_nb1, next_nb1);
+                    }
+                    float mk_dot = 0.0f;
+#if defined(__aarch64__)
+                    if (next_fast_q4_0) {
+                        mk_dot = dspine_sel_dot_q4_0_f32(st.sel_cond_buf.data(), next_base + (size_t) tok_id * next_nb1, markov_rank);
+                    } else if (next_fast_q8_0) {
+                        mk_dot = dspine_sel_dot_q8_0_f32(st.sel_cond_buf.data(), next_base + (size_t) tok_id * next_nb1, markov_rank);
+                    } else {
+                        mk_dot = dspine_sel_dot_f32(st.sel_cond_buf.data(), dspine_dequant_row(next_t, tok_id, st.sel_next_buf), markov_rank);
+                    }
+#else
+                    mk_dot = dspine_sel_dot_f32(st.sel_cond_buf.data(), dspine_dequant_row(next_t, tok_id, st.sel_next_buf), markov_rank);
+#endif
+                    sc += mk_dot;
+                }
+
+                st.sel_scores_buf[k] = sc;
+            }
+        }
+
+        int32_t best_k = 0;
+        for (int32_t k = 1; k < top_k; ++k) {
+            if (st.sel_scores_buf[k] > st.sel_scores_buf[best_k] ||
+                (st.sel_scores_buf[k] == st.sel_scores_buf[best_k] && unary_row[k] > unary_row[best_k])) {
+                best_k = k;
+            }
+        }
+        if (prof_mt) {
+            st.mt_lm_dot_us += (ggml_time_us() - t_dot0) - slot_fallback_get_us;
+        }
+
+        pred_tok = st.sel_cands_buf[best_k];
+        out_tokens[pos] = pred_tok;
+
+        if (out_probs != nullptr) {
+            const float max_sc = st.sel_scores_buf[best_k];
+            float sum_exp = 0.0f;
+            for (int32_t k = 0; k < top_k; ++k) {
+                const float diff = st.sel_scores_buf[k] - max_sc;
+                if (diff > -80.0f) {
+                    sum_exp += std::exp(diff);
+                }
+            }
+            const float p_pos = (sum_exp > 0.0f && std::isfinite(sum_exp)) ? (1.0f / sum_exp) : 1.0f;
+            out_probs[pos] = std::min(1.0f, std::max(0.0f, p_pos));
+        }
+    }
+    return true;
 }
 
 void ensure_dspine_env_loaded(llama_dspine_step_state & st) {
@@ -110,11 +2038,17 @@ void ensure_dspine_env_loaded(llama_dspine_step_state & st) {
         const long v = std::strtol(s, &end, 10);
         return (end != s && *end == '\0') ? (int32_t) v : fallback;
     };
-    st.env_cfg.tail_steps_ovr = parse_opt_int("LLAMA_DSPINE_TAIL_STEPS", -1);
-    st.env_cfg.topk_cand_ovr  = parse_opt_int("LLAMA_DSPINE_TOPK_CAND",   0);
-    st.env_cfg.no_bridge_ovr  = parse_opt_int("LLAMA_DSPINE_NO_BRIDGE",   0) != 0;
-    st.env_cfg.qsa_fa_ovr     = parse_opt_int("LLAMA_DSPINE_QSA_FA",     -1);
-    st.env_cfg.qsa_bucket     = parse_opt_int("LLAMA_DSPINE_QSA_BUCKET",  1) != 0;
+    st.env_cfg.tail_steps_ovr  = parse_opt_int("LLAMA_DSPINE_TAIL_STEPS",  -1);
+    st.env_cfg.topk_cand_ovr   = parse_opt_int("LLAMA_DSPINE_TOPK_CAND",    0);
+    st.env_cfg.no_bridge_ovr   = parse_opt_int("LLAMA_DSPINE_NO_BRIDGE",    0) != 0;
+    st.env_cfg.no_selector_ovr = parse_opt_int("LLAMA_DSPINE_NO_SELECTOR",  0) != 0;
+    st.env_cfg.no_minitail_ovr = parse_opt_int("LLAMA_DSPINE_NO_MINITAIL",  0) != 0;
+    st.env_cfg.mt_threads_ovr  = parse_opt_int("LLAMA_DSPINE_MT_THREADS",   0);
+    st.env_cfg.mt_lm_cache     = parse_opt_int("LLAMA_DSPINE_MT_LM_CACHE",  1) != 0;
+    st.env_cfg.sel_topk_ovr    = parse_opt_int("LLAMA_DSPINE_SEL_TOPK",     0);
+    st.env_cfg.qsa_fa_ovr      = parse_opt_int("LLAMA_DSPINE_QSA_FA",      -1);
+    st.env_cfg.qsa_bucket      = parse_opt_int("LLAMA_DSPINE_QSA_BUCKET",   1) != 0;
+    st.env_cfg.profile_sel     = parse_opt_int("LLAMA_DSPINE_PROFILE_SEL",  0) != 0;
 
     if (const char * env_e = std::getenv("LLAMA_DSPINE_EMB_ON_DEV")) {
         if (std::strcmp(env_e, "0") == 0 || std::strcmp(env_e, "off") == 0) {
@@ -139,96 +2073,172 @@ class llm_graph_input_dspine : public llm_graph_input_i {
 public:
     llm_graph_input_dspine(
             const llama_dspine_step_state * state,
+            int64_t n_layer,
             int64_t n_embd,
             int64_t n_prop,
             int64_t qsa_n_kv,
             int64_t qsp_nh,
             int64_t tail_nh,
             bool    use_ext_clsm,
-            bool    has_gdn_state)
+            bool    has_gdn_state,
+            bool    use_host_embd,
+            bool    valid_prev_graph,
+            int32_t qsa_rot_k_n,
+            int32_t qsa_rot_v_n)
         : state(state),
+          n_layer(n_layer),
           n_embd(n_embd),
           n_prop(n_prop),
           qsa_n_kv(qsa_n_kv),
           qsp_nh(qsp_nh),
           tail_nh(tail_nh),
           use_ext_clsm(use_ext_clsm),
-          has_gdn_state(has_gdn_state) {}
+          has_gdn_state(has_gdn_state),
+          use_host_embd(use_host_embd),
+          valid_prev_graph(valid_prev_graph),
+          qsa_rot_k_n(qsa_rot_k_n),
+          qsa_rot_v_n(qsa_rot_v_n) {}
 
     void set_input(const llama_ubatch * ubatch) override {
         GGML_UNUSED(ubatch);
         GGML_ASSERT(state != nullptr && state->active);
 
-        const int32_t anc_tok = state->anc_tok;
-        ggml_backend_tensor_set(t_anc_tok, &anc_tok, 0, sizeof(int32_t));
-
-        std::vector<int32_t> pos(n_prop);
-        for (int64_t s = 0; s < n_prop; ++s) {
-            pos[s] = state->anc_pos + (int32_t) s;
+        if (t_anc_tok != nullptr) {
+            const int32_t anc_tok = state->anc_tok;
+            ggml_backend_tensor_set(t_anc_tok, &anc_tok, 0, sizeof(int32_t));
         }
-        ggml_backend_tensor_set(t_pos, pos.data(), 0, sizeof(int32_t) * n_prop);
+        if (t_raw_e_a != nullptr) {
+            GGML_ASSERT(state->anc_embd_host.size() == (size_t) n_embd);
+            ggml_backend_tensor_set(t_raw_e_a, state->anc_embd_host.data(), 0, (size_t) n_embd * sizeof(float));
+        }
+        if (t_anc_rms != nullptr) {
+            GGML_ASSERT(state->anc_embd_host.size() == (size_t) n_embd);
+            double ss = 0.0;
+            const float * ep = state->anc_embd_host.data();
+            for (int64_t i = 0; i < n_embd; ++i) {
+                ss += (double) ep[i] * (double) ep[i];
+            }
+            const float mean_sq = std::clamp<float>((float) (ss / (double) n_embd), 1.0e-6f, 1.0e30f);
+            const float rms     = std::sqrt(mean_sq);
+            ggml_backend_tensor_set(t_anc_rms, &rms, 0, sizeof(float));
+        }
 
-        const float vp = state->valid_prev ? 1.0f : 0.0f;
-        ggml_backend_tensor_set(t_valid_prev, &vp, 0, sizeof(float));
+        buf_pos.resize((size_t) n_prop);
+        for (int64_t s = 0; s < n_prop; ++s) {
+            buf_pos[s] = state->anc_pos + (int32_t) s;
+        }
+        ggml_backend_tensor_set(t_pos, buf_pos.data(), 0, sizeof(int32_t) * n_prop);
+
+        if (t_valid_prev != nullptr) {
+            const float vp = state->valid_prev ? 1.0f : 0.0f;
+            ggml_backend_tensor_set(t_valid_prev, &vp, 0, sizeof(float));
+        }
 
         const size_t h_bytes = (size_t) n_embd * sizeof(float);
-        if (state->valid_prev && state->h_prev.size() == (size_t) n_embd) {
-            ggml_backend_tensor_set(t_h_prev, state->h_prev.data(), 0, h_bytes);
-        } else {
-            std::vector<float> z(n_embd, 0.0f);
-            ggml_backend_tensor_set(t_h_prev, z.data(), 0, h_bytes);
-        }
+        if (t_taps6 != nullptr) {
+            buf_taps6.assign((size_t) (6 * n_embd), 0.0f);
+            if (state->valid_prev) {
+                if (state->aux_prev.size() == (size_t) (5 * n_embd)) {
+                    std::memcpy(buf_taps6.data(), state->aux_prev.data(), 5 * h_bytes);
+                }
+                if (state->h_prev.size() == (size_t) n_embd) {
+                    std::memcpy(buf_taps6.data() + 5 * n_embd, state->h_prev.data(), h_bytes);
+                }
+            }
+            ggml_backend_tensor_set(t_taps6, buf_taps6.data(), 0, 6 * h_bytes);
 
-        if (state->valid_prev && state->aux_prev.size() == (size_t) (5 * n_embd)) {
-            ggml_backend_tensor_set(t_aux_prev, state->aux_prev.data(), 0, 5 * h_bytes);
+            if (t_res_ctx_5 != nullptr) {
+                GGML_ASSERT(state->layer_fusion_probs_loaded &&
+                            state->layer_fusion_probs_host.size() == (size_t) (6 * n_layer));
+                buf_res_ctx.assign((size_t) n_layer * (size_t) n_embd, 0.0f);
+                if (state->valid_prev) {
+                    for (int64_t li = 0; li < n_layer; ++li) {
+                        const float * w   = state->layer_fusion_probs_host.data() + li * 6;
+                        float *       dst = buf_res_ctx.data() + li * n_embd;
+                        const float * t0  = buf_taps6.data() + 0 * n_embd;
+                        const float * t1  = buf_taps6.data() + 1 * n_embd;
+                        const float * t2  = buf_taps6.data() + 2 * n_embd;
+                        const float * t3  = buf_taps6.data() + 3 * n_embd;
+                        const float * t4  = buf_taps6.data() + 4 * n_embd;
+                        const float * t5  = buf_taps6.data() + 5 * n_embd;
+                        const float w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3], w4 = w[4], w5 = w[5];
+                        for (int64_t j = 0; j < n_embd; ++j) {
+                            dst[j] = w0 * t0[j] + w1 * t1[j] + w2 * t2[j] + w3 * t3[j] + w4 * t4[j] + w5 * t5[j];
+                        }
+                    }
+                }
+                ggml_backend_tensor_set(t_res_ctx_5, buf_res_ctx.data(), 0, buf_res_ctx.size() * sizeof(float));
+            }
         } else {
-            std::vector<float> z(5 * n_embd, 0.0f);
-            ggml_backend_tensor_set(t_aux_prev, z.data(), 0, 5 * h_bytes);
+            if (state->valid_prev && state->h_prev.size() == (size_t) n_embd) {
+                ggml_backend_tensor_set(t_h_prev, state->h_prev.data(), 0, h_bytes);
+            } else {
+                std::vector<float> z(n_embd, 0.0f);
+                ggml_backend_tensor_set(t_h_prev, z.data(), 0, h_bytes);
+            }
+
+            if (state->valid_prev && state->aux_prev.size() == (size_t) (5 * n_embd)) {
+                ggml_backend_tensor_set(t_aux_prev, state->aux_prev.data(), 0, 5 * h_bytes);
+            } else {
+                std::vector<float> z(5 * n_embd, 0.0f);
+                ggml_backend_tensor_set(t_aux_prev, z.data(), 0, 5 * h_bytes);
+            }
         }
 
         // Pre-mask 3-token GDN boundary activations on host so invalid boundary slots are exact 0.
-        auto upload_bnd = [&](ggml_tensor * dst, const std::vector<float> & src) {
-            if (!dst) {
-                return;
-            }
-            std::vector<float> buf(3 * n_embd, 0.0f);
-            if (src.size() == (size_t) (3 * n_embd)) {
+        if (t_gdn_bnd != nullptr) {
+            buf_bnd.assign((size_t) (6 * n_embd), 0.0f);
+            if (state->gdn_bnd_34.size() == (size_t) (3 * n_embd)) {
                 for (int t = 0; t < 3; ++t) {
                     if (state->gdn_bnd_valid[t]) {
-                        std::memcpy(buf.data() + (size_t) t * n_embd,
-                                    src.data() + (size_t) t * n_embd, h_bytes);
+                        std::memcpy(buf_bnd.data() + (size_t) t * n_embd,
+                                    state->gdn_bnd_34.data() + (size_t) t * n_embd, h_bytes);
                     }
                 }
             }
-            ggml_backend_tensor_set(dst, buf.data(), 0, 3 * h_bytes);
-        };
-        upload_bnd(t_gdn_bnd_34, state->gdn_bnd_34);
-        upload_bnd(t_gdn_bnd_38, state->gdn_bnd_38);
+            if (state->gdn_bnd_38.size() == (size_t) (3 * n_embd)) {
+                for (int t = 0; t < 3; ++t) {
+                    if (state->gdn_bnd_valid[t]) {
+                        std::memcpy(buf_bnd.data() + (size_t) (3 + t) * n_embd,
+                                    state->gdn_bnd_38.data() + (size_t) t * n_embd, h_bytes);
+                    }
+                }
+            }
+            ggml_backend_tensor_set(t_gdn_bnd, buf_bnd.data(), 0, 6 * h_bytes);
+        }
 
         // QSA attention mask: [qsa_n_kv + n_prop, n_prop]
         // Active prefix [0..n_valid-1] visible (0.0f); padded bucket tail [n_valid..qsa_n_kv-1] masked (-inf);
         // in-block j <= i visible (0.0f), j > i masked (-inf).
+        // Cache host-side mask buffers when (n_valid, n_tot) is unchanged, but ALWAYS upload via
+        // ggml_backend_tensor_set because gallocr may alias/reuse input tensor memory after its last consumer.
         {
             const int64_t n_valid = std::min<int64_t>(state->qsa_n_kv, qsa_n_kv);
             const int64_t n_tot   = qsa_n_kv + n_prop;
-            std::vector<float> mask(n_tot * n_prop, 0.0f);
-            for (int64_t i = 0; i < n_prop; ++i) {
-                for (int64_t j = n_valid; j < qsa_n_kv; ++j) {
-                    mask[i * n_tot + j] = -INFINITY;
+            if (n_valid != last_mask_n_valid || n_tot != last_mask_n_tot) {
+                buf_mask.assign((size_t) (n_tot * n_prop), 0.0f);
+                for (int64_t i = 0; i < n_prop; ++i) {
+                    for (int64_t j = n_valid; j < qsa_n_kv; ++j) {
+                        buf_mask[i * n_tot + j] = -INFINITY;
+                    }
+                    for (int64_t j = i + 1; j < n_prop; ++j) {
+                        buf_mask[i * n_tot + (qsa_n_kv + j)] = -INFINITY;
+                    }
                 }
-                for (int64_t j = i + 1; j < n_prop; ++j) {
-                    mask[i * n_tot + (qsa_n_kv + j)] = -INFINITY;
+                if (t_qsa_mask_f16) {
+                    buf_mask_f16.resize(buf_mask.size());
+                    for (size_t idx = 0; idx < buf_mask.size(); ++idx) {
+                        buf_mask_f16[idx] = ggml_fp32_to_fp16(buf_mask[idx]);
+                    }
                 }
+                last_mask_n_valid = n_valid;
+                last_mask_n_tot   = n_tot;
             }
             if (t_qsa_mask) {
-                ggml_backend_tensor_set(t_qsa_mask, mask.data(), 0, mask.size() * sizeof(float));
+                ggml_backend_tensor_set(t_qsa_mask, buf_mask.data(), 0, buf_mask.size() * sizeof(float));
             }
             if (t_qsa_mask_f16) {
-                std::vector<ggml_fp16_t> mask_f16(mask.size());
-                for (size_t idx = 0; idx < mask.size(); ++idx) {
-                    mask_f16[idx] = ggml_fp32_to_fp16(mask[idx]);
-                }
-                ggml_backend_tensor_set(t_qsa_mask_f16, mask_f16.data(), 0, mask_f16.size() * sizeof(ggml_fp16_t));
+                ggml_backend_tensor_set(t_qsa_mask_f16, buf_mask_f16.data(), 0, buf_mask_f16.size() * sizeof(ggml_fp16_t));
             }
         }
 
@@ -264,7 +2274,7 @@ public:
         if (use_ext_clsm) {
             if (qsa_n_kv > 0) {
                 const size_t kv_bytes = (size_t) qsa_n_kv * 2 * 256 * sizeof(float);
-                for (int li = 0; li < 5; ++li) {
+                for (int li = 0; li < n_layer; ++li) {
                     GGML_ASSERT(state->qsa_k_ext[li] != nullptr && state->qsa_v_ext[li] != nullptr);
                     ggml_backend_tensor_set(t_qsa_k_ext[li], state->qsa_k_ext[li], 0, kv_bytes);
                     ggml_backend_tensor_set(t_qsa_v_ext[li], state->qsa_v_ext[li], 0, kv_bytes);
@@ -285,43 +2295,55 @@ public:
             }
         } else if (qsa_n_kv > 0) {
             const int64_t n_valid = std::min<int64_t>(state->qsa_n_kv, qsa_n_kv);
-            std::vector<int32_t> cells(qsa_n_kv, 0);
-            for (int li = 0; li < 5; ++li) {
+            buf_cells.resize((size_t) qsa_n_kv);
+            for (int li = 0; li < n_layer; ++li) {
                 if (t_qsa_cells[li] != nullptr) {
                     GGML_ASSERT((int64_t) state->qsa_sel_slots[li].size() >= n_valid);
                     const int32_t pad_cell = (n_valid > 0) ? state->qsa_sel_slots[li][0] : 0;
                     if (n_valid > 0) {
-                        std::memcpy(cells.data(), state->qsa_sel_slots[li].data(), (size_t) n_valid * sizeof(int32_t));
+                        std::memcpy(buf_cells.data(), state->qsa_sel_slots[li].data(), (size_t) n_valid * sizeof(int32_t));
                     }
                     for (int64_t j = n_valid; j < qsa_n_kv; ++j) {
-                        cells[j] = pad_cell;
+                        buf_cells[j] = pad_cell;
                     }
-                    ggml_backend_tensor_set(t_qsa_cells[li], cells.data(),
+                    ggml_backend_tensor_set(t_qsa_cells[li], buf_cells.data(),
                                             0, (size_t) qsa_n_kv * sizeof(int32_t));
                 }
             }
         }
 
+        if (t_gdn_slot != nullptr) {
+            const int32_t slot = std::max<int32_t>(0, state->gdn_cell);
+            ggml_backend_tensor_set(t_gdn_slot, &slot, 0, sizeof(int32_t));
+        }
         if (t_gdn_rows != nullptr) {
+            // 64 chunked rows of 8192 elems (= 128*128*32 = 524,288 elems/plane): 64x fewer
+            // GET_ROWS dispatches than 4096x128 while saturating all 8 HVX threads cleanly.
+            static constexpr int32_t k_gdn_chunk_rows = 64;
             const int32_t raw_cell = std::max<int32_t>(0, state->gdn_cell);
             const int32_t slot     = state->gdn_from_snap ? std::max<int32_t>(0, raw_cell - 1) : raw_cell;
-            const int32_t base     = slot * 4096;
-            std::vector<int32_t> rows(4096);
-            for (int32_t r = 0; r < 4096; ++r) {
+            const int32_t base     = slot * k_gdn_chunk_rows;
+            int32_t rows[k_gdn_chunk_rows];
+            for (int32_t r = 0; r < k_gdn_chunk_rows; ++r) {
                 rows[r] = base + r;
             }
-            ggml_backend_tensor_set(t_gdn_rows, rows.data(), 0, rows.size() * sizeof(int32_t));
+            ggml_backend_tensor_set(t_gdn_rows, rows, 0, sizeof(rows));
         }
     }
 
     bool can_reuse(const llm_graph_params & params) override {
         return params.dspine_active &&
+               params.dspine_valid_prev    == valid_prev_graph &&
                params.dspine_qsa_n_kv      == qsa_n_kv &&
                params.dspine_use_ext_clsm  == use_ext_clsm &&
-               params.dspine_has_gdn_state == has_gdn_state;
+               params.dspine_has_gdn_state == has_gdn_state &&
+               params.dspine_use_host_embd == use_host_embd &&
+               params.dspine_qsa_rot_k_n   == qsa_rot_k_n &&
+               params.dspine_qsa_rot_v_n   == qsa_rot_v_n;
     }
 
     const llama_dspine_step_state * state;
+    const int64_t n_layer;
     const int64_t n_embd;
     const int64_t n_prop;
     const int64_t qsa_n_kv;
@@ -329,14 +2351,21 @@ public:
     const int64_t tail_nh;
     const bool    use_ext_clsm;
     const bool    has_gdn_state;
+    const bool    use_host_embd;
+    const bool    valid_prev_graph;
+    const int32_t qsa_rot_k_n;
+    const int32_t qsa_rot_v_n;
 
-    ggml_tensor * t_anc_tok    = nullptr; // I32 [1]
+    ggml_tensor * t_anc_tok    = nullptr; // I32 [1] (when !use_host_embd)
+    ggml_tensor * t_raw_e_a    = nullptr; // F32 [n_embd, 1] (when use_host_embd)
+    ggml_tensor * t_anc_rms    = nullptr; // F32 [1] (host-computed RMS when use_host_embd)
     ggml_tensor * t_pos        = nullptr; // I32 [n_prop]
-    ggml_tensor * t_valid_prev = nullptr; // F32 [1]
+    ggml_tensor * t_valid_prev = nullptr; // F32 [1] (when !valid_prev_graph)
+    ggml_tensor * t_taps6      = nullptr; // F32 [n_embd, 6] combined [aux_prev(5), h_prev(1)]
+    ggml_tensor * t_res_ctx_5  = nullptr; // F32 [n_embd, n_layer] host-computed taps6_t @ softmax(layer_fusion_weights)
     ggml_tensor * t_h_prev     = nullptr; // F32 [n_embd, 1]
     ggml_tensor * t_aux_prev   = nullptr; // F32 [n_embd, 5]
-    ggml_tensor * t_gdn_bnd_34 = nullptr; // F32 [n_embd, 3]
-    ggml_tensor * t_gdn_bnd_38 = nullptr; // F32 [n_embd, 3]
+    ggml_tensor * t_gdn_bnd    = nullptr; // F32 [n_embd, 6] combined [bnd_34(3), bnd_38(3)]
     ggml_tensor * t_qsa_mask     = nullptr; // F32 [qsa_n_kv + n_prop, n_prop]
     ggml_tensor * t_qsa_mask_f16 = nullptr; // F16 [qsa_n_kv + n_prop, n_prop] (for FLASH_ATTN_EXT)
     ggml_tensor * t_qsp_alibi  = nullptr; // F32 [n_prop, n_prop, qsp_nh]
@@ -346,7 +2375,19 @@ public:
     std::array<ggml_tensor *, 5> t_qsa_k_ext = {}; // F32 [256, 2, qsa_n_kv]
     std::array<ggml_tensor *, 5> t_qsa_v_ext = {}; // F32 [256, 2, qsa_n_kv]
     std::array<ggml_tensor *, 2> t_gdn_s_ext = {}; // F32 [128, 128, 32, 1]
-    ggml_tensor *                t_gdn_rows  = nullptr; // I32 [4096] dynamic GDN state row indices (when n_rs > 1)
+    ggml_tensor *                t_gdn_slot  = nullptr; // I32 [1] direct runtime slot for HTP GDN
+    ggml_tensor *                t_gdn_rows  = nullptr; // I32 [64] chunked GDN state row indices (when n_rs > 1)
+
+    // Persistent scratch buffers & mask cache (zero per-step heap allocations)
+    int64_t                  last_mask_n_valid = -1;
+    int64_t                  last_mask_n_tot   = -1;
+    std::vector<int32_t>     buf_pos;
+    std::vector<float>       buf_taps6;
+    std::vector<float>       buf_res_ctx;
+    std::vector<float>       buf_bnd;
+    std::vector<float>       buf_mask;
+    std::vector<ggml_fp16_t> buf_mask_f16;
+    std::vector<int32_t>     buf_cells;
 };
 
 } // namespace
@@ -357,6 +2398,25 @@ void llama_model_dspine::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_DFLASH_BLOCK_SIZE,       hparams.dflash_block_size,       false);
     ml.get_key(LLM_KV_DFLASH_CONV_KERNEL_SIZE, hparams.dflash_conv_kernel_size, false);
     ml.get_key(LLM_KV_DFLASH_CONV_GROUP_SIZE,  hparams.dflash_conv_group_size,  false);
+    ml.get_key(LLM_KV_DFLASH_SELECTOR_RANK,    hparams.dflash_selector_rank,    false);
+    if (!ml.get_key(LLM_KV_DSPINE_SELECTOR_TOP_K, hparams.dflash_selector_top_k, false)) {
+        ml.get_key(LLM_KV_DFLASH_SELECTOR_TOP_K,  hparams.dflash_selector_top_k, false);
+    }
+
+    {
+        std::string mt_type_str;
+        if (ml.get_key(LLM_KV_DSPINE_MINITAIL_TYPE, mt_type_str, false)) {
+            if (mt_type_str == "gru") {
+                hparams.dspine_minitail_type = LLAMA_DSPINE_MINITAIL_TYPE_GRU;
+            } else if (mt_type_str.empty() || mt_type_str == "none") {
+                hparams.dspine_minitail_type = LLAMA_DSPINE_MINITAIL_TYPE_NONE;
+            } else {
+                throw std::runtime_error("Unsupported dspine.minitail.type: '" + mt_type_str + "'");
+            }
+        }
+        ml.get_key(LLM_KV_DSPINE_MINITAIL_DIM,   hparams.dspine_minitail_dim,   false);
+        ml.get_key(LLM_KV_DSPINE_MINITAIL_TOP_K, hparams.dspine_minitail_top_k, false);
+    }
 
     if (hparams.dflash_block_size == 0) {
         hparams.dflash_block_size = 8;
@@ -368,6 +2428,10 @@ void llama_model_dspine::load_arch_hparams(llama_model_loader & ml) {
         hparams.dflash_conv_group_size = 16;
     }
 
+    hparams.dspine_bridge_hops = UINT32_MAX;
+    hparams.dspine_tail_steps  = UINT32_MAX;
+    ml.get_key(LLM_KV_DSPINE_BRIDGE_HOPS,            hparams.dspine_bridge_hops,            false);
+    ml.get_key(LLM_KV_DSPINE_TAIL_STEPS,             hparams.dspine_tail_steps,             false);
     ml.get_key(LLM_KV_DSPINE_AUX_FUSION_RANK,        hparams.dspine_aux_fusion_rank,        false);
     ml.get_key(LLM_KV_DSPINE_CTX_SLOT_RANK,          hparams.dspine_ctx_slot_rank,          false);
     ml.get_key(LLM_KV_DSPINE_QSP_CORE_K,             hparams.dspine_qsp_core_k,             false);
@@ -402,9 +2466,16 @@ void llama_model_dspine::load_arch_hparams(llama_model_loader & ml) {
         throw std::runtime_error("DSpine2 per-layer target maps must match block_count");
     }
 
-    LLAMA_LOG_INFO("%s: DSpine2 block_size = %u (proposals = %u), n_layer = %u, k_sel = %u, w_loc = %u\n",
+    if (hparams.n_layer == 0 || hparams.n_layer > 5) {
+        throw std::runtime_error("DSpine2 / CLSM-DFlash supports 1..5 layers");
+    }
+
+    LLAMA_LOG_INFO("%s: DSpine2/CLSM-DFlash block_size = %u (proposals = %u), n_layer = %u, k_sel = %u, w_loc = %u, sel_rank = %u, sel_topk = %u, minitail = %s (dim=%u, top_k=%u)\n",
             __func__, hparams.dflash_block_size, hparams.dflash_block_size - 1,
-            hparams.n_layer, hparams.dspine_k_sel, hparams.dspine_w_loc);
+            hparams.n_layer, hparams.dspine_k_sel, hparams.dspine_w_loc,
+            hparams.dflash_selector_rank, hparams.dflash_selector_top_k,
+            hparams.dspine_minitail_type == LLAMA_DSPINE_MINITAIL_TYPE_GRU ? "gru" : "none",
+            hparams.dspine_minitail_dim, hparams.dspine_minitail_top_k);
 
     type = LLM_TYPE_UNKNOWN;
 }
@@ -426,7 +2497,31 @@ void llama_model_dspine::load_arch_tensors(llama_model_loader & ml) {
     const int64_t conv_kernel  = (int64_t) hparams.dflash_conv_kernel_size;
     const int64_t conv_groups  = n_embd / (int64_t) hparams.dflash_conv_group_size;
     const int64_t conv_proj_d  = 2 * conv_kernel * conv_groups;
-    const int64_t n_hops       = n_layer - 1;
+
+    // Resolve bridge hops and tail steps before create_tensor() so llama_model_base::create_tensor()
+    // can place dspine_shortlist.ids on host CPU when tail_steps == 0 (zero-overhead CLSM-DFlash path).
+    const int64_t n_hops = (hparams.dspine_bridge_hops != UINT32_MAX)
+            ? (int64_t) hparams.dspine_bridge_hops
+            : (ml.get_tensor_meta("bridge_core_ids") != nullptr ? (n_layer - 1) : 0);
+    const int64_t tail_steps = (hparams.dspine_tail_steps != UINT32_MAX)
+            ? (int64_t) hparams.dspine_tail_steps
+            : (ml.get_tensor_meta("tail_h_norm.weight") != nullptr ? n_proposals : 0);
+    hparams.dspine_bridge_hops = (uint32_t) std::max<int64_t>(0, n_hops);
+    hparams.dspine_tail_steps  = (uint32_t) std::max<int64_t>(0, tail_steps);
+
+    // Resolve MiniTail activation before creating output.weight so CPU-only runs keep output.weight
+    // in plain host CPU layout (zero-copy row dots instead of opaque CPU_REPACK).
+    const struct ggml_tensor * mt_meta = ml.get_tensor_meta("minitail.h_proj.weight");
+    if (hparams.dspine_minitail_type == LLAMA_DSPINE_MINITAIL_TYPE_GRU && mt_meta == nullptr) {
+        throw std::runtime_error("DSpine2 dspine.minitail.type='gru' requires 'minitail.h_proj.weight'");
+    }
+    std::string mt_type_kv;
+    const bool mt_type_explicit = ml.get_key(LLM_KV_DSPINE_MINITAIL_TYPE, mt_type_kv, false);
+    const bool load_minitail = (mt_meta != nullptr) &&
+            (hparams.dspine_minitail_type == LLAMA_DSPINE_MINITAIL_TYPE_GRU || !mt_type_explicit);
+    if (load_minitail) {
+        hparams.dspine_minitail_type = LLAMA_DSPINE_MINITAIL_TYPE_GRU;
+    }
 
     // Optional dedicated / shortlist Pass-1 LM head (shares target lm_head when absent)
     const struct ggml_tensor * sl_meta = ml.get_tensor_meta("dspine_shortlist.ids");
@@ -437,10 +2532,56 @@ void llama_model_dspine::load_arch_tensors(llama_model_loader & ml) {
         const int64_t n_sl = sl_meta->ne[0];
         dspine.shortlist_ids = create_tensor(tn(LLM_TENSOR_DSPINE_SHORTLIST_IDS, "ids"), { n_sl }, 0);
         output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_sl }, 0);
-        LLAMA_LOG_INFO("%s: DSpine2 shortlist Pass-1 head: %lld / %lld vocab\n", __func__,
+        LLAMA_LOG_INFO("%s: DSpine2/CLSM-DFlash shortlist Pass-1 head: %lld / %lld vocab\n", __func__,
                 (long long) n_sl, (long long) n_vocab);
     } else if (ml.get_tensor_meta("output.weight") != nullptr) {
         output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, 0);
+    }
+
+    // Optional DFlash2 rank-R Markov Selector (codebooks stay on host CPU; hidden_proj on draft device)
+    const struct ggml_tensor * sel_meta = ml.get_tensor_meta("selector_hidden.weight");
+    if (sel_meta != nullptr) {
+        if (hparams.dflash_selector_rank == 0) {
+            hparams.dflash_selector_rank = (uint32_t) sel_meta->ne[1];
+        }
+        if (hparams.dflash_selector_top_k == 0) {
+            hparams.dflash_selector_top_k = 16;
+        }
+        const int64_t sel_rank = (int64_t) hparams.dflash_selector_rank;
+        dflash_selector_prev   = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_PREV,   "weight"), { sel_rank, n_vocab }, 0);
+        dflash_selector_next   = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_NEXT,   "weight"), { sel_rank, n_vocab }, 0);
+        dflash_selector_hidden = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_HIDDEN, "weight"), { n_embd, sel_rank }, 0);
+        if (ml.get_tensor_meta("selector_decay_logit") != nullptr) {
+            dflash_selector_decay = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_DECAY), { sel_rank }, 0);
+        }
+        LLAMA_LOG_INFO("%s: CLSM-DFlash Markov Selector loaded: rank = %u, top_k = %u, prefix_recurrent = %s\n",
+                __func__, hparams.dflash_selector_rank, hparams.dflash_selector_top_k,
+                dflash_selector_decay != nullptr ? "on" : "off");
+    }
+
+    // Optional CLSM-DFlash MiniTail-GRU reranker (ALL CPU host RAM — 0 MiB HTP0 ION;
+    // supports both Pure MiniTail without Markov tables and Hybrid MiniTail + Markov)
+    if (load_minitail) {
+        if (hparams.dspine_minitail_dim == 0) {
+            hparams.dspine_minitail_dim = (uint32_t) mt_meta->ne[1];
+        }
+        if (hparams.dspine_minitail_top_k == 0) {
+            hparams.dspine_minitail_top_k = 32;
+        }
+        const int64_t d_mt = (int64_t) hparams.dspine_minitail_dim;
+        dspine.minitail_h_proj   = create_tensor(tn(LLM_TENSOR_DSPINE_MINITAIL_H_PROJ,   "weight"), { n_embd, d_mt },     0);
+        dspine.minitail_emb_proj = create_tensor(tn(LLM_TENSOR_DSPINE_MINITAIL_EMB_PROJ, "weight"), { n_embd, d_mt },     0);
+        dspine.minitail_in_norm  = create_tensor(tn(LLM_TENSOR_DSPINE_MINITAIL_IN_NORM,  "weight"), { d_mt },             0);
+        dspine.minitail_gru_ih_w = create_tensor(tn(LLM_TENSOR_DSPINE_MINITAIL_GRU_IH,   "weight"), { d_mt, 3 * d_mt },   0);
+        dspine.minitail_gru_ih_b = create_tensor(tn(LLM_TENSOR_DSPINE_MINITAIL_GRU_IH,   "bias"),   { 3 * d_mt },         0);
+        dspine.minitail_gru_hh_w = create_tensor(tn(LLM_TENSOR_DSPINE_MINITAIL_GRU_HH,   "weight"), { d_mt, 3 * d_mt },   0);
+        dspine.minitail_gru_hh_b = create_tensor(tn(LLM_TENSOR_DSPINE_MINITAIL_GRU_HH,   "bias"),   { 3 * d_mt },         0);
+        dspine.minitail_out_norm = create_tensor(tn(LLM_TENSOR_DSPINE_MINITAIL_OUT_NORM, "weight"), { d_mt },             0);
+        dspine.minitail_out_proj = create_tensor(tn(LLM_TENSOR_DSPINE_MINITAIL_OUT_PROJ, "weight"), { d_mt, n_embd },     0);
+        dspine.minitail_alpha    = create_tensor(tn(LLM_TENSOR_DSPINE_MINITAIL_ALPHA),              { 1 },                0);
+        LLAMA_LOG_INFO("%s: CLSM-DFlash MiniTail-GRU loaded: dim = %u, top_k = %u, mode = %s (CPU host RAM, 0 MiB ION)\n",
+                __func__, hparams.dspine_minitail_dim, hparams.dspine_minitail_top_k,
+                dflash_selector_hidden != nullptr ? "hybrid" : "pure");
     }
 
     // Entry & 5-layer target context conditioning
@@ -542,37 +2683,48 @@ void llama_model_dspine::load_arch_tensors(llama_model_loader & ml) {
         }
     }
 
-    dspine.bridge_core_ids       = create_tensor(tn(LLM_TENSOR_DSPINE_BRIDGE_CORE_IDS),       { core_k }, 0);
-    dspine.bridge_cluster_toks   = create_tensor(tn(LLM_TENSOR_DSPINE_BRIDGE_CLUSTER_TOKS),   { cluster_cap, n_clusters }, 0);
-    dspine.bridge_cluster_mask   = create_tensor(tn(LLM_TENSOR_DSPINE_BRIDGE_CLUSTER_MASK),   { cluster_cap, n_clusters }, 0);
-    dspine.bridge_pfx_q          = create_tensor(tn(LLM_TENSOR_DSPINE_BRIDGE_PFX_Q, "weight"), { n_embd, spine_dim }, 0);
-    dspine.bridge_pfx_k          = create_tensor(tn(LLM_TENSOR_DSPINE_BRIDGE_PFX_K, "weight"), { n_embd, spine_dim }, 0);
-    dspine.bridge_pfx_v          = create_tensor(tn(LLM_TENSOR_DSPINE_BRIDGE_PFX_V, "weight"), { n_embd, spine_dim }, 0);
-    dspine.bridge_adj_v          = create_tensor(tn(LLM_TENSOR_DSPINE_BRIDGE_ADJ_V, "weight"), { n_embd, spine_dim }, 0);
-    dspine.bridge_gate_q         = create_tensor(tn(LLM_TENSOR_DSPINE_BRIDGE_GATE_Q, "weight"), { n_embd, spine_dim }, 0);
-    dspine.bridge_gate_e         = create_tensor(tn(LLM_TENSOR_DSPINE_BRIDGE_GATE_E, "weight"), { n_embd, spine_dim }, 0);
-    dspine.bridge_gate_biases    = create_tensor(tn(LLM_TENSOR_DSPINE_BRIDGE_GATE_BIASES),    { spine_dim, n_hops }, 0);
-    dspine.bridge_rec_biases     = create_tensor(tn(LLM_TENSOR_DSPINE_BRIDGE_REC_BIASES),     { spine_dim, n_hops - 1 }, 0);
-    dspine.bridge_raw_inv_temp   = create_tensor(tn(LLM_TENSOR_DSPINE_BRIDGE_RAW_INV_TEMP),   { n_hops }, 0);
-    dspine.bridge_read_res_scale = create_tensor(tn(LLM_TENSOR_DSPINE_BRIDGE_READ_RES_SCALE), { n_hops }, 0);
-    dspine.bridge_write_scale    = create_tensor(tn(LLM_TENSOR_DSPINE_BRIDGE_WRITE_SCALE),    { n_hops }, 0);
-    dspine.bridge_steer_scale    = create_tensor(tn(LLM_TENSOR_DSPINE_BRIDGE_STEER_SCALE),    { n_hops }, 0);
-    dspine.bridge_innov_norm     = create_tensor(tn(LLM_TENSOR_DSPINE_BRIDGE_INNOV_NORM, "weight"), { n_embd }, 0);
-    dspine.bridge_spine_norm     = create_tensor(tn(LLM_TENSOR_DSPINE_BRIDGE_SPINE_NORM, "weight"), { spine_dim }, 0);
-    dspine.bridge_innov_down     = create_tensor(tn(LLM_TENSOR_DSPINE_BRIDGE_INNOV_DOWN, "weight"), { n_embd + spine_dim, trans_rank }, 0);
-    dspine.bridge_innov_up       = create_tensor(tn(LLM_TENSOR_DSPINE_BRIDGE_INNOV_UP,   "weight"), { trans_rank, n_embd }, 0);
+    if (n_hops > 0) {
+        dspine.bridge_core_ids       = create_tensor(tn(LLM_TENSOR_DSPINE_BRIDGE_CORE_IDS),       { core_k }, 0);
+        dspine.bridge_cluster_toks   = create_tensor(tn(LLM_TENSOR_DSPINE_BRIDGE_CLUSTER_TOKS),   { cluster_cap, n_clusters }, 0);
+        dspine.bridge_cluster_mask   = create_tensor(tn(LLM_TENSOR_DSPINE_BRIDGE_CLUSTER_MASK),   { cluster_cap, n_clusters }, 0);
+        dspine.bridge_pfx_q          = create_tensor(tn(LLM_TENSOR_DSPINE_BRIDGE_PFX_Q, "weight"), { n_embd, spine_dim }, 0);
+        dspine.bridge_pfx_k          = create_tensor(tn(LLM_TENSOR_DSPINE_BRIDGE_PFX_K, "weight"), { n_embd, spine_dim }, 0);
+        dspine.bridge_pfx_v          = create_tensor(tn(LLM_TENSOR_DSPINE_BRIDGE_PFX_V, "weight"), { n_embd, spine_dim }, 0);
+        dspine.bridge_adj_v          = create_tensor(tn(LLM_TENSOR_DSPINE_BRIDGE_ADJ_V, "weight"), { n_embd, spine_dim }, 0);
+        dspine.bridge_gate_q         = create_tensor(tn(LLM_TENSOR_DSPINE_BRIDGE_GATE_Q, "weight"), { n_embd, spine_dim }, 0);
+        dspine.bridge_gate_e         = create_tensor(tn(LLM_TENSOR_DSPINE_BRIDGE_GATE_E, "weight"), { n_embd, spine_dim }, 0);
+        dspine.bridge_gate_biases    = create_tensor(tn(LLM_TENSOR_DSPINE_BRIDGE_GATE_BIASES),    { spine_dim, n_hops }, 0);
+        if (n_hops > 1) {
+            dspine.bridge_rec_biases = create_tensor(tn(LLM_TENSOR_DSPINE_BRIDGE_REC_BIASES),     { spine_dim, n_hops - 1 }, 0);
+        }
+        dspine.bridge_raw_inv_temp   = create_tensor(tn(LLM_TENSOR_DSPINE_BRIDGE_RAW_INV_TEMP),   { n_hops }, 0);
+        dspine.bridge_read_res_scale = create_tensor(tn(LLM_TENSOR_DSPINE_BRIDGE_READ_RES_SCALE), { n_hops }, 0);
+        dspine.bridge_write_scale    = create_tensor(tn(LLM_TENSOR_DSPINE_BRIDGE_WRITE_SCALE),    { n_hops }, 0);
+        dspine.bridge_steer_scale    = create_tensor(tn(LLM_TENSOR_DSPINE_BRIDGE_STEER_SCALE),    { n_hops }, 0);
+        dspine.bridge_innov_norm     = create_tensor(tn(LLM_TENSOR_DSPINE_BRIDGE_INNOV_NORM, "weight"), { n_embd }, 0);
+        dspine.bridge_spine_norm     = create_tensor(tn(LLM_TENSOR_DSPINE_BRIDGE_SPINE_NORM, "weight"), { spine_dim }, 0);
+        dspine.bridge_innov_down     = create_tensor(tn(LLM_TENSOR_DSPINE_BRIDGE_INNOV_DOWN, "weight"), { n_embd + spine_dim, trans_rank }, 0);
+        dspine.bridge_innov_up       = create_tensor(tn(LLM_TENSOR_DSPINE_BRIDGE_INNOV_UP,   "weight"), { trans_rank, n_embd }, 0);
+    }
 
-    dspine.tail_h_norm     = create_tensor(tn(LLM_TENSOR_DSPINE_TAIL_H_NORM,     "weight"), { n_embd }, 0);
-    dspine.tail_embed_norm = create_tensor(tn(LLM_TENSOR_DSPINE_TAIL_EMBED_NORM, "weight"), { n_embd }, 0);
-    dspine.tail_lm_norm    = create_tensor(tn(LLM_TENSOR_DSPINE_TAIL_LM_NORM,    "weight"), { n_embd }, 0);
-    dspine.tail_pfx_norm   = create_tensor(tn(LLM_TENSOR_DSPINE_TAIL_PFX_NORM,   "weight"), { n_embd }, 0);
-    dspine.tail_gate_proj  = create_tensor(tn(LLM_TENSOR_DSPINE_TAIL_GATE_PROJ,  "weight"), { 3 * n_embd, tail_ff }, 0);
-    dspine.tail_up_proj    = create_tensor(tn(LLM_TENSOR_DSPINE_TAIL_UP_PROJ,    "weight"), { 3 * n_embd, tail_ff }, 0);
-    dspine.tail_down_proj  = create_tensor(tn(LLM_TENSOR_DSPINE_TAIL_DOWN_PROJ,  "weight"), { tail_ff, n_embd }, 0);
-    dspine.tail_pfx_q      = create_tensor(tn(LLM_TENSOR_DSPINE_TAIL_PFX_Q,      "weight"), { n_embd, n_embd }, 0);
-    dspine.tail_pfx_k      = create_tensor(tn(LLM_TENSOR_DSPINE_TAIL_PFX_K,      "weight"), { n_embd, n_embd }, 0);
-    dspine.tail_pfx_v      = create_tensor(tn(LLM_TENSOR_DSPINE_TAIL_PFX_V,      "weight"), { n_embd, n_embd }, 0);
-    dspine.tail_pfx_o      = create_tensor(tn(LLM_TENSOR_DSPINE_TAIL_PFX_O,      "weight"), { n_embd, n_embd }, 0);
+    if (tail_steps > 0) {
+        dspine.tail_h_norm     = create_tensor(tn(LLM_TENSOR_DSPINE_TAIL_H_NORM,     "weight"), { n_embd }, 0);
+        dspine.tail_embed_norm = create_tensor(tn(LLM_TENSOR_DSPINE_TAIL_EMBED_NORM, "weight"), { n_embd }, 0);
+        dspine.tail_lm_norm    = create_tensor(tn(LLM_TENSOR_DSPINE_TAIL_LM_NORM,    "weight"), { n_embd }, 0);
+        dspine.tail_pfx_norm   = create_tensor(tn(LLM_TENSOR_DSPINE_TAIL_PFX_NORM,   "weight"), { n_embd }, 0);
+        dspine.tail_gate_proj  = create_tensor(tn(LLM_TENSOR_DSPINE_TAIL_GATE_PROJ,  "weight"), { 3 * n_embd, tail_ff }, 0);
+        dspine.tail_up_proj    = create_tensor(tn(LLM_TENSOR_DSPINE_TAIL_UP_PROJ,    "weight"), { 3 * n_embd, tail_ff }, 0);
+        dspine.tail_down_proj  = create_tensor(tn(LLM_TENSOR_DSPINE_TAIL_DOWN_PROJ,  "weight"), { tail_ff, n_embd }, 0);
+        dspine.tail_pfx_q      = create_tensor(tn(LLM_TENSOR_DSPINE_TAIL_PFX_Q,      "weight"), { n_embd, n_embd }, 0);
+        dspine.tail_pfx_k      = create_tensor(tn(LLM_TENSOR_DSPINE_TAIL_PFX_K,      "weight"), { n_embd, n_embd }, 0);
+        dspine.tail_pfx_v      = create_tensor(tn(LLM_TENSOR_DSPINE_TAIL_PFX_V,      "weight"), { n_embd, n_embd }, 0);
+        dspine.tail_pfx_o      = create_tensor(tn(LLM_TENSOR_DSPINE_TAIL_PFX_O,      "weight"), { n_embd, n_embd }, 0);
+    }
+
+    LLAMA_LOG_INFO("%s: DSpine2/CLSM-DFlash config: n_layer = %lld, bridge_hops = %lld, tail_steps = %lld, selector = %s, minitail = %s\n",
+            __func__, (long long) n_layer, (long long) n_hops, (long long) tail_steps,
+            dflash_selector_hidden != nullptr ? "on" : "off",
+            dspine.minitail_h_proj != nullptr ? "gru" : "off");
 }
 
 std::unique_ptr<llm_graph_context> llama_model_dspine::build_arch_graph(const llm_graph_params & params) const {
@@ -606,19 +2758,23 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
     const int64_t qsp_hd      = spine_dim / qsp_nh;                      // 64
     const int64_t tail_nh     = (int64_t) hparams.dspine_tail_num_heads; // 16
     const int64_t tail_hd     = H / tail_nh;                             // 128
-    const int32_t tail_steps  = std::clamp<int32_t>(params.dspine_tail_steps, 0, (int32_t) B);
-    const int64_t k_cand      = params.dspine_pass1_topk > 0 ? params.dspine_pass1_topk : (int64_t) hparams.dspine_pass1_topk_cand;
-    const bool    no_bridge   = params.dspine_no_bridge;
-    const bool    use_ext     = params.dspine_use_ext_clsm;
+    const int32_t tail_steps     = (ds.tail_h_norm == nullptr) ? 0 : std::clamp<int32_t>(params.dspine_tail_steps, 0, (int32_t) B);
+    const int64_t k_cand         = params.dspine_pass1_topk > 0 ? params.dspine_pass1_topk : (int64_t) hparams.dspine_pass1_topk_cand;
+    const bool    no_bridge      = params.dspine_no_bridge || hparams.dspine_bridge_hops == 0 || ds.bridge_core_ids == nullptr;
+    const bool    use_selector   = params.dspine_use_selector && tail_steps == 0 && model.dflash_selector_hidden != nullptr;
+    const bool    use_minitail   = params.dspine_use_minitail && tail_steps == 0 && ds.minitail_h_proj != nullptr;
+    const bool    use_host_embd  = params.dspine_use_host_embd && no_bridge && tail_steps == 0;
+    const bool    use_ext        = params.dspine_use_ext_clsm;
     const bool    has_gdn        = params.dspine_has_gdn_state;
     const int32_t qsa_fa_mode    = params.dspine_qsa_fa_mode;
     const bool    has_core_cache = params.dspine_has_core_cache;
     const float   eps            = hparams.f_norm_rms_eps;
 
     // Shared target embeddings & LM head (zero weight duplication)
-    GGML_ASSERT(cparams.ctx_other != nullptr && "DSpine2 requires target context (ctx_other) for shared tok_embd and lm_head");
+    GGML_ASSERT(cparams.ctx_other != nullptr && "DSpine2/CLSM-DFlash requires target context (ctx_other) for shared tok_embd");
     const llama_model * model_tgt = llama_get_model(cparams.ctx_other);
-    GGML_ASSERT(model_tgt != nullptr && model_tgt->tok_embd != nullptr && model_tgt->output != nullptr);
+    GGML_ASSERT(model_tgt != nullptr && model_tgt->tok_embd != nullptr);
+    GGML_ASSERT((model.output != nullptr && no_bridge && tail_steps == 0) || model_tgt->output != nullptr);
 
     ggml_tensor * tok_embd     = (params.dspine_has_tok_embd_dev && st.t_tok_embd_dev != nullptr)
             ? st.t_tok_embd_dev
@@ -638,17 +2794,55 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
         GGML_ASSERT(tgt_kv != nullptr && tgt_recr != nullptr);
     }
 
+    const bool valid_prev_graph = params.dspine_valid_prev;
+    const bool use_host_res_ctx = st.layer_fusion_probs_loaded &&
+                                  st.layer_fusion_probs_host.size() == (size_t) (6 * n_layer);
+
+    const int32_t gdn_lid_0 = resolve_dspine_gdn_lid0(ds.gdn_target_layers);
+    const ggml_tensor * s0_ref = (!use_ext && has_gdn && tgt_recr != nullptr &&
+                                  (size_t) gdn_lid_0 < tgt_recr->s_l.size())
+            ? tgt_recr->s_l[gdn_lid_0]
+            : nullptr;
+    const bool htp_gdn_direct = !use_ext && has_gdn && tgt_recr != nullptr && s0_ref != nullptr &&
+                                dspine_same_htp_dev(model.layers[0].wq, s0_ref);
+
+    const bool    use_qsa_rot_k  = !use_ext && qsa_n_kv > 0 && params.dspine_qsa_rot_k_n > 0;
+    const bool    use_qsa_rot_v  = !use_ext && qsa_n_kv > 0 && params.dspine_qsa_rot_v_n > 0;
+    ggml_tensor * t_qsa_rot_k    = use_qsa_rot_k ? st.t_qsa_rot_k : nullptr;
+    ggml_tensor * t_qsa_rot_v    = use_qsa_rot_v ? st.t_qsa_rot_v : nullptr;
+    if (use_qsa_rot_k) {
+        GGML_ASSERT(t_qsa_rot_k != nullptr && t_qsa_rot_k->ne[0] == params.dspine_qsa_rot_k_n);
+    }
+    if (use_qsa_rot_v) {
+        GGML_ASSERT(t_qsa_rot_v != nullptr && t_qsa_rot_v->ne[0] == params.dspine_qsa_rot_v_n);
+    }
+
     // --- 0. Graph Inputs ---
     auto inp = std::make_unique<llm_graph_input_dspine>(
-            &st, H, B, qsa_n_kv, qsp_nh, tail_nh, use_ext, has_gdn);
+            &st, n_layer, H, B, qsa_n_kv, qsp_nh, tail_nh, use_ext, has_gdn, use_host_embd, valid_prev_graph,
+            params.dspine_qsa_rot_k_n, params.dspine_qsa_rot_v_n);
 
-    inp->t_anc_tok    = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 1);
+    if (use_host_embd) {
+        inp->t_raw_e_a = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, H, 1);
+        inp->t_anc_rms = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, 1);
+        ggml_set_input(inp->t_raw_e_a);
+        ggml_set_input(inp->t_anc_rms);
+    } else {
+        inp->t_anc_tok = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 1);
+        ggml_set_input(inp->t_anc_tok);
+    }
     inp->t_pos        = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, B);
-    inp->t_valid_prev = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, 1);
-    inp->t_h_prev     = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, H, 1);
-    inp->t_aux_prev   = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, H, 5);
-    inp->t_gdn_bnd_34 = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, H, 3);
-    inp->t_gdn_bnd_38 = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, H, 3);
+    if (!valid_prev_graph) {
+        inp->t_valid_prev = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, 1);
+        ggml_set_input(inp->t_valid_prev);
+    }
+    inp->t_taps6 = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, H, 6);
+    ggml_set_input(inp->t_taps6);
+    if (use_host_res_ctx) {
+        inp->t_res_ctx_5 = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, H, n_layer);
+        ggml_set_input(inp->t_res_ctx_5);
+    }
+    inp->t_gdn_bnd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, H, 6);
     if (qsa_fa_mode < 2) {
         inp->t_qsa_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_tot_kv, B);
         ggml_set_input(inp->t_qsa_mask);
@@ -657,13 +2851,8 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
         inp->t_qsa_mask_f16 = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_tot_kv, B);
         ggml_set_input(inp->t_qsa_mask_f16);
     }
-    ggml_set_input(inp->t_anc_tok);
     ggml_set_input(inp->t_pos);
-    ggml_set_input(inp->t_valid_prev);
-    ggml_set_input(inp->t_h_prev);
-    ggml_set_input(inp->t_aux_prev);
-    ggml_set_input(inp->t_gdn_bnd_34);
-    ggml_set_input(inp->t_gdn_bnd_38);
+    ggml_set_input(inp->t_gdn_bnd);
 
     if (!no_bridge) {
         inp->t_qsp_alibi = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, B, B, qsp_nh);
@@ -695,58 +2884,72 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
             ggml_set_input(inp->t_qsa_cells[li]);
         }
     }
-    const int32_t gdn_lid_0 = resolve_dspine_gdn_lid0(ds.gdn_target_layers);
-    if (!use_ext && has_gdn && tgt_recr != nullptr) {
-        ggml_tensor * s0_ref = ((size_t) gdn_lid_0 < tgt_recr->s_l.size()) ? tgt_recr->s_l[gdn_lid_0] : nullptr;
+    if (htp_gdn_direct) {
+        inp->t_gdn_slot = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 1);
+        ggml_set_input(inp->t_gdn_slot);
+    } else if (!use_ext && has_gdn && tgt_recr != nullptr) {
         if (params.dspine_gdn_from_snap || (s0_ref != nullptr && s0_ref->ne[1] > 1)) {
-            inp->t_gdn_rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4096);
+            inp->t_gdn_rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 64);
             ggml_set_input(inp->t_gdn_rows);
         }
     }
 
+    auto maybe_mask_vp = [&](ggml_tensor * x) -> ggml_tensor * {
+        return valid_prev_graph ? x : ggml_mul(ctx0, x, inp->t_valid_prev);
+    };
+
     // --- 1. Entry & 5-Layer Target Context Conditioning ---
-    ggml_tensor * raw_e_a = ggml_get_rows(ctx0, tok_embd, inp->t_anc_tok); // [H, 1]
-    ggml_tensor * e_sq    = ggml_scale(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, raw_e_a)), 1.0f / (float) H);
-    ggml_tensor * anc_rms = ggml_sqrt(ctx0, ggml_clamp(ctx0, e_sq, 1.0e-6f, 1.0e30f)); // [1, 1]
+    ggml_tensor * raw_e_a = use_host_embd
+            ? inp->t_raw_e_a
+            : ggml_get_rows(ctx0, tok_embd, inp->t_anc_tok); // [H, 1]
+    ggml_tensor * anc_rms = use_host_embd
+            ? inp->t_anc_rms
+            : ggml_sqrt(ctx0, ggml_clamp(ctx0,
+                    ggml_scale(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, raw_e_a)), 1.0f / (float) H),
+                    1.0e-6f, 1.0e30f)); // [1]
+
+    ggml_tensor * t_aux_v = ggml_view_2d(ctx0, inp->t_taps6, H, 5, (size_t) H * sizeof(float), 0);
+    ggml_tensor * t_h_v   = ggml_view_2d(ctx0, inp->t_taps6, H, 1, (size_t) H * sizeof(float), (size_t) (5 * H) * sizeof(float));
 
     // Aux 5-tap RMSNorm + SiLU bottleneck -> h_fused
-    ggml_tensor * aux_norm = ggml_mul(ctx0,
-            ggml_mul(ctx0, ggml_rms_norm(ctx0, inp->t_aux_prev, eps), ds.aux_fusion_norm),
-            inp->t_valid_prev); // [H, 5]
+    ggml_tensor * aux_norm = maybe_mask_vp(ggml_mul(ctx0, ggml_rms_norm(ctx0, t_aux_v, eps), ds.aux_fusion_norm)); // [H, 5]
     ggml_tensor * aux_cat  = ggml_reshape_2d(ctx0, aux_norm, 5 * H, 1);
     ggml_tensor * aux_lat  = ggml_silu(ctx0, ggml_mul_mat(ctx0, ds.aux_fusion_down, aux_cat)); // [512, 1]
-    ggml_tensor * h_fused  = ggml_add(ctx0, inp->t_h_prev, ggml_mul_mat(ctx0, ds.aux_fusion_up, aux_lat)); // [H, 1]
+    ggml_tensor * h_fused  = ggml_add(ctx0, t_h_v, ggml_mul_mat(ctx0, ds.aux_fusion_up, aux_lat)); // [H, 1]
 
     // Slot-0 MTP delta
     ggml_tensor * mtp_e     = build_rms_norm_w(ctx0, raw_e_a, ds.mtp_slot0_enorm, eps);
-    ggml_tensor * mtp_h     = ggml_mul(ctx0, build_rms_norm_w(ctx0, h_fused, ds.mtp_slot0_hnorm, eps), inp->t_valid_prev);
+    ggml_tensor * mtp_h     = maybe_mask_vp(build_rms_norm_w(ctx0, h_fused, ds.mtp_slot0_hnorm, eps));
     ggml_tensor * mtp_cat   = ggml_concat(ctx0, mtp_e, mtp_h, 0); // [2*H, 1]
-    ggml_tensor * mtp_delta = ggml_mul(ctx0,
-            ggml_mul(ctx0, ggml_mul_mat(ctx0, ds.mtp_slot0_eh_proj, mtp_cat), ds.mtp_slot0_gate),
-            inp->t_valid_prev); // [H, 1]
+    ggml_tensor * mtp_delta = maybe_mask_vp(
+            ggml_mul(ctx0, ggml_mul_mat(ctx0, ds.mtp_slot0_eh_proj, mtp_cat), ds.mtp_slot0_gate)); // [H, 1]
 
     // Slots 1..6 tail init delta
     ggml_tensor * si_e       = build_rms_norm_w(ctx0, raw_e_a, ds.slot_init_enorm, eps);
-    ggml_tensor * si_h       = ggml_mul(ctx0, build_rms_norm_w(ctx0, h_fused, ds.slot_init_hnorm, eps), inp->t_valid_prev);
+    ggml_tensor * si_h       = maybe_mask_vp(build_rms_norm_w(ctx0, h_fused, ds.slot_init_hnorm, eps));
     ggml_tensor * si_cat     = ggml_concat(ctx0, si_e, si_h, 0); // [2*H, 1]
     ggml_tensor * si_lat     = ggml_silu(ctx0, ggml_mul_mat(ctx0, ds.slot_init_down, si_cat)); // [6*512, 1]
     ggml_tensor * si_lat_3d  = ggml_reshape_3d(ctx0, si_lat, hparams.dspine_ctx_slot_rank, 1, S_snd);
-    ggml_tensor * tail_delta = ggml_reshape_2d(ctx0, ggml_mul_mat(ctx0, ds.slot_init_up, si_lat_3d), H, S_snd); // [H, 6]
-    tail_delta = ggml_mul(ctx0, tail_delta, inp->t_valid_prev);
+    ggml_tensor * tail_delta = maybe_mask_vp(ggml_reshape_2d(ctx0, ggml_mul_mat(ctx0, ds.slot_init_up, si_lat_3d), H, S_snd)); // [H, 6]
 
     // 5-layer context conditioning deltas
-    ggml_tensor * taps6     = ggml_mul(ctx0, ggml_concat(ctx0, inp->t_aux_prev, inp->t_h_prev, 1), inp->t_valid_prev); // [H, 6]
-    ggml_tensor * base_ctx  = ggml_mul_mat(ctx0, model.fc, ggml_reshape_2d(ctx0, taps6, 6 * H, 1)); // [H, 1]
-    ggml_tensor * probs_5x6 = ggml_soft_max(ctx0, ds.layer_fusion_weights); // [6, 5]
-    ggml_tensor * taps6_t   = ggml_cont(ctx0, ggml_transpose(ctx0, taps6)); // [6, H]
-    ggml_tensor * res_ctx_5 = ggml_mul_mat(ctx0, taps6_t, probs_5x6);       // [H, 5]
+    // t_taps6 is already zeroed on host when !valid_prev.
+    ggml_tensor * base_ctx  = ggml_mul_mat(ctx0, model.fc, ggml_reshape_2d(ctx0, inp->t_taps6, 6 * H, 1)); // [H, 1]
+    ggml_tensor * res_ctx_5 = nullptr;
+    if (use_host_res_ctx) {
+        res_ctx_5 = inp->t_res_ctx_5; // [H, n_layer]
+    } else {
+        ggml_tensor * probs_5x6 = ggml_soft_max(ctx0, ds.layer_fusion_weights); // [6, 5]
+        ggml_tensor * taps6_t   = ggml_cont(ctx0, ggml_transpose(ctx0, inp->t_taps6)); // [6, H]
+        res_ctx_5 = ggml_mul_mat(ctx0, taps6_t, probs_5x6); // [H, 5]
+    }
     ggml_tensor * ctx5_n    = build_rms_norm_w(ctx0, ggml_add(ctx0, res_ctx_5, base_ctx), model.output_norm_enc, eps); // [H, 5]
 
     std::vector<ggml_tensor *> ctx_deltas(n_layer, nullptr);
     for (int li = 0; li < n_layer; ++li) {
         ggml_tensor * cn_i = ggml_view_2d(ctx0, ctx5_n, H, 1, ctx5_n->nb[1], (size_t) li * ctx5_n->nb[1]);
         ggml_tensor * ci   = ggml_mul_mat(ctx0, model.layers[li].dspine.ctx_inject_proj, cn_i);
-        ctx_deltas[li]     = ggml_mul(ctx0, ggml_mul(ctx0, ci, model.layers[li].dspine.ctx_inject_gate), inp->t_valid_prev);
+        ctx_deltas[li]     = maybe_mask_vp(ggml_mul(ctx0, ci, model.layers[li].dspine.ctx_inject_gate));
     }
 
     // Initial h [H, 7] and hn = input_layernorm_0(h)
@@ -784,12 +2987,12 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
         ggml_tensor * s_out = nullptr;
         if (use_ext) {
             if (!has_gdn || inp->t_gdn_s_ext[gi] == nullptr) {
-                s_out = ggml_repeat_4d(ctx0, ggml_scale(ctx0, inp->t_valid_prev, 0.0f), 128, 128, 32, 1);
+                s_out = ggml_fill(ctx0, ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, 128, 128, 32, 1), 0.0f);
             } else {
                 s_out = inp->t_gdn_s_ext[gi];
             }
         } else if (!has_gdn || tgt_recr == nullptr) {
-            s_out = ggml_repeat_4d(ctx0, ggml_scale(ctx0, inp->t_valid_prev, 0.0f), 128, 128, 32, 1);
+            s_out = ggml_fill(ctx0, ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, 128, 128, 32, 1), 0.0f);
         } else {
             ggml_tensor * s_all  = tgt_recr->s_l.at(target_lid);
             ggml_tensor * s_snap = ((size_t) target_lid < tgt_recr->s_snap_l.size()) ? tgt_recr->s_snap_l[target_lid] : nullptr;
@@ -798,17 +3001,17 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
             GGML_ASSERT(s_all->ne[0] == s_elems);
             if (params.dspine_gdn_from_snap && s_snap != nullptr) {
                 // FP16 rollback snapshot planes (rows 0..n_rs_seq-1 correspond to gdn_cell 1..n_rs_seq):
-                // flat GET_ROWS upcasts F16 -> F32 natively on HTP/CPU without rebuilding across cells.
+                // 64x8192 chunked GET_ROWS upcasts F16 -> F32 natively across all HVX threads without rebuilding.
                 GGML_ASSERT(inp->t_gdn_rows != nullptr);
-                ggml_tensor * s_2d   = ggml_reshape_2d(ctx0, s_snap, 128, 4096 * s_snap->ne[1]);
-                ggml_tensor * s_gath = ggml_get_rows(ctx0, s_2d, inp->t_gdn_rows); // F32 [128, 4096]
+                ggml_tensor * s_2d   = ggml_reshape_2d(ctx0, s_snap, 8192, 64 * s_snap->ne[1]);
+                ggml_tensor * s_gath = ggml_get_rows(ctx0, s_2d, inp->t_gdn_rows); // F32 [8192, 64]
                 s_out = ggml_reshape_4d(ctx0, s_gath, 128, 128, 32, 1);
             } else if (s_all->ne[1] == 1) {
                 s_out = ggml_reshape_4d(ctx0, s_all, 128, 128, 32, 1);
             } else {
                 GGML_ASSERT(inp->t_gdn_rows != nullptr);
-                ggml_tensor * s_2d   = ggml_reshape_2d(ctx0, s_all, 128, 4096 * s_all->ne[1]);
-                ggml_tensor * s_gath = ggml_get_rows(ctx0, s_2d, inp->t_gdn_rows); // F32 [128, 4096]
+                ggml_tensor * s_2d   = ggml_reshape_2d(ctx0, s_all, 8192, 64 * s_all->ne[1]);
+                ggml_tensor * s_gath = ggml_get_rows(ctx0, s_2d, inp->t_gdn_rows); // F32 [8192, 64]
                 s_out = ggml_reshape_4d(ctx0, s_gath, 128, 128, 32, 1);
             }
         }
@@ -829,9 +3032,9 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
 
         // 2A. QSA Reader (Target QSA KV prefix + causal 7-slot block + sink + output gate + QO adapter)
         ggml_tensor * Q_full = ggml_mul_mat(ctx0, layer.wq, q_in); // [n_head * 2 * n_hd, B]
-        ggml_tensor * Q_raw  = ggml_cont(ctx0, ggml_view_3d(ctx0, Q_full, n_hd, n_head, B,
+        ggml_tensor * Q_raw  = ggml_view_3d(ctx0, Q_full, n_hd, n_head, B,
                 ggml_element_size(Q_full) * n_hd * 2,
-                ggml_element_size(Q_full) * n_hd * 2 * n_head, 0));
+                ggml_element_size(Q_full) * n_hd * 2 * n_head, 0);
         ggml_tensor * Q_gate = ggml_cont_2d(ctx0, ggml_view_3d(ctx0, Q_full, n_hd, n_head, B,
                 ggml_element_size(Q_full) * n_hd * 2,
                 ggml_element_size(Q_full) * n_hd * 2 * n_head,
@@ -850,11 +3053,21 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
                 ext_factor, attn_factor, beta_fast, beta_slow);
         ggml_tensor * V_blk = ggml_reshape_3d(ctx0, ggml_mul_mat(ctx0, layer.wv, kv_in), n_hd, n_head_kv, B);
 
-        ggml_tensor * K_all = K_blk;
-        ggml_tensor * V_all = V_blk;
+        // When target KV cache uses Hadamard rotation (e.g. quantized Q8_0/Q4_0 KV), K_pre/V_pre
+        // fetched from tgt_kv->get_{k,v}_raw() are already stored as H_k*K_pre / H_v*V_pre.
+        // Rotate draft Q, K_blk, V_blk into the same Hadamard basis so K_pre/V_pre stay untouched
+        // (preserving 100% fused HTP_GET_ROWS_KERNEL_HEAD_SPLIT_F16 and HTP_FUSE_FA_QSA_STATS).
+        if (t_qsa_rot_k != nullptr) {
+            Q     = llama_mul_mat_hadamard(ctx0, Q,     t_qsa_rot_k);
+            K_blk = llama_mul_mat_hadamard(ctx0, K_blk, t_qsa_rot_k);
+        }
+        if (t_qsa_rot_v != nullptr) {
+            V_blk = llama_mul_mat_hadamard(ctx0, V_blk, t_qsa_rot_v);
+        }
+
+        ggml_tensor * K_pre = nullptr;
+        ggml_tensor * V_pre = nullptr;
         if (qsa_n_kv > 0) {
-            ggml_tensor * K_pre = nullptr;
-            ggml_tensor * V_pre = nullptr;
             if (use_ext) {
                 K_pre = inp->t_qsa_k_ext[li];
                 V_pre = inp->t_qsa_v_ext[li];
@@ -880,50 +3093,68 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
                     V_pre = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, v_2d, inp->t_qsa_cells[li]), n_hd, n_head_kv, qsa_n_kv);
                 }
             }
-            K_all = ggml_concat(ctx0, K_pre, K_blk, 2); // [n_hd, n_head_kv, n_tot_kv]
-            V_all = ggml_concat(ctx0, V_pre, V_blk, 2); // [n_hd, n_head_kv, n_tot_kv]
         }
 
-        ggml_tensor * Q_p    = ggml_permute(ctx0, Q,     0, 2, 1, 3); // [n_hd, B, n_head]
-        ggml_tensor * K_p    = ggml_permute(ctx0, K_all, 0, 2, 1, 3); // [n_hd, n_tot_kv, n_head_kv]
-        ggml_tensor * V_p    = ggml_permute(ctx0, V_all, 0, 2, 1, 3); // [n_hd, n_tot_kv, n_head_kv]
+        ggml_tensor * Q_p = ggml_permute(ctx0, Q, 0, 2, 1, 3); // [n_hd, B, n_head]
 
         const float   kq_scale  = 1.0f / std::sqrt((float) n_hd); // 0.0625
         const int32_t gmode     = ds.gdn_modes[li];
         ggml_tensor * O_flat    = nullptr;
         ggml_tensor * qsa_stats = nullptr;
 
-        if (qsa_fa_mode >= 1 && gmode == 0) {
-            // Layers 0 & 1 need no qsa_stats -> direct FLASH_ATTN_EXT with learned sinks
-            // (single HMX kernel on Hexagon HTP, zero [n_tot_kv, B, n_head] score materialization).
-            ggml_tensor * Q_c   = ggml_cont(ctx0, Q_p);
-            ggml_tensor * K_f16 = ggml_cast(ctx0, ggml_cont(ctx0, K_p), GGML_TYPE_F16);
-            ggml_tensor * V_f16 = ggml_cast(ctx0, ggml_cont(ctx0, V_p), GGML_TYPE_F16);
-            ggml_tensor * O_fa  = ggml_flash_attn_ext(ctx0, Q_c, K_f16, V_f16, inp->t_qsa_mask_f16, kq_scale, 0.0f, 0.0f);
-            ggml_flash_attn_ext_add_sinks(O_fa, layer.attn_sinks);
-            O_flat = ggml_reshape_2d(ctx0, O_fa, n_hd * n_head, B);
-        } else if (qsa_fa_mode >= 2 && gmode > 0) {
-            // Experimental dual-FA norm-ratio path on Layers 2..4 (O_sink = w_kv * O_kv):
-            // recovers w_kv = ||O_sink||_2 / ||O_kv||_2 and lse_kv = s_sink + log(w_kv / (1 - w_kv)).
-            ggml_tensor * Q_c   = ggml_cont(ctx0, Q_p);
-            ggml_tensor * K_f16 = ggml_cast(ctx0, ggml_cont(ctx0, K_p), GGML_TYPE_F16);
-            ggml_tensor * V_f16 = ggml_cast(ctx0, ggml_cont(ctx0, V_p), GGML_TYPE_F16);
-            ggml_tensor * O_kv_fa = ggml_flash_attn_ext(ctx0, Q_c, K_f16, V_f16, inp->t_qsa_mask_f16, kq_scale, 0.0f, 0.0f);
-            ggml_tensor * O_sk_fa = ggml_flash_attn_ext(ctx0, Q_c, K_f16, V_f16, inp->t_qsa_mask_f16, kq_scale, 0.0f, 0.0f);
-            ggml_flash_attn_ext_add_sinks(O_sk_fa, layer.attn_sinks);
+        const bool use_qsa_fa = (qsa_fa_mode >= 1 && gmode == 0) || (qsa_fa_mode >= 2 && gmode > 0);
+        if (use_qsa_fa) {
+            // Pass permuted Q directly to FLASH_ATTN_EXT (uses native q_transposed path, no CONT copy),
+            // and CONCAT K/V in F16 directly via HTP_GET_ROWS_KERNEL_HEAD_SPLIT_F16.
+            ggml_tensor * Q_c = Q_p;
+            ggml_tensor * K_blk_f16 = ggml_cast(ctx0, ggml_permute(ctx0, K_blk, 0, 2, 1, 3), GGML_TYPE_F16);
+            ggml_tensor * V_blk_f16 = ggml_cast(ctx0, ggml_permute(ctx0, V_blk, 0, 2, 1, 3), GGML_TYPE_F16);
+            ggml_tensor * K_f16 = K_blk_f16;
+            ggml_tensor * V_f16 = V_blk_f16;
+            if (qsa_n_kv > 0) {
+                // Expand tiny current-block K/V F16 projections first so each
+                // GET_ROWS -> RESHAPE -> PERMUTE -> CPY(F16) -> CONCAT(dim=1) chain
+                // stays strictly adjacent for single-pass HTP_GET_ROWS_KERNEL_HEAD_SPLIT_F16 fusion.
+                ggml_build_forward_expand(gf, K_blk_f16);
+                ggml_build_forward_expand(gf, V_blk_f16);
+                ggml_tensor * K_pre_f16 = ggml_cast(ctx0, ggml_permute(ctx0, K_pre, 0, 2, 1, 3), GGML_TYPE_F16);
+                ggml_tensor * V_pre_f16 = ggml_cast(ctx0, ggml_permute(ctx0, V_pre, 0, 2, 1, 3), GGML_TYPE_F16);
+                K_f16 = ggml_concat(ctx0, K_pre_f16, K_blk_f16, 1); // [n_hd, n_tot_kv, n_head_kv]
+                V_f16 = ggml_concat(ctx0, V_pre_f16, V_blk_f16, 1); // [n_hd, n_tot_kv, n_head_kv]
+            }
 
-            ggml_tensor * sq_kv   = ggml_clamp(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, O_kv_fa)), 1.0e-12f, 1.0e30f);
-            ggml_tensor * sq_sk   = ggml_sum_rows(ctx0, ggml_sqr(ctx0, O_sk_fa));
-            ggml_tensor * w_kv_t  = ggml_reshape_2d(ctx0,
-                    ggml_clamp(ctx0, ggml_sqrt(ctx0, ggml_div(ctx0, sq_sk, sq_kv)), 1.0e-6f, 1.0f - 1.0e-6f),
-                    n_head, B);
-            ggml_tensor * p_sink_t   = ggml_scale_bias(ctx0, w_kv_t, -1.0f, 1.0f); // 1 - w_kv
-            ggml_tensor * lse_kv_t   = ggml_add(ctx0, ggml_sub(ctx0, ggml_log(ctx0, w_kv_t), ggml_log(ctx0, p_sink_t)), layer.attn_sinks);
-            ggml_tensor * tanh_lse_t = ggml_tanh(ctx0, ggml_scale(ctx0, lse_kv_t, 0.1f));
-            qsa_stats = ggml_concat(ctx0, p_sink_t, tanh_lse_t, 0);
-            O_flat    = ggml_reshape_2d(ctx0, O_sk_fa, n_hd * n_head, B);
+            if (gmode == 0) {
+                // Non-GDN layers need no qsa_stats -> direct FLASH_ATTN_EXT with learned sinks
+                ggml_tensor * O_fa = ggml_flash_attn_ext(ctx0, Q_c, K_f16, V_f16, inp->t_qsa_mask_f16, kq_scale, 0.0f, 0.0f);
+                ggml_flash_attn_ext_add_sinks(O_fa, layer.attn_sinks);
+                O_flat = ggml_reshape_2d(ctx0, O_fa, n_hd * n_head, B);
+            } else {
+                // Dual-FA norm-ratio path on GDN layers (O_sink = w_kv * O_kv):
+                // recovers w_kv = ||O_sink||_2 / ||O_kv||_2 and lse_kv = s_sink + log(w_kv / (1 - w_kv)).
+                // Expanded contiguously so HTP_FUSE_FA_QSA_STATS collapses all 18 ops into 1 single FA pass!
+                ggml_tensor * O_kv_fa = ggml_flash_attn_ext(ctx0, Q_c, K_f16, V_f16, inp->t_qsa_mask_f16, kq_scale, 0.0f, 0.0f);
+                ggml_tensor * O_sk_fa = ggml_flash_attn_ext(ctx0, Q_c, K_f16, V_f16, inp->t_qsa_mask_f16, kq_scale, 0.0f, 0.0f);
+                ggml_flash_attn_ext_add_sinks(O_sk_fa, layer.attn_sinks);
+
+                ggml_tensor * sq_kv   = ggml_clamp(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, O_kv_fa)), 1.0e-12f, 1.0e30f);
+                ggml_tensor * sq_sk   = ggml_sum_rows(ctx0, ggml_sqr(ctx0, O_sk_fa));
+                ggml_tensor * w_kv_t  = ggml_reshape_2d(ctx0,
+                        ggml_clamp(ctx0, ggml_sqrt(ctx0, ggml_div(ctx0, sq_sk, sq_kv)), 1.0e-6f, 1.0f - 1.0e-6f),
+                        n_head, B);
+                ggml_tensor * p_sink_t   = ggml_scale_bias(ctx0, w_kv_t, -1.0f, 1.0f); // 1 - w_kv
+                ggml_tensor * lse_kv_t   = ggml_add(ctx0, ggml_sub(ctx0, ggml_log(ctx0, w_kv_t), ggml_log(ctx0, p_sink_t)), layer.attn_sinks);
+                ggml_tensor * tanh_lse_t = ggml_tanh(ctx0, ggml_scale(ctx0, lse_kv_t, 0.1f));
+                qsa_stats = ggml_concat(ctx0, p_sink_t, tanh_lse_t, 0);
+                ggml_build_forward_expand(gf, O_sk_fa);
+                ggml_build_forward_expand(gf, qsa_stats);
+                O_flat    = ggml_reshape_2d(ctx0, O_sk_fa, n_hd * n_head, B);
+            }
         } else {
             // Exact explicit QSA + lse_kv = sc_max - log(p_max) (100% native on Hexagon HTP, zero CPU fallback).
+            ggml_tensor * K_all  = (qsa_n_kv > 0) ? ggml_concat(ctx0, K_pre, K_blk, 2) : K_blk;
+            ggml_tensor * V_all  = (qsa_n_kv > 0) ? ggml_concat(ctx0, V_pre, V_blk, 2) : V_blk;
+            ggml_tensor * K_p    = ggml_permute(ctx0, K_all, 0, 2, 1, 3); // [n_hd, n_tot_kv, n_head_kv]
+            ggml_tensor * V_p    = ggml_permute(ctx0, V_all, 0, 2, 1, 3); // [n_hd, n_tot_kv, n_head_kv]
             ggml_tensor * V_t    = ggml_cont(ctx0, ggml_transpose(ctx0, V_p)); // [n_tot_kv, n_hd, n_head_kv]
             ggml_tensor * scores = ggml_add(ctx0,
                     ggml_scale(ctx0, ggml_mul_mat(ctx0, K_p, Q_p), kq_scale),
@@ -958,6 +3189,12 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
             O_flat = ggml_reshape_2d(ctx0, ggml_cont(ctx0, ggml_permute(ctx0, O_sink, 0, 2, 1, 3)), n_hd * n_head, B);
         }
 
+        // Unrotate V-side attention output after QSA stats (orthogonal H_v preserves ||O||_2 so
+        // HTP_FUSE_FA_QSA_STATS stays exact, and H_v^2 = I restores unrotated [n_hd * n_head, B]).
+        if (t_qsa_rot_v != nullptr) {
+            O_flat = llama_mul_mat_hadamard(ctx0, O_flat, t_qsa_rot_v);
+        }
+
         ggml_tensor * ao_heads = ggml_mul(ctx0, O_flat, ggml_sigmoid(ctx0, Q_gate));
         ggml_tensor * ao       = ggml_mul_mat(ctx0, layer.wo, ao_heads); // [H, B]
         ao = ggml_add(ctx0, ao, ggml_mul_mat(ctx0, dl.qsa_oadapt_up,
@@ -966,40 +3203,78 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
         // 2B. CLSM GDN Reader (L2: readonly, L3 & L4: inblock_wy) + CLSM Gate
         if (gmode > 0) {
             const int32_t g_lid = ds.gdn_target_layers[li];
-            ggml_tensor * bnd_x = (g_lid == gdn_lid_0) ? inp->t_gdn_bnd_34 : inp->t_gdn_bnd_38; // [H, 3]
-            ggml_tensor * s0    = get_gdn_state(g_lid); // [128(K), 128(V), 32(H), 1]
+            ggml_tensor * bnd_x = (g_lid == gdn_lid_0)
+                    ? ggml_view_2d(ctx0, inp->t_gdn_bnd, H, 3, (size_t) H * sizeof(float), 0)
+                    : ggml_view_2d(ctx0, inp->t_gdn_bnd, H, 3, (size_t) H * sizeof(float), (size_t) (3 * H) * sizeof(float)); // [H, 3]
+            ggml_tensor * s_all_direct  = htp_gdn_direct ? tgt_recr->s_l.at(g_lid) : nullptr;
+            ggml_tensor * s_snap_direct = (htp_gdn_direct && (size_t) g_lid < tgt_recr->s_snap_l.size())
+                    ? tgt_recr->s_snap_l[g_lid] : nullptr;
+            ggml_tensor * s0 = htp_gdn_direct ? nullptr : get_gdn_state(g_lid); // [128(K), 128(V), 32(H), 1]
 
-            ggml_tensor * q_bnd  = ggml_mul_mat(ctx0, dl.gdn_q_proj, bnd_x); // [2048, 3]
-            ggml_tensor * q_d    = ggml_mul_mat(ctx0, dl.gdn_q_proj, q_in);  // [2048, 7]
-            ggml_tensor * q_cat  = ggml_concat(ctx0, q_bnd, q_d, 1);         // [2048, 10]
-            ggml_tensor * q_sx   = ggml_reshape_3d(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, q_cat)), 10, 2048, 1);
-            ggml_tensor * q_conv = ggml_silu(ctx0, ggml_ssm_conv(ctx0, q_sx, dl.gdn_conv_q)); // [2048, 7, 1]
-            ggml_tensor * q_l2   = ggml_l2_norm(ctx0, ggml_reshape_4d(ctx0, q_conv, 128, 16, B, 1), eps); // [128, 16, 7, 1]
+            // Concatenate [bnd_x(3), q_in(B)] BEFORE linear projection so gdn_q_proj (and gdn_kv_proj
+            // below) read their Q4_0 weights ONCE on M=10 instead of twice (M=3 + M=7), and fuse
+            // cleanly via MUL_MAT_NX when q_in == hn_conv.
+            ggml_tensor * q_in_cat = ggml_concat(ctx0, bnd_x, q_in, 1);         // [H, 3 + B]
+            ggml_tensor * q_cat    = ggml_mul_mat(ctx0, dl.gdn_q_proj, q_in_cat); // [2048, 3 + B]
+            ggml_tensor * q_sx     = ggml_reshape_3d(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, q_cat)), 3 + B, 2048, 1);
+            ggml_tensor * q_conv   = ggml_silu(ctx0, ggml_ssm_conv(ctx0, q_sx, dl.gdn_conv_q)); // [2048, B, 1]
 
             ggml_tensor * z      = ggml_reshape_4d(ctx0, ggml_mul_mat(ctx0, dl.gdn_in_proj_z, hn_conv), 128, 32, B, 1);
+            ggml_tensor * lat_h  = ggml_mul_mat(ctx0, dl.clsm_h_down, hn_conv);
             ggml_tensor * gdn_o  = nullptr;
 
             if (gmode == 1) {
-                // Readonly state query: o = (1/sqrt(128)) * S_0 @ q_32
-                ggml_tensor * q_32   = ggml_repeat_4d(ctx0, q_l2, 128, 32, B, 1); // tiled [16 -> 32], matches target s_l!
-                ggml_tensor * q_perm = ggml_cont(ctx0, ggml_permute(ctx0, q_32, 0, 2, 1, 3)); // [128(K), 7(B), 32(H), 1]
-                ggml_tensor * o_perm = ggml_scale(ctx0, ggml_mul_mat(ctx0, s0, q_perm), 0.08838834764831845f); // [128(V), 7, 32, 1]
-                gdn_o = ggml_cont(ctx0, ggml_permute(ctx0, o_perm, 0, 2, 1, 3)); // [128, 32, 7, 1]
+                if (htp_gdn_direct) {
+                    // Direct HTP readonly query on FP32/FP16 target state (zero GET_ROWS, zero REPEAT/CONT/MUL_MAT,
+                    // L2_NORM fused directly into GATED_DELTA_NET via HTP_FUSE_L2_NORM_GDN).
+                    // Pass q_raw_4d as unused src[1] so q_l2 keeps use_count == 1 for L2_NORM_GDN fusion.
+                    ggml_build_forward_expand(gf, z);
+                    ggml_build_forward_expand(gf, lat_h);
+                    ggml_build_forward_expand(gf, q_conv);
+                    ggml_tensor * q_raw_4d = ggml_reshape_4d(ctx0, q_conv, 128, 16, B, 1);
+                    ggml_tensor * q_l2     = ggml_l2_norm(ctx0, q_raw_4d, eps);
+                    ggml_tensor * dummy_g  = ggml_view_4d(ctx0, z, 1, 32, B, 1,
+                            sizeof(float), 32 * sizeof(float), (size_t) (32 * B) * sizeof(float), 0);
+                    ggml_tensor * gdn_res  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 128 * 32, B);
+                    gdn_res->op     = GGML_OP_GATED_DELTA_NET;
+                    gdn_res->src[0] = q_l2;
+                    gdn_res->src[1] = q_raw_4d;
+                    gdn_res->src[2] = z;
+                    gdn_res->src[3] = dummy_g;
+                    gdn_res->src[4] = dummy_g;
+                    gdn_res->src[5] = s_all_direct;
+                    gdn_res->src[6] = inp->t_gdn_slot;
+                    gdn_res->src[7] = s_snap_direct;
+                    gdn_res->op_params[0] = 1;
+                    gdn_res->op_params[6] = 3; // NO_STATE_OUT | READONLY_QUERY
+                    gdn_o = ggml_reshape_4d(ctx0, gdn_res, 128, 32, B, 1);
+                } else {
+                    // Readonly state query: o = (1/sqrt(128)) * S_0 @ q_32
+                    ggml_tensor * q_l2   = ggml_l2_norm(ctx0, ggml_reshape_4d(ctx0, q_conv, 128, 16, B, 1), eps); // [128, 16, 7, 1]
+                    ggml_tensor * q_32   = ggml_repeat_4d(ctx0, q_l2, 128, 32, B, 1); // tiled [16 -> 32], matches target s_l!
+                    ggml_tensor * q_perm = ggml_cont(ctx0, ggml_permute(ctx0, q_32, 0, 2, 1, 3)); // [128(K), 7(B), 32(H), 1]
+                    ggml_tensor * o_perm = ggml_scale(ctx0, ggml_mul_mat(ctx0, s0, q_perm), 0.08838834764831845f); // [128(V), 7, 32, 1]
+                    gdn_o = ggml_cont(ctx0, ggml_permute(ctx0, o_perm, 0, 2, 1, 3)); // [128, 32, 7, 1]
+                }
             } else {
                 // Exact 7-step in-block Gated Delta Net recurrence (algebraically identical to 7x7 nilpotent WY inverse;
                 // ggml_gated_delta_net reads s0 read-only without mutating target's recurrent state!)
-                ggml_tensor * kv_bnd = ggml_mul_mat(ctx0, dl.gdn_kv_proj, bnd_x);   // [6144, 3]
-                ggml_tensor * kv_d   = ggml_mul_mat(ctx0, dl.gdn_kv_proj, hn_conv); // [6144, 7]
-                ggml_tensor * kv_cat = ggml_concat(ctx0, kv_bnd, kv_d, 1);          // [6144, 10]
-                ggml_tensor * kv_sx  = ggml_reshape_3d(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, kv_cat)), 10, 6144, 1);
-                ggml_tensor * kv_c   = ggml_silu(ctx0, ggml_ssm_conv(ctx0, kv_sx, dl.gdn_conv_kv)); // [6144, 7, 1]
+                ggml_tensor * kv_in_cat = (q_in == hn_conv) ? q_in_cat : ggml_concat(ctx0, bnd_x, hn_conv, 1);
+                ggml_tensor * kv_cat    = ggml_mul_mat(ctx0, dl.gdn_kv_proj, kv_in_cat); // [6144, 3 + B]
+                if (q_in == hn_conv) {
+                    // Keep gdn_q_proj and gdn_kv_proj adjacent on shared q_in_cat so MUL_MAT_NX fuses them.
+                    ggml_build_forward_expand(gf, q_cat);
+                    ggml_build_forward_expand(gf, kv_cat);
+                }
+                ggml_tensor * kv_sx     = ggml_reshape_3d(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, kv_cat)), 3 + B, 6144, 1);
+                ggml_tensor * kv_c      = ggml_silu(ctx0, ggml_ssm_conv(ctx0, kv_sx, dl.gdn_conv_kv)); // [6144, B, 1]
 
                 const size_t nb1_kv = kv_c->nb[1];
-                ggml_tensor * k_raw = ggml_cont(ctx0, ggml_view_3d(ctx0, kv_c, 128, 16, B, 128 * sizeof(float), nb1_kv, 0));
-                ggml_tensor * v_raw = ggml_cont(ctx0, ggml_view_3d(ctx0, kv_c, 128, 32, B, 128 * sizeof(float), nb1_kv, 2048 * sizeof(float)));
-
-                ggml_tensor * k_l2  = ggml_l2_norm(ctx0, ggml_reshape_4d(ctx0, k_raw, 128, 16, B, 1), eps);
-                ggml_tensor * v_4d  = ggml_reshape_4d(ctx0, v_raw, 128, 32, B, 1);
+                // Strided row-contiguous views directly into kv_c (zero intermediate CONT copies)
+                ggml_tensor * k_4d  = ggml_view_4d(ctx0, kv_c, 128, 16, B, 1,
+                        128 * sizeof(float), nb1_kv, nb1_kv * (size_t) B, 0);
+                ggml_tensor * v_4d  = ggml_view_4d(ctx0, kv_c, 128, 32, B, 1,
+                        128 * sizeof(float), nb1_kv, nb1_kv * (size_t) B, 2048 * sizeof(float));
 
                 ggml_tensor * a_lin = ggml_mul_mat(ctx0, dl.gdn_in_proj_a, hn_conv); // [32, 7]
                 ggml_tensor * b_lin = ggml_mul_mat(ctx0, dl.gdn_in_proj_b, hn_conv); // [32, 7]
@@ -1007,10 +3282,38 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
                 ggml_tensor * g_4d  = ggml_reshape_4d(ctx0, g_val, 1, 32, B, 1);
                 ggml_tensor * b_4d  = ggml_reshape_4d(ctx0, ggml_sigmoid(ctx0, b_lin), 1, 32, B, 1);
 
-                ggml_tensor * gdn_res = ggml_gated_delta_net(ctx0, q_l2, k_l2, v_4d, g_4d, b_4d, s0, /*K=*/1);
-                // First 128*32*B floats are attn_out; discard trailing new_state (target s0 untouched)
-                gdn_o = ggml_view_4d(ctx0, gdn_res, 128, 32, B, 1,
-                        128 * sizeof(float), 128 * 32 * sizeof(float), 128 * 32 * B * sizeof(float), 0);
+                // Keep both L2_NORM ops immediately adjacent to GATED_DELTA_NET so HTP_FUSE_L2_NORM_GDN fuses them.
+                ggml_build_forward_expand(gf, q_conv);
+                ggml_build_forward_expand(gf, kv_c);
+                ggml_build_forward_expand(gf, g_4d);
+                ggml_build_forward_expand(gf, b_4d);
+                if (!htp_gdn_direct) {
+                    ggml_build_forward_expand(gf, s0);
+                }
+                ggml_tensor * q_l2  = ggml_l2_norm(ctx0, ggml_reshape_4d(ctx0, q_conv, 128, 16, B, 1), eps);
+                ggml_tensor * k_l2  = ggml_l2_norm(ctx0, k_4d, eps);
+
+                if (htp_gdn_direct) {
+                    // Direct FP32/FP16 state input + NO_STATE_OUT (skips Pass 2 & 2 MiB state writeback).
+                    ggml_tensor * gdn_res = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 128 * 32, B);
+                    gdn_res->op     = GGML_OP_GATED_DELTA_NET;
+                    gdn_res->src[0] = q_l2;
+                    gdn_res->src[1] = k_l2;
+                    gdn_res->src[2] = v_4d;
+                    gdn_res->src[3] = g_4d;
+                    gdn_res->src[4] = b_4d;
+                    gdn_res->src[5] = s_all_direct;
+                    gdn_res->src[6] = inp->t_gdn_slot;
+                    gdn_res->src[7] = s_snap_direct;
+                    gdn_res->op_params[0] = 1;
+                    gdn_res->op_params[6] = 1; // NO_STATE_OUT
+                    gdn_o = ggml_reshape_4d(ctx0, gdn_res, 128, 32, B, 1);
+                } else {
+                    ggml_tensor * gdn_res = ggml_gated_delta_net(ctx0, q_l2, k_l2, v_4d, g_4d, b_4d, s0, /*K=*/1);
+                    // First 128*32*B floats are attn_out; discard trailing new_state (target s0 untouched)
+                    gdn_o = ggml_view_4d(ctx0, gdn_res, 128, 32, B, 1,
+                            128 * sizeof(float), 128 * 32 * sizeof(float), 128 * 32 * B * sizeof(float), 0);
+                }
             }
 
             // NOTE: DSpine2 GDN reader uses sigmoid(z), NOT silu(z)!
@@ -1018,7 +3321,6 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
             ggml_tensor * go      = ggml_mul_mat(ctx0, dl.gdn_out_proj, ggml_reshape_2d(ctx0, o_gated, 4096, B)); // [H, B]
 
             // CLSM dynamic gate: ao += go * (base_scale + 0.5 * tanh(gate_up(silu(h_down(hn_conv) + s_down(qsa_stats) + b))))
-            ggml_tensor * lat_h = ggml_mul_mat(ctx0, dl.clsm_h_down, hn_conv);
             ggml_tensor * lat_s = ggml_add(ctx0, ggml_mul_mat(ctx0, dl.clsm_s_down, qsa_stats), dl.clsm_s_down_b);
             ggml_tensor * lat_g = ggml_silu(ctx0, ggml_add(ctx0, lat_h, lat_s));
             ggml_tensor * dyn_g = ggml_mul_mat(ctx0, dl.clsm_gate_up, lat_g);
@@ -1043,7 +3345,7 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
         h                     = ggml_add(ctx0, res_mlp, mo_fin);
 
         const bool is_last        = (li == n_layer - 1);
-        const bool has_bridge_hop = (!no_bridge) && (!is_last);
+        const bool has_bridge_hop = (!no_bridge) && (!is_last) && (li < (int) hparams.dspine_bridge_hops);
 
         if (has_bridge_hop) {
             // 2D. Inter-Layer QSP-Bridge Hop (L0->L1 .. L3->L4)
@@ -1166,19 +3468,63 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
         ggml_build_forward_expand(gf, p1_logits);
     }
 
+    if (tail_steps == 0) {
+        if (use_selector || use_minitail) {
+            // CLSM-DFlash direct host reranker (Markov Selector / MiniTail-GRU / Hybrid):
+            // keep only TOP_K + GET_ROWS(unary) (+ optional selector_hidden) on the draft device
+            // (zero HTP->CPU graph split), and run the 7-step walk directly on host CPU.
+            const int64_t raw_top_k = params.dspine_sel_topk > 0
+                    ? (int64_t) params.dspine_sel_topk
+                    : (use_minitail
+                            ? (int64_t) (hparams.dspine_minitail_top_k > 0 ? hparams.dspine_minitail_top_k : 32)
+                            : (int64_t) hparams.dflash_selector_top_k);
+            const int64_t top_k = std::clamp<int64_t>(raw_top_k > 0 ? raw_top_k : (use_minitail ? 32 : 16), 1, p1_logits->ne[0]);
+            ggml_tensor * sel_cand    = ggml_top_k(ctx0, p1_logits, (int) top_k); // I32 [top_k, B]
+            ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, p1_logits, 1, p1_logits->ne[0], B);
+            ggml_tensor * sel_unary   = ggml_get_rows(ctx0, logits_rows, sel_cand); // F32 [1, top_k, B]
+
+            ggml_set_output(sel_cand);
+            ggml_set_output(sel_unary);
+            res->t_dspine_sel_cand  = sel_cand;
+            res->t_dspine_sel_unary = sel_unary;
+            ggml_build_forward_expand(gf, sel_cand);
+            ggml_build_forward_expand(gf, sel_unary);
+
+            if (use_selector) {
+                ggml_tensor * sel_gate = ggml_mul_mat(ctx0, model.dflash_selector_hidden, h_raw); // F32 [rank, B]
+                ggml_set_output(sel_gate);
+                res->t_dspine_sel_gate = sel_gate;
+                ggml_build_forward_expand(gf, sel_gate);
+            }
+            if (use_minitail && res->t_dspine_h_raw == nullptr) {
+                ggml_set_output(h_raw);
+                res->t_dspine_h_raw = h_raw;
+                ggml_build_forward_expand(gf, h_raw);
+            }
+            res->add_input(std::move(inp));
+            return;
+        }
+
+        ggml_tensor * p1_argmax_local = ggml_argmax(ctx0, p1_logits); // I32 [B]
+        ggml_tensor * p1_out = p1_argmax_local;
+        // When shortlist_ids is on host CPU, export the 7 local argmax indices directly (28 B)
+        // and map via shortlist_ids on host to avoid an HTP->CPU graph split.
+        if (sl_ids != nullptr && !dspine_host_table_readable(sl_ids)) {
+            ggml_tensor * sl_2d = ggml_reshape_2d(ctx0, sl_ids, 1, sl_ids->ne[0]);
+            p1_out = ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, sl_2d, p1_argmax_local), B);
+        }
+        ggml_set_output(p1_out);
+        res->t_dspine_tokens = p1_out;
+        ggml_build_forward_expand(gf, p1_out);
+        res->add_input(std::move(inp));
+        return;
+    }
+
     ggml_tensor * p1_argmax_local = ggml_argmax(ctx0, p1_logits); // I32 [B]
     ggml_tensor * p1_argmax = p1_argmax_local;
     if (sl_ids != nullptr) {
         ggml_tensor * sl_2d = ggml_reshape_2d(ctx0, sl_ids, 1, sl_ids->ne[0]);
         p1_argmax = ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, sl_2d, p1_argmax_local), B);
-    }
-
-    if (tail_steps == 0) {
-        ggml_set_output(p1_argmax);
-        res->t_dspine_tokens = p1_argmax;
-        ggml_build_forward_expand(gf, p1_argmax);
-        res->add_input(std::move(inp));
-        return;
     }
 
     // Extract top-K_cand candidate local indices per slot (in [0, V_head - 1])
@@ -1333,6 +3679,29 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
 
 bool llama_model_is_dspine(const struct llama_model * model) {
     return model != nullptr && model->arch == LLM_ARCH_DSPINE;
+}
+
+bool llama_model_dspine_has_minitail(const struct llama_model * model) {
+    return llama_model_is_dspine(model) &&
+           model->hparams.dspine_minitail_type == LLAMA_DSPINE_MINITAIL_TYPE_GRU &&
+           model->dspine.minitail_h_proj   != nullptr &&
+           model->dspine.minitail_emb_proj != nullptr &&
+           model->dspine.minitail_in_norm  != nullptr &&
+           model->dspine.minitail_gru_ih_w != nullptr &&
+           model->dspine.minitail_gru_ih_b != nullptr &&
+           model->dspine.minitail_gru_hh_w != nullptr &&
+           model->dspine.minitail_gru_hh_b != nullptr &&
+           model->dspine.minitail_out_norm != nullptr &&
+           model->dspine.minitail_out_proj != nullptr &&
+           model->dspine.minitail_alpha    != nullptr;
+}
+
+bool llama_model_dspine_has_selector(const struct llama_model * model) {
+    const bool has_markov = llama_model_is_dspine(model) &&
+                            model->dflash_selector_hidden != nullptr &&
+                            model->dflash_selector_prev != nullptr &&
+                            model->dflash_selector_next != nullptr;
+    return has_markov || llama_model_dspine_has_minitail(model);
 }
 
 int32_t llama_model_dspine_num_proposals(const struct llama_model * model) {
@@ -1639,6 +4008,119 @@ bool llama_context::dspine_ensure_tok_embd_dev(const llama_model * model_tgt) {
     return true;
 }
 
+bool llama_context::dspine_ensure_qsa_rot_tensors(const llama_kv_cache * tgt_kv) {
+    auto & st = dspine_step_state;
+    const int32_t want_k_n = tgt_kv ? tgt_kv->get_attn_rot_k_n() : 0;
+    const int32_t want_v_n = tgt_kv ? tgt_kv->get_attn_rot_v_n() : 0;
+
+    if (want_k_n <= 0 && want_v_n <= 0) {
+        if (st.t_qsa_rot_k != nullptr || st.t_qsa_rot_v != nullptr || st.qsa_rot_buf != nullptr) {
+            synchronize();
+            graph_cache_invalidate();
+            st.t_qsa_rot_k        = nullptr;
+            st.t_qsa_rot_v        = nullptr;
+            st.qsa_rot_buf.reset();
+            st.qsa_rot_ctx.reset();
+            st.qsa_rot_cached_k_n = 0;
+            st.qsa_rot_cached_v_n = 0;
+            st.qsa_rot_tgt_kv     = nullptr;
+        }
+        return true;
+    }
+
+    const int64_t n_hd = model.hparams.n_embd_head_k();
+    if ((want_k_n > 0 && (n_hd % want_k_n != 0)) ||
+        (want_v_n > 0 && (n_hd % want_v_n != 0))) {
+        LLAMA_LOG_ERROR("%s: target KV Hadamard rotation size (k=%d, v=%d) does not divide draft n_embd_head=%" PRId64 "\n",
+                __func__, want_k_n, want_v_n, n_hd);
+        return false;
+    }
+
+    if (st.qsa_rot_tgt_kv == tgt_kv &&
+        st.qsa_rot_cached_k_n == want_k_n &&
+        st.qsa_rot_cached_v_n == want_v_n &&
+        (want_k_n == 0 || st.t_qsa_rot_k != nullptr) &&
+        (want_v_n == 0 || st.t_qsa_rot_v != nullptr)) {
+        return true;
+    }
+
+    const float * h_k = (want_k_n > 0) ? tgt_kv->get_attn_rot_hadamard(want_k_n) : nullptr;
+    const float * h_v = (want_v_n > 0) ? tgt_kv->get_attn_rot_hadamard(want_v_n) : nullptr;
+    if ((want_k_n > 0 && h_k == nullptr) || (want_v_n > 0 && h_v == nullptr)) {
+        LLAMA_LOG_ERROR("%s: missing precomputed Hadamard matrix in target KV cache (k=%d, v=%d)\n",
+                __func__, want_k_n, want_v_n);
+        return false;
+    }
+
+    if (st.t_qsa_rot_k != nullptr || st.t_qsa_rot_v != nullptr || st.qsa_rot_buf != nullptr) {
+        synchronize();
+        graph_cache_invalidate();
+    }
+    st.t_qsa_rot_k        = nullptr;
+    st.t_qsa_rot_v        = nullptr;
+    st.qsa_rot_buf.reset();
+    st.qsa_rot_ctx.reset();
+    st.qsa_rot_cached_k_n = 0;
+    st.qsa_rot_cached_v_n = 0;
+    st.qsa_rot_tgt_kv     = nullptr;
+
+    ggml_backend_dev_t dev = model.dev_layer(0);
+    ggml_backend_buffer_type_t buft = dev
+        ? ggml_backend_dev_buffer_type(dev)
+        : ((!model.layers.empty() && model.layers[0].wq && model.layers[0].wq->buffer)
+            ? ggml_backend_buffer_get_type(model.layers[0].wq->buffer)
+            : ggml_backend_cpu_buffer_type());
+
+    ggml_init_params rot_init = { ggml_tensor_overhead() * 4, nullptr, /*no_alloc=*/ true };
+    st.qsa_rot_ctx.reset(ggml_init(rot_init));
+    if (!st.qsa_rot_ctx) {
+        return false;
+    }
+
+    ggml_tensor * tk = nullptr;
+    ggml_tensor * tv = nullptr;
+    if (want_k_n > 0) {
+        tk = ggml_new_tensor_2d(st.qsa_rot_ctx.get(), GGML_TYPE_F32, want_k_n, want_k_n);
+        // Prefix with "cache_" so backends that auto-tile weights keep this flat F32.
+        ggml_set_name(tk, "cache_dspine_qsa_rot_k");
+    }
+    if (want_v_n > 0) {
+        if (want_v_n == want_k_n && tk != nullptr) {
+            tv = tk;
+        } else {
+            tv = ggml_new_tensor_2d(st.qsa_rot_ctx.get(), GGML_TYPE_F32, want_v_n, want_v_n);
+            ggml_set_name(tv, "cache_dspine_qsa_rot_v");
+        }
+    }
+
+    st.qsa_rot_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(st.qsa_rot_ctx.get(), buft));
+    if (!st.qsa_rot_buf) {
+        st.qsa_rot_ctx.reset();
+        LLAMA_LOG_ERROR("%s: failed to allocate QSA Hadamard rotation buffer on %s\n",
+                __func__, ggml_backend_buft_name(buft));
+        return false;
+    }
+    ggml_backend_buffer_set_usage(st.qsa_rot_buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    if (tk != nullptr) {
+        ggml_backend_tensor_set(tk, h_k, 0, ggml_nbytes(tk));
+    }
+    if (tv != nullptr && tv != tk) {
+        ggml_backend_tensor_set(tv, h_v, 0, ggml_nbytes(tv));
+    }
+
+    st.t_qsa_rot_k        = tk;
+    st.t_qsa_rot_v        = tv;
+    st.qsa_rot_cached_k_n = want_k_n;
+    st.qsa_rot_cached_v_n = want_v_n;
+    st.qsa_rot_tgt_kv     = tgt_kv;
+
+    LLAMA_LOG_INFO("%s: staged persistent QSA Hadamard rotation tensors (k=%d, v=%d, buft=%s, %.1f KiB)\n",
+            __func__, want_k_n, want_v_n, ggml_backend_buft_name(buft),
+            (double) ggml_backend_buffer_get_size(st.qsa_rot_buf.get()) / 1024.0);
+    return true;
+}
+
 int32_t llama_context::dspine_draft_step(
         const llama_dspine_step_input * inp,
         llama_token                   * out_tokens,
@@ -1647,43 +4129,105 @@ int32_t llama_context::dspine_draft_step(
         return -1;
     }
 
-    const int64_t H      = model.hparams.n_embd;
-    const int32_t n_prop = std::max<int32_t>(1, (int32_t) model.hparams.dflash_block_size - 1);
+    const int64_t H       = model.hparams.n_embd;
+    const int32_t n_layer = (int32_t) model.hparams.n_layer;
+    const int32_t n_prop  = std::max<int32_t>(1, (int32_t) model.hparams.dflash_block_size - 1);
+
+    const bool model_has_bridge   = (model.hparams.dspine_bridge_hops > 0 && model.dspine.bridge_core_ids != nullptr);
+    const bool model_has_tail     = (model.hparams.dspine_tail_steps > 0 && model.dspine.tail_h_norm != nullptr);
+    const bool model_has_sel      = (model.dflash_selector_hidden != nullptr &&
+                                     model.dflash_selector_prev   != nullptr &&
+                                     model.dflash_selector_next   != nullptr);
+    const bool model_has_minitail = llama_model_dspine_has_minitail(&model);
 
     auto & st = dspine_step_state;
     ensure_dspine_env_loaded(st);
+    const int64_t t_step0 = st.env_cfg.profile_sel ? ggml_time_us() : 0;
     st.active        = true;
     st.valid_prev    = inp->valid_prev;
     st.anc_tok       = inp->anc_tok;
     st.anc_pos       = inp->anc_pos;
     st.seq_id        = inp->seq_id;
-    st.no_bridge     = inp->no_bridge || st.env_cfg.no_bridge_ovr;
+    st.no_bridge     = !model_has_bridge || inp->no_bridge || st.env_cfg.no_bridge_ovr;
     st.use_ext_clsm  = inp->use_ext_clsm;
     st.capture_debug = inp->capture_debug;
 
-    const int32_t ts_base = inp->tail_steps >= 0 ? inp->tail_steps : n_prop;
+    const int32_t ts_base = inp->tail_steps >= 0 ? inp->tail_steps : (model_has_tail ? n_prop : 0);
     const int32_t ts      = st.env_cfg.tail_steps_ovr >= 0 ? st.env_cfg.tail_steps_ovr : ts_base;
-    st.tail_steps = std::clamp<int32_t>(ts, 0, n_prop);
+    st.tail_steps   = model_has_tail ? std::clamp<int32_t>(ts, 0, n_prop) : 0;
+    const bool bypass_rerank = inp->no_selector || st.env_cfg.no_selector_ovr;
+    st.use_selector = (st.tail_steps == 0) && model_has_sel && !bypass_rerank;
+    st.use_minitail = (st.tail_steps == 0) && model_has_minitail && !bypass_rerank && !st.env_cfg.no_minitail_ovr;
+    const int32_t meta_sel_topk = st.use_minitail
+            ? (model.hparams.dspine_minitail_top_k > 0
+                    ? (int32_t) model.hparams.dspine_minitail_top_k
+                    : (model.hparams.dflash_selector_top_k > 0 ? (int32_t) model.hparams.dflash_selector_top_k : 32))
+            : (model.hparams.dflash_selector_top_k > 0 ? (int32_t) model.hparams.dflash_selector_top_k : 16);
+    st.sel_topk     = st.env_cfg.sel_topk_ovr > 0 ? st.env_cfg.sel_topk_ovr : meta_sel_topk;
 
     const int32_t k_meta    = (int32_t) model.hparams.dspine_pass1_topk_cand;
     const int32_t k_default = inp->pass1_topk > 0 ? inp->pass1_topk
             : (inp->capture_debug ? k_meta : std::min<int32_t>(k_meta, 256));
     st.pass1_topk = st.env_cfg.topk_cand_ovr > 0 ? st.env_cfg.topk_cand_ovr : k_default;
 
-    // QSA Flash-Attention mode: 0 = explicit all 5L, 1 = FLASH_ATTN_EXT+sinks on L0-1 + exact lse_kv on L2-4,
-    // 2 (default when flash_attn enabled) = FLASH_ATTN_EXT on all 5L (dual-FA norm-ratio lse_kv recovery on L2-4).
+    // QSA Flash-Attention mode: 0 = explicit, 1 = FLASH_ATTN_EXT+sinks on non-GDN layers + exact lse_kv on GDN layers,
+    // 2 (default when flash_attn enabled) = FLASH_ATTN_EXT on all layers (dual-FA norm-ratio lse_kv recovery on GDN layers).
     const int32_t default_fa_mode = cparams.flash_attn ? 2 : 0;
     const int32_t raw_fa_mode     = st.env_cfg.qsa_fa_ovr >= 0 ? st.env_cfg.qsa_fa_ovr : default_fa_mode;
     st.qsa_fa_mode = std::clamp<int32_t>(raw_fa_mode, 0, 2);
 
-    // Stage device-resident flat token_embd mirror (collapses accelerator<->CPU splits) and
-    // pre-materialize persistent QSP-Bridge core tables once on draft backend.
+    // Zero-overhead CLSM-DFlash anchor embedding lookup: when bridge & tail are disabled, only ONE
+    // embedding row (anc_tok) is read per step. Dequantize it directly on host (8 KB) instead of
+    // mirroring the entire 286-541 MiB token_embd table onto accelerator ION/DMA-BUF RAM.
+    st.use_host_embd = false;
     if (cparams.ctx_other != nullptr) {
         const llama_model * model_tgt = llama_get_model(cparams.ctx_other);
-        dspine_ensure_tok_embd_dev(model_tgt);
-        if (!st.no_bridge) {
-            dspine_ensure_core_cache(model_tgt);
+        const bool can_host_embd = st.no_bridge && st.tail_steps == 0 &&
+                model_tgt != nullptr && dspine_host_table_readable(model_tgt->tok_embd) &&
+                model_tgt->tok_embd->ne[0] == H &&
+                inp->anc_tok >= 0 && inp->anc_tok < model_tgt->tok_embd->ne[1];
+        if (can_host_embd) {
+            st.use_host_embd = true;
+            st.anc_embd_host.resize((size_t) H);
+            const float * row_ptr = dspine_dequant_row(model_tgt->tok_embd, (int32_t) inp->anc_tok, st.anc_embd_host);
+            if (row_ptr != st.anc_embd_host.data()) {
+                std::memcpy(st.anc_embd_host.data(), row_ptr, (size_t) H * sizeof(float));
+            }
+        } else {
+            dspine_ensure_tok_embd_dev(model_tgt);
+            if (!st.no_bridge) {
+                dspine_ensure_core_cache(model_tgt);
+            }
         }
+    }
+
+    // Precompute softmax(layer_fusion_weights) once on host (30 floats) to eliminate
+    // 5 small DSP ops (SOFT_MAX + CONT(TRANSPOSE) + MUL_MAT) on every draft step.
+    if (!st.layer_fusion_probs_loaded && model.dspine.layer_fusion_weights != nullptr &&
+        model.dspine.layer_fusion_weights->type == GGML_TYPE_F32 &&
+        model.dspine.layer_fusion_weights->ne[0] == 6 &&
+        model.dspine.layer_fusion_weights->ne[1] == n_layer) {
+        std::vector<float> w_raw((size_t) (6 * n_layer));
+        if (dspine_host_table_readable(model.dspine.layer_fusion_weights)) {
+            std::memcpy(w_raw.data(), model.dspine.layer_fusion_weights->data, w_raw.size() * sizeof(float));
+        } else {
+            ggml_backend_tensor_get(model.dspine.layer_fusion_weights, w_raw.data(), 0, w_raw.size() * sizeof(float));
+        }
+        st.layer_fusion_probs_host.resize(w_raw.size());
+        for (int32_t li = 0; li < n_layer; ++li) {
+            const float * src = w_raw.data() + (size_t) li * 6;
+            float *       dst = st.layer_fusion_probs_host.data() + (size_t) li * 6;
+            float mx = src[0];
+            for (int k = 1; k < 6; ++k) mx = std::max(mx, src[k]);
+            float sum = 0.0f;
+            for (int k = 0; k < 6; ++k) {
+                dst[k] = std::exp(src[k] - mx);
+                sum += dst[k];
+            }
+            const float inv = (sum > 0.0f) ? (1.0f / sum) : (1.0f / 6.0f);
+            for (int k = 0; k < 6; ++k) dst[k] *= inv;
+        }
+        st.layer_fusion_probs_loaded = true;
     }
 
     if (inp->h_prev != nullptr) {
@@ -1712,7 +4256,7 @@ int32_t llama_context::dspine_draft_step(
 
     if (inp->use_ext_clsm) {
         st.qsa_n_kv = std::max<int32_t>(0, inp->qsa_n_kv);
-        for (int li = 0; li < 5; ++li) {
+        for (int li = 0; li < n_layer; ++li) {
             st.qsa_k_ext[li] = inp->qsa_k_ext[li];
             st.qsa_v_ext[li] = inp->qsa_v_ext[li];
         }
@@ -1721,10 +4265,15 @@ int32_t llama_context::dspine_draft_step(
         st.has_gdn_state = (inp->gdn_s_ext[0] != nullptr || inp->gdn_s_ext[1] != nullptr);
         st.gdn_from_snap = false;
         st.gdn_cell      = 0;
+        st.qsa_rot_k_n   = 0;
+        st.qsa_rot_v_n   = 0;
     } else {
         GGML_ASSERT(cparams.ctx_other != nullptr);
         // Ensure target deferred GDN state is flushed before reading s_l
-        cparams.ctx_other->flush_pending_gdn_commit(true);
+        if (!cparams.ctx_other->flush_pending_gdn_commit(true)) {
+            st.active = false;
+            return -1;
+        }
         cparams.ctx_other->synchronize();
 
         auto * mem_hyb = dynamic_cast<const llama_memory_hybrid_idx *>(cparams.ctx_other->get_memory());
@@ -1742,15 +4291,22 @@ int32_t llama_context::dspine_draft_step(
             return 0;
         }
 
+        if (!dspine_ensure_qsa_rot_tensors(tgt_kv)) {
+            st.active = false;
+            return -1;
+        }
+        st.qsa_rot_k_n = tgt_kv->get_attn_rot_k_n();
+        st.qsa_rot_v_n = tgt_kv->get_attn_rot_v_n();
+
         bool have_explicit_qsa = (inp->qsa_n_kv >= 0);
-        for (int li = 0; have_explicit_qsa && li < 5; ++li) {
+        for (int li = 0; have_explicit_qsa && li < n_layer; ++li) {
             if (inp->qsa_n_kv > 0 && inp->qsa_sel_slots[li] == nullptr) {
                 have_explicit_qsa = false;
             }
         }
         if (have_explicit_qsa) {
             st.qsa_n_kv = inp->qsa_n_kv;
-            for (int li = 0; li < 5; ++li) {
+            for (int li = 0; li < n_layer; ++li) {
                 if (st.qsa_n_kv > 0) {
                     st.qsa_sel_slots[li].assign(inp->qsa_sel_slots[li], inp->qsa_sel_slots[li] + st.qsa_n_kv);
                 } else {
@@ -1772,7 +4328,7 @@ int32_t llama_context::dspine_draft_step(
                 cells.swap(trimmed);
             }
             st.qsa_n_kv = (int32_t) cells.size();
-            for (int li = 0; li < 5; ++li) {
+            for (int li = 0; li < n_layer; ++li) {
                 st.qsa_sel_slots[li] = cells;
             }
         }
@@ -1780,8 +4336,13 @@ int32_t llama_context::dspine_draft_step(
         const int32_t gdn_lid_0 = resolve_dspine_gdn_lid0(model.dspine.gdn_target_layers);
         st.gdn_cell      = tgt_recr->find_seq_cell(inp->seq_id);
         st.has_gdn_state = (st.gdn_cell >= 0 && inp->valid_prev);
+        ggml_tensor * s0_all  = ((size_t) gdn_lid_0 < tgt_recr->s_l.size())      ? tgt_recr->s_l[gdn_lid_0]      : nullptr;
         ggml_tensor * s0_snap = ((size_t) gdn_lid_0 < tgt_recr->s_snap_l.size()) ? tgt_recr->s_snap_l[gdn_lid_0] : nullptr;
-        st.gdn_from_snap = (st.has_gdn_state && st.gdn_cell > 0 && s0_snap != nullptr);
+        const bool direct_slot = st.has_gdn_state && s0_all != nullptr &&
+                                 dspine_same_htp_dev(model.layers[0].wq, s0_all);
+        // When HTP direct-slot GDN is active, a single runtime slot tensor selects both FP32 s_l[0]
+        // and FP16 s_snap_l[slot-1] without changing graph topology between call 1 and call 2.
+        st.gdn_from_snap = !direct_slot && (st.has_gdn_state && st.gdn_cell > 0 && s0_snap != nullptr);
     }
 
     // Bucket QSA prefix KV capacity into fixed power-of-two total-KV tiers so graph reuse hits ~99%
@@ -1827,15 +4388,160 @@ int32_t llama_context::dspine_draft_step(
     ggml_status status = GGML_STATUS_SUCCESS;
     llm_graph_result * res = process_ubatch(ubatch, LLM_GRAPH_TYPE_DECODER, nullptr, status);
     st.active = false;
-    if (res == nullptr || status != GGML_STATUS_SUCCESS || res->get_dspine_tokens() == nullptr) {
-        LLAMA_LOG_ERROR("%s: DSpine2 graph compute failed (status=%d)\n", __func__, (int) status);
+    const bool have_markov_out   = (res != nullptr &&
+                                    res->get_dspine_sel_cand()  != nullptr &&
+                                    res->get_dspine_sel_unary() != nullptr &&
+                                    res->get_dspine_sel_gate()  != nullptr);
+    const bool have_minitail_out = (res != nullptr &&
+                                    st.use_minitail &&
+                                    res->get_dspine_sel_cand()  != nullptr &&
+                                    res->get_dspine_sel_unary() != nullptr &&
+                                    res->get_dspine_h_raw()     != nullptr);
+    const bool have_tok_out      = (res != nullptr && res->get_dspine_tokens() != nullptr);
+    if (res == nullptr || status != GGML_STATUS_SUCCESS || (!have_markov_out && !have_minitail_out && !have_tok_out)) {
+        LLAMA_LOG_ERROR("%s: DSpine2/CLSM-DFlash graph compute failed (status=%d)\n", __func__, (int) status);
         return -1;
     }
 
     synchronize();
 
+    const int32_t n_copy = std::min<int32_t>(n_prop, max_out);
     st.out_tokens.resize(n_prop);
-    ggml_backend_tensor_get(res->get_dspine_tokens(), st.out_tokens.data(), 0, (size_t) n_prop * sizeof(int32_t));
+    st.out_probs.assign((size_t) n_copy, 1.0f);
+
+    // Resolve host shortlist pointer once (zero-copy when already host-resident, one-time copy if device-resident)
+    const int32_t * sl_ptr = nullptr;
+    int64_t         n_sl   = 0;
+    if (const ggml_tensor * sl_t = model.dspine.shortlist_ids) {
+        n_sl = sl_t->ne[0];
+        if (dspine_host_table_readable(sl_t)) {
+            sl_ptr = reinterpret_cast<const int32_t *>(sl_t->data);
+        } else {
+            if (!st.shortlist_host_loaded) {
+                st.shortlist_host.resize((size_t) n_sl);
+                ggml_backend_tensor_get(sl_t, st.shortlist_host.data(), 0, (size_t) n_sl * sizeof(int32_t));
+                st.shortlist_host_loaded = true;
+            }
+            sl_ptr = st.shortlist_host.data();
+        }
+    }
+
+    if (have_minitail_out) {
+        ggml_tensor * t_cand  = res->get_dspine_sel_cand();
+        ggml_tensor * t_unary = res->get_dspine_sel_unary();
+        ggml_tensor * t_h_raw = res->get_dspine_h_raw();
+        ggml_tensor * t_gate  = have_markov_out ? res->get_dspine_sel_gate() : nullptr;
+        const int32_t top_k = (int32_t) t_cand->ne[0];
+        const int32_t rank  = (t_gate != nullptr) ? (int32_t) t_gate->ne[0] : 0;
+
+        st.sel_cand .resize((size_t) top_k * (size_t) n_prop);
+        st.sel_unary.resize((size_t) top_k * (size_t) n_prop);
+        st.mt_h_raw .resize((size_t) H     * (size_t) n_prop);
+        ggml_backend_tensor_get(t_cand,  st.sel_cand .data(), 0, st.sel_cand .size() * sizeof(int32_t));
+        ggml_backend_tensor_get(t_unary, st.sel_unary.data(), 0, st.sel_unary.size() * sizeof(float));
+        ggml_backend_tensor_get(t_h_raw, st.mt_h_raw .data(), 0, st.mt_h_raw .size() * sizeof(float));
+        if (t_gate != nullptr) {
+            st.sel_gate.resize((size_t) rank * (size_t) n_prop);
+            ggml_backend_tensor_get(t_gate, st.sel_gate.data(), 0, st.sel_gate.size() * sizeof(float));
+        }
+
+        const llama_model * model_tgt = (cparams.ctx_other != nullptr) ? llama_get_model(cparams.ctx_other) : nullptr;
+        const int64_t t_mt0 = ggml_time_us();
+        if (!dspine_run_minitail_walk(model, model_tgt, st, cparams.n_threads, n_prop, n_copy, top_k, rank, sl_ptr, n_sl, (int32_t) inp->anc_tok, st.out_tokens.data(), st.out_probs.data())) {
+            LLAMA_LOG_ERROR("%s: CLSM-DFlash host MiniTail-GRU walk failed\n", __func__);
+            return -1;
+        }
+        const int64_t minitail_us = ggml_time_us() - t_mt0;
+        st.mt_walk_calls += 1;
+        st.mt_walk_us    += minitail_us;
+        if (st.env_cfg.profile_sel) {
+            const int64_t step_dt = ggml_time_us() - t_step0;
+            st.step_calls += 1;
+            st.step_us    += step_dt;
+            if (st.step_calls <= 5 || (st.step_calls % 20) == 0) {
+                const int n_splits = sched ? ggml_backend_sched_get_n_splits(sched.get()) : -1;
+                const ggml_tensor * lm_head_t = (model.output != nullptr) ? model.output : (model_tgt ? model_tgt->output : nullptr);
+                const int64_t cache_tot = st.mt_lm_cache.hits + st.mt_lm_cache.misses;
+                const double  cache_pct = cache_tot > 0 ? (100.0 * (double) st.mt_lm_cache.hits / (double) cache_tot) : 0.0;
+                LLAMA_LOG_INFO("%s: [minitail-walk] call=%" PRId64 " t_dft=%.2f ms (avg=%.2f ms) minitail_us=%" PRId64 " (avg=%.3f ms, lm_get=%.3f ms, lm_dot=%.3f ms, cache=%.1f%% [%" PRId64 "/%" PRId64 "]) splits=%d reused=%d/%" PRId64 " qsa_kv=%d/%d (mode=%s, d_mt=%u, top_k=%d, n_walk=%d, w=%s, lm=%s/%s)\n",
+                        __func__, st.step_calls,
+                        (double) step_dt / 1000.0, (double) st.step_us / (1000.0 * (double) st.step_calls),
+                        minitail_us, (double) st.mt_walk_us / (1000.0 * (double) st.mt_walk_calls),
+                        (double) st.mt_lm_get_us / (1000.0 * (double) st.mt_walk_calls),
+                        (double) st.mt_lm_dot_us / (1000.0 * (double) st.mt_walk_calls),
+                        cache_pct, st.mt_lm_cache.hits, cache_tot,
+                        n_splits, n_reused, st.step_calls, st.qsa_n_kv, st.qsa_n_kv_cap,
+                        t_gate != nullptr ? "hybrid" : "pure",
+                        model.hparams.dspine_minitail_dim, top_k, n_copy,
+                        ggml_type_name(model.dspine.minitail_h_proj->type),
+                        lm_head_t ? ggml_type_name(lm_head_t->type) : "none",
+                        (lm_head_t && dspine_host_table_readable(lm_head_t)) ? "host" : "get");
+            }
+        }
+    } else if (have_markov_out) {
+        ggml_tensor * t_cand  = res->get_dspine_sel_cand();
+        ggml_tensor * t_unary = res->get_dspine_sel_unary();
+        ggml_tensor * t_gate  = res->get_dspine_sel_gate();
+        const int32_t top_k = (int32_t) t_cand->ne[0];
+        const int32_t rank  = (int32_t) t_gate->ne[0];
+
+        st.sel_cand .resize((size_t) top_k * (size_t) n_prop);
+        st.sel_unary.resize((size_t) top_k * (size_t) n_prop);
+        st.sel_gate .resize((size_t) rank  * (size_t) n_prop);
+        ggml_backend_tensor_get(t_cand,  st.sel_cand .data(), 0, st.sel_cand .size() * sizeof(int32_t));
+        ggml_backend_tensor_get(t_unary, st.sel_unary.data(), 0, st.sel_unary.size() * sizeof(float));
+        ggml_backend_tensor_get(t_gate,  st.sel_gate .data(), 0, st.sel_gate .size() * sizeof(float));
+
+        const int64_t t_sel0 = ggml_time_us();
+        if (!dspine_run_selector_walk(model, st, n_prop, n_copy, top_k, rank, sl_ptr, n_sl, (int32_t) inp->anc_tok, st.out_tokens.data(), st.out_probs.data())) {
+            LLAMA_LOG_ERROR("%s: CLSM-DFlash host Markov selector walk failed\n", __func__);
+            return -1;
+        }
+        const int64_t sel_dt = ggml_time_us() - t_sel0;
+        st.sel_walk_calls += 1;
+        st.sel_walk_us    += sel_dt;
+        if (st.env_cfg.profile_sel) {
+            const int64_t step_dt = ggml_time_us() - t_step0;
+            st.step_calls += 1;
+            st.step_us    += step_dt;
+            if (st.step_calls <= 5 || (st.step_calls % 20) == 0) {
+                const int n_splits = sched ? ggml_backend_sched_get_n_splits(sched.get()) : -1;
+                LLAMA_LOG_INFO("%s: [sel-walk] call=%" PRId64 " t_dft=%.2f ms (avg=%.2f ms) sel=%.3f ms (avg=%.3f ms) splits=%d reused=%d/%" PRId64 " qsa_kv=%d/%d (top_k=%d, rank=%d, rec=%d, prev=%s, next=%s)\n",
+                        __func__, st.step_calls,
+                        (double) step_dt / 1000.0, (double) st.step_us / (1000.0 * (double) st.step_calls),
+                        (double) sel_dt / 1000.0, (double) st.sel_walk_us / (1000.0 * (double) st.sel_walk_calls),
+                        n_splits, n_reused, st.step_calls, st.qsa_n_kv, st.qsa_n_kv_cap,
+                        top_k, rank, model.dflash_selector_decay != nullptr ? 1 : 0,
+                        ggml_type_name(model.dflash_selector_prev->type),
+                        ggml_type_name(model.dflash_selector_next->type));
+            }
+        }
+    } else {
+        ggml_backend_tensor_get(res->get_dspine_tokens(), st.out_tokens.data(), 0, (size_t) n_prop * sizeof(int32_t));
+        if (st.tail_steps == 0 && model.dspine.shortlist_ids != nullptr && dspine_host_table_readable(model.dspine.shortlist_ids)) {
+            for (int32_t i = 0; i < n_prop; ++i) {
+                const int32_t local_id = st.out_tokens[i];
+                if (local_id < 0 || local_id >= n_sl) {
+                    LLAMA_LOG_ERROR("%s: shortlist argmax local index %d out of range [0, %" PRId64 ")\n",
+                            __func__, local_id, n_sl);
+                    return -1;
+                }
+                st.out_tokens[i] = sl_ptr[local_id];
+            }
+        }
+        if (st.env_cfg.profile_sel) {
+            const int64_t step_dt = ggml_time_us() - t_step0;
+            st.step_calls += 1;
+            st.step_us    += step_dt;
+            if (st.step_calls <= 5 || (st.step_calls % 20) == 0) {
+                const int n_splits = sched ? ggml_backend_sched_get_n_splits(sched.get()) : -1;
+                LLAMA_LOG_INFO("%s: [step] call=%" PRId64 " t_dft=%.2f ms (avg=%.2f ms) splits=%d reused=%d/%" PRId64 " qsa_kv=%d/%d\n",
+                        __func__, st.step_calls,
+                        (double) step_dt / 1000.0, (double) st.step_us / (1000.0 * (double) st.step_calls),
+                        n_splits, n_reused, st.step_calls, st.qsa_n_kv, st.qsa_n_kv_cap);
+            }
+        }
+    }
 
     if (inp->capture_debug) {
         if (ggml_tensor * t_h = res->get_dspine_h_raw()) {
@@ -1850,7 +4556,6 @@ int32_t llama_context::dspine_draft_step(
         }
     }
 
-    const int32_t n_copy = std::min<int32_t>(n_prop, max_out);
     for (int32_t i = 0; i < n_copy; ++i) {
         out_tokens[i] = st.out_tokens[i];
     }
@@ -1869,10 +4574,32 @@ bool llama_dspine_warmup(struct llama_context * ctx_dft) {
     if (model_tgt == nullptr) {
         return false;
     }
+    const auto & m = ctx_dft->get_model();
     auto & st = ctx_dft->dspine_step();
     ensure_dspine_env_loaded(st);
+
+    const bool has_bridge = (m.hparams.dspine_bridge_hops > 0 && m.dspine.bridge_core_ids != nullptr && !st.env_cfg.no_bridge_ovr);
+    const bool has_tail   = (m.hparams.dspine_tail_steps > 0 && m.dspine.tail_h_norm != nullptr && st.env_cfg.tail_steps_ovr != 0);
+
+    // Pre-stage QSA Hadamard rotation matrices if target uses quantized KV with attn_rot enabled
+    // (0 bytes when disabled).
+    if (auto * mem_hyb = dynamic_cast<const llama_memory_hybrid_idx *>(cp.ctx_other->get_memory())) {
+        if (const auto * tgt_kv = mem_hyb->get_mem_attn()) {
+            ctx_dft->dspine_ensure_qsa_rot_tensors(tgt_kv);
+        }
+    }
+
+    // Zero-overhead CLSM-DFlash path: when both Bridge and Tail are disabled and target tok_embd
+    // is host-readable, we dequantize the single anchor row on host (zero ION RAM, zero warmup cost).
+    if (!has_bridge && !has_tail && dspine_host_table_readable(model_tgt->tok_embd) &&
+        model_tgt->tok_embd->ne[0] == (int64_t) m.hparams.n_embd) {
+        LLAMA_LOG_INFO("%s: CLSM-DFlash zero-bridge/zero-tail mode: skipping device tok_embd mirror & bridge core cache (0 MiB extra ION)\n",
+                __func__);
+        return true;
+    }
+
     bool ok = ctx_dft->dspine_ensure_tok_embd_dev(model_tgt);
-    if (!st.env_cfg.no_bridge_ovr) {
+    if (has_bridge) {
         ok = ctx_dft->dspine_ensure_core_cache(model_tgt) || ok;
     }
     return ok;
@@ -1905,6 +4632,16 @@ const float * llama_dspine_get_debug_p1_logits(const struct llama_context * ctx_
         return nullptr;
     }
     const auto & v = ctx_dft->dspine_step().debug_p1_logits;
+    if (out_n) *out_n = v.size();
+    return v.empty() ? nullptr : v.data();
+}
+
+const float * llama_dspine_get_last_probs(const struct llama_context * ctx_dft, size_t * out_n) {
+    if (ctx_dft == nullptr) {
+        if (out_n) *out_n = 0;
+        return nullptr;
+    }
+    const auto & v = ctx_dft->dspine_step().out_probs;
     if (out_n) *out_n = v.size();
     return v.empty() ? nullptr : v.data();
 }
