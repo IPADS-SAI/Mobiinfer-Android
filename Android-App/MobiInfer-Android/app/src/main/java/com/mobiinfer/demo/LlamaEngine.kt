@@ -1,5 +1,6 @@
 package com.mobiinfer.demo
 
+import android.app.ActivityManager
 import android.content.Context
 import android.os.Build
 import android.util.Log
@@ -354,6 +355,21 @@ class LlamaEngine private constructor(
         fun setImageMaxSliceNumsPref(context: Context, n: Int) = ModelPrefsStore.setImageMaxSliceNumsPref(context, n)
         fun getImageScaleFactor(context: Context): Float = ModelPrefsStore.getImageScaleFactor(context, getActiveBackend())
         fun setImageScaleFactorPref(context: Context, factor: Float) = ModelPrefsStore.setImageScaleFactorPref(context, factor)
+        fun getVisionResolutionPreset(context: Context): VisionResolutionPreset =
+            ModelPrefsStore.getVisionResolutionPreset(context)
+
+        /**
+         * Persists the user's Vision Resolution preset (`256 / 512 / 1024`) and pushes
+         * updated token limits live to the active native runtime without reloading.
+         */
+        fun setVisionResolutionPreset(
+            context: Context,
+            preset: VisionResolutionPreset,
+        ): VisionResolutionPreset {
+            val saved = ModelPrefsStore.setVisionResolutionPreset(context, preset)
+            getInstanceOrNull()?.applyVisionResolutionLive(saved)
+            return saved
+        }
         fun getEnableThinking(context: Context): Boolean = ModelPrefsStore.getEnableThinking(context)
         fun setEnableThinkingPref(context: Context, enable: Boolean) = ModelPrefsStore.setEnableThinkingPref(context, enable)
         fun getSamplingTemperature(context: Context): Float = ModelPrefsStore.getSamplingTemperature(context)
@@ -1626,6 +1642,13 @@ class LlamaEngine private constructor(
 
     private val llamaDispatcher = nativeDispatcher
     private val llamaScope = CoroutineScope(llamaDispatcher + SupervisorJob())
+    private val visionPrewarmScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val visionPrewarmJob = AtomicReference<Job?>(null)
+    private val visionPrewarmInFlight = AtomicBoolean(false)
+    @Volatile
+    private var appliedImageMinTokens: Int = Int.MIN_VALUE
+    @Volatile
+    private var appliedImageMaxTokens: Int = Int.MIN_VALUE
     private val destroyed = AtomicBoolean(false)
 
     @Volatile
@@ -2209,7 +2232,15 @@ class LlamaEngine private constructor(
                 loadedRequestedContextSize = requestedContextSize
                 loadedContextSize = requestedContextSize
                 loadedKvPaged = PrefillProgress.usesPagedKvCache(requestedContextSize, isLowVmemDevice())
-                setImageTokenLimitsNative(modelInfo.imageMinTokens, modelInfo.imageMaxTokens)
+                val visionPreset = getVisionResolutionPreset(context)
+                val (imageMinTok, imageMaxTok) = VisionResolutionPreset.resolveTokenLimits(
+                    model = modelInfo,
+                    preset = visionPreset,
+                    lowVmem = isLowVmemDevice(),
+                )
+                setImageTokenLimitsNative(imageMinTok, imageMaxTok)
+                appliedImageMinTokens = imageMinTok
+                appliedImageMaxTokens = imageMaxTok
                 setElasticResizeEnabledNative(elasticEnabled)
                 setEnableThinkingNative(getEnableThinking(context))
                 setSamplingTemperatureNative(getSamplingTemperature(context))
@@ -2398,6 +2429,145 @@ class LlamaEngine private constructor(
 
     fun setSamplingTemperature(temp: Float): Float =
         setSamplingTemperature(context, temp)
+
+    internal fun applyVisionResolutionLive(preset: VisionResolutionPreset = getVisionResolutionPreset(context)) {
+        if (!nativeLoaded || _nativeCallTimedOut || destroyed.get()) {
+            return
+        }
+        llamaScope.launch {
+            applyVisionTokenLimitsLocked(preset)
+        }
+    }
+
+    private fun applyVisionTokenLimitsLocked(preset: VisionResolutionPreset) {
+        if (!nativeLoaded || _nativeCallTimedOut) return
+        val model = resolveLoadedOrSelectedModel(context)
+        val (desiredMin, desiredMax) = VisionResolutionPreset.resolveTokenLimits(
+            model = model,
+            preset = preset,
+            lowVmem = isLowVmemDevice(),
+        )
+        if (appliedImageMinTokens == desiredMin && appliedImageMaxTokens == desiredMax) {
+            return
+        }
+        setImageTokenLimitsNative(desiredMin, desiredMax)
+        appliedImageMinTokens = desiredMin
+        appliedImageMaxTokens = desiredMax
+        Log.i(TAG, "Vision resolution applied live: preset=$preset tokens=$desiredMin..$desiredMax")
+        RuntimeLogBuffer.log("vision", "Resolution preset=$preset (tokens=$desiredMin..$desiredMax)")
+    }
+
+    private suspend fun syncVisionTokenLimitsIfNeeded() {
+        if (!nativeLoaded || _nativeCallTimedOut) return
+        val preset = getVisionResolutionPreset(context)
+        val model = resolveLoadedOrSelectedModel(context)
+        val (desiredMin, desiredMax) = VisionResolutionPreset.resolveTokenLimits(
+            model = model,
+            preset = preset,
+            lowVmem = isLowVmemDevice(),
+        )
+        if (appliedImageMinTokens == desiredMin && appliedImageMaxTokens == desiredMax) {
+            return
+        }
+        withContext(llamaDispatcher) {
+            applyVisionTokenLimitsLocked(preset)
+        }
+    }
+
+    /**
+     * Triggers an asynchronous, non-blocking `mmproj` prewarm (lazy projector load +
+     * compute meta warmup) over the internal loopback server when the user opens the
+     * image picker or stages an image attachment.
+     *
+     * Safe & idempotent:
+     * - Enforces [VisionPrewarmPolicy] (NPU MoE + deferred vision + idle + MemAvailable >= 768 MiB).
+     * - Deduplicated via [visionPrewarmInFlight] so repeated triggers are no-ops.
+     * - Runs on [visionPrewarmScope] (`Dispatchers.IO`), never blocking Main or [llamaDispatcher].
+     * - Serialized natively by `SERVER_TASK_TYPE_ENSURE_MMPROJ`: if the user taps Send while
+     *   prewarm is in-flight, Send cleanly awaits the same load with zero double-loading.
+     */
+    fun prewarmVisionAsync(
+        reason: String,
+        isCallerBusy: Boolean = false,
+        isImageMode: Boolean = false,
+    ) {
+        if (destroyed.get() || !nativeLoaded || _nativeCallTimedOut) return
+        val memInfo = ActivityManager.MemoryInfo()
+        val hasMemInfo = try {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            if (am != null) {
+                am.getMemoryInfo(memInfo)
+                true
+            } else {
+                false
+            }
+        } catch (_: Throwable) {
+            false
+        }
+        val port = internalLoopbackPort
+        val token = internalLoopbackToken
+        val decision = VisionPrewarmPolicy.evaluate(
+            isHexagonNpuMoe = loadedModelIsMoe && getLoadedBackend()?.isHexagonNpu == true,
+            hasDeferredVision = deferredVisionRegisteredOnServer,
+            visionAlreadyLoaded = visionLoadedOnServer,
+            inFlight = visionPrewarmInFlight.get(),
+            engineReady = _state.value is LlamaState.ModelReady,
+            isCallerBusy = isCallerBusy,
+            isImageMode = isImageMode,
+            loopbackPort = port,
+            internalToken = token,
+            availMemBytes = if (hasMemInfo) memInfo.availMem else -1L,
+            lowMemory = hasMemInfo && memInfo.lowMemory,
+        )
+        if (decision is VisionPrewarmPolicy.Decision.Skip) {
+            Log.d(TAG, "Vision mmproj prewarm skipped ($reason): ${decision.reason}")
+            return
+        }
+        if (!visionPrewarmInFlight.compareAndSet(false, true)) {
+            Log.d(TAG, "Vision mmproj prewarm skipped ($reason): in_flight")
+            return
+        }
+        val expectedModelId = loadedModelId
+        val job = visionPrewarmScope.launch {
+            val selfJob = coroutineContext[Job]
+            val startMs = System.currentTimeMillis()
+            try {
+                syncVisionTokenLimitsIfNeeded()
+                val result = LocalServerChatClient.prewarmVision(
+                    port = port,
+                    internalToken = token,
+                )
+                val wallMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+                if (result?.isReady == true && loadedModelId == expectedModelId && deferredVisionRegisteredOnServer) {
+                    visionLoadedOnServer = true
+                }
+                val statusLabel = result?.status ?: "error"
+                val reasonSuffix = result?.reason?.takeIf { it.isNotEmpty() }?.let { " reason=$it" }.orEmpty()
+                Log.i(
+                    TAG,
+                    "Vision mmproj prewarm ($reason): status=$statusLabel prewarmed=${result?.prewarmed ?: false} " +
+                        "nativeMs=${result?.elapsedMs ?: 0L} wallMs=${wallMs}$reasonSuffix"
+                )
+                RuntimeLogBuffer.log(
+                    "vision",
+                    "Prewarm ($reason): status=$statusLabel nativeMs=${result?.elapsedMs ?: 0L} wallMs=${wallMs}$reasonSuffix"
+                )
+            } catch (e: CancellationException) {
+                Log.d(TAG, "Vision mmproj prewarm ($reason) cancelled")
+                throw e
+            } catch (t: Throwable) {
+                Log.w(TAG, "Vision mmproj prewarm ($reason) failed cleanly", t)
+            } finally {
+                visionPrewarmJob.compareAndSet(selfJob, null)
+                visionPrewarmInFlight.set(false)
+            }
+        }
+        visionPrewarmJob.set(job)
+    }
+
+    private fun cancelVisionPrewarm() {
+        visionPrewarmJob.getAndSet(null)?.cancel()
+    }
 
     /**
      * Applies or disables the optional residual projection adapter for [targetModelId]
@@ -3201,6 +3371,9 @@ class LlamaEngine private constructor(
         )
 
         val hasAnyImages = serverFirstBridge.hasAnyImagesInConversation()
+        if (hasAnyImages) {
+            syncVisionTokenLimitsIfNeeded()
+        }
         val useServerFirst = ServerFirstChatBridge.shouldUseServerFirst(
             flagEnabled = serverFirstChatEnabled,
             isHexagonNpuMoe = loadedModelIsMoe && getLoadedBackend()?.isHexagonNpu == true,
@@ -3816,12 +3989,15 @@ class LlamaEngine private constructor(
     }
 
     private fun resetServerFirstStateLocked() {
+        cancelVisionPrewarm()
         adpfHint.endInference()
         pendingSilentLoopbackDowngrade = false
         loadedModelIsMoe = false
         visionLoadedOnServer = false
         deferredVisionRegisteredOnServer = false
         hasBenchmarkRuntimeOverride = false
+        appliedImageMinTokens = Int.MIN_VALUE
+        appliedImageMaxTokens = Int.MIN_VALUE
         serverFirstBridge.reset(clearSystemPrompt = true, clearToolSchemas = true)
         pendingNativeImages.clear()
         lastServerTurnMetrics = null
@@ -3933,6 +4109,8 @@ class LlamaEngine private constructor(
     fun destroy() {
         if (!destroyed.compareAndSet(false, true)) return
         _cancelGeneration = true
+        cancelVisionPrewarm()
+        visionPrewarmScope.cancel()
         activeServerStreamJob.get()?.cancel()
         loadedModelId = null
         synchronized(Companion) {

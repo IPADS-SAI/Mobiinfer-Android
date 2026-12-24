@@ -1602,9 +1602,15 @@ Java_com_mobiinfer_demo_LlamaEngine_loadMmproj(JNIEnv *env, jobject,
         // Keep the image-token budget inside the reduced context. Without
         // this, a 3072x4096 photo expands to ~4M pixels / 9 slices and the
         // prefill runs past n_ctx, aborting with an M-RoPE position error.
-        // Applied last so an explicit Kotlin-side limit cannot undo the cap.
-        mparams.image_min_tokens = -1;
-        mparams.image_max_tokens = TIGHT_VMEM_IMAGE_MAX_TOKENS;
+        // Applied as a hard ceiling so lower user presets (e.g. 256/512) are
+        // preserved while higher/unbounded requests stay capped.
+        const int capped_max = (mparams.image_max_tokens > 0)
+            ? std::min(mparams.image_max_tokens, TIGHT_VMEM_IMAGE_MAX_TOKENS)
+            : TIGHT_VMEM_IMAGE_MAX_TOKENS;
+        mparams.image_max_tokens = capped_max;
+        if (mparams.image_min_tokens > capped_max) {
+            mparams.image_min_tokens = -1;
+        }
         LOGi("Tight-VMEM vision: image_max_tokens capped to %d",
              mparams.image_max_tokens);
     }
@@ -1767,7 +1773,25 @@ Java_com_mobiinfer_demo_LlamaEngine_setImageTokenLimitsNative(JNIEnv * /*env*/,
                                                               jint max_tokens) {
     g_image_min_tokens = (int) min_tokens;
     g_image_max_tokens = (int) max_tokens;
-    LOGi("%s: image_tokens=%d..%d", __func__, g_image_min_tokens, g_image_max_tokens);
+    int eff_min = g_image_min_tokens;
+    int eff_max = g_image_max_tokens;
+    const bool tight_vmem = (g_active_backend == RuntimeBackend::NPU_HEXAGON) && tight_htp_vmem();
+    if (tight_vmem) {
+        eff_max = (eff_max > 0)
+            ? std::min(eff_max, TIGHT_VMEM_IMAGE_MAX_TOKENS)
+            : TIGHT_VMEM_IMAGE_MAX_TOKENS;
+        if (eff_min > eff_max) {
+            eff_min = eff_max;
+        }
+    }
+    if (g_moe_runtime) {
+        g_moe_runtime->setImageTokenLimits(eff_min, eff_max);
+    } else if (g_ctx_vision) {
+        mtmd_set_image_token_limits(g_ctx_vision, eff_min, eff_max);
+    }
+    LOGi("%s: image_tokens=%d..%d (effective=%d..%d, tight_vmem=%d)",
+         __func__, g_image_min_tokens, g_image_max_tokens, eff_min, eff_max,
+         tight_vmem ? 1 : 0);
 }
 
 extern "C"
