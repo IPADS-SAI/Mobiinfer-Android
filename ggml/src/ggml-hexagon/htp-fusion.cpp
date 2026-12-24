@@ -345,11 +345,9 @@ static bool fuse_mul_mat_gelu(const ggml_hexagon_session * sess, htp_opnode & pr
         if (in && htp_tensors_overlap(dst, in)) return false;
     }
 
-    const ggml_tensor * src0 = prev.node ? prev.node->src[0] : prev.inputs[0];
     const ggml_tensor * src1 = prev.node ? prev.node->src[1] : prev.inputs[1];
-    const bool collapsed = (prev.opcode == HTP_OP_MUL_MAT_ADD)
-        ? (prev.inputs.size() >= 3 && htp_matmul_add_can_collapse(src0, src1, prev.inputs[2], dst))
-        : htp_matmul_can_collapse(src0, src1, dst);
+    const bool collapsed = (prev.outputs[0] != prev_real) ||
+                           (prev.inputs.size() >= 2 && prev.inputs[1] != src1);
 
     prev.outputs    = { collapsed ? prev.add_dummy(htp_tensor_collapse_rows(dst)) : dst };
     prev.params[15] = HTP_MM_VARIANT_GELU;
@@ -3409,7 +3407,7 @@ static bool fuse_rope_set_rows(const ggml_hexagon_session * sess, htp_opnode & p
     if (prev.inputs.size() + 1u > HTP_OP_MAX_INPUTS) return false;
 
     const auto * prev_kp = prev.kparams<htp_rope_kernel_params>();
-    if ((prev_kp->fuse_flags & HTP_ROPE_FUSE_SET_ROWS) != 0u) return false;
+    if ((prev_kp->fuse_flags & (HTP_ROPE_FUSE_SET_ROWS | HTP_ROPE_FUSE_PERMUTE_F16)) != 0u) return false;
 
     const ggml_tensor * rope_out = prev.outputs[0];
     const ggml_tensor * sr_src0  = cur.inputs[0];
@@ -3503,7 +3501,7 @@ static bool fuse_rope_permute_f16(const ggml_hexagon_session * sess, htp_opnode 
     if (!src0 || !rope_out || !cpy_src || !cpy_dst) return false;
 
     if (!ggml_hexagon_tensor_is_fuseable(rope_out)) return false;
-    if (rope_out->type != GGML_TYPE_F32 || !ggml_is_contiguous(rope_out) || rope_out->ne[3] != 1) return false;
+    if (src0->type != GGML_TYPE_F32 || rope_out->type != GGML_TYPE_F32 || !ggml_is_contiguous(rope_out) || rope_out->ne[3] != 1) return false;
     if (cpy_src->op != GGML_OP_PERMUTE || cpy_src->view_src != rope_out || cpy_src->view_offs != 0) return false;
     if (cpy_src->type != GGML_TYPE_F32 || cpy_dst->type != GGML_TYPE_F16) return false;
 
@@ -5010,6 +5008,7 @@ static bool fuse_dsv4_hc_post_rms_norm_mul(const ggml_hexagon_session * sess, ht
 
 static bool fuse_mul_mat_dsv4_hc_pre(const ggml_hexagon_session * sess, htp_opnode & prev, const htp_opnode & cur) {
     if (prev.opcode != HTP_OP_MUL_MAT || cur.opcode != HTP_OP_DSV4_HC_PRE) return false;
+    if (prev.params[15] != HTP_MM_VARIANT_NONE || !prev.fused.empty()) return false;
     if (htp_session_mdev_count(sess) > 1) return false;
     if (prev.inputs.size() != 2 || prev.outputs.size() != 1) return false;
     if (cur.inputs.size() != 2 || cur.outputs.size() != 1) return false;

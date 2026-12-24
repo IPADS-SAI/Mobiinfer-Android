@@ -1807,6 +1807,61 @@ int main(int argc, char ** argv) {
             ggml_free(ctx);
         }
         {
+            // Positive (P1-1 regression test): 3D Q8_0 HMX MUL_MAT + 3D ADD + GELU must keep
+            // outputs[0] 2D-collapsed to match the 2D-collapsed inputs[1] and inputs[2].
+            ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            weight_arena wa;
+            ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 512, 512);
+            wa.assign_weight(w, true);
+            ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 512, 16, 4); ggml_set_input(x);
+            ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 512, 16, 4); ggml_set_input(b);
+            ggml_tensor * mm = ggml_mul_mat(ctx, w, x);
+            ggml_tensor * ad = ggml_add(ctx, mm, b);
+            ggml_tensor * ge = ggml_gelu(ctx, ad);
+            ggml_set_output(ge);
+            ggml_build_forward_expand(gf, ge);
+
+            std::vector<htp_opnode> ops;
+            run_fuse_graph(gf, sess, ops);
+            check_vit(ops.size() == 1 && ops[0].opcode == HTP_OP_MUL_MAT_ADD &&
+                      ops[0].params[15] == HTP_MM_VARIANT_GELU &&
+                      ops[0].inputs.size() == 3 && ops[0].outputs.size() == 1 &&
+                      ops[0].inputs[1]->ne[2] == 1 && ops[0].inputs[2]->ne[2] == 1 &&
+                      ops[0].outputs[0]->ne[2] == 1 &&
+                      ops[0].outputs[0]->ne[1] == ops[0].inputs[1]->ne[1] &&
+                      ops[0].outputs[0]->ne[1] == 64,
+                      "3D MUL_MAT + ADD(3D) + GELU preserves 2D-collapsed output matching inputs[1..2]");
+            ggml_free(ctx);
+        }
+        {
+            // Negative (P1-2 regression test): MUL_MAT + GELU feeding DSV4_HC_PRE must NOT fuse
+            // DSV4_HC_PRE into MUL_MAT[GELU] (which would silently drop the fused GELU).
+            ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            weight_arena wa;
+            ggml_tensor * w    = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, 256, 8192);
+            wa.assign_weight(w, true);
+            ggml_tensor * act  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 64);      ggml_set_input(act);
+            ggml_tensor * hc_x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2048, 4, 64);  ggml_set_input(hc_x);
+            ggml_tensor * mm   = ggml_mul_mat(ctx, w, act);
+            ggml_tensor * ge   = ggml_gelu(ctx, mm);
+            ggml_tensor * g_3d = ggml_reshape_3d(ctx, ge, 2048, 4, 64);
+            ggml_tensor * out  = ggml_dsv4_hc_pre(ctx, hc_x, g_3d, 0.25f, true);
+            ggml_set_output(out);
+            ggml_build_forward_expand(gf, out);
+
+            std::vector<htp_opnode> ops;
+            run_fuse_graph(gf, sess, ops);
+            check_vit(ops.size() == 2 &&
+                      ops[0].opcode == HTP_OP_MUL_MAT && ops[0].params[15] == HTP_MM_VARIANT_GELU &&
+                      ops[1].opcode == HTP_OP_DSV4_HC_PRE,
+                      "MUL_MAT + GELU -> DSV4_HC_PRE is REJECTED (never drops fused GELU)");
+            ggml_free(ctx);
+        }
+        {
             // Negative: multi-use MUL_MAT_ADD output must NOT fuse GELU
             ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
             ggml_context * ctx = ggml_init(ip);

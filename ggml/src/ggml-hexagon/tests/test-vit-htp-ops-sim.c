@@ -210,8 +210,14 @@ static void test_add_norm_affine(void) {
         }
         for (uint32_t r = 0; r < R; ++r) {
             for (uint32_t d = 0; d < D; ++d) {
-                g_na[r * D + d] = det_val(0x5555u + (uint32_t) ci, r * D + d, 2.5f);
-                g_nb[r * D + d] = det_val(0x6666u + (uint32_t) ci, r * D + d, 2.5f);
+                if (r == 0u) {
+                    // Constant row (exact zero variance) exercises eps guard without NaN/Inf.
+                    g_na[r * D + d] = 1.25f;
+                    g_nb[r * D + d] = -0.5f;
+                } else {
+                    g_na[r * D + d] = det_val(0x5555u + (uint32_t) ci, r * D + d, 2.5f);
+                    g_nb[r * D + d] = det_val(0x6666u + (uint32_t) ci, r * D + d, 2.5f);
+                }
             }
         }
 
@@ -296,10 +302,10 @@ static void test_add_norm_affine(void) {
 }
 
 // ---------- Test 3: Vision M-RoPE token-block + fused ROPE+PERMUTE(0,2,1,3)+CPY(F16) ----------
-static float    g_qkv_buf[32 * 3 * 16 * 72] __attribute__((aligned(128)));
-static float    g_rope_f32[32 * 16 * 72]    __attribute__((aligned(128)));
-static _Float16 g_rope_f16[16 * 32 * 72]    __attribute__((aligned(128)));
-static int32_t  g_vpos[32 * 4]              __attribute__((aligned(128)));
+static float    g_qkv_buf[48 * 3 * 16 * 72] __attribute__((aligned(128)));
+static float    g_rope_f32[48 * 16 * 72]    __attribute__((aligned(128)));
+static _Float16 g_rope_f16[16 * 48 * 72]    __attribute__((aligned(128)));
+static int32_t  g_vpos[48 * 4]              __attribute__((aligned(128)));
 
 static void fill_vision_rope_params(int32_t op_params[16]) {
     memset(op_params, 0, sizeof(int32_t) * 16);
@@ -318,7 +324,7 @@ static void fill_vision_rope_params(int32_t op_params[16]) {
 }
 
 static void test_vision_rope_and_permute_f16(void) {
-    const uint32_t D = 72, H = 16, T = 16;
+    const uint32_t D = 72, H = 16, T = 48;
     const uint32_t nb01 = D * 4u;
     const uint32_t nb02 = 3u * H * D * 4u; // strided QKV view (13824 B)
 
@@ -337,13 +343,20 @@ static void test_vision_rope_and_permute_f16(void) {
 
     struct htp_context ctx;
     init_htp_ctx(&ctx, 8);
+    // 448 KiB budget forces tok_block=2 (n_blks=3 per HVX thread for T=48, n_hvx=8),
+    // exercising the b+2 < n_blks prefetch & 4-slot wrap-around in both workers.
+    ctx.vtcm_size = 448u * 1024u;
     struct htp_tensor t_ksrc, t_pos, t_f32_dst, t_f16_dst;
     make_tensor(&t_ksrc,    g_qkv_buf + H * D, HTP_TYPE_F32, D, H, T, 1, 4, nb01, nb02, T * nb02);
     make_tensor(&t_pos,     g_vpos,            HTP_TYPE_I32, T * 4, 1, 1, 1, 4, T * 16, T * 16, T * 16);
     make_tensor(&t_f32_dst, g_rope_f32,        HTP_TYPE_F32, D, H, T, 1, 4, D * 4, H * D * 4, T * H * D * 4);
     make_tensor(&t_f16_dst, g_rope_f16,        HTP_TYPE_F16, D, T, H, 1, 2, D * 2, T * D * 2, H * T * D * 2);
 
-    // 3A. Unfused F32 Vision M-RoPE (triggers rope_token_block_job_f32 since T=32 >= 2*n_hvx=16)
+    // 3A. Unfused F32 Vision M-RoPE (n_blks=3 -> exercises b+2 < n_blks 4-slot wrap-around)
+    struct htp_rope_token_blk_vtcm_layout tbl;
+    CHECK(htp_rope_token_blk_vtcm_layout_build(&tbl, D, H, T, 8, 0, false, false, ctx.vtcm_size) &&
+          tbl.tok_block == 2u,
+          "tokblk_f32 layout expected tok_block=2 (got %u)", (unsigned) tbl.tok_block);
     struct htp_rope_kernel_params kp_f32;
     memset(&kp_f32, 0, sizeof(kp_f32));
     kp_f32.n_hvx       = 8;
@@ -368,10 +381,11 @@ static void test_vision_rope_and_permute_f16(void) {
     op_rope(&octx_f32);
     uint64_t cyc_f32 = hexagon_sim_read_pcycles() - t0;
 
-    // 3B. Fused Vision M-RoPE + PERMUTE(0,2,1,3) + CPY(F32->F16)
+    // 3B. Fused Vision M-RoPE + PERMUTE(0,2,1,3) + CPY(F32->F16) (n_blks=3 -> exercises b+2 < n_blks)
     struct htp_rope_token_blk_vtcm_layout pfl;
-    CHECK(htp_rope_token_blk_vtcm_layout_build(&pfl, D, H, T, 8, 0, false, true, ctx.vtcm_size),
-          "PERMUTE_F16 layout build failed");
+    CHECK(htp_rope_token_blk_vtcm_layout_build(&pfl, D, H, T, 8, 0, false, true, ctx.vtcm_size) &&
+          pfl.tok_block == 2u,
+          "PERMUTE_F16 layout expected tok_block=2 (got %u)", (unsigned) pfl.tok_block);
     struct htp_rope_kernel_params kp_pf16 = kp_f32;
     kp_pf16.vtcm_size  = (uint32_t) pfl.total_bytes;
     kp_pf16.fuse_flags = HTP_ROPE_FUSE_PERMUTE_F16;
