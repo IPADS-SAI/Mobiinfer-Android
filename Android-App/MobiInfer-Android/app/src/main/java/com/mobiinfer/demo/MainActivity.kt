@@ -817,6 +817,14 @@ class MainActivity : AppCompatActivity() {
         imageGenerationToken++
     }
 
+    private fun showConversationStorageError() {
+        runOnUiThread {
+            if (!isDestroyed && !isFinishing) {
+                Toast.makeText(this, R.string.conversation_storage_error, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
     private fun openConversation(
         id: String,
         restoreContext: Boolean,
@@ -870,7 +878,6 @@ class MainActivity : AppCompatActivity() {
             }
             conversationLoadJob = lifecycleScope.launch {
                 val list = withContext(ConversationStore.ioDispatcher) {
-                    ConversationStore.setCurrentId(appCtx, id)
                     ConversationStore.list(appCtx)
                 }
                 if (loadToken != conversationLoadToken || isDestroyed || isFinishing) return@launch
@@ -885,13 +892,19 @@ class MainActivity : AppCompatActivity() {
         chatAdapter.submitList(emptyList())
         enableInput(false)
         conversationLoadJob = lifecycleScope.launch {
-            val (loaded, list) = withContext(ConversationStore.ioDispatcher) {
-                ConversationStore.setCurrentId(appCtx, id)
-                val msgs = ConversationStore.load(appCtx, id)
-                val metas = ConversationStore.list(appCtx)
-                msgs to metas
+            val (loaded, list, selectionSaved) = withContext(ConversationStore.ioDispatcher) {
+                val msgs = ConversationStore.loadOrNull(appCtx, id)
+                val saved = msgs != null && runCatching { ConversationStore.setCurrentId(appCtx, id) }.isSuccess
+                Triple(msgs, ConversationStore.list(appCtx), saved)
             }
             if (loadToken != conversationLoadToken || isDestroyed || isFinishing) return@launch
+            if (!selectionSaved) showConversationStorageError()
+            if (loaded == null) {
+                // Stay in loading mode until the draft takes ownership. Never
+                // checkpoint an empty or partial view over the damaged file.
+                startNewConversation()
+                return@launch
+            }
             isLoadingConversation = false
             messages.clear()
             val selectedModel = LlamaEngine.getSelectedModel(appCtx)
@@ -952,6 +965,8 @@ class MainActivity : AppCompatActivity() {
                 throw e
             } catch (e: Exception) {
                 Log.w(TAG, "Conversation save failed", e)
+                showConversationStorageError()
+                return@launch
             }
             try {
                 afterwards()
@@ -982,6 +997,7 @@ class MainActivity : AppCompatActivity() {
                 throw e
             } catch (e: Exception) {
                 Log.w(TAG, "Conversation save failed", e)
+                showConversationStorageError()
             }
         }
     }
@@ -2099,7 +2115,7 @@ class MainActivity : AppCompatActivity() {
         val conversationId = currentConversationId ?: return
         imageWorkScope.launch(ConversationStore.ioDispatcher + NonCancellable) {
             runCatching {
-                val saved = ConversationStore.load(applicationContext, conversationId)
+                val saved = ConversationStore.loadOrNull(applicationContext, conversationId) ?: return@runCatching
                 if (saved.any { it is ChatMessage.ImageResult && it.id == id }) return@runCatching
                 val result = ChatMessage.ImageResult(
                     id = id,

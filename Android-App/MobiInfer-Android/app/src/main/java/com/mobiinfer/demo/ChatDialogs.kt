@@ -1,6 +1,7 @@
 package com.mobiinfer.demo
 
 import android.widget.EditText
+import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
@@ -70,12 +71,12 @@ internal object ChatDialogs {
                 if (name != null && name != initialText) {
                     val appCtx = activity.applicationContext
                     activity.lifecycleScope.launch {
-                        withContext(ConversationStore.ioDispatcher + NonCancellable) {
-                            ConversationStore.rename(appCtx, meta.id, name)
+                        val renamed = withContext(ConversationStore.ioDispatcher + NonCancellable) {
+                            runCatching { ConversationStore.rename(appCtx, meta.id, name) }.isSuccess
                         }
-                        if (!activity.isDestroyed && !activity.isFinishing) {
-                            onRenamed()
-                        }
+                        if (activity.isDestroyed || activity.isFinishing) return@launch
+                        if (renamed) onRenamed()
+                        else Toast.makeText(activity, R.string.conversation_storage_error, Toast.LENGTH_LONG).show()
                     }
                 }
             }
@@ -100,15 +101,14 @@ internal object ChatDialogs {
                 val deletingCurrent = isCurrentConversation()
                 val deleteToken = if (deletingCurrent) prepareDetachCurrent() else -1L
                 activity.lifecycleScope.launch {
-                    val nextId = withContext(ConversationStore.ioDispatcher + NonCancellable) {
-                        ConversationStore.delete(appCtx, meta.id)
-                        if (deletingCurrent) {
-                            ConversationStore.list(appCtx).firstOrNull()?.id
-                        } else {
-                            null
-                        }
+                    val (deleted, nextId) = withContext(ConversationStore.ioDispatcher + NonCancellable) {
+                        val success = runCatching { ConversationStore.delete(appCtx, meta.id) }.isSuccess
+                        val remaining = if (deletingCurrent) ConversationStore.list(appCtx) else emptyList()
+                        val next = remaining.firstOrNull { it.id == meta.id } ?: remaining.firstOrNull()
+                        success to next?.id
                     }
                     if (activity.isDestroyed || activity.isFinishing) return@launch
+                    if (!deleted) Toast.makeText(activity, R.string.conversation_storage_error, Toast.LENGTH_LONG).show()
                     if (deletingCurrent) {
                         onDeletedCurrent(deleteToken, nextId)
                     } else {

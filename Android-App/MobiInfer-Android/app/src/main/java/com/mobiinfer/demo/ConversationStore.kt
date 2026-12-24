@@ -14,6 +14,7 @@ import kotlinx.coroutines.SupervisorJob
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 import java.util.UUID
 
 /**
@@ -238,6 +239,11 @@ object ConversationStore {
         return parsed
     }
 
+    // Mutations stay private until the atomic index rename succeeds.
+    private fun editableIndex(context: Context): Index = loadIndex(context).let {
+        Index(it.conversations.toMutableList(), it.currentId)
+    }
+
     private fun parseIndex(context: Context): Index {
         val base = root(context) ?: return Index(mutableListOf(), null)
         val file = regularFile(base, INDEX_FILE) ?: return rebuildIndex(base)
@@ -329,8 +335,11 @@ object ConversationStore {
         return Index(conversations, conversations.firstOrNull()?.id)
     }
 
+    private fun writableRoot(context: Context): File =
+        root(context) ?: throw IOException("Conversation storage unavailable")
+
     private fun saveIndex(context: Context, index: Index) {
-        val base = root(context) ?: return
+        val base = writableRoot(context)
         // Revalidate cached entries as well as directories discovered after startup.
         index.conversations.removeAll { storedMessages(base, it.id) == null }
         val known = index.conversations.mapTo(HashSet()) { it.id }
@@ -385,8 +394,8 @@ object ConversationStore {
 
     @Synchronized
     fun setCurrentId(context: Context, id: String) {
-        if (storedMessages(root(context) ?: return, id) == null) return
-        val index = loadIndex(context)
+        if (storedMessages(writableRoot(context), id) == null) return
+        val index = editableIndex(context)
         index.currentId = id
         saveIndex(context, index)
     }
@@ -399,7 +408,7 @@ object ConversationStore {
      */
     @Synchronized
     fun ensureCurrent(context: Context): ConversationMeta {
-        val index = loadIndex(context)
+        val index = editableIndex(context)
         val existing = index.currentId
             ?.takeIf { it.isNotBlank() }
             ?.let { id -> index.conversations.find { it.id == id } }
@@ -442,7 +451,7 @@ object ConversationStore {
 
     @Synchronized
     fun rename(context: Context, id: String, title: String) {
-        val index = loadIndex(context)
+        val index = editableIndex(context)
         val i = index.conversations.indexOfFirst { it.id == id }
         if (i < 0) return
         val old = index.conversations[i]
@@ -462,48 +471,31 @@ object ConversationStore {
     @Synchronized
     fun delete(context: Context, id: String) {
         if (!isValidConversationId(id)) return
-        val index = loadIndex(context)
+        val index = editableIndex(context)
         // Remove the directory FIRST. The index is only a cache and saveIndex()
         // adopts any directory it does not know about, so saving before the
         // delete meant a failed deletion (partial removal, EACCES)
         // was immediately re-adopted and the conversation the user just deleted
         // reappeared in the drawer.
-        val base = root(context) ?: return
-        if (!runCatching { deleteDirectory(base, id) }.getOrDefault(false)) {
-            // Still on disk: keep the entry, so the list matches what a restart
-            // would show. This has to be decided BEFORE touching `index`:
-            // loadIndex() hands back the cached object itself, so removing the
-            // entry and then logging "kept" left the live cache without it and
-            // the next saveIndex() persisted the loss.
-            Log.w(TAG, "Could not delete conversation $id; keeping its index entry")
-            runCatching {
-                CriticalLog.log("chat", "delete failed for $id; entry kept")
-            }
-            return
-        }
-        // The directory is gone, so the operation has already happened; the
-        // index must now follow it. If the write fails, roll the cache back:
-        // otherwise the cache says "deleted" while the disk index still lists
-        // the conversation, and the next launch shows a row that loads empty.
-        val previous = index.conversations.toList()
-        val previousCurrent = index.currentId
+        val base = writableRoot(context)
+        if (!deleteDirectory(base, id)) throw IOException("Cannot delete conversation")
         index.conversations.removeAll { it.id == id }
         if (index.currentId == id) index.currentId = index.conversations.firstOrNull()?.id
-        runCatching { saveIndex(context, index) }.onFailure { e ->
-            index.conversations.clear()
-            index.conversations.addAll(previous)
-            index.currentId = previousCurrent
-            Log.e(TAG, "Deleted $id but could not persist the index", e)
-            runCatching {
-                CriticalLog.log("chat", "delete of $id: index write failed, cache rolled back")
-            }
-        }
+        // The directory is already gone. A failed index write must not revive
+        // the old entry. Reparse against disk on the next read in that case.
+        cachedIndex = null
+        saveIndex(context, index)
     }
 
+    fun load(context: Context, id: String): MutableList<ChatMessage> =
+        loadOrNull(context, id) ?: mutableListOf()
+
+    // Callers that may persist the result must distinguish a valid empty chat
+    // from a failed read. Never return a successfully decoded prefix on error.
     @Synchronized
-    fun load(context: Context, id: String): MutableList<ChatMessage> {
+    internal fun loadOrNull(context: Context, id: String): MutableList<ChatMessage>? {
+        val file = storedMessages(root(context) ?: return null, id) ?: return null
         val out = mutableListOf<ChatMessage>()
-        val file = storedMessages(root(context) ?: return out, id) ?: return out
         try {
             val arr = JSONArray(file.readText())
             for (i in 0 until arr.length()) {
@@ -561,10 +553,12 @@ object ConversationStore {
                             )
                         }
                     }
+                    else -> throw IOException("Unknown conversation item type")
                 }
             }
         } catch (e: Exception) {
             Log.w(TAG, "Failed to read conversation $id", e)
+            return null
         }
         return out
     }
@@ -644,17 +638,17 @@ object ConversationStore {
         }
         if (!hasContent) return
 
-        val base = root(context) ?: return
-        val dir = conversationDirectory(base, id, create = true) ?: return
+        val base = writableRoot(context)
+        val dir = conversationDirectory(base, id, create = true) ?: throw IOException("Invalid conversation directory")
         val file = regularFile(dir, MESSAGES_FILE)
-        if (file == null && File(dir, MESSAGES_FILE).exists()) return
+        if (file == null && File(dir, MESSAGES_FILE).exists()) throw IOException("Invalid messages file")
         val newJson = arr.toString()
-        val index = loadIndex(context)
+        val index = editableIndex(context)
         val i = index.conversations.indexOfFirst { it.id == id }
 
         // Merely switching / opening a conversation persists it without any
         // content change.  Don't rewrite or bump updatedAt then.
-        val previous = file?.let { runCatching { it.readText() }.getOrNull() }
+        val previous = file?.readText()
         if (previous == newJson && i >= 0) return
         replaceFile(base, File(dir, MESSAGES_FILE), newJson)
 
