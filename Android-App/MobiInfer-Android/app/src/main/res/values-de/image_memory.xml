@@ -1,0 +1,3 @@
+<resources>
+    <string name="image_chat_release_failed">Zu wenig Speicher. Das Chatmodell konnte nicht entladen werden. Die Bilderzeugung wurde gestoppt. Starte die App neu und versuche es erneut.</string>
+</resources>

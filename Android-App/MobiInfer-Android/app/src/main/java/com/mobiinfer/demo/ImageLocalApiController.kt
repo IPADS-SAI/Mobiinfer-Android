@@ -429,7 +429,7 @@ object ImageLocalApiController {
                     statusCode = 404,
                     errorType = "invalid_request_error",
                     errorCode = "model_not_found",
-                    message = "Image model '${request.modelId}' is not installed.",
+                    message = "Requested image model is not installed.",
                     param = "model",
                 )
 
@@ -523,13 +523,12 @@ object ImageLocalApiController {
                 )
                 loadMs = SystemClock.elapsedRealtime() - loadStartMs
                 if (!ok) {
-                    val detail = engine.lastError ?: "Failed to load image model '${model.id}'"
-                    RuntimeLogBuffer.log("image-api", "Model load failed (${model.id}): $detail")
+                    RuntimeLogBuffer.log("image-api", "Model load failed (${model.id})")
                     throw ImageLocalApiServer.HttpError(
                         statusCode = 500,
                         errorType = "server_error",
                         errorCode = "model_load_failed",
-                        message = detail,
+                        message = "Failed to load the image model.",
                     )
                 }
                 loadedModelIdCache = model.id
@@ -597,13 +596,12 @@ object ImageLocalApiController {
                 }
 
                 if (usedSeed == null || !outFile.isFile || outFile.length() <= 0L) {
-                    val detail = engine.lastError ?: "Image generation failed"
-                    RuntimeLogBuffer.log("image-api", "Generation failed (${model.id}): $detail")
+                    RuntimeLogBuffer.log("image-api", "Generation failed (${model.id})")
                     throw ImageLocalApiServer.HttpError(
                         statusCode = 500,
                         errorType = "server_error",
                         errorCode = "generation_failed",
-                        message = detail,
+                        message = "Image generation failed.",
                     )
                 }
 
@@ -699,11 +697,9 @@ object ImageLocalApiController {
                     Log.i(TAG, "MemAvailable=${memAvailMb} MB < 5.5 GiB; unloading idle chat LLM before loading ImageEngine")
                     RuntimeLogBuffer.log("image-api", "Unloading idle chat LLM (MemAvailable=${memAvailMb} MB < 5.5 GiB)")
                     CriticalLog.log("image-api", "Unloading idle chat LLM before ImageEngine load (MemAvailable=${memAvailMb} MB)")
-                    try {
-                        llama.unloadModel()
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Failed to unload chat LLM before ImageEngine load: ${e.message}")
-                    }
+                    ImageApiMemoryGuard.requireReleased(
+                        ChatModelRelease.forImage(llama, cancelGenerationFirst = false),
+                    )
                     runCatching {
                         System.gc()
                         Runtime.getRuntime().gc()
