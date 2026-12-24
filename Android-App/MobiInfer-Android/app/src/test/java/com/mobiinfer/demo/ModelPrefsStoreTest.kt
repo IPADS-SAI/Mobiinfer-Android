@@ -96,6 +96,7 @@ class ModelPrefsStoreTest {
         assertEquals("moe_elastic_resize_enabled", ModelPrefsStore.KEY_ELASTIC_RESIZE)
         assertEquals("xiaomi_elastic_default_v1_migrated", ModelPrefsStore.KEY_XIAOMI_ELASTIC_DEFAULT_MIGRATED)
         assertEquals("xiaomi_npu_mmap_notice_shown", ModelPrefsStore.KEY_XIAOMI_NPU_MMAP_NOTICE_SHOWN)
+        assertEquals("legacy_snapdragon_compat_notice_shown", ModelPrefsStore.KEY_LEGACY_SNAPDRAGON_NOTICE_SHOWN)
         assertEquals("htp_dma_pacing_foreground_enabled", ModelPrefsStore.KEY_DMA_PACING)
         assertEquals("selected_model_id", ModelPrefsStore.KEY_SELECTED_MODEL)
         assertEquals("default_model_applied_id", ModelPrefsStore.KEY_DEFAULT_MODEL_APPLIED)
@@ -217,6 +218,46 @@ class ModelPrefsStoreTest {
         assertFalse(ModelPrefsStore.shouldShowXiaomiNpuMmapNotice(nonXiaomi, "vivo", "vivo"))
         assertFalse(ModelPrefsStore.shouldShowXiaomiNpuMmapNotice(nonXiaomi, "nubia", "nubia"))
         assertFalse(ModelPrefsStore.shouldShowXiaomiNpuMmapNotice(nonXiaomi, "", ""))
+    }
+
+    @Test
+    fun legacySnapdragonNoticeDetectsGen1ToGen3OnlyAndShowsOnce() {
+        val expected = listOf(
+            "SM8450" to ModelPrefsStore.LegacySnapdragonChip.SD_8_GEN_1,
+            "sm8450-ab" to ModelPrefsStore.LegacySnapdragonChip.SD_8_GEN_1,
+            "SM8475" to ModelPrefsStore.LegacySnapdragonChip.SD_8_PLUS_GEN_1,
+            "SM8475P" to ModelPrefsStore.LegacySnapdragonChip.SD_8_PLUS_GEN_1,
+            "SM8550" to ModelPrefsStore.LegacySnapdragonChip.SD_8_GEN_2,
+            "QTI SM8550-AC" to ModelPrefsStore.LegacySnapdragonChip.SD_8_GEN_2,
+            "SM8635" to ModelPrefsStore.LegacySnapdragonChip.SD_8S_GEN_3,
+            "SM8650" to ModelPrefsStore.LegacySnapdragonChip.SD_8_GEN_3,
+            "SM8650-QRD" to ModelPrefsStore.LegacySnapdragonChip.SD_8_GEN_3,
+        )
+        for ((soc, chip) in expected) {
+            assertEquals("Expected $chip for $soc", chip, ModelPrefsStore.detectLegacySnapdragonChip(soc))
+            val fresh = FakeSharedPreferences()
+            assertTrue("Should show notice on $soc", ModelPrefsStore.shouldShowLegacySnapdragonNotice(fresh, soc))
+            ModelPrefsStore.markLegacySnapdragonNoticeShown(fresh)
+            assertFalse("Should not reshow after ack on $soc", ModelPrefsStore.shouldShowLegacySnapdragonNotice(fresh, soc))
+        }
+
+        for (soc in listOf(
+            "SM8750",
+            "SM8750-AB",
+            "SM8850",
+            "SM8975",
+            "SM85500",
+            "XSM8650",
+            "MT6991",
+            "Exynos 2400",
+            "Tensor G4",
+            "",
+            "   ",
+        )) {
+            assertEquals("Unexpected legacy match for $soc", null, ModelPrefsStore.detectLegacySnapdragonChip(soc))
+            val fresh = FakeSharedPreferences()
+            assertFalse("Should not show notice on $soc", ModelPrefsStore.shouldShowLegacySnapdragonNotice(fresh, soc))
+        }
     }
 
     @Test
