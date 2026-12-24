@@ -2143,7 +2143,7 @@ static bool ggml_backend_sched_wait_all(ggml_backend_sched_t sched, bool checked
 
 enum ggml_status ggml_backend_sched_graph_compute(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     enum ggml_status err = ggml_backend_sched_graph_compute_async(sched, graph);
-    if (!ggml_backend_sched_wait_all(sched, true) && err == GGML_STATUS_SUCCESS) {
+    if (err == GGML_STATUS_SUCCESS && !ggml_backend_sched_wait_all(sched, true)) {
         return GGML_STATUS_FAILED;
     }
     return err;
@@ -2155,13 +2155,15 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
         ggml_backend_sched_reset(sched);
     }
 
-    if (!sched->is_alloc) {
-        if (!ggml_backend_sched_alloc_graph(sched, graph)) {
-            return GGML_STATUS_ALLOC_FAILED;
-        }
+    const auto status = sched->is_alloc || ggml_backend_sched_alloc_graph(sched, graph)
+        ? ggml_backend_sched_compute_splits(sched)
+        : GGML_STATUS_ALLOC_FAILED;
+    if (status != GGML_STATUS_SUCCESS) {
+        // A failed graph submission may already have set a sticky DSP error.
+        // Drain before callers perform a void synchronization during cleanup.
+        ggml_backend_sched_wait_all(sched, true);
     }
-
-    return ggml_backend_sched_compute_splits(sched);
+    return status;
 }
 
 static bool ggml_backend_sched_wait_all(ggml_backend_sched_t sched, bool checked) {

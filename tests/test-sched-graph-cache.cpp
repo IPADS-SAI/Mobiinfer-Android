@@ -81,12 +81,14 @@ static void test_sync_failure() {
     auto device = *original;
     auto registry = *device.reg;
     static bool fail_wait = false;
+    static bool drained = false;
     registry.iface.get_proc_address = [](ggml_backend_reg_t, const char * name) -> void * {
         if (std::strcmp(name, "ggml_backend_synchronize_checked") != 0) {
             return nullptr;
         }
         const ggml_backend_synchronize_checked_t wait = [](ggml_backend_t backend) {
             ggml_backend_synchronize(backend);
+            drained = true;
             return !fail_wait;
         };
         return reinterpret_cast<void *>(wait);
@@ -110,6 +112,19 @@ static void test_sync_failure() {
     assert(delivered == 0);
     ggml_backend_sched_set_eval_callback(sched, nullptr, nullptr);
     assert(ggml_backend_sched_graph_compute(sched, g.gf) == GGML_STATUS_FAILED);
+    // A graph failure can occur before the first scheduler wait. The async
+    // caller must see the original error after a checked drain has run.
+    const auto compute = cpu->iface.graph_compute;
+    cpu->iface.graph_compute = [](ggml_backend_t, ggml_cgraph *) {
+        drained = false;
+        return GGML_STATUS_FAILED;
+    };
+    assert(ggml_backend_sched_graph_compute_async(sched, g.gf) == GGML_STATUS_FAILED);
+    assert(drained);
+    drained = false;
+    ggml_backend_sched_synchronize(sched);
+    assert(!drained); // void waits retain the original backend contract
+    cpu->iface.graph_compute = compute;
     fail_wait = false;
     run_and_verify(sched, g, 4, 64, 2.0f);
     ggml_backend_sched_free(sched);
