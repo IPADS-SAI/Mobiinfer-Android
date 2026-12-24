@@ -8,6 +8,7 @@
 //   - src/llama-moe-slot-pool.cpp     (chunk_paging, chunk_pool_groups, global_pool, shared_pf_routes)
 //   - src/llama-moe-slot-pressure.cpp (pressure_step, slab_experiment, baseless_pool, release/restore)
 //   - src/llama-moe-slot-prefill.cpp  (prefill routing, install_pending_shared_pf, warm/pf workers, slot_manager)
+//   - src/llama-moe-slot-dsp.cpp      (DSP Stage-1/Stage-2 slot tables, full-resident identity preload/re-entry)
 
 #include "llama-moe-slot.h"
 #include "llama.h"
