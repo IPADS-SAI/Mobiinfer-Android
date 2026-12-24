@@ -61,7 +61,8 @@
             android:launchMode="singleTask"
             android:screenOrientation="portrait"
             android:exported="true"
-            android:configChanges="locale|layoutDirection"
+            android:resizeableActivity="true"
+            android:configChanges="locale|layoutDirection|orientation|screenSize|screenLayout|smallestScreenSize|density"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -95,7 +96,8 @@
             android:name=".ModelManagerActivity"
             android:screenOrientation="portrait"
             android:exported="false"
-            android:configChanges="locale|layoutDirection"
+            android:resizeableActivity="true"
+            android:configChanges="locale|layoutDirection|orientation|screenSize|screenLayout|smallestScreenSize|density"
             android:label="@string/model_management"
             android:parentActivityName=".MainActivity"
             android:windowSoftInputMode="adjustResize" />

@@ -125,10 +125,17 @@ class ModelManagerActivity : AppCompatActivity() {
             }
         }
 
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        updateWindowOrientation(newConfig)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         pendingDownloadModelId = savedInstanceState?.getString(KEY_PENDING_DOWNLOAD_MODEL_ID)
         setContentView(R.layout.activity_model_manager)
+        updateWindowOrientation(resources.configuration)
+        findViewById<AdaptiveColumnLayout>(R.id.model_manager_column).maxWidthDp = 720
         WindowCompat.setDecorFitsSystemWindows(window, false)
         @Suppress("DEPRECATION")
         run {
@@ -138,7 +145,9 @@ class ModelManagerActivity : AppCompatActivity() {
         }
         val rootContent = findViewById<View>(android.R.id.content)
         ViewCompat.setOnApplyWindowInsetsListener(rootContent) { view, insets ->
-            val systemBars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            val systemBars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
             view.updatePadding(
                 left = systemBars.left,
                 top = systemBars.top,
