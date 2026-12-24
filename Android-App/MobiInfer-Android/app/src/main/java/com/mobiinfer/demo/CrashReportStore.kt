@@ -314,7 +314,9 @@ object CrashReportStore {
             val rawSummary = buildString {
                 append(reasonLabel)
                 append(" (status=").append(latestExit.status).append(')')
-                if (desc.isNotEmpty()) append(": ").append(desc)
+                if (latestExit.reason == ApplicationExitInfo.REASON_CRASH_NATIVE) {
+                    append(": ").append(latestExit.traceText?.substringBefore('\n') ?: "native trace unavailable")
+                } else if (desc.isNotEmpty()) append(": ").append(desc)
             }
             val sb = StringBuilder(4096)
             appendHeader(sb, crashType, latestExit.timestampMs, meta)
@@ -493,6 +495,9 @@ object CrashReportStore {
                 ?: return null
             val trace = runCatching {
                 info.traceInputStream?.use { stream ->
+                    if (info.reason == ApplicationExitInfo.REASON_CRASH_NATIVE) {
+                        return@use NativeExitTrace.read(stream)
+                    }
                     val buf = ByteArray(MAX_TRACE_BYTES)
                     var offset = 0
                     while (offset < buf.size) {
