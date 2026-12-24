@@ -222,6 +222,7 @@ private:
 // Process-wide bridge accessors defined in llama_jni.cpp.
 PressureControllerState & pressure_controller();
 int  htp_session_count();
+int  hexagon_htp_arch();
 bool low_vmem_required();
 
 } // namespace mobiinfer

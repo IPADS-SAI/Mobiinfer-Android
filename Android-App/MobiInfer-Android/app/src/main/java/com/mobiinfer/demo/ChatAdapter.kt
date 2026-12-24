@@ -58,6 +58,20 @@ class ChatAdapter(
         // Throttle streaming Markdown re-parses to ~15 FPS so high-rate token
         // emission doesn't burn main-thread CPU during co-resident workloads.
         private const val STREAM_RENDER_INTERVAL_MS = 66L
+
+        internal fun resolveChipsetLabel(
+            soc: String,
+            backendDescription: String = "",
+            isMediaTek: Boolean = false,
+        ): String? {
+            val trimmed = soc.trim()
+            val arch = HexagonArch.resolve(backendDescription, trimmed)
+            return when {
+                arch != null -> HexagonArch.displayName(trimmed).ifBlank { "Hexagon ${arch.skelTag}" }
+                isMediaTek -> trimmed.ifBlank { "MediaTek" }
+                else -> null
+            }
+        }
         // Decoded results are cached by path: ListAdapter rebinds every time the
         // list is submitted, and re-decoding a 1-2 MB PNG on the main thread on
         // each pass would stutter while the next image streams in.
@@ -496,15 +510,11 @@ class ChatAdapter(
         private val ivWelcomeIcon: ImageView = itemView.findViewById(R.id.iv_welcome_icon)
 
         private fun bindChipset(isImageMode: Boolean) {
-            val soc = LlamaEngine.deviceSocModel
-            val chip = when (soc.take(6).uppercase()) {
-                "SM8550" -> "Snapdragon 8 Gen 2"
-                "SM8650" -> "Snapdragon 8 Gen 3"
-                "SM8750" -> "Snapdragon 8 Elite"
-                "SM8850" -> "Snapdragon 8 Elite Gen 5"
-                "SM8975" -> soc
-                else -> if (LlamaEngine.isMediaTekDevice()) soc.ifBlank { "MediaTek" } else null
-            }
+            val chip = resolveChipsetLabel(
+                soc = LlamaEngine.deviceSocModel,
+                backendDescription = LlamaEngine.getActiveBackendDescription(),
+                isMediaTek = LlamaEngine.isMediaTekDevice(),
+            )
             if (isImageMode || chip == null) {
                 tvChipset.visibility = View.GONE
                 return

@@ -192,7 +192,7 @@ class ImageEngine private constructor(
             }
         }
 
-        private val DEFAULT_SHIPPED_IMAGE_SKELS = setOf("v73", "v75", "v79", "v81", "v85")
+        private val DEFAULT_SHIPPED_IMAGE_SKELS = HexagonArch.ALL_SKEL_TAGS
 
         /**
          * Resolves the Hexagon DSP arch parameter to pass to the vendored
@@ -203,37 +203,28 @@ class ImageEngine private constructor(
         internal fun resolveHexagonArch(
             soc: String,
             availableSkels: Set<String> = DEFAULT_SHIPPED_IMAGE_SKELS,
+            backendDescription: String = "",
         ): Pair<String?, String> {
-            val mapped = when {
-                soc.contains("SM8975", true) -> "v85"   // Snapdragon 8 Elite Gen 6
-                soc.contains("SM8850", true) -> "v81"   // 8 Elite Gen 5
-                soc.contains("SM8750", true) -> "v79"   // 8 Elite
-                soc.contains("SM8650", true) -> "v75"   // 8 Gen 3
-                soc.contains("SM8635", true) -> "v75"   // 8s Gen 3
-                soc.contains("SM7675", true) -> "v75"   // 7+ Gen 3
-                soc.contains("SM7550", true) -> "v75"   // 7 Gen 3
-                soc.contains("SM8550", true) -> "v73"   // 8 Gen 2
-                soc.contains("SM8475", true) -> "v73"   // 8+ Gen 1
-                soc.contains("SM8450", true) -> "v73"   // 8 Gen 1
-                else -> null
-            }
+            val resolvedArch = HexagonArch.resolve(backendDescription, soc)
+            val mapped = resolvedArch?.skelTag
             val shippedLabel = availableSkels.sorted().joinToString(",")
             if (mapped == null) {
                 return null to "unrecognised SoC '$soc'; deferring to imagegen DSP auto-detect (shipped skels: $shippedLabel)"
             }
             if (mapped in availableSkels) {
-                return mapped to "SoC '$soc' -> $mapped"
+                val sourceLabel = if (HexagonArch.fromBackendDescription(backendDescription) != null) {
+                    "backend '$backendDescription'"
+                } else {
+                    "SoC '$soc'"
+                }
+                return mapped to "$sourceLabel -> $mapped"
             }
-            val targetNum = mapped.removePrefix("v").toIntOrNull()
-            val fallback = if (targetNum != null) {
-                availableSkels
-                    .mapNotNull { s -> s.removePrefix("v").toIntOrNull()?.let { it to s } }
-                    .filter { (num, _) -> num <= targetNum }
-                    .maxByOrNull { (num, _) -> num }
-                    ?.second
-            } else {
-                null
-            }
+            val targetNum = resolvedArch.version
+            val fallback = availableSkels
+                .mapNotNull { s -> s.removePrefix("v").toIntOrNull()?.let { it to s } }
+                .filter { (num, _) -> num <= targetNum }
+                .maxByOrNull { (num, _) -> num }
+                ?.second
             return if (fallback != null) {
                 fallback to "SoC '$soc' maps to $mapped, not in shipped skels ($shippedLabel); falling back to $fallback"
             } else {
@@ -567,8 +558,9 @@ class ImageEngine private constructor(
     // load, or null to let it auto-detect via htpdrv_get_arch().
     private fun hexagonArchForDevice(): Pair<String?, String> {
         val soc = LlamaEngine.deviceSocModel
+        val backendDesc = LlamaEngine.getActiveBackendDescription()
         val availableSkels = discoverShippedImageSkels()
-        val result = resolveHexagonArch(soc, availableSkels)
+        val result = resolveHexagonArch(soc, availableSkels, backendDesc)
         CriticalLog.log("imagegen", result.second)
         return result
     }

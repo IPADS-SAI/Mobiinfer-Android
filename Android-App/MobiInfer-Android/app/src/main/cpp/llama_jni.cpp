@@ -22,6 +22,7 @@
 
 #include "android_env_guard.h"
 #include "android_prop_bridge.h"
+#include "hexagon_arch.h"
 #include "logging.h"
 #include "chat.h"
 #include "nlohmann/json.hpp"
@@ -96,17 +97,29 @@ static std::string join(const std::vector<T> &values, const std::string &delim) 
 // Number of Hexagon (HTP) sessions to open, decided once at init(). Two
 // sessions (layers split across HTP0 + HTP1) is the dual-NSP layout the 4.7
 // tiled-expert MoE path was built for. Detected via FastRPC when possible;
-// otherwise a conservative single-session default, with only Snapdragon
-// 8 Elite (SM8750) keeping two. Overridable with MOBIINFER_HTP_SESSIONS.
+// otherwise derived from the Hexagon HTP architecture (v79 dual-CDSP gets 2;
+// >= v81 and legacy/unknown architectures stay at 1). Overridable with
+// MOBIINFER_HTP_SESSIONS.
 static int g_htp_sessions = 2;
+static std::atomic<int> g_probed_fastrpc_arch{0};
 
 // Minimal copies of the Hexagon SDK fastrpc structs (remote.h) needed to issue
-// FASTRPC_GET_DOMAINS. Kept local so this file needs no SDK include path.
+// FASTRPC_GET_DOMAINS and DSPRPC_GET_DSP_INFO(ARCH_VER). Kept local so this
+// file needs no SDK include path.
 namespace htp_probe {
-    constexpr int MAX_DOMAIN_NAMELEN = 30;
-    constexpr int FASTRPC_GET_DOMAINS = 0;   // system_req_id
-    constexpr int FASTRPC_NSP         = 1;   // fastrpc_domain_type
-    constexpr int TYPE_POS            = 5;
+    constexpr int      MAX_DOMAIN_NAMELEN  = 30;
+    constexpr int      FASTRPC_GET_DOMAINS = 0;   // system_req_id
+    constexpr int      FASTRPC_NSP         = 1;   // fastrpc_domain_type
+    constexpr int      TYPE_POS            = 5;
+    constexpr uint32_t CDSP_DOMAIN_ID      = 3;   // remote.h CDSP_DOMAIN_ID
+    constexpr uint32_t ARCH_VER            = 6;   // remote_dsp_attributes::ARCH_VER
+    constexpr uint32_t DSPRPC_GET_DSP_INFO = 2;   // handle_control_req_id::DSPRPC_GET_DSP_INFO
+
+    struct dsp_capability {
+        uint32_t domain;
+        uint32_t attribute_ID;
+        uint32_t capability;
+    };
 
     struct domain {
         int          id;
@@ -137,10 +150,33 @@ namespace htp_probe {
 } // namespace htp_probe
 
 // Guard the local copies against accidental divergence from the SDK ABI
-// (verified against remote.h: 96 / 24 / 32 bytes, sys at offset 8).
-static_assert(sizeof(htp_probe::domain)           == 96, "fastrpc_domain ABI");
-static_assert(sizeof(htp_probe::domains_info)     == 24, "fastrpc_domains_info ABI");
+// (verified against remote.h: 12 / 96 / 24 / 32 bytes, sys at offset 8).
+static_assert(sizeof(htp_probe::dsp_capability)     == 12, "remote_dsp_capability ABI");
+static_assert(sizeof(htp_probe::domain)             == 96, "fastrpc_domain ABI");
+static_assert(sizeof(htp_probe::domains_info)       == 24, "fastrpc_domains_info ABI");
 static_assert(sizeof(htp_probe::system_req_payload) == 32, "system_req_payload ABI");
+
+// Safely query the hardware Hexagon HTP architecture via FastRPC
+// remote_handle_control(DSPRPC_GET_DSP_INFO, ARCH_VER) before ggml-hexagon
+// loads. Returns 0 when unavailable (non-Qualcomm or unsupported FastRPC).
+static int probe_fastrpc_hexagon_arch(void * lib) {
+    if (!lib) {
+        return 0;
+    }
+    using rhc_t = int (*)(uint32_t, void *, uint32_t);
+    rhc_t rhc = reinterpret_cast<rhc_t>(dlsym(lib, "remote_handle_control"));
+    if (!rhc) {
+        return 0;
+    }
+    htp_probe::dsp_capability cap = {};
+    cap.domain       = htp_probe::CDSP_DOMAIN_ID;
+    cap.attribute_ID = htp_probe::ARCH_VER;
+    cap.capability   = 0;
+    if (rhc(htp_probe::DSPRPC_GET_DSP_INFO, &cap, sizeof(cap)) != 0) {
+        return 0;
+    }
+    return mobiinfer::decode_fastrpc_arch_ver(cap.capability);
+}
 
 static int detect_htp_sessions(std::string & soc_out) {
     soc_out = mobiinfer::android_prop_get("ro.soc.model");
@@ -150,22 +186,27 @@ static int detect_htp_sessions(std::string & soc_out) {
         return override_n;
     }
 
-    // Conservative default when we cannot measure: one session. Only the one
-    // platform we know brings up a second NSP gets two. Everything else
-    // (8 Gen 3 / 8 Gen 5 / unknown) stays at one until proven otherwise.
+    int probed_arch = 0;
+
+    // Conservative default when FastRPC domain enumeration is unavailable:
+    // resolve HTP architecture (probed DSP arch first, SoC token fallback) and
+    // enable two sessions only on dual-CDSP v79; >= v81 and legacy/unknown stay at one.
     auto fallback = [&]() -> int {
-        if (soc_out.compare(0, 6, "SM8750") == 0) {   // Snapdragon 8 Elite (8 Gen 4)
-            return 2;
-        }
-        return 1;
+        const int arch = mobiinfer::detect_hexagon_htp_arch_version(probed_arch, soc_out);
+        return mobiinfer::default_htp_sessions_for_arch(arch);
     };
 
     // Measured path: ask the FastRPC driver how many NSP (CDSP / HTP) domains
-    // are up. Available on SM8850 (8 Gen 5, reports one); absent on SM8750.
+    // are up, and record the hardware DSP architecture via DSPRPC_GET_DSP_INFO.
     void * lib = dlopen("libcdsprpc.so", RTLD_NOW);
     if (!lib) {
         LOGi("libcdsprpc.so not loadable - using fallback HTP sessions");
         return fallback();
+    }
+
+    probed_arch = probe_fastrpc_hexagon_arch(lib);
+    if (probed_arch > 0) {
+        g_probed_fastrpc_arch.store(probed_arch, std::memory_order_release);
     }
 
     using rsr_t = int (*)(htp_probe::system_req_payload *);
@@ -255,10 +296,26 @@ static std::string format_last_error() {
 static void unload_native_state();
 
 // Exposed to moe_runtime.cpp via moe_pressure_bridge.h so the MoE runtime
-// picks the same number of HTP devices as the JNI layer.
+// picks the same HTP session count and DSP architecture as the JNI layer.
 namespace mobiinfer {
 int htp_session_count() {
     return g_htp_sessions;
+}
+
+int hexagon_htp_arch() {
+    const int backend_arch = query_hexagon_arch();
+    const int probed = backend_arch > 0
+        ? backend_arch
+        : g_probed_fastrpc_arch.load(std::memory_order_acquire);
+    std::string soc;
+    {
+        std::lock_guard<std::mutex> lock(g_last_error_mutex);
+        soc = g_soc_model;
+    }
+    if (soc.empty()) {
+        soc = mobiinfer::android_prop_get("ro.soc.model");
+    }
+    return mobiinfer::detect_hexagon_htp_arch_version(probed, soc);
 }
 } // namespace mobiinfer
 
@@ -808,8 +865,8 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         // HTP0 session probing).
         ScopedHtpProbeFile htp_probe_guard(g_allow_htp ? probe_path : nullptr);
         // Register the HTP sessions before the backend's one-time registry
-        // initialization. Two sessions on dual-CDSP SoCs (8 Elite / SM8750);
-        // one on single-CDSP SoCs (8 Gen 5 / SM8850). Dense models still
+        // initialization. Two sessions on dual-CDSP v79; one on single-CDSP
+        // >= v81 and legacy/unknown architectures. Dense models still
         // explicitly select only HTP0.
         std::string soc_model;
         if (g_allow_htp) {
@@ -822,6 +879,7 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
             }
         } else {
             soc_model = mobiinfer::android_prop_get("ro.soc.model");
+            g_probed_fastrpc_arch.store(0, std::memory_order_release);
             g_htp_sessions = 0;
             LOGi("HTP disabled (chipset policy or crash-guard fallback); using Vulkan GPU / CPU");
         }
@@ -830,7 +888,9 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
             g_soc_model = soc_model;
         }
         setenv("GGML_HEXAGON_DEVICES", g_htp_sessions > 1 ? "2" : "1", 1);
-        LOGi("HTP sessions: %d (ro.soc.model=%s)", g_htp_sessions, soc_model.c_str());
+        const int detected_arch = mobiinfer::detect_hexagon_htp_arch_version(
+                g_probed_fastrpc_arch.load(std::memory_order_acquire), soc_model);
+        LOGi("HTP sessions: %d (arch=v%d, ro.soc.model=%s)", g_htp_sessions, detected_arch, soc_model.c_str());
         // On heterogeneous big.LITTLE Android SoCs (e.g. SM8250, SM8850, SM8850P),
         // libomp can abort in __kmp_aux_affinity_initialize on the first CPU graph
         // even during Hexagon inference. Disable topology discovery by default on
