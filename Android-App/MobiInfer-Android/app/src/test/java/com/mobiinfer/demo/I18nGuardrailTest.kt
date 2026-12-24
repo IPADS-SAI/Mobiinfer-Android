@@ -81,6 +81,16 @@ class I18nGuardrailTest {
     }
 
     @Test
+    fun traditionalChineseDoesNotConfuseMemoryOperationsWithUninstalling() {
+        val strings = parseStringsXml(File(mainDir(), "res/values-b+zh+Hant/strings.xml")).first
+        for (key in listOf("status_unloading", "tool_unloading_model", "context_size_streaming_experimental_hint")) {
+            assertFalse(key, strings.getValue(key).contains("解除安裝"))
+        }
+        assertFalse(strings.getValue("download_file_ready").contains("校驗透過"))
+        assertFalse(strings.getValue("residual_adapter_description").contains("零過載"))
+    }
+
+    @Test
     fun defaultBucketIsEnglishAndAllLocaleBucketsHaveExactKeyParity() {
         val resDir = File(mainDir(), "res")
         assertFalse(

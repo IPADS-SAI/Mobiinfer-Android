@@ -561,7 +561,7 @@
     <string name="image_model_download_failed">The image model download did not finish</string>
     <string name="image_model_paused_hint">Image model download is paused; tap Resume to continue</string>
     <string name="image_load_failed">Could not load the image model</string>
-    <string name="image_copy_error">Copy error</string>
+    <string name="image_copy_error">Copy error message</string>
     <string name="image_error_copied">Copied</string>
     <string name="image_stage_loading">Preparing the model…</string>
     <string name="image_stage_encoding">Reading your prompt…</string>

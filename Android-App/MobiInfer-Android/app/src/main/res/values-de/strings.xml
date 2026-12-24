@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-<string name="htp_probe_crashed_fallback">Vorherige NPU-Prüfung abgestürzt; zurück auf GPU/CPU</string>
+<string name="htp_probe_crashed_fallback">Nach einem Absturz bei der letzten NPU-Prüfung wurde auf GPU/CPU umgeschaltet</string>
 <string name="local_api_title">Lokaler API-Server (experimentell)</string>
 <string name="local_api_port_hint">Port (1024–65535, Standard 8080)</string>
 <string name="local_api_key_optional">API-Key (optional)</string>
@@ -18,8 +18,8 @@
 <string name="local_api_stop">Stoppen</string>
 <string name="local_api_copy_address">Adresse kopieren</string>
 <string name="local_api_address_copied">API-Adresse kopiert</string>
-<string name="local_api_copy_config">Agent-Konfig kopieren</string>
-<string name="local_api_copy_config_title">Coding-Agent-Konfig kopieren</string>
+<string name="local_api_copy_config">Agent-Konfiguration kopieren</string>
+<string name="local_api_copy_config_title">Coding-Agent-Konfiguration kopieren</string>
 <string name="local_api_preset_opencode">opencode.json</string>
 <string name="local_api_preset_openai_compat">Goose / Cline / Cursor</string>
 <string name="local_api_preset_curl">curl-Smoke-Test</string>
@@ -105,11 +105,11 @@
 <string name="welcome_desc">Ich kann dir helfen zu lernen, Inspiration zu finden und schneller zu arbeiten – und ich verstehe auch Bilder.</string>
 <string name="welcome_desc_text">Ich kann dir helfen zu lernen, Inspiration zu finden und schneller zu arbeiten – frag mich einfach alles.</string>
 <string name="suggestion_1">Privates Ausgabenbuch\nper SMS</string>
-<string name="suggestion_1_prompt">Organisiere die 8 Zahlungs-SMS unten offline in einer Markdown-Ausgabentabelle (Kopfzeile: | Datum | Zeit | Händler | Kategorie | Betrag |). Wähle die Kategorie nur aus Gastronomie/Transport/Einkaufen/Medizin/Versorgung, übernimm die Originalwerte unverändert und endest mit einem Satz zur Gesamtanzahl ohne zusätzliche Kommentare:\n1. 05-10 08:25 Card Starbucks JingAn 38.00\n2. 05-10 12:18 Card FreshBite Xujiahui 42.50\n3. 05-11 09:05 RideShare Express Trip 29.80\n4. 05-11 19:40 Grocery FreshMart Mall 126.40\n5. 05-12 10:15 City Hospital Outpatient Fee 50.00\n6. 05-12 14:30 State Grid May Electricity 186.20\n7. 05-13 18:10 TeaHouse Harbor Plaza 19.00\n8. 05-14 08:50 Metro Line 2 Fare 5.00</string>
+<string name="suggestion_1_prompt">Organisiere die 8 Zahlungs-SMS unten offline in einer Markdown-Ausgabentabelle (Kopfzeile: | Datum | Zeit | Händler | Kategorie | Betrag |). Wähle die Kategorie nur aus Gastronomie/Transport/Einkaufen/Medizin/Versorgung, übernimm die Originalwerte unverändert und ende mit einem Satz zur Gesamtanzahl ohne zusätzliche Kommentare:\n1. 05-10 08:25 Card Starbucks JingAn 38.00\n2. 05-10 12:18 Card FreshBite Xujiahui 42.50\n3. 05-11 09:05 RideShare Express Trip 29.80\n4. 05-11 19:40 Grocery FreshMart Mall 126.40\n5. 05-12 10:15 City Hospital Outpatient Fee 50.00\n6. 05-12 14:30 State Grid May Electricity 186.20\n7. 05-13 18:10 TeaHouse Harbor Plaza 19.00\n8. 05-14 08:50 Metro Line 2 Fare 5.00</string>
 <string name="suggestion_2">Was ist auf diesem Bild zu sehen?</string>
 <string name="image_only_prompt">Beschreibe dieses Bild im Detail und nenne die wichtigsten Informationen.</string>
 <string name="suggestion_1_text">Gruppenchat:\nAktionsplan</string>
-<string name="suggestion_text_prompt">Wandle den folgenden Arbeits-Gruppenchat in einen klaren Markdown-Aktionsplan um: eine Punktliste unter `### Wichtige Entscheidungen` und eine Tabelle `### Aufgaben` (Kopfzeile: | # | Verantwortlich | Aufgabe | Frist |). übernimm die Originalnamen und -zeiten unverändert und ohne Fülltext:\nAlex: We ship v2.0 next Wednesday, and all APIs must freeze by Friday EOD.\nMaya: I will share the redesigned home mockups in the group for sign-off before Thursday 18:00.\nKevin: I will handle Android crash fixes and regression testing, with the test report ready before Friday 16:00.\nChloe: I will prepare the app store release notes and promo screenshots before Saturday 12:00.\nDavid: I will finish deploying the staged rollout script before Monday 10:00 and stay on call on launch day.\nAlex: Great, final go/no-go meeting on Monday 14:00 in Room 3F, everyone attends.</string>
+<string name="suggestion_text_prompt">Wandle den folgenden Arbeits-Gruppenchat in einen klaren Markdown-Aktionsplan um: eine Punktliste unter `### Wichtige Entscheidungen` und eine Tabelle `### Aufgaben` (Kopfzeile: | # | Verantwortlich | Aufgabe | Frist |). Übernimm die Originalnamen und -zeiten unverändert und ohne Fülltext:\nAlex: We ship v2.0 next Wednesday, and all APIs must freeze by Friday EOD.\nMaya: I will share the redesigned home mockups in the group for sign-off before Thursday 18:00.\nKevin: I will handle Android crash fixes and regression testing, with the test report ready before Friday 16:00.\nChloe: I will prepare the app store release notes and promo screenshots before Saturday 12:00.\nDavid: I will finish deploying the staged rollout script before Monday 10:00 and stay on call on launch day.\nAlex: Great, final go/no-go meeting on Monday 14:00 in Room 3F, everyone attends.</string>
 <string name="suggestion_2_text">Schreibe ein kurzes Gedicht über den Frühling.</string>
 <string name="model_management">Modellverwaltung</string>
 <string name="image_scale_title">Bildskalierung</string>
@@ -521,7 +521,7 @@
 <string name="image_model_download_failed">Der Download des Bildmodells wurde nicht abgeschlossen</string>
 <string name="image_model_paused_hint">Der Download des Bildmodells ist pausiert; tippe auf Fortsetzen, um weiterzumachen</string>
 <string name="image_load_failed">Das Bildmodell konnte nicht geladen werden</string>
-<string name="image_copy_error">Fehler beim Kopieren</string>
+<string name="image_copy_error">Fehlermeldung kopieren</string>
 <string name="image_error_copied">Kopiert</string>
 <string name="image_stage_loading">Das Modell wird vorbereitet…</string>
 <string name="image_stage_encoding">Dein Prompt wird gelesen…</string>
@@ -584,7 +584,7 @@
 <string name="doc_meta_summary_pages">%1$s · %2$d Seiten · %3$s · ~%4$s Tokens</string>
 <string name="doc_meta_truncated">Auf das aktuelle Kontextfenster gekürzt (%1$s / %2$s Tokens)</string>
 <string name="doc_context_recommend_toast">Das Dokument hat ~%1$s Tokens und wurde gekürzt; erwäge, die Kontextlänge in den Einstellungen auf %2$s zu erhöhen</string>
-<string name="doc_truncated_toast">Das Dokument hat %1$d Zeichen (~%2$s Tokens); gekürzt auf %3$d Zeichen (~%4$s Tokens), damit es ins aktuelle Kontext passt</string>
+<string name="doc_truncated_toast">Das Dokument hat %1$d Zeichen (~%2$s Tokens); gekürzt auf %3$d Zeichen (~%4$s Tokens), damit es in den aktuellen Kontext passt</string>
 <string name="doc_err_unsupported">Nicht unterstütztes Dateiformat. Bitte wähle eine PDF-, DOCX-, TXT-, Markdown- oder Quellcode-Datei.</string>
 <string name="doc_image_vision_unavailable_toast">Das aktuelle Modell hat keine Vision-Gewichte installiert. Wechsle zu einem Vision-Modell oder aktualisiere, um den Vision-Projektor herunterzuladen.</string>
 <string name="doc_err_too_large">Die Datei ist zu groß (Limit: 20 MB). Bitte teile sie vor dem Import.</string>
@@ -696,7 +696,7 @@
     <string name="config_image_tool_unsupported_npu">Erfordert eine Snapdragon-Hexagon-NPU; lokale Bilderzeugung ist auf dem aktuellen Backend nicht verfügbar.</string>
     <string name="local_api_lan_warning_with_key">API-Key-Authentifizierung ist aktiv; dennoch nur für vertrauenswürdiges WLAN empfohlen.</string>
     <string name="error_download_locked_other_process">Dieses Modell wird bereits in einem anderen Prozess heruntergeladen. Bitte später erneut versuchen.</string>
-    <string name="error_native_lib_incompatible">Lokale Inferenzbibliothek konnte nicht geladen werden. Bitte APK und Gerätekompatibilität prüfen.</string>
+    <string name="error_native_lib_incompatible">Native Inferenzbibliothek konnte nicht geladen werden. Bitte APK und Gerätekompatibilität prüfen.</string>
     <string name="error_native_call_timed_out">Ein nativer Aufruf hat das Zeitlimit überschritten. Bitte App neu starten, bevor ein Modell geladen wird.</string>
     <string name="error_model_load_generic">Modell konnte nicht geladen werden.</string>
     <string name="error_backend_preflight_failed">Inferenz-Backend konnte nicht vorbereitet werden.</string>
@@ -717,7 +717,7 @@
     <string name="copy_response">Antwort kopieren</string>
     <string name="response_copied">Antwort kopiert</string>
     <string name="response_copy_failed">Kopieren der Antwort fehlgeschlagen</string>
-    <string name="imagegen_native_unavailable">Die Komponente zur Bilderzeugung konnte nicht geladen werden. Installieren Sie eine Vollversion mit Bilderzeugung und versuchen Sie es erneut.</string>
+    <string name="imagegen_native_unavailable">Die Komponente zur Bilderzeugung konnte nicht geladen werden. Installiere eine Vollversion mit Bilderzeugung und versuche es erneut.</string>
     <string name="moe_prefill_allocation_error">Beim Verarbeiten der Eingabe konnte kein Speicher für den Experten-Cache reserviert werden (Schicht %1$d, Gruppe %2$d, %3$d Plätze angefordert). Schließe andere Apps oder kürze die Eingabe und versuche es erneut.</string>
     <string name="moe_prefill_memory_limit">Speichergrenze des Experten-Cache erreicht. %1$d MiB verfügbar, %2$d MiB reserviert, ca. %3$d MiB pro Block (Schicht %4$d, Gruppe %5$d, %6$d Plätze angefordert). Schließe andere Apps oder kürze die Eingabe und versuche es erneut.</string>
     <string name="error_native_load_model">Modellgewichte (Fehlercode %1$d)</string>
