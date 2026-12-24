@@ -6423,6 +6423,8 @@ void llama_moe_slot_runtime::impl::process_lookahead_predictions_core(
         const moe_handoff_context & trace_context,
         const ggml_tensor * lookahead_pred,
         const decode_phase_b_state * snap) {
+    float scores_by_horizon[2][256];
+    bool spec_active[2] = {};
     auto & all_ids = state.scratch_all_ids;
     int32_t ranks_total = 0;
     int32_t rows        = 0;
@@ -6492,9 +6494,41 @@ void llama_moe_slot_runtime::impl::process_lookahead_predictions_core(
             const int32_t target = layer + kb + 1;
             const int32_t kb_k = (kb > 0 && rows > 1) ? std::min<int32_t>(depth_k, 6) : depth_k;
             const float * pf_block = logits_ptr + (size_t) (kb + 1) * block_floats;
-            ms->momentum.predict_topk(
-                target, kb, graph_epoch, pf_block, rows, kb_k,
-                all_ids.data(), ranks_total, depth_k);
+            const int     spec_index = model.spec_projection_index(layer, target, env.lookahead_horizon);
+            if (spec_index >= 0 && rows <= 16 && n_expert == 256) {
+                // Score candidates against the eighth-ranked expert of each
+                // verification row. Max pooling counts a shared read only once.
+                auto *        spec_scores = scores_by_horizon[kb];
+                float         raw[16 * 256];
+                int32_t       top[16 * 16];
+                const float * bias = model.spec_bias.data() + spec_index * 256;
+                for (int r = 0; r < rows; ++r) {
+                    for (int e = 0; e < 256; ++e) {
+                        raw[256 * r + e] = pf_block[256 * r + e] + bias[e];
+                    }
+                }
+                ms->momentum.predict_topk(target, kb, graph_epoch, raw, rows, 8, top, 16, 8, raw);
+                std::fill_n(spec_scores, 256, -1.0f);
+                for (int r = 0; r < rows; ++r) {
+                    auto * v   = raw + 256 * r;
+                    float  sum = 0, ss = 0;
+                    for (int e = 0; e < 256; ++e) {
+                        sum += v[e];
+                        ss += v[e] * v[e];
+                    }
+                    float  inv = 1.0f / std::sqrt(std::max(1e-9f, (ss - sum * sum / 256) / 255));
+                    auto * ids = top + r * 16 + kb * 8;
+                    for (int j = 0; j < 8; ++j) {
+                        const int e    = ids[j];
+                        spec_scores[e] = std::max(spec_scores[e], (v[e] - v[ids[7]]) * inv);
+                    }
+                    std::copy_n(ids, depth_k, all_ids.data() + r * ranks_total + kb * depth_k);
+                }
+                spec_active[kb] = true;
+            } else {
+                ms->momentum.predict_topk(target, kb, graph_epoch, pf_block, rows, kb_k, all_ids.data(), ranks_total,
+                                          depth_k);
+            }
         }
     } else {
         // pred 的形状是 [horizon*depth, rows]：ne0 上连着 horizon 个目标层，
@@ -6558,7 +6592,17 @@ void llama_moe_slot_runtime::impl::process_lookahead_predictions_core(
         }
         auto & pred = state.scratch_pred_out;
         const bool far_horizon = (kb > 0);
-        if (rows > 1) {
+        if (kb < 2 && spec_active[kb]) {
+            const float threshold = kb ? 0.12f : 0.06f;
+            const auto * spec_scores = scores_by_horizon[kb];
+            pred.clear();
+            for (int e = 0; e < 256; ++e) {
+                if (spec_scores[e] >= threshold) {
+                    pred.push_back(e);
+                }
+            }
+            std::sort(pred.begin(), pred.end(), [&](int a, int b) { return spec_scores[a] > spec_scores[b]; });
+        } else if (rows > 1) {
             llama_moe::precision_filter_predicted_experts(
                     all_ids.data(), rows, ranks_total, kb, block_stride, active_width, n_expert,
                     far_horizon, pred);
@@ -6616,7 +6660,12 @@ void llama_moe_slot_runtime::impl::process_lookahead_predictions_core(
             !extra_h1_front && kb == 0 && horizon > 1;
         const bool regular_arm = (kb + 1 == horizon || extra_h1_front);
         const int32_t total_uncached_cap = adaptive_lookahead.effective_uncached_cap(false, eff_pf_depth);
-        const int32_t far_uncached_cap   = adaptive_lookahead.effective_uncached_cap(true,  eff_pf_depth);
+        // Shift reads earlier only for the learned two-layer predictor.
+        // Never increase the adaptive per-layer budget or affect other horizons.
+        constexpr int32_t requested_far = 4;
+        const int32_t far_uncached_cap = kb == 1 && spec_active[1]
+            ? std::min(total_uncached_cap, requested_far)
+            : adaptive_lookahead.effective_uncached_cap(true, eff_pf_depth);
         // Under chunk_paging, adapt speculative lookahead to each target layer's live capacity:
         //   - Full layer (k8_missing == 0): unchanged full lookahead.
         //   - Base-only layer (e.g. 2/4 chunks = 94 slots): skip lookahead I/O completely

@@ -6,6 +6,7 @@
 #include "llama-model.h"
 #include "llama-model-config.h"
 #include "llama-residual-proj.h"
+#include <fstream>
 
 #include "llama-arch.h"
 #include "llama-ext.h"
@@ -1945,6 +1946,54 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 #endif
+
+    const char * pf_file = std::getenv("LLAMA_MOE_SPEC_PROJECTION");
+    if (pf_file && *pf_file && arch == LLM_ARCH_QWEN4EXP && layers.size() == 40 &&
+        hparams.n_expert == 256 && hparams.n_embd == 2048) {
+        constexpr int pairs = 2 * (sizeof(spec_targets) / sizeof(int));
+        std::ifstream file(pf_file, std::ios::binary);
+        char magic[8];
+        if (!file.read(magic, 8) || std::memcmp(magic, "MOELIN01", 8) != 0) {
+            throw std::runtime_error("invalid linear lookahead header");
+        }
+        auto * gate = layers[2].ffn_gate_inp;
+        if (!gate || !gate->buffer) {
+            throw std::runtime_error("missing lookahead router backend");
+        }
+        ggml_context_ptr meta(ggml_init({ 2 * pairs * ggml_tensor_overhead(), nullptr, true }));
+        if (!meta) {
+            throw std::runtime_error("cannot allocate lookahead metadata");
+        }
+        for (int i = 0; i < 2 * pairs; ++i) {
+            auto * w = ggml_new_tensor_2d(meta.get(), GGML_TYPE_F32, 2048, 256);
+            ggml_format_name(w, "spec_pf.%d", i);
+            spec_pf.push_back(w);
+        }
+        std::vector<ggml_backend_buffer_ptr> buffers;
+        buffers.emplace_back(ggml_backend_alloc_ctx_tensors_from_buft(meta.get(), ggml_backend_buffer_get_type(gate->buffer)));
+        if (!buffers.back()) {
+            throw std::runtime_error("cannot allocate lookahead weights");
+        }
+        ggml_backend_buffer_set_usage(buffers.back().get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        spec_bias.resize(pairs * 256);
+        auto read_values = [&](std::vector<float> & values) {
+            if (!file.read(reinterpret_cast<char *>(values.data()), values.size() * sizeof(float)) ||
+                !std::all_of(values.begin(), values.end(), [](float v) { return std::isfinite(v); })) {
+                throw std::runtime_error("invalid linear lookahead values");
+            }
+        };
+        read_values(spec_bias);
+        std::vector<float> tmp(2048 * 256);
+        for (auto * w : spec_pf) {
+            read_values(tmp);
+            ggml_backend_tensor_set(w, tmp.data(), 0, ggml_nbytes(w));
+        }
+        if (file.peek() != EOF) {
+            throw std::runtime_error("extra linear lookahead data");
+        }
+        pimpl->ctxs_bufs.emplace_back(std::move(meta), std::move(buffers));
+        LLAMA_LOG_INFO("linear MoE lookahead projections loaded for six targets\n");
+    }
 
     if (use_mmap_buffer) {
         for (auto & mapping : ml.mappings) {
