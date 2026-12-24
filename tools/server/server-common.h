@@ -85,7 +85,7 @@ struct server_grammar_trigger {
     }
 };
 
-std::string format_decode_failure(int ret, int32_t n_tokens, bool embeddings, bool spec_verify);
+std::string format_decode_failure(int ret, int32_t n_tokens, bool embeddings, bool any_slot_spec_verify);
 
 json format_error_response(const std::string & message, const enum error_type type);
 
