@@ -1988,7 +1988,8 @@ struct llama_moe_slot_runtime::impl {
                                    const std::atomic<bool> * cancel_flag = nullptr,
                                    bool * allocated_new = nullptr, bool * mem_stopped = nullptr,
                                    bool caller_may_sync_dsp = false,
-                                   bool * refused_in_flight = nullptr);
+                                   bool * refused_in_flight = nullptr,
+                                   int64_t * stopped_avail_kb = nullptr);
     bool ensure_pf_delta_chunks(int32_t dgid, int bank_id, int32_t need_slots,
                                 bool allow_dsp_sync, bool * refused_in_flight,
                                 llama_moe_prefill_error & memory);
