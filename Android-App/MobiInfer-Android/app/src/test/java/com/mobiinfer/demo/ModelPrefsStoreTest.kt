@@ -820,4 +820,40 @@ class ModelPrefsStoreTest {
         assertEquals(9095, ModelPrefsStore.llmPortConflictsWithImageApi(9095, configuredImagePort = 8081, runningImagePort = 9095))
         assertEquals(null, ModelPrefsStore.llmPortConflictsWithImageApi(8080, configuredImagePort = 8081, runningImagePort = 9095))
     }
+
+    @Test
+    fun visionResolutionPresetDefaultsHighResPersistsLiveAndFallsBackSafely() {
+        val prefs = FakeSharedPreferences()
+        assertEquals("vision_resolution_max_tokens", ModelPrefsStore.KEY_VISION_RESOLUTION_MAX_TOKENS)
+        assertEquals(1024, ModelPrefsStore.DEFAULT_VISION_RESOLUTION_MAX_TOKENS)
+
+        // Fresh install defaults to High-Res (1024) so existing accuracy/grounding never regresses.
+        assertEquals(VisionResolutionPreset.HIGH_RES, ModelPrefsStore.getVisionResolutionPreset(prefs))
+
+        // Switching across presets persists exact maxTokens and never flags runtime model reload.
+        assertEquals(
+            VisionResolutionPreset.BALANCED,
+            ModelPrefsStore.setVisionResolutionPreset(prefs, VisionResolutionPreset.BALANCED)
+        )
+        assertEquals(512, prefs.getInt(ModelPrefsStore.KEY_VISION_RESOLUTION_MAX_TOKENS, -1))
+        assertEquals(VisionResolutionPreset.BALANCED, ModelPrefsStore.getVisionResolutionPreset(prefs))
+        assertFalse(
+            "Vision resolution updates live and must not mark runtime reload",
+            ModelPrefsStore.consumeRuntimeReloadPending(prefs)
+        )
+
+        assertEquals(
+            VisionResolutionPreset.FAST,
+            ModelPrefsStore.setVisionResolutionPreset(prefs, VisionResolutionPreset.FAST)
+        )
+        assertEquals(256, prefs.getInt(ModelPrefsStore.KEY_VISION_RESOLUTION_MAX_TOKENS, -1))
+        assertEquals(VisionResolutionPreset.FAST, ModelPrefsStore.getVisionResolutionPreset(prefs))
+
+        // Unknown / corrupted stored values fall back cleanly to default HIGH_RES (1024).
+        prefs.edit().putInt(ModelPrefsStore.KEY_VISION_RESOLUTION_MAX_TOKENS, 999).apply()
+        assertEquals(VisionResolutionPreset.HIGH_RES, ModelPrefsStore.getVisionResolutionPreset(prefs))
+
+        prefs.edit().putString(ModelPrefsStore.KEY_VISION_RESOLUTION_MAX_TOKENS, "corrupt").apply()
+        assertEquals(VisionResolutionPreset.HIGH_RES, ModelPrefsStore.getVisionResolutionPreset(prefs))
+    }
 }

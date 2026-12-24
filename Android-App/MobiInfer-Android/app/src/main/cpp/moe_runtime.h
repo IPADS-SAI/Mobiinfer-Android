@@ -115,6 +115,7 @@ public:
     void setThinking(bool enabled);
     void setSamplingTemperature(float temp);
     bool setResidualProjection(const std::string & path, float scale);
+    bool setImageTokenLimits(int min_tokens, int max_tokens);
     void setSystemPrompt(const std::string & text);
     void addImage(const uint8_t * data, size_t size);
     void submit(const std::string & text, int n_predict);
