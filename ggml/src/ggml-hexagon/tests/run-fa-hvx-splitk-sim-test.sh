@@ -157,11 +157,24 @@ for ARCH in $ARCHS; do
     "$HBIN/hexagon-llvm-objdump" -d "$BIN" | python3 -c "
 import sys, re
 want = {
+    'fa_hvx_dot_4q_rx64_d128',
+    'fa_hvx_dot_4q_rx64_d64',
+    'fa_hvx_qk_block_group',
+    'fa_hvx_dot_f16_rx32_store',
+    'fa_hvx_pack_f32x2_to_f16_slot',
+    'fa_hvx_softmax_1h',
+    'fa_hvx_softmax_2h',
+    'fa_hvx_exp2_ms_2h',
+    'fa_hvx_v_acc_dealt_2h_d128',
+    'fa_hvx_v_acc_dealt_2h_d64',
+    'fa_hvx_v_acc_dealt_1h',
+    'fa_hvx_undeal_vkq32',
     'fa_hvx_zero_f32_aa',
     'fa_hvx_acc_weighted_f32_aa',
     'fa_hvx_finalize_and_store_row',
     'flash_attn_ext_f16_kvgroup_thread',
     'flash_attn_ext_f16_merge_thread',
+    'flash_attn_ext_f16_thread',
 }
 cur = None; vsp = pkts = bad5082 = 0; frame = '0x0'; seen = set(); errs = 0
 def flush():
