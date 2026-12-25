@@ -1968,7 +1968,11 @@ class LlamaEngine private constructor(
      * Resets both native and server-first contexts and installs tool schemas
      * and [prompt] while holding [llamaDispatcher].
      */
-    private fun applySystemPromptLocked(prompt: String, toolEnabled: Boolean) {
+    private fun applySystemPromptLocked(
+        prompt: String,
+        toolEnabled: Boolean,
+        toolSchemasOverride: String? = null,
+    ) {
         fullReset()
         appliedSystemPrompt = null
         serverFirstBridge.reset(clearSystemPrompt = true, clearToolSchemas = true)
@@ -1982,7 +1986,7 @@ class LlamaEngine private constructor(
             null
         }
         val schemasJson = if (SystemPrompts.templateSupportsTools(template)) {
-            SystemPrompts.toolSchemasJson(toolEnabled)
+            toolSchemasOverride ?: SystemPrompts.toolSchemasJson(toolEnabled)
         } else {
             null
         }
@@ -2003,7 +2007,11 @@ class LlamaEngine private constructor(
         serverFirstBridge.setSystemPrompt(prompt)
     }
 
-    suspend fun resetContextWithSystemPrompt(prompt: String, toolEnabled: Boolean) =
+    suspend fun resetContextWithSystemPrompt(
+        prompt: String,
+        toolEnabled: Boolean,
+        toolSchemasOverride: String? = null,
+    ) =
         withContext(llamaDispatcher) {
             check(isReady) {
                 "Cannot reset context in ${_state.value.javaClass.simpleName}"
@@ -2011,7 +2019,7 @@ class LlamaEngine private constructor(
             _readyForSystemPrompt = false
             _state.value = LlamaState.ProcessingSystemPrompt
             try {
-                applySystemPromptLocked(prompt, toolEnabled)
+                applySystemPromptLocked(prompt, toolEnabled, toolSchemasOverride)
                 _state.value = LlamaState.ModelReady
                 Log.i(TAG, "Context reset and system prompt applied")
             } catch (e: Exception) {
@@ -2033,6 +2041,7 @@ class LlamaEngine private constructor(
         turns: List<ChatHistoryTurn>,
         systemPrompt: String? = null,
         toolEnabled: Boolean = false,
+        toolSchemasOverride: String? = null,
     ) =
         withContext(llamaDispatcher) {
             check(isReady) {
@@ -2042,7 +2051,7 @@ class LlamaEngine private constructor(
             _state.value = LlamaState.ProcessingSystemPrompt
             try {
                 if (systemPrompt != null) {
-                    applySystemPromptLocked(systemPrompt, toolEnabled)
+                    applySystemPromptLocked(systemPrompt, toolEnabled, toolSchemasOverride)
                 } else {
                     fullReset()
                     appliedSystemPrompt = null
@@ -2909,6 +2918,23 @@ class LlamaEngine private constructor(
                 )
             }
         }
+    }
+
+    /**
+     * Non-blocking snapshot of active loopback/exposed local API TCP ports so
+     * outbound SSRF guards can block MobiInfer from calling its own servers.
+     */
+    fun activeLocalServerPorts(): Set<Int> {
+        val ports = LinkedHashSet<Int>(2)
+        val internalPort = internalLoopbackPort
+        if (internalPort in LocalServerChatClient.MIN_PORT..LocalServerChatClient.MAX_PORT) {
+            ports.add(internalPort)
+        }
+        val exposedPort = _localApiPort.value
+        if (exposedPort in LocalServerChatClient.MIN_PORT..LocalServerChatClient.MAX_PORT) {
+            ports.add(exposedPort)
+        }
+        return ports
     }
 
     suspend fun localApiPort(): Int = withContext(llamaDispatcher) {

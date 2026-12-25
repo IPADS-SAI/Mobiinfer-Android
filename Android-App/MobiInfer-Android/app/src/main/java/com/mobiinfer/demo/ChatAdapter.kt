@@ -886,10 +886,17 @@ class ChatAdapter(
         private val tvThinkingLabel: TextView = itemView.findViewById(R.id.tv_thinking_label)
         private val tvThinkingText: TextView = itemView.findViewById(R.id.tv_thinking_text)
         private val dividerThinking: View = itemView.findViewById(R.id.divider_thinking)
+        private val layoutToolActivity: View = itemView.findViewById(R.id.layout_tool_activity)
+        private val layoutToolActivityHeader: View = itemView.findViewById(R.id.layout_tool_activity_header)
+        private val tvToolActivityArrow: TextView = itemView.findViewById(R.id.tv_tool_activity_arrow)
+        private val tvToolActivityLabel: TextView = itemView.findViewById(R.id.tv_tool_activity_label)
+        private val tvToolActivityDetails: TextView = itemView.findViewById(R.id.tv_tool_activity_details)
 
         private val prefillStatus: View = itemView.findViewById(R.id.layout_prefill_status)
         private val tvPrefillStatus: TextView = itemView.findViewById(R.id.tv_prefill_status)
         private var thinkingExpanded = false
+        private var toolActivityExpanded = false
+        private var boundToolMessageId: Long = -1L
         private var streamingMinWidth = 0
         private var lastRenderedDisplay: String? = null
         private var lastRenderedWithTables = false
@@ -933,6 +940,28 @@ class ChatAdapter(
                 tvStatus.visibility = View.VISIBLE
             } else {
                 tvStatus.visibility = View.GONE
+            }
+            if (boundToolMessageId != item.id) {
+                boundToolMessageId = item.id
+                toolActivityExpanded = false
+            }
+            if (!item.toolSummary.isNullOrBlank()) {
+                layoutToolActivity.visibility = View.VISIBLE
+                tvToolActivityLabel.text = item.toolSummary
+                val detailsText = item.toolDetails.orEmpty()
+                val hasDetails = detailsText.isNotBlank()
+                tvToolActivityDetails.text = detailsText
+                tvToolActivityDetails.visibility = if (hasDetails && toolActivityExpanded) View.VISIBLE else View.GONE
+                tvToolActivityArrow.text = if (hasDetails && toolActivityExpanded) "▾" else "▸"
+                layoutToolActivityHeader.setOnClickListener {
+                    if (!hasDetails) return@setOnClickListener
+                    toolActivityExpanded = !toolActivityExpanded
+                    tvToolActivityDetails.visibility = if (toolActivityExpanded) View.VISIBLE else View.GONE
+                    tvToolActivityArrow.text = if (toolActivityExpanded) "▾" else "▸"
+                }
+            } else {
+                layoutToolActivity.visibility = View.GONE
+                tvToolActivityDetails.visibility = View.GONE
             }
             if (!item.isGenerating) {
                 streamingMinWidth = 0
