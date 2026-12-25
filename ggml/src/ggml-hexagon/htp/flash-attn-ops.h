@@ -304,7 +304,9 @@ static inline void hvx_fa_vtcm_layout_build(struct hvx_fa_vtcm_layout * L,
     VTCM_LAYOUT_ALLOC(off, off_k, size_k_block * 2 * n_hvx);
     VTCM_LAYOUT_ALLOC(off, off_v, size_v_block * 2 * n_hvx);
     VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_m, size_m_block * HVX_FA_DMA_CACHE_SIZE * n_hvx, has_mask);
-    VTCM_LAYOUT_ALLOC(off, off_a, size_vkq_acc * n_hvx);
+    // Allocate 2 * n_hvx accumulator blocks so each HVX thread has up to 2 zero-copy
+    // Split-K partial VKQ32 slots (start-of-range tail + end-of-range head) in VTCM.
+    VTCM_LAYOUT_ALLOC(off, off_a, size_vkq_acc * 2 * n_hvx);
     VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_sinks, size_sinks, has_sinks);
 
     L->size_q_block = size_q_block;
