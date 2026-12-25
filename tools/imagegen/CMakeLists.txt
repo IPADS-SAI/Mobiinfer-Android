@@ -106,9 +106,12 @@ if(ANDROID)
         # Avoid bare armv8-a fallback for CPU text-encoder / VAE ops on Android arm64.
         # armv8.2-a+dotprod+fp16 is supported on all Snapdragon HTP devices (v73+/SD855+)
         # without requiring i8mm, while keeping standalone builds fully offline-reproducible.
+        # Runtime execution is guarded by imagegen_check_cpu_support() (getauxval AT_HWCAP)
+        # in imagegen_init_v2() and ImageEngine. Callers targeting legacy ARMv8.0 CPUs may
+        # explicitly opt out via -DGGML_CPU_ARM_ARCH="" or -DGGML_CPU_ARM_ARCH=armv8-a.
         set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
         set(GGML_LLAMAFILE ON CACHE BOOL "" FORCE)
-        if(NOT DEFINED GGML_CPU_ARM_ARCH OR GGML_CPU_ARM_ARCH STREQUAL "")
+        if(NOT DEFINED GGML_CPU_ARM_ARCH)
             set(GGML_CPU_ARM_ARCH "armv8.2-a+dotprod+fp16" CACHE STRING "" FORCE)
         endif()
     endif()
@@ -143,6 +146,7 @@ target_include_directories(imagegen PRIVATE
     "${SDCPP_SOURCE_DIR}/src"
     "${SDCPP_SOURCE_DIR}/thirdparty")
 target_compile_definitions(imagegen PRIVATE
+    IMAGEGEN_CPU_ARM_ARCH="${GGML_CPU_ARM_ARCH}"
     IMAGEGEN_SDCPP_SOURCE_KEY="${SDCPP_SOURCE_KEY}"
     IMAGEGEN_SDCPP_SOURCE_TREE="${SDCPP_SOURCE_TREE}"
     IMAGEGEN_SDCPP_COMMIT="${SDCPP_COMMIT}"

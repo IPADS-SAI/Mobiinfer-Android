@@ -1,4 +1,5 @@
 #include "imagegen.h"
+#include "image_policy.h"
 
 #include "stable-diffusion.h"
 #include "sd_moe_provider.h"
@@ -330,6 +331,28 @@ static std::string trim_ascii(const char * raw) {
     return std::string(b, static_cast<size_t>(e - b));
 }
 
+#ifndef IMAGEGEN_CPU_ARM_ARCH
+#define IMAGEGEN_CPU_ARM_ARCH ""
+#endif
+
+bool imagegen_check_cpu_support(char * err_buf, size_t err_buf_size) {
+    if (err_buf != nullptr && err_buf_size > 0) {
+        err_buf[0] = '\0';
+    }
+#if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__))
+    std::string reason;
+    const auto actual = imagegen_policy::probe_arm64_cpu_features();
+    if (!imagegen_policy::check_arm64_cpu_compatibility(
+            IMAGEGEN_CPU_ARM_ARCH, actual, &reason)) {
+        if (err_buf != nullptr && err_buf_size > 0) {
+            std::snprintf(err_buf, err_buf_size, "%s", reason.c_str());
+        }
+        return false;
+    }
+#endif
+    return true;
+}
+
 struct imagegen_ctx * imagegen_init(const struct imagegen_params * params) {
     return imagegen_init_with_moe(params, nullptr);
 }
@@ -352,6 +375,13 @@ struct imagegen_ctx * imagegen_init_v2(const struct imagegen_params * params,
                                        const struct imagegen_moe_params * moe,
                                        const struct imagegen_runtime_config_v1 * runtime_cfg) {
     if (params == nullptr || params->diffusion_model_path == nullptr) {
+        return nullptr;
+    }
+
+    char cpu_err[256] = {0};
+    if (!imagegen_check_cpu_support(cpu_err, sizeof(cpu_err))) {
+        imagegen_trace("imagegen_init_v2: %s",
+                       cpu_err[0] != '\0' ? cpu_err : "unsupported ARM64 CPU features");
         return nullptr;
     }
 

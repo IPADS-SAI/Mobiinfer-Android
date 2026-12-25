@@ -565,6 +565,8 @@ val imageGenLockFile = File(imageGenRepoRoot, "patches/sdcpp/source.lock")
 val imageGenPatchesDir = File(imageGenRepoRoot, "patches/sdcpp")
 val imageGenSourceCacheRoot = File(project.layout.buildDirectory.asFile.get(), "imagegen-source")
 val imageGenSkels = listOf("v73", "v75", "v79", "v81", "v85")
+// Guarded at runtime by CpuFeatures.imageGenCpuUnsupportedReason() and native
+// imagegen_check_cpu_support() (getauxval AT_HWCAP) before sdcpp/ggml-cpu runs.
 val imageGenCpuArmArch = "armv8.2-a+dotprod+fp16"
 val imageGenLibNames = listOf("libimagegen.so", "libstable-diffusion.so") +
     imageGenSkels.map { "libggml-htp-img-$it.so" }
