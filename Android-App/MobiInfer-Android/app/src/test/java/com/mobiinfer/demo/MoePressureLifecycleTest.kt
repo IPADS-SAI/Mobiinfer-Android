@@ -4,6 +4,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
@@ -59,6 +60,20 @@ class MoePressureLifecycleTest {
         assertEquals(epoch, owner.requests.single().epoch)
         assertEquals(MoePressureReason.RUNNING_LOW, MoeMemoryPressure.takeIfCurrent(epoch)?.reason)
         assertNull(MoeMemoryPressure.takeIfCurrent(epoch))
+    }
+
+    @Test
+    fun lateDetachCannotInvalidateTheReplacementOwner() {
+        val old = owner
+        owner = RecordingOwner()
+        epoch = MoeMemoryPressure.attach(owner)
+        MoeMemoryPressure.onLowMemory()
+        MoeMemoryPressure.detach(old)
+        assertEquals(epoch, MoeMemoryPressure.currentEpoch)
+        assertEquals(owner.requests.single(), MoeMemoryPressure.takeIfCurrent(epoch))
+        MoeMemoryPressure.onLowMemory()
+        assertEquals(2, owner.requests.size)
+        assertEquals(epoch, owner.requests.last().epoch)
     }
 
     @Test
@@ -156,6 +171,99 @@ class MoePressureSessionHandoffTest {
         logWarn = { _, _ -> },
         logError = { _, _ -> },
     )
+
+    @Test
+    fun busyReplyWaitsForAnotherSafePointWithoutRepeatedNativeWakeups() {
+        val dispatcher = Dispatchers.Unconfined
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        var steps = 0
+        var wakes = 0
+        val controller = createController(
+            dispatcher, scope, dispatcher,
+            onStep = { _, _, _, _, _ ->
+                ++steps
+                // Bound the old immediate-retry loop so a regression fails promptly.
+                longArrayOf(0, if (steps < 3) 1 else 0, 0, 0, 0, 0, 0)
+            },
+            onNotify = { ++wakes },
+            onCancel = {},
+        )
+        try {
+            controller.attach()
+            MoeMemoryPressure.onLowMemory()
+            assertEquals(1, steps)
+            assertEquals(1, wakes)
+            assertEquals(1, MoeMemoryPressure.snapshot().pending?.attempts)
+            runBlocking { controller.consumePendingPressure() }
+            assertEquals(2, steps)
+            assertEquals(2, MoeMemoryPressure.snapshot().pending?.attempts)
+            runBlocking { controller.consumePendingPressure() }
+            assertEquals(3, steps)
+            assertNull(MoeMemoryPressure.snapshot().pending)
+        } finally {
+            controller.shutdown()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun freshEventDuringNativeStepIsConsumedWithoutDuplicateNotification() {
+        val dispatcher = Dispatchers.Unconfined
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        var steps = 0
+        var wakes = 0
+        val controller = createController(
+            dispatcher, scope, dispatcher,
+            onStep = { _, _, _, _, _ ->
+                if (++steps == 1) MoeMemoryPressure.onLowMemory()
+                LongArray(7)
+            },
+            onNotify = { ++wakes },
+            onCancel = {},
+        )
+        try {
+            controller.attach()
+            MoeMemoryPressure.onTrimMemory(10)
+            assertEquals(2, steps)
+            assertEquals(2, wakes)
+            assertNull(MoeMemoryPressure.snapshot().pending)
+        } finally {
+            controller.shutdown()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun lateShutdownLeavesReplacementNativeNotificationIntact() {
+        val dispatcher = Dispatchers.Unconfined
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        var cancels = 0
+        fun controller() = createController(
+            dispatcher, scope, dispatcher,
+            onStep = { _, _, _, _, _ -> LongArray(7) },
+            onNotify = {}, onCancel = { ++cancels },
+        )
+        val first = controller()
+        val second = controller()
+        try {
+            first.attach()
+            second.attach()
+            second.onInferenceStarted()
+            MoeMemoryPressure.onLowMemory()
+            val request = MoeMemoryPressure.snapshot().pending
+            assertNotNull(request)
+            first.shutdown()
+            assertEquals(0, cancels)
+            assertEquals(request, MoeMemoryPressure.snapshot().pending)
+            second.detach()
+            assertEquals(1, cancels)
+            assertNull(MoeMemoryPressure.snapshot().pending)
+        } finally {
+            first.shutdown()
+            second.shutdown()
+            scope.cancel()
+        }
+    }
 
     @Test
     fun oldSessionCallbackAfterHandoffIsIgnoredAndCurrentSessionReleasesOnce() {
@@ -257,8 +365,8 @@ class MoePressureSessionHandoffTest {
             assertNull(MoeMemoryPressure.snapshot().pending)
 
             // A retried request still stamped with the old epoch belongs to the dead session.
-            MoeMemoryPressure.requeue(staleRequest)
             val staleBefore = MoeMemoryPressure.snapshot().staleDropped
+            MoeMemoryPressure.requeue(staleRequest)
             val consumedBefore = MoeMemoryPressure.snapshot().consumed
             runBlocking { newSession.consumePendingPressure() }
             assertEquals(
