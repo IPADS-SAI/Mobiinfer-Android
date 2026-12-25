@@ -127,6 +127,11 @@ LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32
 // Capture post-hc_attn_mix activations (instead of pre-HC stream mean) in t_layer_inp (for Qwen4 DSpine2)
 LLAMA_API void llama_set_embeddings_layer_inp_post_hc(struct llama_context * ctx, bool value);
 
+// Cap embeddings_layer_inp and qsa_topk_capture to only the last max_tail_rows rows of each decode batch
+// (0 = full batch). Eliminates full-ubatch compute/output ION bloat for zero-KV DSpine2/CLSM-DFlash.
+LLAMA_API void     llama_set_embeddings_layer_inp_tail_rows (struct llama_context * ctx, uint32_t max_tail_rows);
+LLAMA_API uint32_t llama_get_embeddings_layer_inp_row_offset(const struct llama_context * ctx);
+
 // Temporarily skip building & extracting embeddings_layer_inp tensors for a decode batch
 // without freeing the pre-allocated output buffers (used for lossless SWA-masked prompt prefixes).
 LLAMA_API void llama_set_embeddings_layer_inp_skip(struct llama_context * ctx, bool skip);
