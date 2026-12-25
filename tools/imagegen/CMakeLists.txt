@@ -102,6 +102,16 @@ if(ANDROID)
     set(GGML_HEXAGON ON CACHE BOOL "" FORCE)
     set(GGML_HEXAGON_HTP_BUILD_TYPE Release CACHE STRING "" FORCE)
     set(GGML_HEXAGON_HTP_DEBUG OFF CACHE BOOL "" FORCE)
+    if(ANDROID_ABI STREQUAL "arm64-v8a")
+        # Avoid bare armv8-a fallback for CPU text-encoder / VAE ops on Android arm64.
+        # armv8.2-a+dotprod+fp16 is supported on all Snapdragon HTP devices (v73+/SD855+)
+        # without requiring i8mm, while keeping standalone builds fully offline-reproducible.
+        set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
+        set(GGML_LLAMAFILE ON CACHE BOOL "" FORCE)
+        if(NOT DEFINED GGML_CPU_ARM_ARCH OR GGML_CPU_ARM_ARCH STREQUAL "")
+            set(GGML_CPU_ARM_ARCH "armv8.2-a+dotprod+fp16" CACHE STRING "" FORCE)
+        endif()
+    endif()
 endif()
 
 # Prevent stable-diffusion.cpp's CMakeLists.txt from running `git rev-parse`
