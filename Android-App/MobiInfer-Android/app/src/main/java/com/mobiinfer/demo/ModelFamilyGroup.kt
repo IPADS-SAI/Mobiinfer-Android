@@ -30,26 +30,31 @@ data class ModelFamilyGroup(
         )
 
         private val FAMILY_META_BY_MODEL_ID: Map<String, FamilyMeta> = mapOf(
-            // Qwen4-35B-A3B (4 tiers)
-            "qwen4-35b-a3b-q2k" to FamilyMeta(
+            // Qwen4-35B-A3B Pure-NPU zero-K-quant lineup (5 tiers)
+            "qwen4-35b-a3b-iq2-nl-g16" to FamilyMeta(
                 familyId = "qwen4-35b-a3b",
                 familyTitle = "Qwen4-35B-A3B",
-                tierLabelKey = ModelTierLabelKey.Q2K_FAST,
+                tierLabelKey = ModelTierLabelKey.IQ2_PURE_NPU,
             ),
-            "qwen4-35b-a3b" to FamilyMeta(
+            "qwen4-35b-a3b-mix23" to FamilyMeta(
                 familyId = "qwen4-35b-a3b",
                 familyTitle = "Qwen4-35B-A3B",
-                tierLabelKey = ModelTierLabelKey.Q3K_BALANCED,
+                tierLabelKey = ModelTierLabelKey.MIX23_PURE_NPU,
             ),
-            "qwen4-35b-a3b-q40" to FamilyMeta(
+            "qwen4-35b-a3b-iq3-nl-g16" to FamilyMeta(
                 familyId = "qwen4-35b-a3b",
                 familyTitle = "Qwen4-35B-A3B",
-                tierLabelKey = ModelTierLabelKey.Q40_HIGH,
+                tierLabelKey = ModelTierLabelKey.IQ3_PURE_NPU,
             ),
-            "qwen4-35b-a3b-gsq-rco-q3k" to FamilyMeta(
+            "qwen4-35b-a3b-iq4-nl" to FamilyMeta(
                 familyId = "qwen4-35b-a3b",
                 familyTitle = "Qwen4-35B-A3B",
-                tierLabelKey = ModelTierLabelKey.MAX_IQ,
+                tierLabelKey = ModelTierLabelKey.IQ4_PURE_NPU,
+            ),
+            "qwen4-35b-a3b-iq5-nl-g16" to FamilyMeta(
+                familyId = "qwen4-35b-a3b",
+                familyTitle = "Qwen4-35B-A3B",
+                tierLabelKey = ModelTierLabelKey.IQ5_PURE_NPU,
             ),
             // Qwen3.5-35B-A3B (3 tiers)
             "qwen35-35b-a3b-q2k" to FamilyMeta(
