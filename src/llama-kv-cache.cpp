@@ -3971,6 +3971,9 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
     if (dest_seq_id != -1) {
         // single sequence: avoid shrinking paged buffers right before restoring cell_count cells
         seq_rm_cells(dest_seq_id, -1, -1, /*allow_reclaim=*/ false);
+        if (cells.get_used() == 0) {
+            head = 0;
+        }
 
         llama_batch_allocr balloc(hparams.n_pos_per_embd());
 

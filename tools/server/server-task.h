@@ -199,6 +199,9 @@ struct server_task {
     };
     residual_proj_action residual_proj;
 
+    // Only the internal photo-picker prewarm request reserves before an image exists.
+    bool prewarm_mmproj = false;
+
     // used by SERVER_TASK_TYPE_SET_IMAGE_TOKEN_LIMITS
     struct image_token_limits_action {
         int min_tokens = -1;

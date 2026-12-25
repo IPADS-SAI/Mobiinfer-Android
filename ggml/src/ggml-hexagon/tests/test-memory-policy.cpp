@@ -401,6 +401,31 @@ void test_sd_config_full_isolation_and_validation() {
     }
 }
 
+void test_moss_fusion_arch_gate() {
+    check_eq_size("moss.min_arch", static_cast<size_t>(kGgmlHexagonMossFusionMinArch), 79);
+
+    // Pre-v79 architectures lack native HVX FP32 arithmetic and must stay disabled.
+    for (int arch : { -1, 0, 68, 73, 75, 78 }) {
+        check_eq_bool("moss.pre_v79.disabled", ggml_hexagon_sd_supports_moss_fusions(arch), false);
+        check_eq_bool("moss.qk_norm.pre_v79.disabled",
+                      ggml_hexagon_sd_supports_moss_qk_norm_fusion(arch, true, true, true), false);
+    }
+
+    // v79, v81, and v85+ all share native HVX FP32 ops and 2D DMA-backed kernels (DMA64 safe on v81+).
+    for (int arch : { 79, 80, 81, 85, 89 }) {
+        check_eq_bool("moss.v79plus.enabled", ggml_hexagon_sd_supports_moss_fusions(arch), true);
+        check_eq_bool("moss.qk_norm.v79plus.enabled",
+                      ggml_hexagon_sd_supports_moss_qk_norm_fusion(arch, true, true, true), true);
+        // 5th gate (MUL_MAT_QK_NORM / SD_MOSS_QKV_EPI_FUSED) must also honor env, single-device, and opfusion flags.
+        check_eq_bool("moss.qk_norm.env_off",
+                      ggml_hexagon_sd_supports_moss_qk_norm_fusion(arch, false, true, true), false);
+        check_eq_bool("moss.qk_norm.multi_dev_off",
+                      ggml_hexagon_sd_supports_moss_qk_norm_fusion(arch, true, false, true), false);
+        check_eq_bool("moss.qk_norm.flag_off",
+                      ggml_hexagon_sd_supports_moss_qk_norm_fusion(arch, true, true, false), false);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -409,6 +434,7 @@ int main() {
     test_cross_engine_env_isolation();
     test_malformed_inputs_fallback();
     test_sd_config_full_isolation_and_validation();
+    test_moss_fusion_arch_gate();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "test-memory-policy: %d failure(s)\n", g_failures);

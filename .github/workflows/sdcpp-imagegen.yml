@@ -117,8 +117,8 @@ jobs:
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build/imagegen-host --parallel 4 --target imagegen
           ldd -r build/imagegen-host/libimagegen.so
+          python3 -c 'import ctypes, sys; ctypes.CDLL(sys.argv[1])' build/imagegen-host/libimagegen.so
 
       - name: Show ccache statistics
         if: always()
         run: command -v ccache >/dev/null && ccache -s || true
-          python3 -c 'import ctypes, sys; ctypes.CDLL(sys.argv[1])' build/imagegen-host/libimagegen.so

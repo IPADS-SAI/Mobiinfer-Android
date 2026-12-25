@@ -1497,7 +1497,35 @@ static void test_nonpaged_elastic_startup() {
     CHECK(moe_nonpaged_startup_budget_mb(8600, -1) == 3800, "unreadable MemAvailable");
     CHECK(moe_nonpaged_startup_budget_mb(8600, 6656) == 4294, "convert MiB to decimal MB");
     CHECK(moe_nonpaged_startup_budget_mb(8600, 11000) == 8600, "ample headroom");
-    CHECK(moe_nonpaged_startup_budget_mb(12600, 11585) == 9463, "16 GB dual-HTP startup");
+    CHECK(moe_nonpaged_startup_budget_mb(12600, 11585) == 9463, "legacy 2-arg dual-HTP startup");
+
+    // 16 GB SM8750 nonpaged startup: target 7.4-7.8 GB sweet spot (< 8000 MB to keep
+    // banks=1/ubatch=128 and W~108 + prefetch=8) with ~1.8 GiB MemAvailable reserve.
+    const int s16_ample = moe_nonpaged_startup_budget_mb(12700, 11585, 16LL * kGiB);
+    CHECK(s16_ample == 7800, "16 GB ample MemAvailable caps at 7800 MB sweet spot, got %d", s16_ample);
+    const int s16_mid = moe_nonpaged_startup_budget_mb(12700, 9000, 16LL * kGiB);
+    CHECK(s16_mid >= 7400 && s16_mid <= 7800, "16 GB 9000 MiB lands in 7.4-7.8 GB sweet spot, got %d", s16_mid);
+    CHECK(moe_nonpaged_startup_budget_mb(6500, 11585, 16LL * kGiB) == 6500, "16 GB never exceeds requested_mb");
+    CHECK(moe_nonpaged_startup_budget_mb(12700, -1, 16LL * kGiB) == 3800, "16 GB unreadable MemAvailable falls back to 3800");
+    CHECK(moe_nonpaged_startup_budget_mb(12700, 2000, 16LL * kGiB) == 3800, "16 GB severe pressure falls back to 3800");
+    // 24 GB+ devices must NOT be artificially capped at 7800 MB.
+    CHECK(moe_nonpaged_startup_budget_mb(12700, 17000, 24LL * kGiB) == 12700, "24 GB ample MemAvailable stays uncapped");
+    CHECK(moe_nonpaged_startup_budget_mb(12700, 12000, 24LL * kGiB) == 9898, "24 GB partial MemAvailable preserves full 2560 MiB reserve");
+    // 12 GB and 8 GB devices keep the conservative 2560 MiB reserve.
+    CHECK(moe_nonpaged_startup_budget_mb(8600, 6042, 12LL * kGiB) == 3800, "12 GB keeps conservative reserve");
+    CHECK(moe_nonpaged_startup_budget_mb(8600, 6656, 8LL * kGiB) == 4294, "8 GB keeps conservative reserve");
+    {
+        auto p16 = make_qwen4_q2k(s16_ample, 16, /*elastic=*/false);
+        p16.phase_reuse = false;
+        p16.kv_paged = true;
+        const auto plan16 = moe_plan_memory(p16);
+        CHECK(plan16.ubatch == 128 && plan16.prefill_banks == 1,
+              "16 GB sweet spot keeps ubatch=128/banks=1 (got u=%d banks=%d)",
+              plan16.ubatch, plan16.prefill_banks);
+        CHECK(plan16.total_slots >= 96 && plan16.prefetch >= 8,
+              "16 GB sweet spot enables lookahead prefetch >= 8 at W=%d (pf=%d)",
+              plan16.total_slots, plan16.prefetch);
+    }
     for (auto p : {make_qwen4_q2k(startup, 12, false), make_qwen4_q3k(startup, 12, false)}) {
         p.phase_reuse = false;  // standard dynamic window
         p.low_ram_slimming = true;
@@ -1506,6 +1534,80 @@ static void test_nonpaged_elastic_startup() {
         CHECK(plan.estimated_bytes <= startup * kDecMB, "fallback window fits physical budget");
         CHECK(plan.chunk.k == 0 && !plan.shared_pf_dec_pool, "no paged-only allocations");
     }
+}
+
+static void test_draft_zero_kv_and_mix23_alignment() {
+    // P1-5: Zero-KV drafts (DRAFT_DSPINE / DRAFT_MTP) must NOT subtract phantom
+    // 5-layer draft KV bytes (170-320 MiB at 32K) from the MoE decode pool budget.
+    auto p_phantom = make_qwen4_q2k(10200, 16, /*elastic=*/true);
+    p_phantom.context_size = 32768;
+    p_phantom.kv_q8_0 = true;
+    p_phantom.kv_paged = true;
+    p_phantom.draft_n_max = 6;
+    p_phantom.draft_swa = false;
+    p_phantom.draft_kv_q8_0 = false;
+    p_phantom.draft_zero_kv = false;
+
+    auto p_zero = p_phantom;
+    p_zero.draft_zero_kv = true;
+
+    auto p_nodraft = p_phantom;
+    p_nodraft.draft_n_max = 0;
+
+    // moe_kv_bytes_per_token excludes 5 * 2048 = 10,240 B/tok when draft_zero_kv == true.
+    const int64_t bpt_phantom = moe_kv_bytes_per_token(p_phantom, /*target_q8_0=*/false);
+    const int64_t bpt_zero    = moe_kv_bytes_per_token(p_zero,    /*target_q8_0=*/false);
+    const int64_t bpt_nodraft = moe_kv_bytes_per_token(p_nodraft, /*target_q8_0=*/false);
+    CHECK(bpt_phantom == 38400LL && bpt_zero == 28160LL && bpt_zero == bpt_nodraft,
+          "draft_zero_kv skips 10240 B/tok F16 draft KV (phantom=%lld zero=%lld nodraft=%lld)",
+          (long long) bpt_phantom, (long long) bpt_zero, (long long) bpt_nodraft);
+
+    const auto plan_phantom = moe_plan_memory(p_phantom);
+    const auto plan_zero    = moe_plan_memory(p_zero);
+    const auto plan_nodraft = moe_plan_memory(p_nodraft);
+    const int64_t saved_bytes = plan_phantom.extra_ctx_bytes - plan_zero.extra_ctx_bytes;
+    CHECK(plan_zero.extra_ctx_bytes == plan_nodraft.extra_ctx_bytes,
+          "draft_zero_kv extra_ctx_bytes (%.1f MiB) matches no-draft (%.1f MiB)",
+          plan_zero.extra_ctx_bytes / (double) kMiB, plan_nodraft.extra_ctx_bytes / (double) kMiB);
+    // 32K F16 draft KV (320 MiB) minus 4K F16 baseline (40 MiB) = 280 MiB reclaimed!
+    CHECK(saved_bytes == 280LL * kMiB,
+          "draft_zero_kv reclaims 280 MiB at 32K F16 draft (saved=%.1f MiB)",
+          saved_bytes / (double) kMiB);
+    CHECK(plan_zero.verify_rows == 7,
+          "draft_zero_kv keeps verify_rows=%d for n_max=6", plan_zero.verify_rows);
+    CHECK(plan_zero.total_slots >= plan_phantom.total_slots + 4,
+          "draft_zero_kv reclaims >= 4 decode slots/layer (zero W=%d vs phantom W=%d)",
+          plan_zero.total_slots, plan_phantom.total_slots);
+
+    // Also verify Q8_0 draft comparison (170 MiB - 40 MiB = 130 MiB) and low_vmem path.
+    auto p_phantom_q8 = p_phantom;
+    p_phantom_q8.draft_kv_q8_0 = true;
+    const auto plan_phantom_q8 = moe_plan_memory(p_phantom_q8);
+    CHECK(plan_phantom_q8.extra_ctx_bytes - plan_zero.extra_ctx_bytes == 130LL * kMiB,
+          "draft_zero_kv reclaims 130 MiB vs Q8_0 32K draft (saved=%.1f MiB)",
+          (plan_phantom_q8.extra_ctx_bytes - plan_zero.extra_ctx_bytes) / (double) kMiB);
+
+    auto p_low = p_zero;
+    p_low.low_vmem = true;
+    p_low.context_size = 16384;
+    p_low.kv_q8_0 = false;
+    auto p_low_phantom = p_low;
+    p_low_phantom.draft_zero_kv = false;
+    const auto plan_low_zero    = moe_plan_memory(p_low);
+    const auto plan_low_phantom = moe_plan_memory(p_low_phantom);
+    CHECK(plan_low_phantom.extra_ctx_bytes - plan_low_zero.extra_ctx_bytes == 12288LL * 10240LL,
+          "low_vmem draft_zero_kv skips 12K * 10240 B/tok draft KV");
+
+    // P1-4 Mix23 alignment: L0 = IQ3 (333 MiB) but avg = 259 MiB -> Q2_K u1024/b1024/pb2
+    auto p_mix23 = make_qwen4_q2k(10200, 16, /*elastic=*/true);
+    p_mix23.layer0_bytes = 333LL * kMiB;
+    p_mix23.total_expert_bytes = 40LL * 259LL * kMiB;
+    p_mix23.draft_n_max = 6;
+    p_mix23.draft_zero_kv = true;
+    const auto plan_mix23 = moe_plan_memory(p_mix23);
+    CHECK(plan_mix23.ubatch == 1024 && plan_mix23.batch == 1024 && plan_mix23.prefill_banks == 2,
+          "Mix23 (L0=333MiB, avg=259MiB) plans Q2_K u1024/b1024/pb2 (got u=%d b=%d pb=%d)",
+          plan_mix23.ubatch, plan_mix23.batch, plan_mix23.prefill_banks);
 }
 
 int main() {
@@ -1522,6 +1624,7 @@ int main() {
     test_physical_layout_grouping();
     test_minicpm5_15b_moe();
     test_heavy_dense_mixed_quant_accounting();
+    test_draft_zero_kv_and_mix23_alignment();
     std::printf("test-moe-memory-plan: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

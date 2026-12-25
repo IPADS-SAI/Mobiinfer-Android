@@ -780,6 +780,16 @@ class LlamaEngine private constructor(
     private var internalLoopbackToken: String = ""
     @Volatile
     private var localApiUserExposed: Boolean = false
+        set(value) {
+            // Silent chat and the user service share the native listener.
+            // Serialize exposure changes with Activity lifecycle requests.
+            synchronized(dmaPaceLock) {
+                if (field != value) {
+                    field = value
+                    if (nativeLoaded && !_nativeCallTimedOut) applyDmaPaceModeLocked()
+                }
+            }
+        }
     @Volatile
     private var pendingSilentLoopbackDowngrade: Boolean = false
     @Volatile
@@ -861,13 +871,18 @@ class LlamaEngine private constructor(
         val clamped = mode.coerceIn(DMA_PACE_MODE_OFF, DMA_PACE_MODE_HYBRID)
         synchronized(dmaPaceLock) {
             pendingDmaPaceMode = clamped
-            if (nativeLoaded) {
-                try {
-                    setDmaPaceModeNative(clamped)
-                } catch (e: UnsatisfiedLinkError) {
-                    Log.w(TAG, "setDmaPaceModeNative unavailable", e)
-                }
-            }
+            if (nativeLoaded) applyDmaPaceModeLocked()
+        }
+    }
+
+    private fun applyDmaPaceModeLocked() {
+        val effective = LocalApiLifecyclePolicy.resolveDmaPaceMode(
+            pendingDmaPaceMode, localApiUserExposed, loadedModelIsMoe
+        )
+        try {
+            setDmaPaceModeNative(effective)
+        } catch (e: UnsatisfiedLinkError) {
+            Log.w(TAG, "setDmaPaceModeNative unavailable", e)
         }
     }
 

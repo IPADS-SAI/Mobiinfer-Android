@@ -2462,8 +2462,13 @@ static void test_stage4_graph_reuse_across_topologies() {
 static void test_sched_inplace_silu_after_fallback_ssm_conv() {
     std::printf("\n[Test 11] ggml_backend_sched in-place SiLU placement after CPU SSM_CONV fallback\n");
 
+    // A byte vector can start 16 bytes off the advertised 32-byte alignment.
+    // The tensor allocator then loses 16 bytes from an exactly sized buffer.
+    struct alignas(32) mock_block {
+        uint8_t data[32];
+    };
     struct mock_buf_ctx {
-        std::vector<uint8_t> mem;
+        std::vector<mock_block> mem;
     };
 
     static ggml_backend_buffer_i mock_buf_iface = {
@@ -2484,7 +2489,7 @@ static void test_sched_inplace_silu_after_fallback_ssm_conv() {
         /* .cpy_tensor    = */ nullptr,
         /* .clear         = */ [](ggml_backend_buffer_t buf, uint8_t v) {
             auto & m = static_cast<mock_buf_ctx *>(buf->context)->mem;
-            std::memset(m.data(), v, m.size());
+            std::memset(m.data(), v, m.size() * sizeof(mock_block));
         },
         /* .reset         = */ nullptr,
     };
@@ -2494,11 +2499,11 @@ static void test_sched_inplace_silu_after_fallback_ssm_conv() {
             /* .get_name            = */ [](ggml_backend_buffer_type_t) { return "MockGPU"; },
             /* .alloc_buffer        = */ [](ggml_backend_buffer_type_t buft, size_t size) -> ggml_backend_buffer_t {
                 auto * ctx = new mock_buf_ctx();
-                ctx->mem.resize(std::max<size_t>(size, 64), 0);
+                ctx->mem.resize((std::max<size_t>(size, 64) + sizeof(mock_block) - 1) / sizeof(mock_block));
                 return ggml_backend_buffer_init(buft, mock_buf_iface, ctx, size);
             },
             /* .alloc_buffer_n      = */ nullptr,
-            /* .get_alignment       = */ [](ggml_backend_buffer_type_t) -> size_t { return 32; },
+            /* .get_alignment       = */ [](ggml_backend_buffer_type_t) -> size_t { return alignof(mock_block); },
             /* .get_max_size        = */ nullptr,
             /* .get_alloc_size      = */ nullptr,
             /* .get_alloc_size_n    = */ nullptr,
@@ -2623,6 +2628,8 @@ static void test_sched_inplace_silu_after_fallback_ssm_conv() {
     ggml_tensor * conv_w = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, d_conv, d_in);
     ggml_backend_buffer_t buf_in = ggml_backend_alloc_ctx_tensors_from_buft(ctx_in, &mock_buft);
     REQUIRE(buf_in != nullptr, "mock input buffer alloc failed");
+    REQUIRE(reinterpret_cast<uintptr_t>(ggml_backend_buffer_get_base(buf_in)) % alignof(mock_block) == 0,
+            "mock buffer base must honor its advertised alignment");
 
     std::mt19937 rng(20261225u);
     std::normal_distribution<float> nd(0.0f, 1.0f);

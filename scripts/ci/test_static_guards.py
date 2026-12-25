@@ -1332,6 +1332,270 @@ class DiffRatchetTests(unittest.TestCase):
             self.assertEqual([h.rule for h in hits_temp], ["sampling_defaults_parity"])
             self.assertIn("temp_default", hits_temp[0].message)
 
+    def test_workflow_yaml_integrity_g1(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            # Clean workflow (including defaults.run mapping) passes
+            _write(
+                root,
+                ".github/workflows/good.yml",
+                """name: Good
+jobs:
+  build:
+    defaults:
+      run:
+        working-directory: Android-App/MobiInfer-Android
+    steps:
+      - name: Build and verify
+        run: |
+          set -euo pipefail
+          echo ok
+          python3 -c 'print(1)'
+      - name: Show ccache
+        if: always()
+        run: command -v ccache >/dev/null && ccache -s || true
+""",
+            )
+            self.assertEqual(guards.check_workflow_yaml_integrity(root), [])
+
+            # Missing `|` folds the next command onto `|| true` -> caught immediately
+            _write(
+                root,
+                ".github/workflows/bad.yml",
+                """name: Bad
+jobs:
+  build:
+    steps:
+      - name: Show ccache
+        if: always()
+        run: command -v ccache >/dev/null && ccache -s || true
+          python3 -c 'import ctypes, sys; ctypes.CDLL(sys.argv[1])' build/lib.so
+""",
+            )
+            hits = guards.check_workflow_yaml_integrity(root)
+            self.assertEqual(len(hits), 1)
+            self.assertEqual(hits[0].rule, "workflow_yaml_integrity")
+            self.assertIn("bad.yml:7", hits[0].location)
+
+            # Inline `|| true <cmd>` inside block scalar is also caught
+            _write(
+                root,
+                ".github/workflows/bad.yml",
+                """name: BadInline
+jobs:
+  build:
+    steps:
+      - name: Swallowed
+        run: |
+          ccache -s || true python3 check.py
+""",
+            )
+            hits_inline = guards.check_workflow_yaml_integrity(root)
+            self.assertEqual(len(hits_inline), 1)
+            self.assertEqual(hits_inline[0].rule, "workflow_yaml_integrity")
+
+    def test_gradle_v86_inputs_and_kleidiai_g10(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            # Broken v86 task: writes to src/main/jniLibs, missing source inputs & KLEIDIAI_SRC
+            _write(
+                root,
+                "Android-App/MobiInfer-Android/app/build.gradle.kts",
+                """
+android { packaging { jniLibs { useLegacyPackaging = true } } }
+tasks.register("buildGgmlCpu_v86") {
+    val destSo = file("src/main/jniLibs/arm64-v8a/libggml-cpu-v86.so")
+    inputs.property("flexiblePageSizes", true)
+    outputs.file(destSo)
+    doLast { runCmd("cmake") }
+}
+""",
+            )
+            hits = guards.check_gradle_v86_inputs_and_kleidiai(root)
+            self.assertEqual(len(hits), 3)
+            self.assertTrue(all(h.rule == "gradle_v86_task_hygiene" for h in hits))
+
+            # Clean v86 task passes
+            _write(
+                root,
+                "Android-App/MobiInfer-Android/app/build.gradle.kts",
+                """
+android { packaging { jniLibs { useLegacyPackaging = true } } }
+tasks.register("buildGgmlCpu_v86") {
+    val destSo = layout.buildDirectory.file("generated-v86-jniLibs/arm64-v8a/libggml-cpu-v86.so").get().asFile
+    inputs.files(fileTree(file("../../../ggml")))
+    outputs.file(destSo)
+    doLast {
+        System.getenv("KLEIDIAI_SRC")?.let { v86Args += "-DFETCHCONTENT_SOURCE_DIR_KLEIDIAI_DOWNLOAD=$it" }
+    }
+}
+""",
+            )
+            self.assertEqual(guards.check_gradle_v86_inputs_and_kleidiai(root), [])
+
+    def test_no_raw_newstringutf_and_array_elements_repo_invariant(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            _write(
+                root,
+                "Android-App/MobiInfer-Android/app/src/main/cpp/llama_jni.cpp",
+                """// Previously used env->NewStringUTF() and GetByteArrayElements()
+const char * note = "NewStringUTF(ok)";
+jstring ok = jni_utf8::new_jstring(env, "hi");
+jstring bad = env->NewStringUTF("boom");
+jbyte * raw = env->GetByteArrayElements(arr, nullptr);
+""",
+            )
+            # jni_guard.h itself is allowed to call GetByteArrayElements
+            _write(
+                root,
+                "Android-App/MobiInfer-Android/app/src/main/cpp/jni_guard.h",
+                "jbyte * p = env_->GetByteArrayElements(arr_, nullptr);\n",
+            )
+            # tests/ are exempt
+            _write(
+                root,
+                "Android-App/MobiInfer-Android/app/src/main/cpp/tests/test-foo.cpp",
+                "env->NewStringUTF(\"test\");\n",
+            )
+            hits = guards.check_no_raw_newstringutf(root)
+            self.assertEqual(
+                {(h.rule, h.location) for h in hits},
+                {
+                    ("no_raw_newstringutf", "Android-App/MobiInfer-Android/app/src/main/cpp/llama_jni.cpp:4"),
+                    ("no_raw_jni_array_elements", "Android-App/MobiInfer-Android/app/src/main/cpp/llama_jni.cpp:5"),
+                },
+            )
+
+    def test_diff_g3_raw_newstringutf_and_unpaired_attach(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rel = "Android-App/MobiInfer-Android/app/src/main/cpp/sample_jni.cpp"
+            hits_utf = self._run_diff(
+                root, rel, 'jstring s = env->NewStringUTF("x");\n', 1, ['jstring s = env->NewStringUTF("x");']
+            )
+            self.assertEqual([h.rule for h in hits_utf], ["diff_no_raw_newstringutf"])
+
+            hits_arr = self._run_diff(
+                root, rel, "jint * p = env->GetIntArrayElements(a, nullptr);\n", 1,
+                ["jint * p = env->GetIntArrayElements(a, nullptr);"],
+            )
+            self.assertEqual([h.rule for h in hits_arr], ["diff_no_raw_jni_array_elements"])
+
+            hits_att = self._run_diff(
+                root, rel, "vm->AttachCurrentThread(&env, nullptr);\n", 1,
+                ["vm->AttachCurrentThread(&env, nullptr);"],
+            )
+            self.assertEqual([h.rule for h in hits_att], ["diff_jni_attach_without_detach"])
+
+            paired = "vm->AttachCurrentThread(&env, nullptr);\nvm->DetachCurrentThread();\n"
+            self.assertEqual(
+                self._run_diff(root, rel, paired, 1, ["vm->AttachCurrentThread(&env, nullptr);"]),
+                [],
+            )
+
+    def test_diff_g5_c_abi_exception_containment(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. JNIEXPORT with throwing std::string and NO catch(...) -> flagged
+            jni_rel = "Android-App/MobiInfer-Android/app/src/main/cpp/foo_jni.cpp"
+            bad_jni = (
+                "extern \"C\"\n"
+                "JNIEXPORT jint JNICALL\n"
+                "Java_com_mobiinfer_demo_Foo_bar(JNIEnv * env, jobject) {\n"
+                "    std::string s = \"hello\";\n"
+                "    return (jint) s.size();\n"
+                "}\n"
+            )
+            hits = self._run_diff(root, jni_rel, bad_jni, 4, ['    std::string s = "hello";'])
+            self.assertEqual([h.rule for h in hits], ["diff_c_abi_exception_containment"])
+
+            # 2. JNIEXPORT with only catch (const std::exception &) (missing catch (...)) -> flagged
+            partial_jni = (
+                "JNIEXPORT jint JNICALL\n"
+                "Java_com_mobiinfer_demo_Foo_partial(JNIEnv * env, jobject) {\n"
+                "    try {\n"
+                "        std::string s = \"hello\";\n"
+                "        return (jint) s.size();\n"
+                "    } catch (const std::exception &) {\n"
+                "        return -1;\n"
+                "    }\n"
+                "}\n"
+            )
+            hits_partial = self._run_diff(root, jni_rel, partial_jni, 4, ['        std::string s = "hello";'])
+            self.assertEqual([h.rule for h in hits_partial], ["diff_c_abi_exception_containment"])
+
+            # 3. JNIEXPORT wrapped with jni_catch_all -> PASS
+            good_jni_wrap = (
+                "JNIEXPORT jint JNICALL\n"
+                "Java_com_mobiinfer_demo_Foo_good(JNIEnv * env, jobject) {\n"
+                "    return jni_guard::jni_catch_all(\n"
+                "        [&]() -> jint {\n"
+                "            std::string s = \"hello\";\n"
+                "            return (jint) s.size();\n"
+                "        }, 0, [](const char *) {});\n"
+                "}\n"
+            )
+            self.assertEqual(
+                self._run_diff(root, jni_rel, good_jni_wrap, 5, ['            std::string s = "hello";']),
+                [],
+            )
+
+            # 4. JNIEXPORT with top-level try { ... } catch (...) -> PASS
+            good_jni_try = (
+                "JNIEXPORT jint JNICALL\n"
+                "Java_com_mobiinfer_demo_Foo_try(JNIEnv * env, jobject) {\n"
+                "    try {\n"
+                "        std::string s = \"hello\";\n"
+                "        return (jint) s.size();\n"
+                "    } catch (...) {\n"
+                "        return -1;\n"
+                "    }\n"
+                "}\n"
+            )
+            self.assertEqual(
+                self._run_diff(root, jni_rel, good_jni_try, 4, ['        std::string s = "hello";']),
+                [],
+            )
+
+            # 5. IMAGEGEN_API with `new` and no catch -> flagged; wrapped with c_abi_catch_all -> PASS
+            ig_rel = "tools/imagegen/imagegen.cpp"
+            bad_ig = (
+                "IMAGEGEN_API struct imagegen_ctx * imagegen_init(const struct imagegen_params * p) {\n"
+                "    auto * ctx = new imagegen_ctx();\n"
+                "    return ctx;\n"
+                "}\n"
+            )
+            hits_ig = self._run_diff(root, ig_rel, bad_ig, 2, ["    auto * ctx = new imagegen_ctx();"])
+            self.assertEqual([h.rule for h in hits_ig], ["diff_c_abi_exception_containment"])
+
+            good_ig = (
+                "IMAGEGEN_API struct imagegen_ctx * imagegen_init(const struct imagegen_params * p) {\n"
+                "    return c_abi_guard::c_abi_catch_all(\n"
+                "        [&]() { return new imagegen_ctx(); },\n"
+                "        nullptr, [](const char *) {});\n"
+                "}\n"
+            )
+            self.assertEqual(
+                self._run_diff(root, ig_rel, good_ig, 3, ["        [&]() { return new imagegen_ctx(); },"]),
+                [],
+            )
+
+            # 6. Pure non-throwing JNIEXPORT (returns scalar atomic) -> PASS without catch
+            trivial_jni = (
+                "JNIEXPORT jint JNICALL\n"
+                "Java_com_mobiinfer_demo_Foo_trivial(JNIEnv *, jobject) {\n"
+                "    return 42;\n"
+                "}\n"
+            )
+            self.assertEqual(
+                self._run_diff(root, jni_rel, trivial_jni, 3, ["    return 42;"]),
+                [],
+            )
+
     def test_cli_main_passes_on_clean_repo(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

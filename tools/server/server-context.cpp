@@ -200,6 +200,10 @@ struct server_slot {
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
         } else {
+            if (spec) {
+                common_speculative_begin(spec, id, {});
+            }
+            spec_ckpt.clear();
             prompt_cacheable                  = true;
             kv_snapshot_saved_tokens          = 0;
             kv_snapshot_prefix_pending        = false;
@@ -220,9 +224,13 @@ struct server_slot {
         if (ctx_dft) {
             common_context_seq_rm(ctx_dft, id, -1, -1);
         }
+        if (spec) {
+            common_speculative_begin(spec, id, {});
+        }
 
         prompt.tokens.clear();
         prompt.checkpoints.clear();
+        spec_ckpt.clear();
         prompt_cacheable                  = false;
         kv_snapshot_saved_tokens          = 0;
         kv_snapshot_prefix_pending        = false;
@@ -1358,6 +1366,9 @@ private:
                         common_context_seq_rm(ctx_dft.get(), slot.id, -1, -1);
                     }
                 }
+                if (this->spec) {
+                    common_speculative_begin(this->spec.get(), slot.id, {});
+                }
                 slot.prompt.tokens.clear();
                 slot.prompt.checkpoints.clear();
                 slot.spec_ckpt.clear();
@@ -1403,6 +1414,9 @@ private:
                 } else {
                     common_context_seq_rm(ctx_dft.get(), slot.id, -1, -1);
                 }
+            }
+            if (this->spec) {
+                common_speculative_begin(this->spec.get(), slot.id, {});
             }
             slot.prompt.tokens.clear();
             slot.prompt.checkpoints.clear();
@@ -1776,6 +1790,9 @@ private:
         }
         for (auto & s : slots) {
             if (clear_tgt) {
+                if (s.spec) {
+                    common_speculative_begin(s.spec, s.id, {});
+                }
                 s.prompt.tokens.clear();
                 s.prompt.checkpoints.clear();
                 s.spec_ckpt.clear();
@@ -1788,6 +1805,9 @@ private:
                     s.release();
                 }
             } else if (clear_dft) {
+                if (s.spec) {
+                    common_speculative_begin(s.spec, s.id, {});
+                }
                 for (auto & ckpt : s.prompt.checkpoints) {
                     ckpt.clear_dft();
                 }
@@ -3678,9 +3698,14 @@ private:
                     const size_t nwrite = llama_state_seq_save_file(ctx_tgt, filepath.c_str(), slot->id, tokens.data(), token_count);
                     if (nwrite > 0 && ctx_dft) {
                         const std::string dft_path = filepath + ".dft";
-                        const size_t dft_nwrite = llama_state_seq_save_file(
-                                ctx_dft.get(), dft_path.c_str(), slot->id, tokens.data(), token_count);
-                        if (dft_nwrite == 0) {
+                        const bool dft_has_mem = !dft_is_dspine && llama_get_memory(ctx_dft.get()) != nullptr;
+                        if (dft_has_mem) {
+                            const size_t dft_nwrite = llama_state_seq_save_file(
+                                    ctx_dft.get(), dft_path.c_str(), slot->id, tokens.data(), token_count);
+                            if (dft_nwrite == 0) {
+                                std::remove(dft_path.c_str());
+                            }
+                        } else {
                             std::remove(dft_path.c_str());
                         }
                     }
@@ -3748,15 +3773,19 @@ private:
                         if (ctx_dft) {
                             common_context_seq_rm(ctx_dft.get(), slot->id, -1, -1);
                         }
+                        if (spec) {
+                            common_speculative_begin(spec.get(), slot->id, {});
+                        }
                         slot->prompt.tokens.clear(); // KV may already been invalidated?
                         slot->prompt.checkpoints.clear();
+                        slot->spec_ckpt.clear();
                         slot->prompt_cacheable           = false;
                         slot->kv_snapshot_saved_tokens   = 0;
                         slot->kv_snapshot_prefix_pending = false;
                         send_error(task, "Unable to restore slot, no available space in KV cache or invalid slot save file", ERROR_TYPE_INVALID_REQUEST);
                         break;
                     }
-                    if (ctx_dft) {
+                    if (ctx_dft && !dft_is_dspine && llama_get_memory(ctx_dft.get()) != nullptr) {
                         const std::string dft_path = filepath + ".dft";
                         std::error_code dft_ec;
                         if (std::filesystem::is_regular_file(dft_path, dft_ec)) {
@@ -3770,9 +3799,13 @@ private:
                             }
                         }
                     }
+                    if (spec) {
+                        common_speculative_begin(spec.get(), slot->id, {});
+                    }
                     tokens.resize(token_count);
                     slot->prompt.tokens.clear();
                     slot->prompt.checkpoints.clear();
+                    slot->spec_ckpt.clear();
                     slot->prompt_cacheable           = true;
                     slot->kv_snapshot_saved_tokens   = 0;
                     slot->kv_snapshot_prefix_pending = false;
@@ -4014,7 +4047,7 @@ private:
                                     mparams.print_timings    = false;
                                     mparams.n_threads        = params_base.cpuparams.n_threads;
                                     mparams.flash_attn_type  = params_base.flash_attn_type;
-                                    mparams.warmup           = deferred_mmproj.warmup;
+                                    mparams.warmup           = deferred_mmproj.warmup || task.prewarm_mmproj;
                                     mparams.image_min_tokens = deferred_mmproj.image_min_tokens > 0
                                         ? deferred_mmproj.image_min_tokens
                                         : params_base.image_min_tokens;
@@ -5086,6 +5119,9 @@ private:
                                 if (pos_min == -1) {
                                     if (llama_memory_is_evicted(llama_get_memory(ctx_tgt))) {
                                         SLT_WRN(slot, "KV memory is evicted with n_past = %d; resetting slot cache to re-prefill cleanly\n", n_past);
+                                        if (slot.spec) {
+                                            common_speculative_begin(slot.spec, slot.id, {});
+                                        }
                                         slot.prompt.tokens.clear();
                                         slot.prompt.checkpoints.clear();
                                         slot.spec_ckpt.clear();

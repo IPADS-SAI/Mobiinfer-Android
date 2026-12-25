@@ -61,6 +61,7 @@ struct MoeMemoryProbe {
     bool draft_swa = false;              // True when draft uses fixed-window SWA KV (e.g. Qwen4 DFlash2)
     int  draft_n_swa = 0;                // Effective draft SWA window in tokens (0 = non-SWA or legacy narrow SWA)
     bool draft_kv_q8_0 = false;          // True when draft KV cache uses native Hexagon Q8_0 quantization
+    bool draft_zero_kv = false;          // True for zero-KV drafts (DRAFT_DSPINE / DRAFT_MTP) that allocate no draft KV cache
     bool eager_mmproj = false;           // True when mmproj is loaded upfront; false = deferred until image
     bool phase_reuse = true;             // Prefill bank overlaps decode pool when chunk_paging is off
     bool chunk_paging = false;           // Elastic chunk paging (dedicated bank + K-aligned window)
@@ -152,28 +153,40 @@ inline constexpr int      kMaxLowVmemAttnContextSize      = 16384;
 inline constexpr int      kMaxLowVmemAttnLowRamCtxSize    = 8192;
 inline constexpr int64_t  kRamTier12GbBytes               = 11000000000LL;
 inline constexpr int64_t  kRamTier16GbBytes               = 14000000000LL;
+inline constexpr int64_t  kRamTier24GbBytes               = 20000000000LL;
 
 inline constexpr int kLowRamSlimmingMinMb       = 3800;
 inline constexpr int kLowRamSlimmingMaxBudgetMb = 7500;
 inline constexpr int kLowRamElasticComputeCap   = 16;
+inline constexpr int kNonpaged16gSweetSpotMaxMb = 7800;
 
 // Without chunk paging, the dynamic expert window is backed at startup.
-// Target 2 GiB of system headroom plus 512 MiB of startup scratch, subject to
-// the 3.8 GB planner floor. An unreadable MemAvailable must not turn a virtual
-// ceiling into an eager allocation. Android reports MiB here, the UI uses MB.
-inline int moe_nonpaged_startup_budget_mb(int requested_mb, int64_t available_mib) {
-    constexpr int64_t reserve_mib = 2048 + 512;
+// On < 14 GB devices (or unknown phys_ram_bytes == 0), target 2 GiB of system
+// headroom plus 512 MiB of startup scratch, subject to the 3.8 GB planner floor.
+// On 16 GB-tier devices ([14 GB, 20 GB), e.g. 16 GB SM8750 dual-HTP where
+// chunk_paging is off), reserve ~1.8 GiB of MemAvailable headroom and cap
+// startup below 8000 MB (7800 MB sweet spot) so we keep banks=1/ubatch=128
+// (W~108 + prefetch=8) and avoid both the 4.7 GB under-allocation cliff and
+// >= 8000 MB ZRAM swap storms. On >= 20 GB (24 GB+) devices, keep the full
+// requested ceiling uncapped AND preserve the conservative 2560 MiB reserve.
+// An unreadable MemAvailable must not turn a virtual ceiling into an eager
+// allocation. Android reports MiB here, the UI uses MB.
+inline int moe_nonpaged_startup_budget_mb(
+        int requested_mb, int64_t available_mib, int64_t phys_ram_bytes = 0) {
+    const bool is_16g_tier = phys_ram_bytes >= kRamTier16GbBytes && phys_ram_bytes < kRamTier24GbBytes;
+    const int64_t reserve_mib = is_16g_tier ? 1800LL : (2048LL + 512LL);
+    const int cap_mb = is_16g_tier ? std::min(requested_mb, kNonpaged16gSweetSpotMaxMb) : requested_mb;
     constexpr int64_t mib = 1024 * 1024;
     if (available_mib < 0) {
         return std::min(requested_mb, kLowRamSlimmingMinMb);
     }
     // Bound the conversion even for an invalid sample. One MiB exceeds one MB.
-    if (available_mib - reserve_mib >= requested_mb) {
-        return requested_mb;
+    if (available_mib - reserve_mib >= cap_mb) {
+        return cap_mb;
     }
     const int64_t usable_mib = std::max<int64_t>(0, available_mib - reserve_mib);
     const int64_t usable_mb = usable_mib * mib / 1000000;
-    return (int) std::min<int64_t>(requested_mb, std::max<int64_t>(kLowRamSlimmingMinMb, usable_mb));
+    return (int) std::min<int64_t>(cap_mb, std::max<int64_t>(kLowRamSlimmingMinMb, usable_mb));
 }
 
 inline bool moe_should_use_streaming_kv(int context_size, bool is_qwen4, bool low_vmem = false) {
@@ -331,7 +344,8 @@ inline int64_t moe_kv_bytes_per_token(
     // Speculative draft (DFlash2/DSpark, up to 5 layers):
     // MiniCPM5 DSpark uses 2x128=256 KV dim (5,120 B/tok F16; 2,720 B/tok Q8_0);
     // others use 512 KV dim (10,240 B/tok F16; 5,440 B/tok Q8_0).
-    if (probe.draft_n_max > 0) {
+    // Zero-KV drafts (DRAFT_DSPINE / DRAFT_MTP) allocate no draft KV cache.
+    if (probe.draft_n_max > 0 && !probe.draft_zero_kv) {
         const int64_t draft_bpt_per_layer = probe.is_minicpm5
             ? (draft_q8_0 ? 544LL : 1024LL)
             : (draft_q8_0 ? 1088LL : 2048LL);
@@ -676,7 +690,7 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
         // requested context, except for the fixed-window draft.
         const int64_t extra_tokens = std::max<int64_t>(0, int64_t(probe.context_size) - 4096);
         auto kv_probe = probe;
-        if (probe.draft_swa || probe.draft_n_swa > 0) {
+        if (probe.draft_swa || probe.draft_n_swa > 0 || probe.draft_zero_kv) {
             kv_probe.draft_n_max = 0;
         }
         plan.extra_ctx_bytes = moe_byte_product(extra_tokens, moe_kv_bytes_per_token(kv_probe, probe.kv_q8_0));
@@ -854,7 +868,7 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
         const bool narrow_qwen4_paged_swa =
             probe.kv_paged && probe.is_qwen4 && is_draft_swa &&
             probe.draft_n_swa < kWideSwaQ8DraftKvThreshold;
-        if (probe.draft_n_max > 0 && !narrow_qwen4_paged_swa) {
+        if (probe.draft_n_max > 0 && !probe.draft_zero_kv && !narrow_qwen4_paged_swa) {
             const int64_t swa_cap = probe.draft_n_swa > 0 ? (int64_t) probe.draft_n_swa : 2048LL;
             const int64_t draft_ctx = is_draft_swa
                 ? std::min<int64_t>(budgeted_ctx, swa_cap)
