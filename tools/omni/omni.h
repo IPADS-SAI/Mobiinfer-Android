@@ -493,6 +493,37 @@ struct omni_context {
     // Python: self.all_generated_tokens 是类成员变量，跨 chunk 持续累积
     // 用于：1. RAS 重复检测（需要完整历史）2. 正确判断 audio_bos（只有第一个 token 才是）
     std::vector<llama_token> tts_all_generated_tokens;
+
+    // WS callbacks can run while the LLM and TTS workers mutate their own
+    // state. Only the writer may touch n_past or the TTS history directly.
+    // These counters are telemetry, never a synchronization predicate.
+    std::atomic<int> published_kv_length{0};
+    std::atomic<int> published_decode_start{0};
+    std::atomic<int> published_tts_length{0};
+
+    void publish_kv_length() {
+        published_kv_length.store(n_past, std::memory_order_relaxed);
+    }
+
+    void begin_decode_metrics() {
+        published_decode_start.store(n_past, std::memory_order_relaxed);
+        publish_kv_length();
+    }
+
+    void clear_tts_history() {
+        tts_all_generated_tokens.clear();
+        published_tts_length.store(0, std::memory_order_relaxed);
+    }
+
+    void append_tts_token(llama_token token) {
+        tts_all_generated_tokens.push_back(token);
+        published_tts_length.store((int)tts_all_generated_tokens.size(), std::memory_order_relaxed);
+    }
+
+    void discard_last_tts_token() {
+        tts_all_generated_tokens.pop_back();
+        published_tts_length.store((int)tts_all_generated_tokens.size(), std::memory_order_relaxed);
+    }
     
     // 🔧 [与 Python 对齐] TTS audio token buffer（跨 text chunk 累积）
     // Python: self._token_buffer 是类成员变量，用于累积 audio token

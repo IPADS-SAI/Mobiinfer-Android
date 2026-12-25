@@ -987,7 +987,38 @@ void test_simplex_prefill_barrier() {
     other.stop_worker();
 }
 
+void test_stream_metrics() {
+    omni_context ctx;
+    ctx.n_past = 55;
+    ctx.begin_decode_metrics();
+    CHECK(ctx.published_decode_start.load() == 55);
+    CHECK(ctx.published_kv_length.load() == 55);
+
+    std::atomic<bool> finish{false};
+    std::thread reader([&] {
+        while (!finish.load()) {
+            const int kv = ctx.published_kv_length.load(std::memory_order_relaxed);
+            const int tts = ctx.published_tts_length.load(std::memory_order_relaxed);
+            CHECK(kv >= 55 && kv <= 1055);
+            CHECK(tts >= 0 && tts <= 1000);
+        }
+    });
+    for (int i = 0; i < 1000; ++i) {
+        ctx.append_tts_token(i);
+        ++ctx.n_past;
+        ctx.publish_kv_length();
+    }
+    ctx.discard_last_tts_token();
+    finish.store(true);
+    reader.join();
+    CHECK(ctx.published_kv_length.load() - ctx.published_decode_start.load() == 1000);
+    CHECK(ctx.published_tts_length.load() == 999);
+    ctx.clear_tts_history();
+    CHECK(ctx.published_tts_length.load() == 0);
+}
+
 int main() {
+    test_stream_metrics();
     test_simplex_prefill_barrier();
     test_ws_audio_cb_and_reuse_uaf_stress();
     test_completed_queue_delivers_last_fragment();

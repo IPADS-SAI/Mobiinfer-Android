@@ -114,8 +114,8 @@ static ProtocolMetrics make_runtime_metrics(omni_context * octx,
     ProtocolMetrics metrics;
     metrics.backend = "llama.cpp-omni";
     if (octx) {
-        metrics.kv_cache_length = std::max(0, octx->n_past);
-        metrics.n_tts_tokens = (int)octx->tts_all_generated_tokens.size();
+        metrics.kv_cache_length = std::max(0, octx->published_kv_length.load(std::memory_order_relaxed));
+        metrics.n_tts_tokens = octx->published_tts_length.load(std::memory_order_relaxed);
         if (vision_slices > 0 && octx->ctx_vision) {
             metrics.vision_tokens = vision_slices * vision_n_output_tokens(octx->ctx_vision);
         }
@@ -191,6 +191,7 @@ static void reset_octx_for_session(omni_context * octx, const ParsedSessionInit 
     octx->speek_done = true;
 
     octx->n_past = 0;
+    octx->begin_decode_metrics();
     octx->n_keep = 0;
     octx->system_prompt_initialized = false;
     octx->simplex_round_idx = 0;
@@ -198,7 +199,7 @@ static void reset_octx_for_session(omni_context * octx, const ParsedSessionInit 
     octx->round_start_positions.clear();
     octx->force_listen_used = 0;
 
-    octx->tts_all_generated_tokens.clear();
+    octx->clear_tts_history();
     octx->tts_token_buffer.clear();
     octx->tts_n_past_accumulated = 0;
     octx->tts_condition_saved = false;
@@ -948,7 +949,6 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
             turn_vision_slices = (tmp_files.image_path.empty() ? 0 : 1) + (int)extra_image_paths.size();
             double prefill_ms = 0.0;
             double generate_ms = 0.0;
-            int n_past_before_decode = 0;
 
             // Prefill with text + audio + image/video frames
             std::string prefill_error;
@@ -988,7 +988,6 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
                     }
                     octx->use_tts = prev_use_tts;
                     if (prefill_error.empty()) {
-                        n_past_before_decode = octx->n_past;
                         prefill_ms = elapsed_ms(t_prefill_start);
                     }
                 }
@@ -1165,7 +1164,8 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
             // Send response.done (streaming may have sent deltas already, but done is always sent)
             ProtocolMetrics done_metrics = make_runtime_metrics(
                 octx.get(), prefill_ms, generate_ms, elapsed_ms(t_request_start),
-                std::max(0, octx->n_past - n_past_before_decode), turn_vision_slices);
+                std::max(0, octx->published_kv_length.load(std::memory_order_relaxed) -
+                            octx->published_decode_start.load(std::memory_order_relaxed)), turn_vision_slices);
             if (parsed_input.use_tts_template) {
                 done_metrics.cost_tts_ms = std::max(
                     0.0, done_metrics.wall_clock_ms - prefill_ms - generate_ms);
