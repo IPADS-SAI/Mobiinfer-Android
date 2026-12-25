@@ -4014,7 +4014,7 @@ private:
                                     mparams.print_timings    = false;
                                     mparams.n_threads        = params_base.cpuparams.n_threads;
                                     mparams.flash_attn_type  = params_base.flash_attn_type;
-                                    mparams.warmup           = deferred_mmproj.warmup;
+                                    mparams.warmup           = deferred_mmproj.warmup || task.prewarm_mmproj;
                                     mparams.image_min_tokens = deferred_mmproj.image_min_tokens > 0
                                         ? deferred_mmproj.image_min_tokens
                                         : params_base.image_min_tokens;
