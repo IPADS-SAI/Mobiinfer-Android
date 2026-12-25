@@ -1172,7 +1172,7 @@ static __attribute__((noinline)) uint32_t fa_scan_compact_sparse_runs(
     const size_t full_row_stride = hex_round_up((size_t) nek1 * sizeof(__fp16), 128u);
     const bool   retain_full_mask = (nek1 > max_stripe_cols) &&
         full_row_stride <= DMA_MAX_2D_ROW_SIZE &&
-        (size_t) n_rows_q * full_row_stride <= stripe_scratch_bytes;
+        full_row_stride <= stripe_scratch_bytes / n_rows_q;   // avoid 32-bit size_t multiply wrap
     if (retain_full_mask) {
         dma_queue_push(dma_q, dma_make_data(vtcm_stripe_scratch, m_row_base),
                        full_row_stride, mask->nb[1], (size_t) nek1 * sizeof(__fp16), n_rows_q);
@@ -1199,7 +1199,10 @@ static __attribute__((noinline)) uint32_t fa_scan_compact_sparse_runs(
     } blk4_buf;
     uint8_t vec_flags[FA_SPARSE_MAX_STRIPE_VECS];
 
-    const bool defer_single_stripe_dense = can_emit_blocks && (nek1 <= max_stripe_cols);
+    // Defer dense-block classification to the sparse bailout path when the complete mask is
+    // already resident in VTCM: either a single stripe, or a retained multi-stripe mask.
+    const bool defer_single_stripe_dense = can_emit_blocks &&
+                                           (nek1 <= max_stripe_cols || retain_full_mask);
 
     // ---- Pass 1: multi-threaded HVX bitmap scan + 64-bit ctzll run coalescing ----
     for (uint32_t col_base = 0u; col_base < nek1; col_base += max_stripe_cols) {
@@ -1264,6 +1267,9 @@ static __attribute__((noinline)) uint32_t fa_scan_compact_sparse_runs(
         }
 
         if (!sparse_ok) {
+            if (defer_single_stripe_dense) {
+                break;   // dense block classification runs once from the resident mask below
+            }
             continue;
         }
 

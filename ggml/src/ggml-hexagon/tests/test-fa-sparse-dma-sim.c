@@ -472,10 +472,15 @@ static uint32_t fill_realistic_qwen4_qsa_mask(uint32_t M, uint32_t nek1, bool in
 #define MS_MAX_NEK1 34048u
 #define MS_MAX_BLK4 (MS_MAX_NEK1 >> 2)
 
+// Position-dependent finite non-zero fp16 bias in [0.5, 1.0): catches vgather lane
+// mis-indexing / zeroed active lanes that a binary {0.0, -inf} mask would not expose.
+static uint16_t ms_active_bias_bits(uint32_t r, uint32_t c) {
+    return (uint16_t) (0x3800u | ((c * 37u + r * 101u) & 0x3ffu));
+}
+
 static uint32_t fill_multistripe_qsa_mask(__fp16 * dst, uint32_t M, uint32_t nek1) {
     const uint32_t n_blk4 = (nek1 + 3u) >> 2;
     const union { uint16_t u; __fp16 h; } ninf = { .u = 0xfc00u };
-    const union { uint16_t u; __fp16 h; } zero = { .u = 0x0000u };
     static uint8_t shared_blk[MS_MAX_BLK4];
     static uint8_t row_blk[MS_MAX_BLK4];
     memset(shared_blk, 0, n_blk4);
@@ -509,7 +514,12 @@ static uint32_t fill_multistripe_qsa_mask(__fp16 * dst, uint32_t M, uint32_t nek
         const uint32_t causal_end = nek1 - (M - 1u - r);
         for (uint32_t c = 0; c < nek1; ++c) {
             const uint32_t b = c >> 2;
-            dst[(size_t) r * nek1 + c] = (c < causal_end && row_blk[b]) ? zero.h : ninf.h;
+            if (c < causal_end && row_blk[b]) {
+                const union { uint16_t u; __fp16 h; } ab = { .u = ms_active_bias_bits(r, c) };
+                dst[(size_t) r * nek1 + c] = ab.h;
+            } else {
+                dst[(size_t) r * nek1 + c] = ninf.h;
+            }
         }
     }
 
@@ -521,6 +531,15 @@ static uint32_t fill_multistripe_qsa_mask(__fp16 * dst, uint32_t M, uint32_t nek
         }
     }
     return union_toks;
+}
+
+static void fill_multistripe_dense_mask(__fp16 * dst, uint32_t M, uint32_t nek1) {
+    for (uint32_t r = 0; r < M; ++r) {
+        for (uint32_t c = 0; c < nek1; ++c) {
+            const union { uint16_t u; __fp16 h; } ab = { .u = ms_active_bias_bits(r, c) };
+            dst[(size_t) r * nek1 + c] = ab.h;
+        }
+    }
 }
 
 typedef struct {
@@ -584,7 +603,7 @@ static void ms_scan_once(
 
     uint32_t n_runs = 0u, tot_rows = 0u, ref_bad = 0u;
     if (n_chunks > 0u) {
-        static uint16_t cols[4096];
+        static uint32_t cols[4096];
         n_runs = ddr->sparse_chunk_run_begin[n_chunks];
         for (uint32_t ch = 0; ch < n_chunks; ++ch) {
             const uint32_t rb = ddr->sparse_chunk_run_begin[ch];
@@ -595,7 +614,7 @@ static void ms_scan_once(
                 const uint32_t rl = ddr->sparse_runs[ri].len;
                 if (rs + rl > nek1) ref_bad++;
                 for (uint32_t k = 0; k < rl; ++k) {
-                    if (ncols < 4096u) cols[ncols] = (uint16_t) (rs + k);
+                    if (ncols < 4096u) cols[ncols] = rs + k;
                     ncols++;
                 }
             }
@@ -662,17 +681,25 @@ static void multistripe_mask_retention(uint8_t * vtcm_base, size_t vtcm_budget, 
            Br, (unsigned) Bc, scratch_bytes, (unsigned) max_stripe_cols,
            (unsigned) FA_SPARSE_MAX_STRIPE_COLS);
 
-    const struct { const char * name; uint32_t nek1; bool legacy; } cases[] = {
-        { "single-stripe-edge", max_stripe_cols,       false },
-        { "multi-stripe-edge ", max_stripe_cols + 64u, false },
-        { "32K-33792-retain  ", 33792u,                false },
-        { "32K-34048-retain  ", 34048u,                false },
-        { "32K-33792-legacy  ", 33792u,                true  },
+    const struct { const char * name; uint32_t nek1; bool legacy; bool dense; } cases[] = {
+        { "single-stripe-edge", max_stripe_cols,       false, false },
+        { "multi-stripe-edge ", max_stripe_cols + 64u, false, false },
+        { "32K-33792-retain  ", 33792u,                false, false },
+        { "32K-34048-retain  ", 34048u,                false, false },
+        { "32K-33793-odd     ", 33793u,                false, false },
+        { "32K-33792-dense   ", 33792u,                false, true  },
+        { "32K-33792-legacy  ", 33792u,                true,  false },
     };
 
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
         const uint32_t nek1 = cases[i].nek1;
-        const uint32_t union_toks = fill_multistripe_qsa_mask(mask, MS_MAX_ROWS, nek1);
+        uint32_t union_toks;
+        if (cases[i].dense) {
+            fill_multistripe_dense_mask(mask, MS_MAX_ROWS, nek1);
+            union_toks = nek1;
+        } else {
+            union_toks = fill_multistripe_qsa_mask(mask, MS_MAX_ROWS, nek1);
+        }
         const uint32_t gap    = (nek1 >= 6144u) ? FA_SPARSE_GAP_BRIDGE_BLK4 : 0u;
         const uint32_t budget = (uint32_t) (((uint64_t) nek1 * 75u) / 100u);
         const size_t scratch_case = cases[i].legacy ? 300000u : scratch_bytes;
@@ -684,13 +711,34 @@ static void multistripe_mask_retention(uint8_t * vtcm_base, size_t vtcm_budget, 
 
         const uint64_t one_pass_bytes = (uint64_t) MS_MAX_ROWS * (uint64_t) nek1 * sizeof(__fp16);
         const bool expect_retained = !cases[i].legacy && (nek1 > max_stripe_cols) &&
-            ((size_t) MS_MAX_ROWS * hex_round_up((size_t) nek1 * sizeof(__fp16), 128u) <= scratch_bytes);
+            (hex_round_up((size_t) nek1 * sizeof(__fp16), 128u) <= scratch_bytes / MS_MAX_ROWS);
+        const uint32_t exp_n_kv_blocks = (nek1 + Bc - 1u) / Bc;
 
-        printf("  %s | nek1=%5u union=%5u | ch=%2u runs=%4u rows=%5u | maskDMA=%7llu B | cyc=%9llu | mism=%u | retained=%d\n",
+        printf("  %s | nek1=%5u union=%5u | ch=%2u runs=%4u rows=%5u | maskDMA=%7llu B | cyc=%9llu | mism=%u | retained=%d | dense=%d\n",
                cases[i].name, (unsigned) nek1, (unsigned) union_toks,
                (unsigned) r.n_chunks, (unsigned) r.n_runs, (unsigned) r.tot_rows,
                (unsigned long long) r.mask_dma_bytes, (unsigned long long) r.pcycles,
-               (unsigned) r.ref_mismatches, expect_retained ? 1 : 0);
+               (unsigned) r.ref_mismatches, expect_retained ? 1 : 0, r.dense_scanned ? 1 : 0);
+
+        if (!cases[i].legacy) {
+            CHECK(r.mask_dma_bytes == one_pass_bytes,
+                  "%s nek1=%u: mask DMA %llu B != single pass %llu B (expected single-pass mask read)",
+                  cases[i].name, (unsigned) nek1,
+                  (unsigned long long) r.mask_dma_bytes, (unsigned long long) one_pass_bytes);
+        }
+
+        if (cases[i].dense) {
+            // Dense bailout under retain_full_mask: the scan must bail out without extra DMA
+            // and classify all blocks from the already-retained full mask.
+            CHECK(expect_retained, "%s: dense bailout case must exercise retain_full_mask", cases[i].name);
+            CHECK(r.n_chunks == 0u, "%s nek1=%u: dense case should bail out (ch=%u)",
+                  cases[i].name, (unsigned) nek1, (unsigned) r.n_chunks);
+            CHECK(r.dense_scanned, "%s nek1=%u: dense_scanned flag not set", cases[i].name, (unsigned) nek1);
+            CHECK(r.n_active_blocks == exp_n_kv_blocks,
+                  "%s nek1=%u: dense active blocks %u != %u",
+                  cases[i].name, (unsigned) nek1, (unsigned) r.n_active_blocks, (unsigned) exp_n_kv_blocks);
+            continue;
+        }
 
         CHECK(r.n_chunks > 0u, "%s nek1=%u: sparse scan unexpectedly bailed out", cases[i].name, (unsigned) nek1);
         CHECK(r.ref_mismatches == 0u, "%s nek1=%u: %u compacted mask mismatches vs reference",
@@ -700,13 +748,7 @@ static void multistripe_mask_retention(uint8_t * vtcm_base, size_t vtcm_budget, 
               "%s nek1=%u: chunk_mask_elems=%zu", cases[i].name, (unsigned) nek1, r.chunk_mask_elems);
         CHECK(r.mask_base_is_dst, "%s nek1=%u: compacted mask not written to vtcm_mask_dst",
               cases[i].name, (unsigned) nek1);
-
-        if (!cases[i].legacy) {
-            CHECK(r.mask_dma_bytes == one_pass_bytes,
-                  "%s nek1=%u: mask DMA %llu B != single pass %llu B (expected single-pass mask read)",
-                  cases[i].name, (unsigned) nek1,
-                  (unsigned long long) r.mask_dma_bytes, (unsigned long long) one_pass_bytes);
-        } else {
+        if (cases[i].legacy) {
             CHECK(r.mask_dma_bytes >= (one_pass_bytes * 3u) / 2u,
                   "%s nek1=%u: legacy fallback mask DMA %llu B expected >1.5x %llu B",
                   cases[i].name, (unsigned) nek1,
