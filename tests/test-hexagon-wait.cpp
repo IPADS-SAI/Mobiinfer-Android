@@ -332,23 +332,33 @@ void test_session_error_recovery_state_machine() {
           "non-fatal error with 0 refs drains & clears");
 
     // Fatal DSP/FastRPC error (SSR, broken transport, watchdog timeout):
-    // MUST fail closed while ANY external handle (backend, buffer, or event) still
-    // holds a raw session pointer, and MUST recreate once all three reach zero.
+    // MUST fail closed while ANY external handle (backend, buffer, event, or
+    // scoped borrow) holds a raw session pointer or any sibling device is
+    // non-quiescent, and MUST recreate once all references reach zero globally.
     CHECK(ggml_hexagon_plan_session_recovery(true, true, 1, 0, 0) ==
               ggml_hexagon_session_recovery_action::keep_fatal_referenced,
           "fatal error with live backend fails closed");
     CHECK(ggml_hexagon_plan_session_recovery(false, true, 0, 1, 0) ==
               ggml_hexagon_session_recovery_action::keep_fatal_referenced,
           "fatal error with live buffer fails closed (zero UAF)");
+    CHECK(ggml_hexagon_plan_session_recovery(true, true, 0, 1, 0) ==
+              ggml_hexagon_session_recovery_action::keep_fatal_referenced,
+          "fatal+nonfatal error with live buffer fails closed (zero UAF)");
     CHECK(ggml_hexagon_plan_session_recovery(false, true, 0, 0, 1) ==
               ggml_hexagon_session_recovery_action::keep_fatal_referenced,
           "fatal error with live event fails closed (zero UAF)");
-    CHECK(ggml_hexagon_plan_session_recovery(true, true, 0, 0, 0) ==
+    CHECK(ggml_hexagon_plan_session_recovery(false, true, 0, 0, 0, 1, true) ==
+              ggml_hexagon_session_recovery_action::keep_fatal_referenced,
+          "fatal error with live scoped borrow fails closed (zero UAF)");
+    CHECK(ggml_hexagon_plan_session_recovery(true, true, 0, 0, 0, 0, false) ==
+              ggml_hexagon_session_recovery_action::keep_fatal_referenced,
+          "fatal error while sibling device non-quiescent fails closed (zero cross-device UAF)");
+    CHECK(ggml_hexagon_plan_session_recovery(true, true, 0, 0, 0, 0, true) ==
               ggml_hexagon_session_recovery_action::recreate_session,
-          "fatal error with 0 refs recreates fresh session");
-    CHECK(ggml_hexagon_plan_session_recovery(false, true, 0, 0, 0) ==
+          "fatal error with 0 refs and global quiescence recreates fresh session");
+    CHECK(ggml_hexagon_plan_session_recovery(false, true, 0, 0, 0, 0, true) ==
               ggml_hexagon_session_recovery_action::recreate_session,
-          "fatal-only error with 0 refs recreates fresh session");
+          "fatal-only error with 0 refs and global quiescence recreates fresh session");
 }
 
 } // namespace
