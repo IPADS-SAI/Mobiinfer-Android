@@ -101,6 +101,7 @@ L2 (Device Elastic Pressure Gate) & L3 (Device Coexistence Gate) options:
   --bench-build-dir <dir>  L2 ARM64 bench binaries dir (default: ./build-bench)
   --vision-only            Run only the L2 Local API image regression on a dedicated
                            installation (ANDROID_TEST_PACKAGE defaults to com.mobiinfer.demo.test)
+  --vision-recovery-only   Run only the L2 unreadable image and over-context recovery regression
   --vision-long-only       Run only the L2 Qwen4 Q4_0 long history and four-image regression
   --with-ufs-bench         Also run L2 cold-UFS microbenchmark before e2e
   --htp-arch <num>         L3 Hexagon HTP arch suffix (default: 81)
@@ -143,6 +144,7 @@ while [[ $# -gt 0 ]]; do
         --with-ufs-bench)  L2_WITH_UFS=1; shift ;;
         --vision-only)     L2_VISION_CASE=short; shift ;;
         --vision-long-only) L2_VISION_CASE=long; shift ;;
+        --vision-recovery-only) L2_VISION_CASE=recovery; shift ;;
         --htp-arch)        L3_HTP_ARCH="${2:-}"; shift 2 ;;
         --model-profile)   L3_MODEL_PROFILE="${2:-}"; shift 2 ;;
         --decode-window)   L3_DECODE_WINDOW="${2:-}"; shift 2 ;;
@@ -459,23 +461,28 @@ run_tier_l2() {
     fi
 
     if [[ -n "$L2_VISION_CASE" ]]; then
-        local vision_cmd method=firstImageAndReuseAfterText long_vision=false
+        local vision_cmd method=firstImageAndReuseAfterText long_vision=false recovery=false
         local vision_log=vision.log check_name=local_api_vision
         if [[ "$L2_VISION_CASE" == long ]]; then
             method=longTextThenFourImages
             long_vision=true
             vision_log=vision-long.log
             check_name=local_api_vision_long
+        elif [[ "$L2_VISION_CASE" == recovery ]]; then
+            method=rejectedMediaAndOverlongPromptLeaveChatUsable
+            recovery=true
+            vision_log=vision-recovery.log
+            check_name=local_api_vision_recovery
         fi
         # am instrument can exit zero for failed and assumption-skipped tests.
         # Require the raw success status from this single named test.
         [[ "$out_base" == /* ]] || out_base="$PWD/$out_base"
         vision_cmd=$(printf 'set -eo pipefail
             log=%q
-            adb -P %q -s %q shell am instrument -w -r -e longVision %q -e class %q %q | tee "$log"
+            adb -P %q -s %q shell am instrument -w -r -e longVision %q -e visionRecovery %q -e class %q %q | tee "$log"
             grep -Eq "^INSTRUMENTATION_STATUS_CODE: 0[[:space:]]*$" "$log"
             grep -Eq "^INSTRUMENTATION_CODE: -1[[:space:]]*$" "$log"' \
-            "$out_base/$vision_log" "$ADB_PORT" "$serial_arg" "$long_vision" \
+            "$out_base/$vision_log" "$ADB_PORT" "$serial_arg" "$long_vision" "$recovery" \
             "com.mobiinfer.demo.LocalApiVisionTest#$method" \
             "${ANDROID_TEST_PACKAGE:-com.mobiinfer.demo.test}/androidx.test.runner.AndroidJUnitRunner")
         run_check L2 "$check_name" "$vision_cmd"
