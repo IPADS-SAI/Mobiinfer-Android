@@ -130,8 +130,16 @@ struct server_context {
     void wakeup_responses();
 
     // get the underlaying llama_context, can return nullptr if sleeping
-    // not thread-safe, should only be used from the main thread
+    // not thread-safe, should only be used from the main/owner thread (never invoke
+    // mutating operations such as llama_context_kv_flash_offload() concurrently while
+    // start_loop() is running on another thread; use kv_flash_offload() instead)
     llama_context * get_llama_context() const;
+
+    // queue a KV flash offload operation onto the sole start_loop() owner thread.
+    // when idle_full_evict is true, defers until all slots are idle (including any
+    // pending cancel tasks), drains pending idle trims, and returns bytes freed
+    // (or 0 if stopped/terminated or nothing was evicted).
+    size_t kv_flash_offload(bool idle_full_evict, const std::function<bool()> & should_stop = {});
 
     // get the underlying draft llama_context (if speculative draft is attached), or nullptr
     // not thread-safe, should only be used from the main thread
@@ -149,8 +157,10 @@ struct server_context {
     void on_sleeping_changed(std::function<void(bool)> callback);
 
     // Per-instance decode-owner MoE pressure callback, consumed on the worker
-    // thread at the top of update_slots(). Pass nullptr to unregister.
-    using moe_pressure_owner_cb_t = void (*)(llama_context * ctx);
+    // thread at the top of update_slots(). `all_slots_idle` reports whether
+    // every server slot is currently idle (no active or draining request).
+    // Pass nullptr to unregister.
+    using moe_pressure_owner_cb_t = void (*)(llama_context * ctx, bool all_slots_idle);
     void set_moe_pressure_owner_cb(moe_pressure_owner_cb_t cb);
 
     // Configure disk-backed LRU session KV snapshot persistence for long prompts.

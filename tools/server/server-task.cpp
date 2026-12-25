@@ -1980,6 +1980,16 @@ json server_task_result_set_image_token_limits::to_json() {
 }
 
 //
+// server_task_result_kv_flash_offload
+//
+
+json server_task_result_kv_flash_offload::to_json() {
+    return json {
+        { "freed_bytes", freed_bytes },
+    };
+}
+
+//
 // server_prompt_cache
 //
 size_t server_prompt_cache::size() const {

@@ -29,6 +29,7 @@ enum server_task_type {
     SERVER_TASK_TYPE_SET_RESIDUAL_PROJ,
     SERVER_TASK_TYPE_ENSURE_MMPROJ,
     SERVER_TASK_TYPE_SET_IMAGE_TOKEN_LIMITS,
+    SERVER_TASK_TYPE_KV_FLASH_OFFLOAD,
 };
 
 // TODO: change this to more generic "response_format" to replace the "format_response_*" in server-common
@@ -203,6 +204,12 @@ struct server_task {
         int max_tokens = -1;
     };
     image_token_limits_action image_token_limits;
+
+    // used by SERVER_TASK_TYPE_KV_FLASH_OFFLOAD
+    struct kv_flash_offload_action {
+        bool idle_full_evict = true;
+    };
+    kv_flash_offload_action kv_flash_offload;
 
     server_task() = default;
 
@@ -619,6 +626,12 @@ struct server_task_result_ensure_mmproj : server_task_result {
 struct server_task_result_set_image_token_limits : server_task_result {
     bool ok           = false;
     bool applied_live = false;
+
+    virtual json to_json() override;
+};
+
+struct server_task_result_kv_flash_offload : server_task_result {
+    size_t freed_bytes = 0;
 
     virtual json to_json() override;
 };
