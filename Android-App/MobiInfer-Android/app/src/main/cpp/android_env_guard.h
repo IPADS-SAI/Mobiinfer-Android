@@ -409,6 +409,118 @@ inline std::string android_apply_kmp_affinity_init_value(const std::string & pro
     return "disabled";
 }
 
+// Default active OpenMP barrier blocktime (ms) for pure-CPU inference on Android.
+// 20 ms keeps worker threads hot across ~400 intra-graph barriers (~20-100 us
+// apart) while capping idle tail spin to 20 ms (10x shorter than libomp's 200 ms).
+constexpr int kAndroidCpuActiveKmpBlocktimeMs = 20;
+
+struct AndroidKmpBlocktimeInitPolicy {
+    std::string blocktime_env;
+    int         blocktime_ms = 0;
+    bool        set_passive_wait_policy = false;
+    bool        explicit_override = false;
+};
+
+// Resolve process-init OpenMP wait policy from `debug.mobiinfer.kmp_blocktime`.
+// When unset: default KMP_BLOCKTIME="0" WITHOUT OMP_WAIT_POLICY=PASSIVE so
+// HTP+MoE/Vulkan/idle threads stay at 0 ms (zero spin, zero I/O starvation),
+// while pure-CPU compute scopes and poll>0 threadpools can dynamically engage
+// bounded barrier spinning via kmp_set_blocktime().
+// When explicitly overridden to "0": keep strict passive mode (PASSIVE).
+inline AndroidKmpBlocktimeInitPolicy android_resolve_kmp_blocktime_init_policy(
+        const std::string & prop_value) {
+    AndroidKmpBlocktimeInitPolicy pol;
+    if (!prop_value.empty()) {
+        pol.explicit_override = true;
+        pol.blocktime_env = prop_value;
+        pol.blocktime_ms = android_prop_parse_int(prop_value, 0, /*allow_zero=*/true);
+        pol.set_passive_wait_policy = (prop_value == "0");
+        return pol;
+    }
+    pol.blocktime_env = "0";
+    pol.blocktime_ms = 0;
+    pol.set_passive_wait_policy = false;
+    return pol;
+}
+
+// One-time process-init helper for KMP_BLOCKTIME / OMP_WAIT_POLICY on Android.
+inline AndroidKmpBlocktimeInitPolicy android_apply_kmp_blocktime_init_value(
+        const std::string & prop_value) {
+    const auto pol = android_resolve_kmp_blocktime_init_policy(prop_value);
+    ::setenv("KMP_BLOCKTIME", pol.blocktime_env.c_str(), 1);
+    if (pol.set_passive_wait_policy) {
+        ::setenv("OMP_WAIT_POLICY", "PASSIVE", 1);
+    }
+    return pol;
+}
+
+// Pure decision helper for Dense embedded-server CPU threadpool configuration.
+struct AndroidDenseCpuThreadPolicy {
+    int      n_threads = 4;
+    uint32_t poll = 0;
+    bool     pin_non_prime = true;
+};
+
+inline AndroidDenseCpuThreadPolicy android_resolve_dense_cpu_thread_policy(
+        const std::string & backend_code,
+        const std::string & cpu_poll_prop) {
+    const bool is_cpu_dense = (backend_code == "cpu");
+    const int default_poll = is_cpu_dense ? 50 : 0;
+    const int parsed = android_prop_parse_int(cpu_poll_prop, default_poll, /*allow_zero=*/true);
+    const int clamped = parsed < 0 ? 0 : (parsed > 100 ? 100 : parsed);
+    AndroidDenseCpuThreadPolicy pol;
+    pol.n_threads = 4;
+    pol.poll = static_cast<uint32_t>(clamped);
+    // Never exclude Prime cores on pure-CPU inference (measured -8.5% to -17.9%
+    // regression); retain non-prime pinning only for HTP/Vulkan co-resident threads.
+    pol.pin_non_prime = !is_cpu_dense;
+    return pol;
+}
+
+// RAII guard that activates bounded OpenMP barrier spin-wait for the duration
+// of a pure-CPU compute call and restores the prior/idle blocktime (0 ms by
+// default) on scope exit so idle periods incur zero continuous CPU spin.
+class ScopedOpenmpBlocktime {
+public:
+    using SetFn = void (*)(int);
+    using GetFn = int (*)();
+
+    ScopedOpenmpBlocktime(bool active,
+                          int active_ms,
+                          int restore_ms,
+                          SetFn set_fn,
+                          GetFn get_fn = nullptr) noexcept
+        : set_fn_(set_fn) {
+        if (!active || !set_fn_ || active_ms <= restore_ms) {
+            return;
+        }
+        prev_ms_ = get_fn ? get_fn() : restore_ms;
+        if (prev_ms_ < 0) {
+            prev_ms_ = restore_ms;
+        }
+        if (prev_ms_ != active_ms) {
+            set_fn_(active_ms);
+            engaged_ = true;
+        }
+    }
+
+    ~ScopedOpenmpBlocktime() noexcept {
+        if (engaged_ && set_fn_) {
+            set_fn_(prev_ms_);
+        }
+    }
+
+    ScopedOpenmpBlocktime(const ScopedOpenmpBlocktime &) = delete;
+    ScopedOpenmpBlocktime & operator=(const ScopedOpenmpBlocktime &) = delete;
+
+    bool engaged() const noexcept { return engaged_; }
+
+private:
+    SetFn set_fn_  = nullptr;
+    int   prev_ms_ = 0;
+    bool  engaged_ = false;
+};
+
 // Merge a semicolon-delimited search path (such as ADSP_LIBRARY_PATH) cleanly:
 //   - Always places `prepend_dir` first (when non-empty) so skel discovery
 //     finds the app's nativeLibraryDir as the primary entry.

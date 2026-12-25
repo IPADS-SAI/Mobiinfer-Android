@@ -40,6 +40,9 @@
 
 #ifdef GGML_USE_OPENMP
 #include <omp.h>
+#if defined(__ANDROID__)
+#include <dlfcn.h>
+#endif
 #endif
 
 #if defined(__ARM_FEATURE_SVE) || defined(__ARM_FEATURE_MATMUL_INT8)
@@ -2836,6 +2839,63 @@ static void ggml_threadpool_resume_locked(struct ggml_threadpool * threadpool) {
 }
 #endif
 
+#if defined(GGML_USE_OPENMP) && defined(__ANDROID__)
+typedef void (*ggml_kmp_set_blocktime_fn)(int);
+typedef int  (*ggml_kmp_get_blocktime_fn)(void);
+
+static ggml_kmp_set_blocktime_fn ggml_openmp_resolve_set_blocktime(void) {
+    static atomic_int resolved = 0;
+    static ggml_kmp_set_blocktime_fn fn = NULL;
+    if (atomic_load_explicit(&resolved, memory_order_acquire) == 0) {
+        fn = (ggml_kmp_set_blocktime_fn) dlsym(RTLD_DEFAULT, "kmp_set_blocktime");
+        atomic_store_explicit(&resolved, 1, memory_order_release);
+    }
+    return fn;
+}
+
+static ggml_kmp_get_blocktime_fn ggml_openmp_resolve_get_blocktime(void) {
+    static atomic_int resolved = 0;
+    static ggml_kmp_get_blocktime_fn fn = NULL;
+    if (atomic_load_explicit(&resolved, memory_order_acquire) == 0) {
+        fn = (ggml_kmp_get_blocktime_fn) dlsym(RTLD_DEFAULT, "kmp_get_blocktime");
+        atomic_store_explicit(&resolved, 1, memory_order_release);
+    }
+    return fn;
+}
+
+static bool ggml_openmp_wait_policy_is_passive(void) {
+    const char * wp = getenv("OMP_WAIT_POLICY");
+    if (!wp || !*wp) {
+        return false;
+    }
+    return strcmp(wp, "PASSIVE") == 0 || strcmp(wp, "passive") == 0 || strcmp(wp, "Passive") == 0;
+}
+
+static int ggml_openmp_poll_to_blocktime_ms(uint32_t poll) {
+    if (poll == 0) {
+        return 0;
+    }
+    // Map ggml threadpool poll level [1..100] to a bounded OpenMP barrier spin
+    // window in [1..40] ms (default poll=50 -> 20 ms). Keeps workers active across
+    // hundreds of intra-graph barriers (~20-100 us apart) while capping idle tail
+    // spin to 20 ms instead of libomp's 200 ms default.
+    int ms = (int) ((poll * 2u + 2u) / 5u);
+    return ms < 1 ? 1 : (ms > 40 ? 40 : ms);
+}
+
+static void ggml_openmp_apply_blocktime_ms(int target_ms) {
+    ggml_kmp_set_blocktime_fn set_fn = ggml_openmp_resolve_set_blocktime();
+    if (!set_fn) {
+        return;
+    }
+    ggml_kmp_get_blocktime_fn get_fn = ggml_openmp_resolve_get_blocktime();
+    if (get_fn && get_fn() == target_ms) {
+        return;
+    }
+    set_fn(target_ms);
+}
+#endif
+
 void ggml_threadpool_pause(struct ggml_threadpool * threadpool) {
 #ifndef GGML_USE_OPENMP
     ggml_mutex_lock(&threadpool->mutex);
@@ -2845,6 +2905,9 @@ void ggml_threadpool_pause(struct ggml_threadpool * threadpool) {
     ggml_mutex_unlock(&threadpool->mutex);
 #else
     UNUSED(threadpool);
+#if defined(__ANDROID__)
+    ggml_openmp_apply_blocktime_ms(0);
+#endif
 #endif
 }
 
@@ -3446,6 +3509,14 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
 
 #ifdef GGML_USE_OPENMP
     if (n_threads > 1) {
+#if defined(__ANDROID__)
+        // Honor explicit attached threadpool->poll under OpenMP so pure-CPU
+        // threadpools (poll=50) avoid futex-sleeping at every intra-graph
+        // barrier while HTP/Vulkan co-resident pools (poll=0) stay passive.
+        if (!disposable_threadpool && !ggml_openmp_wait_policy_is_passive()) {
+            ggml_openmp_apply_blocktime_ms(ggml_openmp_poll_to_blocktime_ms(threadpool->poll));
+        }
+#endif
         #pragma omp parallel num_threads(n_threads)
         {
             #pragma omp single
@@ -3924,6 +3995,10 @@ void ggml_cpu_init(void) {
                 // this is less aggressive than setting the wait policy to active, but should achieve similar results in most cases
 #ifdef _WIN32
                 _putenv_s("KMP_BLOCKTIME", "200"); // 200ms
+#elif defined(__ANDROID__)
+                // Bound idle OpenMP tail spin on battery-powered Android devices while
+                // keeping workers hot across intra-graph barriers (~20-100 us apart).
+                setenv("KMP_BLOCKTIME", "20", 0); // 20ms
 #else
                 setenv("KMP_BLOCKTIME", "200", 0); // 200ms
 #endif

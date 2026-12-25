@@ -1432,6 +1432,122 @@ static void test_adsp_search_path_merge() {
     }
 }
 
+static int g_mock_kmp_bt = 0;
+static std::vector<int> g_mock_kmp_bt_log;
+static void mock_kmp_set_bt(int ms) {
+    g_mock_kmp_bt = ms;
+    g_mock_kmp_bt_log.push_back(ms);
+}
+static int mock_kmp_get_bt() {
+    return g_mock_kmp_bt;
+}
+
+static void test_openmp_blocktime_and_dense_cpu_policy() {
+    // 1. Process-init KMP_BLOCKTIME policy:
+    //    Default (unset) sets KMP_BLOCKTIME=0 WITHOUT OMP_WAIT_POLICY=PASSIVE so
+    //    pure-CPU compute scopes and poll>0 threadpools can engage bounded spinning.
+    {
+        mobiinfer::ScopedEnvGuard guard;
+        guard.unset("KMP_BLOCKTIME");
+        guard.unset("OMP_WAIT_POLICY");
+        const auto pol = mobiinfer::android_apply_kmp_blocktime_init_value("");
+        CHECK(pol.blocktime_env == "0" && pol.blocktime_ms == 0, "default KMP_BLOCKTIME is 0");
+        CHECK(!pol.set_passive_wait_policy, "default init does not lock OMP_WAIT_POLICY=PASSIVE");
+        CHECK(!pol.explicit_override, "default init is not marked explicit override");
+        CHECK(env_equals("KMP_BLOCKTIME", "0"), "KMP_BLOCKTIME=0 set in env");
+        CHECK(env_equals("OMP_WAIT_POLICY", nullptr), "OMP_WAIT_POLICY left unset by default");
+    }
+    // Explicit "0" override keeps legacy strict PASSIVE mode.
+    {
+        mobiinfer::ScopedEnvGuard guard;
+        guard.unset("KMP_BLOCKTIME");
+        guard.unset("OMP_WAIT_POLICY");
+        const auto pol = mobiinfer::android_apply_kmp_blocktime_init_value("0");
+        CHECK(pol.explicit_override && pol.blocktime_ms == 0 && pol.set_passive_wait_policy,
+              "explicit 0 override enables strict PASSIVE mode");
+        CHECK(env_equals("KMP_BLOCKTIME", "0"), "KMP_BLOCKTIME=0 set");
+        CHECK(env_equals("OMP_WAIT_POLICY", "PASSIVE"), "OMP_WAIT_POLICY=PASSIVE set on explicit 0");
+    }
+    // Explicit positive override sets custom blocktime without PASSIVE.
+    {
+        mobiinfer::ScopedEnvGuard guard;
+        guard.unset("KMP_BLOCKTIME");
+        guard.unset("OMP_WAIT_POLICY");
+        const auto pol = mobiinfer::android_apply_kmp_blocktime_init_value("50");
+        CHECK(pol.explicit_override && pol.blocktime_ms == 50 && !pol.set_passive_wait_policy,
+              "explicit 50 override keeps non-passive mode");
+        CHECK(env_equals("KMP_BLOCKTIME", "50"), "KMP_BLOCKTIME=50 set");
+        CHECK(env_equals("OMP_WAIT_POLICY", nullptr), "OMP_WAIT_POLICY stays unset for 50");
+    }
+
+    // 2. Dense embedded-server CPU threadpool policy:
+    //    Pure CPU gets poll=50 and NEVER pins off Prime cores; HTP/Vulkan stay poll=0 + non-prime.
+    {
+        const auto cpu_pol = mobiinfer::android_resolve_dense_cpu_thread_policy("cpu", "");
+        CHECK(cpu_pol.n_threads == 4 && cpu_pol.poll == 50 && !cpu_pol.pin_non_prime,
+              "dense CPU defaults to poll=50 and allows Prime cores");
+
+        const auto htp_pol = mobiinfer::android_resolve_dense_cpu_thread_policy("hexagon", "");
+        CHECK(htp_pol.n_threads == 4 && htp_pol.poll == 0 && htp_pol.pin_non_prime,
+              "dense Hexagon keeps poll=0 and non-prime pinning");
+
+        const auto vk_pol = mobiinfer::android_resolve_dense_cpu_thread_policy("vulkan", "");
+        CHECK(vk_pol.n_threads == 4 && vk_pol.poll == 0 && vk_pol.pin_non_prime,
+              "dense Vulkan keeps poll=0 and non-prime pinning");
+
+        const auto cpu_override = mobiinfer::android_resolve_dense_cpu_thread_policy("cpu", "0");
+        CHECK(cpu_override.poll == 0 && !cpu_override.pin_non_prime,
+              "explicit debug.mobiinfer.cpu_poll=0 overrides CPU poll");
+
+        const auto clamped_hi = mobiinfer::android_resolve_dense_cpu_thread_policy("cpu", "250");
+        CHECK(clamped_hi.poll == 100, "cpu_poll clamped to 100");
+    }
+
+    // 3. RAII ScopedOpenmpBlocktime: active raises to 20ms and restores 0ms on exit / unwind;
+    //    inactive (HTP/Vulkan or explicit override) is a strict no-op.
+    g_mock_kmp_bt = 0;
+    g_mock_kmp_bt_log.clear();
+    {
+        mobiinfer::ScopedOpenmpBlocktime inactive(
+            /*active=*/false, mobiinfer::kAndroidCpuActiveKmpBlocktimeMs, 0,
+            mock_kmp_set_bt, mock_kmp_get_bt);
+        CHECK(!inactive.engaged() && g_mock_kmp_bt == 0 && g_mock_kmp_bt_log.empty(),
+              "inactive ScopedOpenmpBlocktime does not touch blocktime");
+    }
+    {
+        mobiinfer::ScopedOpenmpBlocktime active(
+            /*active=*/true, mobiinfer::kAndroidCpuActiveKmpBlocktimeMs, 0,
+            mock_kmp_set_bt, mock_kmp_get_bt);
+        CHECK(active.engaged() && g_mock_kmp_bt == mobiinfer::kAndroidCpuActiveKmpBlocktimeMs,
+              "active ScopedOpenmpBlocktime raises blocktime to 20ms");
+        // Nested guard sees blocktime is already 20ms and avoids redundant setter calls.
+        mobiinfer::ScopedOpenmpBlocktime nested(
+            /*active=*/true, mobiinfer::kAndroidCpuActiveKmpBlocktimeMs, 0,
+            mock_kmp_set_bt, mock_kmp_get_bt);
+        CHECK(!nested.engaged(), "nested ScopedOpenmpBlocktime is a no-op when already active");
+    }
+    CHECK(g_mock_kmp_bt == 0, "ScopedOpenmpBlocktime restores 0ms idle blocktime on exit");
+    CHECK(g_mock_kmp_bt_log.size() == 2 &&
+          g_mock_kmp_bt_log[0] == mobiinfer::kAndroidCpuActiveKmpBlocktimeMs &&
+          g_mock_kmp_bt_log[1] == 0,
+          "ScopedOpenmpBlocktime makes exactly one raise + one restore call");
+
+    // Exception unwind also restores 0ms cleanly.
+    g_mock_kmp_bt = 0;
+    bool caught = false;
+    try {
+        mobiinfer::ScopedOpenmpBlocktime active(
+            /*active=*/true, mobiinfer::kAndroidCpuActiveKmpBlocktimeMs, 0,
+            mock_kmp_set_bt, mock_kmp_get_bt);
+        CHECK(g_mock_kmp_bt == mobiinfer::kAndroidCpuActiveKmpBlocktimeMs,
+              "active inside throwing scope");
+        throw std::runtime_error("simulated decode error");
+    } catch (const std::runtime_error &) {
+        caught = true;
+    }
+    CHECK(caught && g_mock_kmp_bt == 0, "ScopedOpenmpBlocktime restores 0ms on exception unwind");
+}
+
 int main() {
     test_qwen4_target_sync_default();
     test_hexagon_htp_arch_detection();
@@ -1457,6 +1573,7 @@ int main() {
     test_dense_server_first_flag_policy();
     test_normalize_dense_backend_code();
     test_adsp_search_path_merge();
+    test_openmp_blocktime_and_dense_cpu_policy();
 
     std::printf("test-android-env-guard: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

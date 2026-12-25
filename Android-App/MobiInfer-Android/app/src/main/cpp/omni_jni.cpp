@@ -8,10 +8,12 @@
 
 #include <jni.h>
 #include <android/log.h>
+#include <dlfcn.h>
 #include <memory>
 #include <string>
 #include <vector>
 
+#include "android_env_guard.h"
 #include "jni_guard.h"
 #include "voxcpm2_runtime.h"
 #include "llama.h"
@@ -166,6 +168,22 @@ Java_com_mobiinfer_demo_TtsEngine_nativeTtsGenerate(
             params.cfg_value           = cfgValue;
             params.inference_timesteps = timesteps;
             params.max_steps           = 200;
+
+            // VoxCPM2 runs 100% on CPU; activate bounded OpenMP barrier spin for
+            // this synthesis call unless debug.mobiinfer.kmp_blocktime overrides it,
+            // and restore 0 ms immediately on exit so idle periods incur zero spin.
+            const auto kmp_pol = mobiinfer::android_resolve_kmp_blocktime_init_policy(
+                mobiinfer::android_prop_get("debug.mobiinfer.kmp_blocktime"));
+            const auto set_bt = reinterpret_cast<mobiinfer::ScopedOpenmpBlocktime::SetFn>(
+                dlsym(RTLD_DEFAULT, "kmp_set_blocktime"));
+            const auto get_bt = reinterpret_cast<mobiinfer::ScopedOpenmpBlocktime::GetFn>(
+                dlsym(RTLD_DEFAULT, "kmp_get_blocktime"));
+            const mobiinfer::ScopedOpenmpBlocktime omp_bt_guard(
+                !kmp_pol.explicit_override,
+                mobiinfer::kAndroidCpuActiveKmpBlocktimeMs,
+                kmp_pol.blocktime_ms,
+                set_bt,
+                get_bt);
 
             std::vector<float> waveform;
 
