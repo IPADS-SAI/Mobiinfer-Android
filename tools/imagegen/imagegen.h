@@ -137,6 +137,14 @@ typedef bool (*imagegen_progress_cb)(int step, int steps, void * user_data);
 typedef void (*imagegen_trace_cb)(const char * line, void * user_data);
 IMAGEGEN_API void imagegen_set_trace_callback(imagegen_trace_cb cb, void * user_data);
 
+// Verifies that the host CPU supports all ARM64 ISA extensions compiled into
+// imagegen's vendored ggml-cpu backend (for example armv8.2-a+dotprod+fp16 on
+// Android arm64-v8a). Returns true when supported (or on baseline/non-ARM64
+// builds). When unsupported, writes a NUL-terminated diagnostic to err_buf
+// (if non-NULL and err_buf_size > 0) and returns false. imagegen_init*() also
+// enforces this gate before touching sdcpp/ggml-cpu.
+IMAGEGEN_API bool imagegen_check_cpu_support(char * err_buf, size_t err_buf_size);
+
 // Loads the model. Returns NULL on failure.
 IMAGEGEN_API struct imagegen_ctx * imagegen_init(const struct imagegen_params * params);
 
