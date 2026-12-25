@@ -5318,9 +5318,9 @@ static void ggml_hexagon_bw_decode_add_htp_node(ggml_hexagon_bw_decode_hint & hi
                                     t->src[0]->ne, t->src[1]->ne, nullptr);
 }
 
-static ggml_status ggml_backend_hexagon_graph_compute_impl(ggml_backend_t backend, ggml_cgraph * graph) {
-    auto sess = static_cast<ggml_hexagon_session *>(backend->context);
-
+// C++ graph preparation may allocate. Only the checked backend callback below
+// converts the opaque backend handle and translates exceptions to ggml_status.
+static ggml_status hexagon_session_compute_graph(ggml_hexagon_session * sess, ggml_cgraph * graph) {
     if (sess->has_error()) {
         return GGML_STATUS_FAILED;
     }
@@ -5894,26 +5894,20 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
     }
     auto * sess = static_cast<ggml_hexagon_session *>(backend->context);
     try {
-        return ggml_backend_hexagon_graph_compute_impl(backend, graph);
+        return hexagon_session_compute_graph(sess, graph);
     } catch (const std::exception & exc) {
         GGML_LOG_ERROR("ggml-hex: %s graph-compute exception: %s\n", sess->c_name(), exc.what());
-        if (sess->op_batch) {
-            sess->op_batch->reset();
-        }
-        sess->compile_sink     = nullptr;
-        sess->moe_miss_pending = false;
-        sess->set_nonfatal_error(HTP_STATUS_INTERNAL_ERR);
-        return GGML_STATUS_FAILED;
     } catch (...) {
         GGML_LOG_ERROR("ggml-hex: %s graph-compute unknown exception\n", sess->c_name());
-        if (sess->op_batch) {
-            sess->op_batch->reset();
-        }
-        sess->compile_sink     = nullptr;
-        sess->moe_miss_pending = false;
-        sess->set_nonfatal_error(HTP_STATUS_INTERNAL_ERR);
-        return GGML_STATUS_FAILED;
     }
+    // Both exception paths invalidate the same partial batch and capture state.
+    sess->compile_sink     = nullptr;
+    sess->moe_miss_pending = false;
+    sess->set_nonfatal_error(HTP_STATUS_INTERNAL_ERR);
+    if (sess->op_batch) {
+        sess->op_batch->reset();
+    }
+    return GGML_STATUS_FAILED;
 }
 
 // A split wait is the first place an asynchronous DSP rejection may surface.
