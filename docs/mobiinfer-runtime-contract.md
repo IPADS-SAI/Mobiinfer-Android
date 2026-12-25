@@ -32,7 +32,7 @@
 | 窗口、池、分块与计数器 | 区分 `llama_moe_window_bytes`、`llama_moe_pool_bytes`、`llama_moe_pressure_full_bytes` 和已映射字节。保留两种 mapped bytes 查询名。`llama_moe_chunk_resident_chunks` 不支持时可返回 −1。比较 `llama_moe_total_unique` 和 `llama_moe_total_miss` 的同区间增量 |
 | `llama_set_n_expert_used`、`llama_n_expert_used` | 每个 token 选择的专家数为 0 时使用模型元数据。检查负值归零、上限裁剪和运行中变更 |
 
-[实验头](../src/llama-ext.h)与安装头分开核验。同名函数已在公开头声明时按公开接口处理。改动多模态库时检查 [mtmd](../tools/mtmd/mtmd.h) 和 [Omni](../tools/omni/omni.h) 的实际安装及链接。Hexagon 后端还支持[按名字查找扩展](../ggml/src/ggml-hexagon/ggml-hexagon.cpp)。主处理器和 DSP 间要验证协议版本、消息大小、未知版本拒绝及错误回传。
+[实验头](../src/llama-ext.h)与安装头分开核验。同名函数已在公开头声明时按公开接口处理。改动多模态库时检查 [mtmd](../tools/mtmd/mtmd.h) 和 [Omni](../tools/omni/omni.h) 的实际安装及链接。Hexagon 后端还支持[按名字查找扩展](../ggml/src/ggml-hexagon/ggml-hexagon.cpp)（主处理器和 DSP 间要验证协议版本、消息大小、未知版本拒绝及错误回传）。Vulkan 后端同样通过[按名字查找扩展](../ggml/src/ggml-vulkan/ggml-vulkan.cpp)导出 `ggml_backend_synchronize_checked`，并将驱动异常、同步失败与预分配超限收敛在 C-ABI 边界内转为 `GGML_STATUS_FAILED`（`VK_ERROR_DEVICE_LOST` 后粘滞快败，避免继续等待阻塞或触发进程中止）。
 
 ### 产品入口
 
