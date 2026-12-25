@@ -52,7 +52,7 @@ import javax.net.ssl.SSLSocketFactory
  *   across redirects, decompression header reads, and body streaming.
  */
 class SafeHttpClient(
-    private val defaultConfig: Config = Config(),
+    internal val defaultConfig: Config = Config(),
     private val dnsResolver: SsrfGuard.DnsResolver = SsrfGuard.SystemDnsResolver,
     private val connectionOpener: ConnectionOpener = DefaultConnectionOpener,
     private val baseSslSocketFactory: SSLSocketFactory = HttpsURLConnection.getDefaultSSLSocketFactory(),
