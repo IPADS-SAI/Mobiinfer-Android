@@ -10,3 +10,5 @@
 90-ggml-hexagon-memory-policy.patch
 95-hexagon-weight-budget.patch
 96-sdcpp-config-isolation-and-abi.patch
+97-hexagon-imagegen-kernels.patch
+98-sdcpp-runtime-prefetch-and-cache.patch
