@@ -484,6 +484,138 @@ class WebFetchToolTest {
         }
     }
 
+    @Test
+    fun positiveShortRemainingBudgetTimesOutSlowServerWithDefaultHttpConfig() = runBlocking {
+        LoopbackHttpServer { _ ->
+            try {
+                Thread.sleep(1_500L)
+            } catch (_: InterruptedException) {
+                // Server closing.
+            }
+            RawHttpResponse(
+                status = 200,
+                headers = mapOf("Content-Type" to "text/plain"),
+                body = "too-late".toByteArray(Charsets.UTF_8),
+            )
+        }.use { server ->
+            // httpConfigOverride is null -> must forward remainingBudgetMs onto httpClient.defaultConfig.
+            val tool = WebFetchTool(httpClient = loopbackHttpClient())
+            val startMs = System.nanoTime() / 1_000_000L
+            val result = tool.execute(
+                request = ToolCallRequest(
+                    callId = "slow_1",
+                    toolName = WebFetchTool.TOOL_NAME,
+                    argumentsJson = """{"url":"http://127.0.0.1:${server.port}/slow"}""",
+                    risk = McpToolClassifier.ToolRisk.READ_ONLY,
+                ),
+                context = defaultContext(remainingBudgetMs = 150L),
+            )
+            val elapsedMs = (System.nanoTime() / 1_000_000L) - startMs
+            assertTrue("Expected timeout error, got: ${result.content}", result.isError)
+            assertFalse(result.taintsTurn)
+            assertTrue("Expected timeout message, got: ${result.content}", result.content.contains("timed out", ignoreCase = true))
+            assertTrue("Expected short budget abort (<1200ms), took ${elapsedMs}ms", elapsedMs < 1_200L)
+        }
+    }
+
+    @Test
+    fun crossHostRedirectUpdatesBothCitationHostAndEnvelopeSource() = runBlocking {
+        LoopbackHttpServer { req ->
+            when (req.path) {
+                "/cross-host" -> RawHttpResponse(
+                    status = 302,
+                    headers = mapOf("Location" to "http://127.0.0.1:${req.serverPort}/dest"),
+                    body = ByteArray(0),
+                )
+                "/dest" -> RawHttpResponse(
+                    status = 200,
+                    headers = mapOf("Content-Type" to "text/html; charset=utf-8"),
+                    body = "<html><head><title>Cross Host Target</title></head><body><p>Landed</p></body></html>"
+                        .toByteArray(Charsets.UTF_8),
+                )
+                else -> RawHttpResponse(404, mapOf("Content-Type" to "text/plain"), ByteArray(0))
+            }
+        }.use { server ->
+            val tool = WebFetchTool(httpClient = loopbackHttpClient())
+            val result = tool.execute(
+                request = ToolCallRequest(
+                    callId = "cross_1",
+                    toolName = WebFetchTool.TOOL_NAME,
+                    argumentsJson = """{"url":"http://localhost:${server.port}/cross-host"}""",
+                    risk = McpToolClassifier.ToolRisk.READ_ONLY,
+                ),
+                context = defaultContext(turnNonce = "11112222333344445555666677778888"),
+            )
+            assertFalse("Expected success, got: ${result.content}", result.isError)
+            assertTrue(result.taintsTurn)
+            assertEquals("127.0.0.1", result.citations.single().host)
+            assertEquals("http://127.0.0.1:${server.port}/dest", result.citations.single().url)
+            assertEquals("Cross Host Target", result.citations.single().title)
+            assertTrue(
+                "Envelope source must use post-redirect host 127.0.0.1, got: ${result.content}",
+                result.content.startsWith(
+                    """<untrusted_data source="web_fetch:127.0.0.1" nonce="11112222333344445555666677778888">"""
+                ),
+            )
+        }
+    }
+
+    @Test
+    fun hugeMaxCharsClampsSafelyAndControlCharUrlsAreBlockedWithoutNetwork() = runBlocking {
+        val hits = AtomicInteger(0)
+        LoopbackHttpServer { _ ->
+            hits.incrementAndGet()
+            RawHttpResponse(
+                status = 200,
+                headers = mapOf("Content-Type" to "text/plain; charset=utf-8"),
+                body = "Z".repeat(500).toByteArray(Charsets.UTF_8),
+            )
+        }.use { server ->
+            val tool = WebFetchTool(
+                httpClient = loopbackHttpClient(),
+                config = WebFetchTool.Config(defaultMaxOutputChars = 200, maxOutputCharsCap = 300),
+            )
+
+            // 1) Huge scientific-notation max_chars (1e30) clamps cleanly to maxOutputCharsCap (300).
+            val parsed = tool.parseArgumentsJson("""{"url":"http://127.0.0.1:${server.port}/big","max_chars":1e30}""")
+            assertEquals(300, parsed?.maxOutputChars)
+
+            val ok = tool.execute(
+                request = ToolCallRequest(
+                    callId = "huge_cap",
+                    toolName = WebFetchTool.TOOL_NAME,
+                    argumentsJson = """{"url":"http://127.0.0.1:${server.port}/big","max_chars":1e30}""",
+                    risk = McpToolClassifier.ToolRisk.READ_ONLY,
+                ),
+                context = defaultContext(),
+            )
+            assertFalse(ok.isError)
+            assertTrue(ok.content.contains(UntrustedContentEnvelope.TRUNCATION_MARKER))
+            assertEquals(1, hits.get())
+
+            // 2) Control-character URLs (\r\n header injection, NUL byte) are rejected cleanly with 0 network calls.
+            val badUrls = listOf(
+                """{"url":"http://127.0.0.1:${server.port}/a\r\nX-Injected: 1"}""",
+                """{"url":"http://127.0.0.1:${server.port}/a\u0000b"}""",
+            )
+            for ((idx, args) in badUrls.withIndex()) {
+                val res = tool.execute(
+                    request = ToolCallRequest(
+                        callId = "ctrl_$idx",
+                        toolName = WebFetchTool.TOOL_NAME,
+                        argumentsJson = args,
+                        risk = McpToolClassifier.ToolRisk.READ_ONLY,
+                    ),
+                    context = defaultContext(),
+                )
+                assertTrue("Expected error for control-char URL $args", res.isError)
+                assertFalse(res.taintsTurn)
+                assertTrue(res.citations.isEmpty())
+            }
+            assertEquals(1, hits.get())
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Minimal loopback HTTP/1.1 ServerSocket harness
     // -------------------------------------------------------------------------
@@ -492,6 +624,7 @@ class WebFetchToolTest {
         val method: String,
         val path: String,
         val headers: Map<String, String>,
+        val serverPort: Int,
     )
 
     private data class RawHttpResponse(
@@ -541,7 +674,7 @@ class WebFetchToolTest {
                             line.substring(colon + 1).trim()
                     }
                 }
-                val resp = handler(ParsedRequest(parts[0], parts[1], headers))
+                val resp = handler(ParsedRequest(parts[0], parts[1], headers, port))
                 writeResponse(socket.getOutputStream(), resp)
             } catch (_: IOException) {
                 // Expected on early disconnect.

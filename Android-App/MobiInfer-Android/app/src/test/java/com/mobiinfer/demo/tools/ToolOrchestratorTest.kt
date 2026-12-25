@@ -573,4 +573,159 @@ class ToolOrchestratorTest {
         assertFalse(outcome.results[0].content.contains("secret.db"))
         assertFalse(outcome.results[0].taintsTurn)
     }
+
+    @Test
+    fun unknownToolNameReturnsUnavailableWithoutPromptingConsent() = runBlocking {
+        val prompted = AtomicInteger(0)
+        val orchestrator = ToolOrchestrator(
+            handlers = mapOf(
+                "read_notes" to ToolHandler { req, _ ->
+                    ToolExecutionResult(req.callId, req.toolName, "ok")
+                },
+            ),
+            consentPrompter = ToolConsentPrompter { _, _ ->
+                prompted.incrementAndGet()
+                ConsentDecision.ALLOW_ONCE
+            },
+        )
+        val outcome = orchestrator.executeRound(
+            orchestrator.newTurnState(),
+            listOf(mutatingCall("u1", toolName = "nonexistent_tool")),
+        )
+        assertTrue(outcome.results[0].isError)
+        assertTrue(outcome.results[0].content.contains("unavailable", ignoreCase = true))
+        assertEquals(0, prompted.get())
+    }
+
+    @Test
+    fun wallClockExpiryDuringConsentPromptSkipsHandlerAndForcesFinalSynthesis() = runBlocking {
+        val clock = FakeClock()
+        val executed = AtomicInteger(0)
+        val orchestrator = ToolOrchestrator(
+            handlers = mapOf(
+                "delete_file" to ToolHandler { req, _ ->
+                    executed.incrementAndGet()
+                    ToolExecutionResult(req.callId, req.toolName, "deleted")
+                },
+            ),
+            consentPrompter = ToolConsentPrompter { _, _ ->
+                // User leaves dialog open past the 45s turn budget before clicking Allow.
+                clock.advanceMs(ToolOrchestrator.MAX_TURN_TOOL_WALL_MS + 1_000L)
+                ConsentDecision.ALLOW_ONCE
+            },
+            clockNanos = clock::nanos,
+        )
+        val outcome = orchestrator.executeRound(
+            orchestrator.newTurnState(),
+            listOf(mutatingCall("m_slow_consent")),
+        )
+        assertEquals(0, executed.get())
+        assertTrue(outcome.results[0].isError)
+        assertTrue(outcome.forceFinalSynthesis)
+        assertEquals(ToolOrchestrator.StopReason.WALL_CLOCK_BUDGET_EXCEEDED, outcome.stopReason)
+    }
+
+    @Test
+    fun fetchUrlMissingUrlKeyAndMalformedTargetHostFailClosedToConsent() = runBlocking {
+        val prompted = mutableListOf<String>()
+        val executed = mutableListOf<String>()
+        val orchestrator = ToolOrchestrator(
+            handlers = mapOf(
+                ToolOrchestrator.FETCH_URL_TOOL_NAME to ToolHandler { req, _ ->
+                    executed.add(req.callId)
+                    ToolExecutionResult(req.callId, req.toolName, "ok", taintsTurn = false)
+                },
+            ),
+            consentPrompter = ToolConsentPrompter { req, _ ->
+                prompted.add(req.callId)
+                ConsentDecision.DENY
+            },
+        )
+
+        val state = orchestrator.newTurnState(allowedUserPastedHosts = setOf("example.com"))
+
+        // Missing "url" key in argumentsJson (blank, empty object, unrelated key) must NEVER fall back to targetHost.
+        val missingUrlCases = listOf(
+            ToolCallRequest("no_url_blank", ToolOrchestrator.FETCH_URL_TOOL_NAME, "", McpToolClassifier.ToolRisk.READ_ONLY, "example.com", true),
+            ToolCallRequest("no_url_empty", ToolOrchestrator.FETCH_URL_TOOL_NAME, "{}", McpToolClassifier.ToolRisk.READ_ONLY, "example.com", true),
+            ToolCallRequest("no_url_other", ToolOrchestrator.FETCH_URL_TOOL_NAME, """{"other":"x"}""", McpToolClassifier.ToolRisk.READ_ONLY, "example.com", true),
+        )
+        val rMissing = orchestrator.executeRound(state, missingUrlCases)
+        assertTrue(rMissing.results.all { it.isError })
+        assertEquals(listOf("no_url_blank", "no_url_empty", "no_url_other"), prompted)
+        assertTrue(executed.isEmpty())
+
+        // Malformed non-blank targetHost must fail closed and require consent even with valid argumentsJson url.
+        prompted.clear()
+        val malformedTargetCases = listOf(
+            fetchCall("bad_dots", "https://example.com/a", targetHost = "example.com..", explicitlyUserProvidedUrl = true),
+            fetchCall("bad_port", "https://example.com/a", targetHost = "example.com:443", explicitlyUserProvidedUrl = true),
+            fetchCall("bad_bidi", "https://example.com/a", targetHost = "example\u202E.com", explicitlyUserProvidedUrl = true),
+        )
+        val rMalformed = orchestrator.executeRound(state, malformedTargetCases)
+        assertTrue(rMalformed.results.all { it.isError })
+        assertEquals(listOf("bad_dots", "bad_port", "bad_bidi"), prompted)
+        assertTrue(executed.isEmpty())
+    }
+
+    @Test
+    fun defenseInDepthFetchUrlSuccessAlwaysTaintsEvenWhenHandlerOmitsTaintFlag() = runBlocking {
+        val orchestrator = ToolOrchestrator(
+            handlers = mapOf(
+                ToolOrchestrator.FETCH_URL_TOOL_NAME to ToolHandler { req, _ ->
+                    // Custom handler forgets taintsTurn = true
+                    ToolExecutionResult(req.callId, req.toolName, "raw-web-content", isError = false, taintsTurn = false)
+                },
+            ),
+        )
+        val state = orchestrator.newTurnState(allowedUserPastedHosts = setOf("example.com"))
+        val outcome = orchestrator.executeRound(
+            state,
+            listOf(fetchCall("f1", "https://example.com/page", targetHost = "example.com", explicitlyUserProvidedUrl = true)),
+        )
+        assertFalse(outcome.results[0].isError)
+        assertTrue("Successful fetch_url must always latch turn taint", state.taintedByUntrustedData)
+        assertTrue(outcome.taintedByUntrustedData)
+    }
+
+    @Test
+    fun normalizeHostAndExtractHostsRejectUnsafeDelimitersNonHttpSchemesAndHostPorts() {
+        assertEquals("example.com", ToolOrchestrator.normalizeHost("Example.COM."))
+        assertEquals("::1", ToolOrchestrator.normalizeHost("[::1]"))
+        assertEquals("2001:db8::1", ToolOrchestrator.normalizeHost("[2001:DB8::1]"))
+
+        val rejectedHosts = listOf(
+            "",
+            "   ",
+            "example.com..",
+            ".example.com",
+            "example.com:443",
+            "127.0.0.1:8080",
+            "[::1]:8080",
+            "user@example.com",
+            "example.com/path",
+            "example.com\\path",
+            "example.com?q=1",
+            "example.com#frag",
+            "example.com%00",
+            "example\u202E.com",
+            "example\u2066.com",
+        )
+        for (bad in rejectedHosts) {
+            assertNull("Expected normalizeHost to reject '$bad'", ToolOrchestrator.normalizeHost(bad))
+        }
+
+        val extracted = ToolOrchestrator.extractHostsFromUrls(
+            listOf(
+                "https://Docs.Example.com/guide",
+                "http://localhost:9000/api",
+                "ftp://files.example.com/a",
+                "//scheme-relative.example.com/a",
+                "file:///etc/passwd",
+                "javascript:alert(1)",
+                "https://user:pass@secret.example.com/x",
+            )
+        )
+        assertEquals(setOf("docs.example.com", "localhost"), extracted)
+    }
 }

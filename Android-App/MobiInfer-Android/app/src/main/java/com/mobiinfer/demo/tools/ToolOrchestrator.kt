@@ -108,44 +108,54 @@ class ToolLoopState(
         .toCollection(LinkedHashSet())
         .let { java.util.Collections.unmodifiableSet(it) }
 
-    var roundCount: Int = 0
-        private set
+    private val stateLock = Any()
+
+    private var _roundCount: Int = 0
+    val roundCount: Int
+        get() = synchronized(stateLock) { _roundCount }
 
     /**
      * Monotonic sticky latch: once ANY executed tool marks a turn tainted
      * (`taintsTurn == true`), this remains `true` for the rest of the turn.
      */
-    var taintedByUntrustedData: Boolean = false
-        private set
+    private var _taintedByUntrustedData: Boolean = false
+    val taintedByUntrustedData: Boolean
+        get() = synchronized(stateLock) { _taintedByUntrustedData }
 
     private val citationsByUrl = LinkedHashMap<String, SourceCitation>()
 
     val citations: List<SourceCitation>
-        get() = citationsByUrl.values.toList()
+        get() = synchronized(stateLock) { citationsByUrl.values.toList() }
 
     internal fun incrementRound() {
-        roundCount++
+        synchronized(stateLock) {
+            _roundCount++
+        }
     }
 
     internal fun markTainted() {
-        taintedByUntrustedData = true
+        synchronized(stateLock) {
+            _taintedByUntrustedData = true
+        }
     }
 
     internal fun addCitations(newCitations: List<SourceCitation>) {
-        for (citation in newCitations) {
-            val url = citation.url.trim()
-            val host = ToolOrchestrator.normalizeHost(citation.host) ?: continue
-            if (url.isEmpty()) continue
-            val cleanTitle = citation.title?.trim()?.takeIf { it.isNotEmpty() }
-            val existing = citationsByUrl[url]
-            if (existing == null) {
-                citationsByUrl[url] = SourceCitation(
-                    url = url,
-                    title = cleanTitle,
-                    host = host,
-                )
-            } else if (existing.title.isNullOrBlank() && cleanTitle != null) {
-                citationsByUrl[url] = existing.copy(title = cleanTitle)
+        synchronized(stateLock) {
+            for (citation in newCitations) {
+                val url = citation.url.trim()
+                val host = ToolOrchestrator.normalizeHost(citation.host) ?: continue
+                if (url.isEmpty()) continue
+                val cleanTitle = citation.title?.trim()?.takeIf { it.isNotEmpty() }
+                val existing = citationsByUrl[url]
+                if (existing == null) {
+                    citationsByUrl[url] = SourceCitation(
+                        url = url,
+                        title = cleanTitle,
+                        host = host,
+                    )
+                } else if (existing.title.isNullOrBlank() && cleanTitle != null) {
+                    citationsByUrl[url] = existing.copy(title = cleanTitle)
+                }
             }
         }
     }
@@ -206,8 +216,8 @@ class ToolOrchestrator(
 
         /**
          * Normalizes a hostname or IP literal for canonical allowlist checks.
-         * Returns `null` for empty, whitespace/control-containing, or malformed
-         * dot-delimited hosts.
+         * Returns `null` for empty, whitespace/control/BiDi-containing,
+         * `host:port`, authority-delimiter, or malformed dot-delimited hosts.
          */
         fun normalizeHost(rawHost: String?): String? {
             if (rawHost.isNullOrBlank()) return null
@@ -225,15 +235,33 @@ class ToolOrchestrator(
             ) {
                 return null
             }
+            var colonCount = 0
             for (ch in lowered) {
-                if (ch.code <= 0x20 || ch.code == 0x7F) return null
+                if (ch.code <= 0x20 || ch.code == 0x7F || UntrustedContentEnvelope.isDangerousControlOrBidi(ch)) {
+                    return null
+                }
+                if (ch == '@' || ch == '/' || ch == '\\' || ch == '?' || ch == '#' || ch == '%' || ch == '[' || ch == ']') {
+                    return null
+                }
+                if (ch == ':') {
+                    colonCount++
+                }
+            }
+            if (colonCount > 0) {
+                // Reject host:port (single colon) or non-IPv6 colon forms; only valid IPv6 literal chars allowed.
+                if (colonCount < 2) return null
+                for (ch in lowered) {
+                    val isIpv6Char = (ch in '0'..'9') || (ch in 'a'..'f') || ch == ':' || ch == '.'
+                    if (!isIpv6Char) return null
+                }
             }
             return lowered
         }
 
         /**
          * Extracts normalized hosts from a collection of user-pasted URLs.
-         * Malformed URLs or URLs carrying embedded userinfo are ignored.
+         * Non-HTTP(S) schemes, malformed URLs, or URLs carrying embedded
+         * userinfo are ignored.
          */
         fun extractHostsFromUrls(urls: Iterable<String>): Set<String> {
             val hosts = LinkedHashSet<String>()
@@ -250,11 +278,17 @@ class ToolOrchestrator(
             if (rawUrl.isNullOrBlank()) return null
             val trimmed = rawUrl.trim()
             for (ch in trimmed) {
-                if (ch.code <= 0x20 || ch.code == 0x7F) return null
+                if (ch.code <= 0x20 || ch.code == 0x7F || UntrustedContentEnvelope.isDangerousControlOrBidi(ch)) {
+                    return null
+                }
             }
             val uri = try {
                 URI(trimmed)
             } catch (_: URISyntaxException) {
+                return null
+            }
+            val scheme = uri.scheme?.lowercase(Locale.ROOT)
+            if (scheme != "http" && scheme != "https") {
                 return null
             }
             val rawAuthority = uri.rawAuthority ?: return null
@@ -477,7 +511,11 @@ class ToolOrchestrator(
 
             // Monotonic sticky taint latch: takes effect immediately before
             // evaluating the next call in this round or any future round.
-            if (normalizedResult.taintsTurn) {
+            // Defense-in-depth: any successful fetch_url call always taints the
+            // turn even if a custom handler omits taintsTurn = true.
+            if (normalizedResult.taintsTurn ||
+                (!normalizedResult.isError && isFetchUrlTool(call.toolName))
+            ) {
                 state.markTainted()
             }
             if (normalizedResult.citations.isNotEmpty()) {
@@ -544,50 +582,37 @@ class ToolOrchestrator(
             return "URL was not explicitly provided by the user"
         }
 
-        val declaredHost = normalizeHost(request.targetHost)
-        val argsHostResolution = resolveUrlHostFromArgumentsJson(request.argumentsJson)
-        val effectiveHost = when (argsHostResolution) {
-            ArgsUrlHostResolution.InvalidOrMalformed ->
-                return "URL target host could not be verified"
-            ArgsUrlHostResolution.NoUrlArgument ->
-                declaredHost ?: return "URL target host could not be verified"
-            is ArgsUrlHostResolution.Valid -> {
-                if (declaredHost != null && declaredHost != argsHostResolution.host) {
-                    return "target host does not match URL argument"
-                }
-                argsHostResolution.host
-            }
+        val declaredHost = if (!request.targetHost.isNullOrBlank()) {
+            normalizeHost(request.targetHost)
+                ?: return "target host is malformed"
+        } else {
+            null
         }
 
-        if (effectiveHost !in state.allowedUserPastedHosts) {
+        val argsHost = resolveUrlHostFromArgumentsJson(request.argumentsJson)
+            ?: return "URL target host could not be verified"
+
+        if (declaredHost != null && declaredHost != argsHost) {
+            return "target host does not match URL argument"
+        }
+
+        if (argsHost !in state.allowedUserPastedHosts) {
             return "target host is not in user-provided host allowlist"
         }
 
         return null
     }
 
-    private sealed class ArgsUrlHostResolution {
-        object NoUrlArgument : ArgsUrlHostResolution()
-        object InvalidOrMalformed : ArgsUrlHostResolution()
-        data class Valid(val host: String) : ArgsUrlHostResolution()
-    }
-
-    private fun resolveUrlHostFromArgumentsJson(argumentsJson: String): ArgsUrlHostResolution {
-        if (argumentsJson.isBlank()) return ArgsUrlHostResolution.NoUrlArgument
+    private fun resolveUrlHostFromArgumentsJson(argumentsJson: String): String? {
+        if (argumentsJson.isBlank()) return null
         val parsed = try {
             LocalServerChatClient.MinimalJson.parse(argumentsJson) as? Map<*, *>
         } catch (_: IllegalArgumentException) {
-            return ArgsUrlHostResolution.InvalidOrMalformed
-        } ?: return ArgsUrlHostResolution.InvalidOrMalformed
+            return null
+        } ?: return null
 
-        if (!parsed.containsKey("url")) {
-            return ArgsUrlHostResolution.NoUrlArgument
-        }
-        val rawUrl = parsed["url"] as? String
-            ?: return ArgsUrlHostResolution.InvalidOrMalformed
-        val host = extractNormalizedHostFromUrl(rawUrl)
-            ?: return ArgsUrlHostResolution.InvalidOrMalformed
-        return ArgsUrlHostResolution.Valid(host)
+        val rawUrl = parsed["url"] as? String ?: return null
+        return extractNormalizedHostFromUrl(rawUrl)
     }
 
     private fun isFetchUrlTool(toolName: String): Boolean =

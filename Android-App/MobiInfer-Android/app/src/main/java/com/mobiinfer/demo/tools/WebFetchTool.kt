@@ -173,45 +173,40 @@ class WebFetchTool(
         val effectiveMaxChars = request.maxOutputChars
             .coerceIn(1, config.maxOutputCharsCap)
 
-        val httpAttempt = runCatchingNonCancellation {
+        val outcomeAttempt = runCatchingNonCancellation {
             withContext(ioDispatcher) {
-                val overrideCfg = config.httpConfigOverride
-                if (overrideCfg != null) {
-                    val effectiveBudget = if (remainingBudgetMs != null) {
-                        minOf(overrideCfg.totalBudgetMs, remainingBudgetMs).coerceAtLeast(1L)
-                    } else {
-                        overrideCfg.totalBudgetMs
-                    }
-                    httpClient.get(
-                        url = request.url,
-                        config = overrideCfg.copy(totalBudgetMs = effectiveBudget),
-                    )
+                val baseCfg = config.httpConfigOverride ?: httpClient.defaultConfig
+                val effectiveBudget = if (remainingBudgetMs != null) {
+                    minOf(baseCfg.totalBudgetMs, remainingBudgetMs).coerceAtLeast(1L)
                 } else {
-                    httpClient.get(url = request.url)
+                    baseCfg.totalBudgetMs
+                }
+                val httpResult = httpClient.get(
+                    url = request.url,
+                    config = baseCfg.copy(totalBudgetMs = effectiveBudget),
+                )
+                when (httpResult) {
+                    is SafeHttpClient.Result.Failure -> FetchOutcome.Failure(
+                        safeMessage = mapErrorToSafeMessage(httpResult),
+                        errorCode = httpResult.code,
+                        httpStatus = httpResult.httpStatus,
+                    )
+
+                    is SafeHttpClient.Result.Success -> processResponse(
+                        response = httpResult.response,
+                        maxOutputChars = effectiveMaxChars,
+                        nonce = nonce,
+                    )
                 }
             }
         }
-        val unexpectedError = httpAttempt.exceptionOrNull()
+        val unexpectedError = outcomeAttempt.exceptionOrNull()
         if (unexpectedError is Error) throw unexpectedError
 
-        val httpResult = httpAttempt.getOrElse {
-            return FetchOutcome.Failure(
+        return outcomeAttempt.getOrElse {
+            FetchOutcome.Failure(
                 safeMessage = "URL fetch failed: unexpected client error.",
                 errorCode = SafeHttpClient.ErrorCode.NETWORK_ERROR,
-            )
-        }
-
-        return when (httpResult) {
-            is SafeHttpClient.Result.Failure -> FetchOutcome.Failure(
-                safeMessage = mapErrorToSafeMessage(httpResult),
-                errorCode = httpResult.code,
-                httpStatus = httpResult.httpStatus,
-            )
-
-            is SafeHttpClient.Result.Success -> processResponse(
-                response = httpResult.response,
-                maxOutputChars = effectiveMaxChars,
-                nonce = nonce,
             )
         }
     }
@@ -237,9 +232,11 @@ class WebFetchTool(
             is Number -> {
                 val asDouble = rawMaxChars.toDouble()
                 if (!asDouble.isFinite() || asDouble < 1.0) return null
-                asDouble.toLong()
-                    .coerceIn(1L, config.maxOutputCharsCap.toLong())
-                    .toInt()
+                if (asDouble >= config.maxOutputCharsCap.toDouble()) {
+                    config.maxOutputCharsCap
+                } else {
+                    asDouble.toInt().coerceIn(1, config.maxOutputCharsCap)
+                }
             }
             else -> return null
         }
