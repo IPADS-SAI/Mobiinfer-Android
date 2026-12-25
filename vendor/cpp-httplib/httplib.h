@@ -4599,7 +4599,7 @@ inline std::string base64_encode(const std::string &in) {
   std::string out;
   out.reserve(in.size());
 
-  auto val = 0;
+  uint32_t val = 0;
   auto valb = -6;
 
   for (auto c : in) {
