@@ -440,6 +440,20 @@ static htp_bw_config     opt_dma_bw_cfg;
 static std::atomic<int>  g_dma_pace_mode{0};
 static std::atomic<bool> g_dma_pace_mode_explicit{false};
 
+// Opt-in one-shot non-fatal DSP error fault-injection hook (dormant = 0 by default).
+// When armed to a valid non-fatal HTP_STATUS_* code (e.g. HTP_STATUS_VTCM_TOO_SMALL=5),
+// the next healthy DSP opbatch response in flush_pending() atomically consumes the code
+// and overrides rsp.status so stickiness (PR #469) and teardown recovery (PR #544) run
+// through the exact production path.
+static std::atomic<uint32_t> g_test_inject_error_once{0};
+
+static inline uint32_t ggml_hexagon_consume_test_inject_error_once() {
+    if (__builtin_expect(g_test_inject_error_once.load(std::memory_order_relaxed) == 0u, 1)) {
+        return 0u;
+    }
+    return g_test_inject_error_once.exchange(0u, std::memory_order_acq_rel);
+}
+
 void ggml_hexagon_set_dma_pace_mode(int mode) {
     const int clamped = std::clamp(mode, 0, 3);
     g_dma_pace_mode.store(clamped, std::memory_order_release);
@@ -3474,6 +3488,15 @@ void ggml_hexagon_session::flush_pending(bool all, bool yield_cpu_poll) {
         }
 
         const uint64_t rtt_t_done_ns = this->rtt_enabled ? ggml_hexagon_rtt_now_ns() : 0;
+
+        if (rsp.status == HTP_STATUS_OK) {
+            const uint32_t injected = ggml_hexagon_consume_test_inject_error_once();
+            if (injected > HTP_STATUS_OK) {
+                GGML_LOG_WARN("ggml-hex: %s test-fault-inject overriding dsp-rsp OK -> %s (%u)\n",
+                              this->c_name(), status_to_str(injected), (unsigned) injected);
+                rsp.status = injected;
+            }
+        }
 
         if (rsp.status == HTP_STATUS_MOE_MISS) {
             this->moe_miss_pending  = true;
@@ -7656,6 +7679,18 @@ static bool ggml_backend_hexagon_tiled_import(ggml_tensor * t, int32_t slot, con
     memcpy((uint8_t *) t->data + (size_t) slot * (size_t) t->nb[2], src, size);
     return true;
 }
+
+static bool ggml_backend_hexagon_test_inject_error_once(uint32_t htp_status) {
+    if (htp_status == 0u) {
+        g_test_inject_error_once.store(0u, std::memory_order_release);
+        return true;
+    }
+    if (!ggml_hexagon_is_valid_test_inject_status(htp_status)) {
+        return false;
+    }
+    g_test_inject_error_once.store(htp_status, std::memory_order_release);
+    return true;
+}
 #endif // defined(GGML_HEXAGON_ENABLE_TEST_PROCS)
 
 static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, const char * name) {
@@ -7812,6 +7847,9 @@ static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, cons
     }
     if (strcmp(name, "ggml_backend_hap_cmd") == 0) {
         return (void *) ggml_backend_hexagon_hap_cmd;
+    }
+    if (strcmp(name, "ggml_backend_hexagon_test_inject_error_once") == 0) {
+        return (void *) ggml_backend_hexagon_test_inject_error_once;
     }
 #endif // defined(GGML_HEXAGON_ENABLE_TEST_PROCS)
     return NULL;
@@ -8064,6 +8102,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     opt_q4_fa_fixed_bc            = cfg.q4_fa_fixed_bc;
     opt_q4_indexer_numerics       = cfg.q4_indexer_numerics;
     opt_dma_bw_cfg                = cfg.dma_bw;
+    g_test_inject_error_once.store(cfg.test_inject_error_once, std::memory_order_release);
 
     if (opt_q4_dsp_boundary) {
         GGML_LOG_INFO("ggml-hex: Q4 DSP boundary probe mode=%d for tagged DFlash ops\n", opt_q4_dsp_boundary);
