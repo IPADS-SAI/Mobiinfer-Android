@@ -311,6 +311,16 @@ internal class LocalApiSettingsController(
                 }
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: DualStackBusyException) {
+                Log.w(TAG, "Local API start deferred while image stack is busy: ${e.message}")
+                message = activity.getString(
+                    if (ImageLocalApiController.isBusy) {
+                        R.string.image_api_busy_interactive_conflict
+                    } else {
+                        R.string.chat_image_busy_conflict
+                    }
+                )
+                if (nextPort < 0) nextPort = 0
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to restart local API after LAN toggle", e)
                 message = activity.getString(R.string.local_api_start_failed, previousPort)
@@ -542,6 +552,16 @@ internal class LocalApiSettingsController(
                 if (nextPort < 0) nextPort = 0
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: DualStackBusyException) {
+                Log.w(TAG, "Local API start deferred while image stack is busy: ${e.message}")
+                message = activity.getString(
+                    if (ImageLocalApiController.isBusy) {
+                        R.string.image_api_busy_interactive_conflict
+                    } else {
+                        R.string.chat_image_busy_conflict
+                    }
+                )
+                if (nextPort < 0) nextPort = 0
             } catch (e: Exception) {
                 Log.e(TAG, "Local API settings operation failed", e)
                 if (message == null) message = activity.getString(R.string.local_api_start_failed, requestedPort)

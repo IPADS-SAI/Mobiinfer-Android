@@ -378,6 +378,11 @@ class MainActivity : AppCompatActivity() {
             onApplyChatSystemPrompt = ::applyChatSystemPrompt,
             onRestoreHistoryForCurrentConversation = ::restoreHistoryForCurrentConversation,
             onFormatStreamError = ::formatStreamErrorMessage,
+            onImageStackIdle = {
+                if (!isDestroyed && !isFinishing && !isBusy() && !isLoadingConversation && !etInput.isEnabled) {
+                    enableInput(true)
+                }
+            },
         )
     }
     private val imageToolCoordinator: ImageToolCoordinator by imageToolCoordinatorDelegate
@@ -701,6 +706,17 @@ class MainActivity : AppCompatActivity() {
             ImageLocalApiController.runningInfoFlow.collect { info ->
                 if (::imageApiStatusCapsule.isInitialized) {
                     imageApiStatusCapsule.render(info)
+                }
+            }
+        }
+        lifecycleScope.launch {
+            DualStackArbitrator.activeStackFlow.collect { stack ->
+                if (stack == DualStackArbitrator.ActiveStack.IDLE &&
+                    !isBusy() &&
+                    !isLoadingConversation &&
+                    !etInput.isEnabled
+                ) {
+                    enableInput(true)
                 }
             }
         }
@@ -1753,9 +1769,22 @@ class MainActivity : AppCompatActivity() {
         refreshSendButtonState()
     }
 
+    /**
+     * True while ANY image load/generation holds `imagegen-native` or the
+     * process-wide HTP0 IMAGE lease (including a cancelled UI draw whose
+     * native `generate()` is still draining on `imagegen-native` or an active
+     * `:8081` Image Local API request).
+     */
+    private fun isImageStackBusy(): Boolean =
+        isImageJobActive() ||
+            imageStackCoordinator.isGenerating ||
+            ImageLocalApiController.isBusy ||
+            ImageLocalApiController.isInteractiveEngineActive() ||
+            DualStackArbitrator.isImageActive
+
     /** True while a draw, image prefill, context refresh, or stream owns the chat. */
     private fun isBusy(): Boolean =
-        isImageJobActive() ||
+        isImageStackBusy() ||
             generationJob?.isActive == true ||
             isImagePrefillingActive() ||
             contextRefreshJob?.isActive == true ||
@@ -1782,7 +1811,8 @@ class MainActivity : AppCompatActivity() {
     /** Says why a send was not accepted instead of swallowing it. */
     private fun explainBusy() {
         val text = when {
-            isImageJobActive() -> getString(R.string.image_generating)
+            ImageLocalApiController.isBusy -> getString(R.string.image_api_busy_interactive_conflict)
+            isImageStackBusy() -> getString(R.string.image_generating)
             isInlineModelLoad -> getString(R.string.model_loading_in_progress)
             isImagePrefillingActive() -> getString(R.string.status_prefilling_image)
             isVideoProcessingActive() -> getString(R.string.toast_wait_video)
@@ -2020,6 +2050,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showChatModelLoadError(error: Exception) {
+        if (error is DualStackBusyException) {
+            val msg = if (ImageLocalApiController.isBusy) {
+                getString(R.string.image_api_busy_interactive_conflict)
+            } else {
+                getString(R.string.chat_image_busy_conflict)
+            }
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+            return
+        }
         val reason = AppErrorFormatter.formatThrowable(
             context = this,
             throwable = error,
@@ -2822,6 +2861,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun formatStreamErrorMessage(error: Throwable): String {
+        if (error is DualStackBusyException) {
+            return if (ImageLocalApiController.isBusy) {
+                getString(R.string.image_api_busy_interactive_conflict)
+            } else {
+                getString(R.string.chat_image_busy_conflict)
+            }
+        }
         ServerFirstChatBridge.parsePrefillAllocationError(error)?.let {
             if (it.availableMiB != null && it.reserveMiB != null && it.chunkMiB != null) {
                 return getString(

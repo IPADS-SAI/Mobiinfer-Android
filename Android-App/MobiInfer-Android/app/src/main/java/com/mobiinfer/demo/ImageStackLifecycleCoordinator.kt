@@ -115,7 +115,10 @@ internal class ImageStackLifecycleCoordinator(
         imageEngine = null
         isImageModelLoaded = false
         loadedImageModelId = null
-        destroyed?.destroy()
+        if (destroyed != null) {
+            DualStackArbitrator.markImageTeardownQueued()
+            destroyed.destroy()
+        }
         ImageLocalApiController.syncLoadedModelState()
     }
 
@@ -141,14 +144,27 @@ internal class ImageStackLifecycleCoordinator(
         ImageLocalApiController.syncLoadedModelState()
     }
 
+    sealed class PreparedExecutionResult<out T> {
+        data class Executed<T>(val value: T) : PreparedExecutionResult<T>()
+        object PreparationFailed : PreparedExecutionResult<Nothing>()
+    }
+
+    private class PreparationAbortedException(val userMessage: String) : RuntimeException(userMessage)
+
     /**
      * Ensures `libimagegen` has [imageModel] loaded (downloading it first if
-     * missing, and unloading the chat model if RAM headroom requires it).
+     * missing and unloading the chat model when coexistence/MoE rules require
+     * it) and runs [block] under an exclusive process-wide
+     * [DualStackArbitrator] IMAGE lease so no LLM load/turn can race on HTP0
+     * between model preparation and `generate()`.
      */
-    suspend fun prepareImageEngine(
+    suspend fun <T> withPreparedImageEngine(
         imageModel: ModelInfo,
+        width: Int,
+        height: Int,
         statusMessageId: Long,
-    ): ImageEngine? {
+        block: suspend (ImageEngine) -> T,
+    ): PreparedExecutionResult<T> {
         lastImagePreparationError = null
         val ctx = activity.applicationContext
 
@@ -159,11 +175,11 @@ internal class ImageStackLifecycleCoordinator(
             )
             if (!downloadImageModelInline(imageModel, statusMessageId)) {
                 lastImagePreparationError = activity.getString(R.string.image_model_download_failed)
-                return null
+                return PreparedExecutionResult.PreparationFailed
             }
             if (!LlamaEngine.modelsExist(ctx, imageModel)) {
                 lastImagePreparationError = activity.getString(R.string.image_model_download_failed)
-                return null
+                return PreparedExecutionResult.PreparationFailed
             }
         }
 
@@ -172,15 +188,96 @@ internal class ImageStackLifecycleCoordinator(
         // A missing optional native bundle cannot be fixed by unloading chat.
         if (!engine.awaitInitialized()) {
             lastImagePreparationError = engine.lastError ?: activity.getString(R.string.image_load_failed)
-            return null
+            return PreparedExecutionResult.PreparationFailed
         }
         if (ImageLocalApiController.isBusy || engine.isGenerating || engine.state.value is ImageState.LoadingModel) {
             CriticalLog.log("image", "prepareImageEngine aborted: Image Local API is actively using ImageEngine")
             lastImagePreparationError = activity.getString(R.string.image_api_busy_interactive_conflict)
-            return null
+            return PreparedExecutionResult.PreparationFailed
         }
-        val inError = engine.state.value is ImageState.Error
+
+        val liveLlama = LlamaEngine.getInstanceOrNull()
+        if (liveLlama != null) {
+            // Never interrupt an active external :8080 Local API client; reject cleanly.
+            if (liveLlama.hasActiveExternalLocalApiRequests()) {
+                CriticalLog.log("image", "prepareImageEngine aborted: external LLM Local API is actively serving")
+                lastImagePreparationError = activity.getString(R.string.image_llm_busy_conflict)
+                return PreparedExecutionResult.PreparationFailed
+            }
+            // If an in-app chat turn was just cancelled via onCancelActiveGeneration(),
+            // wait briefly for its coroutine to release the LLM lease before proceeding.
+            if (DualStackArbitrator.isLlmActive || liveLlama.isActivelyBusyForImageArbitration()) {
+                liveLlama.cancelGeneration()
+                val drained = DualStackArbitrator.awaitLlmIdle(
+                    timeoutMs = CHAT_DRAIN_TIMEOUT_MS,
+                    isExternalBusy = { liveLlama.isActivelyBusyForImageArbitration() },
+                )
+                if (!drained) {
+                    CriticalLog.log("image", "prepareImageEngine aborted: chat model did not go idle within ${CHAT_DRAIN_TIMEOUT_MS} ms")
+                    lastImagePreparationError = activity.getString(R.string.image_llm_busy_conflict)
+                    return PreparedExecutionResult.PreparationFailed
+                }
+            }
+        }
+
         val session = ImageModelSession.forModel(ctx, imageModel)
+        return try {
+            val value = DualStackArbitrator.withImageLease(
+                evaluateAdmission = {
+                    val llama = LlamaEngine.getInstanceOrNull()
+                    if (llama != null && llama.isActivelyBusyForImageArbitration()) {
+                        DualStackArbitrator.ImageAdmissionAction.REJECT_LLM_BUSY
+                    } else {
+                        val reusableNow = isImageModelLoaded && engine.canReuse(session)
+                        val needsRelease = shouldUnloadChatModelFor(
+                            imageModel = imageModel,
+                            width = width,
+                            height = height,
+                            imageAlreadyWarm = reusableNow,
+                        )
+                        if (needsRelease) {
+                            DualStackArbitrator.ImageAdmissionAction.UNLOAD_LLM_FIRST
+                        } else {
+                            DualStackArbitrator.ImageAdmissionAction.PROCEED
+                        }
+                    }
+                },
+                unloadLlm = ::unloadChatModelForImage,
+                onLlmUnloaded = onChatModelUnloadedForImage,
+                onBusy = { reason ->
+                    val resId = if (reason == DualStackBusyException.Reason.IMAGE_GENERATION_ACTIVE) {
+                        R.string.image_api_busy_interactive_conflict
+                    } else {
+                        R.string.image_llm_busy_conflict
+                    }
+                    CriticalLog.log("image", "prepareImageEngine rejected ($reason)")
+                    throw PreparationAbortedException(activity.getString(resId))
+                },
+                onUnloadFailed = {
+                    throw PreparationAbortedException(activity.getString(R.string.image_chat_release_failed))
+                },
+            ) {
+                val prepared = loadImageModelUnderLease(engine, imageModel, session, statusMessageId)
+                    ?: throw PreparationAbortedException(
+                        lastImagePreparationError ?: activity.getString(R.string.image_load_failed),
+                    )
+                block(prepared)
+            }
+            PreparedExecutionResult.Executed(value)
+        } catch (e: PreparationAbortedException) {
+            lastImagePreparationError = e.userMessage
+            PreparedExecutionResult.PreparationFailed
+        }
+    }
+
+    private suspend fun loadImageModelUnderLease(
+        engine: ImageEngine,
+        imageModel: ModelInfo,
+        session: ImageModelSession,
+        statusMessageId: Long,
+    ): ImageEngine? {
+        val ctx = activity.applicationContext
+        val inError = engine.state.value is ImageState.Error
         if (isImageModelLoaded && engine.canReuse(session)) return engine
         if (isImageModelLoaded && engine.isLoaded && loadedImageModelId == imageModel.id && inError) {
             CriticalLog.log("image", "previous draw left the context in an error state: reloading")
@@ -193,16 +290,6 @@ internal class ImageStackLifecycleCoordinator(
         }
         isImageModelLoaded = false
         loadedImageModelId = null
-
-        val canLoad = prepareChatForImage(
-            needsRelease = shouldUnloadChatModelFor(imageModel),
-            release = ::unloadChatModelForImage,
-            onReleased = onChatModelUnloadedForImage,
-        )
-        if (!canLoad) {
-            lastImagePreparationError = activity.getString(R.string.image_chat_release_failed)
-            return null
-        }
 
         CriticalLog.log(
             "image",
@@ -303,22 +390,45 @@ internal class ImageStackLifecycleCoordinator(
         }
     }
 
-    private fun shouldUnloadChatModelFor(imageModel: ModelInfo): Boolean {
-        if (!isChatModelReady()) return false
+    private fun shouldUnloadChatModelFor(
+        imageModel: ModelInfo,
+        width: Int,
+        height: Int,
+        imageAlreadyWarm: Boolean,
+    ): Boolean {
+        val liveLlama = LlamaEngine.getInstanceOrNull()
+        val chatResident = isChatModelReady() || (liveLlama?.isLoadedForImageArbitration() == true)
+        if (!chatResident) return false
         val ctx = activity.applicationContext
         val footprint = imageStackBytes(imageModel)
-        val fits = MemoryBudget.fitsAlongsideLanguageModel(ctx, footprint)
+        val freeBytes = MemoryBudget.availableBytes(ctx)
+        val isMoe = liveLlama?.isLoadedModelHexagonMoe == true
+        val llmApiExposed = liveLlama?.isLocalApiUserExposed == true
+        val requiredBytes = if (imageAlreadyWarm) {
+            MemoryBudget.requiredBytesForWarmImageDraw(width, height)
+        } else {
+            MemoryBudget.requiredBytesForImage(footprint, width, height)
+        }
+        val fits = MemoryBudget.fitsAlongsideLanguageModel(
+            availableBytes = freeBytes,
+            imageFootprintBytes = footprint,
+            width = width,
+            height = height,
+            isLoadedLanguageModelMoe = isMoe,
+            isLlmExternalApiExposed = llmApiExposed,
+            imageAlreadyWarm = imageAlreadyWarm,
+        )
         Log.i(
             TAG,
-            "image stack ${footprint / (1024 * 1024)} MB vs free " +
-                "${MemoryBudget.availableBytes(ctx) / (1024 * 1024)} MB " +
-                "-> " + if (fits) "fits, keep chat model" else "unload chat model",
+            "image stack need=${requiredBytes / (1024 * 1024)} MB (weights=${footprint / (1024 * 1024)} MB, " +
+                "warm=$imageAlreadyWarm, moe=$isMoe, llmApi=$llmApiExposed) vs free " +
+                "${freeBytes / (1024 * 1024)} MB -> " + if (fits) "fits, keep chat model" else "unload chat model",
         )
         CriticalLog.log(
             "image",
-            "stack decision: footprint=$footprint free=${MemoryBudget.availableBytes(ctx)} " +
-                "size=${LlamaEngine.getImageGenWidth(ctx)}x" +
-                "${LlamaEngine.getImageGenHeight(ctx)} -> ${if (fits) "KEEP" else "UNLOAD"}",
+            "stack decision: footprint=$footprint need=$requiredBytes free=$freeBytes " +
+                "size=${width}x$height warm=$imageAlreadyWarm moe=$isMoe llmApi=$llmApiExposed -> " +
+                if (fits) "KEEP" else "UNLOAD",
         )
         return !fits
     }
@@ -376,6 +486,7 @@ internal class ImageStackLifecycleCoordinator(
 
         private const val TAG = "ImageStackLifecycle"
         internal const val PRUNE_GRACE_MS = 5 * 60_000L
+        private const val CHAT_DRAIN_TIMEOUT_MS = 5_000L
 
         internal fun nativeHeapMb(): Long = Debug.getNativeHeapAllocatedSize() / (1024 * 1024)
 
