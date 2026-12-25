@@ -5,6 +5,7 @@
   MobiInfer · Android
 </h1>
 
+<a href="https://trendshift.io/repositories/314691?utm_source=repository-badge&amp;utm_medium=badge&amp;utm_campaign=badge-repository-314691" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/repositories/314691" alt="IPADS-SAI/Mobiinfer-Android | Trendshift" width="250" height="55"/></a>
 
 **在手机上本地运行 35B 级 MoE 大模型**
 
@@ -15,6 +16,7 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0%20%2B%20commercial%20terms-lightgrey)](LICENSE)
 
 中文 | [English](README_EN.md)
+
 
 </div>
 
