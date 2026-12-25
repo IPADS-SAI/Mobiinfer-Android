@@ -523,6 +523,7 @@ object ImageLocalApiController {
                 return
             }
             val interactiveOwns = isInteractiveEngineActive() ||
+                DualStackArbitrator.isImageActive ||
                 engine.isGenerating ||
                 engine.state.value is ImageState.LoadingModel
             if (interactiveOwns) {
@@ -536,9 +537,8 @@ object ImageLocalApiController {
                 if (expectedEpoch != null && serverEpoch.get() != expectedEpoch) {
                     return
                 }
-                if (!engine.isDestroyed && !isInteractiveEngineActive()) {
-                    DualStackArbitrator.markImageTeardownQueued()
-                    engine.destroy()
+                if (!engine.isDestroyed && !isInteractiveEngineActive() && !DualStackArbitrator.isImageActive) {
+                    DualStackArbitrator.destroyImageEngineAsync(engine)
                 }
                 syncLoadedModelState()
                 CriticalLog.log("image-api", "Released warm ImageEngine")

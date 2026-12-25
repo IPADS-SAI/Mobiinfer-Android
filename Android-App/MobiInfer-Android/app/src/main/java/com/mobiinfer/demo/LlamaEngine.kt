@@ -1515,10 +1515,12 @@ class LlamaEngine private constructor(
     private suspend fun <T> withDualStackLlmLease(
         isTargetMoe: Boolean,
         exposingExternalApi: Boolean = false,
+        allowImageEviction: Boolean = true,
         block: suspend () -> T,
     ): T = DualStackArbitrator.withLlmLease(
         isTargetLlmMoe = isTargetMoe,
         exposingExternalApi = exposingExternalApi,
+        allowImageEviction = allowImageEviction,
         memAvailableBytes = { MemoryBudget.availableBytes(context) },
         block = block,
     )
@@ -1621,10 +1623,8 @@ class LlamaEngine private constructor(
         isImageMode: Boolean = false,
     ) {
         if (destroyed.get() || !nativeLoaded || _nativeCallTimedOut) return
-        if (DualStackArbitrator.isProcessImageBusy() ||
-            (loadedModelIsMoe && DualStackArbitrator.isProcessImageLoaded())
-        ) {
-            Log.d(TAG, "Vision mmproj prewarm skipped ($reason): image stack active or resident alongside MoE")
+        if (DualStackArbitrator.isProcessImageBusy() || DualStackArbitrator.isProcessImageLoaded()) {
+            Log.d(TAG, "Vision mmproj prewarm skipped ($reason): image stack active or resident")
             return
         }
         val memInfo = ActivityManager.MemoryInfo()
@@ -1666,29 +1666,44 @@ class LlamaEngine private constructor(
         val job = visionPrewarmScope.launch(start = CoroutineStart.LAZY) {
             val startMs = System.currentTimeMillis()
             try {
-                syncVisionTokenLimitsIfNeeded()
-                val result = LocalServerChatClient.prewarmVision(
-                    port = port,
-                    internalToken = token,
-                )
-                val wallMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
-                if (result?.isReady == true && loadedModelId == expectedModelId && deferredVisionRegisteredOnServer) {
-                    visionLoadedOnServer = true
+                // Opportunistic background optimization: never evict a warm ImageEngine,
+                // and hold an LLM lease across syncVisionTokenLimits + ENSURE_MMPROJ so
+                // neither :8081 Image API nor interactive draws can race onto HTP0.
+                if (DualStackArbitrator.isProcessImageBusy() || DualStackArbitrator.isProcessImageLoaded()) {
+                    Log.d(TAG, "Vision mmproj prewarm ($reason) skipped: image stack active or resident")
+                    return@launch
                 }
-                val statusLabel = result?.status ?: "error"
-                val reasonSuffix = result?.reason?.takeIf { it.isNotEmpty() }?.let { " reason=$it" }.orEmpty()
-                Log.i(
-                    TAG,
-                    "Vision mmproj prewarm ($reason): status=$statusLabel prewarmed=${result?.prewarmed ?: false} " +
-                        "nativeMs=${result?.elapsedMs ?: 0L} wallMs=${wallMs}$reasonSuffix"
-                )
-                RuntimeLogBuffer.log(
-                    "vision",
-                    "Prewarm ($reason): status=$statusLabel nativeMs=${result?.elapsedMs ?: 0L} wallMs=${wallMs}$reasonSuffix"
-                )
+                withDualStackLlmLease(
+                    isTargetMoe = loadedModelIsMoe,
+                    exposingExternalApi = localApiUserExposed,
+                    allowImageEviction = false,
+                ) {
+                    syncVisionTokenLimitsIfNeeded()
+                    val result = LocalServerChatClient.prewarmVision(
+                        port = port,
+                        internalToken = token,
+                    )
+                    val wallMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+                    if (result?.isReady == true && loadedModelId == expectedModelId && deferredVisionRegisteredOnServer) {
+                        visionLoadedOnServer = true
+                    }
+                    val statusLabel = result?.status ?: "error"
+                    val reasonSuffix = result?.reason?.takeIf { it.isNotEmpty() }?.let { " reason=$it" }.orEmpty()
+                    Log.i(
+                        TAG,
+                        "Vision mmproj prewarm ($reason): status=$statusLabel prewarmed=${result?.prewarmed ?: false} " +
+                            "nativeMs=${result?.elapsedMs ?: 0L} wallMs=${wallMs}$reasonSuffix"
+                    )
+                    RuntimeLogBuffer.log(
+                        "vision",
+                        "Prewarm ($reason): status=$statusLabel nativeMs=${result?.elapsedMs ?: 0L} wallMs=${wallMs}$reasonSuffix"
+                    )
+                }
             } catch (e: CancellationException) {
                 Log.d(TAG, "Vision mmproj prewarm ($reason) cancelled")
                 throw e
+            } catch (e: DualStackBusyException) {
+                Log.d(TAG, "Vision mmproj prewarm ($reason) skipped: ${e.message}")
             } catch (t: Throwable) {
                 Log.w(TAG, "Vision mmproj prewarm ($reason) failed cleanly", t)
             }
@@ -1828,7 +1843,15 @@ class LlamaEngine private constructor(
      * The KV prefix is recomputed from the system prompt on the next request;
      * the restored history is replayed afterwards by the caller.
      */
-    suspend fun reapplySystemPrompt(prompt: String) = withContext(llamaDispatcher) {
+    suspend fun reapplySystemPrompt(prompt: String) =
+        withDualStackLlmLease(
+            isTargetMoe = loadedModelIsMoe,
+            exposingExternalApi = localApiUserExposed,
+        ) {
+            reapplySystemPromptOnDispatcher(prompt)
+        }
+
+    private suspend fun reapplySystemPromptOnDispatcher(prompt: String) = withContext(llamaDispatcher) {
         require(prompt.isNotBlank()) { "Cannot process empty system prompt!" }
         val state = _state.value
         if (state is LlamaState.ModelReady) {
@@ -1847,6 +1870,14 @@ class LlamaEngine private constructor(
     }
 
     suspend fun setSystemPrompt(prompt: String) =
+        withDualStackLlmLease(
+            isTargetMoe = loadedModelIsMoe,
+            exposingExternalApi = localApiUserExposed,
+        ) {
+            setSystemPromptOnDispatcher(prompt)
+        }
+
+    private suspend fun setSystemPromptOnDispatcher(prompt: String) =
         withContext(llamaDispatcher) {
             check(_readyForSystemPrompt) { "System prompt must be set RIGHT AFTER model loaded!" }
             check(_state.value is LlamaState.ModelReady) {
@@ -2115,6 +2146,14 @@ class LlamaEngine private constructor(
     }
 
     suspend fun clearContext() =
+        withDualStackLlmLease(
+            isTargetMoe = loadedModelIsMoe,
+            exposingExternalApi = localApiUserExposed,
+        ) {
+            clearContextOnDispatcher()
+        }
+
+    private suspend fun clearContextOnDispatcher() =
         withContext(llamaDispatcher) {
             check(isReady) {
                 "Cannot clear context in ${_state.value.javaClass.simpleName}"
@@ -2195,6 +2234,18 @@ class LlamaEngine private constructor(
         toolEnabled: Boolean,
         toolSchemasOverride: String? = null,
     ) =
+        withDualStackLlmLease(
+            isTargetMoe = loadedModelIsMoe,
+            exposingExternalApi = localApiUserExposed,
+        ) {
+            resetContextWithSystemPromptOnDispatcher(prompt, toolEnabled, toolSchemasOverride)
+        }
+
+    private suspend fun resetContextWithSystemPromptOnDispatcher(
+        prompt: String,
+        toolEnabled: Boolean,
+        toolSchemasOverride: String?,
+    ) =
         withContext(llamaDispatcher) {
             check(isReady) {
                 "Cannot reset context in ${_state.value.javaClass.simpleName}"
@@ -2225,6 +2276,19 @@ class LlamaEngine private constructor(
         systemPrompt: String? = null,
         toolEnabled: Boolean = false,
         toolSchemasOverride: String? = null,
+    ) =
+        withDualStackLlmLease(
+            isTargetMoe = loadedModelIsMoe,
+            exposingExternalApi = localApiUserExposed,
+        ) {
+            resetAndRestoreConversationOnDispatcher(turns, systemPrompt, toolEnabled, toolSchemasOverride)
+        }
+
+    private suspend fun resetAndRestoreConversationOnDispatcher(
+        turns: List<ChatHistoryTurn>,
+        systemPrompt: String?,
+        toolEnabled: Boolean,
+        toolSchemasOverride: String?,
     ) =
         withContext(llamaDispatcher) {
             check(isReady) {
@@ -2268,7 +2332,15 @@ class LlamaEngine private constructor(
      * skipped (that image turn is then replayed without the picture, which is
      * the graceful degradation we agreed on for reference-only storage).
      */
-    suspend fun restoreConversation(turns: List<ChatHistoryTurn>) = withContext(llamaDispatcher) {
+    suspend fun restoreConversation(turns: List<ChatHistoryTurn>) =
+        withDualStackLlmLease(
+            isTargetMoe = loadedModelIsMoe,
+            exposingExternalApi = localApiUserExposed,
+        ) {
+            restoreConversationOnDispatcher(turns)
+        }
+
+    private suspend fun restoreConversationOnDispatcher(turns: List<ChatHistoryTurn>) = withContext(llamaDispatcher) {
         check(isReady) {
             "Cannot restore conversation in ${_state.value.javaClass.simpleName}"
         }

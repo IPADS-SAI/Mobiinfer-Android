@@ -138,6 +138,7 @@ object DualStackArbitrator {
         private val lock = Any()
         private var llmLeases = 0
         private var imageLeases = 0
+        private var enqueuingImageTeardown = 0
         private var transition = Transition.NONE
         private var imageTeardownQueuedGen = 0L
         private var imageTeardownDrainedGen = 0L
@@ -148,7 +149,7 @@ object DualStackArbitrator {
 
         private fun publishLocked() {
             val next = when {
-                transition != Transition.NONE -> ActiveStack.TRANSITIONING
+                transition != Transition.NONE || enqueuingImageTeardown > 0 -> ActiveStack.TRANSITIONING
                 imageLeases > 0 -> ActiveStack.IMAGE
                 llmLeases > 0 -> ActiveStack.LLM
                 else -> ActiveStack.IDLE
@@ -163,13 +164,15 @@ object DualStackArbitrator {
                 llmLeases = llmLeases,
                 imageLeases = imageLeases,
                 transition = transition,
-                pendingImageTeardown = imageTeardownQueuedGen > imageTeardownDrainedGen,
+                pendingImageTeardown = imageTeardownQueuedGen > imageTeardownDrainedGen || enqueuingImageTeardown > 0,
             )
         }
 
         val isImageActive: Boolean
             get() = synchronized(lock) {
-                imageLeases > 0 || transition == Transition.EVICTING_LLM_FOR_IMAGE
+                imageLeases > 0 ||
+                    transition == Transition.EVICTING_LLM_FOR_IMAGE ||
+                    enqueuingImageTeardown > 0
             }
 
         val isLlmActive: Boolean
@@ -178,18 +181,84 @@ object DualStackArbitrator {
             }
 
         fun hasPendingImageTeardown(): Boolean = synchronized(lock) {
-            imageTeardownQueuedGen > imageTeardownDrainedGen
+            imageTeardownQueuedGen > imageTeardownDrainedGen || enqueuingImageTeardown > 0
         }
 
         fun hasEverTouchedImageEngine(): Boolean = synchronized(lock) {
             everTouchedImageEngine
         }
 
-        fun markImageTeardownQueued() {
+        /**
+         * Wraps an asynchronous `ImageEngine.destroy()` call so no LLM thread
+         * can either slip past the FIFO barrier before `freeNative()` is
+         * enqueued OR observe `instance == null && !pendingTeardown` in the
+         * reverse window.
+         *
+         * `lock` is NEVER held while [destroyCall] runs (zero nested-lock risk
+         * with `ImageEngine.Companion`); instead `enqueuingImageTeardown > 0`
+         * acts as an active-image fence while [destroyCall] enqueues
+         * `freeNative()`, and `finally` atomically increments
+         * `imageTeardownQueuedGen` while clearing the fence.
+         */
+        fun destroyImageEngineAsync(destroyCall: () -> Unit) {
             synchronized(lock) {
                 everTouchedImageEngine = true
-                imageTeardownQueuedGen++
+                enqueuingImageTeardown++
+                publishLocked()
             }
+            try {
+                destroyCall()
+            } finally {
+                synchronized(lock) {
+                    imageTeardownQueuedGen++
+                    if (enqueuingImageTeardown > 0) {
+                        enqueuingImageTeardown--
+                    }
+                    publishLocked()
+                }
+            }
+        }
+
+        /**
+         * Releases an idle `ImageEngine` context only if neither stack holds an
+         * active lease or transition (e.g. post-tool cleanup before chat reload),
+         * blocking concurrent `:8081` Image API or LLM entries across the
+         * release window so an in-flight draw can never have its native context
+         * freed out from under it.
+         */
+        suspend fun releaseIdleImageIfUnowned(
+            isExternalImageBusy: () -> Boolean,
+            release: suspend () -> Unit,
+        ): Boolean {
+            val claimed = synchronized(lock) {
+                if (imageLeases > 0 ||
+                    llmLeases > 0 ||
+                    transition != Transition.NONE ||
+                    enqueuingImageTeardown > 0 ||
+                    isExternalImageBusy()
+                ) {
+                    false
+                } else {
+                    everTouchedImageEngine = true
+                    transition = Transition.EVICTING_IMAGE_FOR_LLM
+                    publishLocked()
+                    true
+                }
+            }
+            if (!claimed) return false
+            try {
+                withContext(NonCancellable) {
+                    release()
+                }
+            } finally {
+                synchronized(lock) {
+                    if (transition == Transition.EVICTING_IMAGE_FOR_LLM) {
+                        transition = Transition.NONE
+                        publishLocked()
+                    }
+                }
+            }
+            return true
         }
 
         fun markImageEngineTouched() {
@@ -251,13 +320,15 @@ object DualStackArbitrator {
             var busyReason: DualStackBusyException.Reason? = null
             synchronized(lock) {
                 everTouchedImageEngine = true
-                if (llmLeases == 0 && imageLeases == 0 && transition == Transition.NONE) {
+                if (llmLeases == 0 && imageLeases == 0 && transition == Transition.NONE && enqueuingImageTeardown == 0) {
                     transition = Transition.EVICTING_LLM_FOR_IMAGE
                     enteredTransition = true
                     publishLocked()
                 } else {
                     busyReason = when {
-                        imageLeases > 0 || transition == Transition.EVICTING_LLM_FOR_IMAGE ->
+                        imageLeases > 0 ||
+                            transition == Transition.EVICTING_LLM_FOR_IMAGE ||
+                            enqueuingImageTeardown > 0 ->
                             DualStackBusyException.Reason.IMAGE_GENERATION_ACTIVE
                         llmLeases > 0 || transition == Transition.EVICTING_IMAGE_FOR_LLM ->
                             DualStackBusyException.Reason.LLM_GENERATION_ACTIVE
@@ -314,19 +385,22 @@ object DualStackArbitrator {
 
         /**
          * Executes [block] under an LLM execution lease (re-entrant when an
-         * outer LLM call already holds the lease, e.g. `prepareLocalApiModel`
-         * invoking `loadModel`).
+         * outer LLM call already holds the lease AND [decideLlmAdmission] still
+         * evaluates to [LlmAdmissionAction.PROCEED], e.g. `prepareLocalApiModel`
+         * invoking `loadModel` after already releasing any idle `ImageEngine`).
          *
          * Rejects immediately with [DualStackBusyException] while `ImageEngine`
-         * is active. When an idle `ImageEngine` must be released (always for
-         * Hexagon MoE, external LLM Local API, or low RAM) or an async
-         * `ImageEngine.destroy()` teardown must be drained, atomically
-         * transitions through [Transition.EVICTING_IMAGE_FOR_LLM] before
-         * acquiring the LLM lease so no concurrent image request can race in.
+         * is active, or when another LLM call holds a lease while this caller
+         * requires releasing `ImageEngine` / draining an async teardown (never
+         * bypasses MoE / `:8080` / teardown admission checks).
+         *
+         * When [allowImageEviction] is `false` (opportunistic background vision
+         * prewarm), rejects cleanly instead of evicting a warm `ImageEngine`.
          */
         suspend fun <T> withLlmLease(
             isTargetLlmMoe: Boolean,
             exposingExternalApi: Boolean = false,
+            allowImageEviction: Boolean = true,
             memAvailableBytes: () -> Long,
             isExternalImageBusy: () -> Boolean,
             isImageLoaded: () -> Boolean,
@@ -335,58 +409,65 @@ object DualStackArbitrator {
             block: suspend () -> T,
         ): T {
             currentCoroutineContext().ensureActive()
+            // Sample MemAvailable strictly outside `lock` so file I/O or Binder IPC
+            // never runs inside the synchronization critical section.
+            val sampledAvail = if (!isTargetLlmMoe && !exposingExternalApi && isImageLoaded()) {
+                memAvailableBytes()
+            } else {
+                0L
+            }
+
             var enteredTransition = false
             var leaseAcquired = false
             var targetTeardownGen = 0L
             var rejectReason: DualStackBusyException.Reason? = null
 
             synchronized(lock) {
-                when {
-                    llmLeases > 0 && imageLeases == 0 && transition == Transition.NONE -> {
-                        // Re-entrant nested LLM operation on the already-active LLM stack.
-                        llmLeases++
-                        leaseAcquired = true
-                        publishLocked()
-                    }
-                    transition == Transition.EVICTING_IMAGE_FOR_LLM -> {
-                        rejectReason = DualStackBusyException.Reason.STACK_TRANSITION_IN_PROGRESS
-                    }
-                    else -> {
-                        val imageActive = imageLeases > 0 ||
-                            transition == Transition.EVICTING_LLM_FOR_IMAGE ||
-                            isExternalImageBusy()
-                        val pendingTeardown = imageTeardownQueuedGen > imageTeardownDrainedGen
-                        val imageLoaded = isImageLoaded()
-                        val avail = if (imageLoaded && !imageActive && !pendingTeardown &&
-                            !isTargetLlmMoe && !exposingExternalApi
-                        ) {
-                            memAvailableBytes()
-                        } else {
-                            0L
+                if (transition == Transition.EVICTING_IMAGE_FOR_LLM) {
+                    rejectReason = DualStackBusyException.Reason.STACK_TRANSITION_IN_PROGRESS
+                } else {
+                    val imageActive = imageLeases > 0 ||
+                        transition == Transition.EVICTING_LLM_FOR_IMAGE ||
+                        enqueuingImageTeardown > 0 ||
+                        isExternalImageBusy()
+                    val pendingTeardown = imageTeardownQueuedGen > imageTeardownDrainedGen
+                    val imageLoaded = isImageLoaded()
+                    when (
+                        decideLlmAdmission(
+                            imageActive = imageActive,
+                            imageLoaded = imageLoaded,
+                            pendingImageTeardown = pendingTeardown,
+                            isTargetLlmMoe = isTargetLlmMoe,
+                            exposingExternalApi = exposingExternalApi,
+                            memAvailableBytes = sampledAvail,
+                        )
+                    ) {
+                        LlmAdmissionAction.REJECT_IMAGE_BUSY -> {
+                            rejectReason = DualStackBusyException.Reason.IMAGE_GENERATION_ACTIVE
                         }
-                        when (
-                            decideLlmAdmission(
-                                imageActive = imageActive,
-                                imageLoaded = imageLoaded,
-                                pendingImageTeardown = pendingTeardown,
-                                isTargetLlmMoe = isTargetLlmMoe,
-                                exposingExternalApi = exposingExternalApi,
-                                memAvailableBytes = avail,
-                            )
-                        ) {
-                            LlmAdmissionAction.REJECT_IMAGE_BUSY -> {
-                                rejectReason = DualStackBusyException.Reason.IMAGE_GENERATION_ACTIVE
-                            }
-                            LlmAdmissionAction.PROCEED -> {
-                                llmLeases++
-                                leaseAcquired = true
-                                publishLocked()
-                            }
-                            LlmAdmissionAction.RELEASE_IMAGE_FIRST -> {
-                                transition = Transition.EVICTING_IMAGE_FOR_LLM
-                                targetTeardownGen = imageTeardownQueuedGen
-                                enteredTransition = true
-                                publishLocked()
+                        LlmAdmissionAction.PROCEED -> {
+                            // Covers both cold entry (llmLeases == 0) and safe nested calls
+                            // (llmLeases > 0 where no image release or teardown drain is needed).
+                            llmLeases++
+                            leaseAcquired = true
+                            publishLocked()
+                        }
+                        LlmAdmissionAction.RELEASE_IMAGE_FIRST -> {
+                            when {
+                                !allowImageEviction -> {
+                                    rejectReason = DualStackBusyException.Reason.IMAGE_GENERATION_ACTIVE
+                                }
+                                llmLeases > 0 -> {
+                                    // Never bypass MoE / external-API / async-teardown release
+                                    // while another LLM turn (e.g. co-resident dense chat) is active.
+                                    rejectReason = DualStackBusyException.Reason.LLM_GENERATION_ACTIVE
+                                }
+                                else -> {
+                                    transition = Transition.EVICTING_IMAGE_FOR_LLM
+                                    targetTeardownGen = imageTeardownQueuedGen
+                                    enteredTransition = true
+                                    publishLocked()
+                                }
                             }
                         }
                     }
@@ -462,6 +543,7 @@ object DualStackArbitrator {
             synchronized(lock) {
                 llmLeases = 0
                 imageLeases = 0
+                enqueuingImageTeardown = 0
                 transition = Transition.NONE
                 imageTeardownQueuedGen = 0L
                 imageTeardownDrainedGen = 0L
@@ -482,8 +564,22 @@ object DualStackArbitrator {
     val isLlmActive: Boolean
         get() = leaseEngine.isLlmActive
 
-    fun markImageTeardownQueued() {
-        leaseEngine.markImageTeardownQueued()
+    fun destroyImageEngineAsync(engine: ImageEngine) {
+        leaseEngine.destroyImageEngineAsync { engine.destroy() }
+    }
+
+    suspend fun releaseIdleImageEngineIfUnowned(engine: ImageEngine?): Boolean {
+        if (engine == null || engine.isDestroyed || !engine.isLoaded) return false
+        return leaseEngine.releaseIdleImageIfUnowned(
+            isExternalImageBusy = { isProcessImageBusy() },
+            release = {
+                try {
+                    engine.destroyIfLoaded()
+                } finally {
+                    ImageLocalApiController.syncLoadedModelState()
+                }
+            },
+        )
     }
 
     fun isProcessImageBusy(): Boolean {
@@ -528,11 +624,13 @@ object DualStackArbitrator {
     suspend fun <T> withLlmLease(
         isTargetLlmMoe: Boolean,
         exposingExternalApi: Boolean = false,
+        allowImageEviction: Boolean = true,
         memAvailableBytes: () -> Long,
         block: suspend () -> T,
     ): T = leaseEngine.withLlmLease(
         isTargetLlmMoe = isTargetLlmMoe,
         exposingExternalApi = exposingExternalApi,
+        allowImageEviction = allowImageEviction,
         memAvailableBytes = memAvailableBytes,
         isExternalImageBusy = { isProcessImageBusy() },
         isImageLoaded = { isProcessImageLoaded() },

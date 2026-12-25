@@ -713,10 +713,27 @@ class MainActivity : AppCompatActivity() {
             DualStackArbitrator.activeStackFlow.collect { stack ->
                 if (stack == DualStackArbitrator.ActiveStack.IDLE &&
                     !isBusy() &&
-                    !isLoadingConversation &&
-                    !etInput.isEnabled
+                    !isLoadingConversation
                 ) {
-                    enableInput(true)
+                    if (isActivityResumed &&
+                        pendingRestore &&
+                        ::engine.isInitialized &&
+                        engine.isReady &&
+                        MainActivityLifecycleGuard.shouldRunObserverContextSync(
+                            engineIsReady = engine.isReady,
+                            engineLoadedModelId = loadedModelId,
+                            selectedModelId = LlamaEngine.getSelectedModel(applicationContext).id,
+                            isInlineModelLoad = isInlineModelLoad,
+                            isQuietReload = isQuietReloadActive(),
+                            isDefaultModelLoad = isDefaultModelLoad,
+                            navigatingInternalActivity = navigatingInternalActivity,
+                            settingsChatSetupPending = engine.hasPendingSettingsChatSetup,
+                        )
+                    ) {
+                        restoreCurrentConversationHistory()
+                    } else if (!etInput.isEnabled) {
+                        enableInput(true)
+                    }
                 }
             }
         }
@@ -1140,15 +1157,22 @@ class MainActivity : AppCompatActivity() {
                 withContext(Dispatchers.Main) { refreshConversationList() }
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: DualStackBusyException) {
+                Log.i(TAG, "Deferring conversation history restore while image stack is busy: ${e.message}")
+                withContext(NonCancellable + Dispatchers.Main) {
+                    if (currentConversationId == id) {
+                        pendingRestore = true
+                    }
+                }
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to restore conversation history", e)
             } finally {
                 withContext(NonCancellable + Dispatchers.Main) {
-                    if (contextRefreshJob === selfJob &&
-                        engine.isReady &&
-                        generationJob?.isActive != true
-                    ) {
-                        enableInput(true)
+                    if (contextRefreshJob === selfJob) {
+                        contextRefreshJob = null
+                        if (engine.isReady && !isBusy()) {
+                            enableInput(true)
+                        }
                     }
                 }
             }
@@ -1195,16 +1219,18 @@ class MainActivity : AppCompatActivity() {
                 CriticalLog.log("chat", "context cleared and system prompt re-applied")
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: DualStackBusyException) {
+                Log.i(TAG, "Deferring clearContext while image stack is busy: ${e.message}")
             } catch (e: Exception) {
                 Log.w(TAG, "clearContext failed", e)
                 CriticalLog.log("chat", "clearContext failed: ${e.javaClass.simpleName}")
             } finally {
                 withContext(NonCancellable + Dispatchers.Main) {
-                    if (contextRefreshJob === selfJob &&
-                        engine.isReady &&
-                        generationJob?.isActive != true
-                    ) {
-                        enableInput(true)
+                    if (contextRefreshJob === selfJob) {
+                        contextRefreshJob = null
+                        if (engine.isReady && !isBusy()) {
+                            enableInput(true)
+                        }
                     }
                 }
             }
@@ -1564,6 +1590,18 @@ class MainActivity : AppCompatActivity() {
                     clearChatUI()
                     persistCurrentConversation()
                     Toast.makeText(this@MainActivity, R.string.clear_chat_toast, Toast.LENGTH_SHORT).show()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: DualStackBusyException) {
+                Log.i(TAG, "clearChat deferred while image stack is busy: ${e.message}")
+                withContext(Dispatchers.Main) {
+                    val msg = if (ImageLocalApiController.isBusy) {
+                        getString(R.string.image_api_busy_interactive_conflict)
+                    } else {
+                        getString(R.string.chat_image_busy_conflict)
+                    }
+                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Error clearing context", e)
@@ -3622,11 +3660,10 @@ class MainActivity : AppCompatActivity() {
         if (::imageApiStatusCapsule.isInitialized) {
             imageApiStatusCapsule.dismissDialogs()
         }
-        // Never let the image stack go away underneath a running draw or live Image API server;
-        // the job outlives this Activity and finishes on the native thread it owns.
-        val imageBusy = isImageJobActive() ||
-            imageStackCoordinator.isGenerating ||
-            ImageLocalApiController.isRunning
+        // Never let the image stack go away underneath a running draw, active
+        // HTP0 IMAGE lease, or live Image API server; the job outlives this
+        // Activity and finishes on the native thread it owns.
+        val imageBusy = isImageStackBusy() || ImageLocalApiController.isRunning
         if (imageBusy) {
             CriticalLog.log("image", "onDestroy during image generation or Image API: keeping the engine alive")
         } else {

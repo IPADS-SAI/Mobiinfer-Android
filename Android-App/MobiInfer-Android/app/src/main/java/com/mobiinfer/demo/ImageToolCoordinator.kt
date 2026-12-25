@@ -131,8 +131,12 @@ internal class ImageToolCoordinator(
         val previous = messages.firstOrNull { it.id == itemId } as? ChatMessage.ImageResult ?: return
         val ctx = activity.applicationContext
         val model = LlamaEngine.getSelectedModel(ctx)
-        if (imageJob?.isActive == true) {
-            Toast.makeText(activity, R.string.image_generating, Toast.LENGTH_SHORT).show()
+        if (isImageGenerationBusy()) {
+            Toast.makeText(
+                activity,
+                if (ImageLocalApiController.isBusy) R.string.image_api_busy_interactive_conflict else R.string.image_generating,
+                Toast.LENGTH_SHORT,
+            ).show()
             return
         }
         val fresh = imageStackCoordinator.currentImageRequest(previous.prompt, model)
@@ -141,6 +145,13 @@ internal class ImageToolCoordinator(
             fresh.copy(seed = ImageStackLifecycleCoordinator.newSeedDistinctFrom(previous.seedUsed)),
         )
     }
+
+    private fun isImageGenerationBusy(): Boolean =
+        imageJob?.isActive == true ||
+            imageStackCoordinator.isGenerating ||
+            ImageLocalApiController.isBusy ||
+            ImageLocalApiController.isInteractiveEngineActive() ||
+            DualStackArbitrator.isImageActive
 
     fun beginImageGeneration(
         prompt: String,
@@ -156,8 +167,12 @@ internal class ImageToolCoordinator(
             Toast.makeText(activity, R.string.toast_please_wait_model, Toast.LENGTH_SHORT).show()
             return
         }
-        if (imageJob?.isActive == true) {
-            Toast.makeText(activity, R.string.image_generating, Toast.LENGTH_SHORT).show()
+        if (isImageGenerationBusy()) {
+            Toast.makeText(
+                activity,
+                if (ImageLocalApiController.isBusy) R.string.image_api_busy_interactive_conflict else R.string.image_generating,
+                Toast.LENGTH_SHORT,
+            ).show()
             return
         }
 

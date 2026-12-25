@@ -55,10 +55,19 @@ internal class ImageStackLifecycleCoordinator(
 ) {
     var imageEngine: ImageEngine? = null
         private set
-    var isImageModelLoaded: Boolean = false
-        private set
-    var loadedImageModelId: String? = null
-        private set
+
+    val isImageModelLoaded: Boolean
+        get() {
+            val live = imageEngine?.takeUnless { it.isDestroyed } ?: ImageEngine.getInstanceOrNull()
+            return live?.isLoaded == true
+        }
+
+    val loadedImageModelId: String?
+        get() {
+            val live = imageEngine?.takeUnless { it.isDestroyed } ?: ImageEngine.getInstanceOrNull()
+            return if (live != null && live.isLoaded) live.loadedSession?.modelId else null
+        }
+
     var lastImageStartAt: Long = 0L
         private set
     @Volatile
@@ -97,27 +106,26 @@ internal class ImageStackLifecycleCoordinator(
     }
 
     /**
-     * Drops the image stack. Deferred while a draw is running to avoid UAF
-     * on the active native generation thread.
+     * Drops the image stack. Deferred while a draw or active HTP0 IMAGE lease
+     * is running to avoid UAF on the active native generation thread.
      */
     fun releaseImageEngine() {
         if (isImageJobActive() ||
             imageEngine?.isGenerating == true ||
             ImageLocalApiController.isRunning ||
-            ImageLocalApiController.isBusy
+            ImageLocalApiController.isBusy ||
+            ImageLocalApiController.isInteractiveEngineActive() ||
+            DualStackArbitrator.isImageActive
         ) {
-            CriticalLog.log("image", "release deferred: a draw or Image API server is still running")
+            CriticalLog.log("image", "release deferred: a draw, HTP lease, or Image API server is still running")
             pendingImageRelease = true
             return
         }
         pendingImageRelease = false
         val destroyed = imageEngine
         imageEngine = null
-        isImageModelLoaded = false
-        loadedImageModelId = null
         if (destroyed != null) {
-            DualStackArbitrator.markImageTeardownQueued()
-            destroyed.destroy()
+            DualStackArbitrator.destroyImageEngineAsync(destroyed)
         }
         ImageLocalApiController.syncLoadedModelState()
     }
@@ -125,7 +133,15 @@ internal class ImageStackLifecycleCoordinator(
     /** Runs a release that was deferred while a draw was in flight. */
     fun releaseImageEngineIfPending() {
         if (!pendingImageRelease) return
-        if (isImageJobActive() || imageEngine?.isGenerating == true || ImageLocalApiController.isBusy) return
+        if (isImageJobActive() ||
+            imageEngine?.isGenerating == true ||
+            ImageLocalApiController.isRunning ||
+            ImageLocalApiController.isBusy ||
+            ImageLocalApiController.isInteractiveEngineActive() ||
+            DualStackArbitrator.isImageActive
+        ) {
+            return
+        }
         CriticalLog.log("image", "running the deferred engine release")
         releaseImageEngine()
     }
@@ -133,15 +149,15 @@ internal class ImageStackLifecycleCoordinator(
     /** Releases the native image context after a tool-triggered draw before chat reload. */
     suspend fun releaseLoadedContextForToolReload(engine: ImageEngine?) {
         try {
-            withContext(NonCancellable) { engine?.destroyIfLoaded() }
+            val released = DualStackArbitrator.releaseIdleImageEngineIfUnowned(engine)
+            if (!released && engine?.isLoaded == true && !engine.isDestroyed) {
+                CriticalLog.log("image", "skipping tool-reload image release: image stack is actively owned")
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.w(TAG, "Failed to release image context before chat reload", e)
         }
-        isImageModelLoaded = false
-        loadedImageModelId = null
-        ImageLocalApiController.syncLoadedModelState()
     }
 
     sealed class PreparedExecutionResult<out T> {
@@ -288,8 +304,6 @@ internal class ImageStackLifecycleCoordinator(
             engine.destroyIfLoaded()
             ImageLocalApiController.syncLoadedModelState()
         }
-        isImageModelLoaded = false
-        loadedImageModelId = null
 
         CriticalLog.log(
             "image",
@@ -317,8 +331,6 @@ internal class ImageStackLifecycleCoordinator(
                 "native heap ${nativeHeapMb()} MB" + (engine.lastError?.let { ", error=$it" } ?: ""),
         )
         if (ok) {
-            isImageModelLoaded = true
-            loadedImageModelId = imageModel.id
             ImageLocalApiController.syncLoadedModelState()
         } else {
             Log.e(TAG, "Image model load failed: ${engine.lastError}")
@@ -473,17 +485,6 @@ internal class ImageStackLifecycleCoordinator(
     enum class DownloadOutcome { Progress, Done, Paused, Aborted }
 
     companion object {
-        internal suspend fun prepareChatForImage(
-            needsRelease: Boolean,
-            release: suspend () -> Boolean,
-            onReleased: () -> Unit,
-        ): Boolean {
-            if (!needsRelease) return true
-            if (!release()) return false
-            onReleased()
-            return true
-        }
-
         private const val TAG = "ImageStackLifecycle"
         internal const val PRUNE_GRACE_MS = 5 * 60_000L
         private const val CHAT_DRAIN_TIMEOUT_MS = 5_000L

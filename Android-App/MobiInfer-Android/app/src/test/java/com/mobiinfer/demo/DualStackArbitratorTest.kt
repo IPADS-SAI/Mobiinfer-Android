@@ -422,7 +422,7 @@ class DualStackArbitratorTest {
         val events = Collections.synchronizedList(mutableListOf<String>())
 
         // Queue async ImageEngine.destroy() teardown -> first LLM call drains barrier once, second does not.
-        lease.markImageTeardownQueued()
+        lease.destroyImageEngineAsync { events.add("enqueue-destroy") }
         assertTrue(lease.hasPendingImageTeardown())
 
         lease.withLlmLease(
@@ -437,7 +437,7 @@ class DualStackArbitratorTest {
             },
         ) {
             events.add("outer-llm")
-            // Nested LLM lease (models prepareLocalApiModel -> loadModel).
+            // Nested LLM lease (models prepareLocalApiModel -> loadModel after image was already released/drained).
             lease.withLlmLease(
                 isTargetLlmMoe = true,
                 memAvailableBytes = { 16L * gib },
@@ -455,7 +455,7 @@ class DualStackArbitratorTest {
         assertEquals(DualStackArbitrator.ActiveStack.IDLE, lease.activeStackFlow.value)
         assertFalse(lease.hasPendingImageTeardown())
         assertEquals(1, drains.get())
-        assertEquals(listOf("drain", "outer-llm", "inner-llm"), events.toList())
+        assertEquals(listOf("enqueue-destroy", "drain", "outer-llm", "inner-llm"), events.toList())
 
         // Verify FlowCollector.emit inside withLlmLease + flowOn(singleThreadDispatcher) preserves coroutine context.
         val executor = Executors.newSingleThreadExecutor()
@@ -512,6 +512,302 @@ class DualStackArbitratorTest {
         releaseLlm.complete(Unit)
         llmJob.join()
         assertTrue(waiter.await())
+    }
+
+    @Test
+    fun concurrentLlmEscalationCannotBypassImageReleaseOrTeardownDrain() = runBlocking {
+        val lease = DualStackArbitrator.LeaseEngine()
+        val denseEntered = CompletableDeferred<Unit>()
+        val allowDenseFinish = CompletableDeferred<Unit>()
+        val imageLoaded = AtomicBoolean(true)
+
+        // 1. Dense chat holds llmLeases=1 while warm ImageEngine remains resident (>= 4 GiB free).
+        val denseJob = launch(Dispatchers.Default) {
+            lease.withLlmLease(
+                isTargetLlmMoe = false,
+                exposingExternalApi = false,
+                memAvailableBytes = { 8L * gib },
+                isExternalImageBusy = { false },
+                isImageLoaded = { imageLoaded.get() },
+                releaseIdleImage = { throw AssertionError("Dense chat with 8 GiB must not release image") },
+                drainImageTeardown = {},
+            ) {
+                denseEntered.complete(Unit)
+                allowDenseFinish.await()
+            }
+        }
+        denseEntered.await()
+        assertEquals(1, lease.snapshot().llmLeases)
+
+        // 2. Concurrent MoE loadModel MUST NOT bypass image release via llmLeases > 0 fast path.
+        try {
+            lease.withLlmLease(
+                isTargetLlmMoe = true,
+                exposingExternalApi = false,
+                memAvailableBytes = { 16L * gib },
+                isExternalImageBusy = { false },
+                isImageLoaded = { imageLoaded.get() },
+                releaseIdleImage = { throw AssertionError("Must not evict while another LLM lease is active") },
+                drainImageTeardown = {},
+            ) {
+                fail("MoE load must not bypass warm ImageEngine release while dense turn holds llmLeases=1")
+            }
+            fail("Expected DualStackBusyException")
+        } catch (e: DualStackBusyException) {
+            assertEquals(DualStackBusyException.Reason.LLM_GENERATION_ACTIVE, e.reason)
+        }
+
+        // 3. Concurrent :8080 startLocalApi MUST NOT bypass image release either.
+        try {
+            lease.withLlmLease(
+                isTargetLlmMoe = false,
+                exposingExternalApi = true,
+                memAvailableBytes = { 16L * gib },
+                isExternalImageBusy = { false },
+                isImageLoaded = { imageLoaded.get() },
+                releaseIdleImage = { throw AssertionError("Must not evict while another LLM lease is active") },
+                drainImageTeardown = {},
+            ) {
+                fail("External API bind must not bypass warm ImageEngine release")
+            }
+            fail("Expected DualStackBusyException")
+        } catch (e: DualStackBusyException) {
+            assertEquals(DualStackBusyException.Reason.LLM_GENERATION_ACTIVE, e.reason)
+        }
+
+        // 4. Queuing an async ImageEngine.destroy() while llmLeases=1 prevents new LLM entries from bypassing drain.
+        lease.destroyImageEngineAsync { imageLoaded.set(false) }
+        try {
+            lease.withLlmLease(
+                isTargetLlmMoe = false,
+                exposingExternalApi = false,
+                memAvailableBytes = { 16L * gib },
+                isExternalImageBusy = { false },
+                isImageLoaded = { false },
+                releaseIdleImage = {},
+                drainImageTeardown = { throw AssertionError("Must not enter transition while llmLeases > 0") },
+            ) {
+                fail("Pending async teardown must not be bypassed while llmLeases=1")
+            }
+            fail("Expected DualStackBusyException")
+        } catch (e: DualStackBusyException) {
+            assertEquals(DualStackBusyException.Reason.LLM_GENERATION_ACTIVE, e.reason)
+        }
+
+        allowDenseFinish.complete(Unit)
+        denseJob.join()
+        assertEquals(DualStackArbitrator.ActiveStack.IDLE, lease.activeStackFlow.value)
+        assertTrue(lease.hasPendingImageTeardown())
+    }
+
+    @Test
+    fun opportunisticPrewarmHoldsLlmLeaseAndNeverEvictsWarmImage() = runBlocking {
+        val lease = DualStackArbitrator.LeaseEngine()
+        val releaseCalls = AtomicInteger(0)
+
+        // With allowImageEviction=false and warm ImageEngine loaded -> skips without evicting image.
+        try {
+            lease.withLlmLease(
+                isTargetLlmMoe = true,
+                allowImageEviction = false,
+                memAvailableBytes = { 16L * gib },
+                isExternalImageBusy = { false },
+                isImageLoaded = { true },
+                releaseIdleImage = { releaseCalls.incrementAndGet() },
+                drainImageTeardown = {},
+            ) {
+                fail("Opportunistic prewarm must not run alongside warm ImageEngine")
+            }
+            fail("Expected DualStackBusyException")
+        } catch (e: DualStackBusyException) {
+            assertEquals(DualStackBusyException.Reason.IMAGE_GENERATION_ACTIVE, e.reason)
+        }
+        assertEquals(0, releaseCalls.get())
+
+        // When no image is loaded, prewarm acquires LLM lease and blocks concurrent :8081 Image API draws.
+        val prewarmEntered = CompletableDeferred<Unit>()
+        val allowPrewarmFinish = CompletableDeferred<Unit>()
+        val prewarmJob = launch(Dispatchers.Default) {
+            lease.withLlmLease(
+                isTargetLlmMoe = true,
+                allowImageEviction = false,
+                memAvailableBytes = { 16L * gib },
+                isExternalImageBusy = { false },
+                isImageLoaded = { false },
+                releaseIdleImage = {},
+                drainImageTeardown = {},
+            ) {
+                prewarmEntered.complete(Unit)
+                allowPrewarmFinish.await()
+            }
+        }
+        prewarmEntered.await()
+        assertTrue(lease.isLlmActive)
+
+        var busyReason: DualStackBusyException.Reason? = null
+        try {
+            lease.withImageLease(
+                evaluateAdmission = { DualStackArbitrator.ImageAdmissionAction.PROCEED },
+                unloadLlm = { true },
+                onBusy = { reason ->
+                    busyReason = reason
+                    throw DualStackBusyException(reason, "busy")
+                },
+                onUnloadFailed = { throw AssertionError("unexpected") },
+            ) {
+                fail("Image API must not overlap active vision mmproj prewarm")
+            }
+            fail("Expected DualStackBusyException")
+        } catch (_: DualStackBusyException) {
+            assertEquals(DualStackBusyException.Reason.LLM_GENERATION_ACTIVE, busyReason)
+        }
+
+        allowPrewarmFinish.complete(Unit)
+        prewarmJob.join()
+        assertEquals(DualStackArbitrator.ActiveStack.IDLE, lease.activeStackFlow.value)
+    }
+
+    @Test
+    fun destroyImageEngineAsyncClosesBidirectionalEnqueueRaceAndReleaseIfUnownedGuardsActiveImage() = runBlocking {
+        val lease = DualStackArbitrator.LeaseEngine()
+        val destroyEntered = CompletableDeferred<Unit>()
+        val allowDestroyEnqueueFinish = CompletableDeferred<Unit>()
+        val events = Collections.synchronizedList(mutableListOf<String>())
+
+        // 1. Thread A is mid-way through destroyImageEngineAsync (before freeNative() is enqueued).
+        val destroyJob = launch(Dispatchers.Default) {
+            lease.destroyImageEngineAsync {
+                events.add("destroy-begin")
+                destroyEntered.complete(Unit)
+                runBlocking { allowDestroyEnqueueFinish.await() }
+                events.add("destroy-enqueued")
+            }
+        }
+        destroyEntered.await()
+        assertTrue("Active destroy enqueue must mark image active", lease.isImageActive)
+        assertEquals(DualStackArbitrator.ActiveStack.TRANSITIONING, lease.activeStackFlow.value)
+
+        // 2. Concurrent LLM cannot slip past drainImageTeardown before destroy() finishes enqueuing.
+        try {
+            lease.withLlmLease(
+                isTargetLlmMoe = true,
+                memAvailableBytes = { 16L * gib },
+                isExternalImageBusy = { false },
+                isImageLoaded = { false },
+                releaseIdleImage = {},
+                drainImageTeardown = { events.add("premature-drain") },
+            ) {
+                events.add("premature-llm")
+            }
+            fail("Expected DualStackBusyException while destroyImageEngineAsync is enqueuing")
+        } catch (e: DualStackBusyException) {
+            assertEquals(DualStackBusyException.Reason.IMAGE_GENERATION_ACTIVE, e.reason)
+        }
+
+        // 3. Once destroy() returns, pendingTeardown is atomically visible and next LLM drains after enqueue.
+        allowDestroyEnqueueFinish.complete(Unit)
+        destroyJob.join()
+        assertFalse(lease.isImageActive)
+        assertTrue(lease.hasPendingImageTeardown())
+
+        lease.withLlmLease(
+            isTargetLlmMoe = true,
+            memAvailableBytes = { 16L * gib },
+            isExternalImageBusy = { false },
+            isImageLoaded = { false },
+            releaseIdleImage = {},
+            drainImageTeardown = { events.add("post-enqueue-drain") },
+        ) {
+            events.add("llm-run")
+        }
+        assertEquals(
+            listOf("destroy-begin", "destroy-enqueued", "post-enqueue-drain", "llm-run"),
+            events.toList(),
+        )
+
+        // 4. releaseIdleImageIfUnowned MUST skip while an IMAGE lease is active (protects :8081 draw).
+        val imageEntered = CompletableDeferred<Unit>()
+        val allowImageDone = CompletableDeferred<Unit>()
+        val imageJob = launch(Dispatchers.Default) {
+            lease.withImageLease(
+                evaluateAdmission = { DualStackArbitrator.ImageAdmissionAction.PROCEED },
+                unloadLlm = { true },
+                onBusy = { throw AssertionError("unexpected busy") },
+                onUnloadFailed = { throw AssertionError("unexpected fail") },
+            ) {
+                imageEntered.complete(Unit)
+                allowImageDone.await()
+            }
+        }
+        imageEntered.await()
+        val releasedWhileBusy = lease.releaseIdleImageIfUnowned(
+            isExternalImageBusy = { false },
+            release = { throw AssertionError("Must not free ImageEngine while IMAGE lease is active") },
+        )
+        assertFalse(releasedWhileBusy)
+        allowImageDone.complete(Unit)
+        imageJob.join()
+
+        // 5. Once unowned, releaseIdleImageIfUnowned executes under TRANSITIONING (blocking concurrent image API).
+        val relEntered = CompletableDeferred<Unit>()
+        val allowRelFinish = CompletableDeferred<Unit>()
+        val relJob = async(Dispatchers.Default) {
+            lease.releaseIdleImageIfUnowned(
+                isExternalImageBusy = { false },
+                release = {
+                    relEntered.complete(Unit)
+                    allowRelFinish.await()
+                },
+            )
+        }
+        relEntered.await()
+        assertEquals(DualStackArbitrator.ActiveStack.TRANSITIONING, lease.activeStackFlow.value)
+        try {
+            lease.withImageLease(
+                evaluateAdmission = { DualStackArbitrator.ImageAdmissionAction.PROCEED },
+                unloadLlm = { true },
+                onBusy = { reason -> throw DualStackBusyException(reason, "busy") },
+                onUnloadFailed = { throw AssertionError("unexpected") },
+            ) {
+                fail("Image API must not slip in during releaseIdleImageIfUnowned")
+            }
+            fail("Expected DualStackBusyException")
+        } catch (_: DualStackBusyException) {
+            // Expected.
+        }
+        allowRelFinish.complete(Unit)
+        assertTrue(relJob.await())
+        assertEquals(DualStackArbitrator.ActiveStack.IDLE, lease.activeStackFlow.value)
+    }
+
+    @Test
+    fun memAvailableProbeRunsOutsideArbitratorLock() = runBlocking {
+        val lease = DualStackArbitrator.LeaseEngine()
+        val probeEntered = CompletableDeferred<Unit>()
+        val allowProbeFinish = CompletableDeferred<Unit>()
+
+        val llmJob = launch(Dispatchers.Default) {
+            lease.withLlmLease(
+                isTargetLlmMoe = false,
+                memAvailableBytes = {
+                    probeEntered.complete(Unit)
+                    runBlocking { allowProbeFinish.await() }
+                    8L * gib
+                },
+                isExternalImageBusy = { false },
+                isImageLoaded = { true },
+                releaseIdleImage = {},
+                drainImageTeardown = {},
+            ) {
+                Unit
+            }
+        }
+        probeEntered.await()
+        // If `memAvailableBytes()` held `lock`, calling `lease.snapshot()` from another thread would deadlock here.
+        val snap = async(Dispatchers.IO) { lease.snapshot() }.await()
+        assertEquals(DualStackArbitrator.ActiveStack.IDLE, snap.activeStack)
+        allowProbeFinish.complete(Unit)
+        llmJob.join()
     }
 
     @Test
