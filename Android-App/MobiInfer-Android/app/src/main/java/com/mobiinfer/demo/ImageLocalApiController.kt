@@ -523,6 +523,7 @@ object ImageLocalApiController {
                 return
             }
             val interactiveOwns = isInteractiveEngineActive() ||
+                DualStackArbitrator.isImageActive ||
                 engine.isGenerating ||
                 engine.state.value is ImageState.LoadingModel
             if (interactiveOwns) {
@@ -536,8 +537,8 @@ object ImageLocalApiController {
                 if (expectedEpoch != null && serverEpoch.get() != expectedEpoch) {
                     return
                 }
-                if (!engine.isDestroyed && !isInteractiveEngineActive()) {
-                    engine.destroy()
+                if (!engine.isDestroyed && !isInteractiveEngineActive() && !DualStackArbitrator.isImageActive) {
+                    DualStackArbitrator.destroyImageEngineAsync(engine)
                 }
                 syncLoadedModelState()
                 CriticalLog.log("image-api", "Released warm ImageEngine")
@@ -668,196 +669,257 @@ object ImageLocalApiController {
                 )
             }
 
-            var loadMs = 0L
-            if (!engine.canReuse(session)) {
-                enforceMemoryCoexistenceGuard()
-
-                if (engine.isLoaded) {
-                    engine.destroyIfLoaded()
-                    _runningInfo.updateForImageApiEpoch(epoch) { it.copy(loadedModelId = null) }
-                }
-
-                val loadStartMs = SystemClock.elapsedRealtime()
-                val ok = engine.loadModel(session)
-                loadMs = SystemClock.elapsedRealtime() - loadStartMs
-                if (!ok) {
-                    RuntimeLogBuffer.log("image-api", "Model load failed (${model.id})")
-                    throw ImageLocalApiServer.HttpError(
-                        statusCode = 500,
-                        errorType = "server_error",
-                        errorCode = "model_load_failed",
-                        message = "Failed to load the image model.",
-                    )
-                }
-                RuntimeLogBuffer.log("image-api", "Loaded ${model.id} in $loadMs ms")
-            }
-            _runningInfo.updateForImageApiEpoch(epoch) { it.copy(loadedModelId = model.id) }
-
-            val tmpDir = File(appContext.cacheDir, TMP_SUBDIR).apply { mkdirs() }
-            val outFile = File(tmpDir, "gen_${UUID.randomUUID()}.png")
-            val listenerToken = nextListenerToken.decrementAndGet()
-            var samplingStartMs = 0L
-            var decodeStartMs = 0L
-            val stepTimesMs = ArrayList<Double>(request.steps)
-
-            val timingListener = object : ImageEngine.ProgressListener {
-                override fun onStep(
-                    samplePass: Int,
-                    stage: Int,
-                    step: Int,
-                    steps: Int,
-                    elapsedMs: Double,
-                ): Boolean {
-                    val now = SystemClock.elapsedRealtime()
-                    when (stage) {
-                        ImageEngine.STAGE_SAMPLING -> {
-                            if (samplingStartMs == 0L) samplingStartMs = now
-                            if (step > 0 && elapsedMs > 0.0) {
-                                synchronized(stepTimesMs) { stepTimesMs.add(elapsedMs) }
-                            }
-                        }
-                        ImageEngine.STAGE_DECODING -> {
-                            if (decodeStartMs == 0L) decodeStartMs = now
-                        }
-                    }
-                    return true
-                }
-
-                override fun onPreview(
-                    samplePass: Int,
-                    step: Int,
-                    width: Int,
-                    height: Int,
-                    rgb: ByteArray,
-                ) = Unit
-            }
-
-            engine.setProgressListener(listenerToken, timingListener)
-            try {
-                val usedSeed = try {
-                    engine.generate(
-                        prompt = request.prompt,
-                        negativePrompt = request.negativePrompt,
+            return DualStackArbitrator.withImageLease(
+                evaluateAdmission = {
+                    evaluateMemoryCoexistenceDecision(
+                        model = model,
                         width = request.width,
                         height = request.height,
-                        steps = request.steps,
-                        cfg = request.cfgScale,
-                        seed = request.seed,
-                        outputPath = outFile.absolutePath,
+                        imageAlreadyWarm = engine.canReuse(session),
                     )
-                } finally {
-                    engine.setProgressListener(listenerToken, null)
-                }
-
-                if (usedSeed == null || !outFile.isFile || outFile.length() <= 0L) {
-                    RuntimeLogBuffer.log("image-api", "Generation failed (${model.id})")
-                    throw ImageLocalApiServer.HttpError(
-                        statusCode = 500,
-                        errorType = "server_error",
-                        errorCode = "generation_failed",
-                        message = "Image generation failed.",
-                    )
-                }
-
-                val pngBytes = outFile.readBytes()
-                val now = SystemClock.elapsedRealtime()
-                val totalMs = now - totalStartMs
-                val encodeMs = engine.encodeMs.takeIf { it > 0L }
-                val decodeMs = engine.decodeMs.takeIf { it > 0L }
-                    ?: decodeStartMs.takeIf { it > 0L }?.let { (now - it).coerceAtLeast(1L) }
-                val capturedSteps = synchronized(stepTimesMs) { stepTimesMs.toList() }
-                val diffusionTotalMs = when {
-                    samplingStartMs > 0L && decodeStartMs > samplingStartMs ->
-                        decodeStartMs - samplingStartMs
-                    capturedSteps.isNotEmpty() -> capturedSteps.sum().toLong()
-                    else -> null
-                }
-                val msPerStep = if (diffusionTotalMs != null && request.steps > 0) {
-                    diffusionTotalMs.toDouble() / request.steps
-                } else {
-                    null
-                }
-                val steadyMsPerStep = when {
-                    capturedSteps.size >= 2 -> capturedSteps.drop(1).average()
-                    capturedSteps.size == 1 -> capturedSteps[0]
-                    else -> null
-                }
-
-                RuntimeLogBuffer.log(
-                    "image-api",
-                    "Generated ${request.width}x${request.height} (${model.id}, steps=${request.steps}, seed=$usedSeed) in $totalMs ms (${pngBytes.size / 1024} KiB)",
-                )
-
-                return ImageLocalApiServer.GenerationResult(
-                    pngBytes = pngBytes,
-                    seedUsed = usedSeed,
-                    modelId = model.id,
-                    width = request.width,
-                    height = request.height,
-                    timings = ImageLocalApiServer.GenerationTimings(
-                        loadMs = loadMs,
-                        textEncodeMs = encodeMs,
-                        diffusionTotalMs = diffusionTotalMs,
-                        steps = request.steps,
-                        diffusionMsPerStep = msPerStep,
-                        diffusionSteadyMsPerStep = steadyMsPerStep,
-                        vaeDecodeMs = decodeMs,
-                        totalMs = totalMs,
-                    ),
-                )
-            } finally {
-                runCatchingNonCancellation { outFile.delete() }
-            }
-        }
-
-        private suspend fun enforceMemoryCoexistenceGuard() {
-            val llama = LlamaEngine.getInstanceOrNull() ?: return
-            val state = llama.state.value
-            val llamaLoaded = LlamaEngine.loadedModelId != null ||
-                state is LlamaState.ModelReady ||
-                state is LlamaState.LoadingModel ||
-                state is LlamaState.ProcessingSystemPrompt ||
-                state is LlamaState.PrefillingImage ||
-                state is LlamaState.ProcessingUserPrompt ||
-                state is LlamaState.Generating ||
-                state is LlamaState.UnloadingModel
-            if (!llamaLoaded) return
-
-            val llamaBusy = state is LlamaState.LoadingModel ||
-                state is LlamaState.ProcessingSystemPrompt ||
-                state is LlamaState.PrefillingImage ||
-                state is LlamaState.ProcessingUserPrompt ||
-                state is LlamaState.Generating ||
-                state is LlamaState.UnloadingModel ||
-                llama.localApiRunningInfoFlow.value.externalBusy
-
-            val memAvailBytes = readMemAvailableBytes(appContext)
-            val memAvailMb = memAvailBytes / (1024L * 1024L)
-            when (ImageApiMemoryGuard.decide(memAvailBytes, llamaLoaded = true, llamaBusy = llamaBusy)) {
-                ImageApiMemoryGuard.Action.PROCEED -> {
-                    CriticalLog.log("image-api", "MemAvailable=${memAvailMb} MB >= 5.5 GiB; keeping chat LLM loaded")
-                }
-                ImageApiMemoryGuard.Action.REJECT_LLM_BUSY -> {
-                    CriticalLog.log("image-api", "Rejecting image load (503): chat LLM busy and MemAvailable=${memAvailMb} MB < 5.5 GiB")
+                },
+                unloadLlm = {
+                    val llama = LlamaEngine.getInstanceOrNull()
+                    if (llama == null) {
+                        true
+                    } else {
+                        Log.i(TAG, "Unloading idle chat LLM before ImageEngine execution")
+                        RuntimeLogBuffer.log("image-api", "Unloading idle chat LLM before image generation")
+                        CriticalLog.log("image-api", "Unloading idle chat LLM before ImageEngine execution")
+                        ChatModelRelease.forImage(llama, cancelGenerationFirst = false)
+                    }
+                },
+                onLlmUnloaded = {
+                    try {
+                        System.gc()
+                        Runtime.getRuntime().gc()
+                    } catch (_: Exception) {
+                    }
+                },
+                onBusy = { reason ->
+                    if (reason == DualStackBusyException.Reason.IMAGE_GENERATION_ACTIVE) {
+                        CriticalLog.log("image-api", "Rejecting image request (503): another image draw is active")
+                        throw ImageLocalApiServer.HttpError(
+                            statusCode = 503,
+                            errorType = "server_error",
+                            errorCode = "engine_busy",
+                            message = "Image generation is already in progress. Please retry shortly.",
+                            retryAfterSeconds = ImageLocalApiServer.RETRY_AFTER_SECONDS,
+                        )
+                    }
+                    CriticalLog.log("image-api", "Rejecting image request (503): chat LLM is actively busy ($reason)")
                     throw ImageLocalApiServer.HttpError(
                         statusCode = 503,
                         errorType = "server_error",
                         errorCode = "llm_busy",
-                        message = "Chat model is actively generating and available memory is below 5.5 GiB. Please retry shortly.",
+                        message = "Chat model is actively generating. Please retry shortly.",
                         retryAfterSeconds = ImageLocalApiServer.RETRY_AFTER_SECONDS,
                     )
+                },
+                onUnloadFailed = {
+                    ImageApiMemoryGuard.requireReleased(false)
+                    error("unreachable")
+                },
+            ) {
+                var loadMs = 0L
+                if (!engine.canReuse(session)) {
+                    if (engine.isLoaded) {
+                        engine.destroyIfLoaded()
+                        _runningInfo.updateForImageApiEpoch(epoch) { it.copy(loadedModelId = null) }
+                    }
+
+                    val loadStartMs = SystemClock.elapsedRealtime()
+                    val ok = engine.loadModel(session)
+                    loadMs = SystemClock.elapsedRealtime() - loadStartMs
+                    if (!ok) {
+                        RuntimeLogBuffer.log("image-api", "Model load failed (${model.id})")
+                        throw ImageLocalApiServer.HttpError(
+                            statusCode = 500,
+                            errorType = "server_error",
+                            errorCode = "model_load_failed",
+                            message = "Failed to load the image model.",
+                        )
+                    }
+                    RuntimeLogBuffer.log("image-api", "Loaded ${model.id} in $loadMs ms")
+                }
+                _runningInfo.updateForImageApiEpoch(epoch) { it.copy(loadedModelId = model.id) }
+
+                val tmpDir = File(appContext.cacheDir, TMP_SUBDIR).apply { mkdirs() }
+                val outFile = File(tmpDir, "gen_${UUID.randomUUID()}.png")
+                val listenerToken = nextListenerToken.decrementAndGet()
+                var samplingStartMs = 0L
+                var decodeStartMs = 0L
+                val stepTimesMs = ArrayList<Double>(request.steps)
+
+                val timingListener = object : ImageEngine.ProgressListener {
+                    override fun onStep(
+                        samplePass: Int,
+                        stage: Int,
+                        step: Int,
+                        steps: Int,
+                        elapsedMs: Double,
+                    ): Boolean {
+                        val now = SystemClock.elapsedRealtime()
+                        when (stage) {
+                            ImageEngine.STAGE_SAMPLING -> {
+                                if (samplingStartMs == 0L) samplingStartMs = now
+                                if (step > 0 && elapsedMs > 0.0) {
+                                    synchronized(stepTimesMs) { stepTimesMs.add(elapsedMs) }
+                                }
+                            }
+                            ImageEngine.STAGE_DECODING -> {
+                                if (decodeStartMs == 0L) decodeStartMs = now
+                            }
+                        }
+                        return true
+                    }
+
+                    override fun onPreview(
+                        samplePass: Int,
+                        step: Int,
+                        width: Int,
+                        height: Int,
+                        rgb: ByteArray,
+                    ) = Unit
+                }
+
+                engine.setProgressListener(listenerToken, timingListener)
+                try {
+                    val usedSeed = try {
+                        engine.generate(
+                            prompt = request.prompt,
+                            negativePrompt = request.negativePrompt,
+                            width = request.width,
+                            height = request.height,
+                            steps = request.steps,
+                            cfg = request.cfgScale,
+                            seed = request.seed,
+                            outputPath = outFile.absolutePath,
+                        )
+                    } finally {
+                        engine.setProgressListener(listenerToken, null)
+                    }
+
+                    if (usedSeed == null || !outFile.isFile || outFile.length() <= 0L) {
+                        RuntimeLogBuffer.log("image-api", "Generation failed (${model.id})")
+                        throw ImageLocalApiServer.HttpError(
+                            statusCode = 500,
+                            errorType = "server_error",
+                            errorCode = "generation_failed",
+                            message = "Image generation failed.",
+                        )
+                    }
+
+                    val pngBytes = outFile.readBytes()
+                    val now = SystemClock.elapsedRealtime()
+                    val totalMs = now - totalStartMs
+                    val encodeMs = engine.encodeMs.takeIf { it > 0L }
+                    val decodeMs = engine.decodeMs.takeIf { it > 0L }
+                        ?: decodeStartMs.takeIf { it > 0L }?.let { (now - it).coerceAtLeast(1L) }
+                    val capturedSteps = synchronized(stepTimesMs) { stepTimesMs.toList() }
+                    val diffusionTotalMs = when {
+                        samplingStartMs > 0L && decodeStartMs > samplingStartMs ->
+                            decodeStartMs - samplingStartMs
+                        capturedSteps.isNotEmpty() -> capturedSteps.sum().toLong()
+                        else -> null
+                    }
+                    val msPerStep = if (diffusionTotalMs != null && request.steps > 0) {
+                        diffusionTotalMs.toDouble() / request.steps
+                    } else {
+                        null
+                    }
+                    val steadyMsPerStep = when {
+                        capturedSteps.size >= 2 -> capturedSteps.drop(1).average()
+                        capturedSteps.size == 1 -> capturedSteps[0]
+                        else -> null
+                    }
+
+                    RuntimeLogBuffer.log(
+                        "image-api",
+                        "Generated ${request.width}x${request.height} (${model.id}, steps=${request.steps}, seed=$usedSeed) in $totalMs ms (${pngBytes.size / 1024} KiB)",
+                    )
+
+                    ImageLocalApiServer.GenerationResult(
+                        pngBytes = pngBytes,
+                        seedUsed = usedSeed,
+                        modelId = model.id,
+                        width = request.width,
+                        height = request.height,
+                        timings = ImageLocalApiServer.GenerationTimings(
+                            loadMs = loadMs,
+                            textEncodeMs = encodeMs,
+                            diffusionTotalMs = diffusionTotalMs,
+                            steps = request.steps,
+                            diffusionMsPerStep = msPerStep,
+                            diffusionSteadyMsPerStep = steadyMsPerStep,
+                            vaeDecodeMs = decodeMs,
+                            totalMs = totalMs,
+                        ),
+                    )
+                } finally {
+                    runCatchingNonCancellation { outFile.delete() }
+                }
+            }
+        }
+
+        private fun imageStackBytes(model: ModelInfo): Long {
+            val onDisk = File(ModelStorage.modelDirFor(appContext, model), model.ggufFileName).length() +
+                model.extraFiles.sumOf { ModelStorage.extraFilePath(appContext, it).length() }
+            return ImageStackLifecycleCoordinator.computeImageStackBytes(onDisk, model.installedBytes)
+        }
+
+        private suspend fun evaluateMemoryCoexistenceDecision(
+            model: ModelInfo,
+            width: Int,
+            height: Int,
+            imageAlreadyWarm: Boolean,
+        ): DualStackArbitrator.ImageAdmissionAction {
+            val llama = LlamaEngine.getInstanceOrNull() ?: return DualStackArbitrator.ImageAdmissionAction.PROCEED
+            val llamaLoaded = llama.isLoadedForImageArbitration()
+            val llamaBusy = llama.isActivelyBusyForImageArbitration()
+            if (!llamaLoaded && !llamaBusy) return DualStackArbitrator.ImageAdmissionAction.PROCEED
+
+            val llamaIsMoe = llama.isLoadedModelHexagonMoe
+            val llmApiExposed = llama.isLocalApiUserExposed
+            val memAvailBytes = readMemAvailableBytes(appContext)
+            val memAvailMb = memAvailBytes / (1024L * 1024L)
+            val requiredBytes = if (imageAlreadyWarm) {
+                MemoryBudget.requiredBytesForWarmImageDraw(width, height)
+            } else {
+                MemoryBudget.requiredBytesForImage(imageStackBytes(model), width, height)
+            }
+            val requiredMb = maxOf(ImageApiMemoryGuard.MIN_MEM_AVAILABLE_WITH_LLM_BYTES, requiredBytes) / (1024L * 1024L)
+            return when (
+                ImageApiMemoryGuard.decide(
+                    memAvailableBytes = memAvailBytes,
+                    llamaLoaded = llamaLoaded,
+                    llamaBusy = llamaBusy,
+                    llamaIsMoe = llamaIsMoe,
+                    llmExternalApiExposed = llmApiExposed,
+                    requiredBytes = requiredBytes,
+                )
+            ) {
+                ImageApiMemoryGuard.Action.PROCEED -> {
+                    CriticalLog.log(
+                        "image-api",
+                        "MemAvailable=${memAvailMb} MB >= ${requiredMb} MB (warm=$imageAlreadyWarm, moe=$llamaIsMoe); keeping dense chat LLM loaded",
+                    )
+                    DualStackArbitrator.ImageAdmissionAction.PROCEED
+                }
+                ImageApiMemoryGuard.Action.REJECT_LLM_BUSY -> {
+                    CriticalLog.log(
+                        "image-api",
+                        "Rejecting image request (503): chat LLM busy (MemAvailable=${memAvailMb} MB, moe=$llamaIsMoe)",
+                    )
+                    DualStackArbitrator.ImageAdmissionAction.REJECT_LLM_BUSY
                 }
                 ImageApiMemoryGuard.Action.UNLOAD_LLM_FIRST -> {
-                    Log.i(TAG, "MemAvailable=${memAvailMb} MB < 5.5 GiB; unloading idle chat LLM before loading ImageEngine")
-                    RuntimeLogBuffer.log("image-api", "Unloading idle chat LLM (MemAvailable=${memAvailMb} MB < 5.5 GiB)")
-                    CriticalLog.log("image-api", "Unloading idle chat LLM before ImageEngine load (MemAvailable=${memAvailMb} MB)")
-                    ImageApiMemoryGuard.requireReleased(
-                        ChatModelRelease.forImage(llama, cancelGenerationFirst = false),
+                    CriticalLog.log(
+                        "image-api",
+                        "Requiring idle chat LLM unload before image execution " +
+                            "(MemAvailable=${memAvailMb} MB, need=${requiredMb} MB, warm=$imageAlreadyWarm, moe=$llamaIsMoe, llmApi=$llmApiExposed)",
                     )
-                    runCatchingNonCancellation {
-                        System.gc()
-                        Runtime.getRuntime().gc()
-                    }
+                    DualStackArbitrator.ImageAdmissionAction.UNLOAD_LLM_FIRST
                 }
             }
         }
