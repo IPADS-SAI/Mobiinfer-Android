@@ -113,9 +113,8 @@ jobs:
       - name: Build and run L0 host CTests under ASAN + UBSAN
         env:
           # detect_leaks=0: LSan fails under restricted ptrace in containers.
-          # detect_odr_violation=0: vendor/miniaudio/miniaudio.h currently defines
-          #   ma_atomic_global_lock across libomni and server test binaries.
-          ASAN_OPTIONS: detect_leaks=0:detect_odr_violation=0:halt_on_error=1
+          # detect_odr_violation=1: re-enabled after fixing miniaudio ma_atomic_global_lock linkage.
+          ASAN_OPTIONS: detect_leaks=0:detect_odr_violation=1:halt_on_error=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
         run: |
           set -euo pipefail

@@ -22,6 +22,12 @@ Runs two categories of fast, deterministic checks (pure Python, zero external de
    - Sampling defaults parity: exact constant match across C++ `moe_config.h` and
      Kotlin `SamplingTemperature.kt` / `ServerFirstChatBridge.kt` (temperature bounds,
      greedy/interactive top_k, top_p, repeat_penalty, greedy seed, and no divergent min_p)
+   - Workflow YAML integrity (G1): reject multi-line folded non-block `run:` scalars
+     (missing `|` / `>`) and `|| true <cmd>` silent command swallowing in
+     `.github/workflows/*.{yml,yaml}`
+   - Gradle `buildGgmlCpu_v86` hygiene (G10): verify `buildGgmlCpu_v86` stages output
+     under `build/` (not `src/main/jniLibs/`), declares C++/CMake source inputs, and
+     forwards `KLEIDIAI_SRC` for offline builds
 
 2. Diff-ratchet checks (when --base <ref> or --diff-file <path> is provided; inspects
    ONLY newly added '+' lines so existing code stays green while regressions fail):
@@ -130,6 +136,10 @@ CHECKED_PREV_LINE_END_RE = re.compile(
 QUANT_INT32_NB_RE = re.compile(
     r"\b(?:const\s+)?(?:(?:unsigned|signed)\s+)?(?:int|int32_t|uint32_t)\s+nb\s*=\s*[^;\n]*/\s*(?:qk|QK[A-Z0-9_]*)\b"
 )
+
+YAML_RUN_KEY_RE = re.compile(r"^(\s*)(?:-\s+)?run\s*:(.*)$")
+YAML_BLOCK_SCALAR_RE = re.compile(r"^[|>][-+]?\d*(?:\s+#.*)?$")
+YAML_OR_TRUE_SWALLOW_RE = re.compile(r"\|\|\s*true\s+(?![#;|&)\n])[^\s#;|&)]")
 
 SCHED_RESERVE_EXEMPT_FILES = {
     "ggml/include/ggml-backend.h",
@@ -762,6 +772,180 @@ def check_sampling_defaults_parity(repo_root: Path) -> List[Violation]:
     return violations
 
 
+def check_workflow_yaml_integrity(repo_root: Path) -> List[Violation]:
+    """G1: reject folded multi-line `run:` scalars (missing `|`) and `|| true <cmd>`."""
+    wf_dir = repo_root / ".github/workflows"
+    if not wf_dir.is_dir():
+        return []
+
+    violations: List[Violation] = []
+    wf_files = sorted(
+        list(wf_dir.glob("*.yml")) + list(wf_dir.glob("*.yaml"))
+    )
+    for path in wf_files:
+        rel = path.relative_to(repo_root).as_posix()
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        n = len(lines)
+        i = 0
+        while i < n:
+            raw = lines[i]
+            # Reject leading tabs in YAML indentation.
+            if raw.startswith("\t") or re.match(r"^ +\t", raw):
+                violations.append(
+                    Violation(
+                        "workflow_yaml_integrity",
+                        f"{rel}:{i + 1}",
+                        "tab character in YAML indentation is invalid",
+                    )
+                )
+            m = YAML_RUN_KEY_RE.match(raw)
+            if not m:
+                i += 1
+                continue
+
+            indent = len(m.group(1))
+            # If the line starts with `- run:`, effective key indent includes `- `.
+            stripped_lead = raw.lstrip(" ")
+            if stripped_lead.startswith("- "):
+                key_indent = indent + 2
+            else:
+                key_indent = indent
+            val = m.group(2).strip()
+
+            if not val:
+                # Empty value on `run:` line -> distinguish `defaults:\n  run:\n    working-directory: ...`
+                # (a valid GitHub Actions mapping) from an indented shell command missing `|`.
+                j = i + 1
+                while j < n and (not lines[j].strip() or lines[j].lstrip().startswith("#")):
+                    j += 1
+                if j < n:
+                    next_indent = len(lines[j]) - len(lines[j].lstrip(" "))
+                    if next_indent > key_indent and not re.match(
+                        r"^\s*(?:shell|working-directory)\s*:", lines[j]
+                    ):
+                        violations.append(
+                            Violation(
+                                "workflow_yaml_integrity",
+                                f"{rel}:{i + 1}",
+                                "`run:` spans indented lines without block scalar indicator (`|` or `>`)",
+                            )
+                        )
+                i += 1
+                continue
+
+            if YAML_BLOCK_SCALAR_RE.match(val):
+                # Inside a proper block scalar: scan its indented body for `|| true <cmd>`.
+                j = i + 1
+                while j < n:
+                    if not lines[j].strip():
+                        j += 1
+                        continue
+                    cur_indent = len(lines[j]) - len(lines[j].lstrip(" "))
+                    if cur_indent <= key_indent:
+                        break
+                    line_no_comment = re.sub(r"(^|\s)#.*$", "", lines[j])
+                    if YAML_OR_TRUE_SWALLOW_RE.search(line_no_comment):
+                        violations.append(
+                            Violation(
+                                "workflow_yaml_integrity",
+                                f"{rel}:{j + 1}",
+                                "suspicious `|| true <cmd>` silently swallows command after `true`",
+                            )
+                        )
+                    j += 1
+                i = j
+                continue
+
+            # Single-line plain/quoted scalar `run: <cmd>`:
+            if YAML_OR_TRUE_SWALLOW_RE.search(val):
+                violations.append(
+                    Violation(
+                        "workflow_yaml_integrity",
+                        f"{rel}:{i + 1}",
+                        "suspicious `|| true <cmd>` silently swallows command after `true`",
+                    )
+                )
+
+            # Check whether a more-indented line immediately follows a non-block `run:`:
+            # YAML silently folds that line onto the same command with a space!
+            j = i + 1
+            while j < n and not lines[j].strip():
+                j += 1
+            if j < n and not lines[j].lstrip().startswith("#"):
+                next_indent = len(lines[j]) - len(lines[j].lstrip(" "))
+                if next_indent > key_indent:
+                    violations.append(
+                        Violation(
+                            "workflow_yaml_integrity",
+                            f"{rel}:{i + 1}",
+                            "`run:` uses a non-block scalar folded across multiple lines (missing `|`); "
+                            f"line {j + 1} is silently appended to line {i + 1}",
+                        )
+                    )
+            i += 1
+
+    return violations
+
+
+def check_gradle_v86_inputs_and_kleidiai(repo_root: Path) -> List[Violation]:
+    """G10: verify buildGgmlCpu_v86 stages into build/, declares source inputs, and forwards KLEIDIAI_SRC."""
+    rel = "Android-App/MobiInfer-Android/app/build.gradle.kts"
+    path = repo_root / rel
+    if not path.is_file():
+        return []
+
+    text = strip_c_like_comments_full(path.read_text(encoding="utf-8", errors="replace"))
+    m = re.search(r'tasks\.register\s*\(\s*"buildGgmlCpu_v86"\s*\)\s*\{', text)
+    if not m:
+        return []
+
+    # Extract balanced task block starting at `{`.
+    start_idx = m.end() - 1
+    depth = 0
+    end_idx = len(text)
+    for pos in range(start_idx, len(text)):
+        ch = text[pos]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                end_idx = pos + 1
+                break
+    block = text[start_idx:end_idx]
+    task_line = text[: m.start()].count("\n") + 1
+
+    violations: List[Violation] = []
+    if re.search(r'src/main/jniLibs/[^\n"]*libggml-cpu-v86\.so', block):
+        violations.append(
+            Violation(
+                "gradle_v86_task_hygiene",
+                f"{rel}:{task_line}",
+                "buildGgmlCpu_v86 must stage output under build/ (not src/main/jniLibs/) "
+                "so `./gradlew clean` removes stale artifacts",
+            )
+        )
+    if not re.search(r"\binputs\.(?:dir|file|files)\s*\(", block):
+        violations.append(
+            Violation(
+                "gradle_v86_task_hygiene",
+                f"{rel}:{task_line}",
+                "buildGgmlCpu_v86 must declare C++/CMake source inputs (`inputs.dir`/`inputs.files`) "
+                "to prevent permanent UP-TO-DATE stale libggml-cpu-v86.so",
+            )
+        )
+    if "KLEIDIAI_SRC" not in block or "FETCHCONTENT_SOURCE_DIR_KLEIDIAI_DOWNLOAD" not in block:
+        violations.append(
+            Violation(
+                "gradle_v86_task_hygiene",
+                f"{rel}:{task_line}",
+                "buildGgmlCpu_v86 must forward `KLEIDIAI_SRC` via "
+                "`-DFETCHCONTENT_SOURCE_DIR_KLEIDIAI_DOWNLOAD=` for offline builds",
+            )
+        )
+    return violations
+
+
 def run_repo_invariants(repo_root: Path) -> List[Violation]:
     violations: List[Violation] = []
     violations.extend(check_build_gradle_legacy_packaging(repo_root))
@@ -773,6 +957,8 @@ def run_repo_invariants(repo_root: Path) -> List[Violation]:
     violations.extend(check_env_parser_no_atoi(repo_root))
     violations.extend(check_kotlin_suspend_run_catching(repo_root))
     violations.extend(check_sampling_defaults_parity(repo_root))
+    violations.extend(check_workflow_yaml_integrity(repo_root))
+    violations.extend(check_gradle_v86_inputs_and_kleidiai(repo_root))
     return violations
 
 
