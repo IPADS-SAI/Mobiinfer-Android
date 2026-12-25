@@ -395,6 +395,8 @@ All Tier B variables default to `OFF` or `auto` and are intended for engineering
 | `LLAMA_QSA_BLK_CACHE_TYPE` | `src/llama-model-config.h:190` |
 | `LLAMA_QSA_BLOCK_TOPK` | `src/llama-model-config.h:96` |
 
+> **KV Reuse & Snapshot Diagnostics**: Android-side system properties controlling prompt/snapshot caching (`debug.mobiinfer.cache_ram_mib`, `debug.mobiinfer.kvsnap`, `debug.mobiinfer.kvsnap_max_entries`, `debug.mobiinfer.kvsnap_max_mb`, `debug.mobiinfer.kvsnap_dir`) and per-request `[request]` / `[kv-snapshot]` diagnostics are documented in [Prefill & KV Reuse Diagnostics Reference](prefill-kv-reuse-diagnostics.md).
+
 ### Core Runtime, Qwen4 Execution & Graph Diagnostics (28 — Consolidated in `src/llama-model-config.h` #283 / `llama-context-config.h` #269 / `llama-kv-config.h` #276)
 
 | Variable | Read Sites (Owner) |

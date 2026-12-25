@@ -41,7 +41,7 @@ internal data class ImageModelSession(
     val vaePath: String? = null,
     val tokenizerPath: String? = null,
     val nThreads: Int = 0,
-    val backend: String = "diffusion=HTP0,te=HTP0,vae=HTP0",
+    val backend: String = ImageEngine.DEFAULT_BACKEND,
     val connectorsPath: String? = null,
     val moeManifestPath: String? = null,
     val moeMode: Int = ImageEngine.MOE_MODE_OFF,
@@ -105,6 +105,8 @@ class ImageEngine private constructor(
         const val MOE_MODE_OFF = 0
         const val MOE_MODE_AUTO = 1
         const val MOE_MODE_REQUIRED = 2
+
+        const val DEFAULT_BACKEND = "diffusion=HTP0,te=HTP0,vae=HTP0"
 
         private val VALID_MOE_BACKENDS = setOf("", "cpu", "auto", "htp", "htp0")
 
@@ -313,7 +315,7 @@ class ImageEngine private constructor(
     @Volatile
     private var hexagonArchReason: String = ""
 
-    private external fun nativeSetenv(key: String, value: String)
+    private external fun nativeConfigureRuntime(filesDir: String, adspLibDir: String)
     private external fun nativeInit(
         diffusionModelPath: String, llmPath: String, vaePath: String,
         tokenizerPath: String, nThreads: Int, backend: String, hexagonArch: String
@@ -410,43 +412,24 @@ class ImageEngine private constructor(
                 val error = imageNativeInitError({ appCtx.getString(R.string.imagegen_native_unavailable) }) {
                     check(_state.value is ImageState.Uninitialized)
                     _state.value = ImageState.Initializing
-                    // Load first: nativeSetenv lives in libimagegen.so. Loading the
-                    // .so does NOT start the backend; the HTP stack is only brought
-                    // up at new_sd_ctx() time. GGML_HEXAGON_HOSTBUF=1, OPPOLL, and
-                    // PROFILE are scoped to imagegen's one-time backend init inside
-                    // image_jni.cpp (via ScopedEnvGuard under g_env_scope_mutex),
-                    // and arch/MBUF are passed via explicit APIs so LlamaEngine's
-                    // process-global environment is never raced or polluted.
+                    // Load first: nativeConfigureRuntime lives in libimagegen.so.
+                    // All Hexagon / sdcpp runtime knobs (hostbuf, conv2d, parallel
+                    // load, capacity margin, TE cut stride, segment profiling, mbuf)
+                    // are passed explicitly via imagegen_init_v2() without mutating
+                    // process-global GGML_HEXAGON_* environment variables.
                     Log.i(TAG, "Loading native library for image generation...")
                     System.loadLibrary("imagegen")
                     val (hexArch, archReason) = hexagonArchForDevice()
                     resolvedHexagonArch = hexArch
                     hexagonArchReason = archReason
-                    // Configure imagegen-specific SD_* / CONV2D / ADSP search flags
-                    // at most once per process to avoid repeated runtime setenv().
+                    // Configure runtime log path and idempotently merge ADSP_LIBRARY_PATH
+                    // once per process without touching GGML_HEXAGON_* env vars.
                     synchronized(nativeEnvLock) {
                         if (!nativeEnvConfigured) {
-                            // Headroom on the device budget: the residency planner keeps this
-                            // much headroom for scratch the graph does not declare. sdcpp's
-                            // generic default is 512 MB, which on a 4 GiB DSP is more than
-                            // a whole DiT segment - the Q4 weights (12 x 294 MB + 45 MB
-                            // runtime) stop fitting and one segment is re-uploaded every
-                            // sampling step. Measured on v81: 512 MB -> ~2000 ms/step with
-                            // wstart ~600 ms, 64 MB -> ~520 ms/step with wstart 0.1 ms
-                            // (all segments resident). v73/v75/v79 DSPs are smaller, so
-                            // they get the tighter value too; it is a headroom, not a
-                            // reservation, and a failed allocation still surfaces as an
-                            // error rather than a crash.
-                            nativeSetenv("SD_CAPACITY_MARGIN_MB", "64")
-                            nativeSetenv("GGML_HEXAGON_CONV2D", "1")
-                            nativeSetenv("SD_TE_CUT_STRIDE", "24")
-                            nativeSetenv("SD_HEXAGON_PARALLEL_LOAD", "1")
-                            // The [seg] log line reports wstart (weight upload) against
-                            // sched (DSP work); its counters only accumulate when this is
-                            // set, otherwise the line prints zeros.
-                            nativeSetenv("SD_PROFILE_SEGMENTS", "1")
-                            nativeSetenv("ADSP_LIBRARY_PATH",
-                                "${appCtx.applicationInfo.nativeLibraryDir};/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp;/system/vendor/lib/rfsa/adsp")
+                            nativeConfigureRuntime(
+                                appCtx.filesDir.absolutePath,
+                                appCtx.applicationInfo.nativeLibraryDir,
+                            )
                             nativeEnvConfigured = true
                         }
                     }

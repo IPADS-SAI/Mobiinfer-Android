@@ -296,8 +296,8 @@ static bool parse_htp_kv_cache_type(const std::string & raw, ggml_type & out) {
     return false;
 }
 
-static void mobiinfer_pressure_owner_cb(llama_context * ctx) {
-    mobiinfer::pressure_controller().worker_step(ctx);
+static void mobiinfer_pressure_owner_cb(llama_context * ctx, bool all_slots_idle) {
+    mobiinfer::pressure_controller().worker_step(ctx, all_slots_idle);
 }
 
 static const std::string kThinkOpen = "\x3Cthink\x3E";
@@ -2309,6 +2309,11 @@ void MoeRuntime::setSessionKvSnapshotStore(
         uint32_t                                 min_tokens) {
     std::shared_ptr<llama_kv_snapshot_store> old_store;
     std::shared_ptr<std::atomic<bool>>       old_flag;
+    bool attached_live = false;
+    bool enabled_now   = false;
+    bool store_open    = false;
+    uint64_t max_mib   = 0;
+    size_t entry_count = 0;
     {
         std::lock_guard<std::mutex> lock(impl->kv_snapshot_mtx);
         old_store = std::move(impl->session_kv_snapshot_store);
@@ -2316,12 +2321,30 @@ void MoeRuntime::setSessionKvSnapshotStore(
         impl->session_kv_snapshot_store        = std::move(store);
         impl->session_kv_snapshot_enabled_flag = std::move(enabled_flag);
         impl->session_kv_snapshot_min_tokens   = min_tokens;
+        enabled_now = impl->session_kv_snapshot_enabled_flag &&
+            impl->session_kv_snapshot_enabled_flag->load(std::memory_order_acquire);
+        store_open = impl->session_kv_snapshot_store && impl->session_kv_snapshot_store->is_open();
+        if (store_open) {
+            const auto st = impl->session_kv_snapshot_store->stats();
+            max_mib = st.max_bytes / (1024ULL * 1024ULL);
+            entry_count = st.entry_count;
+        }
         if (impl->kv_snap_server) {
             impl->kv_snap_server->set_kv_snapshot_store(
                 impl->session_kv_snapshot_store,
                 impl->session_kv_snapshot_enabled_flag,
                 impl->session_kv_snapshot_min_tokens);
+            attached_live = true;
         }
+    }
+    if (attached_live) {
+        LOGi("[kv-snapshot] attached: enabled=%d store_open=%d attached_live=1 min_tokens=%u max_mib=%llu entries=%zu",
+             enabled_now ? 1 : 0, store_open ? 1 : 0,
+             min_tokens, (unsigned long long) max_mib, entry_count);
+    } else {
+        LOGd("[kv-snapshot] staged: enabled=%d store_open=%d attached_live=0 min_tokens=%u max_mib=%llu entries=%zu",
+             enabled_now ? 1 : 0, store_open ? 1 : 0,
+             min_tokens, (unsigned long long) max_mib, entry_count);
     }
 }
 
@@ -2354,14 +2377,42 @@ bool MoeRuntime::start() {
         ++attempts;
         const auto attempt_tp = steady_clock::now();
         impl->server = std::make_unique<server_context>();
+        impl->server->set_kv_diag_log_cb([](const char * line) {
+            if (line && line[0] != '\0') {
+                LOGi("%s", line);
+            }
+        });
         {
-            std::lock_guard<std::mutex> lock(impl->kv_snapshot_mtx);
-            impl->kv_snap_server = impl->server.get();
-            if (impl->session_kv_snapshot_store || impl->session_kv_snapshot_enabled_flag) {
-                impl->kv_snap_server->set_kv_snapshot_store(
-                    impl->session_kv_snapshot_store,
-                    impl->session_kv_snapshot_enabled_flag,
-                    impl->session_kv_snapshot_min_tokens);
+            bool enabled_now   = false;
+            bool store_open    = false;
+            uint32_t min_tok   = k_llama_kv_snapshot_default_min_tokens;
+            uint64_t max_mib   = 0;
+            size_t entry_count = 0;
+            bool attached      = false;
+            {
+                std::lock_guard<std::mutex> lock(impl->kv_snapshot_mtx);
+                impl->kv_snap_server = impl->server.get();
+                if (impl->session_kv_snapshot_store || impl->session_kv_snapshot_enabled_flag) {
+                    impl->kv_snap_server->set_kv_snapshot_store(
+                        impl->session_kv_snapshot_store,
+                        impl->session_kv_snapshot_enabled_flag,
+                        impl->session_kv_snapshot_min_tokens);
+                    attached = true;
+                    enabled_now = impl->session_kv_snapshot_enabled_flag &&
+                        impl->session_kv_snapshot_enabled_flag->load(std::memory_order_acquire);
+                    store_open = impl->session_kv_snapshot_store && impl->session_kv_snapshot_store->is_open();
+                    min_tok = impl->session_kv_snapshot_min_tokens;
+                    if (store_open) {
+                        const auto st = impl->session_kv_snapshot_store->stats();
+                        max_mib = st.max_bytes / (1024ULL * 1024ULL);
+                        entry_count = st.entry_count;
+                    }
+                }
+            }
+            if (attached) {
+                LOGi("[kv-snapshot] attached: enabled=%d store_open=%d attached_live=1 min_tokens=%u max_mib=%llu entries=%zu",
+                     enabled_now ? 1 : 0, store_open ? 1 : 0,
+                     min_tok, (unsigned long long) max_mib, entry_count);
             }
         }
         const auto mmproj_retry_until = impl->vision_htp.load(std::memory_order_acquire)
@@ -2735,6 +2786,8 @@ void MoeRuntime::setSystemPrompt(const std::string & text) {
                         impl->kvsnap_preloaded_key = key;
                         impl->kvsnap_preloaded_prefix = sys_prefix;
                         impl->kvsnap_preloaded_ext_seq = ext_seq_before;
+                        impl->kvsnap_preloaded_tokens = static_cast<int32_t>(n_toks);
+                        impl->kvsnap_preloaded_load_ms = load_ms;
                         impl->cache_prompt = true;
                         LOGi("MoE runtime: kvsnap preload HIT key=%.12s tokens=%zu bytes=%zu load_ms=%.1f",
                              key.c_str(), n_toks, n_bytes, load_ms);
@@ -2765,6 +2818,22 @@ void MoeRuntime::addImage(const uint8_t * data, size_t size) {
 void MoeRuntime::submit(const std::string & text, int n_predict) {
     impl->check_worker();
     if (impl->reader) throw std::runtime_error("A completion is already active");
+    // Clear prior turn's native diagnostics at submit() entry so any pre-slot
+    // failure (vision reload, template error, early cancel) never leaks Turn N-1.
+    {
+        std::lock_guard<std::mutex> lock(impl->kv_snapshot_mtx);
+        if (impl->kv_snap_server) {
+            impl->kv_snap_server->clear_last_request_diagnostics();
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(impl->last_diag_mtx);
+        impl->last_sysprompt_kvsnap_status = "not_applicable";
+        impl->last_sysprompt_kvsnap_tokens = 0;
+        impl->last_sysprompt_kvsnap_ms     = 0.0;
+        impl->last_submit_was_legacy_jni   = true;
+        impl->last_legacy_ttft_ms          = 0.0;
+    }
     if (!impl->files.empty() && !impl->vision_loaded) {
         if (impl->vision_path.empty()) {
             throw std::runtime_error("Image input requires an mmproj model");
@@ -2869,6 +2938,9 @@ void MoeRuntime::submit(const std::string & text, int n_predict) {
     // setSystemPrompt() or restored here) so the user turn skips system prefill.
     // On MISS, prefill only the system prefix (n_predict=0), atomically save to
     // `<cache_dir>/kvsnap/<sha256>.kvsnap`, and immediately reuse it for this turn.
+    std::string sys_kvsnap_status = "not_applicable";
+    int32_t     sys_kvsnap_tokens = 0;
+    double      sys_kvsnap_ms     = 0.0;
     if (impl->kvsnap_fresh_conversation) {
         const bool eligible =
             impl->is_sysprompt_kvsnap_enabled() && impl->kvsnap_store &&
@@ -2888,6 +2960,9 @@ void MoeRuntime::submit(const std::string & text, int n_predict) {
                     impl->kvsnap_preloaded_ext_seq == impl->slot_external_seq.load(std::memory_order_acquire);
                 if (preload_intact) {
                     impl->cache_prompt = true;
+                    sys_kvsnap_status = "hit_preloaded";
+                    sys_kvsnap_tokens = impl->kvsnap_preloaded_tokens;
+                    sys_kvsnap_ms     = impl->kvsnap_preloaded_load_ms;
                     LOGi("MoE runtime: kvsnap HIT (preloaded) key=%.12s", key.c_str());
                 } else {
                     // Any stale preloaded state for another key/thinking mode/API turn must not be reused.
@@ -2901,9 +2976,13 @@ void MoeRuntime::submit(const std::string & text, int n_predict) {
                         if (impl->run_slot_restore_sync(entry.snap_path, key, n_toks, n_bytes, load_ms)) {
                             impl->cache_prompt = true;
                             restored = true;
+                            sys_kvsnap_status = "hit_on_submit";
+                            sys_kvsnap_tokens = static_cast<int32_t>(n_toks);
+                            sys_kvsnap_ms     = load_ms;
                             LOGi("MoE runtime: kvsnap HIT (on-submit) key=%.12s tokens=%zu bytes=%zu load_ms=%.1f",
                                  key.c_str(), n_toks, n_bytes, load_ms);
                         } else if (!impl->is_cancelled_or_failed()) {
+                            sys_kvsnap_status = "failed_invalidated";
                             LOGw("MoE runtime: kvsnap restore failed for key=%.12s; invalidating and falling back",
                                  key.c_str());
                             impl->kvsnap_store->invalidate(key);
@@ -2912,18 +2991,33 @@ void MoeRuntime::submit(const std::string & text, int n_predict) {
                     if (!restored && !impl->is_cancelled_or_failed() &&
                         impl->run_sysprompt_prefill_and_save_sync(sys_prefix, key)) {
                         impl->cache_prompt = true;
+                        if (sys_kvsnap_status == "not_applicable") {
+                            sys_kvsnap_status = "saved";
+                        }
+                    } else if (!restored && sys_kvsnap_status == "not_applicable") {
+                        sys_kvsnap_status = "miss";
                     }
                 }
             } else if (!impl->kvsnap_preloaded_key.empty()) {
                 // Template rewrote the system prefix dynamically; do not reuse preloaded slot.
                 impl->cache_prompt = false;
+                sys_kvsnap_status = "skip_prefix_mismatch";
             }
         } else if (!impl->kvsnap_preloaded_key.empty()) {
             impl->cache_prompt = false;
+            sys_kvsnap_status = "skip_ineligible";
         }
         impl->kvsnap_fresh_conversation = false;
         impl->kvsnap_preloaded_key.clear();
         impl->kvsnap_preloaded_prefix.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(impl->last_diag_mtx);
+        impl->last_sysprompt_kvsnap_status = std::move(sys_kvsnap_status);
+        impl->last_sysprompt_kvsnap_tokens = sys_kvsnap_tokens;
+        impl->last_sysprompt_kvsnap_ms     = sys_kvsnap_ms;
+        impl->last_submit_was_legacy_jni   = true;
+        impl->last_legacy_ttft_ms          = 0.0;
     }
 
     if (impl->is_cancelled_or_failed()) {
@@ -3014,6 +3108,10 @@ std::string MoeRuntime::next(bool & done, const PrefillProgressCallback & on_pro
             impl->context_truncated = final->truncated;
             const int64_t wall = ggml_time_ms() - impl->request_start;
             const int64_t ttft = impl->first_token ? impl->first_token - impl->request_start : -1;
+            {
+                std::lock_guard<std::mutex> lock(impl->last_diag_mtx);
+                impl->last_legacy_ttft_ms = ttft > 0 ? static_cast<double>(ttft) : final->timings.prompt_ms;
+            }
             json record = {
                 {"vision_htp", impl->vision_htp.load(std::memory_order_acquire)}, {"dspark", impl->dspark},
                 {"label", impl->label}, {"images", impl->files.size()},
@@ -3098,10 +3196,63 @@ void MoeRuntime::restore(const std::vector<RestoreTurn> & turns) {
 
 void MoeRuntime::resetPerformanceStats() {
     impl->last_performance_stats = {0.0, 0.0, 0.0, 0.0, 0.0};
+    {
+        std::lock_guard<std::mutex> lock(impl->kv_snapshot_mtx);
+        if (impl->kv_snap_server) {
+            impl->kv_snap_server->clear_last_request_diagnostics();
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(impl->last_diag_mtx);
+        impl->last_sysprompt_kvsnap_status = "not_applicable";
+        impl->last_sysprompt_kvsnap_tokens = 0;
+        impl->last_sysprompt_kvsnap_ms     = 0.0;
+        impl->last_submit_was_legacy_jni   = false;
+        impl->last_legacy_ttft_ms          = 0.0;
+    }
 }
 
 std::array<double, 5> MoeRuntime::performanceStats() const {
     return impl->last_performance_stats;
+}
+
+std::string MoeRuntime::lastRequestDiagnosticsJson() const {
+    // Acquire kv_snapshot_mtx to read kv_snap_server safely against reset_server_safely().
+    // Lock order: kv_snapshot_mtx -> server_context::last_request_diag_mtx (never reversed).
+    result_mobi_diagnostics diag{};
+    {
+        std::lock_guard<std::mutex> lock(impl->kv_snapshot_mtx);
+        if (!impl->kv_snap_server) {
+            return "{}";
+        }
+        diag = impl->kv_snap_server->get_last_request_diagnostics();
+    }
+    if (!diag.present) {
+        return "{}";
+    }
+    nlohmann::ordered_json j = diag.to_json();
+    std::string sys_status;
+    int32_t sys_tokens = 0;
+    double sys_ms = 0.0;
+    bool was_legacy = false;
+    double legacy_ttft = 0.0;
+    {
+        std::lock_guard<std::mutex> lock(impl->last_diag_mtx);
+        sys_status  = impl->last_sysprompt_kvsnap_status;
+        sys_tokens  = impl->last_sysprompt_kvsnap_tokens;
+        sys_ms      = impl->last_sysprompt_kvsnap_ms;
+        was_legacy  = impl->last_submit_was_legacy_jni;
+        legacy_ttft = impl->last_legacy_ttft_ms;
+    }
+    if (was_legacy && legacy_ttft > 0.0 && j.contains("ttft_ms")) {
+        j["ttft_ms"] = legacy_ttft;
+    }
+    j["sysprompt_kvsnap"] = {
+        {"status",  was_legacy ? sys_status : std::string("not_applicable")},
+        {"tokens",  was_legacy ? sys_tokens : 0},
+        {"load_ms", was_legacy ? sys_ms : 0.0},
+    };
+    return j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
 bool MoeRuntime::contextTruncated() const {
@@ -3117,9 +3268,11 @@ MoePressureOutcome MoeRuntime::pressureStep(int32_t low_mb, int32_t high_mb,
     if ((!impl->elastic_active && !impl->kv_paged_active) || !impl->server) {
         return out;
     }
-    // A completion is in flight: the worker hook will consume pending pressure
-    // at the next update_slots() boundary without blocking llamaDispatcher.
-    if (impl->reader) {
+    // A completion is in flight (either direct app chat via impl->reader or
+    // Local API / Server-First HTTP traffic): the worker hook will consume
+    // async/poll pressure at the next update_slots() boundary without blocking
+    // llamaDispatcher, and background IDLE_EVICT must not run while busy.
+    if (impl->reader || impl->api_active_requests.load(std::memory_order_acquire) > 0) {
         out.busy = true;
         return out;
     }
@@ -3132,10 +3285,16 @@ MoePressureOutcome MoeRuntime::pressureStep(int32_t low_mb, int32_t high_mb,
     impl->server->wakeup();
     int64_t delta = 0;
     MoeWindowStats stats{};
-    if (pressure.wait_sync(seq, /*timeout_ms=*/1500, &delta, &stats)) {
-        out.executed = true;
-        out.delta_bytes = delta;
-        out.stats = stats;
+    bool worker_busy = false;
+    if (pressure.wait_sync(seq, /*timeout_ms=*/1500, &delta, &stats, &worker_busy)) {
+        if (worker_busy) {
+            out.busy = true;
+            out.stats = stats;
+        } else {
+            out.executed = true;
+            out.delta_bytes = delta;
+            out.stats = stats;
+        }
     } else {
         // Worker did not reach update_slots() within 1500 ms (e.g. still
         // finishing a cancelled decode); report busy so Kotlin re-queues.

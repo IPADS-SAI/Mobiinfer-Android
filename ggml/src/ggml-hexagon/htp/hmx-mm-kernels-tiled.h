@@ -3945,21 +3945,23 @@ static __attribute__((noinline)) void hvx_hmx_tiles_swiglu_f16_span(
     }
 }
 
-// Compute SwiGLU directly from HMX FP16 output tiles (gate, up) and store FP32 rows to dst.
+// Compute SwiGLU directly from HMX FP16 output tiles (gate, up) over a column sub-range
+// [c_first .. c_first + c_len) of a total_n_cols-wide tile grid and store FP32 rows to dst.
 // Used by HTP_MM_VARIANT_NX_SWIGLU when down_w is not fused.
-static __attribute__((noinline)) void hvx_hmx_tiles_swiglu_to_f32_chunk(
+static __attribute__((noinline)) void hvx_hmx_tiles_swiglu_to_f32_col_chunk(
         float * restrict dst,
         const __fp16 * restrict vtcm_gate,
         const __fp16 * restrict vtcm_up,
         uint32_t start_row,
         uint32_t n_rows,
-        uint32_t n_cols,
+        uint32_t c_len,
+        uint32_t total_n_cols,
         uint32_t dst_stride,
         uint32_t dst_cols) {
-    const size_t n_c_tiles       = n_cols / HTP_MM_HMX_TILE_N_COLS;
+    const size_t n_c_tiles       = total_n_cols / HTP_MM_HMX_TILE_N_COLS;
     const size_t tile_row_stride = n_c_tiles * HTP_MM_HMX_TILE_N_ELMS;
     const size_t tile_vstride    = HTP_MM_HMX_TILE_N_ELMS / 64;
-    const size_t limit_c         = hex_smin((size_t) n_cols, (size_t) dst_cols);
+    const size_t limit_c         = hex_smin((size_t) c_len, (size_t) dst_cols);
     const size_t n_full_tiles    = limit_c / HTP_MM_HMX_TILE_N_COLS;
     const size_t limit_c_aligned = n_full_tiles * HTP_MM_HMX_TILE_N_COLS;
     const HVX_Vector v_zero      = Q6_V_vzero();
@@ -3975,19 +3977,30 @@ static __attribute__((noinline)) void hvx_hmx_tiles_swiglu_to_f32_chunk(
         float * restrict out0 = dst + r * dst_stride;
         float * restrict out1 = has_r1 ? (out0 + dst_stride) : NULL;
 
-        #pragma clang loop unroll(disable)
-        for (size_t c0 = 0; c0 < n_full_tiles; ++c0) {
-            const HVX_VectorPair vg = hvx_vec_f16_to_f32_shuff(*g_ptr);
-            const HVX_VectorPair vu = hvx_vec_f16_to_f32_shuff(*u_ptr);
-            g_ptr += tile_vstride;
-            u_ptr += tile_vstride;
-            HVX_Vector o0, o1;
-            hvx_vec_swiglu_f32_x2_exact(Q6_V_lo_W(vg), Q6_V_lo_W(vu),
-                                        has_r1 ? Q6_V_hi_W(vg) : v_zero,
-                                        has_r1 ? Q6_V_hi_W(vu) : v_zero, &o0, &o1);
-            hvx_vmemu(out0 + c0 * HTP_MM_HMX_TILE_N_COLS) = o0;
-            if (has_r1) {
+        if (has_r1) {
+            #pragma clang loop unroll(disable)
+            for (size_t c0 = 0; c0 < n_full_tiles; ++c0) {
+                const HVX_VectorPair vg = hvx_vec_f16_to_f32_shuff(*g_ptr);
+                const HVX_VectorPair vu = hvx_vec_f16_to_f32_shuff(*u_ptr);
+                g_ptr += tile_vstride;
+                u_ptr += tile_vstride;
+                HVX_Vector o0, o1;
+                hvx_vec_swiglu_f32_x2_exact(Q6_V_lo_W(vg), Q6_V_lo_W(vu),
+                                            Q6_V_hi_W(vg), Q6_V_hi_W(vu), &o0, &o1);
+                hvx_vmemu(out0 + c0 * HTP_MM_HMX_TILE_N_COLS) = o0;
                 hvx_vmemu(out1 + c0 * HTP_MM_HMX_TILE_N_COLS) = o1;
+            }
+        } else {
+            #pragma clang loop unroll(disable)
+            for (size_t c0 = 0; c0 < n_full_tiles; ++c0) {
+                const HVX_VectorPair vg = hvx_vec_f16_to_f32_shuff(*g_ptr);
+                const HVX_VectorPair vu = hvx_vec_f16_to_f32_shuff(*u_ptr);
+                g_ptr += tile_vstride;
+                u_ptr += tile_vstride;
+                HVX_Vector o0, o1;
+                hvx_vec_swiglu_f32_x2_exact(Q6_V_lo_W(vg), Q6_V_lo_W(vu),
+                                            v_zero, v_zero, &o0, &o1);
+                hvx_vmemu(out0 + c0 * HTP_MM_HMX_TILE_N_COLS) = o0;
             }
         }
 
@@ -4005,6 +4018,19 @@ static __attribute__((noinline)) void hvx_hmx_tiles_swiglu_to_f32_chunk(
             }
         }
     }
+}
+
+static inline void hvx_hmx_tiles_swiglu_to_f32_chunk(
+        float * restrict dst,
+        const __fp16 * restrict vtcm_gate,
+        const __fp16 * restrict vtcm_up,
+        uint32_t start_row,
+        uint32_t n_rows,
+        uint32_t n_cols,
+        uint32_t dst_stride,
+        uint32_t dst_cols) {
+    hvx_hmx_tiles_swiglu_to_f32_col_chunk(
+        dst, vtcm_gate, vtcm_up, start_row, n_rows, n_cols, n_cols, dst_stride, dst_cols);
 }
 
 static __attribute__((noinline)) void transfer_activation_row_pair_fp32_swiglu_tail(

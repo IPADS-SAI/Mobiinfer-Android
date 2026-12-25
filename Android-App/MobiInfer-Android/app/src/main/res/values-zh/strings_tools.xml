@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Section & status -->
+    <string name="agent_tools_title">智能体工具（联网与 MCP）</string>
+    <string name="agent_tools_state_off">已关闭</string>
+    <string name="agent_tools_state_active">已启用 %1$d 项</string>
+    <string name="agent_tools_intro">所有联网与 MCP 工具默认关闭，仅按需手动开启。</string>
+
+    <!-- Web Fetch -->
+    <string name="agent_tools_web_fetch_title">网页抓取（Web Fetch）</string>
+    <string name="agent_tools_web_fetch_desc">通过 SSRF 防护读取公开 HTTPS 页面；非用户粘贴的链接每次均需确认。</string>
+
+    <!-- Web Search -->
+    <string name="agent_tools_web_search_title">网页搜索（Web Search）</string>
+    <string name="agent_tools_web_search_desc">仅向已配置搜索服务发送精简检索词，绝不上传对话历史。</string>
+    <string name="agent_tools_search_provider_label">搜索服务提供商</string>
+    <string name="agent_tools_search_provider_brave">Brave Search</string>
+    <string name="agent_tools_search_provider_tavily">Tavily</string>
+    <string name="agent_tools_search_provider_searxng">SearXNG</string>
+    <string name="agent_tools_search_provider_custom">自定义 JSON 接口</string>
+    <string name="agent_tools_search_method_label">请求方式</string>
+    <string name="agent_tools_search_endpoint_hint">接口地址（HTTPS）</string>
+    <string name="agent_tools_search_api_key_hint">API Key（仅本地保存，不写入日志）</string>
+    <string name="agent_tools_search_save">保存搜索配置</string>
+    <string name="agent_tools_search_saved">搜索配置已保存</string>
+    <string name="agent_tools_search_key_required">当前搜索提供商需要填写 API Key。</string>
+
+    <!-- MCP Servers -->
+    <string name="agent_tools_mcp_title">MCP 服务器</string>
+    <string name="agent_tools_mcp_desc">连接可选的 Streamable HTTP MCP 服务；写入或未知工具每次执行前均需用户确认。</string>
+    <string name="agent_tools_mcp_add">添加服务器</string>
+    <string name="agent_tools_mcp_empty">尚未配置 MCP 服务器。</string>
+    <string name="agent_tools_mcp_test">测试 / 发现工具</string>
+    <string name="agent_tools_mcp_edit">编辑</string>
+    <string name="agent_tools_mcp_remove">移除</string>
+    <string name="agent_tools_mcp_loopback_tag">本地回环</string>
+    <string name="agent_tools_mcp_write_tag">允许写入</string>
+    <string name="agent_tools_mcp_discovering">正在发现工具…</string>
+    <string name="agent_tools_mcp_discovered_summary">已发现 %1$d 个可用工具</string>
+    <string name="agent_tools_mcp_discovered_with_hidden">已发现 %1$d 个可用工具（已隐藏 %2$d 个写入工具）</string>
+    <string name="agent_tools_mcp_discovered_empty">连接成功，但未返回可用工具。</string>
+    <string name="agent_tools_mcp_discover_failed">发现失败：%1$s</string>
+    <string name="agent_tools_mcp_removed">已移除 MCP 服务器</string>
+    <string name="agent_tools_mcp_limit_reached">最多可配置 %1$d 个 MCP 服务器。</string>
+
+    <!-- Add/Edit MCP Dialog -->
+    <string name="agent_tools_mcp_dialog_add_title">添加 MCP 服务器</string>
+    <string name="agent_tools_mcp_dialog_edit_title">编辑 MCP 服务器</string>
+    <string name="agent_tools_mcp_name_hint">服务器名称（如 Docs、Notes）</string>
+    <string name="agent_tools_mcp_url_hint">服务地址（https://…/mcp）</string>
+    <string name="agent_tools_mcp_bearer_hint">Bearer 令牌（可选，不写入日志）</string>
+    <string name="agent_tools_mcp_allow_loopback_title">允许本地回环地址</string>
+    <string name="agent_tools_mcp_allow_loopback_desc">仅允许连接 http://127.0.0.1 或 localhost，MobiInfer 本地 API 端口始终屏蔽。</string>
+    <string name="agent_tools_mcp_allow_write_title">允许写入 / 变更类工具</string>
+    <string name="agent_tools_mcp_allow_write_desc">显示该服务器的非只读工具；每次调用仍须手动弹窗确认。</string>
+    <string name="agent_tools_mcp_save">保存</string>
+    <string name="agent_tools_mcp_name_required">请输入服务器名称。</string>
+
+    <!-- URL validation errors -->
+    <string name="agent_tools_url_err_empty">请输入接口地址。</string>
+    <string name="agent_tools_url_err_malformed">URL 格式无效。</string>
+    <string name="agent_tools_url_err_credentials">不允许在 URL 中嵌入账号密码。</string>
+    <string name="agent_tools_url_err_https_required">远程服务必须使用 HTTPS 协议。</string>
+    <string name="agent_tools_url_err_loopback_required">本地回环模式仅允许 localhost、127.0.0.1 或 ::1。</string>
+    <string name="agent_tools_url_err_loopback_not_allowed">如需连接 localhost，请开启本地回环开关。</string>
+    <string name="agent_tools_url_err_blocked_port">该本地端口由 MobiInfer 保留，禁止访问。</string>
+    <string name="agent_tools_url_err_unsafe_port">远程 HTTPS 服务仅允许使用 443 端口。</string>
+
+    <!-- Risk badges -->
+    <string name="agent_tools_badge_read_only">只读 READ_ONLY</string>
+    <string name="agent_tools_badge_mutating">写入 MUTATING</string>
+
+    <!-- Chat execution UI & Consent Dialog -->
+    <string name="agent_tools_running_single">正在调用工具：%1$s…</string>
+    <string name="agent_tools_running_multi">正在调用 %1$d 个工具…</string>
+    <string name="agent_tools_chip_single">已调用工具：%1$s</string>
+    <string name="agent_tools_chip_multi">已调用 %1$d 个工具</string>
+    <string name="agent_tools_consent_title">确认执行工具</string>
+    <string name="agent_tools_consent_message">工具：%1$s\n风险等级：%2$s\n原因：%3$s\n\n参数预览：\n%4$s</string>
+    <string name="agent_tools_consent_allow">仅允许本次</string>
+    <string name="agent_tools_consent_deny">拒绝</string>
+</resources>

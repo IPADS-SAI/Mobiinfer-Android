@@ -1142,18 +1142,20 @@ static void test_local_api_telemetry_ring_timings_and_reset() {
         CHECK(!t.present, "timings not set on token chunk");
 
         CHECK(mobiinfer::extract_timings_from_json_payload(
-            R"({"id":"cmpl-1","timings":{"prompt_n":128,"predicted_n":64,"prompt_per_second":312.45,"predicted_per_second":64.92}})", t),
+            R"({"id":"cmpl-1","timings":{"cache_n":256,"prompt_n":128,"prompt_ms":410.5,"predicted_n":64,"predicted_ms":985.8,"prompt_per_second":312.45,"predicted_per_second":64.92}})", t),
             "non-stream JSON timings extracted");
-        CHECK(t.present && t.prompt_tokens == 128 && t.gen_tokens == 64, "non-stream token counts");
+        CHECK(t.present && t.cached_tokens == 256 && t.prompt_tokens == 128 && t.gen_tokens == 64, "non-stream token counts");
+        CHECK(std::fabs(t.prompt_ms - 410.5) < 1e-6 && std::fabs(t.decode_ms - 985.8) < 1e-6, "non-stream wall-clock ms");
         CHECK(std::fabs(t.prefill_tps - 312.45) < 1e-6 && std::fabs(t.decode_tps - 64.92) < 1e-6, "non-stream rates");
 
         mobiinfer::LocalApiTimings sse_t;
         const std::string sse_chunk =
-            "data: {\"choices\":[],\"timings\":{\"prompt_n\":512,\"predicted_n\":200,"
-            "\"prompt_per_second\":410.0,\"predicted_per_second\":72.34}}\n\n"
+            "data: {\"choices\":[],\"timings\":{\"cache_n\":4095,\"prompt_n\":1,\"prompt_ms\":220.0,\"predicted_n\":200,"
+            "\"predicted_ms\":2764.7,\"prompt_per_second\":4.55,\"predicted_per_second\":72.34}}\n\n"
             "data: [DONE]\n\n";
         CHECK(mobiinfer::extract_timings_from_json_payload(sse_chunk, sse_t), "SSE final chunk timings extracted");
-        CHECK(sse_t.present && sse_t.prompt_tokens == 512 && sse_t.gen_tokens == 200, "SSE token counts");
+        CHECK(sse_t.present && sse_t.cached_tokens == 4095 && sse_t.prompt_tokens == 1 && sse_t.gen_tokens == 200, "SSE token counts");
+        CHECK(std::fabs(sse_t.prompt_ms - 220.0) < 1e-6 && std::fabs(sse_t.decode_ms - 2764.7) < 1e-6, "SSE wall-clock ms");
         CHECK(std::fabs(sse_t.decode_tps - 72.34) < 1e-6, "SSE decode_tps");
     }
 
@@ -1177,6 +1179,7 @@ static void test_local_api_telemetry_ring_timings_and_reset() {
             rec.status_code = 200;
             rec.duration_ms = 500 + i;
             if (i != 18) {
+                rec.cached_tokens = 200 + i;
                 rec.prompt_tokens = 100 + i;
                 rec.gen_tokens = 50 + i;
                 rec.prefill_tps = 300.0 + i;
@@ -1207,8 +1210,10 @@ static void test_local_api_telemetry_ring_timings_and_reset() {
         const auto & recent = parsed.at("recent");
         CHECK(recent.size() == mobiinfer::LocalApiTelemetry::kMaxRecentRecords, "ring buffer capped at 16 entries");
         CHECK(recent.at(0).at("path") == "/v1/models", "ring newest-first index 0 is #18");
-        CHECK(recent.at(1).at("path") == "/v1/chat/completions" && recent.at(1).at("gen_tokens") == 67,
-            "ring newest-first index 1 is #17");
+        CHECK(recent.at(1).at("path") == "/v1/chat/completions" &&
+              recent.at(1).at("cached_tokens") == 217 &&
+              recent.at(1).at("gen_tokens") == 67,
+            "ring newest-first index 1 is #17 with cached_tokens");
         CHECK(recent.at(15).at("duration_ms") == 503, "oldest retained entry is #3 after 19 total");
     }
 
@@ -1390,6 +1395,43 @@ static void test_normalize_dense_backend_code() {
           "unknown backend code normalizes to cpu");
 }
 
+static void test_adsp_search_path_merge() {
+    // Empty existing path gets prepend_dir first + default fallbacks.
+    const std::string m1 = mobiinfer::android_merge_search_path("/app/lib/arm64", "");
+    CHECK(m1 == "/app/lib/arm64;/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp;/system/vendor/lib/rfsa/adsp",
+          "fresh ADSP merge places app dir first followed by defaults");
+
+    // Re-merging with the same dir is idempotent (no duplicates).
+    const std::string m2 = mobiinfer::android_merge_search_path("/app/lib/arm64", m1);
+    CHECK(m2 == m1, "idempotent ADSP merge produces identical string");
+
+    // Merging preserves custom vendor/OEM dirs while moving prepend_dir to front.
+    const std::string m3 = mobiinfer::android_merge_search_path(
+        "/app/lib/arm64", "/custom/dsp;/vendor/lib/rfsa/adsp;/app/lib/arm64;; ");
+    CHECK(m3 == "/app/lib/arm64;/custom/dsp;/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp;/system/vendor/lib/rfsa/adsp",
+          "merge deduplicates and keeps custom dir");
+
+    // Process env roundtrip via ScopedEnvGuard does not leak, and repeated calls
+    // with the same prepend_dir are strictly idempotent (no environ mutation).
+    {
+        mobiinfer::ScopedEnvGuard guard;
+        guard.set("ADSP_LIBRARY_PATH", "/oem/adsp;/vendor/lib/rfsa/adsp");
+        const std::string merged = mobiinfer::android_ensure_adsp_library_path("/data/app/lib64");
+        CHECK(merged.rfind("/data/app/lib64;/oem/adsp;/vendor/lib/rfsa/adsp", 0) == 0,
+              "android_ensure_adsp_library_path prepends and preserves existing");
+        CHECK(env_equals("ADSP_LIBRARY_PATH", merged.c_str()),
+              "ADSP_LIBRARY_PATH updated in process env");
+
+        const char * ptr_before = std::getenv("ADSP_LIBRARY_PATH");
+        const std::string merged_again = mobiinfer::android_ensure_adsp_library_path("/data/app/lib64");
+        const char * ptr_after = std::getenv("ADSP_LIBRARY_PATH");
+        CHECK(merged_again == merged,
+              "repeated android_ensure_adsp_library_path returns identical string");
+        CHECK(ptr_before != nullptr && ptr_after == ptr_before,
+              "repeated android_ensure_adsp_library_path skips setenv when unchanged");
+    }
+}
+
 int main() {
     test_qwen4_target_sync_default();
     test_hexagon_htp_arch_detection();
@@ -1414,6 +1456,7 @@ int main() {
     test_kmp_affinity_init_policy();
     test_dense_server_first_flag_policy();
     test_normalize_dense_backend_code();
+    test_adsp_search_path_merge();
 
     std::printf("test-android-env-guard: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

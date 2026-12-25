@@ -2603,10 +2603,18 @@ struct llama_moe_slot_runtime::impl {
     std::atomic<bool> prefill_pf_has_state{false};
     int prefill_pf_target = -1;
     std::vector<int32_t> prefill_pf_req;
+    std::vector<uint32_t> prefill_pf_req_prio;
     int prefill_pf_extra_layer = -1;
     std::vector<int32_t> prefill_pf_extra;
+    std::vector<uint32_t> prefill_pf_extra_prio;
     int prefill_pf_next_target = -1;
     std::vector<int32_t> prefill_pf_next_req;
+    std::vector<uint32_t> prefill_pf_next_prio;
+    // Projected turn_tokens (= prefill_turn_tokens + current chunk n_rows) written by
+    // prefetch_first_layer() before process_prepare_layer_phase(first_moe_layer) updates
+    // prefill_turn_tokens. Layer 0 takes max(prefill_turn_tokens, hint) so concurrent
+    // read/update never double-counts n_rows.
+    std::atomic<int64_t> prefill_pf_l0_turn_tokens_hint{0};
     int prefill_pf_done_layer = -1;
     std::vector<uint8_t> prefill_pf_done_mask;
     bank_pf_state bank_pf[2];
@@ -2703,10 +2711,12 @@ struct llama_moe_slot_runtime::impl {
             int n_used_row,
             int n_rows,
             size_t pack_bytes,
-            bool sort_by_hotness);
+            bool sort_by_hotness,
+            std::vector<uint32_t> * priority_out = nullptr);
     void prefill_pf_ensure_started();
     void prefill_pf_drain(bool invalidate_done);
-    void prefill_pf_submit(int target, std::vector<int32_t> && experts);
+    void prefill_pf_submit(int target, std::vector<int32_t> && experts,
+                           std::vector<uint32_t> && priority = {});
     void prefill_pf_stop();
 
     // Async prefill->decode RAM warm worker: overlaps ~5.5 ms/layer RAM->RAM warm_from_prefill

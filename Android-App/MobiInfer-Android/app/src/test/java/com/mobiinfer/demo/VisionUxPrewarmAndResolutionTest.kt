@@ -21,7 +21,7 @@ class VisionUxPrewarmAndResolutionTest {
 
     @Test
     fun visionResolutionResolvesLimitsForQwen4Qwen35DenseAndLowVmem() {
-        val qwen4 = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b-q2k", RuntimeBackend.NPU_HEXAGON))
+        val qwen4 = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b-iq2-nl-g16", RuntimeBackend.NPU_HEXAGON))
         assertEquals(64 to 1024, VisionResolutionPreset.resolveTokenLimits(qwen4, VisionResolutionPreset.HIGH_RES))
         assertEquals(64 to 512, VisionResolutionPreset.resolveTokenLimits(qwen4, VisionResolutionPreset.BALANCED))
         assertEquals(64 to 256, VisionResolutionPreset.resolveTokenLimits(qwen4, VisionResolutionPreset.FAST))

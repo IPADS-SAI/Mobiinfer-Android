@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Section & status -->
+    <string name="agent_tools_title">Agenten-Tools (Web &amp; MCP)</string>
+    <string name="agent_tools_state_off">Aus</string>
+    <string name="agent_tools_state_active">%1$d aktiv</string>
+    <string name="agent_tools_intro">Alle Netzwerk- und MCP-Tools sind standardmäßig deaktiviert. Aktivieren Sie nur Benötigtes.</string>
+
+    <!-- Web Fetch -->
+    <string name="agent_tools_web_fetch_title">Web-Abruf (Web Fetch)</string>
+    <string name="agent_tools_web_fetch_desc">Öffentliche HTTPS-Seiten mit SSRF-Schutz lesen. Nicht eingefügte URLs erfordern immer Bestätigung.</string>
+
+    <!-- Web Search -->
+    <string name="agent_tools_web_search_title">Websuche (Web Search)</string>
+    <string name="agent_tools_web_search_desc">Sendet nur eine kurze Suchanfrage an den konfigurierten Anbieter. Kein Chatverlauf wird übertragen.</string>
+    <string name="agent_tools_search_provider_label">Suchanbieter</string>
+    <string name="agent_tools_search_provider_brave">Brave Search</string>
+    <string name="agent_tools_search_provider_tavily">Tavily</string>
+    <string name="agent_tools_search_provider_searxng">SearXNG</string>
+    <string name="agent_tools_search_provider_custom">Benutzerdefinierte JSON-API</string>
+    <string name="agent_tools_search_method_label">HTTP-Methode</string>
+    <string name="agent_tools_search_endpoint_hint">Endpunkt-URL (HTTPS)</string>
+    <string name="agent_tools_search_api_key_hint">API-Schlüssel (lokal gespeichert, nie protokolliert)</string>
+    <string name="agent_tools_search_save">Sucheinstellungen speichern</string>
+    <string name="agent_tools_search_saved">Sucheinstellungen gespeichert</string>
+    <string name="agent_tools_search_key_required">Dieser Anbieter erfordert einen API-Schlüssel.</string>
+
+    <!-- MCP Servers -->
+    <string name="agent_tools_mcp_title">MCP-Server</string>
+    <string name="agent_tools_mcp_desc">Optionale Streamable-HTTP-MCP-Server verbinden. Schreibende oder unbekannte Tools erfordern immer Freigabe.</string>
+    <string name="agent_tools_mcp_add">Server hinzufügen</string>
+    <string name="agent_tools_mcp_empty">Noch keine MCP-Server konfiguriert.</string>
+    <string name="agent_tools_mcp_test">Testen / Tools suchen</string>
+    <string name="agent_tools_mcp_edit">Bearbeiten</string>
+    <string name="agent_tools_mcp_remove">Entfernen</string>
+    <string name="agent_tools_mcp_loopback_tag">Localhost</string>
+    <string name="agent_tools_mcp_write_tag">Schreiben aktiv</string>
+    <string name="agent_tools_mcp_discovering">Tools werden gesucht…</string>
+    <string name="agent_tools_mcp_discovered_summary">%1$d sichtbare Tool(s) gefunden</string>
+    <string name="agent_tools_mcp_discovered_with_hidden">%1$d sichtbare Tool(s) gefunden (%2$d Schreib-Tools ausgeblendet)</string>
+    <string name="agent_tools_mcp_discovered_empty">Verbunden, aber keine sichtbaren Tools zurückgegeben.</string>
+    <string name="agent_tools_mcp_discover_failed">Erkennung fehlgeschlagen: %1$s</string>
+    <string name="agent_tools_mcp_removed">MCP-Server entfernt</string>
+    <string name="agent_tools_mcp_limit_reached">Maximum von %1$d MCP-Servern erreicht.</string>
+
+    <!-- Add/Edit MCP Dialog -->
+    <string name="agent_tools_mcp_dialog_add_title">MCP-Server hinzufügen</string>
+    <string name="agent_tools_mcp_dialog_edit_title">MCP-Server bearbeiten</string>
+    <string name="agent_tools_mcp_name_hint">Servername (z. B. Docs, Notes)</string>
+    <string name="agent_tools_mcp_url_hint">Endpunkt-URL (https://…/mcp)</string>
+    <string name="agent_tools_mcp_bearer_hint">Bearer-Token (optional, nie protokolliert)</string>
+    <string name="agent_tools_mcp_allow_loopback_title">Lokales Loopback erlauben</string>
+    <string name="agent_tools_mcp_allow_loopback_desc">Erlaubt nur http://127.0.0.1 oder localhost. Lokale MobiInfer-API-Ports bleiben blockiert.</string>
+    <string name="agent_tools_mcp_allow_write_title">Schreibende Tools erlauben</string>
+    <string name="agent_tools_mcp_allow_write_desc">Nicht-schreibgeschützte Tools dieses Servers anzeigen. Jeder Aufruf erfordert dennoch Bestätigung.</string>
+    <string name="agent_tools_mcp_save">Speichern</string>
+    <string name="agent_tools_mcp_name_required">Bitte geben Sie einen Servernamen ein.</string>
+
+    <!-- URL validation errors -->
+    <string name="agent_tools_url_err_empty">Bitte geben Sie eine Endpunkt-URL ein.</string>
+    <string name="agent_tools_url_err_malformed">Ungültiges URL-Format.</string>
+    <string name="agent_tools_url_err_credentials">URLs mit eingebetteten Zugangsdaten sind nicht erlaubt.</string>
+    <string name="agent_tools_url_err_https_required">Entfernte Endpunkte müssen HTTPS verwenden.</string>
+    <string name="agent_tools_url_err_loopback_required">Im Loopback-Modus sind nur localhost, 127.0.0.1 oder ::1 zulässig.</string>
+    <string name="agent_tools_url_err_loopback_not_allowed">Aktivieren Sie den Loopback-Modus für Verbindungen zu localhost.</string>
+    <string name="agent_tools_url_err_blocked_port">Dieser lokale Port ist von MobiInfer reserviert und gesperrt.</string>
+    <string name="agent_tools_url_err_unsafe_port">Entfernte HTTPS-Endpunkte müssen Port 443 verwenden.</string>
+
+    <!-- Risk badges -->
+    <string name="agent_tools_badge_read_only">READ_ONLY</string>
+    <string name="agent_tools_badge_mutating">MUTATING</string>
+
+    <!-- Chat execution UI & Consent Dialog -->
+    <string name="agent_tools_running_single">Tool wird ausgeführt: %1$s…</string>
+    <string name="agent_tools_running_multi">%1$d Tools werden ausgeführt…</string>
+    <string name="agent_tools_chip_single">Tool genutzt: %1$s</string>
+    <string name="agent_tools_chip_multi">%1$d Tools genutzt</string>
+    <string name="agent_tools_consent_title">Tool-Ausführung bestätigen</string>
+    <string name="agent_tools_consent_message">Tool: %1$s\nRisiko: %2$s\nGrund: %3$s\n\nArgumente:\n%4$s</string>
+    <string name="agent_tools_consent_allow">Einmal erlauben</string>
+    <string name="agent_tools_consent_deny">Ablehnen</string>
+</resources>

@@ -22,6 +22,7 @@ struct htp_copy_convert_params {
     uint32_t              blk_rows;         // rows moved per DMA descriptor
     struct fastdiv_values div_ne01;
     struct fastdiv_values div_ne02_ne01;
+    uint32_t              hadamard_n;       // optional in-place block FWHT on F32 src0 before F16 convert (0 = disabled)
 };
 
 struct htp_copy_reshape_params {

@@ -1481,6 +1481,7 @@ void llama_moe_slot_runtime::impl::park_expert_memory() {
     pf_htp_shadow.reset();
     pf_ema_htp_ns = 0.0;
     prefill_turn_tokens.store(0, std::memory_order_release);
+    prefill_pf_l0_turn_tokens_hint.store(0, std::memory_order_release);
     protected_layer = -1;
     was_window = false;
     cur_ubatch_tokens = 0;
@@ -2276,7 +2277,11 @@ void llama_moe_slot_runtime::prefetch_first_layer(int n_rows) {
         !pimpl->pf_delta_prealloc_active.load(std::memory_order_acquire)) {
         pimpl->prealloc_pf_delta_pool_async();
     }
-    pimpl->prefill_pf_submit(l0, std::move(pf_all));
+    auto l0_prio = llama_moe::snapshot_prev_chunk_priority(
+        pimpl->layers[(size_t) l0].pf_prev_chunk_freq, pimpl->n_expert);
+    const int64_t l0_hint = pimpl->prefill_turn_tokens.load(std::memory_order_acquire) + (n_rows > 8 ? (int64_t) n_rows : 0);
+    pimpl->prefill_pf_l0_turn_tokens_hint.store(l0_hint, std::memory_order_release);
+    pimpl->prefill_pf_submit(l0, std::move(pf_all), std::move(l0_prio));
     pimpl->prefill_pf_first_layer_primed = true;
 }
 
@@ -2284,6 +2289,7 @@ void llama_moe_slot_runtime::cancel_first_layer_prefetch() {
     pimpl->prefill_pf_drain(true);
     pimpl->join_pf_delta_prealloc(/*cancel=*/true);
     pimpl->prefill_pf_first_layer_primed = false;
+    pimpl->prefill_pf_l0_turn_tokens_hint.store(0, std::memory_order_release);
     pimpl->pf_prof.chunk_reset_by_l0 = false;
 }
 
@@ -3569,6 +3575,7 @@ bool llama_moe_slot_runtime::impl::process_prepare_layer_phase(int layer, layer_
 
     if (!window_mode && layer == first_moe_layer && n_rows > 8) {
         prefill_turn_tokens.fetch_add((int64_t) n_rows, std::memory_order_acq_rel);
+        prefill_pf_l0_turn_tokens_hint.store(0, std::memory_order_release);
     }
 
     const bool warm_enabled = prefill_warm_enabled.load(std::memory_order_acquire);
@@ -3601,6 +3608,7 @@ bool llama_moe_slot_runtime::impl::process_prepare_layer_phase(int layer, layer_
 
 void llama_moe_slot_runtime::impl::process_enter_window_phase(int layer, layer_state & state) {
     prefill_turn_tokens.store(0, std::memory_order_release);
+    prefill_pf_l0_turn_tokens_hint.store(0, std::memory_order_release);
     for (auto & st : layers) {
         if (!st.enabled) {
             continue;
@@ -3732,8 +3740,12 @@ std::vector<int32_t> build_tail_prefill_pf_request(
         int n_used_row,
         int n_rows,
         size_t pack_bytes,
-        bool sort_by_hotness) {
+        bool sort_by_hotness,
+        std::vector<uint32_t> * priority_out = nullptr) {
     std::vector<int32_t> req;
+    if (priority_out) {
+        priority_out->clear();
+    }
     if (!lookahead_pred || self.n_expert <= 0) {
         return req;
     }
@@ -3752,6 +3764,9 @@ std::vector<int32_t> build_tail_prefill_pf_request(
                 pf_score[(size_t) e] += w;
             }
         }
+    }
+    if (priority_out) {
+        *priority_out = pf_score;
     }
 
     std::vector<int32_t> ram_hits;
@@ -3870,6 +3885,7 @@ void llama_moe_slot_runtime::impl::process_prefill_split(
         ? (last_moe_layer - 1) : last_moe_layer;
     int next_target = -1;
     std::vector<int32_t> next_req;
+    std::vector<uint32_t> next_prio;
     const bool single_bank_low_mem =
         pf_delta_pool_active && pf_delta_single_bank_requested.load(std::memory_order_acquire);
     if (!single_bank_low_mem &&
@@ -3879,10 +3895,10 @@ void llama_moe_slot_runtime::impl::process_prefill_split(
         next_req = (n_rows < 128 && lookahead_pred != nullptr)
             ? build_tail_prefill_pf_request(
                   *this, layer + 1, lookahead_pred, (int) expert_ids->ne[0], n_rows,
-                  layers[(size_t) (layer + 1)].pack_bytes, /*sort_by_hotness=*/true)
+                  layers[(size_t) (layer + 1)].pack_bytes, /*sort_by_hotness=*/true, &next_prio)
             : build_prefill_pf_request(
                   layer + 1, lookahead_pred, (int) expert_ids->ne[0], n_rows,
-                  layers[(size_t) (layer + 1)].pack_bytes, /*sort_by_hotness=*/true);
+                  layers[(size_t) (layer + 1)].pack_bytes, /*sort_by_hotness=*/true, &next_prio);
         if (!next_req.empty()) {
             next_target = layer + 1;
         }
@@ -3941,6 +3957,7 @@ void llama_moe_slot_runtime::impl::process_prefill_split(
             } else {
                 prefill_pf_target = layer;
                 prefill_pf_req = std::move(req_now);
+                prefill_pf_req_prio = req_freq;
                 prefill_pf_busy = true;
                 prefill_pf_has_state.store(true, std::memory_order_release);
             }
@@ -3979,6 +3996,7 @@ void llama_moe_slot_runtime::impl::process_prefill_split(
                     prefill_pf_extra_layer = layer;
                 }
                 prefill_pf_extra.insert(prefill_pf_extra.end(), extra.begin(), extra.end());
+                prefill_pf_extra_prio = req_freq;
                 prefill_pf_busy = true;
                 prefill_pf_has_state.store(true, std::memory_order_release);
             }
@@ -3990,11 +4008,13 @@ void llama_moe_slot_runtime::impl::process_prefill_split(
             prefill_pf_submitted.fetch_add((uint64_t) next_req.size(), std::memory_order_relaxed);
             prefill_pf_next_target = next_target;
             prefill_pf_next_req = std::move(next_req);
+            prefill_pf_next_prio = std::move(next_prio);
             prefill_pf_busy = true;
             prefill_pf_has_state.store(true, std::memory_order_release);
         } else {
             prefill_pf_next_target = -1;
             prefill_pf_next_req.clear();
+            prefill_pf_next_prio.clear();
         }
         prefill_pf_cv.notify_one();
 
@@ -4043,7 +4063,7 @@ void llama_moe_slot_runtime::impl::process_prefill_split(
         if (!split_missing.empty()) {
             try {
                 install_pending(state, split_missing, /*window_mode=*/false, &bp,
-                                /*expert_priority=*/nullptr, /*allow_dsp_sync=*/true);
+                                req_freq.empty() ? nullptr : &req_freq, /*allow_dsp_sync=*/true);
             } catch (const std::exception & ex) {
                 record_step_error(layer, ex.what());
                 std::vector<int32_t> masked(count, -1);
@@ -4201,6 +4221,7 @@ void llama_moe_slot_runtime::impl::process_prefill_chained(
         ? (last_moe_layer - 1) : last_moe_layer;
     int next_target = -1;
     std::vector<int32_t> next_req;
+    std::vector<uint32_t> next_prio;
     const bool single_bank_low_mem =
         pf_delta_pool_active && pf_delta_single_bank_requested.load(std::memory_order_acquire);
     if (!single_bank_low_mem &&
@@ -4210,10 +4231,10 @@ void llama_moe_slot_runtime::impl::process_prefill_chained(
         next_req = (n_rows < 128 && lookahead_pred != nullptr)
             ? build_tail_prefill_pf_request(
                   *this, layer + 1, lookahead_pred, (int) expert_ids->ne[0], n_rows,
-                  layers[(size_t) (layer + 1)].pack_bytes, /*sort_by_hotness=*/false)
+                  layers[(size_t) (layer + 1)].pack_bytes, /*sort_by_hotness=*/false, &next_prio)
             : build_prefill_pf_request(
                   layer + 1, lookahead_pred, (int) expert_ids->ne[0], n_rows,
-                  layers[(size_t) (layer + 1)].pack_bytes, /*sort_by_hotness=*/false);
+                  layers[(size_t) (layer + 1)].pack_bytes, /*sort_by_hotness=*/false, &next_prio);
         if (!next_req.empty()) {
             next_target = layer + 1;
         }
@@ -4268,6 +4289,7 @@ void llama_moe_slot_runtime::impl::process_prefill_chained(
             } else {
                 prefill_pf_target = layer;
                 prefill_pf_req = std::move(req_now);
+                prefill_pf_req_prio = req_freq;
                 prefill_pf_busy = true;
                 prefill_pf_has_state.store(true, std::memory_order_release);
             }
@@ -4298,6 +4320,7 @@ void llama_moe_slot_runtime::impl::process_prefill_chained(
                     prefill_pf_extra_layer = layer;
                 }
                 prefill_pf_extra.insert(prefill_pf_extra.end(), extra.begin(), extra.end());
+                prefill_pf_extra_prio = req_freq;
                 prefill_pf_busy = true;
                 prefill_pf_has_state.store(true, std::memory_order_release);
             }
@@ -4310,11 +4333,13 @@ void llama_moe_slot_runtime::impl::process_prefill_chained(
             prefill_pf_submitted.fetch_add((uint64_t) next_req.size(), std::memory_order_relaxed);
             prefill_pf_next_target = next_target;
             prefill_pf_next_req = std::move(next_req);
+            prefill_pf_next_prio = std::move(next_prio);
             prefill_pf_busy = true;
             prefill_pf_has_state.store(true, std::memory_order_release);
         } else {
             prefill_pf_next_target = -1;
             prefill_pf_next_req.clear();
+            prefill_pf_next_prio.clear();
         }
 
         prefill_pf_cv.notify_one();
@@ -4359,7 +4384,7 @@ void llama_moe_slot_runtime::impl::process_prefill_chained(
         }
         try {
             install_pending(state, fallback_missing, /*window_mode=*/false, &bp,
-                            /*expert_priority=*/nullptr, /*allow_dsp_sync=*/true);
+                            req_freq.empty() ? nullptr : &req_freq, /*allow_dsp_sync=*/true);
         } catch (const std::exception & ex) {
             record_step_error(layer, ex.what());
             std::vector<int32_t> masked(count, -1);
@@ -5804,7 +5829,7 @@ void llama_moe_slot_runtime::impl::process_publish_tail(
                 pf_unique.resize(32);
             }
             if (!pf_unique.empty()) {
-                prefill_pf_submit(layer + 1, std::move(pf_unique));
+                prefill_pf_submit(layer + 1, std::move(pf_unique), std::vector<uint32_t>(pf_freq));
             }
         } else {
             const int pf_all_rows = prefill_prefetch_all_rows_effective();
@@ -5813,7 +5838,11 @@ void llama_moe_slot_runtime::impl::process_publish_tail(
                 for (int32_t e = 0; e < n_expert; ++e) {
                     pf_unique[(size_t) e] = e;
                 }
-                prefill_pf_submit(layer + 1, std::move(pf_unique));
+                auto prev_prio = (layer + 1 < (int) layers.size())
+                    ? llama_moe::snapshot_prev_chunk_priority(
+                          layers[(size_t) (layer + 1)].pf_prev_chunk_freq, n_expert)
+                    : std::vector<uint32_t>{};
+                prefill_pf_submit(layer + 1, std::move(pf_unique), std::move(prev_prio));
             }
         }
     }
