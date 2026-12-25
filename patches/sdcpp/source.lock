@@ -5,7 +5,7 @@
   "base_tree": "602498e78d1b02dc6cbaf634ed1fe3e4acf9b819",
   "compat_patch_count": 5,
   "compat_tree": "55d525b7ef347ac7d739548d36bcb9c8cf25e659",
-  "source_tree": "9710c07bbca38a77283972e90bc2d03a1aa4ed23",
+  "source_tree": "b64c92d5439adb8a084424176887dbbf3c55297a",
   "series_file": "series",
   "series_sha256": "89b6065d518760023618802d5c1f61ef88813b689977fae929a591f67298c89e",
   "patches": [
@@ -59,7 +59,7 @@
     },
     {
       "name": "97-hexagon-imagegen-kernels.patch",
-      "sha256": "f5cb586ca26c5ba052d5f36d66af7ce2c4c2448785ddd3739550ba0d3954f024"
+      "sha256": "35be450e27e55dfa213695ce1aaf4e1f2623d868668f643a5e9a720b1336c3bf"
     },
     {
       "name": "98-sdcpp-runtime-prefetch-and-cache.patch",

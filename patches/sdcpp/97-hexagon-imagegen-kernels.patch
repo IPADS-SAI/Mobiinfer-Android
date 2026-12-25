@@ -2949,7 +2949,7 @@ index b492c8da..7c023d51 100644
 +        last.outputs.clear();
 +        last.outputs.push_back(gn_out);
 +        last.fused.push_back(node.node);
-+        for (const ggml_tensor * ft : node.fused) {
++        for (ggml_tensor * ft : node.fused) {
 +            last.fused.push_back(ft);
 +        }
 +        memcpy(last.kernel_params, node.kernel_params, sizeof(last.kernel_params));
