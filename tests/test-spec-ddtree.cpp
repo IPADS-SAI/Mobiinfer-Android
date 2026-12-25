@@ -51,6 +51,20 @@
 #include <utility>
 #include <vector>
 
+#if defined(__has_feature)
+#  if __has_feature(address_sanitizer) || __has_feature(undefined_behavior_sanitizer) || \
+      __has_feature(memory_sanitizer) || __has_feature(thread_sanitizer)
+#    define DDTREE_TEST_HAS_SANITIZER 1
+#  endif
+#endif
+#if !defined(DDTREE_TEST_HAS_SANITIZER) && \
+    (defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_UNDEFINED__) || defined(__SANITIZE_THREAD__))
+#  define DDTREE_TEST_HAS_SANITIZER 1
+#endif
+#if !defined(DDTREE_TEST_HAS_SANITIZER)
+#  define DDTREE_TEST_HAS_SANITIZER 0
+#endif
+
 namespace {
 
 int g_pass = 0;
@@ -1527,7 +1541,15 @@ void test_qwen4_hybrid_gdn_e2e_ddtree() {
 // Test 5: Host CPU Latency SLA (< 50 us Best-First DDTree Expansion + Mask)
 // ============================================================================
 void test_cpu_expansion_latency() {
-    std::printf("[Test 5] Host CPU Best-First DDTree expansion latency benchmark (< 50 us SLA)...\n");
+#if DDTREE_TEST_HAS_SANITIZER
+    constexpr double kMedianSlaUs = 500.0;
+    constexpr const char * kSlaSuffix = " (sanitizer)";
+#else
+    constexpr double kMedianSlaUs = 50.0;
+    constexpr const char * kSlaSuffix = "";
+#endif
+    std::printf("[Test 5] Host CPU Best-First DDTree expansion latency benchmark (< %.0f us%s SLA)...\n",
+                kMedianSlaUs, kSlaSuffix);
 
     // Realistic DFlash2 selector lattice size K=32, m=8 budget
     constexpr int32_t kSelectorK = 32;
@@ -1581,10 +1603,11 @@ void test_cpu_expansion_latency() {
     std::sort(samples_us.begin(), samples_us.end());
     const double median_us = samples_us[samples_us.size() / 2];
     const double p95_us    = samples_us[(samples_us.size() * 95) / 100];
-    std::printf("  DDTree m=8 (K=32 conditional softmax + heap + leaf map + mask): median=%.2f us, p95=%.2f us\n",
-                median_us, p95_us);
-    CHECK_MSG(median_us < 50.0,
-              "DDTree expansion median latency exceeded 50 us SLA: " + std::to_string(median_us) + " us");
+    std::printf("  DDTree m=8 (K=32 conditional softmax + heap + leaf map + mask): median=%.2f us, p95=%.2f us (SLA < %.0f us%s)\n",
+                median_us, p95_us, kMedianSlaUs, kSlaSuffix);
+    CHECK_MSG(median_us < kMedianSlaUs,
+              "DDTree expansion median latency exceeded " + std::to_string(static_cast<int>(kMedianSlaUs)) +
+              " us" + kSlaSuffix + " SLA: " + std::to_string(median_us) + " us");
 }
 
 // ============================================================================
