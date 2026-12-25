@@ -1356,9 +1356,10 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     // geometry. A paged session can instead grow into its virtual ceiling.
     if (dynamic_window && !chunk_paging_on) {
         const int64_t available_mib = mobiinfer::read_proc_mem_available_mb();
-        const int startup_mb = moe_nonpaged_startup_budget_mb(memory_budget_mb, available_mib);
-        LOGi("MoE runtime: nonpaged elastic startup requested=%dMB available=%lldMiB budget=%dMB",
-             memory_budget_mb, (long long) available_mib, startup_mb);
+        const int startup_mb = moe_nonpaged_startup_budget_mb(memory_budget_mb, available_mib, phys_bytes);
+        LOGi("MoE runtime: nonpaged elastic startup requested=%dMB available=%lldMiB ram_gb=%.1f budget=%dMB",
+             memory_budget_mb, (long long) available_mib,
+             phys_bytes / (1024.0 * 1024.0 * 1024.0), startup_mb);
         memory_budget_mb = startup_mb;
     }
     impl->memory_budget_mb = memory_budget_mb;

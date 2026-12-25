@@ -222,14 +222,25 @@ inline float default_draft_p_min(const DraftDefaultsInput & in) {
         return 0.30f;
     }
     if (in.is_dflash && in.qwen4 && in.cache_slots > 0) {
-        if (!in.is_q2k_layer && in.cache_slots <= 140) {
-            return 0.30f;
+        if (!in.is_q2k_layer) {
+            return in.cache_slots <= 140 ? 0.30f : 0.0f;
         }
-        if (in.cache_slots <= 64) {
-            return 0.20f;
-        }
+        // Keep cumulative p_min=0.25 on wider Q2_K windows (> 64 slots) instead
+        // of dropping to 0.0 so high-entropy prose (e.g. Chinese) does not flood
+        // cold-expert UFS reads with low-confidence draft tokens.
+        return in.cache_slots <= 64 ? 0.20f : 0.25f;
     }
     return 0.0f;
+}
+
+// Keep Hexagon DMA pacing disabled (mode=0) whenever the Local API server is
+// actively serving, so moving the UI Activity to the background does not
+// throttle Local API inference to mode 3.
+inline int resolve_lifecycle_dma_pace_mode(int requested_mode, bool local_api_active) {
+    if (local_api_active && requested_mode != 0) {
+        return 0;
+    }
+    return requested_mode;
 }
 
 inline float resolve_draft_p_min(float cfg_draft_p_min, float auto_p_min) {

@@ -719,9 +719,9 @@ static void test_speculative_defaults_policy() {
         assert(mobiinfer::default_hc_group_norm(other) == 2);
         assert(default_draft_n_max(other) == 5);
         in.cache_slots = 172;
-        assert(default_draft_p_min(in) == 0.0f);
+        assert(default_draft_p_min(in) == 0.25f);
         in.cache_slots = 65;
-        assert(default_draft_p_min(in) == 0.0f);
+        assert(default_draft_p_min(in) == 0.25f);
         in.cache_slots = 64;
         assert(default_draft_p_min(in) == 0.20f);
         in.cache_slots = 40;
@@ -730,6 +730,12 @@ static void test_speculative_defaults_policy() {
         assert(default_draft_p_min(in) == 0.0f);
         in.cache_slots = -1;
         assert(default_draft_p_min(in) == 0.0f);
+
+        // Local API active keeps lifecycle DMA pace mode at 0.
+        assert(mobiinfer::resolve_lifecycle_dma_pace_mode(3, true) == 0);
+        assert(mobiinfer::resolve_lifecycle_dma_pace_mode(0, true) == 0);
+        assert(mobiinfer::resolve_lifecycle_dma_pace_mode(3, false) == 3);
+        assert(mobiinfer::resolve_lifecycle_dma_pace_mode(0, false) == 0);
 
         in.is_q2k_layer = false;
         assert(mobiinfer::default_hc_group_norm(in) == 2);
