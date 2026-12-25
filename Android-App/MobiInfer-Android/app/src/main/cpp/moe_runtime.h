@@ -2,6 +2,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include "src/llama-kv-snapshot-store.h"
+
 #include <array>
 #include <atomic>
 #include <functional>
@@ -101,7 +103,7 @@ public:
     void setSessionKvSnapshotStore(
             std::shared_ptr<llama_kv_snapshot_store> store,
             std::shared_ptr<std::atomic<bool>>       enabled_flag,
-            uint32_t                                 min_tokens = 4096);
+            uint32_t                                 min_tokens = k_llama_kv_snapshot_default_min_tokens);
     void invalidateKvSnapPreload();
     bool start();
     // Starts the OpenAI-compatible HTTP server sharing the loaded server_context.
@@ -140,6 +142,7 @@ public:
     void restore(const std::vector<RestoreTurn> & turns);
     void resetPerformanceStats();
     std::array<double, 5> performanceStats() const;
+    std::string lastRequestDiagnosticsJson() const;
     bool contextTruncated() const;
     // Submit a pressure step to the sole context owner (impl->worker) via
     // server_context::wakeup() and wait boundedly for completion. Never touches

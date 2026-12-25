@@ -596,7 +596,8 @@ class ModelManagerActivity : AppCompatActivity() {
             thermalStatus = BenchmarkRunner.readThermalStatusLabel(appCtx),
             localApiRunning = localApiRunning,
             localApiLanEnabled = LlamaEngine.isLocalApiLanEnabled(appCtx),
-            generatedAt = generatedAt
+            generatedAt = generatedAt,
+            recentRequestDiagnostics = engine.recentRequestDiagnosticsSnapshot()
         )
     }
 
