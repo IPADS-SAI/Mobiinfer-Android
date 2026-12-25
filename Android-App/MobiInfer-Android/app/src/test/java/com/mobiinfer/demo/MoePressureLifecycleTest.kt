@@ -63,6 +63,22 @@ class MoePressureLifecycleTest {
     }
 
     @Test
+    fun failedLoadBeforeAttachInvalidatesTheUnownedQueue() {
+        MoeMemoryPressure.detach(owner)
+        MoeMemoryPressure.onLowMemory()
+        val before = MoeMemoryPressure.snapshot()
+        assertNotNull(before.pending)
+
+        // A load can fail while resolving the projector before registering an owner.
+        MoeMemoryPressure.detach(RecordingOwner())
+        val after = MoeMemoryPressure.snapshot()
+        assertTrue(after.epoch > before.epoch)
+        assertNull(after.pending)
+        assertEquals(before.clearedDuringLifecycle + 1, after.clearedDuringLifecycle)
+        assertEquals(before.consumed, after.consumed)
+    }
+
+    @Test
     fun lateDetachCannotInvalidateTheReplacementOwner() {
         val old = owner
         owner = RecordingOwner()

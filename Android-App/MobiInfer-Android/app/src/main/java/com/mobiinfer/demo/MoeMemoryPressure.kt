@@ -253,13 +253,14 @@ object MoeMemoryPressure {
         return epoch
     }
 
-    /** Only the current owner may invalidate the queue and cancel process-wide native pressure. */
+    /** A failed load can detach before registering. A replacement owner must be left alone. */
     fun detach(oldOwner: Owner, cancelNative: () -> Unit = {}) {
         synchronized(lifecycle) {
-            if (registration?.owner !== oldOwner) return
+            val active = registration
+            if (active != null && active.owner !== oldOwner) return
             registration = null
             requests.beginEpoch()
-            cancelNative()
+            if (active != null) cancelNative()
         }
     }
 
