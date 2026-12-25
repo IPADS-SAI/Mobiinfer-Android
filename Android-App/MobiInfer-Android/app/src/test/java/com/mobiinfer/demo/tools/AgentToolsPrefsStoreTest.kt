@@ -267,6 +267,15 @@ class AgentToolsPrefsStoreTest {
             AgentToolsPrefsStore.validateMcpServerUrl("http://127.0.0.1:9000/mcp", allowLoopback = true)
                 is AgentToolsPrefsStore.UrlValidationResult.Valid,
         )
+        // Cleartext HTTP on ::1 is blocked by network_security_config.xml; HTTPS on ::1 is allowed.
+        assertEquals(
+            AgentToolsPrefsStore.UrlValidationResult.Invalid(AgentToolsPrefsStore.UrlValidationError.HTTPS_REQUIRED),
+            AgentToolsPrefsStore.validateMcpServerUrl("http://[::1]:9000/mcp", allowLoopback = true),
+        )
+        assertTrue(
+            AgentToolsPrefsStore.validateMcpServerUrl("https://[::1]:9000/mcp", allowLoopback = true)
+                is AgentToolsPrefsStore.UrlValidationResult.Valid,
+        )
     }
 
     @Test

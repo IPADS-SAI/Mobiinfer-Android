@@ -294,6 +294,8 @@ internal class AgentToolsSettingsController(
             }
             AgentToolsPrefsStore.saveMcpServers(activity.applicationContext, updated)
             if (!checked) {
+                discoveryJobs.remove(server.id)?.cancel()
+                lastDiscoveryOutcomes.remove(server.id)
                 AgentToolsRuntime.mcpClientManager.removeServer(server.id)
             }
             refresh()
@@ -451,6 +453,7 @@ internal class AgentToolsSettingsController(
         val serverConfig = server.toMcpServerConfig(extraBlockedLocalPorts = blockedPorts)
 
         val job = activity.lifecycleScope.launch {
+            val selfJob = coroutineContext[Job]
             try {
                 val attempt = runCatchingNonCancellation {
                     AgentToolsRuntime.mcpClientManager.discoverServerTools(serverConfig)
@@ -465,11 +468,23 @@ internal class AgentToolsSettingsController(
                         safeMessage = "Unexpected discovery error.",
                     )
                 }
-                lastDiscoveryOutcomes[server.id] = outcome
+                // Re-verify persisted server config before committing UI outcome so a
+                // concurrent disable/edit-save cannot be resurrected by an in-flight call.
+                val latest = AgentToolsPrefsStore.load(activity.applicationContext)
+                    .mcpServers
+                    .firstOrNull { it.id == server.id }
+                if (latest == null || !latest.enabled || latest.allowWriteTools != server.allowWriteTools || latest.url != server.url) {
+                    AgentToolsRuntime.mcpClientManager.removeServer(server.id)
+                    lastDiscoveryOutcomes.remove(server.id)
+                } else {
+                    lastDiscoveryOutcomes[server.id] = outcome
+                }
             } catch (ce: CancellationException) {
                 throw ce
             } finally {
-                discoveryJobs.remove(server.id)
+                if (discoveryJobs[server.id] === selfJob) {
+                    discoveryJobs.remove(server.id)
+                }
                 if (!activity.isDestroyed && !activity.isFinishing) {
                     renderMcpServersList()
                 }
@@ -553,7 +568,9 @@ internal class AgentToolsSettingsController(
                     currentConfig.mcpServers.map { if (it.id == existing.id) updatedEntry else it }
                 }
                 AgentToolsPrefsStore.saveMcpServers(activity.applicationContext, nextList)
-                // Clear stale cached discovery when config changes so policy tightening fails closed.
+                // Cancel any in-flight discovery and clear stale cached tools so policy
+                // tightening (e.g. allowWriteTools=false or URL change) fails closed.
+                discoveryJobs.remove(updatedEntry.id)?.cancel()
                 lastDiscoveryOutcomes.remove(updatedEntry.id)
                 AgentToolsRuntime.mcpClientManager.removeServer(updatedEntry.id)
                 dialog.dismiss()

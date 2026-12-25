@@ -220,18 +220,14 @@ object AgentToolsProtocol {
         rawBody: String,
         fallbackCallId: String,
     ): ParsedAgentToolCall? {
-        val trimmed = ImageTool.normalizePunctuation(rawBody.trim())
+        val trimmed = rawBody.trim()
         if (trimmed.isEmpty()) return null
-        val jsonStart = trimmed.indexOf('{')
-        val jsonEnd = trimmed.lastIndexOf('}')
-        if (jsonStart < 0 || jsonEnd <= jsonStart) return null
-        val candidate = trimmed.substring(jsonStart, jsonEnd + 1)
-
-        val root = try {
-            LocalServerChatClient.MinimalJson.parse(candidate) as? Map<*, *>
-        } catch (_: IllegalArgumentException) {
-            null
-        } ?: return null
+        // Parse strict JSON first so Chinese curly quotes (“...”) inside valid string
+        // values are preserved; only fall back to punctuation normalization if strict
+        // parsing fails (e.g., full-width structural delimiters from small models).
+        val root = parseJsonObjectCandidate(trimmed)
+            ?: parseJsonObjectCandidate(ImageTool.normalizePunctuation(trimmed))
+            ?: return null
 
         val rawName = ((root["name"] as? String) ?: (root["tool"] as? String))?.trim().orEmpty()
         if (rawName.isEmpty()) return null
@@ -257,6 +253,18 @@ object AgentToolsProtocol {
             toolName = rawName,
             argumentsJson = argumentsJson,
         )
+    }
+
+    private fun parseJsonObjectCandidate(text: String): Map<*, *>? {
+        val jsonStart = text.indexOf('{')
+        val jsonEnd = text.lastIndexOf('}')
+        if (jsonStart < 0 || jsonEnd <= jsonStart) return null
+        val candidate = text.substring(jsonStart, jsonEnd + 1)
+        return try {
+            LocalServerChatClient.MinimalJson.parse(candidate) as? Map<*, *>
+        } catch (_: IllegalArgumentException) {
+            null
+        }
     }
 
     /**

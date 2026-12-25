@@ -367,8 +367,13 @@ object AgentToolsPrefsStore {
 
         // allowLoopback == true matches SsrfGuard.Policy.explicitLoopback semantics:
         // permit ONLY explicit loopback hosts and block MobiInfer's own ports.
+        // Android network_security_config.xml permits cleartext HTTP only for
+        // 127.0.0.1 and localhost (not IPv6 literal ::1), so require HTTPS on ::1.
         if (!isLiteralLoopback) {
             return UrlValidationResult.Invalid(UrlValidationError.LOOPBACK_REQUIRED)
+        }
+        if (host == "::1" && scheme != "https") {
+            return UrlValidationResult.Invalid(UrlValidationError.HTTPS_REQUIRED)
         }
         val blockedPorts = SsrfGuard.ALWAYS_BLOCKED_LOCAL_PORTS + extraBlockedLocalPorts
         if (effectivePort in blockedPorts) {

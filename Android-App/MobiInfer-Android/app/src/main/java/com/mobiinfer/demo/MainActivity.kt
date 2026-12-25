@@ -238,12 +238,13 @@ class MainActivity : AppCompatActivity() {
         ChatExportCoordinator(this)
     }
 
-    private val agentToolsCoordinator: AgentToolsCoordinator by lazy {
+    private val agentToolsCoordinatorDelegate = lazy {
         AgentToolsCoordinator(
             activity = this,
             engineProvider = { if (::engine.isInitialized) engine else null },
         )
     }
+    private val agentToolsCoordinator: AgentToolsCoordinator by agentToolsCoordinatorDelegate
 
     private val documentAttachmentCoordinator: DocumentAttachmentCoordinator by lazy {
         DocumentAttachmentCoordinator(
@@ -733,8 +734,8 @@ class MainActivity : AppCompatActivity() {
         }
         chatAdapter.setOnStopClick {
             engine.cancelGeneration()
-            if (agentToolsCoordinator.isAnyToolEnabled()) {
-                cancelActiveGeneration()
+            if (agentToolsCoordinatorDelegate.isInitialized() && agentToolsCoordinator.isAnyToolEnabled()) {
+                generationJob?.cancel()
             }
             // A draw is not part of the llama stream: without this the stop
             // button left the image job running for its full minute.
@@ -3288,6 +3289,9 @@ class MainActivity : AppCompatActivity() {
                 }
                 chatAdapter.setGeneratingDone(aiMsgId)
                 chatAdapter.clearActiveAiMessage()
+                if (generationJob?.isActive != true && !isLoadingConversation && !isBusy()) {
+                    enableInput(true)
+                }
                 submitCompletedStreamList(shouldFollowBottom)
                 persistCurrentConversation()
                 refreshConversationList()
@@ -3559,7 +3563,9 @@ class MainActivity : AppCompatActivity() {
         updateKeepScreenOn(false)
         otaUpdateCoordinator.dismissDialogs()
         crashReportCoordinator.dismissDialogs()
-        agentToolsCoordinator.dismissDialogs()
+        if (agentToolsCoordinatorDelegate.isInitialized()) {
+            agentToolsCoordinator.onDestroy()
+        }
         xiaomiNpuNoticeDialog?.dismiss()
         xiaomiNpuNoticeDialog = null
         legacySnapdragonNoticeDialog?.dismiss()

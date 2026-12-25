@@ -16,6 +16,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 
@@ -27,18 +28,27 @@ import kotlin.coroutines.resume
  */
 object AgentToolsRuntime {
 
-    private val dynamicBlockedPortsProvider = AtomicReference<() -> Set<Int>>({ emptySet() })
+    private val dynamicBlockedPortsProvider = AtomicReference<WeakReference<() -> Set<Int>>?>(null)
 
     val mcpClientManager: McpClientManager = McpClientManager(
-        blockedLocalPortsProvider = { dynamicBlockedPortsProvider.get().invoke() },
+        blockedLocalPortsProvider = { currentBlockedLocalPorts() },
     )
 
     fun registerBlockedLocalPortsProvider(provider: () -> Set<Int>) {
-        dynamicBlockedPortsProvider.set(provider)
+        dynamicBlockedPortsProvider.set(WeakReference(provider))
     }
 
-    fun currentBlockedLocalPorts(): Set<Int> =
-        runCatching { dynamicBlockedPortsProvider.get().invoke() }.getOrDefault(emptySet())
+    fun unregisterBlockedLocalPortsProvider(provider: () -> Set<Int>) {
+        val current = dynamicBlockedPortsProvider.get()
+        if (current?.get() === provider) {
+            dynamicBlockedPortsProvider.compareAndSet(current, null)
+        }
+    }
+
+    fun currentBlockedLocalPorts(): Set<Int> {
+        val provider = dynamicBlockedPortsProvider.get()?.get() ?: return emptySet()
+        return runCatching { provider.invoke() }.getOrDefault(emptySet())
+    }
 }
 
 /**
@@ -103,22 +113,23 @@ class AgentToolsEngine(
     fun promptFingerprint(): String {
         val cfg = activeConfig()
         if (!cfg.hasAnyEnabledTool) return ""
-        val activeServerIds = cfg.enabledMcpServers.mapTo(HashSet()) { it.id }
-        val registeredNames = mcpClientManager.getRegisteredTools()
-            .filter { it.serverId in activeServerIds }
-            .map { it.descriptor.namespacedName }
+        val registeredNames = activeMcpTools(cfg).map { it.namespacedName }
         return cfg.capabilityFingerprint(registeredNames)
     }
 
     /**
      * Returns visible MCP tool descriptors belonging to currently enabled
-     * servers only (stale/disabled servers are excluded).
+     * servers only, enforcing each server's persisted `allowWriteTools` policy
+     * as defense-in-depth against stale cached discovery snapshots.
      */
     fun activeMcpTools(config: AgentToolsConfig = activeConfig()): List<McpProtocol.McpToolDescriptor> {
-        val enabledIds = config.enabledMcpServers.mapTo(HashSet()) { it.id }
-        if (enabledIds.isEmpty()) return emptyList()
+        val enabledById = config.enabledMcpServers.associateBy { it.id }
+        if (enabledById.isEmpty()) return emptyList()
         return mcpClientManager.getRegisteredTools()
-            .filter { it.serverId in enabledIds }
+            .filter { registered ->
+                val stored = enabledById[registered.serverId] ?: return@filter false
+                registered.descriptor.risk == McpToolClassifier.ToolRisk.READ_ONLY || stored.allowWriteTools
+            }
             .map { it.descriptor }
     }
 
@@ -207,11 +218,12 @@ class AgentToolsEngine(
                 httpClient,
             )
         }
-        val enabledIds = config.enabledMcpServers.mapTo(HashSet()) { it.id }
-        if (enabledIds.isNotEmpty()) {
+        val enabledById = config.enabledMcpServers.associateBy { it.id }
+        if (enabledById.isNotEmpty()) {
             val sharedMcpHandler = mcpClientManager.createToolHandler()
             for (registered in mcpClientManager.getRegisteredTools()) {
-                if (registered.serverId in enabledIds) {
+                val stored = enabledById[registered.serverId] ?: continue
+                if (registered.descriptor.risk == McpToolClassifier.ToolRisk.READ_ONLY || stored.allowWriteTools) {
                     handlers[registered.descriptor.namespacedName] = sharedMcpHandler
                 }
             }
@@ -287,7 +299,7 @@ class AgentToolsEngine(
                 val req = requests.getOrNull(idx)
                 val status = when {
                     !result.isError -> AgentToolsProtocol.TraceStatus.SUCCESS
-                    result.content.contains("denied", ignoreCase = true) ->
+                    result.content.startsWith("Tool call denied:") ->
                         AgentToolsProtocol.TraceStatus.DENIED
                     else -> AgentToolsProtocol.TraceStatus.ERROR
                 }
@@ -391,15 +403,16 @@ internal class AgentToolsCoordinator(
     private val engineProvider: () -> LlamaEngine?,
 ) {
     private var activeConsentDialog: AlertDialog? = null
+    private val blockedLocalPortsCallback: () -> Set<Int> = ::resolveBlockedLocalPorts
 
     private val engine: AgentToolsEngine = AgentToolsEngine(
         prefsProvider = { AgentToolsPrefsStore.prefs(activity.applicationContext) },
         mcpClientManager = AgentToolsRuntime.mcpClientManager,
-        blockedLocalPortsProvider = ::resolveBlockedLocalPorts,
+        blockedLocalPortsProvider = blockedLocalPortsCallback,
     )
 
     init {
-        AgentToolsRuntime.registerBlockedLocalPortsProvider(::resolveBlockedLocalPorts)
+        AgentToolsRuntime.registerBlockedLocalPortsProvider(blockedLocalPortsCallback)
     }
 
     fun isAnyToolEnabled(): Boolean = engine.isAnyToolEnabled()
@@ -453,8 +466,24 @@ internal class AgentToolsCoordinator(
     )
 
     fun dismissDialogs() {
-        activeConsentDialog?.dismiss()
+        dismissDialogSafely(activeConsentDialog)
         activeConsentDialog = null
+    }
+
+    fun onDestroy() {
+        dismissDialogs()
+        AgentToolsRuntime.unregisterBlockedLocalPortsProvider(blockedLocalPortsCallback)
+    }
+
+    private fun dismissDialogSafely(dialog: AlertDialog?) {
+        if (dialog == null) return
+        try {
+            if (dialog.isShowing) {
+                dialog.dismiss()
+            }
+        } catch (_: RuntimeException) {
+            // Activity window may already be detached during rapid teardown.
+        }
     }
 
     private fun resolveBlockedLocalPorts(): Set<Int> {
@@ -498,7 +527,7 @@ internal class AgentToolsCoordinator(
             }
 
             try {
-                activeConsentDialog?.dismiss()
+                dismissDialogSafely(activeConsentDialog)
                 val dialog = AlertDialog.Builder(activity)
                     .setTitle(R.string.agent_tools_consent_title)
                     .setMessage(message)
@@ -521,7 +550,7 @@ internal class AgentToolsCoordinator(
                 cont.invokeOnCancellation {
                     activity.runOnUiThread {
                         if (activeConsentDialog === dialog) activeConsentDialog = null
-                        dialog.dismiss()
+                        dismissDialogSafely(dialog)
                     }
                 }
                 dialog.show()

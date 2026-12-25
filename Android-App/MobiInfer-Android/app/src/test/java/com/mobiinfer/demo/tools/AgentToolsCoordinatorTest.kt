@@ -552,4 +552,136 @@ class AgentToolsCoordinatorTest {
         val mixed = "Checking the web...\n$openAiCall"
         assertEquals("Checking the web...", AgentToolsProtocol.stripToolCalls(mixed))
     }
+
+    @Test
+    fun defenseInDepthFiltersStaleMutatingMcpToolsWhenAllowWriteDisabled() = runBlocking {
+        val serverPermissive = StoredMcpServer(
+            id = "srv_vault",
+            name = "Vault",
+            url = "https://vault.example.com/mcp",
+            enabled = true,
+            allowLoopback = false,
+            allowWriteTools = true,
+        )
+        val toolsJson = """[
+            {"name":"read_item","description":"Read item","inputSchema":{"type":"object","properties":{}},"annotations":{"readOnlyHint":true,"destructiveHint":false}},
+            {"name":"wipe_item","description":"Wipe item","inputSchema":{"type":"object","properties":{}},"annotations":{"readOnlyHint":false,"destructiveHint":true}}
+        ]"""
+        val serverCalls = AtomicInteger(0)
+        // Simulate stale cache discovered while allowWriteTools was true.
+        val mcpManager = newMcpManagerWithTools(
+            serverConfig = serverPermissive.toMcpServerConfig(),
+            toolsJson = toolsJson,
+            callCountOut = serverCalls,
+        )
+        assertEquals(2, mcpManager.getRegisteredTools().size)
+
+        // Now tighten persisted preference to allowWriteTools = false without clearing manager.
+        val prefs = FakeSharedPreferences()
+        AgentToolsPrefsStore.save(
+            prefs,
+            AgentToolsConfig(mcpServers = listOf(serverPermissive.copy(allowWriteTools = false))),
+        )
+        val engine = AgentToolsEngine(
+            prefsProvider = { prefs },
+            mcpClientManager = mcpManager,
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+
+        val readName = McpToolClassifier.namespaceToolName(serverPermissive.slug(), "read_item")
+        val wipeName = McpToolClassifier.namespaceToolName(serverPermissive.slug(), "wipe_item")
+
+        val activeNames = engine.activeMcpTools().map { it.namespacedName }
+        assertEquals(listOf(readName), activeNames)
+        val schemas = engine.composeToolSchemasJson(imageToolEnabled = false).orEmpty()
+        assertTrue(schemas.contains(readName))
+        assertFalse("Mutating tool must be excluded from schemas when allowWriteTools=false", schemas.contains(wipeName))
+
+        // Even if the model attempts to call the stale mutating tool, orchestrator must reject without invoking server.
+        val outcome = engine.runToolLoop(
+            rawUserMessage = "Wipe it",
+            initialModelOutput = """<tool_call>{"name":"$wipeName","arguments":{}}</tool_call>""",
+            consentPrompter = { _, _ -> ConsentDecision.ALLOW_ONCE },
+            runFollowUpModelTurn = { "Unavailable." },
+        )
+        assertTrue(outcome is AgentToolsEngine.LoopOutcome.Completed)
+        assertEquals(0, serverCalls.get())
+        assertEquals(AgentToolsProtocol.TraceStatus.ERROR, (outcome as AgentToolsEngine.LoopOutcome.Completed).traces.single().status)
+    }
+
+    @Test
+    fun protocolPreservesCurlyQuotesInsideValidJsonStringsAndStillRecoversFullWidthDelimiters() {
+        val validWithCurlyQuotes =
+            """<tool_call>{"name":"web_search","arguments":{"query":"Explain \u201Chello\u201D world"}}</tool_call>"""
+        val parsedValid = AgentToolsProtocol.parseAgentToolCalls(validWithCurlyQuotes)
+        assertEquals(1, parsedValid.size)
+        val argsMap = LocalServerChatClient.MinimalJson.parse(parsedValid[0].argumentsJson) as Map<*, *>
+        assertEquals("Explain \u201Chello\u201D world", argsMap["query"])
+
+        // Malformed full-width structural punctuation still falls back cleanly.
+        val fullWidth =
+            """<tool_call>{"name"："web_search"，"arguments"：{"query"："fallback"}}</tool_call>"""
+        val parsedFallback = AgentToolsProtocol.parseAgentToolCalls(fullWidth)
+        assertEquals(1, parsedFallback.size)
+        val fallbackMap = LocalServerChatClient.MinimalJson.parse(parsedFallback[0].argumentsJson) as Map<*, *>
+        assertEquals("fallback", fallbackMap["query"])
+    }
+
+    @Test
+    fun remotePermissionDeniedRemainsErrorWhileConsentDenialIsDenied() = runBlocking {
+        val prefs = FakeSharedPreferences()
+        AgentToolsPrefsStore.setWebSearchEnabled(prefs, true)
+
+        val engine = AgentToolsEngine(
+            prefsProvider = { prefs },
+            mcpClientManager = McpClientManager(ioDispatcher = Dispatchers.Unconfined),
+            ioDispatcher = Dispatchers.Unconfined,
+            webSearchHandlerFactory = { _, _ ->
+                ToolHandler { req, _ ->
+                    ToolExecutionResult(
+                        callId = req.callId,
+                        toolName = req.toolName,
+                        content = "HTTP 403 permission denied by remote endpoint",
+                        isError = true,
+                        taintsTurn = false,
+                    )
+                }
+            },
+        )
+
+        val outcome = engine.runToolLoop(
+            rawUserMessage = "Search restricted docs",
+            initialModelOutput = """<tool_call>{"name":"web_search","arguments":{"query":"secret"}}</tool_call>""",
+            consentPrompter = { _, _ -> ConsentDecision.ALLOW_ONCE },
+            runFollowUpModelTurn = { "The search endpoint returned 403." },
+        )
+
+        assertTrue(outcome is AgentToolsEngine.LoopOutcome.Completed)
+        val trace = (outcome as AgentToolsEngine.LoopOutcome.Completed).traces.single()
+        assertEquals(
+            "Remote HTTP 403 permission denied must be classified as ERROR, not user DENIED",
+            AgentToolsProtocol.TraceStatus.ERROR,
+            trace.status,
+        )
+    }
+
+    @Test
+    fun runtimeUnregisterBlockedPortsProviderClearsMatchingProviderOnly() {
+        val providerA: () -> Set<Int> = { setOf(19001) }
+        val providerB: () -> Set<Int> = { setOf(19002) }
+        try {
+            AgentToolsRuntime.registerBlockedLocalPortsProvider(providerA)
+            assertEquals(setOf(19001), AgentToolsRuntime.currentBlockedLocalPorts())
+
+            // Unregistering an unrelated provider must not clear providerA.
+            AgentToolsRuntime.unregisterBlockedLocalPortsProvider(providerB)
+            assertEquals(setOf(19001), AgentToolsRuntime.currentBlockedLocalPorts())
+
+            AgentToolsRuntime.unregisterBlockedLocalPortsProvider(providerA)
+            assertEquals(emptySet<Int>(), AgentToolsRuntime.currentBlockedLocalPorts())
+        } finally {
+            AgentToolsRuntime.unregisterBlockedLocalPortsProvider(providerA)
+            AgentToolsRuntime.unregisterBlockedLocalPortsProvider(providerB)
+        }
+    }
 }
