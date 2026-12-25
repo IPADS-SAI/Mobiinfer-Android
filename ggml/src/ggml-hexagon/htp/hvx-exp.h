@@ -183,8 +183,9 @@ static inline HVX_Vector hvx_exp2_f16_clamp_min(HVX_Vector x_v) {
 //   corr = (L[seg] & 0x7f) + vmpy_s1_rnd_sat(L[seg], rem)
 //   exp2_bits = (q + 0x3c00) - corr >= 0
 // Achieves 0.0877% max rel error across all 19,972 finite FP16 inputs in [-14, 0],
-// exact 1.0h at 0.0h and 0.0h for all x <= -15.0h / non-finite patterns, using 1
-// vlut16 + 1 vmpy per pair (vs 6 vmpy for cubic).
+// exact 1.0h at 0.0h and 0.0h for all x <= -15.0h / non-finite patterns;
+// hvx_vec_exp2_f16_le0_x2 uses 1 vlut16 + 2 vmpy per vector pair (1 vmpy per
+// vector, vs 6 vmpy per pair / 3 per vector for degree-3 cubic).
 static const int16_t hvx_exp2_f16_le0_lut16[64] __attribute__((aligned(128))) = {
     (int16_t) 0x2680, 0, (int16_t) 0x2113, 0, (int16_t) 0x1ba4, 0, (int16_t) 0x19b2, 0,
     (int16_t) 0x123f, 0, (int16_t) 0x0e49, 0, (int16_t) 0x0bd0, 0, (int16_t) 0x0456, 0,
