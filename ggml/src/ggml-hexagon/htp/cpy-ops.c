@@ -18,6 +18,7 @@
 #include "htp-ops.h"
 #include "htp-tensor.h"
 #include "hvx-utils.h"
+#include "hvx-quant.h"
 #include "hvx-hadamard.h"
 #include "gather-rows.h"
 
@@ -365,8 +366,8 @@ static void cpy_thread_##NAME##_sameshape(const htp_thread_t * th, unsigned int 
     const uint32_t blk_rows        = L->blk_rows;                                            \
     uint8_t * vtcm_src0_base = ct->vtcm_src0 + ith * L->spad0_size_per_hvx;                  \
     uint8_t * vtcm_dst_base  = ct->vtcm_dst  + ith * L->spad1_size_per_hvx;                  \
-    const uint32_t src0_row_size = ne00 * ct->kparams->src0_type_size;                       \
-    const uint32_t dst_row_size  = ne00 * ct->kparams->dst_type_size;                        \
+    const uint32_t src0_row_size = htp_copy_row_size_bytes(ne00, ct->kparams->src0_type_size); \
+    const uint32_t dst_row_size  = htp_copy_row_size_bytes(ne00, ct->kparams->dst_type_size);  \
                                                                                              \
     const uint32_t ne02_ne01 = ne02 * ne01;                                                  \
     uint32_t i03 = fastdiv(ir0, &cvt->div_ne02_ne01);                                        \
@@ -419,7 +420,12 @@ static void cpy_thread_##NAME##_sameshape(const htp_thread_t * th, unsigned int 
     dma_queue_flush(dma_q);                                                                  \
 }
 
+static inline void cpy_quantize_q8_0_f32_row(uint8_t * dst, const uint8_t * src, uint32_t n) {
+    hvx_quantize_row_q8_0_f32(dst, (const float *) src, n);
+}
+
 DEFINE_CPY_CONVERT_SAMESHAPE(f16_f32, hvx_copy_f16_f32_aa, 1)
+DEFINE_CPY_CONVERT_SAMESHAPE(q8_0_f32, cpy_quantize_q8_0_f32_row, 1)
 DEFINE_CPY_CONVERT_SAMESHAPE(f32_f16, hvx_copy_f32_f16_aa, 0)
 DEFINE_CPY_CONVERT_SAMESHAPE(i32_f32, hvx_copy_i32_f32_aa, 0)
 DEFINE_CPY_CONVERT_SAMESHAPE(f32_i32, hvx_copy_f32_i32_aa, 0)
@@ -638,7 +644,7 @@ static int cpy_sameshape_convert(struct htp_ops_context * octx, const struct htp
     const struct htp_copy_convert_params * cvt = &kparams->u.convert;
     if (cvt->hadamard_n != 0u) {
         const size_t had_bytes = (size_t) cvt->hadamard_n * sizeof(float);
-        if (src0->type != HTP_TYPE_F32 || dst->type != HTP_TYPE_F16 ||
+        if (src0->type != HTP_TYPE_F32 || (dst->type != HTP_TYPE_F16 && dst->type != HTP_TYPE_Q8_0) ||
             src0->nb[0] != sizeof(float) ||
             cvt->hadamard_n < 32u || (cvt->hadamard_n & (cvt->hadamard_n - 1u)) != 0u ||
             (src0->ne[0] & 31u) != 0u || (src0->ne[0] % cvt->hadamard_n) != 0u ||
@@ -708,6 +714,11 @@ static int cpy_sameshape_convert(struct htp_ops_context * octx, const struct htp
     work_queue_func_t copy_fun = NULL;
     if (dst->type == HTP_TYPE_F16 && src0->type == HTP_TYPE_F32) {
         copy_fun = cpy_thread_f16_f32_sameshape;
+    } else if (dst->type == HTP_TYPE_Q8_0 && src0->type == HTP_TYPE_F32) {
+        if ((src0->ne[0] & 31u) != 0u) {
+            return HTP_STATUS_INVAL_PARAMS;
+        }
+        copy_fun = cpy_thread_q8_0_f32_sameshape;
     } else if (dst->type == HTP_TYPE_F32 && src0->type == HTP_TYPE_F16) {
         copy_fun = cpy_thread_f32_f16_sameshape;
     } else if (dst->type == HTP_TYPE_I32 && src0->type == HTP_TYPE_F32) {

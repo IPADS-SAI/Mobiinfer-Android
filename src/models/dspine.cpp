@@ -3279,23 +3279,35 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
 
         const bool use_qsa_fa = (qsa_fa_mode >= 1 && gmode == 0) || (qsa_fa_mode >= 2 && gmode > 0);
         if (use_qsa_fa) {
-            // Pass permuted Q directly to FLASH_ATTN_EXT (uses native q_transposed path, no CONT copy),
-            // and CONCAT K/V in F16 directly via HTP_GET_ROWS_KERNEL_HEAD_SPLIT_F16.
+            // Pass permuted Q directly to FLASH_ATTN_EXT (uses native q_transposed path, no CONT copy).
+            // When target QSA KV cache is native Q8_0 on the same HTP device (non-transposed V), keep
+            // K/V in native Q8_0 via HTP_GET_ROWS_KERNEL_HEAD_SPLIT_Q8_0 (zero Q8_0->F32->F16 dequant,
+            // 2x smaller KV prefix writes/reads in DDR and ~3.4 MiB less draft compute buffer).
+            const bool use_qsa_kv_q8 = qsa_n_kv > 0 && !use_ext && !tgt_kv->get_v_trans() &&
+                    (n_hd % 32) == 0 &&
+                    tgt_kv->get_k_raw(ds.qsa_target_layers[li]) != nullptr &&
+                    tgt_kv->get_v_raw(ds.qsa_target_layers[li]) != nullptr &&
+                    tgt_kv->get_k_raw(ds.qsa_target_layers[li])->type == GGML_TYPE_Q8_0 &&
+                    tgt_kv->get_v_raw(ds.qsa_target_layers[li])->type == GGML_TYPE_Q8_0 &&
+                    dspine_same_htp_dev(model.layers[li].wq, tgt_kv->get_k_raw(ds.qsa_target_layers[li])) &&
+                    dspine_same_htp_dev(model.layers[li].wq, tgt_kv->get_v_raw(ds.qsa_target_layers[li]));
+            const ggml_type qsa_kv_type = use_qsa_kv_q8 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+
             ggml_tensor * Q_c = Q_p;
-            ggml_tensor * K_blk_f16 = ggml_cast(ctx0, ggml_permute(ctx0, K_blk, 0, 2, 1, 3), GGML_TYPE_F16);
-            ggml_tensor * V_blk_f16 = ggml_cast(ctx0, ggml_permute(ctx0, V_blk, 0, 2, 1, 3), GGML_TYPE_F16);
-            ggml_tensor * K_f16 = K_blk_f16;
-            ggml_tensor * V_f16 = V_blk_f16;
+            ggml_tensor * K_blk_kv = ggml_cast(ctx0, ggml_permute(ctx0, K_blk, 0, 2, 1, 3), qsa_kv_type);
+            ggml_tensor * V_blk_kv = ggml_cast(ctx0, ggml_permute(ctx0, V_blk, 0, 2, 1, 3), qsa_kv_type);
+            ggml_tensor * K_f16 = K_blk_kv;
+            ggml_tensor * V_f16 = V_blk_kv;
             if (qsa_n_kv > 0) {
-                // Expand tiny current-block K/V F16 projections first so each
-                // GET_ROWS -> RESHAPE -> PERMUTE -> CPY(F16) -> CONCAT(dim=1) chain
-                // stays strictly adjacent for single-pass HTP_GET_ROWS_KERNEL_HEAD_SPLIT_F16 fusion.
-                ggml_build_forward_expand(gf, K_blk_f16);
-                ggml_build_forward_expand(gf, V_blk_f16);
-                ggml_tensor * K_pre_f16 = ggml_cast(ctx0, ggml_permute(ctx0, K_pre, 0, 2, 1, 3), GGML_TYPE_F16);
-                ggml_tensor * V_pre_f16 = ggml_cast(ctx0, ggml_permute(ctx0, V_pre, 0, 2, 1, 3), GGML_TYPE_F16);
-                K_f16 = ggml_concat(ctx0, K_pre_f16, K_blk_f16, 1); // [n_hd, n_tot_kv, n_head_kv]
-                V_f16 = ggml_concat(ctx0, V_pre_f16, V_blk_f16, 1); // [n_hd, n_tot_kv, n_head_kv]
+                // Expand tiny current-block K/V projections first so each
+                // GET_ROWS -> RESHAPE -> PERMUTE -> CPY(F16|Q8_0) -> CONCAT(dim=1) chain
+                // stays strictly adjacent for single-pass HTP_GET_ROWS_KERNEL_HEAD_SPLIT_{F16,Q8_0} fusion.
+                ggml_build_forward_expand(gf, K_blk_kv);
+                ggml_build_forward_expand(gf, V_blk_kv);
+                ggml_tensor * K_pre_kv = ggml_cast(ctx0, ggml_permute(ctx0, K_pre, 0, 2, 1, 3), qsa_kv_type);
+                ggml_tensor * V_pre_kv = ggml_cast(ctx0, ggml_permute(ctx0, V_pre, 0, 2, 1, 3), qsa_kv_type);
+                K_f16 = ggml_concat(ctx0, K_pre_kv, K_blk_kv, 1); // [n_hd, n_tot_kv, n_head_kv]
+                V_f16 = ggml_concat(ctx0, V_pre_kv, V_blk_kv, 1); // [n_hd, n_tot_kv, n_head_kv]
             }
 
             if (gmode == 0) {

@@ -4009,6 +4009,7 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
                     if (all_sparse) {
                         constexpr int32_t k_sel_cap = 2048;
                         int32_t min_n = k_sel_cap;
+                        std::array<int32_t, 5> layer_max_cell = {};
                         for (size_t li = 0; li < n_qsa_layers; ++li) {
                             auto & dst = st.qsa_sel_slots[li];
                             dst.clear();
@@ -4020,6 +4021,7 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
                             const uint32_t gen = st.qsa_seen_gen;
                             const int32_t * tk_row = tk_ptrs[li];
                             const uint32_t w = tk_w[li];
+                            int32_t max_cell = 0;
                             for (uint32_t k = 0; k < w && (int32_t) dst.size() < k_sel_cap; ++k) {
                                 const int32_t cell = tk_row[k];
                                 if (cell < 0 || cell >= (1 << 24)) {
@@ -4032,16 +4034,51 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
                                 if (st.qsa_seen_stamp[ucell] != gen) {
                                     st.qsa_seen_stamp[ucell] = gen;
                                     dst.push_back(cell);
+                                    if (cell > max_cell) {
+                                        max_cell = cell;
+                                    }
                                 }
                             }
+                            layer_max_cell[li] = max_cell;
                             min_n = std::min<int32_t>(min_n, (int32_t) dst.size());
                         }
                         if (min_n > 0) {
+                            int32_t radix_tmp[k_sel_cap];
                             for (size_t li = 0; li < n_qsa_layers; ++li) {
-                                st.qsa_sel_slots[li].resize((size_t) min_n);
+                                auto & vec = st.qsa_sel_slots[li];
+                                vec.resize((size_t) min_n);
                                 // Attention over prefix slots [0..min_n-1] is permutation-invariant;
-                                // sorting ascending restores contiguous KV cache runs for 1D DMA coalescing.
-                                std::sort(st.qsa_sel_slots[li].begin(), st.qsa_sel_slots[li].end());
+                                // O(N) LSD radix sort restores ascending KV cache runs for 1D DMA coalescing.
+                                const size_t n = vec.size();
+                                if (n > 1 && n <= (size_t) k_sel_cap) {
+                                    const uint32_t max_u = (uint32_t) layer_max_cell[li];
+                                    const int n_passes = (max_u < 256u) ? 1 : (max_u < 65536u ? 2 : 3);
+                                    int32_t * src_p = vec.data();
+                                    int32_t * dst_p = radix_tmp;
+                                    for (int pass = 0; pass < n_passes; ++pass) {
+                                        uint32_t cnt[256] = {};
+                                        const int shift = pass * 8;
+                                        for (size_t i = 0; i < n; ++i) {
+                                            cnt[((uint32_t) src_p[i] >> shift) & 0xFFu]++;
+                                        }
+                                        uint32_t sum = 0;
+                                        for (int b = 0; b < 256; ++b) {
+                                            const uint32_t c = cnt[b];
+                                            cnt[b] = sum;
+                                            sum += c;
+                                        }
+                                        for (size_t i = 0; i < n; ++i) {
+                                            const int32_t v = src_p[i];
+                                            dst_p[cnt[((uint32_t) v >> shift) & 0xFFu]++] = v;
+                                        }
+                                        std::swap(src_p, dst_p);
+                                    }
+                                    if (src_p != vec.data()) {
+                                        std::memcpy(vec.data(), src_p, n * sizeof(int32_t));
+                                    }
+                                } else {
+                                    std::sort(vec.begin(), vec.end());
+                                }
                             }
                             st.qsa_n_kv = min_n;
                         }
