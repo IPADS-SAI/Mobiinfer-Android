@@ -284,11 +284,40 @@ static inline HVX_Vector top_k_mask_f32_to_key_i32(HVX_Vector v) {
     return Q6_V_vmux_QVV(q_nan, v_nan_key, kvec);
 }
 
-static __attribute__((noinline)) void top_k_mask_emit_topk_row(
-        int32_t * restrict dst_tk,
+static __attribute__((noinline)) void top_k_mask_emit_topk_flush(
+        dma_queue * dma_q,
+        struct htp_thread_trace * tr,
+        dma_addr_t dst_addr,
+        int32_t * restrict stage,
+        uint32_t * emitted,
+        uint32_t * pos) {
+    const uint32_t n = *pos;
+    if (n == 0u) {
+        return;
+    }
+    const uint32_t nb = n * sizeof(int32_t);
+    dma_queue_push(dma_q, dma_make_data(dst_addr + (dma_addr_t) (*emitted) * sizeof(int32_t), stage), nb, nb, nb, 1);
+    top_k_mask_pop(dma_q, tr, 0);
+    *emitted += n;
+    *pos      = 0u;
+}
+
+// HVX-vectorized, VTCM-staged EMIT_TOPK writer with HW DMA writeback to dsts[1].
+// Replaces scalar DDR writes (which caused L2 RFO misses & cross-thread cache-line bouncing)
+// with 32-block HVX vgather + 4x vshuff(r==4) into 128B-aligned VTCM staging + single/chunked DMA.
+// Returns true iff defer_final_pop is true and 1 final writeback DMA was left in dma_q.
+static __attribute__((noinline)) bool top_k_mask_emit_topk_row(
+        dma_queue * dma_q,
+        struct htp_thread_trace * tr,
+        dma_addr_t dst_addr,
+        int32_t * restrict stage,
+        uint32_t stage_bytes,
+        HVX_Vector * restrict tmp,
         const int32_t * restrict tk,
         const int32_t * restrict ex,
         const int32_t * restrict blk,
+        uint32_t blocks_bytes,
+        uint16_t blocks_nb1,
         uint32_t n_top,
         uint32_t n_pick,
         uint32_t r,
@@ -296,41 +325,143 @@ static __attribute__((noinline)) void top_k_mask_emit_topk_row(
         uint32_t n_max_part,
         uint32_t n_part,
         int32_t  m2_j,
-        int32_t  m2_b) {
-    uint32_t out_pos = 0u;
+        int32_t  m2_b,
+        bool     defer_final_pop) {
+    const uint32_t stage_cap = stage_bytes / sizeof(int32_t);
+    uint32_t emitted = 0u;
+    uint32_t pos     = 0u;
+
     // 1. Highest-score tail block partial cells first (matches ARGSORT(DESC) rank 0)
-    for (uint32_t c = 0u; c < n_max_part && out_pos < width; ++c) {
-        dst_tk[out_pos++] = ex[c];
-    }
-    // 2. All surviving full blocks except the lowest-scoring surviving full block m2_j
-    for (uint32_t j = 0u; j < n_top && out_pos < width; ++j) {
-        if ((int32_t) j == m2_j) {
-            continue;
+    for (uint32_t c = 0u; c < n_max_part && emitted + pos < width; ++c) {
+        if (pos == stage_cap) {
+            top_k_mask_emit_topk_flush(dma_q, tr, dst_addr, stage, &emitted, &pos);
         }
-        const int32_t b = tk[j];
-        if (b >= 0 && (uint32_t) b < n_pick) {
-            const int32_t * bcells = blk + (size_t) (uint32_t) b * r;
-            for (uint32_t c = 0u; c < r && out_pos < width; ++c) {
-                dst_tk[out_pos++] = bcells[c];
+        stage[pos++] = ex[c];
+    }
+
+    // 2. All surviving full blocks except the lowest-scoring surviving full block m2_j
+    const bool fast_r4 = (r == 4u) &&
+                         (blocks_nb1 == 16u) &&
+                         (blocks_bytes >= n_pick * 16u) &&
+                         (stage_cap >= 128u);
+    if (fast_r4) {
+        const uint32_t   blk_mu = blocks_bytes - 1u;
+        const HVX_Vector v_4    = Q6_V_vsplat_R(4);
+        const HVX_Vector v_8    = Q6_V_vsplat_R(8);
+        const HVX_Vector v_12   = Q6_V_vsplat_R(12);
+        HVX_VectorAlias * bp_u  = (HVX_VectorAlias *) (tmp + 4);
+        uint32_t nb             = 0u;
+
+        for (uint32_t j = 0u; j < n_top && emitted + pos < width; ++j) {
+            if ((int32_t) j == m2_j) {
+                continue;
+            }
+            const int32_t b = tk[j];
+            if (b >= 0 && (uint32_t) b < n_pick) {
+                bp_u->w[nb++] = (uint32_t) b;
+                if (nb == 32u) {
+                    if (emitted + pos + 128u <= width) {
+                        if (pos + 128u > stage_cap) {
+                            top_k_mask_emit_topk_flush(dma_q, tr, dst_addr, stage, &emitted, &pos);
+                        }
+                        const HVX_Vector v_off = Q6_Vw_vasl_VwR(bp_u->v, 4);
+                        Q6_vgather_ARMVw(tmp + 0, (size_t) blk, blk_mu, v_off);
+                        Q6_vgather_ARMVw(tmp + 1, (size_t) blk, blk_mu, Q6_Vw_vadd_VwVw(v_off, v_4));
+                        Q6_vgather_ARMVw(tmp + 2, (size_t) blk, blk_mu, Q6_Vw_vadd_VwVw(v_off, v_8));
+                        Q6_vgather_ARMVw(tmp + 3, (size_t) blk, blk_mu, Q6_Vw_vadd_VwVw(v_off, v_12));
+                        hvx_gather_sync(tmp + 3);
+
+                        const HVX_VectorPair p01 = Q6_W_vshuff_VVR(tmp[1], tmp[0], -4);
+                        const HVX_VectorPair p23 = Q6_W_vshuff_VVR(tmp[3], tmp[2], -4);
+                        const HVX_VectorPair q0  = Q6_W_vshuff_VVR(Q6_V_lo_W(p23), Q6_V_lo_W(p01), -8);
+                        const HVX_VectorPair q1  = Q6_W_vshuff_VVR(Q6_V_hi_W(p23), Q6_V_hi_W(p01), -8);
+
+                        HVX_UVector * out_u = (HVX_UVector *) (stage + pos);
+                        out_u[0] = Q6_V_lo_W(q0);
+                        out_u[1] = Q6_V_hi_W(q0);
+                        out_u[2] = Q6_V_lo_W(q1);
+                        out_u[3] = Q6_V_hi_W(q1);
+                        pos     += 128u;
+                        nb       = 0u;
+                    } else {
+                        for (uint32_t k = 0u; k < nb && emitted + pos < width; ++k) {
+                            const int32_t * bcells = blk + (size_t) bp_u->w[k] * 4u;
+                            for (uint32_t c = 0u; c < 4u && emitted + pos < width; ++c) {
+                                if (pos == stage_cap) {
+                                    top_k_mask_emit_topk_flush(dma_q, tr, dst_addr, stage, &emitted, &pos);
+                                }
+                                stage[pos++] = bcells[c];
+                            }
+                        }
+                        nb = 0u;
+                    }
+                }
+            }
+        }
+        for (uint32_t k = 0u; k < nb && emitted + pos < width; ++k) {
+            const int32_t * bcells = blk + (size_t) bp_u->w[k] * 4u;
+            for (uint32_t c = 0u; c < 4u && emitted + pos < width; ++c) {
+                if (pos == stage_cap) {
+                    top_k_mask_emit_topk_flush(dma_q, tr, dst_addr, stage, &emitted, &pos);
+                }
+                stage[pos++] = bcells[c];
+            }
+        }
+    } else {
+        for (uint32_t j = 0u; j < n_top && emitted + pos < width; ++j) {
+            if ((int32_t) j == m2_j) {
+                continue;
+            }
+            const int32_t b = tk[j];
+            if (b >= 0 && (uint32_t) b < n_pick) {
+                const int32_t * bcells = blk + (size_t) (uint32_t) b * r;
+                for (uint32_t c = 0u; c < r && emitted + pos < width; ++c) {
+                    if (pos == stage_cap) {
+                        top_k_mask_emit_topk_flush(dma_q, tr, dst_addr, stage, &emitted, &pos);
+                    }
+                    stage[pos++] = bcells[c];
+                }
             }
         }
     }
+
     // 2b. Emit the lowest-scoring surviving full block (g_m2 when k_min2 == r) right before
     //     boundary partial cells so prefix [0..width-(r-1)) is 100% set-identical to ARGSORT(DESC)
-    if (m2_j >= 0 && m2_b >= 0 && (uint32_t) m2_b < n_pick && out_pos < width) {
+    if (m2_j >= 0 && m2_b >= 0 && (uint32_t) m2_b < n_pick && emitted + pos < width) {
         const int32_t * bcells = blk + (size_t) (uint32_t) m2_b * r;
-        for (uint32_t c = 0u; c < r && out_pos < width; ++c) {
-            dst_tk[out_pos++] = bcells[c];
+        for (uint32_t c = 0u; c < r && emitted + pos < width; ++c) {
+            if (pos == stage_cap) {
+                top_k_mask_emit_topk_flush(dma_q, tr, dst_addr, stage, &emitted, &pos);
+            }
+            stage[pos++] = bcells[c];
         }
     }
+
     // 3. Lowest-score boundary partial cells last (matches ARGSORT(DESC) tail)
-    for (uint32_t c = n_max_part; c < n_part && out_pos < width; ++c) {
-        dst_tk[out_pos++] = ex[c];
+    for (uint32_t c = n_max_part; c < n_part && emitted + pos < width; ++c) {
+        if (pos == stage_cap) {
+            top_k_mask_emit_topk_flush(dma_q, tr, dst_addr, stage, &emitted, &pos);
+        }
+        stage[pos++] = ex[c];
     }
+
     // 4. Pad any remaining slots (only possible if an input block ID was OOB) with -1
-    while (out_pos < width) {
-        dst_tk[out_pos++] = -1;
+    while (emitted + pos < width) {
+        if (pos == stage_cap) {
+            top_k_mask_emit_topk_flush(dma_q, tr, dst_addr, stage, &emitted, &pos);
+        }
+        stage[pos++] = -1;
     }
+
+    if (pos > 0u) {
+        const uint32_t nb = pos * sizeof(int32_t);
+        dma_queue_push(dma_q, dma_make_data(dst_addr + (dma_addr_t) emitted * sizeof(int32_t), stage), nb, nb, nb, 1);
+        if (defer_final_pop) {
+            return true;
+        }
+        top_k_mask_pop(dma_q, tr, 0);
+    }
+    return false;
 }
 
 // Resolve fused QSA block_topk per row directly in VTCM (replaces GET_ROWS + ARGSORT(514) +
@@ -338,9 +469,18 @@ static __attribute__((noinline)) void top_k_mask_emit_topk_row(
 // boundary blocks via 1-pass HVX vgather + L1D 32-lane reduction, copies their <= 2*(r-1)
 // kept partial cells into slot+off_extra (1 HVX vector padded with TOP_K_MASK_DEAD), and
 // marks those <= 3 slots in tk[] as TOP_K_MASK_DEAD so the full-block scatter skips them.
-// When dst_tk != NULL (HTP_TOP_K_MASK_EMIT_TOPK), also writes the resolved `width` cell IDs.
-static __attribute__((noinline)) void top_k_mask_resolve_block_pick(
-        const struct htp_top_k_mask_context * tctx, uint8_t * slot, HVX_Vector * tmp, int32_t * restrict dst_tk) {
+// When dst_tk_addr != 0 (HTP_TOP_K_MASK_EMIT_TOPK), also emits the resolved `width` cell IDs
+// via VTCM-staged HVX gather + HW DMA writeback.
+static __attribute__((noinline)) bool top_k_mask_resolve_block_pick(
+        const struct htp_top_k_mask_context * tctx,
+        uint8_t * slot,
+        HVX_Vector * tmp,
+        dma_queue * dma_q,
+        struct htp_thread_trace * tr,
+        dma_addr_t dst_tk_addr,
+        uint8_t * stage,
+        uint32_t stage_bytes,
+        bool defer_final_pop) {
     const struct htp_top_k_mask_kernel_params * kp = tctx->kparams;
 
     int32_t * restrict tk        = (int32_t *) slot;
@@ -544,11 +684,15 @@ static __attribute__((noinline)) void top_k_mask_resolve_block_pick(
         }
     }
 
-    if (dst_tk != NULL) {
+    if (dst_tk_addr != 0u) {
         const int32_t m2_j = (k_min2 == r && g_m2_j >= 0 && (uint32_t) g_m2_j < n_top &&
                               tk[g_m2_j] != (int32_t) TOP_K_MASK_DEAD) ? g_m2_j : -1;
-        top_k_mask_emit_topk_row(dst_tk, tk, ex, blk, n_top, n_pick, r, width, n_max_part, n_part, m2_j, g_m2_b);
+        return top_k_mask_emit_topk_row(
+            dma_q, tr, dst_tk_addr, (int32_t *) stage, stage_bytes, tmp,
+            tk, ex, blk, kp->blocks_bytes, kp->blocks_nb1,
+            n_top, n_pick, r, width, n_max_part, n_part, m2_j, g_m2_b, defer_final_pop);
     }
+    return false;
 }
 
 // Push the row inputs of flat row r into slot: top_k, extra, score. Returns the push count.
@@ -709,6 +853,58 @@ static void top_k_mask_run_items(const struct htp_top_k_mask_context * tctx, con
 
     const dma_addr_t dst_data = dst->data;
 
+    // When emitting resolved top_k cell IDs via DMA writeback, use a clean depth-1 loop so
+    // dma_q is empty before emit_topk pushes, and stage emit_topk in the unused second tile
+    // (tiles + tile_bytes) so its DMA writeback overlaps concurrently with scatter into tile0.
+    if (tctx->emit_topk && (kp->flags & HTP_TOP_K_MASK_BLOCK_PICK)) {
+        uint8_t * tile0 = tiles;
+        uint8_t * tile1 = tiles + tile_bytes;
+        uint8_t * mslot = mtiles;
+        uint32_t  r = row_first, ct = 0;
+
+        for (uint32_t it = 0; it < n_items; it++) {
+            const uint32_t n_pushed = top_k_mask_push_item(tctx, dma_q, r, ct, rowin, mslot);
+            if (it > 0) {
+                htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) it);
+                top_k_mask_fill(tile0, tile_bytes, kp->ninf);
+                htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) it);
+            }
+            for (uint32_t i = 0; i < n_pushed; i++) {
+                top_k_mask_pop(dma_q, tr, (uint16_t) it);
+            }
+
+            const uint32_t  c0    = ct * tile_cols;
+            const uint32_t  ncols = MIN(tile_cols, kp->n_kv - c0);
+            const uint8_t * mrow  = mslot ? mslot : tctx->mask + c0 * elem_size;
+            bool            emit_wb_pending = false;
+
+            htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) it);
+            if (ct == 0) {
+                const dma_addr_t dst_tk_addr = tctx->dst_topk_data + (dma_addr_t) r * tctx->dst_topk_rs;
+                emit_wb_pending = top_k_mask_resolve_block_pick(
+                    tctx, rowin, tmp, dma_q, tr, dst_tk_addr, tile1, tile_bytes, true);
+            }
+            if (is_f16) {
+                top_k_mask_scatter_tile_f16(tctx, rowin, mrow, tile0, tmp, c0, ncols, 0, kp->n_top, true);
+            } else {
+                top_k_mask_scatter_tile_f32(tctx, rowin, mrow, tile0, tmp, c0, ncols, 0, kp->n_top, true);
+            }
+            htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) it);
+
+            const uint32_t d_off = r * kp->u.rows.rs_dst + c0 * elem_size;
+            const uint32_t nb    = ncols * elem_size;
+            dma_queue_push(dma_q, dma_make_data(dst_data + d_off, tile0), nb, nb, nb, 1);
+
+            if (emit_wb_pending) {
+                top_k_mask_pop(dma_q, tr, (uint16_t) it);
+            }
+            top_k_mask_pop(dma_q, tr, (uint16_t) it);
+
+            top_k_mask_next(&r, &ct, n_col_tiles);
+        }
+        return;
+    }
+
     uint32_t n_in[2] = { 0, 0 };
 
     // prefetch cursor
@@ -747,10 +943,7 @@ static void top_k_mask_run_items(const struct htp_top_k_mask_context * tctx, con
 
         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) it);
         if (ct == 0 && (kp->flags & HTP_TOP_K_MASK_BLOCK_PICK)) {
-            int32_t * dst_tk = tctx->emit_topk
-                ? (int32_t *) (uintptr_t) (tctx->dst_topk_data + (uint64_t) r * tctx->dst_topk_rs)
-                : NULL;
-            top_k_mask_resolve_block_pick(tctx, slot, tmp, dst_tk);
+            top_k_mask_resolve_block_pick(tctx, slot, tmp, dma_q, tr, 0u, NULL, 0u, false);
         }
         if (is_f16) {
             top_k_mask_scatter_tile_f16(tctx, slot, mrow, tile, tmp, c0, ncols, 0, kp->n_top, true);
@@ -865,11 +1058,20 @@ static void top_k_mask_thread_picks(const htp_thread_t * th, unsigned int nth, u
 
     HVX_Vector * tmp = (HVX_Vector *) (tctx->scratch + ith * HTP_TOP_K_MASK_SCRATCH_BYTES);
     const bool block_pick = (kp->flags & HTP_TOP_K_MASK_BLOCK_PICK) != 0;
+    bool out_popped = false;
     if (block_pick) {
         if (ith == 0) {
+            if (tctx->emit_topk && wnb) {
+                top_k_mask_pop(dma_q, tr, 0);
+                out_popped = true;
+            }
             htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, 0);
-            int32_t * dst_tk = tctx->emit_topk ? (int32_t *) (uintptr_t) tctx->dst_topk_data : NULL;
-            top_k_mask_resolve_block_pick(tctx, slot, tmp, dst_tk);
+            const dma_addr_t dst_tk_addr = tctx->emit_topk ? tctx->dst_topk_data : 0u;
+            top_k_mask_resolve_block_pick(tctx, slot, tmp, dma_q, tr, dst_tk_addr, flags, tile_bytes, false);
+            if (tctx->emit_topk) {
+                const uint32_t dirty_bytes = MIN(tile_bytes, hex_round_up(kp->n_extra * sizeof(int32_t), HTP_TOP_K_MASK_UNIT));
+                top_k_mask_fill(flags, dirty_bytes, 0);
+            }
             htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, 0);
         }
         top_k_mask_barrier(&tctx->barrier, 2 * nth, tr, 1);
@@ -892,7 +1094,9 @@ static void top_k_mask_thread_picks(const htp_thread_t * th, unsigned int nth, u
     top_k_mask_barrier(&tctx->barrier, block_pick ? 3 * nth : 2 * nth, tr, block_pick ? 2 : 1);
 
     if (wnb) {
-        top_k_mask_pop(dma_q, tr, (uint16_t) ith);
+        if (!out_popped) {
+            top_k_mask_pop(dma_q, tr, (uint16_t) ith);
+        }
         // wb0 is 128B aligned (col0 is a multiple of 64 columns), the select may run past the row inside the tile
         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) ith);
         top_k_mask_select(out + wb0, flags + wb0, hex_round_up(wnb, 128), kp->ninf);
