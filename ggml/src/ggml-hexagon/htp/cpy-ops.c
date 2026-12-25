@@ -18,6 +18,7 @@
 #include "htp-ops.h"
 #include "htp-tensor.h"
 #include "hvx-utils.h"
+#include "hvx-hadamard.h"
 #include "gather-rows.h"
 
 struct htp_copy_context {
@@ -340,7 +341,7 @@ static void cpy_thread_transpose(const htp_thread_t * th, unsigned int nth, unsi
     dma_queue_flush(dma_q);
 }
 
-#define DEFINE_CPY_CONVERT_SAMESHAPE(NAME, CONV_FUNC)                                        \
+#define DEFINE_CPY_CONVERT_SAMESHAPE(NAME, CONV_FUNC, DO_HADAMARD)                           \
 static void cpy_thread_##NAME##_sameshape(const htp_thread_t * th, unsigned int nth,         \
                                           unsigned int ith, void * data) {                   \
     struct htp_copy_context * ct = (struct htp_copy_context *) data;                         \
@@ -395,6 +396,9 @@ static void cpy_thread_##NAME##_sameshape(const htp_thread_t * th, unsigned int 
                                                                                              \
         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) blk);                   \
         for (uint32_t r = 0; r < nr; ++r) {                                                  \
+            if ((DO_HADAMARD) && cvt->hadamard_n) {                                          \
+                hvx_fwht_blocks_f32_inplace(src_spad + r * src0_row_stride, ne00, cvt->hadamard_n); \
+            }                                                                                \
             CONV_FUNC(dst_spad + r * dst_row_stride, src_spad + r * src0_row_stride, ne00);  \
         }                                                                                    \
         htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) blk);                    \
@@ -415,23 +419,27 @@ static void cpy_thread_##NAME##_sameshape(const htp_thread_t * th, unsigned int 
     dma_queue_flush(dma_q);                                                                  \
 }
 
-DEFINE_CPY_CONVERT_SAMESHAPE(f16_f32, hvx_copy_f16_f32_aa)
-DEFINE_CPY_CONVERT_SAMESHAPE(f32_f16, hvx_copy_f32_f16_aa)
-DEFINE_CPY_CONVERT_SAMESHAPE(i32_f32, hvx_copy_i32_f32_aa)
-DEFINE_CPY_CONVERT_SAMESHAPE(f32_i32, hvx_copy_f32_i32_aa)
+DEFINE_CPY_CONVERT_SAMESHAPE(f16_f32, hvx_copy_f16_f32_aa, 1)
+DEFINE_CPY_CONVERT_SAMESHAPE(f32_f16, hvx_copy_f32_f16_aa, 0)
+DEFINE_CPY_CONVERT_SAMESHAPE(i32_f32, hvx_copy_i32_f32_aa, 0)
+DEFINE_CPY_CONVERT_SAMESHAPE(f32_i32, hvx_copy_f32_i32_aa, 0)
 
 static __attribute__((noinline)) void cpy_permute0213_f16_f32_block(
-        uint8_t * restrict cur_dst, const uint8_t * restrict cur_src,
+        uint8_t * restrict cur_dst, uint8_t * restrict cur_src,
         uint32_t nt, uint32_t ne00, uint32_t ne02,
-        size_t tok_src_bytes, size_t dst_head_bytes) {
+        size_t tok_src_bytes, size_t dst_head_bytes, uint32_t hadamard_n) {
     const size_t src_row_bytes  = (size_t) ne00 * sizeof(float);
     const size_t head_f16_bytes = (size_t) ne00 * sizeof(uint16_t);
     for (uint32_t t = 0; t < nt; ++t) {
-        const uint8_t * tok_ptr = cur_src + (size_t) t * tok_src_bytes;
+        uint8_t * tok_ptr = cur_src + (size_t) t * tok_src_bytes;
         for (uint32_t h = 0; h < ne02; ++h) {
+            uint8_t * src_row = tok_ptr + (size_t) h * src_row_bytes;
+            if (hadamard_n) {
+                hvx_fwht_blocks_f32_inplace(src_row, ne00, hadamard_n);
+            }
             hvx_copy_f16_f32_uu(
                 cur_dst + (size_t) h * dst_head_bytes + (size_t) t * head_f16_bytes,
-                tok_ptr + (size_t) h * src_row_bytes,
+                src_row,
                 ne00);
         }
     }
@@ -484,7 +492,8 @@ static void cpy_thread_f16_f32_permute0213(const htp_thread_t * th, unsigned int
         uint8_t * cur_src = (uint8_t *) (uintptr_t) dma_queue_pop(dma_q).dst;
 
         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) b);
-        cpy_permute0213_f16_f32_block(cur_dst, cur_src, nt, ne00, ne02, tok_bytes, dst_head_bytes);
+        cpy_permute0213_f16_f32_block(cur_dst, cur_src, nt, ne00, ne02, tok_bytes, dst_head_bytes,
+                                      ct->kparams->u.convert.hadamard_n);
         htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) b);
 
         const dma_addr_t daddr = dst->data + (dma_addr_t) ((uint64_t) b_tok * nb1);
@@ -627,6 +636,18 @@ static int cpy_sameshape_convert(struct htp_ops_context * octx, const struct htp
 
     const uint32_t n_hvx = octx->n_hvx;
     const struct htp_copy_convert_params * cvt = &kparams->u.convert;
+    if (cvt->hadamard_n != 0u) {
+        const size_t had_bytes = (size_t) cvt->hadamard_n * sizeof(float);
+        if (src0->type != HTP_TYPE_F32 || dst->type != HTP_TYPE_F16 ||
+            src0->nb[0] != sizeof(float) ||
+            cvt->hadamard_n < 32u || (cvt->hadamard_n & (cvt->hadamard_n - 1u)) != 0u ||
+            (src0->ne[0] & 31u) != 0u || (src0->ne[0] % cvt->hadamard_n) != 0u ||
+            (src0->ne[1] > 1u && (src0->nb[1] % had_bytes) != 0u) ||
+            (src0->ne[2] > 1u && (src0->nb[2] % had_bytes) != 0u) ||
+            (src0->ne[3] > 1u && (src0->nb[3] % had_bytes) != 0u)) {
+            return HTP_STATUS_INVAL_PARAMS;
+        }
+    }
 
     // Fast path for PERMUTE(0,2,1,3) F32->F16 where heads are contiguous per token
     // (e.g. ViT Vcur [72, 4032, 16, 1] with nb02 == 72*4 and nb01 == 3*16*72*4).
