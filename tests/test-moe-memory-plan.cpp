@@ -1497,7 +1497,35 @@ static void test_nonpaged_elastic_startup() {
     CHECK(moe_nonpaged_startup_budget_mb(8600, -1) == 3800, "unreadable MemAvailable");
     CHECK(moe_nonpaged_startup_budget_mb(8600, 6656) == 4294, "convert MiB to decimal MB");
     CHECK(moe_nonpaged_startup_budget_mb(8600, 11000) == 8600, "ample headroom");
-    CHECK(moe_nonpaged_startup_budget_mb(12600, 11585) == 9463, "16 GB dual-HTP startup");
+    CHECK(moe_nonpaged_startup_budget_mb(12600, 11585) == 9463, "legacy 2-arg dual-HTP startup");
+
+    // 16 GB SM8750 nonpaged startup: target 7.4-7.8 GB sweet spot (< 8000 MB to keep
+    // banks=1/ubatch=128 and W~108 + prefetch=8) with ~1.8 GiB MemAvailable reserve.
+    const int s16_ample = moe_nonpaged_startup_budget_mb(12700, 11585, 16LL * kGiB);
+    CHECK(s16_ample == 7800, "16 GB ample MemAvailable caps at 7800 MB sweet spot, got %d", s16_ample);
+    const int s16_mid = moe_nonpaged_startup_budget_mb(12700, 9000, 16LL * kGiB);
+    CHECK(s16_mid >= 7400 && s16_mid <= 7800, "16 GB 9000 MiB lands in 7.4-7.8 GB sweet spot, got %d", s16_mid);
+    CHECK(moe_nonpaged_startup_budget_mb(6500, 11585, 16LL * kGiB) == 6500, "16 GB never exceeds requested_mb");
+    CHECK(moe_nonpaged_startup_budget_mb(12700, -1, 16LL * kGiB) == 3800, "16 GB unreadable MemAvailable falls back to 3800");
+    CHECK(moe_nonpaged_startup_budget_mb(12700, 2000, 16LL * kGiB) == 3800, "16 GB severe pressure falls back to 3800");
+    // 24 GB+ devices must NOT be artificially capped at 7800 MB.
+    CHECK(moe_nonpaged_startup_budget_mb(12700, 17000, 24LL * kGiB) == 12700, "24 GB ample MemAvailable stays uncapped");
+    CHECK(moe_nonpaged_startup_budget_mb(12700, 12000, 24LL * kGiB) == 9898, "24 GB partial MemAvailable preserves full 2560 MiB reserve");
+    // 12 GB and 8 GB devices keep the conservative 2560 MiB reserve.
+    CHECK(moe_nonpaged_startup_budget_mb(8600, 6042, 12LL * kGiB) == 3800, "12 GB keeps conservative reserve");
+    CHECK(moe_nonpaged_startup_budget_mb(8600, 6656, 8LL * kGiB) == 4294, "8 GB keeps conservative reserve");
+    {
+        auto p16 = make_qwen4_q2k(s16_ample, 16, /*elastic=*/false);
+        p16.phase_reuse = false;
+        p16.kv_paged = true;
+        const auto plan16 = moe_plan_memory(p16);
+        CHECK(plan16.ubatch == 128 && plan16.prefill_banks == 1,
+              "16 GB sweet spot keeps ubatch=128/banks=1 (got u=%d banks=%d)",
+              plan16.ubatch, plan16.prefill_banks);
+        CHECK(plan16.total_slots >= 96 && plan16.prefetch >= 8,
+              "16 GB sweet spot enables lookahead prefetch >= 8 at W=%d (pf=%d)",
+              plan16.total_slots, plan16.prefetch);
+    }
     for (auto p : {make_qwen4_q2k(startup, 12, false), make_qwen4_q3k(startup, 12, false)}) {
         p.phase_reuse = false;  // standard dynamic window
         p.low_ram_slimming = true;

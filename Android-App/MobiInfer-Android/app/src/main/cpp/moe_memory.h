@@ -152,28 +152,40 @@ inline constexpr int      kMaxLowVmemAttnContextSize      = 16384;
 inline constexpr int      kMaxLowVmemAttnLowRamCtxSize    = 8192;
 inline constexpr int64_t  kRamTier12GbBytes               = 11000000000LL;
 inline constexpr int64_t  kRamTier16GbBytes               = 14000000000LL;
+inline constexpr int64_t  kRamTier24GbBytes               = 20000000000LL;
 
 inline constexpr int kLowRamSlimmingMinMb       = 3800;
 inline constexpr int kLowRamSlimmingMaxBudgetMb = 7500;
 inline constexpr int kLowRamElasticComputeCap   = 16;
+inline constexpr int kNonpaged16gSweetSpotMaxMb = 7800;
 
 // Without chunk paging, the dynamic expert window is backed at startup.
-// Target 2 GiB of system headroom plus 512 MiB of startup scratch, subject to
-// the 3.8 GB planner floor. An unreadable MemAvailable must not turn a virtual
-// ceiling into an eager allocation. Android reports MiB here, the UI uses MB.
-inline int moe_nonpaged_startup_budget_mb(int requested_mb, int64_t available_mib) {
-    constexpr int64_t reserve_mib = 2048 + 512;
+// On < 14 GB devices (or unknown phys_ram_bytes == 0), target 2 GiB of system
+// headroom plus 512 MiB of startup scratch, subject to the 3.8 GB planner floor.
+// On 16 GB-tier devices ([14 GB, 20 GB), e.g. 16 GB SM8750 dual-HTP where
+// chunk_paging is off), reserve ~1.8 GiB of MemAvailable headroom and cap
+// startup below 8000 MB (7800 MB sweet spot) so we keep banks=1/ubatch=128
+// (W~108 + prefetch=8) and avoid both the 4.7 GB under-allocation cliff and
+// >= 8000 MB ZRAM swap storms. On >= 20 GB (24 GB+) devices, keep the full
+// requested ceiling uncapped AND preserve the conservative 2560 MiB reserve.
+// An unreadable MemAvailable must not turn a virtual ceiling into an eager
+// allocation. Android reports MiB here, the UI uses MB.
+inline int moe_nonpaged_startup_budget_mb(
+        int requested_mb, int64_t available_mib, int64_t phys_ram_bytes = 0) {
+    const bool is_16g_tier = phys_ram_bytes >= kRamTier16GbBytes && phys_ram_bytes < kRamTier24GbBytes;
+    const int64_t reserve_mib = is_16g_tier ? 1800LL : (2048LL + 512LL);
+    const int cap_mb = is_16g_tier ? std::min(requested_mb, kNonpaged16gSweetSpotMaxMb) : requested_mb;
     constexpr int64_t mib = 1024 * 1024;
     if (available_mib < 0) {
         return std::min(requested_mb, kLowRamSlimmingMinMb);
     }
     // Bound the conversion even for an invalid sample. One MiB exceeds one MB.
-    if (available_mib - reserve_mib >= requested_mb) {
-        return requested_mb;
+    if (available_mib - reserve_mib >= cap_mb) {
+        return cap_mb;
     }
     const int64_t usable_mib = std::max<int64_t>(0, available_mib - reserve_mib);
     const int64_t usable_mb = usable_mib * mib / 1000000;
-    return (int) std::min<int64_t>(requested_mb, std::max<int64_t>(kLowRamSlimmingMinMb, usable_mb));
+    return (int) std::min<int64_t>(cap_mb, std::max<int64_t>(kLowRamSlimmingMinMb, usable_mb));
 }
 
 inline bool moe_should_use_streaming_kv(int context_size, bool is_qwen4, bool low_vmem = false) {

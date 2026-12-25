@@ -719,9 +719,9 @@ static void test_speculative_defaults_policy() {
         assert(mobiinfer::default_hc_group_norm(other) == 2);
         assert(default_draft_n_max(other) == 5);
         in.cache_slots = 172;
-        assert(default_draft_p_min(in) == 0.0f);
+        assert(default_draft_p_min(in) == 0.25f);
         in.cache_slots = 65;
-        assert(default_draft_p_min(in) == 0.0f);
+        assert(default_draft_p_min(in) == 0.25f);
         in.cache_slots = 64;
         assert(default_draft_p_min(in) == 0.20f);
         in.cache_slots = 40;
