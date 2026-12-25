@@ -2577,7 +2577,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             // without permanently bloating the decode HTP compute buffer.
             if (moe_slots && moe_slots->chunk_paging_enabled()) {
                 const uint32_t eff_tok = std::max(ubatch.n_tokens, ec_cap);
-                const uint64_t bytes_per_tok = eff_tok > 256 ? 650000ULL : 980000ULL;
+                // Calibrated against SM8850 v81 Qwen4-35B actual compute_freed
+                // (~113-123 MiB at ub=512 -> 2x59.1 MiB chunks instead of over-lending 3 chunks).
+                const uint64_t bytes_per_tok = eff_tok > 256 ? 480000ULL : 980000ULL;
                 const size_t extra_bytes = (eff_tok > ec_cap)
                     ? (size_t) (eff_tok - ec_cap) * bytes_per_tok
                     : 0;

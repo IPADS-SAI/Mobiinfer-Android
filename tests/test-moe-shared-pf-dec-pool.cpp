@@ -2392,6 +2392,51 @@ static void test_chained_prefill_priority_wiring_and_tail_demotion() {
     }
 }
 
+static void test_pf_delta_interleaved_dual_bank_and_effective_floor() {
+    constexpr int64_t kMiB_KB = 1024;
+    // 1. Unconfigured shrink_low (1536 MiB struct default) falls back to chunk_paging's
+    //    default prealloc reserve (1200 MiB) so 16 GB devices at 1350-1500 MiB MemAvailable
+    //    do not collapse to single-bank immediately on chunk 0.
+    CHECK(llama_moe::pf_delta_effective_shrink_low_kb(false, 1536 * kMiB_KB, 1200 * kMiB_KB) == 1200 * kMiB_KB,
+          "unconfigured shrink_low uses 1200 MiB prealloc reserve instead of 1536 MiB");
+    CHECK(llama_moe::pf_delta_effective_shrink_low_kb(true, 1536 * kMiB_KB, 1200 * kMiB_KB) == 1536 * kMiB_KB,
+          "explicit shrink_low_kb is strictly honored");
+    CHECK(llama_moe::pf_delta_effective_shrink_low_kb(true, 950 * kMiB_KB, 1100 * kMiB_KB) == 950 * kMiB_KB,
+          "explicit 12GB 950 MiB shrink_low_kb is strictly honored");
+
+    // 2. Interleaved prealloc collapse rule & dual-bank 2-chunk/bank RAM cap:
+    //    cap speculative dual-bank prealloc to <= 2 chunks/bank (2+2 = 4 chunks max,
+    //    matching single-bank 4+0 ION footprint) while leaving single-bank uncapped.
+    CHECK(llama_moe::pf_delta_prealloc_bank_cap(4, /*n_banks=*/2) == 2,
+          "dual-bank speculative prealloc capped at 2 chunks/bank (4 total)");
+    CHECK(llama_moe::pf_delta_prealloc_bank_cap(1, /*n_banks=*/2) == 1,
+          "dual-bank preserves smaller target=1");
+    CHECK(llama_moe::pf_delta_prealloc_bank_cap(4, /*n_banks=*/1) == 4,
+          "single-bank keeps full target=4");
+    CHECK(llama_moe::pf_delta_prealloc_bank_cap(0, /*n_banks=*/2) == 0,
+          "zero target stays zero");
+    CHECK(llama_moe::pf_delta_bank_prealloc_should_collapse(/*bank1_chunks=*/0, false),
+          "Bank 1 failing chunk 0 must collapse cleanly to single-bank");
+    CHECK(llama_moe::pf_delta_bank_prealloc_should_collapse(/*bank1_chunks=*/1, true),
+          "Bank 0 hitting hard floor must collapse to single-bank");
+    CHECK(!llama_moe::pf_delta_bank_prealloc_should_collapse(/*bank1_chunks=*/1, false),
+          "Bank 1 already holding 1+1 keeps dual-bank active when iter>=1 hits soft floor");
+    CHECK(!llama_moe::pf_delta_bank_prealloc_should_collapse(/*bank1_chunks=*/2, false),
+          "Bank 1 holding 2+2 keeps dual-bank active");
+
+    // 3. On-demand sync collapse rule: preserves soft_floor collapse when bank1_chunks==0,
+    //    and protects active dual-bank (>=1 chunk) down to hard_floor + 2*chunk_kb.
+    const int64_t soft_kb  = llama_moe::pf_delta_prealloc_safety_floor_kb(0, 1200 * kMiB_KB);
+    const int64_t hard_kb  = llama_moe::pf_delta_sync_hard_floor_kb(0, 1200 * kMiB_KB); // 944 MiB
+    const int64_t chunk_kb = 60 * kMiB_KB;
+    CHECK(llama_moe::pf_delta_sync_should_collapse(0, 1220 * kMiB_KB, soft_kb, hard_kb, chunk_kb),
+          "bank1_chunks=0 below soft_floor+chunk collapses");
+    CHECK(!llama_moe::pf_delta_sync_should_collapse(1, 1180 * kMiB_KB, soft_kb, hard_kb, chunk_kb),
+          "active dual-bank at 1180 MiB (> 944 + 120 = 1064 MiB) stays dual-bank");
+    CHECK(llama_moe::pf_delta_sync_should_collapse(1, 1050 * kMiB_KB, soft_kb, hard_kb, chunk_kb),
+          "active dual-bank near hard_floor (1050 < 1064 MiB) collapses with >= 2 chunks margin");
+}
+
 int main() {
     test_zero_evict_router_and_multi_chunk_pp3072();
     test_slot_manager_acquire_free_no_evict();
@@ -2421,6 +2466,7 @@ int main() {
     test_p1_1_multi_htp_sync_and_unmap_gate();
     test_p1_2_and_p1_3_baseless_direct_and_stream_cancel();
     test_chained_prefill_priority_wiring_and_tail_demotion();
+    test_pf_delta_interleaved_dual_bank_and_effective_floor();
     std::printf("test-moe-shared-pf-dec-pool: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

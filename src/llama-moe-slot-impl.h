@@ -2025,6 +2025,7 @@ struct llama_moe_slot_runtime::impl {
     void teardown_shared_pf_routes();
     bool publish_pf_route_to_decode(layer_state & st, size_t il, int32_t logical_slot, int32_t dec_slot);
     std::vector<int32_t> compute_pf_delta_target_chunks(bool base_only = false) const;
+    int64_t effective_pf_delta_shrink_low_kb() const;
     void prepare_pf_delta_for_graph(bool is_prefill);
     bool ensure_pf_delta_one_chunk(int32_t dgid, int bank_id, int32_t target_chunks,
                                    int64_t safety_floor_kb, bool allow_borrow,
