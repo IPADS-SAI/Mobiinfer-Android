@@ -18,17 +18,59 @@ set -euo pipefail
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
 
-# Curated offline host CTest regex (zero network/model downloads).
-DEFAULT_CTEST_REGEX='^test-(chat$|moe-|kv-|qwen4-|qwen35-|minicpm5-moe|paged-kv-|server-|htp-|opbuf-|hexagon-|context-runtime-config|sched-graph-cache|chunk-pager-|spec-|gdn-|sampling-248k-fast|dspark-shortlist|perf-timer-mid-decode-sync|android-env-guard|load-mode-params|quant-int64-offsets)'
+# Single-source CTest label selector (defined in tests/CMakeLists.txt).
+DEFAULT_CTEST_LABEL='^mobi-l0$'
+
+# Pure-host Hexagon unit/contract test scripts (no Hexagon SDK, simulator, or sdcpp submodule).
+# Verified statically against ggml/src/ggml-hexagon/tests/run-*.sh by check-static-guards.py (G7).
+HEXAGON_HOST_TEST_SCRIPTS=(
+    ggml/src/ggml-hexagon/tests/run-attn-gate-norm-rope-fusion-test.sh
+    ggml/src/ggml-hexagon/tests/run-ddtree-stage4-fusion-test.sh
+    ggml/src/ggml-hexagon/tests/run-decode-mulmat-opt-test.sh
+    ggml/src/ggml-hexagon/tests/run-dflash2-opt-test.sh
+    ggml/src/ggml-hexagon/tests/run-fa-dispatch-kparams-test.sh
+    ggml/src/ggml-hexagon/tests/run-fusion-vtcm-quickwins-test.sh
+    ggml/src/ggml-hexagon/tests/run-gallocr-fusion-coverage-test.sh
+    ggml/src/ggml-hexagon/tests/run-gdn-gate-prep-test.sh
+    ggml/src/ggml-hexagon/tests/run-get-rows-transpose-fusion-test.sh
+    ggml/src/ggml-hexagon/tests/run-graph-cache-test.sh
+    ggml/src/ggml-hexagon/tests/run-hc-pre-v85-mm-fusion-test.sh
+    ggml/src/ggml-hexagon/tests/run-hc-small-ops-fusion-test.sh
+    ggml/src/ggml-hexagon/tests/run-htp-vmem-evict-test.sh
+    ggml/src/ggml-hexagon/tests/run-k8-swiglu-mmid-fusion-test.sh
+    ggml/src/ggml-hexagon/tests/run-moe-router-fusion-test.sh
+    ggml/src/ggml-hexagon/tests/run-oppoll-hint-test.sh
+    ggml/src/ggml-hexagon/tests/run-p1i-dsp-shaping-test.sh
+    ggml/src/ggml-hexagon/tests/run-prefill-wave2-fusion-test.sh
+    ggml/src/ggml-hexagon/tests/run-q2k-4row-hvx-test.sh
+    ggml/src/ggml-hexagon/tests/run-qsa-longctx-fusion-test.sh
+    ggml/src/ggml-hexagon/tests/run-repack-cache-guard-test.sh
+    ggml/src/ggml-hexagon/tests/run-repack-unaligned-k-test.sh
+    ggml/src/ggml-hexagon/tests/run-shexp-vtcm-pin-test.sh
+    ggml/src/ggml-hexagon/tests/run-slab-nx-colocated-fusion-test.sh
+    ggml/src/ggml-hexagon/tests/run-swiglu-mmid-fusion-test.sh
+    ggml/src/ggml-hexagon/tests/run-top-k-mask-fusion-test.sh
+    ggml/src/ggml-hexagon/tests/run-wide-chunk-routes-test.sh
+    ggml/src/ggml-hexagon/tests/run-wire-contract-test.sh
+)
+
+# Pure-host Android C++ header unit test scripts (no Android NDK or device required).
+ANDROID_CPP_HOST_TEST_SCRIPTS=(
+    Android-App/MobiInfer-Android/app/src/main/cpp/tests/run-ddtree-config-test.sh
+    Android-App/MobiInfer-Android/app/src/main/cpp/tests/run-jni-utf8-test.sh
+)
 
 TIERS=""
 DRY_RUN=0
 JSON_OUT=""
 BUILD_DIR="$REPO_ROOT/build-regression-host"
 CONFIGURE_HOST=0
-CTEST_REGEX="$DEFAULT_CTEST_REGEX"
+CTEST_LABEL="$DEFAULT_CTEST_LABEL"
+CTEST_LABEL_EXPLICIT=0
+CTEST_REGEX=""
 BUILD_JOBS="${JOBS:-4}"
 SKIP_CPP=0
+SKIP_HOST_SCRIPTS=0
 SKIP_ANDROID=0
 SKIP_PYTHON=0
 
@@ -76,9 +118,11 @@ Common options:
 L0 (Offline Fast Gate) options:
   --build-dir <dir>        Host CMake build directory (default: ./build-regression-host)
   --configure-host         Configure & build matching host CTest targets if needed
-  --ctest-regex <regex>    CTest -R filter regex (default: curated fast offline subset)
-  --jobs <n>               Parallel jobs for host build/ctest (default: $JOBS or 4)
-  --skip-cpp               Skip host C++ CTests
+  --ctest-label <regex>    CTest -L label filter regex (default: ^mobi-l0$)
+  --ctest-regex <regex>    Optional CTest -R name filter regex (overrides default -L unless --ctest-label is also passed)
+  --jobs <n>               Parallel jobs for host build/ctest/scripts (default: $JOBS or 4)
+  --skip-cpp               Skip host C++ CTests and standalone C++ host scripts
+  --skip-host-scripts      Skip standalone pure-host Hexagon & Android C++ scripts
   --skip-android           Skip Android JVM unit tests (:app:testDebugUnitTest)
   --skip-python            Skip offline Python & bench shell tests
 
@@ -119,9 +163,11 @@ while [[ $# -gt 0 ]]; do
         --json-out)        JSON_OUT="${2:-}"; shift 2 ;;
         --build-dir)       BUILD_DIR="${2:-}"; shift 2 ;;
         --configure-host)  CONFIGURE_HOST=1; shift ;;
+        --ctest-label)     CTEST_LABEL="${2:-}"; CTEST_LABEL_EXPLICIT=1; shift 2 ;;
         --ctest-regex)     CTEST_REGEX="${2:-}"; shift 2 ;;
         --jobs)            BUILD_JOBS="${2:-}"; shift 2 ;;
         --skip-cpp)        SKIP_CPP=1; shift ;;
+        --skip-host-scripts) SKIP_HOST_SCRIPTS=1; shift ;;
         --skip-android)    SKIP_ANDROID=1; shift ;;
         --skip-python)     SKIP_PYTHON=1; shift ;;
         --htp-lib-dir)     HTP_LIB_DIR="${2:-}"; shift 2 ;;
@@ -236,6 +282,75 @@ run_check() {
     fi
 }
 
+run_host_script_suite() {
+    local tier="$1"
+    local name="$2"
+    shift 2
+    local scripts=("$@")
+    local cmd_display="parallel(jobs=$BUILD_JOBS) ${#scripts[@]} scripts: ${scripts[*]}"
+
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        printf '[DRY-RUN][%s] %-36s : %s\n' "$tier" "$name" "$cmd_display"
+        record_result "$tier" "$name" "dry_run" "0" "$cmd_display"
+        return 0
+    fi
+
+    printf '[RUN][%s] %s (%d scripts, jobs=%s)\n' "$tier" "$name" "${#scripts[@]}" "$BUILD_JOBS"
+    local t0 t1 elapsed rc=0
+    t0=$(date +%s%N)
+    if (cd "$REPO_ROOT" && python3 -B - "$BUILD_JOBS" "${scripts[@]}" <<'PY'
+import concurrent.futures
+import os
+import subprocess
+import sys
+import time
+
+jobs = max(1, int(sys.argv[1]))
+scripts = sys.argv[2:]
+if not scripts:
+    print("ERROR: empty host script suite", file=sys.stderr)
+    sys.exit(1)
+
+def run_one(rel: str):
+    t0 = time.monotonic()
+    if not os.path.isfile(rel):
+        return rel, 127, 0.0, f"missing script: {rel}"
+    proc = subprocess.run(["bash", rel], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    return rel, proc.returncode, time.monotonic() - t0, proc.stdout
+
+failures = []
+with concurrent.futures.ThreadPoolExecutor(max_workers=min(jobs, len(scripts))) as ex:
+    for rel, code, dt, out in ex.map(run_one, scripts):
+        if code == 0:
+            print(f"  [PASS] ({dt:5.2f}s) {rel}")
+        else:
+            print(f"  [FAIL] ({dt:5.2f}s, rc={code}) {rel}", file=sys.stderr)
+            failures.append((rel, code, out))
+
+if failures:
+    for rel, code, out in failures:
+        print(f"--- Output of failed script {rel} (rc={code}) ---", file=sys.stderr)
+        print(out.rstrip(), file=sys.stderr)
+    sys.exit(1)
+PY
+    ); then
+        rc=0
+    else
+        rc=$?
+    fi
+    t1=$(date +%s%N)
+    elapsed=$(python3 -c "print(($t1 - $t0) / 1e9)")
+
+    if [[ "$rc" -eq 0 ]]; then
+        printf '[PASS][%s] %-36s (%.2fs)\n' "$tier" "$name" "$elapsed"
+        record_result "$tier" "$name" "pass" "$elapsed" "$cmd_display"
+    else
+        printf '[FAIL][%s] %-36s (rc=%d, %.2fs)\n' "$tier" "$name" "$rc" "$elapsed" >&2
+        record_result "$tier" "$name" "fail" "$elapsed" "$cmd_display" "rc=$rc"
+        OVERALL_FAIL=1
+    fi
+}
+
 resolve_objdump() {
     if [[ -n "$OBJDUMP_BIN" ]]; then
         echo "$OBJDUMP_BIN"
@@ -278,8 +393,19 @@ run_tier_l0() {
             "python3 -B bench/speed/run_speed_bench.py self-test && python3 -B -m unittest -v bench/speed/test_speed_bench.py"
         run_check L0 "bench_t2i_selftest" \
             "python3 -B bench/t2i/run_t2i_bench.py --self-test && python3 -B -m unittest -v bench/t2i/test_t2i_bench.py"
-        run_check L0 "moe_strip_experts_unittest" \
-            "python3 -B -m unittest -v tools/moe/test_strip_experts.py"
+        run_check L0 "bench_qwen4_multiturn_unittest" \
+            "cd bench/qwen4-multiturn && python3 -B -m unittest -v test_run.py"
+        run_check L0 "tools_imagegen_prepare_sdcpp" \
+            "python3 -B -m unittest -v tools/imagegen/test_prepare_sdcpp.py"
+        # tools/moe/test_solve_k.py is excluded (stale import format_vs_base/plan_scenario absent from solve_k.py).
+        run_check L0 "tools_moe_unittests" \
+            "python3 -B -m unittest -v tools/moe/test_analyze_host_bubbles.py tools/moe/test_analyze_rtt.py tools/moe/test_fw_probe.py tools/moe/test_gate_diff.py tools/moe/test_pack_hexagon.py tools/moe/test_reorder_experts_hotcold.py tools/moe/test_sdcpp_experts.py tools/moe/test_strip_experts.py tools/moe/test_verify_io.py"
+        run_check L0 "tools_moe_bench_unittests" \
+            "cd tools/moe/bench && python3 -B -m unittest discover -s . -p 'test_*.py' -v"
+        run_check L0 "tools_moe_ptq_unittests" \
+            "python3 -B -m unittest -v tools/moe/ptq/test_nl_packers.py"
+        run_check L0 "tools_residual_proj_unittest" \
+            "python3 -B -m unittest -v tools/residual_proj/test_extract_residual_proj.py"
     else
         record_result L0 "offline_python_and_shell" "skipped" "0" "" "--skip-python"
     fi
@@ -292,25 +418,44 @@ run_tier_l0() {
     fi
 
     if [[ "$SKIP_CPP" -eq 0 ]]; then
+        local ctest_filter_args=""
+        if [[ -n "$CTEST_REGEX" && "$CTEST_LABEL_EXPLICIT" -eq 0 ]]; then
+            ctest_filter_args="-R $(printf '%q' "$CTEST_REGEX")"
+        elif [[ -n "$CTEST_REGEX" ]]; then
+            ctest_filter_args="-L $(printf '%q' "$CTEST_LABEL") -R $(printf '%q' "$CTEST_REGEX")"
+        else
+            ctest_filter_args="-L $(printf '%q' "$CTEST_LABEL")"
+        fi
+
         local cpp_cmd
         if [[ "$CONFIGURE_HOST" -eq 1 ]]; then
             cpp_cmd=$(cat <<EOF
 cmake -S . -B $(printf '%q' "$BUILD_DIR") -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
     -DGGML_NATIVE=OFF -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_EXAMPLES=OFF \
     -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF && \
-mapfile -t _reg_targets < <(ctest --test-dir $(printf '%q' "$BUILD_DIR") -N -R $(printf '%q' "$CTEST_REGEX") \
+mapfile -t _reg_targets < <(ctest --test-dir $(printf '%q' "$BUILD_DIR") -N $ctest_filter_args \
     | awk '/Test[[:space:]]+#[0-9]+:/ {print \$NF}' | grep -v '^test-moe-profile-generator\$' || true) && \
-if [ "\${#_reg_targets[@]}" -eq 0 ]; then echo "No CTest targets matched regex" >&2; exit 1; fi && \
+if [ "\${#_reg_targets[@]}" -eq 0 ]; then echo "No CTest targets matched filter: $ctest_filter_args" >&2; exit 1; fi && \
 cmake --build $(printf '%q' "$BUILD_DIR") --parallel $(printf '%q' "$BUILD_JOBS") --target "\${_reg_targets[@]}" && \
-ctest --test-dir $(printf '%q' "$BUILD_DIR") --parallel $(printf '%q' "$BUILD_JOBS") --output-on-failure --no-tests=error -R $(printf '%q' "$CTEST_REGEX")
+ctest --test-dir $(printf '%q' "$BUILD_DIR") --parallel $(printf '%q' "$BUILD_JOBS") --output-on-failure --no-tests=error $ctest_filter_args
 EOF
 )
         else
-            cpp_cmd="test -d $(printf '%q' "$BUILD_DIR") || { echo 'ERROR: host build dir not found: $BUILD_DIR (pass --build-dir, --configure-host, or --skip-cpp)' >&2; exit 1; }; ctest --test-dir $(printf '%q' "$BUILD_DIR") --parallel $(printf '%q' "$BUILD_JOBS") --output-on-failure --no-tests=error -R $(printf '%q' "$CTEST_REGEX")"
+            cpp_cmd="test -d $(printf '%q' "$BUILD_DIR") || { echo 'ERROR: host build dir not found: $BUILD_DIR (pass --build-dir, --configure-host, or --skip-cpp)' >&2; exit 1; }; ctest --test-dir $(printf '%q' "$BUILD_DIR") --parallel $(printf '%q' "$BUILD_JOBS") --output-on-failure --no-tests=error $ctest_filter_args"
         fi
         run_check L0 "host_cpp_ctests" "$cpp_cmd"
+
+        if [[ "$SKIP_HOST_SCRIPTS" -eq 0 ]]; then
+            run_host_script_suite L0 "android_cpp_host_scripts" "${ANDROID_CPP_HOST_TEST_SCRIPTS[@]}"
+            run_host_script_suite L0 "hexagon_host_unit_scripts" "${HEXAGON_HOST_TEST_SCRIPTS[@]}"
+        else
+            record_result L0 "android_cpp_host_scripts" "skipped" "0" "" "--skip-host-scripts"
+            record_result L0 "hexagon_host_unit_scripts" "skipped" "0" "" "--skip-host-scripts"
+        fi
     else
         record_result L0 "host_cpp_ctests" "skipped" "0" "" "--skip-cpp"
+        record_result L0 "android_cpp_host_scripts" "skipped" "0" "" "--skip-cpp"
+        record_result L0 "hexagon_host_unit_scripts" "skipped" "0" "" "--skip-cpp"
     fi
 }
 

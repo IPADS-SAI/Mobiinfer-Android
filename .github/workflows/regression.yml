@@ -120,11 +120,7 @@ jobs:
         run: |
           set -euo pipefail
           BUILD_DIR="build-regression-asan-ubsan"
-          REGEX='^test-(moe-|kv-|qwen4-|qwen35-|minicpm5-moe|paged-kv-|server-|htp-|opbuf-|hexagon-|context-runtime-config|sched-graph-cache|chunk-pager-|spec-|gdn-|sampling-248k-fast|dspark-shortlist|perf-timer-mid-decode-sync|android-env-guard|load-mode-params|quant-int64-offsets)'
-          # Non-bug sanitizer-environment exclusions (both covered by the non-ASAN `host` job):
-          #   - test-kv-cells: raw RSS threshold (<40 MiB) exceeded by ASAN shadow/redzone overhead
-          #   - test-paged-kv-cache: exceeds timeout under ASAN+UBSAN instrumentation
-          EXCLUDE='^(test-kv-cells|test-paged-kv-cache)$'
+          LABEL='^mobi-asan$'
 
           cmake -S . -B "$BUILD_DIR" -G Ninja \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
@@ -141,17 +137,17 @@ jobs:
             -DLLAMA_USE_PREBUILT_UI=OFF
 
           mapfile -t TARGETS < <(
-            ctest --test-dir "$BUILD_DIR" -N -R "$REGEX" -E "$EXCLUDE" \
+            ctest --test-dir "$BUILD_DIR" -N -L "$LABEL" \
               | awk '/Test[[:space:]]+#[0-9]+:/ {print $NF}' \
               | grep -v '^test-moe-profile-generator$' || true
           )
           if [[ "${#TARGETS[@]}" -eq 0 ]]; then
-            echo "No ASAN+UBSAN CTest targets matched regex" >&2
+            echo "No ASAN+UBSAN CTest targets matched label $LABEL" >&2
             exit 1
           fi
           cmake --build "$BUILD_DIR" --parallel 4 --target "${TARGETS[@]}"
           ctest --test-dir "$BUILD_DIR" --parallel 4 --output-on-failure --no-tests=error --timeout 600 \
-            -R "$REGEX" -E "$EXCLUDE"
+            -L "$LABEL"
       - name: Show ccache statistics
         if: always()
         run: command -v ccache >/dev/null && ccache -s || true
@@ -166,7 +162,7 @@ jobs:
           persist-credentials: false
       - name: Ensure Python test dependencies
         run: |
-          python3 -c 'import numpy' 2>/dev/null || (sudo apt-get update && sudo apt-get install -y python3-numpy)
+          python3 -c 'import numpy, yaml' 2>/dev/null || (sudo apt-get update && sudo apt-get install -y python3-numpy python3-yaml)
       - run: bash scripts/run-regression-suite.sh --tier L0 --skip-android --skip-cpp
 
   android:
