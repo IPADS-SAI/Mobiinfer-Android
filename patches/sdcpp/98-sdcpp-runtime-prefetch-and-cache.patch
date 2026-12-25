@@ -7596,7 +7596,7 @@ index af4d9540..d8ca62b7 100644
      WeightResidencyInfo inspect_compute_backend_params(
          const std::vector<ggml_tensor*>& tensors) const override;
      void update_runtime_residency(uintptr_t owner_id,
-@@ -309,6 +371,15 @@ public:
+@@ -309,6 +371,18 @@ public:
      bool activate_prefetched_params(uintptr_t owner_id,
                                      const std::vector<ggml_tensor*>& tensors) override;
      void clear_prefetched_params(uintptr_t owner_id) override;
@@ -7605,6 +7605,9 @@ index af4d9540..d8ca62b7 100644
 +        const std::vector<ggml_tensor*>& tensors,
 +        WeightPrefetchTimings* timings          = nullptr,
 +        bool allocate_on_caller                 = false) override;
++    bool has_background_prefetch(uintptr_t owner_id) const {
++        return background_prefetch_blocks_.count(owner_id) != 0;
++    }
 +    void wait_background_prefetch(uintptr_t owner_id) override;
 +    bool activate_background_prefetch(uintptr_t owner_id) override;
 +    void begin_params_buffer_reuse() override;
@@ -8207,7 +8210,7 @@ index 17d7efbf..1d61b61f 100644
      const int64_t t0 = ggml_time_ms();
      // Required for the contract Conditioner::recover_resources relies on: the
      // reload reports under the encoding phase, not as fresh weight loading.
-@@ -238,6 +263,63 @@ void StableDiffusionGGML::recover_text_encoder() {
+@@ -238,6 +263,65 @@ void StableDiffusionGGML::recover_text_encoder() {
      LOG_INFO("text encoder back in memory, taking %.2fs", (ggml_time_ms() - t0) / 1000.0);
  }
  
@@ -8231,7 +8234,9 @@ index 17d7efbf..1d61b61f 100644
 +        return;
 +    }
 +    const uintptr_t owner = cond_stage_model->runner_owner_id();
-+    if (owner == 0) {
++    // Init may already have allocated the embedding buffer. Do not probe
++    // its placement again while the background loader owns the tensor.
++    if (owner == 0 || model_manager->has_background_prefetch(owner)) {
 +        return;
 +    }
 +    std::map<std::string, ggml_tensor*> tensors;
@@ -8271,7 +8276,7 @@ index 17d7efbf..1d61b61f 100644
  void StableDiffusionGGML::setup_conditioner_low_memory_hooks() {
      sd_low_memory_hooks_t hooks;
      hooks.on_edge = [](void* user_data) -> size_t {
-@@ -1390,6 +1472,10 @@ bool StableDiffusionGGML::init(const sd_ctx_params_t* sd_ctx_params, const sd_mo
+@@ -1390,6 +1474,10 @@ bool StableDiffusionGGML::init(const sd_ctx_params_t* sd_ctx_params, const sd_mo
      model_manager->set_segmented_compute_disabled(disable_segmented_compute);
      model_manager->set_prefetch_disabled(disable_prefetch);
      ModelLoader model_loader;
@@ -8282,7 +8287,7 @@ index 17d7efbf..1d61b61f 100644
  
      if (!init_model_loader(model_loader, *configuration)) {
          return false;
-@@ -1403,6 +1489,8 @@ bool StableDiffusionGGML::init(const sd_ctx_params_t* sd_ctx_params, const sd_mo
+@@ -1403,6 +1491,8 @@ bool StableDiffusionGGML::init(const sd_ctx_params_t* sd_ctx_params, const sd_mo
          LOG_INFO("Version: %s ", sd_version_name(version));
      }
  
@@ -8291,7 +8296,7 @@ index 17d7efbf..1d61b61f 100644
      if (auto_fit_enabled) {
          if (!sd::backend_fit::derive_backend_specs(model_loader,
                                                     sd_type_to_ggml_type(sd_ctx_params->wtype),
-@@ -1504,7 +1592,7 @@ void StableDiffusionGGML::configure_weight_loading() {
+@@ -1504,7 +1594,7 @@ void StableDiffusionGGML::configure_weight_loading() {
  }
  
  sd::model_builders::Context StableDiffusionGGML::model_build_context() {
@@ -8300,7 +8305,7 @@ index 17d7efbf..1d61b61f 100644
  }
  
  bool StableDiffusionGGML::build_core_runners() {
-@@ -1986,6 +2074,9 @@ bool StableDiffusionGGML::build_runners(const RunnerGroups& groups) {
+@@ -1986,6 +2076,9 @@ bool StableDiffusionGGML::build_runners(const RunnerGroups& groups) {
          switch (group) {
              case RunnerGroup::Core:
                  success = build_core_runners();
@@ -8310,7 +8315,7 @@ index 17d7efbf..1d61b61f 100644
                  break;
              case RunnerGroup::VAE:
                  success = build_vae_runners();
-@@ -2471,6 +2562,12 @@ void StableDiffusionGGML::preview_image(int step,
+@@ -2471,6 +2564,12 @@ void StableDiffusionGGML::preview_image(int step,
                                          std::function<void(int, int, sd_image_t*, bool, void*)> step_callback,
                                          void* step_callback_data,
                                          bool is_noisy) {
@@ -8323,7 +8328,7 @@ index 17d7efbf..1d61b61f 100644
      bool is_video = preview_latent_tensor_is_video(latents);
      uint32_t dim  = is_video ? static_cast<uint32_t>(latents.shape()[3]) : static_cast<uint32_t>(latents.shape()[2]);
      int channels  = get_latent_channel();
-@@ -2559,7 +2656,15 @@ void StableDiffusionGGML::preview_image(int step,
+@@ -2559,7 +2658,15 @@ void StableDiffusionGGML::preview_image(int step,
          uint32_t img_channels = latent_alpha_proj != nullptr ? 4 : 3;
          uint8_t* data         = (uint8_t*)malloc(frames * img_width * img_height * img_channels * sizeof(uint8_t));
          GGML_ASSERT(data != nullptr);
@@ -8340,7 +8345,7 @@ index 17d7efbf..1d61b61f 100644
          sd_image_t* images = (sd_image_t*)malloc(frames * sizeof(sd_image_t));
          GGML_ASSERT(images != nullptr);
          for (uint32_t i = 0; i < frames; i++) {
-@@ -2728,6 +2833,14 @@ void StableDiffusionGGML::compute_sample_controls(const sd::Tensor<float>& contr
+@@ -2728,6 +2835,14 @@ void StableDiffusionGGML::compute_sample_controls(const sd::Tensor<float>& contr
      *controls = std::move(*control_result);
  }
  
@@ -8355,7 +8360,7 @@ index 17d7efbf..1d61b61f 100644
  sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionModelRunner>& work_diffusion_model,
                                                bool inverse_noise_scaling,
                                                const sd::Tensor<float>& init_latent,
-@@ -2775,6 +2888,208 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
+@@ -2775,6 +2890,208 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
  
      RunnerEndOnExit sample_control_runner_end{!control_image.empty() && control_net != nullptr ? control_net.get() : nullptr};
  
@@ -8564,7 +8569,7 @@ index 17d7efbf..1d61b61f 100644
      const bool apply_denoise_mask = !denoise_mask.empty() &&
                                      std::any_of(denoise_mask.values().begin(), denoise_mask.values().end(),
                                                  [](float value) { return value != 1.f; });
-@@ -2863,12 +3178,39 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
+@@ -2863,12 +3180,39 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
                                                          ? denoiser->noise_scaling(sigmas[0], noise, sampling_init_latent)
                                                          : sampling_init_latent;
      sd::Tensor<float> denoised                    = x_t;
@@ -8604,7 +8609,7 @@ index 17d7efbf..1d61b61f 100644
  
          if (step == 1 || step == -1) {
              pretty_progress(0, (int)steps, 0);
-@@ -2915,7 +3257,8 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
+@@ -2915,7 +3259,8 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
              GGML_ASSERT(target_index > 0 && target_index < sigmas.size());
              flux3_target_timestep = sd::Tensor<float>::from_vector({sigmas[target_index]});
          }
@@ -8614,7 +8619,7 @@ index 17d7efbf..1d61b61f 100644
          if (apply_denoise_mask && (version == VERSION_WAN2_2_TI2V || sd_version_is_ltxav(version) || sd_version_is_lingbot_video(version))) {
              noised_input = noised_input * denoise_mask + sampling_init_latent * (1.0f - denoise_mask);
          }
-@@ -2987,7 +3330,12 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
+@@ -2987,7 +3332,12 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
                  }
                  diffusion_params.extra = unet_extra;
              } else if (sd_version_is_sd3(version) || version == VERSION_MOSS_IMAGE) {
@@ -8628,7 +8633,7 @@ index 17d7efbf..1d61b61f 100644
              } else if (sd_version_is_flux(version) || sd_version_is_flux2(version) || sd_version_is_longcat(version) || sd_version_is_sefi_image(version)) {
                  diffusion_params.extra = FluxDiffusionExtra{&guidance_tensor,
                                                              local_skip_layers};
-@@ -3200,6 +3548,18 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
+@@ -3200,6 +3550,18 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
                                                     return extension->is_enabled();
                                                 });
  
@@ -8647,7 +8652,7 @@ index 17d7efbf..1d61b61f 100644
          if (batch_cfg_ok) {
              sd::Tensor<float> batched_out = run_batched_condition(*positive_condition, c_concat_override);
              if (!batched_out.empty() && batched_out.dim() >= 4 && batched_out.shape()[3] == 2) {
-@@ -3260,7 +3620,15 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
+@@ -3260,7 +3622,15 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
          guidance_input.pred_uncond     = uncond_out.empty() ? nullptr : &uncond_out;
          guidance_input.pred_img_uncond = img_uncond_out.empty() ? nullptr : &img_uncond_out;
  
@@ -8664,7 +8669,7 @@ index 17d7efbf..1d61b61f 100644
          if (guided.pred.empty()) {
              return {};
          }
-@@ -3281,9 +3649,16 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
+@@ -3281,9 +3651,16 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
              return {};
          }
  
@@ -8683,7 +8688,7 @@ index 17d7efbf..1d61b61f 100644
          if (needs_uncond_denoised) {
              const sd::Tensor<float>& base_uncond = !img_uncond_out.empty()
                                                         ? img_uncond_out
-@@ -3300,7 +3675,11 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
+@@ -3300,7 +3677,11 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
              preview_image(step, denoised, version, preview.mode, preview.callback, preview.data, false);
          }
          report_sample_progress(step, steps, terminal_sigma_is_zero, &last_progress_us);
@@ -8696,7 +8701,7 @@ index 17d7efbf..1d61b61f 100644
          return output;
      };
  
-@@ -3335,6 +3714,17 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
+@@ -3335,6 +3716,17 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
      if (control_net) {
          control_net->free_control_ctx();
      }
