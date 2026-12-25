@@ -379,6 +379,7 @@ struct common_speculative_adaptive_len_decision {
     float   eal_full         = 1.0f;
     float   utility_selected = 1.0f;
     float   cum_surv_at_k    = 1.0f;
+    float   pruned_pos_prob  = -1.0f;
     bool    truncated        = false;
     bool    fallback_invalid = false;
 };
@@ -569,6 +570,16 @@ inline common_speculative_adaptive_len_decision common_speculative_adaptive_len_
     dec.utility_selected = best_util;
     dec.cum_surv_at_k    = surv[best_k - 1];
     dec.truncated        = (best_k < k_cap);
+    if (dec.truncated && best_k >= 0 && best_k < k_cap) {
+        if (probs_are_cumulative) {
+            const float prev_s = (best_k > 0) ? surv[best_k - 1] : 1.0f;
+            dec.pruned_pos_prob = (prev_s > 1e-6f)
+                ? std::clamp(surv[best_k] / prev_s, 0.0f, 1.0f)
+                : 0.0f;
+        } else {
+            dec.pruned_pos_prob = std::clamp(probs[best_k], 0.0f, 1.0f);
+        }
+    }
     return dec;
 }
 
