@@ -443,6 +443,7 @@ struct omni_context {
     // 设置为 true 时使用 Python 实现（精度更高），false 时使用 C++ 实现
     // macOS 上默认使用 C++ 实现（无 CUDA）
     bool use_python_token2wav = false;
+    std::mutex audio_output_cb_mtx;
     audio_output_cb_t audio_output_cb = nullptr; // called by T2W threads when a chunk of audio is ready
     std::string python_t2w_script_dir;  // Python Token2Wav 脚本目录
     std::string python_t2w_model_dir;   // Python Token2Wav 模型目录
@@ -509,6 +510,13 @@ void omni_free(struct omni_context * ctx_omni);
 // Stop/join inference threads and clear queues so the same context can serve a
 // new session, without tearing down the loaded model (unlike omni_free).
 void omni_prepare_for_reuse(struct omni_context * ctx_omni);
+
+// Thread-safe registration, clearing, and dispatch for audio_output_cb.
+void omni_set_audio_output_cb(struct omni_context * ctx_omni, audio_output_cb_t cb);
+void omni_clear_audio_output_cb(struct omni_context * ctx_omni);
+void omni_invoke_audio_output_cb(struct omni_context * ctx_omni,
+                                 const float * samples, int n_samples,
+                                 int sample_rate, bool is_final);
 
 // ANE/CoreML warmup — call once after omni_init to pre-load models into NPU
 void omni_warmup_ane(struct omni_context * ctx_omni);

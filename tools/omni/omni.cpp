@@ -3,6 +3,7 @@
 #include "audition.h"
 #include "omni.h"
 #include "token2wav/token2wav-impl.h"
+#include "voxcpm2/voxcpm2_wav.h"
 
 #include "llama.h"
 #include "common/common.h"
@@ -135,54 +136,7 @@ static bool process_python_t2w_tokens(struct omni_context * ctx_omni, const std:
 static bool reset_python_t2w_cache(struct omni_context * ctx_omni);
 
 static bool read_wav_pcm16_data(const std::string & wav_path, std::vector<int16_t> & pcm) {
-    FILE * f = fopen(wav_path.c_str(), "rb");
-    if (!f) {
-        return false;
-    }
-
-    auto read_u32_le = [](FILE * fp, uint32_t & out) {
-        unsigned char b[4];
-        if (fread(b, 1, 4, fp) != 4) {
-            return false;
-        }
-        out = (uint32_t)b[0] | ((uint32_t)b[1] << 8) |
-              ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
-        return true;
-    };
-
-    char riff[4];
-    char wave[4];
-    uint32_t riff_size = 0;
-    if (fread(riff, 1, 4, f) != 4 || !read_u32_le(f, riff_size) ||
-        fread(wave, 1, 4, f) != 4 || memcmp(riff, "RIFF", 4) != 0 ||
-        memcmp(wave, "WAVE", 4) != 0) {
-        fclose(f);
-        return false;
-    }
-    (void) riff_size;
-
-    while (true) {
-        char chunk_id[4];
-        uint32_t chunk_size = 0;
-        if (fread(chunk_id, 1, 4, f) != 4 || !read_u32_le(f, chunk_size)) {
-            break;
-        }
-        if (memcmp(chunk_id, "data", 4) == 0) {
-            const size_t n_samples = chunk_size / sizeof(int16_t);
-            pcm.assign(n_samples, 0);
-            size_t n_read = fread(pcm.data(), sizeof(int16_t), n_samples, f);
-            pcm.resize(n_read);
-            fclose(f);
-            return !pcm.empty();
-        }
-        long skip = (long)chunk_size + (chunk_size & 1u);
-        if (fseek(f, skip, SEEK_CUR) != 0) {
-            break;
-        }
-    }
-
-    fclose(f);
-    return false;
+    return voxcpm2::parse_wav_pcm16_file(wav_path, pcm);
 }
 
 
@@ -4666,6 +4620,38 @@ void omni_stop_threads(struct omni_context * ctx_omni) {
     print_with_timestamp("omni_stop_threads: stop signals sent\n");
 }
 
+void omni_set_audio_output_cb(struct omni_context * ctx_omni, audio_output_cb_t cb) {
+    if (ctx_omni == nullptr) {
+        return;
+    }
+    audio_output_cb_t prev;
+    {
+        std::lock_guard<std::mutex> lock(ctx_omni->audio_output_cb_mtx);
+        prev = std::move(ctx_omni->audio_output_cb);
+        ctx_omni->audio_output_cb = std::move(cb);
+    }
+}
+
+void omni_clear_audio_output_cb(struct omni_context * ctx_omni) {
+    omni_set_audio_output_cb(ctx_omni, nullptr);
+}
+
+void omni_invoke_audio_output_cb(struct omni_context * ctx_omni,
+                                 const float * samples, int n_samples,
+                                 int sample_rate, bool is_final) {
+    if (ctx_omni == nullptr) {
+        return;
+    }
+    audio_output_cb_t cb;
+    {
+        std::lock_guard<std::mutex> lock(ctx_omni->audio_output_cb_mtx);
+        cb = ctx_omni->audio_output_cb;
+    }
+    if (cb) {
+        cb(samples, n_samples, sample_rate, is_final);
+    }
+}
+
 // Reset a context between backend-protocol sessions: end any duplex session,
 // stop+join the LLM/TTS/token2wav worker threads and drain their queues, while
 // keeping the loaded model alive so the next session can reuse this context.
@@ -4673,6 +4659,10 @@ void omni_prepare_for_reuse(struct omni_context * ctx_omni) {
     if (ctx_omni == nullptr) {
         return;
     }
+
+    // Clear session-scoped audio callback before stopping threads so queued
+    // T2W outputs cannot fire into a closing/reused session.
+    omni_clear_audio_output_cb(ctx_omni);
 
     if (ctx_omni->duplex_session) {
         omni_duplex_session_end(ctx_omni);
@@ -4729,6 +4719,10 @@ void omni_prepare_for_reuse(struct omni_context * ctx_omni) {
 }
 
 void omni_free(struct omni_context * ctx_omni) {
+    if (ctx_omni == nullptr) {
+        return;
+    }
+    omni_clear_audio_output_cb(ctx_omni);
 
     // 高层 duplex session 必须在底层 duplex pipeline 之前结束：
     //   session_end 会尝试 drain 已 push 但未完成的 frame，
@@ -8758,14 +8752,20 @@ void t2w_thread_func_python(struct omni_context * ctx_omni, common_params *param
             
             if (process_python_t2w_tokens(ctx_omni, window, is_last_window, wav_path, inference_time_ms, audio_duration)) {
                 // Audio output callback (for WS protocol) — read the WAV and pass float32 samples
-                if (ctx_omni->audio_output_cb && audio_duration > 0) {
+                bool has_audio_cb = false;
+                {
+                    std::lock_guard<std::mutex> cb_lock(ctx_omni->audio_output_cb_mtx);
+                    has_audio_cb = static_cast<bool>(ctx_omni->audio_output_cb);
+                }
+                if (has_audio_cb && audio_duration > 0) {
                     std::vector<int16_t> pcm;
                     if (read_wav_pcm16_data(wav_path, pcm)) {
                         std::vector<float> float_samples(pcm.size());
                         for (size_t i = 0; i < pcm.size(); ++i) {
                             float_samples[i] = static_cast<float>(pcm[i]) / 32768.0f;
                         }
-                        ctx_omni->audio_output_cb(float_samples.data(), static_cast<int>(float_samples.size()), 24000, is_last_window);
+                        omni_invoke_audio_output_cb(ctx_omni, float_samples.data(),
+                                                    static_cast<int>(float_samples.size()), 24000, is_last_window);
                     } else {
                         LOG_ERR("Python T2W: failed to read WAV data chunk from %s\n", wav_path.c_str());
                     }
@@ -9093,10 +9093,9 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
                 
                 if (!chunk_wav.empty()) {
                     // Audio output callback (for WS protocol)
-                    if (ctx_omni->audio_output_cb) {
-                        ctx_omni->audio_output_cb(chunk_wav.data(), static_cast<int>(chunk_wav.size()),
-                                                  sample_rate, is_last_window);
-                    }
+                    omni_invoke_audio_output_cb(ctx_omni, chunk_wav.data(),
+                                                static_cast<int>(chunk_wav.size()),
+                                                sample_rate, is_last_window);
 
                     // Write WAV file
                     std::string wav_path = tts_wav_output_dir + "/wav_" + std::to_string(ctx_omni->wav_turn_base + wav_idx) + ".wav";
@@ -11633,6 +11632,7 @@ bool omni_duplex_drain_tts_audio(struct omni_context * ctx_omni,
 
     int idle_ticks = 0;
     for (int i = 0; i < max_ticks; ++i) {
+        if (ctx_omni->break_event.load()) return false;
         if (omni_tts_queues_empty(ctx_omni)) {
             if (++idle_ticks >= idle_ticks_required) return true;
         } else {

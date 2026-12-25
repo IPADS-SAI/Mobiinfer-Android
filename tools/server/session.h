@@ -8,6 +8,10 @@
 
 struct omni_context;
 
+// Wrap a heap-allocated omni_context returned by omni_init() in a shared_ptr
+// whose custom deleter invokes omni_free().
+std::shared_ptr<omni_context> wrap_omni_context(omni_context * raw);
+
 enum class SessionMode {
     FULL_DUPLEX,
     TURN_BASED,
@@ -23,8 +27,7 @@ struct OmniSession {
     std::string session_id;
     SessionState state = SessionState::UNINITIALIZED;
     SessionMode mode = SessionMode::FULL_DUPLEX;
-    omni_context * octx = nullptr;
-    bool owns_octx = false;
+    std::shared_ptr<omni_context> octx;
     double created_at = 0.0;
     std::function<void()> close_ws;
 };
@@ -39,18 +42,22 @@ public:
     // Fails if an active session already exists.
     std::string allocate();
 
-    // Activate a session after successful init. Sets octx pointer.
-    bool activate(const std::string & session_id, omni_context * octx, bool owns_octx);
+    // Activate a session after successful init. Retains a shared reference to octx.
+    bool activate(const std::string & session_id, std::shared_ptr<omni_context> octx);
 
-    // Get a session by id. Returns nullptr if not found.
-    OmniSession * get(const std::string & session_id);
+    // Thread-safe session queries (never expose raw OmniSession * past mtx_).
+    bool has_session(const std::string & session_id) const;
+    bool is_active(const std::string & session_id) const;
+    std::shared_ptr<omni_context> get_active_octx(const std::string & session_id) const;
 
-    // Register/trigger transport close without holding the manager lock while
-    // invoking the callback.
+    // Register/clear/trigger transport close without holding the manager lock
+    // while invoking the callback.
     void set_close_callback(const std::string & session_id, std::function<void()> cb);
+    void clear_close_callback(const std::string & session_id);
     void request_transport_close(const std::string & session_id);
 
-    // Close and forget a session. Releases omni_context if owned.
+    // Close and forget a session. Drops session's shared_ptr<omni_context>
+    // outside mtx_.
     void close(const std::string & session_id);
 
     // Handle WS disconnect — auto-close active session.

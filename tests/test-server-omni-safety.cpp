@@ -1,0 +1,709 @@
+// Deterministic unit + ASan/UBSan concurrency regression tests for ARCH-06:
+//   1. WsTransportLease + WsAudioCallbackState + omni_set/clear/invoke_audio_output_cb
+//      + omni_prepare_for_reuse: zero dangling WS pointer UAF across rapid disconnect,
+//      fail_fast, reuse, and concurrent T2W emission + HTTP /close transport close.
+//   2. decode_thread (octx_mutex) vs /sessions/:id/close (break_event + octx_mutex
+//      + omni_prepare_for_reuse): strict mutual exclusion, prompt cancellation, zero race.
+//   3. SessionManager concurrent multi-instance UUID generation & lifecycle safety.
+//   4. voxcpm2::parse_wav_pcm16_memory / parse_wav_pcm16_file: valid mono/stereo/JUNK
+//      WAVs plus exhaustive malformed inputs (negative chunk size, huge OOB data_size,
+//      bits_per_sample=0/4/8/24/32, channels=0/65535, short fmt, bad format/SR/align).
+//   5. create_http_server() top-level exception & 404 safety over real loopback HTTP.
+
+#include "omni.h"
+#include "token2wav/token2wav-impl.h"
+#include "voxcpm2/voxcpm2_wav.h"
+#include "omni_ws_sync.h"
+#include "protocol.h"
+#include "server-listener.h"
+#include "session.h"
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+int g_failures = 0;
+
+void check_impl(bool cond, const char * expr, const std::string & msg, int line) {
+    if (!cond) {
+        std::cerr << "[FAIL] line " << line << ": " << expr;
+        if (!msg.empty()) {
+            std::cerr << " (" << msg << ")";
+        }
+        std::cerr << "\n";
+        ++g_failures;
+    }
+}
+
+#define CHECK(cond)            check_impl((cond), #cond, "", __LINE__)
+#define CHECK_MSG(cond, msg)   check_impl((cond), #cond, (msg), __LINE__)
+
+// Heap-allocated fake WebSocket transport. Destroyed immediately after session
+// teardown so ASan immediately flags any dangling use-after-free.
+struct FakeWebSocket {
+    std::atomic<bool> open{true};
+    std::mutex send_mtx;
+    std::vector<std::string> sent;
+    std::vector<uint8_t> guard_canary;
+
+    FakeWebSocket() : guard_canary(256, 0xA5) {}
+
+    ~FakeWebSocket() {
+        open.store(false);
+        std::fill(guard_canary.begin(), guard_canary.end(), 0xFE);
+    }
+
+    bool is_open() const {
+        return open.load(std::memory_order_acquire);
+    }
+
+    bool send(const std::string & data) {
+        if (!is_open()) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lk(send_mtx);
+        if (!is_open()) {
+            return false;
+        }
+        // Touch heap-owned canary so ASan catches any use after destruction.
+        if (guard_canary.empty() || guard_canary[0] != 0xA5) {
+            return false;
+        }
+        sent.push_back(data);
+        return true;
+    }
+
+    void close(int /*status*/ = 1000, const std::string & /*reason*/ = "") {
+        open.store(false, std::memory_order_release);
+    }
+};
+
+// ----------------------------------------------------------------------------
+// Case 1: Dangling WS pointer UAF stress across T2W callbacks, /close, reuse
+// ----------------------------------------------------------------------------
+void test_ws_audio_cb_and_reuse_uaf_stress() {
+    auto octx = std::make_shared<omni_context>();
+    std::atomic<bool> stop_emitter{false};
+    std::atomic<int>  emitted_chunks{0};
+
+    // Continuous background T2W emitter hammering omni_invoke_audio_output_cb
+    std::thread t2w_emitter([&]() {
+        const float samples[16] = {
+            0.1f, -0.1f, 0.25f, -0.25f, 0.5f, -0.5f, 0.0f, 0.75f,
+            -0.75f, 0.125f, -0.125f, 0.3f, -0.3f, 0.4f, -0.4f, 0.2f,
+        };
+        while (!stop_emitter.load(std::memory_order_relaxed)) {
+            omni_invoke_audio_output_cb(octx.get(), samples, 16, 24000, false);
+            // Also feed degenerate inputs occasionally to verify defensive guards
+            omni_invoke_audio_output_cb(octx.get(), nullptr, 16, 24000, false);
+            omni_invoke_audio_output_cb(octx.get(), samples, 0, 24000, false);
+            omni_invoke_audio_output_cb(octx.get(), samples, -4, 24000, false);
+            emitted_chunks.fetch_add(1, std::memory_order_relaxed);
+            std::this_thread::yield();
+        }
+    });
+
+    SessionManager session_mgr;
+
+    for (int iter = 0; iter < 60; ++iter) {
+        auto fake_ws = std::make_unique<FakeWebSocket>();
+        auto ws_lease = std::make_shared<WsTransportLease<FakeWebSocket>>(fake_ws.get());
+        auto audio_state = std::make_shared<WsAudioCallbackState<FakeWebSocket>>();
+        audio_state->ws_lease = ws_lease;
+
+        const std::string sid = session_mgr.allocate();
+        CHECK(!sid.empty());
+        CHECK(session_mgr.activate(sid, octx));
+        audio_state->session_id = sid;
+        audio_state->response_id = sid + "_resp_1";
+        audio_state->accumulate = (iter % 3 == 0);
+
+        session_mgr.set_close_callback(sid, [ws_lease, sid]() {
+            auto guard = ws_lease->acquire();
+            if (!guard) {
+                return;
+            }
+            guard.get()->send(make_session_closed(sid, "client_closed").dump());
+            guard.get()->close(1000, "client_closed");
+        });
+
+        omni_set_audio_output_cb(
+            octx.get(),
+            [audio_state](const float * samples, int n_samples, int /*sr*/, bool /*is_final*/) {
+                audio_state->on_audio_chunk(
+                    samples, n_samples,
+                    [&](FakeWebSocket & active_ws,
+                        const std::string & s,
+                        const std::string & r,
+                        std::chrono::steady_clock::time_point) {
+                        std::string b64 = float32_pcm_to_b64(samples, static_cast<size_t>(n_samples));
+                        active_ws.send(make_audio_delta(s, r, b64).dump());
+                    });
+            });
+
+        // Race a concurrent HTTP /close transport close on odd iterations.
+        std::thread close_racer;
+        if ((iter % 2) == 1) {
+            close_racer = std::thread([&session_mgr, sid]() {
+                std::this_thread::yield();
+                session_mgr.request_transport_close(sid);
+            });
+        }
+
+        // Let T2W emitter fire a few chunks into the live session.
+        std::this_thread::sleep_for(std::chrono::microseconds(250));
+
+        // Simulate exit path: detach audio_state, clear callback (or prepare_for_reuse),
+        // clear close callback, wait for all in-flight leases, then DESTROY FakeWebSocket.
+        audio_state->detach();
+        if ((iter % 4) == 0) {
+            // Exercise omni_prepare_for_reuse clearing audio_output_cb directly.
+            omni_prepare_for_reuse(octx.get());
+        } else {
+            omni_clear_audio_output_cb(octx.get());
+        }
+        session_mgr.clear_close_callback(sid);
+        ws_lease->detach_and_wait();
+
+        // Free FakeWebSocket on the heap while T2W emitter and close_racer are still active.
+        fake_ws.reset();
+
+        if (close_racer.joinable()) {
+            close_racer.join();
+        }
+        session_mgr.close(sid);
+
+        // Callback must remain cleared after teardown/reuse.
+        {
+            std::lock_guard<std::mutex> lk(octx->audio_output_cb_mtx);
+            CHECK(!static_cast<bool>(octx->audio_output_cb));
+        }
+    }
+
+    stop_emitter.store(true, std::memory_order_relaxed);
+    t2w_emitter.join();
+    CHECK(emitted_chunks.load() > 0);
+
+    // Verify non-streaming accumulate mode captures samples cleanly and ignores invalid inputs.
+    {
+        auto fake_ws = std::make_unique<FakeWebSocket>();
+        auto ws_lease = std::make_shared<WsTransportLease<FakeWebSocket>>(fake_ws.get());
+        auto state = std::make_shared<WsAudioCallbackState<FakeWebSocket>>();
+        state->ws_lease = ws_lease;
+        state->accumulate = true;
+
+        const float pcm[4] = {0.25f, -0.25f, 0.5f, -0.5f};
+        state->on_audio_chunk(nullptr, 4, [&](FakeWebSocket &, const std::string &, const std::string &, std::chrono::steady_clock::time_point) {
+            CHECK_MSG(false, "must not emit on null samples");
+        });
+        state->on_audio_chunk(pcm, 0, [&](FakeWebSocket &, const std::string &, const std::string &, std::chrono::steady_clock::time_point) {
+            CHECK_MSG(false, "must not emit on zero samples");
+        });
+        state->on_audio_chunk(pcm, 4, [&](FakeWebSocket &, const std::string &, const std::string &, std::chrono::steady_clock::time_point) {
+            CHECK_MSG(false, "must not emit while accumulating");
+        });
+        CHECK(state->accum.size() == 4u);
+        CHECK(std::fabs(state->accum[2] - 0.5f) < 1e-6f);
+        CHECK(fake_ws->sent.empty());
+
+        state->detach();
+        ws_lease->detach_and_wait();
+        fake_ws.reset();
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Case 2: decode_thread (octx_mutex) vs /sessions/:id/close serialization race
+// ----------------------------------------------------------------------------
+void test_decode_vs_close_serialization_race() {
+    auto octx = std::make_shared<omni_context>();
+    std::mutex octx_mutex;
+    SessionManager session_mgr;
+
+    std::atomic<int> in_decode{0};
+    std::atomic<int> overlap_detected{0};
+
+    for (int iter = 0; iter < 40; ++iter) {
+        octx->break_event.store(false);
+        {
+            std::lock_guard<std::mutex> lk(octx->text_mtx);
+            octx->text_queue.clear();
+            octx->text_done_flag = false;
+            octx->text_streaming = true;
+        }
+
+        auto fake_ws = std::make_unique<FakeWebSocket>();
+        auto ws_lease = std::make_shared<WsTransportLease<FakeWebSocket>>(fake_ws.get());
+
+        const std::string sid = session_mgr.allocate();
+        CHECK(!sid.empty());
+        CHECK(session_mgr.activate(sid, octx));
+        session_mgr.set_close_callback(sid, [ws_lease, sid]() {
+            auto guard = ws_lease->acquire();
+            if (!guard) {
+                return;
+            }
+            guard.get()->send(make_session_closed(sid, "client_closed").dump());
+            guard.get()->close(1000, "client_closed");
+        });
+
+        std::atomic<bool> decode_entered{false};
+
+        // Matches ws_handler.cpp decode_thread serialization contract:
+        // hold octx_mutex for the entire duration of stream_decode.
+        std::thread decode_thread([&]() {
+            std::lock_guard<std::mutex> lock(octx_mutex);
+            if (octx->break_event.load() || !session_mgr.is_active(sid)) {
+                {
+                    std::lock_guard<std::mutex> lk(octx->text_mtx);
+                    octx->text_done_flag = true;
+                }
+                octx->text_cv.notify_all();
+                return;
+            }
+            in_decode.fetch_add(1, std::memory_order_acq_rel);
+            decode_entered.store(true, std::memory_order_release);
+
+            // Simulate multi-step generation checking break_event.
+            for (int step = 0; step < 50 && !octx->break_event.load(); ++step) {
+                octx->n_past = step;
+                {
+                    std::lock_guard<std::mutex> lk(octx->text_mtx);
+                    octx->text_queue.push_back("tok");
+                }
+                octx->text_cv.notify_one();
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(octx->text_mtx);
+                octx->text_done_flag = true;
+            }
+            octx->text_cv.notify_all();
+            in_decode.fetch_sub(1, std::memory_order_acq_rel);
+        });
+
+        // Matches server-omni.cpp POST /sessions/:session_id/close contract:
+        // signal break_event & transport close BEFORE acquiring octx_mutex,
+        // then run omni_prepare_for_reuse under octx_mutex.
+        std::thread http_close([&]() {
+            if ((iter % 2) == 0) {
+                // Wait until decode is actively inside stream_decode.
+                auto t0 = std::chrono::steady_clock::now();
+                while (!decode_entered.load(std::memory_order_acquire) &&
+                       std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2)) {
+                    std::this_thread::yield();
+                }
+            }
+
+            auto closing_octx = session_mgr.get_active_octx(sid);
+            CHECK(closing_octx != nullptr);
+            if (closing_octx) {
+                closing_octx->break_event.store(true);
+                {
+                    std::lock_guard<std::mutex> lk(closing_octx->text_mtx);
+                    closing_octx->text_queue.clear();
+                    closing_octx->text_done_flag = true;
+                }
+                closing_octx->text_cv.notify_all();
+
+                session_mgr.request_transport_close(sid);
+
+                std::lock_guard<std::mutex> lock(octx_mutex);
+                if (in_decode.load(std::memory_order_acquire) != 0) {
+                    overlap_detected.fetch_add(1, std::memory_order_relaxed);
+                }
+                if (session_mgr.has_session(sid)) {
+                    omni_prepare_for_reuse(closing_octx.get());
+                    session_mgr.close(sid);
+                }
+            }
+        });
+
+        decode_thread.join();
+        http_close.join();
+
+        session_mgr.clear_close_callback(sid);
+        ws_lease->detach_and_wait();
+        fake_ws.reset();
+
+        // Stale close query after close must see null.
+        CHECK(session_mgr.get_active_octx(sid) == nullptr);
+        CHECK(!session_mgr.is_active(sid));
+    }
+
+    CHECK_MSG(overlap_detected.load() == 0,
+              "omni_prepare_for_reuse must never overlap with active stream_decode");
+}
+
+// ----------------------------------------------------------------------------
+// Case 3: SessionManager concurrent multi-instance UUID & lifecycle safety
+// ----------------------------------------------------------------------------
+void test_session_manager_concurrent_uuids() {
+    constexpr int kThreads = 8;
+    constexpr int kPerThread = 64;
+    std::vector<std::vector<std::string>> ids(kThreads);
+    std::vector<std::thread> threads;
+
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([t, &ids]() {
+            SessionManager mgr;
+            auto octx = std::make_shared<omni_context>();
+            ids[t].reserve(kPerThread);
+            for (int i = 0; i < kPerThread; ++i) {
+                std::string sid = mgr.allocate();
+                CHECK(sid.size() == 32u);
+                // Second allocate while active/uninitialized must fail-fast.
+                CHECK(mgr.allocate().empty());
+                CHECK(mgr.activate(sid, octx));
+                CHECK(mgr.is_active(sid));
+                CHECK(mgr.get_active_octx(sid) == octx);
+                mgr.close(sid);
+                CHECK(!mgr.has_active());
+                ids[t].push_back(std::move(sid));
+            }
+        });
+    }
+
+    for (auto & th : threads) {
+        th.join();
+    }
+
+    std::set<std::string> unique_ids;
+    for (const auto & vec : ids) {
+        for (const auto & id : vec) {
+            unique_ids.insert(id);
+        }
+    }
+    CHECK(unique_ids.size() == static_cast<size_t>(kThreads * kPerThread));
+}
+
+// ----------------------------------------------------------------------------
+// Case 4: Exhaustive valid + malformed WAV parsing checks
+// ----------------------------------------------------------------------------
+void append_u16(std::vector<uint8_t> & buf, uint16_t v) {
+    buf.push_back(static_cast<uint8_t>(v & 0xFFu));
+    buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+}
+
+void append_u32(std::vector<uint8_t> & buf, uint32_t v) {
+    buf.push_back(static_cast<uint8_t>(v & 0xFFu));
+    buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+    buf.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+    buf.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+}
+
+void append_tag(std::vector<uint8_t> & buf, const char tag[4]) {
+    buf.insert(buf.end(), tag, tag + 4);
+}
+
+std::vector<uint8_t> build_wav(
+        uint16_t audio_format,
+        uint16_t num_channels,
+        uint32_t sample_rate,
+        uint16_t bits_per_sample,
+        const std::vector<int16_t> & samples,
+        bool add_odd_junk = false,
+        bool data_before_fmt = false) {
+    std::vector<uint8_t> body;
+
+    auto emit_fmt = [&]() {
+        append_tag(body, "fmt ");
+        append_u32(body, 16u);
+        append_u16(body, audio_format);
+        append_u16(body, num_channels);
+        append_u32(body, sample_rate);
+        const uint16_t block_align = static_cast<uint16_t>(num_channels * (bits_per_sample / 8u));
+        const uint32_t byte_rate = sample_rate * block_align;
+        append_u32(body, byte_rate);
+        append_u16(body, block_align);
+        append_u16(body, bits_per_sample);
+    };
+
+    auto emit_data = [&]() {
+        append_tag(body, "data");
+        append_u32(body, static_cast<uint32_t>(samples.size() * sizeof(int16_t)));
+        for (int16_t s : samples) {
+            append_u16(body, static_cast<uint16_t>(s));
+        }
+    };
+
+    if (add_odd_junk) {
+        append_tag(body, "JUNK");
+        append_u32(body, 3u); // odd chunk length -> requires 1 pad byte
+        body.push_back('a');
+        body.push_back('b');
+        body.push_back('c');
+        body.push_back(0); // RIFF word-alignment pad
+    }
+
+    if (data_before_fmt) {
+        emit_data();
+        emit_fmt();
+    } else {
+        emit_fmt();
+        emit_data();
+    }
+
+    std::vector<uint8_t> wav;
+    append_tag(wav, "RIFF");
+    append_u32(wav, static_cast<uint32_t>(4u + body.size()));
+    append_tag(wav, "WAVE");
+    wav.insert(wav.end(), body.begin(), body.end());
+    return wav;
+}
+
+void test_wav_parser_safety() {
+    // 1. Valid mono 16-bit PCM WAV
+    {
+        auto wav = build_wav(1, 1, 24000, 16, {0, 16384, -16384, 32767});
+        auto r = voxcpm2::parse_wav_pcm16_memory(wav);
+        CHECK_MSG(r.ok(), r.error);
+        CHECK(r.sample_rate == 24000);
+        CHECK(r.pcm.size() == 4u);
+        if (r.pcm.size() == 4u) {
+            CHECK(std::fabs(r.pcm[0] - 0.0f) < 1e-6f);
+            CHECK(std::fabs(r.pcm[1] - 0.5f) < 1e-6f);
+            CHECK(std::fabs(r.pcm[2] + 0.5f) < 1e-6f);
+        }
+    }
+
+    // 2. Valid stereo 16-bit PCM WAV with odd-length JUNK metadata + RIFF pad
+    {
+        auto wav = build_wav(1, 2, 16000, 16, {16384, 0, -16384, 16384}, /*add_odd_junk=*/true);
+        auto r = voxcpm2::parse_wav_pcm16_memory(wav);
+        CHECK_MSG(r.ok(), r.error);
+        CHECK(r.sample_rate == 16000);
+        CHECK(r.pcm.size() == 2u);
+        if (r.pcm.size() == 2u) {
+            CHECK(std::fabs(r.pcm[0] - 0.25f) < 1e-6f);
+            CHECK(std::fabs(r.pcm[1] - 0.0f) < 1e-6f);
+        }
+    }
+
+    // 3. Valid WAV where data chunk precedes fmt chunk
+    {
+        auto wav = build_wav(1, 1, 48000, 16, {8192, -8192}, false, /*data_before_fmt=*/true);
+        auto r = voxcpm2::parse_wav_pcm16_memory(wav);
+        CHECK_MSG(r.ok(), r.error);
+        CHECK(r.sample_rate == 48000);
+        CHECK(r.pcm.size() == 2u);
+    }
+
+    // 4. Empty / short / null payloads
+    CHECK(!voxcpm2::parse_wav_pcm16_memory(nullptr, 0).ok());
+    CHECK(!voxcpm2::parse_wav_pcm16_memory(std::vector<uint8_t>(43, 0)).ok());
+    CHECK(!voxcpm2::parse_wav_pcm16_memory(std::vector<uint8_t>(44, 0)).ok());
+
+    // 5. Negative signed chunk size (-8 == 0xFFFFFFF8) -> previously infinite loop!
+    {
+        std::vector<uint8_t> bad;
+        append_tag(bad, "RIFF"); append_u32(bad, 36u); append_tag(bad, "WAVE");
+        append_tag(bad, "JUNK"); append_u32(bad, 0xFFFFFFF8u); // -8 in int32
+        bad.resize(64, 0);
+        auto r = voxcpm2::parse_wav_pcm16_memory(bad);
+        CHECK(!r.ok());
+    }
+
+    // 6. Oversized data chunk claiming 2 GiB in a 48-byte buffer -> previously heap OOB read!
+    {
+        auto bad = build_wav(1, 1, 16000, 16, {1000, 2000});
+        // Overwrite "data" chunk size field (bytes 40..43) with 0x7FFFFFFF.
+        bad[40] = 0xFF; bad[41] = 0xFF; bad[42] = 0xFF; bad[43] = 0x7F;
+        auto r = voxcpm2::parse_wav_pcm16_memory(bad);
+        CHECK(!r.ok());
+    }
+
+    // 7. bits_per_sample < 8 (0 and 4) -> previously SIGFPE divide-by-zero!
+    for (uint16_t bps : {uint16_t(0), uint16_t(4), uint16_t(8), uint16_t(24), uint16_t(32)}) {
+        auto bad = build_wav(1, 1, 16000, 16, {1000, 2000});
+        bad[34] = static_cast<uint8_t>(bps & 0xFFu);
+        bad[35] = static_cast<uint8_t>((bps >> 8) & 0xFFu);
+        auto r = voxcpm2::parse_wav_pcm16_memory(bad);
+        CHECK_MSG(!r.ok(), "must reject bits_per_sample=" + std::to_string(bps));
+    }
+
+    // 8. num_channels == 0 or excessive (65535)
+    for (uint16_t ch : {uint16_t(0), uint16_t(32), uint16_t(65535)}) {
+        auto bad = build_wav(1, 1, 16000, 16, {1000, 2000});
+        bad[22] = static_cast<uint8_t>(ch & 0xFFu);
+        bad[23] = static_cast<uint8_t>((ch >> 8) & 0xFFu);
+        auto r = voxcpm2::parse_wav_pcm16_memory(bad);
+        CHECK_MSG(!r.ok(), "must reject num_channels=" + std::to_string(ch));
+    }
+
+    // 9. Non-PCM audio_format (0, 3) and invalid sample rates (0, 500, 1000000)
+    {
+        auto bad_fmt = build_wav(3, 1, 16000, 16, {1000, 2000});
+        CHECK(!voxcpm2::parse_wav_pcm16_memory(bad_fmt).ok());
+
+        auto bad_sr0 = build_wav(1, 1, 0, 16, {1000, 2000});
+        CHECK(!voxcpm2::parse_wav_pcm16_memory(bad_sr0).ok());
+
+        auto bad_sr_hi = build_wav(1, 1, 1000000, 16, {1000, 2000});
+        CHECK(!voxcpm2::parse_wav_pcm16_memory(bad_sr_hi).ok());
+    }
+
+    // 10. fmt chunk shorter than 16 bytes
+    {
+        std::vector<uint8_t> bad;
+        append_tag(bad, "RIFF"); append_u32(bad, 40u); append_tag(bad, "WAVE");
+        append_tag(bad, "fmt "); append_u32(bad, 8u);
+        bad.insert(bad.end(), 8u, 0u);
+        append_tag(bad, "data"); append_u32(bad, 4u);
+        bad.insert(bad.end(), 4u, 0u);
+        CHECK(!voxcpm2::parse_wav_pcm16_memory(bad).ok());
+    }
+
+    // 11. Inconsistent block_align & empty data chunk & payload cap
+    {
+        auto bad_align = build_wav(1, 1, 16000, 16, {1000, 2000});
+        bad_align[32] = 8; bad_align[33] = 0; // claims 8 bytes/frame for mono 16-bit
+        CHECK(!voxcpm2::parse_wav_pcm16_memory(bad_align).ok());
+
+        auto empty_data = build_wav(1, 1, 16000, 16, {});
+        CHECK(!voxcpm2::parse_wav_pcm16_memory(empty_data).ok());
+
+        auto valid = build_wav(1, 1, 16000, 16, {1000, 2000, 3000, 4000});
+        CHECK(!voxcpm2::parse_wav_pcm16_memory(valid, /*max_bytes=*/44u).ok());
+    }
+
+    // 12. File parser: valid WAV vs corrupt 0xFFFFFFFF data chunk (no 4 GiB OOM!)
+    {
+        const auto tmp_dir = std::filesystem::temp_directory_path();
+        const auto valid_path = tmp_dir / "test_omni_wav_valid.wav";
+        const auto corrupt_path = tmp_dir / "test_omni_wav_corrupt.wav";
+
+        auto valid = build_wav(1, 1, 24000, 16, {100, -200, 300});
+        {
+            std::ofstream f(valid_path, std::ios::binary);
+            f.write(reinterpret_cast<const char *>(valid.data()), static_cast<std::streamsize>(valid.size()));
+        }
+        std::vector<int16_t> samples;
+        int sr = 0, ch = 0;
+        CHECK(voxcpm2::parse_wav_pcm16_file(valid_path.string(), samples, &sr, &ch));
+        CHECK(sr == 24000 && ch == 1 && samples.size() == 3u && samples[1] == -200);
+
+        auto corrupt = valid;
+        corrupt[40] = 0xFF; corrupt[41] = 0xFF; corrupt[42] = 0xFF; corrupt[43] = 0xFF;
+        {
+            std::ofstream f(corrupt_path, std::ios::binary);
+            f.write(reinterpret_cast<const char *>(corrupt.data()), static_cast<std::streamsize>(corrupt.size()));
+        }
+        CHECK(!voxcpm2::parse_wav_pcm16_file(corrupt_path.string(), samples, &sr, &ch));
+
+        std::error_code ec;
+        std::filesystem::remove(valid_path, ec);
+        std::filesystem::remove(corrupt_path, ec);
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Case 5: create_http_server() top-level exception & 404 safety over loopback
+// ----------------------------------------------------------------------------
+void test_http_server_exception_handler() {
+    common_params params;
+    params.timeout_read = 5;
+    params.timeout_write = 5;
+
+    auto svr = create_http_server(params);
+    CHECK(svr != nullptr);
+    if (!svr) {
+        return;
+    }
+
+    svr->Get("/health", [](const httplib::Request &, httplib::Response & res) {
+        res.set_content("{\"status\":\"ok\"}", "application/json");
+    });
+    svr->Post("/parse", [](const httplib::Request & req, httplib::Response & res) {
+        auto parsed = nlohmann::json::parse(req.body);
+        res.set_content(parsed.dump(), "application/json");
+    });
+    svr->Get("/boom", [](const httplib::Request &, httplib::Response &) {
+        throw std::runtime_error("simulated handler failure");
+    });
+
+    const int port = svr->bind_to_any_port("127.0.0.1");
+    CHECK(port > 0);
+    if (port <= 0) {
+        return;
+    }
+
+    std::thread srv_thread([&]() { svr->listen_after_bind(); });
+    svr->wait_until_ready();
+
+    {
+        httplib::Client cli("127.0.0.1", port);
+        cli.set_connection_timeout(5, 0);
+        cli.set_read_timeout(5, 0);
+
+        // Malformed JSON -> caught by top-level exception handler -> 400 JSON error
+        auto r_bad_json = cli.Post("/parse", "{not valid json", "application/json");
+        CHECK(r_bad_json != nullptr);
+        if (r_bad_json) {
+            CHECK(r_bad_json->status == 400);
+            auto j = nlohmann::json::parse(r_bad_json->body);
+            CHECK(j.contains("error") && j["error"]["type"] == "invalid_request_error");
+        }
+
+        // Unhandled std::runtime_error -> caught -> 500 JSON error
+        auto r_boom = cli.Get("/boom");
+        CHECK(r_boom != nullptr);
+        if (r_boom) {
+            CHECK(r_boom->status == 500);
+            auto j = nlohmann::json::parse(r_boom->body);
+            CHECK(j.contains("error") && j["error"]["type"] == "server_error");
+        }
+
+        // Unknown path -> 404 JSON error
+        auto r_404 = cli.Get("/does-not-exist");
+        CHECK(r_404 != nullptr);
+        if (r_404) {
+            CHECK(r_404->status == 404);
+            auto j = nlohmann::json::parse(r_404->body);
+            CHECK(j.contains("error") && j["error"]["type"] == "not_found_error");
+        }
+
+        // Server remains healthy after exceptions
+        auto r_ok = cli.Get("/health");
+        CHECK(r_ok != nullptr && r_ok->status == 200);
+    }
+
+    svr->stop();
+    if (srv_thread.joinable()) {
+        srv_thread.join();
+    }
+}
+
+} // namespace
+
+int main() {
+    test_ws_audio_cb_and_reuse_uaf_stress();
+    test_decode_vs_close_serialization_race();
+    test_session_manager_concurrent_uuids();
+    test_wav_parser_safety();
+    test_http_server_exception_handler();
+
+    if (g_failures != 0) {
+        std::cerr << "test-server-omni-safety FAILED (" << g_failures << " failures)\n";
+        return 1;
+    }
+    std::cout << "test-server-omni-safety PASSED\n";
+    return 0;
+}
