@@ -37,6 +37,7 @@
 #include "android_env_guard.h"
 #include "image_policy.h"
 #include "imagegen.h"
+#include "jni_guard.h"
 #include "jni_utf8.h"
 #include "sd_moe_provider.h"
 
@@ -51,61 +52,14 @@
 
 namespace {
 
-class ScopedJniUtfChars {
-public:
-    ScopedJniUtfChars(JNIEnv * env, jstring jstr) noexcept
-        : env_(env), jstr_(jstr), chars_(nullptr) {
-        if (env_ && jstr_) {
-            chars_ = env_->GetStringUTFChars(jstr_, nullptr);
-        }
-    }
-
-    ~ScopedJniUtfChars() {
-        release();
-    }
-
-    ScopedJniUtfChars(const ScopedJniUtfChars &) = delete;
-    ScopedJniUtfChars & operator=(const ScopedJniUtfChars &) = delete;
-
-    explicit operator bool() const noexcept { return chars_ != nullptr; }
-    const char * c_str() const noexcept { return chars_; }
-    std::string str() const { return chars_ ? std::string(chars_) : std::string(); }
-
-    void release() noexcept {
-        if (env_ && jstr_ && chars_) {
-            env_->ReleaseStringUTFChars(jstr_, chars_);
-            chars_ = nullptr;
-        }
-    }
-
-private:
-    JNIEnv * env_;
-    jstring jstr_;
-    const char * chars_;
-};
+using jni_guard::ScopedJniUtfChars;
 
 static std::string jstringToStdString(JNIEnv * env, jstring jStr) {
-    if (!env || !jStr) {
-        return {};
-    }
-    ScopedJniUtfChars scoped(env, jStr);
-    if (!scoped) {
-        if (env->ExceptionCheck()) {
-            env->ExceptionClear();
-        }
-        return {};
-    }
-    return scoped.str();
+    return jni_guard::jstring_to_std_string(env, jStr);
 }
 
 static jstring newJStringFromUtf8(JNIEnv * env, const std::string & s) {
-    if (!env) {
-        return nullptr;
-    }
-    const auto utf16 = jni_utf8::utf8_to_utf16(s);
-    return env->NewString(
-        reinterpret_cast<const jchar *>(utf16.data()),
-        static_cast<jsize>(utf16.size()));
+    return jni_utf8::new_jstring(env, s);
 }
 
 } // namespace
@@ -942,43 +896,62 @@ Java_com_mobiinfer_demo_ImageEngine_nativeGenerate(
 
 JNIEXPORT jstring JNICALL
 Java_com_mobiinfer_demo_ImageEngine_nativeLastError(JNIEnv * env, jobject /*thiz*/) {
-    return newJStringFromUtf8(env, get_last_error());
+    return jni_guard::jni_catch_all_with_fallback(
+        [&]() { return newJStringFromUtf8(env, get_last_error()); },
+        [&]() { return jni_utf8::new_jstring(env, ""); },
+        [](const char * msg) { LOG_E("nativeLastError threw: %s", msg); });
 }
 
 JNIEXPORT jstring JNICALL
 Java_com_mobiinfer_demo_ImageEngine_nativeModelVersion(JNIEnv * env, jobject /*thiz*/) {
-    std::string version = "Unknown";
-    {
-        std::lock_guard<std::mutex> ctx_lock(g_ctx_mutex);
-        if (g_ctx != nullptr) {
-            const char * v = imagegen_model_version(g_ctx);
-            if (v != nullptr && *v != '\0') {
-                version = v;
+    return jni_guard::jni_catch_all_with_fallback(
+        [&]() {
+            std::string version = "Unknown";
+            {
+                std::lock_guard<std::mutex> ctx_lock(g_ctx_mutex);
+                if (g_ctx != nullptr) {
+                    const char * v = imagegen_model_version(g_ctx);
+                    if (v != nullptr && *v != '\0') {
+                        version = v;
+                    }
+                }
             }
-        }
-    }
-    return newJStringFromUtf8(env, version);
+            return newJStringFromUtf8(env, version);
+        },
+        [&]() { return jni_utf8::new_jstring(env, "Unknown"); },
+        [](const char * msg) { LOG_E("nativeModelVersion threw: %s", msg); });
 }
 
 JNIEXPORT void JNICALL
 Java_com_mobiinfer_demo_ImageEngine_nativeSetProgressListener(
         JNIEnv * env, jobject /*thiz*/, jobject listener) {
-    std::lock_guard<std::mutex> lock(g_listener_mutex);
-    if (g_progress_listener != nullptr) {
-        env->DeleteGlobalRef(g_progress_listener);
-        g_progress_listener = nullptr;
-    }
-    if (listener != nullptr) {
-        g_progress_listener = env->NewGlobalRef(listener);
-    }
+    jni_guard::jni_catch_all_void(
+        [&]() {
+            if (!env) {
+                return;
+            }
+            std::lock_guard<std::mutex> lock(g_listener_mutex);
+            if (g_progress_listener != nullptr) {
+                env->DeleteGlobalRef(g_progress_listener);
+                g_progress_listener = nullptr;
+            }
+            if (listener != nullptr) {
+                g_progress_listener = env->NewGlobalRef(listener);
+            }
+        },
+        [](const char * msg) { LOG_E("nativeSetProgressListener threw: %s", msg); });
 }
 
 JNIEXPORT void JNICALL
 Java_com_mobiinfer_demo_ImageEngine_nativeFree(JNIEnv * /*env*/, jobject /*thiz*/) {
-    std::lock_guard<std::mutex> ctx_lock(g_ctx_mutex);
-    if (release_context_and_moe_locked()) {
-        LOG_I("imagegen freed");
-    }
+    jni_guard::jni_catch_all_void(
+        [&]() {
+            std::lock_guard<std::mutex> ctx_lock(g_ctx_mutex);
+            if (release_context_and_moe_locked()) {
+                LOG_I("imagegen freed");
+            }
+        },
+        [](const char * msg) { LOG_E("nativeFree threw: %s", msg); });
 }
 
 } // extern "C"
