@@ -233,12 +233,30 @@ void test_atomic_commit_and_rollback() {
     }
 }
 
+void test_multi_slot_batch_stop_condition() {
+    // Token-mode batch with remaining capacity keeps batching subsequent slots.
+    CHECK(!server_media_embd_batch_should_stop_batching(0,   512, false));
+    CHECK(!server_media_embd_batch_should_stop_batching(128, 512, false));
+
+    // Token-mode batch stops once batch.n_tokens reaches or exceeds n_batch.
+    CHECK(server_media_embd_batch_should_stop_batching(512, 512, false));
+    CHECK(server_media_embd_batch_should_stop_batching(600, 512, false));
+
+    // Embedding-mode batch (batch_is_embd == true) MUST stop immediately even when
+    // 0 < batch_n_tokens < n_batch, so subsequent slots cannot mix token-mode rows
+    // into an M-RoPE / embedding batch when n_parallel >= 2.
+    CHECK(server_media_embd_batch_should_stop_batching(1,   512, true));
+    CHECK(server_media_embd_batch_should_stop_batching(256, 512, true));
+    CHECK(server_media_embd_batch_should_stop_batching(512, 512, true));
+}
+
 } // namespace
 
 int main() {
     test_eligibility_guards();
     test_write_positions_bounds();
     test_atomic_commit_and_rollback();
+    test_multi_slot_batch_stop_condition();
 
     std::printf("test-server-media-embd-batch: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
