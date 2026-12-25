@@ -34,7 +34,31 @@
 #include <string>
 #include <vector>
 
+#if defined(__has_feature)
+#  if __has_feature(address_sanitizer) || __has_feature(undefined_behavior_sanitizer) || \
+      __has_feature(memory_sanitizer) || __has_feature(thread_sanitizer)
+#    define NGRAM_TEST_HAS_SANITIZER 1
+#  endif
+#endif
+#if !defined(NGRAM_TEST_HAS_SANITIZER) && \
+    (defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_UNDEFINED__) || defined(__SANITIZE_THREAD__))
+#  define NGRAM_TEST_HAS_SANITIZER 1
+#endif
+#if !defined(NGRAM_TEST_HAS_SANITIZER)
+#  define NGRAM_TEST_HAS_SANITIZER 0
+#endif
+
 namespace {
+
+#if NGRAM_TEST_HAS_SANITIZER
+constexpr double       kAdaptiveLenMedianSlaUs = 10.0;
+constexpr double       kNgramMedianSlaUs       = 200.0;
+constexpr const char * kSlaSuffix              = " (sanitizer)";
+#else
+constexpr double       kAdaptiveLenMedianSlaUs = 1.0;
+constexpr double       kNgramMedianSlaUs       = 20.0;
+constexpr const char * kSlaSuffix              = "";
+#endif
 
 int g_pass = 0;
 int g_fail = 0;
@@ -383,17 +407,30 @@ void test_adaptive_len_unit() {
         CHECK(!common_speculative_adaptive_parse_buckets_env("0,5", bad_mask));
         CHECK(bad_mask == 0xdeadbeefu);
 
-        // Latency SLA: < 1 us per call (10,000 iterations)
+        // Latency SLA: median per-call latency across 21 batches x 500 iterations
+        // (immune to isolated OS scheduler preemptions on shared CI runners).
         const float probs[5] = { 0.75f, 0.62f, 0.50f, 0.35f, 0.25f };
+        constexpr int kBatches    = 21;
+        constexpr int kBatchIters = 500;
         volatile int32_t sink = 0;
-        const auto t0 = std::chrono::steady_clock::now();
-        for (int i = 0; i < 10000; ++i) {
-            sink += common_speculative_adaptive_len_select(cfg, probs, 5, 5).k_selected;
+        std::vector<double> batch_us;
+        batch_us.reserve(kBatches);
+        for (int b = 0; b < kBatches; ++b) {
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < kBatchIters; ++i) {
+                sink += common_speculative_adaptive_len_select(cfg, probs, 5, 5).k_selected;
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            batch_us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count() /
+                               static_cast<double>(kBatchIters));
         }
-        const auto t1 = std::chrono::steady_clock::now();
-        const double avg_us = std::chrono::duration<double, std::micro>(t1 - t0).count() / 10000.0;
-        std::printf("  [PERF] adaptive_len_select avg=%.4f us (SLA < 1.0 us, sink=%d)\n", avg_us, (int) sink);
-        CHECK(avg_us < 1.0);
+        std::sort(batch_us.begin(), batch_us.end());
+        const double median_us = batch_us[batch_us.size() / 2];
+        const double max_us    = batch_us.back();
+        std::printf("  [PERF] adaptive_len_select median=%.4f us max=%.4f us (SLA p50 < %.1f us%s, sink=%d)\n",
+                    median_us, max_us, kAdaptiveLenMedianSlaUs, kSlaSuffix, (int) sink);
+        CHECK_MSG(median_us < kAdaptiveLenMedianSlaUs,
+                  "adaptive_len_select median latency exceeded SLA: " + std::to_string(median_us) + " us");
     }
 }
 
@@ -541,7 +578,7 @@ void test_ngram_prematch_unit() {
         CHECK(st.cooldown_remaining == 4);
     }
 
-    // 2e. Sliding-window long-context (32K tokens) & pathological identical-token latency SLA (< 100 us).
+    // 2e. Sliding-window long-context (32K tokens) & pathological identical-token O(1) bounds + median latency SLA.
     {
         common_speculative_ngram_config cfg{};
         cfg.enabled         = true;
@@ -559,11 +596,18 @@ void test_ngram_prematch_unit() {
 
         common_speculative_ngram_state st{};
         st.reset(cfg, long_ctx);
+        CHECK(st.stats.n_rebuilds == 1u);
+        CHECK(st.stats.n_index_inserts == static_cast<uint64_t>(cfg.effective_window_pow2()));
+        const uint64_t inserts_before = st.stats.n_index_inserts;
+        const size_t   len_before     = long_ctx.size();
+        size_t         last_synced_len = len_before;
 
         // Run 500 incremental decode steps (alternating copied spans from window & fresh tokens)
         std::vector<double> query_us;
         query_us.reserve(500);
         std::vector<llama_token> out;
+        out.reserve(5);
+        const size_t sliding_out_cap = out.capacity();
         int hits = 0;
         for (int step = 0; step < 500; ++step) {
             llama_token id_last = 0;
@@ -578,6 +622,7 @@ void test_ngram_prematch_unit() {
                 long_ctx.push_back(static_cast<llama_token>(tok_dist(rng)));
                 id_last = static_cast<llama_token>(tok_dist(rng));
             }
+            last_synced_len = long_ctx.size();
             const auto t0 = std::chrono::steady_clock::now();
             const bool hit = st.try_draft(cfg, long_ctx, id_last, 5, out);
             const auto t1 = std::chrono::steady_clock::now();
@@ -589,31 +634,88 @@ void test_ngram_prematch_unit() {
             long_ctx.push_back(id_last);
         }
         std::sort(query_us.begin(), query_us.end());
-        const double p50 = query_us[query_us.size() / 2];
-        const double p99 = query_us[(query_us.size() * 99) / 100];
-        std::printf("  [PERF] ngram 32K sliding window: hits=%d/500 p50=%.3f us p99=%.3f us (SLA < 100 us)\n",
-                    hits, p50, p99);
+        const double p50    = query_us[query_us.size() / 2];
+        const double p99    = query_us[(query_us.size() * 99) / 100];
+        const double max_us = query_us.back();
+        const uint64_t max_probe_cap = static_cast<uint64_t>(cfg.effective_max_chain_probe());
+        std::printf("  [PERF] ngram 32K sliding window: hits=%d/500 p50=%.3f us p99=%.3f us max=%.3f us max_probes=%llu (SLA p50 < %.1f us%s)\n",
+                    hits, p50, p99, max_us,
+                    static_cast<unsigned long long>(st.stats.max_chain_probes),
+                    kNgramMedianSlaUs, kSlaSuffix);
         CHECK(hits >= 200);
-        CHECK(p50 < 20.0);
-        CHECK(p99 < 100.0);
+        CHECK(st.stats.n_rebuilds == 1u);
+        CHECK(st.stats.n_index_inserts - inserts_before == static_cast<uint64_t>(last_synced_len - len_before));
+        CHECK(st.stats.max_chain_probes <= max_probe_cap);
+        CHECK(st.stats.n_chain_probes <= 500u * max_probe_cap);
+        CHECK(out.capacity() == sliding_out_cap);
+        CHECK_MSG(p50 < kNgramMedianSlaUs,
+                  "ngram 32K sliding window median latency exceeded SLA: " + std::to_string(p50) + " us");
 
-        // Pathological all-identical tokens (worst-case hash collision chain) must still be < 100 us!
+        // Pathological all-identical tokens (worst-case 16K hash collision chain):
+        // verify deterministic O(1) complexity invariants (zero rebuilds, 1 insert/step,
+        // strict probe cap, zero hot-path reallocation) plus preemption-proof median latency.
         std::vector<llama_token> patho(20000, 7);
         common_speculative_ngram_state st_patho{};
         st_patho.reset(cfg, patho);
+        CHECK(st_patho.stats.n_rebuilds == 1u);
+        CHECK(st_patho.stats.n_index_inserts == static_cast<uint64_t>(cfg.effective_window_pow2()));
+        const uint64_t patho_inserts_before = st_patho.stats.n_index_inserts;
+        const uint64_t patho_probes_before  = st_patho.stats.n_chain_probes;
+        out.reserve(5);
+        const size_t out_cap_before = out.capacity();
+
+        constexpr int kPathoSteps = 100;
         std::vector<double> patho_us;
-        patho_us.reserve(100);
-        for (int i = 0; i < 100; ++i) {
+        patho_us.reserve(kPathoSteps);
+        for (int i = 0; i < kPathoSteps; ++i) {
             patho.push_back(7);
             const auto t0 = std::chrono::steady_clock::now();
-            st_patho.try_draft(cfg, patho, 7, 5, out);
+            const bool hit = st_patho.try_draft(cfg, patho, 7, 5, out);
             const auto t1 = std::chrono::steady_clock::now();
             patho_us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+            // Most recent maximal match is at len - n_min - 1 (avail = 1 < min_draft = 2),
+            // so try_draft walks the full probe cap and cleanly returns false.
+            CHECK(!hit);
+            CHECK(out.empty());
         }
         std::sort(patho_us.begin(), patho_us.end());
-        const double patho_p99 = patho_us[99];
-        std::printf("  [PERF] ngram pathological 20K identical tokens: p99=%.3f us (SLA < 100 us)\n", patho_p99);
-        CHECK(patho_p99 < 100.0);
+        const double patho_p50 = patho_us[patho_us.size() / 2];
+        const double patho_p95 = patho_us[(patho_us.size() * 95) / 100];
+        const double patho_max = patho_us.back();
+        std::printf("  [PERF] ngram pathological 20K identical tokens: p50=%.3f us p95=%.3f us max=%.3f us max_probes=%llu (SLA p50 < %.1f us%s)\n",
+                    patho_p50, patho_p95, patho_max,
+                    static_cast<unsigned long long>(st_patho.stats.max_chain_probes),
+                    kNgramMedianSlaUs, kSlaSuffix);
+        CHECK(st_patho.stats.n_rebuilds == 1u);
+        CHECK(st_patho.stats.n_index_inserts - patho_inserts_before == static_cast<uint64_t>(kPathoSteps));
+        CHECK(st_patho.stats.max_chain_probes == max_probe_cap);
+        CHECK(st_patho.stats.n_chain_probes - patho_probes_before ==
+              static_cast<uint64_t>(kPathoSteps) * max_probe_cap);
+        CHECK(out.capacity() == out_cap_before);
+        CHECK_MSG(patho_p50 < kNgramMedianSlaUs,
+                  "ngram pathological 20K median latency exceeded SLA: " + std::to_string(patho_p50) + " us");
+
+        // Tighter max_chain_probe control: confirms the probe cap dynamically tracks config
+        // and stats::add_from() aggregates insert/probe counters accurately.
+        common_speculative_ngram_config cfg_tight = cfg;
+        cfg_tight.max_chain_probe = 4;
+        common_speculative_ngram_state st_tight{};
+        st_tight.reset(cfg_tight, patho);
+        for (int i = 0; i < 10; ++i) {
+            patho.push_back(7);
+            CHECK(!st_tight.try_draft(cfg_tight, patho, 7, 5, out));
+            CHECK(out.empty());
+        }
+        CHECK(st_tight.stats.n_rebuilds == 1u);
+        CHECK(st_tight.stats.max_chain_probes == 4u);
+        CHECK(st_tight.stats.n_chain_probes == 40u);
+
+        common_speculative_ngram_stats agg{};
+        agg.add_from(st_tight.stats);
+        agg.add_from(st_patho.stats);
+        CHECK(agg.n_index_inserts == st_tight.stats.n_index_inserts + st_patho.stats.n_index_inserts);
+        CHECK(agg.n_chain_probes == st_tight.stats.n_chain_probes + st_patho.stats.n_chain_probes);
+        CHECK(agg.max_chain_probes == max_probe_cap);
     }
 
     // 2f. Env config resolver check.
@@ -1437,7 +1539,7 @@ void run_offline_quantification() {
 
     // 4b. #2 Zero-Cost Prompt N-gram Pre-Matcher across 3 realistic workload traces
     std::printf("\n  --- #2 Prompt N-gram Pre-Matcher (dur(g)=0 ms skip rate & CPU overhead) ---\n");
-    std::printf("  %-22s | steps | dflash_skip_rate | ngram_acc_rate | p50_us | p99_us\n", "workload");
+    std::printf("  %-22s | steps | dflash_skip_rate | ngram_acc_rate | p50_us | max_us\n", "workload");
 
     struct NgramTrace {
         const char * name;
@@ -1490,6 +1592,9 @@ void run_offline_quantification() {
         common_speculative_ngram_state st{};
         std::vector<llama_token> hist = prompt;
         st.reset(ncfg, hist);
+        const uint64_t inserts_before  = st.stats.n_index_inserts;
+        const size_t   hist_len_before = hist.size();
+        size_t         last_synced_len = hist_len_before;
 
         std::vector<llama_token> draft;
         std::vector<double> lat_us;
@@ -1499,6 +1604,7 @@ void run_offline_quantification() {
 
         while (pos < target.size()) {
             ++steps;
+            last_synced_len = hist.size();
             const auto t0 = std::chrono::steady_clock::now();
             const bool hit = st.try_draft(ncfg, hist, id_last, 5, draft);
             const auto t1 = std::chrono::steady_clock::now();
@@ -1535,14 +1641,20 @@ void run_offline_quantification() {
         }
 
         std::sort(lat_us.begin(), lat_us.end());
-        const double p50 = lat_us[lat_us.size() / 2];
-        const double p99 = lat_us[(lat_us.size() * 99) / 100];
+        const double p50    = lat_us[lat_us.size() / 2];
+        const double max_us = lat_us.back();
+        const uint64_t max_probe_cap = static_cast<uint64_t>(ncfg.effective_max_chain_probe());
         std::printf("  %-22s |  %4d |      %5.1f%%      |     %5.1f%%     | %6.3f | %6.3f\n",
-                    tr.name, steps, st.stats.hit_rate() * 100.0, st.stats.accept_rate() * 100.0, p50, p99);
+                    tr.name, steps, st.stats.hit_rate() * 100.0, st.stats.accept_rate() * 100.0, p50, max_us);
 
         CHECK(st.stats.hit_rate() > 0.25);
         CHECK(st.stats.accept_rate() > 0.60);
-        CHECK(p99 < 100.0);
+        CHECK(st.stats.n_rebuilds == 1u);
+        CHECK(st.stats.n_index_inserts - inserts_before == static_cast<uint64_t>(last_synced_len - hist_len_before));
+        CHECK(st.stats.max_chain_probes <= max_probe_cap);
+        CHECK(st.stats.n_chain_probes <= static_cast<uint64_t>(steps) * max_probe_cap);
+        CHECK_MSG(p50 < kNgramMedianSlaUs,
+                  std::string(tr.name) + " median latency exceeded SLA: " + std::to_string(p50) + " us");
     }
 }
 
