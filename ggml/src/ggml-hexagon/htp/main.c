@@ -2406,7 +2406,7 @@ static int proc_op_req(struct htp_ops_context * octx, struct htp_buf_desc * bufs
                 *diagnostics |= HTP_PROF_Q4_BOUNDARY_RANGE;
             } else {
                 qurt_mem_cache_clean((qurt_addr_t) 0, 0, QURT_MEM_CACHE_FLUSH_INVALIDATE_ALL, QURT_MEM_DCACHE);
-                memset(octx->ctx->dirty_ranges, 0, sizeof(octx->ctx->dirty_ranges));
+                htp_dcache_reset(octx->ctx);
                 *diagnostics |= HTP_PROF_Q4_BOUNDARY_CACHE;
             }
         }
@@ -2472,7 +2472,7 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
     }
     atomic_store_explicit(&ctx->dcache_clean_at_idle, false, memory_order_release);
     hex_l2fetch_block(ctx, ctx->footprint);
-    memset(ctx->dirty_ranges, 0, sizeof(ctx->dirty_ranges));
+    htp_dcache_reset(ctx);
     htp_trace_event_stop(&ctx->trace[0], HTP_TRACE_EVT_L2FLUSH, 0);
 
     htp_trace_event_start(&ctx->trace[0], HTP_TRACE_EVT_BUFF, 0);
@@ -2643,12 +2643,15 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
     }
 
     // Flush remaining dirty tensors at the end of the batch.
-    // On early-break (HTP_STATUS_MOE_MISS) or any error status, explicitly clear
-    // dcache_clean_at_idle so the resumed batch always invalidates DCACHE before
-    // reading CPU-updated expert weights, slot_ids, and table_i16.
+    // On single-HTP OK or HTP_STATUS_MOE_MISS, FLUSH_INVALIDATE_ALL above has
+    // already emptied DSP DCACHE before the host runs on_miss() (matching normal
+    // OK splits where host CPU MAP_CUSTOM1 updates expert slots/slot_ids/table_i16),
+    // so keeping dcache_clean_at_idle=true avoids a redundant ~25 us second
+    // FLUSH_INVALIDATE_ALL at the start of the resumed slice. Any error status or
+    // multi-device session keeps dcache_clean_at_idle=false conservatively.
     htp_trace_event_start(&ctx->trace[0], HTP_TRACE_EVT_L2FLUSH, 0);
     qurt_mem_cache_clean((qurt_addr_t) 0, 0, QURT_MEM_CACHE_FLUSH_INVALIDATE_ALL, QURT_MEM_DCACHE);
-    if (ctx->mdev.count <= 1 && octx->status == HTP_STATUS_OK) {
+    if (ctx->mdev.count <= 1 && (octx->status == HTP_STATUS_OK || octx->status == HTP_STATUS_MOE_MISS)) {
         atomic_store_explicit(&ctx->dcache_clean_at_idle, true, memory_order_release);
     } else {
         atomic_store_explicit(&ctx->dcache_clean_at_idle, false, memory_order_release);
@@ -2681,7 +2684,11 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
     }
 
     struct dspqueue_buffer write_dbuf = *dbuf;
-    write_dbuf.flags = DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER | DSPQUEUE_BUFFER_FLAG_INVALIDATE_RECIPIENT;
+    // When profiler is disabled, the host reads zero bytes from dbuf in
+    // op_queue->pop(); skip redundant sender flush and recipient invalidate.
+    write_dbuf.flags = (ctx->profiler != HTP_PROF_DISABLED)
+        ? (DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER | DSPQUEUE_BUFFER_FLAG_INVALIDATE_RECIPIENT)
+        : 0u;
 
     err = dspqueue_write(queue, 0, 1, &write_dbuf, sizeof(rsp), (const uint8_t *) &rsp, DSPQUEUE_TIMEOUT_NONE);
     if (err != 0) {
