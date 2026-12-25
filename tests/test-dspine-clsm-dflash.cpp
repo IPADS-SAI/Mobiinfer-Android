@@ -187,6 +187,7 @@ struct minitail_test_cfg {
     bool      include_markov = true;
     bool      use_shortlist  = true;
     ggml_type lm_head_qtype  = GGML_TYPE_F32;
+    ggml_type markov_qtype   = GGML_TYPE_Q8_0;
 };
 
 static void write_clsm_dflash_gguf(
@@ -623,6 +624,76 @@ static void run_case(
         CHECK(std::fabs(got_probs[pos] - ref_probs[pos]) < 1e-4f);
     }
 
+    // Strict kernel-level parity against dequantize_row_iq4_nl using the exact runtime gate/unary buffers
+    if (sel_qtype == GGML_TYPE_IQ4_NL) {
+        const auto & st = ctx_dft->dspine_step();
+        const auto * prev_traits = ggml_get_type_traits(GGML_TYPE_IQ4_NL);
+        CHECK(prev_traits != nullptr && prev_traits->to_float != nullptr);
+        std::vector<float> ref_prev(sel_rank), ref_next(sel_rank), ref_state(sel_rank, 0.0f), ref_cond(sel_rank, 0.0f);
+        std::vector<float> ref_decay(sel_rank, 0.0f);
+        if (use_prefix_recurrent) {
+            for (int32_t r = 0; r < sel_rank; ++r) {
+                ref_decay[r] = 1.0f / (1.0f + std::exp(-decay_logits[r]));
+            }
+        }
+        int32_t pred = inp.anc_tok;
+        for (int32_t pos = 0; pos < 7; ++pos) {
+            const uint8_t * prev_raw = (const uint8_t *) model_dft->dflash_selector_prev->data +
+                    (size_t) pred * model_dft->dflash_selector_prev->nb[1];
+            prev_traits->to_float(prev_raw, ref_prev.data(), sel_rank);
+            const float * gate_row = st.sel_gate.data() + (size_t) pos * (size_t) sel_rank;
+            if (use_prefix_recurrent) {
+                for (int32_t r = 0; r < sel_rank; ++r) {
+                    ref_state[r] = (pos == 0) ? ref_prev[r] : (ref_decay[r] * ref_state[r] + (1.0f - ref_decay[r]) * ref_prev[r]);
+                    ref_cond[r]  = ref_state[r] * gate_row[r];
+                }
+            } else {
+                for (int32_t r = 0; r < sel_rank; ++r) {
+                    ref_cond[r] = ref_prev[r] * gate_row[r];
+                }
+            }
+            pred = s_toks[pos];
+        }
+        // Final slot state & cond must match reference dequantize_row_iq4_nl to < 1e-6 (0-ULP on mul/prefix)
+        float max_cond_diff = 0.0f;
+        for (int32_t r = 0; r < sel_rank; ++r) {
+            max_cond_diff = std::max(max_cond_diff, std::fabs(st.sel_cond_buf[r] - ref_cond[r]));
+        }
+        CHECK(max_cond_diff < 1e-6f);
+        if (use_prefix_recurrent) {
+            float max_state_diff = 0.0f;
+            for (int32_t r = 0; r < sel_rank; ++r) {
+                max_state_diff = std::max(max_state_diff, std::fabs(st.sel_prefix_state_buf[r] - ref_state[r]));
+            }
+            CHECK(max_state_diff < 1e-6f);
+        }
+        // Final slot top_k candidate scores must match reference dequantize_row_iq4_nl dot to < 1e-6 rel-L1
+        const float * last_unary = st.sel_unary.data() + (size_t) 6 * (size_t) eff_topk;
+        float max_score_diff = 0.0f;
+        float max_score_rel  = 0.0f;
+        for (int32_t k = 0; k < eff_topk; ++k) {
+            const int32_t gid = st.sel_cands_buf[k];
+            const uint8_t * next_raw = (const uint8_t *) model_dft->dflash_selector_next->data +
+                    (size_t) gid * model_dft->dflash_selector_next->nb[1];
+            prev_traits->to_float(next_raw, ref_next.data(), sel_rank);
+            double dot    = 0.0;
+            double dot_l1 = 0.0;
+            for (int32_t r = 0; r < sel_rank; ++r) {
+                const double prod = (double) ref_cond[r] * (double) ref_next[r];
+                dot    += prod;
+                dot_l1 += std::fabs(prod);
+            }
+            const float ref_sc = last_unary[k] + (float) dot;
+            const float diff   = std::fabs(st.sel_scores_buf[k] - ref_sc);
+            const float scale  = std::max(1.0f, std::fabs(last_unary[k]) + (float) dot_l1);
+            max_score_diff = std::max(max_score_diff, diff);
+            max_score_rel  = std::max(max_score_rel, diff / scale);
+            CHECK(diff <= 1e-6f * scale);
+        }
+        std::printf("  [IQ4_NL-PARITY] %s: max_cond_diff=%.2e, max_score_diff=%.2e (rel_l1=%.2e)\n",
+                label, (double) max_cond_diff, (double) max_score_diff, (double) max_score_rel);
+    }
+
     // Verify early selector walk truncation (max_out = 4) matches prefix of full 7-slot walk
     if (n_layer <= 3) {
         std::vector<llama_token> s_toks4(4, -1);
@@ -920,7 +991,7 @@ static void run_minitail_case(
     const std::string dft_path = make_tmp_path(std::string(label) + "_dft");
     write_mini_target_gguf(tgt_path, n_vocab, H, seed, tok_embd_qtype, tgt_out_qtype);
     write_clsm_dflash_gguf(dft_path, 3, qsa_layers, gdn_layers, gdn_modes,
-            n_vocab, n_sl, sl_ids, sel_rank, mt_cfg.top_k, GGML_TYPE_Q8_0, seed + 23,
+            n_vocab, n_sl, sl_ids, sel_rank, mt_cfg.top_k, mt_cfg.markov_qtype, seed + 23,
             /*use_dotted_topk_key=*/ true, /*omit_topk_key=*/ false,
             (mt_cfg.include_markov && use_prefix_recurrent) ? &decay_logits : nullptr,
             &mt_cfg);
@@ -1188,6 +1259,13 @@ int main() {
             GGML_TYPE_Q8_0, 505, /*sel_rank=*/ 512, /*sel_topk=*/ 32, /*use_dotted_topk_key=*/ true,
             /*omit_topk_key=*/ false, /*use_prefix_recurrent=*/ true);
 
+    // IQ4_NL Host Markov Selector (2-GDN production geometry rank=256 top_k=32, pure & prefix-recurrent)
+    run_case("5L_IQ4_NL_r256_k32", 5, { 23, 27, 31, 35, 39 }, { -1, -1, -1, 34, 38 }, { 0, 0, 0, 2, 2 },
+            GGML_TYPE_IQ4_NL, 515, /*sel_rank=*/ 256, /*sel_topk=*/ 32, /*use_dotted_topk_key=*/ true);
+    run_case("5L_IQ4_NL_r256_k32_prefix_rec", 5, { 23, 27, 31, 35, 39 }, { -1, -1, -1, 34, 38 }, { 0, 0, 0, 2, 2 },
+            GGML_TYPE_IQ4_NL, 525, /*sel_rank=*/ 256, /*sel_topk=*/ 32, /*use_dotted_topk_key=*/ true,
+            /*omit_topk_key=*/ false, /*use_prefix_recurrent=*/ true);
+
     // Backward-compatible default top_k=16 when key omitted, plus LLAMA_DSPINE_SEL_TOPK=32 override
     run_case("5L_Q8_0_default_topk16", 5, { 23, 27, 31, 35, 39 }, { -1, -1, 34, 34, 38 }, { 0, 0, 1, 2, 2 },
             GGML_TYPE_Q8_0, 606, /*sel_rank=*/ 256, /*sel_topk=*/ 16, /*use_dotted_topk_key=*/ false,
@@ -1238,6 +1316,15 @@ int main() {
         cfg.w_qtype = GGML_TYPE_Q8_0; cfg.alpha = 0.75f;
         cfg.include_markov = true; cfg.use_shortlist = true; cfg.lm_head_qtype = GGML_TYPE_Q4_0;
         run_minitail_case("minitail_hybrid_Q8_rec_slQ4_0", cfg, GGML_TYPE_Q8_0, GGML_TYPE_COUNT, true, 805, 2e-2f);
+    }
+    {
+        // 6. Hybrid MiniTail (Q8_0, d_mt=128) + Prefix-Recurrent IQ4_NL Markov Selector (rank=64, top_k=32)
+        minitail_test_cfg cfg{};
+        cfg.enabled = true; cfg.dim = 128; cfg.top_k = 32;
+        cfg.w_qtype = GGML_TYPE_Q8_0; cfg.alpha = 0.75f;
+        cfg.include_markov = true; cfg.use_shortlist = true; cfg.lm_head_qtype = GGML_TYPE_Q4_0;
+        cfg.markov_qtype = GGML_TYPE_IQ4_NL;
+        run_minitail_case("minitail_hybrid_Q8_iq4nl_rec_slQ4_0", cfg, GGML_TYPE_Q8_0, GGML_TYPE_COUNT, true, 806, 2e-2f);
     }
 
     llama_backend_free();
