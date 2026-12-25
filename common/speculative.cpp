@@ -3596,9 +3596,10 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
     std::vector<int32_t>                              io_step_n_kv;
     std::vector<uint8_t>                              io_zero_step_active;
 
-    // Per-step selector confidence cutoff (truncates uncertain tail tokens)
-    common_speculative_dspine_conf_config             conf_cfg;
-    common_speculative_dspine_conf_stats              conf_stats;
+    // Per-step selector confidence cutoff (hit-rate-gated in AUTO mode)
+    common_speculative_dspine_conf_config                  conf_cfg;
+    common_speculative_dspine_conf_stats                   conf_stats;
+    std::vector<common_speculative_dspine_conf_gate_state> conf_gate_state;
 
     common_speculative_impl_draft_dspine(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE, n_seq)
@@ -3765,6 +3766,10 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
         }
 
         conf_cfg = common_speculative_dspine_conf_apply_env(common_speculative_dspine_conf_config{});
+        conf_gate_state.resize(n_seq);
+        for (auto & gs : conf_gate_state) {
+            gs.reset();
+        }
 
         LOG_INF("%s: adding speculative implementation 'draft-dspine'\n", __func__);
         LOG_INF("%s: - n_layer=%zu, num_proposals=%d, n_max=%d, selector=%s, gdn_lids=[%u, %u]\n",
@@ -3781,9 +3786,14 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
                         (double) io_adapt_cfg.miss_exp);
             }
         }
-        LOG_INF("%s: - conf-cutoff spec: p_min_tok=%.2f, p_min_cum=%.2f, min_keep=%d, bypass_p_geo=%.2f\n",
-                __func__, (double) conf_cfg.p_min_tok, (double) conf_cfg.p_min_cum,
-                conf_cfg.min_keep, (double) conf_cfg.bypass_p_geo);
+        float hit_gate_en = 0.0f;
+        float hit_gate_dis = 0.0f;
+        conf_cfg.effective_hit_gate_thresholds(hit_gate_en, hit_gate_dis);
+        LOG_INF("%s: - conf-cutoff spec: mode=%s, p_min_tok=%.2f, p_min_cum=%.2f, min_keep=%d, bypass_p_geo=%.2f, hit_gate=[<=%.2f on, >=%.2f off]\n",
+                __func__, common_speculative_dspine_conf_mode_name(conf_cfg.mode),
+                (double) conf_cfg.p_min_tok, (double) conf_cfg.p_min_cum,
+                conf_cfg.min_keep, (double) conf_cfg.bypass_p_geo,
+                (double) hit_gate_en, (double) hit_gate_dis);
     }
 
     ~common_speculative_impl_draft_dspine() override {
@@ -3831,6 +3841,9 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
             return;
         }
         io_adapt_state[seq_id].reset();
+        if ((size_t) seq_id < conf_gate_state.size()) {
+            conf_gate_state[seq_id].reset();
+        }
         io_step_start_us[seq_id]    = 0;
         io_step_caller_cap[seq_id]  = 0;
         io_last_verified[seq_id]    = 0;
@@ -4026,9 +4039,8 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
             const auto & st = seq_states[sid];
 
             llama_moe_io_telemetry io_snap{};
-            const bool have_io_telem = io_adapt_cfg.enabled &&
-                    llama_moe_get_io_telemetry(ctx_tgt, &io_snap);
-            const bool use_io_adapt = have_io_telem && n_seq == 1;
+            const bool moe_io_available = llama_moe_get_io_telemetry(ctx_tgt, &io_snap);
+            const bool use_io_adapt     = io_adapt_cfg.enabled && moe_io_available && n_seq == 1;
 
             if (use_io_adapt) {
                 if (io_zero_step_active[sid]) {
@@ -4055,9 +4067,17 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
                         io_adapt_state[sid].observe(io_adapt_cfg, zobs, io_step_caller_cap[sid]);
                     }
                 }
+                if (io_adapt_state[sid].has_io_sample) {
+                    conf_gate_state[sid].update_hit_rate(conf_cfg, 1.0f - io_adapt_state[sid].miss_rate_ema);
+                }
             } else {
                 io_step_active[sid]      = 0;
                 io_zero_step_active[sid] = 0;
+                if (moe_io_available) {
+                    conf_gate_state[sid].observe_telemetry_counters(conf_cfg, io_snap.total_unique, io_snap.total_miss);
+                } else {
+                    conf_gate_state[sid].on_no_telemetry();
+                }
             }
 
             int32_t n_draft = this->params.n_max > 0 ? this->params.n_max : num_proposals;
@@ -4127,9 +4147,11 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
                 const float obs_p_geo = (use_io_adapt && io_adapt_state[sid].stats.n_updates >= 3)
                         ? io_adapt_state[sid].p_geo()
                         : -1.0f;
+                const bool gate_bypassed = (conf_cfg.mode == COMMON_SPEC_DSPINE_CONF_MODE_AUTO) &&
+                        !conf_gate_state[sid].should_apply(conf_cfg);
                 const int32_t n_take = common_speculative_dspine_conf_truncate(
-                        conf_cfg, valid_probs, n_out, n_draft, obs_p_geo);
-                conf_stats.record(n_out, n_take);
+                        conf_cfg, valid_probs, n_out, n_draft, obs_p_geo, &conf_gate_state[sid]);
+                conf_stats.record(n_out, n_take, gate_bypassed);
                 if (n_take > 0) {
                     dp.result->assign(buf.begin(), buf.begin() + n_take);
                 }
@@ -4188,9 +4210,11 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
     void print_extra_stats() const override {
         if (conf_stats.n_calls > 0) {
             LOG_INF("statistics %16s: conf-cutoff calls=%" PRIu64 " trunc=%" PRIu64
+                    " hit_bypass=%" PRIu64
                     " avg_k_in=%.2f avg_k_out=%.2f rows_saved=%.1f%%\n",
                     "draft-dspine",
                     conf_stats.n_calls, conf_stats.n_truncated,
+                    conf_stats.n_hit_bypass,
                     conf_stats.avg_k_in(), conf_stats.avg_k_out(),
                     conf_stats.rows_saved_ratio() * 100.0);
         }
