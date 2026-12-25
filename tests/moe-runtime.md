@@ -65,6 +65,22 @@ instrumentation case and fail the explicit device gate. From the repo root:
 bash scripts/run-regression-suite.sh --tier L2 --vision-only --serial "$ANDROID_SERIAL" --out-dir build/vision-test
 ```
 
+For #583, use a dedicated test install with an installed Hexagon MoE model
+selected and MOSS-Image Q4 installed. Start in a fresh process with both
+local services stopped and loopback ports 19583 and 19584 free. The test
+checks busy responses in both directions, PNG generation after the first
+rejection, and a usable chat API after releasing the image runtime.
+The explicit opt-in fails if the models are missing.
+
+```sh
+adb shell am instrument -w -r -e dualStack true \
+  -e class com.mobiinfer.demo.LocalApiDualStackTest#busyAndIdleHandoffs \
+  com.mobiinfer.demo.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+Require both `INSTRUMENTATION_STATUS_CODE: 0` and `INSTRUMENTATION_CODE: -1`.
+A skipped test does not count as a pass.
+
 ## Local services
 
 L0 runs the offline protocol checks on Linux. The following standalone
