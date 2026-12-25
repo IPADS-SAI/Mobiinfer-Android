@@ -1922,8 +1922,6 @@ class LlamaEngine private constructor(
                     "Cannot prefill image in ${_state.value.javaClass.simpleName}!"
                 }
 
-                Log.i(TAG, "Prefilling image...")
-                _state.value = LlamaState.PrefillingImage
                 val skipNativePrefill = ServerFirstChatBridge.shouldUseServerFirst(
                     flagEnabled = serverFirstChatEnabled,
                     isHexagonNpuMoe = loadedModelIsMoe && getLoadedBackend()?.isHexagonNpu == true,
@@ -1945,6 +1943,13 @@ class LlamaEngine private constructor(
                     rawRgbHeight > 0 &&
                     rawRgbBytes.size.toLong() == rawRgbWidth.toLong() * rawRgbHeight.toLong() * 3L
 
+                if (!useDirectRgb) {
+                    require(imageData.isNotEmpty()) { "Encoded image bytes required for non-direct prefill path" }
+                }
+
+                Log.i(TAG, "Prefilling image...")
+                _state.value = LlamaState.PrefillingImage
+
                 if (useDirectRgb) {
                     val result = prefillImageRgb(rawRgbBytes!!, rawRgbWidth, rawRgbHeight)
                     if (result != 0) {
@@ -1954,7 +1959,6 @@ class LlamaEngine private constructor(
                         throw RuntimeException("Failed to prefill RGB image (code: $result)")
                     }
                 } else {
-                    require(imageData.isNotEmpty()) { "Encoded image bytes required for non-direct prefill path" }
                     serverFirstBridge.addPendingImage(imageData)
                     if (!skipNativePrefill) {
                         if (loadedModelIsMoe || loadedDenseUsingEmbeddedServer) {

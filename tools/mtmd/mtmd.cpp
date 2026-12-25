@@ -804,7 +804,7 @@ int64_t mtmd_get_image_max_pixels(const mtmd_context * ctx) {
     if (!ctx) {
         return 0;
     }
-    std::lock_guard<std::recursive_mutex> lock(const_cast<std::recursive_mutex &>(ctx->preproc_mtx));
+    std::lock_guard<std::recursive_mutex> lock(ctx->preproc_mtx);
     if (!ctx->ctx_v) {
         return 0;
     }
@@ -812,20 +812,78 @@ int64_t mtmd_get_image_max_pixels(const mtmd_context * ctx) {
     if (!hp) {
         return 0;
     }
-    if (hp->image_max_pixels > 0) {
-        return static_cast<int64_t>(hp->image_max_pixels);
+
+    // Dispatch explicitly by vision projector family so multi-tile / AnyRes /
+    // OCR models (e.g. LFM2, InternVL, Llama 4, pinpoints LLaVA-UHD, Idefics3,
+    // Step3VL, DeepSeek-OCR) are never under-sampled by an overview-only
+    // image_max_pixels or single-tile image_size^2 fallback.
+    switch (clip_get_projector_type(ctx->ctx_v)) {
+        // Dynamic single-image token-budget encoders (mtmd_image_preprocessor_dyn_size)
+        case PROJECTOR_TYPE_QWEN2VL:
+        case PROJECTOR_TYPE_QWEN25VL:
+        case PROJECTOR_TYPE_QWEN3VL:
+        case PROJECTOR_TYPE_MIMOVL:
+        case PROJECTOR_TYPE_PIXTRAL:
+        case PROJECTOR_TYPE_PHI4:
+        case PROJECTOR_TYPE_KIMIVL:
+        case PROJECTOR_TYPE_KIMIK25:
+        case PROJECTOR_TYPE_DOTS_OCR:
+        case PROJECTOR_TYPE_GLM4V:
+        case PROJECTOR_TYPE_PADDLEOCR:
+        case PROJECTOR_TYPE_GEMMA4V:
+        case PROJECTOR_TYPE_HUNYUANVL:
+        case PROJECTOR_TYPE_YOUTUVL:
+            return hp->image_max_pixels > 0 ? static_cast<int64_t>(hp->image_max_pixels) : 0;
+
+        // Longest-edge single-image encoder (mtmd_image_preprocessor_longest_edge)
+        case PROJECTOR_TYPE_LIGHTONOCR:
+            return hp->image_longest_edge > 0
+                ? static_cast<int64_t>(hp->image_longest_edge) * static_cast<int64_t>(hp->image_longest_edge)
+                : 0;
+
+        // Fixed single-tile encoders (mtmd_image_preprocessor_fixed_size)
+        case PROJECTOR_TYPE_GEMMA3:
+        case PROJECTOR_TYPE_GEMMA3NV:
+        case PROJECTOR_TYPE_YASA2:
+        case PROJECTOR_TYPE_NEMOTRON_V2_VL:
+            return hp->image_size > 0
+                ? static_cast<int64_t>(hp->image_size) * static_cast<int64_t>(hp->image_size)
+                : 0;
+
+        // Fixed single-tile ONLY when no AnyRes pinpoint candidates are present
+        case PROJECTOR_TYPE_MLP:
+        case PROJECTOR_TYPE_MLP_NORM:
+        case PROJECTOR_TYPE_LDP:
+        case PROJECTOR_TYPE_LDPV2:
+        case PROJECTOR_TYPE_COGVLM:
+        case PROJECTOR_TYPE_JANUS_PRO:
+        case PROJECTOR_TYPE_GLM_EDGE:
+            if (!hp->image_res_candidates.empty() || hp->image_size <= 0) {
+                return 0;
+            }
+            return static_cast<int64_t>(hp->image_size) * static_cast<int64_t>(hp->image_size);
+
+        // MiniCPM-V tiled encoders: total budget = max_slice_nums * image_size^2
+        case PROJECTOR_TYPE_MINICPMV:
+        case PROJECTOR_TYPE_MINICPMV4_6:
+        case PROJECTOR_TYPE_MINICPMV4_7:
+            if (hp->image_size <= 0) {
+                return 0;
+            }
+            {
+                const int64_t tile_pixels =
+                    static_cast<int64_t>(hp->image_size) * static_cast<int64_t>(hp->image_size);
+                const int slices = hp->custom_image_max_slice_nums > 0
+                    ? hp->custom_image_max_slice_nums
+                    : (hp->max_slice_nums > 0 ? hp->max_slice_nums : 9);
+                return tile_pixels * static_cast<int64_t>(slices);
+            }
+
+        // Multi-tile / complex cropping encoders (LFM2, InternVL, Llama 4,
+        // Idefics3, Step3VL, DeepSeek-OCR, unknown): keep full-res decode.
+        default:
+            return 0;
     }
-    if (hp->image_size > 0) {
-        const int64_t tile_pixels = static_cast<int64_t>(hp->image_size) * static_cast<int64_t>(hp->image_size);
-        if (ctx->slice_tmpl != MTMD_SLICE_TMPL_NONE) {
-            const int slices = hp->custom_image_max_slice_nums > 0
-                ? hp->custom_image_max_slice_nums
-                : (hp->max_slice_nums > 0 ? hp->max_slice_nums : 9);
-            return tile_pixels * static_cast<int64_t>(slices);
-        }
-        return tile_pixels;
-    }
-    return 0;
 }
 
 struct mtmd_tokenizer {
