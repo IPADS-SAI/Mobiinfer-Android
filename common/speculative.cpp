@@ -1204,6 +1204,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     std::vector<int64_t>                               io_step_start_us;
     std::vector<llama_moe_io_telemetry>                io_step_snap;
     std::vector<int32_t>                               io_step_caller_cap;
+    std::vector<int32_t>                               io_step_k_planned;
     std::vector<int32_t>                               io_last_verified;
     std::vector<uint8_t>                               io_step_active;
     std::vector<float>                                 io_step_draft_ms;
@@ -1638,10 +1639,24 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         use_fused_inject_cfg = !rt_cfg.q4_rs_rows && rt_cfg.dflash_fused_inject;
         defer_process_cfg    = rt_cfg.dflash_defer_process;
 
+        // Resolve MoE I/O-aware adaptive speculative depth config first so unified
+        // LLAMA_SPEC_DEPTH_MODE (auto|io|legacy|off) governs both outer controllers cleanly.
+        io_adapt_cfg = common_speculative_resolve_io_adaptive_config();
+        if (a4_armed || this->params.n_max < 1) {
+            io_adapt_cfg.enabled = false;
+        }
+
         // Configure dynamic adaptive speculative length controller (non-A4 DFlash2 / DSpark).
         bool adapt_on = this->params.adaptive;
         if (rt_cfg.spec_adaptive >= 0) {
             adapt_on = rt_cfg.spec_adaptive != 0;
+        }
+        if (io_adapt_cfg.depth_mode_explicit) {
+            if (io_adapt_cfg.depth_mode == COMMON_SPEC_DEPTH_MODE_LEGACY) {
+                adapt_on = true;
+            } else if (io_adapt_cfg.depth_mode == COMMON_SPEC_DEPTH_MODE_OFF) {
+                adapt_on = false;
+            }
         }
         adapt_cfg.enabled     = adapt_on && !a4_armed && this->params.n_max >= 2;
         adapt_cfg.n_max_cap   = std::max<int32_t>(1, this->params.n_max);
@@ -1677,16 +1692,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     adapt_len_cfg.allowed_k_mask);
         }
 
-        // Configure MoE I/O-aware adaptive speculative depth controller (non-A4 DFlash2 / DSpark).
-        // Complete no-op on non-MoE models (llama_moe_get_io_telemetry returns false).
-        io_adapt_cfg = common_speculative_resolve_io_adaptive_config();
-        if (a4_armed || this->params.n_max < 1) {
-            io_adapt_cfg.enabled = false;
-        }
+        // Initialize MoE I/O-aware adaptive speculative depth state (complete no-op on non-MoE models).
         io_adapt_state.resize(n_seq);
         io_step_start_us.assign(n_seq, 0);
         io_step_snap.assign(n_seq, llama_moe_io_telemetry{});
         io_step_caller_cap.assign(n_seq, 0);
+        io_step_k_planned.assign(n_seq, 0);
         io_last_verified.assign(n_seq, 0);
         io_step_active.assign(n_seq, 0);
         io_step_draft_ms.assign(n_seq, 0.0f);
@@ -1795,6 +1806,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         io_adapt_state[seq_id].reset();
         io_step_start_us[seq_id] = 0;
         io_step_caller_cap[seq_id] = 0;
+        io_step_k_planned[seq_id] = 0;
         io_last_verified[seq_id] = 0;
         io_step_active[seq_id] = 0;
         io_step_draft_ms[seq_id] = 0.0f;
@@ -2705,6 +2717,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 io_step_start_us[seq_id]   = now_us;
                 io_step_snap[seq_id]       = io_snap;
                 io_step_caller_cap[seq_id] = caller_cap;
+                io_step_k_planned[seq_id]  = plan.n_max;
                 io_last_verified[seq_id]   = 0;
                 io_step_draft_ms[seq_id]   = 0.0f;
                 io_step_n_kv[seq_id]       = std::max<int32_t>(0, n);
@@ -2818,6 +2831,22 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             auto * smpl = smpls[seq_id].get();
 
             auto & result = *dp.result;
+
+            common_speculative_adaptive_len_config step_adapt_len_cfg = adapt_len_cfg;
+            const float step_obs_p_geo = (io_adapt_state[seq_id].acc_samples >= 3u)
+                    ? io_adapt_state[seq_id].p_geo()
+                    : -1.0f;
+            if (step_adapt_len_cfg.enabled &&
+                std::isfinite(step_adapt_len_cfg.bypass_p_geo) && step_adapt_len_cfg.bypass_p_geo > 0.0f &&
+                std::isfinite(step_obs_p_geo) && step_obs_p_geo >= step_adapt_len_cfg.bypass_p_geo) {
+                step_adapt_len_cfg.enabled = false;
+            }
+            if (step_adapt_len_cfg.enabled && step_adapt_len_cfg.couple_outer_row_cost &&
+                !step_adapt_len_cfg.row_cost_explicit && io_step_active[seq_id]) {
+                step_adapt_len_cfg.row_cost_ratio = common_speculative_coupled_row_cost_ratio(
+                        step_adapt_len_cfg.row_cost_ratio, step_adapt_len_cfg.row_cost_explicit,
+                        io_adapt_cfg, io_adapt_state[seq_id], io_step_n_kv[seq_id]);
+            }
 
             if (a4_armed) {
                 // -----------------------------------------------------------
@@ -3114,14 +3143,14 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     }
                 }
 
-                const int32_t call_max_emit = adapt_len_cfg.enabled
-                    ? std::min<int32_t>(max_emit, adapt_len_cfg.effective_max_draft(max_emit))
+                const int32_t call_max_emit = step_adapt_len_cfg.enabled
+                    ? std::min<int32_t>(max_emit, step_adapt_len_cfg.effective_max_draft(max_emit))
                     : max_emit;
-                const int32_t call_n_base = adapt_len_cfg.enabled
-                    ? adapt_len_cfg.effective_min_draft(call_max_emit)
+                const int32_t call_n_base = step_adapt_len_cfg.enabled
+                    ? step_adapt_len_cfg.effective_min_draft(call_max_emit)
                     : n_base_pos;
-                const float call_p_min_ext = adapt_len_cfg.enabled
-                    ? std::max(eff_p_min_ext, adapt_len_cfg.effective_selector_cutoff())
+                const float call_p_min_ext = step_adapt_len_cfg.enabled
+                    ? std::max(eff_p_min_ext, step_adapt_len_cfg.effective_selector_cutoff())
                     : eff_p_min_ext;
                 llama_token chain_stack[64];
                 std::vector<llama_token> chain_heap;
@@ -3135,10 +3164,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         call_n_base, call_p_min_ext,
                         chain_ptr, call_max_emit);
                 if (n_chain >= 0) {
-                    const int32_t n_emit = adapt_len_cfg.enabled
-                        ? common_speculative_adaptive_len_snap_down(adapt_len_cfg, n_chain, max_emit)
+                    const int32_t n_emit = step_adapt_len_cfg.enabled
+                        ? common_speculative_adaptive_len_snap_down(step_adapt_len_cfg, n_chain, max_emit)
                         : n_chain;
-                    if (adapt_len_cfg.enabled && max_emit > 0) {
+                    if (step_adapt_len_cfg.enabled && max_emit > 0) {
                         adapt_len_stats.record(max_emit, n_emit, /*fallback_invalid=*/false);
                     }
                     result.insert(result.end(), chain_ptr, chain_ptr + n_emit);
@@ -3189,10 +3218,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         }
                         result.push_back((llama_token) row[predecessor]);
                     }
-                    if (adapt_len_cfg.enabled && !cand_probs.empty() && cand_probs.size() == result.size()) {
+                    if (step_adapt_len_cfg.enabled && !cand_probs.empty() && cand_probs.size() == result.size()) {
                         const auto dec = common_speculative_adaptive_len_select(
-                                adapt_len_cfg, cand_probs.data(), (int32_t) cand_probs.size(), max_emit,
-                                /*probs_are_cumulative=*/false);
+                                step_adapt_len_cfg, cand_probs.data(), (int32_t) cand_probs.size(), max_emit,
+                                /*probs_are_cumulative=*/false, step_obs_p_geo);
                         adapt_len_stats.record(dec);
                         if (dec.k_selected >= 0 && (size_t) dec.k_selected < result.size()) {
                             result.resize((size_t) dec.k_selected);
@@ -3254,10 +3283,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     }
                     result.push_back(id);
                 }
-                if (adapt_len_cfg.enabled && !cand_probs.empty() && cand_probs.size() == result.size()) {
+                if (step_adapt_len_cfg.enabled && !cand_probs.empty() && cand_probs.size() == result.size()) {
                     const auto dec = common_speculative_adaptive_len_select(
-                            adapt_len_cfg, cand_probs.data(), (int32_t) cand_probs.size(), lim,
-                            /*probs_are_cumulative=*/false);
+                            step_adapt_len_cfg, cand_probs.data(), (int32_t) cand_probs.size(), lim,
+                            /*probs_are_cumulative=*/false, step_obs_p_geo);
                     adapt_len_stats.record(dec);
                     if (dec.k_selected >= 0 && (size_t) dec.k_selected < result.size()) {
                         result.resize((size_t) dec.k_selected);
@@ -3296,10 +3325,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     }
                     result.push_back(id);
                 }
-                if (adapt_len_cfg.enabled && !cand_probs.empty() && cand_probs.size() == result.size()) {
+                if (step_adapt_len_cfg.enabled && !cand_probs.empty() && cand_probs.size() == result.size()) {
                     const auto dec = common_speculative_adaptive_len_select(
-                            adapt_len_cfg, cand_probs.data(), (int32_t) cand_probs.size(), plan.n_max,
-                            /*probs_are_cumulative=*/false);
+                            step_adapt_len_cfg, cand_probs.data(), (int32_t) cand_probs.size(), plan.n_max,
+                            /*probs_are_cumulative=*/false, step_obs_p_geo);
                     adapt_len_stats.record(dec);
                     if (dec.k_selected >= 0 && (size_t) dec.k_selected < result.size()) {
                         result.resize((size_t) dec.k_selected);
@@ -3353,8 +3382,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             ngram_last_step[seq_id] = 0;
         }
         adapt_state[seq_id].last_n_verified = 0;
-        io_step_active[seq_id]   = 0;
-        io_last_verified[seq_id] = 0;
+        io_step_active[seq_id]    = 0;
+        io_step_k_planned[seq_id] = 0;
+        io_last_verified[seq_id]  = 0;
         if (!a4_armed) {
             return;
         }
@@ -3396,11 +3426,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     obs.window_max_rows = io_after.window_max_rows;
                     obs.draft_ms        = io_step_draft_ms[seq_id];
                     obs.n_kv            = io_step_n_kv[seq_id];
+                    obs.k_planned       = io_step_k_planned[seq_id];
                     io_adapt_state[seq_id].observe(io_adapt_cfg, obs, io_step_caller_cap[seq_id]);
                 }
-                io_step_active[seq_id]   = 0;
-                io_last_verified[seq_id] = 0;
-                io_step_draft_ms[seq_id] = 0.0f;
+                io_step_active[seq_id]    = 0;
+                io_step_k_planned[seq_id] = 0;
+                io_last_verified[seq_id]  = 0;
+                io_step_draft_ms[seq_id]  = 0.0f;
             } else {
                 adapt_state[seq_id].on_accept(adapt_cfg, 0, (int32_t) n_accepted);
             }
@@ -3591,6 +3623,8 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
     std::vector<int64_t>                              io_step_start_us;
     std::vector<llama_moe_io_telemetry>               io_step_snap;
     std::vector<int32_t>                              io_step_caller_cap;
+    std::vector<int32_t>                              io_step_k_planned;
+    std::vector<float>                                io_step_pruned_prob;
     std::vector<int32_t>                              io_last_verified;
     std::vector<uint8_t>                              io_step_active;
     std::vector<float>                                io_step_draft_ms;
@@ -3626,16 +3660,14 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
         const uint32_t n_tgt_layer = (uint32_t) llama_model_n_layer(model_tgt);
 
         num_proposals = llama_model_dspine_num_proposals(model_dft);
-        if (this->params.n_max <= 0) {
-            this->params.n_max = std::min<int32_t>(num_proposals, 6);
-        } else if (this->params.n_max > num_proposals) {
-            this->params.n_max = num_proposals;
-        }
+        const int32_t pre_rs_n_max = common_speculative_dspine_resolve_n_max(
+                this->params.n_max, this->params.n_max_explicit, num_proposals, /*tgt_n_rs=*/ 0);
         const uint32_t tgt_n_rs = llama_n_rs_seq(ctx_tgt);
-        if (tgt_n_rs > 0 && this->params.n_max > (int32_t) tgt_n_rs) {
+        this->params.n_max = common_speculative_dspine_resolve_n_max(
+                this->params.n_max, this->params.n_max_explicit, num_proposals, tgt_n_rs);
+        if (tgt_n_rs > 0 && pre_rs_n_max > this->params.n_max) {
             LOG_WRN("%s: clamping draft-dspine n_max from %d to target n_rs_seq=%u to avoid rollback overflow\n",
-                    __func__, this->params.n_max, tgt_n_rs);
-            this->params.n_max = (int32_t) tgt_n_rs;
+                    __func__, pre_rs_n_max, tgt_n_rs);
         }
 
         // Read GGUF target capture layers (already 1-based shifted, default [20,24,28,32,36])
@@ -3697,13 +3729,8 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
             }
         }
 
-        if (const char * env_qt = std::getenv("LLAMA_DSPINE_QSA_TOPK_TAP")) {
-            char * end = nullptr;
-            const long v = std::strtol(env_qt, &end, 10);
-            if (end != env_qt && *end == '\0' && v == 0) {
-                use_qsa_topk_tap = false;
-            }
-        }
+        use_qsa_topk_tap = common_runtime_config::parse_bool_env(
+                common_runtime_config::raw_env("LLAMA_DSPINE_QSA_TOPK_TAP"), true);
 
         // Configure target post-HC layer-input capture on aux_cap_lids U {gdn_lid_0, gdn_lid_1},
         // masked post-HC embeddings (output rows only, never forcing output_all on prefill chunks),
@@ -3750,14 +3777,15 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
         adapt_cfg.p_min_base  = this->params.p_min;
 
         io_adapt_cfg = common_speculative_resolve_io_adaptive_config();
-        // CLSM-DFlash draft forward pass reads live target QSA KV + GDN state (~7-10 ms vs ~55-65 ms base),
-        // and Qwen4 sparse QSA caps attention at <=2048 cells so 4K-10K contexts do not suffer dense O(N)
-        // verify compute inflation. Calibrate draft_overhead_frac and zero_bypass_min_n_kv accordingly.
-        io_adapt_cfg.draft_overhead_frac  = 0.16f;
-        io_adapt_cfg.zero_bypass_min_n_kv = 16384;
-        if (const char * env_io = common_runtime_config::raw_env("LLAMA_DSPINE_IO_ADAPTIVE");
-            env_io != nullptr && *env_io != '\0') {
-            io_adapt_cfg.enabled = common_runtime_config::parse_bool_env(env_io, io_adapt_cfg.enabled);
+        // CLSM-DFlash draft forward pass reads live target QSA KV + GDN state (~7-10 ms vs ~55-65 ms base).
+        // Calibrate draft_overhead_frac accordingly, while keeping the unified zero_bypass_min_n_kv
+        // (default 4096, overridable via LLAMA_SPEC_DEPTH_LONG_CTX_KV) matching draft-dflash.
+        io_adapt_cfg.draft_overhead_frac = 0.16f;
+        if (!io_adapt_cfg.depth_mode_explicit) {
+            if (const char * env_io = common_runtime_config::raw_env("LLAMA_DSPINE_IO_ADAPTIVE");
+                env_io != nullptr && *env_io != '\0') {
+                io_adapt_cfg.enabled = common_runtime_config::parse_bool_env(env_io, io_adapt_cfg.enabled);
+            }
         }
         if (this->params.n_max < 1) {
             io_adapt_cfg.enabled = false;
@@ -3766,6 +3794,8 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
         io_step_start_us.assign(n_seq, 0);
         io_step_snap.assign(n_seq, llama_moe_io_telemetry{});
         io_step_caller_cap.assign(n_seq, 0);
+        io_step_k_planned.assign(n_seq, 0);
+        io_step_pruned_prob.assign(n_seq, -1.0f);
         io_last_verified.assign(n_seq, 0);
         io_step_active.assign(n_seq, 0);
         io_step_draft_ms.assign(n_seq, 0.0f);
@@ -3859,6 +3889,8 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
         }
         io_step_start_us[seq_id]    = 0;
         io_step_caller_cap[seq_id]  = 0;
+        io_step_k_planned[seq_id]   = 0;
+        io_step_pruned_prob[seq_id] = -1.0f;
         io_last_verified[seq_id]    = 0;
         io_step_active[seq_id]      = 0;
         io_step_draft_ms[seq_id]    = 0.0f;
@@ -3873,10 +3905,16 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
         // Always reset per-request IO-adaptive controller so previous prompts' EMA/n_kv never leak.
         reset_io_adapt_seq(seq_id);
 
+        if (prompt.empty()) {
+            // Explicit reset signal from server SLOT_RESTORE / SLOT_ERASE.
+            reset_seq(seq_id);
+            return;
+        }
+
         // Preserve prompt-captured target state when process_rows() already populated
         // the exact prompt tail (matches draft_dflash / draft_mtp lifecycle).
         const auto & st = seq_states[seq_id];
-        if (st.valid_prev && !prompt.empty() && st.last_pos == (llama_pos) prompt.size() - 1) {
+        if (st.valid_prev && st.last_pos == (llama_pos) prompt.size() - 1) {
             return;
         }
         reset_seq(seq_id);
@@ -3929,8 +3967,11 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
             }
             auto & st = seq_states[sid];
 
-            // Detect fresh prompt start (pos == 0)
-            if (batch.pos && batch.pos[rows.front()] == 0) {
+            // Detect fresh prompt start (pos == 0) or non-monotonic position jump
+            // (.kvsnap restore, checkpoint rollback, or multi-turn prefix switch)
+            // so the 3-token GDN boundary ring is never contaminated by stale states.
+            if (batch.pos && common_speculative_dspine_should_reset_seq(
+                    (int32_t) batch.pos[rows.front()], (int32_t) st.last_pos)) {
                 reset_seq(sid);
             }
 
@@ -4170,21 +4211,39 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
                         n_draft, dp.p_min,
                         io_snap.window_width, io_snap.window_max_rows,
                         &caller_cap);
-                io_step_start_us[sid]   = now_us;
-                io_step_snap[sid]       = io_snap;
-                io_step_caller_cap[sid] = caller_cap;
-                io_last_verified[sid]   = 0;
-                io_step_draft_ms[sid]   = 0.0f;
-                io_step_n_kv[sid]       = std::max<int32_t>(0, (int32_t) dp.n_past);
-                n_draft                 = std::min(plan.n_max, num_proposals);
+                io_step_start_us[sid]    = now_us;
+                io_step_snap[sid]        = io_snap;
+                io_step_caller_cap[sid]  = caller_cap;
+                io_last_verified[sid]    = 0;
+                io_step_draft_ms[sid]    = 0.0f;
+                io_step_n_kv[sid]        = std::max<int32_t>(0, (int32_t) dp.n_past);
+                n_draft                  = std::min(plan.n_max, num_proposals);
+                io_step_k_planned[sid]   = n_draft;
+                io_step_pruned_prob[sid] = -1.0f;
                 if (n_draft <= 0) {
                     io_step_active[sid]      = 0;
                     io_zero_step_active[sid] = 1;
                     continue;
                 }
                 io_step_active[sid] = 1;
-            } else if (n_draft <= 0) {
-                continue;
+            } else {
+                // Multi-seq (--parallel >= 2) or non-io-adapt path: still enforce the hard
+                // window_max_rows - 1 hardware clamp whenever MoE telemetry is active so
+                // verify batches never drop to cold bank mode.
+                if (io_adapt_cfg.enabled && moe_io_available && n_draft > 0) {
+                    const int32_t clamped = common_speculative_io_adaptive_state::compute_win_cap(
+                            io_adapt_cfg, n_draft, io_snap.window_width, io_snap.window_max_rows);
+                    if (clamped < n_draft) {
+                        ++io_adapt_state[sid].stats.n_win_clamps;
+                    }
+                    n_draft = clamped;
+                }
+                io_step_k_planned[sid]   = n_draft;
+                io_step_pruned_prob[sid] = -1.0f;
+                io_last_verified[sid]    = 0;
+                if (n_draft <= 0) {
+                    continue;
+                }
             }
 
             llama_dspine_step_input inp = {};
@@ -4220,13 +4279,23 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
                 size_t n_probs = 0;
                 const float * probs = llama_dspine_get_last_probs(ctx_dft, &n_probs);
                 const float * valid_probs = (probs != nullptr && n_probs >= (size_t) n_out) ? probs : nullptr;
-                const float obs_p_geo = (use_io_adapt && io_adapt_state[sid].stats.n_updates >= 3)
+                const float obs_p_geo = (io_adapt_state[sid].acc_samples >= 3u)
                         ? io_adapt_state[sid].p_geo()
                         : -1.0f;
                 const bool gate_bypassed = (conf_cfg.mode == COMMON_SPEC_DSPINE_CONF_MODE_AUTO) &&
                         !conf_gate_state[sid].should_apply(conf_cfg);
+                const float coupled_row_cost = common_speculative_coupled_row_cost_ratio(
+                        conf_cfg.row_cost_ratio, conf_cfg.row_cost_explicit,
+                        io_adapt_cfg, io_adapt_state[sid], std::max<int32_t>(0, (int32_t) dp.n_past));
                 const int32_t n_take = common_speculative_dspine_conf_truncate(
-                        conf_cfg, valid_probs, n_out, n_draft, obs_p_geo, &conf_gate_state[sid]);
+                        conf_cfg, valid_probs, n_out, n_draft, obs_p_geo, &conf_gate_state[sid],
+                        coupled_row_cost);
+                if (valid_probs != nullptr && n_take >= 0 && n_take < n_out) {
+                    const float p_cut = valid_probs[n_take];
+                    if (std::isfinite(p_cut)) {
+                        io_step_pruned_prob[sid] = std::min(1.0f, std::max(0.0f, p_cut));
+                    }
+                }
                 conf_stats.record(n_out, n_take, gate_bypassed);
                 if (n_take > 0) {
                     dp.result->assign(buf.begin(), buf.begin() + n_take);
@@ -4239,47 +4308,63 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
         }
-        if (io_step_active[seq_id]) {
-            io_last_verified[seq_id] = (int32_t) n_verified;
-        }
+        io_last_verified[seq_id] = (int32_t) n_verified;
     }
 
     void draft_empty(llama_seq_id seq_id) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
         }
-        io_step_active[seq_id]   = 0;
-        io_last_verified[seq_id] = 0;
+        io_step_active[seq_id]      = 0;
+        io_step_k_planned[seq_id]   = 0;
+        io_step_pruned_prob[seq_id] = -1.0f;
+        io_last_verified[seq_id]    = 0;
     }
 
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
         }
-        if (!is_other && io_adapt_cfg.enabled && io_step_active[seq_id]) {
-            llama_moe_io_telemetry io_after{};
-            if (llama_moe_get_io_telemetry(params.ctx_tgt, &io_after)) {
-                const int64_t now_us = ggml_time_us();
-                common_speculative_io_adaptive_observation obs{};
-                obs.k_verified      = io_last_verified[seq_id];
-                obs.n_accepted      = (int32_t) n_accepted;
-                obs.step_ms         = (now_us > io_step_start_us[seq_id])
-                        ? (float) (now_us - io_step_start_us[seq_id]) / 1000.0f
-                        : 0.0f;
-                obs.d_unique        = std::max<int64_t>(0, io_after.total_unique - io_step_snap[seq_id].total_unique);
-                obs.d_miss          = std::max<int64_t>(0, io_after.total_miss   - io_step_snap[seq_id].total_miss);
-                obs.d_io_ms         = (io_after.total_wait_ns > io_step_snap[seq_id].total_wait_ns)
-                        ? (float) (io_after.total_wait_ns - io_step_snap[seq_id].total_wait_ns) / 1e6f
-                        : 0.0f;
-                obs.window_width    = io_after.window_width;
-                obs.window_max_rows = io_after.window_max_rows;
-                obs.draft_ms        = io_step_draft_ms[seq_id];
-                obs.n_kv            = io_step_n_kv[seq_id];
-                io_adapt_state[seq_id].observe(io_adapt_cfg, obs, io_step_caller_cap[seq_id]);
+        if (!is_other) {
+            if (io_adapt_cfg.enabled && io_step_active[seq_id]) {
+                llama_moe_io_telemetry io_after{};
+                if (llama_moe_get_io_telemetry(params.ctx_tgt, &io_after)) {
+                    const int64_t now_us = ggml_time_us();
+                    common_speculative_io_adaptive_observation obs{};
+                    obs.k_verified      = io_last_verified[seq_id];
+                    obs.n_accepted      = (int32_t) n_accepted;
+                    obs.step_ms         = (now_us > io_step_start_us[seq_id])
+                            ? (float) (now_us - io_step_start_us[seq_id]) / 1000.0f
+                            : 0.0f;
+                    obs.d_unique        = std::max<int64_t>(0, io_after.total_unique - io_step_snap[seq_id].total_unique);
+                    obs.d_miss          = std::max<int64_t>(0, io_after.total_miss   - io_step_snap[seq_id].total_miss);
+                    obs.d_io_ms         = (io_after.total_wait_ns > io_step_snap[seq_id].total_wait_ns)
+                            ? (float) (io_after.total_wait_ns - io_step_snap[seq_id].total_wait_ns) / 1e6f
+                            : 0.0f;
+                    obs.window_width    = io_after.window_width;
+                    obs.window_max_rows = io_after.window_max_rows;
+                    obs.draft_ms        = io_step_draft_ms[seq_id];
+                    obs.n_kv            = io_step_n_kv[seq_id];
+                    obs.k_planned       = io_step_k_planned[seq_id];
+                    obs.pruned_pos_prob = io_step_pruned_prob[seq_id];
+                    io_adapt_state[seq_id].observe(io_adapt_cfg, obs, io_step_caller_cap[seq_id]);
+                } else if (io_last_verified[seq_id] > 0) {
+                    io_adapt_state[seq_id].observe_acceptance_only(
+                            io_last_verified[seq_id], (int32_t) n_accepted,
+                            io_step_k_planned[seq_id], io_step_pruned_prob[seq_id]);
+                }
+            } else if (io_last_verified[seq_id] > 0) {
+                // Multi-seq (--parallel >= 2) or non-MoE path: keep lightweight per-seq p_geo EMA live
+                // so conf-cutoff bypass_p_geo continues to work.
+                io_adapt_state[seq_id].observe_acceptance_only(
+                        io_last_verified[seq_id], (int32_t) n_accepted,
+                        io_step_k_planned[seq_id], io_step_pruned_prob[seq_id]);
             }
-            io_step_active[seq_id]   = 0;
-            io_last_verified[seq_id] = 0;
-            io_step_draft_ms[seq_id] = 0.0f;
+            io_step_active[seq_id]      = 0;
+            io_step_k_planned[seq_id]   = 0;
+            io_step_pruned_prob[seq_id] = -1.0f;
+            io_last_verified[seq_id]    = 0;
+            io_step_draft_ms[seq_id]    = 0.0f;
         }
     }
 
@@ -5340,10 +5425,23 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         bool has_draft_dspark = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK)) && params.draft.ctx_dft != nullptr;
         bool has_draft_dspine = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE)) && params.draft.ctx_dft != nullptr;
 
-        if (!has_draft_dspine && params.draft.ctx_dft != nullptr &&
+        if (params.draft.ctx_dft != nullptr &&
             llama_model_is_dspine(llama_get_model(params.draft.ctx_dft))) {
+            const bool had_other_draft = has_draft_simple || has_draft_dflash || has_draft_dspark ||
+                                         has_draft_eagle3 || has_draft_mtp;
+            if (!has_draft_dspine && had_other_draft) {
+                LOG_WRN("%s: draft model is a DSpine2 GGUF; overriding mismatched draft speculative type(s) with 'draft-dspine'\n",
+                        __func__);
+            } else if (has_draft_dspine && had_other_draft) {
+                LOG_WRN("%s: draft model is a DSpine2 GGUF; clearing mutually exclusive draft speculative type(s) alongside 'draft-dspine'\n",
+                        __func__);
+            }
             has_draft_dspine = true;
             has_draft_simple = false;
+            has_draft_dflash = false;
+            has_draft_dspark = false;
+            has_draft_eagle3 = false;
+            has_draft_mtp    = false;
         }
 
         bool has_ngram_cache   = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_NGRAM_CACHE));
