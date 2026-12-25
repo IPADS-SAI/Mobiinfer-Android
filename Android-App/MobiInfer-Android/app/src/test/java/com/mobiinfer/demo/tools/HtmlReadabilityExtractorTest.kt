@@ -164,6 +164,16 @@ class HtmlReadabilityExtractorTest {
         val zeroCap = HtmlReadabilityExtractor.extract("<p>Hello</p>", maxOutputChars = 0)
         assertTrue(zeroCap.wasTruncated)
         assertEquals("", zeroCap.text)
+
+        // Title surrogate-pair safety at MAX_TITLE_CHARS (512) boundary
+        val titleEmojiAtCap = "<head><title>" + "a".repeat(511) + "\uD83D\uDE00tail</title></head><p>ok</p>"
+        val titleCapRes = HtmlReadabilityExtractor.extract(titleEmojiAtCap)
+        assertEquals("a".repeat(511), titleCapRes.title)
+        assertFalse(Character.isSurrogate(titleCapRes.title!!.last()))
+
+        // Title containing only a lone high surrogate normalizes to null
+        val loneHighTitle = HtmlReadabilityExtractor.extract("<head><title>\uD83D</title></head><p>ok</p>")
+        assertNull(loneHighTitle.title)
     }
 
     @Test

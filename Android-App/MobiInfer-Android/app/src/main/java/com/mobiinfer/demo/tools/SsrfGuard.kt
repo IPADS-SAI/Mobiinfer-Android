@@ -5,11 +5,14 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketAddress
+import java.net.SocketException
 import java.net.URI
 import java.net.URISyntaxException
 import java.net.UnknownHostException
 import java.util.Locale
 import javax.net.ssl.HandshakeCompletedListener
+import javax.net.ssl.HostnameVerifier
+import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLException
 import javax.net.ssl.SSLParameters
@@ -382,6 +385,7 @@ object SsrfGuard {
             b0 == 172 && (b1 and 0xF0) == 16 -> "IPv4 private RFC1918 (172.16/12)"
             b0 == 192 && b1 == 0 && b2 == 0 -> "IPv4 IETF protocol assignments (192.0.0/24)"
             b0 == 192 && b1 == 0 && b2 == 2 -> "IPv4 TEST-NET-1 (192.0.2/24)"
+            b0 == 192 && b1 == 88 && b2 == 99 -> "IPv4 deprecated 6to4 relay (192.88.99/24)"
             b0 == 192 && b1 == 168 -> "IPv4 private RFC1918 (192.168/16)"
             b0 == 198 && (b1 and 0xFE) == 18 -> "IPv4 benchmarking (198.18/15)"
             b0 == 198 && b1 == 51 && b2 == 100 -> "IPv4 TEST-NET-2 (198.51.100/24)"
@@ -465,6 +469,14 @@ object SsrfGuard {
         if (b0 == 0x20 && b1 == 0x01 && b2 == 0x0D && b3 == 0xB8) {
             return "IPv6 documentation (2001:db8::/32)"
         }
+        // 3fff::/20 (RFC 9637 Documentation)
+        if (b0 == 0x3F && b1 == 0xFF && (b2 and 0xF0) == 0x00) {
+            return "IPv6 documentation (3fff::/20)"
+        }
+        // 2001:2::/48 (RFC 5180 Benchmarking)
+        if (b0 == 0x20 && b1 == 0x01 && b2 == 0x00 && b3 == 0x02 && b4 == 0x00 && b5 == 0x00) {
+            return "IPv6 benchmarking (2001:2::/48)"
+        }
         // 2001::/32 (Teredo tunneling)
         if (b0 == 0x20 && b1 == 0x01 && b2 == 0x00 && b3 == 0x00) {
             return "IPv6 Teredo tunnel (2001::/32)"
@@ -502,7 +514,16 @@ object SsrfGuard {
         } else {
             rawHost
         }
-        return unbracketed.trim().lowercase(Locale.ROOT).trimEnd('.')
+        // Strip at most one optional FQDN root dot and reject empty/double-dot/leading-dot forms.
+        val lowered = unbracketed.trim().lowercase(Locale.ROOT).removeSuffix(".")
+        if (lowered.isEmpty() ||
+            lowered.startsWith('.') ||
+            lowered.endsWith('.') ||
+            lowered.contains("..")
+        ) {
+            return ""
+        }
+        return lowered
     }
 
     private fun isAllowedExplicitLoopbackHost(normalizedHost: String): Boolean =
@@ -556,27 +577,66 @@ object SsrfGuard {
 
 /**
  * [SSLSocketFactory] wrapper that pins TCP connections directly to a
- * pre-validated [pinnedAddress] while preserving TLS SNI and HTTPS certificate
- * hostname verification for [originalHost].
+ * pre-validated [pinnedAddress] (and optional [allowedAddresses] set for
+ * multi-IP CDNs) while preserving TLS SNI and HTTPS certificate hostname
+ * verification for [originalHost].
  *
  * This eliminates TOCTOU DNS-rebinding attacks between [SsrfGuard.validateUrl]
  * and the actual TLS handshake inside `HttpsURLConnection`.
+ *
+ * Android `HttpsURLConnection` usage note: Android's internal HTTP stack opens
+ * a raw TCP socket before calling [createSocket]`(s, host, port, autoClose)`.
+ * To guarantee zero second DNS lookup and zero TCP handshake to a rebound IP on
+ * Android, callers should open the `HttpsURLConnection` against the validated
+ * IP-literal URL (`https://<pinnedIp>:<port>/...` or `https://[<ipv6>]:<port>/...`),
+ * set the `Host: <originalHost>` HTTP header, attach this [PinnedIpSslSocketFactory],
+ * and attach [createHostnameVerifier]`(originalHost)`. When hostname URLs are
+ * used across multi-IP CDNs, pass all pre-validated addresses from
+ * [SsrfGuard.ValidatedTarget.resolvedAddresses] via [allowedAddresses] so any
+ * pre-connected socket to an unvalidated IP is rejected before TLS handshake.
  */
 class PinnedIpSslSocketFactory(
     private val delegate: SSLSocketFactory,
     val originalHost: String,
     val pinnedAddress: InetAddress,
+    val allowedAddresses: Set<InetAddress> = setOf(pinnedAddress),
+    val pinnedPort: Int? = null,
     private val connectTimeoutMs: Int = DEFAULT_CONNECT_TIMEOUT_MS,
     private val plainSocketSupplier: () -> Socket = { Socket() },
 ) : SSLSocketFactory() {
 
     companion object {
         const val DEFAULT_CONNECT_TIMEOUT_MS: Int = 15_000
+
+        /**
+         * Returns a [HostnameVerifier] that always verifies the peer TLS
+         * certificate against [originalHost] regardless of the URL host
+         * (e.g. when connecting via an IP-literal URL to avoid a second DNS
+         * lookup on Android's `HttpsURLConnection`).
+         */
+        fun createHostnameVerifier(
+            originalHost: String,
+            delegate: HostnameVerifier = HttpsURLConnection.getDefaultHostnameVerifier(),
+        ): HostnameVerifier {
+            require(originalHost.isNotBlank()) { "originalHost must not be blank" }
+            return HostnameVerifier { _, session ->
+                delegate.verify(originalHost, session)
+            }
+        }
     }
+
+    private val allowedAddressBytes: List<ByteArray>
 
     init {
         require(originalHost.isNotBlank()) { "originalHost must not be blank" }
         require(connectTimeoutMs >= 0) { "connectTimeoutMs must be non-negative" }
+        if (pinnedPort != null) {
+            require(pinnedPort in 1..65_535) { "pinnedPort out of valid range: $pinnedPort" }
+        }
+        val combined = LinkedHashSet<InetAddress>(allowedAddresses.size + 1)
+        combined.add(pinnedAddress)
+        combined.addAll(allowedAddresses)
+        allowedAddressBytes = combined.map { it.address }
     }
 
     override fun getDefaultCipherSuites(): Array<String> = delegate.defaultCipherSuites
@@ -587,6 +647,7 @@ class PinnedIpSslSocketFactory(
         delegateFactory = delegate,
         originalHost = originalHost,
         pinnedAddress = pinnedAddress,
+        pinnedPort = pinnedPort,
         defaultConnectTimeoutMs = connectTimeoutMs,
         plainSocketSupplier = plainSocketSupplier,
         configureSocket = ::configureTlsSocket,
@@ -599,7 +660,7 @@ class PinnedIpSslSocketFactory(
         autoClose: Boolean,
     ): Socket {
         val remoteAddr = s.inetAddress
-        if (remoteAddr == null || !remoteAddr.address.contentEquals(pinnedAddress.address)) {
+        if (remoteAddr == null || !isAllowedAddress(remoteAddr)) {
             if (autoClose) {
                 try {
                     s.close()
@@ -608,7 +669,19 @@ class PinnedIpSslSocketFactory(
                 }
             }
             throw SSLException(
-                "Refusing TLS wrap over socket not connected to pinned IP address",
+                "Refusing TLS wrap over socket not connected to an allowed pinned IP address",
+            )
+        }
+        if (pinnedPort != null && (port != pinnedPort || (s.port > 0 && s.port != pinnedPort))) {
+            if (autoClose) {
+                try {
+                    s.close()
+                } catch (_: IOException) {
+                    // Best-effort close on rejected socket.
+                }
+            }
+            throw SSLException(
+                "Refusing TLS wrap over socket with unpinned port (expected $pinnedPort)",
             )
         }
         val wrapped = delegate.createSocket(s, originalHost, port, autoClose) as SSLSocket
@@ -635,11 +708,21 @@ class PinnedIpSslSocketFactory(
         localPort: Int,
     ): Socket = connectAndWrap(port = port, localHost = localAddress, localPort = localPort)
 
+    private fun isAllowedAddress(addr: InetAddress): Boolean {
+        val raw = addr.address
+        return allowedAddressBytes.any { it.contentEquals(raw) }
+    }
+
     private fun connectAndWrap(
         port: Int,
         localHost: InetAddress?,
         localPort: Int,
     ): SSLSocket {
+        if (pinnedPort != null && port != pinnedPort) {
+            throw SSLException(
+                "Refusing pinned TLS connection to unpinned port $port (expected $pinnedPort)",
+            )
+        }
         val rawSocket = plainSocketSupplier()
         try {
             if (localHost != null) {
@@ -663,6 +746,8 @@ class PinnedIpSslSocketFactory(
         params.endpointIdentificationAlgorithm = "HTTPS"
         if (SsrfGuard.isSniEligibleHostname(originalHost)) {
             params.serverNames = listOf(SNIHostName(originalHost))
+        } else {
+            params.serverNames = emptyList()
         }
         socket.sslParameters = params
         return socket
@@ -679,6 +764,7 @@ class PinnedIpSslSocketFactory(
         private val delegateFactory: SSLSocketFactory,
         private val originalHost: String,
         private val pinnedAddress: InetAddress,
+        private val pinnedPort: Int?,
         private val defaultConnectTimeoutMs: Int,
         private val plainSocketSupplier: () -> Socket,
         private val configureSocket: (SSLSocket) -> SSLSocket,
@@ -687,6 +773,13 @@ class PinnedIpSslSocketFactory(
         private var active: SSLSocket = configureSocket(delegateFactory.createSocket() as SSLSocket)
         private var pendingBind: SocketAddress? = null
         private var pendingSoTimeout: Int? = null
+        private var pendingTcpNoDelay: Boolean? = null
+        private var pendingKeepAlive: Boolean? = null
+        private var pendingSoLinger: Pair<Boolean, Int>? = null
+        private var pendingSendBufferSize: Int? = null
+        private var pendingReceiveBufferSize: Int? = null
+        private var pendingReuseAddress: Boolean? = null
+        private var pendingTrafficClass: Int? = null
         private var pendingCipherSuites: Array<String>? = null
         private var pendingProtocols: Array<String>? = null
         private var pendingSslParameters: SSLParameters? = null
@@ -710,21 +803,44 @@ class PinnedIpSslSocketFactory(
         }
 
         override fun connect(endpoint: SocketAddress, timeout: Int) {
+            if (pinnedConnected) {
+                throw SocketException("Socket is already connected")
+            }
             val inetEndpoint = endpoint as? InetSocketAddress
                 ?: throw IOException("Unsupported SocketAddress for pinned TLS socket: $endpoint")
+            val targetPort = inetEndpoint.port
+            if (pinnedPort != null && targetPort != pinnedPort) {
+                throw SSLException(
+                    "Refusing pinned TLS connection to unpinned port $targetPort (expected $pinnedPort)",
+                )
+            }
             val effectiveTimeout = if (timeout > 0) timeout else defaultConnectTimeoutMs
             val rawSocket = plainSocketSupplier()
             try {
+                pendingReuseAddress?.let { rawSocket.reuseAddress = it }
                 pendingBind?.let { rawSocket.bind(it) }
                 pendingSoTimeout?.let { rawSocket.soTimeout = it }
-                rawSocket.connect(InetSocketAddress(pinnedAddress, inetEndpoint.port), effectiveTimeout)
+                pendingTcpNoDelay?.let { rawSocket.tcpNoDelay = it }
+                pendingKeepAlive?.let { rawSocket.keepAlive = it }
+                pendingSoLinger?.let { (on, linger) -> rawSocket.setSoLinger(on, linger) }
+                pendingSendBufferSize?.let { rawSocket.sendBufferSize = it }
+                pendingReceiveBufferSize?.let { rawSocket.receiveBufferSize = it }
+                pendingTrafficClass?.let { rawSocket.trafficClass = it }
+                rawSocket.connect(InetSocketAddress(pinnedAddress, targetPort), effectiveTimeout)
                 val wrapped = delegateFactory.createSocket(
                     rawSocket,
                     originalHost,
-                    inetEndpoint.port,
+                    targetPort,
                     true,
                 ) as SSLSocket
                 pendingSoTimeout?.let { wrapped.soTimeout = it }
+                pendingTcpNoDelay?.let { wrapped.tcpNoDelay = it }
+                pendingKeepAlive?.let { wrapped.keepAlive = it }
+                pendingSoLinger?.let { (on, linger) -> wrapped.setSoLinger(on, linger) }
+                pendingSendBufferSize?.let { wrapped.sendBufferSize = it }
+                pendingReceiveBufferSize?.let { wrapped.receiveBufferSize = it }
+                pendingReuseAddress?.let { wrapped.reuseAddress = it }
+                pendingTrafficClass?.let { wrapped.trafficClass = it }
                 pendingCipherSuites?.let { wrapped.enabledCipherSuites = it }
                 pendingProtocols?.let { wrapped.enabledProtocols = it }
                 pendingSslParameters?.let { wrapped.sslParameters = it }
@@ -760,6 +876,61 @@ class PinnedIpSslSocketFactory(
         }
 
         override fun getSoTimeout(): Int = active.soTimeout
+
+        override fun setTcpNoDelay(on: Boolean) {
+            pendingTcpNoDelay = on
+            active.tcpNoDelay = on
+        }
+
+        override fun getTcpNoDelay(): Boolean = active.tcpNoDelay
+
+        override fun setKeepAlive(on: Boolean) {
+            pendingKeepAlive = on
+            active.keepAlive = on
+        }
+
+        override fun getKeepAlive(): Boolean = active.keepAlive
+
+        override fun setSoLinger(on: Boolean, linger: Int) {
+            pendingSoLinger = on to linger
+            active.setSoLinger(on, linger)
+        }
+
+        override fun getSoLinger(): Int = active.soLinger
+
+        override fun setSendBufferSize(size: Int) {
+            pendingSendBufferSize = size
+            active.sendBufferSize = size
+        }
+
+        override fun getSendBufferSize(): Int = active.sendBufferSize
+
+        override fun setReceiveBufferSize(size: Int) {
+            pendingReceiveBufferSize = size
+            active.receiveBufferSize = size
+        }
+
+        override fun getReceiveBufferSize(): Int = active.receiveBufferSize
+
+        override fun setReuseAddress(on: Boolean) {
+            pendingReuseAddress = on
+            active.reuseAddress = on
+        }
+
+        override fun getReuseAddress(): Boolean = active.reuseAddress
+
+        override fun setTrafficClass(tc: Int) {
+            pendingTrafficClass = tc
+            active.trafficClass = tc
+        }
+
+        override fun getTrafficClass(): Int = active.trafficClass
+
+        override fun shutdownInput() = active.shutdownInput()
+        override fun shutdownOutput() = active.shutdownOutput()
+        override fun isInputShutdown(): Boolean = active.isInputShutdown
+        override fun isOutputShutdown(): Boolean = active.isOutputShutdown
+
         override fun getInputStream() = active.inputStream
         override fun getOutputStream() = active.outputStream
         override fun getInetAddress(): InetAddress? = active.inetAddress
@@ -795,6 +966,10 @@ class PinnedIpSslSocketFactory(
         }
 
         override fun getSession(): SSLSession = active.session
+        override fun getHandshakeSession(): SSLSession? = active.handshakeSession
+        override fun getApplicationProtocol(): String? = active.applicationProtocol
+        override fun getHandshakeApplicationProtocol(): String? = active.handshakeApplicationProtocol
+
         override fun addHandshakeCompletedListener(listener: HandshakeCompletedListener) {
             pendingListeners += listener
             active.addHandshakeCompletedListener(listener)

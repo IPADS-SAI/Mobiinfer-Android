@@ -104,7 +104,7 @@ object HtmlReadabilityExtractor {
         val inputClipped = html.length > maxInputChars
         val limit = minOf(html.length, maxInputChars)
         val out = OutputAccumulator(maxOutputChars)
-        val titleBuf = StringBuilder()
+        val titleAcc = TitleAccumulator()
         var titleCaptured = false
         var inTitle = false
         var nestableSkipTag: String? = null
@@ -145,7 +145,7 @@ object HtmlReadabilityExtractor {
                     // Literal '<' in text (e.g. "1 < 2").
                     if (nestableSkipDepth == 0) {
                         if (inTitle) {
-                            appendTitleChar(titleBuf, '<')
+                            titleAcc.appendChar('<')
                         } else {
                             out.appendChar('<')
                         }
@@ -228,7 +228,7 @@ object HtmlReadabilityExtractor {
                 val decoded = decodeEntityAt(html, i, limit)
                 if (decoded != null) {
                     if (inTitle) {
-                        appendTitleText(titleBuf, decoded.text)
+                        titleAcc.appendText(decoded.text)
                     } else {
                         out.appendText(decoded.text)
                     }
@@ -238,14 +238,14 @@ object HtmlReadabilityExtractor {
             }
 
             if (inTitle) {
-                appendTitleChar(titleBuf, ch)
+                titleAcc.appendChar(ch)
             } else {
                 out.appendChar(ch)
             }
             i++
         }
 
-        val cleanTitle = normalizeTitle(titleBuf.toString())
+        val cleanTitle = titleAcc.build()
         val finalText = out.build()
         return ExtractedHtml(
             title = cleanTitle,
@@ -438,16 +438,37 @@ object HtmlReadabilityExtractor {
         return value
     }
 
-    private fun appendTitleText(buf: StringBuilder, text: String) {
-        for (ch in text) {
-            appendTitleChar(buf, ch)
-        }
-    }
+    private class TitleAccumulator {
+        private val buf = StringBuilder()
+        private var isFull = false
 
-    private fun appendTitleChar(buf: StringBuilder, ch: Char) {
-        if (buf.length >= MAX_TITLE_CHARS) return
-        if (UntrustedContentEnvelope.isDangerousControlOrBidi(ch)) return
-        buf.append(ch)
+        fun appendText(text: String) {
+            for (ch in text) {
+                if (isFull) return
+                appendChar(ch)
+            }
+        }
+
+        fun appendChar(ch: Char) {
+            if (isFull) return
+            if (UntrustedContentEnvelope.isDangerousControlOrBidi(ch)) return
+            if (buf.length >= MAX_TITLE_CHARS) {
+                isFull = true
+                return
+            }
+            if (Character.isHighSurrogate(ch) && buf.length + 1 >= MAX_TITLE_CHARS) {
+                isFull = true
+                return
+            }
+            if (Character.isLowSurrogate(ch) &&
+                (buf.isEmpty() || !Character.isHighSurrogate(buf[buf.length - 1]))
+            ) {
+                return
+            }
+            buf.append(ch)
+        }
+
+        fun build(): String? = normalizeTitle(buf.toString())
     }
 
     private fun normalizeTitle(raw: String): String? {
@@ -465,7 +486,10 @@ object HtmlReadabilityExtractor {
                 sb.append(ch)
             }
         }
-        val trimmed = sb.toString().trim()
+        var trimmed = sb.toString().trim()
+        if (trimmed.isNotEmpty() && Character.isHighSurrogate(trimmed[trimmed.length - 1])) {
+            trimmed = trimmed.substring(0, trimmed.length - 1).trim()
+        }
         return trimmed.ifEmpty { null }
     }
 

@@ -8,9 +8,11 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketAddress
+import java.net.SocketException
 import java.net.URI
 import java.net.UnknownHostException
 import javax.net.ssl.HandshakeCompletedListener
+import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLException
 import javax.net.ssl.SSLParameters
@@ -162,6 +164,24 @@ class SsrfGuardTest {
         assertRejected(SsrfGuard.validateUrl("https://example.com:8443/", dnsResolver = dns), RejectionCode.DISALLOWED_PORT)
         assertRejected(SsrfGuard.validateUrl("https://example.com:80/", dnsResolver = dns), RejectionCode.DISALLOWED_PORT)
         assertRejected(SsrfGuard.validateUrl("https://example.com:8080/", dnsResolver = dns), RejectionCode.DISALLOWED_PORT)
+        assertRejected(SsrfGuard.validateUrl("https://example.com:0/", dnsResolver = dns), RejectionCode.DISALLOWED_PORT)
+        assertRejected(SsrfGuard.validateUrl("https://example.com:65536/", dnsResolver = dns), RejectionCode.DISALLOWED_PORT)
+
+        // Negative and overflowing ports must never silently fall back to default 443.
+        for (badPortUrl in listOf(
+            "https://example.com:-1/",
+            "https://example.com:99999999999/",
+        )) {
+            assertTrue(
+                "Expected rejection for $badPortUrl",
+                SsrfGuard.validateUrl(badPortUrl, dnsResolver = dns) is ValidationResult.Rejected,
+            )
+        }
+
+        // Single optional FQDN root dot allowed; double trailing dot / empty label rejected.
+        assertAllowed(SsrfGuard.validateUrl("https://example.com./path", dnsResolver = dns))
+        assertRejected(SsrfGuard.validateUrl("https://example.com../path", dnsResolver = dns), RejectionCode.DISALLOWED_HOST)
+        assertRejected(SsrfGuard.validateUrl("https://a..b.example/", dnsResolver = dns), RejectionCode.DISALLOWED_HOST)
 
         val customPolicy = Policy.remote(allowedPorts = setOf(443, 8443))
         val target = assertAllowed(SsrfGuard.validateUrl("https://example.com:8443/api", customPolicy, dns))
@@ -190,6 +210,7 @@ class SsrfGuardTest {
             "rfc1918-172-end" to ipv4(172, 31, 255, 254),
             "ietf-192-0-0" to ipv4(192, 0, 0, 1),
             "test-net-1" to ipv4(192, 0, 2, 1),
+            "deprecated-6to4-relay" to ipv4(192, 88, 99, 1),
             "rfc1918-192-168-start" to ipv4(192, 168, 0, 1),
             "rfc1918-192-168-end" to ipv4(192, 168, 255, 254),
             "benchmark-198-18" to ipv4(198, 18, 0, 1),
@@ -243,10 +264,22 @@ class SsrfGuardTest {
             "ula-fd00" to ipv6Bytes(0xFD12, 0x3456, 0, 0, 0, 0, 0, 1),
             "link-local-fe80" to ipv6Bytes(0xFE80, 0, 0, 0, 0, 0, 0, 1),
             "link-local-febf" to ipv6Bytes(0xFEBF, 0xFFFF, 0, 0, 0, 0, 0, 1),
+            "site-local-fec0" to ipv6Bytes(0xFEC0, 0, 0, 0, 0, 0, 0, 1),
             "multicast-ff02" to ipv6Bytes(0xFF02, 0, 0, 0, 0, 0, 0, 1),
             "doc-2001-db8" to ipv6Bytes(0x2001, 0x0DB8, 0, 0, 0, 0, 0, 1),
+            "doc-3fff-start" to ipv6Bytes(0x3FFF, 0x0000, 0, 0, 0, 0, 0, 1),
+            "doc-3fff-end" to ipv6Bytes(0x3FFF, 0x0FFF, 0xFFFF, 0, 0, 0, 0, 1),
+            "benchmark-2001-2" to ipv6Bytes(0x2001, 0x0002, 0x0000, 0x0001, 0, 0, 0, 1),
             "discard-100" to ipv6Bytes(0x0100, 0, 0, 0, 0, 0, 0, 1),
             "teredo-2001-0" to ipv6Bytes(0x2001, 0x0000, 0x4136, 0xE378, 0, 0, 0, 1),
+            // Deprecated IPv4-compatible ::/96
+            "deprecated-ipv4-compat" to ipv6WithEmbeddedIpv4(intArrayOf(0, 0, 0, 0, 0, 0), 93, 184, 216, 34),
+            // IPv4-translated RFC 2765 (::ffff:0:0:0/96) embedding unsafe IPv4
+            "translated-loopback" to ipv6WithEmbeddedIpv4(intArrayOf(0, 0, 0, 0, 0xFFFF, 0), 127, 0, 0, 1),
+            "translated-metadata" to ipv6WithEmbeddedIpv4(intArrayOf(0, 0, 0, 0, 0xFFFF, 0), 169, 254, 169, 254),
+            // 6to4 (2002::/16) embedding unsafe IPv4 in words 1..2
+            "6to4-loopback" to ipv6Bytes(0x2002, 0x7F00, 0x0001, 0, 0, 0, 0, 1),
+            "6to4-rfc1918" to ipv6Bytes(0x2002, 0x0A00, 0x0001, 0, 0, 0, 0, 1),
             // IPv4-mapped IPv6 (::ffff:0:0/96) embedding unsafe IPv4
             "mapped-loopback" to ipv6WithEmbeddedIpv4(intArrayOf(0, 0, 0, 0, 0, 0xFFFF), 127, 0, 0, 1),
             "mapped-rfc1918-10" to ipv6WithEmbeddedIpv4(intArrayOf(0, 0, 0, 0, 0, 0xFFFF), 10, 0, 0, 5),
@@ -273,9 +306,13 @@ class SsrfGuardTest {
             )
         }
 
-        // Public global IPv6 and mapped/NAT64 wrapping global public IPv4 must be allowed.
+        // Public global IPv6 and mapped/NAT64/6to4/translated wrapping global public IPv4 must be allowed.
         val allowedIpv6Bytes = listOf(
             "example-com-v6" to ipv6Bytes(0x2606, 0x2800, 0x0220, 0x0001, 0x0248, 0x1893, 0x25C8, 0x1946),
+            "above-doc-3fff" to ipv6Bytes(0x3FFF, 0x1000, 0, 0, 0, 0, 0, 1),
+            "above-benchmark-2001-2" to ipv6Bytes(0x2001, 0x0002, 0x0001, 0, 0, 0, 0, 1),
+            "6to4-public-v4" to ipv6Bytes(0x2002, 0x5DB8, 0xD822, 0, 0, 0, 0, 1),
+            "translated-public-v4" to ipv6WithEmbeddedIpv4(intArrayOf(0, 0, 0, 0, 0xFFFF, 0), 93, 184, 216, 34),
             "mapped-public-v4" to ipv6WithEmbeddedIpv4(intArrayOf(0, 0, 0, 0, 0, 0xFFFF), 93, 184, 216, 34),
             "nat64-wk-public-v4" to ipv6WithEmbeddedIpv4(intArrayOf(0x0064, 0xFF9B, 0, 0, 0, 0), 93, 184, 216, 34),
             "nat64-local-public-v4" to ipv6WithEmbeddedIpv4(intArrayOf(0x0064, 0xFF9B, 0x0001, 0, 0, 0), 93, 184, 216, 34),
@@ -384,12 +421,15 @@ class SsrfGuardTest {
         val internalLoopbackPort = 41_234
         val mcpPolicy = Policy.explicitLoopback(blockedLocalPorts = setOf(internalLoopbackPort))
 
-        // Allowed explicit loopback targets
+        // Allowed explicit loopback targets (including omitted default http=80 / https=443 ports)
+        assertEquals(80, assertAllowed(SsrfGuard.validateUrl("http://127.0.0.1/mcp", mcpPolicy, dns)).port)
+        assertEquals(443, assertAllowed(SsrfGuard.validateUrl("https://127.0.0.1/mcp", mcpPolicy, dns)).port)
         assertEquals(3000, assertAllowed(SsrfGuard.validateUrl("http://127.0.0.1:3000/mcp", mcpPolicy, dns)).port)
         assertEquals(8443, assertAllowed(SsrfGuard.validateUrl("https://127.0.0.1:8443/mcp", mcpPolicy, dns)).port)
         assertEquals(9000, assertAllowed(SsrfGuard.validateUrl("http://[::1]:9000/mcp", mcpPolicy, dns)).port)
         assertEquals(3001, assertAllowed(SsrfGuard.validateUrl("http://localhost:3001/mcp", mcpPolicy, dns)).port)
         assertEquals(3002, assertAllowed(SsrfGuard.validateUrl("http://localhost.:3002/mcp", mcpPolicy, dns)).port)
+        assertRejected(SsrfGuard.validateUrl("http://localhost..:3002/mcp", mcpPolicy, dns), RejectionCode.DISALLOWED_HOST)
 
         // ALWAYS block MobiInfer's own live ports 8080, 8081, and caller-supplied internalLoopbackPort
         for (blockedUrl in listOf(
@@ -435,6 +475,27 @@ class SsrfGuardTest {
             SsrfGuard.validateUrl("http://localhost:3000/mcp", mcpPolicy, poisonedDns),
             RejectionCode.UNSAFE_IP_ADDRESS,
         )
+
+        // Rejects non-canonical IPv4 literals in both remote mode and loopback mode
+        val obfuscatedRemoteCases = listOf(
+            "0177.0.0.1" to RejectionCode.UNSAFE_IP_ADDRESS,
+            "2130706433" to RejectionCode.UNSAFE_IP_ADDRESS,
+            "0x7f000001" to RejectionCode.UNSAFE_IP_ADDRESS,
+            "127.1" to RejectionCode.DISALLOWED_HOST,
+        )
+        val obfuscatedDns = fakeDns(*obfuscatedRemoteCases.map { it.first to listOf(loopbackV4) }.toTypedArray())
+        for ((obf, expectedRemoteCode) in obfuscatedRemoteCases) {
+            assertRejected(
+                SsrfGuard.validateUrl("https://$obf/", dnsResolver = obfuscatedDns),
+                expectedRemoteCode,
+                "remote $obf",
+            )
+            assertRejected(
+                SsrfGuard.validateUrl("http://$obf:3000/mcp", mcpPolicy, obfuscatedDns),
+                RejectionCode.DISALLOWED_HOST,
+                "loopback $obf",
+            )
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -472,8 +533,16 @@ class SsrfGuardTest {
         assertEquals("HTTPS", s2.sslParameters.endpointIdentificationAlgorithm)
         assertEquals(listOf(SNIHostName("api.example.com")), s2.sslParameters.serverNames)
 
-        // 3. createSocket() 0-arg + connect(wrongIp) redirects to pinnedIp & keeps SNI/HTTPS even after setSSLParameters
+        // 3. createSocket() 0-arg + connect(wrongIp) redirects to pinnedIp, forwards socket options,
+        //    keeps SNI/HTTPS even after setSSLParameters, and rejects double-connect
         val s3 = factory.createSocket() as SSLSocket
+        s3.tcpNoDelay = true
+        s3.keepAlive = true
+        s3.setSoLinger(true, 5)
+        s3.sendBufferSize = 32_768
+        s3.receiveBufferSize = 65_536
+        s3.reuseAddress = true
+        s3.trafficClass = 0x10
         s3.sslParameters = SSLParameters() // caller clears params before connect
         s3.connect(InetSocketAddress(decoyIp, 443), 2500)
         assertEquals(3, connectedEndpoints.size)
@@ -481,21 +550,45 @@ class SsrfGuardTest {
         assertEquals(443, connectedEndpoints[2].port)
         assertEquals("HTTPS", s3.sslParameters.endpointIdentificationAlgorithm)
         assertEquals(listOf(SNIHostName("api.example.com")), s3.sslParameters.serverNames)
+        assertTrue(s3.tcpNoDelay)
+        assertTrue(s3.keepAlive)
+        assertEquals(5, s3.soLinger)
+        assertEquals(32_768, s3.sendBufferSize)
+        assertEquals(65_536, s3.receiveBufferSize)
+        assertTrue(s3.reuseAddress)
+        assertEquals(0x10, s3.trafficClass)
+        s3.shutdownInput()
+        s3.shutdownOutput()
+        assertTrue(s3.isInputShutdown)
+        assertTrue(s3.isOutputShutdown)
+        assertNull(s3.handshakeSession)
+        assertEquals("h2", s3.applicationProtocol)
+        assertEquals("h2", s3.handshakeApplicationProtocol)
+
+        try {
+            s3.connect(InetSocketAddress(decoyIp, 443), 2500)
+            fail("Expected SocketException on double connect")
+        } catch (_: SocketException) {
+            // expected
+        }
     }
 
     @Test
     fun pinnedSslSocketFactory_rejectsUnpinnedOrUnconnectedWrappedSocketsAndSkipsSniForIpLiterals() {
         val pinnedIp = ipv4(93, 184, 216, 34)
+        val secondaryCdnIp = ipv4(151, 101, 1, 69)
         val wrongIp = ipv4(127, 0, 0, 1)
         val delegate = RecordingSslSocketFactory()
         val factory = PinnedIpSslSocketFactory(
             delegate = delegate,
             originalHost = "api.example.com",
             pinnedAddress = pinnedIp,
+            allowedAddresses = setOf(pinnedIp, secondaryCdnIp),
+            pinnedPort = 443,
         )
 
         // Pre-connected socket to wrong IP -> SSLException + closed
-        val wrongSocket = RecordingPlainSocket(mutableListOf(), preConnectedAddress = wrongIp)
+        val wrongSocket = RecordingPlainSocket(mutableListOf(), preConnectedAddress = wrongIp, preConnectedPort = 443)
         try {
             factory.createSocket(wrongSocket, "api.example.com", 443, true)
             fail("Expected SSLException when wrapping socket connected to unpinned IP")
@@ -512,14 +605,45 @@ class SsrfGuardTest {
             assertTrue(unconnected.wasClosed)
         }
 
-        // Pre-connected socket to exact pinned IP -> succeeds with SNI + HTTPS verification
-        val validSocket = RecordingPlainSocket(mutableListOf(), preConnectedAddress = pinnedIp)
-        val wrapped = factory.createSocket(validSocket, "ignored.host", 443, true) as RecordingSslSocket
-        assertEquals("api.example.com", delegate.lastWrappedHost)
-        assertEquals("HTTPS", wrapped.sslParameters.endpointIdentificationAlgorithm)
-        assertEquals(listOf(SNIHostName("api.example.com")), wrapped.sslParameters.serverNames)
+        // Pre-connected socket to pinned IP on wrong port -> SSLException + closed
+        val wrongPortSocket = RecordingPlainSocket(mutableListOf(), preConnectedAddress = pinnedIp, preConnectedPort = 8443)
+        try {
+            factory.createSocket(wrongPortSocket, "api.example.com", 8443, true)
+            fail("Expected SSLException when wrapping socket connected to unpinned port")
+        } catch (_: SSLException) {
+            assertTrue(wrongPortSocket.wasClosed)
+        }
 
-        // IP-literal originalHost must omit SNIHostName (RFC 6066) while retaining HTTPS endpoint id
+        // Direct createSocket(host, unpinnedPort) also rejected when pinnedPort is set
+        try {
+            factory.createSocket("api.example.com", 8443)
+            fail("Expected SSLException when connecting to unpinned port")
+        } catch (_: SSLException) {
+            // expected
+        }
+
+        // Pre-connected socket to primary or secondary allowed CDN IP on pinned port -> succeeds
+        for (allowedIp in listOf(pinnedIp, secondaryCdnIp)) {
+            val validSocket = RecordingPlainSocket(mutableListOf(), preConnectedAddress = allowedIp, preConnectedPort = 443)
+            val wrapped = factory.createSocket(validSocket, "ignored.host", 443, true) as RecordingSslSocket
+            assertEquals("api.example.com", delegate.lastWrappedHost)
+            assertEquals("HTTPS", wrapped.sslParameters.endpointIdentificationAlgorithm)
+            assertEquals(listOf(SNIHostName("api.example.com")), wrapped.sslParameters.serverNames)
+        }
+
+        // createHostnameVerifier always passes originalHost to delegate regardless of URL host
+        var verifiedHost: String? = null
+        val verifier = PinnedIpSslSocketFactory.createHostnameVerifier(
+            originalHost = "api.example.com",
+            delegate = HostnameVerifier { host, _ ->
+                verifiedHost = host
+                true
+            },
+        )
+        assertTrue(verifier.verify("93.184.216.34", null))
+        assertEquals("api.example.com", verifiedHost)
+
+        // IP-literal originalHost must explicitly clear SNI serverNames (emptyList) while retaining HTTPS endpoint id
         val ipFactory = PinnedIpSslSocketFactory(
             delegate = delegate,
             originalHost = "93.184.216.34",
@@ -528,7 +652,7 @@ class SsrfGuardTest {
         )
         val ipSocket = ipFactory.createSocket("93.184.216.34", 443) as RecordingSslSocket
         assertEquals("HTTPS", ipSocket.sslParameters.endpointIdentificationAlgorithm)
-        assertNull(ipSocket.sslParameters.serverNames)
+        assertEquals(emptyList<SNIHostName>(), ipSocket.sslParameters.serverNames)
     }
 
     // -------------------------------------------------------------------------
@@ -538,8 +662,16 @@ class SsrfGuardTest {
     private class RecordingPlainSocket(
         private val recordedEndpoints: MutableList<InetSocketAddress>,
         private var preConnectedAddress: InetAddress? = null,
+        private var preConnectedPort: Int = 0,
     ) : Socket() {
         var wasClosed: Boolean = false
+        private var noDelay: Boolean = false
+        private var keepAliveFlag: Boolean = false
+        private var lingerSec: Int = -1
+        private var sendBuf: Int = 0
+        private var recvBuf: Int = 0
+        private var reuseAddr: Boolean = false
+        private var traffic: Int = 0
 
         override fun bind(bindpoint: SocketAddress?) {}
 
@@ -551,9 +683,25 @@ class SsrfGuardTest {
             val inet = endpoint as InetSocketAddress
             recordedEndpoints += inet
             preConnectedAddress = inet.address
+            preConnectedPort = inet.port
         }
 
         override fun getInetAddress(): InetAddress? = preConnectedAddress
+        override fun getPort(): Int = preConnectedPort
+        override fun setTcpNoDelay(on: Boolean) { noDelay = on }
+        override fun getTcpNoDelay(): Boolean = noDelay
+        override fun setKeepAlive(on: Boolean) { keepAliveFlag = on }
+        override fun getKeepAlive(): Boolean = keepAliveFlag
+        override fun setSoLinger(on: Boolean, linger: Int) { lingerSec = if (on) linger else -1 }
+        override fun getSoLinger(): Int = lingerSec
+        override fun setSendBufferSize(size: Int) { sendBuf = size }
+        override fun getSendBufferSize(): Int = sendBuf
+        override fun setReceiveBufferSize(size: Int) { recvBuf = size }
+        override fun getReceiveBufferSize(): Int = recvBuf
+        override fun setReuseAddress(on: Boolean) { reuseAddr = on }
+        override fun getReuseAddress(): Boolean = reuseAddr
+        override fun setTrafficClass(tc: Int) { traffic = tc }
+        override fun getTrafficClass(): Int = traffic
 
         override fun close() {
             wasClosed = true
@@ -588,6 +736,34 @@ class SsrfGuardTest {
         private var needAuth: Boolean = false
         private var wantAuth: Boolean = false
         private var sessionCreation: Boolean = true
+        private var noDelay: Boolean = false
+        private var keepAliveFlag: Boolean = false
+        private var lingerSec: Int = -1
+        private var sendBuf: Int = 0
+        private var recvBuf: Int = 0
+        private var reuseAddr: Boolean = false
+        private var traffic: Int = 0
+        private var inputClosed: Boolean = false
+        private var outputClosed: Boolean = false
+
+        override fun setTcpNoDelay(on: Boolean) { noDelay = on }
+        override fun getTcpNoDelay(): Boolean = noDelay
+        override fun setKeepAlive(on: Boolean) { keepAliveFlag = on }
+        override fun getKeepAlive(): Boolean = keepAliveFlag
+        override fun setSoLinger(on: Boolean, linger: Int) { lingerSec = if (on) linger else -1 }
+        override fun getSoLinger(): Int = lingerSec
+        override fun setSendBufferSize(size: Int) { sendBuf = size }
+        override fun getSendBufferSize(): Int = sendBuf
+        override fun setReceiveBufferSize(size: Int) { recvBuf = size }
+        override fun getReceiveBufferSize(): Int = recvBuf
+        override fun setReuseAddress(on: Boolean) { reuseAddr = on }
+        override fun getReuseAddress(): Boolean = reuseAddr
+        override fun setTrafficClass(tc: Int) { traffic = tc }
+        override fun getTrafficClass(): Int = traffic
+        override fun shutdownInput() { inputClosed = true }
+        override fun shutdownOutput() { outputClosed = true }
+        override fun isInputShutdown(): Boolean = inputClosed
+        override fun isOutputShutdown(): Boolean = outputClosed
 
         override fun getSupportedCipherSuites(): Array<String> = suites
         override fun getEnabledCipherSuites(): Array<String> = suites
@@ -598,6 +774,9 @@ class SsrfGuardTest {
         override fun getSSLParameters(): SSLParameters = params
         override fun setSSLParameters(params: SSLParameters) { this.params = params }
         override fun getSession(): SSLSession = throw UnsupportedOperationException()
+        override fun getHandshakeSession(): SSLSession? = null
+        override fun getApplicationProtocol(): String = "h2"
+        override fun getHandshakeApplicationProtocol(): String = "h2"
         override fun addHandshakeCompletedListener(listener: HandshakeCompletedListener) {}
         override fun removeHandshakeCompletedListener(listener: HandshakeCompletedListener) {}
         override fun startHandshake() {}

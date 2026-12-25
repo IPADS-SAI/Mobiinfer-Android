@@ -33,17 +33,19 @@ object UntrustedContentEnvelope {
     private val HEX_CHARS: CharArray = "0123456789abcdef".toCharArray()
     private val NONCE_HEX_REGEX = Regex("^[0-9a-fA-F]{32}$")
 
-    // Single-pass, backtracking-free patterns (no nested quantifiers).
-    // Matches closing/opening envelope, tool_call, and think tags including
-    // case/whitespace/attribute variants and unclosed trailing prefixes.
+    // Single-pass, backtracking-free patterns using possessive quantifiers (*+)
+    // to guarantee O(N) linear time on adversarial inputs.
+    // Matches closing/opening envelope, tool_call, tool_response, and think tags
+    // including case/whitespace/attribute variants and unclosed trailing prefixes.
     private val DANGEROUS_XML_TAG_REGEX = Regex(
-        pattern = """<\s*/?\s*(?:untrusted_data|tool_call|think)\b[^<>]*>?""",
+        pattern = """<\s*+(?:/\s*+)?(?:untrusted_data|tool_call|tool_response|think)\b[^<>]*+>?""",
         option = RegexOption.IGNORE_CASE,
     )
 
-    // Matches chat-template control tokens such as <|im_end|>, <|im_start|>, <|endoftext|>.
+    // Matches chat-template control tokens such as <|im_end|>, <|im_start|>,
+    // <|endoftext|>, <|eot_id|>, and <|end_of_text|>.
     private val DANGEROUS_SPECIAL_TOKEN_REGEX = Regex(
-        pattern = """<\|\s*(?:im_end|im_start|endoftext)\b(?:\s*\|>)?""",
+        pattern = """<\|\s*+(?:im_end|im_start|endoftext|eot_id|end_of_text)\b(?:\s*+\|>)?""",
         option = RegexOption.IGNORE_CASE,
     )
 
@@ -199,8 +201,8 @@ object UntrustedContentEnvelope {
                 sb.append(ch)
             }
         }
-        val result = sb.toString().trim()
-        return if (result.isEmpty()) "unknown" else safeTrimTrailingHighSurrogate(result)
+        val result = safeTrimTrailingHighSurrogate(sb.toString().trim()).trim()
+        return if (result.isEmpty()) "unknown" else result
     }
 
     internal fun isDangerousControlOrBidi(ch: Char): Boolean {
