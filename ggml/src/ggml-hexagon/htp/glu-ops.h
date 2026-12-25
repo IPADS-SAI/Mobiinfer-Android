@@ -15,6 +15,7 @@ struct htp_glu_kernel_params {
     uint32_t n_hvx;
     uint32_t vtcm_row_per_hvx;
     uint32_t vtcm_size;
+    uint32_t src1_hadamard_n; // optional in-place block FWHT on src1 rows before SIGMOID GLU (0 = disabled)
 };
 
 #if defined(__cplusplus)

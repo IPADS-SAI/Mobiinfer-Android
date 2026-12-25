@@ -2631,9 +2631,9 @@ void htp_fusion_tag_graph(struct ggml_cgraph * graph) {
             ggml_hexagon_tensor_set_flags(node, HTP_TENSOR_FUSEABLE);
         }
 
-        // ROPE(K) -> [single-use VIEW/RESHAPE(offs=0)] -> SET_ROWS(K -> cache_k):
+        // ROPE(K/Q) -> [single-use VIEW/RESHAPE/PERMUTE(offs=0)] -> SET_ROWS / CPY(F16) / MUL(post_scale) / HADAMARD:
         // Tag ROPE output fuseable (never HOST_PINNABLE) only when its sole consumer
-        // is SET_ROWS or a single-use non-output VIEW/RESHAPE feeding SET_ROWS.
+        // is a supported epilogue chain.
         if (op == GGML_OP_ROPE && (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
             node->type == GGML_TYPE_F32 && node->view_src == nullptr &&
             ggml_node_get_use_count(graph, i) == 1) {
@@ -2648,8 +2648,12 @@ void htp_fusion_tag_graph(struct ggml_cgraph * graph) {
                             if (v->src[0] == u || v->src[1] == u || v->src[2] == u || v->view_src == u) {
                                 if ((u->op != GGML_OP_PERMUTE && v->op == GGML_OP_SET_ROWS && v->src[0] == u) ||
                                     (u->op == GGML_OP_PERMUTE && v->op == GGML_OP_CPY && v->src[0] == u &&
-                                     v->type == GGML_TYPE_F16)) {
+                                     v->type == GGML_TYPE_F16) ||
+                                    (u->op == GGML_OP_RESHAPE && htp_is_hadamard(v) && v->src[1] == u)) {
                                     ggml_hexagon_tensor_set_flags(node, HTP_TENSOR_FUSEABLE);
+                                    if (u->op == GGML_OP_RESHAPE && htp_is_hadamard(v)) {
+                                        ggml_hexagon_tensor_set_flags(graph->nodes[j], HTP_TENSOR_FUSEABLE);
+                                    }
                                 }
                                 break;
                             }
@@ -2658,11 +2662,67 @@ void htp_fusion_tag_graph(struct ggml_cgraph * graph) {
                     break;
                 }
                 if (u->src[0] == node || u->src[1] == node || u->src[2] == node) {
-                    if (u->op == GGML_OP_SET_ROWS && u->src[0] == node) {
+                    if ((u->op == GGML_OP_SET_ROWS && u->src[0] == node) ||
+                        (u->op == GGML_OP_MUL && (u->src[0] == node || u->src[1] == node)) ||
+                        (htp_is_hadamard(u) && u->src[1] == node)) {
                         ggml_hexagon_tensor_set_flags(node, HTP_TENSOR_FUSEABLE);
                     }
                     break;
                 }
+            }
+        }
+
+        // Single-use non-output RESHAPE over a fuseable MUL feeding HADAMARD
+        // (e.g. ROPE -> MUL(qsa_q_scale) -> RESHAPE -> HADAMARD).
+        if (op == GGML_OP_RESHAPE && node->view_src != nullptr && node->view_offs == 0 &&
+            node->view_src->op == GGML_OP_MUL &&
+            ggml_hexagon_tensor_is_fuseable(node->view_src) &&
+            (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+            ggml_node_get_use_count(graph, i) == 1) {
+            for (int j = i + 1; j < graph->n_nodes; ++j) {
+                const ggml_tensor * u = graph->nodes[j];
+                if (u->src[0] == node || u->src[1] == node || u->src[2] == node || u->view_src == node) {
+                    if (htp_is_hadamard(u) && u->src[1] == node) {
+                        ggml_hexagon_tensor_set_flags(node, HTP_TENSOR_FUSEABLE);
+                    }
+                    break;
+                }
+            }
+        }
+
+        // Single-use non-output HADAMARD feeding SET_ROWS / CPY(F16) / MUL(GLU_SIGMOID)
+        // through up to 3 single-use non-output zero-offset view hops (never HOST_PINNABLE).
+        if (htp_is_hadamard(node) && (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+            node->type == GGML_TYPE_F32 && node->view_src == nullptr &&
+            ggml_node_get_use_count(graph, i) == 1) {
+            const ggml_tensor * cur_t = node;
+            int cur_idx = i;
+            for (int hop = 0; hop < 4; ++hop) {
+                const ggml_tensor * next_t = nullptr;
+                int next_idx = -1;
+                for (int j = cur_idx + 1; j < graph->n_nodes; ++j) {
+                    const ggml_tensor * u = graph->nodes[j];
+                    if (u->src[0] == cur_t || u->src[1] == cur_t || u->src[2] == cur_t || u->view_src == cur_t) {
+                        next_t   = u;
+                        next_idx = j;
+                        break;
+                    }
+                }
+                if (!next_t) break;
+                if ((next_t->op == GGML_OP_VIEW || next_t->op == GGML_OP_RESHAPE || next_t->op == GGML_OP_PERMUTE) &&
+                    next_t->src[0] == cur_t && next_t->view_offs == 0 &&
+                    (next_t->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                    ggml_node_get_use_count(graph, next_idx) == 1) {
+                    cur_t   = next_t;
+                    cur_idx = next_idx;
+                    continue;
+                }
+                if ((next_t->op == GGML_OP_SET_ROWS && next_t->src[0] == cur_t) ||
+                    (next_t->op == GGML_OP_CPY && next_t->src[0] == cur_t && next_t->type == GGML_TYPE_F16) ||
+                    (next_t->op == GGML_OP_MUL && (next_t->src[0] == cur_t || next_t->src[1] == cur_t))) {
+                    ggml_hexagon_tensor_set_flags(node, HTP_TENSOR_FUSEABLE);
+                }
+                break;
             }
         }
 
@@ -3256,6 +3316,7 @@ bool htp_fusion_try_fuse_cont_glu_sigmoid(
     kparams.n_hvx            = n_hvx;
     kparams.vtcm_row_per_hvx = L.vtcm_row_per_hvx;
     kparams.vtcm_size        = (uint32_t) L.total_bytes;
+    kparams.src1_hadamard_n  = glu.kparams<htp_glu_kernel_params>()->src1_hadamard_n;
 
     int32_t variant = HTP_GLU_VARIANT_NONE;
 
@@ -3322,6 +3383,99 @@ bool htp_fusion_try_fuse_cont_glu_sigmoid(
         glu.fused.push_back(cont_op.node);
     }
     rm_idx = (unsigned int) idx_cont;
+    return true;
+}
+
+// Fuse HADAMARD(src1) + GLU_SIGMOID(gate, hadamard_out) into a single HTP_OP_GLU_SIGMOID
+// applying the in-VTCM block FWHT on src1 before sigmoid(gate) * src1.
+bool htp_fusion_try_fuse_hadamard_glu_sigmoid(
+        const struct ggml_hexagon_session * sess,
+        struct htp_opnode * ops,
+        unsigned int n_ops,
+        const uint32_t * op_flags,
+        unsigned int & rm_idx) {
+    if (!htp_fuse_attn_rope_enabled() ||
+        !htp_fusion_enabled(HTP_FUSE_ROPE_HADAMARD) ||
+        !htp_fusion_enabled(HTP_FUSE_UNARY_MUL_GLU)) return false;
+    if (htp_session_mdev_count(sess) > 1) return false;
+    if (n_ops < 2) return false;
+
+    htp_opnode & glu = ops[n_ops - 1];
+    if (glu.opcode != HTP_OP_GLU_SIGMOID || op_flags[n_ops - 1] != 0) return false;
+    if (glu.params[15] != HTP_GLU_VARIANT_NONE && glu.params[15] != HTP_GLU_VARIANT_STRIDED_3D) return false;
+    if (glu.inputs.size() != 2 || glu.outputs.size() != 1) return false;
+    if (glu.node && strstr(glu.node->name, "/q4_nf") != nullptr) return false;
+
+    const auto * glu_kp = glu.kparams<htp_glu_kernel_params>();
+    if (glu_kp->src1_hadamard_n != 0u) return false;
+
+    const ggml_tensor * glu_src0 = glu.inputs[0];
+    const ggml_tensor * glu_src1 = glu.inputs[1];
+    const ggml_tensor * dst      = glu.outputs[0];
+    if (!glu_src0 || !glu_src1 || !dst) return false;
+    if (glu_src0->type != GGML_TYPE_F32 || glu_src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!ggml_is_contiguous(glu_src1) || !ggml_is_contiguous(dst)) return false;
+
+    int idx_had = -1;
+    const unsigned int min_scan = n_ops > 16u ? (n_ops - 16u) : 0u;
+    for (int j = (int) n_ops - 2; j >= (int) min_scan; --j) {
+        const htp_opnode & cand = ops[j];
+        if (cand.opcode != HTP_OP_HADAMARD || op_flags[j] != 0 || !cand.fused.empty()) continue;
+        if (!cand.node || !htp_is_hadamard(cand.node)) continue;
+        if (cand.inputs.size() != 1 || cand.outputs.size() != 1) continue;
+        if (strstr(cand.node->name, "/q4_nf") != nullptr) continue;
+        const ggml_tensor * had_out = cand.outputs[0];
+        if (!had_out || !ggml_hexagon_tensor_is_fuseable(had_out)) continue;
+        if (htp_same_tensor_data(had_out, glu_src1)) {
+            idx_had = j;
+            break;
+        }
+    }
+    if (idx_had < 0) return false;
+
+    const htp_opnode  & had_op  = ops[idx_had];
+    const ggml_tensor * had_in  = had_op.inputs[0];
+    const ggml_tensor * had_out = had_op.outputs[0];
+    if (!had_in || !had_out || !had_op.node->src[0]) return false;
+    if (had_in->type != GGML_TYPE_F32 || had_out->type != GGML_TYPE_F32) return false;
+    if (!ggml_is_contiguous(had_in) || !ggml_is_contiguous(had_out)) return false;
+    if (ggml_nelements(had_in) != ggml_nelements(glu_src1)) return false;
+
+    const uint32_t had_n = (uint32_t) had_op.node->src[0]->ne[0];
+    if (had_n < 32u || (had_n & (had_n - 1u)) != 0u) return false;
+    if ((uint32_t) had_in->ne[0] != had_n) return false;
+    if ((glu_src1->ne[0] & 31) != 0 || (glu_src1->ne[0] % (int64_t) had_n) != 0) return false;
+
+    for (unsigned int m = (unsigned int) idx_had + 1u; m < n_ops - 1u; ++m) {
+        for (const auto * in : ops[m].inputs) {
+            if (in && htp_tensors_overlap(in, had_out)) return false;
+        }
+        for (const auto * out : ops[m].outputs) {
+            if (out && (htp_tensors_overlap(out, had_out) || htp_tensors_overlap(out, had_in))) {
+                return false;
+            }
+        }
+    }
+    ggml_tensor src1_v = *glu_src1;
+    src1_v.data      = had_in->data;
+    src1_v.buffer    = had_in->buffer;
+    src1_v.view_src  = had_in->view_src;
+    src1_v.view_offs = had_in->view_offs;
+    src1_v.extra     = (void *) (uintptr_t) (ggml_hexagon_tensor_get_flags(had_in) & ~(HTP_TENSOR_FUSEABLE | HTP_TENSOR_HOST_PINNABLE));
+
+    if (htp_tensors_overlap(glu_src0, had_out) || htp_inplace_overlap_unsafe(dst, &src1_v)) {
+        return false;
+    }
+
+    struct htp_glu_kernel_params new_kp = *glu_kp;
+    new_kp.src1_hadamard_n = had_n;
+
+    glu.inputs[1] = glu.add_dummy(src1_v);
+    glu.set_kparams(new_kp);
+    glu.fused.push_back(had_op.node);
+    rm_idx = (unsigned int) idx_had;
     return true;
 }
 
@@ -3407,7 +3561,7 @@ static bool fuse_rope_set_rows(const ggml_hexagon_session * sess, htp_opnode & p
     if (prev.inputs.size() + 1u > HTP_OP_MAX_INPUTS) return false;
 
     const auto * prev_kp = prev.kparams<htp_rope_kernel_params>();
-    if ((prev_kp->fuse_flags & (HTP_ROPE_FUSE_SET_ROWS | HTP_ROPE_FUSE_PERMUTE_F16)) != 0u) return false;
+    if ((prev_kp->fuse_flags & (HTP_ROPE_FUSE_SET_ROWS | HTP_ROPE_FUSE_PERMUTE_F16 | HTP_ROPE_FUSE_POST_SCALE)) != 0u) return false;
 
     const ggml_tensor * rope_out = prev.outputs[0];
     const ggml_tensor * sr_src0  = cur.inputs[0];
@@ -3492,7 +3646,7 @@ static bool fuse_rope_permute_f16(const ggml_hexagon_session * sess, htp_opnode 
     if (!cur.fused.empty()) return false;
 
     const auto * prev_kp = prev.kparams<htp_rope_kernel_params>();
-    if ((prev_kp->fuse_flags & (HTP_ROPE_FUSE_SET_ROWS | HTP_ROPE_FUSE_PERMUTE_F16)) != 0u) return false;
+    if ((prev_kp->fuse_flags & (HTP_ROPE_FUSE_SET_ROWS | HTP_ROPE_FUSE_PERMUTE_F16 | HTP_ROPE_FUSE_POST_SCALE)) != 0u) return false;
 
     const ggml_tensor * src0     = prev.inputs[0];
     const ggml_tensor * rope_out = prev.outputs[0];
@@ -3502,7 +3656,8 @@ static bool fuse_rope_permute_f16(const ggml_hexagon_session * sess, htp_opnode 
 
     if (!ggml_hexagon_tensor_is_fuseable(rope_out)) return false;
     if (src0->type != GGML_TYPE_F32 || rope_out->type != GGML_TYPE_F32 || !ggml_is_contiguous(rope_out) || rope_out->ne[3] != 1) return false;
-    if (cpy_src->op != GGML_OP_PERMUTE || cpy_src->view_src != rope_out || cpy_src->view_offs != 0) return false;
+    if (cpy_src->op != GGML_OP_PERMUTE || cpy_src->view_src == nullptr ||
+        !htp_same_tensor_data(cpy_src->view_src, rope_out) || cpy_src->view_offs != 0) return false;
     if (cpy_src->type != GGML_TYPE_F32 || cpy_dst->type != GGML_TYPE_F16) return false;
 
     const int64_t D = rope_out->ne[0];
@@ -3533,7 +3688,8 @@ static bool fuse_rope_permute_f16(const ggml_hexagon_session * sess, htp_opnode 
     }
 
     const bool has_rms = (prev_kp->fuse_flags & HTP_ROPE_FUSE_RMS_NORM_MUL) != 0u;
-    if (has_rms && (D & 31) != 0) return false;
+    const bool has_had = (prev_kp->fuse_flags & HTP_ROPE_FUSE_HADAMARD) != 0u;
+    if ((has_rms || has_had) && (D & 31) != 0) return false;
 
     const bool has_ff = (prev_kp->fuse_flags == 0u)
                             ? (prev.inputs.size() >= 3 && prev.inputs[2] != nullptr)
@@ -3561,6 +3717,184 @@ static bool fuse_rope_permute_f16(const ggml_hexagon_session * sess, htp_opnode 
     if (cur.node) {
         prev.fused.push_back(cur.node);
     }
+    prev.set_kparams(new_kp);
+    return true;
+}
+
+// Fuse [RMS_NORM_MUL +] ROPE + MUL(post_scale [D, H, 1, 1]) into HTP_OP_ROPE (e.g. DSpine QSA q_scale).
+static bool fuse_rope_post_scale(const ggml_hexagon_session * sess, htp_opnode & prev, const htp_opnode & cur) {
+    if (prev.opcode != HTP_OP_ROPE || cur.opcode != HTP_OP_MUL) return false;
+    if (prev.outputs.size() != 1 || cur.inputs.size() != 2 || cur.outputs.size() != 1) return false;
+    if (prev.inputs.size() + 1u > HTP_OP_MAX_INPUTS) return false;
+
+    const auto * prev_kp = prev.kparams<htp_rope_kernel_params>();
+    if ((prev_kp->fuse_flags & (HTP_ROPE_FUSE_SET_ROWS | HTP_ROPE_FUSE_PERMUTE_F16 |
+                                HTP_ROPE_FUSE_POST_SCALE | HTP_ROPE_FUSE_HADAMARD)) != 0u) return false;
+
+    const ggml_tensor * rope_out = prev.outputs[0];
+    const ggml_tensor * dst      = cur.outputs[0];
+    if (!rope_out || !dst || !ggml_hexagon_tensor_is_fuseable(rope_out)) return false;
+
+    const ggml_tensor * weight = nullptr;
+    if (cur.inputs[0] == rope_out) {
+        weight = cur.inputs[1];
+    } else if (cur.inputs[1] == rope_out) {
+        weight = cur.inputs[0];
+    } else {
+        return false;
+    }
+    if (!weight || rope_out->type != GGML_TYPE_F32 || weight->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!ggml_are_same_shape(rope_out, dst) || (rope_out->ne[0] & 31) != 0) return false;
+    if (weight->ne[0] != rope_out->ne[0] || weight->ne[1] != rope_out->ne[1] ||
+        weight->ne[2] != 1 || weight->ne[3] != 1 || !ggml_is_contiguous(weight)) {
+        return false;
+    }
+
+    if (htp_inplace_overlap_unsafe(dst, prev.inputs[0]) || htp_tensors_overlap(dst, weight)) return false;
+    for (size_t i = 1; i < prev.inputs.size(); ++i) {
+        if (prev.inputs[i] && htp_tensors_overlap(dst, prev.inputs[i])) return false;
+    }
+
+    const bool     has_rms = (prev_kp->fuse_flags & HTP_ROPE_FUSE_RMS_NORM_MUL) != 0u;
+    const bool     has_ff  = (prev_kp->fuse_flags == 0u)
+                                 ? (prev.inputs.size() >= 3 && prev.inputs[2] != nullptr)
+                                 : ((prev_kp->fuse_flags & HTP_ROPE_FUSE_HAS_FF) != 0u);
+    const uint32_t n_ff    = (has_ff && prev.inputs.size() >= 3 && prev.inputs[2])
+                                 ? (uint32_t) prev.inputs[2]->ne[0] : 0u;
+    const size_t   ps_bytes = (size_t) rope_out->ne[0] * (size_t) rope_out->ne[1] * sizeof(float);
+
+    struct htp_rope_vtcm_layout layout;
+    htp_rope_vtcm_layout_build_ex2(&layout, (uint32_t) rope_out->ne[0], prev_kp->n_hvx, n_ff, has_rms, ps_bytes);
+    if (layout.total_bytes > htp_session_vtcm_size(sess)) {
+        return false;
+    }
+
+    htp_rope_kernel_params new_kp = *prev_kp;
+    new_kp.vtcm_size       = (uint32_t) layout.total_bytes;
+    new_kp.fuse_flags     |= HTP_ROPE_FUSE_POST_SCALE | (has_ff ? HTP_ROPE_FUSE_HAS_FF : 0u);
+    new_kp.post_scale_slot = (uint8_t) prev.inputs.size();
+
+    prev.inputs.push_back(weight);
+    prev.outputs = { dst };
+    if (cur.node) {
+        prev.fused.push_back(cur.node);
+    }
+    prev.set_kparams(new_kp);
+    return true;
+}
+
+// Fuse [RMS_NORM_MUL +] ROPE [+ POST_SCALE] + HADAMARD into HTP_OP_ROPE (in-VTCM block FWHT epilogue).
+static bool fuse_rope_hadamard(const ggml_hexagon_session * sess, htp_opnode & prev, const htp_opnode & cur) {
+    GGML_UNUSED(sess);
+    if (prev.opcode != HTP_OP_ROPE || cur.opcode != HTP_OP_HADAMARD) return false;
+    if (prev.outputs.size() != 1 || cur.inputs.size() != 1 || cur.outputs.size() != 1 || !cur.node || !cur.node->src[0]) {
+        return false;
+    }
+
+    const auto * prev_kp = prev.kparams<htp_rope_kernel_params>();
+    if ((prev_kp->fuse_flags & (HTP_ROPE_FUSE_SET_ROWS | HTP_ROPE_FUSE_PERMUTE_F16 | HTP_ROPE_FUSE_HADAMARD)) != 0u) {
+        return false;
+    }
+
+    const ggml_tensor * rope_out = prev.outputs[0];
+    const ggml_tensor * had_in   = cur.inputs[0];
+    const ggml_tensor * had_out  = cur.outputs[0];
+    if (!rope_out || !had_in || !had_out || !ggml_hexagon_tensor_is_fuseable(rope_out)) return false;
+
+    if (had_in != rope_out) {
+        if (had_in->op != GGML_OP_RESHAPE || had_in->view_src != rope_out || had_in->view_offs != 0 ||
+            !ggml_hexagon_tensor_is_fuseable(had_in)) {
+            return false;
+        }
+    }
+    if (rope_out->type != GGML_TYPE_F32 || had_in->type != GGML_TYPE_F32 || had_out->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!ggml_is_contiguous(rope_out) || !ggml_is_contiguous(had_in) || !ggml_is_contiguous(had_out)) return false;
+    if (ggml_nelements(rope_out) != ggml_nelements(had_out)) return false;
+
+    const uint32_t had_n = (uint32_t) cur.node->src[0]->ne[0];
+    if (had_n < 32u || (had_n & (had_n - 1u)) != 0u || (uint32_t) had_in->ne[0] != had_n) return false;
+    if ((rope_out->ne[0] & 31) != 0 || (rope_out->ne[0] % (int64_t) had_n) != 0) return false;
+
+    ggml_tensor dst_v = *rope_out;
+    dst_v.data      = had_out->data;
+    dst_v.buffer    = had_out->buffer;
+    dst_v.view_src  = had_out->view_src;
+    dst_v.view_offs = had_out->view_offs;
+    dst_v.extra     = had_out->extra;
+
+    if (htp_inplace_overlap_unsafe(&dst_v, prev.inputs[0])) return false;
+    for (size_t i = 1; i < prev.inputs.size(); ++i) {
+        if (prev.inputs[i] && htp_tensors_overlap(&dst_v, prev.inputs[i])) return false;
+    }
+
+    const bool has_ff = (prev_kp->fuse_flags == 0u)
+                            ? (prev.inputs.size() >= 3 && prev.inputs[2] != nullptr)
+                            : ((prev_kp->fuse_flags & HTP_ROPE_FUSE_HAS_FF) != 0u);
+
+    htp_rope_kernel_params new_kp = *prev_kp;
+    new_kp.fuse_flags |= HTP_ROPE_FUSE_HADAMARD | (has_ff ? HTP_ROPE_FUSE_HAS_FF : 0u);
+    new_kp.hadamard_n  = had_n;
+
+    prev.outputs = { prev.add_dummy(dst_v) };
+    prev.fused.push_back(cur.node);
+    prev.set_kparams(new_kp);
+    return true;
+}
+
+// Fuse HADAMARD + [RESHAPE/PERMUTE] + CPY(F32->F16) into a single HTP_OP_CPY with in-VTCM block FWHT.
+static bool fuse_hadamard_cpy_f16(const ggml_hexagon_session * sess, htp_opnode & prev, const htp_opnode & cur) {
+    GGML_UNUSED(sess);
+    if (prev.opcode != HTP_OP_HADAMARD || cur.opcode != HTP_OP_CPY) return false;
+    if (!prev.node || !htp_is_hadamard(prev.node) || !prev.node->src[0] || !cur.fused.empty()) return false;
+    if (prev.inputs.size() != 1 || prev.outputs.size() != 1 || cur.inputs.size() < 1 || cur.outputs.size() != 1) {
+        return false;
+    }
+
+    const auto * cur_kp = cur.kparams<htp_copy_kernel_params>();
+    if (cur_kp->kernel_type != HTP_COPY_KERNEL_SAMESHAPE_CONVERT || cur_kp->u.convert.hadamard_n != 0u) return false;
+
+    const ggml_tensor * had_in  = prev.inputs[0];
+    const ggml_tensor * had_out = prev.outputs[0];
+    const ggml_tensor * cpy_src = cur.inputs[0];
+    const ggml_tensor * cpy_dst = cur.outputs[0];
+    if (!had_in || !had_out || !cpy_src || !cpy_dst) return false;
+    if (!ggml_hexagon_tensor_is_fuseable(had_out)) return false;
+    if (had_in->type != GGML_TYPE_F32 || had_out->type != GGML_TYPE_F32 ||
+        cpy_src->type != GGML_TYPE_F32 || cpy_dst->type != GGML_TYPE_F16) {
+        return false;
+    }
+    if (!ggml_is_contiguous(had_in) || !ggml_is_contiguous(had_out)) return false;
+    if (ggml_nelements(had_in) != ggml_nelements(cpy_src)) return false;
+    if (cpy_src->view_offs != 0 || !htp_same_tensor_data(cpy_src, had_out)) return false;
+
+    const uint32_t had_n = (uint32_t) prev.node->src[0]->ne[0];
+    if (had_n < 32u || (had_n & (had_n - 1u)) != 0u || (uint32_t) had_in->ne[0] != had_n) return false;
+    if (cpy_src->nb[0] != sizeof(float) || (cpy_src->ne[0] & 31) != 0 || (cpy_src->ne[0] % (int64_t) had_n) != 0) {
+        return false;
+    }
+    if (htp_tensors_overlap(cpy_dst, had_in)) return false;
+
+    ggml_tensor src_v = *cpy_src;
+    src_v.data      = had_in->data;
+    src_v.buffer    = had_in->buffer;
+    src_v.view_src  = had_in->view_src;
+    src_v.view_offs = had_in->view_offs;
+    src_v.extra     = (void *) (uintptr_t) (ggml_hexagon_tensor_get_flags(had_in) & ~(HTP_TENSOR_FUSEABLE | HTP_TENSOR_HOST_PINNABLE));
+
+    htp_copy_kernel_params new_kp = *cur_kp;
+    new_kp.u.convert.hadamard_n = had_n;
+
+    const ggml_tensor * had_node = prev.node;
+    prev.opcode = HTP_OP_CPY;
+    prev.node   = cur.node;
+    memcpy(prev.params, cur.params, sizeof(prev.params));
+    prev.inputs  = { prev.add_dummy(src_v) };
+    prev.outputs = { cpy_dst };
+    prev.fused.push_back(had_node);
     prev.set_kparams(new_kp);
     return true;
 }
@@ -8601,7 +8935,9 @@ bool htp_fusion_try_fuse(const struct ggml_hexagon_session * sess, struct htp_op
                    (htp_fusion_enabled(HTP_FUSE_RMS_NORM_MUL)   && fuse_norm_mul(sess, prev, cur))       ||
                    (htp_fusion_enabled(HTP_FUSE_UNARY_MUL_GLU)  && fuse_unary_mul_glu(sess, prev, cur))  ||
                    (htp_fusion_enabled(HTP_FUSE_MUL_MUL_SCALAR) && fuse_mul_mul_scalar(sess, prev, cur)) ||
-                   (htp_fusion_enabled(HTP_FUSE_BINARY_NX)      && fuse_binary_nx(sess, prev, cur));
+                   (htp_fusion_enabled(HTP_FUSE_BINARY_NX)      && fuse_binary_nx(sess, prev, cur))      ||
+                   (htp_fuse_attn_rope_enabled() && htp_fusion_enabled(HTP_FUSE_ROPE_HADAMARD) &&
+                    fuse_rope_post_scale(sess, prev, cur));
         case HTP_OP_SUB:
             return htp_fusion_enabled(HTP_FUSE_BINARY_NX) && fuse_binary_nx(sess, prev, cur);
         case HTP_OP_DIV:
@@ -8626,6 +8962,9 @@ bool htp_fusion_try_fuse(const struct ggml_hexagon_session * sess, struct htp_op
             return htp_fusion_try_fuse_nx_swiglu(sess, prev, cur);
         case HTP_OP_ROPE:
             return htp_fuse_attn_rope_enabled() && fuse_rms_norm_mul_rope(sess, prev, cur);
+        case HTP_OP_HADAMARD:
+            return htp_fuse_attn_rope_enabled() && htp_fusion_enabled(HTP_FUSE_ROPE_HADAMARD) &&
+                   fuse_rope_hadamard(sess, prev, cur);
         case HTP_OP_SET_ROWS:
             return htp_fuse_attn_rope_enabled() && fuse_rope_set_rows(sess, prev, cur);
         case HTP_OP_SSM_CONV:
@@ -8639,6 +8978,8 @@ bool htp_fusion_try_fuse(const struct ggml_hexagon_session * sess, struct htp_op
         case HTP_OP_CPY:
             return (htp_fuse_attn_rope_enabled() && htp_fusion_enabled(HTP_FUSE_ROPE_PERMUTE_F16) &&
                     fuse_rope_permute_f16(sess, prev, cur)) ||
+                   (htp_fuse_attn_rope_enabled() && htp_fusion_enabled(HTP_FUSE_ROPE_HADAMARD) &&
+                    fuse_hadamard_cpy_f16(sess, prev, cur)) ||
                    (htp_fusion_enabled(HTP_FUSE_CONCAT_COPY) && fuse_concat_copy(sess, prev, cur)) ||
                    (htp_fusion_enabled(HTP_FUSE_CONCAT_COPY) && fuse_topk_multi_copy(sess, prev, cur)) ||
                    (htp_fusion_enabled(HTP_FUSE_QSA_LONGCTX) && fuse_topk_copy(sess, prev, cur)) ||
