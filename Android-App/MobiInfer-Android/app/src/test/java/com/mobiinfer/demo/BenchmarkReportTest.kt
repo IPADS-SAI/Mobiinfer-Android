@@ -307,4 +307,32 @@ class BenchmarkReportTest {
         assertTrue(unloadedEngine.thinkingHistory.isEmpty())
         assertEquals(0, unloadedEngine.clearCount)
     }
+
+    @Test
+    fun classifySpeculativeLabelChecksDFlashSpineAndDSpineBeforeDFlash() {
+        assertEquals(
+            "DFlashSpine",
+            BenchmarkRunner.classifySpeculativeLabel("models/Qwen4-35B-A3B-DFlashSpine-IQ2.gguf")
+        )
+        assertEquals(
+            "DFlashSpine",
+            BenchmarkRunner.classifySpeculativeLabel("models/Qwen4-35B-A3B-DFlashSpine-IQ4.gguf")
+        )
+        assertEquals(
+            "DSpine2",
+            BenchmarkRunner.classifySpeculativeLabel("models/Qwen4-35B-A3B-DSpine2-b8.gguf")
+        )
+        assertEquals(
+            "DFlash2",
+            BenchmarkRunner.classifySpeculativeLabel("models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf")
+        )
+        assertEquals(
+            "DSpark",
+            BenchmarkRunner.classifySpeculativeLabel("models/foo-DSpark.gguf")
+        )
+        assertEquals(
+            "Draft",
+            BenchmarkRunner.classifySpeculativeLabel("models/custom-draft.gguf")
+        )
+    }
 }
