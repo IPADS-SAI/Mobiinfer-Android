@@ -1527,7 +1527,8 @@ Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_pa
         try {
             DenseRuntimeOptions dense_opts{};
             if (dense_server_first) {
-                dense_opts.backend_code = runtime_backend_code(active_backend);
+                dense_opts.backend_code = mobiinfer::normalize_dense_backend_code(
+                    runtime_backend_code(active_backend));
                 dense_opts.n_gpu_layers = model_params.n_gpu_layers;
                 dense_opts.no_host      = model_params.no_host;
                 dense_opts.pure_mmap    = (model_params.load_mode == LLAMA_LOAD_MODE_MMAP);

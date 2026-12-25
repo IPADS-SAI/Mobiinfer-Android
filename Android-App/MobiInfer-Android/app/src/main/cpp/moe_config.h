@@ -6,12 +6,14 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace mobiinfer {
@@ -653,6 +655,24 @@ inline bool resolve_dense_server_first_enabled(
         return true;
     }
     return kotlin_opt_in;
+}
+
+// Normalize JNI / CLI backend identifiers (e.g. "NPU_HEXAGON", "GPU_VULKAN",
+// "CPU", or "hexagon" / "htp" / "vulkan" / "cpu") to the canonical dense
+// MoeRuntime backend code ("hexagon", "vulkan", or "cpu").
+inline std::string normalize_dense_backend_code(std::string_view code) {
+    std::string low;
+    low.reserve(code.size());
+    for (unsigned char c : code) {
+        low.push_back(static_cast<char>(std::tolower(c)));
+    }
+    if (low == "npu_hexagon" || low == "hexagon" || low == "htp") {
+        return "hexagon";
+    }
+    if (low == "gpu_vulkan" || low == "vulkan") {
+        return "vulkan";
+    }
+    return "cpu";
 }
 
 } // namespace mobiinfer
