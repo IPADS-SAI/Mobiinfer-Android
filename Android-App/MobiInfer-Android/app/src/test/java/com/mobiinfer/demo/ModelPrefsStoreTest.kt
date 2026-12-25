@@ -621,6 +621,7 @@ class ModelPrefsStoreTest {
             "processUserPrompt" to listOf(String::class.java, Int::class.javaPrimitiveType),
             "generateNextToken" to emptyList(),
             "prefillImage" to listOf(ByteArray::class.java, Int::class.javaPrimitiveType),
+            "prefillImageRgb" to listOf(ByteArray::class.java, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType),
             "restoreHistory" to listOf(Array<String>::class.java, Array<String>::class.java, IntArray::class.java, Array<ByteArray>::class.java),
             "resetPerformanceStatsNative" to emptyList(),
             "startLocalApiNative" to listOf(Int::class.javaPrimitiveType, String::class.java),

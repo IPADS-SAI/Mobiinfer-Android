@@ -2783,6 +2783,82 @@ Java_com_mobiinfer_demo_LlamaEngine_chatTemplateNative(
         [](const char * msg) { LOGe("chatTemplateNative threw: %s", msg); });
 }
 
+static jint prefill_image_bitmap(mtmd_bitmap * bitmap, const char * caller) {
+    if (!bitmap) {
+        LOGe("%s: null bitmap", caller);
+        return 3;
+    }
+
+    mtmd_input_text text;
+    // 4.7's image embeddings belong inside the user turn, before its text.
+    // Keep the turn open until processUserPrompt appends the question.
+    const std::string image_prompt =
+        std::string(g_moe && !g_image_prefilled ? "<|im_start|>user\n" : "") + mtmd_default_marker();
+    text.text = image_prompt.c_str();
+    text.add_special = current_position == 0;
+    text.parse_special = true;
+
+    mtmd_input_chunks * chunks = mtmd_input_chunks_init();
+    const mtmd_bitmap * bitmaps_cptr[] = { bitmap };
+    int32_t res = mtmd_tokenize(g_ctx_vision, chunks, &text,
+                                bitmaps_cptr, 1);
+
+    mtmd_bitmap_free(bitmap);
+
+    if (res != 0) {
+        LOGe("%s: mtmd_tokenize failed with code %d", caller, res);
+        mtmd_input_chunks_free(chunks);
+        return 4;
+    }
+
+    // Tight-VMEM parts (Hexagon v73/v75) only get n_ctx=2048.  The text path
+    // guards against overrunning it with shift_context() inside
+    // decode_tokens_in_batches(), but the vision path calls
+    // mtmd_helper_eval_chunks() directly: a second image in the same
+    // conversation reuses M-RoPE positions that are already occupied in the
+    // KV cache and llama_decode() fails with "failed to find a memory slot
+    // for batch of size 256" (the turn is then silently dropped by the UI).
+    // Reclaim the conversation KV, keeping the system prompt, so every
+    // vision turn starts from a clean position range.
+    const bool tight_vmem = tight_htp_vmem();
+    auto reclaim_vision_context = [&]() {
+        LOGi("%s: reclaiming vision KV: position %d -> %d (n_ctx=%d)",
+             caller, (int) current_position, (int) system_prompt_position, g_n_ctx);
+        llama_memory_seq_rm(llama_get_memory(g_context), 0,
+                            system_prompt_position, -1);
+        current_position = system_prompt_position;
+    };
+    if (tight_vmem && current_position > system_prompt_position + 1) {
+        reclaim_vision_context();
+    }
+
+    llama_pos new_n_past;
+    bool eval_failed = mtmd_helper_eval_chunks(g_ctx_vision, g_context, chunks,
+                                               current_position, 0, g_batch_size,
+                                               false, &new_n_past);
+    if (eval_failed && tight_vmem) {
+        // Fallback for any position conflict the pre-check could not predict.
+        LOGw("%s: image eval failed; retrying once after a full KV reclaim", caller);
+        reclaim_vision_context();
+        eval_failed = mtmd_helper_eval_chunks(g_ctx_vision, g_context, chunks,
+                                              current_position, 0, g_batch_size,
+                                              false, &new_n_past);
+    }
+    if (eval_failed) {
+        LOGe("%s: mtmd_helper_eval_chunks failed!", caller);
+        mtmd_input_chunks_free(chunks);
+        return 5;
+    }
+
+    current_position = new_n_past;
+    mtmd_input_chunks_free(chunks);
+    g_image_prefilled = true;
+    g_vision_mode = true;
+
+    LOGi("%s: Image prefilled, current_position: %d", caller, current_position);
+    return 0;
+}
+
 extern "C"
 JNIEXPORT jint JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_prefillImage(
@@ -2836,77 +2912,76 @@ Java_com_mobiinfer_demo_LlamaEngine_prefillImage(
                 return 3;
             }
 
-            mtmd_input_text text;
-            // 4.7's image embeddings belong inside the user turn, before its text.
-            // Keep the turn open until processUserPrompt appends the question.
-            const std::string image_prompt =
-                std::string(g_moe && !g_image_prefilled ? "<|im_start|>user\n" : "") + mtmd_default_marker();
-            text.text = image_prompt.c_str();
-            text.add_special = current_position == 0;
-            text.parse_special = true;
-
-            mtmd_input_chunks * chunks = mtmd_input_chunks_init();
-            const mtmd_bitmap * bitmaps_cptr[] = { bitmap };
-            int32_t res = mtmd_tokenize(g_ctx_vision, chunks, &text,
-                                        bitmaps_cptr, 1);
-
-            mtmd_bitmap_free(bitmap);
-
-            if (res != 0) {
-                LOGe("prefillImage: mtmd_tokenize failed with code %d", res);
-                mtmd_input_chunks_free(chunks);
-                return 4;
-            }
-
-            // Tight-VMEM parts (Hexagon v73/v75) only get n_ctx=2048.  The text path
-            // guards against overrunning it with shift_context() inside
-            // decode_tokens_in_batches(), but the vision path calls
-            // mtmd_helper_eval_chunks() directly: a second image in the same
-            // conversation reuses M-RoPE positions that are already occupied in the
-            // KV cache and llama_decode() fails with "failed to find a memory slot
-            // for batch of size 256" (the turn is then silently dropped by the UI).
-            // Reclaim the conversation KV, keeping the system prompt, so every
-            // vision turn starts from a clean position range.
-            const bool tight_vmem = tight_htp_vmem();
-            auto reclaim_vision_context = [&]() {
-                LOGi("prefillImage: reclaiming vision KV: position %d -> %d (n_ctx=%d)",
-                     (int) current_position, (int) system_prompt_position, g_n_ctx);
-                llama_memory_seq_rm(llama_get_memory(g_context), 0,
-                                    system_prompt_position, -1);
-                current_position = system_prompt_position;
-            };
-            if (tight_vmem && current_position > system_prompt_position + 1) {
-                reclaim_vision_context();
-            }
-
-            llama_pos new_n_past;
-            bool eval_failed = mtmd_helper_eval_chunks(g_ctx_vision, g_context, chunks,
-                                                       current_position, 0, g_batch_size,
-                                                       false, &new_n_past);
-            if (eval_failed && tight_vmem) {
-                // Fallback for any position conflict the pre-check could not predict.
-                LOGw("prefillImage: image eval failed; retrying once after a full KV reclaim");
-                reclaim_vision_context();
-                eval_failed = mtmd_helper_eval_chunks(g_ctx_vision, g_context, chunks,
-                                                      current_position, 0, g_batch_size,
-                                                      false, &new_n_past);
-            }
-            if (eval_failed) {
-                LOGe("prefillImage: mtmd_helper_eval_chunks failed!");
-                mtmd_input_chunks_free(chunks);
-                return 5;
-            }
-
-            current_position = new_n_past;
-            mtmd_input_chunks_free(chunks);
-            g_image_prefilled = true;
-            g_vision_mode = true;
-
-            LOGi("prefillImage: Image prefilled, current_position: %d", current_position);
-            return 0;
+            return prefill_image_bitmap(bitmap, "prefillImage");
         },
         static_cast<jint>(2),
         [](const char * msg) { LOGe("prefillImage threw: %s", msg); });
+}
+
+extern "C"
+JNIEXPORT jint JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_prefillImageRgb(
+        JNIEnv *env,
+        jobject /*unused*/,
+        jbyteArray jrgb_data,
+        jint jwidth,
+        jint jheight
+) {
+    return jni_guard::jni_catch_all_or_throw(
+        env,
+        [&]() -> jint {
+            if (!env || !jrgb_data || jwidth <= 0 || jheight <= 0) {
+                LOGe("prefillImageRgb: invalid arguments (w=%d h=%d)",
+                     static_cast<int>(jwidth), static_cast<int>(jheight));
+                return 2;
+            }
+            ScopedJniByteArrayElements rgb_bytes(env, jrgb_data, JNI_ABORT);
+            if (!rgb_bytes) {
+                LOGe("prefillImageRgb: Failed to get RGB data from Java");
+                return 2;
+            }
+            constexpr uint64_t kMaxRgbPixels = 256ULL * 1024ULL * 1024ULL;
+            const uint64_t pixels = static_cast<uint64_t>(jwidth) * static_cast<uint64_t>(jheight);
+            const uint64_t expected_bytes = pixels * 3ULL;
+            if (pixels == 0 || pixels > kMaxRgbPixels ||
+                rgb_bytes.length() < 0 ||
+                static_cast<uint64_t>(rgb_bytes.length()) < expected_bytes) {
+                LOGe("prefillImageRgb: buffer size %d too small for %dx%d RGB (%llu bytes)",
+                     static_cast<int>(rgb_bytes.length()),
+                     static_cast<int>(jwidth), static_cast<int>(jheight),
+                     static_cast<unsigned long long>(expected_bytes));
+                return 2;
+            }
+
+            if (g_moe_runtime) {
+                LOGe("prefillImageRgb: unsupported under embedded MoE runtime (requires encoded bytes)");
+                return 1;
+            }
+            if (!g_ctx_vision) {
+                LOGe("prefillImageRgb: mmproj not loaded!");
+                return 1;
+            }
+            if (!g_context) {
+                LOGe("prefillImageRgb: context not initialised!");
+                return 1;
+            }
+
+            auto * bitmap = mtmd_bitmap_init(
+                static_cast<uint32_t>(jwidth),
+                static_cast<uint32_t>(jheight),
+                reinterpret_cast<const unsigned char *>(rgb_bytes.data()));
+            rgb_bytes.release();
+
+            if (!bitmap) {
+                LOGe("prefillImageRgb: mtmd_bitmap_init failed for %dx%d",
+                     static_cast<int>(jwidth), static_cast<int>(jheight));
+                return 3;
+            }
+
+            return prefill_image_bitmap(bitmap, "prefillImageRgb");
+        },
+        static_cast<jint>(2),
+        [](const char * msg) { LOGe("prefillImageRgb threw: %s", msg); });
 }
 
 extern "C"

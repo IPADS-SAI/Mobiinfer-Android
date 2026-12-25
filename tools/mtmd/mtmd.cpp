@@ -800,6 +800,34 @@ void mtmd_set_image_token_limits(mtmd_context * ctx, int min_tokens, int max_tok
     clip_set_image_token_limits(ctx->ctx_v, min_tokens, max_tokens);
 }
 
+int64_t mtmd_get_image_max_pixels(const mtmd_context * ctx) {
+    if (!ctx) {
+        return 0;
+    }
+    std::lock_guard<std::recursive_mutex> lock(const_cast<std::recursive_mutex &>(ctx->preproc_mtx));
+    if (!ctx->ctx_v) {
+        return 0;
+    }
+    const auto * hp = clip_get_hparams(ctx->ctx_v);
+    if (!hp) {
+        return 0;
+    }
+    if (hp->image_max_pixels > 0) {
+        return static_cast<int64_t>(hp->image_max_pixels);
+    }
+    if (hp->image_size > 0) {
+        const int64_t tile_pixels = static_cast<int64_t>(hp->image_size) * static_cast<int64_t>(hp->image_size);
+        if (ctx->slice_tmpl != MTMD_SLICE_TMPL_NONE) {
+            const int slices = hp->custom_image_max_slice_nums > 0
+                ? hp->custom_image_max_slice_nums
+                : (hp->max_slice_nums > 0 ? hp->max_slice_nums : 9);
+            return tile_pixels * static_cast<int64_t>(slices);
+        }
+        return tile_pixels;
+    }
+    return 0;
+}
+
 struct mtmd_tokenizer {
     mtmd_context * ctx;
     std::vector<const mtmd_bitmap *> bitmaps;
