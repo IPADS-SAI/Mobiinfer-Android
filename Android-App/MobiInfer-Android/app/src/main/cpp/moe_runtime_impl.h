@@ -9,6 +9,7 @@
 #include "moe_kvsnap.h"
 #include "moe_pressure_bridge.h"
 #include "android_env_guard.h"
+#include "src/llama-ext.h"
 #include "src/llama-kv-snapshot-store.h"
 #include "src/llama-thread-affinity.h"
 #include "moe_memory.h"
@@ -394,6 +395,7 @@ struct MoeRuntime::Impl {
         fp.kv_type_k = ggml_type_name(params.cache_type_k);
         fp.kv_type_v = ggml_type_name(params.cache_type_v);
         fp.kv_paged = kv_paged_active;
+        llama_kv_attn_rot_dims(ctx, &fp.attn_rot_k, &fp.attn_rot_v);
         fp.system_prompt = sys_text;
         fp.chat_template_hash = mobiinfer::kvsnap_sha256_hex(tmpl_material);
         out_key = fp.compute_key();

@@ -2259,7 +2259,10 @@ public:
             bool    use_host_embd,
             bool    valid_prev_graph,
             int32_t qsa_rot_k_n,
-            int32_t qsa_rot_v_n)
+            int32_t qsa_rot_v_n,
+            uint64_t tgt_kv_gen,
+            uint64_t tgt_recr_gen,
+            uint32_t tgt_kv_alloc)
         : state(state),
           n_layer(n_layer),
           n_embd(n_embd),
@@ -2272,7 +2275,10 @@ public:
           use_host_embd(use_host_embd),
           valid_prev_graph(valid_prev_graph),
           qsa_rot_k_n(qsa_rot_k_n),
-          qsa_rot_v_n(qsa_rot_v_n) {}
+          qsa_rot_v_n(qsa_rot_v_n),
+          tgt_kv_gen(tgt_kv_gen),
+          tgt_recr_gen(tgt_recr_gen),
+          tgt_kv_alloc(tgt_kv_alloc) {}
 
     void set_input(const llama_ubatch * ubatch) override {
         GGML_UNUSED(ubatch);
@@ -2361,7 +2367,7 @@ public:
         }
 
         // Pre-mask 3-token GDN boundary activations on host so invalid boundary slots are exact 0.
-        if (t_gdn_bnd != nullptr) {
+        if (t_gdn_bnd != nullptr && t_gdn_bnd->buffer != nullptr) {
             buf_bnd.assign((size_t) (6 * n_embd), 0.0f);
             if (state->gdn_bnd_34.size() == (size_t) (3 * n_embd)) {
                 for (int t = 0; t < 3; ++t) {
@@ -2514,7 +2520,10 @@ public:
                params.dspine_has_gdn_state == has_gdn_state &&
                params.dspine_use_host_embd == use_host_embd &&
                params.dspine_qsa_rot_k_n   == qsa_rot_k_n &&
-               params.dspine_qsa_rot_v_n   == qsa_rot_v_n;
+               params.dspine_qsa_rot_v_n   == qsa_rot_v_n &&
+               params.dspine_tgt_kv_gen    == tgt_kv_gen &&
+               params.dspine_tgt_recr_gen  == tgt_recr_gen &&
+               params.dspine_tgt_kv_alloc  == tgt_kv_alloc;
     }
 
     const llama_dspine_step_state * state;
@@ -2528,8 +2537,11 @@ public:
     const bool    has_gdn_state;
     const bool    use_host_embd;
     const bool    valid_prev_graph;
-    const int32_t qsa_rot_k_n;
-    const int32_t qsa_rot_v_n;
+    const int32_t  qsa_rot_k_n;
+    const int32_t  qsa_rot_v_n;
+    const uint64_t tgt_kv_gen;
+    const uint64_t tgt_recr_gen;
+    const uint32_t tgt_kv_alloc;
 
     ggml_tensor * t_anc_tok    = nullptr; // I32 [1] (when !use_host_embd)
     ggml_tensor * t_raw_e_a    = nullptr; // F32 [n_embd, 1] (when use_host_embd)
@@ -2995,7 +3007,8 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
     // --- 0. Graph Inputs ---
     auto inp = std::make_unique<llm_graph_input_dspine>(
             &st, n_layer, H, B, qsa_n_kv, qsp_nh, tail_nh, use_ext, has_gdn, use_host_embd, valid_prev_graph,
-            params.dspine_qsa_rot_k_n, params.dspine_qsa_rot_v_n);
+            params.dspine_qsa_rot_k_n, params.dspine_qsa_rot_v_n,
+            params.dspine_tgt_kv_gen, params.dspine_tgt_recr_gen, params.dspine_tgt_kv_alloc);
 
     if (use_host_embd) {
         inp->t_raw_e_a = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, H, 1);
@@ -4454,6 +4467,9 @@ int32_t llama_context::dspine_draft_step(
         st.gdn_cell      = 0;
         st.qsa_rot_k_n   = 0;
         st.qsa_rot_v_n   = 0;
+        st.tgt_kv_gen    = 0;
+        st.tgt_recr_gen  = 0;
+        st.tgt_kv_alloc  = 0;
     } else {
         GGML_ASSERT(cparams.ctx_other != nullptr);
         // Ensure target deferred GDN state is flushed before reading s_l
@@ -4482,8 +4498,11 @@ int32_t llama_context::dspine_draft_step(
             st.active = false;
             return -1;
         }
-        st.qsa_rot_k_n = tgt_kv->get_attn_rot_k_n();
-        st.qsa_rot_v_n = tgt_kv->get_attn_rot_v_n();
+        st.qsa_rot_k_n  = tgt_kv->get_attn_rot_k_n();
+        st.qsa_rot_v_n  = tgt_kv->get_attn_rot_v_n();
+        st.tgt_kv_gen   = tgt_kv->get_storage_gen();
+        st.tgt_recr_gen = tgt_recr->buffer_generation();
+        st.tgt_kv_alloc = tgt_kv->get_kv_alloc_size();
 
         bool have_explicit_qsa = (inp->qsa_n_kv >= 0);
         for (int li = 0; have_explicit_qsa && li < n_layer; ++li) {

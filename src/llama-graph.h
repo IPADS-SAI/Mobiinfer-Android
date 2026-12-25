@@ -723,8 +723,11 @@ struct llm_graph_params {
     bool    dspine_has_gdn_state    = false;
     bool    dspine_gdn_from_snap    = false;
     int32_t dspine_qsa_fa_mode      = 0;
-    int32_t dspine_qsa_rot_k_n      = 0;
-    int32_t dspine_qsa_rot_v_n      = 0;
+    int32_t  dspine_qsa_rot_k_n      = 0;
+    int32_t  dspine_qsa_rot_v_n      = 0;
+    uint64_t dspine_tgt_kv_gen       = 0;
+    uint64_t dspine_tgt_recr_gen     = 0;
+    uint32_t dspine_tgt_kv_alloc     = 0;
     bool    dspine_has_core_cache   = false;
     bool    dspine_has_tok_embd_dev = false;
     bool    dspine_use_host_embd    = false;
@@ -869,6 +872,9 @@ struct llm_graph_params {
             dspine_qsa_fa_mode == other.dspine_qsa_fa_mode &&
             dspine_qsa_rot_k_n == other.dspine_qsa_rot_k_n &&
             dspine_qsa_rot_v_n == other.dspine_qsa_rot_v_n &&
+            dspine_tgt_kv_gen == other.dspine_tgt_kv_gen &&
+            dspine_tgt_recr_gen == other.dspine_tgt_recr_gen &&
+            dspine_tgt_kv_alloc == other.dspine_tgt_kv_alloc &&
             dspine_has_core_cache == other.dspine_has_core_cache &&
             dspine_has_tok_embd_dev == other.dspine_has_tok_embd_dev &&
             dspine_use_host_embd == other.dspine_use_host_embd &&
