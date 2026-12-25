@@ -6576,11 +6576,7 @@ bool htp_fusion_try_fuse_nx_swiglu(const struct ggml_hexagon_session * sess, str
     if (!w0 || !w1 || !act || !out0 || !out1 || !gate || !up || !sw_dst) {
         return false;
     }
-    // Only fuse NX_SWIGLU (and downstream FFN_SWIGLU) when gate/up fit in a single N-chunk
-    // (e.g. narrow MoE shared experts like n_ff=512). Wide multi-chunk dense FFNs (e.g. DFlash2
-    // n_ff=6144 > n_chunk) stall every chunk in the non-pipelined hmx_mm_nx_swiglu /
-    // hmx_mm_ffn_swiglu loops and run faster on pipelined MUL_MAT_NX + SWIGLU_MM.
-    if (kp->n_chunk <= 0 || w0->ne[1] > kp->n_chunk) {
+    if (kp->n_chunk <= 0 || kp->m_chunk <= 0) {
         return false;
     }
 
@@ -6621,9 +6617,66 @@ bool htp_fusion_try_fuse_nx_swiglu(const struct ggml_hexagon_session * sess, str
         return false;
     }
 
+    // For multi-chunk wide dense FFNs (n_ff > n_chunk), prefer reserving 4 HMX output tile
+    // buffers (two {gate, up} pairs) in VTCM so hmx_mm_nx_swiglu_2d_f32 runs the 4-slot
+    // zero-bubble pipeline (overlapping HVX SwiGLU+store of chunk i-1 with BOTH G_i and U_i
+    // HMX computes back-to-back). Preserve m_chunk unchanged and trim n_chunk by at most a few
+    // 32-col tiles if needed; fall back to 3-slot pipeline if 4 slots would over-trim n_chunk.
+    htp_mm_kernel_params new_kp = *kp;
+    if (w0->ne[1] > new_kp.n_chunk) {
+        const size_t vtcm_budget = htp_session_vtcm_size(sess);
+        const bool is_tiled      = (new_kp.tile_size > 0);
+        const uint32_t k_dim     = is_tiled
+            ? (uint32_t) hex_round_up((size_t) gate_w->ne[0], HTP_MM_HMX_TILE_N_COLS)
+            : (uint32_t) act->ne[0];
+        if ((k_dim & 31u) != 0u || htp_tensor_get_row_size((int) gate_w->type, k_dim) == 0u) {
+            return false;
+        }
+        const int32_t orig_nc    = (new_kp.n_chunk & ~31);
+        const int32_t min_nc_p4  = std::max<int32_t>((int32_t) HTP_MM_HMX_TILE_N_COLS, (orig_nc / 2) & ~31);
+        bool fitted = false;
+        for (int32_t nc = orig_nc; nc >= min_nc_p4; nc -= (int32_t) HTP_MM_HMX_TILE_N_COLS) {
+            struct htp_mm_hmx_vtcm_layout L;
+            htp_mm_hmx_vtcm_layout_build(
+                &L, HTP_MM_KERNEL_HMX_2D, (int) gate_w->type, k_dim,
+                (size_t) new_kp.m_chunk, (size_t) nc, 1u, true,
+                (uint32_t) new_kp.n_act_hvx, (uint32_t) new_kp.aligned_tile_size, 0u);
+            const size_t off_dst2   = hex_align_up(L.total_bytes, HTP_MM_HMX_TILE_SIZE);
+            const size_t off_dst3   = hex_align_up(off_dst2 + L.output_area_bytes, HTP_MM_HMX_TILE_SIZE);
+            const size_t total_need = off_dst3 + L.output_area_bytes;
+            if (total_need <= vtcm_budget) {
+                new_kp.n_chunk   = nc;
+                new_kp.vtcm_size = (int32_t) total_need;
+                fitted = true;
+                break;
+            }
+        }
+        if (!fitted) {
+            for (int32_t nc = orig_nc; nc >= (int32_t) HTP_MM_HMX_TILE_N_COLS; nc -= (int32_t) HTP_MM_HMX_TILE_N_COLS) {
+                struct htp_mm_hmx_vtcm_layout L;
+                htp_mm_hmx_vtcm_layout_build(
+                    &L, HTP_MM_KERNEL_HMX_2D, (int) gate_w->type, k_dim,
+                    (size_t) new_kp.m_chunk, (size_t) nc, 1u, true,
+                    (uint32_t) new_kp.n_act_hvx, (uint32_t) new_kp.aligned_tile_size, 0u);
+                const size_t off_dst2   = hex_align_up(L.total_bytes, HTP_MM_HMX_TILE_SIZE);
+                const size_t total_need = off_dst2 + L.output_area_bytes;
+                if (total_need <= vtcm_budget) {
+                    new_kp.n_chunk   = nc;
+                    new_kp.vtcm_size = (int32_t) total_need;
+                    fitted = true;
+                    break;
+                }
+            }
+        }
+        if (!fitted) {
+            return false;
+        }
+    }
+
     nx_op.inputs  = { gate_w, up_w, act };
     nx_op.outputs = { sw_dst };
     nx_op.params[15] = HTP_MM_VARIANT_NX_SWIGLU;
+    nx_op.set_kparams(new_kp);
     if (swiglu_op.node) {
         nx_op.fused.push_back(swiglu_op.node);
     }

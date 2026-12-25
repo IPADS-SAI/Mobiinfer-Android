@@ -97,6 +97,7 @@ bool htp_kparams_solve_repeat_get_rows(const ggml_hexagon_session *, const ggml_
 bool htp_kparams_solve_get_rows_mean_pool(const ggml_hexagon_session *, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, uint32_t, float, struct htp_get_rows_kernel_params *) { return false; }
 bool htp_kparams_solve_get_rows_expand_add(const ggml_hexagon_session *, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, struct htp_get_rows_kernel_params *) { return false; }
 bool htp_kparams_solve_get_rows_transpose(const ggml_hexagon_session *, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, struct htp_get_rows_kernel_params *) { return false; }
+bool htp_kparams_solve_get_rows_head_split_f16(const ggml_hexagon_session *, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, struct htp_get_rows_kernel_params *) { return false; }
 bool htp_kparams_solve_lightning_indexer_ex(const ggml_hexagon_session *, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, uint8_t, struct htp_lid_kernel_params *) { return false; }
 bool htp_kparams_solve_unary_mul_glu(const ggml_hexagon_session *, uint32_t, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, struct htp_glu_kernel_params *) { return false; }
 bool htp_kparams_solve_top_k_mask(const ggml_hexagon_session *, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, struct htp_top_k_mask_kernel_params *, bool) { return false; }
@@ -403,7 +404,8 @@ static void test_hvx_decode_and_prefill_guards() {
           "fuse_ffn_swiglu_down rejects F32 down weight cleanly");
 
     // Case E: Wide multi-chunk dense FFN (e.g. DFlash2 K=2048, n_ff=6144 > n_chunk=512, D=2048, M=6)
-    // must decline NX_SWIGLU / FFN_SWIGLU so it stays on pipelined MUL_MAT_NX + SWIGLU_MM.
+    // fuses into pipelined multi-chunk NX_SWIGLU (reserving 4 output slots in VTCM) while
+    // keeping FFN_SWIGLU declined so down_proj runs as plain DMA-pipelined MUL_MAT.
     {
         ggml_tensor w_cur  = make_tensor(GGML_TYPE_F32,  2048, 6,    0x10000000);
         ggml_tensor w_up   = make_tensor(GGML_TYPE_Q4_0, 2048, 6144, 0x20000000, HTP_TENSOR_WEIGHT | HTP_TENSOR_TILED);
@@ -421,10 +423,52 @@ static void test_hvx_decode_and_prefill_guards() {
         htp_opnode wop_sw; wop_sw.opcode = HTP_OP_GLU_SWIGLU; wop_sw.node = &w_swo; wop_sw.inputs = {&w_gto, &w_upo}; wop_sw.outputs = {&w_swo};
         run_try_fuse_seq(sess, wbatch, wop_sw);
         run_try_fuse_seq(sess, wbatch, make_mm_node(sess, &w_down, &w_swo, &w_ffn, true));
+        const auto * wkp = wbatch[0].kparams<htp_mm_kernel_params>();
         CHECK(wbatch.size() == 2 &&
-              wbatch[0].opcode == HTP_OP_MUL_MAT_NX && wbatch[0].params[15] == HTP_MM_VARIANT_NONE &&
-              wbatch[1].opcode == HTP_OP_MUL_MAT && wbatch[1].params[15] == HTP_MM_VARIANT_SWIGLU_MM,
-              "wide multi-chunk dense FFN (n_ff=6144 > n_chunk) declines NX_SWIGLU and uses pipelined MUL_MAT_NX + SWIGLU_MM");
+              wbatch[0].opcode == HTP_OP_MUL_MAT_NX && wbatch[0].params[15] == HTP_MM_VARIANT_NX_SWIGLU &&
+              wkp->n_chunk >= 32 && (wkp->n_chunk & 31) == 0 && (size_t) wkp->vtcm_size <= sess.vtcm_size &&
+              wbatch[1].opcode == HTP_OP_MUL_MAT && wbatch[1].params[15] == HTP_MM_VARIANT_NONE,
+              "wide multi-chunk dense FFN (n_ff=6144 > n_chunk) fuses pipelined NX_SWIGLU + plain MUL_MAT while declining FFN_SWIGLU");
+
+        // Negative guard: tight VTCM that cannot even fit 3-slot pipeline at nc=32 declines NX_SWIGLU cleanly
+        ggml_hexagon_session tiny_sess = sess;
+        tiny_sess.vtcm_size = 256 * 1024;
+        std::vector<htp_opnode> tbatch;
+        run_try_fuse_seq(tiny_sess, tbatch, make_mm_node(tiny_sess, &w_up,   &w_cur, &w_upo, true));
+        run_try_fuse_seq(tiny_sess, tbatch, make_mm_node(tiny_sess, &w_gate, &w_cur, &w_gto, true));
+        run_try_fuse_seq(tiny_sess, tbatch, wop_sw);
+        run_try_fuse_seq(tiny_sess, tbatch, make_mm_node(tiny_sess, &w_down, &w_swo, &w_ffn, true));
+        CHECK(tbatch.size() == 2 &&
+              tbatch[0].opcode == HTP_OP_MUL_MAT_NX && tbatch[0].params[15] == HTP_MM_VARIANT_NONE &&
+              tbatch[1].opcode == HTP_OP_MUL_MAT && tbatch[1].params[15] == HTP_MM_VARIANT_SWIGLU_MM,
+              "wide multi-chunk dense FFN falls back to MUL_MAT_NX + SWIGLU_MM when VTCM cannot fit 3rd output slot");
+    }
+
+    // Case E2: Wide prefill dense FFN (Qwen3-4B K=2560, n_ff=9728, M=128) fuses into 4-slot
+    // pipelined NX_SWIGLU preserving m_chunk=128 and fitting 8 MiB VTCM.
+    {
+        ggml_tensor q_cur  = make_tensor(GGML_TYPE_F32,  2560, 128,  0x10000000);
+        ggml_tensor q_up   = make_tensor(GGML_TYPE_Q4_0, 2560, 9728, 0x20000000, HTP_TENSOR_WEIGHT | HTP_TENSOR_TILED);
+        ggml_tensor q_gate = make_tensor(GGML_TYPE_Q4_0, 2560, 9728, 0x22000000, HTP_TENSOR_WEIGHT | HTP_TENSOR_TILED);
+        ggml_tensor q_down = make_tensor(GGML_TYPE_Q4_0, 9728, 2560, 0x24000000, HTP_TENSOR_WEIGHT | HTP_TENSOR_TILED);
+        ggml_tensor q_upo  = make_tensor(GGML_TYPE_F32,  9728, 128,  0x11000000, HTP_TENSOR_FUSEABLE);
+        ggml_tensor q_gto  = make_tensor(GGML_TYPE_F32,  9728, 128,  0x12000000, HTP_TENSOR_FUSEABLE);
+        ggml_tensor q_swo  = make_tensor(GGML_TYPE_F32,  9728, 128,  0x13000000, HTP_TENSOR_FUSEABLE, GGML_OP_GLU);
+        q_swo.src[0] = &q_gto; q_swo.src[1] = &q_upo;
+        ggml_tensor q_ffn  = make_tensor(GGML_TYPE_F32,  2560, 128,  0x14000000);
+
+        std::vector<htp_opnode> qbatch;
+        run_try_fuse_seq(sess, qbatch, make_mm_node(sess, &q_up,   &q_cur, &q_upo, true));
+        run_try_fuse_seq(sess, qbatch, make_mm_node(sess, &q_gate, &q_cur, &q_gto, true));
+        htp_opnode qop_sw; qop_sw.opcode = HTP_OP_GLU_SWIGLU; qop_sw.node = &q_swo; qop_sw.inputs = {&q_gto, &q_upo}; qop_sw.outputs = {&q_swo};
+        run_try_fuse_seq(sess, qbatch, qop_sw);
+        run_try_fuse_seq(sess, qbatch, make_mm_node(sess, &q_down, &q_swo, &q_ffn, true));
+        const auto * qkp = qbatch[0].kparams<htp_mm_kernel_params>();
+        CHECK(qbatch.size() == 2 &&
+              qbatch[0].opcode == HTP_OP_MUL_MAT_NX && qbatch[0].params[15] == HTP_MM_VARIANT_NX_SWIGLU &&
+              qkp->m_chunk == 128 && qkp->n_chunk >= 320 && (size_t) qkp->vtcm_size <= sess.vtcm_size &&
+              qbatch[1].opcode == HTP_OP_MUL_MAT && qbatch[1].params[15] == HTP_MM_VARIANT_NONE,
+              "Qwen3-4B wide dense prefill M=128 fuses 4-slot NX_SWIGLU preserving m_chunk=128 within 8 MiB VTCM");
     }
 
     std::printf("PASS: test_hvx_decode_and_prefill_guards\n");
