@@ -359,6 +359,8 @@ struct llama_context {
     void set_embeddings_pre_norm(bool value, bool masked);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_embeddings_layer_inp_post_hc(bool enable);
+    void set_embeddings_layer_inp_tail_rows(uint32_t max_tail_rows);
+    uint32_t get_embeddings_layer_inp_row_offset() const { return embd_layer_inp_row_offset; }
     void set_embeddings_layer_inp_skip(bool skip) { embeddings_layer_inp_skip = skip; }
     bool get_embeddings_layer_inp_skip() const { return embeddings_layer_inp_skip; }
 
@@ -711,6 +713,7 @@ private:
     // host buffers for output layer input embeddings, per layer
     // populated when cparams.output_layer_inp[il] is true
     std::vector<buffer_view<float>> embd_layer_inp;
+    uint32_t embd_layer_inp_row_offset = 0;
 
     struct qsa_topk_layer_out {
         std::vector<int32_t> data;   // [n_outputs_all * width]

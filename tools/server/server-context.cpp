@@ -2023,11 +2023,17 @@ private:
                     std::find(params_base.speculative.types.begin(),
                               params_base.speculative.types.end(),
                               COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != params_base.speculative.types.end();
+                const bool fit_dspine =
+                    std::find(params_base.speculative.types.begin(),
+                              params_base.speculative.types.end(),
+                              COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE) != params_base.speculative.types.end();
                 const uint64_t fit_dft_n_par = std::max<uint32_t>(1u, cparams_dft.n_seq_max);
                 const uint64_t fit_dft_block = (uint64_t) std::max<int32_t>(1, params_base.speculative.draft.n_max) + 1u;
-                const uint32_t fit_dft_cap = fit_dflash_non_a4
-                    ? (uint32_t) std::min<uint64_t>(128u, std::max<uint64_t>(32u, fit_dft_n_par * fit_dft_block))
-                    : 128u;
+                const uint32_t fit_dft_cap = fit_dspine
+                    ? (uint32_t) std::min<uint64_t>(32u, std::max<uint64_t>(8u, fit_dft_block))
+                    : (fit_dflash_non_a4
+                        ? (uint32_t) std::min<uint64_t>(128u, std::max<uint64_t>(32u, fit_dft_n_par * fit_dft_block))
+                        : 128u);
                 if (cparams_dft.n_ubatch > fit_dft_cap) {
                     cparams_dft.n_ubatch = fit_dft_cap;
                 }
@@ -2182,11 +2188,14 @@ private:
                 std::find(params_base.speculative.types.begin(),
                           params_base.speculative.types.end(),
                           COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != params_base.speculative.types.end();
+            const bool is_dspine_draft = llama_model_is_dspine(model_dft.get());
             const uint64_t dft_n_par = std::max<uint32_t>(1u, cparams.n_seq_max);
             const uint64_t dft_block = (uint64_t) std::max<int32_t>(1, params_base.speculative.draft.n_max) + 1u;
             const uint32_t dft_min_cap = (uint32_t) std::min<uint64_t>(
                 128u, std::max<uint64_t>(32u, dft_n_par * dft_block));
-            const uint32_t dft_ubatch_cap = is_dflash_non_a4 ? dft_min_cap : 128u;
+            const uint32_t dft_ubatch_cap = is_dspine_draft
+                ? (uint32_t) std::min<uint64_t>(32u, std::max<uint64_t>(8u, dft_block))
+                : (is_dflash_non_a4 ? dft_min_cap : 128u);
             if (cparams.n_ubatch > dft_ubatch_cap) {
                 cparams.n_ubatch = dft_ubatch_cap;
             }
