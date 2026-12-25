@@ -3626,7 +3626,9 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
         const uint32_t n_tgt_layer = (uint32_t) llama_model_n_layer(model_tgt);
 
         num_proposals = llama_model_dspine_num_proposals(model_dft);
-        if (this->params.n_max <= 0 || this->params.n_max > num_proposals) {
+        if (this->params.n_max <= 0) {
+            this->params.n_max = std::min<int32_t>(num_proposals, 6);
+        } else if (this->params.n_max > num_proposals) {
             this->params.n_max = num_proposals;
         }
         const uint32_t tgt_n_rs = llama_n_rs_seq(ctx_tgt);

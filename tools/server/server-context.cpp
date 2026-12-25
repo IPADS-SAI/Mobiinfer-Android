@@ -1612,9 +1612,10 @@ private:
 
         // Auto-detect CLSM-DFlash / DSpine2 draft GGUFs before creating ctx_tgt so
         // llama-server --model <target> --model-draft <clsm.gguf> works out of the box
-        // with draft-dspine, native block_size-1 proposals (n_max=7, B=8), and properly
-        // sized target recurrent rollback snapshots (n_rs_seq == n_max) even when
-        // --spec-type draft-dspine / --spec-draft-n-max are omitted.
+        // with draft-dspine, default n_max=6 (m=7 verify rows matching MoE
+        // window_max_rows=7), and properly sized target recurrent rollback snapshots
+        // (n_rs_seq == n_max) even when --spec-type draft-dspine / --spec-draft-n-max
+        // are omitted. Explicit --spec-draft-n-max 7 still overrides up to block_size - 1.
         if (params_base.speculative.has_dft()) {
             const std::string & dft_path = params_base.speculative.draft.mparams.path;
             gguf_init_params gparams = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
@@ -1640,7 +1641,7 @@ private:
                                     block_size = bs;
                                 }
                             }
-                            params_base.speculative.draft.n_max = (int32_t) (block_size - 1);
+                            params_base.speculative.draft.n_max = std::min<int32_t>((int32_t) (block_size - 1), 6);
                         }
                         SRV_INF("auto-configured CLSM-DFlash/DSpine2 draft '%s' (spec_type=%s, n_max=%d, n_rs_seq=%u)\n",
                                 dft_path.c_str(),
