@@ -1171,11 +1171,37 @@ struct llama_moe_slot_runtime::impl {
             : lookahead.depth;
     }
 
+    size_t compute_median_pack_bytes() const {
+        std::vector<size_t> vals;
+        vals.reserve(layers.size());
+        for (const auto & st : layers) {
+            if (st.enabled && st.pack_bytes > 0) {
+                vals.push_back(st.pack_bytes);
+            }
+        }
+        return llama_moe::compute_median_pack_bytes(vals);
+    }
+
+    double compute_current_residency_pct() const {
+        uint32_t res_num = 0;
+        uint32_t res_den = 0;
+        compute_partial_residency(res_num, res_den);
+        if (res_den > 0) {
+            return 100.0 * (double) res_num / (double) res_den;
+        }
+        if (decode_window > 0 && n_expert > 0) {
+            return 100.0 * (double) std::min<int32_t>(decode_window + prefetch_slots, n_expert) / (double) n_expert;
+        }
+        return 0.0;
+    }
+
     void configure_adaptive_lookahead(int32_t configured_depth) {
         llama_moe::adaptive_lookahead_config acfg;
-        acfg.enabled           = env.lookahead_adaptive;
-        acfg.window_steps      = env.lookahead_adaptive_window;
-        acfg.min_residency_pct = env.lookahead_adaptive_min_residency;
+        acfg.enabled               = env.lookahead_adaptive;
+        acfg.window_steps          = env.lookahead_adaptive_window;
+        acfg.min_residency_pct     = env.lookahead_adaptive_min_residency;
+        acfg.pack_bytes_per_expert = compute_median_pack_bytes();
+        acfg.initial_residency_pct = compute_current_residency_pct();
         adaptive_lookahead.configure(configured_depth, acfg);
         const int32_t eff = adaptive_lookahead.enabled() ? adaptive_lookahead.effective_depth() : configured_depth;
         adaptive_eff_depth.store(eff, std::memory_order_release);

@@ -40,7 +40,7 @@ class ImageNativeInitTest {
     @Test fun supportedCpuPassesBothGatesAndConfiguresRuntime() {
         val events = mutableListOf<String>()
         val supportedFeatures = setOf("crc32", "atomics", "asimdrdm", "asimddp", "fphp", "asimdhp")
-        val error = imageNativeInitWithCpuGate(
+        val result = imageNativeInitWithCpuGate(
             unavailable = { error("unused") },
             preLoadCpuUnsupportedReason = {
                 events += "pre-check"
@@ -53,7 +53,7 @@ class ImageNativeInitTest {
             },
             configureRuntime = { events += "configure" },
         )
-        assertNull(error)
+        assertSame(ImageState.Initialized, result)
         assertEquals(listOf("pre-check", "dlopen", "native-hwcap-check", "configure"), events)
     }
 
@@ -73,7 +73,7 @@ class ImageNativeInitTest {
                     null
                 },
                 configureRuntime = { configureCalled = true },
-            ),
+            ) as? ImageState.Error,
         )
 
         assertTrue(failure.exception is UnsupportedOperationException)
@@ -99,7 +99,7 @@ class ImageNativeInitTest {
                 loadLibrary = { dlopenCalled = true },
                 nativeCpuUnsupportedReason = { nativeReason },
                 configureRuntime = { configureCalled = true },
-            ),
+            ) as? ImageState.Error,
         )
 
         assertTrue("dlopen should load baseline libimagegen.so to query kernel AT_HWCAP", dlopenCalled)

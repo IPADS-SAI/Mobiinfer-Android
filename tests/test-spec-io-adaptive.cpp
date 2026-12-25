@@ -126,10 +126,15 @@ void test_window_max_rows_hard_cap() {
     CHECK(st.plan_k(cfg, /*caller=*/6, /*W=*/96, /*max_rows=*/6) == 5);
     CHECK(st.stats.n_win_clamps == 1);
 
-    // W >= 112 (mid/high window) bypasses window-cap throttling to keep full n_max=6.
+    // P0-3: Hardware invariant k <= max(0, window_max_rows - 1) applies at ALL window widths
+    // (including W >= 112), because exceeding window_max_rows drops the verify batch to cold bank!
     for (int32_t w_hi : { 112, 120, 128, 160 }) {
         st.reset();
-        CHECK(st.plan_k(cfg, /*caller=*/6, /*W=*/w_hi, /*max_rows=*/6) == 6);
+        CHECK(st.plan_k(cfg, /*caller=*/6, /*W=*/w_hi, /*max_rows=*/6) == 5);
+        CHECK(st.stats.n_win_clamps == 1);
+        // When window_max_rows >= caller + 1 (e.g. 7 or 8), full caller n_max=6 is preserved.
+        st.reset();
+        CHECK(st.plan_k(cfg, /*caller=*/6, /*W=*/w_hi, /*max_rows=*/7) == 6);
         CHECK(st.stats.n_win_clamps == 0);
     }
 
@@ -256,18 +261,273 @@ void test_high_w_zero_regression() {
     CHECK(st.stats.n_contractions == 0);
     CHECK(st.stats.n_high_hit_keeps >= 25);
 
-    // W=128 mid/high window with healthy 90% hit rate & healthy acceptance (p_geo ~ 0.80):
-    // must keep full n_max=6 (tok=7) instead of contracting during cold R1 / split-screen.
+    // W=128 with max_rows=6 and hit=0.90 (< high_hit_bypass 0.94):
+    // P0-3 enforces k <= max_rows - 1 = 5 (never drops to cold bank), and P0-4 routes hit=0.90
+    // through predict_tps(k) (n_high_hit_keeps == 0) which still selects optimal k=5 at high AL.
     st.reset();
     for (int step = 0; step < 24; ++step) {
         const int32_t k = st.plan_k(cfg, /*caller=*/6, /*W=*/128, /*max_rows=*/6);
-        CHECK_MSG(k == 6, "W=128 healthy hit+acc must hold k=6, got " + std::to_string(k));
+        CHECK_MSG(k == 5, "W=128 max_rows=6 high-acc must clamp to safe k=5, got " + std::to_string(k));
         const auto obs = make_step_obs(k, std::min(k, hi_acc[step % 6]), 6.0f, 0.55f, 75.0f, 0.90f, 128, 6);
         st.observe(cfg, obs, 6);
     }
     CHECK(st.stats.n_contractions == 0);
-    CHECK(st.stats.n_win_clamps == 0);
-    CHECK(st.stats.n_high_hit_keeps >= 20);
+    CHECK(st.stats.n_win_clamps == 24);
+    CHECK(st.stats.n_high_hit_keeps == 0);
+}
+
+void test_p04_no_mid_high_win_keep_bypass() {
+    common_speculative_io_adaptive_config cfg{};
+    CHECK(std::fabs(cfg.high_hit_min_p_geo - 0.72f) < 1e-6f);
+    CHECK(std::fabs(cfg.high_hit_max_io_frac - 0.10f) < 1e-6f);
+
+    // Case 1: W=128/160 with hit=0.88, io_frac~0.25-0.30, p_geo~0.58 (AL~2.3):
+    // Previously mid_high_win_keep locked k=6 and bypassed predict_tps(k).
+    // Now it MUST go through predict_tps(k) (0 high_hit_keeps) and contract below k=6!
+    for (int32_t w : { 128, 160 }) {
+        common_speculative_io_adaptive_state st{};
+        st.reset();
+        const int32_t mid_acc[] = { 1, 2, 1, 0, 2, 1, 1, 2 }; // p_geo ~ 0.55-0.58
+        int32_t k_last = 6;
+        for (int step = 0; step < 28; ++step) {
+            const int32_t k = st.plan_k(cfg, /*caller=*/6, /*W=*/w, /*max_rows=*/8);
+            const auto obs = make_step_obs(k, std::min(k, mid_acc[step % 8]),
+                                           /*miss1=*/26.0f, /*t_miss=*/0.75f, /*t_base=*/68.0f,
+                                           /*hit=*/0.88f, /*W=*/w, /*max_rows=*/8);
+            st.observe(cfg, obs, 6);
+            k_last = k;
+        }
+        CHECK_MSG(st.stats.n_high_hit_keeps == 0,
+                  "W=" + std::to_string(w) + " hit=0.88 must NOT trigger high_hit_bypass");
+        CHECK_MSG(k_last < 6,
+                  "W=" + std::to_string(w) + " mid-AL + significant-IO must contract below k=6, got " +
+                  std::to_string(k_last));
+    }
+
+    // Case 2: W=192, hit=0.96, low io_frac (~0.05), but p_geo ~ 0.62 (< 0.72):
+    // Must NOT engage high_hit_bypass (always run predict_tps optimizer).
+    {
+        common_speculative_io_adaptive_state st{};
+        st.reset();
+        const int32_t med_acc[] = { 2, 1, 2, 1, 2, 1 }; // p_geo ~ 0.60
+        for (int step = 0; step < 20; ++step) {
+            const int32_t k = st.plan_k(cfg, /*caller=*/6, /*W=*/192, /*max_rows=*/8);
+            const auto obs = make_step_obs(k, std::min(k, med_acc[step % 6]),
+                                           /*miss1=*/2.0f, /*t_miss=*/0.45f, /*t_base=*/72.0f,
+                                           /*hit=*/0.96f, /*W=*/192, /*max_rows=*/8);
+            st.observe(cfg, obs, 6);
+        }
+        CHECK_MSG(st.p_geo() < 0.72f, "Expected p_geo < 0.72, got " + std::to_string(st.p_geo()));
+        CHECK_MSG(st.stats.n_high_hit_keeps == 0,
+                  "p_geo < 0.72 must NOT trigger high_hit_bypass, got " +
+                  std::to_string(st.stats.n_high_hit_keeps));
+    }
+
+    // Case 3: W=192, hit=0.96, high p_geo (~0.85 >= 0.72), but io_frac ~ 0.13 (> 0.10):
+    // Must NOT engage high_hit_bypass.
+    {
+        common_speculative_io_adaptive_state st{};
+        st.reset();
+        for (int step = 0; step < 20; ++step) {
+            const int32_t k = st.plan_k(cfg, /*caller=*/6, /*W=*/192, /*max_rows=*/8);
+            common_speculative_io_adaptive_observation obs{};
+            obs.k_verified      = k;
+            obs.n_accepted      = (step % 5 == 0) ? (k - 1) : k;
+            obs.d_unique        = 500;
+            obs.d_miss          = 20; // 96% hit
+            obs.d_io_ms         = 14.0f;
+            obs.step_ms         = 105.0f; // io_frac = 14/105 = 0.133 > 0.10
+            obs.window_width    = 192;
+            obs.window_max_rows = 8;
+            st.observe(cfg, obs, 6);
+        }
+        CHECK_MSG(st.stats.n_high_hit_keeps == 0,
+                  "io_frac > 0.10 must NOT trigger high_hit_bypass, got " +
+                  std::to_string(st.stats.n_high_hit_keeps));
+    }
+}
+
+void test_p11_pruned_step_no_survivor_bias_or_comp_poisoning() {
+    common_speculative_io_adaptive_config cfg{};
+    common_speculative_io_adaptive_state  st{};
+    st.reset();
+
+    // Feed steps where io_adapt planned k_planned=6, draft ran all 6 slots (draft_ms=14ms),
+    // and inner conf_cutoff truncated to k_verified=2 with pruned_pos_prob=0.12.
+    // Even if both verified tokens are accepted (na == kv == 2), verify:
+    //   1) obs_comp_cnt[2] == 0 (never poisoned by full k_planned=6 draft latency!)
+    //   2) p_pos[2] records honest low-prob boundary (prevents survivor bias!)
+    //   3) p_geo() does NOT inflate toward 0.95+ as if 2/2 were uncensored 100% acceptance!
+    for (int step = 0; step < 12; ++step) {
+        common_speculative_io_adaptive_observation obs{};
+        obs.k_verified      = 2;
+        obs.k_planned       = 6;
+        obs.pruned_pos_prob = 0.12f;
+        obs.n_accepted      = 2;
+        obs.d_unique        = 400;
+        obs.d_miss          = 30;
+        obs.d_io_ms         = 15.0f;
+        obs.draft_ms        = 14.0f;
+        obs.step_ms         = 70.0f * 1.10f + 14.0f + 15.0f;
+        obs.window_width    = 96;
+        obs.window_max_rows = 8;
+        st.observe(cfg, obs, 6);
+    }
+
+    CHECK_MSG(st.obs_comp_cnt[2] == 0,
+              "Pruned step (k_verified < k_planned) must NOT poison obs_comp_ms_ema[2], got cnt=" +
+              std::to_string(st.obs_comp_cnt[2]));
+    CHECK_MSG(st.p_pos_den[2] >= 1.0f,
+              "Pruned boundary slot j=2 must receive honest denominator, got " +
+              std::to_string(st.p_pos_den[2]));
+    const float p2_est = st.p_pos_num[2] / st.p_pos_den[2];
+    CHECK_MSG(p2_est < 0.25f,
+              "Pruned boundary slot j=2 must reflect low cutoff prob (~0.12), got " +
+              std::to_string(p2_est));
+    CHECK_MSG(st.p_geo() < 0.80f,
+              "Pruned na==kv=2 steps must not inflate p_geo to ~0.95+, got " +
+              std::to_string(st.p_geo()));
+
+    // Unpruned step (k_planned == k_verified == 2) MUST still record obs_comp_ms_ema[2] normally.
+    common_speculative_io_adaptive_observation unpruned{};
+    unpruned.k_verified      = 2;
+    unpruned.k_planned       = 2;
+    unpruned.n_accepted      = 2;
+    unpruned.d_unique        = 400;
+    unpruned.d_miss          = 30;
+    unpruned.d_io_ms         = 15.0f;
+    unpruned.draft_ms        = 10.0f;
+    unpruned.step_ms         = 70.0f * 1.10f + 10.0f + 15.0f;
+    unpruned.window_width    = 96;
+    unpruned.window_max_rows = 8;
+    st.observe(cfg, unpruned, 6);
+    CHECK(st.obs_comp_cnt[2] == 1);
+}
+
+void test_p16_observe_acceptance_only_multi_seq() {
+    common_speculative_io_adaptive_state s0{};
+    common_speculative_io_adaptive_state s1{};
+    s0.reset();
+    s1.reset();
+
+    // Seq 0: high-acceptance code streak -> p_geo rises >= 0.78 (triggers bypass_p_geo).
+    // Seq 1: low-acceptance prose (alternating 1 and 0 accepts) -> p_geo drops <= 0.45 (no bypass).
+    for (int step = 0; step < 10; ++step) {
+        s0.observe_acceptance_only(/*kv=*/5, /*na=*/5);
+        s1.observe_acceptance_only(/*kv=*/5, /*na=*/(step % 2 == 0) ? 1 : 0);
+    }
+    CHECK(s0.acc_samples == 10u);
+    CHECK(s1.acc_samples == 10u);
+    CHECK(!s0.has_io_sample && s0.stats.n_updates == 0);
+    CHECK(!s1.has_io_sample && s1.stats.n_updates == 0);
+    CHECK_MSG(s0.p_geo() >= 0.85f, "Seq 0 high-acc p_geo expected >= 0.85, got " + std::to_string(s0.p_geo()));
+    CHECK_MSG(s1.p_geo() <= 0.45f, "Seq 1 low-acc p_geo expected <= 0.45, got " + std::to_string(s1.p_geo()));
+
+    common_speculative_dspine_conf_config ccfg{};
+    ccfg.mode = COMMON_SPEC_DSPINE_CONF_MODE_FORCE_ON;
+    const float lo_probs[6] = { 0.30f, 0.30f, 0.20f, 0.20f, 0.20f, 0.20f };
+    // Seq 0 bypasses conf-cutoff via bypass_p_geo (0.78); Seq 1 truncates to 2.
+    CHECK(common_speculative_dspine_conf_truncate(ccfg, lo_probs, 6, 6, s0.p_geo()) == 6);
+    CHECK(common_speculative_dspine_conf_truncate(ccfg, lo_probs, 6, 6, s1.p_geo()) == 2);
+}
+
+void test_inner_outer_coupled_row_cost_and_utility_mode() {
+    common_speculative_io_adaptive_config io_cfg{};
+    common_speculative_io_adaptive_state  io_st{};
+    io_st.reset();
+
+    // Coupled row-cost follows Outer prior_row_compute_frac() across context lengths
+    // when not explicitly overridden: 1K -> 0.05, 4K -> 0.0875, 16K -> 0.20.
+    const float rc_1k  = common_speculative_coupled_row_cost_ratio(-1.0f, false, io_cfg, io_st, 1024);
+    const float rc_4k  = common_speculative_coupled_row_cost_ratio(-1.0f, false, io_cfg, io_st, 4096);
+    const float rc_16k = common_speculative_coupled_row_cost_ratio(-1.0f, false, io_cfg, io_st, 16384);
+    CHECK(std::fabs(rc_1k  - 0.05f)   < 1e-5f);
+    CHECK(std::fabs(rc_4k  - 0.0875f) < 1e-4f);
+    CHECK(std::fabs(rc_16k - 0.20f)   < 1e-4f);
+
+    // Explicit row-cost override always wins over Outer prior.
+    CHECK(std::fabs(common_speculative_coupled_row_cost_ratio(0.35f, true, io_cfg, io_st, 1024) - 0.35f) < 1e-5f);
+
+    // Utility mode tightens pruning automatically as coupled row-cost grows from 1K -> 16K:
+    // probs = {0.80, 0.70, 0.50, 0.50, 0.50, 0.50} => S = {0.80, 0.56, 0.28, 0.14, ...}
+    // At 1K (alpha=0.05): U(2)=2.36/1.10=2.145 < U(3)=2.64/1.15=2.296 -> keeps k=3
+    // At 16K (alpha=0.20): U(2)=2.36/1.40=1.686 > U(3)=2.64/1.60=1.650 -> prunes to k=2!
+    const float probs[6] = { 0.80f, 0.70f, 0.50f, 0.50f, 0.50f, 0.50f };
+    common_speculative_dspine_conf_config ucfg{};
+    ucfg.mode = COMMON_SPEC_DSPINE_CONF_MODE_UTILITY;
+    common_speculative_dspine_conf_gate_state gate{};
+    gate.update_hit_rate(ucfg, 0.98f); // Even at high hit rate, UTILITY mode applies!
+    CHECK(gate.should_apply(ucfg));
+    CHECK(common_speculative_dspine_conf_truncate(ucfg, probs, 6, 6, 0.55f, &gate, rc_1k)  == 3);
+    CHECK(common_speculative_dspine_conf_truncate(ucfg, probs, 6, 6, 0.55f, &gate, rc_16k) == 2);
+
+    // In AUTO mode, high-hit gate still bypasses cleanly even when coupled_row_cost is passed;
+    // when hit gate engages (hit=0.86), coupled_row_cost tightens 16K vs 1K cleanly!
+    common_speculative_dspine_conf_config acfg{};
+    acfg.mode = COMMON_SPEC_DSPINE_CONF_MODE_AUTO;
+    CHECK(common_speculative_dspine_conf_truncate(acfg, probs, 6, 6, 0.55f, &gate, rc_16k) == 6);
+    gate.update_hit_rate(acfg, 0.86f);
+    CHECK(common_speculative_dspine_conf_truncate(acfg, probs, 6, 6, 0.55f, &gate, rc_1k)  == 3);
+    CHECK(common_speculative_dspine_conf_truncate(acfg, probs, 6, 6, 0.55f, &gate, rc_16k) == 2);
+}
+
+void test_long_ctx_sparse_qsa_high_al_vs_low_al() {
+    common_speculative_io_adaptive_config cfg{};
+    cfg.draft_overhead_frac = 0.16f;
+
+    // 1. Sparse QSA 8.8K GovReport regime (empirical verify slope = 6%/row < 12%, hit = 98%,
+    //    p_geo ~ 0.80 >= 0.72, t_base = 70ms, t_dft = 11ms): once 2-point fit measures the true
+    //    sparse row slope, compute_inflation_detected() clears and k recovers back to k = 6!
+    {
+        common_speculative_io_adaptive_state st{};
+        st.reset();
+        const int32_t hi_acc[] = { 4, 5, 3, 6, 4, 5 }; // p_geo ~ 0.80
+        for (int step = 0; step < 36; ++step) {
+            const int32_t k = st.plan_k(cfg, /*caller=*/6, /*W=*/188, /*max_rows=*/7);
+            common_speculative_io_adaptive_observation obs{};
+            obs.k_verified      = k;
+            obs.n_accepted      = std::min(k, hi_acc[step % 6]);
+            obs.d_unique        = 500;
+            obs.d_miss          = 10; // 98% hit
+            obs.d_io_ms         = 4.0f;
+            obs.window_width    = 188;
+            obs.window_max_rows = 7;
+            obs.n_kv            = 8800;
+            obs.draft_ms        = (k > 0) ? 11.0f : 0.0f;
+            obs.step_ms         = 70.0f * (1.0f + 0.06f * static_cast<float>(k)) + obs.draft_ms + obs.d_io_ms;
+            st.observe(cfg, obs, 6);
+        }
+        CHECK_MSG(st.k_cur == 6,
+                  "Sparse QSA 8.8K high-AL (p_geo>=0.72, 6%/row) must recover to k=6, got k=" +
+                  std::to_string(st.k_cur));
+    }
+
+    // 2. Sparse QSA 7.1K VCSUM regime (p_geo ~ 0.50 < 0.72, hit = 98%):
+    //    must NOT trigger high_hit_bypass and must contract below k = 6!
+    {
+        common_speculative_io_adaptive_state st{};
+        st.reset();
+        const int32_t lo_acc[] = { 1, 2, 0, 1, 1, 2, 0, 1 }; // p_geo ~ 0.50
+        for (int step = 0; step < 36; ++step) {
+            const int32_t k = st.plan_k(cfg, /*caller=*/6, /*W=*/188, /*max_rows=*/7);
+            common_speculative_io_adaptive_observation obs{};
+            obs.k_verified      = k;
+            obs.n_accepted      = std::min(k, lo_acc[step % 8]);
+            obs.d_unique        = 500;
+            obs.d_miss          = 10; // 98% hit
+            obs.d_io_ms         = 4.0f;
+            obs.window_width    = 188;
+            obs.window_max_rows = 7;
+            obs.n_kv            = 7100;
+            obs.draft_ms        = (k > 0) ? 11.0f : 0.0f;
+            obs.step_ms         = 70.0f * (1.0f + 0.06f * static_cast<float>(k)) + obs.draft_ms + obs.d_io_ms;
+            st.observe(cfg, obs, 6);
+        }
+        CHECK(st.stats.n_high_hit_keeps == 0);
+        CHECK_MSG(st.k_cur <= 4,
+                  "Sparse QSA 7.1K VCSUM low-AL (p_geo~0.50) must contract to k<=4, got k=" +
+                  std::to_string(st.k_cur));
+    }
 }
 
 void test_high_hit_low_acceptance_contracts() {
@@ -1112,6 +1372,11 @@ int main() {
     test_low_w_code_preserves_depth();
     test_regime_switch_prose_to_code_and_back();
     test_high_w_zero_regression();
+    test_p04_no_mid_high_win_keep_bypass();
+    test_p11_pruned_step_no_survivor_bias_or_comp_poisoning();
+    test_p16_observe_acceptance_only_multi_seq();
+    test_inner_outer_coupled_row_cost_and_utility_mode();
+    test_long_ctx_sparse_qsa_high_al_vs_low_al();
     test_high_hit_low_acceptance_contracts();
     test_high_hit_16k_attention_contracts_to_zero_and_recovers();
     test_io_adaptive_p_min_low_pruning();
