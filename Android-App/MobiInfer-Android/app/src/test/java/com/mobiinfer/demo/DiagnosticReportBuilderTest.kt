@@ -99,6 +99,21 @@ class DiagnosticReportBuilderTest {
         assertTrue(report.contains("Thermal Status: Normal"))
         assertTrue(report.contains("Local API: Running (127.0.0.1 loopback)"))
         assertTrue(report.contains("(no runtime logs captured)"))
+        assertFalse(report.contains("## Recent Request Diagnostics"))
+
+        val withRequestDiag = DiagnosticReportBuilder.buildReport(
+            snapshot = sampleSnapshot().copy(
+                recentRequestDiagnostics = listOf(
+                    "[request] seq=2 path=server_first outcome=ok prompt_tokens=4096 cached_tokens=4095 eval_tokens=1 prefill_ms=225.0",
+                    "[kv-snapshot] seq=2 enabled=1 propagated=1 store=session_disk restore=skip_ram_covered /data/user/0/com.mobiinfer.demo/secret",
+                )
+            ),
+            recentLogs = "11:30:00.000 [request] seq=2 ok"
+        )
+        assertTrue(withRequestDiag.contains("## Recent Request Diagnostics"))
+        assertTrue(withRequestDiag.contains("prompt_tokens=4096 cached_tokens=4095 eval_tokens=1"))
+        assertFalse("Request diagnostics section must sanitize paths", withRequestDiag.contains("/data/user/0"))
+        assertTrue(withRequestDiag.contains("<redacted-path>"))
     }
 
     @Test

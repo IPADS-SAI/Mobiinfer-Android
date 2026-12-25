@@ -39,6 +39,7 @@
 - **CLI**。按[实际构建目标](../tools/server/CMakeLists.txt)保存各自的 `--help`、退出码、标准输出和标准错误。确认[参数注册](../common/arg.cpp)的范围、别名、默认值与最终生效值。共享解析器里出现某个参数，不能证明每个程序都实现了对应功能。
 - **独立服务**。[Omni](../tools/server/server-omni.cpp) 覆盖 `GET /health`、`POST /v1/stream/` 下的 `omni_init`、`prefill`、`decode`、`update_session_config`、`POST /sessions/:session_id/close` 和 `/backend` WebSocket。[TTS](../tools/server/server-voxcpm2.cpp) 覆盖 `GET /health`、`GET /v1/audio/speech/models`、`POST /v1/voxcpm2/init`、`POST /v1/audio/speech` 及其 `/stream` 后缀。检查字段类型、默认值、内容类型、事件顺序、结束标记、断连和错误码。服务能力按各自可执行文件声明。
 - **Android**。[聊天引擎](../Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/LlamaEngine.kt)、图像和语音引擎通过应用内部 JNI 调用原生层。允许同步调整两端，保留用户可见的加载、流式生成、取消、失败恢复、卸载和模型切换语义。检查进入后台时的聊天取消和分屏时的资源策略。脚本模拟无法覆盖这些生命周期事件。
+  - **逐请求 Prefill 与 KV 复用诊断（向后兼容增量契约）**：参见[Prefill 与 KV 复用诊断参考](prefill-kv-reuse-diagnostics.md)。保持 UI `Prefill tok/s` 口径（`eval_tokens × 1000 / prefill_ms`）与原有 `[kv-snapshot] HIT restored ...` / `SAVED ...` / `configured:` 日志前缀不变；嵌入式 `/v1/chat/completions` 仅在显式 opt-in（`mobi_progress` / `return_progress` / `stream_options.include_usage`）时在最终响应附加 `mobi_diagnostics`（及恢复耗时 `> 0` 时的 `timings.prompt_restore_ms`）；Android 内部新增只读 JNI `nativeReadLastRequestDiagnostics()`（覆盖 Legacy MoE JNI 与 Dense Direct-JNI）与 `[request]` / `[kv-snapshot]` 结构化运行日志。
 
 ## 2. 配置和能力如何披露
 

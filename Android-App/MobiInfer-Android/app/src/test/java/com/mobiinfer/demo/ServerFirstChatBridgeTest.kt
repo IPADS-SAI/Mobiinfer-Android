@@ -519,6 +519,7 @@ class ServerFirstChatBridgeTest {
         val completed = LocalServerChatClient.StreamEvent.Completed(
             finishReason = "length",
             timings = LocalServerChatClient.ServerTimings(
+                cacheN = 2048,
                 promptN = 512,
                 promptMs = 250.0,
                 predictedN = 64,
@@ -528,6 +529,8 @@ class ServerFirstChatBridgeTest {
         )
         val metrics = ServerFirstChatBridge.toPerformanceMetrics(completed)
         assertEquals(512, metrics.prefillTokens)
+        assertEquals(2048, metrics.cachedTokens)
+        assertEquals(2560, metrics.promptTokensTotal)
         assertEquals(2048.0, metrics.prefillRate!!, 1e-3)
         assertEquals(64, metrics.decodeTokens)
         assertEquals(32.0, metrics.decodeRate!!, 1e-3)

@@ -63,7 +63,8 @@ object DiagnosticReportBuilder {
         val thermalStatus: String? = null,
         val localApiRunning: Boolean = false,
         val localApiLanEnabled: Boolean = false,
-        val generatedAt: String
+        val generatedAt: String,
+        val recentRequestDiagnostics: List<String> = emptyList()
     )
 
     /**
@@ -206,6 +207,17 @@ object DiagnosticReportBuilder {
             else -> "Running (127.0.0.1 loopback)"
         }
         sb.append("- Local API: ").append(apiMode).append("\n\n")
+
+        if (snapshot.recentRequestDiagnostics.isNotEmpty()) {
+            sb.append("## Recent Request Diagnostics\n")
+            for (line in snapshot.recentRequestDiagnostics) {
+                val sanitized = sanitizeSingleLine(line)
+                if (sanitized.isNotEmpty()) {
+                    sb.append(sanitized).append('\n')
+                }
+            }
+            sb.append('\n')
+        }
 
         sb.append("## Recent Runtime Logs (Sanitized)\n")
         val sanitizedLogs = sanitizeDiagnosticText(recentLogs).trim()

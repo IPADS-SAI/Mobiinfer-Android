@@ -1142,18 +1142,20 @@ static void test_local_api_telemetry_ring_timings_and_reset() {
         CHECK(!t.present, "timings not set on token chunk");
 
         CHECK(mobiinfer::extract_timings_from_json_payload(
-            R"({"id":"cmpl-1","timings":{"prompt_n":128,"predicted_n":64,"prompt_per_second":312.45,"predicted_per_second":64.92}})", t),
+            R"({"id":"cmpl-1","timings":{"cache_n":256,"prompt_n":128,"prompt_ms":410.5,"predicted_n":64,"predicted_ms":985.8,"prompt_per_second":312.45,"predicted_per_second":64.92}})", t),
             "non-stream JSON timings extracted");
-        CHECK(t.present && t.prompt_tokens == 128 && t.gen_tokens == 64, "non-stream token counts");
+        CHECK(t.present && t.cached_tokens == 256 && t.prompt_tokens == 128 && t.gen_tokens == 64, "non-stream token counts");
+        CHECK(std::fabs(t.prompt_ms - 410.5) < 1e-6 && std::fabs(t.decode_ms - 985.8) < 1e-6, "non-stream wall-clock ms");
         CHECK(std::fabs(t.prefill_tps - 312.45) < 1e-6 && std::fabs(t.decode_tps - 64.92) < 1e-6, "non-stream rates");
 
         mobiinfer::LocalApiTimings sse_t;
         const std::string sse_chunk =
-            "data: {\"choices\":[],\"timings\":{\"prompt_n\":512,\"predicted_n\":200,"
-            "\"prompt_per_second\":410.0,\"predicted_per_second\":72.34}}\n\n"
+            "data: {\"choices\":[],\"timings\":{\"cache_n\":4095,\"prompt_n\":1,\"prompt_ms\":220.0,\"predicted_n\":200,"
+            "\"predicted_ms\":2764.7,\"prompt_per_second\":4.55,\"predicted_per_second\":72.34}}\n\n"
             "data: [DONE]\n\n";
         CHECK(mobiinfer::extract_timings_from_json_payload(sse_chunk, sse_t), "SSE final chunk timings extracted");
-        CHECK(sse_t.present && sse_t.prompt_tokens == 512 && sse_t.gen_tokens == 200, "SSE token counts");
+        CHECK(sse_t.present && sse_t.cached_tokens == 4095 && sse_t.prompt_tokens == 1 && sse_t.gen_tokens == 200, "SSE token counts");
+        CHECK(std::fabs(sse_t.prompt_ms - 220.0) < 1e-6 && std::fabs(sse_t.decode_ms - 2764.7) < 1e-6, "SSE wall-clock ms");
         CHECK(std::fabs(sse_t.decode_tps - 72.34) < 1e-6, "SSE decode_tps");
     }
 
@@ -1177,6 +1179,7 @@ static void test_local_api_telemetry_ring_timings_and_reset() {
             rec.status_code = 200;
             rec.duration_ms = 500 + i;
             if (i != 18) {
+                rec.cached_tokens = 200 + i;
                 rec.prompt_tokens = 100 + i;
                 rec.gen_tokens = 50 + i;
                 rec.prefill_tps = 300.0 + i;
@@ -1207,8 +1210,10 @@ static void test_local_api_telemetry_ring_timings_and_reset() {
         const auto & recent = parsed.at("recent");
         CHECK(recent.size() == mobiinfer::LocalApiTelemetry::kMaxRecentRecords, "ring buffer capped at 16 entries");
         CHECK(recent.at(0).at("path") == "/v1/models", "ring newest-first index 0 is #18");
-        CHECK(recent.at(1).at("path") == "/v1/chat/completions" && recent.at(1).at("gen_tokens") == 67,
-            "ring newest-first index 1 is #17");
+        CHECK(recent.at(1).at("path") == "/v1/chat/completions" &&
+              recent.at(1).at("cached_tokens") == 217 &&
+              recent.at(1).at("gen_tokens") == 67,
+            "ring newest-first index 1 is #17 with cached_tokens");
         CHECK(recent.at(15).at("duration_ms") == 503, "oldest retained entry is #3 after 19 total");
     }
 
