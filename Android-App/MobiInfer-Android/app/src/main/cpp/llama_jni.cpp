@@ -185,6 +185,11 @@ static int detect_htp_sessions(std::string & soc_out) {
             override_n >= 1 && override_n <= 2) {
         return override_n;
     }
+    if (const int prop_n = mobiinfer::android_prop_get_int_bounded("debug.mobiinfer.htp_sessions", 0, 1, 2);
+            prop_n >= 1 && prop_n <= 2) {
+        LOGi("HTP sessions overridden by debug.mobiinfer.htp_sessions=%d", prop_n);
+        return prop_n;
+    }
 
     int probed_arch = 0;
 
@@ -207,6 +212,14 @@ static int detect_htp_sessions(std::string & soc_out) {
     probed_arch = probe_fastrpc_hexagon_arch(lib);
     if (probed_arch > 0) {
         g_probed_fastrpc_arch.store(probed_arch, std::memory_order_release);
+    }
+    // On SM8750 (Snapdragon 8 Elite), single-HTP (HTP0) avoids cross-NSP sync
+    // overhead and doubles per-layer MoE residency; keep Dual-HTP opt-in via
+    // MOBIINFER_HTP_SESSIONS=2 or debug.mobiinfer.htp_sessions=2.
+    if (soc_out.find("SM8750") != std::string::npos || soc_out.find("sm8750") != std::string::npos) {
+        dlclose(lib);
+        LOGi("SM8750 detected: defaulting to single HTP0 session (override with debug.mobiinfer.htp_sessions=2)");
+        return 1;
     }
 
     using rsr_t = int (*)(htp_probe::system_req_payload *);
