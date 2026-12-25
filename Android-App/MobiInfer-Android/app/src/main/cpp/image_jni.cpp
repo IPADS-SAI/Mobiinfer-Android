@@ -7,6 +7,7 @@
 // llama ggml at link time. Kotlin loads "imagegen" separately from "mobiinfer".
 //
 // Exposes a minimal API to Kotlin (class com.mobiinfer.demo.ImageEngine):
+//   - nativeCheckCpuSupport() -> String? (null if supported, diagnostic reason if unsupported)
 //   - nativeConfigureRuntime(filesDir, adspLibDir)
 //   - nativeInit(diffusion, llm, vae, tokenizer, nThreads, backend, hexagonArch) -> bool
 //   - nativeInitEx(..., connectors, moeManifest, moeMode, moeBackend, moeBudgetMb, ...) -> bool
@@ -473,6 +474,17 @@ static jboolean init_imagegen_locked(
         bool is_ext_init) {
     release_context_and_moe_locked();
 
+    char cpu_err[256] = {0};
+    if (!imagegen_check_cpu_support(cpu_err, sizeof(cpu_err))) {
+        const std::string err = cpu_err[0] != '\0'
+            ? std::string(cpu_err)
+            : "ImageGen CPU backend requires unsupported ARM64 CPU features";
+        set_last_error(err);
+        crit("imagegen init blocked: %s", err.c_str());
+        LOG_E("%s", err.c_str());
+        return JNI_FALSE;
+    }
+
     if (model.empty()) {
         set_last_error("diffusion model path is empty");
         LOG_E("diffusion model path is empty");
@@ -593,6 +605,28 @@ static jboolean init_imagegen_locked(
 }
 
 extern "C" {
+
+// Authoritative kernel AT_HWCAP check executed immediately after dlopen("imagegen")
+// (libimagegen.so itself is compiled as baseline armv8-a). Returns null when the
+// CPU supports all ISA extensions compiled into ggml-cpu, or a diagnostic string
+// explaining which required features are absent.
+JNIEXPORT jstring JNICALL
+Java_com_mobiinfer_demo_ImageEngine_nativeCheckCpuSupport(JNIEnv * env, jobject /*thiz*/) {
+    return jni_guard::jni_catch_all_or_throw(
+        env,
+        [&]() -> jstring {
+            char err_buf[256] = {0};
+            if (imagegen_check_cpu_support(err_buf, sizeof(err_buf))) {
+                return nullptr;
+            }
+            const std::string msg = err_buf[0] != '\0'
+                ? std::string(err_buf)
+                : "ImageGen CPU backend requires unsupported ARM64 CPU features";
+            return newJStringFromUtf8(env, msg);
+        },
+        static_cast<jstring>(nullptr),
+        [](const char *) {});
+}
 
 // Configure runtime paths once after loading libimagegen.so:
 //   - filesDir: app private files directory for pipeline.log (no hardcoded package path)

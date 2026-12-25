@@ -3306,6 +3306,17 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
             }
         }
 
+        // Dynamic tree-verify ops mutate tree_parent in op_params in-place across reused
+        // graphs sharing the same cgraph->uid, and pass tree_parent by value as kernel args.
+        // Skip CUDA graph capture so reused tree graphs never replay stale parent topologies.
+        if ((node->op == GGML_OP_SSM_CONV        && ggml_get_op_params_i32(node, 0) > 0) ||
+            (node->op == GGML_OP_GATED_DELTA_NET && ggml_get_op_params_i32(node, 3) > 0)) {
+            use_cuda_graph = false;
+#ifndef NDEBUG
+            GGML_LOG_DEBUG("%s: disabling CUDA graphs due to dynamic tree-verify op_params\n", __func__);
+#endif
+        }
+
         if (!use_cuda_graph) {
             break;
         }
@@ -5392,8 +5403,18 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             }
         }
         case GGML_OP_SSM_CONV: {
-            // assumes d_inner % threads == 0; tree-verify mode (op_params[0] != 0) falls back to CPU
-            return ggml_get_op_params_i32(op, 0) == 0 && op->src[0]->ne[1] % 128 == 0;
+            // assumes d_inner % threads == 0; tree-verify mode supports n_tree_nodes <= 8, n_seqs == 1, nc in {3,4,5,9,15}
+            const int32_t n_tree_nodes = ggml_get_op_params_i32(op, 0);
+            if (n_tree_nodes < 0) {
+                return false;
+            }
+            if (n_tree_nodes > 0) {
+                const int64_t nc = op->src[1]->ne[0];
+                const bool nc_ok = (nc == 3 || nc == 4 || nc == 5 || nc == 9 || nc == 15);
+                return nc_ok && n_tree_nodes <= 8 && op->ne[1] == n_tree_nodes && op->ne[2] == 1 &&
+                       op->src[0]->ne[1] % 128 == 0;
+            }
+            return op->src[0]->ne[1] % 128 == 0;
         }
         case GGML_OP_CONT:
             return true;

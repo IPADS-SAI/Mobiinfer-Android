@@ -394,27 +394,34 @@ int main() {
             bool            name_pick_idx;
             ggml_sort_order sort_order;
             bool            mark_topk_output;
+            bool            extra_use_topk;
+            uint32_t        mdev_count;
             bool            expect_block_pick;
+            bool            expect_emit_topk;
             uint8_t         expect_kernel;
         };
 
         const bp_fusion_case bp_cases[] = {
-            { "bp_decode_m1_4k_f16_picks",     GGML_TYPE_F16, 4096,  4, 2051, 1,   8u << 20, true,  GGML_SORT_ORDER_DESC, false, true,  HTP_TOP_K_MASK_KERNEL_PICKS },
-            { "bp_decode_m1_16k_f16_picks",    GGML_TYPE_F16, 16384, 4, 2051, 1,   8u << 20, true,  GGML_SORT_ORDER_DESC, false, true,  HTP_TOP_K_MASK_KERNEL_PICKS },
-            { "bp_spec_m6_4k_f16_rows",        GGML_TYPE_F16, 4096,  4, 2051, 6,   4u << 20, true,  GGML_SORT_ORDER_DESC, false, true,  HTP_TOP_K_MASK_KERNEL_ROWS  },
-            { "bp_spec_m6_16k_f16_rows",       GGML_TYPE_F16, 16384, 4, 2051, 6,   4u << 20, true,  GGML_SORT_ORDER_DESC, false, true,  HTP_TOP_K_MASK_KERNEL_ROWS  },
-            { "bp_prefill_m64_4k_f16_rows",    GGML_TYPE_F16, 4096,  4, 2051, 64,  8u << 20, true,  GGML_SORT_ORDER_DESC, false, true,  HTP_TOP_K_MASK_KERNEL_ROWS  },
-            { "bp_neg_topk_output_b2_stream",  GGML_TYPE_F16, 4096,  4, 2051, 1,   8u << 20, true,  GGML_SORT_ORDER_DESC, true,  false, HTP_TOP_K_MASK_KERNEL_PICKS },
-            { "bp_neg_unnamed_pick_idx",       GGML_TYPE_F16, 4096,  4, 2051, 6,   8u << 20, false, GGML_SORT_ORDER_DESC, false, false, HTP_TOP_K_MASK_KERNEL_ROWS  },
-            { "bp_neg_asc_argsort",            GGML_TYPE_F16, 4096,  4, 2051, 6,   8u << 20, true,  GGML_SORT_ORDER_ASC,  false, false, HTP_TOP_K_MASK_KERNEL_ROWS  },
-            { "bp_neg_tiny_vtcm_fallback",     GGML_TYPE_F16, 16384, 4, 2051, 6,   96u << 10, true, GGML_SORT_ORDER_DESC, false, false, HTP_TOP_K_MASK_KERNEL_ROWS  },
+            { "bp_decode_m1_4k_f16_picks",     GGML_TYPE_F16, 4096,  4, 2051, 1,   8u << 20, true,  GGML_SORT_ORDER_DESC, false, false, 1, true,  false, HTP_TOP_K_MASK_KERNEL_PICKS },
+            { "bp_decode_m1_16k_f16_picks",    GGML_TYPE_F16, 16384, 4, 2051, 1,   8u << 20, true,  GGML_SORT_ORDER_DESC, false, false, 1, true,  false, HTP_TOP_K_MASK_KERNEL_PICKS },
+            { "bp_spec_m6_4k_f16_rows",        GGML_TYPE_F16, 4096,  4, 2051, 6,   4u << 20, true,  GGML_SORT_ORDER_DESC, false, false, 1, true,  false, HTP_TOP_K_MASK_KERNEL_ROWS  },
+            { "bp_spec_m6_16k_f16_rows",       GGML_TYPE_F16, 16384, 4, 2051, 6,   4u << 20, true,  GGML_SORT_ORDER_DESC, false, false, 1, true,  false, HTP_TOP_K_MASK_KERNEL_ROWS  },
+            { "bp_prefill_m64_4k_f16_rows",    GGML_TYPE_F16, 4096,  4, 2051, 64,  8u << 20, true,  GGML_SORT_ORDER_DESC, false, false, 1, true,  false, HTP_TOP_K_MASK_KERNEL_ROWS  },
+            { "bp_emit_topk_m1_4k_picks",      GGML_TYPE_F16, 4096,  4, 2051, 1,   8u << 20, true,  GGML_SORT_ORDER_DESC, true,  false, 1, true,  true,  HTP_TOP_K_MASK_KERNEL_PICKS },
+            { "bp_emit_topk_m6_16k_rows",      GGML_TYPE_F16, 16384, 4, 2051, 6,   4u << 20, true,  GGML_SORT_ORDER_DESC, true,  false, 1, true,  true,  HTP_TOP_K_MASK_KERNEL_ROWS  },
+            { "bp_neg_emit_topk_mdev2",        GGML_TYPE_F16, 4096,  4, 2051, 6,   8u << 20, true,  GGML_SORT_ORDER_DESC, true,  false, 2, false, false, HTP_TOP_K_MASK_KERNEL_ROWS  },
+            { "bp_neg_topk_multi_use",         GGML_TYPE_F16, 4096,  4, 2051, 1,   8u << 20, true,  GGML_SORT_ORDER_DESC, false, true,  1, false, false, HTP_TOP_K_MASK_KERNEL_PICKS },
+            { "bp_neg_unnamed_pick_idx",       GGML_TYPE_F16, 4096,  4, 2051, 6,   8u << 20, false, GGML_SORT_ORDER_DESC, false, false, 1, false, false, HTP_TOP_K_MASK_KERNEL_ROWS  },
+            { "bp_neg_asc_argsort",            GGML_TYPE_F16, 4096,  4, 2051, 6,   8u << 20, true,  GGML_SORT_ORDER_ASC,  false, false, 1, false, false, HTP_TOP_K_MASK_KERNEL_ROWS  },
+            { "bp_neg_tiny_vtcm_fallback",     GGML_TYPE_F16, 16384, 4, 2051, 6,   96u << 10, true, GGML_SORT_ORDER_DESC, false, false, 1, false, false, HTP_TOP_K_MASK_KERNEL_ROWS  },
         };
 
         for (const auto & bc : bp_cases) {
             ggml_hexagon_session sess;
-            sess.vtcm_size = bc.vtcm_size;
-            sess.n_hvx     = 4;
-            opt_opfusion   = 1;
+            sess.vtcm_size  = bc.vtcm_size;
+            sess.n_hvx      = 4;
+            sess.mdev_count = bc.mdev_count;
+            opt_opfusion    = 1;
 
             const size_t ctx_mem = 64u * 1024u * 1024u;
             std::vector<uint8_t> ctx_buf(ctx_mem);
@@ -473,6 +480,10 @@ int main() {
                                                        kq_mask_top_k->nb[2], kq_mask_top_k->nb[3], kq_mask_top_k->nb[3], 0);
             ggml_tensor * out           = ggml_add_inplace(ctx, kq_mask_top_k, kq_mask);
             ggml_build_forward_expand(gf, out);
+            if (bc.extra_use_topk) {
+                ggml_tensor * extra_tk = ggml_cpy(ctx, top_k, ggml_new_tensor_4d(ctx, GGML_TYPE_I32, bc.width, bc.n_batch, 1, 1));
+                ggml_build_forward_expand(gf, extra_tk);
+            }
 
             htp_fusion_tag_graph(gf);
 
@@ -501,30 +512,36 @@ int main() {
 
             check(fused_fired, bc.name);
             if (fused_fired) {
-                const auto & fop = batch.back();
+                const auto & fop = bc.extra_use_topk ? batch[batch.size() - 2] : batch.back();
                 const auto * kp  = fop.kparams<htp_top_k_mask_kernel_params>();
-                const bool got_bp = (kp->flags & HTP_TOP_K_MASK_BLOCK_PICK) != 0;
+                const bool got_bp   = (kp->flags & HTP_TOP_K_MASK_BLOCK_PICK) != 0;
+                const bool got_emit = (kp->flags & HTP_TOP_K_MASK_EMIT_TOPK) != 0;
                 check(got_bp == bc.expect_block_pick, "block_pick flag matches expectation");
+                check(got_emit == bc.expect_emit_topk, "emit_topk flag matches expectation");
                 if (bc.expect_block_pick) {
                     // Entire 11-op subgraph (TOP_K + 5 block_topk + REPEAT + 4 TOP_K_MASK) -> 2 ops (TOP_K + TOP_K_MASK)!
                     check(batch.size() == 2 && batch[0].opcode == HTP_OP_TOP_K && batch[1].opcode == HTP_OP_TOP_K_MASK,
                           "11 ops collapse to 2 ops (TOP_K + fused BLOCK_PICK TOP_K_MASK)");
                     check(fop.inputs.size() == 5 && fop.params[0] == 1 && fop.fused.size() == 9,
                           "fused BLOCK_PICK has 5 inputs, params[0]=1, 9 fused nodes (10->1)");
+                    check(fop.outputs.size() == (bc.expect_emit_topk ? 2u : 1u) &&
+                          (!bc.expect_emit_topk || fop.outputs[1] == tk),
+                          "fused BLOCK_PICK outputs match EMIT_TOPK expectation");
                     check(kp->kernel_type == bc.expect_kernel && kp->n_top == (uint32_t) k_blk &&
                           kp->n_extra == (uint32_t) bc.width && kp->n_blk == (uint16_t) bc.r,
                           "BLOCK_PICK kparams fields match");
-                    // Verify htp_kparams_solve(sess, node) re-solve preserves BLOCK_PICK
+                    // Verify htp_kparams_solve(sess, node) re-solve preserves BLOCK_PICK + EMIT_TOPK
                     htp_opnode copy = fop;
                     std::memset(copy.kernel_params, 0, sizeof(copy.kernel_params));
                     const bool resolved = htp_kparams_solve(&sess, copy);
                     const auto * kp2 = copy.kparams<htp_top_k_mask_kernel_params>();
                     check(resolved && (kp2->flags & HTP_TOP_K_MASK_BLOCK_PICK) != 0 &&
+                          ((kp2->flags & HTP_TOP_K_MASK_EMIT_TOPK) != 0) == bc.expect_emit_topk &&
                           kp2->n_top == kp->n_top && kp2->vtcm_size == kp->vtcm_size,
-                          "htp_kparams_solve re-solve preserves BLOCK_PICK");
+                          "htp_kparams_solve re-solve preserves BLOCK_PICK + EMIT_TOPK");
                 } else {
                     // Must fall back cleanly to plain 4-op (+ REPEAT) TOP_K_MASK without BLOCK_PICK
-                    check(fop.inputs.size() == 2 && fop.params[0] == 0,
+                    check(fop.inputs.size() == 2 && fop.params[0] == 0 && fop.outputs.size() == 1,
                           "negative case falls back cleanly to plain 2-input TOP_K_MASK");
                 }
             }

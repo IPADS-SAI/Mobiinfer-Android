@@ -475,6 +475,157 @@ void dspine_sel_prefix_step_q8_0_f32(
         upd(28, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s3))), vd));
     }
 }
+
+// 0-ULP bit-exact fused IQ4_NL kernels (GGML block_iq4_nl: 2B f16 d + 16B qs;
+// low nibbles -> elems 0..15, high nibbles -> elems 16..31; 1-cycle vqtbl1q_s8
+// 16-entry LUT matching kvalues_iq4nl and dequantize_row_iq4_nl).
+static inline float32x4_t dspine_sel_f16_to_f32x4(const uint8_t * blk) {
+    uint16_t d_bits;
+    std::memcpy(&d_bits, blk, sizeof(d_bits));
+    return vcvt_f32_f16(vreinterpret_f16_u16(vdup_n_u16(d_bits)));
+}
+
+static inline int8x16_t dspine_sel_iq4_nl_lut() {
+    static const int8_t k_iq4nl_lut[16] = {
+        -127, -104, -83, -65, -49, -35, -22, -10,
+           1,   13,  25,  38,  53,  69,  89, 113,
+    };
+    return vld1q_s8(k_iq4nl_lut);
+}
+
+void dspine_sel_mul_iq4_nl_f32(float * dst, const uint8_t * raw_iq4_nl, const float * gate, int32_t n) {
+    const int32_t nb = n >> 5;
+    const uint8x16_t mask_lo = vdupq_n_u8(0x0Fu);
+    const int8x16_t  lut     = dspine_sel_iq4_nl_lut();
+    for (int32_t b = 0; b < nb; ++b) {
+        const uint8_t * blk = raw_iq4_nl + (size_t) b * 18u;
+        const float32x4_t vd = dspine_sel_f16_to_f32x4(blk);
+
+        const uint8x16_t qs  = vld1q_u8(blk + 2u);
+        const int8x16_t  q01 = vqtbl1q_s8(lut, vandq_u8(qs, mask_lo));
+        const int8x16_t  q23 = vqtbl1q_s8(lut, vshrq_n_u8(qs, 4));
+        const int16x8_t  s0  = vmovl_s8(vget_low_s8(q01));
+        const int16x8_t  s1  = vmovl_s8(vget_high_s8(q01));
+        const int16x8_t  s2  = vmovl_s8(vget_low_s8(q23));
+        const int16x8_t  s3  = vmovl_s8(vget_high_s8(q23));
+
+        const int32_t off = b << 5;
+        vst1q_f32(dst + off +  0, vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s0))),  vd), vld1q_f32(gate + off +  0)));
+        vst1q_f32(dst + off +  4, vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s0))), vd), vld1q_f32(gate + off +  4)));
+        vst1q_f32(dst + off +  8, vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s1))),  vd), vld1q_f32(gate + off +  8)));
+        vst1q_f32(dst + off + 12, vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s1))), vd), vld1q_f32(gate + off + 12)));
+        vst1q_f32(dst + off + 16, vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s2))),  vd), vld1q_f32(gate + off + 16)));
+        vst1q_f32(dst + off + 20, vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s2))), vd), vld1q_f32(gate + off + 20)));
+        vst1q_f32(dst + off + 24, vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s3))),  vd), vld1q_f32(gate + off + 24)));
+        vst1q_f32(dst + off + 28, vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s3))), vd), vld1q_f32(gate + off + 28)));
+    }
+}
+
+float dspine_sel_dot_iq4_nl_f32(const float * a, const uint8_t * raw_iq4_nl, int32_t n) {
+    const int32_t nb = n >> 5;
+    const uint8x16_t mask_lo = vdupq_n_u8(0x0Fu);
+    const int8x16_t  lut     = dspine_sel_iq4_nl_lut();
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+    float32x4_t acc1 = vdupq_n_f32(0.0f);
+    for (int32_t b = 0; b < nb; ++b) {
+        const uint8_t * blk = raw_iq4_nl + (size_t) b * 18u;
+        const float32x4_t vd = dspine_sel_f16_to_f32x4(blk);
+
+        const uint8x16_t qs  = vld1q_u8(blk + 2u);
+        const int8x16_t  q01 = vqtbl1q_s8(lut, vandq_u8(qs, mask_lo));
+        const int8x16_t  q23 = vqtbl1q_s8(lut, vshrq_n_u8(qs, 4));
+        const int16x8_t  s0  = vmovl_s8(vget_low_s8(q01));
+        const int16x8_t  s1  = vmovl_s8(vget_high_s8(q01));
+        const int16x8_t  s2  = vmovl_s8(vget_low_s8(q23));
+        const int16x8_t  s3  = vmovl_s8(vget_high_s8(q23));
+
+        const int32_t off = b << 5;
+        acc0 = vfmaq_f32(acc0, vld1q_f32(a + off +  0), vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s0))),  vd));
+        acc1 = vfmaq_f32(acc1, vld1q_f32(a + off +  4), vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s0))), vd));
+        acc0 = vfmaq_f32(acc0, vld1q_f32(a + off +  8), vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s1))),  vd));
+        acc1 = vfmaq_f32(acc1, vld1q_f32(a + off + 12), vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s1))), vd));
+        acc0 = vfmaq_f32(acc0, vld1q_f32(a + off + 16), vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s2))),  vd));
+        acc1 = vfmaq_f32(acc1, vld1q_f32(a + off + 20), vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s2))), vd));
+        acc0 = vfmaq_f32(acc0, vld1q_f32(a + off + 24), vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s3))),  vd));
+        acc1 = vfmaq_f32(acc1, vld1q_f32(a + off + 28), vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s3))), vd));
+    }
+    return vaddvq_f32(vaddq_f32(acc0, acc1));
+}
+
+void dspine_sel_prefix_init_iq4_nl_f32(float * state, float * cond, const uint8_t * raw_iq4_nl, const float * gate, int32_t n) {
+    const int32_t nb = n >> 5;
+    const uint8x16_t mask_lo = vdupq_n_u8(0x0Fu);
+    const int8x16_t  lut     = dspine_sel_iq4_nl_lut();
+    for (int32_t b = 0; b < nb; ++b) {
+        const uint8_t * blk = raw_iq4_nl + (size_t) b * 18u;
+        const float32x4_t vd = dspine_sel_f16_to_f32x4(blk);
+
+        const uint8x16_t qs  = vld1q_u8(blk + 2u);
+        const int8x16_t  q01 = vqtbl1q_s8(lut, vandq_u8(qs, mask_lo));
+        const int8x16_t  q23 = vqtbl1q_s8(lut, vshrq_n_u8(qs, 4));
+        const int16x8_t  s0  = vmovl_s8(vget_low_s8(q01));
+        const int16x8_t  s1  = vmovl_s8(vget_high_s8(q01));
+        const int16x8_t  s2  = vmovl_s8(vget_low_s8(q23));
+        const int16x8_t  s3  = vmovl_s8(vget_high_s8(q23));
+
+        const int32_t off = b << 5;
+        const float32x4_t p0 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s0))),  vd);
+        const float32x4_t p1 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s0))), vd);
+        const float32x4_t p2 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s1))),  vd);
+        const float32x4_t p3 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s1))), vd);
+        const float32x4_t p4 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s2))),  vd);
+        const float32x4_t p5 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s2))), vd);
+        const float32x4_t p6 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s3))),  vd);
+        const float32x4_t p7 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s3))), vd);
+
+        vst1q_f32(state + off +  0, p0); vst1q_f32(cond + off +  0, vmulq_f32(p0, vld1q_f32(gate + off +  0)));
+        vst1q_f32(state + off +  4, p1); vst1q_f32(cond + off +  4, vmulq_f32(p1, vld1q_f32(gate + off +  4)));
+        vst1q_f32(state + off +  8, p2); vst1q_f32(cond + off +  8, vmulq_f32(p2, vld1q_f32(gate + off +  8)));
+        vst1q_f32(state + off + 12, p3); vst1q_f32(cond + off + 12, vmulq_f32(p3, vld1q_f32(gate + off + 12)));
+        vst1q_f32(state + off + 16, p4); vst1q_f32(cond + off + 16, vmulq_f32(p4, vld1q_f32(gate + off + 16)));
+        vst1q_f32(state + off + 20, p5); vst1q_f32(cond + off + 20, vmulq_f32(p5, vld1q_f32(gate + off + 20)));
+        vst1q_f32(state + off + 24, p6); vst1q_f32(cond + off + 24, vmulq_f32(p6, vld1q_f32(gate + off + 24)));
+        vst1q_f32(state + off + 28, p7); vst1q_f32(cond + off + 28, vmulq_f32(p7, vld1q_f32(gate + off + 28)));
+    }
+}
+
+void dspine_sel_prefix_step_iq4_nl_f32(
+        float * state, float * cond, const uint8_t * raw_iq4_nl,
+        const float * decay, const float * one_m_d, const float * gate, int32_t n) {
+    const int32_t nb = n >> 5;
+    const uint8x16_t mask_lo = vdupq_n_u8(0x0Fu);
+    const int8x16_t  lut     = dspine_sel_iq4_nl_lut();
+    for (int32_t b = 0; b < nb; ++b) {
+        const uint8_t * blk = raw_iq4_nl + (size_t) b * 18u;
+        const float32x4_t vd = dspine_sel_f16_to_f32x4(blk);
+
+        const uint8x16_t qs  = vld1q_u8(blk + 2u);
+        const int8x16_t  q01 = vqtbl1q_s8(lut, vandq_u8(qs, mask_lo));
+        const int8x16_t  q23 = vqtbl1q_s8(lut, vshrq_n_u8(qs, 4));
+        const int16x8_t  s0  = vmovl_s8(vget_low_s8(q01));
+        const int16x8_t  s1  = vmovl_s8(vget_high_s8(q01));
+        const int16x8_t  s2  = vmovl_s8(vget_low_s8(q23));
+        const int16x8_t  s3  = vmovl_s8(vget_high_s8(q23));
+
+        const int32_t off = b << 5;
+        auto upd = [&](int32_t delta, float32x4_t vp) {
+            const int32_t i = off + delta;
+            const float32x4_t vs = vaddq_f32(
+                    vmulq_f32(vld1q_f32(decay + i), vld1q_f32(state + i)),
+                    vmulq_f32(vld1q_f32(one_m_d + i), vp));
+            vst1q_f32(state + i, vs);
+            vst1q_f32(cond  + i, vmulq_f32(vs, vld1q_f32(gate + i)));
+        };
+        upd( 0, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s0))),  vd));
+        upd( 4, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s0))), vd));
+        upd( 8, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s1))),  vd));
+        upd(12, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s1))), vd));
+        upd(16, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s2))),  vd));
+        upd(20, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s2))), vd));
+        upd(24, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s3))),  vd));
+        upd(28, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s3))), vd));
+    }
+}
 #endif
 
 // Exact CLSM-DFlash rank-R Markov / Running Prefix-State Recurrent Selector greedy walk
@@ -554,10 +705,12 @@ bool dspine_run_selector_walk(
 #if defined(__aarch64__)
     const uint8_t * prev_base = (const uint8_t *) prev_t->data;
     const size_t    prev_nb1  = prev_t->nb[1];
-    const bool prev_fast_q4_0 = (prev_t->type == GGML_TYPE_Q4_0) && ((rank & 31) == 0);
-    const bool prev_fast_q8_0 = (prev_t->type == GGML_TYPE_Q8_0) && ((rank & 31) == 0);
-    const bool next_fast_q4_0 = (next_t->type == GGML_TYPE_Q4_0) && ((rank & 31) == 0);
-    const bool next_fast_q8_0 = (next_t->type == GGML_TYPE_Q8_0) && ((rank & 31) == 0);
+    const bool prev_fast_q4_0   = (prev_t->type == GGML_TYPE_Q4_0)   && ((rank & 31) == 0);
+    const bool prev_fast_q8_0   = (prev_t->type == GGML_TYPE_Q8_0)   && ((rank & 31) == 0);
+    const bool prev_fast_iq4_nl = (prev_t->type == GGML_TYPE_IQ4_NL) && ((rank & 31) == 0);
+    const bool next_fast_q4_0   = (next_t->type == GGML_TYPE_Q4_0)   && ((rank & 31) == 0);
+    const bool next_fast_q8_0   = (next_t->type == GGML_TYPE_Q8_0)   && ((rank & 31) == 0);
+    const bool next_fast_iq4_nl = (next_t->type == GGML_TYPE_IQ4_NL) && ((rank & 31) == 0);
 #endif
 
     int32_t pred_tok = anc_tok;
@@ -600,6 +753,12 @@ bool dspine_run_selector_walk(
                     dspine_sel_prefix_init_q8_0_f32(pstate, st.sel_cond_buf.data(), prev_base + (size_t) pred_tok * prev_nb1, gate_row, rank);
                 } else {
                     dspine_sel_prefix_step_q8_0_f32(pstate, st.sel_cond_buf.data(), prev_base + (size_t) pred_tok * prev_nb1, decay_ptr, one_m_d_ptr, gate_row, rank);
+                }
+            } else if (prev_fast_iq4_nl) {
+                if (pos == 0) {
+                    dspine_sel_prefix_init_iq4_nl_f32(pstate, st.sel_cond_buf.data(), prev_base + (size_t) pred_tok * prev_nb1, gate_row, rank);
+                } else {
+                    dspine_sel_prefix_step_iq4_nl_f32(pstate, st.sel_cond_buf.data(), prev_base + (size_t) pred_tok * prev_nb1, decay_ptr, one_m_d_ptr, gate_row, rank);
                 }
             } else {
                 const float * prev_f32 = dspine_dequant_row(prev_t, pred_tok, st.sel_prev_buf);
@@ -650,6 +809,8 @@ bool dspine_run_selector_walk(
                 dspine_sel_mul_q4_0_f32(st.sel_cond_buf.data(), prev_base + (size_t) pred_tok * prev_nb1, gate_row, rank);
             } else if (prev_fast_q8_0) {
                 dspine_sel_mul_q8_0_f32(st.sel_cond_buf.data(), prev_base + (size_t) pred_tok * prev_nb1, gate_row, rank);
+            } else if (prev_fast_iq4_nl) {
+                dspine_sel_mul_iq4_nl_f32(st.sel_cond_buf.data(), prev_base + (size_t) pred_tok * prev_nb1, gate_row, rank);
             } else {
                 const float * prev_f32 = dspine_dequant_row(prev_t, pred_tok, st.sel_prev_buf);
                 int32_t d = 0;
@@ -680,6 +841,8 @@ bool dspine_run_selector_walk(
                 dot = dspine_sel_dot_q4_0_f32(st.sel_cond_buf.data(), next_base + (size_t) tok_id * next_nb1, rank);
             } else if (next_fast_q8_0) {
                 dot = dspine_sel_dot_q8_0_f32(st.sel_cond_buf.data(), next_base + (size_t) tok_id * next_nb1, rank);
+            } else if (next_fast_iq4_nl) {
+                dot = dspine_sel_dot_iq4_nl_f32(st.sel_cond_buf.data(), next_base + (size_t) tok_id * next_nb1, rank);
             } else {
                 dot = dspine_sel_dot_f32(st.sel_cond_buf.data(), dspine_dequant_row(next_t, tok_id, st.sel_next_buf), rank);
             }
@@ -1729,10 +1892,12 @@ bool dspine_run_minitail_walk(
 #if defined(__aarch64__)
     const uint8_t * prev_base = use_hybrid_markov ? (const uint8_t *) prev_t->data : nullptr;
     const size_t    prev_nb1  = use_hybrid_markov ? prev_t->nb[1] : 0;
-    const bool prev_fast_q4_0 = use_hybrid_markov && (prev_t->type == GGML_TYPE_Q4_0) && ((markov_rank & 31) == 0);
-    const bool prev_fast_q8_0 = use_hybrid_markov && (prev_t->type == GGML_TYPE_Q8_0) && ((markov_rank & 31) == 0);
-    const bool next_fast_q4_0 = use_hybrid_markov && (next_t->type == GGML_TYPE_Q4_0) && ((markov_rank & 31) == 0);
-    const bool next_fast_q8_0 = use_hybrid_markov && (next_t->type == GGML_TYPE_Q8_0) && ((markov_rank & 31) == 0);
+    const bool prev_fast_q4_0   = use_hybrid_markov && (prev_t->type == GGML_TYPE_Q4_0)   && ((markov_rank & 31) == 0);
+    const bool prev_fast_q8_0   = use_hybrid_markov && (prev_t->type == GGML_TYPE_Q8_0)   && ((markov_rank & 31) == 0);
+    const bool prev_fast_iq4_nl = use_hybrid_markov && (prev_t->type == GGML_TYPE_IQ4_NL) && ((markov_rank & 31) == 0);
+    const bool next_fast_q4_0   = use_hybrid_markov && (next_t->type == GGML_TYPE_Q4_0)   && ((markov_rank & 31) == 0);
+    const bool next_fast_q8_0   = use_hybrid_markov && (next_t->type == GGML_TYPE_Q8_0)   && ((markov_rank & 31) == 0);
+    const bool next_fast_iq4_nl = use_hybrid_markov && (next_t->type == GGML_TYPE_IQ4_NL) && ((markov_rank & 31) == 0);
 #endif
 
     int32_t pred_tok = anc_tok;
@@ -1818,6 +1983,12 @@ bool dspine_run_minitail_walk(
                     } else {
                         dspine_sel_prefix_step_q8_0_f32(pstate, st.sel_cond_buf.data(), prev_base + (size_t) pred_tok * prev_nb1, decay_ptr, one_m_d_ptr, gate_row, markov_rank);
                     }
+                } else if (prev_fast_iq4_nl) {
+                    if (pos == 0) {
+                        dspine_sel_prefix_init_iq4_nl_f32(pstate, st.sel_cond_buf.data(), prev_base + (size_t) pred_tok * prev_nb1, gate_row, markov_rank);
+                    } else {
+                        dspine_sel_prefix_step_iq4_nl_f32(pstate, st.sel_cond_buf.data(), prev_base + (size_t) pred_tok * prev_nb1, decay_ptr, one_m_d_ptr, gate_row, markov_rank);
+                    }
                 } else {
                     const float * prev_f32 = dspine_dequant_row(prev_t, pred_tok, st.sel_prev_buf);
                     if (pos == 0) {
@@ -1854,6 +2025,8 @@ bool dspine_run_minitail_walk(
                     dspine_sel_mul_q4_0_f32(st.sel_cond_buf.data(), prev_base + (size_t) pred_tok * prev_nb1, gate_row, markov_rank);
                 } else if (prev_fast_q8_0) {
                     dspine_sel_mul_q8_0_f32(st.sel_cond_buf.data(), prev_base + (size_t) pred_tok * prev_nb1, gate_row, markov_rank);
+                } else if (prev_fast_iq4_nl) {
+                    dspine_sel_mul_iq4_nl_f32(st.sel_cond_buf.data(), prev_base + (size_t) pred_tok * prev_nb1, gate_row, markov_rank);
                 } else {
                     const float * prev_f32 = dspine_dequant_row(prev_t, pred_tok, st.sel_prev_buf);
                     for (int32_t d = 0; d < markov_rank; ++d) {
@@ -1981,6 +2154,8 @@ bool dspine_run_minitail_walk(
                         mk_dot = dspine_sel_dot_q4_0_f32(st.sel_cond_buf.data(), next_base + (size_t) tok_id * next_nb1, markov_rank);
                     } else if (next_fast_q8_0) {
                         mk_dot = dspine_sel_dot_q8_0_f32(st.sel_cond_buf.data(), next_base + (size_t) tok_id * next_nb1, markov_rank);
+                    } else if (next_fast_iq4_nl) {
+                        mk_dot = dspine_sel_dot_iq4_nl_f32(st.sel_cond_buf.data(), next_base + (size_t) tok_id * next_nb1, markov_rank);
                     } else {
                         mk_dot = dspine_sel_dot_f32(st.sel_cond_buf.data(), dspine_dequant_row(next_t, tok_id, st.sel_next_buf), markov_rank);
                     }
@@ -3104,23 +3279,35 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
 
         const bool use_qsa_fa = (qsa_fa_mode >= 1 && gmode == 0) || (qsa_fa_mode >= 2 && gmode > 0);
         if (use_qsa_fa) {
-            // Pass permuted Q directly to FLASH_ATTN_EXT (uses native q_transposed path, no CONT copy),
-            // and CONCAT K/V in F16 directly via HTP_GET_ROWS_KERNEL_HEAD_SPLIT_F16.
+            // Pass permuted Q directly to FLASH_ATTN_EXT (uses native q_transposed path, no CONT copy).
+            // When target QSA KV cache is native Q8_0 on the same HTP device (non-transposed V), keep
+            // K/V in native Q8_0 via HTP_GET_ROWS_KERNEL_HEAD_SPLIT_Q8_0 (zero Q8_0->F32->F16 dequant,
+            // 2x smaller KV prefix writes/reads in DDR and ~3.4 MiB less draft compute buffer).
+            const bool use_qsa_kv_q8 = qsa_n_kv > 0 && !use_ext && !tgt_kv->get_v_trans() &&
+                    (n_hd % 32) == 0 &&
+                    tgt_kv->get_k_raw(ds.qsa_target_layers[li]) != nullptr &&
+                    tgt_kv->get_v_raw(ds.qsa_target_layers[li]) != nullptr &&
+                    tgt_kv->get_k_raw(ds.qsa_target_layers[li])->type == GGML_TYPE_Q8_0 &&
+                    tgt_kv->get_v_raw(ds.qsa_target_layers[li])->type == GGML_TYPE_Q8_0 &&
+                    dspine_same_htp_dev(model.layers[li].wq, tgt_kv->get_k_raw(ds.qsa_target_layers[li])) &&
+                    dspine_same_htp_dev(model.layers[li].wq, tgt_kv->get_v_raw(ds.qsa_target_layers[li]));
+            const ggml_type qsa_kv_type = use_qsa_kv_q8 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+
             ggml_tensor * Q_c = Q_p;
-            ggml_tensor * K_blk_f16 = ggml_cast(ctx0, ggml_permute(ctx0, K_blk, 0, 2, 1, 3), GGML_TYPE_F16);
-            ggml_tensor * V_blk_f16 = ggml_cast(ctx0, ggml_permute(ctx0, V_blk, 0, 2, 1, 3), GGML_TYPE_F16);
-            ggml_tensor * K_f16 = K_blk_f16;
-            ggml_tensor * V_f16 = V_blk_f16;
+            ggml_tensor * K_blk_kv = ggml_cast(ctx0, ggml_permute(ctx0, K_blk, 0, 2, 1, 3), qsa_kv_type);
+            ggml_tensor * V_blk_kv = ggml_cast(ctx0, ggml_permute(ctx0, V_blk, 0, 2, 1, 3), qsa_kv_type);
+            ggml_tensor * K_f16 = K_blk_kv;
+            ggml_tensor * V_f16 = V_blk_kv;
             if (qsa_n_kv > 0) {
-                // Expand tiny current-block K/V F16 projections first so each
-                // GET_ROWS -> RESHAPE -> PERMUTE -> CPY(F16) -> CONCAT(dim=1) chain
-                // stays strictly adjacent for single-pass HTP_GET_ROWS_KERNEL_HEAD_SPLIT_F16 fusion.
-                ggml_build_forward_expand(gf, K_blk_f16);
-                ggml_build_forward_expand(gf, V_blk_f16);
-                ggml_tensor * K_pre_f16 = ggml_cast(ctx0, ggml_permute(ctx0, K_pre, 0, 2, 1, 3), GGML_TYPE_F16);
-                ggml_tensor * V_pre_f16 = ggml_cast(ctx0, ggml_permute(ctx0, V_pre, 0, 2, 1, 3), GGML_TYPE_F16);
-                K_f16 = ggml_concat(ctx0, K_pre_f16, K_blk_f16, 1); // [n_hd, n_tot_kv, n_head_kv]
-                V_f16 = ggml_concat(ctx0, V_pre_f16, V_blk_f16, 1); // [n_hd, n_tot_kv, n_head_kv]
+                // Expand tiny current-block K/V projections first so each
+                // GET_ROWS -> RESHAPE -> PERMUTE -> CPY(F16|Q8_0) -> CONCAT(dim=1) chain
+                // stays strictly adjacent for single-pass HTP_GET_ROWS_KERNEL_HEAD_SPLIT_{F16,Q8_0} fusion.
+                ggml_build_forward_expand(gf, K_blk_kv);
+                ggml_build_forward_expand(gf, V_blk_kv);
+                ggml_tensor * K_pre_kv = ggml_cast(ctx0, ggml_permute(ctx0, K_pre, 0, 2, 1, 3), qsa_kv_type);
+                ggml_tensor * V_pre_kv = ggml_cast(ctx0, ggml_permute(ctx0, V_pre, 0, 2, 1, 3), qsa_kv_type);
+                K_f16 = ggml_concat(ctx0, K_pre_kv, K_blk_kv, 1); // [n_hd, n_tot_kv, n_head_kv]
+                V_f16 = ggml_concat(ctx0, V_pre_kv, V_blk_kv, 1); // [n_hd, n_tot_kv, n_head_kv]
             }
 
             if (gmode == 0) {
