@@ -12,3 +12,4 @@
 96-sdcpp-config-isolation-and-abi.patch
 97-hexagon-imagegen-kernels.patch
 98-sdcpp-runtime-prefetch-and-cache.patch
+99-hexagon-moss-v81-fusions.patch
