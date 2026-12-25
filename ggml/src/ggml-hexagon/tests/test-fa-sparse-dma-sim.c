@@ -1,4 +1,5 @@
 // Qwen4 exact-shape (D=256, G=8, Hkv=2, 4K/8K/16K, M=1 & M=6, F16 & Q8_0)
+// plus 32K+ multi-stripe QSA mask retention compaction regression (M=6).
 // Hexagon simulator profiling & parity harness for HMX FLASH_ATTN_EXT sparse DMA & blk4.
 //
 // Measures exact per-phase HVX cycles, DMA bytes/descriptors/bubbles, VTCM vs DDR mask
@@ -453,6 +454,268 @@ static uint32_t fill_realistic_qwen4_qsa_mask(uint32_t M, uint32_t nek1, bool in
     return union_cnt * 4u;
 }
 
+// ============================================================================
+// 32K+ multi-stripe QSA mask retention regression
+//
+// fa_scan_compact_sparse_runs() used to split masks wider than
+// FA_SPARSE_MAX_STRIPE_COLS (32768) into stripes, re-DMA the mask in pass 2
+// and fall back to the scalar L1-staged compactor.  When the full mask fits
+// in the VTCM stripe scratch it is now DMA'd once, scanned in place and
+// compacted as a single stripe (batched HVX vgather fast path).  These cases
+// pin down:
+//   - exact compacted-mask output vs the original mask,
+//   - single-pass mask DMA bytes for the retained path,
+//   - unchanged single-stripe boundary behavior,
+//   - the legacy multi-stripe fallback still works and produces the same mask.
+// ============================================================================
+#define MS_MAX_ROWS 6u
+#define MS_MAX_NEK1 34048u
+#define MS_MAX_BLK4 (MS_MAX_NEK1 >> 2)
+
+static uint32_t fill_multistripe_qsa_mask(__fp16 * dst, uint32_t M, uint32_t nek1) {
+    const uint32_t n_blk4 = (nek1 + 3u) >> 2;
+    const union { uint16_t u; __fp16 h; } ninf = { .u = 0xfc00u };
+    const union { uint16_t u; __fp16 h; } zero = { .u = 0x0000u };
+    static uint8_t shared_blk[MS_MAX_BLK4];
+    static uint8_t row_blk[MS_MAX_BLK4];
+    memset(shared_blk, 0, n_blk4);
+    for (uint32_t b = 0; b < 8u && b < n_blk4; ++b) shared_blk[b] = 1;
+    const uint32_t win_lo = (n_blk4 > 64u) ? (n_blk4 - 64u) : 0u;
+    for (uint32_t b = win_lo; b < n_blk4; ++b) shared_blk[b] = 1;
+
+    uint32_t rng      = 0x51a7c3d1u ^ (nek1 * 17u);
+    uint32_t n_shared = 72u;
+    while (n_shared < 392u && n_shared < n_blk4) {
+        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+        const uint32_t b = 8u + (rng % (win_lo > 8u ? (win_lo - 8u) : 1u));
+        if (!shared_blk[b]) { shared_blk[b] = 1; n_shared++; }
+        if ((rng & 3u) != 0u && b + 2u < win_lo && !shared_blk[b + 2u] && n_shared < 392u) {
+            shared_blk[b + 2u] = 1; n_shared++;
+        }
+        if ((rng & 7u) == 0u && b + 5u < win_lo && !shared_blk[b + 5u] && n_shared < 392u) {
+            shared_blk[b + 5u] = 1; n_shared++;
+        }
+    }
+
+    for (uint32_t r = 0; r < M; ++r) {
+        memcpy(row_blk, shared_blk, n_blk4);
+        uint32_t cnt  = n_shared;
+        uint32_t rrng = 0x2468ace1u + r * 0x9e3779b1u + nek1;
+        while (cnt < 514u && cnt < n_blk4) {
+            rrng ^= rrng << 13; rrng ^= rrng >> 17; rrng ^= rrng << 5;
+            const uint32_t b = 8u + (rrng % (win_lo > 8u ? (win_lo - 8u) : 1u));
+            if (!row_blk[b]) { row_blk[b] = 1; cnt++; }
+        }
+        const uint32_t causal_end = nek1 - (M - 1u - r);
+        for (uint32_t c = 0; c < nek1; ++c) {
+            const uint32_t b = c >> 2;
+            dst[(size_t) r * nek1 + c] = (c < causal_end && row_blk[b]) ? zero.h : ninf.h;
+        }
+    }
+
+    uint32_t union_toks = 0u;
+    for (uint32_t c = 0; c < nek1; ++c) {
+        for (uint32_t r = 0; r < M; ++r) {
+            const union { __fp16 h; uint16_t u; } v = { .h = dst[(size_t) r * nek1 + c] };
+            if (v.u != 0xfc00u) { union_toks++; break; }
+        }
+    }
+    return union_toks;
+}
+
+typedef struct {
+    uint32_t n_chunks;
+    uint32_t n_runs;
+    uint32_t tot_rows;
+    uint32_t n_active_blocks;
+    uint32_t ref_mismatches;
+    size_t   chunk_mask_elems;
+    uint64_t mask_dma_bytes;
+    uint64_t total_dma_bytes;
+    uint64_t pcycles;
+    bool     dense_scanned;
+    bool     mask_base_is_dst;
+} ms_scan_result_t;
+
+static void ms_scan_once(
+        uint8_t * vtcm_base, uint32_t n_hvx,
+        const __fp16 * mask, uint32_t M, uint32_t nek1, uint32_t Bc,
+        size_t scratch_bytes, uint32_t max_active_budget, uint32_t gap_bridge,
+        __fp16 * dst, size_t dst_bytes, ms_scan_result_t * res) {
+    struct hmx_fa_ddr_spad * const ddr = (struct hmx_fa_ddr_spad *) g_ddr_spad;
+    const size_t mask_row_stride  = hex_align_up((size_t) Bc * sizeof(__fp16), 128u) / sizeof(__fp16);
+    const size_t chunk_mask_elems = (size_t) M * mask_row_stride;
+
+    struct htp_tensor tm;
+    memset(&tm, 0, sizeof(tm));
+    tm.type  = HTP_TYPE_F16;
+    tm.ne[0] = nek1; tm.ne[1] = M; tm.ne[2] = 1; tm.ne[3] = 1;
+    tm.nb[0] = sizeof(__fp16);
+    tm.nb[1] = (size_t) nek1 * sizeof(__fp16);
+    tm.nb[2] = (size_t) M * tm.nb[1];
+    tm.nb[3] = tm.nb[2];
+    tm.data  = (dma_addr_t) (uintptr_t) mask;
+
+    static dma_queue dq;
+    memset(&dq, 0, sizeof(dq));
+    g_sim_dma_cap = 256u;
+    g_sim_mask_lo = (uint64_t) (uintptr_t) mask;
+    g_sim_mask_hi = g_sim_mask_lo + (uint64_t) M * tm.nb[1];
+
+    size_t   chunk_elems_out = 0u;
+    __fp16 * mask_base       = NULL;
+    uint32_t n_active        = 0u;
+    bool     dense_scanned   = false;
+    const uint32_t n_kv_blocks = (nek1 + Bc - 1u) / Bc;
+
+    const uint64_t t0 = hexagon_sim_read_pcycles();
+    const uint32_t n_chunks = fa_scan_compact_sparse_runs(
+        (work_queue_t) (uintptr_t) 1, n_hvx, &dq, &tm,
+        0u, M, 0u, nek1, Bc,
+        FA_SPARSE_MAX_RUNS_PER_CHK, max_active_budget, gap_bridge,
+        vtcm_base, scratch_bytes,
+        dst, dst_bytes,
+        NULL, 0u,
+        mask_row_stride,
+        ddr->sparse_runs, ddr->sparse_chunk_run_begin, ddr->sparse_chunk_kv_rows,
+        &chunk_elems_out, &mask_base,
+        n_kv_blocks, ddr->active_blocks, ddr->block_all_zero, &n_active, &dense_scanned);
+    const uint64_t dt = hexagon_sim_read_pcycles() - t0;
+
+    uint32_t n_runs = 0u, tot_rows = 0u, ref_bad = 0u;
+    if (n_chunks > 0u) {
+        static uint16_t cols[4096];
+        n_runs = ddr->sparse_chunk_run_begin[n_chunks];
+        for (uint32_t ch = 0; ch < n_chunks; ++ch) {
+            const uint32_t rb = ddr->sparse_chunk_run_begin[ch];
+            const uint32_t re = ddr->sparse_chunk_run_begin[ch + 1u];
+            uint32_t ncols = 0u;
+            for (uint32_t ri = rb; ri < re; ++ri) {
+                const uint32_t rs = ddr->sparse_runs[ri].start;
+                const uint32_t rl = ddr->sparse_runs[ri].len;
+                if (rs + rl > nek1) ref_bad++;
+                for (uint32_t k = 0; k < rl; ++k) {
+                    if (ncols < 4096u) cols[ncols] = (uint16_t) (rs + k);
+                    ncols++;
+                }
+            }
+            if (ncols != ddr->sparse_chunk_kv_rows[ch]) ref_bad++;
+            if (ncols > 4096u) { ref_bad += ncols; continue; }
+            for (uint32_t r = 0; r < M; ++r) {
+                const __fp16 * const src_row = mask + (size_t) r * nek1;
+                const __fp16 * const dst_row = dst + (size_t) ch * chunk_mask_elems +
+                                               (size_t) r * mask_row_stride;
+                for (uint32_t k = 0; k < ncols; ++k) {
+                    const union { __fp16 h; uint16_t u; } e = { .h = src_row[cols[k]] };
+                    const union { __fp16 h; uint16_t u; } a = { .h = dst_row[k] };
+                    if (e.u != a.u) ref_bad++;
+                }
+            }
+        }
+        for (uint32_t ch = 0; ch < n_chunks; ++ch) tot_rows += ddr->sparse_chunk_kv_rows[ch];
+    }
+
+    if (res != NULL) {
+        res->n_chunks         = n_chunks;
+        res->n_runs           = n_runs;
+        res->tot_rows         = tot_rows;
+        res->n_active_blocks  = n_active;
+        res->ref_mismatches   = ref_bad;
+        res->chunk_mask_elems = chunk_elems_out;
+        res->mask_dma_bytes   = dq.mask_bytes;
+        res->total_dma_bytes  = dq.total_bytes;
+        res->pcycles          = dt;
+        res->dense_scanned    = dense_scanned;
+        res->mask_base_is_dst = (mask_base == dst);
+    }
+}
+
+static void multistripe_mask_retention(uint8_t * vtcm_base, size_t vtcm_budget, uint32_t n_hvx) {
+    printf("\n--- [4] 32K+ Multi-Stripe QSA Mask Retention (M=%u, Qwen4 D=%u layout) ---\n",
+           (unsigned) MS_MAX_ROWS, (unsigned) MAX_D);
+    __fp16 * const mask = (__fp16 *) memalign(
+        128u, hex_round_up((size_t) MS_MAX_ROWS * MS_MAX_NEK1 * sizeof(__fp16), 128u));
+    CHECK(mask != NULL, "multistripe mask alloc failed");
+    if (mask == NULL) return;
+
+    size_t Br = 0u, Bc_s = 0u;
+    const int rc_find = hmx_fa_find_chunk_size(&Br, &Bc_s, MAX_G, MAX_D, MAX_D, MS_MAX_ROWS,
+                                               MS_MAX_NEK1, vtcm_budget, n_hvx,
+                                               true, true, false, 16u, 1u);
+    CHECK(rc_find == 0, "multistripe find_chunk_size failed (%d)", rc_find);
+    if (rc_find != 0) { free(mask); return; }
+    const uint32_t Bc = (uint32_t) Bc_s;
+    const size_t k_tile_bytes  = hex_align_up((size_t) Bc * MAX_D * sizeof(__fp16), 2048u);
+    const size_t scratch_bytes = 2u * k_tile_bytes;   // factx.k_tile_bytes * (pipeline ? 2 : 1)
+
+    const size_t row_cap_a = (scratch_bytes / MS_MAX_ROWS) & ~(size_t) 127u;
+    const size_t row_cap_b = (size_t) DMA_MAX_2D_ROW_SIZE & ~(size_t) 127u;
+    const size_t max_row_stride_cap = (row_cap_a < row_cap_b) ? row_cap_a : row_cap_b;
+    uint32_t max_stripe_cols = (uint32_t) ((max_row_stride_cap / sizeof(__fp16)) & ~(size_t) 63u);
+    if (max_stripe_cols > FA_SPARSE_MAX_STRIPE_COLS) max_stripe_cols = FA_SPARSE_MAX_STRIPE_COLS;
+    max_stripe_cols = (max_stripe_cols / Bc) * Bc;
+
+    __fp16 * const dst_a = (__fp16 *) (vtcm_base + (2u << 20));
+    const size_t dst_bytes = 1u << 20;
+
+    printf("  Qwen4 layout: Br/Bc=%zu/%u, scratch=%zu B, max_stripe_cols=%u (FA_SPARSE_MAX_STRIPE_COLS=%u)\n",
+           Br, (unsigned) Bc, scratch_bytes, (unsigned) max_stripe_cols,
+           (unsigned) FA_SPARSE_MAX_STRIPE_COLS);
+
+    const struct { const char * name; uint32_t nek1; bool legacy; } cases[] = {
+        { "single-stripe-edge", max_stripe_cols,       false },
+        { "multi-stripe-edge ", max_stripe_cols + 64u, false },
+        { "32K-33792-retain  ", 33792u,                false },
+        { "32K-34048-retain  ", 34048u,                false },
+        { "32K-33792-legacy  ", 33792u,                true  },
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        const uint32_t nek1 = cases[i].nek1;
+        const uint32_t union_toks = fill_multistripe_qsa_mask(mask, MS_MAX_ROWS, nek1);
+        const uint32_t gap    = (nek1 >= 6144u) ? FA_SPARSE_GAP_BRIDGE_BLK4 : 0u;
+        const uint32_t budget = (uint32_t) (((uint64_t) nek1 * 75u) / 100u);
+        const size_t scratch_case = cases[i].legacy ? 300000u : scratch_bytes;
+
+        ms_scan_result_t r;
+        memset(&r, 0, sizeof(r));
+        ms_scan_once(vtcm_base, n_hvx, mask, MS_MAX_ROWS, nek1, Bc,
+                     scratch_case, budget, gap, dst_a, dst_bytes, &r);
+
+        const uint64_t one_pass_bytes = (uint64_t) MS_MAX_ROWS * (uint64_t) nek1 * sizeof(__fp16);
+        const bool expect_retained = !cases[i].legacy && (nek1 > max_stripe_cols) &&
+            ((size_t) MS_MAX_ROWS * hex_round_up((size_t) nek1 * sizeof(__fp16), 128u) <= scratch_bytes);
+
+        printf("  %s | nek1=%5u union=%5u | ch=%2u runs=%4u rows=%5u | maskDMA=%7llu B | cyc=%9llu | mism=%u | retained=%d\n",
+               cases[i].name, (unsigned) nek1, (unsigned) union_toks,
+               (unsigned) r.n_chunks, (unsigned) r.n_runs, (unsigned) r.tot_rows,
+               (unsigned long long) r.mask_dma_bytes, (unsigned long long) r.pcycles,
+               (unsigned) r.ref_mismatches, expect_retained ? 1 : 0);
+
+        CHECK(r.n_chunks > 0u, "%s nek1=%u: sparse scan unexpectedly bailed out", cases[i].name, (unsigned) nek1);
+        CHECK(r.ref_mismatches == 0u, "%s nek1=%u: %u compacted mask mismatches vs reference",
+              cases[i].name, (unsigned) nek1, (unsigned) r.ref_mismatches);
+        CHECK(r.chunk_mask_elems == (size_t) MS_MAX_ROWS *
+              (hex_align_up((size_t) Bc * sizeof(__fp16), 128u) / sizeof(__fp16)),
+              "%s nek1=%u: chunk_mask_elems=%zu", cases[i].name, (unsigned) nek1, r.chunk_mask_elems);
+        CHECK(r.mask_base_is_dst, "%s nek1=%u: compacted mask not written to vtcm_mask_dst",
+              cases[i].name, (unsigned) nek1);
+
+        if (!cases[i].legacy) {
+            CHECK(r.mask_dma_bytes == one_pass_bytes,
+                  "%s nek1=%u: mask DMA %llu B != single pass %llu B (expected single-pass mask read)",
+                  cases[i].name, (unsigned) nek1,
+                  (unsigned long long) r.mask_dma_bytes, (unsigned long long) one_pass_bytes);
+        } else {
+            CHECK(r.mask_dma_bytes >= (one_pass_bytes * 3u) / 2u,
+                  "%s nek1=%u: legacy fallback mask DMA %llu B expected >1.5x %llu B",
+                  cases[i].name, (unsigned) nek1,
+                  (unsigned long long) r.mask_dma_bytes, (unsigned long long) one_pass_bytes);
+        }
+    }
+    free(mask);
+}
+
 typedef struct {
     uint64_t hvx_ctrl_pcycles;   // pure HVX + control (excludes sim_dma_copy & HMX emu)
     uint64_t hvx_dma_pcycles;    // HVX + sim_dma_copy (excludes HMX emu)
@@ -889,6 +1152,8 @@ int main(int argc, char ** argv) {
             }
         }
     }
+
+    multistripe_mask_retention(vtcm_base, vtcm_budget, n_hvx);
 
     if (g_failures == 0) {
         printf("\ntest-fa-sparse-dma-sim (arch=v%d, %s): PASS\n",

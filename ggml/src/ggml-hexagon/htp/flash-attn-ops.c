@@ -1164,6 +1164,21 @@ static __attribute__((noinline)) uint32_t fa_scan_compact_sparse_runs(
                                   (dma_addr_t) q_start * mask->nb[1] +
                                   (dma_addr_t) im3 * mask->nb[3];
 
+    // Multi-stripe (> max_stripe_cols) masks can still fit in the VTCM stripe scratch as
+    // one contiguous 128B-aligned row-major block.  When they do, DMA the whole mask once
+    // and keep it resident for both the scan and compaction passes.  Compaction then sees
+    // a single stripe and can use the batched-row HVX vgather fast path, instead of
+    // re-DMAing every stripe and falling back to the L1 worker.
+    const size_t full_row_stride = hex_round_up((size_t) nek1 * sizeof(__fp16), 128u);
+    const bool   retain_full_mask = (nek1 > max_stripe_cols) &&
+        full_row_stride <= DMA_MAX_2D_ROW_SIZE &&
+        (size_t) n_rows_q * full_row_stride <= stripe_scratch_bytes;
+    if (retain_full_mask) {
+        dma_queue_push(dma_q, dma_make_data(vtcm_stripe_scratch, m_row_base),
+                       full_row_stride, mask->nb[1], (size_t) nek1 * sizeof(__fp16), n_rows_q);
+        (void) dma_queue_pop(dma_q);   // wait for the whole-mask DMA before scanning
+    }
+
     uint32_t cur_chunk      = 0u;
     uint32_t cur_chunk_cols = 0u;
     uint32_t cur_chunk_runs = 0u;
@@ -1194,19 +1209,27 @@ static __attribute__((noinline)) uint32_t fa_scan_compact_sparse_runs(
         const uint32_t n_vecs        = (stripe_cols + 63u) >> 6;
 
         const dma_addr_t m_src = m_row_base + (dma_addr_t) col_base * sizeof(__fp16);
-        dma_queue_push(dma_q, dma_make_data(vtcm_stripe_scratch, m_src),
-                       stripe_stride, mask->nb[1], stripe_bytes, n_rows_q);
-        const uint8_t * stripe_buf = (const uint8_t *) dma_queue_pop(dma_q).dst;
+        const uint8_t * stripe_buf;
+        size_t          scan_stride;
+        if (retain_full_mask) {
+            stripe_buf  = (const uint8_t *) vtcm_stripe_scratch + (size_t) col_base * sizeof(__fp16);
+            scan_stride = full_row_stride;
+        } else {
+            dma_queue_push(dma_q, dma_make_data(vtcm_stripe_scratch, m_src),
+                           stripe_stride, mask->nb[1], stripe_bytes, n_rows_q);
+            stripe_buf  = (const uint8_t *) dma_queue_pop(dma_q).dst;
+            scan_stride = stripe_stride;
+        }
 
         last_stripe_buf    = stripe_buf;
-        last_stripe_stride = stripe_stride;
+        last_stripe_stride = scan_stride;
         last_col_base      = col_base;
         last_stripe_cols   = stripe_cols;
         n_stripes++;
 
         const bool eager_dense = can_emit_blocks && !defer_single_stripe_dense;
         fa_scan_stripe_args_t sargs = {
-            stripe_buf, stripe_stride, stripe_cols, n_rows_q, n_vecs,
+            stripe_buf, scan_stride, stripe_cols, n_rows_q, n_vecs,
             sparse_ok, eager_dense, blk4_buf.u16, vec_flags
         };
         const uint32_t n_pairs        = (n_vecs + 1u) >> 1;
@@ -1412,6 +1435,15 @@ static __attribute__((noinline)) uint32_t fa_scan_compact_sparse_runs(
             FA_EMIT_SPARSE_RUN(col_base + cs, ce - cs);
         }
         #undef FA_EMIT_SPARSE_RUN
+    }
+
+    if (retain_full_mask) {
+        // Compaction below now sees the complete retained mask as a single stripe.
+        n_stripes          = 1u;
+        last_stripe_buf    = (const uint8_t *) vtcm_stripe_scratch;
+        last_stripe_stride = full_row_stride;
+        last_col_base      = 0u;
+        last_stripe_cols   = (uint32_t) nek1;
     }
 
     if (!sparse_ok) {
