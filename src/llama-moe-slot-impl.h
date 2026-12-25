@@ -1133,8 +1133,10 @@ struct llama_moe_slot_runtime::impl {
     //   Stage-1: per-layer [1, n_expert] I32 table for all-resident layers (GET_ROWS)
     //   Stage-2: per-layer [n_expert] I16 table + [stage2_max_ids] I32 hit log
     //            for partial-resident layers (HTP_OP_MOE_MAP_SLOTS + miss resume)
-    ggml_context_ptr dsp_slot_ctx;
-    ggml_backend_buffer_ptr dsp_slot_buf;
+    // Allocated per distinct HTP device buffer type (e.g. HTP0 for L0..19, HTP1
+    // for L20..39 on dual-HTP SM8750) so every layer's tables stay device-local.
+    std::vector<ggml_context_ptr> dsp_slot_ctxs;
+    std::vector<ggml_backend_buffer_ptr> dsp_slot_bufs;
     std::atomic<uint64_t> dsp_fastpath_gen{0};
     std::atomic<bool>     full_resident_identity_active{false};
     llama_moe_slot_runtime * owner_runtime = nullptr;
