@@ -76,6 +76,24 @@ inline bool pump_omni_text_stream(
     }
 }
 
+// A timeout lets the WebSocket handler poll for cancellation. Return false
+// only when the producer is done and no fragment remains to be delivered.
+inline bool poll_omni_ws_fragment(
+        std::mutex & mtx, std::condition_variable & cv,
+        std::deque<std::string> & queue, const bool & done, std::string & frag) {
+    std::unique_lock<std::mutex> lock(mtx);
+    cv.wait_for(lock, std::chrono::milliseconds(200), [&]() {
+        return !queue.empty() || done;
+    });
+    if (queue.empty()) {
+        frag.clear();
+        return !done;
+    }
+    frag = std::move(queue.front());
+    queue.pop_front();
+    return true;
+}
+
 // Synchronization primitives for WebSocket transport lifetime and async audio
 // output callbacks in the Omni backend server.
 //

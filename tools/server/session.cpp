@@ -58,7 +58,8 @@ std::string SessionManager::allocate() {
     return id;
 }
 
-bool SessionManager::activate(const std::string & session_id, std::shared_ptr<omni_context> octx) {
+bool SessionManager::activate(const std::string & session_id, std::shared_ptr<omni_context> octx,
+                              std::function<void()> close_ws) {
     std::lock_guard<std::mutex> lock(mtx_);
 
     if (!active_ || active_->session_id != session_id) {
@@ -68,6 +69,7 @@ bool SessionManager::activate(const std::string & session_id, std::shared_ptr<om
         return false; // already active or closed
     }
 
+    active_->close_ws = std::move(close_ws);
     active_->octx = std::move(octx);
     active_->state = SessionState::ACTIVE;
     return true;
@@ -122,6 +124,35 @@ void SessionManager::request_transport_close(const std::string & session_id) {
     }
 }
 
+bool SessionManager::request_stop(const std::string & session_id) {
+    {
+        std::lock_guard<std::mutex> lock(mtx_);
+        if (!active_ || active_->session_id != session_id || !active_->octx) {
+            return false;
+        }
+        if (active_->state == SessionState::CLOSING) {
+            return true;
+        }
+        if (active_->state != SessionState::ACTIVE) {
+            return false;
+        }
+        // A shared_ptr preserves lifetime, but the same context can later
+        // back a different session. Publish cancellation with the id check.
+        active_->state = SessionState::CLOSING;
+        active_->octx->session_stop_event.store(true);
+        active_->octx->break_event.store(true);
+    }
+    request_transport_close(session_id);
+    return true;
+}
+
+bool SessionManager::wait_closed(const std::string & session_id, std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lock(mtx_);
+    return closed_cv_.wait_for(lock, timeout, [&]() {
+        return !active_ || active_->session_id != session_id;
+    });
+}
+
 void SessionManager::close(const std::string & session_id) {
     std::unique_ptr<OmniSession> to_free;
     {
@@ -138,6 +169,7 @@ void SessionManager::close(const std::string & session_id) {
         to_free = std::move(active_);
     }
 
+    closed_cv_.notify_all();
     // Drop to_free (and any final omni_context ownership) outside mtx_.
     to_free.reset();
 }
@@ -155,6 +187,7 @@ void SessionManager::on_disconnect() {
         to_free = std::move(active_);
     }
 
+    closed_cv_.notify_all();
     to_free.reset();
 }
 
@@ -175,5 +208,6 @@ void SessionManager::shutdown() {
         to_free = std::move(active_);
     }
 
+    closed_cv_.notify_all();
     to_free.reset();
 }

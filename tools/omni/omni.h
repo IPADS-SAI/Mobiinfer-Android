@@ -289,9 +289,13 @@ struct omni_context {
     //              打断后可继续调用 prefill/decode
     std::atomic<bool> break_event{false};
     
-    // session_stop_event: 终止整个会话（预留，目前未使用）
-    //                     用于彻底关闭当前会话，需要重新 omni_init
+    // A user interruption can be cleared by a TTS worker. A session close
+    // stays latched until the handler has joined the inference threads.
     std::atomic<bool> session_stop_event{false};
+
+    bool generation_interrupted() const {
+        return session_stop_event.load() || break_event.load();
+    }
     
     // 🔧 [双工模式] 记录当前 decode 是否以 <|listen|> 结束
     // 如果是，则不清理 KV cache，让下一个音频片段可以累积上下文

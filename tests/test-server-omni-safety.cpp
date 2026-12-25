@@ -27,6 +27,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -244,6 +245,19 @@ void test_ws_audio_cb_and_reuse_uaf_stress() {
 // ----------------------------------------------------------------------------
 // Case 2: decode_thread (octx_mutex) vs /sessions/:id/close serialization race
 // ----------------------------------------------------------------------------
+void test_completed_queue_delivers_last_fragment() {
+    std::mutex mtx;
+    std::condition_variable cv;
+    for (const std::string last : { "final answer", "__IS_LISTEN__" }) {
+        std::deque<std::string> queue{"first", last};
+        bool done = true;
+        std::string frag;
+        CHECK(poll_omni_ws_fragment(mtx, cv, queue, done, frag) && frag == "first");
+        CHECK(poll_omni_ws_fragment(mtx, cv, queue, done, frag) && frag == last);
+        CHECK(!poll_omni_ws_fragment(mtx, cv, queue, done, frag));
+    }
+}
+
 void test_decode_vs_close_serialization_race() {
     auto octx = std::make_shared<omni_context>();
     std::mutex octx_mutex;
@@ -312,48 +326,47 @@ void test_decode_vs_close_serialization_race() {
             in_decode.fetch_sub(1, std::memory_order_acq_rel);
         });
 
-        // Matches server-omni.cpp POST /sessions/:session_id/close contract:
-        // signal break_event & transport close BEFORE acquiring octx_mutex,
-        // then run omni_prepare_for_reuse under octx_mutex.
+        // Closing cancels under the session id lock. The handler remains
+        // the sole owner until it has joined the decoder and detached the lease.
+        std::promise<void> cancellation;
+        auto cancelled = cancellation.get_future();
         std::thread http_close([&]() {
             if ((iter % 2) == 0) {
-                // Wait until decode is actively inside stream_decode.
-                auto t0 = std::chrono::steady_clock::now();
-                while (!decode_entered.load(std::memory_order_acquire) &&
-                       std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2)) {
+                while (!decode_entered.load(std::memory_order_acquire)) {
                     std::this_thread::yield();
                 }
             }
-
-            auto closing_octx = session_mgr.get_active_octx(sid);
-            CHECK(closing_octx != nullptr);
-            if (closing_octx) {
-                closing_octx->break_event.store(true);
-                {
-                    std::lock_guard<std::mutex> lk(closing_octx->text_mtx);
-                    closing_octx->text_queue.clear();
-                    closing_octx->text_done_flag = true;
-                }
-                closing_octx->text_cv.notify_all();
-
-                session_mgr.request_transport_close(sid);
-
-                std::lock_guard<std::mutex> lock(octx_mutex);
-                if (in_decode.load(std::memory_order_acquire) != 0) {
-                    overlap_detected.fetch_add(1, std::memory_order_relaxed);
-                }
-                if (session_mgr.has_session(sid)) {
-                    omni_prepare_for_reuse(closing_octx.get());
-                    session_mgr.close(sid);
-                }
-            }
+            CHECK(session_mgr.request_stop(sid));
+            CHECK(session_mgr.request_stop(sid));
+            cancellation.set_value();
+            CHECK(session_mgr.wait_closed(sid, std::chrono::seconds(5)));
         });
 
+        cancelled.wait();
+        CHECK(session_mgr.has_live_session());
+        CHECK(!session_mgr.is_active(sid));
+        CHECK(session_mgr.allocate().empty());
+        CHECK(!session_mgr.wait_closed(sid, std::chrono::milliseconds(0)));
         decode_thread.join();
-        http_close.join();
-
         session_mgr.clear_close_callback(sid);
         ws_lease->detach_and_wait();
+        {
+            std::lock_guard<std::mutex> lock(octx_mutex);
+            if (in_decode.load(std::memory_order_acquire) != 0) {
+                overlap_detected.fetch_add(1, std::memory_order_relaxed);
+            }
+            octx->break_event.store(false);
+            CHECK(octx->generation_interrupted());
+            omni_prepare_for_reuse(octx.get());
+            session_mgr.close(sid);
+            octx->session_stop_event.store(false);
+        }
+        const auto next = session_mgr.allocate();
+        CHECK(session_mgr.activate(next, octx));
+        CHECK(!session_mgr.request_stop(sid));
+        CHECK(!octx->generation_interrupted());
+        http_close.join();
+        session_mgr.close(next);
         fake_ws.reset();
 
         // Stale close query after close must see null.
@@ -652,6 +665,27 @@ void test_http_server_exception_handler() {
         throw std::runtime_error("simulated handler failure");
     });
 
+    // HTTP control must wake an idle WebSocket reader even if the peer
+    // has not yet read or acknowledged the close frame.
+    std::promise<void> reader_done;
+    auto closed = reader_done.get_future();
+    SessionManager sessions;
+    svr->WebSocket("/shutdown", [&](const httplib::Request &, httplib::ws::WebSocket & ws) {
+        auto lease = std::make_shared<WsTransportLease<httplib::ws::WebSocket>>(&ws);
+        const auto sid = sessions.allocate();
+        CHECK(sessions.activate(sid, std::make_shared<omni_context>(), [lease]() {
+            auto guard = lease->acquire();
+            if (guard) {
+                guard.get()->shutdown_with_message("session.closed", httplib::ws::CloseStatus::Normal, "client_closed");
+            }
+        }));
+        CHECK(ws.send(sid));
+        std::string text;
+        CHECK(ws.read(text) == httplib::ws::ReadResult::Fail);
+        lease->detach_and_wait();
+        sessions.close(sid);
+        reader_done.set_value();
+    });
     const int port = svr->bind_to_any_port("127.0.0.1");
     CHECK(port > 0);
     if (port <= 0) {
@@ -698,6 +732,23 @@ void test_http_server_exception_handler() {
         CHECK(r_ok != nullptr && r_ok->status == 200);
     }
 
+    {
+        httplib::ws::WebSocketClient client("ws://127.0.0.1:" + std::to_string(port) + "/shutdown");
+        client.set_connection_timeout(5);
+        client.set_read_timeout(5);
+        const bool connected = client.connect();
+        CHECK(connected);
+        if (connected) {
+            std::string sid;
+            CHECK(client.read(sid) == httplib::ws::ReadResult::Text);
+            auto stop = std::async(std::launch::async, [&]() { return sessions.request_stop(sid); });
+            std::string event;
+            CHECK(client.read(event) == httplib::ws::ReadResult::Text && event == "session.closed");
+            CHECK(closed.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+            CHECK(client.read(event) == httplib::ws::ReadResult::Fail);
+            CHECK(stop.get());
+        }
+    }
     svr->stop();
     if (srv_thread.joinable()) {
         srv_thread.join();
@@ -887,6 +938,7 @@ void test_session_uninitialized_window_blocks_omni_init() {
 
 int main() {
     test_ws_audio_cb_and_reuse_uaf_stress();
+    test_completed_queue_delivers_last_fragment();
     test_decode_vs_close_serialization_race();
     test_session_manager_concurrent_uuids();
     test_wav_parser_safety();

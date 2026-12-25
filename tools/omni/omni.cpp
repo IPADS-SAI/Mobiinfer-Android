@@ -9894,7 +9894,7 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
 
     std::string response;
     for (int il = 0; il < max_tgt_len; ) {
-        if (ctx_omni->break_event.load()) {
+        if (ctx_omni->generation_interrupted()) {
             llm_finish = true;
             break;
         }
@@ -9907,7 +9907,7 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
         local_is_end_of_turn     = false;
 
         while (jl < step_size && !llm_finish
-               && !ctx_omni->break_event.load()
+               && !ctx_omni->generation_interrupted()
                && !chunk_limit_reached)
         {
             const char * tmp = nullptr;
@@ -10645,6 +10645,9 @@ bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::
 }
 
 bool stream_decode(struct omni_context * ctx_omni, std::string debug_dir, int round_idx) {
+    if (ctx_omni->session_stop_event.load()) {
+        return false;
+    }
     // 🔧 [Duplex Pipeline Stage 1] 路由：
     //   duplex_mode && async && system prompt 已初始化时，走新 duplex 路径。
     //   duplex_decode 内部会把请求 post 到 duplex_llm_thread 并同步等待完成，
@@ -10887,7 +10890,7 @@ bool stream_decode(struct omni_context * ctx_omni, std::string debug_dir, int ro
     int current_chunk_tokens = 0;
     for (int il = 0; il < max_tgt_len; ) {
         // 🔧 [P0-打断检测] 外层循环也检测 break_event
-        if (ctx_omni->break_event.load()) {
+        if (ctx_omni->generation_interrupted()) {
             llm_finish = true;
             break;
         }
@@ -10922,7 +10925,7 @@ bool stream_decode(struct omni_context * ctx_omni, std::string debug_dir, int ro
             // 🔧 [重要] 循环直到收集到 step_size 个有效 token，而不是生成 step_size 个 token
             // 🔧 [P0-打断检测] 检测 break_event，支持双工模式下的打断
             // 🔧 [P2-chunk限制] 检测 max_new_speak_tokens_per_chunk，便于及时响应打断
-            while (jl < step_size && !llm_finish && !ctx_omni->break_event.load() && !chunk_limit_reached) {
+            while (jl < step_size && !llm_finish && !ctx_omni->generation_interrupted() && !chunk_limit_reached) {
                 // streaming llm
                 const char * tmp = nullptr;
                 float * hidden_states = nullptr;

@@ -184,6 +184,7 @@ static void reset_octx_for_session(omni_context * octx, const ParsedSessionInit 
     octx->duplex_mode = duplex_mode;
     octx->base_output_dir = output_dir;
 
+    octx->session_stop_event.store(false);
     octx->break_event.store(false);
     octx->current_turn_ended = false;
     octx->llm_generation_done = false;
@@ -626,7 +627,8 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
             ws.send(ev);
         }
 
-        // 2. Stop/recycle octx under octx_mutex if /close did not already do so.
+        // 2. This handler owns teardown, including for HTTP-initiated close.
+        // Keep the session reserved until no reader can touch the old context.
         if (!session_id.empty()) {
             std::lock_guard<std::mutex> lock(octx_mutex);
             if (octx && session_mgr.has_session(session_id)) {
@@ -640,6 +642,9 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
                 omni_prepare_for_reuse(octx.get());
             }
             session_mgr.close(session_id);
+            if (octx) {
+                octx->session_stop_event.store(false);
+            }
         }
 
         // 3. Remove temporary media files (non-throwing).
@@ -769,19 +774,13 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
     bool activated = false;
     {
         std::lock_guard<std::mutex> lock(octx_mutex);
-        activated = session_mgr.activate(session_id, octx);
-        if (activated) {
-            session_mgr.set_close_callback(session_id, [ws_lease, sid = session_id]() {
-                // Preserve protocol ordering for older runtimes: emit session.closed
-                // before the transport close wakes a blocked ws.read().
-                auto guard = ws_lease->acquire();
-                if (!guard) {
-                    return;
-                }
-                guard.get()->send(make_session_closed(sid, "client_closed").dump());
-                guard.get()->close(httplib::ws::CloseStatus::Normal, "client_closed");
-            });
-        }
+        activated = session_mgr.activate(session_id, octx, [ws_lease, sid = session_id]() {
+            auto guard = ws_lease->acquire();
+            if (guard) {
+                guard.get()->shutdown_with_message(make_session_closed(sid, "client_closed").dump(),
+                                                   httplib::ws::CloseStatus::Normal, "client_closed");
+            }
+        });
     }
     if (!activated) {
         LOG_ERR("WS /backend: session activate failed for %s\n", session_id.c_str());
@@ -824,7 +823,7 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
 
     while (true) {
         read_result = ws.read(raw);
-        if (read_result != httplib::ws::ReadResult::Text) {
+        if (read_result != httplib::ws::ReadResult::Text || !session_mgr.is_active(session_id)) {
             break; // WS closed or error
         }
 
@@ -1077,20 +1076,9 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
             bool ws_disconnected = false;
             while (true) {
                 std::string frag;
-                {
-                    std::unique_lock<std::mutex> lk(octx->text_mtx);
-                    octx->text_cv.wait_for(lk, std::chrono::milliseconds(200), [&]{
-                        return !octx->text_queue.empty() || octx->text_done_flag;
-                    });
-
-                    if (!octx->text_queue.empty()) {
-                        frag = std::move(octx->text_queue.front());
-                        octx->text_queue.pop_front();
-                    }
-
-                    if (octx->text_done_flag && octx->text_queue.empty()) {
-                        break;
-                    }
+                if (!poll_omni_ws_fragment(octx->text_mtx, octx->text_cv, octx->text_queue,
+                                           octx->text_done_flag, frag)) {
+                    break;
                 }
 
                 if (!frag.empty()) {
@@ -1299,20 +1287,9 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
             // Poll text_queue
             while (true) {
                 std::string frag;
-                {
-                    std::unique_lock<std::mutex> lk(octx->text_mtx);
-                    octx->text_cv.wait_for(lk, std::chrono::milliseconds(200), [&]{
-                        return !octx->text_queue.empty() || octx->text_done_flag;
-                    });
-
-                    if (!octx->text_queue.empty()) {
-                        frag = std::move(octx->text_queue.front());
-                        octx->text_queue.pop_front();
-                    }
-
-                    if (octx->text_done_flag && octx->text_queue.empty()) {
-                        break;
-                    }
+                if (!poll_omni_ws_fragment(octx->text_mtx, octx->text_cv, octx->text_queue,
+                                           octx->text_done_flag, frag)) {
+                    break;
                 }
 
                 if (!frag.empty()) {

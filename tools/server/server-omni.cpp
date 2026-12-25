@@ -89,6 +89,18 @@ struct omni_server_state {
     SessionManager session_mgr;         // WS backend session management
 };
 
+// Call with octx_mutex held. The legacy HTTP routes share the same model
+// and queues as /backend, including between consecutive WS decode calls.
+static bool reject_legacy_request(const omni_server_state & state, httplib::Response & res) {
+    if (!state.session_mgr.has_live_session()) {
+        return false;
+    }
+    json conflict = format_error_response("a WebSocket session owns the omni context", "conflict_error");
+    conflict["code"] = 409;
+    res_error(res, conflict);
+    return true;
+}
+
 int main(int argc, char ** argv) {
     common_params params;
 
@@ -171,15 +183,7 @@ int main(int argc, char ** argv) {
         // fixed MiniCPM-o sub-model layout; request model_dir is ignored.
         {
             std::lock_guard<std::mutex> lock(state.octx_mutex);
-
-            if (state.session_mgr.has_live_session()) {
-                json conflict = format_error_response(
-                    "cannot reinitialize omni context while a WS session is active or initializing",
-                    "conflict_error");
-                conflict["code"] = 409;
-                res_error(res, conflict);
-                return;
-            }
+            if (reject_legacy_request(state, res)) return;
 
             if (!ensure_omni_model_paths_from_llm(params)) {
                 res_error(res, format_error_response("LLM model path (-m) is required to derive omni model paths"));
@@ -244,6 +248,7 @@ int main(int argc, char ** argv) {
         bool ok = false;
         {
             std::lock_guard<std::mutex> lock(state.octx_mutex);
+            if (reject_legacy_request(state, res)) return;
             if (!state.octx) {
                 res_error(res, format_error_response("omni context not initialized. call /v1/stream/omni_init first"));
                 return;
@@ -273,6 +278,7 @@ int main(int argc, char ** argv) {
             bool ok = false;
             {
                 std::lock_guard<std::mutex> lock(state.octx_mutex);
+                if (reject_legacy_request(state, res)) return;
                 if (!state.octx) {
                     res_error(res, format_error_response("omni context not initialized. call /v1/stream/omni_init first"));
                     return;
@@ -290,26 +296,27 @@ int main(int argc, char ** argv) {
             return;
         }
 
+        std::weak_ptr<omni_context> requested;
         {
             std::lock_guard<std::mutex> lock(state.octx_mutex);
+            if (reject_legacy_request(state, res)) return;
             if (!state.octx) {
                 res_error(res, format_error_response("omni context not initialized. call /v1/stream/omni_init first"));
                 return;
             }
-            if (has_length_penalty) {
-                state.octx->length_penalty = lp;
-            }
+            requested = state.octx;
         }
 
-        // SSE streaming: serialize the entire decode/read lifecycle under
-        // octx_mutex and hold a shared_ptr snapshot so concurrent /omni_init
-        // or WS sessions cannot free or mutate octx mid-stream.
+        // A queued provider must never decode against a replacement model.
         res.set_chunked_content_provider("text/event-stream",
-            [&state, debug_dir, round_idx](size_t, httplib::DataSink & sink) -> bool {
+            [&state, requested, has_length_penalty, lp, debug_dir, round_idx](size_t, httplib::DataSink & sink) -> bool {
                 std::lock_guard<std::mutex> op_lock(state.octx_mutex);
-                auto octx = state.octx;
-                if (!octx) {
+                auto octx = requested.lock();
+                if (!octx || state.octx != octx || state.session_mgr.has_live_session()) {
                     return false;
+                }
+                if (has_length_penalty) {
+                    octx->length_penalty = lp;
                 }
 
                 octx->break_event.store(false);
@@ -387,6 +394,7 @@ int main(int argc, char ** argv) {
 
         {
             std::lock_guard<std::mutex> lock(state.octx_mutex);
+            if (reject_legacy_request(state, res)) return;
             if (!state.octx) {
                 res_error(res, format_error_response("omni context not initialized"));
                 return;
@@ -412,34 +420,18 @@ int main(int argc, char ** argv) {
         std::string session_id = req.path_params.at("session_id");
         LOG_INF("Close session requested: %s\n", session_id.c_str());
 
-        auto closing_octx = state.session_mgr.get_active_octx(session_id);
-        if (!closing_octx) {
+        // Let the WS handler join its workers, detach audio and recycle the
+        // shared context. A new session cannot start until that is complete.
+        if (!state.session_mgr.request_stop(session_id)) {
             res_error(res, format_error_response("session not found", "not_found"));
             res.status = 404;
             return;
         }
-
-        // Signal cancellation BEFORE acquiring octx_mutex so an in-flight
-        // decode_thread holding octx_mutex exits stream_decode promptly.
-        closing_octx->break_event.store(true);
-        {
-            std::lock_guard<std::mutex> lk(closing_octx->text_mtx);
-            closing_octx->text_queue.clear();
-            closing_octx->text_done_flag = true;
-        }
-        closing_octx->text_cv.notify_all();
-
-        state.session_mgr.request_transport_close(session_id);
-
-        // close is a completion primitive: wait for any in-flight decode_thread
-        // holding octx_mutex to finish, then stop inference threads and recycle
-        // the shared omni_context before returning.
-        {
-            std::lock_guard<std::mutex> octx_lock(state.octx_mutex);
-            if (state.session_mgr.has_session(session_id)) {
-                omni_prepare_for_reuse(closing_octx.get());
-                state.session_mgr.close(session_id);
-            }
+        if (!state.session_mgr.wait_closed(session_id, std::chrono::seconds(30))) {
+            json timeout = format_error_response("session is still closing", "unavailable_error");
+            timeout["code"] = 503;
+            res_error(res, timeout);
+            return;
         }
 
         json resp;
