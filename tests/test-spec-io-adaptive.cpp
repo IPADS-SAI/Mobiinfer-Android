@@ -1019,6 +1019,91 @@ void test_dspine_conf_hit_rate_gate_non_moe_and_sanitization() {
     CHECK(gate.update_hit_rate(inv_cfg, 0.89f));  // strictly below engages
 }
 
+void test_dspine_conf_hit_rate_gate_cold_start_warmup() {
+    const float lo_probs[7] = { 0.20f, 0.25f, 0.18f, 0.15f, 0.10f, 0.08f, 0.05f };
+    common_speculative_dspine_conf_config cfg{}; // default min_updates=6, low_residency_ratio=0.55
+
+    // 1. High-residency (W=192/256 = 0.75) cold-start dip during updates 1..5 must stay bypassed,
+    //    then warm updates >= 6 at hit=0.97 keep gate bypassed (zero spurious truncations).
+    {
+        common_speculative_dspine_conf_gate_state gate{};
+        gate.reset();
+        for (uint32_t upd = 1; upd <= 5; ++upd) {
+            CHECK_MSG(!gate.update_hit_rate(cfg, 0.85f, upd, /*window_ratio=*/0.75f),
+                      "High-residency cold-start dip at upd=" + std::to_string(upd) + " must stay bypassed");
+            CHECK(!gate.active);
+            CHECK(common_speculative_dspine_conf_truncate(cfg, lo_probs, 7, 7, 0.55f, &gate) == 7);
+        }
+        for (uint32_t upd = 6; upd <= 10; ++upd) {
+            CHECK(!gate.update_hit_rate(cfg, 0.97f, upd, /*window_ratio=*/0.75f));
+            CHECK(!gate.active);
+            CHECK(common_speculative_dspine_conf_truncate(cfg, lo_probs, 7, 7, 0.55f, &gate) == 7);
+        }
+    }
+
+    // 2. High-residency sustained low hit (updates >= 6 at hit=0.89) must engage cleanly,
+    //    and clearing active -> false on hit >= 0.94 is always allowed immediately.
+    {
+        common_speculative_dspine_conf_gate_state gate{};
+        gate.reset();
+        CHECK(!gate.update_hit_rate(cfg, 0.89f, /*n_updates=*/5, /*window_ratio=*/0.75f));
+        CHECK(!gate.active);
+        CHECK_MSG(gate.update_hit_rate(cfg, 0.89f, /*n_updates=*/6, /*window_ratio=*/0.75f),
+                  "High-residency sustained low hit at upd=6 must engage");
+        CHECK(gate.active);
+        CHECK(common_speculative_dspine_conf_truncate(cfg, lo_probs, 7, 7, 0.55f, &gate) == 2);
+        // Clearing on recovery >= 0.94 is always allowed even if n_updates < min_updates.
+        CHECK(!gate.update_hit_rate(cfg, 0.95f, /*n_updates=*/1, /*window_ratio=*/0.75f));
+        CHECK(!gate.active);
+    }
+
+    // 3. Low-residency (W=96/256 = 0.375 < 0.55) low hit engages immediately at updates == 1.
+    {
+        common_speculative_dspine_conf_gate_state gate{};
+        gate.reset();
+        CHECK_MSG(gate.update_hit_rate(cfg, 0.88f, /*n_updates=*/1, /*window_ratio=*/0.375f),
+                  "Low-residency W=96 low hit must engage immediately at upd=1");
+        CHECK(gate.active);
+        CHECK(common_speculative_dspine_conf_truncate(cfg, lo_probs, 7, 7, 0.55f, &gate) == 2);
+    }
+
+    // 4. Unknown residency (window_ratio < 0 or NaN) falls back safely to warmup requirement.
+    {
+        common_speculative_dspine_conf_gate_state gate{};
+        gate.reset();
+        CHECK(!gate.update_hit_rate(cfg, 0.85f, /*n_updates=*/3, /*window_ratio=*/-1.0f));
+        CHECK(!gate.update_hit_rate(cfg, 0.85f, /*n_updates=*/5, std::numeric_limits<float>::quiet_NaN()));
+        CHECK(gate.update_hit_rate(cfg, 0.85f, /*n_updates=*/6, /*window_ratio=*/-1.0f));
+        CHECK(gate.active);
+    }
+
+    // 5. Fallback observe_telemetry_counters respects window_ratio & telem_updates warmup.
+    {
+        common_speculative_dspine_conf_gate_state gate{};
+        gate.reset();
+        int64_t uniq = 1000;
+        int64_t miss = 50;
+        CHECK(!gate.observe_telemetry_counters(cfg, uniq, miss, /*window_ratio=*/0.75f));
+        // 5 low-hit updates (85% hit) on high-residency -> still bypassed during warmup.
+        for (int s = 0; s < 5; ++s) {
+            uniq += 400; miss += 60;
+            CHECK(!gate.observe_telemetry_counters(cfg, uniq, miss, /*window_ratio=*/0.75f));
+        }
+        // 6th update still low hit -> engages.
+        uniq += 400; miss += 60;
+        CHECK(gate.observe_telemetry_counters(cfg, uniq, miss, /*window_ratio=*/0.75f));
+        CHECK(gate.active);
+
+        // Low-residency counter path engages on 1st non-skipped low-hit update.
+        gate.reset();
+        uniq = 1000; miss = 50;
+        CHECK(!gate.observe_telemetry_counters(cfg, uniq, miss, /*window_ratio=*/0.375f));
+        uniq += 400; miss += 60; // 85% hit
+        CHECK(gate.observe_telemetry_counters(cfg, uniq, miss, /*window_ratio=*/0.375f));
+        CHECK(gate.active);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1044,6 +1129,7 @@ int main() {
     test_dspine_conf_hit_rate_gate_hysteresis_no_chatter();
     test_dspine_conf_hit_rate_gate_explicit_overrides();
     test_dspine_conf_hit_rate_gate_non_moe_and_sanitization();
+    test_dspine_conf_hit_rate_gate_cold_start_warmup();
 
     std::printf("test-spec-io-adaptive: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
