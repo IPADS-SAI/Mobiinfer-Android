@@ -1205,6 +1205,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     std::vector<llama_moe_io_telemetry>                io_step_snap;
     std::vector<int32_t>                               io_step_caller_cap;
     std::vector<int32_t>                               io_step_k_planned;
+    std::vector<float>                                 io_step_pruned_prob;
     std::vector<int32_t>                               io_last_verified;
     std::vector<uint8_t>                               io_step_active;
     std::vector<float>                                 io_step_draft_ms;
@@ -1698,6 +1699,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         io_step_snap.assign(n_seq, llama_moe_io_telemetry{});
         io_step_caller_cap.assign(n_seq, 0);
         io_step_k_planned.assign(n_seq, 0);
+        io_step_pruned_prob.assign(n_seq, -1.0f);
         io_last_verified.assign(n_seq, 0);
         io_step_active.assign(n_seq, 0);
         io_step_draft_ms.assign(n_seq, 0.0f);
@@ -1807,6 +1809,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         io_step_start_us[seq_id] = 0;
         io_step_caller_cap[seq_id] = 0;
         io_step_k_planned[seq_id] = 0;
+        io_step_pruned_prob[seq_id] = -1.0f;
         io_last_verified[seq_id] = 0;
         io_step_active[seq_id] = 0;
         io_step_draft_ms[seq_id] = 0.0f;
@@ -2596,6 +2599,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             if (!dp.drafting) {
                 io_step_active[seq_id]      = 0;
                 io_zero_step_active[seq_id] = 0;
+                io_step_pruned_prob[seq_id] = -1.0f;
                 continue;
             }
 
@@ -2695,6 +2699,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     ngram_last_step[seq_id]     = 1;
                     io_step_active[seq_id]      = 0;
                     io_zero_step_active[seq_id] = 0;
+                    io_step_k_planned[seq_id]   = 0;
+                    io_step_pruned_prob[seq_id] = -1.0f;
                     io_last_verified[seq_id]    = 0;
                     io_step_draft_ms[seq_id]    = 0.0f;
                     continue;
@@ -2714,14 +2720,15 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         dp.n_max, dp.p_min,
                         io_snap.window_width, io_snap.window_max_rows,
                         &caller_cap);
-                io_step_start_us[seq_id]   = now_us;
-                io_step_snap[seq_id]       = io_snap;
-                io_step_caller_cap[seq_id] = caller_cap;
-                io_step_k_planned[seq_id]  = plan.n_max;
-                io_last_verified[seq_id]   = 0;
-                io_step_draft_ms[seq_id]   = 0.0f;
-                io_step_n_kv[seq_id]       = std::max<int32_t>(0, n);
-                io_step_active[seq_id]     = 1;
+                io_step_start_us[seq_id]    = now_us;
+                io_step_snap[seq_id]        = io_snap;
+                io_step_caller_cap[seq_id]  = caller_cap;
+                io_step_k_planned[seq_id]   = plan.n_max;
+                io_step_pruned_prob[seq_id] = -1.0f;
+                io_last_verified[seq_id]    = 0;
+                io_step_draft_ms[seq_id]    = 0.0f;
+                io_step_n_kv[seq_id]        = std::max<int32_t>(0, n);
+                io_step_active[seq_id]      = 1;
                 if (plan.n_max <= 0) {
                     io_step_active[seq_id]      = 0;
                     io_zero_step_active[seq_id] = 1;
@@ -2734,6 +2741,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         dp.eff_window_slots, dp.window_pressure_shrunk);
                 io_step_active[seq_id]      = 0;
                 io_zero_step_active[seq_id] = 0;
+                io_step_k_planned[seq_id]   = plan.n_max;
+                io_step_pruned_prob[seq_id] = -1.0f;
+                io_last_verified[seq_id]    = 0;
             }
             // For multi-sequence batches, keep the draft block size uniform across sequences so
             // DFlash2/DSpark block-reshape invariants hold; per-sequence truncation still applies.
@@ -2752,6 +2762,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     ctx_guard_suspended[seq_id] = true;
                     llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
                 }
+                io_step_active[seq_id]      = 0;
+                io_zero_step_active[seq_id] = 0;
+                io_step_k_planned[seq_id]   = 0;
+                io_step_pruned_prob[seq_id] = -1.0f;
+                io_last_verified[seq_id]    = 0;
                 dp.result->clear();
                 continue;
             }
@@ -3209,6 +3224,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                                     ? std::max(eff_p_min, eff_p_min_ext)
                                     : eff_p_min;
                                 if (thr > 0.0f && cum_p < thr) {
+                                    if (std::isfinite(p_step)) {
+                                        io_step_pruned_prob[seq_id] = std::min(1.0f, std::max(0.0f, p_step));
+                                    }
                                     break;
                                 }
                             }
@@ -3224,6 +3242,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                                 /*probs_are_cumulative=*/false, step_obs_p_geo);
                         adapt_len_stats.record(dec);
                         if (dec.k_selected >= 0 && (size_t) dec.k_selected < result.size()) {
+                            if (std::isfinite(dec.pruned_pos_prob) && dec.pruned_pos_prob >= 0.0f) {
+                                io_step_pruned_prob[seq_id] = std::min(1.0f, std::max(0.0f, dec.pruned_pos_prob));
+                            }
                             result.resize((size_t) dec.k_selected);
                         }
                     }
@@ -3257,9 +3278,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         p_step = c;
                         cum_p *= c;
                         if (eff_p_min > 0.0f && c < eff_p_min) {
+                            io_step_pruned_prob[seq_id] = c;
                             break;
                         }
                         if (n_base_pos > 0 && i >= n_base_pos && eff_p_min_ext > 0.0f && cum_p < eff_p_min_ext) {
+                            io_step_pruned_prob[seq_id] = c;
                             break;
                         }
                     }
@@ -3289,6 +3312,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                             /*probs_are_cumulative=*/false, step_obs_p_geo);
                     adapt_len_stats.record(dec);
                     if (dec.k_selected >= 0 && (size_t) dec.k_selected < result.size()) {
+                        if (std::isfinite(dec.pruned_pos_prob) && dec.pruned_pos_prob >= 0.0f) {
+                            io_step_pruned_prob[seq_id] = std::min(1.0f, std::max(0.0f, dec.pruned_pos_prob));
+                        }
                         result.resize((size_t) dec.k_selected);
                     }
                 }
@@ -3315,6 +3341,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     const float eff_p_min = plan.p_min;
 
                     if (cur_p->data[0].p < eff_p_min) {
+                        if (std::isfinite(cur_p->data[0].p)) {
+                            io_step_pruned_prob[seq_id] = std::min(1.0f, std::max(0.0f, cur_p->data[0].p));
+                        }
                         break;
                     }
 
@@ -3331,6 +3360,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                             /*probs_are_cumulative=*/false, step_obs_p_geo);
                     adapt_len_stats.record(dec);
                     if (dec.k_selected >= 0 && (size_t) dec.k_selected < result.size()) {
+                        if (std::isfinite(dec.pruned_pos_prob) && dec.pruned_pos_prob >= 0.0f) {
+                            io_step_pruned_prob[seq_id] = std::min(1.0f, std::max(0.0f, dec.pruned_pos_prob));
+                        }
                         result.resize((size_t) dec.k_selected);
                     }
                 }
@@ -3355,6 +3387,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         } else if (io_step_active[seq_id]) {
             io_last_verified[seq_id] = (int32_t) n_verified;
         } else {
+            io_last_verified[seq_id] = (int32_t) n_verified;
             adapt_state[seq_id].on_verified((int32_t) n_verified);
         }
         if (!a4_armed) {
@@ -3382,9 +3415,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             ngram_last_step[seq_id] = 0;
         }
         adapt_state[seq_id].last_n_verified = 0;
-        io_step_active[seq_id]    = 0;
-        io_step_k_planned[seq_id] = 0;
-        io_last_verified[seq_id]  = 0;
+        io_step_active[seq_id]      = 0;
+        io_step_k_planned[seq_id]   = 0;
+        io_step_pruned_prob[seq_id] = -1.0f;
+        io_last_verified[seq_id]    = 0;
         if (!a4_armed) {
             return;
         }
@@ -3427,15 +3461,28 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     obs.draft_ms        = io_step_draft_ms[seq_id];
                     obs.n_kv            = io_step_n_kv[seq_id];
                     obs.k_planned       = io_step_k_planned[seq_id];
+                    obs.pruned_pos_prob = io_step_pruned_prob[seq_id];
                     io_adapt_state[seq_id].observe(io_adapt_cfg, obs, io_step_caller_cap[seq_id]);
+                } else if (io_last_verified[seq_id] > 0) {
+                    io_adapt_state[seq_id].observe_acceptance_only(
+                            io_last_verified[seq_id], (int32_t) n_accepted,
+                            io_step_k_planned[seq_id], io_step_pruned_prob[seq_id]);
                 }
-                io_step_active[seq_id]    = 0;
-                io_step_k_planned[seq_id] = 0;
-                io_last_verified[seq_id]  = 0;
-                io_step_draft_ms[seq_id]  = 0.0f;
             } else {
                 adapt_state[seq_id].on_accept(adapt_cfg, 0, (int32_t) n_accepted);
+                if (!a4_armed && io_last_verified[seq_id] > 0) {
+                    // Multi-seq (--parallel >= 2) or non-MoE path: keep lightweight per-seq p_geo EMA live
+                    // so LLAMA_SPEC_PRUNE_BYPASS_P_GEO works symmetrically with draft-dspine.
+                    io_adapt_state[seq_id].observe_acceptance_only(
+                            io_last_verified[seq_id], (int32_t) n_accepted,
+                            io_step_k_planned[seq_id], io_step_pruned_prob[seq_id]);
+                }
             }
+            io_step_active[seq_id]      = 0;
+            io_step_k_planned[seq_id]   = 0;
+            io_step_pruned_prob[seq_id] = -1.0f;
+            io_last_verified[seq_id]    = 0;
+            io_step_draft_ms[seq_id]    = 0.0f;
         }
         if (!a4_armed) {
             return;
@@ -3636,6 +3683,11 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
     common_speculative_dspine_conf_stats                   conf_stats;
     std::vector<common_speculative_dspine_conf_gate_state> conf_gate_state;
 
+    // Zero-cost prompt N-gram pre-matcher (LLAMA_SPEC_NGRAM_PREMATCH, default OFF)
+    common_speculative_ngram_config                        ngram_cfg;
+    std::vector<common_speculative_ngram_state>            ngram_state;
+    std::vector<uint8_t>                                   ngram_last_step;
+
     common_speculative_impl_draft_dspine(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE, n_seq)
         , params(params.draft)
@@ -3811,6 +3863,14 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
             gs.reset();
         }
 
+        // Configure zero-cost prompt N-gram pre-matcher (default OFF).
+        ngram_cfg = common_speculative_resolve_ngram_prematch_config();
+        if (this->params.n_max < 1) {
+            ngram_cfg.enabled = false;
+        }
+        ngram_state.resize(n_seq);
+        ngram_last_step.assign(n_seq, 0);
+
         LOG_INF("%s: adding speculative implementation 'draft-dspine'\n", __func__);
         LOG_INF("%s: - n_layer=%zu, num_proposals=%d, n_max=%d, selector=%s, gdn_lids=[%u, %u]\n",
                 __func__, qsa_lids.size(), num_proposals, this->params.n_max,
@@ -3825,6 +3885,15 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
                         (double) io_adapt_cfg.hysteresis, (double) io_adapt_cfg.high_hit_bypass,
                         (double) io_adapt_cfg.miss_exp);
             }
+        }
+        if (ngram_cfg.enabled) {
+            LOG_INF("%s: - prompt n-gram pre-matcher enabled: n_min=%d, n_max_gram=%d, min_draft=%d, window=%d, "
+                    "cooldown=%d, unique=%d, long_ctx_kv=%d (min=%d, ambig=%d, k0_fb=%d)\n",
+                    __func__, ngram_cfg.effective_n_min(), ngram_cfg.effective_n_max_gram(),
+                    ngram_cfg.effective_min_draft(), ngram_cfg.effective_window_pow2(),
+                    ngram_cfg.cooldown_steps, ngram_cfg.require_unique ? 1 : 0,
+                    ngram_cfg.long_ctx_n_kv, ngram_cfg.effective_long_ctx_n_min(),
+                    ngram_cfg.effective_long_ctx_ambig_min(), ngram_cfg.fallback_on_k0 ? 1 : 0);
         }
         float hit_gate_en = 0.0f;
         float hit_gate_dis = 0.0f;
@@ -3904,6 +3973,10 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
         }
         // Always reset per-request IO-adaptive controller so previous prompts' EMA/n_kv never leak.
         reset_io_adapt_seq(seq_id);
+        ngram_last_step[seq_id] = 0;
+        if (ngram_cfg.enabled) {
+            ngram_state[seq_id].reset(ngram_cfg, prompt);
+        }
 
         if (prompt.empty()) {
             // Explicit reset signal from server SLOT_RESTORE / SLOT_ERASE.
@@ -4141,7 +4214,14 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
 
         for (size_t sid = 0; sid < dparams.size(); ++sid) {
             auto & dp = dparams[sid];
+            if (sid < ngram_last_step.size()) {
+                ngram_last_step[sid] = 0;
+            }
             if (!dp.drafting || sid >= seq_states.size()) {
+                if (sid < io_step_active.size()) {
+                    io_step_active[sid]      = 0;
+                    io_zero_step_active[sid] = 0;
+                }
                 continue;
             }
             dp.result->clear();
@@ -4154,6 +4234,9 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
                     ? (float) io_snap.window_width / (float) n_tgt_expert
                     : -1.0f;
 
+            // Settle any pending k=0 (nospec) baseline observation BEFORE N-gram pre-match runs,
+            // so a subsequent N-gram hit neither drops the completed k=0 sample nor leaks
+            // io_zero_step_active across a multi-row N-gram verify into the following step.
             if (use_io_adapt) {
                 if (io_zero_step_active[sid]) {
                     io_zero_step_active[sid] = 0;
@@ -4202,6 +4285,60 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
                 n_draft = std::min(n_draft, dp.n_max);
             }
             n_draft = std::min(n_draft, num_proposals);
+
+            // Zero-cost prompt N-gram pre-matcher runs BEFORE llama_dspine_draft_step
+            // (and still runs as a zero-cost fallback when io_adapt contracts neural draft
+            // to k=0). Respects MoE window_max_rows safety cap and long-context precision gating,
+            // preserves process_rows() GDN boundary ring updates on verify batches, and keeps
+            // io_adapt EMAs / k=0 tracking 100% isolated from 0 ms N-gram hits.
+            if (ngram_cfg.enabled && dp.prompt != nullptr) {
+                const int32_t raw_cap = n_draft;
+                int32_t ngram_cap = raw_cap;
+                common_speculative_ngram_context ng_ctx{};
+                ng_ctx.n_kv = std::max<int32_t>(
+                        std::max<int32_t>(0, (int32_t) dp.n_past),
+                        static_cast<int32_t>(dp.prompt->size()));
+                if (io_adapt_cfg.enabled && moe_io_available && raw_cap > 0) {
+                    const int32_t k_win_cap = common_speculative_io_adaptive_state::compute_win_cap(
+                            io_adapt_cfg, raw_cap, io_snap.window_width, io_snap.window_max_rows);
+                    ngram_cap = k_win_cap;
+                    if (use_io_adapt) {
+                        const auto & io_st = io_adapt_state[sid];
+                        ng_ctx.compute_inflated = io_st.compute_inflation_detected(io_adapt_cfg, k_win_cap) ||
+                                (io_adapt_cfg.zero_bypass_min_n_kv > 0 && ng_ctx.n_kv >= io_adapt_cfg.zero_bypass_min_n_kv);
+                        ng_ctx.neural_bypassed_k0 = (io_st.k_cur == 0) &&
+                                (io_st.effective_min_draft(io_adapt_cfg, k_win_cap) == 0);
+                        ng_ctx.verify_row_cost_frac = io_st.estimate_total_verify_row_cost_frac(io_adapt_cfg, ng_ctx.n_kv);
+                        if (io_st.stats.n_updates >= 2 && io_st.k_cur > 0) {
+                            ng_ctx.neural_p_geo = io_st.p_geo();
+                            ng_ctx.neural_k_cur = std::min(io_st.k_cur, k_win_cap);
+                            float fit_v0 = 0.0f;
+                            float fit_slope = 0.0f;
+                            const float v0_ms = (io_st.fit_verify_linear_model(io_adapt_cfg, fit_v0, fit_slope) && fit_v0 >= 5.0f)
+                                    ? fit_v0
+                                    : std::max(5.0f, io_st.t_base_ema);
+                            const float io_1_ms = (io_st.has_io_sample && io_st.miss1_ema > 0.1f)
+                                    ? (io_st.miss1_ema * std::clamp(io_st.t_miss_ema, 0.05f, 8.0f))
+                                    : 0.0f;
+                            const float base_tot_ms = std::max(5.0f, v0_ms + io_1_ms);
+                            ng_ctx.neural_draft_frac = (io_st.t_draft_cnt > 0 && io_st.t_draft_ms_ema > 0.0f)
+                                    ? std::clamp(io_st.t_draft_ms_ema / base_tot_ms, 0.0f, 0.50f)
+                                    : io_adapt_cfg.draft_overhead_frac;
+                        }
+                    }
+                }
+                if (ngram_cap > 0 &&
+                    ngram_state[sid].try_draft(ngram_cfg, *dp.prompt, dp.id_last, ngram_cap, *dp.result, ng_ctx)) {
+                    ngram_last_step[sid]     = 1;
+                    io_step_active[sid]      = 0;
+                    io_zero_step_active[sid] = 0;
+                    io_step_k_planned[sid]   = 0;
+                    io_step_pruned_prob[sid] = -1.0f;
+                    io_last_verified[sid]    = 0;
+                    io_step_draft_ms[sid]    = 0.0f;
+                    continue;
+                }
+            }
 
             if (use_io_adapt) {
                 const int64_t now_us = ggml_time_us();
@@ -4308,12 +4445,20 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
         }
-        io_last_verified[seq_id] = (int32_t) n_verified;
+        if (ngram_last_step[seq_id]) {
+            ngram_state[seq_id].on_verified((int32_t) n_verified);
+        } else {
+            io_last_verified[seq_id] = (int32_t) n_verified;
+        }
     }
 
     void draft_empty(llama_seq_id seq_id) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
+        }
+        if (ngram_last_step[seq_id]) {
+            ngram_state[seq_id].on_verified(0);
+            ngram_last_step[seq_id] = 0;
         }
         io_step_active[seq_id]      = 0;
         io_step_k_planned[seq_id]   = 0;
@@ -4326,7 +4471,10 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
             return;
         }
         if (!is_other) {
-            if (io_adapt_cfg.enabled && io_step_active[seq_id]) {
+            if (ngram_last_step[seq_id]) {
+                ngram_state[seq_id].on_accept(ngram_cfg, (int32_t) n_accepted);
+                ngram_last_step[seq_id] = 0;
+            } else if (io_adapt_cfg.enabled && io_step_active[seq_id]) {
                 llama_moe_io_telemetry io_after{};
                 if (llama_moe_get_io_telemetry(params.ctx_tgt, &io_after)) {
                     const int64_t now_us = ggml_time_us();
@@ -4397,6 +4545,22 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
                         (double) s0.miss1_ema, (double) s0.t_miss_ema, (double) s0.t_base_ema,
                         (double) s0.t_draft_ms_ema,
                         (double) s0.p_geo());
+            }
+        }
+        if (ngram_cfg.enabled) {
+            common_speculative_ngram_stats agg{};
+            for (const auto & st : ngram_state) {
+                agg.add_from(st.stats);
+            }
+            if (agg.n_queries > 0) {
+                LOG_INF("statistics %16s: ngram-prematch queries=%" PRIu64 " hits=%" PRIu64 " (%.1f%% skip, k0_hits=%" PRIu64 ") "
+                        "draft=%" PRIu64 " acc=%" PRIu64 " (%.1f%%) cd_skips=%" PRIu64 " rej_sig=%" PRIu64
+                        " long_skips=%" PRIu64 " np_skips=%" PRIu64 "\n",
+                        "draft-dspine",
+                        agg.n_queries, agg.n_hits, agg.hit_rate() * 100.0, agg.n_k0_hits,
+                        agg.n_draft_tokens, agg.n_accepted_tokens, agg.accept_rate() * 100.0,
+                        agg.n_cooldown_skips, agg.n_reject_sig_skips,
+                        agg.n_long_ctx_skips + agg.n_ev_skips, agg.n_neural_preempt_skips);
             }
         }
     }

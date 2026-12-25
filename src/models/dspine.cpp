@@ -2406,7 +2406,7 @@ public:
                         buf_mask[i * n_tot + (qsa_n_kv + j)] = -INFINITY;
                     }
                 }
-                if (t_qsa_mask_f16) {
+                if (t_qsa_mask_f16 != nullptr && t_qsa_mask_f16->buffer != nullptr) {
                     buf_mask_f16.resize(buf_mask.size());
                     for (size_t idx = 0; idx < buf_mask.size(); ++idx) {
                         buf_mask_f16[idx] = ggml_fp32_to_fp16(buf_mask[idx]);
@@ -2415,10 +2415,10 @@ public:
                 last_mask_n_valid = n_valid;
                 last_mask_n_tot   = n_tot;
             }
-            if (t_qsa_mask) {
+            if (t_qsa_mask != nullptr && t_qsa_mask->buffer != nullptr) {
                 ggml_backend_tensor_set(t_qsa_mask, buf_mask.data(), 0, buf_mask.size() * sizeof(float));
             }
-            if (t_qsa_mask_f16) {
+            if (t_qsa_mask_f16 != nullptr && t_qsa_mask_f16->buffer != nullptr) {
                 ggml_backend_tensor_set(t_qsa_mask_f16, buf_mask_f16.data(), 0, buf_mask_f16.size() * sizeof(ggml_fp16_t));
             }
         }
@@ -2464,7 +2464,7 @@ public:
             if (has_gdn_state) {
                 const size_t s_bytes = (size_t) 128 * 128 * 32 * sizeof(float);
                 for (int gi = 0; gi < 2; ++gi) {
-                    if (t_gdn_s_ext[gi] != nullptr) {
+                    if (t_gdn_s_ext[gi] != nullptr && t_gdn_s_ext[gi]->buffer != nullptr) {
                         if (state->gdn_s_ext[gi] != nullptr && state->valid_prev) {
                             ggml_backend_tensor_set(t_gdn_s_ext[gi], state->gdn_s_ext[gi], 0, s_bytes);
                         } else {
@@ -2493,11 +2493,11 @@ public:
             }
         }
 
-        if (t_gdn_slot != nullptr) {
+        if (t_gdn_slot != nullptr && t_gdn_slot->buffer != nullptr) {
             const int32_t slot = std::max<int32_t>(0, state->gdn_cell);
             ggml_backend_tensor_set(t_gdn_slot, &slot, 0, sizeof(int32_t));
         }
-        if (t_gdn_rows != nullptr) {
+        if (t_gdn_rows != nullptr && t_gdn_rows->buffer != nullptr) {
             // 64 chunked rows of 8192 elems (= 128*128*32 = 524,288 elems/plane): 64x fewer
             // GET_ROWS dispatches than 4096x128 while saturating all 8 HVX threads cleanly.
             static constexpr int32_t k_gdn_chunk_rows = 64;
