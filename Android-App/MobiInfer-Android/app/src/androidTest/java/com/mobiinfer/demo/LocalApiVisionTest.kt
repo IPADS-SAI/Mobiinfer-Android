@@ -3,6 +3,7 @@ package com.mobiinfer.demo
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.util.Base64
+import android.util.Log
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -16,12 +17,61 @@ import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Random
 import java.util.UUID
 
 /** #574. Use a dedicated test install with a selected, complete vision MoE bundle. */
 class LocalApiVisionTest {
     @Test
-    fun firstImageAndReuseAfterText() = runBlocking {
+    fun firstImageAndReuseAfterText() = withApi(VisionResolutionPreset.HIGH_RES) { api ->
+        assertTrue(api.chat().content.contains("4"))
+        val red = api.chat(colors = listOf(Color.RED))
+        assertTrue("First image: $red", red.content.contains("red", ignoreCase = true))
+        val blue = api.chat(colors = listOf(Color.BLUE))
+        assertTrue("Second image: $blue", blue.content.contains("blue", ignoreCase = true))
+        assertTrue(api.chat().content.contains("4"))
+    }
+
+    @Test
+    fun longTextThenFourImages() {
+        // A full 82K prefill takes minutes. Keep this out of unfiltered device runs.
+        assumeTrue("Use --vision-long-only", InstrumentationRegistry.getArguments().getString("longVision") == "true")
+        withApi(VisionResolutionPreset.FAST, contextSize = 262144) { api ->
+            // Identical, non-periodic prefix across requests. No user history or screenshots.
+            val words = (
+                "tree water school house light book song paper dog plan table city road music care " +
+                    "shop wood sea time line moon fish train play sun horse good work desk hand letter " +
+                    "king river day picture night town child list team today news story near high east " +
+                    "hill test old idea office system order new home"
+                ).split(' ')
+            val random = Random(574)
+            val history = buildString {
+                append("Read this list of words. Answer only the final question.\n")
+                repeat(82_000) {
+                    append(' ')
+                    append(words[random.nextInt(words.size)])
+                }
+                append('\n')
+            }
+            val text = api.chat(history)
+            assertTrue("History truncated: $text", text.promptTokens >= 80_000)
+            val four = api.chat(history, listOf(Color.RED, Color.BLUE, Color.GREEN, Color.YELLOW))
+            // At the reported aspect ratio each frame consumes nearly the whole FAST budget.
+            val perImage = VisionResolutionPreset.FAST.maxTokens
+            assertTrue("Missing image tokens: $four", four.promptTokens > text.promptTokens + 3 * perImage)
+            // Re-enter prefill with the projector warm, then return to a short text request.
+            val blue = api.chat(history, listOf(Color.BLUE))
+            assertTrue("Missing image tokens: $blue", blue.promptTokens > text.promptTokens + perImage / 2)
+            assertTrue("Image after long history: $blue", blue.content.contains("blue", ignoreCase = true))
+            assertTrue(api.chat().content.contains("4"))
+        }
+    }
+
+    private fun withApi(
+        resolution: VisionResolutionPreset,
+        contextSize: Int? = null,
+        exercise: (Api) -> Unit,
+    ) = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val engine = LlamaEngine.getInstance(context)
         LlamaEngine.awaitBackendProbed()
@@ -33,39 +83,28 @@ class LocalApiVisionTest {
             LlamaEngine.getActiveBackend().isHexagonNpu && model.expertsDirectory != null &&
                 LlamaEngine.modelsExist(context, model) &&
                 LlamaEngine.resolveEffectiveMmprojPath(context, model) != null)
+        if (contextSize != null) assumeTrue("Select the Q4_0 bundle", model.id == "qwen4-35b-a3b-q40")
         assertTrue("Run in a fresh process", engine.state.value is LlamaState.Initialized)
         val preset = LlamaEngine.getVisionResolutionPreset(context)
+        val originalContext = LlamaEngine.getContextSize(context)
         val key = UUID.randomUUID().toString()
         try {
-            LlamaEngine.setVisionResolutionPreset(context, VisionResolutionPreset.HIGH_RES)
+            if (contextSize != null) {
+                LlamaEngine.setContextSize(context, contextSize)
+                assertEquals(contextSize, LlamaEngine.getContextSize(context))
+            }
+            LlamaEngine.setVisionResolutionPreset(context, resolution)
             engine.prepareLocalApiModel(model)
             val port = engine.startLocalApi(19574, key, lanEnabled = false)
             assertTrue("Local API failed to bind: $port", port > 0)
-            fun chat(color: Int? = null): String {
-                val prompt = if (color == null) "What is 2 + 2? Answer with one digit."
-                    else "What is the dominant color in this image? Answer with one English word."
-                val parts = JSONArray().put(JSONObject().put("type", "text").put("text", prompt))
-                if (color != null) {
-                    val data = imageDataUrl(color)
-                    parts.put(JSONObject().put("type", "image_url").put("image_url", JSONObject().put("url", data)))
-                }
-                val body = JSONObject().put("model", model.id).put("temperature", 0).put("max_tokens", 64)
-                    .put("chat_template_kwargs", JSONObject().put("enable_thinking", false))
-                    .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", parts)))
-                return completion(port, key, body)
-            }
-            assertTrue(chat().contains("4"))
-            val red = chat(Color.RED)
-            assertTrue("First image: $red", red.contains("red", ignoreCase = true))
-            val blue = chat(Color.BLUE)
-            assertTrue("Second image: $blue", blue.contains("blue", ignoreCase = true))
-            assertTrue(chat().contains("4"))
+            exercise(Api(port, key, model.id))
         } finally {
             try {
                 engine.stopLocalApi()
                 engine.unloadModel()
             } finally {
                 LlamaEngine.setVisionResolutionPreset(context, preset)
+                if (contextSize != null) LlamaEngine.setContextSize(context, originalContext)
             }
         }
     }
@@ -83,23 +122,44 @@ class LocalApiVisionTest {
         return "data:image/png;base64," + Base64.encodeToString(png.toByteArray(), Base64.NO_WRAP)
     }
 
-    private fun completion(port: Int, key: String, body: JSONObject): String {
-        val conn = URL("http://127.0.0.1:$port/v1/chat/completions").openConnection() as HttpURLConnection
-        try {
-            conn.connectTimeout = 10_000
-            conn.readTimeout = 240_000
-            conn.doOutput = true
-            conn.setRequestProperty("Authorization", "Bearer $key")
-            conn.setRequestProperty("Content-Type", "application/json")
-            conn.outputStream.use { it.write(body.toString().toByteArray()) }
-            val status = conn.responseCode
-            val stream = if (status == 200) conn.inputStream else conn.errorStream
-            val response = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
-            assertEquals(response.take(1024), 200, status)
-            return JSONObject(response).getJSONArray("choices").getJSONObject(0)
-                .getJSONObject("message").getString("content")
-        } finally {
-            conn.disconnect()
+    private data class Reply(val content: String, val promptTokens: Int)
+
+    private inner class Api(val port: Int, val key: String, val model: String) {
+        fun chat(prefix: String = "", colors: List<Int> = emptyList()): Reply {
+            val question = when (colors.size) {
+                0 -> "What is 2 + 2? Answer with one digit."
+                1 -> "What is the dominant color in this image? Answer with one English word."
+                else -> "Name the dominant color in each image in order. Just list the colors in English."
+            }
+            val parts = JSONArray().put(JSONObject().put("type", "text").put("text", prefix + question))
+            for (color in colors) {
+                val url = JSONObject().put("url", imageDataUrl(color))
+                parts.put(JSONObject().put("type", "image_url").put("image_url", url))
+            }
+            val body = JSONObject().put("model", model).put("temperature", 0).put("max_tokens", 64)
+                .put("chat_template_kwargs", JSONObject().put("enable_thinking", false))
+                .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", parts)))
+            val conn = URL("http://127.0.0.1:$port/v1/chat/completions").openConnection() as HttpURLConnection
+            try {
+                conn.connectTimeout = 10_000
+                conn.readTimeout = if (prefix.isEmpty()) 240_000 else 3_600_000
+                conn.doOutput = true
+                conn.setRequestProperty("Authorization", "Bearer $key")
+                conn.setRequestProperty("Content-Type", "application/json")
+                conn.outputStream.use { it.write(body.toString().toByteArray()) }
+                val status = conn.responseCode
+                val stream = if (status == 200) conn.inputStream else conn.errorStream
+                val response = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+                assertEquals("images=${colors.size} ${response.take(1024)}", 200, status)
+                val json = JSONObject(response)
+                val usage = json.getJSONObject("usage")
+                Log.i("LocalApiVisionTest", "images=${colors.size} usage=$usage")
+                val content = json.getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content")
+                assertTrue("Empty completion", content.isNotBlank())
+                return Reply(content, usage.getInt("prompt_tokens"))
+            } finally {
+                conn.disconnect()
+            }
         }
     }
 }

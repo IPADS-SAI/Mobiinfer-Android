@@ -65,6 +65,17 @@ instrumentation case and fail the explicit device gate. From the repo root:
 bash scripts/run-regression-suite.sh --tier L2 --vision-only --serial "$ANDROID_SERIAL" --out-dir build/vision-test
 ```
 
+The separate long-context case needs a device that supports a 262144-token
+context for this bundle. It selects the 256-token vision preset and sends a
+deterministic history of about 82K tokens, followed by four images, a new image
+on the same prefix and a short text request. It checks actual prompt lengths
+and restores the context and resolution settings on exit. Allow several minutes
+for the first prefill.
+
+```sh
+bash scripts/run-regression-suite.sh --tier L2 --vision-long-only --serial "$ANDROID_SERIAL" --out-dir build/vision-long
+```
+
 ## Local services
 
 L0 runs the offline protocol checks on Linux. The following standalone
