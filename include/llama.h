@@ -1233,6 +1233,9 @@ extern "C" {
     LLAMA_API void   llama_context_set_kv_offload_dir(struct llama_context * ctx, const char * dir);
     LLAMA_API void   llama_context_set_pressure_idle(struct llama_context * ctx, bool idle);
     LLAMA_API struct llama_pressure_stats llama_context_get_pressure_stats(const struct llama_context * ctx);
+    // Not thread-safe: must run on the sole llama_context owner thread (never concurrent with
+    // llama_decode(), llama_encode(), or memory operations). Embedded server_context callers
+    // running start_loop() must route offload via server_context::kv_flash_offload().
     LLAMA_API size_t llama_context_kv_flash_offload(struct llama_context * ctx, bool idle_full_evict);
     LLAMA_API bool   llama_context_kv_flash_restore(struct llama_context * ctx);
     // Ensure KV/recurrent memory is resident if currently in LLAMA_KV_OFFLOAD_MODE_IDLE_EVICT.

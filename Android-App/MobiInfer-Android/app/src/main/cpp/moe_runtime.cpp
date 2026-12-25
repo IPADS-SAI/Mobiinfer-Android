@@ -296,8 +296,8 @@ static bool parse_htp_kv_cache_type(const std::string & raw, ggml_type & out) {
     return false;
 }
 
-static void mobiinfer_pressure_owner_cb(llama_context * ctx) {
-    mobiinfer::pressure_controller().worker_step(ctx);
+static void mobiinfer_pressure_owner_cb(llama_context * ctx, bool all_slots_idle) {
+    mobiinfer::pressure_controller().worker_step(ctx, all_slots_idle);
 }
 
 static const std::string kThinkOpen = "\x3Cthink\x3E";
@@ -3117,9 +3117,11 @@ MoePressureOutcome MoeRuntime::pressureStep(int32_t low_mb, int32_t high_mb,
     if ((!impl->elastic_active && !impl->kv_paged_active) || !impl->server) {
         return out;
     }
-    // A completion is in flight: the worker hook will consume pending pressure
-    // at the next update_slots() boundary without blocking llamaDispatcher.
-    if (impl->reader) {
+    // A completion is in flight (either direct app chat via impl->reader or
+    // Local API / Server-First HTTP traffic): the worker hook will consume
+    // async/poll pressure at the next update_slots() boundary without blocking
+    // llamaDispatcher, and background IDLE_EVICT must not run while busy.
+    if (impl->reader || impl->api_active_requests.load(std::memory_order_acquire) > 0) {
         out.busy = true;
         return out;
     }
@@ -3132,10 +3134,16 @@ MoePressureOutcome MoeRuntime::pressureStep(int32_t low_mb, int32_t high_mb,
     impl->server->wakeup();
     int64_t delta = 0;
     MoeWindowStats stats{};
-    if (pressure.wait_sync(seq, /*timeout_ms=*/1500, &delta, &stats)) {
-        out.executed = true;
-        out.delta_bytes = delta;
-        out.stats = stats;
+    bool worker_busy = false;
+    if (pressure.wait_sync(seq, /*timeout_ms=*/1500, &delta, &stats, &worker_busy)) {
+        if (worker_busy) {
+            out.busy = true;
+            out.stats = stats;
+        } else {
+            out.executed = true;
+            out.delta_bytes = delta;
+            out.stats = stats;
+        }
     } else {
         // Worker did not reach update_slots() within 1500 ms (e.g. still
         // finishing a cancelled decode); report busy so Kotlin re-queues.
