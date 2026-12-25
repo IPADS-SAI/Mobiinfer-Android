@@ -3,8 +3,10 @@
 #include "stable-diffusion.h"
 #include "sd_moe_provider.h"
 
-// Internal sdcpp header: sd_progress_is_uploading() distinguishes weight
-// loading from denoising, which share the public progress callback.
+// Internal sdcpp headers: sd_progress_is_uploading() distinguishes weight
+// loading from denoising, and sd_parse_backend_assignment() inspects explicit
+// per-module VAE backend placement.
+#include "core/ggml_extend_backend.h"
 #include "core/util.h"
 
 #include <atomic>
@@ -18,9 +20,7 @@
 #include <mutex>
 #include <random>
 #include <string>
-
-#define STB_IMAGE_WRITE_IMPLEMENTATION
-#include "stb_image_write.h"
+#include <vector>
 
 struct imagegen_ctx {
     sd_ctx_t * sd = nullptr;
@@ -296,11 +296,268 @@ void step_cb(int step, int steps, float /*secs*/, void * /*data*/) {
     }
 }
 
+// The preview callback always fires so the phase transition is still observed,
+// but the pixel projection only runs when the current draw has a listener that
+// will display pass-1 thumbnails.
+bool preview_pixels_needed(void *) {
+    const imagegen_gen_params * p = tls_params;
+    return p != nullptr && p->on_preview != nullptr &&
+           sd_get_preview_info().sample_pass == 1;
+}
+
+// PNG writing is on the synchronous return path of a generation, while the
+// encoded size is only a file-size tradeoff: raw DEFLATE stored blocks with
+// filter None skip the per-row filter search and LZ77 pass and keep every
+// pixel bit-identical. Streaming the blocks straight to the file avoids the
+// full-image filtered/zlib/output buffers and the copies between them.
+struct PngCrc32Table {
+    unsigned int entries[8][256];
+};
+
+constexpr PngCrc32Table make_png_crc32_table() {
+    PngCrc32Table table{};
+    for (unsigned int i = 0; i < 256; ++i) {
+        unsigned int c = i;
+        for (int k = 0; k < 8; ++k) {
+            c = (c & 1u) != 0 ? (0xedb88320u ^ (c >> 1)) : (c >> 1);
+        }
+        table.entries[0][i] = c;
+    }
+    for (int n = 1; n < 8; ++n) {
+        for (unsigned int i = 0; i < 256; ++i) {
+            const unsigned int c = table.entries[n - 1][i];
+            table.entries[n][i] = (c >> 8) ^ table.entries[0][c & 0xffu];
+        }
+    }
+    return table;
+}
+
+constexpr PngCrc32Table kPngCrc32Table = make_png_crc32_table();
+
+// Same reflected CRC-32 (IEEE 802.3) as the byte-at-a-time loop; slice-by-8
+// consumes eight bytes per step from the standard derived tables.
+struct PngCrc32 {
+    unsigned int state = 0xffffffffu;
+
+    void update(const unsigned char * data, size_t len) {
+        while (len >= 8) {
+            const unsigned int one = state ^ (static_cast<unsigned int>(data[0]) |
+                                              (static_cast<unsigned int>(data[1]) << 8) |
+                                              (static_cast<unsigned int>(data[2]) << 16) |
+                                              (static_cast<unsigned int>(data[3]) << 24));
+            const unsigned int two = static_cast<unsigned int>(data[4]) |
+                                     (static_cast<unsigned int>(data[5]) << 8) |
+                                     (static_cast<unsigned int>(data[6]) << 16) |
+                                     (static_cast<unsigned int>(data[7]) << 24);
+            state = kPngCrc32Table.entries[7][one & 0xffu] ^
+                    kPngCrc32Table.entries[6][(one >> 8) & 0xffu] ^
+                    kPngCrc32Table.entries[5][(one >> 16) & 0xffu] ^
+                    kPngCrc32Table.entries[4][(one >> 24) & 0xffu] ^
+                    kPngCrc32Table.entries[3][two & 0xffu] ^
+                    kPngCrc32Table.entries[2][(two >> 8) & 0xffu] ^
+                    kPngCrc32Table.entries[1][(two >> 16) & 0xffu] ^
+                    kPngCrc32Table.entries[0][(two >> 24) & 0xffu];
+            data += 8;
+            len -= 8;
+        }
+        for (; len > 0; --len, ++data) {
+            state = (state >> 8) ^ kPngCrc32Table.entries[0][(state ^ data[0]) & 0xffu];
+        }
+    }
+
+    unsigned int value() const { return state ^ 0xffffffffu; }
+};
+
+struct PngAdler32 {
+    unsigned int s1        = 1;
+    unsigned int s2        = 0;
+    unsigned int since_mod = 0;
+
+    void update(const unsigned char * data, size_t len) {
+        while (len > 0) {
+            const size_t room = 5552u - since_mod;
+            const size_t n    = len < room ? len : room;
+            size_t i          = 0;
+            // Four bytes per step: s2 accumulates the same running sum, with
+            // the inner dependency shortened to one add per four input bytes.
+            while (i + 4 <= n) {
+                const unsigned int a0 = data[i + 0];
+                const unsigned int a1 = data[i + 1];
+                const unsigned int a2 = data[i + 2];
+                const unsigned int a3 = data[i + 3];
+                s2 += 4u * s1 + 4u * a0 + 3u * a1 + 2u * a2 + a3;
+                s1 += a0 + a1 + a2 + a3;
+                i += 4;
+            }
+            for (; i < n; ++i) {
+                s1 += data[i];
+                s2 += s1;
+            }
+            data += n;
+            len -= n;
+            since_mod += static_cast<unsigned int>(n);
+            if (since_mod == 5552u) {
+                s1 %= 65521u;
+                s2 %= 65521u;
+                since_mod = 0;
+            }
+        }
+    }
+
+    unsigned int value() const { return ((s2 % 65521u) << 16) | (s1 % 65521u); }
+};
+
+void png_put_be32(unsigned char * out, unsigned int value) {
+    out[0] = static_cast<unsigned char>((value >> 24) & 0xffu);
+    out[1] = static_cast<unsigned char>((value >> 16) & 0xffu);
+    out[2] = static_cast<unsigned char>((value >> 8) & 0xffu);
+    out[3] = static_cast<unsigned char>(value & 0xffu);
+}
+
+unsigned int png_chunk_crc(const unsigned char * tag, const unsigned char * payload, size_t len) {
+    PngCrc32 crc;
+    crc.update(tag, 4);
+    crc.update(payload, len);
+    return crc.value();
+}
+
+// Writes a valid 8-bit PNG with filter None and stored DEFLATE blocks using one
+// 64 KiB staging buffer. Pixels are copied verbatim; only comp 1..4 are valid
+// PNG layouts (gray, gray+alpha, RGB, RGBA).
+bool imagegen_write_png_stored(const char * path,
+                               int width,
+                               int height,
+                               int comp,
+                               const unsigned char * data,
+                               int stride) {
+    static const unsigned char kColorType[5] = {0, 0, 4, 2, 6};
+    constexpr size_t kMaxBlock = 65535;
+    if (path == nullptr || data == nullptr || width <= 0 || height <= 0 || comp < 1 || comp > 4) {
+        return false;
+    }
+    const size_t row_bytes = static_cast<size_t>(width) * static_cast<size_t>(comp);
+    if (row_bytes > 0x7fffffffu) {
+        return false;
+    }
+    if (stride <= 0) {
+        stride = static_cast<int>(row_bytes);
+    }
+    if (stride < 0 || static_cast<size_t>(stride) < row_bytes) {
+        return false;
+    }
+    const size_t row_total = row_bytes + 1;
+    if (static_cast<size_t>(height) > static_cast<size_t>(0x7fffffffu) / row_total) {
+        return false;
+    }
+    const size_t raw_len = row_total * static_cast<size_t>(height);
+    const size_t blocks  = raw_len == 0 ? 1 : (raw_len + kMaxBlock - 1) / kMaxBlock;
+    const size_t zlen    = 2 + raw_len + blocks * 5 + 4;
+    if (zlen > 0x7fffffffu) {
+        return false;
+    }
+
+    std::vector<unsigned char> block_buf(kMaxBlock + 5);
+    const unsigned char sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+    unsigned char ihdr[25];
+    png_put_be32(ihdr, 13);
+    std::memcpy(ihdr + 4, "IHDR", 4);
+    png_put_be32(ihdr + 8, static_cast<unsigned int>(width));
+    png_put_be32(ihdr + 12, static_cast<unsigned int>(height));
+    ihdr[16] = 8;
+    ihdr[17] = kColorType[comp];
+    ihdr[18] = 0;
+    ihdr[19] = 0;
+    ihdr[20] = 0;
+    png_put_be32(ihdr + 21, png_chunk_crc(ihdr + 4, ihdr + 8, 13));
+
+    unsigned char idat_head[8];
+    png_put_be32(idat_head, static_cast<unsigned int>(zlen));
+    std::memcpy(idat_head + 4, "IDAT", 4);
+    const unsigned char zlib_head[2] = {0x78, 0x01};  // deflate, 32 KiB window, no dictionary
+
+    FILE * f = std::fopen(path, "wb");
+    if (f == nullptr) {
+        return false;
+    }
+    bool ok = std::fwrite(sig, 1, sizeof(sig), f) == sizeof(sig) &&
+              std::fwrite(ihdr, 1, sizeof(ihdr), f) == sizeof(ihdr) &&
+              std::fwrite(idat_head, 1, sizeof(idat_head), f) == sizeof(idat_head) &&
+              std::fwrite(zlib_head, 1, sizeof(zlib_head), f) == sizeof(zlib_head);
+
+    PngCrc32 crc;
+    crc.update(idat_head + 4, 4);
+    crc.update(zlib_head, sizeof(zlib_head));
+    PngAdler32 adler;
+
+    // The filtered stream is one 0 filter byte per row followed by the row's
+    // pixels; stored blocks split that stream every 65535 bytes, possibly
+    // across row boundaries, exactly like feeding a contiguous buffer.
+    size_t row              = 0;
+    size_t row_offset       = 0;
+    bool row_filter_pending = true;
+    size_t remaining_raw    = raw_len;
+    while (ok && remaining_raw > 0) {
+        const size_t chunk = remaining_raw > kMaxBlock ? kMaxBlock : remaining_raw;
+        const bool final   = chunk == remaining_raw;
+        const unsigned int nlen = static_cast<unsigned int>(~chunk) & 0xffffu;
+        block_buf[0] = final ? 1 : 0;  // BFINAL, BTYPE=00 (stored); byte aligned
+        block_buf[1] = static_cast<unsigned char>(chunk & 0xffu);
+        block_buf[2] = static_cast<unsigned char>((chunk >> 8) & 0xffu);
+        block_buf[3] = static_cast<unsigned char>(nlen & 0xffu);
+        block_buf[4] = static_cast<unsigned char>((nlen >> 8) & 0xffu);
+        size_t filled = 0;
+        while (filled < chunk) {
+            if (row_filter_pending) {
+                block_buf[5 + filled] = 0;
+                ++filled;
+                row_filter_pending = false;
+                row_offset         = 0;
+                continue;
+            }
+            const size_t avail = row_bytes - row_offset;
+            const size_t take  = (chunk - filled) < avail ? (chunk - filled) : avail;
+            std::memcpy(block_buf.data() + 5 + filled,
+                        data + row * static_cast<size_t>(stride) + row_offset,
+                        take);
+            filled += take;
+            row_offset += take;
+            if (row_offset == row_bytes) {
+                ++row;
+                row_filter_pending = true;
+            }
+        }
+        adler.update(block_buf.data() + 5, chunk);
+        crc.update(block_buf.data(), 5 + chunk);
+        ok = std::fwrite(block_buf.data(), 1, 5 + chunk, f) == 5 + chunk;
+        remaining_raw -= chunk;
+    }
+
+    if (ok) {
+        unsigned char adler_be[4];
+        png_put_be32(adler_be, adler.value());
+        crc.update(adler_be, sizeof(adler_be));
+        unsigned char idat_crc[4];
+        png_put_be32(idat_crc, crc.value());
+        unsigned char iend[12];
+        png_put_be32(iend, 0);
+        std::memcpy(iend + 4, "IEND", 4);
+        png_put_be32(iend + 8, png_chunk_crc(iend + 4, nullptr, 0));
+        ok = std::fwrite(adler_be, 1, sizeof(adler_be), f) == sizeof(adler_be) &&
+             std::fwrite(idat_crc, 1, sizeof(idat_crc), f) == sizeof(idat_crc) &&
+             std::fwrite(iend, 1, sizeof(iend), f) == sizeof(iend);
+    }
+    if (std::fclose(f) != 0) {
+        ok = false;
+    }
+    return ok;
+}
+
 // sdcpp's preview and progress callbacks are process-global, so they are
 // installed once and read the per-call parameters from the thread-locals above.
 bool install_callbacks() {
     sd_set_preview_callback(preview_cb, PREVIEW_PROJ, /*interval=*/1,
                             /*denoised=*/true, /*noisy=*/false, nullptr);
+    sd_set_preview_pixel_gate(preview_pixels_needed, nullptr);
     sd_set_progress_callback(step_cb, nullptr);
     return true;
 }
@@ -464,6 +721,11 @@ struct imagegen_ctx * imagegen_init_v2(const struct imagegen_params * params,
     // that does fit the DSP entirely is not slowed down by this (Q4: 558 ms
     // resident vs 574 ms streaming, within noise).
     //
+    // The VAE decode weights live on HTP0 as well when VAE runs on HTP. With
+    // vae=cpu they were preloaded into a host buffer and staged into a second
+    // device buffer at decode; loading straight into HTP0 avoids the extra
+    // host copy/staging step and the step-1 preload join stall.
+    //
     // Only derived when the caller actually asked for the encoder on the NPU:
     // naming HTP0 unconditionally would break every CPU/Vulkan caller and any
     // build without the Hexagon backend, since a params spec that names an
@@ -474,7 +736,22 @@ struct imagegen_ctx * imagegen_init_v2(const struct imagegen_params * params,
         sp.params_backend = params->params_backend;
     } else if (params->backend != nullptr &&
                std::string(params->backend).find("te=HTP") != std::string::npos) {
-        derived_params_backend = "diffusion=disk,te=HTP0,vae=cpu";
+        // Keep the caller's VAE device when it explicitly asked for a
+        // non-HTP VAE (for example vae=cpu): naming HTP0 for its params would
+        // mismatch that compute backend. An explicit HTP device or the default
+        // placement can use HTP0 directly.
+        SDBackendAssignment assignment;
+        std::string error;
+        std::string vae_backend;
+        if (sd_parse_backend_assignment(params->backend, &assignment, &error)) {
+            vae_backend = assignment.get(SDBackendModule::VAE);
+        }
+        for (char & c : vae_backend) {
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+        const bool vae_on_htp = vae_backend.empty() || vae_backend == "default" || vae_backend == "auto" ||
+                                vae_backend.rfind("htp", 0) == 0;
+        derived_params_backend = std::string("diffusion=disk,te=HTP0,vae=") + (vae_on_htp ? "HTP0" : "cpu");
         sp.params_backend      = derived_params_backend.c_str();
     }
     // Direct conv is on by default here. sdcpp's probe only accepts it on Vulkan,
@@ -685,13 +962,13 @@ bool imagegen_generate(imagegen_ctx * ctx,
     bool ok = false;
     const sd_image_t & img = result->items[0].image;
     if (img.data != nullptr && img.width > 0 && img.height > 0) {
-        int comp = img.channel > 0 ? static_cast<int>(img.channel) : 3;
-        ok = stbi_write_png(out_png_path,
-                            static_cast<int>(img.width),
-                            static_cast<int>(img.height),
-                            comp,
-                            img.data,
-                            static_cast<int>(img.width) * comp) != 0;
+        const int comp = img.channel > 0 ? static_cast<int>(img.channel) : 3;
+        ok = imagegen_write_png_stored(out_png_path,
+                                       static_cast<int>(img.width),
+                                       static_cast<int>(img.height),
+                                       comp,
+                                       img.data,
+                                       static_cast<int>(img.width) * comp);
         if (!ok && err != nullptr) {
             *err = kErrSave;
         }
