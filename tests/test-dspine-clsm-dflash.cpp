@@ -903,6 +903,30 @@ static void test_speculative_dspine_init_and_lifecycle() {
         llama_batch_free(pb);
     }
 
+    // Verify non-mmap DSpine2 load (AUTO fallback when accelerator lacks mmap_support)
+    // keeps Markov selector and shortlist tables in resident plain CPU heap buffers
+    // (0 MiB ION/DMA-BUF and immune to MADV_RANDOM file-cache reclaim).
+    {
+        llama_model_params mp_nommap = llama_model_default_params();
+        mp_nommap.n_gpu_layers = 0;
+        mp_nommap.use_mmap     = false;
+        mp_nommap.load_mode    = LLAMA_LOAD_MODE_NONE;
+        llama_model * model_dft_nommap = llama_model_load_from_file(dft_path.c_str(), mp_nommap);
+        CHECK(model_dft_nommap != nullptr);
+        const ggml_tensor * host_tables[] = {
+            model_dft_nommap->dflash_selector_prev,
+            model_dft_nommap->dflash_selector_next,
+            model_dft_nommap->dspine.shortlist_ids,
+        };
+        for (const ggml_tensor * t : host_tables) {
+            CHECK(t != nullptr && t->buffer != nullptr && t->data != nullptr);
+            CHECK(ggml_backend_buffer_is_host(t->buffer));
+            CHECK(ggml_backend_buffer_get_type(t->buffer) == ggml_backend_cpu_buffer_type());
+            CHECK(std::strcmp(ggml_backend_buffer_name(t->buffer), "CPU_Mapped") != 0);
+        }
+        llama_model_free(model_dft_nommap);
+    }
+
     unsetenv("LLAMA_DSPINE_QSA_TOPK_TAP");
 
     llama_free(ctx_dft);
