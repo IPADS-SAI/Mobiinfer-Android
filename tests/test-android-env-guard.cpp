@@ -1352,10 +1352,16 @@ static void test_normalize_dense_backend_code() {
           "NPU_HEXAGON normalizes to hexagon");
     CHECK(mobiinfer::normalize_dense_backend_code("npu_hexagon") == "hexagon",
           "npu_hexagon normalizes to hexagon");
+    CHECK(mobiinfer::normalize_dense_backend_code("Npu_Hexagon") == "hexagon",
+          "Npu_Hexagon normalizes to hexagon");
     CHECK(mobiinfer::normalize_dense_backend_code("hexagon") == "hexagon",
           "hexagon normalizes to hexagon");
     CHECK(mobiinfer::normalize_dense_backend_code("HEXAGON") == "hexagon",
           "HEXAGON normalizes to hexagon");
+    CHECK(mobiinfer::normalize_dense_backend_code(" hexagon ") == "hexagon",
+          "whitespace-padded hexagon normalizes to hexagon");
+    CHECK(mobiinfer::normalize_dense_backend_code("NPU_HEXAGON\n") == "hexagon",
+          "newline-padded NPU_HEXAGON normalizes to hexagon");
     CHECK(mobiinfer::normalize_dense_backend_code("htp") == "hexagon",
           "htp normalizes to hexagon");
     CHECK(mobiinfer::normalize_dense_backend_code("HTP") == "hexagon",
@@ -1368,12 +1374,18 @@ static void test_normalize_dense_backend_code() {
           "vulkan normalizes to vulkan");
     CHECK(mobiinfer::normalize_dense_backend_code("VULKAN") == "vulkan",
           "VULKAN normalizes to vulkan");
+    CHECK(mobiinfer::normalize_dense_backend_code(" vulkan\t") == "vulkan",
+          "tab-padded vulkan normalizes to vulkan");
     CHECK(mobiinfer::normalize_dense_backend_code("CPU") == "cpu",
           "CPU normalizes to cpu");
     CHECK(mobiinfer::normalize_dense_backend_code("cpu") == "cpu",
           "cpu normalizes to cpu");
     CHECK(mobiinfer::normalize_dense_backend_code("") == "cpu",
           "empty backend code normalizes to cpu");
+    CHECK(mobiinfer::normalize_dense_backend_code("   ") == "cpu",
+          "whitespace-only backend code normalizes to cpu");
+    CHECK(mobiinfer::normalize_dense_backend_code("\x80\xff") == "cpu",
+          "high-bit bytes normalize safely to cpu");
     CHECK(mobiinfer::normalize_dense_backend_code("unknown") == "cpu",
           "unknown backend code normalizes to cpu");
 }

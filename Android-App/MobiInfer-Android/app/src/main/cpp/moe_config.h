@@ -661,6 +661,12 @@ inline bool resolve_dense_server_first_enabled(
 // "CPU", or "hexagon" / "htp" / "vulkan" / "cpu") to the canonical dense
 // MoeRuntime backend code ("hexagon", "vulkan", or "cpu").
 inline std::string normalize_dense_backend_code(std::string_view code) {
+    while (!code.empty() && std::isspace(static_cast<unsigned char>(code.front()))) {
+        code.remove_prefix(1);
+    }
+    while (!code.empty() && std::isspace(static_cast<unsigned char>(code.back()))) {
+        code.remove_suffix(1);
+    }
     std::string low;
     low.reserve(code.size());
     for (unsigned char c : code) {
