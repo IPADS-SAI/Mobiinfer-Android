@@ -430,7 +430,7 @@ All Tier B variables default to `OFF` or `auto` and are intended for engineering
 | `LLAMA_STATE_IO_DROP_CACHE` | `src/llama-context-config.h:291` |
 | `LLAMA_STATE_IO_THREADS` | `src/llama-context-config.h:284` |
 
-### Server, Android JNI & Multimodal Runtime Switches (19 — Consolidated in `tools/server/server-runtime-config.h` #284 / `Android-App/.../android_env_guard.h` #285)
+### Server, Android JNI & Multimodal Runtime Switches (22 — Consolidated in `tools/server/server-runtime-config.h` #284 / `Android-App/.../android_env_guard.h` #285)
 
 | Variable | Read Sites (Owner) |
 | --- | --- |
@@ -438,7 +438,9 @@ All Tier B variables default to `OFF` or `auto` and are intended for engineering
 | `AIP_HTTP_PORT` | `tools/server/server-http.cpp:182` |
 | `AIP_MODE` | `tools/server/server-http.cpp:179` |
 | `AIP_PREDICT_ROUTE` | `tools/server/server-http.cpp:181` |
-| `IMAGEGEN_VAE_TILING` | `Android-App/MobiInfer-Android/app/src/main/cpp/image_jni.cpp:707` |
+| `IMAGEGEN_VAE_TILE_OVERLAP` | `Android-App/MobiInfer-Android/app/src/main/cpp/image_jni.cpp:864` |
+| `IMAGEGEN_VAE_TILE_SIZE` | `Android-App/MobiInfer-Android/app/src/main/cpp/image_jni.cpp:860` |
+| `IMAGEGEN_VAE_TILING` | `Android-App/MobiInfer-Android/app/src/main/cpp/image_jni.cpp:851` |
 | `KMP_BLOCKTIME` | `tools/server/server-android.cpp:57` |
 | `LLAMA_APP_CMD` | `tools/server/server-models.cpp:166` |
 | `LLAMA_MEDIA_MARKER` | `tools/server/server-common.cpp:104` |
@@ -453,6 +455,7 @@ All Tier B variables default to `OFF` or `auto` and are intended for engineering
 | `MOBIINFER_HTP_SESSIONS` | `Android-App/MobiInfer-Android/app/src/main/cpp/llama_jni.cpp:184` |
 | `MOBIINFER_LOW_VMEM` | `Android-App/MobiInfer-Android/app/src/main/cpp/llama_jni.cpp:425` |
 | `MOBIINFER_TIGHT_VMEM` | `Android-App/MobiInfer-Android/app/src/main/cpp/llama_jni.cpp:409` |
+| `SD_HEXAGON_VMEM` | `Android-App/MobiInfer-Android/app/src/main/cpp/image_jni.cpp:602` (imagegen backend also reads via `patches/sdcpp/96-sdcpp-config-isolation-and-abi.patch`) |
 
 ### Upstream / Standard Platform Environment Variables (10)
 
