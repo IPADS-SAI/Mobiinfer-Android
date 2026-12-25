@@ -412,8 +412,9 @@ void test_fault_injection_env_parsing() {
               "valid TEST_INJECT_ERROR_ONCE=%u recorded in overrides summary", code);
     }
 
-    // Invalid values (HTP_STATUS_OK=1, HTP_STATUS_MOE_MISS=6, negative, >15, non-integer) stay dormant + warn.
-    for (const char * bad : { "1", "6", "-1", "16", "999", "abc", "5x", "0x5" }) {
+    // Invalid values (HTP_STATUS_OK=1, HTP_STATUS_MOE_MISS=6, negative, >15, ERANGE overflow,
+    // whitespace-only, non-integer) stay dormant + warn.
+    for (const char * bad : { "1", "6", "-1", "16", "999", "999999999999999999999999999", "   ", "abc", "5x", "0x5" }) {
         EnvMap env = {{ "GGML_HEXAGON_TEST_INJECT_ERROR_ONCE", bad }};
         const auto cfg = ggml_hexagon_config_parse(81, make_lookup(env), false);
         CHECK(cfg.test_inject_error_once == 0u,

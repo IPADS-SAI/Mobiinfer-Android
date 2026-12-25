@@ -27,6 +27,7 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -124,6 +125,9 @@ struct persistent_weight {
         buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_dev_buffer_type(dev));
         if (!buf) {
             std::fprintf(stderr, "FAIL: failed to allocate persistent weight buffer on HTP0\n");
+            ggml_free(ctx);
+            ctx = nullptr;
+            t   = nullptr;
             return false;
         }
 
@@ -180,6 +184,11 @@ struct add_graph_bundle {
         buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
         if (!buf) {
             std::fprintf(stderr, "FAIL: ggml_backend_alloc_ctx_tensors failed\n");
+            ggml_free(ctx);
+            ctx = nullptr;
+            in  = nullptr;
+            out = nullptr;
+            gf  = nullptr;
             return false;
         }
 
@@ -306,8 +315,9 @@ int run_phases_1_to_3() {
 
         const ggml_status st1 = ggml_backend_graph_compute(htp, g2a.gf);
         const bool synced1    = h.sync_checked(htp);
-        if (st1 == GGML_STATUS_SUCCESS && synced1) {
-            std::fprintf(stderr, "FAIL [Phase 2]: injected non-fatal error was not surfaced!\n");
+        if (st1 != GGML_STATUS_FAILED || synced1) {
+            std::fprintf(stderr, "FAIL [Phase 2]: injected non-fatal error not surfaced as FAILED (st1=%d synced1=%d)\n",
+                         (int) st1, (int) synced1);
             g2a.destroy();
             g2b.destroy();
             weight.destroy();
@@ -428,13 +438,29 @@ int run_phase_4_profile() {
         return 1;
     }
 
-    const ggml_status st_a = ggml_backend_graph_compute(htp, g4a.gf);
-    const ggml_status st_b = ggml_backend_graph_compute(htp, g4b.gf);
-    const ggml_status st_c = ggml_backend_graph_compute(htp, g4c.gf);
+    // Submit 3 pipelined 1-op ADD batches asynchronously (GGML_HEXAGON_OPBATCH=1,
+    // GGML_HEXAGON_OPQUEUE=8) so batches #1 and #2 enter dspqueue during async
+    // submission and batch #3 is flushed at sync_checked(). Batch #1 trips the
+    // env-armed GGML_HEXAGON_TEST_INJECT_ERROR_ONCE=5 error, causing flush_pending()
+    // to break early and leave batches #2 and #3 unread in dspqueue with raw
+    // ggml_tensor* pointers cached in op_cache[1..2].
+    const ggml_status st_a = ggml_backend_graph_compute_async(htp, g4a.gf);
+    const ggml_status st_b = ggml_backend_graph_compute_async(htp, g4b.gf);
+    const ggml_status st_c = ggml_backend_graph_compute_async(htp, g4c.gf);
+    if (st_a != GGML_STATUS_SUCCESS || st_b != GGML_STATUS_SUCCESS || st_c != GGML_STATUS_SUCCESS) {
+        std::fprintf(stderr, "FAIL [Phase 4]: async 3-batch pipelining failed before sync (st=%d,%d,%d)\n",
+                     (int) st_a, (int) st_b, (int) st_c);
+        g4a.destroy();
+        g4b.destroy();
+        g4c.destroy();
+        g4_sticky.destroy();
+        weight.destroy();
+        ggml_backend_free(htp);
+        return 1;
+    }
     const bool synced_fail = h.sync_checked(htp);
-    if (st_a == GGML_STATUS_SUCCESS && st_b == GGML_STATUS_SUCCESS &&
-        st_c == GGML_STATUS_SUCCESS && synced_fail) {
-        std::fprintf(stderr, "FAIL [Phase 4]: env-armed GGML_HEXAGON_TEST_INJECT_ERROR_ONCE did not fire\n");
+    if (synced_fail) {
+        std::fprintf(stderr, "FAIL [Phase 4]: env-armed GGML_HEXAGON_TEST_INJECT_ERROR_ONCE did not fire on sync\n");
         g4a.destroy();
         g4b.destroy();
         g4c.destroy();
@@ -590,6 +616,7 @@ int spawn_self_phase(
     };
 
     // Parent has NOT initialized ggml/FastRPC yet, so fork+execve is single-threaded and safe.
+    std::fflush(nullptr);
     const pid_t pid = fork();
     if (pid < 0) {
         std::perror("fork");
@@ -602,7 +629,11 @@ int spawn_self_phase(
     }
 
     int status = 0;
-    if (waitpid(pid, &status, 0) < 0) {
+    pid_t w = -1;
+    do {
+        w = waitpid(pid, &status, 0);
+    } while (w < 0 && errno == EINTR);
+    if (w < 0) {
         std::perror("waitpid");
         return 1;
     }
@@ -640,18 +671,25 @@ int main(int argc, char ** argv) {
             self_exe,
             "--phases-1-3",
             /*env_overrides=*/{},
-            /*env_unset=*/{ "GGML_HEXAGON_PROFILE", "GGML_HEXAGON_OPBATCH", "GGML_HEXAGON_TEST_INJECT_ERROR_ONCE" }) != 0) {
+            /*env_unset=*/{
+                "GGML_HEXAGON_PROFILE",
+                "GGML_HEXAGON_OPBATCH",
+                "GGML_HEXAGON_OPQUEUE",
+                "GGML_HEXAGON_TEST_INJECT_ERROR_ONCE",
+            }) != 0) {
         return 1;
     }
 
     // Run Phase 4 inside ONE single process with GGML_HEXAGON_PROFILE=1, GGML_HEXAGON_OPBATCH=1,
-    // and env-driven GGML_HEXAGON_TEST_INJECT_ERROR_ONCE=5.
+    // GGML_HEXAGON_OPQUEUE=8 (preventing inherited OPQUEUE=1 from draining synchronously), and
+    // env-driven GGML_HEXAGON_TEST_INJECT_ERROR_ONCE=5.
     if (spawn_self_phase(
             self_exe,
             "--phase-4-profile",
             /*env_overrides=*/{
                 { "GGML_HEXAGON_PROFILE", "1" },
                 { "GGML_HEXAGON_OPBATCH", "1" },
+                { "GGML_HEXAGON_OPQUEUE", "8" },
                 { "GGML_HEXAGON_TEST_INJECT_ERROR_ONCE", "5" },
             },
             /*env_unset=*/{}) != 0) {
