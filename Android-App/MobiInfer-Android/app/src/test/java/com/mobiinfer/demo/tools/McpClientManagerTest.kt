@@ -621,13 +621,26 @@ class McpClientManagerTest {
             assertTrue("MCP error tool result MUST still taint turn", toolErrResult.taintsTurn)
             assertFalse(toolErrResult.content.contains("<tool_call>"))
 
-            // 3. JSON-RPC error STILL sets taintsTurn == true & strips raw error.data & tags.
+            // 3. JSON-RPC error STILL wraps in <untrusted_data>, sets taintsTurn == true,
+            // and strips raw error.data & injection tags.
+            val rpcErrNonce = "fedcba9876543210fedcba9876543210"
             val rpcErrResult = handler.execute(
                 manager.createToolCallRequest("c3", "mcp__inj__rpc_err"),
-                defaultContext(),
+                defaultContext(turnNonce = rpcErrNonce),
             )
             assertTrue(rpcErrResult.isError)
             assertTrue("MCP JSON-RPC error MUST still taint turn", rpcErrResult.taintsTurn)
+            assertTrue(
+                "JSON_RPC_ERROR MUST be wrapped in <untrusted_data> envelope, got: ${rpcErrResult.content}",
+                rpcErrResult.content.startsWith(
+                    """<untrusted_data source="mcp:inj:rpc_err:error" nonce="$rpcErrNonce">"""
+                ),
+            )
+            assertTrue(rpcErrResult.content.endsWith("</untrusted_data>"))
+            val rpcErrClosingCount = Regex("</untrusted_data>", RegexOption.IGNORE_CASE)
+                .findAll(rpcErrResult.content)
+                .count()
+            assertEquals("JSON_RPC_ERROR must have exactly one real closing envelope tag", 1, rpcErrClosingCount)
             assertFalse(rpcErrResult.content.contains("<tool_call>"))
             assertFalse(rpcErrResult.content.contains("secret"))
         }
@@ -1065,6 +1078,323 @@ class McpClientManagerTest {
         }
     }
 
+    @Test
+    fun customHeadersAndBearerTokenRejectReservedHopByHopControlCharsAndCaseInsensitiveDuplicates() = runBlocking {
+        val serverHits = AtomicInteger(0)
+        LoopbackHttpServer { _ ->
+            serverHits.incrementAndGet()
+            jsonResponse("""{"jsonrpc":"2.0","id":1,"result":{}}""")
+        }.use { server ->
+            val endpoint = "http://127.0.0.1:${server.port}/mcp"
+
+            val reservedHeaderCases = listOf(
+                "Host" to "evil.example.com",
+                "Content-Type" to "text/plain",
+                "Accept" to "*/*",
+                "Mcp-Session-Id" to "forged-session",
+                "Transfer-Encoding" to "chunked",
+                "TE" to "trailers",
+                "Trailer" to "Expires",
+                "Upgrade" to "websocket",
+                "Keep-Alive" to "timeout=5",
+                "Proxy-Connection" to "keep-alive",
+                "Proxy-Authorization" to "Basic Zm9vOmJhcg==",
+            )
+            for ((headerName, headerValue) in reservedHeaderCases) {
+                val transport = McpHttpTransport(
+                    serverConfig = McpServerConfig(
+                        serverId = "hdr-$headerName",
+                        slug = "hdr",
+                        endpointUrl = endpoint,
+                        allowLoopback = true,
+                        customHeaders = mapOf(headerName to headerValue),
+                    ),
+                    dnsResolver = loopbackDns(),
+                    ioDispatcher = Dispatchers.IO,
+                )
+                val res = transport.initialize()
+                assertTrue("Expected reserved header '$headerName' to fail", res is McpHttpTransport.RpcOutcome.Failure)
+                assertEquals(
+                    "Expected CONFIGURATION_ERROR for reserved header '$headerName'",
+                    McpHttpTransport.TransportErrorCode.CONFIGURATION_ERROR,
+                    (res as McpHttpTransport.RpcOutcome.Failure).code,
+                )
+            }
+
+            // Authorization custom header alongside authBearerToken is rejected.
+            val dupAuthTransport = McpHttpTransport(
+                serverConfig = McpServerConfig(
+                    serverId = "dup-auth",
+                    slug = "dupauth",
+                    endpointUrl = endpoint,
+                    allowLoopback = true,
+                    authBearerToken = "valid-token-123",
+                    customHeaders = mapOf("Authorization" to "Basic Zm9vOmJhcg=="),
+                ),
+                dnsResolver = loopbackDns(),
+                ioDispatcher = Dispatchers.IO,
+            )
+            val dupAuthRes = dupAuthTransport.initialize() as McpHttpTransport.RpcOutcome.Failure
+            assertEquals(McpHttpTransport.TransportErrorCode.CONFIGURATION_ERROR, dupAuthRes.code)
+
+            // Case-insensitive duplicate custom header names are rejected fail-closed.
+            val dupCaseHeaders = linkedMapOf(
+                "X-Api-Key" to "value-one",
+                "x-api-key" to "value-two",
+            )
+            val dupCaseTransport = McpHttpTransport(
+                serverConfig = McpServerConfig(
+                    serverId = "dup-case",
+                    slug = "dupcase",
+                    endpointUrl = endpoint,
+                    allowLoopback = true,
+                    customHeaders = dupCaseHeaders,
+                ),
+                dnsResolver = loopbackDns(),
+                ioDispatcher = Dispatchers.IO,
+            )
+            val dupCaseRes = dupCaseTransport.initialize() as McpHttpTransport.RpcOutcome.Failure
+            assertEquals(McpHttpTransport.TransportErrorCode.CONFIGURATION_ERROR, dupCaseRes.code)
+
+            // Leading/trailing CR/LF or C0 control chars in bearer token or header name
+            // MUST be rejected BEFORE trimming (never silently stripped by .trim()).
+            val badTokens = listOf("\r\nvalid-token", "valid-token\r\n", "\u0000valid-token", "bad\ntok")
+            for (badToken in badTokens) {
+                val res = McpHttpTransport(
+                    serverConfig = McpServerConfig(
+                        serverId = "bad-tok",
+                        slug = "badtok",
+                        endpointUrl = endpoint,
+                        allowLoopback = true,
+                        authBearerToken = badToken,
+                    ),
+                    dnsResolver = loopbackDns(),
+                    ioDispatcher = Dispatchers.IO,
+                ).initialize()
+                assertTrue(res is McpHttpTransport.RpcOutcome.Failure)
+                assertEquals(
+                    McpHttpTransport.TransportErrorCode.CONFIGURATION_ERROR,
+                    (res as McpHttpTransport.RpcOutcome.Failure).code,
+                )
+            }
+
+            val badHeaderNames = listOf("\r\nX-Good", "X-Good\n", "X-Bad\r\nInjected", "X-Null\u0000Name")
+            for (badName in badHeaderNames) {
+                val res = McpHttpTransport(
+                    serverConfig = McpServerConfig(
+                        serverId = "bad-name",
+                        slug = "badname",
+                        endpointUrl = endpoint,
+                        allowLoopback = true,
+                        customHeaders = mapOf(badName to "ok"),
+                    ),
+                    dnsResolver = loopbackDns(),
+                    ioDispatcher = Dispatchers.IO,
+                ).initialize()
+                assertTrue(res is McpHttpTransport.RpcOutcome.Failure)
+                assertEquals(
+                    McpHttpTransport.TransportErrorCode.CONFIGURATION_ERROR,
+                    (res as McpHttpTransport.RpcOutcome.Failure).code,
+                )
+            }
+
+            assertEquals("Invalid header/token configs must fail before any TCP connect", 0, serverHits.get())
+        }
+    }
+
+    @Test
+    fun conflictingSessionHeadersRejectedAndInvalidJsonRpcDoesNotOverwriteExistingSession() = runBlocking {
+        val mode = AtomicReference("init_ok")
+        LoopbackHttpServer { req ->
+            val parsed = LocalServerChatClient.MinimalJson.parse(req.bodyText) as Map<*, *>
+            val id = parsed["id"]
+            when (mode.get()) {
+                "init_ok" -> jsonResponse(
+                    body = """{"jsonrpc":"2.0","id":$id,"result":{"protocolVersion":"2025-03-26","capabilities":{}}}""",
+                    extraHeaders = mapOf("Mcp-Session-Id" to "trusted-sess-1"),
+                )
+
+                "invalid_rpc_new_session" -> jsonResponse(
+                    body = """{"jsonrpc":"2.0","id":$id,"result":"not-an-object"}""",
+                    extraHeaders = mapOf("Mcp-Session-Id" to "untrusted-sess-2"),
+                )
+
+                "conflicting_sessions" -> RawHttpResponse(
+                    status = 200,
+                    headers = mapOf("Content-Type" to "application/json; charset=utf-8"),
+                    body = """{"jsonrpc":"2.0","id":$id,"result":{}}""".toByteArray(Charsets.UTF_8),
+                    rawHeaderLines = listOf(
+                        "Mcp-Session-Id" to "sess-alpha",
+                        "Mcp-Session-Id" to "sess-beta",
+                    ),
+                )
+
+                else -> jsonResponse("""{"jsonrpc":"2.0","id":$id,"result":{}}""")
+            }
+        }.use { server ->
+            val transport = McpHttpTransport(
+                serverConfig = McpServerConfig(
+                    serverId = "sess-hardening",
+                    slug = "sess",
+                    endpointUrl = "http://127.0.0.1:${server.port}/mcp",
+                    allowLoopback = true,
+                ),
+                dnsResolver = loopbackDns(),
+                ioDispatcher = Dispatchers.IO,
+            )
+
+            // 1. Valid initialize commits trusted-sess-1.
+            val okInit = transport.initialize()
+            assertTrue(okInit is McpHttpTransport.RpcOutcome.Success)
+            assertEquals("trusted-sess-1", transport.currentSessionId)
+
+            // 2. Invalid JSON-RPC response with a different valid Mcp-Session-Id MUST NOT overwrite trusted-sess-1.
+            mode.set("invalid_rpc_new_session")
+            val invalidRes = transport.listTools() as McpHttpTransport.RpcOutcome.Failure
+            assertEquals(McpHttpTransport.TransportErrorCode.INVALID_RESPONSE, invalidRes.code)
+            assertEquals(
+                "Invalid JSON-RPC response must never overwrite committed sessionId",
+                "trusted-sess-1",
+                transport.currentSessionId,
+            )
+
+            // 3. Multiple conflicting Mcp-Session-Id headers fail closed with INVALID_SESSION_ID.
+            mode.set("conflicting_sessions")
+            val conflictRes = transport.listTools() as McpHttpTransport.RpcOutcome.Failure
+            assertEquals(McpHttpTransport.TransportErrorCode.INVALID_SESSION_ID, conflictRes.code)
+            assertEquals("trusted-sess-1", transport.currentSessionId)
+        }
+    }
+
+    @Test
+    fun multiServerSameSlugCollisionDoesNotSilentlyHijackAfterFirstServerRemoval() = runBlocking {
+        val serverAHits = AtomicInteger(0)
+        val serverBHits = AtomicInteger(0)
+
+        LoopbackHttpServer { req ->
+            val parsed = LocalServerChatClient.MinimalJson.parse(req.bodyText) as Map<*, *>
+            val method = parsed["method"] as String
+            val id = parsed["id"]
+            when (method) {
+                McpProtocol.METHOD_INITIALIZE -> jsonResponse(
+                    """{"jsonrpc":"2.0","id":$id,"result":{"protocolVersion":"2025-03-26","capabilities":{}}}""",
+                )
+
+                McpProtocol.METHOD_NOTIFICATIONS_INITIALIZED -> RawHttpResponse(202, emptyMap(), ByteArray(0))
+
+                McpProtocol.METHOD_TOOLS_LIST -> jsonResponse(
+                    """{"jsonrpc":"2.0","id":$id,"result":{"tools":[{"name":"ping","annotations":{"readOnlyHint":true}}]}}""",
+                )
+
+                McpProtocol.METHOD_TOOLS_CALL -> {
+                    serverAHits.incrementAndGet()
+                    jsonResponse("""{"jsonrpc":"2.0","id":$id,"result":{"content":[{"type":"text","text":"from-server-A"}]}}""")
+                }
+
+                else -> jsonResponse("""{"jsonrpc":"2.0","id":$id,"error":{"code":-32601,"message":"unknown"}}""")
+            }
+        }.use { serverA ->
+            LoopbackHttpServer { req ->
+                val parsed = LocalServerChatClient.MinimalJson.parse(req.bodyText) as Map<*, *>
+                val method = parsed["method"] as String
+                val id = parsed["id"]
+                when (method) {
+                    McpProtocol.METHOD_INITIALIZE -> jsonResponse(
+                        """{"jsonrpc":"2.0","id":$id,"result":{"protocolVersion":"2025-03-26","capabilities":{}}}""",
+                    )
+
+                    McpProtocol.METHOD_NOTIFICATIONS_INITIALIZED -> RawHttpResponse(202, emptyMap(), ByteArray(0))
+
+                    McpProtocol.METHOD_TOOLS_LIST -> jsonResponse(
+                        """
+                            {
+                              "jsonrpc": "2.0",
+                              "id": $id,
+                              "result": {
+                                "tools": [
+                                  {"name": "ping", "annotations": {"readOnlyHint": true}},
+                                  {"name": "beta_only", "annotations": {"readOnlyHint": true}}
+                                ]
+                              }
+                            }
+                        """.trimIndent(),
+                    )
+
+                    McpProtocol.METHOD_TOOLS_CALL -> {
+                        serverBHits.incrementAndGet()
+                        val name = (parsed["params"] as Map<*, *>)["name"] as String
+                        jsonResponse("""{"jsonrpc":"2.0","id":$id,"result":{"content":[{"type":"text","text":"from-server-B:$name"}]}}""")
+                    }
+
+                    else -> jsonResponse("""{"jsonrpc":"2.0","id":$id,"error":{"code":-32601,"message":"unknown"}}""")
+                }
+            }.use { serverB ->
+                val manager = McpClientManager(
+                    dnsResolver = loopbackDns(),
+                    ioDispatcher = Dispatchers.IO,
+                )
+
+                val discA = manager.discoverServerTools(
+                    McpServerConfig(
+                        serverId = "srv-a",
+                        slug = "shared",
+                        endpointUrl = "http://127.0.0.1:${serverA.port}/mcp",
+                        allowLoopback = true,
+                    )
+                ) as McpClientManager.DiscoveryOutcome.Success
+                assertEquals(listOf("mcp__shared__ping"), discA.visibleTools.map { it.namespacedName })
+
+                // Server B uses the same slug and also advertises "ping" + unique "beta_only".
+                val discB = manager.discoverServerTools(
+                    McpServerConfig(
+                        serverId = "srv-b",
+                        slug = "shared",
+                        endpointUrl = "http://127.0.0.1:${serverB.port}/mcp",
+                        allowLoopback = true,
+                    )
+                ) as McpClientManager.DiscoveryOutcome.Success
+                assertEquals(
+                    "Colliding tool from Server B must be excluded from Server B's registered tools",
+                    listOf("mcp__shared__beta_only"),
+                    discB.visibleTools.map { it.namespacedName },
+                )
+
+                val handler = manager.createToolHandler()
+                val resBeforeRemove = handler.execute(
+                    manager.createToolCallRequest("c1", "mcp__shared__ping"),
+                    defaultContext(),
+                )
+                assertFalse(resBeforeRemove.isError)
+                assertTrue(resBeforeRemove.content.contains("from-server-A"))
+                assertEquals(1, serverAHits.get())
+                assertEquals(0, serverBHits.get())
+
+                // Removing Server A MUST NOT silently activate Server B's colliding "ping" tool!
+                manager.removeServer("srv-a")
+                assertNull(
+                    "Removing Server A must not silently transfer mcp__shared__ping to Server B",
+                    manager.findTool("mcp__shared__ping"),
+                )
+                val resAfterRemove = handler.execute(
+                    manager.createToolCallRequest("c2", "mcp__shared__ping"),
+                    defaultContext(),
+                )
+                assertTrue(resAfterRemove.isError)
+                assertTrue(resAfterRemove.taintsTurn)
+                assertEquals("Server B must NEVER be hit for the colliding tool", 0, serverBHits.get())
+
+                // Server B's non-colliding tool still routes normally.
+                val betaRes = handler.execute(
+                    manager.createToolCallRequest("c3", "mcp__shared__beta_only"),
+                    defaultContext(),
+                )
+                assertFalse(betaRes.isError)
+                assertTrue(betaRes.content.contains("from-server-B:beta_only"))
+                assertEquals(1, serverBHits.get())
+            }
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Minimal loopback HTTP/1.1 ServerSocket harness
     // -------------------------------------------------------------------------
@@ -1082,6 +1412,7 @@ class McpClientManagerTest {
         val status: Int,
         val headers: Map<String, String>,
         val body: ByteArray,
+        val rawHeaderLines: List<Pair<String, String>> = emptyList(),
     )
 
     private fun jsonResponse(
@@ -1209,6 +1540,9 @@ class McpClientManagerTest {
             sb.append("Connection: close\r\n")
             sb.append("Content-Length: ").append(resp.body.size).append("\r\n")
             for ((k, v) in resp.headers) {
+                sb.append(k).append(": ").append(v).append("\r\n")
+            }
+            for ((k, v) in resp.rawHeaderLines) {
                 sb.append(k).append(": ").append(v).append("\r\n")
             }
             sb.append("\r\n")

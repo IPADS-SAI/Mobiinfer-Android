@@ -151,6 +151,13 @@ class McpHttpTransport(
             "accept",
             "mcp-session-id",
             "mcp-protocol-version",
+            "transfer-encoding",
+            "te",
+            "trailer",
+            "upgrade",
+            "keep-alive",
+            "proxy-connection",
+            "proxy-authorization",
         )
 
         /**
@@ -194,6 +201,13 @@ class McpHttpTransport(
                 if (ch.code !in 0x21..0x7E) return false
             }
             return true
+        }
+
+        internal fun containsForbiddenControlChar(raw: String): Boolean {
+            for (ch in raw) {
+                if ((ch.code < 0x20 && ch != '\t') || ch.code == 0x7F) return true
+            }
+            return false
         }
     }
 
@@ -296,15 +310,11 @@ class McpHttpTransport(
             disconnectQuietly(activeConnection.getAndSet(null))
         }
 
-        fun cancelAsync(dispatcher: CoroutineDispatcher) {
+        fun cancelAsync() {
             cancelled.set(true)
             val conn = activeConnection.getAndSet(null) ?: return
             try {
-                if (dispatcher.isDispatchNeeded(EmptyCoroutineContext)) {
-                    dispatcher.dispatch(EmptyCoroutineContext) {
-                        disconnectQuietly(conn)
-                    }
-                } else {
+                Dispatchers.IO.dispatch(EmptyCoroutineContext) {
                     disconnectQuietly(conn)
                 }
             } catch (_: Throwable) {
@@ -594,14 +604,15 @@ class McpHttpTransport(
 
         return when (httpResult) {
             is SafeHttpClient.Result.Success -> {
-                val sessionUpdate = extractAndStoreSessionId(httpResult.response.headers)
-                if (!sessionUpdate.valid) {
+                val sessionParse = parseValidatedSessionId(httpResult.response.headers)
+                if (!sessionParse.valid) {
                     return NotificationOutcome.Failure(
                         code = TransportErrorCode.INVALID_SESSION_ID,
-                        safeMessage = sessionUpdate.errorMessage ?: "MCP server returned an invalid session header.",
+                        safeMessage = sessionParse.errorMessage ?: "MCP server returned an invalid session header.",
                         httpStatus = httpResult.response.statusCode,
                     )
                 }
+                commitSessionId(sessionParse.sessionId)
                 NotificationOutcome.Accepted(sessionId = currentSessionId)
             }
 
@@ -610,7 +621,7 @@ class McpHttpTransport(
                 // with an empty body and no Content-Type header for notifications.
                 if (httpResult.code == SafeHttpClient.ErrorCode.DISALLOWED_CONTENT_TYPE &&
                     httpResult.httpStatus == 202 &&
-                    httpResult.message.contains("''")
+                    httpResult.message == "Disallowed or missing Content-Type: ''"
                 ) {
                     return NotificationOutcome.Accepted(sessionId = currentSessionId)
                 }
@@ -647,7 +658,7 @@ class McpHttpTransport(
         suspendCancellableCoroutine { cont ->
             val completed = AtomicBoolean(false)
             cont.invokeOnCancellation {
-                slot.cancelAsync(ioDispatcher)
+                slot.cancelAsync()
             }
             val blockingTask = Runnable {
                 if (!cont.isActive) {
@@ -695,11 +706,11 @@ class McpHttpTransport(
         requestId: Long,
         response: SafeHttpClient.Response,
     ): RpcOutcome {
-        val sessionUpdate = extractAndStoreSessionId(response.headers)
-        if (!sessionUpdate.valid) {
+        val sessionParse = parseValidatedSessionId(response.headers)
+        if (!sessionParse.valid) {
             return RpcOutcome.Failure(
                 code = TransportErrorCode.INVALID_SESSION_ID,
-                safeMessage = sessionUpdate.errorMessage ?: "MCP server returned an invalid session header.",
+                safeMessage = sessionParse.errorMessage ?: "MCP server returned an invalid session header.",
                 httpStatus = response.statusCode,
             )
         }
@@ -729,11 +740,15 @@ class McpHttpTransport(
         }
 
         return when (parsed) {
-            is McpProtocol.JsonRpcResponse.Success -> RpcOutcome.Success(
-                requestId = requestId,
-                result = parsed.result,
-                sessionId = currentSessionId,
-            )
+            is McpProtocol.JsonRpcResponse.Success -> {
+                // Commit Mcp-Session-Id ONLY after confirming a valid JSON-RPC success response.
+                commitSessionId(sessionParse.sessionId)
+                RpcOutcome.Success(
+                    requestId = requestId,
+                    result = parsed.result,
+                    sessionId = currentSessionId,
+                )
+            }
 
             is McpProtocol.JsonRpcResponse.Error -> RpcOutcome.Failure(
                 code = TransportErrorCode.JSON_RPC_ERROR,
@@ -750,12 +765,13 @@ class McpHttpTransport(
         }
     }
 
-    private data class SessionUpdateResult(
+    private data class SessionParseResult(
         val valid: Boolean,
+        val sessionId: String? = null,
         val errorMessage: String? = null,
     )
 
-    private fun extractAndStoreSessionId(headers: Map<String, List<String>>): SessionUpdateResult {
+    private fun parseValidatedSessionId(headers: Map<String, List<String>>): SessionParseResult {
         val rawValues = ArrayList<String>(1)
         for ((key, values) in headers) {
             if (key.equals(HEADER_MCP_SESSION_ID, ignoreCase = true)) {
@@ -763,20 +779,20 @@ class McpHttpTransport(
             }
         }
         if (rawValues.isEmpty()) {
-            return SessionUpdateResult(valid = true)
+            return SessionParseResult(valid = true, sessionId = null)
         }
 
         val normalizedValues = LinkedHashSet<String>(rawValues.size)
         for (raw in rawValues) {
             if (raw.contains('\r') || raw.contains('\n')) {
-                return SessionUpdateResult(
+                return SessionParseResult(
                     valid = false,
                     errorMessage = "MCP server returned an invalid session identifier.",
                 )
             }
             val candidate = raw.trim { it == ' ' || it == '\t' }
             if (!isValidSessionId(candidate)) {
-                return SessionUpdateResult(
+                return SessionParseResult(
                     valid = false,
                     errorMessage = "MCP server returned an invalid session identifier.",
                 )
@@ -785,17 +801,20 @@ class McpHttpTransport(
         }
 
         if (normalizedValues.size > 1) {
-            return SessionUpdateResult(
+            return SessionParseResult(
                 valid = false,
                 errorMessage = "MCP server returned conflicting session identifiers.",
             )
         }
 
-        val accepted = normalizedValues.first()
+        return SessionParseResult(valid = true, sessionId = normalizedValues.first())
+    }
+
+    private fun commitSessionId(sessionId: String?) {
+        if (sessionId == null) return
         synchronized(sessionLock) {
-            _sessionId = accepted
+            _sessionId = sessionId
         }
-        return SessionUpdateResult(valid = true)
     }
 
     private fun clearSessionIfMatches(expected: String) {
@@ -815,19 +834,29 @@ class McpHttpTransport(
         val rawToken = serverConfig.authBearerToken
         val hasBearer = rawToken != null && rawToken.isNotEmpty()
         if (hasBearer) {
-            val trimmedToken = rawToken!!.trim()
+            if (containsForbiddenControlChar(rawToken!!)) {
+                return null
+            }
+            val trimmedToken = rawToken.trim { it == ' ' || it == '\t' }
             if (!isValidBearerToken(trimmedToken)) {
                 return null
             }
             headers["Authorization"] = "Bearer $trimmedToken"
         }
 
+        val seenLowerNames = HashSet<String>(serverConfig.customHeaders.size)
         for ((rawName, rawValue) in serverConfig.customHeaders) {
-            val name = rawName.trim()
+            if (containsForbiddenControlChar(rawName)) {
+                return null
+            }
+            val name = rawName.trim { it == ' ' || it == '\t' }
             if (!SafeHttpClient.isValidHeaderToken(name) || !SafeHttpClient.isValidHeaderValue(rawValue)) {
                 return null
             }
             val lower = name.lowercase(Locale.ROOT)
+            if (!seenLowerNames.add(lower)) {
+                return null
+            }
             if (lower in RESERVED_CUSTOM_HEADERS) {
                 return null
             }

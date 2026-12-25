@@ -149,7 +149,7 @@ class McpClientManager(
             )
         }
 
-        val deadlineNanos = clockNanos() + remainingBudgetMs * NANOS_PER_MS
+        val deadlineNanos = deadlineFromBudgetMs(remainingBudgetMs)
         val transport = createTransport(serverConfig)
 
         val initOutcome = transport.initialize(remainingBudgetMs = remainingMsUntil(deadlineNanos))
@@ -261,19 +261,28 @@ class McpClientManager(
         }
 
         val visibleTools = visibleByNamespaced.values.toList()
-        synchronized(registryLock) {
+        val registeredVisibleTools = synchronized(registryLock) {
+            val claimedByOtherServers = HashSet<String>()
+            for ((existingServerId, entry) in serversById) {
+                if (existingServerId == serverConfig.serverId) continue
+                for (descriptor in entry.visibleTools) {
+                    claimedByOtherServers.add(descriptor.namespacedName)
+                }
+            }
+            val nonCollidingTools = visibleTools.filter { it.namespacedName !in claimedByOtherServers }
             serversById[serverConfig.serverId] = ServerEntry(
                 serverConfig = serverConfig,
                 transport = transport,
-                visibleTools = visibleTools,
+                visibleTools = nonCollidingTools,
             )
             rebuildSnapshotLocked()
+            nonCollidingTools
         }
 
         return DiscoveryOutcome.Success(
             serverId = serverConfig.serverId,
             serverSlug = serverConfig.slug,
-            visibleTools = visibleTools,
+            visibleTools = registeredVisibleTools,
             hiddenToolCount = hiddenToolCount,
             truncatedByPagination = truncatedByPagination,
             sessionId = transport.currentSessionId,
@@ -288,7 +297,7 @@ class McpClientManager(
         serverConfigs: List<McpServerConfig>,
         remainingBudgetMs: Long = config.defaultDiscoveryBudgetMs,
     ): Map<String, DiscoveryOutcome> {
-        val deadlineNanos = clockNanos() + remainingBudgetMs.coerceAtLeast(0L) * NANOS_PER_MS
+        val deadlineNanos = deadlineFromBudgetMs(remainingBudgetMs)
         val outcomes = LinkedHashMap<String, DiscoveryOutcome>(serverConfigs.size)
         for (server in serverConfigs) {
             outcomes[server.serverId] = discoverServerTools(
@@ -459,10 +468,22 @@ class McpClientManager(
         }
 
         return when (rpcOutcome) {
-            is McpHttpTransport.RpcOutcome.Failure -> taintedErrorResult(
-                request = request,
-                message = rpcOutcome.safeMessage,
-            )
+            is McpHttpTransport.RpcOutcome.Failure -> {
+                val content = if (rpcOutcome.code == McpHttpTransport.TransportErrorCode.JSON_RPC_ERROR) {
+                    UntrustedContentEnvelope.wrap(
+                        source = "mcp:${bound.descriptor.serverSlug}:${bound.descriptor.rawName}:error",
+                        rawContent = rpcOutcome.safeMessage,
+                        maxChars = maxOutputChars,
+                        nonce = context.turnNonce,
+                    )
+                } else {
+                    rpcOutcome.safeMessage
+                }
+                taintedErrorResult(
+                    request = request,
+                    message = content,
+                )
+            }
 
             is McpHttpTransport.RpcOutcome.Success -> {
                 val parsed = McpProtocol.parseToolCallResult(
@@ -512,6 +533,11 @@ class McpClientManager(
             }
         }
         toolSnapshot = java.util.Collections.unmodifiableMap(next)
+    }
+
+    private fun deadlineFromBudgetMs(remainingBudgetMs: Long): Long {
+        val boundedMs = remainingBudgetMs.coerceIn(0L, Long.MAX_VALUE / NANOS_PER_MS)
+        return clockNanos() + boundedMs * NANOS_PER_MS
     }
 
     private fun remainingMsUntil(deadlineNanos: Long): Long {
