@@ -14,6 +14,7 @@
 
 #include "llama-moe-slot.h"
 #include "llama.h"
+#include "llama-engram.h"
 #include "ggml-hexagon.h"
 #include "llama-moe-env.h"
 #include "llama-moe-slot-manager.h"
@@ -1102,6 +1103,20 @@ struct llama_moe_slot_runtime::impl {
     int32_t                          chunk_paging_map_reserve = 8;   // MAX_MAPS 之外的 scoped 余量
     /// 当前实际映射的 chunk 字节和（账本口径：window_bytes 保持"配置全窗"不变，
     /// 这里是 paging 的独立统计；llama_moe_decode_window_bytes 仍是配置全窗）。
+    llama_engram_resource engram;
+    bool physical_mode = false;
+    bool physical_verify = false;
+    std::vector<std::shared_ptr<llama_physical::frame>> frames;
+    void clamp_pager_budget();
+    std::shared_ptr<llama_physical::frame> borrow_frame(ggml_backend_buffer_type_t bt);
+    size_t drop_frame(llama_physical::frame & frame);
+    llama_physical::frame * capture_frame = nullptr;
+    llama_physical::frame * return_frame = nullptr;
+    size_t window_budget = 0;
+    size_t window_unit = 0;
+    int window_ceiling = 0;
+    llama_kv_cache * unified_attn = nullptr;
+    llama_kv_cache * unified_idx = nullptr;
     size_t chunk_paging_mapped_bytes = 0;
     /// 一个 chunk 的 backend buffer 字节（= base_bytes / 层数；payload 口径，
     /// 不含 HAP size-class 放大/guard 对齐部分）。用于固定预算下的 pressure 口径。
@@ -1197,6 +1212,8 @@ struct llama_moe_slot_runtime::impl {
         std::array<llama_moe::pf_delta_bank_ledger, 2> ledgers;
     };
     struct pf_delta_chunk {
+        int32_t               home_layer = -1;
+        int32_t               home_chunk = -1;
         ggml_backend_buffer_t buf = nullptr;
         int                   fd  = -1;
         size_t                bytes = 0;
@@ -1994,7 +2011,8 @@ struct llama_moe_slot_runtime::impl {
     void invalidate_all_dsp_fastpath();
     bool try_activate_dsp_fastpath_locked(layer_state & st, int layer);
     void init_shared_pf_routes();
-    void release_pf_delta_pool();
+    void release_pf_delta_pool(bool recycle = false);
+    bool lend_prefill_banks(int32_t target);
     void teardown_shared_pf_routes();
     bool publish_pf_route_to_decode(layer_state & st, size_t il, int32_t logical_slot, int32_t dec_slot);
     std::vector<int32_t> compute_pf_delta_target_chunks() const;

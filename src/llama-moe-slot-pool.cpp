@@ -2569,7 +2569,22 @@ size_t llama_moe_slot_runtime::impl::k8_alloc_chunk_impl(size_t il, int32_t chun
         part.tensors.push_back(peers[i]);
         part.bytes += ggml_nbytes(peers[i]);
     }
-    part.buf = ggml_backend_alloc_ctx_tensors_from_buft(part.ctx, part.buft);
+    const bool reused = return_frame && return_frame->buf && !return_frame->live() &&
+            ggml_backend_alloc_ctx_tensors_from_buft_size(part.ctx, part.buft) == return_frame->capacity &&
+            llama_physical::handoff(return_frame->buf, part.buft);
+    if (return_frame && !reused) {
+        moe_unmark_compact_all(part.buft, part.tensors);
+        return 0;
+    }
+    if (reused) {
+        part.buf = return_frame->buf;
+        return_frame->buf = nullptr;
+        part.premap_backing = true;
+        if (!llama_physical::bind(part.ctx, part.buf, 0, return_frame->capacity)) return 0;
+        moe_log("physical return layer=%zu chunk=%d buf=%p",il,chunk,(void *)part.buf);
+    } else {
+        part.buf = ggml_backend_alloc_ctx_tensors_from_buft(part.ctx, part.buft);
+    }
     if (!part.buf || part_is_multi(part)) {
         if (!part.buf) {
             moe_unmark_compact_all(part.buft, part.tensors);
@@ -2596,7 +2611,7 @@ size_t llama_moe_slot_runtime::impl::k8_alloc_chunk_impl(size_t il, int32_t chun
         inject = true;
         k8_premap_log("CHUNK-PAGING fault_injection=chunk_map layer=%zu chunk=%d", il, chunk);
     }
-    const bool prep_ok = !inject && procs.ext_prepare(part.buf);
+    const bool prep_ok = !inject && (reused || procs.ext_prepare(part.buf));
     if (!prep_ok) {
         // 逆序回滚：先恢复 peer 表，再尝试确认 unmap。pager 状态不变（不 apply）。
         // peer 回滚失败说明页表已不可恢复（arena 的 peer 仍指向 staging 张量，
@@ -2711,7 +2726,16 @@ size_t llama_moe_slot_runtime::impl::k8_release_chunk(size_t il, int32_t chunk) 
     }
     const size_t bytes = ggml_backend_buffer_get_size(p->buf);
     const auto procs = lookup_fixedva_procs(p->buf);
-    const bool unmap_confirmed = procs.ext_unmap && procs.ext_unmap(p->buf);
+    const bool transfer = capture_frame && !capture_frame->buf && bytes == window_unit &&
+            llama_physical::handoff(p->buf, capture_frame->requested_type);
+    if (capture_frame && !transfer) {
+        // A rejected no-remap handoff has not mutated the buffer. Restore
+        // the exact peer table instead of losing an expert on fallback.
+        const bool restored = k8_change_peers(arena, (size_t) chunk, old);
+        GGML_ASSERT(restored && "chunk-paging: peer rollback after refused transfer");
+        return 0;
+    }
+    const bool unmap_confirmed = transfer || (procs.ext_unmap && procs.ext_unmap(p->buf));
     if (!unmap_confirmed) {
         // The RPC result is ambiguous: the DSP may already have dropped the
         // mapping. Re-publishing the old peers would make the next decode
@@ -2726,7 +2750,16 @@ size_t llama_moe_slot_runtime::impl::k8_release_chunk(size_t il, int32_t chunk) 
         moe_log("chunk-paging: free layer=%zu chunk=%d unmap unconfirmed; keeping peers "
                 "absent and quarantining %zu bytes", il, chunk, bytes);
     } else {
-        ggml_backend_buffer_free(p->buf);
+        if (transfer) {
+            if (st.manager) st.manager->mark_loan(chunk * per, hi);
+            capture_frame->home_layer = pl;
+            capture_frame->home_chunk = chunk;
+            capture_frame->buf = p->buf;
+            capture_frame->capacity = bytes;
+            moe_log("physical detach layer=%zu chunk=%d buf=%p bytes=%zu", il, chunk, (void *)p->buf, bytes);
+        } else {
+            ggml_backend_buffer_free(p->buf);
+        }
         ggml_free(p->ctx);
         *p = {};   // 值初始化同时清掉 part::premap_backing
         arena.bytes -= bytes;
@@ -2777,7 +2810,50 @@ size_t llama_moe_slot_runtime::impl::chunk_paging_free_next() {
     // 决策仍只由 pager 做，runtime 只执行一个事务。
     const int32_t orig_budget = pager->budget();
     pager->set_budget(pager->resident_chunks() - 1);
-    const auto a = pager->next(chunk_paging_age);
+    auto a = pager->next(chunk_paging_age);
+    if (physical_mode && a.k == llama_moe::chunk_pager::kind::free) {
+        // The least-backed layer sets the shared prefill bank size.
+        // Avoid growing the bank to pay for returning one Decode chunk.
+        // Let the native pager rank eligible donors and retain its fallback.
+        int32_t min_count = pager->chunks_per_layer();
+        for (int32_t i = 0; i < pager->n_layers(); ++i) {
+            min_count = std::min(min_count, pager->resident_chunks_in_layer(i));
+        }
+        if (pager->resident_chunks_in_layer(a.layer) == min_count) {
+            std::vector<int32_t> skip;
+            for (int32_t i = 0; i < pager->n_layers(); ++i) {
+                if (pager->resident_chunks_in_layer(i) == min_count) skip.push_back(i);
+            }
+            const auto alternative = pager->next(chunk_paging_age, skip);
+            if (alternative.k == llama_moe::chunk_pager::kind::free) {
+                moe_log("physical donor layer=%d->%d minimum=%d", a.layer, alternative.layer, min_count);
+                a = alternative;
+            }
+        }
+        // Use native priority for ties. Never change the pressure-only path.
+        if (capture_frame && pager->resident_chunks_in_layer(a.layer) > min_count) {
+            const auto preferred = a;
+            uint64_t best = UINT64_MAX;
+            for (int i = 0; i < pager->n_layers(); ++i) {
+                if (pager->resident_chunks_in_layer(i) <= min_count) continue;
+                auto & st = layers[chunk_paging_layers[i]];
+                std::lock_guard<std::mutex> lock(st.mutex);
+                if (!st.manager || st.k8_group_width <= 0) continue;
+                for (int g = pager->chunks_per_layer() - 1; g >= pager->base_chunks(); --g) {
+                    if (!pager->can_free(i, g, chunk_paging_age)) continue;
+                    const int first = g * st.k8_group_width;
+                    const int last = std::min(first + st.k8_group_width, st.window_width);
+                    if (first >= last || !st.manager->range_releasable(first, last)) continue;
+                    const auto cost = st.manager->loan_cost(first, last);
+                    if (cost < best || (cost == best && i == preferred.layer && g == preferred.chunk)) {
+                        best = cost;
+                        a.layer = i;
+                        a.chunk = g;
+                    }
+                }
+            }
+        }
+    }
     pager->set_budget(orig_budget);
     if (a.k != llama_moe::chunk_pager::kind::free) {
         return 0;
@@ -2804,6 +2880,15 @@ size_t llama_moe_slot_runtime::impl::chunk_paging_alloc_next() {
     }
     if (pager->budget() != 0 && pager->resident_chunks() >= pager->budget()) {
         return 0;   // 预算已满：增长只由 shortage/tick 决定
+    }
+    // Return capacity to the original layer when possible. No cached
+    // contents survive: k8_alloc_chunk installs empty, newly backed slots.
+    if (physical_mode && return_frame && return_frame->home_layer >= 0) {
+        const int32_t pl = return_frame->home_layer;
+        const int32_t g = return_frame->home_chunk;
+        if (pager->can_alloc(pl, g)) {
+            return k8_alloc_chunk((size_t) chunk_paging_layers[pl], g, "restore");
+        }
     }
     for (int32_t k = 0; k < n; ++k) {
         const int32_t pl = (int32_t) ((chunk_paging_restore_cursor + (size_t) k) % (size_t) n);
@@ -2878,6 +2963,20 @@ int64_t llama_moe_slot_runtime::impl::chunk_paging_tick(int64_t sync_us) {
     // decisions and ownership checks require decode-window mappings.
     if (decode_active.load(std::memory_order_relaxed) != 0 || (chunk_pool_share_slots && !was_window)) {
         return 0;
+    }
+    // A speculative verification boundary may run the optional rebalance
+    // before the Prefill -> Decode barrier. Draining its ledgers here would
+    // free borrowed mappings before the barrier can restore their owners.
+    // Explicit pressure release and a reduced pager budget still take priority.
+    if (physical_mode && pf_delta_in_use.load(std::memory_order_acquire) &&
+        (pager->budget() == 0 || pager->resident_chunks() <= pager->budget())) {
+        std::lock_guard<std::mutex> lock(pf_delta_mutex);
+        for (const auto & dc : pf_delta_owned) {
+            if (dc.home_layer >= 0 && dc.buf && !dc.quarantined) {
+                moe_log("physical defer rebalance for outstanding bank loans");
+                return 0;
+            }
+        }
     }
     lookahead.drain();
     drain_prefill_workers(true);

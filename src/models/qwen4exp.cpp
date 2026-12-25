@@ -1,4 +1,5 @@
 #include "models.h"
+#include "llama-moe-slot.h"
 #include "../llama-residual-proj.h"
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
@@ -2759,11 +2760,12 @@ static void ple_prefetch_rows(const ggml_tensor *, const std::vector<int32_t> &,
 
 class llm_graph_input_ple : public llm_graph_input_i {
 public:
-    llm_graph_input_ple(const llama_model_qwen4exp & pmodel,
+    llama_moe_slot_runtime * slots;
+    llm_graph_input_ple(llama_moe_slot_runtime * slots, const llama_model_qwen4exp & pmodel,
                         const llama_kv_cache_context * mctx,
                         bool sync_prefetch = false,
                         bool prefetch_enabled = true) :
-        pmodel(pmodel), mctx(mctx), sync_prefetch(sync_prefetch), prefetch_enabled(prefetch_enabled) {}
+        slots(slots), pmodel(pmodel), mctx(mctx), sync_prefetch(sync_prefetch), prefetch_enabled(prefetch_enabled) {}
     virtual ~llm_graph_input_ple() {
         madvise_pool.drain();
     }
@@ -2772,9 +2774,13 @@ public:
 
     bool can_reuse(const llm_graph_params & params) override {
         mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx)->get_attn();
+        if (slots && slots->physical_engram() != bool(gathered)) return false;
+        if (gathered) return gathered->ne[1] == (int64_t) pmodel.hparams.ple_n_heads * params.ubatch.n_tokens;
         return rows->ne[0] == (int64_t) pmodel.hparams.ple_n_heads * params.ubatch.n_tokens;
     }
 
+    ggml_tensor * gathered = nullptr;
+    std::vector<float> host_rows;
     ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens]
 
     const llama_model_qwen4exp & pmodel;
@@ -2879,8 +2885,15 @@ void llm_graph_input_ple::set_input(const llama_ubatch * ubatch) {
     // Start those reads now, before the scheduler reaches the gather, so they
     // overlap the first HTP splits (or complete synchronously when hoisted on
     // prefill).  Same rows, same bytes, same values.
+    if (slots) slots->engram_record(idx);
     ple_prefetch_rows(pmodel.per_layer_tok_embd, idx, &madvise_pool, /*async_prefill=*/!sync_prefetch, prefetch_enabled);
 
+    if (gathered) {
+        host_rows.resize(idx.size()*hp.ple_head_dim);
+        slots->physical_gather(pmodel.per_layer_tok_embd, idx, host_rows.data());
+        ggml_backend_tensor_set(gathered, host_rows.data(), 0, host_rows.size()*sizeof(float));
+        return;
+    }
     ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
 }
 
@@ -2999,10 +3012,19 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple_embd(
     const int64_t n_heads = hparams.ple_n_heads;
 
     // the attention cells see every ubatch regardless of the layer types
-    auto ple_inp = std::make_unique<llm_graph_input_ple>(
+    auto ple_inp = std::make_unique<llm_graph_input_ple>(moe_slots,
             static_cast<const llama_model_qwen4exp &>(model), mctx_hyb->get_attn(),
             sync_prefetch, mcfg.qwen4_ple_prefetch);
 
+    if (moe_slots && moe_slots->physical_engram()) {
+        auto * values = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.ple_head_dim, n_heads*n_tokens);
+        ggml_set_input(values);
+        ple_inp->gathered = values;
+        res->add_input(std::move(ple_inp));
+        auto * emb = ggml_reshape_2d(ctx0, values, hparams.ple_head_dim*n_heads, n_tokens);
+        cb(emb, "ple_embd", il);
+        return emb;
+    }
     ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
     ggml_set_input(ple_inp->rows);
     ggml_tensor * rows = ple_inp->rows;

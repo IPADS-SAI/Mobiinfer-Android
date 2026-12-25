@@ -1,0 +1,57 @@
+#pragma once
+
+#include "ggml.h"
+#include <algorithm>
+#include <cstdint>
+#include <stdexcept>
+#include <vector>
+#if defined(__linux__)
+#include <unistd.h>
+#endif
+
+// Charge a page once per turn. This estimates requested working set,
+// not RSS. File-backed rows remain reclaimable by the OS.
+struct llama_engram_resource {
+    size_t charge = 0, steps = 0;
+    bool in_prefill = false;
+    size_t page = 0, stride = 0, width = 0, rows = 0, prefix = 0;
+    std::vector<uint64_t> touched;
+
+    void init(const ggml_tensor * table) {
+#if defined(__linux__)
+        const long ps = sysconf(_SC_PAGESIZE);
+        if (!table || !table->data || ps <= 0 || table->ne[1] <= 0 ||
+            (table->type != GGML_TYPE_F32 && !ggml_get_type_traits(table->type)->to_float)) {
+            throw std::runtime_error("unified window requires a readable Engram table");
+        }
+        page = size_t(ps);
+        stride = table->nb[1];
+        width = ggml_row_size(table->type, table->ne[0]);
+        rows = table->ne[1];
+        prefix = uintptr_t(table->data) % page;
+        const size_t pages = (prefix + ggml_nbytes(table) + page - 1) / page;
+        touched.resize((pages + 63) / 64);
+#else
+        (void) table;
+        throw std::runtime_error("unified window requires Linux or Android");
+#endif
+    }
+
+    void start() {
+        std::fill(touched.begin(), touched.end(), 0);
+        charge = steps = 0;
+    }
+
+    void record(const std::vector<int32_t> & idx) {
+        for (int32_t row : idx) {
+            if (row < 0 || size_t(row) >= rows) continue;
+            const size_t start = prefix + size_t(row) * stride;
+            for (size_t p = start / page; p <= (start + width - 1) / page; ++p) {
+                auto & word = touched[p / 64];
+                const uint64_t mask = uint64_t(1) << (p % 64);
+                if (!(word & mask)) charge += page;
+                word |= mask;
+            }
+        }
+    }
+};

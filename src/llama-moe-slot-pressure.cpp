@@ -399,11 +399,7 @@ int64_t execute_paging_release(Impl & self,
             // Cancel any pending progressive boot and tighten both pager and
             // runtime budgets to current resident count so neither progressive
             // boot nor subsequent decode ticks re-allocate freed chunks (thrash).
-            if (self.progressive_boot.pending()) {
-                self.progressive_boot.cancel();
-            }
-            self.chunk_paging_budget_chunks = self.pager->resident_chunks();
-            self.pager->set_budget(self.chunk_paging_budget_chunks);
+            self.clamp_pager_budget();
             const double rel_ms = (now_ns() - t_rel) / 1e6;
             moe_log("chunk-paging: pressure-shrink %d chunk(s), %.2f MiB freed in %.1f ms (%.2f ms/chunk), resident=%d/%d",
                     (int) n_freed, freed / 1024.0 / 1024.0, rel_ms, rel_ms / n_freed,
@@ -1744,6 +1740,9 @@ int64_t llama_moe_slot_runtime::impl::pressure_step(int32_t low_mb, int32_t high
             pressure_high_since_us = 0;
         }
         if (gate == llama_moe::pressure_gate::restore) {
+            // Shared frames also occupy the physical ceiling. Only the
+            // synchronized window step can price KV, bank and row slack.
+            if (physical_mode) return 0;
             return execute_paging_restore(*this, plan, high_mb, need_mb, avail_kb, now,
                     cooldown_ms, gate_state);
         }

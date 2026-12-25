@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama-batch.h"
+#include "llama-physical-frame.h"
 #include "llama-graph.h"
 #include "llama-kv-cells.h"
 #include "llama-kv-config.h"
@@ -145,6 +146,8 @@ public:
     size_t trim() override;
     bool   reserve(uint32_t min_cells) override;
 
+    llama_moe_slot_runtime * physical_pool = nullptr;
+    size_t unified_bytes() const { return total_size(); }
     void set_sync_cb(sync_cb_t cb) override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
@@ -364,7 +367,7 @@ private:
         ggml_backend_buffer_type_t buft = nullptr;
         std::vector<uint32_t>      layer_indices; // indices into `layers`
         ggml_context_ptr           ctx;
-        ggml_backend_buffer_ptr    buf;
+        llama_physical::storage    buf;
     };
 
     ggml_type type_k_cfg = GGML_TYPE_F16;

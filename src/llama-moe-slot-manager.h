@@ -431,6 +431,28 @@ public:
         return expert >= 0 && (size_t) expert < entries.size() &&
                (entries[(size_t) expert].pins > 0 || entries[(size_t) expert].persistent);
     }
+    // Protected by the layer mutex. A loan loses each resident at most
+    // once until its next successful installation (including cold fill).
+    std::vector<uint8_t> loaned;
+    uint64_t displaced = 0, reinstalled = 0, demand_reinstalled = 0;
+    void mark_loan(int first, int last) {
+        if (loaned.empty()) loaned.resize(entries.size());
+        for (int i = first; i < last; ++i) {
+            const auto o = slot_owner(i);
+            if (o.state != phase::resident) continue;
+            loaned[o.request.expert] = 1;
+            ++displaced;
+        }
+    }
+    uint64_t loan_cost(int first, int last) const {
+        uint64_t cost = 0;
+        for (int i = first; i < last; ++i) {
+            if (slot_owner(i).state != phase::resident) continue;
+            const auto stamp = slots[i].age;
+            cost += 1 + (stamp ? slots.size() - std::min<uint64_t>(slots.size(), age - stamp) : 0);
+        }
+        return cost;
+    }
     bool range_releasable(int32_t first, int32_t last) const {
         const int32_t lo = std::max<int32_t>(0, first);
         const int32_t hi = std::min<int32_t>((int32_t) slots.size(), last);
@@ -548,6 +570,11 @@ public:
     bool complete(ticket t) {
         if (!writing(t)) return false;
         if (entries[t.expert].value.owner == origin::prefetch) --prefetch_loading;
+        if (!loaned.empty() && loaned[t.expert]) {
+            loaned[t.expert] = 0;
+            ++reinstalled;
+            demand_reinstalled += entries[t.expert].value.owner == origin::demand;
+        }
         entries[t.expert].value.state = phase::resident; --loading_count;
         slots[t.slot].age = ++age; account(t.expert); make_available(t.expert); changed.notify_all(); return true;
     }

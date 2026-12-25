@@ -2362,6 +2362,23 @@ static void test_chained_prefill_priority_wiring_and_tail_demotion() {
 }
 
 int main() {
+    {
+        std::mutex mu;
+        llama_moe::slot_manager mgr(mu, 8, 4, 4, false);
+        auto a = mgr.acquire(0, {1, 0});
+        auto b = mgr.acquire(1, {1, 0});
+        CHECK(!mgr.range_releasable(0, 4), "loading slots prevent loans");
+        CHECK(a.owner && b.owner && mgr.complete(a.request) && mgr.complete(b.request), "loan setup");
+        const int i = a.request.slot, j = b.request.slot;
+        CHECK(mgr.loan_cost(i, i+1) < mgr.loan_cost(j, j+1), "older owner costs less");
+        mgr.mark_loan(i, i+1);
+        mgr.set_slot_backed_range(i, i+1, false);
+        mgr.set_slot_backed_range(i, i+1, true);
+        CHECK(mgr.loan_cost(i, i+1) == 0, "return does not publish overwritten data");
+        auto c = mgr.acquire(0, {2, 0}, llama_moe::slot_manager::origin::demand);
+        CHECK(c.owner && mgr.complete(c.request) && mgr.reinstalled == 1 && mgr.demand_reinstalled == 1,
+              "new generation demand refill counted once");
+    }
     test_zero_evict_router_and_multi_chunk_pp3072();
     test_slot_manager_acquire_free_no_evict();
     test_delta_ledger_2bank_and_reclaim();
@@ -2385,6 +2402,15 @@ int main() {
     test_mixed_quant_shared_delta_group_and_safety_floor();
     test_tail_prefill_warm_policy_and_32bit_vmem_defaults();
     test_pf_delta_sync_low_mem_floor_and_single_bank_collapse();
+    using llama_moe::pf_delta_may_lend;
+    CHECK(!pf_delta_may_lend(-1, 100, 150, 40, 0), "unknown availability");
+    CHECK(!pf_delta_may_lend(99, 100, 150, 40, 0), "hard pressure needs actual release");
+    CHECK(pf_delta_may_lend(100, 100, 150, 40, 0), "reuse without growing");
+    CHECK(!pf_delta_may_lend(160, 100, 150, 40, 30), "account for existing preallocation");
+    CHECK(pf_delta_may_lend(159, 100, 150, 40, 30), "short of the optional bank");
+    CHECK(!pf_delta_may_lend(130, 100, 150, 40, 40), "already backed");
+    CHECK(pf_delta_may_lend(130, 100, 150, 40, 40, true), "mandatory drain invalidates preallocation");
+    CHECK(!pf_delta_may_lend(99, 100, 150, 40, 40, true), "hard pressure wins over reuse");
     test_pf_delta_quiesced_pregraph_lifecycle_and_midgraph_safety();
     test_p1_1_multi_htp_sync_and_unmap_gate();
     test_p1_2_and_p1_3_baseless_direct_and_stream_cancel();

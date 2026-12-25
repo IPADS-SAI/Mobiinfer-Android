@@ -453,6 +453,18 @@ inline bool pf_delta_should_collapse_single_bank(
     return !pf_delta_prealloc_mem_allows(avail_kb, soft_floor_kb, chunk_kb);
 }
 
+// Borrow existing mappings only in the interval where extra allocations
+// would violate the soft floor but there is no need to release RAM yet.
+// An unknown system budget must not trigger speculative eviction.
+inline bool pf_delta_may_lend(int64_t available_kb, int64_t hard_kb, int64_t soft_kb,
+                              int64_t required_kb, int64_t resident_kb, bool must_drain = false) {
+    // A mandatory pager shrink drains even a completely preallocated
+    // pair of ledgers. Do not credit those buffers across the shrink.
+    return available_kb > 0 && available_kb >= hard_kb &&
+           (must_drain || (resident_kb < required_kb &&
+                          available_kb - (required_kb - resident_kb) < soft_kb));
+}
+
 // Merge a layer's layout into a per-buffer-type shared prefill delta group.
 // Owned temporary delta chunks are untyped raw ION byte buffers shared across all
 // layers on the same (buft, bank_id) ping-pong bank, sized to the maximum expert

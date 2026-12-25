@@ -2,6 +2,10 @@
 // and llama_graph_layout_epoch (unified graph-cache invalidation epoch).
 
 #include "llama-context-config.h"
+#include "llama-physical-frame.h"
+#include "llama-engram.h"
+#include <random>
+#include "llama-unified-reclaim.h"
 
 #include <cmath>
 #include <cstdint>
@@ -109,6 +113,7 @@ void test_runtime_config_defaults() {
     CHECK(cfg.kv_streaming == -1, "default kv_streaming auto");
     CHECK(!cfg.kv_offload_all_arch, "default kv_offload_all_arch");
     CHECK(cfg.kv_offload_idle_compact == true, "default kv_offload_idle_compact");
+    CHECK(!cfg.unified_window_mib && !cfg.unified_headroom_mib && !cfg.physical_verify, "shared window defaults off");
     CHECK(cfg.kv_first_pressure == true, "default kv_first_pressure");
     CHECK(cfg.kv_offload_force_mode == llama_kv_offload_force_mode::none, "default force_mode none");
     CHECK(cfg.kv_offload_min_bytes == 32ULL * 1024ULL * 1024ULL, "default min_bytes 32 MiB");
@@ -141,6 +146,9 @@ void test_runtime_config_overrides_and_clamping() {
             {"LLAMA_KV_STREAMING",             "on"},
             {"LLAMA_KV_OFFLOAD_ALL_ARCH",      "yes"},
             {"LLAMA_KV_OFFLOAD_IDLE_COMPACT",  "0"},
+            {"LLAMA_UNIFIED_WINDOW_MIB", "8192"},
+            {"LLAMA_UNIFIED_HEADROOM_MIB", "4096"},
+            {"LLAMA_UNIFIED_VERIFY", "1"},
             {"LLAMA_KV_FIRST_PRESSURE",        "false"},
             {"LLAMA_KV_OFFLOAD_FORCE_MODE",    "idle"},
             {"LLAMA_KV_OFFLOAD_MIN_BYTES",     "4096"},
@@ -166,6 +174,7 @@ void test_runtime_config_overrides_and_clamping() {
         CHECK(cfg.kv_streaming == 1, "override kv_streaming=on");
         CHECK(cfg.kv_offload_all_arch, "override kv_offload_all_arch");
         CHECK(!cfg.kv_offload_idle_compact, "override kv_offload_idle_compact=0");
+        CHECK(cfg.unified_window_mib == 8192 && cfg.unified_headroom_mib == 4096 && cfg.physical_verify, "window overrides");
         CHECK(!cfg.kv_first_pressure, "override kv_first_pressure=false");
         CHECK(cfg.kv_offload_force_mode == llama_kv_offload_force_mode::idle, "override force_mode=idle");
         CHECK(cfg.kv_offload_min_bytes == 4096u, "MIN_BYTES beats MIN_MB");
@@ -270,9 +279,132 @@ void test_layout_epoch_transitions() {
     }
 }
 
+// Deterministic lifetime stress with an independent byte ownership oracle.
+void test_frame_churn() {
+    constexpr size_t unit = 64;
+    constexpr size_t units = 64;
+    auto f = std::make_shared<llama_physical::frame>();
+    f->capacity = units * unit;
+    ggml_backend_buffer_ptr buf(ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), f->capacity));
+    f->buf = buf.get();
+    auto * base = static_cast<uint8_t *>(ggml_backend_buffer_get_base(f->buf));
+    std::vector<llama_physical::storage> slots(16);
+    std::vector<uint8_t> expected(f->capacity, 0);
+    memset(base, 0, f->capacity);
+    std::mt19937 rng(731);
+    bool ok = true;
+    for (int i = 0; i < 50000 && ok; ++i) {
+        const size_t id = rng() % slots.size();
+        auto & current = slots[id];
+        if (current.part) {
+            current.clear();
+            memset(expected.data() + current.part->offset, 0, current.part->bytes);
+            current.reset();
+        } else {
+            const size_t bytes = (1 + rng() % 12) * unit;
+            current.part = llama_physical::frame::reserve(f, bytes);
+            if (current.part) {
+                const size_t offset = current.part->offset;
+                if (offset > f->capacity - bytes || offset % unit) {
+                    ok = false;
+                    break;
+                }
+                for (size_t k = offset; k < offset + bytes; ++k) {
+                    ok &= expected[k] == 0;
+                    expected[k] = uint8_t(id + 1);
+                }
+                memset(base + offset, int(id + 1), bytes);
+            }
+        }
+        size_t live = 0;
+        for (const auto & slot : slots) if (slot.part) live += slot.part->bytes;
+        ok &= f->live() == live && f->end() <= f->capacity;
+        ok &= memcmp(expected.data(), base, f->capacity) == 0;
+    }
+    CHECK(ok, "randomized leases preserve ownership and neighboring bytes");
+    slots.clear();
+    CHECK(!f->live() && !f->end(), "all aliases retired after churn");
+    // A CPU buffer has no Hexagon unmap procedure. The test owns it.
+    CHECK(!f->release() && !f->buf && !f->release(), "failed unmap gets no credit and is not retried");
+}
+
+void test_engram_pages() {
+    llama_engram_resource e;
+    e.page = 4096;
+    e.prefix = 4090;
+    e.stride = e.width = 16;
+    e.rows = 16384;
+    e.touched.resize(2);
+    e.record({0, 0, 1, -1, 16384});
+    CHECK(e.charge == 8192, "cross-page row counts each page once");
+    e.record({16128});
+    CHECK(e.charge == 4 * e.page, "row crossing the bitmap word boundary");
+    e.start();
+    e.record({1});
+    CHECK(e.charge == e.page, "new turn forgets old demand");
+}
+
 } // namespace
 
 int main() {
+    test_frame_churn();
+    test_engram_pages();
+    {
+        using llama_physical::frame;
+        auto f = std::make_shared<frame>();
+        llama_physical::frame * pending = nullptr;
+        {
+            llama_physical::transfer_scope scope(pending, *f);
+            CHECK(pending == f.get(), "handoff scoped to pager operation");
+        }
+        CHECK(!pending, "failed handoff cannot retain dangling owner");
+        f->capacity = 1024;
+        f->row_bytes = 64;
+        f->tags.assign(16, 42);
+        CHECK(!frame::reserve(f, 0) && !frame::reserve(f, 1025), "invalid allocation");
+        auto first = frame::reserve(f, 256);
+        auto second = frame::reserve(f, 512);
+        CHECK(first && second && second->offset == 256 && f->live() == 768, "packed slices");
+        CHECK(f->tags.size() == 4 && f->tags.back() == 42, "only overlapped rows retired");
+        first.reset();
+        CHECK(!frame::reserve(f, 512), "fragmented free space");
+        first = frame::reserve(f, 128);
+        CHECK(first && first->offset == 0 && f->end() == 768, "reuse hole");
+        second.reset();
+        CHECK(f->end() == 128 && f->tags.size() == 4, "no stale rows after shrink");
+        first.reset();
+        CHECK(!f->live() && !f->end(), "returnable frame");
+
+        ggml_backend_buffer_ptr parent(ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), f->capacity));
+        f->buf = parent.get();
+        ggml_backend_buffer_clear(f->buf, 0x53);
+        auto prefix = frame::reserve(f, 256);
+        llama_physical::storage mid;
+        mid.part = frame::reserve(f, 512);
+        CHECK(!mid.owned_bytes() && !f->release() && f->buf == parent.get(), "live shared mapping is not reclaimable");
+        mid.clear();
+        const auto * ptr = static_cast<const uint8_t *>(ggml_backend_buffer_get_base(f->buf));
+        bool valid = true;
+        for (size_t i = 0; i < f->capacity; ++i) {
+            valid &= ptr[i] == (i >= 256 && i < 768 ? 0 : 0x53);
+        }
+        CHECK(valid, "KV clear preserves adjacent KV and Engram");
+        f->buf = nullptr; // test owns CPU buffer, no DSP mapping
+        mid.reset();
+        prefix.reset();
+        CHECK(!f->release() && !f->live(), "no credit on empty frame");
+        mid.owned = std::move(parent);
+        CHECK(mid.owned_bytes() == f->capacity, "standalone storage counts exactly once");
+    }
+    using llama_unified::pager_deficit;
+    using llama_unified::pager_repay;
+    CHECK(pager_deficit(420, 400, 25, 55) == 30, "overlapping system and pool debt");
+    CHECK(pager_deficit(420, 400, 60, 55) == 20, "logical budget alone");
+    CHECK(!pager_deficit(400, 400, 55, 55), "boundary is affordable");
+    CHECK(!pager_repay(381, 400, 100, 50, 10), "preserve one spare chunk");
+    CHECK(!pager_repay(380, 400, 69, 50, 10), "respect system headroom");
+    CHECK(pager_repay(380, 400, 70, 50, 10), "repay one on high watermark");
+    CHECK(!pager_repay(401, 400, 70, 50, 10), "no wrap at low watermark");
     test_env_parsers();
     test_runtime_config_defaults();
     test_runtime_config_overrides_and_clamping();

@@ -5882,7 +5882,9 @@ private:
                 }
             }
             const int ret = armed_tree_this_decode || tree_verify_slot == nullptr
-                ? llama_decode(ctx_tgt, batch_view)
+                ? (slots.size() == 1
+                    ? llama_decode_with_phase(ctx_tgt, batch_view, generating.empty())
+                    : llama_decode(ctx_tgt, batch_view))
                 : -1;
             if (profile_target) {
                 // Diagnostic synchronization makes this inclusive of completed

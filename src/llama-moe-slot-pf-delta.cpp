@@ -228,7 +228,81 @@ void llama_moe_slot_runtime::impl::init_shared_pf_routes() {
 
 
 
-void llama_moe_slot_runtime::impl::release_pf_delta_pool() {
+void llama_moe_slot_runtime::impl::clamp_pager_budget() {
+    if (progressive_boot.pending()) progressive_boot.cancel();
+    chunk_paging_budget_chunks = pager->resident_chunks();
+    pager->set_budget(chunk_paging_budget_chunks);
+}
+
+// Both KV growth and temporary banks use the same owner transfer. The
+// pager must not refill the donor slot on the next speculative tick.
+std::shared_ptr<llama_physical::frame> llama_moe_slot_runtime::impl::borrow_frame(ggml_backend_buffer_type_t bt) {
+    auto f = std::make_shared<llama_physical::frame>();
+    f->requested_type = bt;
+    f->verify = physical_verify;
+    llama_physical::transfer_scope scope(capture_frame, *f);
+    if (!release_window_slabs(1)) return {};
+    clamp_pager_budget();
+    GGML_ASSERT(f->buf && ggml_backend_buffer_get_type(f->buf) == bt);
+    return f;
+}
+
+// Only at a synchronized prompt boundary. Borrow fully mapped chunks
+// instead of asking the async allocator to pierce the soft watermark.
+bool llama_moe_slot_runtime::impl::lend_prefill_banks(int32_t target) {
+    auto & group = pf_delta_groups.front();
+    const int count = target * int(group.ledgers.size());
+    if (target <= 0 || !pf_chunk_fd || !group.buft ||
+        group.expert_stride * size_t(pf_delta_chunk_slots) != window_unit) return false;
+
+    // Avoid an eviction that grows the worst layer's temporary workspace.
+    int minimum = pager->chunks_per_layer();
+    for (int i = 0; i < pager->n_layers(); ++i) {
+        minimum = std::min(minimum, pager->resident_chunks_in_layer(i));
+    }
+    if (pager->resident_chunks() - minimum * pager->n_layers() < count) return false;
+    std::vector<std::shared_ptr<llama_physical::frame>> loans;
+    loans.reserve(count);
+    for (int i = 0; i < count; ++i) {
+        auto f = borrow_frame(group.buft);
+        if (!f) break;
+        loans.push_back(f);
+        if (pf_chunk_fd(f->buf) < 0) break;
+    }
+    if (int(loans.size()) != count || pf_chunk_fd(loans.back()->buf) < 0 ||
+        compute_pf_delta_target_chunks().front() > target) {
+        moe_log("physical bank fallback borrowed=%zu wanted=%d", loans.size(), count);
+        for (auto & f : loans) {
+            llama_physical::transfer_scope scope(return_frame, *f);
+            restore_window_slabs(1);
+            if (f->buf) drop_frame(*f);
+        }
+        return false;
+    }
+    // release_window_slabs drained all workers, preallocation and prior ledgers.
+    std::lock_guard<std::mutex> lock(pf_delta_mutex);
+    for (int i = 0; i < count; ++i) {
+        auto & f = *loans[i];
+        pf_delta_chunk dc;
+        dc.home_layer = f.home_layer;
+        dc.home_chunk = f.home_chunk;
+        dc.buf = f.buf;
+        dc.bytes = f.capacity;
+        dc.fd = pf_chunk_fd(dc.buf);
+        ggml_backend_buffer_set_usage(dc.buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        const int idx = int(pf_delta_owned.size());
+        pf_delta_owned.push_back(dc);
+        f.buf = nullptr;
+        group.ledgers[i / target].chunks.push_back({false, idx, 0});
+    }
+    pf_delta_single_bank_requested.store(false, std::memory_order_release);
+    pf_delta_single_bank_active.store(false, std::memory_order_release);
+    pf_delta_in_use.store(true, std::memory_order_release);
+    moe_log("physical banks borrowed=%d per_bank=%d resident=%d", count, target, pager->resident_chunks());
+    return true;
+}
+
+void llama_moe_slot_runtime::impl::release_pf_delta_pool(bool recycle) {
     // Signal async prealloc cancel first, drain any in-flight prefill workers
     // that may be writing into delta chunks, then join the prealloc thread
     // BEFORE checking pf_delta_in_use so neither worker can race teardown or
@@ -277,8 +351,20 @@ void llama_moe_slot_runtime::impl::release_pf_delta_pool() {
             ++quarantined;
             continue;
         }
+        if (recycle && dc.home_layer >= 0) {
+            auto f = std::make_shared<llama_physical::frame>();
+            f->home_layer = dc.home_layer;
+            f->home_chunk = dc.home_chunk;
+            f->capacity = dc.bytes;
+            f->buf = dc.buf;
+            dc.buf = nullptr;
+            frames.push_back(std::move(f));
+            ++borrowed_returned;
+            continue;
+        }
         const auto procs = lookup_fixedva_procs(dc.buf);
         if (procs.ext_unmap && procs.ext_unmap(dc.buf)) {
+            if (dc.home_layer >= 0) moe_log("physical release buf=%p bytes=%zu", (void *)dc.buf, dc.bytes);
             freed_bytes += dc.bytes;
             ++freed_chunks;
             ggml_backend_buffer_free(dc.buf);

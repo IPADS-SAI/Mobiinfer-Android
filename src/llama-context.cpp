@@ -9,6 +9,7 @@
 #include "llama-kv-cache.h"
 #include "llama-memory.h"
 #include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-mmap.h"
 #include "llama-moe-slot.h"
 #include "llama-moe-prefill-error.h"
@@ -70,6 +71,10 @@ llama_context::llama_context(
     LLAMA_LOG_INFO("%s: constructing llama_context\n", __func__);
 
     runtime_cfg = llama_context_runtime_config::from_env();
+    // Draft contexts share the process environment but own no target expert pool.
+    if (model.arch == LLM_ARCH_DFLASH || model.arch == LLM_ARCH_DSPINE) {
+        runtime_cfg.unified_window_mib = 0;
+    }
     if (const std::string overrides = runtime_cfg.format_overrides(); !overrides.empty()) {
         LLAMA_LOG_INFO("[ctx-cfg] %s\n", overrides.c_str());
     }
@@ -561,6 +566,14 @@ llama_context::llama_context(
         }
     }
 
+    if (runtime_cfg.unified_window_mib) {
+        auto * hybrid = dynamic_cast<llama_memory_hybrid_idx *>(memory.get());
+        if (!moe_slots || !hybrid || cparams.n_seq_max != 1) {
+            throw std::runtime_error("unified window requires single-sequence hybrid attention and expert slots");
+        }
+        moe_slots->unified_window_init(hybrid->get_mem_attn(), hybrid->get_mem_idx(),
+                size_t(runtime_cfg.unified_window_mib) << 20, runtime_cfg.physical_verify);
+    }
     // Overlap Cold Chunk 0 ION delta-bank allocation + FastRPC mapping with post-load
     // startup / tokenization (safe after sched_reserve(); released on Decode Step 1).
     if (moe_slots) {
@@ -3437,7 +3450,8 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
-int llama_context::decode(const llama_batch & batch_inp) {
+int llama_context::decode(const llama_batch & batch_inp, int prompt_phase) {
+    const bool prompt = prompt_phase < 0 ? batch_inp.n_tokens > 1 : prompt_phase != 0;
     last_moe_prefill_error = {};
     // MTP hook batches carry both token (next-token id) and embd (h_pre_norm row),
     // so accept either present rather than requiring exactly one.
@@ -3474,9 +3488,17 @@ int llama_context::decode(const llama_batch & batch_inp) {
         }
     } aux_guard{this};
 
+    if (runtime_cfg.unified_window_mib) {
+        synchronize();
+        moe_slots->engram_barrier(prompt, false);
+        if (!moe_slots->unified_window_step(size_t(runtime_cfg.unified_headroom_mib) << 20)) return -3;
+    }
     const int ret = decode_run(batch_inp, armed_tree);
     if (ret == 0) {
         aux_guard.ok = true;
+        if (runtime_cfg.unified_window_mib && !prompt) {
+            moe_slots->engram_barrier(false, true);
+        }
         decode_tick_paging();
     }
     return ret;
@@ -7361,6 +7383,14 @@ size_t llama_context::kv_flash_offload(bool idle_full_evict, bool already_synced
         cur_mode = kv_pressure.mode;
     }
 
+    const size_t shared_before = moe_slots && runtime_cfg.unified_window_mib ? moe_slots->shared_kv_bytes() : 0;
+    auto physical_saved = [&](size_t logical) {
+        if (!shared_before) return logical;
+        const size_t remaining = moe_slots->shared_kv_bytes();
+        const size_t detached = shared_before - std::min(shared_before, remaining);
+        const size_t released = moe_slots->release_unused_frames();
+        return logical + released - std::min(logical + released, detached);
+    };
     if (idle_full_evict) {
         if (cur_mode == LLAMA_KV_OFFLOAD_MODE_IDLE_EVICT || memory->is_evicted()) {
             return 0;
@@ -7413,7 +7443,7 @@ size_t llama_context::kv_flash_offload(bool idle_full_evict, bool already_synced
                        __func__, live_before / (1024.0 * 1024.0),
                        total_offloaded / (1024.0 * 1024.0),
                        written / (1024.0 * 1024.0), compact_recr ? 1 : 0, path.c_str());
-        return live_before;
+        return physical_saved(live_before);
     }
 
     // Active inference mode: activate 2-slot double-buffered Flash KV streamer on Full-Attn KV cache
@@ -7437,7 +7467,7 @@ size_t llama_context::kv_flash_offload(bool idle_full_evict, bool already_synced
     }
     graph_cache_invalidate();
     last_layout_epoch = current_layout_epoch();
-    return saved;
+    return physical_saved(saved);
 }
 
 bool llama_context::kv_flash_restore(bool already_synced) {
@@ -7713,6 +7743,9 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
         size_t tier1_kv_freed = 0;
         if (memory && !memory->is_evicted()) {
             tier1_kv_freed = memory->trim();
+            if (moe_slots && runtime_cfg.unified_window_mib) {
+                tier1_kv_freed += moe_slots->release_unused_frames();
+            }
         }
         const size_t tier1_freed = tier1_compute_freed + tier1_kv_freed;
         if (tier1_freed > 0) {
@@ -8811,6 +8844,14 @@ int32_t llama_encode(
         LLAMA_LOG_ERROR("%s: failed to encode, ret = %d\n", __func__, ret);
     }
 
+    return ret;
+}
+
+int32_t llama_decode_with_phase(llama_context * ctx, llama_batch batch, bool is_prompt) {
+    const int ret = ctx->decode(batch, is_prompt ? 1 : 0);
+    if (ret != 0 && ret != 1) {
+        LLAMA_LOG_ERROR("%s: failed to decode, ret = %d\n", __func__, ret);
+    }
     return ret;
 }
 

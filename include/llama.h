@@ -1108,6 +1108,11 @@ extern "C" {
             struct llama_context * ctx,
               struct llama_batch   batch);
 
+    // Single-sequence schedulers know the phase even for a singleton prompt
+    // or a multi-token speculative verification. Does not affect graph routing.
+    LLAMA_API int32_t llama_decode_with_phase(
+            struct llama_context * ctx, struct llama_batch batch, bool is_prompt);
+
     // Set the number of threads used for decoding
     // n_threads is the number of threads used for generation (single token)
     // n_threads_batch is the number of threads used for prompt and batch processing (multiple tokens)
