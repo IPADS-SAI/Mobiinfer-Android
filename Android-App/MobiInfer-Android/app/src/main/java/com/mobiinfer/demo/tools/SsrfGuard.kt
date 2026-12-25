@@ -1,5 +1,6 @@
 package com.mobiinfer.demo.tools
 
+import androidx.annotation.RequiresApi
 import java.io.IOException
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -967,7 +968,9 @@ class PinnedIpSslSocketFactory(
 
         override fun getSession(): SSLSession = active.session
         override fun getHandshakeSession(): SSLSession? = active.handshakeSession
+        @RequiresApi(29)
         override fun getApplicationProtocol(): String? = active.applicationProtocol
+        @RequiresApi(29)
         override fun getHandshakeApplicationProtocol(): String? = active.handshakeApplicationProtocol
 
         override fun addHandshakeCompletedListener(listener: HandshakeCompletedListener) {
