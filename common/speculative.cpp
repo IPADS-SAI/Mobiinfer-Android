@@ -3558,6 +3558,7 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
     common_params_speculative_draft params;
 
     int32_t n_embd        = 0;
+    int32_t n_tgt_expert  = 0;
     int32_t num_proposals = 7;
     std::vector<uint32_t> aux_cap_lids; // target capture layers (target_layer_ids[i] + 1)
     std::vector<uint32_t> qsa_lids = { 23, 27, 31, 35, 39 }; // dynamic per-layer QSA target map (3L/4L/5L)
@@ -3621,6 +3622,7 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
         if (llama_model_n_embd(model_dft) != n_embd) {
             throw std::invalid_argument("draft-dspine embedding dimension mismatch with target model");
         }
+        n_tgt_expert = llama_model_n_expert(model_tgt);
         const uint32_t n_tgt_layer = (uint32_t) llama_model_n_layer(model_tgt);
 
         num_proposals = llama_model_dspine_num_proposals(model_dft);
@@ -3789,11 +3791,13 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
         float hit_gate_en = 0.0f;
         float hit_gate_dis = 0.0f;
         conf_cfg.effective_hit_gate_thresholds(hit_gate_en, hit_gate_dis);
-        LOG_INF("%s: - conf-cutoff spec: mode=%s, p_min_tok=%.2f, p_min_cum=%.2f, min_keep=%d, bypass_p_geo=%.2f, hit_gate=[<=%.2f on, >=%.2f off]\n",
+        LOG_INF("%s: - conf-cutoff spec: mode=%s, p_min_tok=%.2f, p_min_cum=%.2f, min_keep=%d, bypass_p_geo=%.2f, hit_gate=[<=%.2f on, >=%.2f off, min_upd=%u, low_res<%.2f]\n",
                 __func__, common_speculative_dspine_conf_mode_name(conf_cfg.mode),
                 (double) conf_cfg.p_min_tok, (double) conf_cfg.p_min_cum,
                 conf_cfg.min_keep, (double) conf_cfg.bypass_p_geo,
-                (double) hit_gate_en, (double) hit_gate_dis);
+                (double) hit_gate_en, (double) hit_gate_dis,
+                conf_cfg.effective_hit_gate_min_updates(),
+                (double) conf_cfg.effective_low_residency_ratio());
     }
 
     ~common_speculative_impl_draft_dspine() override {
@@ -4041,6 +4045,9 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
             llama_moe_io_telemetry io_snap{};
             const bool moe_io_available = llama_moe_get_io_telemetry(ctx_tgt, &io_snap);
             const bool use_io_adapt     = io_adapt_cfg.enabled && moe_io_available && n_seq == 1;
+            const float window_ratio    = (moe_io_available && n_tgt_expert > 0 && io_snap.window_width >= 0)
+                    ? (float) io_snap.window_width / (float) n_tgt_expert
+                    : -1.0f;
 
             if (use_io_adapt) {
                 if (io_zero_step_active[sid]) {
@@ -4068,13 +4075,18 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
                     }
                 }
                 if (io_adapt_state[sid].has_io_sample) {
-                    conf_gate_state[sid].update_hit_rate(conf_cfg, 1.0f - io_adapt_state[sid].miss_rate_ema);
+                    const uint32_t n_upd = (uint32_t) std::min<uint64_t>(
+                            io_adapt_state[sid].stats.n_updates,
+                            (uint64_t) std::numeric_limits<uint32_t>::max());
+                    conf_gate_state[sid].update_hit_rate(
+                            conf_cfg, 1.0f - io_adapt_state[sid].miss_rate_ema, n_upd, window_ratio);
                 }
             } else {
                 io_step_active[sid]      = 0;
                 io_zero_step_active[sid] = 0;
                 if (moe_io_available) {
-                    conf_gate_state[sid].observe_telemetry_counters(conf_cfg, io_snap.total_unique, io_snap.total_miss);
+                    conf_gate_state[sid].observe_telemetry_counters(
+                            conf_cfg, io_snap.total_unique, io_snap.total_miss, window_ratio);
                 } else {
                     conf_gate_state[sid].on_no_telemetry();
                 }
