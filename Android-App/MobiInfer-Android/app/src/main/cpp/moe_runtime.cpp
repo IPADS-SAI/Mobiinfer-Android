@@ -2513,7 +2513,9 @@ bool MoeRuntime::start() {
             server_deferred_mmproj_config deferred{};
             deferred.path             = impl->vision_path;
             deferred.use_gpu          = impl->vision_htp.load(std::memory_order_acquire);
-            deferred.warmup           = true;
+            // A Local API request already has an image. Size the CLIP compute
+            // buffer from that image instead of first reserving a synthetic square.
+            deferred.warmup           = impl->params.warmup;
             deferred.allow_image      = true;
             deferred.allow_audio      = false;
             deferred.image_min_tokens = impl->params.image_min_tokens;

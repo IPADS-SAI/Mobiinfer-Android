@@ -47,12 +47,22 @@ class in a fresh instrumentation process. Inspect assumption failures for
 missing weights, unsupported backends and incompatible runtime settings.
 
 ```sh
-for case in ChatBackgroundCancelTest VisionFirstImageTest VisionPreloadBudgetTest \
+for case in ChatBackgroundCancelTest VisionFirstImageTest LocalApiVisionTest VisionPreloadBudgetTest \
             VisionReloadCancelTest VisionReloadFailureTest
 do
   adb shell am instrument -w -e class "com.mobiinfer.demo.$case" \
     com.mobiinfer.demo.test/androidx.test.runner.AndroidJUnitRunner
 done
+```
+
+For #574, select the Qwen4-35B-A3B Q4_0 bundle with its matching projector.
+`LocalApiVisionTest` uses authenticated loopback port 19574 and checks text,
+two distinct 2559×1512 PNGs via `image_url`, then text again. Run with deferred
+mmproj loading and no custom runtime overrides. Missing weights skip the
+instrumentation case and fail the explicit device gate. From the repo root:
+
+```sh
+bash scripts/run-regression-suite.sh --tier L2 --vision-only --serial "$ANDROID_SERIAL" --out-dir build/vision-test
 ```
 
 ## Local services
