@@ -18,7 +18,10 @@ namespace mobiinfer {
 
 struct LocalApiTimings {
     int32_t prompt_tokens = 0;
+    int32_t cached_tokens = 0;
     int32_t gen_tokens    = 0;
+    double  prompt_ms     = 0.0;
+    double  decode_ms     = 0.0;
     double  prefill_tps   = 0.0;
     double  decode_tps    = 0.0;
     bool    present       = false;
@@ -32,6 +35,7 @@ struct LocalApiRequestRecord {
     int         status_code   = 0;
     int64_t     duration_ms   = 0;
     int32_t     prompt_tokens = 0;
+    int32_t     cached_tokens = 0;
     int32_t     gen_tokens    = 0;
     double      prefill_tps   = 0.0;
     double      decode_tps    = 0.0;
@@ -103,9 +107,19 @@ inline bool extract_timings_from_json_object(const nlohmann::json & obj, LocalAp
         const int64_t v = p->get<int64_t>();
         parsed.prompt_tokens = v > 0 ? static_cast<int32_t>(std::min<int64_t>(v, INT32_MAX)) : 0;
     }
+    if (const auto c = t.find("cache_n"); c != t.end() && c->is_number_integer()) {
+        const int64_t v = c->get<int64_t>();
+        parsed.cached_tokens = v > 0 ? static_cast<int32_t>(std::min<int64_t>(v, INT32_MAX)) : 0;
+    }
     if (const auto g = t.find("predicted_n"); g != t.end() && g->is_number_integer()) {
         const int64_t v = g->get<int64_t>();
         parsed.gen_tokens = v > 0 ? static_cast<int32_t>(std::min<int64_t>(v, INT32_MAX)) : 0;
+    }
+    if (const auto pm = t.find("prompt_ms"); pm != t.end() && pm->is_number()) {
+        parsed.prompt_ms = sanitize_non_negative_rate(pm->get<double>());
+    }
+    if (const auto dm = t.find("predicted_ms"); dm != t.end() && dm->is_number()) {
+        parsed.decode_ms = sanitize_non_negative_rate(dm->get<double>());
     }
     if (const auto ps = t.find("prompt_per_second"); ps != t.end() && ps->is_number()) {
         parsed.prefill_tps = sanitize_non_negative_rate(ps->get<double>());
@@ -243,6 +257,7 @@ public:
         rec.status_code   = raw.status_code;
         rec.duration_ms   = std::max<int64_t>(0, raw.duration_ms);
         rec.prompt_tokens = std::max<int32_t>(0, raw.prompt_tokens);
+        rec.cached_tokens = std::max<int32_t>(0, raw.cached_tokens);
         rec.gen_tokens    = std::max<int32_t>(0, raw.gen_tokens);
         rec.prefill_tps   = sanitize_non_negative_rate(raw.prefill_tps);
         rec.decode_tps    = sanitize_non_negative_rate(raw.decode_tps);
@@ -338,6 +353,7 @@ public:
                 {"status", r.status_code},
                 {"duration_ms", r.duration_ms},
                 {"prompt_tokens", r.prompt_tokens},
+                {"cached_tokens", r.cached_tokens},
                 {"gen_tokens", r.gen_tokens},
                 {"prefill_tps", static_cast<double>(round_rate_x10(r.prefill_tps)) / 10.0},
                 {"decode_tps", static_cast<double>(round_rate_x10(r.decode_tps)) / 10.0},

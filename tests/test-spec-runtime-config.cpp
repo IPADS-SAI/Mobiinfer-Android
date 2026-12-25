@@ -384,13 +384,15 @@ void test_subsystem_apply_lookup_helpers() {
     // 5. DSpine conf-cutoff & hit-rate gate
     {
         const env_map m = {
-            {"LLAMA_DSPINE_CONF_CUTOFF",       "on"},
-            {"LLAMA_DSPINE_CONF_MIN_P",        "0.30"},
-            {"LLAMA_DSPINE_CONF_MIN_CUM",      "0.20"},
-            {"LLAMA_DSPINE_CONF_MIN_KEEP",     "3"},
-            {"LLAMA_DSPINE_CONF_BYPASS_P_GEO", "0.82"},
-            {"LLAMA_DSPINE_CONF_HIT_ENABLE",   "0.90"},
-            {"LLAMA_DSPINE_CONF_HIT_DISABLE",  "0.95"},
+            {"LLAMA_DSPINE_CONF_CUTOFF",              "on"},
+            {"LLAMA_DSPINE_CONF_MIN_P",               "0.30"},
+            {"LLAMA_DSPINE_CONF_MIN_CUM",             "0.20"},
+            {"LLAMA_DSPINE_CONF_MIN_KEEP",            "3"},
+            {"LLAMA_DSPINE_CONF_BYPASS_P_GEO",        "0.82"},
+            {"LLAMA_DSPINE_CONF_HIT_ENABLE",          "0.90"},
+            {"LLAMA_DSPINE_CONF_HIT_DISABLE",         "0.95"},
+            {"LLAMA_DSPINE_CONF_HIT_MIN_UPDATES",     "10"},
+            {"LLAMA_DSPINE_CONF_LOW_RESIDENCY_RATIO", "0.45"},
         };
         const auto cfg = common_speculative_dspine_conf_apply_lookup(
             common_speculative_dspine_conf_config{}, make_lookup(m));
@@ -401,6 +403,27 @@ void test_subsystem_apply_lookup_helpers() {
         ASSERT_NEAR(cfg.bypass_p_geo, 0.82f, 1e-6);
         ASSERT_NEAR(cfg.hit_gate_enable, 0.90f, 1e-6);
         ASSERT_NEAR(cfg.hit_gate_disable, 0.95f, 1e-6);
+        ASSERT_EQ(cfg.hit_gate_min_updates, 10u);
+        ASSERT_NEAR(cfg.hit_gate_low_residency_ratio, 0.45f, 1e-6);
+
+        // Bounds clamping / invalid values for cold-start warmup envs.
+        const env_map m_clamp = {
+            {"LLAMA_DSPINE_CONF_HIT_MIN_UPDATES",     "999"},
+            {"LLAMA_DSPINE_CONF_LOW_RESIDENCY_RATIO", "1.5"},
+        };
+        const auto cfg_clamp = common_speculative_dspine_conf_apply_lookup(
+            common_speculative_dspine_conf_config{}, make_lookup(m_clamp));
+        ASSERT_EQ(cfg_clamp.hit_gate_min_updates, 64u);
+        ASSERT_NEAR(cfg_clamp.hit_gate_low_residency_ratio, 0.55f, 1e-6);
+
+        const env_map m_zero = {
+            {"LLAMA_DSPINE_CONF_HIT_MIN_UPDATES",     "0"},
+            {"LLAMA_DSPINE_CONF_LOW_RESIDENCY_RATIO", "0.0"},
+        };
+        const auto cfg_zero = common_speculative_dspine_conf_apply_lookup(
+            common_speculative_dspine_conf_config{}, make_lookup(m_zero));
+        ASSERT_EQ(cfg_zero.hit_gate_min_updates, 0u);
+        ASSERT_NEAR(cfg_zero.hit_gate_low_residency_ratio, 0.0f, 1e-6);
 
         // Single-sided threshold override clamps cleanly so enable <= disable.
         const env_map m_hi_only = {

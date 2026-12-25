@@ -587,7 +587,7 @@
     <string name="image_param_width">宽（像素）</string>
     <string name="image_param_height">高（像素）</string>
     <string name="tool_restoring_context">正在恢复对话上下文…</string>
-    <string name="image_param_seed_box">0–9999，留空则每张随机</string>
+    <string name="image_param_seed_box">0–4294967295，留空则每张随机</string>
     <string name="tool_generating_image_short">正在生成图片…</string>
     <string name="tool_loading_image_model">正在加载文生图模型…</string>
     <!-- Self-update -->

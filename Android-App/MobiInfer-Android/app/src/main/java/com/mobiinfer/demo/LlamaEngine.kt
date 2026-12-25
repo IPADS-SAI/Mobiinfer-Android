@@ -5,6 +5,12 @@ import android.content.Context
 import android.os.Build
 import android.util.Log
 import androidx.annotation.Keep
+import com.mobiinfer.demo.diagnostics.ExecutionPath
+import com.mobiinfer.demo.diagnostics.RequestDiagnostics
+import com.mobiinfer.demo.diagnostics.RequestDiagnosticsFormatter
+import com.mobiinfer.demo.diagnostics.RequestOutcome
+import com.mobiinfer.demo.diagnostics.ServerRequestDiagnostics
+import com.mobiinfer.demo.diagnostics.SessionLifecycleTracker
 import com.mobiinfer.demo.imagegen.SystemPrompts
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -34,6 +40,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 sealed class LlamaState {
@@ -83,6 +90,7 @@ class LlamaEngine private constructor(
 
         internal const val MAX_URI_READ_BYTES = 32 * 1024 * 1024 // 32 MiB cap for content:// image reads
         internal const val CLEANUP_TIMEOUT_MS = 10_000L
+        private const val MAX_RECENT_REQUEST_DIAG_LINES = 32 // 16 turns x ([request] + [kv-snapshot])
 
         /**
          * Reads up to [maxBytes] from [input] in fixed chunks without allocating
@@ -330,7 +338,7 @@ class LlamaEngine private constructor(
         const val LOCAL_API_BIND_LOOPBACK = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
         const val LOCAL_API_BIND_LAN = ModelPrefsStore.LOCAL_API_BIND_LAN
 
-        fun randomImageSeed(): Long = java.util.Random().nextInt(10_000).toLong()
+        fun randomImageSeed(): Long = java.util.Random().nextInt().toLong() and IMAGE_SEED_MAX
 
         /**
          * Milliseconds the last draw spent in each phase, used to predict the
@@ -619,7 +627,17 @@ class LlamaEngine private constructor(
             isElasticResizeEnabled = { loadedElasticResize },
             isKvPagedActive = { loadedKvPaged },
             loadedContextSize = { loadedContextSize },
-            nativePressureStep = ::nativePressureStep,
+            nativePressureStep = { lowMb, highMb, needMb, cooldownMs, requestedAtMs ->
+                nativePressureStep(lowMb, highMb, needMb, cooldownMs, requestedAtMs).also { raw ->
+                    lifecycleTracker.observePressureStep(
+                        lowMb = lowMb,
+                        highMb = highMb,
+                        raw = raw,
+                        bgIdleLowSentinel = PRESSURE_BG_IDLE_KV_OFFLOAD_LOW_MB,
+                        bgIdleHighSentinel = PRESSURE_BG_IDLE_KV_OFFLOAD_HIGH_MB,
+                    )
+                }
+            },
             nativePressureNotify = ::nativePressureNotify,
             nativeSetElasticCoResident = ::nativeSetElasticCoResident,
             nativePressureHandledAtMs = ::nativePressureHandledAtMs,
@@ -781,6 +799,51 @@ class LlamaEngine private constructor(
     @Volatile
     private var lastServerTurnMetrics: ServerFirstChatBridge.TurnPerformanceMetrics? = null
 
+    private val lifecycleTracker = SessionLifecycleTracker()
+    private val requestDiagSeq = AtomicLong(0L)
+    private val recentDiagnosticsLock = Any()
+    private val recentRequestDiagnostics = ArrayDeque<String>()
+    @Volatile
+    private var lastRequestDiag: RequestDiagnostics? = null
+
+    fun lastRequestDiagnostics(): RequestDiagnostics? = lastRequestDiag
+
+    fun recentRequestDiagnosticsSnapshot(): List<String> = synchronized(recentDiagnosticsLock) {
+        recentRequestDiagnostics.toList()
+    }
+
+    private fun readNativeDiagnosticsSafe(): ServerRequestDiagnostics? {
+        if (!nativeLoaded || _nativeCallTimedOut) return null
+        val raw = try {
+            nativeReadLastRequestDiagnostics()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            return null
+        }
+        return RequestDiagnosticsFormatter.parseNativeDiagnosticsJson(raw)
+    }
+
+    private fun recordRequestDiagnostics(diag: RequestDiagnostics) {
+        lastRequestDiag = diag
+        val reqFields = RequestDiagnosticsFormatter.formatRequestFields(diag)
+        val snapFields = RequestDiagnosticsFormatter.formatKvSnapshotFields(diag)
+        val reqLine = "[request] $reqFields"
+        val snapLine = "[kv-snapshot] $snapFields"
+        RuntimeLogBuffer.log("request", reqFields)
+        RuntimeLogBuffer.log("kv-snapshot", snapFields)
+        Log.i(TAG, reqLine)
+        Log.i(TAG, snapLine)
+        DebugLogBridge.dump("request-diag", "$reqLine\n$snapLine")
+        synchronized(recentDiagnosticsLock) {
+            recentRequestDiagnostics.addLast(reqLine)
+            recentRequestDiagnostics.addLast(snapLine)
+            while (recentRequestDiagnostics.size > MAX_RECENT_REQUEST_DIAG_LINES) {
+                recentRequestDiagnostics.removeFirst()
+            }
+        }
+    }
+
     fun hasActiveLocalApiKey(): Boolean = activeLocalApiKey.isNotEmpty()
 
     fun activeLocalApiKey(): String = activeLocalApiKey
@@ -885,6 +948,7 @@ class LlamaEngine private constructor(
     private external fun getLocalApiTelemetryJsonNative(): String
     private external fun resetLocalApiTelemetryNative()
     private external fun readPerformanceStatsNative(): DoubleArray
+    private external fun nativeReadLastRequestDiagnostics(): String
     private external fun wasContextTruncatedNative(): Boolean
     private external fun fullReset()
     private external fun nativeCancelGeneration()
@@ -1323,6 +1387,7 @@ class LlamaEngine private constructor(
                 _cancelGeneration = false
                 setEnableThinkingNative(getEnableThinking(context))
                 setSamplingTemperatureNative(getSamplingTemperature(context))
+                lifecycleTracker.recordModelLoaded(modelInfo.id, "load_model")
                 _state.value = LlamaState.ModelReady
                 attachPressureOwner()
                 if (usesEmbeddedServer) {
@@ -1949,6 +2014,7 @@ class LlamaEngine private constructor(
                 throw e
             }
             appliedSystemPrompt = null
+            lifecycleTracker.recordContextReset("clear_context")
             serverFirstBridge.reset(clearSystemPrompt = true, clearToolSchemas = false)
             pendingNativeImages.clear()
             pendingNativeVideoPrefill = false
@@ -1974,6 +2040,7 @@ class LlamaEngine private constructor(
         toolSchemasOverride: String? = null,
     ) {
         fullReset()
+        lifecycleTracker.recordContextReset("reset_with_system_prompt")
         appliedSystemPrompt = null
         serverFirstBridge.reset(clearSystemPrompt = true, clearToolSchemas = true)
         pendingNativeImages.clear()
@@ -2054,6 +2121,7 @@ class LlamaEngine private constructor(
                     applySystemPromptLocked(systemPrompt, toolEnabled, toolSchemasOverride)
                 } else {
                     fullReset()
+                    lifecycleTracker.recordContextReset("reset_and_restore")
                     appliedSystemPrompt = null
                 }
                 // MoeRuntime::restore() clears impl->messages before replaying
@@ -2126,6 +2194,7 @@ class LlamaEngine private constructor(
             throw IllegalStateException("Failed to restore conversation (code: $result)")
         }
         serverFirstBridge.restoreTurns(bridgeRestore)
+        lifecycleTracker.recordSessionRecreated("restore_conversation")
         pendingNativeImages.clear()
         pendingNativeVideoPrefill = false
         lastServerTurnMetrics = null
@@ -2422,10 +2491,17 @@ class LlamaEngine private constructor(
             isDenseUsingEmbeddedServer = loadedDenseUsingEmbeddedServer,
         )
 
+        val reqSeq = requestDiagSeq.incrementAndGet()
+        val reqStartNs = System.nanoTime()
+        val lifecycleDelta = lifecycleTracker.consumeForRequest()
+        val diagModelId = loadedModelId ?: getSelectedModel(context).id
+        val diagBackend = (getLoadedBackend() ?: getActiveBackend()).name
+        val kvSnapEnabledPref = isKvSnapshotEnabled(context)
+
         if (useServerFirst) {
             val port = internalLoopbackPort
             val token = internalLoopbackToken
-            val modelId = loadedModelId ?: getSelectedModel(context).id
+            val modelId = diagModelId
             val (request, userMessage) = serverFirstBridge.buildTurnRequest(
                 modelId = modelId,
                 userText = message,
@@ -2437,6 +2513,7 @@ class LlamaEngine private constructor(
             pendingNativeImages.clear()
             val formatter = ServerFirstChatBridge.StreamChunkFormatter()
             val completedRef = AtomicReference<LocalServerChatClient.StreamEvent.Completed?>(null)
+            var firstTokenNs = 0L
             try {
                 pressureController.onInferenceStarted()
                 adpfHint.beginInference()
@@ -2455,6 +2532,9 @@ class LlamaEngine private constructor(
                     if (_cancelGeneration) {
                         throw CancellationException("Generation cancelled")
                     }
+                    if (firstTokenNs == 0L && chunk.isNotEmpty()) {
+                        firstTokenNs = System.nanoTime()
+                    }
                     emit(chunk)
                 }
 
@@ -2465,14 +2545,43 @@ class LlamaEngine private constructor(
                 if (hasAnyImages) {
                     visionLoadedOnServer = true
                 }
+                val endNs = System.nanoTime()
+                val totalMs = (endNs - reqStartNs) / 1_000_000.0
+                val clientTtftMs = if (firstTokenNs > 0L) (firstTokenNs - reqStartNs) / 1_000_000.0 else null
                 val completed = completedRef.get()
-                if (completed != null) {
-                    lastServerTurnMetrics = ServerFirstChatBridge.toPerformanceMetrics(
+                val turnMetrics = if (completed != null) {
+                    ServerFirstChatBridge.toPerformanceMetrics(
                         completed = completed,
                         requestedMaxTokens = effectivePredictLength,
                         contextLimit = activeContextSize,
-                    )
+                    ).also { lastServerTurnMetrics = it }
+                } else {
+                    null
                 }
+                val serverDiag = completed?.diagnostics ?: readNativeDiagnosticsSafe()
+                recordRequestDiagnostics(
+                    RequestDiagnosticsFormatter.assemble(
+                        requestSeq = reqSeq,
+                        path = ExecutionPath.SERVER_FIRST,
+                        outcome = RequestOutcome.OK,
+                        modelId = modelId,
+                        backend = diagBackend,
+                        serverDiag = serverDiag,
+                        fallbackPromptTotal = turnMetrics?.promptTokensTotal ?: 0,
+                        fallbackCachedTokens = turnMetrics?.cachedTokens ?: 0,
+                        fallbackEvalTokens = turnMetrics?.prefillTokens ?: 0,
+                        fallbackPrefillMs = turnMetrics?.prefillMs ?: 0.0,
+                        fallbackDecodeTokens = turnMetrics?.decodeTokens ?: 0,
+                        fallbackDecodeMs = turnMetrics?.decodeMs ?: 0.0,
+                        fallbackVisionMs = turnMetrics?.visionEncodeMs ?: 0.0,
+                        clientTtftMs = clientTtftMs,
+                        totalMs = totalMs,
+                        contextLimit = activeContextSize,
+                        truncationReason = turnMetrics?.truncationReason ?: TruncationReason.NONE,
+                        kvSnapshotEnabledFallback = kvSnapEnabledPref,
+                        lifecycle = lifecycleDelta,
+                    )
+                )
                 serverFirstBridge.commitTurn(
                     userMessage = userMessage,
                     assistantContent = formatter.accumulatedContent(),
@@ -2482,6 +2591,23 @@ class LlamaEngine private constructor(
                 _state.value = LlamaState.ModelReady
             } catch (e: CancellationException) {
                 Log.i(TAG, "Loopback SSE generation cancelled.")
+                val totalMs = (System.nanoTime() - reqStartNs) / 1_000_000.0
+                val clientTtftMs = if (firstTokenNs > 0L) (firstTokenNs - reqStartNs) / 1_000_000.0 else null
+                recordRequestDiagnostics(
+                    RequestDiagnosticsFormatter.assemble(
+                        requestSeq = reqSeq,
+                        path = ExecutionPath.SERVER_FIRST,
+                        outcome = RequestOutcome.CANCELLED,
+                        modelId = modelId,
+                        backend = diagBackend,
+                        serverDiag = completedRef.get()?.diagnostics,
+                        clientTtftMs = clientTtftMs,
+                        totalMs = totalMs,
+                        contextLimit = activeContextSize,
+                        kvSnapshotEnabledFallback = kvSnapEnabledPref,
+                        lifecycle = lifecycleDelta,
+                    )
+                )
                 serverFirstBridge.commitTurn(
                     userMessage = userMessage,
                     assistantContent = formatter.accumulatedContent(),
@@ -2490,6 +2616,31 @@ class LlamaEngine private constructor(
                 _state.value = LlamaState.ModelReady
                 throw e
             } catch (e: Exception) {
+                val isOverflow = ServerFirstChatBridge.isContextOverflowError(e)
+                val overflowDetails = if (isOverflow) ServerFirstChatBridge.parseContextOverflowDetails(e) else null
+                val totalMs = (System.nanoTime() - reqStartNs) / 1_000_000.0
+                val clientTtftMs = if (firstTokenNs > 0L) (firstTokenNs - reqStartNs) / 1_000_000.0 else null
+                val nativeOverflowDiag = if (isOverflow) {
+                    readNativeDiagnosticsSafe()?.takeIf { it.kvOverflow == "exceed_context_error" }
+                } else {
+                    null
+                }
+                recordRequestDiagnostics(
+                    RequestDiagnosticsFormatter.assemble(
+                        requestSeq = reqSeq,
+                        path = ExecutionPath.SERVER_FIRST,
+                        outcome = if (isOverflow) RequestOutcome.CONTEXT_OVERFLOW else RequestOutcome.ERROR,
+                        modelId = modelId,
+                        backend = diagBackend,
+                        serverDiag = nativeOverflowDiag,
+                        fallbackPromptTotal = overflowDetails?.promptTokens ?: 0,
+                        clientTtftMs = clientTtftMs,
+                        totalMs = totalMs,
+                        contextLimit = overflowDetails?.contextLimit ?: activeContextSize,
+                        kvSnapshotEnabledFallback = kvSnapEnabledPref,
+                        lifecycle = lifecycleDelta,
+                    )
+                )
                 if (ServerFirstChatBridge.isRecoverableClientError(e)) {
                     val status = (e as? LocalServerChatClient.LocalServerHttpException)?.statusCode ?: 400
                     Log.w(TAG, "Recoverable loopback error (HTTP $status); keeping model ready: ${e.message}")
@@ -2510,9 +2661,11 @@ class LlamaEngine private constructor(
         }
 
         // Legacy JNI path (non-NPU Vulkan/CPU, video, benchmark runtime.json, or fallback vision reload).
+        val usesEmbeddedServer = loadedModelIsMoe || loadedDenseUsingEmbeddedServer
+        val jniExecPath = if (usesEmbeddedServer) ExecutionPath.LEGACY_MOE_JNI else ExecutionPath.DENSE_JNI
         val needsVisionReloadRestore = (hasAnyImages || pendingNativeVideoPrefill) && !visionLoadedOnServer
         val (_, jniUserMessage) = serverFirstBridge.buildTurnRequest(
-            modelId = loadedModelId ?: getSelectedModel(context).id,
+            modelId = diagModelId,
             userText = message,
             maxTokens = effectivePredictLength,
             enableThinking = getEnableThinking(context),
@@ -2520,6 +2673,8 @@ class LlamaEngine private constructor(
             consumePendingImages = true,
         )
         val jniReplyBuf = StringBuilder()
+        var jniFirstTokenNs = 0L
+        var enteredNativePrompt = false
         try {
             pressureController.onInferenceStarted()
             adpfHint.beginInference()
@@ -2530,7 +2685,6 @@ class LlamaEngine private constructor(
             _readyForSystemPrompt = false
             _state.value = LlamaState.ProcessingUserPrompt
 
-            val usesEmbeddedServer = loadedModelIsMoe || loadedDenseUsingEmbeddedServer
             if (usesEmbeddedServer && !nativeHistorySyncedWithBridge && serverFirstBridge.hasCommittedTurns()) {
                 syncBridgeHistoryToNativeLocked()
                 for (imgBytes in pendingNativeImages) {
@@ -2543,6 +2697,7 @@ class LlamaEngine private constructor(
             pendingNativeImages.clear()
             pendingNativeVideoPrefill = false
 
+            enteredNativePrompt = true
             processUserPrompt(message, effectivePredictLength).let { result ->
                 if (result != 0) {
                     Log.e(TAG, "Failed to process user prompt: $result")
@@ -2559,6 +2714,9 @@ class LlamaEngine private constructor(
                         if (_prefillProgress.value != null) {
                             _prefillProgress.value = null
                         }
+                        if (jniFirstTokenNs == 0L) {
+                            jniFirstTokenNs = System.nanoTime()
+                        }
                         jniReplyBuf.append(utf8token)
                         emit(utf8token)
                     }
@@ -2570,27 +2728,90 @@ class LlamaEngine private constructor(
             } else {
                 Log.i(TAG, "Assistant generation complete. Awaiting user prompt...")
             }
+            val jniTotalMs = (System.nanoTime() - reqStartNs) / 1_000_000.0
+            val jniClientTtftMs = if (jniFirstTokenNs > 0L) (jniFirstTokenNs - reqStartNs) / 1_000_000.0 else null
+            val nativePerf = runCatchingNonCancellation { readPerformanceStatsNative() }.getOrNull()
+            val nativeTruncated = runCatchingNonCancellation { wasContextTruncatedNative() }.getOrDefault(false)
+            val nativeDiag = readNativeDiagnosticsSafe()
+            recordRequestDiagnostics(
+                RequestDiagnosticsFormatter.assemble(
+                    requestSeq = reqSeq,
+                    path = jniExecPath,
+                    outcome = RequestOutcome.OK,
+                    modelId = diagModelId,
+                    backend = diagBackend,
+                    serverDiag = nativeDiag,
+                    fallbackEvalTokens = nativePerf?.getOrNull(1)?.takeIf { it.isFinite() && it >= 0.0 }?.toInt() ?: 0,
+                    fallbackPrefillMs = nativePerf?.getOrNull(0)?.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0,
+                    fallbackDecodeTokens = nativePerf?.getOrNull(3)?.takeIf { it.isFinite() && it >= 0.0 }?.toInt() ?: 0,
+                    fallbackDecodeMs = nativePerf?.getOrNull(2)?.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0,
+                    fallbackVisionMs = nativePerf?.getOrNull(4)?.takeIf { it.isFinite() && it > 0.0 } ?: 0.0,
+                    clientTtftMs = jniClientTtftMs,
+                    totalMs = jniTotalMs,
+                    contextLimit = activeContextSize,
+                    truncationReason = if (nativeTruncated) TruncationReason.CONTEXT_LIMIT else TruncationReason.NONE,
+                    kvSnapshotEnabledFallback = kvSnapEnabledPref,
+                    lifecycle = lifecycleDelta,
+                )
+            )
             serverFirstBridge.commitTurn(jniUserMessage, jniReplyBuf.toString())
             nativeHistorySyncedWithBridge = true
             _state.value = LlamaState.ModelReady
             if (needsVisionReloadRestore && usesEmbeddedServer) {
                 visionLoadedOnServer = true
+                lifecycleTracker.recordSessionRecreated("vision_reload")
                 restoreListenerAfterVisionReloadLocked()
             }
         } catch (e: CancellationException) {
             Log.i(TAG, "Assistant generation's flow collection cancelled.")
             nativeCancelGeneration()
+            val jniTotalMs = (System.nanoTime() - reqStartNs) / 1_000_000.0
+            val jniClientTtftMs = if (jniFirstTokenNs > 0L) (jniFirstTokenNs - reqStartNs) / 1_000_000.0 else null
+            recordRequestDiagnostics(
+                RequestDiagnosticsFormatter.assemble(
+                    requestSeq = reqSeq,
+                    path = jniExecPath,
+                    outcome = RequestOutcome.CANCELLED,
+                    modelId = diagModelId,
+                    backend = diagBackend,
+                    serverDiag = if (enteredNativePrompt) readNativeDiagnosticsSafe() else null,
+                    clientTtftMs = jniClientTtftMs,
+                    totalMs = jniTotalMs,
+                    contextLimit = activeContextSize,
+                    kvSnapshotEnabledFallback = kvSnapEnabledPref,
+                    lifecycle = lifecycleDelta,
+                )
+            )
             serverFirstBridge.commitTurn(jniUserMessage, jniReplyBuf.toString())
             nativeHistorySyncedWithBridge = true
             _state.value = LlamaState.ModelReady
-            if (needsVisionReloadRestore && (loadedModelIsMoe || loadedDenseUsingEmbeddedServer)) {
+            if (needsVisionReloadRestore && usesEmbeddedServer) {
                 visionLoadedOnServer = true
+                lifecycleTracker.recordSessionRecreated("vision_reload")
                 restoreListenerAfterVisionReloadLocked()
             }
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Error during generation!", e)
             CriticalLog.log("llama", "generation failed (model=$loadedModelId): ${e.message}")
+            val isOverflow = ServerFirstChatBridge.isContextOverflowError(e)
+            val jniTotalMs = (System.nanoTime() - reqStartNs) / 1_000_000.0
+            val jniClientTtftMs = if (jniFirstTokenNs > 0L) (jniFirstTokenNs - reqStartNs) / 1_000_000.0 else null
+            recordRequestDiagnostics(
+                RequestDiagnosticsFormatter.assemble(
+                    requestSeq = reqSeq,
+                    path = jniExecPath,
+                    outcome = if (isOverflow) RequestOutcome.CONTEXT_OVERFLOW else RequestOutcome.ERROR,
+                    modelId = diagModelId,
+                    backend = diagBackend,
+                    serverDiag = if (enteredNativePrompt) readNativeDiagnosticsSafe() else null,
+                    clientTtftMs = jniClientTtftMs,
+                    totalMs = jniTotalMs,
+                    contextLimit = activeContextSize,
+                    kvSnapshotEnabledFallback = kvSnapEnabledPref,
+                    lifecycle = lifecycleDelta,
+                )
+            )
             try {
                 nativeCancelGeneration()
             } catch (_: Throwable) {
@@ -3089,6 +3310,7 @@ class LlamaEngine private constructor(
             stopLocalApiNative()
             resetLocalApiState(stopService = true)
             unload()
+            lifecycleTracker.recordModelUnloaded("unload_model")
             loadedBackend = null
             loadedBackendDescription = ""
             _state.value = LlamaState.Initialized

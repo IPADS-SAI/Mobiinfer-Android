@@ -184,8 +184,6 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_arctic(params);
         case LLM_ARCH_DEEPSEEK:
             return new llama_model_deepseek(params);
-        case LLM_ARCH_DEEPSEEK2:
-            return new llama_model_deepseek2(params);
         case LLM_ARCH_DEEPSEEK2OCR:
             return new llama_model_deepseek2ocr(params);
         case LLM_ARCH_DEEPSEEK32:
@@ -1353,7 +1351,7 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
 
     if (pimpl->moe_experts) {
         if (!llama_moe::moe_model_spec_for(arch).external_experts) {
-            throw std::runtime_error("MoE experts currently supports qwen35moe, qwen3moe, qwen4exp and minicpm5_moe");
+            throw std::runtime_error("MoE experts currently supports qwen35moe, qwen3moe, qwen4exp, minicpm5_moe and deepseek2");
         }
         if (pimpl->moe_experts->expert_count() != (int32_t) hparams.n_expert ||
             pimpl->moe_experts->expert_used_count() != (int32_t) hparams.n_expert_used) {
@@ -1449,10 +1447,16 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     this->ml = &ml; // to be used by create_tensor() and load_arch_tensors()
 
-    // Keep the large CPU PLE table file-backed when using the mobile expert bank.
-    // HTP tensors still use allocated device buffers and are copied from the mapping.
+    // Keep large host-only lookup tables file-backed (demand-paged CPU_Mapped mmap) when using
+    // non-mmap accelerators (e.g. Hexagon HTP):
+    //  - Qwen4 PLE embedding table (when mobile MoE expert bank is active)
+    //  - DSpine2/CLSM-DFlash host-CPU Markov selector codebooks (~129 MiB Q8_0 for R256):
+    //    only touched token rows fault into reclaimable page cache with 0 MiB ION/DMA-BUF.
     const bool demand_page_ple = arch == LLM_ARCH_QWEN4EXP && hparams.ple_n_heads && moe_slot_bank_enabled();
-    if (ml.use_mmap && params.load_mode == LLAMA_LOAD_MODE_AUTO && !demand_page_ple) {
+    const bool demand_page_dspine_sel = arch == LLM_ARCH_DSPINE &&
+        (hparams.dflash_selector_rank > 0 || ml.get_tensor_meta("selector_hidden.weight") != nullptr);
+    const bool demand_page_host_tables = demand_page_ple || demand_page_dspine_sel;
+    if (ml.use_mmap && params.load_mode == LLAMA_LOAD_MODE_AUTO && !demand_page_host_tables) {
         for (const auto & dev : devices) {
             ggml_backend_dev_props props;
             ggml_backend_dev_get_props(dev.dev, &props);
@@ -1734,7 +1738,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     // On early return these locks must be released before the loader drops its mappings.
     llama_mlocks mlock_mmaps;
-    ml.init_mappings(!demand_page_ple, use_mlock ? &mlock_mmaps : nullptr);
+    ml.init_mappings(!demand_page_host_tables, use_mlock ? &mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
 
     // create the backend buffers
@@ -1924,13 +1928,16 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
 #if defined(__linux__)
-    // Each PLE head reads one hash-selected row. Sequential readahead pulls
-    // unrelated pages into RAM for a table much larger than the page cache.
-    if (demand_page_ple && ml.use_mmap && per_layer_tok_embd && per_layer_tok_embd->data) {
-        const uintptr_t data = reinterpret_cast<uintptr_t>(per_layer_tok_embd->data);
+    // Random row-lookup host tables (Qwen4 PLE, DSpine2/CLSM-DFlash Markov selector codebooks):
+    // sequential kernel readahead would pull unrelated pages into RAM on every token lookup.
+    auto advise_random_mmap_tensor = [&](const ggml_tensor * t, const char * label) {
+        if (!ml.use_mmap || !t || !t->data) {
+            return;
+        }
+        const uintptr_t data = reinterpret_cast<uintptr_t>(t->data);
         for (const auto & mapping : ml.mappings) {
             const uintptr_t base = reinterpret_cast<uintptr_t>(mapping->addr());
-            const size_t bytes = ggml_nbytes(per_layer_tok_embd);
+            const size_t bytes = ggml_nbytes(t);
             if (data >= base && data - base < mapping->size() && bytes <= mapping->size() - (data - base)) {
                 const long page_size = sysconf(_SC_PAGESIZE);
                 if (page_size <= 0) {
@@ -1938,11 +1945,18 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 }
                 const uintptr_t page = data - data % (uintptr_t) page_size;
                 if (madvise(reinterpret_cast<void *>(page), bytes + (data - page), MADV_RANDOM) != 0) {
-                    LLAMA_LOG_WARN("%s: PLE random access advice failed: %s\n", __func__, strerror(errno));
+                    LLAMA_LOG_WARN("%s: %s random access advice failed: %s\n", __func__, label, strerror(errno));
                 }
                 break;
             }
         }
+    };
+    if (demand_page_ple) {
+        advise_random_mmap_tensor(per_layer_tok_embd, "PLE");
+    }
+    if (demand_page_dspine_sel) {
+        advise_random_mmap_tensor(dflash_selector_prev, "DSpine selector_prev");
+        advise_random_mmap_tensor(dflash_selector_next, "DSpine selector_next");
     }
 #endif
 
@@ -1977,16 +1991,7 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
     const buft_list_t * buft_list_layer = tn.bid == -1 ? nullptr : pimpl->dev_layer.at(tn.bid).buft_list;
     const buft_list_t * buft_list_out   = pimpl->dev_output.buft_list;
     buft_list_t plain_cpu_buft;
-    if (tn.tensor == LLM_TENSOR_DFLASH_SHORTLIST_IDS && dspark_markov_w1 == nullptr) {
-        buft_list_out = &pimpl->cpu_buft_list;
-    } else if (tn.tensor == LLM_TENSOR_DSPINE_SHORTLIST_IDS && hparams.dspine_tail_steps == 0) {
-        buft_list_out = &pimpl->cpu_buft_list;
-    } else if (tn.tensor == LLM_TENSOR_DFLASH_SELECTOR_PREV || tn.tensor == LLM_TENSOR_DFLASH_SELECTOR_NEXT || tn.tensor == LLM_TENSOR_DFLASH_SELECTOR_DECAY) {
-        if (arch == LLM_ARCH_DSPINE || llama_model_config::dflash_sel_cpu_from_env()) {
-            buft_list_out = &pimpl->cpu_buft_list;
-        }
-    } else if (tn.tensor >= LLM_TENSOR_DSPINE_MINITAIL_H_PROJ && tn.tensor <= LLM_TENSOR_DSPINE_MINITAIL_ALPHA) {
-        // MiniTail-GRU tensors always stay in plain CPU host RAM (0 MiB HTP0 ION, no opaque repack).
+    auto select_plain_cpu_buft = [&]() {
         for (const auto & entry : pimpl->cpu_buft_list) {
             if (entry.second == ggml_backend_cpu_buffer_type()) {
                 plain_cpu_buft.push_back(entry);
@@ -1994,6 +1999,23 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
             }
         }
         buft_list_out = plain_cpu_buft.empty() ? &pimpl->cpu_buft_list : &plain_cpu_buft;
+    };
+    if (tn.tensor == LLM_TENSOR_DFLASH_SHORTLIST_IDS && dspark_markov_w1 == nullptr) {
+        buft_list_out = &pimpl->cpu_buft_list;
+    } else if (tn.tensor == LLM_TENSOR_DSPINE_SHORTLIST_IDS && hparams.dspine_tail_steps == 0) {
+        // Host-only shortlist IDs (never read by DSP when tail_steps == 0): keep on plain CPU (0 MiB ION).
+        select_plain_cpu_buft();
+    } else if (tn.tensor == LLM_TENSOR_DFLASH_SELECTOR_PREV || tn.tensor == LLM_TENSOR_DFLASH_SELECTOR_NEXT || tn.tensor == LLM_TENSOR_DFLASH_SELECTOR_DECAY) {
+        if (arch == LLM_ARCH_DSPINE) {
+            // CLSM-DFlash Markov selector walk runs strictly on host CPU (never on DSP):
+            // keep on plain CPU / demand-paged CPU_Mapped (0 MiB HTP0-HOST ION/DMA-BUF).
+            select_plain_cpu_buft();
+        } else if (llama_model_config::dflash_sel_cpu_from_env()) {
+            buft_list_out = &pimpl->cpu_buft_list;
+        }
+    } else if (tn.tensor >= LLM_TENSOR_DSPINE_MINITAIL_H_PROJ && tn.tensor <= LLM_TENSOR_DSPINE_MINITAIL_ALPHA) {
+        // MiniTail-GRU tensors always stay in plain CPU host RAM (0 MiB HTP0 ION, no opaque repack).
+        select_plain_cpu_buft();
     } else if (arch == LLM_ARCH_DSPINE &&
                tn.tensor == LLM_TENSOR_OUTPUT &&
                hparams.dspine_minitail_type != LLAMA_DSPINE_MINITAIL_TYPE_NONE &&
@@ -2002,13 +2024,7 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         // When DSpine2+MiniTail runs its Pass-1 lm_head on CPU (no accelerator offload), keep
         // output.weight in plain host CPU layout instead of CPU_REPACK (which has get_tensor == nullptr)
         // so MiniTail can do zero-copy row dots directly against candidate lm_head rows.
-        for (const auto & entry : pimpl->cpu_buft_list) {
-            if (entry.second == ggml_backend_cpu_buffer_type()) {
-                plain_cpu_buft.push_back(entry);
-                break;
-            }
-        }
-        buft_list_out = plain_cpu_buft.empty() ? &pimpl->cpu_buft_list : &plain_cpu_buft;
+        select_plain_cpu_buft();
     }
     return ml.create_tensor(
         hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, buft_list_out, buft_list_layer,

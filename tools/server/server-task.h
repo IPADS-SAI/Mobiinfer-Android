@@ -10,6 +10,7 @@
 
 // TODO: prevent including the whole server-common.h as we only use server_tokens
 #include "server-common.h"
+#include "../../src/llama-kv-snapshot-store.h"
 
 using json = nlohmann::ordered_json;
 
@@ -198,6 +199,9 @@ struct server_task {
     };
     residual_proj_action residual_proj;
 
+    // Only the internal photo-picker prewarm request reserves before an image exists.
+    bool prewarm_mmproj = false;
+
     // used by SERVER_TASK_TYPE_SET_IMAGE_TOKEN_LIMITS
     struct image_token_limits_action {
         int min_tokens = -1;
@@ -307,6 +311,7 @@ struct result_timings {
 
     int32_t prompt_n = -1;
     double prompt_ms = 0.0;
+    double prompt_restore_ms = 0.0;
     double vision_encode_ms = 0.0;
     double prompt_per_token_ms = 0.0;
     double prompt_per_second = 0.0;
@@ -328,6 +333,55 @@ struct result_prompt_progress {
     int32_t cache = 0;
     int32_t processed = 0;
     int64_t time_ms = 0;
+
+    json to_json() const;
+};
+
+struct result_mobi_diagnostics {
+    bool present = false;
+
+    // Token breakdown
+    int32_t prompt_tokens_total = 0;
+    int32_t cached_tokens       = 0;
+    int32_t eval_tokens         = 0;
+    int32_t predicted_tokens    = 0;
+
+    // Timing breakdown (ms)
+    double prefill_ms          = 0.0;
+    double prompt_eval_ms      = 0.0;
+    double snapshot_restore_ms = 0.0;
+    double snapshot_save_ms    = 0.0;
+    double ttft_ms             = 0.0;
+    double decode_ms           = 0.0;
+    double vision_encode_ms    = 0.0;
+
+    // Prefix cache & KV cache ledger
+    std::string prefix_cache_source    = "none";
+    int32_t     kv_used_tokens         = 0;
+    int32_t     kv_capacity_tokens     = 0;
+    std::string kv_overflow            = "none";
+    std::string kv_offload_mode        = "resident";
+    bool        cache_prompt_requested = true;
+
+    // Session disk KV snapshot state
+    bool        kv_snap_enabled         = false;
+    bool        kv_snap_propagated      = false;
+    uint32_t    kv_snap_min_tokens      = k_llama_kv_snapshot_default_min_tokens;
+    std::string kv_snap_restore_status  = "not_attempted";
+    int32_t     kv_snap_restored_tokens = 0;
+    std::string kv_snap_save_status     = "not_attempted";
+    int32_t     kv_snap_saved_tokens    = 0;
+    std::string kv_snap_invalidation    = "none";
+    uint64_t    kv_snap_store_hits      = 0;
+    uint64_t    kv_snap_store_misses    = 0;
+    uint64_t    kv_snap_store_saves     = 0;
+    uint64_t    kv_snap_store_evictions = 0;
+    uint64_t    kv_snap_store_corrupt   = 0;
+
+    // Slot / context reset signals
+    bool        slot_kv_reused    = false;
+    bool        slot_reset_forced = false;
+    std::string slot_reset_reason = "none";
 
     json to_json() const;
 };
@@ -384,7 +438,9 @@ struct server_task_result_cmpl_final : server_task_result {
 
     bool stream;
     bool include_usage;
+    bool emit_mobi_diagnostics = false;
     result_timings timings;
+    result_mobi_diagnostics mobi_diag;
     std::string prompt;
 
     bool truncated;

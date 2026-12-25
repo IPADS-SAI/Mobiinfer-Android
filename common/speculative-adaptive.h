@@ -1340,12 +1340,14 @@ inline const char * common_speculative_dspine_conf_mode_name(common_speculative_
 
 struct common_speculative_dspine_conf_config {
     common_speculative_dspine_conf_mode mode = COMMON_SPEC_DSPINE_CONF_MODE_AUTO; // LLAMA_DSPINE_CONF_CUTOFF (auto|1|on|0|off)
-    float   p_min_tok        = 0.25f; // LLAMA_DSPINE_CONF_MIN_P         (0 = disabled)
-    float   p_min_cum        = 0.15f; // LLAMA_DSPINE_CONF_MIN_CUM       (0 = disabled)
-    int32_t min_keep         = 2;     // LLAMA_DSPINE_CONF_MIN_KEEP      (>= 1)
-    float   bypass_p_geo     = 0.78f; // LLAMA_DSPINE_CONF_BYPASS_P_GEO  (0 = never bypass on high-AL streaks)
-    float   hit_gate_disable = 0.94f; // LLAMA_DSPINE_CONF_HIT_DISABLE   (auto: hit_rate >= this bypasses cutoff)
-    float   hit_gate_enable  = 0.91f; // LLAMA_DSPINE_CONF_HIT_ENABLE    (auto: hit_rate <= this engages cutoff)
+    float    p_min_tok                    = 0.25f; // LLAMA_DSPINE_CONF_MIN_P               (0 = disabled)
+    float    p_min_cum                    = 0.15f; // LLAMA_DSPINE_CONF_MIN_CUM             (0 = disabled)
+    int32_t  min_keep                     = 2;     // LLAMA_DSPINE_CONF_MIN_KEEP            (>= 1)
+    float    bypass_p_geo                 = 0.78f; // LLAMA_DSPINE_CONF_BYPASS_P_GEO        (0 = never bypass on high-AL streaks)
+    float    hit_gate_disable             = 0.94f; // LLAMA_DSPINE_CONF_HIT_DISABLE         (auto: hit_rate >= this bypasses cutoff)
+    float    hit_gate_enable              = 0.91f; // LLAMA_DSPINE_CONF_HIT_ENABLE          (auto: hit_rate <= this engages cutoff)
+    uint32_t hit_gate_min_updates         = 6;     // LLAMA_DSPINE_CONF_HIT_MIN_UPDATES     (auto: warmup updates before enabling on high-residency)
+    float    hit_gate_low_residency_ratio = 0.55f; // LLAMA_DSPINE_CONF_LOW_RESIDENCY_RATIO (auto: window_ratio < this skips warmup)
 
     void effective_hit_gate_thresholds(float & enable_out, float & disable_out) const {
         const float hi = std::isfinite(hit_gate_disable)
@@ -1356,6 +1358,16 @@ struct common_speculative_dspine_conf_config {
                 : 0.91f;
         disable_out = hi;
         enable_out  = std::min(hi, lo_raw);
+    }
+
+    uint32_t effective_hit_gate_min_updates() const {
+        return std::min<uint32_t>(hit_gate_min_updates, 64u);
+    }
+
+    float effective_low_residency_ratio() const {
+        return std::isfinite(hit_gate_low_residency_ratio)
+                ? std::min(1.0f, std::max(0.0f, hit_gate_low_residency_ratio))
+                : 0.55f;
     }
 };
 
@@ -1389,8 +1401,18 @@ struct common_speculative_dspine_conf_gate_state {
     }
 
     // Update hysteresis latch from an observed MoE expert cache hit rate in [0, 1].
+    // On high-residency MoE windows (window_ratio >= low_residency_ratio) or when
+    // residency is unknown (window_ratio < 0), require n_updates >= hit_gate_min_updates
+    // before transitioning active false -> true so cold-start step-1..5 misses do not
+    // prematurely latch conf-cutoff on DRAM-resident prompts. Low-residency UFS-bound
+    // runs (0 <= window_ratio < low_residency_ratio) may engage immediately.
+    // Disengaging active true -> false on hit_rate >= hi_thr is always allowed immediately.
     // Returns whether AUTO conf-cutoff is currently engaged (true) or bypassed (false).
-    bool update_hit_rate(const common_speculative_dspine_conf_config & cfg, float hit_rate) {
+    bool update_hit_rate(
+            const common_speculative_dspine_conf_config & cfg,
+            float    hit_rate,
+            uint32_t n_updates    = std::numeric_limits<uint32_t>::max(),
+            float    window_ratio = -1.0f) {
         if (!std::isfinite(hit_rate) || hit_rate < -1e-4f || hit_rate > 1.0f + 1e-4f) {
             return active;
         }
@@ -1405,7 +1427,13 @@ struct common_speculative_dspine_conf_gate_state {
         if (hr >= hi_thr) {
             active = false;
         } else if (hr <= lo_thr) {
-            active = true;
+            const float    low_res_thr      = cfg.effective_low_residency_ratio();
+            const uint32_t min_upd          = cfg.effective_hit_gate_min_updates();
+            const bool     is_low_residency = std::isfinite(window_ratio) &&
+                    window_ratio >= 0.0f && window_ratio < low_res_thr;
+            if (is_low_residency || n_updates >= min_upd) {
+                active = true;
+            }
         }
         return active;
     }
@@ -1415,7 +1443,8 @@ struct common_speculative_dspine_conf_gate_state {
     bool observe_telemetry_counters(
             const common_speculative_dspine_conf_config & cfg,
             int64_t total_unique,
-            int64_t total_miss) {
+            int64_t total_miss,
+            float   window_ratio = -1.0f) {
         if (total_unique < 0 || total_miss < 0) {
             return active;
         }
@@ -1449,7 +1478,7 @@ struct common_speculative_dspine_conf_gate_state {
         } else {
             hit_rate_ema = (1.0f - kAlpha) * hit_rate_ema + kAlpha * hr;
         }
-        return update_hit_rate(cfg, hit_rate_ema);
+        return update_hit_rate(cfg, hit_rate_ema, telem_updates, window_ratio);
     }
 
     // Final gate decision combining explicit mode overrides with the AUTO hit-rate latch.
@@ -1569,6 +1598,13 @@ inline common_speculative_dspine_conf_config common_speculative_dspine_conf_appl
         } else {
             cfg.hit_gate_enable = cfg.hit_gate_disable;
         }
+    }
+    if (common_runtime_config::parse_i32_env(lookup("LLAMA_DSPINE_CONF_HIT_MIN_UPDATES"), iv) && iv >= 0) {
+        cfg.hit_gate_min_updates = static_cast<uint32_t>(std::min<int32_t>(iv, 64));
+    }
+    if (common_runtime_config::parse_f32_env(lookup("LLAMA_DSPINE_CONF_LOW_RESIDENCY_RATIO"), fv) &&
+        fv >= 0.0f && fv <= 1.0f) {
+        cfg.hit_gate_low_residency_ratio = fv;
     }
     return cfg;
 }

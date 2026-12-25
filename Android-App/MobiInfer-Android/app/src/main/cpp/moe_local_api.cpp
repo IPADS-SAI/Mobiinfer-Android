@@ -303,6 +303,10 @@ int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const st
             impl->api_active_requests.fetch_add(1, std::memory_order_acq_rel);
             source_counter->fetch_add(1, std::memory_order_acq_rel);
             impl->slot_external_seq.fetch_add(1, std::memory_order_acq_rel);
+            {
+                std::lock_guard<std::mutex> lock(impl->last_diag_mtx);
+                impl->last_submit_was_legacy_jni = false;
+            }
             struct ApiSlotGuard {
                 std::atomic<int> * active;
                 std::atomic<int> * source;
@@ -346,6 +350,7 @@ int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const st
                     rec.duration_ms = std::max<int64_t>(0, mobiinfer::LocalApiTelemetry::now_steady_ms() - start_ms);
                     if (timings.present) {
                         rec.prompt_tokens = timings.prompt_tokens;
+                        rec.cached_tokens = timings.cached_tokens;
                         rec.gen_tokens = timings.gen_tokens;
                         rec.prefill_tps = timings.prefill_tps;
                         rec.decode_tps = timings.decode_tps;
@@ -541,6 +546,7 @@ int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const st
         {
             auto rd = impl->server->get_response_reader();
             server_task task(SERVER_TASK_TYPE_ENSURE_MMPROJ);
+            task.prewarm_mmproj = true;
             task.id = rd.get_new_id();
             rd.post_task(std::move(task));
             auto task_res = rd.next([this, &req]() {

@@ -42,6 +42,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -50,6 +51,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -1987,13 +1989,16 @@ void test_case5_loopback_http_lifecycle_and_security(
         //     (both cancel-before-offload and offload-deferred-until-cancel) + pressure owner cb idle signal
         {
             static std::atomic<int> s_cb_busy_seen{0};
-            static std::atomic<int> s_cb_idle_seen{0};
+            static std::mutex idle_mutex;
+            static std::condition_variable idle_cv;
+            static bool idle_seen = false;
             s_cb_busy_seen.store(0, std::memory_order_relaxed);
-            s_cb_idle_seen.store(0, std::memory_order_relaxed);
 
             ctx_server.set_moe_pressure_owner_cb([](llama_context *, bool all_slots_idle) {
                 if (all_slots_idle) {
-                    s_cb_idle_seen.fetch_add(1, std::memory_order_relaxed);
+                    std::lock_guard<std::mutex> lock(idle_mutex);
+                    idle_seen = true;
+                    idle_cv.notify_one();
                 } else {
                     s_cb_busy_seen.fetch_add(1, std::memory_order_relaxed);
                 }
@@ -2072,8 +2077,13 @@ void test_case5_loopback_http_lifecycle_and_security(
                           "Case 5E: expected KV auto-restored on iter " + std::to_string(iter));
             }
 
+            {
+                std::lock_guard<std::mutex> lock(idle_mutex);
+                idle_seen = false;
+            }
             ctx_server.wakeup();
-            // Flush idle state via metrics round-trip so pressure callback has observed idle state too.
+            // A metrics reply is posted while the queue drains, before update_slots().
+            // Wait for the worker callback itself before unregistering it.
             {
                 auto rd_m = ctx_server.get_response_reader();
                 server_task tm(SERVER_TASK_TYPE_METRICS);
@@ -2082,11 +2092,14 @@ void test_case5_loopback_http_lifecycle_and_security(
                 auto rm = rd_m.next([]() { return false; });
                 REQUIRE(rm != nullptr && !rm->is_error(), "Case 5E: metrics sync failed");
             }
+            {
+                std::unique_lock<std::mutex> lock(idle_mutex);
+                CHECK_MSG(idle_cv.wait_for(lock, std::chrono::seconds(5), [] { return idle_seen; }),
+                          "Case 5E: pressure owner callback should observe all_slots_idle == true when idle");
+            }
             ctx_server.set_moe_pressure_owner_cb(nullptr);
             CHECK_MSG(s_cb_busy_seen.load(std::memory_order_relaxed) > 0,
                       "Case 5E: pressure owner callback should observe all_slots_idle == false while decoding");
-            CHECK_MSG(s_cb_idle_seen.load(std::memory_order_relaxed) > 0,
-                      "Case 5E: pressure owner callback should observe all_slots_idle == true when idle");
         }
     } catch (...) {
         ctx_server.set_moe_pressure_owner_cb(nullptr);

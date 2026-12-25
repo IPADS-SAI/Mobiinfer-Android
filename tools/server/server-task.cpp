@@ -644,11 +644,60 @@ json result_timings::to_json() const {
         base["draft_n_accepted"] = draft_n_accepted;
     }
 
+    if (prompt_restore_ms > 0.0) {
+        base["prompt_restore_ms"] = prompt_restore_ms;
+    }
+
     if (vision_encode_ms > 0.0) {
         base["vision_encode_ms"] = vision_encode_ms;
     }
 
     return base;
+}
+
+//
+// result_mobi_diagnostics
+//
+json result_mobi_diagnostics::to_json() const {
+    return json {
+        {"prompt_tokens_total",    prompt_tokens_total},
+        {"cached_tokens",          cached_tokens},
+        {"eval_tokens",            eval_tokens},
+        {"predicted_tokens",       predicted_tokens},
+        {"prefill_ms",             prefill_ms},
+        {"prompt_eval_ms",         prompt_eval_ms},
+        {"snapshot_restore_ms",    snapshot_restore_ms},
+        {"snapshot_save_ms",       snapshot_save_ms},
+        {"ttft_ms",                ttft_ms},
+        {"decode_ms",              decode_ms},
+        {"vision_encode_ms",       vision_encode_ms},
+        {"prefix_cache_source",    prefix_cache_source},
+        {"kv_used_tokens",         kv_used_tokens},
+        {"kv_capacity_tokens",     kv_capacity_tokens},
+        {"kv_overflow",            kv_overflow},
+        {"kv_offload_mode",        kv_offload_mode},
+        {"cache_prompt_requested", cache_prompt_requested},
+        {"slot_kv_reused",         slot_kv_reused},
+        {"slot_reset_forced",      slot_reset_forced},
+        {"slot_reset_reason",      slot_reset_reason},
+        {"kv_snapshot", json {
+            {"enabled",         kv_snap_enabled},
+            {"propagated",      kv_snap_propagated},
+            {"min_tokens",      kv_snap_min_tokens},
+            {"restore_status",  kv_snap_restore_status},
+            {"restored_tokens", kv_snap_restored_tokens},
+            {"restore_ms",      snapshot_restore_ms},
+            {"save_status",     kv_snap_save_status},
+            {"saved_tokens",    kv_snap_saved_tokens},
+            {"save_ms",         snapshot_save_ms},
+            {"invalidation",    kv_snap_invalidation},
+            {"store_hits",      kv_snap_store_hits},
+            {"store_misses",    kv_snap_store_misses},
+            {"store_saves",     kv_snap_store_saves},
+            {"store_evictions", kv_snap_store_evictions},
+            {"store_corrupt",   kv_snap_store_corrupt},
+        }},
+    };
 }
 
 //
@@ -771,6 +820,9 @@ json server_task_result_cmpl_final::to_json_non_oaicompat() {
         {"tokens_cached",       n_tokens_cached},
         {"timings",             timings.to_json()},
     };
+    if (emit_mobi_diagnostics && mobi_diag.present) {
+        res["mobi_diagnostics"] = mobi_diag.to_json();
+    }
     if (!stream && !probs_output.empty()) {
         res["completion_probabilities"] = completion_token_output::probs_vector_to_json(probs_output, post_sampling_probs);
     }
@@ -870,6 +922,9 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat() {
     if (timings.prompt_n >= 0) {
         res.push_back({"timings", timings.to_json()});
     }
+    if (emit_mobi_diagnostics && mobi_diag.present) {
+        res.push_back({"mobi_diagnostics", mobi_diag.to_json()});
+    }
 
     return res;
 }
@@ -930,6 +985,9 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat_stream() {
 
     if (timings.prompt_n >= 0) {
         deltas.back().push_back({"timings", timings.to_json()});
+    }
+    if (emit_mobi_diagnostics && mobi_diag.present && !deltas.empty()) {
+        deltas.back().push_back({"mobi_diagnostics", mobi_diag.to_json()});
     }
 
     // extra fields for debugging purposes
