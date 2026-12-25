@@ -205,12 +205,14 @@ static void ggml_vk_require_pipeline(std::recursive_mutex & mutex, Pipeline & p,
     });
 }
 
-// Drop the partial command buffer before synchronizing. The transfer timeline
-// wait may have been recorded in that buffer but never submitted. Repeating a
-// wait for an already reached timeline value is safe.
+// Drop partial unsubmitted compute and transfer command buffers before
+// synchronizing. The transfer timeline wait may have been recorded in the
+// dropped compute buffer but never submitted; repeating a wait for an already
+// reached timeline value is safe.
 template <typename Context>
 static void ggml_vk_discard_pipeline_batch(Context & ctx) {
     ctx.compute_ctx.reset();
+    ctx.transfer_ctx.reset();
     if (ctx.device->async_use_transfer_queue && ctx.transfer_semaphore.value > 0) {
         ctx.transfer_semaphore_last_submitted = ctx.transfer_semaphore.value - 1;
         ctx.submit_pending = true;
@@ -220,11 +222,14 @@ static void ggml_vk_discard_pipeline_batch(Context & ctx) {
 }
 
 // Exception-safe recovery helper for failed graph computation.
-// Discards the unsubmitted batch, drains prior submitted work only when the
-// device is not lost, and guarantees no exception escapes the catch handler.
-template <typename Context, typename SyncFn, typename CleanupFn, typename OnSecondaryError>
+// Discards unsubmitted batches, drains prior submitted work only when the
+// device is not lost, classifies secondary exceptions (including native
+// vk::DeviceLostError) via is_device_lost_fn, and guarantees no exception
+// escapes the catch handler.
+template <typename Context, typename SyncFn, typename CleanupFn, typename IsDeviceLostFn, typename OnSecondaryError>
 static void ggml_vk_recover_graph_failure(
-        Context & ctx, SyncFn sync_fn, CleanupFn cleanup_fn, OnSecondaryError on_secondary_error) noexcept {
+        Context & ctx, SyncFn sync_fn, CleanupFn cleanup_fn,
+        IsDeviceLostFn is_device_lost_fn, OnSecondaryError on_secondary_error) noexcept {
     ggml_vk_discard_pipeline_batch(ctx);
     if (ctx.error_state.is_device_lost()) {
         ctx.submit_pending = false;
@@ -236,11 +241,13 @@ static void ggml_vk_recover_graph_failure(
     }
     try {
         sync_fn();
-    } catch (const vk_runtime_failure & e) {
-        on_secondary_error(e.what(), e.device_lost);
-        ctx.submit_pending = false;
     } catch (const std::exception & e) {
-        on_secondary_error(e.what(), false);
+        bool lost = false;
+        try {
+            lost = is_device_lost_fn(e);
+        } catch (...) {
+        }
+        on_secondary_error(e.what(), lost);
         ctx.submit_pending = false;
     } catch (...) {
         on_secondary_error("unknown error during failure recovery", false);
@@ -250,4 +257,16 @@ static void ggml_vk_recover_graph_failure(
         cleanup_fn();
     } catch (...) {
     }
+}
+
+template <typename Context, typename SyncFn, typename CleanupFn, typename OnSecondaryError>
+static void ggml_vk_recover_graph_failure(
+        Context & ctx, SyncFn sync_fn, CleanupFn cleanup_fn, OnSecondaryError on_secondary_error) noexcept {
+    ggml_vk_recover_graph_failure(
+        ctx, sync_fn, cleanup_fn,
+        [](const std::exception & e) noexcept {
+            const auto * rf = dynamic_cast<const vk_runtime_failure *>(&e);
+            return rf != nullptr && rf->device_lost;
+        },
+        on_secondary_error);
 }

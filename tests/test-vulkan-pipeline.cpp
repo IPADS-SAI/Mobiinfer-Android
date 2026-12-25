@@ -82,10 +82,11 @@ static int test_error_state_and_recovery() {
         return 18;
     }
 
-    // 6. ggml_vk_recover_graph_failure: recoverable path runs sync and cleanup.
+    // 6. ggml_vk_recover_graph_failure: recoverable path discards both compute_ctx & transfer_ctx and runs sync + cleanup.
     struct mock_device { bool async_use_transfer_queue = true; } device;
     struct mock_recovery_ctx {
         std::shared_ptr<int> compute_ctx = std::make_shared<int>(0);
+        std::shared_ptr<int> transfer_ctx = std::make_shared<int>(0);
         mock_device * device = nullptr;
         struct { unsigned value = 3; } transfer_semaphore;
         unsigned transfer_semaphore_last_submitted = 3;
@@ -108,12 +109,52 @@ static int test_error_state_and_recovery() {
             ++secondary_calls;
             secondary_lost = lost;
         });
-    if (rctx.compute_ctx || sync_calls != 1 || cleanup_calls != 1 || secondary_calls != 0) {
+    if (rctx.compute_ctx || rctx.transfer_ctx || sync_calls != 1 || cleanup_calls != 1 || secondary_calls != 0) {
         return 19;
     }
 
-    // 7. Secondary device_lost exception inside sync_fn never escapes and still runs cleanup.
+    // 7. Secondary native device_lost exception (non-vk_runtime_failure, mirroring vk::DeviceLostError)
+    //    inside sync_fn must be classified via is_device_lost_fn BEFORE cleanup_fn runs.
+    struct mock_native_device_lost : std::runtime_error {
+        mock_native_device_lost() : std::runtime_error("vk::Queue::submit: ErrorDeviceLost") {}
+    };
     rctx.compute_ctx = std::make_shared<int>(0);
+    rctx.transfer_ctx = std::make_shared<int>(0);
+    rctx.submit_pending = true;
+    sync_calls = cleanup_calls = secondary_calls = 0;
+    secondary_lost = false;
+    bool cleanup_saw_device_lost = false;
+    ggml_vk_recover_graph_failure(
+        rctx,
+        [&] {
+            ++sync_calls;
+            throw mock_native_device_lost();
+        },
+        [&] {
+            ++cleanup_calls;
+            cleanup_saw_device_lost = rctx.error_state.is_device_lost();
+            throw std::runtime_error("cleanup also threw");
+        },
+        [](const std::exception & e) noexcept {
+            return dynamic_cast<const mock_native_device_lost *>(&e) != nullptr;
+        },
+        [&](const char *, bool lost) {
+            ++secondary_calls;
+            secondary_lost = lost;
+            if (lost) {
+                rctx.error_state.mark_device_lost("recovery", "ErrorDeviceLost");
+            }
+        });
+    if (rctx.compute_ctx || rctx.transfer_ctx || sync_calls != 1 || cleanup_calls != 1 ||
+            secondary_calls != 1 || !secondary_lost || !cleanup_saw_device_lost ||
+            rctx.submit_pending || !rctx.error_state.is_device_lost()) {
+        return 20;
+    }
+
+    // 7b. Secondary vk_runtime_failure(device_lost=true) via 4-arg default overload.
+    rctx.error_state = vk_error_state{};
+    rctx.compute_ctx = std::make_shared<int>(0);
+    rctx.transfer_ctx = std::make_shared<int>(0);
     rctx.submit_pending = true;
     sync_calls = cleanup_calls = secondary_calls = 0;
     secondary_lost = false;
@@ -123,22 +164,22 @@ static int test_error_state_and_recovery() {
             ++sync_calls;
             throw vk_runtime_failure("waitForFences: ErrorDeviceLost", true, -4);
         },
-        [&] {
-            ++cleanup_calls;
-            throw std::runtime_error("cleanup also threw");
-        },
+        [&] { ++cleanup_calls; },
         [&](const char *, bool lost) {
             ++secondary_calls;
             secondary_lost = lost;
-            rctx.error_state.mark_device_lost("recovery", "ErrorDeviceLost");
+            if (lost) {
+                rctx.error_state.mark_device_lost("recovery", "ErrorDeviceLost");
+            }
         });
     if (sync_calls != 1 || cleanup_calls != 1 || secondary_calls != 1 || !secondary_lost ||
             rctx.submit_pending || !rctx.error_state.is_device_lost()) {
-        return 20;
+        return 23;
     }
 
     // 8. When device_lost is already latched, recovery skips blocking sync_fn altogether.
     rctx.compute_ctx = std::make_shared<int>(0);
+    rctx.transfer_ctx = std::make_shared<int>(0);
     rctx.submit_pending = true;
     sync_calls = cleanup_calls = secondary_calls = 0;
     ggml_vk_recover_graph_failure(
@@ -146,7 +187,8 @@ static int test_error_state_and_recovery() {
         [&] { ++sync_calls; },
         [&] { ++cleanup_calls; },
         [&](const char *, bool) { ++secondary_calls; });
-    if (sync_calls != 0 || cleanup_calls != 1 || secondary_calls != 0 || rctx.submit_pending) {
+    if (rctx.compute_ctx || rctx.transfer_ctx || sync_calls != 0 || cleanup_calls != 1 ||
+            secondary_calls != 0 || rctx.submit_pending) {
         return 21;
     }
 
@@ -173,6 +215,7 @@ int main() {
     struct mock_device { bool async_use_transfer_queue = true; } device;
     struct mock_context {
         std::shared_ptr<int> compute_ctx = std::make_shared<int>(0);
+        std::shared_ptr<int> transfer_ctx = std::make_shared<int>(0);
         mock_device * device = nullptr;
         struct { unsigned value = 7; } transfer_semaphore;
         unsigned transfer_semaphore_last_submitted = 7;
@@ -182,7 +225,7 @@ int main() {
     } ctx;
     ctx.device = &device;
     ggml_vk_discard_pipeline_batch(ctx);
-    if (ctx.compute_ctx || !ctx.submit_pending || ctx.transfer_semaphore_last_submitted >= 7 ||
+    if (ctx.compute_ctx || ctx.transfer_ctx || !ctx.submit_pending || ctx.transfer_semaphore_last_submitted >= 7 ||
             ctx.num_additional_fused_ops || ctx.fused_ops_write_mask) {
         return 4;
     }

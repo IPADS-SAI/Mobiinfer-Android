@@ -2960,7 +2960,7 @@ class LlamaEngine private constructor(
                 for (imgBytes in pendingNativeImages) {
                     val imgRc = prefillImage(imgBytes, imgBytes.size)
                     if (imgRc != 0) {
-                        throw IllegalStateException("Failed to replay pending image after history sync (code: $imgRc)")
+                        throw IllegalStateException("Failed to replay pending image after history sync (code: $imgRc)${nativeErrorSuffix()}")
                     }
                 }
             }
