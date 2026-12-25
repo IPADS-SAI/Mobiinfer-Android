@@ -2,15 +2,15 @@
 <resources>
     <!-- Qwen4-35B-A3B 纯 NPU 五档零 K-Quant 模型描述 -->
     <string name="model_desc_qwen4_iq2_nl_g16">纯 NPU IQ2_NL_G16 零 K-Quant 极速档（Hexagon 原生稠密主干 + 40 层 IQ2_NL_G16 专家 + DFlash2 Q4_0 草稿 + 视觉投影，约 24.3 GB；最快最省内存）。</string>
-    <string name="model_desc_qwen4_mix23">纯 NPU Mix23（IQ2+IQ3）零 K-Quant 混合精度档（28 层 IQ2_NL_G16 + 12 层敏感层 IQ3_NL_G16 专家 + DFlash2 Q4_0 草稿 + 视觉投影，约 25.5 GB；体积与智力甜点推荐）。</string>
-    <string name="model_desc_qwen4_iq3_nl_g16">纯 NPU IQ3_NL_G16 零 K-Quant 均衡档（Hexagon 原生稠密主干 + 40 层 IQ3_NL_G16 专家 + DFlash2 Q4_0 草稿 + 视觉投影，约 28.3 GB；速度与精度兼顾）。</string>
+    <string name="model_desc_qwen4_mix23">纯 NPU Mix23（IQ2+IQ3）零 K-Quant 混精档（28 层 IQ2_NL_G16 + 12 层敏感层 IQ3_NL_G16 专家 + DFlash2 Q4_0 草稿 + 视觉投影，约 25.5 GB；紧凑 IQ2+IQ3 混精档）。</string>
+    <string name="model_desc_qwen4_iq3_nl_g16">纯 NPU IQ3_NL_G16 零 K-Quant 推荐档（Hexagon 原生稠密主干 + 40 层 IQ3_NL_G16 专家 + DFlash2 Q4_0 草稿 + 视觉投影，约 28.3 GB；FP16 级无损精度，33–35 t/s）。</string>
     <string name="model_desc_qwen4_iq4_nl">纯 NPU IQ4_NL 零 K-Quant 高精档（Hexagon 原生稠密主干 + 40 层 IQ4_NL 专家 + DFlash2 Q4_0 草稿 + 视觉投影，约 32.3 GB；推荐 16 GB+ 内存设备）。</string>
     <string name="model_desc_qwen4_iq5_nl_g16">纯 NPU IQ5_NL_G16 零 K-Quant 满血旗舰档（IQ5_NL_G16 PLE 稠密主干 + 40 层 IQ5_NL_G16 专家 + DFlash2 Q4_0 草稿 + 视觉投影，约 38.9 GB；最高智力表现，推荐 16 GB+ 内存设备）。</string>
 
     <!-- 纯 NPU 量化档位标签 -->
     <string name="model_tier_iq2_pure_npu">IQ2 极速</string>
-    <string name="model_tier_mix23_pure_npu">Mix23 推荐</string>
-    <string name="model_tier_iq3_pure_npu">IQ3 均衡</string>
+    <string name="model_tier_mix23_pure_npu">Mix23 混精</string>
+    <string name="model_tier_iq3_pure_npu">IQ3 推荐</string>
     <string name="model_tier_iq4_pure_npu">IQ4 高精</string>
     <string name="model_tier_iq5_pure_npu">IQ5 旗舰</string>
 

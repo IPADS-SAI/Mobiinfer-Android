@@ -135,6 +135,15 @@ class I18nGuardrailTest {
         assertEquals("选择语言", parsed.getValue("values-zh")["language_picker_title"])
         assertEquals("選擇語言", parsed.getValue("values-b+zh+Hant")["language_picker_title"])
 
+        assertEquals("Mix23 Hybrid", parsed.getValue("values")["model_tier_mix23_pure_npu"])
+        assertEquals("IQ3 Recommended", parsed.getValue("values")["model_tier_iq3_pure_npu"])
+        assertEquals("Mix23 混精", parsed.getValue("values-zh")["model_tier_mix23_pure_npu"])
+        assertEquals("IQ3 推荐", parsed.getValue("values-zh")["model_tier_iq3_pure_npu"])
+        assertEquals("Mix23 混精", parsed.getValue("values-b+zh+Hant")["model_tier_mix23_pure_npu"])
+        assertEquals("IQ3 推薦", parsed.getValue("values-b+zh+Hant")["model_tier_iq3_pure_npu"])
+        assertEquals("Mix23 Hybrid", parsed.getValue("values-de")["model_tier_mix23_pure_npu"])
+        assertEquals("IQ3 Empfohlen", parsed.getValue("values-de")["model_tier_iq3_pure_npu"])
+
         val enKeys = parsed.getValue("values").keys
         for ((rel, map) in parsed) {
             if (rel == "values") continue
