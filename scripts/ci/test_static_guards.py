@@ -744,6 +744,109 @@ class DiffRatchetTests(unittest.TestCase):
             self.assertEqual([h.rule for h in hits_temp], ["sampling_defaults_parity"])
             self.assertIn("temp_default", hits_temp[0].message)
 
+    def test_workflow_yaml_integrity_g1(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            # Clean workflow (including defaults.run mapping) passes
+            _write(
+                root,
+                ".github/workflows/good.yml",
+                """name: Good
+jobs:
+  build:
+    defaults:
+      run:
+        working-directory: Android-App/MobiInfer-Android
+    steps:
+      - name: Build and verify
+        run: |
+          set -euo pipefail
+          echo ok
+          python3 -c 'print(1)'
+      - name: Show ccache
+        if: always()
+        run: command -v ccache >/dev/null && ccache -s || true
+""",
+            )
+            self.assertEqual(guards.check_workflow_yaml_integrity(root), [])
+
+            # Missing `|` folds the next command onto `|| true` -> caught immediately
+            _write(
+                root,
+                ".github/workflows/bad.yml",
+                """name: Bad
+jobs:
+  build:
+    steps:
+      - name: Show ccache
+        if: always()
+        run: command -v ccache >/dev/null && ccache -s || true
+          python3 -c 'import ctypes, sys; ctypes.CDLL(sys.argv[1])' build/lib.so
+""",
+            )
+            hits = guards.check_workflow_yaml_integrity(root)
+            self.assertEqual(len(hits), 1)
+            self.assertEqual(hits[0].rule, "workflow_yaml_integrity")
+            self.assertIn("bad.yml:7", hits[0].location)
+
+            # Inline `|| true <cmd>` inside block scalar is also caught
+            _write(
+                root,
+                ".github/workflows/bad.yml",
+                """name: BadInline
+jobs:
+  build:
+    steps:
+      - name: Swallowed
+        run: |
+          ccache -s || true python3 check.py
+""",
+            )
+            hits_inline = guards.check_workflow_yaml_integrity(root)
+            self.assertEqual(len(hits_inline), 1)
+            self.assertEqual(hits_inline[0].rule, "workflow_yaml_integrity")
+
+    def test_gradle_v86_inputs_and_kleidiai_g10(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            # Broken v86 task: writes to src/main/jniLibs, missing source inputs & KLEIDIAI_SRC
+            _write(
+                root,
+                "Android-App/MobiInfer-Android/app/build.gradle.kts",
+                """
+android { packaging { jniLibs { useLegacyPackaging = true } } }
+tasks.register("buildGgmlCpu_v86") {
+    val destSo = file("src/main/jniLibs/arm64-v8a/libggml-cpu-v86.so")
+    inputs.property("flexiblePageSizes", true)
+    outputs.file(destSo)
+    doLast { runCmd("cmake") }
+}
+""",
+            )
+            hits = guards.check_gradle_v86_inputs_and_kleidiai(root)
+            self.assertEqual(len(hits), 3)
+            self.assertTrue(all(h.rule == "gradle_v86_task_hygiene" for h in hits))
+
+            # Clean v86 task passes
+            _write(
+                root,
+                "Android-App/MobiInfer-Android/app/build.gradle.kts",
+                """
+android { packaging { jniLibs { useLegacyPackaging = true } } }
+tasks.register("buildGgmlCpu_v86") {
+    val destSo = layout.buildDirectory.file("generated-v86-jniLibs/arm64-v8a/libggml-cpu-v86.so").get().asFile
+    inputs.files(fileTree(file("../../../ggml")))
+    outputs.file(destSo)
+    doLast {
+        System.getenv("KLEIDIAI_SRC")?.let { v86Args += "-DFETCHCONTENT_SOURCE_DIR_KLEIDIAI_DOWNLOAD=$it" }
+    }
+}
+""",
+            )
+            self.assertEqual(guards.check_gradle_v86_inputs_and_kleidiai(root), [])
+
     def test_no_raw_newstringutf_and_array_elements_repo_invariant(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
