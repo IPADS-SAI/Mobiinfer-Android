@@ -201,7 +201,9 @@ uint64_t PressureControllerState::submit_sync(
 bool PressureControllerState::wait_sync(
         uint64_t seq, int32_t timeout_ms,
         int64_t * out_delta_bytes,
-        MoeWindowStats * out_stats) {
+        MoeWindowStats * out_stats,
+        bool * out_busy) {
+    if (out_busy) *out_busy = false;
     std::unique_lock<std::mutex> lock(mtx_);
     const uint64_t start_cancel_epoch = cancel_epoch_;
     const bool done = cv_.wait_for(
@@ -228,12 +230,13 @@ bool PressureControllerState::wait_sync(
     }
     if (out_delta_bytes) *out_delta_bytes = it->second.delta_bytes;
     if (out_stats) *out_stats = it->second.stats;
+    if (out_busy) *out_busy = it->second.busy;
     sync_results_.erase(it);
     return true;
 }
 
 // Executed EXCLUSIVELY on server_context's sole owner thread (impl->worker).
-int PressureControllerState::worker_step(llama_context * ctx) {
+int PressureControllerState::worker_step(llama_context * ctx, bool all_slots_idle) {
     const bool elastic_on = elastic_active_.load(std::memory_order_acquire);
     const bool kv_paged_on = kv_paged_active_.load(std::memory_order_acquire);
     if ((!elastic_on && !kv_paged_on) || !ctx) {
@@ -390,11 +393,16 @@ int PressureControllerState::worker_step(llama_context * ctx) {
         int64_t delta = 0;
         size_t kv_freed_idle = 0;
         size_t kv_offloaded_bg = 0;
+        bool sync_busy = false;
         if (is_bg_idle_kv_offload) {
             // Debounced UI_HIDDEN background idle KV offload:
             // Tier 1 lossless trim + Tier 2 IDLE_EVICT Flash offload ONLY.
-            // Strictly leaves Tier 3 MoE expert slots untouched.
-            if (pstats_pre.kv_offload_mode != LLAMA_KV_OFFLOAD_MODE_IDLE_EVICT) {
+            // Strictly leaves Tier 3 MoE expert slots untouched and must NEVER
+            // evict KV while any server slot is active or still draining a cancel
+            // (e.g. external Local API or Server-First traffic).
+            if (!all_slots_idle) {
+                sync_busy = true;
+            } else if (pstats_pre.kv_offload_mode != LLAMA_KV_OFFLOAD_MODE_IDLE_EVICT) {
                 if (llama_memory_t mem = llama_get_memory(ctx); mem && !llama_memory_is_evicted(mem)) {
                     llama_synchronize(ctx);
                     kv_freed_idle = llama_memory_trim(mem);
@@ -416,9 +424,9 @@ int PressureControllerState::worker_step(llama_context * ctx) {
         } else {
             if (elastic_on) {
                 // Hint idle/background vs active inference to Tier 2 Flash KV offload:
-                // sync pressure steps run only when idle (!reader), whereas poll/async steps
-                // run during active generation safe points (preferring 2-slot active streaming).
-                llama_context_set_pressure_idle(ctx, is_sync);
+                // only treat a sync pressure step as idle when EVERY server slot is
+                // genuinely idle (not serving Local API / Server-First or draining cancel).
+                llama_context_set_pressure_idle(ctx, is_sync && all_slots_idle);
                 llama_synchronize(ctx);
                 delta = llama_moe_pressure_step(ctx, low, high, need, cooldown);
                 if (kv_streaming_pinned_.load(std::memory_order_acquire)) {
@@ -435,7 +443,7 @@ int PressureControllerState::worker_step(llama_context * ctx) {
                 }
             }
 
-            if (is_sync && (!elastic_on || avail_mb < 0 || avail_mb >= low)) {
+            if (is_sync && all_slots_idle && (!elastic_on || avail_mb < 0 || avail_mb >= low)) {
                 // Preserve lossless idle paged-KV trim when not already handled by
                 // Tier 1 shrink inside llama_moe_pressure_step() (avail_mb < low).
                 if (llama_memory_t mem = llama_get_memory(ctx); mem && !llama_memory_is_evicted(mem)) {
@@ -476,11 +484,12 @@ int PressureControllerState::worker_step(llama_context * ctx) {
 
         if (!is_poll || delta != 0) {
             LOGi("moe-pressure-worker: mode=%s co_resident=%d requested_ms=%lld low=%d high=%d need=%d cooldown=%d "
-                 "executed=1 tier=%d kv_mode=%d delta=%lld kv_trim=%llu kv_offload=%llu moe_slots=%d/%d "
+                 "executed=%d busy=%d tier=%d kv_mode=%d delta=%lld kv_trim=%llu kv_offload=%llu moe_slots=%d/%d "
                  "window=%zu pool=%zu full=%zu generation=%llu step_us=%llu "
                  "streamer(io_us=%llu stall_us=%llu qsa_us=%llu read_bytes=%llu)",
                  is_bg_idle_kv_offload ? "bg_idle_kv" : (is_sync ? "sync" : (is_poll ? "poll" : "async")), co_resident ? 1 : 0,
                  (long long) requested, low, high, need, cooldown,
+                 sync_busy ? 0 : 1, sync_busy ? 1 : 0,
                  stats.pressure_tier, stats.kv_offload_mode, (long long) delta,
                  (unsigned long long) stats.kv_trimmed_bytes,
                  (unsigned long long) stats.kv_offloaded_bytes,
@@ -494,7 +503,7 @@ int PressureControllerState::worker_step(llama_context * ctx) {
                  (unsigned long long) stats.streamer_bytes_read);
         }
 
-        if (!is_bg_idle_kv_offload && requested > 0) {
+        if (!is_bg_idle_kv_offload && !sync_busy && requested > 0) {
             record_handled_ms(requested);
         }
         if (is_sync) {
@@ -504,7 +513,7 @@ int PressureControllerState::worker_step(llama_context * ctx) {
                 if (sync_results_.size() >= 32) {
                     sync_results_.clear();
                 }
-                sync_results_[sync_seq] = PressureSyncResult{delta, stats};
+                sync_results_[sync_seq] = PressureSyncResult{delta, stats, sync_busy};
             }
             cv_.notify_all();
         }

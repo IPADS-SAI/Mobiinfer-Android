@@ -20,7 +20,7 @@ class ModelFamilyGroupTest {
         assertEquals(chatModels.size, flattenedIds.size)
         assertEquals(chatModels.map { it.id }.toSet(), flattenedIds.toSet())
 
-        // 14 chat models collapse into 7 family cards in catalog order.
+        // 15 chat models collapse into 7 family cards in catalog order.
         assertEquals(
             listOf(
                 "qwen4-35b-a3b",
@@ -39,7 +39,13 @@ class ModelFamilyGroupTest {
         assertEquals("NPU", qwen4.backendBadge)
         assertTrue(qwen4.isMultiTier)
         assertEquals(
-            listOf("qwen4-35b-a3b-q2k", "qwen4-35b-a3b", "qwen4-35b-a3b-q40", "qwen4-35b-a3b-gsq-rco-q3k"),
+            listOf(
+                "qwen4-35b-a3b-iq2-nl-g16",
+                "qwen4-35b-a3b-mix23",
+                "qwen4-35b-a3b-iq3-nl-g16",
+                "qwen4-35b-a3b-iq4-nl",
+                "qwen4-35b-a3b-iq5-nl-g16",
+            ),
             qwen4.tiers.map { it.id }
         )
 
@@ -118,17 +124,20 @@ class ModelFamilyGroupTest {
             }
         }
 
-        val gsq = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b-gsq-rco-q3k", RuntimeBackend.NPU_HEXAGON))
-        assertEquals("model_tier_max_iq", ModelFamilyGroup.tierLabelResNameFor(gsq))
+        val iq2 = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b-iq2-nl-g16", RuntimeBackend.NPU_HEXAGON))
+        assertEquals("model_tier_iq2_pure_npu", ModelFamilyGroup.tierLabelResNameFor(iq2))
 
-        val q2k = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b-q2k", RuntimeBackend.NPU_HEXAGON))
-        assertEquals("model_tier_q2k_fast", ModelFamilyGroup.tierLabelResNameFor(q2k))
+        val mix23 = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b-mix23", RuntimeBackend.NPU_HEXAGON))
+        assertEquals("model_tier_mix23_pure_npu", ModelFamilyGroup.tierLabelResNameFor(mix23))
 
-        val q3k = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b", RuntimeBackend.NPU_HEXAGON))
-        assertEquals("model_tier_q3k_balanced", ModelFamilyGroup.tierLabelResNameFor(q3k))
+        val iq3 = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b-iq3-nl-g16", RuntimeBackend.NPU_HEXAGON))
+        assertEquals("model_tier_iq3_pure_npu", ModelFamilyGroup.tierLabelResNameFor(iq3))
 
-        val q40 = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b-q40", RuntimeBackend.NPU_HEXAGON))
-        assertEquals("model_tier_q40_high", ModelFamilyGroup.tierLabelResNameFor(q40))
+        val iq4 = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b-iq4-nl", RuntimeBackend.NPU_HEXAGON))
+        assertEquals("model_tier_iq4_pure_npu", ModelFamilyGroup.tierLabelResNameFor(iq4))
+
+        val iq5 = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b-iq5-nl-g16", RuntimeBackend.NPU_HEXAGON))
+        assertEquals("model_tier_iq5_pure_npu", ModelFamilyGroup.tierLabelResNameFor(iq5))
 
         val mc5Q3k = requireNotNull(ModelInfo.findModelFor("minicpm5-15b-a2.5b-q3k-compact", RuntimeBackend.NPU_HEXAGON))
         assertEquals("model_tier_q3k_fast", ModelFamilyGroup.tierLabelResNameFor(mc5Q3k))
@@ -147,13 +156,21 @@ class ModelFamilyGroupTest {
 
         val qwen4Active = groups.first { it.familyId == "qwen4-35b-a3b" }
         assertFalse(qwen4Active.tiers.any { it.retired })
-        assertEquals(4, qwen4Active.tiers.size)
+        assertEquals(5, qwen4Active.tiers.size)
 
-        val qwen4Retired = groups.first { it.familyId == "retired:qwen4-35b-a3b-q4k" }
-        assertFalse(qwen4Retired.isMultiTier)
-        assertNull(qwen4Retired.backendBadge)
-        assertTrue(qwen4Retired.tiers.single().retired)
-        assertNull(ModelFamilyGroup.tierLabelResNameFor(qwen4Retired.tiers.single()))
+        for (retiredId in listOf(
+            "qwen4-35b-a3b-q2k",
+            "qwen4-35b-a3b",
+            "qwen4-35b-a3b-q40",
+            "qwen4-35b-a3b-gsq-rco-q3k",
+            "qwen4-35b-a3b-q4k",
+        )) {
+            val retiredGroup = groups.first { it.familyId == "retired:$retiredId" }
+            assertFalse(retiredGroup.isMultiTier)
+            assertNull(retiredGroup.backendBadge)
+            assertTrue(retiredGroup.tiers.single().retired)
+            assertNull(ModelFamilyGroup.tierLabelResNameFor(retiredGroup.tiers.single()))
+        }
     }
 
     @Test
@@ -162,72 +179,72 @@ class ModelFamilyGroupTest {
             ModelInfo.availableModelsFor(RuntimeBackend.NPU_HEXAGON).filter { !it.isImage }
         ).first { it.familyId == "qwen4-35b-a3b" }
 
-        // 6. Default fallback when no pin, no selection, nothing downloaded -> first tier (Q2_K)
+        // 6. Default fallback when no pin, no selection, nothing downloaded -> first tier (Pure-NPU IQ2)
         assertEquals(
-            "qwen4-35b-a3b-q2k",
+            "qwen4-35b-a3b-iq2-nl-g16",
             ModelFamilyGroup.resolveActiveTier(qwen4, null, "other-model", emptyMap()).id
         )
 
         // 5. Downloaded (READY or UPDATE_AVAILABLE) beats default
         val downloadedStates = mapOf(
-            "qwen4-35b-a3b-q40" to ModelRowUi(state = ModelRowState.READY),
+            "qwen4-35b-a3b-iq4-nl" to ModelRowUi(state = ModelRowState.READY),
         )
         assertEquals(
-            "qwen4-35b-a3b-q40",
+            "qwen4-35b-a3b-iq4-nl",
             ModelFamilyGroup.resolveActiveTier(qwen4, null, "other-model", downloadedStates).id
         )
 
         val updateStates = mapOf(
-            "qwen4-35b-a3b-gsq-rco-q3k" to ModelRowUi(state = ModelRowState.UPDATE_AVAILABLE),
+            "qwen4-35b-a3b-iq5-nl-g16" to ModelRowUi(state = ModelRowState.UPDATE_AVAILABLE),
         )
         assertEquals(
-            "qwen4-35b-a3b-gsq-rco-q3k",
+            "qwen4-35b-a3b-iq5-nl-g16",
             ModelFamilyGroup.resolveActiveTier(qwen4, null, "other-model", updateStates).id
         )
 
         // 4. Running tier beats READY tier
         val runningStates = mapOf(
-            "qwen4-35b-a3b-q2k" to ModelRowUi(state = ModelRowState.READY),
-            "qwen4-35b-a3b-q40" to ModelRowUi(state = ModelRowState.READY, running = true),
+            "qwen4-35b-a3b-iq2-nl-g16" to ModelRowUi(state = ModelRowState.READY),
+            "qwen4-35b-a3b-iq4-nl" to ModelRowUi(state = ModelRowState.READY, running = true),
         )
         assertEquals(
-            "qwen4-35b-a3b-q40",
+            "qwen4-35b-a3b-iq4-nl",
             ModelFamilyGroup.resolveActiveTier(qwen4, null, "other-model", runningStates).id
         )
 
         // 3. DOWNLOADING tier beats running tier
         val downloadingStates = runningStates + (
-            "qwen4-35b-a3b-gsq-rco-q3k" to ModelRowUi(state = ModelRowState.DOWNLOADING, fraction = 0.42f)
+            "qwen4-35b-a3b-iq5-nl-g16" to ModelRowUi(state = ModelRowState.DOWNLOADING, fraction = 0.42f)
         )
         assertEquals(
-            "qwen4-35b-a3b-gsq-rco-q3k",
+            "qwen4-35b-a3b-iq5-nl-g16",
             ModelFamilyGroup.resolveActiveTier(qwen4, null, "other-model", downloadingStates).id
         )
 
         // 2. Selected model beats DOWNLOADING tier
         assertEquals(
-            "qwen4-35b-a3b",
-            ModelFamilyGroup.resolveActiveTier(qwen4, null, "qwen4-35b-a3b", downloadingStates).id
+            "qwen4-35b-a3b-mix23",
+            ModelFamilyGroup.resolveActiveTier(qwen4, null, "qwen4-35b-a3b-mix23", downloadingStates).id
         )
 
         // 1. Explicit user pin beats selected model
         assertEquals(
-            "qwen4-35b-a3b-q2k",
+            "qwen4-35b-a3b-iq2-nl-g16",
             ModelFamilyGroup.resolveActiveTier(
                 qwen4,
-                pinnedTierId = "qwen4-35b-a3b-q2k",
-                selectedModelId = "qwen4-35b-a3b",
+                pinnedTierId = "qwen4-35b-a3b-iq2-nl-g16",
+                selectedModelId = "qwen4-35b-a3b-mix23",
                 states = downloadingStates,
             ).id
         )
 
         // Stale pin (id not in family) cleanly falls through to selected model
         assertEquals(
-            "qwen4-35b-a3b",
+            "qwen4-35b-a3b-mix23",
             ModelFamilyGroup.resolveActiveTier(
                 qwen4,
                 pinnedTierId = "nonexistent-tier",
-                selectedModelId = "qwen4-35b-a3b",
+                selectedModelId = "qwen4-35b-a3b-mix23",
                 states = downloadingStates,
             ).id
         )

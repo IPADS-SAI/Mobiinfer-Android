@@ -232,4 +232,51 @@ inline ggml_hexagon_poll_result ggml_hexagon_run_poll_loop(
     return res;
 }
 
+// Recovery action for a process-global ggml_hexagon_session when a backend
+// finishes teardown or a new backend/buffer/event/borrow requests the session.
+//
+// Invariants:
+//   - While any ggml_backend handle is still alive (live_backends > 0), a
+//     non-fatal DSP op error MUST stay sticky across graph splits of that
+//     context so no downstream split consumes corrupt outputs (PR #469).
+//   - Once the last backend handle is freed (live_backends == 0), a non-fatal
+//     error can be safely drained and cleared so a subsequent model/context
+//     reload (e.g. switching 8K/16K -> 4K after a failed turn) works cleanly.
+//   - A fatal DSP/FastRPC error (SSR, broken transport, watchdog timeout) can
+//     only destroy and recreate the session once ALL external references
+//     (live_backends, live_buffers, live_events, live_borrows) have reached
+//     zero AND all Hexagon device contexts are quiescent (preventing any
+//     cross-device cloned-buffer or peer UAF); otherwise fail closed.
+enum class ggml_hexagon_session_recovery_action {
+    none = 0,
+    keep_sticky_active,
+    drain_and_clear_error,
+    recreate_session,
+    keep_fatal_referenced,
+};
+
+inline ggml_hexagon_session_recovery_action ggml_hexagon_plan_session_recovery(
+        bool     has_nonfatal_error,
+        bool     dsp_fatal,
+        uint32_t live_backends,
+        uint32_t live_buffers,
+        uint32_t live_events,
+        uint32_t live_borrows          = 0,
+        bool     all_devices_quiescent = true) {
+    if (!has_nonfatal_error && !dsp_fatal) {
+        return ggml_hexagon_session_recovery_action::none;
+    }
+    if (dsp_fatal) {
+        if (all_devices_quiescent &&
+            live_backends == 0 && live_buffers == 0 && live_events == 0 && live_borrows == 0) {
+            return ggml_hexagon_session_recovery_action::recreate_session;
+        }
+        return ggml_hexagon_session_recovery_action::keep_fatal_referenced;
+    }
+    if (live_backends > 0) {
+        return ggml_hexagon_session_recovery_action::keep_sticky_active;
+    }
+    return ggml_hexagon_session_recovery_action::drain_and_clear_error;
+}
+
 #endif // GGML_HEXAGON_WAIT_H

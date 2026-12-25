@@ -144,6 +144,7 @@ struct PressureSyncRequest {
 struct PressureSyncResult {
     int64_t        delta_bytes = 0;
     MoeWindowStats stats{};
+    bool           busy        = false;
 };
 
 // Encapsulates the decode-owner pressure hand-off state, app cache/files dirs,
@@ -169,10 +170,12 @@ public:
                          int64_t requested_at_ms);
     bool wait_sync(uint64_t seq, int32_t timeout_ms,
                    int64_t * out_delta_bytes,
-                   MoeWindowStats * out_stats);
+                   MoeWindowStats * out_stats,
+                   bool * out_busy = nullptr);
 
     // Executed EXCLUSIVELY on server_context's sole owner thread (impl->worker).
-    int worker_step(llama_context * ctx);
+    // `all_slots_idle` indicates whether every server slot is currently idle.
+    int worker_step(llama_context * ctx, bool all_slots_idle = true);
 
     void kick_progressive_boot() {
         progressive_boot_kick_.store(true, std::memory_order_release);

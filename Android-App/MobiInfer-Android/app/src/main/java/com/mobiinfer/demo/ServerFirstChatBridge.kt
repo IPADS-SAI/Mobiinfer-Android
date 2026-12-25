@@ -1,5 +1,6 @@
 package com.mobiinfer.demo
 
+import com.mobiinfer.demo.diagnostics.ServerRequestDiagnostics
 import com.mobiinfer.demo.imagegen.ImageTool
 
 /**
@@ -307,6 +308,9 @@ internal class ServerFirstChatBridge {
         val truncationReason: TruncationReason = TruncationReason.NONE,
         val totalContextTokens: Int = 0,
         val contextLimit: Int = 0,
+        val cachedTokens: Int = 0,
+        val promptTokensTotal: Int = prefillTokens + cachedTokens,
+        val diagnostics: ServerRequestDiagnostics? = null,
     ) {
         val truncated: Boolean
             get() = truncationReason != TruncationReason.NONE
@@ -662,15 +666,26 @@ internal class ServerFirstChatBridge {
             contextLimit: Int = 0,
         ): TurnPerformanceMetrics {
             val timings = completed.timings
+            val cachedTokens = timings?.cacheN?.takeIf { it >= 0 }
+                ?: completed.usage?.cachedTokens?.coerceAtLeast(0)
+                ?: completed.diagnostics?.cachedTokens?.coerceAtLeast(0)
+                ?: 0
             val prefillTokens = timings?.promptN?.takeIf { it > 0 }
-                ?: completed.usage?.promptTokens ?: 0
+                ?: completed.diagnostics?.evalTokens?.takeIf { it > 0 }
+                ?: completed.usage?.promptTokens?.let { (it - cachedTokens).coerceAtLeast(0) }
+                ?: 0
+            val promptTokensTotal = maxOf(
+                completed.usage?.promptTokens?.coerceAtLeast(0) ?: 0,
+                completed.diagnostics?.promptTokensTotal?.coerceAtLeast(0) ?: 0,
+                cachedTokens + prefillTokens,
+            )
             val decodeTokens = timings?.predictedN?.takeIf { it > 0 }
                 ?: completed.usage?.completionTokens ?: 0
             val prefillMs = timings?.promptMs?.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
             val decodeMs = timings?.predictedMs?.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
             val visionMs = timings?.visionEncodeMs?.takeIf { it.isFinite() && it > 0.0 }
             val usageTotalTokens = completed.usage?.totalTokens ?: 0
-            val totalContextTokens = maxOf(usageTotalTokens, prefillTokens + decodeTokens)
+            val totalContextTokens = maxOf(usageTotalTokens, promptTokensTotal + decodeTokens)
             val truncationReason = classifyTruncationReason(
                 finishReason = completed.finishReason,
                 prefillTokens = prefillTokens,
@@ -688,6 +703,9 @@ internal class ServerFirstChatBridge {
                 truncationReason = truncationReason,
                 totalContextTokens = totalContextTokens,
                 contextLimit = contextLimit,
+                cachedTokens = cachedTokens,
+                promptTokensTotal = promptTokensTotal,
+                diagnostics = completed.diagnostics,
             )
         }
 

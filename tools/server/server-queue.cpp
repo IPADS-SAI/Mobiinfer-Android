@@ -119,6 +119,7 @@ void server_queue::wait_until_no_sleep() {
 void server_queue::terminate() {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     running = false;
+    terminated = true;
     condition_tasks.notify_all();
 }
 
@@ -155,8 +156,14 @@ bool server_queue::wait_interruptible(int64_t duration_ms) {
 }
 
 void server_queue::start_loop(int64_t idle_sleep_ms) {
-    running = true;
-    time_last_task = ggml_time_ms();
+    {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        if (terminated) {
+            return;
+        }
+        running = true;
+        time_last_task = ggml_time_ms();
+    }
 
     constexpr auto max_wait_time = std::chrono::seconds(1);
     auto should_sleep = [&]() -> bool {

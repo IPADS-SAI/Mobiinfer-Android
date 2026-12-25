@@ -147,6 +147,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     help="keep intermediate experts-raw/ directory after packing")
     ap.add_argument("--skip-verify", action="store_true",
                     help="skip byte-for-byte verification of extracted raw experts")
+    ap.add_argument("--basename-source", action="store_true",
+                    help="pass --basename-source to pack_hexagon.py so manifest.json stores basenames only")
     args = ap.parse_args(argv)
 
     model_path = args.model.expanduser().resolve()
@@ -237,6 +239,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         pack_argv.append("--compact-q3k")
     if args.expert_order is not None:
         pack_argv += ["--expert-order", str(args.expert_order)]
+    if args.basename_source:
+        pack_argv.append("--basename-source")
     print("[4/4] Packing experts for Hexagon HTP ...", flush=True)
     pack_tool.main(pack_argv)
 

@@ -5,9 +5,9 @@
   "base_tree": "602498e78d1b02dc6cbaf634ed1fe3e4acf9b819",
   "compat_patch_count": 5,
   "compat_tree": "55d525b7ef347ac7d739548d36bcb9c8cf25e659",
-  "source_tree": "c3209939562fe680887b49f19289f6cdbba6eda1",
+  "source_tree": "9b12aca6ecf275d97890edfd7074b7f833e6aad2",
   "series_file": "series",
-  "series_sha256": "511040a310985fbf217ffe6b0f116bf1b6ae5d54280d5c9538824b69d03fb379",
+  "series_sha256": "89b6065d518760023618802d5c1f61ef88813b689977fae929a591f67298c89e",
   "patches": [
     {
       "name": "10-ggml-core.patch",
@@ -56,6 +56,14 @@
     {
       "name": "96-sdcpp-config-isolation-and-abi.patch",
       "sha256": "99c6875e815edf87bd17b84eeb03897924de2655d6f987b735e674d1fde223a4"
+    },
+    {
+      "name": "97-hexagon-imagegen-kernels.patch",
+      "sha256": "35be450e27e55dfa213695ce1aaf4e1f2623d868668f643a5e9a720b1336c3bf"
+    },
+    {
+      "name": "98-sdcpp-runtime-prefetch-and-cache.patch",
+      "sha256": "f2c3a34d0a079058d2ba5e66778976d5d1ce8d7870accfb5cc9f3b44c3654414"
     }
   ],
   "features": {

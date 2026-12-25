@@ -42,6 +42,9 @@ import com.google.android.material.progressindicator.LinearProgressIndicator
 import com.google.android.material.textfield.TextInputEditText
 import com.mobiinfer.demo.imagegen.ImageTool
 import com.mobiinfer.demo.imagegen.SystemPrompts
+import com.mobiinfer.demo.tools.AgentToolsCoordinator
+import com.mobiinfer.demo.tools.AgentToolsEngine
+import com.mobiinfer.demo.tools.AgentToolsProtocol
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -157,6 +160,9 @@ class MainActivity : AppCompatActivity() {
     // Whether the resident chat model was loaded with the generate_image tool
     // in its system prompt; null while no model is loaded.
     private var lastSystemPromptHadImageTool: Boolean? = null
+    // Secret-free fingerprint of active opt-in agent tools applied to the
+    // resident system prompt ("" when all agent tools are OFF).
+    private var lastAgentToolsPromptFingerprint: String? = null
     private var contextRefreshJob: Job? = null
 
     private var isModelReady = false
@@ -231,6 +237,14 @@ class MainActivity : AppCompatActivity() {
     private val chatExportCoordinator: ChatExportCoordinator by lazy {
         ChatExportCoordinator(this)
     }
+
+    private val agentToolsCoordinatorDelegate = lazy {
+        AgentToolsCoordinator(
+            activity = this,
+            engineProvider = { if (::engine.isInitialized) engine else null },
+        )
+    }
+    private val agentToolsCoordinator: AgentToolsCoordinator by agentToolsCoordinatorDelegate
 
     private val documentAttachmentCoordinator: DocumentAttachmentCoordinator by lazy {
         DocumentAttachmentCoordinator(
@@ -720,6 +734,9 @@ class MainActivity : AppCompatActivity() {
         }
         chatAdapter.setOnStopClick {
             engine.cancelGeneration()
+            if (agentToolsCoordinatorDelegate.isInitialized() && agentToolsCoordinator.isAnyToolEnabled()) {
+                generationJob?.cancel()
+            }
             // A draw is not part of the llama stream: without this the stop
             // button left the image job running for its full minute.
             cancelImageJob()
@@ -1085,11 +1102,15 @@ class MainActivity : AppCompatActivity() {
                     }
                 )
                 val toolEnabled = LlamaEngine.isImageToolEnabled(applicationContext)
+                if (agentToolsCoordinator.isAnyToolEnabled()) {
+                    agentToolsCoordinator.syncAndDiscoverEnabledMcpServers()
+                }
+                val toolSchemas = agentToolsCoordinator.composeToolSchemasJson(toolEnabled)
                 if (turns.isEmpty()) {
                     val applied = engine.appliedSystemPrompt
                     val expected = expectedChatSystemPrompt()
                     if (applied != null && applied != expected) {
-                        engine.resetContextWithSystemPrompt(chatSystemPrompt(), toolEnabled)
+                        engine.resetContextWithSystemPrompt(chatSystemPrompt(), toolEnabled, toolSchemas)
                         CriticalLog.log("chat", "empty restore refreshed stale system prompt")
                     }
                     return@launch
@@ -1098,6 +1119,7 @@ class MainActivity : AppCompatActivity() {
                     turns = turns,
                     systemPrompt = chatSystemPrompt(),
                     toolEnabled = toolEnabled,
+                    toolSchemasOverride = toolSchemas,
                 )
                 withContext(Dispatchers.Main) { refreshConversationList() }
             } catch (e: CancellationException) {
@@ -1149,7 +1171,11 @@ class MainActivity : AppCompatActivity() {
                 prev?.join()
                 if (!engine.isReady) return@launch
                 val toolEnabled = LlamaEngine.isImageToolEnabled(applicationContext)
-                engine.resetContextWithSystemPrompt(chatSystemPrompt(), toolEnabled)
+                if (agentToolsCoordinator.isAnyToolEnabled()) {
+                    agentToolsCoordinator.syncAndDiscoverEnabledMcpServers()
+                }
+                val toolSchemas = agentToolsCoordinator.composeToolSchemasJson(toolEnabled)
+                engine.resetContextWithSystemPrompt(chatSystemPrompt(), toolEnabled, toolSchemas)
                 CriticalLog.log("chat", "context cleared and system prompt re-applied")
             } catch (e: CancellationException) {
                 throw e
@@ -1331,14 +1357,19 @@ class MainActivity : AppCompatActivity() {
      */
     private suspend fun applyChatSystemPrompt() {
         val toolEnabled = LlamaEngine.isImageToolEnabled(applicationContext)
+        if (agentToolsCoordinator.isAnyToolEnabled()) {
+            agentToolsCoordinator.syncAndDiscoverEnabledMcpServers()
+        }
         val template = engine.chatTemplate()
         val templateKnowsTools = SystemPrompts.templateSupportsTools(template)
+        val composedSchemas = agentToolsCoordinator.composeToolSchemasJson(toolEnabled)
         engine.setToolSchemas(
-            if (templateKnowsTools) SystemPrompts.toolSchemasJson(toolEnabled) else null
+            if (templateKnowsTools) composedSchemas else null
         )
         DebugLogBridge.dump(
             "system-prompt",
-            "templateKnowsTools=$templateKnowsTools toolEnabled=$toolEnabled\n--- template (head) ---\n" +
+            "templateKnowsTools=$templateKnowsTools toolEnabled=$toolEnabled " +
+                "agentTools=${agentToolsCoordinator.isAnyToolEnabled()}\n--- template (head) ---\n" +
                 template?.take(600)
         )
         engine.setSystemPrompt(chatSystemPrompt())
@@ -1346,14 +1377,16 @@ class MainActivity : AppCompatActivity() {
 
     private fun expectedChatSystemPrompt(): String {
         val ctx = applicationContext
-        return SystemPrompts.chatSystemMessage(
-            language = LocaleManager.currentLanguage(ctx),
+        val language = LocaleManager.currentLanguage(ctx)
+        val base = SystemPrompts.chatSystemMessage(
+            language = language,
             toolEnabled = LlamaEngine.isImageToolEnabled(ctx),
             defaultWidth = LlamaEngine.getImageGenWidth(ctx),
             defaultHeight = LlamaEngine.getImageGenHeight(ctx),
             defaultSteps = LlamaEngine.getImageGenSteps(ctx),
             defaultCfg = LlamaEngine.getImageGenCfg(ctx)
         )
+        return agentToolsCoordinator.composeSystemPrompt(base, language)
     }
 
     private fun chatSystemPrompt(): String {
@@ -1361,6 +1394,7 @@ class MainActivity : AppCompatActivity() {
         val locale = LocaleManager.currentLanguage(ctx).tag
         val toolEnabled = LlamaEngine.isImageToolEnabled(ctx)
         lastSystemPromptHadImageTool = toolEnabled
+        lastAgentToolsPromptFingerprint = agentToolsCoordinator.promptFingerprint()
         val prompt = expectedChatSystemPrompt()
         // The system prompt is the model's only source of truth about the
         // image tool; "it did not call the tool" is almost always this text
@@ -1372,8 +1406,9 @@ class MainActivity : AppCompatActivity() {
         CriticalLog.log(
             "chat",
             "system prompt built: locale=$locale toolEnabled=$toolEnabled " +
+                "agentTools=${agentToolsCoordinator.isAnyToolEnabled()} " +
                 "hasToolSection=${prompt.contains(ImageTool.NAME)} " +
-                "toolsJson=${SystemPrompts.toolSchemasJson(toolEnabled) != null} " +
+                "toolsJson=${agentToolsCoordinator.composeToolSchemasJson(toolEnabled) != null} " +
                 "chars=${prompt.length}"
         )
         return prompt
@@ -1553,6 +1588,7 @@ class MainActivity : AppCompatActivity() {
         )
         isModelReady = false
         lastSystemPromptHadImageTool = null
+        lastAgentToolsPromptFingerprint = null
         engine = LlamaEngine.getInstance(applicationContext)
         updateDmaPaceMode(resumed = isActivityResumed)
         observeEngineState()
@@ -1582,6 +1618,7 @@ class MainActivity : AppCompatActivity() {
                     is LlamaState.Initializing -> {
                         isModelReady = false
                         lastSystemPromptHadImageTool = null
+                        lastAgentToolsPromptFingerprint = null
                         enableInput(false)
                     }
                     is LlamaState.Initialized -> {
@@ -1953,6 +1990,18 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /** Updates the collapsible tool-activity chip on an assistant bubble. */
+    private fun updateAiToolActivity(id: Long, summary: String?, details: String?) {
+        val index = messages.indexOfFirst { it.id == id }
+        if (index < 0) return
+        val current = messages[index] as? ChatMessage.AiMessage ?: return
+        if (current.toolSummary == summary && current.toolDetails == details) return
+        messages[index] = current.copy(toolSummary = summary, toolDetails = details)
+        chatAdapter.submitList(messages.toList()) {
+            if (summary != null) followStreamingIfAtBottom()
+        }
+    }
+
     private fun refreshThinkButton() {
         val on = LlamaEngine.getEnableThinking(this)
         btnThink.isChecked = on
@@ -2120,9 +2169,13 @@ class MainActivity : AppCompatActivity() {
             engineState = if (::engine.isInitialized) engine.state.value else null,
         )
         val appliedTool = lastSystemPromptHadImageTool
-        val promptStaleForTool = includeToolPromptCheck &&
-            appliedTool != null &&
-            appliedTool != LlamaEngine.isImageToolEnabled(applicationContext)
+        val appliedAgentFingerprint = lastAgentToolsPromptFingerprint
+        val agentPromptStale = appliedAgentFingerprint != null &&
+            appliedAgentFingerprint != agentToolsCoordinator.promptFingerprint()
+        val promptStaleForTool = includeToolPromptCheck && (
+            (appliedTool != null && appliedTool != LlamaEngine.isImageToolEnabled(applicationContext)) ||
+                agentPromptStale
+            )
         CriticalLog.log(
             "chat",
             "canReuseLoadedChatModel: isModelReady=$isModelReady liveReady=$liveEngineReady reacquired=$reacquired " +
@@ -2863,7 +2916,11 @@ class MainActivity : AppCompatActivity() {
                 if (engine.appliedSystemPrompt != expected) {
                     try {
                         val toolEnabled = LlamaEngine.isImageToolEnabled(applicationContext)
-                        engine.resetContextWithSystemPrompt(chatSystemPrompt(), toolEnabled)
+                        if (agentToolsCoordinator.isAnyToolEnabled()) {
+                            agentToolsCoordinator.syncAndDiscoverEnabledMcpServers()
+                        }
+                        val toolSchemas = agentToolsCoordinator.composeToolSchemasJson(toolEnabled)
+                        engine.resetContextWithSystemPrompt(chatSystemPrompt(), toolEnabled, toolSchemas)
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
@@ -3045,8 +3102,8 @@ class MainActivity : AppCompatActivity() {
                     withContext(Dispatchers.Main) {
                         val index = messages.indexOfFirst { it.id == aiMsgId }
                         if (index >= 0) {
-                            messages[index] = ChatMessage.AiMessage(
-                                id = aiMsgId,
+                            val existing = messages[index] as? ChatMessage.AiMessage
+                            messages[index] = (existing ?: ChatMessage.AiMessage(id = aiMsgId, text = "")).copy(
                                 text = visible,
                                 isGenerating = true
                             )
@@ -3095,6 +3152,16 @@ class MainActivity : AppCompatActivity() {
                 // its lifecycle (it is cancelled when the screen goes away,
                 // which also cancels the image job through cancelActiveGeneration).
                 imageToolCoordinator.launchToolFlow(aiMsgId, call).join()
+            } else if (agentToolsCoordinator.isAnyToolEnabled()) {
+                val initialAgentCalls = AgentToolsProtocol.parseAgentToolCalls(fullResponse.toString())
+                if (initialAgentCalls.isNotEmpty()) {
+                    toolInvoked = true
+                    runAgentToolsFollowUpLoop(
+                        aiMsgId = aiMsgId,
+                        rawUserMessage = userMsg,
+                        initialModelOutput = fullResponse.toString(),
+                    )
+                }
             }
             if (!toolInvoked) {
                 // Any stray protocol text must never reach the screen.
@@ -3115,6 +3182,119 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /**
+     * Executes bounded optional Web Fetch / Web Search / MCP tool rounds for
+     * [aiMsgId], updating the bubble's collapsible tool chip and streaming each
+     * follow-up synthesis turn back into the same bubble.
+     */
+    private suspend fun runAgentToolsFollowUpLoop(
+        aiMsgId: Long,
+        rawUserMessage: String,
+        initialModelOutput: String,
+    ) {
+        withContext(Dispatchers.Main) {
+            enableInput(false)
+            chatAdapter.setActiveAiMessage(aiMsgId)
+            val idx = messages.indexOfFirst { it.id == aiMsgId }
+            if (idx >= 0) {
+                val cur = messages[idx] as? ChatMessage.AiMessage
+                if (cur != null) {
+                    messages[idx] = cur.copy(
+                        text = AgentToolsProtocol.stripToolCalls(initialModelOutput),
+                        isGenerating = true,
+                    )
+                    chatAdapter.submitList(messages.toList()) { followStreamingIfAtBottom() }
+                }
+            }
+        }
+
+        var latestVisibleText = AgentToolsProtocol.stripToolCalls(initialModelOutput)
+        try {
+            val outcome = agentToolsCoordinator.runToolLoop(
+                rawUserMessage = rawUserMessage,
+                initialModelOutput = initialModelOutput,
+                onStatusUpdate = { statusLabel ->
+                    withContext(Dispatchers.Main) {
+                        updateAiStatus(aiMsgId, statusLabel)
+                    }
+                },
+                onTraceUpdated = { summary, details ->
+                    withContext(Dispatchers.Main) {
+                        updateAiToolActivity(aiMsgId, summary, details)
+                    }
+                },
+                runFollowUpModelTurn = { followUpPrompt ->
+                    withContext(Dispatchers.Main) {
+                        updateAiStatus(aiMsgId, null)
+                    }
+                    if (!engine.isReady) {
+                        null
+                    } else {
+                        val roundRaw = StringBuilder()
+                        var followUpError: Throwable? = null
+                        engine.sendUserPrompt(followUpPrompt)
+                            .catch { err ->
+                                if (err is CancellationException) throw err
+                                followUpError = err
+                                withContext(Dispatchers.Main) {
+                                    Toast.makeText(
+                                        this@MainActivity,
+                                        formatStreamErrorMessage(err),
+                                        Toast.LENGTH_LONG,
+                                    ).show()
+                                }
+                            }
+                            .collect { token ->
+                                roundRaw.append(token)
+                                val visible = AgentToolsProtocol.stripToolCalls(roundRaw.toString())
+                                latestVisibleText = visible
+                                withContext(Dispatchers.Main) {
+                                    val idx = messages.indexOfFirst { it.id == aiMsgId }
+                                    if (idx >= 0) {
+                                        val cur = messages[idx] as? ChatMessage.AiMessage
+                                        if (cur != null) {
+                                            messages[idx] = cur.copy(text = visible, isGenerating = true)
+                                        }
+                                    }
+                                    chatAdapter.updateStreamingText(aiMsgId, visible)
+                                    followStreamingIfAtBottom()
+                                }
+                                persistDuringStreaming()
+                            }
+                        if (followUpError != null) null else roundRaw.toString()
+                    }
+                },
+            )
+            if (outcome is AgentToolsEngine.LoopOutcome.Completed) {
+                latestVisibleText = AgentToolsProtocol.stripToolCalls(outcome.finalRawOutput)
+            }
+        } finally {
+            withContext(NonCancellable + Dispatchers.Main) {
+                if (isDestroyed) return@withContext
+                val shouldFollowBottom = autoFollowStreaming
+                val idx = messages.indexOfFirst { it.id == aiMsgId }
+                if (idx >= 0) {
+                    val cur = messages[idx] as? ChatMessage.AiMessage
+                    if (cur != null) {
+                        messages[idx] = cur.copy(
+                            text = latestVisibleText,
+                            isGenerating = false,
+                            status = null,
+                        )
+                    }
+                }
+                chatAdapter.setGeneratingDone(aiMsgId)
+                chatAdapter.clearActiveAiMessage()
+                if (generationJob?.isActive != true && !isLoadingConversation && !isBusy()) {
+                    enableInput(true)
+                }
+                submitCompletedStreamList(shouldFollowBottom)
+                persistCurrentConversation()
+                refreshConversationList()
             }
         }
     }
@@ -3192,10 +3372,16 @@ class MainActivity : AppCompatActivity() {
             loadedModelId == LlamaEngine.getSelectedModel(applicationContext).id
         ) {
             val appliedTool = lastSystemPromptHadImageTool
-            if (appliedTool != null && appliedTool != LlamaEngine.isImageToolEnabled(applicationContext)) {
+            val appliedAgentFingerprint = lastAgentToolsPromptFingerprint
+            val imageToolChanged = appliedTool != null &&
+                appliedTool != LlamaEngine.isImageToolEnabled(applicationContext)
+            val agentToolsChanged = appliedAgentFingerprint != null &&
+                appliedAgentFingerprint != agentToolsCoordinator.promptFingerprint()
+            if (imageToolChanged || agentToolsChanged) {
                 lifecycleScope.launch {
                     runCatchingNonCancellation { engine.unloadModel() }
                     isModelReady = false
+                    lastAgentToolsPromptFingerprint = null
                     Toast.makeText(
                         this@MainActivity,
                         R.string.config_reload_for_prompt,
@@ -3377,6 +3563,9 @@ class MainActivity : AppCompatActivity() {
         updateKeepScreenOn(false)
         otaUpdateCoordinator.dismissDialogs()
         crashReportCoordinator.dismissDialogs()
+        if (agentToolsCoordinatorDelegate.isInitialized()) {
+            agentToolsCoordinator.onDestroy()
+        }
         xiaomiNpuNoticeDialog?.dismiss()
         xiaomiNpuNoticeDialog = null
         legacySnapdragonNoticeDialog?.dismiss()

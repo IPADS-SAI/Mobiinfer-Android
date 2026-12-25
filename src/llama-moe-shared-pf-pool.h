@@ -136,6 +136,76 @@ inline shared_pf_route_plan plan_shared_prefill_layer(
     return plan;
 }
 
+// Snapshot a layer's prior-chunk uint16 expert frequencies into a standalone
+// uint32 priority vector for lock-free handoff to prefill worker threads.
+// Returns an empty vector when the layer has no non-zero prior-chunk history.
+inline std::vector<uint32_t> snapshot_prev_chunk_priority(
+        const std::vector<uint16_t> & prev_freq, int32_t n_expert) {
+    std::vector<uint32_t> out;
+    if (n_expert <= 0 || prev_freq.size() != (size_t) n_expert) {
+        return out;
+    }
+    bool any_nonzero = false;
+    out.resize((size_t) n_expert);
+    for (int32_t e = 0; e < n_expert; ++e) {
+        const uint32_t f = prev_freq[(size_t) e];
+        out[(size_t) e] = f;
+        any_nonzero = any_nonzero || (f > 0u);
+    }
+    if (!any_nonzero) {
+        out.clear();
+    }
+    return out;
+}
+
+// Tail-chunk priority ranking and selective demotion of stale Decode residents.
+// Sorts `plan.in_place_hits` by descending `expert_priority` (deterministic
+// ascending expert_id tie-break) so reverse-order touch() lands the hottest hit
+// at MRU head. When `plan.delta_misses` (already ranked descending via
+// `rank_all_misses=true`) contains misses that strictly outrank the lowest-
+// priority residents beyond `free_evict_budget`, pops those stale residents
+// into `demoted_hits_out` (preserving each expert's original Decode `target_slot`
+// so the caller can keep un-evicted hits in-place or RAM->RAM copy evicted hits
+// into delta chunks before eviction overwrites the Decode slot).
+inline size_t apply_shared_pf_tail_demotion(
+        shared_pf_route_plan & plan,
+        int32_t backed_dec_cache,
+        const std::vector<uint32_t> * expert_priority,
+        std::vector<shared_pf_placement> & demoted_hits_out) {
+    demoted_hits_out.clear();
+    if (expert_priority == nullptr || plan.in_place_hits.empty()) {
+        return 0;
+    }
+    auto prio_of = [expert_priority](int32_t e) -> uint32_t {
+        return (e >= 0 && (size_t) e < expert_priority->size()) ? (*expert_priority)[(size_t) e] : 0u;
+    };
+    std::sort(plan.in_place_hits.begin(), plan.in_place_hits.end(),
+              [&](const shared_pf_placement & a, const shared_pf_placement & b) {
+                  const uint32_t pa = prio_of(a.expert);
+                  const uint32_t pb = prio_of(b.expert);
+                  if (pa != pb) return pa > pb;
+                  return a.expert < b.expert;
+              });
+    if (plan.delta_misses.empty() || backed_dec_cache <= 0) {
+        return 0;
+    }
+    const int32_t free_evict_budget = std::max<int32_t>(
+        0, backed_dec_cache - (int32_t) plan.in_place_hits.size() - (int32_t) plan.cold_dec_fills.size());
+    const size_t orig_dm_size = plan.delta_misses.size();
+    size_t dm_idx = (size_t) free_evict_budget;
+    while (dm_idx < orig_dm_size && !plan.in_place_hits.empty()) {
+        const uint32_t miss_prio = prio_of(plan.delta_misses[dm_idx].expert);
+        const uint32_t hit_prio  = prio_of(plan.in_place_hits.back().expert);
+        if (miss_prio <= hit_prio) {
+            break;
+        }
+        demoted_hits_out.push_back(plan.in_place_hits.back());
+        plan.in_place_hits.pop_back();
+        ++dm_idx;
+    }
+    return demoted_hits_out.size();
+}
+
 // Initialize a per-family (fd, byte_offset) wide chunk route table.
 // In stub_mode (1-slot prefill bank), unpopulated entries MUST use fd=-2, off=-1
 // so ALL logical slots 0..n_slots-1 (including slot 0!) fail closed on the DSP
