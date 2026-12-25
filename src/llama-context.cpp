@@ -5382,6 +5382,9 @@ llm_graph_params llama_context::graph_params(
         /*.dspine_qsa_fa_mode      =*/ dspine_step_state.qsa_fa_mode,
         /*.dspine_qsa_rot_k_n      =*/ dspine_step_state.qsa_rot_k_n,
         /*.dspine_qsa_rot_v_n      =*/ dspine_step_state.qsa_rot_v_n,
+        /*.dspine_tgt_kv_gen       =*/ dspine_step_state.tgt_kv_gen,
+        /*.dspine_tgt_recr_gen     =*/ dspine_step_state.tgt_recr_gen,
+        /*.dspine_tgt_kv_alloc     =*/ dspine_step_state.tgt_kv_alloc,
         /*.dspine_has_core_cache   =*/ dspine_step_state.t_lm_core != nullptr && dspine_step_state.t_emb_core_t != nullptr,
         /*.dspine_has_tok_embd_dev =*/ dspine_step_state.t_tok_embd_dev != nullptr,
         /*.dspine_use_host_embd    =*/ dspine_step_state.use_host_embd,
@@ -5907,6 +5910,18 @@ public:
                     }
 
                     if (org0->view_src != org1->view_src || org0->view_offs != org1->view_offs) {
+                        need_alloc = true;
+                        break;
+                    }
+
+                    // release_buffers() + ensure_buffers() frees and reallocates the backing
+                    // buffer while reusing the same ggml_tensor* struct in entry.ctx.
+                    // Verify live buffer & data pointers so cached views never UAF freed memory.
+                    const auto * src1 = org1->view_src;
+                    const void * expected_data = (src1 && src1->data)
+                        ? (const void *) ((const char *) src1->data + org1->view_offs)
+                        : nullptr;
+                    if (org0->buffer != (src1 ? src1->buffer : nullptr) || org0->data != expected_data) {
                         need_alloc = true;
                         break;
                     }
@@ -8216,6 +8231,34 @@ const int32_t * llama_get_qsa_topk_ith(llama_context * ctx, uint32_t lid, int32_
     }
     ctx->synchronize();
     return ctx->get_qsa_topk_ith(lid, i, out_width);
+}
+
+void llama_context::get_kv_attn_rot_dims(int32_t * out_rot_k, int32_t * out_rot_v) const {
+    int32_t rk = 0;
+    int32_t rv = 0;
+    if (const llama_kv_cache * attn_kv = get_attn_kv_cache()) {
+        rk = std::max<int32_t>(0, attn_kv->get_attn_rot_k_n());
+        rv = std::max<int32_t>(0, attn_kv->get_attn_rot_v_n());
+    }
+    if (out_rot_k != nullptr) {
+        *out_rot_k = rk;
+    }
+    if (out_rot_v != nullptr) {
+        *out_rot_v = rv;
+    }
+}
+
+void llama_kv_attn_rot_dims(const llama_context * ctx, int32_t * out_rot_k, int32_t * out_rot_v) {
+    if (ctx != nullptr) {
+        ctx->get_kv_attn_rot_dims(out_rot_k, out_rot_v);
+        return;
+    }
+    if (out_rot_k != nullptr) {
+        *out_rot_k = 0;
+    }
+    if (out_rot_v != nullptr) {
+        *out_rot_v = 0;
+    }
 }
 
 void llama_sched_reserve(llama_context * ctx) {
