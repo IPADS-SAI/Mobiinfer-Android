@@ -5972,6 +5972,10 @@ void common_speculative_draft(common_speculative * spec) {
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
             auto & dp = dparams[seq_id];
+            if (!dp.drafting || dp.result == nullptr) {
+                dp.drafting = false;
+                continue;
+            }
 
             auto & result = *dp.result;
 

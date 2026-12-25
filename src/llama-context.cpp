@@ -5385,6 +5385,7 @@ llm_graph_params llama_context::graph_params(
         /*.dspine_tgt_kv_gen       =*/ dspine_step_state.tgt_kv_gen,
         /*.dspine_tgt_recr_gen     =*/ dspine_step_state.tgt_recr_gen,
         /*.dspine_tgt_kv_alloc     =*/ dspine_step_state.tgt_kv_alloc,
+        /*.dspine_tgt_kv_n_stream  =*/ dspine_step_state.tgt_kv_n_stream,
         /*.dspine_has_core_cache   =*/ dspine_step_state.t_lm_core != nullptr && dspine_step_state.t_emb_core_t != nullptr,
         /*.dspine_has_tok_embd_dev =*/ dspine_step_state.t_tok_embd_dev != nullptr,
         /*.dspine_use_host_embd    =*/ dspine_step_state.use_host_embd,

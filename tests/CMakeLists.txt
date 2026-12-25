@@ -941,6 +941,18 @@ if (UNIX AND LLAMA_BUILD_SERVER AND LLAMA_BUILD_TOOLS AND (NOT WIN32 OR NOT BUIL
     llama_test(test-server-e2e-smoke)
     set_tests_properties(test-server-e2e-smoke PROPERTIES TIMEOUT 30)
 
+    add_executable(test-dspine-multiseq
+        test-dspine-multiseq.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server/server-http.cpp)
+    target_compile_features(test-dspine-multiseq PRIVATE cxx_std_17)
+    target_compile_definitions(test-dspine-multiseq PRIVATE LLAMA_HTTP_NO_UI)
+    target_include_directories(test-dspine-multiseq PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server
+        ${CMAKE_CURRENT_SOURCE_DIR}/../vendor)
+    target_link_libraries(test-dspine-multiseq PRIVATE server-context llama llama-common cpp-httplib Threads::Threads)
+    llama_test(test-dspine-multiseq)
+    set_tests_properties(test-dspine-multiseq PROPERTIES TIMEOUT 240)
+
     add_executable(test-server-http-stop
         test-server-http-stop.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server/server-http.cpp)

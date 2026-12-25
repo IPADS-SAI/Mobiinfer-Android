@@ -72,9 +72,10 @@ struct llama_dspine_step_state {
     int32_t      qsa_fa_mode   = 1;
     int32_t      qsa_rot_k_n   = 0;
     int32_t      qsa_rot_v_n   = 0;
-    uint64_t     tgt_kv_gen    = 0;
-    uint64_t     tgt_recr_gen  = 0;
-    uint32_t     tgt_kv_alloc  = 0;
+    uint64_t     tgt_kv_gen      = 0;
+    uint64_t     tgt_recr_gen    = 0;
+    uint32_t     tgt_kv_alloc    = 0;
+    uint32_t     tgt_kv_n_stream = 0;
 
     // Persistent QSA Hadamard rotation matrices staged once on draft layer-0 backend
     // (0 bytes when target KV cache has attn_rot_k == false && attn_rot_v == false)
