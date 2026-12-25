@@ -13,9 +13,11 @@ class PrefillProgressAndLongContextTest {
         val modelsById = ModelInfo.AVAILABLE_MODELS.associateBy { it.id }
 
         val ultraLongIds = listOf(
-            "qwen4-35b-a3b-q2k",
-            "qwen4-35b-a3b",
-            "qwen4-35b-a3b-q40",
+            "qwen4-35b-a3b-iq2-nl-g16",
+            "qwen4-35b-a3b-mix23",
+            "qwen4-35b-a3b-iq3-nl-g16",
+            "qwen4-35b-a3b-iq4-nl",
+            "qwen4-35b-a3b-iq5-nl-g16",
             "qwen35-35b-a3b",
             "qwen35-35b-a3b-q2k",
             "qwen35-35b-a3b-q3km"
@@ -149,7 +151,13 @@ class PrefillProgressAndLongContextTest {
     fun qwen4UnlocksExperimental1mStreamingWhileQwen35Stays128kAndRamTiersGateSafely() {
         val modelsById = ModelInfo.AVAILABLE_MODELS.associateBy { it.id }
 
-        val qwen4Ids = listOf("qwen4-35b-a3b-q2k", "qwen4-35b-a3b", "qwen4-35b-a3b-q40")
+        val qwen4Ids = listOf(
+            "qwen4-35b-a3b-iq2-nl-g16",
+            "qwen4-35b-a3b-mix23",
+            "qwen4-35b-a3b-iq3-nl-g16",
+            "qwen4-35b-a3b-iq4-nl",
+            "qwen4-35b-a3b-iq5-nl-g16",
+        )
         for (id in qwen4Ids) {
             val m = requireNotNull(modelsById[id]) { "Missing model $id" }
             assertTrue("$id should unlock streaming 1M context", ModelPrefsStore.supportsStreamingMillionContext(m))
@@ -219,7 +227,15 @@ class PrefillProgressAndLongContextTest {
         val modelsById = ModelInfo.AVAILABLE_MODELS.associateBy { it.id }
 
         // Hybrid GDN Qwen4 / Qwen3.5 unlock up to 32K on low_vmem (v73/v75), preventing 128K-1M OOM.
-        for (id in listOf("qwen4-35b-a3b-q2k", "qwen4-35b-a3b", "qwen4-35b-a3b-q40", "qwen35-35b-a3b", "qwen35-35b-a3b-q2k")) {
+        for (id in listOf(
+            "qwen4-35b-a3b-iq2-nl-g16",
+            "qwen4-35b-a3b-mix23",
+            "qwen4-35b-a3b-iq3-nl-g16",
+            "qwen4-35b-a3b-iq4-nl",
+            "qwen4-35b-a3b-iq5-nl-g16",
+            "qwen35-35b-a3b",
+            "qwen35-35b-a3b-q2k",
+        )) {
             val m = requireNotNull(modelsById[id]) { "Missing model $id" }
             assertEquals(32_768, ModelPrefsStore.effectiveMaxContextSizeFor(m, 16_000L, lowVmem = true))
             assertEquals(32_768, ModelPrefsStore.effectiveMaxContextSizeFor(m, 12_000L, lowVmem = true))

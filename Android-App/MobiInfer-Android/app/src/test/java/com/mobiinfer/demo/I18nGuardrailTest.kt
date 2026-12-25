@@ -44,6 +44,25 @@ class I18nGuardrailTest {
         return map to duplicates
     }
 
+    private fun parseStringsBucket(bucketDir: File): Pair<LinkedHashMap<String, String>, List<String>> {
+        val xmlFiles = bucketDir.listFiles()
+            .orEmpty()
+            .filter { it.isFile && it.name.startsWith("strings") && it.extension == "xml" }
+            .sortedBy { it.name }
+        assertTrue("Missing strings*.xml in ${bucketDir.name}", xmlFiles.isNotEmpty())
+        val map = LinkedHashMap<String, String>()
+        val duplicates = mutableListOf<String>()
+        for (file in xmlFiles) {
+            val (fileMap, fileDups) = parseStringsXml(file)
+            duplicates += fileDups
+            for ((k, v) in fileMap) {
+                if (map.containsKey(k)) duplicates += k
+                map[k] = v
+            }
+        }
+        return map to duplicates
+    }
+
     /**
      * Parses format placeholders into a map of `1-based argument index -> conversion`
      * (normalizing float variants `f`/`e`/`g` as `f` and integer variants as `d`).
@@ -82,7 +101,7 @@ class I18nGuardrailTest {
 
     @Test
     fun traditionalChineseDoesNotConfuseMemoryOperationsWithUninstalling() {
-        val strings = parseStringsXml(File(mainDir(), "res/values-b+zh+Hant/strings.xml")).first
+        val strings = parseStringsBucket(File(mainDir(), "res/values-b+zh+Hant")).first
         for (key in listOf("status_unloading", "tool_unloading_model", "context_size_streaming_experimental_hint")) {
             assertFalse(key, strings.getValue(key).contains("解除安裝"))
         }
@@ -99,26 +118,26 @@ class I18nGuardrailTest {
         )
 
         val buckets = listOf(
-            "values/strings.xml",
-            "values-zh/strings.xml",
-            "values-b+zh+Hant/strings.xml",
-            "values-de/strings.xml",
+            "values",
+            "values-zh",
+            "values-b+zh+Hant",
+            "values-de",
         )
         val parsed = LinkedHashMap<String, LinkedHashMap<String, String>>()
         for (rel in buckets) {
-            val file = File(resDir, rel)
-            assertTrue("Missing $rel", file.isFile)
-            val (map, dups) = parseStringsXml(file)
+            val dir = File(resDir, rel)
+            assertTrue("Missing $rel", dir.isDirectory)
+            val (map, dups) = parseStringsBucket(dir)
             assertEquals("Duplicate keys in $rel", emptyList<String>(), dups)
             parsed[rel] = map
         }
 
-        assertEquals("选择语言", parsed.getValue("values-zh/strings.xml")["language_picker_title"])
-        assertEquals("選擇語言", parsed.getValue("values-b+zh+Hant/strings.xml")["language_picker_title"])
+        assertEquals("选择语言", parsed.getValue("values-zh")["language_picker_title"])
+        assertEquals("選擇語言", parsed.getValue("values-b+zh+Hant")["language_picker_title"])
 
-        val enKeys = parsed.getValue("values/strings.xml").keys
+        val enKeys = parsed.getValue("values").keys
         for ((rel, map) in parsed) {
-            if (rel == "values/strings.xml") continue
+            if (rel == "values") continue
             assertEquals("$rel missing keys from values/", emptySet<String>(), enKeys - map.keys)
             assertEquals("$rel has extra keys not in values/", emptySet<String>(), map.keys - enKeys)
         }
@@ -127,10 +146,10 @@ class I18nGuardrailTest {
     @Test
     fun indexedFormatPlaceholdersMatchAcrossAllLocales() {
         val resDir = File(mainDir(), "res")
-        val en = parseStringsXml(File(resDir, "values/strings.xml")).first
-        val zh = parseStringsXml(File(resDir, "values-zh/strings.xml")).first
-        val zhHant = parseStringsXml(File(resDir, "values-b+zh+Hant/strings.xml")).first
-        val de = parseStringsXml(File(resDir, "values-de/strings.xml")).first
+        val en = parseStringsBucket(File(resDir, "values")).first
+        val zh = parseStringsBucket(File(resDir, "values-zh")).first
+        val zhHant = parseStringsBucket(File(resDir, "values-b+zh+Hant")).first
+        val de = parseStringsBucket(File(resDir, "values-de")).first
 
         val mismatches = mutableListOf<String>()
         val unindexedMultiArg = mutableListOf<String>()
@@ -158,12 +177,12 @@ class I18nGuardrailTest {
     @Test
     fun nonChineseStringResourcesAndLayoutsContainNoCjkCharacters() {
         val resDir = File(mainDir(), "res")
-        for (relPath in listOf("values/strings.xml", "values-de/strings.xml")) {
-            val (strings, _) = parseStringsXml(File(resDir, relPath))
+        for (bucket in listOf("values", "values-de")) {
+            val (strings, _) = parseStringsBucket(File(resDir, bucket))
             val leaks = strings.entries
                 .filter { (_, v) -> cjkRegex.containsMatchIn(v) }
                 .map { (k, v) -> "$k=${v.take(40)}" }
-            assertEquals("Unexpected CJK characters in $relPath", emptyList<String>(), leaks)
+            assertEquals("Unexpected CJK characters in $bucket/", emptyList<String>(), leaks)
         }
 
         val layoutCjkLeaks = mutableListOf<String>()
@@ -231,12 +250,12 @@ class I18nGuardrailTest {
 
     @Test
     fun everyCatalogModelAndTierKeyMapsToExactCompileTimeStringResource() {
-        val en = parseStringsXml(File(mainDir(), "res/values/strings.xml")).first
+        val en = parseStringsBucket(File(mainDir(), "res/values")).first
         val rStringClass = R.string::class.java
 
         for (key in ModelDescriptionKey.entries) {
             assertTrue(
-                "ModelDescriptionKey.$key (${key.resName}) missing from values/strings.xml",
+                "ModelDescriptionKey.$key (${key.resName}) missing from values/strings*.xml",
                 en.containsKey(key.resName),
             )
             val expectedId = rStringClass.getField(key.resName).getInt(null)
@@ -248,7 +267,7 @@ class I18nGuardrailTest {
         }
         for (key in ModelTierLabelKey.entries) {
             assertTrue(
-                "ModelTierLabelKey.$key (${key.resName}) missing from values/strings.xml",
+                "ModelTierLabelKey.$key (${key.resName}) missing from values/strings*.xml",
                 en.containsKey(key.resName),
             )
             val expectedId = rStringClass.getField(key.resName).getInt(null)
