@@ -548,7 +548,7 @@
 <string name="image_param_width">Breite (px)</string>
 <string name="image_param_height">Höhe (px)</string>
 <string name="tool_restoring_context">Der Chatverlauf wird wiederhergestellt…</string>
-<string name="image_param_seed_box">0–9999; leer lassen ergibt jedes Mal einen neuen Seed</string>
+<string name="image_param_seed_box">0–4294967295; leer lassen ergibt jedes Mal einen neuen Seed</string>
 <string name="tool_generating_image_short">Das Bild wird generiert…</string>
 <string name="tool_loading_image_model">Das Bildmodell wird geladen…</string>
 <string name="check_updates">Auf Updates prüfen</string>

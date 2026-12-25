@@ -1825,12 +1825,16 @@ class ModelManagerActivity : AppCompatActivity() {
         // Seed: empty field means "random every time" (-1). A number pins the
         // sampler so the same prompt reproduces the same picture.
         val seed = findViewById<TextInputEditText>(R.id.et_image_seed)
-        // Four digits: the input filter keeps stray characters out and the
-        // range check stops a value that would not fit the field.
-        seed.filters = arrayOf(
-            android.text.InputFilter.LengthFilter(4),
-            android.text.method.DigitsKeyListener.getInstance("0123456789")
-        )
+        // Validate the whole edit. A length filter can silently pin a truncated paste.
+        seed.filters = arrayOf(android.text.InputFilter { source, start, end, dest, from, to ->
+            val value = dest.toString().replaceRange(from, to, source.subSequence(start, end))
+            if (value.isEmpty() || (value.length <= 10 && value.all { it in '0'..'9' } &&
+                    value.toLong() <= LlamaEngine.IMAGE_SEED_MAX)) {
+                null
+            } else {
+                dest.subSequence(from, to)
+            }
+        })
         seed.addTextChangedListener(object : android.text.TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
@@ -1845,7 +1849,7 @@ class ModelManagerActivity : AppCompatActivity() {
             }
         })
         findViewById<MaterialButton>(R.id.btn_image_seed_random).setOnClickListener {
-            // Rolls a fresh four-digit seed instead of clearing the field: an
+            // Rolls a fresh seed instead of clearing the field: an
             // empty field looked like "no seed" rather than "a random one".
             val next = LlamaEngine.randomImageSeed()
             seed.setText(next.toString())
@@ -1856,10 +1860,9 @@ class ModelManagerActivity : AppCompatActivity() {
         findViewById<MaterialButton>(R.id.btn_image_seed_last).setOnClickListener {
             val last = LlamaEngine.getLastImageSeed(this)
             if (last >= 0) {
-                val shown = last % (LlamaEngine.IMAGE_SEED_MAX + 1)
-                seed.setText(shown.toString())
+                seed.setText(last.toString())
                 seed.setSelection(seed.text?.length ?: 0)
-                LlamaEngine.setImageGenSeed(this, shown)
+                LlamaEngine.setImageGenSeed(this, last)
                 updateSeedHint()
             }
         }
@@ -1897,10 +1900,8 @@ class ModelManagerActivity : AppCompatActivity() {
     private fun updateSeedHint() {
         val fixed = LlamaEngine.getImageGenSeed(this) != LlamaEngine.RANDOM_IMAGE_SEED
         val last = LlamaEngine.getLastImageSeed(this)
-        // "Use the previous seed" only makes sense while a seed is pinned;
-        // it used to disappear exactly then, which is the opposite of useful.
         findViewById<MaterialButton>(R.id.btn_image_seed_last).visibility =
-            if (fixed && last >= 0) View.VISIBLE else View.GONE
+            if (last >= 0) View.VISIBLE else View.GONE
         // The syntax is already in the helperText; this line only says what the
         // field currently does, and the buttons carry the rest.
         findViewById<TextView>(R.id.tv_image_seed_hint).text =

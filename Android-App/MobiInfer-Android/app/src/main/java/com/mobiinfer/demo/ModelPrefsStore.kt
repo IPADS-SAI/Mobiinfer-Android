@@ -110,7 +110,7 @@ object ModelPrefsStore {
     const val DEFAULT_IMAGE_GEN_STEPS = 8
     const val DEFAULT_IMAGE_GEN_CFG = 1.0f
     const val RANDOM_IMAGE_SEED = -1L
-    const val IMAGE_SEED_MAX = 9999L
+    const val IMAGE_SEED_MAX = 0xffffffffL
 
     const val MIN_IMAGE_SLICE = 1
     const val MAX_IMAGE_SLICE = 9

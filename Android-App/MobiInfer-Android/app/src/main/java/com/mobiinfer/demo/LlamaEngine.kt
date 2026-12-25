@@ -338,7 +338,7 @@ class LlamaEngine private constructor(
         const val LOCAL_API_BIND_LOOPBACK = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
         const val LOCAL_API_BIND_LAN = ModelPrefsStore.LOCAL_API_BIND_LAN
 
-        fun randomImageSeed(): Long = java.util.Random().nextInt(10_000).toLong()
+        fun randomImageSeed(): Long = java.util.Random().nextInt().toLong() and IMAGE_SEED_MAX
 
         /**
          * Milliseconds the last draw spent in each phase, used to predict the
