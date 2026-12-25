@@ -89,18 +89,146 @@ ENV_PARSER_NO_ATOI_FILES = (
 )
 ATOI_CALL_RE = re.compile(r"(?<![A-Za-z0-9_.>])(?:std::|::)?ato(?:i|l|ll)\s*\(")
 
-KOTLIN_SCOPE_TOKEN_RE = re.compile(
-    r"""
-    (?P<fun>(?:(?:private|internal|public|protected|override|inline|operator|tailrec|external|actual|expect|infix|open|final|abstract)\s+)*(?:suspend\s+)?\bfun\b)
-    | (?P<coro>\b(?:launch|async|withContext|coroutineScope|supervisorScope|runBlocking|onCompletion|flow|channelFlow|callbackFlow|produce)\s*(?:<[^>]*>)?\s*(?:\(|(?=\{)))
-    | (?P<runcatch>(?<![A-Za-z0-9_@])runCatching\s*(?:<[^>]*>)?\s*[\(\{])
-    | (?P<lbrace>\{)
-    | (?P<rbrace>\})
-    | (?P<lparen>\()
-    | (?P<rparen>\))
-    | (?P<eq>(?<![=!<>])=(?![=>]))
-    """,
-    re.VERBOSE,
+KOTLIN_CORO_BUILDERS = frozenset({
+    "launch",
+    "async",
+    "withContext",
+    "coroutineScope",
+    "supervisorScope",
+    "runBlocking",
+    "onCompletion",
+    "flow",
+    "channelFlow",
+    "callbackFlow",
+    "produce",
+})
+KOTLIN_FUN_MODIFIERS = frozenset({
+    "private",
+    "internal",
+    "public",
+    "protected",
+    "override",
+    "inline",
+    "noinline",
+    "crossinline",
+    "operator",
+    "tailrec",
+    "external",
+    "actual",
+    "expect",
+    "infix",
+    "open",
+    "final",
+    "abstract",
+    "suspend",
+    "reified",
+})
+KOTLIN_DECL_STARTERS = frozenset({
+    "fun",
+    "val",
+    "var",
+    "class",
+    "interface",
+    "object",
+    "init",
+    "companion",
+    "constructor",
+    "typealias",
+    "enum",
+    "sealed",
+    "data",
+    "annotation",
+    "abstract",
+    "open",
+    "final",
+    "private",
+    "internal",
+    "public",
+    "protected",
+    "override",
+    "suspend",
+    "inline",
+    "external",
+    "actual",
+    "expect",
+    "operator",
+    "infix",
+    "tailrec",
+})
+KOTLIN_EXPR_CONT_AFTER_RBRACE = frozenset({
+    "else",
+    "catch",
+    "finally",
+    ".",
+    "?.",
+    "?:",
+    "&&",
+    "||",
+    "+",
+    "-",
+    "*",
+    "/",
+    "%",
+    "in",
+    "as",
+    "is",
+    "to",
+    "and",
+    "or",
+    "xor",
+    "==",
+    "!=",
+    "===",
+    "!==",
+    "<",
+    ">",
+    "<=",
+    ">=",
+    "!!",
+    ")",
+    ",",
+})
+KOTLIN_EXPR_LINE_CONT_PREV = frozenset({
+    "=",
+    ".",
+    "?.",
+    "?:",
+    "(",
+    ",",
+    "&&",
+    "||",
+    "+",
+    "-",
+    "*",
+    "/",
+    "%",
+    "->",
+    "else",
+    "try",
+    "if",
+    "when",
+    "return",
+    "throw",
+})
+KOTLIN_EXPR_LINE_CONT_NEXT = frozenset({
+    ".",
+    "?.",
+    "?:",
+    "else",
+    "catch",
+    "finally",
+    "&&",
+    "||",
+    "{",
+    "(",
+    "+",
+    "-",
+    "*",
+    "/",
+    "%",
+})
+KOTLIN_TOKEN_RE = re.compile(
+    r"===|!==|==|!=|<=|>=|->|\?\.|\?:|\|\||&&|!!|[A-Za-z_][A-Za-z0-9_]*|[{}()\[\];=.<>@:,+\-*/%?]"
 )
 KOTLIN_BROAD_CATCH_RE = re.compile(
     r"\bcatch\s*\(\s*[A-Za-z_][A-Za-z0-9_]*\s*:\s*(?:[A-Za-z0-9_.]+\.)?(?:Exception|Throwable)\b"
@@ -747,129 +875,330 @@ def _strip_kotlin_comments_and_strings(text: str) -> str:
     return "".join(out)
 
 
-def _analyze_kotlin_coro_scopes(text: str) -> Tuple[List[int], set[int]]:
-    """Scan Kotlin source for coroutine scopes and bare runCatching calls.
+def _tokenize_kotlin(cleaned: str) -> List[Tuple[int, str]]:
+    """Tokenize comment/string-stripped Kotlin text into (1-based lineno, token_text) pairs."""
+    tokens: List[Tuple[int, str]] = []
+    for lineno, line in enumerate(cleaned.splitlines(), 1):
+        for m in KOTLIN_TOKEN_RE.finditer(line):
+            tokens.append((lineno, m.group(0)))
+    return tokens
 
-    Returns (bad_run_catching_lines, coro_scope_lines) where both use 1-based line numbers.
-    Handles same-line builders (`scope.launch { runCatching { ... } }`), multi-line
-    `suspend fun` expression bodies (`suspend fun f(\n a: Int,\n) = runCatching { ... }`),
-    default lambda parameters in function headers, and nested non-suspend local functions.
+
+def _skip_balanced_tokens(
+    tokens: Sequence[Tuple[int, str]], start_idx: int, open_tok: str, close_tok: str
+) -> Optional[int]:
+    """Return index of matching `close_tok` starting at `start_idx` (where tokens[start_idx][1] == open_tok)."""
+    n = len(tokens)
+    if start_idx >= n or tokens[start_idx][1] != open_tok:
+        return None
+    depth = 1
+    i = start_idx + 1
+    while i < n and depth > 0:
+        t = tokens[i][1]
+        if t == open_tok:
+            depth += 1
+        elif t == close_tok:
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return None
+
+
+def _is_fun_suspend(tokens: Sequence[Tuple[int, str]], fun_idx: int) -> bool:
+    """Walk backwards over modifiers and annotations preceding `fun` at `fun_idx`."""
+    i = fun_idx - 1
+    while i >= 0:
+        tok = tokens[i][1]
+        if tok == "suspend":
+            return True
+        if tok in KOTLIN_FUN_MODIFIERS:
+            i -= 1
+            continue
+        # Skip annotation arguments like `@Suppress("UNUSED")`
+        if tok == ")":
+            depth = 1
+            j = i - 1
+            while j >= 0 and depth > 0:
+                if tokens[j][1] == ")":
+                    depth += 1
+                elif tokens[j][1] == "(":
+                    depth -= 1
+                j -= 1
+            # Expect `@AnnName` immediately before `(`
+            if j >= 1 and tokens[j - 1][1] == "@":
+                i = j - 2
+                continue
+            break
+        # Skip bare annotation like `@JvmStatic` or `@OptIn`
+        if i >= 1 and tokens[i - 1][1] == "@":
+            i -= 2
+            continue
+        break
+    return False
+
+
+def _scan_kotlin_fun_body_start(
+    tokens: Sequence[Tuple[int, str]], fun_idx: int
+) -> Tuple[Optional[str], Optional[int]]:
+    """Classify the body start of `fun` at `fun_idx` as ('brace', idx), ('expr', idx), or (None, None).
+
+    Bodyless declarations (e.g., interface / abstract `suspend fun`) return (None, None)
+    without leaking scope past the declaration.
+    """
+    n = len(tokens)
+    if fun_idx + 1 < n and tokens[fun_idx + 1][1] == "interface":
+        return None, None
+
+    i = fun_idx + 1
+    seen_params = False
+    last_lineno = tokens[fun_idx][0]
+
+    # Skip optional generic type parameter list `<T : Foo>` before receiver/name.
+    if i < n and tokens[i][1] == "<":
+        end_ang = _skip_balanced_tokens(tokens, i, "<", ">")
+        if end_ang is None:
+            return None, None
+        last_lineno = tokens[end_ang][0]
+        i = end_ang + 1
+
+    while i < n:
+        ln, tok = tokens[i]
+        if tok == "(":
+            end_par = _skip_balanced_tokens(tokens, i, "(", ")")
+            if end_par is None:
+                return None, None
+            if not seen_params:
+                seen_params = True
+            last_lineno = tokens[end_par][0]
+            i = end_par + 1
+            continue
+        if tok == "<":
+            end_ang = _skip_balanced_tokens(tokens, i, "<", ">")
+            if end_ang is not None:
+                last_lineno = tokens[end_ang][0]
+                i = end_ang + 1
+                continue
+        if tok == "{":
+            if seen_params:
+                return "brace", i
+            return None, None
+        if tok == "=":
+            if seen_params:
+                return "expr", i
+            return None, None
+        if tok in ("}", ";"):
+            return None, None
+        if seen_params:
+            if tok in KOTLIN_DECL_STARTERS:
+                return None, None
+            if tok == "@" and ln > last_lineno:
+                return None, None
+        last_lineno = ln
+        i += 1
+    return None, None
+
+
+def _scan_kotlin_coro_builder_brace(
+    tokens: Sequence[Tuple[int, str]], builder_idx: int
+) -> Optional[int]:
+    """Return the token index of the trailing `{` owned by a coroutine builder call, or None.
+
+    Distinguishes coroutine builders with a trailing lambda (`scope.launch(...) { ... }`,
+    `scope.launch(CoroutineExceptionHandler { ... }) { ... }`) from plain calls without a
+    trailing block (e.g., `ActivityResultLauncher.launch(permission)`).
+    """
+    n = len(tokens)
+    if builder_idx > 0 and tokens[builder_idx - 1][1] in (
+        "@",
+        "fun",
+        "val",
+        "var",
+        "class",
+        "object",
+        "interface",
+        "typealias",
+    ):
+        return None
+
+    i = builder_idx + 1
+    # Skip optional generic type arguments `<T>`
+    if i < n and tokens[i][1] == "<":
+        end_ang = _skip_balanced_tokens(tokens, i, "<", ">")
+        if end_ang is None:
+            return None
+        i = end_ang + 1
+
+    if i < n and tokens[i][1] == "{":
+        return i
+    if i < n and tokens[i][1] == "(":
+        end_par = _skip_balanced_tokens(tokens, i, "(", ")")
+        if end_par is None:
+            return None
+        nxt = end_par + 1
+        if nxt < n and tokens[nxt][1] == "{":
+            return nxt
+    return None
+
+
+def _analyze_kotlin_coro_scopes_detailed(text: str) -> Tuple[List[int], set[int], set[int]]:
+    """Scan Kotlin source for coroutine scopes, bare runCatching calls, and coro catch lines.
+
+    Returns (bad_run_catching_lines, coro_scope_lines, coro_catch_lines) (all 1-based).
+    Uses a lookahead token pass so:
+      - plain non-block `.launch(arg)` calls (e.g., ActivityResultLauncher) never leak scope;
+      - bodyless interface/abstract `suspend fun` declarations never leak past `}` or into
+        subsequent classes;
+      - coroutine builders with lambdas inside `(...)` (e.g., CoroutineExceptionHandler { ... })
+        only mark the true trailing coroutine body `{ ... }`;
+      - multi-branch expression-body `suspend fun` (`= if/else`, `= try/catch/finally`, `= when`)
+        stays inside coroutine scope across all branches.
     """
     cleaned = _strip_kotlin_comments_and_strings(text)
+    tokens = _tokenize_kotlin(cleaned)
+    n = len(tokens)
+
+    # Pre-tag exact `{` and `=` token indices that introduce coroutine/non-coroutine scopes.
+    brace_scope_override: Dict[int, bool] = {}
+    expr_body_start: Dict[int, bool] = {}
+
+    for idx, (_, tok) in enumerate(tokens):
+        if tok == "fun":
+            kind, target_idx = _scan_kotlin_fun_body_start(tokens, idx)
+            if kind == "brace" and target_idx is not None:
+                brace_scope_override[target_idx] = _is_fun_suspend(tokens, idx)
+            elif kind == "expr" and target_idx is not None:
+                expr_body_start[target_idx] = _is_fun_suspend(tokens, idx)
+        elif tok in KOTLIN_CORO_BUILDERS:
+            brace_idx = _scan_kotlin_coro_builder_brace(tokens, idx)
+            if brace_idx is not None:
+                brace_scope_override[brace_idx] = True
+
     bad_lines: List[int] = []
     coro_lines: set[int] = set()
-    depth = 0
-    # Stack entries: (brace_depth, is_coro_scope: Optional[bool])
-    # True = suspend fun / coroutine builder; False = non-suspend fun; None = neutral block
-    stack: List[Tuple[int, Optional[bool]]] = []
-    pending_scope: Optional[bool] = None
-    in_fun_header = False
-    fun_paren_depth = 0
-    expr_body_scope: Optional[bool] = None
-    expr_body_depth = -1
-    expr_paren_depth = 0
-
-    def current_stack_coro() -> bool:
-        for _, is_coro in reversed(stack):
-            if is_coro is True:
-                return True
-            if is_coro is False:
-                return False
-        return False
+    coro_catch_lines: set[int] = set()
+    # Unified LIFO scope stack:
+    #   ("brace", Optional[bool])
+    #   ("expr", base_brace_depth: int, base_paren_depth: int, is_coro: bool)
+    frames: List[Tuple[str, object]] = []
+    brace_depth = 0
+    paren_depth = 0
+    paren_is_cond_stack: List[bool] = []
+    prev_was_cond_rparen = False
 
     def is_currently_coro() -> bool:
-        if expr_body_scope is not None:
-            return bool(expr_body_scope)
-        return current_stack_coro()
+        for fkind, fdata in reversed(frames):
+            if fkind == "brace":
+                if fdata is True:
+                    return True
+                if fdata is False:
+                    return False
+            else:
+                _, _, is_coro = fdata  # type: ignore[misc]
+                return bool(is_coro)
+        return False
 
-    for lineno, line in enumerate(cleaned.splitlines(), 1):
-        stripped = line.strip()
-        if is_currently_coro():
+    def pop_finished_expr_frames_before(
+        cur_ln: int, prev_ln: int, prev_tok: str, cur_tok: str, after_cond_rparen: bool
+    ) -> None:
+        while frames and frames[-1][0] == "expr":
+            base_bd, base_pd, _ = frames[-1][1]  # type: ignore[misc]
+            if brace_depth > base_bd or paren_depth > base_pd:
+                break
+            if brace_depth < base_bd or cur_tok in ("}", ";"):
+                frames.pop()
+                continue
+            if cur_tok in KOTLIN_DECL_STARTERS:
+                frames.pop()
+                continue
+            if cur_ln > prev_ln:
+                if (
+                    not after_cond_rparen
+                    and prev_tok not in KOTLIN_EXPR_LINE_CONT_PREV
+                    and cur_tok not in KOTLIN_EXPR_LINE_CONT_NEXT
+                ):
+                    frames.pop()
+                    continue
+            break
+
+    prev_ln = 0
+    prev_tok = ""
+    for idx, (lineno, tok) in enumerate(tokens):
+        pop_finished_expr_frames_before(lineno, prev_ln, prev_tok, tok, prev_was_cond_rparen)
+        prev_was_cond_rparen = False
+
+        if idx in expr_body_start:
+            is_coro = expr_body_start[idx]
+            frames.append(("expr", (brace_depth, paren_depth, is_coro)))
+            if is_coro:
+                coro_lines.add(lineno)
+            prev_ln, prev_tok = lineno, tok
+            continue
+
+        if tok == "{":
+            brace_depth += 1
+            override = brace_scope_override.get(idx)
+            frames.append(("brace", override))
+            if override is True or (override is None and is_currently_coro()):
+                coro_lines.add(lineno)
+            prev_ln, prev_tok = lineno, tok
+            continue
+
+        if tok == "}":
+            # Pop any inner expr frames belonging to this brace level, then the brace frame itself.
+            while frames and frames[-1][0] == "expr":
+                frames.pop()
+            if frames and frames[-1][0] == "brace":
+                frames.pop()
+            brace_depth = max(0, brace_depth - 1)
+            # If closing this `{ ... }` returned to an outer expr-body's base depth, keep the expr
+            # frame alive ONLY if the immediately following token continues the expression
+            # (e.g., `else`, `catch`, `finally`, `.`, `?.`, `?:`, binary operator).
+            next_tok = tokens[idx + 1][1] if idx + 1 < n else ""
+            while frames and frames[-1][0] == "expr":
+                base_bd, base_pd, _ = frames[-1][1]  # type: ignore[misc]
+                if brace_depth == base_bd and paren_depth == base_pd:
+                    if next_tok not in KOTLIN_EXPR_CONT_AFTER_RBRACE:
+                        frames.pop()
+                        continue
+                break
+            prev_ln, prev_tok = lineno, tok
+            continue
+
+        if tok == "(":
+            paren_depth += 1
+            paren_is_cond_stack.append(prev_tok in ("if", "when", "while"))
+        elif tok == ")":
+            paren_depth = max(0, paren_depth - 1)
+            prev_was_cond_rparen = paren_is_cond_stack.pop() if paren_is_cond_stack else False
+
+        in_coro = is_currently_coro()
+        if in_coro:
             coro_lines.add(lineno)
-
-        for m in KOTLIN_SCOPE_TOKEN_RE.finditer(line):
-            kind = m.lastgroup
-            tok = m.group(0)
-            if kind == "fun":
-                is_suspend = bool(re.search(r"\bsuspend\s+fun\b", tok))
-                pending_scope = is_suspend
-                in_fun_header = True
-                fun_paren_depth = 0
-                expr_body_scope = None
-                expr_paren_depth = 0
-            elif kind == "coro":
-                if in_fun_header and fun_paren_depth > 0:
-                    if tok.endswith("("):
-                        fun_paren_depth += 1
-                else:
-                    pending_scope = True
-                    if expr_body_scope is not None and tok.endswith("("):
-                        expr_paren_depth += 1
-            elif kind == "lparen":
-                if in_fun_header:
-                    fun_paren_depth += 1
-                elif expr_body_scope is not None:
-                    expr_paren_depth += 1
-            elif kind == "rparen":
-                if in_fun_header and fun_paren_depth > 0:
-                    fun_paren_depth -= 1
-                elif expr_body_scope is not None and expr_paren_depth > 0:
-                    expr_paren_depth -= 1
-            elif kind == "eq":
-                if in_fun_header and fun_paren_depth == 0:
-                    expr_body_scope = pending_scope
-                    expr_body_depth = depth
-                    expr_paren_depth = 0
-                    pending_scope = None
-                    in_fun_header = False
-                    if expr_body_scope:
-                        coro_lines.add(lineno)
-            elif kind == "runcatch":
-                if is_currently_coro():
+            if tok == "catch":
+                coro_catch_lines.add(lineno)
+            if (
+                tok == "runCatching"
+                and (idx == 0 or tokens[idx - 1][1] != "@")
+            ):
+                # Check that `runCatching` is called (with optional `<...>` then `(` or `{`).
+                j = idx + 1
+                if j < n and tokens[j][1] == "<":
+                    end_ang = _skip_balanced_tokens(tokens, j, "<", ">")
+                    if end_ang is not None:
+                        j = end_ang + 1
+                if j < n and tokens[j][1] in ("(", "{"):
                     if not bad_lines or bad_lines[-1] != lineno:
                         bad_lines.append(lineno)
-                    coro_lines.add(lineno)
-                if tok.endswith("{"):
-                    depth += 1
-                    pushed = expr_body_scope if expr_body_scope is not None else None
-                    stack.append((depth, pushed))
-                    if expr_body_scope is not None:
-                        expr_body_scope = None
-                        expr_paren_depth = 0
-                elif tok.endswith("(") and expr_body_scope is not None:
-                    expr_paren_depth += 1
-            elif kind == "lbrace":
-                depth += 1
-                if in_fun_header and fun_paren_depth > 0:
-                    # Default lambda parameter inside function signature, not function body.
-                    stack.append((depth, None))
-                else:
-                    pushed = pending_scope
-                    if pushed is None and expr_body_scope is not None:
-                        pushed = expr_body_scope
-                        expr_body_scope = None
-                        expr_paren_depth = 0
-                    stack.append((depth, pushed))
-                    pending_scope = None
-                    in_fun_header = False
-                if is_currently_coro():
-                    coro_lines.add(lineno)
-            elif kind == "rbrace":
-                while stack and stack[-1][0] >= depth:
-                    stack.pop()
-                depth = max(0, depth - 1)
-                if expr_body_scope is not None and depth < expr_body_depth:
-                    expr_body_scope = None
-                    expr_paren_depth = 0
 
-        if (
-            expr_body_scope is not None
-            and depth <= expr_body_depth
-            and expr_paren_depth == 0
-            and not stripped.endswith(("=", "(", ",", "?", "&&", "||", "?:"))
-        ):
-            expr_body_scope = None
+        prev_ln, prev_tok = lineno, tok
 
+    return bad_lines, coro_lines, coro_catch_lines
+
+
+def _analyze_kotlin_coro_scopes(text: str) -> Tuple[List[int], set[int]]:
+    """Return (bad_run_catching_lines, coro_scope_lines) using 1-based line numbers."""
+    bad_lines, coro_lines, _ = _analyze_kotlin_coro_scopes_detailed(text)
     return bad_lines, coro_lines
 
 
@@ -1644,20 +1973,78 @@ def _active_pp_conditions(stripped_flines: Sequence[str], line_no: int) -> List[
     return stack
 
 
-def _is_pure_android_cond(expr: str) -> bool:
+def _strip_outer_parens(expr: str) -> str:
     s = expr.strip()
     while s.startswith("(") and s.endswith(")"):
-        inner = s[1:-1].strip()
-        if inner.count("(") == inner.count(")"):
-            s = inner
+        depth = 0
+        wraps_whole = True
+        for idx, ch in enumerate(s):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and idx < len(s) - 1:
+                    wraps_whole = False
+                    break
+        if wraps_whole and depth == 0:
+            s = s[1:-1].strip()
         else:
             break
+    return s
+
+
+def _split_top_level_op(expr: str, op: str) -> List[str]:
+    """Split `expr` on top-level 2-char operator (`||` or `&&`) outside parentheses."""
+    parts: List[str] = []
+    depth = 0
+    start = 0
+    i = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        elif depth == 0 and expr[i : i + len(op)] == op:
+            parts.append(expr[start:i].strip())
+            i += len(op)
+            start = i
+            continue
+        i += 1
+    parts.append(expr[start:].strip())
+    return parts
+
+
+def _pp_expr_satisfies(expr: str, leaf_pred) -> bool:
+    """Evaluate whether a C preprocessor `#if` expression guarantees `leaf_pred`.
+
+    Handles arbitrary nested parentheses, conjunction (`&&`: any branch suffices), and
+    disjunction (`||`: every branch must satisfy `leaf_pred`, preventing bypasses such as
+    `#if !defined(__ANDROID__) || defined(ENABLE_URING)`).
+    """
+    s = _strip_outer_parens(expr)
+    if not s:
+        return False
+    or_parts = _split_top_level_op(s, "||")
+    if len(or_parts) > 1:
+        return all(_pp_expr_satisfies(p, leaf_pred) for p in or_parts)
+    and_parts = _split_top_level_op(s, "&&")
+    if len(and_parts) > 1:
+        return any(_pp_expr_satisfies(p, leaf_pred) for p in and_parts)
+    return bool(leaf_pred(s))
+
+
+def _is_pure_android_cond(expr: str) -> bool:
+    s = _strip_outer_parens(expr)
     return bool(re.fullmatch(r"(?:defined\s*\(\s*__ANDROID__\s*\)|defined\s+__ANDROID__)", s))
 
 
 def _is_non_android_pp_guarded(active_frames: Sequence[Tuple[str, List[str]]]) -> bool:
     for active_expr, prior_exprs in active_frames:
-        if active_expr and NOT_DEFINED_ANDROID_RE.search(active_expr):
+        if active_expr and _pp_expr_satisfies(
+            active_expr, lambda leaf: bool(NOT_DEFINED_ANDROID_RE.fullmatch(leaf))
+        ):
             return True
         if any(_is_pure_android_cond(p) for p in prior_exprs):
             return True
@@ -1668,7 +2055,12 @@ def _is_android_api26_pp_guarded(active_frames: Sequence[Tuple[str, List[str]]])
     if _is_non_android_pp_guarded(active_frames):
         return True
     for active_expr, _ in active_frames:
-        if active_expr and ANDROID_API26_GUARD_RE.search(active_expr):
+        if active_expr and _pp_expr_satisfies(
+            active_expr,
+            lambda leaf: bool(
+                ANDROID_API26_GUARD_RE.search(leaf) or NOT_DEFINED_ANDROID_RE.fullmatch(leaf)
+            ),
+        ):
             return True
     return False
 
@@ -1863,8 +2255,12 @@ def run_diff_ratchet(
                 raw_inner = raw_recon[-1] if raw_recon else dl.text[1:]
                 code = strip_string_literals(stripped_recon[-1] if stripped_recon else strip_line_comments(raw_inner))
                 recon_lineno = len(stripped_recon)
+            elif flines:
+                # Patch file exists on disk, so this line is outside any non-/dev/null C++ hunk
+                # (e.g., git format-patch commit message prose before the first `diff --git`).
+                continue
             else:
-                # Fallback when full patch file is not on disk (e.g. synthetic diff-only test).
+                # Fallback only when full patch file is unavailable on disk (synthetic diff-only test).
                 raw_inner = dl.text[1:]
                 code = strip_string_literals(strip_line_comments(raw_inner))
                 recon_lineno = 0
@@ -1929,9 +2325,9 @@ def run_diff_ratchet(
             if path not in kotlin_coro_cache:
                 full_text = "\n".join(flines) if flines else dl.text
                 cleaned_text = _strip_kotlin_comments_and_strings(full_text)
-                _, coro_lines = _analyze_kotlin_coro_scopes(full_text)
-                kotlin_coro_cache[path] = (cleaned_text.splitlines(), coro_lines, cleaned_text)
-            cleaned_lines, coro_lines, cleaned_text = kotlin_coro_cache[path]
+                _, _, coro_catch_lines = _analyze_kotlin_coro_scopes_detailed(full_text)
+                kotlin_coro_cache[path] = (cleaned_text.splitlines(), coro_catch_lines, cleaned_text)
+            cleaned_lines, coro_catch_lines, cleaned_text = kotlin_coro_cache[path]
             if 1 <= dl.line_no <= len(cleaned_lines):
                 kt_code = cleaned_lines[dl.line_no - 1]
             else:
@@ -1941,7 +2337,7 @@ def run_diff_ratchet(
                 continue
 
             if (
-                dl.line_no in coro_lines
+                dl.line_no in coro_catch_lines
                 and KOTLIN_BROAD_CATCH_RE.search(kt_code)
                 and not _has_line_or_prev_comment(dl.text, flines, dl.line_no, ALLOW_CATCH_CANCEL_COMMENT_RE)
                 and not _kotlin_catch_handles_cancellation(cleaned_lines, dl.line_no)

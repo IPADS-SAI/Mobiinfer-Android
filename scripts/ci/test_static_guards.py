@@ -540,6 +540,44 @@ class Sample {
         fun localSync(): Result<Int> = runCatching { 1 }
         localSync()
     }
+
+    fun launcherNoLeak() {
+        try {
+            permissionLauncher.launch("android.permission.POST_NOTIFICATIONS")
+        } catch (e: Exception) {
+            runCatching { log(e) }
+        }
+        btn.setOnClickListener { runCatching { click() } }
+    }
+
+    suspend fun exprIfElseBad(c: Boolean) = if (c) {
+        1
+    } else {
+        runCatching { 2 }
+    }
+
+    suspend fun exprTryCatchFinallyBad() = try {
+        work()
+    } catch (e: Exception) {
+        runCatching { fallback() }
+    } finally {
+        runCatching { cleanup() }
+    }
+
+    fun builderArgLambdaBad() {
+        scope.launch(CoroutineExceptionHandler { _, _ -> runCatching { log() } }) {
+            runCatching { work() }
+        }
+    }
+}
+
+fun interface SyncAfterBodylessSuspend {
+    suspend fun execute(x: Int): Int
+}
+
+class SyncStateAfterInterface {
+    init { runCatching { check(true) } }
+    val v = runCatching { 1 }
 }
 """,
             )
@@ -555,8 +593,27 @@ class Sample {
                     "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/Sample.kt:36",
                     "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/Sample.kt:42",
                     "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/Sample.kt:49",
+                    "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/Sample.kt:72",
+                    "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/Sample.kt:78",
+                    "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/Sample.kt:80",
+                    "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/Sample.kt:85",
                 ],
             )
+
+    def test_kotlin_coro_scope_real_repo_no_false_positives(self) -> None:
+        """Regression guard for Round-1 B1 sites on the actual repository tree."""
+        repo_root = Path(__file__).resolve().parents[2]
+        mm_path = repo_root / "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/ModelManagerActivity.kt"
+        to_path = repo_root / "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/tools/ToolOrchestrator.kt"
+        if mm_path.is_file():
+            bad, coro = guards._analyze_kotlin_coro_scopes(mm_path.read_text(encoding="utf-8", errors="replace"))
+            self.assertEqual(bad, [])
+            self.assertNotIn(279, coro)
+        if to_path.is_file():
+            bad, coro = guards._analyze_kotlin_coro_scopes(to_path.read_text(encoding="utf-8", errors="replace"))
+            self.assertEqual(bad, [])
+            for ln in range(92, 126):
+                self.assertNotIn(ln, coro, f"ToolOrchestrator.kt:{ln} falsely marked as coroutine scope")
 
     def test_missing_targets_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -760,6 +817,26 @@ class DiffRatchetTests(unittest.TestCase):
             hits_low = self._run_diff(root, rel, else_low_api, 4, ["mallopt(M_PURGE, 0);"])
             self.assertEqual([h.rule for h in hits_low], ["diff_no_unguarded_mallopt"])
 
+            # Top-level || disjunction must NOT bypass io_uring or mallopt guards (Nit 2)
+            or_uring = "#if !defined(__ANDROID__) || defined(ENABLE_URING)\nio_uring_setup(8, &p);\n#endif\n"
+            hits_or_u = self._run_diff(root, rel, or_uring, 2, ["io_uring_setup(8, &p);"])
+            self.assertEqual([h.rule for h in hits_or_u], ["diff_no_android_io_uring"])
+
+            or_mallopt = "#if __ANDROID_API__ >= 26 || defined(FORCE_MALLOPT)\nmallopt(M_PURGE, 0);\n#endif\n"
+            hits_or_m = self._run_diff(root, rel, or_mallopt, 2, ["mallopt(M_PURGE, 0);"])
+            self.assertEqual([h.rule for h in hits_or_m], ["diff_no_unguarded_mallopt"])
+
+            # Safe portable disjunction where BOTH branches guard mallopt -> allowed
+            safe_or_m = (
+                "#if !defined(__ANDROID__) || (defined(__ANDROID__) && __ANDROID_API__ >= 26)\n"
+                "mallopt(M_PURGE, 0);\n"
+                "#endif\n"
+            )
+            self.assertEqual(
+                self._run_diff(root, rel, safe_or_m, 2, ["mallopt(M_PURGE, 0);"]),
+                [],
+            )
+
     def test_expanded_abort_atoi_getenv_and_sdcpp_patch_ratchets(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -851,6 +928,31 @@ class DiffRatchetTests(unittest.TestCase):
                 ["diff_no_new_abort", "diff_no_bare_setenv", "diff_no_new_atoi"],
             )
 
+            # Commit-message prose before first `diff --git` in git format-patch must NOT false-positive (Nit 1)
+            prose_patch_rel = "patches/sdcpp/98-prose.patch"
+            prose_patch_body = (
+                "From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001\n"
+                "Subject: [PATCH] harden OOM path\n"
+                "\n"
+                "+Avoid abort() and atoi() on OOM\n"
+                "diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp\n"
+                "--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp\n"
+                "+++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp\n"
+                "@@ -1,1 +1,2 @@\n"
+                " int ok = 0;\n"
+                "+int ok2 = 1;\n"
+            )
+            self.assertEqual(
+                self._run_diff(
+                    root,
+                    prose_patch_rel,
+                    prose_patch_body,
+                    4,
+                    ["+Avoid abort() and atoi() on OOM"],
+                ),
+                [],
+            )
+
     def test_kotlin_coro_catch_and_unmanaged_scope_ratchets(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -895,6 +997,58 @@ class DiffRatchetTests(unittest.TestCase):
             sync_kt = bad_kt.replace("suspend fun runWork()", "fun runWork()")
             self.assertEqual(
                 self._run_diff(root, kt_rel, sync_kt, 6, ["        } catch (e: Exception) {"]),
+                [],
+            )
+
+            # Broad catch inside expression-body suspend fun `= try { ... } catch (e: Exception)` -> blocked (B1.3)
+            expr_try_kt = (
+                "package com.mobiinfer.demo\n"
+                "class Worker {\n"
+                "    suspend fun runExpr() = try {\n"
+                "        doSuspend()\n"
+                "    } catch (e: Exception) {\n"
+                "        log(e)\n"
+                "    }\n"
+                "}\n"
+            )
+            hits_expr_try = self._run_diff(root, kt_rel, expr_try_kt, 5, ["    } catch (e: Exception) {"])
+            self.assertEqual([h.rule for h in hits_expr_try], ["diff_kotlin_coro_catch_cancellation"])
+
+            # Non-coro ActivityResultLauncher.launch(perm) inside sync try/catch -> allowed (B1.1)
+            launcher_kt = (
+                "package com.mobiinfer.demo\n"
+                "class Worker {\n"
+                "    fun askPerm() {\n"
+                "        try {\n"
+                "            permLauncher.launch(\"perm\")\n"
+                "        } catch (e: Exception) {\n"
+                "            log(e)\n"
+                "        }\n"
+                "    }\n"
+                "}\n"
+            )
+            self.assertEqual(
+                self._run_diff(root, kt_rel, launcher_kt, 6, ["        } catch (e: Exception) {"]),
+                [],
+            )
+
+            # Same-line `try { scope.launch { work() } } catch (e: Exception)` (catch outside launch) -> allowed
+            same_line_sync_catch = (
+                "package com.mobiinfer.demo\n"
+                "class Worker {\n"
+                "    fun start() {\n"
+                "        try { scope.launch { work() } } catch (e: Exception) { log(e) }\n"
+                "    }\n"
+                "}\n"
+            )
+            self.assertEqual(
+                self._run_diff(
+                    root,
+                    kt_rel,
+                    same_line_sync_catch,
+                    4,
+                    ["        try { scope.launch { work() } } catch (e: Exception) { log(e) }"],
+                ),
                 [],
             )
 

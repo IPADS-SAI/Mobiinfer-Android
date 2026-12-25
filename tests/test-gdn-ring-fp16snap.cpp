@@ -78,6 +78,9 @@ bool         htp_session_tensor_is_extended(const struct ggml_hexagon_session *,
 
 bool ggml_hexagon_tensor_extra_is_owned(const struct ggml_tensor *) { return true; }
 bool ggml_hexagon_tensor_is_pending_compact(const struct ggml_tensor *) { return false; }
+bool ggml_hexagon_slab_meta_get(const struct ggml_tensor *, struct ggml_hexagon_slab_meta *);
+bool ggml_hexagon_slab_nx_fuse_enabled();
+void ggml_hexagon_slab_note_nx_fusion(bool);
 bool ggml_hexagon_slab_meta_get(const struct ggml_tensor *, struct ggml_hexagon_slab_meta *) { return false; }
 bool ggml_hexagon_slab_nx_fuse_enabled() { return true; }
 void ggml_hexagon_slab_note_nx_fusion(bool) {}
