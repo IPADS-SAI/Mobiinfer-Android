@@ -8,6 +8,7 @@
 
 #include <jni.h>
 #include <android/log.h>
+#include <cstdlib>
 #include <dlfcn.h>
 #include <memory>
 #include <string>
@@ -132,6 +133,19 @@ Java_com_mobiinfer_demo_TtsEngine_nativeInitOmni(
                 g_runtime->free();
                 delete g_runtime;
                 g_runtime = nullptr;
+            }
+
+            // Initialize KMP_BLOCKTIME=0 (without locking OMP_WAIT_POLICY=PASSIVE
+            // unless explicitly overridden to "0") before VoxCPM2/libomp initializes,
+            // matching LlamaEngine_init so TTS-first cold start does not leave
+            // libomp's process-wide default at 20 ms for idle or HTP/MoE threads.
+            if (!std::getenv("KMP_BLOCKTIME")) {
+                const auto kmp_pol = mobiinfer::android_apply_kmp_blocktime_init_value(
+                    mobiinfer::android_prop_get("debug.mobiinfer.kmp_blocktime"));
+                if (auto set_bt = reinterpret_cast<mobiinfer::ScopedOpenmpBlocktime::SetFn>(
+                        dlsym(RTLD_DEFAULT, "kmp_set_blocktime"))) {
+                    set_bt(kmp_pol.blocktime_ms);
+                }
             }
 
             auto rt = std::make_unique<VoxCPM2Runtime>();

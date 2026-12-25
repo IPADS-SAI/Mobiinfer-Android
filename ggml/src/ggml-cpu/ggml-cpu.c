@@ -42,6 +42,7 @@
 #include <omp.h>
 #if defined(__ANDROID__)
 #include <dlfcn.h>
+#include <pthread.h>
 #endif
 #endif
 
@@ -2843,24 +2844,23 @@ static void ggml_threadpool_resume_locked(struct ggml_threadpool * threadpool) {
 typedef void (*ggml_kmp_set_blocktime_fn)(int);
 typedef int  (*ggml_kmp_get_blocktime_fn)(void);
 
+static pthread_once_t            ggml_openmp_kmp_once   = PTHREAD_ONCE_INIT;
+static ggml_kmp_set_blocktime_fn ggml_openmp_kmp_set_fn = NULL;
+static ggml_kmp_get_blocktime_fn ggml_openmp_kmp_get_fn = NULL;
+
+static void ggml_openmp_resolve_kmp_once(void) {
+    ggml_openmp_kmp_set_fn = (ggml_kmp_set_blocktime_fn) dlsym(RTLD_DEFAULT, "kmp_set_blocktime");
+    ggml_openmp_kmp_get_fn = (ggml_kmp_get_blocktime_fn) dlsym(RTLD_DEFAULT, "kmp_get_blocktime");
+}
+
 static ggml_kmp_set_blocktime_fn ggml_openmp_resolve_set_blocktime(void) {
-    static atomic_int resolved = 0;
-    static ggml_kmp_set_blocktime_fn fn = NULL;
-    if (atomic_load_explicit(&resolved, memory_order_acquire) == 0) {
-        fn = (ggml_kmp_set_blocktime_fn) dlsym(RTLD_DEFAULT, "kmp_set_blocktime");
-        atomic_store_explicit(&resolved, 1, memory_order_release);
-    }
-    return fn;
+    pthread_once(&ggml_openmp_kmp_once, ggml_openmp_resolve_kmp_once);
+    return ggml_openmp_kmp_set_fn;
 }
 
 static ggml_kmp_get_blocktime_fn ggml_openmp_resolve_get_blocktime(void) {
-    static atomic_int resolved = 0;
-    static ggml_kmp_get_blocktime_fn fn = NULL;
-    if (atomic_load_explicit(&resolved, memory_order_acquire) == 0) {
-        fn = (ggml_kmp_get_blocktime_fn) dlsym(RTLD_DEFAULT, "kmp_get_blocktime");
-        atomic_store_explicit(&resolved, 1, memory_order_release);
-    }
-    return fn;
+    pthread_once(&ggml_openmp_kmp_once, ggml_openmp_resolve_kmp_once);
+    return ggml_openmp_kmp_get_fn;
 }
 
 static bool ggml_openmp_wait_policy_is_passive(void) {
