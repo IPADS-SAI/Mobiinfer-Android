@@ -9,6 +9,7 @@
 #include "server-task.h"
 #include "server-queue.h"
 #include "server-dflash-swa.h"
+#include "server-media-embd-batch.h"
 #include "server-runtime-config.h"
 #include "server-thermal-guard.h"
 #include "q4-rs-probe.h"
@@ -3891,87 +3892,100 @@ private:
     //
     // 由 MB_MEDIA_EMBD_BATCH=1 开启，默认关闭。
     // 返回写入 batch 的 token 数；0 表示没走这条路，调用方退回原逻辑。
-    int32_t prefill_media_embd_batch(server_slot & slot, const server_tokens & input_tokens, int32_t n_batch_max) {
-        if (!runtime_cfg.media_embd_batch) {
-            return 0;
-        }
-        // 只在「本批次还是空的」时接管：混合多个 slot 的情况太复杂，退回原路径。
-        if (batch.n_tokens != 0) {
-            return 0;
-        }
-        if (!input_tokens.has_mtmd || mctx == nullptr) {
+    int32_t prefill_media_embd_batch(
+            server_slot & slot,
+            const server_tokens & input_tokens,
+            int32_t n_batch_max,
+            bool has_alora_pending = false) {
+        if (!runtime_cfg.media_embd_batch || batch.n_tokens != 0 || !input_tokens.has_mtmd || mctx == nullptr) {
             return 0;
         }
 
-        const llama_model * model = llama_get_model(ctx_tgt);
-        const int32_t n_embd = llama_model_n_embd(model);
-        if (n_embd <= 0 || batch.embd == nullptr) {
+        const llama_model * model      = llama_get_model(ctx_tgt);
+        const int32_t       n_embd     = model != nullptr ? llama_model_n_embd(model) : 0;
+        const int32_t       n_embd_inp = model != nullptr ? llama_model_n_embd_inp(model) : 0;
+        const bool          use_mrope      = mtmd_decode_use_mrope(mctx);
+        const bool          use_non_causal = mtmd_decode_use_non_causal(mctx, nullptr);
+        const bool          has_active_lora = has_alora_pending || !lora_get_enabled_ids(slot.lora).empty();
+        const bool          has_token_draft = (ctx_dft != nullptr && !dft_is_feature_draft);
+
+        const server_media_embd_batch_eligibility elig {
+            /*enabled            =*/ runtime_cfg.media_embd_batch,
+            /*batch_n_tokens     =*/ batch.n_tokens,
+            /*has_mtmd_tokens    =*/ input_tokens.has_mtmd,
+            /*has_mctx           =*/ mctx != nullptr,
+            /*has_batch_embd     =*/ batch.embd != nullptr,
+            /*n_embd             =*/ n_embd,
+            /*n_embd_inp         =*/ n_embd_inp,
+            /*use_mrope          =*/ use_mrope,
+            /*use_non_causal     =*/ use_non_causal,
+            /*batch_pos_cap_mult =*/ batch_pos_cap_mult,
+            /*has_active_lora    =*/ has_active_lora,
+            /*has_token_draft    =*/ has_token_draft,
+        };
+        const auto reject = server_media_embd_batch_check(elig);
+        if (reject != server_media_embd_batch_reject_reason::NONE) {
+            if (slot.n_prompt_tokens_processed == 0) {
+                SLT_INF(slot, "media-embd-batch: bypassed (%s; n_embd=%d n_embd_inp=%d mrope=%d non_causal=%d pos_mult=%d), falling back to chunk path\n",
+                        server_media_embd_batch_reason_str(reject),
+                        n_embd, n_embd_inp, use_mrope ? 1 : 0, use_non_causal ? 1 : 0, batch_pos_cap_mult);
+            }
             return 0;
         }
-        const bool use_mrope = mtmd_decode_use_mrope(mctx);
+
         const int32_t n_pos = use_mrope ? 4 : 1;
 
         // 上限取 n_batch：保证整段能落在**一次** llama_decode 里 —— embedding 路径的位置是
         // section-major（步长 = 总 token 数），跨切片就没法按偏移切了。
-        const size_t cap = std::min<size_t>((size_t) batch_cap,
-                (size_t) prefill_batch_limit(slot, n_batch_max));
-        std::vector<llama_pos> pos_t(cap, 0), pos_y(cap, 0), pos_x(cap, 0), pos_z(cap, 0);
-        // 注意：seq_id 必须写进 **batch 自己分配** 的数组（llama_batch_init 里 malloc 的），
-        // 不能让 batch.seq_id[i] 指向本函数的局部缓冲 —— 解码发生在本函数返回之后，
-        // 那样就是悬空指针（踩过：seq_id 读到垃圾值 → "Invalid input batch"）。
+        const int32_t limit = prefill_batch_limit(slot, n_batch_max);
+        if (batch_cap <= 0 || limit <= 0) {
+            return 0;
+        }
+        const size_t cap = std::min<size_t>((size_t) batch_cap, (size_t) limit);
 
-        size_t n_added = 0;
-        llama_pos pos = slot.prompt.tokens.pos_next();
+        // Phase 1: plan segments read-only without encoding media or mutating slot state.
+        std::vector<server_media_embd_batch_segment> plan;
+        size_t cursor = (size_t) slot.prompt.n_tokens();
+        const size_t total_tokens = (size_t) slot.task->n_tokens();
+        size_t planned_tokens = 0;
+        bool has_image_chunk = false;
 
-        while (slot.prompt.n_tokens() < slot.task->n_tokens() && n_added < cap) {
-            const size_t idx = slot.prompt.n_tokens();
-            const llama_token cur = input_tokens[idx];
-
+        while (cursor < total_tokens && planned_tokens < cap) {
+            const llama_token cur = input_tokens[cursor];
             if (cur == LLAMA_TOKEN_NULL) {
-                // ── 一个图像切片 ────────────────────────────────────────
-                const mtmd_input_chunk * chunk = input_tokens.find_chunk(idx).get();
+                const mtmd_input_chunk * chunk = input_tokens.find_chunk(cursor).get();
                 if (chunk == nullptr) {
                     break;
                 }
+                if (mtmd_input_chunk_get_type(chunk) != MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+                    // Non-image media (e.g. audio) must go through the chunk fallback path.
+                    break;
+                }
+                if (mtmd_decode_use_non_causal(mctx, chunk)) {
+                    // Non-causal media cannot be fused with causal text tokens in one batch.
+                    break;
+                }
+                const mtmd_image_tokens * it = mtmd_input_chunk_get_tokens_image(chunk);
+                if (it == nullptr) {
+                    break;
+                }
                 const int32_t n_tok = (int32_t) mtmd_input_chunk_get_n_tokens(chunk);
-                if (n_tok <= 0 || n_added + (size_t) n_tok > cap) {
+                if (n_tok <= 0 || planned_tokens + (size_t) n_tok > cap) {
                     break; // 装不下就留给下一批
                 }
-                const int64_t vision_start = mtmd_get_vision_encode_time_us(mctx);
-                const int32_t encode_result = mtmd_encode_chunk(mctx, chunk);
-                slot.t_vision_encode += (mtmd_get_vision_encode_time_us(mctx) - vision_start) / 1e3;
-                if (encode_result != 0) {
-                    SRV_ERR("%s", "media-embd-batch: vision encode failed\n");
-                    return 0;
-                }
-                const float * src = mtmd_get_output_embd(mctx);
-                if (src == nullptr) {
-                    return 0;
-                }
-                std::memcpy(batch.embd + n_added * (size_t) n_embd,
-                            src, (size_t) n_tok * (size_t) n_embd * sizeof(float));
-
-                // 位置：chunk 自带 (t,y,x,z)
-                const mtmd_image_tokens * it = mtmd_input_chunk_get_tokens_image(chunk);
-                std::vector<mtmd_decoder_pos> rel((size_t) n_tok);
-                mtmd_helper_image_get_decoder_pos(it, pos, rel.data());
-                for (int32_t i = 0; i < n_tok; ++i) {
-                    pos_t[n_added + i] = rel[(size_t) i].t;
-                    pos_y[n_added + i] = rel[(size_t) i].y;
-                    pos_x[n_added + i] = rel[(size_t) i].x;
-                    pos_z[n_added + i] = rel[(size_t) i].z;
-                }
-                n_added += (size_t) n_tok;
-                pos     += mtmd_input_chunk_get_n_pos(chunk);
-
-                slot.prompt.tokens.push_back(chunk);
-                slot.n_prompt_tokens_processed += (size_t) n_tok;
+                plan.push_back(server_media_embd_batch_segment{
+                    /*is_image  =*/ true,
+                    /*start_idx =*/ cursor,
+                    /*n_tokens  =*/ (size_t) n_tok,
+                    /*chunk_ptr =*/ chunk,
+                });
+                cursor         += (size_t) n_tok;
+                planned_tokens += (size_t) n_tok;
+                has_image_chunk = true;
             } else {
-                // ── 一段文本 token（连续的就一起取 embedding）───────────
                 size_t run = 0;
-                while (idx + run < (size_t) slot.task->n_tokens() && n_added + run < cap) {
-                    const llama_token t = input_tokens[idx + run];
-                    if (t == LLAMA_TOKEN_NULL) {
+                while (cursor + run < total_tokens && planned_tokens + run < cap) {
+                    if (input_tokens[cursor + run] == LLAMA_TOKEN_NULL) {
                         break;
                     }
                     run++;
@@ -3979,52 +3993,136 @@ private:
                 if (run == 0) {
                     break;
                 }
-                std::vector<llama_token> ids(run);
-                for (size_t i = 0; i < run; ++i) {
-                    ids[i] = input_tokens[idx + i];
-                }
-                if (llama_model_token_embd(model, ids.data(), (int32_t) run,
-                                           batch.embd + n_added * (size_t) n_embd) != 0) {
-                    SRV_ERR("%s", "media-embd-batch: llama_model_token_embd failed\n");
-                    return 0;
-                }
-                for (size_t i = 0; i < run; ++i) {
-                    pos_t[n_added + i] = pos;
-                    pos_y[n_added + i] = pos;
-                    pos_x[n_added + i] = pos;
-                    pos_z[n_added + i] = n_pos > 1 ? 0 : pos; // 第 4 维与 token 路径一致，填 0
-                    slot.prompt.tokens.push_back(ids[i]);
-                    slot.n_prompt_tokens_processed++;
-                    pos++;
-                }
-                n_added += run;
+                plan.push_back(server_media_embd_batch_segment{
+                    /*is_image  =*/ false,
+                    /*start_idx =*/ cursor,
+                    /*n_tokens  =*/ run,
+                    /*chunk_ptr =*/ nullptr,
+                });
+                cursor         += run;
+                planned_tokens += run;
             }
         }
 
-        if (n_added == 0) {
+        // Pure text segments (no image chunk in this batch) stay on the native token path.
+        if (!has_image_chunk || planned_tokens == 0) {
             return 0;
         }
 
-        // 位置必须 section-major 写回（见函数头注释）
-        for (size_t i = 0; i < n_added; ++i) {
-            batch.pos[i]                = pos_t[i];
-            batch.pos[i + n_added]      = n_pos > 1 ? pos_y[i] : pos_t[i];
-            batch.pos[i + 2 * n_added]  = n_pos > 1 ? pos_x[i] : pos_t[i];
-            batch.pos[i + 3 * n_added]  = n_pos > 1 ? pos_z[i] : pos_t[i];
+        // Phase 2: populate batch.embd and local position buffers WITHOUT mutating slot state.
+        // 注意：seq_id 必须写进 **batch 自己分配** 的数组（llama_batch_init 里 malloc 的），
+        // 不能让 batch.seq_id[i] 指向本函数的局部缓冲 —— 解码发生在本函数返回之后，
+        // 那样就是悬空指针（踩过：seq_id 读到垃圾值 → "Invalid input batch"）。
+        std::vector<llama_pos> pos_t(planned_tokens, 0);
+        std::vector<llama_pos> pos_y(planned_tokens, 0);
+        std::vector<llama_pos> pos_x(planned_tokens, 0);
+        std::vector<llama_pos> pos_z(planned_tokens, 0);
+
+        size_t n_added = 0;
+        llama_pos pos = slot.prompt.tokens.pos_next();
+        double t_vision_encode_ms = 0.0;
+
+        auto encode_image = [&](const server_media_embd_batch_segment & seg) -> bool {
+            const auto * chunk = static_cast<const mtmd_input_chunk *>(seg.chunk_ptr);
+            const mtmd_image_tokens * it = mtmd_input_chunk_get_tokens_image(chunk);
+            if (it == nullptr) {
+                return false;
+            }
+            const int64_t vision_start = mtmd_get_vision_encode_time_us(mctx);
+            const int32_t encode_result = mtmd_encode_chunk(mctx, chunk);
+            t_vision_encode_ms += (mtmd_get_vision_encode_time_us(mctx) - vision_start) / 1e3;
+            if (encode_result != 0) {
+                SRV_ERR("%s", "media-embd-batch: vision encode failed; falling back without mutating slot\n");
+                return false;
+            }
+            const float * src = mtmd_get_output_embd(mctx);
+            if (src == nullptr) {
+                SRV_ERR("%s", "media-embd-batch: vision output embd is null; falling back without mutating slot\n");
+                return false;
+            }
+            std::memcpy(batch.embd + n_added * (size_t) n_embd,
+                        src, seg.n_tokens * (size_t) n_embd * sizeof(float));
+
+            // 位置：chunk 自带 (t,y,x,z)
+            std::vector<mtmd_decoder_pos> rel(seg.n_tokens);
+            mtmd_helper_image_get_decoder_pos(it, pos, rel.data());
+            for (size_t i = 0; i < seg.n_tokens; ++i) {
+                pos_t[n_added + i] = rel[i].t;
+                pos_y[n_added + i] = rel[i].y;
+                pos_x[n_added + i] = rel[i].x;
+                pos_z[n_added + i] = rel[i].z;
+            }
+            n_added += seg.n_tokens;
+            pos     += mtmd_input_chunk_get_n_pos(chunk);
+            return true;
+        };
+
+        auto embed_text = [&](const server_media_embd_batch_segment & seg) -> bool {
+            std::vector<llama_token> ids(seg.n_tokens);
+            for (size_t i = 0; i < seg.n_tokens; ++i) {
+                ids[i] = input_tokens[seg.start_idx + i];
+            }
+            if (llama_model_token_embd(model, ids.data(), (int32_t) seg.n_tokens,
+                                       batch.embd + n_added * (size_t) n_embd) != 0) {
+                SRV_ERR("%s", "media-embd-batch: llama_model_token_embd failed; falling back without mutating slot\n");
+                return false;
+            }
+            for (size_t i = 0; i < seg.n_tokens; ++i) {
+                pos_t[n_added + i] = pos;
+                pos_y[n_added + i] = pos;
+                pos_x[n_added + i] = pos;
+                pos_z[n_added + i] = n_pos > 1 ? 0 : pos; // 第 4 维与 token 路径一致，填 0
+                pos++;
+            }
+            n_added += seg.n_tokens;
+            return true;
+        };
+
+        // Phase 3: atomic commit — only runs if every segment in `plan` succeeded.
+        auto commit = [&]() -> bool {
+            const size_t pos_cap_elems = (size_t) batch_cap * (size_t) batch_pos_cap_mult;
+            if (!server_media_embd_batch_write_positions(
+                    batch.pos, pos_cap_elems,
+                    pos_t.data(), pos_y.data(), pos_x.data(), pos_z.data(),
+                    n_added, n_pos)) {
+                SRV_ERR("%s", "media-embd-batch: batch.pos capacity check failed; falling back without mutating slot\n");
+                return false;
+            }
+            for (size_t i = 0; i < n_added; ++i) {
+                batch.n_seq_id[i]  = 1;
+                batch.seq_id[i][0] = slot.id; // 写进 batch 自己分配的数组，不用局部缓冲
+                // 与 common_batch_add(…, slot.need_embd()) 保持一致：原路径每个 prompt token
+                // 都按 need_embd() 设 logits。DSpine2 仅读取最终输出行的 embd，无需为中间 prompt token 设 logits。
+                batch.logits[i]    = slot.task->need_embd() || (slot.need_embd() && !dft_is_dspine);
+            }
+            batch.n_tokens = (int32_t) n_added;
+            batch_is_embd  = true;
+
+            slot.t_vision_encode += t_vision_encode_ms;
+            for (const auto & seg : plan) {
+                if (seg.is_image) {
+                    const auto * chunk = static_cast<const mtmd_input_chunk *>(seg.chunk_ptr);
+                    slot.prompt.tokens.push_back(chunk);
+                    slot.n_prompt_tokens_processed += seg.n_tokens;
+                } else {
+                    for (size_t i = 0; i < seg.n_tokens; ++i) {
+                        slot.prompt.tokens.push_back(input_tokens[seg.start_idx + i]);
+                    }
+                    slot.n_prompt_tokens_processed += seg.n_tokens;
+                }
+            }
+            return true;
+        };
+
+        const size_t committed = server_media_embd_batch_execute_atomic(
+            plan, encode_image, embed_text, commit);
+        if (committed == 0) {
+            return 0;
         }
-        for (size_t i = 0; i < n_added; ++i) {
-            batch.n_seq_id[i]  = 1;
-            batch.seq_id[i][0] = slot.id; // 写进 batch 自己分配的数组，不用局部缓冲
-            // 与 common_batch_add(…, slot.need_embd()) 保持一致：原路径每个 prompt token
-            // 都按 need_embd() 设 logits。DSpine2 仅读取最终输出行的 embd，无需为中间 prompt token 设 logits。
-            batch.logits[i]    = slot.task->need_embd() || (slot.need_embd() && !dft_is_dspine);
-        }
-        batch.n_tokens  = (int32_t) n_added;
-        batch_is_embd   = true;
 
         SLT_INF(slot, "media-embd-batch: %zu tokens as one embedding batch (%s)\n",
-                n_added, n_pos > 1 ? "M-RoPE" : "1D");
-        return (int32_t) n_added;
+                committed, n_pos > 1 ? "M-RoPE" : "1D");
+        return (int32_t) committed;
     }
 
     int32_t prefill_warm_tail() const {
@@ -4942,7 +5040,7 @@ private:
 
                     // [路线 A] 图文混合时把整段拼成一个 embedding 批次，一次 decode。
                     // 返回 >0 表示已接管，跳过下面的「逐 chunk 解码」与「逐 token 入批」两个循环。
-                    if (prefill_media_embd_batch(slot, input_tokens, n_batch) > 0) {
+                    if (prefill_media_embd_batch(slot, input_tokens, n_batch, alora_scale > 0.0f) > 0) {
                         has_mtmd = true;
                     } else if (!slot.is_processing()) {
                         continue;
