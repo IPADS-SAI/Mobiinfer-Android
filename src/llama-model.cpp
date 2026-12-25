@@ -1056,6 +1056,7 @@ struct llama_model::impl {
     /// 每个设备上「张量必须自己分配」的 buft（见 make_alloc_only_buft）。
     /// MoE 专家张量走它，避免被 mmap 的文件映射包住。nullptr = 后端不支持。
     std::map<ggml_backend_dev_t, ggml_backend_buffer_type_t> alloc_only_buft;
+    std::map<ggml_backend_dev_t, buft_list_t> alloc_only_buft_lists;
 
     struct layer_dev {
         ggml_backend_dev_t dev;
@@ -1484,6 +1485,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
         if (ggml_backend_buffer_type_t buft = make_alloc_only_buft(dev.dev)) {
             pimpl->alloc_only_buft.emplace(dev.dev, buft);
+            pimpl->alloc_only_buft_lists.emplace(dev.dev, buft_list_t{{dev.dev, buft}});
         }
     }
 
@@ -2047,19 +2049,13 @@ ggml_tensor * llama_model_base::create_tensor_own_alloc(llama_model_loader & ml,
     // 诊断开关：退回「和非专家权重共用一个 buffer」的旧行为，用于 A/B。
     const bool disabled = llama_moe::env::flag("LLAMA_MOE_NO_OWN_ALLOC", false);
 
-    const auto it = dev ? pimpl->alloc_only_buft.find(dev) : pimpl->alloc_only_buft.end();
-    if (it == pimpl->alloc_only_buft.end() || disabled) {
+    const auto it = dev ? pimpl->alloc_only_buft_lists.find(dev) : pimpl->alloc_only_buft_lists.end();
+    if (it == pimpl->alloc_only_buft_lists.end() || disabled) {
         return create_tensor(ml, tn, ne, flags);
     }
 
-    static std::map<ggml_backend_dev_t, buft_list_t> lists;
-    buft_list_t & list = lists[dev];
-    if (list.empty()) {
-        list.emplace_back(dev, it->second);
-    }
-
     return ml.create_tensor(
-        hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, &list,
+        hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, &it->second,
         tn, ne, flags);
 }
 
