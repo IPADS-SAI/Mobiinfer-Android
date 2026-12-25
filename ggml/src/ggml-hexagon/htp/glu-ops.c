@@ -1350,9 +1350,6 @@ static int execute_op_glu_f32(struct htp_ops_context * octx) {
     }
 
     const struct htp_glu_kernel_params * kparams = (const struct htp_glu_kernel_params *) octx->kernel_params;
-    if (kparams->src1_hadamard_n != 0u) {
-        return HTP_STATUS_NO_SUPPORT;
-    }
 
     if (!htp_ops_context_set_n_hvx(octx, kparams->n_hvx)) {
         return HTP_STATUS_INVAL_PARAMS;
