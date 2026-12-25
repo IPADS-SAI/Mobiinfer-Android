@@ -639,7 +639,7 @@ struct vk_device_struct {
     bool pipeline_robustness;
     bool memory_priority;
     vk::Device device;
-    std::atomic<bool> device_lost { false };
+    vk_device_error_state error_state;
     uint32_t vendor_id;
     vk::DriverId driver_id;
     vk_device_architecture architecture;
@@ -2035,6 +2035,7 @@ struct ggml_backend_vk_context {
     int32_t query_idx {};
 
     vk_error_state error_state;
+    uint64_t observed_device_error_epoch = 0;
 };
 
 static bool ggml_vk_is_device_lost_exception(const std::exception & e) noexcept {
@@ -2078,9 +2079,10 @@ static const char * ggml_vk_exception_kind(const std::exception & e) noexcept {
     return "std::exception";
 }
 
-static void ggml_vk_mark_device_lost_if_needed(const vk_device & dev, bool is_device_lost) noexcept {
+static void ggml_vk_mark_device_lost_if_needed(
+        const vk_device & dev, bool is_device_lost, const char * site = nullptr, const char * detail = nullptr) noexcept {
     if (is_device_lost && dev) {
-        dev->device_lost.store(true, std::memory_order_relaxed);
+        dev->error_state.mark_device_lost(site, detail);
     }
 }
 
@@ -2089,7 +2091,14 @@ static bool ggml_vk_context_device_lost(const ggml_backend_vk_context * ctx) noe
         return false;
     }
     return ctx->error_state.is_device_lost() ||
-           (ctx->device && ctx->device->device_lost.load(std::memory_order_relaxed));
+           (ctx->device && ctx->device->error_state.is_device_lost());
+}
+
+static bool ggml_vk_pull_device_error(ggml_backend_vk_context * ctx) noexcept {
+    if (!ctx || !ctx->device) {
+        return false;
+    }
+    return ctx->device->error_state.propagate_to(ctx->observed_device_error_epoch, ctx->error_state);
 }
 
 static void ggml_vk_discard_unsubmitted_on_error(ggml_backend_vk_context * ctx, bool is_device_lost) noexcept {
@@ -2115,7 +2124,7 @@ static void ggml_vk_record_async_exception(
         ggml_backend_vk_context * ctx, const char * site, const std::exception & e, bool discard_batch = true) noexcept {
     const bool is_lost = ggml_vk_is_device_lost_exception(e);
     if (ctx) {
-        ggml_vk_mark_device_lost_if_needed(ctx->device, is_lost);
+        ggml_vk_mark_device_lost_if_needed(ctx->device, is_lost, site, e.what());
         ctx->error_state.record_async_error(site, e.what(), is_lost);
         if (discard_batch) {
             ggml_vk_discard_unsubmitted_on_error(ctx, is_lost);
@@ -2135,10 +2144,43 @@ static void ggml_vk_record_async_unknown(
     GGML_LOG_ERROR("ggml_vulkan: %s failed [unknown]: non-standard exception\n", site);
 }
 
+// Record a device-scoped fault (both DeviceLost and non-DeviceLost) from a void
+// buffer/device callback so subsequent graph_compute / synchronize_checked on
+// any backend context sharing this device observes and reports the failure.
+static void ggml_vk_record_device_exception(
+        const vk_device & dev, const char * site, const std::exception & e) noexcept {
+    const bool is_lost = ggml_vk_is_device_lost_exception(e);
+    if (dev) {
+        dev->error_state.record_error(site, e.what(), is_lost);
+    }
+    GGML_LOG_ERROR("ggml_vulkan: %s failed [%s]: %s\n", site, ggml_vk_exception_kind(e), e.what());
+}
+
+static void ggml_vk_record_device_exception(
+        const vk_device_ref & dev_ref, const char * site, const std::exception & e) noexcept {
+    ggml_vk_record_device_exception(dev_ref.lock(), site, e);
+}
+
+static void ggml_vk_record_device_unknown(
+        const vk_device & dev, const char * site) noexcept {
+    if (dev) {
+        dev->error_state.record_error(site, "non-standard exception", false);
+    }
+    GGML_LOG_ERROR("ggml_vulkan: %s failed [unknown]: non-standard exception\n", site);
+}
+
+static void ggml_vk_record_device_unknown(
+        const vk_device_ref & dev_ref, const char * site) noexcept {
+    ggml_vk_record_device_unknown(dev_ref.lock(), site);
+}
+
+// Log a device-scoped exception for callbacks that already report non-DeviceLost
+// failure through their return value (e.g. alloc_buffer -> nullptr, cpy_tensor ->
+// false) or during teardown, while still latching sticky device_lost if present.
 static void ggml_vk_log_device_exception(
         const vk_device & dev, const char * site, const std::exception & e) noexcept {
     const bool is_lost = ggml_vk_is_device_lost_exception(e);
-    ggml_vk_mark_device_lost_if_needed(dev, is_lost);
+    ggml_vk_mark_device_lost_if_needed(dev, is_lost, site, e.what());
     GGML_LOG_ERROR("ggml_vulkan: %s failed [%s]: %s\n", site, ggml_vk_exception_kind(e), e.what());
 }
 
@@ -2146,6 +2188,42 @@ static void ggml_vk_log_device_exception(
         const vk_device_ref & dev_ref, const char * site, const std::exception & e) noexcept {
     ggml_vk_log_device_exception(dev_ref.lock(), site, e);
 }
+
+#ifdef GGML_VULKAN_ENABLE_TEST_PROCS
+enum ggml_vk_test_fault_mode : int {
+    GGML_VK_TEST_FAULT_NONE = 0,
+    GGML_VK_TEST_FAULT_NON_DEVICE_LOST = 1,
+    GGML_VK_TEST_FAULT_UNKNOWN_EXCEPTION = 2,
+};
+
+static std::atomic<int> g_vk_test_inject_buffer_error_once { GGML_VK_TEST_FAULT_NONE };
+
+static void ggml_vk_maybe_throw_injected_buffer_error(const char * site) {
+    const int mode = g_vk_test_inject_buffer_error_once.load(std::memory_order_relaxed);
+    if (mode == GGML_VK_TEST_FAULT_NONE) {
+        return;
+    }
+    const int consumed = g_vk_test_inject_buffer_error_once.exchange(
+        GGML_VK_TEST_FAULT_NONE, std::memory_order_acq_rel);
+    if (consumed == GGML_VK_TEST_FAULT_NON_DEVICE_LOST) {
+        throw vk_runtime_failure(
+            std::string("injected non-DeviceLost failure in ") + site,
+            false,
+            static_cast<int>(vk::Result::eErrorOutOfDeviceMemory));
+    }
+    if (consumed == GGML_VK_TEST_FAULT_UNKNOWN_EXCEPTION) {
+        throw 0x564b; // non-std::exception to exercise catch (...)
+    }
+}
+
+static bool ggml_backend_vk_test_inject_buffer_error_once(int mode) {
+    if (mode < GGML_VK_TEST_FAULT_NONE || mode > GGML_VK_TEST_FAULT_UNKNOWN_EXCEPTION) {
+        return false;
+    }
+    g_vk_test_inject_buffer_error_once.store(mode, std::memory_order_release);
+    return true;
+}
+#endif
 
 [[noreturn]] static void ggml_vk_throw_prealloc_too_large(const char * op, uint64_t req_bytes, uint64_t limit_bytes) {
     const std::string detail = std::string("Requested preallocation size exceeds maxStorageBufferRange in ") +
@@ -6731,6 +6809,7 @@ static void ggml_vk_init(ggml_backend_vk_context * ctx, size_t idx) {
     ctx->name = GGML_VK_NAME + std::to_string(idx);
 
     ctx->device = ggml_vk_get_device(idx);
+    ctx->observed_device_error_epoch = ctx->device->error_state.initial_observed_epoch();
 
     ctx->semaphore_idx = 0;
     ctx->event_idx = 0;
@@ -7610,6 +7689,9 @@ static bool ggml_vk_buffer_write_async(vk_context subctx, vk_buffer& dst, size_t
 
 static void ggml_vk_buffer_write_2d(vk_buffer& dst, size_t offset, const void * src, size_t spitch, size_t dpitch, size_t width, size_t height) {
     VK_LOG_DEBUG("ggml_vk_buffer_write_2d(" << width << ", " << height << ")");
+#ifdef GGML_VULKAN_ENABLE_TEST_PROCS
+    ggml_vk_maybe_throw_injected_buffer_error("vk_buffer_write_2d");
+#endif
     // Buffer is already mapped
     if(dst->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible) {
         GGML_ASSERT(dst->memory_property_flags & vk::MemoryPropertyFlagBits::eHostCoherent);
@@ -7618,7 +7700,7 @@ static void ggml_vk_buffer_write_2d(vk_buffer& dst, size_t offset, const void * 
             memcpy((uint8_t *)dst->ptr + offset + i * dpitch, (const uint8_t *) src + i * spitch, width);
         }
     } else {
-        if (dst->device->device_lost.load(std::memory_order_relaxed)) {
+        if (dst->device->error_state.is_device_lost()) {
             throw vk_runtime_failure("Vulkan device lost before vk_buffer_write_2d", true, static_cast<int>(vk::Result::eErrorDeviceLost));
         }
         std::lock_guard<std::recursive_mutex> guard(dst->device->mutex);
@@ -7730,6 +7812,9 @@ static bool ggml_vk_buffer_read_async(vk_context subctx, vk_buffer& src, size_t 
 
 static void ggml_vk_buffer_read_2d(vk_buffer& src, size_t offset, void * dst, size_t spitch, size_t dpitch, size_t width, size_t height) {
     VK_LOG_DEBUG("ggml_vk_buffer_read_2d(" << src->buffer << ", " << offset << ", " << width << ", " << height << ")");
+#ifdef GGML_VULKAN_ENABLE_TEST_PROCS
+    ggml_vk_maybe_throw_injected_buffer_error("vk_buffer_read_2d");
+#endif
 
     // If the device is not an UMA device the memory is host-accessible through rebar. While writing
     // through PCIe is sufficient fast reading back data from PCIe is slower than going through
@@ -7748,7 +7833,7 @@ static void ggml_vk_buffer_read_2d(vk_buffer& src, size_t offset, void * dst, si
             memcpy((uint8_t *) dst + i * dpitch, (const uint8_t *) src->ptr + offset + i * spitch, width);
         }
     } else {
-        if (src->device->device_lost.load(std::memory_order_relaxed)) {
+        if (src->device->error_state.is_device_lost()) {
             throw vk_runtime_failure("Vulkan device lost before vk_buffer_read_2d", true, static_cast<int>(vk::Result::eErrorDeviceLost));
         }
         std::lock_guard<std::recursive_mutex> guard(src->device->mutex);
@@ -7787,7 +7872,7 @@ static void ggml_vk_buffer_copy_async(vk_context& ctx, vk_buffer& dst, size_t ds
 
 static void ggml_vk_buffer_copy(vk_buffer& dst, size_t dst_offset, vk_buffer& src, size_t src_offset, size_t size) {
     if (src->device == dst->device) {
-        if (src->device->device_lost.load(std::memory_order_relaxed)) {
+        if (src->device->error_state.is_device_lost()) {
             throw vk_runtime_failure("Vulkan device lost before vk_buffer_copy", true, static_cast<int>(vk::Result::eErrorDeviceLost));
         }
         std::lock_guard<std::recursive_mutex> guard(src->device->mutex);
@@ -7823,6 +7908,9 @@ static void ggml_vk_buffer_memset_async(vk_context& ctx, vk_buffer& dst, size_t 
 
 static void ggml_vk_buffer_memset(vk_buffer& dst, size_t offset, uint32_t c, size_t size) {
     VK_LOG_DEBUG("ggml_vk_buffer_memset(" << offset << ", " << c << ", " << size << ")");
+#ifdef GGML_VULKAN_ENABLE_TEST_PROCS
+    ggml_vk_maybe_throw_injected_buffer_error("vk_buffer_memset");
+#endif
 
     if (dst->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible &&
         dst->device->uma) {
@@ -7830,7 +7918,7 @@ static void ggml_vk_buffer_memset(vk_buffer& dst, size_t offset, uint32_t c, siz
         return;
     }
 
-    if (dst->device->device_lost.load(std::memory_order_relaxed)) {
+    if (dst->device->error_state.is_device_lost()) {
         throw vk_runtime_failure("Vulkan device lost before vk_buffer_memset", true, static_cast<int>(vk::Result::eErrorDeviceLost));
     }
     std::lock_guard<std::recursive_mutex> guard(dst->device->mutex);
@@ -14606,9 +14694,9 @@ static void ggml_backend_vk_buffer_memset_tensor(ggml_backend_buffer_t buffer, g
     try {
         ggml_vk_buffer_memset(buf, vk_tensor_offset(tensor) + tensor->view_offs + offset, val32, size);
     } catch (const std::exception & e) {
-        ggml_vk_log_device_exception(buf_ctx->device, "buffer_memset_tensor", e);
+        ggml_vk_record_device_exception(buf_ctx->device, "buffer_memset_tensor", e);
     } catch (...) {
-        GGML_LOG_ERROR("ggml_vulkan: buffer_memset_tensor failed [unknown]: non-standard exception\n");
+        ggml_vk_record_device_unknown(buf_ctx->device, "buffer_memset_tensor");
     }
 }
 
@@ -14624,9 +14712,9 @@ static void ggml_backend_vk_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml
     try {
         ggml_vk_buffer_write(buf, vk_tensor_offset(tensor) + tensor->view_offs + offset, data, size);
     } catch (const std::exception & e) {
-        ggml_vk_log_device_exception(buf_ctx->device, "buffer_set_tensor", e);
+        ggml_vk_record_device_exception(buf_ctx->device, "buffer_set_tensor", e);
     } catch (...) {
-        GGML_LOG_ERROR("ggml_vulkan: buffer_set_tensor failed [unknown]: non-standard exception\n");
+        ggml_vk_record_device_unknown(buf_ctx->device, "buffer_set_tensor");
     }
 }
 
@@ -14644,9 +14732,9 @@ static void ggml_backend_vk_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, g
     try {
         ggml_vk_buffer_write_2d(buf, vk_tensor_offset(tensor) + tensor->view_offs + offset, data, stride_data, stride_tensor, size, n_copies);
     } catch (const std::exception & e) {
-        ggml_vk_log_device_exception(buf_ctx->device, "buffer_set_tensor_2d", e);
+        ggml_vk_record_device_exception(buf_ctx->device, "buffer_set_tensor_2d", e);
     } catch (...) {
-        GGML_LOG_ERROR("ggml_vulkan: buffer_set_tensor_2d failed [unknown]: non-standard exception\n");
+        ggml_vk_record_device_unknown(buf_ctx->device, "buffer_set_tensor_2d");
     }
 }
 
@@ -14663,9 +14751,9 @@ static void ggml_backend_vk_buffer_get_tensor(ggml_backend_buffer_t buffer, cons
     try {
         ggml_vk_buffer_read(buf, vk_tensor_offset(tensor) + tensor->view_offs + offset, data, size);
     } catch (const std::exception & e) {
-        ggml_vk_log_device_exception(buf_ctx->device, "buffer_get_tensor", e);
+        ggml_vk_record_device_exception(buf_ctx->device, "buffer_get_tensor", e);
     } catch (...) {
-        GGML_LOG_ERROR("ggml_vulkan: buffer_get_tensor failed [unknown]: non-standard exception\n");
+        ggml_vk_record_device_unknown(buf_ctx->device, "buffer_get_tensor");
     }
 }
 
@@ -14684,9 +14772,9 @@ static void ggml_backend_vk_buffer_get_tensor_2d(ggml_backend_buffer_t buffer, c
     try {
         ggml_vk_buffer_read_2d(buf, vk_tensor_offset(tensor) + tensor->view_offs + offset, data, stride_tensor, stride_data, size, n_copies);
     } catch (const std::exception & e) {
-        ggml_vk_log_device_exception(buf_ctx->device, "buffer_get_tensor_2d", e);
+        ggml_vk_record_device_exception(buf_ctx->device, "buffer_get_tensor_2d", e);
     } catch (...) {
-        GGML_LOG_ERROR("ggml_vulkan: buffer_get_tensor_2d failed [unknown]: non-standard exception\n");
+        ggml_vk_record_device_unknown(buf_ctx->device, "buffer_get_tensor_2d");
     }
 }
 
@@ -14706,7 +14794,13 @@ static bool ggml_backend_vk_buffer_cpy_tensor(ggml_backend_buffer_t buffer, cons
             ggml_vk_buffer_copy(dst_buf, vk_tensor_offset(dst) + dst->view_offs, src_buf, vk_tensor_offset(src) + src->view_offs, ggml_nbytes(src));
             return true;
         } catch (const std::exception & e) {
+            // Returning false allows ggml_backend_tensor_copy() to fall back to
+            // host staging (get_tensor + set_tensor), which propagates any
+            // persistent failure via device error_state. Always latch DeviceLost.
             ggml_vk_log_device_exception(dst_buf_ctx->device, "buffer_cpy_tensor", e);
+            if (ggml_vk_is_device_lost_exception(e) && src_buf->device != dst_buf->device) {
+                ggml_vk_mark_device_lost_if_needed(src_buf->device, true, "buffer_cpy_tensor", e.what());
+            }
             return false;
         } catch (...) {
             GGML_LOG_ERROR("ggml_vulkan: buffer_cpy_tensor failed [unknown]: non-standard exception\n");
@@ -14724,9 +14818,9 @@ static void ggml_backend_vk_buffer_clear(ggml_backend_buffer_t buffer, uint8_t v
     try {
         ggml_vk_buffer_memset(ctx->dev_buffer, 0, value, buffer->size);
     } catch (const std::exception & e) {
-        ggml_vk_log_device_exception(ctx->device, "buffer_clear", e);
+        ggml_vk_record_device_exception(ctx->device, "buffer_clear", e);
     } catch (...) {
-        GGML_LOG_ERROR("ggml_vulkan: buffer_clear failed [unknown]: non-standard exception\n");
+        ggml_vk_record_device_unknown(ctx->device, "buffer_clear");
     }
 }
 
@@ -14824,7 +14918,7 @@ static void ggml_backend_vk_host_buffer_free_buffer(ggml_backend_buffer_t buffer
             ggml_vk_host_free(vk_instance.devices[0], buffer->context);
         }
     } catch (const std::exception & e) {
-        GGML_LOG_ERROR("ggml_vulkan: host_buffer_free_buffer failed [%s]: %s\n", ggml_vk_exception_kind(e), e.what());
+        ggml_vk_log_device_exception(vk_instance.devices[0], "host_buffer_free_buffer", e);
     } catch (...) {
         GGML_LOG_ERROR("ggml_vulkan: host_buffer_free_buffer failed [unknown]: non-standard exception\n");
     }
@@ -15285,6 +15379,8 @@ static bool ggml_backend_vk_synchronize_impl(ggml_backend_t backend, bool consum
         return false;
     }
 
+    ggml_vk_pull_device_error(ctx);
+
     if (ggml_vk_context_device_lost(ctx)) {
         ctx->error_state.mark_device_lost("synchronize", "Vulkan device lost");
         if (ctx->error_state.consume_unreported()) {
@@ -15318,7 +15414,7 @@ static bool ggml_backend_vk_synchronize_impl(ggml_backend_t backend, bool consum
         return !prior_error;
     } catch (const std::exception & e) {
         const bool is_lost = ggml_vk_is_device_lost_exception(e);
-        ggml_vk_mark_device_lost_if_needed(ctx->device, is_lost);
+        ggml_vk_mark_device_lost_if_needed(ctx->device, is_lost, "synchronize", e.what());
         if (consume_recoverable) {
             if (is_lost) {
                 ctx->error_state.mark_device_lost("synchronize", e.what());
@@ -15900,7 +15996,7 @@ static ggml_status ggml_vk_handle_graph_compute_failure(
         return GGML_STATUS_FAILED;
     }
 
-    ggml_vk_mark_device_lost_if_needed(ctx->device, is_device_lost);
+    ggml_vk_mark_device_lost_if_needed(ctx->device, is_device_lost, "graph_compute", detail);
     ctx->error_state.record_graph_failure("graph_compute", detail, is_device_lost);
 
     if (active_node != nullptr) {
@@ -15919,7 +16015,7 @@ static ggml_status ggml_vk_handle_graph_compute_failure(
         [&] { ggml_vk_graph_cleanup(ctx); },
         ggml_vk_is_device_lost_exception,
         [&](const char * recovery_err, bool recovery_lost) {
-            ggml_vk_mark_device_lost_if_needed(ctx->device, recovery_lost);
+            ggml_vk_mark_device_lost_if_needed(ctx->device, recovery_lost, "graph_compute_recovery", recovery_err);
             ctx->error_state.record_graph_failure("graph_compute_recovery", recovery_err, recovery_lost);
             GGML_LOG_ERROR("ggml_vulkan: graph_compute recovery sync failed%s: %s\n",
                 recovery_lost ? " [device_lost]" : "", recovery_err ? recovery_err : "unknown");
@@ -15934,6 +16030,8 @@ static ggml_status ggml_vk_handle_graph_compute_failure(
 static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+
+    ggml_vk_pull_device_error(ctx);
 
     if (ggml_vk_context_device_lost(ctx)) {
         ctx->error_state.mark_device_lost("graph_compute", "Vulkan device lost");
@@ -16645,6 +16743,7 @@ static void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * 
         graph->nodes[i] = new_order[i];
     }
 } catch (const std::exception & e) {
+    // Best-effort CPU node reorder; graph->nodes is untouched on exception.
     GGML_LOG_ERROR("ggml_vulkan: graph_optimize failed [%s]: %s\n", ggml_vk_exception_kind(e), e.what());
 } catch (...) {
     GGML_LOG_ERROR("ggml_vulkan: graph_optimize failed [unknown]: non-standard exception\n");
@@ -17578,9 +17677,10 @@ static ggml_backend_event_t ggml_backend_vk_device_event_new(ggml_backend_dev_t 
 
 static void ggml_backend_vk_device_event_free(ggml_backend_dev_t dev, ggml_backend_event_t event) {
     vk_event * vkev = (vk_event *)event->context;
+    vk_device device;
     try {
         ggml_backend_vk_device_context * ctx = (ggml_backend_vk_device_context *)dev->context;
-        auto device = ggml_vk_get_device(ctx->device);
+        device = ggml_vk_get_device(ctx->device);
 
         device->device.destroySemaphore(vkev->tl_semaphore.s);
         for (auto& ev : vkev->events_free) {
@@ -17593,7 +17693,7 @@ static void ggml_backend_vk_device_event_free(ggml_backend_dev_t dev, ggml_backe
             device->device.destroyEvent(vkev->event);
         }
     } catch (const std::exception & e) {
-        GGML_LOG_ERROR("ggml_vulkan: device_event_free failed [%s]: %s\n", ggml_vk_exception_kind(e), e.what());
+        ggml_vk_log_device_exception(device, "device_event_free", e);
     } catch (...) {
         GGML_LOG_ERROR("ggml_vulkan: device_event_free failed [unknown]: non-standard exception\n");
     }
@@ -17607,7 +17707,7 @@ static void ggml_backend_vk_device_event_synchronize(ggml_backend_dev_t dev, ggm
     try {
         ggml_backend_vk_device_context * ctx = (ggml_backend_vk_device_context *)dev->context;
         device = ggml_vk_get_device(ctx->device);
-        if (device->device_lost.load(std::memory_order_relaxed)) {
+        if (device->error_state.is_device_lost()) {
             return;
         }
         vk_event *vkev = (vk_event *)event->context;
@@ -17637,9 +17737,9 @@ static void ggml_backend_vk_device_event_synchronize(ggml_backend_dev_t dev, ggm
             }
         }
     } catch (const std::exception & e) {
-        ggml_vk_log_device_exception(device, "device_event_synchronize", e);
+        ggml_vk_record_device_exception(device, "device_event_synchronize", e);
     } catch (...) {
-        GGML_LOG_ERROR("ggml_vulkan: device_event_synchronize failed [unknown]: non-standard exception\n");
+        ggml_vk_record_device_unknown(device, "device_event_synchronize");
     }
 }
 
@@ -17786,6 +17886,11 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     if (name && strcmp(name, "ggml_backend_synchronize_checked") == 0) {
         return (void *) ggml_backend_vk_synchronize_checked;
     }
+#ifdef GGML_VULKAN_ENABLE_TEST_PROCS
+    if (name && strcmp(name, "ggml_backend_vk_test_inject_buffer_error_once") == 0) {
+        return (void *) ggml_backend_vk_test_inject_buffer_error_once;
+    }
+#endif
     return NULL;
 }
 

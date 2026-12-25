@@ -10,6 +10,7 @@
 #include "../ggml/src/ggml-backend-impl.h"
 #include "ggml-cpu.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -335,6 +336,134 @@ static void test_vulkan_reg_checked_sync() {
     ggml_backend_tensor_get(g.out, vo.data(), 0, n * sizeof(float));
     for (size_t i = 0; i < n; ++i) {
         assert(std::fabs(vo[i] - 2.0f * (va[i] + vb[i])) < 1e-4f);
+    }
+
+    // End-to-end fault injection across the Vulkan buffer/backend boundary:
+    // verify both non-DeviceLost (mode=1) and catch(...) unknown exceptions (mode=2)
+    // from buffer set/get (1D & 2D), memset, and clear propagate to
+    // ggml_backend_synchronize_checked() and ggml_backend_graph_compute().
+    using vk_inject_buffer_err_t = bool (*)(int);
+    auto inject_buffer_err = reinterpret_cast<vk_inject_buffer_err_t>(
+        ggml_backend_reg_get_proc_address(vk_reg, "ggml_backend_vk_test_inject_buffer_error_once"));
+    assert(inject_buffer_err != nullptr);
+    {
+        constexpr int kInjectNone           = 0;
+        constexpr int kInjectNonDeviceLost  = 1;
+        constexpr int kInjectUnknownExcept  = 2;
+
+        assert(!inject_buffer_err(-1));
+        assert(!inject_buffer_err(99));
+        assert(inject_buffer_err(kInjectNone));
+
+        const size_t row_bytes = 64 * sizeof(float);
+        std::vector<float> stale_va(n, -42.0f);
+        std::vector<float> vo_sentinel(n, -999.0f);
+
+        // 1. Non-DeviceLost buffer_set_tensor -> checked_sync fails, then recovers.
+        assert(inject_buffer_err(kInjectNonDeviceLost));
+        ggml_backend_tensor_set(g.a, stale_va.data(), 0, n * sizeof(float));
+        assert(!sync_checked(vk));
+        assert(sync_checked(vk));
+
+        // 2. Non-DeviceLost buffer_set_tensor -> graph_compute rejects stale weights.
+        assert(inject_buffer_err(kInjectNonDeviceLost));
+        ggml_backend_tensor_set(g.a, stale_va.data(), 0, n * sizeof(float));
+        assert(ggml_backend_graph_compute(vk, g.gf) == GGML_STATUS_FAILED);
+        assert(sync_checked(vk));
+
+        // 3. Non-DeviceLost buffer_set_tensor_2d -> checked_sync fails, then recovers.
+        assert(inject_buffer_err(kInjectNonDeviceLost));
+        ggml_backend_tensor_set_2d(g.a, stale_va.data(), 0, row_bytes, 4, row_bytes, row_bytes);
+        assert(!sync_checked(vk));
+        assert(sync_checked(vk));
+
+        // 4. Non-DeviceLost buffer_get_tensor -> output stays stale and checked_sync fails.
+        std::fill(vo_sentinel.begin(), vo_sentinel.end(), -999.0f);
+        assert(inject_buffer_err(kInjectNonDeviceLost));
+        ggml_backend_tensor_get(g.out, vo_sentinel.data(), 0, n * sizeof(float));
+        assert(vo_sentinel[0] == -999.0f);
+        assert(!sync_checked(vk));
+        assert(sync_checked(vk));
+
+        // 5. Non-DeviceLost buffer_get_tensor_2d -> checked_sync fails, then recovers.
+        assert(inject_buffer_err(kInjectNonDeviceLost));
+        ggml_backend_tensor_get_2d(g.out, vo_sentinel.data(), 0, row_bytes, 4, row_bytes, row_bytes);
+        assert(!sync_checked(vk));
+        assert(sync_checked(vk));
+
+        // 6. Non-DeviceLost buffer_memset_tensor & buffer_clear -> checked_sync fails.
+        assert(inject_buffer_err(kInjectNonDeviceLost));
+        ggml_backend_tensor_memset(g.a, 0, 0, n * sizeof(float));
+        assert(!sync_checked(vk));
+        assert(sync_checked(vk));
+
+        assert(inject_buffer_err(kInjectNonDeviceLost));
+        ggml_backend_buffer_clear(g.a->buffer, 0);
+        assert(!sync_checked(vk));
+        assert(sync_checked(vk));
+
+        // 7. catch(...) unknown exception across set/get (1D & 2D), memset, clear,
+        //    including void synchronize before checked_sync (must not swallow error).
+        assert(inject_buffer_err(kInjectUnknownExcept));
+        ggml_backend_tensor_set(g.a, stale_va.data(), 0, n * sizeof(float));
+        assert(!sync_checked(vk));
+        assert(sync_checked(vk));
+
+        assert(inject_buffer_err(kInjectUnknownExcept));
+        ggml_backend_tensor_set_2d(g.a, stale_va.data(), 0, row_bytes, 4, row_bytes, row_bytes);
+        assert(!sync_checked(vk));
+        assert(sync_checked(vk));
+
+        assert(inject_buffer_err(kInjectUnknownExcept));
+        ggml_backend_tensor_get(g.out, vo_sentinel.data(), 0, n * sizeof(float));
+        ggml_backend_synchronize(vk); // void sync must preserve pending fault
+        assert(!sync_checked(vk));
+        assert(sync_checked(vk));
+
+        assert(inject_buffer_err(kInjectUnknownExcept));
+        ggml_backend_tensor_get_2d(g.out, vo_sentinel.data(), 0, row_bytes, 4, row_bytes, row_bytes);
+        assert(!sync_checked(vk));
+        assert(sync_checked(vk));
+
+        assert(inject_buffer_err(kInjectUnknownExcept));
+        ggml_backend_tensor_memset(g.a, 0, 0, n * sizeof(float));
+        assert(!sync_checked(vk));
+        assert(sync_checked(vk));
+
+        assert(inject_buffer_err(kInjectUnknownExcept));
+        ggml_backend_buffer_clear(g.a->buffer, 0);
+        assert(!sync_checked(vk));
+        assert(sync_checked(vk));
+
+        // 8. Cross-context & pre-init propagation: an unconsumed buffer write
+        //    failure is detected by both a newly created context and an existing
+        //    context, while a fresh context created after consumption starts clean.
+        assert(inject_buffer_err(kInjectNonDeviceLost));
+        ggml_backend_tensor_set(g.a, stale_va.data(), 0, n * sizeof(float));
+        ggml_backend_t vk_preinit = ggml_backend_dev_init(dev, nullptr);
+        assert(vk_preinit != nullptr);
+        assert(!sync_checked(vk_preinit));
+        assert(sync_checked(vk_preinit));
+        assert(!sync_checked(vk));
+        assert(sync_checked(vk));
+        ggml_backend_t vk_fresh = ggml_backend_dev_init(dev, nullptr);
+        assert(vk_fresh != nullptr);
+        assert(sync_checked(vk_fresh));
+        ggml_backend_free(vk_fresh);
+        ggml_backend_free(vk_preinit);
+
+        // 9. Healthy recovery after recoverable buffer faults: upload clean data,
+        //    compute, checked_sync, and verify exact numerical output.
+        ggml_backend_tensor_set(g.a, va.data(), 0, n * sizeof(float));
+        ggml_backend_tensor_set(g.b, vb.data(), 0, n * sizeof(float));
+        assert(ggml_backend_graph_compute(vk, g.gf) == GGML_STATUS_SUCCESS);
+        assert(sync_checked(vk));
+        std::fill(vo.begin(), vo.end(), 0.0f);
+        ggml_backend_tensor_get(g.out, vo.data(), 0, n * sizeof(float));
+        assert(sync_checked(vk));
+        for (size_t i = 0; i < n; ++i) {
+            assert(std::fabs(vo[i] - 2.0f * (va[i] + vb[i])) < 1e-4f);
+        }
     }
 
     ggml_gallocr_free(allocr);

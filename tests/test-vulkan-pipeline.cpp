@@ -211,6 +211,132 @@ static int test_error_state_and_recovery() {
     return 0;
 }
 
+static int test_device_error_propagation() {
+    vk_device_error_state dev_err;
+    vk_error_state ctx1_err;
+    vk_error_state ctx2_err;
+    uint64_t ctx1_obs = dev_err.initial_observed_epoch();
+    uint64_t ctx2_obs = dev_err.initial_observed_epoch();
+
+    // 1. Healthy fast-path reports no error.
+    if (dev_err.propagate_to(ctx1_obs, ctx1_err) || ctx1_err.has_error() || dev_err.is_device_lost()) {
+        return 30;
+    }
+
+    // 2. Non-DeviceLost buffer write failure propagates to all live contexts and
+    //    causes checked sync to fail without marking device_lost.
+    dev_err.record_error("buffer_set_tensor", "simulated ErrorOutOfDeviceMemory", false);
+    if (dev_err.is_device_lost()) {
+        return 31;
+    }
+    if (!dev_err.propagate_to(ctx1_obs, ctx1_err) || !ctx1_err.has_error() || ctx1_err.is_device_lost()) {
+        return 32;
+    }
+    if (ctx1_err.last_error.find("buffer_set_tensor") == std::string::npos ||
+            ctx1_err.last_error.find("simulated ErrorOutOfDeviceMemory") == std::string::npos) {
+        return 33;
+    }
+    if (!ctx1_err.consume_for_checked_sync() || ctx1_err.has_error()) {
+        return 34;
+    }
+    // Second checked sync after consumption succeeds (recoverable).
+    if (dev_err.propagate_to(ctx1_obs, ctx1_err) || ctx1_err.consume_for_checked_sync()) {
+        return 35;
+    }
+    // Second live context (created before the failure) must still see the same error!
+    if (!dev_err.propagate_to(ctx2_obs, ctx2_err) || !ctx2_err.consume_async_error() ||
+            !ctx2_err.consume_for_checked_sync()) {
+        return 36;
+    }
+
+    // 3. Fresh context created AFTER all prior errors were consumed starts clean.
+    vk_error_state fresh_err;
+    uint64_t fresh_obs = dev_err.initial_observed_epoch();
+    if (dev_err.propagate_to(fresh_obs, fresh_err) || fresh_err.has_error()) {
+        return 37;
+    }
+
+    // 4. Unknown catch(...) failure on buffer read propagates to both graph_compute
+    //    and synchronize_checked, and is NOT swallowed by void synchronize.
+    dev_err.record_error("buffer_get_tensor_2d", "non-standard exception", false);
+    // Simulate a second unconsumed error arriving before sync: first root message is preserved.
+    dev_err.record_error("buffer_clear", "later noise", false);
+    // Pre-init context created BEFORE anyone consumes this error must still observe it!
+    vk_error_state preinit_err;
+    uint64_t preinit_obs = dev_err.initial_observed_epoch();
+    if (!dev_err.propagate_to(preinit_obs, preinit_err) ||
+            preinit_err.last_error.find("buffer_get_tensor_2d") == std::string::npos ||
+            !preinit_err.consume_for_checked_sync()) {
+        return 38;
+    }
+    // Simulate void synchronize on ctx1 (pulls error without consuming), followed by checked sync.
+    if (!dev_err.propagate_to(ctx1_obs, ctx1_err) || !ctx1_err.has_error()) {
+        return 39;
+    }
+    // Void sync inspects has_error() without clearing; subsequent checked sync MUST fail.
+    if (!ctx1_err.consume_for_checked_sync() || ctx1_err.has_error()) {
+        return 40;
+    }
+    // Drain ctx2 as well.
+    if (!dev_err.propagate_to(ctx2_obs, ctx2_err) || !ctx2_err.consume_for_checked_sync()) {
+        return 41;
+    }
+
+    // 5. After consumption, a new recoverable fault records its own root site/detail.
+    dev_err.record_error("device_event_synchronize", "VK_TIMEOUT", false);
+    if (!dev_err.propagate_to(ctx1_obs, ctx1_err) ||
+            ctx1_err.last_error.find("device_event_synchronize") == std::string::npos ||
+            ctx1_err.last_error.find("VK_TIMEOUT") == std::string::npos ||
+            !ctx1_err.consume_for_checked_sync()) {
+        return 42;
+    }
+
+    // 6. Sticky device_lost overrides recoverable state, preserves first lost cause,
+    //    and propagates stickily to both existing and newly created contexts.
+    dev_err.record_error("buffer_set_tensor", "first ErrorDeviceLost", true);
+    dev_err.record_error("buffer_get_tensor", "secondary device lost noise", true);
+    if (!dev_err.is_device_lost()) {
+        return 43;
+    }
+    if (!dev_err.propagate_to(ctx1_obs, ctx1_err) || !ctx1_err.is_device_lost() ||
+            ctx1_err.last_error.find("first ErrorDeviceLost") == std::string::npos ||
+            !ctx1_err.consume_for_checked_sync() || !ctx1_err.is_device_lost()) {
+        return 44;
+    }
+    vk_error_state post_lost_err;
+    uint64_t post_lost_obs = dev_err.initial_observed_epoch();
+    if (!dev_err.propagate_to(post_lost_obs, post_lost_err) || !post_lost_err.is_device_lost() ||
+            !post_lost_err.consume_for_checked_sync()) {
+        return 45;
+    }
+
+    // 7. Concurrent record_error + propagate_to race check (for ASan/UBSan/TSan).
+    vk_device_error_state race_dev;
+    std::atomic<bool> stop{false};
+    std::thread writer([&] {
+        for (int i = 0; i < 200; ++i) {
+            race_dev.record_error("buffer_set_tensor", "concurrent fault", false);
+        }
+        stop.store(true, std::memory_order_release);
+    });
+    std::thread reader([&] {
+        vk_error_state local_err;
+        uint64_t obs = race_dev.initial_observed_epoch();
+        while (!stop.load(std::memory_order_acquire)) {
+            if (race_dev.propagate_to(obs, local_err)) {
+                (void) local_err.consume_for_checked_sync();
+            }
+        }
+        if (race_dev.propagate_to(obs, local_err)) {
+            (void) local_err.consume_for_checked_sync();
+        }
+    });
+    writer.join();
+    reader.join();
+
+    return 0;
+}
+
 int main() {
     struct mock_device { bool async_use_transfer_queue = true; } device;
     struct mock_context {
@@ -294,5 +420,9 @@ int main() {
         return 3;
     }
 
-    return test_error_state_and_recovery();
+    int rc = test_error_state_and_recovery();
+    if (rc != 0) {
+        return rc;
+    }
+    return test_device_error_propagation();
 }

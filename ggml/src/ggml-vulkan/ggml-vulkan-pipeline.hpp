@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <exception>
@@ -158,6 +159,116 @@ private:
         } catch (...) {
             // Never throw while recording a failure.
         }
+    }
+};
+
+// Single source of truth for device-wide Vulkan faults raised across the
+// buffer/device boundary (e.g. void buffer set/get/2d/memset/clear and
+// device event synchronize) where no ggml_backend_vk_context* is in scope.
+// Each backend context tracks observed_epoch so any pending device failure
+// (both non-DeviceLost and unknown catch(...) errors, as well as sticky
+// device_lost) propagates into ctx->error_state on the next graph_compute
+// or synchronize_checked().
+struct vk_device_error_state {
+    std::atomic<bool> device_lost { false };
+    std::atomic<uint64_t> error_epoch { 0 };
+
+    mutable std::mutex mutex;
+    uint64_t consumed_epoch = 0;
+    std::string last_site;
+    std::string last_error;
+
+    bool is_device_lost() const noexcept {
+        return device_lost.load(std::memory_order_acquire);
+    }
+
+    void mark_device_lost(const char * site, const char * detail) noexcept {
+        record_error(site, detail, true);
+    }
+
+    void record_error(const char * site, const char * detail, bool is_lost) noexcept {
+        try {
+            std::lock_guard<std::mutex> lock(mutex);
+            const uint64_t prev_epoch = error_epoch.load(std::memory_order_relaxed);
+            const bool had_unconsumed = prev_epoch > consumed_epoch;
+            const bool already_lost = device_lost.load(std::memory_order_relaxed);
+
+            // Preserve the first unconsumed root message (and the first
+            // device_lost message once lost), while allowing a fresh fault
+            // after prior errors were consumed to record its own detail.
+            const bool overwrite_msg =
+                last_error.empty() ||
+                (!already_lost && (is_lost || !had_unconsumed));
+            if (overwrite_msg) {
+                last_site = (site && *site) ? site : "";
+                last_error = (detail && *detail) ? detail : "";
+                if (last_error.size() > 256) {
+                    last_error.resize(256);
+                }
+            }
+            if (is_lost) {
+                device_lost.store(true, std::memory_order_release);
+            }
+            error_epoch.store(prev_epoch + 1, std::memory_order_release);
+        } catch (...) {
+            if (is_lost) {
+                device_lost.store(true, std::memory_order_release);
+            }
+            error_epoch.fetch_add(1, std::memory_order_release);
+        }
+    }
+
+    // Initial epoch for a newly created backend context: equals consumed_epoch
+    // so an unconsumed pre-init failure (e.g. failed weight upload before
+    // ggml_backend_vk_init) is still detected, while already-consumed errors
+    // from an earlier session do not spuriously poison a fresh session.
+    uint64_t initial_observed_epoch() const noexcept {
+        try {
+            std::lock_guard<std::mutex> lock(mutex);
+            return consumed_epoch;
+        } catch (...) {
+            return error_epoch.load(std::memory_order_acquire);
+        }
+    }
+
+    // Lock-free fast path when healthy; when a newer device fault exists (or
+    // device is lost), transfers site/detail into dst and advances
+    // observed_epoch and consumed_epoch.
+    bool propagate_to(uint64_t & observed_epoch, vk_error_state & dst) noexcept {
+        const uint64_t cur_epoch = error_epoch.load(std::memory_order_acquire);
+        const bool lost = device_lost.load(std::memory_order_acquire);
+        if (cur_epoch == observed_epoch && !lost) {
+            return false;
+        }
+        std::string site_copy;
+        std::string err_copy;
+        bool final_lost = lost;
+        try {
+            std::lock_guard<std::mutex> lock(mutex);
+            const uint64_t locked_epoch = error_epoch.load(std::memory_order_relaxed);
+            final_lost = device_lost.load(std::memory_order_relaxed);
+            if (locked_epoch == observed_epoch && !final_lost) {
+                return false;
+            }
+            site_copy = last_site;
+            err_copy = last_error;
+            if (locked_epoch > consumed_epoch) {
+                consumed_epoch = locked_epoch;
+            }
+            observed_epoch = locked_epoch;
+        } catch (...) {
+            observed_epoch = cur_epoch;
+        }
+        const char * site_cstr = site_copy.empty() ? "device" : site_copy.c_str();
+        const char * err_cstr = err_copy.empty()
+            ? (final_lost ? "Vulkan device lost" : "Vulkan device buffer/transfer error")
+            : err_copy.c_str();
+        if (final_lost) {
+            dst.mark_device_lost(site_cstr, err_cstr);
+        } else {
+            dst.record_async_error(site_cstr, err_cstr, false);
+        }
+        return true;
     }
 };
 
