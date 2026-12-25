@@ -2048,6 +2048,10 @@ struct llama_moe_slot_runtime::impl {
     void write_error_slot_ids(int layer, ggml_tensor * tensor, bool partial_scatter) const noexcept;
     void rollback_deferred_layer_locked(int layer) noexcept;
     void rollback_deferred_layer(int layer) noexcept;
+    void rollback_unmanaged_pending_locked(
+            int layer, layer_state & state,
+            const std::vector<pending_install> & pending,
+            bool window_mode) noexcept;
     void discard_layer_transient_state(int layer) noexcept;
     void prealloc_pf_delta_pool_async();
     void join_pf_delta_prealloc(bool cancel);

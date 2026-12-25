@@ -574,6 +574,50 @@ void test_backend_reg_unreadable_dir_no_throw() {
     std::printf("  PASS (no uncaught std::filesystem::filesystem_error)\n");
 }
 
+void test_build_pending_slot_overflow_rollback_and_recovery(const ExternalFixture & fx, const std::vector<float> & golden) {
+    std::printf("[case 7] process_build_pending slot-bank overflow rollback + bit-exact recovery\n");
+    for (int matmul_split : { 0, 3 }) {
+        reset_moe_env();
+        setenv("LLAMA_MOE_DECODE_WINDOW", "16", 1);
+        setenv("LLAMA_MOE_WINDOW_MAX_ROWS", "4", 1);
+        setenv("LLAMA_MOE_MATMUL_SPLIT", matmul_split ? "3" : "0", 1);
+        setenv("LLAMA_MOE_IO_THREADS", "2", 1);
+
+        auto s = open_session(fx, /*slot_bank=*/16);
+
+        // 3 tokens * K=8 selects > 16 unique experts, throwing mid-loop inside
+        // process_build_pending AFTER eagerly populating the first 16 slots
+        // (and kSlotPending deferred entries when matmul_split=3) before any disk read.
+        bool threw = false;
+        const int32_t rc = decode_expect_no_throw(s.ctx.get(), { 3, 19, 7 }, 0, threw);
+        require(!threw, "case 7: slot-bank overflow exception escaped pure-C boundary");
+        require(rc < 0, "case 7: expected slot-bank overflow rc < 0, got " + std::to_string(rc));
+
+        llama_synchronize(s.ctx.get());
+        clear_kv(s.ctx.get());
+
+        // Retry on the SAME llama_context with smaller 1-token batches (<= 8 unique
+        // experts per step, fits in 16-slot decode window). If eagerly published unread
+        // slots were not rolled back, the poisoned -1.0f placeholder weights would be
+        // treated as resident hits and diverge wildly from golden.
+        std::vector<float> recovered;
+        int32_t pos = 0;
+        for (llama_token tok : { 3, 19, 7, 2, 4 }) {
+            std::vector<float> logits;
+            std::string err;
+            require(decode_all_logits(s.ctx.get(), s.model.get(), { tok }, pos++, logits, err),
+                    "case 7 (split=" + std::to_string(matmul_split) + "): " + err);
+            recovered.insert(recovered.end(), logits.begin(), logits.end());
+        }
+        const double diff = max_abs_diff(recovered, golden);
+        require(diff < 1e-5,
+                "case 7 (split=" + std::to_string(matmul_split) +
+                "): recovered logits diverged (unread slot leak), max_abs_diff=" + std::to_string(diff));
+        std::printf("  PASS (matmul_split=%d, rc=%d, threw=0, recovery_max_diff=%.3e)\n",
+                    matmul_split, (int) rc, diff);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -598,8 +642,9 @@ int main() {
         test_dummy_read_thread_local_scratch_stress(fx);
         test_cpu_mul_mat_id_negative_slot_mask();
         test_backend_reg_unreadable_dir_no_throw();
+        test_build_pending_slot_overflow_rollback_and_recovery(fx, golden);
 
-        std::printf("ALL 6 C-BOUNDARY SAFETY TESTS PASSED\n");
+        std::printf("ALL 7 C-BOUNDARY SAFETY TESTS PASSED\n");
         return 0;
     } catch (const std::exception & e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());

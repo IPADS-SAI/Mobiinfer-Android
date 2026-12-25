@@ -1913,9 +1913,7 @@ void llama_moe_slot_runtime::process_prefill_phase_b(int layer, ggml_tensor * id
         return;
     }
     if (pimpl->has_step_error()) {
-        const size_t n = (size_t) ids_b->ne[0] * (size_t) ids_b->ne[1];
-        std::vector<int32_t> empty_ids(n, -1);
-        pimpl->write_i32_ids(ids_b, empty_ids);
+        pimpl->write_error_slot_ids(layer, ids_b, /*partial_scatter=*/true);
         if ((size_t) layer < pimpl->phase_b_states.size()) {
             pimpl->phase_b_states[(size_t) layer].active = false;
             pimpl->phase_b_states[(size_t) layer].has_b  = false;
@@ -1923,9 +1921,7 @@ void llama_moe_slot_runtime::process_prefill_phase_b(int layer, ggml_tensor * id
         return;
     }
     if ((size_t) layer >= pimpl->phase_b_states.size() || !pimpl->phase_b_states[(size_t) layer].active) {
-        const size_t n = (size_t) ids_b->ne[0] * (size_t) ids_b->ne[1];
-        std::vector<int32_t> empty_ids(n, -1);
-        pimpl->write_i32_ids(ids_b, empty_ids);
+        pimpl->write_error_slot_ids(layer, ids_b, /*partial_scatter=*/true);
         return;
     }
     auto & pbs = pimpl->phase_b_states[(size_t) layer];
@@ -2226,18 +2222,7 @@ void llama_moe_slot_runtime::impl::abort_decode_split_layer(int layer) {
             }
             state.manager->release_selected();
         } else {
-            for (const auto & item : ds.pending) {
-                if (item.slot >= 0 && (size_t) item.slot < state.slot_to_expert.size() &&
-                    state.slot_to_expert[(size_t) item.slot] == kSlotPending) {
-                    clear_legacy_pf_fresh(state, item.slot, false);
-                    state.slot_to_expert[(size_t) item.slot] = kSlotFree;
-                }
-                if (item.expert >= 0 && (size_t) item.expert < state.expert_to_slot.size() &&
-                    state.expert_to_slot[(size_t) item.expert] == item.slot) {
-                    state.expert_to_slot[(size_t) item.expert] = kSlotFree;
-                    mark_stage2_table_dirty(state);
-                }
-            }
+            rollback_unmanaged_pending_locked(layer, state, ds.pending, /*window_mode=*/true);
             std::fill(state.protected_experts.begin(), state.protected_experts.end(), 0);
         }
         if (protected_layer == layer) {
@@ -3294,6 +3279,36 @@ void llama_moe_slot_runtime::impl::rollback_deferred_layer(int layer) noexcept {
         std::lock_guard<std::mutex> lk(layers[(size_t) layer].mutex);
         rollback_deferred_layer_locked(layer);
     } catch (...) {
+    }
+}
+
+void llama_moe_slot_runtime::impl::rollback_unmanaged_pending_locked(
+        int layer, layer_state & state,
+        const std::vector<pending_install> & pending,
+        bool window_mode) noexcept {
+    // Zero-evict shared prefill routes via identity logical slots (slot == expert)
+    // and never mutates Decode's slot_to_expert / expert_to_slot tables.
+    const bool zero_evict_shared_prefill =
+        !window_mode && pf_shared_routes_active && !state.dec_overlaps_prefill;
+    if (!zero_evict_shared_prefill) {
+        for (const auto & p : pending) {
+            if (p.slot >= 0 && (size_t) p.slot < state.slot_to_expert.size()) {
+                const int32_t cur = state.slot_to_expert[(size_t) p.slot];
+                if (cur == p.expert || cur == kSlotPending) {
+                    clear_legacy_pf_fresh(state, p.slot, false);
+                    state.slot_to_expert[(size_t) p.slot] = kSlotFree;
+                }
+            }
+            if (p.expert >= 0 && (size_t) p.expert < state.expert_to_slot.size() &&
+                state.expert_to_slot[(size_t) p.expert] == p.slot) {
+                state.expert_to_slot[(size_t) p.expert] = kSlotFree;
+                mark_stage2_table_dirty(state);
+            }
+        }
+    }
+    rollback_deferred_layer_locked(layer);
+    if (shared_decode_cache) {
+        shared_decode_cache->clear();
     }
 }
 
@@ -4881,6 +4896,7 @@ void llama_moe_slot_runtime::impl::process_build_pending(
     const int32_t split_at   = n_used_row - matmul_split;
     const bool defer_by_rank = allow_defer && window_mode && matmul_split > 0 && split_at > 0;
 
+    try {
     if (shared_decode) {
         for (int32_t expert = 0; expert < n_expert; ++expert) {
             if (requested[expert] && shared_decode->slot(layer, expert) < 0) {
@@ -5047,6 +5063,13 @@ void llama_moe_slot_runtime::impl::process_build_pending(
             handoff_trace.emit("LEGACY_MAPPING_VISIBLE", submitted, expert, slot);
         }
     }
+    } catch (...) {
+        if (!managed) {
+            rollback_unmanaged_pending_locked(layer, state, pending, window_mode);
+            pending.clear();
+        }
+        throw;
+    }
 }
 
 size_t llama_moe_slot_runtime::impl::process_prepare_install_budget(int layer, layer_state & state, const moe_handoff_context & trace_context, io_trace_payload & needed_trace) {
@@ -5140,22 +5163,8 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::proce
                 // Roll back eagerly published unmanaged mappings and deferred kSlotPending
                 // reservations so a failed read never leaves corrupt/partial slots visible
                 // as resident hits or permanently leaked kSlotPending slots on recovery.
-                for (const auto & p : pending) {
-                    if (p.slot >= 0 && (size_t) p.slot < state.slot_to_expert.size() &&
-                        state.slot_to_expert[(size_t) p.slot] == p.expert) {
-                        clear_legacy_pf_fresh(state, p.slot, false);
-                        state.slot_to_expert[(size_t) p.slot] = kSlotFree;
-                    }
-                    if (p.expert >= 0 && (size_t) p.expert < state.expert_to_slot.size() &&
-                        state.expert_to_slot[(size_t) p.expert] == p.slot) {
-                        state.expert_to_slot[(size_t) p.expert] = kSlotFree;
-                        mark_stage2_table_dirty(state);
-                    }
-                }
-                rollback_deferred_layer_locked(layer);
-                if (shared_decode_cache && window_mode) {
-                    shared_decode_cache->clear();
-                }
+                rollback_unmanaged_pending_locked(layer, state, pending, window_mode);
+                pending.clear();
                 throw;
             }
         }
@@ -6352,6 +6361,22 @@ void llama_moe_slot_runtime::process(
     if (pending.capacity() < pending_cap) {
         pending.reserve(pending_cap);
     }
+    struct unmanaged_pending_guard {
+        llama_moe_slot_runtime::impl & owner;
+        int layer;
+        llama_moe_slot_runtime::impl::layer_state & state;
+        bool active;
+        bool window_mode;
+        bool committed = false;
+        ~unmanaged_pending_guard() {
+            if (!active || committed) {
+                return;
+            }
+            owner.rollback_unmanaged_pending_locked(layer, state, state.scratch_pending, window_mode);
+            state.scratch_pending.clear();
+        }
+    } unmanaged_guard{*pimpl, layer, state, !managed, window_mode};
+
     bool paging_evicted = false;
     pimpl->process_build_pending(layer, state, window_mode, managed, prefill_pf_mode,
         deferred, shared_decode, n_used, alloc_lo, alloc_hi, has_keep, paging_evicted, trace_context);
@@ -6367,6 +6392,7 @@ void llama_moe_slot_runtime::process(
     try {
         timing = pimpl->process_install_demand(layer, state, managed, window_mode,
             process_lock, trace_context, needed_trace, io_needed_count);
+        unmanaged_guard.committed = true;
     } catch (const llama_moe_prefill_allocation_failure & ex) {
         // Synchronous fills run inside a graph callback. Mirror the worker
         // failure path so no exception escapes through the CPU backend.
@@ -6573,18 +6599,7 @@ void llama_moe_slot_runtime::process_decode_phase_a(
             state.manager->release_selected();
         } else {
             const auto & plist = pending_moved_to_ds ? ds.pending : state.scratch_pending;
-            for (const auto & item : plist) {
-                if (item.slot >= 0 && (size_t) item.slot < state.slot_to_expert.size() &&
-                    state.slot_to_expert[(size_t) item.slot] == kSlotPending) {
-                    pimpl->clear_legacy_pf_fresh(state, item.slot, false);
-                    state.slot_to_expert[(size_t) item.slot] = kSlotFree;
-                }
-                if (item.expert >= 0 && (size_t) item.expert < state.expert_to_slot.size() &&
-                    state.expert_to_slot[(size_t) item.expert] == item.slot) {
-                    state.expert_to_slot[(size_t) item.expert] = kSlotFree;
-                    pimpl->mark_stage2_table_dirty(state);
-                }
-            }
+            pimpl->rollback_unmanaged_pending_locked(layer, state, plist, /*window_mode=*/true);
             std::fill(state.protected_experts.begin(), state.protected_experts.end(), 0);
         }
         if (pimpl->protected_layer == layer) {
