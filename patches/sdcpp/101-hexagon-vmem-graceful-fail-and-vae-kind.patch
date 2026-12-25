@@ -1,0 +1,621 @@
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon-mem-policy.h b/ggml/src/ggml-hexagon/ggml-hexagon-mem-policy.h
+index ffa0066..b0bb6d0 100644
+--- a/ggml/src/ggml-hexagon/ggml-hexagon-mem-policy.h
++++ b/ggml/src/ggml-hexagon/ggml-hexagon-mem-policy.h
+@@ -176,13 +176,18 @@ inline ggml_hexagon_arch_memory_profile ggml_hexagon_get_arch_memory_profile(int
+ //   2. env_sd_mbuf    (SD_HEXAGON_MBUF)
+ //   3. architecture default profile
+ // Intentionally ignores process-global GGML_HEXAGON_MBUF.
++// When effective_vmem > 0, enforces mbuf_dyn <= effective_vmem (otherwise uses
++// profile.default_vmem) so a single dynamic compute buffer cannot exceed the
++// 32-bit DSP VMEM window enforced by ggml_hexagon_opbatch::b_vmem_max.
+ inline ggml_hexagon_resolved_memory_policy ggml_hexagon_resolve_memory_policy(
+         int          arch,
+         const char * param_override,
+-        const char * env_sd_mbuf) {
++        const char * env_sd_mbuf,
++        size_t       effective_vmem = 0) {
+     using namespace ggml_hexagon_mem_policy_detail;
+ 
+     const ggml_hexagon_arch_memory_profile profile = ggml_hexagon_get_arch_memory_profile(arch);
++    const size_t vmem_cap = (effective_vmem > 0) ? effective_vmem : profile.default_vmem;
+ 
+     ggml_hexagon_resolved_memory_policy res;
+     res.mbuf_dyn               = profile.mbuf_dyn;
+@@ -204,6 +209,14 @@ inline ggml_hexagon_resolved_memory_policy ggml_hexagon_resolve_memory_policy(
+         spec        = env_str;
+         base_source = "env:SD_HEXAGON_MBUF";
+     } else {
++        if (vmem_cap > 0 && res.mbuf_dyn > vmem_cap) {
++            res.warnings.push_back(
++                "ggml-hex: mbuf_dyn (" + std::to_string(res.mbuf_dyn / kMiB) +
++                "M) exceeds effective vmem (" + std::to_string(vmem_cap / kMiB) +
++                "M) in arch_default, clamping mbuf_dyn to vmem");
++            res.mbuf_dyn = vmem_cap;
++            res.source   = "arch_default+fallback";
++        }
+         return res;
+     }
+ 
+@@ -270,7 +283,80 @@ inline ggml_hexagon_resolved_memory_policy ggml_hexagon_resolve_memory_policy(
+         }
+     }
+ 
++    // Dynamic compute buffers always use non-extended 32-bit DSP VA mappings,
++    // so a single dynamic buffer cap cannot exceed the session's VMEM limit.
++    if (vmem_cap > 0 && res.mbuf_dyn > vmem_cap) {
++        res.warnings.push_back(
++            "ggml-hex: mbuf_dyn (" + std::to_string(res.mbuf_dyn / kMiB) +
++            "M) exceeds effective vmem (" + std::to_string(vmem_cap / kMiB) +
++            "M) in " + base_source + ", clamping mbuf_dyn to vmem");
++        res.mbuf_dyn = vmem_cap;
++        had_fallback = true;
++    }
++
+     res.reported_total = res.mbuf_total ? res.mbuf_total : res.default_reported_total;
+     res.source         = had_fallback ? (base_source + "+fallback") : base_source;
+     return res;
+ }
++
++enum ggml_hexagon_fit_reject_reason {
++    GGML_HEXAGON_FIT_OK   = 0,
++    GGML_HEXAGON_FIT_OPS  = 1,
++    GGML_HEXAGON_FIT_BUFS = 2,
++    GGML_HEXAGON_FIT_TENS = 3,
++    GGML_HEXAGON_FIT_VMEM = 4,
++};
++
++inline const char * ggml_hexagon_fit_reject_reason_str(ggml_hexagon_fit_reject_reason reason) {
++    switch (reason) {
++        case GGML_HEXAGON_FIT_OK:   return "ok";
++        case GGML_HEXAGON_FIT_OPS:  return "ops";
++        case GGML_HEXAGON_FIT_BUFS: return "bufs";
++        case GGML_HEXAGON_FIT_TENS: return "tens";
++        case GGML_HEXAGON_FIT_VMEM: return "vmem";
++    }
++    return "unknown";
++}
++
++struct ggml_hexagon_fit_check_result {
++    ggml_hexagon_fit_reject_reason reason     = GGML_HEXAGON_FIT_OK;
++    size_t                         would_ops  = 0;
++    size_t                         would_bufs = 0;
++    size_t                         would_tens = 0;
++    size_t                         would_vmem = 0;
++
++    bool fits() const { return reason == GGML_HEXAGON_FIT_OK; }
++};
++
++inline size_t ggml_hexagon_sat_add(size_t a, size_t b) {
++    return (b > std::numeric_limits<size_t>::max() - a)
++               ? std::numeric_limits<size_t>::max()
++               : (a + b);
++}
++
++// Pure, overflow-safe batch-fit evaluator shared by ggml_hexagon_opbatch and
++// host unit tests. Preserves exact check order: ops -> bufs -> tens -> vmem.
++inline ggml_hexagon_fit_check_result ggml_hexagon_eval_batch_fit(
++        size_t cur_ops,  size_t extra_ops,  size_t max_ops,
++        size_t cur_bufs, size_t extra_bufs, size_t max_bufs,
++        size_t cur_tens, size_t extra_tens, size_t max_tens,
++        size_t cur_vmem, size_t extra_vmem, size_t max_vmem) {
++    ggml_hexagon_fit_check_result res;
++    res.would_ops  = ggml_hexagon_sat_add(cur_ops,  extra_ops);
++    res.would_bufs = ggml_hexagon_sat_add(cur_bufs, extra_bufs);
++    res.would_tens = ggml_hexagon_sat_add(cur_tens, extra_tens);
++    res.would_vmem = ggml_hexagon_sat_add(cur_vmem, extra_vmem);
++
++    if (res.would_ops > max_ops) {
++        res.reason = GGML_HEXAGON_FIT_OPS;
++    } else if (res.would_bufs > max_bufs) {
++        res.reason = GGML_HEXAGON_FIT_BUFS;
++    } else if (res.would_tens > max_tens) {
++        res.reason = GGML_HEXAGON_FIT_TENS;
++    } else if (res.would_vmem > max_vmem) {
++        res.reason = GGML_HEXAGON_FIT_VMEM;
++    } else {
++        res.reason = GGML_HEXAGON_FIT_OK;
++    }
++    return res;
++}
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+index 297dd5c..1194899 100644
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -782,10 +782,10 @@ struct ggml_hexagon_session {
+     std::unordered_map<uint64_t, volatile uint32_t *> cpy_fence_slots;
+ 
+     void enqueue_mdev_group();
+-    void enqueue_op(const htp_opnode & node);
+-    void enqueue_cpy(const ggml_tensor * src, ggml_tensor * dst, const ggml_tensor * sync_tensor = nullptr, uint32_t fence_seq = 0);
+-    void enqueue_fence(const ggml_tensor * sync_tensor, uint32_t fence_seq = 0, bool wait = true);
+-    void enqueue_allreduce(const ggml_tensor * dst, const std::vector<const ggml_tensor *> & src_tensors,
++    bool enqueue_op(const htp_opnode & node);
++    bool enqueue_cpy(const ggml_tensor * src, ggml_tensor * dst, const ggml_tensor * sync_tensor = nullptr, uint32_t fence_seq = 0);
++    bool enqueue_fence(const ggml_tensor * sync_tensor, uint32_t fence_seq = 0, bool wait = true);
++    bool enqueue_allreduce(const ggml_tensor * dst, const std::vector<const ggml_tensor *> & src_tensors,
+                            const std::vector<const ggml_tensor *> & sync_tensors, uint32_t rank, uint32_t n_ranks,
+                            uint32_t fence_seq_entry = 0, uint32_t fence_seq_exit = 0);
+ 
+@@ -5184,12 +5184,7 @@ struct ggml_hexagon_opbatch {
+         return ti;
+     }
+ 
+-    bool fit_op(const htp_opnode & node) const {
+-        if (n_ops >= n_ops_max) {
+-            if (g_batch_stats) g_fit_reject[3]++;
+-            return false;
+-        }
+-
++    ggml_hexagon_fit_check_result check_fit_op(const htp_opnode & node) const {
+         // check how much extras we will need
+         size_t extra_bufs = 0;
+         size_t extra_vmem = 0;
+@@ -5228,31 +5223,40 @@ struct ggml_hexagon_opbatch {
+             fit_tensor(output);
+         }
+ 
+-        if ((extra_bufs + n_bufs) > n_bufs_max) {
+-            if (g_batch_stats) g_fit_reject[0]++;
+-            return false;
+-        }
+-        if ((extra_tens + n_tens) > n_tens_max) {
+-            if (g_batch_stats) g_fit_reject[1]++;
+-            return false;
++        return ggml_hexagon_eval_batch_fit(
++            n_ops,  1,          n_ops_max,
++            n_bufs, extra_bufs, n_bufs_max,
++            n_tens, extra_tens, n_tens_max,
++            b_vmem, extra_vmem, b_vmem_max);
++    }
++
++    bool fit_op(const htp_opnode & node) const {
++        const ggml_hexagon_fit_check_result res = check_fit_op(node);
++        if (res.fits()) {
++            return true;
+         }
+-        if ((extra_vmem + b_vmem) > b_vmem_max) {
+-            if (g_batch_stats) {
+-                g_fit_reject[2]++;
+-                // Record the numbers so the report shows how far the batch was
+-                // from the cap, not just that it tripped. Relaxed maximum keeps
+-                // this race-free enough for a diagnostic.
+-                const size_t would = extra_vmem + b_vmem;
+-                size_t prev = g_vmem_reject_would.load(std::memory_order_relaxed);
+-                while (would > prev &&
+-                       !g_vmem_reject_would.compare_exchange_weak(prev, would, std::memory_order_relaxed)) {
++        if (g_batch_stats) {
++            switch (res.reason) {
++                case GGML_HEXAGON_FIT_BUFS: g_fit_reject[0]++; break;
++                case GGML_HEXAGON_FIT_TENS: g_fit_reject[1]++; break;
++                case GGML_HEXAGON_FIT_VMEM: {
++                    g_fit_reject[2]++;
++                    // Record the numbers so the report shows how far the batch was
++                    // from the cap, not just that it tripped. Relaxed maximum keeps
++                    // this race-free enough for a diagnostic.
++                    const size_t would = res.would_vmem;
++                    size_t prev = g_vmem_reject_would.load(std::memory_order_relaxed);
++                    while (would > prev &&
++                           !g_vmem_reject_would.compare_exchange_weak(prev, would, std::memory_order_relaxed)) {
++                    }
++                    g_vmem_reject_cap.store(b_vmem_max, std::memory_order_relaxed);
++                    break;
+                 }
+-                g_vmem_reject_cap.store(b_vmem_max, std::memory_order_relaxed);
++                case GGML_HEXAGON_FIT_OPS:  g_fit_reject[3]++; break;
++                case GGML_HEXAGON_FIT_OK:   break;
+             }
+-            return false;
+         }
+-        // n_ops_max is checked at the top of fit_op.
+-        return true;
++        return false;
+     }
+ 
+     // assumes that fit_op() was called first and returned true
+@@ -6661,43 +6665,78 @@ void ggml_hexagon_session::flush_batch(size_t min_ops) {
+     op_batch->reset();
+ }
+ 
+-void ggml_hexagon_session::enqueue_op(const htp_opnode & node) {
+-    auto clone_tensor_buffer = [this](const ggml_tensor * t) {
+-        auto sbuf = this->mmap_tensor(t);
+-        if (!sbuf) return;
+-        if (sbuf->sess != this) {
+-            this->clone_buffer(sbuf);
++bool ggml_hexagon_session::enqueue_op(const htp_opnode & node) {
++    auto clone_tensor_buffer = [this](const ggml_tensor * t) -> bool {
++        ggml_hexagon_shared_buffer * sbuf = nullptr;
++        try {
++            sbuf = this->mmap_tensor(t);
++        } catch (const std::exception & exc) {
++            GGML_LOG_ERROR("ggml-hex: %s mmap_tensor failed during enqueue_op: %s\n", c_name(), exc.what());
++            return false;
++        }
++        if (!sbuf) return true;
++        if (sbuf->sess != this && !this->clone_buffer(sbuf)) {
++            return false;
+         }
+         for (auto & sub : this->mdev.sessions) {
+-            sub->clone_buffer(sbuf);
++            if (!sub->clone_buffer(sbuf)) {
++                return false;
++            }
+         }
++        return true;
+     };
+ 
+     for (auto t : node.get_inputs()) {
+-        clone_tensor_buffer(t);
++        if (!clone_tensor_buffer(t)) {
++            return false;
++        }
+     }
+     for (auto t : node.get_outputs()) {
+-        clone_tensor_buffer(t);
++        if (!clone_tensor_buffer(t)) {
++            return false;
++        }
+     }
+ 
+     if (!node.pre_fused && opt_opfusion && op_batch->try_fuse(node)) {
+-        return;
++        return true;
+     }
+ 
+     if (!op_batch->fit_op(node)) {
+-        flush_async();
++        if (!op_batch->empty()) {
++            flush_async();
++        }
+     }
+ 
+     if (op_batch->empty()) {
+         start_batch();
+     }
+ 
+-    if (!op_batch->fit_op(node)) {
+-        GGML_ABORT("ggml-hex: %s op does not fit into empty batch (vmem/tensor/buffer limit exceeded)\n",
+-                   c_name());
++    const ggml_hexagon_fit_check_result empty_fit = op_batch->check_fit_op(node);
++    if (!empty_fit.fits()) {
++        constexpr size_t kMiB = static_cast<size_t>(1024) * 1024;
++        GGML_LOG_ERROR("ggml-hex: %s op '%s' does not fit into empty batch "
++                       "(reason=%s, vmem=%zu/%zu MiB, bufs=%zu/%u, tens=%zu/%u, ops=%zu/%u)\n",
++                       c_name(),
++                       node.op_name().c_str(),
++                       ggml_hexagon_fit_reject_reason_str(empty_fit.reason),
++                       empty_fit.would_vmem / kMiB,
++                       op_batch->b_vmem_max / kMiB,
++                       empty_fit.would_bufs,
++                       op_batch->n_bufs_max,
++                       empty_fit.would_tens,
++                       op_batch->n_tens_max,
++                       empty_fit.would_ops,
++                       op_batch->n_ops_max);
++        // Reset batch (drops any MDEV_GROUP header seeded by start_batch()) and
++        // leave last_error untouched: this pre-dispatch capacity check never
++        // faulted the DSP, so subsequent synchronize() and smaller retries stay
++        // clean and abort-free.
++        op_batch->reset();
++        return false;
+     }
+ 
+     op_batch->add_op(node);
++    return true;
+ }
+ 
+ void ggml_hexagon_session::enqueue_mdev_group() {
+@@ -6735,7 +6774,7 @@ void ggml_hexagon_session::enqueue_mdev_group() {
+     op_batch->add_op(group_node);
+ }
+ 
+-void ggml_hexagon_session::enqueue_cpy(const ggml_tensor * src, ggml_tensor * dst, const ggml_tensor * sync_tensor, uint32_t fence_seq) {
++bool ggml_hexagon_session::enqueue_cpy(const ggml_tensor * src, ggml_tensor * dst, const ggml_tensor * sync_tensor, uint32_t fence_seq) {
+     const bool with_fence = sync_tensor != nullptr;
+     htp_opnode cpy_node(with_fence ? HTP_OP_CPY_FENCE : HTP_OP_CPY);
+ 
+@@ -6754,12 +6793,12 @@ void ggml_hexagon_session::enqueue_cpy(const ggml_tensor * src, ggml_tensor * ds
+     const bool ok = ggml_hexagon_precompute_cpy_params(this, node, (struct htp_copy_kernel_params *) cpy_node.kernel_params);
+     const auto * kparams = (const struct htp_copy_kernel_params *) cpy_node.kernel_params;
+     if (ok && !with_fence && kparams->total_elems == 0) {
+-        return;
++        return true;
+     }
+-    this->enqueue_op(cpy_node);
++    return this->enqueue_op(cpy_node);
+ }
+ 
+-void ggml_hexagon_session::enqueue_fence(const ggml_tensor * sync_tensor, uint32_t fence_seq, bool wait) {
++bool ggml_hexagon_session::enqueue_fence(const ggml_tensor * sync_tensor, uint32_t fence_seq, bool wait) {
+     htp_opnode sync_node(HTP_OP_FENCE);
+ 
+     ggml_tensor* node = sync_node.add_dummy(*sync_tensor);
+@@ -6770,7 +6809,7 @@ void ggml_hexagon_session::enqueue_fence(const ggml_tensor * sync_tensor, uint32
+ 
+     sync_node.init(node);
+     sync_node.name = wait ? "FENCE_WAIT" : "FENCE_SIGNAL";
+-    this->enqueue_op(sync_node);
++    return this->enqueue_op(sync_node);
+ }
+ 
+ static bool ggml_hexagon_precompute_allreduce_params(
+@@ -6911,7 +6950,7 @@ static bool ggml_hexagon_precompute_allreduce_params(
+     }
+ }
+ 
+-void ggml_hexagon_session::enqueue_allreduce(
++bool ggml_hexagon_session::enqueue_allreduce(
+     const ggml_tensor * dst,
+     const std::vector<const ggml_tensor *> & src_tensors,
+     const std::vector<const ggml_tensor *> & sync_tensors,
+@@ -6947,7 +6986,7 @@ void ggml_hexagon_session::enqueue_allreduce(
+         (struct htp_allreduce_kernel_params *) ar_node.kernel_params);
+ 
+     ar_node.name = "ALLREDUCE";
+-    this->enqueue_op(ar_node);
++    return this->enqueue_op(ar_node);
+ }
+ 
+ ggml_hexagon_shared_buffer * ggml_hexagon_session::mmap_tensor(const ggml_tensor * t) {
+@@ -14699,7 +14738,13 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
+ 
+     // Queue and execute
+     for (const auto & node : *nodes_ptr) {
+-        sess->enqueue_op(node);
++        if (!sess->enqueue_op(node)) {
++            // Drain any batches already dispatched before the rejected op so the
++            // session stays synchronized and reusable for a smaller (e.g. tiled)
++            // retry without poisoning sess->last_error.
++            sess->flush_sync();
++            return (sess->last_error > HTP_STATUS_OK) ? GGML_STATUS_FAILED : GGML_STATUS_ALLOC_FAILED;
++        }
+     }
+ 
+     if (sess->last_error > HTP_STATUS_OK) {
+@@ -15161,8 +15206,15 @@ static bool ggml_hexagon_cpy_tensor_async_phys(ggml_backend_t backend_src, ggml_
+     fence_tensor.nb[3]  = sizeof(int32_t);
+     fence_tensor.op     = GGML_OP_NONE;
+ 
+-    sess_src->enqueue_cpy(src, dst, &fence_tensor, fence_seq);
+-    sess_dst->enqueue_fence(&fence_tensor, fence_seq, /* wait = */ true);
++    if (!sess_src->enqueue_cpy(src, dst, &fence_tensor, fence_seq)) {
++        sess_src->flush_sync();
++        return false;
++    }
++    if (!sess_dst->enqueue_fence(&fence_tensor, fence_seq, /* wait = */ true)) {
++        sess_src->flush_sync();
++        sess_dst->flush_sync();
++        return false;
++    }
+ 
+     sess_dst->add_peer(sess_src);
+ 
+@@ -15181,7 +15233,10 @@ static bool ggml_hexagon_cpy_tensor_async_virt(ggml_backend_t backend_src, ggml_
+     HEX_VERBOSE("ggml-hex: %s cpy-tensor-async %s -> %s size %zu\n",
+                 sess_dst->name.c_str(), src->name, dst->name, ggml_nbytes(src));
+ 
+-    sess_dst->enqueue_cpy(src, dst);
++    if (!sess_dst->enqueue_cpy(src, dst)) {
++        sess_dst->flush_sync();
++        return false;
++    }
+     sess_dst->add_peer(sess_src);
+ 
+     return true;
+@@ -15208,7 +15263,10 @@ static bool ggml_backend_hexagon_cpy_tensor_async(ggml_backend_t backend_src, gg
+ 
+     if (sess_src == sess_dst) {
+         HEX_VERBOSE("ggml-hex: %s cpy-tensor-async %s -> %s size %zu\n", sess_dst->name.c_str(), src->name, dst->name, ggml_nbytes(src));
+-        sess_src->enqueue_cpy(src, dst);
++        if (!sess_src->enqueue_cpy(src, dst)) {
++            sess_src->flush_sync();
++            return false;
++        }
+         return true;
+     }
+ 
+@@ -15299,7 +15357,9 @@ static void ggml_backend_hexagon_event_record(ggml_backend_t backend, ggml_backe
+     hex_event->sess = sess;
+     hex_event->seq  = sess->fence_seq;
+ 
+-    sess->enqueue_fence(&hex_event->fence_tensor, hex_event->seq, /* wait = */ false);
++    if (!sess->enqueue_fence(&hex_event->fence_tensor, hex_event->seq, /* wait = */ false)) {
++        GGML_LOG_ERROR("ggml-hex: %s event-record enqueue_fence failed\n", sess->c_name());
++    }
+ 
+     HEX_VERBOSE("ggml-hex: %s event-record : event %p seq 0x%x fence %p\n",
+                 sess->c_name(), (void *)hex_event, hex_event->seq, (void *)hex_event->fence_slot);
+@@ -15326,7 +15386,9 @@ static void ggml_backend_hexagon_event_wait(ggml_backend_t backend, ggml_backend
+ 
+     sess->clone_buffer(hex_event->fence_sess->fence_buf);
+     sess->add_peer(hex_event->sess);
+-    sess->enqueue_fence(&hex_event->fence_tensor, hex_event->seq, /* wait = */ true);
++    if (!sess->enqueue_fence(&hex_event->fence_tensor, hex_event->seq, /* wait = */ true)) {
++        GGML_LOG_ERROR("ggml-hex: %s event-wait enqueue_fence failed\n", sess->c_name());
++    }
+ }
+ 
+ static void ggml_backend_hexagon_set_tensor_async(ggml_backend_t backend, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+@@ -16161,7 +16223,12 @@ static bool ggml_backend_hexagon_comm_allreduce_tensor(void * comm_ctx_v, struct
+ 
+     for (size_t r = 0; r < n_backends; r++) {
+         auto sess = static_cast<ggml_hexagon_session *>(comm_ctx->backends[r]->context);
+-        sess->enqueue_allreduce(tensors[r], data_tensors, sync_tensors, (uint32_t) r, (uint32_t) n_backends, fence_seq_entry, fence_seq_exit);
++        if (!sess->enqueue_allreduce(tensors[r], data_tensors, sync_tensors, (uint32_t) r, (uint32_t) n_backends, fence_seq_entry, fence_seq_exit)) {
++            for (size_t k = 0; k <= r; k++) {
++                static_cast<ggml_hexagon_session *>(comm_ctx->backends[k]->context)->flush_sync();
++            }
++            return false;
++        }
+         for (size_t j = 0; j < n_backends; j++) {
+             if (r != j) {
+                 sess->add_peer(static_cast<ggml_hexagon_session *>(comm_ctx->backends[j]->context));
+@@ -16532,7 +16599,8 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
+         const ggml_hexagon_resolved_memory_policy mem_policy = ggml_hexagon_resolve_memory_policy(
+             opt_arch,
+             mbuf_override.empty() ? nullptr : mbuf_override.c_str(),
+-            str_sd_mbuf);
++            str_sd_mbuf,
++            opt_vmem);
+         for (const auto & w : mem_policy.warnings) {
+             GGML_LOG_WARN("%s\n", w.c_str());
+         }
+diff --git a/include/stable-diffusion.h b/include/stable-diffusion.h
+index 7e7f68b..d86f5fd 100644
+--- a/include/stable-diffusion.h
++++ b/include/stable-diffusion.h
+@@ -553,6 +553,11 @@ SD_API char* sd_sample_params_to_str(const sd_sample_params_t* sample_params);
+ // Requires a loaded context; returns a static string owned by the library, or "Unknown".
+ SD_API const char* sd_get_model_version_name(const sd_ctx_t* sd_ctx);
+ 
++// Requires a loaded context; returns the normalized VAE family string
++// ("kl", "flux", "flux2", "wan", "hunyuan", "ltxav", "minimax_h3", "mage",
++// "taesd", "fake", or "unknown"). Owned by the library.
++SD_API const char* sd_get_vae_kind_name(const sd_ctx_t* sd_ctx);
++
+ SD_API enum sample_method_t sd_get_default_sample_method(const sd_ctx_t* sd_ctx);
+ SD_API enum scheduler_t sd_get_default_scheduler(const sd_ctx_t* sd_ctx, enum sample_method_t sample_method);
+ 
+diff --git a/src/model/vae/vae.hpp b/src/model/vae/vae.hpp
+index 3439b02..1b5d742 100644
+--- a/src/model/vae/vae.hpp
++++ b/src/model/vae/vae.hpp
+@@ -368,6 +368,9 @@ public:
+         sd::Tensor<float> input = x;
+         sd::Tensor<float> output;
+ 
++        int attempted_tile_w = 0;
++        int attempted_tile_h = 0;
++
+         if (tiling_params.enabled) {
+             const int scale_factor = get_scale_factor();
+             int64_t W              = input.shape()[0] * scale_factor;
+@@ -377,6 +380,8 @@ public:
+             if (!get_tile_sizes(tile_size_w, tile_size_h, tile_overlap, tiling_params, input.shape()[0], input.shape()[1])) {
+                 return {};
+             }
++            attempted_tile_w = tile_size_w;
++            attempted_tile_h = tile_size_h;
+             if (!silent) {
+                 LOG_VERBOSE("VAE decode tile size: %dx%d pixels (%dx%d latent)",
+                             tile_size_w * scale_factor, tile_size_h * scale_factor, tile_size_w, tile_size_h);
+@@ -403,6 +408,64 @@ public:
+                                                   tiling_params);
+         }
+ 
++        // Single-shot recovery on allocation / backend VMEM overflow: preserve
++        // already-denoised latents in RAM by retrying once with conservative
++        // 256px / 0.25 spatial tiling (only when it strictly shrinks the tile).
++        if (output.empty() &&
++            last_compute_status() == GGML_STATUS_ALLOC_FAILED &&
++            input.dim() >= 2) {
++            const int scale_factor = get_scale_factor();
++            if (scale_factor > 0) {
++                sd_tiling_params_t fallback_tiling = tiling_params;
++                fallback_tiling.enabled            = true;
++                fallback_tiling.tile_size_w        = 256;
++                fallback_tiling.tile_size_h        = 256;
++                fallback_tiling.rel_size_w         = 0.0f;
++                fallback_tiling.rel_size_h         = 0.0f;
++                fallback_tiling.target_overlap     = 0.25f;
++                fallback_tiling                    = resolve_tiling_params(fallback_tiling);
++
++                float fb_overlap = 0.25f;
++                int fb_tile_w    = 0;
++                int fb_tile_h    = 0;
++                if (get_tile_sizes(fb_tile_w, fb_tile_h, fb_overlap, fallback_tiling, input.shape()[0], input.shape()[1])) {
++                    const int64_t prev_w = tiling_params.enabled ? attempted_tile_w : input.shape()[0];
++                    const int64_t prev_h = tiling_params.enabled ? attempted_tile_h : input.shape()[1];
++                    if (fb_tile_w < prev_w || fb_tile_h < prev_h) {
++                        const int64_t W = input.shape()[0] * scale_factor;
++                        const int64_t H = input.shape()[1] * scale_factor;
++                        LOG_WARN("%s decode hit GGML_STATUS_ALLOC_FAILED (%s); retrying once with "
++                                 "fallback spatial tiling %dx%d pixels (%dx%d latent, overlap=%.2f)",
++                                 get_desc().c_str(),
++                                 tiling_params.enabled ? "tiled" : "untiled",
++                                 fb_tile_w * scale_factor,
++                                 fb_tile_h * scale_factor,
++                                 fb_tile_w,
++                                 fb_tile_h,
++                                 fb_overlap);
++                        // Release oversized compute buffers from the failed attempt before
++                        // allocating the smaller tiled decode workspace.
++                        runner_end();
++                        output = tiled_compute(
++                            input,
++                            n_threads,
++                            static_cast<int>(W),
++                            static_cast<int>(H),
++                            scale_factor,
++                            fb_tile_w,
++                            fb_tile_h,
++                            fb_overlap,
++                            circular_x,
++                            circular_y,
++                            true,
++                            fallback_tiling,
++                            "vae decode fallback tiled compute failed while processing a tile",
++                            silent);
++                    }
++                }
++            }
++        }
++
+         if (auto_end) {
+             runner_end();
+         }
+diff --git a/src/stable-diffusion.cpp b/src/stable-diffusion.cpp
+index 7171f86..a7c0142 100644
+--- a/src/stable-diffusion.cpp
++++ b/src/stable-diffusion.cpp
+@@ -759,6 +759,49 @@ const char* sd_get_model_version_name(const sd_ctx_t* sd_ctx) {
+     return sd_version_name(sd_ctx->sd->version);
+ }
+ 
++const char* sd_get_vae_kind_name(const sd_ctx_t* sd_ctx) {
++    if (sd_ctx == nullptr || sd_ctx->sd == nullptr || sd_ctx->sd->version >= VERSION_COUNT) {
++        return "unknown";
++    }
++    const auto* traits = find_model_traits(sd_ctx->sd->version);
++    if (traits == nullptr) {
++        return "unknown";
++    }
++    if (traits->fake_vae) {
++        return "fake";
++    }
++    if (sd_ctx->sd->uses_tae() && !sd_ctx->sd->tae_preview_only()) {
++        return "taesd";
++    }
++    SDVersion vae_version = sd_ctx->sd->version;
++    if (traits->vae_format_override && sd_ctx->sd->config_ != nullptr) {
++        switch (sd_ctx->sd->config_->params.vae_format) {
++            case SD_VAE_FORMAT_FLUX:  vae_version = VERSION_FLUX; break;
++            case SD_VAE_FORMAT_SD3:   vae_version = VERSION_SD3; break;
++            case SD_VAE_FORMAT_FLUX2: vae_version = VERSION_FLUX2; break;
++            case SD_VAE_FORMAT_WAN:   vae_version = VERSION_WAN2; break;
++            case SD_VAE_FORMAT_AUTO:
++            default:
++                break;
++        }
++    }
++    const auto* vae_traits = find_model_traits(vae_version);
++    if (vae_traits == nullptr) {
++        return "unknown";
++    }
++    switch (vae_traits->vae_kind) {
++        case ModelVAEKind::KL:         return "kl";
++        case ModelVAEKind::FLUX:       return "flux";
++        case ModelVAEKind::FLUX2:      return "flux2";
++        case ModelVAEKind::WAN:        return "wan";
++        case ModelVAEKind::HUNYUAN:    return "hunyuan";
++        case ModelVAEKind::LTXAV:      return "ltxav";
++        case ModelVAEKind::MINIMAX_H3: return "minimax_h3";
++        case ModelVAEKind::MAGE:       return "mage";
++    }
++    return "unknown";
++}
++
+ enum sample_method_t sd_get_default_sample_method(const sd_ctx_t* sd_ctx) {
+     return sd::pipeline::default_sample_method(sd_ctx != nullptr ? sd_ctx->sd : nullptr);
+ }

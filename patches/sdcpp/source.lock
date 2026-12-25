@@ -5,9 +5,9 @@
   "base_tree": "602498e78d1b02dc6cbaf634ed1fe3e4acf9b819",
   "compat_patch_count": 5,
   "compat_tree": "55d525b7ef347ac7d739548d36bcb9c8cf25e659",
-  "source_tree": "346e86f2aed63eefccb3c31943d468ee0f36e9f1",
+  "source_tree": "82b65af4c837b1d83745835febca3d78bf24736a",
   "series_file": "series",
-  "series_sha256": "de24028430815571ff9676348bb344841d12c63b14a281a70308444d702eef8a",
+  "series_sha256": "644dec624b7e0c207913a580644604714caf1178e5813b56f22aa22fa1eb9610",
   "patches": [
     {
       "name": "10-ggml-core.patch",
@@ -72,6 +72,10 @@
     {
       "name": "100-wan-vae-single-frame-2d-conv.patch",
       "sha256": "5d22e8cb50f5eecb55e1ac60d9eac1041e982994309de8954583e790798842fc"
+    },
+    {
+      "name": "101-hexagon-vmem-graceful-fail-and-vae-kind.patch",
+      "sha256": "ab9df9a7dbe315006a45741770e9e21752e99ee817fd55ebc52cd618b136cad0"
     }
   ],
   "features": {

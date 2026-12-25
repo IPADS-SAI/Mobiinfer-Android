@@ -200,8 +200,19 @@ static void test_mbuf_and_oppoll_policy() {
         auto p = resolve_imagegen_hexagon_env(15LL * kGiB, "v81", "1.5GB,1536MB,5GB", "1");
         CHECK(p.mbuf == "1.5GB,1536MB,5GB");
         CHECK(p.mbuf_dyn_bytes == 1536LL * kMiB);
+        CHECK(p.vmem_bytes == 3200LL * kMiB);
         CHECK(p.oppoll == "1");
         CHECK(p.mbuf_overridden && p.oppoll_overridden);
+    }
+    // Overridden mbuf_dyn exceeding arch vmem is clamped in policy accounting
+    {
+        auto p81 = resolve_imagegen_hexagon_env(16LL * kGiB, "v81", "4096M,1536M,6144M", "");
+        CHECK(p81.vmem_bytes == 3200LL * kMiB);
+        CHECK(p81.mbuf_dyn_bytes == 3200LL * kMiB);
+
+        auto p73 = resolve_imagegen_hexagon_env(12LL * kGiB, "v73", "3200M,128M,4096M", "");
+        CHECK(p73.vmem_bytes == 3000LL * kMiB);
+        CHECK(p73.mbuf_dyn_bytes == 3000LL * kMiB);
     }
     {
         auto p = resolve_imagegen_hexagon_env(15LL * kGiB, "v81", "1536,1536,5120", "");
@@ -468,11 +479,131 @@ static void test_arm64_cpu_capability_gate() {
     }
 }
 
+static void test_wan3d_and_vmem_tiling_policy() {
+    const int64_t dyn_3g   = 3072LL * kMiB;
+    const int64_t dyn_1_5g = 1536LL * kMiB;
+    const int64_t dyn_512m = 512LL * kMiB;
+    const int64_t dyn_256m = 256LL * kMiB;
+    const int64_t vmem_3200 = 3200LL * kMiB;
+    const int64_t vmem_3000 = 3000LL * kMiB;
+
+    // VAE family normalization (2D vs Wan3d vs conservative 3D fallback)
+    CHECK(parse_vae_family("flux2") == VaeFamily::Flux2Or2d);
+    CHECK(parse_vae_family("FLUX") == VaeFamily::Flux2Or2d);
+    CHECK(parse_vae_family("kl") == VaeFamily::Flux2Or2d);
+    CHECK(parse_vae_family("taesd") == VaeFamily::Flux2Or2d);
+    CHECK(parse_vae_family("fake") == VaeFamily::Flux2Or2d);
+    CHECK(parse_vae_family("") == VaeFamily::Flux2Or2d);
+    CHECK(parse_vae_family("wan") == VaeFamily::Wan3d);
+    CHECK(parse_vae_family("  WAN_VAE ") == VaeFamily::Wan3d);
+    CHECK(parse_vae_family("hunyuan") == VaeFamily::Conservative3d);
+    CHECK(parse_vae_family("ltxav") == VaeFamily::Conservative3d);
+    CHECK(parse_vae_family("minimax_h3") == VaeFamily::Conservative3d);
+    CHECK(parse_vae_family("mage") == VaeFamily::Conservative3d);
+    CHECK(parse_vae_family("unknown") == VaeFamily::Conservative3d);
+
+    // Arch default vmem and SD_HEXAGON_VMEM override resolution
+    CHECK(default_arch_vmem_bytes("v73") == vmem_3000);
+    CHECK(default_arch_vmem_bytes("v75") == vmem_3200);
+    CHECK(default_arch_vmem_bytes("v79") == vmem_3200);
+    CHECK(default_arch_vmem_bytes("v81") == vmem_3200);
+    CHECK(default_arch_vmem_bytes("v85") == vmem_3200);
+    CHECK(default_arch_vmem_bytes("") == vmem_3200);
+    CHECK(resolve_effective_vmem_bytes("v81", "2048M") == 2048LL * kMiB);
+    CHECK(resolve_effective_vmem_bytes("v81", "128M") == vmem_3200); // below 512M floor
+    CHECK(resolve_effective_vmem_bytes("v73", "bogus") == vmem_3000);
+
+    // 16 GB v81 (dyn=3072M, vmem=3200M) with Krea 2 / wan_vae:
+    // 1024x1024, 768x768, and 640x640 must tile at 576px (never untiled VMEM overflow!).
+    for (int side : { 1024, 768, 640 }) {
+        auto d = resolve_vae_tiling_policy(
+            side, side, 8LL * kGiB, dyn_3g, vmem_3200, VaeFamily::Wan3d, "", "", 0, 0.0f);
+        CHECK(d.enabled);
+        CHECK(d.tile_size == 576);
+        CHECK(std::fabs(d.tile_overlap - 0.25f) < 1e-5f);
+    }
+    // 512x512 wan_vae (~1.65 GiB raw / 1.875 GiB budgeted) fits cleanly untiled on 16 GB v81
+    {
+        auto d = resolve_vae_tiling_policy(
+            512, 512, 8LL * kGiB, dyn_3g, vmem_3200, VaeFamily::Wan3d, "", "", 0, 0.0f);
+        CHECK(!d.enabled);
+        CHECK(std::strcmp(d.reason, "untiled-high-headroom") == 0);
+    }
+    // Same 16 GB v81 latched dyn/vmem with flux2-vae (MOSS-Image) keeps untiled 1024x1024 (zero regression)
+    {
+        auto d_moss1 = resolve_vae_tiling_policy(
+            1024, 1024, 8LL * kGiB, dyn_3g, vmem_3200, parse_vae_family("flux2"), "", "", 0, 0.0f);
+        CHECK(!d_moss1.enabled);
+        CHECK(std::strcmp(d_moss1.reason, "untiled-high-headroom") == 0);
+
+        // Switching to Krea 2 (wan) then back to MOSS-Image (flux2) reflects per-context vae_kind
+        auto d_krea = resolve_vae_tiling_policy(
+            1024, 1024, 8LL * kGiB, dyn_3g, vmem_3200, parse_vae_family("wan"), "", "", 0, 0.0f);
+        CHECK(d_krea.enabled && d_krea.tile_size == 576);
+
+        auto d_moss2 = resolve_vae_tiling_policy(
+            1024, 1024, 8LL * kGiB, dyn_3g, vmem_3200, parse_vae_family("flux2"), "", "", 0, 0.0f);
+        CHECK(!d_moss2.enabled);
+    }
+
+    // 16 GB v81 wan_vae under tighter MemAvailable steps down 576 -> 384 -> 256
+    {
+        auto d384 = resolve_vae_tiling_policy(
+            1024, 1024, static_cast<int64_t>(3.5 * kGiB), dyn_3g, vmem_3200, VaeFamily::Wan3d, "", "", 0, 0.0f);
+        CHECK(d384.enabled && d384.tile_size == 384);
+
+        auto d256 = resolve_vae_tiling_policy(
+            1024, 1024, static_cast<int64_t>(2.0 * kGiB), dyn_3g, vmem_3200, VaeFamily::Wan3d, "", "", 0, 0.0f);
+        CHECK(d256.enabled && d256.tile_size == 256);
+    }
+
+    // 12 GB v81 (dyn=1536M, vmem=3200M) wan_vae: 576px (~2.4 GiB) exceeds 1536M -> selects 384px
+    {
+        auto d1024 = resolve_vae_tiling_policy(
+            1024, 1024, 7LL * kGiB, dyn_1_5g, vmem_3200, VaeFamily::Wan3d, "", "", 0, 0.0f);
+        CHECK(d1024.enabled && d1024.tile_size == 384);
+
+        auto d512 = resolve_vae_tiling_policy(
+            512, 512, 7LL * kGiB, dyn_1_5g, vmem_3200, VaeFamily::Wan3d, "", "", 0, 0.0f);
+        CHECK(d512.enabled && d512.tile_size == 384);
+    }
+
+    // v79 (dyn=512M) and v73 (dyn=256M, vmem=3000M) wan_vae -> 256px
+    {
+        auto dv79 = resolve_vae_tiling_policy(
+            1024, 1024, 8LL * kGiB, dyn_512m, vmem_3200, VaeFamily::Wan3d, "", "", 0, 0.0f);
+        CHECK(dv79.enabled && dv79.tile_size == 256);
+
+        auto dv73 = resolve_vae_tiling_policy(
+            1024, 1024, 4LL * kGiB, dyn_256m, vmem_3000, VaeFamily::Wan3d, "", "", 0, 0.0f);
+        CHECK(dv73.enabled && dv73.tile_size == 256);
+    }
+
+    // VMEM ceiling triggers tiling even when mbuf_dyn alone would have fit
+    {
+        // vmem=3000M -> safe_vmem = 2744 MiB (< 2.80 GiB = 2867 MiB) even if dyn=3000M
+        auto d = resolve_vae_tiling_policy(
+            1024, 1024, 8LL * kGiB, vmem_3000, vmem_3000, VaeFamily::Flux2Or2d, "", "", 0, 0.0f);
+        CHECK(d.enabled);
+        CHECK(d.tile_size == 576);
+        CHECK(std::strcmp(d.reason, "tiled-576-vmem-cap") == 0);
+    }
+
+    // Explicit override-on respects wan_vae tile sizing on 12 GB v81 (384px, not 576px)
+    {
+        auto d = resolve_vae_tiling_policy(
+            1024, 1024, 7LL * kGiB, dyn_1_5g, vmem_3200, VaeFamily::Wan3d, "1", "", 0, 0.0f);
+        CHECK(d.enabled && d.tile_size == 384);
+        CHECK(std::strcmp(d.reason, "override-on") == 0);
+    }
+}
+
 int main() {
     test_arch_parsing();
     test_size_token_parsing();
     test_mbuf_and_oppoll_policy();
     test_vae_tiling_policy();
+    test_wan3d_and_vmem_tiling_policy();
     test_scoped_env_restoration();
     test_runtime_config_init_defaults();
     test_arm64_cpu_capability_gate();

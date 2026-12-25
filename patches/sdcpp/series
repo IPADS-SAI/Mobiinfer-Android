@@ -14,3 +14,4 @@
 98-sdcpp-runtime-prefetch-and-cache.patch
 99-hexagon-moss-v81-fusions.patch
 100-wan-vae-single-frame-2d-conv.patch
+101-hexagon-vmem-graceful-fail-and-vae-kind.patch
