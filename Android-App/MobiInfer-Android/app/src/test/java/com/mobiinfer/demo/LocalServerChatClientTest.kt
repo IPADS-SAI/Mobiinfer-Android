@@ -196,7 +196,7 @@ class LocalServerChatClientTest {
                             "data: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_img_1\",\"type\":\"function\",\"function\":{\"name\":\"generate_image\",\"arguments\":\"{\\\"prompt\\\":\"}}]}}]}\n\n",
                             "data: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"cat\\\"}\"}}]}}]}\n\n",
                             "data: {\"choices\":[{\"finish_reason\":\"tool_calls\",\"index\":0,\"delta\":{}}]}\n\n",
-                            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":256,\"completion_tokens\":32,\"total_tokens\":288,\"prompt_tokens_details\":{\"cached_tokens\":64}},\"timings\":{\"cache_n\":64,\"prompt_n\":192,\"prompt_ms\":85.5,\"prompt_per_second\":2245.6,\"predicted_n\":32,\"predicted_ms\":1020.0,\"predicted_per_second\":31.37,\"draft_n\":28,\"draft_n_accepted\":21,\"vision_encode_ms\":140.2}}\n\n",
+                            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":256,\"completion_tokens\":32,\"total_tokens\":288,\"prompt_tokens_details\":{\"cached_tokens\":64}},\"timings\":{\"cache_n\":64,\"prompt_n\":192,\"prompt_ms\":85.5,\"prompt_restore_ms\":12.4,\"prompt_per_second\":2245.6,\"predicted_n\":32,\"predicted_ms\":1020.0,\"predicted_per_second\":31.37,\"draft_n\":28,\"draft_n_accepted\":21,\"vision_encode_ms\":140.2},\"mobi_diagnostics\":{\"prompt_tokens_total\":256,\"cached_tokens\":64,\"eval_tokens\":192,\"predicted_tokens\":32,\"prefill_ms\":85.5,\"prompt_eval_ms\":73.1,\"snapshot_restore_ms\":12.4,\"snapshot_save_ms\":0.0,\"ttft_ms\":86.0,\"decode_ms\":1020.0,\"vision_encode_ms\":140.2,\"prefix_cache_source\":\"disk_snapshot\",\"kv_used_tokens\":288,\"kv_capacity_tokens\":16384,\"kv_overflow\":\"none\",\"kv_offload_mode\":\"resident\",\"cache_prompt_requested\":true,\"slot_kv_reused\":true,\"slot_reset_forced\":false,\"slot_reset_reason\":\"none\",\"kv_snapshot\":{\"enabled\":true,\"propagated\":true,\"min_tokens\":4096,\"restore_status\":\"hit\",\"restored_tokens\":64,\"restore_ms\":12.4,\"save_status\":\"skip_below_min_tokens\",\"saved_tokens\":0,\"save_ms\":0.0,\"invalidation\":\"none\",\"store_hits\":1,\"store_misses\":0,\"store_saves\":1,\"store_evictions\":0,\"store_corrupt\":0}}}\n\n",
                             "data: [DONE]\n\n",
                         )
                         for (chunk in chunks) {
@@ -251,10 +251,21 @@ class LocalServerChatClientTest {
             val timings = completed.timings
             assertNotNull(timings)
             assertEquals(192, timings!!.promptN)
+            assertEquals(12.4, timings.promptRestoreMs, 1e-3)
             assertEquals(32, timings.predictedN)
             assertEquals(31.37, timings.predictedPerSecond, 1e-3)
             assertEquals(21, timings.draftNAccepted)
             assertEquals(140.2, timings.visionEncodeMs, 1e-3)
+
+            val diag = completed.diagnostics
+            assertNotNull(diag)
+            assertEquals(256, diag!!.promptTokensTotal)
+            assertEquals(64, diag.cachedTokens)
+            assertEquals(192, diag.evalTokens)
+            assertEquals("disk_snapshot", diag.prefixCacheSource)
+            assertEquals("hit", diag.kvSnapshot.restoreStatus)
+            assertEquals(64, diag.kvSnapshot.restoredTokens)
+            assertEquals(12.4, diag.snapshotRestoreMs, 1e-3)
 
             val usage = completed.usage
             assertNotNull(usage)
