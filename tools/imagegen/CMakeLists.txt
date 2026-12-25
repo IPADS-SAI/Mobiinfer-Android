@@ -151,3 +151,14 @@ if(ANDROID)
     add_executable(test-imagegen-conv EXCLUDE_FROM_ALL test_imagegen_conv.cpp)
     target_link_libraries(test-imagegen-conv PRIVATE ggml ggml-hexagon log)
 endif()
+
+if(NOT ANDROID AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_wan_vae_conv2d.cpp" AND TARGET ggml)
+    add_executable(test-wan-vae-conv2d EXCLUDE_FROM_ALL test_wan_vae_conv2d.cpp)
+    target_compile_definitions(test-wan-vae-conv2d PRIVATE GGML_MAX_NAME=160)
+    target_include_directories(test-wan-vae-conv2d PRIVATE
+        "${SDCPP_SOURCE_DIR}/include"
+        "${SDCPP_SOURCE_DIR}/src"
+        "${SDCPP_SOURCE_DIR}/src/core"
+        "${SDCPP_SOURCE_DIR}/thirdparty")
+    target_link_libraries(test-wan-vae-conv2d PRIVATE stable-diffusion ggml)
+endif()
