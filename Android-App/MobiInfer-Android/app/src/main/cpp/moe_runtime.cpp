@@ -93,9 +93,16 @@ static int64_t probe_gguf_resident_dense_bytes(const std::string & model_path, b
     return total;
 }
 
-static int probe_gguf_draft_n_swa(const std::string & draft_path) {
+struct DraftGgufMeta {
+    std::string arch;
+    int n_swa = 0;
+    int dspine_block_size = 0;
+};
+
+static DraftGgufMeta probe_gguf_draft_meta(const std::string & draft_path) {
+    DraftGgufMeta meta{};
     if (draft_path.empty()) {
-        return 0;
+        return meta;
     }
     struct gguf_init_params gparams = {
         /*.no_alloc =*/ true,
@@ -104,18 +111,17 @@ static int probe_gguf_draft_n_swa(const std::string & draft_path) {
     std::unique_ptr<gguf_context, decltype(&gguf_free)> gctx(
         gguf_init_from_file(draft_path.c_str(), gparams), &gguf_free);
     if (!gctx) {
-        return 0;
+        return meta;
     }
-    std::string arch;
     const int64_t arch_key = gguf_find_key(gctx.get(), "general.architecture");
     if (arch_key >= 0 && gguf_get_kv_type(gctx.get(), arch_key) == GGUF_TYPE_STRING) {
         const char * s = gguf_get_val_str(gctx.get(), arch_key);
         if (s && s[0] != '\0') {
-            arch = s;
+            meta.arch = s;
         }
     }
-    if (arch.empty()) {
-        return 0;
+    if (meta.arch.empty()) {
+        return meta;
     }
     auto read_u32_key = [&](const std::string & key) -> uint32_t {
         const int64_t k = gguf_find_key(gctx.get(), key.c_str());
@@ -133,12 +139,20 @@ static int probe_gguf_draft_n_swa(const std::string & draft_path) {
         return 0u;
     };
 
-    uint32_t n_swa = read_u32_key(arch + ".attention.sliding_window");
-    const uint32_t n_ctx_train = read_u32_key(arch + ".context_length");
+    if (meta.arch == "dspine") {
+        const uint32_t bs = read_u32_key("dspine.block_size");
+        if (bs >= 2u && bs <= 64u) {
+            meta.dspine_block_size = static_cast<int>(bs);
+        }
+        return meta;
+    }
+
+    uint32_t n_swa = read_u32_key(meta.arch + ".attention.sliding_window");
+    const uint32_t n_ctx_train = read_u32_key(meta.arch + ".context_length");
 
     // Mirror llama-model-config.h / llama-model.cpp LLAMA_DFLASH_SWA runtime override so memory
     // planning and auto-Q8_0 draft KV selection match the effective runtime SWA window.
-    if (arch == "dflash") {
+    if (meta.arch == "dflash") {
         if (const char * env_swa = std::getenv("LLAMA_DFLASH_SWA"); env_swa && *env_swa) {
             errno = 0;
             char * end = nullptr;
@@ -158,9 +172,10 @@ static int probe_gguf_draft_n_swa(const std::string & draft_path) {
             }
         }
     }
-    return n_swa > static_cast<uint32_t>(std::numeric_limits<int>::max())
+    meta.n_swa = n_swa > static_cast<uint32_t>(std::numeric_limits<int>::max())
         ? std::numeric_limits<int>::max()
         : static_cast<int>(n_swa);
+    return meta;
 }
 
 static void log_debug_env_override(const char * prop,
@@ -1175,20 +1190,16 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     std::string resolved_draft_path = draft_path_cfg;
     bool draft_scan_failed = false;
     if (impl->dspark && !mtp_self && resolved_draft_path.empty()) {
-        // Deterministically prefer DSpark over legacy DFlash and Q4_0 over legacy
-        // Q8_0 if multiple drafts reside in `dir` after an incremental upgrade.
+        // Deterministically prefer DSpine over DSpark over legacy DFlash and
+        // Q4_0 over legacy Q8_0 if multiple drafts reside in `dir` after an
+        // incremental upgrade.
         std::vector<std::string> draft_candidates;
         std::error_code ec;
         std::filesystem::directory_iterator it(dir, ec), end;
         for (; !ec && it != end; it.increment(ec)) {
             const auto & entry = *it;
-            std::string low = entry.path().filename().string();
-            std::transform(low.begin(), low.end(), low.begin(),
-                           [](unsigned char c) { return (char) std::tolower(c); });
-            const bool is_dspark_name = low.find("dspark") != std::string::npos;
-            const bool is_dflash_name = !is_dspark_name && low.find("dflash") != std::string::npos;
-            if (low.size() > 5 && low.substr(low.size() - 5) == ".gguf" &&
-                (is_dspark_name || is_dflash_name)) {
+            const std::string fname = entry.path().filename().string();
+            if (mobiinfer::is_draft_gguf_filename(fname)) {
                 std::error_code candidate_ec;
                 if (!entry.is_regular_file(candidate_ec)) {
                     if (candidate_ec) {
@@ -1200,7 +1211,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
                     }
                     continue;
                 }
-                draft_candidates.push_back(entry.path().filename().string());
+                draft_candidates.push_back(fname);
             }
         }
         resolved_draft_path = mobiinfer::select_preferred_draft(draft_candidates);
@@ -1414,13 +1425,15 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     const int htp_arch = mobiinfer::hexagon_htp_arch();
     const bool gsq_q3k = qwen4 && mobiinfer::is_qwen4_gsq_q3k(model);
     const bool gsq_v81 = mobiinfer::use_gsq_v81_profile(gsq_q3k, htp_arch);
-    const bool is_q2k_layer = mobiinfer::use_q2k_layer_defaults(probe.layer0_bytes, gsq_q3k);
+    const bool is_q2k_layer = mobiinfer::use_q2k_layer_defaults(
+        probe.layer0_bytes, gsq_q3k, probe.total_expert_bytes, probe.n_active_layers);
     const bool is_16g_device = phys_bytes >= 14LL * 1024LL * 1024LL * 1024LL;
     const bool qwen4_q2k_16g = qwen4 && !low_vmem && is_q2k_layer &&
         (memory_budget_mb >= 12000 || (is_16g_device && memory_budget_mb >= 10200));
 
     // Resolve speculative type and draft_n_max so verify_rows enters the memory plan.
     common_speculative_type spec_type = COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
+    DraftGgufMeta draft_meta{};
     int resolved_n_max = 0;
     int resolved_n_base = 0;
     float resolved_p_min_ext = -1.0f;
@@ -1435,29 +1448,42 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
                  draft_scan_failed ? "draft GGUF scan failed" : "no matching draft GGUF found", dir.c_str());
             impl->dspark = false;
         } else {
-            std::string spec_low = spec_override_cfg.empty() ? resolved_draft_path : spec_override_cfg;
-            std::transform(spec_low.begin(), spec_low.end(), spec_low.begin(),
-                           [](unsigned char c) { return (char) std::tolower(c); });
-            if (spec_low.find("dflash") != std::string::npos) {
-                spec_type = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;
-            } else if (spec_low.find("dspark") != std::string::npos) {
-                spec_type = COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
-            } else if (spec_low.find("eagle3") != std::string::npos) {
-                spec_type = COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3;
-            } else if (spec_low.find("mtp") != std::string::npos) {
-                spec_type = COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
-            } else if (spec_low.find("simple") != std::string::npos) {
-                spec_type = COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE;
+            draft_meta = probe_gguf_draft_meta(resolved_draft_path);
+            const std::string draft_filename =
+                std::filesystem::path(resolved_draft_path).filename().string();
+            switch (mobiinfer::classify_draft_spec_kind(spec_override_cfg, draft_meta.arch, draft_filename)) {
+                case mobiinfer::DraftSpecKind::DSPINE:
+                    spec_type = COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE;
+                    break;
+                case mobiinfer::DraftSpecKind::DFLASH:
+                    spec_type = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;
+                    break;
+                case mobiinfer::DraftSpecKind::DSPARK:
+                    spec_type = COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
+                    break;
+                case mobiinfer::DraftSpecKind::EAGLE3:
+                    spec_type = COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3;
+                    break;
+                case mobiinfer::DraftSpecKind::MTP:
+                    spec_type = COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+                    break;
+                case mobiinfer::DraftSpecKind::SIMPLE:
+                    spec_type = COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE;
+                    break;
+                case mobiinfer::DraftSpecKind::UNKNOWN:
+                    break;
             }
             mobiinfer::DraftDefaultsInput dft_in{};
-            dft_in.is_dflash      = (spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
-            dft_in.is_dspark      = (spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK);
-            dft_in.qwen4          = qwen4;
-            dft_in.qwen35         = qwen35;
-            dft_in.minicpm5       = is_minicpm5;
-            dft_in.sage           = sage;
-            dft_in.is_q2k_layer   = is_q2k_layer;
-            dft_in.fallback_draft = kMoeDefaultDraft;
+            dft_in.is_dflash         = (spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
+            dft_in.is_dspark         = (spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK);
+            dft_in.is_dspine         = (spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE);
+            dft_in.dspine_block_size = draft_meta.dspine_block_size;
+            dft_in.qwen4             = qwen4;
+            dft_in.qwen35            = qwen35;
+            dft_in.minicpm5          = is_minicpm5;
+            dft_in.sage              = sage;
+            dft_in.is_q2k_layer      = is_q2k_layer;
+            dft_in.fallback_draft    = kMoeDefaultDraft;
             if (!config.contains("hc_group_norm")) {
                 cfg_hc_group_norm = mobiinfer::default_hc_group_norm(dft_in);
             }
@@ -1484,13 +1510,14 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         }
     }
     probe.draft_n_max = resolved_n_max;
+    probe.draft_zero_kv = impl->dspark &&
+        (spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE ||
+         spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP);
     const bool draft_is_dspark_or_dflash =
         impl->dspark && !mtp_self &&
         (spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK ||
          spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
-    probe.draft_n_swa = (draft_is_dspark_or_dflash && !resolved_draft_path.empty())
-        ? probe_gguf_draft_n_swa(resolved_draft_path)
-        : 0;
+    probe.draft_n_swa = draft_is_dspark_or_dflash ? draft_meta.n_swa : 0;
     probe.draft_swa = (probe.draft_n_swa > 0) ||
         (qwen4 && impl->dspark && spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
     const ggml_type default_draft_kv_type =
@@ -1508,19 +1535,25 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         LOGw("MoE runtime: unsupported Hexagon draft_cache_type_v='%s'; using %s",
              cfg_draft_cache_type_v.c_str(), ggml_type_name(resolved_draft_kv_v));
     }
-    probe.draft_kv_q8_0 = (resolved_draft_kv_k == GGML_TYPE_Q8_0 && resolved_draft_kv_v == GGML_TYPE_Q8_0);
+    probe.draft_kv_q8_0 = !probe.draft_zero_kv &&
+        (resolved_draft_kv_k == GGML_TYPE_Q8_0 && resolved_draft_kv_v == GGML_TYPE_Q8_0);
     {
         mobiinfer::DraftDefaultsInput dft_dd{};
         dft_dd.is_dflash    = (spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
         dft_dd.is_dspark    = (spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK);
+        dft_dd.is_dspine    = (spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE);
         dft_dd.qwen4        = qwen4;
         dft_dd.qwen35       = qwen35;
         dft_dd.minicpm5     = is_minicpm5;
         dft_dd.sage         = sage;
         dft_dd.is_q2k_layer = is_q2k_layer;
-        probe.ddtree_enabled = has_cfg_spec_ddtree
+        common_params_speculative_draft tmp_dd{};
+        tmp_dd.ddtree_enabled = has_cfg_spec_ddtree
             ? cfg_spec_ddtree
             : mobiinfer::default_spec_ddtree_enabled(dft_dd, low_vmem);
+        tmp_dd.ddtree_max_rows = mobiinfer::resolve_spec_ddtree_max_rows(
+            cfg_spec_ddtree_rows, resolved_n_max);
+        probe.ddtree_enabled = common_speculative_resolve_ddtree_config(tmp_dd).enabled;
     }
 
     // Unified physical memory derivation across all models, quants, and RAM tiers.
@@ -1705,11 +1738,13 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     impl->apply_server_baseline_sampling(p.sampling);
     p.sampling.no_perf = false;
 
+    common_speculative_ddtree_config eff_ddtree{};
     if (impl->dspark) {
         if (mtp_self) {
             p.speculative.types = {COMMON_SPECULATIVE_TYPE_DRAFT_MTP};
             p.speculative.draft.mparams.path.clear();
             p.speculative.draft.n_max = resolved_n_max;
+            p.speculative.draft.n_max_explicit = (cfg_draft_n_max > 0);
             p.speculative.draft.cpuparams.n_threads = p.speculative.draft.cpuparams_batch.n_threads = 4;
             p.speculative.draft.cpuparams.poll = p.speculative.draft.cpuparams_batch.poll = cpu_poll;
 #ifdef __ANDROID__
@@ -1752,6 +1787,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             p.speculative.draft.cache_type_k_explicit = true;
             p.speculative.draft.cache_type_v_explicit = true;
             p.speculative.draft.n_max = resolved_n_max;
+            p.speculative.draft.n_max_explicit = (cfg_draft_n_max > 0);
             p.speculative.draft.n_base = resolved_n_base;
             p.speculative.draft.p_min_ext = resolved_p_min_ext;
             p.speculative.draft.adaptive = resolved_adaptive;
@@ -1762,6 +1798,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
                 mobiinfer::DraftDefaultsInput dft_ddtree{};
                 dft_ddtree.is_dflash    = (spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
                 dft_ddtree.is_dspark    = (spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK);
+                dft_ddtree.is_dspine    = (spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE);
                 dft_ddtree.qwen4        = qwen4;
                 dft_ddtree.qwen35       = qwen35;
                 dft_ddtree.minicpm5     = is_minicpm5;
@@ -1777,6 +1814,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
                 if (cfg_spec_ddtree_top_k >= 1) {
                     p.speculative.draft.ddtree_top_k = cfg_spec_ddtree_top_k;
                 }
+                eff_ddtree = common_speculative_resolve_ddtree_config(p.speculative.draft);
             }
             if (qwen4) {
                 auto set_default_env = [&](const char * name, const char * val) {
@@ -1786,7 +1824,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
                 };
                 const std::string rs_str = std::to_string(p.speculative.draft.n_max);
                 set_default_env("LLAMA_QWEN4_RS", rs_str.c_str());
-                if (cfg_dflash_sel_cpu) {
+                if (cfg_dflash_sel_cpu && spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) {
                     // Whole-graph batched DFlash2 execution (no per-node selector cb_eval split;
                     // safe on v81+ with 64B dcache flush stride and dst dirty overlap handling).
                     set_default_env("LLAMA_Q4_DFLASH_SYNC_SCOPE", "7");
@@ -1794,21 +1832,24 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
                 set_default_env("LLAMA_Q4_FUSED_RS_VERIFY", "2");
                 set_default_env("LLAMA_Q4_RS_HOST_BUFFER", "1");
                 mobiinfer::apply_qwen4_target_sync_default(env, gsq_v81);
-                if (probe.low_ram_slimming && p.speculative.draft.n_max >= 2 && !p.speculative.draft.ddtree_enabled) {
+                if (probe.low_ram_slimming && p.speculative.draft.n_max >= 2 && !eff_ddtree.enabled) {
                     set_default_env("LLAMA_GDN_DEFERRED_COMMIT", "1");
                 }
                 apply_debug_env_override(env, "debug.mobiinfer.gdn_deferred_commit", "LLAMA_GDN_DEFERRED_COMMIT");
             }
+            const int req_verify_rows = mobiinfer::resolve_effective_verify_rows(
+                p.speculative.draft.n_max, eff_ddtree.enabled, eff_ddtree.effective_max_rows());
             if ((spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK ||
-                 spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) &&
-                p.speculative.draft.n_max >= p.n_ubatch) {
+                 spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
+                 spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE) &&
+                req_verify_rows > p.n_ubatch) {
                 if (!low_vmem) {
-                    p.n_ubatch = std::max<int32_t>(p.n_ubatch, p.speculative.draft.n_max + 1);
+                    p.n_ubatch = std::max<int32_t>(p.n_ubatch, req_verify_rows);
                     if (p.n_batch < p.n_ubatch) {
                         p.n_batch = p.n_ubatch;
                     }
-                    LOGw("MoE runtime: bumped n_ubatch=%d to satisfy draft n_max=%d",
-                         p.n_ubatch, p.speculative.draft.n_max);
+                    LOGw("MoE runtime: bumped n_ubatch=%d to satisfy verify_rows=%d (n_max=%d ddtree=%d)",
+                         p.n_ubatch, req_verify_rows, p.speculative.draft.n_max, eff_ddtree.enabled ? 1 : 0);
                 } else {
                     throw std::invalid_argument("Speculative decoding requires ubatch >= draft length + 1");
                 }
@@ -1823,7 +1864,8 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     }
 
     const int verify_rows = (!p.speculative.types.empty() && p.speculative.draft.n_max > 0)
-        ? std::clamp(p.speculative.draft.n_max + 1, 1, 8)
+        ? mobiinfer::resolve_effective_verify_rows(
+              p.speculative.draft.n_max, eff_ddtree.enabled, eff_ddtree.effective_max_rows())
         : 1;
     int physical_cache_slots = impl->cache_slots;
     if (chunk_paging_on) {
@@ -1987,6 +2029,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         mobiinfer::DraftDefaultsInput dft_in{};
         dft_in.is_dflash   = (spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
         dft_in.is_dspark   = (spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK);
+        dft_in.is_dspine   = (spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE);
         dft_in.qwen4       = qwen4;
         dft_in.qwen35      = qwen35;
         dft_in.minicpm5    = is_minicpm5;
@@ -2000,7 +2043,6 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             LOGi("MoE runtime: auto draft_p_min=%.2f (cache_slots=%d)",
                  p.speculative.draft.p_min, physical_cache_slots);
         }
-        const auto eff_ddtree = common_speculative_resolve_ddtree_config(p.speculative.draft);
         LOGi("MoE runtime: draft = %s (n_max=%d p_min=%.2f ddtree=%d rows=%d temp=%.2f top_k=%d)",
              resolved_draft_path.c_str(), p.speculative.draft.n_max, p.speculative.draft.p_min,
              eff_ddtree.enabled ? 1 : 0, eff_ddtree.effective_max_rows(),

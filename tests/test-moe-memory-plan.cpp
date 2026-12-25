@@ -1508,6 +1508,80 @@ static void test_nonpaged_elastic_startup() {
     }
 }
 
+static void test_draft_zero_kv_and_mix23_alignment() {
+    // P1-5: Zero-KV drafts (DRAFT_DSPINE / DRAFT_MTP) must NOT subtract phantom
+    // 5-layer draft KV bytes (170-320 MiB at 32K) from the MoE decode pool budget.
+    auto p_phantom = make_qwen4_q2k(10200, 16, /*elastic=*/true);
+    p_phantom.context_size = 32768;
+    p_phantom.kv_q8_0 = true;
+    p_phantom.kv_paged = true;
+    p_phantom.draft_n_max = 6;
+    p_phantom.draft_swa = false;
+    p_phantom.draft_kv_q8_0 = false;
+    p_phantom.draft_zero_kv = false;
+
+    auto p_zero = p_phantom;
+    p_zero.draft_zero_kv = true;
+
+    auto p_nodraft = p_phantom;
+    p_nodraft.draft_n_max = 0;
+
+    // moe_kv_bytes_per_token excludes 5 * 2048 = 10,240 B/tok when draft_zero_kv == true.
+    const int64_t bpt_phantom = moe_kv_bytes_per_token(p_phantom, /*target_q8_0=*/false);
+    const int64_t bpt_zero    = moe_kv_bytes_per_token(p_zero,    /*target_q8_0=*/false);
+    const int64_t bpt_nodraft = moe_kv_bytes_per_token(p_nodraft, /*target_q8_0=*/false);
+    CHECK(bpt_phantom == 38400LL && bpt_zero == 28160LL && bpt_zero == bpt_nodraft,
+          "draft_zero_kv skips 10240 B/tok F16 draft KV (phantom=%lld zero=%lld nodraft=%lld)",
+          (long long) bpt_phantom, (long long) bpt_zero, (long long) bpt_nodraft);
+
+    const auto plan_phantom = moe_plan_memory(p_phantom);
+    const auto plan_zero    = moe_plan_memory(p_zero);
+    const auto plan_nodraft = moe_plan_memory(p_nodraft);
+    const int64_t saved_bytes = plan_phantom.extra_ctx_bytes - plan_zero.extra_ctx_bytes;
+    CHECK(plan_zero.extra_ctx_bytes == plan_nodraft.extra_ctx_bytes,
+          "draft_zero_kv extra_ctx_bytes (%.1f MiB) matches no-draft (%.1f MiB)",
+          plan_zero.extra_ctx_bytes / (double) kMiB, plan_nodraft.extra_ctx_bytes / (double) kMiB);
+    // 32K F16 draft KV (320 MiB) minus 4K F16 baseline (40 MiB) = 280 MiB reclaimed!
+    CHECK(saved_bytes == 280LL * kMiB,
+          "draft_zero_kv reclaims 280 MiB at 32K F16 draft (saved=%.1f MiB)",
+          saved_bytes / (double) kMiB);
+    CHECK(plan_zero.verify_rows == 7,
+          "draft_zero_kv keeps verify_rows=%d for n_max=6", plan_zero.verify_rows);
+    CHECK(plan_zero.total_slots >= plan_phantom.total_slots + 4,
+          "draft_zero_kv reclaims >= 4 decode slots/layer (zero W=%d vs phantom W=%d)",
+          plan_zero.total_slots, plan_phantom.total_slots);
+
+    // Also verify Q8_0 draft comparison (170 MiB - 40 MiB = 130 MiB) and low_vmem path.
+    auto p_phantom_q8 = p_phantom;
+    p_phantom_q8.draft_kv_q8_0 = true;
+    const auto plan_phantom_q8 = moe_plan_memory(p_phantom_q8);
+    CHECK(plan_phantom_q8.extra_ctx_bytes - plan_zero.extra_ctx_bytes == 130LL * kMiB,
+          "draft_zero_kv reclaims 130 MiB vs Q8_0 32K draft (saved=%.1f MiB)",
+          (plan_phantom_q8.extra_ctx_bytes - plan_zero.extra_ctx_bytes) / (double) kMiB);
+
+    auto p_low = p_zero;
+    p_low.low_vmem = true;
+    p_low.context_size = 16384;
+    p_low.kv_q8_0 = false;
+    auto p_low_phantom = p_low;
+    p_low_phantom.draft_zero_kv = false;
+    const auto plan_low_zero    = moe_plan_memory(p_low);
+    const auto plan_low_phantom = moe_plan_memory(p_low_phantom);
+    CHECK(plan_low_phantom.extra_ctx_bytes - plan_low_zero.extra_ctx_bytes == 12288LL * 10240LL,
+          "low_vmem draft_zero_kv skips 12K * 10240 B/tok draft KV");
+
+    // P1-4 Mix23 alignment: L0 = IQ3 (333 MiB) but avg = 259 MiB -> Q2_K u1024/b1024/pb2
+    auto p_mix23 = make_qwen4_q2k(10200, 16, /*elastic=*/true);
+    p_mix23.layer0_bytes = 333LL * kMiB;
+    p_mix23.total_expert_bytes = 40LL * 259LL * kMiB;
+    p_mix23.draft_n_max = 6;
+    p_mix23.draft_zero_kv = true;
+    const auto plan_mix23 = moe_plan_memory(p_mix23);
+    CHECK(plan_mix23.ubatch == 1024 && plan_mix23.batch == 1024 && plan_mix23.prefill_banks == 2,
+          "Mix23 (L0=333MiB, avg=259MiB) plans Q2_K u1024/b1024/pb2 (got u=%d b=%d pb=%d)",
+          plan_mix23.ubatch, plan_mix23.batch, plan_mix23.prefill_banks);
+}
+
 int main() {
     test_nonpaged_elastic_startup();
     test_16g_verified_profiles();
@@ -1522,6 +1596,7 @@ int main() {
     test_physical_layout_grouping();
     test_minicpm5_15b_moe();
     test_heavy_dense_mixed_quant_accounting();
+    test_draft_zero_kv_and_mix23_alignment();
     std::printf("test-moe-memory-plan: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
