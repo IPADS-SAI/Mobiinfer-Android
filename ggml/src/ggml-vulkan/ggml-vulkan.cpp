@@ -1,5 +1,6 @@
 #include "ggml-vulkan.h"
 #include "ggml-vulkan-pipeline.hpp"
+#include "ggml-vulkan-uma.hpp"
 #include <vulkan/vulkan_core.h>
 #if defined(GGML_VULKAN_RUN_TESTS) || defined(GGML_VULKAN_CHECK_RESULTS)
 #include <chrono>
@@ -61,6 +62,7 @@ typedef struct VkPhysicalDeviceCooperativeMatrixDecodeVectorFeaturesNV {
 #include <memory>
 #include <limits>
 #include <map>
+#include <atomic>
 #include <set>
 #include <unordered_map>
 #include <mutex>
@@ -2934,13 +2936,18 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
             if (memory_type_indices.empty()) {
                 continue;
             }
-            buf->memory_property_flags = req_flags;
 
             bool done = false;
 
             for (auto mtype_it = memory_type_indices.begin(); mtype_it != memory_type_indices.end(); mtype_it++) {
                 try {
                     buf->device_memory = device->device.allocateMemory({ mem_req.size, *mtype_it, &mem_flags_info });
+                    const vk::MemoryPropertyFlags actual_flags = mem_props.memoryTypes[*mtype_it].propertyFlags;
+                    buf->memory_property_flags = ggml_vk_resolve_memory_property_flags(
+                        req_flags,
+                        actual_flags,
+                        vk::MemoryPropertyFlags(vk::MemoryPropertyFlagBits::eHostVisible),
+                        vk::MemoryPropertyFlags(vk::MemoryPropertyFlagBits::eHostCoherent));
                     done = true;
                     break;
                 } catch (const vk::SystemError& e) {
@@ -3006,9 +3013,17 @@ static vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size) {
             buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
                                                        vk::MemoryPropertyFlagBits::eDeviceLocal});
         } else if (device->uma) {
-            // Fall back to host memory type
-            buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal,
-                                                       vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent});
+            const auto flags = ggml_vk_uma_device_buffer_flag_priority(
+                device->disable_host_visible_vidmem,
+                vk::MemoryPropertyFlags(vk::MemoryPropertyFlagBits::eDeviceLocal),
+                vk::MemoryPropertyFlags(vk::MemoryPropertyFlagBits::eHostVisible),
+                vk::MemoryPropertyFlags(vk::MemoryPropertyFlagBits::eHostCoherent),
+                vk::MemoryPropertyFlags(vk::MemoryPropertyFlagBits::eHostCached));
+            if (flags.size() == 2) {
+                buf = ggml_vk_create_buffer(device, size, {flags[0], flags[1]});
+            } else {
+                buf = ggml_vk_create_buffer(device, size, {flags[0], flags[1], flags[2], flags[3]});
+            }
         } else if (device->disable_host_visible_vidmem) {
             if (device->allow_sysmem_fallback) {
                 buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal,
@@ -6010,6 +6025,17 @@ static vk_device ggml_vk_get_device(size_t idx) {
                 device->mul_mat_id_m[i] = true;
                 device->mul_mat_id_s[i] = false;
                 break;
+            case VK_VENDOR_ID_QUALCOMM:
+                // Scalar 128x128 mul_mat_l uses 128 accumulators per thread and spills heavily on
+                // Adreno GPUs without cooperative matrix cores, causing VK_ERROR_DEVICE_LOST (GPU TDR)
+                // on prompts longer than 64 tokens under default ubatch sizes.
+                device->mul_mat_l[i]    = device->coopmat_support;
+                device->mul_mat_m[i]    = true;
+                device->mul_mat_s[i]    = true;
+                device->mul_mat_id_l[i] = device->coopmat_support;
+                device->mul_mat_id_m[i] = true;
+                device->mul_mat_id_s[i] = true;
+                break;
 #endif
             default:
                 device->mul_mat_l[i] = true;
@@ -7521,7 +7547,14 @@ static void ggml_vk_buffer_read_2d(vk_buffer& src, size_t offset, void * dst, si
     // If the device is not an UMA device the memory is host-accessible through rebar. While writing
     // through PCIe is sufficient fast reading back data from PCIe is slower than going through
     // the HW device to host copy path.
-    if(src->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible && src->device->uma) {
+    if (ggml_vk_uma_can_direct_read(
+            src->device->uma,
+            src->ptr != nullptr,
+            src->memory_property_flags,
+            width * height,
+            vk::MemoryPropertyFlags(vk::MemoryPropertyFlagBits::eHostVisible),
+            vk::MemoryPropertyFlags(vk::MemoryPropertyFlagBits::eHostCoherent),
+            vk::MemoryPropertyFlags(vk::MemoryPropertyFlagBits::eHostCached))) {
         GGML_ASSERT(src->memory_property_flags & vk::MemoryPropertyFlagBits::eHostCoherent);
 
         for (size_t i = 0; i < height; i++) {
@@ -7590,13 +7623,8 @@ static void ggml_vk_buffer_copy(vk_buffer& dst, size_t dst_offset, vk_buffer& sr
 static void ggml_vk_buffer_memset_async(vk_context& ctx, vk_buffer& dst, size_t offset, uint32_t c, size_t size) {
     VK_LOG_DEBUG("ggml_vk_buffer_memset_async(" << offset << ", " << c << ", " << size << ")");
 
-    if (dst->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible &&
-        dst->device->uma) {
-        deferred_memset((uint8_t*)dst->ptr + offset, c, size, &ctx->memsets);
-        return;
-    }
-
-    // Fall back to GPU fillBuffer for non-UMA or non-host-visible buffers
+    // Always issue GPU fillBuffer in stream order rather than host deferred_memset so
+    // graph-reused UMA buffers cannot be zeroed concurrently with earlier GPU work.
     ctx->s->buffer->buf.fillBuffer(dst->buffer, offset, size, c);
 }
 
@@ -14579,6 +14607,37 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
 
     vk_context cpy_ctx;
 
+    vk_buffer buf = buf_ctx->dev_buffer;
+
+    auto dst_offset = vk_tensor_offset(tensor) + tensor->view_offs + offset;
+
+    if (ggml_vk_uma_can_direct_write(
+            ctx->device->uma,
+            buf->ptr != nullptr,
+            buf->memory_property_flags,
+            vk::MemoryPropertyFlags(vk::MemoryPropertyFlagBits::eHostVisible),
+            vk::MemoryPropertyFlags(vk::MemoryPropertyFlagBits::eHostCoherent))) {
+        const bool gpu_busy = !ctx->compute_ctx.expired() || !ctx->transfer_ctx.expired() || ctx->submit_pending;
+        vk_buffer pinned_buf = nullptr;
+        size_t pinned_offset = 0;
+        if (gpu_busy) {
+            ggml_vk_host_get(ctx->device, data, pinned_buf, pinned_offset);
+        }
+        if (pinned_buf == nullptr) {
+            if (gpu_busy) {
+                ggml_vk_synchronize(ctx);
+            }
+            if (size == stride_tensor && size == stride_data) {
+                memcpy((uint8_t *)buf->ptr + dst_offset, data, size * n_copies);
+            } else {
+                for (size_t i = 0; i < n_copies; i++) {
+                    memcpy((uint8_t *)buf->ptr + dst_offset + i * stride_tensor, (const uint8_t *)data + i * stride_data, size);
+                }
+            }
+            return;
+        }
+    }
+
     if (ctx->device->async_use_transfer_queue) {
         if (ctx->transfer_ctx.expired()) {
             cpy_ctx = ggml_vk_create_context(ctx, ctx->transfer_cmd_pool);
@@ -14590,10 +14649,6 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
     } else {
         cpy_ctx = ggml_vk_get_compute_ctx(ctx);
     }
-
-    vk_buffer buf = buf_ctx->dev_buffer;
-
-    auto dst_offset = vk_tensor_offset(tensor) + tensor->view_offs + offset;
 
     bool ret = ggml_vk_buffer_write_2d_async(cpy_ctx, buf, dst_offset, data, stride_data, stride_tensor, size, n_copies);
 
@@ -14646,11 +14701,40 @@ static void ggml_backend_vk_get_tensor_2d_async(ggml_backend_t backend, const gg
 
     ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *)tensor->buffer->context;
 
-    vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx);
-
     vk_buffer buf = buf_ctx->dev_buffer;
 
     auto src_offset = vk_tensor_offset(tensor) + tensor->view_offs + offset;
+
+    if (ggml_vk_uma_can_direct_read(
+            ctx->device->uma,
+            buf->ptr != nullptr,
+            buf->memory_property_flags,
+            size * n_copies,
+            vk::MemoryPropertyFlags(vk::MemoryPropertyFlagBits::eHostVisible),
+            vk::MemoryPropertyFlags(vk::MemoryPropertyFlagBits::eHostCoherent),
+            vk::MemoryPropertyFlags(vk::MemoryPropertyFlagBits::eHostCached))) {
+        const bool gpu_busy = !ctx->compute_ctx.expired() || !ctx->transfer_ctx.expired() || ctx->submit_pending;
+        vk_buffer pinned_buf = nullptr;
+        size_t pinned_offset = 0;
+        if (gpu_busy) {
+            ggml_vk_host_get(ctx->device, data, pinned_buf, pinned_offset);
+        }
+        if (pinned_buf == nullptr) {
+            if (gpu_busy) {
+                ggml_vk_synchronize(ctx);
+            }
+            if (size == stride_tensor && size == stride_data) {
+                memcpy(data, (const uint8_t *)buf->ptr + src_offset, size * n_copies);
+            } else {
+                for (size_t i = 0; i < n_copies; i++) {
+                    memcpy((uint8_t *)data + i * stride_data, (const uint8_t *)buf->ptr + src_offset + i * stride_tensor, size);
+                }
+            }
+            return;
+        }
+    }
+
+    vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx);
     bool ret = ggml_vk_buffer_read_2d_async(compute_ctx, buf, src_offset, data, stride_tensor, stride_data, size, n_copies);
 
     if (!ret) {
@@ -15432,7 +15516,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     int submit_count = 0;
     uint64_t mul_mat_bytes = 0;
     uint64_t total_mul_mat_bytes = 0;
+    const bool is_qcom = ctx->device->vendor_id == VK_VENDOR_ID_QUALCOMM;
     uint64_t mul_mat_bytes_per_submit = std::min(uint64_t(100*1000*1000), ctx->last_total_mul_mat_bytes / 40u);
+    if (is_qcom && mul_mat_bytes_per_submit == 0) {
+        mul_mat_bytes_per_submit = 50*1000*1000;
+    }
     for (int i = 0; i < cgraph->n_nodes; i++) {
         if (first_node_in_batch) {
             submit_node_idx = i;
@@ -15440,7 +15528,15 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
 
         if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT || cgraph->nodes[i]->op == GGML_OP_MUL_MAT_ID) {
             auto bytes = ggml_nbytes(cgraph->nodes[i]->src[0]);
-            mul_mat_bytes += bytes;
+            uint64_t work_bytes = bytes;
+            if (is_qcom && cgraph->nodes[i]->src[1] != nullptr) {
+                // Scale submission budget by prompt batch size on Qualcomm Adreno so long prefill
+                // batches flush frequently enough to stay below the Android KGSL GPU hang/TDR limit
+                // without adding extra submits during decode (ne11 == 1).
+                const uint64_t n_cols = (uint64_t)std::max<int64_t>(1, cgraph->nodes[i]->src[1]->ne[1]);
+                work_bytes = bytes * std::max<uint64_t>(1, n_cols / 8u);
+            }
+            mul_mat_bytes += work_bytes;
             total_mul_mat_bytes += bytes;
         }
 
