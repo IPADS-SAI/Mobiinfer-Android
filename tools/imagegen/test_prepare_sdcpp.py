@@ -195,8 +195,13 @@ class TestPrepareSdCpp(unittest.TestCase):
         self.assertIn("git submodule update", res.stderr)
 
     def test_subdirectory_not_checkout_root_rejected(self) -> None:
+        # Source archives and remote build workspaces do not include the parent .git.
+        checkout = self.tmp / "checkout"
+        subdir = checkout / "nested"
+        subdir.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(checkout)], check=True)
         res = self._run(
-            "--sd-dir", str(REPO_ROOT / "tools"),
+            "--sd-dir", str(subdir),
             "--out-dir", str(self.tmp / "out"),
         )
         self.assertNotEqual(res.returncode, 0)

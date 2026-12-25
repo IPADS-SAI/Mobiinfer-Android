@@ -369,3 +369,6 @@ LLAMA_API const float * llama_dspine_get_last_probs     (const struct llama_cont
 // KV cell IDs for output rows whenever sparse QSA runs (returns nullptr with *out_width=0 in dense mode).
 LLAMA_API void            llama_set_qsa_topk_capture(struct llama_context * ctx, uint32_t lid, bool enable);
 LLAMA_API const int32_t * llama_get_qsa_topk_ith    (struct llama_context * ctx, uint32_t lid, int32_t i, uint32_t * out_width);
+
+// Query effective Walsh-Hadamard KV cache rotation matrix dimensions (0 when disabled).
+LLAMA_API void llama_kv_attn_rot_dims(const struct llama_context * ctx, int32_t * out_rot_k, int32_t * out_rot_v);

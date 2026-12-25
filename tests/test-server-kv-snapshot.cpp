@@ -1201,6 +1201,397 @@ int main() {
 
             std::printf("[Scenario 9] PASS: per-request mobi_diagnostics, RAM hit eval=1, disk HIT/SKIP/CORRUPT, overflow & log callback\n");
         }
+
+        // ── Scenario 10: DSpine2 (`draft-dspine`) + Paged Q8_0 Hadamard-rotated KV ─
+        // Verifies:
+        //   1. `SLOT_SAVE` with stateless `draft-dspine` does NOT write a bogus `.dft` file,
+        //      and `SLOT_RESTORE` succeeds cleanly while resetting DSpine's per-sequence state.
+        //   2. `kv_snapshot_store` HIT with 1-token suffix (after an unrelated conversation of
+        //      equal/longer length polluted `seq_states[0]`) resets DSpine cleanly, activates
+        //      `draft-dspine` (`n_drafted > 0`), and produces 100% bit-exact greedy continuation.
+        //   3. Toggling `LLAMA_ATTN_ROT_DISABLE=1` against a store populated under `=0`
+        //      rejects the rotated Q8_0 snapshot cleanly (0 hits, bit-exact cold prefill).
+        {
+            struct scoped_env_10 {
+                std::string k;
+                bool had = false;
+                std::string prev;
+                scoped_env_10(const char * key, const char * val) : k(key) {
+                    if (const char * old = std::getenv(key)) { had = true; prev = old; }
+                    if (val) setenv(key, val, 1); else unsetenv(key);
+                }
+                ~scoped_env_10() {
+                    if (had) setenv(k.c_str(), prev.c_str(), 1); else unsetenv(k.c_str());
+                }
+            };
+
+            // Build a small 4-layer Qwen4 Hybrid model with head_dim = 64 (triggers Hadamard Q8_0 rotation)
+            // and a matching 2-layer stateless DSpine2 draft model (gdn_modes = {0, 0}).
+            const std::string qwen4_rot_gguf = (tmp.path / "tiny-qwen4-rot64.gguf").string();
+            const std::string dspine_gguf    = (tmp.path / "tiny-dspine-rot64.gguf").string();
+            {
+                gguf_context_ptr gguf(gguf_init_empty());
+                llama_model_saver ms(LLM_ARCH_QWEN4EXP, gguf.get());
+                const uint32_t n_layer = 4, n_embd = 128, n_head = 2, n_head_kv = 2, n_hd = 64, n_ff = 64;
+                ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,         llm_arch_name(LLM_ARCH_QWEN4EXP));
+                ms.add_kv(LLM_KV_CONTEXT_LENGTH,               uint32_t(512));
+                ms.add_kv(LLM_KV_EMBEDDING_LENGTH,             n_embd);
+                ms.add_kv(LLM_KV_BLOCK_COUNT,                  n_layer);
+                ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH,          n_ff);
+                ms.add_kv(LLM_KV_FULL_ATTENTION_INTERVAL,      uint32_t(4));
+                ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,         n_head);
+                ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,      n_head_kv);
+                ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,         n_hd);
+                ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH,       n_hd);
+                ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,  1e-5f);
+                ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,         n_hd);
+                ms.add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS,      std::vector<uint32_t>({16, 16, 16, 16}));
+                populate_vocab(gguf.get(), ms);
+                ms.add_kv(LLM_KV_HYPER_CONNECTION_COUNT,       uint32_t(2));
+                ms.add_kv(LLM_KV_HYPER_CONNECTION_LOW_RANK,    uint32_t(4));
+                ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, uint32_t(2));
+                ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, uint32_t(64));
+                ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,      uint32_t(8));
+                ms.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS,    std::vector<uint32_t>({0, 0, 0, 4}));
+                ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,        n_ff);
+                ms.add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, n_ff);
+                ms.add_kv(LLM_KV_EXPERT_COUNT,                      uint32_t(2));
+                ms.add_kv(LLM_KV_EXPERT_USED_COUNT,                 uint32_t(1));
+                ms.add_kv(LLM_KV_SSM_CONV_KERNEL,    uint32_t(4));
+                ms.add_kv(LLM_KV_SSM_STATE_SIZE,     uint32_t(16));
+                ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK, uint32_t(4));
+                ms.add_kv(LLM_KV_SSM_INNER_SIZE,     uint32_t(64));
+                ms.add_kv(LLM_KV_SSM_GROUP_COUNT,    uint32_t(2));
+                llama_model_ptr m = init_cpu_model(gguf.get(), 9101);
+                REQUIRE(m != nullptr, "Scenario 10: synthetic Qwen4 rot64 model init failed");
+                llama_model_save_to_file(m.get(), qwen4_rot_gguf.c_str());
+            }
+            {
+                constexpr int32_t n_layer = 2, H = 128, n_ff = 64, n_head = 2, n_head_kv = 2, n_hd = 64, B = 5;
+                constexpr int32_t n_vocab = 128, n_sl = 64;
+                gguf_context_ptr g(gguf_init_empty());
+                llama_model_saver ms(LLM_ARCH_DSPINE, g.get());
+                gguf_set_val_str(g.get(), "general.architecture", "dspine");
+                gguf_set_val_str(g.get(), "general.name", "tiny-dspine-rot64");
+                gguf_set_val_u32(g.get(), "dspine.context_length", 512);
+                gguf_set_val_u32(g.get(), "dspine.embedding_length", H);
+                gguf_set_val_u32(g.get(), "dspine.block_count", n_layer);
+                gguf_set_val_u32(g.get(), "dspine.feed_forward_length", n_ff);
+                gguf_set_val_u32(g.get(), "dspine.attention.head_count", n_head);
+                gguf_set_val_u32(g.get(), "dspine.attention.head_count_kv", n_head_kv);
+                gguf_set_val_u32(g.get(), "dspine.attention.key_length", n_hd);
+                gguf_set_val_u32(g.get(), "dspine.attention.value_length", n_hd);
+                gguf_set_val_u32(g.get(), "dspine.rope.dimension_count", n_hd);
+                gguf_set_val_f32(g.get(), "dspine.rope.freq_base", 10000000.0f);
+                gguf_set_val_f32(g.get(), "dspine.attention.layer_norm_rms_epsilon", 1e-5f);
+                gguf_set_val_u32(g.get(), "dspine.block_size", B + 1);
+                gguf_set_val_u32(g.get(), "dspine.conv_kernel_size", 2);
+                gguf_set_val_u32(g.get(), "dspine.conv_group_size", 4);
+                gguf_set_val_u32(g.get(), "dspine.bridge.hops", 0);
+                gguf_set_val_u32(g.get(), "dspine.tail.steps", 0);
+                gguf_set_val_u32(g.get(), "dspine.aux_fusion_rank", 16);
+                gguf_set_val_u32(g.get(), "dspine.ctx_slot_rank", 16);
+                gguf_set_val_u32(g.get(), "dspine.k_sel", 128);
+                gguf_set_val_u32(g.get(), "dspine.w_loc", 64);
+                const int32_t tgt_lids[5] = { 0, 1, 2, 0, 1 };
+                const int32_t qsa_lids[2] = { 3, 3 };
+                const int32_t gdn_lids[2] = { 1, 2 };
+                const int32_t gdn_modes[2] = { 0, 0 };
+                gguf_set_arr_data(g.get(), "dspine.target_layers", GGUF_TYPE_INT32, tgt_lids, 5);
+                gguf_set_arr_data(g.get(), "dspine.qsa_target_layers", GGUF_TYPE_INT32, qsa_lids, 2);
+                gguf_set_arr_data(g.get(), "dspine.gdn_target_layers", GGUF_TYPE_INT32, gdn_lids, 2);
+                gguf_set_arr_data(g.get(), "dspine.gdn_modes", GGUF_TYPE_INT32, gdn_modes, 2);
+                populate_vocab(g.get(), ms);
+
+                ggml_init_params gip = { 32u * 1024u * 1024u, nullptr, /*no_alloc=*/ true };
+                ggml_context * gctx = ggml_init(gip);
+                REQUIRE(gctx != nullptr, "Scenario 10: ggml_init failed");
+                std::vector<std::vector<uint8_t>> storage;
+                std::mt19937 gen(9202);
+                auto add_f32 = [&](const char * name, std::initializer_list<int64_t> dims, float val_or_std, bool constant) {
+                    int64_t ne[4] = {1, 1, 1, 1};
+                    int nd = 0;
+                    for (int64_t d : dims) ne[nd++] = d;
+                    ggml_tensor * t = ggml_new_tensor(gctx, GGML_TYPE_F32, nd, ne);
+                    ggml_set_name(t, name);
+                    storage.emplace_back(ggml_nbytes(t));
+                    float * p = reinterpret_cast<float *>(storage.back().data());
+                    const int64_t n = ggml_nelements(t);
+                    if (constant) {
+                        std::fill(p, p + n, val_or_std);
+                    } else {
+                        std::normal_distribution<float> dis(0.0f, val_or_std);
+                        for (int64_t i = 0; i < n; ++i) p[i] = dis(gen);
+                    }
+                    t->data = p;
+                    gguf_add_tensor(g.get(), t);
+                };
+                auto add_i32 = [&](const char * name, const std::vector<int32_t> & vals) {
+                    ggml_tensor * t = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, (int64_t) vals.size());
+                    ggml_set_name(t, name);
+                    storage.emplace_back(ggml_nbytes(t));
+                    std::memcpy(storage.back().data(), vals.data(), ggml_nbytes(t));
+                    t->data = storage.back().data();
+                    gguf_add_tensor(g.get(), t);
+                };
+                std::vector<int32_t> sl_ids(n_sl);
+                for (int32_t i = 0; i < n_sl; ++i) sl_ids[i] = 3 + ((i * 2) % (n_vocab - 3));
+                add_i32("dspine_shortlist.ids", sl_ids);
+                add_f32("output.weight",               { H, n_sl },     0.08f, false);
+                add_f32("aux_fusion_norm.weight",      { H, 5 },        1.0f,  true);
+                add_f32("aux_fusion_down.weight",      { 5 * H, 16 },   0.04f, false);
+                add_f32("aux_fusion_up.weight",        { 16, H },       0.04f, false);
+                add_f32("mtp_slot0_enorm.weight",      { H },           1.0f,  true);
+                add_f32("mtp_slot0_hnorm.weight",      { H },           1.0f,  true);
+                add_f32("mtp_slot0_eh_proj.weight",    { 2 * H, H },    0.04f, false);
+                add_f32("mtp_slot0_gate",              { H },           0.5f,  true);
+                add_f32("slot_init_enorm.weight",      { H },           1.0f,  true);
+                add_f32("slot_init_hnorm.weight",      { H },           1.0f,  true);
+                add_f32("slot_init_down.weight",       { 2 * H, (B - 1) * 16 }, 0.04f, false);
+                add_f32("slot_init_up.weight",         { 16, H, B - 1 },        0.04f, false);
+                add_f32("slot_init_embed",             { H, B - 1 },    0.1f,  false);
+                add_f32("fc.weight",                   { 6 * H, H },    0.04f, false);
+                add_f32("enc.output_norm.weight",      { H },           1.0f,  true);
+                add_f32("layer_fusion_weights",        { 6, n_layer },  0.2f,  false);
+                add_f32("output_norm.weight",          { H },           1.0f,  true);
+                const int64_t conv_proj = 2 * 2 * (H / 4);
+                for (int i = 0; i < n_layer; ++i) {
+                    const std::string p = "blk." + std::to_string(i) + ".";
+                    add_f32((p + "attn_norm.weight").c_str(),       { H },               1.0f,  true);
+                    add_f32((p + "ffn_norm.weight").c_str(),        { H },               1.0f,  true);
+                    add_f32((p + "ctx_inject_proj.weight").c_str(), { H, H },            0.04f, false);
+                    add_f32((p + "ctx_inject_gate").c_str(),        { H },               0.25f, true);
+                    add_f32((p + "attn_conv_base").c_str(),         { H, 2, 2 },         0.2f,  false);
+                    add_f32((p + "attn_conv_proj.weight").c_str(),  { H, conv_proj },    0.04f, false);
+                    add_f32((p + "ffn_conv_base").c_str(),          { H, 2, 2 },         0.2f,  false);
+                    add_f32((p + "ffn_conv_proj.weight").c_str(),   { H, conv_proj },    0.04f, false);
+                    add_f32((p + "attn_q.weight").c_str(),          { H, n_head * n_hd * 2 }, 0.04f, false);
+                    add_f32((p + "attn_k.weight").c_str(),          { H, n_head_kv * n_hd },  0.04f, false);
+                    add_f32((p + "attn_v.weight").c_str(),          { H, n_head_kv * n_hd },  0.04f, false);
+                    add_f32((p + "attn_output.weight").c_str(),     { n_head * n_hd, H },     0.04f, false);
+                    add_f32((p + "attn_q_norm.weight").c_str(),     { n_hd },            1.0f,  true);
+                    add_f32((p + "attn_k_norm.weight").c_str(),     { n_hd },            1.0f,  true);
+                    add_f32((p + "attn_sinks.weight").c_str(),      { n_head },         -1.5f,  true);
+                    add_f32((p + "qsa_q_scale").c_str(),            { n_hd, n_head },    1.0f,  true);
+                    add_f32((p + "qsa_oadapt_down.weight").c_str(), { H, 256 },          0.04f, false);
+                    add_f32((p + "qsa_oadapt_up.weight").c_str(),   { 256, H },          0.04f, false);
+                    add_f32((p + "ffn_gate.weight").c_str(),        { H, n_ff },         0.04f, false);
+                    add_f32((p + "ffn_up.weight").c_str(),          { H, n_ff },         0.04f, false);
+                    add_f32((p + "ffn_down.weight").c_str(),        { n_ff, H },         0.04f, false);
+                }
+                REQUIRE(gguf_write_to_file(g.get(), dspine_gguf.c_str(), false), "Scenario 10: write dspine gguf failed");
+                ggml_free(gctx);
+            }
+
+            const std::string dspine_snap_dir = (tmp.path / "kv_snapshots_dspine").string();
+            const std::string slot_save_dir   = (tmp.path / "slot_saves_dspine").string();
+            std::filesystem::create_directories(slot_save_dir);
+            const std::vector<llama_token> suffix_1tok = { 42 }; // 1-token suffix tests stale gdn_bnd ring leakage!
+            const auto doc_plus_1tok = concat_tokens(doc_prefix, suffix_1tok);
+            llama_tokens ref_dspine_1tok;
+
+            // 10A: Reference uninterrupted greedy continuation under LLAMA_ATTN_ROT_DISABLE=0 + paged Q8_0 KV + draft-dspine
+            {
+                scoped_env_10 env_rot("LLAMA_ATTN_ROT_DISABLE", "0");
+                server_harness ref_srv;
+                REQUIRE(ref_srv.start({
+                    "llama-server", "-m", qwen4_rot_gguf,
+                    "-c", "512", "--parallel", "1",
+                    "-ctk", "q8_0", "-ctv", "q8_0", "--kv-paged",
+                    "-b", "128", "-ub", "128", "-fa", "on",
+                    "--no-warmup", "-ngl", "0", "-t", "1",
+                }), "Scenario 10A ref server start failed");
+                int32_t rk = 0, rv = 0;
+                llama_kv_attn_rot_dims(ref_srv.ctx.get_llama_context(), &rk, &rv);
+                CHECK_MSG(rk == 64 && rv == 64, "Scenario 10A: Hadamard rotation active (64, 64)");
+                ref_dspine_1tok = run_completion(ref_srv.ctx, doc_plus_1tok, 8, /*cache_prompt=*/false).tokens;
+                ref_srv.stop();
+            }
+
+            // 10B: DSpine + paged Q8_0 + Hadamard rot=0:
+            //  - SLOT_SAVE must NOT write a bogus `.dft` file
+            //  - Pollute slot with unrelated doc2 (longer than doc_prefix) so DSpine seq_states[0] is dirty
+            //  - SLOT_RESTORE + 1-token suffix -> bit-exact greedy + active drafting
+            //  - kv_snapshot_store HIT + 1-token suffix -> bit-exact greedy + active drafting
+            {
+                scoped_env_10 env_rot("LLAMA_ATTN_ROT_DISABLE", "0");
+                server_harness ds_srv;
+                REQUIRE(ds_srv.start({
+                    "llama-server", "-m", qwen4_rot_gguf,
+                    "--spec-type", "draft-dspine",
+                    "--spec-draft-model", dspine_gguf,
+                    "--spec-draft-n-max", "4", "--spec-draft-n-min", "0", "--spec-draft-p-min", "0.0",
+                    "-c", "512", "--parallel", "1",
+                    "-ctk", "q8_0", "-ctv", "q8_0", "--kv-paged",
+                    "--slot-save-path", slot_save_dir,
+                    "-b", "128", "-ub", "128", "-fa", "on",
+                    "--no-warmup", "-ngl", "0", "-t", "1",
+                }), "Scenario 10B dspine server start failed");
+                ds_srv.ctx.configure_kv_snapshot_store(dspine_snap_dir, true, 64ull * 1024ull * 1024ull, 8u, 64u);
+
+                // Cold prefill doc_prefix (saves into kv_snapshot_store too; n_predict=1 leaves exact doc_prefix in slot KV)
+                (void) run_completion(ds_srv.ctx, doc_prefix, 1, /*cache_prompt=*/true);
+                sync_server_idle(ds_srv.ctx);
+                CHECK_MSG(ds_srv.ctx.get_kv_snapshot_stats().entry_count == 1u,
+                          "Scenario 10B: DSpine cold prefill saved target snapshot cleanly");
+
+                // Explicit SLOT_SAVE: must NOT write a bogus `.dft` sidecar for stateless DSpine!
+                const std::string slot_file = (std::filesystem::path(slot_save_dir) / "dspine_prefix.bin").string();
+                {
+                    auto rd = ds_srv.ctx.get_response_reader();
+                    server_task st(SERVER_TASK_TYPE_SLOT_SAVE);
+                    st.id = rd.get_new_id();
+                    st.slot_action.id_slot = 0;
+                    st.slot_action.filename = "dspine_prefix.bin";
+                    st.slot_action.filepath = slot_file;
+                    rd.post_task(std::move(st));
+                    auto res = rd.next([]() { return false; });
+                    REQUIRE(res != nullptr && !res->is_error(), "Scenario 10B: SLOT_SAVE failed");
+                }
+                CHECK_MSG(std::filesystem::is_regular_file(slot_file),
+                          "Scenario 10B: SLOT_SAVE created target snapshot file");
+                CHECK_MSG(!std::filesystem::exists(slot_file + ".dft"),
+                          "Scenario 10B: SLOT_SAVE must NOT create bogus .dft sidecar for stateless draft-dspine");
+
+                // Pollute slot 0 & DSpine seq_states[0] with an unrelated longer document
+                (void) run_completion(ds_srv.ctx, doc2_prefix, 4, /*cache_prompt=*/false);
+                sync_server_idle(ds_srv.ctx);
+
+                // Explicit SLOT_RESTORE + 1-token suffix -> bit-exact greedy + active DSpine drafting
+                {
+                    auto rd = ds_srv.ctx.get_response_reader();
+                    server_task rt(SERVER_TASK_TYPE_SLOT_RESTORE);
+                    rt.id = rd.get_new_id();
+                    rt.slot_action.id_slot = 0;
+                    rt.slot_action.filename = "dspine_prefix.bin";
+                    rt.slot_action.filepath = slot_file;
+                    rd.post_task(std::move(rt));
+                    auto res = rd.next([]() { return false; });
+                    REQUIRE(res != nullptr && !res->is_error(), "Scenario 10B: SLOT_RESTORE failed");
+                }
+                const auto r_slot_rest = run_completion(ds_srv.ctx, doc_plus_1tok, 8, /*cache_prompt=*/true);
+                sync_server_idle(ds_srv.ctx);
+                CHECK_MSG(r_slot_rest.n_prompt_tokens_cache == (int32_t) doc_prefix.size(),
+                          "Scenario 10B: SLOT_RESTORE skipped full doc_prefix");
+                CHECK_MSG(r_slot_rest.n_drafted > 0,
+                          "Scenario 10B: draft-dspine drafted after SLOT_RESTORE + 1-tok suffix");
+                CHECK_MSG(r_slot_rest.tokens == ref_dspine_1tok,
+                          "Scenario 10B: SLOT_RESTORE + draft-dspine 1-tok suffix matches reference bit-exact");
+
+                // Pollute slot again, then trigger automatic kv_snapshot_store HIT with cache_prompt=false + 1-tok suffix
+                (void) run_completion(ds_srv.ctx, doc2_prefix, 4, /*cache_prompt=*/false);
+                sync_server_idle(ds_srv.ctx);
+                const auto r_snap_hit = run_completion(ds_srv.ctx, doc_plus_1tok, 8, /*cache_prompt=*/false);
+                sync_server_idle(ds_srv.ctx);
+                CHECK_MSG(r_snap_hit.mobi_diag.kv_snap_restore_status == "hit",
+                          "Scenario 10B: kv_snapshot_store HIT for draft-dspine (got " + r_snap_hit.mobi_diag.kv_snap_restore_status + ")");
+                CHECK_MSG(r_snap_hit.n_prompt_tokens_cache == (int32_t) doc_prefix.size(),
+                          "Scenario 10B: kv_snapshot_store HIT skipped full doc_prefix");
+                CHECK_MSG(r_snap_hit.n_drafted > 0,
+                          "Scenario 10B: draft-dspine drafted after kv_snapshot_store HIT + 1-tok suffix");
+                CHECK_MSG(r_snap_hit.tokens == ref_dspine_1tok,
+                          "Scenario 10B: kv_snapshot_store HIT + draft-dspine 1-tok suffix matches reference bit-exact");
+
+                ds_srv.stop();
+            }
+
+            // 10C: Restart with LLAMA_ATTN_ROT_DISABLE=1 against the rotated snapshot store -> MUST MISS cleanly!
+            {
+                scoped_env_10 env_norot("LLAMA_ATTN_ROT_DISABLE", "1");
+                server_harness norot_srv;
+                REQUIRE(norot_srv.start({
+                    "llama-server", "-m", qwen4_rot_gguf,
+                    "--spec-type", "draft-dspine",
+                    "--spec-draft-model", dspine_gguf,
+                    "--spec-draft-n-max", "4", "--spec-draft-n-min", "0", "--spec-draft-p-min", "0.0",
+                    "-c", "512", "--parallel", "1",
+                    "-ctk", "q8_0", "-ctv", "q8_0", "--kv-paged",
+                    "-b", "128", "-ub", "128", "-fa", "on",
+                    "--no-warmup", "-ngl", "0", "-t", "1",
+                }), "Scenario 10C unrotated dspine server start failed");
+                norot_srv.ctx.configure_kv_snapshot_store(dspine_snap_dir, true, 64ull * 1024ull * 1024ull, 8u, 64u);
+
+                const auto r_miss = run_completion(norot_srv.ctx, doc_plus_1tok, 8, /*cache_prompt=*/false);
+                sync_server_idle(norot_srv.ctx);
+                CHECK_MSG(norot_srv.ctx.get_kv_snapshot_stats().hits == 0u,
+                          "Scenario 10C: LLAMA_ATTN_ROT_DISABLE=1 must NOT hit rotated Q8_0 snapshot");
+                CHECK_MSG(r_miss.n_prompt_tokens_cache == 0,
+                          "Scenario 10C: unrotated server must cold-prefill cleanly on rotation mismatch");
+                norot_srv.stop();
+            }
+
+            // 10D: P0-1 ASan+UBSan regression: LLAMA_KV_PAGED=1 page growth across 256-cell boundary
+            //      (250 -> 265 tokens, with k_sel=128 holding dspine_qsa_n_kv constant at bucket 249!)
+            //      AND IDLE_EVICT buffer release/reallocate while draft-dspine reuses its graph cache.
+            //      Before P0-1 fix, DSpine's cached graph dereferenced freed target KV buffers (UAF).
+            {
+                scoped_env_10 env_rot("LLAMA_ATTN_ROT_DISABLE", "0");
+                const auto p_250 = make_prompt(250, 71);
+                const auto p_250_ref_ext = concat_tokens(p_250, make_prompt(16, 72));
+                llama_tokens ref_266_tokens;
+                {
+                    server_harness ref_pg;
+                    REQUIRE(ref_pg.start({
+                        "llama-server", "-m", qwen4_rot_gguf,
+                        "-c", "512", "--parallel", "1",
+                        "-ctk", "q8_0", "-ctv", "q8_0", "--kv-paged",
+                        "-b", "128", "-ub", "128", "-fa", "on",
+                        "--no-warmup", "-ngl", "0", "-t", "1",
+                    }), "Scenario 10D ref server start failed");
+                    ref_266_tokens = run_completion(ref_pg.ctx, p_250_ref_ext, 8, /*cache_prompt=*/false).tokens;
+                    ref_pg.stop();
+                }
+
+                server_harness pg_srv;
+                REQUIRE(pg_srv.start({
+                    "llama-server", "-m", qwen4_rot_gguf,
+                    "--spec-type", "draft-dspine",
+                    "--spec-draft-model", dspine_gguf,
+                    "--spec-draft-n-max", "4", "--spec-draft-n-min", "0", "--spec-draft-p-min", "0.0",
+                    "-c", "512", "--parallel", "1",
+                    "-ctk", "q8_0", "-ctv", "q8_0", "--kv-paged",
+                    "-b", "128", "-ub", "128", "-fa", "on",
+                    "--no-warmup", "-ngl", "0", "-t", "1",
+                }), "Scenario 10D paged dspine server start failed");
+
+                // Step 1: 250 tokens fit inside page 1 (256 cells). Decode 4 tokens (250..253) so DSpine
+                //         builds and caches its graph pointing at page-1 storage_groups[g].buf (k_sel=128).
+                const auto r_pg1 = run_completion(pg_srv.ctx, p_250, 4, /*cache_prompt=*/true);
+                sync_server_idle(pg_srv.ctx);
+                CHECK_MSG(r_pg1.n_drafted > 0, "Scenario 10D: DSpine drafted within page 1 (250 cells)");
+
+                // Step 2: Continue same conversation across the 256-cell boundary (250 -> 266 tokens -> page 2!).
+                //         resize_storage() frees page-1 buffers while k_sel=128 keeps qsa_n_kv_cap constant!
+                //         DSpine MUST rebuild its graph against page-2 buffers with zero UAF and bit-exact tokens.
+                const auto r_pg2 = run_completion(pg_srv.ctx, p_250_ref_ext, 8, /*cache_prompt=*/true);
+                sync_server_idle(pg_srv.ctx);
+                CHECK_MSG(r_pg2.n_drafted > 0, "Scenario 10D: DSpine drafted cleanly across 256->512 page growth");
+                CHECK_MSG(r_pg2.tokens == ref_266_tokens,
+                          "Scenario 10D: DSpine across paged KV growth produced bit-exact greedy tokens");
+
+                // Step 3: Trigger IDLE_EVICT buffer release & reallocation on target memory, then run
+                //         two DSpine turns (with ON_DEVICE speculative checkpoint save/restore) to verify
+                //         zero stale target-KV/GDN pointer reuse AND zero llama_io_write_device UAF.
+                llama_context * tgt_ctx = pg_srv.ctx.get_llama_context();
+                REQUIRE(tgt_ctx != nullptr, "Scenario 10D: get_llama_context non-null");
+                const size_t freed = llama_memory_release_buffers(llama_get_memory(tgt_ctx));
+                CHECK_MSG(freed > 0u && llama_memory_is_evicted(llama_get_memory(tgt_ctx)),
+                          "Scenario 10D: target memory buffers evicted cleanly");
+                const auto r_post_evict = run_completion(pg_srv.ctx, p_250_ref_ext, 8, /*cache_prompt=*/false);
+                sync_server_idle(pg_srv.ctx);
+                CHECK_MSG(r_post_evict.n_drafted > 0, "Scenario 10D: DSpine drafted cleanly after IDLE_EVICT reload");
+                CHECK_MSG(r_post_evict.tokens == ref_266_tokens,
+                          "Scenario 10D: DSpine after IDLE_EVICT reload produced bit-exact greedy tokens");
+                const auto r_post_evict2 = run_completion(pg_srv.ctx, p_250_ref_ext, 8, /*cache_prompt=*/false);
+                sync_server_idle(pg_srv.ctx);
+                CHECK_MSG(r_post_evict2.tokens == ref_266_tokens,
+                          "Scenario 10D: second DSpine turn after IDLE_EVICT reload stays bit-exact");
+
+                pg_srv.stop();
+            }
+
+            std::printf("[Scenario 10] PASS: draft-dspine + paged Q8_0 Hadamard KV SLOT_SAVE/RESTORE & kv_snapshot_store parity + rotation mismatch guard + P0-1 paged-growth/evict ASan guard\n");
+        }
     } catch (const std::exception & e) {
         std::fprintf(stderr, "UNCAUGHT EXCEPTION: %s\n", e.what());
         ++g_fail;

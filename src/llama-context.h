@@ -72,6 +72,9 @@ struct llama_dspine_step_state {
     int32_t      qsa_fa_mode   = 1;
     int32_t      qsa_rot_k_n   = 0;
     int32_t      qsa_rot_v_n   = 0;
+    uint64_t     tgt_kv_gen    = 0;
+    uint64_t     tgt_recr_gen  = 0;
+    uint32_t     tgt_kv_alloc  = 0;
 
     // Persistent QSA Hadamard rotation matrices staged once on draft layer-0 backend
     // (0 bytes when target KV cache has attn_rot_k == false && attn_rot_v == false)
@@ -366,6 +369,7 @@ struct llama_context {
 
     void            set_qsa_topk_capture(uint32_t lid, bool enable);
     const int32_t * get_qsa_topk_ith    (uint32_t lid, int32_t i, uint32_t * out_width);
+    void            get_kv_attn_rot_dims(int32_t * out_rot_k, int32_t * out_rot_v) const;
 
     // target aux LM-head rows (draft-pool A4, see llama-ext.h):
     // enable n_rows extra head rows per sequence (0 = disable), upload one sequence's rows and
