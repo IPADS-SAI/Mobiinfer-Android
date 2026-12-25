@@ -572,6 +572,11 @@ class SafeHttpClientTest {
         }.use { server ->
             var observedUrl: URL? = null
             var observedHostProperty: String? = null
+            // Note: Android's com.android.okhttp preserves setRequestProperty("Host", ...)
+            // on the wire, whereas desktop JVM sun.net.www.protocol.http.HttpURLConnection
+            // drops "Host" unless -Dsun.net.http.allowRestrictedHeaders=true is set prior
+            // to class load. This spy verifies the exact IP-literal URL and Host header
+            // passed to HttpURLConnection during a live loopback ServerSocket round-trip.
             val spyOpener = ConnectionOpener { url, target ->
                 observedUrl = url
                 val real = SafeHttpClient.DefaultConnectionOpener.open(url, target)
@@ -677,11 +682,17 @@ class SafeHttpClientTest {
     }
 
     @Test
-    fun request_rejectsHeaderInjectionAndInvalidMethods() {
+    fun request_rejectsHeaderInjectionInvalidMethodsAndBadConfig() {
         val client = SafeHttpClient(defaultConfig = loopbackConfig(), dnsResolver = loopbackDns())
         try {
             client.get("http://127.0.0.1:9999/", headers = mapOf("X-Test" to "ok\r\nEvil: injected"))
             fail("Expected IllegalArgumentException on CRLF header injection")
+        } catch (_: IllegalArgumentException) {
+            // expected
+        }
+        try {
+            client.get("http://127.0.0.1:9999/", headers = mapOf("X-Test" to "non-ascii-\u00E9"))
+            fail("Expected IllegalArgumentException on non-ASCII header value")
         } catch (_: IllegalArgumentException) {
             // expected
         }
@@ -691,6 +702,225 @@ class SafeHttpClientTest {
         } catch (_: IllegalArgumentException) {
             // expected
         }
+        try {
+            Config(maxWireBytes = Long.MAX_VALUE)
+            fail("Expected IllegalArgumentException on maxWireBytes == Long.MAX_VALUE")
+        } catch (_: IllegalArgumentException) {
+            // expected
+        }
+        try {
+            Config(userAgent = "Bad\r\nAgent")
+            fail("Expected IllegalArgumentException on invalid userAgent")
+        } catch (_: IllegalArgumentException) {
+            // expected
+        }
+    }
+
+    @Test
+    fun redirects_postMethodTransitionsCrossOriginBodyReplayAndProxyAuthStripping() {
+        val originBMethods = CopyOnWriteArrayList<String>()
+        val originBBodies = CopyOnWriteArrayList<String>()
+        val originBSawAuth = AtomicBoolean(false)
+        val originBSawProxyAuth = AtomicBoolean(false)
+        val originBSawCookie = AtomicBoolean(false)
+
+        LoopbackHttpServer { req ->
+            originBMethods.add(req.method)
+            originBBodies.add(req.body)
+            if (req.headers.containsKey("authorization")) originBSawAuth.set(true)
+            if (req.headers.containsKey("proxy-authorization")) originBSawProxyAuth.set(true)
+            if (req.headers.containsKey("cookie")) originBSawCookie.set(true)
+            RawHttpResponse(200, mapOf("Content-Type" to "text/plain"), "b:${req.method}:${req.body}".toByteArray())
+        }.use { serverB ->
+            LoopbackHttpServer { req ->
+                when (req.path) {
+                    "/post-301-cross" -> RawHttpResponse(301, mapOf("Location" to "http://127.0.0.1:${serverB.port}/dest"), ByteArray(0))
+                    "/post-302-cross" -> RawHttpResponse(302, mapOf("Location" to "http://127.0.0.1:${serverB.port}/dest"), ByteArray(0))
+                    "/post-303-cross" -> RawHttpResponse(303, mapOf("Location" to "http://127.0.0.1:${serverB.port}/dest"), ByteArray(0))
+                    "/post-307-same" -> RawHttpResponse(307, mapOf("Location" to "/echo"), ByteArray(0))
+                    "/post-308-same" -> RawHttpResponse(308, mapOf("Location" to "/echo"), ByteArray(0))
+                    "/post-307-cross" -> RawHttpResponse(307, mapOf("Location" to "http://127.0.0.1:${serverB.port}/never"), ByteArray(0))
+                    "/post-308-cross" -> RawHttpResponse(308, mapOf("Location" to "http://127.0.0.1:${serverB.port}/never"), ByteArray(0))
+                    "/put-302-cross" -> RawHttpResponse(302, mapOf("Location" to "http://127.0.0.1:${serverB.port}/never"), ByteArray(0))
+                    "/echo" -> RawHttpResponse(200, mapOf("Content-Type" to "text/plain"), "a:${req.method}:${req.body}".toByteArray())
+                    else -> RawHttpResponse(404, emptyMap(), ByteArray(0))
+                }
+            }.use { serverA ->
+                val client = SafeHttpClient(defaultConfig = loopbackConfig(), dnsResolver = loopbackDns())
+                val payload = """{"secret":"body"}""".toByteArray(Charsets.UTF_8)
+                val sensitiveHeaders = mapOf(
+                    "Authorization" to "Bearer secret",
+                    "Proxy-Authorization" to "Basic cHJveHk=",
+                    "Cookie" to "sid=xyz",
+                )
+
+                // POST + 301/302/303 cross-origin -> converted to GET, body dropped, ALL sensitive headers stripped
+                for (path in listOf("/post-301-cross", "/post-302-cross", "/post-303-cross")) {
+                    val r = assertSuccess(
+                        client.request(
+                            url = "http://localhost:${serverA.port}$path",
+                            method = "POST",
+                            headers = sensitiveHeaders,
+                            requestBody = payload,
+                        )
+                    )
+                    assertEquals("b:GET:", r.body)
+                }
+                assertFalse("Cross-origin redirect MUST strip Authorization", originBSawAuth.get())
+                assertFalse("Cross-origin redirect MUST strip Proxy-Authorization", originBSawProxyAuth.get())
+                assertFalse("Cross-origin redirect MUST strip Cookie", originBSawCookie.get())
+
+                // POST + 307/308 same-origin -> preserves POST + body
+                for (path in listOf("/post-307-same", "/post-308-same")) {
+                    val r = assertSuccess(
+                        client.request(
+                            url = "http://localhost:${serverA.port}$path",
+                            method = "POST",
+                            requestBody = payload,
+                        )
+                    )
+                    assertEquals("""a:POST:{"secret":"body"}""", r.body)
+                }
+
+                // Cross-origin redirects that would replay a request body MUST fail closed BEFORE connecting to origin B!
+                val countBefore = originBMethods.size
+                assertFailure(
+                    client.request("http://localhost:${serverA.port}/post-307-cross", "POST", requestBody = payload),
+                    ErrorCode.INVALID_REDIRECT,
+                )
+                assertFailure(
+                    client.request("http://localhost:${serverA.port}/post-308-cross", "POST", requestBody = payload),
+                    ErrorCode.INVALID_REDIRECT,
+                )
+                assertFailure(
+                    client.request("http://localhost:${serverA.port}/put-302-cross", "PUT", requestBody = payload),
+                    ErrorCode.INVALID_REDIRECT,
+                )
+                assertEquals("Origin B must NEVER receive replayed cross-origin body", countBefore, originBMethods.size)
+            }
+        }
+    }
+
+    @Test
+    fun redirects_rejectsHttpsToHttpDowngradeEvenInExplicitLoopbackMode() {
+        var hopCount = 0
+        val opener = ConnectionOpener { url, _ ->
+            hopCount++
+            FakeHttpsConnection(
+                url = url,
+                responseBody = "",
+                responseStatus = 302,
+                responseHeaders = mapOf("Location" to listOf("http://127.0.0.1:9000/downgraded")),
+            )
+        }
+        val client = SafeHttpClient(
+            defaultConfig = loopbackConfig(),
+            dnsResolver = loopbackDns(),
+            connectionOpener = opener,
+        )
+
+        val failure = assertFailure(
+            client.get("https://127.0.0.1:9443/start"),
+            ErrorCode.INVALID_REDIRECT,
+        )
+        assertEquals(302, failure.httpStatus)
+        assertEquals("Must not open a second connection on https->http downgrade", 1, hopCount)
+    }
+
+    @Test
+    fun duplicateHeaders_rejectsMultipleLocationAndMultipleContentTypeHeaders() {
+        LoopbackHttpServer { req ->
+            when (req.path) {
+                "/dup-location" -> RawHttpResponse(
+                    status = 302,
+                    headers = emptyMap(),
+                    body = ByteArray(0),
+                    extraHeaderLines = listOf(
+                        "Location" to "/a",
+                        "Location" to "/b",
+                    ),
+                )
+                "/dup-ct" -> RawHttpResponse(
+                    status = 200,
+                    headers = emptyMap(),
+                    body = "ambiguous".toByteArray(),
+                    extraHeaderLines = listOf(
+                        "Content-Type" to "text/plain",
+                        "Content-Type" to "application/octet-stream",
+                    ),
+                )
+                else -> RawHttpResponse(404, emptyMap(), ByteArray(0))
+            }
+        }.use { server ->
+            val client = SafeHttpClient(defaultConfig = loopbackConfig(), dnsResolver = loopbackDns())
+            assertFailure(
+                client.get("http://127.0.0.1:${server.port}/dup-location"),
+                ErrorCode.INVALID_REDIRECT,
+            )
+            assertFailure(
+                client.get("http://127.0.0.1:${server.port}/dup-ct"),
+                ErrorCode.DISALLOWED_CONTENT_TYPE,
+            )
+        }
+    }
+
+    @Test
+    fun headAnd204_succeedWithEmptyBodyAndHeadPreservedOn303() {
+        val methodsSeen = CopyOnWriteArrayList<String>()
+        LoopbackHttpServer { req ->
+            methodsSeen.add("${req.method}:${req.path}")
+            when (req.path) {
+                "/head-303" -> RawHttpResponse(303, mapOf("Location" to "/head-target"), ByteArray(0))
+                "/head-target" -> RawHttpResponse(200, mapOf("Content-Type" to "text/plain"), ByteArray(0))
+                "/no-content" -> RawHttpResponse(204, emptyMap(), ByteArray(0))
+                else -> RawHttpResponse(404, emptyMap(), ByteArray(0))
+            }
+        }.use { server ->
+            val client = SafeHttpClient(defaultConfig = loopbackConfig(), dnsResolver = loopbackDns())
+
+            val rHead = assertSuccess(client.request("http://127.0.0.1:${server.port}/head-303", method = "HEAD"))
+            assertEquals(200, rHead.statusCode)
+            assertEquals("", rHead.body)
+            assertEquals(1, rHead.redirectCount)
+            assertEquals(listOf("HEAD:/head-303", "HEAD:/head-target"), methodsSeen.toList())
+
+            val r204 = assertSuccess(client.get("http://127.0.0.1:${server.port}/no-content"))
+            assertEquals(204, r204.statusCode)
+            assertEquals("", r204.body)
+            assertEquals(0L, r204.wireBytesRead)
+        }
+    }
+
+    @Test
+    fun slowLorisGzipHeader_abortsInsideGzipInputStreamConstructorOnBudgetExpiry() {
+        val nowNanos = AtomicLong(1_000_000_000L)
+        val dns = SsrfGuard.DnsResolver { listOf(ipv4(93, 184, 216, 34)) }
+        val validGzip = gzipBytes("hello gzip slow loris".toByteArray(Charsets.UTF_8))
+        var connRef: FakeHttpsConnection? = null
+        val opener = ConnectionOpener { url, _ ->
+            // Advance clock 100ms on every single-byte read inside GZIPInputStream header parsing;
+            // totalBudgetMs = 250ms, so reading the 10-byte gzip header exceeds budget immediately.
+            FakeHttpsConnection(
+                url = url,
+                rawBodyBytes = validGzip,
+                responseHeaders = mapOf(
+                    "Content-Type" to listOf("text/plain; charset=utf-8"),
+                    "Content-Encoding" to listOf("gzip"),
+                ),
+                onReadChunk = { nowNanos.addAndGet(100_000_000L) },
+            ).also { connRef = it }
+        }
+
+        val client = SafeHttpClient(
+            defaultConfig = Config(totalBudgetMs = 250L),
+            dnsResolver = dns,
+            connectionOpener = opener,
+            clockNanos = { nowNanos.get() },
+        )
+
+        val failure = assertFailure(client.get("https://example.com/slow-gzip"), ErrorCode.TIMEOUT)
+        assertEquals(200, failure.httpStatus)
+        assertTrue("Connection must be disconnected immediately on budget abort", connRef!!.disconnected)
     }
 
     // -------------------------------------------------------------------------
@@ -701,6 +931,7 @@ class SafeHttpClientTest {
         val method: String,
         val path: String,
         val headers: Map<String, String>,
+        val body: String = "",
     )
 
     private data class RawHttpResponse(
@@ -708,6 +939,7 @@ class SafeHttpClientTest {
         val headers: Map<String, String>,
         val body: ByteArray,
         val omitContentLength: Boolean = false,
+        val extraHeaderLines: List<Pair<String, String>> = emptyList(),
     )
 
     private class LoopbackHttpServer(
@@ -754,7 +986,20 @@ class SafeHttpClientTest {
                         headers[k] = v
                     }
                 }
-                val resp = handler(ParsedRequest(method, path, headers))
+                val contentLength = headers["content-length"]?.toIntOrNull() ?: 0
+                val bodyText = if (contentLength > 0) {
+                    val buf = ByteArray(contentLength)
+                    var offset = 0
+                    while (offset < contentLength) {
+                        val n = input.read(buf, offset, contentLength - offset)
+                        if (n < 0) break
+                        offset += n
+                    }
+                    String(buf, 0, offset, Charsets.UTF_8)
+                } else {
+                    ""
+                }
+                val resp = handler(ParsedRequest(method, path, headers, bodyText))
                 writeResponse(socket.getOutputStream(), resp)
             } catch (_: IOException) {
                 // Client disconnected early (e.g. wire-cap / gzip-bomb abort) — expected.
@@ -793,6 +1038,9 @@ class SafeHttpClientTest {
                 sb.append("Content-Length: ").append(resp.body.size).append("\r\n")
             }
             for ((k, v) in resp.headers) {
+                sb.append(k).append(": ").append(v).append("\r\n")
+            }
+            for ((k, v) in resp.extraHeaderLines) {
                 sb.append(k).append(": ").append(v).append("\r\n")
             }
             sb.append("\r\n")
@@ -839,13 +1087,18 @@ class SafeHttpClientTest {
 
     private class FakeHttpsConnection(
         url: URL,
-        private val responseBody: String,
+        private val responseBody: String = "",
+        private val rawBodyBytes: ByteArray? = null,
         private val responseStatus: Int = 200,
         private val contentType: String = "application/json; charset=utf-8",
+        private val responseHeaders: Map<String, List<String>>? = null,
         private val onReadChunk: (() -> Unit)? = null,
     ) : HttpsURLConnection(url) {
         val recordedRequestHeaders = LinkedHashMap<String, String>()
         var disconnected: Boolean = false
+
+        private val effectiveHeaders: Map<String, List<String>> =
+            responseHeaders ?: mapOf("Content-Type" to listOf(contentType))
 
         override fun setRequestProperty(key: String?, value: String?) {
             if (key != null && value != null) {
@@ -855,16 +1108,18 @@ class SafeHttpClientTest {
 
         override fun getResponseCode(): Int = responseStatus
 
-        override fun getHeaderField(name: String?): String? = when {
-            name.equals("Content-Type", ignoreCase = true) -> contentType
-            else -> null
-        }
+        override fun getHeaderField(name: String?): String? =
+            effectiveHeaders.entries
+                .firstOrNull { it.key.equals(name, ignoreCase = true) }
+                ?.value
+                ?.firstOrNull()
 
         override fun getHeaderFields(): MutableMap<String, MutableList<String>> =
-            mutableMapOf("Content-Type" to mutableListOf(contentType))
+            effectiveHeaders.mapValues { it.value.toMutableList() }.toMutableMap()
 
         override fun getInputStream(): InputStream {
-            val base = ByteArrayInputStream(responseBody.toByteArray(Charsets.UTF_8))
+            val bytes = rawBodyBytes ?: responseBody.toByteArray(Charsets.UTF_8)
+            val base = ByteArrayInputStream(bytes)
             return object : InputStream() {
                 override fun read(): Int {
                     onReadChunk?.invoke()

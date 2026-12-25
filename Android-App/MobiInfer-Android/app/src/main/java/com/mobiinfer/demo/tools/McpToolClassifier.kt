@@ -34,7 +34,9 @@ object McpToolClassifier {
     private const val DEFAULT_FALLBACK_SLUG: String = "server"
     private const val DEFAULT_FALLBACK_TOOL: String = "tool"
     private val HEX_CHARS: CharArray = "0123456789abcdef".toCharArray()
-    private val VALID_NAMESPACED_REGEX = Regex("^mcp__[a-z0-9_-]+__[a-z0-9_-]+$")
+    private val VALID_NAMESPACED_REGEX =
+        Regex("^mcp__[a-z0-9-]+(?:_[a-z0-9-]+)*__[a-z0-9-]+(?:_[a-z0-9-]+)*$")
+    private val ENDS_WITH_HASH_SUFFIX_REGEX = Regex("_[0-9a-f]{8}$")
 
     enum class ToolRisk {
         READ_ONLY,
@@ -144,13 +146,15 @@ object McpToolClassifier {
         val candidate = "$NAMESPACE_PREFIX${slugResult.value}$NAMESPACE_SEPARATOR${toolResult.value}"
         val needsHash = slugResult.wasModified ||
             toolResult.wasModified ||
+            ENDS_WITH_HASH_SUFFIX_REGEX.containsMatchIn(toolResult.value) ||
             candidate.length > MAX_NAMESPACED_TOOL_NAME_LENGTH
 
         if (!needsHash) {
             return candidate
         }
 
-        val hashSuffix = shortSha256Hex("$serverSlug\u0000$toolName")
+        // Length-prefixed framing guarantees injectivity across arbitrary UTF-16 inputs.
+        val hashSuffix = shortSha256Hex("${serverSlug.length}:$serverSlug:${toolName.length}:$toolName")
         // Overhead: "mcp__" (5) + "__" (2) + "_" (1) + hash (8) = 16 chars => 48 chars left.
         val overhead = NAMESPACE_PREFIX.length + NAMESPACE_SEPARATOR.length + 1 + HASH_HEX_LENGTH
         val available = MAX_NAMESPACED_TOOL_NAME_LENGTH - overhead

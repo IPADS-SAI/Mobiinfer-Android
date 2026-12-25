@@ -7,6 +7,7 @@ import java.net.HttpURLConnection
 import java.net.Proxy
 import java.net.SocketTimeoutException
 import java.net.URI
+import java.net.URISyntaxException
 import java.net.URL
 import java.nio.charset.Charset
 import java.nio.charset.IllegalCharsetNameException
@@ -31,18 +32,24 @@ import javax.net.ssl.SSLSocketFactory
  *   `Host` header + [PinnedIpSslSocketFactory] (with `pinnedPort` and
  *   `allowedAddresses`) + [PinnedIpSslSocketFactory.createHostnameVerifier] so
  *   Android performs ZERO second DNS lookup and ZERO TCP handshake to a
- *   rebound IP.
+ *   rebound IP. Note: Android's `com.android.okhttp` `HttpURLConnection`
+ *   preserves `setRequestProperty("Host", ...)` on the wire, whereas standard
+ *   desktop JVM `sun.net.www.protocol.http.HttpURLConnection` silently ignores
+ *   `"Host"` unless `-Dsun.net.http.allowRestrictedHeaders=true` is set prior
+ *   to class initialization.
  * - Disables automatic redirects (`instanceFollowRedirects = false`), resolves
- *   relative `Location` headers against the current logical URL, enforces
- *   `maxRedirects`, and strips `Authorization` / `Proxy-Authorization` /
- *   `Cookie` headers on cross-origin redirects.
- * - Enforces a strict `Content-Type` allowlist before reading the body.
+ *   a single `Location` header against the current logical URL, rejects
+ *   missing/duplicate `Location` headers, enforces `maxRedirects`, rejects
+ *   `https -> http` scheme downgrades, strips `Authorization` /
+ *   `Proxy-Authorization` / `Cookie` on cross-origin redirects, and refuses
+ *   cross-origin redirects carrying a request body (`307`/`308`, etc.).
+ * - Enforces a strict single `Content-Type` allowlist before reading the body.
  * - Explicitly sets `Accept-Encoding: gzip, deflate` to disable Android
  *   `HttpURLConnection`'s transparent auto-decompression, then enforces BOTH
  *   `maxWireBytes` BEFORE decompression and `maxDecompressedBytes` AFTER
  *   decompression, rejecting unknown or nested `Content-Encoding` values.
  * - Enforces per-hop connect/read timeouts AND a total wall-clock budget
- *   across redirects and body streaming.
+ *   across redirects, decompression header reads, and body streaming.
  */
 class SafeHttpClient(
     private val defaultConfig: Config = Config(),
@@ -86,6 +93,7 @@ class SafeHttpClient(
         private val MANAGED_REQUEST_HEADERS: Set<String> = setOf(
             "host",
             "accept-encoding",
+            "connection",
         )
 
         private val ALLOWED_METHODS: Set<String> = setOf(
@@ -127,7 +135,26 @@ class SafeHttpClient(
                     append(rawQuery)
                 }
             }
-            return URI(urlString).toURL()
+            return try {
+                URI(urlString).toURL()
+            } catch (e: URISyntaxException) {
+                throw IOException("Failed to build pinned IP URL: ${e.reason}", e)
+            }
+        }
+
+        internal fun isValidHeaderToken(name: String): Boolean {
+            if (name.isEmpty()) return false
+            for (ch in name) {
+                if (ch.code <= 0x20 || ch.code >= 0x7F || ch == ':') return false
+            }
+            return true
+        }
+
+        internal fun isValidHeaderValue(value: String): Boolean {
+            for (ch in value) {
+                if (ch != '\t' && ch.code !in 0x20..0x7E) return false
+            }
+            return true
         }
 
         /**
@@ -177,7 +204,9 @@ class SafeHttpClient(
     ) {
         init {
             require(maxRedirects >= 0) { "maxRedirects must be non-negative, got $maxRedirects" }
-            require(maxWireBytes > 0L) { "maxWireBytes must be positive, got $maxWireBytes" }
+            require(maxWireBytes in 1L until Long.MAX_VALUE) {
+                "maxWireBytes must be in 1..${Long.MAX_VALUE - 1L}, got $maxWireBytes"
+            }
             require(maxDecompressedBytes in 1L..Int.MAX_VALUE.toLong()) {
                 "maxDecompressedBytes must be in 1..${Int.MAX_VALUE}, got $maxDecompressedBytes"
             }
@@ -186,6 +215,9 @@ class SafeHttpClient(
             }
             require(readTimeoutMs > 0) { "readTimeoutMs must be positive, got $readTimeoutMs" }
             require(totalBudgetMs > 0L) { "totalBudgetMs must be positive, got $totalBudgetMs" }
+            require(isValidHeaderValue(userAgent)) {
+                "userAgent contains invalid HTTP header characters"
+            }
         }
     }
 
@@ -351,15 +383,14 @@ class SafeHttpClient(
                 }
 
                 val statusCode = connection.responseCode
+                val responseHeaders = copyResponseHeaders(connection)
                 if (statusCode in REDIRECT_STATUS_CODES) {
-                    val location = connection.getHeaderField("Location")
-                    if (location.isNullOrBlank()) {
-                        return Result.Failure(
+                    val location = parseSingleRedirectLocation(connection, responseHeaders)
+                        ?: return Result.Failure(
                             code = ErrorCode.INVALID_REDIRECT,
-                            message = "Redirect response ($statusCode) is missing Location header",
+                            message = "Redirect response ($statusCode) must contain exactly one non-blank Location header",
                             httpStatus = statusCode,
                         )
-                    }
                     if (redirectsFollowed >= config.maxRedirects) {
                         return Result.Failure(
                             code = ErrorCode.TOO_MANY_REDIRECTS,
@@ -386,8 +417,12 @@ class SafeHttpClient(
                         }
                     }
 
-                    if (!isSameOrigin(currentTarget, nextTarget)) {
-                        stripCrossOriginSensitiveHeaders(activeHeaders)
+                    if (currentTarget.scheme == "https" && nextTarget.scheme != "https") {
+                        return Result.Failure(
+                            code = ErrorCode.INVALID_REDIRECT,
+                            message = "Refusing scheme downgrade redirect (${currentTarget.scheme} -> ${nextTarget.scheme})",
+                            httpStatus = statusCode,
+                        )
                     }
 
                     if ((statusCode == 303 && activeMethod != "HEAD") ||
@@ -396,6 +431,17 @@ class SafeHttpClient(
                         activeMethod = "GET"
                         activeBody = null
                         removeHeadersCaseInsensitive(activeHeaders, setOf("content-type", "content-length"))
+                    }
+
+                    if (!isSameOrigin(currentTarget, nextTarget)) {
+                        if (activeBody != null) {
+                            return Result.Failure(
+                                code = ErrorCode.INVALID_REDIRECT,
+                                message = "Refusing cross-origin redirect ($statusCode) carrying a request body",
+                                httpStatus = statusCode,
+                            )
+                        }
+                        stripCrossOriginSensitiveHeaders(activeHeaders)
                     }
 
                     currentTarget = nextTarget
@@ -411,10 +457,17 @@ class SafeHttpClient(
                     )
                 }
 
-                val responseHeaders = copyResponseHeaders(connection)
+                val rawContentTypes = extractHeaderValues(connection, responseHeaders, "Content-Type")
+                if (rawContentTypes.size > 1) {
+                    return Result.Failure(
+                        code = ErrorCode.DISALLOWED_CONTENT_TYPE,
+                        message = "Response contains multiple Content-Type headers",
+                        httpStatus = statusCode,
+                    )
+                }
 
                 if (activeMethod == "HEAD" || statusCode == 204 || statusCode == 205) {
-                    val parsedCt = parseContentType(connection.getHeaderField("Content-Type"))
+                    val parsedCt = parseContentType(rawContentTypes.firstOrNull())
                     return Result.Success(
                         Response(
                             statusCode = statusCode,
@@ -430,7 +483,7 @@ class SafeHttpClient(
                     )
                 }
 
-                val rawContentType = connection.getHeaderField("Content-Type")
+                val rawContentType = rawContentTypes.firstOrNull()
                 val parsedContentType = parseContentType(rawContentType)
                 if (parsedContentType == null ||
                     !isContentTypeAllowed(parsedContentType.mediaType, config)
@@ -522,10 +575,16 @@ class SafeHttpClient(
         connection.connectTimeout = connectTimeoutMs
         connection.readTimeout = readTimeoutMs
         connection.requestMethod = method
+        // Android's com.android.okhttp preserves Host on the wire; desktop JVM
+        // sun.net.www.protocol.http.HttpURLConnection ignores Host unless
+        // -Dsun.net.http.allowRestrictedHeaders=true is set before class load.
         connection.setRequestProperty("Host", formatHostHeader(target))
         // Explicitly setting Accept-Encoding disables Android's transparent
         // OkHttp gzip auto-decompression so wire bytes are capped before unzip.
         connection.setRequestProperty("Accept-Encoding", "gzip, deflate")
+        // Disable connection pooling drain so wire-cap / gzip-bomb aborts tear
+        // down the socket immediately without draining attacker bytes.
+        connection.setRequestProperty("Connection", "close")
 
         var hasUserAgent = false
         for ((name, value) in headers) {
@@ -569,14 +628,30 @@ class SafeHttpClient(
         deadlineNanos: Long,
     ): Result {
         val rawStream = connection.inputStream
-        val wireStream = BoundedCountingInputStream(rawStream, config.maxWireBytes)
+        val wireStream = BoundedCountingInputStream(
+            delegate = rawStream,
+            maxBytes = config.maxWireBytes,
+            deadlineNanos = deadlineNanos,
+            totalBudgetMs = config.totalBudgetMs,
+            clockNanos = clockNanos,
+            onAbort = { connection.disconnect() },
+        )
         val decodedStream: InputStream = try {
             when (encoding) {
                 ContentEncoding.IDENTITY -> wireStream
                 ContentEncoding.GZIP -> GZIPInputStream(wireStream, READ_BUFFER_BYTES)
                 ContentEncoding.DEFLATE -> InflaterInputStream(wireStream)
             }
+        } catch (e: BudgetExceededException) {
+            connection.disconnect()
+            wireStream.closeQuietly()
+            return Result.Failure(
+                code = ErrorCode.TIMEOUT,
+                message = e.message ?: "Request wall-clock budget exceeded",
+                httpStatus = statusCode,
+            )
         } catch (e: WireLimitExceededException) {
+            connection.disconnect()
             wireStream.closeQuietly()
             return Result.Failure(
                 code = ErrorCode.WIRE_SIZE_LIMIT_EXCEEDED,
@@ -584,7 +659,15 @@ class SafeHttpClient(
                 httpStatus = statusCode,
             )
         } catch (e: IOException) {
+            connection.disconnect()
             wireStream.closeQuietly()
+            if (wireStream.budgetExceeded) {
+                return Result.Failure(
+                    code = ErrorCode.TIMEOUT,
+                    message = "Total wall-clock budget (${config.totalBudgetMs} ms) exceeded",
+                    httpStatus = statusCode,
+                )
+            }
             if (wireStream.limitExceeded) {
                 return Result.Failure(
                     code = ErrorCode.WIRE_SIZE_LIMIT_EXCEEDED,
@@ -607,19 +690,22 @@ class SafeHttpClient(
             decodedStream.use { stream ->
                 while (true) {
                     if (remainingBudgetMs(deadlineNanos) <= 0L) {
+                        connection.disconnect()
                         throw BudgetExceededException(
                             "Total wall-clock budget (${config.totalBudgetMs} ms) exceeded while reading body",
                         )
                     }
                     val remainingDecompressed = config.maxDecompressedBytes - decompressedBytes
-                    val toRead = minOf(
-                        buffer.size.toLong(),
-                        remainingDecompressed + 1L,
-                    ).toInt()
+                    val toRead = if (remainingDecompressed >= buffer.size.toLong()) {
+                        buffer.size
+                    } else {
+                        (remainingDecompressed + 1L).toInt()
+                    }
                     val n = stream.read(buffer, 0, toRead)
                     if (n < 0) break
                     if (n == 0) continue
                     if (n.toLong() > remainingDecompressed) {
+                        connection.disconnect()
                         throw DecompressedLimitExceededException(
                             "Decompressed body exceeded limit (${config.maxDecompressedBytes} bytes)",
                         )
@@ -629,24 +715,35 @@ class SafeHttpClient(
                 }
             }
         } catch (e: WireLimitExceededException) {
+            connection.disconnect()
             return Result.Failure(
                 code = ErrorCode.WIRE_SIZE_LIMIT_EXCEEDED,
                 message = e.message ?: "Wire byte limit exceeded",
                 httpStatus = statusCode,
             )
         } catch (e: DecompressedLimitExceededException) {
+            connection.disconnect()
             return Result.Failure(
                 code = ErrorCode.DECOMPRESSED_SIZE_LIMIT_EXCEEDED,
                 message = e.message ?: "Decompressed byte limit exceeded",
                 httpStatus = statusCode,
             )
         } catch (e: BudgetExceededException) {
+            connection.disconnect()
             return Result.Failure(
                 code = ErrorCode.TIMEOUT,
                 message = e.message ?: "Request wall-clock budget exceeded",
                 httpStatus = statusCode,
             )
         } catch (e: IOException) {
+            connection.disconnect()
+            if (wireStream.budgetExceeded) {
+                return Result.Failure(
+                    code = ErrorCode.TIMEOUT,
+                    message = "Total wall-clock budget (${config.totalBudgetMs} ms) exceeded",
+                    httpStatus = statusCode,
+                )
+            }
             if (wireStream.limitExceeded) {
                 return Result.Failure(
                     code = ErrorCode.WIRE_SIZE_LIMIT_EXCEEDED,
@@ -690,7 +787,43 @@ class SafeHttpClient(
         } else {
             raw.substring(0, afterAuthority) + "/" + raw.substring(afterAuthority)
         }
-        return URI(normalized)
+        return try {
+            URI(normalized)
+        } catch (e: URISyntaxException) {
+            throw IOException("Failed to normalize redirect base URI: ${e.reason}", e)
+        }
+    }
+
+    private fun extractHeaderValues(
+        connection: HttpURLConnection,
+        headers: Map<String, List<String>>,
+        headerName: String,
+    ): List<String> {
+        val values = mutableListOf<String>()
+        for ((k, list) in headers) {
+            if (k.equals(headerName, ignoreCase = true)) {
+                for (entry in list) {
+                    val trimmed = entry.trim()
+                    if (trimmed.isNotEmpty()) {
+                        values.add(trimmed)
+                    }
+                }
+            }
+        }
+        if (values.isEmpty()) {
+            connection.getHeaderField(headerName)?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                values.add(it)
+            }
+        }
+        return values
+    }
+
+    private fun parseSingleRedirectLocation(
+        connection: HttpURLConnection,
+        headers: Map<String, List<String>>,
+    ): String? {
+        val locations = extractHeaderValues(connection, headers, "Location")
+        return if (locations.size == 1) locations[0] else null
     }
 
     private fun isSameOrigin(a: SsrfGuard.ValidatedTarget, b: SsrfGuard.ValidatedTarget): Boolean =
@@ -808,41 +941,46 @@ class SafeHttpClient(
         }
     }
 
-    private fun isValidHeaderToken(name: String): Boolean {
-        if (name.isEmpty()) return false
-        for (ch in name) {
-            if (ch.code <= 0x20 || ch.code >= 0x7F || ch == ':') return false
-        }
-        return true
-    }
-
-    private fun isValidHeaderValue(value: String): Boolean {
-        for (ch in value) {
-            if (ch == '\r' || ch == '\n' || ch == '\u0000') return false
-        }
-        return true
-    }
-
     /**
-     * InputStream wrapper that enforces a strict upper bound on wire bytes
-     * read BEFORE decompression, aborting as soon as `maxBytes + 1` bytes
-     * arrive from the network.
+     * InputStream wrapper that enforces BOTH a strict upper bound on wire bytes
+     * read BEFORE decompression and the total wall-clock budget across every
+     * wire read (including inside `GZIPInputStream`/`InflaterInputStream`
+     * header and frame parsing).
      */
     private class BoundedCountingInputStream(
         private val delegate: InputStream,
         private val maxBytes: Long,
+        private val deadlineNanos: Long,
+        private val totalBudgetMs: Long,
+        private val clockNanos: () -> Long,
+        private val onAbort: () -> Unit,
     ) : InputStream() {
         var bytesRead: Long = 0L
             private set
         var limitExceeded: Boolean = false
             private set
+        var budgetExceeded: Boolean = false
+            private set
+
+        private fun checkBudget() {
+            if (deadlineNanos - clockNanos() <= 0L) {
+                budgetExceeded = true
+                onAbort()
+                throw BudgetExceededException(
+                    "Total wall-clock budget ($totalBudgetMs ms) exceeded while reading wire stream",
+                )
+            }
+        }
 
         override fun read(): Int {
+            checkBudget()
             val value = delegate.read()
+            checkBudget()
             if (value < 0) return -1
             bytesRead++
             if (bytesRead > maxBytes) {
                 limitExceeded = true
+                onAbort()
                 throw WireLimitExceededException(
                     "Response exceeded wire byte cap ($maxBytes bytes)",
                 )
@@ -852,22 +990,27 @@ class SafeHttpClient(
 
         override fun read(b: ByteArray, off: Int, len: Int): Int {
             if (len == 0) return 0
+            checkBudget()
             val remaining = maxBytes - bytesRead
             if (remaining <= 0L) {
                 val probe = delegate.read()
+                checkBudget()
                 if (probe < 0) return -1
                 bytesRead++
                 limitExceeded = true
+                onAbort()
                 throw WireLimitExceededException(
                     "Response exceeded wire byte cap ($maxBytes bytes)",
                 )
             }
-            val toRead = minOf(len.toLong(), remaining + 1L).toInt()
+            val toRead = if (remaining >= len.toLong()) len else (remaining + 1L).toInt()
             val n = delegate.read(b, off, toRead)
+            checkBudget()
             if (n < 0) return -1
             if (n.toLong() > remaining) {
                 bytesRead += n.toLong()
                 limitExceeded = true
+                onAbort()
                 throw WireLimitExceededException(
                     "Response exceeded wire byte cap ($maxBytes bytes)",
                 )

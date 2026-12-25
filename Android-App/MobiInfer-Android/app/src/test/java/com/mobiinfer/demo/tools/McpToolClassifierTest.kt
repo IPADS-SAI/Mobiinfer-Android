@@ -222,4 +222,37 @@ class McpToolClassifierTest {
         assertNotEquals(emptyA, emptyB)
         assertNotEquals(emptyA, unicodeName)
     }
+
+    @Test
+    fun namespaceToolName_preventsHashedVsUnhashedSpoofingAndTightensValidationRegex() {
+        // An attacker supplying a raw tool name ending with the exact _<8hex> hash of another
+        // modified pair MUST be re-hashed so it can never impersonate or collide with it.
+        val modifiedName = McpToolClassifier.namespaceToolName("MyServer", "read")
+        assertTrue(modifiedName.startsWith("mcp__myserver__read_"))
+        val forgedTool = modifiedName.removePrefix("mcp__myserver__")
+        val spoofAttempt = McpToolClassifier.namespaceToolName("myserver", forgedTool)
+
+        assertNotEquals("Unhashed input MUST NOT impersonate hashed output", modifiedName, spoofAttempt)
+        assertTrue(McpToolClassifier.isNamespacedMcpToolName(modifiedName))
+        assertTrue(McpToolClassifier.isNamespacedMcpToolName(spoofAttempt))
+        assertTrue(spoofAttempt.length <= 64)
+
+        // Strict VALID_NAMESPACED_REGEX rejects double/leading/trailing underscores and extra separators.
+        val malformedNames = listOf(
+            "mcp_____a",
+            "mcp__a__b__c",
+            "mcp___a__b",
+            "mcp__a___b",
+            "mcp__a__b_",
+            "mcp___a___b_",
+            "mcp____b",
+            "mcp__a__",
+            "notmcp__a__b",
+            "mcp__A__b",
+            "mcp__a__b" + "c".repeat(60),
+        )
+        for (bad in malformedNames) {
+            assertFalse("Expected regex rejection for '$bad'", McpToolClassifier.isNamespacedMcpToolName(bad))
+        }
+    }
 }
