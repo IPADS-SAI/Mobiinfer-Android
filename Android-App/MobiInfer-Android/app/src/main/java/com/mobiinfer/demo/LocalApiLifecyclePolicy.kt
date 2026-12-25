@@ -10,6 +10,9 @@ package com.mobiinfer.demo
  * always applied as soon as generation completes.
  */
 internal object LocalApiLifecyclePolicy {
+    fun resolveDmaPaceMode(requested: Int, userExposed: Boolean, hexagonMoe: Boolean): Int =
+        if (userExposed && hexagonMoe) LlamaEngine.DMA_PACE_MODE_OFF else requested
+
 
     enum class StopAction {
         /**

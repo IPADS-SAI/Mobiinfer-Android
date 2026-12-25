@@ -349,8 +349,6 @@ static bool apply_q4_debug_property(const char * property, const char * name,
 }
 
 static std::atomic<bool> g_dma_pace_prop_override{false};
-static std::atomic<bool> g_user_local_api_active{false};
-static std::atomic<int>  g_last_lifecycle_dma_pace_mode{0};
 
 static void set_hexagon_dma_pace_mode(int mode) {
     using set_mode_fn = void (*)(int);
@@ -1205,14 +1203,7 @@ Java_com_mobiinfer_demo_LlamaEngine_startLocalApiNative(JNIEnv * env, jobject, j
         }
     }
     try {
-        const int bound_port = g_moe_runtime->startLocalApi(static_cast<int>(port), api_key);
-        if (bound_port > 0) {
-            g_user_local_api_active.store(true, std::memory_order_release);
-            if (!g_dma_pace_prop_override.load(std::memory_order_acquire)) {
-                set_hexagon_dma_pace_mode(0);
-            }
-        }
-        return bound_port;
+        return g_moe_runtime->startLocalApi(static_cast<int>(port), api_key);
     } catch (const std::exception & e) {
         LOGe("Cannot start local API: %s", e.what());
         return 0;
@@ -1249,14 +1240,7 @@ Java_com_mobiinfer_demo_LlamaEngine_startLocalApiWithHostNative(
         }
     }
     try {
-        const int bound_port = g_moe_runtime->startLocalApi(static_cast<int>(port), api_key, bind_host);
-        if (bound_port > 0) {
-            g_user_local_api_active.store(true, std::memory_order_release);
-            if (!g_dma_pace_prop_override.load(std::memory_order_acquire)) {
-                set_hexagon_dma_pace_mode(0);
-            }
-        }
-        return bound_port;
+        return g_moe_runtime->startLocalApi(static_cast<int>(port), api_key, bind_host);
     } catch (const std::exception & e) {
         LOGe("Cannot start local API on %s:%d: %s", bind_host.c_str(), static_cast<int>(port), e.what());
         return 0;
@@ -1293,14 +1277,7 @@ Java_com_mobiinfer_demo_LlamaEngine_rebindLocalApiNative(
         }
     }
     try {
-        const int bound_port = g_moe_runtime->rebindLocalApi(bind_host, static_cast<int>(port), api_key);
-        if (bound_port > 0) {
-            g_user_local_api_active.store(true, std::memory_order_release);
-            if (!g_dma_pace_prop_override.load(std::memory_order_acquire)) {
-                set_hexagon_dma_pace_mode(0);
-            }
-        }
-        return bound_port;
+        return g_moe_runtime->rebindLocalApi(bind_host, static_cast<int>(port), api_key);
     } catch (const std::exception & e) {
         LOGe("Cannot rebind local API on %s:%d: %s", bind_host.c_str(), static_cast<int>(port), e.what());
         return 0;
@@ -1330,11 +1307,7 @@ Java_com_mobiinfer_demo_LlamaEngine_localApiInternalTokenNative(JNIEnv * env, jo
 extern "C"
 JNIEXPORT void JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_stopLocalApiNative(JNIEnv *, jobject) {
-    g_user_local_api_active.store(false, std::memory_order_release);
     if (g_moe_runtime) g_moe_runtime->stopLocalApi();
-    if (!g_dma_pace_prop_override.load(std::memory_order_acquire)) {
-        set_hexagon_dma_pace_mode(g_last_lifecycle_dma_pace_mode.load(std::memory_order_acquire));
-    }
 }
 
 extern "C"
@@ -4073,14 +4046,7 @@ Java_com_mobiinfer_demo_LlamaEngine_setDmaPaceModeNative(JNIEnv * /*env*/, jobje
         LOGi("HTP adaptive DMA pacing: ignoring lifecycle mode=%d (pinned by debug.mobiinfer.dma_pace_mode)", (int) mode);
         return;
     }
-    g_last_lifecycle_dma_pace_mode.store((int) mode, std::memory_order_release);
-    const bool local_api_active = g_user_local_api_active.load(std::memory_order_acquire);
-    const int effective_mode = mobiinfer::resolve_lifecycle_dma_pace_mode((int) mode, local_api_active);
-    if (effective_mode != (int) mode) {
-        LOGi("HTP adaptive DMA pacing: keeping mode=0 while user Local API service is active (lifecycle requested mode=%d)",
-             (int) mode);
-    }
-    set_hexagon_dma_pace_mode(effective_mode);
+    set_hexagon_dma_pace_mode((int) mode);
     LOGi("HTP adaptive DMA pacing: lifecycle mode -> %d", get_hexagon_dma_pace_mode());
 }
 
