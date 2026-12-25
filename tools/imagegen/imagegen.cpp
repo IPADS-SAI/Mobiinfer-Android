@@ -8,11 +8,14 @@
 #include "core/util.h"
 
 #include <atomic>
+#include <cctype>
 #include <cstdarg>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <chrono>
+#include <mutex>
 #include <random>
 #include <string>
 
@@ -23,11 +26,11 @@ struct imagegen_ctx {
     sd_ctx_t * sd = nullptr;
 };
 
-// Kept in a buffer with the preview/cancel context: "the sampler stopped
+// Kept per-thread with the preview/cancel context: "the sampler stopped
 // early" and "the model blew up" both used to surface as kErrGen.
-static std::string     g_last_failure;
-static std::atomic<int> g_preview_calls{0};
-static std::atomic<int> g_step_calls{0};
+static thread_local std::string tls_last_failure;
+static std::atomic<int>         g_preview_calls{0};
+static std::atomic<int>         g_step_calls{0};
 
 
 namespace {
@@ -92,12 +95,22 @@ int64_t now_us() {
 }
 
 // Optional trace hook a host can install (the Android JNI layer appends to
-// pipeline.log through it). Kept dumb on purpose: a null hook costs one branch.
+// pipeline.log through it). Snapshot under lock and invoke outside the lock.
+static std::mutex        g_trace_mutex;
 static imagegen_trace_cb g_trace_cb   = nullptr;
 static void *            g_trace_data = nullptr;
 
+bool load_trace_hook(imagegen_trace_cb & cb_out, void *& data_out) {
+    std::lock_guard<std::mutex> lock(g_trace_mutex);
+    cb_out   = g_trace_cb;
+    data_out = g_trace_data;
+    return cb_out != nullptr;
+}
+
 void imagegen_trace(const char * fmt, ...) {
-    if (g_trace_cb == nullptr) {
+    imagegen_trace_cb cb   = nullptr;
+    void *            data = nullptr;
+    if (!load_trace_hook(cb, data)) {
         return;
     }
     char msg[256];
@@ -105,7 +118,7 @@ void imagegen_trace(const char * fmt, ...) {
     va_start(ap, fmt);
     std::vsnprintf(msg, sizeof(msg), fmt, ap);
     va_end(ap);
-    g_trace_cb(msg, g_trace_data);
+    cb(msg, data);
 }
 
 // sdcpp drops every LOG_* line unless a log callback is installed
@@ -116,7 +129,12 @@ void imagegen_trace(const char * fmt, ...) {
 // the log stays one line per event. Messages longer than the buffer are
 // truncated by snprintf rather than dropped.
 void sdcpp_log_bridge(sd_log_level_t level, const char * text, void * /*data*/) {
-    if (text == nullptr || g_trace_cb == nullptr) {
+    if (text == nullptr) {
+        return;
+    }
+    imagegen_trace_cb cb   = nullptr;
+    void *            data = nullptr;
+    if (!load_trace_hook(cb, data)) {
         return;
     }
     char msg[512];
@@ -130,7 +148,7 @@ void sdcpp_log_bridge(sd_log_level_t level, const char * text, void * /*data*/) 
             *c = ' ';
         }
     }
-    g_trace_cb(msg, g_trace_data);
+    cb(msg, data);
 }
 
 // Keeps the preview cheap: latent-resolution RGB is blown up by
@@ -261,17 +279,9 @@ void step_cb(int step, int steps, float /*secs*/, void * /*data*/) {
     const int stage = decoding
                           ? static_cast<int>(IMAGEGEN_STAGE_DECODING)
                           : static_cast<int>(tls_stage);
-    if (g_trace_cb != nullptr) {
-        // Log the stage that is actually reported, not the raw flags. The old
-        // line preferred the byte-progress flag, so during the VAE decode -
-        // where that flag is also raised while the tile weights load - the log
-        // said "UPLOAD" even though the UI was correctly told "decoding". That
-        // mismatch is what made "the weights reloading during decode" look like
-        // a real phase error and sent this investigation the wrong way.
-        imagegen_trace("progress stage=%s pass=%d step=%d/%d upload=%d tls=%d",
-                       stage_name(static_cast<imagegen_stage_t>(stage)),
-                       pass, step, steps, uploading ? 1 : 0, static_cast<int>(tls_stage));
-    }
+    imagegen_trace("progress stage=%s pass=%d step=%d/%d upload=%d tls=%d",
+                   stage_name(static_cast<imagegen_stage_t>(stage)),
+                   pass, step, steps, uploading ? 1 : 0, static_cast<int>(tls_stage));
     // Advance the per-step clock only for events that actually are steps. The
     // wrapper's phase announcements arrive here with step == 0; resetting the
     // clock on those made the first real step report ~1 ms, which was then
@@ -298,35 +308,118 @@ bool install_callbacks() {
 }  // namespace
 
 extern "C" IMAGEGEN_API void imagegen_set_trace_callback(imagegen_trace_cb cb, void * user_data) {
+    std::lock_guard<std::mutex> lock(g_trace_mutex);
     g_trace_cb   = cb;
     g_trace_data = user_data;
 }
 
-static const char * kErrInit = "failed to create sd context";
-static const char * kErrGen  = "generate_image failed";
 static const char * kErrSave = "failed to write PNG";
 
-imagegen_ctx * imagegen_init(const imagegen_params * params) {
+static std::string trim_ascii(const char * raw) {
+    if (raw == nullptr) {
+        return {};
+    }
+    const char * b = raw;
+    while (*b != '\0' && std::isspace(static_cast<unsigned char>(*b))) {
+        ++b;
+    }
+    const char * e = b + std::strlen(b);
+    while (e > b && std::isspace(static_cast<unsigned char>(*(e - 1)))) {
+        --e;
+    }
+    return std::string(b, static_cast<size_t>(e - b));
+}
+
+struct imagegen_ctx * imagegen_init(const struct imagegen_params * params) {
     return imagegen_init_with_moe(params, nullptr);
 }
 
-imagegen_ctx * imagegen_init_with_moe(const imagegen_params * params,
-                                       const struct imagegen_moe_params * moe) {
+struct imagegen_ctx * imagegen_init_with_moe(const struct imagegen_params * params,
+                                             const struct imagegen_moe_params * moe) {
     return imagegen_init_with_mbuf(params, moe, nullptr);
 }
 
-imagegen_ctx * imagegen_init_with_mbuf(const imagegen_params * params,
-                                        const struct imagegen_moe_params * moe,
-                                        const char * hexagon_mbuf) {
+struct imagegen_ctx * imagegen_init_with_mbuf(const struct imagegen_params * params,
+                                              const struct imagegen_moe_params * moe,
+                                              const char * hexagon_mbuf) {
+    struct imagegen_runtime_config_v1 cfg;
+    imagegen_runtime_config_v1_init(&cfg);
+    cfg.hexagon_mbuf = hexagon_mbuf;
+    return imagegen_init_v2(params, moe, &cfg);
+}
+
+struct imagegen_ctx * imagegen_init_v2(const struct imagegen_params * params,
+                                       const struct imagegen_moe_params * moe,
+                                       const struct imagegen_runtime_config_v1 * runtime_cfg) {
     if (params == nullptr || params->diffusion_model_path == nullptr) {
         return nullptr;
     }
 
-    // Before new_sd_ctx(): scope any Hexagon arch and mbuf hints to sdcpp's
-    // vendored ggml-hexagon backend instead of mutating process-global
-    // GGML_HEXAGON_ARCH / GGML_HEXAGON_MBUF.
+    const char * hexagon_mbuf = nullptr;
+    sd_runtime_options_v1 sd_opts;
+    sd_opts.abi_version           = SD_RUNTIME_OPTIONS_ABI_VERSION;
+    sd_opts.struct_bytes          = static_cast<uint32_t>(sizeof(sd_runtime_options_v1));
+    sd_opts.hexagon_hostbuf       = -1;
+    sd_opts.hexagon_conv2d        = -1;
+    sd_opts.hexagon_parallel_load = -1;
+    sd_opts.capacity_margin_mb    = 0;
+    sd_opts.te_cut_stride         = 0;
+    sd_opts.profile_segments      = -1;
+    sd_opts.hexagon_oppoll        = -1;
+    sd_opts.hexagon_profile       = -1;
+    sd_opts.hexagon_batch_stats   = -1;
+
+    if (runtime_cfg != nullptr) {
+        constexpr size_t kMinStructBytes =
+            offsetof(imagegen_runtime_config_v1, struct_bytes) + sizeof(runtime_cfg->struct_bytes);
+        if (runtime_cfg->abi_version != IMAGEGEN_RUNTIME_CONFIG_ABI_VERSION) {
+            imagegen_trace("imagegen_init_v2: unsupported runtime_cfg abi_version=%u (expected %u)",
+                           runtime_cfg->abi_version, IMAGEGEN_RUNTIME_CONFIG_ABI_VERSION);
+            return nullptr;
+        }
+        const size_t sb = runtime_cfg->struct_bytes;
+        if (sb < kMinStructBytes) {
+            imagegen_trace("imagegen_init_v2: invalid runtime_cfg struct_bytes=%zu (minimum %zu)",
+                           sb, kMinStructBytes);
+            return nullptr;
+        }
+        if (sb >= offsetof(imagegen_runtime_config_v1, hexagon_mbuf) + sizeof(runtime_cfg->hexagon_mbuf)) {
+            hexagon_mbuf = runtime_cfg->hexagon_mbuf;
+        }
+        if (sb >= offsetof(imagegen_runtime_config_v1, hexagon_hostbuf) + sizeof(runtime_cfg->hexagon_hostbuf)) {
+            sd_opts.hexagon_hostbuf = runtime_cfg->hexagon_hostbuf;
+        }
+        if (sb >= offsetof(imagegen_runtime_config_v1, hexagon_conv2d) + sizeof(runtime_cfg->hexagon_conv2d)) {
+            sd_opts.hexagon_conv2d = runtime_cfg->hexagon_conv2d;
+        }
+        if (sb >= offsetof(imagegen_runtime_config_v1, hexagon_parallel_load) + sizeof(runtime_cfg->hexagon_parallel_load)) {
+            sd_opts.hexagon_parallel_load = runtime_cfg->hexagon_parallel_load;
+        }
+        if (sb >= offsetof(imagegen_runtime_config_v1, capacity_margin_mb) + sizeof(runtime_cfg->capacity_margin_mb)) {
+            sd_opts.capacity_margin_mb = runtime_cfg->capacity_margin_mb;
+        }
+        if (sb >= offsetof(imagegen_runtime_config_v1, te_cut_stride) + sizeof(runtime_cfg->te_cut_stride)) {
+            sd_opts.te_cut_stride = runtime_cfg->te_cut_stride;
+        }
+        if (sb >= offsetof(imagegen_runtime_config_v1, profile_segments) + sizeof(runtime_cfg->profile_segments)) {
+            sd_opts.profile_segments = runtime_cfg->profile_segments;
+        }
+        if (sb >= offsetof(imagegen_runtime_config_v1, hexagon_oppoll) + sizeof(runtime_cfg->hexagon_oppoll)) {
+            sd_opts.hexagon_oppoll = runtime_cfg->hexagon_oppoll;
+        }
+        if (sb >= offsetof(imagegen_runtime_config_v1, hexagon_profile) + sizeof(runtime_cfg->hexagon_profile)) {
+            sd_opts.hexagon_profile = runtime_cfg->hexagon_profile;
+        }
+        if (sb >= offsetof(imagegen_runtime_config_v1, hexagon_batch_stats) + sizeof(runtime_cfg->hexagon_batch_stats)) {
+            sd_opts.hexagon_batch_stats = runtime_cfg->hexagon_batch_stats;
+        }
+    }
+
+    // Before new_sd_ctx(): scope Hexagon arch, mbuf, and runtime options to
+    // sdcpp's vendored backend instead of mutating process-global env vars.
     sd_set_hexagon_arch(params->hexagon_arch);
     sd_set_hexagon_mbuf(hexagon_mbuf);
+    sd_set_runtime_options(&sd_opts);
 
     // Before new_sd_ctx(): the weight accounting, the backend setup and the
     // tokenizer/version detection all log while the context is being built.
@@ -376,8 +469,7 @@ imagegen_ctx * imagegen_init_with_mbuf(const imagegen_params * params,
     // build without the Hexagon backend, since a params spec that names an
     // absent device fails context creation. Callers that say nothing keep
     // sdcpp's auto-fit.
-    static std::string derived_params_backend;
-    derived_params_backend.clear();
+    std::string derived_params_backend;
     if (params->params_backend != nullptr && params->params_backend[0] != '\0') {
         sp.params_backend = params->params_backend;
     } else if (params->backend != nullptr &&
@@ -393,10 +485,12 @@ imagegen_ctx * imagegen_init_with_mbuf(const imagegen_params * params,
     // for an already-installed build), then "on". Either override may pass "off"
     // or "auto" to fall back to sdcpp's own decision.
     static const char * const kDefaultConvDirectMode = "on";
+    std::string conv_direct_storage;
     if (params->conv_direct_mode != nullptr && params->conv_direct_mode[0] != '\0') {
         sp.conv_direct_mode = params->conv_direct_mode;
     } else if (const char * conv_direct_env = getenv("SD_CONV_DIRECT_MODE")) {
-        sp.conv_direct_mode = conv_direct_env[0] != '\0' ? conv_direct_env : kDefaultConvDirectMode;
+        conv_direct_storage = trim_ascii(conv_direct_env);
+        sp.conv_direct_mode = !conv_direct_storage.empty() ? conv_direct_storage.c_str() : kDefaultConvDirectMode;
     } else {
         sp.conv_direct_mode = kDefaultConvDirectMode;
     }
@@ -524,7 +618,7 @@ bool imagegen_generate(imagegen_ctx * ctx,
     }
 
     // Arm the per-step hooks for this call only.
-    g_last_failure.clear();
+    tls_last_failure.clear();
     g_preview_calls = 0;
     g_step_calls    = 0;
     // Weight loading happens in imagegen_init(); nothing is uploaded during a
@@ -577,14 +671,14 @@ bool imagegen_generate(imagegen_ctx * ctx,
         }
         char detail[256];
         char tail[200] = "";
-        if (!g_last_failure.empty()) {
-            std::snprintf(tail, sizeof(tail), ", %s", g_last_failure.c_str());
+        if (!tls_last_failure.empty()) {
+            std::snprintf(tail, sizeof(tail), ", %s", tls_last_failure.c_str());
         }
         std::snprintf(detail, sizeof(detail),
                       "generate_image failed (steps seen=%d, previews=%d%s)",
                       g_step_calls.load(), g_preview_calls.load(), tail);
-        g_last_failure.assign(detail);
-        if (err != nullptr) { *err = g_last_failure.c_str(); }
+        tls_last_failure.assign(detail);
+        if (err != nullptr) { *err = tls_last_failure.c_str(); }
         return false;
     }
 

@@ -560,6 +560,7 @@ val imageGenRepoRoot = file("../../..").absoluteFile
 val imageGenSrcDir = File(imageGenRepoRoot, "tools/imagegen")
 val imageGenJniFile = file("src/main/cpp/image_jni.cpp")
 val imageGenEnvGuardFile = file("src/main/cpp/android_env_guard.h")
+val imageGenJniUtf8File = file("src/main/cpp/jni_utf8.h")
 val imageGenLockFile = File(imageGenRepoRoot, "patches/sdcpp/source.lock")
 val imageGenPatchesDir = File(imageGenRepoRoot, "patches/sdcpp")
 val imageGenSourceCacheRoot = File(project.layout.buildDirectory.asFile.get(), "imagegen-source")
@@ -597,6 +598,7 @@ val imageGenBuildKey: String = run {
     }
     feedFile("image_jni.cpp", imageGenJniFile)
     feedFile("android_env_guard.h", imageGenEnvGuardFile)
+    feedFile("jni_utf8.h", imageGenJniUtf8File)
     digest.digest().joinToString("") { b -> "%02x".format(b) }.take(16)
 }
 
@@ -755,6 +757,7 @@ val buildImageGen = tasks.register("buildImageGen") {
     if (imageGenSrcDir.isDirectory) inputs.dir(imageGenSrcDir)
     if (imageGenJniFile.isFile) inputs.file(imageGenJniFile)
     if (imageGenEnvGuardFile.isFile) inputs.file(imageGenEnvGuardFile)
+    if (imageGenJniUtf8File.isFile) inputs.file(imageGenJniUtf8File)
     inputs.file(imageGenLockFile)
     if (imageGenPatchesDir.isDirectory) inputs.dir(imageGenPatchesDir)
     outputs.file(imageGenStagedReady)

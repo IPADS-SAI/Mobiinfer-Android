@@ -1390,6 +1390,43 @@ static void test_normalize_dense_backend_code() {
           "unknown backend code normalizes to cpu");
 }
 
+static void test_adsp_search_path_merge() {
+    // Empty existing path gets prepend_dir first + default fallbacks.
+    const std::string m1 = mobiinfer::android_merge_search_path("/app/lib/arm64", "");
+    CHECK(m1 == "/app/lib/arm64;/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp;/system/vendor/lib/rfsa/adsp",
+          "fresh ADSP merge places app dir first followed by defaults");
+
+    // Re-merging with the same dir is idempotent (no duplicates).
+    const std::string m2 = mobiinfer::android_merge_search_path("/app/lib/arm64", m1);
+    CHECK(m2 == m1, "idempotent ADSP merge produces identical string");
+
+    // Merging preserves custom vendor/OEM dirs while moving prepend_dir to front.
+    const std::string m3 = mobiinfer::android_merge_search_path(
+        "/app/lib/arm64", "/custom/dsp;/vendor/lib/rfsa/adsp;/app/lib/arm64;; ");
+    CHECK(m3 == "/app/lib/arm64;/custom/dsp;/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp;/system/vendor/lib/rfsa/adsp",
+          "merge deduplicates and keeps custom dir");
+
+    // Process env roundtrip via ScopedEnvGuard does not leak, and repeated calls
+    // with the same prepend_dir are strictly idempotent (no environ mutation).
+    {
+        mobiinfer::ScopedEnvGuard guard;
+        guard.set("ADSP_LIBRARY_PATH", "/oem/adsp;/vendor/lib/rfsa/adsp");
+        const std::string merged = mobiinfer::android_ensure_adsp_library_path("/data/app/lib64");
+        CHECK(merged.rfind("/data/app/lib64;/oem/adsp;/vendor/lib/rfsa/adsp", 0) == 0,
+              "android_ensure_adsp_library_path prepends and preserves existing");
+        CHECK(env_equals("ADSP_LIBRARY_PATH", merged.c_str()),
+              "ADSP_LIBRARY_PATH updated in process env");
+
+        const char * ptr_before = std::getenv("ADSP_LIBRARY_PATH");
+        const std::string merged_again = mobiinfer::android_ensure_adsp_library_path("/data/app/lib64");
+        const char * ptr_after = std::getenv("ADSP_LIBRARY_PATH");
+        CHECK(merged_again == merged,
+              "repeated android_ensure_adsp_library_path returns identical string");
+        CHECK(ptr_before != nullptr && ptr_after == ptr_before,
+              "repeated android_ensure_adsp_library_path skips setenv when unchanged");
+    }
+}
+
 int main() {
     test_qwen4_target_sync_default();
     test_hexagon_htp_arch_detection();
@@ -1414,6 +1451,7 @@ int main() {
     test_kmp_affinity_init_policy();
     test_dense_server_first_flag_policy();
     test_normalize_dense_backend_code();
+    test_adsp_search_path_merge();
 
     std::printf("test-android-env-guard: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

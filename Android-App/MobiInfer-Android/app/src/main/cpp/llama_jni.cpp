@@ -855,7 +855,8 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         const char * probe_path = probe_path_str.empty() ? nullptr : probe_path_str.c_str();
         const auto *path_to_backend = backend_path.c_str();
         LOGi("Loading backends from %s", path_to_backend);
-        setenv("ADSP_LIBRARY_PATH", path_to_backend, 1);
+        const std::string merged_adsp = mobiinfer::android_ensure_adsp_library_path(path_to_backend);
+        LOGi("ADSP_LIBRARY_PATH=%s", merged_adsp.c_str());
         // Prevent ggml_backend_registry / ggml_backend_load_all_from_path from
         // touching libcdsprpc.so at all when HTP is disabled (chipset policy or
         // crash-guard fallback after an interrupted probe).
