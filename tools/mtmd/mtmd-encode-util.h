@@ -48,9 +48,9 @@ inline bool mtmd_encode_slices_sequential(
         }
         const size_t slice_floats = tok * embd;
         if (slice_floats > out_buf_floats - offset) {
-            return fail("slice " + std::to_string(i) + " exceeds allocated embedding buffer (" +
-                        std::to_string(offset + slice_floats) + " > " +
-                        std::to_string(out_buf_floats) + ")");
+            return fail("slice " + std::to_string(i) + " exceeds allocated embedding buffer (offset=" +
+                        std::to_string(offset) + ", slice_floats=" + std::to_string(slice_floats) +
+                        ", capacity=" + std::to_string(out_buf_floats) + ")");
         }
 
         if (!encode_one(i, out_buf + offset)) {

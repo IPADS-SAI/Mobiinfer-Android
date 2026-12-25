@@ -9,6 +9,7 @@
 #include "server-listener.h"
 #include "sampling.h"
 #include "session.h"
+#include "omni_ws_sync.h"
 #include "ws_handler.h"
 
 #include <memory>
@@ -171,9 +172,9 @@ int main(int argc, char ** argv) {
         {
             std::lock_guard<std::mutex> lock(state.octx_mutex);
 
-            if (state.session_mgr.has_active()) {
+            if (state.session_mgr.has_live_session()) {
                 json conflict = format_error_response(
-                    "cannot reinitialize omni context while a WS session is active",
+                    "cannot reinitialize omni context while a WS session is active or initializing",
                     "conflict_error");
                 conflict["code"] = 409;
                 res_error(res, conflict);
@@ -320,7 +321,14 @@ int main(int argc, char ** argv) {
                 }
 
                 std::thread worker([octx](std::string dd, int ri) {
-                    (void) stream_decode(octx.get(), dd, ri);
+                    OmniTextDoneGuard done_guard(octx->text_mtx, octx->text_cv, octx->text_done_flag);
+                    try {
+                        (void) stream_decode(octx.get(), dd, ri);
+                    } catch (const std::exception & e) {
+                        LOG_ERR("SSE stream_decode threw: %s\n", e.what());
+                    } catch (...) {
+                        LOG_ERR("SSE stream_decode threw unknown exception\n");
+                    }
                 }, debug_dir, round_idx);
 
                 struct WorkerJoiner {
@@ -334,18 +342,14 @@ int main(int argc, char ** argv) {
                     }
                 } joiner{worker, octx};
 
-                // poll text queue
-                while (true) {
-                    std::unique_lock<std::mutex> lk(octx->text_mtx);
-                    octx->text_cv.wait_for(lk, std::chrono::milliseconds(200), [&]{
-                        return !octx->text_queue.empty() || octx->text_done_flag;
-                    });
-
-                    while (!octx->text_queue.empty()) {
-                        std::string frag = std::move(octx->text_queue.front());
-                        octx->text_queue.pop_front();
-                        lk.unlock();
-
+                // poll text queue (also checks sink.is_writable() on idle timeouts)
+                const bool stream_ok = pump_omni_text_stream(
+                    octx->text_mtx,
+                    octx->text_cv,
+                    octx->text_queue,
+                    octx->text_done_flag,
+                    octx->break_event,
+                    [&](const std::string & frag) -> bool {
                         json ev;
                         if (frag == "__IS_LISTEN__") {
                             ev = {{"content", ""}, {"stop", false}, {"is_listen", true}, {"end_of_turn", true}};
@@ -354,16 +358,13 @@ int main(int argc, char ** argv) {
                         } else {
                             ev = {{"content", frag}, {"stop", false}, {"is_listen", false}, {"end_of_turn", false}};
                         }
+                        return server_sent_event(sink, ev);
+                    },
+                    [&]() -> bool { return sink.is_writable(); });
 
-                        if (!server_sent_event(sink, ev)) {
-                            octx->break_event.store(true);
-                            if (worker.joinable()) worker.join();
-                            return false;
-                        }
-                        lk.lock();
-                    }
-
-                    if (octx->text_done_flag) break;
+                if (!stream_ok) {
+                    if (worker.joinable()) worker.join();
+                    return false;
                 }
 
                 if (worker.joinable()) worker.join();

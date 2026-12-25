@@ -38,16 +38,18 @@
 
 namespace {
 
-int g_failures = 0;
+std::atomic<int> g_failures{0};
+std::mutex g_log_mtx;
 
 void check_impl(bool cond, const char * expr, const std::string & msg, int line) {
     if (!cond) {
+        std::lock_guard<std::mutex> lk(g_log_mtx);
         std::cerr << "[FAIL] line " << line << ": " << expr;
         if (!msg.empty()) {
             std::cerr << " (" << msg << ")";
         }
         std::cerr << "\n";
-        ++g_failures;
+        g_failures.fetch_add(1, std::memory_order_relaxed);
     }
 }
 
@@ -169,8 +171,10 @@ void test_ws_audio_cb_and_reuse_uaf_stress() {
         // Let T2W emitter fire a few chunks into the live session.
         std::this_thread::sleep_for(std::chrono::microseconds(250));
 
-        // Simulate exit path: detach audio_state, clear callback (or prepare_for_reuse),
-        // clear close callback, wait for all in-flight leases, then DESTROY FakeWebSocket.
+        // Simulate exit path (matching ws_handler.cpp finalize_session order):
+        // detach audio_state, clear callback (or prepare_for_reuse), clear close
+        // callback, wait for all in-flight leases, THEN send terminal session.closed
+        // (ensuring no audio_delta can trail session.closed), then DESTROY FakeWebSocket.
         audio_state->detach();
         if ((iter % 4) == 0) {
             // Exercise omni_prepare_for_reuse clearing audio_output_cb directly.
@@ -180,6 +184,15 @@ void test_ws_audio_cb_and_reuse_uaf_stress() {
         }
         session_mgr.clear_close_callback(sid);
         ws_lease->detach_and_wait();
+
+        if (fake_ws->is_open()) {
+            fake_ws->send(make_session_closed(sid, "client_disconnected").dump());
+            // Because audio callbacks were already detached and drained, the last
+            // frame recorded on fake_ws must be session.closed (never a trailing audio_delta).
+            std::lock_guard<std::mutex> slk(fake_ws->send_mtx);
+            CHECK(!fake_ws->sent.empty() &&
+                  fake_ws->sent.back().find("\"session.closed\"") != std::string::npos);
+        }
 
         // Free FakeWebSocket on the heap while T2W emitter and close_racer are still active.
         fake_ws.reset();
@@ -691,6 +704,185 @@ void test_http_server_exception_handler() {
     }
 }
 
+// ----------------------------------------------------------------------------
+// Case 6: Blocking-1 regression — early decode false/exception & idle client
+//         disconnect before first token must never deadlock octx_mutex
+// ----------------------------------------------------------------------------
+void test_stream_early_exit_and_disconnect_no_deadlock() {
+    auto octx = std::make_shared<omni_context>();
+    std::mutex octx_mutex;
+
+    // 6A. Worker returns false immediately without touching text_done_flag.
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        {
+            std::lock_guard<std::mutex> op_lock(octx_mutex);
+            octx->break_event.store(false);
+            {
+                std::lock_guard<std::mutex> lk(octx->text_mtx);
+                octx->text_queue.clear();
+                octx->text_done_flag = false;
+            }
+
+            std::thread worker([octx]() {
+                OmniTextDoneGuard done_guard(octx->text_mtx, octx->text_cv, octx->text_done_flag);
+                // Simulates duplex_decode() returning false early without setting text_done_flag.
+                (void) octx;
+            });
+
+            bool ok = pump_omni_text_stream(
+                octx->text_mtx, octx->text_cv, octx->text_queue, octx->text_done_flag,
+                octx->break_event,
+                [](const std::string &) { return true; },
+                []() { return true; },
+                std::chrono::milliseconds(50));
+
+            worker.join();
+            CHECK_MSG(ok, "early false worker exit should complete pump cleanly via OmniTextDoneGuard");
+        }
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        CHECK_MSG(elapsed_ms < 500, "early false worker exit must not hang holding octx_mutex");
+        CHECK(octx_mutex.try_lock());
+        octx_mutex.unlock();
+    }
+
+    // 6B. Worker throws exception; OmniTextDoneGuard + UseTtsRestoreGuard must unwind cleanly.
+    {
+        octx->use_tts = false;
+        const auto t0 = std::chrono::steady_clock::now();
+        {
+            std::lock_guard<std::mutex> op_lock(octx_mutex);
+            octx->break_event.store(false);
+            {
+                std::lock_guard<std::mutex> lk(octx->text_mtx);
+                octx->text_queue.clear();
+                octx->text_done_flag = false;
+            }
+
+            std::thread worker([octx]() {
+                OmniTextDoneGuard done_guard(octx->text_mtx, octx->text_cv, octx->text_done_flag);
+                const bool prev_use_tts = octx->use_tts;
+                struct UseTtsRestoreGuard {
+                    omni_context * ctx;
+                    bool prev;
+                    ~UseTtsRestoreGuard() { ctx->use_tts = prev; }
+                } restore{octx.get(), prev_use_tts};
+                octx->use_tts = true;
+                try {
+                    throw std::runtime_error("simulated stream_decode exception");
+                } catch (const std::exception &) {
+                    // Caught at thread boundary; RAII guards restore use_tts and mark text_done_flag.
+                }
+            });
+
+            bool ok = pump_omni_text_stream(
+                octx->text_mtx, octx->text_cv, octx->text_queue, octx->text_done_flag,
+                octx->break_event,
+                [](const std::string &) { return true; },
+                []() { return true; },
+                std::chrono::milliseconds(50));
+
+            worker.join();
+            CHECK(ok);
+        }
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        CHECK_MSG(elapsed_ms < 500, "exception in decode worker must not hang consumer");
+        CHECK_MSG(octx->use_tts == false, "use_tts must be restored after decode exception");
+        CHECK(octx_mutex.try_lock());
+        octx_mutex.unlock();
+    }
+
+    // 6C. Client disconnects before the first token is ever emitted (empty text_queue).
+    {
+        std::atomic<bool> sink_writable{true};
+        std::atomic<bool> worker_saw_break{false};
+        const auto t0 = std::chrono::steady_clock::now();
+
+        std::thread disconnector([&]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            sink_writable.store(false, std::memory_order_release);
+        });
+
+        {
+            std::lock_guard<std::mutex> op_lock(octx_mutex);
+            octx->break_event.store(false);
+            {
+                std::lock_guard<std::mutex> lk(octx->text_mtx);
+                octx->text_queue.clear();
+                octx->text_done_flag = false;
+            }
+
+            std::thread worker([octx, &worker_saw_break]() {
+                OmniTextDoneGuard done_guard(octx->text_mtx, octx->text_cv, octx->text_done_flag);
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while (!octx->break_event.load() && std::chrono::steady_clock::now() < deadline) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                worker_saw_break.store(octx->break_event.load(), std::memory_order_release);
+            });
+
+            bool ok = pump_omni_text_stream(
+                octx->text_mtx, octx->text_cv, octx->text_queue, octx->text_done_flag,
+                octx->break_event,
+                [](const std::string &) { return true; },
+                [&]() { return sink_writable.load(std::memory_order_acquire); },
+                std::chrono::milliseconds(25));
+
+            worker.join();
+            CHECK_MSG(!ok, "pump must return false when client disconnects before first token");
+        }
+
+        disconnector.join();
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        CHECK_MSG(worker_saw_break.load(), "idle disconnect must set break_event to abort worker");
+        CHECK_MSG(elapsed_ms < 1000, "idle disconnect must release octx_mutex promptly");
+        CHECK(octx_mutex.try_lock());
+        octx_mutex.unlock();
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Case 7: Blocking-2 regression — UNINITIALIZED WS session window must be
+//         reported as live so /v1/stream/omni_init rejects concurrent init
+// ----------------------------------------------------------------------------
+void test_session_uninitialized_window_blocks_omni_init() {
+    SessionManager mgr;
+    auto octx = std::make_shared<omni_context>();
+
+    CHECK(!mgr.has_live_session());
+    CHECK(!mgr.has_active());
+
+    // Allocate enters UNINITIALIZED (before activate()).
+    const std::string sid1 = mgr.allocate();
+    CHECK(!sid1.empty());
+    CHECK_MSG(mgr.has_live_session(), "UNINITIALIZED session must be visible to /omni_init guard");
+    CHECK(!mgr.has_active());
+    CHECK(mgr.has_session(sid1));
+    CHECK(!mgr.is_active(sid1));
+
+    // Closing directly from UNINITIALIZED (e.g. fail_fast during prefill) releases the guard.
+    mgr.close(sid1);
+    CHECK(!mgr.has_live_session());
+    CHECK(!mgr.has_active());
+
+    // Allocate -> activate -> close full lifecycle.
+    const std::string sid2 = mgr.allocate();
+    CHECK(!sid2.empty());
+    CHECK(mgr.has_live_session());
+    CHECK(!mgr.has_active());
+
+    CHECK(mgr.activate(sid2, octx));
+    CHECK(mgr.has_live_session());
+    CHECK(mgr.has_active());
+
+    mgr.close(sid2);
+    CHECK(!mgr.has_live_session());
+    CHECK(!mgr.has_active());
+}
+
 } // namespace
 
 int main() {
@@ -699,9 +891,12 @@ int main() {
     test_session_manager_concurrent_uuids();
     test_wav_parser_safety();
     test_http_server_exception_handler();
+    test_stream_early_exit_and_disconnect_no_deadlock();
+    test_session_uninitialized_window_blocks_omni_init();
 
-    if (g_failures != 0) {
-        std::cerr << "test-server-omni-safety FAILED (" << g_failures << " failures)\n";
+    const int failures = g_failures.load(std::memory_order_relaxed);
+    if (failures != 0) {
+        std::cerr << "test-server-omni-safety FAILED (" << failures << " failures)\n";
         return 1;
     }
     std::cout << "test-server-omni-safety PASSED\n";

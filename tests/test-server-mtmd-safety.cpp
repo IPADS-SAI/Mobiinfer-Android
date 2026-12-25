@@ -16,25 +16,29 @@
 #include "llama.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <iostream>
 #include <limits>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
 namespace {
 
-int g_failures = 0;
+std::atomic<int> g_failures{0};
+std::mutex g_log_mtx;
 
 void check_impl(bool cond, const char * expr, const std::string & msg, int line) {
     if (!cond) {
+        std::lock_guard<std::mutex> lk(g_log_mtx);
         std::cerr << "[FAIL] line " << line << ": " << expr;
         if (!msg.empty()) {
             std::cerr << " (" << msg << ")";
         }
         std::cerr << "\n";
-        ++g_failures;
+        g_failures.fetch_add(1, std::memory_order_relaxed);
     }
 }
 
@@ -372,8 +376,9 @@ int main() {
     test_mtmd_bounds_and_overflow_guards();
     test_format_prompt_infill_cross_vocab_isolation();
 
-    if (g_failures != 0) {
-        std::cerr << "test-server-mtmd-safety FAILED (" << g_failures << " failures)\n";
+    const int failures = g_failures.load(std::memory_order_relaxed);
+    if (failures != 0) {
+        std::cerr << "test-server-mtmd-safety FAILED (" << failures << " failures)\n";
         return 1;
     }
     std::cout << "test-server-mtmd-safety PASSED\n";

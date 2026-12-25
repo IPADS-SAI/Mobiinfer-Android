@@ -608,13 +608,10 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
         }
         finalized = true;
 
-        if (!session_id.empty() && ws.is_open()) {
-            std::string ev = make_session_closed(session_id, reason).dump();
-            ws.send(ev);
-        }
-
-        // 1. Prevent any new callback from entering and wait for in-flight
-        //    audio_output_cb / request_transport_close callers to finish.
+        // 1. Prevent any new async callback from entering and wait for in-flight
+        //    audio_output_cb / request_transport_close callers to finish BEFORE
+        //    emitting the terminal session.closed frame, so no audio_delta can
+        //    trail session.closed.
         audio_state->detach();
         if (octx) {
             omni_clear_audio_output_cb(octx.get());
@@ -623,6 +620,11 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
             session_mgr.clear_close_callback(session_id);
         }
         ws_lease->detach_and_wait();
+
+        if (!session_id.empty() && ws.is_open()) {
+            std::string ev = make_session_closed(session_id, reason).dump();
+            ws.send(ev);
+        }
 
         // 2. Stop/recycle octx under octx_mutex if /close did not already do so.
         if (!session_id.empty()) {
@@ -1044,25 +1046,31 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
                                        debug_dir = session_output_dir,
                                        use_tts_for_turn = parsed_input.use_tts_template,
                                        t_generate_start, &decode_elapsed_ms, &drain_timed_out]() {
+                OmniTextDoneGuard done_guard(octx->text_mtx, octx->text_cv, octx->text_done_flag);
                 std::lock_guard<std::mutex> lock(octx_mutex);
                 if (octx->break_event.load() || !session_mgr.is_active(session_id)) {
-                    {
-                        std::lock_guard<std::mutex> lk(octx->text_mtx);
-                        octx->text_done_flag = true;
-                    }
-                    octx->text_cv.notify_all();
                     return;
                 }
                 const bool prev_use_tts = octx->use_tts;
+                struct UseTtsRestoreGuard {
+                    omni_context * ctx;
+                    bool prev;
+                    ~UseTtsRestoreGuard() { ctx->use_tts = prev; }
+                } tts_restore{octx.get(), prev_use_tts};
                 octx->use_tts = use_tts_for_turn;
-                stream_decode(octx.get(), debug_dir, -1);
-                decode_elapsed_ms.store(elapsed_ms(t_generate_start));
-                if (use_tts_for_turn && !octx->break_event.load()) {
-                    if (!omni_duplex_drain_tts_audio(octx.get(), /*max_wait_ms*/120000, /*idle_ms*/3000)) {
-                        drain_timed_out.store(true);
+                try {
+                    stream_decode(octx.get(), debug_dir, -1);
+                    decode_elapsed_ms.store(elapsed_ms(t_generate_start));
+                    if (use_tts_for_turn && !octx->break_event.load()) {
+                        if (!omni_duplex_drain_tts_audio(octx.get(), /*max_wait_ms*/120000, /*idle_ms*/3000)) {
+                            drain_timed_out.store(true);
+                        }
                     }
+                } catch (const std::exception & e) {
+                    LOG_ERR("WS /backend turn_based stream_decode threw: %s\n", e.what());
+                } catch (...) {
+                    LOG_ERR("WS /backend turn_based stream_decode threw unknown exception\n");
                 }
-                octx->use_tts = prev_use_tts;
             });
             DecodeThreadGuard decode_guard{decode_thread, octx};
 
@@ -1268,16 +1276,18 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
 
             const auto t_generate_start = std::chrono::steady_clock::now();
             std::thread decode_thread([octx, &octx_mutex, &session_mgr, session_id, debug_dir]() {
+                OmniTextDoneGuard done_guard(octx->text_mtx, octx->text_cv, octx->text_done_flag);
                 std::lock_guard<std::mutex> lock(octx_mutex);
                 if (octx->break_event.load() || !session_mgr.is_active(session_id)) {
-                    {
-                        std::lock_guard<std::mutex> lk(octx->text_mtx);
-                        octx->text_done_flag = true;
-                    }
-                    octx->text_cv.notify_all();
                     return;
                 }
-                stream_decode(octx.get(), debug_dir, -1);
+                try {
+                    stream_decode(octx.get(), debug_dir, -1);
+                } catch (const std::exception & e) {
+                    LOG_ERR("WS /backend full_duplex stream_decode threw: %s\n", e.what());
+                } catch (...) {
+                    LOG_ERR("WS /backend full_duplex stream_decode threw unknown exception\n");
+                }
             });
             DecodeThreadGuard decode_guard{decode_thread, octx};
 

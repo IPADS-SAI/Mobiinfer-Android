@@ -63,8 +63,12 @@ public:
     // Handle WS disconnect — auto-close active session.
     void on_disconnect();
 
-    // Check if an active session exists.
+    // Check if an ACTIVE session exists (already activated).
     bool has_active() const;
+
+    // Check if any non-CLOSED session exists (UNINITIALIZED or ACTIVE),
+    // closing the race window between allocate() and activate().
+    bool has_live_session() const;
 
     // Close all sessions (shutdown cleanup).
     void shutdown();

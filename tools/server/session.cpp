@@ -163,6 +163,11 @@ bool SessionManager::has_active() const {
     return active_ && active_->state == SessionState::ACTIVE;
 }
 
+bool SessionManager::has_live_session() const {
+    std::lock_guard<std::mutex> lock(mtx_);
+    return active_ && active_->state != SessionState::CLOSED;
+}
+
 void SessionManager::shutdown() {
     std::unique_ptr<OmniSession> to_free;
     {

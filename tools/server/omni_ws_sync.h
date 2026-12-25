@@ -1,11 +1,80 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
+
+// RAII scope guard that unconditionally marks a text-stream queue as done and
+// wakes all waiters on scope exit (normal return, early false return, or
+// exception unwind), preventing consumer loops holding octx_mutex from hanging.
+struct OmniTextDoneGuard {
+    std::mutex & mtx;
+    std::condition_variable & cv;
+    bool & done_flag;
+
+    OmniTextDoneGuard(std::mutex & m, std::condition_variable & c, bool & done)
+        : mtx(m), cv(c), done_flag(done) {}
+
+    OmniTextDoneGuard(const OmniTextDoneGuard &) = delete;
+    OmniTextDoneGuard & operator=(const OmniTextDoneGuard &) = delete;
+
+    ~OmniTextDoneGuard() {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            done_flag = true;
+        }
+        cv.notify_all();
+    }
+};
+
+// Shared SSE/text-queue pump loop used by /v1/stream/decode and unit tests.
+// Drains fragments until text_done_flag is set; checks is_writable() both when
+// emitting fragments and on idle wakeups so a client disconnecting before the
+// first token promptly triggers break_event instead of deadlocking octx_mutex.
+template <typename EmitFn, typename IsWritableFn>
+inline bool pump_omni_text_stream(
+        std::mutex & text_mtx,
+        std::condition_variable & text_cv,
+        std::deque<std::string> & text_queue,
+        bool & text_done_flag,
+        std::atomic<bool> & break_event,
+        EmitFn && emit_fragment,
+        IsWritableFn && is_writable,
+        std::chrono::milliseconds poll_interval = std::chrono::milliseconds(200)) {
+    while (true) {
+        std::unique_lock<std::mutex> lk(text_mtx);
+        text_cv.wait_for(lk, poll_interval, [&]() {
+            return !text_queue.empty() || text_done_flag;
+        });
+
+        while (!text_queue.empty()) {
+            std::string frag = std::move(text_queue.front());
+            text_queue.pop_front();
+            lk.unlock();
+
+            if (!emit_fragment(frag)) {
+                break_event.store(true);
+                return false;
+            }
+            lk.lock();
+        }
+
+        if (text_done_flag) {
+            return true;
+        }
+
+        lk.unlock();
+        if (!is_writable()) {
+            break_event.store(true);
+            return false;
+        }
+    }
+}
 
 // Synchronization primitives for WebSocket transport lifetime and async audio
 // output callbacks in the Omni backend server.
