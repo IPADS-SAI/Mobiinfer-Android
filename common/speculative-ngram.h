@@ -230,6 +230,9 @@ struct common_speculative_ngram_stats {
     uint64_t n_accepted_tokens      = 0;
     uint64_t n_full_rejects         = 0;
     uint64_t n_rebuilds             = 0;
+    uint64_t n_index_inserts        = 0;
+    uint64_t n_chain_probes         = 0;
+    uint64_t max_chain_probes       = 0;
 
     double hit_rate() const {
         return n_queries > 0 ? static_cast<double>(n_hits) / static_cast<double>(n_queries) : 0.0;
@@ -255,6 +258,9 @@ struct common_speculative_ngram_stats {
         n_accepted_tokens      += other.n_accepted_tokens;
         n_full_rejects         += other.n_full_rejects;
         n_rebuilds             += other.n_rebuilds;
+        n_index_inserts        += other.n_index_inserts;
+        n_chain_probes         += other.n_chain_probes;
+        max_chain_probes        = std::max(max_chain_probes, other.max_chain_probes);
     }
 };
 
@@ -372,6 +378,9 @@ struct common_speculative_ngram_state {
             prev[pos & win_mask] = head[bucket];
             head[bucket] = pos;
         }
+        if (target_end > start_pos) {
+            stats.n_index_inserts += static_cast<uint64_t>(target_end - start_pos);
+        }
         indexed_pos_end = target_end;
         update_prompt_checks(prompt);
     }
@@ -418,6 +427,9 @@ struct common_speculative_ngram_state {
             const int32_t bucket = static_cast<int32_t>(h & static_cast<uint64_t>(win_mask));
             prev[pos & win_mask] = head[bucket];
             head[bucket] = pos;
+        }
+        if (target_end > indexed_pos_end) {
+            stats.n_index_inserts += static_cast<uint64_t>(target_end - indexed_pos_end);
         }
         indexed_pos_end = target_end;
         update_prompt_checks(prompt);
@@ -583,6 +595,11 @@ struct common_speculative_ngram_state {
                 break;
             }
             p = next_p;
+        }
+
+        stats.n_chain_probes += static_cast<uint64_t>(probes);
+        if (static_cast<uint64_t>(probes) > stats.max_chain_probes) {
+            stats.max_chain_probes = static_cast<uint64_t>(probes);
         }
 
         if (best_pos < 0) {
