@@ -1831,6 +1831,11 @@ static __attribute__((noinline)) void fa_hvx_finalize_and_store_row(
     }
 }
 
+static __attribute__((noinline)) HVX_Vector fa_hvx_apply_softcap_f16(HVX_Vector scores_f16, uint16_t softcap_f16_bits) {
+    scores_f16 = hvx_vec_tanh_f16(scores_f16);
+    return hvx_vec_mul_f16_f16(scores_f16, Q6_Vh_vsplat_R(softcap_f16_bits));
+}
+
 // Pass 1 of generalized KV-group / Split-K HVX FlashAttention:
 // Partitions W = n_groups * n_active_blocks evenly across HVX threads so every active
 // KV block is DMA'd and dequantized at most once across the entire DSP (eliminating
@@ -1887,6 +1892,11 @@ static void flash_attn_ext_f16_kvgroup_thread(const htp_thread_t * th, unsigned 
     const uint32_t   g_chunk             = factx->g_chunk;
     const size_t     size_vkq_acc_single = hex_round_up(DV * sizeof(float), 128);
     const bool       has_softcap         = factx->has_softcap;
+    uint16_t         softcap_f16_bits    = 0u;
+    if (has_softcap) {
+        const _Float16 sc_f16 = (_Float16) factx->logit_softcap;
+        memcpy(&softcap_f16_bits, &sc_f16, sizeof(softcap_f16_bits));
+    }
 
     uint32_t w = w0;
     while (w < w1) {
@@ -1919,7 +1929,7 @@ static void flash_attn_ext_f16_kvgroup_thread(const htp_thread_t * th, unsigned 
 
         uint32_t  q_toks[FA_HVX_G_MAX];
         uint32_t  heads[FA_HVX_G_MAX];
-        __fp16    head_slopes[FA_HVX_G_MAX];
+        uint16_t  head_slope_bits[FA_HVX_G_MAX];
         float     S_val[FA_HVX_G_MAX];
         float     M_val[FA_HVX_G_MAX];
         uint8_t * q_ptrs[FA_HVX_G_MAX];
@@ -1932,7 +1942,7 @@ static void flash_attn_ext_f16_kvgroup_thread(const htp_thread_t * th, unsigned 
 
             q_toks[g]      = r_iq1;
             heads[g]       = r_iq2;
-            head_slopes[g] = factx->ddr->slopes[r_iq2];
+            memcpy(&head_slope_bits[g], &factx->ddr->slopes[r_iq2], sizeof(head_slope_bits[g]));
             S_val[g]       = 0.0f;
             M_val[g]       = HTP_FA_M_INITIAL_VAL;
 
@@ -2016,8 +2026,7 @@ static void flash_attn_ext_f16_kvgroup_thread(const htp_thread_t * th, unsigned 
                 }
 
                 if (has_softcap) {
-                    scores_f16 = hvx_vec_tanh_f16(scores_f16);
-                    scores_f16 = hvx_vec_mul_f16_f16(scores_f16, hvx_vec_splat_f16(factx->logit_softcap));
+                    scores_f16 = fa_hvx_apply_softcap_f16(scores_f16, softcap_f16_bits);
                 }
 
                 const HVX_Vector v_neg_inf = Q6_Vh_vsplat_R(0xfbff);
@@ -2031,7 +2040,7 @@ static void flash_attn_ext_f16_kvgroup_thread(const htp_thread_t * th, unsigned 
                     HVX_VectorPred is_inf = Q6_Q_vcmp_eq_VhVh(m_vals_f16, vinf);
                     m_vals_f16 = Q6_V_vmux_QVV(is_inf, vmin, m_vals_f16);
 
-                    HVX_Vector m_scaled = hvx_vec_mul_f16_f16(m_vals_f16, hvx_vec_splat_f16(head_slopes[g]));
+                    HVX_Vector m_scaled = hvx_vec_mul_f16_f16(m_vals_f16, Q6_Vh_vsplat_R(head_slope_bits[g]));
                     scores_f16 = Q6_V_vmux_QVV(q_tail_keep, hvx_vec_add_f16_f16(scores_f16, m_scaled), v_neg_inf);
                     scores_f16 = Q6_V_vmux_QVV(is_inf, v_neg_inf, scores_f16);
                 } else {
@@ -2069,7 +2078,7 @@ static void flash_attn_ext_f16_kvgroup_thread(const htp_thread_t * th, unsigned 
                     HVX_Vector v_s_minus_m_base2 = hvx_vec_mul_f16_f16(Q6_Vhf_equals_Vqf16(v_s_minus_m), v_log2e);
 
                     HVX_Vector P = hvx_vec_exp2_f16(v_s_minus_m_base2);
-                    P = Q6_V_vmux_QVV(q_tail_keep, P, Q6_V_vzero());
+                    P = Q6_V_vmux_QVV(Q6_Q_vsetq2_R(current_block_size * sizeof(__fp16)), P, Q6_V_vzero());
 
                     HVX_VectorPair P_pair    = hvx_vec_f16_to_f32(P);
                     HVX_Vector     P0        = Q6_V_lo_W(P_pair);
@@ -2482,7 +2491,7 @@ static void flash_attn_ext_f16_thread(const htp_thread_t * th, unsigned int nth,
                     HVX_Vector v_s_minus_m_base2 = hvx_vec_mul_f16_f16(Q6_Vhf_equals_Vqf16(v_s_minus_m), v_log2e);
 
                     HVX_Vector P = hvx_vec_exp2_f16(v_s_minus_m_base2);
-                    P = Q6_V_vmux_QVV(q_tail_keep, P, Q6_V_vzero());
+                    P = Q6_V_vmux_QVV(Q6_Q_vsetq2_R(current_block_size * sizeof(__fp16)), P, Q6_V_vzero());
 
                     HVX_VectorPair P_pair = hvx_vec_f16_to_f32(P);
                     HVX_Vector P0 = Q6_V_lo_W(P_pair);
