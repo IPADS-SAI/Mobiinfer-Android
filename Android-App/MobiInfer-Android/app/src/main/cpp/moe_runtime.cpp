@@ -517,7 +517,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     impl->is_moe = is_moe;
     impl->backend_code = is_moe
         ? std::string("hexagon")
-        : (dense_opts.backend_code.empty() ? std::string("cpu") : dense_opts.backend_code);
+        : mobiinfer::normalize_dense_backend_code(dense_opts.backend_code);
     impl->image_min_tokens = image_min_tokens;
     impl->image_max_tokens = image_max_tokens;
     const auto slash = model.find_last_of('/');
