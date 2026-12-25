@@ -13,6 +13,16 @@
 #include <sstream>
 #include <fstream>
 
+std::string format_decode_failure(int ret, int32_t n_tokens, bool embeddings, bool any_slot_spec_verify) {
+    // -2 also covers KV restoration and memory preparation. It does not prove OOM.
+    const char * reason = ret == -2 ? "Decode preparation failed (memory or backend synchronization)" :
+                          ret == -3 ? "Execution or state commit failed" : "Compute error";
+    return std::string(reason) + " (llama_decode=" + std::to_string(ret) +
+           ", batch_tokens=" + std::to_string(n_tokens) +
+           ", embeddings=" + (embeddings ? "1" : "0") +
+           ", any_slot_spec_verify=" + (any_slot_spec_verify ? "1" : "0") + ").";
+}
+
 json format_error_response(const std::string & message, const enum error_type type) {
     std::string type_str;
     int code = 500;
@@ -43,6 +53,10 @@ json format_error_response(const std::string & message, const enum error_type ty
             break;
         case ERROR_TYPE_UNAVAILABLE:
             type_str = "unavailable_error";
+            code = 503;
+            break;
+        case ERROR_TYPE_MOE_PREFILL_ALLOCATION:
+            type_str = "moe_prefill_allocation_error";
             code = 503;
             break;
         case ERROR_TYPE_EXCEED_CONTEXT_SIZE:

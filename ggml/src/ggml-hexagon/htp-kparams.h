@@ -176,7 +176,8 @@ bool htp_kparams_solve_top_k_mask(
     const struct ggml_tensor * blocks,
     const struct ggml_tensor * extra,
     const struct ggml_tensor * dst,
-    struct htp_top_k_mask_kernel_params * kparams
+    struct htp_top_k_mask_kernel_params * kparams,
+    bool block_pick = false
 );
 
 bool htp_kparams_solve_lightning_indexer_ex(
@@ -205,6 +206,23 @@ bool htp_kparams_solve_get_rows_expand_add(
     const struct ggml_tensor * score,
     const struct ggml_tensor * cell_blk,
     const struct ggml_tensor * mask,
+    const struct ggml_tensor * dst,
+    struct htp_get_rows_kernel_params * kparams
+);
+
+bool htp_kparams_solve_get_rows_transpose(
+    const struct ggml_hexagon_session * sess,
+    const struct ggml_tensor * src0,
+    const struct ggml_tensor * src1,
+    const struct ggml_tensor * dst,
+    struct htp_get_rows_kernel_params * kparams
+);
+
+bool htp_kparams_solve_get_rows_head_split_f16(
+    const struct ggml_hexagon_session * sess,
+    const struct ggml_tensor * src0,
+    const struct ggml_tensor * src1,
+    const struct ggml_tensor * src_tail,
     const struct ggml_tensor * dst,
     struct htp_get_rows_kernel_params * kparams
 );

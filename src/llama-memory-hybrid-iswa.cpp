@@ -153,6 +153,10 @@ size_t llama_memory_hybrid_iswa::trim() {
     return mem_attn->trim();
 }
 
+bool llama_memory_hybrid_iswa::reserve(uint32_t min_cells) {
+    return mem_attn->reserve(min_cells);
+}
+
 uint32_t llama_memory_hybrid_iswa::get_used_cells_max_p1() const {
     return mem_attn->get_used_cells_max_p1();
 }

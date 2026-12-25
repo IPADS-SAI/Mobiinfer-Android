@@ -1,6 +1,7 @@
 #pragma once
 
 #include "android_env_guard.h"
+#include "hexagon_arch.h"
 
 #include <nlohmann/json.hpp>
 
@@ -14,6 +15,12 @@
 #include <vector>
 
 namespace mobiinfer {
+
+// Rounding FP32 recurrent state to FP16 can change the next greedy token
+// when a conversation resumes after an idle eviction.
+inline void apply_idle_snapshot_default(ScopedEnvGuard & guard) {
+    guard.set_if_unset("LLAMA_KV_OFFLOAD_IDLE_COMPACT", "0");
+}
 
 inline constexpr int default_prefill_prefetch_all_rows = 512;
 
@@ -123,6 +130,49 @@ inline void reset_vision_layer_windows(bool custom) {
     }
 }
 
+// GSQ-RCO Q3_K uses mixed expert sizes. Its 254 MiB first layer falls
+// below the legacy Q2_K threshold despite the package being Q3_K.
+inline bool is_qwen4_gsq_q3k(const std::string & path) {
+    return path.find("/qwen4-35b-a3b-gsq-rco-q3k/") != std::string::npos;
+}
+
+// Hexagon v81 devices running the standard GSQ-RCO Q3_K package need
+// conservative sync scope and draft depth to avoid DSP queue stalls.
+inline bool use_gsq_v81_profile(bool gsq_q3k, HexagonHtpArch arch) {
+    return gsq_q3k && arch == HexagonHtpArch::V81;
+}
+
+inline bool use_gsq_v81_profile(bool gsq_q3k, int htp_arch) {
+    return use_gsq_v81_profile(gsq_q3k, hexagon_htp_arch_from_version(htp_arch));
+}
+
+// Backwards-compatible wrapper resolving SoC model strings through the
+// unified Hexagon HTP arch helper.
+inline bool use_gsq_sm8850_profile(bool gsq_q3k, std::string_view soc) {
+    return use_gsq_v81_profile(gsq_q3k, detect_hexagon_htp_arch(0, soc));
+}
+
+// Tested 16 GB Hexagon v81 elastic Q2_K profile (11200 MB budget, 4K ctx)
+// uses prefetch=8 by default unless overridden in runtime config.
+inline bool use_v81_16g_q2k_prefetch_profile(
+        bool qwen4_q2k_16g, bool is_16g_device, bool chunk_paging_on,
+        int memory_budget_mb, int context_size, int htp_arch) {
+    return qwen4_q2k_16g && is_16g_device && chunk_paging_on &&
+           memory_budget_mb == 11200 && context_size == 4096 &&
+           hexagon_htp_arch_from_version(htp_arch) == HexagonHtpArch::V81;
+}
+
+// Scope 3 skips split synchronization on narrow target graphs. On Hexagon v81
+// with GSQ-RCO Q3_K this can corrupt later replies during DFlash verification.
+// Scope 0 waits at backend boundaries while keeping each split batched.
+inline void apply_qwen4_target_sync_default(ScopedEnvGuard & guard, bool gsq_v81) {
+    guard.set_if_unset("LLAMA_Q4_TARGET_SYNC_SCOPE", gsq_v81 ? "0" : "3");
+}
+
+inline bool use_q2k_layer_defaults(int64_t layer0_bytes, bool gsq_q3k) {
+    return !gsq_q3k && layer0_bytes > 0 && layer0_bytes < 300LL * 1024 * 1024;
+}
+
 // Default speculative draft length (n_max) and confidence early-stop threshold (p_min)
 // calibrated from SM8850/SM8975 real-device sweeps:
 //   - Qwen4 DFlash2: n_max=5 on Q2_K, n_max=3 on Q3_K/Q4_K; narrow initial window
@@ -148,9 +198,13 @@ struct DraftDefaultsInput {
     int  fallback_draft = 3;
 };
 
+inline int default_hc_group_norm(const DraftDefaultsInput & in) {
+    return in.is_dflash && in.qwen4 && in.is_q2k_layer ? 1 : 2;
+}
+
 inline int default_draft_n_max(const DraftDefaultsInput & in) {
     if (in.is_dflash) {
-        return in.qwen4 ? (in.is_q2k_layer ? 5 : 3) : 5;
+        return in.qwen4 ? (in.is_q2k_layer ? 6 : 3) : 5;
     }
     if (in.is_dspark && (in.sage || in.qwen35 || in.minicpm5)) {
         return 5;
@@ -190,12 +244,13 @@ inline float resolve_draft_p_min(float cfg_draft_p_min, float auto_p_min) {
 //     snapshots stay enabled. Sub-7 GB budgets stay at n_base=3 / n_max_cap=3.
 //   - Qwen3.5 Q2_K DSpark (>= 9 GB): starts at n_base=5, expands to n_max_cap=7 on high-confidence
 //     streaks (verify_rows=8 <= WINDOW_MAX_ROWS=8) with p_min_ext=0.45.
-//   - Qwen4 Q2_K DFlash2 (full budget, W~172): static n_max=5, p_min=0.00 is already Pareto-optimal
-//     (7-row verify adds MoE cost on zh_fib and prose p_min pruning loses accepted tokens on zh_qa),
-//     so adaptive length stays opt-in via LLAMA_SPEC_ADAPTIVE=1 while keeping fused/deferred process
-//     and multi-slot graph caching enabled.
-inline bool default_adaptive_draft_enabled(const DraftDefaultsInput & in) {
-    return (in.is_dflash && in.qwen4 && !in.is_q2k_layer) ||
+//   - Qwen4 Q2_K DFlash2 defaults to six drafts. I/O-aware depth control can
+//     still shorten individual steps independently of LLAMA_SPEC_ADAPTIVE.
+inline bool default_adaptive_draft_enabled(const DraftDefaultsInput & in, bool gsq_v81 = false) {
+    // Wider speculative verification repeatedly caused DSP queue error 0x27
+    // on Hexagon v81 with GSQ-RCO. Use the Q3_K three-draft default there unless
+    // the caller explicitly selects a draft depth or adaptive mode.
+    return (in.is_dflash && in.qwen4 && !in.is_q2k_layer && !gsq_v81) ||
            (in.is_dspark && (in.qwen35 || in.minicpm5));
 }
 
@@ -275,7 +330,7 @@ inline bool default_spec_ddtree_enabled(const DraftDefaultsInput & in, bool low_
 // Resolve DDTree total verify rows m (1 root + m-1 draft nodes).
 // Explicit runtime.json override [2, 8] wins; otherwise bind to draft_n_max + 1
 // clamped to [2, 6] so Q3_K/Q4_K narrow drafts (n_max=3 -> RS=3 -> m=4) satisfy
-// can_use_single_seq_tree() while Q2_K (n_max=5 -> RS=5 -> m=6) matches verify_rows=6.
+// can_use_single_seq_tree() while Q2_K keeps the six-row tree cap.
 inline int resolve_spec_ddtree_max_rows(int cfg_rows, int draft_n_max) {
     if (cfg_rows >= 2 && cfg_rows <= 8) {
         return cfg_rows;
@@ -303,10 +358,17 @@ struct ChunkWatermarks {
 // context lengths (4K / 13K / 128K / 256K-1M), while giving 16 GB devices a tighter
 // 350 MiB hysteresis band (1200 / 1550 MiB) so larger quants (e.g. Q4_0 16K) keep a
 // wider resident decode window without sacrificing ZRAM protection.
-inline ChunkWatermarks resolve_default_chunk_watermarks(int64_t phys_ram_bytes, bool kv_streaming) {
+inline ChunkWatermarks resolve_default_chunk_watermarks(
+        int64_t phys_ram_bytes, bool kv_streaming, bool reserve_q3k_prefill = false) {
     constexpr int64_t kGiB = 1024LL * 1024LL * 1024LL;
     ChunkWatermarks wm{};
-    if (phys_ram_bytes >= 14LL * kGiB) {
+    if (reserve_q3k_prefill && !kv_streaming && phys_ram_bytes >= 14LL * kGiB && phys_ram_bytes < 18LL * kGiB) {
+        // Restoring the idle KV/recurrent state (~268 MiB) can starve the first
+        // mandatory shared prefill bank (up to four ~80 MiB chunks). Leave
+        // room before decode cache growth, retaining the 350 MiB hysteresis.
+        wm.shrink_low_mb = 1600;
+        wm.grow_high_mb  = 1950;
+    } else if (phys_ram_bytes >= 14LL * kGiB) {
         wm.shrink_low_mb = 1200;
         wm.grow_high_mb  = 1550;
     } else if (phys_ram_bytes >= 10LL * kGiB) {
@@ -557,6 +619,23 @@ inline EffectiveSamplingParams resolve_server_baseline_sampling(
 // explicitly overridden by env or auto-enabled for non-LRU eviction policies.
 inline bool should_default_enable_pf_probation(bool expert_ready, int prefetch_slots) {
     return expert_ready && prefetch_slots > 0;
+}
+
+// Resolve `common_params::cache_ram_mib` for the Android app runtime.
+// Upstream llama.cpp defaults `cache_ram_mib = 8192` (8 GiB), which sits outside
+// `moe_memory` budgets and can retain 500+ MiB of serialized KV/GDN prompt state
+// on 16-24 GB phones. Disable the RAM prompt cache by default on Android unless
+// explicitly opted in via `runtime.json` (`cache_ram_mib`) or Android system
+// property (`debug.mobiinfer.cache_ram_mib`).
+inline int resolve_android_cache_ram_mib(
+        bool has_config_value, int config_value, int prop_override) {
+    if (prop_override >= 0) {
+        return prop_override;
+    }
+    if (has_config_value) {
+        return std::max(0, config_value);
+    }
+    return 0;
 }
 
 } // namespace mobiinfer

@@ -73,6 +73,7 @@ struct htp_ops_context {
         const struct htp_tensor * dst;
         const struct htp_tensor * dsts[HTP_OP_MAX_OUTPUTS];
     };
+#define HTP_OPS_CONTEXT_HAS_DSTS 1
 
     // TODO convert these to an array
     struct htp_spad src0_spad;
@@ -149,6 +150,7 @@ struct htp_context {
 
     uint8_t *              vtcm_base;
     size_t                 vtcm_size;
+    size_t                 vtcm_total_size; // allocation including the reserved pin bank
     uint32_t               vtcm_rctx;
     atomic_bool            vtcm_valid;
     atomic_bool            vtcm_needs_release;

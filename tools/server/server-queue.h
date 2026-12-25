@@ -127,6 +127,7 @@ private:
 struct server_response {
 private:
     bool running = true;
+    uint64_t wakeup_gen = 0;
 
     // for keeping track of all tasks waiting for the result
     std::unordered_set<int> waiting_task_ids;
@@ -153,14 +154,23 @@ public:
     server_task_result_ptr recv(const std::unordered_set<int> & id_tasks);
 
     // same as recv(), but have timeout in seconds
-    // if timeout is reached, nullptr is returned
-    server_task_result_ptr recv_with_timeout(const std::unordered_set<int> & id_tasks, int timeout);
+    // if timeout is reached or wakeup_gen advances past *expected_wakeup_gen, nullptr is returned
+    server_task_result_ptr recv_with_timeout(
+        const std::unordered_set<int> & id_tasks,
+        int timeout,
+        const uint64_t * expected_wakeup_gen = nullptr);
 
     // single-task version of recv()
     server_task_result_ptr recv(int id_task);
 
     // Send a new result to a waiting id_task
     void send(server_task_result_ptr && result);
+
+    // snapshot current wakeup generation before evaluating should_stop() to avoid lost wakeups
+    uint64_t get_wakeup_gen();
+
+    // wake all waiting recv_with_timeout() callers so they can re-check should_stop() immediately
+    void wakeup();
 
     // terminate the waiting loop
     void terminate();

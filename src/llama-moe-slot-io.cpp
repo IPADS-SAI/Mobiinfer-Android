@@ -3304,7 +3304,8 @@ void llama_moe_slot_runtime::impl::add_runs(run_stats & dst, const run_stats & s
 
 llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::install_pending(layer_state & state, const std::vector<pending_install> & pending,
                                bool window_mode, bank_pf_state * pf_ready_dst,
-                               const std::vector<uint32_t> * expert_priority) {
+                               const std::vector<uint32_t> * expert_priority,
+                               bool allow_dsp_sync) {
     install_timing total;
     const int n = (int) pending.size();
     if (n <= 0) {
@@ -3312,7 +3313,7 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
     }
 
     if (!window_mode && pf_shared_routes_active) {
-        return install_pending_shared_pf(state, pending, pf_ready_dst, expert_priority);
+        return install_pending_shared_pf(state, pending, pf_ready_dst, expert_priority, allow_dsp_sync);
     }
 
     // Prefill RAM-hit path: when decode windows are physically separate (!phase_reuse),
@@ -3335,6 +3336,8 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
     std::vector<fam_pair> fams;
     std::atomic<size_t> ram_hit_next{0};
     std::atomic<size_t> ram_hit_copied{0};
+    std::mutex ram_hit_err_mtx;
+    std::exception_ptr ram_hit_err;
     bool ram_hit_overlapped = false;
     int64_t ram_hit_t0 = 0;
     size_t ram_hit_per_exp_bytes = 0;
@@ -3454,33 +3457,47 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
                 ram_hit_t0 = now_ns();
                 const size_t nh = hits.size();
                 for (const auto & fp : fams) ram_hit_per_exp_bytes += fp.bytes;
-                auto work = [&]() {
-                    for (;;) {
-                        const size_t idx = ram_hit_next.fetch_add(1, std::memory_order_relaxed);
-                        if (idx >= nh) break;
-                        const auto h = hits[idx];
-                        if (pf_ready_dst && pf_ready_dst->demand_known.load(std::memory_order_acquire) &&
-                            h.dst_slot >= 0 && h.dst_slot < 512 &&
-                            !pf_ready_dst->demand[(size_t) h.dst_slot].load(std::memory_order_relaxed)) {
-                            continue;
-                        }
-                        for (const auto & fp : fams) {
-                            const uint8_t * src_ptr = fp.groups && fp.per > 0
-                                    ? (const uint8_t *) (*fp.groups)[(size_t) (h.src_slot / fp.per)]->data +
-                                      (size_t) (h.src_slot % fp.per) * fp.bytes
-                                    : fp.src_base + (size_t) h.src_slot * fp.bytes;
-                            std::memcpy(fp.dst_base + (size_t) h.dst_slot * fp.bytes,
-                                        src_ptr,
-                                        fp.bytes);
-                        }
-                        ram_hit_copied.fetch_add(1, std::memory_order_relaxed);
-                        if (pf_ready_dst && h.dst_slot >= 0 && h.dst_slot < 512) {
-                            pf_ready_dst->ready[(size_t) h.dst_slot].store(1, std::memory_order_release);
-                            const int c = pf_ready_dst->ready_cnt.fetch_add(1, std::memory_order_release) + 1;
-                            if ((c & 15) == 0) {
-                                std::lock_guard<std::mutex> lk(prefill_pf_mtx);
-                                prefill_pf_cv.notify_all();
+                // Capture `nh` and `pf_ready_dst` by value; every reference capture is
+                // declared before `ram_hit_guard` so overlapped `ram_hit_pool` workers
+                // are joined before any referenced stack object leaves scope.
+                auto work = [this, nh, pf_ready_dst, &hits, &fams, &ram_hit_next, &ram_hit_copied,
+                             &ram_hit_err_mtx, &ram_hit_err]() {
+                    try {
+                        for (;;) {
+                            const size_t idx = ram_hit_next.fetch_add(1, std::memory_order_relaxed);
+                            if (idx >= nh) break;
+                            const auto h = hits[idx];
+                            if (pf_ready_dst && pf_ready_dst->demand_known.load(std::memory_order_acquire) &&
+                                h.dst_slot >= 0 && h.dst_slot < 512 &&
+                                !pf_ready_dst->demand[(size_t) h.dst_slot].load(std::memory_order_relaxed)) {
+                                continue;
                             }
+                            for (const auto & fp : fams) {
+                                const uint8_t * src_ptr = fp.groups && fp.per > 0
+                                        ? (const uint8_t *) (*fp.groups)[(size_t) (h.src_slot / fp.per)]->data +
+                                          (size_t) (h.src_slot % fp.per) * fp.bytes
+                                        : fp.src_base + (size_t) h.src_slot * fp.bytes;
+                                std::memcpy(fp.dst_base + (size_t) h.dst_slot * fp.bytes,
+                                            src_ptr,
+                                            fp.bytes);
+                            }
+                            ram_hit_copied.fetch_add(1, std::memory_order_relaxed);
+                            if (pf_ready_dst && h.dst_slot >= 0 && h.dst_slot < 512) {
+                                pf_ready_dst->ready[(size_t) h.dst_slot].store(1, std::memory_order_release);
+                                const int c = pf_ready_dst->ready_cnt.fetch_add(1, std::memory_order_release) + 1;
+                                if ((c & 15) == 0) {
+                                    std::lock_guard<std::mutex> lk(prefill_pf_mtx);
+                                    prefill_pf_cv.notify_all();
+                                }
+                            }
+                        }
+                    } catch (...) {
+                        try {
+                            std::lock_guard<std::mutex> elk(ram_hit_err_mtx);
+                            if (!ram_hit_err) {
+                                ram_hit_err = std::current_exception();
+                            }
+                        } catch (...) {
                         }
                     }
                 };
@@ -3493,13 +3510,21 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
                         if (!io_pool.run(nth, work)) {
                             std::vector<std::thread> workers;
                             workers.reserve((size_t) nth);
-                            for (int ti = 0; ti < nth; ++ti) {
-                                workers.emplace_back(work);
+                            try {
+                                for (int ti = 0; ti < nth; ++ti) {
+                                    workers.emplace_back(work);
+                                }
+                            } catch (...) {
+                                for (auto & w : workers) w.join();
+                                throw;
                             }
                             for (auto & w : workers) w.join();
                         }
                     } else {
                         work();
+                    }
+                    if (ram_hit_err) {
+                        std::rethrow_exception(ram_hit_err);
                     }
                     const int64_t dt = now_ns() - ram_hit_t0;
                     const size_t copied_hits = ram_hit_copied.load(std::memory_order_relaxed);
@@ -3556,6 +3581,9 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
     if (ram_hit_overlapped) {
         ram_hit_pool.wait();
         ram_hit_overlapped = false;
+        if (ram_hit_err) {
+            std::rethrow_exception(ram_hit_err);
+        }
         const int64_t dt_all = now_ns() - ram_hit_t0;
         const size_t copied_hits = ram_hit_copied.load(std::memory_order_relaxed);
         const size_t copied_bytes = copied_hits * ram_hit_per_exp_bytes;
@@ -4309,7 +4337,13 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
                 const size_t idx = next.fetch_add(1, std::memory_order_relaxed);
                 if (idx >= n_units) break;
                 const size_t u = unit_order.empty() ? idx : unit_order[idx];
-                read_unit(u);
+                try {
+                    read_unit(u);
+                } catch (...) {
+                    if (!errs[u]) {
+                        errs[u] = std::current_exception();
+                    }
+                }
             }
         };
         if (!io_pool.run(t.n_th, work)) {

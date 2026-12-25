@@ -1,5 +1,6 @@
 #include "arg.h"
 #include "common.h"
+#include "gguf.h"
 #include "llama-thread-affinity.h"
 #include "log.h"
 #include "server-android-config.h"
@@ -79,6 +80,41 @@ void apply_android_runtime_defaults(const common_params & params) {
         set_env_default("LLAMA_Q4_FUSED_RS_VERIFY", "2");
         set_env_default("LLAMA_Q4_RS_HOST_BUFFER", "1");
         set_env_default("LLAMA_Q4_TARGET_SYNC_SCOPE", "3");
+    } else if (has_spec_type(params, COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE) || params.speculative.has_dft()) {
+        bool is_dspine = has_spec_type(params, COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE);
+        int  dft_n_max = params.speculative.draft.n_max_explicit && params.speculative.draft.n_max > 0
+                             ? params.speculative.draft.n_max
+                             : 7;
+        if (params.speculative.has_dft()) {
+            gguf_init_params gparams = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
+            gguf_context * dft_gguf = gguf_init_from_file(params.speculative.draft.mparams.path.c_str(), gparams);
+            if (dft_gguf != nullptr) {
+                const int64_t arch_kid = gguf_find_key(dft_gguf, "general.architecture");
+                if (arch_kid >= 0 && gguf_get_kv_type(dft_gguf, arch_kid) == GGUF_TYPE_STRING) {
+                    const char * dft_arch = gguf_get_val_str(dft_gguf, arch_kid);
+                    if (dft_arch != nullptr && std::strcmp(dft_arch, "dspine") == 0) {
+                        is_dspine = true;
+                        if (!params.speculative.draft.n_max_explicit) {
+                            const int64_t bs_kid = gguf_find_key(dft_gguf, "dspine.block_size");
+                            if (bs_kid >= 0 && gguf_get_kv_type(dft_gguf, bs_kid) == GGUF_TYPE_UINT32) {
+                                const uint32_t bs = gguf_get_val_u32(dft_gguf, bs_kid);
+                                if (bs >= 2) {
+                                    dft_n_max = (int) (bs - 1);
+                                }
+                            }
+                        }
+                    }
+                }
+                gguf_free(dft_gguf);
+            }
+        }
+        if (is_dspine) {
+            const std::string rs_str = std::to_string(std::max(1, dft_n_max));
+            set_env_default("LLAMA_QWEN4_RS", rs_str.c_str());
+            set_env_default("LLAMA_Q4_FUSED_RS_VERIFY", "2");
+            set_env_default("LLAMA_Q4_RS_HOST_BUFFER", "1");
+            set_env_default("LLAMA_Q4_TARGET_SYNC_SCOPE", "3");
+        }
     }
 }
 

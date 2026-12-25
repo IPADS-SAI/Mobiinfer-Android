@@ -151,7 +151,7 @@ object CrashReportStore {
         val runtimeLogs = runCatching {
             RuntimeLogBuffer.collectSnapshot(includeLogcat = false, header = "")
         }.getOrDefault("")
-        val latestExit = collectLatestHistoricalExit(appCtx)
+        val latestExit = collectLatestHistoricalExit(appCtx, prefs.getLong(KEY_LAST_HANDLED_EXIT_TS, 0L))
 
         return detectPendingCrash(
             crashDir = dir,
@@ -209,7 +209,7 @@ object CrashReportStore {
         sb.append(sw.toString().trim()).append("\n```\n")
         if (criticalLogTail.isNotBlank()) {
             sb.append("\n## Critical Pipeline Trail\n")
-            sb.append(criticalLogTail.takeLast(24_000)).append('\n')
+            sb.append(RuntimeLogBuffer.redactParserTail(criticalLogTail).takeLast(24_000)).append('\n')
         }
 
         val report = PendingCrashReport(
@@ -314,7 +314,10 @@ object CrashReportStore {
             val rawSummary = buildString {
                 append(reasonLabel)
                 append(" (status=").append(latestExit.status).append(')')
-                if (desc.isNotEmpty()) append(": ").append(desc)
+                if (latestExit.reason == ApplicationExitInfo.REASON_CRASH_NATIVE) {
+                    append(": ").append(latestExit.traceText?.substringBefore('\n')
+                        ?: desc.ifEmpty { "native trace unavailable" })
+                } else if (desc.isNotEmpty()) append(": ").append(desc)
             }
             val sb = StringBuilder(4096)
             appendHeader(sb, crashType, latestExit.timestampMs, meta)
@@ -435,8 +438,8 @@ object CrashReportStore {
             deviceModel = (parsed["device_model"] as? String).orEmpty().ifBlank { "unknown" },
             socModel = (parsed["soc_model"] as? String).orEmpty().ifBlank { "unknown" },
             abi = (parsed["abi"] as? String).orEmpty().ifBlank { "arm64-v8a" },
-            summary = (parsed["summary"] as? String).orEmpty(),
-            reportText = text,
+            summary = DiagnosticReportBuilder.sanitizeDiagnosticText((parsed["summary"] as? String).orEmpty()),
+            reportText = DiagnosticReportBuilder.sanitizeDiagnosticText(text),
         )
     }
 
@@ -483,7 +486,7 @@ object CrashReportStore {
         )
     }
 
-    private fun collectLatestHistoricalExit(context: Context): HistoricalExitSample? {
+    private fun collectLatestHistoricalExit(context: Context, lastHandled: Long): HistoricalExitSample? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
         return runCatching {
             val am = context.getSystemService(ActivityManager::class.java) ?: return null
@@ -491,8 +494,12 @@ object CrashReportStore {
             val info = am.getHistoricalProcessExitReasons(context.packageName, 0, 10)
                 .firstOrNull { it.processName == procName }
                 ?: return null
+            if (info.timestamp <= lastHandled) return null
             val trace = runCatching {
                 info.traceInputStream?.use { stream ->
+                    if (info.reason == ApplicationExitInfo.REASON_CRASH_NATIVE) {
+                        return@use NativeExitTrace.read(stream)
+                    }
                     val buf = ByteArray(MAX_TRACE_BYTES)
                     var offset = 0
                     while (offset < buf.size) {
@@ -564,11 +571,11 @@ object CrashReportStore {
     ) {
         if (criticalLogTail.isNotBlank()) {
             sb.append("## Critical Pipeline Trail\n```text\n")
-            sb.append(criticalLogTail.takeLast(24_000).trim()).append("\n```\n\n")
+            sb.append(RuntimeLogBuffer.redactParserTail(criticalLogTail).takeLast(24_000).trim()).append("\n```\n\n")
         }
         if (runtimeLogs.isNotBlank()) {
             sb.append("## Recent Runtime Log\n```text\n")
-            sb.append(runtimeLogs.takeLast(32_000).trim()).append("\n```\n")
+            sb.append(RuntimeLogBuffer.redactParserTail(runtimeLogs).takeLast(32_000).trim()).append("\n```\n")
         }
     }
 

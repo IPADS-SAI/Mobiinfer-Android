@@ -438,6 +438,7 @@ llama_moe_env_config llama_moe_env_config::from_lookup(
         cfg.matmul_split = std::atoi(ms);
     }
     if (const char * og = get_raw("LLAMA_MOE_OWNERSHIP_GROUP"); og && *og) {
+        cfg.ownership_group_present = true;
         cfg.ownership_group = (int32_t) std::atoi(og);
     }
     cfg.park_window  = get_flag("LLAMA_MOE_PARK_WINDOW", true);

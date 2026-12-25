@@ -375,4 +375,139 @@ class MainActivityLifecycleGuardTest {
             ).id
         )
     }
+
+    @Test
+    fun observerContextSyncSuppressedDuringActiveLoadSoImageRestoreCannotRaceSetSystemPrompt() {
+        val modelId = "qwen4-35b-a3b-q40"
+
+        // Regression test for #378:
+        // Opening a saved conversation with images sets pendingRestore = true while no model
+        // is loaded. When the user sends a follow-up, loadModelThenSend() sets
+        // isInlineModelLoad = true, calls loadModel() (which emits LlamaState.ModelReady and
+        // sets readyForSystemPrompt = true), then applyChatSystemPrompt() -> setSystemPrompt(),
+        // then restoreConversation(turns_with_images).
+        // If engine.state observer runs restoreCurrentConversationHistory() ->
+        // resetAndRestoreConversation() on that ModelReady emission during the load, it clears
+        // readyForSystemPrompt = false right before setSystemPrompt() and crashes with
+        // IllegalStateException("System prompt must be set RIGHT AFTER model loaded!").
+        assertFalse(
+            MainActivityLifecycleGuard.shouldRunObserverContextSync(
+                engineIsReady = true,
+                engineLoadedModelId = modelId,
+                selectedModelId = modelId,
+                isInlineModelLoad = true,
+                isQuietReload = false,
+                isDefaultModelLoad = false,
+                navigatingInternalActivity = false,
+            )
+        )
+        assertFalse(
+            MainActivityLifecycleGuard.shouldRunObserverContextSync(
+                engineIsReady = true,
+                engineLoadedModelId = modelId,
+                selectedModelId = modelId,
+                isInlineModelLoad = false,
+                isQuietReload = true,
+                isDefaultModelLoad = false,
+                navigatingInternalActivity = false,
+            )
+        )
+        assertFalse(
+            MainActivityLifecycleGuard.shouldRunObserverContextSync(
+                engineIsReady = true,
+                engineLoadedModelId = modelId,
+                selectedModelId = modelId,
+                isInlineModelLoad = false,
+                isQuietReload = false,
+                isDefaultModelLoad = true,
+                navigatingInternalActivity = false,
+            )
+        )
+        assertFalse(
+            MainActivityLifecycleGuard.shouldRunObserverContextSync(
+                engineIsReady = true,
+                engineLoadedModelId = modelId,
+                selectedModelId = modelId,
+                isInlineModelLoad = false,
+                isQuietReload = false,
+                isDefaultModelLoad = false,
+                navigatingInternalActivity = true,
+            )
+        )
+        assertFalse(
+            MainActivityLifecycleGuard.shouldRunObserverContextSync(
+                engineIsReady = true,
+                engineLoadedModelId = modelId,
+                selectedModelId = modelId,
+                isInlineModelLoad = false,
+                isQuietReload = false,
+                isDefaultModelLoad = false,
+                navigatingInternalActivity = false,
+                settingsChatSetupPending = true,
+            )
+        )
+
+        // End-to-end state-machine simulation for restoring a 14-turn, 1-image conversation
+        // across inline load: observer MUST NOT intercept ModelReady before setSystemPrompt().
+        var readyForSystemPrompt = false
+        var restoredImageCount = 0
+        val events = mutableListOf<String>()
+        val imageTurns = List(14) { idx ->
+            ChatHistoryTurn(
+                role = if (idx % 2 == 0) "user" else "assistant",
+                text = "turn $idx",
+                imageUris = if (idx == 0) listOf("content://media/external/images/1") else emptyList(),
+            )
+        }
+
+        // Step 1: Inline load starts and loadModel() emits ModelReady with readyForSystemPrompt=true.
+        val isInlineModelLoad = true
+        readyForSystemPrompt = true
+
+        // Step 2: ModelReady observer fires synchronously/concurrently; guard MUST block it.
+        if (MainActivityLifecycleGuard.shouldRunObserverContextSync(
+                engineIsReady = true,
+                engineLoadedModelId = modelId,
+                selectedModelId = modelId,
+                isInlineModelLoad = isInlineModelLoad,
+                isQuietReload = false,
+                isDefaultModelLoad = false,
+                navigatingInternalActivity = false,
+            )
+        ) {
+            // Buggy path: observer calls resetAndRestoreConversation() before setSystemPrompt().
+            readyForSystemPrompt = false
+            events.add("observer_reset_and_restore")
+        }
+
+        // Step 3: loadModelThenSend() calls setSystemPrompt(), checking the exact LlamaEngine invariant.
+        check(readyForSystemPrompt) { "System prompt must be set RIGHT AFTER model loaded!" }
+        readyForSystemPrompt = false
+        events.add("set_system_prompt")
+
+        // Step 4: loadModelThenSend() replays the 14-turn, 1-image conversation cleanly.
+        restoredImageCount = imageTurns.sumOf { it.imageUris.size }
+        events.add("restore_conversation:${imageTurns.size}_turns_${restoredImageCount}_images")
+
+        assertEquals(
+            listOf("set_system_prompt", "restore_conversation:14_turns_1_images"),
+            events,
+        )
+        assertEquals(1, restoredImageCount)
+
+        // When no load/handoff owns the engine, observer sync IS allowed (e.g., switching
+        // conversations in the drawer on an already-loaded model).
+        assertTrue(
+            MainActivityLifecycleGuard.shouldRunObserverContextSync(
+                engineIsReady = true,
+                engineLoadedModelId = modelId,
+                selectedModelId = modelId,
+                isInlineModelLoad = false,
+                isQuietReload = false,
+                isDefaultModelLoad = false,
+                navigatingInternalActivity = false,
+                settingsChatSetupPending = false,
+            )
+        )
+    }
 }

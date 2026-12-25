@@ -49,6 +49,7 @@ extern "C" {
 #endif
 
 #define HTP_VTCM_PIN_MAX_SLOTS    2u
+#define HTP_VTCM_PIN_SRC_COLOC_UP 0xFEu              // synthetic consumer slot: implicit colocated act_up (op_params[4..5] delta from src[1])
 #define HTP_VTCM_PIN_MIN_BYTES    4096u              // matches HTP_DCACHE_FLUSH_WQ_THRESHOLD
 #define HTP_VTCM_PIN_MAX_BYTES_8M (384u * 1024u)     // <= 384 KiB per tensor on >=8 MiB VTCM (v81/v85)
 #define HTP_VTCM_PIN_MAX_BYTES_4M (192u * 1024u)     // <= 192 KiB per tensor on 4 MiB VTCM (v73/v75/v79)
@@ -201,6 +202,106 @@ static inline bool htp_vtcm_pin_tensor_eligible(const struct htp_tensor * t, siz
     return true;
 }
 
+static inline bool htp_vtcm_pin_op_is_coloc_swiglu(const struct htp_op_desc * op) {
+    return op && op->opcode == HTP_OP_MUL_MAT_ID_SLAB_N &&
+           op->params[15] == HTP_MM_VARIANT_SWIGLU_MMID_COLOCATED;
+}
+
+static inline bool htp_vtcm_pin_op_is_swiglu_mmid(const struct htp_op_desc * op) {
+    if (!op) return false;
+    if (op->params[15] == HTP_MM_VARIANT_SWIGLU_MMID) {
+        return op->opcode == HTP_OP_MUL_MAT_ID || op->opcode == HTP_OP_MUL_MAT_ID_SLAB ||
+               op->opcode == HTP_OP_MUL_MAT_ID_SLAB_N || op->opcode == HTP_OP_MUL_MAT_ID_CHUNKS;
+    }
+    return htp_vtcm_pin_op_is_coloc_swiglu(op);
+}
+
+// Resolve implicit colocated act_up VA and size for HTP_MM_VARIANT_SWIGLU_MMID_COLOCATED.
+// Returns false on non-colocated ops or malformed descriptors (fail-closed).
+static inline bool htp_vtcm_pin_op_resolve_coloc_up(
+        const struct htp_op_desc * op,
+        const struct htp_tensor * tens,
+        uint32_t n_tens,
+        uint16_t * gate_ti_out,
+        uint64_t * up_va_out,
+        uint32_t * up_size_out) {
+    if (!htp_vtcm_pin_op_is_coloc_swiglu(op) || op->params[6] != 0) {
+        return false;
+    }
+    const uint16_t gti = op->src[1];
+    if (gti == 0xffffu || gti >= n_tens) {
+        return false;
+    }
+    const struct htp_tensor * gt = &tens[gti];
+    if (gt->data == 0u || (gt->data >> 32) != 0u || gt->size == 0u) {
+        return false;
+    }
+    const int64_t delta = htp_mm_unpack_i64_params(op->params, 4u);
+    uint64_t up_va = 0u;
+    if (!htp_mm_apply_va32_delta(gt->data, delta, &up_va)) {
+        return false;
+    }
+    if (up_va > (uint64_t) UINT32_MAX - (uint64_t) gt->size) {
+        return false;
+    }
+    if (gate_ti_out) *gate_ti_out = gti;
+    if (up_va_out)   *up_va_out   = up_va;
+    if (up_size_out) *up_size_out = gt->size;
+    return true;
+}
+
+static inline bool htp_vtcm_pin_tensor_same_layout(const struct htp_tensor * a, const struct htp_tensor * b) {
+    return a->type == b->type && a->size == b->size &&
+           a->ne[0] == b->ne[0] && a->ne[1] == b->ne[1] && a->ne[2] == b->ne[2] && a->ne[3] == b->ne[3] &&
+           a->nb[0] == b->nb[0] && a->nb[1] == b->nb[1] && a->nb[2] == b->nb[2] && a->nb[3] == b->nb[3];
+}
+
+enum htp_coloc_up_status { HTP_COLOC_UP_INVALID, HTP_COLOC_UP_SKIP, HTP_COLOC_UP_FLUSH };
+
+// Recompute local octx_op_params[4..6] for HTP_MM_VARIANT_SWIGLU_MMID_COLOCATED given the
+// effective (possibly VTCM-pinned) gate tensor and optional incoming pin_in bank.
+// Returns HTP_COLOC_UP_FLUSH and populates *unpinned_up_ddr_out iff act_up remains in DDR and requires
+// an explicit dcache flush before DMA execution.
+static inline enum htp_coloc_up_status htp_vtcm_pin_apply_coloc_up(
+        const struct htp_op_desc * op,
+        const struct htp_tensor * tens,
+        uint32_t n_tens,
+        const struct htp_tensor * eff_gate,
+        const struct htp_vtcm_pin_bank * pin_in,
+        int32_t octx_op_params[HTP_OP_MAX_PARAMS],
+        struct htp_tensor * unpinned_up_ddr_out) {
+    if (!htp_vtcm_pin_op_is_coloc_swiglu(op)) {
+        return HTP_COLOC_UP_SKIP;
+    }
+    uint16_t gti = 0xffffu;
+    uint64_t orig_up_va = 0u;
+    uint32_t orig_up_sz = 0u;
+    if (!eff_gate || !htp_vtcm_pin_op_resolve_coloc_up(op, tens, n_tens, &gti, &orig_up_va, &orig_up_sz)) {
+        return HTP_COLOC_UP_INVALID;
+    }
+    const struct htp_tensor * pinned_up = NULL;
+    if (pin_in) {
+        for (uint32_t k = 0; k < pin_in->count; ++k) {
+            if (pin_in->slots[k].src_slot == HTP_VTCM_PIN_SRC_COLOC_UP) {
+                pinned_up = &pin_in->slots[k].tens;
+                break;
+            }
+        }
+    }
+    const uint64_t eff_up_va = pinned_up ? pinned_up->data : orig_up_va;
+    const int64_t new_delta  = (int64_t) eff_up_va - (int64_t) eff_gate->data;
+    htp_mm_pack_i64_params(octx_op_params, 4u, new_delta);
+    octx_op_params[6] = pinned_up ? 1 : 0;
+    if (!pinned_up) {
+        if (!unpinned_up_ddr_out) return HTP_COLOC_UP_INVALID;
+        *unpinned_up_ddr_out       = tens[gti];
+        unpinned_up_ddr_out->data  = orig_up_va;
+        unpinned_up_ddr_out->flags &= ~HTP_TENSOR_VTCM_PINNED;
+        return HTP_COLOC_UP_FLUSH;
+    }
+    return HTP_COLOC_UP_SKIP;
+}
+
 // Plan transient VTCM pins produced by ops[p] and consumed exclusively by ops[p+1].
 // in_bank holds any active incoming pins read by ops[p] (occupying [in_bank->low_offset, in_bank->high_offset)).
 // Allocates out_bank disjoint from in_bank (reclaiming top space above in_bank when it fits,
@@ -234,6 +335,26 @@ static inline void htp_vtcm_pin_plan_pair(
     if (!htp_vtcm_pin_op_whitelisted(prod->opcode) || !htp_vtcm_pin_op_whitelisted(cons->opcode)) {
         return;
     }
+
+    // Fail closed if prod or cons is a malformed colocated SWIGLU+SLAB_N op.
+    const bool prod_is_coloc = htp_vtcm_pin_op_is_coloc_swiglu(prod);
+    uint64_t prod_coloc_up_va = 0u;
+    uint32_t prod_coloc_up_sz = 0u;
+    if (prod_is_coloc &&
+        !htp_vtcm_pin_op_resolve_coloc_up(prod, tens, n_tens, NULL, &prod_coloc_up_va, &prod_coloc_up_sz)) {
+        return;
+    }
+    const bool cons_is_coloc = htp_vtcm_pin_op_is_coloc_swiglu(cons);
+    uint16_t cons_coloc_gate_ti = 0xffffu;
+    uint64_t cons_coloc_up_va   = 0u;
+    uint32_t cons_coloc_up_sz   = 0u;
+    if (cons_is_coloc &&
+        !htp_vtcm_pin_op_resolve_coloc_up(cons, tens, n_tens, &cons_coloc_gate_ti, &cons_coloc_up_va, &cons_coloc_up_sz)) {
+        return;
+    }
+    const bool cons_is_swiglu_mmid = htp_vtcm_pin_op_is_swiglu_mmid(cons);
+    const bool cons_single_dst     = (cons->dst[0] != 0xffffu && cons->dst[0] < n_tens &&
+                                      cons->dst[1] == 0xffffu && cons->dst[2] == 0xffffu && cons->dst[3] == 0xffffu);
 
     const size_t need_prod = htp_vtcm_pin_op_vtcm_need(prod);
     const size_t need_cons = htp_vtcm_pin_op_vtcm_need(cons);
@@ -288,7 +409,9 @@ static inline void htp_vtcm_pin_plan_pair(
             continue;
         }
 
-        // Must appear exactly once in cons->src[] and never in prod->src[], prod->dst[!=d], or cons->dst[].
+        // Must appear exactly once in cons->src[] (or match cons's implicit colocated act_up)
+        // and never overlap prod->src[], prod->dst[!=d], or cons->dst[] (except complete
+        // overwrite by cons->dst[0] on fused SWIGLU+MUL_MAT_ID*).
         int found_s = -1;
         bool bad = false;
         for (uint32_t i = 0; i < HTP_OP_MAX_INPUTS; ++i) {
@@ -298,6 +421,10 @@ static inline void htp_vtcm_pin_plan_pair(
                 bad = true;
                 break;
             }
+        }
+        if (!bad && prod_is_coloc &&
+            htp_vtcm_pin_ranges_overlap(t->data, t->size, prod_coloc_up_va, prod_coloc_up_sz)) {
+            bad = true;
         }
         if (bad) continue;
 
@@ -326,21 +453,52 @@ static inline void htp_vtcm_pin_plan_pair(
                 break;
             }
         }
-        if (bad || found_s < 0) continue;
+        if (bad) continue;
 
+        if (cons_is_coloc) {
+            const bool ov_coloc_up = htp_vtcm_pin_ranges_overlap(t->data, t->size, cons_coloc_up_va, cons_coloc_up_sz);
+            if (found_s >= 0) {
+                // Reject if explicit src (e.g. gate) overlaps implicit colocated act_up (paired/aliased views).
+                if (ov_coloc_up) {
+                    continue;
+                }
+            } else if (ov_coloc_up) {
+                // Exact match against implicit colocated act_up -> bind synthetic consumer slot.
+                if (t->data == cons_coloc_up_va && t->size == cons_coloc_up_sz &&
+                    htp_vtcm_pin_tensor_same_layout(t, &tens[cons_coloc_gate_ti])) {
+                    found_s = (int) HTP_VTCM_PIN_SRC_COLOC_UP;
+                } else {
+                    continue; // partial overlap -> fail closed
+                }
+            }
+        }
+        if (found_s < 0) continue;
+
+        bool cons_dst_overwrote = false;
         for (uint32_t i = 0; i < HTP_OP_MAX_OUTPUTS; ++i) {
             const uint16_t di = cons->dst[i];
             if (di != 0xffffu && di < n_tens &&
                 htp_vtcm_pin_ranges_overlap(t->data, t->size, tens[di].data, tens[di].size)) {
-                bad = true;
-                break;
+                const bool is_swiglu_act = cons_is_swiglu_mmid && cons_single_dst && i == 0u &&
+                    ((const struct htp_mm_kernel_params *) cons->kernel_params)->n_hmx == 0 &&
+                    (found_s == 1 || (cons_is_coloc ? found_s == (int) HTP_VTCM_PIN_SRC_COLOC_UP : found_s == 3)) &&
+                    tens[di].data <= t->data &&
+                    tens[di].data + (uint64_t) tens[di].size >= t->data + (uint64_t) t->size;
+                if (is_swiglu_act) {
+                    // gallocr reused single-use gate/up DDR space for down_exps output; pinning
+                    // gate/up in VTCM keeps them physically disjoint from down in DDR.
+                    cons_dst_overwrote = true;
+                } else {
+                    bad = true;
+                    break;
+                }
             }
         }
         if (bad) continue;
 
         // Verify no later op k >= p+2 reads any byte overlapping [t->data, t->data+t->size)
         // before it is fully overwritten (guards against missed views/aliases or multi-consumers).
-        for (uint32_t k = p + 2u; k < n_ops; ++k) {
+        for (uint32_t k = p + 2u; !cons_dst_overwrote && k < n_ops; ++k) {
             const struct htp_op_desc * opk = &ops[k];
             for (uint32_t i = 0; i < HTP_OP_MAX_INPUTS; ++i) {
                 const uint16_t si = opk->src[i];
@@ -348,6 +506,14 @@ static inline void htp_vtcm_pin_plan_pair(
                     htp_vtcm_pin_ranges_overlap(t->data, t->size, tens[si].data, tens[si].size)) {
                     bad = true;
                     break;
+                }
+            }
+            if (!bad && htp_vtcm_pin_op_is_coloc_swiglu(opk)) {
+                uint64_t k_up_va = 0u;
+                uint32_t k_up_sz = 0u;
+                if (!htp_vtcm_pin_op_resolve_coloc_up(opk, tens, n_tens, NULL, &k_up_va, &k_up_sz) ||
+                    htp_vtcm_pin_ranges_overlap(t->data, t->size, k_up_va, k_up_sz)) {
+                    bad = true;
                 }
             }
             if (bad) break;

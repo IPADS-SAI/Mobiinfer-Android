@@ -5,10 +5,11 @@
   MobiInfer · Android
 </h1>
 
+<a href="https://trendshift.io/repositories/314691?utm_source=repository-badge&amp;utm_medium=badge&amp;utm_campaign=badge-repository-314691" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/repositories/314691" alt="IPADS-SAI/Mobiinfer-Android | Trendshift" width="250" height="55"/></a>
 
 **在手机上本地运行 35B 级 MoE 大模型**
 
-[![Release](https://img.shields.io/badge/release-v0.5.10-blue)](https://github.com/IPADS-SAI/Mobiinfer-Android/releases)
+[![Release](https://img.shields.io/badge/release-v0.5.12-blue)](https://github.com/IPADS-SAI/Mobiinfer-Android/releases)
 [![Platform](https://img.shields.io/badge/platform-Android%20%7C%20Snapdragon%20%26%20Universal-3DDC84)](#)
 [![Backend](https://img.shields.io/badge/backend-Hexagon%20NPU%20%7C%20Vulkan%20GPU%20%7C%20CPU-blue)](#)
 [![Base](https://img.shields.io/badge/built%20on-llama.cpp--omni-orange)](#)
@@ -16,24 +17,26 @@
 
 中文 | [English](README_EN.md)
 
+
 </div>
 
 ---
 
 ## 最新动态
 
+- [2026.12.25] 🚀 发布 **MobiInfer-Android v0.5.12**：新增折叠屏/大屏适配、看图预热与高清 OCR 切换、Krea 2 文生图与独立生图 API；改用 FastRPC 动态识别 Hexagon NPU 架构，新增 `IQ{2,3,5}_NL_G16` 量化并让 `IQ4_NL` 追平 `Q4_0`，大幅加固全机型稳定性。
+- [2026.12.23] 🚀 发布 **MobiInfer-Android v0.5.11**：长上下文全面提速（Hexagon FA/QSA/GDN 融合、无损 SWA、自适应投机解码与 Q8_0 KV 自动切换），修复长上下文与多模态恢复问题。
+- [2026.12.20] 🔥 发布 **MobiInfer-Android v0.5.9**：新增**无限制**模式与 **MiniCPM5-15B-A2.5B** 支持，骁龙 8 Elite Gen 5 Decode 最高 **100+ tok/s**。
+- [2026.12.17] 🚀 发布 **MobiInfer-Android v0.5.7**：骁龙 8 Elite Gen 6 `Q2_K` 长上下文 Prefill 最高达 **767.8 tok/s**；骁龙 8 Elite Gen 5 Decode 最高达 **76.7 tok/s**（`Q2_K`）、**52.6 tok/s**（`Q3_K`）、**38.6 tok/s**（`Q4_0`）。
+- [2026.12.04] 🔥 **Day-0 适配 Qwen4-35B-A3B**，可在 App 内下载模型并使用 Hexagon NPU 本地推理。
+
+<details>
+<summary>更多历史版本与里程碑（v0.5.10 / v0.4.x 及更早）</summary>
+
 - [2026.12.21] 🚀 发布 **MobiInfer-Android v0.5.10**：新增手机多模态LLM API服务，新增闪退日志上传和 HTP 失败降级保护，修复输出过长截断bug。
-- [2026.12.20] 🔥 发布 **MobiInfer-Android v0.5.9**：新增**无限制**模式。新增**MiniCPM5-15B-A2.5B**模型支持，骁龙 8 Elite Gen 5 Decode最高 100+ tok/s。
-- [2026.12.17] 🚀 发布 **MobiInfer-Android v0.5.7**：骁龙 8 Elite Gen 6 `Q2_K` 长上下文 Prefill 最高达 **767.8 tok/s**、骁龙 8 Elite Gen 5 `Q2_K` Decode最高 **76.7 tok/s**、`Q3_K` Decode **52.6 tok/s**、`Q4_0` Decode **38.6 tok/s**
 - [2026.12.16] 🚀 **Qwen4-35B-A3B 全面提速**：**Q2_K 量化版本 Decode 速度最高可达 60+ tok/s，支持 1K–10K 长上下文 Prefill 速度达 500+ tok/s**
 - [2026.12.11] 🌍 全平台 Android 后端与 Qwen4 DFlash2 草稿升级
 - [2026.12.10] 🚀 发布 **MobiInfer-Android v0.4.9**：Qwen4-35B-A3B（Q2_K）成为默认主线模型，骁龙 8 Elite Gen5 解码达 34.1 tok/s、长上下文 Prefill 达 253–509 tok/s；新增**弹性专家缓存**与**自适应 DMA 防掉帧**；Qwen3.5-35B-A3B（Q2_K imatrix）解码提升至 **29.8 tok/s**
-- [2026.12.04] 🔥 **Day-0 适配 Qwen4-35B-A3B**，可在 App 内下载模型并使用 Hexagon NPU 本地推理
-
-
-<details>
-<summary>更早的更新</summary>
-
 - [2026.11.24] 📦 发布 **MobiInfer-Android v0.4.7**，Qwen3.5-35B-A3B 三档精度可选，最小 15.1 GB
 - [2026.11.23] 🚀 发布 **MobiInfer-Android v0.4.6**，Q2 tiled 专家包让 35B-A3B 解码达到 31.1 tok/s
 - [2026.11.11] 🚀 发布 **MobiInfer-Android v0.4.5**，MiniCPM-V 4.7 解码 23.3 tok/s，可与其他 App 并行推理
@@ -61,10 +64,18 @@ MobiInfer-Android 引入完整的 **Qualcomm Hexagon NPU 后端**，在骁龙手
 <table align="center">
   <tr>
     <td align="center" valign="top">
-      <video src="https://github.com/user-attachments/assets/87e9afdc-ce84-453c-9264-64083ccab243" width="180" controls muted loop playsinline></video>
+      <video src="https://github.com/user-attachments/assets/a480de5e-ef97-4c89-9f45-7c6cbf2c29e1" width="180" controls muted loop playsinline></video>
     </td>
     <td align="center" valign="top">
-      <video src="https://github.com/user-attachments/assets/711f3ebf-db47-4ca6-a31e-25097cb633fa" width="180" controls muted loop playsinline></video>
+      <video src="https://github.com/user-attachments/assets/03cb02a2-f94d-418e-ae91-20e0b6da3f31" width="180" controls muted loop playsinline></video>
+    </td>
+  </tr>
+</table>
+
+<table align="center">
+  <tr>
+    <td align="center" valign="top">
+        <video src="https://github.com/user-attachments/assets/da65ec01-2c91-4e8c-ab42-48664abcd0fa" width="180" controls muted loop playsinline></video>
     </td>
   </tr>
 </table>
@@ -183,6 +194,11 @@ adb install -r MobiInfer-Android-<version>.apk
 ### 3. 开跑
 
 下载完成后，在 **模型管理** 中选中该模型进入对话，直接输入文字，或附图提问。
+
+### 交流与问题反馈
+MobiInfer正在持续迭代中，欢迎大家加入**内测微信群**向我们反馈问题，也欢迎大家交流端侧技术。
+
+<img width="450" height="680" alt="image" src="https://github.com/user-attachments/assets/390f8f47-2312-4228-871b-9fb71e28e210" />
 
 ---
 

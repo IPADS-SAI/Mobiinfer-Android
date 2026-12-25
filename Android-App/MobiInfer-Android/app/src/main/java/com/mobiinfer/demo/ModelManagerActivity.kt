@@ -91,8 +91,17 @@ class ModelManagerActivity : AppCompatActivity() {
     private var localApiBindHost = LlamaEngine.LOCAL_API_BIND_LOOPBACK
     private var localApiLanEndpoints: List<LocalNetworkAddress.LanEndpoint> = emptyList()
     private var localApiBusy = false
+    private var localApiStarting = false
+    private var localApiStartingKey: String? = null
     private var updatingLocalApiLanSwitch = false
     private var updatingLocalApiThinkingSwitch = false
+    private var imageApiInfo: ImageLocalApiController.RunningInfo = ImageLocalApiController.RunningInfo()
+    private var imageApiLanEndpoints: List<LocalNetworkAddress.LanEndpoint> = emptyList()
+    private var imageApiInstalledModels: List<ModelInfo> = emptyList()
+    private var imageApiBusy = false
+    private var updatingImageApiSwitch = false
+    private var updatingImageApiLanSwitch = false
+    private var imageApiKeyDialog: AlertDialog? = null
     private val residualAdapterJobs = HashMap<String, Job>()
     private val residualAdapterStates = HashMap<String, ResidualAdapterFamilyUi>()
     private var benchmarkJob: Job? = null
@@ -120,15 +129,29 @@ class ModelManagerActivity : AppCompatActivity() {
     private var localApiNotificationPrompted = false
     private val localApiNotificationPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-            if (granted && ::engine.isInitialized) {
-                engine.refreshLocalApiForegroundService(force = true)
+            if (granted) {
+                if (::engine.isInitialized) {
+                    engine.refreshLocalApiForegroundService(force = true)
+                }
+                ImageLocalApiController.refreshForegroundService(applicationContext)
             }
         }
 
+    private val localeSync = LocaleSyncDelegate()
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (localeSync.onConfigurationChanged(this)) return
+        updateWindowOrientation(newConfig)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        localeSync.onCreate(this)
         pendingDownloadModelId = savedInstanceState?.getString(KEY_PENDING_DOWNLOAD_MODEL_ID)
         setContentView(R.layout.activity_model_manager)
+        updateWindowOrientation(resources.configuration)
+        findViewById<AdaptiveColumnLayout>(R.id.model_manager_column).maxWidthDp = 720
         WindowCompat.setDecorFitsSystemWindows(window, false)
         @Suppress("DEPRECATION")
         run {
@@ -138,7 +161,9 @@ class ModelManagerActivity : AppCompatActivity() {
         }
         val rootContent = findViewById<View>(android.R.id.content)
         ViewCompat.setOnApplyWindowInsetsListener(rootContent) { view, insets ->
-            val systemBars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            val systemBars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
             view.updatePadding(
                 left = systemBars.left,
                 top = systemBars.top,
@@ -161,9 +186,17 @@ class ModelManagerActivity : AppCompatActivity() {
         toggle.addOnButtonCheckedListener { _, checkedId, isChecked ->
             if (!isChecked) return@addOnButtonCheckedListener
             val target = checkedId == R.id.btn_mode_image
-            val npuSupported = LlamaEngine.isBackendProbed() && LlamaEngine.getActiveBackend().isHexagonNpu
+            val probed = LlamaEngine.isBackendProbed()
+            val npuSupported = probed && LlamaEngine.getActiveBackend().isHexagonNpu
             if (target && !npuSupported) {
                 toggle.check(R.id.btn_mode_llm)
+                if (probed) {
+                    Toast.makeText(
+                        this,
+                        SettingsHintPolicy.stringRes(SettingsHintPolicy.resolveImageToolHint(false)),
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
                 return@addOnButtonCheckedListener
             }
             if (target != imageMode) {
@@ -182,6 +215,7 @@ class ModelManagerActivity : AppCompatActivity() {
         setupLocalApiSettings()
         setupModelList()
         setupOrphanedModelStorage()
+        setupVisionResolution()
         setupImageScale()
         setupMemoryBudget()
         setupElasticResize()
@@ -190,16 +224,19 @@ class ModelManagerActivity : AppCompatActivity() {
         setupSamplingTemperature()
         setupKvSnapshots()
         setupImageParameters()
+        setupImageApiSettings()
         setupAdvancedAccordion()
         setupRuntimeLogs()
         setupDebugLogs()
 
         val probed = LlamaEngine.isBackendProbed()
         val npuSupported = probed && LlamaEngine.getActiveBackend().isHexagonNpu
-        imageMode = npuSupported && readStoredMode()
+        val forceImageTab = intent.getBooleanExtra(EXTRA_OPEN_IMAGE_TAB, false)
+        imageMode = npuSupported && (forceImageTab || readStoredMode())
         restoredStoredImageMode = probed
-        findViewById<View>(R.id.container_config_mode).visibility = if (npuSupported) View.VISIBLE else View.GONE
-        toggle.visibility = if (npuSupported) View.VISIBLE else View.GONE
+        findViewById<View>(R.id.container_config_mode).visibility = if (probed) View.VISIBLE else View.GONE
+        toggle.visibility = if (probed) View.VISIBLE else View.GONE
+        findViewById<View>(R.id.btn_mode_image).alpha = if (npuSupported) 1f else 0.45f
         toggle.check(if (imageMode) R.id.btn_mode_image else R.id.btn_mode_llm)
         updateModeToggleStyles(imageMode)
         applyMode(persist = false)
@@ -208,13 +245,550 @@ class ModelManagerActivity : AppCompatActivity() {
         observeBackendChanges(toolbar)
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_OPEN_IMAGE_TAB, false) &&
+            LlamaEngine.isBackendProbed() &&
+            LlamaEngine.getActiveBackend().isHexagonNpu &&
+            !imageMode
+        ) {
+            userToggledMode = true
+            imageMode = true
+            findViewById<MaterialButtonToggleGroup>(R.id.toggle_config_mode).check(R.id.btn_mode_image)
+            applyMode(persist = true)
+        }
+    }
+
+    private fun setupImageApiSettings() {
+        val panel = findViewById<View>(R.id.settings_image_api_panel)
+        val arrow = findViewById<View>(R.id.settings_image_api_arrow)
+        val details = findViewById<View>(R.id.image_api_connect_details)
+        val portField = findViewById<EditText>(R.id.image_api_port)
+        val keyField = findViewById<EditText>(R.id.image_api_key)
+        val apiSwitch = findViewById<MaterialSwitch>(R.id.switch_image_api)
+        val lanSwitch = findViewById<MaterialSwitch>(R.id.image_api_lan_switch)
+
+        arrow.rotation = if (panel.isVisible) 180f else 0f
+        portField.setText(ModelPrefsStore.getImageApiPort(this).toString())
+
+        updatingImageApiLanSwitch = true
+        lanSwitch.isChecked = ModelPrefsStore.isImageApiLanEnabled(this)
+        updatingImageApiLanSwitch = false
+        lanSwitch.setOnCheckedChangeListener { _, enabled ->
+            if (!updatingImageApiLanSwitch) {
+                onImageApiLanToggled(enabled)
+            }
+        }
+
+        apiSwitch.setOnCheckedChangeListener { _, enabled ->
+            if (!updatingImageApiSwitch) {
+                onImageApiSwitchToggled(enabled)
+            }
+        }
+
+        findViewById<View>(R.id.settings_image_api).setOnClickListener {
+            panel.isVisible = !panel.isVisible
+            arrow.rotation = if (panel.isVisible) 180f else 0f
+            if (panel.isVisible) {
+                refreshImageApi()
+            }
+        }
+
+        findViewById<View>(R.id.image_api_generate_key).setOnClickListener {
+            val generated = ImageLocalApiServer.generateSecureApiKey()
+            keyField.setText(generated)
+            keyField.setSelection(generated.length)
+            Toast.makeText(this, R.string.image_api_key_generated, Toast.LENGTH_SHORT).show()
+        }
+
+        findViewById<View>(R.id.image_api_connect_computer).setOnClickListener {
+            details.isVisible = !details.isVisible
+        }
+
+        findViewById<View>(R.id.image_api_copy_address).setOnClickListener {
+            val baseUrl = primaryImageApiBaseUrl(imageApiInfo, imageApiLanEndpoints.firstOrNull()?.host)
+            if (baseUrl.isNotEmpty()) {
+                val fullUrl = ImageApiSnippetBuilder.formatGenerationsUrl(baseUrl)
+                val copied = copyLocalApiTextToClipboard(
+                    label = "Image API URL",
+                    content = fullUrl,
+                    sensitive = false,
+                )
+                Toast.makeText(
+                    this,
+                    if (copied) R.string.local_api_address_copied else R.string.local_api_config_copy_failed,
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+        }
+
+        findViewById<View>(R.id.image_api_copy_curl).setOnClickListener {
+            onCopyImageApiCurlClicked()
+        }
+
+        findViewById<View>(R.id.image_api_view_logs).setOnClickListener {
+            showRuntimeLogViewerDialog()
+        }
+
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                ImageLocalApiController.runningInfoFlow.collect { info ->
+                    if (!imageApiBusy) {
+                        val endpoints = if (info.running && info.lanEnabled) {
+                            withContext(Dispatchers.IO) { LocalNetworkAddress.findAllLanEndpoints(info.port) }
+                        } else {
+                            emptyList()
+                        }
+                        val installed = withContext(Dispatchers.IO) {
+                            ImageLocalApiController.installedImageModels(applicationContext)
+                        }
+                        if (!imageApiBusy && !isDestroyed && !isFinishing) {
+                            renderImageApi(info, lanEndpoints = endpoints, installedModels = installed)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun primaryImageApiBaseUrl(
+        info: ImageLocalApiController.RunningInfo,
+        lanIp: String?,
+    ): String {
+        if (!info.running || info.port <= 0) return ""
+        return if (info.lanEnabled && !lanIp.isNullOrBlank()) {
+            LocalNetworkAddress.formatLanEndpoint(lanIp, info.port)
+        } else {
+            info.displayUrl.ifBlank { LocalNetworkAddress.formatLoopbackEndpoint(info.port) }
+        }
+    }
+
+    private fun refreshImageApi() {
+        if (imageApiBusy) return
+        lifecycleScope.launch {
+            val info = ImageLocalApiController.runningInfoFlow.value
+            val (endpoints, installed) = withContext(Dispatchers.IO) {
+                val lan = if (info.running && info.lanEnabled) {
+                    LocalNetworkAddress.findAllLanEndpoints(info.port)
+                } else {
+                    emptyList()
+                }
+                lan to ImageLocalApiController.installedImageModels(applicationContext)
+            }
+            if (!imageApiBusy && !isDestroyed && !isFinishing) {
+                renderImageApi(info, lanEndpoints = endpoints, installedModels = installed)
+            }
+        }
+    }
+
+    private fun onCopyImageApiCurlClicked() {
+        if (isDestroyed || isFinishing || !imageApiInfo.running) return
+        val baseUrl = primaryImageApiBaseUrl(imageApiInfo, imageApiLanEndpoints.firstOrNull()?.host)
+        if (baseUrl.isEmpty()) return
+        if (ImageLocalApiController.hasActiveApiKey()) {
+            imageApiKeyDialog?.dismiss()
+            val dialog = AlertDialog.Builder(this)
+                .setTitle(R.string.local_api_copy_key_confirm_title)
+                .setMessage(R.string.local_api_copy_key_confirm_message)
+                .setPositiveButton(R.string.local_api_copy_with_placeholder) { _, _ ->
+                    copyImageApiCurl(baseUrl, includeRealApiKey = false)
+                }
+                .setNeutralButton(R.string.local_api_copy_with_real_key) { _, _ ->
+                    copyImageApiCurl(baseUrl, includeRealApiKey = true)
+                }
+                .setNegativeButton(R.string.cancel, null)
+                .create()
+            dialog.setOnDismissListener { if (imageApiKeyDialog === dialog) imageApiKeyDialog = null }
+            imageApiKeyDialog = dialog
+            dialog.show()
+        } else {
+            copyImageApiCurl(baseUrl, includeRealApiKey = false)
+        }
+    }
+
+    private fun copyImageApiCurl(baseUrl: String, includeRealApiKey: Boolean) {
+        if (isDestroyed || isFinishing) return
+        val modelId = imageApiInfo.loadedModelId
+            ?: ImageLocalApiController.resolveDefaultImageModelFrom(applicationContext, imageApiInstalledModels)?.id
+            ?: ModelInfo.DEFAULT_IMAGE_MODEL_ID
+        val authEnabled = ImageLocalApiController.hasActiveApiKey()
+        val apiKey = if (includeRealApiKey && authEnabled) ImageLocalApiController.activeApiKey() else null
+        val snippet = ImageApiSnippetBuilder.buildCurlCommand(
+            ImageApiSnippetBuilder.Spec(
+                baseUrl = baseUrl,
+                modelId = modelId,
+                authEnabled = authEnabled,
+                apiKey = apiKey,
+                includeRealApiKey = includeRealApiKey,
+            )
+        )
+        val copied = copyLocalApiTextToClipboard(
+            label = "Image API curl",
+            content = snippet,
+            sensitive = includeRealApiKey && authEnabled,
+        )
+        Toast.makeText(
+            this,
+            if (copied) R.string.image_api_curl_copied else R.string.local_api_config_copy_failed,
+            Toast.LENGTH_SHORT,
+        ).show()
+    }
+
+    private fun onImageApiLanToggled(enabled: Boolean) {
+        if (imageApiBusy) return
+        ModelPrefsStore.setImageApiLanEnabled(this, enabled)
+        if (!imageApiInfo.running) {
+            renderImageApi(imageApiInfo, lanEndpoints = emptyList(), installedModels = imageApiInstalledModels)
+            return
+        }
+        imageApiBusy = true
+        findViewById<MaterialSwitch>(R.id.switch_image_api).isEnabled = false
+        findViewById<MaterialSwitch>(R.id.image_api_lan_switch).isEnabled = false
+        val previousPort = imageApiInfo.port
+        lifecycleScope.launch {
+            var nextInfo = ImageLocalApiController.runningInfoFlow.value
+            var endpoints: List<LocalNetworkAddress.LanEndpoint> = emptyList()
+            var message: String? = null
+            try {
+                renderImageApi(
+                    ImageLocalApiController.RunningInfo(),
+                    starting = true,
+                    lanEndpoints = emptyList(),
+                    installedModels = imageApiInstalledModels,
+                )
+                when (val result = ImageLocalApiController.restartForLanChange(applicationContext, enabled)) {
+                    is ImageLocalApiController.StartResult.Started -> {
+                        nextInfo = result.info
+                        if (nextInfo.lanEnabled) {
+                            endpoints = withContext(Dispatchers.IO) {
+                                LocalNetworkAddress.findAllLanEndpoints(nextInfo.port)
+                            }
+                        }
+                    }
+                    is ImageLocalApiController.StartResult.Failed -> {
+                        nextInfo = ImageLocalApiController.runningInfoFlow.value
+                        if (nextInfo.running && nextInfo.lanEnabled) {
+                            endpoints = withContext(Dispatchers.IO) {
+                                LocalNetworkAddress.findAllLanEndpoints(nextInfo.port)
+                            }
+                        }
+                        message = when (result.reason) {
+                            ImageLocalApiController.FailureReason.PORT_COLLISION ->
+                                getString(R.string.image_api_port_collision, previousPort)
+                            ImageLocalApiController.FailureReason.NO_INSTALLED_MODEL ->
+                                getString(R.string.image_api_model_missing)
+                            else -> getString(R.string.image_api_start_failed, previousPort)
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to restart Image API after LAN toggle", e)
+                nextInfo = ImageLocalApiController.runningInfoFlow.value
+                message = getString(R.string.image_api_start_failed, previousPort)
+            } finally {
+                imageApiBusy = false
+                if (!isDestroyed && !isFinishing) {
+                    renderImageApi(nextInfo, message = message, lanEndpoints = endpoints, installedModels = imageApiInstalledModels)
+                }
+            }
+        }
+    }
+
+    private fun onImageApiSwitchToggled(enabled: Boolean) {
+        if (imageApiBusy) return
+        if (!enabled) {
+            imageApiBusy = true
+            findViewById<MaterialSwitch>(R.id.switch_image_api).isEnabled = false
+            findViewById<MaterialSwitch>(R.id.image_api_lan_switch).isEnabled = false
+            lifecycleScope.launch {
+                try {
+                    withContext(Dispatchers.IO) {
+                        ImageLocalApiController.stop(applicationContext, releaseEngine = true)
+                    }
+                    if (!isDestroyed && !isFinishing) {
+                        Toast.makeText(this@ModelManagerActivity, R.string.image_api_stopped_toast, Toast.LENGTH_SHORT).show()
+                    }
+                } finally {
+                    imageApiBusy = false
+                    if (!isDestroyed && !isFinishing) {
+                        renderImageApi(
+                            ImageLocalApiController.runningInfoFlow.value,
+                            lanEndpoints = emptyList(),
+                            installedModels = imageApiInstalledModels,
+                        )
+                    }
+                }
+            }
+            return
+        }
+
+        // Expand panel so user immediately sees status / URL / error feedback.
+        val panel = findViewById<View>(R.id.settings_image_api_panel)
+        if (!panel.isVisible) {
+            panel.isVisible = true
+            findViewById<View>(R.id.settings_image_api_arrow).rotation = 180f
+        }
+
+        imageApiBusy = true
+        val portField = findViewById<EditText>(R.id.image_api_port)
+        val keyField = findViewById<EditText>(R.id.image_api_key)
+        val portInput = portField.text.toString()
+        val key = keyField.text.toString()
+        ViewCompat.getWindowInsetsController(keyField)?.hide(WindowInsetsCompat.Type.ime())
+        findViewById<MaterialSwitch>(R.id.switch_image_api).isEnabled = false
+        findViewById<MaterialSwitch>(R.id.image_api_lan_switch).isEnabled = false
+
+        lifecycleScope.launch {
+            var nextInfo = ImageLocalApiController.runningInfoFlow.value
+            var endpoints: List<LocalNetworkAddress.LanEndpoint> = emptyList()
+            var installed = imageApiInstalledModels
+            var message: String? = null
+            var requestedPort = ModelPrefsStore.getImageApiPort(this@ModelManagerActivity)
+            try {
+                val configuredLlmPort = ModelPrefsStore.getLocalApiPort(this@ModelManagerActivity)
+                val runningLlmPort = engine.localApiPortFlow.value
+                val checkConfigured = ModelPrefsStore.validateImageApiPort(portInput, configuredLlmPort)
+                when (checkConfigured.status) {
+                    ModelPrefsStore.ImageApiPortValidation.INVALID_RANGE -> {
+                        message = getString(R.string.local_api_invalid_port)
+                        return@launch
+                    }
+                    ModelPrefsStore.ImageApiPortValidation.COLLIDES_WITH_LLM -> {
+                        message = getString(R.string.image_api_port_collision, configuredLlmPort)
+                        return@launch
+                    }
+                    ModelPrefsStore.ImageApiPortValidation.VALID -> {
+                        val candidate = checkConfigured.port!!
+                        if (runningLlmPort > 0 && candidate == runningLlmPort) {
+                            message = getString(R.string.image_api_port_collision, runningLlmPort)
+                            return@launch
+                        }
+                        requestedPort = candidate
+                    }
+                }
+
+                ModelPrefsStore.setImageApiPort(this@ModelManagerActivity, requestedPort, runningLlmPort)
+                portField.setText(requestedPort.toString())
+
+                installed = withContext(Dispatchers.IO) {
+                    ImageLocalApiController.installedImageModels(applicationContext)
+                }
+                if (installed.isEmpty()) {
+                    message = getString(R.string.image_api_model_missing)
+                    return@launch
+                }
+
+                val lanEnabled = ModelPrefsStore.isImageApiLanEnabled(this@ModelManagerActivity)
+                renderImageApi(
+                    ImageLocalApiController.RunningInfo(),
+                    starting = true,
+                    lanEndpoints = emptyList(),
+                    installedModels = installed,
+                )
+                when (
+                    val result = ImageLocalApiController.start(
+                        context = applicationContext,
+                        port = requestedPort,
+                        apiKey = key,
+                        lanEnabled = lanEnabled,
+                    )
+                ) {
+                    is ImageLocalApiController.StartResult.Started -> {
+                        nextInfo = result.info
+                        if (nextInfo.lanEnabled) {
+                            endpoints = withContext(Dispatchers.IO) {
+                                LocalNetworkAddress.findAllLanEndpoints(nextInfo.port)
+                            }
+                        }
+                        if (!isDestroyed && !isFinishing) {
+                            maybeRequestLocalApiNotificationPermission()
+                        }
+                    }
+                    is ImageLocalApiController.StartResult.Failed -> {
+                        nextInfo = ImageLocalApiController.RunningInfo()
+                        message = when (result.reason) {
+                            ImageLocalApiController.FailureReason.INVALID_PORT ->
+                                getString(R.string.local_api_invalid_port)
+                            ImageLocalApiController.FailureReason.PORT_COLLISION ->
+                                getString(
+                                    R.string.image_api_port_collision,
+                                    if (runningLlmPort > 0) runningLlmPort else configuredLlmPort,
+                                )
+                            ImageLocalApiController.FailureReason.NO_INSTALLED_MODEL ->
+                                getString(R.string.image_api_model_missing)
+                            ImageLocalApiController.FailureReason.BIND_FAILED ->
+                                getString(R.string.image_api_start_failed, requestedPort)
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Image API start failed", e)
+                nextInfo = ImageLocalApiController.RunningInfo()
+                message = getString(R.string.image_api_start_failed, requestedPort)
+            } finally {
+                imageApiBusy = false
+                if (!isDestroyed && !isFinishing) {
+                    renderImageApi(nextInfo, message = message, lanEndpoints = endpoints, installedModels = installed)
+                }
+            }
+        }
+    }
+
+    private fun renderImageApi(
+        info: ImageLocalApiController.RunningInfo,
+        message: String? = null,
+        starting: Boolean = false,
+        lanEndpoints: List<LocalNetworkAddress.LanEndpoint> = imageApiLanEndpoints,
+        installedModels: List<ModelInfo> = imageApiInstalledModels,
+    ) {
+        imageApiInfo = info
+        imageApiLanEndpoints = lanEndpoints
+        imageApiInstalledModels = installedModels
+
+        val running = info.running && info.port > 0
+        val lanBound = running && info.lanEnabled
+        val lanIp = lanEndpoints.firstOrNull()?.host
+
+        findViewById<TextView>(R.id.image_api_model).text = when {
+            installedModels.isEmpty() -> getString(R.string.image_api_model_missing)
+            !info.loadedModelId.isNullOrBlank() -> {
+                val loadedName = installedModels.firstOrNull { it.id == info.loadedModelId }?.displayName
+                    ?: info.loadedModelId
+                getString(R.string.image_api_model_loaded, loadedName, installedModels.size)
+            }
+            else -> {
+                val defaultModel = ImageLocalApiController.resolveDefaultImageModelFrom(
+                    applicationContext,
+                    installedModels,
+                ) ?: installedModels.first()
+                getString(R.string.image_api_model_ready, defaultModel.displayName, installedModels.size)
+            }
+        }
+
+        findViewById<MaterialSwitch>(R.id.switch_image_api).apply {
+            val checked = running || starting
+            if (isChecked != checked) {
+                updatingImageApiSwitch = true
+                isChecked = checked
+                updatingImageApiSwitch = false
+            }
+            isEnabled = !imageApiBusy
+        }
+
+        findViewById<MaterialSwitch>(R.id.image_api_lan_switch).apply {
+            val persistedLan = ModelPrefsStore.isImageApiLanEnabled(this@ModelManagerActivity)
+            if (isChecked != persistedLan) {
+                updatingImageApiLanSwitch = true
+                isChecked = persistedLan
+                updatingImageApiLanSwitch = false
+            }
+            isEnabled = !imageApiBusy
+        }
+
+        findViewById<View>(R.id.settings_image_api_dot)?.let { dot ->
+            val dotColor = when {
+                info.busy || starting -> getColor(R.color.primary)
+                running -> getColor(R.color.welcome_chipset_supported)
+                else -> getColor(R.color.settings_dot_inactive)
+            }
+            ViewCompat.setBackgroundTintList(dot, ColorStateList.valueOf(dotColor))
+        }
+
+        findViewById<TextView>(R.id.settings_image_api_state).apply {
+            setText(
+                when {
+                    starting -> R.string.local_api_starting
+                    info.busy -> R.string.image_api_busy
+                    running -> R.string.local_api_running
+                    else -> R.string.local_api_stopped
+                }
+            )
+            val color = when {
+                info.busy -> getColor(R.color.primary)
+                running -> getColor(R.color.welcome_chipset_supported)
+                else -> MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnSurfaceVariant)
+            }
+            setTextColor(color)
+        }
+
+        findViewById<TextView>(R.id.image_api_status).apply {
+            val error = if (starting) null else message
+            isVisible = error != null || running
+            if (isVisible) {
+                text = when {
+                    error != null -> error
+                    lanBound && !lanIp.isNullOrBlank() -> getString(R.string.local_api_scope_lan)
+                    lanBound -> getString(R.string.local_api_scope_lan_no_ip)
+                    else -> getString(R.string.local_api_scope)
+                }
+            }
+            val color = when {
+                error != null -> MaterialColors.getColor(this, com.google.android.material.R.attr.colorError)
+                lanBound -> getColor(R.color.local_api_lan_warning)
+                else -> MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnSurfaceVariant)
+            }
+            setTextColor(color)
+        }
+
+        findViewById<TextView>(R.id.image_api_address).apply {
+            text = when {
+                !running -> ""
+                lanBound && lanEndpoints.isNotEmpty() -> {
+                    val lines = lanEndpoints.map { ep ->
+                        "${ep.kind.shortLabel}: ${ImageApiSnippetBuilder.formatGenerationsUrl(ep.url)}"
+                    } + "${getString(R.string.local_api_loopback_label)}: ${
+                        ImageApiSnippetBuilder.formatGenerationsUrl(LocalNetworkAddress.formatLoopbackEndpoint(info.port))
+                    }"
+                    lines.joinToString("\n")
+                }
+                else -> ImageApiSnippetBuilder.formatGenerationsUrl(
+                    LocalNetworkAddress.formatLoopbackEndpoint(info.port)
+                )
+            }
+            isVisible = running
+        }
+
+        findViewById<TextView>(R.id.image_api_connect_details).apply {
+            if (running) {
+                val portStr = info.port.toString()
+                text = if (lanBound && !lanIp.isNullOrBlank()) {
+                    getString(R.string.image_api_connect_details_lan, lanIp, portStr)
+                } else {
+                    getString(R.string.local_api_connect_details, portStr)
+                }
+            } else {
+                isVisible = false
+            }
+        }
+
+        findViewById<View>(R.id.image_api_port_container).isVisible = !running
+        findViewById<View>(R.id.image_api_key_row).isVisible = !running
+        findViewById<View>(R.id.image_api_copy_address).isVisible = running
+        findViewById<View>(R.id.image_api_copy_curl).isVisible = running
+        findViewById<View>(R.id.image_api_connect_computer).isVisible = running
+    }
+
     private fun setupLocalApiSettings() {
         val panel = findViewById<View>(R.id.settings_local_api_panel)
         val details = findViewById<View>(R.id.local_api_connect_details)
         val portField = findViewById<EditText>(R.id.local_api_port)
+        val keyField = findViewById<EditText>(R.id.local_api_key)
         val lanSwitch = findViewById<MaterialSwitch>(R.id.local_api_lan_switch)
         val thinkingSwitch = findViewById<MaterialSwitch>(R.id.local_api_thinking_switch)
         portField.setText(LlamaEngine.getLocalApiPort(this).toString())
+        keyField.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: android.text.Editable?) {
+                updateLocalApiLanWarningHint()
+            }
+        })
+        updateLocalApiLanWarningHint()
         updatingLocalApiLanSwitch = true
         lanSwitch.isChecked = LlamaEngine.isLocalApiLanEnabled(this)
         updatingLocalApiLanSwitch = false
@@ -443,7 +1017,10 @@ class ModelManagerActivity : AppCompatActivity() {
             return
         }
         localApiBusy = true
+        localApiStartingKey = if (engine.hasActiveLocalApiKey()) "set" else null
         findViewById<View>(R.id.local_api_action).isEnabled = false
+        findViewById<EditText>(R.id.local_api_port).isEnabled = false
+        findViewById<EditText>(R.id.local_api_key).isEnabled = false
         findViewById<MaterialSwitch>(R.id.local_api_lan_switch).isEnabled = false
         findViewById<MaterialSwitch>(R.id.local_api_thinking_switch).isEnabled = false
         val previousPort = localApiPort
@@ -470,6 +1047,7 @@ class ModelManagerActivity : AppCompatActivity() {
                 port = 0
             } finally {
                 localApiBusy = false
+                localApiStartingKey = null
                 if (!isDestroyed && !isFinishing) {
                     renderLocalApi(port, message, bindHost = bindHost, lanEndpoints = lanEndpoints)
                     if (port == 0) {
@@ -488,6 +1066,7 @@ class ModelManagerActivity : AppCompatActivity() {
         lanEndpoints: List<LocalNetworkAddress.LanEndpoint> = localApiLanEndpoints,
     ) {
         localApiPort = port
+        localApiStarting = starting
         localApiBindHost = bindHost
         localApiLanEndpoints = lanEndpoints
         val lanIp = lanEndpoints.firstOrNull()?.host
@@ -569,17 +1148,21 @@ class ModelManagerActivity : AppCompatActivity() {
         }
         findViewById<TextView>(R.id.local_api_connect_details).apply {
             if (running) {
+                val portStr = port.toString()
                 text = if (lanBound && !lanIp.isNullOrBlank()) {
-                    getString(R.string.local_api_connect_details_lan, lanIp, port)
+                    getString(R.string.local_api_connect_details_lan, lanIp, portStr)
                 } else {
-                    getString(R.string.local_api_connect_details, port)
+                    getString(R.string.local_api_connect_details, portStr)
                 }
             } else {
                 isVisible = false
             }
         }
+        val fieldsEditable = !running && !starting && !localApiBusy
         findViewById<View>(R.id.local_api_port_container).isVisible = !running
         findViewById<View>(R.id.local_api_key_container).isVisible = !running
+        findViewById<EditText>(R.id.local_api_port).isEnabled = fieldsEditable
+        findViewById<EditText>(R.id.local_api_key).isEnabled = fieldsEditable
         findViewById<View>(R.id.local_api_connect_computer).isVisible = running
         findViewById<View>(R.id.local_api_copy_address).isVisible = running
         findViewById<View>(R.id.local_api_copy_config).isVisible = running
@@ -587,6 +1170,21 @@ class ModelManagerActivity : AppCompatActivity() {
             setText(if (running) R.string.local_api_stop else R.string.local_api_start)
             isEnabled = !localApiBusy
         }
+        updateLocalApiLanWarningHint(running = running, starting = starting)
+    }
+
+    private fun updateLocalApiLanWarningHint(
+        running: Boolean = localApiPort > 0,
+        starting: Boolean = localApiStarting,
+    ) {
+        val warningView = findViewById<TextView?>(R.id.local_api_lan_warning) ?: return
+        val activeKey = when {
+            starting -> localApiStartingKey
+            running -> if (engine.hasActiveLocalApiKey()) "set" else null
+            else -> findViewById<EditText?>(R.id.local_api_key)?.text?.toString()
+        }
+        val hint = SettingsHintPolicy.resolveLocalApiLanWarning(activeKey)
+        warningView.setText(SettingsHintPolicy.stringRes(hint))
     }
 
     private fun toggleLocalApi() {
@@ -596,7 +1194,10 @@ class ModelManagerActivity : AppCompatActivity() {
         val keyField = findViewById<EditText>(R.id.local_api_key)
         val portInput = portField.text.toString()
         val key = keyField.text.toString()
+        localApiStartingKey = key.trim().takeIf { it.isNotEmpty() }
         ViewCompat.getWindowInsetsController(keyField)?.hide(WindowInsetsCompat.Type.ime())
+        portField.isEnabled = false
+        keyField.isEnabled = false
         findViewById<View>(R.id.local_api_action).isEnabled = false
         findViewById<MaterialSwitch>(R.id.local_api_lan_switch).isEnabled = false
         findViewById<MaterialSwitch>(R.id.local_api_thinking_switch).isEnabled = false
@@ -618,6 +1219,18 @@ class ModelManagerActivity : AppCompatActivity() {
                 val parsedPort = LlamaEngine.parseValidLocalApiPort(portInput)
                 if (parsedPort == null) {
                     message = getString(R.string.local_api_invalid_port)
+                    return@launch
+                }
+                val runningImageInfo = ImageLocalApiController.runningInfoFlow.value
+                val runningImagePort = if (runningImageInfo.running) runningImageInfo.port else 0
+                val configuredImagePort = ModelPrefsStore.getImageApiPort(this@ModelManagerActivity)
+                val conflictPort = ModelPrefsStore.llmPortConflictsWithImageApi(
+                    candidateLlmPort = parsedPort,
+                    configuredImagePort = configuredImagePort,
+                    runningImagePort = runningImagePort,
+                )
+                if (conflictPort != null) {
+                    message = getString(R.string.local_api_port_collision, conflictPort)
                     return@launch
                 }
                 requestedPort = parsedPort
@@ -661,6 +1274,7 @@ class ModelManagerActivity : AppCompatActivity() {
                 if (port < 0) port = 0
             } finally {
                 localApiBusy = false
+                localApiStartingKey = null
                 if (!isDestroyed && !isFinishing) {
                     renderLocalApi(port, message, bindHost = bindHost, lanEndpoints = lanEndpoints)
                     if (port == 0) {
@@ -707,17 +1321,22 @@ class ModelManagerActivity : AppCompatActivity() {
         val npuSupported = LlamaEngine.isBackendProbed() && LlamaEngine.getActiveBackend().isHexagonNpu
         toolSwitch.isEnabled = npuSupported
         toolSwitch.isChecked = LlamaEngine.isImageToolEnabled(this)
+        findViewById<TextView?>(R.id.tv_image_tool_description)?.setText(
+            SettingsHintPolicy.stringRes(SettingsHintPolicy.resolveImageToolHint(npuSupported))
+        )
     }
 
     private fun updateImageModeAvailability() {
         val probed = LlamaEngine.isBackendProbed()
         val npuSupported = probed && LlamaEngine.getActiveBackend().isHexagonNpu
         val toggle = findViewById<MaterialButtonToggleGroup>(R.id.toggle_config_mode)
-        findViewById<View>(R.id.container_config_mode).visibility = if (npuSupported) View.VISIBLE else View.GONE
-        toggle.visibility = if (npuSupported) View.VISIBLE else View.GONE
+        findViewById<View>(R.id.container_config_mode).visibility = if (probed) View.VISIBLE else View.GONE
+        toggle.visibility = if (probed) View.VISIBLE else View.GONE
+        findViewById<View>(R.id.btn_mode_image).alpha = if (npuSupported) 1f else 0.45f
         if (probed && !restoredStoredImageMode) {
             restoredStoredImageMode = true
-            if (npuSupported && !userToggledMode && readStoredMode() && !imageMode) {
+            val wantImageTab = intent.getBooleanExtra(EXTRA_OPEN_IMAGE_TAB, false) || readStoredMode()
+            if (npuSupported && !userToggledMode && wantImageTab && !imageMode) {
                 imageMode = true
                 toggle.check(R.id.btn_mode_image)
                 applyMode(persist = false)
@@ -1324,15 +1943,46 @@ class ModelManagerActivity : AppCompatActivity() {
         }
     }
 
+    private fun setupVisionResolution() {
+        val valueView = findViewById<TextView>(R.id.tv_vision_res_value)
+        val hintView = findViewById<TextView>(R.id.tv_vision_res_hint)
+        val presetButtons: List<Pair<VisionResolutionPreset, MaterialButton>> = listOf(
+            VisionResolutionPreset.FAST to findViewById(R.id.btn_vision_res_256),
+            VisionResolutionPreset.BALANCED to findViewById(R.id.btn_vision_res_512),
+            VisionResolutionPreset.HIGH_RES to findViewById(R.id.btn_vision_res_1024),
+        )
+
+        fun renderPreset(activePreset: VisionResolutionPreset) {
+            valueView.text = VisionResolutionPreset.formatValueLabel(this, activePreset)
+            hintView.setText(VisionResolutionPreset.hintResId(activePreset))
+            for ((preset, button) in presetButtons) {
+                styleContextPresetButton(button, preset == activePreset)
+            }
+        }
+
+        renderPreset(LlamaEngine.getVisionResolutionPreset(this))
+        for ((preset, button) in presetButtons) {
+            button.setOnClickListener {
+                val applied = LlamaEngine.setVisionResolutionPreset(this, preset)
+                renderPreset(applied)
+            }
+        }
+    }
+
     private fun setupImageScale() {
-        sliderImageScale.value = LlamaEngine.getImageScaleFactor(this)
-        tvImageScaleValue.text = getString(R.string.image_scale_value, sliderImageScale.value)
+        refreshImageScale()
         sliderImageScale.addOnChangeListener { _, value, fromUser ->
             tvImageScaleValue.text = getString(R.string.image_scale_value, value)
             if (fromUser) {
                 LlamaEngine.setImageScaleFactorPref(this, value)
             }
         }
+    }
+
+    private fun refreshImageScale() {
+        val factor = LlamaEngine.getImageScaleFactor(this)
+        sliderImageScale.value = factor
+        tvImageScaleValue.text = getString(R.string.image_scale_value, factor)
     }
 
     private fun setupMemoryBudget() {
@@ -1909,6 +2559,7 @@ class ModelManagerActivity : AppCompatActivity() {
             }
         }
         updateMemoryBudgetVisibility()
+        refreshImageScale()
         refreshImageParameters()
         val notice = if (modelAdapter.stateOf(model.id) == ModelRowState.READY ||
             modelAdapter.stateOf(model.id) == ModelRowState.UPDATE_AVAILABLE
@@ -2116,6 +2767,8 @@ class ModelManagerActivity : AppCompatActivity() {
         refreshImageParameters()
         if (!imageMode) {
             refreshKvSnapshotStats()
+        } else {
+            refreshImageApi()
         }
     }
 
@@ -2171,10 +2824,13 @@ class ModelManagerActivity : AppCompatActivity() {
         cfg.valueFrom = 1.0f
         cfg.valueTo = 10.0f
         cfg.stepSize = 0.1f
-        cfg.value = LlamaEngine.getImageGenCfg(this)
-        cfgLabel.text = formatCfg(LlamaEngine.getImageGenCfg(this))
+        val initialCfg = LlamaEngine.getImageGenCfg(this)
+        cfg.value = initialCfg
+        cfgLabel.text = formatCfg(initialCfg)
+        updateNegativePromptHint(initialCfg)
         cfg.addOnChangeListener { _, value, fromUser ->
             cfgLabel.text = formatCfg(value)
+            updateNegativePromptHint(value)
             if (fromUser) LlamaEngine.setImageGenCfg(this, value)
         }
 
@@ -2238,6 +2894,9 @@ class ModelManagerActivity : AppCompatActivity() {
         val npuSupported = LlamaEngine.getActiveBackend().isHexagonNpu
         toolSwitch.isEnabled = npuSupported
         toolSwitch.isChecked = LlamaEngine.isImageToolEnabled(this)
+        findViewById<TextView?>(R.id.tv_image_tool_description)?.setText(
+            SettingsHintPolicy.stringRes(SettingsHintPolicy.resolveImageToolHint(npuSupported))
+        )
         toolSwitch.setOnCheckedChangeListener { _, enabled ->
             LlamaEngine.setImageToolEnabled(this, enabled)
         }
@@ -2245,10 +2904,11 @@ class ModelManagerActivity : AppCompatActivity() {
         findViewById<MaterialButton>(R.id.btn_image_reset).setOnClickListener {
             LlamaEngine.setImageGenWidth(this, LlamaEngine.DEFAULT_IMAGE_GEN_SIDE)
             LlamaEngine.setImageGenHeight(this, LlamaEngine.DEFAULT_IMAGE_GEN_SIDE)
-            // Reset means "back to what this checkpoint was trained for", which
-            // is 4 steps for the distill DiT and 8 for the turbo one.
+            // Reset clears per-model steps & CFG overrides so each checkpoint
+            // returns to its own trained defaults (e.g. 4 steps / CFG 1.0 for
+            // MOSS FP16, 8 steps / CFG 1.0 for MOSS Q4, 28 steps / CFG 4.0 for
+            // Krea 2 Raw).
             LlamaEngine.resetImageGenSteps(this)
-            LlamaEngine.setImageGenCfg(this, LlamaEngine.DEFAULT_IMAGE_GEN_CFG)
             LlamaEngine.setImageNegativePrompt(this, "")
             LlamaEngine.setImageGenSeed(this, LlamaEngine.RANDOM_IMAGE_SEED)
             refreshImageParameters()
@@ -2283,6 +2943,7 @@ class ModelManagerActivity : AppCompatActivity() {
         findViewById<TextView>(R.id.tv_image_cfg_value).text = formatCfg(cfg)
         findViewById<Slider>(R.id.slider_image_steps).value = LlamaEngine.getImageGenSteps(this).toFloat()
         findViewById<Slider>(R.id.slider_image_cfg).value = cfg
+        updateNegativePromptHint(cfg)
         // Only rewrite the field when it would actually change, so refreshing
         // (e.g. after a reset) does not jump the caret around.
         val seedValue = LlamaEngine.getImageGenSeed(this)
@@ -2298,6 +2959,11 @@ class ModelManagerActivity : AppCompatActivity() {
         updateImageSizeLabel()
     }
 
+    private fun updateNegativePromptHint(cfg: Float) {
+        val hintView = findViewById<TextView?>(R.id.tv_image_negative_hint) ?: return
+        hintView.setText(SettingsHintPolicy.stringRes(SettingsHintPolicy.resolveNegativePromptHint(cfg)))
+    }
+
     private fun updateImageSizeLabel() {
         val w = sliderImageWidth?.value?.let { snapSide(it) } ?: LlamaEngine.getImageGenWidth(this)
         val h = sliderImageHeight?.value?.let { snapSide(it) } ?: LlamaEngine.getImageGenHeight(this)
@@ -2305,6 +2971,9 @@ class ModelManagerActivity : AppCompatActivity() {
             getString(R.string.image_param_size_value, w, h)
         findViewById<TextView>(R.id.tv_image_width_value).text = w.toString()
         findViewById<TextView>(R.id.tv_image_height_value).text = h.toString()
+        findViewById<TextView?>(R.id.tv_image_size_hint)?.setText(
+            SettingsHintPolicy.stringRes(SettingsHintPolicy.resolveImageCanvasHint(w, h))
+        )
     }
 
     private fun snapSide(value: Float): Int {
@@ -2498,7 +3167,11 @@ class ModelManagerActivity : AppCompatActivity() {
                             refreshStates()
                             Toast.makeText(
                                 this@ModelManagerActivity,
-                                getString(R.string.download_failed, status.message),
+                                AppErrorFormatter.formatDownloadFailure(
+                                    context = this@ModelManagerActivity,
+                                    error = status.error,
+                                    fallbackMessage = status.message,
+                                ),
                                 Toast.LENGTH_LONG
                             ).show()
                             ModelDownloadController.acknowledge()
@@ -2571,6 +3244,19 @@ class ModelManagerActivity : AppCompatActivity() {
                     pendingDownloadModelId = resolved.id
                     downloadNotificationPrompt.request()
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Download preflight failed for ${model.id}", e)
+                if (!isDestroyed && !isFinishing) {
+                    val msg = AppErrorFormatter.formatThrowable(
+                        context = this@ModelManagerActivity,
+                        throwable = e,
+                        fallbackRes = R.string.error_backend_preflight_failed,
+                        includeDetail = false,
+                    )
+                    Toast.makeText(this@ModelManagerActivity, msg, Toast.LENGTH_LONG).show()
+                }
             } finally {
                 downloadPreflightInProgress = false
             }
@@ -2599,7 +3285,23 @@ class ModelManagerActivity : AppCompatActivity() {
 
     private fun startDownloadForModel(modelId: String, knownHasUpdate: Boolean? = null) {
         lifecycleScope.launch {
-            LlamaEngine.awaitBackendProbed()
+            try {
+                LlamaEngine.awaitBackendProbed()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Download start preflight failed for $modelId", e)
+                if (!isDestroyed && !isFinishing) {
+                    val msg = AppErrorFormatter.formatThrowable(
+                        context = this@ModelManagerActivity,
+                        throwable = e,
+                        fallbackRes = R.string.error_backend_preflight_failed,
+                        includeDetail = false,
+                    )
+                    Toast.makeText(this@ModelManagerActivity, msg, Toast.LENGTH_LONG).show()
+                }
+                return@launch
+            }
             val model = ModelInfo.findModelFor(modelId, LlamaEngine.getActiveBackend())
                 ?: return@launch
             val hasUpdate = knownHasUpdate ?: withContext(Dispatchers.IO) {
@@ -2644,6 +3346,15 @@ class ModelManagerActivity : AppCompatActivity() {
             if (LlamaEngine.loadedModelId == model.id && engine.state.value is LlamaState.ModelReady) {
                 runCatching { engine.unloadModel() }
             }
+            if (model.isImage) {
+                try {
+                    ImageLocalApiController.onImageModelDeleting(applicationContext, model.id)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "Image API pre-delete cleanup failed: ${e.message}")
+                }
+            }
             val dir = File(LlamaEngine.modelDirFor(applicationContext, model))
             // Two independent steps, never short-circuited: the ownership
             // records in shared/ must be released even when the model's own
@@ -2654,6 +3365,15 @@ class ModelManagerActivity : AppCompatActivity() {
             ModelStorage.invalidateDigestCacheUnder(applicationContext, dir)
             val releasedExtras = releaseOwnedExtras(model)
             val deleted = deletedDir || releasedExtras
+            if (model.isImage) {
+                try {
+                    ImageLocalApiController.onImageModelDeleted(applicationContext, model.id)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "Image API post-delete cleanup failed: ${e.message}")
+                }
+            }
             val stillPresent = ModelStorage.hasAnyLocalFiles(applicationContext, model)
             if (model.retired && !stillPresent) {
                 val storedId = ModelPrefsStore.prefs(applicationContext)
@@ -2670,6 +3390,7 @@ class ModelManagerActivity : AppCompatActivity() {
                 if (paused?.modelId == model.id) ModelDownloadController.acknowledge()
                 updateMemoryBudgetVisibility()
                 refreshLocalApi()
+                refreshImageApi()
                 refreshStates()
                 val messageRes = if (deleted) R.string.model_files_deleted else R.string.toast_no_files_to_delete
                 Toast.makeText(this@ModelManagerActivity, messageRes, Toast.LENGTH_SHORT).show()
@@ -2688,18 +3409,23 @@ class ModelManagerActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (localeSync.syncOnResume(this)) return
         // Keep the loaded model on standalone thresholds while Model Manager is
         // foregrounded in full-screen, or co-resident when in split/multi-window.
         val multiWindow = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInMultiWindowMode
         engine.updateElasticCoResidency(multiWindow)
         engine.refreshLocalApiForegroundService(force = false)
+        ImageLocalApiController.refreshForegroundService(applicationContext)
         // Selection may have changed on the home page.
         modelAdapter.updateSelection(selectedModelForMode()?.id ?: "")
         updateMemoryBudgetVisibility()
+        refreshImageScale()
+        refreshImageParameters()
         refreshKvSnapshotStats()
         if (findViewById<View>(R.id.settings_local_api_panel).isVisible || localApiPort > 0) {
             refreshLocalApi()
         }
+        refreshImageApi()
         refreshStates()
     }
 
@@ -2731,6 +3457,8 @@ class ModelManagerActivity : AppCompatActivity() {
         orphanedStorageDialog = null
         localApiConfigDialog?.dismiss()
         localApiConfigDialog = null
+        imageApiKeyDialog?.dismiss()
+        imageApiKeyDialog = null
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         super.onDestroy()
     }
@@ -2750,6 +3478,7 @@ class ModelManagerActivity : AppCompatActivity() {
             return fresh to fresh.hasCachedSnapshots
         }
         private val TAG = ModelManagerActivity::class.java.simpleName
+        const val EXTRA_OPEN_IMAGE_TAB = "open_image_tab"
         private const val KEY_CONFIG_MODE_IMAGE = "config_mode_image"
         private const val KEY_PENDING_DOWNLOAD_MODEL_ID = "pending_download_model_id"
     }

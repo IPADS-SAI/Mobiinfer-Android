@@ -179,7 +179,8 @@ struct sha256_ctx {
 constexpr char     k_index_filename[]     = "index.bin";
 constexpr char     k_index_tmp_filename[] = "index.bin.tmp";
 constexpr char     k_index_magic[8]       = { 'M', 'K', 'V', 'S', 'I', 'D', 'X', '1' };
-constexpr uint32_t k_index_version        = 1u;
+constexpr uint32_t k_index_version_v1     = 1u;
+constexpr uint32_t k_index_version        = 2u;
 constexpr uint32_t k_max_index_entries    = 4096u;
 constexpr uint32_t k_state_seq_magic      = 0x67677371u; // matches LLAMA_STATE_SEQ_MAGIC
 constexpr uint32_t k_state_seq_version    = 2u;          // matches LLAMA_STATE_SEQ_VERSION
@@ -276,6 +277,14 @@ std::string llama_kv_snapshot_store::snapshot_filename_for_key(const std::string
 
 std::string llama_kv_snapshot_store::stage_filename_for_key(const std::string & key) {
     return "snap_" + key + ".stage.tmp";
+}
+
+std::string llama_kv_snapshot_store::draft_snapshot_filename_for_key(const std::string & key) {
+    return "snap_" + key + ".dft.bin";
+}
+
+std::string llama_kv_snapshot_store::draft_stage_filename_for_key(const std::string & key) {
+    return "snap_" + key + ".dft.stage.tmp";
 }
 
 llama_kv_snapshot_context_spec llama_kv_snapshot_store::make_spec(
@@ -393,13 +402,25 @@ bool llama_kv_snapshot_store::resolve_safe_child_locked(const std::string & file
         has_suffix(filename, ".bin")) {
         is_snap = is_valid_hex_key(filename.substr(5, 64));
     }
+    bool is_dft_snap = false;
+    if (filename.size() == 5u + 64u + 8u &&
+        filename.compare(0, 5, "snap_") == 0 &&
+        has_suffix(filename, ".dft.bin")) {
+        is_dft_snap = is_valid_hex_key(filename.substr(5, 64));
+    }
     bool is_stage = false;
     if (filename.size() == 5u + 64u + 10u &&
         filename.compare(0, 5, "snap_") == 0 &&
         has_suffix(filename, ".stage.tmp")) {
         is_stage = is_valid_hex_key(filename.substr(5, 64));
     }
-    if (!is_index && !is_snap && !is_stage) {
+    bool is_dft_stage = false;
+    if (filename.size() == 5u + 64u + 14u &&
+        filename.compare(0, 5, "snap_") == 0 &&
+        has_suffix(filename, ".dft.stage.tmp")) {
+        is_dft_stage = is_valid_hex_key(filename.substr(5, 64));
+    }
+    if (!is_index && !is_snap && !is_dft_snap && !is_stage && !is_dft_stage) {
         return false;
     }
 
@@ -585,7 +606,7 @@ bool llama_kv_snapshot_store::load_index_locked() {
     uint32_t ver = 0, count = 0;
     if (!read_u32(raw.data(), raw.size(), off, ver) ||
         !read_u32(raw.data(), raw.size(), off, count) ||
-        ver != k_index_version || count > k_max_index_entries) {
+        (ver != k_index_version_v1 && ver != k_index_version) || count > k_max_index_entries) {
         LLAMA_LOG_WARN("%s: invalid index.bin header (ver=%u count=%u), resetting index\n", __func__, ver, count);
         std::error_code ec;
         std::filesystem::remove(idx_path, ec);
@@ -607,15 +628,30 @@ bool llama_kv_snapshot_store::load_index_locked() {
     }
 
     off = k_hdr_size;
-    // Each entry: key(64) + spec_hash(64) + n_ctx(4) + type_k(4) + type_v(4) + n_tokens(4)
-    //             + size_bytes(8) + created_ms(8) + last_used_ms(8) = 168 bytes.
-    constexpr size_t k_rec_size = 64u + 64u + 4u * 4u + 8u * 3u;
-    if (raw.size() != k_hdr_size + (size_t) count * k_rec_size) {
+    // v1 entry: key(64) + spec_hash(64) + n_ctx(4) + type_k(4) + type_v(4) + n_tokens(4)
+    //           + size_bytes(8) + created_ms(8) + last_used_ms(8) = 168 bytes.
+    // v2 entry: v1 + dft_spec_hash(64) + dft_n_ctx(4) + dft_type_k(4) + dft_type_v(4)
+    //           + dft_size_bytes(8) = 252 bytes.
+    constexpr size_t k_rec_size_v1 = 64u + 64u + 4u * 4u + 8u * 3u;
+    constexpr size_t k_rec_size_v2 = k_rec_size_v1 + 64u + 4u * 3u + 8u;
+    const size_t rec_size = (ver == k_index_version_v1) ? k_rec_size_v1 : k_rec_size_v2;
+    if (raw.size() != k_hdr_size + (size_t) count * rec_size) {
         LLAMA_LOG_WARN("%s: index.bin truncated/trailing bytes, resetting index\n", __func__);
         std::error_code ec;
         std::filesystem::remove(idx_path, ec);
         return false;
     }
+
+    auto remove_contained_file = [](const std::string & path) {
+        if (path.empty()) {
+            return;
+        }
+        std::error_code ec;
+        const auto st = std::filesystem::symlink_status(path, ec);
+        if (!ec && std::filesystem::exists(st) && !std::filesystem::is_symlink(st) && std::filesystem::is_regular_file(st)) {
+            std::filesystem::remove(path, ec);
+        }
+    };
 
     for (uint32_t i = 0; i < count; ++i) {
         entry_record rec;
@@ -637,25 +673,52 @@ bool llama_kv_snapshot_store::load_index_locked() {
         rec.type_k = (ggml_type) tk;
         rec.type_v = (ggml_type) tv;
 
+        if (ver >= k_index_version) {
+            rec.dft_spec_hash.assign(reinterpret_cast<const char *>(raw.data() + off), 64u);
+            off += 64u;
+            uint32_t dtk = 0, dtv = 0;
+            if (!read_u32(raw.data(), raw.size(), off, rec.dft_n_ctx) ||
+                !read_u32(raw.data(), raw.size(), off, dtk) ||
+                !read_u32(raw.data(), raw.size(), off, dtv) ||
+                !read_u64(raw.data(), raw.size(), off, rec.dft_size_bytes)) {
+                break;
+            }
+            rec.dft_type_k = (ggml_type) dtk;
+            rec.dft_type_v = (ggml_type) dtv;
+            if (rec.dft_size_bytes == 0) {
+                rec.dft_spec_hash.clear();
+                rec.dft_n_ctx = 0;
+            }
+        }
+
         if (!is_valid_hex_key(rec.key) || !is_valid_hex_key(rec.spec_hash) || rec.size_bytes == 0) {
             corrupt_removed_++;
             continue;
         }
-
-        // Reconcile against disk: must be a regular contained non-symlink file matching exact byte size.
-        std::string snap_path;
-        uint64_t disk_size = 0;
-        if (!resolve_safe_child_locked(snapshot_filename_for_key(rec.key), snap_path) ||
-            !verify_regular_contained_file_locked(snap_path, &disk_size) ||
-            disk_size != rec.size_bytes) {
+        if (rec.dft_size_bytes > 0 && (!is_valid_hex_key(rec.dft_spec_hash) || rec.dft_n_ctx == 0)) {
             corrupt_removed_++;
-            if (!snap_path.empty()) {
-                std::error_code ec;
-                const auto st = std::filesystem::symlink_status(snap_path, ec);
-                if (!ec && std::filesystem::exists(st) && !std::filesystem::is_symlink(st) && std::filesystem::is_regular_file(st)) {
-                    std::filesystem::remove(snap_path, ec);
-                }
+            continue;
+        }
+
+        // Reconcile against disk: must be regular contained non-symlink file(s) matching exact byte sizes.
+        std::string snap_path, dft_path;
+        uint64_t disk_size = 0;
+        bool disk_ok = resolve_safe_child_locked(snapshot_filename_for_key(rec.key), snap_path) &&
+                       verify_regular_contained_file_locked(snap_path, &disk_size) &&
+                       disk_size == rec.size_bytes;
+        if (disk_ok && rec.dft_size_bytes > 0) {
+            uint64_t dft_disk_size = 0;
+            disk_ok = resolve_safe_child_locked(draft_snapshot_filename_for_key(rec.key), dft_path) &&
+                      verify_regular_contained_file_locked(dft_path, &dft_disk_size) &&
+                      dft_disk_size == rec.dft_size_bytes;
+        }
+        if (!disk_ok) {
+            corrupt_removed_++;
+            remove_contained_file(snap_path);
+            if (dft_path.empty()) {
+                (void) resolve_safe_child_locked(draft_snapshot_filename_for_key(rec.key), dft_path);
             }
+            remove_contained_file(dft_path);
             continue;
         }
 
@@ -663,7 +726,7 @@ bool llama_kv_snapshot_store::load_index_locked() {
             last_ts_ms_ = rec.last_used_epoch_ms;
         }
         if (entries_.find(rec.key) == entries_.end()) {
-            total_bytes_ = sat_add_u64(total_bytes_, rec.size_bytes);
+            total_bytes_ = sat_add_u64(total_bytes_, rec.total_bytes());
             entries_.emplace(rec.key, std::move(rec));
         }
     }
@@ -694,7 +757,8 @@ bool llama_kv_snapshot_store::persist_index_locked() const {
     });
 
     std::vector<uint8_t> body;
-    body.reserve(ordered.size() * 168u);
+    body.reserve(ordered.size() * 252u);
+    static const std::string k_empty_hash(64u, '0');
     for (const entry_record * rec : ordered) {
         body.insert(body.end(), rec->key.begin(), rec->key.end());
         body.insert(body.end(), rec->spec_hash.begin(), rec->spec_hash.end());
@@ -705,6 +769,14 @@ bool llama_kv_snapshot_store::persist_index_locked() const {
         append_u64(body, rec->size_bytes);
         append_u64(body, rec->created_epoch_ms);
         append_u64(body, rec->last_used_epoch_ms);
+        const std::string & dhash = (rec->dft_size_bytes > 0 && rec->dft_spec_hash.size() == 64u)
+            ? rec->dft_spec_hash
+            : k_empty_hash;
+        body.insert(body.end(), dhash.begin(), dhash.end());
+        append_u32(body, rec->dft_size_bytes > 0 ? rec->dft_n_ctx : 0u);
+        append_u32(body, rec->dft_size_bytes > 0 ? (uint32_t) rec->dft_type_k : (uint32_t) GGML_TYPE_F16);
+        append_u32(body, rec->dft_size_bytes > 0 ? (uint32_t) rec->dft_type_v : (uint32_t) GGML_TYPE_F16);
+        append_u64(body, rec->dft_size_bytes);
     }
 
     std::vector<uint8_t> header;
@@ -778,6 +850,14 @@ void llama_kv_snapshot_store::sweep_orphans_locked() {
             if (!is_valid_hex_key(key) || entries_.find(key) == entries_.end()) {
                 fs::remove(p, entry_ec);
             }
+        } else if (name.size() == 5u + 64u + 8u &&
+            name.compare(0, 5, "snap_") == 0 &&
+            has_suffix(name, ".dft.bin")) {
+            const std::string key = name.substr(5, 64);
+            const auto it_e = is_valid_hex_key(key) ? entries_.find(key) : entries_.end();
+            if (it_e == entries_.end() || it_e->second.dft_size_bytes == 0) {
+                fs::remove(p, entry_ec);
+            }
         }
     }
 }
@@ -785,8 +865,9 @@ void llama_kv_snapshot_store::sweep_orphans_locked() {
 void llama_kv_snapshot_store::remove_entry_and_file_locked(const std::string & key, bool count_as_corrupt) {
     auto it = entries_.find(key);
     if (it != entries_.end()) {
-        if (total_bytes_ >= it->second.size_bytes) {
-            total_bytes_ -= it->second.size_bytes;
+        const uint64_t entry_bytes = it->second.total_bytes();
+        if (total_bytes_ >= entry_bytes) {
+            total_bytes_ -= entry_bytes;
         } else {
             total_bytes_ = 0;
         }
@@ -796,14 +877,18 @@ void llama_kv_snapshot_store::remove_entry_and_file_locked(const std::string & k
         corrupt_removed_++;
     }
 
-    std::string snap_path;
-    if (resolve_safe_child_locked(snapshot_filename_for_key(key), snap_path)) {
-        std::error_code ec;
-        const auto st = std::filesystem::symlink_status(snap_path, ec);
-        if (!ec && std::filesystem::exists(st) && !std::filesystem::is_symlink(st) && std::filesystem::is_regular_file(st)) {
-            std::filesystem::remove(snap_path, ec);
+    auto remove_file_if_contained = [&](const std::string & filename) {
+        std::string full_path;
+        if (resolve_safe_child_locked(filename, full_path)) {
+            std::error_code ec;
+            const auto st = std::filesystem::symlink_status(full_path, ec);
+            if (!ec && std::filesystem::exists(st) && !std::filesystem::is_symlink(st) && std::filesystem::is_regular_file(st)) {
+                std::filesystem::remove(full_path, ec);
+            }
         }
-    }
+    };
+    remove_file_if_contained(snapshot_filename_for_key(key));
+    remove_file_if_contained(draft_snapshot_filename_for_key(key));
 }
 
 size_t llama_kv_snapshot_store::evict_to_budget_locked(
@@ -853,7 +938,9 @@ size_t llama_kv_snapshot_store::evict_to_budget_locked(
 
 bool llama_kv_snapshot_store::has_snapshot(
         const std::string                    & key,
-        const llama_kv_snapshot_context_spec & spec) const {
+        const llama_kv_snapshot_context_spec & spec,
+        const llama_kv_snapshot_context_spec * dft_spec,
+        bool                                   require_draft) const {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!open_ || !is_valid_hex_key(key)) {
         return false;
@@ -871,9 +958,31 @@ bool llama_kv_snapshot_store::has_snapshot(
     }
     std::string snap_path;
     uint64_t disk_size = 0;
-    return resolve_safe_child_locked(snapshot_filename_for_key(key), snap_path) &&
-           verify_regular_contained_file_locked(snap_path, &disk_size) &&
-           disk_size == rec.size_bytes;
+    if (!resolve_safe_child_locked(snapshot_filename_for_key(key), snap_path) ||
+        !verify_regular_contained_file_locked(snap_path, &disk_size) ||
+        disk_size != rec.size_bytes) {
+        return false;
+    }
+    if (require_draft) {
+        if (dft_spec == nullptr || dft_spec->model_fingerprint.empty() || dft_spec->n_ctx == 0) {
+            return false;
+        }
+        if (rec.dft_size_bytes == 0 ||
+            rec.dft_spec_hash != compute_spec_hash(*dft_spec) ||
+            rec.dft_n_ctx     != dft_spec->n_ctx ||
+            rec.dft_type_k    != dft_spec->type_k ||
+            rec.dft_type_v    != dft_spec->type_v) {
+            return false;
+        }
+        std::string dft_path;
+        uint64_t dft_disk_size = 0;
+        if (!resolve_safe_child_locked(draft_snapshot_filename_for_key(key), dft_path) ||
+            !verify_regular_contained_file_locked(dft_path, &dft_disk_size) ||
+            dft_disk_size != rec.dft_size_bytes) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool llama_kv_snapshot_store::save_session_snapshot(
@@ -883,7 +992,13 @@ bool llama_kv_snapshot_store::save_session_snapshot(
         size_t                                 n_tokens,
         const llama_kv_snapshot_context_spec & spec,
         std::string                          * out_key,
-        uint64_t                             * out_bytes) {
+        uint64_t                             * out_bytes,
+        llama_context                        * ctx_dft,
+        const llama_kv_snapshot_context_spec * dft_spec,
+        uint64_t                             * out_dft_bytes) {
+    if (out_dft_bytes != nullptr) {
+        *out_dft_bytes = 0;
+    }
     if (ctx == nullptr || (n_tokens > 0 && tokens == nullptr) || spec.model_fingerprint.empty() || spec.n_ctx == 0) {
         return false;
     }
@@ -899,6 +1014,29 @@ bool llama_kv_snapshot_store::save_session_snapshot(
         return false;
     }
 
+    bool save_dft = false;
+    std::string dft_spec_hash;
+    if (ctx_dft != nullptr) {
+        if (dft_spec == nullptr || dft_spec->model_fingerprint.empty() || dft_spec->n_ctx == 0) {
+            LLAMA_LOG_WARN("%s: invalid draft spec for ctx_dft\n", __func__);
+            return false;
+        }
+        if (ctx_dft->n_ctx() != dft_spec->n_ctx) {
+            LLAMA_LOG_WARN("%s: draft spec n_ctx (%u) != draft context n_ctx (%u)\n",
+                           __func__, dft_spec->n_ctx, ctx_dft->n_ctx());
+            return false;
+        }
+        if (!llama_context_kv_ensure_resident(ctx_dft)) {
+            LLAMA_LOG_WARN("%s: failed to ensure resident draft KV before snapshot save\n", __func__);
+            return false;
+        }
+        const llama_memory_t dft_mem = llama_get_memory(ctx_dft);
+        if (dft_mem != nullptr && llama_memory_seq_pos_max(dft_mem, seq_id) >= 0) {
+            save_dft = true;
+            dft_spec_hash = compute_spec_hash(*dft_spec);
+        }
+    }
+
     const std::string spec_hash = compute_spec_hash(spec);
     const std::string key       = compute_key(spec, tokens, n_tokens);
 
@@ -907,18 +1045,25 @@ bool llama_kv_snapshot_store::save_session_snapshot(
         return false;
     }
 
-    std::string snap_path, stage_path;
+    std::string snap_path, stage_path, dft_path, dft_stage_path;
     if (!resolve_safe_child_locked(snapshot_filename_for_key(key), snap_path) ||
-        !resolve_safe_child_locked(stage_filename_for_key(key), stage_path)) {
+        !resolve_safe_child_locked(stage_filename_for_key(key), stage_path) ||
+        !resolve_safe_child_locked(draft_snapshot_filename_for_key(key), dft_path) ||
+        !resolve_safe_child_locked(draft_stage_filename_for_key(key), dft_stage_path)) {
         return false;
     }
 
     // Guard against symlinked or non-regular staging / .tmp paths before any write.
-    const std::string stage_inner_tmp = stage_path + ".tmp";
-    const std::string snap_inner_tmp  = snap_path + ".tmp";
+    const std::string stage_inner_tmp     = stage_path + ".tmp";
+    const std::string snap_inner_tmp      = snap_path + ".tmp";
+    const std::string dft_stage_inner_tmp = dft_stage_path + ".tmp";
+    const std::string dft_snap_inner_tmp  = dft_path + ".tmp";
     if (!prepare_safe_tmp_path_locked(stage_path) ||
         !prepare_safe_tmp_path_locked(stage_inner_tmp) ||
-        !prepare_safe_tmp_path_locked(snap_inner_tmp)) {
+        !prepare_safe_tmp_path_locked(snap_inner_tmp) ||
+        !prepare_safe_tmp_path_locked(dft_stage_path) ||
+        !prepare_safe_tmp_path_locked(dft_stage_inner_tmp) ||
+        !prepare_safe_tmp_path_locked(dft_snap_inner_tmp)) {
         LLAMA_LOG_ERROR("%s: unsafe staging/tmp path (symlink or non-regular) for key %s\n", __func__, key.c_str());
         return false;
     }
@@ -931,21 +1076,41 @@ bool llama_kv_snapshot_store::save_session_snapshot(
     }
     const uint64_t tok_bytes = (uint64_t) n_tokens * sizeof(llama_token);
     const uint64_t est_bytes = sat_add_u64((uint64_t) state_bytes, sat_add_u64(12ULL, tok_bytes));
-    if (est_bytes > max_bytes_) {
-        LLAMA_LOG_WARN("%s: snapshot size %.2f MiB exceeds store budget %.2f MiB (refusing without evicting)\n",
-                       __func__, (double) est_bytes / (1024.0 * 1024.0), (double) max_bytes_ / (1024.0 * 1024.0));
+
+    uint64_t dft_est_bytes = 0;
+    if (save_dft) {
+        const size_t dft_state_bytes = llama_state_seq_get_size(ctx_dft, seq_id);
+        if (dft_state_bytes == 0) {
+            save_dft = false;
+            dft_spec_hash.clear();
+        } else {
+            dft_est_bytes = sat_add_u64((uint64_t) dft_state_bytes, sat_add_u64(12ULL, tok_bytes));
+        }
+    }
+
+    const uint64_t total_est_bytes = sat_add_u64(est_bytes, dft_est_bytes);
+    if (total_est_bytes > max_bytes_) {
+        LLAMA_LOG_WARN("%s: snapshot size %.2f MiB (draft %.2f MiB) exceeds store budget %.2f MiB (refusing without evicting)\n",
+                       __func__,
+                       (double) total_est_bytes / (1024.0 * 1024.0),
+                       (double) dft_est_bytes / (1024.0 * 1024.0),
+                       (double) max_bytes_ / (1024.0 * 1024.0));
         return false;
     }
 
-    auto cleanup_stage = [&]() {
+    auto remove_stage_file = [](const std::string & p) {
         std::error_code ec;
-        const auto st = std::filesystem::symlink_status(stage_path, ec);
+        const auto st = std::filesystem::symlink_status(p, ec);
         if (!ec && std::filesystem::exists(st) && !std::filesystem::is_symlink(st) && std::filesystem::is_regular_file(st)) {
-            std::filesystem::remove(stage_path, ec);
+            std::filesystem::remove(p, ec);
         }
     };
+    auto cleanup_stages = [&]() {
+        remove_stage_file(stage_path);
+        remove_stage_file(dft_stage_path);
+    };
 
-    // Write-before-evict: serialize directly to the store's private staging file (skipping
+    // Write-before-evict: serialize directly to the store's private staging files (skipping
     // state_seq_save_file's inner ".tmp" double-rename since we atomically commit
     // stage_path -> snap_path after validation & LRU eviction).
     size_t written = 0;
@@ -960,29 +1125,51 @@ bool llama_kv_snapshot_store::save_session_snapshot(
     }
     if (written == 0) {
         LLAMA_LOG_ERROR("%s: llama_state_seq_save_file failed for key %s\n", __func__, key.c_str());
-        cleanup_stage();
+        cleanup_stages();
         return false;
     }
 
     uint64_t disk_size = 0;
     if (!verify_regular_contained_file_locked(stage_path, &disk_size) || disk_size == 0) {
         LLAMA_LOG_ERROR("%s: post-save staging validation failed for key %s\n", __func__, key.c_str());
-        cleanup_stage();
+        cleanup_stages();
         return false;
     }
 
-    if (disk_size > max_bytes_) {
+    uint64_t dft_disk_size = 0;
+    if (save_dft) {
+        size_t dft_written = 0;
+        try {
+            dft_written = ctx_dft->state_seq_save_file(
+                    seq_id, dft_stage_path.c_str(), tokens, n_tokens, /*flags=*/ 0,
+                    (size_t) std::min<uint64_t>(dft_est_bytes, (uint64_t) (std::numeric_limits<size_t>::max)()),
+                    /*atomic_rename=*/ false);
+        } catch (const std::exception & err) {
+            LLAMA_LOG_ERROR("%s: draft state_seq_save_file threw for key %s: %s\n", __func__, key.c_str(), err.what());
+            dft_written = 0;
+        }
+        if (dft_written == 0 ||
+            !verify_regular_contained_file_locked(dft_stage_path, &dft_disk_size) ||
+            dft_disk_size == 0) {
+            LLAMA_LOG_ERROR("%s: draft snapshot staging failed for key %s\n", __func__, key.c_str());
+            cleanup_stages();
+            return false;
+        }
+    }
+
+    const uint64_t new_total_size = sat_add_u64(disk_size, dft_disk_size);
+    if (new_total_size > max_bytes_) {
         LLAMA_LOG_WARN("%s: actual snapshot size (%llu B) exceeded max_bytes (%llu B), refusing without evicting\n",
-                       __func__, (unsigned long long) disk_size, (unsigned long long) max_bytes_);
-        cleanup_stage();
+                       __func__, (unsigned long long) new_total_size, (unsigned long long) max_bytes_);
+        cleanup_stages();
         return false;
     }
 
-    // Now evict oldest LRU entries to fit exact disk_size (saturating math prevents UINT64_MAX wrap).
+    // Now evict oldest LRU entries to fit exact new_total_size (saturating math prevents UINT64_MAX wrap).
     const auto existing_it = entries_.find(key);
     const bool has_existing = (existing_it != entries_.end());
-    const uint64_t existing_bytes = has_existing ? existing_it->second.size_bytes : 0;
-    const uint64_t max_other_bytes = max_bytes_ - disk_size;
+    const uint64_t existing_bytes = has_existing ? existing_it->second.total_bytes() : 0;
+    const uint64_t max_other_bytes = max_bytes_ - new_total_size;
     const size_t   max_other_entries = has_existing ? max_entries_ : (max_entries_ - 1u);
 
     if (has_existing) {
@@ -993,15 +1180,16 @@ bool llama_kv_snapshot_store::save_session_snapshot(
     }
 
     // Re-check destination path safety right before atomic commit.
-    if (!resolve_safe_child_locked(snapshot_filename_for_key(key), snap_path)) {
-        cleanup_stage();
+    if (!resolve_safe_child_locked(snapshot_filename_for_key(key), snap_path) ||
+        !resolve_safe_child_locked(draft_snapshot_filename_for_key(key), dft_path)) {
+        cleanup_stages();
         persist_index_locked();
         return false;
     }
 
     if (std::rename(stage_path.c_str(), snap_path.c_str()) != 0) {
         LLAMA_LOG_ERROR("%s: failed to atomically commit staging snapshot for key %s\n", __func__, key.c_str());
-        cleanup_stage();
+        cleanup_stages();
         persist_index_locked();
         return false;
     }
@@ -1009,16 +1197,34 @@ bool llama_kv_snapshot_store::save_session_snapshot(
     uint64_t committed_size = 0;
     if (!verify_regular_contained_file_locked(snap_path, &committed_size) || committed_size != disk_size) {
         LLAMA_LOG_ERROR("%s: post-commit validation failed for key %s\n", __func__, key.c_str());
+        cleanup_stages();
         remove_entry_and_file_locked(key, /*count_as_corrupt=*/false);
         persist_index_locked();
         return false;
     }
 
+    uint64_t committed_dft_size = 0;
+    if (save_dft) {
+        if (std::rename(dft_stage_path.c_str(), dft_path.c_str()) != 0 ||
+            !verify_regular_contained_file_locked(dft_path, &committed_dft_size) ||
+            committed_dft_size != dft_disk_size) {
+            LLAMA_LOG_ERROR("%s: failed to atomically commit draft snapshot for key %s\n", __func__, key.c_str());
+            cleanup_stages();
+            remove_entry_and_file_locked(key, /*count_as_corrupt=*/false);
+            persist_index_locked();
+            return false;
+        }
+    } else {
+        remove_stage_file(dft_path);
+    }
+
     const uint64_t now_ms = next_timestamp_ms_locked();
+    const uint64_t committed_total = sat_add_u64(committed_size, committed_dft_size);
     auto cur_it = entries_.find(key);
     if (cur_it != entries_.end()) {
-        if (total_bytes_ >= cur_it->second.size_bytes) {
-            total_bytes_ -= cur_it->second.size_bytes;
+        const uint64_t prev_total = cur_it->second.total_bytes();
+        if (total_bytes_ >= prev_total) {
+            total_bytes_ -= prev_total;
         } else {
             total_bytes_ = 0;
         }
@@ -1028,8 +1234,13 @@ bool llama_kv_snapshot_store::save_session_snapshot(
         cur_it->second.type_v             = spec.type_v;
         cur_it->second.n_tokens           = (uint32_t) n_tokens;
         cur_it->second.size_bytes         = committed_size;
+        cur_it->second.dft_spec_hash      = save_dft ? dft_spec_hash : std::string();
+        cur_it->second.dft_n_ctx          = save_dft ? dft_spec->n_ctx : 0u;
+        cur_it->second.dft_type_k         = save_dft ? dft_spec->type_k : GGML_TYPE_F16;
+        cur_it->second.dft_type_v         = save_dft ? dft_spec->type_v : GGML_TYPE_F16;
+        cur_it->second.dft_size_bytes     = committed_dft_size;
         cur_it->second.last_used_epoch_ms = now_ms;
-        total_bytes_ = sat_add_u64(total_bytes_, committed_size);
+        total_bytes_ = sat_add_u64(total_bytes_, committed_total);
     } else {
         entry_record rec;
         rec.key                = key;
@@ -1039,9 +1250,14 @@ bool llama_kv_snapshot_store::save_session_snapshot(
         rec.type_v             = spec.type_v;
         rec.n_tokens           = (uint32_t) n_tokens;
         rec.size_bytes         = committed_size;
+        rec.dft_spec_hash      = save_dft ? dft_spec_hash : std::string();
+        rec.dft_n_ctx          = save_dft ? dft_spec->n_ctx : 0u;
+        rec.dft_type_k         = save_dft ? dft_spec->type_k : GGML_TYPE_F16;
+        rec.dft_type_v         = save_dft ? dft_spec->type_v : GGML_TYPE_F16;
+        rec.dft_size_bytes     = committed_dft_size;
         rec.created_epoch_ms   = now_ms;
         rec.last_used_epoch_ms = now_ms;
-        total_bytes_ = sat_add_u64(total_bytes_, committed_size);
+        total_bytes_ = sat_add_u64(total_bytes_, committed_total);
         entries_.emplace(key, std::move(rec));
     }
 
@@ -1055,6 +1271,9 @@ bool llama_kv_snapshot_store::save_session_snapshot(
     if (out_bytes != nullptr) {
         *out_bytes = committed_size;
     }
+    if (out_dft_bytes != nullptr) {
+        *out_dft_bytes = committed_dft_size;
+    }
     return true;
 }
 
@@ -1065,7 +1284,30 @@ bool llama_kv_snapshot_store::load_session_snapshot(
         const llama_kv_snapshot_context_spec & spec,
         std::vector<llama_token>             * out_tokens,
         const llama_token                    * expected_tokens,
-        size_t                                 expected_n_tokens) {
+        size_t                                 expected_n_tokens,
+        llama_context                        * ctx_dft,
+        const llama_kv_snapshot_context_spec * dft_spec,
+        bool                                   require_draft,
+        bool                                 * out_dft_restored) {
+    if (out_dft_restored != nullptr) {
+        *out_dft_restored = false;
+    }
+    if (ctx != nullptr && !llama_context_kv_ensure_resident(ctx)) {
+        LLAMA_LOG_WARN("%s: failed to ensure resident KV before snapshot load\n", __func__);
+        std::lock_guard<std::mutex> lock(mutex_);
+        misses_++;
+        return false;
+    }
+    if (ctx_dft != nullptr && !llama_context_kv_ensure_resident(ctx_dft)) {
+        LLAMA_LOG_WARN("%s: failed to ensure resident draft KV before snapshot load\n", __func__);
+        if (require_draft) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            misses_++;
+            return false;
+        }
+        ctx_dft = nullptr;
+    }
+
     std::lock_guard<std::mutex> lock(mutex_);
     if (!open_ || ctx == nullptr || !is_valid_hex_key(key) || spec.model_fingerprint.empty() || spec.n_ctx == 0) {
         misses_++;
@@ -1102,6 +1344,27 @@ bool llama_kv_snapshot_store::load_session_snapshot(
         }
     }
 
+    const bool want_dft = (ctx_dft != nullptr && dft_spec != nullptr &&
+                           !dft_spec->model_fingerprint.empty() && dft_spec->n_ctx > 0);
+    const bool dft_spec_matches = want_dft &&
+        rec.dft_size_bytes > 0 &&
+        !rec.dft_spec_hash.empty() &&
+        rec.dft_spec_hash == compute_spec_hash(*dft_spec) &&
+        rec.dft_n_ctx     == dft_spec->n_ctx &&
+        rec.dft_type_k    == dft_spec->type_k &&
+        rec.dft_type_v    == dft_spec->type_v;
+
+    if (require_draft && !dft_spec_matches) {
+        misses_++;
+        return false;
+    }
+    if (dft_spec_matches && ctx_dft->n_ctx() != dft_spec->n_ctx) {
+        LLAMA_LOG_WARN("%s: draft spec n_ctx (%u) != draft context n_ctx (%u)\n",
+                       __func__, dft_spec->n_ctx, ctx_dft->n_ctx());
+        misses_++;
+        return false;
+    }
+
     std::string snap_path;
     uint64_t disk_size = 0;
     if (!resolve_safe_child_locked(snapshot_filename_for_key(key), snap_path) ||
@@ -1122,38 +1385,53 @@ bool llama_kv_snapshot_store::load_session_snapshot(
         return false;
     }
 
-    std::vector<llama_token> loaded_tokens((size_t) rec.n_tokens);
-
-    // Pre-validate snapshot header (magic, version, token count, and token payload) before
-    // invoking llama_state_seq_load_file so on-disk corruption is removed while transient
-    // runtime load failures (e.g. OOM or context-full) do not destroy healthy snapshots.
-    {
+    auto validate_header = [&](const std::string & path, uint64_t file_size, std::vector<llama_token> & tok_buf) -> bool {
         const uint64_t hdr_bytes = 12ULL + (uint64_t) rec.n_tokens * sizeof(llama_token);
-        bool header_ok = (disk_size >= hdr_bytes);
-        if (header_ok) {
-            std::ifstream hf(snap_path, std::ios::binary);
-            uint8_t hdr[12] = { 0 };
-            if (!hf || !hf.read(reinterpret_cast<char *>(hdr), sizeof(hdr))) {
-                header_ok = false;
-            } else {
-                size_t hoff = 0;
-                uint32_t magic = 0, ver = 0, tok_cnt = 0;
-                read_u32(hdr, sizeof(hdr), hoff, magic);
-                read_u32(hdr, sizeof(hdr), hoff, ver);
-                read_u32(hdr, sizeof(hdr), hoff, tok_cnt);
-                if (magic != k_state_seq_magic || ver != k_state_seq_version || tok_cnt != rec.n_tokens) {
-                    header_ok = false;
-                } else if (expected_tokens != nullptr && tok_cnt > 0) {
-                    if (!hf.read(reinterpret_cast<char *>(loaded_tokens.data()),
-                                 (std::streamsize) ((size_t) tok_cnt * sizeof(llama_token))) ||
-                        std::memcmp(loaded_tokens.data(), expected_tokens, (size_t) tok_cnt * sizeof(llama_token)) != 0) {
-                        header_ok = false;
-                    }
-                }
+        if (file_size < hdr_bytes) {
+            return false;
+        }
+        std::ifstream hf(path, std::ios::binary);
+        uint8_t hdr[12] = { 0 };
+        if (!hf || !hf.read(reinterpret_cast<char *>(hdr), sizeof(hdr))) {
+            return false;
+        }
+        size_t hoff = 0;
+        uint32_t magic = 0, ver = 0, tok_cnt = 0;
+        read_u32(hdr, sizeof(hdr), hoff, magic);
+        read_u32(hdr, sizeof(hdr), hoff, ver);
+        read_u32(hdr, sizeof(hdr), hoff, tok_cnt);
+        if (magic != k_state_seq_magic || ver != k_state_seq_version || tok_cnt != rec.n_tokens) {
+            return false;
+        }
+        if (expected_tokens != nullptr && tok_cnt > 0) {
+            if (!hf.read(reinterpret_cast<char *>(tok_buf.data()),
+                         (std::streamsize) ((size_t) tok_cnt * sizeof(llama_token))) ||
+                std::memcmp(tok_buf.data(), expected_tokens, (size_t) tok_cnt * sizeof(llama_token)) != 0) {
+                return false;
             }
         }
-        if (!header_ok) {
-            LLAMA_LOG_WARN("%s: snapshot %s failed header integrity check, removing\n", __func__, key.c_str());
+        return true;
+    };
+
+    std::vector<llama_token> loaded_tokens((size_t) rec.n_tokens);
+    if (!validate_header(snap_path, disk_size, loaded_tokens)) {
+        LLAMA_LOG_WARN("%s: snapshot %s failed header integrity check, removing\n", __func__, key.c_str());
+        remove_entry_and_file_locked(key, /*count_as_corrupt=*/true);
+        persist_index_locked();
+        misses_++;
+        return false;
+    }
+
+    std::string dft_path;
+    uint64_t dft_disk_size = 0;
+    std::vector<llama_token> dft_loaded_tokens;
+    if (dft_spec_matches) {
+        dft_loaded_tokens.resize((size_t) rec.n_tokens);
+        if (!resolve_safe_child_locked(draft_snapshot_filename_for_key(key), dft_path) ||
+            !verify_regular_contained_file_locked(dft_path, &dft_disk_size) ||
+            dft_disk_size != rec.dft_size_bytes ||
+            !validate_header(dft_path, dft_disk_size, dft_loaded_tokens)) {
+            LLAMA_LOG_WARN("%s: draft snapshot %s missing/truncated/corrupt, removing entry\n", __func__, key.c_str());
             remove_entry_and_file_locked(key, /*count_as_corrupt=*/true);
             persist_index_locked();
             misses_++;
@@ -1186,12 +1464,51 @@ bool llama_kv_snapshot_store::load_session_snapshot(
         return false;
     }
 
+    bool dft_restored = false;
+    if (dft_spec_matches) {
+        size_t dft_loaded_n_tokens = 0;
+        const size_t dft_nread = llama_state_seq_load_file(
+                ctx_dft, dft_path.c_str(), seq_id,
+                dft_loaded_tokens.empty() ? nullptr : dft_loaded_tokens.data(),
+                dft_loaded_tokens.size(),
+                &dft_loaded_n_tokens);
+        const bool dft_tokens_ok = (dft_nread > 0 && dft_loaded_n_tokens == (size_t) rec.n_tokens) &&
+            (loaded_n_tokens == 0 ||
+             std::memcmp(dft_loaded_tokens.data(), loaded_tokens.data(), loaded_n_tokens * sizeof(llama_token)) == 0);
+        if (!dft_tokens_ok) {
+            LLAMA_LOG_WARN("%s: draft snapshot %s load failed (nread=%zu, loaded=%zu, expected=%u)\n",
+                           __func__, key.c_str(), dft_nread, dft_loaded_n_tokens, rec.n_tokens);
+            llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+            if (dft_nread > 0) {
+                // Corrupt/mismatched draft token payload after load: roll back restored target
+                // state, remove the corrupt entry, and return immediately (never use erased `it`).
+                llama_memory_seq_rm(llama_get_memory(ctx), seq_id, -1, -1);
+                remove_entry_and_file_locked(key, /*count_as_corrupt=*/true);
+                persist_index_locked();
+                misses_++;
+                return false;
+            }
+            if (require_draft) {
+                llama_memory_seq_rm(llama_get_memory(ctx), seq_id, -1, -1);
+                misses_++;
+                return false;
+            }
+        } else {
+            dft_restored = true;
+        }
+    } else if (ctx_dft != nullptr) {
+        llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+    }
+
     it->second.last_used_epoch_ms = next_timestamp_ms_locked();
     hits_++;
     persist_index_locked();
 
     if (out_tokens != nullptr) {
         *out_tokens = std::move(loaded_tokens);
+    }
+    if (out_dft_restored != nullptr) {
+        *out_dft_restored = dft_restored;
     }
     return true;
 }
@@ -1269,6 +1586,11 @@ std::vector<llama_kv_snapshot_entry_info> llama_kv_snapshot_store::list_entries(
         info.type_v             = r.type_v;
         info.n_tokens           = r.n_tokens;
         info.size_bytes         = r.size_bytes;
+        info.dft_spec_hash      = r.dft_spec_hash;
+        info.dft_n_ctx          = r.dft_n_ctx;
+        info.dft_type_k         = r.dft_type_k;
+        info.dft_type_v         = r.dft_type_v;
+        info.dft_size_bytes     = r.dft_size_bytes;
         info.created_epoch_ms   = r.created_epoch_ms;
         info.last_used_epoch_ms = r.last_used_epoch_ms;
         out.push_back(std::move(info));

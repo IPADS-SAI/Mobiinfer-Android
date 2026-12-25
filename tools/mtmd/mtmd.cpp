@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <climits>
+#include <mutex>
 #include <vector>
 
 // represents raw image data, layout is RGBRGBRGB...
@@ -209,6 +210,7 @@ struct mtmd_context {
 
     std::unique_ptr<mtmd_audio_preprocessor> audio_preproc;
     std::unique_ptr<mtmd_image_preprocessor> image_preproc;
+    mutable std::recursive_mutex preproc_mtx;
 
     // TODO @ngxson : add timings
 
@@ -715,13 +717,18 @@ void mtmd_free(mtmd_context * ctx) {
 }
 
 bool mtmd_vision_loaded(const mtmd_context * ctx) {
-    return ctx != nullptr && ctx->ctx_v != nullptr;
+    if (!ctx) {
+        return false;
+    }
+    std::lock_guard<std::recursive_mutex> lock(ctx->preproc_mtx);
+    return ctx->ctx_v != nullptr;
 }
 
 bool mtmd_vision_unload(mtmd_context * ctx) {
     if (!ctx) {
         return false;
     }
+    std::lock_guard<std::recursive_mutex> lock(ctx->preproc_mtx);
     if (!ctx->ctx_v && !ctx->ctx_a) {
         return false;
     }
@@ -747,6 +754,7 @@ bool mtmd_vision_reload(mtmd_context * ctx) {
     if (!ctx) {
         return false;
     }
+    std::lock_guard<std::recursive_mutex> lock(ctx->preproc_mtx);
     if (ctx->ctx_v) {
         return true;
     }
@@ -767,6 +775,7 @@ void mtmd_set_image_max_slice_nums(mtmd_context * ctx, int n) {
     if (!ctx) {
         return;
     }
+    std::lock_guard<std::recursive_mutex> lock(ctx->preproc_mtx);
     // Remember it even while the encoder is unloaded, so mtmd_vision_reload() re-applies it.
     // clip_context_params.image_max_slice_nums is only read by clip_init(), so without this
     // the setting would silently revert to the init-time value after an unload/reload cycle.
@@ -775,6 +784,19 @@ void mtmd_set_image_max_slice_nums(mtmd_context * ctx, int n) {
         return;
     }
     clip_set_image_max_slice_nums(ctx->ctx_v, n);
+}
+
+void mtmd_set_image_token_limits(mtmd_context * ctx, int min_tokens, int max_tokens) {
+    if (!ctx) {
+        return;
+    }
+    std::lock_guard<std::recursive_mutex> lock(ctx->preproc_mtx);
+    ctx->ms_load_params.image_min_tokens = min_tokens;
+    ctx->ms_load_params.image_max_tokens = max_tokens;
+    if (!ctx->ctx_v) {
+        return;
+    }
+    clip_set_image_token_limits(ctx->ctx_v, min_tokens, max_tokens);
 }
 
 struct mtmd_tokenizer {
@@ -813,6 +835,10 @@ struct mtmd_tokenizer {
 
     int32_t tokenize(mtmd_input_chunks * output) {
         cur.entries.clear();
+        std::unique_lock<std::recursive_mutex> media_lock;
+        if (!bitmaps.empty()) {
+            media_lock = std::unique_lock<std::recursive_mutex>(ctx->preproc_mtx);
+        }
         std::vector<std::string> parts = split_text(input_text, ctx->media_marker);
         size_t i_bm = 0; // index of the current bitmap
         for (auto & part : parts) {
@@ -901,11 +927,12 @@ struct mtmd_tokenizer {
     }
 
     int32_t add_media(const mtmd_bitmap * bitmap) {
+        std::lock_guard<std::recursive_mutex> lock(ctx->preproc_mtx);
         if (!bitmap->is_audio) {
             // handle image
 
-            if (!ctx->ctx_v) {
-                LOG_ERR("%s: error: model does not support vision input\n", __func__);
+            if (!ctx->ctx_v || ctx->image_preproc == nullptr) {
+                LOG_ERR("%s: error: model does not support vision input or vision encoder is unloaded\n", __func__);
                 return 2;
             }
 
@@ -916,7 +943,6 @@ struct mtmd_tokenizer {
             // sanity check
             GGML_ASSERT(bitmap->nx > 0 && bitmap->ny > 0);
             GGML_ASSERT(bitmap->data.size() == (size_t)bitmap->nx * bitmap->ny * 3);
-            GGML_ASSERT(ctx->image_preproc != nullptr);
 
             // convert mtmd_bitmap to clip_image_u8
             clip_image_u8_ptr img_u8(clip_image_u8_init());
@@ -1109,8 +1135,8 @@ struct mtmd_tokenizer {
         } else {
             // handle audio
 
-            if (!ctx->ctx_a) {
-                LOG_ERR("%s: error: model does not support audio input\n", __func__);
+            if (!ctx->ctx_a || ctx->audio_preproc == nullptr) {
+                LOG_ERR("%s: error: model does not support audio input or audio encoder is unloaded\n", __func__);
                 return 2;
             }
 
@@ -1124,7 +1150,6 @@ struct mtmd_tokenizer {
             }
 
             // sanity check
-            GGML_ASSERT(ctx->audio_preproc != nullptr);
             GGML_ASSERT(bitmap->data.size() > sizeof(float));
             GGML_ASSERT(bitmap->data.size() % sizeof(float) == 0);
 
@@ -1255,6 +1280,7 @@ int32_t mtmd_tokenize(mtmd_context * ctx,
 }
 
 int64_t mtmd_get_vision_encode_time_us(const mtmd_context * ctx) {
+    std::lock_guard<std::recursive_mutex> lock(ctx->preproc_mtx);
     return ctx->vision_encode_time_us;
 }
 
@@ -1263,12 +1289,14 @@ int32_t mtmd_encode_chunk(mtmd_context * ctx, const mtmd_input_chunk * chunk) {
         LOG_WRN("mtmd_encode_chunk has no effect for text chunks\n");
         return 0;
     } else if (chunk->type == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+        std::lock_guard<std::recursive_mutex> lock(ctx->preproc_mtx);
         if (!ctx->ctx_v) {
             LOG_ERR("%s: model does not support vision input\n", __func__);
             return 1;
         }
         return mtmd_encode(ctx, chunk->tokens_image.get());
     } else if (chunk->type == MTMD_INPUT_CHUNK_TYPE_AUDIO) {
+        std::lock_guard<std::recursive_mutex> lock(ctx->preproc_mtx);
         if (!ctx->ctx_a) {
             LOG_ERR("%s: model does not support audio input\n", __func__);
             return 1;
@@ -1288,6 +1316,7 @@ int32_t mtmd_encode_chunk(mtmd_context * ctx, const mtmd_input_chunk * chunk) {
 }
 
 int32_t mtmd_encode(mtmd_context * ctx, const mtmd_image_tokens * image_tokens) {
+    std::lock_guard<std::recursive_mutex> lock(ctx->preproc_mtx);
     clip_ctx * ctx_clip = ctx->ctx_v;
     if (!ctx_clip) {
         LOG_ERR("%s: this API does not support non-vision input, please use mtmd_encode_chunk instead\n", __func__);
@@ -1349,6 +1378,7 @@ float * mtmd_get_output_embd(mtmd_context * ctx) {
 }
 
 bool mtmd_decode_use_non_causal(const mtmd_context * ctx, const mtmd_input_chunk * chunk) {
+    std::lock_guard<std::recursive_mutex> lock(ctx->preproc_mtx);
     auto proj_type = ctx->proj_type_v();
     if (chunk && chunk->type == MTMD_INPUT_CHUNK_TYPE_AUDIO) {
         proj_type = ctx->proj_type_a();
@@ -1363,6 +1393,7 @@ bool mtmd_decode_use_non_causal(const mtmd_context * ctx, const mtmd_input_chunk
 }
 
 bool mtmd_decode_use_mrope(const mtmd_context * ctx) {
+    std::lock_guard<std::recursive_mutex> lock(ctx->preproc_mtx);
     return ctx->pos_type == MTMD_POS_TYPE_MROPE;
 }
 
@@ -1377,6 +1408,7 @@ bool mtmd_support_audio(const mtmd_context * ctx) {
 }
 
 int mtmd_get_audio_sample_rate(const mtmd_context * ctx) {
+    std::lock_guard<std::recursive_mutex> lock(ctx->preproc_mtx);
     if (!ctx->ctx_a) {
         return -1;
     }
@@ -1774,6 +1806,7 @@ static void mtmd_debug_encode_impl(mtmd_context * ctx, clip_ctx * ctx_clip, clip
 }
 
 void mtmd_debug_encode_image(mtmd_context * ctx, const std::vector<std::vector<float>> & image) {
+    std::lock_guard<std::recursive_mutex> lock(ctx->preproc_mtx);
     if (!ctx->ctx_v) {
         LOG_ERR("%s: model does not support vision input\n", __func__);
         return;
@@ -1790,6 +1823,7 @@ void mtmd_debug_encode_image(mtmd_context * ctx, const std::vector<std::vector<f
 }
 
 void mtmd_debug_encode_audio(mtmd_context * ctx, const std::vector<float> & input) {
+    std::lock_guard<std::recursive_mutex> lock(ctx->preproc_mtx);
     if (!ctx->ctx_a) {
         LOG_ERR("%s: model does not support audio input\n", __func__);
         return;
@@ -1809,7 +1843,8 @@ void mtmd_debug_encode_audio(mtmd_context * ctx, const std::vector<float> & inpu
 }
 
 void mtmd_debug_preprocess_image(mtmd_context * ctx, const std::vector<uint8_t> & rgb_values, int nx, int ny) {
-    if (!ctx->ctx_v) {
+    std::lock_guard<std::recursive_mutex> lock(ctx->preproc_mtx);
+    if (!ctx->ctx_v || ctx->image_preproc == nullptr) {
         LOG_ERR("%s: model does not support vision input\n", __func__);
         return;
     }
@@ -1818,7 +1853,6 @@ void mtmd_debug_preprocess_image(mtmd_context * ctx, const std::vector<uint8_t> 
     img_u8.ny = ny;
     img_u8.buf = rgb_values;
     clip_image_f32_batch batch_f32;
-    GGML_ASSERT(ctx->image_preproc != nullptr);
     bool ok = ctx->image_preproc->preprocess(img_u8, batch_f32);
     if (!ok) {
         LOG_ERR("%s: failed to preprocess image\n", __func__);
@@ -1832,7 +1866,8 @@ void mtmd_debug_preprocess_image(mtmd_context * ctx, const std::vector<uint8_t> 
 }
 
 void mtmd_debug_preprocess_audio(mtmd_context * ctx, const std::vector<float> & samples) {
-    if (!ctx->ctx_a) {
+    std::lock_guard<std::recursive_mutex> lock(ctx->preproc_mtx);
+    if (!ctx->ctx_a || ctx->audio_preproc == nullptr) {
         LOG_ERR("%s: model does not support audio input\n", __func__);
         return;
     }

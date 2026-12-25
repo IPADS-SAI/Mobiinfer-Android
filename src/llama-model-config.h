@@ -26,10 +26,14 @@ struct llama_model_config {
     using lookup_fn = std::function<const char *(const char *)>;
 
     // ── DFlash / DSpark / A4 ─────────────────────────────────────────────────
-    bool dflash_sel_cpu    = false; // LLAMA_Q4_DFLASH_SEL_CPU (parse_bool, default false)
-    int  dflash_sync_scope = 0;     // LLAMA_Q4_DFLASH_SYNC_SCOPE ('1'..'7', else 0; 7 = whole-graph un-fenced)
-    bool dflash_slice_opt  = true;  // LLAMA_Q4_DFLASH_SLICE_OPT (false iff exact "0")
-    bool a4_fake_gather    = false; // LLAMA_A4_FAKEGATHER (non-empty and != '0')
+    bool    dflash_sel_cpu          = false; // LLAMA_Q4_DFLASH_SEL_CPU (parse_bool, default false)
+    int     dflash_sync_scope       = 0;     // LLAMA_Q4_DFLASH_SYNC_SCOPE ('1'..'7', else 0; 7 = whole-graph un-fenced)
+    bool    dflash_slice_opt        = true;  // LLAMA_Q4_DFLASH_SLICE_OPT (false iff exact "0")
+    bool    a4_fake_gather          = false; // LLAMA_A4_FAKEGATHER (non-empty and != '0')
+    bool    dflash_swa_present      = false; // true when LLAMA_DFLASH_SWA is set & non-empty
+    int32_t dflash_swa              = -1;    // LLAMA_DFLASH_SWA (-1 = unset/invalid; >0 = override SWA window)
+    bool    dflash_swa_sink_present = false; // true when LLAMA_DFLASH_SWA_SINK is set & non-empty
+    int32_t dflash_swa_sink         = -1;    // LLAMA_DFLASH_SWA_SINK (-1 = unset/invalid; >=0 = override SWA sink)
 
     // ── Qwen4 / Hyper-Connections / PLE / QSA ────────────────────────────────
     bool q4_hc_fused        = true;  // LLAMA_Q4_HC_FUSED (false iff exact "0")
@@ -137,6 +141,20 @@ private:
         if (const char * v = get("LLAMA_A4_FAKEGATHER")) {
             cfg.a4_fake_gather = (*v != '\0' && *v != '0');
         }
+        if (const char * v = get("LLAMA_DFLASH_SWA"); v && !llama_ctx_env::trim_ascii(v).empty()) {
+            cfg.dflash_swa_present = true;
+            int64_t parsed = 0;
+            if (llama_ctx_env::try_parse_int64_exact(v, parsed) && parsed > 0 && parsed <= INT32_MAX) {
+                cfg.dflash_swa = (int32_t) parsed;
+            }
+        }
+        if (const char * v = get("LLAMA_DFLASH_SWA_SINK"); v && !llama_ctx_env::trim_ascii(v).empty()) {
+            cfg.dflash_swa_sink_present = true;
+            int64_t parsed = 0;
+            if (llama_ctx_env::try_parse_int64_exact(v, parsed) && parsed >= 0 && parsed <= INT32_MAX) {
+                cfg.dflash_swa_sink = (int32_t) parsed;
+            }
+        }
 
         // Qwen4 / Hyper-Connections / PLE / QSA
         if (const char * v = get("LLAMA_Q4_HC_FUSED")) {
@@ -206,6 +224,12 @@ public:
         }
         if (a4_fake_gather) {
             append("a4_fake_gather=1");
+        }
+        if (dflash_swa >= 0) {
+            append("dflash_swa=" + std::to_string(dflash_swa));
+        }
+        if (dflash_swa_sink >= 0) {
+            append("dflash_swa_sink=" + std::to_string(dflash_swa_sink));
         }
         if (!q4_hc_fused) {
             append("q4_hc_fused=0");

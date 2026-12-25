@@ -1,9 +1,11 @@
 package com.mobiinfer.demo
 
+import com.mobiinfer.demo.imagegen.ImageTool
 import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -22,6 +24,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 class LocalServerChatClientTest {
@@ -265,11 +268,145 @@ class LocalServerChatClientTest {
         }
     }
 
+    // Match LlamaEngine's channelFlow bridge: callbacks run on the client's IO dispatcher.
+    private fun continuation(port: Int, prompt: String) = channelFlow<String> {
+        LocalServerChatClient.streamChatCompletion(
+            port = port,
+            internalToken = "tok-image-continuation",
+            request = LocalServerChatClient.ChatCompletionRequest(
+                model = "qwen4-35b-a3b-gsq-rco-q3k",
+                messages = listOf(LocalServerChatClient.ChatMessage.User(prompt)),
+            ),
+            readTimeoutMs = 15_000,
+        ) { event ->
+            if (event is LocalServerChatClient.StreamEvent.ContentDelta) send(event.text)
+        }
+    }
+
+    @Test
+    fun imageContinuationHandlesSse500BeforeEmojiReply() {
+        val failure = checkEmojiContinuation("", "event: error\ndata: {\"code\":500,\"message\":\"synthetic 😳💕\uFFFD\"}")
+        assertEquals(500, failure?.statusCode)
+        assertTrue(failure!!.errorBody.contains("😳💕\uFFFD"))
+    }
+
+    @Test
+    fun imageContinuationKeepsEmojiReplyOnNestedSse500() {
+        val failure = checkEmojiContinuation("😳💕\uFFFD", """data: {"error":{"code":500,"message":"synthetic"}}""")
+        assertEquals(500, failure?.statusCode)
+        assertFalse(ServerFirstChatBridge.isRecoverableClientError(failure!!))
+    }
+
+    @Test
+    fun imageContinuationRoundTripsEmojiAndJoinedSequence() {
+        assertNull(checkEmojiContinuation("😳💕👩🏽‍💻", "data: [DONE]"))
+    }
+
+    private fun checkEmojiContinuation(
+        reply: String,
+        terminalEvent: String,
+    ): LocalServerChatClient.LocalServerHttpException? {
+        val prompt = ImageTool.continuationInstruction("😳💕", "test.png")
+        val requestBody = AtomicReference<String>()
+        val delivered = CountDownLatch(1)
+        var failure: Exception? = null
+        withLoopbackServer(
+            configure = { server ->
+                server.createContext("/v1/chat/completions") { exchange ->
+                    requestBody.set(exchange.requestBody.bufferedReader(Charsets.UTF_8).use { it.readText() })
+                    exchange.responseHeaders.add("Content-Type", "text/event-stream; charset=utf-8")
+                    exchange.sendResponseHeaders(200, 0)
+                    exchange.responseBody.bufferedWriter(Charsets.UTF_8).use { writer ->
+                        if (reply.isNotEmpty()) {
+                            writer.write("""data: {"choices":[{"index":0,"delta":{"content":"$reply"}}]}""" + "\n\n")
+                            writer.flush()
+                            // Make partial delivery deterministic before channelFlow cancels on error.
+                            delivered.await(5, TimeUnit.SECONDS)
+                        }
+                        writer.write("$terminalEvent\n\n")
+                    }
+                }
+            },
+        ) { port ->
+            val received = StringBuilder()
+            failure = continuation(port, prompt).collectImageContinuation {
+                received.append(it)
+                delivered.countDown()
+            }
+            assertEquals(reply, received.toString())
+            val request = LocalServerChatClient.MinimalJson.parse(requestBody.get()) as Map<*, *>
+            val user = (request["messages"] as List<*>).single() as Map<*, *>
+            assertEquals(prompt, user["content"])
+        }
+        return failure as LocalServerChatClient.LocalServerHttpException?
+    }
+
+    @Test
+    fun imageContinuationPreservesPartialTextOnNestedAllocationError() {
+        checkAllocationFailureAndRetry(nested = true)
+    }
+
+    @Test
+    fun imageContinuationPreservesPartialTextOnFlatAllocationError() {
+        checkAllocationFailureAndRetry(nested = false)
+    }
+
+    private fun checkAllocationFailureAndRetry(nested: Boolean) {
+        val calls = AtomicInteger()
+        val delivered = CountDownLatch(1)
+        val details = """{"code":503,"message":"Allocation failed","type":"moe_prefill_allocation_error","layer":0,"group":1,"required_slots":39,"available_mib":1056,"reserve_mib":1024,"chunk_mib":56}"""
+        val failureEvent = if (nested) {
+            """data: {"error":$details}"""
+        } else {
+            "event: error\ndata: $details"
+        }
+        withLoopbackServer(
+            configure = { server ->
+                server.createContext("/v1/chat/completions") { exchange ->
+                    exchange.requestBody.readBytes()
+                    exchange.responseHeaders.add("Content-Type", "text/event-stream; charset=utf-8")
+                    exchange.sendResponseHeaders(200, 0)
+                    exchange.responseBody.bufferedWriter(StandardCharsets.UTF_8).use { writer ->
+                        val first = calls.incrementAndGet() == 1
+                        val text = if (first) "部分回复" else "继续成功"
+                        writer.write("""data: {"choices":[{"index":0,"delta":{"content":"$text"}}]}""" + "\n\n")
+                        writer.flush()
+                        if (first) {
+                            // Ensure an actual partial reply has reached the collector before the error.
+                            if (delivered.await(5, TimeUnit.SECONDS)) writer.write("$failureEvent\n\n")
+                        } else {
+                            writer.write("""data: {"choices":[{"index":0,"finish_reason":"stop","delta":{}}]}""" + "\n\n")
+                            writer.write("data: [DONE]\n\n")
+                        }
+                    }
+                }
+            },
+        ) { port ->
+            val partial = StringBuilder()
+            val failure = continuation(port, "生图后续写").collectImageContinuation {
+                partial.append(it)
+                delivered.countDown()
+            }
+            assertEquals("部分回复", partial.toString())
+            assertTrue(failure is LocalServerChatClient.LocalServerHttpException)
+            val http = failure as LocalServerChatClient.LocalServerHttpException
+            assertEquals(503, http.statusCode)
+            assertEquals(
+                ServerFirstChatBridge.Companion.PrefillAllocationError(0, 1, 39, 1056, 1024, 56),
+                ServerFirstChatBridge.parsePrefillAllocationError(http),
+            )
+            val retry = StringBuilder()
+            assertNull(continuation(port, "继续").collectImageContinuation { retry.append(it) })
+            assertEquals("继续成功", retry.toString())
+            assertEquals(2, calls.get())
+        }
+    }
+
     @Test
     fun streamChatCompletionMidStreamCancellationClosesSocketPromptly() {
         val firstTokenDelivered = CountDownLatch(1)
         val serverSawDisconnect = CountDownLatch(1)
-        val serverLoopExited = AtomicBoolean(false)
+        val serverLoopExited = CountDownLatch(1)
 
         withLoopbackServer(
             configure = { server ->
@@ -290,11 +427,10 @@ class LocalServerChatClientTest {
                                 out.flush()
                             }
                         }
-                    } catch (_: Throwable) {
+                    } catch (_: java.io.IOException) {
                         serverSawDisconnect.countDown()
                     } finally {
-                        serverLoopExited.set(true)
-                        serverSawDisconnect.countDown()
+                        serverLoopExited.countDown()
                     }
                 }
             }
@@ -302,18 +438,8 @@ class LocalServerChatClientTest {
             val cancelled = AtomicBoolean(false)
             val job = launch(Dispatchers.Default) {
                 try {
-                    LocalServerChatClient.streamChatCompletion(
-                        port = port,
-                        internalToken = "tok-cancel-test",
-                        request = LocalServerChatClient.ChatCompletionRequest(
-                            model = "qwen4-35b-a3b-q2k",
-                            messages = listOf(LocalServerChatClient.ChatMessage.User("Stream forever")),
-                        ),
-                        readTimeoutMs = 15_000,
-                    ) { ev ->
-                        if (ev is LocalServerChatClient.StreamEvent.ContentDelta) {
-                            firstTokenDelivered.countDown()
-                        }
+                    continuation(port, "Stream forever").collectImageContinuation {
+                        firstTokenDelivered.countDown()
                     }
                 } catch (_: CancellationException) {
                     cancelled.set(true)
@@ -330,7 +456,7 @@ class LocalServerChatClientTest {
             assertTrue("coroutine must observe CancellationException", cancelled.get())
             assertTrue("cancellation must unblock rapidly (<1500 ms, was ${cancelElapsedMs} ms)", cancelElapsedMs < 1_500L)
             assertTrue("server must observe closed client socket", serverSawDisconnect.await(3, TimeUnit.SECONDS))
-            assertTrue(serverLoopExited.get())
+            assertTrue("server must finish cleanup", serverLoopExited.await(3, TimeUnit.SECONDS))
         }
     }
 
@@ -554,6 +680,73 @@ class LocalServerChatClientTest {
             } catch (e: IOException) {
                 assertTrue(e.message.orEmpty().contains("exceeds"))
             }
+        }
+    }
+
+    @Test
+    fun midStreamContextOverflowSseDefaultsTo400AndSubsequentContinueSucceeds() {
+        val callCount = java.util.concurrent.atomic.AtomicInteger(0)
+        withLoopbackServer(
+            configure = { server ->
+                server.createContext("/v1/chat/completions") { exchange ->
+                    exchange.requestBody.readBytes()
+                    val call = callCount.incrementAndGet()
+                    exchange.responseHeaders.add("Content-Type", "text/event-stream; charset=utf-8")
+                    exchange.sendResponseHeaders(200, 0)
+                    exchange.responseBody.use { out ->
+                        val sse = if (call == 1) {
+                            // Mid-stream exceed_context_size_error without explicit code field -> defaults to 400.
+                            "data: {\"prompt_progress\":{\"total\":16384,\"processed\":14336,\"cache\":0,\"time_ms\":1200}}\n\n" +
+                                "data: {\"error\":{\"message\":\"Context size has been exceeded.\",\"type\":\"exceed_context_size_error\",\"n_prompt_tokens\":16384,\"n_ctx\":16384}}\n\n"
+                        } else {
+                            // Immediate follow-up ("继续") succeeds cleanly.
+                            "data: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"content\":\"继续回复\"}}]}\n\n" +
+                                "data: {\"choices\":[{\"finish_reason\":\"stop\",\"index\":0,\"delta\":{}}]}\n\n" +
+                                "data: [DONE]\n\n"
+                        }
+                        out.write(sse.toByteArray(StandardCharsets.UTF_8))
+                        out.flush()
+                    }
+                }
+            }
+        ) { port ->
+            // 1. First request fails mid-stream with exceed_context_size_error -> HTTP 400 recoverable.
+            try {
+                LocalServerChatClient.streamChatCompletion(
+                    port = port,
+                    internalToken = "tok-overflow-recover",
+                    request = LocalServerChatClient.ChatCompletionRequest(
+                        model = "qwen4-35b-a3b-q2k",
+                        messages = listOf(LocalServerChatClient.ChatMessage.User("huge prompt")),
+                    ),
+                ) {}
+                fail("Expected LocalServerHttpException on mid-stream context overflow")
+            } catch (e: LocalServerChatClient.LocalServerHttpException) {
+                assertEquals(400, e.statusCode)
+                assertTrue(ServerFirstChatBridge.isContextOverflowError(e))
+                assertTrue(ServerFirstChatBridge.isRecoverableClientError(e))
+                val details = ServerFirstChatBridge.parseContextOverflowDetails(e)
+                assertEquals(16_384, details?.promptTokens)
+                assertEquals(16_384, details?.contextLimit)
+            }
+
+            // 2. Subsequent "继续" request on the same loopback server succeeds cleanly.
+            val deltas = mutableListOf<String>()
+            val completed = LocalServerChatClient.streamChatCompletion(
+                port = port,
+                internalToken = "tok-overflow-recover",
+                request = LocalServerChatClient.ChatCompletionRequest(
+                    model = "qwen4-35b-a3b-q2k",
+                    messages = listOf(LocalServerChatClient.ChatMessage.User("继续")),
+                ),
+            ) { ev ->
+                if (ev is LocalServerChatClient.StreamEvent.ContentDelta) {
+                    deltas += ev.text
+                }
+            }
+            assertEquals("stop", completed.finishReason)
+            assertEquals("继续回复", deltas.joinToString(""))
+            assertEquals(2, callCount.get())
         }
     }
 }

@@ -2056,6 +2056,202 @@ static common_chat_params common_chat_params_init_deepseek_v3_2(const common_cha
     return data;
 }
 
+// MiniCPM5 format: XML tool calls with no outer <tool_call> wrapper and optional CDATA values:
+//   <function name="fn"><param name="p">val</param><param name="code"><![CDATA[...]]></param></function>
+// Reasoning uses <think>\n...\n</think>\n\n (thinking ON: prompt ends with <think>\n;
+// thinking OFF: prompt ends with <think>\n\n</think>\n\n).
+static common_chat_params common_chat_params_init_minicpm5(const common_chat_template &          tmpl,
+                                                           const autoparser::generation_params & inputs) {
+    common_chat_params data;
+
+    data.prompt             = common_chat_template_direct_apply_impl(tmpl, inputs);
+    data.generation_prompt  = common_chat_template_generation_prompt_impl(tmpl, inputs);
+    data.format             = COMMON_CHAT_FORMAT_PEG_NATIVE;
+    data.supports_thinking  = true;
+    data.thinking_start_tag = "<think>";
+    data.thinking_end_tag   = "</think>";
+    data.preserved_tokens   = {
+        "<think>",
+        "</think>",
+        "<function",
+        "</function>",
+        "<param",
+        "</param>",
+        "<![CDATA[",
+        "]]>",
+    };
+    data.message_spans = common_chat_split_by_role(data.prompt, {
+        { "assistant", "<|im_start|>assistant\n" },
+        { "user",      "<|im_start|>user\n" },
+    });
+
+    const bool has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
+    const bool has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
+    const bool extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
+    const bool include_grammar     = has_response_format ||
+                                     (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
+
+    const std::string GEN_PROMPT  = "<|im_start|>assistant\n";
+    const std::string THINK_START = "<think>";
+    const std::string THINK_END   = "</think>";
+    const std::string FUNC_START  = "<function name=\"";
+    const std::string FUNC_END    = "</function>";
+    const std::string PARAM_START = "<param name=\"";
+    const std::string PARAM_END   = "</param>";
+    const std::string CDATA_START = "<![CDATA[";
+    const std::string CDATA_END   = "]]>";
+
+    if (inputs.has_continuation()) {
+        const auto & msg = inputs.continue_msg;
+
+        data.generation_prompt = GEN_PROMPT + THINK_START + "\n" + msg.reasoning_content;
+        if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
+            data.generation_prompt += "\n" + THINK_END + "\n\n" + msg.render_content();
+        }
+
+        data.prompt += data.generation_prompt;
+    }
+
+    auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
+        auto end = p.end();
+
+        auto gen_prefix = (!extract_reasoning && !inputs.enable_thinking && !data.generation_prompt.empty())
+            ? p.literal(data.generation_prompt)
+            : p.literal(GEN_PROMPT);
+
+        auto reasoning = p.eps();
+        if (extract_reasoning && inputs.enable_thinking) {
+            reasoning = p.optional(
+                p.optspace(THINK_START + "\n") +
+                p.reasoning(p.until(THINK_END)) +
+                p.optspace("\n" + THINK_END + "\n\n"));
+        } else if (extract_reasoning) {
+            // Thinking disabled with reasoning extraction requested: consume the empty
+            // <think>\n\n</think>\n\n block emitted by the generation prompt.
+            reasoning = p.optional(
+                p.literal(THINK_START) +
+                p.until(THINK_END) +
+                p.optspace("\n" + THINK_END + "\n\n"));
+        }
+
+        if (has_response_format) {
+            auto thinking_for_rf = (!extract_reasoning && inputs.enable_thinking)
+                ? p.optional(p.content(
+                      p.optspace(THINK_START + "\n") +
+                      p.until(THINK_END) +
+                      p.optspace("\n" + THINK_END + "\n\n")))
+                : reasoning;
+            auto response_format = p.rule("response-format",
+                p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)));
+            return gen_prefix + thinking_for_rf + p.space() + p.choice({
+                p.literal("```json") + p.space() + response_format + p.space() + p.literal("```"),
+                response_format,
+            }) + p.space() + end;
+        }
+
+        if (!has_tools || inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_NONE) {
+            return gen_prefix + reasoning + p.content(p.rest()) + end;
+        }
+
+        auto until_param_end = p.rule("until-param-end", p.until(PARAM_END));
+        auto until_cdata_end = p.rule("until-cdata-end", p.until(CDATA_END));
+
+        auto tool_choice = p.choice();
+        foreach_function(inputs.tools, [&](const json & tool) {
+            const auto & function = tool.at("function");
+            std::string  name     = function.at("name");
+            auto         params   = function.contains("parameters") ? function.at("parameters") : json::object();
+            const auto & props    = params.contains("properties") ? params.at("properties") : json::object();
+
+            auto schema_info = common_schema_info();
+            schema_info.resolve_refs(params);
+
+            common_peg_parser args_seq = p.eps();
+            if (!props.empty()) {
+                auto any_arg = p.choice();
+                for (const auto & [param_name, param_schema] : props.items()) {
+                    const bool is_string = schema_info.resolves_to_string(param_schema);
+
+                    auto arg_val = [&]() {
+                        if (is_string) {
+                            return p.choice({
+                                p.space() + p.literal(CDATA_START) +
+                                    p.tool_arg_string_value(until_cdata_end) +
+                                    p.literal(CDATA_END) + p.space(),
+                                p.tool_arg_string_value(until_param_end),
+                            });
+                        }
+                        auto json_val = p.tool_arg_json_value(p.schema(
+                            p.json(), "tool-" + name + "-arg-" + param_name + "-schema", param_schema, false));
+                        return p.choice({
+                            p.space() + p.literal(CDATA_START) + p.space() + json_val +
+                                p.space() + p.literal(CDATA_END) + p.space(),
+                            p.space() + json_val + p.space(),
+                        });
+                    }();
+
+                    auto arg = p.tool_arg(
+                        p.tool_arg_open(p.literal(PARAM_START) +
+                                        p.tool_arg_name(p.literal(param_name)) +
+                                        p.literal("\">")) +
+                        arg_val +
+                        p.tool_arg_close(p.literal(PARAM_END)));
+
+                    any_arg |= p.rule("tool-" + name + "-arg-" + param_name, arg);
+                }
+                args_seq = p.zero_or_more(any_arg + p.space());
+            }
+
+            auto func_parser = p.tool(
+                p.tool_open(p.literal(FUNC_START) + p.tool_name(p.literal(name)) + p.literal("\">")) +
+                p.space() + args_seq +
+                p.tool_close(p.literal(FUNC_END)));
+
+            tool_choice |= p.rule("tool-" + name, func_parser);
+        });
+
+        const bool require_tools = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+
+        common_peg_parser tool_calls = inputs.parallel_tool_calls
+            ? p.trigger_rule("tool-call", tool_choice + p.zero_or_more(p.space() + tool_choice) + p.space())
+            : p.trigger_rule("tool-call", tool_choice + p.space());
+
+        if (!require_tools) {
+            tool_calls = p.optional(tool_calls);
+        }
+
+        auto content_before_tools = p.content(p.until(FUNC_START));
+        return gen_prefix + reasoning + content_before_tools + tool_calls + end;
+    });
+
+    data.parser = parser.save();
+
+    if (include_grammar) {
+        data.grammar_lazy = !(has_response_format ||
+                              (has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED));
+        data.grammar = build_grammar([&](const common_grammar_builder & builder) {
+            foreach_function(inputs.tools, [&](const json & tool) {
+                const auto & function = tool.at("function");
+                auto         schema   = function.contains("parameters") ? function.at("parameters") : json::object();
+                builder.resolve_refs(schema);
+            });
+            if (has_response_format) {
+                auto schema = inputs.json_schema;
+                builder.resolve_refs(schema);
+            }
+            parser.build_grammar(builder, data.grammar_lazy);
+        });
+
+        if (data.grammar_lazy) {
+            data.grammar_triggers = {
+                { COMMON_GRAMMAR_TRIGGER_TYPE_WORD, FUNC_START },
+            };
+        }
+    }
+
+    return data;
+}
+
 namespace workaround {
 
 static void map_developer_role_to_system(json & messages) {
@@ -2349,6 +2545,15 @@ std::optional<common_chat_params> common_chat_try_specialized_template(
         return common_chat_params_init_gemma4(tmpl, params);
     }
 
+    // MiniCPM5 format detection: XML <function name="..."><param name="...">...</param></function>
+    if (src.find("<function name=\"") != std::string::npos &&
+        src.find("<param name=\"") != std::string::npos &&
+        src.find("</param>") != std::string::npos &&
+        src.find("</function>") != std::string::npos) {
+        LOG_DBG("Using specialized template: MiniCPM5\n");
+        return common_chat_params_init_minicpm5(tmpl, params);
+    }
+
     return std::nullopt;
 }
 
@@ -2589,6 +2794,50 @@ common_chat_msg common_chat_parse(const std::string &               input,
     return common_chat_peg_parse(params.parser, input, is_partial, params);
 }
 
+// Byte-fallback tokens can split a codepoint across chunks. Replace each
+// malformed subsequence, preserving adjacent ASCII delimiters. Only a valid
+// trailing prefix can wait for the next chunk. Allocate only on corruption.
+static std::optional<std::string> repair_chat_utf8(const std::string & input, bool is_partial) {
+    std::string repaired;
+    size_t start = 0;
+    for (size_t pos = 0; pos < input.size();) {
+        const auto lead = static_cast<unsigned char>(input[pos]);
+        if (lead < 0x80) {
+            ++pos;
+            continue;
+        }
+
+        const size_t width = lead < 0xc2 || lead > 0xf4 ? 0 : lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
+        const size_t first = pos++;
+        while (pos - first < width && pos < input.size()) {
+            const auto byte = static_cast<unsigned char>(input[pos]);
+            if ((byte & 0xc0) != 0x80) {
+                break;
+            }
+            // Exclude overlong encodings, surrogate codepoints and values above U+10FFFF.
+            if (pos == first + 1 && ((lead == 0xe0 && byte < 0xa0) || (lead == 0xed && byte >= 0xa0) ||
+                                     (lead == 0xf0 && byte < 0x90) || (lead == 0xf4 && byte >= 0x90))) {
+                break;
+            }
+            ++pos;
+        }
+        if (pos - first == width) {
+            continue;
+        }
+        if (is_partial && width && pos == input.size()) {
+            break;
+        }
+        repaired.append(input, start, first - start);
+        repaired += "\xEF\xBF\xBD";
+        start = pos;
+    }
+    if (!start) {
+        return std::nullopt;
+    }
+    repaired.append(input, start);
+    return repaired;
+}
+
 common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_parser,
                                       const std::string &               input,
                                       bool                              is_partial,
@@ -2601,19 +2850,32 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
         LOG_DBG("No parser definition detected, assuming pure content parser.");
     }
 
-    const std::string effective_input = params.generation_prompt.empty()
-        ? input
-        : params.generation_prompt + input;
-
-    //LOG_DBG("Parsing PEG input with format %s: %s\n", common_chat_format_name(params.format), effective_input.c_str());
-
     common_peg_parse_flags flags = COMMON_PEG_PARSE_FLAG_LENIENT;
     if (params.debug) {
         flags |= COMMON_PEG_PARSE_FLAG_DEBUG;
     }
 
-    common_peg_parse_context ctx(effective_input, flags);
+    // A lenient PEG can accept invalid scalars or ignore an incomplete suffix.
+    // Only repair generated bytes. Keep the template and grammar unchanged.
+    const auto repaired = repair_chat_utf8(input, is_partial);
+    common_peg_parse_context ctx(flags);
+    ctx.input = params.generation_prompt;
+    ctx.input += repaired ? *repaired : input;
     auto result = parser.parse(ctx);
+
+    // Never emit a tool call from repaired output. On rejection, report the
+    // original byte position, not an offset shifted by replacement characters.
+    auto reject_repair = [&]() -> common_chat_msg {
+        if (is_partial) {
+            return {};
+        }
+        common_peg_parse_context original(params.generation_prompt + input, flags);
+        const auto pos = parser.parse(original).end;
+        throw std::runtime_error(std::string("Failed to parse input at pos ") + std::to_string(pos));
+    };
+    if (repaired && result.fail()) {
+        return reject_repair();
+    }
 
     if (result.fail()) {
         // During partial parsing, return partial results if any AST nodes were captured
@@ -2636,8 +2898,7 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
             }
             return msg;
         }
-        throw std::runtime_error(std::string("Failed to parse input at pos ") + std::to_string(result.end) + ": " +
-                                 effective_input.substr(result.end));
+        throw std::runtime_error(std::string("Failed to parse input at pos ") + std::to_string(result.end));
     }
 
     common_chat_msg msg;
@@ -2650,6 +2911,9 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
         mapper = std::make_unique<common_chat_peg_mapper>(msg);
     }
     mapper->from_ast(ctx.ast, result);
+    if (repaired && !msg.tool_calls.empty()) {
+        return reject_repair();
+    }
 
     if (ctx.is_debug()) {
         fprintf(stderr, "\nAST for %s parse:\n%s\n", is_partial ? "partial" : "full", ctx.ast.dump().c_str());

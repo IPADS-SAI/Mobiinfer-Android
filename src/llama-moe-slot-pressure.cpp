@@ -1186,6 +1186,21 @@ void llama_moe_slot_runtime::impl::init_direct_chunks() {
 
 
 
+namespace {
+thread_local const void * g_tls_direct_eval_owner = nullptr;
+}
+
+const llama_moe_slot_runtime::impl * llama_moe_slot_runtime::impl::set_direct_eval_thread(
+        const impl * owner) noexcept {
+    const impl * prev = static_cast<const impl *>(g_tls_direct_eval_owner);
+    g_tls_direct_eval_owner = owner;
+    return prev;
+}
+
+bool llama_moe_slot_runtime::impl::is_direct_eval_thread() const noexcept {
+    return g_tls_direct_eval_owner == static_cast<const void *>(this);
+}
+
 void llama_moe_slot_runtime::impl::release_graph_pins_locked() {
     for (auto loc : graph_pins) global_slots->unpin(loc);
     graph_pins.clear();
@@ -1199,8 +1214,9 @@ void llama_moe_slot_runtime::impl::begin_direct_layer(const layer_state & state,
     const int route_slots = std::min<int>(256, n_slots);
     direct_small = rows > 0 && rows <= 8 && (n_slots <= route_slots || experts_per_row <= route_slots / rows);
     if (direct_small) {
-        // Top up one chunk at a layer boundary, before I/O workers reserve slots.
-        if (global_slots->available() < packed_reserve_slots) grow_packed_chunk(now_ns());
+        // Top up one chunk at a layer boundary on the main graph-eval thread,
+        // before I/O workers reserve slots.
+        if (global_slots->available() < packed_reserve_slots) grow_packed_chunk(now_ns(), /*can_sync_dsp=*/true);
         for (auto & b : state.bindings) {
             auto * table = b.chunk_routes;
             memset(table->data, 0xff, ggml_nbytes(table));
@@ -1214,12 +1230,24 @@ void llama_moe_slot_runtime::impl::begin_direct_layer(const layer_state & state,
 // mapping. A failed map rollback only marks the node in place; the caller
 // erases it when ext_unmap confirms the mapping is gone, and keeps it
 // quarantined otherwise so packed_pressure() can retry.
-bool llama_moe_slot_runtime::impl::allocate_packed_chunk(packed_chunk & chunk) {
-    if (!direct_buft) {
+//
+// Invariant (Hexagon DSP quiesce):
+//   - Only the main graph-eval thread (`can_sync_dsp == true`) may synchronize
+//     the target buffer's DSP session (`procs.buffer_sync`) before calling
+//     `procs.ext_prepare()`.
+//   - Worker/background threads (`io_pool`, `lookahead`, `prewarm`) pass
+//     `can_sync_dsp == false` and fail closed here without invoking
+//     `ext_prepare()` mid-graph.
+bool llama_moe_slot_runtime::impl::allocate_packed_chunk(packed_chunk & chunk, bool can_sync_dsp) {
+    const auto action = llama_moe::decide_direct_chunk_prepare(
+            direct_buft != nullptr, direct_growth_failed, can_sync_dsp);
+    if (action == llama_moe::direct_chunk_prepare_action::cpu_alloc) {
         chunk.data.reset(new (std::nothrow) uint8_t[packed_chunk_bytes]);
         return bool(chunk.data);
     }
-    if (direct_growth_failed) return false;
+    if (action != llama_moe::direct_chunk_prepare_action::sync_then_ext_prepare) {
+        return false;
+    }
     chunk.buffer.reset(ggml_backend_buft_alloc_buffer(direct_buft, packed_chunk_bytes));
     if (!chunk.buffer) {
         ++packed_backing_failures;
@@ -1227,6 +1255,11 @@ bool llama_moe_slot_runtime::impl::allocate_packed_chunk(packed_chunk & chunk) {
     }
     ggml_backend_buffer_set_usage(chunk.buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     const auto procs = lookup_fixedva_procs(chunk.buffer.get());
+    if (procs.buffer_sync && !procs.buffer_sync(chunk.buffer.get())) {
+        ++packed_mapping_failures;
+        chunk.buffer.reset();
+        return false;
+    }
     if (procs.ext_prepare && procs.ext_prepare(chunk.buffer.get())) {
         chunk.fd = chunk_fd(chunk.buffer.get());
         if (chunk.fd >= 0) return true;
@@ -1264,7 +1297,12 @@ void llama_moe_slot_runtime::impl::discard_unattached_packed_chunk(std::unordere
 
 
 
-void llama_moe_slot_runtime::impl::grow_packed_chunk(int64_t locked) {
+void llama_moe_slot_runtime::impl::grow_packed_chunk(int64_t locked, bool can_sync_dsp) {
+    // Worker/background threads must never issue DSP ext_prepare mid-graph or
+    // pollute the main thread's growth backoff timer.
+    if (direct_buft && !can_sync_dsp) {
+        return;
+    }
     if (packed_chunks.size() < std::min(packed_target, packed_auto_target) && locked >= packed_growth_retry_ns) {
         const int64_t required_kib = int64_t(packed_high_mb) * 1024 +
                                      int64_t((packed_chunk_bytes + 1023) / 1024);
@@ -1292,7 +1330,7 @@ void llama_moe_slot_runtime::impl::grow_packed_chunk(int64_t locked) {
         const uint32_t id = inserted->first;
         bool allocated = false;
         try {
-            allocated = allocate_packed_chunk(inserted->second);
+            allocated = allocate_packed_chunk(inserted->second, can_sync_dsp);
         } catch (...) {
             // allocate_packed_chunk only throws on unexpected backend
             // failures; quarantine any mapping it may have already created.
@@ -1337,8 +1375,9 @@ void llama_moe_slot_runtime::impl::grow_packed_chunk(int64_t locked) {
 
 
 
-bool llama_moe_slot_runtime::impl::acquire_packed_slot(llama_moe::global_slot_pool::location & loc, int64_t locked) {
-    if (!global_slots->available()) grow_packed_chunk(locked);
+bool llama_moe_slot_runtime::impl::acquire_packed_slot(
+        llama_moe::global_slot_pool::location & loc, int64_t locked, bool can_sync_dsp) {
+    if (!global_slots->available()) grow_packed_chunk(locked, can_sync_dsp);
     return global_slots->acquire(loc);
 }
 
@@ -1351,10 +1390,10 @@ bool llama_moe_slot_runtime::impl::reserve_direct_read(direct_read & read, struc
         bytes += iov[i].iov_len;
     }
     std::lock_guard<std::mutex> lock(packed_mutex);
-    // Only demand callbacks may prepare a new DSP mapping. Prefetch can
-    // run concurrently with DSP execution and uses existing chunks.
+    // Only main-thread demand callbacks may synchronize DSP and prepare a new
+    // mapping. Prefetch and I/O worker threads use existing chunks only.
     if (allow_growth) {
-        if (!acquire_packed_slot(read.loc, now_ns())) return false;
+        if (!acquire_packed_slot(read.loc, now_ns(), is_direct_eval_thread())) return false;
     } else if (!global_slots->acquire(read.loc)) {
         return false;
     }
@@ -1489,7 +1528,7 @@ bool llama_moe_slot_runtime::impl::packed_slot_copy(int layer, int expert, int b
         ++packed_hits;
     } else {
         if (hit) return true;
-        if (!acquire_packed_slot(loc, locked)) return false;
+        if (!acquire_packed_slot(loc, locked, is_direct_eval_thread())) return false;
     }
     auto & chunk = packed_chunks.at(loc.chunk);
     auto * base = chunk.buffer ? (uint8_t *) ggml_backend_buffer_get_base(chunk.buffer.get()) : chunk.data.get();
@@ -1541,13 +1580,20 @@ int64_t llama_moe_slot_runtime::impl::packed_pressure(long avail_kb, int32_t low
     std::lock_guard<std::mutex> lock(packed_mutex);
     if (synchronized) release_graph_pins_locked();
     size_t released = 0;
+    bool dsp_synced = false;
+    auto ensure_dsp_synced = [&](ggml_backend_buffer_t buf, const fixedva_procs & procs) -> bool {
+        if (dsp_synced || !procs.buffer_sync) return true;
+        if (!procs.buffer_sync(buf)) return false;
+        dsp_synced = true;
+        return true;
+    };
     if (direct_growth_failed && synchronized) {
         direct_growth_failed = false;
         for (auto it = packed_chunks.begin(); it != packed_chunks.end();) {
             if (!it->second.quarantined) { ++it; continue; }
             const auto buf = it->second.buffer.get();
             const auto procs = lookup_fixedva_procs(buf);
-            if (procs.ext_unmap && procs.ext_unmap(buf)) {
+            if (ensure_dsp_synced(buf, procs) && procs.ext_unmap && procs.ext_unmap(buf)) {
                 it = packed_chunks.erase(it);
                 released += packed_chunk_bytes;
             } else {
@@ -1569,7 +1615,7 @@ int64_t llama_moe_slot_runtime::impl::packed_pressure(long avail_kb, int32_t low
         if (it->second.buffer) {
             auto buf = it->second.buffer.get();
             const auto procs = lookup_fixedva_procs(buf);
-            if (!procs.ext_unmap || !procs.ext_unmap(buf)) {
+            if (!ensure_dsp_synced(buf, procs) || !procs.ext_unmap || !procs.ext_unmap(buf)) {
                 // Keep the allocation alive and invalidate every cache key
                 // before returning. A partial unmap cannot serve any hits.
                 direct_growth_failed = true;

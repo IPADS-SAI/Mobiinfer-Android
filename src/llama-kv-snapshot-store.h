@@ -51,8 +51,21 @@ struct llama_kv_snapshot_entry_info {
     ggml_type   type_v             = GGML_TYPE_F16;
     uint32_t    n_tokens           = 0;
     uint64_t    size_bytes         = 0;
+    std::string dft_spec_hash;
+    uint32_t    dft_n_ctx          = 0;
+    ggml_type   dft_type_k         = GGML_TYPE_F16;
+    ggml_type   dft_type_v         = GGML_TYPE_F16;
+    uint64_t    dft_size_bytes     = 0;
     uint64_t    created_epoch_ms   = 0;
     uint64_t    last_used_epoch_ms = 0;
+
+    bool has_draft() const {
+        return dft_size_bytes > 0 && !dft_spec_hash.empty();
+    }
+
+    uint64_t total_size_bytes() const {
+        return size_bytes + dft_size_bytes;
+    }
 };
 
 struct llama_kv_snapshot_stats {
@@ -97,31 +110,41 @@ public:
             size_t                                 n_tokens);
 
     // Check whether a valid, spec-matching snapshot currently exists for `key`.
+    // When `require_draft` is true, also requires a valid, spec-matching draft sidecar.
     bool has_snapshot(
             const std::string                    & key,
-            const llama_kv_snapshot_context_spec & spec) const;
+            const llama_kv_snapshot_context_spec & spec,
+            const llama_kv_snapshot_context_spec * dft_spec      = nullptr,
+            bool                                   require_draft = false) const;
 
-    // Atomically serialize sequence `seq_id` from `ctx` into the LRU store under the
+    // Atomically serialize sequence `seq_id` from `ctx` (and optionally its paired
+    // draft context `ctx_dft` as a `.dft.bin` sidecar) into the LRU store under the
     // deterministic key for `(spec, tokens[0..n_tokens))`. Evicts oldest LRU entries as
-    // needed to stay strictly within `max_bytes` and `max_entries`.
-    // Returns false if the store is closed, inputs are invalid, the snapshot exceeds
-    // max_bytes, or serialization/IO fails (leaving existing entries intact).
+    // needed to stay strictly within `max_bytes` (counting target + draft bytes) and
+    // `max_entries`. Returns false if the store is closed, inputs are invalid, the
+    // snapshot exceeds max_bytes, or serialization/IO fails (leaving existing entries intact).
     bool save_session_snapshot(
             llama_context                        * ctx,
             llama_seq_id                           seq_id,
             const llama_token                    * tokens,
             size_t                                 n_tokens,
             const llama_kv_snapshot_context_spec & spec,
-            std::string                          * out_key   = nullptr,
-            uint64_t                             * out_bytes = nullptr);
+            std::string                          * out_key       = nullptr,
+            uint64_t                             * out_bytes     = nullptr,
+            llama_context                        * ctx_dft       = nullptr,
+            const llama_kv_snapshot_context_spec * dft_spec      = nullptr,
+            uint64_t                             * out_dft_bytes = nullptr);
 
     // Validate compatibility spec, path containment, file integrity, and load sequence
-    // `seq_id` into `ctx`. On success, updates LRU last_used timestamp, populates
-    // `out_tokens` (if non-null), and returns true.
+    // `seq_id` into `ctx` (and optionally `ctx_dft` when a matching `.dft.bin` sidecar
+    // exists). On success, updates LRU last_used timestamp, populates `out_tokens` (if
+    // non-null), sets `out_dft_restored` (if non-null), and returns true.
+    // When `require_draft` is true and `ctx_dft`/`dft_spec` are provided, a missing or
+    // spec-mismatched draft sidecar is rejected cleanly as a miss without mutating `ctx`.
     // If `expected_tokens` is non-null, verifies exact token-for-token equality with the
     // snapshot header before succeeding.
     // Corrupt/truncated/mismatched files are rejected cleanly (and corrupt files removed
-    // from disk/index) without leaving partial sequence state in `ctx`.
+    // from disk/index) without leaving partial sequence state in `ctx` or `ctx_dft`.
     bool load_session_snapshot(
             llama_context                        * ctx,
             llama_seq_id                           seq_id,
@@ -129,7 +152,11 @@ public:
             const llama_kv_snapshot_context_spec & spec,
             std::vector<llama_token>             * out_tokens        = nullptr,
             const llama_token                    * expected_tokens   = nullptr,
-            size_t                                 expected_n_tokens = 0);
+            size_t                                 expected_n_tokens = 0,
+            llama_context                        * ctx_dft           = nullptr,
+            const llama_kv_snapshot_context_spec * dft_spec          = nullptr,
+            bool                                   require_draft     = false,
+            bool                                 * out_dft_restored  = nullptr);
 
     // Remove a single snapshot by key. Returns true if an entry existed and was removed.
     bool remove_snapshot(const std::string & key);
@@ -159,13 +186,24 @@ private:
         ggml_type   type_v             = GGML_TYPE_F16;
         uint32_t    n_tokens           = 0;
         uint64_t    size_bytes         = 0;
+        std::string dft_spec_hash;
+        uint32_t    dft_n_ctx          = 0;
+        ggml_type   dft_type_k         = GGML_TYPE_F16;
+        ggml_type   dft_type_v         = GGML_TYPE_F16;
+        uint64_t    dft_size_bytes     = 0;
         uint64_t    created_epoch_ms   = 0;
         uint64_t    last_used_epoch_ms = 0;
+
+        uint64_t total_bytes() const {
+            return size_bytes + dft_size_bytes;
+        }
     };
 
     static bool        is_valid_hex_key(const std::string & key);
     static std::string snapshot_filename_for_key(const std::string & key);
     static std::string stage_filename_for_key(const std::string & key);
+    static std::string draft_snapshot_filename_for_key(const std::string & key);
+    static std::string draft_stage_filename_for_key(const std::string & key);
 
     bool resolve_safe_child_locked(const std::string & filename, std::string & out_path) const;
     bool prepare_safe_tmp_path_locked(const std::string & full_path) const;

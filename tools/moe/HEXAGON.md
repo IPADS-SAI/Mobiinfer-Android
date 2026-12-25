@@ -1,10 +1,12 @@
 # Prepare externally stored experts for Hexagon
 
-> **Looking for the end-to-end conversion guide?** See
+> **Looking for the end-to-end conversion or NPU PTQ guide?** See
 > [`docs/gguf-hexagon-conversion-guide.md`](../../docs/gguf-hexagon-conversion-guide.md)
 > for the one-command converter (`tools/moe/convert_gguf_hexagon.py`),
-> `--compact-q3k` mixed-precision packing, and architecture notes for Qwen4,
-> GSQ-RCO-Q3_K, MiniCPM5, and Qwen3.5.
+> NPU-native `IQ4_NL` / `IQ{2,3,5}_NL_G16` & `--compact-q3k` mixed-precision
+> packing, and architecture notes for Qwen4, GSQ-RCO-Q3_K, MiniCPM5, and
+> Qwen3.5; see [`tools/moe/ptq/README.md`](ptq/README.md) for offline Hessian
+> PTQ calibration (`SwiGLU-AWQ + MoE-Reg GPTQ + Exact-CD`).
 
 The tools operate on existing GGUF weights; they do not train the model.
 Run from the repository root with Python 3.10+ and the dependencies in

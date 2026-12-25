@@ -1,0 +1,3 @@
+<resources>
+    <string name="image_chat_release_failed">Not enough memory. Could not unload the chat model, so image generation has stopped. Please restart the app and try again.</string>
+</resources>

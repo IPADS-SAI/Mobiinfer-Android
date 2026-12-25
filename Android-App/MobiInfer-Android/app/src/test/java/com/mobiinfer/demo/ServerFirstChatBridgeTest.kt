@@ -17,6 +17,24 @@ import java.util.concurrent.Executors
 class ServerFirstChatBridgeTest {
 
     @Test
+    fun prefillAllocationDetailsRequireTheTypedFailureAndValidCounts() {
+        val body = """{"code":503,"type":"moe_prefill_allocation_error","layer":0,"group":1,"required_slots":108}"""
+        fun parse(raw: String, status: Int = 503) = ServerFirstChatBridge.parsePrefillAllocationError(
+            LocalServerChatClient.LocalServerHttpException(status, raw),
+        )
+        val expected = ServerFirstChatBridge.Companion.PrefillAllocationError(0, 1, 108)
+        assertEquals(expected, parse(body))
+        val memory = body.dropLast(1) + ""","available_mib":1043,"reserve_mib":1024,"chunk_mib":56}"""
+        assertEquals(expected.copy(availableMiB = 1043, reserveMiB = 1024, chunkMiB = 56), parse(memory))
+        assertEquals(expected, parse("""{"error":$body}"""))
+        assertNull(parse(body, 500))
+        assertNull(parse(body.replace("moe_prefill_allocation_error", "unavailable_error")))
+        assertNull(parse(body.replace("108", "0")))
+        assertNull(parse(body.replace("108", "99999999999")))
+        assertNull(parse("bad json"))
+    }
+
+    @Test
     fun shouldUseServerFirstEnforcesAllRoutingAndFallbackGuards() {
         // Happy path: NPU MoE, silent/exposed loopback bound, token present, text-only.
         assertTrue(
@@ -107,7 +125,35 @@ class ServerFirstChatBridgeTest {
             )
         )
 
-        // First image turn before deferred mmproj reload -> falls back to JNI once to trigger native vision reload.
+        // Issue #377: First image turn with deferred mmproj registered on server stays on Server-First
+        // so the server's in-place lazy mmproj loader handles it without an 8 GB DMA-BUF reload storm.
+        assertTrue(
+            ServerFirstChatBridge.shouldUseServerFirst(
+                flagEnabled = true,
+                isHexagonNpuMoe = true,
+                loopbackPort = 8080,
+                internalToken = "tok-01",
+                hasBenchmarkRuntimeOverride = false,
+                hasPendingOrHistoryImages = true,
+                visionLoadedOnServer = false,
+                hasDeferredVisionOnServer = true,
+            )
+        )
+
+        // First image turn with NO deferred mmproj registered and vision not loaded -> preserves JNI fallback.
+        assertFalse(
+            ServerFirstChatBridge.shouldUseServerFirst(
+                flagEnabled = true,
+                isHexagonNpuMoe = true,
+                loopbackPort = 8080,
+                internalToken = "tok-01",
+                hasBenchmarkRuntimeOverride = false,
+                hasPendingOrHistoryImages = true,
+                visionLoadedOnServer = false,
+                hasDeferredVisionOnServer = false,
+            )
+        )
+        // Default parameter preserves legacy fallback when hasDeferredVisionOnServer is omitted.
         assertFalse(
             ServerFirstChatBridge.shouldUseServerFirst(
                 flagEnabled = true,
@@ -119,6 +165,17 @@ class ServerFirstChatBridgeTest {
                 visionLoadedOnServer = false,
             )
         )
+    }
+
+    @Test
+    fun ordinaryChatOmitsSystemAndFixesSeed() {
+        val bridge = ServerFirstChatBridge()
+        bridge.setSystemPrompt("")
+        val (request, _) = bridge.buildTurnRequest("qwen4-35b-a3b-q2k", "Hello", 256, false, 0.6f)
+        val payload = LocalServerChatClient.serializeChatRequest(request)
+        assertTrue(request.messages.single() is LocalServerChatClient.ChatMessage.User)
+        assertTrue(payload.contains("\"seed\":42"))
+        assertFalse(payload.contains("\"role\":\"system\""))
     }
 
     @Test
@@ -158,7 +215,7 @@ class ServerFirstChatBridgeTest {
         assertEquals(40, req2.sampling.topK)
         assertEquals(0.95f, req2.sampling.topP!!, 1e-6f)
         assertEquals(1.1f, req2.sampling.repeatPenalty!!, 1e-6f)
-        assertNull(req2.sampling.seed)
+        assertEquals(42L, req2.sampling.seed)
         assertEquals(true, req2.enableThinking)
 
         // Turn 2's messages[] prefix must be byte-identical to Turn 1's messages[].
@@ -625,5 +682,101 @@ class ServerFirstChatBridgeTest {
                 desiredMemoryBudgetMb = 6000,
             )
         )
+    }
+
+    @Test
+    fun contextOverflowErrorClassificationAndDetailExtraction() {
+        // 1. Pre-prefill HTTP 400 exceed_context_size_error with structured n_prompt_tokens / n_ctx.
+        val body400 = """{"error":{"code":400,"message":"request (22410 tokens) exceeds the available context size (16384 tokens), try increasing it","type":"exceed_context_size_error","n_prompt_tokens":22410,"n_ctx":16384}}"""
+        val ex400 = LocalServerChatClient.LocalServerHttpException(400, body400)
+        assertTrue(ServerFirstChatBridge.isContextOverflowError(ex400))
+        assertTrue(ServerFirstChatBridge.isRecoverableClientError(ex400))
+        val details400 = ServerFirstChatBridge.parseContextOverflowDetails(ex400)
+        assertEquals(22_410, details400?.promptTokens)
+        assertEquals(16_384, details400?.contextLimit)
+
+        // 2. Mid-stream context exhaustion even if an older server reports status 500 must still
+        //    be classified as recoverable so LlamaEngine stays ModelReady (never wedges subsequent sends).
+        val body500Ctx = """{"error":{"code":500,"message":"Context size has been exceeded.","type":"server_error"}}"""
+        val ex500Ctx = LocalServerChatClient.LocalServerHttpException(500, body500Ctx)
+        assertTrue(ServerFirstChatBridge.isContextOverflowError(ex500Ctx))
+        assertTrue(ServerFirstChatBridge.isRecoverableClientError(ex500Ctx))
+
+        // 3. Unrelated 500 server error (including one incidentally mentioning "context size")
+        //    must NOT be misclassified as a recoverable context overflow.
+        val ex500Other = LocalServerChatClient.LocalServerHttpException(500, "internal worker crash")
+        assertFalse(ServerFirstChatBridge.isContextOverflowError(ex500Other))
+        assertFalse(ServerFirstChatBridge.isRecoverableClientError(ex500Other))
+
+        val ex500InitCtx = LocalServerChatClient.LocalServerHttpException(500, "failed to initialize context size")
+        assertFalse(ServerFirstChatBridge.isContextOverflowError(ex500InitCtx))
+        assertFalse(ServerFirstChatBridge.isRecoverableClientError(ex500InitCtx))
+    }
+
+    @Test
+    fun failedOverflowTurnDoesNotCorruptBridgeHistoryAndContinueSucceeds() {
+        val bridge = ServerFirstChatBridge()
+        bridge.setSystemPrompt("You are helpful.")
+
+        // Turn 1 succeeds and commits.
+        val (_, u1) = bridge.buildTurnRequest(
+            modelId = "qwen4-35b-a3b-q2k",
+            userText = "Describe this screenshot.",
+            maxTokens = 16_384,
+            enableThinking = true,
+            temperature = 0.6f,
+        )
+        bridge.commitTurn(u1, "<think>looking</think>It shows a menu.")
+
+        // Turn 2 builds a huge prompt that fails with context overflow (never committed).
+        val (hugeReq, _) = bridge.buildTurnRequest(
+            modelId = "qwen4-35b-a3b-q2k",
+            userText = "A".repeat(90_000) + " 总结",
+            maxTokens = 16_384,
+            enableThinking = true,
+            temperature = 0.6f,
+        )
+        assertEquals(4, hugeReq.messages.size) // [system, u1, a1, huge]
+
+        // Turn 3 ("继续") immediately after failed Turn 2 must NOT contain the failed huge message.
+        val (contReq, u3) = bridge.buildTurnRequest(
+            modelId = "qwen4-35b-a3b-q2k",
+            userText = "继续",
+            maxTokens = 16_384,
+            enableThinking = true,
+            temperature = 0.6f,
+        )
+        assertEquals(4, contReq.messages.size) // [system, u1, a1, "继续"]
+        val lastUser = contReq.messages.last() as LocalServerChatClient.ChatMessage.User
+        assertEquals("继续", lastUser.text)
+        bridge.commitTurn(u3, "Sure, continuing.")
+        assertTrue(bridge.hasCommittedTurns())
+    }
+
+    @Test
+    fun conversationStoreToHistoryTurnsSkipsExcludedFailedOverflowTurn() {
+        // Covers both zero-token overflow rejection AND mid-stream overflow with non-empty
+        // partial AiMessage text: neither the excluded UserMessage nor its paired partial
+        // AiMessage may leak into toHistoryTurns() or create consecutive assistant turns.
+        val msgs = listOf(
+            ChatMessage.UserMessage(id = 1L, text = "Hello"),
+            ChatMessage.AiMessage(id = 2L, text = "Hi there"),
+            ChatMessage.UserMessage(id = 3L, text = "Huge overflow document", excludeFromHistory = true),
+            ChatMessage.AiMessage(id = 4L, text = "", status = "Context limit exceeded"),
+            ChatMessage.UserMessage(id = 5L, text = "Mid-stream overflow prompt", excludeFromHistory = true),
+            ChatMessage.AiMessage(id = 6L, text = "Partial stale reply before overflow", status = "Context limit exceeded"),
+            ChatMessage.UserMessage(id = 7L, text = "继续"),
+            ChatMessage.AiMessage(id = 8L, text = "Continuing cleanly."),
+        )
+        val turns = ConversationStore.toHistoryTurns(msgs)
+        assertEquals(4, turns.size)
+        assertEquals("user", turns[0].role)
+        assertEquals("Hello", turns[0].text)
+        assertEquals("assistant", turns[1].role)
+        assertEquals("Hi there", turns[1].text)
+        assertEquals("user", turns[2].role)
+        assertEquals("继续", turns[2].text)
+        assertEquals("assistant", turns[3].role)
+        assertEquals("Continuing cleanly.", turns[3].text)
     }
 }

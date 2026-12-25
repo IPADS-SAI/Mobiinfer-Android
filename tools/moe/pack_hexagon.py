@@ -30,8 +30,23 @@ QUANT_TYPES = {
     "Q4_K": 12,
     "Q5_K": 13,
     "Q6_K": 14,
+    "IQ4_NL": 20,
     "Q1_0": 41,
     "Q2_0": 42,
+    "IQ2_NL": 43,
+    "IQ3_NL": 44,
+    "IQ2_NL_G16": 45,
+    "IQ3_NL_G16": 46,
+    "IQ5_NL_G16": 47,
+}
+
+# Tiled weight inner-dimension alignment for formats whose Hexagon 32xK tile has K > 32.
+TILE_K_ALIGN = {
+    "IQ2_NL": 64,
+    "IQ3_NL": 64,
+    "IQ2_NL_G16": 64,
+    "IQ3_NL_G16": 64,
+    "IQ5_NL_G16": 64,
 }
 
 
@@ -84,7 +99,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if qtype not in QUANT_TYPES or len(shape) != 3 or shape[0] <= 0 or shape[1] <= 0 or shape[2] != count:
             raise ValueError(f"unsupported expert type/shape: {entry['tensor_name']}")
         block, block_bytes = GGML_QUANT_SIZES[GGMLQuantizationType(QUANT_TYPES[qtype])]
-        min_k_align = 256 if (args.compact_q3k and qtype == "Q3_K") else max(32, block)
+        min_k_align = 256 if (args.compact_q3k and qtype == "Q3_K") else max(32, block, TILE_K_ALIGN.get(qtype, 32))
         if shape[0] % min_k_align != 0:
             raise ValueError(
                 f"unsupported expert inner dimension {shape[0]} (must be multiple of {min_k_align}): "

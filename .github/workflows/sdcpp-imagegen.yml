@@ -1,0 +1,119 @@
+name: ImageGen CI
+
+on:
+  pull_request:
+    paths:
+      - ".gitmodules"
+      - "third_party/stable-diffusion.cpp"
+      - "patches/sdcpp/**"
+      - "tools/imagegen/**"
+      - "tools/moe/**"
+      - "src/moe/**"
+      - "tests/test-mobi-moe-bridge.cpp"
+      - "tests/CMakeLists.txt"
+      - "CMakeLists.txt"
+      - "ggml/src/ggml-hexagon/tests/**"
+      - "Android-App/MobiInfer-Android/app/src/main/cpp/**"
+      - "Android-App/MobiInfer-Android/app/src/main/java/**"
+      - "Android-App/MobiInfer-Android/app/src/main/res/**"
+      - "Android-App/MobiInfer-Android/app/build.gradle.kts"
+      - ".github/workflows/sdcpp-imagegen.yml"
+  push:
+    branches: [ main, dev ]
+    paths:
+      - ".gitmodules"
+      - "third_party/stable-diffusion.cpp"
+      - "patches/sdcpp/**"
+      - "tools/imagegen/**"
+      - "tools/moe/**"
+      - "src/moe/**"
+      - "tests/test-mobi-moe-bridge.cpp"
+      - "tests/CMakeLists.txt"
+      - "CMakeLists.txt"
+      - "ggml/src/ggml-hexagon/tests/**"
+      - "Android-App/MobiInfer-Android/app/src/main/cpp/**"
+      - "Android-App/MobiInfer-Android/app/src/main/java/**"
+      - "Android-App/MobiInfer-Android/app/src/main/res/**"
+      - "Android-App/MobiInfer-Android/app/build.gradle.kts"
+      - ".github/workflows/sdcpp-imagegen.yml"
+
+jobs:
+  host-check:
+    name: ImageGen Build & ABI Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      - name: Initialize pinned SDCPP and nested ggml submodules
+        run: |
+          set -euo pipefail
+          git submodule sync -- third_party/stable-diffusion.cpp
+          git submodule update --init --checkout -- third_party/stable-diffusion.cpp
+          git -C third_party/stable-diffusion.cpp submodule sync -- ggml
+          git -C third_party/stable-diffusion.cpp submodule update --init --checkout -- ggml
+
+      - name: Install host build tools
+        run: sudo apt-get update && sudo apt-get install -y ccache ninja-build python3-numpy
+
+      - name: Configure ccache (ImageGen host)
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: sdcpp-imagegen-host
+          max-size: 1G
+
+      - name: Verify prepare-sdcpp and APK manifest validator
+        run: python3 -m unittest discover -s tools/imagegen -p 'test_*.py' -v
+
+      - name: Build and run test_image_policy (with -Werror and -DNDEBUG)
+        run: |
+          set -euo pipefail
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -DNDEBUG \
+            -I tools/imagegen tools/imagegen/test_image_policy.cpp \
+            -o build_test_image_policy
+          ./build_test_image_policy
+          rm -f build_test_image_policy
+
+      - name: Verify SDCPP MoE expert packager tests
+        run: python3 -m unittest discover -s tools/moe -p 'test_sdcpp_experts.py' -v
+
+      - name: Build and run test-mobi-moe-bridge via root CMake
+        run: |
+          set -euo pipefail
+          cmake -S . -B build/mobi-moe-host -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DLLAMA_BUILD_TESTS=ON \
+            -DLLAMA_BUILD_TOOLS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_SERVER=OFF \
+            -DLLAMA_BUILD_APP=OFF \
+            -DLLAMA_BUILD_UI=OFF \
+            -DGGML_OPENMP=OFF -DGGML_NATIVE=OFF -DGGML_CCACHE=OFF \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build build/mobi-moe-host --parallel 4 --target test-mobi-moe-bridge
+          ctest --test-dir build/mobi-moe-host -R '^test-mobi-moe-bridge$' --output-on-failure --no-tests=error
+
+      - name: Run Hexagon skel selection test against patched image ggml
+        run: bash ggml/src/ggml-hexagon/tests/run-skel-select-test.sh
+
+      - name: Run Hexagon image memory policy test against patched image ggml
+        run: bash ggml/src/ggml-hexagon/tests/run-memory-policy-test.sh
+
+      - name: Build and dlopen host imagegen shared library
+        run: |
+          set -euo pipefail
+          cmake -S tools/imagegen -B build/imagegen-host -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_OPENMP=OFF -DGGML_NATIVE=OFF -DGGML_CCACHE=OFF \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build build/imagegen-host --parallel 4 --target imagegen
+          ldd -r build/imagegen-host/libimagegen.so
+
+      - name: Show ccache statistics
+        if: always()
+        run: command -v ccache >/dev/null && ccache -s || true
+          python3 -c 'import ctypes, sys; ctypes.CDLL(sys.argv[1])' build/imagegen-host/libimagegen.so

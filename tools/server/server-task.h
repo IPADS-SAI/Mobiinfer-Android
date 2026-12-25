@@ -28,6 +28,7 @@ enum server_task_type {
     SERVER_TASK_TYPE_SET_LORA,
     SERVER_TASK_TYPE_SET_RESIDUAL_PROJ,
     SERVER_TASK_TYPE_ENSURE_MMPROJ,
+    SERVER_TASK_TYPE_SET_IMAGE_TOKEN_LIMITS,
 };
 
 // TODO: change this to more generic "response_format" to replace the "format_response_*" in server-common
@@ -97,6 +98,21 @@ struct task_params {
     json to_json(bool only_metrics = false) const;
 };
 
+enum anthropic_block_type {
+    ANTHROPIC_BLOCK_NONE,
+    ANTHROPIC_BLOCK_THINKING,
+    ANTHROPIC_BLOCK_TEXT,
+    ANTHROPIC_BLOCK_TOOL_USE,
+};
+
+struct anthropic_stream_state {
+    bool                 message_started  = false;
+    anthropic_block_type active_type      = ANTHROPIC_BLOCK_NONE;
+    size_t               active_index     = 0;
+    size_t               active_tool_idx  = std::string::npos;
+    size_t               next_block_index = 0;
+};
+
 // struct for tracking the state of a task (e.g., for streaming)
 struct task_result_state {
     // tracking diffs for partial tool calls
@@ -107,10 +123,14 @@ struct task_result_state {
     std::vector<std::string> generated_tool_call_ids;
     std::unordered_set<size_t> sent_tool_call_names;
 
-    // for OpenAI Responses and Anthropic streaming API:
-    // track output item / content block state across chunks
+    // for OpenAI Responses streaming API:
+    // track output item state across chunks
     bool thinking_block_started = false;
     bool text_block_started = false;
+
+    // for Anthropic Messages streaming API:
+    // monotonic content block state machine across chunks
+    anthropic_stream_state anthropic_state;
 
     // for OpenAI Responses streaming API
     const std::string oai_resp_id;
@@ -176,6 +196,13 @@ struct server_task {
         float scale = 0.0f;
     };
     residual_proj_action residual_proj;
+
+    // used by SERVER_TASK_TYPE_SET_IMAGE_TOKEN_LIMITS
+    struct image_token_limits_action {
+        int min_tokens = -1;
+        int max_tokens = -1;
+    };
+    image_token_limits_action image_token_limits;
 
     server_task() = default;
 
@@ -383,20 +410,16 @@ struct server_task_result_cmpl_final : server_task_result {
     std::string oai_resp_reasoning_id;
     std::string oai_resp_message_id;
 
+    // for Anthropic Messages streaming API (snapshot of state BEFORE this chunk)
+    anthropic_stream_state anthropic_state;
+
     virtual bool is_stop() override {
         return true; // in stream mode, final responses are considered stop
     }
 
     virtual json to_json() override;
 
-    virtual void update(task_result_state & state) override {
-        is_updated = true;
-        oaicompat_msg = state.update_chat_msg(content, false, oaicompat_msg_diffs);
-
-        oai_resp_id = state.oai_resp_id;
-        oai_resp_reasoning_id = state.oai_resp_reasoning_id;
-        oai_resp_message_id = state.oai_resp_message_id;
-    }
+    virtual void update(task_result_state & state) override;
 
     json to_json_non_oaicompat();
 
@@ -451,8 +474,8 @@ struct server_task_result_cmpl_partial : server_task_result {
     std::string oai_resp_message_id;
     std::string oai_resp_fc_id;
 
-    // for Anthropic API: track if any reasoning content has been generated
-    bool anthropic_has_reasoning = false;
+    // for Anthropic Messages streaming API (snapshot of state BEFORE this chunk)
+    anthropic_stream_state anthropic_state;
 
     virtual bool is_stop() override {
         return false; // in stream mode, partial responses are not considered stop
@@ -501,6 +524,8 @@ struct server_task_result_rerank : server_task_result {
 struct server_task_result_error : server_task_result {
     error_type err_type = ERROR_TYPE_SERVER;
     std::string err_msg;
+
+    llama_moe_prefill_error prefill_error{};
 
     // for ERROR_TYPE_EXCEED_CONTEXT_SIZE
     int32_t n_prompt_tokens = 0;
@@ -587,6 +612,13 @@ struct server_task_result_ensure_mmproj : server_task_result {
     bool        allow_image = false;
     bool        allow_audio = false;
     std::string error;
+
+    virtual json to_json() override;
+};
+
+struct server_task_result_set_image_token_limits : server_task_result {
+    bool ok           = false;
+    bool applied_live = false;
 
     virtual json to_json() override;
 };

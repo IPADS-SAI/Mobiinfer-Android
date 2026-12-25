@@ -430,7 +430,12 @@ extern "C" {
         GGML_TYPE_NVFP4   = 40, // NVFP4 (4 blocks, E4M3 scale)
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
-        GGML_TYPE_COUNT   = 43,
+        GGML_TYPE_IQ2_NL     = 43,
+        GGML_TYPE_IQ3_NL     = 44,
+        GGML_TYPE_IQ2_NL_G16 = 45,
+        GGML_TYPE_IQ3_NL_G16 = 46,
+        GGML_TYPE_IQ5_NL_G16 = 47,
+        GGML_TYPE_COUNT      = 48,
     };
 
     // precision
@@ -476,6 +481,11 @@ extern "C" {
         GGML_FTYPE_MOSTLY_NVFP4   = 26, // except 1d tensors
         GGML_FTYPE_MOSTLY_Q1_0    = 27, // except 1d tensors
         GGML_FTYPE_MOSTLY_Q2_0    = 28, // except 1d tensors
+        GGML_FTYPE_MOSTLY_IQ2_NL     = 29, // except 1d tensors
+        GGML_FTYPE_MOSTLY_IQ3_NL     = 30, // except 1d tensors
+        GGML_FTYPE_MOSTLY_IQ2_NL_G16 = 31, // except 1d tensors
+        GGML_FTYPE_MOSTLY_IQ3_NL_G16 = 32, // except 1d tensors
+        GGML_FTYPE_MOSTLY_IQ5_NL_G16 = 33, // except 1d tensors
     };
 
     // available tensor operations:
@@ -2390,6 +2400,11 @@ extern "C" {
         GGML_SORT_ORDER_DESC,
     };
 
+    // CPU hint in GGML_OP_ARGSORT op_params[1] to preserve input order on ties.
+    enum ggml_argsort_flags {
+        GGML_ARGSORT_CPU_STABLE = 1,
+    };
+
     GGML_API struct ggml_tensor * ggml_argsort(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
@@ -2400,6 +2415,13 @@ extern "C" {
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
             int                   k);
+
+    // Optional CPU selection hint in GGML_OP_TOP_K op_params[0]. Other backends
+    // retain their own tie policy. The default output remains unordered.
+    enum ggml_top_k_flags {
+        GGML_TOP_K_CPU_PREFER_LOW_INDEX = 1,
+        GGML_TOP_K_CPU_SORT_SELECTED    = 2, // with PREFER_LOW_INDEX
+    };
 
     // top k elements per row
     // note: the resulting top k indices are in no particular order

@@ -744,6 +744,7 @@ static int vtcm_alloc(struct htp_context * ctx, uint64_t size_override) {
 
     ctx->vtcm_base          = (uint8_t *) vtcm_ptr;
     ctx->vtcm_size          = vtcm_size;
+    ctx->vtcm_total_size    = vtcm_size;
     ctx->vtcm_rctx          = rctx;
     atomic_store(&ctx->vtcm_valid, false);
     atomic_store(&ctx->vtcm_needs_release, false);
@@ -2228,7 +2229,7 @@ static void mdev_group_init(struct htp_context * ctx, const struct htp_opbatch_r
 }
 
 static int proc_op_req(struct htp_ops_context * octx, struct htp_buf_desc * bufs, uint32_t n_bufs,
-                       struct htp_tensor * tens, uint32_t idx, struct htp_op_desc * op, uint32_t * diagnostics,
+                       struct htp_tensor * tens, uint32_t n_tens, uint32_t idx, struct htp_op_desc * op, uint32_t * diagnostics,
                        const struct htp_vtcm_pin_bank * pin_in, const struct htp_vtcm_pin_bank * pin_out) {
     memcpy(octx->op_params,     op->params, sizeof(octx->op_params));
     memcpy(octx->kernel_params, op->kernel_params, sizeof(octx->kernel_params));
@@ -2263,6 +2264,20 @@ static int proc_op_req(struct htp_ops_context * octx, struct htp_buf_desc * bufs
     }
 
     htp_dcache_flush_dirty_tensors(octx->ctx, octx->src, HTP_OP_MAX_INPUTS);
+
+    // For HTP_MM_VARIANT_SWIGLU_MMID_COLOCATED, apply any incoming VTCM pin override for
+    // the implicit colocated act_up (recomputing octx->op_params[4..6]), and flush its DDR
+    // range from L2 dcache whenever act_up stays in DDR.
+    struct htp_tensor coloc_up_ddr;
+    const enum htp_coloc_up_status up_status = htp_vtcm_pin_apply_coloc_up(
+        op, tens, n_tens, octx->src[1], pin_in, octx->op_params, &coloc_up_ddr);
+    if (up_status == HTP_COLOC_UP_INVALID) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+    if (up_status == HTP_COLOC_UP_FLUSH) {
+        const struct htp_tensor * coloc_up_ptr = &coloc_up_ddr;
+        htp_dcache_flush_dirty_tensors(octx->ctx, &coloc_up_ptr, 1);
+    }
 
     // Prep output tensors (with optional inter-op VTCM-pinned outgoing overrides)
     for (uint32_t i = 0; i < HTP_OP_MAX_OUTPUTS; i++) {
@@ -2491,7 +2506,7 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
         profile_start(ctx->profiler, &prof);
 
         uint32_t diagnostics = 0;
-        op_status = proc_op_req(octx, bufs, n_bufs, tens, i, &ops[i], &diagnostics,
+        op_status = proc_op_req(octx, bufs, n_bufs, tens, n_tens, i, &ops[i], &diagnostics,
                                 pin_in.count > 0 ? &pin_in : NULL,
                                 pin_out.count > 0 ? &pin_out : NULL);
 

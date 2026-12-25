@@ -418,7 +418,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
 // LLAMA_QWEN4_PLE_HOIST is parsed via llama_model_config::should_hoist_ple().
 
 llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_params & params) :
-    llm_build_delta_net_base(params), model(model) {
+    llm_build_delta_net_base(params),
+    model(model),
+    capture_qsa_topk(!params.embeddings_layer_inp_skip && params.n_outputs > 0) {
     const int64_t hc = hparams.dsv4_hc_mult;
 
     GGML_ASSERT(hparams.n_embd_head_v() == hparams.n_embd_head_k());
@@ -473,7 +475,8 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
     cb(res_hc, "hc_init", -1);
 
     for (int il = 0; il < n_main; ++il) {
-        if (!params.embeddings_layer_inp_skip &&
+        if (!cparams.embeddings_layer_inp_post_hc &&
+            !params.embeddings_layer_inp_skip &&
             (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
             cb(res->t_layer_inp[il], "layer_inp", il);
@@ -491,6 +494,14 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
                 model.layers[il].hc_attn_up,
                 model.layers[il].hc_attn_inject, model.layers[il].hc_attn_down_inject,
                 &inject, il);
+
+        if (cparams.embeddings_layer_inp_post_hc &&
+            !params.embeddings_layer_inp_skip &&
+            (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+            res->t_layer_inp[il] = cur;
+            cb(res->t_layer_inp[il], "layer_inp_post_hc", il);
+            ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+        }
 
         ggml_build_forward_expand(gf, cur);
 
@@ -816,7 +827,7 @@ static bool qsa_can_use_block_topk(
     }
     const int64_t n_blocks = (n_kv + r - 1) / r;
     const int64_t k_blk    = (width + r - 1) / r + 1;
-    if (n_blocks < k_blk || ubatch.is_pos_2d()) {
+    if (n_blocks < k_blk) {
         return false;
     }
 
@@ -839,13 +850,24 @@ static bool qsa_can_use_block_topk(
         }
     }
 
+    const bool is_pos_2d = ubatch.is_pos_2d();
     llama_pos p_min = ubatch.pos[0];
     for (int64_t i = 0; i < n_tps; ++i) {
-        if (ubatch.pos[i] < 0) {
+        const llama_pos p1 = ubatch.pos[i];
+        if (p1 < 0) {
             return false;
         }
-        if (ubatch.pos[i] < p_min) {
-            p_min = ubatch.pos[i];
+        if (is_pos_2d) {
+            // Pure-text M-RoPE (n_pos == 4) broadcasts pos[i] across (t, y, x) sections.
+            // True 2D image/video tokens have divergent y/x coordinates and require the full 2D kq_mask.
+            const llama_pos p1_y = ubatch.pos[i + n_tps];
+            const llama_pos p1_x = ubatch.pos[i + 2 * n_tps];
+            if (p1_y != p1 || p1_x != p1) {
+                return false;
+            }
+        }
+        if (p1 < p_min) {
+            p_min = p1;
         }
     }
     const int64_t b_min = ((int64_t) p_min + 1) / r;
@@ -866,8 +888,19 @@ static bool qsa_can_use_block_topk(
     }
 
     const uint8_t full_mask = (uint8_t) ((1u << r) - 1u);
-    std::vector<uint8_t> slot_mask((size_t) n_blocks, 0u);
-    for (int64_t j = 0; j < n_kv; ++j) {
+    // Fast-path: blocks [0, prefix_blks) are already verified dense-identity across both
+    // attn_cells and idx_cells for seq0 (pos_attn(j) == pos_idx(j) == j, !empty, sole seq0),
+    // so steady-state decode only scans the trailing O(ubatch) cells in [prefix_cells, used_p1).
+    const int64_t prefix_blks  = std::min<int64_t>(
+            n_blocks, mctx_hyb->get_qsa_identity_prefix_blks(seq0, (uint32_t) r, n_kv));
+    const int64_t prefix_cells = prefix_blks * r;
+    const int64_t tail_blocks  = n_blocks - prefix_blks;
+    const int64_t used_p1      = std::min<int64_t>(
+            n_kv, (int64_t) std::max(attn_cells.used_max_p1(), idx_cells.used_max_p1()));
+
+    auto & tail_slot_mask = mctx_hyb->scratch_qsa_topk_slot_mask();
+    tail_slot_mask.assign((size_t) tail_blocks, 0u);
+    for (int64_t j = prefix_cells; j < used_p1; ++j) {
         const bool a_empty = attn_cells.is_empty(j);
         const bool i_empty = idx_cells.is_empty(j);
         if (a_empty != i_empty) {
@@ -885,20 +918,25 @@ static bool qsa_can_use_block_topk(
             return false;
         }
         const int64_t b = (int64_t) pa / r;
-        if (b >= n_blocks) {
+        if (b < prefix_blks || b >= n_blocks) {
+            // b < prefix_blks collides with an already-full identity prefix block.
             return false;
         }
+        const size_t  tb  = (size_t) (b - prefix_blks);
         const uint8_t bit = (uint8_t) (1u << ((int64_t) pa % r));
-        if (slot_mask[(size_t) b] & bit) {
+        if (tail_slot_mask[tb] & bit) {
             return false;
         }
-        slot_mask[(size_t) b] |= bit;
+        if (is_pos_2d && pa >= p_min && attn_cells.ext_get((uint32_t) j).is_2d_gt(pa, pa)) {
+            return false;
+        }
+        tail_slot_mask[tb] |= bit;
     }
 
-    int64_t n_complete_before_bmin = 0;
     const int64_t b_min_clamped = std::min<int64_t>(b_min, n_blocks);
-    for (int64_t b = 0; b < b_min_clamped; ++b) {
-        if (slot_mask[(size_t) b] == full_mask) {
+    int64_t n_complete_before_bmin = std::min<int64_t>(b_min_clamped, prefix_blks);
+    for (int64_t b = prefix_blks; b < b_min_clamped; ++b) {
+        if (tail_slot_mask[(size_t) (b - prefix_blks)] == full_mask) {
             ++n_complete_before_bmin;
         }
     }
@@ -908,15 +946,22 @@ static bool qsa_can_use_block_topk(
 
     for (int64_t i = 0; i < n_tps; ++i) {
         const int64_t p1     = (int64_t) ubatch.pos[i];
+        if (is_pos_2d && p1 < prefix_cells &&
+            !attn_cells.is_empty((uint32_t) p1) &&
+            attn_cells.ext_get((uint32_t) p1).is_2d_gt((llama_pos) p1, (llama_pos) p1)) {
+            return false;
+        }
         const int64_t b_tail = (p1 + 1) / r;
         const int64_t t_rem  = (p1 + 1) % r;
         if (t_rem > 0) {
             if (b_tail >= n_blocks) {
                 return false;
             }
-            const uint8_t need_mask = (uint8_t) ((1u << t_rem) - 1u);
-            if ((slot_mask[(size_t) b_tail] & need_mask) != need_mask) {
-                return false;
+            if (b_tail >= prefix_blks) {
+                const uint8_t need_mask = (uint8_t) ((1u << t_rem) - 1u);
+                if ((tail_slot_mask[(size_t) (b_tail - prefix_blks)] & need_mask) != need_mask) {
+                    return false;
+                }
             }
         }
     }
@@ -979,24 +1024,64 @@ public:
             }
 
             const auto & idx_cells = mctx->get_idx()->get_kv()->get_cells(seq0);
-            std::vector<int32_t> filled((size_t) n_blocks, 0);
-            std::fill(dst_blk_cells, dst_blk_cells + r * n_blocks, 0);
+            const int64_t idx_used_p1 = std::min<int64_t>(n_kv, (int64_t) idx_cells.used_max_p1());
+            int64_t prefix_blks = std::min<int64_t>(
+                    n_blocks, mctx->get_qsa_identity_prefix_blks(seq0, ratio, n_kv));
+            auto & tail_filled = mctx->scratch_qsa_input_filled();
 
             bool oor = false;
-            for (int64_t j = 0; j < n_kv; ++j) {
-                if (idx_cells.is_empty(j)) {
-                    continue;
+            bool need_full_scan = (prefix_blks == 0);
+            if (!need_full_scan) {
+                const int64_t prefix_cells = prefix_blks * r;
+                std::memcpy(dst_blk_cells, mctx->get_qsa_identity_iota((uint32_t) prefix_cells),
+                        (size_t) prefix_cells * sizeof(int32_t));
+                if (r * n_blocks > prefix_cells) {
+                    std::memset(dst_blk_cells + prefix_cells, 0,
+                            (size_t) (r * n_blocks - prefix_cells) * sizeof(int32_t));
                 }
-                const llama_pos p = idx_cells.pos_get(j);
-                const int64_t   b = (int64_t) p / r;
-                if (b >= n_blocks) {
-                    oor = true;
-                    continue;
+                tail_filled.assign((size_t) (n_blocks - prefix_blks), 0);
+                for (int64_t j = prefix_cells; j < idx_used_p1; ++j) {
+                    if (idx_cells.is_empty(j)) {
+                        continue;
+                    }
+                    const llama_pos p = idx_cells.pos_get(j);
+                    const int64_t   b = (int64_t) p / r;
+                    if (b >= n_blocks) {
+                        oor = true;
+                        continue;
+                    }
+                    if (b < prefix_blks) {
+                        need_full_scan = true;
+                        break;
+                    }
+                    dst_blk_cells[b * r + ((int64_t) p % r)] = (int32_t) j;
+                    tail_filled[(size_t) (b - prefix_blks)]++;
                 }
-                dst_blk_cells[b * r + ((int64_t) p % r)] = (int32_t) j;
-                filled[(size_t) b]++;
+            }
+            if (need_full_scan) {
+                prefix_blks = 0;
+                oor = false;
+                tail_filled.assign((size_t) n_blocks, 0);
+                std::memset(dst_blk_cells, 0, (size_t) (r * n_blocks) * sizeof(int32_t));
+                for (int64_t j = 0; j < idx_used_p1; ++j) {
+                    if (idx_cells.is_empty(j)) {
+                        continue;
+                    }
+                    const llama_pos p = idx_cells.pos_get(j);
+                    const int64_t   b = (int64_t) p / r;
+                    if (b >= n_blocks) {
+                        oor = true;
+                        continue;
+                    }
+                    dst_blk_cells[b * r + ((int64_t) p % r)] = (int32_t) j;
+                    tail_filled[(size_t) b]++;
+                }
             }
             GGML_ASSERT(!oor && "qsa: cell position runs past the cell window");
+
+            auto blk_is_complete = [&](int64_t b) -> bool {
+                return b < prefix_blks || tail_filled[(size_t) (b - prefix_blks)] == r;
+            };
 
             if (use_blk_cache && upd_n_blocks > 0) {
                 mctx->set_input_qsa_upd(upd_blk_cells, upd_blk_pos, upd_blk_idxs, ratio);
@@ -1028,9 +1113,13 @@ public:
                     const int64_t b_tail = ((int64_t) ubatch->pos[i] + 1) / r;
                     const int64_t t_rem  = ((int64_t) ubatch->pos[i] + 1) % r;
                     float * brow = dst_bias + i * n_blocks;
-                    const int64_t b_lim = std::min<int64_t>(b_tail, n_blocks);
-                    for (int64_t b = 0; b < b_lim; ++b) {
-                        brow[b] = filled[(size_t) b] == r ? 0.0f : -INFINITY;
+                    const int64_t b_lim  = std::min<int64_t>(b_tail, n_blocks);
+                    const int64_t b_zero = std::min<int64_t>(b_lim, prefix_blks);
+                    if (b_zero > 0) {
+                        std::memset(brow, 0, (size_t) b_zero * sizeof(float));
+                    }
+                    for (int64_t b = b_zero; b < b_lim; ++b) {
+                        brow[b] = blk_is_complete(b) ? 0.0f : -INFINITY;
                     }
                     if (b_tail < n_blocks) {
                         brow[b_tail] = t_rem > 0 ? 1e9f : -INFINITY;
@@ -1060,8 +1149,12 @@ public:
 
             const int64_t b_min      = ((int64_t) p_min + 1) / r;
             const int64_t b_end_excl = std::min<int64_t>(((int64_t) p_max + 1) / r + 1, n_blocks);
-            for (int64_t b = 0; b < n_blocks; ++b) {
-                dst_base_blk_bias[b] = (b < b_min && filled[(size_t) b] == r) ? 0.0f : -INFINITY;
+            const int64_t b_zero     = std::min<int64_t>({ b_min, prefix_blks, n_blocks });
+            if (b_zero > 0) {
+                std::memset(dst_base_blk_bias, 0, (size_t) b_zero * sizeof(float));
+            }
+            for (int64_t b = b_zero; b < n_blocks; ++b) {
+                dst_base_blk_bias[b] = (b < b_min && blk_is_complete(b)) ? 0.0f : -INFINITY;
             }
 
             const int64_t n_delta_blk = std::max<int64_t>(0, b_end_excl - b_min);
@@ -1088,7 +1181,7 @@ public:
                     for (int64_t d = 0; d < m_blk; ++d) {
                         const int64_t b = dst_u_blk_idxs[d];
                         if (b < b_tail) {
-                            row[d] = filled[(size_t) b] == r ? 0.0f : -INFINITY;
+                            row[d] = blk_is_complete(b) ? 0.0f : -INFINITY;
                         } else if (b == b_tail && t_rem > 0) {
                             row[d] = 1e9f;
                         } else {
@@ -1526,6 +1619,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
                 ggml_set_input(qsa->cell_blk);
             } else {
                 qsa->pick_idx = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, width, n_tps);
+                ggml_set_name(qsa->pick_idx, "qsa_block_pick_idx");
                 ggml_set_input(qsa->pick_idx);
             }
 
@@ -1594,6 +1688,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
 
     // cached indexer keys are raw: pooling precedes norm and rotation, so apply neither
     ggml_tensor * k_raw = build_lora_mm(model.layers[il].index_k_proj, cur);
+    ggml_tensor * q_raw = !dense_skip ? build_lora_mm(model.layers[il].index_q_proj, cur) : nullptr;
+    if (q_raw) {
+        // Keep index_k_proj and index_q_proj strictly adjacent on the same `cur` input so
+        // HTP MUL_MAT_NX fuses them into a single activation-stationary matmul (1x cur load).
+        ggml_build_forward_expand(gf, k_raw);
+        ggml_build_forward_expand(gf, q_raw);
+    }
     k_raw = ggml_reshape_3d(ctx0, k_raw, idx_dim, 1, n_tokens);
     cb(k_raw, "indexer_k_raw", il);
 
@@ -1605,8 +1706,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
 
     // Compute indexer queries first so chunked K-pooling (>128K) can immediately score each
     // K chunk without ever materializing a monolithic 128 MiB pooled tensor or 256 MiB concat.
-    ggml_tensor * q = build_lora_mm(model.layers[il].index_q_proj, cur);
-    q = ggml_reshape_3d(ctx0, q, idx_dim, n_idx_h, n_tokens);
+    ggml_tensor * q = ggml_reshape_3d(ctx0, q_raw, idx_dim, n_idx_h, n_tokens);
     q = build_norm(q, model.layers[il].index_q_norm, nullptr, LLM_NORM_RMS, il);
     q = ggml_rope_multi(ctx0, q, inp_pos, nullptr,
             n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
@@ -1775,6 +1875,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
         // sc_in: contiguous F32 [n_blocks, s_len, 1, 1] already carrying causal block bias.
         // Step 1: 4x smaller block-level TOP_K directly on n_blocks (k_blk = ceil(width/r) + 1).
         ggml_tensor * top_blk = ggml_top_k(ctx0, sc_in, (int) k_blk);
+        // Preserve lower block IDs through both selection and reordering on CPU.
+        top_blk->op_params[0] = GGML_TOP_K_CPU_PREFER_LOW_INDEX | GGML_TOP_K_CPU_SORT_SELECTED;
 
         // Step 2: Sort the k_blk selected block IDs descending by their causal score so
         // b_tail (+1e9f when t_rem > 0) is guaranteed at index 0 and the boundary block is
@@ -1785,9 +1887,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
         top_scores = ggml_reshape_2d(ctx0, top_scores, k_blk, s_len);
 
         ggml_tensor * order          = ggml_argsort(ctx0, top_scores, GGML_SORT_ORDER_DESC);
+        order->op_params[1] = GGML_ARGSORT_CPU_STABLE;
         ggml_tensor * top_blk_3d     = ggml_reshape_3d(ctx0, top_blk, 1, k_blk, s_len);
         ggml_tensor * top_blk_sorted = ggml_get_rows(ctx0, top_blk_3d, order);
-        top_blk_sorted = ggml_reshape_2d(ctx0, top_blk_sorted, k_blk, s_len);
+        top_blk_sorted = ggml_reshape_1d(ctx0, top_blk_sorted, k_blk * s_len);
 
         // Step 3: Expand k_blk blocks -> k_blk*r candidate cell IDs and pick exact `width` cells.
         ggml_tensor * blk_cells_2d = ggml_reshape_2d(ctx0, inp->blk_cells, r, n_blocks);
@@ -1819,7 +1922,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
         if (emit_cb) {
             cb(exp, "indexer_score_tokens", il);
         }
-        return ggml_cont(ctx0, ggml_top_k(ctx0, exp, width));
+        ggml_tensor * picks = ggml_top_k(ctx0, exp, width);
+        if (r > 1) {
+            // Match the leading cells picked by the block fast path when the
+            // last selected block only partly fits (e.g. DDTree verification).
+            picks->op_params[0] = GGML_TOP_K_CPU_PREFER_LOW_INDEX;
+        }
+        return ggml_cont(ctx0, picks);
     };
 
     if (compact_mask) {
@@ -2199,6 +2308,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     const bool qsa = mctx_hyb->get_idx() != nullptr && hparams.dsv4_compress_ratios[il] > 0;
 
     ggml_tensor * top_k = qsa ? build_qsa_top_k(mctx_hyb, cur, inp_pos, inp->get_kq_mask(), sections, il) : nullptr;
+    if (top_k != nullptr && capture_qsa_topk &&
+        (size_t) il < cparams.qsa_topk_capture.size() && cparams.qsa_topk_capture[il]) {
+        res->t_qsa_topk[il] = top_k;
+        ggml_build_forward_expand(gf, top_k);
+    }
 
     // Qwen3Next uses a single Q projection that outputs query + gate
     ggml_tensor * Qcur_full = build_lora_mm(model.layers[il].wq, cur, model.layers[il].wq_s); // [ (n_embd_head * 2) * n_head, n_tokens ]

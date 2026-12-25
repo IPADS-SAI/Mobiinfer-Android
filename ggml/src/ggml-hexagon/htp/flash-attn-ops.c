@@ -21,6 +21,8 @@
 #include "hvx-dump.h"
 #include "hvx-copy.h"
 #include "hvx-reduce.h"
+#include "hvx-log.h"
+#include "hvx-sigmoid.h"
 #include "hvx-flash-attn.h"
 #include "htp-vtcm.h"
 #include "work-queue.h"
@@ -52,7 +54,7 @@ _Static_assert(sizeof(struct hvx_fa_ddr_spad) <= HTP_DDR_SPAD_SIZE,
 
 #define FA_SPARSE_MAX_RUNS         8192u
 #define FA_SPARSE_MAX_CHUNKS       64u
-#define FA_SPARSE_MAX_RUNS_PER_CHK 80u  // 3 * 80 = 240 < 255 dma_queue capacity
+#define FA_SPARSE_MAX_RUNS_PER_CHK 512u // max block-4 runs in Bc<=2048; streamed via bounded DMA window (<= dma_cap - 8)
 #define FA_SPARSE_GAP_BRIDGE_BLK4  1u   // bridge <= 1 inactive block-4 (4 tokens) to reduce DMA descriptors
 
 typedef struct {
@@ -61,13 +63,18 @@ typedef struct {
     uint16_t pad;
 } fa_kv_run_t;
 
-#define FA_SFM_PAIR_MAX_VECS 16u
+#define FA_SFM_PAIR_MAX_VECS          16u
+#define FA_SPARSE_MASK_CLASS_MAX_ROWS 16u
 
 struct hmx_fa_ddr_spad {
     uint16_t    active_blocks[FA_MAX_KV_BLOCKS];
+    uint32_t    block_all_zero[(FA_MAX_KV_BLOCKS + 31u) / 32u];
     fa_kv_run_t sparse_runs[FA_SPARSE_MAX_RUNS];
     uint16_t    sparse_chunk_run_begin[FA_SPARSE_MAX_CHUNKS + 1];
     uint16_t    sparse_chunk_kv_rows[FA_SPARSE_MAX_CHUNKS];
+    uint32_t    sparse_mask_active[FA_SPARSE_MAX_CHUNKS][FA_SPARSE_MASK_CLASS_MAX_ROWS];
+    uint32_t    sparse_mask_zero[FA_SPARSE_MAX_CHUNKS][FA_SPARSE_MASK_CLASS_MAX_ROWS];
+    uint32_t    sparse_mask_binary[FA_SPARSE_MAX_CHUNKS][FA_SPARSE_MASK_CLASS_MAX_ROWS];
     HVX_Vector  sfm_rowmax[HTP_MAX_NHVX][FA_SFM_PAIR_MAX_VECS] __attribute__((aligned(128)));
     HVX_Vector  sfm_rowsum[HTP_MAX_NHVX][FA_SFM_PAIR_MAX_VECS] __attribute__((aligned(128)));
     __fp16      slopes[] __attribute__((aligned(128))); // [g_br]
@@ -123,6 +130,7 @@ struct htp_fa_context {
     uint32_t qrow_start;
 
     bool is_q_fp32;
+    bool emit_qsa_stats;
 
     size_t size_q_block;
     size_t size_vkq_acc;
@@ -173,6 +181,7 @@ struct hmx_fa_context {
     // Types
     bool         is_q_fp32;
     bool         is_dst_fp32;
+    bool         emit_qsa_stats;
 
     // Dynamic block sizes
     uint32_t     Br;    // Q tokens per block (before GQA expansion)
@@ -215,7 +224,22 @@ struct hmx_fa_context {
     dma_cache_fa * m_cache;
 };
 
+static inline uint32_t fa_vec_any_nz(HVX_Vector v) {
+    v = Q6_V_vor_VV(v, Q6_V_vror_VR(v, 64));
+    v = Q6_V_vor_VV(v, Q6_V_vror_VR(v, 32));
+    v = Q6_V_vor_VV(v, Q6_V_vror_VR(v, 16));
+    v = Q6_V_vor_VV(v, Q6_V_vror_VR(v,  8));
+    v = Q6_V_vor_VV(v, Q6_V_vror_VR(v,  4));
+    return (uint32_t) Q6_R_vextract_VR(v, 0) != 0u;
+}
+
+static inline bool fa_block_is_all_zero(const uint32_t * block_all_zero, uint32_t blk) {
+    return block_all_zero != NULL && ((block_all_zero[blk >> 5] >> (blk & 31u)) & 1u) != 0u;
+}
+
 // Scan mask rows [q_start, q_start + n_rows_q) and build compact list of KV blocks with any entry != -inf.
+// Optionally populates block_all_zero[] (1 bit per KV block: set ONLY when every element in
+// [0..n_rows_q-1] x [blk_start..blk_end-1] has (f16_bits & 0x7fff) == 0, i.e. +0.0h/-0.0h).
 // When the full mask rows exceed scratch_bytes (e.g. 64K-128K context where one F16 row is 128-256 KiB),
 // scans in contiguous KV-block stripes so sparse QSA/SWA attention still skips all -inf blocks.
 static uint32_t fa_scan_active_blocks(
@@ -230,8 +254,12 @@ static uint32_t fa_scan_active_blocks(
         uint32_t                  n_kv_blocks,
         void *                    vtcm_scratch,
         size_t                    scratch_bytes,
-        uint16_t *                active_blocks) {
+        uint16_t *                active_blocks,
+        uint32_t *                block_all_zero) {
     const uint32_t clamped_blocks = MIN(n_kv_blocks, (uint32_t) FA_MAX_KV_BLOCKS);
+    if (block_all_zero) {
+        memset(block_all_zero, 0, ((size_t) ((clamped_blocks + 31u) >> 5)) * sizeof(uint32_t));
+    }
     if (!mask || n_kv_blocks <= 1 || n_kv_blocks > FA_MAX_KV_BLOCKS || n_rows_q == 0 || Bc == 0) {
         #pragma clang loop vectorize(disable)
         for (uint32_t b = 0; b < clamped_blocks; ++b) {
@@ -263,8 +291,9 @@ static uint32_t fa_scan_active_blocks(
                                   (dma_addr_t) q_start * mask->nb[1] +
                                   (dma_addr_t) im2 * mask->nb[2] +
                                   (dma_addr_t) im3 * mask->nb[3];
-    const HVX_Vector v_ninf   = Q6_Vh_vsplat_R(0xFC00);
-    uint32_t         n_active = 0;
+    const HVX_Vector v_ninf     = Q6_Vh_vsplat_R(0xFC00);
+    const HVX_Vector v_abs_mask = Q6_Vh_vsplat_R(0x7FFF);
+    uint32_t         n_active   = 0;
 
     for (uint32_t b_start = 0; b_start < n_kv_blocks; b_start += chunk_blocks) {
         const uint32_t b_end        = MIN(b_start + chunk_blocks, n_kv_blocks);
@@ -281,29 +310,62 @@ static uint32_t fa_scan_active_blocks(
             const uint32_t rel_col0 = (b - b_start) * Bc;
             const uint32_t cols     = MIN(Bc, chunk_cols - rel_col0);
 
-            for (uint32_t r = 0; r < n_rows_q; ++r) {
-                const __fp16 * row_ptr = (const __fp16 *) (m_buf + (size_t) r * chunk_stride) + rel_col0;
-                HVX_Vector v_any = Q6_V_vzero();
-                uint32_t c = 0;
-                for (; c + 64 <= cols; c += 64) {
-                    const HVX_Vector v_m = *(const HVX_Vector *) (row_ptr + c);
-                    v_any = Q6_V_vor_VV(v_any, Q6_V_vxor_VV(v_m, v_ninf));
+            if (!block_all_zero) {
+                for (uint32_t r = 0; r < n_rows_q; ++r) {
+                    const __fp16 * row_ptr = (const __fp16 *) (m_buf + (size_t) r * chunk_stride) + rel_col0;
+                    HVX_Vector v_any = Q6_V_vzero();
+                    uint32_t c = 0;
+                    for (; c + 64 <= cols; c += 64) {
+                        const HVX_Vector v_m = *(const HVX_Vector *) (row_ptr + c);
+                        v_any = Q6_V_vor_VV(v_any, Q6_V_vxor_VV(v_m, v_ninf));
+                    }
+                    if (c < cols) {
+                        const uint32_t rem = cols - c;
+                        const HVX_VectorPred q_rem = Q6_Q_vsetq2_R(rem * sizeof(__fp16));
+                        const HVX_Vector v_m = *(const HVX_Vector *) (row_ptr + c);
+                        const HVX_Vector v_diff = Q6_V_vand_QV(q_rem, Q6_V_vxor_VV(v_m, v_ninf));
+                        v_any = Q6_V_vor_VV(v_any, v_diff);
+                    }
+                    if (fa_vec_any_nz(v_any)) {
+                        active_blocks[n_active++] = (uint16_t) b;
+                        break;
+                    }
                 }
-                if (c < cols) {
-                    const uint32_t rem = cols - c;
-                    const HVX_VectorPred q_rem = Q6_Q_vsetq2_R(rem * sizeof(__fp16));
-                    const HVX_Vector v_m = *(const HVX_Vector *) (row_ptr + c);
-                    const HVX_Vector v_diff = Q6_V_vand_QV(q_rem, Q6_V_vxor_VV(v_m, v_ninf));
-                    v_any = Q6_V_vor_VV(v_any, v_diff);
+            } else {
+                bool blk_active   = false;
+                bool blk_all_zero = true;
+                for (uint32_t r = 0; r < n_rows_q; ++r) {
+                    const __fp16 * row_ptr = (const __fp16 *) (m_buf + (size_t) r * chunk_stride) + rel_col0;
+                    HVX_Vector v_any = Q6_V_vzero();
+                    HVX_Vector v_nz  = Q6_V_vzero();
+                    uint32_t c = 0;
+                    for (; c + 64 <= cols; c += 64) {
+                        const HVX_Vector v_m = *(const HVX_Vector *) (row_ptr + c);
+                        v_any = Q6_V_vor_VV(v_any, Q6_V_vxor_VV(v_m, v_ninf));
+                        v_nz  = Q6_V_vor_VV(v_nz, Q6_V_vand_VV(v_m, v_abs_mask));
+                    }
+                    if (c < cols) {
+                        const uint32_t rem = cols - c;
+                        const HVX_VectorPred q_rem = Q6_Q_vsetq2_R(rem * sizeof(__fp16));
+                        const HVX_Vector v_m = *(const HVX_Vector *) (row_ptr + c);
+                        v_any = Q6_V_vor_VV(v_any, Q6_V_vand_QV(q_rem, Q6_V_vxor_VV(v_m, v_ninf)));
+                        v_nz  = Q6_V_vor_VV(v_nz, Q6_V_vand_QV(q_rem, Q6_V_vand_VV(v_m, v_abs_mask)));
+                    }
+                    if (!blk_active && fa_vec_any_nz(v_any)) {
+                        blk_active = true;
+                    }
+                    if (blk_all_zero && fa_vec_any_nz(v_nz)) {
+                        blk_all_zero = false;
+                    }
+                    if (blk_active && !blk_all_zero) {
+                        break;
+                    }
                 }
-                v_any = Q6_V_vor_VV(v_any, Q6_V_vror_VR(v_any, 64));
-                v_any = Q6_V_vor_VV(v_any, Q6_V_vror_VR(v_any, 32));
-                v_any = Q6_V_vor_VV(v_any, Q6_V_vror_VR(v_any, 16));
-                v_any = Q6_V_vor_VV(v_any, Q6_V_vror_VR(v_any, 8));
-                v_any = Q6_V_vor_VV(v_any, Q6_V_vror_VR(v_any, 4));
-                if (Q6_R_vextract_VR(v_any, 0) != 0) {
+                if (blk_active) {
                     active_blocks[n_active++] = (uint16_t) b;
-                    break;
+                    if (blk_all_zero) {
+                        block_all_zero[b >> 5] |= (1u << (b & 31u));
+                    }
                 }
             }
         }
@@ -323,18 +385,121 @@ typedef struct {
     uint32_t            col_end;
     uint32_t            n_rows_q;
     __fp16 *            vtcm_mask_dst;
+    __fp16 *            vtcm_gather_scratch; // non-NULL whenever use_vgather is true, pointing to unused tail of vtcm_stripe_scratch
     size_t              mask_row_stride;
     size_t              chunk_mask_elems;
     uint32_t            n_chunks;
     const fa_kv_run_t * runs;
     const uint16_t *    chunk_run_begin;
+    bool                split_by_chunk;
+    bool                use_vgather;
 } fa_compact_mask_args_t;
 
-// Pure-HVX L1-staged mask compactor: zero scalar VTCM loads or stores.
-// Each thread compacts a disjoint slice of query rows using 128-byte HVX VTCM loads/stores
-// and L1D-cached 64-element staging buffers.
+// Ultra-fast single-stripe HVX vgather mask compactor (zero scalar VTCM loads/stores):
+// Builds one 32-word (64 halfword = 128B) byte-offset vector per output vector from runs[],
+// then issues batched Q6_vgather_ARMVw across all n_rows_q rows simultaneously!
+// Handles odd-length tail runs (nek1 % 2 != 0) inline via odd_tail + q_keep.
+static __attribute__((noinline)) void fa_compact_mask_vgather_worker(
+        const fa_compact_mask_args_t * args,
+        uint32_t ith,
+        uint32_t ch_begin,
+        uint32_t ch_end) {
+    const uint8_t * const     stripe_buf       = args->stripe_buf;
+    const size_t              stripe_stride    = args->stripe_stride;
+    const uint32_t            n_rows_q         = args->n_rows_q;
+    __fp16 * const            mask_dst         = args->vtcm_mask_dst;
+    __fp16 * const            gather_scratch   = args->vtcm_gather_scratch;
+    const size_t              mask_row_stride  = args->mask_row_stride;
+    const size_t              chunk_mask_elems = args->chunk_mask_elems;
+    const fa_kv_run_t * const runs             = args->runs;
+    const uint16_t * const    chunk_run_begin  = args->chunk_run_begin;
+    const uint32_t            mu               = (uint32_t) (stripe_stride - 1u);
+    HVX_Vector * const        g_slot           = (HVX_Vector *) gather_scratch + (size_t) ith * n_rows_q;
+
+    union {
+        HVX_Vector v;
+        uint32_t   u32[32];
+    } off_buf __attribute__((aligned(128)));
+
+    for (uint32_t ch = ch_begin; ch < ch_end; ++ch) {
+        const uint32_t rb = chunk_run_begin[ch];
+        const uint32_t re = chunk_run_begin[ch + 1u];
+        if (re <= rb) {
+            continue;
+        }
+        __fp16 * const ch_dst = mask_dst + (size_t) ch * chunk_mask_elems;
+
+        uint32_t out_vec_idx = 0u;
+        uint32_t off_cnt     = 0u; // number of 2-elem (4B) word offsets filled in off_buf.u32[0..31]
+        bool     odd_tail    = false;
+        uint32_t odd_s_col   = 0u;
+
+        for (uint32_t ri = rb; ri < re; ++ri) {
+            uint32_t s_col = runs[ri].start;
+            uint32_t rem   = runs[ri].len;
+            if ((rem & 1u) != 0u) {
+                odd_tail  = true;
+                odd_s_col = s_col + rem - 1u;
+                rem      -= 1u;
+            }
+            uint32_t byte_off = s_col * (uint32_t) sizeof(__fp16);
+            uint32_t n_words  = rem >> 1;
+            while (n_words > 0u) {
+                const uint32_t take = MIN(n_words, 32u - off_cnt);
+                uint32_t * restrict op = off_buf.u32 + off_cnt;
+                if (__builtin_expect(take == 2u, 1)) {
+                    op[0] = byte_off;
+                    op[1] = byte_off + 4u;
+                } else {
+                    for (uint32_t k = 0u; k < take; ++k) {
+                        op[k] = byte_off + (k << 2);
+                    }
+                }
+                byte_off += take << 2;
+                off_cnt  += take;
+                n_words  -= take;
+                if (off_cnt == 32u) {
+                    const HVX_Vector v_off = off_buf.v;
+                    for (uint32_t r = 0u; r < n_rows_q; ++r) {
+                        Q6_vgather_ARMVw(g_slot + r, (size_t) (stripe_buf + (size_t) r * stripe_stride), mu, v_off);
+                    }
+                    hvx_gather_sync(g_slot + n_rows_q - 1u);
+                    for (uint32_t r = 0u; r < n_rows_q; ++r) {
+                        *((HVX_Vector *) (ch_dst + (size_t) r * mask_row_stride) + out_vec_idx) = g_slot[r];
+                    }
+                    out_vec_idx++;
+                    off_cnt = 0u;
+                }
+            }
+        }
+
+        if (off_cnt > 0u || odd_tail) {
+            const uint32_t tail_elems = (off_cnt << 1) + (odd_tail ? 1u : 0u);
+            for (uint32_t k = off_cnt; k < 32u; ++k) {
+                off_buf.u32[k] = 0u;
+            }
+            if (odd_tail && off_cnt < 32u) {
+                off_buf.u32[off_cnt] = (odd_s_col & ~1u) * (uint32_t) sizeof(__fp16);
+            }
+            const HVX_Vector     v_off  = off_buf.v;
+            const HVX_VectorPred q_keep = Q6_Q_vsetq2_R(tail_elems * (uint32_t) sizeof(__fp16));
+            for (uint32_t r = 0u; r < n_rows_q; ++r) {
+                Q6_vgather_ARMVw(g_slot + r, (size_t) (stripe_buf + (size_t) r * stripe_stride), mu, v_off);
+            }
+            hvx_gather_sync(g_slot + n_rows_q - 1u);
+            for (uint32_t r = 0u; r < n_rows_q; ++r) {
+                *((HVX_Vector *) (ch_dst + (size_t) r * mask_row_stride) + out_vec_idx) = Q6_V_vand_QV(q_keep, g_slot[r]);
+            }
+        }
+    }
+}
+
+// Pure-HVX L1-staged mask compactor: zero scalar VTCM loads or stores, zero libc memcpy calls.
+// Used for multi-stripe (>=32K) compaction or when gather scratch is unavailable.
 static __attribute__((noinline)) void fa_compact_mask_stripe_worker(
-        const fa_compact_mask_args_t * args, uint32_t r_begin, uint32_t r_end) {
+        const fa_compact_mask_args_t * args,
+        uint32_t r_begin, uint32_t r_end,
+        uint32_t ch_begin, uint32_t ch_end) {
     const uint8_t *     stripe_buf       = args->stripe_buf;
     const size_t        stripe_stride    = args->stripe_stride;
     const uint32_t      col_base         = args->col_base;
@@ -342,18 +507,20 @@ static __attribute__((noinline)) void fa_compact_mask_stripe_worker(
     __fp16 *            vtcm_mask_dst    = args->vtcm_mask_dst;
     const size_t        mask_row_stride  = args->mask_row_stride;
     const size_t        chunk_mask_elems = args->chunk_mask_elems;
-    const uint32_t      n_chunks         = args->n_chunks;
     const fa_kv_run_t * runs             = args->runs;
     const uint16_t *    chunk_run_begin  = args->chunk_run_begin;
 
-    uint16_t in_cache[64]  __attribute__((aligned(128)));
-    uint16_t out_cache[64] __attribute__((aligned(128)));
+    union {
+        HVX_Vector v;
+        uint64_t   u64[16];
+        uint16_t   u16[64];
+    } in_cache __attribute__((aligned(128))), out_cache __attribute__((aligned(128)));
 
     for (uint32_t r = r_begin; r < r_end; ++r) {
         const uint8_t * src_row_base = stripe_buf + (size_t) r * stripe_stride;
         uint32_t        in_cache_vec = 0xffffffffu;
 
-        for (uint32_t ch = 0u; ch < n_chunks; ++ch) {
+        for (uint32_t ch = ch_begin; ch < ch_end; ++ch) {
             const uint32_t rb = chunk_run_begin[ch];
             const uint32_t re = chunk_run_begin[ch + 1u];
 
@@ -388,7 +555,7 @@ static __attribute__((noinline)) void fa_compact_mask_stripe_worker(
                     out_vec_idx = col_off >> 6;
                     out_pos     = col_off & 63u;
                     if (out_pos > 0u) {
-                        *(HVX_Vector *) out_cache = *(const HVX_Vector *) (dst_row_base + (size_t) out_vec_idx * 128u);
+                        out_cache.v = *(const HVX_Vector *) (dst_row_base + (size_t) out_vec_idx * 128u);
                     }
                     started = true;
                 }
@@ -398,18 +565,29 @@ static __attribute__((noinline)) void fa_compact_mask_stripe_worker(
                     const uint32_t sv = s_col >> 6;
                     const uint32_t so = s_col & 63u;
                     if (sv != in_cache_vec) {
-                        *(HVX_Vector *) in_cache = *(const HVX_Vector *) (src_row_base + (size_t) sv * 128u);
-                        in_cache_vec             = sv;
+                        in_cache.v   = *(const HVX_Vector *) (src_row_base + (size_t) sv * 128u);
+                        in_cache_vec = sv;
                     }
                     const uint32_t avail_in  = 64u - so;
                     const uint32_t avail_out = 64u - out_pos;
-                    uint32_t       n_copy    = MIN(rem, MIN(avail_in, avail_out));
-                    memcpy(out_cache + out_pos, in_cache + so, (size_t) n_copy * sizeof(uint16_t));
+                    const uint32_t n_copy    = MIN(rem, MIN(avail_in, avail_out));
+                    if (__builtin_expect(((so | out_pos | n_copy) & 3u) == 0u, 1)) {
+                        const uint32_t s64_i = so >> 2;
+                        const uint32_t d64_i = out_pos >> 2;
+                        const uint32_t n4    = n_copy >> 2;
+                        for (uint32_t k = 0u; k < n4; ++k) {
+                            out_cache.u64[d64_i + k] = in_cache.u64[s64_i + k];
+                        }
+                    } else {
+                        for (uint32_t k = 0u; k < n_copy; ++k) {
+                            out_cache.u16[out_pos + k] = in_cache.u16[so + k];
+                        }
+                    }
                     s_col   += n_copy;
                     out_pos += n_copy;
                     rem     -= n_copy;
                     if (out_pos == 64u) {
-                        *(HVX_Vector *) (dst_row_base + (size_t) out_vec_idx * 128u) = *(const HVX_Vector *) out_cache;
+                        *(HVX_Vector *) (dst_row_base + (size_t) out_vec_idx * 128u) = out_cache.v;
                         out_vec_idx++;
                         out_pos = 0u;
                     }
@@ -417,8 +595,10 @@ static __attribute__((noinline)) void fa_compact_mask_stripe_worker(
                 col_off += rl;
             }
             if (started && out_pos > 0u) {
-                memset(out_cache + out_pos, 0, (size_t) (64u - out_pos) * sizeof(uint16_t));
-                *(HVX_Vector *) (dst_row_base + (size_t) out_vec_idx * 128u) = *(const HVX_Vector *) out_cache;
+                for (uint32_t k = out_pos; k < 64u; ++k) {
+                    out_cache.u16[k] = 0u;
+                }
+                *(HVX_Vector *) (dst_row_base + (size_t) out_vec_idx * 128u) = out_cache.v;
             }
         }
     }
@@ -427,11 +607,380 @@ static __attribute__((noinline)) void fa_compact_mask_stripe_worker(
 static void fa_compact_mask_stripe_thread(const htp_thread_t * th, unsigned int n, unsigned int i, void * data) {
     (void) th;
     const fa_compact_mask_args_t * args = (const fa_compact_mask_args_t *) data;
+    if (args->use_vgather) {
+        const uint32_t per = (args->n_chunks + n - 1u) / n;
+        const uint32_t c0  = i * per;
+        const uint32_t c1  = MIN(c0 + per, args->n_chunks);
+        if (c0 < c1) {
+            fa_compact_mask_vgather_worker(args, i, c0, c1);
+        }
+        return;
+    }
+    if (args->split_by_chunk) {
+        const uint32_t total = args->n_rows_q * args->n_chunks;
+        const uint32_t per   = (total + n - 1u) / n;
+        const uint32_t t0    = i * per;
+        const uint32_t t1    = MIN(t0 + per, total);
+        for (uint32_t t = t0; t < t1; ++t) {
+            const uint32_t r  = t / args->n_chunks;
+            const uint32_t ch = t - r * args->n_chunks;
+            fa_compact_mask_stripe_worker(args, r, r + 1u, ch, ch + 1u);
+        }
+        return;
+    }
     const uint32_t rows_per_t = (args->n_rows_q + n - 1u) / n;
     const uint32_t r_begin    = i * rows_per_t;
     const uint32_t r_end      = MIN(r_begin + rows_per_t, args->n_rows_q);
     if (r_begin < r_end) {
-        fa_compact_mask_stripe_worker(args, r_begin, r_end);
+        fa_compact_mask_stripe_worker(args, r_begin, r_end, 0u, args->n_chunks);
+    }
+}
+
+// Cap single stripe width at 32K cols (512 HVX vectors = 8192 block-4s = 1024 B bitmap) so
+// Pass-1 bitmap and per-vector dense summary stay tiny in L1D with zero extra VTCM.
+#define FA_SPARSE_MAX_STRIPE_COLS 32768u
+#define FA_SPARSE_MAX_STRIPE_VECS (FA_SPARSE_MAX_STRIPE_COLS / 64u)
+
+// Halfword LUT mapping each 4-column block (4 halfwords) in a 64-col HVX vector to bit (1<<b).
+static const uint16_t fa_blk4_bit_lut[64] __attribute__((aligned(128))) = {
+    0x0001, 0x0001, 0x0001, 0x0001, 0x0002, 0x0002, 0x0002, 0x0002,
+    0x0004, 0x0004, 0x0004, 0x0004, 0x0008, 0x0008, 0x0008, 0x0008,
+    0x0010, 0x0010, 0x0010, 0x0010, 0x0020, 0x0020, 0x0020, 0x0020,
+    0x0040, 0x0040, 0x0040, 0x0040, 0x0080, 0x0080, 0x0080, 0x0080,
+    0x0100, 0x0100, 0x0100, 0x0100, 0x0200, 0x0200, 0x0200, 0x0200,
+    0x0400, 0x0400, 0x0400, 0x0400, 0x0800, 0x0800, 0x0800, 0x0800,
+    0x1000, 0x1000, 0x1000, 0x1000, 0x2000, 0x2000, 0x2000, 0x2000,
+    0x4000, 0x4000, 0x4000, 0x4000, 0x8000, 0x8000, 0x8000, 0x8000,
+};
+
+// Even-word mask (word 2g = 0xffffffff, word 2g+1 = 0) for 4-vector (256-col) blk4 packing.
+static const uint32_t fa_even_word_mask[32] __attribute__((aligned(128))) = {
+    0xffffffffu, 0u, 0xffffffffu, 0u, 0xffffffffu, 0u, 0xffffffffu, 0u,
+    0xffffffffu, 0u, 0xffffffffu, 0u, 0xffffffffu, 0u, 0xffffffffu, 0u,
+    0xffffffffu, 0u, 0xffffffffu, 0u, 0xffffffffu, 0u, 0xffffffffu, 0u,
+    0xffffffffu, 0u, 0xffffffffu, 0u, 0xffffffffu, 0u, 0xffffffffu, 0u,
+};
+
+typedef struct {
+    const uint8_t * stripe_buf;
+    size_t          stripe_stride;
+    uint32_t        stripe_cols;
+    uint32_t        n_rows_q;
+    uint32_t        n_vecs;
+    bool            need_bitmap;
+    bool            need_dense_flags;
+    uint16_t *      out_blk4_u16;   // [n_vecs] 16-bit block-4 activity mask per 64-col vector
+    uint8_t *       out_vec_flags;  // [n_vecs] bit0=any_not_ninf, bit1=any_nz_abs
+} fa_scan_stripe_args_t;
+
+// Fast-path Pass-1 HVX bitmap scanner (bitmap-only, no eager dense-block flags):
+// Uses vmax across query rows (zero Q-reg pressure) and packs 4x64=256 columns (64 block-4s)
+// into a single 4-step horizontal OR reduction (2.5x fewer reduction ops vs 2-vec path).
+static __attribute__((noinline)) void fa_scan_stripe_bitmap_only(
+        const fa_scan_stripe_args_t * args, uint32_t v_begin, uint32_t v_end) {
+    const uint8_t * const stripe_buf    = args->stripe_buf;
+    const size_t          stripe_stride = args->stripe_stride;
+    const uint32_t        stripe_cols   = args->stripe_cols;
+    const uint32_t        n_rows_q      = args->n_rows_q;
+    uint16_t * const      out_blk4_u16  = args->out_blk4_u16;
+
+    const HVX_Vector v_threshold = Q6_Vh_vsplat_R(0xcc00);  // fp16 -16.0
+    const HVX_Vector v_bit_lut   = *(const HVX_Vector *) fa_blk4_bit_lut;
+    const HVX_Vector v_lo16      = Q6_V_vsplat_R(0x0000ffff);
+    const HVX_Vector v_hi16      = Q6_V_vsplat_R((int32_t) 0xffff0000u);
+    const HVX_Vector v_even_w    = *(const HVX_Vector *) fa_even_word_mask;
+    const HVX_Vector v_odd_w     = Q6_V_vnot_V(v_even_w);
+
+    uint32_t v = v_begin;
+    // Main 4-vector (256-col) full-vector loop (zero tail checks inside loop).
+    const uint32_t n_full_vecs = stripe_cols >> 6;
+    const uint32_t v_full_end  = MIN(v_end, n_full_vecs);
+    for (; v + 3u < v_full_end; v += 4u) {
+        const size_t off0 = (size_t) v * 128u;
+        HVX_Vector   mx0  = *(const HVX_Vector *) (stripe_buf + off0 + 0u);
+        HVX_Vector   mx1  = *(const HVX_Vector *) (stripe_buf + off0 + 128u);
+        HVX_Vector   mx2  = *(const HVX_Vector *) (stripe_buf + off0 + 256u);
+        HVX_Vector   mx3  = *(const HVX_Vector *) (stripe_buf + off0 + 384u);
+
+        for (uint32_t r = 1u; r < n_rows_q; ++r) {
+            const uint8_t * rb = stripe_buf + (size_t) r * stripe_stride + off0;
+            mx0 = Q6_Vhf_vmax_VhfVhf(mx0, *(const HVX_Vector *) (rb + 0u));
+            mx1 = Q6_Vhf_vmax_VhfVhf(mx1, *(const HVX_Vector *) (rb + 128u));
+            mx2 = Q6_Vhf_vmax_VhfVhf(mx2, *(const HVX_Vector *) (rb + 256u));
+            mx3 = Q6_Vhf_vmax_VhfVhf(mx3, *(const HVX_Vector *) (rb + 384u));
+        }
+
+        const HVX_Vector b0 = Q6_V_vand_QV(Q6_Q_vcmp_gt_VhfVhf(mx0, v_threshold), v_bit_lut);
+        const HVX_Vector b1 = Q6_V_vand_QV(Q6_Q_vcmp_gt_VhfVhf(mx1, v_threshold), v_bit_lut);
+        const HVX_Vector b2 = Q6_V_vand_QV(Q6_Q_vcmp_gt_VhfVhf(mx2, v_threshold), v_bit_lut);
+        const HVX_Vector b3 = Q6_V_vand_QV(Q6_Q_vcmp_gt_VhfVhf(mx3, v_threshold), v_bit_lut);
+
+        // Fold each 4-halfword (8B) block-4 into halfword 0 of its 8B doubleword.
+        HVX_Vector u0 = Q6_V_vor_VV(b0, Q6_V_vror_VR(b0, 2));
+        HVX_Vector u1 = Q6_V_vor_VV(b1, Q6_V_vror_VR(b1, 2));
+        HVX_Vector u2 = Q6_V_vor_VV(b2, Q6_V_vror_VR(b2, 2));
+        HVX_Vector u3 = Q6_V_vor_VV(b3, Q6_V_vror_VR(b3, 2));
+        u0 = Q6_V_vor_VV(u0, Q6_V_vror_VR(u0, 4));
+        u1 = Q6_V_vor_VV(u1, Q6_V_vror_VR(u1, 4));
+        u2 = Q6_V_vor_VV(u2, Q6_V_vror_VR(u2, 4));
+        u3 = Q6_V_vor_VV(u3, Q6_V_vror_VR(u3, 4));
+
+        // Pack (u0, u1) into even words and (u2, u3) into odd words of each 8B doubleword.
+        const HVX_Vector w01   = Q6_V_vor_VV(Q6_V_vand_VV(u0, v_lo16), Q6_V_vand_VV(Q6_V_vror_VR(u1, 126), v_hi16));
+        const HVX_Vector w23   = Q6_V_vor_VV(Q6_V_vand_VV(u2, v_lo16), Q6_V_vand_VV(Q6_V_vror_VR(u3, 126), v_hi16));
+        HVX_Vector       v0123 = Q6_V_vor_VV(Q6_V_vand_VV(w01, v_even_w), Q6_V_vand_VV(Q6_V_vror_VR(w23, 124), v_odd_w));
+
+        // Single 4-step OR reduction across all 16 8B doublewords -> bytes 0..7 hold 4x16-bit masks.
+        v0123 = Q6_V_vor_VV(v0123, Q6_V_vror_VR(v0123, 64));
+        v0123 = Q6_V_vor_VV(v0123, Q6_V_vror_VR(v0123, 32));
+        v0123 = Q6_V_vor_VV(v0123, Q6_V_vror_VR(v0123, 16));
+        v0123 = Q6_V_vor_VV(v0123, Q6_V_vror_VR(v0123, 8));
+
+        const uint32_t m01 = (uint32_t) Q6_R_vextract_VR(v0123, 0);
+        const uint32_t m23 = (uint32_t) Q6_R_vextract_VR(v0123, 4);
+        out_blk4_u16[v + 0u] = (uint16_t) (m01 & 0xffffu);
+        out_blk4_u16[v + 1u] = (uint16_t) (m01 >> 16);
+        out_blk4_u16[v + 2u] = (uint16_t) (m23 & 0xffffu);
+        out_blk4_u16[v + 3u] = (uint16_t) (m23 >> 16);
+    }
+
+    // Remaining 1..3 vectors (handles ragged stripe_cols tail safely).
+    for (; v < v_end; ++v) {
+        const uint32_t c0   = v << 6;
+        const uint32_t val0 = MIN(64u, stripe_cols - c0);
+        HVX_Vector     mx0  = *(const HVX_Vector *) (stripe_buf + (size_t) c0 * sizeof(__fp16));
+        for (uint32_t r = 1u; r < n_rows_q; ++r) {
+            mx0 = Q6_Vhf_vmax_VhfVhf(mx0, *(const HVX_Vector *) (stripe_buf + (size_t) r * stripe_stride + (size_t) c0 * sizeof(__fp16)));
+        }
+        HVX_VectorPred q_any0 = Q6_Q_vcmp_gt_VhfVhf(mx0, v_threshold);
+        if (val0 < 64u) {
+            q_any0 = Q6_Q_and_QQ(q_any0, Q6_Q_vsetq2_R(val0 * sizeof(__fp16)));
+        }
+        const HVX_Vector b0 = Q6_V_vand_QV(q_any0, v_bit_lut);
+        HVX_Vector       t0 = Q6_V_vand_VV(Q6_V_vor_VV(b0, Q6_V_vror_VR(b0, 2)), v_lo16);
+        t0 = Q6_V_vor_VV(t0, Q6_V_vror_VR(t0, 64));
+        t0 = Q6_V_vor_VV(t0, Q6_V_vror_VR(t0, 32));
+        t0 = Q6_V_vor_VV(t0, Q6_V_vror_VR(t0, 16));
+        t0 = Q6_V_vor_VV(t0, Q6_V_vror_VR(t0, 8));
+        t0 = Q6_V_vor_VV(t0, Q6_V_vror_VR(t0, 4));
+        out_blk4_u16[v] = (uint16_t) ((uint32_t) Q6_R_vextract_VR(t0, 0) & 0xffffu);
+    }
+}
+
+// Deferred single-stripe dense-block classifier (invoked ONLY on sparse bailout when the full
+// mask is already resident in VTCM stripe_buf — zero extra DMA, 2 reductions per Bc block).
+static __attribute__((noinline)) uint32_t fa_emit_dense_blocks_from_stripe(
+        const uint8_t * stripe_buf,
+        size_t          stripe_stride,
+        uint32_t        stripe_cols,
+        uint32_t        n_rows_q,
+        uint32_t        Bc,
+        uint32_t        n_kv_blocks,
+        uint16_t *      out_active_blocks,
+        uint32_t *      out_block_all_zero) {
+    const HVX_Vector v_ninf     = Q6_Vh_vsplat_R(0xfc00);
+    const HVX_Vector v_abs_mask = Q6_Vh_vsplat_R(0x7fff);
+    uint32_t         n_active   = 0u;
+
+    for (uint32_t blk = 0u; blk < n_kv_blocks; ++blk) {
+        const uint32_t c_begin = blk * Bc;
+        if (c_begin >= stripe_cols) {
+            break;
+        }
+        const uint32_t cols    = MIN(Bc, stripe_cols - c_begin);
+        const uint32_t n_full  = cols >> 6;
+        const uint32_t rem     = cols & 63u;
+        HVX_Vector     v_nn    = Q6_V_vzero();
+        HVX_Vector     v_nz    = Q6_V_vzero();
+        for (uint32_t r = 0u; r < n_rows_q; ++r) {
+            const __fp16 * row_ptr = (const __fp16 *) (stripe_buf + (size_t) r * stripe_stride) + c_begin;
+            for (uint32_t ci = 0u; ci < n_full; ++ci) {
+                const HVX_Vector vm = *(const HVX_Vector *) (row_ptr + ((size_t) ci << 6));
+                v_nn = Q6_V_vor_VV(v_nn, Q6_V_vxor_VV(vm, v_ninf));
+                v_nz = Q6_V_vor_VV(v_nz, Q6_V_vand_VV(vm, v_abs_mask));
+            }
+            if (rem > 0u) {
+                const HVX_VectorPred qt = Q6_Q_vsetq2_R(rem * sizeof(__fp16));
+                const HVX_Vector     vm = *(const HVX_Vector *) (row_ptr + ((size_t) n_full << 6));
+                v_nn = Q6_V_vor_VV(v_nn, Q6_V_vand_QV(qt, Q6_V_vxor_VV(vm, v_ninf)));
+                v_nz = Q6_V_vor_VV(v_nz, Q6_V_vand_QV(qt, Q6_V_vand_VV(vm, v_abs_mask)));
+            }
+        }
+        if (fa_vec_any_nz(v_nn)) {
+            out_active_blocks[n_active++] = (uint16_t) blk;
+            if (!fa_vec_any_nz(v_nz)) {
+                out_block_all_zero[blk >> 5] |= (1u << (blk & 31u));
+            }
+        }
+    }
+    return n_active;
+}
+
+// Pure-HVX Pass-1 stripe scanner: packs 2x64=128 columns (32 block-4s) per single 32-bit
+// horizontal reduction with zero scalar VTCM accesses and zero HVX spills.
+static __attribute__((noinline)) void fa_scan_stripe_worker(
+        const fa_scan_stripe_args_t * args, uint32_t v_begin, uint32_t v_end) {
+    if (args->need_bitmap && !args->need_dense_flags) {
+        fa_scan_stripe_bitmap_only(args, v_begin, v_end);
+        return;
+    }
+    const uint8_t * const stripe_buf       = args->stripe_buf;
+    const size_t          stripe_stride    = args->stripe_stride;
+    const uint32_t        stripe_cols      = args->stripe_cols;
+    const uint32_t        n_rows_q         = args->n_rows_q;
+    const bool            need_bitmap      = args->need_bitmap;
+    const bool            need_dense_flags = args->need_dense_flags;
+    uint16_t * const      out_blk4_u16     = args->out_blk4_u16;
+    uint8_t * const       out_vec_flags    = args->out_vec_flags;
+
+    const HVX_Vector v_threshold = Q6_Vh_vsplat_R(0xcc00);  // fp16 -16.0
+    const HVX_Vector v_ninf      = Q6_Vh_vsplat_R(0xfc00);
+    const HVX_Vector v_abs_mask  = Q6_Vh_vsplat_R(0x7fff);
+    const HVX_Vector v_bit_lut   = *(const HVX_Vector *) fa_blk4_bit_lut;
+    const HVX_Vector v_lo16      = Q6_V_vsplat_R(0x0000ffff);
+    const HVX_Vector v_hi16      = Q6_V_vsplat_R((int32_t) 0xffff0000u);
+
+    uint32_t v = v_begin;
+    for (; v + 1u < v_end; v += 2u) {
+        const uint32_t c0    = v << 6;
+        const uint32_t val0  = MIN(64u, stripe_cols - c0);
+        const uint32_t c1    = c0 + 64u;
+        const uint32_t val1  = MIN(64u, stripe_cols - c1);
+
+        const HVX_Vector m0_0 = *(const HVX_Vector *) (stripe_buf + (size_t) c0 * sizeof(__fp16));
+        const HVX_Vector m1_0 = *(const HVX_Vector *) (stripe_buf + (size_t) c1 * sizeof(__fp16));
+
+        HVX_VectorPred q_any0 = need_bitmap ? Q6_Q_vcmp_gt_VhfVhf(m0_0, v_threshold) : Q6_Q_vsetq_R(0);
+        HVX_VectorPred q_any1 = need_bitmap ? Q6_Q_vcmp_gt_VhfVhf(m1_0, v_threshold) : Q6_Q_vsetq_R(0);
+        HVX_Vector     or0 = m0_0, and0 = m0_0;
+        HVX_Vector     or1 = m1_0, and1 = m1_0;
+
+        for (uint32_t r = 1u; r < n_rows_q; ++r) {
+            const uint8_t *  rbase = stripe_buf + (size_t) r * stripe_stride;
+            const HVX_Vector vm0   = *(const HVX_Vector *) (rbase + (size_t) c0 * sizeof(__fp16));
+            const HVX_Vector vm1   = *(const HVX_Vector *) (rbase + (size_t) c1 * sizeof(__fp16));
+            if (need_bitmap) {
+                q_any0 = Q6_Q_or_QQ(q_any0, Q6_Q_vcmp_gt_VhfVhf(vm0, v_threshold));
+                q_any1 = Q6_Q_or_QQ(q_any1, Q6_Q_vcmp_gt_VhfVhf(vm1, v_threshold));
+            }
+            if (need_dense_flags) {
+                or0  = Q6_V_vor_VV(or0, vm0);
+                and0 = Q6_V_vand_VV(and0, vm0);
+                or1  = Q6_V_vor_VV(or1, vm1);
+                and1 = Q6_V_vand_VV(and1, vm1);
+            }
+        }
+
+        if (need_bitmap) {
+            if (val0 < 64u) {
+                q_any0 = Q6_Q_and_QQ(q_any0, Q6_Q_vsetq2_R(val0 * sizeof(__fp16)));
+            }
+            if (val1 < 64u) {
+                q_any1 = Q6_Q_and_QQ(q_any1, Q6_Q_vsetq2_R(val1 * sizeof(__fp16)));
+            }
+            const HVX_Vector b0  = Q6_V_vand_QV(q_any0, v_bit_lut);
+            const HVX_Vector b1  = Q6_V_vand_QV(q_any1, v_bit_lut);
+            // Pair adjacent halfwords within each 32-bit word: even halfword (lo16) holds b0,
+            // odd halfword (hi16) holds b1 -> single 32-word OR reduction packs both 16-bit masks.
+            const HVX_Vector t0  = Q6_V_vor_VV(b0, Q6_V_vror_VR(b0, 2));
+            const HVX_Vector t1  = Q6_V_vor_VV(b1, Q6_V_vror_VR(b1, 126));
+            HVX_Vector       v01 = Q6_V_vor_VV(Q6_V_vand_VV(t0, v_lo16), Q6_V_vand_VV(t1, v_hi16));
+            v01 = Q6_V_vor_VV(v01, Q6_V_vror_VR(v01, 64));
+            v01 = Q6_V_vor_VV(v01, Q6_V_vror_VR(v01, 32));
+            v01 = Q6_V_vor_VV(v01, Q6_V_vror_VR(v01, 16));
+            v01 = Q6_V_vor_VV(v01, Q6_V_vror_VR(v01, 8));
+            v01 = Q6_V_vor_VV(v01, Q6_V_vror_VR(v01, 4));
+            const uint32_t m32 = (uint32_t) Q6_R_vextract_VR(v01, 0);
+            out_blk4_u16[v + 0u] = (uint16_t) (m32 & 0xffffu);
+            out_blk4_u16[v + 1u] = (uint16_t) (m32 >> 16);
+        }
+
+        if (need_dense_flags) {
+            HVX_Vector nn0 = Q6_V_vor_VV(Q6_V_vxor_VV(or0, v_ninf), Q6_V_vxor_VV(and0, v_ninf));
+            HVX_Vector nz0 = Q6_V_vand_VV(or0, v_abs_mask);
+            if (val0 < 64u) {
+                const HVX_VectorPred qt = Q6_Q_vsetq2_R(val0 * sizeof(__fp16));
+                nn0 = Q6_V_vand_QV(qt, nn0);
+                nz0 = Q6_V_vand_QV(qt, nz0);
+            }
+            out_vec_flags[v + 0u] = (uint8_t) ((fa_vec_any_nz(nn0) ? 1u : 0u) | (fa_vec_any_nz(nz0) ? 2u : 0u));
+
+            HVX_Vector nn1 = Q6_V_vor_VV(Q6_V_vxor_VV(or1, v_ninf), Q6_V_vxor_VV(and1, v_ninf));
+            HVX_Vector nz1 = Q6_V_vand_VV(or1, v_abs_mask);
+            if (val1 < 64u) {
+                const HVX_VectorPred qt = Q6_Q_vsetq2_R(val1 * sizeof(__fp16));
+                nn1 = Q6_V_vand_QV(qt, nn1);
+                nz1 = Q6_V_vand_QV(qt, nz1);
+            }
+            out_vec_flags[v + 1u] = (uint8_t) ((fa_vec_any_nz(nn1) ? 1u : 0u) | (fa_vec_any_nz(nz1) ? 2u : 0u));
+        }
+    }
+
+    if (v < v_end) {
+        const uint32_t   c0   = v << 6;
+        const uint32_t   val0 = MIN(64u, stripe_cols - c0);
+        const HVX_Vector m0_0 = *(const HVX_Vector *) (stripe_buf + (size_t) c0 * sizeof(__fp16));
+        HVX_VectorPred   q_any0 = need_bitmap ? Q6_Q_vcmp_gt_VhfVhf(m0_0, v_threshold) : Q6_Q_vsetq_R(0);
+        HVX_Vector       or0 = m0_0, and0 = m0_0;
+        for (uint32_t r = 1u; r < n_rows_q; ++r) {
+            const HVX_Vector vm0 = *(const HVX_Vector *) (stripe_buf + (size_t) r * stripe_stride + (size_t) c0 * sizeof(__fp16));
+            if (need_bitmap) {
+                q_any0 = Q6_Q_or_QQ(q_any0, Q6_Q_vcmp_gt_VhfVhf(vm0, v_threshold));
+            }
+            if (need_dense_flags) {
+                or0  = Q6_V_vor_VV(or0, vm0);
+                and0 = Q6_V_vand_VV(and0, vm0);
+            }
+        }
+        if (need_bitmap) {
+            if (val0 < 64u) {
+                q_any0 = Q6_Q_and_QQ(q_any0, Q6_Q_vsetq2_R(val0 * sizeof(__fp16)));
+            }
+            const HVX_Vector b0 = Q6_V_vand_QV(q_any0, v_bit_lut);
+            HVX_Vector       t0 = Q6_V_vand_VV(Q6_V_vor_VV(b0, Q6_V_vror_VR(b0, 2)), v_lo16);
+            t0 = Q6_V_vor_VV(t0, Q6_V_vror_VR(t0, 64));
+            t0 = Q6_V_vor_VV(t0, Q6_V_vror_VR(t0, 32));
+            t0 = Q6_V_vor_VV(t0, Q6_V_vror_VR(t0, 16));
+            t0 = Q6_V_vor_VV(t0, Q6_V_vror_VR(t0, 8));
+            t0 = Q6_V_vor_VV(t0, Q6_V_vror_VR(t0, 4));
+            out_blk4_u16[v] = (uint16_t) ((uint32_t) Q6_R_vextract_VR(t0, 0) & 0xffffu);
+        }
+        if (need_dense_flags) {
+            HVX_Vector nn0 = Q6_V_vor_VV(Q6_V_vxor_VV(or0, v_ninf), Q6_V_vxor_VV(and0, v_ninf));
+            HVX_Vector nz0 = Q6_V_vand_VV(or0, v_abs_mask);
+            if (val0 < 64u) {
+                const HVX_VectorPred qt = Q6_Q_vsetq2_R(val0 * sizeof(__fp16));
+                nn0 = Q6_V_vand_QV(qt, nn0);
+                nz0 = Q6_V_vand_QV(qt, nz0);
+            }
+            out_vec_flags[v] = (uint8_t) ((fa_vec_any_nz(nn0) ? 1u : 0u) | (fa_vec_any_nz(nz0) ? 2u : 0u));
+        }
+    }
+}
+
+static void fa_scan_stripe_thread(const htp_thread_t * th, unsigned int n, unsigned int i, void * data) {
+    (void) th;
+    const fa_scan_stripe_args_t * args = (const fa_scan_stripe_args_t *) data;
+    if (args->need_bitmap && !args->need_dense_flags) {
+        const uint32_t quads = (args->n_vecs + 3u) >> 2;
+        const uint32_t per   = (quads + n - 1u) / n;
+        const uint32_t q0    = i * per;
+        const uint32_t q1    = MIN(q0 + per, quads);
+        const uint32_t v0    = q0 << 2;
+        const uint32_t v1    = MIN(q1 << 2, args->n_vecs);
+        if (v0 < v1) {
+            fa_scan_stripe_bitmap_only(args, v0, v1);
+        }
+        return;
+    }
+    const uint32_t pairs = (args->n_vecs + 1u) >> 1;
+    const uint32_t per   = (pairs + n - 1u) / n;
+    const uint32_t p0    = i * per;
+    const uint32_t p1    = MIN(p0 + per, pairs);
+    const uint32_t v0    = p0 << 1;
+    const uint32_t v1    = MIN(p1 << 1, args->n_vecs);
+    if (v0 < v1) {
+        fa_scan_stripe_worker(args, v0, v1);
     }
 }
 
@@ -493,12 +1042,14 @@ static inline bool fa_append_sparse_run(
 }
 
 // Two-pass block-4 sparse mask scanner and pure-HVX compactor:
-//   Pass 1: Pure HVX scan of mask stripes into block-4 runs (with <= 1 block-4 interior gap
-//           bridging) — ZERO VTCM mask copies, immediate O(1) bailout on dense blocks!
+//   Pass 1: Pure HVX scan of mask stripes into block-4 runs (with configurable inactive
+//           block-4 gap bridging) — ZERO mask copies, immediate O(1) bailout on dense blocks!
 //   Pass 2: Only when Pass 1 succeeds within budget, compacts active mask columns into
-//           vtcm_mask_dst across all HVX threads using L1-staged 128-byte HVX VTCM accesses
-//           (zero scalar VTCM loads or stores).
-// Returns n_chunks (>= 1) on success, or 0 to fall back to the dense macro-block path.
+//           vtcm_mask_dst (fast path when n_chunks fits in VTCM mask slots) or falls back
+//           to L2-cached ddr_mask_dst (when n_chunks exceeds VTCM slots, e.g. speculative
+//           verify M >= 4 with 5..64 chunks) using L1-staged 128-byte HVX accesses.
+// Returns n_chunks (>= 1) on success (and stores chosen mask base in *out_mask_base),
+// or 0 to fall back to the dense macro-block path.
 static __attribute__((noinline)) uint32_t fa_scan_compact_sparse_runs(
         work_queue_t              hvx_queue,
         uint32_t                  n_hvx,
@@ -516,38 +1067,64 @@ static __attribute__((noinline)) uint32_t fa_scan_compact_sparse_runs(
         size_t                    stripe_scratch_bytes,
         __fp16 *                  vtcm_mask_dst,
         size_t                    mask_dst_total_bytes,
+        __fp16 *                  ddr_mask_dst,
+        size_t                    ddr_mask_total_bytes,
         size_t                    mask_row_stride,
         fa_kv_run_t *             runs,
         uint16_t *                chunk_run_begin,
         uint16_t *                chunk_kv_rows,
-        size_t *                  out_chunk_mask_elems) {
+        size_t *                  out_chunk_mask_elems,
+        __fp16 **                 out_mask_base,
+        uint32_t                  n_kv_blocks,
+        uint16_t *                out_active_blocks,
+        uint32_t *                out_block_all_zero,
+        uint32_t *                out_n_active_blocks,
+        bool *                    out_dense_scanned) {
+    if (out_dense_scanned) {
+        *out_dense_scanned = false;
+    }
     if (!mask || n_rows_q == 0 || Bc == 0 || nek1 == 0 || max_runs_per_chk == 0) {
         return 0u;
     }
 
     const size_t chunk_mask_elems = (size_t) n_rows_q * mask_row_stride;
     const size_t chunk_mask_bytes = chunk_mask_elems * sizeof(__fp16);
-    if (chunk_mask_bytes == 0 || chunk_mask_bytes > mask_dst_total_bytes) {
+    if (chunk_mask_bytes == 0) {
         return 0u;
     }
+    const uint32_t vtcm_max_chunks = (vtcm_mask_dst && chunk_mask_bytes <= mask_dst_total_bytes)
+        ? (uint32_t) (mask_dst_total_bytes / chunk_mask_bytes)
+        : 0u;
+    const uint32_t ddr_max_chunks = (ddr_mask_dst && chunk_mask_bytes <= ddr_mask_total_bytes)
+        ? (uint32_t) (ddr_mask_total_bytes / chunk_mask_bytes)
+        : 0u;
     const uint32_t max_chunks = MIN((uint32_t) FA_SPARSE_MAX_CHUNKS,
-                                    (uint32_t) (mask_dst_total_bytes / chunk_mask_bytes));
+                                    MAX(vtcm_max_chunks, ddr_max_chunks));
     if (max_chunks == 0u) {
         return 0u;
     }
 
-    const size_t   max_row_stride_cap = MIN((stripe_scratch_bytes / n_rows_q) & ~(size_t) 127u,
-                                            (size_t) DMA_MAX_2D_ROW_SIZE & ~(size_t) 127u);
-    const uint32_t max_stripe_cols    = (uint32_t) ((max_row_stride_cap / sizeof(__fp16)) & ~(size_t) 63u);
+    const size_t max_row_stride_cap = MIN((stripe_scratch_bytes / n_rows_q) & ~(size_t) 127u,
+                                          (size_t) DMA_MAX_2D_ROW_SIZE & ~(size_t) 127u);
+    uint32_t     max_stripe_cols    = MIN((uint32_t) FA_SPARSE_MAX_STRIPE_COLS,
+                                          (uint32_t) ((max_row_stride_cap / sizeof(__fp16)) & ~(size_t) 63u));
     if (max_stripe_cols < 64u || (n_rows_q > 1u && mask->nb[1] > DMA_MAX_2D_ROW_SIZE)) {
         return 0u;
     }
 
-    const dma_addr_t m_row_base  = mask->data +
-                                   (dma_addr_t) q_start * mask->nb[1] +
-                                   (dma_addr_t) im3 * mask->nb[3];
-    const HVX_Vector v_threshold = Q6_Vh_vsplat_R(0xcc00);  // fp16 -16.0 (matches fa_softmax_fast_masked)
-    const HVX_Vector v_ones      = Q6_Vh_vsplat_R(0xffff);
+    const bool can_emit_blocks =
+        out_active_blocks != NULL && out_block_all_zero != NULL &&
+        out_n_active_blocks != NULL && out_dense_scanned != NULL &&
+        n_kv_blocks > 1u && n_kv_blocks <= FA_MAX_KV_BLOCKS &&
+        ((Bc & 63u) == 0u) && max_stripe_cols >= Bc;
+    if (can_emit_blocks) {
+        max_stripe_cols = (max_stripe_cols / Bc) * Bc;
+        memset(out_block_all_zero, 0, ((size_t) ((n_kv_blocks + 31u) >> 5)) * sizeof(uint32_t));
+    }
+
+    const dma_addr_t m_row_base = mask->data +
+                                  (dma_addr_t) q_start * mask->nb[1] +
+                                  (dma_addr_t) im3 * mask->nb[3];
 
     uint32_t cur_chunk      = 0u;
     uint32_t cur_chunk_cols = 0u;
@@ -555,17 +1132,28 @@ static __attribute__((noinline)) uint32_t fa_scan_compact_sparse_runs(
     uint32_t tot_runs       = 0u;
     uint32_t tot_active     = 0u;
     uint32_t n_stripes      = 0u;
+    uint32_t n_dense_active = 0u;
+    bool     sparse_ok      = true;
     const uint8_t * last_stripe_buf    = NULL;
     size_t          last_stripe_stride = 0u;
     uint32_t        last_col_base      = 0u;
     uint32_t        last_stripe_cols   = 0u;
     chunk_run_begin[0]                 = 0u;
 
-    // ---- Pass 1: pure HVX scan + run coalescing (zero VTCM mask copies) ----
+    union {
+        uint64_t u64[(FA_SPARSE_MAX_STRIPE_VECS + 4u) / 4u];
+        uint16_t u16[FA_SPARSE_MAX_STRIPE_VECS + 4u];
+    } blk4_buf;
+    uint8_t vec_flags[FA_SPARSE_MAX_STRIPE_VECS];
+
+    const bool defer_single_stripe_dense = can_emit_blocks && (nek1 <= max_stripe_cols);
+
+    // ---- Pass 1: multi-threaded HVX bitmap scan + 64-bit ctzll run coalescing ----
     for (uint32_t col_base = 0u; col_base < nek1; col_base += max_stripe_cols) {
         const uint32_t stripe_cols   = MIN(max_stripe_cols, nek1 - col_base);
         const size_t   stripe_bytes  = (size_t) stripe_cols * sizeof(__fp16);
         const size_t   stripe_stride = hex_round_up(stripe_bytes, 128);
+        const uint32_t n_vecs        = (stripe_cols + 63u) >> 6;
 
         const dma_addr_t m_src = m_row_base + (dma_addr_t) col_base * sizeof(__fp16);
         dma_queue_push(dma_q, dma_make_data(vtcm_stripe_scratch, m_src),
@@ -578,79 +1166,251 @@ static __attribute__((noinline)) uint32_t fa_scan_compact_sparse_runs(
         last_stripe_cols   = stripe_cols;
         n_stripes++;
 
-        bool     in_run      = false;
-        uint32_t run_start   = 0u;
-        uint32_t run_end_act = 0u;
-        uint32_t gap_blk4    = 0u;
+        const bool eager_dense = can_emit_blocks && !defer_single_stripe_dense;
+        fa_scan_stripe_args_t sargs = {
+            stripe_buf, stripe_stride, stripe_cols, n_rows_q, n_vecs,
+            sparse_ok, eager_dense, blk4_buf.u16, vec_flags
+        };
+        const uint32_t n_pairs        = (n_vecs + 1u) >> 1;
+        const uint32_t n_scan_threads = (hvx_queue != NULL && n_hvx > 1u && n_pairs >= 8u)
+            ? MIN(n_hvx, n_pairs >> 2)
+            : 1u;
+        if (n_scan_threads > 1u) {
+            work_queue_run(hvx_queue, fa_scan_stripe_thread, &sargs, n_scan_threads);
+        } else {
+            fa_scan_stripe_worker(&sargs, 0u, n_vecs);
+        }
 
-        for (uint32_t c_rel = 0u; c_rel < stripe_cols; c_rel += 64u) {
-            const uint32_t   valid_cols = MIN(64u, stripe_cols - c_rel);
-            const HVX_Vector vm0        = *(const HVX_Vector *) (stripe_buf + (size_t) c_rel * sizeof(__fp16));
-            HVX_VectorPred   q_any      = Q6_Q_vcmp_gt_VhfVhf(vm0, v_threshold);
-            for (uint32_t r = 1u; r < n_rows_q; ++r) {
-                const HVX_Vector vm = *(const HVX_Vector *) (stripe_buf + (size_t) r * stripe_stride + (size_t) c_rel * sizeof(__fp16));
-                q_any = Q6_Q_or_QQ(q_any, Q6_Q_vcmp_gt_VhfVhf(vm, v_threshold));
-            }
-            if (valid_cols < 64u) {
-                q_any = Q6_Q_and_QQ(q_any, Q6_Q_vsetq2_R(valid_cols * sizeof(__fp16)));
-            }
-
-            uint64_t blk4_u64[16] __attribute__((aligned(128)));
-            *(HVX_Vector *) blk4_u64 = Q6_V_vand_QV(q_any, v_ones);
-            const uint32_t n_blk4    = (valid_cols + 3u) >> 2;
-
-            for (uint32_t b = 0u; b < n_blk4; ++b) {
-                const uint32_t b_col = c_rel + (b << 2);
-                const uint32_t b_end = MIN(b_col + 4u, stripe_cols);
-                if (blk4_u64[b] != 0ull) {
-                    if (!in_run) {
-                        run_start = b_col;
-                        in_run    = true;
-                    }
-                    run_end_act = b_end;
-                    gap_blk4    = 0u;
-                } else if (in_run) {
-                    gap_blk4++;
-                    if (gap_blk4 > gap_bridge_blk4) {
-                        if (!fa_append_sparse_run(col_base + run_start, run_end_act - run_start,
-                                                  Bc, max_chunks, max_runs_per_chk, max_active_budget,
-                                                  runs, chunk_run_begin, chunk_kv_rows,
-                                                  &cur_chunk, &cur_chunk_cols, &cur_chunk_runs,
-                                                  &tot_runs, &tot_active)) {
-                            return 0u;
-                        }
-                        in_run   = false;
-                        gap_blk4 = 0u;
+        if (eager_dense) {
+            const uint32_t blk_begin = col_base / Bc;
+            const uint32_t blk_end   = MIN(n_kv_blocks, blk_begin + (stripe_cols + Bc - 1u) / Bc);
+            for (uint32_t blk = blk_begin; blk < blk_end; ++blk) {
+                const uint32_t c_begin = (blk - blk_begin) * Bc;
+                const uint32_t c_end   = MIN(c_begin + Bc, stripe_cols);
+                const uint32_t v0      = c_begin >> 6;
+                const uint32_t v1      = (c_end + 63u) >> 6;
+                uint32_t       agg     = 0u;
+                for (uint32_t vi = v0; vi < v1; ++vi) {
+                    agg |= vec_flags[vi];
+                }
+                if (agg & 1u) {
+                    out_active_blocks[n_dense_active++] = (uint16_t) blk;
+                    if ((agg & 2u) == 0u) {
+                        out_block_all_zero[blk >> 5] |= (1u << (blk & 31u));
                     }
                 }
             }
         }
 
-        if (in_run) {
-            if (!fa_append_sparse_run(col_base + run_start, run_end_act - run_start,
-                                      Bc, max_chunks, max_runs_per_chk, max_active_budget,
-                                      runs, chunk_run_begin, chunk_kv_rows,
-                                      &cur_chunk, &cur_chunk_cols, &cur_chunk_runs,
-                                      &tot_runs, &tot_active)) {
-                return 0u;
+        if (!sparse_ok) {
+            continue;
+        }
+
+        // Zero trailing u16s to the next 64-bit word boundary (4 u16s = 64 block-4s = 256 cols).
+        const uint32_t n_words = (n_vecs + 3u) >> 2;
+        for (uint32_t vi = n_vecs; vi < (n_words << 2); ++vi) {
+            blk4_buf.u16[vi] = 0u;
+        }
+
+        const uint64_t * const bmp = blk4_buf.u64;
+        bool     in_run      = false;
+        uint32_t run_start_b = 0u;
+        uint32_t run_end_b   = 0u;
+
+        // Inline fast-path for emitting a run without stack-arg call overhead to fa_append_sparse_run.
+        // Falls back to fa_append_sparse_run only on chunk rollover / multi-chunk split.
+        #define FA_EMIT_SPARSE_RUN(gstart_, rlen_)                                                     \
+            do {                                                                                       \
+                const uint32_t _gs = (gstart_);                                                        \
+                const uint32_t _rl = (rlen_);                                                          \
+                if (__builtin_expect(cur_chunk_runs < max_runs_per_chk &&                              \
+                                     cur_chunk_cols + _rl <= Bc &&                                     \
+                                     tot_runs < FA_SPARSE_MAX_RUNS &&                                  \
+                                     tot_active + _rl < max_active_budget, 1)) {                       \
+                    runs[tot_runs].start = _gs;                                                        \
+                    runs[tot_runs].len   = (uint16_t) _rl;                                             \
+                    runs[tot_runs].pad   = 0u;                                                         \
+                    tot_runs++;                                                                        \
+                    cur_chunk_runs++;                                                                  \
+                    cur_chunk_cols += _rl;                                                             \
+                    tot_active     += _rl;                                                             \
+                } else if (!fa_append_sparse_run(_gs, _rl,                                             \
+                                                 Bc, max_chunks, max_runs_per_chk, max_active_budget,  \
+                                                 runs, chunk_run_begin, chunk_kv_rows,                 \
+                                                 &cur_chunk, &cur_chunk_cols, &cur_chunk_runs,         \
+                                                 &tot_runs, &tot_active)) {                            \
+                    if (!can_emit_blocks) {                                                            \
+                        return 0u;                                                                     \
+                    }                                                                                  \
+                    sparse_ok = false;                                                                 \
+                }                                                                                      \
+            } while (0)
+
+        if (gap_bridge_blk4 <= 2u) {
+            // Exact bitwise gap bridging (<= 2 zero bits) + O(runs) hardware ctzll extraction.
+            for (uint32_t w = 0u; w < n_words && sparse_ok; ++w) {
+                const uint64_t m  = bmp[w];
+                uint64_t       bw = m;
+                if (gap_bridge_blk4 >= 1u) {
+                    const uint64_t prev1 = (w > 0u) ? (bmp[w - 1u] >> 63) : 0ull;
+                    const uint64_t next1 = (w + 1u < n_words) ? (bmp[w + 1u] << 63) : 0ull;
+                    const uint64_t shl1  = (m << 1) | prev1;
+                    const uint64_t shr1  = (m >> 1) | next1;
+                    bw |= (shl1 & shr1);
+                    if (gap_bridge_blk4 == 2u) {
+                        const uint64_t prev2 = (w > 0u) ? (bmp[w - 1u] >> 62) : 0ull;
+                        const uint64_t next2 = (w + 1u < n_words) ? (bmp[w + 1u] << 62) : 0ull;
+                        const uint64_t shl2  = (m << 2) | prev2;
+                        const uint64_t shr2  = (m >> 2) | next2;
+                        bw |= (shl1 & shr2) | (shl2 & shr1);
+                    }
+                }
+
+                const uint32_t w_base = w << 6;
+                if (bw == 0ull) {
+                    if (in_run) {
+                        const uint32_t cs = run_start_b << 2;
+                        const uint32_t ce = MIN(run_end_b << 2, stripe_cols);
+                        FA_EMIT_SPARSE_RUN(col_base + cs, ce - cs);
+                        in_run = false;
+                    }
+                    continue;
+                }
+                if (bw == ~0ull) {
+                    if (!in_run) {
+                        run_start_b = w_base;
+                        in_run      = true;
+                    }
+                    run_end_b = w_base + 64u;
+                    const uint32_t cs = run_start_b << 2;
+                    const uint32_t ce = MIN(run_end_b << 2, stripe_cols);
+                    if (tot_active + (ce - cs) >= max_active_budget) {
+                        if (!can_emit_blocks) {
+                            return 0u;
+                        }
+                        sparse_ok = false;
+                    }
+                    continue;
+                }
+
+                uint32_t pos = 0u;
+                if (in_run) {
+                    if ((bw & 1ull) != 0ull) {
+                        const uint32_t len1 = (uint32_t) __builtin_ctzll(~bw);
+                        run_end_b = w_base + len1;
+                        pos       = len1;
+                    }
+                    const uint32_t cs = run_start_b << 2;
+                    const uint32_t ce = MIN(run_end_b << 2, stripe_cols);
+                    FA_EMIT_SPARSE_RUN(col_base + cs, ce - cs);
+                    if (!sparse_ok) {
+                        break;
+                    }
+                    in_run = false;
+                }
+
+                uint64_t rem = bw >> pos;
+                while (rem != 0ull) {
+                    const uint32_t z0 = (uint32_t) __builtin_ctzll(rem);
+                    pos += z0;
+                    rem >>= z0;
+                    if (rem == (~0ull >> pos)) {
+                        // Run reaches bit 63 and may continue into w + 1.
+                        run_start_b = w_base + pos;
+                        run_end_b   = w_base + 64u;
+                        in_run      = true;
+                        const uint32_t cs = run_start_b << 2;
+                        const uint32_t ce = MIN(run_end_b << 2, stripe_cols);
+                        if (tot_active + (ce - cs) >= max_active_budget) {
+                            if (!can_emit_blocks) {
+                                return 0u;
+                            }
+                            sparse_ok = false;
+                        }
+                        break;
+                    }
+                    const uint32_t len1 = (uint32_t) __builtin_ctzll(~rem);
+                    const uint32_t cs   = (w_base + pos) << 2;
+                    const uint32_t ce   = MIN((w_base + pos + len1) << 2, stripe_cols);
+                    FA_EMIT_SPARSE_RUN(col_base + cs, ce - cs);
+                    if (!sparse_ok) {
+                        break;
+                    }
+                    pos += len1;
+                    rem >>= len1;
+                }
+            }
+        } else {
+            // General fallback for gap_bridge_blk4 > 2.
+            for (uint32_t w = 0u; w < n_words && sparse_ok; ++w) {
+                uint64_t m = bmp[w];
+                const uint32_t w_base = w << 6;
+                while (m != 0ull) {
+                    const uint32_t b0 = w_base + (uint32_t) __builtin_ctzll(m);
+                    m &= m - 1ull;
+                    if (!in_run) {
+                        run_start_b = b0;
+                        run_end_b   = b0 + 1u;
+                        in_run      = true;
+                    } else if (b0 - run_end_b <= gap_bridge_blk4) {
+                        run_end_b = b0 + 1u;
+                    } else {
+                        const uint32_t cs = run_start_b << 2;
+                        const uint32_t ce = MIN(run_end_b << 2, stripe_cols);
+                        FA_EMIT_SPARSE_RUN(col_base + cs, ce - cs);
+                        if (!sparse_ok) {
+                            break;
+                        }
+                        run_start_b = b0;
+                        run_end_b   = b0 + 1u;
+                    }
+                }
             }
         }
+
+        if (sparse_ok && in_run) {
+            const uint32_t cs = run_start_b << 2;
+            const uint32_t ce = MIN(run_end_b << 2, stripe_cols);
+            FA_EMIT_SPARSE_RUN(col_base + cs, ce - cs);
+        }
+        #undef FA_EMIT_SPARSE_RUN
+    }
+
+    if (!sparse_ok) {
+        if (can_emit_blocks) {
+            if (defer_single_stripe_dense && last_stripe_buf != NULL) {
+                n_dense_active = fa_emit_dense_blocks_from_stripe(
+                    last_stripe_buf, last_stripe_stride, last_stripe_cols, n_rows_q,
+                    Bc, n_kv_blocks, out_active_blocks, out_block_all_zero);
+            }
+            if (n_dense_active == 0u && n_kv_blocks > 0u) {
+                out_active_blocks[0] = 0u;
+                n_dense_active = 1u;
+            }
+            *out_n_active_blocks = n_dense_active;
+            *out_dense_scanned   = true;
+        }
+        return 0u;
     }
 
     *out_chunk_mask_elems = chunk_mask_elems;
 
     if (tot_runs == 0u) {
         // All-(-inf) sub-block: emit 1 dummy run with -inf mask via HVX vector store.
-        const uint32_t   dummy_len = MIN(4u, nek1);
-        const HVX_Vector v_ninf    = Q6_Vh_vsplat_R(0xfc00);
-        runs[0].start              = 0u;
-        runs[0].len                = (uint16_t) dummy_len;
-        runs[0].pad                = 0u;
-        chunk_run_begin[0]         = 0u;
-        chunk_run_begin[1]         = 1u;
-        chunk_kv_rows[0]           = (uint16_t) dummy_len;
+        __fp16 * const   active_mask_dst = (1u <= vtcm_max_chunks) ? vtcm_mask_dst : ddr_mask_dst;
+        const uint32_t   dummy_len       = MIN(4u, nek1);
+        const HVX_Vector v_ninf          = Q6_Vh_vsplat_R(0xfc00);
+        runs[0].start                    = 0u;
+        runs[0].len                      = (uint16_t) dummy_len;
+        runs[0].pad                      = 0u;
+        chunk_run_begin[0]               = 0u;
+        chunk_run_begin[1]               = 1u;
+        chunk_kv_rows[0]                 = (uint16_t) dummy_len;
         for (uint32_t r = 0u; r < n_rows_q; ++r) {
-            *(HVX_Vector *) (vtcm_mask_dst + (size_t) r * mask_row_stride) = v_ninf;
+            *(HVX_Vector *) (active_mask_dst + (size_t) r * mask_row_stride) = v_ninf;
+        }
+        if (out_mask_base) {
+            *out_mask_base = active_mask_dst;
         }
         return 1u;
     }
@@ -659,22 +1419,56 @@ static __attribute__((noinline)) uint32_t fa_scan_compact_sparse_runs(
     cur_chunk++;
     chunk_run_begin[cur_chunk] = (uint16_t) tot_runs;
 
-    // ---- Pass 2: pure-HVX L1-staged mask compaction (zero scalar VTCM accesses) ----
-    const uint32_t n_compact_threads = (hvx_queue != NULL && n_hvx > 1u && n_rows_q >= 4u)
-        ? MIN(n_hvx, n_rows_q)
+    __fp16 * const active_mask_dst = (cur_chunk <= vtcm_max_chunks) ? vtcm_mask_dst : ddr_mask_dst;
+    if (out_mask_base) {
+        *out_mask_base = active_mask_dst;
+    }
+
+    // ---- Pass 2: batched-row HVX vgather compaction (single-stripe) or L1D fallback (multi-stripe) ----
+    // Stage vgather targets in the unused low-VTCM tail of vtcm_stripe_scratch (same VTCM window
+    // as stripe_buf) so vgather works identically for both VTCM (>2 MiB offsets) and DDR destinations.
+    const uint32_t n_vg_threads = (hvx_queue != NULL && n_hvx > 1u && cur_chunk > 1u)
+        ? MIN(n_hvx, cur_chunk)
+        : 1u;
+    const size_t stripe_used_bytes    = (size_t) n_rows_q * last_stripe_stride;
+    const size_t gather_scratch_bytes = (size_t) n_vg_threads * n_rows_q * 128u;
+    const bool   use_vgather          = (n_stripes == 1u) &&
+        (last_stripe_stride >= 128u) &&
+        ((Bc & 1u) == 0u) &&
+        ((mask_row_stride & 63u) == 0u) &&
+        (stripe_used_bytes + gather_scratch_bytes <= stripe_scratch_bytes);
+
+    if (use_vgather) {
+        __fp16 * const gather_scratch = (__fp16 *) ((uint8_t *) vtcm_stripe_scratch + stripe_used_bytes);
+        fa_compact_mask_args_t cargs  = {
+            last_stripe_buf, last_stripe_stride, last_col_base, last_col_base + last_stripe_cols,
+            n_rows_q, active_mask_dst, gather_scratch,
+            mask_row_stride, chunk_mask_elems, cur_chunk, runs, chunk_run_begin,
+            false, true
+        };
+        if (n_vg_threads > 1u) {
+            work_queue_run(hvx_queue, fa_compact_mask_stripe_thread, &cargs, n_vg_threads);
+        } else {
+            fa_compact_mask_vgather_worker(&cargs, 0u, 0u, cur_chunk);
+        }
+        return cur_chunk;
+    }
+
+    const bool     split_by_chunk    = (n_rows_q < 4u && cur_chunk > 1u);
+    const uint32_t n_compact_threads = (hvx_queue != NULL && n_hvx > 1u)
+        ? (split_by_chunk ? MIN(n_hvx, n_rows_q * cur_chunk) : ((n_rows_q >= 2u) ? MIN(n_hvx, n_rows_q) : 1u))
         : 1u;
 
     if (n_stripes == 1u) {
-        // Single-stripe fast path (nek1 <= max_stripe_cols, e.g. <= 30,720 at sub_Br=16):
-        // last_stripe_buf still holds the full mask in VTCM — zero extra DMAs!
         fa_compact_mask_args_t cargs = {
             last_stripe_buf, last_stripe_stride, last_col_base, last_col_base + last_stripe_cols,
-            n_rows_q, vtcm_mask_dst, mask_row_stride, chunk_mask_elems, cur_chunk, runs, chunk_run_begin
+            n_rows_q, active_mask_dst, NULL, mask_row_stride, chunk_mask_elems, cur_chunk, runs, chunk_run_begin,
+            split_by_chunk, false
         };
         if (n_compact_threads > 1u) {
             work_queue_run(hvx_queue, fa_compact_mask_stripe_thread, &cargs, n_compact_threads);
         } else {
-            fa_compact_mask_stripe_worker(&cargs, 0u, n_rows_q);
+            fa_compact_mask_stripe_worker(&cargs, 0u, n_rows_q, 0u, cur_chunk);
         }
     } else {
         // Multi-stripe path (e.g. 32K..128K): re-DMA only stripes that contain at least 1 run.
@@ -696,12 +1490,13 @@ static __attribute__((noinline)) uint32_t fa_scan_compact_sparse_runs(
 
             fa_compact_mask_args_t cargs = {
                 stripe_buf, stripe_stride, col_base, col_end,
-                n_rows_q, vtcm_mask_dst, mask_row_stride, chunk_mask_elems, cur_chunk, runs, chunk_run_begin
+                n_rows_q, active_mask_dst, NULL, mask_row_stride, chunk_mask_elems, cur_chunk, runs, chunk_run_begin,
+                split_by_chunk, false
             };
             if (n_compact_threads > 1u) {
                 work_queue_run(hvx_queue, fa_compact_mask_stripe_thread, &cargs, n_compact_threads);
             } else {
-                fa_compact_mask_stripe_worker(&cargs, 0u, n_rows_q);
+                fa_compact_mask_stripe_worker(&cargs, 0u, n_rows_q, 0u, cur_chunk);
             }
         }
     }
@@ -1033,7 +1828,7 @@ static void flash_attn_ext_f16_thread(const htp_thread_t * th, unsigned int nth,
             if (!factx->shared_active_blocks && mp_base != prev_mp_base) {
                 n_active_blocks = fa_scan_active_blocks(
                     dma_q, mask, iq1, 1, im2, im3, nek1, FLASH_ATTN_BLOCK_SIZE,
-                    factx->n_blocks, spad_k, factx->size_k_block * 2, thread_active_blocks);
+                    factx->n_blocks, spad_k, factx->size_k_block * 2, thread_active_blocks, NULL);
                 prev_mp_base = mp_base;
             }
         }
@@ -1235,16 +2030,55 @@ static void flash_attn_ext_f16_thread(const htp_thread_t * th, unsigned int nth,
             float M = M_val[g];
             float S = S_val[g];
 
+            const uint32_t r_iq3 = fastdiv(head_ir, &factx->src0_div21);
+            const uint32_t r_iq2 = fastdiv(head_ir - r_iq3*neq2*neq1, &factx->src0_div1);
+            const uint32_t r_iq1 = (head_ir - r_iq3*neq2*neq1 - r_iq2 * neq1);
+
+            if (factx->emit_qsa_stats && sinks) {
+#ifdef HTP_OPS_CONTEXT_HAS_DSTS
+                const struct htp_tensor * dst_stats = octx->dsts[1];
+#else
+                const struct htp_tensor * dst_stats = NULL;
+#endif
+                if (dst_stats) {
+                const float s_sink = factx->spad_sinks[h];
+                float w_kv;
+                if (s_sink > M) {
+                    const float d = M - s_sink;
+                    if (d < -80.0f || !(S > 0.0f)) {
+                        w_kv = 1.0e-6f;
+                    } else {
+                        const float sm = S * expf(d);
+                        w_kv = sm / (sm + 1.0f);
+                    }
+                } else {
+                    const float d = s_sink - M;
+                    if (!(S > 0.0f)) {
+                        w_kv = 1.0e-6f;
+                    } else if (d < -80.0f) {
+                        w_kv = 1.0f - 1.0e-6f;
+                    } else {
+                        const float es = expf(d);
+                        w_kv = S / (S + es);
+                    }
+                }
+                if (w_kv < 1.0e-6f) w_kv = 1.0e-6f;
+                if (w_kv > 1.0f - 1.0e-6f) w_kv = 1.0f - 1.0e-6f;
+                const float p_sink   = 1.0f - w_kv;
+                const float lse_kv   = s_sink + logf(w_kv / p_sink);
+                const float tanh_lse = tanhf(0.1f * lse_kv);
+                float * srow = (float *) ((uint8_t *) (uintptr_t) dst_stats->data + (size_t) r_iq1 * dst_stats->nb[1]);
+                srow[r_iq2]        = p_sink;
+                srow[neq2 + r_iq2] = tanh_lse;
+                }
+            }
+
             if (sinks) {
                 S = fa_hvx_apply_sink(VKQ32, DV, M, S, factx->spad_sinks[h]);
             }
 
             const float S_inv = S == 0.0f ? 0.0f : 1.0f/S;
             hvx_scale_f32_aa((uint8_t *) VKQ32, (const uint8_t *) VKQ32, DV, S_inv);
-
-            const uint32_t r_iq3 = fastdiv(head_ir, &factx->src0_div21);
-            const uint32_t r_iq2 = fastdiv(head_ir - r_iq3*neq2*neq1, &factx->src0_div1);
-            const uint32_t r_iq1 = (head_ir - r_iq3*neq2*neq1 - r_iq2 * neq1);
 
             uint8_t * dst_ptr = (uint8_t *) dst->data + r_iq2 * dst->nb[1] + r_iq1 * dst->nb[2] + r_iq3 * dst->nb[3];
 
@@ -1740,16 +2574,10 @@ typedef struct {
     size_t                    mask_vtcm_row_stride;  // elements (__fp16) per row in VTCM mask buffer
     struct fastdiv_values     thread_div;
     uint32_t                  pairs_per_t;           // row-pairs per thread in pair-parallel softmax
+    const uint32_t *          pre_active_bits;       // optional pre-classified per-query active bitmasks
+    const uint32_t *          pre_zero_bits;         // optional pre-classified per-query all-zero bitmasks
+    const uint32_t *          pre_binary_bits;       // optional pre-classified per-query pure-{+0.0h,-inf} bitmasks
 } fa_softmax_args_t;
-
-static inline uint32_t fa_vec_any_nz(HVX_Vector v) {
-    v = Q6_V_vor_VV(v, Q6_V_vror_VR(v, 64));
-    v = Q6_V_vor_VV(v, Q6_V_vror_VR(v, 32));
-    v = Q6_V_vor_VV(v, Q6_V_vror_VR(v, 16));
-    v = Q6_V_vor_VV(v, Q6_V_vror_VR(v,  8));
-    v = Q6_V_vor_VV(v, Q6_V_vror_VR(v,  4));
-    return (uint32_t) Q6_R_vextract_VR(v, 0) != 0u;
-}
 
 // On HVX < v79, hvx_vec_add_f16_f16(s, +0.0h) canonicalizes -0.0h -> +0.0h via qf32,
 // and vsub_qf16(-0.0h, m) differs from vsub_qf16(+0.0h, m). Preserve 0-ULP parity on v73/v75.
@@ -1765,6 +2593,10 @@ static inline HVX_Vector fa_canon_zero_f16(HVX_Vector x) {
 // Pre-classify up to 64 unique mask rows (kv_rows <= 2048 -> <= 32 64-element chunks):
 //   active_bits[q]: bit ci = 1 iff chunk ci has at least one lane > -16.0h within kv_rows.
 //   zero_bits[q]:   bit ci = 1 iff full chunk ci (ci < kv_rows / 64) has all 64 lanes == +0.0h.
+//   binary_bits[q]: bit ci = 1 iff every active lane (> -16.0h) in chunk ci is exact +0.0h (0x0000),
+//                   enabling the 0-ULP zero-arithmetic mask path (no vm*log2e, no s+vms).
+// Packs 4 vectors (256 columns) into 4x4-bit nibbles per halfword and runs ONE branchless 6-step
+// horizontal OR reduction (~12x fewer reductions than per-vector fa_vec_any_nz, 0 HVX spills).
 static __attribute__((noinline)) void fa_classify_mask_rows(
         const __fp16 * restrict mask_vtcm,
         size_t                  mask_stride,
@@ -1772,40 +2604,252 @@ static __attribute__((noinline)) void fa_classify_mask_rows(
         uint32_t                n_q,
         uint32_t                kv_rows,
         uint32_t * restrict     out_active,
-        uint32_t * restrict     out_zero) {
+        uint32_t * restrict     out_zero,
+        uint32_t * restrict     out_binary) {
     const HVX_Vector     v_threshold = Q6_Vh_vsplat_R(0xcc00);  // fp16 -16.0
-    const HVX_Vector     v_one       = Q6_Vh_vsplat_R(1);
+    const HVX_Vector     v_zero      = Q6_V_vzero();
+    // Per-element 3-bit flags in nibble 0:
+    //   bit 0 (0x0001): active (> -16.0h)
+    //   bit 1 (0x0002): non-(+0.0h) (vm != 0x0000)
+    //   bit 2 (0x0004): active && non-(+0.0h) (non-binary)
+    const HVX_Vector     v_b0        = Q6_Vh_vsplat_R(0x0001);
+    const HVX_Vector     v_b1        = Q6_Vh_vsplat_R(0x0002);
+    const HVX_Vector     v_b02       = Q6_Vh_vsplat_R(0x0005);
     const uint32_t       n_full      = kv_rows >> 6;
     const uint32_t       rem         = kv_rows & 63u;
-    const HVX_VectorPred q_tail      = (rem > 0u) ? Q6_Q_vsetq2_R(rem * sizeof(__fp16)) : Q6_Q_vsetq2_R(128);
 
     for (uint32_t q = 0u; q < n_q; ++q) {
         const __fp16 * mask_row = mask_vtcm + (size_t) (qi_lo + q) * mask_stride;
         uint32_t       active   = 0u;
         uint32_t       zero     = 0u;
+        uint32_t       binary   = 0u;
 
-        for (uint32_t ci = 0u; ci < n_full; ++ci) {
-            const HVX_Vector     vm = *(const HVX_Vector *) (mask_row + (ci << 6));
-            const HVX_VectorPred qk = Q6_Q_vcmp_gt_VhfVhf(vm, v_threshold);
-            const HVX_Vector     va = Q6_V_vand_QV(qk, v_one);
-            if (fa_vec_any_nz(va)) {
-                active |= (1u << ci);
-            }
-            if (!fa_vec_any_nz(vm)) {
-                zero |= (1u << ci);
+        uint32_t ci = 0u;
+        for (; ci + 3u < n_full; ci += 4u) {
+            const HVX_Vector     vm0 = *(const HVX_Vector *) (mask_row + ((size_t) (ci + 0u) << 6));
+            const HVX_Vector     vm1 = *(const HVX_Vector *) (mask_row + ((size_t) (ci + 1u) << 6));
+            const HVX_Vector     vm2 = *(const HVX_Vector *) (mask_row + ((size_t) (ci + 2u) << 6));
+            const HVX_Vector     vm3 = *(const HVX_Vector *) (mask_row + ((size_t) (ci + 3u) << 6));
+
+            const HVX_VectorPred qk0 = Q6_Q_vcmp_gt_VhfVhf(vm0, v_threshold);
+            const HVX_VectorPred qz0 = Q6_Q_vcmp_eq_VhVh(vm0, v_zero);
+            const HVX_Vector     f0  = Q6_V_vor_VV(Q6_V_vmux_QVV(qz0, v_zero, v_b1),
+                                                   Q6_V_vand_QV(qk0, Q6_V_vmux_QVV(qz0, v_b0, v_b02)));
+
+            const HVX_VectorPred qk1 = Q6_Q_vcmp_gt_VhfVhf(vm1, v_threshold);
+            const HVX_VectorPred qz1 = Q6_Q_vcmp_eq_VhVh(vm1, v_zero);
+            const HVX_Vector     f1  = Q6_V_vor_VV(Q6_V_vmux_QVV(qz1, v_zero, v_b1),
+                                                   Q6_V_vand_QV(qk1, Q6_V_vmux_QVV(qz1, v_b0, v_b02)));
+
+            const HVX_VectorPred qk2 = Q6_Q_vcmp_gt_VhfVhf(vm2, v_threshold);
+            const HVX_VectorPred qz2 = Q6_Q_vcmp_eq_VhVh(vm2, v_zero);
+            const HVX_Vector     f2  = Q6_V_vor_VV(Q6_V_vmux_QVV(qz2, v_zero, v_b1),
+                                                   Q6_V_vand_QV(qk2, Q6_V_vmux_QVV(qz2, v_b0, v_b02)));
+
+            const HVX_VectorPred qk3 = Q6_Q_vcmp_gt_VhfVhf(vm3, v_threshold);
+            const HVX_VectorPred qz3 = Q6_Q_vcmp_eq_VhVh(vm3, v_zero);
+            const HVX_Vector     f3  = Q6_V_vor_VV(Q6_V_vmux_QVV(qz3, v_zero, v_b1),
+                                                   Q6_V_vand_QV(qk3, Q6_V_vmux_QVV(qz3, v_b0, v_b02)));
+
+            HVX_Vector pack = Q6_V_vor_VV(
+                Q6_V_vor_VV(f0, Q6_Vh_vasl_VhR(f1, 4)),
+                Q6_V_vor_VV(Q6_Vh_vasl_VhR(f2, 8), Q6_Vh_vasl_VhR(f3, 12)));
+
+            pack = Q6_V_vor_VV(pack, Q6_V_vror_VR(pack, 64));
+            pack = Q6_V_vor_VV(pack, Q6_V_vror_VR(pack, 32));
+            pack = Q6_V_vor_VV(pack, Q6_V_vror_VR(pack, 16));
+            pack = Q6_V_vor_VV(pack, Q6_V_vror_VR(pack, 8));
+            pack = Q6_V_vor_VV(pack, Q6_V_vror_VR(pack, 4));
+            pack = Q6_V_vor_VV(pack, Q6_V_vror_VR(pack, 2));
+            const uint32_t m16 = (uint32_t) Q6_R_vextract_VR(pack, 0);
+
+            #pragma unroll
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                const uint32_t nib = (m16 >> (k * 4u)) & 7u;
+                const uint32_t bit = 1u << (ci + k);
+                if (nib & 1u)         active |= bit;
+                if ((nib & 2u) == 0u) zero   |= bit;
+                if ((nib & 4u) == 0u) binary |= bit;
             }
         }
+        for (; ci < n_full; ++ci) {
+            const HVX_Vector     vm = *(const HVX_Vector *) (mask_row + ((size_t) ci << 6));
+            const HVX_VectorPred qk = Q6_Q_vcmp_gt_VhfVhf(vm, v_threshold);
+            const HVX_VectorPred qz = Q6_Q_vcmp_eq_VhVh(vm, v_zero);
+            HVX_Vector           f  = Q6_V_vor_VV(Q6_V_vmux_QVV(qz, v_zero, v_b1),
+                                                  Q6_V_vand_QV(qk, Q6_V_vmux_QVV(qz, v_b0, v_b02)));
+            f = Q6_V_vor_VV(f, Q6_V_vror_VR(f, 64));
+            f = Q6_V_vor_VV(f, Q6_V_vror_VR(f, 32));
+            f = Q6_V_vor_VV(f, Q6_V_vror_VR(f, 16));
+            f = Q6_V_vor_VV(f, Q6_V_vror_VR(f, 8));
+            f = Q6_V_vor_VV(f, Q6_V_vror_VR(f, 4));
+            f = Q6_V_vor_VV(f, Q6_V_vror_VR(f, 2));
+            const uint32_t nib = (uint32_t) Q6_R_vextract_VR(f, 0) & 7u;
+            const uint32_t bit = 1u << ci;
+            if (nib & 1u)         active |= bit;
+            if ((nib & 2u) == 0u) zero   |= bit;
+            if ((nib & 4u) == 0u) binary |= bit;
+        }
         if (rem > 0u) {
-            const HVX_Vector     vm = *(const HVX_Vector *) (mask_row + (n_full << 6));
-            const HVX_VectorPred qk = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(vm, v_threshold), q_tail);
-            const HVX_Vector     va = Q6_V_vand_QV(qk, v_one);
-            if (fa_vec_any_nz(va)) {
-                active |= (1u << n_full);
-            }
+            const HVX_Vector     vm     = *(const HVX_Vector *) (mask_row + ((size_t) n_full << 6));
+            const HVX_VectorPred q_tail = Q6_Q_vsetq2_R(rem * sizeof(__fp16));
+            const HVX_VectorPred qk     = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(vm, v_threshold), q_tail);
+            const HVX_VectorPred qz = Q6_Q_vcmp_eq_VhVh(vm, v_zero);
+            HVX_Vector           f  = Q6_V_vand_QV(qk, Q6_V_vmux_QVV(qz, v_b0, v_b02));
+            f = Q6_V_vor_VV(f, Q6_V_vror_VR(f, 64));
+            f = Q6_V_vor_VV(f, Q6_V_vror_VR(f, 32));
+            f = Q6_V_vor_VV(f, Q6_V_vror_VR(f, 16));
+            f = Q6_V_vor_VV(f, Q6_V_vror_VR(f, 8));
+            f = Q6_V_vor_VV(f, Q6_V_vror_VR(f, 4));
+            f = Q6_V_vor_VV(f, Q6_V_vror_VR(f, 2));
+            const uint32_t nib = (uint32_t) Q6_R_vextract_VR(f, 0) & 7u;
+            const uint32_t bit = 1u << n_full;
+            if (nib & 1u)         active |= bit;
+            if ((nib & 4u) == 0u) binary |= bit;
         }
         out_active[q] = active;
         out_zero[q]   = zero;
+        if (out_binary) {
+            out_binary[q] = binary;
+        }
     }
+}
+
+// Branchless 2x-unrolled S-load + pure-binary mask apply + rowmax (0-ULP bit-exact, 0 HVX spills).
+// Precondition: every active lane (> -16.0h) of mask_row across active_bits has exact +0.0h (0x0000).
+// Returns V1:0 = {rowmax1, rowmax0} directly in HVX registers.
+static __attribute__((noinline)) HVX_VectorPair fa_sfm_load_binary_mask_pair(
+        const __fp16 * restrict s_ld_base,
+        const __fp16 * restrict mask_row,
+        HVX_Vector * restrict   buf0,
+        HVX_Vector * restrict   buf1,
+        uint32_t                r1_half,
+        uint32_t                kv_rows,
+        uint32_t                active_bits) {
+    const HVX_Vector v_neg_inf   = Q6_Vh_vsplat_R(0xfbff);
+    const HVX_Vector v_threshold = Q6_Vh_vsplat_R(0xcc00);
+    HVX_Vector       rmax0       = v_neg_inf;
+    HVX_Vector       rmax1       = v_neg_inf;
+    const uint32_t   n_full      = kv_rows >> 6;
+    const uint32_t   rem         = kv_rows & 63u;
+    const uint32_t   full_mask   = (n_full >= 32u) ? 0xffffffffu : ((1u << n_full) - 1u);
+    uint32_t         m           = active_bits & full_mask;
+
+    #pragma clang loop unroll(disable)
+    while ((m & (m - 1u)) != 0u) {
+        const uint32_t ci0 = (uint32_t) __builtin_ctz(m);
+        m                 &= m - 1u;
+        const uint32_t ci1 = (uint32_t) __builtin_ctz(m);
+        m                 &= m - 1u;
+
+        const HVX_Vector * s0  = ((const HVX_Vector *) (s_ld_base + (size_t) ci0 * HMX_FP16_TILE_N_ELMS * 2)) + r1_half;
+        const HVX_Vector * s1  = ((const HVX_Vector *) (s_ld_base + (size_t) ci1 * HMX_FP16_TILE_N_ELMS * 2)) + r1_half;
+        const HVX_Vector   vm0 = *(const HVX_Vector *) (mask_row + ((size_t) ci0 << 6));
+        const HVX_Vector   vm1 = *(const HVX_Vector *) (mask_row + ((size_t) ci1 << 6));
+        HVX_VectorPair     d0  = Q6_W_vdeal_VVR(s0[16], s0[0], -2);
+        HVX_VectorPair     d1  = Q6_W_vdeal_VVR(s1[16], s1[0], -2);
+        const HVX_VectorPred qk0 = Q6_Q_vcmp_gt_VhfVhf(vm0, v_threshold);
+        const HVX_VectorPred qk1 = Q6_Q_vcmp_gt_VhfVhf(vm1, v_threshold);
+        HVX_Vector       sr00  = Q6_V_vmux_QVV(qk0, fa_canon_zero_f16(Q6_V_lo_W(d0)), v_neg_inf);
+        HVX_Vector       sr10  = Q6_V_vmux_QVV(qk0, fa_canon_zero_f16(Q6_V_hi_W(d0)), v_neg_inf);
+        HVX_Vector       sr01  = Q6_V_vmux_QVV(qk1, fa_canon_zero_f16(Q6_V_lo_W(d1)), v_neg_inf);
+        HVX_Vector       sr11  = Q6_V_vmux_QVV(qk1, fa_canon_zero_f16(Q6_V_hi_W(d1)), v_neg_inf);
+
+        buf0[ci0] = sr00;
+        buf1[ci0] = sr10;
+        buf0[ci1] = sr01;
+        buf1[ci1] = sr11;
+        rmax0     = Q6_Vhf_vmax_VhfVhf(rmax0, Q6_Vhf_vmax_VhfVhf(sr00, sr01));
+        rmax1     = Q6_Vhf_vmax_VhfVhf(rmax1, Q6_Vhf_vmax_VhfVhf(sr10, sr11));
+    }
+    if (m != 0u) {
+        const uint32_t       ci  = (uint32_t) __builtin_ctz(m);
+        const HVX_Vector *   s0  = ((const HVX_Vector *) (s_ld_base + (size_t) ci * HMX_FP16_TILE_N_ELMS * 2)) + r1_half;
+        const HVX_Vector     vm  = *(const HVX_Vector *) (mask_row + ((size_t) ci << 6));
+        HVX_VectorPair       d   = Q6_W_vdeal_VVR(s0[16], s0[0], -2);
+        const HVX_VectorPred qk  = Q6_Q_vcmp_gt_VhfVhf(vm, v_threshold);
+        HVX_Vector           sr0 = Q6_V_vmux_QVV(qk, fa_canon_zero_f16(Q6_V_lo_W(d)), v_neg_inf);
+        HVX_Vector           sr1 = Q6_V_vmux_QVV(qk, fa_canon_zero_f16(Q6_V_hi_W(d)), v_neg_inf);
+        buf0[ci] = sr0;
+        buf1[ci] = sr1;
+        rmax0    = Q6_Vhf_vmax_VhfVhf(rmax0, sr0);
+        rmax1    = Q6_Vhf_vmax_VhfVhf(rmax1, sr1);
+    }
+    if (rem > 0u && ((active_bits >> n_full) & 1u)) {
+        const HVX_Vector *   s0     = ((const HVX_Vector *) (s_ld_base + (size_t) n_full * HMX_FP16_TILE_N_ELMS * 2)) + r1_half;
+        const HVX_Vector     vm     = *(const HVX_Vector *) (mask_row + ((size_t) n_full << 6));
+        HVX_VectorPair       d      = Q6_W_vdeal_VVR(s0[16], s0[0], -2);
+        const HVX_VectorPred q_tail = Q6_Q_vsetq2_R(rem * sizeof(__fp16));
+        const HVX_VectorPred qk     = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(vm, v_threshold), q_tail);
+        HVX_Vector           sr0    = Q6_V_vmux_QVV(qk, fa_canon_zero_f16(Q6_V_lo_W(d)), v_neg_inf);
+        HVX_Vector           sr1    = Q6_V_vmux_QVV(qk, fa_canon_zero_f16(Q6_V_hi_W(d)), v_neg_inf);
+        buf0[n_full] = sr0;
+        buf1[n_full] = sr1;
+        rmax0        = Q6_Vhf_vmax_VhfVhf(rmax0, sr0);
+        rmax1        = Q6_Vhf_vmax_VhfVhf(rmax1, sr1);
+    }
+    return Q6_W_vcombine_VV(rmax1, rmax0);
+}
+
+// Branchless 2x-unrolled unmasked S-load + vdeal + tree rowmax (0-ULP bit-exact, 0 HVX spills).
+// Returns V1:0 = {rowmax1, rowmax0} directly in HVX registers.
+static __attribute__((noinline)) HVX_VectorPair fa_sfm_load_nomask_pair(
+        const __fp16 * restrict s_ld_base,
+        HVX_Vector * restrict   buf0,
+        HVX_Vector * restrict   buf1,
+        uint32_t                r1_half,
+        uint32_t                kv_rows) {
+    const HVX_Vector v_neg_inf = Q6_Vh_vsplat_R(0xfbff);
+    HVX_Vector       rmax0     = v_neg_inf;
+    HVX_Vector       rmax1     = v_neg_inf;
+    const uint32_t   n_full    = kv_rows >> 6;
+    const uint32_t   rem       = kv_rows & 63u;
+    const uint32_t   n_pairs   = n_full >> 1;
+    const __fp16 *   s_cur     = s_ld_base;
+
+    #pragma clang loop unroll(disable)
+    for (uint32_t p = 0u; p < n_pairs; ++p) {
+        const uint32_t     ci = p << 1;
+        const HVX_Vector * s0 = ((const HVX_Vector *) (s_cur + 0u * HMX_FP16_TILE_N_ELMS * 2)) + r1_half;
+        const HVX_Vector * s1 = ((const HVX_Vector *) (s_cur + 1u * HMX_FP16_TILE_N_ELMS * 2)) + r1_half;
+        s_cur += 2u * HMX_FP16_TILE_N_ELMS * 2;
+        HVX_VectorPair d0  = Q6_W_vdeal_VVR(s0[16], s0[0], -2);
+        HVX_VectorPair d1  = Q6_W_vdeal_VVR(s1[16], s1[0], -2);
+        HVX_Vector     sr00 = Q6_V_lo_W(d0);
+        HVX_Vector     sr10 = Q6_V_hi_W(d0);
+        HVX_Vector     sr01 = Q6_V_lo_W(d1);
+        HVX_Vector     sr11 = Q6_V_hi_W(d1);
+        buf0[ci + 0u]       = sr00;
+        buf1[ci + 0u]       = sr10;
+        buf0[ci + 1u]       = sr01;
+        buf1[ci + 1u]       = sr11;
+        rmax0               = Q6_Vhf_vmax_VhfVhf(rmax0, Q6_Vhf_vmax_VhfVhf(sr00, sr01));
+        rmax1               = Q6_Vhf_vmax_VhfVhf(rmax1, Q6_Vhf_vmax_VhfVhf(sr10, sr11));
+    }
+    if (n_full & 1u) {
+        const uint32_t     ci = n_full - 1u;
+        const HVX_Vector * s0 = ((const HVX_Vector *) s_cur) + r1_half;
+        s_cur += HMX_FP16_TILE_N_ELMS * 2;
+        HVX_VectorPair d   = Q6_W_vdeal_VVR(s0[16], s0[0], -2);
+        HVX_Vector     sr0 = Q6_V_lo_W(d);
+        HVX_Vector     sr1 = Q6_V_hi_W(d);
+        buf0[ci]           = sr0;
+        buf1[ci]           = sr1;
+        rmax0              = Q6_Vhf_vmax_VhfVhf(rmax0, sr0);
+        rmax1              = Q6_Vhf_vmax_VhfVhf(rmax1, sr1);
+    }
+    if (rem > 0u) {
+        const HVX_VectorPred q_tail = Q6_Q_vsetq2_R(rem * sizeof(__fp16));
+        const HVX_Vector *   s0     = ((const HVX_Vector *) s_cur) + r1_half;
+        HVX_VectorPair       d      = Q6_W_vdeal_VVR(s0[16], s0[0], -2);
+        HVX_Vector           sr0    = Q6_V_vmux_QVV(q_tail, Q6_V_lo_W(d), v_neg_inf);
+        HVX_Vector           sr1    = Q6_V_vmux_QVV(q_tail, Q6_V_hi_W(d), v_neg_inf);
+        buf0[n_full]                = sr0;
+        buf1[n_full]                = sr1;
+        rmax0                       = Q6_Vhf_vmax_VhfVhf(rmax0, sr0);
+        rmax1                       = Q6_Vhf_vmax_VhfVhf(rmax1, sr1);
+    }
+    return Q6_W_vcombine_VV(rmax1, rmax0);
 }
 
 // Compute P = exp2(S - m_new) and rowsum(P) for all n_c chunks (2x unrolled hardware loop, 0 HVX spills).
@@ -1822,15 +2866,18 @@ static __attribute__((noinline)) HVX_VectorPair fa_sfm_exp_rowsum_dense(
     HVX_Vector       sum0      = Q6_V_vzero();
     HVX_Vector       sum1      = Q6_V_vzero();
 
-    uint32_t ci = 0u;
+    const uint32_t n_pairs = n_c >> 1;
+    __fp16 *       p_cur   = p_st_base;
     #pragma clang loop unroll(disable)
-    for (; ci + 1u < n_c; ci += 2u) {
-        HVX_Vector     p0_0 = hvx_vec_exp2_f16(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(buf0[ci],      v_dup_m0)));
-        HVX_Vector     p1_0 = hvx_vec_exp2_f16(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(buf1[ci],      v_dup_m1)));
-        HVX_Vector     p0_1 = hvx_vec_exp2_f16(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(buf0[ci + 1u], v_dup_m0)));
-        HVX_Vector     p1_1 = hvx_vec_exp2_f16(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(buf1[ci + 1u], v_dup_m1)));
-        HVX_Vector *   out0 = ((HVX_Vector *) (p_st_base + (size_t) ci * HMX_FP16_TILE_N_ELMS * 2)) + r1_half;
-        HVX_Vector *   out1 = ((HVX_Vector *) (p_st_base + (size_t) (ci + 1u) * HMX_FP16_TILE_N_ELMS * 2)) + r1_half;
+    for (uint32_t p = 0u; p < n_pairs; ++p) {
+        const uint32_t ci   = p << 1;
+        HVX_Vector     p0_0 = hvx_vec_exp2_f16_le0(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(buf0[ci],      v_dup_m0)));
+        HVX_Vector     p1_0 = hvx_vec_exp2_f16_le0(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(buf1[ci],      v_dup_m1)));
+        HVX_Vector     p0_1 = hvx_vec_exp2_f16_le0(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(buf0[ci + 1u], v_dup_m0)));
+        HVX_Vector     p1_1 = hvx_vec_exp2_f16_le0(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(buf1[ci + 1u], v_dup_m1)));
+        HVX_Vector *   out0 = ((HVX_Vector *) (p_cur + 0u * HMX_FP16_TILE_N_ELMS * 2)) + r1_half;
+        HVX_Vector *   out1 = ((HVX_Vector *) (p_cur + 1u * HMX_FP16_TILE_N_ELMS * 2)) + r1_half;
+        p_cur += 2u * HMX_FP16_TILE_N_ELMS * 2;
         HVX_VectorPair d0   = Q6_W_vshuff_VVR(p1_0, p0_0, -2);
         HVX_VectorPair d1   = Q6_W_vshuff_VVR(p1_1, p0_1, -2);
         out0[0]             = Q6_V_lo_W(d0);
@@ -1847,10 +2894,11 @@ static __attribute__((noinline)) HVX_VectorPair fa_sfm_exp_rowsum_dense(
         sum1 = Q6_Vqf32_vadd_Vqf32Vqf32(sum1, Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(q1_0), Q6_V_hi_W(q1_0)));
         sum1 = Q6_Vqf32_vadd_Vqf32Vqf32(sum1, Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(q1_1), Q6_V_hi_W(q1_1)));
     }
-    if (ci < n_c) {
-        HVX_Vector     p0   = hvx_vec_exp2_f16(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(buf0[ci], v_dup_m0)));
-        HVX_Vector     p1   = hvx_vec_exp2_f16(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(buf1[ci], v_dup_m1)));
-        HVX_Vector *   out0 = ((HVX_Vector *) (p_st_base + (size_t) ci * HMX_FP16_TILE_N_ELMS * 2)) + r1_half;
+    if (n_c & 1u) {
+        const uint32_t ci   = n_c - 1u;
+        HVX_Vector     p0   = hvx_vec_exp2_f16_le0(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(buf0[ci], v_dup_m0)));
+        HVX_Vector     p1   = hvx_vec_exp2_f16_le0(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(buf1[ci], v_dup_m1)));
+        HVX_Vector *   out0 = ((HVX_Vector *) p_cur) + r1_half;
         HVX_VectorPair d0   = Q6_W_vshuff_VVR(p1, p0, -2);
         out0[0]             = Q6_V_lo_W(d0);
         out0[16]            = Q6_V_hi_W(d0);
@@ -1899,10 +2947,10 @@ static __attribute__((noinline)) HVX_VectorPair fa_sfm_exp_rowsum_sparse(
         const uint32_t ci1  = (uint32_t) __builtin_ctz(m);
         m                  &= m - 1u;
 
-        HVX_Vector     p0_0 = hvx_vec_exp2_f16(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(buf0[ci0], v_dup_m0)));
-        HVX_Vector     p1_0 = hvx_vec_exp2_f16(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(buf1[ci0], v_dup_m1)));
-        HVX_Vector     p0_1 = hvx_vec_exp2_f16(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(buf0[ci1], v_dup_m0)));
-        HVX_Vector     p1_1 = hvx_vec_exp2_f16(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(buf1[ci1], v_dup_m1)));
+        HVX_Vector     p0_0 = hvx_vec_exp2_f16_le0(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(buf0[ci0], v_dup_m0)));
+        HVX_Vector     p1_0 = hvx_vec_exp2_f16_le0(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(buf1[ci0], v_dup_m1)));
+        HVX_Vector     p0_1 = hvx_vec_exp2_f16_le0(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(buf0[ci1], v_dup_m0)));
+        HVX_Vector     p1_1 = hvx_vec_exp2_f16_le0(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(buf1[ci1], v_dup_m1)));
         HVX_Vector *   out0 = ((HVX_Vector *) (p_st_base + (size_t) ci0 * HMX_FP16_TILE_N_ELMS * 2)) + r1_half;
         HVX_Vector *   out1 = ((HVX_Vector *) (p_st_base + (size_t) ci1 * HMX_FP16_TILE_N_ELMS * 2)) + r1_half;
         HVX_VectorPair d0   = Q6_W_vshuff_VVR(p1_0, p0_0, -2);
@@ -1923,8 +2971,8 @@ static __attribute__((noinline)) HVX_VectorPair fa_sfm_exp_rowsum_sparse(
     }
     if (m != 0u) {
         const uint32_t ci   = (uint32_t) __builtin_ctz(m);
-        HVX_Vector     p0   = hvx_vec_exp2_f16(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(buf0[ci], v_dup_m0)));
-        HVX_Vector     p1   = hvx_vec_exp2_f16(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(buf1[ci], v_dup_m1)));
+        HVX_Vector     p0   = hvx_vec_exp2_f16_le0(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(buf0[ci], v_dup_m0)));
+        HVX_Vector     p1   = hvx_vec_exp2_f16_le0(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(buf1[ci], v_dup_m1)));
         HVX_Vector *   out0 = ((HVX_Vector *) (p_st_base + (size_t) ci * HMX_FP16_TILE_N_ELMS * 2)) + r1_half;
         HVX_VectorPair d0   = Q6_W_vshuff_VVR(p1, p0, -2);
         out0[0]             = Q6_V_lo_W(d0);
@@ -1962,7 +3010,7 @@ static __attribute__((noinline)) void fa_sfm_update_ml_and_d(
     HVX_Vector v_m_diff1 = HVX_OP_SUB_F32(m_prev_v1, v_m_curr1);
 
     HVX_Vector v_m_diff_f16   = hvx_vec_f32_to_f16(v_m_diff0, v_m_diff1);
-    HVX_Vector exp_m_diff_f16 = hvx_vec_exp2_f16(v_m_diff_f16);
+    HVX_Vector exp_m_diff_f16 = hvx_vec_exp2_f16_le0(v_m_diff_f16);
 
     HVX_VectorPair exp_m_diff_pair = hvx_vec_f16_to_f32(exp_m_diff_f16);
     HVX_Vector     exp_m_diff0     = Q6_V_lo_W(exp_m_diff_pair);
@@ -2018,26 +3066,35 @@ static __attribute__((noinline)) void fa_softmax_fast_masked(
 
     uint32_t active_arr[64];
     uint32_t zero_arr[64];
+    uint32_t binary_arr[64];
     uint16_t m_prev_arr[64] __attribute__((aligned(128)));
     uint16_t rowmax_arr[64] __attribute__((aligned(128)));
     uint16_t rowsum_arr[64] __attribute__((aligned(128)));
 
     for (size_t r_vec_idx = vec_start; r_vec_idx < vec_end; ++r_vec_idx) {
-        const uint32_t r_base = (uint32_t) (r_vec_idx * 64);
-        const uint32_t r_last = (uint32_t) hex_smin((size_t) (r_base + 63u), n_rows_g - 1u);
-        uint32_t       qi_lo;
+        const uint32_t   r_base = (uint32_t) (r_vec_idx * 64);
+        const uint32_t   r_last = (uint32_t) hex_smin((size_t) (r_base + 63u), n_rows_g - 1u);
+        uint32_t         qi_lo;
+        const uint32_t * p_active = active_arr;
+        const uint32_t * p_zero   = zero_arr;
+        const uint32_t * p_binary = binary_arr;
 
-        if (mask_broadcast && !is_g1) {
+        if (args->pre_active_bits != NULL && mask_broadcast) {
+            qi_lo    = 0u;
+            p_active = args->pre_active_bits;
+            p_zero   = args->pre_zero_bits;
+            p_binary = args->pre_binary_bits;
+        } else if (mask_broadcast && !is_g1) {
             qi_lo                = (uint32_t) fastdiv(r_base, &factx->div_G);
             const uint32_t qi_hi = (uint32_t) fastdiv(r_last, &factx->div_G);
             fa_classify_mask_rows(args->mask_vtcm, args->mask_vtcm_row_stride,
                                   qi_lo, qi_hi - qi_lo + 1u, (uint32_t) kv_rows,
-                                  active_arr, zero_arr);
+                                  active_arr, zero_arr, binary_arr);
         } else {
             qi_lo = r_base;
             fa_classify_mask_rows(args->mask_vtcm, args->mask_vtcm_row_stride,
                                   qi_lo, r_last - r_base + 1u, (uint32_t) kv_rows,
-                                  active_arr, zero_arr);
+                                  active_arr, zero_arr, binary_arr);
         }
 
         *(HVX_Vector *) rowmax_arr = Q6_Vh_vsplat_R(0xfbff);
@@ -2071,8 +3128,9 @@ static __attribute__((noinline)) void fa_softmax_fast_masked(
             uint32_t         active_both;
 
             if (has_r1 && idx0 == idx1) {
-                const uint32_t active_bits = active_arr[idx0 - qi_lo];
-                const uint32_t zero_bits   = zero_arr[idx0 - qi_lo];
+                const uint32_t active_bits = p_active[idx0 - qi_lo];
+                const uint32_t zero_bits   = p_zero[idx0 - qi_lo];
+                const uint32_t binary_bits = p_binary[idx0 - qi_lo];
                 active_both                = active_bits;
 
                 if (active_bits == 0u) {
@@ -2085,6 +3143,12 @@ static __attribute__((noinline)) void fa_softmax_fast_masked(
                 }
 
                 if (zero_bits == all_c_mask) {
+#if __HVX_ARCH__ >= 79
+                    HVX_VectorPair rmax = fa_sfm_load_nomask_pair(
+                        s_ld_base, my_row_buf0, my_row_buf1, r1 / 2, (uint32_t) kv_rows);
+                    v_s_rowmax0         = Q6_V_lo_W(rmax);
+                    v_s_rowmax1         = Q6_V_hi_W(rmax);
+#else
                     #pragma clang loop unroll(disable)
                     for (uint32_t ci = 0u; ci < n_c; ++ci) {
                         const HVX_Vector * s0  = ((const HVX_Vector *) (s_ld_base + (size_t) ci * HMX_FP16_TILE_N_ELMS * 2)) + r1 / 2;
@@ -2096,6 +3160,13 @@ static __attribute__((noinline)) void fa_softmax_fast_masked(
                         v_s_rowmax0            = Q6_Vhf_vmax_VhfVhf(v_s_rowmax0, sr0);
                         v_s_rowmax1            = Q6_Vhf_vmax_VhfVhf(v_s_rowmax1, sr1);
                     }
+#endif
+                } else if ((binary_bits & active_bits) == active_bits) {
+                    const __fp16 * mask_row = args->mask_vtcm + (size_t) idx0 * args->mask_vtcm_row_stride;
+                    HVX_VectorPair rmax     = fa_sfm_load_binary_mask_pair(
+                        s_ld_base, mask_row, my_row_buf0, my_row_buf1, r1 / 2, (uint32_t) kv_rows, active_bits);
+                    v_s_rowmax0             = Q6_V_lo_W(rmax);
+                    v_s_rowmax1             = Q6_V_hi_W(rmax);
                 } else {
                     const __fp16 * mask_row = args->mask_vtcm + (size_t) idx0 * args->mask_vtcm_row_stride;
                     uint32_t       m        = active_bits;
@@ -2127,10 +3198,10 @@ static __attribute__((noinline)) void fa_softmax_fast_masked(
                     }
                 }
             } else {
-                const uint32_t act0 = active_arr[idx0 - qi_lo];
-                const uint32_t act1 = has_r1 ? active_arr[idx1 - qi_lo] : 0u;
-                const uint32_t zro0 = zero_arr[idx0 - qi_lo];
-                const uint32_t zro1 = has_r1 ? zero_arr[idx1 - qi_lo] : 0u;
+                const uint32_t act0 = p_active[idx0 - qi_lo];
+                const uint32_t act1 = has_r1 ? p_active[idx1 - qi_lo] : 0u;
+                const uint32_t zro0 = p_zero[idx0 - qi_lo];
+                const uint32_t zro1 = has_r1 ? p_zero[idx1 - qi_lo] : 0u;
                 active_both         = act0 | act1;
 
                 if (active_both == 0u) {
@@ -2146,6 +3217,12 @@ static __attribute__((noinline)) void fa_softmax_fast_masked(
                 }
 
                 if ((zro0 & zro1) == all_c_mask) {
+#if __HVX_ARCH__ >= 79
+                    HVX_VectorPair rmax = fa_sfm_load_nomask_pair(
+                        s_ld_base, my_row_buf0, my_row_buf1, r1 / 2, (uint32_t) kv_rows);
+                    v_s_rowmax0         = Q6_V_lo_W(rmax);
+                    v_s_rowmax1         = Q6_V_hi_W(rmax);
+#else
                     #pragma clang loop unroll(disable)
                     for (uint32_t ci = 0u; ci < n_c; ++ci) {
                         const HVX_Vector * s0  = ((const HVX_Vector *) (s_ld_base + (size_t) ci * HMX_FP16_TILE_N_ELMS * 2)) + r1 / 2;
@@ -2157,6 +3234,7 @@ static __attribute__((noinline)) void fa_softmax_fast_masked(
                         v_s_rowmax0            = Q6_Vhf_vmax_VhfVhf(v_s_rowmax0, sr0);
                         v_s_rowmax1            = Q6_Vhf_vmax_VhfVhf(v_s_rowmax1, sr1);
                     }
+#endif
                 } else {
                     const __fp16 * mask_row0 = args->mask_vtcm + (size_t) idx0 * args->mask_vtcm_row_stride;
                     const __fp16 * mask_row1 = args->mask_vtcm + (size_t) idx1 * args->mask_vtcm_row_stride;
@@ -2253,6 +3331,7 @@ static __attribute__((noinline)) void fa_softmax_fast_masked_pair(
 
     uint32_t active_arr[64];
     uint32_t zero_arr[64];
+    uint32_t binary_arr[64];
     uint16_t m_prev_arr[64] __attribute__((aligned(128)));
     uint16_t rowmax_arr[64] __attribute__((aligned(128)));
     uint16_t rowsum_arr[64] __attribute__((aligned(128)));
@@ -2267,24 +3346,32 @@ static __attribute__((noinline)) void fa_softmax_fast_masked_pair(
         *(HVX_Vector *) rowsum_arr = Q6_V_vzero();
 
         if (lo_p < hi_p) {
-            const uint32_t r_base   = (uint32_t) (r_vec_idx * 64u);
-            const uint32_t off_lo   = (lo_p - v_p_lo) * 2u;
-            const uint32_t off_hi   = (hi_p - v_p_lo) * 2u;
-            const uint32_t r_first  = r_base + off_lo;
-            const uint32_t r_last   = (uint32_t) hex_smin((size_t) (r_base + off_hi - 1u), n_rows_g - 1u);
-            uint32_t       qi_lo;
+            const uint32_t   r_base   = (uint32_t) (r_vec_idx * 64u);
+            const uint32_t   off_lo   = (lo_p - v_p_lo) * 2u;
+            const uint32_t   off_hi   = (hi_p - v_p_lo) * 2u;
+            const uint32_t   r_first  = r_base + off_lo;
+            const uint32_t   r_last   = (uint32_t) hex_smin((size_t) (r_base + off_hi - 1u), n_rows_g - 1u);
+            uint32_t         qi_lo;
+            const uint32_t * p_active = active_arr;
+            const uint32_t * p_zero   = zero_arr;
+            const uint32_t * p_binary = binary_arr;
 
-            if (!is_g1) {
+            if (args->pre_active_bits != NULL) {
+                qi_lo    = 0u;
+                p_active = args->pre_active_bits;
+                p_zero   = args->pre_zero_bits;
+                p_binary = args->pre_binary_bits;
+            } else if (!is_g1) {
                 qi_lo                = (uint32_t) fastdiv(r_first, &factx->div_G);
                 const uint32_t qi_hi = (uint32_t) fastdiv(r_last, &factx->div_G);
                 fa_classify_mask_rows(args->mask_vtcm, args->mask_vtcm_row_stride,
                                       qi_lo, qi_hi - qi_lo + 1u, (uint32_t) kv_rows,
-                                      active_arr, zero_arr);
+                                      active_arr, zero_arr, binary_arr);
             } else {
                 qi_lo = r_first;
                 fa_classify_mask_rows(args->mask_vtcm, args->mask_vtcm_row_stride,
                                       qi_lo, r_last - r_first + 1u, (uint32_t) kv_rows,
-                                      active_arr, zero_arr);
+                                      active_arr, zero_arr, binary_arr);
             }
 
             *(HVX_Vector *) m_prev_arr = hvx_vec_f32_to_f16(factx->vtcm_m_vec[r_vec_idx * 2 + 0],
@@ -2309,11 +3396,12 @@ static __attribute__((noinline)) void fa_softmax_fast_masked_pair(
                 const HVX_Vector v_zero      = Q6_V_vzero();
                 HVX_Vector       v_s_rowmax0 = v_neg_inf;
                 HVX_Vector       v_s_rowmax1 = v_neg_inf;
-                uint32_t   active_both;
+                uint32_t         active_both;
 
                 if (has_r1 && idx0 == idx1) {
-                    const uint32_t active_bits = active_arr[idx0 - qi_lo];
-                    const uint32_t zero_bits   = zero_arr[idx0 - qi_lo];
+                    const uint32_t active_bits = p_active[idx0 - qi_lo];
+                    const uint32_t zero_bits   = p_zero[idx0 - qi_lo];
+                    const uint32_t binary_bits = p_binary[idx0 - qi_lo];
                     active_both                = active_bits;
 
                     if (active_bits == 0u) {
@@ -2328,6 +3416,12 @@ static __attribute__((noinline)) void fa_softmax_fast_masked_pair(
                     }
 
                     if (zero_bits == all_c_mask) {
+#if __HVX_ARCH__ >= 79
+                        HVX_VectorPair rmax = fa_sfm_load_nomask_pair(
+                            s_ld_base, my_row_buf0, my_row_buf1, r1 / 2, (uint32_t) kv_rows);
+                        v_s_rowmax0         = Q6_V_lo_W(rmax);
+                        v_s_rowmax1         = Q6_V_hi_W(rmax);
+#else
                         #pragma clang loop unroll(disable)
                         for (uint32_t ci = 0u; ci < n_c; ++ci) {
                             const HVX_Vector * s0  = ((const HVX_Vector *) (s_ld_base + (size_t) ci * HMX_FP16_TILE_N_ELMS * 2)) + r1 / 2;
@@ -2339,6 +3433,13 @@ static __attribute__((noinline)) void fa_softmax_fast_masked_pair(
                             v_s_rowmax0            = Q6_Vhf_vmax_VhfVhf(v_s_rowmax0, sr0);
                             v_s_rowmax1            = Q6_Vhf_vmax_VhfVhf(v_s_rowmax1, sr1);
                         }
+#endif
+                    } else if ((binary_bits & active_bits) == active_bits) {
+                        const __fp16 * mask_row = args->mask_vtcm + (size_t) idx0 * args->mask_vtcm_row_stride;
+                        HVX_VectorPair rmax     = fa_sfm_load_binary_mask_pair(
+                            s_ld_base, mask_row, my_row_buf0, my_row_buf1, r1 / 2, (uint32_t) kv_rows, active_bits);
+                        v_s_rowmax0             = Q6_V_lo_W(rmax);
+                        v_s_rowmax1             = Q6_V_hi_W(rmax);
                     } else {
                         const __fp16 * mask_row = args->mask_vtcm + (size_t) idx0 * args->mask_vtcm_row_stride;
                         uint32_t       m        = active_bits;
@@ -2370,10 +3471,10 @@ static __attribute__((noinline)) void fa_softmax_fast_masked_pair(
                         }
                     }
                 } else {
-                    const uint32_t act0 = active_arr[idx0 - qi_lo];
-                    const uint32_t act1 = has_r1 ? active_arr[idx1 - qi_lo] : 0u;
-                    const uint32_t zro0 = zero_arr[idx0 - qi_lo];
-                    const uint32_t zro1 = has_r1 ? zero_arr[idx1 - qi_lo] : 0u;
+                    const uint32_t act0 = p_active[idx0 - qi_lo];
+                    const uint32_t act1 = has_r1 ? p_active[idx1 - qi_lo] : 0u;
+                    const uint32_t zro0 = p_zero[idx0 - qi_lo];
+                    const uint32_t zro1 = has_r1 ? p_zero[idx1 - qi_lo] : 0u;
                     active_both         = act0 | act1;
 
                     if (active_both == 0u) {
@@ -2390,6 +3491,12 @@ static __attribute__((noinline)) void fa_softmax_fast_masked_pair(
                     }
 
                     if ((zro0 & zro1) == all_c_mask) {
+#if __HVX_ARCH__ >= 79
+                        HVX_VectorPair rmax = fa_sfm_load_nomask_pair(
+                            s_ld_base, my_row_buf0, my_row_buf1, r1 / 2, (uint32_t) kv_rows);
+                        v_s_rowmax0         = Q6_V_lo_W(rmax);
+                        v_s_rowmax1         = Q6_V_hi_W(rmax);
+#else
                         #pragma clang loop unroll(disable)
                         for (uint32_t ci = 0u; ci < n_c; ++ci) {
                             const HVX_Vector * s0  = ((const HVX_Vector *) (s_ld_base + (size_t) ci * HMX_FP16_TILE_N_ELMS * 2)) + r1 / 2;
@@ -2401,6 +3508,7 @@ static __attribute__((noinline)) void fa_softmax_fast_masked_pair(
                             v_s_rowmax0            = Q6_Vhf_vmax_VhfVhf(v_s_rowmax0, sr0);
                             v_s_rowmax1            = Q6_Vhf_vmax_VhfVhf(v_s_rowmax1, sr1);
                         }
+#endif
                     } else {
                         const __fp16 * mask_row0 = args->mask_vtcm + (size_t) idx0 * args->mask_vtcm_row_stride;
                         const __fp16 * mask_row1 = args->mask_vtcm + (size_t) idx1 * args->mask_vtcm_row_stride;
@@ -2487,8 +3595,6 @@ static __attribute__((noinline)) void fa_softmax_fast_nomask(
     const size_t   kv_rows  = args->kv_rows;
     const size_t   Bc       = args->Bc;
     const uint32_t n_c      = (uint32_t) ((kv_rows + 63u) >> 6);
-    const uint32_t n_full   = (uint32_t) (kv_rows >> 6);
-    const uint32_t rem      = (uint32_t) (kv_rows & 63u);
 
     uint16_t m_prev_arr[64] __attribute__((aligned(128)));
     uint16_t rowmax_arr[64] __attribute__((aligned(128)));
@@ -2512,35 +3618,9 @@ static __attribute__((noinline)) void fa_softmax_fast_nomask(
             const __fp16 * s_ld_base = factx->vtcm_s_tiles[args->buf_idx] + r0 * HMX_FP16_TILE_N_ROWS * Bc;
             __fp16 *       p_st_base = factx->vtcm_p_tiles[args->buf_idx] + r0 * HMX_FP16_TILE_N_ROWS * Bc;
 
-            const HVX_Vector v_neg_inf   = Q6_Vh_vsplat_R(0xfbff);
-            HVX_Vector       v_s_rowmax0 = v_neg_inf;
-            HVX_Vector       v_s_rowmax1 = v_neg_inf;
-
-            #pragma clang loop unroll(disable)
-            for (uint32_t ci = 0u; ci < n_full; ++ci) {
-                const HVX_Vector * s0  = ((const HVX_Vector *) (s_ld_base + (size_t) ci * HMX_FP16_TILE_N_ELMS * 2)) + r1 / 2;
-                HVX_VectorPair     d   = Q6_W_vdeal_VVR(s0[16], s0[0], -2);
-                HVX_Vector         sr0 = Q6_V_lo_W(d);
-                HVX_Vector         sr1 = Q6_V_hi_W(d);
-                my_row_buf0[ci]        = sr0;
-                my_row_buf1[ci]        = sr1;
-                v_s_rowmax0            = Q6_Vhf_vmax_VhfVhf(v_s_rowmax0, sr0);
-                v_s_rowmax1            = Q6_Vhf_vmax_VhfVhf(v_s_rowmax1, sr1);
-            }
-            if (rem > 0u) {
-                const HVX_VectorPred q_tail = Q6_Q_vsetq2_R(rem * sizeof(__fp16));
-                const HVX_Vector *   s0     = ((const HVX_Vector *) (s_ld_base + (size_t) n_full * HMX_FP16_TILE_N_ELMS * 2)) + r1 / 2;
-                HVX_VectorPair       d      = Q6_W_vdeal_VVR(s0[16], s0[0], -2);
-                HVX_Vector           sr0    = Q6_V_vmux_QVV(q_tail, Q6_V_lo_W(d), v_neg_inf);
-                HVX_Vector           sr1    = Q6_V_vmux_QVV(q_tail, Q6_V_hi_W(d), v_neg_inf);
-                my_row_buf0[n_full]         = sr0;
-                my_row_buf1[n_full]         = sr1;
-                v_s_rowmax0                 = Q6_Vhf_vmax_VhfVhf(v_s_rowmax0, sr0);
-                v_s_rowmax1                 = Q6_Vhf_vmax_VhfVhf(v_s_rowmax1, sr1);
-            }
-
-            v_s_rowmax0 = hvx_vec_reduce_max_f16(v_s_rowmax0);
-            v_s_rowmax1 = hvx_vec_reduce_max_f16(v_s_rowmax1);
+            HVX_VectorPair rmax        = fa_sfm_load_nomask_pair(s_ld_base, my_row_buf0, my_row_buf1, r1 / 2, (uint32_t) kv_rows);
+            HVX_Vector     v_s_rowmax0 = hvx_vec_reduce_max_f16(Q6_V_lo_W(rmax));
+            HVX_Vector     v_s_rowmax1 = hvx_vec_reduce_max_f16(Q6_V_hi_W(rmax));
 
             HVX_Vector v_m_prev0 = Q6_Vh_vsplat_R((int32_t) m_prev_arr[r_vec_off]);
             HVX_Vector v_m_prev1 = (r + 1 < n_rows_g)
@@ -2581,8 +3661,6 @@ static __attribute__((noinline)) void fa_softmax_fast_nomask_pair(
     const uint32_t p_end         = MIN(p_start + args->pairs_per_t, n_pairs);
 
     const uint32_t n_c    = (uint32_t) ((kv_rows + 63u) >> 6);
-    const uint32_t n_full = (uint32_t) (kv_rows >> 6);
-    const uint32_t rem    = (uint32_t) (kv_rows & 63u);
 
     uint16_t m_prev_arr[64] __attribute__((aligned(128)));
     uint16_t rowmax_arr[64] __attribute__((aligned(128)));
@@ -2612,35 +3690,9 @@ static __attribute__((noinline)) void fa_softmax_fast_nomask_pair(
                 const __fp16 * s_ld_base = factx->vtcm_s_tiles[args->buf_idx] + r0 * HMX_FP16_TILE_N_ROWS * Bc;
                 __fp16 *       p_st_base = factx->vtcm_p_tiles[args->buf_idx] + r0 * HMX_FP16_TILE_N_ROWS * Bc;
 
-                const HVX_Vector v_neg_inf   = Q6_Vh_vsplat_R(0xfbff);
-                HVX_Vector       v_s_rowmax0 = v_neg_inf;
-                HVX_Vector       v_s_rowmax1 = v_neg_inf;
-
-                #pragma clang loop unroll(disable)
-                for (uint32_t ci = 0u; ci < n_full; ++ci) {
-                    const HVX_Vector * s0  = ((const HVX_Vector *) (s_ld_base + (size_t) ci * HMX_FP16_TILE_N_ELMS * 2)) + r1 / 2;
-                    HVX_VectorPair     d   = Q6_W_vdeal_VVR(s0[16], s0[0], -2);
-                    HVX_Vector         sr0 = Q6_V_lo_W(d);
-                    HVX_Vector         sr1 = Q6_V_hi_W(d);
-                    my_row_buf0[ci]        = sr0;
-                    my_row_buf1[ci]        = sr1;
-                    v_s_rowmax0            = Q6_Vhf_vmax_VhfVhf(v_s_rowmax0, sr0);
-                    v_s_rowmax1            = Q6_Vhf_vmax_VhfVhf(v_s_rowmax1, sr1);
-                }
-                if (rem > 0u) {
-                    const HVX_VectorPred q_tail = Q6_Q_vsetq2_R(rem * sizeof(__fp16));
-                    const HVX_Vector *   s0     = ((const HVX_Vector *) (s_ld_base + (size_t) n_full * HMX_FP16_TILE_N_ELMS * 2)) + r1 / 2;
-                    HVX_VectorPair       d      = Q6_W_vdeal_VVR(s0[16], s0[0], -2);
-                    HVX_Vector           sr0    = Q6_V_vmux_QVV(q_tail, Q6_V_lo_W(d), v_neg_inf);
-                    HVX_Vector           sr1    = Q6_V_vmux_QVV(q_tail, Q6_V_hi_W(d), v_neg_inf);
-                    my_row_buf0[n_full]         = sr0;
-                    my_row_buf1[n_full]         = sr1;
-                    v_s_rowmax0                 = Q6_Vhf_vmax_VhfVhf(v_s_rowmax0, sr0);
-                    v_s_rowmax1                 = Q6_Vhf_vmax_VhfVhf(v_s_rowmax1, sr1);
-                }
-
-                v_s_rowmax0 = hvx_vec_reduce_max_f16(v_s_rowmax0);
-                v_s_rowmax1 = hvx_vec_reduce_max_f16(v_s_rowmax1);
+                HVX_VectorPair rmax        = fa_sfm_load_nomask_pair(s_ld_base, my_row_buf0, my_row_buf1, r1 / 2, (uint32_t) kv_rows);
+                HVX_Vector     v_s_rowmax0 = hvx_vec_reduce_max_f16(Q6_V_lo_W(rmax));
+                HVX_Vector     v_s_rowmax1 = hvx_vec_reduce_max_f16(Q6_V_hi_W(rmax));
 
                 HVX_Vector v_m_prev0 = Q6_Vh_vsplat_R((int32_t) m_prev_arr[r_vec_off]);
                 HVX_Vector v_m_prev1 = (r + 1 < n_rows_g)
@@ -3006,12 +4058,114 @@ static inline HVX_Vector hvx_fa_load_sinks(const float * sinks_data, size_t idx,
         : Q6_V_vror_VR(v_src[0], byte_off);
 }
 
+static __attribute__((noinline)) void fa_emit_qsa_stats_hmx(struct hmx_fa_context * factx,
+                                                            size_t                  n_row_tiles,
+                                                            uint32_t                kv_head,
+                                                            uint32_t                q_start,
+                                                            size_t                  n_rows_g) {
+#ifdef HTP_OPS_CONTEXT_HAS_DSTS
+    const struct htp_tensor * dst_stats = factx->octx->dsts[1];
+#else
+    const struct htp_tensor * dst_stats = NULL;
+#endif
+    if (!dst_stats || !factx->sinks) {
+        return;
+    }
+    const uint32_t n_heads    = factx->n_heads;
+    const size_t   G          = factx->G;
+    const size_t   head_base  = (size_t) kv_head * G;
+    const float *  sinks_data = factx->vtcm_sinks;
+    uint8_t *      out_base   = (uint8_t *) (uintptr_t) dst_stats->data;
+    const size_t   nb1        = dst_stats->nb[1];
+
+    const HVX_Vector v_ln2        = Q6_V_vsplat_R(EXP_LOGN2);
+    const HVX_Vector v_zero       = Q6_V_vzero();
+    const HVX_Vector v_one        = hvx_vec_splat_f32(1.0f);
+    const HVX_Vector v_w_lo       = hvx_vec_splat_f32(1.0e-6f);
+    const HVX_Vector v_w_hi       = hvx_vec_splat_f32(1.0f - 1.0e-6f);
+    const HVX_Vector v_d_lo       = hvx_vec_splat_f32(-80.0f);
+    const HVX_Vector v_d_hi       = hvx_vec_splat_f32(80.0f);
+    const HVX_Vector v_01         = hvx_vec_splat_f32(0.1f);
+    const HVX_Vector v_head_sinks = (G <= 32) ? hvx_fa_load_sinks(sinks_data, head_base, G) : Q6_V_vzero();
+
+    HVX_Vector v_sink = Q6_V_vzero();
+    size_t     g_prev = SIZE_MAX;
+    size_t     q_local = 0;
+    size_t     g       = 0;
+
+    HVX_VectorAlias p_buf __attribute__((aligned(128)));
+    HVX_VectorAlias t_buf __attribute__((aligned(128)));
+
+    for (size_t i = 0; i < n_row_tiles; ++i) {
+        const size_t r0 = i * 32;
+        if (r0 >= n_rows_g) {
+            break;
+        }
+        const size_t g0 = fastmodulo(r0, G, &factx->div_G);
+        if (g0 != g_prev) {
+            const size_t rem_g = G - g0;
+            if (G <= 32) {
+                const HVX_Vector v_lo = Q6_V_vror_VR(v_head_sinks, g0 * sizeof(float));
+                const HVX_Vector v_hi = Q6_V_vror_VR(v_head_sinks, 128 - rem_g * sizeof(float));
+                v_sink = Q6_V_vmux_QVV(Q6_Q_vsetq2_R(rem_g * sizeof(float)), v_lo, v_hi);
+                for (size_t len = G; len < 32; len <<= 1) {
+                    const HVX_VectorPred q_keep    = Q6_Q_vsetq_R(len * sizeof(float));
+                    const HVX_Vector     v_shifted = Q6_V_vror_VR(v_sink, 128 - len * sizeof(float));
+                    v_sink = Q6_V_vmux_QVV(q_keep, v_sink, v_shifted);
+                }
+            } else if (rem_g >= 32) {
+                v_sink = hvx_fa_load_sinks(sinks_data, head_base + g0, 32);
+            } else {
+                const HVX_Vector v_lo = hvx_fa_load_sinks(sinks_data, head_base + g0, rem_g);
+                const HVX_Vector v_hi = hvx_fa_load_sinks(sinks_data, head_base, 32 - rem_g);
+                v_sink = Q6_V_vmux_QVV(Q6_Q_vsetq_R(rem_g * sizeof(float)), v_lo, Q6_V_vror_VR(v_hi, 128 - rem_g * sizeof(float)));
+            }
+            g_prev = g0;
+        }
+
+        const HVX_Vector v_l = factx->vtcm_l_vec[i];
+        const HVX_Vector v_m = factx->vtcm_m_vec[i];
+        HVX_Vector v_d = HVX_OP_SUB_F32(v_sink, HVX_OP_MUL_F32(v_m, v_ln2));
+        v_d = Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(v_d, v_d_lo), v_d_hi);
+        const HVX_Vector v_st   = hvx_vec_exp_f32(v_d);
+        const HVX_Vector v_ltot = HVX_OP_ADD_F32(v_l, v_st);
+        const HVX_VectorPred q_lpos = Q6_Q_vcmp_gt_VsfVsf(v_l, v_zero);
+        HVX_Vector v_w = Q6_V_vmux_QVV(q_lpos, HVX_OP_MUL_F32(v_l, hvx_vec_inverse_f32(v_ltot)), v_zero);
+        v_w = Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(v_w, v_w_lo), v_w_hi);
+        const HVX_Vector v_p   = HVX_OP_SUB_F32(v_one, v_w);
+        const HVX_Vector v_rat = HVX_OP_MUL_F32(v_w, hvx_vec_inverse_f32(v_p));
+        const HVX_Vector v_lse = HVX_OP_ADD_F32(v_sink, hvx_vec_log_f32(v_rat));
+        const HVX_Vector v_t   = hvx_vec_tanh_f32(HVX_OP_MUL_F32(v_lse, v_01));
+
+        p_buf.v = v_p;
+        t_buf.v = v_t;
+
+        const size_t n_valid = hex_smin((size_t) 32, n_rows_g - r0);
+        for (size_t k = 0; k < n_valid; ++k) {
+            const size_t h = head_base + g;
+            const size_t t = (size_t) q_start + q_local;
+            float * row = (float *) (out_base + t * nb1);
+            row[h]           = p_buf.fp32[k];
+            row[n_heads + h] = t_buf.fp32[k];
+            if (++g == G) {
+                g = 0;
+                q_local++;
+            }
+        }
+    }
+}
+
 static __attribute__((noinline)) void fa_build_d_diag_inv_l(struct hmx_fa_context * factx,
                                                             size_t                  n_row_tiles,
                                                             size_t                  n_row_tiles_g_br,
                                                             uint32_t                kv_head,
+                                                            uint32_t                q_start,
                                                             size_t                  n_rows_g) {
     (void) n_row_tiles_g_br;
+
+    if (factx->emit_qsa_stats && factx->sinks) {
+        fa_emit_qsa_stats_hmx(factx, n_row_tiles, kv_head, q_start, n_rows_g);
+    }
 
     // sinks: l += exp(sink - m * ln2) in f32, m and l are in the log2 domain
     if (factx->sinks) {
@@ -3106,6 +4260,23 @@ static void fa_phase_softmax_and_build_d(struct hmx_fa_context * factx,
         const uint32_t n_pairs = (uint32_t) (hex_align_up(sargs->n_rows_g, 2) >> 1);
         const uint32_t n_use   = (uint32_t) hex_smin((size_t) factx->n_hvx, (size_t) n_pairs);
         sargs->pairs_per_t     = (n_pairs + n_use - 1u) / n_use;
+
+        // Avoid redundant per-thread fa_classify_mask_rows on dense masked pair-parallel path
+        // (e.g. 4K M=6 G=8 where all n_use threads share <= 16 query mask rows).
+        uint32_t pre_act[FA_SPARSE_MASK_CLASS_MAX_ROWS];
+        uint32_t pre_zro[FA_SPARSE_MASK_CLASS_MAX_ROWS];
+        uint32_t pre_bin[FA_SPARSE_MASK_CLASS_MAX_ROWS];
+        if (use_pair_masked && sargs->pre_active_bits == NULL && sargs->G > 1u && n_use > 1u) {
+            const uint32_t n_q_uniq = (uint32_t) fastdiv(sargs->n_rows_g - 1u, &factx->div_G) + 1u;
+            if (n_q_uniq <= FA_SPARSE_MASK_CLASS_MAX_ROWS) {
+                fa_classify_mask_rows(sargs->mask_vtcm, sargs->mask_vtcm_row_stride,
+                                      0u, n_q_uniq, (uint32_t) sargs->kv_rows,
+                                      pre_act, pre_zro, pre_bin);
+                sargs->pre_active_bits = pre_act;
+                sargs->pre_zero_bits   = pre_zro;
+                sargs->pre_binary_bits = pre_bin;
+            }
+        }
 
         work_queue_func_t pair_fn = use_pair_nomask
             ? fa_softmax_thread_nomask_pair
@@ -3375,37 +4546,99 @@ static inline void fa_prefetch_block(dma_queue * dma_q, const struct htp_tensor 
     }
 }
 
-static inline void fa_push_compact_kv_runs(
-        dma_queue *               dma_q,
+// FIFO scatter-DMA stream tracker for overlapped K/V chunk & cross-head prefetching.
+// Maintains strict FIFO ordering inside dma_q (never pushes stream B before all runs of
+// stream A are pushed) while keeping dma_q saturated up to max_inflight with zero drain bubbles.
+typedef struct {
+    const struct htp_tensor * t;
+    uint8_t *                 dst_base;
+    size_t                    dst_stride;
+    size_t                    row_bytes;
+    dma_addr_t                head_base;
+    uint32_t                  rb;
+    uint32_t                  re;
+    uint32_t                  pushed;
+    uint32_t                  popped;
+    size_t                    dst_off;
+} fa_sparse_dma_stream_t;
+
+static inline void fa_sparse_stream_init(
+        fa_sparse_dma_stream_t *  s,
         const struct htp_tensor * t,
-        uint8_t *                 vtcm_dst_base,
-        size_t                    dst_row_stride,
+        uint8_t *                 dst_base,
+        size_t                    dst_stride,
         size_t                    row_bytes,
         uint32_t                  i2,
         uint32_t                  i3,
-        const fa_kv_run_t *       runs,
-        uint32_t                  run_begin,
-        uint32_t                  run_end) {
-    const dma_addr_t head_base = t->data + (dma_addr_t) i2 * t->nb[2] + (dma_addr_t) i3 * t->nb[3];
-    size_t dst_off = 0;
-    for (uint32_t ri = run_begin; ri < run_end; ++ri) {
+        uint32_t                  rb,
+        uint32_t                  re) {
+    s->t          = t;
+    s->dst_base   = dst_base;
+    s->dst_stride = dst_stride;
+    s->row_bytes  = row_bytes;
+    s->head_base  = t->data + (dma_addr_t) i2 * t->nb[2] + (dma_addr_t) i3 * t->nb[3];
+    s->rb         = rb;
+    s->re         = re;
+    s->pushed     = rb;
+    s->popped     = rb;
+    s->dst_off    = 0u;
+}
+
+static inline void fa_sparse_stream_pump(
+        dma_queue *              dma_q,
+        fa_sparse_dma_stream_t * s,
+        const fa_kv_run_t *      runs,
+        uint32_t *               io_q_depth,
+        uint32_t                 max_inflight) {
+    uint32_t qd = *io_q_depth;
+    while (s->pushed < s->re && qd < max_inflight) {
+        const uint32_t   ri      = s->pushed++;
         const uint32_t   r_start = runs[ri].start;
         const uint32_t   r_len   = runs[ri].len;
-        const dma_addr_t src     = head_base + (dma_addr_t) r_start * t->nb[1];
-        dma_queue_push(dma_q, dma_make_data(vtcm_dst_base + dst_off, src),
-                       dst_row_stride, t->nb[1], row_bytes, r_len);
-        dst_off += (size_t) r_len * dst_row_stride;
+        const dma_addr_t src     = s->head_base + (dma_addr_t) r_start * s->t->nb[1];
+        dma_queue_push(dma_q, dma_make_data(s->dst_base + s->dst_off, src),
+                       s->dst_stride, s->t->nb[1], s->row_bytes, r_len);
+        s->dst_off += (size_t) r_len * s->dst_stride;
+        qd++;
     }
+    *io_q_depth = qd;
 }
 
-static inline void fa_pop_n(dma_queue * dma_q, uint32_t count) {
-    for (uint32_t k = 0; k < count; ++k) {
+// Drain all descriptors of `cur` (which MUST be at the head of dma_q FIFO) while
+// simultaneously backfilling `cur`'s own unpushed tail and then immediately overlapping
+// `next` (if non-NULL) into freed queue slots so HW DMA never stalls to empty.
+static inline void fa_sparse_stream_drain_and_feed(
+        dma_queue *              dma_q,
+        fa_sparse_dma_stream_t * cur,
+        fa_sparse_dma_stream_t * next,
+        const fa_kv_run_t *      runs,
+        uint32_t *               io_q_depth,
+        uint32_t                 max_inflight) {
+    while (cur->pushed < cur->re) {
+        if (cur->popped < cur->pushed) {
+            dma_queue_pop(dma_q);
+            cur->popped++;
+            (*io_q_depth)--;
+        }
+        fa_sparse_stream_pump(dma_q, cur, runs, io_q_depth, max_inflight);
+    }
+    if (next != NULL) {
+        fa_sparse_stream_pump(dma_q, next, runs, io_q_depth, max_inflight);
+    }
+    while (cur->popped < cur->re) {
         dma_queue_pop(dma_q);
+        cur->popped++;
+        (*io_q_depth)--;
+        if (next != NULL && next->pushed < next->re) {
+            fa_sparse_stream_pump(dma_q, next, runs, io_q_depth, max_inflight);
+        }
     }
 }
 
-// Double-buffered HMX flash-attention pipeline over compacted block-4 sparse KV chunks.
-// Masks for all n_chunks are already compacted in factx->vtcm_mask_buf (zero mask DMAs in loop).
+// Double-buffered HMX flash-attention pipeline over compacted block-4 sparse KV chunks
+// with continuous overlapped K/V scatter-DMA streaming across chunks and KV heads.
+// Masks for all n_chunks are already compacted in sparse_mask_base (VTCM or L2-cached DDR spad;
+// zero mask DMAs in loop).
 static __attribute__((noinline)) void fa_hmx_run_sparse_subblock(
         struct hmx_fa_context *             factx,
         struct hmx_fa_ddr_spad *            ddr,
@@ -3423,6 +4656,7 @@ static __attribute__((noinline)) void fa_hmx_run_sparse_subblock(
         uint32_t                            kv_head_max,
         uint32_t                            n_chunks,
         size_t                              chunk_mask_elems,
+        const __fp16 *                      sparse_mask_base,
         size_t                              size_k_row,
         size_t                              size_k_row_padded,
         size_t                              size_v_row,
@@ -3451,13 +4685,25 @@ static __attribute__((noinline)) void fa_hmx_run_sparse_subblock(
     const uint16_t *    chunk_run_begin = ddr->sparse_chunk_run_begin;
     const uint16_t *    chunk_kv_rows   = ddr->sparse_chunk_kv_rows;
 
-    const uint32_t c0_rb   = chunk_run_begin[0];
-    const uint32_t c0_re   = chunk_run_begin[1];
-    const uint32_t c0_rows = chunk_kv_rows[0];
+    const uint32_t c0_rb        = chunk_run_begin[0];
+    const uint32_t c0_re        = chunk_run_begin[1];
+    const uint32_t c0_rows      = chunk_kv_rows[0];
+    const uint32_t dma_cap      = dma_queue_capacity(dma_q);
+    const uint32_t max_inflight = (dma_cap > 16u) ? (dma_cap - 8u) : 8u;
+    const bool     can_cache_mask_class = (sub_n_rows_q <= FA_SPARSE_MASK_CLASS_MAX_ROWS && Bc <= 2048u);
 
     hmx_fa_qk_job_t       qk_job[2];
     hmx_fa_o_update_job_t ou_job[2];
     hmx_fa_o_norm_job_t   on_job;
+
+    uint32_t               q_depth        = 0u;
+    bool                   k0_ready       = false;
+    bool                   k_next_pending = false;
+    fa_sparse_dma_stream_t k_cur, v_cur, k_next, k_next_head;
+    memset(&k_cur, 0, sizeof(k_cur));
+    memset(&v_cur, 0, sizeof(v_cur));
+    memset(&k_next, 0, sizeof(k_next));
+    memset(&k_next_head, 0, sizeof(k_next_head));
 
     for (uint32_t kv_head = kv_head_min; kv_head < kv_head_max; ++kv_head) {
         const uint32_t ik2 = kv_head;
@@ -3472,15 +4718,36 @@ static __attribute__((noinline)) void fa_hmx_run_sparse_subblock(
             const size_t n_rows      = q_transposed ? G : sub_n_rows_q;
             dma_queue_push(dma_q, dma_make_data(factx->vtcm_q_dma, q_ptr),
                            q_row_bytes, hex_smax(q_src_stride, q_row_bytes), q_row_bytes, n_rows);
+            q_depth++;
 
-            fa_push_compact_kv_runs(dma_q, k, (uint8_t *) factx->vtcm_k_fp16[0],
-                                    size_k_row_padded, size_k_row, ik2, ik3, runs, c0_rb, c0_re);
-            fa_push_compact_kv_runs(dma_q, v, (uint8_t *) factx->vtcm_v_fp16[0],
-                                    size_v_row_padded, size_v_row, iv2, iv3, runs, c0_rb, c0_re);
+            fa_sparse_stream_init(&k_cur, k, (uint8_t *) factx->vtcm_k_fp16[0],
+                                  size_k_row_padded, size_k_row, ik2, ik3, c0_rb, c0_re);
+            fa_sparse_stream_init(&v_cur, v, (uint8_t *) factx->vtcm_v_fp16[0],
+                                  size_v_row_padded, size_v_row, iv2, iv3, c0_rb, c0_re);
+            fa_sparse_stream_pump(dma_q, &k_cur, runs, &q_depth, max_inflight);
+            if (k_cur.pushed == k_cur.re) {
+                fa_sparse_stream_pump(dma_q, &v_cur, runs, &q_depth, max_inflight);
+            }
+        } else if (k_next_pending) {
+            // Drain K(kv_head, 0) (which overlapped previous head's O-norm + O-store!) while
+            // backfilling V(kv_head, 0) behind Q(kv_head) so Q(kv_head) moves to the FIFO head.
+            fa_sparse_stream_drain_and_feed(dma_q, &k_next_head, &v_cur, runs, &q_depth, max_inflight);
+            k0_ready       = true;
+            k_next_pending = false;
         }
 
-        // Wait for Q DMA and prep Q tiles + initial (m, l, D, O)
+        // Wait for Q DMA (head of FIFO) and prep Q tiles + slopes while K(0)/V(0) stream in background.
         dma_queue_pop(dma_q);
+        q_depth--;
+        if (!k0_ready) {
+            fa_sparse_stream_pump(dma_q, &k_cur, runs, &q_depth, max_inflight);
+            if (k_cur.pushed == k_cur.re) {
+                fa_sparse_stream_pump(dma_q, &v_cur, runs, &q_depth, max_inflight);
+            }
+        } else {
+            fa_sparse_stream_pump(dma_q, &v_cur, runs, &q_depth, max_inflight);
+        }
+
         fa_phase_q_load(factx, q, sub_q, kv_head, ib3, n_rows_g, sub_n_rows_q);
 
         __fp16 * o_tile_prev = factx->vtcm_o_tiles[0];
@@ -3490,17 +4757,14 @@ static __attribute__((noinline)) void fa_hmx_run_sparse_subblock(
         fa_compute_slopes(factx, kv_head, n_rows_g);
         htp_trace_event_stop(tr_hvx, HTP_TRACE_EVT_HVX_A_PREP, (uint16_t) sub_q);
 
-        // Pop K(0) BEFORE pushing K(1)+V(1) so max descriptors in flight stays <= 3 * max_runs_per_chk.
-        fa_pop_n(dma_q, c0_re - c0_rb);
-        if (n_chunks > 1u) {
-            const uint32_t c1_rb = chunk_run_begin[1];
-            const uint32_t c1_re = chunk_run_begin[2];
-            fa_push_compact_kv_runs(dma_q, k, (uint8_t *) factx->vtcm_k_fp16[1],
-                                    size_k_row_padded, size_k_row, ik2, ik3, runs, c1_rb, c1_re);
-            fa_push_compact_kv_runs(dma_q, v, (uint8_t *) factx->vtcm_v_fp16[1],
-                                    size_v_row_padded, size_v_row, iv2, iv3, runs, c1_rb, c1_re);
+        // Drain K(0) (if not already prefetched in previous head's epilogue) while continuously
+        // backfilling V(0) behind K(0) with zero DMA queue drain bubble.
+        if (!k0_ready) {
+            fa_sparse_stream_drain_and_feed(dma_q, &k_cur, &v_cur, runs, &q_depth, max_inflight);
         }
+        k0_ready = false;
 
+        // K(0) is now in vtcm_k_fp16[0] while V(0) streams in background.
         fa_phase_k_interleave(factx, c0_rows, k_src_stride, factx->vtcm_k_fp16[0], 0u, 0u);
 
         qk_job[0].q_tiles        = factx->vtcm_q_tiles;
@@ -3513,15 +4777,36 @@ static __attribute__((noinline)) void fa_hmx_run_sparse_subblock(
         qk_job[0].hmx_scales     = factx->vtcm_hmx_scales_qk;
         hmx_queue_push(hmx_q, hmx_queue_make_desc(hmx_fa_qk_dot_worker, &qk_job[0]));
 
+        // Early prefetch K(1) into vtcm_k_fp16[1] behind V(0) if V(0) already finished pushing.
+        if (n_chunks > 1u) {
+            fa_sparse_stream_init(&k_next, k, (uint8_t *) factx->vtcm_k_fp16[1],
+                                  size_k_row_padded, size_k_row, ik2, ik3,
+                                  chunk_run_begin[1], chunk_run_begin[2]);
+            if (v_cur.pushed == v_cur.re) {
+                fa_sparse_stream_pump(dma_q, &k_next, runs, &q_depth, max_inflight);
+            }
+        }
+
+        const uint32_t next_kv_head = kv_head + 1u;
+        const bool     has_next_h   = (next_kv_head < kv_head_max);
+
         size_t buf_idx = 0;
         for (uint32_t step = 0u; step < n_chunks; ++step) {
-            const uint32_t rb          = chunk_run_begin[step];
-            const uint32_t re          = chunk_run_begin[step + 1u];
             const uint32_t kv_rows     = chunk_kv_rows[step];
             const size_t   n_col_tiles = hmx_ceil_div(kv_rows, HMX_FP16_TILE_N_COLS);
 
-            // 1. Pop and interleave V(step)
-            fa_pop_n(dma_q, re - rb);
+            // 1. Drain V(step) while continuously backfilling K(step + 1) — or on the last chunk,
+            //    backfilling K(next_kv_head, 0) into vtcm_k_fp16[0] (Group A Part 2, dead after K_int).
+            fa_sparse_dma_stream_t * feed_k = NULL;
+            if (step + 1u < n_chunks) {
+                feed_k = &k_next;
+            } else if (has_next_h) {
+                fa_sparse_stream_init(&k_next_head, k, (uint8_t *) factx->vtcm_k_fp16[0],
+                                      size_k_row_padded, size_k_row, next_kv_head, ik3, c0_rb, c0_re);
+                feed_k = &k_next_head;
+            }
+            fa_sparse_stream_drain_and_feed(dma_q, &v_cur, feed_k, runs, &q_depth, max_inflight);
+
             fa_phase_v_interleave(factx, kv_rows, v_src_stride,
                                   factx->vtcm_v_fp16[buf_idx], factx->vtcm_v_tiles[buf_idx],
                                   n_tiles_per_bc, step);
@@ -3544,14 +4829,19 @@ static __attribute__((noinline)) void fa_hmx_run_sparse_subblock(
                 hmx_queue_push(hmx_q, hmx_queue_make_desc(hmx_fa_o_update_worker, &ou_job[prev_buf]));
             }
 
-            // 3. Pop & interleave K(step + 1) and push QK(step + 1)
+            // 3. Drain K(step + 1) while backfilling V(step + 1) -> interleave K(step + 1) -> push QK(step + 1)
+            //    -> if step + 2 < n_chunks and V(step + 1) is all pushed, also prefetch K(step + 2) before Softmax!
             if (step + 1u < n_chunks) {
                 const uint32_t nrb       = chunk_run_begin[step + 1u];
                 const uint32_t nre       = chunk_run_begin[step + 2u];
                 const uint32_t next_rows = chunk_kv_rows[step + 1u];
                 const size_t   next_buf  = 1u - buf_idx;
 
-                fa_pop_n(dma_q, nre - nrb);
+                fa_sparse_dma_stream_t v_next;
+                fa_sparse_stream_init(&v_next, v, (uint8_t *) factx->vtcm_v_fp16[next_buf],
+                                      size_v_row_padded, size_v_row, iv2, iv3, nrb, nre);
+                fa_sparse_stream_drain_and_feed(dma_q, &k_next, &v_next, runs, &q_depth, max_inflight);
+
                 fa_phase_k_interleave(factx, next_rows, k_src_stride,
                                       factx->vtcm_k_fp16[next_buf], step + 1u, next_buf);
 
@@ -3564,12 +4854,33 @@ static __attribute__((noinline)) void fa_hmx_run_sparse_subblock(
                 qk_job[next_buf].n_tiles_per_bc = n_tiles_per_bc;
                 qk_job[next_buf].hmx_scales     = factx->vtcm_hmx_scales_qk;
                 hmx_queue_push(hmx_q, hmx_queue_make_desc(hmx_fa_qk_dot_worker, &qk_job[next_buf]));
+
+                v_cur = v_next;
+                if (step + 2u < n_chunks) {
+                    // vtcm_k_fp16[buf_idx] is already free (K(step) interleaved before this iteration).
+                    fa_sparse_stream_init(&k_next, k, (uint8_t *) factx->vtcm_k_fp16[buf_idx],
+                                          size_k_row_padded, size_k_row, ik2, ik3,
+                                          chunk_run_begin[step + 2u], chunk_run_begin[step + 3u]);
+                    if (v_cur.pushed == v_cur.re) {
+                        fa_sparse_stream_pump(dma_q, &k_next, runs, &q_depth, max_inflight);
+                    }
+                }
             }
 
             // 4. Wait for QK(step)
             hmx_queue_pop(hmx_q);
 
-            // 5. Softmax + build_D using pre-compacted VTCM mask chunk
+            // 5. Softmax + build_D using pre-compacted VTCM/L2 mask chunk (while V(step + 1) + K(step + 2) DMA).
+            //    Classify compacted mask bitmasks ONCE on kv_head_min and reuse across all HVX threads & KV heads.
+            const __fp16 * const step_mask = sparse_mask_base + (size_t) step * chunk_mask_elems;
+            if (can_cache_mask_class && kv_head == kv_head_min) {
+                fa_classify_mask_rows(step_mask, factx->mask_buf_row_stride,
+                                      0u, sub_n_rows_q, kv_rows,
+                                      ddr->sparse_mask_active[step],
+                                      ddr->sparse_mask_zero[step],
+                                      ddr->sparse_mask_binary[step]);
+            }
+
             fa_softmax_args_t sargs;
             memset(&sargs, 0, sizeof(sargs));
             sargs.factx                = factx;
@@ -3588,9 +4899,14 @@ static __attribute__((noinline)) void fa_hmx_run_sparse_subblock(
             sargs.ib3                  = ib3;
             sargs.has_alibi            = false;
             sargs.mask                 = mask;
-            sargs.mask_vtcm            = factx->vtcm_mask_buf + (size_t) step * chunk_mask_elems;
+            sargs.mask_vtcm            = step_mask;
             sargs.mask_vtcm_row_stride = factx->mask_buf_row_stride;
             sargs.slopes               = factx->vtcm_slopes;
+            if (can_cache_mask_class) {
+                sargs.pre_active_bits = ddr->sparse_mask_active[step];
+                sargs.pre_zero_bits   = ddr->sparse_mask_zero[step];
+                sargs.pre_binary_bits = ddr->sparse_mask_binary[step];
+            }
 
             fa_phase_softmax_and_build_d(factx, &sargs, n_row_tiles, n_row_tiles_g_br);
 
@@ -3600,20 +4916,10 @@ static __attribute__((noinline)) void fa_hmx_run_sparse_subblock(
                 hex_swap_ptr((void **) &o_tile_curr, (void **) &o_tile_prev);
             }
 
-            // 7. Prefetch K(step + 2) & V(step + 2) into freed buf_idx
-            if (step + 2u < n_chunks) {
-                const uint32_t p2_rb = chunk_run_begin[step + 2u];
-                const uint32_t p2_re = chunk_run_begin[step + 3u];
-                fa_push_compact_kv_runs(dma_q, k, (uint8_t *) factx->vtcm_k_fp16[buf_idx],
-                                        size_k_row_padded, size_k_row, ik2, ik3, runs, p2_rb, p2_re);
-                fa_push_compact_kv_runs(dma_q, v, (uint8_t *) factx->vtcm_v_fp16[buf_idx],
-                                        size_v_row_padded, size_v_row, iv2, iv3, runs, p2_rb, p2_re);
-            }
-
             buf_idx = 1u - buf_idx;
         }
 
-        // Epilogue: final O-update overlapped with diag(1/l)
+        // Epilogue: final O-update overlapped with diag(1/l) (and K(next_kv_head, 0) DMA!)
         {
             const uint32_t last_rows    = chunk_kv_rows[n_chunks - 1u];
             const size_t   last_cols    = hmx_ceil_div(last_rows, HMX_FP16_TILE_N_COLS);
@@ -3631,30 +4937,46 @@ static __attribute__((noinline)) void fa_hmx_run_sparse_subblock(
             hmx_queue_push(hmx_q, hmx_queue_make_desc(hmx_fa_o_update_worker, &ou_job[0]));
 
             htp_trace_event_start(tr_hvx, HTP_TRACE_EVT_HVX_O_PROC, (uint16_t) sub_q);
-            fa_build_d_diag_inv_l(factx, n_row_tiles, n_row_tiles_g_br, kv_head, n_rows_g);
+            fa_build_d_diag_inv_l(factx, n_row_tiles, n_row_tiles_g_br, kv_head, sub_q, n_rows_g);
             htp_trace_event_stop(tr_hvx, HTP_TRACE_EVT_HVX_O_PROC, (uint16_t) sub_q);
             hmx_queue_pop(hmx_q);
 
             hex_swap_ptr((void **) &o_tile_curr, (void **) &o_tile_prev);
         }
 
-        // Early prefetch Q + K(0) + V(0) for next kv_head while O-norm runs
-        const uint32_t next_kv_head = kv_head + 1u;
-        if (next_kv_head < kv_head_max) {
+        // Group B is now dead -> vtcm_q_dma is safe. Queue Q(next_kv_head) + V(next_kv_head, 0)
+        // behind K(next_kv_head, 0) WITHOUT stalling O-norm + O-store on draining K(next_kv_head, 0);
+        // the next head drains K(next_kv_head, 0) right before popping Q(next_kv_head).
+        if (has_next_h) {
+            while (k_next_head.pushed < k_next_head.re) {
+                if (k_next_head.popped < k_next_head.pushed) {
+                    dma_queue_pop(dma_q);
+                    k_next_head.popped++;
+                    q_depth--;
+                }
+                fa_sparse_stream_pump(dma_q, &k_next_head, runs, &q_depth, max_inflight);
+            }
+            if (q_depth >= max_inflight) {
+                dma_queue_pop(dma_q);
+                k_next_head.popped++;
+                q_depth--;
+            }
+
             const dma_addr_t next_q_ptr = q->data + (dma_addr_t) sub_q * q->nb[1] +
                                           (dma_addr_t) (next_kv_head * G) * q->nb[2] + (dma_addr_t) ib3 * q->nb[3];
             const size_t next_q_row_bytes = q_transposed ? sub_n_rows_q * q_row_bytes_trans_factor : q_row_bytes_untransposed;
             const size_t next_n_rows      = q_transposed ? G : sub_n_rows_q;
             dma_queue_push(dma_q, dma_make_data(factx->vtcm_q_dma, next_q_ptr),
                            next_q_row_bytes, hex_smax(q_src_stride, next_q_row_bytes), next_q_row_bytes, next_n_rows);
+            q_depth++;
 
-            fa_push_compact_kv_runs(dma_q, k, (uint8_t *) factx->vtcm_k_fp16[0],
-                                    size_k_row_padded, size_k_row, next_kv_head, ik3, runs, c0_rb, c0_re);
-            fa_push_compact_kv_runs(dma_q, v, (uint8_t *) factx->vtcm_v_fp16[0],
-                                    size_v_row_padded, size_v_row, next_kv_head, iv3, runs, c0_rb, c0_re);
+            fa_sparse_stream_init(&v_cur, v, (uint8_t *) factx->vtcm_v_fp16[0],
+                                  size_v_row_padded, size_v_row, next_kv_head, iv3, c0_rb, c0_re);
+            fa_sparse_stream_pump(dma_q, &v_cur, runs, &q_depth, max_inflight);
+            k_next_pending = true;
         }
 
-        // Final normalization + O store
+        // Final normalization + O store (overlaps Q(next_kv_head) + V(next_kv_head, 0))
         {
             on_job.o_curr           = o_tile_curr;
             on_job.o_prev           = o_tile_prev;
@@ -3738,6 +5060,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
     factx.n_kv_blocks    = kparams->n_kv_blocks;
     factx.is_q_fp32      = (q->type == HTP_TYPE_F32);
     factx.is_dst_fp32    = (dst->type == HTP_TYPE_F32);
+    factx.emit_qsa_stats = (kparams->flags & HTP_FA_FLAG_QSA_STATS) != 0;
     factx.pipeline       = (kparams->u.hmx.pipeline != 0);
     factx.mask_broadcast = (kparams->u.hmx.mask_broadcast != 0);
     if (mask) {
@@ -3940,17 +5263,27 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
     hmx_fa_o_update_job_t ou_job;
     hmx_fa_o_norm_job_t   on_job;
 
-    // Sparse block-4 QSA compaction setup (100% lossless, zero extra VTCM)
+    // Sparse block-4 QSA compaction setup (100% lossless, zero extra VTCM).
+    // When compacted masks exceed the 4-slot VTCM mask buffer (e.g. speculative verify
+    // M >= 4 with 5..64 chunks), overflow compacted masks into the unused 128B-aligned
+    // tail of ctx->ddr_spad_base (stays hot in L2 cache across all KV heads, zero extra DMA).
+    const size_t   ddr_used_bytes          = hex_round_up(sizeof(struct hmx_fa_ddr_spad) + (size_t) factx.g_br * sizeof(__fp16), 128);
+    __fp16 * const ddr_mask_buf            = (ctx->ddr_spad_size > ddr_used_bytes)
+        ? (__fp16 *) ((uint8_t *) ddr + ddr_used_bytes)
+        : NULL;
+    const size_t   ddr_mask_buf_bytes      = (ctx->ddr_spad_size > ddr_used_bytes)
+        ? ((ctx->ddr_spad_size - ddr_used_bytes) & ~(size_t) 127u)
+        : 0u;
     const size_t   scan_scratch_bytes      = factx.k_tile_bytes * (factx.pipeline ? 2 : 1);
     const size_t   mask_buf_total_bytes    = L.m_buf_slot_bytes * HMX_FA_DMA_CACHE_SIZE;
     const uint32_t dma_cap                 = dma_queue_capacity(dma_q);
     const uint32_t sparse_max_runs_per_chk = (dma_cap > 16u)
-        ? MIN((uint32_t) FA_SPARSE_MAX_RUNS_PER_CHK, (dma_cap - 8u) / 3u)
+        ? (uint32_t) FA_SPARSE_MAX_RUNS_PER_CHK
         : 0u;
     const bool can_sparse_compact =
         mask != NULL && factx.mask_broadcast && factx.pipeline &&
         factx.max_bias == 0.0f && !factx.has_softcap &&
-        nek1 >= 4096u && factx.n_kv_blocks >= 3u &&
+        nek1 >= 2560u && factx.n_kv_blocks >= 3u &&
         sparse_max_runs_per_chk >= 8u &&
         (size_k_row | k->nb[1] | size_k_row_padded) <= DMA_MAX_2D_ROW_SIZE &&
         (size_v_row | v->nb[1] | size_v_row_padded) <= DMA_MAX_2D_ROW_SIZE;
@@ -3962,36 +5295,55 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
         for (uint32_t q_macro = q_start_min; q_macro < q_start_max; q_macro += Br) {
             const uint32_t macro_n_rows_q = hex_smin(Br, neq1 - q_macro);
             // Sub-split wide prefill macro-blocks into <= 128/G tokens (16 tokens for G=8) so QSA
-            // sparsity stays low (<25% at 32K, <8% at 128K) while fitting up to 11-12 compacted
-            // chunks inside existing vtcm_mask_buf. Decode & small-batch verify (n_sub == 1, <= 16
-            // tokens for G=8) incur zero K/V amplification and activate from nek1 >= 4096; wide
-            // prefill (n_sub > 1) activates only at >= 24K with a tight active budget so 4K-23K
-            // dense/moderate-sparsity prefill stays 100% regression-free.
+            // sparsity stays low (<25% at 32K, <8% at 128K). Decode & small-batch verify
+            // (n_sub == 1, <= 16 tokens for G=8) incur zero K/V amplification and activate from
+            // nek1 >= 2560; wide prefill (n_sub > 1) activates only at >= 24K with a tight active
+            // budget so 4K-23K dense/moderate-sparsity prefill stays 100% regression-free.
             const uint32_t target_sub_br     = hex_smin(macro_n_rows_q, hex_smax(4u, 128u / G));
             const uint32_t n_sub             = (macro_n_rows_q + target_sub_br - 1u) / target_sub_br;
             const uint32_t budget_pct        = (n_sub <= 1u) ? 75u : ((n_sub == 2u) ? 45u : 35u);
-            const uint32_t gap_bridge_blk4   = FA_SPARSE_GAP_BRIDGE_BLK4;
+            // Decode/verify gap bridging (100% lossless; bridged -inf mask entries stay -inf):
+            // - < 6K: 0 so 2048-token QSA masks (~50%-67% active) never bloat past the 75% sparse budget.
+            // - >= 6K: bridge 1 inactive block-4 (4 tokens) to cut LPDDR5X scatter-DMA descriptors
+            //   by ~34%-51% (avoiding tiny ~1 KiB 2D-DMA fragmentation on real silicon) while keeping
+            //   row bloat modest (~1.23x vs ~1.49x for gap_bridge=2) and masks inside VTCM.
+            const uint32_t gap_bridge_blk4   = (n_sub <= 1u)
+                ? ((nek1 < 6144u) ? 0u : FA_SPARSE_GAP_BRIDGE_BLK4)
+                : FA_SPARSE_GAP_BRIDGE_BLK4;
             const uint32_t max_active_budget = (uint32_t) (((uint64_t) nek1 * budget_pct) / 100u);
             const bool     try_sparse_macro  = can_sparse_compact && (n_sub == 1u || nek1 >= 24576u);
 
             for (uint32_t q_start = q_macro; q_start < q_macro + macro_n_rows_q; ) {
-                uint32_t n_rows_q = (q_macro + macro_n_rows_q) - q_start;
+                uint32_t n_rows_q        = (q_macro + macro_n_rows_q) - q_start;
+                bool     dense_scanned   = false;
+                uint32_t n_active_blocks = factx.n_kv_blocks;
                 if (try_sparse_macro) {
                     const uint32_t sub_rows_q       = hex_smin(target_sub_br, n_rows_q);
+                    const bool     same_q_span      = (sub_rows_q == n_rows_q) || (q_start > q_macro);
                     size_t         chunk_mask_elems = 0;
+                    __fp16 *       sparse_mask_base = NULL;
                     const uint32_t n_chunks         = fa_scan_compact_sparse_runs(
                         ctx->hvx_queue, n_hvx, dma_q, mask, q_start, sub_rows_q, im3, nek1, Bc,
                         sparse_max_runs_per_chk, max_active_budget, gap_bridge_blk4,
                         factx.vtcm_k_tiles[0], scan_scratch_bytes,
-                        factx.vtcm_mask_buf, mask_buf_total_bytes, factx.mask_buf_row_stride,
+                        factx.vtcm_mask_buf, mask_buf_total_bytes,
+                        ddr_mask_buf, ddr_mask_buf_bytes,
+                        factx.mask_buf_row_stride,
                         ddr->sparse_runs, ddr->sparse_chunk_run_begin, ddr->sparse_chunk_kv_rows,
-                        &chunk_mask_elems);
+                        &chunk_mask_elems, &sparse_mask_base,
+                        same_q_span ? factx.n_kv_blocks : 0u,
+                        same_q_span ? ddr->active_blocks : NULL,
+                        same_q_span ? ddr->block_all_zero : NULL,
+                        same_q_span ? &n_active_blocks : NULL,
+                        same_q_span ? &dense_scanned : NULL);
                     if (n_chunks > 0u) {
-                        mask_buf_dirty = true;
+                        if (sparse_mask_base == factx.vtcm_mask_buf) {
+                            mask_buf_dirty = true;
+                        }
                         fa_hmx_run_sparse_subblock(
                             &factx, ddr, dma_q, q, k, v, mask, dst, kparams,
                             ib3, q_start, sub_rows_q, kv_head_min, kv_head_max,
-                            n_chunks, chunk_mask_elems,
+                            n_chunks, chunk_mask_elems, sparse_mask_base,
                             size_k_row, size_k_row_padded, size_v_row, size_v_row_padded,
                             q_transposed, q_src_stride, q_row_bytes_untransposed, q_row_bytes_trans_factor);
                         q_start += sub_rows_q;
@@ -4011,12 +5363,16 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                 const size_t g_br_actual = hex_align_up(n_rows_g, HMX_FP16_TILE_N_ROWS);
                 const size_t n_row_tiles = g_br_actual / HMX_FP16_TILE_N_ROWS;
 
-                uint16_t * active_blocks = ddr->active_blocks;
-                uint32_t n_active_blocks = factx.n_kv_blocks;
-                if (mask && factx.mask_broadcast && factx.n_kv_blocks > 1) {
+                uint16_t * active_blocks      = ddr->active_blocks;
+                const uint32_t * block_all_zero = NULL;
+                if (dense_scanned) {
+                    block_all_zero = ddr->block_all_zero;
+                } else if (mask && factx.mask_broadcast && factx.n_kv_blocks > 1) {
                     n_active_blocks = fa_scan_active_blocks(
                         dma_q, mask, q_start, n_rows_q, 0, im3, nek1, Bc,
-                        factx.n_kv_blocks, factx.vtcm_k_tiles[0], scan_scratch_bytes, active_blocks);
+                        factx.n_kv_blocks, factx.vtcm_k_tiles[0], scan_scratch_bytes,
+                        active_blocks, ddr->block_all_zero);
+                    block_all_zero = ddr->block_all_zero;
                 } else {
                     #pragma clang loop vectorize(disable)
                     for (uint32_t b = 0; b < factx.n_kv_blocks; ++b) {
@@ -4026,6 +5382,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
             const uint32_t b0       = (n_active_blocks > 0) ? active_blocks[0] : 0;
             const uint32_t b0_start = b0 * Bc;
             const uint32_t b0_rows  = hex_smin(Bc, nek1 - b0_start);
+            const bool     b0_mask  = (mask != NULL) && !fa_block_is_all_zero(block_all_zero, b0);
 
             for (uint32_t kv_head = kv_head_min; kv_head < kv_head_max; ++kv_head) {
                 const uint32_t ik2 = kv_head;
@@ -4049,7 +5406,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                         const dma_addr_t v_src = v->data + (dma_addr_t) b0_start * v->nb[1] + (dma_addr_t) iv2 * v->nb[2] + (dma_addr_t) iv3 * v->nb[3];
                         dma_queue_push(dma_q, dma_make_data(factx.vtcm_v_fp16[0], v_src), size_v_row_padded, v->nb[1], size_v_row, b0_rows);
 
-                        if (factx.pipeline && mask) {
+                        if (factx.pipeline && b0_mask) {
                             if (__builtin_expect(factx.mask_broadcast, true)) {
                                 const dma_addr_t ms_src = mask->data + (dma_addr_t) q_start * mask->nb[1] + (dma_addr_t) im3 * mask->nb[3] + (dma_addr_t) b0_start * sizeof(__fp16);
                                 dma_cache_fa_push(dma_q, factx.m_cache, ms_src, m_line_bytes, mask->nb[1], b0_rows * sizeof(__fp16), n_rows_q);
@@ -4088,7 +5445,9 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
 
                     // Prefetch second active block early if there are multiple active blocks
                     if (n_active_blocks > 1) {
-                        fa_prefetch_block(dma_q, k, v, mask, active_blocks[1], Bc, size_k_row_padded, size_k_row, size_v_row_padded, size_v_row,
+                        const uint32_t b1 = active_blocks[1];
+                        const struct htp_tensor * b1_mask_t = (mask && !fa_block_is_all_zero(block_all_zero, b1)) ? mask : NULL;
+                        fa_prefetch_block(dma_q, k, v, b1_mask_t, b1, Bc, size_k_row_padded, size_k_row, size_v_row_padded, size_v_row,
                                           ik2, ik3, iv2, iv3, q_start, im3, kv_head, G, m_line_bytes, n_rows_q, nek1, 1, &factx);
                     }
 
@@ -4107,10 +5466,11 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                     hmx_queue_push(hmx_q, hmx_queue_make_desc(hmx_fa_qk_dot_worker, &qk_job[0]));
 
                     for (uint32_t step = 0; step < n_active_blocks; ++step) {
-                        const uint32_t kv_blk      = active_blocks[step];
-                        const uint32_t kv_start    = kv_blk * Bc;
-                        const uint32_t kv_rows     = hex_smin(Bc, nek1 - kv_start);
-                        const size_t   n_col_tiles = hmx_ceil_div(kv_rows, HMX_FP16_TILE_N_COLS);
+                        const uint32_t kv_blk       = active_blocks[step];
+                        const uint32_t kv_start     = kv_blk * Bc;
+                        const uint32_t kv_rows      = hex_smin(Bc, nek1 - kv_start);
+                        const size_t   n_col_tiles  = hmx_ceil_div(kv_rows, HMX_FP16_TILE_N_COLS);
+                        const bool     blk_all_zero = fa_block_is_all_zero(block_all_zero, kv_blk);
 
                         // ---- 1. Pop and run V-prep for current block ----
                         void * curr_v = (void *) dma_queue_pop(dma_q).dst;
@@ -4118,7 +5478,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
 
                         // ---- 2. Pop and run mask-prep for current block ----
                         __fp16 * current_mask_vtcm = NULL;
-                        if (mask) {
+                        if (mask && !blk_all_zero) {
                             if (__builtin_expect(factx.mask_broadcast, true)) {
                                 current_mask_vtcm = (__fp16 *) dma_queue_pop(dma_q).dst;
                             } else {
@@ -4192,8 +5552,8 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                         sargs.kv_start             = kv_start;
                         sargs.q_start              = q_start;
                         sargs.ib3                  = ib3;
-                        sargs.has_alibi            = (factx.max_bias != 0.0f);
-                        sargs.mask                 = mask;
+                        sargs.has_alibi            = (factx.max_bias != 0.0f) && !blk_all_zero;
+                        sargs.mask                 = blk_all_zero ? NULL : mask;
                         sargs.mask_vtcm            = current_mask_vtcm;
                         sargs.mask_vtcm_row_stride = factx.mask_buf_row_stride;
                         sargs.slopes               = factx.vtcm_slopes;
@@ -4209,7 +5569,9 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
 
                         // Prefetch block step + 2
                         if (step + 2 < n_active_blocks) {
-                            fa_prefetch_block(dma_q, k, v, mask, active_blocks[step + 2], Bc, size_k_row_padded, size_k_row, size_v_row_padded, size_v_row,
+                            const uint32_t b2 = active_blocks[step + 2];
+                            const struct htp_tensor * b2_mask_t = (mask && !fa_block_is_all_zero(block_all_zero, b2)) ? mask : NULL;
+                            fa_prefetch_block(dma_q, k, v, b2_mask_t, b2, Bc, size_k_row_padded, size_k_row, size_v_row_padded, size_v_row,
                                               ik2, ik3, iv2, iv3, q_start, im3, kv_head, G, m_line_bytes, n_rows_q, nek1, buf_idx, &factx);
                         }
 
@@ -4235,7 +5597,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
 
                         // Overlapped: run HVX build diag inv L while HMX is busy executing the update
                         htp_trace_event_start(tr_hvx, HTP_TRACE_EVT_HVX_O_PROC, (uint16_t) q_start);
-                        fa_build_d_diag_inv_l(&factx, n_row_tiles, n_row_tiles_g_br, kv_head, n_rows_g);
+                        fa_build_d_diag_inv_l(&factx, n_row_tiles, n_row_tiles_g_br, kv_head, q_start, n_rows_g);
                         htp_trace_event_stop(tr_hvx, HTP_TRACE_EVT_HVX_O_PROC, (uint16_t) q_start);
                         hmx_queue_pop(hmx_q);
 
@@ -4245,12 +5607,13 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                 } else {
                     // Fallback path
                     for (uint32_t step = 0; step < n_active_blocks; ++step) {
-                        const uint32_t kv_blk      = active_blocks[step];
-                        const uint32_t kv_start    = kv_blk * Bc;
-                        const uint32_t kv_rows     = hex_smin(Bc, nek1 - kv_start);
-                        const size_t   n_col_tiles = hmx_ceil_div(kv_rows, HMX_FP16_TILE_N_COLS);
+                        const uint32_t kv_blk       = active_blocks[step];
+                        const uint32_t kv_start     = kv_blk * Bc;
+                        const uint32_t kv_rows      = hex_smin(Bc, nek1 - kv_start);
+                        const size_t   n_col_tiles  = hmx_ceil_div(kv_rows, HMX_FP16_TILE_N_COLS);
+                        const bool     blk_all_zero = fa_block_is_all_zero(block_all_zero, kv_blk);
 
-                        if (mask) {
+                        if (mask && !blk_all_zero) {
                             if (__builtin_expect(factx.mask_broadcast, true)) {
                                 const dma_addr_t ms_src = mask->data + (dma_addr_t) q_start * mask->nb[1] + (dma_addr_t) im3 * mask->nb[3] + (dma_addr_t) kv_start * sizeof(__fp16);
                                 dma_cache_fa_push(dma_q, factx.m_cache, ms_src, m_line_bytes, mask->nb[1], kv_rows * sizeof(__fp16), n_rows_q);
@@ -4294,7 +5657,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
 
                         // ---- Phase 3: softmax + build_D ----
                         __fp16 * current_mask_vtcm = NULL;
-                        if (mask) {
+                        if (mask && !blk_all_zero) {
                             if (__builtin_expect(factx.mask_broadcast, true)) {
                                 current_mask_vtcm = (__fp16 *) dma_queue_pop(dma_q).dst;
                             } else {
@@ -4318,8 +5681,8 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                         sargs.kv_start             = kv_start;
                         sargs.q_start              = q_start;
                         sargs.ib3                  = ib3;
-                        sargs.has_alibi            = (factx.max_bias != 0.0f);
-                        sargs.mask                 = mask;
+                        sargs.has_alibi            = (factx.max_bias != 0.0f) && !blk_all_zero;
+                        sargs.mask                 = blk_all_zero ? NULL : mask;
                         sargs.mask_vtcm            = current_mask_vtcm;
                         sargs.mask_vtcm_row_stride = factx.mask_buf_row_stride;
                         sargs.slopes               = factx.vtcm_slopes;
@@ -4342,7 +5705,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                             if (step + 1 == n_active_blocks) {
                                 // Overlapped: run HVX build diag inv L while HMX is busy executing the update
                                 htp_trace_event_start(tr_hvx, HTP_TRACE_EVT_HVX_O_PROC, (uint16_t) q_start);
-                                fa_build_d_diag_inv_l(&factx, n_row_tiles, n_row_tiles_g_br, kv_head, n_rows_g);
+                                fa_build_d_diag_inv_l(&factx, n_row_tiles, n_row_tiles_g_br, kv_head, q_start, n_rows_g);
                                 htp_trace_event_stop(tr_hvx, HTP_TRACE_EVT_HVX_O_PROC, (uint16_t) q_start);
                             }
                             hmx_queue_pop(ctx->hmx_queue);
@@ -4352,6 +5715,18 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
 
                         buf_idx = 1 - buf_idx;
                     }
+                }
+
+                // All-masked / empty-KV fallback: fa_build_d_diag_inv_l did not run, so emit
+                // all-masked QSA stats (w_kv=1e-6, p_sink=1-1e-6) explicitly so dsts[1] is never stale.
+                if (n_active_blocks == 0 && factx.emit_qsa_stats && factx.sinks) {
+                    const HVX_Vector v_zero = Q6_V_vzero();
+                    const HVX_Vector v_mneg = hvx_vec_splat_f32(HTP_FA_M_INITIAL_VAL);
+                    for (size_t i = 0; i < n_row_tiles; ++i) {
+                        factx.vtcm_l_vec[i] = v_zero;
+                        factx.vtcm_m_vec[i] = v_mneg;
+                    }
+                    fa_emit_qsa_stats_hmx(&factx, n_row_tiles, kv_head, q_start, n_rows_g);
                 }
 
                 // Enqueue DMAs for the next kv_head early so they overlap with O-PROC
@@ -4374,7 +5749,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                         const dma_addr_t next_v_src = v->data + (dma_addr_t) b0_start * v->nb[1] + (dma_addr_t) next_iv2 * v->nb[2] + (dma_addr_t) iv3 * v->nb[3];
                         dma_queue_push(dma_q, dma_make_data(factx.vtcm_v_fp16[0], next_v_src), size_v_row_padded, v->nb[1], size_v_row, b0_rows);
 
-                        if (factx.pipeline && mask) {
+                        if (factx.pipeline && b0_mask) {
                             if (__builtin_expect(factx.mask_broadcast, true)) {
                                 const dma_addr_t ms_src = mask->data + (dma_addr_t) q_start * mask->nb[1] + (dma_addr_t) im3 * mask->nb[3] + (dma_addr_t) b0_start * sizeof(__fp16);
                                 dma_cache_fa_push(dma_q, factx.m_cache, ms_src, m_line_bytes, mask->nb[1], b0_rows * sizeof(__fp16), n_rows_q);
@@ -4433,6 +5808,20 @@ int op_flash_attn_ext(struct htp_ops_context * octx) {
         return HTP_STATUS_NO_SUPPORT;
     }
 
+    if ((kparams->flags & HTP_FA_FLAG_QSA_STATS) != 0) {
+#ifdef HTP_OPS_CONTEXT_HAS_DSTS
+        const struct htp_tensor * dst_stats = octx->dsts[1];
+#else
+        const struct htp_tensor * dst_stats = NULL;
+#endif
+        if (!dst_stats || !octx->src[4] || dst_stats->type != HTP_TYPE_F32 ||
+            htp_tensor_is_extended(dst_stats) || q->ne[3] != 1 ||
+            dst_stats->ne[0] != 2 * q->ne[2] || dst_stats->ne[1] != q->ne[1] ||
+            dst_stats->ne[2] != 1 || dst_stats->ne[3] != 1) {
+            return HTP_STATUS_NO_SUPPORT;
+        }
+    }
+
     if (!htp_ops_context_set_n_hvx(octx, kparams->n_hvx)) {
         return HTP_STATUS_INVAL_PARAMS;
     }
@@ -4460,6 +5849,7 @@ int op_flash_attn_ext(struct htp_ops_context * octx) {
     }
 
     factx.is_q_fp32 = (q->type == HTP_TYPE_F32);
+    factx.emit_qsa_stats = (kparams->flags & HTP_FA_FLAG_QSA_STATS) != 0;
     factx.size_q_row_padded = kparams->u.hvx.size_q_row_padded;
     factx.size_k_row_padded = kparams->u.hvx.size_k_row_padded;
     factx.size_v_row_padded = kparams->u.hvx.size_v_row_padded;
@@ -4563,7 +5953,7 @@ int op_flash_attn_ext(struct htp_ops_context * octx) {
     if (has_mask && neq1 == 1 && neq3 == 1 && mask->ne[2] == 1 && factx.n_blocks > 1 && factx.n_blocks <= FA_MAX_KV_BLOCKS) {
         factx.n_active_blocks = fa_scan_active_blocks(
             octx->ctx->dma[0], mask, 0, 1, 0, 0, k->ne[1], FLASH_ATTN_BLOCK_SIZE,
-            factx.n_blocks, factx.spad_k, factx.size_k_block * 2, factx.ddr->active_blocks);
+            factx.n_blocks, factx.spad_k, factx.size_k_block * 2, factx.ddr->active_blocks, NULL);
         factx.shared_active_blocks = true;
     }
 

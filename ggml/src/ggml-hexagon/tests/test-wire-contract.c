@@ -1,4 +1,4 @@
-// The AP (C++) and DSP (C) share this wire contract. This test pins ABI v7.
+// The AP (C++) and DSP (C) share this wire contract. This test pins ABI v8.
 // Compile in both languages, including -DNDEBUG, with run-wire-contract-test.sh.
 #include <stddef.h>
 #include <stdint.h>
@@ -10,7 +10,7 @@
 #define PIN(value, expected) HTP_OPBUF_STATIC_ASSERT((value) == (expected), #value " changed")
 #define FIELD(type, member, offset) PIN(offsetof(struct type, member), offset)
 
-PIN(HTP_IFACE_ABI_VERSION, 7);
+PIN(HTP_IFACE_ABI_VERSION, 8);
 PIN(HTP_OPBATCH_ABI_MAGIC, 0x4f505333u);
 PIN(HTP_OPBUF_STATS_VERSION, 2u);
 PIN(HTP_STATUS_OK, 1);
@@ -38,7 +38,7 @@ PIN(HTP_OP_INVALID, 90);
 #define TYPE(name) PIN((int) HTP_TYPE_##name, (int) GGML_TYPE_##name)
 TYPE(F32); TYPE(F16); TYPE(Q4_0); TYPE(Q4_1); TYPE(Q8_0);
 TYPE(Q2_K); TYPE(Q3_K); TYPE(Q4_K); TYPE(Q5_K); TYPE(Q6_K);
-TYPE(IQ3_XXS); TYPE(IQ4_NL); TYPE(I16); TYPE(I32); TYPE(I64); TYPE(BF16); TYPE(MXFP4); TYPE(Q1_0); TYPE(Q2_0);
+TYPE(IQ3_XXS); TYPE(IQ4_NL); TYPE(I16); TYPE(I32); TYPE(I64); TYPE(BF16); TYPE(MXFP4); TYPE(Q1_0); TYPE(Q2_0); TYPE(IQ2_NL); TYPE(IQ3_NL); TYPE(IQ2_NL_G16); TYPE(IQ3_NL_G16); TYPE(IQ5_NL_G16);
 
 PIN(sizeof(struct htp_tensor), 56);
 FIELD(htp_tensor, data, 0);
@@ -102,6 +102,6 @@ int main(void) {
     if (failures) {
         return 1;
     }
-    puts("wire ABI v7: layouts, enum values and 1066 response checks passed");
+    puts("wire ABI v8: layouts, enum values and 1066 response checks passed");
     return 0;
 }

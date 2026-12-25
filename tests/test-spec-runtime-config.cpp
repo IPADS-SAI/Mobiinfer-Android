@@ -350,6 +350,14 @@ void test_subsystem_apply_lookup_helpers() {
             {"LLAMA_SPEC_NGRAM_COOLDOWN",     "4"},
             {"LLAMA_SPEC_NGRAM_MAX_COOLDOWN", "16"},
             {"LLAMA_SPEC_NGRAM_UNIQUE",       "0"},
+            {"LLAMA_SPEC_NGRAM_LONG_CTX_KV",        "4096"},
+            {"LLAMA_SPEC_NGRAM_LONG_CTX_MIN",       "6"},
+            {"LLAMA_SPEC_NGRAM_LONG_CTX_AMBIG_MIN", "8"},
+            {"LLAMA_SPEC_NGRAM_INFLATED_MAX_DRAFT", "3"},
+            {"LLAMA_SPEC_NGRAM_K0_FALLBACK",        "0"},
+            {"LLAMA_SPEC_NGRAM_NEURAL_HI_PGEO",     "0.75"},
+            {"LLAMA_SPEC_NGRAM_NEURAL_HI_MIN",      "7"},
+            {"LLAMA_SPEC_NGRAM_NEURAL_HI_AMBIG_MIN","9"},
         };
         const auto cfg = common_speculative_ngram_apply_lookup(
             common_speculative_ngram_config{}, make_lookup(m));
@@ -363,6 +371,14 @@ void test_subsystem_apply_lookup_helpers() {
         ASSERT_EQ(cfg.cooldown_steps, 4);
         ASSERT_EQ(cfg.max_cooldown_steps, 16);
         ASSERT_TRUE(!cfg.require_unique);
+        ASSERT_EQ(cfg.long_ctx_n_kv, 4096);
+        ASSERT_EQ(cfg.long_ctx_n_min, 6);
+        ASSERT_EQ(cfg.long_ctx_ambig_min, 8);
+        ASSERT_EQ(cfg.inflated_max_draft, 3);
+        ASSERT_TRUE(!cfg.fallback_on_k0);
+        ASSERT_NEAR(cfg.neural_hi_p_geo, 0.75f, 1e-6);
+        ASSERT_EQ(cfg.neural_hi_n_min, 7);
+        ASSERT_EQ(cfg.neural_hi_ambig_min, 9);
     }
 }
 

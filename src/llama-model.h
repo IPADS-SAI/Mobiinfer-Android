@@ -353,6 +353,42 @@ struct llama_layer {
     struct ggml_tensor * dflash_ffn_conv_base  = nullptr;
     struct ggml_tensor * dflash_ffn_conv_proj  = nullptr;
 
+    // dspine2 per-layer & per-hop tensors
+    struct {
+        struct ggml_tensor * ctx_inject_proj = nullptr;
+        struct ggml_tensor * ctx_inject_gate = nullptr;
+        struct ggml_tensor * qsa_q_scale     = nullptr;
+        struct ggml_tensor * qsa_oadapt_down = nullptr;
+        struct ggml_tensor * qsa_oadapt_up   = nullptr;
+        struct ggml_tensor * gdn_q_proj      = nullptr;
+        struct ggml_tensor * gdn_kv_proj     = nullptr;
+        struct ggml_tensor * gdn_in_proj_z   = nullptr;
+        struct ggml_tensor * gdn_in_proj_a   = nullptr;
+        struct ggml_tensor * gdn_in_proj_b   = nullptr;
+        struct ggml_tensor * gdn_conv_q      = nullptr;
+        struct ggml_tensor * gdn_conv_kv     = nullptr;
+        struct ggml_tensor * gdn_dt_bias     = nullptr;
+        struct ggml_tensor * gdn_a           = nullptr;
+        struct ggml_tensor * gdn_norm        = nullptr;
+        struct ggml_tensor * gdn_out_proj    = nullptr;
+        struct ggml_tensor * clsm_base_scale = nullptr;
+        struct ggml_tensor * clsm_h_down     = nullptr;
+        struct ggml_tensor * clsm_s_down     = nullptr;
+        struct ggml_tensor * clsm_s_down_b   = nullptr;
+        struct ggml_tensor * clsm_gate_up    = nullptr;
+        struct ggml_tensor * bridge_read_norm  = nullptr;
+        struct ggml_tensor * bridge_read_gate  = nullptr;
+        struct ggml_tensor * bridge_read_down  = nullptr;
+        struct ggml_tensor * bridge_read_up    = nullptr;
+        struct ggml_tensor * bridge_router     = nullptr;
+        struct ggml_tensor * bridge_emb_norm   = nullptr;
+        struct ggml_tensor * bridge_state_norm = nullptr;
+        struct ggml_tensor * bridge_ctx_mod    = nullptr;
+        struct ggml_tensor * bridge_steer_e    = nullptr;
+        struct ggml_tensor * bridge_steer_out  = nullptr;
+        struct ggml_tensor * bridge_write_proj = nullptr;
+    } dspine;
+
     // mamba proj
     struct ggml_tensor * ssm_in  = nullptr;
     struct ggml_tensor * ssm_x   = nullptr;
@@ -636,7 +672,72 @@ struct llama_model {
     struct ggml_tensor * dflash_selector_prev   = nullptr;
     struct ggml_tensor * dflash_selector_next   = nullptr;
     struct ggml_tensor * dflash_selector_hidden = nullptr;
+    struct ggml_tensor * dflash_selector_decay  = nullptr;
     struct ggml_tensor * dflash_shortlist_ids   = nullptr;
+
+    // dspine2 model-level tensors & routing metadata
+    struct {
+        struct ggml_tensor * aux_fusion_norm       = nullptr;
+        struct ggml_tensor * aux_fusion_down       = nullptr;
+        struct ggml_tensor * aux_fusion_up         = nullptr;
+        struct ggml_tensor * mtp_slot0_enorm       = nullptr;
+        struct ggml_tensor * mtp_slot0_hnorm       = nullptr;
+        struct ggml_tensor * mtp_slot0_eh_proj     = nullptr;
+        struct ggml_tensor * mtp_slot0_gate        = nullptr;
+        struct ggml_tensor * slot_init_enorm       = nullptr;
+        struct ggml_tensor * slot_init_hnorm       = nullptr;
+        struct ggml_tensor * slot_init_down        = nullptr;
+        struct ggml_tensor * slot_init_up          = nullptr;
+        struct ggml_tensor * slot_init_embed       = nullptr;
+        struct ggml_tensor * layer_fusion_weights  = nullptr;
+        struct ggml_tensor * bridge_core_ids       = nullptr;
+        struct ggml_tensor * bridge_cluster_toks   = nullptr;
+        struct ggml_tensor * bridge_cluster_mask   = nullptr;
+        struct ggml_tensor * bridge_pfx_q          = nullptr;
+        struct ggml_tensor * bridge_pfx_k          = nullptr;
+        struct ggml_tensor * bridge_pfx_v          = nullptr;
+        struct ggml_tensor * bridge_adj_v          = nullptr;
+        struct ggml_tensor * bridge_gate_q         = nullptr;
+        struct ggml_tensor * bridge_gate_e         = nullptr;
+        struct ggml_tensor * bridge_gate_biases    = nullptr;
+        struct ggml_tensor * bridge_rec_biases     = nullptr;
+        struct ggml_tensor * bridge_raw_inv_temp   = nullptr;
+        struct ggml_tensor * bridge_read_res_scale = nullptr;
+        struct ggml_tensor * bridge_write_scale    = nullptr;
+        struct ggml_tensor * bridge_steer_scale    = nullptr;
+        struct ggml_tensor * bridge_innov_norm     = nullptr;
+        struct ggml_tensor * bridge_spine_norm     = nullptr;
+        struct ggml_tensor * bridge_innov_down     = nullptr;
+        struct ggml_tensor * bridge_innov_up       = nullptr;
+        struct ggml_tensor * tail_h_norm           = nullptr;
+        struct ggml_tensor * tail_embed_norm       = nullptr;
+        struct ggml_tensor * tail_lm_norm          = nullptr;
+        struct ggml_tensor * tail_pfx_norm         = nullptr;
+        struct ggml_tensor * tail_gate_proj        = nullptr;
+        struct ggml_tensor * tail_up_proj          = nullptr;
+        struct ggml_tensor * tail_down_proj        = nullptr;
+        struct ggml_tensor * tail_pfx_q            = nullptr;
+        struct ggml_tensor * tail_pfx_k            = nullptr;
+        struct ggml_tensor * tail_pfx_v            = nullptr;
+        struct ggml_tensor * tail_pfx_o            = nullptr;
+        struct ggml_tensor * shortlist_ids         = nullptr;
+
+        // Optional MiniTail-GRU reranker (ALL CPU host RAM — 0 MiB HTP0 ION)
+        struct ggml_tensor * minitail_h_proj       = nullptr; // [n_embd, d_mt]
+        struct ggml_tensor * minitail_emb_proj     = nullptr; // [n_embd, d_mt]
+        struct ggml_tensor * minitail_in_norm      = nullptr; // [d_mt] F32
+        struct ggml_tensor * minitail_gru_ih_w     = nullptr; // [d_mt, 3*d_mt]
+        struct ggml_tensor * minitail_gru_ih_b     = nullptr; // [3*d_mt] F32
+        struct ggml_tensor * minitail_gru_hh_w     = nullptr; // [d_mt, 3*d_mt]
+        struct ggml_tensor * minitail_gru_hh_b     = nullptr; // [3*d_mt] F32
+        struct ggml_tensor * minitail_out_norm     = nullptr; // [d_mt] F32
+        struct ggml_tensor * minitail_out_proj     = nullptr; // [d_mt, n_embd]
+        struct ggml_tensor * minitail_alpha        = nullptr; // [1] F32
+
+        std::vector<int32_t> qsa_target_layers;
+        std::vector<int32_t> gdn_target_layers;
+        std::vector<int32_t> gdn_modes; // 0=none, 1=readonly, 2=inblock_wy
+    } dspine;
 
     // unified vector to store target-model extracted layer ids in eagle3, dflash, etc.
     std::vector<int32_t> target_layer_ids;

@@ -34,6 +34,8 @@ enum htp_fa_kernel_type {
 
 // Multicore: gcd(n_kv_heads, N) teams own the KV heads, team members share the Q-blocks
 #define HTP_FA_FLAG_TEAM_SPLIT 0x01
+// Emit CLSM QSA stats [2*n_heads, B] F32 (p_sink, tanh(0.1 * lse_kv)) to dsts[1]
+#define HTP_FA_FLAG_QSA_STATS  0x02
 
 static inline void htp_fa_mdev_teams(uint32_t n_kv_heads, uint32_t mdev_count, bool head_split,
                                      uint32_t * n_teams, uint32_t * team_size) {
@@ -342,8 +344,14 @@ static inline int hmx_fa_find_chunk_size(size_t * Br_out,
     const size_t bc_unit = HMX_FP16_TILE_N_COLS * 2;  // 64
     const bool   can_pipeline = (kv_len >= FA_MIN_KV_BLOCKS * bc_unit && n_hvx >= 2);
 
-    // Br_max: largest Br aligned to br_unit that does not exceed qo_len.
-    const size_t Br_max = qo_len >= br_unit ? hex_align_down(qo_len, br_unit) : br_unit;
+    // Br_max: for small decode/verify batches (qo_len <= 16), round UP to br_unit so
+    // non-aligned speculative verify batches (e.g. M=5..7 with G=8, br_unit=4 -> Br=8,
+    // or M=5,7 with G=16, br_unit=2 -> Br=6,8) fit in a single Q-block instead of
+    // scanning the entire KV cache twice. For larger prefill batches, keep align_down
+    // to preserve causal block-skipping granularity.
+    const size_t Br_max = (qo_len <= 16)
+        ? (qo_len > 0 ? hex_align_up(qo_len, br_unit) : br_unit)
+        : (qo_len >= br_unit ? hex_align_down(qo_len, br_unit) : br_unit);
 
     // Pipeline constraint: cap Bc so n_kv_blocks >= FA_MIN_KV_BLOCKS.
     // Only relax when kv_len is too short to form enough blocks.
@@ -363,6 +371,12 @@ static inline int hmx_fa_find_chunk_size(size_t * Br_out,
     if (qo_len <= 16 && kv_len <= 2048 && Bc_limit > 256) {
         Bc_limit = 256;
     }
+    // For small-Q masked decode/verify, cap Bc at 2048 so kv_rows <= 2048 stays on the
+    // fast 32-bit bitmask + pair-parallel HVX softmax path (n_c <= 32) across all HVX threads
+    // and keeps per-chunk mask footprint bounded for sparse compaction.
+    if (qo_len <= 16 && has_mask && Bc_limit > 2048) {
+        Bc_limit = 2048;
+    }
     // Cost coefficients calibrated from profiling
     const size_t c_q_fixed    = 800;   // per-Q-block: q_load + epilogue o_update + o_norm + o_store
     const size_t c_iter_base  = 200;   // per-KV-iter base (HMX dot/update + DMA)
@@ -379,7 +393,7 @@ static inline int hmx_fa_find_chunk_size(size_t * Br_out,
                 // This Bc fits for this Br!
                 const size_t q_blocks       = (qo_len + Br - 1) / Br;
                 const size_t kv_blocks      = (kv_len + Bc - 1) / Bc;
-                const size_t actual_hvx     = (kv_blocks >= 3 && n_hvx >= 2) ? n_hvx : 1;
+                const size_t actual_hvx     = n_hvx;
                 const size_t n_rows_g       = Br * gqa_factor;
                 const size_t n_row_vec_cnt  = (n_rows_g + 63) / 64;
                 const size_t n_use          = n_row_vec_cnt < actual_hvx ? n_row_vec_cnt : actual_hvx;

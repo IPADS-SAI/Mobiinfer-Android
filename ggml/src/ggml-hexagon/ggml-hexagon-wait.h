@@ -1,0 +1,235 @@
+#ifndef GGML_HEXAGON_WAIT_H
+#define GGML_HEXAGON_WAIT_H
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+
+// Host-side Hexagon DSP wait/poll watchdog and fatal FastRPC error classifier.
+//
+// Motivation:
+//   When GGML_HEXAGON_OPPOLL=1 (or =2 on decode batches), flush_pending() calls
+//   dspqueue_read(..., timeo = 0) -> dspqueue_read_noblock(). That user-space
+//   ring-buffer poll returns AEE_EWOULDBLOCK whenever the response queue is
+//   empty and NEVER enters the FastRPC kernel driver. If the CDSP crashes (SSR,
+//   status notification 3, FastRPC 0x8000040d / AEE_EBADSTATE), a pure
+//   noblock spin loop spins at 100% CPU forever unless:
+//     1. Fatal FastRPC errors (from dspqueue error_callback or concurrent
+//        htp_iface_* calls) immediately flag the session fatal and break wait
+//        loops.
+//     2. Extended empty noblock spinning escalates to blocking dspqueue_read()
+//        so the kernel driver surfaces CDSP death AND host CPU drops to 0%.
+//     3. A hard per-sequence stall timeout guarantees bounded termination even
+//        on silent DSP hangs.
+//
+// This header is deliberately dependency-free (no Hexagon SDK / AEEStdErr.h)
+// so the state machine and poll loop can be unit-tested on the host.
+
+// Both HLOS (AEE_EOFFSET == 0x00000000) and DSP (AEE_EOFFSET == 0x80000400)
+// encodings can be returned across Android FastRPC / libcdsprpc builds.
+static constexpr uint32_t GGML_HEXAGON_AEE_EOFFSET        = 0x80000400u;
+static constexpr uint32_t GGML_HEXAGON_AEE_EEXPIRED_HLOS  = 0x0000000Cu;
+static constexpr uint32_t GGML_HEXAGON_AEE_EEXPIRED_DSP   = 0x8000040Cu; // AEE_EOFFSET + 0x00C
+static constexpr uint32_t GGML_HEXAGON_AEE_EEXPIRED       = GGML_HEXAGON_AEE_EEXPIRED_DSP;
+static constexpr uint32_t GGML_HEXAGON_AEE_EBADSTATE_HLOS = 0x0000000Du;
+static constexpr uint32_t GGML_HEXAGON_AEE_EBADSTATE_DSP  = 0x8000040Du; // AEE_EOFFSET + 0x00D (CDSP PD down / SSR)
+static constexpr uint32_t GGML_HEXAGON_AEE_EBADSTATE      = GGML_HEXAGON_AEE_EBADSTATE_DSP;
+static constexpr uint32_t GGML_HEXAGON_AEE_ERPC_HLOS      = 0x00000200u;
+static constexpr uint32_t GGML_HEXAGON_AEE_ERPC_DSP       = 0x80000600u; // AEE_EOFFSET + 0x200
+static constexpr uint32_t GGML_HEXAGON_AEE_ERPC           = GGML_HEXAGON_AEE_ERPC_DSP;
+static constexpr uint32_t GGML_HEXAGON_AEE_ECONNRESET     = 104u;        // ECONNRESET / AEE_ECONNRESET
+static constexpr uint32_t GGML_HEXAGON_AEE_EWOULDBLOCK    = 516u;        // AEE_EWOULDBLOCK
+
+// On Android the vendor runtime can abort inside the third remote_handle64_open
+// after both URI strategies failed with the same code. A skipped search has
+// no result, so it must not suppress the environment fallback.
+static inline bool ggml_hexagon_skip_env_open(uint32_t absolute_rc, uint32_t search_rc) {
+    return absolute_rc == search_rc && (search_rc == 0x72u || search_rc == GGML_HEXAGON_AEE_ERPC_DSP);
+}
+
+static constexpr uint64_t GGML_HEXAGON_SPIN_ESCALATE_MS  = 50ULL;
+static constexpr uint64_t GGML_HEXAGON_WAIT_TIMEOUT_MS   = 30000ULL;
+static constexpr uint32_t GGML_HEXAGON_SPIN_CHECK_STRIDE = 4096u;
+
+// Classify FastRPC / htp_iface_* return codes that indicate an unrecoverable
+// CDSP / remote-PD death (SSR / status 3 / broken transport).
+// Accepts both HLOS (AEE_EOFFSET=0) and DSP (AEE_EOFFSET=0x80000400) encodings.
+// Normal recoverable errors (e.g. AEE_ENOMEMORY, AEE_EFAILED, AEE_EWOULDBLOCK,
+// AEE_EEXPIRED on a blocking timeout) return false.
+inline bool ggml_hexagon_is_fatal_fastrpc_err(int err) {
+    if (err == 0) {
+        return false;
+    }
+    const uint32_t u = static_cast<uint32_t>(err);
+    return u == GGML_HEXAGON_AEE_EBADSTATE_HLOS ||
+           u == GGML_HEXAGON_AEE_EBADSTATE_DSP  ||
+           u == GGML_HEXAGON_AEE_ECONNRESET     ||
+           u == GGML_HEXAGON_AEE_ERPC_HLOS      ||
+           u == GGML_HEXAGON_AEE_ERPC_DSP;
+}
+
+// Return true if `err` from dspqueue_read() is a retryable empty/timeout code
+// under either HLOS or DSP AEE_EOFFSET encoding.
+inline bool ggml_hexagon_is_retryable_read_err(int err) {
+    const uint32_t u = static_cast<uint32_t>(err);
+    return u == GGML_HEXAGON_AEE_EWOULDBLOCK   ||
+           u == GGML_HEXAGON_AEE_EEXPIRED_HLOS ||
+           u == GGML_HEXAGON_AEE_EEXPIRED_DSP;
+}
+
+struct ggml_hexagon_wait_policy {
+    uint64_t spin_escalate_ms  = GGML_HEXAGON_SPIN_ESCALATE_MS;
+    uint64_t wait_timeout_ms   = GGML_HEXAGON_WAIT_TIMEOUT_MS;
+    uint32_t spin_check_stride = GGML_HEXAGON_SPIN_CHECK_STRIDE;
+};
+
+struct ggml_hexagon_wait_decision {
+    bool use_blocking_read = false;
+    bool timed_out         = false;
+};
+
+// Per-sequence wait state used by flush_pending() and fence wait loops.
+// On the hot decode spin path (< 1 ms), `now_ms_fn` is only invoked once every
+// `spin_check_stride` empty polls so steady-state decode pays zero clock overhead.
+struct ggml_hexagon_wait_state {
+    ggml_hexagon_wait_policy policy{};
+    bool     clock_started   = false;
+    bool     escalated       = false;
+    uint64_t start_ms        = 0;
+    uint32_t empty_spins     = 0;
+
+    explicit ggml_hexagon_wait_state(ggml_hexagon_wait_policy p = {}) : policy(p) {}
+
+    void reset_for_next_seq() {
+        clock_started = false;
+        escalated     = false;
+        start_ms      = 0;
+        empty_spins   = 0;
+    }
+
+    // Whether the next read should use blocking timeout instead of noblock (0).
+    bool should_block(bool want_spin) const {
+        return !want_spin || escalated;
+    }
+
+    // Called after an empty/timeout poll (`AEE_EWOULDBLOCK` or `AEE_EEXPIRED`).
+    // `was_blocking` is true when the call just used a blocking timeout.
+    template <typename NowMsFn>
+    ggml_hexagon_wait_decision on_empty(bool want_spin, bool was_blocking, NowMsFn && now_ms_fn) {
+        ggml_hexagon_wait_decision dec{};
+        dec.use_blocking_read = !want_spin || escalated;
+
+        if (!was_blocking) {
+            ++empty_spins;
+            const uint32_t stride = policy.spin_check_stride > 0 ? policy.spin_check_stride : 1u;
+            if ((empty_spins % stride) != 0u) {
+                return dec;
+            }
+        }
+
+        const uint64_t now_ms = now_ms_fn();
+        if (!clock_started) {
+            clock_started = true;
+            start_ms      = now_ms;
+            return dec;
+        }
+
+        const uint64_t elapsed = (now_ms >= start_ms) ? (now_ms - start_ms) : 0ULL;
+        if (policy.wait_timeout_ms > 0 && elapsed >= policy.wait_timeout_ms) {
+            dec.use_blocking_read = true;
+            dec.timed_out         = true;
+            return dec;
+        }
+        if (want_spin && !escalated && elapsed >= policy.spin_escalate_ms) {
+            escalated             = true;
+            dec.use_blocking_read = true;
+        }
+        return dec;
+    }
+};
+
+enum class ggml_hexagon_poll_status {
+    OK = 0,
+    FATAL_SESSION,
+    READ_ERROR,
+    TIMEOUT,
+};
+
+struct ggml_hexagon_poll_result {
+    ggml_hexagon_poll_status status = ggml_hexagon_poll_status::OK;
+    int                      err    = 0;
+    uint64_t                 packets_read = 0;
+    uint64_t                 noblock_polls = 0;
+    uint64_t                 blocking_polls = 0;
+};
+
+// Generic bounded poll driver shared by unit tests and session wait logic.
+// - `has_pending_fn()` returns true while more responses are expected.
+// - `want_spin_fn()` returns true if the current sequence prefers noblock spin.
+// - `is_fatal_fn()` returns true if the session was asynchronously marked fatal.
+// - `read_fn(bool blocking)` attempts to read one response packet; returns 0 on
+//   packet received, AEE_EWOULDBLOCK / AEE_EEXPIRED when empty, or an error code.
+// - `on_packet_fn()` consumes the received packet and advances sequence state.
+// - `now_ms_fn()` returns monotonic milliseconds.
+template <typename HasPendingFn, typename WantSpinFn, typename IsFatalFn,
+          typename ReadFn, typename OnPacketFn, typename NowMsFn>
+inline ggml_hexagon_poll_result ggml_hexagon_run_poll_loop(
+        bool all,
+        const ggml_hexagon_wait_policy & policy,
+        HasPendingFn && has_pending_fn,
+        WantSpinFn && want_spin_fn,
+        IsFatalFn && is_fatal_fn,
+        ReadFn && read_fn,
+        OnPacketFn && on_packet_fn,
+        NowMsFn && now_ms_fn) {
+    ggml_hexagon_poll_result res{};
+    ggml_hexagon_wait_state  wait(policy);
+
+    while (has_pending_fn()) {
+        if (is_fatal_fn()) {
+            res.status = ggml_hexagon_poll_status::FATAL_SESSION;
+            return res;
+        }
+
+        const bool want_spin = want_spin_fn();
+        const bool blocking  = wait.should_block(want_spin);
+        if (blocking) {
+            ++res.blocking_polls;
+        } else {
+            ++res.noblock_polls;
+        }
+
+        const int err = read_fn(blocking);
+        if (err == 0) {
+            on_packet_fn();
+            ++res.packets_read;
+            wait.reset_for_next_seq();
+            if (!all) {
+                break;
+            }
+            continue;
+        }
+
+        if (ggml_hexagon_is_retryable_read_err(err)) {
+            if (is_fatal_fn()) {
+                res.status = ggml_hexagon_poll_status::FATAL_SESSION;
+                return res;
+            }
+            const auto dec = wait.on_empty(want_spin, blocking, now_ms_fn);
+            if (dec.timed_out) {
+                res.status = ggml_hexagon_poll_status::TIMEOUT;
+                res.err    = static_cast<int>(GGML_HEXAGON_AEE_EEXPIRED);
+                return res;
+            }
+            continue;
+        }
+
+        res.status = ggml_hexagon_poll_status::READ_ERROR;
+        res.err    = err;
+        return res;
+    }
+
+    return res;
+}
+
+#endif // GGML_HEXAGON_WAIT_H

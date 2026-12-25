@@ -101,8 +101,12 @@ internal class ImageStackLifecycleCoordinator(
      * on the active native generation thread.
      */
     fun releaseImageEngine() {
-        if (isImageJobActive() || imageEngine?.isGenerating == true) {
-            CriticalLog.log("image", "release deferred: a draw is still running")
+        if (isImageJobActive() ||
+            imageEngine?.isGenerating == true ||
+            ImageLocalApiController.isRunning ||
+            ImageLocalApiController.isBusy
+        ) {
+            CriticalLog.log("image", "release deferred: a draw or Image API server is still running")
             pendingImageRelease = true
             return
         }
@@ -112,12 +116,13 @@ internal class ImageStackLifecycleCoordinator(
         isImageModelLoaded = false
         loadedImageModelId = null
         destroyed?.destroy()
+        ImageLocalApiController.syncLoadedModelState()
     }
 
     /** Runs a release that was deferred while a draw was in flight. */
     fun releaseImageEngineIfPending() {
         if (!pendingImageRelease) return
-        if (isImageJobActive() || imageEngine?.isGenerating == true) return
+        if (isImageJobActive() || imageEngine?.isGenerating == true || ImageLocalApiController.isBusy) return
         CriticalLog.log("image", "running the deferred engine release")
         releaseImageEngine()
     }
@@ -133,6 +138,7 @@ internal class ImageStackLifecycleCoordinator(
         }
         isImageModelLoaded = false
         loadedImageModelId = null
+        ImageLocalApiController.syncLoadedModelState()
     }
 
     /**
@@ -161,19 +167,21 @@ internal class ImageStackLifecycleCoordinator(
             }
         }
 
-        val engine = (imageEngine ?: ImageEngine.getInstance(ctx)).let {
-            if (it.isDestroyed) ImageEngine.getInstance(ctx).also { fresh -> imageEngine = fresh } else it
-        }
+        val engine = imageEngine?.takeUnless { it.isDestroyed } ?: ImageEngine.getInstance(ctx)
         imageEngine = engine
+        // A missing optional native bundle cannot be fixed by unloading chat.
+        if (!engine.awaitInitialized()) {
+            lastImagePreparationError = engine.lastError ?: activity.getString(R.string.image_load_failed)
+            return null
+        }
+        if (ImageLocalApiController.isBusy || engine.isGenerating || engine.state.value is ImageState.LoadingModel) {
+            CriticalLog.log("image", "prepareImageEngine aborted: Image Local API is actively using ImageEngine")
+            lastImagePreparationError = activity.getString(R.string.image_api_busy_interactive_conflict)
+            return null
+        }
         val inError = engine.state.value is ImageState.Error
-        val reusable = isEngineContextReusable(
-            isLoadedFlag = isImageModelLoaded,
-            loadedModelId = loadedImageModelId,
-            requestedModelId = imageModel.id,
-            engineIsLoaded = engine.isLoaded,
-            isInErrorState = inError,
-        )
-        if (reusable) return engine
+        val session = ImageModelSession.forModel(ctx, imageModel)
+        if (isImageModelLoaded && engine.canReuse(session)) return engine
         if (isImageModelLoaded && engine.isLoaded && loadedImageModelId == imageModel.id && inError) {
             CriticalLog.log("image", "previous draw left the context in an error state: reloading")
         }
@@ -181,12 +189,19 @@ internal class ImageStackLifecycleCoordinator(
         if (engine.isLoaded) {
             CriticalLog.log("image", "freeing the previous image context before a fresh load")
             engine.destroyIfLoaded()
+            ImageLocalApiController.syncLoadedModelState()
         }
         isImageModelLoaded = false
         loadedImageModelId = null
 
-        if (shouldUnloadChatModelFor(imageModel)) {
-            unloadChatModelForImage()
+        val canLoad = prepareChatForImage(
+            needsRelease = shouldUnloadChatModelFor(imageModel),
+            release = ::unloadChatModelForImage,
+            onReleased = onChatModelUnloadedForImage,
+        )
+        if (!canLoad) {
+            lastImagePreparationError = activity.getString(R.string.image_chat_release_failed)
+            return null
         }
 
         CriticalLog.log(
@@ -199,18 +214,13 @@ internal class ImageStackLifecycleCoordinator(
         engine.setProgressListener(loadToken, loadUi)
 
         val loadStart = SystemClock.elapsedRealtime()
+        ImageLocalApiController.beginInteractiveEngineSession()
         val ok = try {
             withContext(Dispatchers.IO) {
-                engine.loadModel(
-                    diffusionModelPath = LlamaEngine.modelPath(ctx, imageModel),
-                    llmPath = LlamaEngine.imageTextEncoderPath(ctx, imageModel),
-                    vaePath = LlamaEngine.imageVaePath(ctx, imageModel),
-                    tokenizerPath = LlamaEngine.imageTokenizerPath(ctx, imageModel),
-                    nThreads = 0,
-                    backend = "diffusion=HTP0,te=HTP0,vae=HTP0",
-                )
+                engine.loadModel(session)
             }
         } finally {
+            ImageLocalApiController.endInteractiveEngineSession()
             engine.setProgressListener(loadToken, null)
             loadUi.stop()
         }
@@ -222,9 +232,11 @@ internal class ImageStackLifecycleCoordinator(
         if (ok) {
             isImageModelLoaded = true
             loadedImageModelId = imageModel.id
+            ImageLocalApiController.syncLoadedModelState()
         } else {
             Log.e(TAG, "Image model load failed: ${engine.lastError}")
-            lastImagePreparationError = engine.lastError ?: activity.getString(R.string.image_load_failed)
+            val appError = AppErrorFormatter.classifyImageGenError(engine.lastError, isInit = true)
+            lastImagePreparationError = AppErrorFormatter.format(activity, appError, includeDetail = true)
         }
         return if (ok) engine else null
     }
@@ -318,21 +330,14 @@ internal class ImageStackLifecycleCoordinator(
         return computeImageStackBytes(onDisk, imageModel.installedBytes)
     }
 
-    private suspend fun unloadChatModelForImage() {
+    private suspend fun unloadChatModelForImage(): Boolean {
         val before = nativeHeapMb()
         Log.i(TAG, "Unloading the chat model for the image stack (native heap $before MB)")
         CriticalLog.log("image", "unload chat model: native heap before = $before MB")
-        try {
-            val llama = llamaEngineProvider()
-            llama.cancelGeneration()
-            llama.unloadModel()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to unload the chat model for the image stack", e)
-            CriticalLog.log("image", "unload FAILED: ${e.javaClass.simpleName}: ${e.message}")
+        if (!ChatModelRelease.forImage(llamaEngineProvider(), cancelGenerationFirst = true)) {
+            CriticalLog.log("image", "Chat model release not confirmed; skipping image load")
+            return false
         }
-        onChatModelUnloadedForImage()
         try {
             System.gc()
             Runtime.getRuntime().gc()
@@ -341,6 +346,7 @@ internal class ImageStackLifecycleCoordinator(
         val after = nativeHeapMb()
         Log.i(TAG, "Chat model unloaded: native heap $before -> $after MB")
         CriticalLog.log("image", "unload chat model: native heap after = $after MB")
+        return true
     }
 
     fun pruneUnusedImages() {
@@ -357,21 +363,21 @@ internal class ImageStackLifecycleCoordinator(
     enum class DownloadOutcome { Progress, Done, Paused, Aborted }
 
     companion object {
+        internal suspend fun prepareChatForImage(
+            needsRelease: Boolean,
+            release: suspend () -> Boolean,
+            onReleased: () -> Unit,
+        ): Boolean {
+            if (!needsRelease) return true
+            if (!release()) return false
+            onReleased()
+            return true
+        }
+
         private const val TAG = "ImageStackLifecycle"
         internal const val PRUNE_GRACE_MS = 5 * 60_000L
 
         internal fun nativeHeapMb(): Long = Debug.getNativeHeapAllocatedSize() / (1024 * 1024)
-
-        internal fun isEngineContextReusable(
-            isLoadedFlag: Boolean,
-            loadedModelId: String?,
-            requestedModelId: String,
-            engineIsLoaded: Boolean,
-            isInErrorState: Boolean,
-        ): Boolean = isLoadedFlag &&
-            loadedModelId == requestedModelId &&
-            engineIsLoaded &&
-            !isInErrorState
 
         internal fun computeImageStackBytes(onDiskBytes: Long, fallbackInstalledBytes: Long): Long {
             val total = if (onDiskBytes > 0L) onDiskBytes else fallbackInstalledBytes

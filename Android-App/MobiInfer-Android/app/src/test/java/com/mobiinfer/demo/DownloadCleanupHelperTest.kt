@@ -13,6 +13,26 @@ import java.nio.file.Files
 
 class DownloadCleanupHelperTest {
 
+    @Test
+    fun failureNotificationUsesOnlyLocalizedCopyAndDetailsExcludeSensitiveInput() {
+        val generic = "下载失败，请稍后重试"
+        val secret = "https://example.invalid/model?token=private /data/user/0/local Authorization: Bearer secret"
+        val cases = listOf(
+            IOException("HTTP 403 $secret") to "HTTP 403",
+            RuntimeException("mirror returned 403 for $secret") to "HTTP 403",
+            RuntimeException("mirror returned 200 for $secret") to "RuntimeException",
+            IOException("ENOSPC $secret") to "Storage full",
+            IOException("MD5 $secret") to "MD5",
+            IOException("SHA-256 $secret") to "SHA-256",
+            IOException(secret) to "IOException",
+        )
+        for ((error, expected) in cases) {
+            val failure = DownloadCleanupHelper.failureText(error, generic, "Storage full")
+            assertEquals(generic, failure.notification)
+            assertEquals(expected, failure.detail)
+        }
+    }
+
     @get:Rule
     val tempFolder = TemporaryFolder()
 

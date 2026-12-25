@@ -94,6 +94,9 @@ class ModelPrefsStoreTest {
         assertEquals("minicpm47_memory_budget_reload_pending", ModelPrefsStore.KEY_RUNTIME_RELOAD)
         assertEquals("context_size_tokens", ModelPrefsStore.KEY_CONTEXT_SIZE)
         assertEquals("moe_elastic_resize_enabled", ModelPrefsStore.KEY_ELASTIC_RESIZE)
+        assertEquals("xiaomi_elastic_default_v1_migrated", ModelPrefsStore.KEY_XIAOMI_ELASTIC_DEFAULT_MIGRATED)
+        assertEquals("xiaomi_npu_mmap_notice_shown", ModelPrefsStore.KEY_XIAOMI_NPU_MMAP_NOTICE_SHOWN)
+        assertEquals("legacy_snapdragon_compat_notice_shown", ModelPrefsStore.KEY_LEGACY_SNAPDRAGON_NOTICE_SHOWN)
         assertEquals("htp_dma_pacing_foreground_enabled", ModelPrefsStore.KEY_DMA_PACING)
         assertEquals("selected_model_id", ModelPrefsStore.KEY_SELECTED_MODEL)
         assertEquals("default_model_applied_id", ModelPrefsStore.KEY_DEFAULT_MODEL_APPLIED)
@@ -131,6 +134,130 @@ class ModelPrefsStoreTest {
         ModelPrefsStore.setElasticResizeEnabled(prefs, false)
         ModelPrefsStore.seedDeviceDefaults(prefs, "SM8850", 16L shl 30)
         assertFalse(ModelPrefsStore.isElasticResizeEnabled(prefs))
+    }
+
+    @Test
+    fun xiaomiFamilyDevicesDefaultElasticResizeOffAndMigrateOnce() {
+        for ((mfr, brand) in listOf(
+            "Xiaomi" to "Xiaomi",
+            "Xiaomi" to "Redmi",
+            "Xiaomi" to "POCO",
+            "blackshark" to "BlackShark",
+            "  XIAOMI " to "redmi",
+        )) {
+            assertTrue("Expected Xiaomi match for $mfr/$brand", ModelPrefsStore.isXiaomiDevice(mfr, brand))
+            assertFalse(ModelPrefsStore.defaultElasticResizeEnabled(mfr, brand))
+            val fresh = FakeSharedPreferences()
+            assertFalse(ModelPrefsStore.isElasticResizeEnabled(fresh, mfr, brand))
+        }
+
+        for ((mfr, brand) in listOf(
+            "OnePlus" to "OnePlus",
+            "vivo" to "vivo",
+            "nubia" to "nubia",
+            "samsung" to "samsung",
+            "OPPO" to "OPPO",
+            "Google" to "google",
+            "" to "",
+        )) {
+            assertFalse("Unexpected Xiaomi match for $mfr/$brand", ModelPrefsStore.isXiaomiDevice(mfr, brand))
+            assertTrue(ModelPrefsStore.defaultElasticResizeEnabled(mfr, brand))
+        }
+
+        // Fresh Xiaomi SM8850 16GB still gets the 11200 MB budget, with elastic disabled.
+        val xiaomiFresh = FakeSharedPreferences()
+        ModelPrefsStore.seedDeviceDefaults(xiaomiFresh, "SM8850", 16L shl 30, "Xiaomi", "Xiaomi")
+        assertEquals(11200, ModelPrefsStore.getMemoryBudgetMb(xiaomiFresh, 12800))
+        assertFalse(ModelPrefsStore.isElasticResizeEnabled(xiaomiFresh, "Xiaomi", "Xiaomi"))
+        assertEquals(11200, ModelPrefsStore.getEffectiveMemoryBudgetMb(xiaomiFresh, 12800, "Xiaomi", "Xiaomi"))
+
+        // Fresh Xiaomi non-SM8850 without stored key uses manual budget and does not mark reload on false.
+        val xiaomiNoKey = FakeSharedPreferences()
+        assertFalse(ModelPrefsStore.isElasticResizeEnabled(xiaomiNoKey, "Xiaomi", "POCO"))
+        assertEquals(10200, ModelPrefsStore.getEffectiveMemoryBudgetMb(xiaomiNoKey, 12800, "Xiaomi", "POCO"))
+        ModelPrefsStore.consumeRuntimeReloadPending(xiaomiNoKey)
+        ModelPrefsStore.setElasticResizeEnabled(xiaomiNoKey, false, "Xiaomi", "POCO")
+        assertFalse(ModelPrefsStore.consumeRuntimeReloadPending(xiaomiNoKey))
+
+        // Existing Xiaomi user upgrading from a release with elastic=true is migrated off once.
+        val xiaomiUpgrade = FakeSharedPreferences()
+        xiaomiUpgrade.data[ModelPrefsStore.KEY_ELASTIC_RESIZE] = true
+        ModelPrefsStore.migrateXiaomiElasticDefaultIfNeeded(xiaomiUpgrade, "Xiaomi", "Redmi")
+        assertFalse(ModelPrefsStore.isElasticResizeEnabled(xiaomiUpgrade, "Xiaomi", "Redmi"))
+        assertEquals(true, xiaomiUpgrade.data[ModelPrefsStore.KEY_XIAOMI_ELASTIC_DEFAULT_MIGRATED])
+
+        // Manual opt-in after migration is preserved across subsequent launches and switches to elastic ceiling.
+        ModelPrefsStore.setElasticResizeEnabled(xiaomiUpgrade, true, "Xiaomi", "Redmi")
+        assertTrue(ModelPrefsStore.consumeRuntimeReloadPending(xiaomiUpgrade))
+        ModelPrefsStore.migrateXiaomiElasticDefaultIfNeeded(xiaomiUpgrade, "Xiaomi", "Redmi")
+        assertTrue(ModelPrefsStore.isElasticResizeEnabled(xiaomiUpgrade, "Xiaomi", "Redmi"))
+        assertEquals(12800, ModelPrefsStore.getEffectiveMemoryBudgetMb(xiaomiUpgrade, 12800, "Xiaomi", "Redmi"))
+
+        // Non-Xiaomi devices are untouched by the migration helper.
+        val nonXiaomi = FakeSharedPreferences()
+        nonXiaomi.data[ModelPrefsStore.KEY_ELASTIC_RESIZE] = true
+        ModelPrefsStore.migrateXiaomiElasticDefaultIfNeeded(nonXiaomi, "OnePlus", "OnePlus")
+        assertTrue(ModelPrefsStore.isElasticResizeEnabled(nonXiaomi, "OnePlus", "OnePlus"))
+        assertFalse(nonXiaomi.data.containsKey(ModelPrefsStore.KEY_XIAOMI_ELASTIC_DEFAULT_MIGRATED))
+    }
+
+    @Test
+    fun xiaomiFirstLaunchNpuMmapNoticeShowsOnceOnlyOnXiaomiFamily() {
+        val xiaomi = FakeSharedPreferences()
+        assertTrue(ModelPrefsStore.shouldShowXiaomiNpuMmapNotice(xiaomi, "Xiaomi", "Xiaomi"))
+        assertTrue(ModelPrefsStore.shouldShowXiaomiNpuMmapNotice(xiaomi, "Xiaomi", "Redmi"))
+        assertTrue(ModelPrefsStore.shouldShowXiaomiNpuMmapNotice(xiaomi, "Xiaomi", "POCO"))
+        assertTrue(ModelPrefsStore.shouldShowXiaomiNpuMmapNotice(xiaomi, "blackshark", "BlackShark"))
+
+        ModelPrefsStore.markXiaomiNpuMmapNoticeShown(xiaomi)
+        assertFalse(ModelPrefsStore.shouldShowXiaomiNpuMmapNotice(xiaomi, "Xiaomi", "Xiaomi"))
+        assertFalse(ModelPrefsStore.shouldShowXiaomiNpuMmapNotice(xiaomi, "Xiaomi", "Redmi"))
+
+        val nonXiaomi = FakeSharedPreferences()
+        assertFalse(ModelPrefsStore.shouldShowXiaomiNpuMmapNotice(nonXiaomi, "OnePlus", "OnePlus"))
+        assertFalse(ModelPrefsStore.shouldShowXiaomiNpuMmapNotice(nonXiaomi, "vivo", "vivo"))
+        assertFalse(ModelPrefsStore.shouldShowXiaomiNpuMmapNotice(nonXiaomi, "nubia", "nubia"))
+        assertFalse(ModelPrefsStore.shouldShowXiaomiNpuMmapNotice(nonXiaomi, "", ""))
+    }
+
+    @Test
+    fun legacySnapdragonNoticeDetectsGen1ToGen3OnlyAndShowsOnce() {
+        val expected = listOf(
+            "SM8450" to ModelPrefsStore.LegacySnapdragonChip.SD_8_GEN_1,
+            "sm8450-ab" to ModelPrefsStore.LegacySnapdragonChip.SD_8_GEN_1,
+            "SM8475" to ModelPrefsStore.LegacySnapdragonChip.SD_8_PLUS_GEN_1,
+            "SM8475P" to ModelPrefsStore.LegacySnapdragonChip.SD_8_PLUS_GEN_1,
+            "SM8550" to ModelPrefsStore.LegacySnapdragonChip.SD_8_GEN_2,
+            "QTI SM8550-AC" to ModelPrefsStore.LegacySnapdragonChip.SD_8_GEN_2,
+            "SM8635" to ModelPrefsStore.LegacySnapdragonChip.SD_8S_GEN_3,
+            "SM8650" to ModelPrefsStore.LegacySnapdragonChip.SD_8_GEN_3,
+            "SM8650-QRD" to ModelPrefsStore.LegacySnapdragonChip.SD_8_GEN_3,
+        )
+        for ((soc, chip) in expected) {
+            assertEquals("Expected $chip for $soc", chip, ModelPrefsStore.detectLegacySnapdragonChip(soc))
+            val fresh = FakeSharedPreferences()
+            assertTrue("Should show notice on $soc", ModelPrefsStore.shouldShowLegacySnapdragonNotice(fresh, soc))
+            ModelPrefsStore.markLegacySnapdragonNoticeShown(fresh)
+            assertFalse("Should not reshow after ack on $soc", ModelPrefsStore.shouldShowLegacySnapdragonNotice(fresh, soc))
+        }
+
+        for (soc in listOf(
+            "SM8750",
+            "SM8750-AB",
+            "SM8850",
+            "SM8975",
+            "SM85500",
+            "XSM8650",
+            "MT6991",
+            "Exynos 2400",
+            "Tensor G4",
+            "",
+            "   ",
+        )) {
+            assertEquals("Unexpected legacy match for $soc", null, ModelPrefsStore.detectLegacySnapdragonChip(soc))
+            val fresh = FakeSharedPreferences()
+            assertFalse("Should not show notice on $soc", ModelPrefsStore.shouldShowLegacySnapdragonNotice(fresh, soc))
+        }
     }
 
     @Test
@@ -629,5 +756,104 @@ class ModelPrefsStoreTest {
         assertEquals(true, prefs.data["residual_adapter_enabled_minicpm-v-4_7"])
         assertTrue(ModelPrefsStore.isResidualAdapterEnabled(prefs, "q2k-full"))
         assertFalse(ModelPrefsStore.isResidualAdapterEnabled(prefs, "minicpm5-15b-a2.5b-q40"))
+    }
+
+    @Test
+    fun imageApiPortDefaultsValidationAndCollisionGuard() {
+        assertEquals("image_api_port", ModelPrefsStore.KEY_IMAGE_API_PORT)
+        assertEquals("image_api_lan_enabled", ModelPrefsStore.KEY_IMAGE_API_LAN_ENABLED)
+        assertEquals(8081, ModelPrefsStore.DEFAULT_IMAGE_API_PORT)
+
+        val prefs = FakeSharedPreferences()
+        // Defaults to 8081 (LLM defaults to 8080) and loopback-only (LAN disabled).
+        assertEquals(8081, ModelPrefsStore.getImageApiPort(prefs))
+        assertFalse(ModelPrefsStore.isImageApiLanEnabled(prefs))
+
+        // Valid custom port persists cleanly.
+        assertTrue(ModelPrefsStore.setImageApiPort(prefs, 9091))
+        assertEquals(9091, ModelPrefsStore.getImageApiPort(prefs))
+
+        // Out-of-range ports rejected without overwriting stored port.
+        assertFalse(ModelPrefsStore.setImageApiPort(prefs, 80))
+        assertFalse(ModelPrefsStore.setImageApiPort(prefs, 1023))
+        assertFalse(ModelPrefsStore.setImageApiPort(prefs, 65536))
+        assertEquals(9091, ModelPrefsStore.getImageApiPort(prefs))
+
+        // Collision with configured LLM API port (8080) or active LLM port rejected.
+        assertFalse(ModelPrefsStore.setImageApiPort(prefs, 8080))
+        assertFalse(ModelPrefsStore.setImageApiPort(prefs, 9092, activeLlmPort = 9092))
+        assertEquals(9091, ModelPrefsStore.getImageApiPort(prefs))
+
+        // If LLM port is moved to 8081, unset Image API port avoids colliding automatically.
+        val collidingPrefs = FakeSharedPreferences()
+        assertTrue(ModelPrefsStore.setLocalApiPort(collidingPrefs, 8081))
+        assertEquals(8082, ModelPrefsStore.getImageApiPort(collidingPrefs))
+
+        // validateImageApiPort reports exact validation outcomes.
+        val blankOk = ModelPrefsStore.validateImageApiPort("", llmApiPort = 8080)
+        assertEquals(8081, blankOk.port)
+        assertEquals(ModelPrefsStore.ImageApiPortValidation.VALID, blankOk.status)
+
+        val blankCollision = ModelPrefsStore.validateImageApiPort("   ", llmApiPort = 8081)
+        assertEquals(null, blankCollision.port)
+        assertEquals(ModelPrefsStore.ImageApiPortValidation.COLLIDES_WITH_LLM, blankCollision.status)
+
+        val explicitCollision = ModelPrefsStore.validateImageApiPort("8080", llmApiPort = 8080)
+        assertEquals(null, explicitCollision.port)
+        assertEquals(ModelPrefsStore.ImageApiPortValidation.COLLIDES_WITH_LLM, explicitCollision.status)
+
+        val badRange = ModelPrefsStore.validateImageApiPort("70000", llmApiPort = 8080)
+        assertEquals(null, badRange.port)
+        assertEquals(ModelPrefsStore.ImageApiPortValidation.INVALID_RANGE, badRange.status)
+
+        val nonNumeric = ModelPrefsStore.validateImageApiPort("abc", llmApiPort = 8080)
+        assertEquals(null, nonNumeric.port)
+        assertEquals(ModelPrefsStore.ImageApiPortValidation.INVALID_RANGE, nonNumeric.status)
+
+        // LAN toggle persists independently from LLM LAN toggle.
+        ModelPrefsStore.setImageApiLanEnabled(prefs, true)
+        assertTrue(ModelPrefsStore.isImageApiLanEnabled(prefs))
+        assertFalse(ModelPrefsStore.isLocalApiLanEnabled(prefs))
+
+        // Bidirectional LLM -> Image port collision guard.
+        assertEquals(8081, ModelPrefsStore.llmPortConflictsWithImageApi(8081, configuredImagePort = 8081, runningImagePort = 0))
+        assertEquals(9095, ModelPrefsStore.llmPortConflictsWithImageApi(9095, configuredImagePort = 8081, runningImagePort = 9095))
+        assertEquals(null, ModelPrefsStore.llmPortConflictsWithImageApi(8080, configuredImagePort = 8081, runningImagePort = 9095))
+    }
+
+    @Test
+    fun visionResolutionPresetDefaultsHighResPersistsLiveAndFallsBackSafely() {
+        val prefs = FakeSharedPreferences()
+        assertEquals("vision_resolution_max_tokens", ModelPrefsStore.KEY_VISION_RESOLUTION_MAX_TOKENS)
+        assertEquals(1024, ModelPrefsStore.DEFAULT_VISION_RESOLUTION_MAX_TOKENS)
+
+        // Fresh install defaults to High-Res (1024) so existing accuracy/grounding never regresses.
+        assertEquals(VisionResolutionPreset.HIGH_RES, ModelPrefsStore.getVisionResolutionPreset(prefs))
+
+        // Switching across presets persists exact maxTokens and never flags runtime model reload.
+        assertEquals(
+            VisionResolutionPreset.BALANCED,
+            ModelPrefsStore.setVisionResolutionPreset(prefs, VisionResolutionPreset.BALANCED)
+        )
+        assertEquals(512, prefs.getInt(ModelPrefsStore.KEY_VISION_RESOLUTION_MAX_TOKENS, -1))
+        assertEquals(VisionResolutionPreset.BALANCED, ModelPrefsStore.getVisionResolutionPreset(prefs))
+        assertFalse(
+            "Vision resolution updates live and must not mark runtime reload",
+            ModelPrefsStore.consumeRuntimeReloadPending(prefs)
+        )
+
+        assertEquals(
+            VisionResolutionPreset.FAST,
+            ModelPrefsStore.setVisionResolutionPreset(prefs, VisionResolutionPreset.FAST)
+        )
+        assertEquals(256, prefs.getInt(ModelPrefsStore.KEY_VISION_RESOLUTION_MAX_TOKENS, -1))
+        assertEquals(VisionResolutionPreset.FAST, ModelPrefsStore.getVisionResolutionPreset(prefs))
+
+        // Unknown / corrupted stored values fall back cleanly to default HIGH_RES (1024).
+        prefs.edit().putInt(ModelPrefsStore.KEY_VISION_RESOLUTION_MAX_TOKENS, 999).apply()
+        assertEquals(VisionResolutionPreset.HIGH_RES, ModelPrefsStore.getVisionResolutionPreset(prefs))
+
+        prefs.edit().putString(ModelPrefsStore.KEY_VISION_RESOLUTION_MAX_TOKENS, "corrupt").apply()
+        assertEquals(VisionResolutionPreset.HIGH_RES, ModelPrefsStore.getVisionResolutionPreset(prefs))
     }
 }

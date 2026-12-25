@@ -8,6 +8,7 @@
 #include "server-http.h"
 #include "server-task.h"
 #include "server-queue.h"
+#include "server-dflash-swa.h"
 #include "server-runtime-config.h"
 #include "server-thermal-guard.h"
 #include "q4-rs-probe.h"
@@ -18,6 +19,7 @@
 #include "common.h"
 #include "fit.h"
 #include "llama.h"
+#include "gguf.h"
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -126,8 +128,16 @@ struct server_slot {
     slot_state state = SLOT_STATE_IDLE;
 
     server_prompt prompt;
+    // Whether the slot's current KV/prompt state was produced by a task with
+    // `cache_prompt == true` (or loaded from `prompt_cache`). When false, the
+    // slot MUST NOT be serialized into `server_prompt_cache` on slot reuse or
+    // idle eviction.
+    bool prompt_cacheable = false;
 
     void prompt_save(server_prompt_cache & prompt_cache) const {
+        if (!prompt_cacheable) {
+            return;
+        }
         GGML_ASSERT(prompt.data.size() == 0);
 
         const size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
@@ -154,6 +164,7 @@ struct server_slot {
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
         } else {
+            prompt_cacheable           = true;
             kv_snapshot_saved_tokens   = 0;
             kv_snapshot_prefix_pending = false;
         }
@@ -175,6 +186,7 @@ struct server_slot {
 
         prompt.tokens.clear();
         prompt.checkpoints.clear();
+        prompt_cacheable           = false;
         kv_snapshot_saved_tokens   = 0;
         kv_snapshot_prefix_pending = false;
     }
@@ -241,6 +253,7 @@ struct server_slot {
         n_draft_total = 0;
         n_draft_accepted = 0;
         q4_recompute_pending = false;
+        i_batch = -1;
 
         task_prev = std::move(task);
         task.reset();
@@ -842,15 +855,153 @@ private:
             ctx_tgt, model_id, params_base.cache_type_k, params_base.cache_type_v);
     }
 
+    llama_kv_snapshot_context_spec build_kv_snapshot_draft_spec() const {
+        if (!ctx_dft) {
+            return {};
+        }
+        std::string model_id = (!params_base.speculative.draft.mparams.path.empty()
+                ? params_base.speculative.draft.mparams.path
+                : params_base.model.path) +
+            (params_base.kv_paged ? "|paged=1" : "|paged=0") +
+            "|ctx_type=" + std::to_string((int) dft_ctx_type) +
+            "|swa=" + std::to_string(dft_n_swa_active) +
+            "|all_swa=" + std::to_string(dft_all_swa) +
+            "|sink=" + std::to_string(dft_swa_sink) +
+            (dft_swa_full ? "|swa_full=1" : "|swa_full=0");
+        return llama_kv_snapshot_store::make_spec(
+            ctx_dft.get(), model_id,
+            dft_type_k,
+            dft_type_v);
+    }
+
+    bool draft_requires_kv_snapshot(size_t n_tokens) const {
+        if (!ctx_dft) {
+            return false;
+        }
+        const bool feature_conditioned = std::any_of(
+            params_base.speculative.types.begin(),
+            params_base.speculative.types.end(),
+            [](common_speculative_type t) {
+                return t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
+                       t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK ||
+                       t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3 ||
+                       t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+            });
+        if (!feature_conditioned) {
+            return false;
+        }
+        int32_t safe_ctx = (int32_t) llama_n_ctx_seq(ctx_dft.get());
+        if (const llama_model * dft_model = llama_get_model(ctx_dft.get())) {
+            const int32_t n_ctx_train = (int32_t) llama_model_n_ctx_train(dft_model);
+            if (n_ctx_train > 0 && n_ctx_train < safe_ctx) {
+                safe_ctx = n_ctx_train;
+            }
+        }
+        if (const int32_t v = common_runtime_config::draft_max_ctx_from_env(); v > 0 && v < safe_ctx) {
+            safe_ctx = v;
+        }
+        const uint32_t block_need = (uint32_t) std::max<int32_t>(1, params_base.speculative.draft.n_max) + 1u;
+        return safe_ctx > (int32_t) block_need && (n_tokens + block_need) <= (size_t) safe_ctx;
+    }
+
+    bool draft_state_ready_for_snapshot(const server_slot & slot, size_t n_tokens) const {
+        if (!ctx_dft || n_tokens == 0) {
+            return false;
+        }
+        const llama_memory_t dft_mem = llama_get_memory(ctx_dft.get());
+        if (!dft_mem) {
+            return false;
+        }
+        const llama_pos dft_pos_min = llama_memory_seq_pos_min(dft_mem, slot.id);
+        const llama_pos dft_pos_max = llama_memory_seq_pos_max(dft_mem, slot.id);
+        if (dft_pos_min < 0 || dft_pos_max < 0) {
+            return false;
+        }
+        const bool is_eagle3 = std::any_of(
+            params_base.speculative.types.begin(),
+            params_base.speculative.types.end(),
+            [](common_speculative_type t) {
+                return t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3;
+            });
+        // Always verify both upper and lower KV bounds (even for draft-simple) so holey or
+        // partially-filled draft caches are never persisted as valid paired snapshots.
+        const bool pos_max_ok = is_eagle3
+            ? (dft_pos_max + 1 == (llama_pos) n_tokens ||
+               (n_tokens >= 2u && dft_pos_max + 2 == (llama_pos) n_tokens))
+            : (dft_pos_max + 1 == (llama_pos) n_tokens);
+        if (!pos_max_ok) {
+            return false;
+        }
+        if (dft_n_swa_active == 0) {
+            return dft_pos_min == 0;
+        }
+        // Active SWA draft (all-SWA or interleaved):
+        // - With attention sinks, sink positions [0..dft_swa_sink-1] stay pinned so pos_min == 0.
+        // - Without sinks, the active SWA window must cover [max(0, pos_max + 1 - dft_n_swa_active)..pos_max].
+        if (dft_swa_sink > 0) {
+            return dft_pos_min == 0;
+        }
+        const llama_pos max_allowed_pos_min = std::max<llama_pos>(0, (dft_pos_max + 1) - dft_n_swa_active);
+        return dft_pos_min <= max_allowed_pos_min;
+    }
+
     bool is_checkpoint_usable(
             const common_prompt_checkpoint & cur,
             llama_pos                        pos_next,
             llama_pos                        pos_min_thold,
             bool                             allow_exact_tail) const {
+        if (n_swa > 0 && n_swa_sink > 0) {
+            return server_swa_sink_checkpoint_usable(cur.pos_min, cur.pos_max, pos_next, n_swa, n_swa_sink);
+        }
         if (allow_exact_tail && n_swa == 0) {
             return cur.pos_min <= pos_min_thold && cur.pos_max < pos_next;
         }
         return cur.pos_min < pos_min_thold || cur.pos_min == 0;
+    }
+
+    // Compute the lossless all-SWA DFlash2 prompt-prefix skip plan for `slot` when active.
+    // Returns an empty plan (`!has_skip_gap()`) when `dflash_swa_skip` is disabled, multiple
+    // slots are active, the draft is not all-SWA DFlash non-A4, or the prompt fits in `dft_all_swa`.
+    server_dflash_swa_plan compute_slot_dflash_swa_plan(const server_slot & slot) const {
+        server_dflash_swa_plan plan;
+        if (!runtime_cfg.dflash_swa_skip || dft_all_swa <= 0 || !dft_is_dflash_non_a4 ||
+            !spec || !ctx_dft) {
+            return plan;
+        }
+        int n_non_idle = 0;
+        for (const auto & s : slots) {
+            if (s.state != SLOT_STATE_IDLE) {
+                ++n_non_idle;
+            }
+        }
+        if (n_non_idle != 1 ||
+            (slot.state != SLOT_STATE_PROCESSING_PROMPT && slot.state != SLOT_STATE_DONE_PROMPT) ||
+            slot.task == nullptr ||
+            slot.task->type != SERVER_TASK_TYPE_COMPLETION ||
+            slot.prompt.tokens.has_mtmd ||
+            slot.task->tokens.has_mtmd ||
+            (int32_t) slot.task->n_tokens() <= dft_all_swa) {
+            return plan;
+        }
+
+        llama_pos earliest_query_pos = (llama_pos) slot.task->n_tokens();
+        llama_pos extra_margin = 0;
+        if (params_base.n_ctx_checkpoints > 0) {
+            const int32_t batch_tgt  = (int32_t) llama_n_batch(ctx_tgt);
+            const int32_t ubatch_tgt = (int32_t) llama_n_ubatch(ctx_tgt);
+            const bool has_penultimate_ckpt =
+                params_base.moe_experts.empty() || params_base.n_ctx_checkpoints > 1;
+            const llama_pos tail_margin = (llama_pos) (batch_tgt + (has_penultimate_ckpt ? ubatch_tgt : 0));
+            earliest_query_pos = std::max<llama_pos>(0, earliest_query_pos - tail_margin);
+            extra_margin = 1;
+            if (slot.task->params.cache_prompt &&
+                slot.task->params.n_before_user > 0 &&
+                (params_base.n_ctx_checkpoints > 1 || n_swa > 0)) {
+                earliest_query_pos = std::min<llama_pos>(
+                    earliest_query_pos, (llama_pos) slot.task->params.n_before_user);
+            }
+        }
+        return server_dflash_swa_make_plan(earliest_query_pos, dft_all_swa, dft_swa_sink, extra_margin);
     }
 
     // Compute how many prefix tokens of input_tokens can actually be reused from
@@ -873,7 +1024,8 @@ private:
         }
 
         const llama_pos pos_next      = slot.prompt.tokens.pos_next(raw_lcp);
-        const llama_pos pos_min_thold = std::max<llama_pos>(0, pos_next - n_swa - 1);
+        const llama_pos n_swa_local   = n_swa > n_swa_sink ? (n_swa - n_swa_sink) : n_swa;
+        const llama_pos pos_min_thold = std::max<llama_pos>(0, pos_next - n_swa_local - 1);
         const llama_pos pos_max       = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
 
         const bool exact_recr_tail =
@@ -884,7 +1036,9 @@ private:
             pos_min == pos_next - 1 &&
             pos_max == pos_next - 1;
 
-        if (pos_min < pos_min_thold || exact_recr_tail) {
+        const bool need_ckpt_or_reset = server_swa_sink_needs_ckpt_or_reset(
+            pos_min, pos_max, pos_next, n_swa, n_swa_sink);
+        if (!need_ckpt_or_reset || exact_recr_tail) {
             return raw_lcp;
         }
 
@@ -930,6 +1084,11 @@ private:
 
         const auto spec = build_kv_snapshot_spec();
         const std::string want_spec_hash = llama_kv_snapshot_store::compute_spec_hash(spec);
+        const bool has_dft_ctx = (ctx_dft != nullptr);
+        const auto dft_spec = has_dft_ctx ? build_kv_snapshot_draft_spec() : llama_kv_snapshot_context_spec{};
+        const std::string want_dft_spec_hash = has_dft_ctx
+            ? llama_kv_snapshot_store::compute_spec_hash(dft_spec)
+            : std::string();
         auto entries = snap_store->list_entries();
         if (entries.empty()) {
             return false;
@@ -945,6 +1104,7 @@ private:
             });
 
         const bool require_strict_prefix = (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART);
+        const bool require_dft = draft_requires_kv_snapshot(raw_prompt.size());
 
         for (const auto & e : entries) {
             if (e.spec_hash != want_spec_hash ||
@@ -959,6 +1119,14 @@ private:
             if (require_strict_prefix ? (e.n_tokens >= raw_prompt.size()) : (e.n_tokens > raw_prompt.size())) {
                 continue;
             }
+            if (require_dft &&
+                (!e.has_draft() ||
+                 e.dft_spec_hash != want_dft_spec_hash ||
+                 e.dft_n_ctx     != dft_spec.n_ctx ||
+                 e.dft_type_k    != dft_spec.type_k ||
+                 e.dft_type_v    != dft_spec.type_v)) {
+                continue;
+            }
             const std::string cand_key = llama_kv_snapshot_store::compute_key(spec, raw_prompt.data(), e.n_tokens);
             if (cand_key != e.key) {
                 continue;
@@ -967,29 +1135,31 @@ private:
             if (!ensure_kv_resident_for_server("kv_snapshot_restore")) {
                 return false;
             }
-            // Clear draft context eagerly (not part of target snapshot), while letting
-            // load_session_snapshot() replace ctx_tgt's slot.id in-place without tearing
-            // down and reallocating already-sized paged KV buffers.
-            if (ctx_dft) {
-                if (slots.size() == 1) {
-                    llama_memory_clear(llama_get_memory(ctx_dft.get()), true);
-                } else {
-                    common_context_seq_rm(ctx_dft.get(), slot.id, -1, -1);
-                }
-            }
 
             const int64_t t0 = ggml_time_us();
             std::vector<llama_token> loaded_tokens;
+            bool dft_restored = false;
             if (snap_store->load_session_snapshot(
-                    ctx_tgt, slot.id, e.key, spec, &loaded_tokens, raw_prompt.data(), e.n_tokens)) {
+                    ctx_tgt, slot.id, e.key, spec, &loaded_tokens, raw_prompt.data(), e.n_tokens,
+                    has_dft_ctx ? ctx_dft.get() : nullptr,
+                    has_dft_ctx ? &dft_spec : nullptr,
+                    require_dft,
+                    &dft_restored)) {
+                if (has_dft_ctx && !dft_restored) {
+                    if (slots.size() == 1) {
+                        llama_memory_clear(llama_get_memory(ctx_dft.get()), true);
+                    } else {
+                        common_context_seq_rm(ctx_dft.get(), slot.id, -1, -1);
+                    }
+                }
                 slot.prompt.tokens.clear();
                 slot.prompt.checkpoints.clear();
                 slot.spec_ckpt.clear();
                 slot.prompt.tokens.insert(loaded_tokens);
                 slot.kv_snapshot_saved_tokens = loaded_tokens.size();
                 const double load_ms = (ggml_time_us() - t0) / 1000.0;
-                LOG_INF("[kv-snapshot] HIT restored %zu tokens in %.1f ms (key=%.12s)\n",
-                        loaded_tokens.size(), load_ms, e.key.c_str());
+                LOG_INF("[kv-snapshot] HIT restored %zu tokens in %.1f ms (key=%.12s, draft=%d)\n",
+                        loaded_tokens.size(), load_ms, e.key.c_str(), dft_restored ? 1 : 0);
                 return true;
             }
 
@@ -1000,7 +1170,11 @@ private:
                 common_context_seq_rm(ctx_tgt, slot.id, -1, -1);
             }
             if (ctx_dft) {
-                common_context_seq_rm(ctx_dft.get(), slot.id, -1, -1);
+                if (slots.size() == 1) {
+                    llama_memory_clear(llama_get_memory(ctx_dft.get()), true);
+                } else {
+                    common_context_seq_rm(ctx_dft.get(), slot.id, -1, -1);
+                }
             }
             slot.prompt.tokens.clear();
             slot.prompt.checkpoints.clear();
@@ -1079,8 +1253,14 @@ private:
             return;
         }
         const auto spec = build_kv_snapshot_spec();
+        const bool require_dft = draft_requires_kv_snapshot((size_t) n_prefix);
+        const bool save_dft    = draft_state_ready_for_snapshot(slot, (size_t) n_prefix);
+        if (require_dft && !save_dft) {
+            return;
+        }
+        const auto dft_spec = save_dft ? build_kv_snapshot_draft_spec() : llama_kv_snapshot_context_spec{};
         const std::string key = llama_kv_snapshot_store::compute_key(spec, raw_prompt.data(), (size_t) n_prefix);
-        if (snap_store->has_snapshot(key, spec)) {
+        if (snap_store->has_snapshot(key, spec, save_dft ? &dft_spec : nullptr, require_dft)) {
             slot.kv_snapshot_saved_tokens = std::max(slot.kv_snapshot_saved_tokens, (size_t) n_prefix);
             return;
         }
@@ -1088,14 +1268,19 @@ private:
         const int64_t t0 = ggml_time_us();
         std::string saved_key;
         uint64_t saved_bytes = 0;
+        uint64_t saved_dft_bytes = 0;
         const bool ok = snap_store->save_session_snapshot(
-            ctx_tgt, slot.id, raw_prompt.data(), (size_t) n_prefix, spec, &saved_key, &saved_bytes);
+            ctx_tgt, slot.id, raw_prompt.data(), (size_t) n_prefix, spec, &saved_key, &saved_bytes,
+            save_dft ? ctx_dft.get() : nullptr,
+            save_dft ? &dft_spec : nullptr,
+            &saved_dft_bytes);
         const int64_t save_us = ggml_time_us() - t0;
         if (ok) {
             slot.kv_snapshot_saved_tokens = std::max(slot.kv_snapshot_saved_tokens, (size_t) n_prefix);
-            LOG_INF("[kv-snapshot] SAVED prefix %d tokens (%.2f MiB in %.1f ms, key=%.12s)\n",
+            LOG_INF("[kv-snapshot] SAVED prefix %d tokens (%.2f MiB, draft %.2f MiB in %.1f ms, key=%.12s)\n",
                     n_prefix,
                     (double) saved_bytes / (1024.0 * 1024.0),
+                    (double) saved_dft_bytes / (1024.0 * 1024.0),
                     save_us / 1000.0,
                     saved_key.c_str());
         }
@@ -1129,8 +1314,14 @@ private:
         }
 
         const auto spec = build_kv_snapshot_spec();
+        const bool require_dft = draft_requires_kv_snapshot(raw_prompt.size());
+        const bool save_dft    = draft_state_ready_for_snapshot(slot, raw_prompt.size());
+        if (require_dft && !save_dft) {
+            return;
+        }
+        const auto dft_spec = save_dft ? build_kv_snapshot_draft_spec() : llama_kv_snapshot_context_spec{};
         const std::string key = llama_kv_snapshot_store::compute_key(spec, raw_prompt.data(), raw_prompt.size());
-        if (snap_store->has_snapshot(key, spec)) {
+        if (snap_store->has_snapshot(key, spec, save_dft ? &dft_spec : nullptr, require_dft)) {
             slot.kv_snapshot_saved_tokens = raw_prompt.size();
             return;
         }
@@ -1138,17 +1329,22 @@ private:
         const int64_t t0 = ggml_time_us();
         std::string saved_key;
         uint64_t saved_bytes = 0;
+        uint64_t saved_dft_bytes = 0;
         const bool ok = snap_store->save_session_snapshot(
-            ctx_tgt, slot.id, raw_prompt.data(), raw_prompt.size(), spec, &saved_key, &saved_bytes);
+            ctx_tgt, slot.id, raw_prompt.data(), raw_prompt.size(), spec, &saved_key, &saved_bytes,
+            save_dft ? ctx_dft.get() : nullptr,
+            save_dft ? &dft_spec : nullptr,
+            &saved_dft_bytes);
         const int64_t save_us = ggml_time_us() - t0;
         if (slot.t_start_generation > 0 && save_us > 0) {
             slot.t_start_generation += save_us;
         }
         if (ok) {
             slot.kv_snapshot_saved_tokens = raw_prompt.size();
-            LOG_INF("[kv-snapshot] SAVED %zu tokens (%.2f MiB in %.1f ms, key=%.12s)\n",
+            LOG_INF("[kv-snapshot] SAVED %zu tokens (%.2f MiB, draft %.2f MiB in %.1f ms, key=%.12s)\n",
                     raw_prompt.size(),
                     (double) saved_bytes / (1024.0 * 1024.0),
+                    (double) saved_dft_bytes / (1024.0 * 1024.0),
                     save_us / 1000.0,
                     saved_key.c_str());
         }
@@ -1160,12 +1356,26 @@ private:
 
     // set to llama_model_n_swa(model)
     // if swa_full is enabled, this is set to 0 to simulate a non-SWA model
-    int32_t n_swa;
+    int32_t n_swa = 0;
+    int32_t n_swa_sink = 0;
 
+    // Non-zero when the draft model has active SWA (all-SWA or interleaved) and draft swa_full is off.
+    int32_t dft_n_swa_active = 0;
     // Non-zero when the draft model is pure standard-SWA across all layers (e.g. DFlash2 SWA=2048)
     // and swa_full is off, enabling 100%-lossless SWA-masked prefix skip during prompt prefill.
     int32_t dft_all_swa = 0;
-    bool    dft_is_dflash_non_a4 = false;
+    // Non-zero whenever the draft model uses standard SWA attention sinks (all-SWA or interleaved)
+    // and swa_full is off, protecting sink positions during context shift, cache reuse, and rollback.
+    int32_t dft_swa_sink = 0;
+    // Effective swa_full and ctx_type captured at draft context init (before params_base.swa_full
+    // may be cleared for non-SWA target models).
+    bool               dft_swa_full = false;
+    llama_context_type dft_ctx_type = LLAMA_CONTEXT_TYPE_DEFAULT;
+    ggml_type          dft_type_k   = GGML_TYPE_F16;
+    ggml_type          dft_type_v   = GGML_TYPE_F16;
+    bool               dft_is_dflash_non_a4 = false;
+    bool               dft_is_dspine        = false;
+    bool               dft_is_feature_draft = false;
 
     // slots / clients
     std::vector<server_slot> slots;
@@ -1232,6 +1442,15 @@ private:
         spec.reset();
         ctx_dft.reset();
         model_dft.reset();
+        dft_n_swa_active = 0;
+        dft_all_swa = 0;
+        dft_swa_sink = 0;
+        dft_swa_full = false;
+        dft_ctx_type = LLAMA_CONTEXT_TYPE_DEFAULT;
+        dft_type_k = GGML_TYPE_F16;
+        dft_type_v = GGML_TYPE_F16;
+        dft_is_dflash_non_a4 = false;
+        dft_is_dspine = false;
 
         llama_init.reset();
 
@@ -1344,15 +1563,17 @@ private:
         if (slot.prompt.n_tokens() == 0) {
             return;
         }
-        if (!ensure_kv_resident_for_server("slot_save_and_clear") || slot.prompt.n_tokens() == 0) {
-            return;
+        if (slot.prompt_cacheable) {
+            if (!ensure_kv_resident_for_server("slot_save_and_clear") || slot.prompt.n_tokens() == 0) {
+                return;
+            }
+            SLT_INF(slot, "%s", "saving idle slot to prompt cache\n");
+            SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
+            slot.prompt_save(*prompt_cache);
+            prompt_cache->update();
         }
-        SLT_INF(slot, "%s", "saving idle slot to prompt cache\n");
-        SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
-        slot.prompt_save(*prompt_cache);
         slot.prompt_clear(false);
         kv_trim_pending = true;
-        prompt_cache->update();
     }
 
     void handle_sleeping_state(bool new_state) {
@@ -1387,6 +1608,49 @@ private:
         }
 
         params_base = params;
+
+        // Auto-detect CLSM-DFlash / DSpine2 draft GGUFs before creating ctx_tgt so
+        // llama-server --model <target> --model-draft <clsm.gguf> works out of the box
+        // with draft-dspine, native block_size-1 proposals (n_max=7, B=8), and properly
+        // sized target recurrent rollback snapshots (n_rs_seq == n_max) even when
+        // --spec-type draft-dspine / --spec-draft-n-max are omitted.
+        if (params_base.speculative.has_dft()) {
+            const std::string & dft_path = params_base.speculative.draft.mparams.path;
+            gguf_init_params gparams = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
+            gguf_context * dft_gguf = gguf_init_from_file(dft_path.c_str(), gparams);
+            if (dft_gguf != nullptr) {
+                const int64_t arch_kid = gguf_find_key(dft_gguf, "general.architecture");
+                if (arch_kid >= 0 && gguf_get_kv_type(dft_gguf, arch_kid) == GGUF_TYPE_STRING) {
+                    const char * dft_arch = gguf_get_val_str(dft_gguf, arch_kid);
+                    if (dft_arch != nullptr && std::strcmp(dft_arch, "dspine") == 0) {
+                        const bool has_explicit_spec = std::any_of(
+                            params_base.speculative.types.begin(),
+                            params_base.speculative.types.end(),
+                            [](common_speculative_type t) { return t != COMMON_SPECULATIVE_TYPE_NONE; });
+                        if (!has_explicit_spec) {
+                            params_base.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE };
+                        }
+                        if (!params_base.speculative.draft.n_max_explicit) {
+                            uint32_t block_size = 8;
+                            const int64_t bs_kid = gguf_find_key(dft_gguf, "dspine.block_size");
+                            if (bs_kid >= 0 && gguf_get_kv_type(dft_gguf, bs_kid) == GGUF_TYPE_UINT32) {
+                                const uint32_t bs = gguf_get_val_u32(dft_gguf, bs_kid);
+                                if (bs >= 2) {
+                                    block_size = bs;
+                                }
+                            }
+                            params_base.speculative.draft.n_max = (int32_t) (block_size - 1);
+                        }
+                        SRV_INF("auto-configured CLSM-DFlash/DSpine2 draft '%s' (spec_type=%s, n_max=%d, n_rs_seq=%u)\n",
+                                dft_path.c_str(),
+                                common_speculative_type_name_str(params_base.speculative.types).c_str(),
+                                params_base.speculative.draft.n_max,
+                                params_base.speculative.need_n_rs_seq());
+                    }
+                }
+                gguf_free(dft_gguf);
+            }
+        }
 
         std::string & mmproj_path = params_base.mmproj.path;
         bool has_mmproj = !mmproj_path.empty();
@@ -1641,11 +1905,12 @@ private:
             }
             // Protect draft context at ultra-long target contexts (64K-128K):
             // - Never exceed the draft model's native n_ctx_train.
-            // - Non-SWA drafts (e.g. DSpark / simple draft) keep F16 KV, which would
-            //   consume 640-1280 MiB at 64K-128K; cap their per-slot context at 32K
-            //   (or LLAMA_DRAFT_MAX_CTX) so speculative decoding smoothly falls back to
-            //   lossless target decoding past the safe ceiling. SWA drafts (e.g. Qwen4
-            //   DFlash2 with n_swa=2048) keep a constant ~11 MiB KV cache and stay full.
+            // - Non-SWA drafts (e.g. DSpark / simple draft) scale linearly with context
+            //   (at 32K: 85 MiB Q8_0 / 160 MiB F16 for 5L MiniCPM5 DSpark, or 170/320 MiB
+            //   for 512-dim); cap their per-slot context at 32K (or LLAMA_DRAFT_MAX_CTX)
+            //   so speculative decoding smoothly falls back to lossless target decoding
+            //   past the safe ceiling. SWA drafts (e.g. Qwen4 DFlash2 with n_swa=2048)
+            //   keep a constant ~11 MiB KV cache and stay full.
             {
                 const uint32_t dft_n_ctx_train = (uint32_t) llama_model_n_ctx_train(model_dft.get());
                 const bool dft_has_swa = llama_model_n_swa(model_dft.get()) > 0 && !cparams.swa_full;
@@ -1663,6 +1928,51 @@ private:
                             "speculative decoding will auto-fallback past draft limit\n",
                             dft_slot_ctx, dft_cap, dft_n_ctx_train, dft_has_swa ? 1 : 0);
                     cparams.n_ctx = dft_cap * n_par;
+                    dft_slot_ctx = dft_cap;
+                }
+
+                // Auto-enable Hadamard-rotated Q8_0 draft KV for wide-SWA DFlash drafts
+                // (n_swa >= 8192 when effective per-slot context >= 8192) when target KV is Q8_0
+                // and -ctkd/-ctvd were not explicitly overridden. Narrow SWA (<= 4096) stays F16.
+                const int32_t eff_dft_n_swa = !cparams.swa_full ? llama_model_n_swa(model_dft.get()) : 0;
+                char dft_arch_buf[64] = {};
+                const bool is_dflash_arch =
+                    llama_model_meta_val_str(model_dft.get(), "general.architecture", dft_arch_buf, sizeof(dft_arch_buf)) > 0 &&
+                    std::strcmp(dft_arch_buf, "dflash") == 0;
+                uint32_t dft_head_k = 0;
+                uint32_t dft_head_v = 0;
+                if (is_dflash_arch) {
+                    const int32_t n_embd_d = llama_model_n_embd(model_dft.get());
+                    const int32_t n_head_d = llama_model_n_head(model_dft.get());
+                    const uint32_t default_head = (n_embd_d > 0 && n_head_d > 0)
+                        ? static_cast<uint32_t>(n_embd_d / n_head_d)
+                        : 0u;
+                    auto parse_meta_u32 = [&](const char * key, uint32_t fallback) -> uint32_t {
+                        char vbuf[32] = {};
+                        if (llama_model_meta_val_str(model_dft.get(), key, vbuf, sizeof(vbuf)) > 0) {
+                            char * end = nullptr;
+                            const long long v = std::strtoll(vbuf, &end, 10);
+                            if (end != vbuf && *end == '\0' && v > 0 && v <= 65536) {
+                                return static_cast<uint32_t>(v);
+                            }
+                        }
+                        return fallback;
+                    };
+                    dft_head_k = parse_meta_u32("dflash.attention.key_length", default_head);
+                    dft_head_v = parse_meta_u32("dflash.attention.value_length", default_head);
+                }
+                const uint32_t eff_dft_slot_ctx = dft_slot_ctx > 0 ? dft_slot_ctx : (dft_n_ctx_train / n_par);
+                if (server_dflash_should_auto_q8_draft_kv(
+                        is_dflash_arch, eff_dft_n_swa, eff_dft_slot_ctx,
+                        params_base.cache_type_k, params_base.cache_type_v,
+                        params_spec.cache_type_k_explicit, params_spec.cache_type_v_explicit,
+                        cparams.type_k, cparams.type_v,
+                        dft_head_k, dft_head_v)) {
+                    cparams.type_k = GGML_TYPE_Q8_0;
+                    cparams.type_v = GGML_TYPE_Q8_0;
+                    SRV_INF("auto-enabling Hadamard-rotated Q8_0 draft KV for wide-SWA draft "
+                            "(n_swa=%d, slot_ctx=%u, head_k=%u, head_v=%u)\n",
+                            eff_dft_n_swa, eff_dft_slot_ctx, dft_head_k, dft_head_v);
                 }
             }
             // a DFlash/DSpark draft ships no token embedding or lm head of its own and reads both
@@ -1676,9 +1986,33 @@ private:
 
             ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft.get());
             dft_is_dflash_non_a4 = is_dflash_non_a4;
-            dft_all_swa = (!cparams.swa_full && llama_model_is_all_swa(model_dft.get()))
-                ? llama_model_n_swa(model_dft.get())
+            dft_is_dspine = llama_model_is_dspine(model_dft.get());
+            dft_swa_full = cparams.swa_full;
+            dft_ctx_type = cparams.ctx_type;
+            dft_type_k   = cparams.type_k;
+            dft_type_v   = cparams.type_v;
+            dft_is_feature_draft =
+                dft_is_dspine ||
+                std::find(params_base.speculative.types.begin(),
+                          params_base.speculative.types.end(),
+                          COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != params_base.speculative.types.end() ||
+                std::find(params_base.speculative.types.begin(),
+                          params_base.speculative.types.end(),
+                          COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) != params_base.speculative.types.end() ||
+                std::find(params_base.speculative.types.begin(),
+                          params_base.speculative.types.end(),
+                          COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE) != params_base.speculative.types.end();
+            const int32_t dft_n_swa = !cparams.swa_full ? llama_model_n_swa(model_dft.get()) : 0;
+            dft_n_swa_active = dft_n_swa;
+            dft_all_swa = (dft_n_swa > 0 && llama_model_is_all_swa(model_dft.get()))
+                ? dft_n_swa
                 : 0;
+            dft_swa_sink = dft_n_swa > 0
+                ? llama_model_n_swa_sink(model_dft.get())
+                : 0;
+            if (dft_swa_sink < 0 || dft_swa_sink >= dft_n_swa) {
+                dft_swa_sink = 0;
+            }
 
             params_base.speculative.draft.ctx_tgt = ctx_tgt;
             params_base.speculative.draft.ctx_dft = ctx_dft.get();
@@ -1701,7 +2035,15 @@ private:
 
             ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft.get());
             dft_is_dflash_non_a4 = false;
+            dft_is_dspine = false;
+            dft_swa_full = cparams_mtp.swa_full;
+            dft_ctx_type = cparams_mtp.ctx_type;
+            dft_type_k   = cparams_mtp.type_k;
+            dft_type_v   = cparams_mtp.type_v;
+            dft_n_swa_active = 0;
+            dft_is_feature_draft = false;
             dft_all_swa = 0;
+            dft_swa_sink = 0;
 
             params_base.speculative.draft.ctx_tgt = ctx_tgt;
             params_base.speculative.draft.ctx_dft = ctx_dft.get();
@@ -1765,6 +2107,10 @@ private:
         }
 
         n_swa = params_base.swa_full ? 0 : llama_model_n_swa(model_tgt);
+        n_swa_sink = n_swa > 0 ? llama_model_n_swa_sink(model_tgt) : 0;
+        if (n_swa_sink < 0 || n_swa_sink >= n_swa) {
+            n_swa_sink = 0;
+        }
 
         // Necessary similarity of prompt for slot selection
         slot_prompt_similarity = params_base.slot_prompt_similarity;
@@ -1847,6 +2193,16 @@ private:
             }
         } else {
             ctx_dft.reset();
+            dft_n_swa_active = 0;
+            dft_all_swa = 0;
+            dft_swa_sink = 0;
+            dft_swa_full = false;
+            dft_ctx_type = LLAMA_CONTEXT_TYPE_DEFAULT;
+            dft_type_k   = GGML_TYPE_F16;
+            dft_type_v   = GGML_TYPE_F16;
+            dft_is_dflash_non_a4 = false;
+            dft_is_dspine = false;
+            dft_is_feature_draft = false;
         }
 
         for (int i = 0; i < params_base.n_parallel; i++) {
@@ -2138,19 +2494,22 @@ private:
             // cache prompts only for completion tasks
             update_cache = update_cache && task.type == SERVER_TASK_TYPE_COMPLETION;
 
-            if (update_cache) {
+            const bool do_save = ret->prompt_cacheable && tokens.size() > 0;
+            const bool do_load = task.params.cache_prompt;
+
+            if (update_cache && (do_save || do_load)) {
                 SRV_INF("%s", "updating prompt cache\n");
 
                 const int64_t t_start = ggml_time_us();
 
                 (void) ensure_kv_resident_for_server("get_available_slot");
 
-                // don't save the slot's state if its context is empty
-                if (tokens.size() > 0) {
+                // don't save the slot's state if its context is empty or came from a cache_prompt=false task
+                if (do_save) {
                     ret->prompt_save(*prompt_cache);
                 }
 
-                if (!ret->prompt_load(*prompt_cache, task.tokens)) {
+                if (!do_load || !ret->prompt_load(*prompt_cache, task.tokens)) {
                     ret->prompt_clear(false);
                 }
 
@@ -2317,6 +2676,8 @@ private:
         }
 
         slot.task = std::make_unique<const server_task>(std::move(task));
+        slot.prompt_cacheable =
+            (slot.task->type == SERVER_TASK_TYPE_COMPLETION && slot.task->params.cache_prompt);
 
         slot.state = slot.task->is_child()
             ? SLOT_STATE_WAIT_OTHER // wait for the parent to process prompt
@@ -2537,6 +2898,9 @@ private:
         res->id              = id_task;
         res->err_type        = type;
         res->err_msg         = error;
+        if (type == ERROR_TYPE_MOE_PREFILL_ALLOCATION) {
+            res->prefill_error = llama_get_moe_prefill_error(ctx_tgt);
+        }
         res->n_prompt_tokens = n_prompt_tokens;
         res->n_ctx           = n_ctx;
 
@@ -3075,6 +3439,7 @@ private:
                         }
                         slot->prompt.tokens.clear(); // KV may already been invalidated?
                         slot->prompt.checkpoints.clear();
+                        slot->prompt_cacheable           = false;
                         slot->kv_snapshot_saved_tokens   = 0;
                         slot->kv_snapshot_prefix_pending = false;
                         send_error(task, "Unable to restore slot, no available space in KV cache or invalid slot save file", ERROR_TYPE_INVALID_REQUEST);
@@ -3097,6 +3462,7 @@ private:
                     tokens.resize(token_count);
                     slot->prompt.tokens.clear();
                     slot->prompt.checkpoints.clear();
+                    slot->prompt_cacheable           = true;
                     slot->kv_snapshot_saved_tokens   = 0;
                     slot->kv_snapshot_prefix_pending = false;
                     slot->prompt.tokens.insert(tokens);
@@ -3337,7 +3703,7 @@ private:
                                     mparams.print_timings    = false;
                                     mparams.n_threads        = params_base.cpuparams.n_threads;
                                     mparams.flash_attn_type  = params_base.flash_attn_type;
-                                    mparams.warmup           = params_base.warmup;
+                                    mparams.warmup           = deferred_mmproj.warmup;
                                     mparams.image_min_tokens = deferred_mmproj.image_min_tokens > 0
                                         ? deferred_mmproj.image_min_tokens
                                         : params_base.image_min_tokens;
@@ -3466,6 +3832,40 @@ private:
                     res->ok          = true;
                     res->allow_image = allow_img;
                     res->allow_audio = allow_aud;
+                    queue_results.send(std::move(res));
+                    queue_tasks.pop_deferred_task(-2);
+                } break;
+            case SERVER_TASK_TYPE_SET_IMAGE_TOKEN_LIMITS:
+                {
+                    if (!are_all_slots_idle()) {
+                        SRV_DBG("slots busy, deferring SET_IMAGE_TOKEN_LIMITS task, id_task = %d\n", task.id);
+                        queue_tasks.defer(std::move(task));
+                        break;
+                    }
+
+                    const int next_min = task.image_token_limits.min_tokens;
+                    const int next_max = task.image_token_limits.max_tokens;
+                    params_base.image_min_tokens = next_min;
+                    params_base.image_max_tokens = next_max;
+                    if (deferred_mmproj_configured.load(std::memory_order_acquire)) {
+                        deferred_mmproj.image_min_tokens = next_min;
+                        deferred_mmproj.image_max_tokens = next_max;
+                    }
+                    bool applied_live = false;
+                    if (mctx != nullptr) {
+                        mtmd_set_image_token_limits(mctx, next_min, next_max);
+                        if (prompt_cache) {
+                            prompt_cache->states.clear();
+                        }
+                        applied_live = true;
+                    }
+                    SRV_INF("updated image token limits: min=%d max=%d (live_mctx=%d)\n",
+                            next_min, next_max, applied_live ? 1 : 0);
+
+                    auto res = std::make_unique<server_task_result_set_image_token_limits>();
+                    res->id           = task.id;
+                    res->ok           = true;
+                    res->applied_live = applied_live;
                     queue_results.send(std::move(res));
                     queue_tasks.pop_deferred_task(-2);
                 } break;
@@ -3616,8 +4016,8 @@ private:
             batch.n_seq_id[i]  = 1;
             batch.seq_id[i][0] = slot.id; // 写进 batch 自己分配的数组，不用局部缓冲
             // 与 common_batch_add(…, slot.need_embd()) 保持一致：原路径每个 prompt token
-            // 都按 need_embd() 设 logits。不一致会改变 n_outputs，进而影响图的裁剪。
-            batch.logits[i]    = slot.need_embd();
+            // 都按 need_embd() 设 logits。DSpine2 仅读取最终输出行的 embd，无需为中间 prompt token 设 logits。
+            batch.logits[i]    = slot.task->need_embd() || (slot.need_embd() && !dft_is_dspine);
         }
         batch.n_tokens  = (int32_t) n_added;
         batch_is_embd   = true;
@@ -3691,9 +4091,14 @@ private:
         for (server_slot & slot : slots) {
             if (slot.state == SLOT_STATE_GENERATING && slot.prompt.n_tokens() + 1 >= slot.n_ctx) {
                 if (!params_base.ctx_shift) {
-                    // this check is redundant (for good)
-                    // we should never get here, because generation should already stopped in process_token()
-                    send_error(slot, "context shift is disabled", ERROR_TYPE_SERVER);
+                    // Redundant guard: normally caught in process_token(); stop cleanly as
+                    // finish_reason="length" instead of failing with HTTP 500.
+                    slot.truncated      = true;
+                    slot.stop           = STOP_TYPE_LIMIT;
+                    slot.has_next_token = false;
+                    slot.print_timings();
+                    send_final_response(slot);
+                    metrics.on_prediction(slot);
                     slot.release();
                     continue;
                 }
@@ -3728,8 +4133,14 @@ private:
                 common_context_seq_add(ctx_tgt, slot.id, n_keep + n_discard, slot.prompt.n_tokens(), -n_discard);
 
                 if (ctx_dft) {
-                    common_context_seq_rm (ctx_dft.get(), slot.id, n_keep            , n_keep + n_discard);
-                    common_context_seq_add(ctx_dft.get(), slot.id, n_keep + n_discard, slot.prompt.tokens.pos_next(), -n_discard);
+                    if (dft_swa_sink > 0 || !llama_memory_can_shift(llama_get_memory(ctx_dft.get()))) {
+                        // Shifting KV positions across fixed sink RoPE positions (or non-shiftable
+                        // draft memory) would corrupt draft KV; clear draft sequence cleanly.
+                        common_context_seq_rm(ctx_dft.get(), slot.id, -1, -1);
+                    } else {
+                        common_context_seq_rm (ctx_dft.get(), slot.id, n_keep            , n_keep + n_discard);
+                        common_context_seq_add(ctx_dft.get(), slot.id, n_keep + n_discard, slot.prompt.tokens.pos_next(), -n_discard);
+                    }
                 }
 
                 // add generated tokens to cache
@@ -3794,7 +4205,7 @@ private:
                 const auto memory = llama_get_memory(ctx_tgt);
                 const auto pos_min = llama_memory_seq_pos_min(memory, slot.id);
                 const auto pos_max = llama_memory_seq_pos_max(memory, slot.id);
-                const bool draft_aligned = !ctx_dft ||
+                const bool draft_aligned = !ctx_dft || dft_is_dspine ||
                     llama_memory_seq_pos_max(llama_get_memory(ctx_dft.get()), slot.id) == pos_max;
                 // A checkpoint must describe precisely the accepted prefix, not
                 // speculative future tokens still present in a context.
@@ -4196,8 +4607,13 @@ private:
                                             common_context_seq_add(ctx_tgt, slot.id, head_c, head_c + n_match, kv_shift);
 
                                             if (ctx_dft) {
-                                                common_context_seq_rm (ctx_dft.get(), slot.id, head_p, head_c);
-                                                common_context_seq_add(ctx_dft.get(), slot.id, head_c, head_c + n_match, kv_shift);
+                                                if (dft_swa_sink > 0 || !llama_memory_can_shift(llama_get_memory(ctx_dft.get()))) {
+                                                    // Shifting KV positions across the sink boundary would corrupt fixed sink RoPE positions.
+                                                    common_context_seq_rm(ctx_dft.get(), slot.id, -1, -1);
+                                                } else {
+                                                    common_context_seq_rm (ctx_dft.get(), slot.id, head_p, head_c);
+                                                    common_context_seq_add(ctx_dft.get(), slot.id, head_c, head_c + n_match, kv_shift);
+                                                }
                                             }
 
                                             for (size_t i = 0; i < n_match; i++) {
@@ -4222,7 +4638,8 @@ private:
                             llama_pos pos_next = slot.prompt.tokens.pos_next(n_past);
 
                             // the largest pos_min required for a checkpoint to be useful
-                            const auto pos_min_thold = std::max(0, pos_next - n_swa - 1);
+                            const auto n_swa_local = n_swa > n_swa_sink ? (n_swa - n_swa_sink) : n_swa;
+                            const auto pos_min_thold = std::max(0, pos_next - n_swa_local - 1);
 
                             if (n_past > 0 && n_past <= slot.prompt.n_tokens()) {
                                 const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
@@ -4242,7 +4659,8 @@ private:
                             }
 
                             if (n_past > 0 && n_past <= slot.prompt.n_tokens()) {
-                                const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+                                const auto pos_min     = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+                                const auto pos_max_tgt = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
 
                                 // when the prompt prefix does not match, print the tokens around the mismatch
                                 // this is useful for debugging prompt caching
@@ -4302,7 +4720,9 @@ private:
                                     pos_min == pos_next - 1 &&
                                     llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) == pos_next - 1;
 
-                                if (pos_min >= pos_min_thold && !exact_recr_tail) {
+                                const bool need_ckpt_or_reset = server_swa_sink_needs_ckpt_or_reset(
+                                    pos_min, pos_max_tgt, pos_next, n_swa, n_swa_sink);
+                                if (need_ckpt_or_reset && !exact_recr_tail) {
                                     // search for a context checkpoint
                                     const bool allow_exact_tail = (n_swa == 0 && n_past < slot.task->n_tokens());
                                     const auto it = std::find_if(
@@ -4385,9 +4805,12 @@ private:
                             if (raw_in.size() == input_tokens.size() &&
                                 (int32_t) raw_in.size() > slot.task->params.n_before_user) {
                                 const auto spec = build_kv_snapshot_spec();
+                                const bool require_dft = draft_requires_kv_snapshot((size_t) slot.task->params.n_before_user);
+                                const auto dft_spec = require_dft ? build_kv_snapshot_draft_spec() : llama_kv_snapshot_context_spec{};
                                 const std::string pkey = llama_kv_snapshot_store::compute_key(
                                     spec, raw_in.data(), (size_t) slot.task->params.n_before_user);
-                                slot.kv_snapshot_prefix_pending = !snap_store->has_snapshot(pkey, spec);
+                                slot.kv_snapshot_prefix_pending = !snap_store->has_snapshot(
+                                    pkey, spec, require_dft ? &dft_spec : nullptr, require_dft);
                             }
                         }
 
@@ -4416,7 +4839,49 @@ private:
 
                     common_context_seq_rm(ctx_tgt, slot.id, p0, -1);
                     if (ctx_dft) {
+                        const llama_pos dft_max_before = (dft_swa_sink > 0 && p0 > 0)
+                            ? llama_memory_seq_pos_max(llama_get_memory(ctx_dft.get()), slot.id)
+                            : -1;
                         common_context_seq_rm(ctx_dft.get(), slot.id, p0, -1);
+                        if (dft_swa_sink > 0 && p0 > 0) {
+                            const llama_pos dft_max_after = llama_memory_seq_pos_max(llama_get_memory(ctx_dft.get()), slot.id);
+                            const server_dflash_swa_plan active_plan = compute_slot_dflash_swa_plan(slot);
+                            if (server_dflash_swa_should_clear_after_seq_rm(
+                                    dft_swa_sink, p0, dft_max_before, dft_max_after, active_plan)) {
+                                // Rollback dropped into an evicted/skipped SWA-sink middle gap
+                                // [n_swa_sink, local_min), or an aborted mid-prefill left a gap
+                                // not covered by the current prompt's active dflash_swa_skip plan.
+                                // Clear draft KV cleanly rather than leaving an inconsistent gap.
+                                SLT_WRN(slot, "draft SWA-sink gap at pos %d (dft_pos_max_before = %d, dft_pos_max_after = %d, n_swa_sink = %d, plan_keep_from = %d); clearing draft KV\n",
+                                        (int) p0, (int) dft_max_before, (int) dft_max_after, dft_swa_sink, (int) active_plan.keep_from);
+                                common_context_seq_rm(ctx_dft.get(), slot.id, -1, -1);
+                            }
+                        }
+                    }
+
+                    // Best-effort upfront paged-KV reservation for the full prompt so long prefills
+                    // allocate once instead of triggering O(N^2) per-page resizes on target & draft.
+                    // Automatically clamped to each cache's max / SWA window; falls back cleanly on OOM.
+                    if (slot.n_prompt_tokens_processed == 0 && slot.task->n_tokens() > slot.prompt.n_tokens()) {
+                        uint64_t reserve_cells = (uint64_t) slot.task->n_tokens();
+                        if (params_base.kv_unified) {
+                            for (const auto & other : slots) {
+                                if (other.id != slot.id) {
+                                    const int32_t other_needed = std::max<int32_t>(
+                                        other.prompt.n_tokens(),
+                                        (other.is_processing() && other.task) ? other.task->n_tokens() : 0);
+                                    reserve_cells += (uint64_t) other_needed;
+                                }
+                            }
+                        }
+                        const uint32_t reserve_u32 = (uint32_t) std::min<uint64_t>(reserve_cells, UINT32_MAX);
+                        if (!llama_memory_reserve(llama_get_memory(ctx_tgt), reserve_u32)) {
+                            SLT_WRN(slot, "paged KV upfront reserve(%u cells) on target failed; falling back to incremental growth\n", reserve_u32);
+                        }
+                        if (ctx_dft && slot.task->n_tokens() <= (int32_t) llama_n_ctx_seq(ctx_dft.get()) &&
+                            !llama_memory_reserve(llama_get_memory(ctx_dft.get()), reserve_u32)) {
+                            SLT_WRN(slot, "paged KV upfront reserve(%u cells) on draft failed; falling back to incremental growth\n", reserve_u32);
+                        }
                     }
 
                     // If using an alora, there may be uncached tokens that come
@@ -4498,12 +4963,24 @@ private:
                         slot.t_vision_encode += (mtmd_get_vision_encode_time_us(mctx) - vision_start) / 1e3;
                         if (res != 0) {
                             SLT_ERR(slot, "failed to process image, res = %d\n", res);
-                            send_error(slot, "failed to process image", ERROR_TYPE_SERVER);
+                            const bool kv_exceeded = (res == 1 && slot.n_ctx > 0 && slot.task && slot.task->n_tokens() > 0);
+                            send_error(slot,
+                                       kv_exceeded
+                                           ? "Context size has been exceeded while processing media."
+                                           : "failed to process image",
+                                       kv_exceeded ? ERROR_TYPE_EXCEED_CONTEXT_SIZE : ERROR_TYPE_SERVER);
                             slot.release();
+                            // Clear any partially-decoded media KV cells so slot state never desyncs.
+                            slot.prompt_clear(false);
                             break;
                         }
 
-                        if (ctx_dft) {
+                        if (ctx_dft && dft_is_feature_draft) {
+                            // DFlash/DSpark drafts consume encoded target hidden states rather than raw
+                            // mmproj vision embeddings; skip the duplicate vision encode and reset draft KV
+                            // for this sequence so subsequent text chunks inject cleanly.
+                            llama_memory_seq_rm(llama_get_memory(ctx_dft.get()), slot.id, -1, -1);
+                        } else if (ctx_dft) {
                             // TODO: in the future, figure out how to infuse target embeddings to the images
                             //       for now, we skip this for simplicity
                             //       maybe we simply need to call `common_speculative_process()` on the mtmd batches in the `process_chunk` above?
@@ -4552,11 +5029,14 @@ private:
                         // embedding requires all tokens in the batch to be output;
                         // MTP also wants logits at every prompt position so the
                         // streaming hook can mirror t_h_pre_norm into ctx_dft.
+                        // DSpine2 has no draft KV cache and only reads h_prev on rows
+                        // that already request logits (final prompt token + verify rows),
+                        // so intermediate prompt tokens keep logits=false (zero lm_head waste).
                         common_batch_add(batch,
                             cur_tok,
                             slot.prompt.tokens.pos_next(),
                             { slot.id },
-                            slot.need_embd());
+                            slot.task->need_embd() || (slot.need_embd() && !dft_is_dspine));
                         slot.prompt.tokens.push_back(cur_tok);
 
                         slot.n_prompt_tokens_processed++;
@@ -4768,23 +5248,30 @@ private:
                 batch.logits   + i,
             };
 
-            // Warm at prompt completion or just before its checkpoint tail, while
-            // experts can still be in the shared bank. Mixed sequences skip it.
+            // Warm at prompt completion, inside the final tail-warm window (when the
+            // remaining prompt tail is smaller than min(n_batch, warm_rows)), or just
+            // before its checkpoint tail. Mixed sequences skip it.
             bool final_prefill = false;
-            if (llama_moe_prefill_warm_rows(ctx_tgt) > 0 && batch_view.n_tokens > 0) {
+            const int32_t moe_warm_rows = llama_moe_prefill_warm_rows(ctx_tgt);
+            if (moe_warm_rows > 0 && batch_view.n_tokens > 0) {
                 for (const auto & slot : slots) {
                     const bool done_prompt = slot.state == SLOT_STATE_DONE_PROMPT &&
                         slot.i_batch >= i && slot.i_batch < i + n_tokens;
-                    const bool before_checkpoint_tail = !batch_is_embd &&
+                    const int32_t rem_prompt = (slot.task && slot.task->n_tokens() >= slot.prompt.n_tokens())
+                        ? (int32_t) (slot.task->n_tokens() - slot.prompt.n_tokens())
+                        : 0;
+                    const bool at_prompt_frontier = !batch_is_embd &&
                         slot.state == SLOT_STATE_PROCESSING_PROMPT &&
-                        slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                        slot.task && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                        batch_view.pos[n_tokens - 1] + 1 == slot.prompt.tokens.pos_next();
+                    const bool before_checkpoint_tail = at_prompt_frontier &&
                         !slot.prompt.tokens.has_mtmd && params_base.n_ctx_checkpoints > 0 &&
                         (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
                          ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS || n_swa > 0) &&
-                        slot.task->n_tokens() - slot.prompt.n_tokens() ==
-                            std::min(n_batch, std::max(4, prefill_warm_tail())) &&
-                        batch_view.pos[n_tokens - 1] + 1 == slot.prompt.tokens.pos_next();
-                    if (!done_prompt && !before_checkpoint_tail) continue;
+                        rem_prompt == std::min(n_batch, std::max(4, prefill_warm_tail()));
+                    const bool in_tail_warm_window = at_prompt_frontier &&
+                        rem_prompt > 0 && rem_prompt < std::min<int32_t>(n_batch, moe_warm_rows);
+                    if (!done_prompt && !before_checkpoint_tail && !in_tail_warm_window) continue;
                     final_prefill = true;
                     for (int32_t row = 0; row < batch_view.n_tokens; ++row) {
                         if (batch_view.n_seq_id[row] != 1 || batch_view.seq_id[row][0] != slot.id) {
@@ -4797,17 +5284,16 @@ private:
             }
             llama_set_moe_prefill_final(ctx_tgt, final_prefill);
 
-            // 100%-lossless DFlash2 all-SWA prompt-prefix skip:
-            // When every draft layer uses standard SWA (window W) and swa_full is off, draft
-            // KV entries at positions p < prompt_end - W are strictly masked (-inf) and evicted
-            // before the first draft step. Skip target hc_stream_mean + D2H layer-input extraction
-            // and draft KV injection for fully-masked prompt chunks, and filter straddling chunks
-            // to only rows >= swa_keep_from.
-            const bool dflash_swa_skip_enabled = runtime_cfg.dflash_swa_skip;
-            llama_pos dflash_swa_keep_from = -1;
-            bool dflash_swa_skip_full = false;
-            bool dflash_swa_skip_partial = false;
-            if (dflash_swa_skip_enabled && dft_all_swa > 0 && dft_is_dflash_non_a4 &&
+            // 100%-lossless DFlash2 all-SWA prompt-prefix skip (with Attention-Sink SWA support):
+            // When every draft layer uses standard SWA (window W, sink S, local L = W - S) and
+            // swa_full is off, draft KV entries in the evicted middle gap [S, keep_from) are
+            // strictly masked (-inf) and evicted before the first draft step. Keep BOTH the sink
+            // prefix [0, S) and local tail [keep_from, prompt_end), skip target hc_stream_mean +
+            // D2H layer-input extraction and draft KV injection for fully-skipped middle chunks,
+            // and filter straddling chunks (including split chunk 0!) to kept rows only.
+            server_dflash_swa_plan dflash_swa_plan;
+            server_dflash_swa_chunk_action dflash_swa_action = SERVER_DFLASH_SWA_CHUNK_KEEP_ALL;
+            if (runtime_cfg.dflash_swa_skip && dft_all_swa > 0 && dft_is_dflash_non_a4 &&
                 spec && ctx_dft && !batch_is_embd && tree_verify_slot == nullptr &&
                 batch_view.n_tokens > 0 && batch_view.pos != nullptr) {
                 const server_slot * swa_slot = nullptr;
@@ -4818,51 +5304,59 @@ private:
                         swa_slot = &s;
                     }
                 }
-                if (n_non_idle == 1 && swa_slot != nullptr &&
-                    (swa_slot->state == SLOT_STATE_PROCESSING_PROMPT || swa_slot->state == SLOT_STATE_DONE_PROMPT) &&
-                    swa_slot->task != nullptr &&
-                    swa_slot->task->type == SERVER_TASK_TYPE_COMPLETION &&
-                    !swa_slot->prompt.tokens.has_mtmd &&
-                    !swa_slot->task->tokens.has_mtmd &&
-                    (int32_t) swa_slot->task->n_tokens() > dft_all_swa + 1) {
+                if (n_non_idle == 1 && swa_slot != nullptr) {
                     bool single_slot_batch = true;
-                    llama_pos b_min_pos = batch_view.pos[0];
-                    llama_pos b_max_pos = batch_view.pos[0];
                     for (int32_t r = 0; r < batch_view.n_tokens; ++r) {
                         if (batch_view.n_seq_id[r] != 1 || batch_view.seq_id[r][0] != swa_slot->id) {
                             single_slot_batch = false;
                             break;
                         }
-                        b_min_pos = std::min(b_min_pos, batch_view.pos[r]);
-                        b_max_pos = std::max(b_max_pos, batch_view.pos[r]);
                     }
                     if (single_slot_batch) {
-                        llama_pos earliest_query_pos = (llama_pos) swa_slot->task->n_tokens();
-                        if (params_base.n_ctx_checkpoints > 0) {
-                            const int32_t ubatch_tgt = (int32_t) llama_n_ubatch(ctx_tgt);
-                            const bool has_penultimate_ckpt =
-                                params_base.moe_experts.empty() || params_base.n_ctx_checkpoints > 1;
-                            const llama_pos tail_margin = (llama_pos) (n_batch + (has_penultimate_ckpt ? ubatch_tgt : 0));
-                            earliest_query_pos = std::max<llama_pos>(0, earliest_query_pos - tail_margin);
-                            if (swa_slot->task->params.cache_prompt &&
-                                swa_slot->task->params.n_before_user > 0 &&
-                                (params_base.n_ctx_checkpoints > 1 || n_swa > 0)) {
-                                earliest_query_pos = std::min<llama_pos>(
-                                    earliest_query_pos, (llama_pos) swa_slot->task->params.n_before_user);
-                            }
-                        }
-                        const llama_pos keep_from = earliest_query_pos - dft_all_swa - 1;
-                        if (keep_from > 0) {
-                            dflash_swa_keep_from = keep_from;
-                            if (b_max_pos < keep_from) {
-                                dflash_swa_skip_full = true;
-                            } else if (b_min_pos < keep_from) {
-                                dflash_swa_skip_partial = true;
-                            }
-                        }
+                        dflash_swa_plan = compute_slot_dflash_swa_plan(*swa_slot);
+                        dflash_swa_action = server_dflash_swa_classify_chunk(
+                            dflash_swa_plan, batch_view.pos, batch_view.n_tokens);
                     }
                 }
             }
+            // 100%-lossless DSpine2 intermediate prefill chunk skip:
+            // DSpine2 has zero draft KV cache and only needs the final 3 prompt tokens for
+            // GDN boundary activations and the final 1 token for aux_prev / h_prev / qsa_topk.
+            // Any intermediate prompt chunk strictly before [prompt_end - 3, prompt_end) with
+            // no logits requested skips layer-input / qsa_topk capture and spec process_rows,
+            // preserving full HTP prefill fusion and zero D2H traffic.
+            bool dspine_prefill_skip_full = false;
+            if (dft_is_dspine && spec && ctx_dft && !batch_is_embd && tree_verify_slot == nullptr &&
+                batch_view.n_tokens > 0 && batch_view.pos != nullptr) {
+                const server_slot * dspine_slot = nullptr;
+                int n_non_idle = 0;
+                for (const auto & s : slots) {
+                    if (s.state != SLOT_STATE_IDLE) {
+                        ++n_non_idle;
+                        dspine_slot = &s;
+                    }
+                }
+                if (n_non_idle == 1 && dspine_slot != nullptr &&
+                    dspine_slot->state == SLOT_STATE_PROCESSING_PROMPT &&
+                    dspine_slot->task != nullptr &&
+                    dspine_slot->task->type == SERVER_TASK_TYPE_COMPLETION &&
+                    !dspine_slot->prompt.tokens.has_mtmd &&
+                    !dspine_slot->task->tokens.has_mtmd) {
+                    const llama_pos keep_from = (llama_pos) dspine_slot->task->n_tokens() - 3;
+                    bool can_skip = (keep_from > 0);
+                    for (int32_t r = 0; can_skip && r < batch_view.n_tokens; ++r) {
+                        if (batch_view.n_seq_id[r] != 1 || batch_view.seq_id[r][0] != dspine_slot->id ||
+                            batch_view.pos[r] >= keep_from ||
+                            (batch_view.logits != nullptr && batch_view.logits[r] != 0)) {
+                            can_skip = false;
+                        }
+                    }
+                    dspine_prefill_skip_full = can_skip;
+                }
+            }
+            const bool dflash_swa_skip_full    = (dflash_swa_action == SERVER_DFLASH_SWA_CHUNK_SKIP_ALL);
+            const bool dflash_swa_skip_partial = (dflash_swa_action == SERVER_DFLASH_SWA_CHUNK_PARTIAL);
+            const bool spec_prefill_skip_full  = dflash_swa_skip_full || dspine_prefill_skip_full;
             struct layer_inp_skip_guard {
                 llama_context * ctx;
                 bool active;
@@ -4871,8 +5365,8 @@ private:
                         llama_set_embeddings_layer_inp_skip(ctx, false);
                     }
                 }
-            } layer_inp_guard{ ctx_tgt, dflash_swa_skip_full };
-            if (dflash_swa_skip_full) {
+            } layer_inp_guard{ ctx_tgt, spec_prefill_skip_full };
+            if (spec_prefill_skip_full) {
                 llama_set_embeddings_layer_inp_skip(ctx_tgt, true);
             }
             const bool profile_target = runtime_cfg.profile_target;
@@ -4930,13 +5424,34 @@ private:
             metrics.on_decoded(slots);
 
             if (ret != 0) {
+                bool has_spec_verify = (tree_verify_slot != nullptr);
+                if (!has_spec_verify) {
+                    for (const auto & s : slots) {
+                        if (s.state == SLOT_STATE_GENERATING && !s.spec_draft.empty()) {
+                            has_spec_verify = true;
+                            break;
+                        }
+                    }
+                }
+
                 {
                     std::string err;
+                    error_type  err_type = ERROR_TYPE_SERVER;
 
-                    if (n_batch == 1 && ret == 1) {
-                        // TODO: try to terminate only the largest active slot/sequence and continue with the rest
-                        //       need to remove the tokens from the current batch too
-                        err = "Context size has been exceeded.";
+                    if (ret == 1) {
+                        // Try reclaiming idle slots first before giving up or shrinking n_batch.
+                        if (try_clear_idle_slots()) {
+                            SRV_WRN("cleared idle slots after KV exhaustion, retrying batch, i = %d, n_batch = %d, ret = %d\n", i, n_batch, ret);
+                            continue;
+                        }
+
+                        // Non-splittable batches (embedding M-RoPE batch, DDTree verify, or linear
+                        // speculative verify) and single-token batches cannot be sub-split without
+                        // violating batch invariants or repeating identical failed retries.
+                        if (batch_is_embd || has_spec_verify || n_tokens <= 1 || n_batch <= 1) {
+                            err      = "Context size has been exceeded.";
+                            err_type = ERROR_TYPE_EXCEED_CONTEXT_SIZE;
+                        }
                     }
 
                     if (ret == -1) {
@@ -4945,17 +5460,35 @@ private:
 
                     if (ret < -1) {
                         // TODO: update slot state based on llama_memory_seq_pos_min() and llama_memory_seq_pos_max()
-                        err = "Compute error.";
+                        const auto failure = llama_get_moe_prefill_error(ctx_tgt);
+                        if (failure.required_slots > 0) {
+                            err_type = ERROR_TYPE_MOE_PREFILL_ALLOCATION;
+                            err = string_format("Shared MoE prefill pool could not allocate or map the buffer for "
+                                    "layer %d, group %d (requested %d expert slots). ",
+                                    failure.layer, failure.group, failure.required_slots);
+                            if (failure.reserve_mib > 0) {
+                                err += string_format("Memory safety limit reached: %d MiB available, "
+                                        "%d MiB reserved, %d MiB per chunk (rounded up). ",
+                                        failure.available_mib, failure.reserve_mib, failure.chunk_mib);
+                            }
+                            err += "Free memory or shorten the prompt, then retry.";
+                        } else {
+                            err = format_decode_failure(ret, n_tokens, batch_is_embd, has_spec_verify);
+                        }
                     }
 
                     // TODO: handle ret == 2 (abort) when we start aborting
 
                     if (!err.empty()) {
-                        SRV_ERR("%s i = %d, n_batch = %d, ret = %d\n", err.c_str(), i, n_batch, ret);
+                        SRV_ERR("%s i = %d, n_batch = %d, n_tokens = %d, ret = %d\n", err.c_str(), i, n_batch, n_tokens, ret);
 
                         for (auto & slot : slots) {
                             if (slot.is_processing()) {
-                                send_error(slot, err);
+                                const error_type slot_err_type =
+                                    (err_type == ERROR_TYPE_EXCEED_CONTEXT_SIZE && (slot.n_ctx <= 0 || !slot.task || slot.task->n_tokens() <= 0))
+                                        ? ERROR_TYPE_SERVER
+                                        : err_type;
+                                send_error(slot, err, slot_err_type);
                                 slot.release();
 
                                 // note: it's complicated to keep track of how much of the current batch has been
@@ -4968,19 +5501,9 @@ private:
                     }
                 }
 
-                // retry with half the batch size to try to find a free slot in the KV cache
-                if (!try_clear_idle_slots()) {
-                    n_batch /= 2;
-                }
-
-                if (tree_verify_slot != nullptr && n_batch < tree_verify_slot->spec_tree.size()) {
-                    SRV_ERR("failed to find free KV space for %d-node DDTree verify batch; aborting slot\n",
-                            tree_verify_slot->spec_tree.size());
-                    send_error(*tree_verify_slot, "Context size has been exceeded.");
-                    tree_verify_slot->release();
-                    tree_verify_slot->prompt_clear(false);
-                    break;
-                }
+                // Strictly shrink below the failing slice size (n_tokens) rather than halving
+                // a much larger n_batch and repeating identical failing batches.
+                n_batch = std::max<int32_t>(1, n_tokens / 2);
 
                 SRV_WRN("failed to find free space in the KV cache, retrying with smaller batch size, i = %d, n_batch = %d, ret = %d\n", i, n_batch, ret);
 
@@ -5067,7 +5590,7 @@ private:
                 }
             }
 
-            if (deferred_spec_slot == nullptr && !dflash_swa_skip_full) {
+            if (deferred_spec_slot == nullptr && !spec_prefill_skip_full) {
                 bool spec_ok = true;
                 if (dflash_swa_skip_partial) {
                     std::vector<int32_t> src_rows;
@@ -5076,12 +5599,7 @@ private:
                     std::vector<int32_t> sub_n_seq_id;
                     std::vector<llama_seq_id *> sub_seq_id;
                     std::vector<int8_t> sub_logits;
-                    src_rows.reserve((size_t) batch_view.n_tokens);
-                    for (int32_t r = 0; r < batch_view.n_tokens; ++r) {
-                        if (batch_view.pos[r] >= dflash_swa_keep_from) {
-                            src_rows.push_back(r);
-                        }
-                    }
+                    server_dflash_swa_filter_rows(dflash_swa_plan, batch_view.pos, batch_view.n_tokens, src_rows);
                     if (!src_rows.empty()) {
                         sub_tokens.resize(src_rows.size());
                         sub_pos.resize(src_rows.size());
@@ -5111,9 +5629,16 @@ private:
                     spec_ok = common_speculative_process(spec.get(), batch_view);
                 }
                 if (!spec_ok) {
-                    SRV_ERR("%s", "failed to process speculative batch\n");
+                    SRV_ERR("%s", "failed to process speculative batch; aborting active slots\n");
 
-                    // TODO: handle error
+                    for (auto & slot : slots) {
+                        if (slot.is_processing()) {
+                            send_error(slot, "failed to process speculative draft batch", ERROR_TYPE_SERVER);
+                            slot.release();
+                            slot.prompt_clear(false);
+                        }
+                    }
+
                     break;
                 }
             }
@@ -5275,15 +5800,9 @@ private:
                     if (!slot.spec_tree.commit_tree_single_seq(
                             llama_get_memory(slot.ctx_tgt), slot.id, slot.spec_tree_anchor_pos, vr)) {
                         SRV_ERR("%s", "failed to commit DDTree winning path; aborting slot\n");
-                        slot.spec_tree.clear();
-                        slot.spec_draft.clear();
-                        slot.spec_tree_anchor_pos = -1;
-                        if (slot.ctx_dft) {
-                            common_context_seq_rm(slot.ctx_dft, slot.id, -1, -1);
-                        }
                         send_error(slot, "failed to commit speculative tree state", ERROR_TYPE_SERVER);
-                        slot.prompt_clear(false);
                         slot.release();
+                        slot.prompt_clear(false);
                         continue;
                     }
 
@@ -5324,15 +5843,9 @@ private:
                         };
                         if (!common_speculative_process_rows(spec.get(), batch_acc, vr.path_nodes.data())) {
                             SRV_ERR("%s", "failed to process gathered DDTree winning-path batch; aborting slot\n");
-                            slot.spec_tree.clear();
-                            slot.spec_draft.clear();
-                            slot.spec_tree_anchor_pos = -1;
-                            if (slot.ctx_dft) {
-                                common_context_seq_rm(slot.ctx_dft, slot.id, -1, -1);
-                            }
                             send_error(slot, "failed to process speculative tree batch", ERROR_TYPE_SERVER);
-                            slot.prompt_clear(false);
                             slot.release();
+                            slot.prompt_clear(false);
                             continue;
                         }
                     }
@@ -5487,14 +6000,9 @@ private:
                         batch_acc.n_tokens    = (int32_t) accepted.size();
                         if (!common_speculative_process(spec.get(), batch_acc)) {
                             SRV_ERR("%s", "failed to process deferred speculative accepted batch; aborting slot\n");
-                            slot.spec_draft.clear();
-                            slot.spec_i_batch.clear();
-                            if (slot.ctx_dft) {
-                                common_context_seq_rm(slot.ctx_dft, slot.id, -1, -1);
-                            }
                             send_error(slot, "failed to process speculative draft batch", ERROR_TYPE_SERVER);
-                            slot.prompt_clear(false);
                             slot.release();
+                            slot.prompt_clear(false);
                             continue;
                         }
                     }
@@ -5651,8 +6159,16 @@ void server_context::wakeup() {
     impl->queue_tasks.wakeup();
 }
 
+void server_context::wakeup_responses() {
+    impl->queue_results.wakeup();
+}
+
 llama_context * server_context::get_llama_context() const {
     return impl->ctx_tgt;
+}
+
+llama_context * server_context::get_draft_context() const {
+    return impl->ctx_dft.get();
 }
 
 server_response_reader server_context::get_response_reader() {
