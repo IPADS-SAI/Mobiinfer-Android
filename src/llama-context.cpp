@@ -1672,6 +1672,16 @@ void llama_context::set_embeddings_layer_inp_post_hc(bool value) {
     }
 }
 
+void llama_context::set_embeddings_layer_inp_tail_rows(uint32_t max_tail_rows) {
+    LLAMA_LOG_DEBUG("%s: max_tail_rows = %u\n", __func__, max_tail_rows);
+
+    if (cparams.embeddings_layer_inp_tail_rows != max_tail_rows) {
+        cparams.embeddings_layer_inp_tail_rows = max_tail_rows;
+        embd_layer_inp_row_offset = 0;
+        sched_need_reserve = true;
+    }
+}
+
 void llama_context::set_qsa_topk_capture(uint32_t lid, bool enable) {
     LLAMA_LOG_DEBUG("%s: lid = %u, enable = %d\n", __func__, lid, enable);
 
@@ -3696,6 +3706,7 @@ int llama_context::decode_prepare_memory(const llama_batch & batch_inp, uint32_t
 
 int llama_context::decode_run(const llama_batch & batch_inp, const decode_tree_verify & armed) {
     embd_pre_norm_valid = false;
+    embd_layer_inp_row_offset = 0;
     for (auto & qt : qsa_topk_out) {
         qt.width  = 0;
         qt.n_rows = 0;
@@ -3713,6 +3724,11 @@ int llama_context::decode_run(const llama_batch & batch_inp, const decode_tree_v
     const int prepare_ret = decode_prepare_input(batch_inp, armed, info);
     if (prepare_ret != 0) {
         return prepare_ret;
+    }
+
+    const uint32_t tail_cap = cparams.embeddings_layer_inp_tail_rows;
+    if (tail_cap > 0 && info.n_tokens_all > tail_cap) {
+        embd_layer_inp_row_offset = info.n_tokens_all - tail_cap;
     }
 
     std::unique_ptr<llama_memory_context_i> mctx;
@@ -4128,7 +4144,8 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     const auto n_embd     = hparams.n_embd;
     const auto n_embd_out = hparams.n_embd_out();
 
-    bool has_logits        = !(model.arch == LLM_ARCH_DFLASH &&
+    bool has_logits        = model.arch != LLM_ARCH_DSPINE &&
+                             !(model.arch == LLM_ARCH_DFLASH &&
                                model.dspark_markov_w1 != nullptr &&
                                model.dflash_shortlist_ids != nullptr);
     bool has_embd          = cparams.embeddings ||
@@ -4161,9 +4178,13 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
         embd_pre_norm.size = (size_t) n_embd_out * n_batch;
     }
 
+    const size_t layer_inp_rows = (cparams.embeddings_layer_inp_tail_rows > 0)
+            ? std::min<size_t>((size_t) n_batch, (size_t) cparams.embeddings_layer_inp_tail_rows)
+            : (size_t) n_batch;
+
     for (bool enabled : cparams.embeddings_layer_inp) {
         if (enabled) {
-            embd_layer_inp_float_count += (size_t) n_embd * n_batch;
+            embd_layer_inp_float_count += (size_t) n_embd * layer_inp_rows;
         }
     }
 
@@ -4207,12 +4228,15 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 
         auto * buft = ggml_backend_cpu_buffer_type();
         // try to use the host buffer of the device where the output tensor is allocated for faster transfer to system memory
-        auto * output_dev = model.dev_output();
-        auto * output_dev_host_buft = output_dev ? ggml_backend_dev_host_buffer_type(output_dev) : nullptr;
-        if (output_dev_host_buft) {
-            buft = output_dev_host_buft;
+        // (skip device host/ION buffer when the output buffer is empty, e.g. zero-logits DSpine draft context)
+        if (new_size > 0) {
+            auto * output_dev = model.dev_output();
+            auto * output_dev_host_buft = output_dev ? ggml_backend_dev_host_buffer_type(output_dev) : nullptr;
+            if (output_dev_host_buft) {
+                buft = output_dev_host_buft;
+            }
         }
-        buf_output.reset(ggml_backend_buft_alloc_buffer(buft, new_size));
+        buf_output.reset(ggml_backend_buft_alloc_buffer(buft, std::max<size_t>(new_size, 64)));
         if (buf_output == nullptr) {
             LLAMA_LOG_ERROR("%s: failed to allocate output buffer of size %.2f MiB\n", __func__, new_size / (1024.0 * 1024.0));
             return 0;
@@ -4236,7 +4260,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 
     for (uint32_t il = 0; il < embd_layer_inp.size(); ++il) {
         if (cparams.embeddings_layer_inp[il]) {
-            embd_layer_inp[il] = buffer_view<float>{(float *) (base + offset), (size_t) n_embd * n_batch};
+            embd_layer_inp[il] = buffer_view<float>{(float *) (base + offset), (size_t) n_embd * layer_inp_rows};
             offset += embd_layer_inp[il].size * sizeof(float);
         } else {
             embd_layer_inp[il] = buffer_view<float>{nullptr, 0};
@@ -4303,6 +4327,12 @@ void llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
     if (embeddings_layer_inp_skip) {
         return;
     }
+    const bool tail_mode  = cparams.embeddings_layer_inp_tail_rows > 0;
+    const size_t tail_start = tail_mode ? (size_t) embd_layer_inp_row_offset : 0;
+    const size_t ub_end     = token_offset + n_tokens;
+    if (tail_mode && ub_end <= tail_start) {
+        return;
+    }
     for (uint32_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
         if (!cparams.embeddings_layer_inp[il]) {
             continue;
@@ -4318,15 +4348,36 @@ void llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
         const size_t nbytes = ggml_nbytes(t);
         const size_t nfloats = nbytes / sizeof(float);
         GGML_ASSERT(n_tokens > 0);
-        GGML_ASSERT(nfloats % n_tokens == 0);
-
-        const size_t row_floats = nfloats / n_tokens;
-        const size_t dst_offset = token_offset * row_floats;
-        GGML_ASSERT(dst_offset + nfloats <= embd_layer_inp[il].size);
 
         ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), t);
         GGML_ASSERT(backend != nullptr);
-        ggml_backend_tensor_get_async(backend, t, embd_layer_inp[il].data + dst_offset, 0, nbytes);
+
+        if (!tail_mode) {
+            GGML_ASSERT(nfloats % n_tokens == 0);
+            const size_t row_floats = nfloats / n_tokens;
+            const size_t dst_offset = token_offset * row_floats;
+            GGML_ASSERT(dst_offset + nfloats <= embd_layer_inp[il].size);
+            ggml_backend_tensor_get_async(backend, t, embd_layer_inp[il].data + dst_offset, 0, nbytes);
+        } else {
+            const size_t t_rows = (size_t) t->ne[1];
+            GGML_ASSERT(t_rows > 0 && t_rows <= n_tokens);
+            GGML_ASSERT(nfloats % t_rows == 0);
+            const size_t row_floats = nfloats / t_rows;
+            const size_t row_bytes  = row_floats * sizeof(float);
+            const size_t g_start    = ub_end - t_rows;
+            const size_t src_row0   = (tail_start > g_start) ? (tail_start - g_start) : 0;
+            const size_t dst_row0   = (g_start > tail_start) ? (g_start - tail_start) : 0;
+            const size_t n_copy     = t_rows - src_row0;
+            if (n_copy == 0) {
+                continue;
+            }
+            GGML_ASSERT((dst_row0 + n_copy) * row_floats <= embd_layer_inp[il].size);
+            ggml_backend_tensor_get_async(
+                    backend, t,
+                    embd_layer_inp[il].data + dst_row0 * row_floats,
+                    src_row0 * row_bytes,
+                    n_copy * row_bytes);
+        }
     }
 }
 
@@ -4367,6 +4418,9 @@ void llama_context::extract_qsa_topk(
         ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), t);
         GGML_ASSERT(backend != nullptr);
 
+        const uint32_t t_rows = (uint32_t) ggml_nrows(t);
+        const uint32_t t_row0 = (cparams.embeddings_layer_inp_tail_rows > 0 && ubatch.n_tokens > t_rows)
+                ? (ubatch.n_tokens - t_rows) : 0u;
         int64_t out_r = 0;
         const size_t row_bytes = (size_t) width * sizeof(int32_t);
         for (uint32_t r = 0; r < ubatch.n_tokens; ++r) {
@@ -4374,11 +4428,16 @@ void llama_context::extract_qsa_topk(
                 continue;
             }
             GGML_ASSERT(n_outputs_prev + out_r < n_outputs_all);
-            ggml_backend_tensor_get_async(
-                    backend, t,
-                    out.data.data() + (size_t) (n_outputs_prev + out_r) * width,
-                    (size_t) r * t->nb[1],
-                    row_bytes);
+            int32_t * dst_row = out.data.data() + (size_t) (n_outputs_prev + out_r) * width;
+            if (r < t_row0) {
+                std::fill_n(dst_row, width, -1);
+            } else {
+                ggml_backend_tensor_get_async(
+                        backend, t,
+                        dst_row,
+                        (size_t) (r - t_row0) * t->nb[1],
+                        row_bytes);
+            }
             ++out_r;
         }
     }
@@ -5090,7 +5149,7 @@ void llama_context::output_reorder() {
             }
         }
 
-        if (embd_layer_inp.size() > 0) {
+        if (embd_layer_inp.size() > 0 && cparams.embeddings_layer_inp_tail_rows == 0) {
             for (int lid = 0; lid < (int) embd_layer_inp.size(); ++lid) {
                 if (embd_layer_inp[lid].size > 0) {
                     for (uint64_t k = 0; k < n_embd; ++k) {
@@ -5308,7 +5367,8 @@ llm_graph_params llama_context::graph_params(
         /*.a4_aux_rows  =*/ dflash_a4_state.aux_rows,
         /*.a4_block_rows=*/ dflash_a4_state.block_rows,
         /*.dflash_fused_inject =*/ !reserve && dflash_fused_inject,
-        /*.embeddings_layer_inp_skip =*/ !reserve && embeddings_layer_inp_skip,
+        /*.embeddings_layer_inp_skip      =*/ !reserve && embeddings_layer_inp_skip,
+        /*.embeddings_layer_inp_tail_rows =*/ cparams.embeddings_layer_inp_tail_rows,
         /*.dspine_active           =*/ !reserve && dspine_step_state.active,
         /*.dspine_valid_prev       =*/ dspine_step_state.valid_prev,
         /*.dspine_qsa_n_kv         =*/ dspine_step_state.qsa_n_kv_cap,
@@ -8131,6 +8191,16 @@ void llama_set_embeddings_layer_inp_post_hc(llama_context * ctx, bool value) {
     if (ctx) {
         ctx->set_embeddings_layer_inp_post_hc(value);
     }
+}
+
+void llama_set_embeddings_layer_inp_tail_rows(llama_context * ctx, uint32_t max_tail_rows) {
+    if (ctx) {
+        ctx->set_embeddings_layer_inp_tail_rows(max_tail_rows);
+    }
+}
+
+uint32_t llama_get_embeddings_layer_inp_row_offset(const llama_context * ctx) {
+    return ctx ? ctx->get_embeddings_layer_inp_row_offset() : 0u;
 }
 
 void llama_set_qsa_topk_capture(llama_context * ctx, uint32_t lid, bool enable) {

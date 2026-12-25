@@ -29,6 +29,9 @@ struct htp_top_k_mask_context {
     uint32_t row0, row1;           // rows this device handles
     uint32_t off_extra, off_score; // parts inside one row input slot
     uint32_t col0, ncols_out;      // PICKS: columns this device writes back
+    dma_addr_t dst_topk_data;      // EMIT_TOPK: dsts[1] base address
+    uint32_t   dst_topk_rs;        // EMIT_TOPK: dsts[1] row stride in bytes
+    bool       emit_topk;          // EMIT_TOPK: emit resolved cell IDs to dsts[1]
     atomic_uint barrier;           // PICKS: arrivals, barrier k waits for k * n_hvx
 
     uint8_t * blocks;
@@ -281,13 +284,63 @@ static inline HVX_Vector top_k_mask_f32_to_key_i32(HVX_Vector v) {
     return Q6_V_vmux_QVV(q_nan, v_nan_key, kvec);
 }
 
+static __attribute__((noinline)) void top_k_mask_emit_topk_row(
+        int32_t * restrict dst_tk,
+        const int32_t * restrict tk,
+        const int32_t * restrict ex,
+        const int32_t * restrict blk,
+        uint32_t n_top,
+        uint32_t n_pick,
+        uint32_t r,
+        uint32_t width,
+        uint32_t n_max_part,
+        uint32_t n_part,
+        int32_t  m2_j,
+        int32_t  m2_b) {
+    uint32_t out_pos = 0u;
+    // 1. Highest-score tail block partial cells first (matches ARGSORT(DESC) rank 0)
+    for (uint32_t c = 0u; c < n_max_part && out_pos < width; ++c) {
+        dst_tk[out_pos++] = ex[c];
+    }
+    // 2. All surviving full blocks except the lowest-scoring surviving full block m2_j
+    for (uint32_t j = 0u; j < n_top && out_pos < width; ++j) {
+        if ((int32_t) j == m2_j) {
+            continue;
+        }
+        const int32_t b = tk[j];
+        if (b >= 0 && (uint32_t) b < n_pick) {
+            const int32_t * bcells = blk + (size_t) (uint32_t) b * r;
+            for (uint32_t c = 0u; c < r && out_pos < width; ++c) {
+                dst_tk[out_pos++] = bcells[c];
+            }
+        }
+    }
+    // 2b. Emit the lowest-scoring surviving full block (g_m2 when k_min2 == r) right before
+    //     boundary partial cells so prefix [0..width-(r-1)) is 100% set-identical to ARGSORT(DESC)
+    if (m2_j >= 0 && m2_b >= 0 && (uint32_t) m2_b < n_pick && out_pos < width) {
+        const int32_t * bcells = blk + (size_t) (uint32_t) m2_b * r;
+        for (uint32_t c = 0u; c < r && out_pos < width; ++c) {
+            dst_tk[out_pos++] = bcells[c];
+        }
+    }
+    // 3. Lowest-score boundary partial cells last (matches ARGSORT(DESC) tail)
+    for (uint32_t c = n_max_part; c < n_part && out_pos < width; ++c) {
+        dst_tk[out_pos++] = ex[c];
+    }
+    // 4. Pad any remaining slots (only possible if an input block ID was OOB) with -1
+    while (out_pos < width) {
+        dst_tk[out_pos++] = -1;
+    }
+}
+
 // Resolve fused QSA block_topk per row directly in VTCM (replaces GET_ROWS + ARGSORT(514) +
 // 3x GET_ROWS). Finds the single max block (b_tail when t_rem > 0) and the 2 lowest-score
 // boundary blocks via 1-pass HVX vgather + L1D 32-lane reduction, copies their <= 2*(r-1)
 // kept partial cells into slot+off_extra (1 HVX vector padded with TOP_K_MASK_DEAD), and
 // marks those <= 3 slots in tk[] as TOP_K_MASK_DEAD so the full-block scatter skips them.
+// When dst_tk != NULL (HTP_TOP_K_MASK_EMIT_TOPK), also writes the resolved `width` cell IDs.
 static __attribute__((noinline)) void top_k_mask_resolve_block_pick(
-        const struct htp_top_k_mask_context * tctx, uint8_t * slot, HVX_Vector * tmp) {
+        const struct htp_top_k_mask_context * tctx, uint8_t * slot, HVX_Vector * tmp, int32_t * restrict dst_tk) {
     const struct htp_top_k_mask_kernel_params * kp = tctx->kparams;
 
     int32_t * restrict tk        = (int32_t *) slot;
@@ -470,7 +523,8 @@ static __attribute__((noinline)) void top_k_mask_resolve_block_pick(
     // Write the <= 2*(r-1) kept partial cells directly into VTCM ex[0..31] (unused lanes = TOP_K_MASK_DEAD)
     // and mark those <= 3 slots in tk[] as TOP_K_MASK_DEAD.
     hvx_vmem(ex) = Q6_V_vsplat_R(TOP_K_MASK_DEAD);
-    uint32_t n_part = 0u;
+    uint32_t n_part     = 0u;
+    uint32_t n_max_part = 0u;
     const int32_t  sp_j[3] = { g_max_j, g_m2_j, g_m1_j };
     const int32_t  sp_b[3] = { g_max_b, g_m2_b, g_m1_b };
     const uint32_t sp_k[3] = { k_max,   k_min2, k_min1 };
@@ -482,9 +536,18 @@ static __attribute__((noinline)) void top_k_mask_resolve_block_pick(
                 for (uint32_t c = 0u; c < sp_k[s]; ++c) {
                     ex[n_part++] = bcells[c];
                 }
+                if (s == 0u) {
+                    n_max_part = sp_k[0];
+                }
             }
             tk[sp_j[s]] = (int32_t) TOP_K_MASK_DEAD;
         }
+    }
+
+    if (dst_tk != NULL) {
+        const int32_t m2_j = (k_min2 == r && g_m2_j >= 0 && (uint32_t) g_m2_j < n_top &&
+                              tk[g_m2_j] != (int32_t) TOP_K_MASK_DEAD) ? g_m2_j : -1;
+        top_k_mask_emit_topk_row(dst_tk, tk, ex, blk, n_top, n_pick, r, width, n_max_part, n_part, m2_j, g_m2_b);
     }
 }
 
@@ -684,7 +747,10 @@ static void top_k_mask_run_items(const struct htp_top_k_mask_context * tctx, con
 
         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) it);
         if (ct == 0 && (kp->flags & HTP_TOP_K_MASK_BLOCK_PICK)) {
-            top_k_mask_resolve_block_pick(tctx, slot, tmp);
+            int32_t * dst_tk = tctx->emit_topk
+                ? (int32_t *) (uintptr_t) (tctx->dst_topk_data + (uint64_t) r * tctx->dst_topk_rs)
+                : NULL;
+            top_k_mask_resolve_block_pick(tctx, slot, tmp, dst_tk);
         }
         if (is_f16) {
             top_k_mask_scatter_tile_f16(tctx, slot, mrow, tile, tmp, c0, ncols, 0, kp->n_top, true);
@@ -802,7 +868,8 @@ static void top_k_mask_thread_picks(const htp_thread_t * th, unsigned int nth, u
     if (block_pick) {
         if (ith == 0) {
             htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, 0);
-            top_k_mask_resolve_block_pick(tctx, slot, tmp);
+            int32_t * dst_tk = tctx->emit_topk ? (int32_t *) (uintptr_t) tctx->dst_topk_data : NULL;
+            top_k_mask_resolve_block_pick(tctx, slot, tmp, dst_tk);
             htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, 0);
         }
         top_k_mask_barrier(&tctx->barrier, 2 * nth, tr, 1);
@@ -843,6 +910,40 @@ int op_top_k_mask(struct htp_ops_context * octx) {
     }
 
     const bool picks = kp->kernel_type == HTP_TOP_K_MASK_KERNEL_PICKS;
+    const bool emit_topk = (kp->flags & HTP_TOP_K_MASK_EMIT_TOPK) != 0;
+
+    dma_addr_t dst_topk_data = 0;
+    uint32_t   dst_topk_rs   = 0;
+    if (emit_topk) {
+        if ((kp->flags & HTP_TOP_K_MASK_BLOCK_PICK) == 0 || octx->ctx->mdev.count > 1) {
+            return HTP_STATUS_NO_SUPPORT;
+        }
+#ifdef HTP_OPS_CONTEXT_HAS_DSTS
+        const struct htp_tensor * dst_topk = octx->dsts[1];
+#else
+        const struct htp_tensor * dst_topk = NULL;
+#endif
+        const uint32_t total_rows = picks ? 1u : kp->u.rows.total_rows;
+        const uint32_t width      = kp->n_extra;
+        if (!dst_topk || dst_topk->type != HTP_TYPE_I32 || htp_tensor_is_extended(dst_topk) ||
+            dst_topk->data == 0u || (dst_topk->data & 3u) != 0u ||
+            dst_topk->nb[0] != sizeof(int32_t) || dst_topk->ne[3] != 1u) {
+            return HTP_STATUS_NO_SUPPORT;
+        }
+        if (dst_topk->ne[0] == width && dst_topk->ne[1] == total_rows && dst_topk->ne[2] == 1u &&
+            dst_topk->nb[1] >= width * sizeof(int32_t)) {
+            dst_topk_rs = dst_topk->nb[1];
+        } else if (dst_topk->ne[0] == 1u && dst_topk->ne[1] == width && dst_topk->ne[2] == total_rows &&
+                   dst_topk->nb[1] == sizeof(int32_t) && dst_topk->nb[2] >= width * sizeof(int32_t)) {
+            dst_topk_rs = dst_topk->nb[2];
+        } else {
+            return HTP_STATUS_NO_SUPPORT;
+        }
+        if ((dst_topk_rs & 3u) != 0u) {
+            return HTP_STATUS_NO_SUPPORT;
+        }
+        dst_topk_data = dst_topk->data;
+    }
 
     // mdev: ROWS gives this device a contiguous share of the rows, DMA writes are exempt from the 128B rule.
     // PICKS: every device scans the row, the write back is split by 64 column chunks.
@@ -882,9 +983,12 @@ int op_top_k_mask(struct htp_ops_context * octx) {
         .off_score = kp->off_score_units * HTP_TOP_K_MASK_UNIT,
         .row0      = dev_row0,
         .row1      = dev_row0 + dev_rows,
-        .col0      = dev_c0,
-        .ncols_out = dev_cols,
-        .blocks    = VTCM_LAYOUT_PTR(uint8_t, vtcm, kp->off_blocks_u * HTP_TOP_K_MASK_UNIT),
+        .col0          = dev_c0,
+        .ncols_out     = dev_cols,
+        .dst_topk_data = dst_topk_data,
+        .dst_topk_rs   = dst_topk_rs,
+        .emit_topk     = emit_topk,
+        .blocks        = VTCM_LAYOUT_PTR(uint8_t, vtcm, kp->off_blocks_u * HTP_TOP_K_MASK_UNIT),
         .mask      = VTCM_LAYOUT_PTR(uint8_t, vtcm, kp->off_mask_u * HTP_TOP_K_MASK_UNIT),
         .rowin     = VTCM_LAYOUT_PTR(uint8_t, vtcm, kp->off_rowin_u * HTP_TOP_K_MASK_UNIT),
         .tiles     = VTCM_LAYOUT_PTR(uint8_t, vtcm, kp->off_tiles_u * HTP_TOP_K_MASK_UNIT),

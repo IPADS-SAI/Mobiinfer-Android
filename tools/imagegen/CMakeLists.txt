@@ -102,6 +102,19 @@ if(ANDROID)
     set(GGML_HEXAGON ON CACHE BOOL "" FORCE)
     set(GGML_HEXAGON_HTP_BUILD_TYPE Release CACHE STRING "" FORCE)
     set(GGML_HEXAGON_HTP_DEBUG OFF CACHE BOOL "" FORCE)
+    if(ANDROID_ABI STREQUAL "arm64-v8a")
+        # Avoid bare armv8-a fallback for CPU text-encoder / VAE ops on Android arm64.
+        # armv8.2-a+dotprod+fp16 is supported on all Snapdragon HTP devices (v73+/SD855+)
+        # without requiring i8mm, while keeping standalone builds fully offline-reproducible.
+        # Runtime execution is guarded by imagegen_check_cpu_support() (getauxval AT_HWCAP)
+        # in imagegen_init_v2() and ImageEngine. Callers targeting legacy ARMv8.0 CPUs may
+        # explicitly opt out via -DGGML_CPU_ARM_ARCH="" or -DGGML_CPU_ARM_ARCH=armv8-a.
+        set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
+        set(GGML_LLAMAFILE ON CACHE BOOL "" FORCE)
+        if(NOT DEFINED GGML_CPU_ARM_ARCH)
+            set(GGML_CPU_ARM_ARCH "armv8.2-a+dotprod+fp16" CACHE STRING "" FORCE)
+        endif()
+    endif()
 endif()
 
 # Prevent stable-diffusion.cpp's CMakeLists.txt from running `git rev-parse`
@@ -133,6 +146,7 @@ target_include_directories(imagegen PRIVATE
     "${SDCPP_SOURCE_DIR}/src"
     "${SDCPP_SOURCE_DIR}/thirdparty")
 target_compile_definitions(imagegen PRIVATE
+    IMAGEGEN_CPU_ARM_ARCH="${GGML_CPU_ARM_ARCH}"
     IMAGEGEN_SDCPP_SOURCE_KEY="${SDCPP_SOURCE_KEY}"
     IMAGEGEN_SDCPP_SOURCE_TREE="${SDCPP_SOURCE_TREE}"
     IMAGEGEN_SDCPP_COMMIT="${SDCPP_COMMIT}"
@@ -150,4 +164,15 @@ set_target_properties(imagegen PROPERTIES
 if(ANDROID)
     add_executable(test-imagegen-conv EXCLUDE_FROM_ALL test_imagegen_conv.cpp)
     target_link_libraries(test-imagegen-conv PRIVATE ggml ggml-hexagon log)
+endif()
+
+if(NOT ANDROID AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_wan_vae_conv2d.cpp" AND TARGET ggml)
+    add_executable(test-wan-vae-conv2d EXCLUDE_FROM_ALL test_wan_vae_conv2d.cpp)
+    target_compile_definitions(test-wan-vae-conv2d PRIVATE GGML_MAX_NAME=160)
+    target_include_directories(test-wan-vae-conv2d PRIVATE
+        "${SDCPP_SOURCE_DIR}/include"
+        "${SDCPP_SOURCE_DIR}/src"
+        "${SDCPP_SOURCE_DIR}/src/core"
+        "${SDCPP_SOURCE_DIR}/thirdparty")
+    target_link_libraries(test-wan-vae-conv2d PRIVATE stable-diffusion ggml)
 endif()

@@ -7,6 +7,7 @@
 // llama ggml at link time. Kotlin loads "imagegen" separately from "mobiinfer".
 //
 // Exposes a minimal API to Kotlin (class com.mobiinfer.demo.ImageEngine):
+//   - nativeCheckCpuSupport() -> String? (null if supported, diagnostic reason if unsupported)
 //   - nativeConfigureRuntime(filesDir, adspLibDir)
 //   - nativeInit(diffusion, llm, vae, tokenizer, nThreads, backend, hexagonArch) -> bool
 //   - nativeInitEx(..., connectors, moeManifest, moeMode, moeBackend, moeBudgetMb, ...) -> bool
@@ -37,6 +38,7 @@
 #include "android_env_guard.h"
 #include "image_policy.h"
 #include "imagegen.h"
+#include "jni_guard.h"
 #include "jni_utf8.h"
 #include "sd_moe_provider.h"
 
@@ -51,61 +53,14 @@
 
 namespace {
 
-class ScopedJniUtfChars {
-public:
-    ScopedJniUtfChars(JNIEnv * env, jstring jstr) noexcept
-        : env_(env), jstr_(jstr), chars_(nullptr) {
-        if (env_ && jstr_) {
-            chars_ = env_->GetStringUTFChars(jstr_, nullptr);
-        }
-    }
-
-    ~ScopedJniUtfChars() {
-        release();
-    }
-
-    ScopedJniUtfChars(const ScopedJniUtfChars &) = delete;
-    ScopedJniUtfChars & operator=(const ScopedJniUtfChars &) = delete;
-
-    explicit operator bool() const noexcept { return chars_ != nullptr; }
-    const char * c_str() const noexcept { return chars_; }
-    std::string str() const { return chars_ ? std::string(chars_) : std::string(); }
-
-    void release() noexcept {
-        if (env_ && jstr_ && chars_) {
-            env_->ReleaseStringUTFChars(jstr_, chars_);
-            chars_ = nullptr;
-        }
-    }
-
-private:
-    JNIEnv * env_;
-    jstring jstr_;
-    const char * chars_;
-};
+using jni_guard::ScopedJniUtfChars;
 
 static std::string jstringToStdString(JNIEnv * env, jstring jStr) {
-    if (!env || !jStr) {
-        return {};
-    }
-    ScopedJniUtfChars scoped(env, jStr);
-    if (!scoped) {
-        if (env->ExceptionCheck()) {
-            env->ExceptionClear();
-        }
-        return {};
-    }
-    return scoped.str();
+    return jni_guard::jstring_to_std_string(env, jStr);
 }
 
 static jstring newJStringFromUtf8(JNIEnv * env, const std::string & s) {
-    if (!env) {
-        return nullptr;
-    }
-    const auto utf16 = jni_utf8::utf8_to_utf16(s);
-    return env->NewString(
-        reinterpret_cast<const jchar *>(utf16.data()),
-        static_cast<jsize>(utf16.size()));
+    return jni_utf8::new_jstring(env, s);
 }
 
 } // namespace
@@ -519,6 +474,17 @@ static jboolean init_imagegen_locked(
         bool is_ext_init) {
     release_context_and_moe_locked();
 
+    char cpu_err[256] = {0};
+    if (!imagegen_check_cpu_support(cpu_err, sizeof(cpu_err))) {
+        const std::string err = cpu_err[0] != '\0'
+            ? std::string(cpu_err)
+            : "ImageGen CPU backend requires unsupported ARM64 CPU features";
+        set_last_error(err);
+        crit("imagegen init blocked: %s", err.c_str());
+        LOG_E("%s", err.c_str());
+        return JNI_FALSE;
+    }
+
     if (model.empty()) {
         set_last_error("diffusion model path is empty");
         LOG_E("diffusion model path is empty");
@@ -639,6 +605,28 @@ static jboolean init_imagegen_locked(
 }
 
 extern "C" {
+
+// Authoritative kernel AT_HWCAP check executed immediately after dlopen("imagegen")
+// (libimagegen.so itself is compiled as baseline armv8-a). Returns null when the
+// CPU supports all ISA extensions compiled into ggml-cpu, or a diagnostic string
+// explaining which required features are absent.
+JNIEXPORT jstring JNICALL
+Java_com_mobiinfer_demo_ImageEngine_nativeCheckCpuSupport(JNIEnv * env, jobject /*thiz*/) {
+    return jni_guard::jni_catch_all_or_throw(
+        env,
+        [&]() -> jstring {
+            char err_buf[256] = {0};
+            if (imagegen_check_cpu_support(err_buf, sizeof(err_buf))) {
+                return nullptr;
+            }
+            const std::string msg = err_buf[0] != '\0'
+                ? std::string(err_buf)
+                : "ImageGen CPU backend requires unsupported ARM64 CPU features";
+            return newJStringFromUtf8(env, msg);
+        },
+        static_cast<jstring>(nullptr),
+        [](const char *) {});
+}
 
 // Configure runtime paths once after loading libimagegen.so:
 //   - filesDir: app private files directory for pipeline.log (no hardcoded package path)
@@ -942,43 +930,62 @@ Java_com_mobiinfer_demo_ImageEngine_nativeGenerate(
 
 JNIEXPORT jstring JNICALL
 Java_com_mobiinfer_demo_ImageEngine_nativeLastError(JNIEnv * env, jobject /*thiz*/) {
-    return newJStringFromUtf8(env, get_last_error());
+    return jni_guard::jni_catch_all_with_fallback(
+        [&]() { return newJStringFromUtf8(env, get_last_error()); },
+        [&]() { return jni_utf8::new_jstring(env, ""); },
+        [](const char * msg) { LOG_E("nativeLastError threw: %s", msg); });
 }
 
 JNIEXPORT jstring JNICALL
 Java_com_mobiinfer_demo_ImageEngine_nativeModelVersion(JNIEnv * env, jobject /*thiz*/) {
-    std::string version = "Unknown";
-    {
-        std::lock_guard<std::mutex> ctx_lock(g_ctx_mutex);
-        if (g_ctx != nullptr) {
-            const char * v = imagegen_model_version(g_ctx);
-            if (v != nullptr && *v != '\0') {
-                version = v;
+    return jni_guard::jni_catch_all_with_fallback(
+        [&]() {
+            std::string version = "Unknown";
+            {
+                std::lock_guard<std::mutex> ctx_lock(g_ctx_mutex);
+                if (g_ctx != nullptr) {
+                    const char * v = imagegen_model_version(g_ctx);
+                    if (v != nullptr && *v != '\0') {
+                        version = v;
+                    }
+                }
             }
-        }
-    }
-    return newJStringFromUtf8(env, version);
+            return newJStringFromUtf8(env, version);
+        },
+        [&]() { return jni_utf8::new_jstring(env, "Unknown"); },
+        [](const char * msg) { LOG_E("nativeModelVersion threw: %s", msg); });
 }
 
 JNIEXPORT void JNICALL
 Java_com_mobiinfer_demo_ImageEngine_nativeSetProgressListener(
         JNIEnv * env, jobject /*thiz*/, jobject listener) {
-    std::lock_guard<std::mutex> lock(g_listener_mutex);
-    if (g_progress_listener != nullptr) {
-        env->DeleteGlobalRef(g_progress_listener);
-        g_progress_listener = nullptr;
-    }
-    if (listener != nullptr) {
-        g_progress_listener = env->NewGlobalRef(listener);
-    }
+    jni_guard::jni_catch_all_void(
+        [&]() {
+            if (!env) {
+                return;
+            }
+            std::lock_guard<std::mutex> lock(g_listener_mutex);
+            if (g_progress_listener != nullptr) {
+                env->DeleteGlobalRef(g_progress_listener);
+                g_progress_listener = nullptr;
+            }
+            if (listener != nullptr) {
+                g_progress_listener = env->NewGlobalRef(listener);
+            }
+        },
+        [](const char * msg) { LOG_E("nativeSetProgressListener threw: %s", msg); });
 }
 
 JNIEXPORT void JNICALL
 Java_com_mobiinfer_demo_ImageEngine_nativeFree(JNIEnv * /*env*/, jobject /*thiz*/) {
-    std::lock_guard<std::mutex> ctx_lock(g_ctx_mutex);
-    if (release_context_and_moe_locked()) {
-        LOG_I("imagegen freed");
-    }
+    jni_guard::jni_catch_all_void(
+        [&]() {
+            std::lock_guard<std::mutex> ctx_lock(g_ctx_mutex);
+            if (release_context_and_moe_locked()) {
+                LOG_I("imagegen freed");
+            }
+        },
+        [](const char * msg) { LOG_E("nativeFree threw: %s", msg); });
 }
 
 } // extern "C"

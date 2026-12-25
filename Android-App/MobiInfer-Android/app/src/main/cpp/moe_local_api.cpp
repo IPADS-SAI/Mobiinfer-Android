@@ -546,6 +546,7 @@ int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const st
         {
             auto rd = impl->server->get_response_reader();
             server_task task(SERVER_TASK_TYPE_ENSURE_MMPROJ);
+            task.prewarm_mmproj = true;
             task.id = rd.get_new_id();
             rd.post_task(std::move(task));
             auto task_res = rd.next([this, &req]() {
