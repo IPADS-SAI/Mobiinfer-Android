@@ -1279,6 +1279,8 @@ static bool htp_matmul_check_types(
             case GGML_TYPE_IQ5_NL_G16:
             case GGML_TYPE_Q4_0:
             case GGML_TYPE_Q4_1:
+            case GGML_TYPE_Q5_0:
+            case GGML_TYPE_Q5_1:
             case GGML_TYPE_Q8_0:
             case GGML_TYPE_IQ3_XXS:
             case GGML_TYPE_IQ4_NL:
@@ -1337,6 +1339,8 @@ static bool htp_matmul_check_types(
         case GGML_TYPE_IQ5_NL_G16:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_IQ3_XXS:
         case GGML_TYPE_IQ4_NL:
@@ -2023,6 +2027,7 @@ bool htp_kparams_solve_repeat_get_rows(
         src0->type != GGML_TYPE_IQ2_NL && src0->type != GGML_TYPE_IQ3_NL &&
         src0->type != GGML_TYPE_IQ2_NL_G16 && src0->type != GGML_TYPE_IQ3_NL_G16 && src0->type != GGML_TYPE_IQ5_NL_G16 &&
         src0->type != GGML_TYPE_Q4_0 && src0->type != GGML_TYPE_IQ4_NL &&
+        src0->type != GGML_TYPE_Q5_0 && src0->type != GGML_TYPE_Q5_1 &&
         src0->type != GGML_TYPE_Q8_0 && src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q5_K && src0->type != GGML_TYPE_Q6_K) {
         return false;
     }
@@ -5672,6 +5677,8 @@ bool htp_kparams_solve_get_rows_mean_pool(
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
         case GGML_TYPE_Q6_K:
@@ -5778,6 +5785,7 @@ bool htp_kparams_solve_get_rows_transpose(
             wtype != GGML_TYPE_IQ2_NL && wtype != GGML_TYPE_IQ3_NL &&
             wtype != GGML_TYPE_IQ2_NL_G16 && wtype != GGML_TYPE_IQ3_NL_G16 && wtype != GGML_TYPE_IQ5_NL_G16 &&
             wtype != GGML_TYPE_Q8_0 && wtype != GGML_TYPE_Q4_0 && wtype != GGML_TYPE_IQ4_NL &&
+            wtype != GGML_TYPE_Q5_0 && wtype != GGML_TYPE_Q5_1 &&
             wtype != GGML_TYPE_Q4_K && wtype != GGML_TYPE_Q5_K && wtype != GGML_TYPE_Q6_K) {
             return false;
         }
@@ -5788,6 +5796,7 @@ bool htp_kparams_solve_get_rows_transpose(
             wtype != GGML_TYPE_IQ2_NL_G16 && wtype != GGML_TYPE_IQ3_NL_G16 && wtype != GGML_TYPE_IQ5_NL_G16 &&
             wtype != GGML_TYPE_Q8_0 &&
             wtype != GGML_TYPE_Q4_0 && wtype != GGML_TYPE_IQ4_NL && wtype != GGML_TYPE_Q4_K &&
+            wtype != GGML_TYPE_Q5_0 && wtype != GGML_TYPE_Q5_1 &&
             wtype != GGML_TYPE_Q5_K && wtype != GGML_TYPE_Q6_K) {
             return false;
         }
