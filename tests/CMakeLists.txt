@@ -802,6 +802,23 @@ if (UNIX)
     target_compile_features(test-android-env-guard PRIVATE cxx_std_17)
     llama_test(test-android-env-guard)
     set_tests_properties(test-android-env-guard PROPERTIES TIMEOUT 10)
+
+    add_executable(test-jni-utf8
+        ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp/tests/test-jni-utf8.cpp)
+    target_include_directories(test-jni-utf8 PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp)
+    target_compile_features(test-jni-utf8 PRIVATE cxx_std_17)
+    llama_test(test-jni-utf8)
+    set_tests_properties(test-jni-utf8 PROPERTIES TIMEOUT 10)
+
+    add_executable(test-jni-c-abi-guard
+        ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp/tests/test-jni-c-abi-guard.cpp)
+    target_include_directories(test-jni-c-abi-guard PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp
+        ${PROJECT_SOURCE_DIR}/tools/imagegen)
+    target_compile_features(test-jni-c-abi-guard PRIVATE cxx_std_17)
+    llama_test(test-jni-c-abi-guard)
+    set_tests_properties(test-jni-c-abi-guard PROPERTIES TIMEOUT 10)
 endif()
 
 add_executable(test-sched-graph-cache test-sched-graph-cache.cpp)
