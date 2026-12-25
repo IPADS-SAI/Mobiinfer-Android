@@ -2,6 +2,53 @@
 #include "ssm-conv.cuh"
 #include "unary.cuh"
 
+#include <cstring>
+
+struct ssm_conv_tree_taps {
+    int8_t col[8][16];
+};
+
+template <bool apply_silu, size_t split_d_inner, size_t d_conv>
+static __global__ void ssm_conv_tree_f32(const float * __restrict__ src0, const float * __restrict__ src1,
+                                         const float * __restrict__ bias,
+                                         const int src0_nb0, const int src0_nb1, const int src0_nb2, const int src1_nb1,
+                                         float * __restrict__ dst, const int dst_nb0, const int dst_nb1, const int dst_nb2,
+                                         const int64_t n_t, const ssm_conv_tree_taps taps) {
+    ggml_cuda_pdl_lc();
+    GGML_UNUSED(src0_nb0);
+    const int tid  = threadIdx.x;
+    const int bidx = blockIdx.x;
+    const int bidy = blockIdx.y;
+
+    const float * x_block = (const float *) ((const char *) src0 + bidx * src0_nb2 + bidy * split_d_inner * src0_nb1);
+    const float * w_block = (const float *) ((const char *) src1 + bidy * split_d_inner * src1_nb1);
+    float *       y_block = (float *) ((char *) dst + bidx * dst_nb2 + bidy * split_d_inner * dst_nb0);
+
+    const int stride_x = src0_nb1 / sizeof(float);
+    const int stride_w = src1_nb1 / sizeof(float);
+    const int stride_y = dst_nb1 / sizeof(float);
+
+    float w[d_conv] = { 0.0f };
+
+    ggml_cuda_pdl_sync();
+#pragma unroll
+    for (size_t j = 0; j < d_conv; j++) {
+        w[j] = w_block[tid * stride_w + j];
+    }
+
+    const float b = bias != nullptr ? bias[bidy * split_d_inner + tid] : 0.0f;
+
+    for (int64_t i = 0; i < n_t; i++) {
+        float sumf = 0.0f;
+#pragma unroll
+        for (size_t j = 0; j < d_conv; j++) {
+            sumf += x_block[tid * stride_x + taps.col[i][j]] * w[j];
+        }
+        sumf += b;
+        y_block[i * stride_y + tid] = apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf;
+    }
+}
+
 template <bool apply_silu, size_t split_d_inner, size_t d_conv>
 static __global__ void ssm_conv_f32(const float * __restrict__ src0, const float * __restrict__ src1,
                                     const float * __restrict__ bias,
@@ -153,6 +200,32 @@ static void ssm_conv_f32_cuda(const float * src0, const float * src1, const floa
     }
 }
 
+template <bool apply_silu>
+static void ssm_conv_tree_f32_cuda(const float * src0, const float * src1, const float * bias, const int src0_nb0, const int src0_nb1,
+                                   const int src0_nb2, const int src1_nb1, float * dst, const int dst_nb0, const int dst_nb1,
+                                   const int dst_nb2, const int64_t nc, const int64_t nr, const int64_t n_t,
+                                   const int64_t n_s, const ssm_conv_tree_taps & taps, cudaStream_t stream) {
+    const int threads = 128;
+    GGML_ASSERT(nr % threads == 0);
+
+    auto launch_kernel = [&](auto NC) {
+        constexpr int kNC = decltype(NC)::value;
+        const dim3 blocks(n_s, (nr + threads - 1) / threads, 1);
+        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks, threads, 0, stream);
+        ggml_cuda_kernel_launch(ssm_conv_tree_f32<apply_silu, threads, kNC>, launch_params, src0, src1, bias, src0_nb0, src0_nb1,
+                                src0_nb2, src1_nb1, dst, dst_nb0, dst_nb1, dst_nb2, n_t, taps);
+    };
+
+    switch (nc) {
+        case 3:  launch_kernel(std::integral_constant<int, 3 >{}); break;
+        case 4:  launch_kernel(std::integral_constant<int, 4 >{}); break;
+        case 5:  launch_kernel(std::integral_constant<int, 5 >{}); break;
+        case 9:  launch_kernel(std::integral_constant<int, 9 >{}); break;
+        case 15: launch_kernel(std::integral_constant<int, 15>{}); break;
+        default: GGML_ABORT("Only support kernel sizes 3, 4, 5, 9, 15 right now.");
+    }
+}
+
 void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * bias_add_node, ggml_tensor * silu_dst) {
     const struct ggml_tensor * src0 = dst->src[0];  // conv_x
     const struct ggml_tensor * src1 = dst->src[1];  // conv1d.weight
@@ -190,6 +263,48 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, g
         GGML_ASSERT(bias->type == GGML_TYPE_F32);
         GGML_ASSERT(ggml_is_contiguous(bias));
         GGML_ASSERT(ggml_nelements(bias) == nr);
+    }
+
+    const int32_t n_tree_nodes = ggml_get_op_params_i32(dst, 0);
+    if (n_tree_nodes > 0) {
+        GGML_ASSERT(n_tree_nodes == n_t && n_tree_nodes <= 8 && n_s == 1 && nc > 0 && nc <= 16);
+        int8_t tree_parent[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+        const int32_t w0 = ggml_get_op_params_i32(dst, 1);
+        const int32_t w1 = ggml_get_op_params_i32(dst, 2);
+        std::memcpy(&tree_parent[0], &w0, sizeof(w0));
+        std::memcpy(&tree_parent[4], &w1, sizeof(w1));
+        GGML_ASSERT(tree_parent[0] == -1);
+        for (int32_t t = 1; t < n_tree_nodes; ++t) {
+            GGML_ASSERT(tree_parent[t] >= 0 && tree_parent[t] < t);
+        }
+
+        const int state_cols = (int) nc - 1;
+        ssm_conv_tree_taps taps = {};
+        for (int t = 0; t < (int) n_t; ++t) {
+            for (int k = 0; k < (int) nc; ++k) {
+                int cur = t;
+                int rem = state_cols - k;
+                while (rem > 0 && cur >= 0) {
+                    cur = tree_parent[cur];
+                    --rem;
+                }
+                if (cur >= 0) {
+                    taps.col[t][k] = (int8_t) (state_cols + cur);
+                } else {
+                    const int hist_idx = state_cols - 1 - rem;
+                    taps.col[t][k] = (int8_t) (hist_idx < 0 ? 0 : (hist_idx >= state_cols ? state_cols - 1 : hist_idx));
+                }
+            }
+        }
+
+        if (fuse_silu) {
+            ssm_conv_tree_f32_cuda<true>(src0_d, src1_d, bias_d, src0->nb[0], src0->nb[1], src0->nb[2], src1->nb[1], dst_d,
+                                         out->nb[0], out->nb[1], out->nb[2], nc, nr, n_t, n_s, taps, stream);
+        } else {
+            ssm_conv_tree_f32_cuda<false>(src0_d, src1_d, bias_d, src0->nb[0], src0->nb[1], src0->nb[2], src1->nb[1], dst_d,
+                                          out->nb[0], out->nb[1], out->nb[2], nc, nr, n_t, n_s, taps, stream);
+        }
+        return;
     }
 
     if (fuse_silu) {
