@@ -79,6 +79,7 @@ class ModelManagerActivity : AppCompatActivity() {
     private lateinit var modelAdapter: ModelAdapter
     private lateinit var localApiController: LocalApiSettingsController
     private lateinit var imageApiController: ImageApiSettingsController
+    private lateinit var agentToolsController: AgentToolsSettingsController
 
     private var lastRunningModelId: String? = null
     private var pendingDownloadModelId: String? = null
@@ -206,8 +207,13 @@ class ModelManagerActivity : AppCompatActivity() {
             onShowRuntimeLogs = ::showRuntimeLogViewerDialog,
             onRequestNotificationPermission = ::maybeRequestLocalApiNotificationPermission,
         )
+        agentToolsController = AgentToolsSettingsController(
+            activity = this,
+            engine = engine,
+        )
 
         localApiController.setup()
+        agentToolsController.setup()
         setupModelList()
         setupOrphanedModelStorage()
         setupVisionResolution()
@@ -2396,6 +2402,7 @@ class ModelManagerActivity : AppCompatActivity() {
             localApiController.refresh()
         }
         imageApiController.refresh()
+        agentToolsController.refresh()
         refreshStates()
     }
 
@@ -2430,6 +2437,9 @@ class ModelManagerActivity : AppCompatActivity() {
         }
         if (::imageApiController.isInitialized) {
             imageApiController.dismissDialogs()
+        }
+        if (::agentToolsController.isInitialized) {
+            agentToolsController.dismissDialogs()
         }
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         super.onDestroy()

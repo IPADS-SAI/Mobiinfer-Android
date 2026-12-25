@@ -41,7 +41,7 @@ data class WebSearchProviderConfig(
     val customHttpMethod: CustomJsonHttpMethod = CustomJsonHttpMethod.GET,
 ) {
     override fun toString(): String =
-        "WebSearchProviderConfig(type=$type, endpointUrl=$endpointUrl, " +
+        "WebSearchProviderConfig(type=$type, endpointUrl=${McpServerConfig.redactEndpointUrl(endpointUrl)}, " +
             "apiKey=${if (apiKey.isNullOrEmpty()) "null" else "<redacted>"}, " +
             "customHttpMethod=$customHttpMethod)"
 }

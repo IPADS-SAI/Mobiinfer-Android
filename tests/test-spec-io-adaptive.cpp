@@ -814,6 +814,211 @@ void test_env_parsing_and_c_api_null_safety() {
     CHECK(!llama_moe_get_io_telemetry(nullptr, nullptr));
 }
 
+void test_dspine_conf_hit_rate_gate_high_vs_low_hit() {
+    const float lo_probs[7]  = { 0.20f, 0.25f, 0.18f, 0.15f, 0.10f, 0.08f, 0.05f };
+    const float mid_probs[7] = { 0.70f, 0.70f, 0.60f, 0.50f, 0.50f, 0.50f, 0.50f };
+
+    common_speculative_dspine_conf_config cfg{}; // AUTO mode, p_min_tok=0.25, p_min_cum=0.15, hit=[<=0.91 on, >=0.94 off]
+    CHECK(cfg.mode == COMMON_SPEC_DSPINE_CONF_MODE_AUTO);
+
+    // 1. High-hit DRAM-resident MoE regime (W=192, ~97% hit): AUTO mode must bypass conf-cutoff
+    //    even on uncertain prose chains so full speculative proposal depth is preserved.
+    common_speculative_io_adaptive_config io_cfg{};
+    common_speculative_io_adaptive_state  io_st{};
+    io_st.reset();
+    common_speculative_dspine_conf_gate_state gate{};
+    gate.reset();
+    common_speculative_dspine_conf_stats stats{};
+
+    for (int step = 0; step < 12; ++step) {
+        const auto obs = make_step_obs(/*k=*/6, /*a=*/3, /*miss1=*/3.5f, /*t_miss=*/0.55f,
+                                       /*t_base=*/62.0f, /*hit=*/0.97f, /*W=*/192, /*max_rows=*/8);
+        io_st.observe(io_cfg, obs, 6);
+        if (io_st.has_io_sample) {
+            gate.update_hit_rate(cfg, 1.0f - io_st.miss_rate_ema);
+        }
+        const bool bypassed = (cfg.mode == COMMON_SPEC_DSPINE_CONF_MODE_AUTO) && !gate.should_apply(cfg);
+        const int32_t k_take = common_speculative_dspine_conf_truncate(
+                cfg, lo_probs, 7, 7, /*obs_p_geo=*/0.60f, &gate);
+        stats.record(7, k_take, bypassed);
+        CHECK_MSG(k_take == 7, "97% hit rate must bypass conf-cutoff, got k_take=" + std::to_string(k_take));
+    }
+    CHECK(!gate.active);
+    CHECK(stats.n_hit_bypass == 12);
+    CHECK(stats.n_truncated == 0);
+
+    // 2. Low-hit UFS-bound MoE regime (W=96, ~86% hit): AUTO mode must engage conf-cutoff
+    //    and prune uncertain tail rows while still respecting high-AL bypass_p_geo.
+    io_st.reset();
+    gate.reset();
+    stats = {};
+    for (int step = 0; step < 12; ++step) {
+        const auto obs = make_step_obs(/*k=*/6, /*a=*/3, /*miss1=*/34.0f, /*t_miss=*/0.70f,
+                                       /*t_base=*/75.0f, /*hit=*/0.86f, /*W=*/96, /*max_rows=*/8);
+        io_st.observe(io_cfg, obs, 6);
+        if (io_st.has_io_sample) {
+            gate.update_hit_rate(cfg, 1.0f - io_st.miss_rate_ema);
+        }
+    }
+    CHECK_MSG(gate.active, "86% hit rate must engage conf-cutoff");
+    CHECK(gate.should_apply(cfg));
+    CHECK(common_speculative_dspine_conf_truncate(cfg, lo_probs,  7, 7, /*obs_p_geo=*/0.60f, &gate) == 2);
+    CHECK(common_speculative_dspine_conf_truncate(cfg, mid_probs, 7, 7, /*obs_p_geo=*/0.60f, &gate) == 3);
+    // High-AL streak bypass (p_geo >= 0.78) still applies cleanly when engaged.
+    CHECK(common_speculative_dspine_conf_truncate(cfg, lo_probs,  7, 7, /*obs_p_geo=*/0.85f, &gate) == 7);
+}
+
+void test_dspine_conf_hit_rate_gate_hysteresis_no_chatter() {
+    const float lo_probs[7] = { 0.20f, 0.25f, 0.18f, 0.15f, 0.10f, 0.08f, 0.05f };
+    common_speculative_dspine_conf_config     cfg{}; // enable <= 0.91, disable >= 0.94
+    common_speculative_dspine_conf_gate_state gate{};
+    gate.reset();
+
+    // Fresh state starts bypassed; deadband sample (0.925) must stay bypassed.
+    CHECK(!gate.update_hit_rate(cfg, 0.925f));
+    CHECK(common_speculative_dspine_conf_truncate(cfg, lo_probs, 7, 7, 0.55f, &gate) == 7);
+
+    // Drop to enable boundary (0.91) -> engages.
+    CHECK(gate.update_hit_rate(cfg, 0.91f));
+    CHECK(common_speculative_dspine_conf_truncate(cfg, lo_probs, 7, 7, 0.55f, &gate) == 2);
+
+    // Chattering inside (0.91, 0.94) must remain engaged without flipping.
+    for (float hr : { 0.915f, 0.925f, 0.935f, 0.939f, 0.920f, 0.912f }) {
+        CHECK_MSG(gate.update_hit_rate(cfg, hr),
+                  "Hysteresis must hold engaged at hit=" + std::to_string(hr));
+        CHECK(common_speculative_dspine_conf_truncate(cfg, lo_probs, 7, 7, 0.55f, &gate) == 2);
+    }
+
+    // Rise to disable boundary (0.94) -> disengages cleanly.
+    CHECK(!gate.update_hit_rate(cfg, 0.94f));
+    CHECK(common_speculative_dspine_conf_truncate(cfg, lo_probs, 7, 7, 0.55f, &gate) == 7);
+
+    // Chattering inside (0.91, 0.94) must remain bypassed without flipping.
+    for (float hr : { 0.935f, 0.925f, 0.915f, 0.911f, 0.930f }) {
+        CHECK_MSG(!gate.update_hit_rate(cfg, hr),
+                  "Hysteresis must hold bypassed at hit=" + std::to_string(hr));
+        CHECK(common_speculative_dspine_conf_truncate(cfg, lo_probs, 7, 7, 0.55f, &gate) == 7);
+    }
+
+    // Standalone counter tracker (used when io_adapt is disabled or n_seq > 1):
+    gate.reset();
+    int64_t uniq = 1000;
+    int64_t miss = 50;
+    // Baseline snapshot
+    CHECK(!gate.observe_telemetry_counters(cfg, uniq, miss));
+    // Cold step-0 burst (mr = 50% > 35%) must be skipped (stays bypassed).
+    uniq += 400; miss += 200;
+    CHECK(!gate.observe_telemetry_counters(cfg, uniq, miss));
+    // Warm 97% hit steps keep gate bypassed.
+    for (int s = 0; s < 5; ++s) {
+        uniq += 400; miss += 12; // 97% hit
+        CHECK(!gate.observe_telemetry_counters(cfg, uniq, miss));
+    }
+    // Dynamic shrink to 86% hit -> EWMA drops below 0.91 and engages conf-cutoff.
+    for (int s = 0; s < 10; ++s) {
+        uniq += 400; miss += 56; // 86% hit
+        gate.observe_telemetry_counters(cfg, uniq, miss);
+    }
+    CHECK_MSG(gate.active, "Counter tracker must engage after sustained 86% hit rate");
+    // Counter reset (e.g., context reset) must re-baseline safely without corrupting state.
+    CHECK(gate.observe_telemetry_counters(cfg, /*total_unique=*/10, /*total_miss=*/1));
+    // Warm recovery back to 97% hit -> disengages conf-cutoff.
+    for (int s = 0; s < 14; ++s) {
+        uniq = 10 + (s + 1) * 400;
+        miss = 1  + (s + 1) * 12; // 97% hit
+        gate.observe_telemetry_counters(cfg, uniq, miss);
+    }
+    CHECK_MSG(!gate.active, "Counter tracker must disengage after recovery to 97% hit rate");
+}
+
+void test_dspine_conf_hit_rate_gate_explicit_overrides() {
+    const float lo_probs[7] = { 0.20f, 0.25f, 0.18f, 0.15f, 0.10f, 0.08f, 0.05f };
+
+    // 1. Explicit FORCE_ON always wins (even at 97% hit or no telemetry).
+    {
+        ScopedEnvVar e("LLAMA_DSPINE_CONF_CUTOFF", "1");
+        const auto cfg = common_speculative_dspine_conf_apply_env({});
+        CHECK(cfg.mode == COMMON_SPEC_DSPINE_CONF_MODE_FORCE_ON);
+
+        common_speculative_dspine_conf_gate_state gate{};
+        gate.update_hit_rate(cfg, 0.97f);
+        CHECK(!gate.active);
+        CHECK(gate.should_apply(cfg));
+        CHECK(common_speculative_dspine_conf_truncate(cfg, lo_probs, 7, 7, 0.55f, &gate) == 2);
+
+        gate.on_no_telemetry();
+        CHECK(gate.should_apply(cfg));
+        CHECK(common_speculative_dspine_conf_truncate(cfg, lo_probs, 7, 7, 0.55f, &gate) == 2);
+    }
+
+    // 2. Explicit FORCE_OFF always wins (even at 86% hit or nullptr gate).
+    {
+        ScopedEnvVar e("LLAMA_DSPINE_CONF_CUTOFF", "off");
+        const auto cfg = common_speculative_dspine_conf_apply_env({});
+        CHECK(cfg.mode == COMMON_SPEC_DSPINE_CONF_MODE_FORCE_OFF);
+
+        common_speculative_dspine_conf_gate_state gate{};
+        gate.update_hit_rate(cfg, 0.86f);
+        CHECK(gate.active);
+        CHECK(!gate.should_apply(cfg));
+        CHECK(common_speculative_dspine_conf_truncate(cfg, lo_probs, 7, 7, 0.55f, &gate) == 7);
+        CHECK(common_speculative_dspine_conf_truncate(cfg, lo_probs, 7, 7, 0.55f, nullptr) == 7);
+    }
+
+    // 3. Legacy explicit disable via MIN_P=0 & MIN_CUM=0 still disables even when FORCE_ON or low-hit.
+    {
+        ScopedEnvVar e1("LLAMA_DSPINE_CONF_CUTOFF", "on");
+        ScopedEnvVar e2("LLAMA_DSPINE_CONF_MIN_P", "0");
+        ScopedEnvVar e3("LLAMA_DSPINE_CONF_MIN_CUM", "0");
+        const auto cfg = common_speculative_dspine_conf_apply_env({});
+        common_speculative_dspine_conf_gate_state gate{};
+        gate.update_hit_rate(cfg, 0.86f);
+        CHECK(common_speculative_dspine_conf_truncate(cfg, lo_probs, 7, 7, 0.55f, &gate) == 7);
+    }
+}
+
+void test_dspine_conf_hit_rate_gate_non_moe_and_sanitization() {
+    const float lo_probs[7] = { 0.20f, 0.25f, 0.18f, 0.15f, 0.10f, 0.08f, 0.05f };
+    common_speculative_dspine_conf_config     cfg{}; // AUTO mode
+    common_speculative_dspine_conf_gate_state gate{};
+
+    // Non-MoE / full-resident MoE (no telemetry): AUTO mode bypasses cleanly.
+    gate.on_no_telemetry();
+    CHECK(!gate.should_apply(cfg));
+    CHECK(common_speculative_dspine_conf_truncate(cfg, lo_probs, 7, 7, 0.55f, &gate) == 7);
+
+    // Transition from low-hit engaged -> full-resident no-telemetry resets latch cleanly.
+    CHECK(gate.update_hit_rate(cfg, 0.86f));
+    CHECK(gate.should_apply(cfg));
+    gate.on_no_telemetry();
+    CHECK(!gate.active);
+    CHECK(!gate.should_apply(cfg));
+    CHECK(common_speculative_dspine_conf_truncate(cfg, lo_probs, 7, 7, 0.55f, &gate) == 7);
+
+    // Direct backward-compat call with hit_gate == nullptr still applies configured thresholds.
+    CHECK(common_speculative_dspine_conf_truncate(cfg, lo_probs, 7, 7, 0.55f) == 2);
+
+    // NaN / Inf / out-of-range hit rates are ignored safely without corrupting latch.
+    CHECK(!gate.update_hit_rate(cfg, std::numeric_limits<float>::quiet_NaN()));
+    CHECK(!gate.update_hit_rate(cfg, std::numeric_limits<float>::infinity()));
+    CHECK(!gate.update_hit_rate(cfg, -0.5f));
+    CHECK(!gate.update_hit_rate(cfg, 1.5f));
+    CHECK(!gate.active);
+
+    // Inverted thresholds are sanitized (enable <= disable, never UB).
+    common_speculative_dspine_conf_config inv_cfg{};
+    inv_cfg.hit_gate_enable  = 0.96f;
+    inv_cfg.hit_gate_disable = 0.90f;
+    float lo_eff = 0.0f;
+    float hi_eff = 0.0f;
+    inv_cfg.effective_hit_gate_thresholds(lo_eff, hi_eff);
+    CHECK(lo_eff <= hi_eff);
+    CHECK(std::fabs(lo_eff - 0.90f) < 1e-6f);
+    CHECK(std::fabs(hi_eff - 0.90f) < 1e-6f);
+    CHECK(!gate.update_hit_rate(inv_cfg, 0.90f)); // tie at hi_thr bypasses
+    CHECK(gate.update_hit_rate(inv_cfg, 0.89f));  // strictly below engages
+}
+
 } // namespace
 
 int main() {
@@ -835,6 +1040,10 @@ int main() {
     test_cheap_draft_2k_no_premature_k0_lockin();
     test_k_ge_2_contracts_smoothly_under_k0_blackout_hysteresis();
     test_env_parsing_and_c_api_null_safety();
+    test_dspine_conf_hit_rate_gate_high_vs_low_hit();
+    test_dspine_conf_hit_rate_gate_hysteresis_no_chatter();
+    test_dspine_conf_hit_rate_gate_explicit_overrides();
+    test_dspine_conf_hit_rate_gate_non_moe_and_sanitization();
 
     std::printf("test-spec-io-adaptive: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

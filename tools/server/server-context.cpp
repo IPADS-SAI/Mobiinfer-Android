@@ -3870,6 +3870,32 @@ private:
                     queue_results.send(std::move(res));
                     queue_tasks.pop_deferred_task(-2);
                 } break;
+            case SERVER_TASK_TYPE_KV_FLASH_OFFLOAD:
+                {
+                    // Serialize KV buffer release / flash offload strictly on the sole
+                    // start_loop() owner thread. Full IDLE_EVICT defers until every slot
+                    // is idle (including after any pending SERVER_TASK_TYPE_CANCEL drains).
+                    if (task.kv_flash_offload.idle_full_evict && !are_all_slots_idle()) {
+                        SRV_DBG("slots busy, deferring KV_FLASH_OFFLOAD task, id_task = %d\n", task.id);
+                        queue_tasks.defer(std::move(task));
+                        break;
+                    }
+
+                    size_t freed_bytes = 0;
+                    if (ctx_tgt) {
+                        if (task.kv_flash_offload.idle_full_evict) {
+                            maybe_trim_kv_memory();
+                        }
+                        freed_bytes = llama_context_kv_flash_offload(
+                                ctx_tgt, task.kv_flash_offload.idle_full_evict);
+                    }
+
+                    auto res = std::make_unique<server_task_result_kv_flash_offload>();
+                    res->id          = task.id;
+                    res->freed_bytes = freed_bytes;
+                    queue_results.send(std::move(res));
+                    queue_tasks.pop_deferred_task(-2);
+                } break;
         }
     }
 
@@ -4157,7 +4183,7 @@ private:
     void update_slots() {
         const auto pressure_cb = moe_pressure_owner_cb.load(std::memory_order_acquire);
         if (pressure_cb && ctx_tgt) {
-            pressure_cb(ctx_tgt);
+            pressure_cb(ctx_tgt, are_all_slots_idle());
         }
         if (ctx_tgt && llama_moe_progressive_boot_pending(ctx_tgt)) {
             llama_moe_progressive_boot_step(ctx_tgt, /*max_chunks=*/0, /*max_ms=*/25);
@@ -6251,6 +6277,7 @@ void server_context::start_loop() {
 
 void server_context::terminate() {
     impl->queue_tasks.terminate();
+    impl->queue_results.wakeup();
 }
 
 void server_context::wakeup() {
@@ -6263,6 +6290,27 @@ void server_context::wakeup_responses() {
 
 llama_context * server_context::get_llama_context() const {
     return impl->ctx_tgt;
+}
+
+size_t server_context::kv_flash_offload(
+        bool                          idle_full_evict,
+        const std::function<bool()> & should_stop) {
+    if (!impl || impl->queue_tasks.is_terminated()) {
+        return 0;
+    }
+    auto rd = impl->get_response_reader();
+    server_task task(SERVER_TASK_TYPE_KV_FLASH_OFFLOAD);
+    task.id                               = rd.get_new_id();
+    task.kv_flash_offload.idle_full_evict = idle_full_evict;
+    rd.post_task(std::move(task));
+    auto res = rd.next([this, &should_stop]() {
+        return impl->queue_tasks.is_terminated() || (should_stop && should_stop());
+    });
+    if (!res || res->is_error()) {
+        return 0;
+    }
+    auto * off_res = dynamic_cast<server_task_result_kv_flash_offload *>(res.get());
+    return off_res ? off_res->freed_bytes : 0;
 }
 
 llama_context * server_context::get_draft_context() const {

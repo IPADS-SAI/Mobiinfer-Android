@@ -98,14 +98,18 @@ class ModelStorageTest {
     }
 
     @Test
-    fun zeroBasedExpertLayersValidateForQwen4GsqRcoQ3k() {
-        val root = tempFolder.newFolder("qwen4-gsq-rco-q3k")
-        val model = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b-gsq-rco-q3k", RuntimeBackend.NPU_HEXAGON))
+    fun zeroBasedExpertLayersValidateForQwen4PureNpuTiers() {
+        val root = tempFolder.newFolder("qwen4-pure-npu-mix23")
+        val model = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b-mix23", RuntimeBackend.NPU_HEXAGON))
         assertEquals(40, model.expertsLayerCount)
 
         File(root, model.ggufFileName).apply {
             parentFile?.mkdirs()
             writeBytes(byteArrayOf(1, 2, 3))
+        }
+        File(root, requireNotNull(model.draftFileName)).apply {
+            parentFile?.mkdirs()
+            writeBytes(byteArrayOf(4, 5, 6))
         }
         val expertsDir = File(root, requireNotNull(model.expertsDirectory)).apply { mkdirs() }
         File(expertsDir, "manifest.json").writeText("{}")

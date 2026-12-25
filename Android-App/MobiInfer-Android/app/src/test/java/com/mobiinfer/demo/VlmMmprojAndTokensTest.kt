@@ -21,10 +21,11 @@ class VlmMmprojAndTokensTest {
     @Test
     fun qwen4CatalogEntriesConfigureOptionalMmprojAndDynamicVisionTokenRange() {
         val qwen4Ids = listOf(
-            "qwen4-35b-a3b-q2k",
-            "qwen4-35b-a3b",
-            "qwen4-35b-a3b-q40",
-            "qwen4-35b-a3b-gsq-rco-q3k",
+            "qwen4-35b-a3b-iq2-nl-g16",
+            "qwen4-35b-a3b-mix23",
+            "qwen4-35b-a3b-iq3-nl-g16",
+            "qwen4-35b-a3b-iq4-nl",
+            "qwen4-35b-a3b-iq5-nl-g16",
         )
         for (id in qwen4Ids) {
             val info = ModelInfo.AVAILABLE_MODELS.first { it.id == id }
@@ -51,7 +52,7 @@ class VlmMmprojAndTokensTest {
         val root = tempFolder.newFolder("qwen4-optional-mmproj")
         val modelsDir = File(root, "models").apply { mkdirs() }
         val expertsDir = File(root, "experts-htp-tiled").apply { mkdirs() }
-        val qwen4 = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b-q2k", RuntimeBackend.NPU_HEXAGON))
+        val qwen4 = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b-iq2-nl-g16", RuntimeBackend.NPU_HEXAGON))
 
         // Populate a pre-upgrade Qwen4 install (GGUF + draft + 40 experts, NO mmproj).
         File(modelsDir, "qwen4-les-hexagon.gguf").writeBytes(byteArrayOf(1, 2, 3))
