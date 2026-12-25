@@ -164,7 +164,7 @@ set_target_properties(imagegen PROPERTIES
 if(ANDROID)
     add_executable(test-imagegen-conv EXCLUDE_FROM_ALL test_imagegen_conv.cpp)
     target_link_libraries(test-imagegen-conv PRIVATE ggml ggml-hexagon log)
-else()
+elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_vae_decode_fallback.cpp")
     add_executable(test-vae-decode-fallback EXCLUDE_FROM_ALL test_vae_decode_fallback.cpp)
     target_include_directories(test-vae-decode-fallback PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}"
