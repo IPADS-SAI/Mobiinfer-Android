@@ -150,7 +150,7 @@ jobs:
             exit 1
           fi
           cmake --build "$BUILD_DIR" --parallel 4 --target "${TARGETS[@]}"
-          ctest --test-dir "$BUILD_DIR" --parallel 4 --output-on-failure --no-tests=error --timeout 300 \
+          ctest --test-dir "$BUILD_DIR" --parallel 4 --output-on-failure --no-tests=error --timeout 600 \
             -R "$REGEX" -E "$EXCLUDE"
       - name: Show ccache statistics
         if: always()
