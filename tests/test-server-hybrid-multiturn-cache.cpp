@@ -35,6 +35,7 @@
 #include "../src/llama-ext.h"
 #include "../src/llama-model-saver.h"
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -43,6 +44,7 @@
 #include <cstring>
 #include <filesystem>
 #include <memory>
+#include <new>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -450,6 +452,57 @@ int main() {
             std::printf("[Scenario 1] PASS: n_ctx_checkpoints=1 multi-turn <think>-strip (T2=%d/208, T3=%d/252, short=%d/80, bit-exact)\n",
                         r2.n_prompt_tokens_cache, r3.n_prompt_tokens_cache, rs2.n_prompt_tokens_cache);
             srv.stop();
+        }
+
+        // Optional history snapshots are disposable. A denial or a failed
+        // allocation must not poison the current request or the next turn.
+        for (const bool fail_allocation : { false, true }) {
+            std::atomic<int> probes{0};
+            server_harness srv;
+            srv.ctx.set_checkpoint_budget_cb([&]() -> size_t {
+                if (++probes == 1) {
+                    if (fail_allocation) {
+                        throw std::bad_alloc();
+                    }
+                    return 1; // smaller than even a single state header
+                }
+                return SIZE_MAX;
+            });
+            REQUIRE(srv.start({
+                "llama-server", "-m", qwen4_gguf,
+                "-c", "512", "--parallel", "1",
+                "-b", "128", "-ub", "128", "-fa", "on",
+                "--ctx-checkpoints", "1", "--checkpoint-min-step", "256",
+                "--no-warmup", "-ngl", "0", "-t", "1",
+            }), "checkpoint pressure server start failed");
+
+            const auto r1 = run_completion(srv.ctx, turn1_prompt, kThinkGen, true, 16);
+            sync_server_idle(srv.ctx);
+            CHECK(probes == 1);
+            CHECK(r1.tokens.size() >= kPredict && llama_tokens(r1.tokens.begin(), r1.tokens.begin() + kPredict) == ref_turn1);
+            const auto r2 = run_completion(srv.ctx, turn2_prompt, kThinkGen, true, 228);
+            sync_server_idle(srv.ctx);
+            CHECK(r2.n_prompt_tokens_cache == 0);
+            CHECK(r2.tokens.size() >= kPredict && llama_tokens(r2.tokens.begin(), r2.tokens.begin() + kPredict) == ref_turn2);
+            const auto r3 = run_completion(srv.ctx, turn3_prompt, kPredict, true, 270);
+            sync_server_idle(srv.ctx);
+            CHECK(r3.n_prompt_tokens_cache == (int32_t) turn2_prompt.size());
+            CHECK(r3.tokens == ref_turn3);
+            srv.stop();
+
+            // After joining the sole worker, serialize the same state twice to
+            // exercise the two-buffer limit without a separate draft fixture.
+            auto * ctx = srv.ctx.get_llama_context();
+            REQUIRE(ctx != nullptr, "missing checkpoint test context");
+            const size_t bytes = llama_state_seq_get_size_ext(ctx, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            REQUIRE(bytes > 0 && bytes <= SIZE_MAX / 2, "invalid checkpoint size");
+            common_prompt_checkpoint ckpt{};
+            CHECK(!ckpt.try_save_prompt(ctx, ctx, 0, 2 * bytes - 1));
+            CHECK(ckpt.empty() && !ckpt.has_dft);
+            CHECK(ckpt.try_save_prompt(ctx, ctx, 0, 2 * bytes));
+            CHECK(ckpt.has_dft && ckpt.size() == 2 * bytes);
+            CHECK(ckpt.try_save_prompt(ctx, nullptr, 0, bytes));
+            CHECK(!ckpt.has_dft && ckpt.size() == bytes);
         }
 
         // ── Scenario 2: n_ctx_checkpoints = 2 (edit/regenerate + <think>-strip) ─

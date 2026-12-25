@@ -32,6 +32,7 @@
 #include <cstddef>
 #include <cinttypes>
 #include <exception>
+#include <new>
 #include <memory>
 #include <filesystem>
 #include <fstream>
@@ -81,6 +82,7 @@ struct server_slot {
     llama_tokens spec_prompt;
     size_t kv_snapshot_saved_tokens = 0;
     bool   kv_snapshot_prefix_pending = false;
+    bool   skip_ram_checkpoints = false;
 
     // Per-request prefill & KV reuse diagnostics (cold-boundary only, zero decode hot-path work).
     bool        diag_loaded_from_ram_prompt_cache = false;
@@ -271,6 +273,7 @@ struct server_slot {
 
         n_prompt_tokens_cache = 0;
         kv_snapshot_prefix_pending = false;
+        skip_ram_checkpoints = false;
         t_vision_encode = 0.0;
         reset_request_diagnostics(/*preserve_idle_signals=*/ false);
 
@@ -844,6 +847,7 @@ private:
     uint32_t                                 kv_snapshot_min_tokens   = k_llama_kv_snapshot_default_min_tokens;
     static constexpr int32_t                 k_kv_snapshot_min_new_tokens_resave = 2048;
     server_context::kv_diag_log_cb_t         kv_diag_log_cb;
+    server_context::checkpoint_budget_cb_t   checkpoint_budget_cb;
     mutable std::mutex                       last_request_diag_mtx;
     result_mobi_diagnostics                  last_request_diag;
     std::string                              loaded_residual_proj_path;
@@ -3505,7 +3509,10 @@ private:
     }
 
     // n_tokens_cur: the number of tokens added to the batch for the current slot
-    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
+    bool create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
+        if (slot.skip_ram_checkpoints || params_base.n_ctx_checkpoints <= 0) {
+            return false;
+        }
         while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
             // make room for the new checkpoint, if needed
             const auto & cur = slot.prompt.checkpoints.front();
@@ -3516,23 +3523,35 @@ private:
             slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
         }
 
-        auto & cur = slot.prompt.checkpoints.emplace_back();
-
-        cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
-
-        cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         const bool dft_aligned = ctx_dft &&
             llama_memory_seq_pos_max(llama_get_memory(ctx_dft.get()), slot.id) == pos_max;
-        if (dft_aligned) {
-            cur.update_dft(ctx_dft.get(), slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-        } else {
-            cur.clear_dft();
+        // This cache is optional. Check the combined target and aligned draft
+        // before allocating either, and never expose a partially saved entry.
+        auto skip = [&]() {
+            slot.skip_ram_checkpoints = true;
+            slot.prompt.checkpoints.clear();
+            return false;
+        };
+        try {
+            const size_t budget = checkpoint_budget_cb ? checkpoint_budget_cb() : SIZE_MAX;
+            common_prompt_checkpoint next{};
+            next.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
+            if (!next.try_save_prompt(ctx_tgt, dft_aligned ? ctx_dft.get() : nullptr, slot.id, budget)) {
+                SLT_WRN(slot, "skipping optional RAM checkpoint (budget=%zu bytes or incomplete state)\n", budget);
+                return skip();
+            }
+            slot.prompt.checkpoints.emplace_back(std::move(next));
+        } catch (const std::bad_alloc &) {
+            SLT_WRN(slot, "%s", "skipping optional RAM checkpoint after allocation failure\n");
+            return skip();
         }
 
+        const auto & cur = slot.prompt.checkpoints.back();
         SLT_INF(slot,
                 "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                 (int) slot.prompt.checkpoints.size(), params_base.n_ctx_checkpoints, cur.pos_min,
                 cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+        return true;
     }
 
     void process_single_task(server_task && task) {
@@ -4665,7 +4684,7 @@ private:
             const bool streaming_ultra_long =
                 llama_n_ctx(ctx_tgt) > 131072u ||
                 llama_context_get_pressure_stats(ctx_tgt).kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_STREAMING;
-            if (!streaming_ultra_long &&
+            if (!streaming_ultra_long && !slot.skip_ram_checkpoints &&
                 decode_checkpoint_step > 0 && params_base.n_ctx_checkpoints > 0 &&
                 ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
                 slot.task->params.cache_prompt && !slot.prompt.tokens.has_mtmd &&
@@ -4677,8 +4696,8 @@ private:
                     llama_memory_seq_pos_max(llama_get_memory(ctx_dft.get()), slot.id) == pos_max;
                 // A checkpoint must describe precisely the accepted prefix, not
                 // speculative future tokens still present in a context.
-                if (pos_min >= 0 && pos_max + 1 == slot.prompt.tokens.pos_next() && draft_aligned) {
-                    create_checkpoint(slot, 0, pos_min, pos_max);
+                if (pos_min >= 0 && pos_max + 1 == slot.prompt.tokens.pos_next() && draft_aligned &&
+                        create_checkpoint(slot, 0, pos_min, pos_max)) {
                     SLT_INF(slot, "decode checkpoint at %" PRId64 " cached tokens, n_decoded=%d\n",
                             checkpoint_tokens, slot.n_decoded);
                 }
@@ -6855,6 +6874,10 @@ void server_context::clear_kv_snapshots() {
     if (store && store->is_open()) {
         store->clear_all();
     }
+}
+
+void server_context::set_checkpoint_budget_cb(checkpoint_budget_cb_t cb) {
+    impl->checkpoint_budget_cb = std::move(cb);
 }
 
 void server_context::set_kv_diag_log_cb(kv_diag_log_cb_t cb) {
