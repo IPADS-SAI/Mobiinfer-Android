@@ -1,0 +1,891 @@
+package com.mobiinfer.demo.tools
+
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.net.HttpURLConnection
+import java.net.Proxy
+import java.net.SocketTimeoutException
+import java.net.URI
+import java.net.URL
+import java.nio.charset.Charset
+import java.nio.charset.IllegalCharsetNameException
+import java.nio.charset.UnsupportedCharsetException
+import java.util.Locale
+import java.util.zip.GZIPInputStream
+import java.util.zip.InflaterInputStream
+import javax.net.ssl.HostnameVerifier
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLException
+import javax.net.ssl.SSLSocketFactory
+
+/**
+ * Zero-dependency outbound HTTP/HTTPS client hardened against SSRF, TOCTOU DNS
+ * rebinding, redirect-based SSRF, binary payload smuggling, and gzip/deflate
+ * decompression bombs.
+ *
+ * Security invariants:
+ * - Every initial URL and every HTTP redirect hop is validated via [SsrfGuard]
+ *   BEFORE any TCP connection is opened.
+ * - Connects using the validated IP-literal URL (`Proxy.NO_PROXY`) + logical
+ *   `Host` header + [PinnedIpSslSocketFactory] (with `pinnedPort` and
+ *   `allowedAddresses`) + [PinnedIpSslSocketFactory.createHostnameVerifier] so
+ *   Android performs ZERO second DNS lookup and ZERO TCP handshake to a
+ *   rebound IP.
+ * - Disables automatic redirects (`instanceFollowRedirects = false`), resolves
+ *   relative `Location` headers against the current logical URL, enforces
+ *   `maxRedirects`, and strips `Authorization` / `Proxy-Authorization` /
+ *   `Cookie` headers on cross-origin redirects.
+ * - Enforces a strict `Content-Type` allowlist before reading the body.
+ * - Explicitly sets `Accept-Encoding: gzip, deflate` to disable Android
+ *   `HttpURLConnection`'s transparent auto-decompression, then enforces BOTH
+ *   `maxWireBytes` BEFORE decompression and `maxDecompressedBytes` AFTER
+ *   decompression, rejecting unknown or nested `Content-Encoding` values.
+ * - Enforces per-hop connect/read timeouts AND a total wall-clock budget
+ *   across redirects and body streaming.
+ */
+class SafeHttpClient(
+    private val defaultConfig: Config = Config(),
+    private val dnsResolver: SsrfGuard.DnsResolver = SsrfGuard.SystemDnsResolver,
+    private val connectionOpener: ConnectionOpener = DefaultConnectionOpener,
+    private val baseSslSocketFactory: SSLSocketFactory = HttpsURLConnection.getDefaultSSLSocketFactory(),
+    private val baseHostnameVerifier: HostnameVerifier = HttpsURLConnection.getDefaultHostnameVerifier(),
+    private val clockNanos: () -> Long = System::nanoTime,
+) {
+
+    companion object {
+        const val DEFAULT_MAX_REDIRECTS: Int = 5
+        const val DEFAULT_MAX_WIRE_BYTES: Long = 2L * 1024L * 1024L
+        const val DEFAULT_MAX_DECOMPRESSED_BYTES: Long = 4L * 1024L * 1024L
+        const val DEFAULT_CONNECT_TIMEOUT_MS: Int = 10_000
+        const val DEFAULT_READ_TIMEOUT_MS: Int = 15_000
+        const val DEFAULT_TOTAL_BUDGET_MS: Long = 25_000L
+        const val DEFAULT_USER_AGENT: String = "MobiInfer-Android/0.6"
+
+        private const val READ_BUFFER_BYTES: Int = 8_192
+        private const val NANOS_PER_MS: Long = 1_000_000L
+
+        val DEFAULT_ALLOWED_CONTENT_TYPES: Set<String> = setOf(
+            "text/plain",
+            "text/html",
+            "application/xhtml+xml",
+            "text/markdown",
+            "text/xml",
+            "application/xml",
+            "application/json",
+        )
+
+        private val REDIRECT_STATUS_CODES: Set<Int> = setOf(301, 302, 303, 307, 308)
+
+        private val SENSITIVE_CROSS_ORIGIN_HEADERS: Set<String> = setOf(
+            "authorization",
+            "proxy-authorization",
+            "cookie",
+        )
+
+        private val MANAGED_REQUEST_HEADERS: Set<String> = setOf(
+            "host",
+            "accept-encoding",
+        )
+
+        private val ALLOWED_METHODS: Set<String> = setOf(
+            "GET",
+            "HEAD",
+            "POST",
+            "PUT",
+            "PATCH",
+            "DELETE",
+        )
+
+        /**
+         * Builds the IP-literal [URL] for [target] so the underlying HTTP stack
+         * connects directly to [SsrfGuard.ValidatedTarget.pinnedAddress] with
+         * zero second DNS lookup.
+         */
+        internal fun buildPinnedIpUrl(target: SsrfGuard.ValidatedTarget): URL {
+            val rawIp = target.pinnedAddress.hostAddress
+                ?.substringBefore('%')
+                ?.takeIf { it.isNotEmpty() }
+                ?: throw IOException("Pinned address has no hostAddress")
+            val formattedIp = if (rawIp.contains(':')) "[$rawIp]" else rawIp
+            val rawPath = target.uri.rawPath.orEmpty().ifEmpty { "/" }
+            val normalizedPath = if (rawPath.startsWith('/')) rawPath else "/$rawPath"
+            val rawQuery = target.uri.rawQuery
+            val portPart = if (target.port == defaultPortForScheme(target.scheme)) {
+                ""
+            } else {
+                ":${target.port}"
+            }
+            val urlString = buildString {
+                append(target.scheme)
+                append("://")
+                append(formattedIp)
+                append(portPart)
+                append(normalizedPath)
+                if (rawQuery != null) {
+                    append('?')
+                    append(rawQuery)
+                }
+            }
+            return URI(urlString).toURL()
+        }
+
+        /**
+         * Formats the RFC 9110 `Host` header for [target], bracketing IPv6
+         * literals and including `:port` whenever the port is non-default.
+         */
+        internal fun formatHostHeader(target: SsrfGuard.ValidatedTarget): String {
+            val formattedHost = if (target.host.contains(':')) "[${target.host}]" else target.host
+            return if (target.port == defaultPortForScheme(target.scheme)) {
+                formattedHost
+            } else {
+                "$formattedHost:${target.port}"
+            }
+        }
+
+        internal fun defaultPortForScheme(scheme: String): Int = when (scheme) {
+            "https" -> 443
+            "http" -> 80
+            else -> -1
+        }
+    }
+
+    /**
+     * Injectable connection factory for deterministic offline JVM unit tests.
+     */
+    fun interface ConnectionOpener {
+        @Throws(IOException::class)
+        fun open(url: URL, target: SsrfGuard.ValidatedTarget): HttpURLConnection
+    }
+
+    object DefaultConnectionOpener : ConnectionOpener {
+        override fun open(url: URL, target: SsrfGuard.ValidatedTarget): HttpURLConnection =
+            url.openConnection(Proxy.NO_PROXY) as HttpURLConnection
+    }
+
+    data class Config(
+        val ssrfPolicy: SsrfGuard.Policy = SsrfGuard.Policy.remote(),
+        val maxRedirects: Int = DEFAULT_MAX_REDIRECTS,
+        val maxWireBytes: Long = DEFAULT_MAX_WIRE_BYTES,
+        val maxDecompressedBytes: Long = DEFAULT_MAX_DECOMPRESSED_BYTES,
+        val connectTimeoutMs: Int = DEFAULT_CONNECT_TIMEOUT_MS,
+        val readTimeoutMs: Int = DEFAULT_READ_TIMEOUT_MS,
+        val totalBudgetMs: Long = DEFAULT_TOTAL_BUDGET_MS,
+        val allowedContentTypes: Set<String> = DEFAULT_ALLOWED_CONTENT_TYPES,
+        val allowJsonSuffixMediaTypes: Boolean = true,
+        val userAgent: String = DEFAULT_USER_AGENT,
+    ) {
+        init {
+            require(maxRedirects >= 0) { "maxRedirects must be non-negative, got $maxRedirects" }
+            require(maxWireBytes > 0L) { "maxWireBytes must be positive, got $maxWireBytes" }
+            require(maxDecompressedBytes in 1L..Int.MAX_VALUE.toLong()) {
+                "maxDecompressedBytes must be in 1..${Int.MAX_VALUE}, got $maxDecompressedBytes"
+            }
+            require(connectTimeoutMs > 0) {
+                "connectTimeoutMs must be positive, got $connectTimeoutMs"
+            }
+            require(readTimeoutMs > 0) { "readTimeoutMs must be positive, got $readTimeoutMs" }
+            require(totalBudgetMs > 0L) { "totalBudgetMs must be positive, got $totalBudgetMs" }
+        }
+    }
+
+    enum class ErrorCode {
+        SSRF_BLOCKED,
+        TOO_MANY_REDIRECTS,
+        INVALID_REDIRECT,
+        TIMEOUT,
+        HTTP_ERROR,
+        DISALLOWED_CONTENT_TYPE,
+        UNSUPPORTED_CONTENT_ENCODING,
+        WIRE_SIZE_LIMIT_EXCEEDED,
+        DECOMPRESSED_SIZE_LIMIT_EXCEEDED,
+        NETWORK_ERROR,
+    }
+
+    data class Response(
+        val statusCode: Int,
+        val finalUrl: String,
+        val contentType: String,
+        val charsetName: String,
+        val body: String,
+        val wireBytesRead: Long,
+        val decompressedBytesRead: Long,
+        val redirectCount: Int,
+        val headers: Map<String, List<String>>,
+    ) {
+        fun header(name: String): String? =
+            headers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }
+                ?.value
+                ?.firstOrNull()
+    }
+
+    sealed class Result {
+        data class Success(val response: Response) : Result()
+        data class Failure(
+            val code: ErrorCode,
+            val message: String,
+            val httpStatus: Int? = null,
+            val ssrfCode: SsrfGuard.RejectionCode? = null,
+        ) : Result()
+    }
+
+    private enum class ContentEncoding {
+        IDENTITY,
+        GZIP,
+        DEFLATE,
+    }
+
+    private data class ParsedContentType(
+        val mediaType: String,
+        val charset: Charset,
+    )
+
+    private class WireLimitExceededException(message: String) : IOException(message)
+    private class DecompressedLimitExceededException(message: String) : IOException(message)
+    private class BudgetExceededException(message: String) : IOException(message)
+
+    /**
+     * Performs a hardened HTTP/HTTPS GET request.
+     */
+    fun get(
+        url: String,
+        headers: Map<String, String> = emptyMap(),
+        config: Config = defaultConfig,
+    ): Result = request(
+        url = url,
+        method = "GET",
+        headers = headers,
+        requestBody = null,
+        config = config,
+    )
+
+    /**
+     * Performs a hardened HTTP/HTTPS request with SSRF validation, IP-pinned
+     * TLS, manual redirect hopping, strict content-type filtering, and dual
+     * wire/decompressed byte caps.
+     */
+    fun request(
+        url: String,
+        method: String = "GET",
+        headers: Map<String, String> = emptyMap(),
+        requestBody: ByteArray? = null,
+        config: Config = defaultConfig,
+    ): Result {
+        val normalizedMethod = method.trim().uppercase(Locale.ROOT)
+        require(normalizedMethod in ALLOWED_METHODS) {
+            "Unsupported HTTP method: '$method'"
+        }
+        if (requestBody != null) {
+            require(normalizedMethod != "GET" && normalizedMethod != "HEAD") {
+                "HTTP $normalizedMethod request must not carry a request body"
+            }
+        }
+        val activeHeaders = LinkedHashMap<String, String>(headers.size)
+        for ((k, v) in headers) {
+            require(isValidHeaderToken(k) && isValidHeaderValue(v)) {
+                "Invalid HTTP header name or value"
+            }
+            if (k.lowercase(Locale.ROOT) !in MANAGED_REQUEST_HEADERS) {
+                activeHeaders[k] = v
+            }
+        }
+
+        val initialValidation = SsrfGuard.validateUrl(
+            rawUrl = url,
+            policy = config.ssrfPolicy,
+            dnsResolver = dnsResolver,
+        )
+        var currentTarget = when (initialValidation) {
+            is SsrfGuard.ValidationResult.Allowed -> initialValidation.target
+            is SsrfGuard.ValidationResult.Rejected -> {
+                return Result.Failure(
+                    code = ErrorCode.SSRF_BLOCKED,
+                    message = initialValidation.reason,
+                    ssrfCode = initialValidation.code,
+                )
+            }
+        }
+
+        val deadlineNanos = clockNanos() + config.totalBudgetMs * NANOS_PER_MS
+        var activeMethod = normalizedMethod
+        var activeBody = requestBody
+        var redirectsFollowed = 0
+
+        while (true) {
+            val remainingMs = remainingBudgetMs(deadlineNanos)
+            if (remainingMs <= 0L) {
+                return Result.Failure(
+                    code = ErrorCode.TIMEOUT,
+                    message = "Total wall-clock budget (${config.totalBudgetMs} ms) exceeded",
+                )
+            }
+
+            val hopConnectTimeoutMs = minOf(config.connectTimeoutMs.toLong(), remainingMs)
+                .toInt()
+                .coerceAtLeast(1)
+            val hopReadTimeoutMs = minOf(config.readTimeoutMs.toLong(), remainingMs)
+                .toInt()
+                .coerceAtLeast(1)
+
+            var connection: HttpURLConnection? = null
+            try {
+                val pinnedUrl = buildPinnedIpUrl(currentTarget)
+                connection = connectionOpener.open(pinnedUrl, currentTarget)
+                configureConnection(
+                    connection = connection,
+                    target = currentTarget,
+                    method = activeMethod,
+                    headers = activeHeaders,
+                    body = activeBody,
+                    connectTimeoutMs = hopConnectTimeoutMs,
+                    readTimeoutMs = hopReadTimeoutMs,
+                    config = config,
+                )
+
+                if (activeBody != null) {
+                    connection.doOutput = true
+                    connection.setFixedLengthStreamingMode(activeBody.size)
+                    connection.outputStream.use { out ->
+                        out.write(activeBody)
+                    }
+                }
+
+                val statusCode = connection.responseCode
+                if (statusCode in REDIRECT_STATUS_CODES) {
+                    val location = connection.getHeaderField("Location")
+                    if (location.isNullOrBlank()) {
+                        return Result.Failure(
+                            code = ErrorCode.INVALID_REDIRECT,
+                            message = "Redirect response ($statusCode) is missing Location header",
+                            httpStatus = statusCode,
+                        )
+                    }
+                    if (redirectsFollowed >= config.maxRedirects) {
+                        return Result.Failure(
+                            code = ErrorCode.TOO_MANY_REDIRECTS,
+                            message = "Exceeded maximum redirect limit (${config.maxRedirects})",
+                            httpStatus = statusCode,
+                        )
+                    }
+
+                    val redirectValidation = SsrfGuard.validateRedirect(
+                        currentUri = ensureNonEmptyPath(currentTarget.uri),
+                        locationHeader = location,
+                        policy = config.ssrfPolicy,
+                        dnsResolver = dnsResolver,
+                    )
+                    val nextTarget = when (redirectValidation) {
+                        is SsrfGuard.ValidationResult.Allowed -> redirectValidation.target
+                        is SsrfGuard.ValidationResult.Rejected -> {
+                            return Result.Failure(
+                                code = ErrorCode.SSRF_BLOCKED,
+                                message = "Redirect blocked by SSRF guard: ${redirectValidation.reason}",
+                                httpStatus = statusCode,
+                                ssrfCode = redirectValidation.code,
+                            )
+                        }
+                    }
+
+                    if (!isSameOrigin(currentTarget, nextTarget)) {
+                        stripCrossOriginSensitiveHeaders(activeHeaders)
+                    }
+
+                    if ((statusCode == 303 && activeMethod != "HEAD") ||
+                        ((statusCode == 301 || statusCode == 302) && activeMethod == "POST")
+                    ) {
+                        activeMethod = "GET"
+                        activeBody = null
+                        removeHeadersCaseInsensitive(activeHeaders, setOf("content-type", "content-length"))
+                    }
+
+                    currentTarget = nextTarget
+                    redirectsFollowed++
+                    continue
+                }
+
+                if (statusCode !in 200..299) {
+                    return Result.Failure(
+                        code = ErrorCode.HTTP_ERROR,
+                        message = "HTTP request failed with status $statusCode",
+                        httpStatus = statusCode,
+                    )
+                }
+
+                val responseHeaders = copyResponseHeaders(connection)
+
+                if (activeMethod == "HEAD" || statusCode == 204 || statusCode == 205) {
+                    val parsedCt = parseContentType(connection.getHeaderField("Content-Type"))
+                    return Result.Success(
+                        Response(
+                            statusCode = statusCode,
+                            finalUrl = currentTarget.uri.toString(),
+                            contentType = parsedCt?.mediaType ?: "",
+                            charsetName = (parsedCt?.charset ?: Charsets.UTF_8).name(),
+                            body = "",
+                            wireBytesRead = 0L,
+                            decompressedBytesRead = 0L,
+                            redirectCount = redirectsFollowed,
+                            headers = responseHeaders,
+                        )
+                    )
+                }
+
+                val rawContentType = connection.getHeaderField("Content-Type")
+                val parsedContentType = parseContentType(rawContentType)
+                if (parsedContentType == null ||
+                    !isContentTypeAllowed(parsedContentType.mediaType, config)
+                ) {
+                    return Result.Failure(
+                        code = ErrorCode.DISALLOWED_CONTENT_TYPE,
+                        message = "Disallowed or missing Content-Type: '${rawContentType ?: ""}'",
+                        httpStatus = statusCode,
+                    )
+                }
+
+                val encoding = parseContentEncoding(connection, responseHeaders)
+                    ?: return Result.Failure(
+                        code = ErrorCode.UNSUPPORTED_CONTENT_ENCODING,
+                        message = "Unsupported or nested Content-Encoding",
+                        httpStatus = statusCode,
+                    )
+
+                val declaredLength = connection.getHeaderField("Content-Length")
+                    ?.trim()
+                    ?.toLongOrNull()
+                if (declaredLength != null && declaredLength > config.maxWireBytes) {
+                    return Result.Failure(
+                        code = ErrorCode.WIRE_SIZE_LIMIT_EXCEEDED,
+                        message = "Declared Content-Length ($declaredLength) exceeds wire cap (${config.maxWireBytes} bytes)",
+                        httpStatus = statusCode,
+                    )
+                }
+
+                return readBoundedResponse(
+                    connection = connection,
+                    statusCode = statusCode,
+                    finalUrl = currentTarget.uri.toString(),
+                    parsedContentType = parsedContentType,
+                    encoding = encoding,
+                    redirectsFollowed = redirectsFollowed,
+                    responseHeaders = responseHeaders,
+                    config = config,
+                    deadlineNanos = deadlineNanos,
+                )
+            } catch (e: BudgetExceededException) {
+                return Result.Failure(
+                    code = ErrorCode.TIMEOUT,
+                    message = e.message ?: "Request wall-clock budget exceeded",
+                )
+            } catch (e: SocketTimeoutException) {
+                return Result.Failure(
+                    code = ErrorCode.TIMEOUT,
+                    message = "Network timeout: ${e.message ?: "timed out"}",
+                )
+            } catch (e: WireLimitExceededException) {
+                return Result.Failure(
+                    code = ErrorCode.WIRE_SIZE_LIMIT_EXCEEDED,
+                    message = e.message ?: "Wire byte limit exceeded",
+                )
+            } catch (e: DecompressedLimitExceededException) {
+                return Result.Failure(
+                    code = ErrorCode.DECOMPRESSED_SIZE_LIMIT_EXCEEDED,
+                    message = e.message ?: "Decompressed byte limit exceeded",
+                )
+            } catch (e: SSLException) {
+                return Result.Failure(
+                    code = ErrorCode.NETWORK_ERROR,
+                    message = "TLS error: ${e.message ?: "TLS handshake failed"}",
+                )
+            } catch (e: IOException) {
+                return Result.Failure(
+                    code = ErrorCode.NETWORK_ERROR,
+                    message = "I/O error: ${e.message ?: e.javaClass.simpleName}",
+                )
+            } finally {
+                connection?.disconnect()
+            }
+        }
+    }
+
+    private fun configureConnection(
+        connection: HttpURLConnection,
+        target: SsrfGuard.ValidatedTarget,
+        method: String,
+        headers: Map<String, String>,
+        body: ByteArray?,
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int,
+        config: Config,
+    ) {
+        connection.instanceFollowRedirects = false
+        connection.useCaches = false
+        connection.connectTimeout = connectTimeoutMs
+        connection.readTimeout = readTimeoutMs
+        connection.requestMethod = method
+        connection.setRequestProperty("Host", formatHostHeader(target))
+        // Explicitly setting Accept-Encoding disables Android's transparent
+        // OkHttp gzip auto-decompression so wire bytes are capped before unzip.
+        connection.setRequestProperty("Accept-Encoding", "gzip, deflate")
+
+        var hasUserAgent = false
+        for ((name, value) in headers) {
+            if (name.equals("user-agent", ignoreCase = true)) {
+                hasUserAgent = true
+            }
+            connection.setRequestProperty(name, value)
+        }
+        if (!hasUserAgent && config.userAgent.isNotEmpty()) {
+            connection.setRequestProperty("User-Agent", config.userAgent)
+        }
+        if (body != null && headers.keys.none { it.equals("content-type", ignoreCase = true) }) {
+            connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+        }
+
+        if (connection is HttpsURLConnection) {
+            connection.sslSocketFactory = PinnedIpSslSocketFactory(
+                delegate = baseSslSocketFactory,
+                originalHost = target.host,
+                pinnedAddress = target.pinnedAddress,
+                allowedAddresses = target.resolvedAddresses.toSet(),
+                pinnedPort = target.port,
+                connectTimeoutMs = connectTimeoutMs,
+            )
+            connection.hostnameVerifier = PinnedIpSslSocketFactory.createHostnameVerifier(
+                originalHost = target.host,
+                delegate = baseHostnameVerifier,
+            )
+        }
+    }
+
+    private fun readBoundedResponse(
+        connection: HttpURLConnection,
+        statusCode: Int,
+        finalUrl: String,
+        parsedContentType: ParsedContentType,
+        encoding: ContentEncoding,
+        redirectsFollowed: Int,
+        responseHeaders: Map<String, List<String>>,
+        config: Config,
+        deadlineNanos: Long,
+    ): Result {
+        val rawStream = connection.inputStream
+        val wireStream = BoundedCountingInputStream(rawStream, config.maxWireBytes)
+        val decodedStream: InputStream = try {
+            when (encoding) {
+                ContentEncoding.IDENTITY -> wireStream
+                ContentEncoding.GZIP -> GZIPInputStream(wireStream, READ_BUFFER_BYTES)
+                ContentEncoding.DEFLATE -> InflaterInputStream(wireStream)
+            }
+        } catch (e: WireLimitExceededException) {
+            wireStream.closeQuietly()
+            return Result.Failure(
+                code = ErrorCode.WIRE_SIZE_LIMIT_EXCEEDED,
+                message = e.message ?: "Wire byte limit exceeded",
+                httpStatus = statusCode,
+            )
+        } catch (e: IOException) {
+            wireStream.closeQuietly()
+            if (wireStream.limitExceeded) {
+                return Result.Failure(
+                    code = ErrorCode.WIRE_SIZE_LIMIT_EXCEEDED,
+                    message = "Response exceeded wire byte cap (${config.maxWireBytes} bytes)",
+                    httpStatus = statusCode,
+                )
+            }
+            return Result.Failure(
+                code = ErrorCode.NETWORK_ERROR,
+                message = "Failed to initialize ${encoding.name.lowercase(Locale.ROOT)} decoder: ${e.message}",
+                httpStatus = statusCode,
+            )
+        }
+
+        val out = ByteArrayOutputStream()
+        val buffer = ByteArray(READ_BUFFER_BYTES)
+        var decompressedBytes = 0L
+
+        try {
+            decodedStream.use { stream ->
+                while (true) {
+                    if (remainingBudgetMs(deadlineNanos) <= 0L) {
+                        throw BudgetExceededException(
+                            "Total wall-clock budget (${config.totalBudgetMs} ms) exceeded while reading body",
+                        )
+                    }
+                    val remainingDecompressed = config.maxDecompressedBytes - decompressedBytes
+                    val toRead = minOf(
+                        buffer.size.toLong(),
+                        remainingDecompressed + 1L,
+                    ).toInt()
+                    val n = stream.read(buffer, 0, toRead)
+                    if (n < 0) break
+                    if (n == 0) continue
+                    if (n.toLong() > remainingDecompressed) {
+                        throw DecompressedLimitExceededException(
+                            "Decompressed body exceeded limit (${config.maxDecompressedBytes} bytes)",
+                        )
+                    }
+                    out.write(buffer, 0, n)
+                    decompressedBytes += n.toLong()
+                }
+            }
+        } catch (e: WireLimitExceededException) {
+            return Result.Failure(
+                code = ErrorCode.WIRE_SIZE_LIMIT_EXCEEDED,
+                message = e.message ?: "Wire byte limit exceeded",
+                httpStatus = statusCode,
+            )
+        } catch (e: DecompressedLimitExceededException) {
+            return Result.Failure(
+                code = ErrorCode.DECOMPRESSED_SIZE_LIMIT_EXCEEDED,
+                message = e.message ?: "Decompressed byte limit exceeded",
+                httpStatus = statusCode,
+            )
+        } catch (e: BudgetExceededException) {
+            return Result.Failure(
+                code = ErrorCode.TIMEOUT,
+                message = e.message ?: "Request wall-clock budget exceeded",
+                httpStatus = statusCode,
+            )
+        } catch (e: IOException) {
+            if (wireStream.limitExceeded) {
+                return Result.Failure(
+                    code = ErrorCode.WIRE_SIZE_LIMIT_EXCEEDED,
+                    message = "Response exceeded wire byte cap (${config.maxWireBytes} bytes)",
+                    httpStatus = statusCode,
+                )
+            }
+            throw e
+        }
+
+        val decodedText = String(out.toByteArray(), parsedContentType.charset)
+        return Result.Success(
+            Response(
+                statusCode = statusCode,
+                finalUrl = finalUrl,
+                contentType = parsedContentType.mediaType,
+                charsetName = parsedContentType.charset.name(),
+                body = decodedText,
+                wireBytesRead = wireStream.bytesRead,
+                decompressedBytesRead = decompressedBytes,
+                redirectCount = redirectsFollowed,
+                headers = responseHeaders,
+            )
+        )
+    }
+
+    private fun remainingBudgetMs(deadlineNanos: Long): Long {
+        val diff = deadlineNanos - clockNanos()
+        if (diff <= 0L) return 0L
+        return (diff + NANOS_PER_MS - 1L) / NANOS_PER_MS
+    }
+
+    private fun ensureNonEmptyPath(uri: URI): URI {
+        if (!uri.rawPath.isNullOrEmpty()) return uri
+        val raw = uri.toString()
+        val schemeIdx = raw.indexOf("://")
+        if (schemeIdx < 0) return uri
+        val afterAuthority = raw.indexOfAny(charArrayOf('?', '#'), startIndex = schemeIdx + 3)
+        val normalized = if (afterAuthority < 0) {
+            "$raw/"
+        } else {
+            raw.substring(0, afterAuthority) + "/" + raw.substring(afterAuthority)
+        }
+        return URI(normalized)
+    }
+
+    private fun isSameOrigin(a: SsrfGuard.ValidatedTarget, b: SsrfGuard.ValidatedTarget): Boolean =
+        a.scheme == b.scheme && a.host == b.host && a.port == b.port
+
+    private fun stripCrossOriginSensitiveHeaders(headers: MutableMap<String, String>) {
+        removeHeadersCaseInsensitive(headers, SENSITIVE_CROSS_ORIGIN_HEADERS)
+    }
+
+    private fun removeHeadersCaseInsensitive(
+        headers: MutableMap<String, String>,
+        namesLower: Set<String>,
+    ) {
+        val iter = headers.entries.iterator()
+        while (iter.hasNext()) {
+            val entry = iter.next()
+            if (entry.key.lowercase(Locale.ROOT) in namesLower) {
+                iter.remove()
+            }
+        }
+    }
+
+    private fun copyResponseHeaders(connection: HttpURLConnection): Map<String, List<String>> {
+        val raw = connection.headerFields ?: return emptyMap()
+        val copy = LinkedHashMap<String, List<String>>(raw.size)
+        for ((k, v) in raw) {
+            if (k != null && v != null) {
+                copy[k] = v.toList()
+            }
+        }
+        return copy
+    }
+
+    private fun parseContentType(rawHeader: String?): ParsedContentType? {
+        if (rawHeader.isNullOrBlank()) return null
+        val parts = rawHeader.split(';')
+        val mediaType = parts[0].trim().lowercase(Locale.ROOT)
+        if (mediaType.isEmpty() || !mediaType.contains('/')) return null
+
+        var charset: Charset = Charsets.UTF_8
+        for (i in 1 until parts.size) {
+            val param = parts[i].trim()
+            val eqIdx = param.indexOf('=')
+            if (eqIdx <= 0) continue
+            val name = param.substring(0, eqIdx).trim().lowercase(Locale.ROOT)
+            if (name != "charset") continue
+            val rawValue = param.substring(eqIdx + 1).trim()
+                .removeSurrounding("\"")
+                .removeSurrounding("'")
+                .trim()
+            if (rawValue.isNotEmpty()) {
+                charset = try {
+                    Charset.forName(rawValue)
+                } catch (_: IllegalCharsetNameException) {
+                    Charsets.UTF_8
+                } catch (_: UnsupportedCharsetException) {
+                    Charsets.UTF_8
+                }
+            }
+            break
+        }
+        return ParsedContentType(mediaType = mediaType, charset = charset)
+    }
+
+    private fun isContentTypeAllowed(mediaType: String, config: Config): Boolean {
+        val normalizedAllowlist = config.allowedContentTypes
+        if (mediaType in normalizedAllowlist) return true
+        if (normalizedAllowlist.any { it.equals(mediaType, ignoreCase = true) }) return true
+        if (config.allowJsonSuffixMediaTypes && isApplicationJsonSuffixMediaType(mediaType)) {
+            return true
+        }
+        return false
+    }
+
+    private fun isApplicationJsonSuffixMediaType(mediaType: String): Boolean {
+        if (!mediaType.startsWith("application/") || !mediaType.endsWith("+json")) {
+            return false
+        }
+        val subtypePrefix = mediaType.substring("application/".length, mediaType.length - "+json".length)
+        if (subtypePrefix.isEmpty()) return false
+        return subtypePrefix.all { ch ->
+            (ch in 'a'..'z') || (ch in '0'..'9') || ch == '.' || ch == '-' || ch == '_' || ch == '+'
+        }
+    }
+
+    private fun parseContentEncoding(
+        connection: HttpURLConnection,
+        headers: Map<String, List<String>>,
+    ): ContentEncoding? {
+        val rawValues = mutableListOf<String>()
+        for ((k, values) in headers) {
+            if (k.equals("Content-Encoding", ignoreCase = true)) {
+                rawValues.addAll(values)
+            }
+        }
+        if (rawValues.isEmpty()) {
+            connection.getHeaderField("Content-Encoding")?.let { rawValues.add(it) }
+        }
+        val tokens = mutableListOf<String>()
+        for (value in rawValues) {
+            for (part in value.split(',')) {
+                val trimmed = part.trim().lowercase(Locale.ROOT)
+                if (trimmed.isNotEmpty()) {
+                    tokens.add(trimmed)
+                }
+            }
+        }
+        if (tokens.isEmpty()) return ContentEncoding.IDENTITY
+        if (tokens.size > 1) return null // Reject nested/chained encodings
+        return when (tokens[0]) {
+            "identity" -> ContentEncoding.IDENTITY
+            "gzip" -> ContentEncoding.GZIP
+            "deflate" -> ContentEncoding.DEFLATE
+            else -> null
+        }
+    }
+
+    private fun isValidHeaderToken(name: String): Boolean {
+        if (name.isEmpty()) return false
+        for (ch in name) {
+            if (ch.code <= 0x20 || ch.code >= 0x7F || ch == ':') return false
+        }
+        return true
+    }
+
+    private fun isValidHeaderValue(value: String): Boolean {
+        for (ch in value) {
+            if (ch == '\r' || ch == '\n' || ch == '\u0000') return false
+        }
+        return true
+    }
+
+    /**
+     * InputStream wrapper that enforces a strict upper bound on wire bytes
+     * read BEFORE decompression, aborting as soon as `maxBytes + 1` bytes
+     * arrive from the network.
+     */
+    private class BoundedCountingInputStream(
+        private val delegate: InputStream,
+        private val maxBytes: Long,
+    ) : InputStream() {
+        var bytesRead: Long = 0L
+            private set
+        var limitExceeded: Boolean = false
+            private set
+
+        override fun read(): Int {
+            val value = delegate.read()
+            if (value < 0) return -1
+            bytesRead++
+            if (bytesRead > maxBytes) {
+                limitExceeded = true
+                throw WireLimitExceededException(
+                    "Response exceeded wire byte cap ($maxBytes bytes)",
+                )
+            }
+            return value
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            if (len == 0) return 0
+            val remaining = maxBytes - bytesRead
+            if (remaining <= 0L) {
+                val probe = delegate.read()
+                if (probe < 0) return -1
+                bytesRead++
+                limitExceeded = true
+                throw WireLimitExceededException(
+                    "Response exceeded wire byte cap ($maxBytes bytes)",
+                )
+            }
+            val toRead = minOf(len.toLong(), remaining + 1L).toInt()
+            val n = delegate.read(b, off, toRead)
+            if (n < 0) return -1
+            if (n.toLong() > remaining) {
+                bytesRead += n.toLong()
+                limitExceeded = true
+                throw WireLimitExceededException(
+                    "Response exceeded wire byte cap ($maxBytes bytes)",
+                )
+            }
+            bytesRead += n.toLong()
+            return n
+        }
+
+        override fun close() {
+            delegate.close()
+        }
+
+        fun closeQuietly() {
+            try {
+                close()
+            } catch (_: IOException) {
+                // Best-effort cleanup.
+            }
+        }
+    }
+}
