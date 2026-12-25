@@ -495,6 +495,12 @@ target_link_libraries(test-moe-prefill-scatter PRIVATE ggml)
 llama_test(test-moe-prefill-scatter)
 set_tests_properties(test-moe-prefill-scatter PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
 
+add_executable(test-moe-dsp-slot-tables test-moe-dsp-slot-tables.cpp)
+target_include_directories(test-moe-dsp-slot-tables PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_compile_features(test-moe-dsp-slot-tables PRIVATE cxx_std_17)
+llama_test(test-moe-dsp-slot-tables)
+set_tests_properties(test-moe-dsp-slot-tables PROPERTIES TIMEOUT 30)
+
 add_executable(test-moe-decode-split test-moe-decode-split.cpp ../src/llama-moe-env.cpp)
 target_include_directories(test-moe-decode-split PRIVATE
     ${PROJECT_SOURCE_DIR}/src

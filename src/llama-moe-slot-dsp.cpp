@@ -2,6 +2,7 @@
 // identity preload/re-entry, and Stage-2 step lifecycle.
 
 #include "llama-moe-slot-impl.h"
+#include "llama-moe-dsp-slot-plan.h"
 
 #include <unordered_set>
 
@@ -63,8 +64,8 @@ void llama_moe_slot_runtime::impl::init_dsp_slot_tables() {
         st.stage2_table_dirty.store(true, std::memory_order_release);
         st.stage2_desc = {};
     }
-    dsp_slot_buf.reset();
-    dsp_slot_ctx.reset();
+    dsp_slot_bufs.clear();
+    dsp_slot_ctxs.clear();
     stage2_max_ids  = 0;
     stage2_n_tables = 0;
 
@@ -82,10 +83,12 @@ void llama_moe_slot_runtime::impl::init_dsp_slot_tables() {
     const int32_t max_rows = std::max<int32_t>(1, window_max_rows);
     const int32_t max_ids = std::min<int32_t>(k_stage2_max_hit_log_ids, n_used * max_rows);
 
+    std::vector<llama_moe::dsp_slot_layer_req> reqs;
+    reqs.reserve(layers.size());
     size_t n_s1 = 0;
     size_t n_s2 = 0;
-    ggml_backend_buffer_type_t target_buft = nullptr;
-    for (const auto & st : layers) {
+    for (size_t il = 0; il < layers.size(); ++il) {
+        const auto & st = layers[il];
         if (!st.enabled || st.window_width <= 0 || st.dec_bindings.empty()) {
             continue;
         }
@@ -98,61 +101,25 @@ void llama_moe_slot_runtime::impl::init_dsp_slot_tables() {
         if (!e_s1 && !e_s2) {
             continue;
         }
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(wt->buffer);
+        ggml_backend_dev_t dev = buft ? ggml_backend_buft_get_device(buft) : nullptr;
+        ggml_backend_buffer_type_t target_buft = dev ? ggml_backend_dev_buffer_type(dev) : buft;
         if (!target_buft) {
-            ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(wt->buffer);
-            ggml_backend_dev_t dev = buft ? ggml_backend_buft_get_device(buft) : nullptr;
-            target_buft = dev ? ggml_backend_dev_buffer_type(dev) : buft;
+            continue;
         }
+        reqs.push_back({il, (void *) target_buft, e_s1, e_s2});
         if (e_s1) ++n_s1;
         if (e_s2) ++n_s2;
     }
-    if ((n_s1 == 0 && n_s2 == 0) || !target_buft) {
+    const auto groups = llama_moe::group_dsp_slot_layers_by_buft(reqs);
+    if ((n_s1 == 0 && n_s2 == 0) || groups.empty()) {
         if (had_s2) {
             dsp_fastpath_gen.fetch_add(1, std::memory_order_release);
         }
         return;
     }
 
-    const size_t n_tensors = n_s1 + n_s2 * 2 + 4;
-    dsp_slot_ctx.reset(ggml_init({ggml_tensor_overhead() * n_tensors, nullptr, true}));
-    if (!dsp_slot_ctx) {
-        if (had_s2) {
-            dsp_fastpath_gen.fetch_add(1, std::memory_order_release);
-        }
-        return;
-    }
-    for (size_t il = 0; il < layers.size(); ++il) {
-        auto & st = layers[il];
-        if (!st.enabled || st.window_width <= 0 || st.dec_bindings.empty()) {
-            continue;
-        }
-        const auto * wt = st.dec_bindings.front().tensor;
-        if (!wt || !wt->buffer) {
-            continue;
-        }
-        if (want_s1 && st.window_width >= n_expert) {
-            ggml_tensor * tbl = ggml_new_tensor_2d(dsp_slot_ctx.get(), GGML_TYPE_I32, 1, n_expert);
-            ggml_format_name(tbl, "moe_dsp_slot_table.%zu", il);
-            st.dsp_slot_table = tbl;
-        }
-        if (want_s2 && st.window_width > 0 && st.window_width <= INT16_MAX && max_ids > 0) {
-            ggml_tensor * tbl16 = ggml_new_tensor_1d(dsp_slot_ctx.get(), GGML_TYPE_I16, n_expert);
-            ggml_format_name(tbl16, "moe_dsp_slot_table16.%zu", il);
-            ggml_tensor * hlog  = ggml_new_tensor_1d(dsp_slot_ctx.get(), GGML_TYPE_I32, max_ids);
-            ggml_format_name(hlog, "moe_dsp_hit_log.%zu", il);
-            st.stage2_slot_table = tbl16;
-            st.stage2_hit_log    = hlog;
-            st.stage2_desc.magic       = GGML_HEXAGON_MOE_SLOT_MAP_MAGIC;
-            st.stage2_desc.layer       = (int32_t) il;
-            st.stage2_desc.n_slots     = (uint32_t) st.window_width;
-            st.stage2_desc.reserved    = 0;
-            st.stage2_desc.runtime_ctx = owner_runtime;
-            st.stage2_desc.on_miss     = &stage2_miss_trampoline;
-            st.stage2_table_dirty.store(true, std::memory_order_release);
-        }
-    }
-    dsp_slot_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(dsp_slot_ctx.get(), target_buft));
-    if (!dsp_slot_buf) {
+    auto fail_closed = [&]() {
         invalidate_all_dsp_fastpath();
         for (auto & st : layers) {
             st.dsp_slot_table    = nullptr;
@@ -160,10 +127,57 @@ void llama_moe_slot_runtime::impl::init_dsp_slot_tables() {
             st.stage2_hit_log    = nullptr;
             st.stage2_desc       = {};
         }
-        dsp_slot_ctx.reset();
+        dsp_slot_bufs.clear();
+        dsp_slot_ctxs.clear();
         if (had_s2) {
             dsp_fastpath_gen.fetch_add(1, std::memory_order_release);
         }
+    };
+
+    dsp_slot_ctxs.reserve(groups.size());
+    dsp_slot_bufs.reserve(groups.size());
+    const bool ok = llama_moe::allocate_dsp_slot_groups_fail_closed(
+        groups,
+        [&](const llama_moe::dsp_slot_buft_group & grp) -> bool {
+            const size_t n_tensors = grp.n_s1 + grp.n_s2 * 2 + 4;
+            ggml_context_ptr ctx(ggml_init({ggml_tensor_overhead() * n_tensors, nullptr, true}));
+            if (!ctx) {
+                return false;
+            }
+            for (size_t il : grp.layer_indices) {
+                auto & st = layers[il];
+                if (want_s1 && st.window_width >= n_expert) {
+                    ggml_tensor * tbl = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 1, n_expert);
+                    ggml_format_name(tbl, "moe_dsp_slot_table.%zu", il);
+                    st.dsp_slot_table = tbl;
+                }
+                if (want_s2 && st.window_width > 0 && st.window_width <= INT16_MAX && max_ids > 0) {
+                    ggml_tensor * tbl16 = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I16, n_expert);
+                    ggml_format_name(tbl16, "moe_dsp_slot_table16.%zu", il);
+                    ggml_tensor * hlog  = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, max_ids);
+                    ggml_format_name(hlog, "moe_dsp_hit_log.%zu", il);
+                    st.stage2_slot_table = tbl16;
+                    st.stage2_hit_log    = hlog;
+                    st.stage2_desc.magic       = GGML_HEXAGON_MOE_SLOT_MAP_MAGIC;
+                    st.stage2_desc.layer       = (int32_t) il;
+                    st.stage2_desc.n_slots     = (uint32_t) st.window_width;
+                    st.stage2_desc.reserved    = 0;
+                    st.stage2_desc.runtime_ctx = owner_runtime;
+                    st.stage2_desc.on_miss     = &stage2_miss_trampoline;
+                    st.stage2_table_dirty.store(true, std::memory_order_release);
+                }
+            }
+            auto * buft = static_cast<ggml_backend_buffer_type_t>(grp.buft_key);
+            ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
+            if (!buf) {
+                return false;
+            }
+            dsp_slot_ctxs.push_back(std::move(ctx));
+            dsp_slot_bufs.push_back(std::move(buf));
+            return true;
+        },
+        fail_closed);
+    if (!ok) {
         return;
     }
     std::vector<int32_t> init_neg32((size_t) std::max(n_expert, max_ids), -1);
