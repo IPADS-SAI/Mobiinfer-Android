@@ -941,6 +941,13 @@ if (UNIX AND LLAMA_BUILD_SERVER AND LLAMA_BUILD_TOOLS AND (NOT WIN32 OR NOT BUIL
     llama_test(test-server-runtime-config)
     set_tests_properties(test-server-runtime-config PROPERTIES TIMEOUT 30)
 
+    add_executable(test-server-media-embd-batch test-server-media-embd-batch.cpp)
+    target_compile_features(test-server-media-embd-batch PRIVATE cxx_std_17)
+    target_include_directories(test-server-media-embd-batch PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server)
+    llama_test(test-server-media-embd-batch)
+    set_tests_properties(test-server-media-embd-batch PROPERTIES TIMEOUT 30)
+
     add_executable(test-moe-kvsnap-progressive-boot
         test-moe-kvsnap-progressive-boot.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp/moe_kvsnap.cpp
