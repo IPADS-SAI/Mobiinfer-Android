@@ -507,6 +507,14 @@ object DualStackArbitrator {
                         )
                     }
                     synchronized(lock) {
+                        // The FIFO barrier only covers destroys queued before it ran.
+                        // Commit the lease under the same lock that publishes new destroys.
+                        if (enqueuingImageTeardown > 0 || imageTeardownQueuedGen != targetTeardownGen) {
+                            throw DualStackBusyException(
+                                reason = DualStackBusyException.Reason.IMAGE_GENERATION_ACTIVE,
+                                message = "Image teardown changed during admission; retry shortly.",
+                            )
+                        }
                         if (targetTeardownGen > imageTeardownDrainedGen) {
                             imageTeardownDrainedGen = targetTeardownGen
                         }

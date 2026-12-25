@@ -668,6 +668,77 @@ class DualStackArbitratorTest {
     }
 
     @Test
+    fun teardownQueuedAfterDrainBlocksAdmissionUntilRetry() = runBlocking {
+        val lease = DualStackArbitrator.LeaseEngine()
+        lease.destroyImageEngineAsync {}
+        var drains = 0
+        var runs = 0
+        suspend fun attempt() {
+            lease.withLlmLease(
+                isTargetLlmMoe = true,
+                memAvailableBytes = { 16L * gib },
+                isExternalImageBusy = { false },
+                isImageLoaded = { false },
+                releaseIdleImage = {},
+                drainImageTeardown = {
+                    drains++
+                    // Another destroy is queued immediately after the FIFO barrier.
+                    if (drains == 1) lease.destroyImageEngineAsync {}
+                },
+            ) { runs++ }
+        }
+        try {
+            attempt()
+            throw AssertionError("LLM started while a newer teardown was pending")
+        } catch (e: DualStackBusyException) {
+            assertEquals(DualStackBusyException.Reason.IMAGE_GENERATION_ACTIVE, e.reason)
+        }
+        assertEquals(0, runs)
+        assertTrue(lease.hasPendingImageTeardown())
+        assertEquals(DualStackArbitrator.Transition.NONE, lease.snapshot().transition)
+        attempt()
+        assertEquals(2, drains)
+        assertEquals(1, runs)
+        assertFalse(lease.hasPendingImageTeardown())
+    }
+
+    @Test
+    fun teardownStillBeingEnqueuedAtLeaseCommitPreventsLlmStart() = runBlocking {
+        val lease = DualStackArbitrator.LeaseEngine()
+        val started = CompletableDeferred<Unit>()
+        val finish = CompletableDeferred<Unit>()
+        lease.destroyImageEngineAsync {}
+        val destroy = launch(Dispatchers.Default, start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            lease.destroyImageEngineAsync {
+                started.complete(Unit)
+                runBlocking { finish.await() }
+            }
+        }
+        try {
+            lease.withLlmLease(
+                isTargetLlmMoe = true,
+                memAvailableBytes = { 16L * gib },
+                isExternalImageBusy = { false },
+                isImageLoaded = { false },
+                releaseIdleImage = {},
+                drainImageTeardown = {
+                    destroy.start()
+                    kotlinx.coroutines.withTimeout(5000) { started.await() }
+                },
+            ) { fail("LLM must not start while destroy is enqueuing") }
+            fail("expected busy")
+        } catch (e: DualStackBusyException) {
+            assertEquals(DualStackBusyException.Reason.IMAGE_GENERATION_ACTIVE, e.reason)
+        } finally {
+            finish.complete(Unit)
+            destroy.join()
+        }
+        assertEquals(0, lease.snapshot().llmLeases)
+        assertEquals(DualStackArbitrator.Transition.NONE, lease.snapshot().transition)
+        assertTrue(lease.hasPendingImageTeardown())
+    }
+
+    @Test
     fun destroyImageEngineAsyncClosesBidirectionalEnqueueRaceAndReleaseIfUnownedGuardsActiveImage() = runBlocking {
         val lease = DualStackArbitrator.LeaseEngine()
         val destroyEntered = CompletableDeferred<Unit>()
