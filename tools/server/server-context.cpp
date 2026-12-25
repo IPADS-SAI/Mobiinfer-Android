@@ -4095,22 +4095,22 @@ private:
                 // 都按 need_embd() 设 logits。DSpine2 仅读取最终输出行的 embd，无需为中间 prompt token 设 logits。
                 batch.logits[i]    = slot.task->need_embd() || (slot.need_embd() && !dft_is_dspine);
             }
-            batch.n_tokens = (int32_t) n_added;
-            batch_is_embd  = true;
-
-            slot.t_vision_encode += t_vision_encode_ms;
             for (const auto & seg : plan) {
                 if (seg.is_image) {
                     const auto * chunk = static_cast<const mtmd_input_chunk *>(seg.chunk_ptr);
                     slot.prompt.tokens.push_back(chunk);
-                    slot.n_prompt_tokens_processed += seg.n_tokens;
                 } else {
                     for (size_t i = 0; i < seg.n_tokens; ++i) {
                         slot.prompt.tokens.push_back(input_tokens[seg.start_idx + i]);
                     }
-                    slot.n_prompt_tokens_processed += seg.n_tokens;
                 }
             }
+
+            // Commit batch/slot counters only after all prompt token pushes succeed.
+            batch.n_tokens                 = (int32_t) n_added;
+            batch_is_embd                  = true;
+            slot.t_vision_encode          += t_vision_encode_ms;
+            slot.n_prompt_tokens_processed += n_added;
             return true;
         };
 
@@ -5287,7 +5287,7 @@ private:
                     slot_batched = &slot;
                 }
 
-                if (batch.n_tokens >= n_batch) {
+                if (server_media_embd_batch_should_stop_batching(batch.n_tokens, n_batch, batch_is_embd)) {
                     break;
                 }
             }

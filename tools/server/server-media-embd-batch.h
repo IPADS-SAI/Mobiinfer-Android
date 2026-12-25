@@ -163,3 +163,15 @@ inline size_t server_media_embd_batch_execute_atomic(
     }
     return total_tokens;
 }
+
+// Once a batch is populated in embedding mode (batch_is_embd == true), the
+// prompt-batching loop in update_slots() MUST break immediately instead of
+// continuing to subsequent slots (which would bypass prefill_media_embd_batch()
+// because batch_n_tokens > 0 and append token-mode entries into an embd batch,
+// overwriting M-RoPE positions and leaving batch.embd uninitialized).
+inline bool server_media_embd_batch_should_stop_batching(
+        int32_t batch_n_tokens,
+        int32_t n_batch,
+        bool    batch_is_embd) {
+    return batch_n_tokens >= n_batch || batch_is_embd;
+}
