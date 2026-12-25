@@ -1511,6 +1511,31 @@ void llama_moe_slot_runtime::impl::ensure_unparked() {
 
 
 
+namespace {
+
+template <typename Fn>
+void invoke_custom_op_noexcept(
+        llama_moe_slot_runtime * rt,
+        int layer,
+        ggml_tensor * dst,
+        bool partial_scatter,
+        const char * op_name,
+        Fn && fn) noexcept {
+    try {
+        fn();
+    } catch (const std::exception & e) {
+        if (rt) {
+            rt->handle_custom_op_exception(layer, dst, partial_scatter, op_name, e.what());
+        }
+    } catch (...) {
+        if (rt) {
+            rt->handle_custom_op_exception(layer, dst, partial_scatter, op_name, "unknown exception");
+        }
+    }
+}
+
+} // namespace
+
 void llama_moe_slot_runtime::map_custom_slab(
         ggml_tensor * dst,
         const ggml_tensor * ids_unused,
@@ -1522,9 +1547,16 @@ void llama_moe_slot_runtime::map_custom_slab(
     GGML_UNUSED(ids_unused);
     if (ith != 0) return;
     auto * data = static_cast<llama_moe_slot_runtime::impl::map_userdata *>(userdata);
-    const int64_t t0 = now_ns();
-    data->runtime->process(data->layer, expert_ids, dst, data->deferred);
-    data->runtime->add_process_ns(now_ns() - t0);
+    if (!data || !data->runtime) {
+        return;
+    }
+    invoke_custom_op_noexcept(
+            data->runtime, data->layer, dst, /*partial_scatter=*/false, "map_custom_slab",
+            [&]() {
+                const int64_t t0 = now_ns();
+                data->runtime->process(data->layer, expert_ids, dst, data->deferred);
+                data->runtime->add_process_ns(now_ns() - t0);
+            });
 }
 
 void llama_moe_slot_runtime::map_custom(
@@ -1538,19 +1570,26 @@ void llama_moe_slot_runtime::map_custom(
         return;
     }
     auto * data = static_cast<llama_moe_slot_runtime::impl::map_userdata *>(userdata);
-    // 这里在**图执行期间**被调用（CPU 自定义 op），所以这段耗时直接落在关键路径上。
-    // 每层一次、每 token 40 次，量出来才能知道它是不是瓶颈。
-    const int64_t t0 = now_ns();
-    // process() 在 first_moe_layer 上会递增 graph_epoch；MAP_BEGIN/END 必须带同一个
-    // epoch，否则每 verify 的第一层会被记到上一轮。
-    auto * pimpl = data->runtime->pimpl.get();
-    const uint64_t epoch = pimpl->graph_epoch + (data->layer == pimpl->first_moe_layer ? 1 : 0);
-    const moe_handoff_context map_context = {0, epoch, data->layer, (int32_t) src->ne[1], "graph", 0, "graph"};
-    moe_handoff_map_span map_span(&pimpl->handoff_trace, map_context, t0);
-    data->runtime->process(data->layer, src, dst, data->deferred);
-    const int64_t t1 = now_ns();
-    data->runtime->add_process_ns(t1 - t0);
-    map_span.finish(t1);
+    if (!data || !data->runtime) {
+        return;
+    }
+    invoke_custom_op_noexcept(
+            data->runtime, data->layer, dst, /*partial_scatter=*/false, "map_custom",
+            [&]() {
+                // 这里在**图执行期间**被调用（CPU 自定义 op），所以这段耗时直接落在关键路径上。
+                // 每层一次、每 token 40 次，量出来才能知道它是不是瓶颈。
+                const int64_t t0 = now_ns();
+                // process() 在 first_moe_layer 上会递增 graph_epoch；MAP_BEGIN/END 必须带同一个
+                // epoch，否则每 verify 的第一层会被记到上一轮。
+                auto * pimpl = data->runtime->pimpl.get();
+                const uint64_t epoch = pimpl->graph_epoch + (data->layer == pimpl->first_moe_layer ? 1 : 0);
+                const moe_handoff_context map_context = {0, epoch, data->layer, src ? (int32_t) src->ne[1] : 0, "graph", 0, "graph"};
+                moe_handoff_map_span map_span(&pimpl->handoff_trace, map_context, t0);
+                data->runtime->process(data->layer, src, dst, data->deferred);
+                const int64_t t1 = now_ns();
+                data->runtime->add_process_ns(t1 - t0);
+                map_span.finish(t1);
+            });
 }
 
 void llama_moe_slot_runtime::map_custom_lookahead(
@@ -1565,15 +1604,22 @@ void llama_moe_slot_runtime::map_custom_lookahead(
         return;
     }
     auto * data = static_cast<llama_moe_slot_runtime::impl::map_userdata *>(userdata);
-    const int64_t t0 = now_ns();
-    auto * pimpl = data->runtime->pimpl.get();
-    const uint64_t epoch = pimpl->graph_epoch + (data->layer == pimpl->first_moe_layer ? 1 : 0);
-    const moe_handoff_context map_context = {0, epoch, data->layer, (int32_t) a->ne[1], "graph", 0, "graph"};
-    moe_handoff_map_span map_span(&pimpl->handoff_trace, map_context, t0);
-    data->runtime->process(data->layer, a, dst, data->deferred, b);
-    const int64_t t1 = now_ns();
-    data->runtime->add_process_ns(t1 - t0);
-    map_span.finish(t1);
+    if (!data || !data->runtime) {
+        return;
+    }
+    invoke_custom_op_noexcept(
+            data->runtime, data->layer, dst, /*partial_scatter=*/false, "map_custom_lookahead",
+            [&]() {
+                const int64_t t0 = now_ns();
+                auto * pimpl = data->runtime->pimpl.get();
+                const uint64_t epoch = pimpl->graph_epoch + (data->layer == pimpl->first_moe_layer ? 1 : 0);
+                const moe_handoff_context map_context = {0, epoch, data->layer, a ? (int32_t) a->ne[1] : 0, "graph", 0, "graph"};
+                moe_handoff_map_span map_span(&pimpl->handoff_trace, map_context, t0);
+                data->runtime->process(data->layer, a, dst, data->deferred, b);
+                const int64_t t1 = now_ns();
+                data->runtime->add_process_ns(t1 - t0);
+                map_span.finish(t1);
+            });
 }
 
 void llama_moe_slot_runtime::map_custom_prefill_a(
@@ -1587,9 +1633,16 @@ void llama_moe_slot_runtime::map_custom_prefill_a(
         return;
     }
     auto * data = static_cast<llama_moe_slot_runtime::impl::map_userdata *>(userdata);
-    const int64_t t0 = now_ns();
-    data->runtime->process(data->layer, src, dst, /*deferred=*/true, nullptr);
-    data->runtime->add_process_ns(now_ns() - t0);
+    if (!data || !data->runtime) {
+        return;
+    }
+    invoke_custom_op_noexcept(
+            data->runtime, data->layer, dst, /*partial_scatter=*/true, "map_custom_prefill_a",
+            [&]() {
+                const int64_t t0 = now_ns();
+                data->runtime->process(data->layer, src, dst, /*deferred=*/true, nullptr);
+                data->runtime->add_process_ns(now_ns() - t0);
+            });
 }
 
 void llama_moe_slot_runtime::map_custom_prefill_a_lookahead(
@@ -1604,9 +1657,16 @@ void llama_moe_slot_runtime::map_custom_prefill_a_lookahead(
         return;
     }
     auto * data = static_cast<llama_moe_slot_runtime::impl::map_userdata *>(userdata);
-    const int64_t t0 = now_ns();
-    data->runtime->process(data->layer, a, dst, /*deferred=*/true, b);
-    data->runtime->add_process_ns(now_ns() - t0);
+    if (!data || !data->runtime) {
+        return;
+    }
+    invoke_custom_op_noexcept(
+            data->runtime, data->layer, dst, /*partial_scatter=*/true, "map_custom_prefill_a_lookahead",
+            [&]() {
+                const int64_t t0 = now_ns();
+                data->runtime->process(data->layer, a, dst, /*deferred=*/true, b);
+                data->runtime->add_process_ns(now_ns() - t0);
+            });
 }
 
 void llama_moe_slot_runtime::map_custom_prefill_b(
@@ -1623,9 +1683,16 @@ void llama_moe_slot_runtime::map_custom_prefill_b(
         return;
     }
     auto * data = static_cast<llama_moe_slot_runtime::impl::map_userdata *>(userdata);
-    const int64_t t0 = now_ns();
-    data->runtime->process_prefill_phase_b(data->layer, dst);
-    data->runtime->add_process_ns(now_ns() - t0);
+    if (!data || !data->runtime) {
+        return;
+    }
+    invoke_custom_op_noexcept(
+            data->runtime, data->layer, dst, /*partial_scatter=*/true, "map_custom_prefill_b",
+            [&]() {
+                const int64_t t0 = now_ns();
+                data->runtime->process_prefill_phase_b(data->layer, dst);
+                data->runtime->add_process_ns(now_ns() - t0);
+            });
 }
 
 void llama_moe_slot_runtime::map_custom_decode_a(
@@ -1639,9 +1706,16 @@ void llama_moe_slot_runtime::map_custom_decode_a(
         return;
     }
     auto * data = static_cast<llama_moe_slot_runtime::impl::map_userdata *>(userdata);
-    const int64_t t0 = now_ns();
-    data->runtime->process_decode_phase_a(data->layer, src, dst, nullptr);
-    data->runtime->add_process_ns(now_ns() - t0);
+    if (!data || !data->runtime) {
+        return;
+    }
+    invoke_custom_op_noexcept(
+            data->runtime, data->layer, dst, /*partial_scatter=*/true, "map_custom_decode_a",
+            [&]() {
+                const int64_t t0 = now_ns();
+                data->runtime->process_decode_phase_a(data->layer, src, dst, nullptr);
+                data->runtime->add_process_ns(now_ns() - t0);
+            });
 }
 
 void llama_moe_slot_runtime::map_custom_decode_a_lookahead(
@@ -1656,9 +1730,16 @@ void llama_moe_slot_runtime::map_custom_decode_a_lookahead(
         return;
     }
     auto * data = static_cast<llama_moe_slot_runtime::impl::map_userdata *>(userdata);
-    const int64_t t0 = now_ns();
-    data->runtime->process_decode_phase_a(data->layer, a, dst, b);
-    data->runtime->add_process_ns(now_ns() - t0);
+    if (!data || !data->runtime) {
+        return;
+    }
+    invoke_custom_op_noexcept(
+            data->runtime, data->layer, dst, /*partial_scatter=*/true, "map_custom_decode_a_lookahead",
+            [&]() {
+                const int64_t t0 = now_ns();
+                data->runtime->process_decode_phase_a(data->layer, a, dst, b);
+                data->runtime->add_process_ns(now_ns() - t0);
+            });
 }
 
 void llama_moe_slot_runtime::map_custom_decode_b(
@@ -1675,9 +1756,16 @@ void llama_moe_slot_runtime::map_custom_decode_b(
         return;
     }
     auto * data = static_cast<llama_moe_slot_runtime::impl::map_userdata *>(userdata);
-    const int64_t t0 = now_ns();
-    data->runtime->process_decode_phase_b(data->layer, dst);
-    data->runtime->add_process_ns(now_ns() - t0);
+    if (!data || !data->runtime) {
+        return;
+    }
+    invoke_custom_op_noexcept(
+            data->runtime, data->layer, dst, /*partial_scatter=*/true, "map_custom_decode_b",
+            [&]() {
+                const int64_t t0 = now_ns();
+                data->runtime->process_decode_phase_b(data->layer, dst);
+                data->runtime->add_process_ns(now_ns() - t0);
+            });
 }
 
 llama_moe_slot_runtime::llama_moe_slot_runtime(const llama_model & model) :
@@ -1744,8 +1832,10 @@ llama_moe_slot_runtime::~llama_moe_slot_runtime() {
 
 void llama_moe_slot_runtime::discard_deferred() {
     pimpl->abort_all_decode_split();
-    for (auto & pending : pimpl->deferred) {
-        pending.clear();
+    for (size_t il = 0; il < pimpl->deferred.size(); ++il) {
+        if (!pimpl->deferred[il].empty()) {
+            pimpl->rollback_deferred_layer((int) il);
+        }
     }
     for (auto & pbs : pimpl->phase_b_states) {
         pbs.active = false;
@@ -1776,8 +1866,23 @@ void llama_moe_slot_runtime::map_custom_deferred(
         return;
     }
     auto * data = static_cast<llama_moe_slot_runtime::impl::map_userdata *>(userdata);
-    memcpy(dst->data, a->data, ggml_nbytes(a));
-    data->runtime->process_deferred(data->layer);
+    if (!data || !data->runtime) {
+        return;
+    }
+    invoke_custom_op_noexcept(
+            data->runtime, data->layer, dst, /*partial_scatter=*/false, "map_custom_deferred",
+            [&]() {
+                if (data->runtime->has_step_error()) {
+                    data->runtime->pimpl->discard_layer_transient_state(data->layer);
+                    data->runtime->pimpl->write_error_slot_ids(data->layer, dst, /*partial_scatter=*/false);
+                    return;
+                }
+                if (!dst || !dst->data || !a || !a->data || ggml_nbytes(dst) < ggml_nbytes(a)) {
+                    throw std::runtime_error("invalid MoE deferred trigger tensors");
+                }
+                memcpy(dst->data, a->data, ggml_nbytes(a));
+                data->runtime->process_deferred(data->layer);
+            });
 }
 
 ggml_tensor * llama_moe_slot_runtime::build_deferred_trigger(
@@ -3108,14 +3213,121 @@ void llama_moe_slot_runtime::impl::commit_step_transitions(const llama_moe::step
 }
 
 void llama_moe_slot_runtime::impl::record_step_error(int layer, const std::string & msg) {
-    {
+    record_step_error_cstr(layer, msg.empty() ? nullptr : msg.c_str());
+}
+
+void llama_moe_slot_runtime::impl::record_step_error_cstr(int layer, const char * msg) noexcept {
+    const char * text = (msg && msg[0] != '\0') ? msg : "prefill/slot error";
+    const bool first = !step_error_flag.exchange(true, std::memory_order_acq_rel);
+    try {
         std::lock_guard<std::mutex> lk(step_error_mtx);
         if (step_error_msg.empty()) {
-            step_error_msg = format("layer %d: %s", layer, msg.empty() ? "prefill/slot error" : msg.c_str());
+            step_error_msg = format("layer %d: %s", layer, text);
+        }
+    } catch (...) {
+        // step_error_flag is already latched; never let OOM escape a noexcept barrier.
+    }
+    if (first) {
+        try {
+            moe_log("step-error: layer=%d what=%s", layer, text);
+        } catch (...) {
         }
     }
-    if (!step_error_flag.exchange(true, std::memory_order_acq_rel)) {
-        moe_log("step-error: layer=%d what=%s", layer, msg.empty() ? "prefill/slot error" : msg.c_str());
+}
+
+bool llama_moe_slot_runtime::impl::layer_supports_negative_slot_id(int layer, bool partial_scatter) const noexcept {
+    if (partial_scatter) {
+        return true;
+    }
+    if (layer < 0 || (size_t) layer >= layers.size()) {
+        return true;
+    }
+    const auto & st = layers[(size_t) layer];
+    const ggml_tensor * wt = nullptr;
+    if (!st.bindings.empty()) {
+        wt = st.bindings.front().tensor;
+    } else if (!st.dec_bindings.empty()) {
+        wt = st.dec_bindings.front().tensor;
+    }
+    if (!wt || !wt->buffer) {
+        return true;
+    }
+    if (ggml_backend_buffer_is_host(wt->buffer)) {
+        return true;
+    }
+    const char * bname = ggml_backend_buffer_name(wt->buffer);
+    return bname && std::strncmp(bname, "HTP", 3) == 0;
+}
+
+void llama_moe_slot_runtime::impl::write_error_slot_ids(int layer, ggml_tensor * tensor, bool partial_scatter) const noexcept {
+    const int32_t value = layer_supports_negative_slot_id(layer, partial_scatter) ? -1 : 0;
+    fill_i32_ids_noexcept(tensor, value);
+}
+
+void llama_moe_slot_runtime::impl::rollback_deferred_layer_locked(int layer) noexcept {
+    if (layer < 0 || (size_t) layer >= deferred.size() || (size_t) layer >= layers.size()) {
+        return;
+    }
+    auto & dlist = deferred[(size_t) layer];
+    if (dlist.empty()) {
+        return;
+    }
+    auto & st = layers[(size_t) layer];
+    for (const auto & d : dlist) {
+        if (d.slot >= 0 && (size_t) d.slot < st.slot_to_expert.size() &&
+            st.slot_to_expert[(size_t) d.slot] == kSlotPending) {
+            clear_legacy_pf_fresh(st, d.slot, false);
+            st.slot_to_expert[(size_t) d.slot] = kSlotFree;
+        }
+    }
+    dlist.clear();
+}
+
+void llama_moe_slot_runtime::impl::rollback_deferred_layer(int layer) noexcept {
+    if (layer < 0 || (size_t) layer >= deferred.size() || (size_t) layer >= layers.size()) {
+        return;
+    }
+    if (deferred[(size_t) layer].empty()) {
+        return;
+    }
+    try {
+        std::lock_guard<std::mutex> lk(layers[(size_t) layer].mutex);
+        rollback_deferred_layer_locked(layer);
+    } catch (...) {
+    }
+}
+
+void llama_moe_slot_runtime::impl::discard_layer_transient_state(int layer) noexcept {
+    if (layer < 0) {
+        return;
+    }
+    try {
+        rollback_deferred_layer(layer);
+        if ((size_t) layer < phase_b_states.size()) {
+            phase_b_states[(size_t) layer].active = false;
+            phase_b_states[(size_t) layer].has_b  = false;
+        }
+        if ((size_t) layer < decode_split_states.size()) {
+            abort_decode_split_layer(layer);
+        }
+    } catch (...) {
+    }
+}
+
+void llama_moe_slot_runtime::handle_custom_op_exception(
+        int layer, ggml_tensor * dst, bool partial_scatter,
+        const char * op_name, const char * what) noexcept {
+    if (!pimpl) {
+        return;
+    }
+    const char * detail = (what && what[0] != '\0') ? what : "unknown exception";
+    pimpl->record_step_error_cstr(layer, detail);
+    pimpl->discard_layer_transient_state(layer);
+    pimpl->write_error_slot_ids(layer, dst, partial_scatter);
+    try {
+        moe_log("%s: contained exception at layer=%d: %s",
+                op_name ? op_name : "map_custom", layer, detail);
+    } catch (...) {
     }
 }
 
@@ -3425,14 +3637,8 @@ ggml_tensor * llama_moe_slot_runtime::build_slot_ids_tensor(
 }
 
 llama_moe_slot_runtime::impl::safe_slot_ids_guard::~safe_slot_ids_guard() {
-    if (!committed) {
-        try {
-            owner->write_safe_slot_ids(dst);
-        } catch (const std::exception & e) {
-            moe_log("safe_slot_ids_guard: write_safe_slot_ids failed during unwind: %s", e.what());
-        } catch (...) {
-            moe_log("safe_slot_ids_guard: write_safe_slot_ids failed during unwind: unknown exception");
-        }
+    if (!committed && owner && dst) {
+        owner->write_error_slot_ids(layer, dst, partial_scatter);
     }
 }
 
@@ -4927,8 +5133,31 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::proce
             auto demand_guard = !pending.empty()
                 ? adaptive_lookahead.demand_gate().acquire_demand()
                 : llama_moe::demand_priority_gate::demand_scope{};
-            timing = install_pending(state, pending, window_mode, nullptr,
-                                     pf_freq.empty() ? nullptr : &pf_freq);
+            try {
+                timing = install_pending(state, pending, window_mode, nullptr,
+                                         pf_freq.empty() ? nullptr : &pf_freq);
+            } catch (...) {
+                // Roll back eagerly published unmanaged mappings and deferred kSlotPending
+                // reservations so a failed read never leaves corrupt/partial slots visible
+                // as resident hits or permanently leaked kSlotPending slots on recovery.
+                for (const auto & p : pending) {
+                    if (p.slot >= 0 && (size_t) p.slot < state.slot_to_expert.size() &&
+                        state.slot_to_expert[(size_t) p.slot] == p.expert) {
+                        clear_legacy_pf_fresh(state, p.slot, false);
+                        state.slot_to_expert[(size_t) p.slot] = kSlotFree;
+                    }
+                    if (p.expert >= 0 && (size_t) p.expert < state.expert_to_slot.size() &&
+                        state.expert_to_slot[(size_t) p.expert] == p.slot) {
+                        state.expert_to_slot[(size_t) p.expert] = kSlotFree;
+                        mark_stage2_table_dirty(state);
+                    }
+                }
+                rollback_deferred_layer_locked(layer);
+                if (shared_decode_cache && window_mode) {
+                    shared_decode_cache->clear();
+                }
+                throw;
+            }
         }
         loading.complete();
     }
@@ -5869,6 +6098,8 @@ void llama_moe_slot_runtime::process(
         ~active_guard() { a.fetch_sub(1, std::memory_order_relaxed); }
     } guard_(pimpl->decode_active);
     if (!uses_layer(layer) ||
+        !expert_ids ||
+        !slot_ids ||
         expert_ids->type != GGML_TYPE_I32 ||
         slot_ids->type != GGML_TYPE_I32 ||
         expert_ids->ne[0] != slot_ids->ne[0] ||
@@ -5884,14 +6115,14 @@ void llama_moe_slot_runtime::process(
             slot_ids ? (long long) slot_ids->ne[1] : -1));
     }
 
-    // Lazy exception-safety guard: only zero-fill slot_ids if process() exits
-    // abnormally without committing valid slot_ids (run_graph_op swallows
-    // exceptions, so DSP must never read stale slot IDs on error).
-    llama_moe_slot_runtime::impl::safe_slot_ids_guard safe_slots{pimpl.get(), slot_ids};
+    // Lazy exception-safety guard: mask slot_ids safely if process() exits
+    // abnormally without committing valid slot_ids (our map_custom* C-ABI
+    // trampolines catch exceptions before returning to pure-C ggml-cpu.c, so
+    // downstream nodes must never read stale slot IDs before the step fails).
+    llama_moe_slot_runtime::impl::safe_slot_ids_guard safe_slots{pimpl.get(), slot_ids, layer, /*partial_scatter=*/false};
     if (pimpl->has_step_error()) {
-        const size_t n = (size_t) slot_ids->ne[0] * (size_t) slot_ids->ne[1];
-        std::vector<int32_t> masked(n, -1);
-        safe_slots.commit(masked);
+        pimpl->write_error_slot_ids(layer, slot_ids, /*partial_scatter=*/false);
+        safe_slots.committed = true;
         return;
     }
     pimpl->abort_all_decode_split();
@@ -6140,7 +6371,8 @@ void llama_moe_slot_runtime::process(
         // Synchronous fills run inside a graph callback. Mirror the worker
         // failure path so no exception escapes through the CPU backend.
         pimpl->record_step_error(layer, ex.what());
-        safe_slots.commit(std::vector<int32_t>(count, -1));
+        pimpl->write_error_slot_ids(layer, slot_ids, /*partial_scatter=*/false);
+        safe_slots.committed = true;
         process_lock.complete();
         callback.complete();
         return;
@@ -6176,6 +6408,8 @@ void llama_moe_slot_runtime::process_decode_phase_a(
         ggml_tensor * ids_a,
         const ggml_tensor * lookahead_pred) {
     if (!uses_layer(layer) ||
+        !expert_ids ||
+        !ids_a ||
         expert_ids->type != GGML_TYPE_I32 ||
         ids_a->type != GGML_TYPE_I32 ||
         expert_ids->ne[0] != ids_a->ne[0] ||
@@ -6214,7 +6448,13 @@ void llama_moe_slot_runtime::process_decode_phase_a(
     const bool prof = pimpl->env.decode_split_profile;
     const int64_t tp0 = prof ? now_ns() : 0;
 
-    llama_moe_slot_runtime::impl::safe_slot_ids_guard safe_slots{pimpl.get(), ids_a};
+    llama_moe_slot_runtime::impl::safe_slot_ids_guard safe_slots{pimpl.get(), ids_a, layer, /*partial_scatter=*/true};
+    if (pimpl->has_step_error()) {
+        pimpl->discard_layer_transient_state(layer);
+        pimpl->write_error_slot_ids(layer, ids_a, /*partial_scatter=*/true);
+        safe_slots.committed = true;
+        return;
+    }
     pimpl->abort_all_decode_split();
     pimpl->ensure_unparked();
 
@@ -6637,6 +6877,13 @@ void llama_moe_slot_runtime::process_decode_phase_b(int layer, ggml_tensor * ids
         }
     });
 
+    if (pimpl->has_step_error()) {
+        pimpl->discard_layer_transient_state(layer);
+        pimpl->write_error_slot_ids(layer, ids_b, /*partial_scatter=*/true);
+        ids_b_committed = true;
+        safe_b_guard.commit();
+        return;
+    }
     if (layer < 0 || layer >= (int) pimpl->layers.size() ||
         (size_t) layer >= pimpl->decode_split_states.size() ||
         !pimpl->decode_split_states[(size_t) layer].active ||
@@ -6824,37 +7071,42 @@ void llama_moe_slot_runtime::process_deferred(int layer) {
     const llama_moe::merge_gate::decision gate = llama_moe::merge_gate::decide({
         pimpl->merge_reads_mode(), 0, 0,
         pimpl->read_mode(), (int) items.size(), false, true});
-    if (gate.sort_demand) {
-        std::stable_sort(items.begin(), items.end(), [&st](const auto & a, const auto & b) {
-            return st.expert_to_pos[(size_t) a.expert] < st.expert_to_pos[(size_t) b.expert];
-        });
-        for (size_t i = 0; i < items.size(); ) {
-            size_t len = 1;
-            const int32_t p0 = st.expert_to_pos[(size_t) items[i].expert];
-            while (i + len < items.size() && (int) len < merge_max &&
-                   st.expert_to_pos[(size_t) items[i + len].expert] == p0 + (int32_t) len) {
-                ++len;
-            }
-            llama_moe_slot_runtime::impl::run_io_outcome out;
-            if (len > 1 && pimpl->read_run_directv(st, items.data() + i, (int) len, true,
-                                                   gate.merge_demand, out)) {
-                pimpl->n_merge_runs.fetch_add(1, std::memory_order_relaxed);
-                pimpl->n_merge_experts.fetch_add((uint64_t) len, std::memory_order_relaxed);
-                if (out.scatter) {
-                    pimpl->n_merge_scatter.fetch_add(1, std::memory_order_relaxed);
-                } else {
-                    pimpl->n_merge_zerocopy.fetch_add(1, std::memory_order_relaxed);
+    try {
+        if (gate.sort_demand) {
+            std::stable_sort(items.begin(), items.end(), [&st](const auto & a, const auto & b) {
+                return st.expert_to_pos[(size_t) a.expert] < st.expert_to_pos[(size_t) b.expert];
+            });
+            for (size_t i = 0; i < items.size(); ) {
+                size_t len = 1;
+                const int32_t p0 = st.expert_to_pos[(size_t) items[i].expert];
+                while (i + len < items.size() && (int) len < merge_max &&
+                       st.expert_to_pos[(size_t) items[i + len].expert] == p0 + (int32_t) len) {
+                    ++len;
                 }
-                i += len;
-                continue;
+                llama_moe_slot_runtime::impl::run_io_outcome out;
+                if (len > 1 && pimpl->read_run_directv(st, items.data() + i, (int) len, true,
+                                                       gate.merge_demand, out)) {
+                    pimpl->n_merge_runs.fetch_add(1, std::memory_order_relaxed);
+                    pimpl->n_merge_experts.fetch_add((uint64_t) len, std::memory_order_relaxed);
+                    if (out.scatter) {
+                        pimpl->n_merge_scatter.fetch_add(1, std::memory_order_relaxed);
+                    } else {
+                        pimpl->n_merge_zerocopy.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    i += len;
+                    continue;
+                }
+                pimpl->read_expert_directv(st, items[i].expert, items[i].slot, true);
+                ++i;
             }
-            pimpl->read_expert_directv(st, items[i].expert, items[i].slot, true);
-            ++i;
+        } else {
+            for (const auto & d : list) {
+                pimpl->read_expert_directv(st, d.expert, d.slot, true);
+            }
         }
-    } else {
-        for (const auto & d : list) {
-            pimpl->read_expert_directv(st, d.expert, d.slot, true);
-        }
+    } catch (...) {
+        pimpl->rollback_deferred_layer(layer);
+        throw;
     }
     {
         std::lock_guard<std::mutex> lk(st.mutex);

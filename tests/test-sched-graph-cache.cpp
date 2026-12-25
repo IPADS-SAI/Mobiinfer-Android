@@ -294,11 +294,139 @@ static void test_graph_compute_sync_failure() {
     ggml_backend_free(cpu);
 }
 
+// Verify parallel=true (n_copies > 1, events != NULL) scheduler wait paths route
+// through ggml_backend_event_synchronize_checked when exported (ARCH-04),
+// propagating event sync errors as GGML_STATUS_FAILED instead of falling through
+// to the void event_synchronize hook.
+static void test_parallel_event_sync_checked_failure() {
+    auto cpu = ggml_backend_cpu_init();
+    assert(cpu != nullptr);
+
+    struct mock_event_state {
+        int recorded = 0;
+        int checked_waits = 0;
+        int void_waits = 0;
+        bool fail_event_wait = false;
+    };
+    static mock_event_state ev_state;
+    ev_state = {};
+
+    auto orig_dev  = cpu->device;
+    auto orig_iface = cpu->iface;
+    static ggml_backend_buffer_type custom_buft;
+    custom_buft = *ggml_backend_cpu_buffer_type();
+    auto dev  = *orig_dev;
+    auto reg  = *dev.reg;
+
+    custom_buft.device = &dev;
+    dev.iface.get_type = [](ggml_backend_dev_t) -> enum ggml_backend_dev_type {
+        return GGML_BACKEND_DEVICE_TYPE_ACCEL;
+    };
+    dev.iface.get_buffer_type = [](ggml_backend_dev_t) -> ggml_backend_buffer_type_t {
+        return &custom_buft;
+    };
+    dev.iface.supports_buft = [](ggml_backend_dev_t, ggml_backend_buffer_type_t buft) -> bool {
+        return buft == &custom_buft;
+    };
+    dev.iface.event_new = [](ggml_backend_dev_t d) -> ggml_backend_event_t {
+        auto * ev = new ggml_backend_event { d, &ev_state };
+        return ev;
+    };
+    dev.iface.event_free = [](ggml_backend_dev_t, ggml_backend_event_t ev) {
+        delete ev;
+    };
+    dev.iface.event_synchronize = [](ggml_backend_dev_t, ggml_backend_event_t) {
+        ++ev_state.void_waits;
+    };
+    cpu->iface.event_record = [](ggml_backend_t, ggml_backend_event_t) {
+        ++ev_state.recorded;
+    };
+    cpu->iface.event_wait = [](ggml_backend_t, ggml_backend_event_t) {};
+    cpu->iface.cpy_tensor_async = nullptr;
+
+    reg.iface.get_proc_address = [](ggml_backend_reg_t, const char * name) -> void * {
+        if (std::strcmp(name, "ggml_backend_synchronize_checked") == 0) {
+            const ggml_backend_synchronize_checked_t fn = [](ggml_backend_t) {
+                return !ev_state.fail_event_wait;
+            };
+            return reinterpret_cast<void *>(fn);
+        }
+        if (std::strcmp(name, "ggml_backend_event_synchronize_checked") == 0) {
+            const ggml_backend_event_synchronize_checked_t fn = [](ggml_backend_event_t ev) {
+                assert(ev != nullptr && ev->context == &ev_state);
+                ++ev_state.checked_waits;
+                return !ev_state.fail_event_wait;
+            };
+            return reinterpret_cast<void *>(fn);
+        }
+        return nullptr;
+    };
+    dev.reg = &reg;
+    cpu->device = &dev;
+
+    // Two backends with distinct buffer types: peer (CPU) produces inputs for
+    // cpu (mock accel). Marking g.a as GGML_TENSOR_FLAG_INPUT and leaving g.b
+    // non-input (with cpy_tensor_async == nullptr) forces BOTH event-sync sites
+    // in ggml_backend_sched_compute_splits to run under parallel=true.
+    auto peer = ggml_backend_cpu_init();
+    assert(peer != nullptr);
+    ggml_backend_t backends[2] = { cpu, peer };
+    ggml_backend_buffer_type_t bufts[2] = { &custom_buft, ggml_backend_cpu_buffer_type() };
+    ggml_backend_sched_t sched = ggml_backend_sched_new(backends, bufts, 2, 256, /*parallel=*/true, /*op_offload=*/true);
+    assert(sched != nullptr);
+    assert(ggml_backend_sched_get_n_copies(sched) > 1);
+
+    tiny_graph g;
+    g.build(4, 64);
+    ggml_set_input(g.a);
+    ggml_backend_sched_set_tensor_backend(sched, g.a, peer);
+    ggml_backend_sched_set_tensor_backend(sched, g.b, peer);
+    ggml_backend_sched_set_tensor_backend(sched, g.out, cpu);
+    assert(ggml_backend_sched_alloc_graph(sched, g.gf));
+
+    const size_t n = 4 * 64;
+    std::vector<float> va(n, 1.0f), vb(n, 2.0f), vo(n, 0.0f);
+    ggml_backend_tensor_set(g.a, va.data(), 0, n * sizeof(float));
+    ggml_backend_tensor_set(g.b, vb.data(), 0, n * sizeof(float));
+
+    // 1. Healthy execution hits BOTH event-sync sites via checked_event_sync, never void event_synchronize.
+    ev_state.fail_event_wait = false;
+    assert(ggml_backend_sched_graph_compute(sched, g.gf) == GGML_STATUS_SUCCESS);
+    assert(ev_state.checked_waits >= 2);
+    assert(ev_state.void_waits == 0);
+    ggml_backend_tensor_get(g.out, vo.data(), 0, n * sizeof(float));
+    for (size_t i = 0; i < n; ++i) {
+        assert(std::fabs(vo[i] - 6.0f) < 1e-5f);
+    }
+
+    // 2. Failing checked_event_sync fails the graph immediately with GGML_STATUS_FAILED.
+    ev_state.checked_waits = 0;
+    ev_state.void_waits = 0;
+    ev_state.fail_event_wait = true;
+    assert(ggml_backend_sched_graph_compute_async(sched, g.gf) == GGML_STATUS_FAILED);
+    assert(ev_state.checked_waits >= 1);
+    assert(ev_state.void_waits == 0);
+
+    // 3. Clearing the error recovers cleanly on the same scheduler.
+    ev_state.fail_event_wait = false;
+    ev_state.checked_waits = 0;
+    assert(ggml_backend_sched_graph_compute(sched, g.gf) == GGML_STATUS_SUCCESS);
+    assert(ev_state.checked_waits > 0);
+    assert(ev_state.void_waits == 0);
+
+    ggml_backend_sched_free(sched);
+    ggml_backend_free(peer);
+    cpu->device = orig_dev;
+    cpu->iface  = orig_iface;
+    ggml_backend_free(cpu);
+}
+
 } // namespace
 
 int main() {
     test_sync_failure();
     test_graph_compute_sync_failure();
+    test_parallel_event_sync_checked_failure();
     ggml_backend_t cpu = ggml_backend_cpu_init();
     assert(cpu != nullptr);
 
