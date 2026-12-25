@@ -70,15 +70,80 @@ struct omni_embeds{
     int end_flag = false;
 };
 
+// Simplex prefill runs on a single worker. A drained queue can still have
+// an entire batch writing KV. Publish completion under the same lock as
+// work submission so the very first decode also waits for those writes.
 struct LLMThreadInfo {
-    int MAX_QUEUE_SIZE;
-    std::queue<omni_embeds*> queue;
-    std::mutex mtx;
-    std::condition_variable cv;
+    using Batch = std::vector<std::unique_ptr<omni_embeds>>;
+
+    explicit LLMThreadInfo(size_t capacity) : capacity(capacity) {}
+
+    // Only restart after the previous worker has joined.
+    void start_worker() {
+        std::lock_guard<std::mutex> lock(mtx);
+        stopped = false;
+    }
+
+    void stop_worker() {
+        Batch discarded;
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            stopped = true;
+            discarded.swap(queue);
+        }
+        cv.notify_all();
+    }
+
+    bool submit(std::unique_ptr<omni_embeds> input) {
+        std::unique_lock<std::mutex> lock(mtx);
+        cv.wait(lock, [&] { return stopped || queue.size() < capacity; });
+        if (stopped) {
+            return false;
+        }
+        queue.push_back(std::move(input));
+        lock.unlock();
+        cv.notify_all();
+        return true;
+    }
+
+    bool take_batch(Batch & batch) {
+        batch.clear();
+        std::unique_lock<std::mutex> lock(mtx);
+        cv.wait(lock, [&] { return stopped || !queue.empty(); });
+        if (stopped) {
+            return false;
+        }
+        in_flight = true;
+        batch.swap(queue);
+        lock.unlock();
+        cv.notify_all();
+        return true;
+    }
+
+    void finish_batch() {
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            in_flight = false;
+        }
+        cv.notify_all();
+    }
+
+    bool wait_for_prefill() {
+        std::unique_lock<std::mutex> lock(mtx);
+        cv.wait(lock, [&] { return stopped || (!in_flight && queue.empty()); });
+        return !stopped;
+    }
+
     std::chrono::steady_clock::time_point start;
     std::chrono::steady_clock::time_point end;
 
-    LLMThreadInfo(int maxQueueSize) : MAX_QUEUE_SIZE(maxQueueSize) {}
+private:
+    const size_t capacity;
+    Batch queue;
+    std::mutex mtx;
+    std::condition_variable cv;
+    bool stopped = true;
+    bool in_flight = false;
 };
 
 struct T2WOut {
@@ -273,8 +338,7 @@ struct omni_context {
     std::mutex frame_timing_mtx;
     std::map<int, DuplexFrameTiming> frame_timing;
     
-    volatile bool need_speek = false;
-    volatile bool speek_done = true;
+    std::atomic<bool> speek_done{true};
     
     // 预热标志：第一轮对话视为预热（例如音色克隆参考音频），完成后设为 true
     std::atomic<bool> warmup_done{false};

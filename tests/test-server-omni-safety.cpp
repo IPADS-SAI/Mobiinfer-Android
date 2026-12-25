@@ -936,7 +936,59 @@ void test_session_uninitialized_window_blocks_omni_init() {
 
 } // namespace
 
+void test_simplex_prefill_barrier() {
+    using namespace std::chrono;
+    LLMThreadInfo first(1);
+    LLMThreadInfo other(1);
+    LLMThreadInfo::Batch batch;
+    first.start_worker();
+    other.start_worker();
+    auto input = std::make_unique<omni_embeds>();
+    input->index = 42;
+    CHECK(first.submit(std::move(input)));
+
+    // Initially the first turn is queued but the worker has not run yet.
+    auto decoder = std::async(std::launch::async, [&] { return first.wait_for_prefill(); });
+    CHECK(decoder.wait_for(milliseconds(10)) == std::future_status::timeout);
+    CHECK(first.take_batch(batch));
+    CHECK(batch.size() == 1 && batch.front()->index == 42);
+    CHECK(other.wait_for_prefill()); // independent context, nothing queued
+    CHECK(decoder.wait_for(milliseconds(10)) == std::future_status::timeout);
+
+    // More frames arrived while the KV writes for the first one ran.
+    CHECK(first.submit(std::make_unique<omni_embeds>()));
+    first.finish_batch();
+    CHECK(decoder.wait_for(milliseconds(10)) == std::future_status::timeout);
+    CHECK(first.take_batch(batch));
+    CHECK(decoder.wait_for(milliseconds(10)) == std::future_status::timeout);
+    first.finish_batch();
+    if (decoder.wait_for(seconds(2)) != std::future_status::ready) {
+        first.stop_worker();
+    }
+    CHECK(decoder.get());
+
+    // Shutdown unblocks an encoder waiting for space and a waiting decoder.
+    CHECK(first.submit(std::make_unique<omni_embeds>()));
+    auto encoder = std::async(std::launch::async, [&] {
+        return first.submit(std::make_unique<omni_embeds>());
+    });
+    auto cancelled = std::async(std::launch::async, [&] { return first.wait_for_prefill(); });
+    CHECK(encoder.wait_for(milliseconds(10)) == std::future_status::timeout);
+    CHECK(cancelled.wait_for(milliseconds(10)) == std::future_status::timeout);
+    first.stop_worker();
+    CHECK(!encoder.get());
+    CHECK(!cancelled.get());
+    CHECK(!first.take_batch(batch));
+
+    // No abandoned input may spill into the next session.
+    first.start_worker();
+    CHECK(first.wait_for_prefill());
+    first.stop_worker();
+    other.stop_worker();
+}
+
 int main() {
+    test_simplex_prefill_barrier();
     test_ws_audio_cb_and_reuse_uaf_stress();
     test_completed_queue_delivers_last_fragment();
     test_decode_vs_close_serialization_race();

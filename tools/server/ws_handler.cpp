@@ -188,7 +188,6 @@ static void reset_octx_for_session(omni_context * octx, const ParsedSessionInit 
     octx->break_event.store(false);
     octx->current_turn_ended = false;
     octx->llm_generation_done = false;
-    octx->need_speek = false;
     octx->speek_done = true;
 
     octx->n_past = 0;
