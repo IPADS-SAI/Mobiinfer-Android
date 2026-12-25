@@ -637,9 +637,14 @@ static int cpy_sameshape_convert(struct htp_ops_context * octx, const struct htp
     const uint32_t n_hvx = octx->n_hvx;
     const struct htp_copy_convert_params * cvt = &kparams->u.convert;
     if (cvt->hadamard_n != 0u) {
+        const size_t had_bytes = (size_t) cvt->hadamard_n * sizeof(float);
         if (src0->type != HTP_TYPE_F32 || dst->type != HTP_TYPE_F16 ||
+            src0->nb[0] != sizeof(float) ||
             cvt->hadamard_n < 32u || (cvt->hadamard_n & (cvt->hadamard_n - 1u)) != 0u ||
-            (src0->ne[0] & 31u) != 0u || (src0->ne[0] % cvt->hadamard_n) != 0u) {
+            (src0->ne[0] & 31u) != 0u || (src0->ne[0] % cvt->hadamard_n) != 0u ||
+            (src0->ne[1] > 1u && (src0->nb[1] % had_bytes) != 0u) ||
+            (src0->ne[2] > 1u && (src0->nb[2] % had_bytes) != 0u) ||
+            (src0->ne[3] > 1u && (src0->nb[3] % had_bytes) != 0u)) {
             return HTP_STATUS_INVAL_PARAMS;
         }
     }

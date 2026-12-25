@@ -1350,6 +1350,9 @@ static int execute_op_glu_f32(struct htp_ops_context * octx) {
     }
 
     const struct htp_glu_kernel_params * kparams = (const struct htp_glu_kernel_params *) octx->kernel_params;
+    if (kparams->src1_hadamard_n != 0u) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
 
     if (!htp_ops_context_set_n_hvx(octx, kparams->n_hvx)) {
         return HTP_STATUS_INVAL_PARAMS;
@@ -1472,7 +1475,8 @@ static int execute_op_glu_f32(struct htp_ops_context * octx) {
     gctx.src1_hadamard_n = kparams->src1_hadamard_n;
     if (gctx.src1_hadamard_n != 0u) {
         if (octx->op != HTP_OP_GLU_SIGMOID ||
-            octx->op_params[15] == HTP_GLU_VARIANT_RMS_SIGMOID ||
+            (octx->op_params[15] != HTP_GLU_VARIANT_NONE &&
+             octx->op_params[15] != HTP_GLU_VARIANT_STRIDED_3D) ||
             !src1 ||
             gctx.src1_hadamard_n < 32u ||
             (gctx.src1_hadamard_n & (gctx.src1_hadamard_n - 1u)) != 0u ||
@@ -1618,6 +1622,9 @@ static int execute_op_glu_f16(struct htp_ops_context * octx) {
     }
 
     const struct htp_glu_kernel_params * kparams = (const struct htp_glu_kernel_params *) octx->kernel_params;
+    if (kparams->src1_hadamard_n != 0u) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
 
     if (!htp_ops_context_set_n_hvx(octx, kparams->n_hvx)) {
         return HTP_STATUS_INVAL_PARAMS;

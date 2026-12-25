@@ -3317,6 +3317,10 @@ bool htp_fusion_try_fuse_cont_glu_sigmoid(
     kparams.vtcm_row_per_hvx = L.vtcm_row_per_hvx;
     kparams.vtcm_size        = (uint32_t) L.total_bytes;
     kparams.src1_hadamard_n  = glu.kparams<htp_glu_kernel_params>()->src1_hadamard_n;
+    if (kparams.src1_hadamard_n != 0u &&
+        ((D & 31) != 0 || (D % (int64_t) kparams.src1_hadamard_n) != 0)) {
+        return false;
+    }
 
     int32_t variant = HTP_GLU_VARIANT_NONE;
 
@@ -3417,6 +3421,7 @@ bool htp_fusion_try_fuse_hadamard_glu_sigmoid(
         return false;
     }
     if (!ggml_is_contiguous(glu_src1) || !ggml_is_contiguous(dst)) return false;
+    if (!ggml_are_same_shape(glu_src1, dst) || glu_src1->view_offs != 0) return false;
 
     int idx_had = -1;
     const unsigned int min_scan = n_ops > 16u ? (n_ops - 16u) : 0u;
@@ -3723,7 +3728,8 @@ static bool fuse_rope_permute_f16(const ggml_hexagon_session * sess, htp_opnode 
 
 // Fuse [RMS_NORM_MUL +] ROPE + MUL(post_scale [D, H, 1, 1]) into HTP_OP_ROPE (e.g. DSpine QSA q_scale).
 static bool fuse_rope_post_scale(const ggml_hexagon_session * sess, htp_opnode & prev, const htp_opnode & cur) {
-    if (prev.opcode != HTP_OP_ROPE || cur.opcode != HTP_OP_MUL) return false;
+    if (prev.opcode != HTP_OP_ROPE || cur.opcode != HTP_OP_MUL || !cur.fused.empty()) return false;
+    if (prev.inputs.empty() || !prev.inputs[0] || prev.inputs[0]->type != GGML_TYPE_F32) return false;
     if (prev.outputs.size() != 1 || cur.inputs.size() != 2 || cur.outputs.size() != 1) return false;
     if (prev.inputs.size() + 1u > HTP_OP_MAX_INPUTS) return false;
 
@@ -3747,6 +3753,7 @@ static bool fuse_rope_post_scale(const ggml_hexagon_session * sess, htp_opnode &
         return false;
     }
     if (!ggml_are_same_shape(rope_out, dst) || (rope_out->ne[0] & 31) != 0) return false;
+    if (dst->nb[0] != sizeof(float) || dst->nb[1] < (size_t) dst->ne[0] * sizeof(float)) return false;
     if (weight->ne[0] != rope_out->ne[0] || weight->ne[1] != rope_out->ne[1] ||
         weight->ne[2] != 1 || weight->ne[3] != 1 || !ggml_is_contiguous(weight)) {
         return false;
@@ -3788,7 +3795,7 @@ static bool fuse_rope_post_scale(const ggml_hexagon_session * sess, htp_opnode &
 // Fuse [RMS_NORM_MUL +] ROPE [+ POST_SCALE] + HADAMARD into HTP_OP_ROPE (in-VTCM block FWHT epilogue).
 static bool fuse_rope_hadamard(const ggml_hexagon_session * sess, htp_opnode & prev, const htp_opnode & cur) {
     GGML_UNUSED(sess);
-    if (prev.opcode != HTP_OP_ROPE || cur.opcode != HTP_OP_HADAMARD) return false;
+    if (prev.opcode != HTP_OP_ROPE || cur.opcode != HTP_OP_HADAMARD || !cur.fused.empty()) return false;
     if (prev.outputs.size() != 1 || cur.inputs.size() != 1 || cur.outputs.size() != 1 || !cur.node || !cur.node->src[0]) {
         return false;
     }
@@ -3876,14 +3883,34 @@ static bool fuse_hadamard_cpy_f16(const ggml_hexagon_session * sess, htp_opnode 
     if (cpy_src->nb[0] != sizeof(float) || (cpy_src->ne[0] & 31) != 0 || (cpy_src->ne[0] % (int64_t) had_n) != 0) {
         return false;
     }
+
+    const size_t had_bytes = (size_t) had_n * sizeof(float);
+    const size_t row_bytes = (size_t) cpy_src->ne[0] * sizeof(float);
+    const size_t max_bytes = ggml_nbytes(had_in);
+    if (row_bytes > max_bytes) return false;
+    size_t footprint = row_bytes;
+    for (int d = 1; d < GGML_MAX_DIMS; ++d) {
+        if (cpy_src->ne[d] > 1) {
+            if (cpy_src->nb[d] % had_bytes != 0) return false;
+            const size_t rem = max_bytes - footprint;
+            const size_t cnt = (size_t) (cpy_src->ne[d] - 1);
+            if (cpy_src->nb[d] > 0 && cnt > rem / cpy_src->nb[d]) return false;
+            footprint += cnt * cpy_src->nb[d];
+        }
+    }
+
     if (htp_tensors_overlap(cpy_dst, had_in)) return false;
 
-    ggml_tensor src_v = *cpy_src;
-    src_v.data      = had_in->data;
-    src_v.buffer    = had_in->buffer;
-    src_v.view_src  = had_in->view_src;
-    src_v.view_offs = had_in->view_offs;
-    src_v.extra     = (void *) (uintptr_t) (ggml_hexagon_tensor_get_flags(had_in) & ~(HTP_TENSOR_FUSEABLE | HTP_TENSOR_HOST_PINNABLE));
+    const ggml_tensor * new_src = had_in;
+    if (!ggml_are_same_shape(cpy_src, had_in) || !ggml_are_same_stride(cpy_src, had_in)) {
+        ggml_tensor src_v = *cpy_src;
+        src_v.data      = had_in->data;
+        src_v.buffer    = had_in->buffer;
+        src_v.view_src  = had_in->view_src;
+        src_v.view_offs = had_in->view_offs;
+        src_v.extra     = (void *) (uintptr_t) (ggml_hexagon_tensor_get_flags(had_in) & ~(HTP_TENSOR_FUSEABLE | HTP_TENSOR_HOST_PINNABLE));
+        new_src         = prev.add_dummy(src_v);
+    }
 
     htp_copy_kernel_params new_kp = *cur_kp;
     new_kp.u.convert.hadamard_n = had_n;
@@ -3892,7 +3919,7 @@ static bool fuse_hadamard_cpy_f16(const ggml_hexagon_session * sess, htp_opnode 
     prev.opcode = HTP_OP_CPY;
     prev.node   = cur.node;
     memcpy(prev.params, cur.params, sizeof(prev.params));
-    prev.inputs  = { prev.add_dummy(src_v) };
+    prev.inputs  = { new_src };
     prev.outputs = { cpy_dst };
     prev.fused.push_back(had_node);
     prev.set_kparams(new_kp);

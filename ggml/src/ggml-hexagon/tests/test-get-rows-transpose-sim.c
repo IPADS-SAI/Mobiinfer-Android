@@ -1202,7 +1202,7 @@ static int test_get_rows_head_split_f16(void) {
         uint32_t     B;
         uint32_t     m_chunk;
         bool         i64;
-        int          idx_pat; // 0=qsa_blocks(64), 1=scattered, 2=contiguous, 3=duplicates
+        int          idx_pat; // 0=qsa_blocks(64), 1=scattered, 2=contiguous, 3=duplicates, 4=consec_dup_runs
         bool         no_ddr_spad;
     } cases[] = {
         { "hs_f16_D256_H2_N137_B7_qsa",    HTP_TYPE_F16,  256, 2, 192, 137,  7, 32, false, 0, false },
@@ -1214,6 +1214,10 @@ static int test_get_rows_head_split_f16(void) {
         { "hs_f32_D32_H2_N41_B5_scat",     HTP_TYPE_F32,   32, 2,  64,  41,  5,  8, false, 1, false },
         { "hs_q8_0_D256_H2_N97_B7_qsa",    HTP_TYPE_Q8_0, 256, 2, 128,  97,  7, 16, false, 0, false },
         { "hs_q8_0_D32_H2_N35_B0_scat",    HTP_TYPE_Q8_0,  32, 2,  64,  35,  0,  8, true,  1, false },
+        { "hs_f16_D32_H4_N72_B7_cdup",     HTP_TYPE_F16,   32, 4,  64,  72,  7, 16, false, 4, false },
+        { "hs_f32_D96_H2_N64_B7_cdup",     HTP_TYPE_F32,   96, 2,  64,  64,  7, 16, false, 4, false },
+        { "hs_q8_0_D256_H2_N96_B7_cdup",   HTP_TYPE_Q8_0, 256, 2,  64,  96,  7, 16, false, 4, false },
+        { "hs_q8_0_D32_H2_N48_B0_cdup",    HTP_TYPE_Q8_0,  32, 2,  64,  48,  0,  8, true,  4, false },
     };
 
     for (int ci = 0; ci < (int) (sizeof(cases) / sizeof(cases[0])); ++ci) {
@@ -1276,8 +1280,12 @@ static int test_get_rows_head_split_f16(void) {
                 r = rng_u32() % V;
             } else if (cases[ci].idx_pat == 2) {
                 r = (i + 7u) % V;
-            } else {
+            } else if (cases[ci].idx_pat == 3) {
                 r = (i % 5u == 0u) ? 13u : (rng_u32() % 32u);
+            } else {
+                // Consecutive duplicate-row runs (e.g. [0,0,0,5,5,6,7,7]) + long pad_cell=0 tail
+                static const uint32_t pat[8] = { 0u, 0u, 0u, 5u, 5u, 6u, 7u, 7u };
+                r = (i >= N / 2u) ? 0u : ((pat[i & 7u] + ((i >> 3) * 8u)) % V);
             }
             idx32[i] = (int32_t) r;
             idx64[i] = (int64_t) r;
