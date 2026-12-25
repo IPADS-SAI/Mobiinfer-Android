@@ -294,11 +294,59 @@ static void test_graph_compute_sync_failure() {
     ggml_backend_free(cpu);
 }
 
+// When built with GGML_VULKAN=ON, verify the Vulkan registry exports
+// ggml_backend_synchronize_checked and executes cleanly on any available device.
+static void test_vulkan_reg_checked_sync() {
+    ggml_backend_reg_t vk_reg = ggml_backend_reg_by_name("Vulkan");
+    if (vk_reg == nullptr) {
+        return;
+    }
+    auto sync_checked = reinterpret_cast<ggml_backend_synchronize_checked_t>(
+        ggml_backend_reg_get_proc_address(vk_reg, "ggml_backend_synchronize_checked"));
+    assert(sync_checked != nullptr);
+    assert(ggml_backend_reg_get_proc_address(vk_reg, "ggml_backend_nonexistent_ext") == nullptr);
+
+    if (ggml_backend_reg_dev_count(vk_reg) == 0) {
+        return;
+    }
+    ggml_backend_dev_t dev = ggml_backend_reg_dev_get(vk_reg, 0);
+    assert(dev != nullptr);
+    ggml_backend_t vk = ggml_backend_dev_init(dev, nullptr);
+    assert(vk != nullptr);
+    assert(sync_checked(vk));
+
+    tiny_graph g;
+    g.build(4, 64);
+    ggml_gallocr_t allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(vk));
+    assert(allocr != nullptr);
+    assert(ggml_gallocr_alloc_graph(allocr, g.gf));
+
+    const size_t n = 4 * 64;
+    std::vector<float> va(n), vb(n), vo(n);
+    for (size_t i = 0; i < n; ++i) {
+        va[i] = 1.0f + (float) i * 0.125f;
+        vb[i] = 0.5f;
+    }
+    ggml_backend_tensor_set(g.a, va.data(), 0, n * sizeof(float));
+    ggml_backend_tensor_set(g.b, vb.data(), 0, n * sizeof(float));
+
+    assert(ggml_backend_graph_compute(vk, g.gf) == GGML_STATUS_SUCCESS);
+    assert(sync_checked(vk));
+    ggml_backend_tensor_get(g.out, vo.data(), 0, n * sizeof(float));
+    for (size_t i = 0; i < n; ++i) {
+        assert(std::fabs(vo[i] - 2.0f * (va[i] + vb[i])) < 1e-4f);
+    }
+
+    ggml_gallocr_free(allocr);
+    ggml_backend_free(vk);
+}
+
 } // namespace
 
 int main() {
     test_sync_failure();
     test_graph_compute_sync_failure();
+    test_vulkan_reg_checked_sync();
     ggml_backend_t cpu = ggml_backend_cpu_init();
     assert(cpu != nullptr);
 

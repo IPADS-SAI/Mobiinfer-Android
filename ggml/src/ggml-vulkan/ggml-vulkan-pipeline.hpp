@@ -6,6 +6,7 @@
 #include <exception>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 
 // Dense activations are [K, tokens, ...]. Indexed matmul uses [K, experts, tokens]
 // with the expert dimension optionally broadcast to all selected experts.
@@ -22,12 +23,149 @@ static constexpr uint32_t ggml_vk_adreno_fa_rows(uint32_t rows, uint32_t subgrou
     return std::max(hsk, hsv) > 128 ? std::min(rows, 8u) : rows;
 }
 
-struct vk_pipeline_failure {};
+struct vk_pipeline_failure : std::runtime_error {
+    std::string pipeline_name;
+
+    vk_pipeline_failure()
+        : std::runtime_error("compute pipeline failure") {}
+
+    vk_pipeline_failure(std::string name, const std::string & detail)
+        : std::runtime_error("pipeline " + name + " failed: " + detail),
+          pipeline_name(std::move(name)) {}
+};
+
+// Internal runtime failure converted at Vulkan C-ABI boundaries into
+// GGML_STATUS_FAILED / synchronize_checked() == false instead of exit/abort.
+struct vk_runtime_failure : std::runtime_error {
+    bool device_lost = false;
+    int vk_result = 0;
+
+    explicit vk_runtime_failure(const std::string & detail, bool is_device_lost = false, int result = 0)
+        : std::runtime_error(detail), device_lost(is_device_lost), vk_result(result) {}
+};
+
+// Single source of truth for per-context Vulkan fault state.
+// - async_error: latched by void-returning async ops (set/get_tensor_async,
+//   event_record/wait, void synchronize); checked at the next graph_compute
+//   or synchronize_checked and cleared once surfaced (unless device_lost).
+// - sync_error: latched when graph_compute fails so an immediately following
+//   synchronize_checked also reports failure; cleared by a fresh graph_compute
+//   retry when !device_lost && !async_error.
+// - device_lost: sticky once VK_ERROR_DEVICE_LOST occurs; prevents blocking
+//   waitForFences / waitSemaphores during recovery or teardown and causes all
+//   subsequent submissions/syncs on this context to fail fast.
+struct vk_error_state {
+    bool async_error = false;
+    bool sync_error = false;
+    bool device_lost = false;
+    bool reported = false;
+    std::string last_error;
+
+    bool has_error() const noexcept {
+        return async_error || sync_error || device_lost;
+    }
+
+    bool is_device_lost() const noexcept {
+        return device_lost;
+    }
+
+    void record_async_error(const char * site, const char * detail, bool is_device_lost) noexcept {
+        async_error = true;
+        if (is_device_lost) {
+            device_lost = true;
+        }
+        store_message(site, detail);
+    }
+
+    void record_graph_failure(const char * site, const char * detail, bool is_device_lost) noexcept {
+        sync_error = true;
+        if (is_device_lost) {
+            device_lost = true;
+        }
+        store_message(site, detail);
+    }
+
+    void mark_device_lost(const char * site, const char * detail) noexcept {
+        async_error = true;
+        sync_error = true;
+        device_lost = true;
+        store_message(site, detail);
+    }
+
+    // Consume an async failure observed before graph_compute starts.
+    bool consume_async_error() noexcept {
+        if (device_lost) {
+            return true;
+        }
+        if (!async_error) {
+            return false;
+        }
+        async_error = false;
+        sync_error = true;
+        return true;
+    }
+
+    // Clear a previously-reported recoverable graph failure when a fresh graph
+    // retry begins with no pending async error and no device loss.
+    void clear_stale_sync_error() noexcept {
+        if (!device_lost && !async_error) {
+            sync_error = false;
+            reported = false;
+            last_error.clear();
+        }
+    }
+
+    // Consume any pending recoverable error for synchronize_checked().
+    // Returns true if an error was already pending (caller must return false).
+    bool consume_for_checked_sync() noexcept {
+        if (device_lost) {
+            return true;
+        }
+        const bool had = async_error || sync_error;
+        async_error = false;
+        sync_error = false;
+        reported = false;
+        last_error.clear();
+        return had;
+    }
+
+    bool consume_unreported() noexcept {
+        if (reported) {
+            return false;
+        }
+        reported = true;
+        return true;
+    }
+
+private:
+    void store_message(const char * site, const char * detail) noexcept {
+        if (!last_error.empty()) {
+            return;
+        }
+        try {
+            if (site && *site) {
+                last_error = site;
+                if (detail && *detail) {
+                    last_error += ": ";
+                    last_error += detail;
+                }
+            } else if (detail && *detail) {
+                last_error = detail;
+            }
+            if (last_error.size() > 256) {
+                last_error.resize(256);
+            }
+        } catch (...) {
+            // Never throw while recording a failure.
+        }
+    }
+};
 
 // Only one shader variant is requested at a time. Keep the already compiled
 // path lock-free and publish the handle only after registration succeeds.
-template <typename Pipeline, typename Compile, typename Destroy>
-static void ggml_vk_require_pipeline(std::recursive_mutex & mutex, Pipeline & p, Compile compile, Destroy destroy) {
+template <typename Pipeline, typename Compile, typename Destroy, typename LogError>
+static void ggml_vk_require_pipeline(
+        std::recursive_mutex & mutex, Pipeline & p, Compile compile, Destroy destroy, LogError log_error) {
     if (p.compiled) {
         return;
     }
@@ -44,14 +182,27 @@ static void ggml_vk_require_pipeline(std::recursive_mutex & mutex, Pipeline & p,
         }
         p.compiled = true;
     } catch (const std::exception & e) {
-        std::fprintf(stderr, "ggml_vulkan: pipeline %s failed: %s\n", p.name.c_str(), e.what());
-        destroy();
+        try {
+            log_error(p.name, e.what());
+        } catch (...) {
+        }
+        try {
+            destroy();
+        } catch (...) {
+        }
         p.pipeline = nullptr;
         p.layout = nullptr;
         p.shader_module = nullptr;
         p.needed = false;
-        throw vk_pipeline_failure{};
+        throw vk_pipeline_failure(p.name, e.what());
     }
+}
+
+template <typename Pipeline, typename Compile, typename Destroy>
+static void ggml_vk_require_pipeline(std::recursive_mutex & mutex, Pipeline & p, Compile compile, Destroy destroy) {
+    ggml_vk_require_pipeline(mutex, p, compile, destroy, [](const std::string & name, const char * msg) {
+        std::fprintf(stderr, "ggml_vulkan: pipeline %s failed: %s\n", name.c_str(), msg ? msg : "unknown");
+    });
 }
 
 // Drop the partial command buffer before synchronizing. The transfer timeline
@@ -66,4 +217,37 @@ static void ggml_vk_discard_pipeline_batch(Context & ctx) {
     }
     ctx.num_additional_fused_ops = 0;
     ctx.fused_ops_write_mask = 0;
+}
+
+// Exception-safe recovery helper for failed graph computation.
+// Discards the unsubmitted batch, drains prior submitted work only when the
+// device is not lost, and guarantees no exception escapes the catch handler.
+template <typename Context, typename SyncFn, typename CleanupFn, typename OnSecondaryError>
+static void ggml_vk_recover_graph_failure(
+        Context & ctx, SyncFn sync_fn, CleanupFn cleanup_fn, OnSecondaryError on_secondary_error) noexcept {
+    ggml_vk_discard_pipeline_batch(ctx);
+    if (ctx.error_state.is_device_lost()) {
+        ctx.submit_pending = false;
+        try {
+            cleanup_fn();
+        } catch (...) {
+        }
+        return;
+    }
+    try {
+        sync_fn();
+    } catch (const vk_runtime_failure & e) {
+        on_secondary_error(e.what(), e.device_lost);
+        ctx.submit_pending = false;
+    } catch (const std::exception & e) {
+        on_secondary_error(e.what(), false);
+        ctx.submit_pending = false;
+    } catch (...) {
+        on_secondary_error("unknown error during failure recovery", false);
+        ctx.submit_pending = false;
+    }
+    try {
+        cleanup_fn();
+    } catch (...) {
+    }
 }
