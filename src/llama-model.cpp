@@ -184,8 +184,6 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_arctic(params);
         case LLM_ARCH_DEEPSEEK:
             return new llama_model_deepseek(params);
-        case LLM_ARCH_DEEPSEEK2:
-            return new llama_model_deepseek2(params);
         case LLM_ARCH_DEEPSEEK2OCR:
             return new llama_model_deepseek2ocr(params);
         case LLM_ARCH_DEEPSEEK32:
@@ -1353,7 +1351,7 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
 
     if (pimpl->moe_experts) {
         if (!llama_moe::moe_model_spec_for(arch).external_experts) {
-            throw std::runtime_error("MoE experts currently supports qwen35moe, qwen3moe, qwen4exp and minicpm5_moe");
+            throw std::runtime_error("MoE experts currently supports qwen35moe, qwen3moe, qwen4exp, minicpm5_moe and deepseek2");
         }
         if (pimpl->moe_experts->expert_count() != (int32_t) hparams.n_expert ||
             pimpl->moe_experts->expert_used_count() != (int32_t) hparams.n_expert_used) {

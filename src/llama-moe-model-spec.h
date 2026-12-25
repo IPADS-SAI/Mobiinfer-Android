@@ -361,6 +361,12 @@ inline moe_model_registration minicpm5_moe_registration(llm_arch arch) {
     return reg;
 }
 
+inline moe_model_registration deepseek2_registration(llm_arch arch) {
+    auto reg = qwen3_registration(arch);
+    reg.trunk.has_shared = true;
+    return reg;
+}
+
 inline const moe_model_registration * moe_model_registration_for(llm_arch arch) {
     switch (arch) {
 #define LLAMA_MOE_MODEL(id, cls, describe) \
