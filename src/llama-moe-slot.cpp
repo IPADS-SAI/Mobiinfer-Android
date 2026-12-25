@@ -204,7 +204,7 @@ llama_moe_slot_runtime::impl::impl(const llama_model & model) :
     };
     lookahead_configured_read_n = lookahead.read_n;
     configure_adaptive_lookahead(lookahead.enabled ? lookahead.depth : 0);
-    adaptive_lookahead.set_pack_bytes(stride0);
+    const size_t median_pack_bytes = compute_median_pack_bytes();
     if (lookahead.enabled) {
         moe_log("adaptive-lookahead: enabled=%d configured=%d effective=%d window=%d min_residency=%d%% stage2_warm_promote=%d pack_kib=%zu uncached_cap=%d/%d",
                 (int) adaptive_lookahead.enabled(),
@@ -213,18 +213,17 @@ llama_moe_slot_runtime::impl::impl(const llama_model & model) :
                 (int) env.lookahead_adaptive_window,
                 (int) env.lookahead_adaptive_min_residency,
                 (int) env.dsp_slot_map_stage2_warm_promote,
-                (size_t) (stride0 / 1024u),
+                (size_t) (median_pack_bytes / 1024u),
                 (int) adaptive_lookahead.effective_uncached_cap(true, effective_lookahead_depth()),
                 (int) adaptive_lookahead.effective_uncached_cap(false, effective_lookahead_depth()));
     }
     resolve_decode_window();
     if (decode_window > 0 && n_expert > 0) {
-        const double init_res_pct =
-            100.0 * (double) std::min<int32_t>(decode_window + prefetch_slots, n_expert) / (double) n_expert;
-        adaptive_lookahead.set_pack_profile(stride0, init_res_pct);
+        const double init_res_pct = compute_current_residency_pct();
+        adaptive_lookahead.set_pack_profile(median_pack_bytes, init_res_pct);
         if (lookahead.enabled) {
             moe_log("adaptive-lookahead: profile pack_kib=%zu init_res=%.1f%% uncached_cap=%d/%d",
-                    (size_t) (stride0 / 1024u), init_res_pct,
+                    (size_t) (median_pack_bytes / 1024u), init_res_pct,
                     (int) adaptive_lookahead.effective_uncached_cap(true, effective_lookahead_depth()),
                     (int) adaptive_lookahead.effective_uncached_cap(false, effective_lookahead_depth()));
         }
@@ -2984,9 +2983,10 @@ void llama_moe_slot_runtime::impl::commit_step_transitions(const llama_moe::step
             }
             adaptive_changed   = ((dec.prev_depth == 0) != (dec.new_depth == 0));
             adaptive_new_depth = dec.new_depth;
-            moe_log("adaptive-lookahead: depth %d -> %d (reason=%s hit=%.1f%% self=%.1f%% pf_hit=%.1f%% res=%.1f%% graph_flip=%d)",
+            moe_log("adaptive-lookahead: depth %d -> %d (reason=%s hit=%.1f%% self=%.1f%% pf_hit=%.1f%% saved=%.1f%% res=%.1f%% graph_flip=%d)",
                     (int) dec.prev_depth, (int) dec.new_depth, dec.reason,
-                    dec.win_hit_pct, dec.win_self_hit_pct, dec.win_pf_hit_pct, dec.residency_pct,
+                    dec.win_hit_pct, dec.win_self_hit_pct, dec.win_pf_hit_pct,
+                    dec.win_pf_saved_share_pct, dec.residency_pct,
                     (int) adaptive_changed);
 
             // Stage-2 synergy: once lookahead converges to depth=0, no partial layer
@@ -3370,19 +3370,6 @@ void llama_moe_slot_runtime::set_lookahead_prefetch_depth(int depth) {
         ? pimpl->env.prefetch_read : cur_depth;
     pimpl->lookahead.read_n = pimpl->lookahead_configured_read_n;
     pimpl->configure_adaptive_lookahead(cur_depth);
-    {
-        size_t ref_pack_bytes = 0;
-        for (const auto & st : pimpl->layers) {
-            if (st.enabled && st.pack_bytes > 0) {
-                ref_pack_bytes = st.pack_bytes;
-                break;
-            }
-        }
-        const double cur_res_pct = (pimpl->decode_window > 0 && pimpl->n_expert > 0)
-            ? (100.0 * (double) std::min<int32_t>(pimpl->decode_window + pimpl->prefetch_slots, pimpl->n_expert) / (double) pimpl->n_expert)
-            : 0.0;
-        pimpl->adaptive_lookahead.set_pack_profile(ref_pack_bytes, cur_res_pct);
-    }
     pimpl->dsp_fastpath_gen.fetch_add(1, std::memory_order_release);
     if (pimpl->managers_active()) for (auto & state : pimpl->layers) {
         if (!state.manager) continue;
