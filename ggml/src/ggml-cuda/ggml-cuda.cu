@@ -5233,6 +5233,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_Q5_0:
                     case GGML_TYPE_Q5_1:
                     case GGML_TYPE_Q8_0:
+                    case GGML_TYPE_IQ4_NL:
+                    case GGML_TYPE_IQ2_NL_G16:
+                    case GGML_TYPE_IQ3_NL_G16:
+                    case GGML_TYPE_IQ5_NL_G16:
                         return true;
                     default:
                         return false;

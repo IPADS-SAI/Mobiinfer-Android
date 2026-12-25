@@ -164,6 +164,9 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Ensure Python test dependencies
+        run: |
+          python3 -c 'import numpy' 2>/dev/null || (sudo apt-get update && sudo apt-get install -y python3-numpy)
       - run: bash scripts/run-regression-suite.sh --tier L0 --skip-android --skip-cpp
 
   android:
