@@ -35,8 +35,8 @@ class LocalApiVisionTest {
     @Test
     fun rejectedMediaAndOverlongPromptLeaveChatUsable() {
         assumeTrue("Use --vision-recovery-only", InstrumentationRegistry.getArguments().getString("visionRecovery") == "true")
-        val contextSize = 16_384
-        withApi(VisionResolutionPreset.FAST, contextSize = contextSize) { api ->
+        withApi(VisionResolutionPreset.FAST, requestedContextSize = 16_384) { api ->
+            val contextSize = api.contextSize
             // A file can have a valid data URL but unreadable image bytes.
             val broken = "data:image/png;base64," +
                 Base64.encodeToString("not a PNG".toByteArray(), Base64.NO_WRAP)
@@ -68,7 +68,7 @@ class LocalApiVisionTest {
     fun longTextThenFourImages() {
         // A full 82K prefill takes minutes. Keep this out of unfiltered device runs.
         assumeTrue("Use --vision-long-only", InstrumentationRegistry.getArguments().getString("longVision") == "true")
-        withApi(VisionResolutionPreset.FAST, contextSize = 262144) { api ->
+        withApi(VisionResolutionPreset.FAST, requestedContextSize = 262144) { api ->
             // Identical, non-periodic prefix across requests. No user history or screenshots.
             val words = (
                 "tree water school house light book song paper dog plan table city road music care " +
@@ -101,7 +101,7 @@ class LocalApiVisionTest {
 
     private fun withApi(
         resolution: VisionResolutionPreset,
-        contextSize: Int? = null,
+        requestedContextSize: Int? = null,
         exercise: (Api) -> Unit,
     ) = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
@@ -115,7 +115,13 @@ class LocalApiVisionTest {
             LlamaEngine.getActiveBackend().isHexagonNpu && model.expertsDirectory != null &&
                 LlamaEngine.modelsExist(context, model) &&
                 LlamaEngine.resolveEffectiveMmprojPath(context, model) != null)
-        if (contextSize == 262144) assumeTrue("Select the Q4_0 bundle", model.id == "qwen4-35b-a3b-q40")
+        // MiniCPM-V 4.7 is capped at 4096. Exercise its actual boundary in the
+        // recovery case and keep the 82K test strict about its required context.
+        val contextSize = requestedContextSize?.coerceAtMost(LlamaEngine.getMaxContextSize(context))
+        if (requestedContextSize == 262144) {
+            assumeTrue("Select the Q4_0 bundle with 256K support",
+                model.id == "qwen4-35b-a3b-q40" && contextSize == requestedContextSize)
+        }
         assertTrue("Run in a fresh process", engine.state.value is LlamaState.Initialized)
         val preset = LlamaEngine.getVisionResolutionPreset(context)
         val originalContext = LlamaEngine.getContextSize(context)
@@ -129,7 +135,7 @@ class LocalApiVisionTest {
             engine.prepareLocalApiModel(model)
             val port = engine.startLocalApi(19574, key, lanEnabled = false)
             assertTrue("Local API failed to bind: $port", port > 0)
-            exercise(Api(port, key, model.id))
+            exercise(Api(port, key, model.id, LlamaEngine.getContextSize(context)))
         } finally {
             try {
                 try {
@@ -159,7 +165,7 @@ class LocalApiVisionTest {
 
     private data class Reply(val content: String, val promptTokens: Int)
 
-    private inner class Api(val port: Int, val key: String, val model: String) {
+    private inner class Api(val port: Int, val key: String, val model: String, val contextSize: Int) {
         fun fourImages(prefix: String = ""): Reply {
             val reply = chat(prefix, listOf(Color.RED, Color.BLUE, Color.GREEN, Color.YELLOW))
             // An answer can mention each color twice, e.g. once in the explanation and once in a list.

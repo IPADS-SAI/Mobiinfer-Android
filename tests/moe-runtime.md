@@ -65,7 +65,8 @@ instrumentation case and fail the explicit device gate. From the repo root:
 bash scripts/run-regression-suite.sh --tier L2 --vision-only --serial "$ANDROID_SERIAL" --out-dir build/vision-test
 ```
 
-The recovery case selects a 16384-token context and the FAST vision preset.
+The recovery case uses the FAST vision preset and a 16,384-token context,
+capped at the selected model's device limit (4,096 for MiniCPM-V 4.7).
 It checks unreadable media, a mixed valid/invalid pair and a request exceeding
 the context limit. Each rejection must return the expected 400 error type
 and leave the same server usable. The test also checks the order of four
