@@ -2576,12 +2576,11 @@ size_t llama_moe_slot_runtime::impl::k8_alloc_chunk_impl(size_t il, int32_t chun
         moe_unmark_compact_all(part.buft, part.tensors);
         return 0;
     }
+    llama_physical::staged_return loan(return_frame, part.buf);
     if (reused) {
         part.buf = return_frame->buf;
-        return_frame->buf = nullptr;
         part.premap_backing = true;
         if (!llama_physical::bind(part.ctx, part.buf, 0, return_frame->capacity)) return 0;
-        moe_log("physical return layer=%zu chunk=%d buf=%p",il,chunk,(void *)part.buf);
     } else {
         part.buf = ggml_backend_alloc_ctx_tensors_from_buft(part.ctx, part.buft);
     }
@@ -2605,6 +2604,7 @@ size_t llama_moe_slot_runtime::impl::k8_alloc_chunk_impl(size_t il, int32_t chun
         ++chunk_paging_alloc_failures;
         return 0;
     }
+    loan.publish(); // prep rollback below now owns the checked unmap
     bool inject = false;
     if (llama_moe::env::live_test_fail_chunk_map() && !chunk_paging_fail_map_marker_logged) {
         chunk_paging_fail_map_marker_logged = true;
@@ -2643,6 +2643,7 @@ size_t llama_moe_slot_runtime::impl::k8_alloc_chunk_impl(size_t il, int32_t chun
                 unmapped ? 0 : 1, unmapped ? 1 : 0);
         return 0;
     }
+    if (reused) moe_log("physical return layer=%zu chunk=%d buf=%p", il, chunk, (void *) part.buf);
     part.premap_backing = true;   // 与 K8-PREMAP 同一条 fail-closed teardown 规则
     *p = std::move(part);
     part.buf = nullptr;
@@ -2681,6 +2682,7 @@ size_t llama_moe_slot_runtime::impl::k8_release_chunk(size_t il, int32_t chunk) 
     lookahead.drain();
     drain_prefill_workers(true);
     release_pf_delta_pool();
+    if (physical_mode && paging_quarantined_bytes) return 0;
     std::lock_guard<std::mutex> lock(st.mutex);
     // floor/protected/hot 检查都在 pager；这里再做一次防御，避免页表与账本漂移。
     if (!pager->can_free(pl, chunk, chunk_paging_age)) {
@@ -2873,6 +2875,7 @@ size_t llama_moe_slot_runtime::impl::chunk_paging_alloc_next() {
     lookahead.drain();
     drain_prefill_workers(true);
     release_pf_delta_pool();
+    if (physical_mode && paging_quarantined_bytes) return 0;
     const int32_t n = pager->n_layers();
     const int32_t chunks = pager->chunks_per_layer();
     if (n <= 0) {

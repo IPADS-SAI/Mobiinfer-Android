@@ -71,6 +71,7 @@ public:
     std::shared_ptr<llama_physical::slice> physical_kv(ggml_backend_buffer_type_t bt, size_t bytes);
     bool physical_engram() const;
     void physical_gather(const ggml_tensor * src, const std::vector<int32_t> & idx, float * out);
+    void engram_begin_turn();
     void engram_record(const std::vector<int32_t> & idx);
     void engram_barrier(bool prefill, bool after);
     size_t chunk_paging_mapped_bytes() const;

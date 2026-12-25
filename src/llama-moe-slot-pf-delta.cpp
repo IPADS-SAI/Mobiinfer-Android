@@ -370,7 +370,11 @@ void llama_moe_slot_runtime::impl::release_pf_delta_pool(bool recycle) {
             ggml_backend_buffer_free(dc.buf);
             dc.buf = nullptr;
         } else {
-            dc.quarantined = true;
+            if (physical_mode) {
+                llama_unified::quarantine_bank(dc.quarantined, dc.bytes, paging_quarantined_bytes, chunk_paging_alloc_blocked);
+            } else {
+                dc.quarantined = true;
+            }
             keep_quarantined.push_back(dc);
             ++quarantined;
         }
@@ -510,6 +514,7 @@ bool llama_moe_slot_runtime::impl::ensure_pf_delta_one_chunk(
     }
 
     std::lock_guard<std::mutex> alock(pf_delta_alloc_mtx);
+    if (physical_mode && paging_quarantined_bytes) return false;
     if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
         return false;
     }
@@ -586,11 +591,16 @@ bool llama_moe_slot_runtime::impl::ensure_pf_delta_one_chunk(
     if (!dc.buf) {
         return false;
     }
+    dc.bytes = ggml_backend_buffer_get_size(dc.buf);
     ggml_backend_buffer_set_usage(dc.buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     const auto procs = lookup_fixedva_procs(dc.buf);
     if (!procs.ext_prepare || !procs.ext_prepare(dc.buf)) {
         if (!procs.ext_unmap || !procs.ext_unmap(dc.buf)) {
-            dc.quarantined = true;
+            if (physical_mode) {
+                llama_unified::quarantine_bank(dc.quarantined, dc.bytes, paging_quarantined_bytes, chunk_paging_alloc_blocked);
+            } else {
+                dc.quarantined = true;
+            }
             std::lock_guard<std::mutex> dlock(pf_delta_mutex);
             pf_delta_owned.push_back(dc);
             pf_delta_in_use.store(true, std::memory_order_release);
@@ -602,7 +612,11 @@ bool llama_moe_slot_runtime::impl::ensure_pf_delta_one_chunk(
     dc.fd = pf_chunk_fd ? pf_chunk_fd(dc.buf) : -1;
     if (dc.fd < 0) {
         if (!procs.ext_unmap || !procs.ext_unmap(dc.buf)) {
-            dc.quarantined = true;
+            if (physical_mode) {
+                llama_unified::quarantine_bank(dc.quarantined, dc.bytes, paging_quarantined_bytes, chunk_paging_alloc_blocked);
+            } else {
+                dc.quarantined = true;
+            }
             std::lock_guard<std::mutex> dlock(pf_delta_mutex);
             pf_delta_owned.push_back(dc);
             pf_delta_in_use.store(true, std::memory_order_release);
@@ -611,7 +625,6 @@ bool llama_moe_slot_runtime::impl::ensure_pf_delta_one_chunk(
         }
         return false;
     }
-    dc.bytes = ggml_backend_buffer_get_size(dc.buf);
     {
         std::lock_guard<std::mutex> dlock(pf_delta_mutex);
         const int32_t owned_idx = (int32_t) pf_delta_owned.size();

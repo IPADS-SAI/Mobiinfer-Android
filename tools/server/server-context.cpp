@@ -5267,6 +5267,7 @@ private:
 
                         slot.n_prompt_tokens_cache = n_past;
                         slot.n_prompt_tokens_processed = 0;
+                        if (slots.size() == 1) llama_unified_begin_prompt(ctx_tgt);
 
                         if (n_past == 0 && slot.diag_slot_reset_reason == "none") {
                             if (had_kv_evicted_prior) {

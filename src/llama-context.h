@@ -495,6 +495,7 @@ struct llama_context {
                        ggml_status & ret);
 
     int encode(const llama_batch & batch_inp);
+    void unified_begin_prompt();
     int decode(const llama_batch & batch_inp, int prompt_phase = -1);
     bool set_tree_verify(const int8_t * parent_idx, int32_t n_nodes);
 

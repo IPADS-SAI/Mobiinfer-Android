@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ggml.h"
+#include "ggml-backend.h"
 #include <algorithm>
 #include <cstdint>
 #include <stdexcept>
@@ -20,7 +21,8 @@ struct llama_engram_resource {
     void init(const ggml_tensor * table) {
 #if defined(__linux__)
         const long ps = sysconf(_SC_PAGESIZE);
-        if (!table || !table->data || ps <= 0 || table->ne[1] <= 0 ||
+        if (!table || !table->data || !table->buffer || !ggml_backend_buffer_is_host(table->buffer) ||
+            ps <= 0 || table->ne[1] <= 0 ||
             (table->type != GGML_TYPE_F32 && !ggml_get_type_traits(table->type)->to_float)) {
             throw std::runtime_error("unified window requires a readable Engram table");
         }
@@ -35,6 +37,11 @@ struct llama_engram_resource {
         (void) table;
         throw std::runtime_error("unified window requires Linux or Android");
 #endif
+    }
+
+    void begin_turn() {
+        in_prefill = false;
+        start();
     }
 
     void start() {

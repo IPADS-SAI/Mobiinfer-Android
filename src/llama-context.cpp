@@ -72,7 +72,7 @@ llama_context::llama_context(
 
     runtime_cfg = llama_context_runtime_config::from_env();
     // Draft contexts share the process environment but own no target expert pool.
-    if (model.arch == LLM_ARCH_DFLASH || model.arch == LLM_ARCH_DSPINE) {
+    if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP || model.arch == LLM_ARCH_DFLASH || model.arch == LLM_ARCH_DSPINE) {
         runtime_cfg.unified_window_mib = 0;
     }
     if (const std::string overrides = runtime_cfg.format_overrides(); !overrides.empty()) {
@@ -3448,6 +3448,12 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
         }
     }
     return false; // all sequences use backend sampling
+}
+
+void llama_context::unified_begin_prompt() {
+    if (runtime_cfg.unified_window_mib) {
+        moe_slots->engram_begin_turn();
+    }
 }
 
 int llama_context::decode(const llama_batch & batch_inp, int prompt_phase) {
@@ -8845,6 +8851,10 @@ int32_t llama_encode(
     }
 
     return ret;
+}
+
+void llama_unified_begin_prompt(llama_context * ctx) {
+    ctx->unified_begin_prompt();
 }
 
 int32_t llama_decode_with_phase(llama_context * ctx, llama_batch batch, bool is_prompt) {

@@ -83,6 +83,21 @@ struct frame {
     }
 };
 
+// Until peer publication succeeds, the frame is the sole owner. On an
+// early return, disarm the staging arena before its destructor frees buffers.
+struct staged_return {
+    frame * source;
+    buffer & staging;
+    staged_return(frame * f, buffer & b) : source(f), staging(b) {}
+    staged_return(const staged_return &) = delete;
+    ~staged_return() { if (source) staging = nullptr; }
+    void publish() {
+        if (!source) return;
+        source->buf = nullptr;
+        source = nullptr;
+    }
+};
+
 // The pager reads this pointer only during a synchronous handoff.
 struct transfer_scope {
     frame *& slot;

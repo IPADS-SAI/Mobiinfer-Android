@@ -324,6 +324,18 @@ void test_frame_churn() {
     CHECK(ok, "randomized leases preserve ownership and neighboring bytes");
     slots.clear();
     CHECK(!f->live() && !f->end(), "all aliases retired after churn");
+    ggml_backend_buffer_t staging = f->buf;
+    {
+        llama_physical::staged_return rollback(f.get(), staging);
+    }
+    CHECK(!staging && f->buf == buf.get(), "refused publication keeps the original owner");
+    staging = f->buf;
+    {
+        llama_physical::staged_return commit(f.get(), staging);
+        commit.publish();
+    }
+    CHECK(staging == buf.get() && !f->buf, "only publication transfers ownership");
+    f->buf = staging;
     // A CPU buffer has no Hexagon unmap procedure. The test owns it.
     CHECK(!f->release() && !f->buf && !f->release(), "failed unmap gets no credit and is not retried");
 }
@@ -339,7 +351,9 @@ void test_engram_pages() {
     CHECK(e.charge == 8192, "cross-page row counts each page once");
     e.record({16128});
     CHECK(e.charge == 4 * e.page, "row crossing the bitmap word boundary");
-    e.start();
+    e.in_prefill = true;
+    e.begin_turn();
+    CHECK(!e.in_prefill && !e.charge && !e.steps, "prompt-only requests start fresh without decode");
     e.record({1});
     CHECK(e.charge == e.page, "new turn forgets old demand");
 }
@@ -347,6 +361,17 @@ void test_engram_pages() {
 } // namespace
 
 int main() {
+    {
+        bool quarantined = false;
+        std::atomic<size_t> retained{0};
+        std::atomic<bool> blocked{false};
+        llama_unified::quarantine_bank(quarantined, 64, retained, blocked);
+        llama_unified::quarantine_bank(quarantined, 64, retained, blocked);
+        CHECK(blocked && quarantined && retained == 64, "quarantine one mapping only once");
+        CHECK(llama_unified::bank_charge(128, 128, 256) == 256, "two native banks");
+        CHECK(llama_unified::bank_charge(128, 64, 192) == 256, "partial primary plus secondary");
+        CHECK(llama_unified::bank_charge(128, 0, 0) == 128, "single bank fallback");
+    }
     test_frame_churn();
     test_engram_pages();
     {

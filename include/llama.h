@@ -1108,6 +1108,10 @@ extern "C" {
             struct llama_context * ctx,
               struct llama_batch   batch);
 
+    // Call once at a request boundary, including prompt-only and cached
+    // requests. This resets accounting only, never the active KV contents.
+    LLAMA_API void llama_unified_begin_prompt(struct llama_context * ctx);
+
     // Single-sequence schedulers know the phase even for a singleton prompt
     // or a multi-token speculative verification. Does not affect graph routing.
     LLAMA_API int32_t llama_decode_with_phase(

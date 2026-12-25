@@ -971,7 +971,7 @@ struct llama_moe_slot_runtime::impl {
     bool chunk_paging_grow_high_explicit = false;
     /// 连续 alloc 失败次数；达到阈值后暂停增长（frees 仍可做），避免每 token 重试。
     int32_t chunk_paging_alloc_failures = 0;
-    bool chunk_paging_alloc_blocked = false;
+    std::atomic<bool> chunk_paging_alloc_blocked{false};
     /// 压力恢复的轮转游标（pager layer index）。
     size_t chunk_paging_restore_cursor = 0;
     /// 每个边界最多做几个 chunk 事务 / 最多花多少毫秒（env，见 moe_chunk_paging_*）。
@@ -1060,7 +1060,7 @@ struct llama_moe_slot_runtime::impl {
     int32_t suspended_prefetch = 0;
     int32_t suspended_rows = 0;
     size_t suspended_base_bytes = 0;
-    size_t paging_quarantined_bytes = 0;
+    std::atomic<size_t> paging_quarantined_bytes{0};
     int pressure_restore_chunks = 0;
     bool audit_spare = false;
     bool in_shared_tick = false;

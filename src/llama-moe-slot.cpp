@@ -2984,45 +2984,39 @@ bool llama_moe_slot_runtime::unified_window_step(size_t headroom) {
                         existing += std::min(reserve, ledger.chunks.size() * unit);
                     }
                 }
-                const bool must_drain = fixed + slack + reserve + s.chunk_paging_mapped_bytes > s.window_budget;
+                const bool must_drain = fixed + slack + std::max(existing, reserve) + s.chunk_paging_mapped_bytes > s.window_budget;
                 if (llama_moe::pf_delta_may_lend(pressure_read_avail_kb(), hard, soft,
                         (2 * reserve + 1023) / 1024, existing / 1024, must_drain)) {
                     s.lend_prefill_banks(target);
                     reserve = unit * std::max(1, s.compute_pf_delta_target_chunks().front());
                 }
             }
-            std::lock_guard<std::mutex> lock(s.pf_delta_mutex);
-            for (const auto & chunk : s.pf_delta_owned) {
-                if (chunk.home_layer >= 0 && chunk.buf && !chunk.quarantined) {
-                    reserve *= 2;
-                    break;
-                }
-            }
         }
-        const size_t demand = fixed + s.engram.charge + reserve + slack;
+        if (s.paging_quarantined_bytes) return false;
         const int before = s.pager->resident_chunks();
-        // Only charge *missing* delta bytes against system availability.
-        // Releasing a Decode page also drains the delta pool, so avoid
-        // interrupting a running multi-batch Prefill just to repay credit.
-        size_t primary = 0;
-        size_t temporary = 0;
+        size_t missing = 0;
         if (pf) {
             std::lock_guard<std::mutex> lock(s.pf_delta_mutex);
-            primary = s.pf_delta_groups.front().ledgers[0].chunks.size() * unit;
+            const size_t primary = s.pf_delta_groups.front().ledgers[0].chunks.size() * unit;
+            size_t temporary = 0;
             for (const auto & chunk : s.pf_delta_owned) {
                 if (chunk.buf && !chunk.quarantined) temporary += chunk.bytes;
             }
+            reserve = llama_unified::bank_charge(reserve, primary, temporary);
+            missing = reserve - temporary;
         }
+        const size_t demand = fixed + s.engram.charge + reserve + slack;
         const bool transition = !pf && !s.engram.steps;
         // Verify no longer needs the prompt's temporary mappings. Return
         // them before sampling system headroom, but only on a repayment
         // candidate; normal Decode already drains them on its own path.
         const bool repay = transition && before + int(s.frames.size()) < s.window_ceiling && s.pager->budget() == before;
         if (repay) s.release_pf_delta_pool();
+        if (s.paging_quarantined_bytes) return false;
         const int64_t avail_kb = pf || repay ? pressure_read_avail_kb() : -1;
         const size_t available = avail_kb < 0 ? SIZE_MAX : size_t(avail_kb)*1024;
         const size_t floor = pf || transition ? 1024*size_t(llama_moe::pf_delta_sync_hard_floor_kb(
-                s.chunk_paging_grow_floor_kb, s.chunk_paging_watermarks.shrink_low_kb)) + (reserve - std::min(bank_loans ? temporary : primary, reserve)) : 0;
+                s.chunk_paging_grow_floor_kb, s.chunk_paging_watermarks.shrink_low_kb)) + missing : 0;
         const size_t used = demand + s.chunk_paging_mapped_bytes;
         const size_t debt = llama_unified::pager_deficit(used, s.window_budget, available, pf ? floor : 0);
         const size_t external = deficit - std::min(deficit, dropped);
@@ -3057,13 +3051,17 @@ bool llama_moe_slot_runtime::unified_window_step(size_t headroom) {
     return false;
 }
 
+void llama_moe_slot_runtime::engram_begin_turn() {
+    pimpl->engram.begin_turn();
+}
+
 void llama_moe_slot_runtime::engram_record(const std::vector<int32_t> & idx) {
     if (pimpl->physical_mode) pimpl->engram.record(idx);
 }
 
 void llama_moe_slot_runtime::engram_barrier(bool prefill, bool after) {
     auto & e = pimpl->engram;
-    if (prefill && !e.in_prefill) e.start();
+    if (prefill && !e.in_prefill && e.steps) e.start();
     e.in_prefill = prefill;
     if (after) ++e.steps;
 }

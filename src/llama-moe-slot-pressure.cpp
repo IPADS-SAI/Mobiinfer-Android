@@ -286,7 +286,7 @@ int64_t execute_global_pressure_low(Impl & self,
         self.was_window = false;
         self.chunk_paging_mapped_bytes = 0;
         moe_log("chunk-paging: switched to shared bank, prior mapped=%zu", mapped);
-        return (int64_t) (mapped - std::min(mapped, self.paging_quarantined_bytes));
+        return (int64_t) (mapped - std::min(mapped, self.paging_quarantined_bytes.load()));
     }
     self.chunk_pool_target = self.chunk_pool_alive;
     self.sync_pool_group_targets_to_alive();
