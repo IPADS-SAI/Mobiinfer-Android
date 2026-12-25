@@ -2555,6 +2555,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
     }
 
+    // KV pages and (for media) the vision encoder may have consumed headroom
+    // since the last pressure poll. Reclaim only before the layout epoch check,
+    // while no graph or prefetch for this ubatch can reference the old slots.
+    if (moe_slots && moe_slots->prefill_reclaim_bytes((int32_t) ubatch.n_tokens) > 0 &&
+        sync_backends_no_perf()) {
+        moe_slots->reclaim_for_prefill((int32_t) ubatch.n_tokens);
+    }
+
     // Elastic HTP compute buffer: keep only a small (~256-token) permanent compute
     // buffer at idle/decode, temporarily borrowing shrinkable chunk_paging slabs
     // during wide prefill bursts (including 32K-128K adaptive-ubatch QSA prefill)

@@ -1189,6 +1189,7 @@ struct llama_moe_slot_runtime::impl {
 
     struct pf_delta_group {
         int32_t                    pool_gid      = -1; // matching chunk_pool_groups index (-1 if no pool)
+        int32_t                    base_target   = 0;  // one bank with only non-evictable Decode chunks
         ggml_backend_buffer_type_t buft          = nullptr;
         size_t                     expert_stride = 0;
         std::array<ggml_type, 4>   fam_types{};
@@ -1997,7 +1998,7 @@ struct llama_moe_slot_runtime::impl {
     void release_pf_delta_pool();
     void teardown_shared_pf_routes();
     bool publish_pf_route_to_decode(layer_state & st, size_t il, int32_t logical_slot, int32_t dec_slot);
-    std::vector<int32_t> compute_pf_delta_target_chunks() const;
+    std::vector<int32_t> compute_pf_delta_target_chunks(bool base_only = false) const;
     void prepare_pf_delta_for_graph(bool is_prefill);
     bool ensure_pf_delta_one_chunk(int32_t dgid, int bank_id, int32_t target_chunks,
                                    int64_t safety_floor_kb, bool allow_borrow,
