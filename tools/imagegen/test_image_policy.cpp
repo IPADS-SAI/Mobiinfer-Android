@@ -50,6 +50,43 @@ static_assert(sizeof(imagegen_gen_params) == 88,
               "imagegen_gen_params LP64 ABI size changed; update ABI tests if intentionally extended");
 #endif
 
+// C ABI layout freeze for imagegen_runtime_config_v1: append-only so older
+// callers passing a smaller struct_bytes remain binary-compatible.
+static_assert(std::is_standard_layout_v<imagegen_runtime_config_v1>,
+              "imagegen_runtime_config_v1 must remain standard-layout for C ABI");
+static_assert(std::is_trivially_copyable_v<imagegen_runtime_config_v1>,
+              "imagegen_runtime_config_v1 must remain trivially copyable for C ABI");
+static_assert(offsetof(imagegen_runtime_config_v1, abi_version) == 0,
+              "imagegen_runtime_config_v1.abi_version must stay at offset 0");
+static_assert(offsetof(imagegen_runtime_config_v1, struct_bytes) == 4,
+              "imagegen_runtime_config_v1.struct_bytes must stay at offset 4");
+static_assert(offsetof(imagegen_runtime_config_v1, hexagon_mbuf) > offsetof(imagegen_runtime_config_v1, struct_bytes));
+static_assert(offsetof(imagegen_runtime_config_v1, hexagon_hostbuf) > offsetof(imagegen_runtime_config_v1, hexagon_mbuf));
+static_assert(offsetof(imagegen_runtime_config_v1, hexagon_conv2d) > offsetof(imagegen_runtime_config_v1, hexagon_hostbuf));
+static_assert(offsetof(imagegen_runtime_config_v1, hexagon_parallel_load) > offsetof(imagegen_runtime_config_v1, hexagon_conv2d));
+static_assert(offsetof(imagegen_runtime_config_v1, capacity_margin_mb) > offsetof(imagegen_runtime_config_v1, hexagon_parallel_load));
+static_assert(offsetof(imagegen_runtime_config_v1, te_cut_stride) > offsetof(imagegen_runtime_config_v1, capacity_margin_mb));
+static_assert(offsetof(imagegen_runtime_config_v1, profile_segments) > offsetof(imagegen_runtime_config_v1, te_cut_stride));
+static_assert(offsetof(imagegen_runtime_config_v1, hexagon_oppoll) > offsetof(imagegen_runtime_config_v1, profile_segments));
+static_assert(offsetof(imagegen_runtime_config_v1, hexagon_profile) > offsetof(imagegen_runtime_config_v1, hexagon_oppoll));
+static_assert(offsetof(imagegen_runtime_config_v1, hexagon_batch_stats) > offsetof(imagegen_runtime_config_v1, hexagon_profile));
+#if defined(__LP64__)
+static_assert(offsetof(imagegen_runtime_config_v1, abi_version) == 0);
+static_assert(offsetof(imagegen_runtime_config_v1, struct_bytes) == 4);
+static_assert(offsetof(imagegen_runtime_config_v1, hexagon_mbuf) == 8);
+static_assert(offsetof(imagegen_runtime_config_v1, hexagon_hostbuf) == 16);
+static_assert(offsetof(imagegen_runtime_config_v1, hexagon_conv2d) == 20);
+static_assert(offsetof(imagegen_runtime_config_v1, hexagon_parallel_load) == 24);
+static_assert(offsetof(imagegen_runtime_config_v1, capacity_margin_mb) == 28);
+static_assert(offsetof(imagegen_runtime_config_v1, te_cut_stride) == 32);
+static_assert(offsetof(imagegen_runtime_config_v1, profile_segments) == 36);
+static_assert(offsetof(imagegen_runtime_config_v1, hexagon_oppoll) == 40);
+static_assert(offsetof(imagegen_runtime_config_v1, hexagon_profile) == 44);
+static_assert(offsetof(imagegen_runtime_config_v1, hexagon_batch_stats) == 48);
+static_assert(sizeof(imagegen_runtime_config_v1) == 56,
+              "imagegen_runtime_config_v1 LP64 ABI size changed; update ABI tests if intentionally extended");
+#endif
+
 using namespace imagegen_policy;
 
 // Unconditional assertion macro: never elided under -DNDEBUG.
@@ -294,12 +331,30 @@ static void test_scoped_env_restoration() {
     CHECK(!mobiinfer::android_env_is_set("SD_CUT_STRIDE"));
 }
 
+static void test_runtime_config_init_defaults() {
+    imagegen_runtime_config_v1 cfg;
+    imagegen_runtime_config_v1_init(&cfg);
+    CHECK(cfg.abi_version == IMAGEGEN_RUNTIME_CONFIG_ABI_VERSION);
+    CHECK(cfg.struct_bytes == sizeof(imagegen_runtime_config_v1));
+    CHECK(cfg.hexagon_mbuf == nullptr);
+    CHECK(cfg.hexagon_hostbuf == -1);
+    CHECK(cfg.hexagon_conv2d == -1);
+    CHECK(cfg.hexagon_parallel_load == -1);
+    CHECK(cfg.capacity_margin_mb == 0);
+    CHECK(cfg.te_cut_stride == 0);
+    CHECK(cfg.profile_segments == -1);
+    CHECK(cfg.hexagon_oppoll == -1);
+    CHECK(cfg.hexagon_profile == -1);
+    CHECK(cfg.hexagon_batch_stats == -1);
+}
+
 int main() {
     test_arch_parsing();
     test_size_token_parsing();
     test_mbuf_and_oppoll_policy();
     test_vae_tiling_policy();
     test_scoped_env_restoration();
+    test_runtime_config_init_defaults();
     std::printf("test_image_policy: ALL PASS\n");
     return 0;
 }

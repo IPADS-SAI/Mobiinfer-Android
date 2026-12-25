@@ -175,6 +175,9 @@ struct imagegen_runtime_config_v1 {
     int32_t capacity_margin_mb;     // <=0=unset (SD_CAPACITY_MARGIN_MB / 512 MiB)
     int32_t te_cut_stride;          // <=0=unset (SD_TE_CUT_STRIDE / 8)
     int32_t profile_segments;       // -1=unset, 0=off, 1=on
+    int32_t hexagon_oppoll;         // -1=unset, 0=off, 1..10000000=on/polling value
+    int32_t hexagon_profile;        // -1=unset, 0=off, 1=basic, 2=pmu, 3=trace
+    int32_t hexagon_batch_stats;    // -1=unset, 0=off, 1=on
 };
 
 static inline void imagegen_runtime_config_v1_init(struct imagegen_runtime_config_v1 * cfg) {
@@ -190,6 +193,9 @@ static inline void imagegen_runtime_config_v1_init(struct imagegen_runtime_confi
     cfg->capacity_margin_mb    = 0;
     cfg->te_cut_stride         = 0;
     cfg->profile_segments      = -1;
+    cfg->hexagon_oppoll        = -1;
+    cfg->hexagon_profile       = -1;
+    cfg->hexagon_batch_stats   = -1;
 }
 
 IMAGEGEN_API struct imagegen_ctx * imagegen_init_v2(const struct imagegen_params * params,

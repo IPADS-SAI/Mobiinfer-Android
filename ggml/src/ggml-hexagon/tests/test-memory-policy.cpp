@@ -263,14 +263,18 @@ void test_sd_config_full_isolation_and_validation() {
     // 1. Co-resident process-global GGML_HEXAGON_* variables must NEVER affect sdcpp config.
     {
         const std::unordered_map<std::string, std::string> env = {
+            {"GGML_HEXAGON_ARCH", "v85"},
             {"GGML_HEXAGON_MBUF", "512M,1536M,4G"},
             {"GGML_HEXAGON_VMEM", "1024M"},
             {"GGML_HEXAGON_DMA64", "1"},
             {"GGML_HEXAGON_HOSTBUF", "1"},
             {"GGML_HEXAGON_CONV2D", "1"},
             {"GGML_HEXAGON_DEVICES", "4"},
+            {"GGML_HEXAGON_VERBOSE", "3"},
+            {"GGML_HEXAGON_OPTRACE", "4096"},
             {"GGML_HEXAGON_OPPOLL", "50000"},
             {"GGML_HEXAGON_OPFUSION", "0"},
+            {"GGML_HEXAGON_BATCHSTATS", "1"},
             {"GGML_HEXAGON_PROFILE", "2"},
             {"GGML_HEXAGON_FA_BC", "64"},
             {"GGML_HEXAGON_MM_DEBUG", "1"},
@@ -285,15 +289,18 @@ void test_sd_config_full_isolation_and_validation() {
         check_eq_bool("iso.hostbuf", cfg.hostbuf, false);
         check_eq_bool("iso.conv2d", cfg.conv2d, false);
         check_eq_str("iso.devices", cfg.devices_spec, "");
+        check_eq_size("iso.verbose", static_cast<size_t>(cfg.verbose), 0);
+        check_eq_size("iso.optrace", cfg.optrace, 0);
         check_eq_size("iso.oppoll", cfg.oppoll, 0);
         check_eq_size("iso.opfusion", static_cast<size_t>(cfg.opfusion), 1);
-        check_eq_str("iso.profile", cfg.profile_raw, "");
+        check_eq_bool("iso.batch_stats", cfg.batch_stats, false);
+        check_eq_size("iso.profile", static_cast<size_t>(cfg.profile), 0);
         check_eq_size("iso.fa_bc", cfg.fa_bc, 0);
         check_eq_bool("iso.mm_debug", cfg.mm_debug, false);
         check_eq_bool("iso.no_rope_apply", cfg.no_rope_apply, false);
         check_eq_bool("iso.rope_debug", cfg.rope_debug, false);
         check_eq_bool("iso.im2col_debug", cfg.im2col_debug, false);
-        check_eq_size("iso.ignored_count", cfg.ignored_legacy_envs.size(), 14);
+        check_eq_size("iso.ignored_count", cfg.ignored_legacy_envs.size(), 18);
         check_eq_size("iso.warnings", cfg.warnings.size(), 0);
     }
 
@@ -304,19 +311,41 @@ void test_sd_config_full_isolation_and_validation() {
             {"SD_HEXAGON_CONV2D", "0"},
             {"SD_HEXAGON_PARALLEL_LOAD", "0"},
             {"SD_HEXAGON_OPPOLL", "123"},
+            {"SD_HEXAGON_PROFILE", "2"},
+            {"SD_HEXAGON_BATCHSTATS", "1"},
             {"SD_HEXAGON_DEVICES", "2"},
         };
         ggml_hexagon_sd_runtime_overrides ov{};
         ov.hostbuf       = 1;
         ov.conv2d        = 1;
         ov.parallel_load = 1;
+        ov.oppoll        = 0;
+        ov.profile       = 1;
+        ov.batch_stats   = 0;
         const auto cfg = ggml_hexagon_sd_resolve_config(79, ov, make_lookup(env));
         check_eq_bool("ov.hostbuf", cfg.hostbuf, true);
         check_eq_bool("ov.conv2d", cfg.conv2d, true);
         check_eq_bool("ov.parallel_load", cfg.parallel_load, true);
-        check_eq_size("ov.oppoll", cfg.oppoll, 123);
+        check_eq_size("ov.oppoll", cfg.oppoll, 0);
+        check_eq_size("ov.profile", static_cast<size_t>(cfg.profile), 1);
+        check_eq_bool("ov.batch_stats", cfg.batch_stats, false);
         check_eq_str("ov.devices", cfg.devices_spec, "2");
         check_eq_size("ov.warnings", cfg.warnings.size(), 0);
+    }
+
+    // 2b. Unset runtime overrides (-1) fall through cleanly to SD_HEXAGON_* env vars.
+    {
+        const std::unordered_map<std::string, std::string> env = {
+            {"SD_HEXAGON_OPPOLL", "123"},
+            {"SD_HEXAGON_PROFILE", "2"},
+            {"SD_HEXAGON_BATCHSTATS", "true"},
+        };
+        const ggml_hexagon_sd_runtime_overrides none{};
+        const auto cfg = ggml_hexagon_sd_resolve_config(79, none, make_lookup(env));
+        check_eq_size("env.oppoll", cfg.oppoll, 123);
+        check_eq_size("env.profile", static_cast<size_t>(cfg.profile), 2);
+        check_eq_bool("env.batch_stats", cfg.batch_stats, true);
+        check_eq_size("env.warnings", cfg.warnings.size(), 0);
     }
 
     // 3. SD_HEXAGON_NO_CONV2D=1 disables conv2d even if override enabled it.
@@ -330,7 +359,8 @@ void test_sd_config_full_isolation_and_validation() {
         check_eq_bool("noconv2d.conv2d", cfg.conv2d, false);
     }
 
-    // 4. Malformed / out-of-range values never zero vmem or wrap negative ints to huge size_t.
+    // 4. Malformed / out-of-range values never zero vmem or wrap negative ints to huge size_t,
+    //    and invalid SD_HEXAGON_BATCHSTATS / SD_HEXAGON_PROFILE stay false / 0 with warnings.
     {
         const std::unordered_map<std::string, std::string> env = {
             {"SD_HEXAGON_VMEM", "abc"},
@@ -340,6 +370,8 @@ void test_sd_config_full_isolation_and_validation() {
             {"SD_HEXAGON_OPPOLL", "-5"},      // negative
             {"SD_HEXAGON_CONV2D_DUMP", "99999"},
             {"SD_HEXAGON_OPFUSION", "9"},
+            {"SD_HEXAGON_BATCHSTATS", "garbage"},
+            {"SD_HEXAGON_PROFILE", "9"},
         };
         const ggml_hexagon_sd_runtime_overrides none{};
         const auto cfg = ggml_hexagon_sd_resolve_config(75, none, make_lookup(env));
@@ -350,7 +382,9 @@ void test_sd_config_full_isolation_and_validation() {
         check_eq_size("bad.oppoll_kept", cfg.oppoll, 0);
         check_eq_size("bad.conv2d_dump_kept", cfg.conv2d_dump, 0);
         check_eq_size("bad.opfusion_kept", static_cast<size_t>(cfg.opfusion), 1);
-        check_eq_size("bad.warnings_count", cfg.warnings.size(), 7);
+        check_eq_bool("bad.batch_stats_kept_false", cfg.batch_stats, false);
+        check_eq_size("bad.profile_kept_zero", static_cast<size_t>(cfg.profile), 0);
+        check_eq_size("bad.warnings_count", cfg.warnings.size(), 9);
     }
 
     // 5. Sub-512M SD_HEXAGON_VMEM is rejected (kMinVmemBytes guard); valid v81 DMA64=0 honored.

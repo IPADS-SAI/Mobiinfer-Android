@@ -1406,7 +1406,8 @@ static void test_adsp_search_path_merge() {
     CHECK(m3 == "/app/lib/arm64;/custom/dsp;/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp;/system/vendor/lib/rfsa/adsp",
           "merge deduplicates and keeps custom dir");
 
-    // Process env roundtrip via ScopedEnvGuard does not leak.
+    // Process env roundtrip via ScopedEnvGuard does not leak, and repeated calls
+    // with the same prepend_dir are strictly idempotent (no environ mutation).
     {
         mobiinfer::ScopedEnvGuard guard;
         guard.set("ADSP_LIBRARY_PATH", "/oem/adsp;/vendor/lib/rfsa/adsp");
@@ -1415,6 +1416,14 @@ static void test_adsp_search_path_merge() {
               "android_ensure_adsp_library_path prepends and preserves existing");
         CHECK(env_equals("ADSP_LIBRARY_PATH", merged.c_str()),
               "ADSP_LIBRARY_PATH updated in process env");
+
+        const char * ptr_before = std::getenv("ADSP_LIBRARY_PATH");
+        const std::string merged_again = mobiinfer::android_ensure_adsp_library_path("/data/app/lib64");
+        const char * ptr_after = std::getenv("ADSP_LIBRARY_PATH");
+        CHECK(merged_again == merged,
+              "repeated android_ensure_adsp_library_path returns identical string");
+        CHECK(ptr_before != nullptr && ptr_after == ptr_before,
+              "repeated android_ensure_adsp_library_path skips setenv when unchanged");
     }
 }
 

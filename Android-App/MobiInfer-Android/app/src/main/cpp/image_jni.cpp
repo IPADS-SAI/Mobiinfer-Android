@@ -21,6 +21,7 @@
 
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -174,9 +175,10 @@ static std::string get_last_error() {
     return g_last_error;
 }
 
-// ggml_hexagon_init() in vendored libstable-diffusion.so caches MBUF/OPPOLL/
-// PROFILE once on the first successful new_sd_ctx(). Serialize and latch those
-// values on first init only so subsequent reloads/draws never mutate env.
+// ggml_hexagon_init() in vendored libstable-diffusion.so latches MBUF/OPPOLL/
+// PROFILE once on the first successful new_sd_ctx(). Track the latched MBUF
+// dynamic cap for adaptive VAE tiling; all init-time options flow through
+// imagegen_runtime_config_v1 with zero process-env mutations.
 static std::mutex           g_env_scope_mutex;
 static std::atomic<bool>    g_backend_env_latched{false};
 static std::atomic<int64_t> g_latched_mbuf_dyn_bytes{0};
@@ -422,44 +424,64 @@ static std::string read_mbuf_prop_override() {
     return prop;
 }
 
-// Applies strictly image-scoped SD_HEXAGON_* diagnostic/polling overrides via
-// RAII ScopedEnvGuard for libimagegen.so's one-time ggml_hexagon_init().
-// Never touches any process-global GGML_HEXAGON_* variable; MBUF, HOSTBUF,
-// CONV2D, PARALLEL_LOAD, CAPACITY_MARGIN_MB, TE_CUT_STRIDE, and PROFILE_SEGMENTS
-// are passed directly through imagegen_runtime_config_v1 / imagegen_init_v2().
-static imagegen_policy::ImagegenHexagonEnvPolicy apply_scoped_imagegen_backend_env(
-        mobiinfer::ScopedEnvGuard & guard,
-        const std::string & hexagon_arch,
-        const std::string & prop_mbuf) {
-    const std::string prop_oppoll = mobiinfer::android_prop_get("debug.mobiinfer.img_oppoll");
-    const auto policy = imagegen_policy::resolve_imagegen_hexagon_env(
-            totalPhysicalRamBytes(), hexagon_arch, prop_mbuf, prop_oppoll);
+struct AndroidImagegenRuntimeSelection {
+    imagegen_policy::ImagegenHexagonEnvPolicy policy;
+    int32_t oppoll      = 0;
+    int32_t profile     = 0;
+    int32_t batch_stats = 0;
+};
 
-    guard.set("SD_HEXAGON_OPPOLL", policy.oppoll);
-
-    const std::string img_profile = mobiinfer::android_prop_get("debug.mobiinfer.img_profile");
-    if (img_profile == "1") {
-        guard.set("SD_HEXAGON_PROFILE", "1");
-        guard.set("SD_HEXAGON_BATCHSTATS", "1");
-    } else {
-        guard.set("SD_HEXAGON_PROFILE", "0");
-        guard.unset("SD_HEXAGON_BATCHSTATS");
+static int32_t parse_oppoll_override(const std::string & raw) {
+    const int tri = imagegen_policy::parse_tribool_override(raw);
+    if (tri >= 0) {
+        return tri;
     }
-
-    crit("imagegen scoped env: arch=%s ram=%lldMB MBUF=%s(%s) SD_OPPOLL=%s(%s) SD_PROFILE=%s",
-         hexagon_arch.empty() ? "auto" : hexagon_arch.c_str(),
-         static_cast<long long>(totalPhysicalRamBytes() / imagegen_policy::kMiB),
-         policy.mbuf.empty() ? "arch-default" : policy.mbuf.c_str(),
-         policy.mbuf_overridden ? "override" : "auto",
-         policy.oppoll.c_str(), policy.oppoll_overridden ? "override" : "auto",
-         img_profile == "1" ? "1" : "0");
-    return policy;
+    char * end = nullptr;
+    errno = 0;
+    const long v = std::strtol(raw.c_str(), &end, 10);
+    if (errno == 0 && end != raw.c_str() && *end == '\0' && v >= 0 && v <= 10000000L) {
+        return static_cast<int32_t>(v);
+    }
+    LOG_W("ignoring invalid debug.mobiinfer.img_oppoll='%s', keeping 0", raw.c_str());
+    return 0;
 }
 
-static imagegen_runtime_config_v1 build_android_runtime_config(const std::string & effective_mbuf) {
+static int32_t parse_profile_override(const std::string & raw) {
+    if (raw.empty()) {
+        return 0;
+    }
+    char * end = nullptr;
+    errno = 0;
+    const long v = std::strtol(raw.c_str(), &end, 10);
+    if (errno == 0 && end != raw.c_str() && *end == '\0' && v >= 0 && v <= 3L) {
+        return static_cast<int32_t>(v);
+    }
+    LOG_W("ignoring invalid debug.mobiinfer.img_profile='%s', keeping 0", raw.c_str());
+    return 0;
+}
+
+// Resolves all Android imagegen Hexagon runtime options purely in memory for
+// imagegen_runtime_config_v1 / imagegen_init_v2() — zero setenv/unsetenv calls.
+static AndroidImagegenRuntimeSelection resolve_android_imagegen_runtime(
+        const std::string & hexagon_arch,
+        const std::string & prop_mbuf) {
+    AndroidImagegenRuntimeSelection sel;
+    const std::string prop_oppoll = mobiinfer::android_prop_get("debug.mobiinfer.img_oppoll");
+    sel.policy = imagegen_policy::resolve_imagegen_hexagon_env(
+            totalPhysicalRamBytes(), hexagon_arch, prop_mbuf, prop_oppoll);
+    sel.oppoll = parse_oppoll_override(sel.policy.oppoll);
+
+    const std::string img_profile = mobiinfer::android_prop_get("debug.mobiinfer.img_profile");
+    sel.profile     = parse_profile_override(img_profile);
+    sel.batch_stats = (sel.profile > 0) ? 1 : 0;
+    return sel;
+}
+
+static imagegen_runtime_config_v1 build_android_runtime_config(
+        const AndroidImagegenRuntimeSelection & sel) {
     imagegen_runtime_config_v1 cfg;
     imagegen_runtime_config_v1_init(&cfg);
-    cfg.hexagon_mbuf          = effective_mbuf.empty() ? nullptr : effective_mbuf.c_str();
+    cfg.hexagon_mbuf          = sel.policy.mbuf.empty() ? nullptr : sel.policy.mbuf.c_str();
     cfg.hexagon_hostbuf       = 1;
     cfg.hexagon_conv2d        = 1;
     cfg.hexagon_parallel_load = 1;
@@ -473,6 +495,9 @@ static imagegen_runtime_config_v1 build_android_runtime_config(const std::string
     cfg.te_cut_stride         = 24;
     // Enables [seg] wstart/sched diagnostics without mutating process env.
     cfg.profile_segments      = 1;
+    cfg.hexagon_oppoll        = sel.oppoll;
+    cfg.hexagon_profile       = sel.profile;
+    cfg.hexagon_batch_stats   = sel.batch_stats;
     return cfg;
 }
 
@@ -568,24 +593,20 @@ static jboolean init_imagegen_locked(
         moe_ptr = &moe;
     }
 
-    const bool need_first_backend_env = !g_backend_env_latched.load(std::memory_order_acquire);
-    std::unique_lock<std::mutex> env_lock(g_env_scope_mutex, std::defer_lock);
-    std::optional<mobiinfer::ScopedEnvGuard> init_env_guard;
-    std::string effective_mbuf = prop_mbuf;
-    int64_t candidate_mbuf_dyn_bytes = 0;
-    if (need_first_backend_env) {
-        env_lock.lock();
-        if (!g_backend_env_latched.load(std::memory_order_acquire)) {
-            init_env_guard.emplace();
-            const auto policy = apply_scoped_imagegen_backend_env(*init_env_guard, arch, prop_mbuf);
-            effective_mbuf = policy.mbuf;
-            candidate_mbuf_dyn_bytes = policy.mbuf_dyn_bytes;
-        } else {
-            env_lock.unlock();
-        }
-    }
+    const AndroidImagegenRuntimeSelection rt_sel = resolve_android_imagegen_runtime(arch, prop_mbuf);
+    const std::string & effective_mbuf = rt_sel.policy.mbuf;
+    const imagegen_runtime_config_v1 rt_cfg = build_android_runtime_config(rt_sel);
 
-    const imagegen_runtime_config_v1 rt_cfg = build_android_runtime_config(effective_mbuf);
+    const bool first_backend_init = !g_backend_env_latched.load(std::memory_order_acquire);
+    if (first_backend_init) {
+        crit("imagegen runtime config: arch=%s ram=%lldMB MBUF=%s(%s) oppoll=%d(%s) profile=%d batch_stats=%d",
+             arch.empty() ? "auto" : arch.c_str(),
+             static_cast<long long>(totalPhysicalRamBytes() / imagegen_policy::kMiB),
+             effective_mbuf.empty() ? "arch-default" : effective_mbuf.c_str(),
+             rt_sel.policy.mbuf_overridden ? "override" : "auto",
+             rt_sel.oppoll, rt_sel.policy.oppoll_overridden ? "override" : "auto",
+             rt_sel.profile, rt_sel.batch_stats);
+    }
 
     if (is_ext_init) {
         LOG_I("imagegen initEx: dit=%s te=%s vae=%s tok=%s conn=%s moeMode=%u moeBackend=%s moeBudgetMb=%lld threads=%d backend=%s arch=%s mbuf=%s",
@@ -609,8 +630,8 @@ static jboolean init_imagegen_locked(
         return JNI_FALSE;
     }
 
-    if (init_env_guard.has_value()) {
-        g_latched_mbuf_dyn_bytes.store(candidate_mbuf_dyn_bytes, std::memory_order_release);
+    if (first_backend_init) {
+        g_latched_mbuf_dyn_bytes.store(rt_sel.policy.mbuf_dyn_bytes, std::memory_order_release);
         g_backend_env_latched.store(true, std::memory_order_release);
     }
     LOG_I("imagegen model version: %s", imagegen_model_version(g_ctx));

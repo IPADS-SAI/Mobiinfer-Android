@@ -365,14 +365,24 @@ struct imagegen_ctx * imagegen_init_v2(const struct imagegen_params * params,
     sd_opts.capacity_margin_mb    = 0;
     sd_opts.te_cut_stride         = 0;
     sd_opts.profile_segments      = -1;
+    sd_opts.hexagon_oppoll        = -1;
+    sd_opts.hexagon_profile       = -1;
+    sd_opts.hexagon_batch_stats   = -1;
 
     if (runtime_cfg != nullptr) {
+        constexpr size_t kMinStructBytes =
+            offsetof(imagegen_runtime_config_v1, struct_bytes) + sizeof(runtime_cfg->struct_bytes);
         if (runtime_cfg->abi_version != IMAGEGEN_RUNTIME_CONFIG_ABI_VERSION) {
             imagegen_trace("imagegen_init_v2: unsupported runtime_cfg abi_version=%u (expected %u)",
                            runtime_cfg->abi_version, IMAGEGEN_RUNTIME_CONFIG_ABI_VERSION);
             return nullptr;
         }
         const size_t sb = runtime_cfg->struct_bytes;
+        if (sb < kMinStructBytes) {
+            imagegen_trace("imagegen_init_v2: invalid runtime_cfg struct_bytes=%zu (minimum %zu)",
+                           sb, kMinStructBytes);
+            return nullptr;
+        }
         if (sb >= offsetof(imagegen_runtime_config_v1, hexagon_mbuf) + sizeof(runtime_cfg->hexagon_mbuf)) {
             hexagon_mbuf = runtime_cfg->hexagon_mbuf;
         }
@@ -393,6 +403,15 @@ struct imagegen_ctx * imagegen_init_v2(const struct imagegen_params * params,
         }
         if (sb >= offsetof(imagegen_runtime_config_v1, profile_segments) + sizeof(runtime_cfg->profile_segments)) {
             sd_opts.profile_segments = runtime_cfg->profile_segments;
+        }
+        if (sb >= offsetof(imagegen_runtime_config_v1, hexagon_oppoll) + sizeof(runtime_cfg->hexagon_oppoll)) {
+            sd_opts.hexagon_oppoll = runtime_cfg->hexagon_oppoll;
+        }
+        if (sb >= offsetof(imagegen_runtime_config_v1, hexagon_profile) + sizeof(runtime_cfg->hexagon_profile)) {
+            sd_opts.hexagon_profile = runtime_cfg->hexagon_profile;
+        }
+        if (sb >= offsetof(imagegen_runtime_config_v1, hexagon_batch_stats) + sizeof(runtime_cfg->hexagon_batch_stats)) {
+            sd_opts.hexagon_batch_stats = runtime_cfg->hexagon_batch_stats;
         }
     }
 

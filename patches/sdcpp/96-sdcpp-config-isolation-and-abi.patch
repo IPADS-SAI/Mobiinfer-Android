@@ -1,26 +1,28 @@
 diff --git a/ggml/include/ggml-hexagon.h b/ggml/include/ggml-hexagon.h
-index 776b9c1..8cd912f 100644
+index 776b9c1..bc73598 100644
 --- a/ggml/include/ggml-hexagon.h
 +++ b/ggml/include/ggml-hexagon.h
-@@ -28,6 +28,12 @@ GGML_BACKEND_API void ggml_backend_hexagon_set_arch(const char * arch);
+@@ -28,6 +28,14 @@ GGML_BACKEND_API void ggml_backend_hexagon_set_arch(const char * arch);
  // Must be called before ggml_backend_hexagon_reg() initializes.
  GGML_BACKEND_API void ggml_backend_hexagon_set_mbuf(const char * mbuf);
  
-+// Scopes tri-state Hexagon runtime options (-1 = unset/env/default, 0 = off,
-+// 1 = on) to this ggml-hexagon instance without mutating process-global
-+// GGML_HEXAGON_* environment variables. Must be called before
-+// ggml_backend_hexagon_reg() initializes.
-+GGML_BACKEND_API void ggml_backend_hexagon_set_runtime_options(int hostbuf, int conv2d, int parallel_load);
++// Scopes Hexagon runtime options (-1 = unset/env/default, 0 = off, 1 = on,
++// or bounded non-negative integers for oppoll/profile) to this ggml-hexagon
++// instance without mutating process-global GGML_HEXAGON_* environment
++// variables. Must be called before ggml_backend_hexagon_reg() initializes.
++GGML_BACKEND_API void ggml_backend_hexagon_set_runtime_options(
++        int hostbuf, int conv2d, int parallel_load,
++        int oppoll, int profile, int batch_stats);
 +
  #ifdef  __cplusplus
  }
  #endif
 diff --git a/ggml/src/ggml-hexagon/ggml-hexagon-sd-config.h b/ggml/src/ggml-hexagon/ggml-hexagon-sd-config.h
 new file mode 100644
-index 0000000..f8bad02
+index 0000000..89387a3
 --- /dev/null
 +++ b/ggml/src/ggml-hexagon/ggml-hexagon-sd-config.h
-@@ -0,0 +1,392 @@
+@@ -0,0 +1,420 @@
 +#pragma once
 +
 +// Unified, strictly validated configuration parser for the vendored
@@ -51,11 +53,14 @@ index 0000000..f8bad02
 +#include <vector>
 +
 +struct ggml_hexagon_sd_runtime_overrides {
-+    // Tri-state fields: -1 = unset (defer to SD_HEXAGON_* env or default),
-+    // 0 = explicit off, 1 = explicit on.
++    // Tri-state / bounded fields: -1 = unset (defer to SD_HEXAGON_* env or default),
++    // 0 = explicit off, 1 = explicit on (or bounded non-negative int for oppoll/profile).
 +    int hostbuf       = -1;
 +    int conv2d        = -1;
 +    int parallel_load = -1;
++    int oppoll        = -1;
++    int profile       = -1;
++    int batch_stats   = -1;
 +};
 +
 +struct ggml_hexagon_sd_resolved_config {
@@ -87,7 +92,7 @@ index 0000000..f8bad02
 +    std::string opfilter;
 +    bool        batch_stats       = false;
 +    int         profile           = 0;
-+    std::string profile_raw;
++    std::string profile_pmu_spec;
 +    int         etm               = 0;
 +    std::string power_mode;
 +    size_t      nhvx              = 0;
@@ -214,6 +219,7 @@ index 0000000..f8bad02
 +
 +    // Record any co-resident GGML_HEXAGON_* process env vars that we intentionally ignore.
 +    static const char * const kLegacyGlobalEnvs[] = {
++        "GGML_HEXAGON_ARCH",
 +        "GGML_HEXAGON_MBUF",
 +        "GGML_HEXAGON_VMEM",
 +        "GGML_HEXAGON_DMA64",
@@ -222,12 +228,15 @@ index 0000000..f8bad02
 +        "GGML_HEXAGON_NO_CONV2D",
 +        "GGML_HEXAGON_DEVICES",
 +        "GGML_HEXAGON_NDEV",
++        "GGML_HEXAGON_VERBOSE",
 +        "GGML_HEXAGON_OPBATCH",
 +        "GGML_HEXAGON_OPQUEUE",
 +        "GGML_HEXAGON_OPBUFS",
++        "GGML_HEXAGON_OPTRACE",
 +        "GGML_HEXAGON_OPPOLL",
 +        "GGML_HEXAGON_OPFUSION",
 +        "GGML_HEXAGON_OPFILTER",
++        "GGML_HEXAGON_BATCHSTATS",
 +        "GGML_HEXAGON_PROFILE",
 +        "GGML_HEXAGON_POWER_MODE",
 +        "GGML_HEXAGON_FA_BC",
@@ -381,7 +390,17 @@ index 0000000..f8bad02
 +    read_size("SD_HEXAGON_OPQUEUE", 1, 1024, cfg.opqueue);
 +    read_size("SD_HEXAGON_OPBUFS",  0, 64, cfg.opbufs);
 +    read_size("SD_HEXAGON_OPTRACE", 0, 1048576, cfg.optrace);
-+    read_size("SD_HEXAGON_OPPOLL",  0, 10000000, cfg.oppoll);
++    if (overrides.oppoll >= 0) {
++        if (overrides.oppoll <= 10000000) {
++            cfg.oppoll = static_cast<size_t>(overrides.oppoll);
++        } else {
++            cfg.warnings.push_back(
++                "ggml-hex: invalid runtime override oppoll=" + std::to_string(overrides.oppoll) +
++                ", keeping default " + std::to_string(cfg.oppoll));
++        }
++    } else {
++        read_size("SD_HEXAGON_OPPOLL", 0, 10000000, cfg.oppoll);
++    }
 +    read_int("SD_HEXAGON_OPFUSION", 0, 1, cfg.opfusion);
 +    read_int("SD_HEXAGON_ETM",      0, 1, cfg.etm);
 +    read_size("SD_HEXAGON_NHVX",    0, 32, cfg.nhvx);
@@ -397,12 +416,23 @@ index 0000000..f8bad02
 +    if (const char * raw = lookup_nonempty(lookup, "SD_HEXAGON_OPFILTER")) {
 +        cfg.opfilter = raw;
 +    }
-+    if (const char * raw = lookup_nonempty(lookup, "SD_HEXAGON_BATCHSTATS")) {
-+        const int parsed = parse_bool_strict(raw);
-+        cfg.batch_stats = (parsed != 0);
-+    }
-+    if (const char * raw = lookup_nonempty(lookup, "SD_HEXAGON_PROFILE")) {
-+        cfg.profile_raw = trim_cstr(raw);
++    cfg.batch_stats = resolve_tri_bool(overrides.batch_stats, "SD_HEXAGON_BATCHSTATS", false);
++    if (overrides.profile >= 0) {
++        if (overrides.profile <= 3) {
++            cfg.profile = overrides.profile;
++        } else {
++            cfg.warnings.push_back(
++                "ggml-hex: invalid runtime override profile=" + std::to_string(overrides.profile) +
++                ", keeping default " + std::to_string(cfg.profile));
++        }
++    } else if (const char * raw = lookup_nonempty(lookup, "SD_HEXAGON_PROFILE")) {
++        const std::string trimmed = trim_cstr(raw);
++        if (trimmed.find(',') != std::string::npos) {
++            cfg.profile          = 2;
++            cfg.profile_pmu_spec = trimmed;
++        } else {
++            read_int("SD_HEXAGON_PROFILE", 0, 3, cfg.profile);
++        }
 +    }
 +    if (const char * raw = lookup_nonempty(lookup, "SD_HEXAGON_POWER_MODE")) {
 +        cfg.power_mode = trim_cstr(raw);
@@ -414,7 +444,7 @@ index 0000000..f8bad02
 +    return cfg;
 +}
 diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
-index d2edbb4..f0f0b80 100644
+index d2edbb4..b492c8d 100644
 --- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
 +++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
 @@ -58,6 +58,7 @@
@@ -590,13 +620,19 @@ index d2edbb4..f0f0b80 100644
  static bool        g_hexagon_inited = false;
  
  void ggml_backend_hexagon_set_arch(const char * arch) {
-@@ -11199,6 +11221,25 @@ void ggml_backend_hexagon_set_mbuf(const char * mbuf) {
+@@ -11199,6 +11221,36 @@ void ggml_backend_hexagon_set_mbuf(const char * mbuf) {
      }
  }
  
-+void ggml_backend_hexagon_set_runtime_options(int hostbuf, int conv2d, int parallel_load) {
-+    auto norm = [](int v) -> int { return v < 0 ? -1 : (v != 0 ? 1 : 0); };
-+    const ggml_hexagon_sd_runtime_overrides next{ norm(hostbuf), norm(conv2d), norm(parallel_load) };
++void ggml_backend_hexagon_set_runtime_options(
++        int hostbuf, int conv2d, int parallel_load,
++        int oppoll, int profile, int batch_stats) {
++    auto norm_bool   = [](int v) -> int { return v < 0 ? -1 : (v != 0 ? 1 : 0); };
++    auto norm_nonneg = [](int v) -> int { return v < 0 ? -1 : v; };
++    const ggml_hexagon_sd_runtime_overrides next{
++        norm_bool(hostbuf), norm_bool(conv2d), norm_bool(parallel_load),
++        norm_nonneg(oppoll), norm_nonneg(profile), norm_bool(batch_stats),
++    };
 +    bool warn_late = false;
 +    {
 +        std::lock_guard<std::mutex> lock(g_mbuf_override_mutex);
@@ -604,19 +640,24 @@ index d2edbb4..f0f0b80 100644
 +        warn_late = g_hexagon_inited &&
 +            (next.hostbuf != g_applied_runtime_overrides.hostbuf ||
 +             next.conv2d != g_applied_runtime_overrides.conv2d ||
-+             next.parallel_load != g_applied_runtime_overrides.parallel_load);
++             next.parallel_load != g_applied_runtime_overrides.parallel_load ||
++             next.oppoll != g_applied_runtime_overrides.oppoll ||
++             next.profile != g_applied_runtime_overrides.profile ||
++             next.batch_stats != g_applied_runtime_overrides.batch_stats);
 +    }
 +    if (warn_late) {
-+        GGML_LOG_WARN("ggml-hex: ggml_backend_hexagon_set_runtime_options(hostbuf=%d, conv2d=%d, parallel_load=%d) "
++        GGML_LOG_WARN("ggml-hex: ggml_backend_hexagon_set_runtime_options(hostbuf=%d, conv2d=%d, parallel_load=%d, "
++                      "oppoll=%d, profile=%d, batch_stats=%d) "
 +                      "called after backend init; restart process for changes to take effect\n",
-+                      next.hostbuf, next.conv2d, next.parallel_load);
++                      next.hostbuf, next.conv2d, next.parallel_load,
++                      next.oppoll, next.profile, next.batch_stats);
 +    }
 +}
 +
  static void ggml_hexagon_init(ggml_backend_reg * reg) {
      // Basic sanity checks to make sure definitions match
      static_assert((unsigned int) HTP_TYPE_Q4_0 == (unsigned int) GGML_TYPE_Q4_0,
-@@ -11222,46 +11263,23 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
+@@ -11222,46 +11274,23 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
      static_assert((unsigned int) HTP_TYPE_Q2_K == (unsigned int) GGML_TYPE_Q2_K,
                    "please update hexagon_type to match ggml_type");
  
@@ -672,7 +713,7 @@ index d2edbb4..f0f0b80 100644
  
      // Init Arch first since it affects other defaults
      if (!str_arch) {
-@@ -11300,51 +11318,71 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
+@@ -11300,51 +11329,70 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
  
      size_t MiB = 1024 * 1024;
  
@@ -767,8 +808,7 @@ index d2edbb4..f0f0b80 100644
  
 -    opt_vmem    = str_vmem    ? parse_size(str_vmem)   : opt_vmem;
 -    opt_hostbuf = str_hostbuf ? atoi(str_hostbuf) != 0 : opt_hostbuf;
-+    const char * str_profile = sd_cfg.profile_raw.empty() ? nullptr : sd_cfg.profile_raw.c_str();
-+    opt_profile = str_profile ? atoi(str_profile) : 0;
++    opt_profile           = sd_cfg.profile;
  
      {
 -        if (str_legacy_mbuf && *str_legacy_mbuf) {
@@ -779,22 +819,26 @@ index d2edbb4..f0f0b80 100644
          const ggml_hexagon_resolved_memory_policy mem_policy = ggml_hexagon_resolve_memory_policy(
              opt_arch,
              mbuf_override.empty() ? nullptr : mbuf_override.c_str(),
-@@ -11357,7 +11395,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
+@@ -11357,7 +11405,8 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
          opt_mbuf_total         = mem_policy.mbuf_total;
          opt_mbuf_default_total = mem_policy.default_reported_total;
          GGML_LOG_INFO("ggml-hex: mem-policy arch=v%d dma64=%d vmem=%zuM mbuf_dyn=%zuM mbuf_static=%zuM "
 -                      "mbuf_total=%zuM reported_total=%zuM source=%s\n",
-+                      "mbuf_total=%zuM reported_total=%zuM hostbuf=%d conv2d=%d parallel_load=%d source=%s\n",
++                      "mbuf_total=%zuM reported_total=%zuM hostbuf=%d conv2d=%d parallel_load=%d "
++                      "oppoll=%d profile=%d batch_stats=%d source=%s\n",
                        opt_arch,
                        opt_dma64 ? 1 : 0,
                        opt_vmem / MiB,
-@@ -11365,15 +11403,14 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
+@@ -11365,15 +11414,17 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
                        opt_mbuf_static / MiB,
                        opt_mbuf_total / MiB,
                        mem_policy.reported_total / MiB,
 +                      opt_hostbuf ? 1 : 0,
 +                      opt_conv2d ? 1 : 0,
 +                      opt_parallel_load ? 1 : 0,
++                      opt_oppoll,
++                      opt_profile,
++                      g_batch_stats ? 1 : 0,
                        mem_policy.source.c_str());
      }
  
@@ -809,6 +853,35 @@ index d2edbb4..f0f0b80 100644
  
      if (str_devices && str_devices[0] != '\0') {
          bool is_single_number = true;
+@@ -11563,14 +11614,21 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
+     // Resolve domain info for all configured devices
+     ggml_hexagon_discover_devices();
+ 
+-    if (str_profile) {
++    if (!sd_cfg.profile_pmu_spec.empty()) {
+         opt_pmu_evt = [&]() -> std::vector<uint32_t> {
+-            auto v  = str_to_vec<uint32_t>(str_profile);
+-            switch (v.size()) {
+-                case 1:  opt_profile = v[0]; return opt_pmu_evt; // mode with default pmu events
+-                case 8:  opt_profile = 2;    return v;           // mode with custom  pmu events
+-                default: opt_profile = 0;    return {};          // garbage input
+-            }}();
++            auto v = str_to_vec<uint32_t>(sd_cfg.profile_pmu_spec.c_str());
++            if (v.size() == 8) {
++                opt_profile = 2;
++                return v;
++            }
++            GGML_LOG_WARN("ggml-hex: invalid SD_HEXAGON_PROFILE PMU event list '%s' (expected 8 entries), disabling profile\n",
++                          sd_cfg.profile_pmu_spec.c_str());
++            opt_profile = 0;
++            return {};
++        }();
++        GGML_LOG_INFO("ggml-hex: Profiling mode %u : pmu-evt [ %s ]\n", opt_profile,
++                vec_to_str<uint32_t, 16>(opt_pmu_evt).c_str());
++    } else if (opt_profile > 0) {
+         if (opt_profile == 1) opt_pmu_evt = {};
+         GGML_LOG_INFO("ggml-hex: Profiling mode %u : pmu-evt [ %s ]\n", opt_profile,
+                 vec_to_str<uint32_t, 16>(opt_pmu_evt).c_str());
 diff --git a/ggml/src/ggml-hexagon/htp/htp-ops.h b/ggml/src/ggml-hexagon/htp/htp-ops.h
 index 18f663e..8506438 100644
 --- a/ggml/src/ggml-hexagon/htp/htp-ops.h
@@ -856,10 +929,10 @@ index d1f43fa..1e7faa3 100644
      (void)handle;
      if (!n_threads || !n_hvx || !n_hmx || !vtcm_size) {
 diff --git a/include/stable-diffusion.h b/include/stable-diffusion.h
-index 3de56a2..95940f3 100644
+index 3de56a2..7e7f68b 100644
 --- a/include/stable-diffusion.h
 +++ b/include/stable-diffusion.h
-@@ -680,6 +680,24 @@ SD_API void sd_set_hexagon_arch(const char* arch);
+@@ -680,6 +680,27 @@ SD_API void sd_set_hexagon_arch(const char* arch);
  // Must be called before new_sd_ctx().
  SD_API void sd_set_hexagon_mbuf(const char* mbuf);
  
@@ -869,14 +942,17 @@ index 3de56a2..95940f3 100644
 +// use <= 0 = unset (defer to SD_* env or default).
 +#define SD_RUNTIME_OPTIONS_ABI_VERSION 1u
 +typedef struct {
-+    uint32_t abi_version;        // must be SD_RUNTIME_OPTIONS_ABI_VERSION
-+    uint32_t struct_bytes;       // must be sizeof(sd_runtime_options_v1)
-+    int32_t  hexagon_hostbuf;    // -1 unset, 0 off, 1 on
-+    int32_t  hexagon_conv2d;     // -1 unset, 0 off, 1 on
++    uint32_t abi_version;           // must be SD_RUNTIME_OPTIONS_ABI_VERSION
++    uint32_t struct_bytes;          // must be sizeof(sd_runtime_options_v1)
++    int32_t  hexagon_hostbuf;       // -1 unset, 0 off, 1 on
++    int32_t  hexagon_conv2d;        // -1 unset, 0 off, 1 on
 +    int32_t  hexagon_parallel_load; // -1 unset, 0 off, 1 on
-+    int32_t  capacity_margin_mb; // <=0 unset, 1..65536 MiB
-+    int32_t  te_cut_stride;      // <=0 unset, 1..256 layers
-+    int32_t  profile_segments;   // -1 unset, 0 off, 1 on
++    int32_t  capacity_margin_mb;    // <=0 unset, 1..65536 MiB
++    int32_t  te_cut_stride;         // <=0 unset, 1..256 layers
++    int32_t  profile_segments;      // -1 unset, 0 off, 1 on
++    int32_t  hexagon_oppoll;        // -1 unset, 0 off, 1..10000000 polling value
++    int32_t  hexagon_profile;       // -1 unset, 0 off, 1=basic, 2=pmu, 3=trace
++    int32_t  hexagon_batch_stats;   // -1 unset, 0 off, 1 on
 +} sd_runtime_options_v1;
 +
 +SD_API void sd_set_runtime_options(const sd_runtime_options_v1* opts);
@@ -885,7 +961,7 @@ index 3de56a2..95940f3 100644
  // This helps avoid CRT problems on Windows when memory is allocated in the library but freed in the caller, which may use a different CRT.
  SD_API void free_sd_images(sd_image_t* result_images, int num_images);
 diff --git a/src/core/ggml_extend_backend.cpp b/src/core/ggml_extend_backend.cpp
-index eedef8e..b4b603a 100644
+index eedef8e..caee5ea 100644
 --- a/src/core/ggml_extend_backend.cpp
 +++ b/src/core/ggml_extend_backend.cpp
 @@ -1,8 +1,11 @@
@@ -900,7 +976,7 @@ index eedef8e..b4b603a 100644
  #include <mutex>
  #include <sstream>
  #include <stdexcept>
-@@ -343,6 +346,127 @@ void sd_set_hexagon_mbuf(const char* mbuf) {
+@@ -343,6 +346,195 @@ void sd_set_hexagon_mbuf(const char* mbuf) {
  #endif
  }
  
@@ -909,6 +985,48 @@ index eedef8e..b4b603a 100644
 +std::atomic<int32_t> g_sd_opt_te_cut_stride{0};        // <=0 unset
 +std::atomic<int32_t> g_sd_opt_parallel_load{-1};       // -1 unset, 0 off, 1 on
 +std::atomic<int32_t> g_sd_opt_profile_segments{-1};    // -1 unset, 0 off, 1 on
++
++int sd_parse_bool_strict(const char* raw) {
++    if (raw == nullptr || raw[0] == '\0') {
++        return -1;
++    }
++    const char* b = raw;
++    while (*b != '\0' && std::isspace(static_cast<unsigned char>(*b))) {
++        ++b;
++    }
++    const char* e = b + std::strlen(b);
++    while (e > b && std::isspace(static_cast<unsigned char>(*(e - 1)))) {
++        --e;
++    }
++    if (b == e) {
++        return -1;
++    }
++    std::string s;
++    s.reserve(static_cast<size_t>(e - b));
++    for (const char* p = b; p < e; ++p) {
++        s.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*p))));
++    }
++    if (s == "1" || s == "true" || s == "on" || s == "yes") {
++        return 1;
++    }
++    if (s == "0" || s == "false" || s == "off" || s == "no") {
++        return 0;
++    }
++    return -1;
++}
++
++bool sd_parse_bool_env(const char* env_name, bool default_val) {
++    const char* env = getenv(env_name);
++    if (env == nullptr || env[0] == '\0') {
++        return default_val;
++    }
++    const int parsed = sd_parse_bool_strict(env);
++    if (parsed >= 0) {
++        return parsed != 0;
++    }
++    LOG_WARN("ignoring invalid %s='%s', keeping default %d", env_name, env, default_val ? 1 : 0);
++    return default_val;
++}
 +}  // namespace
 +
 +void sd_set_runtime_options(const sd_runtime_options_v1* opts) {
@@ -918,14 +1036,24 @@ index eedef8e..b4b603a 100644
 +    int32_t margin_mb     = 0;
 +    int32_t te_stride     = 0;
 +    int32_t prof_segs     = -1;
++    int32_t oppoll        = -1;
++    int32_t profile       = -1;
++    int32_t batch_stats   = -1;
 +
 +    if (opts != nullptr) {
++        constexpr size_t kMinStructBytes =
++            offsetof(sd_runtime_options_v1, struct_bytes) + sizeof(opts->struct_bytes);
 +        if (opts->abi_version != SD_RUNTIME_OPTIONS_ABI_VERSION) {
 +            LOG_WARN("ignoring sd_runtime_options with unsupported abi_version=%u (expected %u)",
 +                     opts->abi_version, SD_RUNTIME_OPTIONS_ABI_VERSION);
 +            return;
 +        }
 +        const size_t sb = opts->struct_bytes;
++        if (sb < kMinStructBytes) {
++            LOG_WARN("ignoring sd_runtime_options with invalid struct_bytes=%zu (minimum %zu)",
++                     sb, kMinStructBytes);
++            return;
++        }
 +        if (sb >= offsetof(sd_runtime_options_v1, hexagon_hostbuf) + sizeof(opts->hexagon_hostbuf)) {
 +            hostbuf = opts->hexagon_hostbuf;
 +        }
@@ -944,6 +1072,15 @@ index eedef8e..b4b603a 100644
 +        if (sb >= offsetof(sd_runtime_options_v1, profile_segments) + sizeof(opts->profile_segments)) {
 +            prof_segs = opts->profile_segments;
 +        }
++        if (sb >= offsetof(sd_runtime_options_v1, hexagon_oppoll) + sizeof(opts->hexagon_oppoll)) {
++            oppoll = opts->hexagon_oppoll;
++        }
++        if (sb >= offsetof(sd_runtime_options_v1, hexagon_profile) + sizeof(opts->hexagon_profile)) {
++            profile = opts->hexagon_profile;
++        }
++        if (sb >= offsetof(sd_runtime_options_v1, hexagon_batch_stats) + sizeof(opts->hexagon_batch_stats)) {
++            batch_stats = opts->hexagon_batch_stats;
++        }
 +    }
 +
 +    if (margin_mb > 65536) {
@@ -954,6 +1091,14 @@ index eedef8e..b4b603a 100644
 +        LOG_WARN("ignoring out-of-range sd_runtime_options.te_cut_stride=%d", te_stride);
 +        te_stride = 0;
 +    }
++    if (oppoll > 10000000) {
++        LOG_WARN("ignoring out-of-range sd_runtime_options.hexagon_oppoll=%d", oppoll);
++        oppoll = -1;
++    }
++    if (profile > 3) {
++        LOG_WARN("ignoring out-of-range sd_runtime_options.hexagon_profile=%d", profile);
++        profile = -1;
++    }
 +
 +    g_sd_opt_capacity_margin_mb.store(margin_mb > 0 ? margin_mb : 0, std::memory_order_relaxed);
 +    g_sd_opt_te_cut_stride.store(te_stride > 0 ? te_stride : 0, std::memory_order_relaxed);
@@ -961,10 +1106,13 @@ index eedef8e..b4b603a 100644
 +    g_sd_opt_profile_segments.store(prof_segs < 0 ? -1 : (prof_segs != 0 ? 1 : 0), std::memory_order_relaxed);
 +
 +#ifdef GGML_USE_HEXAGON
-+    ggml_backend_hexagon_set_runtime_options(hostbuf, conv2d, parallel_load);
++    ggml_backend_hexagon_set_runtime_options(hostbuf, conv2d, parallel_load, oppoll, profile, batch_stats);
 +#else
 +    (void)hostbuf;
 +    (void)conv2d;
++    (void)oppoll;
++    (void)profile;
++    (void)batch_stats;
 +#endif
 +}
 +
@@ -1009,8 +1157,7 @@ index eedef8e..b4b603a 100644
 +    if (override_v >= 0) {
 +        return override_v != 0;
 +    }
-+    const char* env = getenv("SD_HEXAGON_PARALLEL_LOAD");
-+    return env != nullptr && env[0] != '\0' && strcmp(env, "0") != 0;
++    return sd_parse_bool_env("SD_HEXAGON_PARALLEL_LOAD", false);
 +}
 +
 +bool sd_runtime_profile_segments_enabled() {
@@ -1018,10 +1165,7 @@ index eedef8e..b4b603a 100644
 +    if (override_v >= 0) {
 +        return override_v != 0;
 +    }
-+    static const bool env_enabled = []() {
-+        const char* env = getenv("SD_PROFILE_SEGMENTS");
-+        return env != nullptr && env[0] != '\0' && strcmp(env, "0") != 0;
-+    }();
++    static const bool env_enabled = sd_parse_bool_env("SD_PROFILE_SEGMENTS", false);
 +    return env_enabled;
 +}
 +

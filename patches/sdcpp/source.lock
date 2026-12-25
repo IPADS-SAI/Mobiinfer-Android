@@ -5,7 +5,7 @@
   "base_tree": "602498e78d1b02dc6cbaf634ed1fe3e4acf9b819",
   "compat_patch_count": 5,
   "compat_tree": "55d525b7ef347ac7d739548d36bcb9c8cf25e659",
-  "source_tree": "4a29e735709c3038fe9dbb55196037136a96d7ba",
+  "source_tree": "c3209939562fe680887b49f19289f6cdbba6eda1",
   "series_file": "series",
   "series_sha256": "511040a310985fbf217ffe6b0f116bf1b6ae5d54280d5c9538824b69d03fb379",
   "patches": [
@@ -55,7 +55,7 @@
     },
     {
       "name": "96-sdcpp-config-isolation-and-abi.patch",
-      "sha256": "ba9963d8417db5ad9b938f67d577207bfd815c25eefebd323e237d289592002e"
+      "sha256": "99c6875e815edf87bd17b84eeb03897924de2655d6f987b735e674d1fde223a4"
     }
   ],
   "features": {

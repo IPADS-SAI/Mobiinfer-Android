@@ -477,7 +477,7 @@ inline std::string android_ensure_adsp_library_path(const char * prepend_dir) {
     const std::string prepend = (prepend_dir && *prepend_dir) ? std::string(prepend_dir) : std::string();
     const std::string existing = android_env_get_string("ADSP_LIBRARY_PATH");
     const std::string merged = android_merge_search_path(prepend, existing);
-    if (!merged.empty()) {
+    if (!merged.empty() && merged != existing) {
         ::setenv("ADSP_LIBRARY_PATH", merged.c_str(), 1);
     }
     return merged;
