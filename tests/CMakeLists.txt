@@ -248,6 +248,15 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         target_link_libraries(test-server-hybrid-multiturn-cache PRIVATE server-context llama llama-common Threads::Threads)
         llama_test(test-server-hybrid-multiturn-cache)
         set_tests_properties(test-server-hybrid-multiturn-cache PROPERTIES TIMEOUT 60)
+
+        add_executable(test-server-mtmd-safety test-server-mtmd-safety.cpp)
+        target_compile_features(test-server-mtmd-safety PRIVATE cxx_std_17)
+        target_include_directories(test-server-mtmd-safety PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server
+            ${CMAKE_CURRENT_SOURCE_DIR}/../tools/mtmd)
+        target_link_libraries(test-server-mtmd-safety PRIVATE server-context mtmd llama llama-common Threads::Threads)
+        llama_test(test-server-mtmd-safety WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+        set_tests_properties(test-server-mtmd-safety PROPERTIES TIMEOUT 60)
     endif()
     llama_build_and_test(test-qwen4-128k-context.cpp)
     llama_build_and_test(test-qwen4-1m-qsa-bounds.cpp)
@@ -978,6 +987,22 @@ if (UNIX AND LLAMA_BUILD_SERVER AND LLAMA_BUILD_TOOLS AND (NOT WIN32 OR NOT BUIL
         ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server)
     llama_test(test-server-media-embd-batch)
     set_tests_properties(test-server-media-embd-batch PROPERTIES TIMEOUT 30)
+
+    add_executable(test-server-omni-safety
+        test-server-omni-safety.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server/session.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server/protocol.cpp)
+    target_compile_features(test-server-omni-safety PRIVATE cxx_std_17)
+    target_include_directories(test-server-omni-safety PRIVATE
+        ${PROJECT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tools/omni
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tools/omni/voxcpm2
+        ${CMAKE_CURRENT_SOURCE_DIR}/../vendor
+        ${CMAKE_CURRENT_SOURCE_DIR}/../vendor/cpp-httplib)
+    target_link_libraries(test-server-omni-safety PRIVATE omni llama-common cpp-httplib Threads::Threads)
+    llama_test(test-server-omni-safety)
+    set_tests_properties(test-server-omni-safety PROPERTIES TIMEOUT 60)
 
     add_executable(test-moe-kvsnap-progressive-boot
         test-moe-kvsnap-progressive-boot.cpp
