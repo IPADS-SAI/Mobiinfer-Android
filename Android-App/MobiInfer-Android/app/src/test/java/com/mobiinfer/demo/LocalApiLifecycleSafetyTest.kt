@@ -11,6 +11,16 @@ import org.junit.Test
  * and P1-4 (rebind gating across busy/unsupported/invalid states).
  */
 class LocalApiLifecycleSafetyTest {
+    @Test
+    fun onlyExposedMoeServiceOverridesLifecyclePacing() {
+        val policy = LocalApiLifecyclePolicy
+        for (mode in 0..3) {
+            assertEquals(mode, policy.resolveDmaPaceMode(mode, userExposed = false, hexagonMoe = true))
+            assertEquals(0, policy.resolveDmaPaceMode(mode, userExposed = true, hexagonMoe = true))
+            assertEquals(mode, policy.resolveDmaPaceMode(mode, userExposed = true, hexagonMoe = false))
+        }
+    }
+
 
     @Test
     fun stopDuringActiveGenerationDefersSilentLoopbackDowngradeInsteadOfTeardown() {

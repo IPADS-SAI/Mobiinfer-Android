@@ -22,6 +22,15 @@ Runs two categories of fast, deterministic checks (pure Python, zero external de
    - Sampling defaults parity: exact constant match across C++ `moe_config.h` and
      Kotlin `SamplingTemperature.kt` / `ServerFirstChatBridge.kt` (temperature bounds,
      greedy/interactive top_k, top_p, repeat_penalty, greedy seed, and no divergent min_p)
+   - Workflow YAML integrity (G1): reject multi-line folded non-block `run:` scalars
+     (missing `|` / `>`) and `|| true <cmd>` silent command swallowing in
+     `.github/workflows/*.{yml,yaml}`
+   - Gradle `buildGgmlCpu_v86` hygiene (G10): verify `buildGgmlCpu_v86` stages output
+     under `build/` (not `src/main/jniLibs/`), declares C++/CMake source inputs, and
+     forwards `KLEIDIAI_SRC` for offline builds
+
+   - JNI UTF-8 / array safety (G3): forbid raw `NewStringUTF(` and bare
+     `Get*ArrayElements(` outside `jni_guard.h` in `Android-App/.../app/src/main/cpp/`
 
 2. Diff-ratchet checks (when --base <ref> or --diff-file <path> is provided; inspects
    ONLY newly added '+' lines so existing code stays green while regressions fail):
@@ -36,6 +45,12 @@ Runs two categories of fast, deterministic checks (pure Python, zero external de
    - No new unchecked ggml_backend_sched_reserve() calls and no ggml_backend_sched_reserve()
      added without ggml_backend_sched_reset() in the surrounding context
    - No new 32-bit `int nb = ... / qk` (or `QK*`) quant loop index in ggml/src/ggml-quants.c
+   - No new raw `NewStringUTF(`, bare `Get*ArrayElements(`, or unpaired
+     `AttachCurrentThread(` in `Android-App/.../app/src/main/cpp/` (G3)
+   - C-ABI / JNI exception containment (G5): newly added/modified `JNIEXPORT`,
+     `IMAGEGEN_API`, `MOBI_SD_MOE_EXPORT`, `ggml_map_custom*` callbacks, and
+     `ggml-hexagon` vtable functions with throwing C++ constructs must have
+     top-level `catch (...)` or a containment wrapper (`jni_catch_all*`/`c_abi_catch_all*`)
 """
 from __future__ import annotations
 
@@ -129,6 +144,42 @@ CHECKED_PREV_LINE_END_RE = re.compile(
 
 QUANT_INT32_NB_RE = re.compile(
     r"\b(?:const\s+)?(?:(?:unsigned|signed)\s+)?(?:int|int32_t|uint32_t)\s+nb\s*=\s*[^;\n]*/\s*(?:qk|QK[A-Z0-9_]*)\b"
+)
+
+YAML_RUN_KEY_RE = re.compile(r"^(\s*)(?:-\s+)?run\s*:(.*)$")
+YAML_BLOCK_SCALAR_RE = re.compile(r"^[|>][-+]?\d*(?:\s+#.*)?$")
+YAML_OR_TRUE_SWALLOW_RE = re.compile(r"\|\|\s*true\s+(?![#;|&)\n])[^\s#;|&)]")
+
+RAW_NEW_STRING_UTF_RE = re.compile(r"\bNewStringUTF\s*\(")
+RAW_GET_ARRAY_ELEMENTS_RE = re.compile(
+    r"\bGet(?:Byte|Int|Long|Short|Char|Float|Double|Boolean)ArrayElements\s*\("
+)
+ATTACH_CURRENT_THREAD_RE = re.compile(r"\bAttachCurrentThread\s*\(")
+DETACH_CURRENT_THREAD_RE = re.compile(r"\bDetachCurrentThread\s*\(")
+
+BOUNDARY_FUNC_HEADER_RE = re.compile(
+    r"\b(?:JNIEXPORT|IMAGEGEN_API|MOBI_SD_MOE_EXPORT)\b"
+)
+IMAGEGEN_EXPORT_DEF_RE = re.compile(
+    r"\bimagegen_(?:set_trace_callback|init\w*|free|generate|model_version)\s*\("
+)
+HEXAGON_VTABLE_DEF_RE = re.compile(
+    r"\bggml_backend_hexagon_(?:buffer|dev|reg|graph|cpy|set|get|event|synchronize|reset|supports|offload|init)\w*\s*\("
+)
+MAP_CUSTOM_CALL_RE = re.compile(r"\bggml_map_custom[123](?:_inplace)?\s*\(")
+CPP_THROWING_CONSTRUCT_RE = re.compile(
+    r"\bthrow\b"
+    r"|(?<![A-Za-z0-9_.>])new\s+(?!\(\s*(?:std::)?nothrow\s*\))(?!\()"
+    r"|\bstd::(?:string|vector|map|unordered_map|set|unordered_set|filesystem|function|"
+    r"mutex|lock_guard|unique_lock|shared_ptr|make_shared|make_unique|"
+    r"runtime_error|invalid_argument|out_of_range|random_device|"
+    r"ostringstream|stringstream|ifstream|ofstream|to_string)\b"
+    r"|\bnlohmann::"
+)
+CATCH_ALL_RE = re.compile(r"\bcatch\s*\(\s*\.\.\.\s*\)")
+BOUNDARY_WRAPPER_CALL_RE = re.compile(
+    r"\b(?:(?:jni_guard::)?jni_catch_all(?:_void|_with_fallback|_or_throw|_void_or_throw)?"
+    r"|(?:c_abi_guard::)?c_abi_catch_all(?:_void)?)\s*\("
 )
 
 SCHED_RESERVE_EXEMPT_FILES = {
@@ -762,6 +813,219 @@ def check_sampling_defaults_parity(repo_root: Path) -> List[Violation]:
     return violations
 
 
+def check_workflow_yaml_integrity(repo_root: Path) -> List[Violation]:
+    """G1: reject folded multi-line `run:` scalars (missing `|`) and `|| true <cmd>`."""
+    wf_dir = repo_root / ".github/workflows"
+    if not wf_dir.is_dir():
+        return []
+
+    violations: List[Violation] = []
+    wf_files = sorted(
+        list(wf_dir.glob("*.yml")) + list(wf_dir.glob("*.yaml"))
+    )
+    for path in wf_files:
+        rel = path.relative_to(repo_root).as_posix()
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        n = len(lines)
+        i = 0
+        while i < n:
+            raw = lines[i]
+            # Reject leading tabs in YAML indentation.
+            if raw.startswith("\t") or re.match(r"^ +\t", raw):
+                violations.append(
+                    Violation(
+                        "workflow_yaml_integrity",
+                        f"{rel}:{i + 1}",
+                        "tab character in YAML indentation is invalid",
+                    )
+                )
+            m = YAML_RUN_KEY_RE.match(raw)
+            if not m:
+                i += 1
+                continue
+
+            indent = len(m.group(1))
+            # If the line starts with `- run:`, effective key indent includes `- `.
+            stripped_lead = raw.lstrip(" ")
+            if stripped_lead.startswith("- "):
+                key_indent = indent + 2
+            else:
+                key_indent = indent
+            val = m.group(2).strip()
+
+            if not val:
+                # Empty value on `run:` line -> distinguish `defaults:\n  run:\n    working-directory: ...`
+                # (a valid GitHub Actions mapping) from an indented shell command missing `|`.
+                j = i + 1
+                while j < n and (not lines[j].strip() or lines[j].lstrip().startswith("#")):
+                    j += 1
+                if j < n:
+                    next_indent = len(lines[j]) - len(lines[j].lstrip(" "))
+                    if next_indent > key_indent and not re.match(
+                        r"^\s*(?:shell|working-directory)\s*:", lines[j]
+                    ):
+                        violations.append(
+                            Violation(
+                                "workflow_yaml_integrity",
+                                f"{rel}:{i + 1}",
+                                "`run:` spans indented lines without block scalar indicator (`|` or `>`)",
+                            )
+                        )
+                i += 1
+                continue
+
+            if YAML_BLOCK_SCALAR_RE.match(val):
+                # Inside a proper block scalar: scan its indented body for `|| true <cmd>`.
+                j = i + 1
+                while j < n:
+                    if not lines[j].strip():
+                        j += 1
+                        continue
+                    cur_indent = len(lines[j]) - len(lines[j].lstrip(" "))
+                    if cur_indent <= key_indent:
+                        break
+                    line_no_comment = re.sub(r"(^|\s)#.*$", "", lines[j])
+                    if YAML_OR_TRUE_SWALLOW_RE.search(line_no_comment):
+                        violations.append(
+                            Violation(
+                                "workflow_yaml_integrity",
+                                f"{rel}:{j + 1}",
+                                "suspicious `|| true <cmd>` silently swallows command after `true`",
+                            )
+                        )
+                    j += 1
+                i = j
+                continue
+
+            # Single-line plain/quoted scalar `run: <cmd>`:
+            if YAML_OR_TRUE_SWALLOW_RE.search(val):
+                violations.append(
+                    Violation(
+                        "workflow_yaml_integrity",
+                        f"{rel}:{i + 1}",
+                        "suspicious `|| true <cmd>` silently swallows command after `true`",
+                    )
+                )
+
+            # Check whether a more-indented line immediately follows a non-block `run:`:
+            # YAML silently folds that line onto the same command with a space!
+            j = i + 1
+            while j < n and not lines[j].strip():
+                j += 1
+            if j < n and not lines[j].lstrip().startswith("#"):
+                next_indent = len(lines[j]) - len(lines[j].lstrip(" "))
+                if next_indent > key_indent:
+                    violations.append(
+                        Violation(
+                            "workflow_yaml_integrity",
+                            f"{rel}:{i + 1}",
+                            "`run:` uses a non-block scalar folded across multiple lines (missing `|`); "
+                            f"line {j + 1} is silently appended to line {i + 1}",
+                        )
+                    )
+            i += 1
+
+    return violations
+
+
+def check_gradle_v86_inputs_and_kleidiai(repo_root: Path) -> List[Violation]:
+    """G10: verify buildGgmlCpu_v86 stages into build/, declares source inputs, and forwards KLEIDIAI_SRC."""
+    rel = "Android-App/MobiInfer-Android/app/build.gradle.kts"
+    path = repo_root / rel
+    if not path.is_file():
+        return []
+
+    text = strip_c_like_comments_full(path.read_text(encoding="utf-8", errors="replace"))
+    m = re.search(r'tasks\.register\s*\(\s*"buildGgmlCpu_v86"\s*\)\s*\{', text)
+    if not m:
+        return []
+
+    # Extract balanced task block starting at `{`.
+    start_idx = m.end() - 1
+    depth = 0
+    end_idx = len(text)
+    for pos in range(start_idx, len(text)):
+        ch = text[pos]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                end_idx = pos + 1
+                break
+    block = text[start_idx:end_idx]
+    task_line = text[: m.start()].count("\n") + 1
+
+    violations: List[Violation] = []
+    if re.search(r'src/main/jniLibs/[^\n"]*libggml-cpu-v86\.so', block):
+        violations.append(
+            Violation(
+                "gradle_v86_task_hygiene",
+                f"{rel}:{task_line}",
+                "buildGgmlCpu_v86 must stage output under build/ (not src/main/jniLibs/) "
+                "so `./gradlew clean` removes stale artifacts",
+            )
+        )
+    if not re.search(r"\binputs\.(?:dir|file|files)\s*\(", block):
+        violations.append(
+            Violation(
+                "gradle_v86_task_hygiene",
+                f"{rel}:{task_line}",
+                "buildGgmlCpu_v86 must declare C++/CMake source inputs (`inputs.dir`/`inputs.files`) "
+                "to prevent permanent UP-TO-DATE stale libggml-cpu-v86.so",
+            )
+        )
+    if "KLEIDIAI_SRC" not in block or "FETCHCONTENT_SOURCE_DIR_KLEIDIAI_DOWNLOAD" not in block:
+        violations.append(
+            Violation(
+                "gradle_v86_task_hygiene",
+                f"{rel}:{task_line}",
+                "buildGgmlCpu_v86 must forward `KLEIDIAI_SRC` via "
+                "`-DFETCHCONTENT_SOURCE_DIR_KLEIDIAI_DOWNLOAD=` for offline builds",
+            )
+        )
+
+    return violations
+
+
+def check_no_raw_newstringutf(repo_root: Path) -> List[Violation]:
+    """G3: forbid raw NewStringUTF() and bare Get*ArrayElements() in Android JNI C++."""
+    cpp_dir = repo_root / "Android-App/MobiInfer-Android/app/src/main/cpp"
+    if not cpp_dir.is_dir():
+        return []
+
+    violations: List[Violation] = []
+    for path in sorted(cpp_dir.rglob("*")):
+        if not path.is_file() or not is_cpp_file(path.name):
+            continue
+        rel = path.relative_to(repo_root).as_posix()
+        if is_test_path(rel):
+            continue
+        text = strip_c_like_comments_full(path.read_text(encoding="utf-8", errors="replace"))
+        is_guard_hdr = rel.endswith("/jni_guard.h")
+        for lineno, line in enumerate(text.splitlines(), 1):
+            code = strip_string_literals(line)
+            if RAW_NEW_STRING_UTF_RE.search(code):
+                violations.append(
+                    Violation(
+                        "no_raw_newstringutf",
+                        f"{rel}:{lineno}",
+                        "raw env->NewStringUTF() aborts under CheckJNI on 4-byte UTF-8/Emoji; "
+                        "use jni_utf8::new_jstring()",
+                    )
+                )
+            if not is_guard_hdr and RAW_GET_ARRAY_ELEMENTS_RE.search(code):
+                violations.append(
+                    Violation(
+                        "no_raw_jni_array_elements",
+                        f"{rel}:{lineno}",
+                        "bare Get*ArrayElements() leaks or crashes on exception/early return; "
+                        "use ScopedJni*ArrayElements from jni_guard.h",
+                    )
+                )
+    return violations
+
+
 def run_repo_invariants(repo_root: Path) -> List[Violation]:
     violations: List[Violation] = []
     violations.extend(check_build_gradle_legacy_packaging(repo_root))
@@ -773,6 +1037,10 @@ def run_repo_invariants(repo_root: Path) -> List[Violation]:
     violations.extend(check_env_parser_no_atoi(repo_root))
     violations.extend(check_kotlin_suspend_run_catching(repo_root))
     violations.extend(check_sampling_defaults_parity(repo_root))
+    violations.extend(check_workflow_yaml_integrity(repo_root))
+    violations.extend(check_gradle_v86_inputs_and_kleidiai(repo_root))
+
+    violations.extend(check_no_raw_newstringutf(repo_root))
     return violations
 
 
@@ -909,6 +1177,264 @@ def _has_line_or_prev_comment(
     return False
 
 
+def _find_boundary_functions(
+    path: str, stripped_flines: Sequence[str]
+) -> List[Tuple[int, int, str, List[str]]]:
+    """Return list of (start_line_1based, end_line_1based, label, body_lines) for
+    C-ABI / JNI / Hexagon-vtable boundary function definitions in `stripped_flines`.
+    """
+    n = len(stripped_flines)
+    results: List[Tuple[int, int, str, List[str]]] = []
+    i = 0
+    while i < n:
+        code = strip_string_literals(stripped_flines[i])
+        stripped = code.strip()
+        if not stripped or stripped.startswith("#"):
+            i += 1
+            continue
+
+        is_boundary = False
+        if BOUNDARY_FUNC_HEADER_RE.search(code):
+            # Ignore `#define IMAGEGEN_API ...` (already skipped above) and bare typedef/using
+            if not re.match(r"^\s*(?:typedef|using)\b", code):
+                is_boundary = True
+        elif path == "tools/imagegen/imagegen.cpp" and IMAGEGEN_EXPORT_DEF_RE.search(code):
+            if not stripped.startswith(("return ", "if ", "while ", "for ")):
+                is_boundary = True
+        elif path == "ggml/src/ggml-hexagon/ggml-hexagon.cpp" and HEXAGON_VTABLE_DEF_RE.search(code):
+            if re.match(r"^\s*(?:static\s+|extern\s+\"C\"\s+)?[A-Za-z_]", code) and not stripped.startswith(
+                ("return ", "if ", "while ", "for ")
+            ):
+                is_boundary = True
+
+        if not is_boundary:
+            i += 1
+            continue
+
+        # Collect signature lines up to the opening '{' (abort on ';' declaration).
+        sig_parts = [code]
+        j = i
+        open_line = -1
+        is_decl = False
+        while j < n and j < i + 12:
+            line_j = strip_string_literals(stripped_flines[j])
+            if j > i:
+                sig_parts.append(line_j)
+            brace_pos = line_j.find("{")
+            semi_pos = line_j.find(";")
+            if semi_pos != -1 and (brace_pos == -1 or semi_pos < brace_pos):
+                is_decl = True
+                break
+            if brace_pos != -1:
+                open_line = j
+                break
+            j += 1
+
+        if is_decl or open_line == -1:
+            i = j + 1
+            continue
+
+        sig_text = " ".join(p.strip() for p in sig_parts)
+        if "(" not in sig_text:
+            i = open_line + 1
+            continue
+
+        # Find matching closing brace starting from open_line.
+        depth = 0
+        started = False
+        end_line = open_line
+        body_lines: List[str] = []
+        for k in range(open_line, n):
+            line_k = strip_string_literals(stripped_flines[k])
+            body_lines.append(line_k)
+            for ch in line_k:
+                if ch == "{":
+                    depth += 1
+                    started = True
+                elif ch == "}":
+                    depth -= 1
+            if started and depth <= 0:
+                end_line = k
+                break
+
+        if not started or depth > 0:
+            i = open_line + 1
+            continue
+
+        m_name = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*\(", sig_text)
+        label = m_name.group(1) if m_name else "boundary_fn"
+        results.append((i + 1, end_line + 1, label, body_lines))
+        i = end_line + 1
+
+    return results
+
+
+def _boundary_body_has_uncontained_throw(body_lines: Sequence[str]) -> bool:
+    """Return True if a boundary function body contains a throwing C++ construct
+    that is NOT covered by a top-level `try { ... } catch (...)` block or a
+    recognized top-level containment wrapper (`jni_catch_all*` / `c_abi_catch_all*`).
+    """
+    full_body = "\n".join(body_lines)
+    if not CPP_THROWING_CONSTRUCT_RE.search(full_body):
+        return False
+
+    # Check whether any top-level wrapper call wraps the function body.
+    # Also scan brace depth to verify depth-1 `try { ... } catch (...)` blocks.
+    depth = 0
+    started = False
+    has_depth1_wrapper = False
+    # Track depth-1 try blocks: list of (start_idx, end_idx, has_catch_all)
+    try_spans: List[List[object]] = []
+    active_depth1_try: Optional[List[object]] = None
+    pending_try_depth1 = False
+    pending_catch_for: Optional[List[object]] = None
+    throwing_line_indices: List[int] = []
+
+    for idx, raw_line in enumerate(body_lines):
+        # Skip the function signature prefix before the opening '{' on idx == 0.
+        line = raw_line
+        if idx == 0:
+            brace_pos = line.find("{")
+            if brace_pos != -1:
+                line = line[brace_pos:]
+
+        if depth == 1:
+            if BOUNDARY_WRAPPER_CALL_RE.search(line):
+                has_depth1_wrapper = True
+            if re.search(r"\btry\b", line):
+                pending_try_depth1 = True
+            if pending_catch_for is not None and CATCH_ALL_RE.search(line):
+                pending_catch_for[2] = True
+
+        # Check if this line (excluding signature header before '{') has a throwing construct.
+        check_part = line[1:] if (idx == 0 and line.startswith("{")) else line
+        if CPP_THROWING_CONSTRUCT_RE.search(check_part):
+            throwing_line_indices.append(idx)
+
+        # Advance brace depth character-by-character, tracking depth-1 try/catch spans.
+        for pos, ch in enumerate(line):
+            if ch == "{":
+                depth += 1
+                started = True
+                if depth == 2 and pending_try_depth1:
+                    active_depth1_try = [idx, len(body_lines) - 1, False]
+                    try_spans.append(active_depth1_try)
+                    pending_try_depth1 = False
+                    pending_catch_for = None
+            elif ch == "}":
+                if depth == 2 and active_depth1_try is not None:
+                    active_depth1_try[1] = idx
+                    pending_catch_for = active_depth1_try
+                    active_depth1_try = None
+                    # Check trailing text on same line for `catch (...)`
+                    tail = line[pos + 1 :]
+                    if CATCH_ALL_RE.search(tail):
+                        pending_catch_for[2] = True
+                elif depth == 2 and pending_catch_for is not None:
+                    tail = line[pos + 1 :]
+                    if CATCH_ALL_RE.search(tail):
+                        pending_catch_for[2] = True
+                    elif not re.search(r"\bcatch\b", tail):
+                        # Next non-catch statement ends the try/catch chain.
+                        pass
+                depth -= 1
+
+        if depth == 1 and started:
+            # Handle `try` and `{` on the same line when `try {` appeared before `{`
+            if active_depth1_try is None and pending_catch_for is not None:
+                if CATCH_ALL_RE.search(line):
+                    pending_catch_for[2] = True
+                elif line.strip() and not re.search(r"\bcatch\b", line) and "}" not in line:
+                    pending_catch_for = None
+
+    if has_depth1_wrapper:
+        return False
+
+    # Every throwing line must fall inside a depth-1 try block that has catch (...).
+    covered_spans = [(int(s[0]), int(s[1])) for s in try_spans if bool(s[2])]
+    if not covered_spans:
+        return True
+
+    for t_idx in throwing_line_indices:
+        if not any(lo <= t_idx <= hi for lo, hi in covered_spans):
+            return True
+    return False
+
+
+def _check_diff_c_abi_exception_containment(
+    repo_root: Path,
+    added_lines: Sequence[DiffLine],
+    cache: Dict[str, List[str]],
+    stripped_cache: Dict[str, List[str]],
+) -> List[Violation]:
+    """G5: diff ratchet requiring top-level catch(...) or containment wrapper on
+    newly added/modified C-ABI / JNI / Hexagon-vtable / ggml_map_custom* boundaries.
+    """
+    violations: List[Violation] = []
+    added_by_file: Dict[str, List[int]] = collections.defaultdict(list)
+    for dl in added_lines:
+        path = dl.path.replace("\\", "/")
+        if not is_cpp_file(path) or is_test_path(path):
+            continue
+        added_by_file[path].append(dl.line_no)
+
+    for path, line_nos in added_by_file.items():
+        flines = _load_file_lines(repo_root, path, cache)
+        stripped_flines = _load_stripped_file_lines(flines, path, stripped_cache)
+        if not stripped_flines:
+            continue
+
+        line_set = set(line_nos)
+        for start_ln, end_ln, label, body_lines in _find_boundary_functions(path, stripped_flines):
+            if not any(start_ln <= ln <= end_ln for ln in line_set):
+                continue
+            if _boundary_body_has_uncontained_throw(body_lines):
+                violations.append(
+                    Violation(
+                        "diff_c_abi_exception_containment",
+                        f"{path}:{start_ln}",
+                        f"C-ABI/JNI boundary `{label}` contains throwing C++ constructs without "
+                        "top-level `catch (...)` or `jni_catch_all`/`c_abi_catch_all` containment",
+                    )
+                )
+
+        # Also check newly added ggml_map_custom* inline callback lambdas for uncontained throws.
+        for ln in sorted(line_set):
+            if not (1 <= ln <= len(stripped_flines)):
+                continue
+            code = strip_string_literals(stripped_flines[ln - 1])
+            if not MAP_CUSTOM_CALL_RE.search(code):
+                continue
+            # Scan call expression up to matching ')' for an inline lambda `{ ... }`
+            call_lines: List[str] = []
+            paren_depth = 0
+            saw_open = False
+            for k in range(ln - 1, min(len(stripped_flines), ln + 60)):
+                lk = strip_string_literals(stripped_flines[k])
+                call_lines.append(lk)
+                for ch in lk:
+                    if ch == "(":
+                        paren_depth += 1
+                        saw_open = True
+                    elif ch == ")":
+                        paren_depth -= 1
+                if saw_open and paren_depth <= 0:
+                    break
+            joined = "\n".join(call_lines)
+            if "{" in joined and CPP_THROWING_CONSTRUCT_RE.search(joined):
+                if not CATCH_ALL_RE.search(joined) and not BOUNDARY_WRAPPER_CALL_RE.search(joined):
+                    violations.append(
+                        Violation(
+                            "diff_c_abi_exception_containment",
+                            f"{path}:{ln}",
+                            "ggml_map_custom* callback contains throwing C++ constructs without "
+                            "`catch (...)` containment across pure-C ggml-cpu boundary",
+                        )
+                    )
+
+    return violations
+
+
 def run_diff_ratchet(
     repo_root: Path,
     added_lines: Sequence[DiffLine],
@@ -934,6 +1460,7 @@ def run_diff_ratchet(
         "common/",
         "tools/",
     )
+    android_jni_cpp_prefix = "Android-App/MobiInfer-Android/app/src/main/cpp/"
 
     for dl in added_lines:
         path = dl.path.replace("\\", "/")
@@ -1052,6 +1579,39 @@ def run_diff_ratchet(
                     "32-bit `int nb = ... / qk` overflows on large tensors (>2^31 elements); use int64_t or size_t",
                 )
             )
+
+        # 7. G3: No new raw NewStringUTF, bare Get*ArrayElements, or unpaired AttachCurrentThread
+        if not in_tests and path.startswith(android_jni_cpp_prefix):
+            if RAW_NEW_STRING_UTF_RE.search(code):
+                violations.append(
+                    Violation(
+                        "diff_no_raw_newstringutf",
+                        loc,
+                        "new env->NewStringUTF() forbidden (4-byte UTF-8 crashes CheckJNI); "
+                        "use jni_utf8::new_jstring()",
+                    )
+                )
+            if not path.endswith("/jni_guard.h") and RAW_GET_ARRAY_ELEMENTS_RE.search(code):
+                violations.append(
+                    Violation(
+                        "diff_no_raw_jni_array_elements",
+                        loc,
+                        "new bare Get*ArrayElements() forbidden; use ScopedJni*ArrayElements from jni_guard.h",
+                    )
+                )
+            if ATTACH_CURRENT_THREAD_RE.search(code):
+                full_stripped = "\n".join(stripped_flines)
+                if not DETACH_CURRENT_THREAD_RE.search(full_stripped):
+                    violations.append(
+                        Violation(
+                            "diff_jni_attach_without_detach",
+                            loc,
+                            "AttachCurrentThread() added without a matching DetachCurrentThread() in the same file",
+                        )
+                    )
+
+    # 8. G5: C-ABI / JNI exception containment ratchet
+    violations.extend(_check_diff_c_abi_exception_containment(repo_root, added_lines, cache, stripped_cache))
 
     return violations
 

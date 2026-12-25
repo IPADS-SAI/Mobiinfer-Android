@@ -8,9 +8,11 @@
 
 #include <jni.h>
 #include <android/log.h>
+#include <memory>
 #include <string>
 #include <vector>
 
+#include "jni_guard.h"
 #include "voxcpm2_runtime.h"
 #include "llama.h"
 
@@ -21,11 +23,7 @@
 static VoxCPM2Runtime * g_runtime = nullptr;
 
 static std::string jstringToStdString(JNIEnv * env, jstring jStr) {
-    if (!jStr) return {};
-    const char * chars = env->GetStringUTFChars(jStr, nullptr);
-    std::string result(chars);
-    env->ReleaseStringUTFChars(jStr, chars);
-    return result;
+    return jni_guard::jstring_to_std_string(env, jStr);
 }
 
 // Read a WAV file as float32 mono PCM.
@@ -121,28 +119,31 @@ JNIEXPORT jboolean JNICALL
 Java_com_mobiinfer_demo_TtsEngine_nativeInitOmni(
     JNIEnv * env, jclass /* cls */,
     jstring baseLmPath, jstring acousticPath) {
+    return jni_guard::jni_catch_all(
+        [&]() -> jboolean {
+            auto baseLm = jstringToStdString(env, baseLmPath);
+            auto acoustic = jstringToStdString(env, acousticPath);
 
-    auto baseLm = jstringToStdString(env, baseLmPath);
-    auto acoustic = jstringToStdString(env, acousticPath);
+            LOG_I("nativeInitOmni: baseLm=%s acoustic=%s", baseLm.c_str(), acoustic.c_str());
 
-    LOG_I("nativeInitOmni: baseLm=%s acoustic=%s", baseLm.c_str(), acoustic.c_str());
+            if (g_runtime) {
+                g_runtime->free();
+                delete g_runtime;
+                g_runtime = nullptr;
+            }
 
-    if (g_runtime) {
-        g_runtime->free();
-        delete g_runtime;
-        g_runtime = nullptr;
-    }
+            auto rt = std::make_unique<VoxCPM2Runtime>();
+            if (!rt->init(baseLm, acoustic, /*n_gpu_layers=*/-1, /*use_gpu_backend=*/false)) {
+                LOG_E("nativeInitOmni: init failed: %s", rt->last_error().c_str());
+                return JNI_FALSE;
+            }
 
-    auto * rt = new VoxCPM2Runtime();
-    if (!rt->init(baseLm, acoustic, /*n_gpu_layers=*/-1, /*use_gpu_backend=*/false)) {
-        LOG_E("nativeInitOmni: init failed: %s", rt->last_error().c_str());
-        delete rt;
-        return JNI_FALSE;
-    }
-
-    g_runtime = rt;
-    LOG_I("nativeInitOmni: success");
-    return JNI_TRUE;
+            g_runtime = rt.release();
+            LOG_I("nativeInitOmni: success");
+            return JNI_TRUE;
+        },
+        JNI_FALSE,
+        [](const char * msg) { LOG_E("nativeInitOmni threw: %s", msg); });
 }
 
 JNIEXPORT jboolean JNICALL
@@ -150,62 +151,69 @@ Java_com_mobiinfer_demo_TtsEngine_nativeTtsGenerate(
     JNIEnv * env, jclass /* cls */,
     jstring text, jfloat cfgValue, jint timesteps,
     jstring refWavPath, jstring outputPath) {
+    return jni_guard::jni_catch_all(
+        [&]() -> jboolean {
+            if (!g_runtime) {
+                LOG_E("nativeTtsGenerate: runtime not initialized");
+                return JNI_FALSE;
+            }
 
-    if (!g_runtime) {
-        LOG_E("nativeTtsGenerate: runtime not initialized");
-        return JNI_FALSE;
-    }
+            auto txt = jstringToStdString(env, text);
+            auto refPath = jstringToStdString(env, refWavPath);
+            auto outPath = jstringToStdString(env, outputPath);
 
-    auto txt = jstringToStdString(env, text);
-    auto refPath = jstringToStdString(env, refWavPath);
-    auto outPath = jstringToStdString(env, outputPath);
+            VoxCPM2GenerateParams params;
+            params.cfg_value           = cfgValue;
+            params.inference_timesteps = timesteps;
+            params.max_steps           = 200;
 
-    VoxCPM2GenerateParams params;
-    params.cfg_value           = cfgValue;
-    params.inference_timesteps = timesteps;
-    params.max_steps           = 200;
+            std::vector<float> waveform;
 
-    std::vector<float> waveform;
+            if (!refPath.empty()) {
+                // Voice cloning mode
+                std::vector<float> refPcm;
+                if (!readWavF32(refPath, refPcm, nullptr)) {
+                    LOG_E("nativeTtsGenerate: failed to read reference WAV");
+                    return JNI_FALSE;
+                }
+                waveform = g_runtime->generate_with_clone(txt, refPcm, params);
+            } else {
+                waveform = g_runtime->generate(txt, params);
+            }
 
-    if (!refPath.empty()) {
-        // Voice cloning mode
-        std::vector<float> refPcm;
-        if (!readWavF32(refPath, refPcm, nullptr)) {
-            LOG_E("nativeTtsGenerate: failed to read reference WAV");
-            return JNI_FALSE;
-        }
-        waveform = g_runtime->generate_with_clone(txt, refPcm, params);
-    } else {
-        waveform = g_runtime->generate(txt, params);
-    }
+            if (waveform.empty()) {
+                LOG_E("nativeTtsGenerate: generation produced empty waveform: %s",
+                      g_runtime->last_error().c_str());
+                return JNI_FALSE;
+            }
 
-    if (waveform.empty()) {
-        LOG_E("nativeTtsGenerate: generation produced empty waveform: %s",
-              g_runtime->last_error().c_str());
-        return JNI_FALSE;
-    }
+            int sr = g_runtime->sample_rate();
+            if (!writeWavI16(outPath, waveform, sr)) {
+                LOG_E("nativeTtsGenerate: failed to write output WAV");
+                return JNI_FALSE;
+            }
 
-    int sr = g_runtime->sample_rate();
-    if (!writeWavI16(outPath, waveform, sr)) {
-        LOG_E("nativeTtsGenerate: failed to write output WAV");
-        return JNI_FALSE;
-    }
-
-    LOG_I("nativeTtsGenerate: success, %zu samples @ %d Hz -> %s",
-          waveform.size(), sr, outPath.c_str());
-    return JNI_TRUE;
+            LOG_I("nativeTtsGenerate: success, %zu samples @ %d Hz -> %s",
+                  waveform.size(), sr, outPath.c_str());
+            return JNI_TRUE;
+        },
+        JNI_FALSE,
+        [](const char * msg) { LOG_E("nativeTtsGenerate threw: %s", msg); });
 }
 
 JNIEXPORT void JNICALL
 Java_com_mobiinfer_demo_TtsEngine_nativeOmniFree(
     JNIEnv * /* env */, jclass /* cls */) {
-
-    LOG_I("nativeOmniFree");
-    if (g_runtime) {
-        g_runtime->free();
-        delete g_runtime;
-        g_runtime = nullptr;
-    }
+    jni_guard::jni_catch_all_void(
+        [&]() {
+            LOG_I("nativeOmniFree");
+            if (g_runtime) {
+                g_runtime->free();
+                delete g_runtime;
+                g_runtime = nullptr;
+            }
+        },
+        [](const char * msg) { LOG_E("nativeOmniFree threw: %s", msg); });
 }
 
 } // extern "C"
