@@ -699,11 +699,36 @@ struct ggml_backend_hexagon_comm_context {
     ggml_tensor                 fence_tensors[GGML_HEXAGON_MAX_SESSIONS] = {};
 };
 
-struct ggml_hexagon_compiled_batch {
+struct ggml_hexagon_compiled_slice {
+    uint32_t                  start_op = 0;
     std::vector<htp_buf_desc> h_bufs;
     std::vector<htp_tensor>   h_tens;
     std::vector<htp_op_desc>  h_ops;
-    size_t                    b_vmem = 0;
+};
+
+struct ggml_hexagon_compiled_batch {
+    std::vector<htp_buf_desc>                        h_bufs;
+    std::vector<htp_tensor>                          h_tens;
+    std::vector<htp_op_desc>                         h_ops;
+    size_t                                           b_vmem = 0;
+    mutable std::vector<ggml_hexagon_compiled_slice> suffix_slices;
+
+    const ggml_hexagon_compiled_slice * get_or_build_suffix_slice(uint32_t start_op) const {
+        if (start_op == 0 || start_op >= h_ops.size()) {
+            return nullptr;
+        }
+        for (const auto & s : suffix_slices) {
+            if (s.start_op == start_op) {
+                return &s;
+            }
+        }
+        ggml_hexagon_compiled_slice built;
+        if (!ggml_hexagon_compact_compiled_slice(*this, start_op, built)) {
+            return nullptr;
+        }
+        suffix_slices.push_back(std::move(built));
+        return &suffix_slices.back();
+    }
 };
 
 struct ggml_hexagon_cached_graph {
@@ -3454,20 +3479,25 @@ struct ggml_hexagon_opqueue {
     }
 
     // Fast path for pre-compiled, pre-sorted cached opbatches (single-HTP, non-profile/verbose),
-    // with optional zero-repack slice resume starting at `start_op` for Stage-2 MoE miss recovery.
+    // with suffix-compacted zero-repack slice resume starting at `start_op` for Stage-2 MoE miss recovery.
     bool push_compiled(htp_opbatch_req & req, dspqueue_buffer & dbuf,
                        const ggml_hexagon_compiled_batch & cb, uint64_t seq,
                        uint32_t start_op = 0) {
         if (seq - shm_buf->sess->batch_rsp_seq > depth) { return false; }
         GGML_ASSERT(start_op < cb.h_ops.size());
 
-        const uint32_t slot    = (uint32_t) ((seq - 1) % depth);
-        const uint32_t rem_ops = (uint32_t) cb.h_ops.size() - start_op;
+        const uint32_t slot = (uint32_t) ((seq - 1) % depth);
+
+        const ggml_hexagon_compiled_slice * slice =
+            (start_op > 0) ? cb.get_or_build_suffix_slice(start_op) : nullptr;
+        const htp_buf_desc * bufs_src = slice ? slice->h_bufs.data() : cb.h_bufs.data();
+        const htp_tensor   * tens_src = slice ? slice->h_tens.data() : cb.h_tens.data();
+        const htp_op_desc  * ops_src  = slice ? slice->h_ops.data()  : (cb.h_ops.data() + start_op);
 
         req.seq       = seq;
-        req.n_bufs    = (uint32_t) cb.h_bufs.size();
-        req.n_tensors = (uint32_t) cb.h_tens.size();
-        req.n_ops     = rem_ops;
+        req.n_bufs    = (uint32_t) (slice ? slice->h_bufs.size() : cb.h_bufs.size());
+        req.n_tensors = (uint32_t) (slice ? slice->h_tens.size() : cb.h_tens.size());
+        req.n_ops     = (uint32_t) (slice ? slice->h_ops.size()  : (cb.h_ops.size() - start_op));
         req.n_traces  = 0;
 
         const size_t b_size = sizeof(htp_buf_desc)  * req.n_bufs;
@@ -3484,9 +3514,9 @@ struct ggml_hexagon_opqueue {
         GGML_ASSERT(dbuf.size <= shm_blk_size);
 
         uint8_t * m_ptr = (uint8_t *) dbuf.ptr;
-        memcpy(m_ptr, cb.h_bufs.data(),            b_size); m_ptr += b_size;
-        memcpy(m_ptr, cb.h_tens.data(),            t_size); m_ptr += t_size;
-        memcpy(m_ptr, cb.h_ops.data() + start_op,  o_size);
+        memcpy(m_ptr, bufs_src, b_size); m_ptr += b_size;
+        memcpy(m_ptr, tens_src, t_size); m_ptr += t_size;
+        memcpy(m_ptr, ops_src,  o_size);
 
         return true;
     }
@@ -4117,7 +4147,6 @@ void ggml_hexagon_session::flush_compiled_batch(const ggml_hexagon_compiled_batc
         p1a_dsp_mmap_json(this->valid_handle ? this->handle : 0, mm, sizeof(mm));
         hex_p0_log("{\"ev\":\"p1a-snapshot\",%s,%s}", p1a_stats_json(st, sizeof(st)), mm);
     }
-    record_p1a_batch_stats(rem_ops, cb.h_bufs.size(), cb.h_tens.size());
     this->snapshot_rtt_graph_v2();
 
     htp_opbatch_req req {};
@@ -4132,6 +4161,7 @@ void ggml_hexagon_session::flush_compiled_batch(const ggml_hexagon_compiled_batc
         }
         op_queue->push_compiled(req, dbuf, cb, seq, start_op);
     }
+    record_p1a_batch_stats(req.n_ops, req.n_bufs, req.n_tensors);
 
     uint32_t pace_ap = 0u;
     uint32_t pace_flags = 0u;
@@ -5584,7 +5614,7 @@ static ggml_status hexagon_session_compute_graph(ggml_hexagon_session * sess, gg
 
         if (opt_oppoll == 2 || bw_active) {
             const ggml_hexagon_oppoll_hint & hint = entry_ptr->oppoll_hint;
-            bool graph_poll = hint.poll_decode();
+            bool graph_poll = ggml_hexagon_oppoll_decode_from_hints(hint, bw_hint);
             if (sess->op_batch->n_ops > 0) {
                 // Ops from an earlier graph are still open in this batch; spin only
                 // if both graphs are decode-sized (conservative if either is not).
@@ -5592,7 +5622,9 @@ static ggml_status hexagon_session_compute_graph(ggml_hexagon_session * sess, gg
             }
             sess->poll_decode     = graph_poll;
             sess->open_batch_poll = graph_poll;
-            sess->n_tokens        = hint.have_candidate ? (uint32_t) hint.n_tokens : 0;
+            sess->n_tokens        = bw_hint.have_candidate
+                ? (uint32_t) bw_hint.max_rows
+                : (hint.have_candidate ? (uint32_t) hint.n_tokens : 0);
             HEX_VERBOSE("ggml-hex: oppoll=%d poll_decode=%d bw_decode=%d n_tokens=%d\n",
                         opt_oppoll, sess->poll_decode ? 1 : 0, sess->bw_decode ? 1 : 0, (int) sess->n_tokens);
         }

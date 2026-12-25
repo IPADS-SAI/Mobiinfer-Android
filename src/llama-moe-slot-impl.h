@@ -1143,6 +1143,7 @@ struct llama_moe_slot_runtime::impl {
     static constexpr int32_t k_stage2_max_hit_log_ids = 1024;
     int32_t stage2_max_ids = 0;
     int32_t stage2_n_tables = 0;
+    int32_t stage2_auto_max_rows = 0;
     bool    stage2_step_active = false;
     int32_t stage2_step_n_rows = 0;
     uint64_t stage2_steps_run = 0;
@@ -2018,6 +2019,7 @@ struct llama_moe_slot_runtime::impl {
     void mark_all_stage2_tables_dirty();
     void release_protected_layer_locked();
     void invalidate_dsp_fastpath_layer(layer_state & st);
+    void invalidate_dsp_stage1_preserve_stage2_layer(layer_state & st);
     void invalidate_all_dsp_fastpath();
     bool try_activate_dsp_fastpath_locked(layer_state & st, int layer);
     void init_shared_pf_routes();

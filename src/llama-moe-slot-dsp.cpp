@@ -283,6 +283,24 @@ void llama_moe_slot_runtime::impl::invalidate_dsp_fastpath_layer(layer_state & s
     mark_stage2_table_dirty(st);
 }
 
+void llama_moe_slot_runtime::impl::invalidate_dsp_stage1_preserve_stage2_layer(layer_state & st) {
+    // Single-chunk paging release invalidates Stage-1 (which requires all n_expert
+    // slots resident), but Stage-2 safely maps unbacked/evicted slots to -1
+    // (HTP_MOE_SLOT_MISS) via sync_stage2_slot_table_locked() without dropping
+    // stage2_hot or triggering a 12-15 ms full graph rebuild.
+    bool changed = st.dsp_fastpath_ready.exchange(false, std::memory_order_acq_rel);
+    if (st.full_resident_identity_ready.exchange(false, std::memory_order_acq_rel)) {
+        changed = true;
+    }
+    if (full_resident_identity_active.exchange(false, std::memory_order_acq_rel)) {
+        changed = true;
+    }
+    if (changed) {
+        dsp_fastpath_gen.fetch_add(1, std::memory_order_release);
+    }
+    mark_stage2_table_dirty(st);
+}
+
 void llama_moe_slot_runtime::impl::invalidate_all_dsp_fastpath() {
     bool any = full_resident_identity_active.exchange(false, std::memory_order_acq_rel);
     for (auto & st : layers) {
@@ -889,11 +907,17 @@ ggml_tensor * llama_moe_slot_runtime::layer_dsp_slot_table(int layer, int n_rows
 
 bool llama_moe_slot_runtime::layer_dsp_stage2_eligible(int layer, int n_rows) const {
     if (!pimpl || !pimpl->env.dsp_slot_map_stage2 ||
-        pimpl->decode_window <= 0 || n_rows <= 0 || n_rows > pimpl->window_max_rows ||
+        pimpl->decode_window <= 0 || n_rows <= 0 ||
         !pimpl->was_window.load(std::memory_order_acquire) ||
         pimpl->shared_decode_cache || pimpl->direct_buft || pimpl->matmul_split > 0 ||
         pimpl->stage2_n_tables <= 0 || pimpl->stage2_max_ids <= 0 ||
         layer < 0 || layer >= (int) pimpl->layers.size()) {
+        return false;
+    }
+    const int32_t s2_max_rows = (pimpl->stage2_auto_max_rows > 0)
+        ? std::min(pimpl->window_max_rows, pimpl->stage2_auto_max_rows)
+        : pimpl->window_max_rows;
+    if (n_rows > s2_max_rows) {
         return false;
     }
     const int64_t n_ids = (int64_t) pimpl->model.hparams.n_expert_used * (int64_t) n_rows;
@@ -953,9 +977,15 @@ ggml_tensor * llama_moe_slot_runtime::build_stage2_slot_ids_tensor(
 bool llama_moe_slot_runtime::begin_stage2_step(int n_rows) {
     if (!pimpl || !pimpl->env.dsp_slot_map_stage2 ||
         pimpl->stage2_n_tables <= 0 || pimpl->decode_window <= 0 ||
-        n_rows <= 0 || n_rows > pimpl->window_max_rows ||
+        n_rows <= 0 ||
         !pimpl->was_window.load(std::memory_order_acquire) ||
         pimpl->shared_decode_cache || pimpl->direct_buft || pimpl->matmul_split > 0) {
+        return false;
+    }
+    const int32_t s2_max_rows = (pimpl->stage2_auto_max_rows > 0)
+        ? std::min(pimpl->window_max_rows, pimpl->stage2_auto_max_rows)
+        : pimpl->window_max_rows;
+    if (n_rows > s2_max_rows) {
         return false;
     }
     const int64_t n_ids = (int64_t) pimpl->model.hparams.n_expert_used * (int64_t) n_rows;

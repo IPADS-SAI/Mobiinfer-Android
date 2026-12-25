@@ -69,9 +69,99 @@ static void test_second_device_oom_fail_closed_cleanup() {
           "all layer bindings cleared on partial failure");
 }
 
+static void test_stage2_auto_policy() {
+    using namespace llama_moe;
+
+    // 1. 16 GB Qwen4 chunk-paging (phys_avg=192/256 = 75%, 0 decode_split) -> auto ON, streak=0, max_rows=1
+    {
+        stage2_policy_input in{};
+        in.n_expert       = 256;
+        in.phys_avg_slots = 192;
+        const auto r = resolve_stage2_policy(in);
+        CHECK(r.enabled && r.auto_selected && r.streak == 0 && !r.warm_promote && r.max_rows == 1,
+              "16G 75% auto-enables Stage-2 for single-row decode (streak=0, max_rows=1)");
+    }
+
+    // 2. 12 GB / 16G+mmproj (phys_avg=144/256 = 56.3% < 65%) -> auto OFF (preserves lookahead overlap)
+    {
+        stage2_policy_input in{};
+        in.n_expert       = 256;
+        in.phys_avg_slots = 144;
+        const auto r = resolve_stage2_policy(in);
+        CHECK(!r.enabled && !r.auto_selected && r.max_rows == 0,
+              "12G 56% keeps Stage-2 auto OFF to preserve lookahead overlap");
+    }
+
+    // 3. Low residency (< 50%) -> auto OFF
+    {
+        stage2_policy_input in{};
+        in.n_expert       = 256;
+        in.phys_avg_slots = 96;
+        const auto r = resolve_stage2_policy(in);
+        CHECK(!r.enabled && !r.auto_selected, "low residency (<50%) keeps Stage-2 auto OFF");
+    }
+
+    // 4. DECODE_SPLIT active -> auto OFF even at >= 50% (never competes with Phase A/B overlap)
+    {
+        stage2_policy_input in{};
+        in.n_expert            = 256;
+        in.phys_avg_slots      = 192;
+        in.decode_split_layers = 40;
+        const auto r = resolve_stage2_policy(in);
+        CHECK(!r.enabled && !r.auto_selected, "active DECODE_SPLIT suppresses auto Stage-2");
+    }
+
+    // 5. Full-resident (>= n_expert) -> auto OFF (Stage-1 / FRID owns full resident)
+    {
+        stage2_policy_input in{};
+        in.n_expert       = 256;
+        in.phys_avg_slots = 256;
+        const auto r = resolve_stage2_policy(in);
+        CHECK(!r.enabled && !r.auto_selected, "full-resident keeps Stage-2 auto OFF");
+    }
+
+    // 6. Explicit kill-switch (=0) overrides 16G 75%
+    {
+        stage2_policy_input in{};
+        in.explicit_stage2 = true;
+        in.env_stage2      = false;
+        in.n_expert        = 256;
+        in.phys_avg_slots  = 192;
+        const auto r = resolve_stage2_policy(in);
+        CHECK(!r.enabled && !r.auto_selected, "explicit STAGE2=0 kill-switch overrides auto");
+    }
+
+    // 7. Explicit =1 + custom streak overrides low residency
+    {
+        stage2_policy_input in{};
+        in.explicit_stage2 = true;
+        in.env_stage2      = true;
+        in.explicit_streak = true;
+        in.env_streak      = 4;
+        in.n_expert        = 256;
+        in.phys_avg_slots  = 64;
+        const auto r = resolve_stage2_policy(in);
+        CHECK(r.enabled && !r.auto_selected && r.streak == 4 && r.max_rows == 0,
+              "explicit STAGE2=1 + streak=4 honored regardless of residency (full max_rows=0)");
+    }
+
+    // 8. Explicit streak overrides auto streak on 16G 75%
+    {
+        stage2_policy_input in{};
+        in.explicit_streak = true;
+        in.env_streak      = 3;
+        in.n_expert        = 256;
+        in.phys_avg_slots  = 192;
+        const auto r = resolve_stage2_policy(in);
+        CHECK(r.enabled && r.auto_selected && r.streak == 3,
+              "explicit streak honored alongside auto Stage-2");
+    }
+}
+
 int main() {
     test_single_and_multi_htp_grouping();
     test_second_device_oom_fail_closed_cleanup();
+    test_stage2_auto_policy();
     std::printf("test-moe-dsp-slot-tables: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
