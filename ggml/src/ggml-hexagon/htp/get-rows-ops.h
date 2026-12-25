@@ -16,6 +16,7 @@ enum htp_get_rows_kernel_type {
     HTP_GET_ROWS_KERNEL_EXPAND_ADD,
     HTP_GET_ROWS_KERNEL_TRANSPOSE,
     HTP_GET_ROWS_KERNEL_HEAD_SPLIT_F16,
+    HTP_GET_ROWS_KERNEL_HEAD_SPLIT_Q8_0,
 };
 
 #define HTP_QSA_POOL_MAX_R          16u
@@ -316,9 +317,10 @@ struct htp_get_rows_head_split_vtcm_layout {
     uint32_t m_chunk;
 };
 
-static inline void htp_get_rows_head_split_vtcm_layout_build(
+static inline void htp_get_rows_head_split_vtcm_layout_build_ex(
     struct htp_get_rows_head_split_vtcm_layout * L,
     int src0_type,
+    int dst_type,
     uint32_t D,
     uint32_t H,
     uint32_t total_tasks,
@@ -333,18 +335,24 @@ static inline void htp_get_rows_head_split_vtcm_layout_build(
     const size_t src1_alloc     = (src1_bytes + 255u) & ~255u;
 
     const size_t src0_row_bytes = htp_tensor_get_row_size(src0_type, D * H);
-    const size_t head_bytes     = (size_t) D * sizeof(uint16_t);
+    const size_t head_bytes     = htp_tensor_get_row_size(dst_type, D);
+    const bool   need_dequant   = (src0_type == HTP_TYPE_Q8_0 && dst_type != HTP_TYPE_Q8_0);
+    const bool   raw_q8_out     = (dst_type == HTP_TYPE_Q8_0);
+    const bool   unaligned_head = (head_bytes & 127u) != 0u;
 
     L->m_chunk            = m_chunk;
     L->src1_bytes         = src1_bytes;
-    L->src0_row_padded    = (src0_row_bytes + 127u) & ~127u;
+    // Keep packed Q8_0 rows contiguous in VTCM so sorted runs coalesce into 1D burst DMAs;
+    // +128B tail pad guarantees unaligned HVX tail loads stay strictly within the VTCM slot.
+    L->src0_row_padded    = raw_q8_out ? src0_row_bytes : ((src0_row_bytes + 127u) & ~127u);
     L->src0_slot_bytes    = (((size_t) m_chunk * L->src0_row_padded + 255u) & ~255u)
-                          + (src0_type == HTP_TYPE_Q8_0 ? 128u : 0u);
+                          + ((need_dequant || raw_q8_out) ? 128u : 0u);
     L->src0_bytes_per_hvx = 2u * L->src0_slot_bytes;
-    L->out_head_stride    = ((size_t) m_chunk * head_bytes + 127u) & ~127u;
+    L->out_head_stride    = (((size_t) m_chunk * head_bytes + 127u) & ~127u)
+                          + (unaligned_head ? 128u : 0u);
     L->out_slot_bytes     = ((size_t) H * L->out_head_stride + 255u) & ~255u;
     L->out_bytes_per_hvx  = 2u * L->out_slot_bytes;
-    L->tmp_bytes_per_hvx  = (src0_type == HTP_TYPE_Q8_0)
+    L->tmp_bytes_per_hvx  = need_dequant
                             ? (((size_t) D * H * sizeof(float) + 255u) & ~255u)
                             : 0u;
 
@@ -354,6 +362,18 @@ static inline void htp_get_rows_head_split_vtcm_layout_build(
     VTCM_LAYOUT_ALLOC(off, off_out,  L->out_bytes_per_hvx  * n_hvx);
     VTCM_LAYOUT_ALLOC(off, off_tmp,  L->tmp_bytes_per_hvx  * n_hvx);
     L->total_bytes = off;
+}
+
+static inline void htp_get_rows_head_split_vtcm_layout_build(
+    struct htp_get_rows_head_split_vtcm_layout * L,
+    int src0_type,
+    uint32_t D,
+    uint32_t H,
+    uint32_t total_tasks,
+    int idx_type,
+    uint32_t m_chunk,
+    uint32_t n_hvx) {
+    htp_get_rows_head_split_vtcm_layout_build_ex(L, src0_type, HTP_TYPE_F16, D, H, total_tasks, idx_type, m_chunk, n_hvx);
 }
 
 #if defined(__cplusplus)

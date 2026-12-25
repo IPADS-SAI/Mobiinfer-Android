@@ -2315,6 +2315,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     const bool qsa = mctx_hyb->get_idx() != nullptr && hparams.dsv4_compress_ratios[il] > 0;
 
     ggml_tensor * top_k = qsa ? build_qsa_top_k(mctx_hyb, cur, inp_pos, inp->get_kq_mask(), sections, il) : nullptr;
+    ggml_tensor * tk_cap_tail = nullptr;
     if (top_k != nullptr && capture_qsa_topk &&
         (size_t) il < cparams.qsa_topk_capture.size() && cparams.qsa_topk_capture[il]) {
         ggml_tensor * tk_cap = top_k;
@@ -2323,9 +2324,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
             top_k->ne[1] == n_tokens && top_k->ne[1] > (int64_t) tail_cap) {
             const size_t row0 = (size_t) (top_k->ne[1] - (int64_t) tail_cap);
             tk_cap = ggml_cont(ctx0, ggml_view_2d(ctx0, top_k, top_k->ne[0], (int64_t) tail_cap, top_k->nb[1], row0 * top_k->nb[1]));
+            tk_cap_tail = tk_cap;
         }
+        // Do not expand top_k eagerly before Q/K/V: build_attn_qsa() expands top_k
+        // right before TOP_K_MASK so the block-pick subgraph stays strictly adjacent
+        // for fused HTP_TOP_K_MASK_EMIT_TOPK on captured QSA layers.
         res->t_qsa_topk[il] = tk_cap;
-        ggml_build_forward_expand(gf, tk_cap);
     }
 
     // Qwen3Next uses a single Q projection that outputs query + gate
@@ -2380,6 +2384,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
 
     if (top_k) {
         cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, top_k, kq_scale, il);
+        if (tk_cap_tail != nullptr) {
+            ggml_build_forward_expand(gf, tk_cap_tail);
+        }
     } else {
         cur = build_attn(inp,
                     nullptr, nullptr, nullptr,
