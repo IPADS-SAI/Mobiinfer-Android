@@ -48,8 +48,8 @@ def _make_elf64_aarch64(pt_load_aligns: list[int], *, machine: int = apk_check.E
     return ehdr + bytes(phdrs)
 
 
-def _make_elf32_qdsp6() -> bytes:
-    """Build a minimal valid little-endian ELF32 Hexagon DSP skel."""
+def _make_elf32_qdsp6(isa: int = 0x85) -> bytes:
+    """Build a minimal valid little-endian ELF32 Hexagon DSP skel with ISA e_flags."""
     ehdr_size = 52
     phentsize = 32
     e_ident = bytes([0x7F, ord("E"), ord("L"), ord("F"), 1, 1, 1, 0]) + b"\x00" * 8
@@ -61,7 +61,7 @@ def _make_elf32_qdsp6() -> bytes:
         0,                   # e_entry
         ehdr_size,           # e_phoff
         0,                   # e_shoff
-        0,                   # e_flags
+        isa,                 # e_flags (low byte = Hexagon ISA version)
         ehdr_size,           # e_ehsize
         phentsize,           # e_phentsize
         1,                   # e_phnum
@@ -72,6 +72,16 @@ def _make_elf32_qdsp6() -> bytes:
     # Elf32_Phdr: p_type, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_flags, p_align
     phdr = struct.pack("<IIIIIIII", apk_check.PT_LOAD, 0, 0, 0, 64, 64, 5, 4096)
     return ehdr + phdr
+
+
+def _build_full_release_entries() -> dict[str, bytes]:
+    entries = {
+        f"lib/arm64-v8a/{name}": _make_elf64_aarch64([0x4000, 0x4000])
+        for name in apk_check.RELEASE_HOST_LIBS
+    }
+    for name, isa in apk_check.SKEL_ISA.items():
+        entries[f"lib/arm64-v8a/{name}"] = _make_elf32_qdsp6(isa)
+    return entries
 
 
 def _build_apk(apk_path: Path, entries: dict[str, bytes]) -> Path:
@@ -89,7 +99,7 @@ class ApkPackagingTests(unittest.TestCase):
                 {
                     "lib/arm64-v8a/libmobiinfer.so": _make_elf64_aarch64([0x4000, 0x4000]),
                     "lib/arm64-v8a/libllama.so": _make_elf64_aarch64([0x4000, 0x10000]),
-                    "lib/arm64-v8a/libggml-htp-v85.so": _make_elf32_qdsp6(),
+                    "lib/arm64-v8a/libggml-htp-v85.so": _make_elf32_qdsp6(0x85),
                 },
             )
             errors, stats = apk_check.validate_apk_packaging(apk)
@@ -97,6 +107,56 @@ class ApkPackagingTests(unittest.TestCase):
             self.assertEqual(stats["arm64_so_count"], 2)
             self.assertEqual(stats["dsp_skel_count"], 1)
             self.assertEqual(apk_check.main([str(apk)]), 0)
+
+    def test_full_release_enforces_all_libs_skel_eflags_and_16kb_alignment(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            apk = _build_apk(Path(td) / "release.apk", _build_full_release_entries())
+            errors, stats = apk_check.validate_apk_packaging(apk, full_release=True)
+            self.assertEqual(errors, [])
+            self.assertEqual(stats["arm64_so_count"], len(apk_check.RELEASE_HOST_LIBS))
+            self.assertEqual(stats["dsp_skel_count"], len(apk_check.SKEL_ISA))
+            self.assertEqual(apk_check.main(["--full-release", str(apk)]), 0)
+
+            # 4 KB alignment on any release library must fail --full-release!
+            bad_align = _build_full_release_entries()
+            bad_align["lib/arm64-v8a/libggml-cpu-v86.so"] = _make_elf64_aarch64([0x1000])
+            apk_4k = _build_apk(Path(td) / "release-4k.apk", bad_align)
+            errs_4k, _ = apk_check.validate_apk_packaging(apk_4k, full_release=True)
+            self.assertEqual(len(errs_4k), 1)
+            self.assertIn("libggml-cpu-v86.so", errs_4k[0])
+            self.assertIn("0x1000", errs_4k[0])
+
+            # Mismatched Hexagon e_flags ISA must fail!
+            bad_isa = _build_full_release_entries()
+            bad_isa["lib/arm64-v8a/libggml-htp-img-v81.so"] = _make_elf32_qdsp6(0x73)
+            apk_isa = _build_apk(Path(td) / "release-bad-isa.apk", bad_isa)
+            errs_isa, _ = apk_check.validate_apk_packaging(apk_isa, full_release=True)
+            self.assertEqual(len(errs_isa), 1)
+            self.assertIn("libggml-htp-img-v81.so", errs_isa[0])
+            self.assertIn("0x73", errs_isa[0])
+
+    def test_expect_no_imagegen_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            clean = _build_apk(
+                Path(td) / "clean.apk",
+                {
+                    "lib/arm64-v8a/libmobiinfer.so": _make_elf64_aarch64([0x4000]),
+                    "lib/arm64-v8a/libllama.so": _make_elf64_aarch64([0x4000]),
+                },
+            )
+            errs_clean, _ = apk_check.validate_apk_packaging(clean, expect_no_imagegen=True)
+            self.assertEqual(errs_clean, [])
+
+            dirty = _build_apk(
+                Path(td) / "dirty.apk",
+                {
+                    "lib/arm64-v8a/libmobiinfer.so": _make_elf64_aarch64([0x4000]),
+                    "lib/arm64-v8a/libllama.so": _make_elf64_aarch64([0x4000]),
+                    "lib/arm64-v8a/libimagegen.so": _make_elf64_aarch64([0x4000]),
+                },
+            )
+            errs_dirty, _ = apk_check.validate_apk_packaging(dirty, expect_no_imagegen=True)
+            self.assertTrue(any("unexpected imagegen" in e for e in errs_dirty))
 
     def test_missing_required_libs_fails(self) -> None:
         with tempfile.TemporaryDirectory() as td:
