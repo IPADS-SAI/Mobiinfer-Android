@@ -6412,7 +6412,26 @@ void llama_moe_slot_runtime::process_decode_phase_a(
             pimpl->process_accumulate_pending_runs(state);
         }
         if (lookahead_step && lookahead_pred) {
-            pimpl->process_lookahead_predictions(layer, state, lookahead_pred, eff_pf_depth, n_rows, trace_context);
+            if (plan.kind == llama_moe::decode_split::plan_kind::all_hit &&
+                pimpl->env.decode_split_defer_lookahead) {
+                // Overlap lookahead top-K/arming with HTP0 Phase A on the idle decode_split_driver thread.
+                ds.n_rows        = n_rows;
+                ds.eff_pf_depth  = eff_pf_depth;
+                ds.trace_context = trace_context;
+                pimpl->snapshot_lookahead_pred_for_phase_b(lookahead_pred, ds);
+                auto * pimpl_raw = pimpl.get();
+                if (pimpl->decode_split_driver.start(1, [pimpl_raw, layer, &state, &ds]() {
+                        pimpl_raw->process_lookahead_predictions_from_snapshot(layer, state, ds);
+                    })) {
+                    ds.active         = true;
+                    ds.has_b          = false;
+                    ds.async_launched = true;
+                } else {
+                    pimpl->process_lookahead_predictions_from_snapshot(layer, state, ds);
+                }
+            } else {
+                pimpl->process_lookahead_predictions(layer, state, lookahead_pred, eff_pf_depth, n_rows, trace_context);
+            }
         }
         pimpl->process_record_and_log_layer(layer, state, expert_ids, n_unique, resident_at_lookup,
                                             /*window_mode=*/true, managed, timing);
@@ -6620,6 +6639,22 @@ void llama_moe_slot_runtime::process_decode_phase_b(int layer, ggml_tensor * ids
             }
         }
     });
+
+    if (layer >= 0 && layer < (int) pimpl->layers.size() &&
+        (size_t) layer < pimpl->decode_split_states.size()) {
+        auto & ds_chk = pimpl->decode_split_states[(size_t) layer];
+        if (ds_chk.active && !ds_chk.has_b) {
+            if (ds_chk.async_launched) {
+                pimpl->decode_split_driver.wait();
+                ds_chk.async_launched = false;
+            }
+            ds_chk.active = false;
+            write_all_masked(ids_b);
+            ids_b_committed = true;
+            safe_b_guard.commit();
+            return;
+        }
+    }
 
     if (layer < 0 || layer >= (int) pimpl->layers.size() ||
         (size_t) layer >= pimpl->decode_split_states.size() ||

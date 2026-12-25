@@ -98,7 +98,7 @@ void test_runtime_config_defaults() {
     CHECK(cfg.qwen4_ple_hoist == 1, "default qwen4_ple_hoist");
     CHECK(cfg.q4_target_sync_dir.empty(), "default q4_target_sync_dir");
     CHECK(!cfg.graph_reuse_disable, "default graph_reuse_disable");
-    CHECK(cfg.graph_cache_cap == 8, "default graph_cache_cap");
+    CHECK(cfg.graph_cache_cap == 12, "default graph_cache_cap");
     CHECK(cfg.elastic_compute_ubatch == 0, "default elastic_compute_ubatch");
     CHECK(cfg.long_ctx_ubatch_cap == true, "default long_ctx_ubatch_cap");
     CHECK(!cfg.fw_probe && !cfg.fw_probe_sync && !cfg.dump_inp_embd, "default probes off");
@@ -128,7 +128,7 @@ void test_runtime_config_overrides_and_clamping() {
             {"LLAMA_Q4_TARGET_SYNC_SCOPE",     "3"},
             {"LLAMA_QWEN4_PLE_HOIST",          "2"},
             {"LLAMA_Q4_TARGET_SYNC_DIR",       "/tmp/sync"},
-            {"LLAMA_GRAPH_CACHE_SIZE",         "12"},
+            {"LLAMA_GRAPH_CACHE_SIZE",         "10"},
             {"LLAMA_ELASTIC_COMPUTE_UBATCH",   "256"},
             {"LLAMA_LONG_CTX_UBATCH_CAP",      "0"},
             {"LLAMA_FW_PROBE",                 "1"},
@@ -156,7 +156,7 @@ void test_runtime_config_overrides_and_clamping() {
         CHECK(cfg.q4_target_sync_scope == 3, "override target_sync_scope");
         CHECK(cfg.qwen4_ple_hoist == 2, "override ple_hoist");
         CHECK(cfg.q4_target_sync_dir == "/tmp/sync", "override target_sync_dir");
-        CHECK(!cfg.graph_reuse_disable && cfg.graph_cache_cap == 12, "override graph_cache_cap");
+        CHECK(!cfg.graph_reuse_disable && cfg.graph_cache_cap == 10, "override graph_cache_cap");
         CHECK(cfg.elastic_compute_ubatch == 256, "override elastic_compute_ubatch");
         CHECK(!cfg.long_ctx_ubatch_cap, "override long_ctx_ubatch_cap=0");
         CHECK(cfg.fw_probe && cfg.fw_probe_sync && cfg.dump_inp_embd, "override probes");
@@ -174,7 +174,7 @@ void test_runtime_config_overrides_and_clamping() {
 
         const std::string summary = cfg.format_overrides();
         CHECK(summary.find("qwen4_rs=5") != std::string::npos, "summary includes qwen4_rs");
-        CHECK(summary.find("graph_cache_cap=12") != std::string::npos, "summary includes graph_cache_cap");
+        CHECK(summary.find("graph_cache_cap=10") != std::string::npos, "summary includes graph_cache_cap");
         CHECK(summary.find("elastic_ubatch=256") != std::string::npos, "summary includes elastic_ubatch");
         CHECK(summary.find("kv_offload_force_mode=idle") != std::string::npos, "summary includes force_mode");
     }
@@ -211,7 +211,7 @@ void test_runtime_config_overrides_and_clamping() {
         const auto junk = parse_map({ {"LLAMA_GRAPH_CACHE_SIZE", "xyz"} });
         CHECK(low.graph_cache_cap == 1, "graph_cache_cap clamps low to 1");
         CHECK(high.graph_cache_cap == 16, "graph_cache_cap clamps high to 16");
-        CHECK(junk.graph_cache_cap == 8, "malformed graph_cache_cap keeps default 8");
+        CHECK(junk.graph_cache_cap == 12, "malformed graph_cache_cap keeps default 12");
     }
 }
 
