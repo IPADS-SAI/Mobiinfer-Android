@@ -140,6 +140,7 @@ public:
     void restore(const std::vector<RestoreTurn> & turns);
     void resetPerformanceStats();
     std::array<double, 5> performanceStats() const;
+    std::string lastRequestDiagnosticsJson() const;
     bool contextTruncated() const;
     // Submit a pressure step to the sole context owner (impl->worker) via
     // server_context::wakeup() and wait boundedly for completion. Never touches

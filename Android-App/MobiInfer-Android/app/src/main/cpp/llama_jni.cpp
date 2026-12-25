@@ -589,11 +589,34 @@ static std::atomic<bool>                  g_elastic_resize_enabled{false};
 // Process-wide LRU disk session KV snapshot store shared cleanly with MoeRuntime / server_context.
 static std::mutex                               g_session_kv_snap_mtx;
 static std::string                              g_session_kv_snap_dir;
-static uint64_t                                 g_session_kv_snap_max_bytes   = 2560ULL * 1024ULL * 1024ULL;
-static constexpr size_t                         k_session_kv_snap_max_entries = 8;
-static constexpr uint32_t                       k_session_kv_snap_min_tokens  = 4096;
+static uint64_t                                 g_session_kv_snap_max_bytes   = k_llama_kv_snapshot_default_max_bytes;
+static constexpr size_t                         k_session_kv_snap_max_entries = k_llama_kv_snapshot_default_max_entries;
+static constexpr uint32_t                       k_session_kv_snap_min_tokens  = k_llama_kv_snapshot_default_min_tokens;
 static std::shared_ptr<std::atomic<bool>>       g_session_kv_snap_enabled     = std::make_shared<std::atomic<bool>>(true);
 static std::shared_ptr<llama_kv_snapshot_store> g_session_kv_snap_store;
+
+// Per-turn diagnostic state for Direct-JNI dense path (non-MoeRuntime).
+static int32_t g_dense_diag_prompt_tokens   = 0;
+static int32_t g_dense_diag_cached_tokens   = 0;
+static int32_t g_dense_diag_eval_tokens     = 0;
+static double  g_dense_diag_prefill_ms      = 0.0;
+static double  g_dense_diag_ttft_ms         = 0.0;
+static int64_t g_dense_diag_request_start_us = 0;
+static bool    g_dense_diag_first_tok_seen  = false;
+static bool    g_dense_diag_ctx_shifted     = false;
+static bool    g_dense_diag_has_turn        = false;
+
+static void reset_dense_diagnostics() {
+    g_dense_diag_has_turn         = false;
+    g_dense_diag_ctx_shifted      = false;
+    g_dense_diag_first_tok_seen   = false;
+    g_dense_diag_cached_tokens    = 0;
+    g_dense_diag_eval_tokens      = 0;
+    g_dense_diag_prompt_tokens    = 0;
+    g_dense_diag_prefill_ms       = 0.0;
+    g_dense_diag_ttft_ms          = 0.0;
+    g_dense_diag_request_start_us = 0;
+}
 
 // Effective n_ctx used to create g_context.  Set by prepare(); reads by
 // the few stay-under-context guards scattered through this file.  Kept
@@ -2806,6 +2829,7 @@ Java_com_mobiinfer_demo_LlamaEngine_fullReset(JNIEnv *env, jobject) {
     }
     reset_long_term_states();
     reset_short_term_states();
+    reset_dense_diagnostics();
 
     common_sampler_free(g_sampler);
     g_sampler = nullptr;
@@ -2954,6 +2978,13 @@ Java_com_mobiinfer_demo_LlamaEngine_processUserPrompt(
         cached_token_chars = "<think>\n";
     }
 
+    const int64_t dense_req_start_us = ggml_time_us();
+    const int32_t dense_pos_before   = std::max<int32_t>(0, (int32_t) current_position);
+    g_dense_diag_request_start_us    = dense_req_start_us;
+    g_dense_diag_first_tok_seen      = false;
+    g_dense_diag_ctx_shifted         = false;
+    g_dense_diag_ttft_ms             = 0.0;
+
     if (g_ctx_vision) {
         mtmd_input_text text;
         text.text          = formatted_user_prompt.c_str();
@@ -3007,6 +3038,12 @@ Java_com_mobiinfer_demo_LlamaEngine_processUserPrompt(
         current_position += (int) user_tokens.size();
         generation_start_position = current_position;
     }
+
+    g_dense_diag_cached_tokens = dense_pos_before;
+    g_dense_diag_eval_tokens   = std::max<int32_t>(0, (int32_t) current_position - dense_pos_before);
+    g_dense_diag_prompt_tokens = std::max<int32_t>(0, (int32_t) current_position);
+    g_dense_diag_prefill_ms    = std::max(0.0, (ggml_time_us() - dense_req_start_us) / 1000.0);
+    g_dense_diag_has_turn      = true;
 
     stop_generation_position = current_position + n_predict;
     return 0;
@@ -3515,10 +3552,15 @@ Java_com_mobiinfer_demo_LlamaEngine_generateNextToken(
             g_context_truncated = true;
             return nullptr;
         }
+        g_dense_diag_ctx_shifted = true;
         stop_generation_position -= before - current_position;
     }
 
     const auto new_token_id = common_sampler_sample(g_sampler, g_context, -1);
+    if (!g_dense_diag_first_tok_seen && g_dense_diag_request_start_us > 0) {
+        g_dense_diag_first_tok_seen = true;
+        g_dense_diag_ttft_ms = std::max(0.0, (ggml_time_us() - g_dense_diag_request_start_us) / 1000.0);
+    }
     common_sampler_accept(g_sampler, new_token_id, true);
 
     const bool is_eog = llama_vocab_is_eog(llama_model_get_vocab(g_model), new_token_id);
@@ -3631,7 +3673,7 @@ Java_com_mobiinfer_demo_LlamaEngine_nativeConfigureKvSnapshots(
     }
     const uint64_t clamped_max_bytes = (max_bytes > 0)
         ? (uint64_t) max_bytes
-        : (2560ULL * 1024ULL * 1024ULL);
+        : k_llama_kv_snapshot_default_max_bytes;
 
     bool reopened = false;
     std::shared_ptr<llama_kv_snapshot_store> active_store;
@@ -3664,11 +3706,13 @@ Java_com_mobiinfer_demo_LlamaEngine_nativeConfigureKvSnapshots(
             propagated = true;
         }
     }
-    LOGi("[kv-snapshot] configured: enabled=%d max_mib=%llu reopened=%d propagated=%d",
+    LOGi("[kv-snapshot] configured: enabled=%d max_mib=%llu reopened=%d propagated=%d min_tokens=%u store_open=%d",
          enable_bool ? 1 : 0,
          (unsigned long long) (clamped_max_bytes / (1024ULL * 1024ULL)),
          reopened ? 1 : 0,
-         propagated ? 1 : 0);
+         propagated ? 1 : 0,
+         k_session_kv_snap_min_tokens,
+         active_store ? 1 : 0);
 }
 
 extern "C"
@@ -3677,7 +3721,7 @@ Java_com_mobiinfer_demo_LlamaEngine_nativeGetKvSnapshotStats(
         JNIEnv * env, jobject /*unused*/) {
     jlong values[4] = {
         0,
-        (jlong) (2560ULL * 1024ULL * 1024ULL),
+        (jlong) k_llama_kv_snapshot_default_max_bytes,
         0,
         (jlong) k_session_kv_snap_max_entries
     };
@@ -3762,6 +3806,83 @@ Java_com_mobiinfer_demo_LlamaEngine_nativeClearKvSnapshots(
     }
     LOGi("[kv-snapshot] cleared session snapshots + %zu sysprompt kvsnap file(s)", sys_removed);
     return JNI_TRUE;
+}
+
+extern "C"
+JNIEXPORT jstring JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_nativeReadLastRequestDiagnostics(
+        JNIEnv *env, jobject) {
+    {
+        std::lock_guard<std::mutex> lock(g_moe_runtime_mtx);
+        if (g_moe_runtime) {
+            try {
+                const std::string payload = g_moe_runtime->lastRequestDiagnosticsJson();
+                return env->NewStringUTF(payload.c_str());
+            } catch (const std::exception & e) {
+                LOGw("nativeReadLastRequestDiagnostics: MoE runtime error: %s", e.what());
+                return env->NewStringUTF("{}");
+            }
+        }
+    }
+    if (!g_context || !g_dense_diag_has_turn) {
+        return env->NewStringUTF("{}");
+    }
+    const auto perf = llama_perf_context(g_context);
+    const double prefill_ms = perf.t_p_eval_ms > 0.0 ? perf.t_p_eval_ms : g_dense_diag_prefill_ms;
+    const double decode_ms  = perf.t_eval_ms >= 0.0 ? perf.t_eval_ms : 0.0;
+    const int32_t eval_tok  = g_dense_diag_eval_tokens > 0
+        ? g_dense_diag_eval_tokens
+        : std::max<int32_t>(0, perf.n_p_eval);
+    const int32_t cached_tok = std::max<int32_t>(0, g_dense_diag_cached_tokens);
+    const int32_t total_tok  = std::max<int32_t>(g_dense_diag_prompt_tokens, cached_tok + eval_tok);
+    const char * overflow = g_context_truncated
+        ? "context_limit_truncated"
+        : (g_dense_diag_ctx_shifted ? "context_shifted" : "none");
+    const auto pstats = llama_context_get_pressure_stats(g_context);
+    const char * offload_mode =
+        pstats.kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_IDLE_EVICT ? "idle_evict" :
+        (pstats.kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_STREAMING ? "streaming" : "resident");
+    const nlohmann::ordered_json j = {
+        {"prompt_tokens_total",    total_tok},
+        {"cached_tokens",          cached_tok},
+        {"eval_tokens",            eval_tok},
+        {"predicted_tokens",       std::max<int32_t>(0, perf.n_eval)},
+        {"prefill_ms",             prefill_ms},
+        {"prompt_eval_ms",         prefill_ms},
+        {"snapshot_restore_ms",    0.0},
+        {"snapshot_save_ms",       0.0},
+        {"ttft_ms",                g_dense_diag_ttft_ms > 0.0 ? g_dense_diag_ttft_ms : prefill_ms},
+        {"decode_ms",              decode_ms},
+        {"vision_encode_ms",       0.0},
+        {"prefix_cache_source",    cached_tok > 0 ? "ram_slot" : "none"},
+        {"kv_used_tokens",         std::max<int32_t>(0, (int32_t) current_position)},
+        {"kv_capacity_tokens",     std::max<int32_t>(0, g_n_ctx)},
+        {"kv_overflow",            overflow},
+        {"kv_offload_mode",        offload_mode},
+        {"cache_prompt_requested", true},
+        {"slot_kv_reused",         cached_tok > 0},
+        {"slot_reset_forced",      false},
+        {"slot_reset_reason",      "none"},
+        {"kv_snapshot", {
+            {"enabled",         g_session_kv_snap_enabled && g_session_kv_snap_enabled->load(std::memory_order_acquire)},
+            {"propagated",      false},
+            {"min_tokens",      k_session_kv_snap_min_tokens},
+            {"restore_status",  "skip_unattached"},
+            {"restored_tokens", 0},
+            {"restore_ms",      0.0},
+            {"save_status",     "skip_unattached"},
+            {"saved_tokens",    0},
+            {"save_ms",         0.0},
+            {"invalidation",    "none"},
+            {"store_hits",      0},
+            {"store_misses",    0},
+            {"store_saves",     0},
+            {"store_evictions", 0},
+            {"store_corrupt",   0},
+        }},
+    };
+    const std::string payload = j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+    return env->NewStringUTF(payload.c_str());
 }
 
 extern "C"
@@ -3872,6 +3993,7 @@ static void unload_native_state() {
     }
     reset_long_term_states();
     reset_short_term_states();
+    reset_dense_diagnostics();
 
     if (g_ctx_vision) {
         mtmd_free(g_ctx_vision);

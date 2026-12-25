@@ -17,14 +17,15 @@ struct server_context_impl; // private implementation
 class llama_kv_snapshot_store;
 
 struct server_kv_snapshot_stats {
-    uint64_t total_bytes = 0;
-    uint64_t max_bytes   = 0;
-    size_t   entry_count = 0;
-    size_t   max_entries = 0;
-    uint64_t hits        = 0;
-    uint64_t misses      = 0;
-    uint64_t saves       = 0;
-    uint64_t evictions   = 0;
+    uint64_t total_bytes     = 0;
+    uint64_t max_bytes       = 0;
+    size_t   entry_count     = 0;
+    size_t   max_entries     = 0;
+    uint64_t hits            = 0;
+    uint64_t misses          = 0;
+    uint64_t saves           = 0;
+    uint64_t evictions       = 0;
+    uint64_t corrupt_removed = 0;
 };
 
 struct server_context_meta {
@@ -170,6 +171,16 @@ struct server_context {
     void set_kv_snapshot_enabled(bool enabled);
     server_kv_snapshot_stats get_kv_snapshot_stats() const;
     void clear_kv_snapshots();
+
+    // Optional lightweight log sink for cold-boundary `[kv-snapshot]` events so
+    // embedded runtimes (e.g. Android) can mirror them into logcat without
+    // forwarding noisy per-batch common_log traffic. Pass nullptr to clear.
+    using kv_diag_log_cb_t = std::function<void(const char * line)>;
+    void set_kv_diag_log_cb(kv_diag_log_cb_t cb);
+
+    // Thread-safe snapshot of the most recently completed (or context-overflow
+    // rejected) request's structured prefill & KV reuse diagnostics.
+    result_mobi_diagnostics get_last_request_diagnostics() const;
 };
 
 
