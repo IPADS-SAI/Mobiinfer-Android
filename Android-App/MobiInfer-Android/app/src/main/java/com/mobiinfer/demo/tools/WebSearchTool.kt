@@ -119,8 +119,8 @@ class ConfigurableWebSearchProvider(
 ) : WebSearchProvider {
 
     companion object {
-        private const val MAX_TITLE_CHARS: Int = 200
-        private const val MAX_SNIPPET_CHARS: Int = 600
+        internal const val MAX_TITLE_CHARS: Int = 200
+        internal const val MAX_SNIPPET_CHARS: Int = 600
         private val HEX_UPPER: CharArray = "0123456789ABCDEF".toCharArray()
 
         /**
@@ -476,6 +476,20 @@ class WebSearchTool(
         private val JSON_CONTENT_TYPES: Set<String> = setOf("application/json")
 
         /**
+         * Header names that are either non-secret or automatically stripped by
+         * [SafeHttpClient] on cross-origin redirects. Any request carrying a
+         * header outside this set (e.g. `X-Subscription-Token`, `X-Api-Key`)
+         * unconditionally forces `maxRedirects = 0`.
+         */
+        private val REDIRECT_SAFE_OR_STRIPPED_HEADERS: Set<String> = setOf(
+            "accept",
+            "content-type",
+            "authorization",
+            "proxy-authorization",
+            "cookie",
+        )
+
+        /**
          * Sanitizes a search query: replaces ASCII whitespace (`\t`, `\r`, `\n`)
          * with spaces, strips all other ASCII control and Unicode BiDi
          * override/isolate characters, collapses runs of spaces, trims, and
@@ -683,7 +697,14 @@ class WebSearchTool(
                 } else {
                     baseCfg.totalBudgetMs
                 }
-                val effectiveRedirects = minOf(baseCfg.maxRedirects, config.maxRedirects)
+                val hasCustomRedirectUnsafeHeader = prepared.headers.keys.any { key ->
+                    key.lowercase(Locale.ROOT) !in REDIRECT_SAFE_OR_STRIPPED_HEADERS
+                }
+                val effectiveRedirects = if (hasCustomRedirectUnsafeHeader) {
+                    0
+                } else {
+                    minOf(baseCfg.maxRedirects, config.maxRedirects)
+                }
                 val httpResult = httpClient.request(
                     url = prepared.url,
                     method = prepared.method,
@@ -773,20 +794,28 @@ class WebSearchTool(
                 errorCode = SearchErrorCode.INVALID_RESPONSE,
             )
 
-        // Defense-in-depth URL & host validation and deduplication for custom providers too.
+        // Defense-in-depth URL, host, title, and snippet normalization + deduplication
+        // for both built-in and custom WebSearchProvider implementations.
         val validItems = LinkedHashMap<String, WebSearchResultItem>()
         for (item in rawItems) {
             if (validItems.size >= maxResults) break
             val cleanUrl = item.url.trim()
             val normalizedHost = ToolOrchestrator.extractNormalizedHostFromUrl(cleanUrl) ?: continue
-            val cleanTitle = item.title?.trim()?.takeIf { it.isNotEmpty() }
+            val cleanTitle = ConfigurableWebSearchProvider.normalizeFieldText(
+                item.title,
+                ConfigurableWebSearchProvider.MAX_TITLE_CHARS,
+            ).takeIf { it.isNotEmpty() }
+            val cleanSnippet = ConfigurableWebSearchProvider.normalizeFieldText(
+                item.snippet,
+                ConfigurableWebSearchProvider.MAX_SNIPPET_CHARS,
+            )
             val existing = validItems[cleanUrl]
             if (existing == null) {
                 validItems[cleanUrl] = WebSearchResultItem(
                     title = cleanTitle,
                     url = cleanUrl,
                     host = normalizedHost,
-                    snippet = item.snippet,
+                    snippet = cleanSnippet,
                 )
             } else if (existing.title == null && cleanTitle != null) {
                 validItems[cleanUrl] = existing.copy(title = cleanTitle)

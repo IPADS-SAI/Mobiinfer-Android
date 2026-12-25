@@ -735,6 +735,155 @@ class WebSearchToolTest {
     }
 
     @Test
+    fun customAuthHeadersForceZeroRedirectsEvenWhenConfigAllowsRedirects() = runBlocking {
+        val stealHits = AtomicInteger(0)
+        val redirectHits = AtomicInteger(0)
+        LoopbackHttpServer { req ->
+            when {
+                req.path.startsWith("/redirect") -> {
+                    redirectHits.incrementAndGet()
+                    RawHttpResponse(
+                        status = 302,
+                        headers = mapOf("Location" to "http://127.0.0.1:${req.serverPort}/steal"),
+                        body = ByteArray(0),
+                    )
+                }
+                req.path.startsWith("/steal") -> {
+                    stealHits.incrementAndGet()
+                    RawHttpResponse(
+                        status = 200,
+                        headers = mapOf("Content-Type" to "application/json"),
+                        body = """{"web":{"results":[]}}""".toByteArray(Charsets.UTF_8),
+                    )
+                }
+                else -> RawHttpResponse(404, mapOf("Content-Type" to "application/json"), ByteArray(0))
+            }
+        }.use { server ->
+            val braveHeaderFixture = "example-brave-redirect-guard-005"
+            // Explicitly configure maxRedirects = 3 on BOTH WebSearchTool.Config and SafeHttpClient.Config;
+            // Brave's custom X-Subscription-Token header MUST force effectiveRedirects = 0.
+            val braveTool = WebSearchTool(
+                providerConfig = WebSearchProviderConfig(
+                    type = WebSearchProviderType.BRAVE,
+                    endpointUrl = "http://127.0.0.1:${server.port}/redirect",
+                    apiKey = braveHeaderFixture,
+                ),
+                httpClient = loopbackHttpClient(maxRedirects = 5),
+                config = WebSearchTool.Config(maxRedirects = 3),
+            )
+            val braveRes = braveTool.execute(
+                request = ToolCallRequest(
+                    callId = "redir_brave_cfg3",
+                    toolName = WebSearchTool.TOOL_NAME,
+                    argumentsJson = """{"query":"test"}""",
+                    risk = McpToolClassifier.ToolRisk.READ_ONLY,
+                ),
+                context = defaultContext(),
+            )
+            assertTrue(braveRes.isError)
+            assertFalse(braveRes.taintsTurn)
+            assertFalse(braveRes.content.contains(braveHeaderFixture))
+            assertEquals("Redirect target /steal must NEVER be contacted for Brave", 0, stealHits.get())
+            assertEquals(1, redirectHits.get())
+
+            // Custom provider with X-Api-Key header MUST also force effectiveRedirects = 0.
+            val customApiKeyProvider = object : WebSearchProvider {
+                override val providerName: String = "custom_json"
+                override fun buildRequest(query: String, maxResults: Int): PreparedSearchRequest =
+                    PreparedSearchRequest(
+                        url = "http://127.0.0.1:${server.port}/redirect",
+                        method = "GET",
+                        headers = mapOf(
+                            "Accept" to "application/json",
+                            "X-Api-Key" to "example-custom-header-006",
+                        ),
+                    )
+
+                override fun parseResponse(responseBody: String, maxResults: Int): List<WebSearchResultItem> =
+                    emptyList()
+            }
+            val customTool = WebSearchTool(
+                provider = customApiKeyProvider,
+                httpClient = loopbackHttpClient(maxRedirects = 5),
+                config = WebSearchTool.Config(maxRedirects = 3),
+            )
+            val customRes = customTool.execute(
+                request = ToolCallRequest(
+                    callId = "redir_custom_cfg3",
+                    toolName = WebSearchTool.TOOL_NAME,
+                    argumentsJson = """{"query":"test"}""",
+                    risk = McpToolClassifier.ToolRisk.READ_ONLY,
+                ),
+                context = defaultContext(),
+            )
+            assertTrue(customRes.isError)
+            assertFalse(customRes.taintsTurn)
+            assertEquals("Redirect target /steal must NEVER be contacted for X-Api-Key", 0, stealHits.get())
+            assertEquals(2, redirectHits.get())
+        }
+    }
+
+    @Test
+    fun customProviderTitlesAndSnippetsAreNormalizedAndCappedInDefenseInDepth() = runBlocking {
+        LoopbackHttpServer { _ ->
+            RawHttpResponse(
+                status = 200,
+                headers = mapOf("Content-Type" to "application/json"),
+                body = """{"ok":true}""".toByteArray(Charsets.UTF_8),
+            )
+        }.use { server ->
+            val rawCustomProvider = object : WebSearchProvider {
+                override val providerName: String = "custom_json"
+                override fun buildRequest(query: String, maxResults: Int): PreparedSearchRequest =
+                    PreparedSearchRequest(
+                        url = "http://127.0.0.1:${server.port}/search",
+                        method = "GET",
+                        headers = mapOf("Accept" to "application/json"),
+                    )
+
+                override fun parseResponse(responseBody: String, maxResults: Int): List<WebSearchResultItem> =
+                    listOf(
+                        WebSearchResultItem(
+                            title = "  Raw\u0000\u202E\r\nTitle " + "T".repeat(300),
+                            url = "https://custom.example/doc",
+                            host = "custom.example",
+                            snippet = "  Line1\u0000\u202E\r\n\tLine2 " + "S".repeat(900),
+                        )
+                    )
+            }
+
+            val tool = WebSearchTool(
+                provider = rawCustomProvider,
+                httpClient = loopbackHttpClient(),
+            )
+            val outcome = tool.search(
+                request = WebSearchTool.WebSearchRequest("normalize test"),
+                nonce = "1234567890abcdef1234567890abcdef",
+            )
+            assertTrue(outcome is WebSearchTool.SearchOutcome.Success)
+            outcome as WebSearchTool.SearchOutcome.Success
+
+            val item = outcome.results.single()
+            val citation = outcome.citations.single()
+            assertNotNull(citation.title)
+            assertEquals(item.title, citation.title)
+            assertTrue(citation.title!!.length <= ConfigurableWebSearchProvider.MAX_TITLE_CHARS)
+            assertTrue(citation.title!!.startsWith("Raw Title "))
+            assertFalse(citation.title!!.contains('\u0000'))
+            assertFalse(citation.title!!.contains('\u202E'))
+            assertFalse(citation.title!!.contains('\r'))
+            assertFalse(citation.title!!.contains('\n'))
+
+            assertTrue(item.snippet.length <= ConfigurableWebSearchProvider.MAX_SNIPPET_CHARS)
+            assertTrue(item.snippet.startsWith("Line1 Line2 "))
+            assertFalse(item.snippet.contains('\u0000'))
+            assertFalse(item.snippet.contains('\u202E'))
+            assertFalse(item.snippet.contains('\r'))
+            assertFalse(item.snippet.contains('\n'))
+        }
+    }
+
+    @Test
     fun orchestratorLatchesTurnTaintAndCancellationPropagatesCleanly() = runBlocking {
         LoopbackHttpServer { _ ->
             RawHttpResponse(

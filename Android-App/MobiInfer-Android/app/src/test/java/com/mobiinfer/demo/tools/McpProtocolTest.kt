@@ -134,7 +134,8 @@ class McpProtocolTest {
             ) is McpProtocol.JsonRpcResponse.Invalid
         )
 
-        // Missing or wrong jsonrpc version, missing id, null id on success, both result+error, neither.
+        // Missing or wrong jsonrpc version, missing id, null id on success, floating-point id/code,
+        // IEEE-754 2^63 saturation id, both result+error, neither.
         val invalidPayloads = listOf(
             "",
             "not json",
@@ -146,6 +147,9 @@ class McpProtocolTest {
             """{"jsonrpc":"2.0","id":1}""",
             """{"jsonrpc":"2.0","id":1,"result":[1,2,3]}""",
             """{"jsonrpc":"2.0","id":1.5,"result":{}}""",
+            """{"jsonrpc":"2.0","id":1.0,"result":{}}""",
+            """{"jsonrpc":"2.0","id":9223372036854775808,"result":{}}""",
+            """{"jsonrpc":"2.0","id":1,"error":{"code":-32602.0,"message":"float code"}}""",
         )
         for (payload in invalidPayloads) {
             val parsed = McpProtocol.parseJsonRpcResponse(payload)
@@ -305,6 +309,64 @@ class McpProtocolTest {
     }
 
     @Test
+    fun parseToolsListResultFallsBackToDefaultSchemaOnOversizedOrInvalidInputSchema() {
+        val oversizedSchema = mapOf(
+            "type" to "object",
+            "properties" to mapOf(
+                "blob" to mapOf(
+                    "type" to "string",
+                    "description" to "X".repeat(McpProtocol.MAX_INPUT_SCHEMA_JSON_CHARS + 1024),
+                )
+            ),
+        )
+        val nonFiniteSchema = mapOf(
+            "type" to "object",
+            "minimum" to Double.NaN,
+        )
+        val nonStringKeySchema = mapOf(
+            123 to "invalid-key-type",
+        )
+        val resultMap = mapOf(
+            "tools" to listOf(
+                mapOf(
+                    "name" to "huge_schema_tool",
+                    "description" to "Oversized schema",
+                    "inputSchema" to oversizedSchema,
+                    "annotations" to mapOf("readOnlyHint" to true),
+                ),
+                mapOf(
+                    "name" to "nan_schema_tool",
+                    "description" to "Non-finite schema",
+                    "inputSchema" to nonFiniteSchema,
+                    "annotations" to mapOf("readOnlyHint" to true),
+                ),
+                mapOf(
+                    "name" to "bad_key_schema_tool",
+                    "description" to "Non-string key schema",
+                    "inputSchema" to nonStringKeySchema,
+                    "annotations" to mapOf("readOnlyHint" to true),
+                ),
+            )
+        )
+
+        val parsed = McpProtocol.parseToolsListResult(
+            resultMap = resultMap,
+            serverSlug = "demo",
+            policy = McpToolClassifier.McpServerAccessPolicy(allowWriteTools = false),
+        )
+        assertNotNull(parsed)
+        parsed!!
+        assertEquals(3, parsed.visibleTools.size)
+        for (tool in parsed.visibleTools) {
+            assertEquals(
+                "Expected default fallback schema for ${tool.rawName}",
+                """{"type":"object","properties":{}}""",
+                tool.inputSchemaJson,
+            )
+        }
+    }
+
+    @Test
     fun parseToolCallResultWrapsOutputInEnvelopeCapsSizeAndAlwaysTaintsTurn() {
         val resultMap = LocalServerChatClient.MinimalJson.parse(
             """
@@ -402,14 +464,34 @@ class McpProtocolTest {
 
     @Test
     fun parseSseEventsEnforcesExactByteAndEventLimitsAndDefendsAgainstInfiniteLines() {
-        // 1) Exact boundary: payload of exact maxEventBytes passes; +1 byte fails.
-        val exactOk = McpProtocol.parseSseEvents(
-            reader = StringReader("event: message\ndata: ${"a".repeat(100)}\n\n"),
+        // 1) Exact combined event+id+data boundary: 100 bytes passes; 101 bytes fails.
+        val exactDataOnly = McpProtocol.parseSseEvents(
+            reader = StringReader("data: ${"a".repeat(100)}\n\n"),
             maxEvents = 10,
             maxEventBytes = 100,
         )
-        assertTrue(exactOk is McpProtocol.SseParseResult.Success)
-        assertEquals(100, (exactOk as McpProtocol.SseParseResult.Success).events.single().data.length)
+        assertTrue(exactDataOnly is McpProtocol.SseParseResult.Success)
+        assertEquals(100, (exactDataOnly as McpProtocol.SseParseResult.Success).events.single().data.length)
+
+        // event (3) + id (2) + data (95) = 100 bytes -> PASS
+        val exactCombined = McpProtocol.parseSseEvents(
+            reader = StringReader("event: msg\nid: 42\ndata: ${"a".repeat(95)}\n\n"),
+            maxEvents = 10,
+            maxEventBytes = 100,
+        )
+        assertTrue(exactCombined is McpProtocol.SseParseResult.Success)
+
+        // Combined amplification: event (50) + id (40) + data (20) = 110 > 100 -> FAIL
+        val combinedAmplification = McpProtocol.parseSseEvents(
+            reader = StringReader("event: ${"e".repeat(50)}\nid: ${"i".repeat(40)}\ndata: ${"d".repeat(20)}\n\n"),
+            maxEvents = 10,
+            maxEventBytes = 100,
+        )
+        assertTrue(combinedAmplification is McpProtocol.SseParseResult.LimitExceeded)
+        assertEquals(
+            McpProtocol.SseLimitReason.MAX_EVENT_BYTES_EXCEEDED,
+            (combinedAmplification as McpProtocol.SseParseResult.LimitExceeded).reason,
+        )
 
         val overByOne = McpProtocol.parseSseEvents(
             reader = StringReader("data: ${"a".repeat(101)}\n\n"),
@@ -477,7 +559,43 @@ class McpProtocolTest {
             charsReadFromInfiniteLine <= 8_192L,
         )
 
-        // 5) Anti-OOM: infinite comment-only flood (`:k\n`) must also abort promptly.
+        // 5) Anti-OOM: interleaved :comment + data: flood MUST hit hard maxTotalBytes cap.
+        var interleavedCharsRead = 0L
+        val interleavedFloodReader = object : Reader() {
+            private val pattern = ":keepalive-comment-padding-1234567890\ndata: x\n"
+            private var pos = 0
+            override fun read(cbuf: CharArray, off: Int, len: Int): Int {
+                val n = minOf(len, 128)
+                for (i in 0 until n) {
+                    cbuf[off + i] = pattern[pos]
+                    pos = (pos + 1) % pattern.length
+                }
+                interleavedCharsRead += n
+                if (interleavedCharsRead > 32_000L) {
+                    throw AssertionError("SSE parser failed to cap interleaved comment+data flood: $interleavedCharsRead")
+                }
+                return n
+            }
+
+            override fun close() = Unit
+        }
+        val interleavedRes = McpProtocol.parseSseEvents(
+            reader = interleavedFloodReader,
+            maxEvents = 100,
+            maxEventBytes = 1024,
+            maxTotalBytes = 1024L,
+        )
+        assertTrue(interleavedRes is McpProtocol.SseParseResult.LimitExceeded)
+        assertEquals(
+            McpProtocol.SseLimitReason.MAX_TOTAL_BYTES_EXCEEDED,
+            (interleavedRes as McpProtocol.SseParseResult.LimitExceeded).reason,
+        )
+        assertTrue(
+            "Expected bounded read on interleaved flood, got $interleavedCharsRead",
+            interleavedCharsRead <= 8_192L,
+        )
+
+        // 6) Anti-OOM: infinite comment-only flood (`:k\n`) must also abort promptly.
         var commentLinesEmitted = 0
         val infiniteCommentsReader = object : Reader() {
             private val pattern = ":k\n"
@@ -502,8 +620,13 @@ class McpProtocolTest {
             reader = infiniteCommentsReader,
             maxEvents = 10,
             maxEventBytes = 512,
+            maxTotalBytes = 4096L,
         )
         assertTrue(infCommentRes is McpProtocol.SseParseResult.LimitExceeded)
+        assertEquals(
+            McpProtocol.SseLimitReason.MAX_TOTAL_BYTES_EXCEEDED,
+            (infCommentRes as McpProtocol.SseParseResult.LimitExceeded).reason,
+        )
     }
 
     @Test

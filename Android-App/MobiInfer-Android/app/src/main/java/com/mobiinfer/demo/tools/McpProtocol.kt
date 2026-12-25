@@ -43,8 +43,10 @@ object McpProtocol {
     const val DEFAULT_MAX_TOOL_OUTPUT_CHARS: Int = UntrustedContentEnvelope.DEFAULT_MAX_CHARS
     const val DEFAULT_MAX_SSE_EVENTS: Int = 256
     const val DEFAULT_MAX_SSE_EVENT_BYTES: Int = 1 * 1024 * 1024
+    const val DEFAULT_MAX_SSE_TOTAL_BYTES: Long = 4L * 1024L * 1024L
     const val MAX_ERROR_MESSAGE_CHARS: Int = 256
     const val MAX_TOOL_DESCRIPTION_CHARS: Int = 1_000
+    const val MAX_INPUT_SCHEMA_JSON_CHARS: Int = 16_384
     const val MAX_TOOLS_PER_LIST: Int = 256
 
     private const val MAX_JSON_SERIALIZE_DEPTH: Int = 64
@@ -120,6 +122,7 @@ object McpProtocol {
     enum class SseLimitReason {
         MAX_EVENTS_EXCEEDED,
         MAX_EVENT_BYTES_EXCEEDED,
+        MAX_TOTAL_BYTES_EXCEEDED,
     }
 
     sealed class SseParseResult {
@@ -307,13 +310,6 @@ object McpProtocol {
             is String -> rawId
             is Long -> rawId
             is Int -> rawId.toLong()
-            is Double -> {
-                if (rawId.isFinite() && rawId == rawId.toLong().toDouble()) {
-                    rawId.toLong()
-                } else {
-                    return JsonRpcResponse.Invalid("JSON-RPC id must be a string, integer, or null")
-                }
-            }
             else -> return JsonRpcResponse.Invalid("JSON-RPC id must be a string, integer, or null")
         }
 
@@ -413,11 +409,7 @@ object McpProtocol {
             ).text.trim()
 
             val schemaMap = toolObj["inputSchema"] as? Map<*, *>
-            val inputSchemaJson = if (schemaMap != null) {
-                toJson(schemaMap)
-            } else {
-                DEFAULT_INPUT_SCHEMA_JSON
-            }
+            val inputSchemaJson = serializeInputSchemaOrDefault(schemaMap)
 
             visibleByNamespaced[namespacedName] = McpToolDescriptor(
                 serverSlug = serverSlug,
@@ -533,18 +525,24 @@ object McpProtocol {
      * - Concatenates multi-line `data:` fields with `\n`, parses `event:`,
      *   `id:`, and `retry:`, and ignores `:comment` keepalive lines.
      * - Reads through a fixed-size character buffer (never calling unbounded
-     *   `BufferedReader.readLine()`), immediately returning
-     *   [SseParseResult.LimitExceeded] if any single line, accumulated event
-     *   payload, or event count exceeds [maxEventBytes] / [maxEvents].
+     *   `BufferedReader.readLine()`), enforcing:
+     *   1. Combined `event:` + `id:` + `data:` UTF-8 byte cap (`maxEventBytes`),
+     *   2. Per-line raw byte cap (`maxEventBytes + 64`),
+     *   3. Dispatched event count cap (`maxEvents`), and
+     *   4. Hard total stream byte cap (`maxTotalBytes`) across ALL bytes read
+     *      (including comments, blank lines, and non-data fields) to block
+     *      interleaved comment/data DoS floods.
      */
     @Throws(IOException::class)
     fun parseSseEvents(
         reader: Reader,
         maxEvents: Int = DEFAULT_MAX_SSE_EVENTS,
         maxEventBytes: Int = DEFAULT_MAX_SSE_EVENT_BYTES,
+        maxTotalBytes: Long = DEFAULT_MAX_SSE_TOTAL_BYTES,
     ): SseParseResult {
         require(maxEvents >= 1) { "maxEvents must be >= 1, got $maxEvents" }
         require(maxEventBytes >= 1) { "maxEventBytes must be >= 1, got $maxEventBytes" }
+        require(maxTotalBytes >= 1L) { "maxTotalBytes must be >= 1, got $maxTotalBytes" }
 
         val maxRawLineBytes = (maxEventBytes.toLong() + SSE_LINE_HEADER_HEADROOM_BYTES.toLong())
             .coerceAtMost(Int.MAX_VALUE.toLong())
@@ -554,12 +552,15 @@ object McpProtocol {
         val chunk = CharArray(SSE_READ_CHUNK_CHARS)
         val lineBuf = StringBuilder(256)
         var lineUtf8Bytes = 0
+        var totalStreamBytes = 0L
         var prevWasCr = false
         var sawFirstChar = false
         var pendingHighSurrogate = false
 
         var currentEventType: String? = null
+        var currentEventTypeBytes = 0
         var currentEventId: String? = null
+        var currentEventIdBytes = 0
         var lastEventId: String? = null
         var currentRetryMs: Long? = null
         val dataBuf = StringBuilder(256)
@@ -569,7 +570,9 @@ object McpProtocol {
 
         fun resetEventState() {
             currentEventType = null
+            currentEventTypeBytes = 0
             currentEventId = null
+            currentEventIdBytes = 0
             currentRetryMs = null
             dataBuf.setLength(0)
             dataUtf8Bytes = 0
@@ -579,7 +582,9 @@ object McpProtocol {
         fun dispatchEventIfPresent(): SseLimitReason? {
             if (!hasData) {
                 currentEventType = null
+                currentEventTypeBytes = 0
                 currentEventId = null
+                currentEventIdBytes = 0
                 currentRetryMs = null
                 return null
             }
@@ -641,26 +646,35 @@ object McpProtocol {
                 "data" -> {
                     val valueBytes = utf8ByteLength(value)
                     val newlineBytes = if (hasData) 1 else 0
-                    if (dataUtf8Bytes.toLong() + newlineBytes.toLong() + valueBytes.toLong() > maxEventBytes.toLong()) {
+                    val nextDataBytes = dataUtf8Bytes.toLong() + newlineBytes.toLong() + valueBytes.toLong()
+                    val combinedEventBytes = currentEventTypeBytes.toLong() +
+                        currentEventIdBytes.toLong() +
+                        nextDataBytes
+                    if (combinedEventBytes > maxEventBytes.toLong()) {
                         return SseLimitReason.MAX_EVENT_BYTES_EXCEEDED
                     }
                     if (hasData) {
                         dataBuf.append('\n')
                     }
                     dataBuf.append(value)
-                    dataUtf8Bytes += newlineBytes + valueBytes
+                    dataUtf8Bytes = nextDataBytes.toInt()
                     hasData = true
                     consecutiveNoDataLines = 0
                 }
 
                 "event" -> {
                     consecutiveNoDataLines++
+                    val valueBytes = utf8ByteLength(value)
+                    val combinedEventBytes = valueBytes.toLong() +
+                        currentEventIdBytes.toLong() +
+                        dataUtf8Bytes.toLong()
                     if (consecutiveNoDataLines > MAX_CONSECUTIVE_EMPTY_OR_COMMENT_LINES ||
-                        utf8ByteLength(value) > maxEventBytes
+                        combinedEventBytes > maxEventBytes.toLong()
                     ) {
                         return SseLimitReason.MAX_EVENT_BYTES_EXCEEDED
                     }
                     currentEventType = value
+                    currentEventTypeBytes = valueBytes
                 }
 
                 "id" -> {
@@ -669,10 +683,15 @@ object McpProtocol {
                         return SseLimitReason.MAX_EVENT_BYTES_EXCEEDED
                     }
                     if (!value.contains('\u0000')) {
-                        if (utf8ByteLength(value) > maxEventBytes) {
+                        val valueBytes = utf8ByteLength(value)
+                        val combinedEventBytes = currentEventTypeBytes.toLong() +
+                            valueBytes.toLong() +
+                            dataUtf8Bytes.toLong()
+                        if (combinedEventBytes > maxEventBytes.toLong()) {
                             return SseLimitReason.MAX_EVENT_BYTES_EXCEEDED
                         }
                         currentEventId = value
+                        currentEventIdBytes = valueBytes
                         lastEventId = value
                     }
                 }
@@ -703,6 +722,29 @@ object McpProtocol {
             var i = 0
             while (i < readCount) {
                 val ch = chunk[i++]
+                val charBytes = when {
+                    pendingHighSurrogate && Character.isLowSurrogate(ch) -> {
+                        pendingHighSurrogate = false
+                        // High surrogate was charged 3 bytes; full pair is 4 bytes (+1).
+                        1
+                    }
+                    Character.isHighSurrogate(ch) -> {
+                        pendingHighSurrogate = true
+                        3
+                    }
+                    else -> {
+                        pendingHighSurrogate = false
+                        charUtf8Bytes(ch)
+                    }
+                }
+                totalStreamBytes += charBytes.toLong()
+                if (totalStreamBytes > maxTotalBytes) {
+                    return SseParseResult.LimitExceeded(
+                        reason = SseLimitReason.MAX_TOTAL_BYTES_EXCEEDED,
+                        partialEvents = events.toList(),
+                    )
+                }
+
                 if (!sawFirstChar) {
                     sawFirstChar = true
                     if (ch == '\uFEFF') {
@@ -721,7 +763,6 @@ object McpProtocol {
                     if (ch == '\r') {
                         prevWasCr = true
                     }
-                    pendingHighSurrogate = false
                     val line = lineBuf.toString()
                     lineBuf.setLength(0)
                     lineUtf8Bytes = 0
@@ -732,30 +773,14 @@ object McpProtocol {
                     continue
                 }
 
-                val addedBytes = when {
-                    pendingHighSurrogate && Character.isLowSurrogate(ch) -> {
-                        pendingHighSurrogate = false
-                        // High surrogate was charged 3 bytes; full pair is 4 bytes (+1).
-                        1
-                    }
-                    Character.isHighSurrogate(ch) -> {
-                        pendingHighSurrogate = true
-                        3
-                    }
-                    else -> {
-                        pendingHighSurrogate = false
-                        charUtf8Bytes(ch)
-                    }
-                }
-
-                if (lineUtf8Bytes.toLong() + addedBytes.toLong() > maxRawLineBytes.toLong()) {
+                if (lineUtf8Bytes.toLong() + charBytes.toLong() > maxRawLineBytes.toLong()) {
                     return SseParseResult.LimitExceeded(
                         reason = SseLimitReason.MAX_EVENT_BYTES_EXCEEDED,
                         partialEvents = events.toList(),
                     )
                 }
                 lineBuf.append(ch)
-                lineUtf8Bytes += addedBytes
+                lineUtf8Bytes += charBytes
             }
         }
 
@@ -787,11 +812,13 @@ object McpProtocol {
         expectedId: Any? = null,
         maxEvents: Int = DEFAULT_MAX_SSE_EVENTS,
         maxEventBytes: Int = DEFAULT_MAX_SSE_EVENT_BYTES,
+        maxTotalBytes: Long = DEFAULT_MAX_SSE_TOTAL_BYTES,
     ): JsonRpcResponse {
         val sseResult = parseSseEvents(
             reader = reader,
             maxEvents = maxEvents,
             maxEventBytes = maxEventBytes,
+            maxTotalBytes = maxTotalBytes,
         )
         val events = when (sseResult) {
             is SseParseResult.LimitExceeded -> {
@@ -817,20 +844,43 @@ object McpProtocol {
     // Internal Serialization & Helpers
     // -------------------------------------------------------------------------
 
+    private class JsonOutputLimitExceeded : RuntimeException()
+
+    private fun serializeInputSchemaOrDefault(
+        schemaMap: Map<*, *>?,
+        maxChars: Int = MAX_INPUT_SCHEMA_JSON_CHARS,
+    ): String {
+        if (schemaMap == null) return DEFAULT_INPUT_SCHEMA_JSON
+        return try {
+            val sb = StringBuilder(minOf(maxChars, 256))
+            appendJsonValue(sb, schemaMap, depth = 0, maxChars = maxChars)
+            sb.toString()
+        } catch (_: JsonOutputLimitExceeded) {
+            DEFAULT_INPUT_SCHEMA_JSON
+        } catch (_: IllegalArgumentException) {
+            DEFAULT_INPUT_SCHEMA_JSON
+        }
+    }
+
     internal fun toJson(value: Any?): String {
         val sb = StringBuilder(128)
-        appendJsonValue(sb, value, depth = 0)
+        appendJsonValue(sb, value, depth = 0, maxChars = null)
         return sb.toString()
     }
 
-    private fun appendJsonValue(sb: StringBuilder, value: Any?, depth: Int) {
+    private fun appendJsonValue(
+        sb: StringBuilder,
+        value: Any?,
+        depth: Int,
+        maxChars: Int? = null,
+    ) {
         if (depth > MAX_JSON_SERIALIZE_DEPTH) {
             throw IllegalArgumentException("JSON nesting exceeds max depth $MAX_JSON_SERIALIZE_DEPTH")
         }
         when (value) {
             null -> sb.append("null")
             is Boolean -> sb.append(if (value) "true" else "false")
-            is String -> appendJsonString(sb, value)
+            is String -> appendJsonString(sb, value, maxChars)
             is Int, is Long, is Short, is Byte -> sb.append(value.toString())
             is Double -> {
                 require(value.isFinite()) { "Cannot serialize non-finite Double to JSON" }
@@ -847,33 +897,39 @@ object McpProtocol {
             }
             is Map<*, *> -> {
                 sb.append('{')
+                if (maxChars != null && sb.length > maxChars) throw JsonOutputLimitExceeded()
                 var first = true
                 for ((k, v) in value) {
                     val key = k as? String
                         ?: throw IllegalArgumentException("JSON object keys must be strings")
                     if (!first) sb.append(',')
                     first = false
-                    appendJsonString(sb, key)
+                    appendJsonString(sb, key, maxChars)
                     sb.append(':')
-                    appendJsonValue(sb, v, depth + 1)
+                    if (maxChars != null && sb.length > maxChars) throw JsonOutputLimitExceeded()
+                    appendJsonValue(sb, v, depth + 1, maxChars)
                 }
                 sb.append('}')
             }
             is Iterable<*> -> {
                 sb.append('[')
+                if (maxChars != null && sb.length > maxChars) throw JsonOutputLimitExceeded()
                 var first = true
                 for (item in value) {
                     if (!first) sb.append(',')
                     first = false
-                    appendJsonValue(sb, item, depth + 1)
+                    appendJsonValue(sb, item, depth + 1, maxChars)
                 }
                 sb.append(']')
             }
             else -> throw IllegalArgumentException("Unsupported JSON value type: ${value.javaClass.simpleName}")
         }
+        if (maxChars != null && sb.length > maxChars) {
+            throw JsonOutputLimitExceeded()
+        }
     }
 
-    private fun appendJsonString(sb: StringBuilder, raw: String) {
+    private fun appendJsonString(sb: StringBuilder, raw: String, maxChars: Int? = null) {
         sb.append('"')
         for (i in raw.indices) {
             val ch = raw[i]
@@ -891,8 +947,14 @@ object McpProtocol {
                     sb.append(ch)
                 }
             }
+            if (maxChars != null && sb.length > maxChars) {
+                throw JsonOutputLimitExceeded()
+            }
         }
         sb.append('"')
+        if (maxChars != null && sb.length > maxChars) {
+            throw JsonOutputLimitExceeded()
+        }
     }
 
     private fun parseToolAnnotations(raw: Map<*, *>?): McpToolClassifier.McpToolAnnotations? {
@@ -938,7 +1000,6 @@ object McpProtocol {
     private fun parseExactInt(raw: Any?): Int? = when (raw) {
         is Int -> raw
         is Long -> if (raw in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) raw.toInt() else null
-        is Double -> if (raw.isFinite() && raw == raw.toInt().toDouble()) raw.toInt() else null
         else -> null
     }
 
