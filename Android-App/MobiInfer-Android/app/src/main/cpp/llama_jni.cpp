@@ -185,18 +185,22 @@ static int detect_htp_sessions(std::string & soc_out) {
             override_n >= 1 && override_n <= 2) {
         return override_n;
     }
-    if (const int prop_n = mobiinfer::android_prop_get_int_bounded("debug.mobiinfer.htp_sessions", 0, 1, 2);
+    if (const int prop_n = mobiinfer::android_prop_get_int("debug.mobiinfer.htp_sessions", 0);
             prop_n >= 1 && prop_n <= 2) {
         LOGi("HTP sessions overridden by debug.mobiinfer.htp_sessions=%d", prop_n);
         return prop_n;
     }
 
+    const bool single_htp_default = soc_out.find("SM8750") != std::string::npos || soc_out.find("sm8750") != std::string::npos;
     int probed_arch = 0;
 
     // Conservative default when FastRPC domain enumeration is unavailable:
     // resolve HTP architecture (probed DSP arch first, SoC token fallback) and
     // enable two sessions only on dual-CDSP v79; >= v81 and legacy/unknown stay at one.
     auto fallback = [&]() -> int {
+        if (single_htp_default) {
+            return 1;
+        }
         const int arch = mobiinfer::detect_hexagon_htp_arch_version(probed_arch, soc_out);
         return mobiinfer::default_htp_sessions_for_arch(arch);
     };
@@ -216,7 +220,7 @@ static int detect_htp_sessions(std::string & soc_out) {
     // On SM8750 (Snapdragon 8 Elite), single-HTP (HTP0) avoids cross-NSP sync
     // overhead and doubles per-layer MoE residency; keep Dual-HTP opt-in via
     // MOBIINFER_HTP_SESSIONS=2 or debug.mobiinfer.htp_sessions=2.
-    if (soc_out.find("SM8750") != std::string::npos || soc_out.find("sm8750") != std::string::npos) {
+    if (single_htp_default) {
         dlclose(lib);
         LOGi("SM8750 detected: defaulting to single HTP0 session (override with debug.mobiinfer.htp_sessions=2)");
         return 1;
