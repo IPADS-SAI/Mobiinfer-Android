@@ -635,9 +635,7 @@ static void test_hybrid_gdn_kvsnap_e2e_parity() {
     // 4. IDLE_EVICT after SLOT_RESTORE must auto-restore cleanly with exact parity
     CHECK(esc.slot_erase());
     REQUIRE(esc.slot_restore(entry.snap_path, rest_toks, rest_bytes), "second SLOT_RESTORE failed");
-    llama_context * ctx = esc.srv.get_llama_context();
-    REQUIRE(ctx != nullptr, "get_llama_context returned null");
-    const size_t evicted_bytes = llama_context_kv_flash_offload(ctx, /*idle_full_evict=*/true);
+    const size_t evicted_bytes = esc.srv.kv_flash_offload(/*idle_full_evict=*/true);
     CHECK(evicted_bytes > 0);
     const auto post_evict = esc.complete(full_prompt, 12, /*cache_prompt=*/true);
     REQUIRE(post_evict.ok, "post-IDLE_EVICT completion failed");

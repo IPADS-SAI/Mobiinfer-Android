@@ -9,6 +9,9 @@ void llama_model_deepseek2::load_arch_hparams(llama_model_loader & ml) {
 
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
     ml.get_key(LLM_KV_LEADING_DENSE_BLOCK_COUNT,   hparams.n_layer_dense_lead, false);
+    if (hparams.n_layer_dense_lead > hparams.n_layer) {
+        throw std::runtime_error("DeepSeek V2 leading_dense_block_count exceeds block_count");
+    }
     if (!is_lite) {
         ml.get_key(LLM_KV_ATTENTION_Q_LORA_RANK, hparams.n_lora_q);
     }
@@ -52,7 +55,7 @@ void llama_model_deepseek2::load_arch_hparams(llama_model_loader & ml) {
     }
 }
 
-void llama_model_deepseek2::load_arch_tensors(llama_model_loader &) {
+void llama_model_deepseek2::load_arch_tensors(llama_model_loader & ml) {
     LLAMA_LOAD_LOCALS;
     const int64_t n_expert_shared = hparams.n_expert_shared;
 
@@ -127,15 +130,20 @@ void llama_model_deepseek2::load_arch_tensors(llama_model_loader &) {
                 throw std::runtime_error("n_expert_used must be > 0");
             }
 
-            // MoE branch
-            layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp,   n_embd, n_expert}, 0);
-            create_tensor_gate_up_exps(layer, i, n_embd, n_ff_exp, n_expert, 0);
+            if (!moe_slot_bank_enabled()) {
+                layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp,   n_embd, n_expert}, 0);
+                create_tensor_gate_up_exps(layer, i, n_embd, n_ff_exp, n_expert, 0);
+            }
 
             // Shared expert branch
             layer.ffn_gate_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP, "weight", i), {n_embd, n_ff_exp * n_expert_shared}, 0);
             layer.ffn_down_shexp = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP, "weight", i), {        n_ff_exp * n_expert_shared, n_embd}, 0);
             layer.ffn_up_shexp   = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,   "weight", i), {n_embd, n_ff_exp * n_expert_shared}, 0);
         }
+    }
+
+    if (moe_slot_bank_enabled() && hparams.n_layer_dense_lead < (uint32_t) n_layer) {
+        load_routed_expert_tensors(ml, n_layer, n_layer, 0, (int) hparams.n_layer_dense_lead);
     }
 }
 
@@ -384,20 +392,25 @@ llama_model_deepseek2::graph::graph(const llama_model & model, const llm_graph_p
                 NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
             cb(cur, "ffn_out", il);
         } else {
-            // MoE branch
+            // MoE branch: pick the per-layer decode window tensors when running
+            // a single-row decode step; prefill keeps the shared prefill bank.
+            ggml_tensor * router_logits = build_expert_lookahead(model, cur, il, effective_n_layers, model.layers[il].ffn_gate_inp);
+            const bool use_dec_window = use_moe_decode_window(cur);
+            const auto views = moe_routed_views(model, il, use_dec_window);
+
             ggml_tensor * moe_out = build_moe_ffn(cur,
                 model.layers[il].ffn_gate_inp,
-                model.layers[il].ffn_up_exps,
-                model.layers[il].ffn_gate_exps,
-                model.layers[il].ffn_down_exps,
+                views.up,
+                views.gate,
+                views.down,
                 model.layers[il].ffn_exp_probs_b,
                 n_expert, n_expert_used,
                 LLM_FFN_SILU, hparams.expert_weights_norm,
                 hparams.expert_weights_scale,
                 (llama_expert_gating_func_type) hparams.expert_gating_func,
                 il,
-                nullptr,
-                model.layers[il].ffn_gate_up_exps);
+                router_logits,
+                views.gate_up);
             cb(moe_out, "ffn_moe_out", il);
 
             // FFN shared expert

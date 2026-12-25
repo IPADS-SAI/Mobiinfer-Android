@@ -708,7 +708,8 @@ struct llm_graph_params {
     bool    dflash_fused_inject = false;
 
     // Skip building & extracting target embeddings_layer_inp tensors (e.g., lossless SWA-masked prefix).
-    bool    embeddings_layer_inp_skip = false;
+    bool     embeddings_layer_inp_skip      = false;
+    uint32_t embeddings_layer_inp_tail_rows = 0;
 
     // DSpine2 step topology parameters (participate in graph reuse)
     bool    dspine_active        = false;
@@ -854,6 +855,7 @@ struct llm_graph_params {
             a4_block_rows == other.a4_block_rows &&
             dflash_fused_inject == other.dflash_fused_inject &&
             embeddings_layer_inp_skip == other.embeddings_layer_inp_skip &&
+            embeddings_layer_inp_tail_rows == other.embeddings_layer_inp_tail_rows &&
             dspine_active == other.dspine_active &&
             dspine_valid_prev == other.dspine_valid_prev &&
             dspine_qsa_n_kv == other.dspine_qsa_n_kv &&

@@ -3558,6 +3558,7 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
     common_params_speculative_draft params;
 
     int32_t n_embd        = 0;
+    int32_t n_tgt_expert  = 0;
     int32_t num_proposals = 7;
     std::vector<uint32_t> aux_cap_lids; // target capture layers (target_layer_ids[i] + 1)
     std::vector<uint32_t> qsa_lids = { 23, 27, 31, 35, 39 }; // dynamic per-layer QSA target map (3L/4L/5L)
@@ -3596,9 +3597,10 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
     std::vector<int32_t>                              io_step_n_kv;
     std::vector<uint8_t>                              io_zero_step_active;
 
-    // Per-step selector confidence cutoff (truncates uncertain tail tokens)
-    common_speculative_dspine_conf_config             conf_cfg;
-    common_speculative_dspine_conf_stats              conf_stats;
+    // Per-step selector confidence cutoff (hit-rate-gated in AUTO mode)
+    common_speculative_dspine_conf_config                  conf_cfg;
+    common_speculative_dspine_conf_stats                   conf_stats;
+    std::vector<common_speculative_dspine_conf_gate_state> conf_gate_state;
 
     common_speculative_impl_draft_dspine(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE, n_seq)
@@ -3620,10 +3622,13 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
         if (llama_model_n_embd(model_dft) != n_embd) {
             throw std::invalid_argument("draft-dspine embedding dimension mismatch with target model");
         }
+        n_tgt_expert = llama_model_n_expert(model_tgt);
         const uint32_t n_tgt_layer = (uint32_t) llama_model_n_layer(model_tgt);
 
         num_proposals = llama_model_dspine_num_proposals(model_dft);
-        if (this->params.n_max <= 0 || this->params.n_max > num_proposals) {
+        if (this->params.n_max <= 0) {
+            this->params.n_max = std::min<int32_t>(num_proposals, 6);
+        } else if (this->params.n_max > num_proposals) {
             this->params.n_max = num_proposals;
         }
         const uint32_t tgt_n_rs = llama_n_rs_seq(ctx_tgt);
@@ -3702,9 +3707,15 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
 
         // Configure target post-HC layer-input capture on aux_cap_lids U {gdn_lid_0, gdn_lid_1},
         // masked post-HC embeddings (output rows only, never forcing output_all on prefill chunks),
-        // and sparse QSA indexer top-k capture on qsa_lids
+        // and sparse QSA indexer top-k capture on qsa_lids.
+        // DSpine2 is zero-KV and only reads the last <= max(3, n_max+1) rows of each single-sequence batch,
+        // so capping captured rows to tail_cap avoids reserving ~45 MiB HTP0 compute + ~28 MiB HTP0-HOST output ION.
+        const uint32_t tail_cap = (n_seq == 1)
+                ? (uint32_t) std::max<int32_t>(8, this->params.n_max + 2)
+                : 0u;
         llama_set_embeddings_masked(ctx_tgt, true);
         llama_set_embeddings_layer_inp_post_hc(ctx_tgt, true);
+        llama_set_embeddings_layer_inp_tail_rows(ctx_tgt, tail_cap);
         for (uint32_t lid : aux_cap_lids) {
             llama_set_embeddings_layer_inp(ctx_tgt, lid, true);
         }
@@ -3765,6 +3776,10 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
         }
 
         conf_cfg = common_speculative_dspine_conf_apply_env(common_speculative_dspine_conf_config{});
+        conf_gate_state.resize(n_seq);
+        for (auto & gs : conf_gate_state) {
+            gs.reset();
+        }
 
         LOG_INF("%s: adding speculative implementation 'draft-dspine'\n", __func__);
         LOG_INF("%s: - n_layer=%zu, num_proposals=%d, n_max=%d, selector=%s, gdn_lids=[%u, %u]\n",
@@ -3781,9 +3796,16 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
                         (double) io_adapt_cfg.miss_exp);
             }
         }
-        LOG_INF("%s: - conf-cutoff spec: p_min_tok=%.2f, p_min_cum=%.2f, min_keep=%d, bypass_p_geo=%.2f\n",
-                __func__, (double) conf_cfg.p_min_tok, (double) conf_cfg.p_min_cum,
-                conf_cfg.min_keep, (double) conf_cfg.bypass_p_geo);
+        float hit_gate_en = 0.0f;
+        float hit_gate_dis = 0.0f;
+        conf_cfg.effective_hit_gate_thresholds(hit_gate_en, hit_gate_dis);
+        LOG_INF("%s: - conf-cutoff spec: mode=%s, p_min_tok=%.2f, p_min_cum=%.2f, min_keep=%d, bypass_p_geo=%.2f, hit_gate=[<=%.2f on, >=%.2f off, min_upd=%u, low_res<%.2f]\n",
+                __func__, common_speculative_dspine_conf_mode_name(conf_cfg.mode),
+                (double) conf_cfg.p_min_tok, (double) conf_cfg.p_min_cum,
+                conf_cfg.min_keep, (double) conf_cfg.bypass_p_geo,
+                (double) hit_gate_en, (double) hit_gate_dis,
+                conf_cfg.effective_hit_gate_min_updates(),
+                (double) conf_cfg.effective_low_residency_ratio());
     }
 
     ~common_speculative_impl_draft_dspine() override {
@@ -3793,6 +3815,7 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
         auto * ctx_tgt = this->params.ctx_tgt;
         llama_set_embeddings_masked(ctx_tgt, false);
         llama_set_embeddings_layer_inp_post_hc(ctx_tgt, false);
+        llama_set_embeddings_layer_inp_tail_rows(ctx_tgt, 0);
         for (uint32_t lid : aux_cap_lids) {
             llama_set_embeddings_layer_inp(ctx_tgt, lid, false);
         }
@@ -3831,6 +3854,9 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
             return;
         }
         io_adapt_state[seq_id].reset();
+        if ((size_t) seq_id < conf_gate_state.size()) {
+            conf_gate_state[seq_id].reset();
+        }
         io_step_start_us[seq_id]    = 0;
         io_step_caller_cap[seq_id]  = 0;
         io_last_verified[seq_id]    = 0;
@@ -3881,6 +3907,8 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
             return false;
         }
 
+        const uint32_t row_off = llama_get_embeddings_layer_inp_row_offset(ctx_tgt);
+
         // Group batch row indices by seq_id
         std::map<llama_seq_id, std::vector<int32_t>> seq_rows;
         for (int32_t r = 0; r < batch.n_tokens; ++r) {
@@ -3912,11 +3940,22 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
                 for (size_t k = 0; k < 3; ++k) {
                     const int32_t r = rows[rows.size() - 3 + k];
                     const int32_t sr = src_rows ? src_rows[r] : r;
-                    std::memcpy(st.gdn_bnd_34.data() + k * H, gdn34_ptr + (size_t) sr * H, H * sizeof(float));
-                    std::memcpy(st.gdn_bnd_38.data() + k * H, gdn38_ptr + (size_t) sr * H, H * sizeof(float));
+                    if (sr < (int32_t) row_off) {
+                        return false;
+                    }
+                    const size_t loc = (size_t) (sr - (int32_t) row_off);
+                    std::memcpy(st.gdn_bnd_34.data() + k * H, gdn34_ptr + loc * H, H * sizeof(float));
+                    std::memcpy(st.gdn_bnd_38.data() + k * H, gdn38_ptr + loc * H, H * sizeof(float));
                     st.gdn_bnd_valid[k] = 1;
                 }
             } else {
+                for (size_t k = 0; k < n_push; ++k) {
+                    const int32_t r = rows[rows.size() - n_push + k];
+                    const int32_t sr = src_rows ? src_rows[r] : r;
+                    if (sr < (int32_t) row_off) {
+                        return false;
+                    }
+                }
                 const size_t keep = 3 - n_push;
                 std::memmove(st.gdn_bnd_34.data(), st.gdn_bnd_34.data() + n_push * H, keep * H * sizeof(float));
                 std::memmove(st.gdn_bnd_38.data(), st.gdn_bnd_38.data() + n_push * H, keep * H * sizeof(float));
@@ -3926,8 +3965,9 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
                 for (size_t k = 0; k < n_push; ++k) {
                     const int32_t r = rows[rows.size() - n_push + k];
                     const int32_t sr = src_rows ? src_rows[r] : r;
-                    std::memcpy(st.gdn_bnd_34.data() + (keep + k) * H, gdn34_ptr + (size_t) sr * H, H * sizeof(float));
-                    std::memcpy(st.gdn_bnd_38.data() + (keep + k) * H, gdn38_ptr + (size_t) sr * H, H * sizeof(float));
+                    const size_t loc = (size_t) (sr - (int32_t) row_off);
+                    std::memcpy(st.gdn_bnd_34.data() + (keep + k) * H, gdn34_ptr + loc * H, H * sizeof(float));
+                    std::memcpy(st.gdn_bnd_38.data() + (keep + k) * H, gdn38_ptr + loc * H, H * sizeof(float));
                     st.gdn_bnd_valid[keep + k] = 1;
                 }
             }
@@ -3935,8 +3975,12 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
             // Capture last row's aux_prev[0..4] and h_prev (when logits/embeddings are enabled for that row)
             const int32_t last_r   = rows.back();
             const int32_t last_src = src_rows ? src_rows[last_r] : last_r;
+            if (last_src < (int32_t) row_off) {
+                return false;
+            }
+            const size_t last_loc = (size_t) (last_src - (int32_t) row_off);
             for (int t = 0; t < 5; ++t) {
-                std::memcpy(st.aux_prev.data() + (size_t) t * H, aux_ptrs[t] + (size_t) last_src * H, H * sizeof(float));
+                std::memcpy(st.aux_prev.data() + (size_t) t * H, aux_ptrs[t] + last_loc * H, H * sizeof(float));
             }
             const bool row_has_embd = (batch.logits == nullptr)
                     ? (last_r == batch.n_tokens - 1)
@@ -3965,6 +4009,7 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
                     if (all_sparse) {
                         constexpr int32_t k_sel_cap = 2048;
                         int32_t min_n = k_sel_cap;
+                        std::array<int32_t, 5> layer_max_cell = {};
                         for (size_t li = 0; li < n_qsa_layers; ++li) {
                             auto & dst = st.qsa_sel_slots[li];
                             dst.clear();
@@ -3976,6 +4021,7 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
                             const uint32_t gen = st.qsa_seen_gen;
                             const int32_t * tk_row = tk_ptrs[li];
                             const uint32_t w = tk_w[li];
+                            int32_t max_cell = 0;
                             for (uint32_t k = 0; k < w && (int32_t) dst.size() < k_sel_cap; ++k) {
                                 const int32_t cell = tk_row[k];
                                 if (cell < 0 || cell >= (1 << 24)) {
@@ -3988,16 +4034,51 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
                                 if (st.qsa_seen_stamp[ucell] != gen) {
                                     st.qsa_seen_stamp[ucell] = gen;
                                     dst.push_back(cell);
+                                    if (cell > max_cell) {
+                                        max_cell = cell;
+                                    }
                                 }
                             }
+                            layer_max_cell[li] = max_cell;
                             min_n = std::min<int32_t>(min_n, (int32_t) dst.size());
                         }
                         if (min_n > 0) {
+                            int32_t radix_tmp[k_sel_cap];
                             for (size_t li = 0; li < n_qsa_layers; ++li) {
-                                st.qsa_sel_slots[li].resize((size_t) min_n);
+                                auto & vec = st.qsa_sel_slots[li];
+                                vec.resize((size_t) min_n);
                                 // Attention over prefix slots [0..min_n-1] is permutation-invariant;
-                                // sorting ascending restores contiguous KV cache runs for 1D DMA coalescing.
-                                std::sort(st.qsa_sel_slots[li].begin(), st.qsa_sel_slots[li].end());
+                                // O(N) LSD radix sort restores ascending KV cache runs for 1D DMA coalescing.
+                                const size_t n = vec.size();
+                                if (n > 1 && n <= (size_t) k_sel_cap) {
+                                    const uint32_t max_u = (uint32_t) layer_max_cell[li];
+                                    const int n_passes = (max_u < 256u) ? 1 : (max_u < 65536u ? 2 : 3);
+                                    int32_t * src_p = vec.data();
+                                    int32_t * dst_p = radix_tmp;
+                                    for (int pass = 0; pass < n_passes; ++pass) {
+                                        uint32_t cnt[256] = {};
+                                        const int shift = pass * 8;
+                                        for (size_t i = 0; i < n; ++i) {
+                                            cnt[((uint32_t) src_p[i] >> shift) & 0xFFu]++;
+                                        }
+                                        uint32_t sum = 0;
+                                        for (int b = 0; b < 256; ++b) {
+                                            const uint32_t c = cnt[b];
+                                            cnt[b] = sum;
+                                            sum += c;
+                                        }
+                                        for (size_t i = 0; i < n; ++i) {
+                                            const int32_t v = src_p[i];
+                                            dst_p[cnt[((uint32_t) v >> shift) & 0xFFu]++] = v;
+                                        }
+                                        std::swap(src_p, dst_p);
+                                    }
+                                    if (src_p != vec.data()) {
+                                        std::memcpy(vec.data(), src_p, n * sizeof(int32_t));
+                                    }
+                                } else {
+                                    std::sort(vec.begin(), vec.end());
+                                }
                             }
                             st.qsa_n_kv = min_n;
                         }
@@ -4026,9 +4107,11 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
             const auto & st = seq_states[sid];
 
             llama_moe_io_telemetry io_snap{};
-            const bool have_io_telem = io_adapt_cfg.enabled &&
-                    llama_moe_get_io_telemetry(ctx_tgt, &io_snap);
-            const bool use_io_adapt = have_io_telem && n_seq == 1;
+            const bool moe_io_available = llama_moe_get_io_telemetry(ctx_tgt, &io_snap);
+            const bool use_io_adapt     = io_adapt_cfg.enabled && moe_io_available && n_seq == 1;
+            const float window_ratio    = (moe_io_available && n_tgt_expert > 0 && io_snap.window_width >= 0)
+                    ? (float) io_snap.window_width / (float) n_tgt_expert
+                    : -1.0f;
 
             if (use_io_adapt) {
                 if (io_zero_step_active[sid]) {
@@ -4055,9 +4138,22 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
                         io_adapt_state[sid].observe(io_adapt_cfg, zobs, io_step_caller_cap[sid]);
                     }
                 }
+                if (io_adapt_state[sid].has_io_sample) {
+                    const uint32_t n_upd = (uint32_t) std::min<uint64_t>(
+                            io_adapt_state[sid].stats.n_updates,
+                            (uint64_t) std::numeric_limits<uint32_t>::max());
+                    conf_gate_state[sid].update_hit_rate(
+                            conf_cfg, 1.0f - io_adapt_state[sid].miss_rate_ema, n_upd, window_ratio);
+                }
             } else {
                 io_step_active[sid]      = 0;
                 io_zero_step_active[sid] = 0;
+                if (moe_io_available) {
+                    conf_gate_state[sid].observe_telemetry_counters(
+                            conf_cfg, io_snap.total_unique, io_snap.total_miss, window_ratio);
+                } else {
+                    conf_gate_state[sid].on_no_telemetry();
+                }
             }
 
             int32_t n_draft = this->params.n_max > 0 ? this->params.n_max : num_proposals;
@@ -4127,9 +4223,11 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
                 const float obs_p_geo = (use_io_adapt && io_adapt_state[sid].stats.n_updates >= 3)
                         ? io_adapt_state[sid].p_geo()
                         : -1.0f;
+                const bool gate_bypassed = (conf_cfg.mode == COMMON_SPEC_DSPINE_CONF_MODE_AUTO) &&
+                        !conf_gate_state[sid].should_apply(conf_cfg);
                 const int32_t n_take = common_speculative_dspine_conf_truncate(
-                        conf_cfg, valid_probs, n_out, n_draft, obs_p_geo);
-                conf_stats.record(n_out, n_take);
+                        conf_cfg, valid_probs, n_out, n_draft, obs_p_geo, &conf_gate_state[sid]);
+                conf_stats.record(n_out, n_take, gate_bypassed);
                 if (n_take > 0) {
                     dp.result->assign(buf.begin(), buf.begin() + n_take);
                 }
@@ -4188,9 +4286,11 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
     void print_extra_stats() const override {
         if (conf_stats.n_calls > 0) {
             LOG_INF("statistics %16s: conf-cutoff calls=%" PRIu64 " trunc=%" PRIu64
+                    " hit_bypass=%" PRIu64
                     " avg_k_in=%.2f avg_k_out=%.2f rows_saved=%.1f%%\n",
                     "draft-dspine",
                     conf_stats.n_calls, conf_stats.n_truncated,
+                    conf_stats.n_hit_bypass,
                     conf_stats.avg_k_in(), conf_stats.avg_k_out(),
                     conf_stats.rows_saved_ratio() * 100.0);
         }

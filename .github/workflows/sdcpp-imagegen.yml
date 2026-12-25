@@ -102,6 +102,11 @@ jobs:
       - name: Run Hexagon image memory policy test against patched image ggml
         run: bash ggml/src/ggml-hexagon/tests/run-memory-policy-test.sh
 
+      - name: Verify pure C11 compatibility of public imagegen and MoE C ABI headers
+        run: |
+          printf '#include "tools/imagegen/imagegen.h"\n#include "src/moe/sd_moe_abi.h"\n' \
+            | cc -std=c11 -Wall -Wextra -Werror -I. -x c -fsyntax-only -
+
       - name: Build and dlopen host imagegen shared library
         run: |
           set -euo pipefail

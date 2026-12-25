@@ -38,7 +38,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -393,11 +395,14 @@ struct server_harness {
 };
 
 struct completion_outcome {
-    llama_tokens tokens;
-    int32_t      n_prompt_tokens_cache = 0;
-    int32_t      n_decoded             = 0;
-    int32_t      n_drafted             = 0;
-    int32_t      n_drafted_accepted    = 0;
+    llama_tokens            tokens;
+    int32_t                 n_prompt_tokens_cache = 0;
+    int32_t                 n_decoded             = 0;
+    int32_t                 n_drafted             = 0;
+    int32_t                 n_drafted_accepted    = 0;
+    double                  prompt_restore_ms     = 0.0;
+    result_mobi_diagnostics mobi_diag;
+    nlohmann::ordered_json  oaicompat_json;
 };
 
 completion_outcome run_completion(
@@ -405,7 +410,9 @@ completion_outcome run_completion(
         const std::vector<llama_token> & prompt_tokens,
         int n_predict,
         bool cache_prompt,
-        bool mark_input_mtmd = false) {
+        bool mark_input_mtmd = false,
+        bool return_progress = false,
+        task_response_type res_type = TASK_RESPONSE_TYPE_NONE) {
     auto rd = ctx_server.get_response_reader();
     server_task task(SERVER_TASK_TYPE_COMPLETION);
     task.id                     = rd.get_new_id();
@@ -414,6 +421,8 @@ completion_outcome run_completion(
     task.params.cache_prompt        = cache_prompt;
     task.params.stream              = false;
     task.params.return_tokens       = true;
+    task.params.return_progress     = return_progress;
+    task.params.res_type            = res_type;
     task.params.sampling.ignore_eos = true;
     task.params.sampling.logit_bias.push_back({ 2, -INFINITY }); // EOS token id = 2 in populate_vocab()
     task.params.sampling.temp       = 0.0f;
@@ -428,12 +437,19 @@ completion_outcome run_completion(
     auto * cmpl = dynamic_cast<server_task_result_cmpl_final *>(res.get());
     REQUIRE(cmpl != nullptr, "unexpected response type");
     REQUIRE(cmpl->n_decoded == n_predict, "unexpected n_decoded count");
+    nlohmann::ordered_json oai_json;
+    if (res_type != TASK_RESPONSE_TYPE_NONE) {
+        oai_json = cmpl->to_json();
+    }
     return {
         cmpl->tokens,
         cmpl->n_prompt_tokens_cache,
         cmpl->n_decoded,
         cmpl->timings.draft_n,
         cmpl->timings.draft_n_accepted,
+        cmpl->timings.prompt_restore_ms,
+        cmpl->mobi_diag,
+        std::move(oai_json),
     };
 }
 
@@ -917,6 +933,273 @@ int main() {
 
             std::printf("[Scenario 8] PASS: DFlash/DSpark draft sidecar upgrade, full ctx_dft restore (%zu B), & draft-model mismatch rejection\n",
                         dft_state_bytes_after_hit);
+        }
+
+        // ── Scenario 9: Per-request prefill & KV-reuse diagnostics (Issue #536) ─
+        // Verifies structured result_mobi_diagnostics, opt-in OAICompat JSON gating,
+        // repeated-prompt RAM hit (eval_tokens=1), disk snapshot HIT/SKIP/CORRUPT,
+        // context-overflow diagnostics, and kv_diag_log_cb forwarding.
+        {
+            const std::string diag_snap_dir = (tmp.path / "kv_snapshots_diag").string();
+
+            // 9A: Standard Transformer KV (tiny Llama): exact 100% repeat RAM hit (eval=1),
+            //     disk snapshot HIT + opt-in mobi_diagnostics JSON gating, skip_below_min_tokens,
+            //     skip_disabled, corrupt-file invalidation, and overflow recording.
+            {
+                server_harness diag_srv;
+                REQUIRE(diag_srv.start({
+                    "llama-server", "-m", draft_gguf,
+                    "-c", "512", "--parallel", "1",
+                    "-b", "128", "-ub", "128", "-fa", "on",
+                    "--no-warmup", "-ngl", "0", "-t", "1",
+                }), "Scenario 9A server start failed");
+
+                std::mutex log_mtx;
+                std::vector<std::string> diag_logs;
+                diag_srv.ctx.set_kv_diag_log_cb([&](const char * line) {
+                    if (line && line[0] != '\0') {
+                        std::lock_guard<std::mutex> lk(log_mtx);
+                        diag_logs.emplace_back(line);
+                    }
+                });
+                diag_srv.ctx.configure_kv_snapshot_store(
+                    diag_snap_dir,
+                    /*enabled=*/true,
+                    /*max_bytes=*/64ull * 1024ull * 1024ull,
+                    /*max_entries=*/8u,
+                    /*min_tokens=*/64u);
+
+                // Cold long prompt (return_progress=false -> mobi_diagnostics omitted from OAICompat JSON)
+                const auto r_cold = run_completion(
+                    diag_srv.ctx, doc_prefix, 4, /*cache_prompt=*/true,
+                    /*mark_input_mtmd=*/false, /*return_progress=*/false, TASK_RESPONSE_TYPE_OAI_CHAT);
+                sync_server_idle(diag_srv.ctx);
+                CHECK_MSG(!r_cold.oaicompat_json.contains("mobi_diagnostics"),
+                          "Scenario 9A: standard OAICompat response must omit mobi_diagnostics without opt-in");
+                CHECK_MSG(r_cold.mobi_diag.present, "Scenario 9A: cold diag present");
+                CHECK_MSG(r_cold.mobi_diag.prompt_tokens_total == (int32_t) doc_prefix.size(),
+                          "Scenario 9A: cold prompt_tokens_total");
+                CHECK_MSG(r_cold.mobi_diag.cached_tokens == 0 && r_cold.mobi_diag.eval_tokens == (int32_t) doc_prefix.size(),
+                          "Scenario 9A: cold cached=0 eval=96");
+                CHECK_MSG(r_cold.mobi_diag.prefix_cache_source == "none", "Scenario 9A: cold prefix_cache_source=none");
+                CHECK_MSG(r_cold.mobi_diag.kv_snap_restore_status == "skip_no_entries",
+                          "Scenario 9A: empty store reports skip_no_entries (got " + r_cold.mobi_diag.kv_snap_restore_status + ")");
+                CHECK_MSG(r_cold.mobi_diag.kv_snap_save_status == "saved",
+                          "Scenario 9A: cold long prompt reports save_status=saved (got " + r_cold.mobi_diag.kv_snap_save_status + ")");
+                CHECK_MSG(r_cold.mobi_diag.kv_snap_enabled && r_cold.mobi_diag.kv_snap_propagated,
+                          "Scenario 9A: snapshot store enabled and propagated");
+                CHECK_MSG(r_cold.mobi_diag.kv_capacity_tokens == 512 && r_cold.mobi_diag.kv_used_tokens >= (int32_t) doc_prefix.size(),
+                          "Scenario 9A: kv_used/kv_capacity populated");
+                CHECK_MSG(r_cold.mobi_diag.ttft_ms > 0.0 && r_cold.mobi_diag.prefill_ms > 0.0,
+                          "Scenario 9A: ttft_ms and prefill_ms positive");
+
+                // Exact 100% repeated prompt in live RAM slot -> cached=95, eval=1, prefix_src=ram_slot!
+                const auto r_repeat = run_completion(
+                    diag_srv.ctx, doc_prefix, 4, /*cache_prompt=*/true,
+                    /*mark_input_mtmd=*/false, /*return_progress=*/true, TASK_RESPONSE_TYPE_OAI_CHAT);
+                sync_server_idle(diag_srv.ctx);
+                CHECK_MSG(r_repeat.oaicompat_json.contains("mobi_diagnostics"),
+                          "Scenario 9A: opt-in return_progress=true must emit mobi_diagnostics in OAICompat JSON");
+                CHECK_MSG(r_repeat.mobi_diag.cached_tokens == (int32_t) doc_prefix.size() - 1,
+                          "Scenario 9A: 100% repeat RAM hit must cache N-1 tokens");
+                CHECK_MSG(r_repeat.mobi_diag.eval_tokens == 1,
+                          "Scenario 9A: 100% repeat RAM hit must evaluate 1 logits token");
+                CHECK_MSG(r_repeat.mobi_diag.prefix_cache_source == "ram_slot",
+                          "Scenario 9A: 100% repeat prefix_cache_source=ram_slot");
+                CHECK_MSG(r_repeat.mobi_diag.slot_kv_reused && !r_repeat.mobi_diag.slot_reset_forced,
+                          "Scenario 9A: 100% repeat reused slot KV without reset");
+                CHECK_MSG(r_repeat.mobi_diag.kv_snap_restore_status == "skip_ram_covered",
+                          "Scenario 9A: RAM-covered repeat reports skip_ram_covered (got " + r_repeat.mobi_diag.kv_snap_restore_status + ")");
+                CHECK_MSG(r_repeat.oaicompat_json.at("mobi_diagnostics").at("eval_tokens") == 1,
+                          "Scenario 9A: serialized mobi_diagnostics.eval_tokens == 1");
+
+                // Short prompt (< min_tokens=64) -> skip_below_min_tokens
+                const auto r_short = run_completion(
+                    diag_srv.ctx, other_turn, 2, /*cache_prompt=*/false,
+                    /*mark_input_mtmd=*/false, /*return_progress=*/true, TASK_RESPONSE_TYPE_OAI_CHAT);
+                sync_server_idle(diag_srv.ctx);
+                CHECK_MSG(r_short.mobi_diag.kv_snap_restore_status == "skip_below_min_tokens",
+                          "Scenario 9A: short prompt reports restore=skip_below_min_tokens");
+                CHECK_MSG(r_short.mobi_diag.kv_snap_save_status == "skip_below_min_tokens",
+                          "Scenario 9A: short prompt reports save=skip_below_min_tokens");
+                CHECK_MSG(r_short.mobi_diag.slot_reset_forced && r_short.mobi_diag.slot_reset_reason == "cache_prompt_false",
+                          "Scenario 9A: cache_prompt=false miss reports slot_reset_forced(cache_prompt_false)");
+
+                // Reopened long prompt -> disk snapshot HIT + timings.prompt_restore_ms > 0
+                const auto r_disk = run_completion(
+                    diag_srv.ctx, doc_plus_q2, 4, /*cache_prompt=*/false,
+                    /*mark_input_mtmd=*/false, /*return_progress=*/true, TASK_RESPONSE_TYPE_OAI_CHAT);
+                sync_server_idle(diag_srv.ctx);
+                CHECK_MSG(r_disk.mobi_diag.prefix_cache_source == "disk_snapshot",
+                          "Scenario 9A: disk hit reports prefix_cache_source=disk_snapshot");
+                CHECK_MSG(r_disk.mobi_diag.kv_snap_restore_status == "hit",
+                          "Scenario 9A: disk hit reports kv_snap_restore_status=hit");
+                CHECK_MSG(r_disk.mobi_diag.kv_snap_restored_tokens == (int32_t) doc_prefix.size(),
+                          "Scenario 9A: disk hit restored_tokens == 96");
+                CHECK_MSG(r_disk.mobi_diag.snapshot_restore_ms > 0.0 && r_disk.prompt_restore_ms > 0.0,
+                          "Scenario 9A: disk hit sets positive snapshot_restore_ms and timings.prompt_restore_ms");
+                CHECK_MSG(r_disk.oaicompat_json.at("timings").contains("prompt_restore_ms"),
+                          "Scenario 9A: serialized timings contains prompt_restore_ms on disk hit");
+                CHECK_MSG(r_disk.mobi_diag.kv_snap_store_hits == 1u,
+                          "Scenario 9A: cumulative store_hits == 1");
+                const auto last_d = diag_srv.ctx.get_last_request_diagnostics();
+                CHECK_MSG(last_d.present && last_d.kv_snap_restore_status == "hit" &&
+                          last_d.cached_tokens == (int32_t) doc_prefix.size(),
+                          "Scenario 9A: get_last_request_diagnostics() matches last turn");
+
+                // Fault injection: corrupt the saved snap_*.bin file -> failed_invalidated + restore_corrupt_cleared!
+                int corrupted_files = 0;
+                for (const auto & item : std::filesystem::directory_iterator(diag_snap_dir)) {
+                    const std::string fn = item.path().filename().string();
+                    if (fn.rfind("snap_", 0) == 0 &&
+                        fn.size() > 9u && fn.compare(fn.size() - 4u, 4u, ".bin") == 0 &&
+                        !(fn.size() > 13u && fn.compare(fn.size() - 8u, 8u, ".dft.bin") == 0)) {
+                        std::ofstream ofs(item.path(), std::ios::binary | std::ios::trunc);
+                        const char junk[16] = "CORRUPT_KV_SNAP";
+                        ofs.write(junk, sizeof(junk));
+                        ++corrupted_files;
+                    }
+                }
+                REQUIRE(corrupted_files == 1, "Scenario 9A: expected 1 snapshot .bin file to corrupt");
+
+                const auto r_corrupt = run_completion(
+                    diag_srv.ctx, doc_plus_q2, 4, /*cache_prompt=*/false,
+                    /*mark_input_mtmd=*/false, /*return_progress=*/true, TASK_RESPONSE_TYPE_OAI_CHAT);
+                sync_server_idle(diag_srv.ctx);
+                CHECK_MSG(r_corrupt.mobi_diag.kv_snap_restore_status == "failed_invalidated",
+                          "Scenario 9A: corrupt snapshot reports failed_invalidated (got " + r_corrupt.mobi_diag.kv_snap_restore_status + ")");
+                CHECK_MSG(r_corrupt.mobi_diag.kv_snap_invalidation == "restore_corrupt_cleared",
+                          "Scenario 9A: corrupt snapshot reports invalidation=restore_corrupt_cleared (got " + r_corrupt.mobi_diag.kv_snap_invalidation + ")");
+                CHECK_MSG(r_corrupt.mobi_diag.kv_snap_store_corrupt >= 1u,
+                          "Scenario 9A: corrupt snapshot increments store_corrupt");
+                CHECK_MSG(r_corrupt.mobi_diag.slot_reset_forced && r_corrupt.mobi_diag.slot_reset_reason == "restore_failed",
+                          "Scenario 9A: corrupt snapshot records slot_reset_reason=restore_failed");
+                CHECK_MSG(r_corrupt.tokens == r_disk.tokens,
+                          "Scenario 9A: cold prefill fallback after corrupt snapshot stays bit-exact");
+
+                // Disabled snapshot store -> skip_disabled
+                diag_srv.ctx.set_kv_snapshot_enabled(false);
+                const auto r_dis = run_completion(diag_srv.ctx, doc_prefix, 2, /*cache_prompt=*/false);
+                sync_server_idle(diag_srv.ctx);
+                CHECK_MSG(r_dis.mobi_diag.kv_snap_restore_status == "skip_disabled" &&
+                          r_dis.mobi_diag.kv_snap_save_status == "skip_disabled" &&
+                          !r_dis.mobi_diag.kv_snap_enabled,
+                          "Scenario 9A: disabled snapshot reports skip_disabled");
+
+                // B2 regression: evicted KV backing buffers (pos_min == -1 && is_evicted)
+                // on a cached slot must report slot_reset_forced=true + kv_evicted_no_snapshot
+                // (never misclassified as prefix_mismatch).
+                {
+                    llama_context * ctx_tgt = diag_srv.ctx.get_llama_context();
+                    REQUIRE(ctx_tgt != nullptr, "Scenario 9A: get_llama_context non-null");
+                    const size_t released = llama_memory_release_buffers(llama_get_memory(ctx_tgt));
+                    CHECK_MSG(released > 0u && llama_memory_is_evicted(llama_get_memory(ctx_tgt)),
+                              "Scenario 9A: llama_memory_release_buffers evicted KV buffers");
+                    const auto r_evict = run_completion(diag_srv.ctx, doc_prefix, 2, /*cache_prompt=*/true);
+                    sync_server_idle(diag_srv.ctx);
+                    CHECK_MSG(r_evict.mobi_diag.cached_tokens == 0 &&
+                              r_evict.mobi_diag.slot_reset_forced &&
+                              r_evict.mobi_diag.slot_reset_reason == "kv_evicted_no_snapshot",
+                              "Scenario 9A: evicted slot reset reports kv_evicted_no_snapshot (got forced=" +
+                              std::to_string(r_evict.mobi_diag.slot_reset_forced) + " reason=" +
+                              r_evict.mobi_diag.slot_reset_reason + ")");
+                }
+
+                // B1 regression: clear_last_request_diagnostics() clears Turn N-1 state so a
+                // subsequent pre-slot failure never leaks prior turn counts; cancelling a
+                // streaming task records the cancelled turn instead of Turn N-1.
+                {
+                    CHECK_MSG(diag_srv.ctx.get_last_request_diagnostics().present,
+                              "Scenario 9A: last diag present before clear");
+                    diag_srv.ctx.clear_last_request_diagnostics();
+                    const auto cleared = diag_srv.ctx.get_last_request_diagnostics();
+                    CHECK_MSG(!cleared.present && cleared.eval_tokens == 0 && cleared.cached_tokens == 0,
+                              "Scenario 9A: clear_last_request_diagnostics() wipes Turn N-1 state");
+
+                    auto rd = diag_srv.ctx.get_response_reader();
+                    server_task cancel_task(SERVER_TASK_TYPE_COMPLETION);
+                    cancel_task.id = rd.get_new_id();
+                    cancel_task.id_slot = 0;
+                    cancel_task.params.n_predict = 256;
+                    cancel_task.params.cache_prompt = false;
+                    cancel_task.params.stream = true;
+                    cancel_task.params.sampling.ignore_eos = true;
+                    cancel_task.params.sampling.temp = 0.0f;
+                    cancel_task.tokens.insert(other_turn);
+                    rd.post_task(std::move(cancel_task));
+                    auto first_chunk = rd.next([]() { return false; });
+                    REQUIRE(first_chunk != nullptr && !first_chunk->is_error(),
+                            "Scenario 9A: streaming task produced initial token before cancel");
+                    rd.stop();
+                    sync_server_idle(diag_srv.ctx);
+                    const auto cancel_diag = diag_srv.ctx.get_last_request_diagnostics();
+                    CHECK_MSG(cancel_diag.present &&
+                              cancel_diag.prompt_tokens_total == (int32_t) other_turn.size(),
+                              "Scenario 9A: cancelled turn records its own prompt_tokens_total (got " +
+                              std::to_string(cancel_diag.prompt_tokens_total) + ")");
+                }
+
+                // Context overflow (> 512 tokens) -> error response + exceed_context_error recorded
+                {
+                    auto rd = diag_srv.ctx.get_response_reader();
+                    server_task ov_task(SERVER_TASK_TYPE_COMPLETION);
+                    ov_task.id = rd.get_new_id();
+                    ov_task.id_slot = 0;
+                    ov_task.params.n_predict = 4;
+                    ov_task.params.cache_prompt = false;
+                    ov_task.params.stream = false;
+                    ov_task.tokens.insert(make_prompt(600, 999));
+                    rd.post_task(std::move(ov_task));
+                    auto ov_res = rd.next([]() { return false; });
+                    REQUIRE(ov_res != nullptr && ov_res->is_error(), "Scenario 9A: overflow prompt must error");
+                    sync_server_idle(diag_srv.ctx);
+                    const auto ov_diag = diag_srv.ctx.get_last_request_diagnostics();
+                    CHECK_MSG(ov_diag.present && ov_diag.kv_overflow == "exceed_context_error",
+                              "Scenario 9A: overflow recorded in get_last_request_diagnostics()");
+                    CHECK_MSG(ov_diag.prompt_tokens_total == 600 && ov_diag.kv_capacity_tokens == 512,
+                              "Scenario 9A: overflow prompt_tokens_total=600, kv_capacity_tokens=512");
+                }
+
+                // Verify kv_diag_log_cb captured SAVED, HIT restored, and RESTORE FAILED
+                {
+                    std::lock_guard<std::mutex> lk(log_mtx);
+                    bool saw_saved = false, saw_hit = false, saw_failed = false;
+                    for (const auto & l : diag_logs) {
+                        if (l.find("[kv-snapshot] SAVED ") != std::string::npos) saw_saved = true;
+                        if (l.find("[kv-snapshot] HIT restored ") != std::string::npos) saw_hit = true;
+                        if (l.find("[kv-snapshot] RESTORE FAILED ") != std::string::npos) saw_failed = true;
+                    }
+                    CHECK_MSG(saw_saved && saw_hit && saw_failed,
+                              "Scenario 9A: kv_diag_log_cb received SAVED, HIT restored, and RESTORE FAILED lines");
+                }
+
+                diag_srv.stop();
+            }
+
+            // 9B: Qwen4 hybrid exact-length reopened prompt -> skip_strict_prefix
+            {
+                const std::string hybrid_diag_dir = (tmp.path / "kv_snapshots_diag_hybrid").string();
+                server_harness hyb_srv;
+                REQUIRE(hyb_srv.start({
+                    "llama-server", "-m", qwen4_gguf,
+                    "-c", "512", "--parallel", "1",
+                    "-b", "128", "-ub", "128", "-fa", "on",
+                    "--no-warmup", "-ngl", "0", "-t", "1",
+                }), "Scenario 9B server start failed");
+                hyb_srv.ctx.configure_kv_snapshot_store(
+                    hybrid_diag_dir, true, 64ull * 1024ull * 1024ull, 8u, 64u);
+
+                (void) run_completion(hyb_srv.ctx, doc_prefix, 4, /*cache_prompt=*/false);
+                sync_server_idle(hyb_srv.ctx);
+                const auto r_exact = run_completion(hyb_srv.ctx, doc_prefix, 4, /*cache_prompt=*/false);
+                sync_server_idle(hyb_srv.ctx);
+                CHECK_MSG(r_exact.mobi_diag.kv_snap_restore_status == "skip_strict_prefix",
+                          "Scenario 9B: Qwen4 hybrid exact-length repeat reports skip_strict_prefix (got " +
+                          r_exact.mobi_diag.kv_snap_restore_status + ")");
+                hyb_srv.stop();
+            }
+
+            std::printf("[Scenario 9] PASS: per-request mobi_diagnostics, RAM hit eval=1, disk HIT/SKIP/CORRUPT, overflow & log callback\n");
         }
     } catch (const std::exception & e) {
         std::fprintf(stderr, "UNCAUGHT EXCEPTION: %s\n", e.what());

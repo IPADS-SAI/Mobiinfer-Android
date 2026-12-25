@@ -42,6 +42,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -50,6 +51,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -1274,7 +1276,7 @@ void test_case2_kv_paged_growth_and_idle_trim(
 
             auto trigger_idle_evict = [&](const char * phase) {
                 CHECK_MSG(wait_all_slots_idle(cli, 1), std::string(phase) + " wait_all_slots_idle");
-                const size_t freed = llama_context_kv_flash_offload(lctx, /*idle_full_evict=*/true);
+                const size_t freed = srv.ctx_server.kv_flash_offload(/*idle_full_evict=*/true);
                 CHECK_MSG(freed > 0, std::string(phase) + " expected kv_flash_offload freed > 0");
                 CHECK_MSG(llama_memory_is_evicted(mem), std::string(phase) + " expected llama_memory_is_evicted == true");
                 CHECK_MSG(llama_memory_seq_pos_min(mem, 0) == -1,
@@ -1949,10 +1951,14 @@ void test_case5_loopback_http_lifecycle_and_security(
             const int port2 = http->port;
             CHECK(port2 > 0);
 
-            // Trigger IDLE_EVICT on target KV via flash offload while idle, then serve HTTP chat
+            // Trigger IDLE_EVICT via owner-thread serialized server_context::kv_flash_offload(),
+            // which defers cleanly until the async cancel from Case 5C drains and all slots are idle.
             llama_context * ctx = ctx_server.get_llama_context();
             REQUIRE(ctx != nullptr, "Case 5D: get_llama_context returned null");
-            (void) llama_context_kv_flash_offload(ctx, /*to_flash=*/true);
+            const size_t freed = ctx_server.kv_flash_offload(/*idle_full_evict=*/true);
+            CHECK_MSG(freed > 0, "Case 5D: expected kv_flash_offload freed > 0 after Case 5C cancel");
+            CHECK_MSG(llama_context_get_pressure_stats(ctx).kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_IDLE_EVICT,
+                      "Case 5D: expected kv_offload_mode == IDLE_EVICT");
 
             httplib::Client cli("127.0.0.1", port2);
             cli.set_connection_timeout(5, 0);
@@ -1978,12 +1984,133 @@ void test_case5_loopback_http_lifecycle_and_security(
             http.reset();
             routes.reset();
         }
+
+        // 5E. Deterministic concurrency regression: tight in-flight cancel vs kv_flash_offload(true)
+        //     (both cancel-before-offload and offload-deferred-until-cancel) + pressure owner cb idle signal
+        {
+            static std::atomic<int> s_cb_busy_seen{0};
+            static std::mutex idle_mutex;
+            static std::condition_variable idle_cv;
+            static bool idle_seen = false;
+            s_cb_busy_seen.store(0, std::memory_order_relaxed);
+
+            ctx_server.set_moe_pressure_owner_cb([](llama_context *, bool all_slots_idle) {
+                if (all_slots_idle) {
+                    std::lock_guard<std::mutex> lock(idle_mutex);
+                    idle_seen = true;
+                    idle_cv.notify_one();
+                } else {
+                    s_cb_busy_seen.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+
+            llama_context * ctx = ctx_server.get_llama_context();
+            REQUIRE(ctx != nullptr, "Case 5E: get_llama_context returned null");
+            llama_memory_t mem = llama_get_memory(ctx);
+            REQUIRE(mem != nullptr, "Case 5E: llama_get_memory returned null");
+            const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+            REQUIRE(vocab != nullptr, "Case 5E: llama_model_get_vocab returned null");
+            const llama_tokens stress_prompt = common_tokenize(vocab, "hello alpha beta gamma delta", true, false);
+            REQUIRE(!stress_prompt.empty(), "Case 5E: tokenize failed");
+
+            for (int iter = 0; iter < 12; ++iter) {
+                auto rd = ctx_server.get_response_reader();
+                server_task task(SERVER_TASK_TYPE_COMPLETION);
+                task.id                   = rd.get_new_id();
+                task.params.n_predict     = 400;
+                task.params.cache_prompt  = true;
+                task.params.stream        = true;
+                task.params.sampling.temp = 0.0f;
+                task.params.sampling.seed = 42;
+                task.params.sampling.ignore_eos = true;
+                task.tokens.insert(stress_prompt);
+                rd.post_task(std::move(task));
+
+                // Wait for the first partial token so slot 0 is actively inside update_slots() decoding.
+                auto first_chunk = rd.next([]() { return false; });
+                REQUIRE(first_chunk != nullptr && !first_chunk->is_error(),
+                        "Case 5E: expected initial partial chunk on iter " + std::to_string(iter));
+
+                size_t freed = 0;
+                if ((iter % 2) == 0) {
+                    // Race A: async CANCEL posted immediately before kv_flash_offload(true) without sleeping.
+                    rd.stop();
+                    freed = ctx_server.kv_flash_offload(/*idle_full_evict=*/true);
+                } else {
+                    // Race B: kv_flash_offload(true) queued while slot is still busy (forces defer path),
+                    // then async CANCEL releases the slot and unblocks the deferred offload.
+                    struct ThreadJoiner {
+                        std::thread t;
+                        ~ThreadJoiner() {
+                            if (t.joinable()) {
+                                t.join();
+                            }
+                        }
+                    } cancel_joiner{std::thread([&rd]() {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                        rd.stop();
+                    })};
+                    freed = ctx_server.kv_flash_offload(/*idle_full_evict=*/true);
+                }
+
+                CHECK_MSG(freed > 0, "Case 5E: expected kv_flash_offload freed > 0 on iter " + std::to_string(iter));
+                CHECK_MSG(llama_memory_is_evicted(mem),
+                          "Case 5E: expected memory evicted on iter " + std::to_string(iter));
+                CHECK_MSG(llama_context_get_pressure_stats(ctx).kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_IDLE_EVICT,
+                          "Case 5E: expected IDLE_EVICT mode on iter " + std::to_string(iter));
+
+                // Follow-up non-streaming completion must auto-restore KV cleanly and succeed.
+                auto rd2 = ctx_server.get_response_reader();
+                server_task t2(SERVER_TASK_TYPE_COMPLETION);
+                t2.id                   = rd2.get_new_id();
+                t2.params.n_predict     = 4;
+                t2.params.cache_prompt  = true;
+                t2.params.stream        = false;
+                t2.params.sampling.temp = 0.0f;
+                t2.params.sampling.seed = 42;
+                t2.tokens.insert(stress_prompt);
+                rd2.post_task(std::move(t2));
+                auto r2 = rd2.next([]() { return false; });
+                REQUIRE(r2 != nullptr && !r2->is_error(),
+                        "Case 5E: follow-up completion after IDLE_EVICT failed on iter " + std::to_string(iter));
+                CHECK_MSG(!llama_memory_is_evicted(mem),
+                          "Case 5E: expected KV auto-restored on iter " + std::to_string(iter));
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(idle_mutex);
+                idle_seen = false;
+            }
+            ctx_server.wakeup();
+            // A metrics reply is posted while the queue drains, before update_slots().
+            // Wait for the worker callback itself before unregistering it.
+            {
+                auto rd_m = ctx_server.get_response_reader();
+                server_task tm(SERVER_TASK_TYPE_METRICS);
+                tm.id = rd_m.get_new_id();
+                rd_m.post_task(std::move(tm));
+                auto rm = rd_m.next([]() { return false; });
+                REQUIRE(rm != nullptr && !rm->is_error(), "Case 5E: metrics sync failed");
+            }
+            {
+                std::unique_lock<std::mutex> lock(idle_mutex);
+                CHECK_MSG(idle_cv.wait_for(lock, std::chrono::seconds(5), [] { return idle_seen; }),
+                          "Case 5E: pressure owner callback should observe all_slots_idle == true when idle");
+            }
+            ctx_server.set_moe_pressure_owner_cb(nullptr);
+            CHECK_MSG(s_cb_busy_seen.load(std::memory_order_relaxed) > 0,
+                      "Case 5E: pressure owner callback should observe all_slots_idle == false while decoding");
+        }
     } catch (...) {
+        ctx_server.set_moe_pressure_owner_cb(nullptr);
         stop_worker();
         throw;
     }
 
     stop_worker();
+    // Post-terminate kv_flash_offload must return 0 immediately without deadlocking.
+    CHECK_MSG(ctx_server.kv_flash_offload(/*idle_full_evict=*/true) == 0,
+              "Case 5E: kv_flash_offload after terminate() must return 0 cleanly");
     std::printf("  Loopback HTTP lifecycle, security, port-conflict, in-flight stop & IDLE_EVICT PASS\n");
 }
 

@@ -9,6 +9,7 @@
 #include "moe_kvsnap.h"
 #include "moe_pressure_bridge.h"
 #include "android_env_guard.h"
+#include "src/llama-kv-snapshot-store.h"
 #include "src/llama-thread-affinity.h"
 #include "moe_memory.h"
 #include "moe_config.h"
@@ -225,7 +226,16 @@ struct MoeRuntime::Impl {
     server_context                         * kv_snap_server = nullptr;
     std::shared_ptr<llama_kv_snapshot_store> session_kv_snapshot_store;
     std::shared_ptr<std::atomic<bool>>       session_kv_snapshot_enabled_flag;
-    uint32_t                                 session_kv_snapshot_min_tokens = 4096;
+    uint32_t                                 session_kv_snapshot_min_tokens = k_llama_kv_snapshot_default_min_tokens;
+
+    // Last turn diagnostics captured for legacy JNI submit()/next() path (including
+    // system-prompt `.kvsnap` overlay, which is only exercised on the legacy JNI path).
+    mutable std::mutex                       last_diag_mtx;
+    std::string                              last_sysprompt_kvsnap_status = "not_applicable";
+    int32_t                                  last_sysprompt_kvsnap_tokens = 0;
+    double                                   last_sysprompt_kvsnap_ms     = 0.0;
+    bool                                     last_submit_was_legacy_jni   = false;
+    double                                   last_legacy_ttft_ms          = 0.0;
     uint64_t model_file_size = 0;
     int64_t model_file_mtime_ns = 0;
     uint64_t draft_file_size = 0;
@@ -234,6 +244,8 @@ struct MoeRuntime::Impl {
     std::string kvsnap_preloaded_key;
     std::string kvsnap_preloaded_prefix;
     uint64_t kvsnap_preloaded_ext_seq = 0;
+    int32_t kvsnap_preloaded_tokens = 0;
+    double kvsnap_preloaded_load_ms = 0.0;
 
     void reset_server_safely() {
         {

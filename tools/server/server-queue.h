@@ -14,6 +14,7 @@ struct server_queue {
 private:
     int id = 0;
     bool running  = false;
+    bool terminated = false;
     bool sleeping = false;
     bool req_stop_sleeping = false;
     bool req_wakeup = false;
@@ -55,6 +56,11 @@ public:
     bool is_sleeping() {
         std::unique_lock<std::mutex> lock(mutex_tasks);
         return sleeping;
+    }
+
+    bool is_terminated() {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        return terminated;
     }
 
     // end the start_loop routine

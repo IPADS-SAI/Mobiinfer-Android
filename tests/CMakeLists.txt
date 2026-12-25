@@ -470,6 +470,13 @@ if (GGML_HEXAGON)
     if (LLAMA_TESTS_INSTALL)
         install(TARGETS test-hexagon-fusion RUNTIME)
     endif()
+
+    add_executable(test-hexagon-session-recovery test-hexagon-session-recovery.cpp)
+    target_link_libraries(test-hexagon-session-recovery PRIVATE ggml)
+    target_compile_features(test-hexagon-session-recovery PRIVATE cxx_std_17)
+    if (LLAMA_TESTS_INSTALL)
+        install(TARGETS test-hexagon-session-recovery RUNTIME)
+    endif()
 endif()
 # R4a 预读读合并：空 batch / 连续/间隔 run / run > max / 跨层拒绝 /
 # 部分读整段回退 / MERGE_PREFETCH=0|1|2 语义（纯函数，不需要模型/后端）。
@@ -487,6 +494,12 @@ add_executable(test-moe-prefill-scatter test-moe-prefill-scatter.cpp)
 target_link_libraries(test-moe-prefill-scatter PRIVATE ggml)
 llama_test(test-moe-prefill-scatter)
 set_tests_properties(test-moe-prefill-scatter PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+
+add_executable(test-moe-dsp-slot-tables test-moe-dsp-slot-tables.cpp)
+target_include_directories(test-moe-dsp-slot-tables PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_compile_features(test-moe-dsp-slot-tables PRIVATE cxx_std_17)
+llama_test(test-moe-dsp-slot-tables)
+set_tests_properties(test-moe-dsp-slot-tables PROPERTIES TIMEOUT 30)
 
 add_executable(test-moe-decode-split test-moe-decode-split.cpp ../src/llama-moe-env.cpp)
 target_include_directories(test-moe-decode-split PRIVATE
