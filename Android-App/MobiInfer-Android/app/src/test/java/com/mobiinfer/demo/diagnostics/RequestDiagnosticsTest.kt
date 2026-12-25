@@ -33,16 +33,16 @@ class RequestDiagnosticsTest {
 
         // Reload + context reset + session recreate + pressure eviction all surface once.
         tracker.recordModelUnloaded("unload_model")
-        tracker.recordModelLoaded("model-b", "switch_model")
+        tracker.recordModelLoaded("model-b", "load_model")
         tracker.recordContextReset("clear_context")
-        tracker.recordSessionRecreated("new_session")
-        tracker.recordPressureEvicted("pressure_evict")
+        tracker.recordSessionRecreated("restore_conversation")
+        tracker.recordPressureEvicted("pressure_kv_evict")
         val dirty = tracker.consumeForRequest()
         assertTrue(dirty.modelReloaded)
         assertTrue(dirty.contextReset)
         assertTrue(dirty.sessionRecreated)
         assertTrue(dirty.pressureEvicted)
-        assertEquals("pressure_evict", dirty.lastLifecycleReason)
+        assertEquals("pressure_kv_evict", dirty.lastLifecycleReason)
 
         // Subsequent request observes clean delta again.
         val after = tracker.consumeForRequest()
@@ -157,7 +157,7 @@ class RequestDiagnosticsTest {
               "kv_used_tokens": 5184,
               "kv_capacity_tokens": 32768,
               "kv_overflow": "none",
-              "kv_offload_mode": "paged",
+              "kv_offload_mode": "streaming",
               "cache_prompt_requested": false,
               "slot_kv_reused": false,
               "slot_reset_forced": true,
@@ -180,7 +180,7 @@ class RequestDiagnosticsTest {
                 "store_corrupt": 1
               },
               "sysprompt_kvsnap": {
-                "status": "hit",
+                "status": "hit_on_submit",
                 "tokens": 512,
                 "load_ms": 18.5
               }
@@ -197,20 +197,20 @@ class RequestDiagnosticsTest {
             backend = "hexagon_npu_v79",
             serverDiag = legacyParsed,
             totalMs = 2660.0,
-            lifecycle = LifecycleDelta(contextReset = true, lastLifecycleReason = "restore_turns"),
+            lifecycle = LifecycleDelta(contextReset = true, lastLifecycleReason = "reset_and_restore"),
         )
         val legacyReq = RequestDiagnosticsFormatter.formatRequestLine(legacyDiag)
         val legacySnap = RequestDiagnosticsFormatter.formatKvSnapshotLine(legacyDiag)
         assertTrue(legacyReq.contains("path=legacy_moe_jni"))
-        assertTrue(legacyReq.contains("kv_mode=paged"))
+        assertTrue(legacyReq.contains("kv_mode=streaming"))
         assertTrue(legacyReq.contains("ctx_reset=1"))
         assertTrue(legacyReq.contains("slot_reset=1(restore_failed)"))
-        assertTrue(legacyReq.contains("lifecycle_reason=restore_turns"))
+        assertTrue(legacyReq.contains("lifecycle_reason=reset_and_restore"))
         assertTrue(legacySnap.contains("store=session_disk+sysprompt"))
         assertTrue(legacySnap.contains("restore=failed_invalidated"))
         assertTrue(legacySnap.contains("invalidation=restore_corrupt_cleared"))
         assertTrue(legacySnap.contains("stats=h2/m1/s3/e1/c1"))
-        assertTrue(legacySnap.contains("sysprompt=hit(512tok/18.5ms)"))
+        assertTrue(legacySnap.contains("sysprompt=hit_on_submit(512tok/18.5ms)"))
 
         // 2. Empty / malformed native JSON fails soft to null.
         assertNull(RequestDiagnosticsFormatter.parseNativeDiagnosticsJson(null))
@@ -232,7 +232,7 @@ class RequestDiagnosticsTest {
             contextLimit = 8192,
             truncationReason = TruncationReason.CONTEXT_LIMIT,
             kvSnapshotEnabledFallback = true,
-            lifecycle = LifecycleDelta(pressureEvicted = true, lastLifecycleReason = "pressure_evict"),
+            lifecycle = LifecycleDelta(pressureEvicted = true, lastLifecycleReason = "pressure_kv_evict"),
         )
         val denseReq = RequestDiagnosticsFormatter.formatRequestLine(denseOverflow)
         val denseSnap = RequestDiagnosticsFormatter.formatKvSnapshotLine(denseOverflow)
@@ -243,5 +243,127 @@ class RequestDiagnosticsTest {
         assertFalse("Must redact IP", denseReq.contains("192.0.2.44"))
         assertFalse("Must redact sk- secret", denseReq.contains("sk-1234567890"))
         assertTrue(denseSnap.contains("enabled=1 propagated=0 store=none min_tokens=4096 restore=not_attempted"))
+    }
+
+    @Test
+    fun observePressureStepDistinguishesRealIdleEvictionFromStreamingAndNoOpSteps() {
+        val tracker = SessionLifecycleTracker()
+        val mib = 1024L * 1024L
+
+        // 1. Not executed -> false.
+        assertFalse(
+            tracker.observePressureStep(
+                lowMb = 1200,
+                highMb = 1800,
+                raw = longArrayOf(0L, 0L, 0L, 0L, 0L, 0L, 1L, 0L, 512L * mib, 2L, 2L, 512L * mib),
+            )
+        )
+        assertFalse(tracker.peek().pressureEvicted)
+
+        // 2. Lossless STREAMING KV offload (mode=1) with large kv_offloaded_bytes -> MUST NOT mark evicted!
+        assertFalse(
+            tracker.observePressureStep(
+                lowMb = 1200,
+                highMb = 1800,
+                raw = longArrayOf(1L, 0L, 256L * mib, 0L, 0L, 0L, 2L, 0L, 512L * mib, 2L, 1L, 256L * mib),
+            )
+        )
+        assertFalse(tracker.peek().pressureEvicted)
+
+        // 3. Pure Tier-3 MoE expert-pool shrink (mode=0, last_kv_offloaded=0) -> MUST NOT mark evicted!
+        assertFalse(
+            tracker.observePressureStep(
+                lowMb = 1200,
+                highMb = 1800,
+                raw = longArrayOf(1L, 0L, 128L * mib, 128L * mib, 128L * mib, 256L * mib, 3L, 0L, 0L, 3L, 0L, 0L),
+            )
+        )
+        assertFalse(tracker.peek().pressureEvicted)
+
+        // 4. Genuine IDLE_EVICT (mode=2) with newly offloaded bytes > 0 -> marks pressure_evicted=1!
+        assertTrue(
+            tracker.observePressureStep(
+                lowMb = -1,
+                highMb = -1,
+                raw = longArrayOf(1L, 0L, 300L * mib, 0L, 0L, 0L, 4L, 0L, 300L * mib, 2L, 2L, 300L * mib),
+            )
+        )
+        val evictedDelta = tracker.consumeForRequest()
+        assertTrue(evictedDelta.pressureEvicted)
+        assertEquals("pressure_kv_evict", evictedDelta.lastLifecycleReason)
+
+        // 5. Subsequent steady-state step while still in IDLE_EVICT (last_kv_offloaded=0) -> MUST NOT re-trigger!
+        assertFalse(
+            tracker.observePressureStep(
+                lowMb = 1200,
+                highMb = 1800,
+                raw = longArrayOf(1L, 0L, 0L, 0L, 0L, 0L, 5L, 0L, 300L * mib, 2L, 2L, 0L),
+            )
+        )
+        assertFalse(tracker.consumeForRequest().pressureEvicted)
+
+        // 6. Legacy 10-element fallback: non-sentinel ignores cumulative kv_offloaded_bytes;
+        //    bg-idle sentinel triggers only on delta/growth and resets baseline on context reset.
+        assertFalse(
+            tracker.observePressureStep(
+                lowMb = 1200,
+                highMb = 1800,
+                raw = longArrayOf(1L, 0L, 64L * mib, 0L, 0L, 0L, 6L, 0L, 256L * mib, 2L),
+            )
+        )
+        assertTrue(
+            tracker.observePressureStep(
+                lowMb = -1,
+                highMb = -1,
+                raw = longArrayOf(1L, 0L, 256L * mib, 0L, 0L, 0L, 7L, 0L, 256L * mib, 2L),
+            )
+        )
+        assertTrue(tracker.consumeForRequest().pressureEvicted)
+        // Repeat bg-idle with zero delta and same cumulative bytes -> false.
+        assertFalse(
+            tracker.observePressureStep(
+                lowMb = -1,
+                highMb = -1,
+                raw = longArrayOf(1L, 0L, 0L, 0L, 0L, 0L, 8L, 0L, 256L * mib, 2L),
+            )
+        )
+        // After context reset, legacy baseline resets to 0 so a new smaller eviction triggers cleanly.
+        tracker.recordContextReset("clear_context")
+        tracker.consumeForRequest()
+        assertTrue(
+            tracker.observePressureStep(
+                lowMb = -1,
+                highMb = -1,
+                raw = longArrayOf(1L, 0L, 0L, 0L, 0L, 0L, 9L, 0L, 128L * mib, 2L),
+            )
+        )
+        assertTrue(tracker.consumeForRequest().pressureEvicted)
+    }
+
+    @Test
+    fun earlyPreSlotFailureNeverLeaksPriorTurnDiagnostics() {
+        // Simulates Turn 1 succeeded, then Turn 2 fails before processUserPrompt() or after
+        // native clear_last_request_diagnostics() / reset_dense_diagnostics() returns "{}".
+        val clearedNative = RequestDiagnosticsFormatter.parseNativeDiagnosticsJson("{}")
+        assertNull(clearedNative)
+
+        val turn2Error = RequestDiagnosticsFormatter.assemble(
+            requestSeq = 2L,
+            path = ExecutionPath.LEGACY_MOE_JNI,
+            outcome = RequestOutcome.ERROR,
+            modelId = "qwen4-35b-a3b",
+            backend = "hexagon_npu_v79",
+            serverDiag = clearedNative,
+            totalMs = 12.0,
+            contextLimit = 16384,
+            kvSnapshotEnabledFallback = true,
+        )
+        assertEquals(0, turn2Error.promptTokensTotal)
+        assertEquals(0, turn2Error.cachedTokens)
+        assertEquals(0, turn2Error.evalTokens)
+        assertEquals(0, turn2Error.decodeTokens)
+        val line = RequestDiagnosticsFormatter.formatRequestLine(turn2Error)
+        assertTrue(line.contains("seq=2 path=legacy_moe_jni outcome=error"))
+        assertTrue(line.contains("prompt_tokens=0 cached_tokens=0 eval_tokens=0"))
     }
 }

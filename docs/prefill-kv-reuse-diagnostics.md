@@ -13,9 +13,10 @@ They are delivered simultaneously to:
 
 1. **In-app Runtime Logs** (`RuntimeLogBuffer`) and exported **Diagnostic Report** (`## Recent Request Diagnostics` section, last 32 lines).
 2. **Android `logcat`** (tag `LlamaEngine`, level `INFO`, plus native `[kv-snapshot]` lifecycle/HIT/SAVED/FAILED lines under `LlamaJNI` / `MoeRuntime`).
-3. **Embedded HTTP `/v1/chat/completions`** (opt-in, backward-compatible): when the client sets `mobi_progress: true` (used by the Android app), `return_progress: true`, `stream_options.include_usage: true`, or `cli: true`, the final completion payload includes:
+3. **Embedded HTTP `/v1/chat/completions`** (opt-in, backward-compatible): when the client sets `mobi_progress: true` (used by the Android app), `return_progress: true`, or `stream_options.include_usage: true`, the final completion payload includes:
    - `mobi_diagnostics`: structured JSON object with the exact server-side token, timing, KV ledger, slot reset, and KV snapshot fields.
    - `timings.prompt_restore_ms`: emitted inside `timings` when a disk KV snapshot restore occurred (`> 0`).
+   - *(On the Legacy MoE JNI and Dense Direct-JNI paths, `LlamaEngine` reads the same JSON schema via `nativeReadLastRequestDiagnostics()`.)*
 
 ---
 
@@ -28,10 +29,10 @@ Inspect the `[request]` and `[kv-snapshot]` lines for Run 1 and Run 2 side by si
 | `cached_tokens = prompt_tokens - 1`, `eval_tokens = 1`, `prefill_ms` dropped sharply, yet UI `Prefill tok/s` looks **lower** | **Measurement-formula artifact** (`1 / prefill_ms` on 100% prefix hit); cache *did* hit | `prefix_src=ram_slot` (or `disk_snapshot`), `eval_tokens=1`, `ttft_ms` / `prefill_ms` much smaller than Run 1 |
 | `cached_tokens > 0`, `prefill_ms` small, but `total_ms` stayed high or slower | **Decode or thermal throttling**, not prefill miss | `decode_tps` dropped vs Run 1, or `gen_tokens` differed |
 | `cached_tokens > 0`, `prefix_src=disk_snapshot`, `restore_ms` large | **Disk snapshot hit**, offset by UFS restore I/O | `restore=hit`, `restore_ms` dominates `prefill_ms` |
-| `cached_tokens = 0`, `ctx_reset=1` or `session_recreated=1` or `model_reloaded=1` | **Context reset / new chat / reload** cleared live slot KV before Run 2 | `lifecycle_reason=...`, `slot_reset=1(...)` |
+| `cached_tokens = 0`, `ctx_reset=1` or `session_recreated=1` or `model_reloaded=1` | **Context reset / new chat / reload** cleared live slot KV before Run 2 | `lifecycle_reason=...`, `slot_reset=1(...)` or `slot_reset=0(prefix_mismatch)` |
 | `cached_tokens = 0`, `restore=skip_below_min_tokens` | Prompt is shorter than `min_tokens` (`4096`) after a slot clear/new chat, so disk snapshot never saved or restored | `prompt_tokens < 4096`, `save=skip_below_min_tokens` on Run 1 |
 | `cached_tokens = 0`, `restore=skip_strict_prefix` | Hybrid/recurrent model (`n_swa == 0`, non-part `seq_rm`) requires prompt length strictly greater than saved snapshot length (`prompt_len > saved_tokens`) | `restore=skip_strict_prefix` on exact-length repeat after reset |
-| `cached_tokens = 0`, `pressure_evicted=1` or `slot_reset=1(kv_evicted_no_snapshot)` | **OS memory pressure** evicted KV between turns | `pressure_evicted=1`, `slot_reset=1(kv_evicted...)` |
+| `cached_tokens = 0`, `pressure_evicted=1` or `slot_reset=1(kv_evicted_no_snapshot)` | **OS memory pressure** evicted KV between turns | `pressure_evicted=1`, `slot_reset=1(kv_evicted_no_snapshot)` |
 | `cached_tokens = 0`, `restore=skip_swa` / `skip_media` / `skip_spec_mismatch` / `skip_draft_mismatch` | Model architecture, media input, or runtime/draft config mismatch prevented disk snapshot reuse | See §5 skip & invalidation table |
 
 ---
@@ -157,15 +158,31 @@ MobiInfer-Android maintains **two separate disk KV snapshot mechanisms** plus **
 | `restore_corrupt_cleared` | Corrupt or unreadable snapshot file was detected during load and purged (`store_corrupt` incremented). |
 | `restore_failed_cleared` | Restore failed validation/state load and slot KV was reset cleanly. |
 
+### `sysprompt_kvsnap.status` (`sysprompt=` in `[kv-snapshot]`, Legacy MoE JNI only)
+
+Emitted only when `sysprompt` is not `not_applicable` (Legacy MoE JNI fresh conversations using `mobiinfer::KvSnapStore`):
+
+| Value | Meaning |
+| --- | --- |
+| `hit_preloaded` | System-prompt `.kvsnap` was already preloaded in `setSystemPrompt()` and reused directly on `submit()`. |
+| `hit_on_submit` | System-prompt `.kvsnap` matched on disk and restored synchronously inside `submit()` (`(<tokens>tok/<load_ms>ms)` appended). |
+| `saved` | Cold system prompt was prefilled and saved as a new `.kvsnap` entry before continuing the turn. |
+| `miss` | Eligible fresh system-prompt conversation had no matching `.kvsnap` and did not save one. |
+| `failed_invalidated` | On-disk `.kvsnap` restore failed; corrupt entry was invalidated and turn fell back to cold prefill. |
+| `skip_prefix_mismatch` | Chat template dynamically rewrote the system prefix so preloaded slot state could not be reused. |
+| `skip_ineligible` | Conversation was ineligible for system-prompt `.kvsnap` (e.g. vision loaded, media attached, or non-fresh turn); preloaded state discarded. |
+| `not_applicable` | Server-First HTTP, Dense Direct-JNI, or follow-up turn (`sysprompt=` field omitted from `[kv-snapshot]` line). |
+
 ### Inter-request Lifecycle & Slot Reset Signals (`[request]`)
 
 | Field | Meaning |
 | --- | --- |
 | `model_reloaded=1` | Model was reloaded or switched between the previous request and this request (`lifecycle_reason=load_model` / `unload_model`). |
-| `ctx_reset=1` | Conversation KV context was explicitly cleared (`clear_context`, `apply_system_prompt`, `reset_and_restore`, `restore_turns`). |
-| `session_recreated=1` | Chat session/server bridge was recreated (`new_session`, `vision_reload`). |
-| `pressure_evicted=1` | Android memory-pressure callback reported KV eviction (`evicted_bytes > 0`) since the previous request. |
-| `slot_reset=1(<reason>)` | Server slot 0 cleared KV before prefill: `cache_prompt_false`, `prefix_mismatch`, `kv_evicted_no_snapshot`, `restore_failed`, `no_usable_checkpoint`, `kv_cache_rm_failed`. |
+| `ctx_reset=1` | Conversation KV context was explicitly cleared (`lifecycle_reason=clear_context`, `reset_with_system_prompt`, or `reset_and_restore`). |
+| `session_recreated=1` | Chat session/server bridge was recreated (`lifecycle_reason=restore_conversation` or `vision_reload`). |
+| `pressure_evicted=1` | Android memory-pressure step actually evicted KV into `LLAMA_KV_OFFLOAD_MODE_IDLE_EVICT` with newly offloaded bytes `> 0` since the previous request (`lifecycle_reason=pressure_kv_evict`). Lossless `STREAMING` KV offload and MoE-only expert-pool resizing do **not** set `pressure_evicted=1`. |
+| `slot_reset=1(<reason>)` | Server slot 0 forcibly cleared KV before prefill: `cache_prompt_false`, `kv_evicted_no_snapshot`, `restore_failed`, `no_usable_checkpoint`. |
+| `slot_reset=0(<reason>)` | No forced slot reset: `none` (normal prefix hit or empty slot) or `prefix_mismatch` (normal prompt divergence on a previously non-empty slot). |
 | `kv_overflow=<state>` | `none`, `context_shifted` (rolling context shift), `context_limit_truncated` (hit `n_ctx` during generation), or `exceed_context_error` (prompt exceeded `n_ctx`). |
 
 ---

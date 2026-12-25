@@ -16,10 +16,12 @@ enum class RequestOutcome(val wireValue: String) {
     ERROR("error"),
 }
 
+const val DEFAULT_KV_SNAPSHOT_MIN_TOKENS: Int = 4096
+
 data class KvSnapshotDiagnostics(
     val enabled: Boolean = false,
     val propagated: Boolean = false,
-    val minTokens: Int = 4096,
+    val minTokens: Int = DEFAULT_KV_SNAPSHOT_MIN_TOKENS,
     val store: String = "none",
     val restoreStatus: String = "not_attempted",
     val restoredTokens: Int = 0,

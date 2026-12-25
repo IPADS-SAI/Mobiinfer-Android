@@ -10,6 +10,7 @@
 
 // TODO: prevent including the whole server-common.h as we only use server_tokens
 #include "server-common.h"
+#include "../../src/llama-kv-snapshot-store.h"
 
 using json = nlohmann::ordered_json;
 
@@ -355,7 +356,7 @@ struct result_mobi_diagnostics {
     // Session disk KV snapshot state
     bool        kv_snap_enabled         = false;
     bool        kv_snap_propagated      = false;
-    uint32_t    kv_snap_min_tokens      = 4096;
+    uint32_t    kv_snap_min_tokens      = k_llama_kv_snapshot_default_min_tokens;
     std::string kv_snap_restore_status  = "not_attempted";
     int32_t     kv_snap_restored_tokens = 0;
     std::string kv_snap_save_status     = "not_attempted";

@@ -50,7 +50,7 @@ object RequestDiagnosticsFormatter {
         val kvSnapshot = KvSnapshotDiagnostics(
             enabled = snapEnabled,
             propagated = snapPropagated,
-            minTokens = snapMap?.get("min_tokens").asIntOrDefault(4096).coerceAtLeast(0),
+            minTokens = snapMap?.get("min_tokens").asIntOrDefault(DEFAULT_KV_SNAPSHOT_MIN_TOKENS).coerceAtLeast(0),
             store = inferredStore,
             restoreStatus = snapMap?.get("restore_status").asEnumOrDefault("not_attempted"),
             restoredTokens = snapMap?.get("restored_tokens").asIntOrDefault(0).coerceAtLeast(0),

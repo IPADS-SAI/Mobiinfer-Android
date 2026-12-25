@@ -158,15 +158,15 @@ struct server_context {
     void configure_kv_snapshot_store(
             const std::string & snapshot_dir,
             bool                enabled,
-            uint64_t            max_bytes   = 2560ULL * 1024ULL * 1024ULL,
-            size_t              max_entries = 8,
-            uint32_t            min_tokens  = 4096);
+            uint64_t            max_bytes   = k_llama_kv_snapshot_default_max_bytes,
+            size_t              max_entries = k_llama_kv_snapshot_default_max_entries,
+            uint32_t            min_tokens  = k_llama_kv_snapshot_default_min_tokens);
 
     // Attach an externally owned, thread-safe llama_kv_snapshot_store + live enable flag.
     void set_kv_snapshot_store(
             std::shared_ptr<llama_kv_snapshot_store> store,
             std::shared_ptr<std::atomic<bool>>       enabled_flag,
-            uint32_t                                 min_tokens = 4096);
+            uint32_t                                 min_tokens = k_llama_kv_snapshot_default_min_tokens);
 
     void set_kv_snapshot_enabled(bool enabled);
     server_kv_snapshot_stats get_kv_snapshot_stats() const;
@@ -181,6 +181,7 @@ struct server_context {
     // Thread-safe snapshot of the most recently completed (or context-overflow
     // rejected) request's structured prefill & KV reuse diagnostics.
     result_mobi_diagnostics get_last_request_diagnostics() const;
+    void clear_last_request_diagnostics();
 };
 
 

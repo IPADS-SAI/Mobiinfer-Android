@@ -1086,6 +1086,59 @@ int main() {
                           !r_dis.mobi_diag.kv_snap_enabled,
                           "Scenario 9A: disabled snapshot reports skip_disabled");
 
+                // B2 regression: evicted KV backing buffers (pos_min == -1 && is_evicted)
+                // on a cached slot must report slot_reset_forced=true + kv_evicted_no_snapshot
+                // (never misclassified as prefix_mismatch).
+                {
+                    llama_context * ctx_tgt = diag_srv.ctx.get_llama_context();
+                    REQUIRE(ctx_tgt != nullptr, "Scenario 9A: get_llama_context non-null");
+                    const size_t released = llama_memory_release_buffers(llama_get_memory(ctx_tgt));
+                    CHECK_MSG(released > 0u && llama_memory_is_evicted(llama_get_memory(ctx_tgt)),
+                              "Scenario 9A: llama_memory_release_buffers evicted KV buffers");
+                    const auto r_evict = run_completion(diag_srv.ctx, doc_prefix, 2, /*cache_prompt=*/true);
+                    sync_server_idle(diag_srv.ctx);
+                    CHECK_MSG(r_evict.mobi_diag.cached_tokens == 0 &&
+                              r_evict.mobi_diag.slot_reset_forced &&
+                              r_evict.mobi_diag.slot_reset_reason == "kv_evicted_no_snapshot",
+                              "Scenario 9A: evicted slot reset reports kv_evicted_no_snapshot (got forced=" +
+                              std::to_string(r_evict.mobi_diag.slot_reset_forced) + " reason=" +
+                              r_evict.mobi_diag.slot_reset_reason + ")");
+                }
+
+                // B1 regression: clear_last_request_diagnostics() clears Turn N-1 state so a
+                // subsequent pre-slot failure never leaks prior turn counts; cancelling a
+                // streaming task records the cancelled turn instead of Turn N-1.
+                {
+                    CHECK_MSG(diag_srv.ctx.get_last_request_diagnostics().present,
+                              "Scenario 9A: last diag present before clear");
+                    diag_srv.ctx.clear_last_request_diagnostics();
+                    const auto cleared = diag_srv.ctx.get_last_request_diagnostics();
+                    CHECK_MSG(!cleared.present && cleared.eval_tokens == 0 && cleared.cached_tokens == 0,
+                              "Scenario 9A: clear_last_request_diagnostics() wipes Turn N-1 state");
+
+                    auto rd = diag_srv.ctx.get_response_reader();
+                    server_task cancel_task(SERVER_TASK_TYPE_COMPLETION);
+                    cancel_task.id = rd.get_new_id();
+                    cancel_task.id_slot = 0;
+                    cancel_task.params.n_predict = 256;
+                    cancel_task.params.cache_prompt = false;
+                    cancel_task.params.stream = true;
+                    cancel_task.params.sampling.ignore_eos = true;
+                    cancel_task.params.sampling.temp = 0.0f;
+                    cancel_task.tokens.insert(other_turn);
+                    rd.post_task(std::move(cancel_task));
+                    auto first_chunk = rd.next([]() { return false; });
+                    REQUIRE(first_chunk != nullptr && !first_chunk->is_error(),
+                            "Scenario 9A: streaming task produced initial token before cancel");
+                    rd.stop();
+                    sync_server_idle(diag_srv.ctx);
+                    const auto cancel_diag = diag_srv.ctx.get_last_request_diagnostics();
+                    CHECK_MSG(cancel_diag.present &&
+                              cancel_diag.prompt_tokens_total == (int32_t) other_turn.size(),
+                              "Scenario 9A: cancelled turn records its own prompt_tokens_total (got " +
+                              std::to_string(cancel_diag.prompt_tokens_total) + ")");
+                }
+
                 // Context overflow (> 512 tokens) -> error response + exceed_context_error recorded
                 {
                     auto rd = diag_srv.ctx.get_response_reader();

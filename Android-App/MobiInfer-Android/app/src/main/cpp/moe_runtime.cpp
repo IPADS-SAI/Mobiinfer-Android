@@ -2337,9 +2337,15 @@ void MoeRuntime::setSessionKvSnapshotStore(
             attached_live = true;
         }
     }
-    LOGi("[kv-snapshot] attached: enabled=%d store_open=%d attached_live=%d min_tokens=%u max_mib=%llu entries=%zu",
-         enabled_now ? 1 : 0, store_open ? 1 : 0, attached_live ? 1 : 0,
-         min_tokens, (unsigned long long) max_mib, entry_count);
+    if (attached_live) {
+        LOGi("[kv-snapshot] attached: enabled=%d store_open=%d attached_live=1 min_tokens=%u max_mib=%llu entries=%zu",
+             enabled_now ? 1 : 0, store_open ? 1 : 0,
+             min_tokens, (unsigned long long) max_mib, entry_count);
+    } else {
+        LOGd("[kv-snapshot] staged: enabled=%d store_open=%d attached_live=0 min_tokens=%u max_mib=%llu entries=%zu",
+             enabled_now ? 1 : 0, store_open ? 1 : 0,
+             min_tokens, (unsigned long long) max_mib, entry_count);
+    }
 }
 
 void MoeRuntime::invalidateKvSnapPreload() {
@@ -2812,6 +2818,22 @@ void MoeRuntime::addImage(const uint8_t * data, size_t size) {
 void MoeRuntime::submit(const std::string & text, int n_predict) {
     impl->check_worker();
     if (impl->reader) throw std::runtime_error("A completion is already active");
+    // Clear prior turn's native diagnostics at submit() entry so any pre-slot
+    // failure (vision reload, template error, early cancel) never leaks Turn N-1.
+    {
+        std::lock_guard<std::mutex> lock(impl->kv_snapshot_mtx);
+        if (impl->kv_snap_server) {
+            impl->kv_snap_server->clear_last_request_diagnostics();
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(impl->last_diag_mtx);
+        impl->last_sysprompt_kvsnap_status = "not_applicable";
+        impl->last_sysprompt_kvsnap_tokens = 0;
+        impl->last_sysprompt_kvsnap_ms     = 0.0;
+        impl->last_submit_was_legacy_jni   = true;
+        impl->last_legacy_ttft_ms          = 0.0;
+    }
     if (!impl->files.empty() && !impl->vision_loaded) {
         if (impl->vision_path.empty()) {
             throw std::runtime_error("Image input requires an mmproj model");
@@ -3174,6 +3196,20 @@ void MoeRuntime::restore(const std::vector<RestoreTurn> & turns) {
 
 void MoeRuntime::resetPerformanceStats() {
     impl->last_performance_stats = {0.0, 0.0, 0.0, 0.0, 0.0};
+    {
+        std::lock_guard<std::mutex> lock(impl->kv_snapshot_mtx);
+        if (impl->kv_snap_server) {
+            impl->kv_snap_server->clear_last_request_diagnostics();
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(impl->last_diag_mtx);
+        impl->last_sysprompt_kvsnap_status = "not_applicable";
+        impl->last_sysprompt_kvsnap_tokens = 0;
+        impl->last_sysprompt_kvsnap_ms     = 0.0;
+        impl->last_submit_was_legacy_jni   = false;
+        impl->last_legacy_ttft_ms          = 0.0;
+    }
 }
 
 std::array<double, 5> MoeRuntime::performanceStats() const {
@@ -3181,10 +3217,16 @@ std::array<double, 5> MoeRuntime::performanceStats() const {
 }
 
 std::string MoeRuntime::lastRequestDiagnosticsJson() const {
-    if (!impl->server) {
-        return "{}";
+    // Acquire kv_snapshot_mtx to read kv_snap_server safely against reset_server_safely().
+    // Lock order: kv_snapshot_mtx -> server_context::last_request_diag_mtx (never reversed).
+    result_mobi_diagnostics diag{};
+    {
+        std::lock_guard<std::mutex> lock(impl->kv_snapshot_mtx);
+        if (!impl->kv_snap_server) {
+            return "{}";
+        }
+        diag = impl->kv_snap_server->get_last_request_diagnostics();
     }
-    const auto diag = impl->server->get_last_request_diagnostics();
     if (!diag.present) {
         return "{}";
     }

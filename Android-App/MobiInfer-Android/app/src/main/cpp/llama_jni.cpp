@@ -530,6 +530,8 @@ static const char * runtime_backend_code(RuntimeBackend b) {
     return "CPU";
 }
 
+static void reset_dense_diagnostics();
+
 extern "C"
 JNIEXPORT void JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_resetPerformanceStatsNative(
@@ -540,6 +542,7 @@ Java_com_mobiinfer_demo_LlamaEngine_resetPerformanceStatsNative(
     if (g_context) {
         llama_perf_context_reset(g_context);
     }
+    reset_dense_diagnostics();
 }
 
 extern "C"
@@ -2882,9 +2885,11 @@ Java_com_mobiinfer_demo_LlamaEngine_processUserPrompt(
         jint n_predict
 ) {
     g_context_truncated = false;
+    reset_dense_diagnostics();
     if (g_moe_runtime) {
         ScopedJniUtfChars text(env, juser_prompt);
         if (!text) {
+            g_moe_runtime->resetPerformanceStats();
             return 1;
         }
         const std::string prompt = text.str();
@@ -3893,7 +3898,10 @@ Java_com_mobiinfer_demo_LlamaEngine_nativePressureStep(
     // Elements [0..6] preserve exact backward-compatible ABI contract;
     // [7..9] append KV-First pressure ladder observability:
     //   [7] = kv_trimmed_bytes, [8] = kv_offloaded_bytes, [9] = pressure_tier (0..3)
-    jlong values[10] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    // [10..11] append per-step KV offload/eviction disambiguation:
+    //   [10] = kv_offload_mode (0=NONE, 1=STREAMING, 2=IDLE_EVICT)
+    //   [11] = last_kv_offloaded_bytes (per-step newly offloaded/evicted bytes)
+    jlong values[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     auto & pressure = mobiinfer::pressure_controller();
     if (g_moe_runtime) {
         const bool elastic_on = pressure.is_elastic();
@@ -3914,6 +3922,8 @@ Java_com_mobiinfer_demo_LlamaEngine_nativePressureStep(
             values[7] = (jlong) outcome.stats.kv_trimmed_bytes;
             values[8] = (jlong) outcome.stats.kv_offloaded_bytes;
             values[9] = (jlong) outcome.stats.pressure_tier;
+            values[10] = (jlong) outcome.stats.kv_offload_mode;
+            values[11] = (jlong) outcome.stats.last_kv_offloaded_bytes;
             LOGi("moe-pressure: low=%d high=%d need=%d cooldown=%d busy=%d executed=%d tier=%d kv_mode=%d "
                  "delta=%lld kv_trim=%llu kv_offload=%llu moe_slots=%d/%d window=%zu pool=%zu full=%zu generation=%llu",
                  low_mb, high_mb, need_mb, cooldown_ms, outcome.busy ? 1 : 0, outcome.executed ? 1 : 0,
@@ -3947,9 +3957,9 @@ Java_com_mobiinfer_demo_LlamaEngine_nativePressureStep(
             }
         }
     }
-    jlongArray out = env->NewLongArray(10);
+    jlongArray out = env->NewLongArray(12);
     if (!out) return nullptr;
-    env->SetLongArrayRegion(out, 0, 10, values);
+    env->SetLongArrayRegion(out, 0, 12, values);
     return out;
 }
 

@@ -629,9 +629,13 @@ class LlamaEngine private constructor(
             loadedContextSize = { loadedContextSize },
             nativePressureStep = { lowMb, highMb, needMb, cooldownMs, requestedAtMs ->
                 nativePressureStep(lowMb, highMb, needMb, cooldownMs, requestedAtMs).also { raw ->
-                    if (raw.size >= 9 && raw[0] != 0L && raw[8] > 0L) {
-                        lifecycleTracker.recordPressureEvicted("pressure_kv_offload")
-                    }
+                    lifecycleTracker.observePressureStep(
+                        lowMb = lowMb,
+                        highMb = highMb,
+                        raw = raw,
+                        bgIdleLowSentinel = PRESSURE_BG_IDLE_KV_OFFLOAD_LOW_MB,
+                        bgIdleHighSentinel = PRESSURE_BG_IDLE_KV_OFFLOAD_HIGH_MB,
+                    )
                 }
             },
             nativePressureNotify = ::nativePressureNotify,
@@ -2661,6 +2665,7 @@ class LlamaEngine private constructor(
         )
         val jniReplyBuf = StringBuilder()
         var jniFirstTokenNs = 0L
+        var enteredNativePrompt = false
         try {
             pressureController.onInferenceStarted()
             adpfHint.beginInference()
@@ -2683,6 +2688,7 @@ class LlamaEngine private constructor(
             pendingNativeImages.clear()
             pendingNativeVideoPrefill = false
 
+            enteredNativePrompt = true
             processUserPrompt(message, effectivePredictLength).let { result ->
                 if (result != 0) {
                     Log.e(TAG, "Failed to process user prompt: $result")
@@ -2759,7 +2765,7 @@ class LlamaEngine private constructor(
                     outcome = RequestOutcome.CANCELLED,
                     modelId = diagModelId,
                     backend = diagBackend,
-                    serverDiag = readNativeDiagnosticsSafe(),
+                    serverDiag = if (enteredNativePrompt) readNativeDiagnosticsSafe() else null,
                     clientTtftMs = jniClientTtftMs,
                     totalMs = jniTotalMs,
                     contextLimit = activeContextSize,
@@ -2789,7 +2795,7 @@ class LlamaEngine private constructor(
                     outcome = if (isOverflow) RequestOutcome.CONTEXT_OVERFLOW else RequestOutcome.ERROR,
                     modelId = diagModelId,
                     backend = diagBackend,
-                    serverDiag = readNativeDiagnosticsSafe(),
+                    serverDiag = if (enteredNativePrompt) readNativeDiagnosticsSafe() else null,
                     clientTtftMs = jniClientTtftMs,
                     totalMs = jniTotalMs,
                     contextLimit = activeContextSize,

@@ -5053,6 +5053,8 @@ private:
                                         slot.prompt.tokens.clear();
                                         slot.prompt.checkpoints.clear();
                                         slot.spec_ckpt.clear();
+                                        slot.diag_slot_reset_forced = true;
+                                        slot.diag_slot_reset_reason = "kv_evicted_no_snapshot";
                                         n_past   = 0;
                                         pos_next = 0;
                                     } else {
@@ -6769,6 +6771,10 @@ void server_context::set_kv_diag_log_cb(kv_diag_log_cb_t cb) {
 result_mobi_diagnostics server_context::get_last_request_diagnostics() const {
     std::lock_guard<std::mutex> lock(impl->last_request_diag_mtx);
     return impl->last_request_diag;
+}
+
+void server_context::clear_last_request_diagnostics() {
+    impl->record_last_request_diagnostics(result_mobi_diagnostics{});
 }
 
 // compute the token count of prompt[0..byte_pos)
