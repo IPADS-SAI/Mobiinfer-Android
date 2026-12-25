@@ -61,6 +61,7 @@ struct MoeMemoryProbe {
     bool draft_swa = false;              // True when draft uses fixed-window SWA KV (e.g. Qwen4 DFlash2)
     int  draft_n_swa = 0;                // Effective draft SWA window in tokens (0 = non-SWA or legacy narrow SWA)
     bool draft_kv_q8_0 = false;          // True when draft KV cache uses native Hexagon Q8_0 quantization
+    bool draft_zero_kv = false;          // True for zero-KV drafts (DRAFT_DSPINE / DRAFT_MTP) that allocate no draft KV cache
     bool eager_mmproj = false;           // True when mmproj is loaded upfront; false = deferred until image
     bool phase_reuse = true;             // Prefill bank overlaps decode pool when chunk_paging is off
     bool chunk_paging = false;           // Elastic chunk paging (dedicated bank + K-aligned window)
@@ -343,7 +344,8 @@ inline int64_t moe_kv_bytes_per_token(
     // Speculative draft (DFlash2/DSpark, up to 5 layers):
     // MiniCPM5 DSpark uses 2x128=256 KV dim (5,120 B/tok F16; 2,720 B/tok Q8_0);
     // others use 512 KV dim (10,240 B/tok F16; 5,440 B/tok Q8_0).
-    if (probe.draft_n_max > 0) {
+    // Zero-KV drafts (DRAFT_DSPINE / DRAFT_MTP) allocate no draft KV cache.
+    if (probe.draft_n_max > 0 && !probe.draft_zero_kv) {
         const int64_t draft_bpt_per_layer = probe.is_minicpm5
             ? (draft_q8_0 ? 544LL : 1024LL)
             : (draft_q8_0 ? 1088LL : 2048LL);
@@ -688,7 +690,7 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
         // requested context, except for the fixed-window draft.
         const int64_t extra_tokens = std::max<int64_t>(0, int64_t(probe.context_size) - 4096);
         auto kv_probe = probe;
-        if (probe.draft_swa || probe.draft_n_swa > 0) {
+        if (probe.draft_swa || probe.draft_n_swa > 0 || probe.draft_zero_kv) {
             kv_probe.draft_n_max = 0;
         }
         plan.extra_ctx_bytes = moe_byte_product(extra_tokens, moe_kv_bytes_per_token(kv_probe, probe.kv_q8_0));
@@ -866,7 +868,7 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
         const bool narrow_qwen4_paged_swa =
             probe.kv_paged && probe.is_qwen4 && is_draft_swa &&
             probe.draft_n_swa < kWideSwaQ8DraftKvThreshold;
-        if (probe.draft_n_max > 0 && !narrow_qwen4_paged_swa) {
+        if (probe.draft_n_max > 0 && !probe.draft_zero_kv && !narrow_qwen4_paged_swa) {
             const int64_t swa_cap = probe.draft_n_swa > 0 ? (int64_t) probe.draft_n_swa : 2048LL;
             const int64_t draft_ctx = is_draft_swa
                 ? std::min<int64_t>(budgeted_ctx, swa_cap)
