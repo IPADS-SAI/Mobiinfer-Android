@@ -728,6 +728,7 @@ struct llm_graph_params {
     uint64_t dspine_tgt_kv_gen       = 0;
     uint64_t dspine_tgt_recr_gen     = 0;
     uint32_t dspine_tgt_kv_alloc     = 0;
+    uint32_t dspine_tgt_kv_n_stream  = 0;
     bool    dspine_has_core_cache   = false;
     bool    dspine_has_tok_embd_dev = false;
     bool    dspine_use_host_embd    = false;
@@ -875,6 +876,7 @@ struct llm_graph_params {
             dspine_tgt_kv_gen == other.dspine_tgt_kv_gen &&
             dspine_tgt_recr_gen == other.dspine_tgt_recr_gen &&
             dspine_tgt_kv_alloc == other.dspine_tgt_kv_alloc &&
+            dspine_tgt_kv_n_stream == other.dspine_tgt_kv_n_stream &&
             dspine_has_core_cache == other.dspine_has_core_cache &&
             dspine_has_tok_embd_dev == other.dspine_has_tok_embd_dev &&
             dspine_use_host_embd == other.dspine_use_host_embd &&

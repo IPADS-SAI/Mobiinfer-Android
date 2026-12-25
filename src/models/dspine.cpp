@@ -2262,7 +2262,8 @@ public:
             int32_t qsa_rot_v_n,
             uint64_t tgt_kv_gen,
             uint64_t tgt_recr_gen,
-            uint32_t tgt_kv_alloc)
+            uint32_t tgt_kv_alloc,
+            uint32_t tgt_kv_n_stream)
         : state(state),
           n_layer(n_layer),
           n_embd(n_embd),
@@ -2278,7 +2279,8 @@ public:
           qsa_rot_v_n(qsa_rot_v_n),
           tgt_kv_gen(tgt_kv_gen),
           tgt_recr_gen(tgt_recr_gen),
-          tgt_kv_alloc(tgt_kv_alloc) {}
+          tgt_kv_alloc(tgt_kv_alloc),
+          tgt_kv_n_stream(tgt_kv_n_stream) {}
 
     void set_input(const llama_ubatch * ubatch) override {
         GGML_UNUSED(ubatch);
@@ -2521,9 +2523,10 @@ public:
                params.dspine_use_host_embd == use_host_embd &&
                params.dspine_qsa_rot_k_n   == qsa_rot_k_n &&
                params.dspine_qsa_rot_v_n   == qsa_rot_v_n &&
-               params.dspine_tgt_kv_gen    == tgt_kv_gen &&
-               params.dspine_tgt_recr_gen  == tgt_recr_gen &&
-               params.dspine_tgt_kv_alloc  == tgt_kv_alloc;
+               params.dspine_tgt_kv_gen       == tgt_kv_gen &&
+               params.dspine_tgt_recr_gen     == tgt_recr_gen &&
+               params.dspine_tgt_kv_alloc     == tgt_kv_alloc &&
+               params.dspine_tgt_kv_n_stream  == tgt_kv_n_stream;
     }
 
     const llama_dspine_step_state * state;
@@ -2542,6 +2545,7 @@ public:
     const uint64_t tgt_kv_gen;
     const uint64_t tgt_recr_gen;
     const uint32_t tgt_kv_alloc;
+    const uint32_t tgt_kv_n_stream;
 
     ggml_tensor * t_anc_tok    = nullptr; // I32 [1] (when !use_host_embd)
     ggml_tensor * t_raw_e_a    = nullptr; // F32 [n_embd, 1] (when use_host_embd)
@@ -3008,7 +3012,8 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
     auto inp = std::make_unique<llm_graph_input_dspine>(
             &st, n_layer, H, B, qsa_n_kv, qsp_nh, tail_nh, use_ext, has_gdn, use_host_embd, valid_prev_graph,
             params.dspine_qsa_rot_k_n, params.dspine_qsa_rot_v_n,
-            params.dspine_tgt_kv_gen, params.dspine_tgt_recr_gen, params.dspine_tgt_kv_alloc);
+            params.dspine_tgt_kv_gen, params.dspine_tgt_recr_gen, params.dspine_tgt_kv_alloc,
+            params.dspine_tgt_kv_n_stream);
 
     if (use_host_embd) {
         inp->t_raw_e_a = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, H, 1);
@@ -3264,20 +3269,37 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
                 ggml_tensor * k_raw = tgt_kv->get_k_raw(tl);
                 ggml_tensor * v_raw = tgt_kv->get_v_raw(tl);
                 GGML_ASSERT(k_raw != nullptr && v_raw != nullptr);
-                const int64_t kv_alloc = (int64_t) tgt_kv->get_kv_alloc_size();
-                ggml_tensor * k_2d = ggml_view_2d(ctx0, k_raw, n_hd * n_head_kv, kv_alloc, k_raw->nb[1], 0);
+                const int64_t kv_alloc   = (int64_t) tgt_kv->get_kv_alloc_size();
+                const int64_t kv_streams = std::max<int64_t>(1, k_raw->ne[2]);
+                const int64_t kv_tot     = kv_alloc * kv_streams;
+                GGML_ASSERT(k_raw->ne[1] == kv_alloc);
+                GGML_ASSERT(v_raw->ne[1] == kv_alloc);
+                GGML_ASSERT(std::max<int64_t>(1, v_raw->ne[2]) == kv_streams);
+                GGML_ASSERT(kv_streams == 1 || (size_t) k_raw->nb[2] == (size_t) k_raw->nb[1] * (size_t) kv_alloc);
+                ggml_tensor * k_2d = ggml_view_2d(ctx0, k_raw, n_hd * n_head_kv, kv_tot, k_raw->nb[1], 0);
                 K_pre = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, k_2d, inp->t_qsa_cells[li]), n_hd, n_head_kv, qsa_n_kv);
 
                 if (!tgt_kv->get_v_trans()) {
-                    ggml_tensor * v_2d = ggml_view_2d(ctx0, v_raw, n_hd * n_head_kv, kv_alloc, v_raw->nb[1], 0);
+                    GGML_ASSERT(kv_streams == 1 || (size_t) v_raw->nb[2] == (size_t) v_raw->nb[1] * (size_t) kv_alloc);
+                    ggml_tensor * v_2d = ggml_view_2d(ctx0, v_raw, n_hd * n_head_kv, kv_tot, v_raw->nb[1], 0);
                     V_pre = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, v_2d, inp->t_qsa_cells[li]), n_hd, n_head_kv, qsa_n_kv);
-                } else {
+                } else if (kv_streams == 1) {
                     // Transposed V layout: [kv_alloc, n_head_kv, n_hd] -> transpose to [n_hd, n_head_kv, kv_alloc]
                     ggml_tensor * v_3d = ggml_view_3d(ctx0, v_raw, kv_alloc, n_head_kv, n_hd,
                             ggml_row_size(v_raw->type, kv_alloc * n_hd),
                             ggml_row_size(v_raw->type, kv_alloc), 0);
                     ggml_tensor * v_nt = ggml_cont(ctx0, ggml_permute(ctx0, v_3d, 2, 1, 0, 3));
                     ggml_tensor * v_2d = ggml_reshape_2d(ctx0, v_nt, n_hd * n_head_kv, kv_alloc);
+                    V_pre = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, v_2d, inp->t_qsa_cells[li]), n_hd, n_head_kv, qsa_n_kv);
+                } else {
+                    // Multi-stream transposed V layout: [kv_alloc, n_head_kv, n_hd, kv_streams]
+                    // -> permute to [n_hd, n_head_kv, kv_alloc, kv_streams] -> flatten to [n_hd * n_head_kv, kv_tot]
+                    ggml_tensor * v_4d = ggml_view_4d(ctx0, v_raw, kv_alloc, n_head_kv, n_hd, kv_streams,
+                            ggml_row_size(v_raw->type, kv_alloc * n_hd),
+                            ggml_row_size(v_raw->type, kv_alloc),
+                            v_raw->nb[2], 0);
+                    ggml_tensor * v_nt = ggml_cont(ctx0, ggml_permute(ctx0, v_4d, 2, 1, 0, 3));
+                    ggml_tensor * v_2d = ggml_reshape_2d(ctx0, v_nt, n_hd * n_head_kv, kv_tot);
                     V_pre = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, v_2d, inp->t_qsa_cells[li]), n_hd, n_head_kv, qsa_n_kv);
                 }
             }
@@ -4467,9 +4489,10 @@ int32_t llama_context::dspine_draft_step(
         st.gdn_cell      = 0;
         st.qsa_rot_k_n   = 0;
         st.qsa_rot_v_n   = 0;
-        st.tgt_kv_gen    = 0;
-        st.tgt_recr_gen  = 0;
-        st.tgt_kv_alloc  = 0;
+        st.tgt_kv_gen      = 0;
+        st.tgt_recr_gen    = 0;
+        st.tgt_kv_alloc    = 0;
+        st.tgt_kv_n_stream = 0;
     } else {
         GGML_ASSERT(cparams.ctx_other != nullptr);
         // Ensure target deferred GDN state is flushed before reading s_l
@@ -4500,9 +4523,17 @@ int32_t llama_context::dspine_draft_step(
         }
         st.qsa_rot_k_n  = tgt_kv->get_attn_rot_k_n();
         st.qsa_rot_v_n  = tgt_kv->get_attn_rot_v_n();
-        st.tgt_kv_gen   = tgt_kv->get_storage_gen();
-        st.tgt_recr_gen = tgt_recr->buffer_generation();
-        st.tgt_kv_alloc = tgt_kv->get_kv_alloc_size();
+        st.tgt_kv_gen      = tgt_kv->get_storage_gen();
+        st.tgt_recr_gen    = tgt_recr->buffer_generation();
+        st.tgt_kv_alloc    = tgt_kv->get_kv_alloc_size();
+        st.tgt_kv_n_stream = std::max<uint32_t>(1u, tgt_kv->get_n_stream());
+
+        const uint32_t seq_stream   = tgt_kv->get_seq_stream(inp->seq_id);
+        GGML_ASSERT(seq_stream < st.tgt_kv_n_stream);
+        const int64_t kv_tot_i64    = (int64_t) st.tgt_kv_alloc * (int64_t) st.tgt_kv_n_stream;
+        const int64_t stream_off64  = (int64_t) seq_stream * (int64_t) st.tgt_kv_alloc;
+        GGML_ASSERT(kv_tot_i64 <= (int64_t) INT32_MAX);
+        const int32_t kv_stream_off = (int32_t) stream_off64;
 
         bool have_explicit_qsa = (inp->qsa_n_kv >= 0);
         for (int li = 0; have_explicit_qsa && li < n_layer; ++li) {
@@ -4515,6 +4546,10 @@ int32_t llama_context::dspine_draft_step(
             for (int li = 0; li < n_layer; ++li) {
                 if (st.qsa_n_kv > 0) {
                     st.qsa_sel_slots[li].assign(inp->qsa_sel_slots[li], inp->qsa_sel_slots[li] + st.qsa_n_kv);
+                    for (int32_t & c_idx : st.qsa_sel_slots[li]) {
+                        GGML_ASSERT(c_idx >= 0 && (uint32_t) c_idx < st.tgt_kv_alloc);
+                        c_idx += kv_stream_off;
+                    }
                 } else {
                     st.qsa_sel_slots[li].clear();
                 }
@@ -4532,6 +4567,10 @@ int32_t llama_context::dspine_draft_step(
                 trimmed.insert(trimmed.end(), cells.begin(), cells.begin() + n_pre);
                 trimmed.insert(trimmed.end(), cells.end() - w_loc, cells.end());
                 cells.swap(trimmed);
+            }
+            for (int32_t & c_idx : cells) {
+                GGML_ASSERT(c_idx >= 0 && (uint32_t) c_idx < st.tgt_kv_alloc);
+                c_idx += kv_stream_off;
             }
             st.qsa_n_kv = (int32_t) cells.size();
             for (int li = 0; li < n_layer; ++li) {
