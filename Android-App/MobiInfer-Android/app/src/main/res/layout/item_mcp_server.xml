@@ -5,7 +5,7 @@
     android:layout_height="wrap_content"
     android:layout_marginBottom="8dp"
     app:cardBackgroundColor="@color/settings_pill_bg"
-    app:cardCornerRadius="12dp"
+    app:cardCornerRadius="@dimen/settings_control_corner_radius"
     app:cardElevation="0dp"
     app:strokeColor="@color/settings_card_stroke"
     app:strokeWidth="1dp">
@@ -36,7 +36,7 @@
                     android:layout_height="wrap_content"
                     android:ellipsize="end"
                     android:fontFamily="sans-serif-medium"
-                    android:maxLines="1"
+                    android:maxLines="2"
                     android:textColor="@color/settings_text_primary"
                     android:textSize="13.5sp" />
 
@@ -47,7 +47,7 @@
                     android:layout_marginTop="2dp"
                     android:ellipsize="middle"
                     android:fontFamily="monospace"
-                    android:maxLines="1"
+                    android:maxLines="2"
                     android:textColor="@color/settings_text_secondary"
                     android:textSize="11.5sp" />
 
@@ -64,7 +64,9 @@
             <com.google.android.material.materialswitch.MaterialSwitch
                 android:id="@+id/switch_mcp_server_enabled"
                 android:layout_width="wrap_content"
-                android:layout_height="wrap_content" />
+                android:layout_height="wrap_content"
+                android:minHeight="@dimen/mobi_touch_target"
+                android:minWidth="@dimen/mobi_touch_target" />
         </LinearLayout>
 
         <LinearLayout
@@ -76,41 +78,41 @@
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btn_mcp_discover"
-                style="@style/Widget.Material3.Button.TonalButton"
+                style="@style/Widget.MobiInfer.SettingsTonalButton"
                 android:layout_width="wrap_content"
-                android:layout_height="34dp"
+                android:layout_height="wrap_content"
                 android:insetTop="0dp"
                 android:insetBottom="0dp"
-                android:minHeight="34dp"
+                android:minHeight="@dimen/mobi_touch_target"
                 android:paddingHorizontal="10dp"
                 android:text="@string/agent_tools_mcp_test"
                 android:textSize="11.5sp"
-                app:cornerRadius="8dp" />
+                app:cornerRadius="@dimen/settings_control_corner_radius" />
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btn_mcp_edit"
-                style="@style/Widget.Material3.Button.TextButton"
+                style="@style/Widget.MobiInfer.SettingsTextButton"
                 android:layout_width="wrap_content"
-                android:layout_height="34dp"
+                android:layout_height="wrap_content"
                 android:layout_marginStart="4dp"
                 android:insetTop="0dp"
                 android:insetBottom="0dp"
-                android:minHeight="34dp"
-                android:minWidth="0dp"
+                android:minHeight="@dimen/mobi_touch_target"
+                android:minWidth="@dimen/mobi_touch_target"
                 android:paddingHorizontal="8dp"
                 android:text="@string/agent_tools_mcp_edit"
                 android:textSize="11.5sp" />
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btn_mcp_remove"
-                style="@style/Widget.Material3.Button.TextButton"
+                style="@style/Widget.MobiInfer.SettingsTextButton"
                 android:layout_width="wrap_content"
-                android:layout_height="34dp"
+                android:layout_height="wrap_content"
                 android:layout_marginStart="2dp"
                 android:insetTop="0dp"
                 android:insetBottom="0dp"
-                android:minHeight="34dp"
-                android:minWidth="0dp"
+                android:minHeight="@dimen/mobi_touch_target"
+                android:minWidth="@dimen/mobi_touch_target"
                 android:paddingHorizontal="8dp"
                 android:text="@string/agent_tools_mcp_remove"
                 android:textColor="?attr/colorError"
@@ -123,6 +125,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="6dp"
             android:accessibilityLiveRegion="polite"
+            android:importantForAccessibility="yes"
             android:textColor="@color/settings_text_secondary"
             android:textSize="11.5sp"
             android:visibility="gone" />

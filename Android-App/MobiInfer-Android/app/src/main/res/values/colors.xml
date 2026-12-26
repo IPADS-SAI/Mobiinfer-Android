@@ -16,6 +16,32 @@
     <color name="surface_variant">#FFF8FAFE</color>
     <color name="on_surface_variant">#FF6B7280</color>
     <color name="outline">#FF808A9A</color>
+    <color name="outline_variant">#FFD9D9E2</color>
+    <color name="surface_container_lowest">#FFFFFFFF</color>
+    <color name="surface_container_low">#FFFCF9FF</color>
+    <color name="surface_container">#FFF7F7FA</color>
+    <color name="surface_container_high">#FFF1F1F6</color>
+    <color name="surface_container_highest">#FFEAEAF0</color>
+    <color name="error">#FFBA1A1A</color>
+    <color name="on_error">#FFFFFFFF</color>
+    <color name="error_container">#FFFFDAD6</color>
+    <color name="on_error_container">#FF410002</color>
+    <color name="tertiary">#FF705575</color>
+    <color name="on_tertiary">#FFFFFFFF</color>
+    <color name="tertiary_container">#FFFBD8FA</color>
+    <color name="on_tertiary_container">#FF28132E</color>
+    <color name="surface_inverse">#FF2F3038</color>
+    <color name="on_surface_inverse">#FFF2F0FA</color>
+    <color name="video_badge_scrim">#CC2F3038</color>
+    <color name="state_success">#FF187038</color>
+    <color name="state_success_container">#FFEAF6EE</color>
+    <color name="on_state_success_container">#FF07351A</color>
+    <color name="state_warning">#FF8A5700</color>
+    <color name="state_warning_container">#FFFEF3C7</color>
+    <color name="on_state_warning_container">#FF2C1600</color>
+    <color name="state_error">#FFB91C1C</color>
+    <color name="state_error_container">#FFFEE2E2</color>
+    <color name="on_state_error_container">#FF410002</color>
     <color name="window_background">#FFF4F8FF</color>
     <color name="black">#FF000000</color>
     <color name="white">#FFFFFFFF</color>
@@ -61,7 +87,8 @@
     <color name="settings_mini_switch_track_loading">#FFB9A7FD</color>
     <color name="settings_mini_switch_thumb_stroke">#14000000</color>
     <color name="settings_drawer_new_stroke">#FFDFD6FF</color>
-    <color name="settings_conv_time">#FF8A92A6</color>
+    <!-- Alias to the accessible Material role. The previous value was 3.11:1 on light surfaces. -->
+    <color name="settings_conv_time">@color/on_surface_variant</color>
 
     <!-- Local API Live Monitor semantic status tokens (light). -->
     <color name="monitor_dot_idle">#FF187038</color>
