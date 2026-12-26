@@ -1,9 +1,11 @@
 #include "../ggml/src/ggml-vulkan/ggml-vulkan-pipeline.hpp"
 
 #include <atomic>
+#include <map>
 #include <memory>
 #include <string>
 #include <thread>
+#include <vector>
 
 static_assert(ggml_vk_adreno_matmul_work_scale(false, 128, 1) == 16, "dense prompt");
 static_assert(ggml_vk_adreno_matmul_work_scale(true, 1, 128) == 16, "broadcast MoE prompt");
@@ -192,10 +194,11 @@ static int test_error_state_and_recovery() {
         return 21;
     }
 
-    // 9. Non-std exception in sync_fn is still contained without terminating.
+    // 9. Non-std exception in sync_fn with unverified pending work must retire
+    //    the context and skip cleanup_fn (never resetting an in-use command pool).
     rctx.error_state = vk_error_state{};
     rctx.submit_pending = true;
-    secondary_calls = 0;
+    cleanup_calls = secondary_calls = 0;
     ggml_vk_recover_graph_failure(
         rctx,
         [&] { throw 42; },
@@ -204,8 +207,389 @@ static int test_error_state_and_recovery() {
             ++secondary_calls;
             secondary_lost = lost;
         });
-    if (secondary_calls != 1 || secondary_lost || rctx.submit_pending) {
+    if (secondary_calls != 1 || secondary_lost || !rctx.submit_pending ||
+            !rctx.error_state.is_context_retired() || rctx.error_state.is_device_lost() ||
+            cleanup_calls != 0) {
         return 22;
+    }
+
+    // 9b. When sync_fn established completion (cleared submit_pending) before
+    //     rethrowing a non-device-lost error, cleanup_fn runs and context stays reusable.
+    rctx.error_state = vk_error_state{};
+    rctx.submit_pending = true;
+    cleanup_calls = secondary_calls = 0;
+    ggml_vk_recover_graph_failure(
+        rctx,
+        [&] {
+            rctx.submit_pending = false;
+            throw std::runtime_error("fence submit failed, waitIdle succeeded");
+        },
+        [&] { ++cleanup_calls; },
+        [&](const char *, bool lost) {
+            ++secondary_calls;
+            secondary_lost = lost;
+        });
+    if (secondary_calls != 1 || secondary_lost || rctx.submit_pending ||
+            rctx.error_state.is_context_retired() || cleanup_calls != 1) {
+        return 24;
+    }
+
+    return 0;
+}
+
+static int test_event_record_tx() {
+    struct mock_sem { uint64_t value = 0; };
+    struct mock_vk_event {
+        std::vector<int> events_free;
+        std::vector<int> events_submitted;
+        int event = 0;
+        bool has_event = false;
+        mock_sem tl_semaphore{};
+    };
+
+    int next_handle = 1;
+    std::map<int, int> release_counts;
+    auto create_handle = [&]() -> int {
+        const int h = next_handle++;
+        release_counts[h] = 0;
+        return h;
+    };
+    auto destroy_handle = [&](int h) {
+        ++release_counts[h];
+    };
+    auto free_event_obj = [&](mock_vk_event & ev) {
+        for (int h : ev.events_free) {
+            destroy_handle(h);
+        }
+        for (int h : ev.events_submitted) {
+            destroy_handle(h);
+        }
+        if (ev.has_event) {
+            destroy_handle(ev.event);
+        }
+        ev.events_free.clear();
+        ev.events_submitted.clear();
+        ev.has_event = false;
+    };
+
+    // 1. First record fails while growing signal_semaphores: no handle created,
+    //    has_event stays false, timeline stays 0 (bounded wait == 0).
+    {
+        mock_vk_event ev;
+        struct throwing_signal_vec {
+            [[noreturn]] void reserve(size_t) { throw std::bad_alloc(); }
+            void push_back(const mock_sem &) {}
+            size_t size() const { return 0; }
+        } sigs;
+        bool threw = false;
+        int created_before = next_handle;
+        int published = 0;
+        try {
+            ggml_vk_record_event_tx(
+                ev, sigs, create_handle, destroy_handle,
+                [&](int, const mock_sem &) {},
+                [&]() noexcept { ++published; });
+        } catch (const std::bad_alloc &) {
+            threw = true;
+        }
+        if (!threw || next_handle != created_before || ev.has_event ||
+                ev.tl_semaphore.value != 0 || published != 0) {
+            return 50;
+        }
+        free_event_obj(ev);
+    }
+
+    // 2. First record fails at submit after createEvent: new handle released once,
+    //    has_event stays false, timeline stays 0 (never waits for missing producer).
+    {
+        mock_vk_event ev;
+        std::vector<mock_sem> sigs;
+        bool threw = false;
+        int published = 0;
+        try {
+            ggml_vk_record_event_tx(
+                ev, sigs, create_handle, destroy_handle,
+                [&](int, const mock_sem & sig) {
+                    sigs.push_back(sig);
+                    throw vk_runtime_failure("submit failed", false, -1);
+                },
+                [&]() noexcept { ++published; });
+        } catch (const vk_runtime_failure &) {
+            threw = true;
+        }
+        if (!threw || ev.has_event || ev.tl_semaphore.value != 0 || published != 0) {
+            return 51;
+        }
+        free_event_obj(ev);
+    }
+
+    // 3. Re-record: createEvent throws -> prior handle stays owned ONCE (never
+    //    duplicated in events_submitted) and timeline stays at committed producer.
+    //    Then submit throws (fresh handle), then re-record succeeds, sync recycles
+    //    to events_free, then submit throws on reused handle -> reused handle stays
+    //    in events_free, exact 1 release per handle at free.
+    {
+        mock_vk_event ev;
+        std::vector<mock_sem> sigs;
+        uint64_t producer_val = 0;
+        int published = 0;
+
+        // 3a. Initial successful record -> h1, tl=1.
+        ggml_vk_record_event_tx(
+            ev, sigs, create_handle, destroy_handle,
+            [&](int, const mock_sem & sig) {
+                sigs.push_back(sig);
+                producer_val = sig.value;
+            },
+            [&]() noexcept { ++published; });
+        if (!ev.has_event || ev.tl_semaphore.value != 1 || producer_val != 1 || published != 1) {
+            return 52;
+        }
+        const int h1 = ev.event;
+
+        // 3b. Re-record fails at createEvent -> h1 NOT duplicated, tl remains 1 == producer_val.
+        bool threw = false;
+        sigs.clear();
+        try {
+            ggml_vk_record_event_tx(
+                ev, sigs,
+                [&]() -> int { throw vk_runtime_failure("createEvent OOM", false, -1); },
+                destroy_handle,
+                [&](int, const mock_sem &) {},
+                [&]() noexcept { ++published; });
+        } catch (const vk_runtime_failure &) {
+            threw = true;
+        }
+        if (!threw || !ev.has_event || ev.event != h1 || !ev.events_submitted.empty() ||
+                ev.tl_semaphore.value != producer_val || published != 1) {
+            return 53;
+        }
+
+        // 3c. Re-record fails at submit with new handle h2 -> h2 released immediately once,
+        //     h1 remains solely in ev.event, tl remains 1 == producer_val.
+        threw = false;
+        sigs.clear();
+        try {
+            ggml_vk_record_event_tx(
+                ev, sigs, create_handle, destroy_handle,
+                [&](int, const mock_sem & sig) {
+                    sigs.push_back(sig);
+                    throw vk_runtime_failure("re-record submit failed", false, -1);
+                },
+                [&]() noexcept { ++published; });
+        } catch (const vk_runtime_failure &) {
+            threw = true;
+        }
+        if (!threw || !ev.has_event || ev.event != h1 || !ev.events_submitted.empty() ||
+                ev.tl_semaphore.value != producer_val || published != 1) {
+            return 54;
+        }
+
+        // 3d. Re-record succeeds -> h1 moves to events_submitted, h3 becomes active, tl=2.
+        sigs.clear();
+        ggml_vk_record_event_tx(
+            ev, sigs, create_handle, destroy_handle,
+            [&](int, const mock_sem & sig) {
+                sigs.push_back(sig);
+                producer_val = sig.value;
+            },
+            [&]() noexcept { ++published; });
+        if (!ev.has_event || ev.events_submitted.size() != 1 || ev.events_submitted[0] != h1 ||
+                ev.tl_semaphore.value != 2 || producer_val != 2 || published != 2) {
+            return 55;
+        }
+        const int h3 = ev.event;
+
+        // Simulate event_synchronize recycling events_submitted -> events_free.
+        ev.events_free.insert(ev.events_free.end(), ev.events_submitted.begin(), ev.events_submitted.end());
+        ev.events_submitted.clear();
+
+        // 3e. Re-record reusing h1 from events_free fails at submit -> h1 stays in
+        //     events_free (not leaked, not destroyed early), h3 stays active, tl == 2.
+        threw = false;
+        sigs.clear();
+        try {
+            ggml_vk_record_event_tx(
+                ev, sigs, create_handle, destroy_handle,
+                [&](int cand, const mock_sem & sig) {
+                    if (cand != h1) {
+                        throw std::logic_error("expected free-list reuse");
+                    }
+                    sigs.push_back(sig);
+                    throw vk_runtime_failure("reused submit failed", false, -1);
+                },
+                [&]() noexcept { ++published; });
+        } catch (const vk_runtime_failure &) {
+            threw = true;
+        }
+        if (!threw || ev.event != h3 || ev.events_free.size() != 1 || ev.events_free[0] != h1 ||
+                !ev.events_submitted.empty() || ev.tl_semaphore.value != producer_val ||
+                release_counts[h1] != 0) {
+            return 56;
+        }
+
+        free_event_obj(ev);
+    }
+
+    // Verify EVERY allocated handle across all sub-cases was released EXACTLY once.
+    if (release_counts.empty()) {
+        return 57;
+    }
+    for (const auto & kv : release_counts) {
+        if (kv.second != 1) {
+            return 58;
+        }
+    }
+    return 0;
+}
+
+static int test_complete_pending_submit() {
+    struct mock_sync_ctx {
+        bool submit_pending = false;
+        vk_error_state error_state;
+    };
+    auto is_lost = [](const std::exception & e) noexcept {
+        const auto * rf = dynamic_cast<const vk_runtime_failure *>(&e);
+        return rf != nullptr && rf->device_lost;
+    };
+
+    // 1. First submit outstanding; ONLY second completion-fence submit fails with
+    //    non-DeviceLost; fallback waitIdle establishes completion -> submit_pending
+    //    cleared, context NOT retired, original error still rethrown.
+    {
+        mock_sync_ctx c;
+        c.submit_pending = true;
+        int wait_idle_calls = 0;
+        bool saw_fence_submitted = true;
+        int retired_calls = 0;
+        int lost_calls = 0;
+        bool threw = false;
+        try {
+            ggml_vk_complete_pending_submit(
+                c,
+                [&] { throw vk_runtime_failure("2nd fence submit OOM", false, -1); },
+                [&] {},
+                [&](bool fence_submitted, bool & idle_lost) {
+                    ++wait_idle_calls;
+                    saw_fence_submitted = fence_submitted;
+                    idle_lost = false;
+                    return true;
+                },
+                is_lost,
+                [&](const char *) { ++lost_calls; },
+                [&](const char * detail) {
+                    ++retired_calls;
+                    c.error_state.retire_context("synchronize", detail);
+                });
+        } catch (const vk_runtime_failure &) {
+            threw = true;
+        }
+        if (!threw || wait_idle_calls != 1 || saw_fence_submitted ||
+                c.submit_pending || retired_calls != 0 || lost_calls != 0 ||
+                c.error_state.is_context_retired()) {
+            return 60;
+        }
+    }
+
+    // 2. First submit outstanding; second submit fails AND fallback waitIdle fails
+    //    (non-DeviceLost) -> context is RETIRED, submit_pending stays true (pool
+    //    must NOT be reset), device is NOT falsely branded lost.
+    {
+        mock_sync_ctx c;
+        c.submit_pending = true;
+        int wait_idle_calls = 0;
+        int retired_calls = 0;
+        int lost_calls = 0;
+        bool threw = false;
+        try {
+            ggml_vk_complete_pending_submit(
+                c,
+                [&] { throw vk_runtime_failure("2nd fence submit OOM", false, -1); },
+                [&] {},
+                [&](bool, bool & idle_lost) {
+                    ++wait_idle_calls;
+                    idle_lost = false;
+                    return false;
+                },
+                is_lost,
+                [&](const char *) { ++lost_calls; },
+                [&](const char * detail) {
+                    ++retired_calls;
+                    c.error_state.retire_context("synchronize", detail);
+                });
+        } catch (const vk_runtime_failure &) {
+            threw = true;
+        }
+        if (!threw || wait_idle_calls != 1 || !c.submit_pending ||
+                retired_calls != 1 || lost_calls != 0 ||
+                !c.error_state.is_context_retired() || c.error_state.is_device_lost() ||
+                !c.error_state.consume_async_error() || !c.error_state.consume_for_checked_sync()) {
+            return 61;
+        }
+        // Retired state stays sticky across clear_stale_sync_error().
+        c.error_state.clear_stale_sync_error();
+        if (!c.error_state.is_context_retired() || !c.error_state.is_unusable()) {
+            return 62;
+        }
+    }
+
+    // 3. Second submit succeeds (fence_submitted == true), wait_fence throws
+    //    non-DeviceLost -> fallback waitIdle receives fence_submitted == true.
+    {
+        mock_sync_ctx c;
+        c.submit_pending = true;
+        bool saw_fence_submitted = false;
+        bool threw = false;
+        try {
+            ggml_vk_complete_pending_submit(
+                c,
+                [&] {},
+                [&] { throw vk_runtime_failure("getFenceStatus error", false, -1); },
+                [&](bool fence_submitted, bool & idle_lost) {
+                    saw_fence_submitted = fence_submitted;
+                    idle_lost = false;
+                    return true;
+                },
+                is_lost,
+                [&](const char *) {},
+                [&](const char * detail) { c.error_state.retire_context("synchronize", detail); });
+        } catch (const vk_runtime_failure &) {
+            threw = true;
+        }
+        if (!threw || !saw_fence_submitted || c.submit_pending || c.error_state.is_context_retired()) {
+            return 63;
+        }
+    }
+
+    // 4. DeviceLost on second submit skips fallback waitIdle and marks device_lost.
+    {
+        mock_sync_ctx c;
+        c.submit_pending = true;
+        int wait_idle_calls = 0;
+        int lost_calls = 0;
+        bool threw = false;
+        try {
+            ggml_vk_complete_pending_submit(
+                c,
+                [&] { throw vk_runtime_failure("ErrorDeviceLost", true, -4); },
+                [&] {},
+                [&](bool, bool &) {
+                    ++wait_idle_calls;
+                    return false;
+                },
+                is_lost,
+                [&](const char * detail) {
+                    ++lost_calls;
+                    c.error_state.mark_device_lost("synchronize", detail);
+                },
+                [&](const char * detail) { c.error_state.retire_context("synchronize", detail); });
+        } catch (const vk_runtime_failure &) {
+            threw = true;
+        }
+        if (!threw || wait_idle_calls != 0 || lost_calls != 1 || c.submit_pending ||
+                !c.error_state.is_device_lost()) {
+            return 64;
+        }
     }
 
     return 0;
@@ -424,5 +808,13 @@ int main() {
     if (rc != 0) {
         return rc;
     }
-    return test_device_error_propagation();
+    rc = test_device_error_propagation();
+    if (rc != 0) {
+        return rc;
+    }
+    rc = test_event_record_tx();
+    if (rc != 0) {
+        return rc;
+    }
+    return test_complete_pending_submit();
 }

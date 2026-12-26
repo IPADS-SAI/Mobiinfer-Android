@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -464,6 +465,159 @@ static void test_vulkan_reg_checked_sync() {
         for (size_t i = 0; i < n; ++i) {
             assert(std::fabs(vo[i] - 2.0f * (va[i] + vb[i])) < 1e-4f);
         }
+    }
+
+    // End-to-end Failure Path #1: event_record transactional publish & ownership.
+    // Verify failing createEvent (on re-record), signal_semaphores growth, and submit
+    // keep event_synchronize bounded, surface a visible error via checked_sync, and
+    // release every VkEvent handle exactly once (0 validation errors / leaks).
+    using vk_inject_event_err_t = bool (*)(int);
+    auto inject_event_err = reinterpret_cast<vk_inject_event_err_t>(
+        ggml_backend_reg_get_proc_address(vk_reg, "ggml_backend_vk_test_inject_event_error_once"));
+    assert(inject_event_err != nullptr);
+    {
+        constexpr int kEventNone           = 0;
+        constexpr int kEventFailCreate     = 1;
+        constexpr int kEventFailSignalGrow = 2;
+        constexpr int kEventFailSubmit     = 3;
+
+        assert(!inject_event_err(-1));
+        assert(!inject_event_err(99));
+        assert(inject_event_err(kEventNone));
+
+        auto bounded_event_sync = [](ggml_backend_event_t ev) {
+            const auto t0 = std::chrono::steady_clock::now();
+            ggml_backend_event_synchronize(ev);
+            const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            assert(elapsed_ms < 5000);
+        };
+
+        ggml_backend_event_t ev = ggml_backend_event_new(dev);
+        if (ev != nullptr) {
+            // 1a. First record fails at signal_semaphores grow -> bounded sync, visible error.
+            assert(inject_event_err(kEventFailSignalGrow));
+            ggml_backend_event_record(ev, vk);
+            bounded_event_sync(ev);
+            assert(!sync_checked(vk));
+            assert(sync_checked(vk));
+
+            // 1b. First record fails at submit -> newly created VkEvent destroyed once, bounded sync.
+            assert(inject_event_err(kEventFailSubmit));
+            ggml_backend_event_record(ev, vk);
+            bounded_event_sync(ev);
+            assert(!sync_checked(vk));
+            assert(sync_checked(vk));
+
+            // 1c. First record succeeds -> timeline advances to 1.
+            ggml_backend_event_record(ev, vk);
+            assert(sync_checked(vk));
+
+            // 1d. Re-record fails at createEvent -> previous VkEvent NOT duplicated, bounded sync.
+            assert(inject_event_err(kEventFailCreate));
+            ggml_backend_event_record(ev, vk);
+            bounded_event_sync(ev);
+            assert(!sync_checked(vk));
+            assert(sync_checked(vk));
+
+            // 1e. Re-record succeeds -> recycles old handle into events_submitted, then sync moves
+            //     it to events_free; next re-record reusing from events_free fails at submit.
+            ggml_backend_event_record(ev, vk);
+            bounded_event_sync(ev);
+            assert(sync_checked(vk));
+
+            assert(inject_event_err(kEventFailSubmit));
+            ggml_backend_event_record(ev, vk);
+            bounded_event_sync(ev);
+            assert(!sync_checked(vk));
+            assert(sync_checked(vk));
+
+            // 1f. Healthy final record + sync + free (0 double-destroy / leak validation errors).
+            ggml_backend_event_record(ev, vk);
+            bounded_event_sync(ev);
+            assert(sync_checked(vk));
+            ggml_backend_event_free(ev);
+        }
+    }
+
+    // End-to-end Failure Path #2: fail ONLY the second completion-fence submit
+    // while the first GPU submission is outstanding.
+    using vk_inject_sync_err_t = bool (*)(int);
+    auto inject_sync_err = reinterpret_cast<vk_inject_sync_err_t>(
+        ggml_backend_reg_get_proc_address(vk_reg, "ggml_backend_vk_test_inject_sync_error_once"));
+    assert(inject_sync_err != nullptr);
+    {
+        constexpr int kSyncNone               = 0;
+        constexpr int kSyncFailFenceRecover   = 1;
+        constexpr int kSyncFailFenceAndIdle   = 2;
+
+        assert(!inject_sync_err(-1));
+        assert(!inject_sync_err(99));
+        assert(inject_sync_err(kSyncNone));
+
+        // 2a. First submit outstanding; ONLY second completion-fence submit fails;
+        //     fallback waitIdle establishes completion before pool reset.
+        ggml_backend_tensor_set(g.a, va.data(), 0, n * sizeof(float));
+        ggml_backend_tensor_set(g.b, vb.data(), 0, n * sizeof(float));
+        assert(ggml_backend_graph_compute_async(vk, g.gf) == GGML_STATUS_SUCCESS);
+        assert(inject_sync_err(kSyncFailFenceRecover));
+        assert(!sync_checked(vk));
+        assert(sync_checked(vk));
+        // Verify the first submit genuinely completed via fallback waitIdle.
+        std::fill(vo.begin(), vo.end(), 0.0f);
+        ggml_backend_tensor_get(g.out, vo.data(), 0, n * sizeof(float));
+        assert(sync_checked(vk));
+        for (size_t i = 0; i < n; ++i) {
+            assert(std::fabs(vo[i] - 2.0f * (va[i] + vb[i])) < 1e-4f);
+        }
+
+        // Pool & mapped buffers are safe to reuse after verified completion.
+        ggml_backend_tensor_set(g.a, va.data(), 0, n * sizeof(float));
+        ggml_backend_tensor_set(g.b, vb.data(), 0, n * sizeof(float));
+        std::fill(vo.begin(), vo.end(), 0.0f);
+        assert(ggml_backend_graph_compute(vk, g.gf) == GGML_STATUS_SUCCESS);
+        assert(sync_checked(vk));
+        ggml_backend_tensor_get(g.out, vo.data(), 0, n * sizeof(float));
+        assert(sync_checked(vk));
+        for (size_t i = 0; i < n; ++i) {
+            assert(std::fabs(vo[i] - 2.0f * (va[i] + vb[i])) < 1e-4f);
+        }
+
+        // 2b. First submit outstanding; second submit AND fallback waitIdle fail ->
+        //     context is retired without resetting in-use pool; peer context stays healthy.
+        ggml_backend_t vk_retire = ggml_backend_dev_init(dev, nullptr);
+        assert(vk_retire != nullptr);
+        tiny_graph g_ret;
+        g_ret.build(4, 64);
+        ggml_gallocr_t ret_allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(vk_retire));
+        assert(ret_allocr != nullptr);
+        assert(ggml_gallocr_alloc_graph(ret_allocr, g_ret.gf));
+        ggml_backend_tensor_set(g_ret.a, va.data(), 0, n * sizeof(float));
+        ggml_backend_tensor_set(g_ret.b, vb.data(), 0, n * sizeof(float));
+
+        assert(ggml_backend_graph_compute_async(vk_retire, g_ret.gf) == GGML_STATUS_SUCCESS);
+        assert(inject_sync_err(kSyncFailFenceAndIdle));
+        assert(!sync_checked(vk_retire));
+
+        // Retired context must reject subsequent syncs & graph computes stickily.
+        assert(!sync_checked(vk_retire));
+        assert(ggml_backend_graph_compute(vk_retire, g_ret.gf) == GGML_STATUS_FAILED);
+        assert(!sync_checked(vk_retire));
+
+        // Device was NOT falsely branded device_lost: peer context vk still runs cleanly.
+        ggml_backend_tensor_set(g.a, va.data(), 0, n * sizeof(float));
+        ggml_backend_tensor_set(g.b, vb.data(), 0, n * sizeof(float));
+        assert(ggml_backend_graph_compute(vk, g.gf) == GGML_STATUS_SUCCESS);
+        assert(sync_checked(vk));
+        std::fill(vo.begin(), vo.end(), 0.0f);
+        ggml_backend_tensor_get(g.out, vo.data(), 0, n * sizeof(float));
+        assert(sync_checked(vk));
+        for (size_t i = 0; i < n; ++i) {
+            assert(std::fabs(vo[i] - 2.0f * (va[i] + vb[i])) < 1e-4f);
+        }
+
+        ggml_backend_free(vk_retire);
+        ggml_gallocr_free(ret_allocr);
     }
 
     ggml_gallocr_free(allocr);

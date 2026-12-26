@@ -55,19 +55,32 @@ struct vk_runtime_failure : std::runtime_error {
 // - device_lost: sticky once VK_ERROR_DEVICE_LOST occurs; prevents blocking
 //   waitForFences / waitSemaphores during recovery or teardown and causes all
 //   subsequent submissions/syncs on this context to fail fast.
+// - context_retired: sticky per-context flag set when submitted GPU work
+//   cannot be verified complete after a non-device-lost sync/recovery failure;
+//   prevents resetting in-use command pools or reusing mapped buffers while
+//   leaving other contexts on the same device unaffected.
 struct vk_error_state {
     bool async_error = false;
     bool sync_error = false;
     bool device_lost = false;
+    bool context_retired = false;
     bool reported = false;
     std::string last_error;
 
     bool has_error() const noexcept {
-        return async_error || sync_error || device_lost;
+        return async_error || sync_error || device_lost || context_retired;
     }
 
     bool is_device_lost() const noexcept {
         return device_lost;
+    }
+
+    bool is_context_retired() const noexcept {
+        return context_retired;
+    }
+
+    bool is_unusable() const noexcept {
+        return device_lost || context_retired;
     }
 
     void record_async_error(const char * site, const char * detail, bool is_device_lost) noexcept {
@@ -93,9 +106,16 @@ struct vk_error_state {
         store_message(site, detail);
     }
 
+    void retire_context(const char * site, const char * detail) noexcept {
+        async_error = true;
+        sync_error = true;
+        context_retired = true;
+        store_message(site, detail);
+    }
+
     // Consume an async failure observed before graph_compute starts.
     bool consume_async_error() noexcept {
-        if (device_lost) {
+        if (device_lost || context_retired) {
             return true;
         }
         if (!async_error) {
@@ -107,9 +127,9 @@ struct vk_error_state {
     }
 
     // Clear a previously-reported recoverable graph failure when a fresh graph
-    // retry begins with no pending async error and no device loss.
+    // retry begins with no pending async error and no device loss / retirement.
     void clear_stale_sync_error() noexcept {
-        if (!device_lost && !async_error) {
+        if (!device_lost && !context_retired && !async_error) {
             sync_error = false;
             reported = false;
             last_error.clear();
@@ -119,7 +139,7 @@ struct vk_error_state {
     // Consume any pending recoverable error for synchronize_checked().
     // Returns true if an error was already pending (caller must return false).
     bool consume_for_checked_sync() noexcept {
-        if (device_lost) {
+        if (device_lost || context_retired) {
             return true;
         }
         const bool had = async_error || sync_error;
@@ -332,11 +352,144 @@ static void ggml_vk_discard_pipeline_batch(Context & ctx) {
     ctx.fused_ops_write_mask = 0;
 }
 
+// Transactional event record helper: reserves vector capacity and acquires the
+// candidate event handle BEFORE mutating any visible event state, and publishes
+// the new handle, timeline value, and command-buffer metadata ONLY after
+// submission succeeds. On failure before publish:
+//  - newly created event handles are destroyed via destroy_event_fn (one release),
+//  - reused free-list handles remain in events_free (one release at event_free),
+//  - prior submitted handle stays solely in vkev.event (never duplicated),
+//  - vkev.has_event and vkev.tl_semaphore.value stay unchanged so event_synchronize
+//    never waits indefinitely for a timeline value with no producer.
+template <typename EventState, typename SignalVec, typename CreateEventFn,
+          typename DestroyEventFn, typename RecordAndSubmitFn, typename PublishCmdFn>
+static void ggml_vk_record_event_tx(
+        EventState & vkev,
+        SignalVec & signal_semaphores,
+        CreateEventFn create_event_fn,
+        DestroyEventFn destroy_event_fn,
+        RecordAndSubmitFn record_and_submit_fn,
+        PublishCmdFn publish_cmd_fn) {
+    if (vkev.has_event) {
+        vkev.events_submitted.reserve(vkev.events_submitted.size() + 1);
+    }
+    signal_semaphores.reserve(signal_semaphores.size() + 1);
+
+    const bool reused_from_free = !vkev.events_free.empty();
+    auto candidate_event = reused_from_free
+        ? vkev.events_free.back()
+        : create_event_fn();
+
+    const uint64_t next_val = vkev.tl_semaphore.value + 1;
+    auto sig_sem = vkev.tl_semaphore;
+    sig_sem.value = next_val;
+
+    try {
+        record_and_submit_fn(candidate_event, sig_sem);
+    } catch (...) {
+        if (!reused_from_free) {
+            try {
+                destroy_event_fn(candidate_event);
+            } catch (...) {
+            }
+        }
+        throw;
+    }
+
+    // No-throw commit phase: only runs after submission succeeded.
+    if (reused_from_free) {
+        vkev.events_free.pop_back();
+    }
+    if (vkev.has_event) {
+        vkev.events_submitted.push_back(vkev.event);
+    }
+    vkev.event = candidate_event;
+    vkev.has_event = true;
+    vkev.tl_semaphore.value = next_val;
+    publish_cmd_fn();
+}
+
+// Completion guard for two-step Vulkan synchronization where GPU work was
+// already submitted before the separate completion-fence submit or wait runs.
+// Clears ctx.submit_pending ONLY when completion is verified (fence wait
+// succeeded, fallback queue waitIdle succeeded, or device_lost). When
+// completion cannot be verified for a non-device-lost error, retires the
+// context via on_retired_fn so callers never reset in-use command pools or
+// reuse mapped buffers while prior work remains outstanding.
+template <typename Context, typename SubmitFenceFn, typename WaitFenceFn,
+          typename FallbackWaitIdleFn, typename IsDeviceLostFn,
+          typename OnDeviceLostFn, typename OnRetiredFn>
+static void ggml_vk_complete_pending_submit(
+        Context & ctx,
+        SubmitFenceFn submit_fence_fn,
+        WaitFenceFn wait_fence_fn,
+        FallbackWaitIdleFn fallback_wait_idle_fn,
+        IsDeviceLostFn is_device_lost_fn,
+        OnDeviceLostFn on_device_lost_fn,
+        OnRetiredFn on_retired_fn) {
+    if (!ctx.submit_pending) {
+        return;
+    }
+    bool fence_submitted = false;
+    try {
+        submit_fence_fn();
+        fence_submitted = true;
+        wait_fence_fn();
+        ctx.submit_pending = false;
+    } catch (const std::exception & e) {
+        if (is_device_lost_fn(e)) {
+            on_device_lost_fn(e.what());
+            ctx.submit_pending = false;
+            throw;
+        }
+        bool idle_lost = false;
+        bool verified = false;
+        try {
+            verified = fallback_wait_idle_fn(fence_submitted, idle_lost);
+        } catch (const std::exception & idle_e) {
+            idle_lost = is_device_lost_fn(idle_e);
+            if (idle_lost) {
+                on_device_lost_fn(idle_e.what());
+            }
+            verified = false;
+        } catch (...) {
+            verified = false;
+        }
+        if (idle_lost || verified) {
+            ctx.submit_pending = false;
+        } else {
+            on_retired_fn(e.what());
+        }
+        throw;
+    } catch (...) {
+        bool idle_lost = false;
+        bool verified = false;
+        try {
+            verified = fallback_wait_idle_fn(fence_submitted, idle_lost);
+        } catch (const std::exception & idle_e) {
+            idle_lost = is_device_lost_fn(idle_e);
+            if (idle_lost) {
+                on_device_lost_fn(idle_e.what());
+            }
+            verified = false;
+        } catch (...) {
+            verified = false;
+        }
+        if (idle_lost || verified) {
+            ctx.submit_pending = false;
+        } else {
+            on_retired_fn("unknown error during synchronize completion");
+        }
+        throw;
+    }
+}
+
 // Exception-safe recovery helper for failed graph computation.
 // Discards unsubmitted batches, drains prior submitted work only when the
-// device is not lost, classifies secondary exceptions (including native
-// vk::DeviceLostError) via is_device_lost_fn, and guarantees no exception
-// escapes the catch handler.
+// device is not lost and context is not retired, classifies secondary
+// exceptions (including native vk::DeviceLostError) via is_device_lost_fn,
+// retires the context if prior submitted work cannot be verified complete, and
+// guarantees no exception escapes the catch handler.
 template <typename Context, typename SyncFn, typename CleanupFn, typename IsDeviceLostFn, typename OnSecondaryError>
 static void ggml_vk_recover_graph_failure(
         Context & ctx, SyncFn sync_fn, CleanupFn cleanup_fn,
@@ -350,6 +503,9 @@ static void ggml_vk_recover_graph_failure(
         }
         return;
     }
+    if (ctx.error_state.is_context_retired()) {
+        return;
+    }
     try {
         sync_fn();
     } catch (const std::exception & e) {
@@ -359,14 +515,22 @@ static void ggml_vk_recover_graph_failure(
         } catch (...) {
         }
         on_secondary_error(e.what(), lost);
-        ctx.submit_pending = false;
+        if (lost) {
+            ctx.submit_pending = false;
+        } else if (ctx.submit_pending) {
+            ctx.error_state.retire_context("graph_compute_recovery", e.what());
+        }
     } catch (...) {
         on_secondary_error("unknown error during failure recovery", false);
-        ctx.submit_pending = false;
+        if (ctx.submit_pending) {
+            ctx.error_state.retire_context("graph_compute_recovery", "unknown error during failure recovery");
+        }
     }
-    try {
-        cleanup_fn();
-    } catch (...) {
+    if (!ctx.error_state.is_context_retired() || ctx.error_state.is_device_lost()) {
+        try {
+            cleanup_fn();
+        } catch (...) {
+        }
     }
 }
 

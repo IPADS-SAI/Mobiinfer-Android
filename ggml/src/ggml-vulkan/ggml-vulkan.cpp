@@ -2112,6 +2112,13 @@ static void ggml_vk_discard_unsubmitted_on_error(ggml_backend_vk_context * ctx, 
         ctx->almost_ready_fence_pending = false;
         ctx->num_additional_fused_ops = 0;
         ctx->fused_ops_write_mask = 0;
+    } else if (ctx->error_state.is_context_retired()) {
+        // Context is retired with unverified GPU work: drop unsubmitted wrappers
+        // without clearing submit_pending or mutating semaphore watermarks.
+        ctx->compute_ctx.reset();
+        ctx->transfer_ctx.reset();
+        ctx->num_additional_fused_ops = 0;
+        ctx->fused_ops_write_mask = 0;
     } else if (ctx->device) {
         ggml_vk_discard_pipeline_batch(*ctx);
     } else {
@@ -2223,7 +2230,145 @@ static bool ggml_backend_vk_test_inject_buffer_error_once(int mode) {
     g_vk_test_inject_buffer_error_once.store(mode, std::memory_order_release);
     return true;
 }
+
+enum ggml_vk_test_event_fault_mode : int {
+    GGML_VK_TEST_EVENT_FAULT_NONE        = 0,
+    GGML_VK_TEST_EVENT_FAIL_CREATE       = 1,
+    GGML_VK_TEST_EVENT_FAIL_SIGNAL_GROW  = 2,
+    GGML_VK_TEST_EVENT_FAIL_SUBMIT       = 3,
+};
+
+static std::atomic<int> g_vk_test_inject_event_error_once { GGML_VK_TEST_EVENT_FAULT_NONE };
+
+static void ggml_vk_maybe_throw_injected_event_error(int expected_mode, const char * site) {
+    int expected = expected_mode;
+    if (g_vk_test_inject_event_error_once.load(std::memory_order_relaxed) != expected) {
+        return;
+    }
+    if (g_vk_test_inject_event_error_once.compare_exchange_strong(
+            expected, GGML_VK_TEST_EVENT_FAULT_NONE, std::memory_order_acq_rel)) {
+        if (expected_mode == GGML_VK_TEST_EVENT_FAIL_SIGNAL_GROW) {
+            throw std::bad_alloc();
+        }
+        throw vk_runtime_failure(
+            std::string("injected non-DeviceLost failure in ") + site,
+            false,
+            static_cast<int>(vk::Result::eErrorOutOfHostMemory));
+    }
+}
+
+static bool ggml_backend_vk_test_inject_event_error_once(int mode) {
+    if (mode < GGML_VK_TEST_EVENT_FAULT_NONE || mode > GGML_VK_TEST_EVENT_FAIL_SUBMIT) {
+        return false;
+    }
+    g_vk_test_inject_event_error_once.store(mode, std::memory_order_release);
+    return true;
+}
+
+enum ggml_vk_test_sync_fault_mode : int {
+    GGML_VK_TEST_SYNC_FAULT_NONE              = 0,
+    GGML_VK_TEST_SYNC_FAIL_FENCE_SUBMIT       = 1, // fail 2nd submit once; allow fallback waitIdle
+    GGML_VK_TEST_SYNC_FAIL_FENCE_AND_IDLE     = 2, // fail 2nd submit + immediate fallback waitIdle (retire)
+    GGML_VK_TEST_SYNC_FAIL_PENDING_WAIT_IDLE  = 3, // internal transitional state for mode 2
+};
+
+static std::atomic<int> g_vk_test_inject_sync_error_once { GGML_VK_TEST_SYNC_FAULT_NONE };
+
+static void ggml_vk_maybe_throw_injected_sync_submit_error(const char * site) {
+    int cur = g_vk_test_inject_sync_error_once.load(std::memory_order_relaxed);
+    if (cur != GGML_VK_TEST_SYNC_FAIL_FENCE_SUBMIT && cur != GGML_VK_TEST_SYNC_FAIL_FENCE_AND_IDLE) {
+        return;
+    }
+    const int next = (cur == GGML_VK_TEST_SYNC_FAIL_FENCE_AND_IDLE)
+        ? GGML_VK_TEST_SYNC_FAIL_PENDING_WAIT_IDLE
+        : GGML_VK_TEST_SYNC_FAULT_NONE;
+    if (g_vk_test_inject_sync_error_once.compare_exchange_strong(cur, next, std::memory_order_acq_rel)) {
+        throw vk_runtime_failure(
+            std::string("injected non-DeviceLost failure in ") + site,
+            false,
+            static_cast<int>(vk::Result::eErrorOutOfHostMemory));
+    }
+}
+
+static void ggml_vk_maybe_throw_injected_sync_idle_error(const char * site) {
+    int expected = GGML_VK_TEST_SYNC_FAIL_PENDING_WAIT_IDLE;
+    if (g_vk_test_inject_sync_error_once.load(std::memory_order_relaxed) != expected) {
+        return;
+    }
+    if (g_vk_test_inject_sync_error_once.compare_exchange_strong(
+            expected, GGML_VK_TEST_SYNC_FAULT_NONE, std::memory_order_acq_rel)) {
+        throw vk_runtime_failure(
+            std::string("injected non-DeviceLost failure in ") + site,
+            false,
+            static_cast<int>(vk::Result::eErrorOutOfHostMemory));
+    }
+}
+
+static bool ggml_backend_vk_test_inject_sync_error_once(int mode) {
+    if (mode < GGML_VK_TEST_SYNC_FAULT_NONE || mode > GGML_VK_TEST_SYNC_FAIL_FENCE_AND_IDLE) {
+        return false;
+    }
+    g_vk_test_inject_sync_error_once.store(mode, std::memory_order_release);
+    return true;
+}
 #endif
+
+static bool ggml_vk_try_establish_completion(
+        ggml_backend_vk_context * ctx, bool fence_was_submitted, bool * idle_lost_out = nullptr) noexcept {
+    if (idle_lost_out) {
+        *idle_lost_out = false;
+    }
+    if (!ctx || !ctx->device) {
+        return false;
+    }
+    if (ggml_vk_context_device_lost(ctx)) {
+        if (idle_lost_out) {
+            *idle_lost_out = true;
+        }
+        return false;
+    }
+    try {
+#ifdef GGML_VULKAN_ENABLE_TEST_PROCS
+        ggml_vk_maybe_throw_injected_sync_idle_error("synchronize_fallback_wait_idle");
+#endif
+        {
+            std::lock_guard<std::mutex> guard(queue_mutex);
+            if (ctx->device->async_use_transfer_queue && !ctx->device->single_queue) {
+                ctx->device->transfer_queue.queue.waitIdle();
+            }
+            ctx->device->compute_queue.queue.waitIdle();
+        }
+        if (ctx->almost_ready_fence_pending) {
+            ctx->device->device.resetFences({ ctx->almost_ready_fence });
+            ctx->almost_ready_fence_pending = false;
+        }
+        if (fence_was_submitted && ctx->fence) {
+            ctx->device->device.resetFences({ ctx->fence });
+        }
+        if (ctx->device->async_use_transfer_queue) {
+            ctx->transfer_semaphore_last_submitted = ctx->transfer_semaphore.value;
+        }
+        ctx->submit_pending = false;
+        return true;
+    } catch (const std::exception & e) {
+        const bool is_lost = ggml_vk_is_device_lost_exception(e);
+        if (idle_lost_out) {
+            *idle_lost_out = is_lost;
+        }
+        ggml_vk_mark_device_lost_if_needed(ctx->device, is_lost, "synchronize_wait_idle", e.what());
+        if (is_lost) {
+            ctx->error_state.mark_device_lost("synchronize_wait_idle", e.what());
+            ctx->submit_pending = false;
+            ctx->almost_ready_fence_pending = false;
+        }
+        GGML_LOG_ERROR("ggml_vulkan: fallback queue waitIdle failed [%s]: %s\n",
+            ggml_vk_exception_kind(e), e.what());
+        return false;
+    } catch (...) {
+        GGML_LOG_ERROR("ggml_vulkan: fallback queue waitIdle failed [unknown]: non-standard exception\n");
+        return false;
+    }
+}
 
 [[noreturn]] static void ggml_vk_throw_prealloc_too_large(const char * op, uint64_t req_bytes, uint64_t limit_bytes) {
     const std::string detail = std::string("Requested preallocation size exceeds maxStorageBufferRange in ") +
@@ -2387,6 +2532,9 @@ static void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {
     if (ggml_vk_context_device_lost(ctx)) {
         ctx->almost_ready_fence_pending = false;
         throw vk_runtime_failure("Vulkan device lost before wait_for_fence", true, static_cast<int>(vk::Result::eErrorDeviceLost));
+    }
+    if (ctx->error_state.is_context_retired()) {
+        throw vk_runtime_failure("Vulkan context retired due to unverified GPU completion", false, 0);
     }
 
     // Use waitForFences while most of the graph executes. Hopefully the CPU can sleep
@@ -14500,7 +14648,7 @@ static void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph *
 }
 
 // Clean up after graph processing is done
-static void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx) {
+static void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx, bool force_after_verified_idle = false) {
     VK_LOG_DEBUG("ggml_vk_graph_cleanup()");
     ctx->prealloc_y_last_pipeline_used = {};
     ctx->prealloc_y_last_tensor_used = {};
@@ -14516,6 +14664,15 @@ static void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx) {
     ctx->do_add_rms_partials_offset_calculation = false;
 
     const bool dev_lost = ggml_vk_context_device_lost(ctx);
+    const bool retired = ctx->error_state.is_context_retired();
+    if (!dev_lost && !force_after_verified_idle && (retired || ctx->submit_pending)) {
+        // Prior GPU completion is not verified: do not reset in-use command
+        // pools, reset events, or destroy semaphores/contexts that may still be
+        // referenced by outstanding submissions.
+        ctx->tensor_ctxs.clear();
+        return;
+    }
+
     if (ctx->device && !dev_lost) {
         ggml_vk_command_pool_cleanup(ctx->device, ctx->compute_cmd_pool);
         if (ctx->device->async_use_transfer_queue) {
@@ -14548,6 +14705,16 @@ static void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx) {
     ctx->descriptor_set_idx = 0;
 }
 
+static void ggml_vk_retire_buffer(vk_buffer & buf) noexcept {
+    if (buf == nullptr) {
+        return;
+    }
+    buf->buffer = VK_NULL_HANDLE;
+    buf->device_memory = VK_NULL_HANDLE;
+    buf->device.reset();
+    buf.reset();
+}
+
 // Clean up on backend free
 static void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
     VK_LOG_DEBUG("ggml_vk_cleanup(" << ctx->name << ")");
@@ -14555,18 +14722,44 @@ static void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
     ctx->compute_ctx.reset();
     ctx->transfer_ctx.reset();
     // wait for any pending command buffers to finish unless device is lost
-    if (ctx->device && !ggml_vk_context_device_lost(ctx)) {
-        try {
-            ggml_vk_synchronize(ctx);
-        } catch (const std::exception & e) {
-            ggml_vk_record_async_exception(ctx, "cleanup_synchronize", e, /*discard_batch=*/false);
-        } catch (...) {
-            ggml_vk_record_async_unknown(ctx, "cleanup_synchronize", /*discard_batch=*/false);
+    bool completion_verified = ggml_vk_context_device_lost(ctx);
+    if (ctx->device && !completion_verified) {
+        if (ctx->error_state.is_context_retired()) {
+            completion_verified = ggml_vk_try_establish_completion(ctx, /*fence_was_submitted=*/false);
+        } else {
+            try {
+                ggml_vk_synchronize(ctx);
+                completion_verified = true;
+            } catch (const std::exception & e) {
+                ggml_vk_record_async_exception(ctx, "cleanup_synchronize", e, /*discard_batch=*/false);
+                completion_verified = ggml_vk_context_device_lost(ctx) ||
+                    (!ctx->submit_pending && !ctx->error_state.is_context_retired());
+            } catch (...) {
+                ggml_vk_record_async_unknown(ctx, "cleanup_synchronize", /*discard_batch=*/false);
+                completion_verified = !ctx->submit_pending && !ctx->error_state.is_context_retired();
+            }
         }
     }
 
+    if (ctx->device && !completion_verified && !ggml_vk_context_device_lost(ctx)) {
+        // GPU completion could not be verified even at teardown. Retire handles
+        // rather than destroying potentially in-use pools or mapped buffers
+        // (including RAII vk_buffer members destroyed when ctx is deleted).
+        GGML_LOG_ERROR("ggml_vulkan: %s retired with unverified GPU completion; skipping unsafe handle destruction\n",
+            ctx->name.c_str());
+        ggml_vk_retire_buffer(ctx->prealloc_x);
+        ggml_vk_retire_buffer(ctx->prealloc_y);
+        ggml_vk_retire_buffer(ctx->prealloc_split_k);
+        ggml_vk_retire_buffer(ctx->prealloc_add_rms_partials);
+        ggml_vk_retire_buffer(ctx->sync_staging);
+        if (vk_perf_logger_enabled && ctx->perf_logger) {
+            ctx->perf_logger->print_timings(true);
+        }
+        return;
+    }
+
     try {
-        ggml_vk_graph_cleanup(ctx);
+        ggml_vk_graph_cleanup(ctx, /*force_after_verified_idle=*/completion_verified);
     } catch (const std::exception & e) {
         ggml_vk_record_async_exception(ctx, "cleanup_graph", e, /*discard_batch=*/false);
     } catch (...) {
@@ -15045,6 +15238,9 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
         ctx->error_state.mark_device_lost("set_tensor_2d_async", "Vulkan device lost");
         return;
     }
+    if (ctx->error_state.is_context_retired()) {
+        return;
+    }
 
     ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *)tensor->buffer->context;
 
@@ -15147,6 +15343,9 @@ static void ggml_backend_vk_get_tensor_2d_async(ggml_backend_t backend, const gg
     }
     if (ggml_vk_context_device_lost(ctx)) {
         ctx->error_state.mark_device_lost("get_tensor_2d_async", "Vulkan device lost");
+        return;
+    }
+    if (ctx->error_state.is_context_retired()) {
         return;
     }
 
@@ -15253,6 +15452,9 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
         ctx->error_state.mark_device_lost("cpy_tensor_async", "Vulkan device lost");
         return false;
     }
+    if (ctx->error_state.is_context_retired()) {
+        return false;
+    }
 
     if (dst->buffer->buft != ggml_backend_vk_get_default_buffer_type(backend_dst)) {
         return false;
@@ -15311,6 +15513,11 @@ static void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
         ctx->almost_ready_fence_pending = false;
         throw vk_runtime_failure("Vulkan device lost before synchronize", true, static_cast<int>(vk::Result::eErrorDeviceLost));
     }
+    if (ctx->error_state.is_context_retired()) {
+        ctx->compute_ctx.reset();
+        ctx->transfer_ctx.reset();
+        throw vk_runtime_failure("Vulkan context retired due to unverified GPU completion", false, 0);
+    }
 
     bool do_transfer = !ctx->compute_ctx.expired();
 
@@ -15334,30 +15541,58 @@ static void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
 
         ggml_vk_submit(compute_ctx, {});
         ctx->submit_pending = true;
+        ctx->compute_ctx.reset();
     }
 
     if (ctx->submit_pending) {
-        if (ctx->device->async_use_transfer_queue && ctx->transfer_semaphore_last_submitted < ctx->transfer_semaphore.value) {
-            vk::TimelineSemaphoreSubmitInfo tl_info{
-                1, &ctx->transfer_semaphore.value,
-                0, nullptr,
-            };
-            vk::PipelineStageFlags stage = ctx->device->transfer_queue.stage_flags;
-            vk::SubmitInfo si{
-                1, &ctx->transfer_semaphore.s, &stage,
-                0, nullptr,
-                0, nullptr,
-            };
-            si.setPNext(&tl_info);
-            std::lock_guard<std::mutex> guard(queue_mutex);
-            ctx->device->compute_queue.queue.submit({ si }, ctx->fence);
-            ctx->transfer_semaphore_last_submitted = ctx->transfer_semaphore.value;
-        } else {
-            std::lock_guard<std::mutex> guard(queue_mutex);
-            ctx->device->compute_queue.queue.submit({}, ctx->fence);
-        }
-        ggml_vk_wait_for_fence(ctx);
-        ctx->submit_pending = false;
+        ggml_vk_complete_pending_submit(
+            *ctx,
+            [&] {
+#ifdef GGML_VULKAN_ENABLE_TEST_PROCS
+                ggml_vk_maybe_throw_injected_sync_submit_error("synchronize completion fence submit");
+#endif
+                if (ctx->device->async_use_transfer_queue && ctx->transfer_semaphore_last_submitted < ctx->transfer_semaphore.value) {
+                    vk::TimelineSemaphoreSubmitInfo tl_info{
+                        1, &ctx->transfer_semaphore.value,
+                        0, nullptr,
+                    };
+                    vk::PipelineStageFlags stage = ctx->device->transfer_queue.stage_flags;
+                    vk::SubmitInfo si{
+                        1, &ctx->transfer_semaphore.s, &stage,
+                        0, nullptr,
+                        0, nullptr,
+                    };
+                    si.setPNext(&tl_info);
+                    std::lock_guard<std::mutex> guard(queue_mutex);
+                    ctx->device->compute_queue.queue.submit({ si }, ctx->fence);
+                    ctx->transfer_semaphore_last_submitted = ctx->transfer_semaphore.value;
+                } else {
+                    std::lock_guard<std::mutex> guard(queue_mutex);
+                    ctx->device->compute_queue.queue.submit({}, ctx->fence);
+                }
+            },
+            [&] {
+                ggml_vk_wait_for_fence(ctx);
+            },
+            [&](bool fence_was_submitted, bool & idle_lost) {
+                const bool ok = ggml_vk_try_establish_completion(ctx, fence_was_submitted, &idle_lost);
+                if (ok && cmd_buf) {
+                    cmd_buf->in_use = false;
+                    cmd_buf->buf.reset();
+                }
+                return ok;
+            },
+            ggml_vk_is_device_lost_exception,
+            [&](const char * lost_detail) {
+                ggml_vk_mark_device_lost_if_needed(ctx->device, true, "synchronize", lost_detail);
+                ctx->error_state.mark_device_lost("synchronize", lost_detail);
+                ctx->almost_ready_fence_pending = false;
+            },
+            [&](const char * retire_detail) {
+                ctx->error_state.retire_context("synchronize", retire_detail);
+                GGML_LOG_ERROR("ggml_vulkan: %s retired after unverified synchronize completion: %s\n",
+                    ctx->name.c_str(), retire_detail ? retire_detail : "unknown");
+            });
         if (cmd_buf) {
             cmd_buf->in_use = false;
             cmd_buf->buf.reset();
@@ -15368,7 +15603,60 @@ static void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
         for (auto& cpy : compute_ctx->out_memcpys) {
             memcpy(cpy.dst, cpy.src, cpy.n);
         }
-        ctx->compute_ctx.reset();
+    }
+}
+
+static void ggml_vk_finalize_failed_sync(
+        ggml_backend_vk_context * ctx,
+        const char * detail,
+        bool is_lost,
+        bool consume_recoverable) noexcept {
+    if (!ctx) {
+        return;
+    }
+    ctx->compute_ctx.reset();
+    ctx->transfer_ctx.reset();
+    if (is_lost || ggml_vk_context_device_lost(ctx)) {
+        ggml_vk_mark_device_lost_if_needed(ctx->device, true, "synchronize", detail);
+        ctx->error_state.mark_device_lost("synchronize", detail);
+        ctx->submit_pending = false;
+        ctx->almost_ready_fence_pending = false;
+        try {
+            ggml_vk_graph_cleanup(ctx);
+        } catch (...) {
+        }
+        return;
+    }
+    if (!consume_recoverable) {
+        ctx->error_state.record_async_error("synchronize", detail, false);
+    }
+    // If GPU work was submitted before the exception (e.g. transfer submit
+    // succeeded before compute submit threw), establish completion via queue
+    // waitIdle or retire the context so in-use pools/buffers are never reset.
+    if (ctx->submit_pending && !ctx->error_state.is_context_retired()) {
+        bool idle_lost = false;
+        const bool verified = ggml_vk_try_establish_completion(ctx, /*fence_was_submitted=*/false, &idle_lost);
+        if (idle_lost) {
+            ctx->submit_pending = false;
+            ctx->almost_ready_fence_pending = false;
+            try {
+                ggml_vk_graph_cleanup(ctx);
+            } catch (...) {
+            }
+            return;
+        }
+        if (!verified) {
+            ctx->error_state.retire_context("synchronize", detail);
+            GGML_LOG_ERROR("ggml_vulkan: %s retired after unverified synchronize failure: %s\n",
+                ctx->name.c_str(), detail ? detail : "unknown");
+            return;
+        }
+    }
+    if (!ctx->error_state.is_context_retired() && !ctx->submit_pending) {
+        try {
+            ggml_vk_graph_cleanup(ctx);
+        } catch (...) {
+        }
     }
 }
 
@@ -15398,6 +15686,16 @@ static bool ggml_backend_vk_synchronize_impl(ggml_backend_t backend, bool consum
         return false;
     }
 
+    if (ctx->error_state.is_context_retired()) {
+        if (ctx->error_state.consume_unreported()) {
+            GGML_LOG_ERROR("ggml_vulkan: synchronize rejected [context_retired]: %s\n",
+                ctx->error_state.last_error.empty() ? "Vulkan context retired" : ctx->error_state.last_error.c_str());
+        }
+        ctx->compute_ctx.reset();
+        ctx->transfer_ctx.reset();
+        return false;
+    }
+
     const bool prior_error = consume_recoverable
         ? ctx->error_state.consume_for_checked_sync()
         : ctx->error_state.has_error();
@@ -15414,37 +15712,12 @@ static bool ggml_backend_vk_synchronize_impl(ggml_backend_t backend, bool consum
         return !prior_error;
     } catch (const std::exception & e) {
         const bool is_lost = ggml_vk_is_device_lost_exception(e);
-        ggml_vk_mark_device_lost_if_needed(ctx->device, is_lost, "synchronize", e.what());
-        if (consume_recoverable) {
-            if (is_lost) {
-                ctx->error_state.mark_device_lost("synchronize", e.what());
-            }
-        } else {
-            ctx->error_state.record_async_error("synchronize", e.what(), is_lost);
-        }
         GGML_LOG_ERROR("ggml_vulkan: synchronize failed [%s]: %s\n", ggml_vk_exception_kind(e), e.what());
-        ctx->compute_ctx.reset();
-        ctx->transfer_ctx.reset();
-        ctx->submit_pending = false;
-        ctx->almost_ready_fence_pending = false;
-        try {
-            ggml_vk_graph_cleanup(ctx);
-        } catch (...) {
-        }
+        ggml_vk_finalize_failed_sync(ctx, e.what(), is_lost, consume_recoverable);
         return false;
     } catch (...) {
-        if (!consume_recoverable) {
-            ctx->error_state.record_async_error("synchronize", "unknown exception", false);
-        }
         GGML_LOG_ERROR("ggml_vulkan: synchronize failed [unknown]: non-standard exception\n");
-        ctx->compute_ctx.reset();
-        ctx->transfer_ctx.reset();
-        ctx->submit_pending = false;
-        ctx->almost_ready_fence_pending = false;
-        try {
-            ggml_vk_graph_cleanup(ctx);
-        } catch (...) {
-        }
+        ggml_vk_finalize_failed_sync(ctx, "unknown exception", false, consume_recoverable);
         return false;
     }
 }
@@ -16038,6 +16311,14 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         if (ctx->error_state.consume_unreported()) {
             GGML_LOG_ERROR("ggml_vulkan: graph_compute rejected [vk::DeviceLostError]: %s\n",
                 ctx->error_state.last_error.empty() ? "Vulkan device lost" : ctx->error_state.last_error.c_str());
+        }
+        return GGML_STATUS_FAILED;
+    }
+
+    if (ctx->error_state.is_context_retired()) {
+        if (ctx->error_state.consume_unreported()) {
+            GGML_LOG_ERROR("ggml_vulkan: graph_compute rejected [context_retired]: %s\n",
+                ctx->error_state.last_error.empty() ? "Vulkan context retired" : ctx->error_state.last_error.c_str());
         }
         return GGML_STATUS_FAILED;
     }
@@ -16756,39 +17037,56 @@ static void ggml_backend_vk_event_record(ggml_backend_t backend, ggml_backend_ev
         ctx->error_state.mark_device_lost("event_record", "Vulkan device lost");
         return;
     }
+    if (ctx->error_state.is_context_retired()) {
+        return;
+    }
     vk_event *vkev = (vk_event *)event->context;
 
-    ggml_vk_submit_transfer_ctx(ctx);
+    if (ggml_vk_submit_transfer_ctx(ctx)) {
+        ctx->submit_pending = true;
+    }
 
     vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx);
     auto* cmd_buf = compute_ctx->s->buffer; // retrieve pointer before it gets reset
 
-    if (vkev->has_event) {
-        // Move existing event into submitted
-        vkev->events_submitted.push_back(vkev->event);
-    }
-
-    // Grab the next event and record it, create one if necessary
-    if (vkev->events_free.empty()) {
-        vkev->event = ctx->device->device.createEvent({});
-    } else {
-        vkev->event = vkev->events_free.back();
-        vkev->events_free.pop_back();
-    }
-
-    vkev->has_event = true;
-
-    ggml_vk_set_event(compute_ctx, vkev->event);
-
-    vkev->tl_semaphore.value++;
-    compute_ctx->s->signal_semaphores.push_back(vkev->tl_semaphore);
-    ggml_vk_ctx_end(compute_ctx);
-
-    ggml_vk_submit(compute_ctx, {});
-    ctx->submit_pending = true;
-    vkev->cmd_buffer = cmd_buf;
-    vkev->cmd_buffer_use_counter = cmd_buf->use_counter;
-    ctx->compute_ctx.reset();
+    ggml_vk_record_event_tx(
+        *vkev,
+        compute_ctx->s->signal_semaphores,
+        [&] {
+#ifdef GGML_VULKAN_ENABLE_TEST_PROCS
+            ggml_vk_maybe_throw_injected_event_error(GGML_VK_TEST_EVENT_FAIL_CREATE, "event_record createEvent");
+#endif
+            return ctx->device->device.createEvent({});
+        },
+        [&](vk::Event ev) {
+            ctx->device->device.destroyEvent(ev);
+        },
+        [&](vk::Event candidate_event, const vk_semaphore & sig_sem) {
+            try {
+                ggml_vk_set_event(compute_ctx, candidate_event);
+#ifdef GGML_VULKAN_ENABLE_TEST_PROCS
+                ggml_vk_maybe_throw_injected_event_error(GGML_VK_TEST_EVENT_FAIL_SIGNAL_GROW, "event_record signal_semaphores");
+#endif
+                compute_ctx->s->signal_semaphores.push_back(sig_sem);
+                ggml_vk_ctx_end(compute_ctx);
+#ifdef GGML_VULKAN_ENABLE_TEST_PROCS
+                ggml_vk_maybe_throw_injected_event_error(GGML_VK_TEST_EVENT_FAIL_SUBMIT, "event_record submit");
+#endif
+                ggml_vk_submit(compute_ctx, {});
+            } catch (...) {
+                compute_ctx->seqs.clear();
+                compute_ctx->in_memcpys.clear();
+                compute_ctx->out_memcpys.clear();
+                compute_ctx->memsets.clear();
+                throw;
+            }
+        },
+        [&]() noexcept {
+            ctx->submit_pending = true;
+            vkev->cmd_buffer = cmd_buf;
+            vkev->cmd_buffer_use_counter = cmd_buf->use_counter;
+            ctx->compute_ctx.reset();
+        });
 } catch (const std::exception & e) {
     ggml_vk_record_async_exception(static_cast<ggml_backend_vk_context *>(backend->context), "event_record", e);
 } catch (...) {
@@ -16800,6 +17098,9 @@ static void ggml_backend_vk_event_wait(ggml_backend_t backend, ggml_backend_even
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
     if (ggml_vk_context_device_lost(ctx)) {
         ctx->error_state.mark_device_lost("event_wait", "Vulkan device lost");
+        return;
+    }
+    if (ctx->error_state.is_context_retired()) {
         return;
     }
     vk_event *vkev = (vk_event *)event->context;
@@ -17889,6 +18190,12 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
 #ifdef GGML_VULKAN_ENABLE_TEST_PROCS
     if (name && strcmp(name, "ggml_backend_vk_test_inject_buffer_error_once") == 0) {
         return (void *) ggml_backend_vk_test_inject_buffer_error_once;
+    }
+    if (name && strcmp(name, "ggml_backend_vk_test_inject_event_error_once") == 0) {
+        return (void *) ggml_backend_vk_test_inject_event_error_once;
+    }
+    if (name && strcmp(name, "ggml_backend_vk_test_inject_sync_error_once") == 0) {
+        return (void *) ggml_backend_vk_test_inject_sync_error_once;
     }
 #endif
     return NULL;
