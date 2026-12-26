@@ -8,8 +8,11 @@
 #include "voxcpm2_llm.h"
 #include "voxcpm2_localenc.h"
 
+#include <algorithm>
 #include <cstdint>
+#include <cstddef>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <random>
 #include <string>
@@ -21,6 +24,47 @@
 // loop stops after the current step. Cancellation is not an error — the generate_*
 // call still returns true, and the next prefill() resets all decode state.
 using VoxCPM2AudioChunkCallback = std::function<bool(const std::vector<float> & pcm, bool is_final)>;
+
+constexpr int    VOXCPM2_MAX_DECODE_STEPS             = 2000;
+constexpr size_t VOXCPM2_MAX_REFERENCE_AUDIO_SAMPLES  = 16'000'000;
+constexpr int    VOXCPM2_MAX_REFERENCE_AUDIO_SECONDS  = 300;
+
+inline bool voxcpm2_reference_audio_duration_within_limit(size_t sample_count, int sample_rate) {
+    if (sample_rate <= 0) {
+        return false;
+    }
+    const size_t rate = static_cast<size_t>(sample_rate);
+    if (rate > std::numeric_limits<size_t>::max() / static_cast<size_t>(VOXCPM2_MAX_REFERENCE_AUDIO_SECONDS)) {
+        return false;
+    }
+    return sample_count <= rate * static_cast<size_t>(VOXCPM2_MAX_REFERENCE_AUDIO_SECONDS);
+}
+
+inline bool voxcpm2_resampled_sample_count(size_t input_samples,
+                                           int    source_rate,
+                                           int    target_rate,
+                                           size_t & output_samples) {
+    output_samples = input_samples;
+    if (input_samples == 0) {
+        return true;
+    }
+    if (source_rate <= 0 || target_rate <= 0 || source_rate == target_rate) {
+        return input_samples <= VOXCPM2_MAX_REFERENCE_AUDIO_SAMPLES;
+    }
+
+    const size_t target = static_cast<size_t>(target_rate);
+    if (input_samples > std::numeric_limits<size_t>::max() / target) {
+        return false;
+    }
+    const size_t numerator = input_samples * target;
+    const size_t rounding  = static_cast<size_t>(source_rate - 1);
+    if (numerator > std::numeric_limits<size_t>::max() - rounding) {
+        return false;
+    }
+
+    output_samples = std::max<size_t>(1, (numerator + rounding) / static_cast<size_t>(source_rate));
+    return output_samples <= VOXCPM2_MAX_REFERENCE_AUDIO_SAMPLES;
+}
 
 struct VoxCPM2GenerateParams {
     int      max_steps             = 200;
@@ -34,6 +78,23 @@ struct VoxCPM2GenerateParams {
     bool     stop_on_predictor     = true;
     bool     append_audio_start    = true;
 };
+
+inline bool voxcpm2_validate_generate_params(const VoxCPM2GenerateParams & params, std::string * error) {
+    if (params.inference_timesteps <= 0 || params.inference_timesteps > VOXCPM2_MAX_INFERENCE_TIMESTEPS) {
+        if (error) {
+            *error = "inference_timesteps must be between 1 and "
+                   + std::to_string(VOXCPM2_MAX_INFERENCE_TIMESTEPS);
+        }
+        return false;
+    }
+    if (params.max_steps <= 0 || params.max_steps > VOXCPM2_MAX_DECODE_STEPS) {
+        if (error) {
+            *error = "max_steps must be between 1 and " + std::to_string(VOXCPM2_MAX_DECODE_STEPS);
+        }
+        return false;
+    }
+    return true;
+}
 
 struct VoxCPM2PrefillInputs {
     // Token sequence already arranged on the VoxCPM2 timeline.

@@ -81,8 +81,14 @@ static inline raw_buffer base64_decode(const std::string & encoded_string) {
 
 // ─── JSON helpers ─────────────────────────────────────────────────────────
 
-static json format_error_response(const std::string & message, const std::string & type = "invalid_request_error") {
-    return json{{"error", {{"message", message}, {"type", type}}}};
+static json format_error_response(const std::string & message,
+                                  const std::string & type = "invalid_request_error",
+                                  int                         code = 500) {
+    json response = {{"error", {{"message", message}, {"type", type}}}};
+    if (code != 500) {
+        response["code"] = code;
+    }
+    return response;
 }
 
 template<typename T>
@@ -133,15 +139,50 @@ static std::string voxcpm2_encode_wav(const std::vector<float> & pcm, int sample
     return buf;
 }
 
-static std::vector<float> voxcpm2_load_wav_from_memory(const std::vector<uint8_t> & data, int & out_sr) {
+static std::vector<float> voxcpm2_load_wav_from_memory(const std::vector<uint8_t> & data,
+                                                       int &                     out_sr,
+                                                       bool *                    over_limit = nullptr) {
+    if (over_limit) {
+        *over_limit = false;
+    }
     auto parsed = voxcpm2::parse_wav_pcm16_memory(data);
     if (!parsed.ok()) {
         LOG_WRN("voxcpm2_load_wav_from_memory: %s\n", parsed.error.c_str());
         out_sr = 0;
         return {};
     }
+    if (!voxcpm2_reference_audio_duration_within_limit(parsed.pcm.size(), parsed.sample_rate)) {
+        if (over_limit) {
+            *over_limit = true;
+        }
+        out_sr = 0;
+        return {};
+    }
     out_sr = parsed.sample_rate;
     return std::move(parsed.pcm);
+}
+
+static bool voxcpm2_validate_reference_audio_size(const std::vector<float> & reference_audio,
+                                                   int                         source_rate,
+                                                   int                         target_rate,
+                                                   httplib::Response &         res) {
+    size_t output_samples = 0;
+    if (voxcpm2_resampled_sample_count(reference_audio.size(), source_rate, target_rate, output_samples)) {
+        return true;
+    }
+    res_error(res, format_error_response(
+                         "reference_audio exceeds the maximum supported resampled size",
+                         "invalid_request_error", 413));
+    return false;
+}
+
+static bool voxcpm2_validate_generate_request(const VoxCPM2GenerateParams & params, httplib::Response & res) {
+    std::string error;
+    if (voxcpm2_validate_generate_params(params, &error)) {
+        return true;
+    }
+    res_error(res, format_error_response(error, "invalid_request_error", 400));
+    return false;
 }
 
 // ─── Server state ─────────────────────────────────────────────────────────
@@ -271,6 +312,10 @@ int main(int argc, char ** argv) {
         gen_params.max_steps           = json_value(data, "max_steps", 200);
         gen_params.temperature         = json_value(data, "temperature", 1.0f);
 
+        if (!voxcpm2_validate_generate_request(gen_params, res)) {
+            return;
+        }
+
         std::lock_guard<std::mutex> lock(state.mutex);
         const auto & rt = state.runtime;
         if (!rt || !rt->initialized()) {
@@ -295,9 +340,19 @@ int main(int argc, char ** argv) {
                 }
                 std::vector<uint8_t> ref_bytes = base64_decode(ref_b64);
                 int ref_sr = 0;
-                std::vector<float> ref_pcm = voxcpm2_load_wav_from_memory(ref_bytes, ref_sr);
+                bool reference_audio_over_limit = false;
+                std::vector<float> ref_pcm = voxcpm2_load_wav_from_memory(ref_bytes, ref_sr, &reference_audio_over_limit);
                 if (ref_pcm.empty()) {
+                    if (reference_audio_over_limit) {
+                        res_error(res, format_error_response(
+                                             "reference_audio exceeds the maximum supported duration",
+                                             "invalid_request_error", 413));
+                        return;
+                    }
                     res_error(res, format_error_response("Invalid reference_audio WAV data"));
+                    return;
+                }
+                if (!voxcpm2_validate_reference_audio_size(ref_pcm, ref_sr, rt->sample_rate(), res)) {
                     return;
                 }
                 gen_params.reference_sample_rate = ref_sr;
@@ -356,6 +411,10 @@ int main(int argc, char ** argv) {
         gen_params.max_steps           = json_value(data, "max_steps", 200);
         gen_params.temperature         = json_value(data, "temperature", 1.0f);
 
+        if (!voxcpm2_validate_generate_request(gen_params, res)) {
+            return;
+        }
+
         bool has_clone = data.contains("reference_audio") && data.at("reference_audio").is_string()
                          && !data.at("reference_audio").get<std::string>().empty();
         std::string prompt_text = json_value(data, "prompt_text", std::string(""));
@@ -372,8 +431,15 @@ int main(int argc, char ** argv) {
             }
             std::vector<uint8_t> ref_bytes = base64_decode(ref_b64);
             int ref_sr = 0;
-            ref_pcm = voxcpm2_load_wav_from_memory(ref_bytes, ref_sr);
+            bool reference_audio_over_limit = false;
+            ref_pcm = voxcpm2_load_wav_from_memory(ref_bytes, ref_sr, &reference_audio_over_limit);
             if (ref_pcm.empty()) {
+                if (reference_audio_over_limit) {
+                    res_error(res, format_error_response(
+                                         "reference_audio exceeds the maximum supported duration",
+                                         "invalid_request_error", 413));
+                    return;
+                }
                 res_error(res, format_error_response("Invalid reference_audio WAV data"));
                 return;
             }
@@ -388,6 +454,10 @@ int main(int argc, char ** argv) {
         }
 
         int sr = rt->sample_rate();
+
+        if (has_clone && !voxcpm2_validate_reference_audio_size(ref_pcm, gen_params.reference_sample_rate, sr, res)) {
+            return;
+        }
 
         res.set_chunked_content_provider(
             "audio/wav",
