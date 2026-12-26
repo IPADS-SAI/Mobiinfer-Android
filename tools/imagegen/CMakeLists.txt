@@ -17,6 +17,7 @@
 #
 cmake_minimum_required(VERSION 3.16)
 project(imagegen CXX C)
+include(CTest)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -175,4 +176,17 @@ if(NOT ANDROID AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_wan_vae_conv2d.cpp" 
         "${SDCPP_SOURCE_DIR}/src/core"
         "${SDCPP_SOURCE_DIR}/thirdparty")
     target_link_libraries(test-wan-vae-conv2d PRIVATE stable-diffusion ggml)
+endif()
+
+if(NOT ANDROID AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_krea2_fusion.cpp" AND TARGET ggml)
+    add_executable(test-krea2-fusion EXCLUDE_FROM_ALL test_krea2_fusion.cpp)
+    target_compile_definitions(test-krea2-fusion PRIVATE GGML_MAX_NAME=160)
+    target_include_directories(test-krea2-fusion PRIVATE
+        "${SDCPP_SOURCE_DIR}/include"
+        "${SDCPP_SOURCE_DIR}/src"
+        "${SDCPP_SOURCE_DIR}/src/core"
+        "${SDCPP_SOURCE_DIR}/ggml/src"
+        "${SDCPP_SOURCE_DIR}/thirdparty")
+    target_link_libraries(test-krea2-fusion PRIVATE stable-diffusion ggml)
+    add_test(NAME test-krea2-fusion COMMAND test-krea2-fusion)
 endif()

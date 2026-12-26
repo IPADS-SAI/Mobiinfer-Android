@@ -119,6 +119,13 @@ jobs:
           ldd -r build/imagegen-host/libimagegen.so
           python3 -c 'import ctypes, sys; ctypes.CDLL(sys.argv[1])' build/imagegen-host/libimagegen.so
 
+      - name: Build and run Krea 2 fusion CPU regression
+        run: |
+          set -euo pipefail
+          cmake --build build/imagegen-host --parallel 4 --target test-krea2-fusion
+          ctest --test-dir build/imagegen-host -R '^test-krea2-fusion$' \
+            --output-on-failure --no-tests=error
+
       - name: Show ccache statistics
         if: always()
         run: command -v ccache >/dev/null && ccache -s || true
