@@ -116,6 +116,9 @@ jobs:
           # detect_odr_violation=1: re-enabled after fixing miniaudio ma_atomic_global_lock linkage.
           ASAN_OPTIONS: detect_leaks=0:detect_odr_violation=1:halt_on_error=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+          # Several concurrent KV tests use two OpenMP workers each. Let idle
+          # workers sleep so they do not starve the other sanitizer tests.
+          OMP_WAIT_POLICY: PASSIVE
         run: |
           set -euo pipefail
           BUILD_DIR="build-regression-asan-ubsan"
