@@ -1448,7 +1448,7 @@ static void test_part_b2_server_multislot_e2e(
 
 // ---------------------------------------------------------------------------
 // Part C: Batched Multi-Seq (`LLAMA_DSPINE_BATCH_MULTI_SEQ=1`) vs Serial (`=0`)
-//         exact numerical, probability, and server E2E parity tests
+//         numerical, probability, and server E2E parity tests
 // ---------------------------------------------------------------------------
 static void test_part_c_batched_multiseq_parity(
         const llama_model * model_tgt,
@@ -1604,6 +1604,7 @@ static void test_part_c_batched_multiseq_parity(
 
         {
             ScopedEnv e_bat("LLAMA_DSPINE_BATCH_MULTI_SEQ", "1");
+            const bool minitail_fa = qsa_fa_mode > 0 && use_selector && llama_model_dspine_has_minitail(model_dft);
             for (int iter = 0; iter < 2; ++iter) {
                 CHECK(llama_dspine_draft_batch(
                         ctx_dft.get(), N, inps.data(), tok_ptrs.data(),
@@ -1644,7 +1645,18 @@ static void test_part_c_batched_multiseq_parity(
                     CHECK(out_counts[b] == B);
                     CHECK(bat_toks[b] == ser_toks[b]);
                     const float dp = max_abs_diff(bat_probs[b], ser_probs[b]);
-                    const float prob_tol = (qsa_fa_mode > 0) ? 1e-3f : 1e-4f;
+                    // The CPU FA path rounds K/V and accumulates V in FP16. Tiny
+                    // graph-shape differences can move a single MiniTail GRU
+                    // probability by several FP16 epsilons. Bound both the peak
+                    // and the mean, and check permutation invariance below.
+                    const float prob_tol = minitail_fa ? 4.0f / 1024 : (qsa_fa_mode > 0 ? 1e-3f : 1e-4f);
+                    if (minitail_fa) {
+                        float sum_dp = 0.0f;
+                        for (int i = 0; i < B; ++i) {
+                            sum_dp += std::fabs(bat_probs[b][i] - ser_probs[b][i]);
+                        }
+                        CHECK(sum_dp < B * 1e-3f);
+                    }
                     if (!(dp < prob_tol)) {
                         std::fprintf(stderr, "  PROB MISMATCH %s iter=%d b=%d: max_dp=%.6e (tol=%.1e)\n", label, iter, b, dp, prob_tol);
                         for (int s = 0; s < B; ++s) {
@@ -1681,6 +1693,29 @@ static void test_part_c_batched_multiseq_parity(
                 }
             }
 
+            if (minitail_fa) {
+                // Keep the graph shape fixed and rotate the requests across
+                // output rows. The KV stream and GRU state belong to the request.
+                const auto expected_toks  = bat_toks;
+                const auto expected_probs = bat_probs;
+                auto rotated = inps;
+                std::rotate(rotated.begin(), rotated.begin() + 1, rotated.end());
+                for (int b = 0; b < N; ++b) {
+                    std::fill(bat_toks[b].begin(), bat_toks[b].end(), -1);
+                    std::fill(bat_probs[b].begin(), bat_probs[b].end(), -1.0f);
+                    out_counts[b] = 0;
+                }
+                CHECK(llama_dspine_draft_batch(
+                        ctx_dft.get(), N, rotated.data(), tok_ptrs.data(),
+                        max_outs.data(), out_counts.data(), prob_ptrs.data()) == N);
+                for (int b = 0; b < N; ++b) {
+                    const int original = (b + 1) % N;
+                    CHECK(out_counts[b] == B);
+                    CHECK(bat_toks[b] == expected_toks[original]);
+                    CHECK(max_abs_diff(bat_probs[b], expected_probs[original]) == 0.0f);
+                }
+            }
+
             // Also verify N == 1 fastpath through llama_dspine_draft_batch matches serial bit-for-bit!
             std::vector<llama_token> one_tok(B, -1);
             std::vector<float>       one_prob(B, -1.0f);
@@ -1694,7 +1729,7 @@ static void test_part_c_batched_multiseq_parity(
             CHECK(max_abs_diff(one_prob, ser_probs[2]) == 0.0f);
         }
 
-        std::printf("  %s: PASS (4/4 mixed slots exact tokens + probs + h_raw/logits cos>0.99999, cache reuse + N=1 fastpath OK)\n", label);
+        std::printf("  %s: PASS (4/4 mixed slots exact tokens, bounded probabilities, h_raw/logits cos>0.99999, cache reuse + N=1 fastpath OK)\n", label);
     };
 
     // C1: Base DSpine (no bridge, no tail, no selector) across FA modes & KV layouts
@@ -1731,13 +1766,14 @@ static void test_part_c_batched_multiseq_parity(
         }
     }
 
-    // C5: Batched MiniTail-GRU (`dspine_run_minitail_walk`) exact parity (N=4 vs N=1)
+    // C5: Batched MiniTail-GRU (`dspine_run_minitail_walk`) parity (N=4 vs N=1)
     {
         const std::string mt_path = tmp_dir + "/synth_dspine_minitail.gguf";
         write_synth_dspine_gguf(mt_path, 9999, SYNTH_DSPINE_MINITAIL_GRU);
         llama_model_ptr m_mt(llama_model_load_from_file(mt_path.c_str(), mp));
         CHECK(m_mt != nullptr && llama_model_dspine_has_minitail(m_mt.get()));
-        run_direct_batch_vs_serial("C5  Batched MiniTail-GRU kv_unified=false QSA_FA=2", m_mt.get(), false, 2, true, -1, 64);
+        run_direct_batch_vs_serial("C5a Batched MiniTail-GRU kv_unified=false QSA_FA=0", m_mt.get(), false, 0, true, -1, 64);
+        run_direct_batch_vs_serial("C5b Batched MiniTail-GRU kv_unified=false QSA_FA=2", m_mt.get(), false, 2, true, -1, 64);
     }
 
     // C6: Full QSP-Bridge (2 recurrent hops + cluster novelty mask + innovation) + tail_has_lm + tail_has_pfx parity
