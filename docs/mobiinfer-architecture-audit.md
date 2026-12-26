@@ -1,7 +1,7 @@
 # MobiInfer 架构审计与演进路线图
 
-> **状态**: 活跃维护（Living Document）  
-> **审计基线**: `main @ 750fcc23`（`release/v0.5.11`，2026-12-23）  
+> **状态**: 活跃维护（Living Document）
+> **审计基线**: `main @ 750fcc23`（`release/v0.5.11`，2026-12-23）
 > **覆盖范围**: 全栈静态架构审计（MoE、量化体系、设备/SoC 抽象、Hexagon NPU、核心推理与混合内存、多模态/Omni、Android 安全与生命周期、原生 `.so` 二进制/ABI、CI 与自动化修 Bug 就绪度）
 
 ---
