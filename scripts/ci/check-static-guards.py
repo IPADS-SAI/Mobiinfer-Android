@@ -42,7 +42,11 @@ Runs two categories of fast, deterministic checks (pure Python, zero external de
      tools/{imagegen,mtmd,server}, src/, common/speculative.cpp, or patches/sdcpp/*.patch
      (require ScopedEnvGuard or explicit `// ci-allow-env` justification)
    - No new raw getenv() across the 5 consolidated runtime trees outside the 8
-     authoritative config convergence modules (or explicit `// ci-allow-env`)
+     authoritative config convergence modules, or in patches/sdcpp/*.patch outside
+     ggml-hexagon-sd-config.h (or explicit `// ci-allow-env`)
+   - sdcpp HTP wire-protocol ABI ratchet (`patches/sdcpp/*.patch`): any modification to
+     `htp-ops.h`, `htp/*-ops.h`, or `htp_iface.idl` must strictly increment
+     `HTP_IMG_IFACE_ABI_VERSION`
    - No new atoi()/atol()/atoll() in non-test C/C++ runtime paths or patches/sdcpp/*.patch
    - No new GGML_ABORT() or bare abort() in runtime paths or patches/sdcpp/*.patch
      (except inside tests/)
@@ -269,6 +273,17 @@ RAW_GETENV_RE = re.compile(
 )
 ALLOW_ENV_COMMENT_RE = re.compile(r"//[^\n]*\bci-allow-env\b")
 
+HTP_IMG_ABI_DEFINE_RE = re.compile(
+    r"^\s*#\s*define\s+HTP_IMG_IFACE_ABI_VERSION\s+(\d+)[uU]?\b"
+)
+SDCPP_WIRE_PROTOCOL_EXACT = frozenset({
+    "ggml/src/ggml-hexagon/htp/htp-ops.h",
+    "ggml/src/ggml-hexagon/htp/htp_iface.idl",
+})
+SDCPP_GETENV_EXEMPT_FILES = frozenset({
+    "ggml/src/ggml-hexagon/ggml-hexagon-sd-config.h",
+})
+
 # The 8 authoritative single-point config convergence modules across the 5 runtime trees
 # (see docs/runtime-env-reference.md).
 CONFIG_CONVERGENCE_GETENV_FILES = frozenset({
@@ -445,6 +460,14 @@ class Violation:
 @dataclasses.dataclass(frozen=True)
 class DiffLine:
     path: str
+    line_no: int
+    text: str
+
+
+@dataclasses.dataclass(frozen=True)
+class OuterDiffEvent:
+    path: str
+    kind: str  # "+" or "-"
     line_no: int
     text: str
 
@@ -2070,9 +2093,10 @@ def run_repo_invariants(repo_root: Path) -> List[Violation]:
 # Diff-ratchet checks (newly added '+' lines only)
 # ---------------------------------------------------------------------------
 
-def parse_added_diff_lines(diff_text: str) -> List[DiffLine]:
-    added: List[DiffLine] = []
+def parse_diff_events(diff_text: str) -> List[OuterDiffEvent]:
+    events: List[OuterDiffEvent] = []
     cur_file = ""
+    old_line = 0
     new_line = 0
     in_hunk = False
     old_rem = 0
@@ -2093,6 +2117,7 @@ def parse_added_diff_lines(diff_text: str) -> List[DiffLine]:
             if raw.startswith("@@ "):
                 m = HUNK_HEADER_RE.match(raw)
                 if m:
+                    old_line = int(m.group(1))
                     old_rem = int(m.group(2)) if m.group(2) is not None else 1
                     new_line = int(m.group(3))
                     new_rem = int(m.group(4)) if m.group(4) is not None else 1
@@ -2102,12 +2127,16 @@ def parse_added_diff_lines(diff_text: str) -> List[DiffLine]:
 
         if raw.startswith("+"):
             if cur_file:
-                added.append(DiffLine(cur_file, new_line, raw[1:]))
+                events.append(OuterDiffEvent(cur_file, "+", new_line, raw[1:]))
             new_line += 1
             new_rem -= 1
         elif raw.startswith("-"):
+            if cur_file:
+                events.append(OuterDiffEvent(cur_file, "-", old_line, raw[1:]))
+            old_line += 1
             old_rem -= 1
         elif raw.startswith(" "):
+            old_line += 1
             new_line += 1
             old_rem -= 1
             new_rem -= 1
@@ -2124,7 +2153,15 @@ def parse_added_diff_lines(diff_text: str) -> List[DiffLine]:
         if old_rem <= 0 and new_rem <= 0:
             in_hunk = False
 
-    return added
+    return events
+
+
+def parse_added_diff_lines(diff_text: str) -> List[DiffLine]:
+    return [
+        DiffLine(ev.path, ev.line_no, ev.text)
+        for ev in parse_diff_events(diff_text)
+        if ev.kind == "+"
+    ]
 
 
 def _load_file_lines(repo_root: Path, rel_path: str, cache: Dict[str, List[str]]) -> List[str]:
@@ -2709,10 +2746,231 @@ def _check_diff_c_abi_exception_containment(
     return violations
 
 
+def _is_sdcpp_patch_path(rel_path: str) -> bool:
+    norm = rel_path.replace("\\", "/")
+    return norm.startswith("patches/sdcpp/") and norm.endswith(".patch")
+
+
+def _is_sdcpp_wire_protocol_file(inner_path: str) -> bool:
+    norm = inner_path.replace("\\", "/")
+    if norm in SDCPP_WIRE_PROTOCOL_EXACT:
+        return True
+    if norm.startswith("ggml/src/ggml-hexagon/htp/") and norm.endswith("-ops.h"):
+        return True
+    return False
+
+
+def _index_inner_patch_lines(
+    patch_lines: Sequence[str],
+) -> Dict[int, Tuple[str, str, str, bool]]:
+    """Map 1-based line numbers of a unified .patch file to inner diff metadata.
+
+    Returns {patch_lineno: (inner_path, inner_kind, inner_text, in_block_comment)}
+    for lines inside inner hunks, where inner_kind is '+', '-', or ' '.
+    """
+    info: Dict[int, Tuple[str, str, str, bool]] = {}
+    cur_inner_file = ""
+    in_hunk = False
+    old_rem = 0
+    new_rem = 0
+    in_block_comment = False
+
+    for lineno, raw in enumerate(patch_lines, 1):
+        if not in_hunk:
+            if raw.startswith("diff --git "):
+                cur_inner_file = ""
+                in_block_comment = False
+                continue
+            if raw.startswith("+++ "):
+                p = raw[4:].strip()
+                if p.startswith("b/"):
+                    p = p[2:]
+                if p != "/dev/null":
+                    cur_inner_file = p
+                continue
+            if raw.startswith("@@ "):
+                m = HUNK_HEADER_RE.match(raw)
+                if m:
+                    old_rem = int(m.group(2)) if m.group(2) is not None else 1
+                    new_rem = int(m.group(4)) if m.group(4) is not None else 1
+                    in_hunk = (old_rem > 0 or new_rem > 0)
+                    in_block_comment = False
+                continue
+            continue
+
+        if raw.startswith("+"):
+            body = raw[1:]
+            started_in_bc = in_block_comment
+            if not in_block_comment:
+                stripped_lc = strip_line_comments(body)
+                if "/*" in stripped_lc and "*/" not in stripped_lc[stripped_lc.find("/*") + 2 :]:
+                    in_block_comment = True
+            else:
+                if "*/" in body:
+                    in_block_comment = False
+            if cur_inner_file:
+                info[lineno] = (cur_inner_file, "+", body, started_in_bc)
+            new_rem -= 1
+        elif raw.startswith("-"):
+            body = raw[1:]
+            if cur_inner_file:
+                info[lineno] = (cur_inner_file, "-", body, False)
+            old_rem -= 1
+        elif raw.startswith(" "):
+            body = raw[1:]
+            started_in_bc = in_block_comment
+            if not in_block_comment:
+                stripped_lc = strip_line_comments(body)
+                if "/*" in stripped_lc and "*/" not in stripped_lc[stripped_lc.find("/*") + 2 :]:
+                    in_block_comment = True
+            else:
+                if "*/" in body:
+                    in_block_comment = False
+            if cur_inner_file:
+                info[lineno] = (cur_inner_file, " ", body, started_in_bc)
+            old_rem -= 1
+            new_rem -= 1
+        elif raw.startswith("\\"):
+            continue
+        else:
+            in_hunk = False
+            in_block_comment = False
+            if raw.startswith("diff --git "):
+                cur_inner_file = ""
+            continue
+
+        if old_rem <= 0 and new_rem <= 0:
+            in_hunk = False
+            in_block_comment = False
+
+    return info
+
+
+def _strip_inner_patch_code_line(body: str, in_block_comment: bool) -> str:
+    if in_block_comment:
+        end_idx = body.find("*/")
+        if end_idx < 0:
+            return ""
+        body = body[end_idx + 2 :]
+    stripped = body.lstrip()
+    if stripped.startswith("*") and not stripped.startswith("*/") and not re.match(r"^\*\s*[A-Za-z_][A-Za-z0-9_]*\s*=", stripped):
+        return ""
+    return strip_string_literals(strip_line_comments(body))
+
+
+def run_sdcpp_wire_abi_ratchet(
+    repo_root: Path,
+    added_lines: Sequence[DiffLine],
+    file_cache: Optional[Dict[str, List[str]]] = None,
+    diff_events: Optional[Sequence[OuterDiffEvent]] = None,
+) -> List[Violation]:
+    """Enforce HTP_IMG_IFACE_ABI_VERSION bump when patches/sdcpp modifies HTP wire-protocol files."""
+    violations: List[Violation] = []
+    cache: Dict[str, List[str]] = file_cache if file_cache is not None else {}
+
+    patch_added_by_file: Dict[str, List[DiffLine]] = collections.defaultdict(list)
+    for dl in added_lines:
+        norm = dl.path.replace("\\", "/")
+        if _is_sdcpp_patch_path(norm):
+            patch_added_by_file[norm].append(dl)
+
+    patch_removed_by_file: Dict[str, List[OuterDiffEvent]] = collections.defaultdict(list)
+    if diff_events is not None:
+        for ev in diff_events:
+            norm = ev.path.replace("\\", "/")
+            if ev.kind == "-" and _is_sdcpp_patch_path(norm):
+                patch_removed_by_file[norm].append(ev)
+
+    if not patch_added_by_file and not patch_removed_by_file:
+        return violations
+
+    wire_changes: List[Tuple[str, str]] = []
+    abi_old_versions: List[int] = []
+    abi_new_versions: List[int] = []
+    abi_locations: List[str] = []
+
+    for patch_path, dls in patch_added_by_file.items():
+        flines = _load_file_lines(repo_root, patch_path, cache)
+        if flines:
+            inner_map = _index_inner_patch_lines(flines)
+        else:
+            synth_lines = [d.text for d in dls]
+            raw_map = _index_inner_patch_lines(synth_lines)
+            inner_map = {
+                dls[idx - 1].line_no: val
+                for idx, val in raw_map.items()
+                if 1 <= idx <= len(dls)
+            }
+
+        for dl in dls:
+            entry = inner_map.get(dl.line_no)
+            if entry is None:
+                continue
+            inner_path, inner_kind, inner_body, in_bc = entry
+            inner_norm = inner_path.replace("\\", "/")
+            loc = f"{patch_path}:{dl.line_no} ({inner_norm})"
+
+            if inner_norm == "ggml/src/ggml-hexagon/htp/htp-ops.h":
+                m_abi = HTP_IMG_ABI_DEFINE_RE.match(inner_body)
+                if m_abi:
+                    ver = int(m_abi.group(1))
+                    if inner_kind == "-":
+                        abi_old_versions.append(ver)
+                        abi_locations.append(loc)
+                    elif inner_kind == "+":
+                        abi_new_versions.append(ver)
+                        abi_locations.append(loc)
+                    continue
+
+            code = _strip_inner_patch_code_line(inner_body, in_bc)
+            if not code.strip():
+                continue
+
+            if inner_kind in ("+", "-") and _is_sdcpp_wire_protocol_file(inner_norm):
+                wire_changes.append((loc, inner_norm))
+
+    for patch_path, evs in patch_removed_by_file.items():
+        for ev in evs:
+            if ev.text.startswith("+"):
+                m_abi = HTP_IMG_ABI_DEFINE_RE.match(ev.text[1:])
+                if m_abi:
+                    abi_old_versions.append(int(m_abi.group(1)))
+                    abi_locations.append(f"{patch_path}:{ev.line_no}")
+
+    if abi_new_versions and abi_old_versions:
+        if max(abi_new_versions) <= max(abi_old_versions):
+            violations.append(
+                Violation(
+                    "diff_sdcpp_wire_abi_bump",
+                    abi_locations[0],
+                    f"HTP_IMG_IFACE_ABI_VERSION must strictly increase "
+                    f"(old={max(abi_old_versions)}, new={max(abi_new_versions)})",
+                )
+            )
+    if wire_changes:
+        bumped = bool(
+            abi_new_versions
+            and (not abi_old_versions or max(abi_new_versions) > max(abi_old_versions))
+        )
+        if not bumped:
+            first_loc, first_inner = wire_changes[0]
+            violations.append(
+                Violation(
+                    "diff_sdcpp_wire_abi_bump",
+                    first_loc,
+                    f"wire-protocol file `{first_inner}` modified in patches/sdcpp without incrementing "
+                    "HTP_IMG_IFACE_ABI_VERSION in ggml/src/ggml-hexagon/htp/htp-ops.h",
+                )
+            )
+
+    return violations
+
+
 def run_diff_ratchet(
     repo_root: Path,
     added_lines: Sequence[DiffLine],
     file_cache: Optional[Dict[str, List[str]]] = None,
+    diff_events: Optional[Sequence[OuterDiffEvent]] = None,
 ) -> List[Violation]:
     violations: List[Violation] = []
     cache: Dict[str, List[str]] = file_cache if file_cache is not None else {}
@@ -2820,6 +3078,21 @@ def run_diff_ratchet(
                         "diff_no_new_atoi",
                         loc,
                         "new atoi/atol/atoll forbidden in patches/sdcpp/*.patch (use checked strtol/strtoll helper)",
+                    )
+                )
+            if (
+                inner_target.replace("\\", "/") not in SDCPP_GETENV_EXEMPT_FILES
+                and RAW_GETENV_RE.search(code)
+                and not _has_line_or_prev_comment(
+                    raw_inner, raw_recon, recon_lineno, ALLOW_ENV_COMMENT_RE
+                )
+            ):
+                violations.append(
+                    Violation(
+                        "diff_no_raw_getenv",
+                        loc,
+                        "new raw getenv() forbidden in patches/sdcpp/*.patch outside ggml-hexagon-sd-config.h "
+                        "(read via config struct or add `// ci-allow-env` justification)",
                     )
                 )
             if IO_URING_RE.search(code):
@@ -3069,6 +3342,16 @@ def run_diff_ratchet(
     # 8. G5: C-ABI / JNI exception containment ratchet
     violations.extend(_check_diff_c_abi_exception_containment(repo_root, added_lines, cache, stripped_cache))
 
+    # 9. G6: sdcpp HTP wire-protocol ABI bump ratchet
+    violations.extend(
+        run_sdcpp_wire_abi_ratchet(
+            repo_root,
+            added_lines,
+            file_cache=cache,
+            diff_events=diff_events,
+        )
+    )
+
     return violations
 
 
@@ -3145,9 +3428,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     added_count = 0
     if diff_text is not None:
-        added_lines = parse_added_diff_lines(diff_text)
+        diff_events = parse_diff_events(diff_text)
+        added_lines = [DiffLine(ev.path, ev.line_no, ev.text) for ev in diff_events if ev.kind == "+"]
         added_count = len(added_lines)
-        violations.extend(run_diff_ratchet(repo_root, added_lines))
+        violations.extend(run_diff_ratchet(repo_root, added_lines, diff_events=diff_events))
 
     if violations:
         print(f"STATIC GUARDS FAILED ({len(violations)} violation(s)):", file=sys.stderr)

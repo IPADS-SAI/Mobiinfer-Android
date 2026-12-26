@@ -1265,7 +1265,10 @@ def collect_elf_files(targets: Sequence[str]) -> List[Path]:
                 seen.add(rp)
                 out.append(p)
         elif p.is_dir():
-            for f in sorted(p.rglob("libggml-htp-v*.so")):
+            matched: List[Path] = []
+            for pattern in ("libggml-htp-v*.so", "libggml-htp-img-v*.so"):
+                matched.extend(p.rglob(pattern))
+            for f in sorted(matched):
                 rp = str(f.resolve())
                 if rp not in seen:
                     seen.add(rp)
@@ -1672,6 +1675,20 @@ static void unguarded_gather(HVX_Vector * dst, const void * base, uint32_t mu, H
         f"got {f_vg_fp}",
     )
 
+    # 13. Directory discovery includes both main and imagegen HTP skels
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        (td_path / "libggml-htp-v81.so").write_bytes(b"")
+        (td_path / "libggml-htp-img-v81.so").write_bytes(b"")
+        (td_path / "libother.so").write_bytes(b"")
+        found_names = [p.name for p in collect_elf_files([td])]
+    check(
+        found_names == ["libggml-htp-img-v81.so", "libggml-htp-v81.so"],
+        "collect_elf_files discovers both libggml-htp-v*.so and libggml-htp-img-v*.so",
+        f"got {found_names}",
+    )
+
     dt_ms = (time.monotonic() - t0) * 1000.0
     if failures:
         print(f"SELF-TEST FAILED: {len(failures)} failure(s) in {dt_ms:.1f} ms", file=sys.stderr)
@@ -1699,7 +1716,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         description="Hexagon HTP Safety & Compiler-Bug Auditor (source + ELF disassembly)."
     )
     ap.add_argument("--src-dir", action="append", default=[], help="Source directory to audit (e.g. ggml/src/ggml-hexagon)")
-    ap.add_argument("--elf", nargs="+", default=[], help="Hexagon ELF file(s) or directories containing libggml-htp-v*.so")
+    ap.add_argument(
+        "--elf",
+        nargs="+",
+        default=[],
+        help="Hexagon ELF file(s) or directories containing libggml-htp-v*.so / libggml-htp-img-v*.so",
+    )
     ap.add_argument("--objdump", default=None, help="Path to hexagon-llvm-objdump or llvm-objdump")
     ap.add_argument("--checks", default=None, help="Comma-separated subset of checks to run")
     ap.add_argument("--strict-warn", action="store_true", help="Exit non-zero on WARN findings as well as ERROR")

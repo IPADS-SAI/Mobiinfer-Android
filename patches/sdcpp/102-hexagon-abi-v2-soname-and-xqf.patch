@@ -1,0 +1,203 @@
+diff --git a/ggml/src/ggml-hexagon/CMakeLists.txt b/ggml/src/ggml-hexagon/CMakeLists.txt
+index ebf6b3e..c6d56f8 100644
+--- a/ggml/src/ggml-hexagon/CMakeLists.txt
++++ b/ggml/src/ggml-hexagon/CMakeLists.txt
+@@ -62,18 +62,26 @@ target_include_directories(${TARGET_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ht
+ set(HTP_SKELS)
+ set(HTP_PROJECTS)
+ function(build_htp_skel V)
++    set(_htp_extra_args)
++    if (DEFINED HTP_LTO)
++        list(APPEND _htp_extra_args -DHTP_LTO=${HTP_LTO})
++    endif()
++    if (DEFINED HTP_LINK_THREADS)
++        list(APPEND _htp_extra_args -DHTP_LINK_THREADS=${HTP_LINK_THREADS})
++    endif()
+     ExternalProject_Add(htp-${V}
+         SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/htp BUILD_ALWAYS ON
+         CMAKE_ARGS
+             -DCMAKE_BUILD_TYPE=${GGML_HEXAGON_HTP_BUILD_TYPE}
+             -DCMAKE_TOOLCHAIN_FILE=${CMAKE_CURRENT_SOURCE_DIR}/htp/cmake-toolchain.cmake
+             -DCMAKE_INSTALL_LIBDIR=${CMAKE_CURRENT_BINARY_DIR}
+             -DHEXAGON_SDK_ROOT=${HEXAGON_SDK_ROOT}
+             -DHEXAGON_TOOLS_ROOT=${HEXAGON_TOOLS_ROOT}
+             -DHEXAGON_HTP_DEBUG=${GGML_HEXAGON_HTP_DEBUG}
+             -DDSP_VERSION=${V}
+-            -DPREBUILT_LIB_DIR="toolv19_${V}")
+-    list(APPEND HTP_SKELS ${CMAKE_CURRENT_BINARY_DIR}/libggml-htp-${V}.so)
++            -DPREBUILT_LIB_DIR="toolv19_${V}"
++            ${_htp_extra_args})
++    list(APPEND HTP_SKELS ${CMAKE_CURRENT_BINARY_DIR}/libggml-htp-img-${V}.so)
+     list(APPEND HTP_PROJECTS htp-${V})
+     set(HTP_SKELS ${HTP_SKELS} PARENT_SCOPE)
+     set(HTP_PROJECTS ${HTP_PROJECTS} PARENT_SCOPE)
+diff --git a/ggml/src/ggml-hexagon/htp/CMakeLists.txt b/ggml/src/ggml-hexagon/htp/CMakeLists.txt
+index 64e829a..55d5ae3 100644
+--- a/ggml/src/ggml-hexagon/htp/CMakeLists.txt
++++ b/ggml/src/ggml-hexagon/htp/CMakeLists.txt
+@@ -12,7 +12,7 @@ include_directories(
+     ${CMAKE_CURRENT_SOURCE_DIR}
+     ${CMAKE_CURRENT_BINARY_DIR})
+ 
+-set(HTP_LIB ggml-htp-${DSP_VERSION})
++set(HTP_LIB ggml-htp-img-${DSP_VERSION})
+ 
+ add_library(${HTP_LIB} SHARED
+     main.c
+diff --git a/ggml/src/ggml-hexagon/htp/cmake-toolchain.cmake b/ggml/src/ggml-hexagon/htp/cmake-toolchain.cmake
+index 3eff2a3..da6c27b 100644
+--- a/ggml/src/ggml-hexagon/htp/cmake-toolchain.cmake
++++ b/ggml/src/ggml-hexagon/htp/cmake-toolchain.cmake
+@@ -44,6 +44,8 @@ set(HEXAGON_ISS_DIR ${HEXAGON_TOOLCHAIN}/Tools/lib/iss)
+ set(CMAKE_TRY_COMPILE_PLATFORM_VARIABLES
+     HEXAGON_SDK_ROOT
+     HEXAGON_TOOLS_ROOT
++    HTP_LTO
++    HTP_LINK_THREADS
+ )
+ 
+ # QURT Related includes and linker flags
+@@ -97,14 +99,67 @@ endif()
+ 
+ set(ARCH_FLAGS "-mcpu=${V_ARCH} -m${V_ARCH} -mhvx=${V_ARCH} -mhmx")
+ 
++# Optional HTP LTO / linker threading toggle (ported from main repo PR #122):
++#   -DHTP_LTO=full (default): Release Full-LTO + -Wl,--no-threads
++#   -DHTP_LTO=thin          : ThinLTO + multi-threaded eld linking
++#   -DHTP_LTO=off           : Disable LTO for rapid dev iteration
++if (NOT DEFINED HTP_LTO)
++    set(HTP_LTO_MODE "full")
++else()
++    string(STRIP "${HTP_LTO}" _htp_lto_stripped)
++    if ("${_htp_lto_stripped}" STREQUAL "")
++        set(HTP_LTO_MODE "full")
++    else()
++        string(TOLOWER "${_htp_lto_stripped}" HTP_LTO_MODE)
++    endif()
++endif()
++
++if (NOT DEFINED HTP_LINK_THREADS)
++    set(HTP_LINK_THREADS_EFFECTIVE "4")
++else()
++    string(STRIP "${HTP_LINK_THREADS}" _htp_threads_stripped)
++    if ("${_htp_threads_stripped}" STREQUAL "")
++        set(HTP_LINK_THREADS_EFFECTIVE "4")
++    else()
++        set(HTP_LINK_THREADS_EFFECTIVE "${_htp_threads_stripped}")
++    endif()
++endif()
++
++if (NOT HTP_LINK_THREADS_EFFECTIVE MATCHES "^[1-9][0-9]*$")
++    message(FATAL_ERROR "Invalid HTP_LINK_THREADS='${HTP_LINK_THREADS}': expected a positive integer")
++endif()
++
++if (HTP_LTO_MODE STREQUAL "full")
++    set(_HTP_LTO_CFLAG "-flto")
++    set(_HTP_LD_THREAD_FLAGS -Wl,--no-threads)
++elseif (HTP_LTO_MODE STREQUAL "thin")
++    set(_HTP_LTO_CFLAG "-flto=thin")
++    set(_HTP_LD_THREAD_FLAGS -Wl,--enable-threads=all -Wl,--thread-count=${HTP_LINK_THREADS_EFFECTIVE})
++elseif (HTP_LTO_MODE STREQUAL "off")
++    set(_HTP_LTO_CFLAG "")
++    set(_HTP_LD_THREAD_FLAGS -Wl,--enable-threads=all -Wl,--thread-count=${HTP_LINK_THREADS_EFFECTIVE})
++else()
++    message(FATAL_ERROR "Invalid HTP_LTO='${HTP_LTO}': expected one of full, thin, off")
++endif()
++
++# Forward LTO and XQF codegen flags to the linker driver so eld runs LTO codegen
++# with the same target attributes and XQF compliance (-mllvm -enable-xqf-gen=true
++# on v79+) as the compile step. Backend -mllvm options are not encoded in LLVM
++# bitcode; omitting them at link time silently disables XQF compliance during LTO.
++set(_HTP_LD_LTO_FLAGS)
++if (_HTP_LTO_CFLAG)
++    set(_HTP_LD_LTO_FLAGS "${_HTP_LTO_CFLAG} ${XQF_ARGS}")
++endif()
++
+ set(PIC_SHARED_LD_FLAGS
+     ${ARCH_FLAGS}
++    ${_HTP_LD_LTO_FLAGS}
+     -G0
+     -fpic
+     -Wl,-Bsymbolic
+     -Wl,-L${TARGET_DIR_NOOS}/G0/pic
+     -Wl,-L${HEXAGON_TOOLCHAIN}/Tools/target/hexagon/lib/
+-    -Wl,--no-threads ${WRAP_MALLOC} ${WRAP_CALLOC} ${WRAP_FREE} ${WRAP_REALLOC} ${WRAP_MEMALIGN}
++    ${_HTP_LD_THREAD_FLAGS} ${WRAP_MALLOC} ${WRAP_CALLOC} ${WRAP_FREE} ${WRAP_REALLOC} ${WRAP_MEMALIGN}
+     -shared
+     "-o <TARGET> <SONAME_FLAG><TARGET_SONAME>"
+     "<LINK_FLAGS>"
+@@ -136,7 +191,11 @@ set(CMAKE_SHARED_LIBRARY_SONAME_C_FLAG   "-Wl,-soname,")
+ set(CMAKE_SHARED_LIBRARY_SONAME_CXX_FLAG "-Wl,-soname,")
+ 
+ # Compiler Options
+-set(COMMON_FLAGS "${ARCH_FLAGS} -fvectorize -flto -Wall -Werror -fno-zero-initialized-in-bss -G0 -fdata-sections -fpic ${XQF_ARGS}")
++if (_HTP_LTO_CFLAG)
++    set(COMMON_FLAGS "${ARCH_FLAGS} -fvectorize ${_HTP_LTO_CFLAG} -Wall -Werror -fno-zero-initialized-in-bss -G0 -fdata-sections -fpic ${XQF_ARGS}")
++else()
++    set(COMMON_FLAGS "${ARCH_FLAGS} -fvectorize -Wall -Werror -fno-zero-initialized-in-bss -G0 -fdata-sections -fpic ${XQF_ARGS}")
++endif()
+ 
+ set(CMAKE_CXX_FLAGS_DEBUG          "${COMMON_FLAGS} -O0 -D_DEBUG -g")
+ set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "${COMMON_FLAGS} -O2 -g")
+diff --git a/ggml/src/ggml-hexagon/htp/htp-ops.h b/ggml/src/ggml-hexagon/htp/htp-ops.h
+index 9e29bf0..148f5c0 100644
+--- a/ggml/src/ggml-hexagon/htp/htp-ops.h
++++ b/ggml/src/ggml-hexagon/htp/htp-ops.h
+@@ -297,6 +297,6 @@ struct htp_opbatch_rsp {
+ 
+ // Wire ABI version for host/skel pairing of the vendored imagegen HTP skeleton.
+ // Bump whenever IDL methods, custom opcodes, or descriptor layouts change.
+-#define HTP_IMG_IFACE_ABI_VERSION 1u
++#define HTP_IMG_IFACE_ABI_VERSION 2u
+ 
+ #endif /* HTP_OPS_H */
+diff --git a/ggml/src/ggml-hexagon/htp/hvx-exp.h b/ggml/src/ggml-hexagon/htp/hvx-exp.h
+index 93ca8cf..d8a86a5 100644
+--- a/ggml/src/ggml-hexagon/htp/hvx-exp.h
++++ b/ggml/src/ggml-hexagon/htp/hvx-exp.h
+@@ -230,7 +230,12 @@ static inline HVX_Vector hvx_vec_exp2_f16(HVX_Vector x_v) {
+     HVX_Vector x_qf16 = Q6_Vqf16_vsub_VhfVhf(x_v, f_v);        // fractional part in qf16
+ 
+     // Horner: y = ((((E5*x + E4)*x + E3)*x + E2)*x + E1)*x + E0
+-    HVX_Vector y = Q6_Vqf16_vmpy_Vqf16Vqf16(Q6_Vh_vsplat_R(0x5082), x_qf16); // E5*x
++    // Use IEEE fp16 E5 (0x0909 = 1.53661e-4 ~= ln(2)^6 / 720) with Vqf16*Vhf instead of
++    // Q6_Vqf16_vmpy_Vqf16Vqf16(Q6_Vh_vsplat_R(0x5082), x_qf16). Under -enable-xqf-gen on
++    // v79/v81/v85, hexagon-clang 21 rewrites vmpy(vsplat(0x5082).qf16, x.qf16) into
++    // V6_vmpy_qf16_mix_hf(x.qf16, 0x5082.hf), misinterpreting raw qf16 bits 0x5082 as
++    // IEEE fp16 +36.0625 (ported from main repo PR #204).
++    HVX_Vector y = Q6_Vqf16_vmpy_Vqf16Vhf(x_qf16, Q6_Vh_vsplat_R(0x0909));   // E5*x
+     y            = Q6_Vqf16_vadd_Vqf16Vhf(y, Q6_Vh_vsplat_R(0x157d));        // + E4
+     y            = Q6_Vqf16_vmpy_Vqf16Vqf16(y, x_qf16);
+     y            = Q6_Vqf16_vadd_Vqf16Vhf(y, Q6_Vh_vsplat_R(0x20ed));        // + E3
+diff --git a/ggml/src/ggml-hexagon/htp/ssm-conv.c b/ggml/src/ggml-hexagon/htp/ssm-conv.c
+index 0d28c89..6d12dd4 100644
+--- a/ggml/src/ggml-hexagon/htp/ssm-conv.c
++++ b/ggml/src/ggml-hexagon/htp/ssm-conv.c
+@@ -143,10 +143,12 @@ static inline void hvx_ssm_conv_decode_4(const float * x, const float * w, float
+         const float * xp = x + cb * 4;
+         const float * wp = w + cb * 4;
+ 
+-        HVX_Vector p0 = Q6_Vqf32_vmpy_VsfVsf(*(const HVX_Vector *)(xp +  0), *(const HVX_Vector *)(wp +  0));
+-        HVX_Vector p1 = Q6_Vqf32_vmpy_VsfVsf(*(const HVX_Vector *)(xp + 32), *(const HVX_Vector *)(wp + 32));
+-        HVX_Vector p2 = Q6_Vqf32_vmpy_VsfVsf(*(const HVX_Vector *)(xp + 64), *(const HVX_Vector *)(wp + 64));
+-        HVX_Vector p3 = Q6_Vqf32_vmpy_VsfVsf(*(const HVX_Vector *)(xp + 96), *(const HVX_Vector *)(wp + 96));
++        // Convert products to IEEE sf before untyped vdeal permutes: on HVX v79+ (XQF32),
++        // non-QF32 permutes strip hidden XQF32 register metadata and corrupt zero/underflow lanes.
++        HVX_Vector p0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(*(const HVX_Vector *)(xp +  0), *(const HVX_Vector *)(wp +  0)));
++        HVX_Vector p1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(*(const HVX_Vector *)(xp + 32), *(const HVX_Vector *)(wp + 32)));
++        HVX_Vector p2 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(*(const HVX_Vector *)(xp + 64), *(const HVX_Vector *)(wp + 64)));
++        HVX_Vector p3 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(*(const HVX_Vector *)(xp + 96), *(const HVX_Vector *)(wp + 96)));
+ 
+         HVX_VectorPair p01 = Q6_W_vdeal_VVR(p1, p0, -4);
+         HVX_VectorPair p23 = Q6_W_vdeal_VVR(p3, p2, -4);
+@@ -154,8 +156,8 @@ static inline void hvx_ssm_conv_decode_4(const float * x, const float * w, float
+         HVX_VectorPair q02 = Q6_W_vdeal_VVR(Q6_V_lo_W(p23), Q6_V_lo_W(p01), -4);
+         HVX_VectorPair q13 = Q6_W_vdeal_VVR(Q6_V_hi_W(p23), Q6_V_hi_W(p01), -4);
+ 
+-        HVX_Vector a = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(q02), Q6_V_lo_W(q13));
+-        HVX_Vector b = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_hi_W(q02), Q6_V_hi_W(q13));
++        HVX_Vector a = Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(q02), Q6_V_lo_W(q13));
++        HVX_Vector b = Q6_Vqf32_vadd_VsfVsf(Q6_V_hi_W(q02), Q6_V_hi_W(q13));
+ 
+         *(HVX_Vector *)(out + cb) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(a, b));
+     }

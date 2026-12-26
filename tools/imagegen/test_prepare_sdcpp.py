@@ -282,6 +282,33 @@ class TestPrepareSdCpp(unittest.TestCase):
             self.assertEqual(j["source_tree"], j1["source_tree"])
             self.assertEqual(j["source_key"], j1["source_key"])
 
+        # Verify ARCH-03 ABI v2 + image-specific SONAME target landed in the exported tree.
+        src = Path(j1["source_dir"])
+        htp_ops = (src / "ggml/src/ggml-hexagon/htp/htp-ops.h").read_text(encoding="utf-8")
+        self.assertIn("#define HTP_IMG_IFACE_ABI_VERSION 2u", htp_ops)
+        htp_cmake = (src / "ggml/src/ggml-hexagon/htp/CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertIn("set(HTP_LIB ggml-htp-img-${DSP_VERSION})", htp_cmake)
+
+    def test_arch03_patch_scoped_to_six_build_abi_dsp_files(self) -> None:
+        patch_path = REPO_ROOT / "patches/sdcpp/102-hexagon-abi-v2-soname-and-xqf.patch"
+        self.assertTrue(patch_path.is_file(), f"missing {patch_path}")
+        touched = [
+            line.split(" b/", 1)[1].strip()
+            for line in patch_path.read_text(encoding="utf-8").splitlines()
+            if line.startswith("diff --git ")
+        ]
+        self.assertEqual(
+            touched,
+            [
+                "ggml/src/ggml-hexagon/CMakeLists.txt",
+                "ggml/src/ggml-hexagon/htp/CMakeLists.txt",
+                "ggml/src/ggml-hexagon/htp/cmake-toolchain.cmake",
+                "ggml/src/ggml-hexagon/htp/htp-ops.h",
+                "ggml/src/ggml-hexagon/htp/hvx-exp.h",
+                "ggml/src/ggml-hexagon/htp/ssm-conv.c",
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
