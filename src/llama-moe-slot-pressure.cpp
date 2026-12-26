@@ -365,6 +365,17 @@ bool try_pregrow_fallback_pool(Impl & self,
 }
 
 
+// The normal high-watermark restore path can expand this budget again. A
+// decode tick or pending progressive boot must not immediately undo a shrink.
+template <typename Impl>
+void hold_paging_shrink(Impl & self) {
+    if (self.progressive_boot.pending()) {
+        self.progressive_boot.cancel();
+    }
+    self.chunk_paging_budget_chunks = self.pager->resident_chunks();
+    self.pager->set_budget(self.chunk_paging_budget_chunks);
+}
+
 template <typename Impl>
 int64_t execute_paging_release(Impl & self,
                                const paging_pressure_plan & plan, paging_motion motion,
@@ -396,14 +407,7 @@ int64_t execute_paging_release(Impl & self,
             if (deficit_bytes == 0 || freed >= deficit_bytes) break;
         }
         if (n_freed > 0) {
-            // Cancel any pending progressive boot and tighten both pager and
-            // runtime budgets to current resident count so neither progressive
-            // boot nor subsequent decode ticks re-allocate freed chunks (thrash).
-            if (self.progressive_boot.pending()) {
-                self.progressive_boot.cancel();
-            }
-            self.chunk_paging_budget_chunks = self.pager->resident_chunks();
-            self.pager->set_budget(self.chunk_paging_budget_chunks);
+            hold_paging_shrink(self);
             const double rel_ms = (now_ns() - t_rel) / 1e6;
             moe_log("chunk-paging: pressure-shrink %d chunk(s), %.2f MiB freed in %.1f ms (%.2f ms/chunk), resident=%d/%d",
                     (int) n_freed, freed / 1024.0 / 1024.0, rel_ms, rel_ms / n_freed,
@@ -584,6 +588,77 @@ void trim_idle_fallback_pool(Impl & self,
 }
 
 } // namespace
+
+size_t llama_moe_slot_runtime::prefill_reclaim_bytes(int32_t n_rows) const {
+    auto & rt = *pimpl;
+    // Only direct per-layer growth chunks return physical memory on release.
+    // The pooled path already lends its free mappings to delta without an mmap.
+    if (!rt.pf_delta_pool_active || !rt.chunk_paging || !rt.pager ||
+        rt.chunk_paging_pool_chunks_eff != 0 || rt.env.k8_view ||
+        n_rows <= rt.window_max_rows || rt.full_resident_identity_active.load(std::memory_order_acquire)) {
+        return 0;
+    }
+    // Keep the live bank across consecutive prefill chunks. Decode releases
+    // it, and rollback resets turn_tokens so a partial allocation can recover.
+    if (rt.pf_delta_in_use.load(std::memory_order_acquire) &&
+        rt.prefill_turn_tokens.load(std::memory_order_acquire) > 0) {
+        return 0;
+    }
+    int64_t missing_kb = 0;
+    {
+        std::lock_guard<std::mutex> lock(rt.pf_delta_mutex);
+        for (const auto & group : rt.pf_delta_groups) {
+            const int32_t missing = llama_moe::pf_delta_missing_chunks(
+                group.base_target, rt.pf_delta_chunk_slots, n_rows, rt.model.hparams.n_expert_used,
+                (int32_t) group.ledgers[0].chunks.size(), (int32_t) group.ledgers[1].chunks.size());
+            if (missing <= 0) {
+                continue;
+            }
+            if (group.expert_stride > (std::numeric_limits<size_t>::max() - 1023) / rt.pf_delta_chunk_slots) {
+                return 0;
+            }
+            const size_t bytes = size_t(rt.pf_delta_chunk_slots) * group.expert_stride;
+            const int64_t chunk_kb = int64_t((bytes + 1023) / 1024);
+            if (chunk_kb > (std::numeric_limits<int64_t>::max() - missing_kb) / missing) {
+                return 0;
+            }
+            missing_kb += missing * chunk_kb;
+        }
+    }
+    if (missing_kb == 0) {
+        return 0;
+    }
+    const int64_t hard_floor_kb = llama_moe::pf_delta_sync_hard_floor_kb(
+        rt.chunk_paging_grow_floor_kb, rt.chunk_paging_watermarks.shrink_low_kb);
+    return llama_moe::pf_delta_reclaim_bytes(pressure_read_avail_kb(), hard_floor_kb, missing_kb);
+}
+
+size_t llama_moe_slot_runtime::reclaim_for_prefill(int32_t n_rows) {
+    auto & rt = *pimpl;
+    // Read the pager's mutable counters only after the previous graph drains.
+    if (decode_in_flight() || !rt.pager ||
+        rt.pager->resident_chunks() <= rt.pager->n_layers() * rt.pager->base_chunks()) {
+        return 0;
+    }
+    const size_t deficit = prefill_reclaim_bytes(n_rows);
+    if (deficit == 0) {
+        return 0;
+    }
+    if (rt.pressure_full_bytes == 0) {
+        rt.pressure_full_bytes = rt.current_pressure_target();
+    }
+    // The caller synchronized the backends. Reuse the slab teardown so
+    // lookahead, prefill I/O and async preallocation drain before unmapping.
+    const size_t freed = rt.release_window_slabs(deficit);
+    if (freed > 0) {
+        hold_paging_shrink(rt);
+        rt.pressure_high_since_us = 0;
+        moe_log("shared-pf-pool: reclaimed %.1f MiB of Decode growth for prefill "
+                "(deficit %.1f MiB, resident=%d)", freed / 1048576.0,
+                deficit / 1048576.0, rt.pager->resident_chunks());
+    }
+    return freed;
+}
 
 
 int32_t llama_moe_slot_runtime::impl::fallback_width_env() const {

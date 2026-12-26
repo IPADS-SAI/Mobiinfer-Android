@@ -559,13 +559,18 @@ internal class ServerFirstChatBridge {
         }
 
         /**
-         * HTTP 4xx errors (e.g. `400 exceed_context_size_error`) and mid-stream context
-         * overflow rejections are request-scoped and leave the loaded model healthy;
-         * reserve `LlamaState.Error` for real 5xx/transport failures.
+         * Context limits, HTTP 4xx and the prefill memory guard reject one request.
+         * A failed backend allocation can also produce a 503, so require the
+         * guard's memory details before keeping the loaded model available.
          */
-        fun isRecoverableClientError(error: Throwable): Boolean =
-            (error is LocalServerChatClient.LocalServerHttpException && error.statusCode in 400..499) ||
-                isContextOverflowError(error)
+        fun isRecoverableClientError(error: Throwable): Boolean {
+            if (error is LocalServerChatClient.LocalServerHttpException && error.statusCode in 400..499) return true
+            val failure = parsePrefillAllocationError(error)
+            if (failure != null && failure.availableMiB != null && failure.reserveMiB != null && failure.chunkMiB != null) {
+                return failure.availableMiB.toLong() < failure.reserveMiB.toLong() + failure.chunkMiB
+            }
+            return isContextOverflowError(error)
+        }
 
         /**
          * Pure routing predicate determining whether the current turn should execute

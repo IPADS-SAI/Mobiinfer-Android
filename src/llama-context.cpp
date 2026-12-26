@@ -2555,6 +2555,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
     }
 
+    // KV pages and (for media) the vision encoder may have consumed headroom
+    // since the last pressure poll. Reclaim only before the layout epoch check,
+    // while no graph or prefetch for this ubatch can reference the old slots.
+    if (moe_slots && moe_slots->prefill_reclaim_bytes((int32_t) ubatch.n_tokens) > 0 &&
+        sync_backends_no_perf()) {
+        moe_slots->reclaim_for_prefill((int32_t) ubatch.n_tokens);
+    }
+
     // Elastic HTP compute buffer: keep only a small (~256-token) permanent compute
     // buffer at idle/decode, temporarily borrowing shrinkable chunk_paging slabs
     // during wide prefill bursts (including 32K-128K adaptive-ubatch QSA prefill)
@@ -2685,69 +2693,92 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             }
         }
 
-        graph_cache_activate(target_idx);
-        res = graph_cache[target_idx].res.get();
-        graph_cache[target_idx].valid = false;
+        for (int pass = 0; ; ++pass) {
+            graph_cache_activate(target_idx);
+            res = graph_cache[target_idx].res.get();
+            graph_cache[target_idx].valid = false;
 
-        const auto gparams = graph_params(res, ubatch, mctx, gtype);
+            const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
-        if (res->has_residual_proj() && sched) {
-            ggml_backend_sched_synchronize(sched.get());
-        }
-        res->reset();
-
-        ggml_backend_sched_reset(sched.get());
-        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
-
-        //const auto t_start_us = ggml_time_us();
-
-        ggml_cgraph * gf = nullptr;
-        q4rsdump::begin_graph();
-        {
-            q4gdnstate::graph_binding capture_binding(this);
-            gf = model.build_graph(gparams);
-        }
-
-        //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
-
-        if (!gf) {
-            LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
-            if (elastic_compute_grown) {
-                shrink_elastic_compute("build_graph_failed", /*restore_chunks=*/true);
+            if (res->has_residual_proj() && sched) {
+                ggml_backend_sched_synchronize(sched.get());
             }
-            ret = GGML_STATUS_FAILED;
-            return nullptr;
-        }
+            res->reset();
 
-        if (backend_cpu != nullptr && model.hparams.dflash_selector_rank > 0 && runtime_cfg.q4_dflash_sel_cpu) {
-            const int n_nodes = ggml_graph_n_nodes(gf);
-            for (int i = 0; i < n_nodes; ++i) {
-                ggml_tensor * node = ggml_graph_node(gf, i);
-                if (node->view_src == nullptr &&
-                    strncmp(node->name, "q4_sel_cpu/", 11) == 0 &&
-                    ggml_backend_supports_op(backend_cpu, node)) {
-                    ggml_backend_sched_set_tensor_backend(sched.get(), node, backend_cpu);
+            ggml_backend_sched_reset(sched.get());
+            ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+
+            //const auto t_start_us = ggml_time_us();
+
+            ggml_cgraph * gf = nullptr;
+            q4rsdump::begin_graph();
+            {
+                q4gdnstate::graph_binding capture_binding(this);
+                gf = model.build_graph(gparams);
+            }
+
+            //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+
+            if (!gf) {
+                LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
+                if (elastic_compute_grown) {
+                    shrink_elastic_compute("build_graph_failed", /*restore_chunks=*/true);
+                }
+                ret = GGML_STATUS_FAILED;
+                return nullptr;
+            }
+
+            if (backend_cpu != nullptr && model.hparams.dflash_selector_rank > 0 && runtime_cfg.q4_dflash_sel_cpu) {
+                const int n_nodes = ggml_graph_n_nodes(gf);
+                for (int i = 0; i < n_nodes; ++i) {
+                    ggml_tensor * node = ggml_graph_node(gf, i);
+                    if (node->view_src == nullptr &&
+                        strncmp(node->name, "q4_sel_cpu/", 11) == 0 &&
+                        ggml_backend_supports_op(backend_cpu, node)) {
+                        ggml_backend_sched_set_tensor_backend(sched.get(), node, backend_cpu);
+                    }
                 }
             }
-        }
 
-        if (moe_slots && moe_slots->prefill_adaptive_io_enabled() && ubatch.n_tokens >= 192) {
-            // Overlap Layer 0 delta-chunk allocation + UFS prefetch with sched_alloc_graph
-            // and input upload (safe because model.build_graph already finished).
-            moe_slots->prefetch_first_layer((int) ubatch.n_tokens);
-            cache_miss_kicked_l0 = true;
-        }
+            if (moe_slots && moe_slots->prefill_adaptive_io_enabled() && ubatch.n_tokens >= 192) {
+                // Overlap Layer 0 delta-chunk allocation + UFS prefetch with sched_alloc_graph
+                // and input upload (safe because model.build_graph already finished).
+                moe_slots->prefetch_first_layer((int) ubatch.n_tokens);
+                cache_miss_kicked_l0 = true;
+            }
 
-        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
-            LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
-            if (cache_miss_kicked_l0 && moe_slots) {
+            if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+                LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
+                if (cache_miss_kicked_l0 && moe_slots) {
+                    moe_slots->cancel_first_layer_prefetch();
+                }
+                if (elastic_compute_grown) {
+                    shrink_elastic_compute("alloc_graph_failed", /*restore_chunks=*/true);
+                }
+                ret = GGML_STATUS_ALLOC_FAILED;
+                return nullptr;
+            }
+
+            // The elastic loan estimates only the extra rows above the cap.
+            // Long-context attention scratch can cost much more. Check the
+            // actual headroom after allocation, before binding any inputs.
+            // At most one rebuild is allowed. Never reapply mctx or replay a
+            // submitted graph, even when the OS does not return the memory.
+            if (pass != 0 || !elastic_compute_grown || !moe_slots ||
+                moe_slots->prefill_reclaim_bytes((int32_t) ubatch.n_tokens) == 0 ||
+                !sync_backends_no_perf()) {
+                break;
+            }
+            if (cache_miss_kicked_l0) {
                 moe_slots->cancel_first_layer_prefetch();
+                cache_miss_kicked_l0 = false;
             }
-            if (elastic_compute_grown) {
-                shrink_elastic_compute("alloc_graph_failed", /*restore_chunks=*/true);
+            if (moe_slots->reclaim_for_prefill((int32_t) ubatch.n_tokens) == 0) {
+                break;
             }
-            ret = GGML_STATUS_ALLOC_FAILED;
-            return nullptr;
+            // Dropped chunk mappings can invalidate views captured during
+            // build_graph. Retain the scheduler arena and rebuild the views.
+            graph_cache_invalidate();
         }
 
         const llama_graph_layout_epoch post_epoch = current_layout_epoch();
