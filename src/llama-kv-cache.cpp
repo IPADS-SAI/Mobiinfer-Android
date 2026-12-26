@@ -5143,17 +5143,31 @@ size_t llama_kv_cache::set_unified_qsa_limit(size_t available) {
         return 0;
     }
     std::lock_guard<std::mutex> lk(flash_streamer_mu);
-    if (!flash_streamer || qsa_cache_env_disabled) {
+    if (!flash_streamer) {
         return 0;
     }
     // A local window constraint can disappear on the next microbatch.
     // A system pressure release must wait for its own high watermark.
     qsa_window_limit_bytes = available;
+    if (qsa_cache_env_disabled) {
+        return 0;
+    }
     const size_t limit = qsa_cache_pressure_released ? 0 : std::min(available, qsa_cache_default_bytes);
     if (limit != flash_streamer->qsa_cache_capacity_bytes()) {
         flash_streamer->set_qsa_cache_bytes(limit);
     }
     return limit;
+}
+
+bool llama_kv_cache::full_kv_fits_unified_window() const {
+    std::lock_guard<std::mutex> lk(flash_streamer_mu);
+    if (!flash_streamer || qsa_window_limit_bytes == SIZE_MAX) {
+        return true;
+    }
+    // Full KV replaces both host slots and the LRU. The published room
+    // already includes all LRU bytes, so count only the slots as credit.
+    const size_t host = flash_streamer->staging_ram_bytes();
+    return stream_backend_saved <= host || stream_backend_saved - host <= qsa_window_limit_bytes;
 }
 
 llama_kv_cache::stream_usage llama_kv_cache::flash_streaming_usage() const {
@@ -5235,8 +5249,11 @@ size_t llama_kv_cache::release_flash_qsa_cache() {
     return freed;
 }
 
-size_t llama_kv_cache::restore_flash_qsa_cache() {
+size_t llama_kv_cache::restore_flash_qsa_cache(bool require_window) {
     std::unique_lock<std::mutex> lk(flash_streamer_mu);
+    if (require_window && qsa_window_limit_bytes == SIZE_MAX) {
+        return 0;
+    }
     if (!flash_streaming.load(std::memory_order_acquire) || !flash_streamer ||
         qsa_cache_env_disabled || !qsa_cache_pressure_released || qsa_cache_default_bytes == 0) {
         return 0;

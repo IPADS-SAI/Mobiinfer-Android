@@ -151,6 +151,7 @@ public:
     // its evictable subset. total_size() remains a backend-only metric.
     size_t unified_bytes(size_t * evictable_qsa = nullptr) const;
     size_t set_unified_qsa_limit(size_t available);
+    bool   full_kv_fits_unified_window() const;
     void set_sync_cb(sync_cb_t cb) override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
@@ -215,7 +216,7 @@ public:
     size_t flash_streaming_qsa_cache_restore_bytes() const;
     uint32_t flash_streaming_staging_cap_tokens() const;
     size_t release_flash_qsa_cache();
-    size_t restore_flash_qsa_cache();
+    size_t restore_flash_qsa_cache(bool require_window = false);
     llama_qwen4_kv_streamer::stats flash_streaming_stats(stream_usage * usage = nullptr) const;
 
     bool has_layer_id(int32_t il) const { return map_layer_ids.find(il) != map_layer_ids.end(); }

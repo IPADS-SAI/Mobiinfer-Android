@@ -1112,6 +1112,18 @@ static void test_streaming_trim_with_physical_pool(const std::string & tmp_dir) 
     check(freed > 0 && grown > remaining && freed == grown - remaining,
           "Tier 1 credits the exact streaming K/V bytes released with a physical pool");
     check(kv->trim() == 0, "repeated trim cannot credit the same streaming buffers twice");
+
+    // A system-wide recovery is not permission to exceed the local window.
+    const size_t extra = kv->flash_streaming_saved_bytes();
+    check(extra > 0, "full resident KV needs additional space");
+    setenv("LLAMA_MOE_TEST_MEMAVAIL_KB", "8000000", 1);
+    kv->set_unified_qsa_limit(extra - 1);
+    check(llama_moe_pressure_step(ctx.get(), 1000, 2200, 400, 0) == 0 && kv->is_flash_streaming(),
+          "full KV stays streamed while the published window is one byte short");
+    kv->set_unified_qsa_limit(extra);
+    check(llama_moe_pressure_step(ctx.get(), 1000, 2200, 400, 0) == -(int64_t) extra && !kv->is_flash_streaming(),
+          "full KV can recover at the published window boundary");
+    reset_pressure_env();
 }
 
 // ---------------------------------------------------------------------------
@@ -2044,11 +2056,23 @@ static void test_qsa_lru_sizing_restore_and_dirty_wb_e2e(const std::string & tmp
         kv_pin->release_flash_qsa_cache();
         check(kv_pin->set_unified_qsa_limit(cap_orig / 2) == 0,
               "pressure remains binding even when the local limit was zero");
-        check(kv_pin->restore_flash_qsa_cache() == cap_orig / 2 &&
-              kv_pin->flash_streaming_qsa_cache_capacity_bytes() == cap_orig / 2,
-              "system recovery respects the last published window limit");
+        // Ready pager growth belongs to the next synchronized window step.
+        // Its nominal maximum may stay unreachable while frames are on loan.
+        llama_context::moe_pressure_test_delegate held;
+        held.is_shrunk = []() { return true; };
+        held.step = [](int32_t, int32_t, int32_t, int32_t) -> int64_t { return 0; };
+        ctx_pin->set_moe_pressure_test_delegate(held);
+        check(llama_moe_pressure_step(ctx_pin.get(), 1000, 2200, 400, 0) == 0 &&
+              kv_pin->flash_streaming_qsa_cache_capacity_bytes() == cap_orig / 2 &&
+              kv_pin->is_flash_streaming(),
+              "pending expert growth permits only the cache allowance published by the window");
         check(kv_pin->set_unified_qsa_limit(SIZE_MAX) == cap_orig,
               "a later graph can repay the rest of the QSA allowance");
+        kv_pin->release_flash_qsa_cache();
+        check(llama_moe_pressure_step(ctx_pin.get(), 1000, 2200, 400, 0) == 0 &&
+              kv_pin->flash_streaming_qsa_cache_capacity_bytes() == 0,
+              "without a window, expert recovery still takes priority over QSA");
+        ctx_pin->set_moe_pressure_test_delegate({});
 
         // Check pwrite_syscalls & fdatasync_calls stats aggregation before & after disable_flash_streaming()!
         const auto sst_before = kv_pin->flash_streaming_stats();

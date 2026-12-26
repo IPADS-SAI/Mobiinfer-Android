@@ -8033,6 +8033,7 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
         };
 
         // Step R1: Restore MoE expert slots FIRST (largest decode tok/s recovery)
+        const int64_t reserve_kb = restore_high_mb * 1024;
         const bool moe_shrunk_before = is_tier3_moe_shrunk();
         if (has_tier3) {
             ensure_synced();
@@ -8053,8 +8054,13 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
                 return finish(moe_rc);
             }
             if (moe_shrunk_before || is_tier3_moe_shrunk()) {
-                // MoE is still below full capacity (e.g., waiting for cooldown): do NOT restore KV ahead of MoE!
+                // A shared pager may stay below its nominal maximum while KV
+                // owns borrowed frames. Permit only the LRU space left after
+                // pricing experts at the last synchronized graph boundary.
                 reset_kv_restore_timer();
+                if (can_restore_qsa_cache(avail_kb - reserve_kb)) {
+                    get_attn_kv_cache()->restore_flash_qsa_cache(/*require_window=*/true);
+                }
                 return finish(0);
             }
         }
@@ -8069,7 +8075,6 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
         }
         const bool streaming_pinned =
             (mode_cur == LLAMA_KV_OFFLOAD_MODE_STREAMING) && should_auto_enable_kv_streaming();
-        const int64_t reserve_kb = restore_high_mb * 1024;
         // Restore pressure-released QSA hot-block LRU capacity whenever streaming is active and
         // headroom covers the default QSA cache budget (including when streaming_pinned == true
         // and even when full resident KV restore cannot yet fit).
@@ -8078,6 +8083,10 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
         }
         if (mode_cur != LLAMA_KV_OFFLOAD_MODE_NONE && !streaming_pinned) {
             const auto * attn_kv = mode_cur == LLAMA_KV_OFFLOAD_MODE_STREAMING ? get_attn_kv_cache() : nullptr;
+            if (attn_kv && !attn_kv->full_kv_fits_unified_window()) {
+                reset_kv_restore_timer();
+                return finish(0);
+            }
             const size_t peak_bytes = attn_kv ? attn_kv->flash_streaming_restore_peak_bytes() : live_offloaded;
             const int64_t need_kv_kb = (int64_t) ((peak_bytes + 1023) / 1024);
             if (avail_kb < reserve_kb + need_kv_kb) {
